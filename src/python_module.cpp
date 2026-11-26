@@ -518,6 +518,89 @@ PyObject* py_module_fold_overlay(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
+PyObject* py_module_promote_stack(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  KARYO_PY_TRY
+    return PyLong_FromUnsignedLong(m->promote_stack());
+  KARYO_PY_CATCH
+}
+
+PyObject* py_module_cleanup_partial_regs(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  KARYO_PY_TRY
+    return PyLong_FromUnsignedLong(m->cleanup_partial_regs());
+  KARYO_PY_CATCH
+}
+
+PyObject* py_module_unflatten_cff(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  KARYO_PY_TRY
+    return PyLong_FromUnsignedLong(m->unflatten_cff());
+  KARYO_PY_CATCH
+}
+
+PyObject* py_module_simplify_mba(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  KARYO_PY_TRY
+    return PyLong_FromUnsignedLong(m->simplify_mba());
+  KARYO_PY_CATCH
+}
+
+PyObject* py_project_patch_binary(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  const char* out_path = nullptr;
+  PyObject* vas_seq = nullptr;
+  int raw_shim = 0;
+  if (!PyArg_ParseTuple(args, "OsO|p", &cap, &out_path, &vas_seq, &raw_shim)) return nullptr;
+  auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
+  if (!proj) return nullptr;
+
+  std::vector<karyo::VA> vas;
+  PyObject* iter = PyObject_GetIter(vas_seq);
+  if (!iter) return nullptr;
+  PyObject* item = nullptr;
+  while ((item = PyIter_Next(iter)) != nullptr) {
+    vas.push_back(PyLong_AsUnsignedLongLong(item));
+    Py_DECREF(item);
+  }
+  Py_DECREF(iter);
+  if (PyErr_Occurred()) return nullptr;
+
+  KARYO_PY_TRY
+    auto rep = proj->patch_binary(out_path, vas, raw_shim != 0);
+    PyObject* flist = PyList_New(static_cast<Py_ssize_t>(rep.functions.size()));
+    for (size_t i = 0; i < rep.functions.size(); ++i) {
+      const auto& f = rep.functions[i];
+      PyObject* fdict = Py_BuildValue(
+          "{s:K,s:K,s:K,s:k,s:k}",
+          "original_va", static_cast<unsigned long long>(f.original_va),
+          "injected_code_va", static_cast<unsigned long long>(f.injected_code_va),
+          "detour_target_va", static_cast<unsigned long long>(f.detour_target_va),
+          "code_size", static_cast<unsigned long>(f.code_size),
+          "relocations_applied", static_cast<unsigned long>(f.relocations_applied));
+      PyList_SET_ITEM(flist, static_cast<Py_ssize_t>(i), fdict);
+    }
+    return Py_BuildValue("{s:s,s:K,s:k,s:k,s:N}",
+                         "output_path", rep.output_path.c_str(),
+                         "karyo_section_va", static_cast<unsigned long long>(rep.karyo_section_va),
+                         "karyo_section_size", static_cast<unsigned long>(rep.karyo_section_size),
+                         "base_relocations_added", static_cast<unsigned long>(rep.base_relocations_added),
+                         "functions", flist);
+  KARYO_PY_CATCH
+}
+
 PyObject* py_module_run_passes(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
   const char* pipeline = nullptr;
@@ -751,6 +834,8 @@ PyMethodDef kMethods[] = {
     {"project_build_cfg", py_project_build_cfg, METH_VARARGS, "Build CFG for function."},
     {"project_base_overlay", py_project_base_overlay, METH_VARARGS, "Clone base OverlayMap."},
     {"project_lift_function", py_project_lift_function, METH_VARARGS, "Lift function to LLVM IR."},
+    {"project_patch_binary", py_project_patch_binary, METH_VARARGS,
+     "Compile COFF objects, inject .karyo section, and patch PE binary."},
 
     {"overlay_create", py_overlay_create, METH_NOARGS, "Create empty OverlayMap."},
     {"overlay_clone", py_overlay_clone, METH_VARARGS, "Clone OverlayMap."},
@@ -766,6 +851,14 @@ PyMethodDef kMethods[] = {
     {"module_from_bitcode", py_module_from_bitcode, METH_VARARGS, "Restore LLVM module from bitcode."},
     {"module_metrics", py_module_metrics, METH_VARARGS, "Get IR complexity metrics."},
     {"module_fold_overlay", py_module_fold_overlay, METH_VARARGS, "Fold constant OverlayMap loads."},
+    {"module_promote_stack", py_module_promote_stack, METH_VARARGS,
+     "Promote RSP/ESP stack memory accesses to addrspace(0) allocas."},
+    {"module_cleanup_partial_regs", py_module_cleanup_partial_regs, METH_VARARGS,
+     "Simplify redundant partial-register bitmasks."},
+    {"module_unflatten_cff", py_module_unflatten_cff, METH_VARARGS,
+     "Unflatten control-flow-flattened dispatchers."},
+    {"module_simplify_mba", py_module_simplify_mba, METH_VARARGS,
+     "Simplify linear Mixed Boolean-Arithmetic identities."},
     {"module_run_passes", py_module_run_passes, METH_VARARGS, "Run LLVM / Karyo pass pipeline."},
     {"module_verify", py_module_verify, METH_VARARGS, "Verify LLVM module."},
     {"module_emit_coff", py_module_emit_coff, METH_VARARGS, "Emit Windows COFF .obj bytes."},

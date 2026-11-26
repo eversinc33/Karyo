@@ -36,6 +36,12 @@ def main(argv: list[str] | None = None) -> int:
     p_compile.add_argument("va")
     p_compile.add_argument("out_obj")
 
+    p_patch = sub.add_parser("patch", help="Recompile functions and patch into Windows PE binary")
+    p_patch.add_argument("workspace")
+    p_patch.add_argument("out_exe")
+    p_patch.add_argument("vas", nargs="+")
+    p_patch.add_argument("--raw-shim", action="store_true", help="Wrap with GPR-preserving ABI shim")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "init":
@@ -77,6 +83,12 @@ def main(argv: list[str] | None = None) -> int:
         va = int(args.va, 0)
         data = proj.func(va).compile_coff(Path(args.out_obj))
         print(json.dumps({"out_obj": args.out_obj, "bytes": len(data)}, indent=2))
+        return 0
+
+    if args.cmd == "patch":
+        vas = [int(v, 0) for v in args.vas]
+        rep = proj.patch_binary(args.out_exe, vas, use_raw_state_shim=args.raw_shim)
+        print(json.dumps(rep.to_dict(), indent=2))
         return 0
 
     return 1

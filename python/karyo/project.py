@@ -66,6 +66,42 @@ class ExperimentDiff:
 
 
 @dataclass(frozen=True)
+class PatchedFunctionRecord:
+    original_va: int
+    injected_code_va: int
+    detour_target_va: int
+    code_size: int
+    relocations_applied: int
+
+
+@dataclass(frozen=True)
+class PatchReport:
+    output_path: str
+    karyo_section_va: int
+    karyo_section_size: int
+    base_relocations_added: int
+    functions: List[PatchedFunctionRecord]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "output_path": self.output_path,
+            "karyo_section_va": hex(self.karyo_section_va),
+            "karyo_section_size": self.karyo_section_size,
+            "base_relocations_added": self.base_relocations_added,
+            "functions": [
+                {
+                    "original_va": hex(f.original_va),
+                    "injected_code_va": hex(f.injected_code_va),
+                    "detour_target_va": hex(f.detour_target_va),
+                    "code_size": f.code_size,
+                    "relocations_applied": f.relocations_applied,
+                }
+                for f in self.functions
+            ],
+        }
+
+
+@dataclass(frozen=True)
 class BasicBlock:
     start_va: int
     end_va: int
@@ -159,6 +195,26 @@ class LiftedIR:
 
     def fold_overlay(self, overlay: OverlayMap) -> int:
         count = int(_native.module_fold_overlay(self._handle, overlay._handle))
+        self._sync_workspace()
+        return count
+
+    def promote_stack(self) -> int:
+        count = int(_native.module_promote_stack(self._handle))
+        self._sync_workspace()
+        return count
+
+    def cleanup_partial_regs(self) -> int:
+        count = int(_native.module_cleanup_partial_regs(self._handle))
+        self._sync_workspace()
+        return count
+
+    def unflatten_cff(self) -> int:
+        count = int(_native.module_unflatten_cff(self._handle))
+        self._sync_workspace()
+        return count
+
+    def simplify_mba(self) -> int:
+        count = int(_native.module_simplify_mba(self._handle))
         self._sync_workspace()
         return count
 
@@ -389,6 +445,23 @@ class Project:
     def diff(self, fn: Union[int, Function], from_ref: str = "HEAD", to_ref: str = "") -> ExperimentDiff:
         va = fn.va if isinstance(fn, Function) else int(fn)
         return ExperimentDiff(**_native.ws_diff_function(self._handle, va, from_ref, to_ref))
+
+    def patch_binary(
+        self,
+        output_path: Union[str, Path],
+        functions: Iterable[Union[int, Function]],
+        use_raw_state_shim: bool = False,
+    ) -> PatchReport:
+        vas = [f.va if isinstance(f, Function) else int(f) for f in functions]
+        raw = _native.project_patch_binary(self._handle, str(output_path), vas, use_raw_state_shim)
+        recs = [PatchedFunctionRecord(**r) for r in raw["functions"]]
+        return PatchReport(
+            output_path=raw["output_path"],
+            karyo_section_va=raw["karyo_section_va"],
+            karyo_section_size=raw["karyo_section_size"],
+            base_relocations_added=raw["base_relocations_added"],
+            functions=recs,
+        )
 
 
 def create(binary_path: Union[str, Path], workspace_dir: Union[str, Path]) -> Project:

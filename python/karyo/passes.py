@@ -18,6 +18,9 @@ class PassSpec:
 
 # Karyo custom helper passes
 OverlayFold = PassSpec("overlay_fold")
+StackPromote = PassSpec("stack_promote")
+PartialRegCleanup = PassSpec("partial_reg_cleanup")
+CFFUnflatten = PassSpec("cff_unflatten")
 MBASimplify = PassSpec("mba_simplify")
 
 # Common LLVM passes
@@ -34,9 +37,24 @@ O2 = PassSpec("default<O2>")
 O3 = PassSpec("default<O3>")
 
 # Prebuilt composable recipes
-CLEAN_LIFT_PIPELINE = [Mem2Reg, InstCombine, OverlayFold, SCCP, InstCombine, SimplifyCFG, DCE]
+CLEAN_LIFT_PIPELINE = [
+    Mem2Reg,
+    PartialRegCleanup,
+    InstCombine,
+    StackPromote,
+    SROA,
+    InstCombine,
+    OverlayFold,
+    SCCP,
+    InstCombine,
+    SimplifyCFG,
+    DCE,
+]
 DEOBF_STANDARD_PIPELINE = [
     Mem2Reg,
+    PartialRegCleanup,
+    InstCombine,
+    StackPromote,
     SROA,
     InstCombine,
     OverlayFold,
@@ -47,6 +65,19 @@ DEOBF_STANDARD_PIPELINE = [
     InstCombine,
     SimplifyCFG,
     ADCE,
+]
+DEOBF_CFF_PIPELINE = [
+    Mem2Reg,
+    PartialRegCleanup,
+    InstCombine,
+    StackPromote,
+    SROA,
+    InstCombine,
+    OverlayFold,
+    SimplifyCFG,
+    CFFUnflatten,
+    MBASimplify,
+    O2,
 ]
 
 

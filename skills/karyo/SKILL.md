@@ -57,10 +57,22 @@ with proj.experiment("fold_rodata_and_o2") as exp:
         exp.rollback()
 ```
 
-### Compiling Cleaned Function to Windows COFF (`.obj`)
+### Compiling & Patching Deobfuscated Functions Back into PE Executables
 
 ```python
+# Emit standalone Windows COFF (.obj)
 coff_bytes = fn.compile_coff("out/sub_140001000.obj")
+
+# Or recompile, link into a new `.karyo` section, resolve COFF relocations
+# (`__karyo_va_*` / `__karyo_iat_*`), emit `.reloc` base relocations, and detour-patch:
+report = proj.patch_binary("sample_deobf.exe", functions=[fn])
+print(report.to_dict())
+
+# For internal/obfuscated functions with non-standard register calling conventions:
+with proj.experiment("custom_abi_fn") as exp:
+    fn_custom.lift(raw_state_abi=True, opt_pipeline=passes.DEOBF_STANDARD_PIPELINE)
+    exp.commit("Lifted with raw GPR state ABI")
+proj.patch_binary("sample_deobf.exe", functions=[fn_custom], use_raw_state_shim=True)
 ```
 
 ## 3. CLI Quick Reference
@@ -69,12 +81,16 @@ coff_bytes = fn.compile_coff("out/sub_140001000.obj")
 PYTHONPATH=build/python:python python3 -m karyo init sample.exe sample.karyo
 PYTHONPATH=build/python:python python3 -m karyo triage sample.karyo --limit 10
 PYTHONPATH=build/python:python python3 -m karyo cfg sample.karyo 0x140001000
-PYTHONPATH=build/python:python python3 -m karyo lift sample.karyo 0x140001000 --passes mem2reg,instcombine,overlay_fold,dce
+PYTHONPATH=build/python:python python3 -m karyo lift sample.karyo 0x140001000 --passes mem2reg,stack_promote,sroa,cff_unflatten,mba_simplify,default\<O2\>
 PYTHONPATH=build/python:python python3 -m karyo compile sample.karyo 0x140001000 out.obj
+PYTHONPATH=build/python:python python3 -m karyo patch sample.karyo sample_clean.exe 0x140001000
 ```
 
 ## 4. Built-in LLVM & Karyo Passes (`karyo.passes`)
 - `passes.OverlayFold` (`"overlay_fold"`): Folds `addrspace(1)` target-memory loads from constant `OverlayMap` addresses into `ConstantInt`s.
+- `passes.StackPromote` (`"stack_promote"`): Promotes constant-offset `RSP`/`ESP` (`karyo_stack`) accesses from `addrspace(1)` to `addrspace(0)` GEPs so `SROA` + `mem2reg` lift stack spills and `push`/`pop` junk into SSA registers.
+- `passes.PartialRegCleanup` (`"partial_reg_cleanup"`): Simplifies redundant `AL`/`AX`/`EAX` partial-register bitmasks.
+- `passes.CFFUnflatten` (`"cff_unflatten"`): Unflattens OLLVM/Polaris-style control-flow-flattening dispatchers (both `switch` and cascading `icmp` chains, handling unconditional and `select`/`cmov` conditional state transitions) while preserving SSA dominance.
 - `passes.MBASimplify` (`"mba_simplify"`): Collapses linear Mixed Boolean-Arithmetic identities (e.g. `(x^y) + 2*(x&y) -> x+y`, `(x|y) - (x&y) -> x^y`) that stock LLVM `-O2` misses.
 - Standard LLVM 19 passes: `Mem2Reg`, `SROA`, `InstCombine`, `GVN`, `SCCP`, `SimplifyCFG`, `ADCE`, `DCE`, `O1`, `O2`, `O3`.
-- Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`.
+- Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`, `passes.DEOBF_CFF_PIPELINE`.
