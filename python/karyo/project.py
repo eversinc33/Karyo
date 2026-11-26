@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import sys as _sys
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
 
-import _karyo_native as _native
+try:
+    import _karyo_native as _native
+except ImportError:
+    _candidate_build = Path(__file__).resolve().parents[2] / "build" / "python"
+    if _candidate_build.is_dir() and str(_candidate_build) not in _sys.path:
+        _sys.path.insert(0, str(_candidate_build))
+    import _karyo_native as _native
 
 from . import z3 as _z3_mod
 from .passes import PassSpec, format_pipeline
@@ -50,9 +57,58 @@ class IRMetrics:
     intrinsic_count: int
     indirect_br_count: int
 
+    def to_dict(self) -> Dict[str, int]:
+        return {
+            "block_count": self.block_count,
+            "insn_count": self.insn_count,
+            "alloca_count": self.alloca_count,
+            "load_count": self.load_count,
+            "store_count": self.store_count,
+            "intrinsic_count": self.intrinsic_count,
+            "indirect_br_count": self.indirect_br_count,
+        }
+
     @classmethod
     def from_dict(cls, d: Dict[str, int]) -> "IRMetrics":
         return cls(**d)
+
+
+@dataclass
+class InputCase:
+    """Concrete input test vector for `fn.verify_by_emulation(...)`.
+
+    - `args`: Scalars (`int`) or buffer payloads (`bytes`/`bytearray`/`str`). Byte/string
+      buffers are automatically allocated in scratch memory (`0x60000000+`) and bound to
+      ABI parameter slots (`rcx, rdx, r8, r9, [rsp+0x28]...` on x64; `[esp+4]...` on x86).
+    - `regs`: Explicit register overrides (`{"ecx": ...}`).
+    - `stack_args`: Additional explicit caller stack arguments.
+    - `mem`: Explicit `{va: bytes}` memory writes applied before running both functions.
+    - `compare_mem`: Optional `[(va, size), ...]` ranges (globals or output buffers) verified
+      for byte-for-byte equality after execution.
+    """
+
+    args: Sequence[Union[int, bytes, bytearray, str]] = field(default_factory=list)
+    regs: Dict[str, int] = field(default_factory=dict)
+    stack_args: Sequence[int] = field(default_factory=list)
+    mem: Dict[int, bytes] = field(default_factory=dict)
+    compare_mem: Sequence[tuple[int, int]] = field(default_factory=list)
+
+    def to_native_dict(self) -> Dict[str, Any]:
+        norm_args: List[Union[int, bytes]] = []
+        for a in self.args:
+            if isinstance(a, str):
+                norm_args.append(a.encode("utf-8") + b"\x00")
+            elif isinstance(a, (bytes, bytearray)):
+                norm_args.append(bytes(a))
+            else:
+                norm_args.append(int(a))
+        return {
+            "args": norm_args,
+            "regs": {k: int(v) for k, v in self.regs.items()},
+            "stack_args": [int(x) for x in self.stack_args],
+            "mem": {int(k): bytes(v) for k, v in self.mem.items()},
+            "compare_mem": [(int(va), int(sz)) for va, sz in self.compare_mem],
+        }
 
 
 @dataclass(frozen=True)
@@ -401,6 +457,26 @@ class Experiment:
             timeout_ms=timeout_ms, max_loop_iters=max_loop_iters
         )
 
+    def verify_by_emulation(
+        self,
+        fn: Union[int, "Function"],
+        inputs: Optional[Sequence[InputCase]] = None,
+        candidate: Optional[LiftedIR] = None,
+        use_raw_state_shim: bool = False,
+        stub_iat: bool = True,
+        max_insns: int = 100000,
+    ) -> DifferentialTestResult:
+        """Links & relocates the staged (or `candidate`) IR into an in-memory patched PE image
+        and verifies equivalence against the original function across `inputs`."""
+        f_obj = fn if isinstance(fn, Function) else self._project.func(int(fn))
+        return f_obj.verify_by_emulation(
+            candidate=candidate,
+            inputs=inputs,
+            use_raw_state_shim=use_raw_state_shim,
+            stub_iat=stub_iat,
+            max_insns=max_insns,
+        )
+
     def commit(self, message: str = "", metrics: Optional[Dict[str, Any]] = None) -> str:
         if not self._active:
             raise RuntimeError("Experiment is not active")
@@ -450,9 +526,12 @@ class Function:
         self,
         overlay: Optional[OverlayMap] = None,
         extra_edges: Optional[Dict[int, List[int]]] = None,
+        max_blocks: int = 4096,
     ) -> CFG:
         ov_handle = overlay._handle if overlay is not None else None
-        raw = _native.project_build_cfg(self._project._handle, self.va, ov_handle, extra_edges)
+        raw = _native.project_build_cfg(
+            self._project._handle, self.va, ov_handle, extra_edges, max_blocks
+        )
         blocks = {b["start_va"]: BasicBlock(**b) for b in raw["blocks"]}
         return CFG(
             entry_va=raw["entry_va"],
@@ -468,6 +547,8 @@ class Function:
         promote_registers: bool = True,
         fold_overlay: bool = True,
         raw_state_abi: bool = False,
+        extra_edges: Optional[Dict[int, List[int]]] = None,
+        max_blocks: int = 4096,
     ) -> LiftedIR:
         ov_handle = overlay._handle if overlay is not None else None
         pipe = format_pipeline(opt_pipeline)
@@ -480,6 +561,8 @@ class Function:
             fold_overlay,
             raw_state_abi,
             pipe,
+            extra_edges,
+            max_blocks,
         )
         return LiftedIR(mod_handle, project=self._project, va=self.va)
 
@@ -528,6 +611,8 @@ class Function:
         snapshot_ranges: Optional[List[tuple[int, int]]] = None,
         overlay: Optional[OverlayMap] = None,
         record_trace: bool = True,
+        stack_args: Optional[Sequence[int]] = None,
+        stub_iat: bool = False,
     ) -> EmulationResult:
         ov_handle = overlay._handle if overlay is not None else None
         raw = _native.project_emulate_function(
@@ -539,8 +624,44 @@ class Function:
             max_insns,
             snapshot_ranges,
             record_trace,
+            list(stack_args) if stack_args is not None else None,
+            stub_iat,
         )
         return EmulationResult(**raw)
+
+    def verify_by_emulation(
+        self,
+        candidate: Optional[Union[LiftedIR, str, Path]] = None,
+        inputs: Optional[Sequence[InputCase]] = None,
+        use_raw_state_shim: bool = False,
+        stub_iat: bool = True,
+        max_insns: int = 100000,
+    ) -> DifferentialTestResult:
+        """Relocated-PE emulation equivalence test comparing this function against `candidate`
+        (a `LiftedIR`, a patched PE path on disk, or `None` to use the workspace's staged IR).
+        Because `PEPatcher` links & relocates `candidate` into a full PE image before running
+        Unicorn, `.data`/`.rdata` globals, switch tables, helper calls, and IAT thunks all work."""
+        cand_handle = None
+        patched_path = ""
+        if isinstance(candidate, LiftedIR):
+            cand_handle = candidate._handle
+        elif isinstance(candidate, (str, Path)):
+            patched_path = str(candidate)
+        elif candidate is not None:
+            raise TypeError("candidate must be LiftedIR, str/Path to patched PE, or None")
+
+        native_cases = [ic.to_native_dict() for ic in inputs] if inputs is not None else None
+        raw = _native.project_verify_by_emulation(
+            self._project._handle,
+            self.va,
+            native_cases,
+            cand_handle,
+            patched_path,
+            1 if use_raw_state_shim else 0,
+            1 if stub_iat else 0,
+            max_insns,
+        )
+        return DifferentialTestResult(**raw)
 
     def devirtualize(
         self,

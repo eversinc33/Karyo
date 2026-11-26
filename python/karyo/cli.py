@@ -66,6 +66,13 @@ def main(argv: list[str] | None = None) -> int:
     p_diff.add_argument("patched_exe")
     p_diff.add_argument("--vectors", type=int, default=24)
 
+    p_vemu = sub.add_parser("verify-emu", help="Verify staged IR (or patched PE) via relocated-PE emulation")
+    p_vemu.add_argument("workspace")
+    p_vemu.add_argument("va")
+    p_vemu.add_argument("--patched-exe", default=None, help="Optional patched PE path (defaults to in-memory relocated PE from staged IR)")
+    p_vemu.add_argument("--arg-str", action="append", default=[], help="String argumentInputCase (repeatable, e.g. for djb2/crc32)")
+    p_vemu.add_argument("--arg-int", action="append", default=[], help="Integer argument InputCase (repeatable, decimal or 0x hex)")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "init":
@@ -158,6 +165,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "diff-test":
         va = int(args.va, 0)
         dres = proj.differential_test(va, args.patched_exe, num_vectors=args.vectors)
+        print(json.dumps(dres.to_dict(), indent=2))
+        return 0 if dres.passed else 2
+
+    if args.cmd == "verify-emu":
+        va = int(args.va, 0)
+        cases = []
+        for s in args.arg_str:
+            cases.append(karyo.InputCase(args=[s]))
+        for n in args.arg_int:
+            cases.append(karyo.InputCase(args=[int(n, 0)]))
+        dres = proj.func(va).verify_by_emulation(
+            candidate=args.patched_exe,
+            inputs=cases if cases else None,
+        )
         print(json.dumps(dres.to_dict(), indent=2))
         return 0 if dres.passed else 2
 

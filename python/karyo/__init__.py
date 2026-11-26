@@ -1,6 +1,5 @@
 """Karyo — Headless, agent-first Windows x86/x86-64 deobfuscation framework."""
 
-from . import passes, z3
 from .project import (
     BasicBlock,
     CFG,
@@ -11,6 +10,7 @@ from .project import (
     ExperimentDiff,
     Function,
     IndirectResolveResult,
+    InputCase,
     IRMetrics,
     LiftedIR,
     OverlayMap,
@@ -22,6 +22,7 @@ from .project import (
     from_raw_code,
     open,
 )
+from . import passes, z3
 from .z3 import EquivProof
 
 __all__ = [
@@ -35,6 +36,7 @@ __all__ = [
     "ExperimentDiff",
     "Function",
     "IndirectResolveResult",
+    "InputCase",
     "IRMetrics",
     "LiftedIR",
     "OverlayMap",

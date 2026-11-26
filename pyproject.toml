@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "karyo"
+version = "0.4.5"
+description = "Headless, agent-first Windows x86/x86-64 deobfuscation framework"
+requires-python = ">=3.10"
+
+[project.scripts]
+karyo-py = "karyo.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["python"]

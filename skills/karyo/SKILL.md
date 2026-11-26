@@ -103,7 +103,20 @@ with proj.experiment("devirt_vm") as exp:
     if ok:
         exp.commit(f"Devirtualized {dev.vstates_specialized} VM instructions")
 
-# 3. Patch PE binary & verify via built-in Unicorn differential testing!
+# 3. Validate equivalence via relocated-PE emulation BEFORE writing a patched .exe!
+#    (`PEPatcher` links & relocates `deobf_ir` into an in-memory PE so globals, switch tables,
+#    helper calls, and IAT stubs work identically to a patched binary!)
+emu_eq = fn.verify_by_emulation(
+    candidate=dev.ir,
+    inputs=[
+        karyo.InputCase(args=[b"RtlAllocateHeap\x00"]),
+        karyo.InputCase(args=[b"CreateFileW\x00"]),
+        karyo.InputCase(regs={"rcx": 0x500000, "rdx": 16}, mem={0x500000: b"payload_bytes___"}),
+    ],
+)
+assert emu_eq.passed, emu_eq.to_dict()
+
+# 4. Patch PE binary on disk & optionally run random-vector differential testing!
 proj.patch_binary("sample_devirt.exe", [fn])
 diff_test = proj.differential_test(fn, "sample_devirt.exe", num_vectors=32)
 assert diff_test.passed, diff_test.to_dict()
@@ -139,6 +152,7 @@ PYTHONPATH=build/python:python python3 -m karyo patch sample.karyo sample_clean.
 PYTHONPATH=build/python:python python3 -m karyo verify-equiv sample.karyo 0x140001000 HEAD~1 HEAD
 PYTHONPATH=build/python:python python3 -m karyo resolve-cfg sample.karyo 0x140001000
 PYTHONPATH=build/python:python python3 -m karyo devirt sample.karyo 0x140001000 --out-exe sample_devirt.exe
+PYTHONPATH=build/python:python python3 -m karyo verify-emu sample.karyo 0x140001000 --arg-str RtlAllocateHeap --arg-str CreateFileW
 PYTHONPATH=build/python:python python3 -m karyo diff-test sample.karyo 0x140001000 sample_devirt.exe
 ```
 
