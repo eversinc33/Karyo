@@ -7,6 +7,7 @@
 #include <karyo/pe_patcher.hpp>
 #include <karyo/types.hpp>
 #include <karyo/workspace.hpp>
+#include <karyo/z3_engine.hpp>
 
 #include <memory>
 #include <optional>
@@ -16,7 +17,14 @@
 
 namespace karyo {
 
-/// Top-level Karyo Project tying PEImage, Disassembler, LLVMLifter, and Workspace together.
+struct IndirectResolveReport {
+  CFG cfg;
+  std::unique_ptr<LiftedModule> module;
+  std::unordered_map<VA, std::vector<VA>> resolved_edges;
+  uint32_t iterations = 0;
+};
+
+/// Top-level Karyo Project tying PEImage, Disassembler, LLVMLifter, Z3Engine, and Workspace together.
 class Project {
  public:
   static std::unique_ptr<Project> create(const std::string& binary_path,
@@ -41,6 +49,14 @@ class Project {
 
   std::unique_ptr<LiftedModule> lift_function(VA va, const OverlayMap* overlay = nullptr,
                                               const LiftOptions& opts = {});
+
+  /// Interleaved CFG <-> LLVM <-> Z3 recovery loop: iteratively lifts `va`, enumerates
+  /// indirect branch targets via Z3 + OverlayMap, expands the CFG, and re-lifts into native
+  /// LLVM `SwitchInst`s until fixpoint or `max_iters`.
+  IndirectResolveReport resolve_indirect_jumps(VA va, const OverlayMap* overlay = nullptr,
+                                               const LiftOptions& opts = {},
+                                               uint32_t max_iters = 4,
+                                               uint32_t max_targets = 32);
 
   /// Compiles the specified functions (using persisted workspace IR or fresh lift) into COFF
   /// objects, links them into a `.karyo` section with detour trampolines, and writes a patched PE.

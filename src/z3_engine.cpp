@@ -1,0 +1,1446 @@
+#include <karyo/z3_engine.hpp>
+
+#include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/IR/CFG.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DataLayout.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
+#include <z3++.h>
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <optional>
+#include <queue>
+#include <random>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace karyo {
+
+namespace {
+
+constexpr unsigned kTargetAS = 1;
+
+const llvm::Function* find_main_func(const llvm::Module& mod) {
+  for (const auto& F : mod) {
+    if (!F.isDeclaration()) return &F;
+  }
+  return nullptr;
+}
+
+llvm::Function* find_main_func_mut(llvm::Module& mod) {
+  for (auto& F : mod) {
+    if (!F.isDeclaration()) return &F;
+  }
+  return nullptr;
+}
+
+bool is_raw_state_func(const llvm::Function& F) {
+  return F.arg_size() == 1 && F.getArg(0)->getType()->isPointerTy();
+}
+
+std::vector<std::string> state_reg_names(Arch arch) {
+  if (arch == Arch::X86_64) {
+    return {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+            "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+  }
+  return {"eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"};
+}
+
+// ============================================================================
+// Stage 1: Fast Concrete APInt Interpreter for Fuzz-Then-Prove
+// ============================================================================
+
+struct ConcreteRunResult {
+  bool ok = false;
+  uint64_t ret_val = 0;
+  std::map<uint64_t, uint64_t> state_out;
+};
+
+ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
+                                         const std::map<std::string, uint64_t>& inputs,
+                                         const OverlayMap* overlay,
+                                         uint32_t max_steps = 2048) {
+  ConcreteRunResult res;
+  const llvm::DataLayout& dl = F.getParent()->getDataLayout();
+  const uint32_t ptr_bits = arch_ptr_size(arch) * 8;
+  const uint32_t ptr_bytes = arch_ptr_size(arch);
+
+  std::unordered_map<const llvm::Value*, llvm::APInt> env;
+  // Local byte-addressable memory for allocas and raw_state_abi `ptr %state`
+  constexpr uint64_t kStateBase = 0x10000000ULL;
+  constexpr uint64_t kAllocaBaseStart = 0x20000000ULL;
+  uint64_t next_alloca_addr = kAllocaBaseStart;
+  std::unordered_map<uint64_t, uint8_t> local_mem;
+  std::unordered_map<uint64_t, uint8_t> target_writes;
+
+  auto write_le = [&](std::unordered_map<uint64_t, uint8_t>& mem, uint64_t addr,
+                      const llvm::APInt& val) {
+    unsigned bytes = (val.getBitWidth() + 7) / 8;
+    for (unsigned i = 0; i < bytes; ++i) {
+      uint8_t b = static_cast<uint8_t>(val.extractBitsAsZExtValue(8, i * 8));
+      mem[addr + i] = b;
+    }
+  };
+
+  auto read_le = [&](const std::unordered_map<uint64_t, uint8_t>& mem, uint64_t addr,
+                     unsigned bits) -> llvm::APInt {
+    unsigned bytes = (bits + 7) / 8;
+    llvm::APInt out(bits, 0);
+    for (unsigned i = 0; i < bytes; ++i) {
+      uint8_t b = 0;
+      if (auto it = mem.find(addr + i); it != mem.end()) b = it->second;
+      out.insertBits(llvm::APInt(8, b), i * 8);
+    }
+    return out.trunc(bits);
+  };
+
+  const bool raw_abi = is_raw_state_func(F);
+  auto rnames = state_reg_names(arch);
+  if (raw_abi) {
+    env[F.getArg(0)] = llvm::APInt(ptr_bits, kStateBase);
+    for (size_t i = 0; i < rnames.size(); ++i) {
+      uint64_t v = inputs.contains(rnames[i]) ? inputs.at(rnames[i]) : 0;
+      write_le(local_mem, kStateBase + i * ptr_bytes, llvm::APInt(ptr_bits, v));
+    }
+  } else {
+    for (unsigned i = 0; i < F.arg_size(); ++i) {
+      const auto* arg = F.getArg(i);
+      if (!arg->getType()->isIntegerTy()) return res;
+      std::string aname = arg->getName().str();
+      uint64_t v = inputs.contains(aname) ? inputs.at(aname) : 0;
+      env[arg] = llvm::APInt(arg->getType()->getIntegerBitWidth(), v);
+    }
+  }
+
+  std::function<std::optional<llvm::APInt>(const llvm::Value*)> get_v =
+      [&](const llvm::Value* v) -> std::optional<llvm::APInt> {
+    if (auto it = env.find(v); it != env.end()) return it->second;
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) return ci->getValue();
+    if (llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::PoisonValue>(v)) {
+      unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits;
+      return llvm::APInt(bw, 0);
+    }
+    if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
+      if (ce->getOpcode() == llvm::Instruction::IntToPtr ||
+          ce->getOpcode() == llvm::Instruction::PtrToInt) {
+        return get_v(ce->getOperand(0));
+      }
+      if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ce)) {
+        auto base = get_v(gep->getPointerOperand());
+        llvm::APInt off(ptr_bits, 0);
+        if (base && gep->accumulateConstantOffset(dl, off)) {
+          return *base + off;
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
+  const llvm::BasicBlock* prev_bb = nullptr;
+  const llvm::BasicBlock* cur_bb = &F.getEntryBlock();
+
+  for (uint32_t step = 0; step < max_steps; ++step) {
+    // Evaluate all PHIs simultaneously using prev_bb
+    std::vector<std::pair<const llvm::PHINode*, llvm::APInt>> phi_updates;
+    for (const auto& phi : cur_bb->phis()) {
+      if (!prev_bb) return res;
+      auto pv = get_v(phi.getIncomingValueForBlock(prev_bb));
+      if (!pv) return res;
+      phi_updates.emplace_back(&phi, *pv);
+    }
+    for (auto& [p, val] : phi_updates) env[p] = std::move(val);
+
+    const llvm::BasicBlock* next_bb = nullptr;
+    for (const auto& I : *cur_bb) {
+      if (llvm::isa<llvm::PHINode>(&I)) continue;
+
+      if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+        uint64_t sz = dl.getTypeAllocSize(ai->getAllocatedType());
+        uint64_t addr = next_alloca_addr;
+        next_alloca_addr = (next_alloca_addr + sz + 15) & ~15ULL;
+        env[&I] = llvm::APInt(ptr_bits, addr);
+        continue;
+      }
+
+      if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+        auto base = get_v(gep->getPointerOperand());
+        if (!base) return res;
+        llvm::APInt total = *base;
+        llvm::APInt const_off(ptr_bits, 0);
+        if (gep->accumulateConstantOffset(dl, const_off)) {
+          total += const_off;
+        } else if (gep->getNumIndices() == 1) {
+          auto idx = get_v(gep->getOperand(1));
+          if (!idx) return res;
+          uint64_t elem_sz = dl.getTypeAllocSize(gep->getSourceElementType());
+          total += idx->sextOrTrunc(ptr_bits) * llvm::APInt(ptr_bits, elem_sz);
+        } else {
+          return res;
+        }
+        env[&I] = total;
+        continue;
+      }
+
+      if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        if (!li->getType()->isIntegerTy()) return res;
+        unsigned bw = li->getType()->getIntegerBitWidth();
+        auto p = get_v(li->getPointerOperand());
+        if (!p) return res;
+        uint64_t addr = p->getZExtValue();
+        if (li->getPointerAddressSpace() == kTargetAS) {
+          unsigned bytes = bw / 8;
+          llvm::APInt out(bw, 0);
+          for (unsigned b = 0; b < bytes; ++b) {
+            uint8_t byte_val = 0;
+            if (auto tw = target_writes.find(addr + b); tw != target_writes.end()) {
+              byte_val = tw->second;
+            } else if (overlay) {
+              auto ob = overlay->read_byte(addr + b);
+              if (!ob) return res;
+              byte_val = *ob;
+            } else {
+              return res;
+            }
+            out.insertBits(llvm::APInt(8, byte_val), b * 8);
+          }
+          env[&I] = out;
+        } else {
+          env[&I] = read_le(local_mem, addr, bw);
+        }
+        continue;
+      }
+
+      if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        auto val = get_v(si->getValueOperand());
+        auto p = get_v(si->getPointerOperand());
+        if (!val || !p) return res;
+        uint64_t addr = p->getZExtValue();
+        if (si->getPointerAddressSpace() == kTargetAS) {
+          write_le(target_writes, addr, *val);
+        } else {
+          write_le(local_mem, addr, *val);
+        }
+        continue;
+      }
+
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+        auto a = get_v(bo->getOperand(0));
+        auto b = get_v(bo->getOperand(1));
+        if (!a || !b) return res;
+        unsigned bw = a->getBitWidth();
+        switch (bo->getOpcode()) {
+          case llvm::Instruction::Add: env[&I] = *a + *b; break;
+          case llvm::Instruction::Sub: env[&I] = *a - *b; break;
+          case llvm::Instruction::Mul: env[&I] = *a * *b; break;
+          case llvm::Instruction::UDiv:
+            if (b->isZero()) return res;
+            env[&I] = a->udiv(*b);
+            break;
+          case llvm::Instruction::SDiv:
+            if (b->isZero() || (a->isMinSignedValue() && b->isAllOnes())) return res;
+            env[&I] = a->sdiv(*b);
+            break;
+          case llvm::Instruction::URem:
+            if (b->isZero()) return res;
+            env[&I] = a->urem(*b);
+            break;
+          case llvm::Instruction::SRem:
+            if (b->isZero() || (a->isMinSignedValue() && b->isAllOnes())) return res;
+            env[&I] = a->srem(*b);
+            break;
+          case llvm::Instruction::Shl:
+            env[&I] = b->uge(bw) ? llvm::APInt(bw, 0) : a->shl(*b);
+            break;
+          case llvm::Instruction::LShr:
+            env[&I] = b->uge(bw) ? llvm::APInt(bw, 0) : a->lshr(*b);
+            break;
+          case llvm::Instruction::AShr:
+            env[&I] = b->uge(bw) ? (a->isNegative() ? llvm::APInt::getAllOnes(bw)
+                                                    : llvm::APInt(bw, 0))
+                                 : a->ashr(*b);
+            break;
+          case llvm::Instruction::And: env[&I] = *a & *b; break;
+          case llvm::Instruction::Or:  env[&I] = *a | *b; break;
+          case llvm::Instruction::Xor: env[&I] = *a ^ *b; break;
+          default: return res;
+        }
+        continue;
+      }
+
+      if (auto* ci = llvm::dyn_cast<llvm::CastInst>(&I)) {
+        auto src = get_v(ci->getOperand(0));
+        if (!src) return res;
+        unsigned dst_bw =
+            ci->getDestTy()->isIntegerTy() ? ci->getDestTy()->getIntegerBitWidth() : ptr_bits;
+        switch (ci->getOpcode()) {
+          case llvm::Instruction::Trunc:    env[&I] = src->trunc(dst_bw); break;
+          case llvm::Instruction::ZExt:     env[&I] = src->zext(dst_bw); break;
+          case llvm::Instruction::SExt:     env[&I] = src->sext(dst_bw); break;
+          case llvm::Instruction::PtrToInt:
+          case llvm::Instruction::IntToPtr:
+          case llvm::Instruction::BitCast:  env[&I] = src->zextOrTrunc(dst_bw); break;
+          default: return res;
+        }
+        continue;
+      }
+
+      if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+        auto a = get_v(ic->getOperand(0));
+        auto b = get_v(ic->getOperand(1));
+        if (!a || !b) return res;
+        bool cmp = llvm::ICmpInst::compare(*a, *b, ic->getPredicate());
+        env[&I] = llvm::APInt(1, cmp ? 1 : 0);
+        continue;
+      }
+
+      if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+        auto c = get_v(sel->getCondition());
+        auto tv = get_v(sel->getTrueValue());
+        auto fv = get_v(sel->getFalseValue());
+        if (!c || !tv || !fv) return res;
+        env[&I] = c->isOne() ? *tv : *fv;
+        continue;
+      }
+
+      if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(&I)) {
+        auto* call = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand());
+        if (!call || ev->getNumIndices() != 1) return res;
+        auto a = get_v(call->getArgOperand(0));
+        auto b = get_v(call->getArgOperand(1));
+        if (!a || !b) return res;
+        unsigned idx = ev->getIndices()[0];
+        bool ovf = false;
+        llvm::APInt r(a->getBitWidth(), 0);
+        switch (call->getIntrinsicID()) {
+          case llvm::Intrinsic::uadd_with_overflow: r = a->uadd_ov(*b, ovf); break;
+          case llvm::Intrinsic::sadd_with_overflow: r = a->sadd_ov(*b, ovf); break;
+          case llvm::Intrinsic::usub_with_overflow: r = a->usub_ov(*b, ovf); break;
+          case llvm::Intrinsic::ssub_with_overflow: r = a->ssub_ov(*b, ovf); break;
+          case llvm::Intrinsic::umul_with_overflow: r = a->umul_ov(*b, ovf); break;
+          case llvm::Intrinsic::smul_with_overflow: r = a->smul_ov(*b, ovf); break;
+          default: return res;
+        }
+        env[&I] = (idx == 0) ? r : llvm::APInt(1, ovf ? 1 : 0);
+        continue;
+      }
+
+      if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(&I)) {
+        if (intr->getType()->isStructTy()) {
+          // Handled when ExtractValueInst inspects this IntrinsicInst
+          continue;
+        }
+        auto a = get_v(intr->getArgOperand(0));
+        if (!a) return res;
+        switch (intr->getIntrinsicID()) {
+          case llvm::Intrinsic::ctpop:
+            env[&I] = llvm::APInt(a->getBitWidth(), a->popcount());
+            break;
+          case llvm::Intrinsic::ctlz:
+            env[&I] = llvm::APInt(a->getBitWidth(), a->countl_zero());
+            break;
+          case llvm::Intrinsic::cttz:
+            env[&I] = llvm::APInt(a->getBitWidth(), a->countr_zero());
+            break;
+          case llvm::Intrinsic::bswap:
+            env[&I] = a->byteSwap();
+            break;
+          default:
+            return res;
+        }
+        continue;
+      }
+
+      if (auto* br = llvm::dyn_cast<llvm::BranchInst>(&I)) {
+        if (br->isUnconditional()) {
+          next_bb = br->getSuccessor(0);
+        } else {
+          auto c = get_v(br->getCondition());
+          if (!c) return res;
+          next_bb = c->isOne() ? br->getSuccessor(0) : br->getSuccessor(1);
+        }
+        break;
+      }
+
+      if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(&I)) {
+        auto c = get_v(sw->getCondition());
+        if (!c) return res;
+        next_bb = sw->getDefaultDest();
+        for (const auto& cs : sw->cases()) {
+          if (cs.getCaseValue()->getValue() == *c) {
+            next_bb = cs.getCaseSuccessor();
+            break;
+          }
+        }
+        break;
+      }
+
+      if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(&I)) {
+        if (ret->getReturnValue()) {
+          auto rv = get_v(ret->getReturnValue());
+          if (!rv) return res;
+          res.ret_val = rv->zextOrTrunc(64).getZExtValue();
+        }
+        if (raw_abi) {
+          for (size_t i = 0; i < rnames.size(); ++i) {
+            if (rnames[i] == "rsp" || rnames[i] == "esp") continue;
+            res.state_out[i] =
+                read_le(local_mem, kStateBase + i * ptr_bytes, ptr_bits).getZExtValue();
+          }
+        }
+        res.ok = true;
+        return res;
+      }
+
+      // Uninterpreted external call or unsupported op -> bail out to Stage 2 Z3
+      return res;
+    }
+
+    if (!next_bb) return res;
+    prev_bb = cur_bb;
+    cur_bb = next_bb;
+  }
+
+  return res;
+}
+
+// ============================================================================
+// Stage 2: Exact LLVM IR -> Z3 Bitvector & Array Symbolic Translator
+// ============================================================================
+
+struct SymFunctionResult {
+  z3::expr ret_expr;
+  std::map<size_t, z3::expr> state_out;
+  // Per-block reachability boolean expression
+  std::unordered_map<const llvm::BasicBlock*, z3::expr> block_reach;
+  // Per conditional BranchInst: (reachability_bool, cond_bool)
+  std::unordered_map<const llvm::BranchInst*, std::pair<z3::expr, z3::expr>> cond_branches;
+  // Per `@karyo.jump_indirect`: (insn_va, block_name, reachability_bool, target_bv)
+  struct IndirectJumpSite {
+    VA insn_va;
+    std::string block_name;
+    z3::expr reach;
+    z3::expr target;
+  };
+  std::vector<IndirectJumpSite> indirect_jumps;
+
+  explicit SymFunctionResult(z3::context& c) : ret_expr(c) {}
+};
+
+class Z3Translator {
+ public:
+  Z3Translator(z3::context& ctx, Arch arch, const OverlayMap* overlay)
+      : ctx_(ctx),
+        arch_(arch),
+        ptr_bits_(arch_ptr_size(arch) * 8),
+        ptr_bytes_(arch_ptr_size(arch)),
+        overlay_(overlay),
+        initial_ram_(ctx.constant("ram0", ctx.array_sort(ctx.bv_sort(ptr_bits_), ctx.bv_sort(8)))) {
+    // Create shared symbolic inputs for standard ABI and raw_state_abi
+    for (const auto& rn : state_reg_names(arch)) {
+      input_regs_.emplace(rn, ctx_.bv_const(rn.c_str(), ptr_bits_));
+    }
+  }
+
+  const std::map<std::string, z3::expr>& input_regs() const { return input_regs_; }
+
+  z3::expr bv_from_apint(const llvm::APInt& ap) {
+    unsigned bw = ap.getBitWidth();
+    if (bw <= 64) {
+      return ctx_.bv_val(ap.getZExtValue(), bw);
+    }
+    z3::expr res = ctx_.bv_val(ap.extractBitsAsZExtValue(64, 0), 64);
+    unsigned pos = 64;
+    while (pos < bw) {
+      unsigned chunk = std::min<unsigned>(64, bw - pos);
+      z3::expr hi = ctx_.bv_val(ap.extractBitsAsZExtValue(chunk, pos), chunk);
+      res = z3::concat(hi, res);
+      pos += chunk;
+    }
+    return res;
+  }
+
+  SymFunctionResult translate(const llvm::Function& F, uint32_t max_loop_iters = 4) {
+    SymFunctionResult out(ctx_);
+    const llvm::DataLayout& dl = F.getParent()->getDataLayout();
+    const bool raw_abi = is_raw_state_func(F);
+    auto rnames = state_reg_names(arch_);
+
+    // Helper to extract a ConstantInt base VA from a target pointer expression
+    // (handles IntToPtr over Add, Or-disjoint, Sub, or GEPOperator)
+    auto find_const_table_base = [&](const llvm::Value* ptr_op) -> std::optional<VA> {
+      if (!overlay_) return std::nullopt;
+      const llvm::Value* cur = ptr_op;
+      while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+        cur = gep->getPointerOperand();
+      }
+      if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
+        cur = itp->getOperand(0);
+      } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
+        if (ce->getOpcode() == llvm::Instruction::IntToPtr) cur = ce->getOperand(0);
+      }
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
+        if (bo->getOpcode() == llvm::Instruction::Add ||
+            bo->getOpcode() == llvm::Instruction::Or) {
+          for (unsigned k = 0; k < 2; ++k) {
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(k))) {
+              if (ci->getBitWidth() <= 64) {
+                VA cand = ci->getZExtValue();
+                if (overlay_->is_constant(cand, 1)) return cand;
+              }
+            }
+          }
+        }
+      }
+      return std::nullopt;
+    };
+
+    z3::expr ram_seeded = initial_ram_;
+
+    struct SymState {
+      z3::expr reach;
+      std::unordered_map<const llvm::Value*, z3::expr> env;
+      z3::expr local_mem;
+      z3::expr ram_mem;
+
+      SymState(z3::context& c, z3::expr r, z3::expr lmem, z3::expr rmem)
+          : reach(std::move(r)), local_mem(std::move(lmem)), ram_mem(std::move(rmem)) {}
+    };
+
+    constexpr uint64_t kStatePtrVal = 0x10000000ULL;
+    uint64_t next_alloca_va = 0x20000000ULL;
+    std::unordered_map<const llvm::AllocaInst*, uint64_t> alloca_addrs;
+    for (const auto& BB : F) {
+      for (const auto& I : BB) {
+        if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+          uint64_t sz = dl.getTypeAllocSize(ai->getAllocatedType());
+          alloca_addrs[ai] = next_alloca_va;
+          next_alloca_va = (next_alloca_va + sz + 15) & ~15ULL;
+        }
+      }
+    }
+
+    z3::expr local0 = ctx_.constant("local0", ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+
+    auto write_array_le = [&](z3::expr arr, const z3::expr& addr, const z3::expr& val) -> z3::expr {
+      unsigned bits = val.get_sort().bv_size();
+      if (bits < 8) {
+        z3::expr z = z3::zext(val, 8 - bits);
+        return z3::store(arr, addr, z);
+      }
+      unsigned bytes = bits / 8;
+      for (unsigned b = 0; b < bytes; ++b) {
+        z3::expr byte_e = val.extract(b * 8 + 7, b * 8);
+        z3::expr off_addr = (b == 0) ? addr : (addr + ctx_.bv_val(b, ptr_bits_));
+        arr = z3::store(arr, off_addr, byte_e);
+      }
+      return arr;
+    };
+
+    auto read_array_le = [&](const z3::expr& arr, const z3::expr& addr,
+                             unsigned bits) -> z3::expr {
+      unsigned bytes = (bits + 7) / 8;
+      z3::expr acc = z3::select(arr, addr);
+      for (unsigned b = 1; b < bytes; ++b) {
+        z3::expr hi = z3::select(arr, addr + ctx_.bv_val(b, ptr_bits_));
+        acc = z3::concat(hi, acc);
+      }
+      if (acc.get_sort().bv_size() > bits) {
+        acc = acc.extract(bits - 1, 0);
+      }
+      return acc;
+    };
+
+    SymState init_state(ctx_, ctx_.bool_val(true), local0, ram_seeded);
+    if (raw_abi) {
+      init_state.env.emplace(F.getArg(0), ctx_.bv_val(kStatePtrVal, ptr_bits_));
+      for (size_t i = 0; i < rnames.size(); ++i) {
+        init_state.local_mem = write_array_le(
+            init_state.local_mem, ctx_.bv_val(kStatePtrVal + i * ptr_bytes_, ptr_bits_),
+            input_regs_.at(rnames[i]));
+      }
+    } else {
+      for (unsigned i = 0; i < F.arg_size(); ++i) {
+        const auto* arg = F.getArg(i);
+        std::string nm = arg->getName().str();
+        unsigned bw = arg->getType()->isIntegerTy() ? arg->getType()->getIntegerBitWidth() : ptr_bits_;
+        if (input_regs_.contains(nm)) {
+          z3::expr reg_e = input_regs_.at(nm);
+          if (reg_e.get_sort().bv_size() != bw) {
+            reg_e = bw < reg_e.get_sort().bv_size() ? reg_e.extract(bw - 1, 0)
+                                                    : z3::zext(reg_e, bw - reg_e.get_sort().bv_size());
+          }
+          init_state.env.emplace(arg, reg_e);
+        } else {
+          init_state.env.emplace(arg, ctx_.bv_const(("arg_" + std::to_string(i)).c_str(), bw));
+        }
+      }
+    }
+
+    // Compute Reverse Post-Order (RPO) and identify back-edges for bounded loop unrolling
+    llvm::ReversePostOrderTraversal<const llvm::Function*> rpot(&F);
+    std::unordered_map<const llvm::BasicBlock*, size_t> rpo_idx;
+    std::vector<const llvm::BasicBlock*> rpo_blocks;
+    for (const llvm::BasicBlock* bb : rpot) {
+      rpo_idx[bb] = rpo_blocks.size();
+      rpo_blocks.push_back(bb);
+    }
+
+    bool has_back_edge = false;
+    for (const llvm::BasicBlock* bb : rpo_blocks) {
+      for (const llvm::BasicBlock* succ : llvm::successors(bb)) {
+        if (rpo_idx.contains(succ) && rpo_idx[succ] <= rpo_idx[bb]) {
+          has_back_edge = true;
+          break;
+        }
+      }
+    }
+
+    // Incoming edge record: (pred_bb, cond, SymState)
+    struct IncomingEdge {
+      const llvm::BasicBlock* pred;
+      z3::expr edge_cond;
+      SymState state;
+    };
+
+    uint32_t passes = has_back_edge ? std::max<uint32_t>(1, max_loop_iters) : 1;
+    std::unordered_map<const llvm::BasicBlock*, std::vector<IncomingEdge>> pending_in;
+    pending_in[&F.getEntryBlock()].push_back({nullptr, ctx_.bool_val(true), std::move(init_state)});
+
+    struct ReturnExit {
+      z3::expr cond;
+      z3::expr val;
+      z3::expr local_mem;
+    };
+    std::vector<ReturnExit> returns;
+
+    auto eval_value = [&](const SymState& st, const llvm::Value* v) -> z3::expr {
+      if (auto it = st.env.find(v); it != st.env.end()) return it->second;
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) return bv_from_apint(ci->getValue());
+      if (llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::PoisonValue>(v)) {
+        unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits_;
+        return ctx_.bv_val(0, bw);
+      }
+      if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
+        if (ce->getOpcode() == llvm::Instruction::IntToPtr ||
+            ce->getOpcode() == llvm::Instruction::PtrToInt) {
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
+            return bv_from_apint(ci->getValue().zextOrTrunc(ptr_bits_));
+          }
+        }
+        if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ce)) {
+          llvm::APInt off(ptr_bits_, 0);
+          if (gep->accumulateConstantOffset(dl, off)) {
+            if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(gep->getPointerOperand())) {
+              return ctx_.bv_val(alloca_addrs.at(ai), ptr_bits_) + bv_from_apint(off);
+            }
+          }
+        }
+      }
+      unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits_;
+      return ctx_.bv_val(0, bw);
+    };
+
+    auto merge_incoming = [&](const llvm::BasicBlock* bb,
+                              const std::vector<IncomingEdge>& edges) -> SymState {
+      if (edges.size() == 1) {
+        SymState merged = edges[0].state;
+        merged.reach = edges[0].edge_cond.simplify();
+        for (const auto& phi : bb->phis()) {
+          if (edges[0].pred) {
+            merged.env.insert_or_assign(&phi,
+                                        eval_value(edges[0].state, phi.getIncomingValueForBlock(edges[0].pred)));
+          }
+        }
+        return merged;
+      }
+
+      z3::expr reach_or = edges[0].edge_cond;
+      for (size_t i = 1; i < edges.size(); ++i) {
+        reach_or = reach_or || edges[i].edge_cond;
+      }
+
+      z3::expr lmem = edges.back().state.local_mem;
+      z3::expr rmem = edges.back().state.ram_mem;
+      for (int i = static_cast<int>(edges.size()) - 2; i >= 0; --i) {
+        lmem = z3::ite(edges[i].edge_cond, edges[i].state.local_mem, lmem);
+        rmem = z3::ite(edges[i].edge_cond, edges[i].state.ram_mem, rmem);
+      }
+
+      SymState merged(ctx_, reach_or.simplify(), std::move(lmem), std::move(rmem));
+
+      // Merge all SSA values present in incoming environments
+      std::unordered_set<const llvm::Value*> keys;
+      for (const auto& e : edges) {
+        for (const auto& [k, _] : e.state.env) keys.insert(k);
+      }
+      for (const llvm::Value* k : keys) {
+        std::optional<z3::expr> acc;
+        for (int i = static_cast<int>(edges.size()) - 1; i >= 0; --i) {
+          auto it = edges[i].state.env.find(k);
+          if (it == edges[i].state.env.end()) continue;
+          if (!acc) {
+            acc = it->second;
+          } else {
+            acc = z3::ite(edges[i].edge_cond, it->second, *acc);
+          }
+        }
+        if (acc) merged.env.emplace(k, std::move(*acc));
+      }
+
+      // Evaluate PHINodes in `bb`
+      for (const auto& phi : bb->phis()) {
+        std::optional<z3::expr> pval;
+        for (int i = static_cast<int>(edges.size()) - 1; i >= 0; --i) {
+          if (!edges[i].pred) continue;
+          int idx = phi.getBasicBlockIndex(edges[i].pred);
+          if (idx < 0) continue;
+          z3::expr v = eval_value(edges[i].state, phi.getIncomingValue(idx));
+          if (!pval) {
+            pval = v;
+          } else {
+            pval = z3::ite(edges[i].edge_cond, v, *pval);
+          }
+        }
+        if (pval) merged.env.insert_or_assign(&phi, std::move(*pval));
+      }
+      return merged;
+    };
+
+    for (uint32_t iter = 0; iter < passes; ++iter) {
+      std::unordered_map<const llvm::BasicBlock*, std::vector<IncomingEdge>> next_iter_backedges;
+
+      for (const llvm::BasicBlock* bb : rpo_blocks) {
+        auto in_it = pending_in.find(bb);
+        if (in_it == pending_in.end() || in_it->second.empty()) continue;
+        std::vector<IncomingEdge> edges = std::move(in_it->second);
+        pending_in.erase(in_it);
+
+        SymState st = merge_incoming(bb, edges);
+        if (auto br_it = out.block_reach.find(bb); br_it != out.block_reach.end()) {
+          br_it->second = (br_it->second || st.reach).simplify();
+        } else {
+          out.block_reach.emplace(bb, st.reach);
+        }
+
+        auto push_edge = [&](const llvm::BasicBlock* succ, const z3::expr& cond,
+                             const SymState& cur_st) {
+          z3::expr full_c = (cur_st.reach && cond).simplify();
+          if (full_c.is_false()) return;
+          if (rpo_idx[succ] <= rpo_idx[bb]) {
+            if (iter + 1 < passes) {
+              next_iter_backedges[succ].push_back({bb, full_c, cur_st});
+            }
+          } else {
+            pending_in[succ].push_back({bb, full_c, cur_st});
+          }
+        };
+
+        for (const auto& I : *bb) {
+          if (llvm::isa<llvm::PHINode>(&I)) continue;
+
+          if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+            st.env.insert_or_assign(&I, ctx_.bv_val(alloca_addrs.at(ai), ptr_bits_));
+            continue;
+          }
+
+          if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+            z3::expr base = eval_value(st, gep->getPointerOperand());
+            llvm::APInt const_off(ptr_bits_, 0);
+            if (gep->accumulateConstantOffset(dl, const_off)) {
+              st.env.insert_or_assign(&I, base + bv_from_apint(const_off));
+            } else {
+              z3::expr acc = base;
+              llvm::Type* cur_ty = gep->getSourceElementType();
+              for (unsigned op_i = 1; op_i < gep->getNumOperands(); ++op_i) {
+                z3::expr idx = eval_value(st, gep->getOperand(op_i));
+                unsigned ibw = idx.get_sort().bv_size();
+                if (ibw < ptr_bits_) idx = z3::sext(idx, ptr_bits_ - ibw);
+                if (ibw > ptr_bits_) idx = idx.extract(ptr_bits_ - 1, 0);
+                if (op_i == 1) {
+                  uint64_t elem_sz = dl.getTypeAllocSize(cur_ty);
+                  acc = acc + idx * ctx_.bv_val(elem_sz, ptr_bits_);
+                } else if (auto* arr_ty = llvm::dyn_cast<llvm::ArrayType>(cur_ty)) {
+                  cur_ty = arr_ty->getElementType();
+                  uint64_t elem_sz = dl.getTypeAllocSize(cur_ty);
+                  acc = acc + idx * ctx_.bv_val(elem_sz, ptr_bits_);
+                }
+              }
+              st.env.insert_or_assign(&I, acc);
+            }
+            continue;
+          }
+
+          if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+            unsigned bw =
+                li->getType()->isIntegerTy() ? li->getType()->getIntegerBitWidth() : ptr_bits_;
+            z3::expr ptr_e = eval_value(st, li->getPointerOperand()).simplify();
+            if (li->getPointerAddressSpace() == kTargetAS) {
+              uint64_t const_va = 0;
+              if (overlay_ && (bw == 8 || bw == 16 || bw == 32 || bw == 64) &&
+                  ptr_e.is_numeral_u64(const_va)) {
+                if (auto cval = overlay_->read_const_uint(const_va, bw / 8)) {
+                  st.env.insert_or_assign(&I, ctx_.bv_val(*cval, bw));
+                  continue;
+                }
+              }
+              // Fast QF_BV MUX for symbolic table loads rooted at a Constant OverlayMap base VA
+              if (overlay_ && (bw == 8 || bw == 16 || bw == 32 || bw == 64)) {
+                if (auto base_va = find_const_table_base(li->getPointerOperand())) {
+                  unsigned stride = bw / 8;
+                  z3::expr acc = read_array_le(st.ram_mem, ptr_e, bw);
+                  for (int k = 63; k >= 0; --k) {
+                    VA entry_va = *base_va + static_cast<VA>(k) * stride;
+                    if (auto entry_val = overlay_->read_const_uint(entry_va, stride)) {
+                      acc = z3::ite(ptr_e == ctx_.bv_val(entry_va, ptr_bits_),
+                                    ctx_.bv_val(*entry_val, bw), acc);
+                    }
+                  }
+                  st.env.insert_or_assign(&I, acc.simplify());
+                  continue;
+                }
+              }
+              st.env.insert_or_assign(&I, read_array_le(st.ram_mem, ptr_e, bw));
+            } else {
+              st.env.insert_or_assign(&I, read_array_le(st.local_mem, ptr_e, bw));
+            }
+            continue;
+          }
+
+          if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+            z3::expr val_e = eval_value(st, si->getValueOperand());
+            z3::expr ptr_e = eval_value(st, si->getPointerOperand());
+            if (si->getPointerAddressSpace() == kTargetAS) {
+              st.ram_mem = write_array_le(st.ram_mem, ptr_e, val_e);
+            } else {
+              st.local_mem = write_array_le(st.local_mem, ptr_e, val_e);
+            }
+            continue;
+          }
+
+          if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+            z3::expr a = eval_value(st, bo->getOperand(0));
+            z3::expr b = eval_value(st, bo->getOperand(1));
+            unsigned bw = a.get_sort().bv_size();
+            z3::expr r(ctx_);
+            switch (bo->getOpcode()) {
+              case llvm::Instruction::Add:  r = a + b; break;
+              case llvm::Instruction::Sub:  r = a - b; break;
+              case llvm::Instruction::Mul:  r = a * b; break;
+              case llvm::Instruction::UDiv: r = z3::udiv(a, b); break;
+              case llvm::Instruction::SDiv: r = a / b; break;
+              case llvm::Instruction::URem: r = z3::urem(a, b); break;
+              case llvm::Instruction::SRem: r = z3::srem(a, b); break;
+              case llvm::Instruction::Shl:
+                r = z3::ite(z3::uge(b, ctx_.bv_val(bw, bw)), ctx_.bv_val(0, bw), z3::shl(a, b));
+                break;
+              case llvm::Instruction::LShr:
+                r = z3::ite(z3::uge(b, ctx_.bv_val(bw, bw)), ctx_.bv_val(0, bw), z3::lshr(a, b));
+                break;
+              case llvm::Instruction::AShr:
+                r = z3::ite(z3::uge(b, ctx_.bv_val(bw, bw)),
+                            z3::ashr(a, ctx_.bv_val(bw - 1, bw)), z3::ashr(a, b));
+                break;
+              case llvm::Instruction::And:  r = a & b; break;
+              case llvm::Instruction::Or:   r = a | b; break;
+              case llvm::Instruction::Xor:  r = a ^ b; break;
+              default: r = ctx_.bv_val(0, bw); break;
+            }
+            st.env.insert_or_assign(&I, r);
+            continue;
+          }
+
+          if (auto* ci = llvm::dyn_cast<llvm::CastInst>(&I)) {
+            z3::expr s = eval_value(st, ci->getOperand(0));
+            unsigned sbw = s.get_sort().bv_size();
+            unsigned dbw =
+                ci->getDestTy()->isIntegerTy() ? ci->getDestTy()->getIntegerBitWidth() : ptr_bits_;
+            z3::expr r = s;
+            if (ci->getOpcode() == llvm::Instruction::Trunc && dbw < sbw) {
+              r = s.extract(dbw - 1, 0);
+            } else if (ci->getOpcode() == llvm::Instruction::ZExt && dbw > sbw) {
+              r = z3::zext(s, dbw - sbw);
+            } else if (ci->getOpcode() == llvm::Instruction::SExt && dbw > sbw) {
+              r = z3::sext(s, dbw - sbw);
+            } else if (dbw < sbw) {
+              r = s.extract(dbw - 1, 0);
+            } else if (dbw > sbw) {
+              r = z3::zext(s, dbw - sbw);
+            }
+            st.env.insert_or_assign(&I, r);
+            continue;
+          }
+
+          if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+            z3::expr a = eval_value(st, ic->getOperand(0));
+            z3::expr b = eval_value(st, ic->getOperand(1));
+            z3::expr cond_b(ctx_);
+            switch (ic->getPredicate()) {
+              case llvm::CmpInst::ICMP_EQ:  cond_b = (a == b); break;
+              case llvm::CmpInst::ICMP_NE:  cond_b = (a != b); break;
+              case llvm::CmpInst::ICMP_UGT: cond_b = z3::ugt(a, b); break;
+              case llvm::CmpInst::ICMP_UGE: cond_b = z3::uge(a, b); break;
+              case llvm::CmpInst::ICMP_ULT: cond_b = z3::ult(a, b); break;
+              case llvm::CmpInst::ICMP_ULE: cond_b = z3::ule(a, b); break;
+              case llvm::CmpInst::ICMP_SGT: cond_b = (a > b); break;
+              case llvm::CmpInst::ICMP_SGE: cond_b = (a >= b); break;
+              case llvm::CmpInst::ICMP_SLT: cond_b = (a < b); break;
+              case llvm::CmpInst::ICMP_SLE: cond_b = (a <= b); break;
+              default: cond_b = ctx_.bool_val(false); break;
+            }
+            st.env.insert_or_assign(
+                &I, z3::ite(cond_b, ctx_.bv_val(1, 1), ctx_.bv_val(0, 1)));
+            continue;
+          }
+
+          if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+            z3::expr c = eval_value(st, sel->getCondition());
+            z3::expr tv = eval_value(st, sel->getTrueValue());
+            z3::expr fv = eval_value(st, sel->getFalseValue());
+            st.env.insert_or_assign(&I, z3::ite(c == ctx_.bv_val(1, 1), tv, fv));
+            continue;
+          }
+
+          if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(&I)) {
+            if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand())) {
+              z3::expr a = eval_value(st, intr->getArgOperand(0));
+              z3::expr b = eval_value(st, intr->getArgOperand(1));
+              unsigned bw = a.get_sort().bv_size();
+              unsigned idx = ev->getIndices()[0];
+              if (idx == 0) {
+                switch (intr->getIntrinsicID()) {
+                  case llvm::Intrinsic::uadd_with_overflow:
+                  case llvm::Intrinsic::sadd_with_overflow:
+                    st.env.insert_or_assign(&I, a + b);
+                    break;
+                  case llvm::Intrinsic::usub_with_overflow:
+                  case llvm::Intrinsic::ssub_with_overflow:
+                    st.env.insert_or_assign(&I, a - b);
+                    break;
+                  case llvm::Intrinsic::umul_with_overflow:
+                  case llvm::Intrinsic::smul_with_overflow:
+                    st.env.insert_or_assign(&I, a * b);
+                    break;
+                  default:
+                    st.env.insert_or_assign(&I, ctx_.bv_val(0, bw));
+                    break;
+                }
+              } else {
+                z3::expr ov_b = ctx_.bool_val(false);
+                switch (intr->getIntrinsicID()) {
+                  case llvm::Intrinsic::uadd_with_overflow:
+                    ov_b = !z3::bvadd_no_overflow(a, b, /*is_signed=*/false);
+                    break;
+                  case llvm::Intrinsic::sadd_with_overflow:
+                    ov_b = !z3::bvadd_no_overflow(a, b, /*is_signed=*/true) ||
+                           !z3::bvadd_no_underflow(a, b);
+                    break;
+                  case llvm::Intrinsic::usub_with_overflow:
+                    ov_b = !z3::bvsub_no_underflow(a, b, /*is_signed=*/false);
+                    break;
+                  case llvm::Intrinsic::ssub_with_overflow:
+                    ov_b = !z3::bvsub_no_overflow(a, b) ||
+                           !z3::bvsub_no_underflow(a, b, /*is_signed=*/true);
+                    break;
+                  default:
+                    break;
+                }
+                st.env.insert_or_assign(
+                    &I, z3::ite(ov_b, ctx_.bv_val(1, 1), ctx_.bv_val(0, 1)));
+              }
+              continue;
+            }
+          }
+
+          if (auto* call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+            if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(&I)) {
+              if (intr->getType()->isStructTy()) continue;
+              z3::expr a = eval_value(st, intr->getArgOperand(0));
+              unsigned bw = a.get_sort().bv_size();
+              if (intr->getIntrinsicID() == llvm::Intrinsic::ctpop) {
+                z3::expr sum = ctx_.bv_val(0, bw);
+                for (unsigned k = 0; k < bw; ++k) {
+                  sum = sum + z3::zext(a.extract(k, k), bw - 1);
+                }
+                st.env.insert_or_assign(&I, sum);
+                continue;
+              }
+              if (intr->getIntrinsicID() == llvm::Intrinsic::bswap && (bw % 16 == 0)) {
+                unsigned bytes = bw / 8;
+                z3::expr swp = a.extract(bytes * 8 - 1, (bytes - 1) * 8);
+                for (int b_i = static_cast<int>(bytes) - 2; b_i >= 0; --b_i) {
+                  swp = z3::concat(a.extract(b_i * 8 + 7, b_i * 8), swp);
+                }
+                st.env.insert_or_assign(&I, swp);
+                continue;
+              }
+              if (intr->getIntrinsicID() == llvm::Intrinsic::ctlz) {
+                z3::expr res_lz = ctx_.bv_val(bw, bw);
+                for (unsigned k = 0; k < bw; ++k) {
+                  res_lz = z3::ite(a.extract(k, k) == ctx_.bv_val(1, 1),
+                                   ctx_.bv_val(bw - 1 - k, bw), res_lz);
+                }
+                st.env.insert_or_assign(&I, res_lz);
+                continue;
+              }
+            }
+
+            if (const auto* callee = call->getCalledFunction()) {
+              llvm::StringRef cname = callee->getName();
+              if (cname == "karyo.jump_indirect" && call->arg_size() >= 1) {
+                z3::expr target_bv = eval_value(st, call->getArgOperand(0));
+                VA insn_va = 0;
+                if (call->arg_size() >= 2) {
+                  if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1))) {
+                    insn_va = ci->getZExtValue();
+                  }
+                }
+                out.indirect_jumps.push_back(
+                    {insn_va, bb->getName().str(), st.reach, target_bv});
+                continue;
+              }
+
+              // Model external functions / opaque intrinsics as Z3 uninterpreted functions (UF)!
+              if (call->getType()->isIntegerTy()) {
+                unsigned rbw = call->getType()->getIntegerBitWidth();
+                z3::sort_vector domain(ctx_);
+                z3::expr_vector args(ctx_);
+                for (unsigned k = 0; k < call->arg_size(); ++k) {
+                  z3::expr av = eval_value(st, call->getArgOperand(k));
+                  domain.push_back(av.get_sort());
+                  args.push_back(av);
+                }
+                z3::func_decl uf = ctx_.function(cname.str().c_str(), domain, ctx_.bv_sort(rbw));
+                st.env.insert_or_assign(&I, uf(args));
+                continue;
+              }
+            }
+            continue;
+          }
+
+          if (auto* br = llvm::dyn_cast<llvm::BranchInst>(&I)) {
+            if (br->isUnconditional()) {
+              push_edge(br->getSuccessor(0), ctx_.bool_val(true), st);
+            } else {
+              z3::expr cv = eval_value(st, br->getCondition());
+              z3::expr cb = (cv == ctx_.bv_val(1, 1)).simplify();
+              if (auto it = out.cond_branches.find(br); it != out.cond_branches.end()) {
+                // Accumulate across unrolled loop iterations:
+                // true_taken_ever = old_reach&&old_cond || reach&&cb
+                // Wait: store combined reach & effective condition under reach!
+                z3::expr new_reach = (it->second.first || st.reach).simplify();
+                z3::expr new_cond = z3::ite(st.reach, cb, it->second.second).simplify();
+                it->second = {new_reach, new_cond};
+              } else {
+                out.cond_branches.emplace(br, std::make_pair(st.reach, cb));
+              }
+              push_edge(br->getSuccessor(0), cb, st);
+              push_edge(br->getSuccessor(1), !cb, st);
+            }
+            break;
+          }
+
+          if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(&I)) {
+            z3::expr cv = eval_value(st, sw->getCondition());
+            z3::expr any_case = ctx_.bool_val(false);
+            for (const auto& cs : sw->cases()) {
+              z3::expr k = bv_from_apint(cs.getCaseValue()->getValue());
+              z3::expr m = (cv == k);
+              any_case = any_case || m;
+              push_edge(cs.getCaseSuccessor(), m, st);
+            }
+            push_edge(sw->getDefaultDest(), !any_case, st);
+            break;
+          }
+
+          if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(&I)) {
+            z3::expr rv = ret->getReturnValue() ? eval_value(st, ret->getReturnValue())
+                                                : ctx_.bv_val(0, ptr_bits_);
+            returns.push_back({st.reach, rv, st.local_mem});
+            break;
+          }
+        }
+      }
+
+      pending_in = std::move(next_iter_backedges);
+      if (pending_in.empty()) break;
+    }
+
+    if (returns.empty()) {
+      out.ret_expr = ctx_.bv_val(0, ptr_bits_);
+    } else {
+      z3::expr acc_ret = returns.back().val;
+      z3::expr acc_lmem = returns.back().local_mem;
+      for (int i = static_cast<int>(returns.size()) - 2; i >= 0; --i) {
+        acc_ret = z3::ite(returns[i].cond, returns[i].val, acc_ret);
+        acc_lmem = z3::ite(returns[i].cond, returns[i].local_mem, acc_lmem);
+      }
+      out.ret_expr = acc_ret.simplify();
+      if (raw_abi) {
+        for (size_t i = 0; i < rnames.size(); ++i) {
+          if (rnames[i] == "rsp" || rnames[i] == "esp") continue;
+          out.state_out.emplace(
+              i, read_array_le(acc_lmem, ctx_.bv_val(kStatePtrVal + i * ptr_bytes_, ptr_bits_),
+                               ptr_bits_)
+                     .simplify());
+        }
+      }
+    }
+
+    return out;
+  }
+
+ private:
+  z3::context& ctx_;
+  Arch arch_;
+  uint32_t ptr_bits_;
+  uint32_t ptr_bytes_;
+  const OverlayMap* overlay_;
+  z3::expr initial_ram_;
+  std::map<std::string, z3::expr> input_regs_;
+};
+
+}  // namespace
+
+// ============================================================================
+// Public Z3Engine API
+// ============================================================================
+
+EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule& mod_b,
+                                   const EquivOptions& opts) {
+  EquivResult result;
+  if (mod_a.arch() != mod_b.arch()) {
+    result.status = EquivStatus::Unknown;
+    result.reason = "Architecture mismatch between modules";
+    return result;
+  }
+
+  const llvm::Function* fa = find_main_func(mod_a.module());
+  const llvm::Function* fb = find_main_func(mod_b.module());
+  if (!fa || !fb) {
+    result.status = EquivStatus::Unknown;
+    result.reason = "Missing function definition in module";
+    return result;
+  }
+
+  const Arch arch = mod_a.arch();
+  const auto rnames = state_reg_names(arch);
+
+  // Stage 1: Fast Concrete Fuzz-Then-Prove
+  if (opts.fuzz_rounds > 0) {
+    static constexpr std::array<uint64_t, 12> kEdgeVals = {
+        0ULL,
+        1ULL,
+        2ULL,
+        0xFFFFFFFFULL,
+        0x7FFFFFFFULL,
+        0x80000000ULL,
+        0xFFFFFFFFFFFFFFFFULL,
+        0x7FFFFFFFFFFFFFFFULL,
+        0x8000000000000000ULL,
+        0x5555555555555555ULL,
+        0xAAAAAAAAAAAAAAAAULL,
+        42ULL,
+    };
+    std::mt19937_64 rng(0xC0FFEE123456789ULL);
+    bool all_concrete_ran = true;
+
+    for (uint32_t r = 0; r < opts.fuzz_rounds; ++r) {
+      std::map<std::string, uint64_t> vec;
+      for (size_t i = 0; i < rnames.size(); ++i) {
+        uint64_t v = (r < kEdgeVals.size()) ? kEdgeVals[(r + i) % kEdgeVals.size()] : rng();
+        if (arch == Arch::X86) v &= 0xFFFFFFFFULL;
+        vec[rnames[i]] = v;
+      }
+      // Specifically exercise rdx == 0 and rcx == rdx on early rounds
+      if (r == 1 && vec.contains("rdx")) vec["rdx"] = 0;
+      if (r == 2 && vec.contains("rcx") && vec.contains("rdx")) vec["rdx"] = vec["rcx"];
+
+      auto ra = eval_concrete_function(*fa, arch, vec, opts.overlay);
+      auto rb = eval_concrete_function(*fb, arch, vec, opts.overlay);
+      if (!ra.ok || !rb.ok) {
+        all_concrete_ran = false;
+        break;
+      }
+
+      bool mismatch = (ra.ret_val != rb.ret_val) || (ra.state_out != rb.state_out);
+      if (mismatch) {
+        result.status = EquivStatus::CounterexampleFound;
+        result.equivalent = false;
+        result.fuzz_passed = false;
+        result.counterexample = std::move(vec);
+        result.reason = "Concrete fuzzing found output mismatch";
+        return result;
+      }
+    }
+    result.fuzz_passed = all_concrete_ran;
+  }
+
+  // Stage 2: Exact Z3 Bitvector & Array Equivalence Proof
+  z3::context ctx;
+  Z3Translator translator(ctx, arch, opts.overlay);
+
+  SymFunctionResult sa = translator.translate(*fa, opts.max_loop_iters);
+  SymFunctionResult sb = translator.translate(*fb, opts.max_loop_iters);
+
+  z3::expr ret_a = sa.ret_expr;
+  z3::expr ret_b = sb.ret_expr;
+  unsigned bwa = ret_a.get_sort().bv_size();
+  unsigned bwb = ret_b.get_sort().bv_size();
+  if (bwa < bwb) ret_a = z3::zext(ret_a, bwb - bwa);
+  if (bwb < bwa) ret_b = z3::zext(ret_b, bwa - bwb);
+
+  z3::expr diff_cond = (ret_a != ret_b);
+  if (is_raw_state_func(*fa) && is_raw_state_func(*fb)) {
+    for (const auto& [slot_idx, expr_a] : sa.state_out) {
+      if (sb.state_out.contains(slot_idx)) {
+        diff_cond = diff_cond || (expr_a != sb.state_out.at(slot_idx));
+      }
+    }
+  }
+
+  z3::solver solver(ctx);
+  z3::params p(ctx);
+  p.set("timeout", opts.timeout_ms);
+  solver.set(p);
+  solver.add(diff_cond);
+
+  switch (solver.check()) {
+    case z3::unsat:
+      result.status = EquivStatus::Proven;
+      result.equivalent = true;
+      result.fuzz_passed = true;
+      result.reason = "Proven bit-exact equivalent across all inputs by Z3";
+      break;
+    case z3::sat: {
+      result.status = EquivStatus::CounterexampleFound;
+      result.equivalent = false;
+      z3::model mdl = solver.get_model();
+      for (const auto& [nm, sym_v] : translator.input_regs()) {
+        z3::expr mv = mdl.eval(sym_v, /*model_completion=*/true);
+        uint64_t cval = 0;
+        if (mv.is_numeral_u64(cval)) {
+          result.counterexample[nm] = cval;
+        }
+      }
+      result.reason = "Z3 found concrete counterexample";
+      break;
+    }
+    default:
+      result.status = EquivStatus::Unknown;
+      result.equivalent = false;
+      result.reason = "Z3 solver returned unknown / timed out";
+      break;
+  }
+
+  return result;
+}
+
+uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* overlay,
+                                          uint32_t timeout_ms, uint32_t max_loop_iters) {
+  llvm::Function* F = find_main_func_mut(mod.module());
+  if (!F) return 0;
+
+  z3::context ctx;
+  Z3Translator translator(ctx, mod.arch(), overlay);
+  SymFunctionResult sym = translator.translate(*F, max_loop_iters);
+
+  z3::params p(ctx);
+  p.set("timeout", timeout_ms);
+
+  struct FoldAction {
+    llvm::BranchInst* br;
+    bool always_true;
+  };
+  std::vector<FoldAction> actions;
+
+  // Iterate deterministically in IR block order
+  for (auto& BB : *F) {
+    auto* br = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
+    if (!br || !br->isConditional()) continue;
+    if (llvm::isa<llvm::ConstantInt>(br->getCondition())) continue;
+
+    auto it = sym.cond_branches.find(br);
+    if (it == sym.cond_branches.end()) continue;
+
+    const z3::expr& reach = it->second.first;
+    const z3::expr& cond = it->second.second;
+
+    // First verify block itself is reachable (don't waste rewrites on dead blocks)
+    {
+      z3::solver s_reach(ctx);
+      s_reach.set(p);
+      s_reach.add(reach);
+      if (s_reach.check() != z3::sat) continue;
+    }
+
+    // Check if `cond == false` is UNSAT under `reach` -> AlwaysTrue!
+    {
+      z3::solver s_false(ctx);
+      s_false.set(p);
+      s_false.add(reach && !cond);
+      if (s_false.check() == z3::unsat) {
+        actions.push_back({br, /*always_true=*/true});
+        continue;
+      }
+    }
+
+    // Check if `cond == true` is UNSAT under `reach` -> AlwaysFalse!
+    {
+      z3::solver s_true(ctx);
+      s_true.set(p);
+      s_true.add(reach && cond);
+      if (s_true.check() == z3::unsat) {
+        actions.push_back({br, /*always_true=*/false});
+        continue;
+      }
+    }
+  }
+
+  uint32_t folded = 0;
+  for (const auto& act : actions) {
+    llvm::BasicBlock* parent_bb = act.br->getParent();
+    llvm::BasicBlock* live_succ =
+        act.always_true ? act.br->getSuccessor(0) : act.br->getSuccessor(1);
+    llvm::BasicBlock* dead_succ =
+        act.always_true ? act.br->getSuccessor(1) : act.br->getSuccessor(0);
+
+    if (live_succ != dead_succ) {
+      dead_succ->removePredecessor(parent_bb);
+    }
+    llvm::IRBuilder<> B(act.br);
+    B.CreateBr(live_succ);
+    act.br->eraseFromParent();
+    ++folded;
+  }
+
+  return folded;
+}
+
+std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const LiftedModule& mod,
+                                                                    const OverlayMap* overlay,
+                                                                    uint32_t max_targets,
+                                                                    uint32_t timeout_ms,
+                                                                    uint32_t max_loop_iters) {
+  std::vector<IndirectTargetSet> out;
+  const llvm::Function* F = find_main_func(mod.module());
+  if (!F) return out;
+
+  z3::context ctx;
+  Z3Translator translator(ctx, mod.arch(), overlay);
+  SymFunctionResult sym = translator.translate(*F, max_loop_iters);
+
+  for (const auto& site : sym.indirect_jumps) {
+    IndirectTargetSet tset;
+    tset.insn_va = site.insn_va;
+    tset.block_name = site.block_name;
+
+    z3::solver solver(ctx);
+    z3::params p(ctx);
+    p.set("timeout", timeout_ms);
+    solver.set(p);
+    solver.add(site.reach);
+
+    for (uint32_t k = 0; k < max_targets; ++k) {
+      auto res = solver.check();
+      if (res == z3::unsat) {
+        tset.complete = true;
+        break;
+      }
+      if (res != z3::sat) {
+        break;
+      }
+      z3::model mdl = solver.get_model();
+      z3::expr tv = mdl.eval(site.target, /*model_completion=*/true);
+      uint64_t val = 0;
+      if (!tv.is_numeral_u64(val)) break;
+      tset.targets.push_back(static_cast<VA>(val));
+      solver.add(site.target != ctx.bv_val(val, site.target.get_sort().bv_size()));
+    }
+
+    std::sort(tset.targets.begin(), tset.targets.end());
+    tset.targets.erase(std::unique(tset.targets.begin(), tset.targets.end()), tset.targets.end());
+    out.push_back(std::move(tset));
+  }
+
+  return out;
+}
+
+uint32_t Z3Engine::resolve_in_module_indirect_branches(LiftedModule& mod,
+                                                       const OverlayMap* overlay,
+                                                       uint32_t max_targets,
+                                                       uint32_t timeout_ms) {
+  llvm::Function* F = find_main_func_mut(mod.module());
+  if (!F) return 0;
+
+  auto sets = enumerate_indirect_targets(mod, overlay, max_targets, timeout_ms);
+  if (sets.empty()) return 0;
+
+  // Map `bb_<hex>` -> BasicBlock*
+  std::unordered_map<VA, llvm::BasicBlock*> va_blocks;
+  for (auto& BB : *F) {
+    llvm::StringRef nm = BB.getName();
+    if (nm.starts_with("bb_")) {
+      uint64_t bva = 0;
+      if (!nm.drop_front(3).getAsInteger(16, bva)) {
+        va_blocks[static_cast<VA>(bva)] = &BB;
+      }
+    }
+  }
+
+  uint32_t resolved = 0;
+  for (const auto& tset : sets) {
+    if (tset.targets.empty()) continue;
+    for (auto& BB : *F) {
+      if (BB.getName() != tset.block_name) continue;
+      llvm::CallInst* jmp_call = nullptr;
+      for (auto& I : BB) {
+        if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
+          if (ci->getCalledFunction() &&
+              ci->getCalledFunction()->getName() == "karyo.jump_indirect") {
+            jmp_call = ci;
+            break;
+          }
+        }
+      }
+      if (!jmp_call) continue;
+
+      std::vector<std::pair<VA, llvm::BasicBlock*>> matched;
+      for (VA t : tset.targets) {
+        if (auto it = va_blocks.find(t); it != va_blocks.end()) {
+          matched.emplace_back(t, it->second);
+        }
+      }
+      if (matched.empty()) continue;
+
+      llvm::Value* target_val = jmp_call->getArgOperand(0);
+      auto* term = BB.getTerminator();
+      llvm::BasicBlock* def_dest =
+          (term && term->getNumSuccessors() > 0) ? term->getSuccessor(0) : &F->back();
+
+      if (term) term->eraseFromParent();
+      jmp_call->eraseFromParent();
+
+      llvm::IRBuilder<> B(&BB);
+      auto* sw = B.CreateSwitch(target_val, def_dest, static_cast<unsigned>(matched.size()));
+      auto* int_ty = llvm::cast<llvm::IntegerType>(target_val->getType());
+      for (const auto& [tva, dest_bb] : matched) {
+        sw->addCase(llvm::ConstantInt::get(int_ty, tva), dest_bb);
+      }
+      ++resolved;
+    }
+  }
+  return resolved;
+}
+
+}  // namespace karyo

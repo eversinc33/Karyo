@@ -1,0 +1,178 @@
+#include <gtest/gtest.h>
+#include <karyo/disasm.hpp>
+#include <karyo/llvm_lifter.hpp>
+#include <karyo/overlay.hpp>
+#include <karyo/project.hpp>
+#include <karyo/z3_engine.hpp>
+
+#include <cstring>
+#include <filesystem>
+#include <vector>
+
+TEST(Phase3Z3Test, VerifyEquivProvesMBAAndCatches64BitMagicCornerCase) {
+  // Function A: MBA `(rcx ^ rdx) + 2*(rcx & rdx)`
+  std::vector<uint8_t> mba_code = {
+      0x48, 0x89, 0xC8,        // mov rax, rcx
+      0x48, 0x31, 0xD0,        // xor rax, rdx
+      0x49, 0x89, 0xCA,        // mov r10, rcx
+      0x49, 0x21, 0xD2,        // and r10, rdx
+      0x49, 0xD1, 0xE2,        // shl r10, 1
+      0x4C, 0x01, 0xD0,        // add rax, r10
+      0xC3,                    // ret
+  };
+  // Function B: Clean `lea rax, [rcx + rdx]; ret`
+  std::vector<uint8_t> clean_code = {
+      0x48, 0x8D, 0x04, 0x11,  // lea rax, [rcx + rdx]
+      0xC3,
+  };
+
+  karyo::OverlayMap ov_a, ov_b;
+  ov_a.add_region(0x140001000ULL, mba_code, karyo::MemoryMutability::Constant);
+  ov_b.add_region(0x140001000ULL, clean_code, karyo::MemoryMutability::Constant);
+
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+
+  auto mod_a = lifter.lift_cfg(dis.build_cfg(ov_a, 0x140001000ULL), ov_a, "mba");
+  auto mod_b = lifter.lift_cfg(dis.build_cfg(ov_b, 0x140001000ULL), ov_b, "clean");
+
+  auto proof = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  EXPECT_TRUE(proof.equivalent) << proof.reason;
+  EXPECT_EQ(proof.status, karyo::EquivStatus::Proven);
+  EXPECT_TRUE(proof.fuzz_passed);
+
+  // Function C: Subtly buggy rewrite that only diverges when rcx == 0xDEADBEEF13370000ULL
+  // (1-in-2^64 corner case that random fuzzing passes, proving Stage 2 Z3 catches it!):
+  //   movabs r10, 0xDEADBEEF13370000  (49 ba 00 00 37 13 ef be ad de)
+  //   cmp rcx, r10                    (4c 39 d1)
+  //   je bug                          (74 05)
+  //   lea rax, [rcx + rdx]            (48 8d 04 11)
+  //   ret                             (c3)
+  // bug:
+  //   xor eax, eax                    (31 c0)
+  //   ret                             (c3)
+  std::vector<uint8_t> buggy_code = {
+      0x49, 0xBA, 0x00, 0x00, 0x37, 0x13, 0xEF, 0xBE, 0xAD, 0xDE,
+      0x4C, 0x39, 0xD1,
+      0x74, 0x05,
+      0x48, 0x8D, 0x04, 0x11,
+      0xC3,
+      0x31, 0xC0,
+      0xC3,
+  };
+  karyo::OverlayMap ov_c;
+  ov_c.add_region(0x140001000ULL, buggy_code, karyo::MemoryMutability::Constant);
+  auto mod_c = lifter.lift_cfg(dis.build_cfg(ov_c, 0x140001000ULL), ov_c, "buggy");
+
+  auto refute = karyo::Z3Engine::verify_equiv(*mod_b, *mod_c);
+  EXPECT_FALSE(refute.equivalent);
+  EXPECT_EQ(refute.status, karyo::EquivStatus::CounterexampleFound);
+  EXPECT_TRUE(refute.fuzz_passed);  // Random fuzzing missed the 64-bit magic, Z3 caught it!
+  ASSERT_TRUE(refute.counterexample.contains("rcx"));
+  EXPECT_EQ(refute.counterexample.at("rcx"), 0xDEADBEEF13370000ULL);
+}
+
+TEST(Phase3Z3Test, OpaquePredicatePassEliminatesConsecutiveProductParityBranch) {
+  // Number-theoretic opaque predicate: `(rcx * (rcx + 1)) & 1 != 0` is ALWAYS FALSE!
+  //   lea rax, [rcx + 1]        (48 8d 41 01)
+  //   imul rax, rcx             (48 0f af c1)
+  //   test al, 1                (a8 01)
+  //   jnz bogus                 (75 05)
+  //   lea rax, [rcx + 7]        (48 8d 41 07)
+  //   ret                       (c3)
+  // bogus:
+  //   mov eax, 0xdead           (b8 ad de 00 00)
+  //   ret                       (c3)
+  std::vector<uint8_t> code = {
+      0x48, 0x8D, 0x41, 0x01,
+      0x48, 0x0F, 0xAF, 0xC1,
+      0xA8, 0x01,
+      0x75, 0x05,
+      0x48, 0x8D, 0x41, 0x07,
+      0xC3,
+      0xB8, 0xAD, 0xDE, 0x00, 0x00,
+      0xC3,
+  };
+
+  karyo::OverlayMap ov;
+  ov.add_region(0x140001000ULL, code, karyo::MemoryMutability::Constant);
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  auto cfg = dis.build_cfg(ov, 0x140001000ULL);
+  ASSERT_EQ(cfg.blocks.size(), 3u);
+
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  karyo::LiftOptions baseline_opts;
+  baseline_opts.opt_pipeline = "default<O2>";
+  auto before = lifter.lift_cfg(cfg, ov, "opaque_before", baseline_opts);
+
+  karyo::LiftOptions z3_opts;
+  z3_opts.opt_pipeline = "mem2reg,instcombine,z3_opaque_pred,simplifycfg,adce,instcombine";
+  auto after = lifter.lift_cfg(cfg, ov, "opaque_after", z3_opts);
+
+  std::string err;
+  ASSERT_TRUE(after->verify(&err)) << err;
+  // Dead 0xdead (57005) block is completely eliminated!
+  EXPECT_EQ(after->to_ir_string().find("57005"), std::string::npos) << after->to_ir_string();
+  EXPECT_EQ(after->metrics().block_count, 1u) << after->to_ir_string();
+
+  // Prove before and after are bit-exact equivalent!
+  auto proof = karyo::Z3Engine::verify_equiv(*before, *after);
+  EXPECT_TRUE(proof.equivalent) << proof.reason;
+}
+
+TEST(Phase3Z3Test, InterleavedIndirectJumpTableCFGRecovery) {
+  // Jump-table dispatch at 0x140001000 with 4 targets stored at 0x140002000:
+  //   0x140001000: and ecx, 3                     (83 e1 03)
+  //   0x140001003: movabs r10, 0x140002000        (49 ba 00 20 00 40 01 00 00 00)
+  //   0x14000100d: mov rax, [r10 + rcx*8]         (49 8b 04 ca)
+  //   0x140001011: jmp rax                        (ff e0)
+  // Targets at 0x140001030, 0x140001040, 0x140001050, 0x140001060:
+  std::vector<uint8_t> text(0x80, 0xCC);
+  std::vector<uint8_t> dispatch = {
+      0x83, 0xE1, 0x03,
+      0x49, 0xBA, 0x00, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,
+      0x49, 0x8B, 0x04, 0xCA,
+      0xFF, 0xE0,
+  };
+  std::memcpy(text.data(), dispatch.data(), dispatch.size());
+
+  auto put_case = [&](size_t off, uint8_t val) {
+    uint8_t c[6] = {0xB8, val, 0x00, 0x00, 0x00, 0xC3};  // mov eax, val; ret
+    std::memcpy(text.data() + off, c, 6);
+  };
+  put_case(0x30, 11);
+  put_case(0x40, 22);
+  put_case(0x50, 33);
+  put_case(0x60, 44);
+
+  std::vector<uint8_t> jtable(32, 0);
+  uint64_t targets[4] = {0x140001030ULL, 0x140001040ULL, 0x140001050ULL, 0x140001060ULL};
+  std::memcpy(jtable.data(), targets, sizeof(targets));
+
+  auto ws_dir = std::filesystem::temp_directory_path() / "karyo_test_z3_jtable.karyo";
+  std::filesystem::remove_all(ws_dir);
+
+  auto proj = karyo::Project::from_raw_code(karyo::Arch::X86_64, 0x140000000ULL, 0x140001000ULL,
+                                            text, ws_dir.string());
+  karyo::OverlayMap ov = proj->image().clone_overlay();
+  ov.add_region(0x140002000ULL, jtable, karyo::MemoryMutability::Constant, "jump_table");
+
+  // Static CFG has only 1 block with an unresolved indirect jump
+  auto static_cfg = proj->build_cfg(0x140001000ULL, &ov);
+  EXPECT_EQ(static_cfg.blocks.size(), 1u);
+  EXPECT_EQ(static_cfg.unresolved_indirect_blocks.size(), 1u);
+
+  // Interleaved Z3 recovery discovers all 4 targets and re-lifts into SwitchInst!
+  auto rep = proj->resolve_indirect_jumps(0x140001000ULL, &ov);
+  EXPECT_EQ(rep.cfg.blocks.size(), 5u);
+  EXPECT_TRUE(rep.cfg.unresolved_indirect_blocks.empty());
+  ASSERT_TRUE(rep.resolved_edges.contains(0x140001011ULL));
+  EXPECT_EQ(rep.resolved_edges.at(0x140001011ULL).size(), 4u);
+
+  std::string err;
+  ASSERT_TRUE(rep.module->verify(&err)) << err;
+  EXPECT_NE(rep.module->to_ir_string().find("switch"), std::string::npos)
+      << rep.module->to_ir_string();
+
+  std::filesystem::remove_all(ws_dir);
+}

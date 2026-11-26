@@ -21,6 +21,7 @@ find_package(zydis REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
+pkg_check_modules(Z3 REQUIRED IMPORTED_TARGET z3)
 
 # ---------------------------------------------------------------------------
 # Vendored minimal Ghidra SLEIGH (libsla)
@@ -37,6 +38,7 @@ add_library(karyo_core STATIC
   src/disasm.cpp
   src/sleigh_engine.cpp
   src/llvm_lifter.cpp
+  src/z3_engine.cpp
   src/workspace.cpp
   src/project.cpp
 )
@@ -70,6 +72,7 @@ target_link_libraries(karyo_core
     Zydis::Zydis
     SQLite::SQLite3
     PkgConfig::ZSTD
+    PkgConfig::Z3
     ${KARYO_LLVM_LIBS}
 )
 
@@ -106,6 +109,7 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_sleigh_and_llvm.cpp
     tests/cpp/test_workspace_experiments.cpp
     tests/cpp/test_phase2_passes_and_patcher.cpp
+    tests/cpp/test_phase3_z3_engine.cpp
   )
   target_link_libraries(karyo_tests PRIVATE karyo_core GTest::gtest_main)
   include(GoogleTest)

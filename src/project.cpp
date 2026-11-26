@@ -99,6 +99,63 @@ std::unique_ptr<LiftedModule> Project::lift_function(VA va, const OverlayMap* ov
   return mod;
 }
 
+IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* overlay,
+                                                      const LiftOptions& opts, uint32_t max_iters,
+                                                      uint32_t max_targets) {
+  const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
+  auto fi = workspace_->get_function(va);
+  std::string name;
+  if (fi) {
+    name = fi->name;
+  } else {
+    std::ostringstream oss;
+    oss << "sub_" << std::hex << va;
+    name = oss.str();
+  }
+
+  IndirectResolveReport rep;
+  for (uint32_t iter = 0; iter < max_iters; ++iter) {
+    rep.iterations = iter + 1;
+    rep.cfg = disasm_->build_cfg(mem, va, rep.resolved_edges);
+    rep.module = lifter_->lift_cfg(rep.cfg, mem, name, opts);
+
+    if (rep.cfg.unresolved_indirect_blocks.empty()) {
+      break;
+    }
+
+    auto tsets = Z3Engine::enumerate_indirect_targets(*rep.module, &mem, max_targets);
+    bool added_new = false;
+    for (const auto& ts : tsets) {
+      if (ts.insn_va == 0 || ts.targets.empty()) continue;
+      auto& vec = rep.resolved_edges[ts.insn_va];
+      for (VA target : ts.targets) {
+        if (!mem.is_mapped(target)) continue;
+        if (std::find(vec.begin(), vec.end(), target) == vec.end()) {
+          vec.push_back(target);
+          added_new = true;
+        }
+      }
+    }
+
+    if (!added_new) {
+      break;
+    }
+    // Re-build & re-lift once more if this was the final iteration so resolved edges take effect
+    if (iter + 1 == max_iters) {
+      rep.cfg = disasm_->build_cfg(mem, va, rep.resolved_edges);
+      rep.module = lifter_->lift_cfg(rep.cfg, mem, name, opts);
+    }
+  }
+
+  if (rep.module) {
+    workspace_->save_function_ir(va, rep.module->to_bitcode(), rep.module->metrics());
+  }
+  if (overlay) {
+    workspace_->save_function_overlay(va, *overlay);
+  }
+  return rep;
+}
+
 PatchReport Project::patch_binary(const std::string& output_pe_path,
                                   const std::vector<VA>& function_vas,
                                   bool use_raw_state_shim) {

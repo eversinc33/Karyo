@@ -1,4 +1,5 @@
 #include <karyo/llvm_lifter.hpp>
+#include <karyo/z3_engine.hpp>
 
 #include "opcodes.hh"
 
@@ -744,6 +745,15 @@ uint32_t LiftedModule::simplify_mba() {
   return total;
 }
 
+uint32_t LiftedModule::fold_opaque_predicates(const OverlayMap* overlay, uint32_t timeout_ms) {
+  return Z3Engine::fold_opaque_predicates(*this, overlay, timeout_ms);
+}
+
+uint32_t LiftedModule::resolve_indirect_branches(const OverlayMap* overlay, uint32_t max_targets,
+                                                 uint32_t timeout_ms) {
+  return Z3Engine::resolve_in_module_indirect_branches(*this, overlay, max_targets, timeout_ms);
+}
+
 IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap* overlay) {
   if (pipeline.empty()) return metrics();
 
@@ -818,6 +828,14 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
       run_llvm_segment(pending_llvm);
       pending_llvm.clear();
       simplify_mba();
+    } else if (tok == "z3_opaque_pred") {
+      run_llvm_segment(pending_llvm);
+      pending_llvm.clear();
+      fold_opaque_predicates(overlay);
+    } else if (tok == "z3_indirect_br") {
+      run_llvm_segment(pending_llvm);
+      pending_llvm.clear();
+      resolve_indirect_branches(overlay);
     } else {
       pending_llvm.push_back(tok);
     }
@@ -1303,7 +1321,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
     return mod.getOrInsertFunction("karyo.call_indirect", cty);
   };
   auto get_indirect_jmp_helper = [&]() -> llvm::FunctionCallee {
-    auto* jty = llvm::FunctionType::get(void_ty, {iptr_ty}, false);
+    auto* jty = llvm::FunctionType::get(void_ty, {iptr_ty, iptr_ty}, false);
     return mod.getOrInsertFunction("karyo.jump_indirect", jty);
   };
 
@@ -1723,8 +1741,19 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
 
           case ghidra::CPUI_BRANCHIND: {
             llvm::Value* target = coerce_int(read_varnode(op.inputs[0]), ptr_bits);
-            builder.CreateCall(get_indirect_jmp_helper(), {target});
-            builder.CreateBr(exit_bb);
+            if (!bb.has_indirect_branch && !bb.successors.empty()) {
+              auto* sw = builder.CreateSwitch(target, exit_bb,
+                                              static_cast<unsigned>(bb.successors.size()));
+              for (VA succ_va : bb.successors) {
+                if (va_to_bb.contains(succ_va)) {
+                  sw->addCase(llvm::ConstantInt::get(iptr_ty, succ_va), va_to_bb[succ_va]);
+                }
+              }
+            } else {
+              builder.CreateCall(get_indirect_jmp_helper(),
+                                 {target, llvm::ConstantInt::get(iptr_ty, pinsn.va)});
+              builder.CreateBr(exit_bb);
+            }
             break;
           }
 

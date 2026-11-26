@@ -67,9 +67,19 @@ class LiftedModule {
   /// Returns the number of expressions simplified.
   uint32_t simplify_mba();
 
+  /// Runs Karyo's Z3-backed OpaquePredicatePass: folds provably constant conditional
+  /// branches into unconditional jumps under exact path constraints.
+  uint32_t fold_opaque_predicates(const OverlayMap* overlay = nullptr, uint32_t timeout_ms = 1000);
+
+  /// Runs Karyo's Z3-backed in-module IndirectBranchResolvePass: converts `@karyo.jump_indirect`
+  /// calls whose enumerated targets exist in this module into LLVM `SwitchInst`s.
+  uint32_t resolve_indirect_branches(const OverlayMap* overlay = nullptr, uint32_t max_targets = 32,
+                                     uint32_t timeout_ms = 1500);
+
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
   /// Also recognizes Karyo helper pass names:
-  ///   "overlay_fold", "stack_promote", "partial_reg_cleanup", "cff_unflatten", "mba_simplify".
+  ///   "overlay_fold", "stack_promote", "partial_reg_cleanup", "cff_unflatten",
+  ///   "mba_simplify", "z3_opaque_pred", "z3_indirect_br".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
 
   IRMetrics metrics() const;
