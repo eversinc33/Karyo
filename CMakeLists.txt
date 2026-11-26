@@ -33,6 +33,7 @@ add_subdirectory(third_party/sleigh)
 add_library(karyo_core STATIC
   src/overlay.cpp
   src/pe_image.cpp
+  src/pe_patcher.cpp
   src/disasm.cpp
   src/sleigh_engine.cpp
   src/llvm_lifter.cpp
@@ -104,6 +105,7 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_disasm_and_cfg.cpp
     tests/cpp/test_sleigh_and_llvm.cpp
     tests/cpp/test_workspace_experiments.cpp
+    tests/cpp/test_phase2_passes_and_patcher.cpp
   )
   target_link_libraries(karyo_tests PRIVATE karyo_core GTest::gtest_main)
   include(GoogleTest)

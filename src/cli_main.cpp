@@ -36,7 +36,8 @@ void print_usage() {
             << "  karyo-cli triage <workspace.karyo> [limit]\n"
             << "  karyo-cli cfg <workspace.karyo> <hex_va>\n"
             << "  karyo-cli lift <workspace.karyo> <hex_va> [opt_pipeline]\n"
-            << "  karyo-cli compile <workspace.karyo> <hex_va> <out.obj>\n";
+            << "  karyo-cli compile <workspace.karyo> <hex_va> <out.obj>\n"
+            << "  karyo-cli patch <workspace.karyo> <out.exe> <hex_va1> [hex_va2 ...]\n";
 }
 
 }  // namespace
@@ -134,6 +135,22 @@ int main(int argc, char** argv) {
                 static_cast<std::streamsize>(obj.size()));
       std::cout << "{\"status\":\"ok\",\"coff_path\":\"" << json_escape(argv[4])
                 << "\",\"bytes\":" << obj.size() << "}\n";
+      return 0;
+    }
+
+    if (cmd == "patch") {
+      if (argc < 5) {
+        print_usage();
+        return 1;
+      }
+      std::vector<karyo::VA> vas;
+      for (int i = 4; i < argc; ++i) {
+        vas.push_back(std::stoull(argv[i], nullptr, 0));
+      }
+      auto rep = proj->patch_binary(argv[3], vas);
+      std::cout << "{\"status\":\"ok\",\"output_path\":\"" << json_escape(rep.output_path)
+                << "\",\"karyo_section_va\":\"" << hex_va(rep.karyo_section_va)
+                << "\",\"patched_functions\":" << rep.functions.size() << "}\n";
       return 0;
     }
 

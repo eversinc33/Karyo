@@ -99,4 +99,35 @@ std::unique_ptr<LiftedModule> Project::lift_function(VA va, const OverlayMap* ov
   return mod;
 }
 
+PatchReport Project::patch_binary(const std::string& output_pe_path,
+                                  const std::vector<VA>& function_vas,
+                                  bool use_raw_state_shim) {
+  if (image_->path() == "<raw>" || image_->path() == "<memory>") {
+    throw std::runtime_error("Project::patch_binary requires a file-backed PE binary");
+  }
+
+  std::vector<FunctionPatchSpec> specs;
+  specs.reserve(function_vas.size());
+
+  for (VA va : function_vas) {
+    std::unique_ptr<LiftedModule> mod;
+    if (auto bc = workspace_->load_function_ir(va)) {
+      mod = LiftedModule::from_bitcode(*bc, image_->arch(), va);
+    } else {
+      LiftOptions opts;
+      opts.raw_state_abi = use_raw_state_shim;
+      mod = lift_function(va, nullptr, opts);
+    }
+
+    FunctionPatchSpec ps;
+    ps.original_va = va;
+    ps.symbol_name = mod->func_name();
+    ps.coff_object = mod->emit_coff_object();
+    ps.use_raw_state_shim = use_raw_state_shim;
+    specs.push_back(std::move(ps));
+  }
+
+  return PEPatcher::patch_pe_file(image_->path(), specs, output_pe_path);
+}
+
 }  // namespace karyo

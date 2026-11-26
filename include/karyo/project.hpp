@@ -4,6 +4,7 @@
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
+#include <karyo/pe_patcher.hpp>
 #include <karyo/types.hpp>
 #include <karyo/workspace.hpp>
 
@@ -40,6 +41,12 @@ class Project {
 
   std::unique_ptr<LiftedModule> lift_function(VA va, const OverlayMap* overlay = nullptr,
                                               const LiftOptions& opts = {});
+
+  /// Compiles the specified functions (using persisted workspace IR or fresh lift) into COFF
+  /// objects, links them into a `.karyo` section with detour trampolines, and writes a patched PE.
+  PatchReport patch_binary(const std::string& output_pe_path,
+                           const std::vector<VA>& function_vas,
+                           bool use_raw_state_shim = false);
 
  private:
   Project() = default;

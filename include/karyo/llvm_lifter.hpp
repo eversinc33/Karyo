@@ -44,13 +44,32 @@ class LiftedModule {
   /// Returns the number of loads folded.
   uint32_t fold_overlay_constants(const OverlayMap& overlay);
 
+  /// Runs Karyo's StackPromotionPass: promotes constant-offset RSP/ESP (karyo_stack)
+  /// loads and stores from addrspace(1) into addrspace(0) inbounds GEPs so SROA/mem2reg
+  /// lift stack spills and push/pop obfuscation into pure SSA registers.
+  /// Returns the number of memory operations promoted.
+  uint32_t promote_stack();
+
+  /// Runs Karyo's PartialRegCleanupPass: simplifies redundant x86 partial-register
+  /// bitmask insert/extract chains (`AL`/`AX`/`EAX` overwrites and narrow truncations).
+  /// Returns the number of instructions simplified.
+  uint32_t cleanup_partial_regs();
+
+  /// Runs Karyo's CFFUnflattenPass: detects control-flow flattening dispatchers
+  /// (SwitchInst or cascading ICmp chains driven by state PHIs), redirects constant
+  /// and conditional (`select`) state transitions directly to target case blocks,
+  /// and restores valid SSA dominance.
+  /// Returns the number of flattened dispatcher edges bypassed.
+  uint32_t unflatten_cff();
+
   /// Runs Karyo's algebraic MBA simplification pass (collapses linear MBA identities
   /// that stock LLVM InstCombine/-O2 misses, e.g. `(x^y) + 2*(x&y) -> x+y`).
   /// Returns the number of expressions simplified.
   uint32_t simplify_mba();
 
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
-  /// Also recognizes Karyo helper pass names: "overlay_fold", "mba_simplify".
+  /// Also recognizes Karyo helper pass names:
+  ///   "overlay_fold", "stack_promote", "partial_reg_cleanup", "cff_unflatten", "mba_simplify".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
 
   IRMetrics metrics() const;

@@ -157,7 +157,8 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes,
     }
 
     auto span = sec.content();
-    size_t mapped_sz = static_cast<size_t>(std::max<uint64_t>(si.virtual_size, span.size()));
+    size_t mapped_sz = static_cast<size_t>(
+        std::max({si.virtual_size, si.raw_size, static_cast<uint64_t>(span.size())}));
     std::vector<uint8_t> buf(mapped_sz, 0);
     if (!span.empty()) {
       std::memcpy(buf.data(), span.data(), std::min(buf.size(), span.size()));
