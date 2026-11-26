@@ -39,6 +39,13 @@ struct PatchReport {
 /// Mini-linker, COFF relocation resolver, ABI shim generator, and ASLR-safe PE detour patcher.
 class PEPatcher {
  public:
+  /// Links COFF `.obj` blobs into a new `.karyo` section, resolves all relocations & IAT/helper
+  /// thunks, writes detour trampolines, and returns the patched PE image bytes in memory.
+  static std::pair<PatchReport, std::vector<uint8_t>> patch_pe_to_memory(
+      const std::vector<uint8_t>& input_pe_bytes,
+      const std::vector<FunctionPatchSpec>& specs,
+      const std::unordered_map<std::string, VA>& extra_symbols = {});
+
   /// Links one or more LLVM-compiled COFF `.obj` blobs into a new `.karyo` executable section
   /// inside `input_pe_bytes`, resolves internal and `__karyo_va_*` / `__karyo_iat_*` symbols,
   /// emits `.reloc` base relocations for ASLR safety, writes detour trampolines at each

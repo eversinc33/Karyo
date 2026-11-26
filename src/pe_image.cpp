@@ -137,6 +137,7 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes,
   img->entry_point_ = pe->entrypoint();
   img->path_ = name;
   img->sha256_ = sha256_bytes(bytes.data(), bytes.size());
+  img->raw_bytes_ = bytes;
 
   // 1. Map sections into base_overlay_
   for (const auto& sec : pe->sections()) {
@@ -171,7 +172,9 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes,
     img->sections_.push_back(std::move(si));
   }
 
-  // 2. Imports (IAT)
+  // 2. Imports (IAT) — also bind synthetic loader VAs (`kSyntheticImportBase + idx*16`) into
+  //    `base_overlay_` so `call [iat]` and `mov reg, [iat]; call reg` resolve to exact imports
+  //    instead of unlinked Hint/Name RVAs on disk.
   if (pe->has_imports()) {
     for (const auto& imp : pe->imports()) {
       for (const auto& entry : imp.entries()) {
@@ -180,7 +183,21 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes,
         ii.name = entry.is_ordinal() ? ("ord_" + std::to_string(entry.ordinal())) : entry.name();
         ii.ordinal = entry.is_ordinal() ? static_cast<uint16_t>(entry.ordinal()) : 0;
         ii.iat_va = img->image_base_ + entry.iat_address();
-        img->iat_index_[ii.iat_va] = img->imports_.size();
+        size_t idx = img->imports_.size();
+        img->iat_index_[ii.iat_va] = idx;
+
+        VA synth_va = kSyntheticImportBase + idx * kSyntheticImportStride;
+        std::vector<uint8_t> ptr_bytes(arch == Arch::X86_64 ? 8 : 4, 0);
+        if (arch == Arch::X86_64) {
+          uint64_t v64 = synth_va;
+          std::memcpy(ptr_bytes.data(), &v64, 8);
+        } else {
+          uint32_t v32 = static_cast<uint32_t>(synth_va);
+          std::memcpy(ptr_bytes.data(), &v32, 4);
+        }
+        img->base_overlay_.add_region(ii.iat_va, std::move(ptr_bytes), MemoryMutability::Constant,
+                                      "iat:" + ii.name);
+
         img->imports_.push_back(std::move(ii));
       }
     }

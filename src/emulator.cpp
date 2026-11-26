@@ -7,6 +7,7 @@
 #include <cstring>
 #include <random>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 
 // Minimal Unicorn 2.1 C ABI declarations (linked directly against system libunicorn.so.2)
@@ -127,6 +128,68 @@ void code_hook_cb(uc_engine* /*uc*/, uint64_t address, uint32_t /*size*/, void* 
 
 }  // namespace
 
+uint32_t win32_stdcall_pop_bytes(const std::string& raw_name) {
+  std::string name = raw_name;
+  // Strip optional @N stdcall suffix if decorated
+  if (auto at = name.rfind('@'); at != std::string::npos && at > 0) {
+    bool all_digits = true;
+    for (size_t i = at + 1; i < name.size(); ++i) {
+      if (name[i] < '0' || name[i] > '9') { all_digits = false; break; }
+    }
+    if (all_digits) {
+      return static_cast<uint32_t>(std::stoul(name.substr(at + 1)));
+    }
+  }
+
+  static const std::unordered_map<std::string, uint32_t> kStdcallBytes = {
+      // 0-arg stdcall
+      {"GetLastError", 0}, {"GetCurrentProcess", 0}, {"GetCurrentProcessId", 0},
+      {"GetCurrentThread", 0}, {"GetCurrentThreadId", 0}, {"GetTickCount", 0},
+      {"GetCommandLineA", 0}, {"GetCommandLineW", 0}, {"IsDebuggerPresent", 0},
+      {"GetProcessHeap", 0}, {"CoUninitialize", 0},
+      // 1-arg (4 bytes)
+      {"ExitProcess", 4}, {"GetSystemMetrics", 4}, {"Sleep", 4}, {"CloseHandle", 4},
+      {"LoadLibraryA", 4}, {"LoadLibraryW", 4}, {"FreeLibrary", 4},
+      {"GetModuleHandleA", 4}, {"GetModuleHandleW", 4}, {"LocalFree", 4}, {"GlobalFree", 4},
+      {"GlobalLock", 4}, {"GlobalUnlock", 4}, {"SetLastError", 4}, {"TlsGetValue", 4},
+      {"EncodePointer", 4}, {"DecodePointer", 4}, {"InitializeCriticalSection", 4},
+      {"EnterCriticalSection", 4}, {"LeaveCriticalSection", 4}, {"DeleteCriticalSection", 4},
+      {"CoInitialize", 4}, {"FindClose", 4}, {"RegCloseKey", 4}, {"InternetCloseHandle", 4},
+      {"DeleteFileA", 4}, {"DeleteFileW", 4}, {"GetFileSize", 8},
+      // 2-arg (8 bytes)
+      {"GetProcAddress", 8}, {"GetAdaptersInfo", 8}, {"TlsSetValue", 8}, {"CoInitializeEx", 8},
+      {"CreateDirectoryA", 8}, {"CreateDirectoryW", 8}, {"FindFirstFileA", 8},
+      {"FindFirstFileW", 8}, {"FindNextFileA", 8}, {"FindNextFileW", 8},
+      {"SetFilePointer", 16}, {"CryptReleaseContext", 8}, {"CryptDestroyHash", 4},
+      {"CryptDestroyKey", 4},
+      // 3-arg (12 bytes)
+      {"HeapAlloc", 12}, {"HeapFree", 12}, {"VirtualFree", 12}, {"OpenProcess", 12},
+      {"ExpandEnvironmentStringsA", 12}, {"ExpandEnvironmentStringsW", 12},
+      {"GetModuleFileNameA", 12}, {"GetModuleFileNameW", 12},
+      {"GetEnvironmentVariableA", 12}, {"GetEnvironmentVariableW", 12},
+      {"MultiByteToWideChar", 24}, {"WideCharToMultiByte", 32},
+      // 4-arg (16 bytes)
+      {"VirtualAlloc", 16}, {"VirtualProtect", 16}, {"MessageBoxA", 16}, {"MessageBoxW", 16},
+      {"HeapReAlloc", 16}, {"WaitForSingleObject", 8}, {"InternetOpenW", 20},
+      {"InternetOpenA", 20}, {"InternetOpenUrlA", 24}, {"InternetOpenUrlW", 24},
+      {"InternetReadFile", 16},
+      // 5-arg (20 bytes)
+      {"ReadFile", 20}, {"WriteFile", 20}, {"RegOpenKeyExA", 20}, {"RegOpenKeyExW", 20},
+      {"CryptAcquireContextA", 20}, {"CryptAcquireContextW", 20}, {"CoCreateInstance", 20},
+      {"SHGetFolderPathA", 20}, {"SHGetFolderPathW", 20},
+      // 6-arg (24 bytes)
+      {"CreateThread", 24}, {"RegQueryValueExA", 24}, {"RegQueryValueExW", 24},
+      {"FindFirstFileExW", 24}, {"FindFirstFileExA", 24}, {"CompareStringW", 24},
+      {"CompareStringA", 24},
+      // 7-arg (28 bytes)
+      {"CreateFileA", 28}, {"CreateFileW", 28},
+      // 9-10 arg
+      {"CoInitializeSecurity", 36}, {"CreateProcessA", 40}, {"CreateProcessW", 40},
+  };
+  auto it = kStdcallBytes.find(name);
+  return (it != kStdcallBytes.end()) ? it->second : 0;
+}
+
 MicroEmulator::MicroEmulator(Arch arch) : arch_(arch) {}
 MicroEmulator::~MicroEmulator() = default;
 
@@ -178,17 +241,47 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va,
   const uint8_t ret_stub[2] = {0x90, 0xC3};
   uc_mem_write(guard.uc, ret_sentinel, ret_stub, sizeof(ret_stub));
 
+  // Optional deterministic stubs for imported Win32 IAT functions (`xor eax, eax; ret [N]`)
+  if (opts.stub_iat && !image.imports().empty()) {
+    size_t stub_region_sz = image.imports().size() * PEImage::kSyntheticImportStride + 0x1000;
+    ensure_mapped(PEImage::kSyntheticImportBase, stub_region_sz);
+    for (size_t idx = 0; idx < image.imports().size(); ++idx) {
+      VA stub_va = PEImage::kSyntheticImportBase + idx * PEImage::kSyntheticImportStride;
+      uint16_t pop_n =
+          (arch_ == Arch::X86)
+              ? static_cast<uint16_t>(win32_stdcall_pop_bytes(image.imports()[idx].name))
+              : 0;
+      if (pop_n > 0) {
+        uint8_t stub_code[5] = {0x31, 0xC0, 0xC2, static_cast<uint8_t>(pop_n & 0xFF),
+                                static_cast<uint8_t>((pop_n >> 8) & 0xFF)};
+        uc_mem_write(guard.uc, stub_va, stub_code, sizeof(stub_code));
+      } else {
+        uint8_t stub_code[3] = {0x31, 0xC0, 0xC3};
+        uc_mem_write(guard.uc, stub_va, stub_code, sizeof(stub_code));
+      }
+    }
+  }
+
   const uint32_t ptr_sz = arch_ptr_size(arch_);
-  // RSP % 16 == 8 at Win64 function entry (simulating pushed return address)
-  uint64_t sp_init = stack_base + stack_size - 0x100 - ptr_sz;
+  // RSP % 16 == 8 at Win64 function entry (simulating pushed return address), with room above
+  // `sp_init` for Win64 shadow space (`+0x08..+0x20`) and arbitrary caller stack arguments!
+  uint64_t sp_init = stack_base + stack_size - 0x1000 - ptr_sz;
   if (arch_ == Arch::X86_64) {
     uint64_t ret64 = ret_sentinel;
     uc_mem_write(guard.uc, sp_init, &ret64, 8);
+    for (size_t i = 0; i < opts.stack_args.size(); ++i) {
+      uint64_t sarg = opts.stack_args[i];
+      uc_mem_write(guard.uc, sp_init + 0x28 + i * 8, &sarg, 8);
+    }
     uc_reg_write(guard.uc, KARYO_UC_REG_RSP, &sp_init);
   } else {
     uint32_t ret32 = static_cast<uint32_t>(ret_sentinel);
     uint32_t sp32 = static_cast<uint32_t>(sp_init);
     uc_mem_write(guard.uc, sp_init, &ret32, 4);
+    for (size_t i = 0; i < opts.stack_args.size(); ++i) {
+      uint32_t sarg = static_cast<uint32_t>(opts.stack_args[i]);
+      uc_mem_write(guard.uc, sp_init + 4 + i * 4, &sarg, 4);
+    }
     uc_reg_write(guard.uc, KARYO_UC_REG_ESP, &sp32);
   }
 
@@ -330,6 +423,124 @@ DifferentialTestResult MicroEmulator::differential_test(const PEImage& image_a, 
 
   out.passed = true;
   out.reason = "All concrete Unicorn differential test vectors matched";
+  return out;
+}
+
+DifferentialTestResult MicroEmulator::verify_by_emulation(
+    const PEImage& image_a, VA va_a, const PEImage& image_b, VA va_b,
+    const std::vector<EmulationInputCase>& cases,
+    const OverlayMap* base_overlay_a,
+    const OverlayMap* base_overlay_b,
+    bool stub_iat,
+    size_t max_insns) {
+  if (cases.empty()) {
+    return differential_test(image_a, va_a, image_b, va_b, 24, max_insns);
+  }
+
+  DifferentialTestResult out;
+  if (image_a.arch() != image_b.arch()) {
+    out.reason = "Architecture mismatch between images";
+    return out;
+  }
+
+  const Arch arch = image_a.arch();
+  MicroEmulator emu(arch);
+  const char* ret_reg = (arch == Arch::X86_64) ? "rax" : "eax";
+  static const std::array<const char*, 4> kWin64ArgRegs = {"rcx", "rdx", "r8", "r9"};
+
+  for (size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto& ic = cases[ci];
+    OverlayMap ova = base_overlay_a ? base_overlay_a->clone() : image_a.clone_overlay();
+    OverlayMap ovb = base_overlay_b ? base_overlay_b->clone() : image_b.clone_overlay();
+
+    EmulationOptions opts;
+    opts.record_trace = false;
+    opts.stub_iat = stub_iat;
+    opts.max_insns = max_insns;
+    opts.snapshot_ranges = ic.compare_mem;
+
+    // Auto-allocate buffer arguments inside dedicated scratch arena `0x60000000+`
+    VA next_scratch_va = 0x60000000ULL;
+    for (size_t ai = 0; ai < ic.args.size(); ++ai) {
+      uint64_t arg_val = ic.args[ai].scalar;
+      if (ic.args[ai].is_buffer) {
+        arg_val = next_scratch_va;
+        std::vector<uint8_t> padded = ic.args[ai].buffer;
+        if (padded.empty()) padded.push_back(0);
+        ova.add_region(arg_val, padded, MemoryMutability::Mutable, "emu_arg_buf");
+        ovb.add_region(arg_val, padded, MemoryMutability::Mutable, "emu_arg_buf");
+        next_scratch_va = (next_scratch_va + padded.size() + 0xFFULL) & ~0xFFULL;
+      }
+
+      if (arch == Arch::X86_64) {
+        if (ai < 4) {
+          opts.initial_regs[kWin64ArgRegs[ai]] = arg_val;
+        } else {
+          opts.stack_args.push_back(arg_val);
+        }
+      } else {
+        // On 32-bit x86, bind first 2 args to BOTH cdecl stack `[esp+4 + 4*i]` AND fastcall `ecx`/`edx`
+        // when not explicitly overridden, so cdecl, stdcall, and fastcall functions all work!
+        opts.stack_args.push_back(arg_val);
+        if (ai == 0 && !ic.regs.contains("ecx")) opts.initial_regs["ecx"] = arg_val;
+        if (ai == 1 && !ic.regs.contains("edx")) opts.initial_regs["edx"] = arg_val;
+      }
+    }
+
+    for (const auto& [rname, rval] : ic.regs) {
+      opts.initial_regs[rname] = rval;
+    }
+    for (uint64_t sa : ic.stack_args) {
+      opts.stack_args.push_back(sa);
+    }
+    for (const auto& [mva, mbytes] : ic.mem) {
+      ova.add_region(mva, mbytes, MemoryMutability::Mutable, "emu_case_mem");
+      ovb.add_region(mva, mbytes, MemoryMutability::Mutable, "emu_case_mem");
+    }
+
+    auto ra = emu.emulate(image_a, va_a, &ova, opts);
+    auto rb = emu.emulate(image_b, va_b, &ovb, opts);
+
+    if (!ra.halted_cleanly || !rb.halted_cleanly) {
+      out.failing_input = opts.initial_regs;
+      out.failing_input["case_index"] = ci;
+      out.reason = "Case #" + std::to_string(ci) + " emulation error: A='" + ra.error + "' B='" +
+                   rb.error + "'";
+      return out;
+    }
+
+    out.total_insns_a += ra.insns_executed;
+    out.total_insns_b += rb.insns_executed;
+    ++out.vectors_tested;
+
+    uint64_t ret_a = ra.final_regs[ret_reg];
+    uint64_t ret_b = rb.final_regs[ret_reg];
+    if (ret_a != ret_b) {
+      out.failing_input = opts.initial_regs;
+      out.failing_input["case_index"] = ci;
+      out.expected_ret = ret_a;
+      out.actual_ret = ret_b;
+      out.reason = "Return value mismatch on InputCase #" + std::to_string(ci);
+      return out;
+    }
+
+    for (const auto& [cmp_va, cmp_sz] : ic.compare_mem) {
+      if (ra.snapshots[cmp_va] != rb.snapshots[cmp_va]) {
+        out.failing_input = opts.initial_regs;
+        out.failing_input["case_index"] = ci;
+        out.expected_ret = ret_a;
+        out.actual_ret = ret_b;
+        std::ostringstream hs;
+        hs << std::hex << cmp_va;
+        out.reason = "Memory/global mismatch at VA 0x" + hs.str() + " on InputCase #" +
+                     std::to_string(ci);
+        return out;
+      }
+    }
+  }
+
+  out.passed = true;
+  out.reason = "All relocated-PE InputCase emulations matched";
   return out;
 }
 

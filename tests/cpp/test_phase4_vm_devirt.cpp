@@ -250,5 +250,16 @@ TEST(Phase4VMDevirtTest, StackVMWithMBAHandlerDevirtualizesToPureNativeCode) {
   // Devirtualized native code executes ~10x fewer x86 instructions than the StackVM interpreter!
   EXPECT_LT(diff_res.total_insns_b * 5, diff_res.total_insns_a);
 
+  // 5. Phase 4.5: Verify relocated-PE in-memory `verify_by_emulation` with explicit `EmulationInputCase`s!
+  std::vector<karyo::EmulationInputCase> cases;
+  for (uint64_t a : {0ULL, 42ULL, 0x12345678ULL}) {
+    karyo::EmulationInputCase c;
+    c.args = {karyo::EmulationArg::from_scalar(a), karyo::EmulationArg::from_scalar(a * 3 + 7)};
+    cases.push_back(std::move(c));
+  }
+  auto v_res = proj->verify_by_emulation(0x140001000ULL, cases);
+  EXPECT_TRUE(v_res.passed) << v_res.reason;
+  EXPECT_EQ(v_res.vectors_tested, 3u);
+
   std::filesystem::remove_all(tmp);
 }

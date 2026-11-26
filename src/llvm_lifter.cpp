@@ -9,6 +9,7 @@
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
@@ -25,6 +26,7 @@
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
 
@@ -289,6 +291,38 @@ uint32_t LiftedModule::promote_stack() {
       return std::nullopt;
     };
 
+    constexpr int64_t kEntryStackOff = 61440;
+    const int64_t ptr_bytes = (arch_ == Arch::X86_64) ? 8 : 4;
+
+    // Pre-scan which positive offsets (>= kEntryStackOff) are locally written in F
+    // (e.g., Win64 home/shadow space `[rsp + 8 .. 0x20]` register spills).
+    std::unordered_set<int64_t> written_pos_offs;
+    for (auto& BB : F) {
+      for (auto& I : BB) {
+        if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+          if (si->getPointerAddressSpace() != kTargetAS) continue;
+          if (auto off = extract_stack_ptr_off(si->getPointerOperand())) {
+            if (*off >= kEntryStackOff) {
+              uint64_t sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
+              for (uint64_t b = 0; b < sz; ++b) {
+                written_pos_offs.insert(*off + static_cast<int64_t>(b));
+              }
+            }
+          }
+        }
+      }
+    }
+
+    llvm::Value* caller_frame_base = nullptr;
+    auto get_caller_frame_base = [&]() -> llvm::Value* {
+      if (caller_frame_base) return caller_frame_base;
+      llvm::IRBuilder<> eb(&F.getEntryBlock(), F.getEntryBlock().getFirstInsertionPt());
+      llvm::Function* fn_aora = llvm::Intrinsic::getDeclaration(
+          mod_.get(), llvm::Intrinsic::addressofreturnaddress, {llvm::PointerType::get(*ctx_, 0)});
+      caller_frame_base = eb.CreateCall(fn_aora, {}, "caller_sp_base");
+      return caller_frame_base;
+    };
+
     std::vector<llvm::Instruction*> to_erase;
     for (auto& BB : F) {
       for (auto& I : BB) {
@@ -296,7 +330,29 @@ uint32_t LiftedModule::promote_stack() {
           if (li->getPointerAddressSpace() != kTargetAS) continue;
           uint64_t access_sz = dl.getTypeStoreSize(li->getType());
           auto off = extract_stack_ptr_off(li->getPointerOperand());
-          if (!off || *off < 0 || static_cast<uint64_t>(*off) + access_sz > stack_size) continue;
+          if (!off || *off < 0) continue;
+
+          // Caller stack arguments (`[esp + 4..]` on x86, `[rsp + 0x28..]` on x64) not locally spilled:
+          // bind via `ptrtoint(@llvm.addressofreturnaddress()) + rel_off` -> `ptr addrspace(1)` so
+          // LLVM `BasicAA` never treats `+rel_off` as out-of-bounds of the 8-byte return-addr slot!
+          if (*off >= kEntryStackOff + ptr_bytes && !written_pos_offs.contains(*off)) {
+            llvm::IRBuilder<> B(li);
+            auto* iptr_ty = (arch_ == Arch::X86_64) ? llvm::Type::getInt64Ty(*ctx_)
+                                                    : llvm::Type::getInt32Ty(*ctx_);
+            llvm::Value* base_p = get_caller_frame_base();
+            llvm::Value* base_int = B.CreatePtrToInt(base_p, iptr_ty, "caller_sp_int");
+            llvm::Value* arg_int =
+                B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, *off - kEntryStackOff));
+            llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(*ctx_, kTargetAS));
+            auto* new_li =
+                B.CreateAlignedLoad(li->getType(), arg_ptr, li->getAlign(), li->isVolatile());
+            li->replaceAllUsesWith(new_li);
+            to_erase.push_back(li);
+            ++promoted;
+            continue;
+          }
+
+          if (static_cast<uint64_t>(*off) + access_sz > stack_size) continue;
 
           llvm::IRBuilder<> B(li);
           llvm::Value* gep = B.CreateInBoundsGEP(
@@ -416,11 +472,67 @@ uint32_t LiftedModule::unflatten_cff() {
   };
 
   // Evaluates a pure comparison/switch dispatcher subgraph starting at `disp_bb`
-  // when `state_phi` has concrete value `state_val`.
+  // when `state_phi` has concrete value `state_val` (optionally arriving from `pred_bb`).
   auto eval_dispatch = [&](llvm::BasicBlock* disp_bb, llvm::PHINode* state_phi,
-                           const llvm::APInt& state_val) -> llvm::BasicBlock* {
+                           const llvm::APInt& state_val,
+                           llvm::BasicBlock* pred_bb = nullptr) -> llvm::BasicBlock* {
     std::unordered_map<llvm::Value*, llvm::APInt> env;
+    std::unordered_map<llvm::AllocaInst*, llvm::APInt> alloca_env;
     env[state_phi] = state_val;
+
+    if (pred_bb != nullptr) {
+      // Seed constant incoming values of any auxiliary PHINodes in `disp_bb` (e.g. InstCombine i1 PHIs)
+      llvm::BasicBlock* mid_bb = nullptr;
+      if (auto* pbr = llvm::dyn_cast<llvm::BranchInst>(pred_bb->getTerminator())) {
+        if (pbr->isUnconditional() && pbr->getSuccessor(0) != disp_bb) {
+          mid_bb = pbr->getSuccessor(0);
+        }
+      }
+      for (auto& other_phi : disp_bb->phis()) {
+        if (&other_phi == state_phi) continue;
+        int bidx = other_phi.getBasicBlockIndex(pred_bb);
+        if (bidx >= 0) {
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(other_phi.getIncomingValue(bidx))) {
+            env[&other_phi] = ci->getValue();
+          }
+        } else if (mid_bb != nullptr) {
+          int midx = other_phi.getBasicBlockIndex(mid_bb);
+          if (midx >= 0) {
+            llvm::Value* mv = other_phi.getIncomingValue(midx);
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(mv)) {
+              env[&other_phi] = ci->getValue();
+            } else if (auto* mphi = llvm::dyn_cast<llvm::PHINode>(mv)) {
+              if (mphi->getParent() == mid_bb) {
+                int sidx = mphi->getBasicBlockIndex(pred_bb);
+                if (sidx >= 0) {
+                  if (auto* sci = llvm::dyn_cast<llvm::ConstantInt>(mphi->getIncomingValue(sidx))) {
+                    env[&other_phi] = sci->getValue();
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      auto scan_stores = [&](llvm::BasicBlock* b) {
+        for (auto& pi : *b) {
+          if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&pi)) {
+            if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(si->getPointerOperand())) {
+              if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(si->getValueOperand())) {
+                alloca_env[ai] = ci->getValue();
+              } else {
+                alloca_env.erase(ai);
+              }
+            }
+          }
+        }
+      };
+      if (llvm::BasicBlock* sp = pred_bb->getSinglePredecessor()) {
+        scan_stores(sp);
+      }
+      scan_stores(pred_bb);
+    }
 
     auto get_val = [&](llvm::Value* v) -> std::optional<llvm::APInt> {
       if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) return ci->getValue();
@@ -434,9 +546,16 @@ uint32_t LiftedModule::unflatten_cff() {
       if (cur != disp_bb) {
         bool pure_dispatch = true;
         for (auto& I : *cur) {
+          if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+            if (li->getPointerAddressSpace() == kLocalAS &&
+                llvm::isa<llvm::AllocaInst>(li->getPointerOperand())) {
+              continue;
+            }
+            pure_dispatch = false;
+            break;
+          }
           if (llvm::isa<llvm::PHINode>(&I) || llvm::isa<llvm::StoreInst>(&I) ||
-              llvm::isa<llvm::LoadInst>(&I) || llvm::isa<llvm::CallBase>(&I) ||
-              llvm::isa<llvm::ReturnInst>(&I)) {
+              llvm::isa<llvm::CallBase>(&I) || llvm::isa<llvm::ReturnInst>(&I)) {
             pure_dispatch = false;
             break;
           }
@@ -447,33 +566,96 @@ uint32_t LiftedModule::unflatten_cff() {
       }
 
       // Evaluate scalar instructions inside cur using env
+      bool all_insts_evaluated = true;
       for (auto& I : *cur) {
         if (llvm::isa<llvm::PHINode>(&I) || I.isTerminator()) continue;
-        if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+        if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+          if (li->getPointerAddressSpace() == kLocalAS) {
+            if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(li->getPointerOperand())) {
+              if (auto it = alloca_env.find(ai); it != alloca_env.end()) {
+                env[&I] = it->second;
+                continue;
+              }
+            }
+          }
+          if (cur == disp_bb) return nullptr;
+          return cur;
+        } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
           auto lhs = get_val(ic->getOperand(0));
           auto rhs = get_val(ic->getOperand(1));
           if (lhs && rhs) {
             bool r = llvm::ICmpInst::compare(*lhs, *rhs, ic->getPredicate());
             env[&I] = llvm::APInt(1, r ? 1 : 0);
+          } else {
+            all_insts_evaluated = false;
           }
         } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
           auto lhs = get_val(bo->getOperand(0));
           auto rhs = get_val(bo->getOperand(1));
           if (lhs && rhs) {
-            if (auto r = eval_binop(bo->getOpcode(), *lhs, *rhs)) env[&I] = *r;
+            if (auto r = eval_binop(bo->getOpcode(), *lhs, *rhs)) {
+              env[&I] = *r;
+            } else {
+              all_insts_evaluated = false;
+            }
+          } else {
+            all_insts_evaluated = false;
+          }
+        } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+          auto c = get_val(sel->getCondition());
+          auto tv = get_val(sel->getTrueValue());
+          auto fv = get_val(sel->getFalseValue());
+          if (c && tv && fv) {
+            env[&I] = c->isOne() ? *tv : *fv;
+          } else {
+            all_insts_evaluated = false;
           }
         } else if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(&I)) {
           if (auto v = get_val(ze->getOperand(0))) {
             env[&I] = v->zext(ze->getDestTy()->getIntegerBitWidth());
+          } else {
+            all_insts_evaluated = false;
           }
         } else if (auto* se = llvm::dyn_cast<llvm::SExtInst>(&I)) {
           if (auto v = get_val(se->getOperand(0))) {
             env[&I] = v->sext(se->getDestTy()->getIntegerBitWidth());
+          } else {
+            all_insts_evaluated = false;
           }
         } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(&I)) {
           if (auto v = get_val(tr->getOperand(0))) {
             env[&I] = v->trunc(tr->getDestTy()->getIntegerBitWidth());
+          } else {
+            all_insts_evaluated = false;
           }
+        } else if (llvm::isa<llvm::IntrinsicInst>(&I) && I.getType()->isStructTy()) {
+          // Overflow intrinsic struct — evaluated at ExtractValueInst
+        } else if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(&I)) {
+          bool ok_ev = false;
+          if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand())) {
+            if (intr->arg_size() >= 2) {
+              auto a = get_val(intr->getArgOperand(0));
+              auto b = get_val(intr->getArgOperand(1));
+              if (a && b) {
+                bool ov = false;
+                llvm::APInt res_ap(a->getBitWidth(), 0);
+                ok_ev = true;
+                switch (intr->getIntrinsicID()) {
+                  case llvm::Intrinsic::uadd_with_overflow: res_ap = a->uadd_ov(*b, ov); break;
+                  case llvm::Intrinsic::sadd_with_overflow: res_ap = a->sadd_ov(*b, ov); break;
+                  case llvm::Intrinsic::usub_with_overflow: res_ap = a->usub_ov(*b, ov); break;
+                  case llvm::Intrinsic::ssub_with_overflow: res_ap = a->ssub_ov(*b, ov); break;
+                  case llvm::Intrinsic::umul_with_overflow: res_ap = a->umul_ov(*b, ov); break;
+                  case llvm::Intrinsic::smul_with_overflow: res_ap = a->smul_ov(*b, ov); break;
+                  default: ok_ev = false; break;
+                }
+                if (ok_ev) {
+                  env[&I] = (ev->getIndices()[0] == 0) ? res_ap : llvm::APInt(1, ov ? 1 : 0);
+                }
+              }
+            }
+          }
+          if (!ok_ev) all_insts_evaluated = false;
         } else if (cur == disp_bb) {
           // Non-dispatcher computation inside disp_bb itself -> not a pure CFF dispatcher
           return nullptr;
@@ -491,22 +673,49 @@ uint32_t LiftedModule::unflatten_cff() {
         llvm::BasicBlock* next =
             (case_it == sw->case_default()) ? sw->getDefaultDest() : case_it->getCaseSuccessor();
         if (next == disp_bb) return nullptr;
+        if (!next->phis().empty()) return cur == disp_bb ? nullptr : cur;
         cur = next;
       } else if (auto* br = llvm::dyn_cast<llvm::BranchInst>(term)) {
         if (br->isUnconditional()) {
-          if (cur == disp_bb) return nullptr;
-          return cur;
+          llvm::BasicBlock* succ = br->getSuccessor(0);
+          if (succ == disp_bb) return cur == disp_bb ? nullptr : cur;
+          if (!succ->phis().empty()) return cur == disp_bb ? nullptr : cur;
+          // Step through empty/pure dispatch forwarder blocks
+          if (all_insts_evaluated &&
+              cur->sizeWithoutDebug() == 1 + std::distance(cur->phis().begin(), cur->phis().end())) {
+            cur = succ;
+            continue;
+          }
+          return cur == disp_bb ? nullptr : cur;
         }
         auto cond = get_val(br->getCondition());
         if (!cond) return cur == disp_bb ? nullptr : cur;
         llvm::BasicBlock* next = cond->isOne() ? br->getSuccessor(0) : br->getSuccessor(1);
         if (next == disp_bb) return nullptr;
+        if (!next->phis().empty()) return cur == disp_bb ? nullptr : cur;
         cur = next;
       } else {
         return cur == disp_bb ? nullptr : cur;
       }
     }
     return nullptr;
+  };
+
+  auto resolves_inc_val = [&](llvm::BasicBlock* dbb, llvm::PHINode* dphi, llvm::Value* inc,
+                              llvm::BasicBlock* pred_bb = nullptr) -> bool {
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(inc)) {
+      if (auto* dst = eval_dispatch(dbb, dphi, ci->getValue(), pred_bb); dst && dst != dbb)
+        return true;
+    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(inc)) {
+      auto* ct = llvm::dyn_cast<llvm::ConstantInt>(sel->getTrueValue());
+      auto* cf = llvm::dyn_cast<llvm::ConstantInt>(sel->getFalseValue());
+      if (ct && cf) {
+        auto* dt = eval_dispatch(dbb, dphi, ct->getValue(), pred_bb);
+        auto* df = eval_dispatch(dbb, dphi, cf->getValue(), pred_bb);
+        if (dt && df && dt != dbb && df != dbb) return true;
+      }
+    }
+    return false;
   };
 
   for (auto& F : *mod_) {
@@ -516,39 +725,89 @@ uint32_t LiftedModule::unflatten_cff() {
     while (fn_changed) {
       fn_changed = false;
 
+      // Split critical edges into any block with PHINodes so multi-way branches (dispatchers and
+      // sub-dispatchers) never share an edge directly into a PHI merge block.
+      {
+        std::vector<std::pair<llvm::Instruction*, unsigned>> crit_edges;
+        for (auto& BB : F) {
+          llvm::Instruction* term = BB.getTerminator();
+          if (term->getNumSuccessors() > 1) {
+            for (unsigned s = 0; s < term->getNumSuccessors(); ++s) {
+              if (!term->getSuccessor(s)->phis().empty()) {
+                crit_edges.emplace_back(term, s);
+              }
+            }
+          }
+        }
+        llvm::CriticalEdgeSplittingOptions ceso;
+        for (auto& [term, s] : crit_edges) {
+          llvm::SplitCriticalEdge(term, s, ceso);
+        }
+      }
+
       llvm::BasicBlock* found_disp = nullptr;
       llvm::PHINode* found_phi = nullptr;
+      llvm::BasicBlock* opt_merge_pred = nullptr;
+      llvm::PHINode* opt_sub_phi = nullptr;
 
       for (auto& BB : F) {
-        llvm::Instruction* term = BB.getTerminator();
-        if (!llvm::isa<llvm::SwitchInst>(term) &&
-            !(llvm::isa<llvm::BranchInst>(term) && llvm::cast<llvm::BranchInst>(term)->isConditional())) {
-          continue;
-        }
         for (auto& phi : BB.phis()) {
           if (!phi.getType()->isIntegerTy() || phi.getNumIncomingValues() < 2) continue;
-          // Check if at least one incoming state resolves through BB's dispatch tree
-          bool resolves_any = false;
-          for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
-            llvm::Value* inc = phi.getIncomingValue(i);
-            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(inc)) {
-              if (auto* dst = eval_dispatch(&BB, &phi, ci->getValue()); dst && dst != &BB) {
-                resolves_any = true;
-                break;
-              }
-            } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(inc)) {
-              auto* ct = llvm::dyn_cast<llvm::ConstantInt>(sel->getTrueValue());
-              auto* cf = llvm::dyn_cast<llvm::ConstantInt>(sel->getFalseValue());
-              if (ct && cf && eval_dispatch(&BB, &phi, ct->getValue()) &&
-                  eval_dispatch(&BB, &phi, cf->getValue())) {
-                resolves_any = true;
+          bool used_in_bb = false;
+          for (llvm::User* u : phi.users()) {
+            if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u)) {
+              if (ui->getParent() == &BB) {
+                used_in_bb = true;
                 break;
               }
             }
           }
-          if (resolves_any) {
+          if (!used_in_bb) continue;
+
+          bool resolves_any = false;
+          llvm::BasicBlock* cand_opt_pred = nullptr;
+          llvm::PHINode* cand_sub_phi = nullptr;
+
+          for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+            llvm::Value* inc = phi.getIncomingValue(i);
+            llvm::BasicBlock* pred = phi.getIncomingBlock(i);
+            auto* pbr = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
+            if (!pbr || !pbr->isUnconditional() || pbr->getSuccessor(0) != &BB) continue;
+
+            if (resolves_inc_val(&BB, &phi, inc, pred)) {
+              resolves_any = true;
+              break;
+            }
+            // Check for shared "optimization block" / LoopSimplify backedge merger `pred -> BB`
+            if (auto* sp = llvm::dyn_cast<llvm::PHINode>(inc)) {
+              if (sp->getParent() == pred && pred != &BB && sp->getNumIncomingValues() >= 2 &&
+                  pred->sizeWithoutDebug() <= 16) {
+                bool has_call = false;
+                for (auto& pi : *pred) {
+                  if (llvm::isa<llvm::CallBase>(&pi)) { has_call = true; break; }
+                }
+                if (!has_call) {
+                  for (unsigned k = 0; k < sp->getNumIncomingValues(); ++k) {
+                    llvm::BasicBlock* sub_pred = sp->getIncomingBlock(k);
+                    auto* sbr = llvm::dyn_cast<llvm::BranchInst>(sub_pred->getTerminator());
+                    if (sbr && sbr->isUnconditional() && sbr->getSuccessor(0) == pred &&
+                        resolves_inc_val(&BB, &phi, sp->getIncomingValue(k), sub_pred)) {
+                      cand_opt_pred = pred;
+                      cand_sub_phi = sp;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (resolves_any || (cand_opt_pred && cand_sub_phi)) {
             found_disp = &BB;
             found_phi = &phi;
+            if (!resolves_any) {
+              opt_merge_pred = cand_opt_pred;
+              opt_sub_phi = cand_sub_phi;
+            }
             break;
           }
         }
@@ -557,21 +816,85 @@ uint32_t LiftedModule::unflatten_cff() {
 
       if (!found_disp || !found_phi) break;
 
-      // Demote all PHINodes in F OTHER than `found_phi` to stack allocas before rewiring edges.
-      // This guarantees 100% valid SSA dominance across arbitrary CFF bypasses & loops.
-      std::vector<llvm::PHINode*> phis_to_demote;
-      for (auto& BB : F) {
-        for (auto& phi : BB.phis()) {
-          if (&phi != found_phi) {
-            phis_to_demote.push_back(&phi);
+      // Case A: `found_disp` is fed through a shared optimization/backedge merger `opt_merge_pred`:
+      // split/clone `opt_merge_pred` per resolvable `sub_pred` first, clean up SSA, and repeat!
+      if (opt_merge_pred && opt_sub_phi) {
+        std::vector<llvm::PHINode*> phis_to_demote;
+        for (auto& BB : F) {
+          for (auto& phi : BB.phis()) {
+            if (&phi != found_phi && &phi != opt_sub_phi) {
+              phis_to_demote.push_back(&phi);
+            }
           }
         }
-      }
-      for (auto* p : phis_to_demote) {
-        llvm::DemotePHIToStack(p);
+        for (auto* p : phis_to_demote) {
+          llvm::DemotePHIToStack(p);
+        }
+
+        std::vector<llvm::Instruction*> esc_insts;
+        for (auto& pi : *opt_merge_pred) {
+          if (&pi == opt_sub_phi || pi.isTerminator()) continue;
+          for (llvm::User* u : pi.users()) {
+            if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u)) {
+              if (ui->getParent() != opt_merge_pred) {
+                esc_insts.push_back(&pi);
+                break;
+              }
+            }
+          }
+        }
+        for (auto* ei : esc_insts) {
+          llvm::DemoteRegToStack(*ei, false);
+        }
+
+        std::vector<std::pair<llvm::BasicBlock*, llvm::Value*>> split_edges;
+        for (unsigned k = 0; k < opt_sub_phi->getNumIncomingValues(); ++k) {
+          llvm::BasicBlock* spred = opt_sub_phi->getIncomingBlock(k);
+          llvm::Value* sinc = opt_sub_phi->getIncomingValue(k);
+          auto* sbr = llvm::dyn_cast<llvm::BranchInst>(spred->getTerminator());
+          if (sbr && sbr->isUnconditional() && sbr->getSuccessor(0) == opt_merge_pred &&
+              resolves_inc_val(found_disp, found_phi, sinc, spred)) {
+            split_edges.emplace_back(spred, sinc);
+          }
+        }
+
+        uint32_t clone_id = 0;
+        for (auto& [spred, sinc] : split_edges) {
+          llvm::ValueToValueMapTy vmap;
+          llvm::BasicBlock* opt_clone = llvm::CloneBasicBlock(
+              opt_merge_pred, vmap, ".opt_split_" + std::to_string(clone_id++), &F);
+          for (auto it = opt_clone->begin(); it != opt_clone->end();) {
+            if (llvm::isa<llvm::PHINode>(&*it)) {
+              it = it->eraseFromParent();
+            } else {
+              break;
+            }
+          }
+          vmap[opt_sub_phi] = sinc;
+          for (auto& ci : *opt_clone) {
+            llvm::RemapInstruction(&ci, vmap,
+                                   llvm::RF_NoModuleLevelChanges | llvm::RF_IgnoreMissingLocals);
+          }
+          found_phi->addIncoming(sinc, opt_clone);
+          opt_sub_phi->removeIncomingValue(spred, /*DeletePHIIfEmpty=*/false);
+          spred->getTerminator()->setSuccessor(0, opt_clone);
+          fn_changed = true;
+        }
+        if (opt_sub_phi->getNumIncomingValues() == 0) {
+          found_phi->removeIncomingValue(opt_merge_pred, /*DeletePHIIfEmpty=*/false);
+          opt_merge_pred->getTerminator()->eraseFromParent();
+          new llvm::UnreachableInst(*ctx_, opt_merge_pred);
+          opt_sub_phi->replaceAllUsesWith(llvm::PoisonValue::get(opt_sub_phi->getType()));
+          opt_sub_phi->eraseFromParent();
+        }
+        if (fn_changed) {
+          llvm::EliminateUnreachableBlocks(F);
+          run_passes("mem2reg,simplifycfg,instcombine,adce");
+        }
+        continue;
       }
 
-      // Collect predecessors that unconditionally jump to found_disp and have resolvable state
+      // Case B: Compute `RedirectPlan`s on clean SSA IR BEFORE demoting PHINodes!
       struct RedirectPlan {
         llvm::BasicBlock* pred;
         llvm::Value* cond;  // nullptr for unconditional
@@ -587,7 +910,7 @@ uint32_t LiftedModule::unflatten_cff() {
 
         llvm::Value* inc = found_phi->getIncomingValue(i);
         if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(inc)) {
-          llvm::BasicBlock* dst = eval_dispatch(found_disp, found_phi, ci->getValue());
+          llvm::BasicBlock* dst = eval_dispatch(found_disp, found_phi, ci->getValue(), pred);
           if (dst && dst != found_disp) {
             plans.push_back({pred, nullptr, dst, nullptr});
           }
@@ -595,8 +918,8 @@ uint32_t LiftedModule::unflatten_cff() {
           auto* ct = llvm::dyn_cast<llvm::ConstantInt>(sel->getTrueValue());
           auto* cf = llvm::dyn_cast<llvm::ConstantInt>(sel->getFalseValue());
           if (ct && cf) {
-            llvm::BasicBlock* dt = eval_dispatch(found_disp, found_phi, ct->getValue());
-            llvm::BasicBlock* df = eval_dispatch(found_disp, found_phi, cf->getValue());
+            llvm::BasicBlock* dt = eval_dispatch(found_disp, found_phi, ct->getValue(), pred);
+            llvm::BasicBlock* df = eval_dispatch(found_disp, found_phi, cf->getValue(), pred);
             if (dt && df && dt != found_disp && df != found_disp) {
               plans.push_back({pred, sel->getCondition(), dt, df});
             }
@@ -606,8 +929,87 @@ uint32_t LiftedModule::unflatten_cff() {
 
       if (plans.empty()) break;
 
+      // Demote ALL PHINodes in F (including `found_phi`!) to stack allocas so bypassing `found_disp`
+      // or sub-dispatcher blocks never invalidates PHI predecessor lists or injects `poison`!
+      std::vector<llvm::PHINode*> all_phis;
+      for (auto& BB : F) {
+        for (auto& phi : BB.phis()) {
+          all_phis.push_back(&phi);
+        }
+      }
+      for (auto* p : all_phis) {
+        llvm::DemotePHIToStack(p);
+      }
+
+      // Any pure instruction in `found_disp` (e.g. `.reload` loads or CSE'd trunc/mask ops) used
+      // outside `found_disp` is cloned top-to-bottom at the top of each external user block so
+      // bypassing `found_disp` preserves SSA dominance.
+      {
+        std::unordered_map<llvm::BasicBlock*, std::unordered_set<llvm::Instruction*>> needed_per_bb;
+        for (auto& I : *found_disp) {
+          if (I.isTerminator()) continue;
+          for (llvm::User* u : I.users()) {
+            if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u)) {
+              if (ui->getParent() != found_disp) {
+                llvm::BasicBlock* ubb = ui->getParent();
+                std::queue<llvm::Instruction*> q;
+                q.push(&I);
+                while (!q.empty()) {
+                  llvm::Instruction* cur_i = q.front();
+                  q.pop();
+                  if (!needed_per_bb[ubb].insert(cur_i).second) continue;
+                  for (llvm::Value* op : cur_i->operands()) {
+                    if (auto* op_i = llvm::dyn_cast<llvm::Instruction>(op)) {
+                      if (op_i->getParent() == found_disp) q.push(op_i);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        for (auto& [ubb, needed] : needed_per_bb) {
+          llvm::Instruction* insert_before = &*ubb->getFirstInsertionPt();
+          std::unordered_map<llvm::Value*, llvm::Value*> vmap;
+          for (auto& I : *found_disp) {
+            if (!needed.contains(&I)) continue;
+            llvm::Instruction* cloned = I.clone();
+            for (unsigned op_idx = 0; op_idx < cloned->getNumOperands(); ++op_idx) {
+              if (auto it = vmap.find(cloned->getOperand(op_idx)); it != vmap.end()) {
+                cloned->setOperand(op_idx, it->second);
+              }
+            }
+            cloned->insertBefore(insert_before);
+            vmap[&I] = cloned;
+          }
+          for (auto& I : *found_disp) {
+            auto it = vmap.find(&I);
+            if (it == vmap.end()) continue;
+            std::vector<llvm::Use*> uses_in_ubb;
+            for (llvm::Use& use : I.uses()) {
+              if (auto* ui = llvm::dyn_cast<llvm::Instruction>(use.getUser())) {
+                if (ui->getParent() == ubb && !needed.contains(ui)) {
+                  // Don't rewrite operands of the newly cloned instructions themselves
+                  bool is_clone = false;
+                  for (auto& [orig_k, cl_v] : vmap) {
+                    if (cl_v == ui) {
+                      is_clone = true;
+                      break;
+                    }
+                  }
+                  if (!is_clone) uses_in_ubb.push_back(&use);
+                }
+              }
+            }
+            for (llvm::Use* u : uses_in_ubb) {
+              u->set(it->second);
+            }
+          }
+        }
+      }
+
       for (const auto& p : plans) {
-        found_phi->removeIncomingValue(p.pred, /*DeletePHIIfEmpty=*/false);
         p.pred->getTerminator()->eraseFromParent();
         llvm::IRBuilder<> B(p.pred);
         if (!p.cond || p.true_dst == p.false_dst) {
@@ -619,11 +1021,8 @@ uint32_t LiftedModule::unflatten_cff() {
         fn_changed = true;
       }
 
-      // If no predecessors remain for found_disp, clean up found_phi before mem2reg/simplifycfg
-      if (found_phi->getNumIncomingValues() == 0) {
-        found_phi->replaceAllUsesWith(llvm::PoisonValue::get(found_phi->getType()));
-        found_phi->eraseFromParent();
-      }
+      // Prune disconnected unreachable dispatcher cycles before running SSA/ADCE cleanup
+      llvm::EliminateUnreachableBlocks(F);
 
       // Restore clean SSA and prune dead dispatcher blocks
       run_passes("mem2reg,simplifycfg,instcombine,adce");
@@ -1218,6 +1617,8 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
       run_llvm_segment(pending_llvm);
       pending_llvm.clear();
       run_llvm_segment({tok});
+    } else if (tok == "instcombine") {
+      pending_llvm.push_back("instcombine<no-verify-fixpoint>");
     } else {
       pending_llvm.push_back(tok);
     }
@@ -1511,6 +1912,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
 
   llvm::Function* fn =
       llvm::Function::Create(fty, llvm::Function::ExternalLinkage, fname, mod);
+  fn->addFnAttr("no-stack-arg-probe");
   if (!opts.raw_state_abi) {
     if (arch_ == Arch::X86_64) {
       fn->getArg(0)->setName("rcx");
@@ -1538,14 +1940,15 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
                           "R8",  "R9",  "R10", "R11", "R12", "R13", "R14", "R15", "RIP"}) {
       add_canonical(r);
     }
-    for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7"}) {
+    for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7",
+                          "XMM8", "XMM9", "XMM10", "XMM11", "XMM12", "XMM13", "XMM14", "XMM15"}) {
       add_canonical(x);
     }
   } else {
     for (const char* r : {"EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP", "ESP", "EIP"}) {
       add_canonical(r);
     }
-    for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3"}) {
+    for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7"}) {
       add_canonical(x);
     }
   }
@@ -2169,6 +2572,15 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
             if (reg_by_name.contains(ret_r)) {
               builder.CreateStore(rv, reg_by_name[ret_r]->alloca);
             }
+            // SLEIGH's x86 `CALL` pushed the return address onto RSP/ESP before `CPUI_CALL`;
+            // simulate the callee's `RET` popping the return address so RSP/ESP stays balanced!
+            const char* sp_r = arch_ == Arch::X86_64 ? "RSP" : "ESP";
+            if (reg_by_name.contains(sp_r)) {
+              llvm::Value* sp_v = builder.CreateLoad(iptr_ty, reg_by_name[sp_r]->alloca);
+              builder.CreateStore(
+                  builder.CreateAdd(sp_v, llvm::ConstantInt::get(iptr_ty, ptr_bits / 8)),
+                  reg_by_name[sp_r]->alloca);
+            }
             break;
           }
 
@@ -2192,6 +2604,64 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
             const char* ret_r = arch_ == Arch::X86_64 ? "RAX" : "EAX";
             if (reg_by_name.contains(ret_r)) {
               builder.CreateStore(rv, reg_by_name[ret_r]->alloca);
+            }
+            // Pop return address pushed by SLEIGH's `CALLIND` (+ any known 32-bit Win32 stdcall args)
+            uint32_t pop_bytes = ptr_bits / 8;
+            if (arch_ == Arch::X86 && !opts.iat_imports.empty()) {
+              // Check if target came directly from an IAT memory varnode `[iat_va]` or a register
+              // loaded from `[iat_va]` earlier in this basic block!
+              if (op.inputs[0].space == VarnodeSpace::Ram) {
+                if (auto it = opts.iat_imports.find(op.inputs[0].offset);
+                    it != opts.iat_imports.end()) {
+                  pop_bytes += it->second.stdcall_bytes;
+                }
+              } else {
+                // Scan backwards in `pblock` for `LOAD const(iat_va)` flowing into `op.inputs[0]`
+                PCodeVarnode cur_vn = op.inputs[0];
+                for (int bi = static_cast<int>(i_idx); bi >= 0; --bi) {
+                  bool resolved_vn = false;
+                  const auto& prev_pi = pblock.insns[static_cast<size_t>(bi)];
+                  int max_op = (static_cast<size_t>(bi) == i_idx)
+                                   ? static_cast<int>(op_i) - 1
+                                   : static_cast<int>(prev_pi.ops.size()) - 1;
+                  for (int poj = max_op; poj >= 0; --poj) {
+                    const auto& pop = prev_pi.ops[static_cast<size_t>(poj)];
+                    if (!pop.output || pop.output->space != cur_vn.space ||
+                        pop.output->offset != cur_vn.offset) {
+                      continue;
+                    }
+                    if (pop.opcode == ghidra::CPUI_COPY && !pop.inputs.empty()) {
+                      cur_vn = pop.inputs[0];
+                      if (cur_vn.space == VarnodeSpace::Ram) {
+                        if (auto it = opts.iat_imports.find(cur_vn.offset);
+                            it != opts.iat_imports.end()) {
+                          pop_bytes += it->second.stdcall_bytes;
+                        }
+                        resolved_vn = true;
+                        break;
+                      }
+                    } else if (pop.opcode == ghidra::CPUI_LOAD && pop.inputs.size() >= 2 &&
+                               pop.inputs[1].space == VarnodeSpace::Const) {
+                      if (auto it = opts.iat_imports.find(pop.inputs[1].offset);
+                          it != opts.iat_imports.end()) {
+                        pop_bytes += it->second.stdcall_bytes;
+                      }
+                      resolved_vn = true;
+                      break;
+                    } else {
+                      resolved_vn = true;  // Overwritten by non-IAT op
+                      break;
+                    }
+                  }
+                  if (resolved_vn) break;
+                }
+              }
+            }
+            const char* sp_r = arch_ == Arch::X86_64 ? "RSP" : "ESP";
+            if (reg_by_name.contains(sp_r)) {
+              llvm::Value* sp_v = builder.CreateLoad(iptr_ty, reg_by_name[sp_r]->alloca);
+              builder.CreateStore(builder.CreateAdd(sp_v, llvm::ConstantInt::get(iptr_ty, pop_bytes)),
+                                  reg_by_name[sp_r]->alloca);
             }
             break;
           }
@@ -2279,15 +2749,49 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
   }
 
   // Apply post-lifting cleanup passes as requested
+  auto rewrite_synth_iat_calls = [&]() {
+    if (opts.synth_imports.empty()) return;
+    std::vector<std::pair<llvm::CallInst*, std::string>> to_rewrite;
+    for (auto& F : lm->module()) {
+      for (auto& BB : F) {
+        for (auto& I : BB) {
+          auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
+          if (!ci || !ci->getCalledFunction()) continue;
+          if (ci->getCalledFunction()->getName() != "karyo.call_indirect" || ci->arg_size() < 5) {
+            continue;
+          }
+          if (auto* target_ci = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(0))) {
+            VA sva = target_ci->getZExtValue();
+            if (auto it = opts.synth_imports.find(sva); it != opts.synth_imports.end()) {
+              to_rewrite.emplace_back(ci, "__karyo_iat_" + it->second.name);
+            }
+          }
+        }
+      }
+    }
+    for (auto& [ci, sym_name] : to_rewrite) {
+      llvm::IRBuilder<> B(ci);
+      auto callee = get_call_helper(sym_name);
+      llvm::Value* new_call = B.CreateCall(
+          callee, {ci->getArgOperand(1), ci->getArgOperand(2), ci->getArgOperand(3),
+                   ci->getArgOperand(4)});
+      ci->replaceAllUsesWith(new_call);
+      ci->eraseFromParent();
+    }
+  };
+
   if (opts.promote_registers && !opts.opt_pipeline.empty()) {
     std::string pipe = "mem2reg,partial_reg_cleanup,instcombine,stack_promote,sroa,instcombine";
     if (opts.fold_overlay_constants) {
       pipe += ",overlay_fold";
     }
-    pipe += "," + opts.opt_pipeline;
     lm->run_passes(pipe, &mem);
+    rewrite_synth_iat_calls();
+    lm->run_passes(opts.opt_pipeline, &mem);
+    rewrite_synth_iat_calls();
   } else if (opts.fold_overlay_constants) {
     lm->fold_overlay_constants(mem);
+    rewrite_synth_iat_calls();
   }
 
   return lm;

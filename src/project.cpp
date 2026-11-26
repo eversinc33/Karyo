@@ -6,6 +6,24 @@
 
 namespace karyo {
 
+namespace {
+
+void populate_iat_bindings(const PEImage& img, LiftOptions& opts) {
+  const auto& imps = img.imports();
+  for (size_t i = 0; i < imps.size(); ++i) {
+    IATImportBinding b;
+    b.dll = imps[i].dll;
+    b.name = imps[i].name;
+    b.iat_va = imps[i].iat_va;
+    b.synth_va = PEImage::kSyntheticImportBase + i * PEImage::kSyntheticImportStride;
+    b.stdcall_bytes = (img.arch() == Arch::X86) ? win32_stdcall_pop_bytes(imps[i].name) : 0;
+    opts.synth_imports[b.synth_va] = b;
+    opts.iat_imports[b.iat_va] = std::move(b);
+  }
+}
+
+}  // namespace
+
 std::unique_ptr<Project> Project::create(const std::string& binary_path,
                                          const std::string& workspace_dir) {
   auto proj = std::unique_ptr<Project>(new Project());
@@ -73,15 +91,17 @@ std::vector<TriageMetrics> Project::triage(size_t limit) const {
 }
 
 CFG Project::build_cfg(VA va, const OverlayMap* overlay,
-                       const std::unordered_map<VA, std::vector<VA>>& extra_edges) const {
+                       const std::unordered_map<VA, std::vector<VA>>& extra_edges,
+                       size_t max_blocks) const {
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
-  return disasm_->build_cfg(mem, va, extra_edges);
+  return disasm_->build_cfg(mem, va, extra_edges, max_blocks);
 }
 
-std::unique_ptr<LiftedModule> Project::lift_function(VA va, const OverlayMap* overlay,
-                                                     const LiftOptions& opts) {
+std::unique_ptr<LiftedModule> Project::lift_function(
+    VA va, const OverlayMap* overlay, const LiftOptions& opts,
+    const std::unordered_map<VA, std::vector<VA>>& extra_edges, size_t max_blocks) {
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
-  CFG cfg = disasm_->build_cfg(mem, va);
+  CFG cfg = disasm_->build_cfg(mem, va, extra_edges, max_blocks);
   auto fi = workspace_->get_function(va);
   std::string name;
   if (fi) {
@@ -91,7 +111,9 @@ std::unique_ptr<LiftedModule> Project::lift_function(VA va, const OverlayMap* ov
     oss << "sub_" << std::hex << va;
     name = oss.str();
   }
-  auto mod = lifter_->lift_cfg(cfg, mem, name, opts);
+  LiftOptions full_opts = opts;
+  populate_iat_bindings(*image_, full_opts);
+  auto mod = lifter_->lift_cfg(cfg, mem, name, full_opts);
   workspace_->save_function_ir(va, mod->to_bitcode(), mod->metrics());
   if (overlay) {
     workspace_->save_function_overlay(va, *overlay);
@@ -114,9 +136,12 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
   }
 
   IndirectResolveReport rep;
-  LiftOptions probe_opts = opts;
+  LiftOptions final_opts = opts;
+  populate_iat_bindings(*image_, final_opts);
+  LiftOptions probe_opts = final_opts;
   probe_opts.emit_indirect_fallback_intrinsic = true;
-  probe_opts.opt_pipeline = "mem2reg,instcombine,dce";
+  probe_opts.opt_pipeline =
+      "mem2reg,partial_reg_cleanup,instcombine,stack_promote,sroa,instcombine,overlay_fold,sccp,instcombine,dce";
 
   auto cfg_has_any_indirect_jmp = [](const CFG& c) {
     if (!c.unresolved_indirect_blocks.empty()) return true;
@@ -157,7 +182,7 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
   }
 
   rep.cfg = disasm_->build_cfg(mem, va, rep.resolved_edges);
-  rep.module = lifter_->lift_cfg(rep.cfg, mem, name, opts);
+  rep.module = lifter_->lift_cfg(rep.cfg, mem, name, final_opts);
 
   if (rep.module) {
     workspace_->save_function_ir(va, rep.module->to_bitcode(), rep.module->metrics());
@@ -215,7 +240,9 @@ DevirtReport Project::devirtualize_function(VA va, const DevirtOptions& opts,
 
   LiftOptions lopts;
   lopts.raw_state_abi = opts.raw_state_abi;
-  lopts.opt_pipeline = "mem2reg,instcombine,dce";
+  lopts.opt_pipeline =
+      "mem2reg,partial_reg_cleanup,instcombine,stack_promote,sroa,instcombine,overlay_fold,sccp,instcombine,dce";
+  populate_iat_bindings(*image_, lopts);
 
   LiftOptions probe_opts = lopts;
   probe_opts.emit_indirect_fallback_intrinsic = true;
@@ -278,6 +305,48 @@ DifferentialTestResult Project::differential_test_patched(VA va,
                                                           uint32_t num_vectors) const {
   auto patched_img = PEImage::load_file(patched_pe_path);
   return MicroEmulator::differential_test(*image_, va, *patched_img, va, num_vectors);
+}
+
+DifferentialTestResult Project::verify_by_emulation(
+    VA va, const std::vector<EmulationInputCase>& cases,
+    const LiftedModule* candidate_mod,
+    const std::string& patched_pe_path,
+    bool use_raw_state_shim,
+    bool stub_iat,
+    size_t max_insns) {
+  std::shared_ptr<PEImage> patched_img;
+  if (!patched_pe_path.empty()) {
+    patched_img = PEImage::load_file(patched_pe_path);
+  } else {
+    if (image_->raw_bytes().empty()) {
+      throw std::runtime_error(
+          "Project::verify_by_emulation requires a PE-backed project (not raw shellcode)");
+    }
+    std::unique_ptr<LiftedModule> owned_mod;
+    const LiftedModule* mod_ptr = candidate_mod;
+    if (!mod_ptr) {
+      if (auto bc = workspace_->load_function_ir(va)) {
+        owned_mod = LiftedModule::from_bitcode(*bc, image_->arch(), va);
+      } else {
+        LiftOptions opts;
+        opts.raw_state_abi = use_raw_state_shim;
+        owned_mod = lift_function(va, nullptr, opts);
+      }
+      mod_ptr = owned_mod.get();
+    }
+
+    FunctionPatchSpec ps;
+    ps.original_va = va;
+    ps.symbol_name = mod_ptr->func_name();
+    ps.coff_object = mod_ptr->emit_coff_object();
+    ps.use_raw_state_shim = use_raw_state_shim;
+
+    auto [_, patched_bytes] = PEPatcher::patch_pe_to_memory(image_->raw_bytes(), {std::move(ps)});
+    patched_img = PEImage::load_bytes(patched_bytes, "<patched-memory>");
+  }
+
+  return MicroEmulator::verify_by_emulation(*image_, va, *patched_img, va, cases, nullptr, nullptr,
+                                            stub_iat, max_insns);
 }
 
 PatchReport Project::patch_binary(const std::string& output_pe_path,

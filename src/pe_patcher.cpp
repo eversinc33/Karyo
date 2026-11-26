@@ -203,10 +203,10 @@ PatchReport PEPatcher::patch_pe_file(const std::string& input_pe_path,
   return patch_pe_bytes(bytes, specs, output_pe_path, extra_symbols);
 }
 
-PatchReport PEPatcher::patch_pe_bytes(const std::vector<uint8_t>& input_pe_bytes,
-                                      const std::vector<FunctionPatchSpec>& specs,
-                                      const std::string& output_pe_path,
-                                      const std::unordered_map<std::string, VA>& extra_symbols) {
+std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
+    const std::vector<uint8_t>& input_pe_bytes,
+    const std::vector<FunctionPatchSpec>& specs,
+    const std::unordered_map<std::string, VA>& extra_symbols) {
   if (specs.empty()) {
     throw std::runtime_error("PEPatcher: at least one FunctionPatchSpec is required");
   }
@@ -323,10 +323,14 @@ PatchReport PEPatcher::patch_pe_bytes(const std::vector<uint8_t>& input_pe_bytes
         lay.local_sym_offsets[sname] = lay.sec_offsets[sec_num] + csym.getValue();
       } else if (sec_num == 0) {
         std::string clean = sname;
+        if (arch == Arch::X86 && !clean.empty() && clean[0] == '_') {
+          clean = clean.substr(1);
+        }
         if (clean.rfind("__karyo_iat_", 0) == 0) {
           clean = clean.substr(std::strlen("__karyo_iat_"));
-        } else if (arch == Arch::X86 && !clean.empty() && clean[0] == '_') {
-          clean = clean.substr(1);
+        }
+        if (auto at_pos = clean.find('@'); at_pos != std::string::npos && at_pos > 0) {
+          clean = clean.substr(0, at_pos);
         }
         if (import_iat_map.contains(clean) && !iat_thunk_offsets.contains(clean)) {
           size_t thunk_off = align_up(karyo_buf.size(), 8);
@@ -360,6 +364,39 @@ PatchReport PEPatcher::patch_pe_bytes(const std::vector<uint8_t>& input_pe_bytes
 
   if (karyo_buf.empty()) {
     karyo_buf.resize(16, 0xCC);
+  }
+
+  // Reserve tiny helper stubs in `.karyo` for MSVC `__chkstk`, `karyo.intrinsic.*`, and `karyo.call_indirect`
+  const size_t chkstk_stub_off = align_up(karyo_buf.size(), 8);
+  karyo_buf.push_back(0xC3);  // ret
+
+  const size_t swi_stub_off = align_up(karyo_buf.size(), 8);
+  karyo_buf.resize(swi_stub_off, 0xCC);
+  karyo_buf.push_back(0xCC);  // int3
+  karyo_buf.push_back(0xC3);  // ret
+
+  const size_t intr_stub_off = align_up(karyo_buf.size(), 8);
+  karyo_buf.resize(intr_stub_off, 0xCC);
+  karyo_buf.insert(karyo_buf.end(), {0x31, 0xC0, 0xC3});  // xor eax, eax; ret
+
+  const size_t call_ind_stub_off = align_up(karyo_buf.size(), 8);
+  karyo_buf.resize(call_ind_stub_off, 0xCC);
+  if (arch == Arch::X86_64) {
+    // Win64 `@karyo.call_indirect(target, rcx, rdx, r8, r9)`: shift args and `jmp rax`
+    karyo_buf.insert(karyo_buf.end(),
+                     {0x48, 0x89, 0xC8,                    // mov rax, rcx
+                      0x48, 0x89, 0xD1,                    // mov rcx, rdx
+                      0x4C, 0x89, 0xC2,                    // mov rdx, r8
+                      0x4D, 0x89, 0xC8,                    // mov r8, r9
+                      0x4C, 0x8B, 0x4C, 0x24, 0x28,        // mov r9, [rsp+0x28]
+                      0xFF, 0xE0});                        // jmp rax
+  } else {
+    // x86 `@karyo.call_indirect(target, ecx, edx, ...)`: `mov ecx, [esp+8]; mov edx, [esp+12]; call [esp+4]; ret`
+    karyo_buf.insert(karyo_buf.end(),
+                     {0x8B, 0x4C, 0x24, 0x08,              // mov ecx, [esp+8]
+                      0x8B, 0x54, 0x24, 0x0C,              // mov edx, [esp+12]
+                      0xFF, 0x54, 0x24, 0x04,              // call dword ptr [esp+4]
+                      0xC3});                              // ret
   }
 
   // Pass 2: Inject `.karyo` section into LIEF PE binary to obtain its exact Virtual Address
@@ -410,12 +447,14 @@ PatchReport PEPatcher::patch_pe_bytes(const std::vector<uint8_t>& input_pe_bytes
     // original VA (which itself gets detoured to the patched function) or directly to fn_va!
     std::ostringstream kv;
     kv << "__karyo_va_" << std::hex << specs[i].original_va;
-    global_syms[kv.str()] = layouts[i].has_shim ? (karyo_va + layouts[i].shim_offset) : fn_va;
+    VA mapped_va = layouts[i].has_shim ? (karyo_va + layouts[i].shim_offset) : fn_va;
+    global_syms[kv.str()] = mapped_va;
+    global_syms["_" + kv.str()] = mapped_va;
   }
 
   // Pass 3: Resolve all COFF relocations & emit ABI shims
   PatchReport report;
-  report.output_path = output_pe_path;
+  report.output_path = "<memory>";
   report.karyo_section_va = karyo_va;
   report.karyo_section_size = static_cast<uint32_t>(karyo_buf.size());
 
@@ -431,6 +470,24 @@ PatchReport PEPatcher::patch_pe_bytes(const std::vector<uint8_t>& input_pe_bytes
       throw std::runtime_error("PEPatcher: unnamed external COFF symbol");
     }
     std::string sname = exp_nm->str();
+    std::string unmangled = sname;
+    if (arch == Arch::X86 && !unmangled.empty() && unmangled[0] == '_') {
+      unmangled = unmangled.substr(1);
+    }
+    if (sname == "__chkstk" || sname == "_chkstk" || sname == "___chkstk_ms" ||
+        sname == "__alloca_probe" || sname == "_alloca_probe" || sname == "_alloca_probe_16" ||
+        unmangled == "_chkstk" || unmangled == "_alloca_probe" || unmangled == "_alloca_probe_16") {
+      return karyo_va + chkstk_stub_off;
+    }
+    if (unmangled == "karyo.call_indirect" || unmangled == "karyo.jump_indirect") {
+      return karyo_va + call_ind_stub_off;
+    }
+    if (unmangled == "karyo.intrinsic.swi") {
+      return karyo_va + swi_stub_off;
+    }
+    if (unmangled.rfind("karyo.intrinsic.", 0) == 0) {
+      return karyo_va + intr_stub_off;
+    }
     if (auto it = lay.local_sym_offsets.find(sname); it != lay.local_sym_offsets.end()) {
       return karyo_va + it->second;
     }
@@ -440,11 +497,12 @@ PatchReport PEPatcher::patch_pe_bytes(const std::vector<uint8_t>& input_pe_bytes
     if (auto kva = parse_karyo_va_symbol(sname)) {
       return *kva;
     }
-    std::string clean = sname;
+    std::string clean = unmangled;
     if (clean.rfind("__karyo_iat_", 0) == 0) {
       clean = clean.substr(std::strlen("__karyo_iat_"));
-    } else if (arch == Arch::X86 && !clean.empty() && clean[0] == '_') {
-      clean = clean.substr(1);
+    }
+    if (auto at_pos = clean.find('@'); at_pos != std::string::npos && at_pos > 0) {
+      clean = clean.substr(0, at_pos);
     }
     if (auto it = iat_thunk_offsets.find(clean); it != iat_thunk_offsets.end()) {
       return karyo_va + it->second;
@@ -633,7 +691,26 @@ PatchReport PEPatcher::patch_pe_bytes(const std::vector<uint8_t>& input_pe_bytes
     bcfg.relocations = true;
   }
 
-  pe->write(output_pe_path, bcfg);
+  LIEF::PE::Builder builder(*pe, bcfg);
+  builder.build();
+  return {std::move(report), builder.get_build()};
+}
+
+PatchReport PEPatcher::patch_pe_bytes(const std::vector<uint8_t>& input_pe_bytes,
+                                      const std::vector<FunctionPatchSpec>& specs,
+                                      const std::string& output_pe_path,
+                                      const std::unordered_map<std::string, VA>& extra_symbols) {
+  auto [report, built_bytes] = patch_pe_to_memory(input_pe_bytes, specs, extra_symbols);
+  report.output_path = output_pe_path;
+  std::ofstream ofs(output_pe_path, std::ios::binary | std::ios::trunc);
+  if (!ofs) {
+    throw std::runtime_error("PEPatcher: could not open output path for writing: " +
+                             output_pe_path);
+  }
+  if (!built_bytes.empty()) {
+    ofs.write(reinterpret_cast<const char*>(built_bytes.data()),
+              static_cast<std::streamsize>(built_bytes.size()));
+  }
   return report;
 }
 

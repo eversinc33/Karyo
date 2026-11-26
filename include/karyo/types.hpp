@@ -4,6 +4,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace karyo {
@@ -114,6 +115,14 @@ struct TriageMetrics {
   double obfuscation_score = 0.0;
 };
 
+struct IATImportBinding {
+  std::string dll;
+  std::string name;
+  VA iat_va = 0;
+  VA synth_va = 0;
+  uint32_t stdcall_bytes = 0;
+};
+
 struct LiftOptions {
   bool eliminate_dead_flags = true;
   bool promote_registers = true;
@@ -121,6 +130,10 @@ struct LiftOptions {
   bool raw_state_abi = false;
   bool emit_indirect_fallback_intrinsic = false;
   std::string opt_pipeline = "mem2reg,instcombine,dce";
+  /// Synthetic import VA (`0x7DF00000 + idx*16`) -> import metadata & 32-bit stdcall cleanup bytes.
+  std::unordered_map<VA, IATImportBinding> synth_imports;
+  /// IAT slot VA (`image_base + iat_rva`) -> import metadata.
+  std::unordered_map<VA, IATImportBinding> iat_imports;
 };
 
 struct IRMetrics {

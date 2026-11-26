@@ -26,6 +26,10 @@ class PEImage {
   VA entry_point() const { return entry_point_; }
   const std::string& path() const { return path_; }
   const std::string& sha256() const { return sha256_; }
+  const std::vector<uint8_t>& raw_bytes() const { return raw_bytes_; }
+
+  static constexpr VA kSyntheticImportBase = 0x7DF00000ULL;
+  static constexpr uint64_t kSyntheticImportStride = 16;
 
   const std::vector<SectionInfo>& sections() const { return sections_; }
   const std::vector<ImportInfo>& imports() const { return imports_; }
@@ -52,6 +56,7 @@ class PEImage {
   VA entry_point_ = 0;
   std::string path_;
   std::string sha256_;
+  std::vector<uint8_t> raw_bytes_;
 
   std::vector<SectionInfo> sections_;
   std::vector<ImportInfo> imports_;

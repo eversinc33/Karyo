@@ -64,10 +64,13 @@ class Project {
   std::vector<TriageMetrics> triage(size_t limit = 20) const;
 
   CFG build_cfg(VA va, const OverlayMap* overlay = nullptr,
-                const std::unordered_map<VA, std::vector<VA>>& extra_edges = {}) const;
+                const std::unordered_map<VA, std::vector<VA>>& extra_edges = {},
+                size_t max_blocks = 4096) const;
 
-  std::unique_ptr<LiftedModule> lift_function(VA va, const OverlayMap* overlay = nullptr,
-                                              const LiftOptions& opts = {});
+  std::unique_ptr<LiftedModule> lift_function(
+      VA va, const OverlayMap* overlay = nullptr, const LiftOptions& opts = {},
+      const std::unordered_map<VA, std::vector<VA>>& extra_edges = {},
+      size_t max_blocks = 4096);
 
   /// Interleaved CFG <-> LLVM <-> Z3 recovery loop: iteratively lifts `va`, enumerates
   /// indirect branch targets via Z3 + OverlayMap, expands the CFG, and re-lifts into native
@@ -91,6 +94,18 @@ class Project {
   /// patched PE binary on disk across random and boundary input vectors.
   DifferentialTestResult differential_test_patched(VA va, const std::string& patched_pe_path,
                                                    uint32_t num_vectors = 24) const;
+
+  /// Relocated-PE concrete equivalence verification across custom `EmulationInputCase`s
+  /// (buffers/strings for `djb2`/`crc32`, caller stack args, `.data` globals, and IAT stubs).
+  /// Links & relocates `candidate_mod` (or staged workspace IR) into a full in-memory patched
+  /// `PEImage` via `PEPatcher::patch_pe_to_memory` when `patched_pe_path` is empty!
+  DifferentialTestResult verify_by_emulation(
+      VA va, const std::vector<EmulationInputCase>& cases,
+      const LiftedModule* candidate_mod = nullptr,
+      const std::string& patched_pe_path = "",
+      bool use_raw_state_shim = false,
+      bool stub_iat = true,
+      size_t max_insns = 100000);
 
   /// Compiles the specified functions (using persisted workspace IR or fresh lift) into COFF
   /// objects, links them into a `.karyo` section with detour trampolines, and writes a patched PE.

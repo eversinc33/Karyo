@@ -17,13 +17,46 @@ namespace karyo {
 
 struct EmulationOptions {
   std::map<std::string, uint64_t> initial_regs;
+  /// Explicit caller stack arguments (`[esp+4 + 4*i]` on x86; `[rsp+0x28 + 8*i]` on x64).
+  std::vector<uint64_t> stack_args;
   /// Optional stop address (e.g., end of unpacker/decryptor stub). If omitted, runs until `ret`.
   std::optional<VA> stop_va;
   size_t max_insns = 100000;
   bool record_trace = true;
+  /// When true, maps deterministic `xor eax, eax; ret [N]` stubs at synthetic IAT addresses.
+  bool stub_iat = false;
   /// Optional `[va, size]` ranges to snapshot at the end of emulation.
   std::vector<std::pair<VA, size_t>> snapshot_ranges;
 };
+
+struct EmulationArg {
+  bool is_buffer = false;
+  uint64_t scalar = 0;
+  std::vector<uint8_t> buffer;
+
+  static EmulationArg from_scalar(uint64_t v) { return EmulationArg{false, v, {}}; }
+  static EmulationArg from_bytes(std::vector<uint8_t> b) {
+    return EmulationArg{true, 0, std::move(b)};
+  }
+};
+
+struct EmulationInputCase {
+  /// High-level ABI arguments (scalars or byte buffers auto-allocated in scratch memory and bound
+  /// to `rcx, rdx, r8, r9, [rsp+0x28]...` on x64 or `[esp+4], [esp+8]...` on x86).
+  std::vector<EmulationArg> args;
+  /// Explicit register overrides (applied after `args`).
+  std::map<std::string, uint64_t> regs;
+  /// Explicit caller stack arguments (appended/applied after stack `args`).
+  std::vector<uint64_t> stack_args;
+  /// Explicit memory patches `{va -> bytes}` applied identically to both original and candidate.
+  std::map<VA, std::vector<uint8_t>> mem;
+  /// Optional `[va, size]` memory ranges (globals or output buffers) verified for byte equality.
+  std::vector<std::pair<VA, size_t>> compare_mem;
+};
+
+/// Returns standard 32-bit Win32 `__stdcall` callee stack-cleanup byte count (`N * 4`) for known
+/// Windows API names, or 0 for `cdecl` / unknown exports.
+uint32_t win32_stdcall_pop_bytes(const std::string& api_name);
 
 struct EmulationResult {
   bool halted_cleanly = false;
@@ -71,6 +104,17 @@ class MicroEmulator {
                                                   const PEImage& image_b, VA va_b,
                                                   uint32_t num_vectors = 24,
                                                   size_t max_insns = 100000);
+
+  /// Runs structured concrete equivalence verification between `(image_a, va_a)` and a relocated
+  /// `(image_b, va_b)` across caller-supplied `EmulationInputCase`s (supporting pointer/buffer
+  /// arguments like strings for `djb2`/`crc32`, caller stack args, global memory checks, and IAT stubs).
+  static DifferentialTestResult verify_by_emulation(
+      const PEImage& image_a, VA va_a, const PEImage& image_b, VA va_b,
+      const std::vector<EmulationInputCase>& cases,
+      const OverlayMap* base_overlay_a = nullptr,
+      const OverlayMap* base_overlay_b = nullptr,
+      bool stub_iat = true,
+      size_t max_insns = 100000);
 
  private:
   Arch arch_;
