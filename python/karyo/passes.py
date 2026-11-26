@@ -22,6 +22,8 @@ StackPromote = PassSpec("stack_promote")
 PartialRegCleanup = PassSpec("partial_reg_cleanup")
 CFFUnflatten = PassSpec("cff_unflatten")
 MBASimplify = PassSpec("mba_simplify")
+Z3OpaquePred = PassSpec("z3_opaque_pred")
+Z3IndirectBr = PassSpec("z3_indirect_br")
 
 # Common LLVM passes
 Mem2Reg = PassSpec("mem2reg")
@@ -74,6 +76,23 @@ DEOBF_CFF_PIPELINE = [
     SROA,
     InstCombine,
     OverlayFold,
+    SimplifyCFG,
+    CFFUnflatten,
+    MBASimplify,
+    O2,
+]
+DEOBF_Z3_PIPELINE = [
+    Mem2Reg,
+    PartialRegCleanup,
+    InstCombine,
+    StackPromote,
+    SROA,
+    InstCombine,
+    OverlayFold,
+    SCCP,
+    MBASimplify,
+    InstCombine,
+    Z3OpaquePred,
     SimplifyCFG,
     CFFUnflatten,
     MBASimplify,

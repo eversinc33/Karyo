@@ -2,6 +2,7 @@
 #include <Python.h>
 
 #include <karyo/project.hpp>
+#include <karyo/z3_engine.hpp>
 
 #include <memory>
 #include <sstream>
@@ -558,6 +559,204 @@ PyObject* py_module_simplify_mba(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
+PyObject* py_module_fold_opaque_predicates(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  PyObject* ov_cap = Py_None;
+  unsigned long timeout_ms = 1000;
+  if (!PyArg_ParseTuple(args, "O|Ok", &cap, &ov_cap, &timeout_ms)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  std::shared_ptr<karyo::OverlayMap> ov;
+  if (ov_cap != Py_None) {
+    ov = unwrap_shared<karyo::OverlayMap>(ov_cap, kOverlayCap);
+    if (!ov) return nullptr;
+  }
+  KARYO_PY_TRY
+    return PyLong_FromUnsignedLong(
+        m->fold_opaque_predicates(ov.get(), static_cast<uint32_t>(timeout_ms)));
+  KARYO_PY_CATCH
+}
+
+PyObject* py_module_enumerate_indirect_targets(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  PyObject* ov_cap = Py_None;
+  unsigned long max_targets = 32;
+  unsigned long timeout_ms = 1500;
+  if (!PyArg_ParseTuple(args, "O|Okk", &cap, &ov_cap, &max_targets, &timeout_ms)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  std::shared_ptr<karyo::OverlayMap> ov;
+  if (ov_cap != Py_None) {
+    ov = unwrap_shared<karyo::OverlayMap>(ov_cap, kOverlayCap);
+    if (!ov) return nullptr;
+  }
+  KARYO_PY_TRY
+    auto sets = karyo::Z3Engine::enumerate_indirect_targets(
+        *m, ov.get(), static_cast<uint32_t>(max_targets), static_cast<uint32_t>(timeout_ms));
+    PyObject* list = PyList_New(static_cast<Py_ssize_t>(sets.size()));
+    for (size_t i = 0; i < sets.size(); ++i) {
+      const auto& s = sets[i];
+      PyObject* tlist = PyList_New(static_cast<Py_ssize_t>(s.targets.size()));
+      for (size_t j = 0; j < s.targets.size(); ++j) {
+        PyList_SET_ITEM(tlist, static_cast<Py_ssize_t>(j),
+                        PyLong_FromUnsignedLongLong(s.targets[j]));
+      }
+      PyObject* item = Py_BuildValue(
+          "{s:K,s:s,s:N,s:O}",
+          "insn_va", static_cast<unsigned long long>(s.insn_va),
+          "block_name", s.block_name.c_str(),
+          "targets", tlist,
+          "complete", s.complete ? Py_True : Py_False);
+      PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
+    }
+    return list;
+  KARYO_PY_CATCH
+}
+
+PyObject* py_module_resolve_indirect_branches(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  PyObject* ov_cap = Py_None;
+  unsigned long max_targets = 32;
+  unsigned long timeout_ms = 1500;
+  if (!PyArg_ParseTuple(args, "O|Okk", &cap, &ov_cap, &max_targets, &timeout_ms)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  std::shared_ptr<karyo::OverlayMap> ov;
+  if (ov_cap != Py_None) {
+    ov = unwrap_shared<karyo::OverlayMap>(ov_cap, kOverlayCap);
+    if (!ov) return nullptr;
+  }
+  KARYO_PY_TRY
+    return PyLong_FromUnsignedLong(m->resolve_indirect_branches(
+        ov.get(), static_cast<uint32_t>(max_targets), static_cast<uint32_t>(timeout_ms)));
+  KARYO_PY_CATCH
+}
+
+PyObject* py_z3_verify_equiv(PyObject*, PyObject* args) {
+  PyObject* cap_a = nullptr;
+  PyObject* cap_b = nullptr;
+  PyObject* ov_cap = Py_None;
+  unsigned long fuzz_rounds = 64;
+  unsigned long timeout_ms = 5000;
+  unsigned long max_loop_iters = 4;
+  if (!PyArg_ParseTuple(args, "OO|Okkk", &cap_a, &cap_b, &ov_cap, &fuzz_rounds, &timeout_ms,
+                        &max_loop_iters)) {
+    return nullptr;
+  }
+  auto ma = unwrap_shared<karyo::LiftedModule>(cap_a, kModuleCap);
+  auto mb = unwrap_shared<karyo::LiftedModule>(cap_b, kModuleCap);
+  if (!ma || !mb) return nullptr;
+  std::shared_ptr<karyo::OverlayMap> ov;
+  if (ov_cap != Py_None) {
+    ov = unwrap_shared<karyo::OverlayMap>(ov_cap, kOverlayCap);
+    if (!ov) return nullptr;
+  }
+  KARYO_PY_TRY
+    karyo::EquivOptions opts;
+    opts.fuzz_rounds = static_cast<uint32_t>(fuzz_rounds);
+    opts.timeout_ms = static_cast<uint32_t>(timeout_ms);
+    opts.max_loop_iters = static_cast<uint32_t>(max_loop_iters);
+    opts.overlay = ov.get();
+
+    auto res = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
+    PyObject* ce_dict = PyDict_New();
+    for (const auto& [k, v] : res.counterexample) {
+      PyObject* py_v = PyLong_FromUnsignedLongLong(v);
+      PyDict_SetItemString(ce_dict, k.c_str(), py_v);
+      Py_DECREF(py_v);
+    }
+    return Py_BuildValue(
+        "{s:s,s:O,s:O,s:N,s:s}",
+        "status", karyo::equiv_status_name(res.status),
+        "equivalent", res.equivalent ? Py_True : Py_False,
+        "fuzz_passed", res.fuzz_passed ? Py_True : Py_False,
+        "counterexample", ce_dict,
+        "reason", res.reason.c_str());
+  KARYO_PY_CATCH
+}
+
+PyObject* py_project_resolve_indirect_jumps(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  unsigned long long va = 0;
+  PyObject* ov_cap = Py_None;
+  const char* opt_pipeline = "mem2reg,instcombine,dce";
+  unsigned long max_iters = 4;
+  unsigned long max_targets = 32;
+  if (!PyArg_ParseTuple(args, "OK|Oskk", &cap, &va, &ov_cap, &opt_pipeline, &max_iters,
+                        &max_targets)) {
+    return nullptr;
+  }
+  auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
+  if (!proj) return nullptr;
+  std::shared_ptr<karyo::OverlayMap> ov;
+  if (ov_cap != Py_None) {
+    ov = unwrap_shared<karyo::OverlayMap>(ov_cap, kOverlayCap);
+    if (!ov) return nullptr;
+  }
+  KARYO_PY_TRY
+    karyo::LiftOptions lopts;
+    lopts.opt_pipeline = opt_pipeline ? opt_pipeline : "";
+    auto rep = proj->resolve_indirect_jumps(va, ov.get(), lopts, static_cast<uint32_t>(max_iters),
+                                            static_cast<uint32_t>(max_targets));
+
+    PyObject* edges_dict = PyDict_New();
+    for (const auto& [insn_va, targets] : rep.resolved_edges) {
+      PyObject* k = PyLong_FromUnsignedLongLong(insn_va);
+      PyObject* tlist = PyList_New(static_cast<Py_ssize_t>(targets.size()));
+      for (size_t i = 0; i < targets.size(); ++i) {
+        PyList_SET_ITEM(tlist, static_cast<Py_ssize_t>(i),
+                        PyLong_FromUnsignedLongLong(targets[i]));
+      }
+      PyDict_SetItem(edges_dict, k, tlist);
+      Py_DECREF(k);
+      Py_DECREF(tlist);
+    }
+
+    PyObject* blocks_list = PyList_New(static_cast<Py_ssize_t>(rep.cfg.blocks.size()));
+    Py_ssize_t bi = 0;
+    for (const auto& [_, bb] : rep.cfg.blocks) {
+      PyObject* succs = PyList_New(static_cast<Py_ssize_t>(bb.successors.size()));
+      for (size_t s = 0; s < bb.successors.size(); ++s) {
+        PyList_SET_ITEM(succs, static_cast<Py_ssize_t>(s),
+                        PyLong_FromUnsignedLongLong(bb.successors[s]));
+      }
+      PyObject* insns = PyList_New(static_cast<Py_ssize_t>(bb.instructions.size()));
+      for (size_t j = 0; j < bb.instructions.size(); ++j) {
+        const auto& ii = bb.instructions[j];
+        PyList_SET_ITEM(insns, static_cast<Py_ssize_t>(j),
+                        Py_BuildValue("{s:K,s:B,s:s,s:s}", "va",
+                                      static_cast<unsigned long long>(ii.va), "length", ii.length,
+                                      "mnemonic", ii.mnemonic.c_str(), "text", ii.text.c_str()));
+      }
+      PyList_SET_ITEM(
+          blocks_list, bi++,
+          Py_BuildValue("{s:K,s:K,s:N,s:N,s:O,s:O}", "start_va",
+                        static_cast<unsigned long long>(bb.start_va), "end_va",
+                        static_cast<unsigned long long>(bb.end_va), "instructions", insns,
+                        "successors", succs, "has_indirect_branch",
+                        bb.has_indirect_branch ? Py_True : Py_False, "is_return_block",
+                        bb.is_return_block ? Py_True : Py_False));
+    }
+    PyObject* unres = PyList_New(static_cast<Py_ssize_t>(rep.cfg.unresolved_indirect_blocks.size()));
+    for (size_t u = 0; u < rep.cfg.unresolved_indirect_blocks.size(); ++u) {
+      PyList_SET_ITEM(unres, static_cast<Py_ssize_t>(u),
+                      PyLong_FromUnsignedLongLong(rep.cfg.unresolved_indirect_blocks[u]));
+    }
+    PyObject* cfg_dict = Py_BuildValue("{s:K,s:N,s:N}", "entry_va",
+                                       static_cast<unsigned long long>(rep.cfg.entry_va),
+                                       "blocks", blocks_list, "unresolved_indirect_blocks", unres);
+
+    PyObject* mod_cap =
+        wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(rep.module)), kModuleCap);
+
+    return Py_BuildValue("{s:N,s:N,s:N,s:k}",
+                         "cfg", cfg_dict,
+                         "module", mod_cap,
+                         "resolved_edges", edges_dict,
+                         "iterations", static_cast<unsigned long>(rep.iterations));
+  KARYO_PY_CATCH
+}
+
 PyObject* py_project_patch_binary(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
   const char* out_path = nullptr;
@@ -836,6 +1035,8 @@ PyMethodDef kMethods[] = {
     {"project_lift_function", py_project_lift_function, METH_VARARGS, "Lift function to LLVM IR."},
     {"project_patch_binary", py_project_patch_binary, METH_VARARGS,
      "Compile COFF objects, inject .karyo section, and patch PE binary."},
+    {"project_resolve_indirect_jumps", py_project_resolve_indirect_jumps, METH_VARARGS,
+     "Interleaved Z3 + LLVM indirect jump CFG recovery."},
 
     {"overlay_create", py_overlay_create, METH_NOARGS, "Create empty OverlayMap."},
     {"overlay_clone", py_overlay_clone, METH_VARARGS, "Clone OverlayMap."},
@@ -859,6 +1060,14 @@ PyMethodDef kMethods[] = {
      "Unflatten control-flow-flattened dispatchers."},
     {"module_simplify_mba", py_module_simplify_mba, METH_VARARGS,
      "Simplify linear Mixed Boolean-Arithmetic identities."},
+    {"module_fold_opaque_predicates", py_module_fold_opaque_predicates, METH_VARARGS,
+     "Fold provably constant conditional branches via Z3."},
+    {"module_enumerate_indirect_targets", py_module_enumerate_indirect_targets, METH_VARARGS,
+     "Enumerate indirect jump targets via Z3."},
+    {"module_resolve_indirect_branches", py_module_resolve_indirect_branches, METH_VARARGS,
+     "Convert resolved in-module indirect jumps into LLVM SwitchInst."},
+    {"z3_verify_equiv", py_z3_verify_equiv, METH_VARARGS,
+     "Fuzz-then-prove semantic equivalence between two LiftedModules."},
     {"module_run_passes", py_module_run_passes, METH_VARARGS, "Run LLVM / Karyo pass pipeline."},
     {"module_verify", py_module_verify, METH_VARARGS, "Verify LLVM module."},
     {"module_emit_coff", py_module_emit_coff, METH_VARARGS, "Emit Windows COFF .obj bytes."},

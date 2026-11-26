@@ -9,6 +9,7 @@ from typing import Any, Dict, Iterable, List, Optional, Union
 
 import _karyo_native as _native
 
+from . import z3 as _z3_mod
 from .passes import PassSpec, format_pipeline
 
 
@@ -99,6 +100,14 @@ class PatchReport:
                 for f in self.functions
             ],
         }
+
+
+@dataclass(frozen=True)
+class IndirectResolveResult:
+    cfg: "CFG"
+    ir: "LiftedIR"
+    resolved_edges: Dict[int, List[int]]
+    iterations: int
 
 
 @dataclass(frozen=True)
@@ -218,6 +227,42 @@ class LiftedIR:
         self._sync_workspace()
         return count
 
+    def fold_opaque_predicates(
+        self,
+        overlay: Optional[OverlayMap] = None,
+        timeout_ms: int = 1000,
+    ) -> int:
+        ov_handle = overlay._handle if overlay is not None else None
+        count = int(_native.module_fold_opaque_predicates(self._handle, ov_handle, timeout_ms))
+        self._sync_workspace()
+        return count
+
+    def enumerate_indirect_targets(
+        self,
+        overlay: Optional[OverlayMap] = None,
+        max_targets: int = 32,
+        timeout_ms: int = 1500,
+    ) -> List[Dict[str, Any]]:
+        ov_handle = overlay._handle if overlay is not None else None
+        return _native.module_enumerate_indirect_targets(
+            self._handle, ov_handle, max_targets, timeout_ms
+        )
+
+    def resolve_indirect_branches(
+        self,
+        overlay: Optional[OverlayMap] = None,
+        max_targets: int = 32,
+        timeout_ms: int = 1500,
+    ) -> int:
+        ov_handle = overlay._handle if overlay is not None else None
+        count = int(
+            _native.module_resolve_indirect_branches(
+                self._handle, ov_handle, max_targets, timeout_ms
+            )
+        )
+        self._sync_workspace()
+        return count
+
     def run_passes(
         self,
         pipeline: Union[str, Iterable[Union[str, PassSpec]]],
@@ -262,6 +307,36 @@ class Experiment:
         va = fn.va if isinstance(fn, Function) else int(fn)
         d = _native.ws_diff_function(self._project._handle, va, self.base_commit, "")
         return ExperimentDiff(**d)
+
+    def verify_equiv(
+        self,
+        fn_or_ir_a: Union[int, "Function", LiftedIR],
+        ir_b: Optional[LiftedIR] = None,
+        overlay: Optional[OverlayMap] = None,
+        fuzz_rounds: int = 64,
+        timeout_ms: int = 5000,
+        max_loop_iters: int = 4,
+    ) -> _z3_mod.EquivProof:
+        """Proves equivalence between experiment base commit IR and staged IR (or two LiftedIRs)."""
+        if isinstance(fn_or_ir_a, LiftedIR):
+            if ir_b is None:
+                raise ValueError("ir_b is required when first argument is a LiftedIR")
+            return _z3_mod.verify_equiv(
+                fn_or_ir_a, ir_b, overlay=overlay, fuzz_rounds=fuzz_rounds,
+                timeout_ms=timeout_ms, max_loop_iters=max_loop_iters
+            )
+        fn = fn_or_ir_a if isinstance(fn_or_ir_a, Function) else self._project.func(int(fn_or_ir_a))
+        base_ir = fn.load_ir(self.base_commit)
+        if base_ir is None:
+            raise RuntimeError(f"No baseline IR committed at {self.base_commit} for {hex(fn.va)}")
+        cand_ir = ir_b if ir_b is not None else fn.load_ir("")
+        if cand_ir is None:
+            raise RuntimeError(f"No candidate IR staged for {hex(fn.va)}")
+        ov = overlay if overlay is not None else fn.overlay
+        return _z3_mod.verify_equiv(
+            base_ir, cand_ir, overlay=ov, fuzz_rounds=fuzz_rounds,
+            timeout_ms=timeout_ms, max_loop_iters=max_loop_iters
+        )
 
     def commit(self, message: str = "", metrics: Optional[Dict[str, Any]] = None) -> str:
         if not self._active:
@@ -354,6 +429,33 @@ class Function:
     def compile_coff(self, out_path: Optional[Union[str, Path]] = None) -> bytes:
         ir = self.load_ir() or self.lift()
         return ir.emit_coff(out_path)
+
+    def resolve_indirect_jumps(
+        self,
+        overlay: Optional[OverlayMap] = None,
+        opt_pipeline: Union[str, Iterable[Union[str, PassSpec]]] = "mem2reg,instcombine,dce",
+        max_iters: int = 4,
+        max_targets: int = 32,
+    ) -> IndirectResolveResult:
+        ov_handle = overlay._handle if overlay is not None else None
+        pipe = format_pipeline(opt_pipeline)
+        raw = _native.project_resolve_indirect_jumps(
+            self._project._handle, self.va, ov_handle, pipe, max_iters, max_targets
+        )
+        raw_cfg = raw["cfg"]
+        blocks = {b["start_va"]: BasicBlock(**b) for b in raw_cfg["blocks"]}
+        cfg = CFG(
+            entry_va=raw_cfg["entry_va"],
+            blocks=blocks,
+            unresolved_indirect_blocks=raw_cfg["unresolved_indirect_blocks"],
+        )
+        ir = LiftedIR(raw["module"], project=self._project, va=self.va)
+        return IndirectResolveResult(
+            cfg=cfg,
+            ir=ir,
+            resolved_edges=raw["resolved_edges"],
+            iterations=raw["iterations"],
+        )
 
 
 class Project:

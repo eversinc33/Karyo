@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from . import project as karyo
+from . import z3 as karyo_z3
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -41,6 +42,16 @@ def main(argv: list[str] | None = None) -> int:
     p_patch.add_argument("out_exe")
     p_patch.add_argument("vas", nargs="+")
     p_patch.add_argument("--raw-shim", action="store_true", help="Wrap with GPR-preserving ABI shim")
+
+    p_equiv = sub.add_parser("verify-equiv", help="Prove Z3 equivalence between two workspace refs")
+    p_equiv.add_argument("workspace")
+    p_equiv.add_argument("va")
+    p_equiv.add_argument("from_ref")
+    p_equiv.add_argument("to_ref", nargs="?", default="")
+
+    p_rcfg = sub.add_parser("resolve-cfg", help="Run interleaved Z3 indirect-jump CFG recovery")
+    p_rcfg.add_argument("workspace")
+    p_rcfg.add_argument("va")
 
     args = parser.parse_args(argv)
 
@@ -89,6 +100,26 @@ def main(argv: list[str] | None = None) -> int:
         vas = [int(v, 0) for v in args.vas]
         rep = proj.patch_binary(args.out_exe, vas, use_raw_state_shim=args.raw_shim)
         print(json.dumps(rep.to_dict(), indent=2))
+        return 0
+
+    if args.cmd == "verify-equiv":
+        va = int(args.va, 0)
+        fn = proj.func(va)
+        ir_a = fn.load_ir(args.from_ref)
+        ir_b = fn.load_ir(args.to_ref)
+        if ir_a is None or ir_b is None:
+            raise SystemExit("Missing persisted IR for specified ref(s)")
+        proof = karyo_z3.verify_equiv(ir_a, ir_b, overlay=fn.overlay)
+        print(json.dumps(proof.to_dict(), indent=2))
+        return 0 if proof.equivalent else 2
+
+    if args.cmd == "resolve-cfg":
+        va = int(args.va, 0)
+        res = proj.func(va).resolve_indirect_jumps()
+        out = res.cfg.outline()
+        out["iterations"] = res.iterations
+        out["resolved_edges"] = {hex(k): [hex(t) for t in v] for k, v in res.resolved_edges.items()}
+        print(json.dumps(out, indent=2))
         return 0
 
     return 1

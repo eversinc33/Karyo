@@ -57,6 +57,29 @@ with proj.experiment("fold_rodata_and_o2") as exp:
         exp.rollback()
 ```
 
+### Z3 Equivalence Verification, Opaque Predicates & Interleaved Indirect-Jump Recovery
+
+```python
+# 1. Baseline lift committed to main
+with proj.experiment("baseline") as exp:
+    fn.lift(opt_pipeline="mem2reg,stack_promote,sroa,dce")
+    exp.commit("Baseline lift")
+
+# 2. Speculative Z3 + CFF + MBA deobfuscation with mathematical proof gate!
+with proj.experiment("z3_deobf") as exp:
+    ir = fn.lift(opt_pipeline=passes.DEOBF_Z3_PIPELINE)
+    proof = exp.verify_equiv(fn)  # Fuzz-then-prove via Z3!
+    if proof.equivalent:
+        exp.commit(f"Proven bit-exact equivalent ({proof.status})")
+    else:
+        print("Counterexample:", proof.counterexample)
+        exp.rollback()
+
+# 3. Interleaved CFG <-> LLVM <-> Z3 indirect jump recovery (jump tables / computed jumps)
+res = fn.resolve_indirect_jumps()
+print(res.cfg.outline(), res.resolved_edges)
+```
+
 ### Compiling & Patching Deobfuscated Functions Back into PE Executables
 
 ```python
@@ -84,6 +107,8 @@ PYTHONPATH=build/python:python python3 -m karyo cfg sample.karyo 0x140001000
 PYTHONPATH=build/python:python python3 -m karyo lift sample.karyo 0x140001000 --passes mem2reg,stack_promote,sroa,cff_unflatten,mba_simplify,default\<O2\>
 PYTHONPATH=build/python:python python3 -m karyo compile sample.karyo 0x140001000 out.obj
 PYTHONPATH=build/python:python python3 -m karyo patch sample.karyo sample_clean.exe 0x140001000
+PYTHONPATH=build/python:python python3 -m karyo verify-equiv sample.karyo 0x140001000 HEAD~1 HEAD
+PYTHONPATH=build/python:python python3 -m karyo resolve-cfg sample.karyo 0x140001000
 ```
 
 ## 4. Built-in LLVM & Karyo Passes (`karyo.passes`)
@@ -92,5 +117,7 @@ PYTHONPATH=build/python:python python3 -m karyo patch sample.karyo sample_clean.
 - `passes.PartialRegCleanup` (`"partial_reg_cleanup"`): Simplifies redundant `AL`/`AX`/`EAX` partial-register bitmasks.
 - `passes.CFFUnflatten` (`"cff_unflatten"`): Unflattens OLLVM/Polaris-style control-flow-flattening dispatchers (both `switch` and cascading `icmp` chains, handling unconditional and `select`/`cmov` conditional state transitions) while preserving SSA dominance.
 - `passes.MBASimplify` (`"mba_simplify"`): Collapses linear Mixed Boolean-Arithmetic identities (e.g. `(x^y) + 2*(x&y) -> x+y`, `(x|y) - (x&y) -> x^y`) that stock LLVM `-O2` misses.
+- `passes.Z3OpaquePred` (`"z3_opaque_pred"`): Queries Z3 under exact path reachability constraints to fold provably constant (`AlwaysTrue` / `AlwaysFalse`) branches into unconditional jumps.
+- `passes.Z3IndirectBr` (`"z3_indirect_br"`): Enumerates feasible `@karyo.jump_indirect` targets via Z3 + `OverlayMap` and rewrites resolved jumps into LLVM `SwitchInst`s.
 - Standard LLVM 19 passes: `Mem2Reg`, `SROA`, `InstCombine`, `GVN`, `SCCP`, `SimplifyCFG`, `ADCE`, `DCE`, `O1`, `O2`, `O3`.
-- Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`, `passes.DEOBF_CFF_PIPELINE`.
+- Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`, `passes.DEOBF_CFF_PIPELINE`, `passes.DEOBF_Z3_PIPELINE`.
