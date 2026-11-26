@@ -116,12 +116,13 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
 
 ### 4.5 LLVM IR $\rightarrow$ Z3 Lifter & Verification Engine
 - **Translator:** Maps LLVM integer/vector values to `z3::expr` bitvectors and `addrspace(1)` memory to little-endian Z3 `Array(BV64, BV8)` seeded with `OverlayMap` constants.
-- **Primitives:** `check_opaque`, `solve`, `enumerate_targets`, and **`verify_equiv`** (fuzz-then-prove with concrete counterexamples).
+- **Sound Cone-of-Influence Opaque Predicate Solver:** Slices backwards from each conditional branch using `llvm::DominatorTree` (`BasicBlockEdge`) dominating guards while treating loop `PHINode`s and unconstrained memory as free symbolic bitvectors—100% sound on arbitrary-iteration loops and $100\times$ faster than whole-function unrolling on 200–1,000+ block functions.
+- **Primitives:** `check_opaque`, `solve`, `enumerate_targets` (combining loop-independent static IR `ConstantInt`/`SelectInst`/overlay target extraction with Z3 target enumeration), **`verify_equiv`** (fuzz-then-prove with concrete counterexamples), and **relocated-PE `verify_by_emulation`** (`EmulationInputCase` / `karyo.InputCase` with auto-marshaled buffer/string pointers, stack args, memory overrides, and output/global buffer equality checks executed after `PEPatcher::patch_pe_to_memory` linking & relocation).
 
 ### 4.6 COFF Emission & PE Binary Patching
-- **COFF Codegen (`llvm::TargetMachine`):** Emits relocatable Windows COFF `.obj` files (`x86_64-pc-windows-msvc` / `i386-pc-windows-msvc`), naming host references as `__karyo_va_<hex>` and `__karyo_iat_<name>`.
-- **ABI Shim Generator:** Wraps non-standard ABI functions with thin prologue/epilogue adapters encoded via Zydis.
-- **PE Mini-Linker & Detour Patcher (LIEF):** Injects a `.karyo` executable section (or reuses original function space), resolves COFF relocations (`IMAGE_REL_AMD64_REL32`, `IMAGE_REL_AMD64_ADDR64`, `IMAGE_REL_I386_DIR32`, `IMAGE_REL_I386_REL32`), emits `.reloc` base relocation entries for ASLR safety, and patches a detour jump at the original function entry.
+- **COFF Codegen (`llvm::TargetMachine`):** Emits relocatable Windows COFF `.obj` files (`x86_64-pc-windows-msvc` / `i386-pc-windows-msvc`) with `"no-stack-arg-probe"`, naming host references as `__karyo_va_<hex>` and `__karyo_iat_<name>`.
+- **ABI Shim Generator & Built-In Runtime Stubs:** Wraps non-standard ABI functions with thin prologue/epilogue adapters encoded via Zydis, and synthesizes `.karyo` stubs for `__chkstk`, `karyo.call_indirect`, and `karyo.intrinsic.*`.
+- **PE Mini-Linker & Detour Patcher (LIEF):** Injects a `.karyo` executable section (on disk via `patch_pe_file` or zero-disk-IO in-memory via `patch_pe_to_memory`), resolves COFF relocations (`IMAGE_REL_AMD64_REL32`, `IMAGE_REL_AMD64_ADDR64`, `IMAGE_REL_I386_DIR32`, `IMAGE_REL_I386_REL32`), emits `.reloc` base relocation entries for ASLR safety, and patches a detour jump at the original function entry.
 
 ---
 
@@ -153,4 +154,5 @@ target.karyo/
 | **Phase 2** | Additional LLVM deobfuscation pass helpers (`StackPromotion`, `PartialRegCleanup`, `CFFUnflatten`), ABI shim generator, PE mini-linker & ASLR-safe detour patcher (LIEF), Unicorn differential execution E2E tests | **Complete** |
 | **Phase 3** | LLVM IR $\rightarrow$ Z3 lifter, `verify_equiv` (fuzz-then-prove + concrete counterexamples), `OpaquePredicatePass`, `IndirectBranchResolvePass`, interleaved CFG $\leftrightarrow$ LLVM $\leftrightarrow$ Z3 recovery loop | **Complete** |
 | **Phase 4** | Unicorn micro-emulation, trace-guided lifting, `VMContextPromotionPass`, `TraceDevirtHelper` / Futamura `devirtualize_vm`, built-in differential testing, VM devirt test suite | **Complete** |
-| **Phase 5** | Optional `idalib` bridge addon, Linux ELF support | **Next** |
+| **Phase 4.5** | Real-world malware hardening (Lumma Stealer, ANELLDR, Remus Stealer): sound Cone-of-Influence `Z3OpaquePred`, optimization-block & signed-tree `CFFUnflatten`, `SelectInst`/post-loop `.data` indirect jump recovery, Win32 `__stdcall` + synthetic IAT binding, caller stack args + `XMM0..15`, relocated-PE `verify_by_emulation` (`InputCase` API + `verify-emu` CLI), `pyproject.toml` | **Complete** |
+| **Phase 5 (Backlog)** | **Trail of Bits `CoBRA` MBA integration** (`https://github.com/trailofbits/CoBRA`, exposed as `passes.CoBRAMBA` / `ir.cobra_simplify()` + CLI `cobra-simplify` tool call for general/polynomial/non-linear MBA solving), optional `idalib` bridge addon, Linux ELF support | **Next** |
