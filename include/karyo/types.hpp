@@ -1,0 +1,154 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace karyo {
+
+using VA = uint64_t;
+
+enum class Arch : uint8_t {
+  X86 = 0,
+  X86_64 = 1,
+};
+
+inline const char* arch_name(Arch a) {
+  return a == Arch::X86_64 ? "x86_64" : "x86";
+}
+
+inline uint32_t arch_ptr_size(Arch a) {
+  return a == Arch::X86_64 ? 8 : 4;
+}
+
+enum class MemPerm : uint8_t {
+  None = 0,
+  Read = 1 << 0,
+  Write = 1 << 1,
+  Exec = 1 << 2,
+};
+
+inline MemPerm operator|(MemPerm a, MemPerm b) {
+  return static_cast<MemPerm>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+}
+
+inline bool has_perm(MemPerm p, MemPerm flag) {
+  return (static_cast<uint8_t>(p) & static_cast<uint8_t>(flag)) != 0;
+}
+
+enum class MemoryMutability : uint8_t {
+  Constant = 0,
+  Mutable = 1,
+  Volatile = 2,
+};
+
+struct SectionInfo {
+  std::string name;
+  VA va = 0;
+  uint64_t virtual_size = 0;
+  uint64_t raw_size = 0;
+  MemPerm perm = MemPerm::None;
+};
+
+struct ImportInfo {
+  std::string dll;
+  std::string name;
+  uint16_t ordinal = 0;
+  VA iat_va = 0;
+};
+
+struct ExportInfo {
+  std::string name;
+  uint32_t ordinal = 0;
+  VA va = 0;
+};
+
+struct FunctionInfo {
+  VA va = 0;
+  std::string name;
+  uint64_t size_hint = 0;
+  std::string source;  // "entry", "export", "pdata", "call", "user"
+};
+
+struct InstructionInfo {
+  VA va = 0;
+  uint8_t length = 0;
+  std::string mnemonic;
+  std::string text;
+  bool is_branch = false;
+  bool is_conditional = false;
+  bool is_call = false;
+  bool is_ret = false;
+  bool is_indirect = false;
+  bool is_bitwise_or_arith = false;
+  std::optional<VA> direct_target;
+};
+
+struct BasicBlock {
+  VA start_va = 0;
+  VA end_va = 0;  // exclusive
+  std::vector<InstructionInfo> instructions;
+  std::vector<VA> successors;
+  bool has_indirect_branch = false;
+  bool is_return_block = false;
+};
+
+struct CFG {
+  VA entry_va = 0;
+  std::map<VA, BasicBlock> blocks;
+  std::vector<VA> unresolved_indirect_blocks;
+};
+
+struct TriageMetrics {
+  VA va = 0;
+  std::string name;
+  uint32_t block_count = 0;
+  uint32_t insn_count = 0;
+  uint32_t edge_count = 0;
+  uint32_t cyclomatic_complexity = 1;
+  uint32_t indirect_branch_count = 0;
+  uint32_t bitwise_op_count = 0;
+  double bitwise_ratio = 0.0;
+  double obfuscation_score = 0.0;
+};
+
+struct LiftOptions {
+  bool eliminate_dead_flags = true;
+  bool promote_registers = true;
+  bool fold_overlay_constants = true;
+  bool raw_state_abi = false;
+  std::string opt_pipeline = "mem2reg,instcombine,dce";
+};
+
+struct IRMetrics {
+  uint32_t block_count = 0;
+  uint32_t insn_count = 0;
+  uint32_t alloca_count = 0;
+  uint32_t load_count = 0;
+  uint32_t store_count = 0;
+  uint32_t intrinsic_count = 0;
+  uint32_t indirect_br_count = 0;
+};
+
+struct ExperimentCommit {
+  std::string id;
+  std::string parent_id;
+  std::string branch;
+  std::string message;
+  int64_t timestamp = 0;
+  std::string metrics_json;
+};
+
+struct ExperimentDiff {
+  std::string from_commit;
+  std::string to_commit;
+  VA function_va = 0;
+  int32_t blocks_delta = 0;
+  int32_t insns_delta = 0;
+  int32_t indirect_br_delta = 0;
+  double insns_ratio = 1.0;
+};
+
+}  // namespace karyo

@@ -29,7 +29,7 @@ set(SLEIGH_SOURCES
 )
 
 add_library(karyo_sleigh STATIC ${SLEIGH_SOURCES})
-target_include_directories(karyo_sleigh PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(karyo_sleigh SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(karyo_sleigh PUBLIC ZLIB::ZLIB)
 set_target_properties(karyo_sleigh PROPERTIES
   CXX_STANDARD 17

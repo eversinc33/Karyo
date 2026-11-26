@@ -1,0 +1,280 @@
+#include <karyo/pe_image.hpp>
+
+#include <LIEF/PE.hpp>
+
+#include <array>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+
+namespace karyo {
+
+namespace {
+
+std::string sha256_bytes(const uint8_t* data, size_t len) {
+  static constexpr uint32_t k[64] = {
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+      0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+      0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+      0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+      0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+      0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+      0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+      0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+      0xc67178f2};
+  auto rotr = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); };
+  std::array<uint32_t, 8> state = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  auto transform = [&](const uint8_t block[64]) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+      w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+             (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+             (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+             static_cast<uint32_t>(block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+      uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+    for (int i = 0; i < 64; ++i) {
+      uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      uint32_t ch = (e & f) ^ ((~e) & g);
+      uint32_t t1 = h + S1 + ch + k[i] + w[i];
+      uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      uint32_t t2 = S0 + maj;
+      h = g;
+      g = f;
+      f = e;
+      e = d + t1;
+      d = c;
+      c = b;
+      b = a;
+      a = t1 + t2;
+    }
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+  };
+
+  uint8_t buf[64]{};
+  size_t blen = 0;
+  uint64_t total_bits = static_cast<uint64_t>(len) * 8;
+  for (size_t i = 0; i < len; ++i) {
+    buf[blen++] = data[i];
+    if (blen == 64) {
+      transform(buf);
+      blen = 0;
+    }
+  }
+  buf[blen++] = 0x80;
+  if (blen > 56) {
+    while (blen < 64) buf[blen++] = 0;
+    transform(buf);
+    blen = 0;
+  }
+  while (blen < 56) buf[blen++] = 0;
+  for (int i = 7; i >= 0; --i) {
+    buf[blen++] = static_cast<uint8_t>((total_bits >> (i * 8)) & 0xFF);
+  }
+  transform(buf);
+
+  std::ostringstream oss;
+  oss << std::hex << std::setfill('0');
+  for (uint32_t h : state) oss << std::setw(8) << h;
+  return oss.str();
+}
+
+}  // namespace
+
+std::shared_ptr<PEImage> PEImage::load_file(const std::string& path) {
+  std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+  if (!ifs) {
+    throw std::runtime_error("Could not open PE file: " + path);
+  }
+  std::streamsize sz = ifs.tellg();
+  ifs.seekg(0, std::ios::beg);
+  std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+  if (sz > 0 && !ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+    throw std::runtime_error("Could not read PE file: " + path);
+  }
+  return load_bytes(bytes, path);
+}
+
+std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes,
+                                             const std::string& name) {
+  LIEF::PE::ParserConfig cfg = LIEF::PE::ParserConfig::all();
+  std::unique_ptr<LIEF::PE::Binary> pe = LIEF::PE::Parser::parse(bytes, cfg);
+  if (!pe) {
+    throw std::runtime_error("LIEF failed to parse Windows PE binary: " + name);
+  }
+
+  auto machine = pe->header().machine();
+  Arch arch = Arch::X86_64;
+  if (machine == LIEF::PE::Header::MACHINE_TYPES::AMD64) {
+    arch = Arch::X86_64;
+  } else if (machine == LIEF::PE::Header::MACHINE_TYPES::I386) {
+    arch = Arch::X86;
+  } else {
+    throw std::runtime_error("Unsupported PE machine type (Karyo supports Windows x86/x86-64 only)");
+  }
+
+  auto img = std::shared_ptr<PEImage>(new PEImage());
+  img->arch_ = arch;
+  img->image_base_ = pe->imagebase();
+  img->entry_point_ = pe->entrypoint();
+  img->path_ = name;
+  img->sha256_ = sha256_bytes(bytes.data(), bytes.size());
+
+  // 1. Map sections into base_overlay_
+  for (const auto& sec : pe->sections()) {
+    SectionInfo si;
+    si.name = sec.name();
+    si.va = img->image_base_ + sec.virtual_address();
+    si.virtual_size = sec.virtual_size();
+    si.raw_size = sec.sizeof_raw_data();
+    si.perm = MemPerm::None;
+    if (sec.has_characteristic(LIEF::PE::Section::CHARACTERISTICS::MEM_READ)) {
+      si.perm = si.perm | MemPerm::Read;
+    }
+    if (sec.has_characteristic(LIEF::PE::Section::CHARACTERISTICS::MEM_WRITE)) {
+      si.perm = si.perm | MemPerm::Write;
+    }
+    if (sec.has_characteristic(LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE)) {
+      si.perm = si.perm | MemPerm::Exec;
+    }
+
+    auto span = sec.content();
+    size_t mapped_sz = static_cast<size_t>(std::max<uint64_t>(si.virtual_size, span.size()));
+    std::vector<uint8_t> buf(mapped_sz, 0);
+    if (!span.empty()) {
+      std::memcpy(buf.data(), span.data(), std::min(buf.size(), span.size()));
+    }
+
+    // Non-writable sections (.text, .rdata, etc.) default to Constant for LLVM folding
+    MemoryMutability mut = has_perm(si.perm, MemPerm::Write) ? MemoryMutability::Mutable
+                                                             : MemoryMutability::Constant;
+    img->base_overlay_.add_region(si.va, std::move(buf), mut, "sec:" + si.name);
+    img->sections_.push_back(std::move(si));
+  }
+
+  // 2. Imports (IAT)
+  if (pe->has_imports()) {
+    for (const auto& imp : pe->imports()) {
+      for (const auto& entry : imp.entries()) {
+        ImportInfo ii;
+        ii.dll = imp.name();
+        ii.name = entry.is_ordinal() ? ("ord_" + std::to_string(entry.ordinal())) : entry.name();
+        ii.ordinal = entry.is_ordinal() ? static_cast<uint16_t>(entry.ordinal()) : 0;
+        ii.iat_va = img->image_base_ + entry.iat_address();
+        img->iat_index_[ii.iat_va] = img->imports_.size();
+        img->imports_.push_back(std::move(ii));
+      }
+    }
+  }
+
+  // 3. Exports
+  if (const auto* exp = pe->get_export()) {
+    for (const auto& entry : exp->entries()) {
+      if (entry.is_forwarded()) continue;
+      ExportInfo ei;
+      ei.name = entry.name();
+      ei.ordinal = entry.ordinal();
+      ei.va = img->image_base_ + entry.address();
+      img->export_index_[ei.va] = img->exports_.size();
+      img->exports_.push_back(std::move(ei));
+    }
+  }
+
+  // 4. Win64 .pdata RuntimeFunctionX64 exception entries
+  if (pe->has_exceptions()) {
+    for (const auto& exc : pe->exceptions()) {
+      if (const auto* rf = dynamic_cast<const LIEF::PE::RuntimeFunctionX64*>(&exc)) {
+        FunctionInfo fi;
+        fi.va = img->image_base_ + rf->rva_start();
+        fi.size_hint = rf->size();
+        std::ostringstream oss;
+        oss << "sub_" << std::hex << fi.va;
+        fi.name = oss.str();
+        fi.source = "pdata";
+        img->pdata_functions_.push_back(std::move(fi));
+      }
+    }
+  }
+
+  return img;
+}
+
+std::shared_ptr<PEImage> PEImage::from_raw_code(Arch arch, VA image_base, VA code_va,
+                                                const std::vector<uint8_t>& code,
+                                                const std::string& name) {
+  auto img = std::shared_ptr<PEImage>(new PEImage());
+  img->arch_ = arch;
+  img->image_base_ = image_base;
+  img->entry_point_ = code_va;
+  img->path_ = name;
+  img->sha256_ = sha256_bytes(code.data(), code.size());
+
+  SectionInfo si;
+  si.name = ".text";
+  si.va = code_va;
+  si.virtual_size = code.size();
+  si.raw_size = code.size();
+  si.perm = MemPerm::Read | MemPerm::Exec;
+  img->sections_.push_back(si);
+
+  img->base_overlay_.add_region(code_va, code, MemoryMutability::Constant, "sec:.text");
+  return img;
+}
+
+std::optional<std::vector<uint8_t>> PEImage::read(VA va, size_t size) const {
+  return base_overlay_.read(va, size);
+}
+
+bool PEImage::is_mapped(VA va, size_t size) const { return base_overlay_.is_mapped(va, size); }
+
+const SectionInfo* PEImage::section_at(VA va) const {
+  for (const auto& s : sections_) {
+    uint64_t span = std::max(s.virtual_size, s.raw_size);
+    if (va >= s.va && (va - s.va) < span) {
+      return &s;
+    }
+  }
+  return nullptr;
+}
+
+bool PEImage::is_executable(VA va) const {
+  const auto* s = section_at(va);
+  return s && has_perm(s->perm, MemPerm::Exec);
+}
+
+bool PEImage::is_readonly(VA va) const {
+  const auto* s = section_at(va);
+  return s && has_perm(s->perm, MemPerm::Read) && !has_perm(s->perm, MemPerm::Write);
+}
+
+std::optional<ImportInfo> PEImage::lookup_import(VA iat_va) const {
+  auto it = iat_index_.find(iat_va);
+  if (it == iat_index_.end()) return std::nullopt;
+  return imports_[it->second];
+}
+
+std::optional<ExportInfo> PEImage::lookup_export(VA va) const {
+  auto it = export_index_.find(va);
+  if (it == export_index_.end()) return std::nullopt;
+  return exports_[it->second];
+}
+
+}  // namespace karyo

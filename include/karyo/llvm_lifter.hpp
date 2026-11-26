@@ -1,0 +1,87 @@
+#pragma once
+
+#include <karyo/overlay.hpp>
+#include <karyo/sleigh_engine.hpp>
+#include <karyo/types.hpp>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace llvm {
+class LLVMContext;
+class Module;
+}  // namespace llvm
+
+namespace karyo {
+
+/// Owns a lifted LLVM Module and its LLVMContext.
+class LiftedModule {
+ public:
+  LiftedModule(Arch arch, std::string func_name, VA entry_va);
+  ~LiftedModule();
+
+  LiftedModule(LiftedModule&&) noexcept;
+  LiftedModule& operator=(LiftedModule&&) noexcept;
+  LiftedModule(const LiftedModule&) = delete;
+  LiftedModule& operator=(const LiftedModule&) = delete;
+
+  Arch arch() const { return arch_; }
+  VA entry_va() const { return entry_va_; }
+  const std::string& func_name() const { return func_name_; }
+
+  llvm::LLVMContext& context();
+  llvm::Module& module();
+  const llvm::Module& module() const;
+
+  std::string to_ir_string() const;
+  std::vector<uint8_t> to_bitcode() const;
+  static std::unique_ptr<LiftedModule> from_bitcode(const std::vector<uint8_t>& bc, Arch arch,
+                                                    VA entry_va = 0);
+
+  /// Runs a custom Karyo OverlayConstantFoldPass: replaces addrspace(1) loads
+  /// from constant addresses backed by `overlay` with LLVM ConstantInts.
+  /// Returns the number of loads folded.
+  uint32_t fold_overlay_constants(const OverlayMap& overlay);
+
+  /// Runs Karyo's algebraic MBA simplification pass (collapses linear MBA identities
+  /// that stock LLVM InstCombine/-O2 misses, e.g. `(x^y) + 2*(x&y) -> x+y`).
+  /// Returns the number of expressions simplified.
+  uint32_t simplify_mba();
+
+  /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
+  /// Also recognizes Karyo helper pass names: "overlay_fold", "mba_simplify".
+  IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
+
+  IRMetrics metrics() const;
+  bool verify(std::string* error_out = nullptr) const;
+
+  /// Compiles the LLVM module to a Windows COFF (.obj) relocatable object file.
+  std::vector<uint8_t> emit_coff_object() const;
+
+ private:
+  Arch arch_;
+  std::string func_name_;
+  VA entry_va_ = 0;
+  std::unique_ptr<llvm::LLVMContext> ctx_;
+  std::unique_ptr<llvm::Module> mod_;
+};
+
+/// Lifts an x86 / x86-64 CFG via SLEIGH P-Code + dead-flag elimination into clean LLVM IR.
+class LLVMLifter {
+ public:
+  explicit LLVMLifter(Arch arch, const std::string& spec_dir = KARYO_SLEIGH_SPEC_DIR);
+  ~LLVMLifter() = default;
+
+  std::unique_ptr<LiftedModule> lift_cfg(const CFG& cfg, const OverlayMap& mem,
+                                         const std::string& func_name = "",
+                                         const LiftOptions& opts = {});
+
+  SleighEngine& sleigh() { return sleigh_; }
+
+ private:
+  Arch arch_;
+  SleighEngine sleigh_;
+};
+
+}  // namespace karyo

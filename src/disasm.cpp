@@ -1,0 +1,431 @@
+#include <karyo/disasm.hpp>
+
+#include <Zydis/Zydis.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <queue>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <unordered_set>
+
+namespace karyo {
+
+struct Disassembler::Impl {
+  ZydisDecoder decoder;
+  ZydisFormatter formatter;
+};
+
+Disassembler::Disassembler(Arch arch) : arch_(arch), impl_(std::make_unique<Impl>()) {
+  ZydisMachineMode mode =
+      (arch == Arch::X86_64) ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
+  ZydisStackWidth sw =
+      (arch == Arch::X86_64) ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32;
+  if (!ZYAN_SUCCESS(ZydisDecoderInit(&impl_->decoder, mode, sw))) {
+    throw std::runtime_error("Failed to initialize ZydisDecoder");
+  }
+  if (!ZYAN_SUCCESS(ZydisFormatterInit(&impl_->formatter, ZYDIS_FORMATTER_STYLE_INTEL))) {
+    throw std::runtime_error("Failed to initialize ZydisFormatter");
+  }
+}
+
+Disassembler::~Disassembler() = default;
+
+namespace {
+
+bool is_bitwise_or_mba_mnemonic(ZydisMnemonic m) {
+  switch (m) {
+    case ZYDIS_MNEMONIC_XOR:
+    case ZYDIS_MNEMONIC_AND:
+    case ZYDIS_MNEMONIC_OR:
+    case ZYDIS_MNEMONIC_NOT:
+    case ZYDIS_MNEMONIC_NEG:
+    case ZYDIS_MNEMONIC_SHL:
+    case ZYDIS_MNEMONIC_SHR:
+    case ZYDIS_MNEMONIC_SAR:
+    case ZYDIS_MNEMONIC_ROL:
+    case ZYDIS_MNEMONIC_ROR:
+    case ZYDIS_MNEMONIC_ADD:
+    case ZYDIS_MNEMONIC_SUB:
+    case ZYDIS_MNEMONIC_IMUL:
+    case ZYDIS_MNEMONIC_MUL:
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+std::optional<InstructionInfo> Disassembler::decode_one(const OverlayMap& mem, VA va) const {
+  // Fetch up to 15 bytes (max x86 instruction length); tolerate partial tail at end of section
+  uint8_t buf[15]{};
+  size_t avail = 0;
+  for (size_t i = 0; i < 15; ++i) {
+    auto b = mem.read_byte(va + i);
+    if (!b) break;
+    buf[avail++] = *b;
+  }
+  if (avail == 0) return std::nullopt;
+
+  ZydisDecodedInstruction zinsn;
+  ZydisDecodedOperand zops[ZYDIS_MAX_OPERAND_COUNT];
+  if (!ZYAN_SUCCESS(
+          ZydisDecoderDecodeFull(&impl_->decoder, buf, avail, &zinsn, zops))) {
+    return std::nullopt;
+  }
+
+  InstructionInfo info;
+  info.va = va;
+  info.length = zinsn.length;
+  const char* mn = ZydisMnemonicGetString(zinsn.mnemonic);
+  info.mnemonic = mn ? mn : "invalid";
+
+  char text_buf[256]{};
+  if (ZYAN_SUCCESS(ZydisFormatterFormatInstruction(
+          &impl_->formatter, &zinsn, zops, zinsn.operand_count_visible, text_buf,
+          sizeof(text_buf), va, ZYAN_NULL))) {
+    info.text = text_buf;
+  } else {
+    info.text = info.mnemonic;
+  }
+
+  info.is_bitwise_or_arith = is_bitwise_or_mba_mnemonic(zinsn.mnemonic);
+
+  switch (zinsn.meta.category) {
+    case ZYDIS_CATEGORY_COND_BR:
+      info.is_branch = true;
+      info.is_conditional = true;
+      break;
+    case ZYDIS_CATEGORY_UNCOND_BR:
+      info.is_branch = true;
+      info.is_conditional = false;
+      break;
+    case ZYDIS_CATEGORY_CALL:
+      info.is_call = true;
+      break;
+    case ZYDIS_CATEGORY_RET:
+      info.is_ret = true;
+      break;
+    default:
+      break;
+  }
+
+  if (info.is_branch || info.is_call) {
+    if (zinsn.operand_count_visible > 0) {
+      const auto& op0 = zops[0];
+      if (op0.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        ZyanU64 target = 0;
+        if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&zinsn, &op0, va, &target))) {
+          info.direct_target = static_cast<VA>(target);
+        }
+      } else {
+        info.is_indirect = true;
+      }
+    }
+  }
+
+  return info;
+}
+
+std::vector<InstructionInfo> Disassembler::disassemble_range(const OverlayMap& mem, VA va,
+                                                             size_t max_insns) const {
+  std::vector<InstructionInfo> out;
+  out.reserve(max_insns);
+  VA cur = va;
+  for (size_t i = 0; i < max_insns; ++i) {
+    auto insn = decode_one(mem, cur);
+    if (!insn || insn->length == 0) break;
+    cur += insn->length;
+    out.push_back(std::move(*insn));
+  }
+  return out;
+}
+
+CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
+                            const std::unordered_map<VA, std::vector<VA>>& extra_edges,
+                            size_t max_blocks) const {
+  CFG cfg;
+  cfg.entry_va = entry_va;
+
+  // Phase 1: Recursive discovery of instructions and basic-block leaders.
+  std::set<VA> leaders;
+  std::map<VA, InstructionInfo> insn_map;
+  std::queue<VA> worklist;
+  std::unordered_set<VA> queued;
+
+  auto enqueue = [&](VA addr) {
+    if (queued.insert(addr).second && mem.is_mapped(addr)) {
+      worklist.push(addr);
+    }
+  };
+
+  leaders.insert(entry_va);
+  enqueue(entry_va);
+
+  constexpr size_t kMaxInsnsPerFunc = 32768;
+  while (!worklist.empty() && insn_map.size() < kMaxInsnsPerFunc) {
+    VA cur = worklist.front();
+    worklist.pop();
+
+    while (insn_map.size() < kMaxInsnsPerFunc) {
+      if (insn_map.contains(cur)) break;
+      auto insn = decode_one(mem, cur);
+      if (!insn || insn->length == 0) break;
+
+      VA next_va = cur + insn->length;
+      auto [it, inserted] = insn_map.emplace(cur, std::move(*insn));
+      const InstructionInfo& ii = it->second;
+
+      // Feed any externally-resolved indirect targets for this instruction address
+      if (auto ex = extra_edges.find(cur); ex != extra_edges.end()) {
+        for (VA t : ex->second) {
+          leaders.insert(t);
+          enqueue(t);
+        }
+      }
+
+      if (ii.is_ret || ii.mnemonic == "int3" || ii.mnemonic == "ud2" || ii.mnemonic == "hlt") {
+        break;
+      }
+
+      if (ii.is_branch) {
+        if (ii.direct_target) {
+          leaders.insert(*ii.direct_target);
+          enqueue(*ii.direct_target);
+        }
+        if (ii.is_conditional) {
+          leaders.insert(next_va);
+          enqueue(next_va);
+        }
+        break;
+      }
+
+      // Fall through (including after direct/indirect calls)
+      cur = next_va;
+    }
+  }
+
+  // Phase 2: Partition decoded instructions into basic blocks using leaders.
+  size_t built = 0;
+  for (VA leader : leaders) {
+    if (built >= max_blocks) break;
+    auto it = insn_map.find(leader);
+    if (it == insn_map.end()) continue;
+
+    BasicBlock bb;
+    bb.start_va = leader;
+
+    VA cur = leader;
+    while (true) {
+      auto iit = insn_map.find(cur);
+      if (iit == insn_map.end()) break;
+      const InstructionInfo& ii = iit->second;
+      bb.instructions.push_back(ii);
+      VA next_va = cur + ii.length;
+      bb.end_va = next_va;
+
+      if (ii.is_ret) {
+        bb.is_return_block = true;
+        break;
+      }
+      if (ii.mnemonic == "int3" || ii.mnemonic == "ud2" || ii.mnemonic == "hlt") {
+        break;
+      }
+      if (ii.is_branch) {
+        if (ii.direct_target && insn_map.contains(*ii.direct_target)) {
+          bb.successors.push_back(*ii.direct_target);
+        }
+        if (ii.is_conditional && insn_map.contains(next_va)) {
+          bb.successors.push_back(next_va);
+        }
+        if (ii.is_indirect) {
+          if (auto ex = extra_edges.find(cur); ex != extra_edges.end() && !ex->second.empty()) {
+            for (VA t : ex->second) {
+              if (insn_map.contains(t)) bb.successors.push_back(t);
+            }
+          } else {
+            bb.has_indirect_branch = true;
+            cfg.unresolved_indirect_blocks.push_back(bb.start_va);
+          }
+        }
+        break;
+      }
+
+      // If next_va is another leader, terminate block with fallthrough edge
+      if (leaders.contains(next_va)) {
+        if (insn_map.contains(next_va)) {
+          bb.successors.push_back(next_va);
+        }
+        break;
+      }
+      cur = next_va;
+    }
+
+    if (!bb.instructions.empty()) {
+      // Deduplicate successors while preserving order
+      std::vector<VA> uniq;
+      for (VA s : bb.successors) {
+        if (std::find(uniq.begin(), uniq.end(), s) == uniq.end()) {
+          uniq.push_back(s);
+        }
+      }
+      bb.successors = std::move(uniq);
+      cfg.blocks.emplace(bb.start_va, std::move(bb));
+      ++built;
+    }
+  }
+
+  return cfg;
+}
+
+std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image,
+                                                           const OverlayMap& mem) const {
+  std::map<VA, FunctionInfo> funcs;
+
+  auto add_func = [&](VA va, const std::string& name, uint64_t size_hint,
+                      const std::string& source) {
+    if (va == 0 || !image.is_executable(va)) return;
+    auto it = funcs.find(va);
+    if (it == funcs.end()) {
+      funcs.emplace(va, FunctionInfo{va, name, size_hint, source});
+    } else {
+      // Prefer richer names (export / entry over sub_*)
+      if (it->second.name.rfind("sub_", 0) == 0 && name.rfind("sub_", 0) != 0) {
+        it->second.name = name;
+      }
+      if (it->second.size_hint == 0 && size_hint > 0) {
+        it->second.size_hint = size_hint;
+      }
+    }
+  };
+
+  auto hex_name = [](VA va) {
+    std::ostringstream oss;
+    oss << "sub_" << std::hex << va;
+    return oss.str();
+  };
+
+  // 1. Entry point
+  if (image.entry_point() != 0) {
+    add_func(image.entry_point(), "entry_point", 0, "entry");
+  }
+
+  // 2. Exports
+  for (const auto& exp : image.exports()) {
+    std::string nm = exp.name.empty() ? ("ord_" + std::to_string(exp.ordinal)) : exp.name;
+    add_func(exp.va, nm, 0, "export");
+  }
+
+  // 3. Win64 .pdata exception table (highly accurate)
+  for (const auto& pf : image.pdata_functions()) {
+    add_func(pf.va, pf.name.empty() ? hex_name(pf.va) : pf.name, pf.size_hint, "pdata");
+  }
+
+  // 4. Direct call targets discovered by walking known functions
+  std::queue<VA> scan_queue;
+  std::unordered_set<VA> scanned;
+  for (const auto& [va, _] : funcs) {
+    scan_queue.push(va);
+    scanned.insert(va);
+  }
+
+  constexpr size_t kMaxAutoDiscover = 2048;
+  while (!scan_queue.empty() && funcs.size() < kMaxAutoDiscover) {
+    VA fva = scan_queue.front();
+    scan_queue.pop();
+    CFG cfg = build_cfg(mem, fva, {}, 512);
+    for (const auto& [_, bb] : cfg.blocks) {
+      for (const auto& insn : bb.instructions) {
+        if (insn.is_call && insn.direct_target && image.is_executable(*insn.direct_target)) {
+          VA target = *insn.direct_target;
+          add_func(target, hex_name(target), 0, "call");
+          if (scanned.insert(target).second) {
+            scan_queue.push(target);
+          }
+        }
+      }
+    }
+  }
+
+  std::vector<FunctionInfo> result;
+  result.reserve(funcs.size());
+  for (auto& [_, fi] : funcs) {
+    result.push_back(std::move(fi));
+  }
+  return result;
+}
+
+TriageMetrics Disassembler::score_function(const CFG& cfg, const std::string& name) {
+  TriageMetrics m;
+  m.va = cfg.entry_va;
+  m.name = name;
+  m.block_count = static_cast<uint32_t>(cfg.blocks.size());
+
+  uint32_t max_in_degree = 0;
+  std::unordered_map<VA, uint32_t> in_degree;
+
+  for (const auto& [_, bb] : cfg.blocks) {
+    m.insn_count += static_cast<uint32_t>(bb.instructions.size());
+    m.edge_count += static_cast<uint32_t>(bb.successors.size());
+    if (bb.has_indirect_branch) {
+      ++m.indirect_branch_count;
+    }
+    for (VA s : bb.successors) {
+      uint32_t d = ++in_degree[s];
+      if (d > max_in_degree) max_in_degree = d;
+    }
+    for (const auto& insn : bb.instructions) {
+      if (insn.is_bitwise_or_arith) {
+        ++m.bitwise_op_count;
+      }
+    }
+  }
+
+  // Cyclomatic complexity: E - N + 2 (clamped >= 1)
+  int32_t cc = static_cast<int32_t>(m.edge_count) - static_cast<int32_t>(m.block_count) + 2;
+  m.cyclomatic_complexity = static_cast<uint32_t>(std::max<int32_t>(1, cc));
+  m.bitwise_ratio = m.insn_count > 0
+                        ? static_cast<double>(m.bitwise_op_count) / static_cast<double>(m.insn_count)
+                        : 0.0;
+
+  // Composite obfuscation heuristic:
+  // - high cyclomatic complexity (CFF / bogus CF)
+  // - high fan-in dispatcher node (CFF / VM dispatcher)
+  // - indirect branches (VM dispatch / jump-table obfuscation)
+  // - high bitwise/arith instruction ratio (MBA)
+  double dispatcher_bonus = max_in_degree >= 5 ? static_cast<double>(max_in_degree) * 2.5 : 0.0;
+  double mba_bonus = m.bitwise_ratio > 0.45 ? (m.bitwise_ratio - 0.45) * 40.0 : 0.0;
+  m.obfuscation_score = static_cast<double>(m.cyclomatic_complexity) * 1.2 +
+                        static_cast<double>(m.indirect_branch_count) * 15.0 +
+                        dispatcher_bonus + mba_bonus;
+  return m;
+}
+
+std::vector<uint8_t> Disassembler::encode_jmp_rel32(VA from_va, VA to_va) const {
+  int64_t rel = static_cast<int64_t>(to_va) - static_cast<int64_t>(from_va + 5);
+  if (rel < INT32_MIN || rel > INT32_MAX) {
+    throw std::runtime_error("Target VA out of rel32 jump range");
+  }
+  ZydisEncoderRequest req;
+  std::memset(&req, 0, sizeof(req));
+  req.mnemonic = ZYDIS_MNEMONIC_JMP;
+  req.machine_mode =
+      (arch_ == Arch::X86_64) ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
+  req.branch_type = ZYDIS_BRANCH_TYPE_NEAR;
+  req.branch_width = ZYDIS_BRANCH_WIDTH_32;
+  req.operand_count = 1;
+  req.operands[0].type = ZYDIS_OPERAND_TYPE_IMMEDIATE;
+  req.operands[0].imm.s = rel;
+
+  uint8_t buf[16]{};
+  ZyanUSize len = sizeof(buf);
+  if (!ZYAN_SUCCESS(ZydisEncoderEncodeInstruction(&req, buf, &len))) {
+    throw std::runtime_error("Zydis failed to encode JMP rel32");
+  }
+  return std::vector<uint8_t>(buf, buf + len);
+}
+
+}  // namespace karyo

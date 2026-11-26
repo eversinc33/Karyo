@@ -1,0 +1,64 @@
+#pragma once
+
+#include <karyo/types.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace karyo {
+
+struct OverlayRegion {
+  VA va = 0;
+  std::vector<uint8_t> data;
+  MemoryMutability mutability = MemoryMutability::Mutable;
+  std::string label;
+};
+
+/// Layered virtual memory map.
+/// Later layers override earlier layers at byte granularity.
+class OverlayMap {
+ public:
+  OverlayMap() = default;
+
+  void add_region(VA va, std::vector<uint8_t> data,
+                  MemoryMutability mutability = MemoryMutability::Constant,
+                  std::string label = "");
+
+  /// Marks an existing readable VA range as Constant (copies current bytes into a top layer).
+  /// Returns false if any byte in the range is unmapped.
+  bool mark_const_range(VA va, size_t size, std::string label = "const_mark");
+
+  /// Reads a single byte and optionally reports its mutability.
+  std::optional<uint8_t> read_byte(VA va, MemoryMutability* out_mut = nullptr) const;
+
+  /// Reads `size` contiguous bytes if fully mapped.
+  std::optional<std::vector<uint8_t>> read(VA va, size_t size) const;
+
+  /// Reads a little-endian unsigned integer (1, 2, 4, or 8 bytes).
+  std::optional<uint64_t> read_uint(VA va, size_t width) const;
+
+  /// Reads a little-endian unsigned integer ONLY if every byte in [va, va+width) is Constant.
+  std::optional<uint64_t> read_const_uint(VA va, size_t width) const;
+
+  /// True iff every byte in [va, va+size) is mapped and marked Constant.
+  bool is_constant(VA va, size_t size) const;
+
+  /// True iff every byte in [va, va+size) is mapped.
+  bool is_mapped(VA va, size_t size = 1) const;
+
+  OverlayMap clone() const;
+  const std::vector<OverlayRegion>& regions() const { return regions_; }
+  size_t layer_count() const { return regions_.size(); }
+
+  /// Binary serialization for content-addressed workspace storage.
+  std::vector<uint8_t> serialize() const;
+  static OverlayMap deserialize(const std::vector<uint8_t>& blob);
+
+ private:
+  std::vector<OverlayRegion> regions_;
+};
+
+}  // namespace karyo
