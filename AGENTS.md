@@ -2,16 +2,20 @@
 
 Welcome to **Karyo**. This repository follows a **Spec-Driven Development (SDD)** workflow.
 
-## Mandatory Reading Before Making Changes
-1. [SPEC.md](SPEC.md) — Source of truth for architecture, module boundaries, invariants, and phase roadmap.
-2. [WORKLOG.md](WORKLOG.md) — Chronological engineering log of completed work, architectural decisions, known caveats, and next concrete tasks.
-3. [skills/karyo/SKILL.md](skills/karyo/SKILL.md) — Agent-facing usage skill for the Karyo OOP Python API and CLI (keep in sync whenever public API changes).
+## SDD Documentation Layout
+All SDD Markdown documents live under `doc/`:
+- [doc/spec/SPEC.md](doc/spec/SPEC.md) — Source of truth for architecture, module boundaries, invariants, and phase roadmap.
+- [doc/worklogs/README.md](doc/worklogs/README.md) — Index of per-milestone engineering worklogs (`doc/worklogs/NNN-*.md`).
+
+Agent config & usage guides stay in their standard discovery locations:
+- [AGENTS.md](AGENTS.md) — Repository SDD rules and invariants.
+- [skills/karyo/SKILL.md](skills/karyo/SKILL.md) — Agent-facing usage skill for the Karyo OOP Python API and CLI (keep in sync whenever public API changes).
 
 ## SDD Workflow Rules
-1. **Check the spec first:** Every new subsystem or public API must align with `SPEC.md`. If design realities force a change, update `SPEC.md` in the same commit.
+1. **Check the spec first:** Every new subsystem or public API must align with `doc/spec/SPEC.md`. If design realities force a change, update `doc/spec/SPEC.md` in the same commit.
 2. **Small, verified commits:** Keep git history clean with atomic, passing commits (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`). Never commit failing builds or failing tests.
-3. **Update `WORKLOG.md` on every milestone:** Record what was built, commands/tests verified, key design decisions, and exact next steps so the next agent can resume immediately with zero rediscovery.
-4. **Verify end-to-end:** Always run both C++ tests (`ctest --test-dir build --output-on-failure`) and Python tests (`pytest`) before committing.
+3. **Add a worklog in `doc/worklogs/` on every milestone:** Record what was built, commands/tests verified, key design decisions, and exact next steps so the next agent can resume immediately with zero rediscovery.
+4. **Verify end-to-end:** Always run both C++ tests (`ctest --test-dir build --output-on-failure`) and Python tests (`PYTHONPATH=build/python:python pytest tests/python -v`) before committing.
 
 ## Build & Test Commands
 ```bash

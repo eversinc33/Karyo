@@ -1,12 +1,27 @@
-# Karyo — Engineering Worklog
+# Worklog 001 — Phase 1 Foundation & Core Pipeline
 
-This file tracks milestone progress, design decisions, verification results, and next steps for future agents (SDD workflow).
+**Date:** 2026-11-26  
+**Status:** Complete  
+**Spec Reference:** [doc/spec/SPEC.md](../spec/SPEC.md)
 
 ---
 
-## 2026-11-26 — Phase 1 Complete: Standalone C++20 Core, SLEIGH $\rightarrow$ LLVM Lifter, Experiments, Python OOP API & COFF Emission
+## 1. Architectural Decisions
+- **Scope:** Standalone headless, agent-first RE/deobfuscation framework targeting **Windows PE32 / PE32+ (x86 & x86-64)** first. Linux ELF and IDA (`idalib`) bridge deferred to Phase 5.
+- **Core Stack (verified installed locally):**
+  - C++20 (`g++ 14.2.0`), CMake `3.31.6`, Ninja
+  - **LLVM 19.1.7** (`/usr/lib/llvm-19/lib/cmake/llvm`, `-lLLVM-19`, includes full `X86` target)
+  - **LIEF 0.17.0** (`find_package(LIEF)`)
+  - **Zydis 4.1.1** (`find_package(zydis)` / `Zydis::Zydis`) — chosen over `iced-x86` because `iced-x86` lacks official C/C++ bindings
+  - **SQLite3** + **libzstd** — transactional experiment DAG + content-addressed blob store
+  - **Z3 4.13** (`/usr/include/z3++.h`) — Phase 3 LLVM IR $\rightarrow$ Z3 lifter & equivalence verifier
+  - **Unicorn 2.1.1** — Phase 4 micro-emulation & trace-guided VM devirtualization
+  - **GTest** + **Python 3.13 / pytest**
+- **Interface:** No MCP. Local SQLite workspace (`target.karyo/`) + in-process OOP Python API + CLI + [skills/karyo/SKILL.md](../../skills/karyo/SKILL.md).
 
-### What Was Built
+---
+
+## 2. What Was Built
 1. **Vendored Minimal Ghidra SLEIGH (`third_party/sleigh/`):**
    - 25 minimal Apache-2.0 `libsla` C++ files + compiled `x86.sla` and `x86-64.sla` specs.
    - Zero Java/network dependencies; builds cleanly into `libkaryo_sleigh.a` with `-lz`.
@@ -29,19 +44,25 @@ This file tracks milestone progress, design decisions, verification results, and
 6. **Agent-First Interface (No MCP):**
    - Native CPython 3.13 C++20 extension (`src/python_module.cpp` $\rightarrow$ `_karyo_native.so`).
    - OOP Python package (`python/karyo/`): `Project`, `Function`, `CFG`, `OverlayMap`, `LiftedIR`, `Experiment` context manager (auto-rollback on uncommitted exit), `passes` descriptors, and JSON CLI (`python -m karyo` + native `karyo-cli`).
-   - Agent playbook at [skills/karyo/SKILL.md](skills/karyo/SKILL.md).
+   - Agent playbook at [skills/karyo/SKILL.md](../../skills/karyo/SKILL.md).
 
-### Key Technical Notes for Future Agents
+---
+
+## 3. Key Technical Notes for Future Agents
 - **LLVM `-O2` vs. Linear MBA:** Stock LLVM 19 `-O2` does *not* simplify `(x ^ y) + ((x & y) << 1) -> x + y`, and its `Reassociate` pass can reorder `((x ^ y) + 2*(x & y)) + C` into `((x ^ y) + C) + 2*(x & y)`. `LiftedModule::simplify_mba()` flattens associative `add` chains so MBA reduction works regardless of pass order.
 - **Address Space Legalization for COFF:** Lifted IR uses `addrspace(1)` for target PE memory so alias analysis separates target RAM from local register/stack allocas (`addrspace(0)`). `emit_coff_object()` clones the module and rewrites `addrspace(1)` loads/stores to `addrspace(0)` before X86 TargetMachine emission so the live lifted module stays untouched.
-- **Python Extension Note:** Built directly against CPython 3.13 C-API (`<Python.h>`) with `PyCapsule`-wrapped `std::shared_ptr` handles (no `nanobind`/`pybind11` dependency needed on the system).
+- **Python Extension Note:** Built directly against CPython 3.13 C-API (`<Python.h>`) with `PyCapsule`-wrapped `std::shared_ptr` handles.
 
-### Verification
+---
+
+## 4. Verification
 - `cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build build -j$(nproc)` — **0 errors, 0 warnings**
 - `ctest --test-dir build --output-on-failure` — **8/8 C++ tests passed (0.26s)**
 - `PYTHONPATH=build/python:python pytest tests/python -vv` — **2/2 Python E2E + CLI tests passed (0.35s)**
 
-### Next Steps (Phase 2 & Phase 3)
+---
+
+## 5. Next Steps (Phase 2 & Phase 3)
 1. **Phase 2 — PE Mini-Linker, Detour Patcher & More Pass Helpers:**
    - Implement `PEPatcher` (LIEF section injection `.karyo`, COFF relocation resolver for `__karyo_va_*` / `__karyo_iat_*`, `.reloc` base relocations for ASLR, Zydis detour trampoline + ABI shim).
    - Add `StackPromotionPass` (RSP / custom VM-SP constant-offset promotion to `addrspace(0)` `alloca`s) and `CFFUnflattenPass` (dispatcher specialization).
