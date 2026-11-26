@@ -1,0 +1,62 @@
+"""Composable LLVM & Karyo deobfuscation pass descriptors."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Iterable, Sequence, Union
+
+
+@dataclass(frozen=True)
+class PassSpec:
+    """Descriptor for an LLVM or Karyo helper pass."""
+
+    name: str
+
+    def to_pipeline_token(self) -> str:
+        return self.name
+
+
+# Karyo custom helper passes
+OverlayFold = PassSpec("overlay_fold")
+MBASimplify = PassSpec("mba_simplify")
+
+# Common LLVM passes
+Mem2Reg = PassSpec("mem2reg")
+SROA = PassSpec("sroa")
+InstCombine = PassSpec("instcombine")
+GVN = PassSpec("gvn")
+SCCP = PassSpec("sccp")
+SimplifyCFG = PassSpec("simplifycfg")
+ADCE = PassSpec("adce")
+DCE = PassSpec("dce")
+O1 = PassSpec("default<O1>")
+O2 = PassSpec("default<O2>")
+O3 = PassSpec("default<O3>")
+
+# Prebuilt composable recipes
+CLEAN_LIFT_PIPELINE = [Mem2Reg, InstCombine, OverlayFold, SCCP, InstCombine, SimplifyCFG, DCE]
+DEOBF_STANDARD_PIPELINE = [
+    Mem2Reg,
+    SROA,
+    InstCombine,
+    OverlayFold,
+    SCCP,
+    GVN,
+    InstCombine,
+    MBASimplify,
+    InstCombine,
+    SimplifyCFG,
+    ADCE,
+]
+
+
+def format_pipeline(items: Union[str, Sequence[Union[str, PassSpec]], Iterable[Union[str, PassSpec]]]) -> str:
+    if isinstance(items, str):
+        return items
+    tokens = []
+    for item in items:
+        if isinstance(item, PassSpec):
+            tokens.append(item.to_pipeline_token())
+        else:
+            tokens.append(str(item))
+    return ",".join(tokens)

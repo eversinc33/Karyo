@@ -1,0 +1,409 @@
+"""OOP Python API for Karyo backed by the in-process C++20 engine."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Union
+
+import _karyo_native as _native
+
+from .passes import PassSpec, format_pipeline
+
+
+@dataclass(frozen=True)
+class TriageEntry:
+    va: int
+    name: str
+    block_count: int
+    insn_count: int
+    edge_count: int
+    cyclomatic_complexity: int
+    indirect_branch_count: int
+    bitwise_op_count: int
+    bitwise_ratio: float
+    obfuscation_score: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "va": hex(self.va),
+            "name": self.name,
+            "blocks": self.block_count,
+            "insns": self.insn_count,
+            "edges": self.edge_count,
+            "cyclomatic_complexity": self.cyclomatic_complexity,
+            "indirect_branches": self.indirect_branch_count,
+            "bitwise_ratio": round(self.bitwise_ratio, 3),
+            "obfuscation_score": round(self.obfuscation_score, 2),
+        }
+
+
+@dataclass(frozen=True)
+class IRMetrics:
+    block_count: int
+    insn_count: int
+    alloca_count: int
+    load_count: int
+    store_count: int
+    intrinsic_count: int
+    indirect_br_count: int
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, int]) -> "IRMetrics":
+        return cls(**d)
+
+
+@dataclass(frozen=True)
+class ExperimentDiff:
+    from_commit: str
+    to_commit: str
+    function_va: int
+    blocks_delta: int
+    insns_delta: int
+    indirect_br_delta: int
+    insns_ratio: float
+
+
+@dataclass(frozen=True)
+class BasicBlock:
+    start_va: int
+    end_va: int
+    instructions: List[Dict[str, Any]]
+    successors: List[int]
+    has_indirect_branch: bool
+    is_return_block: bool
+
+
+@dataclass(frozen=True)
+class CFG:
+    entry_va: int
+    blocks: Dict[int, BasicBlock]
+    unresolved_indirect_blocks: List[int]
+
+    def outline(self) -> Dict[str, Any]:
+        """Token-efficient structural summary for agents."""
+        return {
+            "entry": hex(self.entry_va),
+            "block_count": len(self.blocks),
+            "unresolved_indirect": [hex(a) for a in self.unresolved_indirect_blocks],
+            "blocks": [
+                {
+                    "va": hex(bb.start_va),
+                    "insns": len(bb.instructions),
+                    "successors": [hex(s) for s in bb.successors],
+                    "ret": bb.is_return_block,
+                    "indirect": bb.has_indirect_branch,
+                }
+                for bb in self.blocks.values()
+            ],
+        }
+
+
+class OverlayMap:
+    """Layered virtual memory map supporting Constant / Mutable / Volatile overlays."""
+
+    CONSTANT = 0
+    MUTABLE = 1
+    VOLATILE = 2
+
+    def __init__(self, handle: Any = None):
+        self._handle = handle if handle is not None else _native.overlay_create()
+
+    def clone(self) -> "OverlayMap":
+        return OverlayMap(_native.overlay_clone(self._handle))
+
+    def add_const(self, va: int, data: bytes, label: str = "const_overlay") -> "OverlayMap":
+        _native.overlay_add_region(self._handle, va, data, self.CONSTANT, label)
+        return self
+
+    def add_mutable(self, va: int, data: bytes, label: str = "mutable_overlay") -> "OverlayMap":
+        _native.overlay_add_region(self._handle, va, data, self.MUTABLE, label)
+        return self
+
+    def mark_const(self, va: int, size: int, label: str = "const_mark") -> bool:
+        return bool(_native.overlay_mark_const(self._handle, va, size, label))
+
+    def read(self, va: int, size: int) -> Optional[bytes]:
+        return _native.overlay_read(self._handle, va, size)
+
+    def read_const_uint(self, va: int, width: int) -> Optional[int]:
+        return _native.overlay_read_const_uint(self._handle, va, width)
+
+    def is_constant(self, va: int, size: int = 1) -> bool:
+        return bool(_native.overlay_is_constant(self._handle, va, size))
+
+
+class LiftedIR:
+    """Wrapper around a lifted LLVM 19 Module with pass helpers and COFF emission."""
+
+    def __init__(self, handle: Any, project: Optional["Project"] = None, va: int = 0):
+        self._handle = handle
+        self._project = project
+        self._va = va
+
+    @property
+    def text(self) -> str:
+        return _native.module_ir_string(self._handle)
+
+    @property
+    def bitcode(self) -> bytes:
+        return _native.module_bitcode(self._handle)
+
+    @property
+    def metrics(self) -> IRMetrics:
+        return IRMetrics.from_dict(_native.module_metrics(self._handle))
+
+    def verify(self) -> tuple[bool, str]:
+        return _native.module_verify(self._handle)
+
+    def fold_overlay(self, overlay: OverlayMap) -> int:
+        count = int(_native.module_fold_overlay(self._handle, overlay._handle))
+        self._sync_workspace()
+        return count
+
+    def run_passes(
+        self,
+        pipeline: Union[str, Iterable[Union[str, PassSpec]]],
+        overlay: Optional[OverlayMap] = None,
+    ) -> IRMetrics:
+        pipe_str = format_pipeline(pipeline)
+        ov_handle = overlay._handle if overlay is not None else None
+        raw = _native.module_run_passes(self._handle, pipe_str, ov_handle)
+        self._sync_workspace()
+        return IRMetrics.from_dict(raw)
+
+    def emit_coff(self, out_path: Optional[Union[str, Path]] = None) -> bytes:
+        obj = _native.module_emit_coff(self._handle)
+        if out_path is not None:
+            Path(out_path).write_bytes(obj)
+        return obj
+
+    def _sync_workspace(self) -> None:
+        if self._project is not None and self._va != 0:
+            _native.ws_save_ir(self._project._handle, self._va, self._handle)
+
+
+class Experiment:
+    """Transactional experimental deobfuscation session with automatic rollback."""
+
+    def __init__(self, project: "Project", name: str):
+        self._project = project
+        self.name = name
+        self.branch: str = ""
+        self.base_commit: str = ""
+        self._active = False
+        self._committed = False
+
+    def __enter__(self) -> "Experiment":
+        self.base_commit = self._project.head
+        self.branch = _native.ws_begin_experiment(self._project._handle, self.name)
+        self._active = True
+        self._committed = False
+        return self
+
+    def diff(self, fn: Union[int, "Function"]) -> ExperimentDiff:
+        va = fn.va if isinstance(fn, Function) else int(fn)
+        d = _native.ws_diff_function(self._project._handle, va, self.base_commit, "")
+        return ExperimentDiff(**d)
+
+    def commit(self, message: str = "", metrics: Optional[Dict[str, Any]] = None) -> str:
+        if not self._active:
+            raise RuntimeError("Experiment is not active")
+        msg = message or f"Experiment {self.name}"
+        mjson = json.dumps(metrics or {})
+        cid = _native.ws_commit_experiment(self._project._handle, msg, mjson)
+        self._committed = True
+        self._active = False
+        return cid
+
+    def rollback(self) -> None:
+        if self._active:
+            _native.ws_rollback_experiment(self._project._handle)
+            self._active = False
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if self._active and not self._committed:
+            self.rollback()
+        return False
+
+
+class Function:
+    """OOP handle representing a function inside a Karyo Project."""
+
+    def __init__(self, project: "Project", va: int, name: str, size_hint: int = 0, source: str = ""):
+        self._project = project
+        self.va = va
+        self.name = name
+        self.size_hint = size_hint
+        self.source = source
+
+    @property
+    def overlay(self) -> OverlayMap:
+        loaded = _native.ws_load_overlay(self._project._handle, self.va, "")
+        if loaded is not None:
+            return OverlayMap(loaded)
+        return self._project.overlay
+
+    def save_overlay(self, overlay: OverlayMap) -> None:
+        _native.ws_save_overlay(self._project._handle, self.va, overlay._handle)
+
+    def disasm(self, max_insns: int = 64, overlay: Optional[OverlayMap] = None) -> List[Dict[str, Any]]:
+        ov_handle = overlay._handle if overlay is not None else None
+        return _native.project_disasm(self._project._handle, self.va, max_insns, ov_handle)
+
+    def cfg(
+        self,
+        overlay: Optional[OverlayMap] = None,
+        extra_edges: Optional[Dict[int, List[int]]] = None,
+    ) -> CFG:
+        ov_handle = overlay._handle if overlay is not None else None
+        raw = _native.project_build_cfg(self._project._handle, self.va, ov_handle, extra_edges)
+        blocks = {b["start_va"]: BasicBlock(**b) for b in raw["blocks"]}
+        return CFG(
+            entry_va=raw["entry_va"],
+            blocks=blocks,
+            unresolved_indirect_blocks=raw["unresolved_indirect_blocks"],
+        )
+
+    def lift(
+        self,
+        overlay: Optional[OverlayMap] = None,
+        opt_pipeline: Union[str, Iterable[Union[str, PassSpec]]] = "mem2reg,instcombine,dce",
+        eliminate_dead_flags: bool = True,
+        promote_registers: bool = True,
+        fold_overlay: bool = True,
+        raw_state_abi: bool = False,
+    ) -> LiftedIR:
+        ov_handle = overlay._handle if overlay is not None else None
+        pipe = format_pipeline(opt_pipeline)
+        mod_handle = _native.project_lift_function(
+            self._project._handle,
+            self.va,
+            ov_handle,
+            eliminate_dead_flags,
+            promote_registers,
+            fold_overlay,
+            raw_state_abi,
+            pipe,
+        )
+        return LiftedIR(mod_handle, project=self._project, va=self.va)
+
+    def load_ir(self, ref: str = "") -> Optional[LiftedIR]:
+        mod_handle = _native.ws_load_ir(self._project._handle, self.va, ref)
+        if mod_handle is None:
+            return None
+        return LiftedIR(mod_handle, project=self._project, va=self.va)
+
+    def compile_coff(self, out_path: Optional[Union[str, Path]] = None) -> bytes:
+        ir = self.load_ir() or self.lift()
+        return ir.emit_coff(out_path)
+
+
+class Project:
+    """Top-level OOP Karyo Project wrapping a Windows PE binary and SQLite workspace."""
+
+    def __init__(self, handle: Any):
+        self._handle = handle
+        self._info = _native.project_info(handle)
+
+    @property
+    def arch(self) -> str:
+        return self._info["arch"]
+
+    @property
+    def image_base(self) -> int:
+        return self._info["image_base"]
+
+    @property
+    def entry_point(self) -> int:
+        return self._info["entry_point"]
+
+    @property
+    def path(self) -> str:
+        return self._info["path"]
+
+    @property
+    def sha256(self) -> str:
+        return self._info["sha256"]
+
+    @property
+    def workspace_dir(self) -> str:
+        return self._info["workspace_dir"]
+
+    @property
+    def sections(self) -> List[Dict[str, Any]]:
+        return _native.project_sections(self._handle)
+
+    @property
+    def imports(self) -> List[Dict[str, Any]]:
+        return _native.project_imports(self._handle)
+
+    @property
+    def exports(self) -> List[Dict[str, Any]]:
+        return _native.project_exports(self._handle)
+
+    @property
+    def overlay(self) -> OverlayMap:
+        return OverlayMap(_native.project_base_overlay(self._handle))
+
+    @property
+    def functions(self) -> List[Function]:
+        return [Function(self, **f) for f in _native.project_functions(self._handle)]
+
+    def func(self, va_or_name: Union[int, str]) -> Function:
+        if isinstance(va_or_name, int):
+            for f in self.functions:
+                if f.va == va_or_name:
+                    return f
+            return Function(self, va_or_name, f"sub_{va_or_name:x}", 0, "user")
+        for f in self.functions:
+            if f.name == va_or_name:
+                return f
+        raise KeyError(f"Function not found: {va_or_name}")
+
+    def triage(self, limit: int = 20) -> List[TriageEntry]:
+        return [TriageEntry(**r) for r in _native.project_triage(self._handle, limit)]
+
+    @property
+    def branch(self) -> str:
+        return _native.ws_current_branch(self._handle)
+
+    @property
+    def head(self) -> str:
+        return _native.ws_head_commit(self._handle)
+
+    @property
+    def branches(self) -> List[str]:
+        return _native.ws_branches(self._handle)
+
+    def history(self, limit: int = 50) -> List[Dict[str, Any]]:
+        return _native.ws_history(self._handle, limit)
+
+    def experiment(self, name: str) -> Experiment:
+        return Experiment(self, name)
+
+    def checkout(self, ref: str) -> None:
+        _native.ws_checkout(self._handle, ref)
+
+    def diff(self, fn: Union[int, Function], from_ref: str = "HEAD", to_ref: str = "") -> ExperimentDiff:
+        va = fn.va if isinstance(fn, Function) else int(fn)
+        return ExperimentDiff(**_native.ws_diff_function(self._handle, va, from_ref, to_ref))
+
+
+def create(binary_path: Union[str, Path], workspace_dir: Union[str, Path]) -> Project:
+    return Project(_native.project_create(str(binary_path), str(workspace_dir)))
+
+
+def open(workspace_dir: Union[str, Path]) -> Project:
+    return Project(_native.project_open(str(workspace_dir)))
+
+
+def from_raw_code(
+    arch: str,
+    image_base: int,
+    code_va: int,
+    code: bytes,
+    workspace_dir: Union[str, Path],
+) -> Project:
+    return Project(_native.project_from_raw_code(arch, image_base, code_va, code, str(workspace_dir)))
