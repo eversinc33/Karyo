@@ -149,8 +149,8 @@ target.karyo/
 
 | Phase | Scope | Status |
 | :--- | :--- | :--- |
-| **Phase 1** | CMake C++20 scaffold, LIEF PE32/PE32+ loader, `VirtualMemory` + `OverlayMap`, Zydis disassembler/CFG/triage, SLEIGH P-Code $\rightarrow$ dead-flag elim $\rightarrow$ clean LLVM IR lifter, SQLite experiment DAG, Python OOP bindings + CLI + `SKILL.md`, full tests | **In Progress** |
-| **Phase 2** | LLVM deobfuscation pass helpers (`OverlayConstantFold`, `StackPromotion`, `PartialRegCleanup`, `MBAAlgebraic`, `CFFUnflatten`), COFF `.obj` emission, PE mini-linker & detour patcher, OLLVM end-to-end tests | Planned |
+| **Phase 1** | CMake C++20 scaffold, LIEF PE32/PE32+ loader, `VirtualMemory` + `OverlayMap`, Zydis disassembler/CFG/triage, SLEIGH P-Code $\rightarrow$ dead-flag elim $\rightarrow$ clean LLVM IR lifter, `OverlayConstantFold` + `MBASimplify` pass helpers, COFF `.obj` emission, SQLite experiment DAG, Python OOP bindings + CLI + `SKILL.md`, full tests | **Complete** |
+| **Phase 2** | Additional LLVM deobfuscation pass helpers (`StackPromotion`, `PartialRegCleanup`, `CFFUnflatten`), ABI shim generator, PE mini-linker & ASLR-safe detour patcher (LIEF), OLLVM end-to-end recompilation tests | **Next** |
 | **Phase 3** | LLVM IR $\rightarrow$ Z3 lifter, `verify_equiv` (fuzz-then-prove), `OpaquePredicatePass`, `IndirectBranchResolvePass` | Planned |
 | **Phase 4** | Unicorn micro-emulation, trace-guided lifting, `VMContextPromotionPass`, `TraceDevirtHelper`, VM devirt test suite | Planned |
 | **Phase 5** | Optional `idalib` bridge addon, Linux ELF support | Planned |
