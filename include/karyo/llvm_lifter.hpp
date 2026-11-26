@@ -76,10 +76,21 @@ class LiftedModule {
   uint32_t resolve_indirect_branches(const OverlayMap* overlay = nullptr, uint32_t max_targets = 32,
                                      uint32_t timeout_ms = 1500);
 
+  /// Promotes target-memory (`addrspace(1)`) VM context / virtual-stack accesses within
+  /// `[ctx_base_va, ctx_base_va + ctx_size)` into a local `addrspace(0)` alloca so `SROA`/`mem2reg`
+  /// convert virtual registers and virtual stacks into SSA values.
+  uint32_t promote_vm_context(VA ctx_base_va, uint32_t ctx_size = 256);
+
+  /// Specializes/unrolls a bytecode VM interpreter loop over constant `OverlayMap` VIP states
+  /// (Futamura projection), folding bytecode fetches, handler dispatch switches, virtual branches,
+  /// and virtual stack/register traffic into clean native LLVM IR.
+  /// Returns the number of specialized virtual instruction states.
+  uint32_t devirtualize_vm(const OverlayMap& overlay, uint32_t max_vstates = 128);
+
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
   /// Also recognizes Karyo helper pass names:
   ///   "overlay_fold", "stack_promote", "partial_reg_cleanup", "cff_unflatten",
-  ///   "mba_simplify", "z3_opaque_pred", "z3_indirect_br".
+  ///   "mba_simplify", "z3_opaque_pred", "z3_indirect_br", "vm_devirt".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
 
   IRMetrics metrics() const;

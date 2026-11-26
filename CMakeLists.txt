@@ -22,6 +22,8 @@ find_package(SQLite3 REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
 pkg_check_modules(Z3 REQUIRED IMPORTED_TARGET z3)
+find_library(UNICORN_LIBRARY NAMES unicorn libunicorn.so.2 REQUIRED)
+message(STATUS "Found Unicorn library: ${UNICORN_LIBRARY}")
 
 # ---------------------------------------------------------------------------
 # Vendored minimal Ghidra SLEIGH (libsla)
@@ -36,6 +38,7 @@ add_library(karyo_core STATIC
   src/pe_image.cpp
   src/pe_patcher.cpp
   src/disasm.cpp
+  src/emulator.cpp
   src/sleigh_engine.cpp
   src/llvm_lifter.cpp
   src/z3_engine.cpp
@@ -73,6 +76,7 @@ target_link_libraries(karyo_core
     SQLite::SQLite3
     PkgConfig::ZSTD
     PkgConfig::Z3
+    ${UNICORN_LIBRARY}
     ${KARYO_LLVM_LIBS}
 )
 
@@ -110,6 +114,7 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_workspace_experiments.cpp
     tests/cpp/test_phase2_passes_and_patcher.cpp
     tests/cpp/test_phase3_z3_engine.cpp
+    tests/cpp/test_phase4_vm_devirt.cpp
   )
   target_link_libraries(karyo_tests PRIVATE karyo_core GTest::gtest_main)
   include(GoogleTest)

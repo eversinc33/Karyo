@@ -119,6 +119,7 @@ struct LiftOptions {
   bool promote_registers = true;
   bool fold_overlay_constants = true;
   bool raw_state_abi = false;
+  bool emit_indirect_fallback_intrinsic = false;
   std::string opt_pipeline = "mem2reg,instcombine,dce";
 };
 

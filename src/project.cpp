@@ -114,16 +114,30 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
   }
 
   IndirectResolveReport rep;
+  LiftOptions probe_opts = opts;
+  probe_opts.emit_indirect_fallback_intrinsic = true;
+  probe_opts.opt_pipeline = "mem2reg,instcombine,dce";
+
+  auto cfg_has_any_indirect_jmp = [](const CFG& c) {
+    if (!c.unresolved_indirect_blocks.empty()) return true;
+    for (const auto& [_, bb] : c.blocks) {
+      if (!bb.instructions.empty() && bb.instructions.back().is_branch &&
+          bb.instructions.back().is_indirect) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   for (uint32_t iter = 0; iter < max_iters; ++iter) {
     rep.iterations = iter + 1;
     rep.cfg = disasm_->build_cfg(mem, va, rep.resolved_edges);
-    rep.module = lifter_->lift_cfg(rep.cfg, mem, name, opts);
-
-    if (rep.cfg.unresolved_indirect_blocks.empty()) {
+    if (!cfg_has_any_indirect_jmp(rep.cfg)) {
       break;
     }
 
-    auto tsets = Z3Engine::enumerate_indirect_targets(*rep.module, &mem, max_targets);
+    auto probe_mod = lifter_->lift_cfg(rep.cfg, mem, name, probe_opts);
+    auto tsets = Z3Engine::enumerate_indirect_targets(*probe_mod, &mem, max_targets);
     bool added_new = false;
     for (const auto& ts : tsets) {
       if (ts.insn_va == 0 || ts.targets.empty()) continue;
@@ -140,12 +154,10 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
     if (!added_new) {
       break;
     }
-    // Re-build & re-lift once more if this was the final iteration so resolved edges take effect
-    if (iter + 1 == max_iters) {
-      rep.cfg = disasm_->build_cfg(mem, va, rep.resolved_edges);
-      rep.module = lifter_->lift_cfg(rep.cfg, mem, name, opts);
-    }
   }
+
+  rep.cfg = disasm_->build_cfg(mem, va, rep.resolved_edges);
+  rep.module = lifter_->lift_cfg(rep.cfg, mem, name, opts);
 
   if (rep.module) {
     workspace_->save_function_ir(va, rep.module->to_bitcode(), rep.module->metrics());
@@ -154,6 +166,118 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
     workspace_->save_function_overlay(va, *overlay);
   }
   return rep;
+}
+
+EmulationResult Project::emulate_function(VA va, const OverlayMap* overlay,
+                                          const EmulationOptions& opts) const {
+  MicroEmulator emu(image_->arch());
+  return emu.emulate(*image_, va, overlay, opts);
+}
+
+DevirtReport Project::devirtualize_function(VA va, const DevirtOptions& opts,
+                                            const OverlayMap* base_overlay) {
+  DevirtReport out;
+  out.overlay = base_overlay ? base_overlay->clone() : image_->clone_overlay();
+
+  std::unordered_map<VA, std::vector<VA>> resolved_edges;
+
+  // Step 1: Run Unicorn micro-emulation if snapshots or trace-guided edges are needed
+  {
+    EmulationOptions eopts;
+    eopts.initial_regs = opts.seed_regs;
+    eopts.stop_va = opts.unpack_stop_va;
+    eopts.snapshot_ranges = opts.snapshot_ranges;
+    eopts.record_trace = true;
+
+    MicroEmulator emu(image_->arch());
+    auto eres = emu.emulate(*image_, va, &out.overlay, eopts);
+    eres.apply_snapshots_to_overlay(out.overlay, MemoryMutability::Constant, "vm_bytecode_snap");
+    for (const auto& [from_va, targets] : eres.observed_indirect_edges) {
+      auto& dst = resolved_edges[from_va];
+      for (VA t : targets) {
+        if (out.overlay.is_mapped(t) && std::find(dst.begin(), dst.end(), t) == dst.end()) {
+          dst.push_back(t);
+        }
+      }
+    }
+  }
+
+  // Step 2: Interleaved Z3 indirect-branch enumeration to ensure ALL VM handlers are in CFG
+  auto fi = workspace_->get_function(va);
+  std::string fname;
+  if (fi) {
+    fname = fi->name;
+  } else {
+    std::ostringstream oss;
+    oss << "sub_" << std::hex << va;
+    fname = oss.str();
+  }
+
+  LiftOptions lopts;
+  lopts.raw_state_abi = opts.raw_state_abi;
+  lopts.opt_pipeline = "mem2reg,instcombine,dce";
+
+  LiftOptions probe_opts = lopts;
+  probe_opts.emit_indirect_fallback_intrinsic = true;
+
+  auto cfg_has_any_indirect_jmp = [](const CFG& c) {
+    if (!c.unresolved_indirect_blocks.empty()) return true;
+    for (const auto& [_, bb] : c.blocks) {
+      if (!bb.instructions.empty() && bb.instructions.back().is_branch &&
+          bb.instructions.back().is_indirect) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (uint32_t iter = 0; iter < 6; ++iter) {
+    out.cfg = disasm_->build_cfg(out.overlay, va, resolved_edges);
+    if (!cfg_has_any_indirect_jmp(out.cfg)) break;
+
+    auto probe_mod = lifter_->lift_cfg(out.cfg, out.overlay, fname, probe_opts);
+    auto tsets = Z3Engine::enumerate_indirect_targets(*probe_mod, &out.overlay, 64);
+    bool added = false;
+    for (const auto& ts : tsets) {
+      if (ts.insn_va == 0) continue;
+      auto& vec = resolved_edges[ts.insn_va];
+      for (VA t : ts.targets) {
+        if (out.overlay.is_mapped(t) && std::find(vec.begin(), vec.end(), t) == vec.end()) {
+          vec.push_back(t);
+          added = true;
+        }
+      }
+    }
+    if (!added) break;
+  }
+
+  out.cfg = disasm_->build_cfg(out.overlay, va, resolved_edges);
+  out.module = lifter_->lift_cfg(out.cfg, out.overlay, fname, lopts);
+
+  out.indirect_sites_resolved = static_cast<uint32_t>(resolved_edges.size());
+
+  // Step 3: Promote global/fixed VM context memory if declared
+  if (opts.vm_context_va.has_value()) {
+    out.module->promote_vm_context(*opts.vm_context_va, opts.vm_context_size);
+  }
+
+  // Step 4: Run Futamura VIP specialization & full cleanup pipeline
+  out.vstates_specialized = out.module->devirtualize_vm(out.overlay, opts.max_vstates);
+  if (opts.vm_context_va.has_value()) {
+    out.module->promote_vm_context(*opts.vm_context_va, opts.vm_context_size);
+    out.module->run_passes("sroa,mem2reg,instcombine,mba_simplify,default<O2>", &out.overlay);
+  }
+
+  workspace_->save_function_overlay(va, out.overlay);
+  workspace_->save_function_ir(va, out.module->to_bitcode(), out.module->metrics());
+  return out;
+}
+
+DifferentialTestResult Project::differential_test_patched(VA va,
+                                                          const std::string& patched_pe_path,
+                                                          uint32_t num_vectors) const {
+  auto patched_img = PEImage::load_file(patched_pe_path);
+  return MicroEmulator::differential_test(*image_, va, *patched_img, va, num_vectors);
 }
 
 PatchReport Project::patch_binary(const std::string& output_pe_path,

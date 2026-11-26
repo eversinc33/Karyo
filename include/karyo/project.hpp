@@ -1,6 +1,7 @@
 #pragma once
 
 #include <karyo/disasm.hpp>
+#include <karyo/emulator.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
@@ -22,6 +23,24 @@ struct IndirectResolveReport {
   std::unique_ptr<LiftedModule> module;
   std::unordered_map<VA, std::vector<VA>> resolved_edges;
   uint32_t iterations = 0;
+};
+
+struct DevirtOptions {
+  std::optional<VA> vm_context_va;
+  uint32_t vm_context_size = 256;
+  std::vector<std::pair<VA, size_t>> snapshot_ranges;
+  std::optional<VA> unpack_stop_va;
+  std::map<std::string, uint64_t> seed_regs;
+  uint32_t max_vstates = 128;
+  bool raw_state_abi = false;
+};
+
+struct DevirtReport {
+  CFG cfg;
+  OverlayMap overlay;
+  std::unique_ptr<LiftedModule> module;
+  uint32_t vstates_specialized = 0;
+  uint32_t indirect_sites_resolved = 0;
 };
 
 /// Top-level Karyo Project tying PEImage, Disassembler, LLVMLifter, Z3Engine, and Workspace together.
@@ -57,6 +76,21 @@ class Project {
                                                const LiftOptions& opts = {},
                                                uint32_t max_iters = 4,
                                                uint32_t max_targets = 32);
+
+  /// Concrete Unicorn micro-emulation of `va` for unpacking, trace capture, and snapshots.
+  EmulationResult emulate_function(VA va, const OverlayMap* overlay = nullptr,
+                                   const EmulationOptions& opts = {}) const;
+
+  /// End-to-end VM devirtualization helper combining Unicorn snapshot/trace capture,
+  /// interleaved Z3 indirect handler recovery, VMContextPromotionPass, and Futamura VIP
+  /// specialization (`devirtualize_vm`).
+  DevirtReport devirtualize_function(VA va, const DevirtOptions& opts = {},
+                                     const OverlayMap* base_overlay = nullptr);
+
+  /// Runs concrete Unicorn differential testing comparing this project's `va` against a
+  /// patched PE binary on disk across random and boundary input vectors.
+  DifferentialTestResult differential_test_patched(VA va, const std::string& patched_pe_path,
+                                                   uint32_t num_vectors = 24) const;
 
   /// Compiles the specified functions (using persisted workspace IR or fresh lift) into COFF
   /// objects, links them into a `.karyo` section with detour trampolines, and writes a patched PE.

@@ -1,0 +1,254 @@
+#include <gtest/gtest.h>
+#include <karyo/emulator.hpp>
+#include <karyo/pe_patcher.hpp>
+#include <karyo/project.hpp>
+#include <karyo/z3_engine.hpp>
+
+#include <cstring>
+#include <filesystem>
+#include <vector>
+
+namespace {
+
+// Builds a valid PE32+ executable with .text (0x140001000) and .rdata (0x140002000)
+std::vector<uint8_t> build_vm_pe64(const std::vector<uint8_t>& text_code,
+                                   const std::vector<uint8_t>& rdata_bytes) {
+  std::vector<uint8_t> pe(0x1000, 0);
+  auto write_u16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+  auto write_u32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+  auto write_u64 = [&](size_t off, uint64_t v) { std::memcpy(pe.data() + off, &v, 8); };
+
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  write_u32(0x3C, 0x80);
+
+  size_t nt = 0x80;
+  pe[nt + 0] = 'P';
+  pe[nt + 1] = 'E';
+  size_t coff = nt + 4;
+  write_u16(coff + 0, 0x8664);
+  write_u16(coff + 2, 2);
+  write_u16(coff + 16, 0xF0);
+  write_u16(coff + 18, 0x0022);
+
+  size_t opt = coff + 20;
+  write_u16(opt + 0, 0x020B);
+  write_u32(opt + 16, 0x1000);
+  write_u64(opt + 24, 0x140000000ULL);
+  write_u32(opt + 32, 0x1000);
+  write_u32(opt + 36, 0x200);
+  write_u16(opt + 40, 6);
+  write_u16(opt + 48, 6);
+  write_u32(opt + 56, 0x3000);
+  write_u32(opt + 60, 0x200);
+  write_u16(opt + 68, 3);
+  write_u32(opt + 108, 16);
+
+  size_t sec0 = opt + 0xF0;
+  std::memcpy(pe.data() + sec0, ".text", 5);
+  write_u32(sec0 + 8, 0x400);
+  write_u32(sec0 + 12, 0x1000);
+  write_u32(sec0 + 16, 0x400);
+  write_u32(sec0 + 20, 0x200);
+  write_u32(sec0 + 36, 0x60000020);
+
+  size_t sec1 = sec0 + 40;
+  std::memcpy(pe.data() + sec1, ".rdata", 6);
+  write_u32(sec1 + 8, 0x400);
+  write_u32(sec1 + 12, 0x2000);
+  write_u32(sec1 + 16, 0x400);
+  write_u32(sec1 + 20, 0x600);
+  write_u32(sec1 + 36, 0x40000040);
+
+  std::memcpy(pe.data() + 0x200, text_code.data(), std::min<size_t>(0x400, text_code.size()));
+  std::memcpy(pe.data() + 0x600, rdata_bytes.data(), std::min<size_t>(0x400, rdata_bytes.size()));
+  return pe;
+}
+
+// Assembles Test VM #1: Custom 64-bit Stack-Based VM with an MBA addition handler (`VMBA_ADD`).
+// RSI = VIP (starts at 0x140002000), R12 = VSP (on local native stack `sub rsp, 0x100`).
+std::vector<uint8_t> assemble_stack_vm() {
+  std::vector<uint8_t> buf;
+  auto emit = [&](std::initializer_list<uint8_t> b) { buf.insert(buf.end(), b); };
+  auto emit_je32 = [&](size_t& patch_pos) {
+    emit({0x0F, 0x84, 0, 0, 0, 0});
+    patch_pos = buf.size() - 4;
+  };
+  auto emit_jmp32 = [&](size_t& patch_pos) {
+    emit({0xE9, 0, 0, 0, 0});
+    patch_pos = buf.size() - 4;
+  };
+  auto patch_rel32 = [&](size_t pos, size_t target_off) {
+    int32_t rel = static_cast<int32_t>(target_off) - static_cast<int32_t>(pos + 4);
+    std::memcpy(buf.data() + pos, &rel, 4);
+  };
+
+  // Entry @ 0x140001000:
+  emit({0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00});              // sub rsp, 0x100
+  emit({0x49, 0x89, 0xE4});                                      // mov r12, rsp
+  emit({0x48, 0xBE, 0x00, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00});  // movabs rsi, 0x140002000
+
+  size_t off_disp = buf.size();
+  emit({0x0F, 0xB6, 0x06});                                      // movzx eax, byte ptr [rsi]
+  emit({0x48, 0xFF, 0xC6});                                      // inc rsi
+
+  size_t p_op1, p_op2, p_op3, p_op4, p_op5, p_op6, p_halt;
+  emit({0x83, 0xF8, 0x01}); emit_je32(p_op1);
+  emit({0x83, 0xF8, 0x02}); emit_je32(p_op2);
+  emit({0x83, 0xF8, 0x03}); emit_je32(p_op3);
+  emit({0x83, 0xF8, 0x04}); emit_je32(p_op4);
+  emit({0x83, 0xF8, 0x05}); emit_je32(p_op5);
+  emit({0x83, 0xF8, 0x06}); emit_je32(p_op6);
+  emit_jmp32(p_halt);
+
+  // OP 1: VPUSH_ARG0 (RCX)
+  size_t off_op1 = buf.size();
+  emit({0x49, 0x89, 0x0C, 0x24});                                // mov [r12], rcx
+  emit({0x49, 0x83, 0xC4, 0x08});                                // add r12, 8
+  size_t jb1; emit_jmp32(jb1);
+
+  // OP 2: VPUSH_ARG1 (RDX)
+  size_t off_op2 = buf.size();
+  emit({0x49, 0x89, 0x14, 0x24});                                // mov [r12], rdx
+  emit({0x49, 0x83, 0xC4, 0x08});                                // add r12, 8
+  size_t jb2; emit_jmp32(jb2);
+
+  // OP 3: VPUSH_IMM64
+  size_t off_op3 = buf.size();
+  emit({0x48, 0x8B, 0x06});                                      // mov rax, [rsi]
+  emit({0x48, 0x83, 0xC6, 0x08});                                // add rsi, 8
+  emit({0x49, 0x89, 0x04, 0x24});                                // mov [r12], rax
+  emit({0x49, 0x83, 0xC4, 0x08});                                // add r12, 8
+  size_t jb3; emit_jmp32(jb3);
+
+  // OP 4: VADD
+  size_t off_op4 = buf.size();
+  emit({0x49, 0x83, 0xEC, 0x08});                                // sub r12, 8
+  emit({0x49, 0x8B, 0x04, 0x24});                                // mov rax, [r12]
+  emit({0x49, 0x01, 0x44, 0x24, 0xF8});                          // add [r12 - 8], rax
+  size_t jb4; emit_jmp32(jb4);
+
+  // OP 5: VXOR
+  size_t off_op5 = buf.size();
+  emit({0x49, 0x83, 0xEC, 0x08});                                // sub r12, 8
+  emit({0x49, 0x8B, 0x04, 0x24});                                // mov rax, [r12]
+  emit({0x49, 0x31, 0x44, 0x24, 0xF8});                          // xor [r12 - 8], rax
+  size_t jb5; emit_jmp32(jb5);
+
+  // OP 6: VMBA_ADD -> (a ^ b) + 2*(a & b)
+  size_t off_op6 = buf.size();
+  emit({0x49, 0x83, 0xEC, 0x08});                                // sub r12, 8
+  emit({0x4D, 0x8B, 0x14, 0x24});                                // mov r10, [r12]
+  emit({0x49, 0x8B, 0x44, 0x24, 0xF8});                          // mov rax, [r12 - 8]
+  emit({0x49, 0x89, 0xC3});                                      // mov r11, rax
+  emit({0x4C, 0x31, 0xD0});                                      // xor rax, r10
+  emit({0x4D, 0x21, 0xD3});                                      // and r11, r10
+  emit({0x49, 0xD1, 0xE3});                                      // shl r11, 1
+  emit({0x4C, 0x01, 0xD8});                                      // add rax, r11
+  emit({0x49, 0x89, 0x44, 0x24, 0xF8});                          // mov [r12 - 8], rax
+  size_t jb6; emit_jmp32(jb6);
+
+  // HALT: pop result into RAX, restore RSP, ret
+  size_t off_halt = buf.size();
+  emit({0x49, 0x8B, 0x44, 0x24, 0xF8});                          // mov rax, [r12 - 8]
+  emit({0x48, 0x81, 0xC4, 0x00, 0x01, 0x00, 0x00});              // add rsp, 0x100
+  emit({0xC3});                                                  // ret
+
+  patch_rel32(p_op1, off_op1);
+  patch_rel32(p_op2, off_op2);
+  patch_rel32(p_op3, off_op3);
+  patch_rel32(p_op4, off_op4);
+  patch_rel32(p_op5, off_op5);
+  patch_rel32(p_op6, off_op6);
+  patch_rel32(p_halt, off_halt);
+  for (size_t jb : {jb1, jb2, jb3, jb4, jb5, jb6}) {
+    patch_rel32(jb, off_disp);
+  }
+  return buf;
+}
+
+}  // namespace
+
+TEST(Phase4VMDevirtTest, StackVMWithMBAHandlerDevirtualizesToPureNativeCode) {
+  // Bytecode program computing: `((rcx + rdx) ^ 0x1337) + 0x42`
+  std::vector<uint8_t> bytecode;
+  auto push_u64 = [&](uint64_t v) {
+    for (int i = 0; i < 8; ++i) bytecode.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+  };
+  bytecode.push_back(0x01);  // VPUSH_ARG0 (rcx)
+  bytecode.push_back(0x02);  // VPUSH_ARG1 (rdx)
+  bytecode.push_back(0x06);  // VMBA_ADD   -> rcx + rdx
+  bytecode.push_back(0x03);  // VPUSH_IMM64 0x1337
+  push_u64(0x1337ULL);
+  bytecode.push_back(0x05);  // VXOR       -> (rcx + rdx) ^ 0x1337
+  bytecode.push_back(0x03);  // VPUSH_IMM64 0x42
+  push_u64(0x42ULL);
+  bytecode.push_back(0x04);  // VADD       -> ((rcx + rdx) ^ 0x1337) + 0x42
+  bytecode.push_back(0xFF);  // VHALT
+
+  auto tmp = std::filesystem::temp_directory_path() / "karyo_stack_vm_test";
+  std::filesystem::remove_all(tmp);
+  std::filesystem::create_directories(tmp);
+  auto orig_pe = tmp / "stack_vm.exe";
+  auto patched_pe = tmp / "stack_vm_devirt.exe";
+  auto ws_dir = tmp / "stack_vm.karyo";
+
+  {
+    auto pe_bytes = build_vm_pe64(assemble_stack_vm(), bytecode);
+    FILE* f = std::fopen(orig_pe.c_str(), "wb");
+    ASSERT_NE(f, nullptr);
+    std::fwrite(pe_bytes.data(), 1, pe_bytes.size(), f);
+    std::fclose(f);
+  }
+
+  auto proj = karyo::Project::create(orig_pe.string(), ws_dir.string());
+
+  // 1. Verify Unicorn micro-emulator runs the original StackVM accurately
+  karyo::EmulationOptions eopts;
+  eopts.initial_regs = {{"rcx", 100}, {"rdx", 200}};
+  auto eres = proj->emulate_function(0x140001000ULL, nullptr, eopts);
+  ASSERT_TRUE(eres.halted_cleanly) << eres.error;
+  EXPECT_EQ(eres.final_regs.at("rax"), ((100ULL + 200ULL) ^ 0x1337ULL) + 0x42ULL);
+
+  // 2. Devirtualize the StackVM!
+  auto drep = proj->devirtualize_function(0x140001000ULL);
+  EXPECT_GE(drep.vstates_specialized, 8u);
+
+  std::string err;
+  ASSERT_TRUE(drep.module->verify(&err)) << err;
+  std::string ir = drep.module->to_ir_string();
+
+  // Entire VM interpreter, virtual stack, and MBA handler collapsed into 1 block, 0 loads/stores!
+  auto m = drep.module->metrics();
+  EXPECT_EQ(m.block_count, 1u) << ir;
+  EXPECT_EQ(m.load_count, 0u) << ir;
+  EXPECT_EQ(m.store_count, 0u) << ir;
+  EXPECT_LE(m.insn_count, 5u) << ir;  // add, xor 4919, add 66, ret!
+
+  // 3. Prove bit-exact equivalence via Z3 against reference native assembly!
+  //    lea rax, [rcx + rdx]; xor rax, 0x1337; add rax, 0x42; ret
+  std::vector<uint8_t> ref_code = {
+      0x48, 0x8D, 0x04, 0x11,
+      0x48, 0x35, 0x37, 0x13, 0x00, 0x00,
+      0x48, 0x83, 0xC0, 0x42,
+      0xC3,
+  };
+  karyo::OverlayMap ref_ov;
+  ref_ov.add_region(0x140001000ULL, ref_code, karyo::MemoryMutability::Constant);
+  auto ref_mod = proj->lifter().lift_cfg(proj->disasm().build_cfg(ref_ov, 0x140001000ULL), ref_ov,
+                                         "ref_fn");
+  auto proof = karyo::Z3Engine::verify_equiv(*drep.module, *ref_mod);
+  EXPECT_TRUE(proof.equivalent) << proof.reason << "\nDEVIRT IR:\n"
+                                << ir << "\nREF IR:\n"
+                                << ref_mod->to_ir_string();
+  EXPECT_EQ(proof.status, karyo::EquivStatus::Proven);
+
+  // 4. Patch PE binary and run built-in 24-vector Unicorn differential test!
+  proj->patch_binary(patched_pe.string(), {0x140001000ULL});
+  auto diff_res = proj->differential_test_patched(0x140001000ULL, patched_pe.string(), 24);
+  EXPECT_TRUE(diff_res.passed) << diff_res.reason;
+  // Devirtualized native code executes ~10x fewer x86 instructions than the StackVM interpreter!
+  EXPECT_LT(diff_res.total_insns_b * 5, diff_res.total_insns_a);
+
+  std::filesystem::remove_all(tmp);
+}
