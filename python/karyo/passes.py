@@ -24,6 +24,7 @@ CFFUnflatten = PassSpec("cff_unflatten")
 MBASimplify = PassSpec("mba_simplify")
 Z3OpaquePred = PassSpec("z3_opaque_pred")
 Z3IndirectBr = PassSpec("z3_indirect_br")
+VMDevirt = PassSpec("vm_devirt")
 
 # Common LLVM passes
 Mem2Reg = PassSpec("mem2reg")
@@ -98,9 +99,25 @@ DEOBF_Z3_PIPELINE = [
     MBASimplify,
     O2,
 ]
+DEOBF_VM_PIPELINE = [
+    Mem2Reg,
+    PartialRegCleanup,
+    InstCombine,
+    StackPromote,
+    SROA,
+    InstCombine,
+    OverlayFold,
+    SimplifyCFG,
+    VMDevirt,
+    MBASimplify,
+    Z3OpaquePred,
+    O2,
+]
 
 
-def format_pipeline(items: Union[str, Sequence[Union[str, PassSpec]], Iterable[Union[str, PassSpec]]]) -> str:
+def format_pipeline(
+    items: Union[str, Sequence[Union[str, PassSpec]], Iterable[Union[str, PassSpec]]]
+) -> str:
     if isinstance(items, str):
         return items
     tokens = []

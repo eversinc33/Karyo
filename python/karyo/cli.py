@@ -53,6 +53,19 @@ def main(argv: list[str] | None = None) -> int:
     p_rcfg.add_argument("workspace")
     p_rcfg.add_argument("va")
 
+    p_devirt = sub.add_parser("devirt", help="Devirtualize custom VM function and optionally patch PE")
+    p_devirt.add_argument("workspace")
+    p_devirt.add_argument("va")
+    p_devirt.add_argument("--vm-ctx", default=None, help="Optional VM context base VA (hex)")
+    p_devirt.add_argument("--vm-ctx-size", type=int, default=256)
+    p_devirt.add_argument("--out-exe", default=None, help="Optional output patched PE path")
+
+    p_diff = sub.add_parser("diff-test", help="Run Unicorn differential test on patched PE")
+    p_diff.add_argument("workspace")
+    p_diff.add_argument("va")
+    p_diff.add_argument("patched_exe")
+    p_diff.add_argument("--vectors", type=int, default=24)
+
     args = parser.parse_args(argv)
 
     if args.cmd == "init":
@@ -121,6 +134,32 @@ def main(argv: list[str] | None = None) -> int:
         out["resolved_edges"] = {hex(k): [hex(t) for t in v] for k, v in res.resolved_edges.items()}
         print(json.dumps(out, indent=2))
         return 0
+
+    if args.cmd == "devirt":
+        va = int(args.va, 0)
+        ctx_va = int(args.vm_ctx, 0) if args.vm_ctx else None
+        fn = proj.func(va)
+        with proj.experiment(f"cli_devirt_{va:x}") as exp:
+            dres = fn.devirtualize(vm_context_va=ctx_va, vm_context_size=args.vm_ctx_size)
+            exp.commit(f"Devirtualized {dres.vstates_specialized} virtual states")
+        payload = {
+            "va": hex(va),
+            "vstates_specialized": dres.vstates_specialized,
+            "indirect_sites_resolved": dres.indirect_sites_resolved,
+            "ir_insns": dres.ir.metrics.insn_count,
+            "ir_blocks": dres.ir.metrics.block_count,
+        }
+        if args.out_exe:
+            rep = proj.patch_binary(args.out_exe, [fn])
+            payload["patched"] = rep.to_dict()
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if args.cmd == "diff-test":
+        va = int(args.va, 0)
+        dres = proj.differential_test(va, args.patched_exe, num_vectors=args.vectors)
+        print(json.dumps(dres.to_dict(), indent=2))
+        return 0 if dres.passed else 2
 
     return 1
 

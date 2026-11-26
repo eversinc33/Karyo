@@ -111,6 +111,59 @@ class IndirectResolveResult:
 
 
 @dataclass(frozen=True)
+class EmulationResult:
+    halted_cleanly: bool
+    insns_executed: int
+    final_pc: int
+    final_regs: Dict[str, int]
+    executed_pcs: List[int]
+    observed_indirect_edges: Dict[int, List[int]]
+    snapshots: Dict[int, bytes]
+    error: str
+
+    def apply_snapshots(self, overlay: "OverlayMap", const: bool = True, label: str = "emu_snap") -> None:
+        for va, data in self.snapshots.items():
+            if const:
+                overlay.add_const(va, data, label=label)
+            else:
+                overlay.add_mutable(va, data, label=label)
+
+
+@dataclass(frozen=True)
+class DevirtResult:
+    cfg: "CFG"
+    overlay: "OverlayMap"
+    ir: "LiftedIR"
+    vstates_specialized: int
+    indirect_sites_resolved: int
+
+
+@dataclass(frozen=True)
+class DifferentialTestResult:
+    passed: bool
+    vectors_tested: int
+    total_insns_a: int
+    total_insns_b: int
+    failing_input: Dict[str, int]
+    expected_ret: int
+    actual_ret: int
+    reason: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "vectors_tested": self.vectors_tested,
+            "total_insns_a": self.total_insns_a,
+            "total_insns_b": self.total_insns_b,
+            "speedup_ratio": round(self.total_insns_a / max(1, self.total_insns_b), 2),
+            "failing_input": {k: hex(v) for k, v in self.failing_input.items()},
+            "expected_ret": hex(self.expected_ret),
+            "actual_ret": hex(self.actual_ret),
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
 class BasicBlock:
     start_va: int
     end_va: int
@@ -260,6 +313,16 @@ class LiftedIR:
                 self._handle, ov_handle, max_targets, timeout_ms
             )
         )
+        self._sync_workspace()
+        return count
+
+    def promote_vm_context(self, ctx_base_va: int, ctx_size: int = 256) -> int:
+        count = int(_native.module_promote_vm_context(self._handle, ctx_base_va, ctx_size))
+        self._sync_workspace()
+        return count
+
+    def devirtualize_vm(self, overlay: OverlayMap, max_vstates: int = 128) -> int:
+        count = int(_native.module_devirtualize_vm(self._handle, overlay._handle, max_vstates))
         self._sync_workspace()
         return count
 
@@ -457,6 +520,69 @@ class Function:
             iterations=raw["iterations"],
         )
 
+    def emulate(
+        self,
+        regs: Optional[Dict[str, int]] = None,
+        stop_va: Optional[int] = None,
+        max_insns: int = 100000,
+        snapshot_ranges: Optional[List[tuple[int, int]]] = None,
+        overlay: Optional[OverlayMap] = None,
+        record_trace: bool = True,
+    ) -> EmulationResult:
+        ov_handle = overlay._handle if overlay is not None else None
+        raw = _native.project_emulate_function(
+            self._project._handle,
+            self.va,
+            ov_handle,
+            regs,
+            stop_va,
+            max_insns,
+            snapshot_ranges,
+            record_trace,
+        )
+        return EmulationResult(**raw)
+
+    def devirtualize(
+        self,
+        vm_context_va: Optional[int] = None,
+        vm_context_size: int = 256,
+        snapshot_ranges: Optional[List[tuple[int, int]]] = None,
+        unpack_stop_va: Optional[int] = None,
+        seed_regs: Optional[Dict[str, int]] = None,
+        max_vstates: int = 128,
+        raw_state_abi: bool = False,
+        overlay: Optional[OverlayMap] = None,
+    ) -> DevirtResult:
+        ov_handle = overlay._handle if overlay is not None else None
+        raw = _native.project_devirtualize_function(
+            self._project._handle,
+            self.va,
+            ov_handle,
+            vm_context_va,
+            vm_context_size,
+            snapshot_ranges,
+            unpack_stop_va,
+            seed_regs,
+            max_vstates,
+            1 if raw_state_abi else 0,
+        )
+        raw_cfg = raw["cfg"]
+        blocks = {b["start_va"]: BasicBlock(**b) for b in raw_cfg["blocks"]}
+        cfg = CFG(
+            entry_va=raw_cfg["entry_va"],
+            blocks=blocks,
+            unresolved_indirect_blocks=raw_cfg["unresolved_indirect_blocks"],
+        )
+        out_ov = OverlayMap(raw["overlay"])
+        out_ir = LiftedIR(raw["module"], project=self._project, va=self.va)
+        return DevirtResult(
+            cfg=cfg,
+            overlay=out_ov,
+            ir=out_ir,
+            vstates_specialized=raw["vstates_specialized"],
+            indirect_sites_resolved=raw["indirect_sites_resolved"],
+        )
+
 
 class Project:
     """Top-level OOP Karyo Project wrapping a Windows PE binary and SQLite workspace."""
@@ -564,6 +690,18 @@ class Project:
             base_relocations_added=raw["base_relocations_added"],
             functions=recs,
         )
+
+    def differential_test(
+        self,
+        fn: Union[int, Function],
+        patched_pe_path: Union[str, Path],
+        num_vectors: int = 24,
+    ) -> DifferentialTestResult:
+        va = fn.va if isinstance(fn, Function) else int(fn)
+        raw = _native.project_differential_test_patched(
+            self._handle, va, str(patched_pe_path), num_vectors
+        )
+        return DifferentialTestResult(**raw)
 
 
 def create(binary_path: Union[str, Path], workspace_dir: Union[str, Path]) -> Project:

@@ -4,6 +4,9 @@ from . import passes, z3
 from .project import (
     BasicBlock,
     CFG,
+    DevirtResult,
+    DifferentialTestResult,
+    EmulationResult,
     Experiment,
     ExperimentDiff,
     Function,
@@ -24,6 +27,9 @@ from .z3 import EquivProof
 __all__ = [
     "BasicBlock",
     "CFG",
+    "DevirtResult",
+    "DifferentialTestResult",
+    "EmulationResult",
     "EquivProof",
     "Experiment",
     "ExperimentDiff",

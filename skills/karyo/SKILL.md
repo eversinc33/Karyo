@@ -80,6 +80,35 @@ res = fn.resolve_indirect_jumps()
 print(res.cfg.outline(), res.resolved_edges)
 ```
 
+### Micro-Emulation, VM Devirtualization & Differential Testing
+
+```python
+# 1. Concrete Unicorn micro-emulation (unpacking / decrypted VM bytecode snapshots)
+emu = fn.emulate(
+    regs={"rcx": 10, "rdx": 20},
+    stop_va=0x140001025,                 # optional: stop right after unpacker stub
+    snapshot_ranges=[(0x140003000, 128)], # capture decrypted VM bytecode!
+)
+
+# 2. One-shot VM Devirtualization (Unicorn trace/snapshots + Z3 indirect handler recovery
+#    + VMContextPromotionPass + Futamura VIP specialization)
+with proj.experiment("devirt_vm") as exp:
+    dev = fn.devirtualize(
+        vm_context_va=0x140004000,         # optional fixed VM context / virtual reg file VA
+        vm_context_size=256,
+        snapshot_ranges=[(0x140003000, 128)],
+        unpack_stop_va=0x140001025,
+    )
+    ok, err = dev.ir.verify()
+    if ok:
+        exp.commit(f"Devirtualized {dev.vstates_specialized} VM instructions")
+
+# 3. Patch PE binary & verify via built-in Unicorn differential testing!
+proj.patch_binary("sample_devirt.exe", [fn])
+diff_test = proj.differential_test(fn, "sample_devirt.exe", num_vectors=32)
+assert diff_test.passed, diff_test.to_dict()
+```
+
 ### Compiling & Patching Deobfuscated Functions Back into PE Executables
 
 ```python
@@ -109,6 +138,8 @@ PYTHONPATH=build/python:python python3 -m karyo compile sample.karyo 0x140001000
 PYTHONPATH=build/python:python python3 -m karyo patch sample.karyo sample_clean.exe 0x140001000
 PYTHONPATH=build/python:python python3 -m karyo verify-equiv sample.karyo 0x140001000 HEAD~1 HEAD
 PYTHONPATH=build/python:python python3 -m karyo resolve-cfg sample.karyo 0x140001000
+PYTHONPATH=build/python:python python3 -m karyo devirt sample.karyo 0x140001000 --out-exe sample_devirt.exe
+PYTHONPATH=build/python:python python3 -m karyo diff-test sample.karyo 0x140001000 sample_devirt.exe
 ```
 
 ## 4. Built-in LLVM & Karyo Passes (`karyo.passes`)
@@ -119,5 +150,6 @@ PYTHONPATH=build/python:python python3 -m karyo resolve-cfg sample.karyo 0x14000
 - `passes.MBASimplify` (`"mba_simplify"`): Collapses linear Mixed Boolean-Arithmetic identities (e.g. `(x^y) + 2*(x&y) -> x+y`, `(x|y) - (x&y) -> x^y`) that stock LLVM `-O2` misses.
 - `passes.Z3OpaquePred` (`"z3_opaque_pred"`): Queries Z3 under exact path reachability constraints to fold provably constant (`AlwaysTrue` / `AlwaysFalse`) branches into unconditional jumps.
 - `passes.Z3IndirectBr` (`"z3_indirect_br"`): Enumerates feasible `@karyo.jump_indirect` targets via Z3 + `OverlayMap` and rewrites resolved jumps into LLVM `SwitchInst`s.
+- `passes.VMDevirt` (`"vm_devirt"`): Futamura-projection bytecode VM loop specializer over `Constant` `OverlayMap` VIP states (pair with `ir.promote_vm_context(...)` or `fn.devirtualize(...)`).
 - Standard LLVM 19 passes: `Mem2Reg`, `SROA`, `InstCombine`, `GVN`, `SCCP`, `SimplifyCFG`, `ADCE`, `DCE`, `O1`, `O2`, `O3`.
-- Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`, `passes.DEOBF_CFF_PIPELINE`, `passes.DEOBF_Z3_PIPELINE`.
+- Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`, `passes.DEOBF_CFF_PIPELINE`, `passes.DEOBF_Z3_PIPELINE`, `passes.DEOBF_VM_PIPELINE`.
