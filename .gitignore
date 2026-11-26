@@ -1,0 +1,13 @@
+build/
+*.karyo/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.o
+*.obj
+*.so
+*.a
+compile_commands.json
+.vscode/
+.idea/

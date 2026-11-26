@@ -1,0 +1,111 @@
+cmake_minimum_required(VERSION 3.24)
+project(karyo VERSION 0.1.0 LANGUAGES CXX C)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+option(KARYO_BUILD_TESTS "Build C++ unit tests" ON)
+option(KARYO_BUILD_PYTHON "Build CPython native extension module" ON)
+
+# ---------------------------------------------------------------------------
+# External dependencies (system-installed)
+# ---------------------------------------------------------------------------
+find_package(LLVM REQUIRED CONFIG)
+message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} in ${LLVM_CMAKE_DIR}")
+
+find_package(LIEF REQUIRED)
+find_package(zydis REQUIRED)
+find_package(SQLite3 REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
+
+# ---------------------------------------------------------------------------
+# Vendored minimal Ghidra SLEIGH (libsla)
+# ---------------------------------------------------------------------------
+add_subdirectory(third_party/sleigh)
+
+# ---------------------------------------------------------------------------
+# Core library: karyo_core
+# ---------------------------------------------------------------------------
+add_library(karyo_core STATIC
+  src/overlay.cpp
+  src/pe_image.cpp
+  src/disasm.cpp
+  src/sleigh_engine.cpp
+  src/llvm_lifter.cpp
+  src/workspace.cpp
+  src/project.cpp
+)
+
+target_include_directories(karyo_core
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${LLVM_INCLUDE_DIRS}
+)
+
+target_compile_definitions(karyo_core
+  PUBLIC
+    KARYO_SLEIGH_SPEC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/third_party/sleigh/specs"
+)
+
+# Link against shared LLVM library if available, otherwise individual components
+if(TARGET LLVM)
+  set(KARYO_LLVM_LIBS LLVM)
+else()
+  llvm_map_components_to_libnames(KARYO_LLVM_LIBS
+    Core Passes Support IRReader BitWriter BitReader Target TargetParser
+    X86CodeGen X86AsmParser X86Desc X86Info Analysis TransformUtils ScalarOpts
+    InstCombine IPO MC
+  )
+endif()
+
+target_link_libraries(karyo_core
+  PUBLIC
+    karyo_sleigh
+    LIEF::LIEF
+    Zydis::Zydis
+    SQLite::SQLite3
+    PkgConfig::ZSTD
+    ${KARYO_LLVM_LIBS}
+)
+
+target_compile_options(karyo_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+# ---------------------------------------------------------------------------
+# Native CLI: karyo-cli
+# ---------------------------------------------------------------------------
+add_executable(karyo-cli src/cli_main.cpp)
+target_link_libraries(karyo-cli PRIVATE karyo_core)
+
+# ---------------------------------------------------------------------------
+# Python C++20 native extension: _karyo_native
+# ---------------------------------------------------------------------------
+if(KARYO_BUILD_PYTHON)
+  find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
+  Python3_add_library(_karyo_native MODULE src/python_module.cpp)
+  target_link_libraries(_karyo_native PRIVATE karyo_core)
+  set_target_properties(_karyo_native PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
+  )
+endif()
+
+# ---------------------------------------------------------------------------
+# C++ Unit Tests (GoogleTest)
+# ---------------------------------------------------------------------------
+if(KARYO_BUILD_TESTS)
+  enable_testing()
+  find_package(GTest REQUIRED)
+
+  add_executable(karyo_tests
+    tests/cpp/test_pe_and_overlay.cpp
+    tests/cpp/test_disasm_and_cfg.cpp
+    tests/cpp/test_sleigh_and_llvm.cpp
+    tests/cpp/test_workspace_experiments.cpp
+  )
+  target_link_libraries(karyo_tests PRIVATE karyo_core GTest::gtest_main)
+  include(GoogleTest)
+  gtest_discover_tests(karyo_tests)
+endif()

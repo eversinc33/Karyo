@@ -1,0 +1,156 @@
+# Karyo — Architecture & Design Specification
+
+**Version:** 0.2  
+**Scope:** Standalone, headless, agent-first reverse engineering and deobfuscation framework for **Windows PE (PE32 / PE32+) x86 / x86-64** binaries. *(Linux ELF support deferred to Phase 5+.)*
+
+---
+
+## 1. Vision & Goals
+
+Karyo bridges the gap between static disassemblers (GUI-first, brittle under heavy obfuscation) and compiler/SMT toolchains (powerful, but fragmented and hostile to automated agents).
+
+### Core Design Principles
+1. **Windows x86 / x86-64 Only, Standalone Core:** No multi-architecture abstractions (unlike Remill/VEX). Optimize every layer—PE parsing, disassembly, semantics, lifting, Windows ABI handling, and COFF codegen—exclusively for Windows x86/x64 binaries.
+2. **Interleaved Recovery & Simplification:** CFG discovery, LLVM optimization, Z3 constraint solving, and concrete micro-emulation feed into one another in a loop rather than a rigid one-way pipeline.
+3. **Deobfuscation-First IR:** Minimal intrinsics, pre-LLVM dead-flag elimination, promotable registers/stacks (`addrspace(0)` vs. `addrspace(1)` target RAM), and constant memory overlays so standard LLVM passes (`SROA`, `InstCombine`, `GVN`, `SCCP`, `DCE`) actually simplify obfuscated code.
+4. **Experiment-Driven, Verifiable Workflow:** Every transformation runs inside a transactional, snapshot-backed session with automatic metrics diffs, rollback/branching, and Z3-backed semantic equivalence verification.
+5. **Recompilable End Output:** Cleaned functions compile back to native relocatable **COFF (`.obj`)** object files and can be linked/patched directly back into the target PE executable.
+6. **Agent-First Interface (No MCP):** Persistent local workspace database (`SQLite` + content-addressed blob store) + OOP Python API (backed by the C++20 core) + thin CLI + an agent `SKILL.md` playbook.
+
+### Target Obfuscation Classes
+- **Compiler-level obfuscation:** Mixed Boolean-Arithmetic (MBA), control-flow flattening (CFF), opaque predicates, bogus control flow, instruction substitution, constant/string encryption (OLLVM, Tigress, Plutonium, Polaris).
+- **Virtualization & Devirtualization:** Stack-based and register-based VMs, bytecode dispatchers, handler chaining, context shuffling (custom VMs, VMProtect/Themida-style patterns).
+
+---
+
+## 2. Technology Stack (C++20 Core, CMake)
+
+| Layer | Component | Rationale |
+| :--- | :--- | :--- |
+| **Core Language & Build** | C++20, CMake (Ninja) | Direct access to LLVM C++ PassManager/IRBuilder, Z3 C++ API, LIEF, and Zydis. |
+| **PE Loader & Patcher** | **LIEF** (`LIEF::LIEF`) | PE32/PE32+ parsing, sections, imports/exports, `.pdata` unwind entries, relocations, and section injection. |
+| **Fast Disassembler / Encoder** | **Zydis** (`Zydis::Zydis`) | Native C99/C++ zero-allocation x86/x64 decoder & encoder for fast CFG scanning, instruction classification, and detour trampoline encoding. *(Selected over `iced-x86` due to lack of official C/C++ bindings for `iced`.)* |
+| **Instruction Semantics** | **Ghidra SLEIGH (P-Code)** | Battle-tested x86/x64/SSE/AVX semantics (`x86.sla`, `x86-64.sla`) emitting ~50 P-Code ops—avoids hand-writing 1,500+ instruction lifters. Abstracted behind `IPCodeTranslator` so C++ `libsla` and embedded `pypcode` Sleigh specs plug in cleanly. |
+| **Optimization & Codegen** | **LLVM (system available — 19.x)** | New PassManager (`opt` passes), custom deobfuscation passes, and `TargetMachine` COFF `.obj` emission (`x86_64-pc-windows-msvc` / `i386-pc-windows-msvc`). |
+| **SMT Solver** | **Z3 (C++ API)** | Lifted from LLVM IR for opaque predicate solving, indirect jump resolution, MBA synthesis/verification, and equivalence proofs. |
+| **Micro-Emulator** | **Unicorn Engine** | Lightweight concrete x86/x64 emulation for unpacking, trace-guided VM lifting, dynamic state capture, and differential testing. |
+| **Workspace Storage** | **SQLite3 + zstd Content-Addressed Store** | Transactional metadata, CFG/symbols, experiment DAG (snapshots/branches/rollbacks), plus deduplicated `.bc`/overlay blobs. |
+| **Python OOP API** | **C++ Python Extension Module** | Direct in-process OOP Python API (`import karyo`) with `.pyi` type stubs and thin CLI. |
+| **Testing** | **GoogleTest + pytest** | C++ unit tests for every subsystem + Python end-to-end integration tests against synthetic PE32/PE32+ binaries. |
+
+---
+
+## 3. High-Level Architecture
+
+```text
+                       ┌──────────────────────────────────────────┐
+                       │    Agent / User (Python OOP API + CLI)   │
+                       │         + Agent Skill (SKILL.md)         │
+                       └────────────────────┬─────────────────────┘
+                                            │ in-process C++ extension
+                       ┌────────────────────▼─────────────────────┐
+                       │         Session & Experiment Engine      │
+                       │  SQLite DAG (commits, branches, diffs)   │
+                       │  + Content-Addressed Store (.bc, blobs)  │
+                       └────────────────────┬─────────────────────┘
+                                            │
+ ┌──────────────────────┬───────────────────┼───────────────────┬──────────────────────┐
+ ▼                      ▼                   ▼                   ▼                      ▼
+┌──────────────┐ ┌──────────────┐ ┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐
+│ PE Image &   │ │ Discovery &  │ │  LLVM Lifter &   │ │  Z3 Lifter &     │ │  COFF Codegen &  │
+│ OverlayMap   │ │ Emulation    │ │  Deobf Passes    │ │  Verifier        │ │  PE Patcher      │
+│              │ │              │ │                  │ │                  │ │                  │
+│ - LIEF PE32+ │ │ - Zydis fast │ │ - SLEIGH P-Code  │ │ - LLVM IR -> Z3  │ │ - LLVM TargetMach│
+│ - VirtualMem │ │   disasm     │ │   -> Clean LLVM  │ │   BitVec / Array │ │ - COFF (.obj)    │
+│ - OverlayMap │ │ - Interleaved│ │ - Dead-flag elim │ │ - Opaque pred    │ │   emission       │
+│   layers     │ │   CFG builder│ │ - Pass helpers   │ │ - Equiv checker  │ │ - Mini-linker &  │
+│ - .pdata fn  │ │ - Unicorn    │ │   (Overlay, VM   │ │ - Counterexample │ │   reloc resolver │
+│   discovery  │ │   micro-emu  │ │    ctx, CFF, MBA)│ │   extraction     │ │ - Detour patcher │
+└──────────────┘ └──────────────┘ └──────────────────┘ └──────────────────┘ └──────────────────┘
+```
+
+---
+
+## 4. Core Subsystems
+
+### 4.1 PE Image, Virtual Memory & Overlay Maps
+- **Unified `PEImage` Abstraction:** Loads PE32 / PE32+ via LIEF into a virtual address space (`VirtualMemory`) with section permissions (`R/W/X`), imports (IAT), exports, `.pdata` runtime functions, relocations, and image base.
+- **`OverlayMap` (First-Class Primitive):** Composable, layered view over virtual memory. Each layer maps `[va_start, va_end)` to bytes with mutability (`Constant`, `Mutable`, `Volatile`):
+  - **Base Image Layer:** Original PE sections (`.text`, `.rdata` default to `Constant`; `.data`/`.bss` default to `Mutable`).
+  - **Snapshot Overlays:** Captured from Unicorn emulation (decrypted VM bytecode, unpacked code, resolved IATs) and marked `Constant` for LLVM folding.
+  - **Agent-Defined Overlays:** Explicit memory assumptions (`overlay.set_const(va, bytes)` / `overlay.mark_const(va, size)`).
+
+### 4.2 Disassembly, Function Identification & Interleaved CFG Recovery
+- **Fast Pass (Zydis):** Linear/recursive sweep seeded from PE entry point, exports, `.pdata` exception directory (near-exact on Win64), and direct call targets.
+- **Function Identification & Obfuscation Triage:** Computes per-function obfuscation metrics (cyclomatic complexity, indirect-jump count, basic block size variance, dispatcher-loop score, instruction/bitwise-op density) for token-efficient agent triage.
+- **Interleaved CFG Expansion:** Unresolved indirect branches (`jmp reg`, `jmp [mem]`, `call reg`) are explicitly recorded as `IncompleteEdge` nodes and iteratively resolved via LLVM constant folding, Z3 target enumeration, or Unicorn concrete traces.
+
+### 4.3 Lifting Pipeline: x86 $\rightarrow$ SLEIGH P-Code $\rightarrow$ Clean LLVM IR
+
+1. **Decode & Raw Semantics (SLEIGH P-Code):**
+   - Translate basic block bytes using Ghidra's x86/x86-64 SLEIGH specs (`x86.sla` / `x86-64.sla`) into canonical `PCodeOp` sequences (varnodes: `Register`, `Unique`, `Const`, `Ram`).
+2. **Pre-LLVM P-Code Normalization:**
+   - **Dead-Flag Elimination:** Backward liveness over `CF, PF, AF, ZF, SF, OF` before LLVM IR emission, cutting raw flag noise by ~70–80%.
+   - **Sub-register Coalescing:** Normalizes partial register reads/writes (`AL`/`AX`/`EAX`/`RAX`) and x86-64 implicit 32-bit zero extension.
+   - **Minimal Intrinsics:** Maps bit-manipulation/vector ops to native LLVM intrinsics (`llvm.bswap`, `llvm.ctpop`, `llvm.ctlz`, `llvm.cttz`); only opaque system ops (`syscall`, `cpuid`, `rdtsc`, `in/out`) emit `@karyo.intrinsic.*`.
+3. **LLVM IR Emission:**
+   - **Register Model:** Architectural registers emitted as entry-block `alloca`s (`addrspace(0)`), promoted to SSA immediately via `mem2reg`.
+   - **Memory Model:** Target RAM accesses emitted via `addrspace(1)` pointers so LLVM's alias analysis cleanly separates local/promoted stack slots (`addrspace(0)`) from target heap/global RAM (`addrspace(1)`).
+   - **Windows Function Signatures (Dual Mode):**
+     - **Recovered Win64 / x86 ABI Mode:** Standard Win64 (`rcx, rdx, r8, r9`, `xmm0-3`, return `rax`/`xmm0`) or x86 `cdecl`/`stdcall`/`fastcall`.
+     - **Raw/State-ABI Mode:** Explicit live-in/live-out register struct for obfuscated internal routines and VM handlers that violate standard ABIs.
+
+### 4.4 LLVM Deobfuscation Pass Helpers
+
+| Pass / Helper | Purpose |
+| :--- | :--- |
+| **`OverlayConstantFoldPass`** | Folds `addrspace(1)` loads from constant addresses backed by the active `OverlayMap` into `ConstantInt`s (jump tables, encrypted strings, VM bytecode). |
+| **`StackPromotionPass`** | Converts constant-offset `rsp`-relative (or custom VM stack pointer) accesses into `addrspace(0)` `alloca`s so `SROA` + `mem2reg` eliminate push/pop noise. |
+| **`VMContextPromotionPass`** | Promotes agent-declared VM context struct slots (virtual regs, VIP, VSP) into local SSA `alloca`s. |
+| **`PartialRegCleanupPass`** | Simplifies x86 bitmask/shift idioms from partial register writes. |
+| **`MBAAlgebraicPass`** | Fast algebraic/linear MBA simplification with optional Z3 verification gate. |
+| **`OpaquePredicatePass`** | Uses Z3 to fold provably constant `i1` branch conditions into unconditional jumps. |
+| **`CFFUnflattenPass`** | Specializes dispatcher blocks by constant state variable values and reconstructs direct CFG edges. |
+| **`IndirectBranchResolvePass`** | Combines `SCCP` + `OverlayMap` + Z3 to convert `indirectbr` into direct branches / `switch`. |
+| **`TraceDevirtHelper`** | Ingests a Unicorn trace + bytecode `OverlayMap` and pipelines context/stack promotion + overlay folding + `O3` to collapse VM overhead. |
+
+### 4.5 LLVM IR $\rightarrow$ Z3 Lifter & Verification Engine
+- **Translator:** Maps LLVM integer/vector values to `z3::expr` bitvectors and `addrspace(1)` memory to little-endian Z3 `Array(BV64, BV8)` seeded with `OverlayMap` constants.
+- **Primitives:** `check_opaque`, `solve`, `enumerate_targets`, and **`verify_equiv`** (fuzz-then-prove with concrete counterexamples).
+
+### 4.6 COFF Emission & PE Binary Patching
+- **COFF Codegen (`llvm::TargetMachine`):** Emits relocatable Windows COFF `.obj` files (`x86_64-pc-windows-msvc` / `i386-pc-windows-msvc`), naming host references as `__karyo_va_<hex>` and `__karyo_iat_<name>`.
+- **ABI Shim Generator:** Wraps non-standard ABI functions with thin prologue/epilogue adapters encoded via Zydis.
+- **PE Mini-Linker & Detour Patcher (LIEF):** Injects a `.karyo` executable section (or reuses original function space), resolves COFF relocations (`IMAGE_REL_AMD64_REL32`, `IMAGE_REL_AMD64_ADDR64`, `IMAGE_REL_I386_DIR32`, `IMAGE_REL_I386_REL32`), emits `.reloc` base relocation entries for ASLR safety, and patches a detour jump at the original function entry.
+
+---
+
+## 5. Experimental Session Model (Git-for-Deobfuscation)
+
+Workspaces live in `target.karyo/`:
+```text
+target.karyo/
+├── state.sqlite          # Image metadata, functions, CFGs, experiment DAG, metrics, audit log
+└── objects/              # Content-addressed zstd-compressed blobs (LLVM .bc, overlays, .obj)
+```
+- **Operations:** `checkpoint`, `experiment()` context manager, `commit`, `rollback`, `branch`, `checkout`, `diff`.
+- **Automatic Metrics:** Tracks `blocks`, `ir_insns`, `unresolved_indirect_jmps`, `mba_score`, `cyclomatic_complexity`, and `equiv_status` per commit.
+
+---
+
+## 6. Agent-First Interface (OOP Python API + CLI + `SKILL.md`)
+
+- **No MCP.** Agents write concise Python scripts against `karyo.open("target.karyo")` or run `karyo <cmd> --json`.
+- **`SKILL.md`** documents the OOP API, progressive-disclosure triage workflow, pass recipes, and Z3 equivalence verification patterns.
+
+---
+
+## 7. Phased Implementation Roadmap
+
+| Phase | Scope | Status |
+| :--- | :--- | :--- |
+| **Phase 1** | CMake C++20 scaffold, LIEF PE32/PE32+ loader, `VirtualMemory` + `OverlayMap`, Zydis disassembler/CFG/triage, SLEIGH P-Code $\rightarrow$ dead-flag elim $\rightarrow$ clean LLVM IR lifter, SQLite experiment DAG, Python OOP bindings + CLI + `SKILL.md`, full tests | **In Progress** |
+| **Phase 2** | LLVM deobfuscation pass helpers (`OverlayConstantFold`, `StackPromotion`, `PartialRegCleanup`, `MBAAlgebraic`, `CFFUnflatten`), COFF `.obj` emission, PE mini-linker & detour patcher, OLLVM end-to-end tests | Planned |
+| **Phase 3** | LLVM IR $\rightarrow$ Z3 lifter, `verify_equiv` (fuzz-then-prove), `OpaquePredicatePass`, `IndirectBranchResolvePass` | Planned |
+| **Phase 4** | Unicorn micro-emulation, trace-guided lifting, `VMContextPromotionPass`, `TraceDevirtHelper`, VM devirt test suite | Planned |
+| **Phase 5** | Optional `idalib` bridge addon, Linux ELF support | Planned |

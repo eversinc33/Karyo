@@ -1,0 +1,5 @@
+This directory contains a minimal subset of Ghidra's SLEIGH library (`libsla`)
+and compiled x86 / x86-64 processor specification files (`x86.sla`, `x86-64.sla`).
+
+Copyright: National Security Agency (NSA) / Ghidra Contributors
+License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
