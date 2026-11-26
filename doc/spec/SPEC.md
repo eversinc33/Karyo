@@ -151,6 +151,6 @@ target.karyo/
 | :--- | :--- | :--- |
 | **Phase 1** | CMake C++20 scaffold, LIEF PE32/PE32+ loader, `VirtualMemory` + `OverlayMap`, Zydis disassembler/CFG/triage, SLEIGH P-Code $\rightarrow$ dead-flag elim $\rightarrow$ clean LLVM IR lifter, `OverlayConstantFold` + `MBASimplify` pass helpers, COFF `.obj` emission, SQLite experiment DAG, Python OOP bindings + CLI + `SKILL.md`, full tests | **Complete** |
 | **Phase 2** | Additional LLVM deobfuscation pass helpers (`StackPromotion`, `PartialRegCleanup`, `CFFUnflatten`), ABI shim generator, PE mini-linker & ASLR-safe detour patcher (LIEF), Unicorn differential execution E2E tests | **Complete** |
-| **Phase 3** | LLVM IR $\rightarrow$ Z3 lifter, `verify_equiv` (fuzz-then-prove), `OpaquePredicatePass`, `IndirectBranchResolvePass` | **Next** |
-| **Phase 4** | Unicorn micro-emulation, trace-guided lifting, `VMContextPromotionPass`, `TraceDevirtHelper`, VM devirt test suite | Planned |
+| **Phase 3** | LLVM IR $\rightarrow$ Z3 lifter, `verify_equiv` (fuzz-then-prove + concrete counterexamples), `OpaquePredicatePass`, `IndirectBranchResolvePass`, interleaved CFG $\leftrightarrow$ LLVM $\leftrightarrow$ Z3 recovery loop | **Complete** |
+| **Phase 4** | Unicorn micro-emulation, trace-guided lifting, `VMContextPromotionPass`, `TraceDevirtHelper`, VM devirt test suite | **Next** |
 | **Phase 5** | Optional `idalib` bridge addon, Linux ELF support | Planned |
