@@ -73,6 +73,23 @@ struct FunctionInfo {
   std::string source;  // "entry", "export", "pdata", "call", "user"
 };
 
+struct InstructionInfo;
+
+struct OperandInfo {
+  std::string type;        // "reg", "mem", "imm", "ptr"
+  uint16_t size_bits = 0;  // operand bit width (e.g. 8, 16, 32, 64, 128)
+  std::string access;      // "read", "write", "readwrite", ""
+  std::string reg;         // lowercase register name when type == "reg"
+  std::string segment;     // lowercase segment name when type == "mem" (e.g. "gs", "fs", "ds", "ss")
+  std::string base_reg;    // lowercase base register when type == "mem" ("" if none)
+  std::string index_reg;   // lowercase index register when type == "mem" ("" if none)
+  uint8_t scale = 0;       // scale factor when type == "mem"
+  int64_t disp = 0;        // signed displacement when type == "mem"
+  uint64_t imm = 0;        // unsigned immediate value when type == "imm" (or resolved target)
+  int64_t signed_imm = 0;  // signed immediate value when type == "imm"
+  bool is_signed = false;
+};
+
 struct InstructionInfo {
   VA va = 0;
   uint8_t length = 0;
@@ -87,6 +104,13 @@ struct InstructionInfo {
   bool is_bitwise_or_arith = false;
   std::optional<VA> direct_target;
   std::optional<VA> mem_target;
+  std::vector<OperandInfo> operands;
+};
+
+struct PDataEntry {
+  VA start_va = 0;
+  VA end_va = 0;
+  VA unwind_va = 0;
 };
 
 struct BasicBlock {

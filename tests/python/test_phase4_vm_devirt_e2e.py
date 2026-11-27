@@ -518,3 +518,106 @@ def test_aurastealer_style_vm_auto_discovery_custom_key_and_vmexit_call(tmp_path
     ]
     eq = fn.verify_by_emulation(candidate=patched_exe, inputs=cases)
     assert eq.passed, eq.to_dict()
+
+
+def test_phase6_1_fast_watchpoints_wildcard_pattern_operands_and_batch_concolic(tmp_path: Path) -> None:
+    """Verifies the 4 high-leverage Phase 6.1 primitives:
+    1. `watch_pcs` / `break_on_pcs` / `capture_write_regs` fast-path emulation (`record_trace=False`).
+    2. `find_pattern` masked hex wildcard scanning (`??` and nibble `?` wildcards).
+    3. Structured Zydis `operands` in `proj.disasm(...)` and `proj.pdata_entries`.
+    4. Shared-cache `proj.explore_concolic_batch(...)` across multiple VM functions.
+    """
+    text, rdata = build_reg_table_vm_with_branch()
+    # Add a second VM function entry at 0x140001200 that swaps rcx/rdx (`xchg rcx, rdx; jmp 0x140001000`)
+    text_buf = bytearray(0x400)
+    text_buf[: len(text)] = text
+    stub2 = bytearray(b"\x48\x87\xCA")  # xchg rcx, rdx
+    stub2 += b"\xE9" + struct.pack("<i", 0x000 - (0x200 + len(stub2) + 5))
+    text_buf[0x200 : 0x200 + len(stub2)] = stub2
+    # Add a distinctive `lock cmpxchg [rbx + rbp*1 + 0x10], ecx` gadget at 0x140001240:
+    # F0 0F B1 4C 2B 10
+    text_buf[0x240 : 0x246] = b"\xF0\x0F\xB1\x4C\x2B\x10"
+
+    orig_exe = tmp_path / "p61_vm.exe"
+    ws_dir = tmp_path / "p61_vm.karyo"
+    orig_exe.write_bytes(build_pe64_three_sections(bytes(text_buf), rdata))
+
+    proj = karyo.create(orig_exe, ws_dir)
+
+    # 1. Test `find_pattern` with `??` byte wildcards and `4?` nibble wildcards!
+    hits_wc = proj.find_pattern("F0 0F B1 ?? 2B ??", section=".text")
+    assert 0x140001240 in hits_wc
+    hits_nib = proj.find_pattern("4? FF 24 C7", section=".text")
+    assert len(hits_nib) >= 1
+    disp_jmp_va = hits_nib[0]
+
+    # 2. Test structured Zydis `operands` on `lock cmpxchg [rbx+rbp*1+0x10], ecx` @ 0x140001240!
+    insns = proj.disasm(0x140001240, max_insns=1)
+    assert len(insns) == 1
+    ops = insns[0]["operands"]
+    assert len(ops) == 2
+    assert ops[0]["type"] == "mem"
+    assert ops[0]["base_reg"] == "rbx"
+    assert ops[0]["index_reg"] == "rbp"
+    assert ops[0]["scale"] == 1
+    assert ops[0]["disp"] == 0x10
+    assert ops[1]["type"] == "reg"
+    assert ops[1]["reg"] == "ecx"
+    assert isinstance(proj.pdata_entries, list)
+
+    # 3. Test fast-path `watch_pcs`, `capture_write_regs`, and `break_on_pcs` (`record_trace=False`)!
+    emu_wp = proj.emulate(
+        0x140001000,
+        regs={"rcx": 7, "rdx": 9},
+        record_trace=False,
+        watch_pcs=[disp_jmp_va],
+        watch_write_ranges=[(0x140003000, 64)],
+        capture_write_regs=True,
+    )
+    assert emu_wp.halted_cleanly
+    assert len(emu_wp.executed_pcs) == 0  # global trace hook skipped!
+    assert len(emu_wp.bp_hits) >= 4
+    assert emu_wp.bp_hits[0].pc == disp_jmp_va
+    assert emu_wp.bp_hits[0].regs["r15"] == 0x140002000  # handler table base in R15!
+    assert len(emu_wp.mem_writes) >= 2
+    assert emu_wp.mem_writes[0].pc != 0  # exact RIP read on write event even without UC_HOOK_CODE!
+    assert emu_wp.mem_writes[0].regs["r14"] == 0x140003000
+
+    emu_bp = proj.emulate(
+        0x140001000,
+        regs={"rcx": 42, "rdx": 99},
+        record_trace=False,
+        break_on_pcs=[disp_jmp_va],
+    )
+    assert emu_bp.halted_cleanly
+    assert len(emu_bp.bp_hits) == 1
+    assert emu_bp.bp_hits[0].pc == disp_jmp_va
+    assert emu_bp.bp_hits[0].regs["rsi"] >= 0x140002100
+
+    # 4. Test shared-cache `explore_concolic_batch` across both VM entry points!
+    with proj.experiment("batch_devirt") as exp:
+        cfgs = [
+            karyo.ConcolicConfig(
+                entry_va=0x140001000,
+                arenas=[karyo.MemoryArena("vmctx", 0x140003000, 64)],
+                node_key=karyo.NodeKeySpec(vpc_expr=karyo.StateExpr.reg("RSI")),
+            ),
+            karyo.ConcolicConfig(
+                entry_va=0x140001200,
+                arenas=[karyo.MemoryArena("vmctx", 0x140003000, 64)],
+                node_key=karyo.NodeKeySpec(vpc_expr=karyo.StateExpr.reg("RSI")),
+            ),
+        ]
+        batch_res = proj.explore_concolic_batch(cfgs)
+        assert len(batch_res) == 2
+        for r in batch_res:
+            ok, err = r.ir.verify()
+            assert ok, err
+            assert r.ir.metrics.load_count == 0
+            assert r.ir.metrics.store_count == 0
+            assert r.ir.metrics.indirect_br_count == 0
+        exp.commit("Batch devirtualized two VM functions with shared SLEIGH block cache")
+
+    eq1 = proj.func(0x140001000).verify_by_emulation(inputs=[karyo.InputCase(args=[5, 0]), karyo.InputCase(args=[5, 1])])
+    eq2 = proj.func(0x140001200).verify_by_emulation(inputs=[karyo.InputCase(args=[0, 5]), karyo.InputCase(args=[1, 5])])
+    assert eq1.passed and eq2.passed

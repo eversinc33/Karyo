@@ -58,6 +58,13 @@ class Project {
                              size_t max_hits = 4096,
                              const OverlayMap* overlay = nullptr) const;
 
+  /// Scans mapped memory for an IDA/YARA-style hex wildcard pattern (`"48 8B ?? ??"`).
+  std::vector<VA> find_pattern(const std::string& pattern,
+                               std::optional<VA> start_va = std::nullopt,
+                               std::optional<VA> end_va = std::nullopt,
+                               size_t max_hits = 4096,
+                               const OverlayMap* overlay = nullptr) const;
+
   CFG build_cfg(VA va, const OverlayMap* overlay = nullptr,
                 const std::unordered_map<VA, std::vector<VA>>& extra_edges = {},
                 size_t max_blocks = 4096) const;
@@ -83,6 +90,11 @@ class Project {
   ConcolicReport explore_concolic(const ConcolicOptions& opts,
                                   const OverlayMap* overlay = nullptr);
 
+  /// Explores a batch of functions sharing the decoded SLEIGH P-Code block cache across all items.
+  std::vector<ConcolicReport> explore_concolic_batch(
+      const std::vector<ConcolicOptions>& batch_opts,
+      const OverlayMap* overlay = nullptr);
+
   /// Runs concrete Unicorn differential testing comparing this project's `va` against a
   /// patched PE binary on disk across random and boundary input vectors.
   DifferentialTestResult differential_test_patched(VA va, const std::string& patched_pe_path,
@@ -105,7 +117,8 @@ class Project {
   PatchReport patch_binary(const std::string& output_pe_path,
                            const std::vector<VA>& function_vas,
                            bool use_raw_state_shim = false,
-                           const std::vector<std::pair<VA, size_t>>& wipe_ranges = {});
+                           const std::vector<std::pair<VA, size_t>>& wipe_ranges = {},
+                           const std::unordered_map<std::string, VA>& extra_symbols = {});
 
  private:
   Project() = default;
@@ -113,6 +126,7 @@ class Project {
   std::shared_ptr<PEImage> image_;
   std::unique_ptr<Disassembler> disasm_;
   std::unique_ptr<LLVMLifter> lifter_;
+  std::unique_ptr<ConcolicExplorer> concolic_explorer_;
   std::unique_ptr<Workspace> workspace_;
 };
 

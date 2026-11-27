@@ -542,7 +542,8 @@ struct SymVal {
 class ExplorerSession {
  public:
   ExplorerSession(const PEImage& image, Disassembler& disasm, SleighEngine& sleigh,
-                  const OverlayMap& overlay, const ConcolicOptions& opts)
+                  const OverlayMap& overlay, const ConcolicOptions& opts,
+                  std::unordered_map<VA, CachedBlock>& shared_block_cache)
       : image_(image),
         disasm_(disasm),
         sleigh_(sleigh),
@@ -550,7 +551,8 @@ class ExplorerSession {
         opts_(opts),
         arch_(image.arch()),
         ptr_bytes_(arch_ptr_size(image.arch())),
-        ptr_bits_(arch_ptr_size(image.arch()) * 8) {
+        ptr_bits_(arch_ptr_size(image.arch()) * 8),
+        block_cache_(shared_block_cache) {
     init_registers();
     init_iat_and_bounds();
   }
@@ -574,6 +576,8 @@ class ExplorerSession {
     llvm::FunctionType* fty = nullptr;
     if (arch_ == Arch::X86_64) {
       fty = llvm::FunctionType::get(iptr_ty, {iptr_ty, iptr_ty, iptr_ty, iptr_ty}, false);
+    } else if (opts_.num_args == 0 && opts_.symbolic_regs.empty()) {
+      fty = llvm::FunctionType::get(iptr_ty, {}, false);
     } else {
       fty = llvm::FunctionType::get(iptr_ty, {iptr_ty, iptr_ty}, false);
     }
@@ -584,7 +588,7 @@ class ExplorerSession {
       out_fn_->getArg(1)->setName("rdx");
       out_fn_->getArg(2)->setName("r8");
       out_fn_->getArg(3)->setName("r9");
-    } else {
+    } else if (out_fn_->arg_size() == 2) {
       out_fn_->getArg(0)->setName("ecx");
       out_fn_->getArg(1)->setName("edx");
     }
@@ -1327,6 +1331,7 @@ class ExplorerSession {
       if (auto custom = opts_.call_boundary.custom_call_fn(view, target)) {
         out_sym = custom->first;
         out_arity = custom->second;
+        if (arch_ == Arch::X86) out_stdcall_pop = win32_stdcall_pop_bytes(out_sym);
         return TargetKind::ExternalCall;
       }
     }
@@ -1335,6 +1340,7 @@ class ExplorerSession {
         cit != opts_.call_boundary.custom_symbols.end()) {
       out_sym = cit->second.first;
       out_arity = cit->second.second;
+      if (arch_ == Arch::X86) out_stdcall_pop = win32_stdcall_pop_bytes(out_sym);
       return TargetKind::ExternalCall;
     }
 
@@ -1977,8 +1983,25 @@ class ExplorerSession {
                 uint64_t sh = b.cval->getLimitedValue(bw);
                 llvm::APInt r = (sh >= bw) ? llvm::APInt(bw, 0) : a.cval->shl(static_cast<unsigned>(sh));
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else if (b.cval) {
+                uint64_t sh = b.cval->getLimitedValue(bw);
+                if (sh >= bw) {
+                  llvm::APInt z(bw, 0);
+                  write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
+                } else if (sh == 0) {
+                  write_vn(*op.output, a);
+                } else {
+                  write_vn(*op.output,
+                           SymVal{ir.CreateShl(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)),
+                                  std::nullopt});
+                }
               } else {
-                write_vn(*op.output, SymVal{ir.CreateShl(a.ir, b.ir), std::nullopt});
+                auto* bw_c = llvm::ConstantInt::get(a.ir->getType(), bw);
+                auto* z_c = llvm::ConstantInt::get(a.ir->getType(), 0);
+                auto* oob = ir.CreateICmpUGE(b.ir, bw_c);
+                auto* safe_sh = ir.CreateSelect(oob, z_c, b.ir);
+                auto* res = ir.CreateSelect(oob, z_c, ir.CreateShl(a.ir, safe_sh));
+                write_vn(*op.output, SymVal{res, std::nullopt});
               }
               break;
             }
@@ -1990,8 +2013,25 @@ class ExplorerSession {
                 uint64_t sh = b.cval->getLimitedValue(bw);
                 llvm::APInt r = (sh >= bw) ? llvm::APInt(bw, 0) : a.cval->lshr(static_cast<unsigned>(sh));
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else if (b.cval) {
+                uint64_t sh = b.cval->getLimitedValue(bw);
+                if (sh >= bw) {
+                  llvm::APInt z(bw, 0);
+                  write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
+                } else if (sh == 0) {
+                  write_vn(*op.output, a);
+                } else {
+                  write_vn(*op.output,
+                           SymVal{ir.CreateLShr(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)),
+                                  std::nullopt});
+                }
               } else {
-                write_vn(*op.output, SymVal{ir.CreateLShr(a.ir, b.ir), std::nullopt});
+                auto* bw_c = llvm::ConstantInt::get(a.ir->getType(), bw);
+                auto* z_c = llvm::ConstantInt::get(a.ir->getType(), 0);
+                auto* oob = ir.CreateICmpUGE(b.ir, bw_c);
+                auto* safe_sh = ir.CreateSelect(oob, z_c, b.ir);
+                auto* res = ir.CreateSelect(oob, z_c, ir.CreateLShr(a.ir, safe_sh));
+                write_vn(*op.output, SymVal{res, std::nullopt});
               }
               break;
             }
@@ -2005,8 +2045,21 @@ class ExplorerSession {
                                                                    : llvm::APInt(bw, 0))
                                            : a.cval->ashr(static_cast<unsigned>(sh));
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else if (b.cval) {
+                uint64_t sh = b.cval->getLimitedValue(bw);
+                unsigned clamped = (sh >= bw) ? (bw - 1) : static_cast<unsigned>(sh);
+                if (clamped == 0) {
+                  write_vn(*op.output, a);
+                } else {
+                  write_vn(*op.output,
+                           SymVal{ir.CreateAShr(a.ir, llvm::ConstantInt::get(a.ir->getType(), clamped)),
+                                  std::nullopt});
+                }
               } else {
-                write_vn(*op.output, SymVal{ir.CreateAShr(a.ir, b.ir), std::nullopt});
+                auto* max_c = llvm::ConstantInt::get(a.ir->getType(), bw - 1);
+                auto* oob = ir.CreateICmpUGE(b.ir, max_c);
+                auto* safe_sh = ir.CreateSelect(oob, max_c, b.ir);
+                write_vn(*op.output, SymVal{ir.CreateAShr(a.ir, safe_sh), std::nullopt});
               }
               break;
             }
@@ -2364,14 +2417,15 @@ class ExplorerSession {
 
             case ghidra::CPUI_RETURN: {
               // Note: SLEIGH's `RET` already popped `[RSP]` into `op.inputs[0]` (`RIP`/`EIP`) and
-              // incremented `RSP`!
+              // incremented `RSP` — so if `RET` transfers to an external API/helper (VMProtect 3.x
+              // `push ret_stub; push api_va; ret` VMEXIT), `[RSP]` now holds `ret_stub` and
+              // `[RSP+4]` holds `arg0`, matching `handle_control_transfer`!
               SymVal target = coerce_sv(read_vn(op.inputs[0]), ptr_bits_);
               if (!target.cval || target.cval->getZExtValue() == opts_.sentinel_va) {
                 ++rep_.vm_exits;
                 ir.CreateRet(load_reg_arg(s, ret_reg_name_.c_str(), ir));
               } else {
-                VA dst = target.cval->getZExtValue();
-                enqueue_target(nk, dst, s.st, ir);
+                handle_control_transfer(s, target, /*is_call=*/false, nk, ir);
               }
               forked_or_terminated = true;
               break;
@@ -2593,7 +2647,7 @@ class ExplorerSession {
     remap_ext_stack_helpers_and_frame(lm);
 
     // Round 3: Collapse split 32/64-bit PHIs + full LLVM O3 optimization
-    lm.run_passes("cleanup_split_phis,default<O3>,cleanup_split_phis,default<O3>", &overlay_);
+    lm.run_passes("cleanup_split_phis,default<O3>,cleanup_split_phis,default<O3>,mba_simplify,adce", &overlay_);
   }
 
   const PEImage& image_;
@@ -2631,7 +2685,7 @@ class ExplorerSession {
   int stack_alloca_idx_ = -1;
   VA stack_arena_end_ = 0;
 
-  std::unordered_map<VA, CachedBlock> block_cache_;
+  std::unordered_map<VA, CachedBlock>& block_cache_;
   std::map<NodeKey, llvm::BasicBlock*> node_bb_;
   std::map<NodeKey, ConcolicState> node_entry_state_;
   std::map<NodeKey, std::map<NodeKey, ConcolicState>> incoming_edges_;
@@ -2644,20 +2698,73 @@ class ExplorerSession {
   ConcolicReport rep_;
 };
 
+uint64_t compute_overlay_fingerprint(const OverlayMap& ov) {
+  uint64_t h = kFnv1aOffset;
+  h ^= ov.layer_count();
+  h *= kFnv1aPrime;
+  for (const auto& r : ov.regions()) {
+    h ^= r.va;
+    h *= kFnv1aPrime;
+    h ^= r.data.size();
+    h *= kFnv1aPrime;
+    h ^= static_cast<uint64_t>(r.mutability);
+    h *= kFnv1aPrime;
+  }
+  return h;
+}
+
 }  // namespace
+
+struct ConcolicExplorer::Impl {
+  std::unordered_map<VA, CachedBlock> block_cache;
+  uint64_t overlay_fp = 0;
+
+  void sync_overlay(const OverlayMap& ov) {
+    uint64_t fp = compute_overlay_fingerprint(ov);
+    if (fp != overlay_fp) {
+      block_cache.clear();
+      overlay_fp = fp;
+    }
+  }
+};
 
 ConcolicExplorer::ConcolicExplorer(const PEImage& image, Disassembler& disasm,
                                    SleighEngine& sleigh)
-    : image_(image), disasm_(disasm), sleigh_(sleigh) {}
+    : image_(image), disasm_(disasm), sleigh_(sleigh), impl_(std::make_unique<Impl>()) {}
 
 ConcolicExplorer::~ConcolicExplorer() = default;
+
+void ConcolicExplorer::clear_cache() {
+  impl_->block_cache.clear();
+  impl_->overlay_fp = 0;
+}
+
+size_t ConcolicExplorer::cached_block_count() const { return impl_->block_cache.size(); }
 
 ConcolicReport ConcolicExplorer::explore(const OverlayMap& overlay, const ConcolicOptions& opts) {
   if (opts.entry_va == 0) {
     throw std::invalid_argument("ConcolicExplorer::explore requires a non-zero entry_va");
   }
-  ExplorerSession session(image_, disasm_, sleigh_, overlay, opts);
+  impl_->sync_overlay(overlay);
+  ExplorerSession session(image_, disasm_, sleigh_, overlay, opts, impl_->block_cache);
   return session.run();
+}
+
+std::vector<ConcolicReport> ConcolicExplorer::explore_batch(
+    const OverlayMap& overlay, const std::vector<ConcolicOptions>& batch_opts) {
+  for (const auto& opts : batch_opts) {
+    if (opts.entry_va == 0) {
+      throw std::invalid_argument("ConcolicExplorer::explore_batch requires non-zero entry_va");
+    }
+  }
+  impl_->sync_overlay(overlay);
+  std::vector<ConcolicReport> out;
+  out.reserve(batch_opts.size());
+  for (const auto& opts : batch_opts) {
+    ExplorerSession session(image_, disasm_, sleigh_, overlay, opts, impl_->block_cache);
+    out.push_back(session.run());
+  }
+  return out;
 }
 
 }  // namespace karyo

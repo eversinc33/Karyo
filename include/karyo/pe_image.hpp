@@ -35,6 +35,7 @@ class PEImage {
   const std::vector<ImportInfo>& imports() const { return imports_; }
   const std::vector<ExportInfo>& exports() const { return exports_; }
   const std::vector<FunctionInfo>& pdata_functions() const { return pdata_functions_; }
+  const std::vector<PDataEntry>& pdata_entries() const { return pdata_entries_; }
 
   const OverlayMap& base_overlay() const { return base_overlay_; }
   OverlayMap clone_overlay() const { return base_overlay_.clone(); }
@@ -62,6 +63,7 @@ class PEImage {
   std::vector<ImportInfo> imports_;
   std::vector<ExportInfo> exports_;
   std::vector<FunctionInfo> pdata_functions_;
+  std::vector<PDataEntry> pdata_entries_;
   std::unordered_map<VA, size_t> iat_index_;
   std::unordered_map<VA, size_t> export_index_;
 

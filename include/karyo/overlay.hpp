@@ -56,6 +56,15 @@ class OverlayMap {
                             std::optional<VA> end_va = std::nullopt,
                             size_t max_hits = 4096) const;
 
+  /// Scans mapped memory (optionally restricted to `[start_va, end_va)`) for an IDA/YARA-style
+  /// hex byte pattern with `?` / `??` wildcards (e.g. `"48 8B C1 4C 8D 15 ?? ?? ?? ?? 49 83 F8 0F"`,
+  /// `"F0 0F B1"`, `"4? 89"`), returning up to `max_hits` matching VAs in ascending order.
+  /// Throws `std::invalid_argument` on invalid hex characters.
+  std::vector<VA> find_pattern(const std::string& pattern,
+                               std::optional<VA> start_va = std::nullopt,
+                               std::optional<VA> end_va = std::nullopt,
+                               size_t max_hits = 4096) const;
+
   OverlayMap clone() const;
   const std::vector<OverlayRegion>& regions() const { return regions_; }
   size_t layer_count() const { return regions_.size(); }

@@ -92,24 +92,29 @@ assert mba.simplified and mba.z3_proven  # -> "23696 * x"
 ### Micro-Emulation, Composable VM Analysis & Concolic Devirtualization
 
 ```python
-# 1. Inspect function prologues (`VMENTER`) & scan VM signatures
-print(proj.show_disassembly(0x140937BAA, max_insns=16, mode="linear"))
-cmpxchg_vas = proj.find_bytes(b"\xF0\x0F\xB1", section=".text")
+# 1. Inspect `.pdata` bounds, structured Zydis operands & wildcard byte signatures
+pdatas = proj.pdata_entries  # [PDataEntry(start_va, end_va, unwind_va), ...]
+print(proj.show_disassembly(0x140937BAA, max_insns=12, mode="linear"))
+cmpxchg_vas = proj.find_pattern("F0 0F B1", section=".text")
+memcpy_vas = proj.find_pattern("48 8B C1 4C 8D 15 ?? ?? ?? ?? 49 83 F8 0F", section=".text")
+op0 = proj.disasm(cmpxchg_vas[0], max_insns=1)[0]["operands"][0]  # {"type": "mem", "base_reg": "rbx", "index_reg": "rbp", ...}
 
-# 2. Auto-discover VM context & lazy handler tables via Unicorn watchpoints + TEB/PEB
+# 2. Single-pass <0.2s JIT Fast-Path auto-discovery via `watch_pcs` + `watch_write_ranges`
 emu = proj.emulate(
     0x140937BAA,
     regs={"rcx": proj.image_base},
+    record_trace=False,       # skips global UC_HOOK_CODE -> full Unicorn TCG JIT speed!
     map_teb_peb=True,
     stub_iat=True,
+    watch_pcs=cmpxchg_vas,    # captures full GPR snapshots (`emu.bp_hits`) at watched PCs without halting
     watch_write_ranges=[(data_va, data_size)],
     snapshot_ranges=[(data_va, data_size)],
     max_write_events=30000,
-    max_insns=45000,
+    max_insns=50000,
 )
-# Inspect emu.mem_writes (step, pc, addr, size, value) to identify ctx_va, vip_off, rkey_off, handler_table!
+# Read deobfuscated registers from `emu.bp_hits[0].regs` and `.data` writes from `emu.mem_writes`!
 
-# 3. VPC-Sensitive Concolic Devirtualization (`explore_concolic`)
+# 3. VPC-Sensitive Concolic Devirtualization (`explore_concolic` or shared-cache `explore_concolic_batch`)
 with proj.experiment("concolic_devirt") as exp:
     ov = proj.overlay
     ov.add_mutable(data_va, emu.snapshots[data_va], label="vm_boot_data")
@@ -124,8 +129,6 @@ with proj.experiment("concolic_devirt") as exp:
             key_exprs=[karyo.StateExpr.mem(ctx_va + rkey_off, 4)],
             dispatcher_ranges=[(a - 0x500, a + 0xC00) for a in cmpxchg_vas],
             dispatcher_stack_value_ranges=[(vm_lo, text_end), (0x80000, text_end - proj.image_base)],
-            # Optional Python hook for custom VMs:
-            # custom_key_fn=lambda state, next_va, default_ctx: ...
         ),
         call_boundary=karyo.CallBoundarySpec(
             entry_va=fn.va,
@@ -136,6 +139,8 @@ with proj.experiment("concolic_devirt") as exp:
         ),
     )
     dev = fn.explore_concolic(config=cfg, overlay=ov)
+    # Or across N functions sharing the decoded SLEIGH P-Code cache:
+    # batch_results = proj.explore_concolic_batch(configs_list, overlay=ov)
     ok, err = dev.ir.verify()
     assert ok, err
     dev.ir._sync_workspace()
@@ -173,7 +178,7 @@ PYTHONPATH=build/python:python python3 -m karyo init sample.exe sample.karyo
 PYTHONPATH=build/python:python python3 -m karyo triage sample.karyo --limit 10
 PYTHONPATH=build/python:python python3 -m karyo disasm sample.karyo 0x140001000 --count 32
 PYTHONPATH=build/python:python python3 -m karyo cfg sample.karyo 0x140001000
-PYTHONPATH=build/python:python python3 -m karyo lift sample.karyo 0x140001000 --passes mem2reg,stack_promote,sroa,cff_unflatten,mba_simplify,default\<O2\>
+PYTHONPATH=build/python:python python3 -m karyo lift sample.karyo 0x140001000 --passes mem2reg,stack_promote,sroa,path_specialize,mba_simplify,default\<O2\>
 PYTHONPATH=build/python:python python3 -m karyo compile sample.karyo 0x140001000 out.obj
 PYTHONPATH=build/python:python python3 -m karyo patch sample.karyo sample_clean.exe 0x140001000
 PYTHONPATH=build/python:python python3 -m karyo verify-equiv sample.karyo 0x140001000 HEAD~1 HEAD
@@ -190,10 +195,10 @@ PYTHONPATH=build/python:python python3 -m karyo diff-test sample.karyo 0x1400010
 - `ir.promote_memory_arena(base_va, size, name="karyo_arena", zero_init=False)`: Promotes arbitrary `[base_va, base_va + size)` memory arenas (`%vmctx`, `%karyo_cstack`) into `addrspace(0)` allocas so `SROA` scalarizes virtual registers and stack slots.
 - `passes.CleanupSplitPhis` (`"cleanup_split_phis"` / `ir.cleanup_split_phis()`): Collapses split 32/64-bit masked PHIs & Selects after `SROA`.
 - `passes.PartialRegCleanup` (`"partial_reg_cleanup"`): Simplifies redundant `AL`/`AX`/`EAX` partial-register bitmasks.
-- `passes.CFFUnflatten` (`"cff_unflatten"`): Unflattens OLLVM/Polaris-style control-flow-flattening dispatchers (both `switch` and cascading `icmp` chains, handling unconditional and `select`/`cmov` conditional state transitions) while preserving SSA dominance.
-- `passes.MBASimplify` (`"mba_simplify"`): Collapses linear Mixed Boolean-Arithmetic identities (e.g. `(x^y) + 2*(x&y) -> x+y`, `(x|y) - (x&y) -> x^y`) that stock LLVM `-O2` misses.
+- `ir.find_dispatchers()` & `passes.PathSpecialize` (`"path_specialize"` / `ir.specialize_paths(target_blocks=..., state_phis=..., max_iters=32)`): Composable CFF inspection & path-specialization primitives. `find_dispatchers()` returns `DispatcherInfo` hubs (`block_name`, `state_phi_name`, `num_predecessors`, `resolvable_predecessors`, `switch_cases`), and `specialize_paths()` evaluates bounded arithmetic/`select` trees and clones upstream merge blocks to wire predecessors directly to target blocks while preserving SSA dominance.
+- `passes.MBASimplify` (`"mba_simplify"`): Collapses linear, disjoint-OR/XOR, and two's-complement masked Mixed Boolean-Arithmetic identities (e.g. `(x^y) + 2*(x&y) -> x+y`, `(x|y) - (x&y) -> x^y`, `((c - y) & m) -> (((y + ~c) & m) ^ m)`) that stock LLVM `-O2`/`-O3` miss.
 - `passes.CoBRAMBA` (`"cobra_mba"`): Runs Trail of Bits' 36-pass **CoBRA** MBA engine across lifted LLVM IR (handling linear, semilinear/constant-masked, polynomial, mixed-product, and narrowed `trunc` MBAs) with per-expression Z3 `QF_BV` / exhaustive / full-width equivalence verification (included automatically in `DEOBF_Z3_PIPELINE`, or callable via `ir.cobra_simplify()`).
 - `passes.Z3OpaquePred` (`"z3_opaque_pred"`): Queries Z3 under exact path reachability constraints to fold provably constant (`AlwaysTrue` / `AlwaysFalse`) branches into unconditional jumps.
 - `passes.Z3IndirectBr` (`"z3_indirect_br"`): Enumerates feasible `@karyo.jump_indirect` targets via Z3 + `OverlayMap` and rewrites resolved jumps into LLVM `SwitchInst`s.
 - Standard LLVM 19 passes: `Mem2Reg`, `SROA`, `InstCombine`, `GVN`, `SCCP`, `SimplifyCFG`, `ADCE`, `DCE`, `O1`, `O2`, `O3`.
-- Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`, `passes.DEOBF_CFF_PIPELINE`, `passes.DEOBF_Z3_PIPELINE`, `passes.CONCOLIC_CLEANUP_PIPELINE`.
+- Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`, `passes.DEOBF_Z3_PIPELINE`, `passes.CONCOLIC_CLEANUP_PIPELINE`.

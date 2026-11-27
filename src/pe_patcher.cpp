@@ -409,6 +409,70 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
                       0xC3});                              // ret
   }
 
+  size_t memcpy_stub_off = 0;
+  size_t memset_stub_off = 0;
+  memcpy_stub_off = align_up(karyo_buf.size(), 8);
+  karyo_buf.resize(memcpy_stub_off, 0xCC);
+  if (arch == Arch::X86_64) {
+    karyo_buf.insert(karyo_buf.end(),
+                     {0x57, 0x56,                          // push rdi; push rsi
+                      0x48, 0x89, 0xC8,                    // mov rax, rcx
+                      0x48, 0x89, 0xCF,                    // mov rdi, rcx
+                      0x48, 0x89, 0xD6,                    // mov rsi, rdx
+                      0x4C, 0x89, 0xC1,                    // mov rcx, r8
+                      0x4D, 0x85, 0xC0,                    // test r8, r8
+                      0x74, 0x18,                          // jz +0x18 (done)
+                      0x48, 0x39, 0xF7,                    // cmp rdi, rsi
+                      0x77, 0x05,                          // ja +5 (backward)
+                      0xFC, 0xF3, 0xA4,                    // cld; rep movsb
+                      0xEB, 0x0E,                          // jmp +0x0e (done)
+                      0x48, 0x8D, 0x7C, 0x0F, 0xFF,        // lea rdi, [rdi+rcx-1]
+                      0x48, 0x8D, 0x74, 0x0E, 0xFF,        // lea rsi, [rsi+rcx-1]
+                      0xFD, 0xF3, 0xA4, 0xFC,              // std; rep movsb; cld
+                      0x5E, 0x5F, 0xC3});                  // pop rsi; pop rdi; ret
+  } else {
+    karyo_buf.insert(karyo_buf.end(),
+                     {0x57, 0x56,                          // push edi; push esi
+                      0x8B, 0x7C, 0x24, 0x0C,              // mov edi, [esp+12]
+                      0x8B, 0x74, 0x24, 0x10,              // mov esi, [esp+16]
+                      0x8B, 0x4C, 0x24, 0x14,              // mov ecx, [esp+20]
+                      0x89, 0xF8,                          // mov eax, edi
+                      0x85, 0xC9,                          // test ecx, ecx
+                      0x74, 0x15,                          // jz +0x15 (done)
+                      0x39, 0xF7,                          // cmp edi, esi
+                      0x77, 0x05,                          // ja +5 (backward)
+                      0xFC, 0xF3, 0xA4,                    // cld; rep movsb
+                      0xEB, 0x0C,                          // jmp +0x0c (done)
+                      0x8D, 0x7C, 0x0F, 0xFF,              // lea edi, [edi+ecx-1]
+                      0x8D, 0x74, 0x0E, 0xFF,              // lea esi, [esi+ecx-1]
+                      0xFD, 0xF3, 0xA4, 0xFC,              // std; rep movsb; cld
+                      0x5E, 0x5F, 0xC3});                  // pop esi; pop edi; ret
+  }
+
+  memset_stub_off = align_up(karyo_buf.size(), 8);
+  karyo_buf.resize(memset_stub_off, 0xCC);
+  if (arch == Arch::X86_64) {
+    karyo_buf.insert(karyo_buf.end(),
+                     {0x57,                                // push rdi
+                      0x49, 0x89, 0xC9,                    // mov r9, rcx
+                      0x48, 0x89, 0xCF,                    // mov rdi, rcx
+                      0x89, 0xD0,                          // mov eax, edx
+                      0x4C, 0x89, 0xC1,                    // mov rcx, r8
+                      0xFC, 0xF3, 0xAA,                    // cld; rep stosb
+                      0x4C, 0x89, 0xC8,                    // mov rax, r9
+                      0x5F, 0xC3});                        // pop rdi; ret
+  } else {
+    karyo_buf.insert(karyo_buf.end(),
+                     {0x57,                                // push edi
+                      0x8B, 0x7C, 0x24, 0x08,              // mov edi, [esp+8]
+                      0x0F, 0xB6, 0x44, 0x24, 0x0C,        // movzx eax, byte ptr [esp+12]
+                      0x8B, 0x4C, 0x24, 0x10,              // mov ecx, [esp+16]
+                      0x89, 0xFA,                          // mov edx, edi
+                      0xFC, 0xF3, 0xAA,                    // cld; rep stosb
+                      0x89, 0xD0,                          // mov eax, edx
+                      0x5F, 0xC3});                        // pop edi; ret
+  }
+
   // Pass 2: Inject `.karyo` section into LIEF PE binary to obtain its exact Virtual Address
   LIEF::PE::Section karyo_sec(".karyo");
   karyo_sec.content(karyo_buf);
@@ -447,6 +511,14 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
 
   // Global symbol map across all patched functions (so patched fn A can call patched fn B)
   std::unordered_map<std::string, VA> global_syms = extra_symbols;
+  for (const auto& [k, v] : extra_symbols) {
+    std::string un_k = k;
+    if (arch == Arch::X86 && !un_k.empty() && un_k[0] == '_') {
+      un_k = un_k.substr(1);
+    } else if (arch == Arch::X86 && !global_syms.contains("_" + k)) {
+      global_syms["_" + k] = v;
+    }
+  }
   for (size_t i = 0; i < specs.size(); ++i) {
     VA fn_va = karyo_va + layouts[i].entry_offset;
     if (!specs[i].symbol_name.empty()) {
@@ -516,6 +588,15 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     }
     if (auto it = iat_thunk_offsets.find(clean); it != iat_thunk_offsets.end()) {
       return karyo_va + it->second;
+    }
+    if (auto it = global_syms.find(clean); it != global_syms.end()) {
+      return it->second;
+    }
+    if (clean == "memcpy" || clean == "memmove") {
+      return karyo_va + memcpy_stub_off;
+    }
+    if (clean == "memset") {
+      return karyo_va + memset_stub_off;
     }
     throw std::runtime_error("PEPatcher: unresolved external symbol '" + sname + "'");
   };

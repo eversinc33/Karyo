@@ -20,7 +20,7 @@ class PassSpec:
 OverlayFold = PassSpec("overlay_fold")
 StackPromote = PassSpec("stack_promote")
 PartialRegCleanup = PassSpec("partial_reg_cleanup")
-CFFUnflatten = PassSpec("cff_unflatten")
+PathSpecialize = PassSpec("path_specialize")
 MBASimplify = PassSpec("mba_simplify")
 CoBRAMBA = PassSpec("cobra_mba")
 Z3OpaquePred = PassSpec("z3_opaque_pred")
@@ -79,7 +79,7 @@ DEOBF_CFF_PIPELINE = [
     InstCombine,
     OverlayFold,
     SimplifyCFG,
-    CFFUnflatten,
+    PathSpecialize,
     MBASimplify,
     O2,
 ]
@@ -97,7 +97,7 @@ DEOBF_Z3_PIPELINE = [
     InstCombine,
     Z3OpaquePred,
     SimplifyCFG,
-    CFFUnflatten,
+    PathSpecialize,
     MBASimplify,
     CoBRAMBA,
     O2,

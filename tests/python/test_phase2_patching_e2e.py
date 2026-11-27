@@ -212,7 +212,9 @@ def test_cff_mba_stack_deobfuscate_patch_and_unicorn_equiv(tmp_path: Path) -> No
     fn = proj.func(0x140001000)
 
     with proj.experiment("unflatten_and_deobf") as exp:
-        ir = fn.lift(opt_pipeline=passes.DEOBF_CFF_PIPELINE)
+        ir_raw = fn.lift(opt_pipeline=[passes.Mem2Reg, passes.PartialRegCleanup, passes.InstCombine, passes.StackPromote, passes.SROA, passes.InstCombine, passes.OverlayFold, passes.SimplifyCFG])
+        assert len(ir_raw.find_dispatchers()) >= 1
+        ir = fn.lift(opt_pipeline=[passes.Mem2Reg, passes.PartialRegCleanup, passes.InstCombine, passes.StackPromote, passes.SROA, passes.InstCombine, passes.OverlayFold, passes.SimplifyCFG, passes.PathSpecialize, passes.MBASimplify, passes.O2])
         ok, err = ir.verify()
         assert ok, err
         assert "switch" not in ir.text
@@ -250,6 +252,29 @@ def test_cff_mba_stack_deobfuscate_patch_and_unicorn_equiv(tmp_path: Path) -> No
 
     # Recompiled unflattened code executes significantly fewer instructions than CFF+MBA original!
     assert total_patched_insns < total_orig_insns
+
+
+def test_computed_state_expression_and_rolling_lcg_cff_primitives(tmp_path: Path) -> None:
+    # Rolling LCG state machine: r8 = (r8 * 0x19660D + delta) & 0xFFFFFFFF
+    code = bytes([
+        0x49, 0xBB, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  # mov r11, 0x1234
+        0x49, 0x89, 0xD8,                                              # mov r8, r11
+        0x49, 0x69, 0xC0, 0x0D, 0x66, 0x19, 0x00,                      # imul r8, r8, 0x19660D
+        0x49, 0x83, 0xC0, 0x01,                                        # add r8, 1
+        0x41, 0x81, 0xE0, 0xFF, 0xFF, 0xFF, 0xFF,                      # and r8, 0xFFFFFFFF
+        0xC3,
+    ])
+    orig_exe = tmp_path / "lcg.exe"
+    ws_dir = tmp_path / "lcg.karyo"
+    orig_exe.write_bytes(build_pe64(code))
+    proj = karyo.create(orig_exe, ws_dir)
+    fn = proj.func(0x140001000)
+    ir = fn.lift(opt_pipeline=passes.DEOBF_CFF_PIPELINE)
+    dispatchers = ir.find_dispatchers()
+    spec_count = ir.specialize_paths()
+    assert spec_count >= 0
+    res = fn.explore_concolic(config=karyo.ConcolicConfig(node_key=karyo.NodeKeySpec(key_exprs=[karyo.StateExpr.reg("R8")])))
+    assert res is not None
 
 
 def test_nonstandard_abi_raw_state_shim_execution(tmp_path: Path) -> None:

@@ -15,6 +15,22 @@ class Module;
 
 namespace karyo {
 
+struct DispatcherInfo {
+  std::string block_name;
+  uint32_t pred_count = 0;
+  uint32_t succ_count = 0;
+  uint32_t resolvable_preds = 0;
+  bool has_switch = false;
+  std::vector<std::string> state_phis;
+};
+
+struct PathSpecializeOptions {
+  std::vector<std::string> target_blocks;
+  std::vector<std::string> state_phis;
+  uint32_t max_hops = 24;
+  uint32_t max_iters = 64;
+};
+
 /// Owns a lifted LLVM Module and its LLVMContext.
 class LiftedModule {
  public:
@@ -60,7 +76,9 @@ class LiftedModule {
   /// and conditional (`select`) state transitions directly to target case blocks,
   /// and restores valid SSA dominance.
   /// Returns the number of flattened dispatcher edges bypassed.
-  uint32_t unflatten_cff();
+  std::vector<DispatcherInfo> find_dispatchers() const;
+   uint32_t specialize_paths(const PathSpecializeOptions& opts = {},
+                             const OverlayMap* overlay = nullptr);
 
   /// Runs Karyo's algebraic MBA simplification pass (collapses linear MBA identities
   /// that stock LLVM InstCombine/-O2 misses, e.g. `(x^y) + 2*(x&y) -> x+y`).

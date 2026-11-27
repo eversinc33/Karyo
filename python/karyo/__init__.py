@@ -2,6 +2,7 @@
 
 from .project import (
     BasicBlock,
+    BreakpointHit,
     CallBoundarySpec,
     CFG,
     CoBRAResult,
@@ -9,6 +10,7 @@ from .project import (
     ConcolicResult,
     ConcolicStateProxy,
     DifferentialTestResult,
+    DispatcherInfo,
     EmulationResult,
     Experiment,
     ExperimentDiff,
@@ -23,6 +25,7 @@ from .project import (
     OverlayMap,
     PatchedFunctionRecord,
     PatchReport,
+    PDataEntry,
     Project,
     StateExpr,
     TriageEntry,
@@ -36,6 +39,7 @@ from .z3 import EquivProof
 
 __all__ = [
     "BasicBlock",
+    "BreakpointHit",
     "CallBoundarySpec",
     "CFG",
     "CoBRAResult",
@@ -43,6 +47,7 @@ __all__ = [
     "ConcolicResult",
     "ConcolicStateProxy",
     "DifferentialTestResult",
+    "DispatcherInfo",
     "EmulationResult",
     "EquivProof",
     "Experiment",
@@ -58,6 +63,7 @@ __all__ = [
     "OverlayMap",
     "PatchedFunctionRecord",
     "PatchReport",
+    "PDataEntry",
     "Project",
     "StateExpr",
     "TriageEntry",

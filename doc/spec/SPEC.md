@@ -81,9 +81,9 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
   - **Agent-Defined Overlays:** Explicit memory assumptions (`overlay.set_const(va, bytes)` / `overlay.mark_const(va, size)`).
 
 ### 4.2 Disassembly, Function Identification, Pattern Scanning & Interleaved CFG Recovery
-- **Fast Pass (Zydis):** Linear/recursive sweep seeded from PE entry point, exports, `.pdata` exception directory (near-exact on Win64), and direct call targets.
+- **Fast Pass (Zydis):** Linear/recursive sweep seeded from PE entry point, exports, `.pdata` exception directory (`PEImage::pdata_entries()` exposing `(start_va, end_va, unwind_va)`), and direct call targets; `Disassembler::decode_one` populates structured Zydis `OperandInfo` (`reg`, `mem` with `segment`/`base_reg`/`index_reg`/`scale`/`disp`, and `imm`).
 - **Disassembly Formatting:** `Disassembler::format_disassembly` and `format_cfg_disassembly` (`show_disassembly`) for inspecting function prologues, `VMENTER` thunks, dispatchers, and VM handlers.
-- **Pattern Scanning:** `OverlayMap::find_bytes` for locating VM signatures, dispatch tables, and constant byte sequences across PE sections.
+- **Exact & Masked Wildcard Pattern Scanning:** `OverlayMap::find_bytes` and `OverlayMap::find_pattern` (supporting IDA/YARA-style `?` / `??` byte and nibble wildcards via layered `memcpy` + anchor scan) for locating VM signatures, CRT helpers (`memcpy`, `memset`, `__chkstk`), and dispatch tables across PE sections.
 - **Function Identification & Obfuscation Triage:** Computes per-function obfuscation metrics (cyclomatic complexity, indirect-jump count, basic block size variance, dispatcher-loop score, instruction/bitwise-op density) for token-efficient agent triage.
 - **Interleaved CFG Expansion:** Unresolved indirect branches (`jmp reg`, `jmp [mem]`, `call reg`) are explicitly recorded as `IncompleteEdge` nodes and iteratively resolved via LLVM constant folding, Z3 target enumeration, or Unicorn concrete traces.
 
@@ -114,13 +114,13 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
 | **`MBAAlgebraicPass`** | Fast algebraic/linear MBA simplification (`mba_simplify`). |
 | **`CoBRAMBAPass`** | Vendored **Trail of Bits CoBRA** 36-pass MBA solver (`cobra_mba`) handling linear, semilinear/constant-masked, polynomial, mixed-product, and C-integer-promoted narrowed (`trunc`) MBAs, gated by Z3 `QF_BV` / exhaustive / full-width equivalence verification. |
 | **`OpaquePredicatePass`** | Uses Z3 to fold provably constant `i1` branch conditions into unconditional jumps. |
-| **`CFFUnflattenPass`** | Specializes dispatcher blocks by constant state variable values and reconstructs direct CFG edges. |
+| **`PathSpecializePass`** | (`find_dispatchers` + `specialize_paths` / `path_specialize`) Inspects high-fan-in state-PHI hubs and specializes incoming arithmetic/select trees + pure merge blocks into direct CFG branches. |
 | **`IndirectBranchResolvePass`** | Combines `SCCP` + `OverlayMap` + Z3 to convert `indirectbr` into direct branches / `switch`. |
 | **`PEPatcher` `wipe_ranges`** | Wipes dead-VM code and original dispatcher bodies during final PE patching. |
 
 ### 4.4b Composable VM Analysis & Concolic Devirtualization Primitives
-- **`ConcolicExplorer` (`explore_concolic`):** SLEIGH P-Code on-demand block lifter + CoW 256-byte page `SymMemOverlay` + declarative `StateExpr` & hybrid C++/Python `NodeKey` (`(addr, VPC, RSP, call_ctx)` with rolling-key & bounded dispatcher stack hashing) + sound abstract state join (`TOP` widening on loops) + programmable `CallBoundarySpec` (VMEXIT external calls, re-entry stub continuation, stack out-parameter flush/reload, `gs:`/`fs:` TEB/PEB lowering, and `cpuid`/`rdtsc` inline-asm lowering).
-- **Instrumented `MicroEmulator` Watchpoints:** `watch_write_ranges`, `stop_after_indirect_jumps`, and `map_teb_peb` for dynamic VM layout auto-discovery.
+- **`ConcolicExplorer` (`explore_concolic` & `explore_concolic_batch`):** SLEIGH P-Code on-demand block lifter with shared `CachedBlock` caching across batch runs + CoW 256-byte page `SymMemOverlay` + declarative `StateExpr` & hybrid C++/Python `NodeKey` (`(addr, VPC, RSP, call_ctx)` with rolling-key & bounded dispatcher stack hashing) + sound abstract state join (`TOP` widening on loops) + programmable `CallBoundarySpec` (VMEXIT external calls, re-entry stub continuation, stack out-parameter flush/reload, `gs:`/`fs:` TEB/PEB lowering, and `cpuid`/`rdtsc` inline-asm lowering).
+- **JIT Fast-Path `MicroEmulator` Breakpoints & Watchpoints:** Coalesced interval memory mapping, ranged `[pc, pc]` execution breakpoints (`break_on_pcs`) and non-stopping PC watchpoints (`watch_pcs`) with full GPR snapshots (`BreakpointHit`), ranged `watch_write_ranges` (`capture_write_regs`), `stop_after_indirect_jumps`, and `map_teb_peb` for `<0.2s` dynamic VM layout auto-discovery when `record_trace=False`.
 
 ### 4.5 LLVM IR $\rightarrow$ Z3 Lifter & Verification Engine
 - **Translator:** Maps LLVM integer/vector values to `z3::expr` bitvectors and `addrspace(1)` memory to little-endian Z3 `Array(BV64, BV8)` seeded with `OverlayMap` constants.
@@ -129,7 +129,7 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
 
 ### 4.6 COFF Emission & PE Binary Patching
 - **COFF Codegen (`llvm::TargetMachine`):** Emits relocatable Windows COFF `.obj` files (`x86_64-pc-windows-msvc` / `i386-pc-windows-msvc`) with `"no-stack-arg-probe"`, naming host references as `__karyo_va_<hex>` and `__karyo_iat_<name>`.
-- **ABI Shim Generator & Built-In Runtime Stubs:** Wraps non-standard ABI functions with thin prologue/epilogue adapters encoded via Zydis, and synthesizes `.karyo` stubs for `__chkstk`, `karyo.call_indirect`, and `karyo.intrinsic.*`.
+- **ABI Shim Generator & Built-In Runtime Stubs:** Wraps non-standard ABI functions with thin prologue/epilogue adapters encoded via Zydis, and synthesizes `.karyo` stubs for `__chkstk`, `memcpy`, `memmove`, `memset`, `karyo.call_indirect`, and `karyo.intrinsic.*`.
 - **PE Mini-Linker & Detour Patcher (LIEF):** Injects a `.karyo` executable section (on disk via `patch_pe_file` or zero-disk-IO in-memory via `patch_pe_to_memory`), resolves COFF relocations (`IMAGE_REL_AMD64_REL32`, `IMAGE_REL_AMD64_ADDR64`, `IMAGE_REL_I386_DIR32`, `IMAGE_REL_I386_REL32`), emits `.reloc` base relocation entries for ASLR safety, and patches a detour jump at the original function entry.
 
 ---
@@ -165,4 +165,5 @@ target.karyo/
 | **Phase 4.5** | Real-world malware hardening (Lumma Stealer, ANELLDR, Remus Stealer): sound Cone-of-Influence `Z3OpaquePred`, optimization-block & signed-tree `CFFUnflatten`, `SelectInst`/post-loop `.data` indirect jump recovery, Win32 `__stdcall` + synthetic IAT binding, caller stack args + `XMM0..15`, relocated-PE `verify_by_emulation` (`InputCase` API + `verify-emu` CLI), `pyproject.toml` | **Complete** |
 | **Phase 5** | Vendored **Trail of Bits `CoBRA`** 36-pass MBA engine (`third_party/cobra`), narrowed `trunc` + loop-PHI LLVM IR detector, multi-tier Z3 `QF_BV` + exhaustive + full-width verification gate, `passes.CoBRAMBA` / `ir.cobra_simplify()` / `karyo.cobra_simplify()`, CLI `cobra-simplify` & `karyo-cli cobra-expr` | **Complete** |
 | **Phase 6** | Replaced rigid black-box `devirtualize_vm` with composable VM analysis & VPC-sensitive concolic devirtualization primitives (`show_disassembly`, `find_bytes`, Unicorn TEB/PEB & write watchpoints, `StateExpr`, hybrid `NodeKey` + Python hooks, `ConcolicExplorer`, `promote_memory_arena`, `cleanup_split_phis`, `gs:`/`fs:` + `cpuid`/`rdtsc` COFF lowering, `wipe_ranges`), validated on synthetic direct-threaded rolling-key VMs and live AuraStealer `1.8.0 (x64-vm)`. | **Complete** |
+| **Phase 6.1** | Fast-path Unicorn `break_on_pcs`/`watch_pcs` & GPR snapshots (`1,187x` bootstrap speedup), masked `find_pattern`, structured Zydis `OperandInfo` & `.pdata` entries, shared-cache `explore_concolic_batch`, generalized CFF `find_dispatchers`/`specialize_paths` (`PathSpecialize`), `PEPatcher` `memcpy`/`memmove`/`memset` stubs, P-Code oversized shift semantics & NOR/NAND mask normalization, end-to-end AuraStealer full-binary devirt (`117` fns) & VMProtect `3.0.9` (`x86`) devirt. | **Complete** |
 | **Future (Deferred)** | Optional `idalib` bridge addon, Linux ELF support | **Deferred** |

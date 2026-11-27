@@ -30,6 +30,8 @@ std::unique_ptr<Project> Project::create(const std::string& binary_path,
   proj->image_ = PEImage::load_file(binary_path);
   proj->disasm_ = std::make_unique<Disassembler>(proj->image_->arch());
   proj->lifter_ = std::make_unique<LLVMLifter>(proj->image_->arch());
+  proj->concolic_explorer_ = std::make_unique<ConcolicExplorer>(
+      *proj->image_, *proj->disasm_, proj->lifter_->sleigh());
   proj->workspace_ = Workspace::create(workspace_dir, binary_path, proj->image_->arch(),
                                        proj->image_->image_base(), proj->image_->entry_point(),
                                        proj->image_->sha256());
@@ -48,6 +50,8 @@ std::unique_ptr<Project> Project::open(const std::string& workspace_dir) {
   proj->image_ = PEImage::load_file(bin_path);
   proj->disasm_ = std::make_unique<Disassembler>(proj->image_->arch());
   proj->lifter_ = std::make_unique<LLVMLifter>(proj->image_->arch());
+  proj->concolic_explorer_ = std::make_unique<ConcolicExplorer>(
+      *proj->image_, *proj->disasm_, proj->lifter_->sleigh());
   return proj;
 }
 
@@ -58,6 +62,8 @@ std::unique_ptr<Project> Project::from_raw_code(Arch arch, VA image_base, VA cod
   proj->image_ = PEImage::from_raw_code(arch, image_base, code_va, code, "<raw>");
   proj->disasm_ = std::make_unique<Disassembler>(arch);
   proj->lifter_ = std::make_unique<LLVMLifter>(arch);
+  proj->concolic_explorer_ = std::make_unique<ConcolicExplorer>(
+      *proj->image_, *proj->disasm_, proj->lifter_->sleigh());
   proj->workspace_ = Workspace::create(workspace_dir, "<raw>", arch, image_base, code_va,
                                        proj->image_->sha256());
 
@@ -92,6 +98,15 @@ std::vector<VA> Project::find_bytes(const std::vector<uint8_t>& pattern,
                                     const OverlayMap* overlay) const {
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
   return mem.find_bytes(pattern, start_va, end_va, max_hits);
+}
+
+std::vector<VA> Project::find_pattern(const std::string& pattern,
+                                      std::optional<VA> start_va,
+                                      std::optional<VA> end_va,
+                                      size_t max_hits,
+                                      const OverlayMap* overlay) const {
+  const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
+  return mem.find_pattern(pattern, start_va, end_va, max_hits);
 }
 
 std::vector<TriageMetrics> Project::triage(size_t limit) const {
@@ -221,7 +236,7 @@ EmulationResult Project::emulate_function(VA va, const OverlayMap* overlay,
 }
 
 ConcolicReport Project::explore_concolic(const ConcolicOptions& opts,
-                                       const OverlayMap* overlay) {
+                                         const OverlayMap* overlay) {
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
   ConcolicOptions full_opts = opts;
   if (full_opts.func_name.empty()) {
@@ -234,8 +249,7 @@ ConcolicReport Project::explore_concolic(const ConcolicOptions& opts,
     }
   }
 
-  ConcolicExplorer explorer(*image_, *disasm_, lifter_->sleigh());
-  auto rep = explorer.explore(mem, full_opts);
+  auto rep = concolic_explorer_->explore(mem, full_opts);
   if (rep.module && full_opts.entry_va != 0) {
     workspace_->save_function_ir(full_opts.entry_va, rep.module->to_bitcode(), rep.module->metrics());
     if (overlay != nullptr) {
@@ -243,6 +257,35 @@ ConcolicReport Project::explore_concolic(const ConcolicOptions& opts,
     }
   }
   return rep;
+}
+
+std::vector<ConcolicReport> Project::explore_concolic_batch(
+    const std::vector<ConcolicOptions>& batch_opts, const OverlayMap* overlay) {
+  const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
+  std::vector<ConcolicOptions> full_batch = batch_opts;
+  for (auto& fo : full_batch) {
+    if (fo.func_name.empty()) {
+      if (auto fi = workspace_->get_function(fo.entry_va)) {
+        fo.func_name = fi->name;
+      } else {
+        std::ostringstream oss;
+        oss << "sub_" << std::hex << fo.entry_va;
+        fo.func_name = oss.str();
+      }
+    }
+  }
+
+  auto reps = concolic_explorer_->explore_batch(mem, full_batch);
+  for (size_t i = 0; i < reps.size(); ++i) {
+    if (reps[i].module && full_batch[i].entry_va != 0) {
+      workspace_->save_function_ir(full_batch[i].entry_va, reps[i].module->to_bitcode(),
+                                   reps[i].module->metrics());
+      if (overlay != nullptr) {
+        workspace_->save_function_overlay(full_batch[i].entry_va, *overlay);
+      }
+    }
+  }
+  return reps;
 }
 
 DifferentialTestResult Project::differential_test_patched(VA va,
@@ -297,7 +340,8 @@ DifferentialTestResult Project::verify_by_emulation(
 PatchReport Project::patch_binary(const std::string& output_pe_path,
                                   const std::vector<VA>& function_vas,
                                   bool use_raw_state_shim,
-                                  const std::vector<std::pair<VA, size_t>>& wipe_ranges) {
+                                  const std::vector<std::pair<VA, size_t>>& wipe_ranges,
+                                  const std::unordered_map<std::string, VA>& extra_symbols) {
   if (image_->path() == "<raw>" || image_->path() == "<memory>") {
     throw std::runtime_error("Project::patch_binary requires a file-backed PE binary");
   }
@@ -323,7 +367,7 @@ PatchReport Project::patch_binary(const std::string& output_pe_path,
     specs.push_back(std::move(ps));
   }
 
-  return PEPatcher::patch_pe_file(image_->path(), specs, output_pe_path, {}, wipe_ranges);
+  return PEPatcher::patch_pe_file(image_->path(), specs, output_pe_path, extra_symbols, wipe_ranges);
 }
 
 }  // namespace karyo

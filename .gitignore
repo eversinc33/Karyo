@@ -11,3 +11,11 @@ __pycache__/
 compile_commands.json
 .vscode/
 .idea/
+.tmp/
+*.exe
+*.i64
+*.id0
+*.id1
+*.id2
+*.nam
+*.til

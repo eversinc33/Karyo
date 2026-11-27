@@ -21,6 +21,13 @@ struct MemWriteEvent {
   VA addr = 0;
   uint32_t size = 0;
   uint64_t value = 0;
+  std::map<std::string, uint64_t> regs;
+};
+
+struct BreakpointHit {
+  uint64_t step = 0;
+  VA pc = 0;
+  std::map<std::string, uint64_t> regs;
 };
 
 struct EmulationOptions {
@@ -31,6 +38,7 @@ struct EmulationOptions {
   std::optional<VA> stop_va;
   size_t max_insns = 100000;
   bool record_trace = true;
+  bool count_insns = false;
   /// When true, maps deterministic `xor eax, eax; ret [N]` stubs at synthetic IAT addresses.
   bool stub_iat = false;
   /// Optional `[va, size]` ranges to snapshot at the end of emulation.
@@ -40,6 +48,13 @@ struct EmulationOptions {
   std::vector<std::pair<VA, size_t>> watch_write_ranges;
   size_t max_write_events = 4096;
   uint32_t stop_after_indirect_jumps = 0;
+  /// Execution breakpoints: stops emulation cleanly upon reaching any PC in `break_on_pcs` and records a `BreakpointHit` with full GPR snapshot.
+  std::vector<VA> break_on_pcs;
+  /// Non-stopping execution watchpoints: records a `BreakpointHit` (with full GPR snapshot) up to `max_bp_hits` times whenever execution reaches any PC in `watch_pcs`, without halting.
+  std::vector<VA> watch_pcs;
+  size_t max_bp_hits = 256;
+  /// When true, each `MemWriteEvent` also captures all GPRs + eflags at the moment of the write.
+  bool capture_write_regs = false;
 };
 
 struct EmulationArg {
@@ -82,6 +97,7 @@ struct EmulationResult {
   /// Captured post-execution memory slices keyed by start VA.
   std::map<VA, std::vector<uint8_t>> snapshots;
   std::vector<MemWriteEvent> mem_writes;
+  std::vector<BreakpointHit> bp_hits;
   std::string error;
 
   /// Layers all captured `snapshots` onto `ov` (defaulting to `Constant` for VM bytecode folding).

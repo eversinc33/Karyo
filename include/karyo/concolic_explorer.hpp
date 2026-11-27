@@ -221,10 +221,20 @@ class ConcolicExplorer {
 
   ConcolicReport explore(const OverlayMap& overlay, const ConcolicOptions& opts);
 
+  /// Explores a batch of functions sharing the decoded SLEIGH P-Code block cache across all runs
+  /// so VM dispatchers and handlers are decoded/normalized at most once.
+  std::vector<ConcolicReport> explore_batch(const OverlayMap& overlay,
+                                            const std::vector<ConcolicOptions>& batch_opts);
+
+  void clear_cache();
+  size_t cached_block_count() const;
+
  private:
   const PEImage& image_;
   Disassembler& disasm_;
   SleighEngine& sleigh_;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace karyo

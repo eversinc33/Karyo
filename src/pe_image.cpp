@@ -115,7 +115,7 @@ std::shared_ptr<PEImage> PEImage::load_file(const std::string& path) {
 
 std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes,
                                              const std::string& name) {
-  LIEF::PE::ParserConfig cfg = LIEF::PE::ParserConfig::all();
+  LIEF::PE::ParserConfig cfg = LIEF::PE::ParserConfig::default_conf();
   std::unique_ptr<LIEF::PE::Binary> pe = LIEF::PE::Parser::parse(bytes, cfg);
   if (!pe) {
     throw std::runtime_error("LIEF failed to parse Windows PE binary: " + name);
@@ -216,20 +216,57 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes,
     }
   }
 
-  // 4. Win64 .pdata RuntimeFunctionX64 exception entries
-  if (pe->has_exceptions()) {
-    for (const auto& exc : pe->exceptions()) {
-      if (const auto* rf = dynamic_cast<const LIEF::PE::RuntimeFunctionX64*>(&exc)) {
-        if (rf->rva_start() == 0 || rf->size() == 0) continue;
+  // 4. Win64 .pdata IMAGE_RUNTIME_FUNCTION_ENTRY table (12-byte <beg, end, unwind> records,
+  // zero-terminated per Windows RtlLookupFunctionEntry semantics)
+  if (arch == Arch::X86_64) {
+    VA pdata_va = 0;
+    size_t pdata_sz = 0;
+    for (const auto& s : img->sections_) {
+      if (s.name.rfind(".pdata", 0) == 0) {
+        pdata_va = s.va;
+        pdata_sz = static_cast<size_t>(std::max<uint64_t>(s.virtual_size, s.raw_size));
+        break;
+      }
+    }
+    if (pdata_va == 0) {
+      if (const auto* dd = pe->data_directory(LIEF::PE::DataDirectory::TYPES::EXCEPTION_TABLE);
+          dd && dd->RVA() != 0 && dd->size() >= 12) {
+        pdata_va = img->image_base_ + dd->RVA();
+        pdata_sz = dd->size();
+      }
+    }
+
+    if (pdata_va != 0 && pdata_sz >= 12) {
+      std::vector<uint8_t> pd_buf(pdata_sz, 0);
+      size_t valid_len = 0;
+      for (size_t i = 0; i < pdata_sz; ++i) {
+        auto b = img->base_overlay_.read_byte(pdata_va + i);
+        if (!b) break;
+        pd_buf[valid_len++] = *b;
+      }
+      for (size_t off = 0; off + 12 <= valid_len; off += 12) {
+        uint32_t beg = 0, end = 0, unw = 0;
+        std::memcpy(&beg, pd_buf.data() + off, 4);
+        std::memcpy(&end, pd_buf.data() + off + 4, 4);
+        std::memcpy(&unw, pd_buf.data() + off + 8, 4);
+        if (beg == 0 && end == 0) break;
+        if (beg == 0 || end <= beg) continue;
+        VA start_va = img->image_base_ + beg;
+        VA end_va = img->image_base_ + end;
+        VA unwind_va = img->image_base_ + unw;
+        if (!img->is_executable(start_va) || !img->is_executable(end_va - 1)) continue;
+        img->pdata_entries_.push_back(PDataEntry{start_va, end_va, unwind_va});
         FunctionInfo fi;
-        fi.va = img->image_base_ + rf->rva_start();
-        fi.size_hint = rf->size();
+        fi.va = start_va;
+        fi.size_hint = end_va - start_va;
         std::ostringstream oss;
         oss << "sub_" << std::hex << fi.va;
         fi.name = oss.str();
         fi.source = "pdata";
         img->pdata_functions_.push_back(std::move(fi));
       }
+      std::sort(img->pdata_entries_.begin(), img->pdata_entries_.end(),
+                [](const auto& a, const auto& b) { return a.start_va < b.start_va; });
     }
   }
 

@@ -234,7 +234,7 @@ TEST(Phase2PassesTest, CFFUnflattenCollapsesOLLVMStyleStateMachine) {
   EXPECT_NE(before->to_ir_string().find("switch"), std::string::npos) << before->to_ir_string();
 
   karyo::LiftOptions opts_after;
-  opts_after.opt_pipeline = "simplifycfg,cff_unflatten,default<O2>";
+  opts_after.opt_pipeline = "simplifycfg,path_specialize,default<O2>";
   auto after = lifter.lift_cfg(cfg, ov, "cff_after", opts_after);
 
   std::string err;

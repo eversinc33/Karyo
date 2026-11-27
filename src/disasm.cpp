@@ -142,6 +142,66 @@ std::optional<InstructionInfo> Disassembler::decode_one(const OverlayMap& mem, V
     }
   }
 
+  // Populate structured operands
+  auto zreg_str = [](ZydisRegister r) -> std::string {
+    if (r == ZYDIS_REGISTER_NONE) return "";
+    const char* s = ZydisRegisterGetString(r);
+    if (!s) return "";
+    std::string out(s);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) { return std::tolower(c); });
+    return out;
+  };
+
+  info.operands.reserve(zinsn.operand_count_visible);
+  for (int i = 0; i < zinsn.operand_count_visible; ++i) {
+    const auto& op = zops[i];
+    OperandInfo oi;
+    oi.size_bits = op.size;
+
+    std::string access_str = "";
+    bool rd = (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) != 0;
+    bool wr = (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0;
+    if (rd && wr) access_str = "readwrite";
+    else if (rd) access_str = "read";
+    else if (wr) access_str = "write";
+    oi.access = access_str;
+
+    switch (op.type) {
+      case ZYDIS_OPERAND_TYPE_REGISTER:
+        oi.type = "reg";
+        oi.reg = zreg_str(op.reg.value);
+        break;
+      case ZYDIS_OPERAND_TYPE_MEMORY:
+        oi.type = "mem";
+        oi.segment = zreg_str(op.mem.segment);
+        oi.base_reg = zreg_str(op.mem.base);
+        oi.index_reg = zreg_str(op.mem.index);
+        oi.scale = op.mem.scale;
+        oi.disp = op.mem.disp.has_displacement ? static_cast<int64_t>(op.mem.disp.value) : 0;
+        break;
+      case ZYDIS_OPERAND_TYPE_IMMEDIATE:
+        oi.type = "imm";
+        oi.imm = op.imm.value.u;
+        oi.signed_imm = op.imm.value.s;
+        oi.is_signed = (op.imm.is_signed != 0);
+        if (op.imm.is_relative) {
+          ZyanU64 abs_addr = 0;
+          if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&zinsn, &op, va, &abs_addr))) {
+            oi.imm = abs_addr;
+          }
+        }
+        break;
+      case ZYDIS_OPERAND_TYPE_POINTER:
+        oi.type = "ptr";
+        oi.imm = (static_cast<uint64_t>(op.ptr.segment) << 32) | op.ptr.offset;
+        break;
+      default:
+        oi.type = "unknown";
+        break;
+    }
+    info.operands.push_back(std::move(oi));
+  }
+
   info.raw_bytes.assign(buf, buf + zinsn.length);
   return info;
 }

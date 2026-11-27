@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""
+CLI-driven VMProtect 3.0.9 (32-bit x86) devirtualizer using Karyo.
+"""
+
+import argparse
+import struct
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+for _p in (REPO_ROOT / "build" / "python", REPO_ROOT / "python"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+import karyo
+
+
+def main():
+    parser = argparse.ArgumentParser(description="VMProtect 3.0.9 Devirtualizer (Karyo)")
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        default=Path("/home/evsc/Downloads/devirtualizeme32_vmp_3.0.9_v1.exe"),
+        help="Path to target VMProtect 3.0.9 PE binary",
+    )
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help="Path to Karyo SQLite workspace (defaults to /tmp/karyo_vmp3_devirt.karyo)",
+    )
+    parser.add_argument(
+        "--out-ir",
+        type=Path,
+        default=None,
+        help="Path to output recovered LLVM IR (.ll) file",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Path to emit patched native PE32 .exe binary",
+    )
+    args = parser.parse_args()
+
+    binary_path = args.binary
+    if not binary_path.exists():
+        raise FileNotFoundError(f"Target binary not found at {binary_path}")
+
+    ws_path = args.workspace
+    if ws_path is None:
+        ws_path = Path("/tmp/karyo_vmp3_devirt.karyo")
+    if ws_path.exists():
+        import shutil
+        if ws_path.is_dir():
+            shutil.rmtree(ws_path)
+        else:
+            ws_path.unlink()
+
+    print(f"[*] Opening project: {binary_path} (workspace: {ws_path})")
+    proj = karyo.create(binary_path, ws_path)
+
+    # 2. Locate .text and .vmp0 sections
+    text_sec = None
+    vmp_sec = None
+    for s in proj.sections:
+        if s["name"] == ".text":
+            text_sec = s
+        elif s["name"] == ".vmp0":
+            vmp_sec = s
+
+    if text_sec is None or vmp_sec is None:
+        raise RuntimeError("Could not find .text or .vmp0 sections in binary")
+
+    text_lo = text_sec["va"]
+    text_hi = text_lo + max(text_sec["virtual_size"], text_sec["raw_size"])
+    vmp_lo = vmp_sec["va"]
+    vmp_hi = vmp_sec["va"] + max(vmp_sec["virtual_size"], vmp_sec["raw_size"])
+
+    vm_ranges = [(vmp_lo, vmp_hi), (0x40C890, 0x40C90A)]
+    native_call_ranges = [(text_lo, 0x40C890), (0x40C90A, text_hi)]
+
+    print(f"[*] .text range: {hex(text_lo)} - {hex(text_hi)}")
+    print(f"[*] .vmp0 range: {hex(vmp_lo)} - {hex(vmp_hi)}")
+
+    # 3. Resolve IAT synthetic target VAs dynamically
+    custom_symbols = {}
+    for imp in proj.imports:
+        iat_va = imp.get("iat_va", 0)
+        func_name = imp.get("name", "")
+        if iat_va != 0 and func_name:
+            # Read 4 bytes from IAT using overlay or project
+            data = proj.overlay.read(iat_va, 4)
+            if data and len(data) == 4:
+                target_va = struct.unpack("<I", data)[0]
+                if func_name == "GetTickCount":
+                    custom_symbols[target_va] = ("GetTickCount", 0)
+                elif func_name == "MessageBoxW":
+                    custom_symbols[target_va] = ("MessageBoxW", 4)
+
+    # Add sub_401000 swprintf_s wrapper
+    custom_symbols[0x401000] = ("sub_401000", 4)
+    print(f"[*] Resolved custom symbols for call boundary: {list(custom_symbols.values())}")
+
+    # 4. Prepare overlay
+    ov = proj.overlay
+    # Stack sentinel return address
+    ov.add_const(0x0018FF00, struct.pack("<I", 0x0018FFFF), label="ret_slot")
+    # g_pMainWnd at 0x00415F08 referencing 0x00415F10
+    ov.add_const(0x00415F08, struct.pack("<IIII", 0x00415F10, 0, 0, 0), label="g_pMainWnd")
+
+    # 5. Run concolic exploration
+    print("[*] Starting concolic exploration for devirt_vmp3 at 0x40c890...")
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x40C890,
+        func_name="devirt",
+        fresh_stack=False,
+        stack_base=0x00180000,
+        stack_top=0x0018FF00,
+        sentinel_va=0x0018FFFF,
+        initial_regs={"esp": 0x0018FF00},
+        arenas=[karyo.MemoryArena("stack", 0x00180000, 0x10000)],
+        num_args=0,
+        symbolic_caller_stack_args=False,
+        node_key=karyo.NodeKeySpec(
+            vpc_expr=karyo.StateExpr.reg("esi"),
+            key_exprs=[karyo.StateExpr.reg("edi"), karyo.StateExpr.reg("ebx"), karyo.StateExpr.reg("ebp")],
+            track_rsp_in_ranges=vm_ranges,
+        ),
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x40C890,
+            entry_end_va=0x40C895,
+            vm_ranges=vm_ranges,
+            native_call_ranges=native_call_ranges,
+            custom_symbols=custom_symbols,
+            stack_out_param_sync_bytes=0,
+        ),
+        max_nodes=25000,
+        max_node_revisits=16,
+        optimize=True,
+        run_cobra_mba=False,
+    )
+
+    with proj.experiment("devirt_vmp3") as exp:
+        res = proj.explore_concolic(cfg, overlay=ov)
+        valid, err = res.ir.verify()
+        if not valid:
+            print(f"[!] Warning: Lifted IR verification failed: {err}")
+        else:
+            print("[+] Lifted IR verified successfully.")
+        exp.commit("Recovered VMProtect vmp3 devirtualized IR", metrics=res.ir.metrics.to_dict())
+
+    # 6. Print exploration metrics and IR text
+    print("\n--- Exploration Metrics ---")
+    print(f"Nodes Emitted: {res.nodes_emitted}")
+    print(f"Unique VStates: {res.unique_vstates}")
+    print(f"External Calls: {res.external_calls}")
+    print(f"VM Exits: {res.vm_exits}")
+    print(f"IR Metrics: {res.ir.metrics}")
+
+    print("\n--- Recovered LLVM IR ---")
+    ir_text = res.ir.text
+    print(ir_text)
+
+    # 7. Optionally write --out-ir and/or emit --out patched PE binary
+    if args.out_ir:
+        args.out_ir.write_text(ir_text)
+        print(f"[+] Wrote LLVM IR to {args.out_ir}")
+
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        print(f"[+] Patching binary to {args.out}...")
+        report = proj.patch_binary(
+            args.out,
+            functions=[res],
+            extra_symbols={"sub_401000": 0x401000},
+        )
+        print(f"[+] Patch successful! Karyo section VA: {hex(report.karyo_section_va)}, size: {report.karyo_section_size}")
+
+
+if __name__ == "__main__":
+    main()

@@ -21,6 +21,16 @@ from .passes import PassSpec, format_pipeline
 
 
 @dataclass(frozen=True)
+class DispatcherInfo:
+    block_name: str
+    pred_count: int
+    succ_count: int
+    resolvable_preds: int
+    has_switch: bool
+    state_phis: List[str]
+
+
+@dataclass(frozen=True)
 class TriageEntry:
     va: int
     name: str
@@ -167,12 +177,27 @@ class IndirectResolveResult:
 
 
 @dataclass(frozen=True)
+class PDataEntry:
+    start_va: int
+    end_va: int
+    unwind_va: int
+
+
+@dataclass(frozen=True)
 class MemWriteEvent:
     step: int
     pc: int
     addr: int
     size: int
     value: int
+    regs: Dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class BreakpointHit:
+    step: int
+    pc: int
+    regs: Dict[str, int]
 
 
 @dataclass(frozen=True)
@@ -185,6 +210,7 @@ class EmulationResult:
     observed_indirect_edges: Dict[int, List[int]]
     snapshots: Dict[int, bytes]
     mem_writes: List[MemWriteEvent]
+    bp_hits: List[BreakpointHit]
     error: str
 
     def apply_snapshots(self, overlay: "OverlayMap", const: bool = True, label: str = "emu_snap") -> None:
@@ -528,6 +554,16 @@ class OverlayMap:
     ) -> List[int]:
         return _native.overlay_find_bytes(self._handle, pattern, start_va, end_va, max_hits)
 
+    def find_pattern(
+        self,
+        pattern: str,
+        *,
+        start_va: Optional[int] = None,
+        end_va: Optional[int] = None,
+        max_hits: int = 4096,
+    ) -> List[int]:
+        return _native.overlay_find_pattern(self._handle, pattern, start_va, end_va, max_hits)
+
     def mark_const(self, va: int, size: int, label: str = "const_mark") -> bool:
         return bool(_native.overlay_mark_const(self._handle, va, size, label))
 
@@ -552,6 +588,9 @@ class LiftedIR:
     @property
     def text(self) -> str:
         return _native.module_ir_string(self._handle)
+
+    def __str__(self) -> str:
+        return self.text
 
     @property
     def bitcode(self) -> bytes:
@@ -579,8 +618,40 @@ class LiftedIR:
         self._sync_workspace()
         return count
 
-    def unflatten_cff(self) -> int:
-        count = int(_native.module_unflatten_cff(self._handle))
+    def find_dispatchers(self) -> List[DispatcherInfo]:
+        raw_list = _native.module_find_dispatchers(self._handle)
+        return [
+            DispatcherInfo(
+                block_name=d["block_name"],
+                pred_count=int(d["pred_count"]),
+                succ_count=int(d["succ_count"]),
+                resolvable_preds=int(d["resolvable_preds"]),
+                has_switch=bool(d["has_switch"]),
+                state_phis=list(d["state_phis"]),
+            )
+            for d in raw_list
+        ]
+
+    def specialize_paths(
+        self,
+        *,
+        target_blocks: Optional[Sequence[str]] = None,
+        state_phis: Optional[Sequence[str]] = None,
+        max_hops: int = 24,
+        max_iters: int = 64,
+        overlay: Optional[OverlayMap] = None,
+    ) -> int:
+        ov_handle = overlay._handle if overlay is not None else None
+        count = int(
+            _native.module_specialize_paths(
+                self._handle,
+                list(target_blocks) if target_blocks is not None else None,
+                list(state_phis) if state_phis is not None else None,
+                max_hops,
+                max_iters,
+                ov_handle,
+            )
+        )
         self._sync_workspace()
         return count
 
@@ -889,6 +960,10 @@ class Function:
         watch_write_ranges: Optional[Sequence[tuple[int, int]]] = None,
         max_write_events: int = 4096,
         stop_after_indirect_jumps: int = 0,
+        break_on_pcs: Optional[Sequence[int]] = None,
+        watch_pcs: Optional[Sequence[int]] = None,
+        max_bp_hits: int = 256,
+        capture_write_regs: bool = False,
     ) -> EmulationResult:
         return self._project.emulate(
             self.va,
@@ -905,6 +980,10 @@ class Function:
             watch_write_ranges=watch_write_ranges,
             max_write_events=max_write_events,
             stop_after_indirect_jumps=stop_after_indirect_jumps,
+            break_on_pcs=break_on_pcs,
+            watch_pcs=watch_pcs,
+            max_bp_hits=max_bp_hits,
+            capture_write_regs=capture_write_regs,
         )
 
     def verify_by_emulation(
@@ -1026,6 +1105,10 @@ class Project:
         return _native.project_exports(self._handle)
 
     @property
+    def pdata_entries(self) -> List[PDataEntry]:
+        return [PDataEntry(**p) for p in _native.project_pdata_entries(self._handle)]
+
+    @property
     def overlay(self) -> OverlayMap:
         return OverlayMap(_native.project_base_overlay(self._handle))
 
@@ -1125,6 +1208,28 @@ class Project:
         ov = overlay if overlay is not None else self.overlay
         return ov.find_bytes(pattern, start_va=start_va, end_va=end_va, max_hits=max_hits)
 
+    def find_pattern(
+        self,
+        pattern: str,
+        *,
+        section: Optional[str] = None,
+        va_range: Optional[tuple[int, int]] = None,
+        max_hits: int = 4096,
+        overlay: Optional[OverlayMap] = None,
+    ) -> List[int]:
+        start_va = None
+        end_va = None
+        if section is not None:
+            for s in self.sections:
+                if s["name"] == section:
+                    start_va = s["va"]
+                    end_va = start_va + max(s["virtual_size"], s["raw_size"])
+                    break
+        if va_range is not None:
+            start_va, end_va = va_range
+        ov = overlay if overlay is not None else self.overlay
+        return ov.find_pattern(pattern, start_va=start_va, end_va=end_va, max_hits=max_hits)
+
     def emulate(
         self,
         va_or_fn: Union[int, str, Function],
@@ -1141,6 +1246,10 @@ class Project:
         watch_write_ranges: Optional[Sequence[tuple[int, int]]] = None,
         max_write_events: int = 4096,
         stop_after_indirect_jumps: int = 0,
+        break_on_pcs: Optional[Sequence[int]] = None,
+        watch_pcs: Optional[Sequence[int]] = None,
+        max_bp_hits: int = 256,
+        capture_write_regs: bool = False,
     ) -> EmulationResult:
         va = self._resolve_va(va_or_fn)
         ov_handle = overlay._handle if overlay is not None else None
@@ -1160,8 +1269,13 @@ class Project:
             list(watch_write_ranges) if watch_write_ranges is not None else None,
             max_write_events,
             stop_after_indirect_jumps,
+            list(break_on_pcs) if break_on_pcs is not None else None,
+            list(watch_pcs) if watch_pcs is not None else None,
+            max_bp_hits,
+            1 if capture_write_regs else 0,
         )
         raw["mem_writes"] = [MemWriteEvent(**mw) for mw in raw.get("mem_writes", [])]
+        raw["bp_hits"] = [BreakpointHit(**bh) for bh in raw.get("bp_hits", [])]
         return EmulationResult(**raw)
 
     def explore_concolic(
@@ -1183,16 +1297,65 @@ class Project:
             vip_symbolized=raw["vip_symbolized"],
         )
 
+    def explore_concolic_batch(
+        self,
+        configs: Sequence[ConcolicConfig],
+        *,
+        overlay: Optional[OverlayMap] = None,
+    ) -> List[ConcolicResult]:
+        ov_handle = overlay._handle if overlay is not None else None
+        cfg_dicts = []
+        for c in configs:
+            if self.arch == "x86":
+                if c.stack_base == 0x5000000F0000:
+                    c.stack_base = 0x500F0000
+                if c.stack_top == 0x500000100000:
+                    c.stack_top = 0x50100000
+                if c.sentinel_va == 0x500000FFFF:
+                    c.sentinel_va = 0x5000FFFF
+            cfg_dicts.append(c.to_dict())
+        raw_list = _native.project_explore_concolic_batch(self._handle, cfg_dicts, ov_handle)
+        out: List[ConcolicResult] = []
+        for c, raw in zip(configs, raw_list):
+            mod = LiftedIR(raw["module"], project=self, va=c.entry_va)
+            out.append(
+                ConcolicResult(
+                    ir=mod,
+                    nodes_emitted=raw["nodes_emitted"],
+                    unique_vstates=raw["unique_vstates"],
+                    external_calls=raw["external_calls"],
+                    vm_exits=raw["vm_exits"],
+                    merge_widens=raw["merge_widens"],
+                    vip_symbolized=raw["vip_symbolized"],
+                )
+            )
+        return out
+
     def patch_binary(
         self,
         output_path: Union[str, Path],
-        functions: Iterable[Union[int, Function]],
+        functions: Iterable[Union[int, Function, LiftedIR, ConcolicResult]],
         use_raw_state_shim: bool = False,
         wipe_ranges: Optional[Sequence[tuple[int, int]]] = None,
+        extra_symbols: Optional[Dict[str, int]] = None,
     ) -> PatchReport:
-        vas = [f.va if isinstance(f, Function) else int(f) for f in functions]
+        vas = [
+            f.va
+            if isinstance(f, Function)
+            else f._va
+            if isinstance(f, LiftedIR)
+            else f.ir._va
+            if isinstance(f, ConcolicResult)
+            else int(f)
+            for f in functions
+        ]
         raw = _native.project_patch_binary(
-            self._handle, str(output_path), vas, use_raw_state_shim, list(wipe_ranges) if wipe_ranges is not None else None
+            self._handle,
+            str(output_path),
+            vas,
+            use_raw_state_shim,
+            list(wipe_ranges) if wipe_ranges is not None else None,
+            dict(extra_symbols) if extra_symbols is not None else None,
         )
         recs = [PatchedFunctionRecord(**r) for r in raw["functions"]]
         return PatchReport(

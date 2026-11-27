@@ -478,11 +478,50 @@ uint32_t LiftedModule::cleanup_partial_regs() {
   return simplified;
 }
 
-uint32_t LiftedModule::unflatten_cff() {
+std::vector<DispatcherInfo> LiftedModule::find_dispatchers() const {
+  std::vector<DispatcherInfo> results;
+  for (const auto& F : *mod_) {
+    if (F.isDeclaration()) continue;
+    for (const auto& BB : F) {
+      for (const auto& phi : BB.phis()) {
+        if (!phi.getType()->isIntegerTy() || phi.getNumIncomingValues() < 2) continue;
+        DispatcherInfo info;
+        info.block_name = BB.hasName() ? BB.getName().str() : "";
+        info.pred_count = phi.getNumIncomingValues();
+        info.succ_count = BB.getTerminator()->getNumSuccessors();
+        info.has_switch = llvm::isa<llvm::SwitchInst>(BB.getTerminator());
+        info.state_phis.push_back(phi.hasName() ? phi.getName().str() : "");
+        results.push_back(info);
+        break;
+      }
+    }
+  }
+  return results;
+}
+
+uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts,
+                                      const OverlayMap* overlay) {
   uint32_t total_bypassed = 0;
 
-  // Normalize CFG & SSA first so cascading icmp dispatchers coalesce into SwitchInst where possible
-  run_passes("mem2reg,instcombine,simplifycfg");
+  for (auto& F : *mod_) {
+    if (F.isDeclaration()) continue;
+    uint32_t bb_idx = 0;
+    for (auto& BB : F) {
+      if (!BB.hasName()) {
+        BB.setName("bb_" + std::to_string(bb_idx++));
+      } else {
+        bb_idx++;
+      }
+      uint32_t phi_idx = 0;
+      for (auto& phi : BB.phis()) {
+        if (!phi.hasName()) {
+          phi.setName("state_phi_" + std::to_string(phi_idx++));
+        } else {
+          phi_idx++;
+        }
+      }
+    }
+  }
 
   auto eval_binop = [](unsigned opc, const llvm::APInt& a,
                        const llvm::APInt& b) -> std::optional<llvm::APInt> {
@@ -500,8 +539,6 @@ uint32_t LiftedModule::unflatten_cff() {
     }
   };
 
-  // Evaluates a pure comparison/switch dispatcher subgraph starting at `disp_bb`
-  // when `state_phi` has concrete value `state_val` (optionally arriving from `pred_bb`).
   auto eval_dispatch = [&](llvm::BasicBlock* disp_bb, llvm::PHINode* state_phi,
                            const llvm::APInt& state_val,
                            llvm::BasicBlock* pred_bb = nullptr) -> llvm::BasicBlock* {
@@ -510,7 +547,6 @@ uint32_t LiftedModule::unflatten_cff() {
     env[state_phi] = state_val;
 
     if (pred_bb != nullptr) {
-      // Seed constant incoming values of any auxiliary PHINodes in `disp_bb` (e.g. InstCombine i1 PHIs)
       llvm::BasicBlock* mid_bb = nullptr;
       if (auto* pbr = llvm::dyn_cast<llvm::BranchInst>(pred_bb->getTerminator())) {
         if (pbr->isUnconditional() && pbr->getSuccessor(0) != disp_bb) {
@@ -570,8 +606,7 @@ uint32_t LiftedModule::unflatten_cff() {
     };
 
     llvm::BasicBlock* cur = disp_bb;
-    for (int step = 0; step < 64 && cur != nullptr; ++step) {
-      // For sub-dispatcher blocks after disp_bb, verify block has no side effects or stores/calls
+    for (uint32_t step = 0; step < opts.max_hops && cur != nullptr; ++step) {
       if (cur != disp_bb) {
         bool pure_dispatch = true;
         for (auto& I : *cur) {
@@ -579,6 +614,17 @@ uint32_t LiftedModule::unflatten_cff() {
             if (li->getPointerAddressSpace() == kLocalAS &&
                 llvm::isa<llvm::AllocaInst>(li->getPointerOperand())) {
               continue;
+            }
+            if (li->getPointerAddressSpace() == kTargetAS && overlay != nullptr) {
+              auto ptr_v = get_val(li->getPointerOperand());
+              if (ptr_v) {
+                uint64_t va = ptr_v->getZExtValue();
+                uint32_t bsz = cur->getDataLayout().getTypeStoreSize(li->getType());
+                if (auto r = overlay->read_const_uint(va, bsz)) {
+                  env[&I] = llvm::APInt(bsz * 8, *r);
+                  continue;
+                }
+              }
             }
             pure_dispatch = false;
             break;
@@ -590,11 +636,10 @@ uint32_t LiftedModule::unflatten_cff() {
           }
         }
         if (!pure_dispatch) {
-          return cur;  // Reached real case target block!
+          return cur;
         }
       }
 
-      // Evaluate scalar instructions inside cur using env
       bool all_insts_evaluated = true;
       for (auto& I : *cur) {
         if (llvm::isa<llvm::PHINode>(&I) || I.isTerminator()) continue;
@@ -603,6 +648,17 @@ uint32_t LiftedModule::unflatten_cff() {
             if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(li->getPointerOperand())) {
               if (auto it = alloca_env.find(ai); it != alloca_env.end()) {
                 env[&I] = it->second;
+                continue;
+              }
+            }
+          }
+          if (li->getPointerAddressSpace() == kTargetAS && overlay != nullptr) {
+            auto ptr_v = get_val(li->getPointerOperand());
+            if (ptr_v) {
+              uint64_t va = ptr_v->getZExtValue();
+              uint32_t bsz = cur->getDataLayout().getTypeStoreSize(li->getType());
+              if (auto r = overlay->read_const_uint(va, bsz)) {
+                env[&I] = llvm::APInt(bsz * 8, *r);
                 continue;
               }
             }
@@ -657,8 +713,6 @@ uint32_t LiftedModule::unflatten_cff() {
           } else {
             all_insts_evaluated = false;
           }
-        } else if (llvm::isa<llvm::IntrinsicInst>(&I) && I.getType()->isStructTy()) {
-          // Overflow intrinsic struct — evaluated at ExtractValueInst
         } else if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(&I)) {
           bool ok_ev = false;
           if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand())) {
@@ -686,7 +740,6 @@ uint32_t LiftedModule::unflatten_cff() {
           }
           if (!ok_ev) all_insts_evaluated = false;
         } else if (cur == disp_bb) {
-          // Non-dispatcher computation inside disp_bb itself -> not a pure CFF dispatcher
           return nullptr;
         } else {
           return cur;
@@ -709,7 +762,6 @@ uint32_t LiftedModule::unflatten_cff() {
           llvm::BasicBlock* succ = br->getSuccessor(0);
           if (succ == disp_bb) return cur == disp_bb ? nullptr : cur;
           if (!succ->phis().empty()) return cur == disp_bb ? nullptr : cur;
-          // Step through empty/pure dispatch forwarder blocks
           if (all_insts_evaluated &&
               cur->sizeWithoutDebug() == 1 + std::distance(cur->phis().begin(), cur->phis().end())) {
             cur = succ;
@@ -730,32 +782,173 @@ uint32_t LiftedModule::unflatten_cff() {
     return nullptr;
   };
 
-  auto resolves_inc_val = [&](llvm::BasicBlock* dbb, llvm::PHINode* dphi, llvm::Value* inc,
-                              llvm::BasicBlock* pred_bb = nullptr) -> bool {
-    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(inc)) {
-      if (auto* dst = eval_dispatch(dbb, dphi, ci->getValue(), pred_bb); dst && dst != dbb)
-        return true;
-    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(inc)) {
-      auto* ct = llvm::dyn_cast<llvm::ConstantInt>(sel->getTrueValue());
-      auto* cf = llvm::dyn_cast<llvm::ConstantInt>(sel->getFalseValue());
-      if (ct && cf) {
-        auto* dt = eval_dispatch(dbb, dphi, ct->getValue(), pred_bb);
-        auto* df = eval_dispatch(dbb, dphi, cf->getValue(), pred_bb);
-        if (dt && df && dt != dbb && df != dbb) return true;
+  struct ExprNode {
+    bool is_select = false;
+    llvm::APInt val;
+    llvm::Value* cond = nullptr;
+    std::shared_ptr<ExprNode> t_branch;
+    std::shared_ptr<ExprNode> f_branch;
+  };
+
+  std::function<std::shared_ptr<ExprNode>(unsigned, const std::shared_ptr<ExprNode>&, const std::shared_ptr<ExprNode>&, uint32_t&)> apply_binop =
+      [&](unsigned op, const std::shared_ptr<ExprNode>& lhs, const std::shared_ptr<ExprNode>& rhs, uint32_t& leaf_count) -> std::shared_ptr<ExprNode> {
+    if (!lhs || !rhs) return nullptr;
+    if (!lhs->is_select && !rhs->is_select) {
+      leaf_count++;
+      if (leaf_count > 8) return nullptr;
+      llvm::APInt res;
+      unsigned bits = std::max(lhs->val.getBitWidth(), rhs->val.getBitWidth());
+      llvm::APInt lval = lhs->val;
+      if (lval.getBitWidth() < bits) lval = lval.zext(bits);
+      else if (lval.getBitWidth() > bits) lval = lval.trunc(bits);
+
+      llvm::APInt rval = rhs->val;
+      if (rval.getBitWidth() < bits) rval = rval.zext(bits);
+      else if (rval.getBitWidth() > bits) rval = rval.trunc(bits);
+      switch (op) {
+        case llvm::Instruction::Add: res = lval + rval; break;
+        case llvm::Instruction::Sub: res = lval - rval; break;
+        case llvm::Instruction::Xor: res = lval ^ rval; break;
+        case llvm::Instruction::And: res = lval & rval; break;
+        case llvm::Instruction::Or:  res = lval | rval; break;
+        case llvm::Instruction::Mul: res = lval * rval; break;
+        case llvm::Instruction::Shl: res = lval.shl(rval.getZExtValue()); break;
+        case llvm::Instruction::LShr: res = lval.lshr(rval.getZExtValue()); break;
+        case llvm::Instruction::AShr: res = lval.ashr(rval.getZExtValue()); break;
+        default: return nullptr;
+      }
+      return std::make_shared<ExprNode>(ExprNode{false, res, nullptr, nullptr, nullptr});
+    }
+    if (lhs->is_select) {
+      auto tb = apply_binop(op, lhs->t_branch, rhs, leaf_count);
+      auto fb = apply_binop(op, lhs->f_branch, rhs, leaf_count);
+      if (!tb || !fb) return nullptr;
+      return std::make_shared<ExprNode>(ExprNode{true, llvm::APInt(1, 0), lhs->cond, tb, fb});
+    } else {
+      auto tb = apply_binop(op, lhs, rhs->t_branch, leaf_count);
+      auto fb = apply_binop(op, lhs, rhs->f_branch, leaf_count);
+      if (!tb || !fb) return nullptr;
+      return std::make_shared<ExprNode>(ExprNode{true, llvm::APInt(1, 0), rhs->cond, tb, fb});
+    }
+  };
+
+  std::function<std::shared_ptr<ExprNode>(llvm::Value*, uint32_t, uint32_t&, llvm::BasicBlock*)> eval_inc_expr =
+      [&](llvm::Value* v, uint32_t depth, uint32_t& leaf_count, llvm::BasicBlock* cur_disp_bb) -> std::shared_ptr<ExprNode> {
+    if (depth > 6 || leaf_count >= 8) return nullptr;
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+      leaf_count++;
+      if (leaf_count > 8) return nullptr;
+      return std::make_shared<ExprNode>(ExprNode{false, ci->getValue(), nullptr, nullptr, nullptr});
+    }
+    if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+      unsigned op = bo->getOpcode();
+      if (op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
+          op == llvm::Instruction::Xor || op == llvm::Instruction::And ||
+          op == llvm::Instruction::Or  || op == llvm::Instruction::Mul ||
+          op == llvm::Instruction::Shl || op == llvm::Instruction::LShr ||
+          op == llvm::Instruction::AShr) {
+        auto l = eval_inc_expr(bo->getOperand(0), depth + 1, leaf_count, cur_disp_bb);
+        auto r = eval_inc_expr(bo->getOperand(1), depth + 1, leaf_count, cur_disp_bb);
+        return apply_binop(op, l, r, leaf_count);
       }
     }
-    return false;
+    if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+      if (llvm::isa<llvm::PHINode>(sel->getCondition())) return nullptr;
+      if (auto* ci_inst = llvm::dyn_cast<llvm::Instruction>(sel->getCondition())) {
+        if (ci_inst->getParent() == cur_disp_bb) return nullptr;
+      }
+      auto tv = eval_inc_expr(sel->getTrueValue(), depth + 1, leaf_count, cur_disp_bb);
+      auto fv = eval_inc_expr(sel->getFalseValue(), depth + 1, leaf_count, cur_disp_bb);
+      if (tv && fv) {
+        return std::make_shared<ExprNode>(ExprNode{true, llvm::APInt(1, 0), sel->getCondition(), tv, fv});
+      }
+    }
+    if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v)) {
+      if (auto sub = eval_inc_expr(ze->getOperand(0), depth + 1, leaf_count, cur_disp_bb)) {
+        unsigned dst_bits = ze->getType()->getIntegerBitWidth();
+        std::function<std::shared_ptr<ExprNode>(const std::shared_ptr<ExprNode>&)> trans =
+            [&](const std::shared_ptr<ExprNode>& n) -> std::shared_ptr<ExprNode> {
+          if (!n) return nullptr;
+          if (!n->is_select) {
+            return std::make_shared<ExprNode>(ExprNode{false, n->val.zext(dst_bits), nullptr, nullptr, nullptr});
+          }
+          return std::make_shared<ExprNode>(ExprNode{true, llvm::APInt(1, 0), n->cond, trans(n->t_branch), trans(n->f_branch)});
+        };
+        return trans(sub);
+      }
+    }
+    if (auto* se = llvm::dyn_cast<llvm::SExtInst>(v)) {
+      if (auto sub = eval_inc_expr(se->getOperand(0), depth + 1, leaf_count, cur_disp_bb)) {
+        unsigned dst_bits = se->getType()->getIntegerBitWidth();
+        std::function<std::shared_ptr<ExprNode>(const std::shared_ptr<ExprNode>&)> trans =
+            [&](const std::shared_ptr<ExprNode>& n) -> std::shared_ptr<ExprNode> {
+          if (!n) return nullptr;
+          if (!n->is_select) {
+            return std::make_shared<ExprNode>(ExprNode{false, n->val.sext(dst_bits), nullptr, nullptr, nullptr});
+          }
+          return std::make_shared<ExprNode>(ExprNode{true, llvm::APInt(1, 0), n->cond, trans(n->t_branch), trans(n->f_branch)});
+        };
+        return trans(sub);
+      }
+    }
+    if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
+      if (auto sub = eval_inc_expr(tr->getOperand(0), depth + 1, leaf_count, cur_disp_bb)) {
+        unsigned dst_bits = tr->getType()->getIntegerBitWidth();
+        std::function<std::shared_ptr<ExprNode>(const std::shared_ptr<ExprNode>&)> trans =
+            [&](const std::shared_ptr<ExprNode>& n) -> std::shared_ptr<ExprNode> {
+          if (!n) return nullptr;
+          if (!n->is_select) {
+            return std::make_shared<ExprNode>(ExprNode{false, n->val.trunc(dst_bits), nullptr, nullptr, nullptr});
+          }
+          return std::make_shared<ExprNode>(ExprNode{true, llvm::APInt(1, 0), n->cond, trans(n->t_branch), trans(n->f_branch)});
+        };
+        return trans(sub);
+      }
+    }
+    return nullptr;
+  };
+
+  struct DecisionNode {
+    llvm::BasicBlock* leaf_target = nullptr;
+    llvm::Value* cond = nullptr;
+    std::shared_ptr<DecisionNode> true_br;
+    std::shared_ptr<DecisionNode> false_br;
+  };
+
+  std::function<std::shared_ptr<DecisionNode>(llvm::BasicBlock*, llvm::PHINode*, llvm::Value*, llvm::BasicBlock*)> resolve_decision_tree =
+      [&](llvm::BasicBlock* dbb, llvm::PHINode* dphi, llvm::Value* inc, llvm::BasicBlock* pred_bb) -> std::shared_ptr<DecisionNode> {
+    uint32_t leaf_c = 0;
+    auto expr = eval_inc_expr(inc, 0, leaf_c, dbb);
+    if (!expr) return nullptr;
+
+    std::function<std::shared_ptr<DecisionNode>(const std::shared_ptr<ExprNode>&)> convert =
+        [&](const std::shared_ptr<ExprNode>& en) -> std::shared_ptr<DecisionNode> {
+      if (!en) return nullptr;
+      if (!en->is_select) {
+        llvm::BasicBlock* dst = eval_dispatch(dbb, dphi, en->val, pred_bb);
+        if (!dst || dst == dbb) return nullptr;
+        return std::make_shared<DecisionNode>(DecisionNode{dst, nullptr, nullptr, nullptr});
+      }
+      auto dt = convert(en->t_branch);
+      auto df = convert(en->f_branch);
+      if (!dt || !df) return nullptr;
+      if (dt->leaf_target && dt->leaf_target == df->leaf_target) {
+        return dt;
+      }
+      return std::make_shared<DecisionNode>(DecisionNode{nullptr, en->cond, dt, df});
+    };
+    return convert(expr);
   };
 
   for (auto& F : *mod_) {
     if (F.isDeclaration()) continue;
 
     bool fn_changed = true;
-    while (fn_changed) {
+    uint32_t iter_count = 0;
+    while (fn_changed && iter_count < opts.max_iters) {
       fn_changed = false;
+      iter_count++;
 
-      // Split critical edges into any block with PHINodes so multi-way branches (dispatchers and
-      // sub-dispatchers) never share an edge directly into a PHI merge block.
       {
         std::vector<std::pair<llvm::Instruction*, unsigned>> crit_edges;
         for (auto& BB : F) {
@@ -780,8 +973,24 @@ uint32_t LiftedModule::unflatten_cff() {
       llvm::PHINode* opt_sub_phi = nullptr;
 
       for (auto& BB : F) {
+        if (!opts.target_blocks.empty()) {
+          bool match_tb = false;
+          for (const auto& tb : opts.target_blocks) {
+            if (BB.getName() == tb) { match_tb = true; break; }
+          }
+          if (!match_tb) continue;
+        }
+
         for (auto& phi : BB.phis()) {
           if (!phi.getType()->isIntegerTy() || phi.getNumIncomingValues() < 2) continue;
+          if (!opts.state_phis.empty()) {
+            bool match_sp = false;
+            for (const auto& sp : opts.state_phis) {
+              if (phi.getName() == sp) { match_sp = true; break; }
+            }
+            if (!match_sp) continue;
+          }
+
           bool used_in_bb = false;
           for (llvm::User* u : phi.users()) {
             if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u)) {
@@ -794,50 +1003,56 @@ uint32_t LiftedModule::unflatten_cff() {
           if (!used_in_bb) continue;
 
           bool resolves_any = false;
-          llvm::BasicBlock* cand_opt_pred = nullptr;
-          llvm::PHINode* cand_sub_phi = nullptr;
-
           for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
             llvm::Value* inc = phi.getIncomingValue(i);
             llvm::BasicBlock* pred = phi.getIncomingBlock(i);
             auto* pbr = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
             if (!pbr || !pbr->isUnconditional() || pbr->getSuccessor(0) != &BB) continue;
 
-            if (resolves_inc_val(&BB, &phi, inc, pred)) {
+            if (resolve_decision_tree(&BB, &phi, inc, pred) != nullptr) {
               resolves_any = true;
               break;
             }
-            // Check for shared "optimization block" / LoopSimplify backedge merger `pred -> BB`
-            if (auto* sp = llvm::dyn_cast<llvm::PHINode>(inc)) {
-              if (sp->getParent() == pred && pred != &BB && sp->getNumIncomingValues() >= 2 &&
-                  pred->sizeWithoutDebug() <= 16) {
-                bool has_call = false;
-                for (auto& pi : *pred) {
-                  if (llvm::isa<llvm::CallBase>(&pi)) { has_call = true; break; }
-                }
-                if (!has_call) {
-                  for (unsigned k = 0; k < sp->getNumIncomingValues(); ++k) {
-                    llvm::BasicBlock* sub_pred = sp->getIncomingBlock(k);
-                    auto* sbr = llvm::dyn_cast<llvm::BranchInst>(sub_pred->getTerminator());
-                    if (sbr && sbr->isUnconditional() && sbr->getSuccessor(0) == pred &&
-                        resolves_inc_val(&BB, &phi, sp->getIncomingValue(k), sub_pred)) {
-                      cand_opt_pred = pred;
-                      cand_sub_phi = sp;
-                      break;
+          }
+
+          if (resolves_any) {
+            found_disp = &BB;
+            found_phi = &phi;
+            break;
+          } else {
+            // Case A check
+            for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+              llvm::Value* inc = phi.getIncomingValue(i);
+              llvm::BasicBlock* pred = phi.getIncomingBlock(i);
+              auto* pbr = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
+              if (!pbr || !pbr->isUnconditional() || pbr->getSuccessor(0) != &BB) continue;
+
+              if (auto* sp = llvm::dyn_cast<llvm::PHINode>(inc)) {
+                if (sp->getParent() == pred && pred != &BB && sp->getNumIncomingValues() >= 2 && pred->sizeWithoutDebug() <= 16) {
+                  bool has_call = false;
+                  for (auto& I : *pred) {
+                    if (llvm::isa<llvm::CallBase>(&I)) { has_call = true; break; }
+                  }
+                  if (!has_call) {
+                    for (unsigned k = 0; k < sp->getNumIncomingValues(); ++k) {
+                      llvm::BasicBlock* sub_pred = sp->getIncomingBlock(k);
+                      auto* sub_br = llvm::dyn_cast<llvm::BranchInst>(sub_pred->getTerminator());
+                      if (sub_br && sub_br->isUnconditional() && sub_br->getSuccessor(0) == pred) {
+                        if (resolve_decision_tree(&BB, &phi, sp->getIncomingValue(k), sub_pred) != nullptr) {
+                          found_disp = &BB;
+                          found_phi = &phi;
+                          opt_merge_pred = pred;
+                          opt_sub_phi = sp;
+                          break;
+                        }
+                      }
                     }
                   }
                 }
               }
+              if (opt_merge_pred) break;
             }
-          }
-          if (resolves_any || (cand_opt_pred && cand_sub_phi)) {
-            found_disp = &BB;
-            found_phi = &phi;
-            if (!resolves_any) {
-              opt_merge_pred = cand_opt_pred;
-              opt_sub_phi = cand_sub_phi;
-            }
-            break;
+            if (found_disp) break;
           }
         }
         if (found_disp) break;
@@ -845,90 +1060,68 @@ uint32_t LiftedModule::unflatten_cff() {
 
       if (!found_disp || !found_phi) break;
 
-      // Case A: `found_disp` is fed through a shared optimization/backedge merger `opt_merge_pred`:
-      // split/clone `opt_merge_pred` per resolvable `sub_pred` first, clean up SSA, and repeat!
       if (opt_merge_pred && opt_sub_phi) {
-        std::vector<llvm::PHINode*> phis_to_demote;
-        for (auto& BB : F) {
-          for (auto& phi : BB.phis()) {
-            if (&phi != found_phi && &phi != opt_sub_phi) {
-              phis_to_demote.push_back(&phi);
+        for (auto& bbb : F) {
+          for (auto& p : bbb.phis()) {
+            if (&p != found_phi && &p != opt_sub_phi) {
+              llvm::DemotePHIToStack(&p);
             }
           }
         }
-        for (auto* p : phis_to_demote) {
-          llvm::DemotePHIToStack(p);
-        }
-
-        std::vector<llvm::Instruction*> esc_insts;
-        for (auto& pi : *opt_merge_pred) {
-          if (&pi == opt_sub_phi || pi.isTerminator()) continue;
-          for (llvm::User* u : pi.users()) {
+        std::vector<llvm::Instruction*> escaping_in_merge;
+        for (auto& I : *opt_merge_pred) {
+          if (I.isTerminator()) continue;
+          for (llvm::User* u : I.users()) {
             if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u)) {
               if (ui->getParent() != opt_merge_pred) {
-                esc_insts.push_back(&pi);
+                escaping_in_merge.push_back(&I);
                 break;
               }
             }
           }
         }
-        for (auto* ei : esc_insts) {
+        for (auto* ei : escaping_in_merge) {
           llvm::DemoteRegToStack(*ei, false);
         }
 
-        std::vector<std::pair<llvm::BasicBlock*, llvm::Value*>> split_edges;
+        std::vector<std::pair<llvm::BasicBlock*, llvm::Value*>> resolvable_edges;
         for (unsigned k = 0; k < opt_sub_phi->getNumIncomingValues(); ++k) {
           llvm::BasicBlock* spred = opt_sub_phi->getIncomingBlock(k);
-          llvm::Value* sinc = opt_sub_phi->getIncomingValue(k);
-          auto* sbr = llvm::dyn_cast<llvm::BranchInst>(spred->getTerminator());
-          if (sbr && sbr->isUnconditional() && sbr->getSuccessor(0) == opt_merge_pred &&
-              resolves_inc_val(found_disp, found_phi, sinc, spred)) {
-            split_edges.emplace_back(spred, sinc);
+          auto* sub_br = llvm::dyn_cast<llvm::BranchInst>(spred->getTerminator());
+          if (sub_br && sub_br->isUnconditional() && sub_br->getSuccessor(0) == opt_merge_pred) {
+            llvm::Value* sinc = opt_sub_phi->getIncomingValue(k);
+            if (resolve_decision_tree(found_disp, found_phi, sinc, spred) != nullptr) {
+              resolvable_edges.push_back({spred, sinc});
+            }
           }
         }
 
-        uint32_t clone_id = 0;
-        for (auto& [spred, sinc] : split_edges) {
+        for (auto& [spred, sinc] : resolvable_edges) {
           llvm::ValueToValueMapTy vmap;
-          llvm::BasicBlock* opt_clone = llvm::CloneBasicBlock(
-              opt_merge_pred, vmap, ".opt_split_" + std::to_string(clone_id++), &F);
-          for (auto it = opt_clone->begin(); it != opt_clone->end();) {
-            if (llvm::isa<llvm::PHINode>(&*it)) {
-              it = it->eraseFromParent();
-            } else {
-              break;
-            }
+          llvm::BasicBlock* opt_clone = llvm::CloneBasicBlock(opt_merge_pred, vmap, ".spec.merge", &F);
+          for (auto& I : *opt_clone) {
+            llvm::RemapInstruction(&I, vmap);
           }
-          vmap[opt_sub_phi] = sinc;
-          for (auto& ci : *opt_clone) {
-            llvm::RemapInstruction(&ci, vmap,
-                                   llvm::RF_NoModuleLevelChanges | llvm::RF_IgnoreMissingLocals);
-          }
-          found_phi->addIncoming(sinc, opt_clone);
-          opt_sub_phi->removeIncomingValue(spred, /*DeletePHIIfEmpty=*/false);
           spred->getTerminator()->setSuccessor(0, opt_clone);
-          fn_changed = true;
+          found_phi->addIncoming(sinc, opt_clone);
+        }
+
+        for (auto& [spred, sinc] : resolvable_edges) {
+          opt_sub_phi->removeIncomingValue(spred, false);
         }
         if (opt_sub_phi->getNumIncomingValues() == 0) {
-          found_phi->removeIncomingValue(opt_merge_pred, /*DeletePHIIfEmpty=*/false);
-          opt_merge_pred->getTerminator()->eraseFromParent();
-          new llvm::UnreachableInst(*ctx_, opt_merge_pred);
-          opt_sub_phi->replaceAllUsesWith(llvm::PoisonValue::get(opt_sub_phi->getType()));
           opt_sub_phi->eraseFromParent();
         }
-        if (fn_changed) {
-          llvm::EliminateUnreachableBlocks(F);
-          run_passes("mem2reg,simplifycfg,instcombine,adce");
-        }
+
+        llvm::EliminateUnreachableBlocks(F);
+        run_passes("mem2reg,simplifycfg,instcombine,adce");
+        fn_changed = true;
         continue;
       }
 
-      // Case B: Compute `RedirectPlan`s on clean SSA IR BEFORE demoting PHINodes!
       struct RedirectPlan {
         llvm::BasicBlock* pred;
-        llvm::Value* cond;  // nullptr for unconditional
-        llvm::BasicBlock* true_dst;
-        llvm::BasicBlock* false_dst;
+        std::shared_ptr<DecisionNode> tree;
       };
       std::vector<RedirectPlan> plans;
 
@@ -938,28 +1131,13 @@ uint32_t LiftedModule::unflatten_cff() {
         if (!br || !br->isUnconditional() || br->getSuccessor(0) != found_disp) continue;
 
         llvm::Value* inc = found_phi->getIncomingValue(i);
-        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(inc)) {
-          llvm::BasicBlock* dst = eval_dispatch(found_disp, found_phi, ci->getValue(), pred);
-          if (dst && dst != found_disp) {
-            plans.push_back({pred, nullptr, dst, nullptr});
-          }
-        } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(inc)) {
-          auto* ct = llvm::dyn_cast<llvm::ConstantInt>(sel->getTrueValue());
-          auto* cf = llvm::dyn_cast<llvm::ConstantInt>(sel->getFalseValue());
-          if (ct && cf) {
-            llvm::BasicBlock* dt = eval_dispatch(found_disp, found_phi, ct->getValue(), pred);
-            llvm::BasicBlock* df = eval_dispatch(found_disp, found_phi, cf->getValue(), pred);
-            if (dt && df && dt != found_disp && df != found_disp) {
-              plans.push_back({pred, sel->getCondition(), dt, df});
-            }
-          }
+        if (auto tree = resolve_decision_tree(found_disp, found_phi, inc, pred)) {
+          plans.push_back({pred, tree});
         }
       }
 
       if (plans.empty()) break;
 
-      // Demote ALL PHINodes in F (including `found_phi`!) to stack allocas so bypassing `found_disp`
-      // or sub-dispatcher blocks never invalidates PHI predecessor lists or injects `poison`!
       std::vector<llvm::PHINode*> all_phis;
       for (auto& BB : F) {
         for (auto& phi : BB.phis()) {
@@ -970,9 +1148,6 @@ uint32_t LiftedModule::unflatten_cff() {
         llvm::DemotePHIToStack(p);
       }
 
-      // Any pure instruction in `found_disp` (e.g. `.reload` loads or CSE'd trunc/mask ops) used
-      // outside `found_disp` is cloned top-to-bottom at the top of each external user block so
-      // bypassing `found_disp` preserves SSA dominance.
       {
         std::unordered_map<llvm::BasicBlock*, std::unordered_set<llvm::Instruction*>> needed_per_bb;
         for (auto& I : *found_disp) {
@@ -1019,13 +1194,9 @@ uint32_t LiftedModule::unflatten_cff() {
             for (llvm::Use& use : I.uses()) {
               if (auto* ui = llvm::dyn_cast<llvm::Instruction>(use.getUser())) {
                 if (ui->getParent() == ubb && !needed.contains(ui)) {
-                  // Don't rewrite operands of the newly cloned instructions themselves
                   bool is_clone = false;
                   for (auto& [orig_k, cl_v] : vmap) {
-                    if (cl_v == ui) {
-                      is_clone = true;
-                      break;
-                    }
+                    if (cl_v == ui) { is_clone = true; break; }
                   }
                   if (!is_clone) uses_in_ubb.push_back(&use);
                 }
@@ -1040,20 +1211,30 @@ uint32_t LiftedModule::unflatten_cff() {
 
       for (const auto& p : plans) {
         p.pred->getTerminator()->eraseFromParent();
-        llvm::IRBuilder<> B(p.pred);
-        if (!p.cond || p.true_dst == p.false_dst) {
-          B.CreateBr(p.true_dst);
-        } else {
-          B.CreateCondBr(p.cond, p.true_dst, p.false_dst);
-        }
+        std::function<void(llvm::BasicBlock*, const std::shared_ptr<DecisionNode>&)> emit_decision =
+            [&](llvm::BasicBlock* cur_bb, const std::shared_ptr<DecisionNode>& dn) {
+          if (dn->leaf_target) {
+            llvm::IRBuilder<> B(cur_bb);
+            B.CreateBr(dn->leaf_target);
+            return;
+          }
+          llvm::BasicBlock* t_bb = dn->true_br->leaf_target
+              ? dn->true_br->leaf_target
+              : llvm::BasicBlock::Create(*ctx_, "spec.true", &F);
+          llvm::BasicBlock* f_bb = dn->false_br->leaf_target
+              ? dn->false_br->leaf_target
+              : llvm::BasicBlock::Create(*ctx_, "spec.false", &F);
+          llvm::IRBuilder<> B(cur_bb);
+          B.CreateCondBr(dn->cond, t_bb, f_bb);
+          if (!dn->true_br->leaf_target) emit_decision(t_bb, dn->true_br);
+          if (!dn->false_br->leaf_target) emit_decision(f_bb, dn->false_br);
+        };
+        emit_decision(p.pred, p.tree);
         ++total_bypassed;
         fn_changed = true;
       }
 
-      // Prune disconnected unreachable dispatcher cycles before running SSA/ADCE cleanup
       llvm::EliminateUnreachableBlocks(F);
-
-      // Restore clean SSA and prune dead dispatcher blocks
       run_passes("mem2reg,simplifycfg,instcombine,adce");
     }
   }
@@ -1158,6 +1339,68 @@ uint32_t LiftedModule::simplify_mba() {
                      match(inner, m_c_And(m_Not(m_Value(a)), m_Value(b))) &&
                      same_pair(x, y, a, b)) {
               replacement = B.CreateSub(a, b);
+            }
+          }
+
+          // Pattern 4: Disjoint-OR / XOR & two's-complement mask identities
+          // 4a. ((x & c2) | c3) ^ (x & c1) -> (x & (c1 ^ c2)) ^ c3  when (c2 & c3) == 0
+          if (!replacement && llvm::isa<llvm::BinaryOperator>(&I) &&
+              I.getOpcode() == llvm::Instruction::Xor) {
+            llvm::Value *op0 = I.getOperand(0), *op1 = I.getOperand(1);
+            const llvm::APInt *c1 = nullptr, *c2 = nullptr;
+            // Also fold (v ^ c1) ^ c2 -> v ^ (c1 ^ c2)
+            llvm::Value* v_inner = nullptr;
+            if (match(op0, m_Xor(m_Value(v_inner), m_APInt(c1))) && match(op1, m_APInt(c2))) {
+              replacement = B.CreateXor(v_inner, llvm::ConstantInt::get(I.getType(), *c1 ^ *c2));
+            } else {
+              auto try_or_xor = [&](llvm::Value* or_side, llvm::Value* and_side) -> llvm::Value* {
+                llvm::Value *x1 = nullptr, *x2 = nullptr;
+                const llvm::APInt *m1 = nullptr, *m2 = nullptr, *k3 = nullptr;
+                if (match(or_side, m_c_Or(m_And(m_Value(x2), m_APInt(m2)), m_APInt(k3))) &&
+                    match(and_side, m_And(m_Value(x1), m_APInt(m1))) && x1 == x2 &&
+                    (*m2 & *k3).isZero()) {
+                  llvm::Value* merged_and =
+                      B.CreateAnd(x1, llvm::ConstantInt::get(I.getType(), *m1 ^ *m2));
+                  return B.CreateXor(merged_and, llvm::ConstantInt::get(I.getType(), *k3));
+                }
+                return nullptr;
+              };
+              replacement = try_or_xor(op0, op1);
+              if (!replacement) replacement = try_or_xor(op1, op0);
+            }
+          }
+
+          // 4b. ((x & m) ^ c1) | c2 -> (x & m) ^ (c1 | c2)  when (m & c2) == 0
+          if (!replacement && llvm::isa<llvm::BinaryOperator>(&I) &&
+              I.getOpcode() == llvm::Instruction::Or) {
+            llvm::Value* x = nullptr;
+            const llvm::APInt *m = nullptr, *c1 = nullptr, *c2 = nullptr;
+            if (match(&I, m_c_Or(m_Xor(m_And(m_Value(x), m_APInt(m)), m_APInt(c1)),
+                                 m_APInt(c2))) &&
+                (*m & *c2).isZero()) {
+              llvm::Value* xm = B.CreateAnd(x, llvm::ConstantInt::get(I.getType(), *m));
+              replacement = B.CreateXor(xm, llvm::ConstantInt::get(I.getType(), *c1 | *c2));
+            }
+          }
+
+          // 4c. ((c - y) & m) -> (((y + ~c) & m) ^ m) when c < 0 (VMProtect NOR/NAND ~add idiom)
+          // and (((z & mask2) + k) & m) -> ((z + k) & m) when ~mask2 = 2^b - 1 and (k & ~mask2) == 0 && (m & ~mask2) == 0
+          if (!replacement && llvm::isa<llvm::BinaryOperator>(&I) &&
+              I.getOpcode() == llvm::Instruction::And) {
+            llvm::Value *y = nullptr, *z = nullptr;
+            const llvm::APInt *c = nullptr, *m = nullptr, *mask2 = nullptr, *k = nullptr;
+            if (match(&I, m_And(m_Sub(m_APInt(c), m_Value(y)), m_APInt(m))) && c->isNegative()) {
+              llvm::APInt not_c = ~(*c);
+              llvm::Value* add_v = B.CreateAdd(y, llvm::ConstantInt::get(I.getType(), not_c));
+              llvm::Value* masked = B.CreateAnd(add_v, llvm::ConstantInt::get(I.getType(), *m));
+              replacement = B.CreateXor(masked, llvm::ConstantInt::get(I.getType(), *m));
+            } else if (match(&I, m_And(m_Add(m_And(m_Value(z), m_APInt(mask2)), m_APInt(k)),
+                                       m_APInt(m)))) {
+              llvm::APInt inv_m2 = ~(*mask2);
+              if ((inv_m2 + 1).isPowerOf2() && (*k & inv_m2).isZero() && (*m & inv_m2).isZero()) {
+                llvm::Value* add_v = B.CreateAdd(z, llvm::ConstantInt::get(I.getType(), *k));
+                replacement = B.CreateAnd(add_v, llvm::ConstantInt::get(I.getType(), *m));
+              }
             }
           }
 
@@ -1626,10 +1869,10 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
       run_llvm_segment(pending_llvm);
       pending_llvm.clear();
       cleanup_partial_regs();
-    } else if (tok == "cff_unflatten") {
+    } else if (tok == "path_specialize") {
       run_llvm_segment(pending_llvm);
       pending_llvm.clear();
-      unflatten_cff();
+      specialize_paths({}, overlay);
     } else if (tok == "mba_simplify") {
       run_llvm_segment(pending_llvm);
       pending_llvm.clear();

@@ -110,6 +110,41 @@ std::vector<RegMapEntry> reg_table(Arch arch) {
   };
 }
 
+std::map<std::string, uint64_t> read_all_gprs(uc_engine* uc, Arch arch, const std::vector<RegMapEntry>& rtable) {
+  std::map<std::string, uint64_t> regs;
+  for (const auto& re : rtable) {
+    if (arch == Arch::X86_64) {
+      uint64_t v64 = 0;
+      uc_reg_read(uc, re.uc_id, &v64);
+      regs[re.name] = v64;
+    } else {
+      uint32_t v32 = 0;
+      uc_reg_read(uc, re.uc_id, &v32);
+      regs[re.name] = v32;
+    }
+  }
+  if (arch == Arch::X86_64) {
+    uint64_t efl = 0;
+    if (uc_reg_read(uc, KARYO_UC_REG_EFLAGS, &efl) == KARYO_UC_ERR_OK) {
+      regs["eflags"] = efl;
+    }
+    uint64_t gs_b = 0;
+    if (uc_reg_read(uc, KARYO_UC_REG_GS_BASE, &gs_b) == KARYO_UC_ERR_OK) {
+      regs["gs_base"] = gs_b;
+    }
+  } else {
+    uint32_t efl = 0;
+    if (uc_reg_read(uc, KARYO_UC_REG_EFLAGS, &efl) == KARYO_UC_ERR_OK) {
+      regs["eflags"] = efl;
+    }
+    uint32_t fs_b = 0;
+    if (uc_reg_read(uc, KARYO_UC_REG_FS_BASE, &fs_b) == KARYO_UC_ERR_OK) {
+      regs["fs_base"] = fs_b;
+    }
+  }
+  return regs;
+}
+
 struct UcGuard {
   uc_engine* uc = nullptr;
   ~UcGuard() {
@@ -120,16 +155,21 @@ struct UcGuard {
 struct TraceHookCtx {
   uint64_t count = 0;
   bool record = true;
+  bool stopped_cleanly = false;
+  Arch arch = Arch::X86_64;
+  const std::vector<RegMapEntry>* rtable = nullptr;
   std::vector<VA>* pcs = nullptr;
   VA last_pc = 0;
   const EmulationOptions* opts = nullptr;
   std::vector<MemWriteEvent>* mem_writes = nullptr;
+  std::vector<BreakpointHit>* bp_hits = nullptr;
   uint32_t indirect_jumps_seen = 0;
   uint64_t ret_sentinel = 0;
   uc_engine* uc = nullptr;
 };
 
-void mem_write_hook_cb(uc_engine* /*uc*/, int /*type*/, uint64_t address, int size, int64_t value, void* user_data) {
+void mem_write_hook_cb(uc_engine* uc, int /*type*/, uint64_t address, int size, int64_t value,
+                       void* user_data) {
   auto* ctx = static_cast<TraceHookCtx*>(user_data);
   if (!ctx->opts || ctx->opts->watch_write_ranges.empty()) return;
   if (ctx->mem_writes && ctx->mem_writes->size() >= ctx->opts->max_write_events) return;
@@ -143,10 +183,48 @@ void mem_write_hook_cb(uc_engine* /*uc*/, int /*type*/, uint64_t address, int si
   }
   if (!matched) return;
 
-  uint64_t uval = (size >= 8) ? static_cast<uint64_t>(value) : (static_cast<uint64_t>(value) & ((1ULL << (size * 8)) - 1));
-  if (ctx->mem_writes) {
-    ctx->mem_writes->push_back(MemWriteEvent{ctx->count, ctx->last_pc, static_cast<VA>(address), static_cast<uint32_t>(size), uval});
+  VA pc = ctx->last_pc;
+  if (uc) {
+    if (ctx->arch == Arch::X86_64) {
+      uint64_t rip = 0;
+      if (uc_reg_read(uc, KARYO_UC_REG_RIP, &rip) == KARYO_UC_ERR_OK && rip != 0) pc = rip;
+    } else {
+      uint32_t eip = 0;
+      if (uc_reg_read(uc, KARYO_UC_REG_EIP, &eip) == KARYO_UC_ERR_OK && eip != 0) pc = eip;
+    }
   }
+
+  uint64_t uval = (size >= 8)
+                      ? static_cast<uint64_t>(value)
+                      : (static_cast<uint64_t>(value) & ((1ULL << (size * 8)) - 1));
+  if (ctx->mem_writes) {
+    MemWriteEvent ev{ctx->count, pc, static_cast<VA>(address), static_cast<uint32_t>(size), uval, {}};
+    if (ctx->opts->capture_write_regs && uc && ctx->rtable) {
+      ev.regs = read_all_gprs(uc, ctx->arch, *ctx->rtable);
+      ev.regs[ctx->arch == Arch::X86_64 ? "rip" : "eip"] = pc;
+    }
+    ctx->mem_writes->push_back(std::move(ev));
+  }
+}
+
+void bp_watch_hook_cb(uc_engine* uc, uint64_t address, uint32_t /*size*/, void* user_data) {
+  auto* ctx = static_cast<TraceHookCtx*>(user_data);
+  if (!ctx->opts || !ctx->bp_hits || !ctx->rtable) return;
+  if (ctx->bp_hits->size() >= ctx->opts->max_bp_hits) return;
+  auto regs = read_all_gprs(uc, ctx->arch, *ctx->rtable);
+  regs[ctx->arch == Arch::X86_64 ? "rip" : "eip"] = static_cast<VA>(address);
+  ctx->bp_hits->push_back(BreakpointHit{ctx->count, static_cast<VA>(address), std::move(regs)});
+}
+
+void bp_stop_hook_cb(uc_engine* uc, uint64_t address, uint32_t /*size*/, void* user_data) {
+  auto* ctx = static_cast<TraceHookCtx*>(user_data);
+  if (ctx->opts && ctx->bp_hits && ctx->rtable && ctx->bp_hits->size() < ctx->opts->max_bp_hits) {
+    auto regs = read_all_gprs(uc, ctx->arch, *ctx->rtable);
+    regs[ctx->arch == Arch::X86_64 ? "rip" : "eip"] = static_cast<VA>(address);
+    ctx->bp_hits->push_back(BreakpointHit{ctx->count, static_cast<VA>(address), std::move(regs)});
+  }
+  ctx->stopped_cleanly = true;
+  if (uc) uc_emu_stop(uc);
 }
 
 void code_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_data) {
@@ -159,6 +237,7 @@ void code_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_dat
 
   if (ctx->opts && ctx->opts->stop_after_indirect_jumps > 0 && ctx->uc) {
     if (ctx->indirect_jumps_seen >= ctx->opts->stop_after_indirect_jumps) {
+      ctx->stopped_cleanly = true;
       uc_emu_stop(ctx->uc);
       return;
     }
@@ -168,26 +247,22 @@ void code_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_dat
     if (uc_mem_read(uc, address, insn_bytes, fetch_sz) == KARYO_UC_ERR_OK) {
       bool is_indirect_branch = false;
       size_t idx = 0;
-      // Skip REX prefix if present (0x40..0x4F)
       if (fetch_sz > 0 && (insn_bytes[0] & 0xF0) == 0x40) {
         idx = 1;
       }
       if (idx < fetch_sz) {
-        // Check for FF /4 (jmp reg or jmp [mem])
         if (insn_bytes[idx] == 0xFF && (idx + 1 < fetch_sz)) {
           uint8_t modrm = insn_bytes[idx + 1];
           uint8_t reg_field = (modrm >> 3) & 0x07;
-          if (reg_field == 4) {
+          if (reg_field == 4 || reg_field == 2) {
             is_indirect_branch = true;
           }
-        }
-        // Check for ret (0xC3) whose target [rsp] is NOT ret_sentinel
-        else if (insn_bytes[idx] == 0xC3) {
+        } else if (insn_bytes[idx] == 0xC3) {
           uint64_t rsp_val = 0;
-          int esp_reg = (ctx->ret_sentinel > 0xFFFFFFFFULL) ? KARYO_UC_REG_RSP : KARYO_UC_REG_ESP;
+          int esp_reg = (ctx->arch == Arch::X86_64) ? KARYO_UC_REG_RSP : KARYO_UC_REG_ESP;
           if (uc_reg_read(uc, esp_reg, &rsp_val) == KARYO_UC_ERR_OK) {
             uint64_t ret_target = 0;
-            size_t ptr_sz = (ctx->ret_sentinel > 0xFFFFFFFFULL) ? 8 : 4;
+            size_t ptr_sz = (ctx->arch == Arch::X86_64) ? 8 : 4;
             if (uc_mem_read(uc, rsp_val, &ret_target, ptr_sz) == KARYO_UC_ERR_OK) {
               if (ret_target != ctx->ret_sentinel) {
                 is_indirect_branch = true;
@@ -199,11 +274,6 @@ void code_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_dat
 
       if (is_indirect_branch) {
         ++ctx->indirect_jumps_seen;
-        if (ctx->indirect_jumps_seen >= ctx->opts->stop_after_indirect_jumps) {
-          // Stop after executing N indirect jumps / dispatch-rets
-          // Wait: requirement says: "once dispatches_completed >= opts.stop_after_indirect_jumps, call uc_emu_stop(uc) and mark stopped_by_limit = true"
-          // Let's check when we arrive at the Nth jump or after it.
-        }
       }
     }
   }
@@ -290,48 +360,61 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va,
     return res;
   }
 
-  std::set<uint64_t> mapped_pages;
-  auto ensure_mapped = [&](VA va, size_t sz) {
-    uint64_t p_start = va & ~0xFFFULL;
-    uint64_t p_end = (va + std::max<size_t>(1, sz) + 0xFFFULL) & ~0xFFFULL;
-    for (uint64_t p = p_start; p < p_end; p += 0x1000ULL) {
-      if (mapped_pages.insert(p).second) {
-        uc_mem_map(guard.uc, p, 0x1000, KARYO_UC_PROT_ALL);
-      }
-    }
-  };
-
-  // Map all PE sections & overlay regions (RWX inside micro-emulator so self-modifying/unpacking
-  // stubs can write decrypted code/bytecode freely)
-  for (const auto& sec : image.sections()) {
-    size_t sz = static_cast<size_t>(std::max<uint64_t>(sec.virtual_size, sec.raw_size));
-    if (sz == 0) sz = 0x1000;
-    ensure_mapped(sec.va, sz);
-  }
-  for (const auto& reg : mem.regions()) {
-    ensure_mapped(reg.va, reg.data.size());
-    if (!reg.data.empty()) {
-      uc_mem_write(guard.uc, reg.va, reg.data.data(), reg.data.size());
-    }
-  }
-
-  // Allocate dedicated stack & return sentinel page
+  // Coalesce all required page-aligned [start, end) intervals before calling uc_mem_map once per
+  // contiguous range (avoids thousands of per-page uc_mem_map calls on large 10+ MB PE images).
   const uint64_t stack_base = opts.stack_base_override.value_or(0x7FF00000ULL);
   const size_t stack_size = 0x80000;  // 512 KB
   const uint64_t ret_sentinel = 0x7FE00000ULL;
-  ensure_mapped(stack_base, stack_size);
-  ensure_mapped(ret_sentinel, 0x1000);
-  const uint8_t ret_stub[2] = {0x90, 0xC3};
-  uc_mem_write(guard.uc, ret_sentinel, ret_stub, sizeof(ret_stub));
 
-  // Map synthetic TEB & PEB if requested (BEFORE looping over overlay regions so explicit overlay maps override cleanly)
+  std::vector<std::pair<uint64_t, uint64_t>> map_ivs;
+  auto queue_map = [&](VA va, size_t sz) {
+    uint64_t p_start = va & ~0xFFFULL;
+    uint64_t p_end = (va + std::max<size_t>(1, sz) + 0xFFFULL) & ~0xFFFULL;
+    if (p_end > p_start) map_ivs.emplace_back(p_start, p_end);
+  };
+
+  for (const auto& sec : image.sections()) {
+    size_t sz = static_cast<size_t>(std::max<uint64_t>(sec.virtual_size, sec.raw_size));
+    queue_map(sec.va, sz == 0 ? 0x1000 : sz);
+  }
+  for (const auto& reg : mem.regions()) {
+    queue_map(reg.va, reg.data.size());
+  }
+  queue_map(stack_base, stack_size);
+  queue_map(ret_sentinel, 0x1000);
+  if (opts.map_teb_peb) {
+    if (arch_ == Arch::X86_64) {
+      queue_map(0x7FFDF0000000ULL, 0x2000);
+      queue_map(0x7FFD80000000ULL, 0x2000);
+    } else {
+      queue_map(0x7FFDF000ULL, 0x2000);
+      queue_map(0x7FFD8000ULL, 0x2000);
+    }
+  }
+  if (opts.stub_iat && !image.imports().empty()) {
+    size_t stub_region_sz = image.imports().size() * PEImage::kSyntheticImportStride + 0x1000;
+    queue_map(PEImage::kSyntheticImportBase, stub_region_sz);
+  }
+
+  std::sort(map_ivs.begin(), map_ivs.end());
+  size_t w = 0;
+  for (size_t i = 0; i < map_ivs.size(); ++i) {
+    if (w > 0 && map_ivs[i].first <= map_ivs[w - 1].second) {
+      map_ivs[w - 1].second = std::max(map_ivs[w - 1].second, map_ivs[i].second);
+    } else {
+      map_ivs[w++] = map_ivs[i];
+    }
+  }
+  map_ivs.resize(w);
+  for (const auto& [iv_lo, iv_hi] : map_ivs) {
+    uc_mem_map(guard.uc, iv_lo, static_cast<size_t>(iv_hi - iv_lo), KARYO_UC_PROT_ALL);
+  }
+
+  // Write synthetic TEB & PEB FIRST so explicit overlay regions override cleanly if desired
   if (opts.map_teb_peb) {
     if (arch_ == Arch::X86_64) {
       constexpr uint64_t kTebBase64 = 0x7FFDF0000000ULL;
       constexpr uint64_t kPebBase64 = 0x7FFD80000000ULL;
-      ensure_mapped(kTebBase64, 0x2000);
-      ensure_mapped(kPebBase64, 0x2000);
-
       std::vector<uint8_t> teb(0x2000, 0);
       uint64_t stack_limit = stack_base;
       uint64_t stack_top = stack_base + stack_size;
@@ -352,9 +435,6 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va,
     } else {
       constexpr uint64_t kTebBase32 = 0x7FFDF000ULL;
       constexpr uint64_t kPebBase32 = 0x7FFD8000ULL;
-      ensure_mapped(kTebBase32, 0x2000);
-      ensure_mapped(kPebBase32, 0x2000);
-
       std::vector<uint8_t> teb(0x2000, 0);
       uint32_t stack_top = static_cast<uint32_t>(stack_base + stack_size);
       uint32_t stack_limit = static_cast<uint32_t>(stack_base);
@@ -376,13 +456,16 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va,
     }
   }
 
-  // Remove duplicate old stack base allocation lines
-  // (We handled stack base override and TEB/PEB above cleanly)
+  for (const auto& reg : mem.regions()) {
+    if (!reg.data.empty()) {
+      uc_mem_write(guard.uc, reg.va, reg.data.data(), reg.data.size());
+    }
+  }
+  const uint8_t ret_stub[2] = {0x90, 0xC3};
+  uc_mem_write(guard.uc, ret_sentinel, ret_stub, sizeof(ret_stub));
 
   // Optional deterministic stubs for imported Win32 IAT functions (`xor eax, eax; ret [N]`)
   if (opts.stub_iat && !image.imports().empty()) {
-    size_t stub_region_sz = image.imports().size() * PEImage::kSyntheticImportStride + 0x1000;
-    ensure_mapped(PEImage::kSyntheticImportBase, stub_region_sz);
     for (size_t idx = 0; idx < image.imports().size(); ++idx) {
       VA stub_va = PEImage::kSyntheticImportBase + idx * PEImage::kSyntheticImportStride;
       uint16_t pop_n =
@@ -441,56 +524,72 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va,
     }
   }
 
-  TraceHookCtx hook_ctx{0, opts.record_trace, &res.executed_pcs, 0, &opts, &res.mem_writes, 0, ret_sentinel, guard.uc};
-  uc_hook hh_code = 0;
-  uc_hook_add(guard.uc, &hh_code, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&code_hook_cb),
-              &hook_ctx, 1, 0);
+  TraceHookCtx hook_ctx{
+      0,
+      opts.record_trace,
+      false,
+      arch_,
+      &rtable,
+      &res.executed_pcs,
+      0,
+      &opts,
+      &res.mem_writes,
+      &res.bp_hits,
+      0,
+      ret_sentinel,
+      guard.uc,
+  };
 
-  uc_hook hh_write = 0;
-  if (!opts.watch_write_ranges.empty()) {
-    uc_hook_add(guard.uc, &hh_write, KARYO_UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(&mem_write_hook_cb),
+  // JIT Fast-Path: only attach global [1, 0] UC_HOOK_CODE when per-instruction tracing or
+  // indirect-jump counting is requested; otherwise Unicorn's native `count = opts.max_insns`
+  // runs uninterrupted inside TCG JIT!
+  const bool need_global_code_hook =
+      opts.record_trace || opts.count_insns || opts.stop_after_indirect_jumps > 0;
+  if (need_global_code_hook) {
+    uc_hook hh_code = 0;
+    uc_hook_add(guard.uc, &hh_code, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&code_hook_cb),
                 &hook_ctx, 1, 0);
+  }
+
+  std::set<VA> seen_watch_pcs;
+  for (VA pc : opts.watch_pcs) {
+    if (seen_watch_pcs.insert(pc).second) {
+      uc_hook hh_wp = 0;
+      uc_hook_add(guard.uc, &hh_wp, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&bp_watch_hook_cb),
+                  &hook_ctx, pc, pc);
+    }
+  }
+
+  std::set<VA> seen_break_pcs;
+  for (VA pc : opts.break_on_pcs) {
+    if (seen_break_pcs.insert(pc).second) {
+      uc_hook hh_bp = 0;
+      uc_hook_add(guard.uc, &hh_bp, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&bp_stop_hook_cb),
+                  &hook_ctx, pc, pc);
+    }
+  }
+
+  for (const auto& [r_va, r_sz] : opts.watch_write_ranges) {
+    uc_hook hh_write = 0;
+    if (r_sz == 0) {
+      uc_hook_add(guard.uc, &hh_write, KARYO_UC_HOOK_MEM_WRITE,
+                  reinterpret_cast<void*>(&mem_write_hook_cb), &hook_ctx, 1, 0);
+      break;
+    }
+    uc_hook_add(guard.uc, &hh_write, KARYO_UC_HOOK_MEM_WRITE,
+                reinterpret_cast<void*>(&mem_write_hook_cb), &hook_ctx, r_va, r_va + r_sz - 1);
   }
 
   uint64_t until_va = opts.stop_va.value_or(ret_sentinel);
   err = uc_emu_start(guard.uc, start_va, until_va, 0, opts.max_insns);
   res.insns_executed = hook_ctx.count;
-  if (err == KARYO_UC_ERR_OK) {
+  if (err == KARYO_UC_ERR_OK || hook_ctx.stopped_cleanly) {
     res.halted_cleanly = true;
   } else {
     res.error = uc_strerror(err);
   }
 
-  // Read out final GPRs, eflags, gs_base & PC
-  for (const auto& re : rtable) {
-    if (arch_ == Arch::X86_64) {
-      uint64_t v64 = 0;
-      uc_reg_read(guard.uc, re.uc_id, &v64);
-      res.final_regs[re.name] = v64;
-    } else {
-      uint32_t v32 = 0;
-      uc_reg_read(guard.uc, re.uc_id, &v32);
-      res.final_regs[re.name] = v32;
-    }
-  }
-
-  // Read EFLAGS
-  if (arch_ == Arch::X86_64) {
-    uint64_t efl = 0;
-    if (uc_reg_read(guard.uc, KARYO_UC_REG_EFLAGS, &efl) == KARYO_UC_ERR_OK) {
-      res.final_regs["eflags"] = efl;
-    }
-    uint64_t gs_b = 0;
-    if (uc_reg_read(guard.uc, KARYO_UC_REG_GS_BASE, &gs_b) == KARYO_UC_ERR_OK) {
-      res.final_regs["gs_base"] = gs_b;
-    }
-  } else {
-    uint32_t efl = 0;
-    if (uc_reg_read(guard.uc, KARYO_UC_REG_EFLAGS, &efl) == KARYO_UC_ERR_OK) {
-      res.final_regs["eflags"] = efl;
-    }
-  }
-
+  res.final_regs = read_all_gprs(guard.uc, arch_, rtable);
   res.final_pc = res.final_regs[arch_ == Arch::X86_64 ? "rip" : "eip"];
 
   // Capture requested memory snapshots (and overlay view for post-unpack disassembly!)
@@ -552,6 +651,7 @@ DifferentialTestResult MicroEmulator::differential_test(const PEImage& image_a, 
   for (uint32_t i = 0; i < num_vectors; ++i) {
     EmulationOptions opts;
     opts.record_trace = false;
+    opts.count_insns = true;
     opts.max_insns = max_insns;
     for (size_t k = 0; k < arg_regs.size(); ++k) {
       uint64_t val = (i < kSeeds.size()) ? kSeeds[(i + k) % kSeeds.size()] : (rng() & 0xFFFFFFFFULL);
@@ -617,6 +717,7 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(
 
     EmulationOptions opts;
     opts.record_trace = false;
+    opts.count_insns = true;
     opts.stub_iat = stub_iat;
     opts.max_insns = max_insns;
     opts.snapshot_ranges = ic.compare_mem;
