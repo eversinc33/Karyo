@@ -108,7 +108,8 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
 | **`StackPromotionPass`** | Converts constant-offset `rsp`-relative (or custom VM stack pointer) accesses into `addrspace(0)` `alloca`s so `SROA` + `mem2reg` eliminate push/pop noise. |
 | **`VMContextPromotionPass`** | Promotes agent-declared VM context struct slots (virtual regs, VIP, VSP) into local SSA `alloca`s. |
 | **`PartialRegCleanupPass`** | Simplifies x86 bitmask/shift idioms from partial register writes. |
-| **`MBAAlgebraicPass`** | Fast algebraic/linear MBA simplification with optional Z3 verification gate. |
+| **`MBAAlgebraicPass`** | Fast algebraic/linear MBA simplification (`mba_simplify`). |
+| **`CoBRAMBAPass`** | Vendored **Trail of Bits CoBRA** 36-pass MBA solver (`cobra_mba`) handling linear, semilinear/constant-masked, polynomial, mixed-product, and C-integer-promoted narrowed (`trunc`) MBAs, gated by Z3 `QF_BV` / exhaustive / full-width equivalence verification. |
 | **`OpaquePredicatePass`** | Uses Z3 to fold provably constant `i1` branch conditions into unconditional jumps. |
 | **`CFFUnflattenPass`** | Specializes dispatcher blocks by constant state variable values and reconstructs direct CFG edges. |
 | **`IndirectBranchResolvePass`** | Combines `SCCP` + `OverlayMap` + Z3 to convert `indirectbr` into direct branches / `switch`. |
@@ -155,4 +156,5 @@ target.karyo/
 | **Phase 3** | LLVM IR $\rightarrow$ Z3 lifter, `verify_equiv` (fuzz-then-prove + concrete counterexamples), `OpaquePredicatePass`, `IndirectBranchResolvePass`, interleaved CFG $\leftrightarrow$ LLVM $\leftrightarrow$ Z3 recovery loop | **Complete** |
 | **Phase 4** | Unicorn micro-emulation, trace-guided lifting, `VMContextPromotionPass`, `TraceDevirtHelper` / Futamura `devirtualize_vm`, built-in differential testing, VM devirt test suite | **Complete** |
 | **Phase 4.5** | Real-world malware hardening (Lumma Stealer, ANELLDR, Remus Stealer): sound Cone-of-Influence `Z3OpaquePred`, optimization-block & signed-tree `CFFUnflatten`, `SelectInst`/post-loop `.data` indirect jump recovery, Win32 `__stdcall` + synthetic IAT binding, caller stack args + `XMM0..15`, relocated-PE `verify_by_emulation` (`InputCase` API + `verify-emu` CLI), `pyproject.toml` | **Complete** |
-| **Phase 5 (Backlog)** | **Trail of Bits `CoBRA` MBA integration** (`https://github.com/trailofbits/CoBRA`, exposed as `passes.CoBRAMBA` / `ir.cobra_simplify()` + CLI `cobra-simplify` tool call for general/polynomial/non-linear MBA solving), optional `idalib` bridge addon, Linux ELF support | **Next** |
+| **Phase 5** | Vendored **Trail of Bits `CoBRA`** 36-pass MBA engine (`third_party/cobra`), narrowed `trunc` + loop-PHI LLVM IR detector, multi-tier Z3 `QF_BV` + exhaustive + full-width verification gate, `passes.CoBRAMBA` / `ir.cobra_simplify()` / `karyo.cobra_simplify()`, CLI `cobra-simplify` & `karyo-cli cobra-expr` | **Complete** |
+| **Future (Deferred)** | Optional `idalib` bridge addon, Linux ELF support | **Deferred** |
