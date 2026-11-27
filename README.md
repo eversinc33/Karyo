@@ -9,12 +9,35 @@
 
 ### Getting started
 
-TODO: how to install the skill and tool and example prompt to give an agent
+#### 1. Build the tool
 
-### Documentation
+Karyo has a C++20 core and a native Python extension. Install the system dependencies first: CMake ≥ 3.24, Ninja, a C++20 compiler, LLVM 19 (with the X86 target), LIEF, Zydis, SQLite3, libzstd, Z3, Unicorn 2, GTest, and Python ≥ 3.10. Then, from the repository root:
 
-TODO: link to docs folder
+```bash
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build -j$(nproc)
+```
+
+This produces the native CLI at `build/karyo-cli` and the Python extension at `build/python/_karyo_native.so`. Verify the build:
+
+#### 2. Install the Python API
+
+```bash
+python3 -m pip install -e ./python
+```
+
+#### 3. Install the agent skill
+
+The skill contains the documentation for your agent to use **Karyo**. Copy [`skills/karyo/SKILL.md`](skills/karyo/SKILL.md) into your agent's skills directory.
+
+#### 4. Use it 
+
+> Load the `karyo` skill and deobfuscate `sample.exe`
+
+### Examples
+
+[examples](examples/) contains end-to-end devirtualizers for VMProtect 3.0.9 (x86) and AuraStealer VM 1.8.1 (x64-vm).
 
 ### Disclaimer
 
-**Karyo** is experimental software, and as any software, not free of bugs. TODO: feel free to report, link to issues
+**Karyo** is experimental software, and as any software, not free of bugs. Feel free to [report bugs and request features via GitHub Issues](https://github.com/eversinc33/Karyo/issues). Please include a minimal reproducer (or the sample), the exact commands/scripts you ran, and the relevant logs.
