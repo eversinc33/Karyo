@@ -1,6 +1,6 @@
 ---
 name: karyo
-description: Headless Windows PE (x86/x86-64) reverse engineering and deobfuscation using the Karyo OOP Python API and CLI. Use when analyzing, triaging, lifting to LLVM IR, folding constant overlays, experimenting with deobfuscation passes, or compiling Windows COFF object files from obfuscated PE binaries.
+description: Headless Windows PE (x86/x86-64) reverse engineering and deobfuscation using the Karyo OOP Python API and CLI. Use when analyzing, triaging, lifting to LLVM IR, folding constant overlays, experimenting with deobfuscation passes, compiling Windows COFF object files, and performing composable VM analysis and concolic devirtualization.
 ---
 
 # Karyo Agent Playbook
@@ -12,8 +12,9 @@ Karyo is a headless, standalone C++20/Python deobfuscation framework targeting *
 Never dump raw disassembly or full LLVM IR for an entire binary. Always follow this ladder:
 1. **Initialize / Open Workspace:** `proj = karyo.create("target.exe", "target.karyo")` (or `karyo.open("target.karyo")`).
 2. **Triage First:** Call `proj.triage(limit=10)` to rank functions by `obfuscation_score` (cyclomatic complexity, indirect branches, dispatcher fan-in, bitwise/MBA ratio).
-3. **Inspect Structure Before IR:** Call `fn.cfg().outline()` for compact block/edge JSON before lifting.
-4. **Experiment Transactionally:** Always wrap speculative deobfuscation passes and overlays inside `with proj.experiment("name") as exp:` so failed attempts auto-rollback cleanly.
+3. **Inspect Structure & Prologues:** Call `proj.show_disassembly(va, mode="linear"|"cfg")` and `proj.find_bytes(b"\xf0\x0f\xb1", section=".text")` to inspect function prologues, `VMENTER` thunks, dispatchers, and VM handlers.
+4. **Inspect Structure Before IR:** Call `fn.cfg().outline()` for compact block/edge JSON before lifting.
+5. **Experiment Transactionally:** Always wrap speculative deobfuscation passes and overlays inside `with proj.experiment("name") as exp:` so failed attempts auto-rollback cleanly.
 
 ## 2. Core OOP API Quick Reference
 
@@ -88,46 +89,63 @@ mba = karyo.cobra_simplify(
 assert mba.simplified and mba.z3_proven  # -> "23696 * x"
 ```
 
-### Micro-Emulation, VM Devirtualization & Differential Testing
+### Micro-Emulation, Composable VM Analysis & Concolic Devirtualization
 
 ```python
-# 1. Concrete Unicorn micro-emulation (unpacking / decrypted VM bytecode snapshots)
-emu = fn.emulate(
-    regs={"rcx": 10, "rdx": 20},
-    stop_va=0x140001025,                 # optional: stop right after unpacker stub
-    snapshot_ranges=[(0x140003000, 128)], # capture decrypted VM bytecode!
-)
+# 1. Inspect function prologues (`VMENTER`) & scan VM signatures
+print(proj.show_disassembly(0x140937BAA, max_insns=16, mode="linear"))
+cmpxchg_vas = proj.find_bytes(b"\xF0\x0F\xB1", section=".text")
 
-# 2. One-shot VM Devirtualization (Unicorn trace/snapshots + Z3 indirect handler recovery
-#    + VMContextPromotionPass + Futamura VIP specialization)
-with proj.experiment("devirt_vm") as exp:
-    dev = fn.devirtualize(
-        vm_context_va=0x140004000,         # optional fixed VM context / virtual reg file VA
-        vm_context_size=256,
-        snapshot_ranges=[(0x140003000, 128)],
-        unpack_stop_va=0x140001025,
+# 2. Auto-discover VM context & lazy handler tables via Unicorn watchpoints + TEB/PEB
+emu = proj.emulate(
+    0x140937BAA,
+    regs={"rcx": proj.image_base},
+    map_teb_peb=True,
+    stub_iat=True,
+    watch_write_ranges=[(data_va, data_size)],
+    snapshot_ranges=[(data_va, data_size)],
+    max_write_events=30000,
+    max_insns=45000,
+)
+# Inspect emu.mem_writes (step, pc, addr, size, value) to identify ctx_va, vip_off, rkey_off, handler_table!
+
+# 3. VPC-Sensitive Concolic Devirtualization (`explore_concolic`)
+with proj.experiment("concolic_devirt") as exp:
+    ov = proj.overlay
+    ov.add_mutable(data_va, emu.snapshots[data_va], label="vm_boot_data")
+    ov.add_const(tbl_va, tbl_bytes, label="relocated_handler_table")
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=fn.va,
+        arenas=[karyo.MemoryArena("vmctx", ctx_va - 0x100, 0x700)],
+        node_key=karyo.NodeKeySpec(
+            vpc_expr=karyo.StateExpr.mem(ctx_va + vip_off, 8),
+            track_rsp_in_ranges=[(vm_lo, vm_hi)],
+            key_exprs=[karyo.StateExpr.mem(ctx_va + rkey_off, 4)],
+            dispatcher_ranges=[(a - 0x500, a + 0xC00) for a in cmpxchg_vas],
+            dispatcher_stack_value_ranges=[(vm_lo, text_end), (0x80000, text_end - proj.image_base)],
+            # Optional Python hook for custom VMs:
+            # custom_key_fn=lambda state, next_va, default_ctx: ...
+        ),
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=fn.va,
+            entry_end_va=fn_end_va,
+            vm_ranges=[(vm_lo, vm_hi)],
+            native_call_ranges=[(vm_hi, text_end)],
+            noop_vas=[chkstk_va],
+        ),
     )
+    dev = fn.explore_concolic(config=cfg, overlay=ov)
     ok, err = dev.ir.verify()
-    if ok:
-        exp.commit(f"Devirtualized {dev.vstates_specialized} VM instructions")
+    assert ok, err
+    dev.ir._sync_workspace()
+    exp.commit(f"Devirtualized {hex(fn.va)} ({dev.unique_vstates} vstates -> {dev.ir.metrics.block_count} blocks)")
 
-# 3. Validate equivalence via relocated-PE emulation BEFORE writing a patched .exe!
-#    (`PEPatcher` links & relocates `deobf_ir` into an in-memory PE so globals, switch tables,
-#    helper calls, and IAT stubs work identically to a patched binary!)
-emu_eq = fn.verify_by_emulation(
-    candidate=dev.ir,
-    inputs=[
-        karyo.InputCase(args=[b"RtlAllocateHeap\x00"]),
-        karyo.InputCase(args=[b"CreateFileW\x00"]),
-        karyo.InputCase(regs={"rcx": 0x500000, "rdx": 16}, mem={0x500000: b"payload_bytes___"}),
-    ],
-)
+# 4. Verify via relocated-PE emulation and patch with dead-VM code wiping (`(va, size)`)
+emu_eq = fn.verify_by_emulation(inputs=[karyo.InputCase(args=[b"hello\x00"])], max_insns=250000)
 assert emu_eq.passed, emu_eq.to_dict()
 
-# 4. Patch PE binary on disk & optionally run random-vector differential testing!
-proj.patch_binary("sample_devirt.exe", [fn])
-diff_test = proj.differential_test(fn, "sample_devirt.exe", num_vectors=32)
-assert diff_test.passed, diff_test.to_dict()
+proj.patch_binary("sample_devirt.exe", [fn], wipe_ranges=[(vm_lo, vm_hi - vm_lo)])
 ```
 
 ### Compiling & Patching Deobfuscated Functions Back into PE Executables
@@ -153,28 +171,29 @@ proj.patch_binary("sample_deobf.exe", functions=[fn_custom], use_raw_state_shim=
 ```bash
 PYTHONPATH=build/python:python python3 -m karyo init sample.exe sample.karyo
 PYTHONPATH=build/python:python python3 -m karyo triage sample.karyo --limit 10
+PYTHONPATH=build/python:python python3 -m karyo disasm sample.karyo 0x140001000 --count 32
 PYTHONPATH=build/python:python python3 -m karyo cfg sample.karyo 0x140001000
 PYTHONPATH=build/python:python python3 -m karyo lift sample.karyo 0x140001000 --passes mem2reg,stack_promote,sroa,cff_unflatten,mba_simplify,default\<O2\>
 PYTHONPATH=build/python:python python3 -m karyo compile sample.karyo 0x140001000 out.obj
 PYTHONPATH=build/python:python python3 -m karyo patch sample.karyo sample_clean.exe 0x140001000
 PYTHONPATH=build/python:python python3 -m karyo verify-equiv sample.karyo 0x140001000 HEAD~1 HEAD
 PYTHONPATH=build/python:python python3 -m karyo resolve-cfg sample.karyo 0x140001000
-PYTHONPATH=build/python:python python3 -m karyo devirt sample.karyo 0x140001000 --out-exe sample_devirt.exe
 PYTHONPATH=build/python:python python3 -m karyo verify-emu sample.karyo 0x140001000 --arg-str RtlAllocateHeap --arg-str CreateFileW
 PYTHONPATH=build/python:python python3 -m karyo cobra-simplify --expr "((x|23696)*(x&23696)) + (((x&23696)^23696)*(x&41839))" --bitwidth 16
 PYTHONPATH=build/python:python python3 -m karyo cobra-simplify --workspace sample.karyo --va 0x140008EA0
-PYTHONPATH=build/python:python python3 -m karyo diff-test sample.karyo 0x140001000 sample_devirt.exe
+PYTHONPATH=build/python:python python3 -m karyo diff-test sample.karyo 0x140001000 sample_clean.exe
 ```
 
 ## 4. Built-in LLVM & Karyo Passes (`karyo.passes`)
 - `passes.OverlayFold` (`"overlay_fold"`): Folds `addrspace(1)` target-memory loads from constant `OverlayMap` addresses into `ConstantInt`s.
 - `passes.StackPromote` (`"stack_promote"`): Promotes constant-offset `RSP`/`ESP` (`karyo_stack`) accesses from `addrspace(1)` to `addrspace(0)` GEPs so `SROA` + `mem2reg` lift stack spills and `push`/`pop` junk into SSA registers.
+- `ir.promote_memory_arena(base_va, size, name="karyo_arena", zero_init=False)`: Promotes arbitrary `[base_va, base_va + size)` memory arenas (`%vmctx`, `%karyo_cstack`) into `addrspace(0)` allocas so `SROA` scalarizes virtual registers and stack slots.
+- `passes.CleanupSplitPhis` (`"cleanup_split_phis"` / `ir.cleanup_split_phis()`): Collapses split 32/64-bit masked PHIs & Selects after `SROA`.
 - `passes.PartialRegCleanup` (`"partial_reg_cleanup"`): Simplifies redundant `AL`/`AX`/`EAX` partial-register bitmasks.
 - `passes.CFFUnflatten` (`"cff_unflatten"`): Unflattens OLLVM/Polaris-style control-flow-flattening dispatchers (both `switch` and cascading `icmp` chains, handling unconditional and `select`/`cmov` conditional state transitions) while preserving SSA dominance.
 - `passes.MBASimplify` (`"mba_simplify"`): Collapses linear Mixed Boolean-Arithmetic identities (e.g. `(x^y) + 2*(x&y) -> x+y`, `(x|y) - (x&y) -> x^y`) that stock LLVM `-O2` misses.
-- `passes.CoBRAMBA` (`"cobra_mba"`): Runs Trail of Bits' 36-pass **CoBRA** MBA engine across lifted LLVM IR (handling linear, semilinear/constant-masked, polynomial, mixed-product, and narrowed `trunc` MBAs) with per-expression Z3 `QF_BV` / full-width equivalence verification (included automatically in `DEOBF_Z3_PIPELINE` and `DEOBF_VM_PIPELINE`, or callable via `ir.cobra_simplify()`).
+- `passes.CoBRAMBA` (`"cobra_mba"`): Runs Trail of Bits' 36-pass **CoBRA** MBA engine across lifted LLVM IR (handling linear, semilinear/constant-masked, polynomial, mixed-product, and narrowed `trunc` MBAs) with per-expression Z3 `QF_BV` / exhaustive / full-width equivalence verification (included automatically in `DEOBF_Z3_PIPELINE`, or callable via `ir.cobra_simplify()`).
 - `passes.Z3OpaquePred` (`"z3_opaque_pred"`): Queries Z3 under exact path reachability constraints to fold provably constant (`AlwaysTrue` / `AlwaysFalse`) branches into unconditional jumps.
 - `passes.Z3IndirectBr` (`"z3_indirect_br"`): Enumerates feasible `@karyo.jump_indirect` targets via Z3 + `OverlayMap` and rewrites resolved jumps into LLVM `SwitchInst`s.
-- `passes.VMDevirt` (`"vm_devirt"`): Futamura-projection bytecode VM loop specializer over `Constant` `OverlayMap` VIP states (pair with `ir.promote_vm_context(...)` or `fn.devirtualize(...)`).
 - Standard LLVM 19 passes: `Mem2Reg`, `SROA`, `InstCombine`, `GVN`, `SCCP`, `SimplifyCFG`, `ADCE`, `DCE`, `O1`, `O2`, `O3`.
-- Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`, `passes.DEOBF_CFF_PIPELINE`, `passes.DEOBF_Z3_PIPELINE`, `passes.DEOBF_VM_PIPELINE`.
+- Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`, `passes.DEOBF_CFF_PIPELINE`, `passes.DEOBF_Z3_PIPELINE`, `passes.CONCOLIC_CLEANUP_PIPELINE`.

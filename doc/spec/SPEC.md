@@ -1,6 +1,6 @@
 # Karyo — Architecture & Design Specification
 
-**Version:** 0.2  
+**Version:** 0.3  
 **Scope:** Standalone, headless, agent-first reverse engineering and deobfuscation framework for **Windows PE (PE32 / PE32+) x86 / x86-64** binaries. *(Linux ELF support deferred to Phase 5+.)*
 
 ---
@@ -80,8 +80,10 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
   - **Snapshot Overlays:** Captured from Unicorn emulation (decrypted VM bytecode, unpacked code, resolved IATs) and marked `Constant` for LLVM folding.
   - **Agent-Defined Overlays:** Explicit memory assumptions (`overlay.set_const(va, bytes)` / `overlay.mark_const(va, size)`).
 
-### 4.2 Disassembly, Function Identification & Interleaved CFG Recovery
+### 4.2 Disassembly, Function Identification, Pattern Scanning & Interleaved CFG Recovery
 - **Fast Pass (Zydis):** Linear/recursive sweep seeded from PE entry point, exports, `.pdata` exception directory (near-exact on Win64), and direct call targets.
+- **Disassembly Formatting:** `Disassembler::format_disassembly` and `format_cfg_disassembly` (`show_disassembly`) for inspecting function prologues, `VMENTER` thunks, dispatchers, and VM handlers.
+- **Pattern Scanning:** `OverlayMap::find_bytes` for locating VM signatures, dispatch tables, and constant byte sequences across PE sections.
 - **Function Identification & Obfuscation Triage:** Computes per-function obfuscation metrics (cyclomatic complexity, indirect-jump count, basic block size variance, dispatcher-loop score, instruction/bitwise-op density) for token-efficient agent triage.
 - **Interleaved CFG Expansion:** Unresolved indirect branches (`jmp reg`, `jmp [mem]`, `call reg`) are explicitly recorded as `IncompleteEdge` nodes and iteratively resolved via LLVM constant folding, Z3 target enumeration, or Unicorn concrete traces.
 
@@ -100,20 +102,25 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
      - **Recovered Win64 / x86 ABI Mode:** Standard Win64 (`rcx, rdx, r8, r9`, `xmm0-3`, return `rax`/`xmm0`) or x86 `cdecl`/`stdcall`/`fastcall`.
      - **Raw/State-ABI Mode:** Explicit live-in/live-out register struct for obfuscated internal routines and VM handlers that violate standard ABIs.
 
-### 4.4 LLVM Deobfuscation Pass Helpers
+### 4.4 LLVM Deobfuscation Pass Helpers & Composable VM Analysis
 
 | Pass / Helper | Purpose |
 | :--- | :--- |
 | **`OverlayConstantFoldPass`** | Folds `addrspace(1)` loads from constant addresses backed by the active `OverlayMap` into `ConstantInt`s (jump tables, encrypted strings, VM bytecode). |
 | **`StackPromotionPass`** | Converts constant-offset `rsp`-relative (or custom VM stack pointer) accesses into `addrspace(0)` `alloca`s so `SROA` + `mem2reg` eliminate push/pop noise. |
-| **`VMContextPromotionPass`** | Promotes agent-declared VM context struct slots (virtual regs, VIP, VSP) into local SSA `alloca`s. |
+| **`ArenaPromotionPass`** | (`promote_memory_arena`) Promotes arbitrary `[base_va, base_va + size)` memory arenas (`%vmctx`, `%karyo_cstack`) into `addrspace(0)` allocas. |
+| **`CleanupSplit64PhisPass`** | (`cleanup_split_phis`) Collapses split 32/64-bit masked PHIs & Selects after `SROA`. |
 | **`PartialRegCleanupPass`** | Simplifies x86 bitmask/shift idioms from partial register writes. |
 | **`MBAAlgebraicPass`** | Fast algebraic/linear MBA simplification (`mba_simplify`). |
 | **`CoBRAMBAPass`** | Vendored **Trail of Bits CoBRA** 36-pass MBA solver (`cobra_mba`) handling linear, semilinear/constant-masked, polynomial, mixed-product, and C-integer-promoted narrowed (`trunc`) MBAs, gated by Z3 `QF_BV` / exhaustive / full-width equivalence verification. |
 | **`OpaquePredicatePass`** | Uses Z3 to fold provably constant `i1` branch conditions into unconditional jumps. |
 | **`CFFUnflattenPass`** | Specializes dispatcher blocks by constant state variable values and reconstructs direct CFG edges. |
 | **`IndirectBranchResolvePass`** | Combines `SCCP` + `OverlayMap` + Z3 to convert `indirectbr` into direct branches / `switch`. |
-| **`TraceDevirtHelper`** | Ingests a Unicorn trace + bytecode `OverlayMap` and pipelines context/stack promotion + overlay folding + `O3` to collapse VM overhead. |
+| **`PEPatcher` `wipe_ranges`** | Wipes dead-VM code and original dispatcher bodies during final PE patching. |
+
+### 4.4b Composable VM Analysis & Concolic Devirtualization Primitives
+- **`ConcolicExplorer` (`explore_concolic`):** SLEIGH P-Code on-demand block lifter + CoW 256-byte page `SymMemOverlay` + declarative `StateExpr` & hybrid C++/Python `NodeKey` (`(addr, VPC, RSP, call_ctx)` with rolling-key & bounded dispatcher stack hashing) + sound abstract state join (`TOP` widening on loops) + programmable `CallBoundarySpec` (VMEXIT external calls, re-entry stub continuation, stack out-parameter flush/reload, `gs:`/`fs:` TEB/PEB lowering, and `cpuid`/`rdtsc` inline-asm lowering).
+- **Instrumented `MicroEmulator` Watchpoints:** `watch_write_ranges`, `stop_after_indirect_jumps`, and `map_teb_peb` for dynamic VM layout auto-discovery.
 
 ### 4.5 LLVM IR $\rightarrow$ Z3 Lifter & Verification Engine
 - **Translator:** Maps LLVM integer/vector values to `z3::expr` bitvectors and `addrspace(1)` memory to little-endian Z3 `Array(BV64, BV8)` seeded with `OverlayMap` constants.
@@ -154,7 +161,8 @@ target.karyo/
 | **Phase 1** | CMake C++20 scaffold, LIEF PE32/PE32+ loader, `VirtualMemory` + `OverlayMap`, Zydis disassembler/CFG/triage, SLEIGH P-Code $\rightarrow$ dead-flag elim $\rightarrow$ clean LLVM IR lifter, `OverlayConstantFold` + `MBASimplify` pass helpers, COFF `.obj` emission, SQLite experiment DAG, Python OOP bindings + CLI + `SKILL.md`, full tests | **Complete** |
 | **Phase 2** | Additional LLVM deobfuscation pass helpers (`StackPromotion`, `PartialRegCleanup`, `CFFUnflatten`), ABI shim generator, PE mini-linker & ASLR-safe detour patcher (LIEF), Unicorn differential execution E2E tests | **Complete** |
 | **Phase 3** | LLVM IR $\rightarrow$ Z3 lifter, `verify_equiv` (fuzz-then-prove + concrete counterexamples), `OpaquePredicatePass`, `IndirectBranchResolvePass`, interleaved CFG $\leftrightarrow$ LLVM $\leftrightarrow$ Z3 recovery loop | **Complete** |
-| **Phase 4** | Unicorn micro-emulation, trace-guided lifting, `VMContextPromotionPass`, `TraceDevirtHelper` / Futamura `devirtualize_vm`, built-in differential testing, VM devirt test suite | **Complete** |
+| **Phase 4** | Unicorn micro-emulation, trace-guided lifting, `ArenaPromotionPass`, `ConcolicExplorer` / concolic devirtualization primitives, TEB/PEB watchpoints, built-in differential testing, VM devirt test suite | **Complete** |
 | **Phase 4.5** | Real-world malware hardening (Lumma Stealer, ANELLDR, Remus Stealer): sound Cone-of-Influence `Z3OpaquePred`, optimization-block & signed-tree `CFFUnflatten`, `SelectInst`/post-loop `.data` indirect jump recovery, Win32 `__stdcall` + synthetic IAT binding, caller stack args + `XMM0..15`, relocated-PE `verify_by_emulation` (`InputCase` API + `verify-emu` CLI), `pyproject.toml` | **Complete** |
 | **Phase 5** | Vendored **Trail of Bits `CoBRA`** 36-pass MBA engine (`third_party/cobra`), narrowed `trunc` + loop-PHI LLVM IR detector, multi-tier Z3 `QF_BV` + exhaustive + full-width verification gate, `passes.CoBRAMBA` / `ir.cobra_simplify()` / `karyo.cobra_simplify()`, CLI `cobra-simplify` & `karyo-cli cobra-expr` | **Complete** |
+| **Phase 6** | Replaced rigid black-box `devirtualize_vm` with composable VM analysis & VPC-sensitive concolic devirtualization primitives (`show_disassembly`, `find_bytes`, Unicorn TEB/PEB & write watchpoints, `StateExpr`, hybrid `NodeKey` + Python hooks, `ConcolicExplorer`, `promote_memory_arena`, `cleanup_split_phis`, `gs:`/`fs:` + `cpuid`/`rdtsc` COFF lowering, `wipe_ranges`), validated on synthetic direct-threaded rolling-key VMs and live AuraStealer `1.8.0 (x64-vm)`. | **Complete** |
 | **Future (Deferred)** | Optional `idalib` bridge addon, Linux ELF support | **Deferred** |

@@ -73,6 +73,27 @@ std::optional<FunctionInfo> Project::function_info(VA va) const {
   return workspace_->get_function(va);
 }
 
+std::string Project::show_disassembly(VA va, size_t max_insns, bool cfg_mode,
+                                    bool show_bytes,
+                                    const OverlayMap* overlay) const {
+  const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
+  if (cfg_mode) {
+    CFG cfg = disasm_->build_cfg(mem, va);
+    return disasm_->format_cfg_disassembly(mem, cfg, show_bytes, image_.get());
+  } else {
+    return disasm_->format_disassembly(mem, va, max_insns, show_bytes, image_.get());
+  }
+}
+
+std::vector<VA> Project::find_bytes(const std::vector<uint8_t>& pattern,
+                                    std::optional<VA> start_va,
+                                    std::optional<VA> end_va,
+                                    size_t max_hits,
+                                    const OverlayMap* overlay) const {
+  const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
+  return mem.find_bytes(pattern, start_va, end_va, max_hits);
+}
+
 std::vector<TriageMetrics> Project::triage(size_t limit) const {
   auto funcs = workspace_->list_functions();
   std::vector<TriageMetrics> scores;
@@ -199,105 +220,29 @@ EmulationResult Project::emulate_function(VA va, const OverlayMap* overlay,
   return emu.emulate(*image_, va, overlay, opts);
 }
 
-DevirtReport Project::devirtualize_function(VA va, const DevirtOptions& opts,
-                                            const OverlayMap* base_overlay) {
-  DevirtReport out;
-  out.overlay = base_overlay ? base_overlay->clone() : image_->clone_overlay();
-
-  std::unordered_map<VA, std::vector<VA>> resolved_edges;
-
-  // Step 1: Run Unicorn micro-emulation if snapshots or trace-guided edges are needed
-  {
-    EmulationOptions eopts;
-    eopts.initial_regs = opts.seed_regs;
-    eopts.stop_va = opts.unpack_stop_va;
-    eopts.snapshot_ranges = opts.snapshot_ranges;
-    eopts.record_trace = true;
-
-    MicroEmulator emu(image_->arch());
-    auto eres = emu.emulate(*image_, va, &out.overlay, eopts);
-    eres.apply_snapshots_to_overlay(out.overlay, MemoryMutability::Constant, "vm_bytecode_snap");
-    for (const auto& [from_va, targets] : eres.observed_indirect_edges) {
-      auto& dst = resolved_edges[from_va];
-      for (VA t : targets) {
-        if (out.overlay.is_mapped(t) && std::find(dst.begin(), dst.end(), t) == dst.end()) {
-          dst.push_back(t);
-        }
-      }
+ConcolicReport Project::explore_concolic(const ConcolicOptions& opts,
+                                       const OverlayMap* overlay) {
+  const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
+  ConcolicOptions full_opts = opts;
+  if (full_opts.func_name.empty()) {
+    if (auto fi = workspace_->get_function(full_opts.entry_va)) {
+      full_opts.func_name = fi->name;
+    } else {
+      std::ostringstream oss;
+      oss << "sub_" << std::hex << full_opts.entry_va;
+      full_opts.func_name = oss.str();
     }
   }
 
-  // Step 2: Interleaved Z3 indirect-branch enumeration to ensure ALL VM handlers are in CFG
-  auto fi = workspace_->get_function(va);
-  std::string fname;
-  if (fi) {
-    fname = fi->name;
-  } else {
-    std::ostringstream oss;
-    oss << "sub_" << std::hex << va;
-    fname = oss.str();
-  }
-
-  LiftOptions lopts;
-  lopts.raw_state_abi = opts.raw_state_abi;
-  lopts.opt_pipeline =
-      "mem2reg,partial_reg_cleanup,instcombine,stack_promote,sroa,instcombine,overlay_fold,sccp,instcombine,dce";
-  populate_iat_bindings(*image_, lopts);
-
-  LiftOptions probe_opts = lopts;
-  probe_opts.emit_indirect_fallback_intrinsic = true;
-
-  auto cfg_has_any_indirect_jmp = [](const CFG& c) {
-    if (!c.unresolved_indirect_blocks.empty()) return true;
-    for (const auto& [_, bb] : c.blocks) {
-      if (!bb.instructions.empty() && bb.instructions.back().is_branch &&
-          bb.instructions.back().is_indirect) {
-        return true;
-      }
+  ConcolicExplorer explorer(*image_, *disasm_, lifter_->sleigh());
+  auto rep = explorer.explore(mem, full_opts);
+  if (rep.module && full_opts.entry_va != 0) {
+    workspace_->save_function_ir(full_opts.entry_va, rep.module->to_bitcode(), rep.module->metrics());
+    if (overlay != nullptr) {
+      workspace_->save_function_overlay(full_opts.entry_va, *overlay);
     }
-    return false;
-  };
-
-  for (uint32_t iter = 0; iter < 6; ++iter) {
-    out.cfg = disasm_->build_cfg(out.overlay, va, resolved_edges);
-    if (!cfg_has_any_indirect_jmp(out.cfg)) break;
-
-    auto probe_mod = lifter_->lift_cfg(out.cfg, out.overlay, fname, probe_opts);
-    auto tsets = Z3Engine::enumerate_indirect_targets(*probe_mod, &out.overlay, 64);
-    bool added = false;
-    for (const auto& ts : tsets) {
-      if (ts.insn_va == 0) continue;
-      auto& vec = resolved_edges[ts.insn_va];
-      for (VA t : ts.targets) {
-        if (out.overlay.is_mapped(t) && std::find(vec.begin(), vec.end(), t) == vec.end()) {
-          vec.push_back(t);
-          added = true;
-        }
-      }
-    }
-    if (!added) break;
   }
-
-  out.cfg = disasm_->build_cfg(out.overlay, va, resolved_edges);
-  out.module = lifter_->lift_cfg(out.cfg, out.overlay, fname, lopts);
-
-  out.indirect_sites_resolved = static_cast<uint32_t>(resolved_edges.size());
-
-  // Step 3: Promote global/fixed VM context memory if declared
-  if (opts.vm_context_va.has_value()) {
-    out.module->promote_vm_context(*opts.vm_context_va, opts.vm_context_size);
-  }
-
-  // Step 4: Run Futamura VIP specialization & full cleanup pipeline
-  out.vstates_specialized = out.module->devirtualize_vm(out.overlay, opts.max_vstates);
-  if (opts.vm_context_va.has_value()) {
-    out.module->promote_vm_context(*opts.vm_context_va, opts.vm_context_size);
-    out.module->run_passes("sroa,mem2reg,instcombine,mba_simplify,default<O2>", &out.overlay);
-  }
-
-  workspace_->save_function_overlay(va, out.overlay);
-  workspace_->save_function_ir(va, out.module->to_bitcode(), out.module->metrics());
-  return out;
+  return rep;
 }
 
 DifferentialTestResult Project::differential_test_patched(VA va,
@@ -351,7 +296,8 @@ DifferentialTestResult Project::verify_by_emulation(
 
 PatchReport Project::patch_binary(const std::string& output_pe_path,
                                   const std::vector<VA>& function_vas,
-                                  bool use_raw_state_shim) {
+                                  bool use_raw_state_shim,
+                                  const std::vector<std::pair<VA, size_t>>& wipe_ranges) {
   if (image_->path() == "<raw>" || image_->path() == "<memory>") {
     throw std::runtime_error("Project::patch_binary requires a file-backed PE binary");
   }
@@ -377,7 +323,7 @@ PatchReport Project::patch_binary(const std::string& output_pe_path,
     specs.push_back(std::move(ps));
   }
 
-  return PEPatcher::patch_pe_file(image_->path(), specs, output_pe_path);
+  return PEPatcher::patch_pe_file(image_->path(), specs, output_pe_path, {}, wipe_ranges);
 }
 
 }  // namespace karyo

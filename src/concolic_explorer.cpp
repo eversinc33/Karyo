@@ -1,0 +1,2663 @@
+#include <karyo/concolic_explorer.hpp>
+#include <karyo/emulator.hpp>
+
+#include "opcodes.hh"
+
+#include <llvm/ADT/APFloat.h>
+#include <llvm/ADT/APInt.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/CGSCCPassManager.h>
+#include <llvm/Analysis/LoopAnalysisManager.h>
+#include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/CFG.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DataLayout.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/GlobalVariable.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/PassManager.h>
+#include <llvm/Passes/PassBuilder.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <deque>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+
+namespace karyo {
+
+namespace {
+
+constexpr unsigned kTargetAS = 1;
+constexpr unsigned kX64GsAS = 256;
+constexpr unsigned kX86FsAS = 257;
+
+constexpr uint64_t kFnv1aOffset = 14695981039346656037ULL;
+constexpr uint64_t kFnv1aPrime = 1099511628211ULL;
+
+std::string to_upper_ascii(std::string s) {
+  for (char& c : s) {
+    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  }
+  return s;
+}
+
+std::string sanitize_ident(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
+      out.push_back(c);
+    } else {
+      out.push_back('_');
+    }
+  }
+  return out;
+}
+
+llvm::APInt load_le_apint(const uint8_t* bytes, uint32_t size) {
+  llvm::APInt val(size * 8, 0);
+  for (uint32_t i = 0; i < size; ++i) {
+    llvm::APInt b(size * 8, bytes[i]);
+    val |= (b << (i * 8));
+  }
+  return val;
+}
+
+void store_le_apint(uint8_t* dst, const llvm::APInt& val, uint32_t size) {
+  for (uint32_t i = 0; i < size; ++i) {
+    llvm::APInt shifted = val.lshr(i * 8);
+    dst[i] = static_cast<uint8_t>(shifted.trunc(8).getZExtValue());
+  }
+}
+
+bool in_va_ranges(VA va, const std::vector<std::pair<VA, VA>>& ranges) {
+  for (const auto& [lo, hi] : ranges) {
+    if (va >= lo && va < hi) return true;
+  }
+  return false;
+}
+
+class KnownSet {
+ public:
+  explicit KnownSet(size_t n = 0) : known_(n, false) {}
+
+  bool known(size_t off, size_t len) const {
+    if (off + len > known_.size()) return false;
+    for (size_t i = 0; i < len; ++i) {
+      if (!known_[off + i]) return false;
+    }
+    return true;
+  }
+
+  void mark(size_t off, size_t len, bool k) {
+    if (off + len > known_.size()) known_.resize(off + len, false);
+    for (size_t i = 0; i < len; ++i) known_[off + i] = k;
+  }
+
+  size_t size() const { return known_.size(); }
+
+ private:
+  std::vector<bool> known_;
+};
+
+}  // namespace
+
+// ============================================================================
+// SymMemOverlay
+// ============================================================================
+
+int16_t SymMemOverlay::get(VA va) const {
+  auto it = pages_.find(va >> 8);
+  if (it == pages_.end()) return kAbsent;
+  return (*it->second)[va & 0xFF];
+}
+
+void SymMemOverlay::set(VA va, int16_t v) {
+  uint64_t pk = va >> 8;
+  auto it = pages_.find(pk);
+  if (it == pages_.end()) {
+    if (v == kAbsent) return;
+    auto p = std::make_shared<Page>();
+    p->fill(kAbsent);
+    (*p)[va & 0xFF] = v;
+    pages_.emplace(pk, std::move(p));
+    return;
+  }
+  if ((*it->second)[va & 0xFF] == v) return;
+  if (it->second.use_count() > 1) {
+    it->second = std::make_shared<Page>(*it->second);
+  }
+  (*it->second)[va & 0xFF] = v;
+}
+
+bool SymMemOverlay::has_dirty_in_range(VA va, uint32_t size) const {
+  for (uint32_t i = 0; i < size; ++i) {
+    int16_t v = get(va + i);
+    if (v >= 0 || v == kDirtySym) return true;
+  }
+  return false;
+}
+
+bool SymMemOverlay::operator==(const SymMemOverlay& other) const {
+  if (pages_.size() != other.pages_.size()) return false;
+  auto it1 = pages_.begin();
+  auto it2 = other.pages_.begin();
+  for (; it1 != pages_.end(); ++it1, ++it2) {
+    if (it1->first != it2->first) return false;
+    if (it1->second == it2->second) continue;
+    if (*it1->second != *it2->second) return false;
+  }
+  return true;
+}
+
+bool SymMemOverlay::merge_from(const SymMemOverlay& other, const OverlayMap& base_mem) {
+  bool changed = false;
+  auto it1 = pages_.begin();
+  auto it2 = other.pages_.begin();
+
+  auto base_byte = [&](VA va, uint8_t& out) -> bool {
+    MemoryMutability mut = MemoryMutability::Mutable;
+    auto b = base_mem.read_byte(va, &mut);
+    if (!b || mut == MemoryMutability::Volatile) return false;
+    out = *b;
+    return true;
+  };
+
+  auto merge_byte = [&](VA va, int16_t a, int16_t b) -> int16_t {
+    if (a == b) return a;
+    if (a == kAbsent) {
+      uint8_t bb = 0;
+      if (b >= 0 && base_byte(va, bb) && bb == b) return a;
+      return (b == kCleanSym) ? kCleanSym : kDirtySym;
+    }
+    if (b == kAbsent) {
+      uint8_t bb = 0;
+      if (a >= 0 && base_byte(va, bb) && bb == a) return a;
+      return (a == kCleanSym) ? kCleanSym : kDirtySym;
+    }
+    if (a < 0 && b < 0) {
+      return (a == kDirtySym || b == kDirtySym) ? kDirtySym : kCleanSym;
+    }
+    return kDirtySym;
+  };
+
+  while (it1 != pages_.end() || it2 != other.pages_.end()) {
+    if (it1 != pages_.end() && (it2 == other.pages_.end() || it1->first < it2->first)) {
+      VA base_va = it1->first << 8;
+      const Page& p = *it1->second;
+      bool need_mut = false;
+      for (unsigned i = 0; i < 256; ++i) {
+        if (p[i] == kAbsent || p[i] == kDirtySym || p[i] == kCleanSym) continue;
+        if (merge_byte(base_va + i, p[i], kAbsent) != p[i]) {
+          need_mut = true;
+          break;
+        }
+      }
+      if (need_mut) {
+        changed = true;
+        if (it1->second.use_count() > 1) {
+          it1->second = std::make_shared<Page>(*it1->second);
+        }
+        Page& mp = *it1->second;
+        for (unsigned i = 0; i < 256; ++i) {
+          if (mp[i] != kAbsent) mp[i] = merge_byte(base_va + i, mp[i], kAbsent);
+        }
+      }
+      ++it1;
+    } else if (it2 != other.pages_.end() && (it1 == pages_.end() || it2->first < it1->first)) {
+      VA base_va = it2->first << 8;
+      const Page& op = *it2->second;
+      auto np = std::make_shared<Page>();
+      bool any_non_absent = false;
+      for (unsigned i = 0; i < 256; ++i) {
+        int16_t m = merge_byte(base_va + i, kAbsent, op[i]);
+        (*np)[i] = m;
+        if (m != kAbsent) any_non_absent = true;
+      }
+      if (any_non_absent) {
+        changed = true;
+        pages_.emplace_hint(it1, it2->first, std::move(np));
+      }
+      ++it2;
+    } else {
+      if (it1->second != it2->second) {
+        VA base_va = it1->first << 8;
+        const Page& p1 = *it1->second;
+        const Page& p2 = *it2->second;
+        bool need_mut = false;
+        for (unsigned i = 0; i < 256; ++i) {
+          if (p1[i] != p2[i] && merge_byte(base_va + i, p1[i], p2[i]) != p1[i]) {
+            need_mut = true;
+            break;
+          }
+        }
+        if (need_mut) {
+          changed = true;
+          if (it1->second.use_count() > 1) {
+            it1->second = std::make_shared<Page>(*it1->second);
+          }
+          Page& mp = *it1->second;
+          for (unsigned i = 0; i < 256; ++i) {
+            if (mp[i] != p2[i]) mp[i] = merge_byte(base_va + i, mp[i], p2[i]);
+          }
+        }
+      }
+      ++it1;
+      ++it2;
+    }
+  }
+  return changed;
+}
+
+// ============================================================================
+// StateExpr & ConcolicStateView
+// ============================================================================
+
+std::shared_ptr<StateExpr> StateExpr::make_const(uint64_t val) {
+  auto e = std::make_shared<StateExpr>();
+  e->kind = StateExprKind::Const;
+  e->imm = val;
+  return e;
+}
+
+std::shared_ptr<StateExpr> StateExpr::make_reg(std::string name) {
+  auto e = std::make_shared<StateExpr>();
+  e->kind = StateExprKind::Reg;
+  e->reg_name = std::move(name);
+  return e;
+}
+
+std::shared_ptr<StateExpr> StateExpr::make_mem(std::shared_ptr<StateExpr> addr,
+                                                uint32_t byte_width) {
+  auto e = std::make_shared<StateExpr>();
+  e->kind = StateExprKind::Mem;
+  e->lhs = std::move(addr);
+  e->byte_width = byte_width;
+  return e;
+}
+
+std::shared_ptr<StateExpr> StateExpr::make_bin(StateExprKind kind, std::shared_ptr<StateExpr> a,
+                                                std::shared_ptr<StateExpr> b) {
+  auto e = std::make_shared<StateExpr>();
+  e->kind = kind;
+  e->lhs = std::move(a);
+  e->rhs = std::move(b);
+  return e;
+}
+
+std::optional<uint64_t> ConcolicStateView::eval(const StateExpr& expr) const {
+  switch (expr.kind) {
+    case StateExprKind::Const:
+      return expr.imm;
+    case StateExprKind::Reg:
+      return read_reg(expr.reg_name);
+    case StateExprKind::Mem: {
+      if (!expr.lhs) return std::nullopt;
+      auto addr = eval(*expr.lhs);
+      if (!addr) return std::nullopt;
+      return read_mem(*addr, expr.byte_width);
+    }
+    default: {
+      if (!expr.lhs || !expr.rhs) return std::nullopt;
+      auto a = eval(*expr.lhs);
+      auto b = eval(*expr.rhs);
+      if (!a || !b) return std::nullopt;
+      switch (expr.kind) {
+        case StateExprKind::Add:
+          return *a + *b;
+        case StateExprKind::Sub:
+          return *a - *b;
+        case StateExprKind::And:
+          return *a & *b;
+        case StateExprKind::Or:
+          return *a | *b;
+        case StateExprKind::Xor:
+          return *a ^ *b;
+        case StateExprKind::Shl:
+          return (*b >= 64) ? 0ULL : (*a << *b);
+        case StateExprKind::LShr:
+          return (*b >= 64) ? 0ULL : (*a >> *b);
+        default:
+          return std::nullopt;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Win32 / NTAPI / CRT Arity Table
+// ============================================================================
+
+int lookup_win_api_arity(const std::string& raw_name, int default_arity) {
+  std::string name = raw_name;
+  if (auto bang = name.rfind('!'); bang != std::string::npos) {
+    name = name.substr(bang + 1);
+  }
+  if (auto at = name.find('@'); at != std::string::npos && at > 0) {
+    name = name.substr(0, at);
+  }
+
+  static const std::unordered_map<std::string, int> kArities = {
+      // 0 args
+      {"AreFileApisANSI", 0}, {"GetACP", 0}, {"GetCommandLineA", 0}, {"GetCommandLineW", 0},
+      {"GetConsoleOutputCP", 0}, {"GetCurrentProcess", 0}, {"GetCurrentProcessId", 0},
+      {"GetCurrentThread", 0}, {"GetCurrentThreadId", 0}, {"GetEnvironmentStringsW", 0},
+      {"GetLastError", 0}, {"GetOEMCP", 0}, {"GetProcessHeap", 0}, {"GetTickCount", 0},
+      {"GetTickCount64", 0}, {"GetUserDefaultLCID", 0}, {"GetSystemDefaultLCID", 0},
+      {"IsDebuggerPresent", 0}, {"TlsAlloc", 0}, {"CoUninitialize", 0}, {"GetDesktopWindow", 0},
+      {"GetForegroundWindow", 0}, {"WSAGetLastError", 0}, {"WSACleanup", 0},
+      // 1 arg
+      {"AcquireSRWLockExclusive", 1}, {"AcquireSRWLockShared", 1}, {"CloseHandle", 1},
+      {"DecodePointer", 1}, {"DeleteCriticalSection", 1}, {"DeleteFileA", 1}, {"DeleteFileW", 1},
+      {"EncodePointer", 1}, {"EnterCriticalSection", 1}, {"ExitProcess", 1}, {"FindClose", 1},
+      {"FlsAlloc", 1}, {"FlsFree", 1}, {"FlsGetValue", 1}, {"FlushFileBuffers", 1},
+      {"FreeEnvironmentStringsW", 1}, {"FreeLibrary", 1}, {"GetFileType", 1},
+      {"GetModuleHandleA", 1}, {"GetModuleHandleW", 1}, {"GetStartupInfoW", 1},
+      {"GetStdHandle", 1}, {"GetSystemMetrics", 1}, {"GetSystemTimeAsFileTime", 1},
+      {"GetSystemInfo", 1}, {"GetNativeSystemInfo", 1}, {"GlobalMemoryStatusEx", 1},
+      {"GetSystemPowerStatus", 1}, {"GetLastInputInfo", 1}, {"GetTimeZoneInformation", 1},
+      {"GlobalFree", 1}, {"GlobalLock", 1}, {"GlobalUnlock", 1}, {"InitializeCriticalSection", 1},
+      {"InitializeSListHead", 1}, {"IsProcessorFeaturePresent", 1}, {"IsValidCodePage", 1},
+      {"LeaveCriticalSection", 1}, {"LoadLibraryA", 1}, {"LoadLibraryW", 1}, {"LocalFree", 1},
+      {"OpenClipboard", 1}, {"GetClipboardData", 1}, {"CloseClipboard", 0},
+      {"QueryPerformanceCounter", 1}, {"QueryPerformanceFrequency", 1},
+      {"ReleaseSRWLockExclusive", 1}, {"ReleaseSRWLockShared", 1}, {"RtlCaptureContext", 1},
+      {"SetEndOfFile", 1}, {"SetLastError", 1}, {"SetUnhandledExceptionFilter", 1},
+      {"Sleep", 1}, {"TlsFree", 1}, {"TlsGetValue", 1}, {"UnhandledExceptionFilter", 1},
+      {"GdipDisposeImage", 1}, {"RegCloseKey", 1}, {"CredFree", 1}, {"WinHttpCloseHandle", 1},
+      {"ShellExecuteExW", 1}, {"ShellExecuteExA", 1}, {"malloc", 1}, {"free", 1}, {"strlen", 1},
+      {"wcslen", 1}, {"closesocket", 1},
+      // 2 args
+      {"AddVectoredExceptionHandler", 2}, {"CreateDirectoryA", 2}, {"CreateDirectoryW", 2},
+      {"CreateToolhelp32Snapshot", 2}, {"Process32FirstW", 2}, {"Process32NextW", 2},
+      {"FindFirstFileA", 2}, {"FindFirstFileW", 2}, {"FindNextFileA", 2}, {"FindNextFileW", 2},
+      {"FlsSetValue", 2}, {"GetCPInfo", 2}, {"GetConsoleMode", 2}, {"GetFileSize", 2},
+      {"GetFileSizeEx", 2}, {"GetProcAddress", 2}, {"InitializeCriticalSectionAndSpinCount", 2},
+      {"IsValidLocale", 2}, {"IsWow64Process", 2}, {"RtlPcToFileHeader", 2},
+      {"SetEnvironmentVariableW", 2}, {"SetStdHandle", 2}, {"TerminateProcess", 2},
+      {"TlsSetValue", 2}, {"WaitForSingleObject", 2}, {"CoInitializeEx", 2},
+      {"CreateStreamOnHGlobal", 3}, {"GetKeyboardLayoutList", 2}, {"GetUserNameW", 2},
+      {"GetComputerNameW", 2}, {"WinExec", 2}, {"WSAStartup", 2}, {"calloc", 2}, {"realloc", 2},
+      {"strcmp", 2}, {"wcscmp", 2}, {"strstr", 2},
+      // 3 args
+      {"CreateMutexA", 3}, {"CreateMutexW", 3}, {"EnumProcesses", 3}, {"EnumSystemLocalesW", 3},
+      {"ExpandEnvironmentStringsA", 3}, {"ExpandEnvironmentStringsW", 3},
+      {"GetEnvironmentVariableA", 3}, {"GetEnvironmentVariableW", 3},
+      {"GetFileAttributesExW", 3}, {"GetModuleFileNameA", 3}, {"GetModuleFileNameW", 3},
+      {"GetModuleHandleExW", 3}, {"HeapAlloc", 3}, {"HeapFree", 3}, {"HeapSize", 3},
+      {"InitializeCriticalSectionEx", 3}, {"LoadLibraryExW", 3}, {"OpenProcess", 3},
+      {"RtlLookupFunctionEntry", 3}, {"VirtualFree", 3}, {"GdipCreateBitmapFromHBITMAP", 3},
+      {"MapFileAndCheckSumW", 3}, {"NtUnmapViewOfSection", 2}, {"memcpy", 3}, {"memmove", 3},
+      {"memset", 3}, {"memcmp", 3}, {"strncmp", 3}, {"socket", 3}, {"connect", 3},
+      // 4 args
+      {"CredReadA", 4}, {"CredReadW", 4}, {"EnumDisplayDevicesW", 4},
+      {"GetFileInformationByHandleEx", 4}, {"GetLocaleInfoA", 4}, {"GetLocaleInfoEx", 4},
+      {"GetLocaleInfoW", 4}, {"GetModuleFileNameExW", 4}, {"GetStringTypeW", 4},
+      {"HeapReAlloc", 4}, {"LdrGetDllHandle", 4}, {"LdrGetProcedureAddress", 4},
+      {"LdrLoadDll", 4}, {"MessageBoxA", 4}, {"MessageBoxW", 4}, {"NtCreateDebugObject", 4},
+      {"NtQuerySystemInformation", 4}, {"RaiseException", 4}, {"RtlUnwind", 4},
+      {"SetFileInformationByHandle", 4}, {"SetFilePointer", 4}, {"SetFilePointerEx", 4},
+      {"VirtualAlloc", 4}, {"VirtualProtect", 4}, {"GdipSaveImageToStream", 4},
+      {"WinHttpConnect", 4}, {"WinHttpQueryDataAvailable", 2}, {"WinHttpReadData", 4},
+      {"WinHttpReceiveResponse", 2}, {"WinHttpGetProxyForUrl", 4}, {"send", 4}, {"recv", 4},
+      // 5 args
+      {"CoCreateInstance", 5}, {"CryptAcquireContextA", 5}, {"CryptAcquireContextW", 5},
+      {"NtQueryObject", 5}, {"ReadConsoleW", 5}, {"ReadFile", 5}, {"RegOpenKeyExA", 5},
+      {"RegOpenKeyExW", 5}, {"SHGetFolderPathA", 5}, {"SHGetFolderPathW", 5},
+      {"WinHttpOpen", 5}, {"WinHttpSetCredentials", 6}, {"WriteConsoleW", 5}, {"WriteFile", 5},
+      // 6 args
+      {"CompareStringA", 6}, {"CompareStringW", 6}, {"CreateThread", 6},
+      {"FindFirstFileExA", 6}, {"FindFirstFileExW", 6}, {"GetDateFormatW", 6},
+      {"GetTimeFormatW", 6}, {"LCMapStringW", 6}, {"MultiByteToWideChar", 6},
+      {"NtOpenFile", 6}, {"RegQueryValueExA", 6}, {"RegQueryValueExW", 6}, {"RtlUnwindEx", 6},
+      // 7 args
+      {"CreateFileA", 7}, {"CreateFileW", 7}, {"CryptUnprotectData", 7}, {"DuplicateHandle", 7},
+      {"FormatMessageA", 7}, {"FormatMessageW", 7}, {"NtCreateSection", 7},
+      {"WinHttpOpenRequest", 7}, {"WinHttpSendRequest", 7},
+      // 8 args
+      {"RegEnumKeyExW", 8}, {"RegEnumValueW", 8}, {"RtlVirtualUnwind", 8},
+      {"WideCharToMultiByte", 8},
+      // 9 args
+      {"BitBlt", 9}, {"CoInitializeSecurity", 9}, {"LCMapStringEx", 9},
+      // 10+ args
+      {"CreateProcessA", 10}, {"CreateProcessW", 10}, {"NtMapViewOfSection", 10},
+      {"NtCreateThreadEx", 11}, {"NtQueryDirectoryFile", 11}, {"CreateWindowExW", 12},
+  };
+
+  auto it = kArities.find(name);
+  return (it != kArities.end()) ? it->second : default_arity;
+}
+
+// ============================================================================
+// ConcolicExplorer Internal Engine
+// ============================================================================
+
+namespace {
+
+struct CompactReg {
+  std::string name;
+  uint64_t sleigh_off = 0;
+  uint32_t size = 0;
+  uint32_t compact_off = 0;
+};
+
+struct ConcolicState {
+  std::vector<uint8_t> regs;
+  KnownSet reg_known;
+  SymMemOverlay mem_ov;
+};
+
+struct StateViewImpl final : public ConcolicStateView {
+  const ConcolicState& st;
+  const OverlayMap& base_mem;
+  const std::unordered_map<std::string, std::pair<uint32_t, uint32_t>>& reg_lookup;
+  VA teb_base = 0;
+
+  StateViewImpl(const ConcolicState& s, const OverlayMap& bm,
+                const std::unordered_map<std::string, std::pair<uint32_t, uint32_t>>& rl, VA tb)
+      : st(s), base_mem(bm), reg_lookup(rl), teb_base(tb) {}
+
+  std::optional<uint64_t> read_reg(const std::string& name) const override {
+    auto it = reg_lookup.find(to_upper_ascii(name));
+    if (it == reg_lookup.end()) return std::nullopt;
+    auto [off, sz] = it->second;
+    if (sz > 8 || !st.reg_known.known(off, sz)) return std::nullopt;
+    return load_le_apint(st.regs.data() + off, sz).getZExtValue();
+  }
+
+  std::optional<uint64_t> read_mem(VA va, uint32_t size) const override {
+    if (size == 0 || size > 8) return std::nullopt;
+    uint64_t acc = 0;
+    for (uint32_t i = 0; i < size; ++i) {
+      VA bva = va + i;
+      int16_t ov = st.mem_ov.get(bva);
+      uint8_t b = 0;
+      if (ov != SymMemOverlay::kAbsent) {
+        if (ov < 0) return std::nullopt;
+        b = static_cast<uint8_t>(ov);
+      } else {
+        if (teb_base != 0 && bva >= teb_base && bva < teb_base + 0x2000 &&
+            !base_mem.is_mapped(bva, 1)) {
+          return std::nullopt;
+        }
+        MemoryMutability mut = MemoryMutability::Mutable;
+        auto mb = base_mem.read_byte(bva, &mut);
+        if (!mb || mut == MemoryMutability::Volatile) return std::nullopt;
+        b = *mb;
+      }
+      acc |= static_cast<uint64_t>(b) << (i * 8);
+    }
+    return acc;
+  }
+};
+
+struct NodeKey {
+  VA addr = 0;
+  VA vpc = 0;
+  uint64_t rsp = 0;
+  uint64_t call_ctx = 0;
+
+  bool operator<(const NodeKey& o) const {
+    if (addr != o.addr) return addr < o.addr;
+    if (vpc != o.vpc) return vpc < o.vpc;
+    if (rsp != o.rsp) return rsp < o.rsp;
+    return call_ctx < o.call_ctx;
+  }
+};
+
+enum class SpecialInsnKind : uint8_t {
+  None = 0,
+  Cpuid = 1,
+  Rdtsc = 2,
+  Rdtscp = 3,
+  Trap = 4,
+};
+
+struct CachedInsn {
+  InstructionInfo dis;
+  SpecialInsnKind special = SpecialInsnKind::None;
+  PCodeInsn pcode;
+};
+
+struct CachedBlock {
+  VA start_va = 0;
+  std::vector<CachedInsn> insns;
+  bool valid = false;
+};
+
+struct SymVal {
+  llvm::Value* ir = nullptr;
+  std::optional<llvm::APInt> cval;
+};
+
+class ExplorerSession {
+ public:
+  ExplorerSession(const PEImage& image, Disassembler& disasm, SleighEngine& sleigh,
+                  const OverlayMap& overlay, const ConcolicOptions& opts)
+      : image_(image),
+        disasm_(disasm),
+        sleigh_(sleigh),
+        overlay_(overlay),
+        opts_(opts),
+        arch_(image.arch()),
+        ptr_bytes_(arch_ptr_size(image.arch())),
+        ptr_bits_(arch_ptr_size(image.arch()) * 8) {
+    init_registers();
+    init_iat_and_bounds();
+  }
+
+  ConcolicReport run() {
+    std::string fname = opts_.func_name;
+    if (fname.empty()) {
+      std::ostringstream oss;
+      oss << "sub_" << std::hex << opts_.entry_va;
+      fname = oss.str();
+    }
+
+    auto lm = std::make_unique<LiftedModule>(arch_, fname, opts_.entry_va);
+    ctx_ = &lm->context();
+    mod_ = &lm->module();
+
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    auto* i8_ty = llvm::Type::getInt8Ty(*ctx_);
+
+    // Build standard Karyo ABI signature so PEPatcher & Z3Engine & verify_by_emulation work seamlessly
+    llvm::FunctionType* fty = nullptr;
+    if (arch_ == Arch::X86_64) {
+      fty = llvm::FunctionType::get(iptr_ty, {iptr_ty, iptr_ty, iptr_ty, iptr_ty}, false);
+    } else {
+      fty = llvm::FunctionType::get(iptr_ty, {iptr_ty, iptr_ty}, false);
+    }
+    out_fn_ = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, fname, *mod_);
+    out_fn_->addFnAttr("no-stack-arg-probe");
+    if (arch_ == Arch::X86_64) {
+      out_fn_->getArg(0)->setName("rcx");
+      out_fn_->getArg(1)->setName("rdx");
+      out_fn_->getArg(2)->setName("r8");
+      out_fn_->getArg(3)->setName("r9");
+    } else {
+      out_fn_->getArg(0)->setName("ecx");
+      out_fn_->getArg(1)->setName("edx");
+    }
+
+    entry_bb_ = llvm::BasicBlock::Create(*ctx_, "entry", out_fn_);
+    llvm::IRBuilder<> eb(entry_bb_);
+
+    auto* reg_arr_ty = llvm::ArrayType::get(i8_ty, reg_buf_size_);
+    out_regs_ = eb.CreateAlloca(reg_arr_ty, nullptr, "karyo_regs");
+    out_regs_->setAlignment(llvm::Align(16));
+    eb.CreateMemSet(out_regs_, eb.getInt8(0), reg_buf_size_, llvm::Align(16));
+
+    // Setup promotable memory arenas (user-defined + synthetic concolic stack)
+    arenas_ = opts_.arenas;
+    stack_arena_end_ = opts_.stack_top + (arch_ == Arch::X86_64 ? 0x28ULL : 0x04ULL);
+    if (opts_.fresh_stack && opts_.stack_base < stack_arena_end_) {
+      bool has_stack = false;
+      for (const auto& a : arenas_) {
+        if (opts_.stack_base >= a.base_va && stack_arena_end_ <= a.base_va + a.size) {
+          has_stack = true;
+          break;
+        }
+      }
+      if (!has_stack) {
+        arenas_.push_back(
+            MemoryArenaSpec{"karyo_cstack", opts_.stack_base, stack_arena_end_ - opts_.stack_base});
+      }
+    }
+
+    arena_allocas_.resize(arenas_.size(), nullptr);
+    for (size_t i = 0; i < arenas_.size(); ++i) {
+      if (arenas_[i].size == 0) continue;
+      auto* aty = llvm::ArrayType::get(i8_ty, arenas_[i].size);
+      std::string aname = arenas_[i].name.empty() ? ("karyo_arena_" + std::to_string(i))
+                                                  : sanitize_ident(arenas_[i].name);
+      auto* ai = eb.CreateAlloca(aty, nullptr, aname);
+      ai->setAlignment(llvm::Align(16));
+      arena_allocas_[i] = ai;
+      if (aname == "karyo_cstack" || aname == "stack") {
+        stack_alloca_idx_ = static_cast<int>(i);
+      }
+    }
+
+    // Seed initial architectural state (concrete + symbolic ABI arguments)
+    ConcolicState init_st = build_initial_state(eb);
+
+    VA init_vpc = eval_vpc(init_st);
+    uint64_t init_rsp = track_rsp_for(opts_.entry_va, init_st);
+    uint64_t init_ctx = eval_call_ctx(init_st, opts_.entry_va);
+    NodeKey root_key{opts_.entry_va, init_vpc, init_rsp, init_ctx};
+
+    auto* root_bb = create_node_bb(root_key);
+    node_bb_[root_key] = root_bb;
+    node_entry_state_[root_key] = std::move(init_st);
+    eb.CreateBr(root_bb);
+
+    worklist_.push_back(root_key);
+    in_queue_.insert(root_key);
+
+    while (!worklist_.empty() && rep_.nodes_emitted < opts_.max_nodes) {
+      NodeKey nk = worklist_.front();
+      worklist_.pop_front();
+      in_queue_.erase(nk);
+      if (nk.vpc != 0) seen_vpcs_.insert(nk.vpc);
+      emit_node(nk);
+    }
+    rep_.unique_vstates = static_cast<uint32_t>(seen_vpcs_.size());
+
+    // Seal any unvisited placeholder blocks if `max_nodes` truncated exploration
+    for (auto& BB : *out_fn_) {
+      if (!BB.getTerminator()) {
+        llvm::IRBuilder<> tb(&BB);
+        tb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
+      }
+    }
+
+    if (opts_.optimize) {
+      run_three_round_optimization(*lm);
+    }
+
+    rep_.module = std::move(lm);
+    return std::move(rep_);
+  }
+
+ private:
+  void init_registers() {
+    auto add_reg = [&](const std::string& nm, uint32_t align = 8) {
+      auto vn = sleigh_.register_varnode(nm);
+      if (!vn) return;
+      reg_buf_size_ = (reg_buf_size_ + align - 1) & ~(align - 1);
+      uint32_t coff = reg_buf_size_;
+      reg_buf_size_ += vn->size;
+      compact_regs_.push_back(CompactReg{nm, vn->offset, vn->size, coff});
+      reg_by_name_[to_upper_ascii(nm)] = {coff, vn->size};
+    };
+
+    if (arch_ == Arch::X86_64) {
+      for (const char* r : {"RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP",
+                            "R8",  "R9",  "R10", "R11", "R12", "R13", "R14", "R15", "RIP",
+                            "GS_OFFSET", "FS_OFFSET", "rflags"}) {
+        add_reg(r, 8);
+      }
+      for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7",
+                            "XMM8", "XMM9", "XMM10", "XMM11", "XMM12", "XMM13", "XMM14", "XMM15"}) {
+        add_reg(x, 16);
+      }
+      // Common sub-register aliases for `read_reg` / `initial_regs`
+      auto alias_low = [&](const char* sub, const char* full, uint32_t sz, uint32_t delta = 0) {
+        auto it = reg_by_name_.find(full);
+        if (it != reg_by_name_.end()) reg_by_name_[sub] = {it->second.first + delta, sz};
+      };
+      alias_low("EAX", "RAX", 4); alias_low("AX", "RAX", 2); alias_low("AL", "RAX", 1); alias_low("AH", "RAX", 1, 1);
+      alias_low("EBX", "RBX", 4); alias_low("ECX", "RCX", 4); alias_low("EDX", "RDX", 4);
+      alias_low("ESI", "RSI", 4); alias_low("EDI", "RDI", 4); alias_low("EBP", "RBP", 4); alias_low("ESP", "RSP", 4);
+      alias_low("R8D", "R8", 4);  alias_low("R9D", "R9", 4);  alias_low("R10D", "R10", 4); alias_low("R11D", "R11", 4);
+      alias_low("R12D", "R12", 4); alias_low("R13D", "R13", 4); alias_low("R14D", "R14", 4); alias_low("R15D", "R15", 4);
+    } else {
+      for (const char* r : {"EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP", "ESP", "EIP",
+                            "FS_OFFSET", "GS_OFFSET", "eflags"}) {
+        add_reg(r, 4);
+      }
+      for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7"}) {
+        add_reg(x, 16);
+      }
+    }
+
+    for (const char* fl :
+         {"CF", "PF", "AF", "ZF", "SF", "TF", "IF", "DF", "OF", "NT", "AC", "VIF", "VIP", "ID"}) {
+      add_reg(fl, 1);
+      if (std::strcmp(fl, "CF") == 0 || std::strcmp(fl, "PF") == 0 || std::strcmp(fl, "AF") == 0 ||
+          std::strcmp(fl, "ZF") == 0 || std::strcmp(fl, "SF") == 0 || std::strcmp(fl, "OF") == 0) {
+        if (auto vn = sleigh_.register_varnode(fl)) {
+          flag_sleigh_offsets_.insert(vn->offset);
+        }
+      }
+    }
+
+    // Reserve extra space for any rare on-demand SLEIGH register varnodes
+    dynamic_reg_cursor_ = (reg_buf_size_ + 15) & ~15u;
+    reg_buf_size_ = dynamic_reg_cursor_ + 256;
+
+    sp_reg_name_ = (arch_ == Arch::X86_64) ? "RSP" : "ESP";
+    ret_reg_name_ = (arch_ == Arch::X86_64) ? "RAX" : "EAX";
+  }
+
+  void init_iat_and_bounds() {
+    const auto& imps = image_.imports();
+    for (size_t i = 0; i < imps.size(); ++i) {
+      IATImportBinding b;
+      b.dll = imps[i].dll;
+      b.name = imps[i].name;
+      b.iat_va = imps[i].iat_va;
+      b.synth_va = PEImage::kSyntheticImportBase + i * PEImage::kSyntheticImportStride;
+      b.stdcall_bytes = (arch_ == Arch::X86) ? win32_stdcall_pop_bytes(imps[i].name) : 0;
+      synth_imports_[b.synth_va] = b;
+      iat_imports_[b.iat_va] = b;
+    }
+
+    image_lo_ = image_.image_base();
+    image_hi_ = image_lo_;
+    for (const auto& sec : image_.sections()) {
+      uint64_t end = sec.va + std::max<uint64_t>(sec.virtual_size, sec.raw_size);
+      end = (end + 0xFFFULL) & ~0xFFFULL;
+      if (end > image_hi_) image_hi_ = end;
+      if (has_perm(sec.perm, MemPerm::Exec)) {
+        exec_ranges_.emplace_back(sec.va, end);
+      }
+    }
+  }
+
+  uint32_t resolve_reg_compact_off(uint64_t sleigh_off, uint32_t size) {
+    for (const auto& cr : compact_regs_) {
+      if (sleigh_off >= cr.sleigh_off && (sleigh_off + size) <= (cr.sleigh_off + cr.size)) {
+        return cr.compact_off + static_cast<uint32_t>(sleigh_off - cr.sleigh_off);
+      }
+    }
+    uint64_t key = (sleigh_off << 8) | (size & 0xFF);
+    auto it = dyn_reg_offsets_.find(key);
+    if (it != dyn_reg_offsets_.end()) return it->second;
+    uint32_t off = dynamic_reg_cursor_;
+    if (off + size <= reg_buf_size_) {
+      dynamic_reg_cursor_ += size;
+    }
+    dyn_reg_offsets_[key] = off;
+    return off;
+  }
+
+  ConcolicState build_initial_state(llvm::IRBuilder<>& eb) {
+    ConcolicState st;
+    st.regs.assign(reg_buf_size_, 0);
+    st.reg_known = KnownSet(reg_buf_size_);
+    st.reg_known.mark(0, reg_buf_size_, true);
+
+    auto* i8_ty = eb.getInt8Ty();
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+
+    auto set_concrete_reg = [&](const std::string& nm, uint64_t v) {
+      auto it = reg_by_name_.find(to_upper_ascii(nm));
+      if (it == reg_by_name_.end()) return;
+      auto [off, sz] = it->second;
+      if (sz > 8) return;
+      llvm::APInt ap(sz * 8, v);
+      store_le_apint(st.regs.data() + off, ap, sz);
+      st.reg_known.mark(off, sz, true);
+      auto* rty = llvm::Type::getIntNTy(*ctx_, sz * 8);
+      eb.CreateStore(llvm::ConstantInt::get(rty, ap),
+                     eb.CreateInBoundsGEP(i8_ty, out_regs_, eb.getInt64(off)));
+    };
+
+    if (opts_.fresh_stack) {
+      set_concrete_reg(sp_reg_name_, opts_.stack_top);
+      // Push sentinel return address at `[stack_top]`
+      for (uint32_t b = 0; b < ptr_bytes_; ++b) {
+        uint8_t byte_v = static_cast<uint8_t>((opts_.sentinel_va >> (b * 8)) & 0xFF);
+        st.mem_ov.set(opts_.stack_top + b, byte_v);
+      }
+      if (stack_alloca_idx_ >= 0 &&
+          opts_.stack_top + ptr_bytes_ <=
+              arenas_[stack_alloca_idx_].base_va + arenas_[stack_alloca_idx_].size) {
+        uint64_t rel = opts_.stack_top - arenas_[stack_alloca_idx_].base_va;
+        eb.CreateStore(
+            llvm::ConstantInt::get(iptr_ty, opts_.sentinel_va),
+            eb.CreateInBoundsGEP(i8_ty, arena_allocas_[stack_alloca_idx_], eb.getInt64(rel)));
+      }
+    }
+
+    if (opts_.teb_base != 0) {
+      set_concrete_reg(arch_ == Arch::X86_64 ? "GS_OFFSET" : "FS_OFFSET", opts_.teb_base);
+    }
+
+    for (const auto& [rname, rval] : opts_.initial_regs) {
+      set_concrete_reg(rname, rval);
+    }
+
+    // Mark symbolic input registers & bind LLVM function arguments
+    std::vector<std::string> sym_regs = opts_.symbolic_regs;
+    if (sym_regs.empty()) {
+      if (arch_ == Arch::X86_64) {
+        static const char* kDef64[4] = {"RCX", "RDX", "R8", "R9"};
+        for (uint32_t i = 0; i < std::min<uint32_t>(opts_.num_args, 4); ++i) {
+          sym_regs.emplace_back(kDef64[i]);
+        }
+      } else {
+        static const char* kDef32[2] = {"ECX", "EDX"};
+        for (uint32_t i = 0; i < std::min<uint32_t>(opts_.num_args, 2); ++i) {
+          sym_regs.emplace_back(kDef32[i]);
+        }
+      }
+    }
+
+    auto bind_arg_reg = [&](const char* rname, unsigned arg_idx) {
+      auto it = reg_by_name_.find(rname);
+      if (it == reg_by_name_.end() || arg_idx >= out_fn_->arg_size()) return;
+      auto [off, sz] = it->second;
+      st.reg_known.mark(off, sz, false);
+      eb.CreateStore(out_fn_->getArg(arg_idx),
+                     eb.CreateInBoundsGEP(i8_ty, out_regs_, eb.getInt64(off)));
+    };
+
+    for (const auto& sr : sym_regs) {
+      std::string up = to_upper_ascii(sr);
+      if (arch_ == Arch::X86_64) {
+        if (up == "RCX") { bind_arg_reg("RCX", 0); continue; }
+        if (up == "RDX") { bind_arg_reg("RDX", 1); continue; }
+        if (up == "R8")  { bind_arg_reg("R8", 2);  continue; }
+        if (up == "R9")  { bind_arg_reg("R9", 3);  continue; }
+      } else {
+        if (up == "ECX") { bind_arg_reg("ECX", 0); continue; }
+        if (up == "EDX") { bind_arg_reg("EDX", 1); continue; }
+      }
+      auto it = reg_by_name_.find(up);
+      if (it != reg_by_name_.end()) {
+        st.reg_known.mark(it->second.first, it->second.second, false);
+      }
+    }
+
+    if (opts_.fresh_stack && opts_.symbolic_caller_stack_args) {
+      VA caller_lo = opts_.stack_top + (arch_ == Arch::X86_64 ? 0x28ULL : 0x04ULL);
+      VA caller_hi = opts_.stack_top + (arch_ == Arch::X86_64 ? 0xA8ULL : 0x44ULL);
+      for (VA a = caller_lo; a < caller_hi; ++a) {
+        st.mem_ov.set(a, SymMemOverlay::kCleanSym);
+      }
+    }
+
+    return st;
+  }
+
+  std::optional<uint64_t> read_reg_u64(const ConcolicState& st, const std::string& nm) const {
+    auto it = reg_by_name_.find(to_upper_ascii(nm));
+    if (it == reg_by_name_.end()) return std::nullopt;
+    auto [off, sz] = it->second;
+    if (sz > 8 || !st.reg_known.known(off, sz)) return std::nullopt;
+    return load_le_apint(st.regs.data() + off, sz).getZExtValue();
+  }
+
+  bool read_concrete_mem(VA va, uint32_t size, const ConcolicState& st,
+                         llvm::APInt& out) const {
+    if (size == 0 || size > 16) return false;
+    llvm::APInt acc(size * 8, 0);
+    for (uint32_t i = 0; i < size; ++i) {
+      VA bva = va + i;
+      int16_t ov = st.mem_ov.get(bva);
+      uint8_t b = 0;
+      if (ov != SymMemOverlay::kAbsent) {
+        if (ov < 0) return false;
+        b = static_cast<uint8_t>(ov);
+      } else {
+        if (opts_.teb_base != 0 && bva >= opts_.teb_base && bva < opts_.teb_base + 0x2000 &&
+            !overlay_.is_mapped(bva, 1)) {
+          return false;
+        }
+        MemoryMutability mut = MemoryMutability::Mutable;
+        auto mb = overlay_.read_byte(bva, &mut);
+        if (!mb || mut == MemoryMutability::Volatile) return false;
+        b = *mb;
+      }
+      acc |= (llvm::APInt(size * 8, b) << (i * 8));
+    }
+    out = std::move(acc);
+    return true;
+  }
+
+  VA eval_vpc(const ConcolicState& st) const {
+    if (!opts_.node_key.vpc_expr) return 0;
+    StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base);
+    return view.eval(*opts_.node_key.vpc_expr).value_or(0);
+  }
+
+  uint64_t track_rsp_for(VA next_addr, const ConcolicState& st) const {
+    bool track = opts_.node_key.track_rsp_always ||
+                 in_va_ranges(next_addr, opts_.node_key.track_rsp_in_ranges);
+    if (!track) return 0;
+    return read_reg_u64(st, sp_reg_name_).value_or(0);
+  }
+
+  uint64_t eval_call_ctx(const ConcolicState& st, VA next_addr) const {
+    StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base);
+    uint64_t h = kFnv1aOffset;
+    VA cur_vpc = opts_.node_key.vpc_expr ? view.eval(*opts_.node_key.vpc_expr).value_or(0) : 0;
+
+    bool in_disp = (opts_.node_key.vpc_expr && cur_vpc == 0) ||
+                   in_va_ranges(next_addr, opts_.node_key.dispatcher_ranges);
+
+    auto rsp_opt = read_reg_u64(st, sp_reg_name_);
+    if (in_disp && rsp_opt && opts_.node_key.dispatcher_stack_window > 0 &&
+        *rsp_opt >= opts_.stack_base && *rsp_opt <= stack_arena_end_) {
+      uint64_t rsp = *rsp_opt;
+      uint64_t hi = std::min<uint64_t>(rsp + opts_.node_key.dispatcher_stack_window, opts_.stack_top);
+      uint64_t aligned = (rsp + (ptr_bytes_ - 1)) & ~static_cast<uint64_t>(ptr_bytes_ - 1);
+      for (uint64_t a = aligned; a <= hi; a += ptr_bytes_) {
+        if (auto v = view.read_mem(a, ptr_bytes_)) {
+          bool keep = opts_.node_key.dispatcher_stack_value_ranges.empty()
+                          ? (*v >= image_lo_ && *v < image_hi_)
+                          : in_va_ranges(*v, opts_.node_key.dispatcher_stack_value_ranges);
+          if (keep) {
+            h ^= a;
+            h *= kFnv1aPrime;
+            h ^= *v;
+            h *= kFnv1aPrime;
+          }
+        }
+      }
+    } else {
+      if (opts_.node_key.hash_tos_in_vm_ranges && rsp_opt) {
+        if (auto tos = view.read_mem(*rsp_opt, ptr_bytes_)) {
+          bool in_vm = opts_.call_boundary.vm_ranges.empty()
+                           ? in_va_ranges(*tos, exec_ranges_)
+                           : in_va_ranges(*tos, opts_.call_boundary.vm_ranges);
+          if (in_vm) {
+            h ^= *tos;
+            h *= kFnv1aPrime;
+          }
+        }
+      }
+      for (const auto& ke : opts_.node_key.key_exprs) {
+        if (!ke) continue;
+        if (auto kv = view.eval(*ke)) {
+          h ^= *kv;
+          h *= kFnv1aPrime;
+        }
+      }
+    }
+
+    if (opts_.node_key.custom_key_fn) {
+      h = opts_.node_key.custom_key_fn(view, next_addr, h);
+    }
+    return h;
+  }
+
+  llvm::BasicBlock* create_node_bb(const NodeKey& nk) {
+    std::ostringstream ss;
+    ss << "bb_" << std::hex << nk.addr << "_" << nk.vpc << "_" << (nk.rsp & 0xFFFF) << "_"
+       << (nk.call_ctx & 0xFFFF);
+    return llvm::BasicBlock::Create(*ctx_, ss.str(), out_fn_);
+  }
+
+  const CachedBlock& get_or_lift_block(VA start_va) {
+    auto it = block_cache_.find(start_va);
+    if (it != block_cache_.end()) return it->second;
+
+    CachedBlock cb;
+    cb.start_va = start_va;
+    VA cur = start_va;
+    constexpr size_t kMaxBlockInsns = 256;
+
+    for (size_t i = 0; i < kMaxBlockInsns; ++i) {
+      // Stop on 4-zero-byte padding (`00 00 00 00` -> `add [rax], al` runway)
+      if (auto u32 = overlay_.read_uint(cur, 4); u32 && *u32 == 0) {
+        break;
+      }
+      auto di = disasm_.decode_one(overlay_, cur);
+      if (!di || di->length == 0) break;
+
+      CachedInsn ci;
+      ci.dis = *di;
+      if (di->mnemonic == "int3" || di->mnemonic == "ud2" || di->mnemonic == "hlt") {
+        ci.special = SpecialInsnKind::Trap;
+        cb.insns.push_back(std::move(ci));
+        break;
+      }
+      if (di->mnemonic == "cpuid") {
+        ci.special = SpecialInsnKind::Cpuid;
+      } else if (di->mnemonic == "rdtsc") {
+        ci.special = SpecialInsnKind::Rdtsc;
+      } else if (di->mnemonic == "rdtscp") {
+        ci.special = SpecialInsnKind::Rdtscp;
+      } else {
+        ci.pcode = sleigh_.lift_insn(overlay_, cur);
+      }
+
+      bool term = di->is_branch || di->is_call || di->is_ret;
+      cur += di->length;
+      cb.insns.push_back(std::move(ci));
+      if (term) break;
+    }
+
+    // Intra-block dead-flag & dead-unique elimination (conservatively keeps all flags live at exit
+    // unless block ends in `ret`)
+    if (!cb.insns.empty()) {
+      eliminate_dead_block_temps(cb);
+      cb.valid = true;
+    }
+
+    return block_cache_.emplace(start_va, std::move(cb)).first->second;
+  }
+
+  void eliminate_dead_block_temps(CachedBlock& cb) {
+    struct FlatRef {
+      size_t insn_i;
+      size_t op_i;
+      PCodeOp* op;
+    };
+    std::vector<FlatRef> flat;
+    for (size_t i = 0; i < cb.insns.size(); ++i) {
+      if (cb.insns[i].special != SpecialInsnKind::None) continue;
+      for (size_t j = 0; j < cb.insns[i].pcode.ops.size(); ++j) {
+        flat.push_back({i, j, &cb.insns[i].pcode.ops[j]});
+      }
+    }
+    if (flat.empty()) return;
+
+    // Note: in VMs, `push reg; ret` dispatches to another handler expecting flags preserved unless
+    // overwritten, so ALWAYS assume flags are live at block exit (`live_flags = flag_sleigh_offsets_`)
+    // and only prune overwritten intra-block flags and dead Unique temporaries!
+    std::unordered_set<uint64_t> live_flags = flag_sleigh_offsets_;
+    std::unordered_set<uint64_t> live_uniques;
+    std::vector<bool> keep(flat.size(), true);
+
+    auto is_pure = [](uint32_t opc) {
+      switch (static_cast<ghidra::OpCode>(opc)) {
+        case ghidra::CPUI_STORE:
+        case ghidra::CPUI_BRANCH:
+        case ghidra::CPUI_CBRANCH:
+        case ghidra::CPUI_BRANCHIND:
+        case ghidra::CPUI_CALL:
+        case ghidra::CPUI_CALLIND:
+        case ghidra::CPUI_CALLOTHER:
+        case ghidra::CPUI_RETURN:
+          return false;
+        default:
+          return true;
+      }
+    };
+
+    for (int k = static_cast<int>(flat.size()) - 1; k >= 0; --k) {
+      const PCodeOp& op = *flat[k].op;
+      // Note: intra-instruction CBRANCH/BRANCH inside an instruction (like CMOVcc or lock cmpxchg)
+      // means linear backward liveness across intra-branches could kill a def on one arm; guard against
+      // killing flags/uniques inside instructions that contain intra-instruction branches!
+      const auto& host_ops = cb.insns[flat[k].insn_i].pcode.ops;
+      bool has_intra_br = false;
+      for (const auto& hop : host_ops) {
+        auto hopc = static_cast<ghidra::OpCode>(hop.opcode);
+        if ((hopc == ghidra::CPUI_BRANCH || hopc == ghidra::CPUI_CBRANCH) && !hop.inputs.empty() &&
+            hop.inputs[0].space == VarnodeSpace::Const) {
+          has_intra_br = true;
+          break;
+        }
+      }
+
+      bool dead = false;
+      if (!has_intra_br && is_pure(op.opcode) && op.output.has_value()) {
+        const auto& out = *op.output;
+        if (out.space == VarnodeSpace::Register && flag_sleigh_offsets_.contains(out.offset)) {
+          if (!live_flags.contains(out.offset)) {
+            dead = true;
+          } else {
+            live_flags.erase(out.offset);
+          }
+        } else if (out.space == VarnodeSpace::Unique) {
+          if (!live_uniques.contains(out.offset)) {
+            dead = true;
+          } else {
+            live_uniques.erase(out.offset);
+          }
+        }
+      }
+
+      if (dead) {
+        keep[k] = false;
+        continue;
+      }
+
+      if (has_intra_br) {
+        live_flags.insert(flag_sleigh_offsets_.begin(), flag_sleigh_offsets_.end());
+      }
+      for (const auto& inp : op.inputs) {
+        if (inp.space == VarnodeSpace::Register && flag_sleigh_offsets_.contains(inp.offset)) {
+          live_flags.insert(inp.offset);
+        } else if (inp.space == VarnodeSpace::Unique) {
+          live_uniques.insert(inp.offset);
+        }
+      }
+    }
+
+    for (size_t i = 0; i < cb.insns.size(); ++i) {
+      if (cb.insns[i].special != SpecialInsnKind::None) continue;
+      std::vector<PCodeOp> filtered;
+      filtered.reserve(cb.insns[i].pcode.ops.size());
+      for (size_t k = 0; k < flat.size(); ++k) {
+        if (flat[k].insn_i == i && keep[k]) {
+          filtered.push_back(std::move(*flat[k].op));
+        }
+      }
+      cb.insns[i].pcode.ops = std::move(filtered);
+    }
+  }
+
+  int find_arena_index(VA va, uint32_t sz) const {
+    for (size_t i = 0; i < arenas_.size(); ++i) {
+      if (arena_allocas_[i] && va >= arenas_[i].base_va &&
+          (va - arenas_[i].base_va) + sz <= arenas_[i].size) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
+
+  void enqueue_target(const NodeKey& from_nk, VA next_addr, const ConcolicState& st,
+                      llvm::IRBuilder<>& ir) {
+    VA next_vpc = eval_vpc(st);
+    if (from_nk.vpc != 0 && next_vpc == 0) {
+      rep_.vip_symbolized = true;
+    }
+    uint64_t next_rsp = track_rsp_for(next_addr, st);
+    uint64_t next_ctx = eval_call_ctx(st, next_addr);
+    NodeKey tk{next_addr, next_vpc, next_rsp, next_ctx};
+
+    incoming_edges_[tk][from_nk] = st;
+    outgoing_edges_[from_nk].insert(tk);
+
+    // Compute abstract join over all live incoming edges
+    auto& edges = incoming_edges_[tk];
+    ConcolicState merged = edges.begin()->second;
+    for (auto it = std::next(edges.begin()); it != edges.end(); ++it) {
+      const ConcolicState& es = it->second;
+      for (size_t i = 0; i < merged.reg_known.size(); ++i) {
+        if (merged.reg_known.known(i, 1) &&
+            (!es.reg_known.known(i, 1) || merged.regs[i] != es.regs[i])) {
+          merged.reg_known.mark(i, 1, false);
+        }
+      }
+      merged.mem_ov.merge_from(es.mem_ov, overlay_);
+    }
+
+    auto bb_it = node_bb_.find(tk);
+    if (bb_it == node_bb_.end()) {
+      llvm::BasicBlock* nbb = create_node_bb(tk);
+      node_bb_[tk] = nbb;
+      node_entry_state_[tk] = std::move(merged);
+      if (in_queue_.insert(tk).second) worklist_.push_back(tk);
+      ir.CreateBr(nbb);
+    } else {
+      ConcolicState& prev = node_entry_state_[tk];
+      bool changed = (prev.mem_ov != merged.mem_ov);
+      if (!changed) {
+        for (size_t i = 0; i < prev.reg_known.size(); ++i) {
+          bool pk = prev.reg_known.known(i, 1);
+          bool mk = merged.reg_known.known(i, 1);
+          if (pk != mk || (pk && prev.regs[i] != merged.regs[i])) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (changed && node_revisits_[tk] < opts_.max_node_revisits) {
+        prev = std::move(merged);
+        ++node_revisits_[tk];
+        ++rep_.merge_widens;
+        if (in_queue_.insert(tk).second) worklist_.push_back(tk);
+      }
+      ir.CreateBr(bb_it->second);
+    }
+  }
+
+  struct ExecStep {
+    size_t insn_idx = 0;
+    size_t op_idx = 0;
+    llvm::BasicBlock* dst_bb = nullptr;
+    ConcolicState st;
+    std::unordered_map<uint64_t, SymVal> uniques;
+    llvm::DenseMap<uint32_t, std::pair<uint32_t, llvm::Value*>> reg_ssa_cache;
+  };
+
+  void invalidate_reg_cache(ExecStep& s, uint32_t off, uint32_t sz) {
+    llvm::SmallVector<uint32_t, 4> del;
+    for (const auto& [k, pair] : s.reg_ssa_cache) {
+      uint32_t esz = pair.first;
+      if (k < off + sz && off < k + esz) del.push_back(k);
+    }
+    for (uint32_t k : del) s.reg_ssa_cache.erase(k);
+  }
+
+  llvm::Value* load_reg_arg(const ExecStep& s, const char* rname, llvm::IRBuilder<>& ir) {
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    auto it = reg_by_name_.find(rname);
+    if (it == reg_by_name_.end()) return llvm::ConstantInt::get(iptr_ty, 0);
+    auto [off, sz] = it->second;
+    if (s.st.reg_known.known(off, sz)) {
+      return llvm::ConstantInt::get(*ctx_, load_le_apint(s.st.regs.data() + off, sz));
+    }
+    auto cit = s.reg_ssa_cache.find(off);
+    if (cit != s.reg_ssa_cache.end() && cit->second.first == sz) {
+      return cit->second.second;
+    }
+    return ir.CreateLoad(iptr_ty, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
+  }
+
+  std::vector<VA> collect_stack_sync_slots(const ConcolicState& st,
+                                           const std::vector<VA>& ptr_args,
+                                           VA rsp_at_call) const {
+    std::vector<VA> slots;
+    if (!opts_.fresh_stack || stack_alloca_idx_ < 0 || opts_.call_boundary.stack_out_param_sync_bytes == 0) {
+      return slots;
+    }
+    for (VA base_va : ptr_args) {
+      if (base_va < rsp_at_call || base_va >= opts_.stack_top) continue;
+      for (uint64_t off = 0; off < opts_.call_boundary.stack_out_param_sync_bytes;
+           off += ptr_bytes_) {
+        VA slot_va = base_va + off;
+        if (slot_va + ptr_bytes_ > opts_.stack_top) break;
+        llvm::APInt cur_v;
+        if (read_concrete_mem(slot_va, ptr_bytes_, st, cur_v)) {
+          uint64_t cv = cur_v.getZExtValue();
+          bool looks_like_code_or_ctx =
+              (cv == opts_.sentinel_va) || (cv >= image_lo_ && cv < image_hi_) ||
+              (find_arena_index(cv, 1) >= 0 && find_arena_index(cv, 1) != stack_alloca_idx_);
+          if (looks_like_code_or_ctx) break;
+        }
+        if (std::find(slots.begin(), slots.end(), slot_va) == slots.end()) {
+          slots.push_back(slot_va);
+        }
+      }
+    }
+    return slots;
+  }
+
+  void flush_stack_sync_slots(const ConcolicState& st, const std::vector<VA>& slots,
+                              llvm::IRBuilder<>& ir) {
+    if (slots.empty() || stack_alloca_idx_ < 0) return;
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    auto* fn_ty = llvm::FunctionType::get(ir.getVoidTy(), {iptr_ty, iptr_ty}, false);
+    auto wr_fn = mod_->getOrInsertFunction("__karyo_ext_stack_write", fn_ty);
+
+    for (VA sva : slots) {
+      if (!st.mem_ov.has_dirty_in_range(sva, ptr_bytes_)) continue;
+      uint64_t rel = sva - arenas_[stack_alloca_idx_].base_va;
+      auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[stack_alloca_idx_],
+                                       ir.getInt64(rel));
+      auto* cur_v = ir.CreateLoad(iptr_ty, gep);
+      ir.CreateCall(wr_fn, {llvm::ConstantInt::get(iptr_ty, sva), cur_v});
+    }
+  }
+
+  void reload_stack_sync_slots(ConcolicState& st, const std::vector<VA>& slots,
+                               llvm::IRBuilder<>& ir) {
+    if (slots.empty() || stack_alloca_idx_ < 0) return;
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    auto* fn_ty = llvm::FunctionType::get(iptr_ty, {iptr_ty}, false);
+    auto rd_fn = mod_->getOrInsertFunction("__karyo_ext_stack_read", fn_ty);
+    if (auto* fdecl = llvm::dyn_cast<llvm::Function>(rd_fn.getCallee())) {
+      fdecl->setOnlyReadsMemory();
+      fdecl->setDoesNotThrow();
+      fdecl->setWillReturn();
+    }
+
+    for (VA sva : slots) {
+      for (uint32_t b = 0; b < ptr_bytes_; ++b) {
+        st.mem_ov.set(sva + b, SymMemOverlay::kCleanSym);
+      }
+      auto* opaque = ir.CreateCall(rd_fn, {llvm::ConstantInt::get(iptr_ty, sva)});
+      uint64_t rel = sva - arenas_[stack_alloca_idx_].base_va;
+      auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[stack_alloca_idx_],
+                                       ir.getInt64(rel));
+      ir.CreateStore(opaque, gep);
+    }
+  }
+
+  enum class TargetKind {
+    SentinelExit,
+    NoopHelper,
+    ExternalCall,
+    InternalCode,
+    IndirectCall,
+  };
+
+  TargetKind classify_target(const ConcolicState& st, bool has_target, VA target,
+                             bool is_call_or_jmp_out, std::string& out_sym, int& out_arity,
+                             uint32_t& out_stdcall_pop) const {
+    out_sym.clear();
+    out_arity = (arch_ == Arch::X86_64) ? 4 : 2;
+    out_stdcall_pop = 0;
+
+    if (!has_target) return TargetKind::IndirectCall;
+    if (target == opts_.sentinel_va) return TargetKind::SentinelExit;
+    if (opts_.call_boundary.noop_vas.contains(target)) return TargetKind::NoopHelper;
+
+    StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base);
+    if (opts_.call_boundary.custom_call_fn) {
+      if (auto custom = opts_.call_boundary.custom_call_fn(view, target)) {
+        out_sym = custom->first;
+        out_arity = custom->second;
+        return TargetKind::ExternalCall;
+      }
+    }
+
+    if (auto cit = opts_.call_boundary.custom_symbols.find(target);
+        cit != opts_.call_boundary.custom_symbols.end()) {
+      out_sym = cit->second.first;
+      out_arity = cit->second.second;
+      return TargetKind::ExternalCall;
+    }
+
+    if (auto iit = synth_imports_.find(target); iit != synth_imports_.end()) {
+      out_sym = "__karyo_iat_" + iit->second.name;
+      out_arity = lookup_win_api_arity(iit->second.name, 4);
+      out_stdcall_pop = iit->second.stdcall_bytes;
+      return TargetKind::ExternalCall;
+    }
+
+    // Self-recursion (`target == entry_va` after initial entry)
+    VA entry_lo = opts_.call_boundary.entry_va ? opts_.call_boundary.entry_va : opts_.entry_va;
+    VA entry_hi = opts_.call_boundary.entry_end_va;
+    bool in_entry_body = (entry_hi > entry_lo) ? (target > entry_lo && target < entry_hi)
+                                               : (target > entry_lo && target < entry_lo + 0x400);
+    if (is_call_or_jmp_out && target == entry_lo) {
+      std::ostringstream ss;
+      ss << "__karyo_va_" << std::hex << target;
+      out_sym = ss.str();
+      out_arity = static_cast<int>(opts_.num_args);
+      return TargetKind::ExternalCall;
+    }
+
+    if (in_va_ranges(target, opts_.call_boundary.native_call_ranges) && !in_entry_body) {
+      std::ostringstream ss;
+      ss << "__karyo_va_" << std::hex << target;
+      out_sym = ss.str();
+      out_arity = 4;
+      return TargetKind::ExternalCall;
+    }
+
+    bool in_vm = opts_.call_boundary.vm_ranges.empty()
+                     ? in_va_ranges(target, exec_ranges_)
+                     : (in_va_ranges(target, opts_.call_boundary.vm_ranges) || in_entry_body);
+    if (in_vm && overlay_.is_mapped(target, 1)) {
+      return TargetKind::InternalCode;
+    }
+    if (in_va_ranges(target, exec_ranges_) && overlay_.is_mapped(target, 1)) {
+      if (!opts_.call_boundary.vm_ranges.empty()) {
+        std::ostringstream ss;
+        ss << "__karyo_va_" << std::hex << target;
+        out_sym = ss.str();
+        out_arity = 4;
+        return TargetKind::ExternalCall;
+      }
+      return TargetKind::InternalCode;
+    }
+    return TargetKind::IndirectCall;
+  }
+
+  void pop_and_continue_after_call(ExecStep& s, const NodeKey& nk, llvm::Value* call_res,
+                                   uint32_t extra_pop, llvm::IRBuilder<>& ir) {
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    auto sp_opt = read_reg_u64(s.st, sp_reg_name_);
+    llvm::APInt ret_ap;
+    if (sp_opt && read_concrete_mem(*sp_opt, ptr_bytes_, s.st, ret_ap)) {
+      VA ret_addr = ret_ap.getZExtValue();
+      uint64_t new_sp = *sp_opt + ptr_bytes_ + extra_pop;
+      auto [sp_off, sp_sz] = reg_by_name_.at(sp_reg_name_);
+      store_le_apint(s.st.regs.data() + sp_off, llvm::APInt(sp_sz * 8, new_sp), sp_sz);
+      s.st.reg_known.mark(sp_off, sp_sz, true);
+      invalidate_reg_cache(s, sp_off, sp_sz);
+      ir.CreateStore(llvm::ConstantInt::get(iptr_ty, new_sp),
+                     ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(sp_off)));
+      if (ret_addr == opts_.sentinel_va) {
+        ++rep_.vm_exits;
+        ir.CreateRet(call_res);
+      } else {
+        enqueue_target(nk, ret_addr, s.st, ir);
+      }
+    } else {
+      ++rep_.vm_exits;
+      ir.CreateRet(call_res);
+    }
+  }
+
+  void emit_external_call(ExecStep& s, const std::string& sym_name, int arity,
+                          uint32_t stdcall_pop, const NodeKey& nk, llvm::IRBuilder<>& ir) {
+    ++rep_.external_calls;
+    if (arity < 0 || arity > 12) arity = 4;
+
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    VA sp_at_call = read_reg_u64(s.st, sp_reg_name_).value_or(0);
+
+    std::vector<llvm::Type*> arg_tys(static_cast<size_t>(arity), iptr_ty);
+    auto* ext_ty = llvm::FunctionType::get(iptr_ty, arg_tys, false);
+    auto ext_fn = mod_->getOrInsertFunction(sym_name, ext_ty);
+
+    std::vector<llvm::Value*> call_args;
+    std::vector<VA> stack_ptr_args;
+
+    static const char* kWin64Regs[4] = {"RCX", "RDX", "R8", "R9"};
+    for (int a = 0; a < arity; ++a) {
+      if (arch_ == Arch::X86_64 && a < 4) {
+        llvm::Value* av = load_reg_arg(s, kWin64Regs[a], ir);
+        call_args.push_back(av);
+        if (auto cv = read_reg_u64(s.st, kWin64Regs[a])) {
+          if (*cv >= sp_at_call && *cv < opts_.stack_top) stack_ptr_args.push_back(*cv);
+        }
+      } else {
+        uint64_t slot_va =
+            (arch_ == Arch::X86_64)
+                ? (sp_at_call + 0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL)
+                : (sp_at_call + 0x04ULL + static_cast<uint64_t>(a) * 4ULL);
+        llvm::APInt sv;
+        if (sp_at_call && read_concrete_mem(slot_va, ptr_bytes_, s.st, sv)) {
+          uint64_t u = sv.getZExtValue();
+          call_args.push_back(llvm::ConstantInt::get(iptr_ty, u));
+          if (u >= sp_at_call && u < opts_.stack_top) stack_ptr_args.push_back(u);
+        } else if (sp_at_call && find_arena_index(slot_va, ptr_bytes_) >= 0) {
+          int aidx = find_arena_index(slot_va, ptr_bytes_);
+          uint64_t rel = slot_va - arenas_[aidx].base_va;
+          auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
+          call_args.push_back(ir.CreateLoad(iptr_ty, gep));
+        } else {
+          auto* ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, slot_va),
+                                        llvm::PointerType::get(*ctx_, kTargetAS));
+          call_args.push_back(ir.CreateLoad(iptr_ty, ptr));
+        }
+      }
+    }
+
+    auto sync_slots = collect_stack_sync_slots(s.st, stack_ptr_args, sp_at_call);
+    flush_stack_sync_slots(s.st, sync_slots, ir);
+
+    llvm::Value* res = ir.CreateCall(ext_fn, call_args);
+
+    // Store return value in RAX/EAX and clobber volatile caller-saved GPRs in concrete state!
+    auto mark_sym_reg = [&](const char* rname) {
+      auto it = reg_by_name_.find(rname);
+      if (it == reg_by_name_.end()) return;
+      s.st.reg_known.mark(it->second.first, it->second.second, false);
+      invalidate_reg_cache(s, it->second.first, it->second.second);
+    };
+    if (arch_ == Arch::X86_64) {
+      for (const char* vr : {"RAX", "RCX", "RDX", "R8", "R9", "R10", "R11"}) mark_sym_reg(vr);
+    } else {
+      for (const char* vr : {"EAX", "ECX", "EDX"}) mark_sym_reg(vr);
+    }
+    for (const char* fl : {"CF", "PF", "AF", "ZF", "SF", "OF"}) mark_sym_reg(fl);
+
+    auto [ret_off, ret_sz] = reg_by_name_.at(ret_reg_name_);
+    ir.CreateStore(res, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(ret_off)));
+    s.reg_ssa_cache[ret_off] = {ret_sz, res};
+
+    reload_stack_sync_slots(s.st, sync_slots, ir);
+    pop_and_continue_after_call(s, nk, res, stdcall_pop, ir);
+  }
+
+  void emit_indirect_call(ExecStep& s, llvm::Value* target_val, const NodeKey& nk,
+                          llvm::IRBuilder<>& ir) {
+    ++rep_.external_calls;
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    auto* cty =
+        llvm::FunctionType::get(iptr_ty, {iptr_ty, iptr_ty, iptr_ty, iptr_ty, iptr_ty}, false);
+    auto ind_fn = mod_->getOrInsertFunction("karyo.call_indirect", cty);
+
+    VA sp_at_call = read_reg_u64(s.st, sp_reg_name_).value_or(0);
+    std::vector<VA> ptr_args;
+    if (arch_ == Arch::X86_64) {
+      for (const char* rn : {"RCX", "RDX", "R8", "R9"}) {
+        if (auto cv = read_reg_u64(s.st, rn)) ptr_args.push_back(*cv);
+      }
+    }
+    auto sync_slots = collect_stack_sync_slots(s.st, ptr_args, sp_at_call);
+    flush_stack_sync_slots(s.st, sync_slots, ir);
+
+    llvm::Value* a0 = load_reg_arg(s, arch_ == Arch::X86_64 ? "RCX" : "ECX", ir);
+    llvm::Value* a1 = load_reg_arg(s, arch_ == Arch::X86_64 ? "RDX" : "EDX", ir);
+    llvm::Value* a2 = load_reg_arg(s, arch_ == Arch::X86_64 ? "R8" : "EAX", ir);
+    llvm::Value* a3 = load_reg_arg(s, arch_ == Arch::X86_64 ? "R9" : "EBX", ir);
+    llvm::Value* res = ir.CreateCall(ind_fn, {target_val, a0, a1, a2, a3});
+
+    auto mark_sym_reg = [&](const char* rname) {
+      auto it = reg_by_name_.find(rname);
+      if (it == reg_by_name_.end()) return;
+      s.st.reg_known.mark(it->second.first, it->second.second, false);
+      invalidate_reg_cache(s, it->second.first, it->second.second);
+    };
+    if (arch_ == Arch::X86_64) {
+      for (const char* vr : {"RAX", "RCX", "RDX", "R8", "R9", "R10", "R11"}) mark_sym_reg(vr);
+    } else {
+      for (const char* vr : {"EAX", "ECX", "EDX"}) mark_sym_reg(vr);
+    }
+
+    auto [ret_off, ret_sz] = reg_by_name_.at(ret_reg_name_);
+    ir.CreateStore(res, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(ret_off)));
+    s.reg_ssa_cache[ret_off] = {ret_sz, res};
+
+    reload_stack_sync_slots(s.st, sync_slots, ir);
+    pop_and_continue_after_call(s, nk, res, 0, ir);
+  }
+
+  void handle_control_transfer(ExecStep& s, const SymVal& target_sv, bool is_call,
+                               const NodeKey& nk, llvm::IRBuilder<>& ir) {
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    VA target = target_sv.cval ? target_sv.cval->getZExtValue() : 0;
+    bool has_target = target_sv.cval.has_value();
+
+    if (auto fit = opts_.call_boundary.force_succ.find(nk.addr);
+        fit != opts_.call_boundary.force_succ.end()) {
+      target = fit->second;
+      has_target = true;
+    }
+
+    std::string sym_name;
+    int arity = 4;
+    uint32_t stdcall_pop = 0;
+    TargetKind kind = classify_target(s.st, has_target, target, /*is_call_or_jmp_out=*/true,
+                                      sym_name, arity, stdcall_pop);
+
+    switch (kind) {
+      case TargetKind::SentinelExit: {
+        ++rep_.vm_exits;
+        llvm::Value* rv = load_reg_arg(s, ret_reg_name_.c_str(), ir);
+        ir.CreateRet(rv);
+        break;
+      }
+      case TargetKind::NoopHelper: {
+        // Stack-probing helper like `__chkstk`: preserves all GPRs including RAX!
+        llvm::Value* rv = load_reg_arg(s, ret_reg_name_.c_str(), ir);
+        pop_and_continue_after_call(s, nk, rv, 0, ir);
+        break;
+      }
+      case TargetKind::ExternalCall: {
+        emit_external_call(s, sym_name, arity, stdcall_pop, nk, ir);
+        break;
+      }
+      case TargetKind::InternalCode: {
+        enqueue_target(nk, target, s.st, ir);
+        break;
+      }
+      case TargetKind::IndirectCall: {
+        if (is_call || (read_reg_u64(s.st, sp_reg_name_).has_value())) {
+          // Check if `[RSP]` holds a concrete return address (either `call reg` or VMEXIT `jmp reg`
+          // with pushed re-entry stub!)
+          auto sp_opt = read_reg_u64(s.st, sp_reg_name_);
+          llvm::APInt tos;
+          if (sp_opt && read_concrete_mem(*sp_opt, ptr_bytes_, s.st, tos)) {
+            VA ret_va = tos.getZExtValue();
+            if (ret_va == opts_.sentinel_va || (ret_va >= image_lo_ && ret_va < image_hi_)) {
+              emit_indirect_call(s, target_sv.ir, nk, ir);
+              break;
+            }
+          }
+        }
+        auto* jty = llvm::FunctionType::get(ir.getVoidTy(), {iptr_ty, iptr_ty}, false);
+        auto jfn = mod_->getOrInsertFunction("karyo.jump_indirect", jty);
+        ir.CreateCall(jfn, {target_sv.ir, llvm::ConstantInt::get(iptr_ty, nk.addr)});
+        ir.CreateRet(load_reg_arg(s, ret_reg_name_.c_str(), ir));
+        break;
+      }
+    }
+  }
+
+  void emit_node(const NodeKey& nk) {
+    ++rep_.nodes_emitted;
+    llvm::BasicBlock* dst_bb = node_bb_[nk];
+
+    for (const auto& old_tk : outgoing_edges_[nk]) {
+      incoming_edges_[old_tk].erase(nk);
+    }
+    outgoing_edges_[nk].clear();
+
+    // Clear previous instructions if re-emitted after merge widening
+    while (!dst_bb->empty()) {
+      auto& inst = dst_bb->back();
+      if (!inst.getType()->isVoidTy()) {
+        inst.replaceAllUsesWith(llvm::PoisonValue::get(inst.getType()));
+      }
+      inst.eraseFromParent();
+    }
+
+    const CachedBlock& blk = get_or_lift_block(nk.addr);
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    if (!blk.valid || blk.insns.empty()) {
+      llvm::IRBuilder<> ir(dst_bb);
+      ir.CreateRet(llvm::ConstantInt::get(iptr_ty, static_cast<uint64_t>(-1)));
+      return;
+    }
+
+    std::vector<ExecStep> stack;
+    {
+      ExecStep s0;
+      s0.insn_idx = 0;
+      s0.op_idx = 0;
+      s0.dst_bb = dst_bb;
+      s0.st = node_entry_state_[nk];
+      stack.push_back(std::move(s0));
+    }
+
+    while (!stack.empty()) {
+      ExecStep s = std::move(stack.back());
+      stack.pop_back();
+      llvm::IRBuilder<> ir(s.dst_bb);
+
+      auto coerce_sv = [&](const SymVal& sv, unsigned dst_bits) -> SymVal {
+        auto* dst_ty = llvm::Type::getIntNTy(*ctx_, dst_bits);
+        if (sv.cval) {
+          llvm::APInt c = *sv.cval;
+          if (c.getBitWidth() < dst_bits) c = c.zext(dst_bits);
+          else if (c.getBitWidth() > dst_bits) c = c.trunc(dst_bits);
+          return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
+        }
+        llvm::Value* v = sv.ir;
+        if (v->getType() != dst_ty) {
+          unsigned sb = v->getType()->getIntegerBitWidth();
+          v = (sb < dst_bits) ? ir.CreateZExt(v, dst_ty) : ir.CreateTrunc(v, dst_ty);
+        }
+        return SymVal{v, std::nullopt};
+      };
+
+      auto mem_load = [&](const SymVal& addr_sv, uint32_t sz) -> SymVal {
+        unsigned bits = sz * 8;
+        auto* ty = llvm::Type::getIntNTy(*ctx_, bits);
+        if (addr_sv.cval) {
+          VA va = addr_sv.cval->getZExtValue();
+          llvm::APInt cv;
+          if (read_concrete_mem(va, sz, s.st, cv)) {
+            return SymVal{llvm::ConstantInt::get(*ctx_, cv), cv};
+          }
+          // Caller stack argument (`[entry_rsp + 0x28..]` on x64, `[entry_esp + 4..]` on x86)
+          VA caller_lo = opts_.stack_top + (arch_ == Arch::X86_64 ? 0x28ULL : 0x04ULL);
+          VA caller_hi = opts_.stack_top + 0x200ULL;
+          if (opts_.fresh_stack && va >= caller_lo && va + sz <= caller_hi) {
+            llvm::Function* fn_aora = llvm::Intrinsic::getDeclaration(
+                mod_, llvm::Intrinsic::addressofreturnaddress, {llvm::PointerType::get(*ctx_, 0)});
+            llvm::Value* base_p = ir.CreateCall(fn_aora, {});
+            llvm::Value* base_i = ir.CreatePtrToInt(base_p, iptr_ty);
+            llvm::Value* arg_i =
+                ir.CreateAdd(base_i, llvm::ConstantInt::get(iptr_ty, va - opts_.stack_top));
+            llvm::Value* arg_p = ir.CreateIntToPtr(arg_i, llvm::PointerType::get(*ctx_, kTargetAS));
+            return SymVal{ir.CreateLoad(ty, arg_p), std::nullopt};
+          }
+          // TEB segment load (`gs:[off]` on x64, `fs:[off]` on x86)
+          if (opts_.teb_base != 0 && va >= opts_.teb_base && va + sz <= opts_.teb_base + 0x2000) {
+            unsigned seg_as = (arch_ == Arch::X86_64) ? kX64GsAS : kX86FsAS;
+            auto* seg_ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, va - opts_.teb_base),
+                                              llvm::PointerType::get(*ctx_, seg_as));
+            return SymVal{ir.CreateAlignedLoad(ty, seg_ptr, llvm::Align(1)), std::nullopt};
+          }
+          int aidx = find_arena_index(va, sz);
+          if (aidx >= 0) {
+            uint64_t rel = va - arenas_[aidx].base_va;
+            auto* gep =
+                ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
+            return SymVal{ir.CreateLoad(ty, gep), std::nullopt};
+          }
+        }
+        llvm::Value* ptr = ir.CreateIntToPtr(addr_sv.ir, llvm::PointerType::get(*ctx_, kTargetAS));
+        return SymVal{ir.CreateLoad(ty, ptr), std::nullopt};
+      };
+
+      auto mem_store = [&](const SymVal& addr_sv, const SymVal& val_sv, uint32_t sz) {
+        if (addr_sv.cval) {
+          VA va = addr_sv.cval->getZExtValue();
+          if (val_sv.cval) {
+            for (uint32_t b = 0; b < sz; ++b) {
+              uint8_t byte_v =
+                  static_cast<uint8_t>(val_sv.cval->lshr(b * 8).trunc(8).getZExtValue());
+              s.st.mem_ov.set(va + b, byte_v);
+            }
+          } else {
+            for (uint32_t b = 0; b < sz; ++b) {
+              s.st.mem_ov.set(va + b, SymMemOverlay::kDirtySym);
+            }
+          }
+          if (opts_.teb_base != 0 && va >= opts_.teb_base && va + sz <= opts_.teb_base + 0x2000) {
+            unsigned seg_as = (arch_ == Arch::X86_64) ? kX64GsAS : kX86FsAS;
+            auto* seg_ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, va - opts_.teb_base),
+                                              llvm::PointerType::get(*ctx_, seg_as));
+            ir.CreateAlignedStore(val_sv.ir, seg_ptr, llvm::Align(1));
+            return;
+          }
+          int aidx = find_arena_index(va, sz);
+          if (aidx >= 0) {
+            uint64_t rel = va - arenas_[aidx].base_va;
+            auto* gep =
+                ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
+            ir.CreateStore(val_sv.ir, gep);
+            return;
+          }
+        }
+        llvm::Value* ptr = ir.CreateIntToPtr(addr_sv.ir, llvm::PointerType::get(*ctx_, kTargetAS));
+        ir.CreateStore(val_sv.ir, ptr);
+      };
+
+      auto read_vn = [&](const PCodeVarnode& vn) -> SymVal {
+        unsigned bits = vn.size * 8;
+        auto* ty = llvm::Type::getIntNTy(*ctx_, bits);
+        switch (vn.space) {
+          case VarnodeSpace::Const: {
+            llvm::APInt c(bits, vn.offset);
+            return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
+          }
+          case VarnodeSpace::Unique: {
+            uint64_t key = (vn.offset << 8) | (vn.size & 0xFF);
+            auto it = s.uniques.find(key);
+            if (it != s.uniques.end()) return coerce_sv(it->second, bits);
+            llvm::APInt z(bits, 0);
+            return SymVal{llvm::ConstantInt::get(*ctx_, z), z};
+          }
+          case VarnodeSpace::Register: {
+            uint32_t coff = resolve_reg_compact_off(vn.offset, vn.size);
+            if (s.st.reg_known.known(coff, vn.size)) {
+              llvm::APInt c = load_le_apint(s.st.regs.data() + coff, vn.size);
+              return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
+            }
+            auto cit = s.reg_ssa_cache.find(coff);
+            if (cit != s.reg_ssa_cache.end() && cit->second.first >= vn.size) {
+              llvm::Value* cached = cit->second.second;
+              if (cached->getType() != ty) cached = ir.CreateTrunc(cached, ty);
+              return SymVal{cached, std::nullopt};
+            }
+            auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(coff));
+            llvm::Value* ld = ir.CreateLoad(ty, gep);
+            s.reg_ssa_cache[coff] = {vn.size, ld};
+            return SymVal{ld, std::nullopt};
+          }
+          case VarnodeSpace::Ram: {
+            llvm::APInt addr_ap(ptr_bits_, vn.offset);
+            SymVal asv{llvm::ConstantInt::get(*ctx_, addr_ap), addr_ap};
+            return mem_load(asv, vn.size);
+          }
+          default: {
+            llvm::APInt z(bits, 0);
+            return SymVal{llvm::ConstantInt::get(*ctx_, z), z};
+          }
+        }
+      };
+
+      auto write_vn = [&](const PCodeVarnode& vn, const SymVal& raw_sv) {
+        SymVal sv = coerce_sv(raw_sv, vn.size * 8);
+        switch (vn.space) {
+          case VarnodeSpace::Unique: {
+            uint64_t key = (vn.offset << 8) | (vn.size & 0xFF);
+            s.uniques[key] = sv;
+            break;
+          }
+          case VarnodeSpace::Register: {
+            uint32_t coff = resolve_reg_compact_off(vn.offset, vn.size);
+            if (sv.cval) {
+              store_le_apint(s.st.regs.data() + coff, *sv.cval, vn.size);
+              s.st.reg_known.mark(coff, vn.size, true);
+            } else {
+              s.st.reg_known.mark(coff, vn.size, false);
+            }
+            invalidate_reg_cache(s, coff, vn.size);
+            s.reg_ssa_cache[coff] = {vn.size, sv.ir};
+            auto idx_rip = reg_by_name_.find(arch_ == Arch::X86_64 ? "RIP" : "EIP");
+            if (idx_rip == reg_by_name_.end() || coff != idx_rip->second.first) {
+              auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(coff));
+              ir.CreateStore(sv.ir, gep);
+            }
+            break;
+          }
+          case VarnodeSpace::Ram: {
+            llvm::APInt addr_ap(ptr_bits_, vn.offset);
+            SymVal asv{llvm::ConstantInt::get(*ctx_, addr_ap), addr_ap};
+            mem_store(asv, sv, vn.size);
+            break;
+          }
+          default:
+            break;
+        }
+      };
+
+      bool forked_or_terminated = false;
+
+      for (; s.insn_idx < blk.insns.size() && !forked_or_terminated; ++s.insn_idx, s.op_idx = 0) {
+        const CachedInsn& cinsn = blk.insns[s.insn_idx];
+        VA insn_next_va = cinsn.dis.va + cinsn.dis.length;
+        bool has_more_insns = (s.insn_idx + 1 < blk.insns.size());
+
+        if (s.op_idx == 0) {
+          s.uniques.clear();
+        }
+
+        if (cinsn.special == SpecialInsnKind::Trap) {
+          ir.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
+          forked_or_terminated = true;
+          break;
+        }
+
+        if (cinsn.special == SpecialInsnKind::Cpuid) {
+          auto* i32_ty = ir.getInt32Ty();
+          auto* ret_ty = llvm::StructType::get(*ctx_, {i32_ty, i32_ty, i32_ty, i32_ty});
+          auto* fn_ty = llvm::FunctionType::get(ret_ty, {i32_ty, i32_ty}, false);
+          auto cpuid_fn = mod_->getOrInsertFunction("karyo.x86.cpuid", fn_ty);
+
+          auto load_low32 = [&](const char* rname) -> llvm::Value* {
+            auto [off, _] = reg_by_name_.at(rname);
+            if (s.st.reg_known.known(off, 4)) {
+              return llvm::ConstantInt::get(*ctx_, load_le_apint(s.st.regs.data() + off, 4));
+            }
+            return ir.CreateLoad(
+                i32_ty, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
+          };
+          auto store_zext32 = [&](const char* rname, llvm::Value* v32) {
+            auto [off, sz] = reg_by_name_.at(rname);
+            s.st.reg_known.mark(off, sz, false);
+            invalidate_reg_cache(s, off, sz);
+            llvm::Value* ext = (sz == 8) ? ir.CreateZExt(v32, ir.getInt64Ty()) : v32;
+            s.reg_ssa_cache[off] = {sz, ext};
+            ir.CreateStore(ext, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
+          };
+
+          llvm::Value* res = ir.CreateCall(
+              cpuid_fn, {load_low32(arch_ == Arch::X86_64 ? "RAX" : "EAX"),
+                         load_low32(arch_ == Arch::X86_64 ? "RCX" : "ECX")});
+          store_zext32(arch_ == Arch::X86_64 ? "RAX" : "EAX", ir.CreateExtractValue(res, 0));
+          store_zext32(arch_ == Arch::X86_64 ? "RBX" : "EBX", ir.CreateExtractValue(res, 1));
+          store_zext32(arch_ == Arch::X86_64 ? "RCX" : "ECX", ir.CreateExtractValue(res, 2));
+          store_zext32(arch_ == Arch::X86_64 ? "RDX" : "EDX", ir.CreateExtractValue(res, 3));
+          continue;
+        }
+
+        if (cinsn.special == SpecialInsnKind::Rdtsc || cinsn.special == SpecialInsnKind::Rdtscp) {
+          auto* fn_ty = llvm::FunctionType::get(ir.getInt64Ty(), {}, false);
+          auto tsc_fn = mod_->getOrInsertFunction("karyo.x86.rdtsc", fn_ty);
+          llvm::Value* tsc = ir.CreateCall(tsc_fn, {});
+          auto store_zext32 = [&](const char* rname, llvm::Value* v32) {
+            auto [off, sz] = reg_by_name_.at(rname);
+            s.st.reg_known.mark(off, sz, false);
+            invalidate_reg_cache(s, off, sz);
+            llvm::Value* ext = (sz == 8) ? ir.CreateZExt(v32, ir.getInt64Ty()) : v32;
+            s.reg_ssa_cache[off] = {sz, ext};
+            ir.CreateStore(ext, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
+          };
+          store_zext32(arch_ == Arch::X86_64 ? "RAX" : "EAX", ir.CreateTrunc(tsc, ir.getInt32Ty()));
+          store_zext32(arch_ == Arch::X86_64 ? "RDX" : "EDX",
+                       ir.CreateTrunc(ir.CreateLShr(tsc, 32), ir.getInt32Ty()));
+          if (cinsn.special == SpecialInsnKind::Rdtscp) {
+            store_zext32(arch_ == Arch::X86_64 ? "RCX" : "ECX", ir.getInt32(0));
+          }
+          continue;
+        }
+
+        const auto& ops = cinsn.pcode.ops;
+        for (; s.op_idx < ops.size(); ++s.op_idx) {
+          const PCodeOp& op = ops[s.op_idx];
+          auto opc = static_cast<ghidra::OpCode>(op.opcode);
+
+          auto eval_bin = [&](auto ap_fn, auto ir_fn) {
+            SymVal a = read_vn(op.inputs[0]);
+            unsigned bw = a.ir->getType()->getIntegerBitWidth();
+            SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+            if ((opc == ghidra::CPUI_INT_XOR || opc == ghidra::CPUI_INT_SUB) && a.ir == b.ir) {
+              llvm::APInt z(bw, 0);
+              write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
+              return;
+            }
+            if (a.cval && b.cval) {
+              llvm::APInt r = ap_fn(*a.cval, *b.cval);
+              write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              return;
+            }
+            write_vn(*op.output, SymVal{ir_fn(a.ir, b.ir), std::nullopt});
+          };
+
+          auto eval_cmp = [&](llvm::CmpInst::Predicate pred) {
+            SymVal a = read_vn(op.inputs[0]);
+            unsigned bw = a.ir->getType()->getIntegerBitWidth();
+            SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+            unsigned out_bits = op.output->size * 8;
+            if (a.cval && b.cval) {
+              bool r = llvm::ICmpInst::compare(*a.cval, *b.cval, pred);
+              llvm::APInt rv(out_bits, r ? 1 : 0);
+              write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, rv), rv});
+              return;
+            }
+            llvm::Value* cmp = ir.CreateICmp(pred, a.ir, b.ir);
+            write_vn(*op.output,
+                     SymVal{ir.CreateZExt(cmp, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt});
+          };
+
+          switch (opc) {
+            case ghidra::CPUI_COPY:
+              write_vn(*op.output, read_vn(op.inputs[0]));
+              break;
+
+            case ghidra::CPUI_LOAD: {
+              SymVal addr = coerce_sv(read_vn(op.inputs[1]), ptr_bits_);
+              write_vn(*op.output, mem_load(addr, op.output->size));
+              break;
+            }
+
+            case ghidra::CPUI_STORE: {
+              SymVal addr = coerce_sv(read_vn(op.inputs[1]), ptr_bits_);
+              SymVal val = read_vn(op.inputs[2]);
+              mem_store(addr, val, op.inputs[2].size);
+              break;
+            }
+
+            case ghidra::CPUI_INT_ADD:
+              eval_bin([](const auto& a, const auto& b) { return a + b; },
+                       [&](auto* a, auto* b) { return ir.CreateAdd(a, b); });
+              break;
+            case ghidra::CPUI_INT_SUB:
+              eval_bin([](const auto& a, const auto& b) { return a - b; },
+                       [&](auto* a, auto* b) { return ir.CreateSub(a, b); });
+              break;
+            case ghidra::CPUI_INT_MULT:
+              eval_bin([](const auto& a, const auto& b) { return a * b; },
+                       [&](auto* a, auto* b) { return ir.CreateMul(a, b); });
+              break;
+            case ghidra::CPUI_INT_DIV:
+              eval_bin([](const auto& a, const auto& b) { return b.isZero() ? a : a.udiv(b); },
+                       [&](auto* a, auto* b) { return ir.CreateUDiv(a, b); });
+              break;
+            case ghidra::CPUI_INT_SDIV:
+              eval_bin([](const auto& a, const auto& b) { return b.isZero() ? a : a.sdiv(b); },
+                       [&](auto* a, auto* b) { return ir.CreateSDiv(a, b); });
+              break;
+            case ghidra::CPUI_INT_REM:
+              eval_bin([](const auto& a, const auto& b) { return b.isZero() ? a : a.urem(b); },
+                       [&](auto* a, auto* b) { return ir.CreateURem(a, b); });
+              break;
+            case ghidra::CPUI_INT_SREM:
+              eval_bin([](const auto& a, const auto& b) { return b.isZero() ? a : a.srem(b); },
+                       [&](auto* a, auto* b) { return ir.CreateSRem(a, b); });
+              break;
+            case ghidra::CPUI_INT_AND:
+              eval_bin([](const auto& a, const auto& b) { return a & b; },
+                       [&](auto* a, auto* b) { return ir.CreateAnd(a, b); });
+              break;
+            case ghidra::CPUI_INT_OR:
+              eval_bin([](const auto& a, const auto& b) { return a | b; },
+                       [&](auto* a, auto* b) { return ir.CreateOr(a, b); });
+              break;
+            case ghidra::CPUI_INT_XOR:
+              eval_bin([](const auto& a, const auto& b) { return a ^ b; },
+                       [&](auto* a, auto* b) { return ir.CreateXor(a, b); });
+              break;
+            case ghidra::CPUI_INT_LEFT: {
+              SymVal a = read_vn(op.inputs[0]);
+              unsigned bw = a.ir->getType()->getIntegerBitWidth();
+              SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+              if (a.cval && b.cval) {
+                uint64_t sh = b.cval->getLimitedValue(bw);
+                llvm::APInt r = (sh >= bw) ? llvm::APInt(bw, 0) : a.cval->shl(static_cast<unsigned>(sh));
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                write_vn(*op.output, SymVal{ir.CreateShl(a.ir, b.ir), std::nullopt});
+              }
+              break;
+            }
+            case ghidra::CPUI_INT_RIGHT: {
+              SymVal a = read_vn(op.inputs[0]);
+              unsigned bw = a.ir->getType()->getIntegerBitWidth();
+              SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+              if (a.cval && b.cval) {
+                uint64_t sh = b.cval->getLimitedValue(bw);
+                llvm::APInt r = (sh >= bw) ? llvm::APInt(bw, 0) : a.cval->lshr(static_cast<unsigned>(sh));
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                write_vn(*op.output, SymVal{ir.CreateLShr(a.ir, b.ir), std::nullopt});
+              }
+              break;
+            }
+            case ghidra::CPUI_INT_SRIGHT: {
+              SymVal a = read_vn(op.inputs[0]);
+              unsigned bw = a.ir->getType()->getIntegerBitWidth();
+              SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+              if (a.cval && b.cval) {
+                uint64_t sh = b.cval->getLimitedValue(bw);
+                llvm::APInt r = (sh >= bw) ? (a.cval->isNegative() ? llvm::APInt::getAllOnes(bw)
+                                                                   : llvm::APInt(bw, 0))
+                                           : a.cval->ashr(static_cast<unsigned>(sh));
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                write_vn(*op.output, SymVal{ir.CreateAShr(a.ir, b.ir), std::nullopt});
+              }
+              break;
+            }
+            case ghidra::CPUI_INT_2COMP: {
+              SymVal a = read_vn(op.inputs[0]);
+              if (a.cval) {
+                llvm::APInt r = -(*a.cval);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                write_vn(*op.output, SymVal{ir.CreateNeg(a.ir), std::nullopt});
+              }
+              break;
+            }
+            case ghidra::CPUI_INT_NEGATE: {
+              SymVal a = read_vn(op.inputs[0]);
+              if (a.cval) {
+                llvm::APInt r = ~(*a.cval);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                write_vn(*op.output, SymVal{ir.CreateNot(a.ir), std::nullopt});
+              }
+              break;
+            }
+            case ghidra::CPUI_INT_ZEXT: {
+              SymVal a = read_vn(op.inputs[0]);
+              unsigned out_bits = op.output->size * 8;
+              if (a.cval) {
+                llvm::APInt r = a.cval->zextOrTrunc(out_bits);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                write_vn(*op.output,
+                         SymVal{ir.CreateZExtOrTrunc(a.ir, llvm::Type::getIntNTy(*ctx_, out_bits)),
+                                std::nullopt});
+              }
+              break;
+            }
+            case ghidra::CPUI_INT_SEXT: {
+              SymVal a = read_vn(op.inputs[0]);
+              unsigned out_bits = op.output->size * 8;
+              if (a.cval) {
+                llvm::APInt r = a.cval->sextOrTrunc(out_bits);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                write_vn(*op.output,
+                         SymVal{ir.CreateSExtOrTrunc(a.ir, llvm::Type::getIntNTy(*ctx_, out_bits)),
+                                std::nullopt});
+              }
+              break;
+            }
+
+            case ghidra::CPUI_INT_EQUAL:
+              eval_cmp(llvm::CmpInst::ICMP_EQ);
+              break;
+            case ghidra::CPUI_INT_NOTEQUAL:
+              eval_cmp(llvm::CmpInst::ICMP_NE);
+              break;
+            case ghidra::CPUI_INT_LESS:
+              eval_cmp(llvm::CmpInst::ICMP_ULT);
+              break;
+            case ghidra::CPUI_INT_LESSEQUAL:
+              eval_cmp(llvm::CmpInst::ICMP_ULE);
+              break;
+            case ghidra::CPUI_INT_SLESS:
+              eval_cmp(llvm::CmpInst::ICMP_SLT);
+              break;
+            case ghidra::CPUI_INT_SLESSEQUAL:
+              eval_cmp(llvm::CmpInst::ICMP_SLE);
+              break;
+
+            case ghidra::CPUI_INT_CARRY:
+            case ghidra::CPUI_INT_SCARRY:
+            case ghidra::CPUI_INT_SBORROW: {
+              SymVal a = read_vn(op.inputs[0]);
+              unsigned bw = a.ir->getType()->getIntegerBitWidth();
+              SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+              unsigned out_bits = op.output->size * 8;
+              if (a.cval && b.cval) {
+                bool ov = false;
+                if (opc == ghidra::CPUI_INT_CARRY) (void)a.cval->uadd_ov(*b.cval, ov);
+                else if (opc == ghidra::CPUI_INT_SCARRY) (void)a.cval->sadd_ov(*b.cval, ov);
+                else (void)a.cval->ssub_ov(*b.cval, ov);
+                llvm::APInt r(out_bits, ov ? 1 : 0);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                auto iid = (opc == ghidra::CPUI_INT_CARRY)
+                               ? llvm::Intrinsic::uadd_with_overflow
+                               : (opc == ghidra::CPUI_INT_SCARRY ? llvm::Intrinsic::sadd_with_overflow
+                                                                 : llvm::Intrinsic::ssub_with_overflow);
+                auto* ov_s = ir.CreateBinaryIntrinsic(iid, a.ir, b.ir);
+                llvm::Value* cf = ir.CreateExtractValue(ov_s, 1);
+                write_vn(*op.output,
+                         SymVal{ir.CreateZExt(cf, llvm::Type::getIntNTy(*ctx_, out_bits)),
+                                std::nullopt});
+              }
+              break;
+            }
+
+            case ghidra::CPUI_BOOL_NEGATE: {
+              SymVal a = read_vn(op.inputs[0]);
+              unsigned out_bits = op.output->size * 8;
+              if (a.cval) {
+                llvm::APInt r(out_bits, a.cval->isZero() ? 1 : 0);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                llvm::Value* z = ir.CreateICmpEQ(a.ir, llvm::ConstantInt::get(a.ir->getType(), 0));
+                write_vn(*op.output,
+                         SymVal{ir.CreateZExt(z, llvm::Type::getIntNTy(*ctx_, out_bits)),
+                                std::nullopt});
+              }
+              break;
+            }
+
+            case ghidra::CPUI_BOOL_AND:
+            case ghidra::CPUI_BOOL_OR:
+            case ghidra::CPUI_BOOL_XOR: {
+              SymVal a = read_vn(op.inputs[0]);
+              SymVal b = read_vn(op.inputs[1]);
+              unsigned out_bits = op.output->size * 8;
+              if (a.cval && b.cval) {
+                bool ba = !a.cval->isZero();
+                bool bb = !b.cval->isZero();
+                bool br = (opc == ghidra::CPUI_BOOL_AND)
+                              ? (ba && bb)
+                              : (opc == ghidra::CPUI_BOOL_OR ? (ba || bb) : (ba != bb));
+                llvm::APInt r(out_bits, br ? 1 : 0);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                llvm::Value* ba = ir.CreateICmpNE(a.ir, llvm::ConstantInt::get(a.ir->getType(), 0));
+                llvm::Value* bb = ir.CreateICmpNE(b.ir, llvm::ConstantInt::get(b.ir->getType(), 0));
+                llvm::Value* res = (opc == ghidra::CPUI_BOOL_AND)
+                                       ? ir.CreateAnd(ba, bb)
+                                       : (opc == ghidra::CPUI_BOOL_OR ? ir.CreateOr(ba, bb)
+                                                                      : ir.CreateXor(ba, bb));
+                write_vn(*op.output,
+                         SymVal{ir.CreateZExt(res, llvm::Type::getIntNTy(*ctx_, out_bits)),
+                                std::nullopt});
+              }
+              break;
+            }
+
+            case ghidra::CPUI_SUBPIECE: {
+              SymVal v = read_vn(op.inputs[0]);
+              uint64_t low_byte = op.inputs[1].offset;
+              unsigned out_bits = op.output->size * 8;
+              if (v.cval) {
+                llvm::APInt shifted =
+                    (low_byte * 8 >= v.cval->getBitWidth())
+                        ? llvm::APInt(v.cval->getBitWidth(), 0)
+                        : v.cval->lshr(static_cast<unsigned>(low_byte * 8));
+                llvm::APInt r = shifted.zextOrTrunc(out_bits);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                llvm::Value* iv = v.ir;
+                if (low_byte > 0) {
+                  iv = ir.CreateLShr(iv, llvm::ConstantInt::get(iv->getType(), low_byte * 8));
+                }
+                write_vn(*op.output,
+                         SymVal{ir.CreateZExtOrTrunc(iv, llvm::Type::getIntNTy(*ctx_, out_bits)),
+                                std::nullopt});
+              }
+              break;
+            }
+
+            case ghidra::CPUI_PIECE: {
+              SymVal hi = read_vn(op.inputs[0]);
+              SymVal lo = read_vn(op.inputs[1]);
+              unsigned out_bits = op.output->size * 8;
+              unsigned shift_bits = op.inputs[1].size * 8;
+              if (hi.cval && lo.cval) {
+                llvm::APInt r = (hi.cval->zextOrTrunc(out_bits) << shift_bits) |
+                                lo.cval->zextOrTrunc(out_bits);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                auto* out_ty = llvm::Type::getIntNTy(*ctx_, out_bits);
+                llvm::Value* hv = ir.CreateZExtOrTrunc(hi.ir, out_ty);
+                llvm::Value* lv = ir.CreateZExtOrTrunc(lo.ir, out_ty);
+                write_vn(*op.output,
+                         SymVal{ir.CreateOr(ir.CreateShl(hv, llvm::ConstantInt::get(out_ty, shift_bits)), lv),
+                                std::nullopt});
+              }
+              break;
+            }
+
+            case ghidra::CPUI_POPCOUNT: {
+              SymVal v = read_vn(op.inputs[0]);
+              unsigned out_bits = op.output->size * 8;
+              if (v.cval) {
+                llvm::APInt r(out_bits, v.cval->popcount());
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                llvm::Value* pc = ir.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, v.ir);
+                write_vn(*op.output,
+                         SymVal{ir.CreateZExtOrTrunc(pc, llvm::Type::getIntNTy(*ctx_, out_bits)),
+                                std::nullopt});
+              }
+              break;
+            }
+
+            case ghidra::CPUI_LZCOUNT: {
+              SymVal v = read_vn(op.inputs[0]);
+              unsigned out_bits = op.output->size * 8;
+              if (v.cval) {
+                llvm::APInt r(out_bits, v.cval->countl_zero());
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else {
+                llvm::Function* ctlz = llvm::Intrinsic::getDeclaration(
+                    mod_, llvm::Intrinsic::ctlz, {v.ir->getType()});
+                llvm::Value* lz = ir.CreateCall(ctlz, {v.ir, ir.getFalse()});
+                write_vn(*op.output,
+                         SymVal{ir.CreateZExtOrTrunc(lz, llvm::Type::getIntNTy(*ctx_, out_bits)),
+                                std::nullopt});
+              }
+              break;
+            }
+
+            case ghidra::CPUI_BRANCH: {
+              if (op.inputs[0].space == VarnodeSpace::Const) {
+                int64_t rel = static_cast<int64_t>(op.inputs[0].offset);
+                int64_t tidx = static_cast<int64_t>(s.op_idx) + rel;
+                if (tidx >= 0 && static_cast<size_t>(tidx) < ops.size()) {
+                  s.op_idx = static_cast<size_t>(tidx) - 1;  // loop will ++s.op_idx
+                  break;
+                }
+                if (static_cast<size_t>(tidx) >= ops.size()) {
+                  s.op_idx = ops.size();
+                  break;
+                }
+              }
+              VA target = op.inputs[0].offset;
+              if (target == insn_next_va && has_more_insns) {
+                s.op_idx = ops.size();
+                break;
+              }
+              llvm::APInt tap(ptr_bits_, target);
+              handle_control_transfer(s, SymVal{llvm::ConstantInt::get(*ctx_, tap), tap},
+                                      /*is_call=*/false, nk, ir);
+              forked_or_terminated = true;
+              break;
+            }
+
+            case ghidra::CPUI_CBRANCH: {
+              SymVal cond_sv = read_vn(op.inputs[1]);
+              if (cond_sv.cval) {
+                bool taken = !cond_sv.cval->isZero();
+                if (!taken) break;
+                if (op.inputs[0].space == VarnodeSpace::Const) {
+                  int64_t rel = static_cast<int64_t>(op.inputs[0].offset);
+                  int64_t tidx = static_cast<int64_t>(s.op_idx) + rel;
+                  if (tidx >= 0 && static_cast<size_t>(tidx) < ops.size()) {
+                    s.op_idx = static_cast<size_t>(tidx) - 1;
+                    break;
+                  }
+                  s.op_idx = ops.size();
+                  break;
+                }
+                VA target = op.inputs[0].offset;
+                if (target == insn_next_va && has_more_insns) {
+                  s.op_idx = ops.size();
+                  break;
+                }
+                llvm::APInt tap(ptr_bits_, target);
+                handle_control_transfer(s, SymVal{llvm::ConstantInt::get(*ctx_, tap), tap},
+                                        /*is_call=*/false, nk, ir);
+                forked_or_terminated = true;
+                break;
+              }
+
+              // Symbolic branch condition -> fork execution frame cleanly!
+              llvm::Value* cond_i1 =
+                  ir.CreateICmpNE(cond_sv.ir, llvm::ConstantInt::get(cond_sv.ir->getType(), 0));
+              auto* t_bb = llvm::BasicBlock::Create(*ctx_, "forkT", out_fn_);
+              auto* f_bb = llvm::BasicBlock::Create(*ctx_, "forkF", out_fn_);
+              ir.CreateCondBr(cond_i1, t_bb, f_bb);
+
+              if (op.inputs[0].space == VarnodeSpace::Const) {
+                int64_t rel = static_cast<int64_t>(op.inputs[0].offset);
+                int64_t tidx = static_cast<int64_t>(s.op_idx) + rel;
+                ExecStep ft = s;
+                ft.dst_bb = t_bb;
+                ft.reg_ssa_cache.clear();
+                if (tidx >= 0 && static_cast<size_t>(tidx) < ops.size()) {
+                  ft.op_idx = static_cast<size_t>(tidx);
+                } else {
+                  ft.insn_idx = s.insn_idx + 1;
+                  ft.op_idx = 0;
+                }
+                ExecStep ff = std::move(s);
+                ff.dst_bb = f_bb;
+                ff.reg_ssa_cache.clear();
+                ff.op_idx += 1;
+                stack.push_back(std::move(ff));
+                stack.push_back(std::move(ft));
+              } else {
+                VA target = op.inputs[0].offset;
+                if (target == insn_next_va && has_more_insns) {
+                  // Intra-block conditional skip to next instruction (`CMOVcc`!)
+                  ExecStep ft = s;
+                  ft.dst_bb = t_bb;
+                  ft.reg_ssa_cache.clear();
+                  ft.insn_idx = s.insn_idx + 1;
+                  ft.op_idx = 0;
+
+                  ExecStep ff = std::move(s);
+                  ff.dst_bb = f_bb;
+                  ff.reg_ssa_cache.clear();
+                  ff.op_idx += 1;
+                  stack.push_back(std::move(ff));
+                  stack.push_back(std::move(ft));
+                } else {
+                  // End-of-block conditional jump (`Jcc target` vs `insn_next_va`)
+                  llvm::IRBuilder<> irt(t_bb);
+                  llvm::APInt tap(ptr_bits_, target);
+                  ExecStep ft = s;
+                  ft.dst_bb = t_bb;
+                  ft.reg_ssa_cache.clear();
+                  handle_control_transfer(ft, SymVal{llvm::ConstantInt::get(*ctx_, tap), tap},
+                                          /*is_call=*/false, nk, irt);
+
+                  llvm::IRBuilder<> irf(f_bb);
+                  llvm::APInt fap(ptr_bits_, insn_next_va);
+                  ExecStep ff = std::move(s);
+                  ff.dst_bb = f_bb;
+                  ff.reg_ssa_cache.clear();
+                  handle_control_transfer(ff, SymVal{llvm::ConstantInt::get(*ctx_, fap), fap},
+                                          /*is_call=*/false, nk, irf);
+                }
+              }
+              forked_or_terminated = true;
+              break;
+            }
+
+            case ghidra::CPUI_BRANCHIND: {
+              SymVal target = coerce_sv(read_vn(op.inputs[0]), ptr_bits_);
+              handle_control_transfer(s, target, /*is_call=*/false, nk, ir);
+              forked_or_terminated = true;
+              break;
+            }
+
+            case ghidra::CPUI_CALL: {
+              // Note: SLEIGH's `CALL` already decremented RSP and stored `insn_next_va` at `[RSP]`!
+              llvm::APInt tap(ptr_bits_, op.inputs[0].offset);
+              handle_control_transfer(s, SymVal{llvm::ConstantInt::get(*ctx_, tap), tap},
+                                      /*is_call=*/true, nk, ir);
+              forked_or_terminated = true;
+              break;
+            }
+
+            case ghidra::CPUI_CALLIND: {
+              // Note: SLEIGH's `CALLIND` already decremented RSP and stored `insn_next_va` at `[RSP]`!
+              SymVal target = coerce_sv(read_vn(op.inputs[0]), ptr_bits_);
+              handle_control_transfer(s, target, /*is_call=*/true, nk, ir);
+              forked_or_terminated = true;
+              break;
+            }
+
+            case ghidra::CPUI_RETURN: {
+              // Note: SLEIGH's `RET` already popped `[RSP]` into `op.inputs[0]` (`RIP`/`EIP`) and
+              // incremented `RSP`!
+              SymVal target = coerce_sv(read_vn(op.inputs[0]), ptr_bits_);
+              if (!target.cval || target.cval->getZExtValue() == opts_.sentinel_va) {
+                ++rep_.vm_exits;
+                ir.CreateRet(load_reg_arg(s, ret_reg_name_.c_str(), ir));
+              } else {
+                VA dst = target.cval->getZExtValue();
+                enqueue_target(nk, dst, s.st, ir);
+              }
+              forked_or_terminated = true;
+              break;
+            }
+
+            case ghidra::CPUI_CALLOTHER: {
+              uint32_t uidx = !op.inputs.empty() ? static_cast<uint32_t>(op.inputs[0].offset) : 0;
+              std::string uname = sleigh_.userop_name(uidx);
+              if (uname == "LOCK" || uname == "UNLOCK" || uname == "MFENCE" || uname == "SFENCE" ||
+                  uname == "LFENCE" || uname == "PAUSE") {
+                break;
+              }
+              std::vector<llvm::Value*> args;
+              std::vector<llvm::Type*> arg_tys;
+              for (size_t k = 1; k < op.inputs.size(); ++k) {
+                SymVal v = read_vn(op.inputs[k]);
+                args.push_back(v.ir);
+                arg_tys.push_back(v.ir->getType());
+              }
+              llvm::Type* rty = op.output.has_value()
+                                    ? llvm::Type::getIntNTy(*ctx_, op.output->size * 8)
+                                    : ir.getVoidTy();
+              auto* cty = llvm::FunctionType::get(rty, arg_tys, false);
+              auto callee = mod_->getOrInsertFunction("karyo.intrinsic." + uname, cty);
+              llvm::Value* cres = ir.CreateCall(callee, args);
+              if (op.output.has_value()) {
+                write_vn(*op.output, SymVal{cres, std::nullopt});
+              }
+              break;
+            }
+
+            default: {
+              std::string uname = std::string("karyo.pcode.") + SleighEngine::opcode_name(op.opcode);
+              std::vector<llvm::Value*> args;
+              std::vector<llvm::Type*> arg_tys;
+              for (const auto& inp : op.inputs) {
+                SymVal v = read_vn(inp);
+                args.push_back(v.ir);
+                arg_tys.push_back(v.ir->getType());
+              }
+              llvm::Type* rty = op.output.has_value()
+                                    ? llvm::Type::getIntNTy(*ctx_, op.output->size * 8)
+                                    : ir.getVoidTy();
+              auto* cty = llvm::FunctionType::get(rty, arg_tys, false);
+              auto callee = mod_->getOrInsertFunction(uname, cty);
+              llvm::Value* res = ir.CreateCall(callee, args);
+              if (op.output.has_value()) {
+                write_vn(*op.output, SymVal{res, std::nullopt});
+              }
+              break;
+            }
+          }
+          if (forked_or_terminated) break;
+        }
+      }
+
+      // Fallthrough at end of sequential non-branching block
+      if (!forked_or_terminated && !s.dst_bb->getTerminator()) {
+        VA fall_va = blk.insns.back().dis.va + blk.insns.back().dis.length;
+        enqueue_target(nk, fall_va, s.st, ir);
+      }
+    }
+  }
+
+  void remap_ext_stack_helpers_and_frame(LiftedModule& lm) {
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    auto* i8_ty = llvm::Type::getInt8Ty(*ctx_);
+    auto* target_ptr_ty = llvm::PointerType::get(*ctx_, kTargetAS);
+
+    // 1. Replace `__karyo_ext_stack_read(va)` / `__karyo_ext_stack_write(va, val)` with `addrspace(1)`
+    // loads/stores
+    std::vector<llvm::CallInst*> helper_calls;
+    for (auto& BB : *out_fn_) {
+      for (auto& I : BB) {
+        if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
+          if (auto* cf = ci->getCalledFunction()) {
+            llvm::StringRef nm = cf->getName();
+            if (nm == "__karyo_ext_stack_read" || nm == "__karyo_ext_stack_write") {
+              helper_calls.push_back(ci);
+            }
+          }
+        }
+      }
+    }
+    for (auto* ci : helper_calls) {
+      llvm::IRBuilder<> B(ci);
+      if (ci->getCalledFunction()->getName() == "__karyo_ext_stack_read") {
+        llvm::Value* p = B.CreateIntToPtr(ci->getArgOperand(0), target_ptr_ty);
+        llvm::Value* ld = B.CreateLoad(iptr_ty, p);
+        ci->replaceAllUsesWith(ld);
+      } else {
+        llvm::Value* p = B.CreateIntToPtr(ci->getArgOperand(0), target_ptr_ty);
+        B.CreateStore(ci->getArgOperand(1), p);
+      }
+      ci->eraseFromParent();
+    }
+    if (auto* rd = mod_->getFunction("__karyo_ext_stack_read"); rd && rd->use_empty()) {
+      rd->eraseFromParent();
+    }
+    if (auto* wr = mod_->getFunction("__karyo_ext_stack_write"); wr && wr->use_empty()) {
+      wr->eraseFromParent();
+    }
+
+    // 2. If any synthetic stack addresses `[stack_base, stack_top)` survived SROA (e.g., stack
+    // out-parameter buffers passed by pointer to Win32 APIs), materialize a compact local stack
+    // alloca `%karyo_local_frame` so compiled COFF code uses real runtime stack memory!
+    if (opts_.fresh_stack && opts_.stack_base < opts_.stack_top) {
+      std::set<VA> live_stack_vas;
+      for (auto& BB : *out_fn_) {
+        for (auto& I : BB) {
+          for (unsigned oi = 0; oi < I.getNumOperands(); ++oi) {
+            llvm::Value* opv = I.getOperand(oi);
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(opv)) {
+              if (ci->getBitWidth() <= 64) {
+                uint64_t v = ci->getZExtValue();
+                if (v >= opts_.stack_base && v < opts_.stack_top) {
+                  live_stack_vas.insert(v);
+                }
+              }
+            } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(opv)) {
+              if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
+                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
+                  uint64_t v = ci->getZExtValue();
+                  if (v >= opts_.stack_base && v < opts_.stack_top) {
+                    live_stack_vas.insert(v);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (!live_stack_vas.empty()) {
+        VA frame_lo = (*live_stack_vas.begin()) & ~0xFULL;
+        VA frame_hi = ((*live_stack_vas.rbegin()) + 64ULL + 0xFULL) & ~0xFULL;
+        uint64_t frame_sz = frame_hi - frame_lo;
+
+        llvm::IRBuilder<> eb(&out_fn_->getEntryBlock(), out_fn_->getEntryBlock().getFirstInsertionPt());
+        auto* frame_ty = llvm::ArrayType::get(i8_ty, frame_sz);
+        auto* frame_alloca = eb.CreateAlloca(frame_ty, nullptr, "karyo_local_frame");
+        frame_alloca->setAlignment(llvm::Align(16));
+        llvm::Value* frame_base_int = eb.CreatePtrToInt(frame_alloca, iptr_ty, "local_frame_base");
+
+        std::unordered_map<VA, llvm::Value*> stk_int_vals;
+        for (VA sva : live_stack_vas) {
+          stk_int_vals[sva] = eb.CreateAdd(
+              frame_base_int, llvm::ConstantInt::get(iptr_ty, sva - frame_lo));
+        }
+
+        for (auto& BB : *out_fn_) {
+          for (auto& I : BB) {
+            if (&I == frame_base_int) continue;
+            for (unsigned oi = 0; oi < I.getNumOperands(); ++oi) {
+              llvm::Value* opv = I.getOperand(oi);
+              if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(opv)) {
+                if (ci->getBitWidth() == ptr_bits_) {
+                  VA v = ci->getZExtValue();
+                  if (auto sit = stk_int_vals.find(v); sit != stk_int_vals.end() && &I != sit->second) {
+                    I.setOperand(oi, sit->second);
+                  }
+                }
+              } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(opv)) {
+                if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
+                  if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
+                    VA v = ci->getZExtValue();
+                    if (stk_int_vals.contains(v)) {
+                      llvm::IRBuilder<> B(&I);
+                      llvm::Value* gep = B.CreateInBoundsGEP(
+                          i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, v - frame_lo));
+                      if (gep->getType() != ce->getType()) {
+                        gep = B.CreateAddrSpaceCast(gep, ce->getType());
+                      }
+                      I.setOperand(oi, gep);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Prune unused declarations
+    std::vector<llvm::Function*> dead_decls;
+    for (auto& F : lm.module()) {
+      if (F.isDeclaration() && F.use_empty()) dead_decls.push_back(&F);
+    }
+    for (auto* df : dead_decls) df->eraseFromParent();
+  }
+
+  void run_three_round_optimization(LiftedModule& lm) {
+    // Round 1: Collapse straight-line handler blocks + SROA on `%karyo_regs`
+    lm.run_passes("simplifycfg,sroa,early-cse,partial_reg_cleanup,instcombine,simplifycfg",
+                  &overlay_);
+
+    // Promote newly-constant `addrspace(1)` accesses into arenas (`%vmctx`, `%karyo_cstack`) and
+    // fold Constant `OverlayMap` loads (including 128-bit SIMD `xorstr` constants!)
+    lm.fold_overlay_constants(overlay_);
+    for (size_t i = 0; i < arenas_.size(); ++i) {
+      if (arenas_[i].size == 0) continue;
+      std::string aname = arenas_[i].name.empty() ? ("karyo_arena_" + std::to_string(i))
+                                                  : sanitize_ident(arenas_[i].name);
+      lm.promote_memory_arena(arenas_[i].base_va, static_cast<uint32_t>(arenas_[i].size), aname,
+                              /*zero_init=*/false);
+    }
+
+    // Round 2: SROA on `%vmctx` & `%karyo_cstack` + GVN + DSE + MBA simplification
+    std::string r2 =
+        "sroa,early-cse,gvn,partial_reg_cleanup,instcombine,mba_simplify,simplifycfg,dse,adce,simplifycfg";
+    if (opts_.run_cobra_mba) {
+      r2 += ",cobra_mba,instcombine";
+    }
+    lm.run_passes(r2, &overlay_);
+    lm.fold_overlay_constants(overlay_);
+
+    // Remap external-call stack sync helpers & materialize compact local stack frame if needed
+    remap_ext_stack_helpers_and_frame(lm);
+
+    // Round 3: Collapse split 32/64-bit PHIs + full LLVM O3 optimization
+    lm.run_passes("cleanup_split_phis,default<O3>,cleanup_split_phis,default<O3>", &overlay_);
+  }
+
+  const PEImage& image_;
+  Disassembler& disasm_;
+  SleighEngine& sleigh_;
+  const OverlayMap& overlay_;
+  const ConcolicOptions& opts_;
+  Arch arch_;
+  uint32_t ptr_bytes_;
+  uint32_t ptr_bits_;
+
+  uint32_t reg_buf_size_ = 0;
+  uint32_t dynamic_reg_cursor_ = 0;
+  std::vector<CompactReg> compact_regs_;
+  std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> reg_by_name_;
+  std::unordered_map<uint64_t, uint32_t> dyn_reg_offsets_;
+  std::unordered_set<uint64_t> flag_sleigh_offsets_;
+  std::string sp_reg_name_;
+  std::string ret_reg_name_;
+
+  std::unordered_map<VA, IATImportBinding> synth_imports_;
+  std::unordered_map<VA, IATImportBinding> iat_imports_;
+  VA image_lo_ = 0;
+  VA image_hi_ = 0;
+  std::vector<std::pair<VA, VA>> exec_ranges_;
+
+  llvm::LLVMContext* ctx_ = nullptr;
+  llvm::Module* mod_ = nullptr;
+  llvm::Function* out_fn_ = nullptr;
+  llvm::BasicBlock* entry_bb_ = nullptr;
+  llvm::AllocaInst* out_regs_ = nullptr;
+
+  std::vector<MemoryArenaSpec> arenas_;
+  std::vector<llvm::AllocaInst*> arena_allocas_;
+  int stack_alloca_idx_ = -1;
+  VA stack_arena_end_ = 0;
+
+  std::unordered_map<VA, CachedBlock> block_cache_;
+  std::map<NodeKey, llvm::BasicBlock*> node_bb_;
+  std::map<NodeKey, ConcolicState> node_entry_state_;
+  std::map<NodeKey, std::map<NodeKey, ConcolicState>> incoming_edges_;
+  std::map<NodeKey, std::set<NodeKey>> outgoing_edges_;
+  std::map<NodeKey, uint32_t> node_revisits_;
+  std::deque<NodeKey> worklist_;
+  std::set<NodeKey> in_queue_;
+  std::unordered_set<VA> seen_vpcs_;
+
+  ConcolicReport rep_;
+};
+
+}  // namespace
+
+ConcolicExplorer::ConcolicExplorer(const PEImage& image, Disassembler& disasm,
+                                   SleighEngine& sleigh)
+    : image_(image), disasm_(disasm), sleigh_(sleigh) {}
+
+ConcolicExplorer::~ConcolicExplorer() = default;
+
+ConcolicReport ConcolicExplorer::explore(const OverlayMap& overlay, const ConcolicOptions& opts) {
+  if (opts.entry_va == 0) {
+    throw std::invalid_argument("ConcolicExplorer::explore requires a non-zero entry_va");
+  }
+  ExplorerSession session(image_, disasm_, sleigh_, overlay, opts);
+  return session.run();
+}
+
+}  // namespace karyo

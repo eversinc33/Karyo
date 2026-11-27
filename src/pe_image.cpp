@@ -220,6 +220,7 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes,
   if (pe->has_exceptions()) {
     for (const auto& exc : pe->exceptions()) {
       if (const auto* rf = dynamic_cast<const LIEF::PE::RuntimeFunctionX64*>(&exc)) {
+        if (rf->rva_start() == 0 || rf->size() == 0) continue;
         FunctionInfo fi;
         fi.va = img->image_base_ + rf->rva_start();
         fi.size_hint = rf->size();

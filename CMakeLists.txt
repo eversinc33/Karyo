@@ -55,6 +55,7 @@ add_library(karyo_core STATIC
   src/llvm_lifter.cpp
   src/cobra_mba.cpp
   src/z3_engine.cpp
+  src/concolic_explorer.cpp
   src/workspace.cpp
   src/project.cpp
 )

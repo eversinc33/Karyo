@@ -25,7 +25,7 @@ MBASimplify = PassSpec("mba_simplify")
 CoBRAMBA = PassSpec("cobra_mba")
 Z3OpaquePred = PassSpec("z3_opaque_pred")
 Z3IndirectBr = PassSpec("z3_indirect_br")
-VMDevirt = PassSpec("vm_devirt")
+CleanupSplitPhis = PassSpec("cleanup_split_phis")
 
 # Common LLVM passes
 Mem2Reg = PassSpec("mem2reg")
@@ -102,20 +102,12 @@ DEOBF_Z3_PIPELINE = [
     CoBRAMBA,
     O2,
 ]
-DEOBF_VM_PIPELINE = [
+CONCOLIC_CLEANUP_PIPELINE = [
+    CleanupSplitPhis,
     Mem2Reg,
-    PartialRegCleanup,
     InstCombine,
-    StackPromote,
-    SROA,
-    InstCombine,
-    OverlayFold,
     SimplifyCFG,
-    VMDevirt,
-    MBASimplify,
-    CoBRAMBA,
-    Z3OpaquePred,
-    O2,
+    DCE,
 ]
 
 

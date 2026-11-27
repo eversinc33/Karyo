@@ -76,6 +76,7 @@ struct FunctionInfo {
 struct InstructionInfo {
   VA va = 0;
   uint8_t length = 0;
+  std::vector<uint8_t> raw_bytes;
   std::string mnemonic;
   std::string text;
   bool is_branch = false;
@@ -85,6 +86,7 @@ struct InstructionInfo {
   bool is_indirect = false;
   bool is_bitwise_or_arith = false;
   std::optional<VA> direct_target;
+  std::optional<VA> mem_target;
 };
 
 struct BasicBlock {

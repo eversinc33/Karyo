@@ -1,5 +1,6 @@
 #pragma once
 
+#include <karyo/concolic_explorer.hpp>
 #include <karyo/disasm.hpp>
 #include <karyo/emulator.hpp>
 #include <karyo/llvm_lifter.hpp>
@@ -25,24 +26,6 @@ struct IndirectResolveReport {
   uint32_t iterations = 0;
 };
 
-struct DevirtOptions {
-  std::optional<VA> vm_context_va;
-  uint32_t vm_context_size = 256;
-  std::vector<std::pair<VA, size_t>> snapshot_ranges;
-  std::optional<VA> unpack_stop_va;
-  std::map<std::string, uint64_t> seed_regs;
-  uint32_t max_vstates = 128;
-  bool raw_state_abi = false;
-};
-
-struct DevirtReport {
-  CFG cfg;
-  OverlayMap overlay;
-  std::unique_ptr<LiftedModule> module;
-  uint32_t vstates_specialized = 0;
-  uint32_t indirect_sites_resolved = 0;
-};
-
 /// Top-level Karyo Project tying PEImage, Disassembler, LLVMLifter, Z3Engine, and Workspace together.
 class Project {
  public:
@@ -62,6 +45,18 @@ class Project {
   std::vector<FunctionInfo> functions() const;
   std::optional<FunctionInfo> function_info(VA va) const;
   std::vector<TriageMetrics> triage(size_t limit = 20) const;
+
+  /// Formats human/agent-readable Intel disassembly starting at `va` (linear or structured CFG).
+  std::string show_disassembly(VA va, size_t max_insns = 64, bool cfg_mode = false,
+                               bool show_bytes = true,
+                               const OverlayMap* overlay = nullptr) const;
+
+  /// Scans mapped memory for exact occurrences of `pattern`.
+  std::vector<VA> find_bytes(const std::vector<uint8_t>& pattern,
+                             std::optional<VA> start_va = std::nullopt,
+                             std::optional<VA> end_va = std::nullopt,
+                             size_t max_hits = 4096,
+                             const OverlayMap* overlay = nullptr) const;
 
   CFG build_cfg(VA va, const OverlayMap* overlay = nullptr,
                 const std::unordered_map<VA, std::vector<VA>>& extra_edges = {},
@@ -84,11 +79,9 @@ class Project {
   EmulationResult emulate_function(VA va, const OverlayMap* overlay = nullptr,
                                    const EmulationOptions& opts = {}) const;
 
-  /// End-to-end VM devirtualization helper combining Unicorn snapshot/trace capture,
-  /// interleaved Z3 indirect handler recovery, VMContextPromotionPass, and Futamura VIP
-  /// specialization (`devirtualize_vm`).
-  DevirtReport devirtualize_function(VA va, const DevirtOptions& opts = {},
-                                     const OverlayMap* base_overlay = nullptr);
+  /// Runs VPC-sensitive concolic CFG exploration & specialization starting at `opts.entry_va`.
+  ConcolicReport explore_concolic(const ConcolicOptions& opts,
+                                  const OverlayMap* overlay = nullptr);
 
   /// Runs concrete Unicorn differential testing comparing this project's `va` against a
   /// patched PE binary on disk across random and boundary input vectors.
@@ -111,7 +104,8 @@ class Project {
   /// objects, links them into a `.karyo` section with detour trampolines, and writes a patched PE.
   PatchReport patch_binary(const std::string& output_pe_path,
                            const std::vector<VA>& function_vas,
-                           bool use_raw_state_shim = false);
+                           bool use_raw_state_shim = false,
+                           const std::vector<std::pair<VA, size_t>>& wipe_ranges = {});
 
  private:
   Project() = default;

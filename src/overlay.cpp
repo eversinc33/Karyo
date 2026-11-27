@@ -1,5 +1,6 @@
 #include <karyo/overlay.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
@@ -98,6 +99,89 @@ bool OverlayMap::is_mapped(VA va, size_t size) const {
     }
   }
   return true;
+}
+
+std::vector<VA> OverlayMap::find_bytes(const std::vector<uint8_t>& pattern,
+                                        std::optional<VA> start_va,
+                                        std::optional<VA> end_va,
+                                        size_t max_hits) const {
+  std::vector<VA> hits;
+  if (pattern.empty() || max_hits == 0 || regions_.empty()) {
+    return hits;
+  }
+
+  // 1. Gather all mapped regions and sort/coalesce contiguous or overlapping intervals
+  // Each region represents [r.va, r.va + r.data.size())
+  struct Interval {
+    VA start;
+    VA end;
+  };
+  std::vector<Interval> intervals;
+  intervals.reserve(regions_.size());
+  for (const auto& r : regions_) {
+    if (r.data.empty()) continue;
+    VA s = r.va;
+    VA e = r.va + static_cast<VA>(r.data.size());
+    intervals.push_back({s, e});
+  }
+  if (intervals.empty()) return hits;
+
+  // Sort by start VA
+  std::sort(intervals.begin(), intervals.end(), [](const auto& a, const auto& b) {
+    return a.start < b.start;
+  });
+
+  // Coalesce overlapping/adjacent intervals
+  std::vector<Interval> coalesced;
+  coalesced.push_back(intervals[0]);
+  for (size_t i = 1; i < intervals.size(); ++i) {
+    auto& last = coalesced.back();
+    if (intervals[i].start <= last.end) {
+      last.end = std::max(last.end, intervals[i].end);
+    } else {
+      coalesced.push_back(intervals[i]);
+    }
+  }
+
+  VA range_min = start_va.value_or(0);
+  VA range_max = end_va.value_or(UINT64_MAX);
+
+  for (const auto& iv : coalesced) {
+    if (hits.size() >= max_hits) break;
+    VA scan_start = std::max(iv.start, range_min);
+    VA scan_end = std::min(iv.end, range_max);
+    if (scan_start >= scan_end) continue;
+    size_t span_len = static_cast<size_t>(scan_end - scan_start);
+    if (span_len < pattern.size()) continue;
+
+    // Materialize flat bytes for fast scanning via std::search
+    std::vector<uint8_t> buf;
+    buf.resize(span_len);
+    bool ok = true;
+    for (size_t i = 0; i < span_len; ++i) {
+      auto b = read_byte(scan_start + i);
+      if (!b) {
+        ok = false;
+        break;
+      }
+      buf[i] = *b;
+    }
+    if (!ok) continue;
+
+    auto it = buf.begin();
+    while (hits.size() < max_hits) {
+      it = std::search(it, buf.end(), pattern.begin(), pattern.end());
+      if (it == buf.end()) break;
+      size_t offset = static_cast<size_t>(std::distance(buf.begin(), it));
+      VA hit_va = scan_start + offset;
+      if (hit_va >= range_min && hit_va < range_max) {
+        hits.push_back(hit_va);
+      }
+      ++it; // advance past this match
+    }
+  }
+
+  return hits;
 }
 
 OverlayMap OverlayMap::clone() const {

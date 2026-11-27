@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iomanip>
 #include <queue>
 #include <set>
 #include <sstream>
@@ -127,6 +128,21 @@ std::optional<InstructionInfo> Disassembler::decode_one(const OverlayMap& mem, V
     }
   }
 
+  // Check for RIP/EIP-relative or absolute memory operands
+  for (int i = 0; i < zinsn.operand_count_visible; ++i) {
+    const auto& op = zops[i];
+    if (op.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+        (op.mem.base == ZYDIS_REGISTER_RIP || op.mem.base == ZYDIS_REGISTER_EIP ||
+         op.mem.base == ZYDIS_REGISTER_NONE)) {
+      ZyanU64 mem_addr = 0;
+      if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&zinsn, &op, va, &mem_addr))) {
+        info.mem_target = static_cast<VA>(mem_addr);
+        break;
+      }
+    }
+  }
+
+  info.raw_bytes.assign(buf, buf + zinsn.length);
   return info;
 }
 
@@ -426,6 +442,156 @@ std::vector<uint8_t> Disassembler::encode_jmp_rel32(VA from_va, VA to_va) const 
     throw std::runtime_error("Zydis failed to encode JMP rel32");
   }
   return std::vector<uint8_t>(buf, buf + len);
+}
+
+namespace {
+
+std::string format_one_instruction(const InstructionInfo& ii, bool show_bytes, const PEImage* image,
+                                   const std::unordered_map<VA, std::string>& sym_map) {
+  std::ostringstream oss;
+  // Address column
+  oss << "0x" << std::hex << std::setfill('0') << std::setw(16) << ii.va << ":  ";
+
+  if (show_bytes) {
+    std::ostringstream bytes_oss;
+    for (size_t b = 0; b < ii.raw_bytes.size(); ++b) {
+      if (b > 0) bytes_oss << " ";
+      bytes_oss << std::hex << std::setfill('0') << std::setw(2) << static_cast<int>(ii.raw_bytes[b]);
+    }
+    std::string bstr = bytes_oss.str();
+    if (bstr.size() < 26) {
+      bstr.append(26 - bstr.size(), ' ');
+    } else {
+      bstr.resize(26);
+    }
+    oss << bstr << " ";
+  }
+
+  // Instruction text (pad or align nicely)
+  oss << ii.text;
+
+  // Annotations
+  std::optional<VA> target_sym;
+  if (ii.direct_target) {
+    target_sym = *ii.direct_target;
+  } else if (ii.mem_target) {
+    target_sym = *ii.mem_target;
+  }
+
+  if (target_sym) {
+    auto sit = sym_map.find(*target_sym);
+    if (sit != sym_map.end()) {
+      oss << "  ; -> " << sit->second;
+    } else if (image) {
+      // Check imports/exports/pdata explicitly
+      // (already covered by sym_map if constructed correctly, but can fallback)
+    }
+  }
+
+  return oss.str();
+}
+
+std::unordered_map<VA, std::string> build_symbol_map(const PEImage* image) {
+  std::unordered_map<VA, std::string> map;
+  if (!image) return map;
+
+  for (const auto& imp : image->imports()) {
+    std::string sym = imp.dll + "!" + imp.name;
+    map[imp.iat_va] = sym;
+  }
+  for (const auto& exp : image->exports()) {
+    if (!exp.name.empty()) {
+      map[exp.va] = exp.name;
+    }
+  }
+  for (const auto& pf : image->pdata_functions()) {
+    if (!pf.name.empty()) {
+      map[pf.va] = pf.name;
+    }
+  }
+  return map;
+}
+
+}  // namespace
+
+std::string Disassembler::format_disassembly(const OverlayMap& mem, VA va, size_t max_insns,
+                                             bool show_bytes, const PEImage* image) const {
+  auto insns = disassemble_range(mem, va, max_insns);
+  auto sym_map = build_symbol_map(image);
+  std::ostringstream oss;
+  for (size_t i = 0; i < insns.size(); ++i) {
+    if (i > 0) oss << "\n";
+    oss << format_one_instruction(insns[i], show_bytes, image, sym_map);
+  }
+  return oss.str();
+}
+
+std::string Disassembler::format_cfg_disassembly(const OverlayMap& mem, const CFG& cfg,
+                                                bool show_bytes, const PEImage* image) const {
+  auto sym_map = build_symbol_map(image);
+
+  // Compute predecessor map for blocks
+  std::unordered_map<VA, std::vector<VA>> preds;
+  for (const auto& [bva, bb] : cfg.blocks) {
+    for (VA succ : bb.successors) {
+      preds[succ].push_back(bva);
+    }
+  }
+
+  // Collect and sort block VAs
+  std::vector<VA> block_vas;
+  block_vas.reserve(cfg.blocks.size());
+  for (const auto& [bva, _] : cfg.blocks) {
+    block_vas.push_back(bva);
+  }
+  std::sort(block_vas.begin(), block_vas.end());
+
+  std::ostringstream oss;
+  bool first_block = true;
+  for (VA bva : block_vas) {
+    const auto& bb = cfg.blocks.at(bva);
+    if (!first_block) {
+      oss << "\n\n";
+    }
+    first_block = false;
+
+    // Block header: ; === block 0x140001000 .. 0x140001015 (preds: 0x140000ff0 | succs: ...) ===
+    oss << "; === block 0x" << std::hex << bb.start_va << " .. 0x" << bb.end_va;
+
+    auto pit = preds.find(bva);
+    if (pit != preds.end() && !pit->second.empty()) {
+      oss << " (preds: ";
+      for (size_t i = 0; i < pit->second.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << "0x" << std::hex << pit->second[i];
+      }
+      oss << ")";
+    }
+
+    if (!bb.successors.empty()) {
+      oss << (pit != preds.end() && !pit->second.empty() ? " | " : " (") << "succs: ";
+      for (size_t i = 0; i < bb.successors.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << "0x" << std::hex << bb.successors[i];
+      }
+      if (pit == preds.end() || pit->second.empty()) {
+        oss << ")";
+      } else {
+        oss << ")";
+      }
+    } else {
+      if (pit == preds.end() || pit->second.empty()) {
+        oss << " (succs: none)";
+      }
+    }
+    oss << " ===";
+
+    for (const auto& insn : bb.instructions) {
+      oss << "\n" << format_one_instruction(insn, show_bytes, image, sym_map);
+    }
+  }
+
+  return oss.str();
 }
 
 }  // namespace karyo

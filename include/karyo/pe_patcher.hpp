@@ -44,7 +44,8 @@ class PEPatcher {
   static std::pair<PatchReport, std::vector<uint8_t>> patch_pe_to_memory(
       const std::vector<uint8_t>& input_pe_bytes,
       const std::vector<FunctionPatchSpec>& specs,
-      const std::unordered_map<std::string, VA>& extra_symbols = {});
+      const std::unordered_map<std::string, VA>& extra_symbols = {},
+      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {});
 
   /// Links one or more LLVM-compiled COFF `.obj` blobs into a new `.karyo` executable section
   /// inside `input_pe_bytes`, resolves internal and `__karyo_va_*` / `__karyo_iat_*` symbols,
@@ -54,13 +55,15 @@ class PEPatcher {
       const std::vector<uint8_t>& input_pe_bytes,
       const std::vector<FunctionPatchSpec>& specs,
       const std::string& output_pe_path,
-      const std::unordered_map<std::string, VA>& extra_symbols = {});
+      const std::unordered_map<std::string, VA>& extra_symbols = {},
+      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {});
 
   static PatchReport patch_pe_file(
       const std::string& input_pe_path,
       const std::vector<FunctionPatchSpec>& specs,
       const std::string& output_pe_path,
-      const std::unordered_map<std::string, VA>& extra_symbols = {});
+      const std::unordered_map<std::string, VA>& extra_symbols = {},
+      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {});
 
   /// Generates a standalone machine-code ABI shim matching `LiftOptions::raw_state_abi`:
   /// saves all GPRs into a stack `State` array, passes `&State` to `target_fn_va`,

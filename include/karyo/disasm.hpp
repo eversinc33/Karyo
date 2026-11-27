@@ -38,6 +38,18 @@ class Disassembler {
   /// Encodes an x86/x64 relative jump (`JMP rel32`, 5 bytes) for binary detour patching.
   std::vector<uint8_t> encode_jmp_rel32(VA from_va, VA to_va) const;
 
+  /// Formats linear disassembly starting at `va` as human/agent-readable Intel assembly text.
+  /// Annotates direct/RIP-relative call/branch targets and `[rip + disp]` IAT slots if `image` is provided.
+  std::string format_disassembly(const OverlayMap& mem, VA va, size_t max_insns = 64,
+                                 bool show_bytes = true,
+                                 const PEImage* image = nullptr) const;
+
+  /// Formats structured basic-block CFG disassembly as Intel assembly text with block headers,
+  /// predecessors, successors, and symbol/IAT annotations.
+  std::string format_cfg_disassembly(const OverlayMap& mem, const CFG& cfg,
+                                     bool show_bytes = true,
+                                     const PEImage* image = nullptr) const;
+
  private:
   Arch arch_;
   struct Impl;

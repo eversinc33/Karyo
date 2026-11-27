@@ -82,21 +82,26 @@ class LiftedModule {
   uint32_t resolve_indirect_branches(const OverlayMap* overlay = nullptr, uint32_t max_targets = 32,
                                      uint32_t timeout_ms = 1500);
 
-  /// Promotes target-memory (`addrspace(1)`) VM context / virtual-stack accesses within
-  /// `[ctx_base_va, ctx_base_va + ctx_size)` into a local `addrspace(0)` alloca so `SROA`/`mem2reg`
-  /// convert virtual registers and virtual stacks into SSA values.
-  uint32_t promote_vm_context(VA ctx_base_va, uint32_t ctx_size = 256);
+  /// Promotes target-memory (`addrspace(1)`) loads and stores within `[base_va, base_va + size)`
+  /// into a local `addrspace(0)` byte-array alloca named `alloca_name` so `SROA`/`mem2reg`
+  /// scalarize virtual registers, scratch pools, or custom stacks into SSA values.
+  /// When `zero_init` is true, emits an entry-block `llvm.memset` to zero; otherwise leaves
+  /// uninitialized slots symbolic/undef (or seeded from `init_overlay` if provided).
+  uint32_t promote_memory_arena(VA base_va, uint32_t size,
+                                const std::string& alloca_name = "karyo_arena",
+                                bool zero_init = false);
 
-  /// Specializes/unrolls a bytecode VM interpreter loop over constant `OverlayMap` VIP states
-  /// (Futamura projection), folding bytecode fetches, handler dispatch switches, virtual branches,
-  /// and virtual stack/register traffic into clean native LLVM IR.
-  /// Returns the number of specialized virtual instruction states.
-  uint32_t devirtualize_vm(const OverlayMap& overlay, uint32_t max_vstates = 128);
+  uint32_t promote_vm_context(VA ctx_base_va, uint32_t ctx_size = 256) {
+    return promote_memory_arena(ctx_base_va, ctx_size, "karyo_vm_ctx", /*zero_init=*/false);
+  }
+
+  /// Collapses split 32/64-bit masked PHIs & Selects left behind after SROA on x86-64 partial-register writes.
+  uint32_t cleanup_split_phis();
 
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
   /// Also recognizes Karyo helper pass names:
   ///   "overlay_fold", "stack_promote", "partial_reg_cleanup", "cff_unflatten",
-  ///   "mba_simplify", "z3_opaque_pred", "z3_indirect_br", "vm_devirt".
+  ///   "mba_simplify", "z3_opaque_pred", "z3_indirect_br", "cleanup_split_phis".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
 
   IRMetrics metrics() const;

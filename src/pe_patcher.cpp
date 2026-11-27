@@ -186,27 +186,11 @@ std::vector<uint8_t> PEPatcher::build_raw_state_shim(Arch arch, VA shim_va, VA t
   return code;
 }
 
-PatchReport PEPatcher::patch_pe_file(const std::string& input_pe_path,
-                                     const std::vector<FunctionPatchSpec>& specs,
-                                     const std::string& output_pe_path,
-                                     const std::unordered_map<std::string, VA>& extra_symbols) {
-  std::ifstream ifs(input_pe_path, std::ios::binary | std::ios::ate);
-  if (!ifs) {
-    throw std::runtime_error("Could not open input PE file: " + input_pe_path);
-  }
-  std::streamsize sz = ifs.tellg();
-  ifs.seekg(0, std::ios::beg);
-  std::vector<uint8_t> bytes(static_cast<size_t>(sz));
-  if (sz > 0 && !ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
-    throw std::runtime_error("Could not read input PE file: " + input_pe_path);
-  }
-  return patch_pe_bytes(bytes, specs, output_pe_path, extra_symbols);
-}
-
 std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     const std::vector<uint8_t>& input_pe_bytes,
     const std::vector<FunctionPatchSpec>& specs,
-    const std::unordered_map<std::string, VA>& extra_symbols) {
+    const std::unordered_map<std::string, VA>& extra_symbols,
+    const std::vector<std::pair<VA, size_t>>& wipe_ranges) {
   if (specs.empty()) {
     throw std::runtime_error("PEPatcher: at least one FunctionPatchSpec is required");
   }
@@ -215,6 +199,34 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
   std::unique_ptr<LIEF::PE::Binary> pe = LIEF::PE::Parser::parse(input_pe_bytes, pcfg);
   if (!pe) {
     throw std::runtime_error("PEPatcher: LIEF failed to parse input PE binary");
+  }
+
+  const VA image_base = pe->imagebase();
+
+  // Wipe specified dead regions with 0xCC (int3) before writing detour jumps
+  for (const auto& [wipe_va, wipe_sz] : wipe_ranges) {
+    if (wipe_va >= image_base && wipe_sz > 0) {
+      VA cur_va = wipe_va;
+      VA end_va = wipe_va + wipe_sz;
+      while (cur_va < end_va) {
+        LIEF::PE::Section* sec = pe->section_from_rva(cur_va - image_base);
+        if (!sec) break;
+        VA sec_start = image_base + sec->virtual_address();
+        VA sec_end = sec_start + sec->size();
+        VA chunk_end = std::min(end_va, sec_end);
+        if (chunk_end <= cur_va) break;
+        size_t off_in_sec = cur_va - sec_start;
+        size_t chunk_sz = chunk_end - cur_va;
+        auto orig_span = sec->content();
+        std::vector<uint8_t> sec_bytes(orig_span.begin(), orig_span.end());
+        if (off_in_sec + chunk_sz > sec_bytes.size()) {
+          sec_bytes.resize(off_in_sec + chunk_sz, 0xCC);
+        }
+        std::memset(sec_bytes.data() + off_in_sec, 0xCC, chunk_sz);
+        sec->content(sec_bytes);
+        cur_va = chunk_end;
+      }
+    }
   }
 
   auto machine = pe->header().machine();
@@ -226,8 +238,6 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
   } else {
     throw std::runtime_error("PEPatcher: unsupported PE machine architecture");
   }
-
-  const VA image_base = pe->imagebase();
 
   // Build import lookup table (name -> IAT VA) for `__karyo_iat_<name>` or direct import symbols
   std::unordered_map<std::string, VA> import_iat_map;
@@ -699,8 +709,9 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
 PatchReport PEPatcher::patch_pe_bytes(const std::vector<uint8_t>& input_pe_bytes,
                                       const std::vector<FunctionPatchSpec>& specs,
                                       const std::string& output_pe_path,
-                                      const std::unordered_map<std::string, VA>& extra_symbols) {
-  auto [report, built_bytes] = patch_pe_to_memory(input_pe_bytes, specs, extra_symbols);
+                                      const std::unordered_map<std::string, VA>& extra_symbols,
+                                      const std::vector<std::pair<VA, size_t>>& wipe_ranges) {
+  auto [report, built_bytes] = patch_pe_to_memory(input_pe_bytes, specs, extra_symbols, wipe_ranges);
   report.output_path = output_pe_path;
   std::ofstream ofs(output_pe_path, std::ios::binary | std::ios::trunc);
   if (!ofs) {
@@ -712,6 +723,24 @@ PatchReport PEPatcher::patch_pe_bytes(const std::vector<uint8_t>& input_pe_bytes
               static_cast<std::streamsize>(built_bytes.size()));
   }
   return report;
+}
+
+PatchReport PEPatcher::patch_pe_file(const std::string& input_pe_path,
+                                     const std::vector<FunctionPatchSpec>& specs,
+                                     const std::string& output_pe_path,
+                                     const std::unordered_map<std::string, VA>& extra_symbols,
+                                     const std::vector<std::pair<VA, size_t>>& wipe_ranges) {
+  std::ifstream ifs(input_pe_path, std::ios::binary | std::ios::ate);
+  if (!ifs) {
+    throw std::runtime_error("Could not open input PE file: " + input_pe_path);
+  }
+  std::streamsize sz = ifs.tellg();
+  ifs.seekg(0, std::ios::beg);
+  std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+  if (sz > 0 && !ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+    throw std::runtime_error("Could not read input PE file: " + input_pe_path);
+  }
+  return patch_pe_bytes(bytes, specs, output_pe_path, extra_symbols, wipe_ranges);
 }
 
 }  // namespace karyo

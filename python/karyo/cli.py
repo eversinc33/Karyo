@@ -53,12 +53,12 @@ def main(argv: list[str] | None = None) -> int:
     p_rcfg.add_argument("workspace")
     p_rcfg.add_argument("va")
 
-    p_devirt = sub.add_parser("devirt", help="Devirtualize custom VM function and optionally patch PE")
-    p_devirt.add_argument("workspace")
-    p_devirt.add_argument("va")
-    p_devirt.add_argument("--vm-ctx", default=None, help="Optional VM context base VA (hex)")
-    p_devirt.add_argument("--vm-ctx-size", type=int, default=256)
-    p_devirt.add_argument("--out-exe", default=None, help="Optional output patched PE path")
+    p_disasm = sub.add_parser("disasm", help="Show formatted disassembly for function or VA")
+    p_disasm.add_argument("workspace")
+    p_disasm.add_argument("va_or_name")
+    p_disasm.add_argument("--count", type=int, default=64)
+    p_disasm.add_argument("--cfg", action="store_true")
+    p_disasm.add_argument("--no-bytes", action="store_true")
 
     p_diff = sub.add_parser("diff-test", help="Run Unicorn differential test on patched PE")
     p_diff.add_argument("workspace")
@@ -197,24 +197,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, indent=2))
         return 0
 
-    if args.cmd == "devirt":
-        va = int(args.va, 0)
-        ctx_va = int(args.vm_ctx, 0) if args.vm_ctx else None
-        fn = proj.func(va)
-        with proj.experiment(f"cli_devirt_{va:x}") as exp:
-            dres = fn.devirtualize(vm_context_va=ctx_va, vm_context_size=args.vm_ctx_size)
-            exp.commit(f"Devirtualized {dres.vstates_specialized} virtual states")
-        payload = {
-            "va": hex(va),
-            "vstates_specialized": dres.vstates_specialized,
-            "indirect_sites_resolved": dres.indirect_sites_resolved,
-            "ir_insns": dres.ir.metrics.insn_count,
-            "ir_blocks": dres.ir.metrics.block_count,
-        }
-        if args.out_exe:
-            rep = proj.patch_binary(args.out_exe, [fn])
-            payload["patched"] = rep.to_dict()
-        print(json.dumps(payload, indent=2))
+    if args.cmd == "disasm":
+        va = int(args.va_or_name, 0) if args.va_or_name.startswith("0x") or args.va_or_name.isdigit() else args.va_or_name
+        mode = "cfg" if args.cfg else "linear"
+        text = proj.show_disassembly(va, max_insns=args.count, mode=mode, show_bytes=not args.no_bytes)
+        print(text)
         return 0
 
     if args.cmd == "diff-test":

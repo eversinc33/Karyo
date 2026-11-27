@@ -15,6 +15,14 @@
 
 namespace karyo {
 
+struct MemWriteEvent {
+  uint64_t step = 0;
+  VA pc = 0;
+  VA addr = 0;
+  uint32_t size = 0;
+  uint64_t value = 0;
+};
+
 struct EmulationOptions {
   std::map<std::string, uint64_t> initial_regs;
   /// Explicit caller stack arguments (`[esp+4 + 4*i]` on x86; `[rsp+0x28 + 8*i]` on x64).
@@ -27,6 +35,11 @@ struct EmulationOptions {
   bool stub_iat = false;
   /// Optional `[va, size]` ranges to snapshot at the end of emulation.
   std::vector<std::pair<VA, size_t>> snapshot_ranges;
+  bool map_teb_peb = true;
+  std::optional<VA> stack_base_override;
+  std::vector<std::pair<VA, size_t>> watch_write_ranges;
+  size_t max_write_events = 4096;
+  uint32_t stop_after_indirect_jumps = 0;
 };
 
 struct EmulationArg {
@@ -68,6 +81,7 @@ struct EmulationResult {
   std::unordered_map<VA, std::vector<VA>> observed_indirect_edges;
   /// Captured post-execution memory slices keyed by start VA.
   std::map<VA, std::vector<uint8_t>> snapshots;
+  std::vector<MemWriteEvent> mem_writes;
   std::string error;
 
   /// Layers all captured `snapshots` onto `ov` (defaulting to `Constant` for VM bytecode folding).

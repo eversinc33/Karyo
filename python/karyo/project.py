@@ -6,7 +6,7 @@ import json
 import sys as _sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Union
 
 try:
     import _karyo_native as _native
@@ -167,6 +167,15 @@ class IndirectResolveResult:
 
 
 @dataclass(frozen=True)
+class MemWriteEvent:
+    step: int
+    pc: int
+    addr: int
+    size: int
+    value: int
+
+
+@dataclass(frozen=True)
 class EmulationResult:
     halted_cleanly: bool
     insns_executed: int
@@ -175,6 +184,7 @@ class EmulationResult:
     executed_pcs: List[int]
     observed_indirect_edges: Dict[int, List[int]]
     snapshots: Dict[int, bytes]
+    mem_writes: List[MemWriteEvent]
     error: str
 
     def apply_snapshots(self, overlay: "OverlayMap", const: bool = True, label: str = "emu_snap") -> None:
@@ -185,13 +195,189 @@ class EmulationResult:
                 overlay.add_mutable(va, data, label=label)
 
 
+@dataclass
+class StateExpr:
+    kind: str
+    imm: int = 0
+    reg_name: str = ""
+    byte_width: int = 8
+    lhs: Optional[StateExpr] = None
+    rhs: Optional[StateExpr] = None
+
+    @classmethod
+    def const(cls, val: int) -> StateExpr:
+        return cls(kind="const", imm=int(val))
+
+    @classmethod
+    def reg(cls, name: str) -> StateExpr:
+        return cls(kind="reg", reg_name=str(name))
+
+    @classmethod
+    def mem(cls, addr: Union[int, StateExpr], width: int = 8) -> StateExpr:
+        addr_expr = cls.const(addr) if isinstance(addr, int) else addr
+        return cls(kind="mem", byte_width=width, lhs=addr_expr)
+
+    def __add__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="add", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+    def __sub__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="sub", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+    def __and__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="and", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+    def __or__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="or", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+    def __xor__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="xor", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+    def __lshift__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="shl", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+    def __rshift__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="lshr", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "imm": self.imm,
+            "reg_name": self.reg_name,
+            "byte_width": self.byte_width,
+            "lhs": self.lhs.to_dict() if self.lhs else None,
+            "rhs": self.rhs.to_dict() if self.rhs else None,
+        }
+
+
+@dataclass
+class MemoryArena:
+    name: str
+    base_va: int
+    size: int
+
+
+@dataclass
+class NodeKeySpec:
+    vpc_expr: Optional[StateExpr] = None
+    track_rsp_in_ranges: Sequence[tuple[int, int]] = ()
+    track_rsp_always: bool = False
+    hash_tos_in_vm_ranges: bool = True
+    key_exprs: Sequence[StateExpr] = ()
+    dispatcher_ranges: Sequence[tuple[int, int]] = ()
+    dispatcher_stack_window: int = 0xD0
+    dispatcher_stack_value_ranges: Sequence[tuple[int, int]] = ()
+    custom_key_fn: Optional[Callable[[ConcolicStateProxy, int, int], int]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        wrapped_key_fn = None
+        if self.custom_key_fn is not None:
+            fn = self.custom_key_fn
+            wrapped_key_fn = lambda cap, next_va, default_ctx: int(
+                fn(ConcolicStateProxy(cap), next_va, default_ctx)
+            )
+        return {
+            "vpc_expr": self.vpc_expr.to_dict() if self.vpc_expr else None,
+            "track_rsp_in_ranges": [(int(lo), int(hi)) for lo, hi in self.track_rsp_in_ranges],
+            "track_rsp_always": bool(self.track_rsp_always),
+            "hash_tos_in_vm_ranges": bool(self.hash_tos_in_vm_ranges),
+            "key_exprs": [e.to_dict() for e in self.key_exprs],
+            "dispatcher_ranges": [(int(lo), int(hi)) for lo, hi in self.dispatcher_ranges],
+            "dispatcher_stack_window": int(self.dispatcher_stack_window),
+            "dispatcher_stack_value_ranges": [
+                (int(lo), int(hi)) for lo, hi in self.dispatcher_stack_value_ranges
+            ],
+            "custom_key_fn": wrapped_key_fn,
+        }
+
+
+@dataclass
+class CallBoundarySpec:
+    entry_va: int = 0
+    entry_end_va: int = 0
+    vm_ranges: Sequence[tuple[int, int]] = ()
+    native_call_ranges: Sequence[tuple[int, int]] = ()
+    noop_vas: Sequence[int] = ()
+    custom_symbols: Dict[int, tuple[str, int]] = field(default_factory=dict)
+    force_succ: Dict[int, int] = field(default_factory=dict)
+    stack_out_param_sync_bytes: int = 32
+    custom_call_fn: Optional[Callable[[ConcolicStateProxy, int], Optional[tuple[str, int]]]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        wrapped_call_fn = None
+        if self.custom_call_fn is not None:
+            fn = self.custom_call_fn
+            wrapped_call_fn = lambda cap, target_va: fn(ConcolicStateProxy(cap), target_va)
+        return {
+            "entry_va": int(self.entry_va),
+            "entry_end_va": int(self.entry_end_va),
+            "vm_ranges": [(int(lo), int(hi)) for lo, hi in self.vm_ranges],
+            "native_call_ranges": [(int(lo), int(hi)) for lo, hi in self.native_call_ranges],
+            "noop_vas": [int(v) for v in self.noop_vas],
+            "custom_symbols": {int(k): (str(v[0]), int(v[1])) for k, v in self.custom_symbols.items()},
+            "force_succ": {int(k): int(v) for k, v in self.force_succ.items()},
+            "stack_out_param_sync_bytes": int(self.stack_out_param_sync_bytes),
+            "custom_call_fn": wrapped_call_fn,
+        }
+
+
+@dataclass
+class ConcolicConfig:
+    entry_va: int = 0
+    func_name: str = ""
+    fresh_stack: bool = True
+    stack_base: int = 0x5000000F0000
+    stack_top: int = 0x500000100000
+    sentinel_va: int = 0x500000FFFF
+    teb_base: int = 0x7FFDF0000000
+    initial_regs: Dict[str, int] = field(default_factory=dict)
+    symbolic_regs: Sequence[str] = ()
+    num_args: int = 4
+    symbolic_caller_stack_args: bool = True
+    arenas: Sequence[MemoryArena] = ()
+    node_key: NodeKeySpec = field(default_factory=NodeKeySpec)
+    call_boundary: CallBoundarySpec = field(default_factory=CallBoundarySpec)
+    max_nodes: int = 25000
+    max_node_revisits: int = 16
+    optimize: bool = True
+    run_cobra_mba: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "entry_va": self.entry_va,
+            "func_name": self.func_name,
+            "fresh_stack": self.fresh_stack,
+            "stack_base": self.stack_base,
+            "stack_top": self.stack_top,
+            "sentinel_va": self.sentinel_va,
+            "teb_base": self.teb_base,
+            "initial_regs": dict(self.initial_regs),
+            "symbolic_regs": list(self.symbolic_regs),
+            "num_args": self.num_args,
+            "symbolic_caller_stack_args": self.symbolic_caller_stack_args,
+            "arenas": [{"name": a.name, "base_va": a.base_va, "size": a.size} for a in self.arenas],
+            "node_key": self.node_key.to_dict(),
+            "call_boundary": self.call_boundary.to_dict(),
+            "max_nodes": self.max_nodes,
+            "max_node_revisits": self.max_node_revisits,
+            "optimize": self.optimize,
+            "run_cobra_mba": self.run_cobra_mba,
+        }
+
+
 @dataclass(frozen=True)
-class DevirtResult:
-    cfg: "CFG"
-    overlay: "OverlayMap"
-    ir: "LiftedIR"
-    vstates_specialized: int
-    indirect_sites_resolved: int
+class ConcolicResult:
+    ir: LiftedIR
+    nodes_emitted: int
+    unique_vstates: int
+    external_calls: int
+    vm_exits: int
+    merge_widens: int
+    vip_symbolized: bool
+
+
+class ConcolicStateProxy:
+    def __init__(self, handle: Any):
+        self._handle = handle
+
+    def reg(self, name: str) -> Optional[int]:
+        return _native.state_view_read_reg(self._handle, name)
+
+    def mem(self, va: int, size: int = 8) -> Optional[int]:
+        return _native.state_view_read_mem(self._handle, va, size)
 
 
 @dataclass(frozen=True)
@@ -328,6 +514,20 @@ class OverlayMap:
         _native.overlay_add_region(self._handle, va, data, self.MUTABLE, label)
         return self
 
+    def add_volatile(self, va: int, data: bytes, label: str = "volatile_overlay") -> OverlayMap:
+        _native.overlay_add_region(self._handle, va, data, self.VOLATILE, label)
+        return self
+
+    def find_bytes(
+        self,
+        pattern: bytes,
+        *,
+        start_va: Optional[int] = None,
+        end_va: Optional[int] = None,
+        max_hits: int = 4096,
+    ) -> List[int]:
+        return _native.overlay_find_bytes(self._handle, pattern, start_va, end_va, max_hits)
+
     def mark_const(self, va: int, size: int, label: str = "const_mark") -> bool:
         return bool(_native.overlay_mark_const(self._handle, va, size, label))
 
@@ -441,13 +641,13 @@ class LiftedIR:
         self._sync_workspace()
         return count
 
-    def promote_vm_context(self, ctx_base_va: int, ctx_size: int = 256) -> int:
-        count = int(_native.module_promote_vm_context(self._handle, ctx_base_va, ctx_size))
+    def promote_memory_arena(self, base_va: int, size: int, name: str = "karyo_arena", zero_init: bool = False) -> int:
+        count = int(_native.module_promote_memory_arena(self._handle, base_va, size, name, zero_init))
         self._sync_workspace()
         return count
 
-    def devirtualize_vm(self, overlay: OverlayMap, max_vstates: int = 128) -> int:
-        count = int(_native.module_devirtualize_vm(self._handle, overlay._handle, max_vstates))
+    def cleanup_split_phis(self) -> int:
+        count = int(_native.module_cleanup_split_phis(self._handle))
         self._sync_workspace()
         return count
 
@@ -684,21 +884,28 @@ class Function:
         record_trace: bool = True,
         stack_args: Optional[Sequence[int]] = None,
         stub_iat: bool = False,
+        map_teb_peb: bool = True,
+        stack_base_override: Optional[int] = None,
+        watch_write_ranges: Optional[Sequence[tuple[int, int]]] = None,
+        max_write_events: int = 4096,
+        stop_after_indirect_jumps: int = 0,
     ) -> EmulationResult:
-        ov_handle = overlay._handle if overlay is not None else None
-        raw = _native.project_emulate_function(
-            self._project._handle,
+        return self._project.emulate(
             self.va,
-            ov_handle,
-            regs,
-            stop_va,
-            max_insns,
-            snapshot_ranges,
-            record_trace,
-            list(stack_args) if stack_args is not None else None,
-            stub_iat,
+            regs=regs,
+            stop_va=stop_va,
+            max_insns=max_insns,
+            snapshot_ranges=snapshot_ranges,
+            overlay=overlay,
+            record_trace=record_trace,
+            stack_args=stack_args,
+            stub_iat=stub_iat,
+            map_teb_peb=map_teb_peb,
+            stack_base_override=stack_base_override,
+            watch_write_ranges=watch_write_ranges,
+            max_write_events=max_write_events,
+            stop_after_indirect_jumps=stop_after_indirect_jumps,
         )
-        return EmulationResult(**raw)
 
     def verify_by_emulation(
         self,
@@ -734,46 +941,45 @@ class Function:
         )
         return DifferentialTestResult(**raw)
 
-    def devirtualize(
+    def show_disassembly(
         self,
-        vm_context_va: Optional[int] = None,
-        vm_context_size: int = 256,
-        snapshot_ranges: Optional[List[tuple[int, int]]] = None,
-        unpack_stop_va: Optional[int] = None,
-        seed_regs: Optional[Dict[str, int]] = None,
-        max_vstates: int = 128,
-        raw_state_abi: bool = False,
+        *,
+        max_insns: int = 64,
+        mode: str = "linear",
+        show_bytes: bool = True,
         overlay: Optional[OverlayMap] = None,
-    ) -> DevirtResult:
-        ov_handle = overlay._handle if overlay is not None else None
-        raw = _native.project_devirtualize_function(
-            self._project._handle,
-            self.va,
-            ov_handle,
-            vm_context_va,
-            vm_context_size,
-            snapshot_ranges,
-            unpack_stop_va,
-            seed_regs,
-            max_vstates,
-            1 if raw_state_abi else 0,
+    ) -> str:
+        return self._project.show_disassembly(
+            self.va, max_insns=max_insns, mode=mode, show_bytes=show_bytes, overlay=overlay
         )
-        raw_cfg = raw["cfg"]
-        blocks = {b["start_va"]: BasicBlock(**b) for b in raw_cfg["blocks"]}
-        cfg = CFG(
-            entry_va=raw_cfg["entry_va"],
-            blocks=blocks,
-            unresolved_indirect_blocks=raw_cfg["unresolved_indirect_blocks"],
-        )
-        out_ov = OverlayMap(raw["overlay"])
-        out_ir = LiftedIR(raw["module"], project=self._project, va=self.va)
-        return DevirtResult(
-            cfg=cfg,
-            overlay=out_ov,
-            ir=out_ir,
-            vstates_specialized=raw["vstates_specialized"],
-            indirect_sites_resolved=raw["indirect_sites_resolved"],
-        )
+
+    def explore_concolic(
+        self,
+        config: Optional[ConcolicConfig] = None,
+        *,
+        vpc_expr: Optional[StateExpr] = None,
+        arenas: Sequence[MemoryArena] = (),
+        overlay: Optional[OverlayMap] = None,
+        **kwargs,
+    ) -> ConcolicResult:
+        cfg = config if config is not None else ConcolicConfig()
+        if cfg.entry_va == 0:
+            cfg.entry_va = self.va
+        if vpc_expr is not None:
+            cfg.node_key.vpc_expr = vpc_expr
+        if arenas:
+            cfg.arenas = arenas
+        for k, v in kwargs.items():
+            if hasattr(cfg, k):
+                setattr(cfg, k, v)
+        if self._project.arch == "x86":
+            if cfg.stack_base == 0x5000000F0000:
+                cfg.stack_base = 0x500F0000
+            if cfg.stack_top == 0x500000100000:
+                cfg.stack_top = 0x50100000
+            if cfg.sentinel_va == 0x500000FFFF:
+                cfg.sentinel_va = 0x5000FFFF
+        return self._project.explore_concolic(cfg, overlay=overlay)
 
 
 class Project:
@@ -866,14 +1072,128 @@ class Project:
         va = fn.va if isinstance(fn, Function) else int(fn)
         return ExperimentDiff(**_native.ws_diff_function(self._handle, va, from_ref, to_ref))
 
+    def _resolve_va(self, va_or_fn: Union[int, str, Function]) -> int:
+        if isinstance(va_or_fn, int):
+            return va_or_fn
+        if isinstance(va_or_fn, Function):
+            return va_or_fn.va
+        return self.func(va_or_fn).va
+
+    def disasm(
+        self,
+        va_or_fn: Union[int, str, Function],
+        max_insns: int = 64,
+        overlay: Optional[OverlayMap] = None,
+    ) -> List[Dict[str, Any]]:
+        va = self._resolve_va(va_or_fn)
+        ov_handle = overlay._handle if overlay is not None else None
+        return _native.project_disasm(self._handle, va, max_insns, ov_handle)
+
+    def show_disassembly(
+        self,
+        va_or_fn: Union[int, str, Function],
+        *,
+        max_insns: int = 64,
+        mode: str = "linear",
+        show_bytes: bool = True,
+        overlay: Optional[OverlayMap] = None,
+    ) -> str:
+        va = self._resolve_va(va_or_fn)
+        cfg_mode = 1 if mode == "cfg" else 0
+        ov_handle = overlay._handle if overlay is not None else None
+        return _native.project_show_disassembly(self._handle, va, max_insns, cfg_mode, 1 if show_bytes else 0, ov_handle)
+
+    def find_bytes(
+        self,
+        pattern: bytes,
+        *,
+        section: Optional[str] = None,
+        va_range: Optional[tuple[int, int]] = None,
+        max_hits: int = 4096,
+        overlay: Optional[OverlayMap] = None,
+    ) -> List[int]:
+        start_va = None
+        end_va = None
+        if section is not None:
+            for s in self.sections:
+                if s["name"] == section:
+                    start_va = s["va"]
+                    end_va = start_va + max(s["virtual_size"], s["raw_size"])
+                    break
+        if va_range is not None:
+            start_va, end_va = va_range
+        ov = overlay if overlay is not None else self.overlay
+        return ov.find_bytes(pattern, start_va=start_va, end_va=end_va, max_hits=max_hits)
+
+    def emulate(
+        self,
+        va_or_fn: Union[int, str, Function],
+        regs: Optional[Dict[str, int]] = None,
+        stop_va: Optional[int] = None,
+        max_insns: int = 100000,
+        snapshot_ranges: Optional[List[tuple[int, int]]] = None,
+        overlay: Optional[OverlayMap] = None,
+        record_trace: bool = True,
+        stack_args: Optional[Sequence[int]] = None,
+        stub_iat: bool = False,
+        map_teb_peb: bool = True,
+        stack_base_override: Optional[int] = None,
+        watch_write_ranges: Optional[Sequence[tuple[int, int]]] = None,
+        max_write_events: int = 4096,
+        stop_after_indirect_jumps: int = 0,
+    ) -> EmulationResult:
+        va = self._resolve_va(va_or_fn)
+        ov_handle = overlay._handle if overlay is not None else None
+        raw = _native.project_emulate_function(
+            self._handle,
+            va,
+            ov_handle,
+            regs,
+            stop_va,
+            max_insns,
+            snapshot_ranges,
+            record_trace,
+            list(stack_args) if stack_args is not None else None,
+            stub_iat,
+            1 if map_teb_peb else 0,
+            stack_base_override,
+            list(watch_write_ranges) if watch_write_ranges is not None else None,
+            max_write_events,
+            stop_after_indirect_jumps,
+        )
+        raw["mem_writes"] = [MemWriteEvent(**mw) for mw in raw.get("mem_writes", [])]
+        return EmulationResult(**raw)
+
+    def explore_concolic(
+        self,
+        config: ConcolicConfig,
+        *,
+        overlay: Optional[OverlayMap] = None,
+    ) -> ConcolicResult:
+        ov_handle = overlay._handle if overlay is not None else None
+        raw = _native.project_explore_concolic(self._handle, config.to_dict(), ov_handle)
+        mod = LiftedIR(raw["module"], project=self, va=config.entry_va)
+        return ConcolicResult(
+            ir=mod,
+            nodes_emitted=raw["nodes_emitted"],
+            unique_vstates=raw["unique_vstates"],
+            external_calls=raw["external_calls"],
+            vm_exits=raw["vm_exits"],
+            merge_widens=raw["merge_widens"],
+            vip_symbolized=raw["vip_symbolized"],
+        )
+
     def patch_binary(
         self,
         output_path: Union[str, Path],
         functions: Iterable[Union[int, Function]],
         use_raw_state_shim: bool = False,
+        wipe_ranges: Optional[Sequence[tuple[int, int]]] = None,
     ) -> PatchReport:
         vas = [f.va if isinstance(f, Function) else int(f) for f in functions]
-        raw = _native.project_patch_binary(self._handle, str(output_path), vas, use_raw_state_shim)
+        raw = _native.project_patch_binary(
+            self._handle, str(output_path), vas, use_raw_state_shim, list(wipe_ranges) if wipe_ranges is not None else None
+        )
         recs = [PatchedFunctionRecord(**r) for r in raw["functions"]]
         return PatchReport(
             output_path=raw["output_path"],

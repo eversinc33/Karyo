@@ -49,6 +49,13 @@ class OverlayMap {
   /// True iff every byte in [va, va+size) is mapped.
   bool is_mapped(VA va, size_t size = 1) const;
 
+  /// Scans mapped memory (optionally restricted to `[start_va, end_va)`) for exact occurrences of
+  /// `pattern`, returning up to `max_hits` matching virtual addresses in ascending order.
+  std::vector<VA> find_bytes(const std::vector<uint8_t>& pattern,
+                            std::optional<VA> start_va = std::nullopt,
+                            std::optional<VA> end_va = std::nullopt,
+                            size_t max_hits = 4096) const;
+
   OverlayMap clone() const;
   const std::vector<OverlayRegion>& regions() const { return regions_; }
   size_t layer_count() const { return regions_.size(); }
