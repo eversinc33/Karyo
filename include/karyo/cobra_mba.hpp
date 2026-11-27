@@ -1,0 +1,39 @@
+#pragma once
+
+#include <karyo/llvm_lifter.hpp>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace karyo {
+
+struct CoBRASimplifyResult {
+  bool simplified = false;
+  bool verified = false;
+  bool z3_proven = false;
+  std::string input_expr;
+  std::string output_expr;
+  std::string semantic_class;
+  uint32_t bitwidth = 64;
+  std::vector<std::string> variables;
+  std::vector<std::string> active_variables;
+  std::string reason;
+};
+
+class CoBRAEngine {
+ public:
+  /// Simplify a standalone MBA expression string (`1..64` bits) via Trail of Bits' CoBRA
+  /// 36-pass orchestrator, gated by full-width randomized probing and optional Z3 proof.
+  static CoBRASimplifyResult simplify_expression(const std::string& expr,
+                                                 uint32_t bitwidth = 64,
+                                                 bool verify_z3 = true,
+                                                 uint32_t max_vars = 16);
+
+  /// Simplify MBA expression trees across all functions in `mod` using CoBRA's LLVM IR
+  /// detector, 36-pass solver, and Z3 equivalence proof gate. Returns count of simplified roots.
+  static uint32_t simplify_module(LiftedModule& mod, bool verify_z3 = true,
+                                  uint32_t max_vars = 16, uint32_t min_ast_size = 3);
+};
+
+}  // namespace karyo

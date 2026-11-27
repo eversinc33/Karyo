@@ -1,6 +1,7 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
+#include <karyo/cobra_mba.hpp>
 #include <karyo/project.hpp>
 #include <karyo/z3_engine.hpp>
 
@@ -676,6 +677,55 @@ PyObject* py_module_devirtualize_vm(PyObject*, PyObject* args) {
   if (!m || !ov) return nullptr;
   KARYO_PY_TRY
     return PyLong_FromUnsignedLong(m->devirtualize_vm(*ov, static_cast<uint32_t>(max_vstates)));
+  KARYO_PY_CATCH
+}
+
+PyObject* py_module_simplify_mba_cobra(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  int verify_z3 = 1;
+  unsigned long max_vars = 16;
+  unsigned long min_ast_size = 3;
+  if (!PyArg_ParseTuple(args, "O|pkk", &cap, &verify_z3, &max_vars, &min_ast_size)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  KARYO_PY_TRY
+    return PyLong_FromUnsignedLong(m->simplify_mba_cobra(verify_z3 != 0,
+                                                         static_cast<uint32_t>(max_vars),
+                                                         static_cast<uint32_t>(min_ast_size)));
+  KARYO_PY_CATCH
+}
+
+PyObject* py_cobra_simplify_expr(PyObject*, PyObject* args) {
+  const char* expr = nullptr;
+  unsigned long bitwidth = 64;
+  int verify_z3 = 1;
+  unsigned long max_vars = 16;
+  if (!PyArg_ParseTuple(args, "s|kpk", &expr, &bitwidth, &verify_z3, &max_vars)) return nullptr;
+  KARYO_PY_TRY
+    auto res = karyo::CoBRAEngine::simplify_expression(
+        expr, static_cast<uint32_t>(bitwidth), verify_z3 != 0, static_cast<uint32_t>(max_vars));
+    PyObject* vars_list = PyList_New(static_cast<Py_ssize_t>(res.variables.size()));
+    for (size_t i = 0; i < res.variables.size(); ++i) {
+      PyList_SET_ITEM(vars_list, static_cast<Py_ssize_t>(i),
+                      PyUnicode_FromString(res.variables[i].c_str()));
+    }
+    PyObject* active_list = PyList_New(static_cast<Py_ssize_t>(res.active_variables.size()));
+    for (size_t i = 0; i < res.active_variables.size(); ++i) {
+      PyList_SET_ITEM(active_list, static_cast<Py_ssize_t>(i),
+                      PyUnicode_FromString(res.active_variables[i].c_str()));
+    }
+    return Py_BuildValue(
+        "{s:O,s:O,s:O,s:s,s:s,s:s,s:k,s:N,s:N,s:s}",
+        "simplified", res.simplified ? Py_True : Py_False,
+        "verified", res.verified ? Py_True : Py_False,
+        "z3_proven", res.z3_proven ? Py_True : Py_False,
+        "input_expr", res.input_expr.c_str(),
+        "output_expr", res.output_expr.c_str(),
+        "semantic_class", res.semantic_class.c_str(),
+        "bitwidth", static_cast<unsigned long>(res.bitwidth),
+        "variables", vars_list,
+        "active_variables", active_list,
+        "reason", res.reason.c_str());
   KARYO_PY_CATCH
 }
 
@@ -1506,6 +1556,10 @@ PyMethodDef kMethods[] = {
      "Unflatten control-flow-flattened dispatchers."},
     {"module_simplify_mba", py_module_simplify_mba, METH_VARARGS,
      "Simplify linear Mixed Boolean-Arithmetic identities."},
+    {"module_simplify_mba_cobra", py_module_simplify_mba_cobra, METH_VARARGS,
+     "Simplify linear, semilinear, polynomial, and mixed MBAs via Trail of Bits CoBRA."},
+    {"cobra_simplify_expr", py_cobra_simplify_expr, METH_VARARGS,
+     "Simplify a standalone MBA expression string via Trail of Bits CoBRA + Z3."},
     {"module_fold_opaque_predicates", py_module_fold_opaque_predicates, METH_VARARGS,
      "Fold provably constant conditional branches via Z3."},
     {"module_enumerate_indirect_targets", py_module_enumerate_indirect_targets, METH_VARARGS,

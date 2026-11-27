@@ -3,6 +3,7 @@
 from .project import (
     BasicBlock,
     CFG,
+    CoBRAResult,
     DevirtResult,
     DifferentialTestResult,
     EmulationResult,
@@ -18,6 +19,7 @@ from .project import (
     PatchReport,
     Project,
     TriageEntry,
+    cobra_simplify,
     create,
     from_raw_code,
     open,
@@ -28,6 +30,7 @@ from .z3 import EquivProof
 __all__ = [
     "BasicBlock",
     "CFG",
+    "CoBRAResult",
     "DevirtResult",
     "DifferentialTestResult",
     "EmulationResult",
@@ -44,6 +47,7 @@ __all__ = [
     "PatchReport",
     "Project",
     "TriageEntry",
+    "cobra_simplify",
     "create",
     "from_raw_code",
     "open",

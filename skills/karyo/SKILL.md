@@ -78,6 +78,14 @@ with proj.experiment("z3_deobf") as exp:
 # 3. Interleaved CFG <-> LLVM <-> Z3 indirect jump recovery (jump tables / computed jumps)
 res = fn.resolve_indirect_jumps()
 print(res.cfg.outline(), res.resolved_edges)
+
+# 4. Trail of Bits CoBRA MBA Simplification (standalone expression OR lifted IR)
+mba = karyo.cobra_simplify(
+    "((x | 0x5C90) * (x & 0x5C90)) + (((x & 0x5C90) ^ 0x5C90) * (x & 0xA36F))",
+    bitwidth=16,
+    verify_z3=True,
+)
+assert mba.simplified and mba.z3_proven  # -> "23696 * x"
 ```
 
 ### Micro-Emulation, VM Devirtualization & Differential Testing
@@ -153,6 +161,8 @@ PYTHONPATH=build/python:python python3 -m karyo verify-equiv sample.karyo 0x1400
 PYTHONPATH=build/python:python python3 -m karyo resolve-cfg sample.karyo 0x140001000
 PYTHONPATH=build/python:python python3 -m karyo devirt sample.karyo 0x140001000 --out-exe sample_devirt.exe
 PYTHONPATH=build/python:python python3 -m karyo verify-emu sample.karyo 0x140001000 --arg-str RtlAllocateHeap --arg-str CreateFileW
+PYTHONPATH=build/python:python python3 -m karyo cobra-simplify --expr "((x|23696)*(x&23696)) + (((x&23696)^23696)*(x&41839))" --bitwidth 16
+PYTHONPATH=build/python:python python3 -m karyo cobra-simplify --workspace sample.karyo --va 0x140008EA0
 PYTHONPATH=build/python:python python3 -m karyo diff-test sample.karyo 0x140001000 sample_devirt.exe
 ```
 
@@ -162,6 +172,7 @@ PYTHONPATH=build/python:python python3 -m karyo diff-test sample.karyo 0x1400010
 - `passes.PartialRegCleanup` (`"partial_reg_cleanup"`): Simplifies redundant `AL`/`AX`/`EAX` partial-register bitmasks.
 - `passes.CFFUnflatten` (`"cff_unflatten"`): Unflattens OLLVM/Polaris-style control-flow-flattening dispatchers (both `switch` and cascading `icmp` chains, handling unconditional and `select`/`cmov` conditional state transitions) while preserving SSA dominance.
 - `passes.MBASimplify` (`"mba_simplify"`): Collapses linear Mixed Boolean-Arithmetic identities (e.g. `(x^y) + 2*(x&y) -> x+y`, `(x|y) - (x&y) -> x^y`) that stock LLVM `-O2` misses.
+- `passes.CoBRAMBA` (`"cobra_mba"`): Runs Trail of Bits' 36-pass **CoBRA** MBA engine across lifted LLVM IR (handling linear, semilinear/constant-masked, polynomial, mixed-product, and narrowed `trunc` MBAs) with per-expression Z3 `QF_BV` / full-width equivalence verification (included automatically in `DEOBF_Z3_PIPELINE` and `DEOBF_VM_PIPELINE`, or callable via `ir.cobra_simplify()`).
 - `passes.Z3OpaquePred` (`"z3_opaque_pred"`): Queries Z3 under exact path reachability constraints to fold provably constant (`AlwaysTrue` / `AlwaysFalse`) branches into unconditional jumps.
 - `passes.Z3IndirectBr` (`"z3_indirect_br"`): Enumerates feasible `@karyo.jump_indirect` targets via Z3 + `OverlayMap` and rewrites resolved jumps into LLVM `SwitchInst`s.
 - `passes.VMDevirt` (`"vm_devirt"`): Futamura-projection bytecode VM loop specializer over `Constant` `OverlayMap` VIP states (pair with `ir.promote_vm_context(...)` or `fn.devirtualize(...)`).

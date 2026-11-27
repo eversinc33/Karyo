@@ -73,7 +73,62 @@ def main(argv: list[str] | None = None) -> int:
     p_vemu.add_argument("--arg-str", action="append", default=[], help="String argumentInputCase (repeatable, e.g. for djb2/crc32)")
     p_vemu.add_argument("--arg-int", action="append", default=[], help="Integer argument InputCase (repeatable, decimal or 0x hex)")
 
+    p_cobra = sub.add_parser(
+        "cobra-simplify",
+        help="Simplify MBA expression string or lifted function IR via Trail of Bits CoBRA + Z3",
+    )
+    p_cobra.add_argument("--expr", default=None, help="Standalone MBA expression string (e.g. '(x&y)+(x|y)')")
+    p_cobra.add_argument("--bitwidth", type=int, default=64, help="Bitwidth (1..64) for --expr mode")
+    p_cobra.add_argument("--workspace", "-w", default=None, help="Workspace path for function IR mode")
+    p_cobra.add_argument("--va", default=None, help="Function VA (hex or int) for function IR mode")
+    p_cobra.add_argument("--no-verify-z3", action="store_true", help="Skip Z3 equivalence proof gate")
+
     args = parser.parse_args(argv)
+
+    if args.cmd == "cobra-simplify" and args.expr is not None:
+        cres = karyo.cobra_simplify(
+            args.expr,
+            bitwidth=args.bitwidth,
+            verify_z3=not args.no_verify_z3,
+        )
+        print(json.dumps(cres.to_dict(), indent=2))
+        return 0 if cres.simplified else 2
+
+    if args.cmd == "cobra-simplify":
+        if not args.workspace or not args.va:
+            raise SystemExit("cobra-simplify requires either --expr <mba> or both --workspace and --va")
+        proj = karyo.open(args.workspace)
+        va = int(args.va, 0)
+        fn = proj.func(va)
+        from . import passes as kpasses
+
+        with proj.experiment(f"cli_cobra_{va:x}") as exp:
+            base_ir = fn.load_ir()
+            if base_ir is None:
+                base_ir = fn.lift(opt_pipeline=kpasses.CLEAN_LIFT_PIPELINE)
+            before_m = base_ir.metrics.to_dict()
+            work_ir = fn.lift(opt_pipeline=kpasses.CLEAN_LIFT_PIPELINE)
+            roots = work_ir.cobra_simplify(verify_z3=not args.no_verify_z3)
+            work_ir.run_passes("instcombine,simplifycfg,dce")
+            proof = karyo_z3.verify_equiv(base_ir, work_ir, overlay=fn.overlay)
+            if not args.no_verify_z3 and not proof.equivalent:
+                exp.rollback()
+                print(json.dumps({"va": hex(va), "simplified_roots": roots, "proof": proof.to_dict()}, indent=2))
+                return 2
+            exp.commit(f"CoBRA simplified {roots} MBA roots")
+        print(
+            json.dumps(
+                {
+                    "va": hex(va),
+                    "simplified_roots": roots,
+                    "before": before_m,
+                    "after": work_ir.metrics.to_dict(),
+                    "proof": proof.to_dict(),
+                },
+                indent=2,
+            )
+        )
+        return 0
 
     if args.cmd == "init":
         proj = karyo.create(args.binary, args.workspace)

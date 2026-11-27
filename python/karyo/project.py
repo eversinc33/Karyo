@@ -220,6 +220,59 @@ class DifferentialTestResult:
 
 
 @dataclass(frozen=True)
+class CoBRAResult:
+    """Result of Trail of Bits CoBRA MBA expression simplification & Z3 verification."""
+
+    simplified: bool
+    verified: bool
+    z3_proven: bool
+    input_expr: str
+    output_expr: str
+    semantic_class: str
+    bitwidth: int
+    variables: List[str]
+    active_variables: List[str]
+    reason: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "simplified": self.simplified,
+            "verified": self.verified,
+            "z3_proven": self.z3_proven,
+            "input_expr": self.input_expr,
+            "output_expr": self.output_expr,
+            "semantic_class": self.semantic_class,
+            "bitwidth": self.bitwidth,
+            "variables": list(self.variables),
+            "active_variables": list(self.active_variables),
+            "reason": self.reason,
+        }
+
+
+def cobra_simplify(
+    expr: str,
+    *,
+    bitwidth: int = 64,
+    verify_z3: bool = True,
+    max_vars: int = 16,
+) -> CoBRAResult:
+    """Simplify a standalone MBA expression string via Trail of Bits' CoBRA + Z3 proof."""
+    d = _native.cobra_simplify_expr(expr, bitwidth, bool(verify_z3), max_vars)
+    return CoBRAResult(
+        simplified=bool(d["simplified"]),
+        verified=bool(d["verified"]),
+        z3_proven=bool(d["z3_proven"]),
+        input_expr=d["input_expr"],
+        output_expr=d["output_expr"],
+        semantic_class=d["semantic_class"],
+        bitwidth=int(d["bitwidth"]),
+        variables=list(d["variables"]),
+        active_variables=list(d["active_variables"]),
+        reason=d["reason"],
+    )
+
+
+@dataclass(frozen=True)
 class BasicBlock:
     start_va: int
     end_va: int
@@ -336,6 +389,22 @@ class LiftedIR:
         self._sync_workspace()
         return count
 
+    def cobra_simplify(
+        self,
+        *,
+        verify_z3: bool = True,
+        max_vars: int = 16,
+        min_ast_size: int = 3,
+    ) -> int:
+        """Simplify MBA expression trees in this LLVM IR module via Trail of Bits' CoBRA."""
+        count = int(
+            _native.module_simplify_mba_cobra(
+                self._handle, bool(verify_z3), max_vars, min_ast_size
+            )
+        )
+        self._sync_workspace()
+        return count
+
     def fold_opaque_predicates(
         self,
         overlay: Optional[OverlayMap] = None,
@@ -392,6 +461,8 @@ class LiftedIR:
         raw = _native.module_run_passes(self._handle, pipe_str, ov_handle)
         self._sync_workspace()
         return IRMetrics.from_dict(raw)
+
+    optimize = run_passes
 
     def emit_coff(self, out_path: Optional[Union[str, Path]] = None) -> bytes:
         obj = _native.module_emit_coff(self._handle)

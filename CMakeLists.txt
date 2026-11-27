@@ -25,10 +25,22 @@ pkg_check_modules(Z3 REQUIRED IMPORTED_TARGET z3)
 find_library(UNICORN_LIBRARY NAMES unicorn libunicorn.so.2 REQUIRED)
 message(STATUS "Found Unicorn library: ${UNICORN_LIBRARY}")
 
+# Link against shared LLVM library if available, otherwise individual components
+if(TARGET LLVM)
+  set(KARYO_LLVM_LIBS LLVM)
+else()
+  llvm_map_components_to_libnames(KARYO_LLVM_LIBS
+    Core Passes Support IRReader BitWriter BitReader Target TargetParser
+    X86CodeGen X86AsmParser X86Desc X86Info Analysis TransformUtils ScalarOpts
+    InstCombine IPO MC
+  )
+endif()
+
 # ---------------------------------------------------------------------------
-# Vendored minimal Ghidra SLEIGH (libsla)
+# Vendored minimal Ghidra SLEIGH (libsla) & Trail of Bits CoBRA MBA Solver
 # ---------------------------------------------------------------------------
 add_subdirectory(third_party/sleigh)
+add_subdirectory(third_party/cobra)
 
 # ---------------------------------------------------------------------------
 # Core library: karyo_core
@@ -41,9 +53,14 @@ add_library(karyo_core STATIC
   src/emulator.cpp
   src/sleigh_engine.cpp
   src/llvm_lifter.cpp
+  src/cobra_mba.cpp
   src/z3_engine.cpp
   src/workspace.cpp
   src/project.cpp
+)
+
+set_source_files_properties(src/cobra_mba.cpp PROPERTIES
+  COMPILE_OPTIONS "-std=c++23;-Wno-missing-field-initializers"
 )
 
 target_include_directories(karyo_core
@@ -57,20 +74,10 @@ target_compile_definitions(karyo_core
     KARYO_SLEIGH_SPEC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/third_party/sleigh/specs"
 )
 
-# Link against shared LLVM library if available, otherwise individual components
-if(TARGET LLVM)
-  set(KARYO_LLVM_LIBS LLVM)
-else()
-  llvm_map_components_to_libnames(KARYO_LLVM_LIBS
-    Core Passes Support IRReader BitWriter BitReader Target TargetParser
-    X86CodeGen X86AsmParser X86Desc X86Info Analysis TransformUtils ScalarOpts
-    InstCombine IPO MC
-  )
-endif()
-
 target_link_libraries(karyo_core
   PUBLIC
     karyo_sleigh
+    karyo_cobra
     LIEF::LIEF
     Zydis::Zydis
     SQLite::SQLite3
@@ -115,6 +122,7 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_phase2_passes_and_patcher.cpp
     tests/cpp/test_phase3_z3_engine.cpp
     tests/cpp/test_phase4_vm_devirt.cpp
+    tests/cpp/test_phase5_cobra_mba.cpp
   )
   target_link_libraries(karyo_tests PRIVATE karyo_core GTest::gtest_main)
   include(GoogleTest)

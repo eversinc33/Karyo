@@ -1,3 +1,4 @@
+#include <karyo/cobra_mba.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/z3_engine.hpp>
 
@@ -1145,6 +1146,11 @@ uint32_t LiftedModule::simplify_mba() {
   return total;
 }
 
+uint32_t LiftedModule::simplify_mba_cobra(bool verify_z3, uint32_t max_vars,
+                                          uint32_t min_ast_size) {
+  return CoBRAEngine::simplify_module(*this, verify_z3, max_vars, min_ast_size);
+}
+
 uint32_t LiftedModule::fold_opaque_predicates(const OverlayMap* overlay, uint32_t timeout_ms) {
   return Z3Engine::fold_opaque_predicates(*this, overlay, timeout_ms);
 }
@@ -1599,6 +1605,10 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
       run_llvm_segment(pending_llvm);
       pending_llvm.clear();
       simplify_mba();
+    } else if (tok == "cobra_mba" || tok == "cobra-simplify") {
+      run_llvm_segment(pending_llvm);
+      pending_llvm.clear();
+      simplify_mba_cobra(/*verify_z3=*/true);
     } else if (tok == "z3_opaque_pred") {
       run_llvm_segment(pending_llvm);
       pending_llvm.clear();

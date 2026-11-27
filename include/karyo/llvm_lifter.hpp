@@ -67,6 +67,12 @@ class LiftedModule {
   /// Returns the number of expressions simplified.
   uint32_t simplify_mba();
 
+  /// Runs Trail of Bits' CoBRA 36-pass MBA solver across all functions in the module
+  /// (handling linear, semilinear/constant-masked, polynomial, mixed-product, and narrowed
+  /// `trunc` MBAs), optionally gated by per-expression Z3 equivalence proof.
+  uint32_t simplify_mba_cobra(bool verify_z3 = true, uint32_t max_vars = 16,
+                              uint32_t min_ast_size = 3);
+
   /// Runs Karyo's Z3-backed OpaquePredicatePass: folds provably constant conditional
   /// branches into unconditional jumps under exact path constraints.
   uint32_t fold_opaque_predicates(const OverlayMap* overlay = nullptr, uint32_t timeout_ms = 1000);

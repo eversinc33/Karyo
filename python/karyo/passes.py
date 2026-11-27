@@ -22,6 +22,7 @@ StackPromote = PassSpec("stack_promote")
 PartialRegCleanup = PassSpec("partial_reg_cleanup")
 CFFUnflatten = PassSpec("cff_unflatten")
 MBASimplify = PassSpec("mba_simplify")
+CoBRAMBA = PassSpec("cobra_mba")
 Z3OpaquePred = PassSpec("z3_opaque_pred")
 Z3IndirectBr = PassSpec("z3_indirect_br")
 VMDevirt = PassSpec("vm_devirt")
@@ -92,11 +93,13 @@ DEOBF_Z3_PIPELINE = [
     OverlayFold,
     SCCP,
     MBASimplify,
+    CoBRAMBA,
     InstCombine,
     Z3OpaquePred,
     SimplifyCFG,
     CFFUnflatten,
     MBASimplify,
+    CoBRAMBA,
     O2,
 ]
 DEOBF_VM_PIPELINE = [
@@ -110,6 +113,7 @@ DEOBF_VM_PIPELINE = [
     SimplifyCFG,
     VMDevirt,
     MBASimplify,
+    CoBRAMBA,
     Z3OpaquePred,
     O2,
 ]

@@ -1,3 +1,4 @@
+#include <karyo/cobra_mba.hpp>
 #include <karyo/project.hpp>
 
 #include <fstream>
@@ -37,7 +38,8 @@ void print_usage() {
             << "  karyo-cli cfg <workspace.karyo> <hex_va>\n"
             << "  karyo-cli lift <workspace.karyo> <hex_va> [opt_pipeline]\n"
             << "  karyo-cli compile <workspace.karyo> <hex_va> <out.obj>\n"
-            << "  karyo-cli patch <workspace.karyo> <out.exe> <hex_va1> [hex_va2 ...]\n";
+            << "  karyo-cli patch <workspace.karyo> <out.exe> <hex_va1> [hex_va2 ...]\n"
+            << "  karyo-cli cobra-expr <mba_expr> [bitwidth]\n";
 }
 
 }  // namespace
@@ -50,6 +52,19 @@ int main(int argc, char** argv) {
 
   std::string cmd = argv[1];
   try {
+    if (cmd == "cobra-expr") {
+      uint32_t bw = (argc >= 4) ? static_cast<uint32_t>(std::stoul(argv[3])) : 64;
+      auto res = karyo::CoBRAEngine::simplify_expression(argv[2], bw, /*verify_z3=*/true);
+      std::cout << "{\"simplified\":" << (res.simplified ? "true" : "false")
+                << ",\"verified\":" << (res.verified ? "true" : "false")
+                << ",\"z3_proven\":" << (res.z3_proven ? "true" : "false")
+                << ",\"bitwidth\":" << res.bitwidth
+                << ",\"semantic_class\":\"" << json_escape(res.semantic_class) << "\""
+                << ",\"input_expr\":\"" << json_escape(res.input_expr) << "\""
+                << ",\"output_expr\":\"" << json_escape(res.output_expr) << "\""
+                << ",\"reason\":\"" << json_escape(res.reason) << "\"}\n";
+      return res.simplified ? 0 : 2;
+    }
     if (cmd == "init") {
       if (argc < 4) {
         print_usage();
