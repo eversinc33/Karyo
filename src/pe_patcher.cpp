@@ -409,6 +409,24 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
                       0xC3});                              // ret
   }
 
+  // Scalar float truncation helper. MSVC lowers `llvm.trunc.f64/f32` to a libcall named `trunc`.
+  const size_t trunc_stub_off = align_up(karyo_buf.size(), 8);
+  karyo_buf.resize(trunc_stub_off, 0xCC);
+  if (arch == Arch::X86_64) {
+    // roundsd xmm0, xmm0, 3 (truncate); ret
+    karyo_buf.insert(karyo_buf.end(), {0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x03, 0xC3});
+  } else {
+    karyo_buf.insert(karyo_buf.end(), {0x31, 0xC0, 0xC3});  // xor eax, eax; ret
+  }
+  const size_t truncf_stub_off = align_up(karyo_buf.size(), 8);
+  karyo_buf.resize(truncf_stub_off, 0xCC);
+  if (arch == Arch::X86_64) {
+    // roundss xmm0, xmm0, 3 (truncate); ret
+    karyo_buf.insert(karyo_buf.end(), {0x66, 0x0F, 0x3A, 0x0A, 0xC0, 0x03, 0xC3});
+  } else {
+    karyo_buf.insert(karyo_buf.end(), {0x31, 0xC0, 0xC3});
+  }
+
   size_t memcpy_stub_off = 0;
   size_t memset_stub_off = 0;
   memcpy_stub_off = align_up(karyo_buf.size(), 8);
@@ -579,6 +597,12 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     }
     if (unmangled == "karyo.call_indirect" || unmangled == "karyo.jump_indirect") {
       return karyo_va + call_ind_stub_off;
+    }
+    if (unmangled == "trunc") {
+      return karyo_va + trunc_stub_off;
+    }
+    if (unmangled == "truncf") {
+      return karyo_va + truncf_stub_off;
     }
     if (unmangled == "karyo.intrinsic.swi") {
       return karyo_va + swi_stub_off;
