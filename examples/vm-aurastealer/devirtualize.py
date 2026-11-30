@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import re
 import struct
 import sys
 import time
@@ -190,7 +191,7 @@ def main() -> None:
                 noop_vas=[chkstk_hits[0]],
                 custom_symbols=custom_syms,
             ),
-            max_nodes=60000,
+            max_nodes=200000,
             max_node_revisits=revisits,
             optimize=True,
         )
@@ -211,14 +212,28 @@ def main() -> None:
         def block_count(r: karyo.ConcolicResult) -> int:
             return sum(1 for line in r.ir.text.splitlines() if line.endswith(":"))
 
+        def external_target_count(r: karyo.ConcolicResult) -> int:
+            hits = re.findall(
+                r"@(__karyo_va_[0-9a-fA-F]+|__karyo_iat_\w+|karyo\.call_indirect)",
+                r.ir.text,
+            )
+            return len(set(hits))
+
         for i, p in enumerate(vm_protected_pdatas):
             r_loop = batch_res[2 * i]
             r_first = batch_res[2 * i + 1]
             b_loop, b_first = block_count(r_loop), block_count(r_first)
-            if b_loop != b_first:
-                r = r_loop if b_loop > b_first else r_first
+            n_loop, n_first = external_target_count(r_loop), external_target_count(r_first)
+            # Reviewer TODO: heuristic workaround for re-emission path loss. Prefer the variant
+            # that reaches more external targets. If both reach the same set, take the smaller
+            # graph to avoid duplicate over-exploration. With no external calls, take the larger
+            # graph so loop convergence is preserved.
+            if n_loop != n_first:
+                r = r_loop if n_loop > n_first else r_first
+            elif n_loop > 0:
+                r = r_loop if b_loop < b_first else r_first
             else:
-                r = r_loop if len(r_loop.ir.text) >= len(r_first.ir.text) else r_first
+                r = r_loop if b_loop > b_first else r_first
             ok, err = r.ir.verify()
             if not ok:
                 print(f"Error: IR verification failed on {p.start_va:#x}: {err}", file=sys.stderr)
