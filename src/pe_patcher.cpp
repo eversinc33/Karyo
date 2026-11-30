@@ -11,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <unordered_set>
 #include <stdexcept>
 
 namespace karyo {
@@ -92,8 +93,7 @@ bool should_keep_coff_section(llvm::StringRef name, uint32_t characteristics) {
       (llvm::COFF::IMAGE_SCN_LNK_INFO | llvm::COFF::IMAGE_SCN_LNK_REMOVE)) {
     return false;
   }
-  if (name.starts_with(".debug") || name.starts_with(".llvm") || name == ".drectve" ||
-      name.starts_with(".pdata") || name.starts_with(".xdata")) {
+  if (name.starts_with(".debug") || name.starts_with(".llvm") || name == ".drectve") {
     return false;
   }
   return true;
@@ -745,6 +745,78 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         reloc_count,
     });
   }
+
+  // Merge COFF `.pdata` tables into one sorted RUNTIME_FUNCTION array inside `.karyo` and
+  // point the PE exception directory at it. The original directory points into the wiped VM
+  // region, so leaving it unchanged makes every unwind lookup read 0xCC bytes.
+  std::vector<std::array<uint32_t, 3>> rt_entries;
+  for (auto& lay : layouts) {
+    for (const llvm::object::SectionRef& sec : lay.coff->sections()) {
+      auto exp_name = sec.getName();
+      if (!exp_name || *exp_name != ".pdata") continue;
+      int32_t sec_id = static_cast<int32_t>(lay.coff->getSectionID(sec));
+      auto off_it = lay.sec_offsets.find(sec_id);
+      if (off_it == lay.sec_offsets.end()) continue;
+      const auto* csec = lay.coff->getCOFFSection(sec);
+      size_t off = off_it->second;
+      size_t sz = csec->SizeOfRawData;
+      for (size_t e = 0; e + 12 <= sz; e += 12) {
+        uint32_t begin = 0;
+        uint32_t end = 0;
+        uint32_t unwind = 0;
+        std::memcpy(&begin, karyo_buf.data() + off + e, 4);
+        std::memcpy(&end, karyo_buf.data() + off + e + 4, 4);
+        std::memcpy(&unwind, karyo_buf.data() + off + e + 8, 4);
+        if (begin == 0 && end == 0 && unwind == 0) continue;
+        rt_entries.push_back({begin, end, unwind});
+      }
+    }
+  }
+  std::sort(rt_entries.begin(), rt_entries.end(),
+            [](const auto& a, const auto& b) { return a[0] < b[0]; });
+  if (auto* dd = pe->data_directory(LIEF::PE::DataDirectory::TYPES::EXCEPTION_TABLE)) {
+    if (rt_entries.empty()) {
+      dd->RVA(0);
+      dd->size(0);
+    } else {
+      size_t pdata_off = align_up(karyo_buf.size(), 4);
+      karyo_buf.resize(pdata_off, 0xCC);
+      for (const auto& e : rt_entries) {
+        for (uint32_t v : e) {
+          for (int b = 0; b < 4; ++b) {
+            karyo_buf.push_back(static_cast<uint8_t>((v >> (8 * b)) & 0xFF));
+          }
+        }
+      }
+      dd->RVA(static_cast<uint32_t>((karyo_va + pdata_off) - image_base));
+      dd->size(static_cast<uint32_t>(rt_entries.size() * 12));
+      report.karyo_section_size = static_cast<uint32_t>(karyo_buf.size());
+    }
+  }
+
+  // Add DIR64 relocations for raw `mov r64, imm64` image addresses in `.karyo`. LLVM emits
+  // these for constant global pointers; without DIR64 the code breaks if the image is relocated.
+  std::unordered_set<uint32_t> reloc_rvas;
+  for (const auto& [rva, _] : new_base_relocs) reloc_rvas.insert(rva);
+  const uint64_t image_end = image_base + pe->virtual_size();
+  for (size_t i = 0; i + 10 <= karyo_buf.size(); ++i) {
+    uint8_t b0 = karyo_buf[i];
+    uint8_t b1 = karyo_buf[i + 1];
+    if ((b0 == 0x48 || b0 == 0x49) && b1 >= 0xB8 && b1 <= 0xBF) {
+      uint64_t imm = 0;
+      std::memcpy(&imm, karyo_buf.data() + i + 2, sizeof(imm));
+      if (imm >= image_base && imm < image_end) {
+        uint32_t rva = static_cast<uint32_t>((karyo_va + i + 2) - image_base);
+        if (reloc_rvas.insert(rva).second) {
+          new_base_relocs.emplace_back(rva, LIEF::PE::RelocationEntry::BASE_TYPES::DIR64);
+        }
+      }
+      i += 9;
+    }
+  }
+
+  // Keep the section's virtual size in sync with the merged table appended above.
+  added_sec->virtual_size(static_cast<uint32_t>(karyo_buf.size()));
 
   // Update `.karyo` section bytes with finalized relocations & shims
   added_sec->content(karyo_buf);
