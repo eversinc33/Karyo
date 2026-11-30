@@ -166,14 +166,17 @@ def main() -> None:
         karyo.ConcolicConfig(
             entry_va=p.start_va,
             func_name=f"sub_{p.start_va:x}",
-            arenas=[karyo.MemoryArena("vmctx", ctx1 - 0x100, 0x700)],
+            initial_regs={"RBP": ctx1},
+            # The VM context pool has two slots, 0x1A0 apart. The dispatcher's rbp selects the
+            # live slot, so promote both and key VIP/rolling-key loads off rbp.
+            arenas=[karyo.MemoryArena("vmctx", ctx0 - 0x100, (ctx1 - ctx0) + 0x700)],
             node_key=karyo.NodeKeySpec(
-                vpc_expr=karyo.StateExpr.mem(ctx1 + vip_off, 8),
+                vpc_expr=karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + vip_off, 8),
                 track_rsp_in_ranges=[(vm_lo, vm_hi)],
                 hash_tos_in_vm_ranges=True,
                 key_exprs=[
                     karyo.StateExpr.reg("RBP"),
-                    karyo.StateExpr.mem(ctx1 + rkey_off, 4),
+                    karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + rkey_off, 4),
                 ],
                 dispatcher_ranges=dispatcher_ranges,
                 dispatcher_stack_window=0xD0,
@@ -188,7 +191,10 @@ def main() -> None:
                 custom_symbols=custom_syms,
             ),
             max_nodes=60000,
-            max_node_revisits=16,
+            # Re-emitting a revisited node discards its old fork blocks, which orphans the paths
+            # already explored through that node. Keep the first emission; it preserves all VM
+            # paths and keeps the function reachable from entry.
+            max_node_revisits=0,
             optimize=True,
         )
         for p in vm_protected_pdatas
