@@ -139,6 +139,21 @@ void SymMemOverlay::set(VA va, int16_t v) {
   (*it->second)[va & 0xFF] = v;
 }
 
+uint64_t SymMemOverlay::hash() const {
+  constexpr uint64_t kOffset = 14695981039346656037ULL;
+  constexpr uint64_t kPrime = 1099511628211ULL;
+  uint64_t h = kOffset;
+  for (const auto& [page, data] : pages_) {
+    h ^= page;
+    h *= kPrime;
+    for (int16_t v : *data) {
+      h ^= static_cast<uint16_t>(v);
+      h *= kPrime;
+    }
+  }
+  return h;
+}
+
 bool SymMemOverlay::has_dirty_in_range(VA va, uint32_t size) const {
   for (uint32_t i = 0; i < size; ++i) {
     int16_t v = get(va + i);
@@ -972,6 +987,18 @@ class ExplorerSession {
       }
     }
 
+    if (opts_.node_key.full_state_hash) {
+      uint64_t full = 14695981039346656037ULL;
+      for (size_t i = 0; i < st.regs.size(); ++i) {
+        uint64_t v = st.reg_known.known(i, 1) ? st.regs[i] : 0x80000000ULL + (i & 0xFF);
+        full ^= v;
+        full *= 1099511628211ULL;
+      }
+      full ^= st.mem_ov.hash();
+      full *= 1099511628211ULL;
+      h ^= full;
+      h *= 1099511628211ULL;
+    }
     if (opts_.node_key.custom_key_fn) {
       h = opts_.node_key.custom_key_fn(view, next_addr, h);
     }
@@ -1241,6 +1268,7 @@ class ExplorerSession {
   // symbolic so later loads do not fold stale pre-call values. Without an object size, use a
   // bounded window inside the containing arena/section.
   void clobber_pointer_memory(ConcolicState& st, const std::vector<VA>& args) const {
+    const uint64_t rsp = read_reg_u64(st, sp_reg_name_).value_or(0);
     for (VA p : args) {
       if (p == 0 || p == opts_.sentinel_va) continue;
       uint64_t lo = p;
@@ -1255,6 +1283,8 @@ class ExplorerSession {
         lo = p;
         hi = std::min<uint64_t>(p + 0x1000ULL, sec->va + sec->virtual_size);
       }
+      // Do not clobber the return-address slot at [rsp]; the post-call continuation reads it.
+      if (rsp && lo <= rsp && rsp < hi) hi = rsp;
       for (uint64_t b = lo; b < hi; ++b) {
         st.mem_ov.set(b, SymMemOverlay::kDirtySym);
       }

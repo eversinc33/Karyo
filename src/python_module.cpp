@@ -1306,6 +1306,9 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
     if (PyObject* dsvr = PyDict_GetItemString(nk, "dispatcher_stack_value_ranges")) {
       if (!parse_va_pairs(dsvr, opts.node_key.dispatcher_stack_value_ranges)) return false;
     }
+    if (PyObject* fsh = PyDict_GetItemString(nk, "full_state_hash")) {
+      opts.node_key.full_state_hash = PyObject_IsTrue(fsh);
+    }
     PyObject* ck = PyDict_GetItemString(nk, "custom_key_fn");
     if (ck && ck != Py_None && PyCallable_Check(ck)) {
       auto holder = make_gil_py_holder(ck);
