@@ -19,3 +19,5 @@ compile_commands.json
 *.id2
 *.nam
 *.til
+python/karyo.egg-info/
+uv.lock

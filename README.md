@@ -18,7 +18,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build -j$(nproc)
 ```
 
-This produces the native CLI at `build/karyo-cli` and the Python extension at `build/python/_karyo_native.so`. Verify the build:
+This produces the native CLI at `build/karyo-cli` and the Python extension at `build/python/_karyo_native.so`.
 
 #### 2. Install the Python API
 
@@ -31,6 +31,8 @@ python3 -m pip install -e ./python
 The skill contains the documentation for your agent to use **Karyo**. Copy [`skills/karyo/SKILL.md`](skills/karyo/SKILL.md) into your agent's skills directory.
 
 #### 4. Use it 
+
+Prompt your agent, e.g.:
 
 > Load the `karyo` skill and deobfuscate `sample.exe`
 
