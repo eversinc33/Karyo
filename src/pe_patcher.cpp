@@ -815,8 +815,9 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     }
   }
 
-  // Keep the section's virtual size in sync with the merged table appended above.
+  // Keep the section's virtual and raw sizes in sync with the merged table appended above.
   added_sec->virtual_size(static_cast<uint32_t>(karyo_buf.size()));
+  added_sec->sizeof_raw_data(static_cast<uint32_t>(align_up(karyo_buf.size(), 0x200)));
 
   // Update `.karyo` section bytes with finalized relocations & shims
   added_sec->content(karyo_buf);
