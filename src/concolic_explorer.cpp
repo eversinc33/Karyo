@@ -2548,13 +2548,18 @@ class ExplorerSession {
     }
     for (auto* ci : helper_calls) {
       llvm::IRBuilder<> B(ci);
+      // Keep these accesses volatile. The address is an integer-derived pointer into the local
+      // frame, so LLVM alias analysis cannot prove that an external call does not modify it.
+      // Volatile prevents mem2reg/DSE from folding a stale pre-call value across the call.
       if (ci->getCalledFunction()->getName() == "__karyo_ext_stack_read") {
         llvm::Value* p = B.CreateIntToPtr(ci->getArgOperand(0), target_ptr_ty);
-        llvm::Value* ld = B.CreateLoad(iptr_ty, p);
+        llvm::LoadInst* ld = B.CreateLoad(iptr_ty, p);
+        ld->setVolatile(true);
         ci->replaceAllUsesWith(ld);
       } else {
         llvm::Value* p = B.CreateIntToPtr(ci->getArgOperand(0), target_ptr_ty);
-        B.CreateStore(ci->getArgOperand(1), p);
+        llvm::StoreInst* st = B.CreateStore(ci->getArgOperand(1), p);
+        st->setVolatile(true);
       }
       ci->eraseFromParent();
     }
