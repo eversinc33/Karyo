@@ -259,10 +259,10 @@ def main() -> None:
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         print(f"[*] Emitting patched PE binary to {args.out}...")
+        # Karyo derives the wipe range from protected .pdata stubs by default.
         rep = proj.patch_binary(
             args.out,
             functions=chosen,
-            wipe_ranges=[(vm_lo, vm_hi - vm_lo)],
             extra_symbols={"memcpy": memcpy_hits[0], "memmove": memcpy_hits[0], "memset": memset_hits[0]},
         )
         print(f"[*] Successfully wrote patched binary to {args.out}: {rep.to_dict()['karyo_section_size']} bytes in .karyo")
