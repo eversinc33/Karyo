@@ -210,7 +210,8 @@ def main() -> None:
         chosen: list[karyo.ConcolicResult] = []
 
         def block_count(r: karyo.ConcolicResult) -> int:
-            return sum(1 for line in r.ir.text.splitlines() if line.endswith(":"))
+            # Labels carry a trailing "; preds = ..." comment, so match the label prefix.
+            return sum(1 for line in r.ir.text.splitlines() if re.match(r"[A-Za-z0-9_.]+:", line))
 
         def external_target_count(r: karyo.ConcolicResult) -> int:
             hits = re.findall(
