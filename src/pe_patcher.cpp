@@ -473,19 +473,35 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
                       0x5F, 0xC3});                        // pop edi; ret
   }
 
-  // Pass 2: Inject `.karyo` section into LIEF PE binary to obtain its exact Virtual Address
-  LIEF::PE::Section karyo_sec(".karyo");
-  karyo_sec.content(karyo_buf);
-  karyo_sec.characteristics(
-      static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::CNT_CODE) |
-      static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE) |
-      static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_READ));
+  // Pass 2: Place code either in a wiped `.text` range (GT-style in-place patch) or, when no
+  // wipe range is given, in a dedicated section. In-place placement keeps the PE layout as-is.
+  LIEF::PE::Section* added_sec = nullptr;
+  LIEF::PE::Section* text_sec = nullptr;
+  size_t text_off = 0;
+  VA karyo_va = 0;
 
-  LIEF::PE::Section* added_sec = pe->add_section(karyo_sec);
-  if (!added_sec) {
-    throw std::runtime_error("PEPatcher: LIEF failed to add .karyo section");
+  if (!wipe_ranges.empty()) {
+    VA place_va = align_up(wipe_ranges.front().first, 0x10);
+    text_sec = pe->section_from_rva(place_va - image_base);
+    if (!text_sec || text_sec->name() != ".text") {
+      throw std::runtime_error("PEPatcher: wipe range is not inside .text");
+    }
+    text_off = static_cast<size_t>((place_va - image_base) - text_sec->virtual_address());
+    karyo_va = place_va;
+  } else {
+    LIEF::PE::Section karyo_sec(".karyo");
+    karyo_sec.content(karyo_buf);
+    karyo_sec.characteristics(
+        static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::CNT_CODE) |
+        static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE) |
+        static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_READ));
+
+    added_sec = pe->add_section(karyo_sec);
+    if (!added_sec) {
+      throw std::runtime_error("PEPatcher: LIEF failed to add .karyo section");
+    }
+    karyo_va = image_base + added_sec->virtual_address();
   }
-  const VA karyo_va = image_base + added_sec->virtual_address();
 
   // Emit 6-byte IAT jump thunks (`FF 25 rel32` on x64, `FF 25 addr32` on x86)
   std::vector<std::pair<uint32_t, LIEF::PE::RelocationEntry::BASE_TYPES>> new_base_relocs;
@@ -816,12 +832,23 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     }
   }
 
-  // Keep the section's virtual and raw sizes in sync with the merged table appended above.
-  added_sec->virtual_size(static_cast<uint32_t>(karyo_buf.size()));
-  added_sec->sizeof_raw_data(static_cast<uint32_t>(align_up(karyo_buf.size(), 0x200)));
-
-  // Update `.karyo` section bytes with finalized relocations & shims
-  added_sec->content(karyo_buf);
+  // Keep section sizes in sync and write the finalized buffer (code, stubs, `.pdata`).
+  if (text_sec) {
+    auto span = text_sec->content();
+    std::vector<uint8_t> text_bytes(span.begin(), span.end());
+    size_t need = text_off + karyo_buf.size();
+    if (need > text_bytes.size()) text_bytes.resize(need, 0xCC);
+    std::memcpy(text_bytes.data() + text_off, karyo_buf.data(), karyo_buf.size());
+    text_sec->content(text_bytes);
+    text_sec->virtual_size(std::max<uint32_t>(text_sec->virtual_size(),
+                                              static_cast<uint32_t>(need)));
+    text_sec->sizeof_raw_data(std::max<uint32_t>(text_sec->sizeof_raw_data(),
+                                                 static_cast<uint32_t>(align_up(need, 0x200))));
+  } else {
+    added_sec->virtual_size(static_cast<uint32_t>(karyo_buf.size()));
+    added_sec->sizeof_raw_data(static_cast<uint32_t>(align_up(karyo_buf.size(), 0x200)));
+    added_sec->content(karyo_buf);
+  }
 
   // Pass 4: Emit `.reloc` base relocation blocks if needed for ASLR safety
   LIEF::PE::Builder::config_t bcfg;
