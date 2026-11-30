@@ -1237,6 +1237,30 @@ class ExplorerSession {
     return ir.CreateLoad(iptr_ty, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
   }
 
+  // An external call can write through any pointer argument. Mark the reachable data as
+  // symbolic so later loads do not fold stale pre-call values. Without an object size, use a
+  // bounded window inside the containing arena/section.
+  void clobber_pointer_memory(ConcolicState& st, const std::vector<VA>& args) const {
+    for (VA p : args) {
+      if (p == 0 || p == opts_.sentinel_va) continue;
+      uint64_t lo = p;
+      uint64_t hi = p;
+      int aidx = find_arena_index(p, 1);
+      if (aidx >= 0) {
+        lo = std::max<uint64_t>(p, arenas_[aidx].base_va);
+        hi = std::min<uint64_t>(p + 0x1000ULL, arenas_[aidx].base_va + arenas_[aidx].size);
+      } else {
+        const SectionInfo* sec = image_.section_at(p);
+        if (!sec || image_.is_readonly(p)) continue;
+        lo = p;
+        hi = std::min<uint64_t>(p + 0x1000ULL, sec->va + sec->virtual_size);
+      }
+      for (uint64_t b = lo; b < hi; ++b) {
+        st.mem_ov.set(b, SymMemOverlay::kDirtySym);
+      }
+    }
+  }
+
   std::vector<VA> collect_stack_sync_slots(const ConcolicState& st,
                                            const std::vector<VA>& ptr_args,
                                            VA rsp_at_call) const {
@@ -1244,8 +1268,11 @@ class ExplorerSession {
     if (!opts_.fresh_stack || stack_alloca_idx_ < 0 || opts_.call_boundary.stack_out_param_sync_bytes == 0) {
       return slots;
     }
+    if (rsp_at_call == 0) return slots;
     for (VA base_va : ptr_args) {
-      if (base_va < rsp_at_call || base_va >= opts_.stack_top) continue;
+      if (base_va < opts_.stack_base || base_va < rsp_at_call || base_va >= opts_.stack_top) {
+        continue;
+      }
       for (uint64_t off = 0; off < opts_.call_boundary.stack_out_param_sync_bytes;
            off += ptr_bytes_) {
         VA slot_va = base_va + off;
@@ -1430,6 +1457,7 @@ class ExplorerSession {
     auto ext_fn = mod_->getOrInsertFunction(sym_name, ext_ty);
 
     std::vector<llvm::Value*> call_args;
+    std::vector<VA> ptr_args;
     std::vector<VA> stack_ptr_args;
 
     static const char* kWin64Regs[4] = {"RCX", "RDX", "R8", "R9"};
@@ -1438,7 +1466,10 @@ class ExplorerSession {
         llvm::Value* av = load_reg_arg(s, kWin64Regs[a], ir);
         call_args.push_back(av);
         if (auto cv = read_reg_u64(s.st, kWin64Regs[a])) {
-          if (*cv >= sp_at_call && *cv < opts_.stack_top) stack_ptr_args.push_back(*cv);
+          ptr_args.push_back(*cv);
+          if (*cv >= opts_.stack_base && *cv >= sp_at_call && *cv < opts_.stack_top) {
+            stack_ptr_args.push_back(*cv);
+          }
         }
       } else {
         uint64_t slot_va =
@@ -1449,7 +1480,10 @@ class ExplorerSession {
         if (sp_at_call && read_concrete_mem(slot_va, ptr_bytes_, s.st, sv)) {
           uint64_t u = sv.getZExtValue();
           call_args.push_back(llvm::ConstantInt::get(iptr_ty, u));
-          if (u >= sp_at_call && u < opts_.stack_top) stack_ptr_args.push_back(u);
+          ptr_args.push_back(u);
+          if (u >= opts_.stack_base && u >= sp_at_call && u < opts_.stack_top) {
+            stack_ptr_args.push_back(u);
+          }
         } else if (sp_at_call && find_arena_index(slot_va, ptr_bytes_) >= 0) {
           int aidx = find_arena_index(slot_va, ptr_bytes_);
           uint64_t rel = slot_va - arenas_[aidx].base_va;
@@ -1467,6 +1501,7 @@ class ExplorerSession {
     flush_stack_sync_slots(s.st, sync_slots, ir);
 
     llvm::Value* res = ir.CreateCall(ext_fn, call_args);
+    clobber_pointer_memory(s.st, ptr_args);
 
     // Store return value in RAX/EAX and clobber volatile caller-saved GPRs in concrete state!
     auto mark_sym_reg = [&](const char* rname) {
@@ -1513,6 +1548,7 @@ class ExplorerSession {
     llvm::Value* a2 = load_reg_arg(s, arch_ == Arch::X86_64 ? "R8" : "EAX", ir);
     llvm::Value* a3 = load_reg_arg(s, arch_ == Arch::X86_64 ? "R9" : "EBX", ir);
     llvm::Value* res = ir.CreateCall(ind_fn, {target_val, a0, a1, a2, a3});
+    clobber_pointer_memory(s.st, ptr_args);
 
     auto mark_sym_reg = [&](const char* rname) {
       auto it = reg_by_name_.find(rname);
