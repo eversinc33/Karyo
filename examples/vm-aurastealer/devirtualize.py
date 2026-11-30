@@ -61,7 +61,8 @@ def main() -> None:
     for p in pdatas:
         if p.start_va < vm_hi or p.end_va <= p.start_va:
             continue
-        for ins in proj.disasm(p.start_va, max_insns=24):
+        # Long prologues must be walked to the end, not just 24 instructions.
+        for ins in proj.disasm(p.start_va, max_insns=256):
             if ins["va"] >= p.end_va:
                 break
             if ins["mnemonic"] == "jmp" and ins["direct_target"] is not None:
@@ -170,7 +171,10 @@ def main() -> None:
                 vpc_expr=karyo.StateExpr.mem(ctx1 + vip_off, 8),
                 track_rsp_in_ranges=[(vm_lo, vm_hi)],
                 hash_tos_in_vm_ranges=True,
-                key_exprs=[karyo.StateExpr.mem(ctx1 + rkey_off, 4)],
+                key_exprs=[
+                    karyo.StateExpr.reg("RBP"),
+                    karyo.StateExpr.mem(ctx1 + rkey_off, 4),
+                ],
                 dispatcher_ranges=dispatcher_ranges,
                 dispatcher_stack_window=0xD0,
                 dispatcher_stack_value_ranges=[(vm_lo, text_end), (0x80000, text_end - ib)],
@@ -183,7 +187,7 @@ def main() -> None:
                 noop_vas=[chkstk_hits[0]],
                 custom_symbols=custom_syms,
             ),
-            max_nodes=30000,
+            max_nodes=60000,
             max_node_revisits=16,
             optimize=True,
         )
