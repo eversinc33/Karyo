@@ -504,13 +504,13 @@ struct NodeKey {
   VA addr = 0;
   VA vpc = 0;
   uint64_t rsp = 0;
-  uint64_t call_ctx = 0;
+  uint64_t state_hash = 0;
 
   bool operator<(const NodeKey& o) const {
     if (addr != o.addr) return addr < o.addr;
     if (vpc != o.vpc) return vpc < o.vpc;
     if (rsp != o.rsp) return rsp < o.rsp;
-    return call_ctx < o.call_ctx;
+    return state_hash < o.state_hash;
   }
 };
 
@@ -637,8 +637,8 @@ class ExplorerSession {
 
     VA init_vpc = eval_vpc(init_st);
     uint64_t init_rsp = track_rsp_for(opts_.entry_va, init_st);
-    uint64_t init_ctx = eval_call_ctx(init_st, opts_.entry_va);
-    NodeKey root_key{opts_.entry_va, init_vpc, init_rsp, init_ctx};
+    uint64_t init_state_hash = eval_state_hash(init_st, opts_.entry_va);
+    NodeKey root_key{opts_.entry_va, init_vpc, init_rsp, init_state_hash};
 
     auto* root_bb = create_node_bb(root_key);
     node_bb_[root_key] = root_bb;
@@ -924,7 +924,7 @@ class ExplorerSession {
     return read_reg_u64(st, sp_reg_name_).value_or(0);
   }
 
-  uint64_t eval_call_ctx(const ConcolicState& st, VA next_addr) const {
+  uint64_t eval_state_hash(const ConcolicState& st, VA next_addr) const {
     StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base);
     uint64_t h = kFnv1aOffset;
     VA cur_vpc = opts_.node_key.vpc_expr ? view.eval(*opts_.node_key.vpc_expr).value_or(0) : 0;
@@ -981,7 +981,7 @@ class ExplorerSession {
   llvm::BasicBlock* create_node_bb(const NodeKey& nk) {
     std::ostringstream ss;
     ss << "bb_" << std::hex << nk.addr << "_" << nk.vpc << "_" << (nk.rsp & 0xFFFF) << "_"
-       << (nk.call_ctx & 0xFFFF);
+       << (nk.state_hash & 0xFFFF);
     return llvm::BasicBlock::Create(*ctx_, ss.str(), out_fn_);
   }
 
@@ -1154,8 +1154,8 @@ class ExplorerSession {
       rep_.vip_symbolized = true;
     }
     uint64_t next_rsp = track_rsp_for(next_addr, st);
-    uint64_t next_ctx = eval_call_ctx(st, next_addr);
-    NodeKey tk{next_addr, next_vpc, next_rsp, next_ctx};
+    uint64_t state_hash = eval_state_hash(st, next_addr);
+    NodeKey tk{next_addr, next_vpc, next_rsp, state_hash};
 
     incoming_edges_[tk][from_nk] = st;
     outgoing_edges_[from_nk].insert(tk);
@@ -1525,29 +1525,56 @@ class ExplorerSession {
     pop_and_continue_after_call(s, nk, res, stdcall_pop, ir);
   }
 
-  void emit_indirect_call(ExecStep& s, llvm::Value* target_val, const NodeKey& nk,
-                          llvm::IRBuilder<>& ir) {
+  void emit_indirect_call(ExecStep& s, llvm::Value* target_val, int arity,
+                          const NodeKey& nk, llvm::IRBuilder<>& ir) {
     ++rep_.external_calls;
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
-    auto* cty =
-        llvm::FunctionType::get(iptr_ty, {iptr_ty, iptr_ty, iptr_ty, iptr_ty, iptr_ty}, false);
-    auto ind_fn = mod_->getOrInsertFunction("karyo.call_indirect", cty);
+    arity = std::max(4, arity);
 
     VA sp_at_call = read_reg_u64(s.st, sp_reg_name_).value_or(0);
+    std::vector<llvm::Value*> args;
     std::vector<VA> ptr_args;
     if (arch_ == Arch::X86_64) {
-      for (const char* rn : {"RCX", "RDX", "R8", "R9"}) {
-        if (auto cv = read_reg_u64(s.st, rn)) ptr_args.push_back(*cv);
+      const char* regs[4] = {"RCX", "RDX", "R8", "R9"};
+      for (int a = 0; a < arity && a < 4; ++a) {
+        args.push_back(load_reg_arg(s, regs[a], ir));
+        if (auto cv = read_reg_u64(s.st, regs[a])) ptr_args.push_back(*cv);
+      }
+    } else {
+      const char* regs[2] = {"ECX", "EDX"};
+      for (int a = 0; a < arity && a < 2; ++a) {
+        args.push_back(load_reg_arg(s, regs[a], ir));
+        if (auto cv = read_reg_u64(s.st, regs[a])) ptr_args.push_back(*cv);
       }
     }
+    for (int a = 4; a < arity; ++a) {
+      VA slot_va = sp_at_call + 0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL;
+      llvm::APInt sv;
+      if (sp_at_call && read_concrete_mem(slot_va, ptr_bytes_, s.st, sv)) {
+        uint64_t u = sv.getZExtValue();
+        args.push_back(llvm::ConstantInt::get(iptr_ty, u));
+        ptr_args.push_back(u);
+      } else if (sp_at_call && find_arena_index(slot_va, ptr_bytes_) >= 0) {
+        int aidx = find_arena_index(slot_va, ptr_bytes_);
+        uint64_t rel = slot_va - arenas_[aidx].base_va;
+        auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
+        args.push_back(ir.CreateLoad(iptr_ty, gep));
+      } else {
+        auto* ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, slot_va),
+                                      llvm::PointerType::get(*ctx_, kTargetAS));
+        args.push_back(ir.CreateLoad(iptr_ty, ptr));
+      }
+    }
+
     auto sync_slots = collect_stack_sync_slots(s.st, ptr_args, sp_at_call);
     flush_stack_sync_slots(s.st, sync_slots, ir);
 
-    llvm::Value* a0 = load_reg_arg(s, arch_ == Arch::X86_64 ? "RCX" : "ECX", ir);
-    llvm::Value* a1 = load_reg_arg(s, arch_ == Arch::X86_64 ? "RDX" : "EDX", ir);
-    llvm::Value* a2 = load_reg_arg(s, arch_ == Arch::X86_64 ? "R8" : "EAX", ir);
-    llvm::Value* a3 = load_reg_arg(s, arch_ == Arch::X86_64 ? "R9" : "EBX", ir);
-    llvm::Value* res = ir.CreateCall(ind_fn, {target_val, a0, a1, a2, a3});
+    // Direct LLVM indirect call. The Win64 ABI lowering handles register and stack arguments and
+    // keeps the call opaque to the optimizer.
+    std::vector<llvm::Type*> arg_tys(static_cast<size_t>(arity), iptr_ty);
+    auto* fty = llvm::FunctionType::get(iptr_ty, arg_tys, false);
+    llvm::Value* fn_ptr = ir.CreateIntToPtr(target_val, llvm::PointerType::get(*ctx_, 0));
+    llvm::Value* res = ir.CreateCall(fty, fn_ptr, args);
     clobber_pointer_memory(s.st, ptr_args);
 
     auto mark_sym_reg = [&](const char* rname) {
@@ -1618,7 +1645,7 @@ class ExplorerSession {
           if (sp_opt && read_concrete_mem(*sp_opt, ptr_bytes_, s.st, tos)) {
             VA ret_va = tos.getZExtValue();
             if (ret_va == opts_.sentinel_va || (ret_va >= image_lo_ && ret_va < image_hi_)) {
-              emit_indirect_call(s, target_sv.ir, nk, ir);
+              emit_indirect_call(s, target_sv.ir, std::max<int>(4, opts_.num_args), nk, ir);
               break;
             }
           }
@@ -1687,6 +1714,18 @@ class ExplorerSession {
           v = (sb < dst_bits) ? ir.CreateZExt(v, dst_ty) : ir.CreateTrunc(v, dst_ty);
         }
         return SymVal{v, std::nullopt};
+      };
+
+      auto fp_type = [&](unsigned sz) -> llvm::Type* {
+        return sz == 4 ? ir.getFloatTy() : ir.getDoubleTy();
+      };
+      auto to_fp = [&](const SymVal& sv, unsigned sz) -> llvm::Value* {
+        llvm::Value* iv = coerce_sv(sv, sz * 8).ir;
+        return ir.CreateBitCast(iv, fp_type(sz));
+      };
+      auto from_fp = [&](llvm::Value* fv, unsigned sz) -> SymVal {
+        auto* ity = llvm::Type::getIntNTy(*ctx_, sz * 8);
+        return SymVal{ir.CreateBitCast(fv, ity), std::nullopt};
       };
 
       auto mem_load = [&](const SymVal& addr_sv, uint32_t sz) -> SymVal {
@@ -2497,6 +2536,93 @@ class ExplorerSession {
               break;
             }
 
+            case ghidra::CPUI_FLOAT_INT2FLOAT: {
+              if (!op.output) break;
+              unsigned osz = op.output->size;
+              llvm::Value* iv = coerce_sv(read_vn(op.inputs[0]), osz * 8).ir;
+              write_vn(*op.output, from_fp(ir.CreateSIToFP(iv, fp_type(osz)), osz));
+              break;
+            }
+            case ghidra::CPUI_FLOAT_FLOAT2FLOAT: {
+              if (!op.output) break;
+              unsigned isz = op.inputs[0].size;
+              unsigned osz = op.output->size;
+              llvm::Value* fv = to_fp(read_vn(op.inputs[0]), isz);
+              if (isz < osz) fv = ir.CreateFPExt(fv, fp_type(osz));
+              else if (isz > osz) fv = ir.CreateFPTrunc(fv, fp_type(osz));
+              write_vn(*op.output, from_fp(fv, osz));
+              break;
+            }
+            case ghidra::CPUI_FLOAT_TRUNC:
+            case ghidra::CPUI_FLOAT_CEIL:
+            case ghidra::CPUI_FLOAT_FLOOR:
+            case ghidra::CPUI_FLOAT_ROUND: {
+              if (!op.output) break;
+              unsigned sz = op.output->size;
+              llvm::Value* fv = to_fp(read_vn(op.inputs[0]), sz);
+              llvm::Intrinsic::ID iid = llvm::Intrinsic::nearbyint;
+              if (op.opcode == ghidra::CPUI_FLOAT_TRUNC) iid = llvm::Intrinsic::trunc;
+              else if (op.opcode == ghidra::CPUI_FLOAT_CEIL) iid = llvm::Intrinsic::ceil;
+              else if (op.opcode == ghidra::CPUI_FLOAT_FLOOR) iid = llvm::Intrinsic::floor;
+              llvm::Function* fn = llvm::Intrinsic::getDeclaration(mod_, iid, {fp_type(sz)});
+              write_vn(*op.output, from_fp(ir.CreateCall(fn, {fv}), sz));
+              break;
+            }
+            case ghidra::CPUI_FLOAT_NEG:
+            case ghidra::CPUI_FLOAT_ABS:
+            case ghidra::CPUI_FLOAT_SQRT: {
+              if (!op.output) break;
+              unsigned sz = op.output->size;
+              llvm::Value* fv = to_fp(read_vn(op.inputs[0]), sz);
+              if (op.opcode == ghidra::CPUI_FLOAT_NEG) fv = ir.CreateFNeg(fv);
+              else {
+                llvm::Intrinsic::ID iid =
+                    op.opcode == ghidra::CPUI_FLOAT_ABS ? llvm::Intrinsic::fabs
+                                                       : llvm::Intrinsic::sqrt;
+                llvm::Function* fn = llvm::Intrinsic::getDeclaration(mod_, iid, {fp_type(sz)});
+                fv = ir.CreateCall(fn, {fv});
+              }
+              write_vn(*op.output, from_fp(fv, sz));
+              break;
+            }
+            case ghidra::CPUI_FLOAT_ADD:
+            case ghidra::CPUI_FLOAT_SUB:
+            case ghidra::CPUI_FLOAT_MULT:
+            case ghidra::CPUI_FLOAT_DIV: {
+              if (!op.output) break;
+              unsigned sz = op.output->size;
+              llvm::Value* a = to_fp(read_vn(op.inputs[0]), sz);
+              llvm::Value* b = to_fp(read_vn(op.inputs[1]), sz);
+              if (op.opcode == ghidra::CPUI_FLOAT_ADD) a = ir.CreateFAdd(a, b);
+              else if (op.opcode == ghidra::CPUI_FLOAT_SUB) a = ir.CreateFSub(a, b);
+              else if (op.opcode == ghidra::CPUI_FLOAT_MULT) a = ir.CreateFMul(a, b);
+              else a = ir.CreateFDiv(a, b);
+              write_vn(*op.output, from_fp(a, sz));
+              break;
+            }
+            case ghidra::CPUI_FLOAT_EQUAL:
+            case ghidra::CPUI_FLOAT_NOTEQUAL:
+            case ghidra::CPUI_FLOAT_LESS:
+            case ghidra::CPUI_FLOAT_LESSEQUAL:
+            case ghidra::CPUI_FLOAT_NAN: {
+              if (!op.output) break;
+              unsigned sz = op.inputs[0].size;
+              llvm::Value* a = to_fp(read_vn(op.inputs[0]), sz);
+              llvm::Value* b = (op.opcode == ghidra::CPUI_FLOAT_NAN)
+                                   ? a
+                                   : to_fp(read_vn(op.inputs[1]), sz);
+              llvm::CmpInst::Predicate pred = llvm::CmpInst::FCMP_OEQ;
+              if (op.opcode == ghidra::CPUI_FLOAT_NOTEQUAL) pred = llvm::CmpInst::FCMP_UNE;
+              else if (op.opcode == ghidra::CPUI_FLOAT_LESS) pred = llvm::CmpInst::FCMP_OLT;
+              else if (op.opcode == ghidra::CPUI_FLOAT_LESSEQUAL) pred =
+                  llvm::CmpInst::FCMP_OLE;
+              else if (op.opcode == ghidra::CPUI_FLOAT_NAN) pred = llvm::CmpInst::FCMP_UNO;
+              llvm::Value* c = ir.CreateFCmp(pred, a, b);
+              write_vn(*op.output,
+                       SymVal{ir.CreateZExt(c, llvm::Type::getIntNTy(*ctx_, op.output->size * 8)),
+                              std::nullopt});
+              break;
+            }
             default: {
               std::string uname = std::string("karyo.pcode.") + SleighEngine::opcode_name(op.opcode);
               std::vector<llvm::Value*> args;
