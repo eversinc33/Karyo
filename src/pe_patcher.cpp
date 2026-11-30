@@ -860,7 +860,9 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
   bcfg.load_configuration = false;
   bcfg.relocations = false;
 
-  if (!new_base_relocs.empty()) {
+  const bool needs_relocations =
+      pe->optional_header().has(LIEF::PE::OptionalHeader::DLL_CHARACTERISTICS::DYNAMIC_BASE);
+  if (needs_relocations && !new_base_relocs.empty()) {
     std::map<uint32_t, std::vector<std::pair<uint16_t, LIEF::PE::RelocationEntry::BASE_TYPES>>>
         by_page;
     for (const auto& [rva, rtype] : new_base_relocs) {
