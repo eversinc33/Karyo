@@ -2457,9 +2457,13 @@ class ExplorerSession {
               // `push ret_stub; push api_va; ret` VMEXIT), `[RSP]` now holds `ret_stub` and
               // `[RSP+4]` holds `arg0`, matching `handle_control_transfer`!
               SymVal target = coerce_sv(read_vn(op.inputs[0]), ptr_bits_);
-              if (!target.cval || target.cval->getZExtValue() == opts_.sentinel_va) {
+              if (target.cval && target.cval->getZExtValue() == opts_.sentinel_va) {
                 ++rep_.vm_exits;
                 ir.CreateRet(load_reg_arg(s, ret_reg_name_.c_str(), ir));
+              } else if (!target.cval) {
+                // Symbolic RET target is a function-pointer VMEXIT (GetProcAddress result,
+                // COM vtable). Emit an indirect call and continue at the stacked return address.
+                handle_control_transfer(s, target, /*is_call=*/true, nk, ir);
               } else {
                 handle_control_transfer(s, target, /*is_call=*/false, nk, ir);
               }
