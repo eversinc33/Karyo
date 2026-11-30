@@ -567,7 +567,8 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     if (unmangled == "karyo.intrinsic.swi") {
       return karyo_va + swi_stub_off;
     }
-    if (unmangled.rfind("karyo.intrinsic.", 0) == 0) {
+    if (unmangled.rfind("karyo.intrinsic.", 0) == 0 ||
+        unmangled.rfind("karyo.pcode.", 0) == 0) {
       return karyo_va + intr_stub_off;
     }
     if (auto it = lay.local_sym_offsets.find(sname); it != lay.local_sym_offsets.end()) {
