@@ -162,8 +162,8 @@ def main() -> None:
         memcpy_hits[0]: ("memcpy", 3),
     }
 
-    batch_cfgs = [
-        karyo.ConcolicConfig(
+    def make_cfg(p, revisits: int) -> karyo.ConcolicConfig:
+        return karyo.ConcolicConfig(
             entry_va=p.start_va,
             func_name=f"sub_{p.start_va:x}",
             initial_regs={"RBP": ctx1},
@@ -191,45 +191,61 @@ def main() -> None:
                 custom_symbols=custom_syms,
             ),
             max_nodes=60000,
-            # Re-emitting a revisited node discards its old fork blocks, which orphans the paths
-            # already explored through that node. Keep the first emission; it preserves all VM
-            # paths and keeps the function reachable from entry.
-            max_node_revisits=0,
+            max_node_revisits=revisits,
             optimize=True,
         )
-        for p in vm_protected_pdatas
-    ]
 
-    print(f"[3] Starting batch concolic exploration across ALL {len(batch_cfgs)} VM functions...")
+    # Re-emitting a revisited node drops its old fork blocks and orphans paths already explored
+    # through it. Keep both variants: loops need re-emission, straight VM dispatches lose paths.
+    batch_cfgs = []
+    for p in vm_protected_pdatas:
+        batch_cfgs.append(make_cfg(p, 16))
+        batch_cfgs.append(make_cfg(p, 0))
+
+    print(f"[3] Starting dual-path concolic exploration across {len(vm_protected_pdatas)} VM functions ({len(batch_cfgs)} configs)...")
     t_batch0 = time.perf_counter()
     with proj.experiment("devirt_all_aurastealer") as exp:
         batch_res = proj.explore_concolic_batch(batch_cfgs, overlay=devirt_ov)
-        for p, r in zip(vm_protected_pdatas, batch_res):
+        chosen: list[karyo.ConcolicResult] = []
+
+        def block_count(r: karyo.ConcolicResult) -> int:
+            return sum(1 for line in r.ir.text.splitlines() if line.endswith(":"))
+
+        for i, p in enumerate(vm_protected_pdatas):
+            r_loop = batch_res[2 * i]
+            r_first = batch_res[2 * i + 1]
+            b_loop, b_first = block_count(r_loop), block_count(r_first)
+            if b_loop != b_first:
+                r = r_loop if b_loop > b_first else r_first
+            else:
+                r = r_loop if len(r_loop.ir.text) >= len(r_first.ir.text) else r_first
             ok, err = r.ir.verify()
             if not ok:
                 print(f"Error: IR verification failed on {p.start_va:#x}: {err}", file=sys.stderr)
                 sys.exit(1)
+            r.ir._sync_workspace()
+            chosen.append(r)
+
         exp.commit("Devirtualized all AuraStealer VM functions")
     t_batch = time.perf_counter() - t_batch0
-    print(f"[3] Successfully devirtualized and verified {len(batch_res)} functions in {t_batch:.2f}s ({(t_batch/len(batch_res))*1000:.1f}ms/fn avg).")
+    print(f"[3] Devirtualized and verified {len(chosen)} functions in {t_batch:.2f}s ({(t_batch/len(chosen))*1000:.1f}ms/fn avg).")
 
     # 4. Optional IR dumping
     if args.dump_ir:
         args.dump_ir.mkdir(parents=True, exist_ok=True)
-        for p, r in zip(vm_protected_pdatas, batch_res):
+        for p, r in zip(vm_protected_pdatas, chosen):
             ir_path = args.dump_ir / f"sub_{p.start_va:x}.ll"
             ir_path.write_text(r.ir.text)
-        print(f"[*] Dumped LLVM IR for {len(batch_res)} functions to {args.dump_ir}")
+        print(f"[*] Dumped LLVM IR for {len(chosen)} functions to {args.dump_ir}")
 
     # 5. Optional binary patching (wipes dead VM handler region [vm_lo, vm_hi) with 0xCC)
     patched_pe_candidate = None
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         print(f"[*] Emitting patched PE binary to {args.out}...")
-        functions_to_patch = [p.start_va for p in vm_protected_pdatas]
         rep = proj.patch_binary(
             args.out,
-            functions=functions_to_patch,
+            functions=chosen,
             wipe_ranges=[(vm_lo, vm_hi - vm_lo)],
             extra_symbols={"memcpy": memcpy_hits[0], "memmove": memcpy_hits[0], "memset": memset_hits[0]},
         )
