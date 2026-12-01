@@ -216,15 +216,39 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
     auto tsets = Z3Engine::enumerate_indirect_targets(*probe_mod, &mem, max_targets);
     bool added_new = false;
     for (const auto& ts : tsets) {
-      if (ts.insn_va == 0 || ts.targets.empty()) continue;
+      if (ts.insn_va == 0) continue;
+      IndirectSiteDiagnostic diag;
+      diag.insn_va = ts.insn_va;
+      diag.complete = ts.complete;
+      diag.candidates = ts.targets;
+
+      if (ts.targets.empty()) {
+        diag.status = ts.complete ? "no_feasible_targets" : "solver_timeout_or_unknown";
+        rep.diagnostics[ts.insn_va] = std::move(diag);
+        continue;
+      }
+
+      size_t mapped_cnt = 0;
       auto& vec = rep.resolved_edges[ts.insn_va];
       for (VA target : ts.targets) {
-        if (!mem.is_mapped(target)) continue;
+        if (!mem.is_mapped(target)) {
+          diag.rejected_unmapped.push_back(target);
+          continue;
+        }
+        ++mapped_cnt;
         if (std::find(vec.begin(), vec.end(), target) == vec.end()) {
           vec.push_back(target);
           added_new = true;
         }
       }
+      if (mapped_cnt == 0) {
+        diag.status = ts.complete ? "unmapped_candidates" : "unconstrained_or_unmapped";
+      } else if (!ts.complete) {
+        diag.status = "partial_max_targets";
+      } else {
+        diag.status = "resolved";
+      }
+      rep.diagnostics[ts.insn_va] = std::move(diag);
     }
 
     if (!added_new) {
@@ -233,6 +257,19 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
   }
 
   rep.cfg = disasm_->build_cfg(mem, va, rep.resolved_edges);
+  for (VA ubb : rep.cfg.unresolved_indirect_blocks) {
+    VA site_va = ubb;
+    if (auto bit = rep.cfg.blocks.find(ubb);
+        bit != rep.cfg.blocks.end() && !bit->second.instructions.empty()) {
+      site_va = bit->second.instructions.back().va;
+    }
+    if (!rep.diagnostics.contains(site_va)) {
+      IndirectSiteDiagnostic diag;
+      diag.insn_va = site_va;
+      diag.status = "not_reached_in_probe";
+      rep.diagnostics[site_va] = std::move(diag);
+    }
+  }
   rep.module = lifter_->lift_cfg(rep.cfg, mem, name, final_opts);
 
   if (rep.module) {

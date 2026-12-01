@@ -385,7 +385,43 @@ uint32_t LiftedModule::promote_stack() {
           if (li->getPointerAddressSpace() != kTargetAS) continue;
           uint64_t access_sz = dl.getTypeStoreSize(li->getType());
           auto off = extract_stack_ptr_off(li->getPointerOperand());
-          if (!off || *off < 0) continue;
+          if (!off) {
+            // Dynamic indexed local stack load: `inttoptr(add(stack_base_off, dyn_idx))`
+            if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(li->getPointerOperand())) {
+              if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(itp->getOperand(0));
+                  bo && bo->getOpcode() == llvm::Instruction::Add) {
+                std::optional<int64_t> base_off;
+                llvm::Value* dyn_idx = nullptr;
+                if (auto o0 = resolve_off(bo->getOperand(0));
+                    o0 && *o0 >= 0 && *o0 < kEntryStackOff) {
+                  base_off = o0;
+                  dyn_idx = bo->getOperand(1);
+                } else if (auto o1 = resolve_off(bo->getOperand(1));
+                           o1 && *o1 >= 0 && *o1 < kEntryStackOff) {
+                  base_off = o1;
+                  dyn_idx = bo->getOperand(0);
+                }
+                if (base_off && dyn_idx) {
+                  llvm::IRBuilder<> B(li);
+                  auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+                  llvm::Value* idx64 = B.CreateZExtOrTrunc(dyn_idx, i64_ty);
+                  llvm::Value* full_off =
+                      B.CreateAdd(llvm::ConstantInt::get(i64_ty, *base_off), idx64);
+                  llvm::Value* gep = B.CreateGEP(i8_ty, stack_alloca, full_off);
+                  auto* new_li =
+                      B.CreateAlignedLoad(li->getType(), gep, li->getAlign(), li->isVolatile());
+                  if (auto* md = li->getMetadata(ctx_->getMDKindID("karyo.va"))) {
+                    new_li->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+                  }
+                  li->replaceAllUsesWith(new_li);
+                  to_erase.push_back(li);
+                  ++promoted;
+                }
+              }
+            }
+            continue;
+          }
+          if (*off < 0) continue;
 
           // Caller stack arguments (`[esp + 4..]` on x86, `[rsp + 0x28..]` on x64) not locally spilled:
           // bind via `ptrtoint(@llvm.addressofreturnaddress()) + rel_off` -> `ptr addrspace(1)` so
@@ -413,6 +449,9 @@ uint32_t LiftedModule::promote_stack() {
           llvm::Value* gep = B.CreateInBoundsGEP(
               i8_ty, stack_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(*ctx_), *off));
           auto* new_li = B.CreateAlignedLoad(li->getType(), gep, li->getAlign(), li->isVolatile());
+          if (auto* md = li->getMetadata(ctx_->getMDKindID("karyo.va"))) {
+            new_li->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+          }
           li->replaceAllUsesWith(new_li);
           to_erase.push_back(li);
           ++promoted;
@@ -420,14 +459,50 @@ uint32_t LiftedModule::promote_stack() {
           if (si->getPointerAddressSpace() != kTargetAS) continue;
           uint64_t access_sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
           auto off = extract_stack_ptr_off(si->getPointerOperand());
-          if (!off || *off < 0 || static_cast<uint64_t>(*off) + access_sz > stack_size) continue;
-
-          llvm::IRBuilder<> B(si);
-          llvm::Value* gep = B.CreateInBoundsGEP(
-              i8_ty, stack_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(*ctx_), *off));
-          B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), si->isVolatile());
-          to_erase.push_back(si);
-          ++promoted;
+          if (off && *off >= 0 && static_cast<uint64_t>(*off) + access_sz <= stack_size) {
+            llvm::IRBuilder<> B(si);
+            llvm::Value* gep = B.CreateInBoundsGEP(
+                i8_ty, stack_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(*ctx_), *off));
+            auto* new_si =
+                B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), si->isVolatile());
+            if (auto* md = si->getMetadata(ctx_->getMDKindID("karyo.va"))) {
+              new_si->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+            }
+            to_erase.push_back(si);
+            ++promoted;
+            continue;
+          }
+          // Dynamic indexed local stack store: `inttoptr(add(stack_base_off, dyn_idx))`
+          // (e.g. `mov [rsp + rcx], al` inside XOR string-decryptor loops after __chkstk).
+          if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(si->getPointerOperand())) {
+            if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(itp->getOperand(0));
+                bo && bo->getOpcode() == llvm::Instruction::Add) {
+              std::optional<int64_t> base_off;
+              llvm::Value* dyn_idx = nullptr;
+              if (auto o0 = resolve_off(bo->getOperand(0)); o0 && *o0 >= 0 && *o0 < kEntryStackOff) {
+                base_off = o0;
+                dyn_idx = bo->getOperand(1);
+              } else if (auto o1 = resolve_off(bo->getOperand(1));
+                         o1 && *o1 >= 0 && *o1 < kEntryStackOff) {
+                base_off = o1;
+                dyn_idx = bo->getOperand(0);
+              }
+              if (base_off && dyn_idx) {
+                llvm::IRBuilder<> B(si);
+                auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+                llvm::Value* idx64 = B.CreateZExtOrTrunc(dyn_idx, i64_ty);
+                llvm::Value* full_off = B.CreateAdd(llvm::ConstantInt::get(i64_ty, *base_off), idx64);
+                llvm::Value* gep = B.CreateGEP(i8_ty, stack_alloca, full_off);
+                auto* new_si = B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(),
+                                                    si->isVolatile());
+                if (auto* md = si->getMetadata(ctx_->getMDKindID("karyo.va"))) {
+                  new_si->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+                }
+                to_erase.push_back(si);
+                ++promoted;
+              }
+            }
+          }
         }
       }
     }
@@ -1931,6 +2006,66 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
   }
   run_llvm_segment(pending_llvm);
 
+  // Propagate `!karyo.va` metadata to PHIs and newly synthesized instructions (e.g. folded icmp/select)
+  // created by LLVM passes so instruction-level VA provenance remains near-complete.
+  const unsigned karyo_va_kind = ctx_->getMDKindID("karyo.va");
+  auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+  for (auto& F : *mod_) {
+    if (F.isDeclaration()) continue;
+    for (auto& BB : F) {
+      llvm::MDNode* bb_md = nullptr;
+      std::string bname = BB.getName().str();
+      if (bname.rfind("bb_", 0) == 0 && bname.size() > 3) {
+        try {
+          size_t pos = 0;
+          std::string hex = bname.substr(3);
+          VA parsed = std::stoull(hex, &pos, 16);
+          if (pos == hex.size() && parsed >= 0x1000) {
+            bb_md = llvm::MDNode::get(
+                *ctx_, {llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, parsed))});
+          }
+        } catch (...) {
+        }
+      }
+      if (!bb_md) {
+        for (auto& I : BB) {
+          if (auto* md = I.getMetadata(karyo_va_kind)) {
+            bb_md = md;
+            break;
+          }
+        }
+      }
+      llvm::MDNode* last_md = nullptr;
+      for (auto& I : BB) {
+        if (auto* md = I.getMetadata(karyo_va_kind)) {
+          last_md = md;
+          continue;
+        }
+        if (llvm::isa<llvm::AllocaInst>(&I)) continue;
+        if (llvm::isa<llvm::PHINode>(&I)) {
+          if (bb_md) I.setMetadata(karyo_va_kind, bb_md);
+          continue;
+        }
+        llvm::MDNode* inherited = nullptr;
+        for (const llvm::Use& u : I.operands()) {
+          if (auto* op_i = llvm::dyn_cast<llvm::Instruction>(u.get())) {
+            if (op_i->getParent() == &BB) {
+              if (auto* omd = op_i->getMetadata(karyo_va_kind)) {
+                inherited = omd;
+                break;
+              }
+            }
+          }
+        }
+        if (!inherited) inherited = last_md ? last_md : bb_md;
+        if (inherited) {
+          I.setMetadata(karyo_va_kind, inherited);
+          last_md = inherited;
+        }
+      }
+    }
+  }
+
   return metrics();
 }
 
@@ -2967,25 +3102,38 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
 
           case ghidra::CPUI_CALL: {
             VA target = op.inputs[0].offset;
-            std::ostringstream sym;
-            sym << "__karyo_va_" << std::hex << target;
-            auto load_arg = [&](const char* rname) -> llvm::Value* {
-              if (reg_by_name.contains(rname)) {
-                return coerce_int(
-                    builder.CreateLoad(llvm::Type::getIntNTy(ctx, reg_by_name[rname]->size * 8),
-                                       reg_by_name[rname]->alloca),
-                    ptr_bits);
+            const bool is_explicit_noop =
+                std::find(opts.noop_vas.begin(), opts.noop_vas.end(), target) != opts.noop_vas.end();
+            bool is_stack_probe = false;
+            if (opts.model_stack_probes && i_idx + 1 < bb.instructions.size()) {
+              const auto& next_insn = bb.instructions[i_idx + 1];
+              if (next_insn.mnemonic == "sub" &&
+                  (next_insn.text.find("rsp, rax") != std::string::npos ||
+                   next_insn.text.find("esp, eax") != std::string::npos)) {
+                is_stack_probe = true;
               }
-              return llvm::ConstantInt::get(iptr_ty, 0);
-            };
-            llvm::Value* a0 = load_arg(arch_ == Arch::X86_64 ? "RCX" : "ECX");
-            llvm::Value* a1 = load_arg(arch_ == Arch::X86_64 ? "RDX" : "EDX");
-            llvm::Value* a2 = load_arg(arch_ == Arch::X86_64 ? "R8" : "EAX");
-            llvm::Value* a3 = load_arg(arch_ == Arch::X86_64 ? "R9" : "EBX");
-            llvm::Value* rv = builder.CreateCall(get_call_helper(sym.str()), {a0, a1, a2, a3});
-            const char* ret_r = arch_ == Arch::X86_64 ? "RAX" : "EAX";
-            if (reg_by_name.contains(ret_r)) {
-              builder.CreateStore(rv, reg_by_name[ret_r]->alloca);
+            }
+            if (!is_explicit_noop && !is_stack_probe) {
+              std::ostringstream sym;
+              sym << "__karyo_va_" << std::hex << target;
+              auto load_arg = [&](const char* rname) -> llvm::Value* {
+                if (reg_by_name.contains(rname)) {
+                  return coerce_int(
+                      builder.CreateLoad(llvm::Type::getIntNTy(ctx, reg_by_name[rname]->size * 8),
+                                         reg_by_name[rname]->alloca),
+                      ptr_bits);
+                }
+                return llvm::ConstantInt::get(iptr_ty, 0);
+              };
+              llvm::Value* a0 = load_arg(arch_ == Arch::X86_64 ? "RCX" : "ECX");
+              llvm::Value* a1 = load_arg(arch_ == Arch::X86_64 ? "RDX" : "EDX");
+              llvm::Value* a2 = load_arg(arch_ == Arch::X86_64 ? "R8" : "EAX");
+              llvm::Value* a3 = load_arg(arch_ == Arch::X86_64 ? "R9" : "EBX");
+              llvm::Value* rv = builder.CreateCall(get_call_helper(sym.str()), {a0, a1, a2, a3});
+              const char* ret_r = arch_ == Arch::X86_64 ? "RAX" : "EAX";
+              if (reg_by_name.contains(ret_r)) {
+                builder.CreateStore(rv, reg_by_name[ret_r]->alloca);
+              }
             }
             // SLEIGH's x86 `CALL` pushed the return address onto RSP/ESP before `CPUI_CALL`;
             // simulate the callee's `RET` popping the return address so RSP/ESP stays balanced!

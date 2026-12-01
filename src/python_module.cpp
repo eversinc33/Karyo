@@ -2068,10 +2068,36 @@ PyObject* py_project_resolve_indirect_jumps(PyObject*, PyObject* args) {
     PyObject* mod_cap =
         wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(rep.module)), kModuleCap);
 
-    return Py_BuildValue("{s:N,s:N,s:N,s:k}",
+    PyObject* diag_dict = PyDict_New();
+    for (const auto& [sva, d] : rep.diagnostics) {
+      PyObject* cands = PyList_New(static_cast<Py_ssize_t>(d.candidates.size()));
+      for (size_t k = 0; k < d.candidates.size(); ++k) {
+        PyList_SET_ITEM(cands, static_cast<Py_ssize_t>(k),
+                        PyLong_FromUnsignedLongLong(d.candidates[k]));
+      }
+      PyObject* rej = PyList_New(static_cast<Py_ssize_t>(d.rejected_unmapped.size()));
+      for (size_t k = 0; k < d.rejected_unmapped.size(); ++k) {
+        PyList_SET_ITEM(rej, static_cast<Py_ssize_t>(k),
+                        PyLong_FromUnsignedLongLong(d.rejected_unmapped[k]));
+      }
+      PyObject* entry = Py_BuildValue(
+          "{s:K,s:s,s:N,s:N,s:O}",
+          "insn_va", static_cast<unsigned long long>(d.insn_va),
+          "status", d.status.c_str(),
+          "candidates", cands,
+          "rejected_unmapped", rej,
+          "complete", d.complete ? Py_True : Py_False);
+      PyObject* key = PyLong_FromUnsignedLongLong(sva);
+      PyDict_SetItem(diag_dict, key, entry);
+      Py_DECREF(key);
+      Py_DECREF(entry);
+    }
+
+    return Py_BuildValue("{s:N,s:N,s:N,s:N,s:k}",
                          "cfg", cfg_dict,
                          "module", mod_cap,
                          "resolved_edges", edges_dict,
+                         "diagnostics", diag_dict,
                          "iterations", static_cast<unsigned long>(rep.iterations));
   KARYO_PY_CATCH
 }

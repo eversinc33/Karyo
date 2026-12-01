@@ -750,6 +750,10 @@ def test_multi_string_xor_loop_with_stack_probe_structured_folding(tmp_path: Pat
         code += b"\x48\x83\xF9" + bytes([n])  # cmp rcx, n
         rel = loop_start - (len(code) + 2)
         code += b"\x72" + struct.pack("<b", rel)  # jb loop_start
+        # Pass decrypted stack string to an external sink so SROA/DCE does not eliminate the buffer
+        code += b"\x48\x89\xE1"  # mov rcx, rsp
+        sink_pos = len(code)
+        code += b"\xE8" + struct.pack("<i", 0x380 - (sink_pos + 5))  # call 0x140001380 (use_str)
 
     code += b"\x48\x81\xC4\x00\x10\x00\x00"  # add rsp, 0x1000
     code += b"\xB8\x01\x00\x00\x00"  # mov eax, 1
@@ -758,6 +762,7 @@ def test_multi_string_xor_loop_with_stack_probe_structured_folding(tmp_path: Pat
     text = bytearray(b"\xCC" * 0x400)
     text[0 : len(code)] = code
     text[0x300:0x301] = b"\xC3"  # stub __chkstk @ 0x140001300
+    text[0x380:0x381] = b"\xC3"  # stub external sink @ 0x140001380
 
     exe = tmp_path / "xor_loops_chkstk.exe"
     exe.write_bytes(build_pe64_three_sections(bytes(text), bytes(rdata)))
@@ -897,3 +902,71 @@ merge:
         with pytest.raises(RuntimeError, match="already erased or stale"):
             ir2.replace_uses_with_const(loads[0], 0)
         exp.commit("folded_table")
+
+
+def test_chkstk_stack_probe_promotion_va_propagation_and_resolve_diagnostics(tmp_path: Path) -> None:
+    """Verify __chkstk stack-probe modeling, dynamic stack promotion, !karyo.va propagation, and resolve diagnostics."""
+    # Function 1 @ 0x140001000:
+    #   mov eax, 0x1040
+    #   call 0x140001300 (__chkstk)
+    #   sub rsp, rax
+    #   mov byte ptr [rsp + rcx], dl
+    #   movzx eax, byte ptr [rsp + rcx]
+    #   add rsp, 0x1040
+    #   ret
+    code1 = bytearray()
+    code1 += b"\xB8\x40\x10\x00\x00"  # mov eax, 0x1040
+    cpos = len(code1)
+    code1 += b"\xE8" + struct.pack("<i", 0x300 - (cpos + 5))  # call 0x140001300
+    code1 += b"\x48\x29\xC4"  # sub rsp, rax
+    code1 += b"\x88\x14\x0C"  # mov [rsp + rcx], dl
+    code1 += b"\x0F\xB6\x04\x0C"  # movzx eax, byte ptr [rsp + rcx]
+    code1 += b"\x48\x81\xC4\x40\x10\x00\x00"  # add rsp, 0x1040
+    code1 += b"\xC3"  # ret
+
+    # Function 2 @ 0x140001100: counted loop (produces PHI + icmp for !karyo.va propagation)
+    #   xor eax, eax
+    # loop: add eax, 1; cmp eax, ecx; jb loop; ret
+    code2 = b"\x31\xC0\x83\xC0\x01\x39\xC8\x72\xF9\xC3"
+
+    # Function 3 @ 0x140001200: jmp rcx (unconstrained indirect branch -> rich diagnostics)
+    code3 = b"\xFF\xE1"
+
+    text = bytearray(b"\xCC" * 0x400)
+    text[0x00 : len(code1)] = code1
+    text[0x100 : 0x100 + len(code2)] = code2
+    text[0x200 : 0x200 + len(code3)] = code3
+    text[0x300:0x301] = b"\xC3"  # __chkstk stub
+
+    exe = tmp_path / "chkstk_diag.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), b""))
+    proj = karyo.create(exe, tmp_path / "ws_chkstk")
+
+    # 1. __chkstk modeled as stack probe + dynamic [rsp+rcx] promoted to addrspace(0)
+    with proj.experiment("chkstk_promote") as exp:
+        ir = proj.func(0x140001000).lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
+        assert "__karyo_va_140001300" not in ir.text
+        assert ir.count_foldable()["total_addrspace1_loads"] == 0
+        assert ir.verify()[0]
+        exp.commit("chkstk_ok")
+
+    # 2. !karyo.va propagated to PHIs and icmp after optimization passes
+    with proj.experiment("va_prop") as exp:
+        ir2 = proj.func(0x140001100).lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
+        non_allocas = [ins for ins in ir2.instructions() if ins.opcode != "alloca"]
+        with_va = [ins for ins in non_allocas if ins.va is not None]
+        assert len(non_allocas) > 0
+        assert len(with_va) / len(non_allocas) >= 0.95
+        phis = [ins for ins in non_allocas if ins.opcode == "phi"]
+        icmps = [ins for ins in non_allocas if ins.opcode == "icmp"]
+        assert all(p.va is not None for p in phis)
+        assert all(ic.va is not None for ic in icmps)
+        exp.commit("va_prop_ok")
+
+    # 3. Rich resolve_indirect_jumps diagnostics
+    res = proj.func(0x140001200).resolve_indirect_jumps()
+    assert 0x140001200 in res.diagnostics
+    diag = res.diagnostics[0x140001200]
+    assert diag["status"] in ("unconstrained_or_unmapped", "unmapped_candidates", "no_feasible_targets")
+    assert res.reasons[0x140001200] == diag["status"]
+    assert "candidates" in diag and "rejected_unmapped" in diag and "complete" in diag

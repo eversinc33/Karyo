@@ -176,6 +176,7 @@ class IndirectResolveResult:
     resolved_edges: Dict[int, List[int]]
     iterations: int
     reasons: Dict[int, str] = field(default_factory=dict)
+    diagnostics: Dict[int, Dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1349,9 +1350,12 @@ class Function:
         )
         ir = LiftedIR(raw["module"], project=self._project, va=self.va)
         res_edges = {int(k): list(v) for k, v in raw["resolved_edges"].items()}
+        diagnostics = {int(k): dict(v) for k, v in raw.get("diagnostics", {}).items()}
         reasons: Dict[int, str] = {}
+        for sva, d in diagnostics.items():
+            reasons[sva] = str(d.get("status", "unresolved_indirect_branch"))
         for rva, tgts in res_edges.items():
-            reasons[rva] = "resolved" if tgts else "no_feasible_exec_targets_or_solver_limit"
+            reasons.setdefault(rva, "resolved" if tgts else "no_feasible_targets")
         for uva in cfg.unresolved_indirect_blocks:
             reasons.setdefault(uva, "unresolved_indirect_branch")
         return IndirectResolveResult(
@@ -1360,6 +1364,7 @@ class Function:
             resolved_edges=res_edges,
             iterations=raw["iterations"],
             reasons=reasons,
+            diagnostics=diagnostics,
         )
 
     def emulate(

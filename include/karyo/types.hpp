@@ -155,9 +155,12 @@ struct LiftOptions {
   bool eliminate_dead_flags = true;
   bool promote_registers = true;
   bool fold_overlay_constants = true;
+  bool model_stack_probes = true;
   bool raw_state_abi = false;
   bool emit_indirect_fallback_intrinsic = false;
   std::string opt_pipeline = "mem2reg,instcombine,dce";
+  /// Explicit call targets modeled as register-preserving no-ops (e.g. custom `__chkstk` helpers).
+  std::vector<VA> noop_vas;
   /// Synthetic import VA (`0x7DF00000 + idx*16`) -> import metadata & 32-bit stdcall cleanup bytes.
   std::unordered_map<VA, IATImportBinding> synth_imports;
   /// IAT slot VA (`image_base + iat_rva`) -> import metadata.

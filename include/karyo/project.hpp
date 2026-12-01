@@ -19,10 +19,19 @@
 
 namespace karyo {
 
+struct IndirectSiteDiagnostic {
+  VA insn_va = 0;
+  std::string status;
+  std::vector<VA> candidates;
+  std::vector<VA> rejected_unmapped;
+  bool complete = false;
+};
+
 struct IndirectResolveReport {
   CFG cfg;
   std::unique_ptr<LiftedModule> module;
   std::unordered_map<VA, std::vector<VA>> resolved_edges;
+  std::unordered_map<VA, IndirectSiteDiagnostic> diagnostics;
   uint32_t iterations = 0;
 };
 
