@@ -1,4 +1,5 @@
-FROM ubuntu:24.04
+# ---- Builder Stage ----
+FROM ubuntu:24.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -18,9 +19,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     python3 \
     python3-dev \
-    python3-pytest \
-    python3-setuptools \
-    python3-unicorn \
     && rm -rf /var/lib/apt/lists/*
 
 # Install LIEF C++ SDK
@@ -36,8 +34,35 @@ RUN cmake -B /opt/karyo/build -G Ninja \
       -DLLVM_DIR=/usr/lib/llvm-19/cmake \
       -DLIEF_DIR=/opt/lief/lib/cmake/LIEF \
     && cmake --build /opt/karyo/build -j"$(nproc)" \
-    && install -m 0755 /opt/karyo/build/karyo-cli /usr/local/bin/karyo-cli \
-    && printf '#!/bin/sh\nexec python3 -m karyo "$@"\n' > /usr/local/bin/karyo \
+    && ctest --test-dir /opt/karyo/build --output-on-failure
+
+# ---- Slim Runtime Stage ----
+FROM ubuntu:24.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libllvm19 \
+    libsqlite3-0 \
+    libunicorn2t64 \
+    libz3-4 \
+    libzstd1 \
+    libzydis4.0t64 \
+    python3 \
+    python3-pytest \
+    python3-setuptools \
+    python3-unicorn \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /opt/karyo/build/karyo-cli /usr/local/bin/karyo-cli
+COPY --from=builder /opt/karyo/build/python /opt/karyo/build/python
+COPY --from=builder /opt/karyo/python /opt/karyo/python
+COPY --from=builder /opt/karyo/third_party/sleigh/specs /opt/karyo/third_party/sleigh/specs
+COPY --from=builder /opt/karyo/examples /opt/karyo/examples
+COPY --from=builder /opt/karyo/tests/python /opt/karyo/tests/python
+COPY --from=builder /opt/karyo/pyproject.toml /opt/karyo/pyproject.toml
+
+RUN printf '#!/bin/sh\nexec python3 -m karyo "$@"\n' > /usr/local/bin/karyo \
     && chmod 0755 /usr/local/bin/karyo
 
 ENV PYTHONPATH="/opt/karyo/build/python:/opt/karyo/python"
