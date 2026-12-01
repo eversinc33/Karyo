@@ -462,6 +462,59 @@ def test_pe_patcher_inplace_pdata_merge_and_dir64_relocs(tmp_path: Path) -> None
     assert eq.passed, eq.reason
 
 
+def test_x64_outgoing_call_stack_arg_recovery(tmp_path: Path) -> None:
+    """Verify x64 ConcolicExplorer recovers 5th/6th stack arguments on unannotated native calls."""
+    # 0x140001000:
+    #   sub rsp, 0x38
+    #   mov qword ptr [rsp+0x20], 0x55       ; Win64 arg5 (at [sp_at_call + 0x28])
+    #   lea rax, [rcx + 0x66]
+    #   mov [rsp+0x28], rax                  ; Win64 arg6 (at [sp_at_call + 0x30])
+    #   mov ecx, 1; mov edx, 2; mov r8d, 3; mov r9d, 4
+    #   call 0x140001200
+    #   add rsp, 0x38; ret
+    pre_call = (
+        b"\x48\x83\xEC\x38" +
+        b"\x48\xC7\x44\x24\x20\x55\x00\x00\x00" +
+        b"\x48\x8D\x41\x66" +
+        b"\x48\x89\x44\x24\x28" +
+        b"\xB9\x01\x00\x00\x00" +
+        b"\xBA\x02\x00\x00\x00" +
+        b"\x41\xB8\x03\x00\x00\x00" +
+        b"\x41\xB9\x04\x00\x00\x00"
+    )
+    fn_code = (
+        pre_call +
+        b"\xE8" + struct.pack("<i", 0x200 - (len(pre_call) + 5)) +
+        b"\x48\x83\xC4\x38" +
+        b"\xC3"
+    )
+    text = bytearray(b"\xCC" * 0x400)
+    text[0x00 : len(fn_code)] = fn_code
+    text[0x200:0x203] = b"\x31\xC0\xC3"
+    pe_bytes = build_pe64_three_sections(bytes(text), b"")
+    exe = tmp_path / "x64_6args.exe"
+    exe.write_bytes(pe_bytes)
+
+    proj = karyo.create(exe, tmp_path / "ws")
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        func_name="sub_140001000",
+        num_args=1,
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000,
+            entry_end_va=0x140001080,
+            vm_ranges=[(0x140001000, 0x140001100)],
+            native_call_ranges=[(0x140001200, 0x140001300)],
+        ),
+        optimize=True,
+    )
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+    ir_txt = res.ir.text
+    assert "@__karyo_va_140001200(i64 1, i64 2, i64 3, i64 4, i64 85, i64 " in ir_txt
+
+
 _VMP3_SAMPLE = Path("/home/evsc/Downloads/devirtualizeme32_vmp_3.0.9_v1.exe")
 _AURA_SAMPLE = (
     Path(__file__).resolve().parents[2]

@@ -1493,7 +1493,7 @@ class ExplorerSession {
       std::ostringstream ss;
       ss << "__karyo_va_" << std::hex << target;
       out_sym = ss.str();
-      out_arity = 4;
+      out_arity = -1;
       return TargetKind::ExternalCall;
     }
 
@@ -1508,7 +1508,7 @@ class ExplorerSession {
         std::ostringstream ss;
         ss << "__karyo_va_" << std::hex << target;
         out_sym = ss.str();
-        out_arity = 4;
+        out_arity = -1;
         return TargetKind::ExternalCall;
       }
       return TargetKind::InternalCode;
@@ -1542,13 +1542,31 @@ class ExplorerSession {
     }
   }
 
+  int infer_x64_stack_arity(const ConcolicState& st, VA sp_at_call, int min_arity) const {
+    int arity = std::max(4, min_arity);
+    if (arch_ != Arch::X86_64 || sp_at_call == 0) return arity;
+    for (int a = arity; a < 12; ++a) {
+      VA slot_va = sp_at_call + 0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL;
+      if (opts_.fresh_stack && slot_va + 8ULL > opts_.stack_top) break;
+      if (!st.mem_ov.has_dirty_in_range(slot_va, 8)) break;
+      arity = a + 1;
+    }
+    return arity;
+  }
+
   void emit_external_call(ExecStep& s, const std::string& sym_name, int arity,
                           uint32_t stdcall_pop, const NodeKey& nk, llvm::IRBuilder<>& ir) {
     ++rep_.external_calls;
-    if (arity < 0 || arity > 12) arity = 4;
-
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
     VA sp_at_call = read_reg_u64(s.st, sp_reg_name_).value_or(0);
+
+    if (auto* existing = mod_->getFunction(sym_name)) {
+      arity = static_cast<int>(existing->arg_size());
+    } else if (arity < 0) {
+      arity = (arch_ == Arch::X86_64) ? infer_x64_stack_arity(s.st, sp_at_call, 4) : 4;
+    } else if (arity > 12) {
+      arity = 4;
+    }
 
     std::vector<llvm::Type*> arg_tys(static_cast<size_t>(arity), iptr_ty);
     auto* ext_ty = llvm::FunctionType::get(iptr_ty, arg_tys, false);
@@ -1627,13 +1645,12 @@ class ExplorerSession {
                           const NodeKey& nk, llvm::IRBuilder<>& ir) {
     ++rep_.external_calls;
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    VA sp_at_call = read_reg_u64(s.st, sp_reg_name_).value_or(0);
     if (arch_ == Arch::X86_64) {
-      arity = std::max(4, arity);
+      arity = infer_x64_stack_arity(s.st, sp_at_call, arity);
     } else {
       arity = std::max(0, arity);
     }
-
-    VA sp_at_call = read_reg_u64(s.st, sp_reg_name_).value_or(0);
     std::vector<llvm::Value*> args;
     std::vector<VA> ptr_args;
     if (arch_ == Arch::X86_64) {
