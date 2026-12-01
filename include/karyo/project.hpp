@@ -128,7 +128,8 @@ class Project {
                            const std::vector<VA>& function_vas,
                            bool use_raw_state_shim = false,
                            const std::vector<std::pair<VA, size_t>>& wipe_ranges = {},
-                           const std::unordered_map<std::string, VA>& extra_symbols = {});
+                           const std::unordered_map<std::string, VA>& extra_symbols = {},
+                           const PatchExtras& extras = {});
 
  private:
   Project() = default;

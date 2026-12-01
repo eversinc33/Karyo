@@ -950,6 +950,31 @@ class Project:
         ov_handle = overlay._handle if overlay is not None else None
         return _native.project_disasm(self._handle, va, max_insns, ov_handle)
 
+    def disasm_range(
+        self,
+        start_va: int,
+        end_va: int,
+        overlay: Optional[OverlayMap] = None,
+    ) -> List[Dict[str, Any]]:
+        """Linearly disassemble all instructions in `[start_va, end_va)`."""
+        insns: List[Dict[str, Any]] = []
+        va = int(start_va)
+        end = int(end_va)
+        while va < end:
+            chunk = self.disasm(va, max_insns=64, overlay=overlay)
+            if not chunk:
+                break
+            progressed = False
+            for ins in chunk:
+                if ins["va"] >= end:
+                    break
+                insns.append(ins)
+                progressed = True
+            if not progressed:
+                break
+            va = insns[-1]["va"] + insns[-1]["length"]
+        return insns
+
     def show_disassembly(
         self,
         va_or_fn: Union[int, str, Function],
@@ -1112,10 +1137,13 @@ class Project:
     def patch_binary(
         self,
         output_path: Union[str, Path],
-        functions: Iterable[Union[int, Function, LiftedIR, ConcolicResult]],
+        functions: Iterable[Union[int, Function, LiftedIR, ConcolicResult]] = (),
         use_raw_state_shim: bool = False,
         wipe_ranges: Optional[Sequence[tuple[int, int]]] = None,
         extra_symbols: Optional[Dict[str, int]] = None,
+        add_imports: Optional[Dict[str, Sequence[str]]] = None,
+        raw_patches: Optional[Sequence[tuple[int, bytes]]] = None,
+        import_rewrites: Optional[Dict[int, str]] = None,
     ) -> PatchReport:
         vas = [
             f.va
@@ -1134,6 +1162,9 @@ class Project:
             use_raw_state_shim,
             list(wipe_ranges) if wipe_ranges is not None else None,
             dict(extra_symbols) if extra_symbols is not None else None,
+            {dll: list(fns) for dll, fns in add_imports.items()} if add_imports is not None else None,
+            [(int(va), bytes(b)) for va, b in raw_patches] if raw_patches is not None else None,
+            {int(va): str(nm) for va, nm in import_rewrites.items()} if import_rewrites is not None else None,
         )
         recs = [PatchedFunctionRecord(**r) for r in raw["functions"]]
         return PatchReport(
@@ -1142,6 +1173,10 @@ class Project:
             karyo_section_size=raw["karyo_section_size"],
             base_relocations_added=raw["base_relocations_added"],
             functions=recs,
+            import_iat_vas=dict(raw.get("import_iat_vas", {})),
+            import_thunk_vas=dict(raw.get("import_thunk_vas", {})),
+            raw_patches_applied=int(raw.get("raw_patches_applied", 0)),
+            import_rewrites_applied=int(raw.get("import_rewrites_applied", 0)),
         )
 
     def differential_test(

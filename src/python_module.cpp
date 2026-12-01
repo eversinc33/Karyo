@@ -2110,8 +2110,11 @@ PyObject* py_project_patch_binary(PyObject*, PyObject* args) {
   int raw_shim = 0;
   PyObject* wipe_obj = Py_None;
   PyObject* extra_syms_obj = Py_None;
-  if (!PyArg_ParseTuple(args, "OsO|pOO", &cap, &out_path, &vas_seq, &raw_shim, &wipe_obj,
-                        &extra_syms_obj))
+  PyObject* add_imports_obj = Py_None;
+  PyObject* raw_patches_obj = Py_None;
+  PyObject* import_rewrites_obj = Py_None;
+  if (!PyArg_ParseTuple(args, "OsO|pOOOOO", &cap, &out_path, &vas_seq, &raw_shim, &wipe_obj,
+                        &extra_syms_obj, &add_imports_obj, &raw_patches_obj, &import_rewrites_obj))
     return nullptr;
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
@@ -2146,8 +2149,78 @@ PyObject* py_project_patch_binary(PyObject*, PyObject* args) {
     }
   }
 
+  karyo::PatchExtras extras;
+  if (add_imports_obj && add_imports_obj != Py_None) {
+    if (!PyDict_Check(add_imports_obj)) {
+      PyErr_SetString(PyExc_TypeError, "add_imports must be a dict[str, list[str]]");
+      return nullptr;
+    }
+    PyObject *k = nullptr, *v = nullptr;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(add_imports_obj, &pos, &k, &v)) {
+      const char* dll = PyUnicode_AsUTF8(k);
+      if (!dll) return nullptr;
+      PyObject* fiter = PyObject_GetIter(v);
+      if (!fiter) return nullptr;
+      std::vector<std::string> funcs;
+      PyObject* fitem = nullptr;
+      while ((fitem = PyIter_Next(fiter)) != nullptr) {
+        const char* fn = PyUnicode_AsUTF8(fitem);
+        if (!fn) {
+          Py_DECREF(fitem);
+          Py_DECREF(fiter);
+          return nullptr;
+        }
+        funcs.emplace_back(fn);
+        Py_DECREF(fitem);
+      }
+      Py_DECREF(fiter);
+      if (PyErr_Occurred()) return nullptr;
+      extras.add_imports[dll] = std::move(funcs);
+    }
+  }
+
+  if (raw_patches_obj && raw_patches_obj != Py_None) {
+    PyObject* piter = PyObject_GetIter(raw_patches_obj);
+    if (!piter) return nullptr;
+    PyObject* pitem = nullptr;
+    while ((pitem = PyIter_Next(piter)) != nullptr) {
+      unsigned long long pva = 0;
+      const char* pdata = nullptr;
+      Py_ssize_t plen = 0;
+      if (!PyArg_ParseTuple(pitem, "Ky#", &pva, &pdata, &plen)) {
+        Py_DECREF(pitem);
+        Py_DECREF(piter);
+        return nullptr;
+      }
+      extras.raw_patches.emplace_back(
+          static_cast<karyo::VA>(pva),
+          std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(pdata),
+                               reinterpret_cast<const uint8_t*>(pdata) + plen));
+      Py_DECREF(pitem);
+    }
+    Py_DECREF(piter);
+    if (PyErr_Occurred()) return nullptr;
+  }
+
+  if (import_rewrites_obj && import_rewrites_obj != Py_None) {
+    if (!PyDict_Check(import_rewrites_obj)) {
+      PyErr_SetString(PyExc_TypeError, "import_rewrites must be a dict[int, str]");
+      return nullptr;
+    }
+    PyObject *k = nullptr, *v = nullptr;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(import_rewrites_obj, &pos, &k, &v)) {
+      karyo::VA rva = PyLong_AsUnsignedLongLong(k);
+      if (PyErr_Occurred()) return nullptr;
+      const char* fn = PyUnicode_AsUTF8(v);
+      if (!fn) return nullptr;
+      extras.import_rewrites[rva] = fn;
+    }
+  }
+
   KARYO_PY_TRY
-    auto rep = proj->patch_binary(out_path, vas, raw_shim != 0, wipe_ranges, extra_syms);
+    auto rep = proj->patch_binary(out_path, vas, raw_shim != 0, wipe_ranges, extra_syms, extras);
     PyObject* flist = PyList_New(static_cast<Py_ssize_t>(rep.functions.size()));
     for (size_t i = 0; i < rep.functions.size(); ++i) {
       const auto& f = rep.functions[i];
@@ -2160,12 +2233,28 @@ PyObject* py_project_patch_binary(PyObject*, PyObject* args) {
           "relocations_applied", static_cast<unsigned long>(f.relocations_applied));
       PyList_SET_ITEM(flist, static_cast<Py_ssize_t>(i), fdict);
     }
-    return Py_BuildValue("{s:s,s:K,s:k,s:k,s:N}",
+    PyObject* iat_dict = PyDict_New();
+    for (const auto& [nm, va] : rep.import_iat_vas) {
+      PyObject* v = PyLong_FromUnsignedLongLong(va);
+      PyDict_SetItemString(iat_dict, nm.c_str(), v);
+      Py_DECREF(v);
+    }
+    PyObject* thk_dict = PyDict_New();
+    for (const auto& [nm, va] : rep.import_thunk_vas) {
+      PyObject* v = PyLong_FromUnsignedLongLong(va);
+      PyDict_SetItemString(thk_dict, nm.c_str(), v);
+      Py_DECREF(v);
+    }
+    return Py_BuildValue("{s:s,s:K,s:k,s:k,s:N,s:N,s:N,s:k,s:k}",
                          "output_path", rep.output_path.c_str(),
                          "karyo_section_va", static_cast<unsigned long long>(rep.karyo_section_va),
                          "karyo_section_size", static_cast<unsigned long>(rep.karyo_section_size),
                          "base_relocations_added", static_cast<unsigned long>(rep.base_relocations_added),
-                         "functions", flist);
+                         "functions", flist,
+                         "import_iat_vas", iat_dict,
+                         "import_thunk_vas", thk_dict,
+                         "raw_patches_applied", static_cast<unsigned long>(rep.raw_patches_applied),
+                         "import_rewrites_applied", static_cast<unsigned long>(rep.import_rewrites_applied));
   KARYO_PY_CATCH
 }
 

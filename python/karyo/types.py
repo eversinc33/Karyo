@@ -136,6 +136,10 @@ class PatchReport:
     karyo_section_size: int
     base_relocations_added: int
     functions: List[PatchedFunctionRecord]
+    import_iat_vas: Dict[str, int] = field(default_factory=dict)
+    import_thunk_vas: Dict[str, int] = field(default_factory=dict)
+    raw_patches_applied: int = 0
+    import_rewrites_applied: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -153,6 +157,10 @@ class PatchReport:
                 }
                 for f in self.functions
             ],
+            "import_iat_vas": {k: hex(v) for k, v in self.import_iat_vas.items()},
+            "import_thunk_vas": {k: hex(v) for k, v in self.import_thunk_vas.items()},
+            "raw_patches_applied": self.raw_patches_applied,
+            "import_rewrites_applied": self.import_rewrites_applied,
         }
 
 

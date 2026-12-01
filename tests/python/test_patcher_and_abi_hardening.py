@@ -1104,3 +1104,119 @@ def test_concolic_fork_on_setcc_resolves_branchless_vm_jcc(tmp_path):
         assert "call i64 %" not in res.ir.text
         exp.commit("fork_on_setcc_ok")
 
+
+def test_concolic_preserves_iat_data_loads(tmp_path):
+    """Data loads from PE IAT slots (`mov rax, [__imp_Foo]`) must stay runtime loads from `iat_va`
+    rather than folding into Karyo's synthetic `0x7DF00xxx` stub addresses, while direct
+    `call [__imp_Foo]` instructions still resolve to `@__karyo_iat_Foo`."""
+    # Build a PE64 with an import directory containing `ntoskrnl.exe!ProbeForWrite` at IAT 0x140002040
+    # First build a base PE64, then add an import using `patch_binary(add_imports=...)`!
+    # Entry @ 0x140001000:
+    #   sub rsp, 0x28
+    #   mov rax, [rip + disp_to_iat]   ; data load of IAT pointer (must NOT fold to 0x7DF00xxx)
+    #   cmp rcx, rax
+    #   sete al
+    #   movzx eax, al
+    #   add rsp, 0x28
+    #   ret
+    base_exe = tmp_path / "iat_base.exe"
+    base_exe.write_bytes(build_pe64_three_sections(b"\xC3" + b"\xCC" * 0x1FF, b"\x00" * 0x200))
+    p0 = karyo.create(base_exe, tmp_path / "ws_iat0")
+    imp_exe = tmp_path / "iat_with_imp.exe"
+    rep = p0.patch_binary(imp_exe, add_imports={"ntoskrnl.exe": ["ProbeForWrite"]})
+    iat_va = rep.import_iat_vas["ProbeForWrite"]
+
+    # Now patch function at 0x140001000 with `mov rax, [rip+disp]; cmp rcx, rax; sete al; movzx eax, al; ret`
+    #   48 8b 05 <disp32>  (7 bytes, ends at 0x140001007)
+    #   48 39 c1           (3 bytes) cmp rcx, rax
+    #   0f 94 c0           (3 bytes) sete al
+    #   0f b6 c0           (3 bytes) movzx eax, al
+    #   c3                 (1 byte)  ret
+    disp = iat_va - 0x140001007
+    fn_code = b"\x48\x8b\x05" + struct.pack("<i", disp) + bytes.fromhex("48 39 c1 0f 94 c0 0f b6 c0 c3")
+    p1 = karyo.create(imp_exe, tmp_path / "ws_iat1")
+    final_exe = tmp_path / "iat_final.exe"
+    rep2 = p1.patch_binary(final_exe, raw_patches=[(0x140001000, fn_code)])
+    assert rep2.raw_patches_applied == 1
+
+    proj = karyo.create(final_exe, tmp_path / "ws_iat2")
+    assert any(imp["name"] == "ProbeForWrite" and imp["iat_va"] == iat_va for imp in proj.imports)
+    with proj.experiment("iat_data_load") as exp:
+        cfg = karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="cmp_iat_ptr",
+            num_args=1,
+            call_boundary=karyo.CallBoundarySpec(
+                entry_va=0x140001000,
+                entry_end_va=0x140001040,
+                vm_ranges=[(0x140001000, 0x140001040)],
+            ),
+            max_nodes=32,
+            optimize=True,
+        )
+        res = proj.explore_concolic(cfg)
+        assert res.ir.verify()[0]
+        assert str(iat_va) in res.ir.text, f"Expected runtime load from IAT {iat_va:#x}:\n{res.ir.text}"
+        assert "2112880640" not in res.ir.text  # 0x7DF00000 synthetic stub must NOT be folded
+        exp.commit("iat_data_load_ok")
+
+
+def test_patch_binary_add_imports_raw_patches_import_rewrites_and_disasm_range(tmp_path):
+    """Verify `proj.disasm_range`, non-destructive `add_imports`, `raw_patches`, and
+    `import_rewrites` on both `E8` call sites and wrapper entries without lifted functions."""
+    # Caller @ 0x140001000:
+    #   sub rsp, 0x28          (48 83 ec 28)
+    #   call 0x140001040       (e8 37 00 00 00)  ; call @ 0x140001004 -> wrapper 0x140001040
+    #   add rsp, 0x28          (48 83 c4 28)
+    #   ret                    (c3)
+    # Wrapper @ 0x140001040:
+    #   xor eax, eax; ret      (31 c0 c3 + nops to 16B)
+    caller = bytes.fromhex("48 83 ec 28 e8 37 00 00 00 48 83 c4 28 c3")
+    wrapper = bytes.fromhex("31 c0 c3 90 90 90 90 90")
+    text = bytearray(b"\xCC" * 0x200)
+    text[0x00 : len(caller)] = caller
+    text[0x40 : 0x40 + len(wrapper)] = wrapper
+
+    exe = tmp_path / "api_rewrite_in.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 0x200))
+    proj = karyo.create(exe, tmp_path / "ws_api_rw")
+
+    # Verify `proj.disasm_range` covers exact caller instructions
+    insns = proj.disasm_range(0x140001000, 0x140001000 + len(caller))
+    assert [i["mnemonic"] for i in insns] == ["sub", "call", "add", "ret"]
+    assert insns[1]["va"] == 0x140001004 and insns[1]["direct_target"] == 0x140001040
+
+    out_exe = tmp_path / "api_rewrite_out.exe"
+    rep = proj.patch_binary(
+        out_exe,
+        add_imports={"ntoskrnl.exe": ["ObReferenceObjectByName", "ZwQuerySystemInformation"]},
+        raw_patches=[(0x140001080, b"\x90\x90\xC3")],
+        import_rewrites={
+            0x140001004: "ObReferenceObjectByName",
+            0x140001040: "ObReferenceObjectByName",
+        },
+    )
+    assert rep.raw_patches_applied == 1
+    assert rep.import_rewrites_applied == 2
+    assert "ObReferenceObjectByName" in rep.import_iat_vas
+    assert "ObReferenceObjectByName" in rep.import_thunk_vas
+
+    proj2 = karyo.create(out_exe, tmp_path / "ws_api_rw_verify")
+    imp_names = {imp["name"] for imp in proj2.imports}
+    assert {"ObReferenceObjectByName", "ZwQuerySystemInformation"}.issubset(imp_names)
+
+    # Caller's `call` now targets the IAT thunk directly
+    call_ins = proj2.disasm(0x140001004, max_insns=1)[0]
+    assert call_ins["mnemonic"] == "call"
+    assert call_ins["direct_target"] == rep.import_thunk_vas["ObReferenceObjectByName"]
+
+    # Both the IAT thunk and the patched wrapper jump indirectly through the new IAT slot
+    for va in (rep.import_thunk_vas["ObReferenceObjectByName"], 0x140001040):
+        j = proj2.disasm(va, max_insns=1)[0]
+        assert j["mnemonic"] == "jmp"
+        assert j["va"] + j["length"] + j["operands"][0]["disp"] == rep.import_iat_vas["ObReferenceObjectByName"]
+
+    # Raw patch landed cleanly
+    assert [i["mnemonic"] for i in proj2.disasm_range(0x140001080, 0x140001083)] == ["nop", "nop", "ret"]
+
+

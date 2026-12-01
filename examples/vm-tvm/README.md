@@ -23,6 +23,11 @@ python3 devirtualize.py \
     --all --no-cobra \
     --dump-ir /path/to/ir_output_dir \
     --out /path/to/driver_all_patched.sys
+
+# Second pass: resolve dynamic API wrappers (`MmGetSystemRoutineAddress` globals) into real IAT imports
+python3 resolve_apis.py \
+    --binary /path/to/driver_all_patched.sys \
+    --out /path/to/driver_all_apis.sys
 ```
 
 To target a specific virtualized function VA, pass `--func 0x140008ff4`.

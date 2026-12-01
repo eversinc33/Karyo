@@ -393,7 +393,8 @@ PatchReport Project::patch_binary(const std::string& output_pe_path,
                                   const std::vector<VA>& function_vas,
                                   bool use_raw_state_shim,
                                   const std::vector<std::pair<VA, size_t>>& wipe_ranges,
-                                  const std::unordered_map<std::string, VA>& extra_symbols) {
+                                  const std::unordered_map<std::string, VA>& extra_symbols,
+                                  const PatchExtras& extras) {
   if (image_->path() == "<raw>" || image_->path() == "<memory>") {
     throw std::runtime_error("Project::patch_binary requires a file-backed PE binary");
   }
@@ -419,7 +420,8 @@ PatchReport Project::patch_binary(const std::string& output_pe_path,
     specs.push_back(std::move(ps));
   }
 
-  return PEPatcher::patch_pe_file(image_->path(), specs, output_pe_path, extra_symbols, wipe_ranges);
+  return PEPatcher::patch_pe_file(image_->path(), specs, output_pe_path, extra_symbols, wipe_ranges,
+                                  extras);
 }
 
 }  // namespace karyo

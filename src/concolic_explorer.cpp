@@ -1913,8 +1913,14 @@ class ExplorerSession {
         auto* ty = llvm::Type::getIntNTy(*ctx_, bits);
         if (addr_sv.cval) {
           VA va = addr_sv.cval->getZExtValue();
+          // Preserve data loads from PE IAT slots (`mov rax, [__imp_Foo]`) as runtime loads
+          // rather than folding them into Karyo's synthetic `0x7DF00xxx` stub addresses; still
+          // resolve direct `call [__imp_Foo]` / `jmp [__imp_Foo]` instructions to the import.
+          bool is_iat_data_load = (sz == ptr_bytes_ && iat_imports_.contains(va) &&
+                                   !blk.insns[s.insn_idx].dis.is_call &&
+                                   !blk.insns[s.insn_idx].dis.is_branch);
           llvm::APInt cv;
-          if (read_concrete_mem(va, sz, s.st, cv)) {
+          if (!is_iat_data_load && read_concrete_mem(va, sz, s.st, cv)) {
             record_mem_dep(va, sz);
             return SymVal{llvm::ConstantInt::get(*ctx_, cv), cv};
           }
@@ -3047,20 +3053,32 @@ class ExplorerSession {
   }
 
   void run_three_round_optimization(LiftedModule& lm) {
+    // Build a constant-folding overlay view where PE IAT slots are Volatile so data loads
+    // from `[__imp_Foo]` are never folded into synthetic `0x7DF00xxx` stub addresses.
+    OverlayMap fold_ov = overlay_;
+    std::vector<uint8_t> dummy_ptr(ptr_bytes_, 0);
+    for (const auto& [iat_va, _] : iat_imports_) {
+      fold_ov.add_region(iat_va, dummy_ptr, MemoryMutability::Volatile, "iat_volatile");
+    }
+
     // Round 1: Collapse straight-line handler blocks + SROA on `%karyo_regs`
     lm.run_passes("simplifycfg,sroa,early-cse,partial_reg_cleanup,instcombine,simplifycfg",
-                  &overlay_);
+                  &fold_ov);
+
+    auto promote_all_arenas = [&]() {
+      for (size_t i = 0; i < arenas_.size(); ++i) {
+        if (arenas_[i].size == 0) continue;
+        std::string aname = arenas_[i].name.empty() ? ("karyo_arena_" + std::to_string(i))
+                                                    : sanitize_ident(arenas_[i].name);
+        lm.promote_memory_arena(arenas_[i].base_va, static_cast<uint32_t>(arenas_[i].size), aname,
+                                /*zero_init=*/true);
+      }
+    };
 
     // Promote newly-constant `addrspace(1)` accesses into arenas (`%vmctx`, `%karyo_cstack`) and
     // fold Constant `OverlayMap` loads (including 128-bit SIMD `xorstr` constants!)
-    lm.fold_overlay_constants(overlay_);
-    for (size_t i = 0; i < arenas_.size(); ++i) {
-      if (arenas_[i].size == 0) continue;
-      std::string aname = arenas_[i].name.empty() ? ("karyo_arena_" + std::to_string(i))
-                                                  : sanitize_ident(arenas_[i].name);
-      lm.promote_memory_arena(arenas_[i].base_va, static_cast<uint32_t>(arenas_[i].size), aname,
-                              /*zero_init=*/true);
-    }
+    lm.fold_overlay_constants(fold_ov);
+    promote_all_arenas();
 
     // Round 2: SROA on `%vmctx` & `%karyo_cstack` + GVN + DSE + MBA simplification
     std::string r2 =
@@ -3068,14 +3086,15 @@ class ExplorerSession {
     if (opts_.run_cobra_mba) {
       r2 += ",cobra_mba,instcombine";
     }
-    lm.run_passes(r2, &overlay_);
-    lm.fold_overlay_constants(overlay_);
+    lm.run_passes(r2, &fold_ov);
+    lm.fold_overlay_constants(fold_ov);
 
     // Remap external-call stack sync helpers & materialize compact local stack frame if needed
     remap_ext_stack_helpers_and_frame(lm);
 
     // Round 3: Collapse split 32/64-bit PHIs + full LLVM O3 optimization
-    lm.run_passes("cleanup_split_phis,default<O3>,cleanup_split_phis,default<O3>,mba_simplify,adce", &overlay_);
+    lm.run_passes("cleanup_split_phis,default<O3>,cleanup_split_phis,default<O3>,mba_simplify,adce",
+                  &fold_ov);
   }
 
   const PEImage& image_;

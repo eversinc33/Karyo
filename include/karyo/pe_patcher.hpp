@@ -3,11 +3,29 @@
 #include <karyo/types.hpp>
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace karyo {
+
+struct PatchExtras {
+  /// Non-destructively extends the PE32+ Import Directory (preserving all existing IAT RVAs)
+  /// with `dll_name -> [func_name, ...]`. Newly added imports are immediately usable by both
+  /// lifted IR (`__karyo_iat_<Name>`) and `import_rewrites`.
+  std::map<std::string, std::vector<std::string>> add_imports;
+  /// Arbitrary raw byte patches applied in-place at `(va, bytes)` in the output PE.
+  std::vector<std::pair<VA, std::vector<uint8_t>>> raw_patches;
+  /// Redirects `(va -> import_name)`: if the byte at `va` is `0xE8`/`0xE9` (`call`/`jmp rel32`),
+  /// rewrites its 4-byte displacement to target the `jmp [__imp_<name>]` IAT thunk; otherwise
+  /// writes a 6-byte `FF 25 disp32` (`jmp [__imp_<name>]`) thunk directly at `va`.
+  std::unordered_map<VA, std::string> import_rewrites;
+
+  bool empty() const {
+    return add_imports.empty() && raw_patches.empty() && import_rewrites.empty();
+  }
+};
 
 struct FunctionPatchSpec {
   VA original_va = 0;
@@ -34,6 +52,10 @@ struct PatchReport {
   uint32_t karyo_section_size = 0;
   uint32_t base_relocations_added = 0;
   std::vector<PatchedFunctionRecord> functions;
+  std::unordered_map<std::string, VA> import_iat_vas;
+  std::unordered_map<std::string, VA> import_thunk_vas;
+  uint32_t raw_patches_applied = 0;
+  uint32_t import_rewrites_applied = 0;
 };
 
 /// Mini-linker, COFF relocation resolver, ABI shim generator, and ASLR-safe PE detour patcher.
@@ -45,7 +67,8 @@ class PEPatcher {
       const std::vector<uint8_t>& input_pe_bytes,
       const std::vector<FunctionPatchSpec>& specs,
       const std::unordered_map<std::string, VA>& extra_symbols = {},
-      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {});
+      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {},
+      const PatchExtras& extras = {});
 
   /// Links one or more LLVM-compiled COFF `.obj` blobs into a new `.karyo` executable section
   /// inside `input_pe_bytes`, resolves internal and `__karyo_va_*` / `__karyo_iat_*` symbols,
@@ -56,14 +79,16 @@ class PEPatcher {
       const std::vector<FunctionPatchSpec>& specs,
       const std::string& output_pe_path,
       const std::unordered_map<std::string, VA>& extra_symbols = {},
-      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {});
+      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {},
+      const PatchExtras& extras = {});
 
   static PatchReport patch_pe_file(
       const std::string& input_pe_path,
       const std::vector<FunctionPatchSpec>& specs,
       const std::string& output_pe_path,
       const std::unordered_map<std::string, VA>& extra_symbols = {},
-      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {});
+      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {},
+      const PatchExtras& extras = {});
 
   /// Generates a standalone machine-code ABI shim matching `LiftOptions::raw_state_abi`:
   /// saves all GPRs into a stack `State` array, passes `&State` to `target_fn_va`,

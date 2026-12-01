@@ -1,0 +1,10 @@
+*.sys
+*.ll
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+*.i64
+*.karyo/
+__pycache__/

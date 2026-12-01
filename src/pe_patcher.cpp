@@ -190,9 +190,11 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     const std::vector<uint8_t>& input_pe_bytes,
     const std::vector<FunctionPatchSpec>& specs,
     const std::unordered_map<std::string, VA>& extra_symbols,
-    const std::vector<std::pair<VA, size_t>>& wipe_ranges) {
-  if (specs.empty()) {
-    throw std::runtime_error("PEPatcher: at least one FunctionPatchSpec is required");
+    const std::vector<std::pair<VA, size_t>>& wipe_ranges,
+    const PatchExtras& extras) {
+  if (specs.empty() && extras.empty()) {
+    throw std::runtime_error(
+        "PEPatcher: at least one FunctionPatchSpec or PatchExtras operation is required");
   }
 
   LIEF::PE::ParserConfig pcfg = LIEF::PE::ParserConfig::all();
@@ -301,6 +303,178 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     }
   }
 
+  PatchReport report;
+  std::vector<std::pair<uint32_t, LIEF::PE::RelocationEntry::BASE_TYPES>> new_base_relocs;
+
+  // Non-destructive Import Directory extension & standalone IAT thunks (`.kimp` section).
+  // Preserves all existing `.rdata` IAT RVAs untouched while appending new DLL descriptors
+  // and emitting 6-byte `jmp [__imp_<Name>]` thunks usable by both lifted IR and `import_rewrites`.
+  if (!extras.add_imports.empty() || !extras.import_rewrites.empty()) {
+    std::map<std::string, std::vector<std::string>> new_dll_imports;
+    std::vector<std::string> thunk_apis;
+    std::unordered_set<std::string> thunk_seen;
+    auto want_thunk = [&](const std::string& nm) {
+      if (!nm.empty() && thunk_seen.insert(nm).second) thunk_apis.push_back(nm);
+    };
+
+    for (const auto& [dll, funcs] : extras.add_imports) {
+      for (const auto& fn : funcs) {
+        want_thunk(fn);
+        if (!import_iat_map.contains(fn)) {
+          auto& vec = new_dll_imports[dll];
+          if (std::find(vec.begin(), vec.end(), fn) == vec.end()) {
+            vec.push_back(fn);
+          }
+        }
+      }
+    }
+    for (const auto& [_, fn] : extras.import_rewrites) {
+      want_thunk(fn);
+    }
+
+    // Read existing IMAGE_IMPORT_DESCRIPTOR array (20 bytes each, zero-terminated)
+    std::vector<uint8_t> old_descs;
+    if (!new_dll_imports.empty()) {
+      if (auto* dd = pe->data_directory(LIEF::PE::DataDirectory::TYPES::IMPORT_TABLE);
+          dd && dd->RVA() != 0) {
+        if (auto* isec = pe->section_from_rva(dd->RVA())) {
+          size_t off = dd->RVA() - isec->virtual_address();
+          auto span = isec->content();
+          while (off + 20 <= span.size()) {
+            bool all_zero = true;
+            for (size_t k = 0; k < 20; ++k) {
+              if (span[off + k] != 0) {
+                all_zero = false;
+                break;
+              }
+            }
+            if (all_zero) break;
+            old_descs.insert(old_descs.end(), span.data() + off, span.data() + off + 20);
+            off += 20;
+          }
+        }
+      }
+    }
+
+    // Pre-size `.kimp` buffer (exact layout filled after LIEF assigns its RVA)
+    const uint32_t ptr_sz = (arch == Arch::X86_64) ? 8 : 4;
+    std::vector<uint8_t> kimp;
+    uint32_t desc_table_sz = 0;
+    size_t new_descs_off = 0;
+    if (!new_dll_imports.empty()) {
+      kimp.insert(kimp.end(), old_descs.begin(), old_descs.end());
+      new_descs_off = kimp.size();
+      kimp.resize(kimp.size() + (new_dll_imports.size() + 1) * 20, 0);
+      desc_table_sz = static_cast<uint32_t>(kimp.size());
+    }
+
+    struct NewDllLayout {
+      std::string dll;
+      std::vector<std::string> funcs;
+      size_t ilt_off = 0;
+      size_t iat_off = 0;
+      size_t dll_name_off = 0;
+      std::vector<size_t> ibn_offs;
+    };
+    std::vector<NewDllLayout> dll_layouts;
+    for (const auto& [dll, funcs] : new_dll_imports) {
+      NewDllLayout dl;
+      dl.dll = dll;
+      dl.funcs = funcs;
+      while (kimp.size() % ptr_sz != 0) kimp.push_back(0);
+      dl.ilt_off = kimp.size();
+      kimp.resize(kimp.size() + (funcs.size() + 1) * ptr_sz, 0);
+      dl.iat_off = kimp.size();
+      kimp.resize(kimp.size() + (funcs.size() + 1) * ptr_sz, 0);
+      dl.dll_name_off = kimp.size();
+      kimp.insert(kimp.end(), dll.begin(), dll.end());
+      kimp.push_back(0);
+      if (kimp.size() % 2 != 0) kimp.push_back(0);
+      for (const auto& fn : funcs) {
+        if (kimp.size() % 2 != 0) kimp.push_back(0);
+        dl.ibn_offs.push_back(kimp.size());
+        kimp.push_back(0);
+        kimp.push_back(0);  // Hint = 0
+        kimp.insert(kimp.end(), fn.begin(), fn.end());
+        kimp.push_back(0);
+      }
+      dll_layouts.push_back(std::move(dl));
+    }
+
+    while (kimp.size() % 16 != 0) kimp.push_back(0xCC);
+    const size_t thunks_off = kimp.size();
+    kimp.resize(kimp.size() + thunk_apis.size() * 8, 0xCC);
+
+    LIEF::PE::Section kimp_sec(".kimp");
+    kimp_sec.characteristics(
+        static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::CNT_CODE) |
+        static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::CNT_INITIALIZED_DATA) |
+        static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE) |
+        static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_READ) |
+        static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_WRITE));
+    kimp_sec.virtual_size(static_cast<uint32_t>(kimp.size()));
+    kimp_sec.sizeof_raw_data(static_cast<uint32_t>(align_up(kimp.size(), 0x200)));
+    kimp_sec.content(kimp);
+    LIEF::PE::Section* added_kimp = pe->add_section(kimp_sec);
+    const uint32_t kimp_rva = added_kimp->virtual_address();
+
+    // Patch RVAs inside `.kimp` import descriptors, ILT, and IAT
+    for (size_t di = 0; di < dll_layouts.size(); ++di) {
+      const auto& dl = dll_layouts[di];
+      uint32_t ilt_rva = kimp_rva + static_cast<uint32_t>(dl.ilt_off);
+      uint32_t iat_rva = kimp_rva + static_cast<uint32_t>(dl.iat_off);
+      uint32_t name_rva = kimp_rva + static_cast<uint32_t>(dl.dll_name_off);
+      size_t doff = new_descs_off + di * 20;
+      std::memcpy(kimp.data() + doff + 0, &ilt_rva, 4);
+      std::memcpy(kimp.data() + doff + 12, &name_rva, 4);
+      std::memcpy(kimp.data() + doff + 16, &iat_rva, 4);
+
+      for (size_t fi = 0; fi < dl.funcs.size(); ++fi) {
+        uint64_t ibn_rva = kimp_rva + static_cast<uint32_t>(dl.ibn_offs[fi]);
+        std::memcpy(kimp.data() + dl.ilt_off + fi * ptr_sz, &ibn_rva, ptr_sz);
+        std::memcpy(kimp.data() + dl.iat_off + fi * ptr_sz, &ibn_rva, ptr_sz);
+        VA iat_va = image_base + iat_rva + fi * ptr_sz;
+        import_iat_map[dl.funcs[fi]] = iat_va;
+      }
+    }
+
+    // Emit 6-byte `jmp [__imp_<Name>]` thunks for every requested import
+    for (size_t ti = 0; ti < thunk_apis.size(); ++ti) {
+      const std::string& fn = thunk_apis[ti];
+      auto it = import_iat_map.find(fn);
+      if (it == import_iat_map.end()) {
+        throw std::runtime_error("PEPatcher: import '" + fn +
+                                 "' not found in PE IAT (add it via add_imports)");
+      }
+      VA iat_va = it->second;
+      size_t toff = thunks_off + ti * 8;
+      VA thunk_va = image_base + kimp_rva + toff;
+      kimp[toff] = 0xFF;
+      kimp[toff + 1] = 0x25;
+      if (arch == Arch::X86_64) {
+        int32_t disp = static_cast<int32_t>(static_cast<int64_t>(iat_va) -
+                                            static_cast<int64_t>(thunk_va + 6));
+        std::memcpy(kimp.data() + toff + 2, &disp, 4);
+      } else {
+        uint32_t abs32 = static_cast<uint32_t>(iat_va);
+        std::memcpy(kimp.data() + toff + 2, &abs32, 4);
+        new_base_relocs.emplace_back(static_cast<uint32_t>(kimp_rva + toff + 2),
+                                     LIEF::PE::RelocationEntry::BASE_TYPES::HIGHLOW);
+      }
+      report.import_iat_vas[fn] = iat_va;
+      report.import_thunk_vas[fn] = thunk_va;
+    }
+
+    added_kimp->content(kimp);
+    if (!new_dll_imports.empty()) {
+      if (auto* dd = pe->data_directory(LIEF::PE::DataDirectory::TYPES::IMPORT_TABLE)) {
+        dd->RVA(kimp_rva);
+        dd->size(desc_table_sz);
+      }
+    }
+  }
+
+  if (!specs.empty()) {
   // Parsed representation of each COFF object laid out inside `.karyo`
   struct ObjectLayout {
     std::unique_ptr<llvm::MemoryBuffer> mem_buf;
@@ -584,7 +758,6 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
   }
 
   // Emit 6-byte IAT jump thunks (`FF 25 rel32` on x64, `FF 25 addr32` on x86)
-  std::vector<std::pair<uint32_t, LIEF::PE::RelocationEntry::BASE_TYPES>> new_base_relocs;
   for (const auto& [imp_name, thunk_off] : iat_thunk_offsets) {
     VA iat_va = import_iat_map.at(imp_name);
     VA thunk_va = karyo_va + thunk_off;
@@ -631,7 +804,6 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
   }
 
   // Pass 3: Resolve all COFF relocations & emit ABI shims
-  PatchReport report;
   report.output_path = "<memory>";
   report.karyo_section_va = karyo_va;
   report.karyo_section_size = static_cast<uint32_t>(karyo_buf.size());
@@ -1012,6 +1184,68 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     added_sec->sizeof_raw_data(static_cast<uint32_t>(align_up(karyo_buf.size(), 0x200)));
     added_sec->content(karyo_buf);
   }
+  }  // end if (!specs.empty())
+
+  // Helper to write bytes directly into an existing LIEF PE section at `va`.
+  auto write_pe_bytes = [&](VA va, const uint8_t* data, size_t len) -> bool {
+    if (va < image_base || len == 0) return false;
+    LIEF::PE::Section* sec = pe->section_from_rva(va - image_base);
+    if (!sec) return false;
+    size_t off = (va - image_base) - sec->virtual_address();
+    auto span = sec->content();
+    std::vector<uint8_t> sec_bytes(span.begin(), span.end());
+    if (off + len > sec_bytes.size()) sec_bytes.resize(off + len, 0xCC);
+    std::memcpy(sec_bytes.data() + off, data, len);
+    sec->content(sec_bytes);
+    return true;
+  };
+
+  // Apply arbitrary raw byte patches
+  for (const auto& [va, bytes] : extras.raw_patches) {
+    if (write_pe_bytes(va, bytes.data(), bytes.size())) {
+      ++report.raw_patches_applied;
+    }
+  }
+
+  // Apply import call/wrapper rewrites (`va -> import_name`)
+  for (const auto& [va, api_name] : extras.import_rewrites) {
+    auto it_iat = import_iat_map.find(api_name);
+    auto it_thk = report.import_thunk_vas.find(api_name);
+    if (it_iat == import_iat_map.end() || it_thk == report.import_thunk_vas.end()) continue;
+    if (va < image_base) continue;
+    LIEF::PE::Section* sec = pe->section_from_rva(va - image_base);
+    if (!sec) continue;
+    size_t off = (va - image_base) - sec->virtual_address();
+    auto span = sec->content();
+    if (off >= span.size()) continue;
+    uint8_t op = span[off];
+    if (op == 0xE8 || op == 0xE9) {
+      int32_t disp = static_cast<int32_t>(static_cast<int64_t>(it_thk->second) -
+                                          static_cast<int64_t>(va + 5));
+      uint8_t patch[4];
+      std::memcpy(patch, &disp, 4);
+      if (write_pe_bytes(va + 1, patch, 4)) {
+        ++report.import_rewrites_applied;
+      }
+    } else if (arch == Arch::X86_64) {
+      int32_t disp = static_cast<int32_t>(static_cast<int64_t>(it_iat->second) -
+                                          static_cast<int64_t>(va + 6));
+      uint8_t patch[6] = {0xFF, 0x25, 0, 0, 0, 0};
+      std::memcpy(patch + 2, &disp, 4);
+      if (write_pe_bytes(va, patch, 6)) {
+        ++report.import_rewrites_applied;
+      }
+    } else {
+      uint32_t abs32 = static_cast<uint32_t>(it_iat->second);
+      uint8_t patch[6] = {0xFF, 0x25, 0, 0, 0, 0};
+      std::memcpy(patch + 2, &abs32, 4);
+      if (write_pe_bytes(va, patch, 6)) {
+        new_base_relocs.emplace_back(static_cast<uint32_t>((va + 2) - image_base),
+                                     LIEF::PE::RelocationEntry::BASE_TYPES::HIGHLOW);
+        ++report.import_rewrites_applied;
+      }
+    }
+  }
 
   // Pass 4: Emit `.reloc` base relocation blocks if needed for ASLR safety
   LIEF::PE::Builder::config_t bcfg;
@@ -1066,8 +1300,10 @@ PatchReport PEPatcher::patch_pe_bytes(const std::vector<uint8_t>& input_pe_bytes
                                       const std::vector<FunctionPatchSpec>& specs,
                                       const std::string& output_pe_path,
                                       const std::unordered_map<std::string, VA>& extra_symbols,
-                                      const std::vector<std::pair<VA, size_t>>& wipe_ranges) {
-  auto [report, built_bytes] = patch_pe_to_memory(input_pe_bytes, specs, extra_symbols, wipe_ranges);
+                                      const std::vector<std::pair<VA, size_t>>& wipe_ranges,
+                                      const PatchExtras& extras) {
+  auto [report, built_bytes] =
+      patch_pe_to_memory(input_pe_bytes, specs, extra_symbols, wipe_ranges, extras);
   report.output_path = output_pe_path;
   std::ofstream ofs(output_pe_path, std::ios::binary | std::ios::trunc);
   if (!ofs) {
@@ -1085,7 +1321,8 @@ PatchReport PEPatcher::patch_pe_file(const std::string& input_pe_path,
                                      const std::vector<FunctionPatchSpec>& specs,
                                      const std::string& output_pe_path,
                                      const std::unordered_map<std::string, VA>& extra_symbols,
-                                     const std::vector<std::pair<VA, size_t>>& wipe_ranges) {
+                                     const std::vector<std::pair<VA, size_t>>& wipe_ranges,
+                                     const PatchExtras& extras) {
   std::ifstream ifs(input_pe_path, std::ios::binary | std::ios::ate);
   if (!ifs) {
     throw std::runtime_error("Could not open input PE file: " + input_pe_path);
@@ -1096,7 +1333,7 @@ PatchReport PEPatcher::patch_pe_file(const std::string& input_pe_path,
   if (sz > 0 && !ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
     throw std::runtime_error("Could not read input PE file: " + input_pe_path);
   }
-  return patch_pe_bytes(bytes, specs, output_pe_path, extra_symbols, wipe_ranges);
+  return patch_pe_bytes(bytes, specs, output_pe_path, extra_symbols, wipe_ranges, extras);
 }
 
 }  // namespace karyo
