@@ -101,7 +101,8 @@ struct MemoryArenaSpec {
   uint64_t size = 0;
 };
 
-/// Configures how exploration graph nodes `NodeKey = (addr, vpc, rsp, call_ctx)` are keyed.
+/// Configures how exploration graph nodes `NodeKey = (addr, vpc, rsp, state_hash)` are keyed.
+/// Describes dispatcher stack window values plus return address and configured key expressions.
 struct NodeKeySpec {
   /// Expression extracting the Virtual Program Counter (`VIP` / `VPC`). Evaluates to `0` if unset
   /// or currently symbolic/uninitialized (e.g. inside `VMENTER` before `VIP` is loaded).
@@ -112,11 +113,11 @@ struct NodeKeySpec {
   std::vector<std::pair<VA, VA>> track_rsp_in_ranges;
   bool track_rsp_always = false;
 
-  /// When true and `vpc != 0`, hashes `[RSP]` into `call_ctx` whenever `[RSP]` points into one of
+  /// When true and `vpc != 0`, hashes `[RSP]` into `state_hash` whenever `[RSP]` points into one of
   /// `CallBoundarySpec::vm_ranges` (disambiguates `push <reg>; ret` handler dispatch gadgets).
   bool hash_tos_in_vm_ranges = true;
 
-  /// Additional concrete `StateExpr` values hashed into `call_ctx` when `vpc != 0` (e.g., primary
+  /// Additional concrete `StateExpr` values hashed into `state_hash` when `vpc != 0` (e.g., primary
   /// rolling decryption key `[rbp + rkey_off]`).
   std::vector<std::shared_ptr<StateExpr>> key_exprs;
 
@@ -132,7 +133,7 @@ struct NodeKeySpec {
   /// `[vm_lo, text_end)` and bytecode RVAs `[min_rva, text_rva_end)`).
   std::vector<std::pair<uint64_t, uint64_t>> dispatcher_stack_value_ranges;
 
-  /// Optional custom callback `(state, next_addr, default_ctx) -> call_ctx` (usable from C++ or Python).
+  /// Optional custom callback `(state, next_addr, default_ctx) -> state_hash` (usable from C++ or Python).
   std::function<uint64_t(const ConcolicStateView&, VA, uint64_t)> custom_key_fn;
 };
 

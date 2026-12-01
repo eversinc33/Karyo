@@ -61,7 +61,8 @@ def main() -> None:
     for p in pdatas:
         if p.start_va < vm_hi or p.end_va <= p.start_va:
             continue
-        for ins in proj.disasm(p.start_va, max_insns=24):
+        # Long prologues must be walked to the end, not just 24 instructions.
+        for ins in proj.disasm(p.start_va, max_insns=256):
             if ins["va"] >= p.end_va:
                 break
             if ins["mnemonic"] == "jmp" and ins["direct_target"] is not None:
@@ -165,12 +166,18 @@ def main() -> None:
         karyo.ConcolicConfig(
             entry_va=p.start_va,
             func_name=f"sub_{p.start_va:x}",
-            arenas=[karyo.MemoryArena("vmctx", ctx1 - 0x100, 0x700)],
+            initial_regs={"RBP": ctx1},
+            # The VM context pool has two slots, 0x1A0 apart. The dispatcher's rbp selects the
+            # live slot, so promote both and key VIP/rolling-key loads off rbp.
+            arenas=[karyo.MemoryArena("vmctx", ctx0 - 0x100, (ctx1 - ctx0) + 0x700)],
             node_key=karyo.NodeKeySpec(
-                vpc_expr=karyo.StateExpr.mem(ctx1 + vip_off, 8),
+                vpc_expr=karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + vip_off, 8),
                 track_rsp_in_ranges=[(vm_lo, vm_hi)],
                 hash_tos_in_vm_ranges=True,
-                key_exprs=[karyo.StateExpr.mem(ctx1 + rkey_off, 4)],
+                key_exprs=[
+                    karyo.StateExpr.reg("RBP"),
+                    karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + rkey_off, 4),
+                ],
                 dispatcher_ranges=dispatcher_ranges,
                 dispatcher_stack_window=0xD0,
                 dispatcher_stack_value_ranges=[(vm_lo, text_end), (0x80000, text_end - ib)],
@@ -183,7 +190,7 @@ def main() -> None:
                 noop_vas=[chkstk_hits[0]],
                 custom_symbols=custom_syms,
             ),
-            max_nodes=30000,
+            max_nodes=200000,
             max_node_revisits=16,
             optimize=True,
         )
@@ -201,7 +208,7 @@ def main() -> None:
                 sys.exit(1)
         exp.commit("Devirtualized all AuraStealer VM functions")
     t_batch = time.perf_counter() - t_batch0
-    print(f"[3] Successfully devirtualized and verified {len(batch_res)} functions in {t_batch:.2f}s ({(t_batch/len(batch_res))*1000:.1f}ms/fn avg).")
+    print(f"[3] Devirtualized and verified {len(batch_res)} functions in {t_batch:.2f}s ({(t_batch/len(batch_res))*1000:.1f}ms/fn avg).")
 
     # 4. Optional IR dumping
     if args.dump_ir:
@@ -211,19 +218,18 @@ def main() -> None:
             ir_path.write_text(r.ir.text)
         print(f"[*] Dumped LLVM IR for {len(batch_res)} functions to {args.dump_ir}")
 
-    # 5. Optional binary patching (wipes dead VM handler region [vm_lo, vm_hi) with 0xCC)
+    # 5. Optional binary patching (wipes dead VM handler region [vm_lo, vm_hi) with 0xCC and patches in-place)
     patched_pe_candidate = None
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         print(f"[*] Emitting patched PE binary to {args.out}...")
-        functions_to_patch = [p.start_va for p in vm_protected_pdatas]
         rep = proj.patch_binary(
             args.out,
-            functions=functions_to_patch,
+            functions=batch_res,
             wipe_ranges=[(vm_lo, vm_hi - vm_lo)],
             extra_symbols={"memcpy": memcpy_hits[0], "memmove": memcpy_hits[0], "memset": memset_hits[0]},
         )
-        print(f"[*] Successfully wrote patched binary to {args.out}: {rep.to_dict()['karyo_section_size']} bytes in .karyo")
+        print(f"[*] Successfully wrote patched binary to {args.out}: {rep.to_dict()['karyo_section_size']} bytes placed at {rep.karyo_section_va:#x}")
         patched_pe_candidate = args.out
 
     # 6. Optional djb2 emulation equivalence check (against emitted patched PE on disk when --out is given!)

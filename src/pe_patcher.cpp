@@ -11,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <unordered_set>
 #include <stdexcept>
 
 namespace karyo {
@@ -92,8 +93,7 @@ bool should_keep_coff_section(llvm::StringRef name, uint32_t characteristics) {
       (llvm::COFF::IMAGE_SCN_LNK_INFO | llvm::COFF::IMAGE_SCN_LNK_REMOVE)) {
     return false;
   }
-  if (name.starts_with(".debug") || name.starts_with(".llvm") || name == ".drectve" ||
-      name.starts_with(".pdata") || name.starts_with(".xdata")) {
+  if (name.starts_with(".debug") || name.starts_with(".llvm") || name == ".drectve") {
     return false;
   }
   return true;
@@ -203,6 +203,66 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
 
   const VA image_base = pe->imagebase();
 
+  auto machine = pe->header().machine();
+  Arch arch = Arch::X86_64;
+  if (machine == LIEF::PE::Header::MACHINE_TYPES::AMD64) {
+    arch = Arch::X86_64;
+  } else if (machine == LIEF::PE::Header::MACHINE_TYPES::I386) {
+    arch = Arch::X86;
+  } else {
+    throw std::runtime_error("PEPatcher: unsupported PE machine architecture");
+  }
+
+  // Capture surviving original EXCEPTION_TABLE (.pdata) entries BEFORE wiping dead regions,
+  // because the original exception directory itself may reside inside a wiped range.
+  std::vector<std::array<uint32_t, 3>> surviving_pdata;
+  if (arch == Arch::X86_64) {
+    std::unordered_set<VA> patched_vas;
+    for (const auto& spec : specs) {
+      patched_vas.insert(spec.original_va);
+    }
+    auto is_in_wipe = [&](VA va) {
+      for (const auto& [w_va, w_sz] : wipe_ranges) {
+        if (w_sz > 0 && va >= w_va && va < w_va + w_sz) return true;
+      }
+      return false;
+    };
+
+    const uint8_t* pdata_data = nullptr;
+    size_t pdata_size = 0;
+    if (auto* dd = pe->data_directory(LIEF::PE::DataDirectory::TYPES::EXCEPTION_TABLE);
+        dd && dd->RVA() != 0 && dd->size() > 0) {
+      if (auto* sec = pe->section_from_rva(dd->RVA())) {
+        size_t off = dd->RVA() - sec->virtual_address();
+        auto span = sec->content();
+        if (off < span.size()) {
+          pdata_data = span.data() + off;
+          pdata_size = std::min(static_cast<size_t>(dd->size()), span.size() - off);
+        }
+      }
+    } else if (auto* psec = pe->get_section(".pdata")) {
+      auto span = psec->content();
+      pdata_data = span.data();
+      pdata_size = span.size();
+    }
+
+    if (pdata_data && pdata_size > 0) {
+      for (size_t off = 0; off + 12 <= pdata_size; off += 12) {
+        uint32_t b_rva = 0, e_rva = 0, u_rva = 0;
+        std::memcpy(&b_rva, pdata_data + off, 4);
+        std::memcpy(&e_rva, pdata_data + off + 4, 4);
+        std::memcpy(&u_rva, pdata_data + off + 8, 4);
+        if (b_rva == 0 && e_rva == 0 && u_rva == 0) break;
+        if (b_rva != 0 && e_rva > b_rva) {
+          VA b_va = image_base + b_rva;
+          if (!is_in_wipe(b_va) && !patched_vas.contains(b_va)) {
+            surviving_pdata.push_back({b_rva, e_rva, u_rva});
+          }
+        }
+      }
+    }
+  }
+
   // Wipe specified dead regions with 0xCC (int3) before writing detour jumps
   for (const auto& [wipe_va, wipe_sz] : wipe_ranges) {
     if (wipe_va >= image_base && wipe_sz > 0) {
@@ -227,16 +287,6 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         cur_va = chunk_end;
       }
     }
-  }
-
-  auto machine = pe->header().machine();
-  Arch arch = Arch::X86_64;
-  if (machine == LIEF::PE::Header::MACHINE_TYPES::AMD64) {
-    arch = Arch::X86_64;
-  } else if (machine == LIEF::PE::Header::MACHINE_TYPES::I386) {
-    arch = Arch::X86;
-  } else {
-    throw std::runtime_error("PEPatcher: unsupported PE machine architecture");
   }
 
   // Build import lookup table (name -> IAT VA) for `__karyo_iat_<name>` or direct import symbols
@@ -409,6 +459,7 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
                       0xC3});                              // ret
   }
 
+  // Scalar float truncation helper. MSVC lowers `llvm.trunc.f64/f32` to a libcall named `trunc`.
   size_t memcpy_stub_off = 0;
   size_t memset_stub_off = 0;
   memcpy_stub_off = align_up(karyo_buf.size(), 8);
@@ -473,19 +524,63 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
                       0x5F, 0xC3});                        // pop edi; ret
   }
 
-  // Pass 2: Inject `.karyo` section into LIEF PE binary to obtain its exact Virtual Address
-  LIEF::PE::Section karyo_sec(".karyo");
-  karyo_sec.content(karyo_buf);
-  karyo_sec.characteristics(
-      static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::CNT_CODE) |
-      static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE) |
-      static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_READ));
+  // Pass 2: Place code either in a wiped executable range (GT-style in-place patch) or, when no
+  // wipe range is given, in a dedicated section. In-place placement keeps the PE layout as-is.
+  LIEF::PE::Section* added_sec = nullptr;
+  LIEF::PE::Section* text_sec = nullptr;
+  size_t text_off = 0;
+  VA karyo_va = 0;
 
-  LIEF::PE::Section* added_sec = pe->add_section(karyo_sec);
-  if (!added_sec) {
-    throw std::runtime_error("PEPatcher: LIEF failed to add .karyo section");
+  size_t new_pdata_count = 0;
+  for (const auto& lay : layouts) {
+    for (const llvm::object::SectionRef& sec : lay.coff->sections()) {
+      auto exp_name = sec.getName();
+      if (!exp_name || *exp_name != ".pdata") continue;
+      const auto* csec = lay.coff->getCOFFSection(sec);
+      new_pdata_count += csec->SizeOfRawData / 12;
+    }
   }
-  const VA karyo_va = image_base + added_sec->virtual_address();
+
+  size_t total_needed = align_up(karyo_buf.size(), 4) + (surviving_pdata.size() + new_pdata_count) * 12 + 16;
+  bool placed_in_wipe = false;
+  size_t chosen_wipe_avail = 0;
+
+  if (!wipe_ranges.empty()) {
+    for (const auto& [w_va, w_sz] : wipe_ranges) {
+      if (w_va >= image_base && w_sz > 0) {
+        VA place_va = align_up(w_va, 0x10);
+        if (place_va < w_va + w_sz && (w_va + w_sz) - place_va >= total_needed) {
+          LIEF::PE::Section* cand = pe->section_from_rva(place_va - image_base);
+          if (cand != nullptr && (cand->characteristics() & static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE)) != 0) {
+            VA cand_end = image_base + cand->virtual_address() + std::max<size_t>(cand->virtual_size(), cand->sizeof_raw_data());
+            if (place_va + total_needed <= cand_end) {
+              text_sec = cand;
+              text_off = static_cast<size_t>((place_va - image_base) - cand->virtual_address());
+              karyo_va = place_va;
+              chosen_wipe_avail = static_cast<size_t>((w_va + w_sz) - place_va);
+              placed_in_wipe = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!placed_in_wipe) {
+    LIEF::PE::Section karyo_sec(".karyo");
+    karyo_sec.content(karyo_buf);
+    karyo_sec.characteristics(
+        static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::CNT_CODE) |
+        static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE) |
+        static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_READ));
+
+    added_sec = pe->add_section(karyo_sec);
+    if (!added_sec) {
+      throw std::runtime_error("PEPatcher: LIEF failed to add .karyo section");
+    }
+    karyo_va = image_base + added_sec->virtual_address();
+  }
 
   // Emit 6-byte IAT jump thunks (`FF 25 rel32` on x64, `FF 25 addr32` on x86)
   std::vector<std::pair<uint32_t, LIEF::PE::RelocationEntry::BASE_TYPES>> new_base_relocs;
@@ -746,8 +841,116 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     });
   }
 
-  // Update `.karyo` section bytes with finalized relocations & shims
-  added_sec->content(karyo_buf);
+  // Merge surviving original .pdata entries + new COFF .pdata entries
+  std::vector<std::array<uint32_t, 3>> rt_entries = surviving_pdata;
+  for (auto& lay : layouts) {
+    for (const llvm::object::SectionRef& sec : lay.coff->sections()) {
+      auto exp_name = sec.getName();
+      if (!exp_name || *exp_name != ".pdata") continue;
+      int32_t sec_id = static_cast<int32_t>(lay.coff->getSectionID(sec));
+      auto off_it = lay.sec_offsets.find(sec_id);
+      if (off_it == lay.sec_offsets.end()) continue;
+      const auto* csec = lay.coff->getCOFFSection(sec);
+      size_t off = off_it->second;
+      size_t sz = csec->SizeOfRawData;
+      for (size_t e = 0; e + 12 <= sz; e += 12) {
+        uint32_t begin = 0;
+        uint32_t end = 0;
+        uint32_t unwind = 0;
+        std::memcpy(&begin, karyo_buf.data() + off + e, 4);
+        std::memcpy(&end, karyo_buf.data() + off + e + 4, 4);
+        std::memcpy(&unwind, karyo_buf.data() + off + e + 8, 4);
+        if (begin == 0 && end == 0 && unwind == 0) continue;
+        rt_entries.push_back({begin, end, unwind});
+      }
+    }
+  }
+  std::sort(rt_entries.begin(), rt_entries.end(),
+            [](const auto& a, const auto& b) { return a[0] < b[0]; });
+  rt_entries.erase(std::unique(rt_entries.begin(), rt_entries.end(),
+                               [](const auto& a, const auto& b) { return a[0] == b[0]; }),
+                   rt_entries.end());
+
+  if (arch == Arch::X86_64 && !rt_entries.empty()) {
+    if (auto* dd = pe->data_directory(LIEF::PE::DataDirectory::TYPES::EXCEPTION_TABLE)) {
+      size_t pdata_off = align_up(karyo_buf.size(), 4);
+      karyo_buf.resize(pdata_off, 0xCC);
+      for (const auto& e : rt_entries) {
+        for (uint32_t v : e) {
+          for (int b = 0; b < 4; ++b) {
+            karyo_buf.push_back(static_cast<uint8_t>((v >> (8 * b)) & 0xFF));
+          }
+        }
+      }
+      dd->RVA(static_cast<uint32_t>((karyo_va + pdata_off) - image_base));
+      dd->size(static_cast<uint32_t>(rt_entries.size() * 12));
+      report.karyo_section_size = static_cast<uint32_t>(karyo_buf.size());
+    }
+  }
+
+  if (text_sec && karyo_buf.size() > chosen_wipe_avail) {
+    throw std::runtime_error("PEPatcher: karyo_buf size exceeds chosen wipe range available space");
+  }
+
+  // Add DIR64 relocations for raw `mov r64, imm64` image addresses in `.karyo`. LLVM emits
+  // these for constant global pointers; without DIR64 the code breaks if the image is relocated.
+  std::unordered_set<uint32_t> reloc_rvas;
+  for (const auto& [rva, _] : new_base_relocs) reloc_rvas.insert(rva);
+  const uint64_t image_end = image_base + pe->virtual_size();
+  if (arch == Arch::X86_64) {
+    ZydisDecoder dec;
+    ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    for (const auto& lay : layouts) {
+      for (const llvm::object::SectionRef& sec : lay.coff->sections()) {
+        const auto* csec = lay.coff->getCOFFSection(sec);
+        if ((csec->Characteristics & llvm::COFF::IMAGE_SCN_CNT_CODE) == 0) continue;
+        int32_t sec_id = static_cast<int32_t>(lay.coff->getSectionID(sec));
+        auto off_it = lay.sec_offsets.find(sec_id);
+        if (off_it == lay.sec_offsets.end()) continue;
+        size_t sec_off = off_it->second;
+        size_t sec_sz = csec->SizeOfRawData;
+        size_t pos = 0;
+        while (pos < sec_sz) {
+          ZydisDecodedInstruction ins;
+          ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+          if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, karyo_buf.data() + sec_off + pos, sec_sz - pos, &ins, ops))) {
+            if (ins.mnemonic == ZYDIS_MNEMONIC_MOV && ins.operand_count_visible >= 2 &&
+                ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].size == 64 && ins.raw.imm[0].size == 64) {
+              uint64_t imm = ops[1].imm.value.u;
+              if (imm >= image_base && imm < image_end) {
+                size_t imm_off = sec_off + pos + ins.raw.imm[0].offset;
+                uint32_t rva = static_cast<uint32_t>((karyo_va + imm_off) - image_base);
+                if (reloc_rvas.insert(rva).second) {
+                  new_base_relocs.emplace_back(rva, LIEF::PE::RelocationEntry::BASE_TYPES::DIR64);
+                }
+              }
+            }
+            pos += ins.length;
+          } else {
+            pos += 1;
+          }
+        }
+      }
+    }
+  }
+
+  // Keep section sizes in sync and write the finalized buffer (code, stubs, `.pdata`).
+  if (text_sec) {
+    auto span = text_sec->content();
+    std::vector<uint8_t> text_bytes(span.begin(), span.end());
+    size_t need = text_off + karyo_buf.size();
+    if (need > text_bytes.size()) text_bytes.resize(need, 0xCC);
+    std::memcpy(text_bytes.data() + text_off, karyo_buf.data(), karyo_buf.size());
+    text_sec->content(text_bytes);
+    text_sec->virtual_size(std::max<uint32_t>(text_sec->virtual_size(),
+                                              static_cast<uint32_t>(need)));
+    text_sec->sizeof_raw_data(std::max<uint32_t>(text_sec->sizeof_raw_data(),
+                                                 static_cast<uint32_t>(align_up(need, 0x200))));
+  } else {
+    added_sec->virtual_size(static_cast<uint32_t>(karyo_buf.size()));
+    added_sec->sizeof_raw_data(static_cast<uint32_t>(align_up(karyo_buf.size(), 0x200)));
+    added_sec->content(karyo_buf);
+  }
 
   // Pass 4: Emit `.reloc` base relocation blocks if needed for ASLR safety
   LIEF::PE::Builder::config_t bcfg;
@@ -759,7 +962,13 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
   bcfg.load_configuration = false;
   bcfg.relocations = false;
 
-  if (!new_base_relocs.empty()) {
+  const bool relocs_stripped =
+      pe->header().has_characteristic(LIEF::PE::Header::CHARACTERISTICS::RELOCS_STRIPPED);
+  const bool needs_relocations =
+      !relocs_stripped &&
+      (pe->optional_header().has(LIEF::PE::OptionalHeader::DLL_CHARACTERISTICS::DYNAMIC_BASE) ||
+       pe->has_relocations());
+  if (needs_relocations && !new_base_relocs.empty()) {
     std::map<uint32_t, std::vector<std::pair<uint16_t, LIEF::PE::RelocationEntry::BASE_TYPES>>>
         by_page;
     for (const auto& [rva, rtype] : new_base_relocs) {
