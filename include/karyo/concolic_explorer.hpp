@@ -211,9 +211,6 @@ struct ConcolicReport {
   bool vip_symbolized = false;
 };
 
-/// Returns known Win32 / NTAPI / CRT parameter count, or `default_arity` if unknown.
-int lookup_win_api_arity(const std::string& name, int default_arity = 4);
-
 /// VPC-sensitive concolic CFG explorer & specialization engine backed by Ghidra SLEIGH + LLVM 19.
 class ConcolicExplorer {
  public:

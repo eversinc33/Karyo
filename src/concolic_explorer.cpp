@@ -336,108 +336,6 @@ std::optional<uint64_t> ConcolicStateView::eval(const StateExpr& expr) const {
 // ============================================================================
 // Win32 / NTAPI / CRT Arity Table
 // ============================================================================
-
-int lookup_win_api_arity(const std::string& raw_name, int default_arity) {
-  std::string name = raw_name;
-  if (auto bang = name.rfind('!'); bang != std::string::npos) {
-    name = name.substr(bang + 1);
-  }
-  if (auto at = name.find('@'); at != std::string::npos && at > 0) {
-    name = name.substr(0, at);
-  }
-
-  static const std::unordered_map<std::string, int> kArities = {
-      // 0 args
-      {"AreFileApisANSI", 0}, {"GetACP", 0}, {"GetCommandLineA", 0}, {"GetCommandLineW", 0},
-      {"GetConsoleOutputCP", 0}, {"GetCurrentProcess", 0}, {"GetCurrentProcessId", 0},
-      {"GetCurrentThread", 0}, {"GetCurrentThreadId", 0}, {"GetEnvironmentStringsW", 0},
-      {"GetLastError", 0}, {"GetOEMCP", 0}, {"GetProcessHeap", 0}, {"GetTickCount", 0},
-      {"GetTickCount64", 0}, {"GetUserDefaultLCID", 0}, {"GetSystemDefaultLCID", 0},
-      {"IsDebuggerPresent", 0}, {"TlsAlloc", 0}, {"CoUninitialize", 0}, {"GetDesktopWindow", 0},
-      {"GetForegroundWindow", 0}, {"WSAGetLastError", 0}, {"WSACleanup", 0},
-      // 1 arg
-      {"AcquireSRWLockExclusive", 1}, {"AcquireSRWLockShared", 1}, {"CloseHandle", 1},
-      {"DecodePointer", 1}, {"DeleteCriticalSection", 1}, {"DeleteFileA", 1}, {"DeleteFileW", 1},
-      {"EncodePointer", 1}, {"EnterCriticalSection", 1}, {"ExitProcess", 1}, {"FindClose", 1},
-      {"FlsAlloc", 1}, {"FlsFree", 1}, {"FlsGetValue", 1}, {"FlushFileBuffers", 1},
-      {"FreeEnvironmentStringsW", 1}, {"FreeLibrary", 1}, {"GetFileType", 1},
-      {"GetModuleHandleA", 1}, {"GetModuleHandleW", 1}, {"GetStartupInfoW", 1},
-      {"GetStdHandle", 1}, {"GetSystemMetrics", 1}, {"GetSystemTimeAsFileTime", 1},
-      {"GetSystemInfo", 1}, {"GetNativeSystemInfo", 1}, {"GlobalMemoryStatusEx", 1},
-      {"GetSystemPowerStatus", 1}, {"GetLastInputInfo", 1}, {"GetTimeZoneInformation", 1},
-      {"GlobalFree", 1}, {"GlobalLock", 1}, {"GlobalUnlock", 1}, {"InitializeCriticalSection", 1},
-      {"InitializeSListHead", 1}, {"IsProcessorFeaturePresent", 1}, {"IsValidCodePage", 1},
-      {"LeaveCriticalSection", 1}, {"LoadLibraryA", 1}, {"LoadLibraryW", 1}, {"LocalFree", 1},
-      {"OpenClipboard", 1}, {"GetClipboardData", 1}, {"CloseClipboard", 0},
-      {"QueryPerformanceCounter", 1}, {"QueryPerformanceFrequency", 1},
-      {"ReleaseSRWLockExclusive", 1}, {"ReleaseSRWLockShared", 1}, {"RtlCaptureContext", 1},
-      {"SetEndOfFile", 1}, {"SetLastError", 1}, {"SetUnhandledExceptionFilter", 1},
-      {"Sleep", 1}, {"TlsFree", 1}, {"TlsGetValue", 1}, {"UnhandledExceptionFilter", 1},
-      {"GdipDisposeImage", 1}, {"RegCloseKey", 1}, {"CredFree", 1}, {"WinHttpCloseHandle", 1},
-      {"ShellExecuteExW", 1}, {"ShellExecuteExA", 1}, {"malloc", 1}, {"free", 1}, {"strlen", 1},
-      {"wcslen", 1}, {"closesocket", 1},
-      // 2 args
-      {"AddVectoredExceptionHandler", 2}, {"CreateDirectoryA", 2}, {"CreateDirectoryW", 2},
-      {"CreateToolhelp32Snapshot", 2}, {"Process32FirstW", 2}, {"Process32NextW", 2},
-      {"FindFirstFileA", 2}, {"FindFirstFileW", 2}, {"FindNextFileA", 2}, {"FindNextFileW", 2},
-      {"FlsSetValue", 2}, {"GetCPInfo", 2}, {"GetConsoleMode", 2}, {"GetFileSize", 2},
-      {"GetFileSizeEx", 2}, {"GetProcAddress", 2}, {"InitializeCriticalSectionAndSpinCount", 2},
-      {"IsValidLocale", 2}, {"IsWow64Process", 2}, {"RtlPcToFileHeader", 2},
-      {"SetEnvironmentVariableW", 2}, {"SetStdHandle", 2}, {"TerminateProcess", 2},
-      {"TlsSetValue", 2}, {"WaitForSingleObject", 2}, {"CoInitializeEx", 2},
-      {"CreateStreamOnHGlobal", 3}, {"GetKeyboardLayoutList", 2}, {"GetUserNameW", 2},
-      {"GetComputerNameW", 2}, {"WinExec", 2}, {"WSAStartup", 2}, {"calloc", 2}, {"realloc", 2},
-      {"strcmp", 2}, {"wcscmp", 2}, {"strstr", 2},
-      // 3 args
-      {"CreateMutexA", 3}, {"CreateMutexW", 3}, {"EnumProcesses", 3}, {"EnumSystemLocalesW", 3},
-      {"ExpandEnvironmentStringsA", 3}, {"ExpandEnvironmentStringsW", 3},
-      {"GetEnvironmentVariableA", 3}, {"GetEnvironmentVariableW", 3},
-      {"GetFileAttributesExW", 3}, {"GetModuleFileNameA", 3}, {"GetModuleFileNameW", 3},
-      {"GetModuleHandleExW", 3}, {"HeapAlloc", 3}, {"HeapFree", 3}, {"HeapSize", 3},
-      {"InitializeCriticalSectionEx", 3}, {"LoadLibraryExW", 3}, {"OpenProcess", 3},
-      {"RtlLookupFunctionEntry", 3}, {"VirtualFree", 3}, {"GdipCreateBitmapFromHBITMAP", 3},
-      {"MapFileAndCheckSumW", 3}, {"NtUnmapViewOfSection", 2}, {"memcpy", 3}, {"memmove", 3},
-      {"memset", 3}, {"memcmp", 3}, {"strncmp", 3}, {"socket", 3}, {"connect", 3},
-      // 4 args
-      {"CredReadA", 4}, {"CredReadW", 4}, {"EnumDisplayDevicesW", 4},
-      {"GetFileInformationByHandleEx", 4}, {"GetLocaleInfoA", 4}, {"GetLocaleInfoEx", 4},
-      {"GetLocaleInfoW", 4}, {"GetModuleFileNameExW", 4}, {"GetStringTypeW", 4},
-      {"HeapReAlloc", 4}, {"LdrGetDllHandle", 4}, {"LdrGetProcedureAddress", 4},
-      {"LdrLoadDll", 4}, {"MessageBoxA", 4}, {"MessageBoxW", 4}, {"NtCreateDebugObject", 4},
-      {"NtQuerySystemInformation", 4}, {"RaiseException", 4}, {"RtlUnwind", 4},
-      {"SetFileInformationByHandle", 4}, {"SetFilePointer", 4}, {"SetFilePointerEx", 4},
-      {"VirtualAlloc", 4}, {"VirtualProtect", 4}, {"GdipSaveImageToStream", 4},
-      {"WinHttpConnect", 4}, {"WinHttpQueryDataAvailable", 2}, {"WinHttpReadData", 4},
-      {"WinHttpReceiveResponse", 2}, {"WinHttpGetProxyForUrl", 4}, {"send", 4}, {"recv", 4},
-      // 5 args
-      {"CoCreateInstance", 5}, {"CryptAcquireContextA", 5}, {"CryptAcquireContextW", 5},
-      {"NtQueryObject", 5}, {"ReadConsoleW", 5}, {"ReadFile", 5}, {"RegOpenKeyExA", 5},
-      {"RegOpenKeyExW", 5}, {"SHGetFolderPathA", 5}, {"SHGetFolderPathW", 5},
-      {"WinHttpOpen", 5}, {"WinHttpSetCredentials", 6}, {"WriteConsoleW", 5}, {"WriteFile", 5},
-      // 6 args
-      {"CompareStringA", 6}, {"CompareStringW", 6}, {"CreateThread", 6},
-      {"FindFirstFileExA", 6}, {"FindFirstFileExW", 6}, {"GetDateFormatW", 6},
-      {"GetTimeFormatW", 6}, {"LCMapStringW", 6}, {"MultiByteToWideChar", 6},
-      {"NtOpenFile", 6}, {"RegQueryValueExA", 6}, {"RegQueryValueExW", 6}, {"RtlUnwindEx", 6},
-      // 7 args
-      {"CreateFileA", 7}, {"CreateFileW", 7}, {"CryptUnprotectData", 7}, {"DuplicateHandle", 7},
-      {"FormatMessageA", 7}, {"FormatMessageW", 7}, {"NtCreateSection", 7},
-      {"WinHttpOpenRequest", 7}, {"WinHttpSendRequest", 7},
-      // 8 args
-      {"RegEnumKeyExW", 8}, {"RegEnumValueW", 8}, {"RtlVirtualUnwind", 8},
-      {"WideCharToMultiByte", 8},
-      // 9 args
-      {"BitBlt", 9}, {"CoInitializeSecurity", 9}, {"LCMapStringEx", 9},
-      // 10+ args
-      {"CreateProcessA", 10}, {"CreateProcessW", 10}, {"NtMapViewOfSection", 10},
-      {"NtCreateThreadEx", 11}, {"NtQueryDirectoryFile", 11}, {"CreateWindowExW", 12},
-  };
-
-  auto it = kArities.find(name);
-  return (it != kArities.end()) ? it->second : default_arity;
-}
-
-// ============================================================================
 // ConcolicExplorer Internal Engine
 // ============================================================================
 
@@ -1471,7 +1369,7 @@ class ExplorerSession {
 
     if (auto iit = synth_imports_.find(target); iit != synth_imports_.end()) {
       out_sym = "__karyo_iat_" + iit->second.name;
-      out_arity = lookup_win_api_arity(iit->second.name, 4);
+      out_arity = -1;
       out_stdcall_pop = iit->second.stdcall_bytes;
       return TargetKind::ExternalCall;
     }
@@ -1542,13 +1440,24 @@ class ExplorerSession {
     }
   }
 
-  int infer_x64_stack_arity(const ConcolicState& st, VA sp_at_call, int min_arity) const {
-    int arity = std::max(4, min_arity);
-    if (arch_ != Arch::X86_64 || sp_at_call == 0) return arity;
+  int infer_stack_arity(const ConcolicState& st, VA sp_at_call, int min_arity) const {
+    if (arch_ == Arch::X86_64) {
+      int arity = std::max(4, min_arity);
+      if (sp_at_call == 0) return arity;
+      for (int a = arity; a < 12; ++a) {
+        VA slot_va = sp_at_call + 0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL;
+        if (opts_.fresh_stack && slot_va + 8ULL > opts_.stack_top) break;
+        if (!st.mem_ov.has_dirty_in_range(slot_va, 8)) break;
+        arity = a + 1;
+      }
+      return arity;
+    }
+    int arity = std::max(0, min_arity);
+    if (sp_at_call == 0) return arity;
     for (int a = arity; a < 12; ++a) {
-      VA slot_va = sp_at_call + 0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL;
-      if (opts_.fresh_stack && slot_va + 8ULL > opts_.stack_top) break;
-      if (!st.mem_ov.has_dirty_in_range(slot_va, 8)) break;
+      VA slot_va = sp_at_call + 0x04ULL + static_cast<uint64_t>(a) * 4ULL;
+      if (opts_.fresh_stack && slot_va + 4ULL > opts_.stack_top) break;
+      if (!st.mem_ov.has_dirty_in_range(slot_va, 4)) break;
       arity = a + 1;
     }
     return arity;
@@ -1563,7 +1472,7 @@ class ExplorerSession {
     if (auto* existing = mod_->getFunction(sym_name)) {
       arity = static_cast<int>(existing->arg_size());
     } else if (arity < 0) {
-      arity = (arch_ == Arch::X86_64) ? infer_x64_stack_arity(s.st, sp_at_call, 4) : 4;
+      arity = infer_stack_arity(s.st, sp_at_call, arch_ == Arch::X86_64 ? 4 : 0);
     } else if (arity > 12) {
       arity = 4;
     }
@@ -1647,7 +1556,7 @@ class ExplorerSession {
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
     VA sp_at_call = read_reg_u64(s.st, sp_reg_name_).value_or(0);
     if (arch_ == Arch::X86_64) {
-      arity = infer_x64_stack_arity(s.st, sp_at_call, arity);
+      arity = infer_stack_arity(s.st, sp_at_call, arity);
     } else {
       arity = std::max(0, arity);
     }
