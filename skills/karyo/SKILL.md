@@ -36,7 +36,7 @@ Prefer running Karyo inside Docker so LLVM 19, LIEF, Zydis, Unicorn, Z3, and SLE
 
 ## 1. Progressive Disclosure Workflow (Save Context Tokens)
 
-Never dump raw disassembly or full LLVM IR for an entire binary. Always follow this ladder:
+Never dump raw disassembly or full LLVM IR for an entire binary. Follow this ladder, unless the user mentioned a specific function target to investigate:
 1. **Initialize / Open Workspace:** `proj = karyo.create("target.exe", "target.karyo")` (or `karyo.open("target.karyo")`).
 2. **Triage First:** Call `proj.triage(limit=10)` to rank functions by `obfuscation_score` (cyclomatic complexity, indirect branches, dispatcher fan-in, bitwise/MBA ratio).
 3. **Inspect Structure & Prologues:** Call `proj.show_disassembly(va, mode="linear"|"cfg")` and `proj.find_bytes(b"\xf0\x0f\xb1", section=".text")` to inspect function prologues, `VMENTER` thunks, dispatchers, and VM handlers.
