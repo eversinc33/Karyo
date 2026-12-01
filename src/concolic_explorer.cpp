@@ -580,8 +580,9 @@ class ExplorerSession {
     // Z3 bounded switch recovery for unresolved symbolic `BRANCHIND` sites:
     // if `karyo.jump_indirect` was emitted, ask Z3 to enumerate feasible targets inside
     // `exec_ranges_` and expand complete bounded jump tables into LLVM `SwitchInst`s.
+    // Guarded to bounded CFGs (<= 64 blocks) so huge VM functions do not blow up Z3 memory.
     if (mod_->getFunction("karyo.jump_indirect") != nullptr && !indirect_sites_.empty() &&
-        rep_.nodes_emitted < opts_.max_nodes) {
+        out_fn_->size() <= 64 && rep_.nodes_emitted < opts_.max_nodes) {
       auto tsets = Z3Engine::enumerate_indirect_targets(*lm, &overlay_, /*max_targets=*/32,
                                                         /*timeout_ms=*/1000);
       bool expanded = false;
@@ -3140,7 +3141,7 @@ std::vector<ConcolicReport> ConcolicExplorer::explore_batch(
   }
 
   unsigned hw = std::thread::hardware_concurrency();
-  size_t num_workers = std::min<size_t>(n, std::min<size_t>(8, hw ? hw : 4));
+  size_t num_workers = std::min<size_t>(n, std::min<size_t>(4, hw ? hw : 4));
   std::vector<std::unordered_map<VA, CachedBlock>> worker_caches(num_workers);
   for (size_t w = 0; w < num_workers; ++w) {
     worker_caches[w] = impl_->block_cache;

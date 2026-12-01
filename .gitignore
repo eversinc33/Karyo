@@ -21,3 +21,4 @@ compile_commands.json
 *.til
 python/karyo.egg-info/
 uv.lock
+.tmp/
