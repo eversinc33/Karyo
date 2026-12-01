@@ -1042,3 +1042,65 @@ def test_cet_lifting_state_expr_reg_mem_and_monolithic_pdata_split(tmp_path: Pat
     for prev, cur in zip(pdatas, pdatas[1:]):
         assert prev.start_va < prev.end_va
         assert prev.end_va <= cur.start_va, f"Overlapping .pdata: {prev} vs {cur}"
+
+
+def test_concolic_fork_on_setcc_resolves_branchless_vm_jcc(tmp_path):
+    """ConcolicConfig(fork_on_setcc=True) forks on symbolic x86 `setcc` instructions and
+    keeps both arms separated in `NodeKey` so branchless VM conditional dispatch tables
+    (like Tencent VM `.tvm0`) resolve to clean native branches without overlay patching."""
+    # Entry @ 0x140001000:
+    #   85 c9                 test ecx, ecx
+    #   0f 94 c2              setz dl
+    #   48 0f b6 d2           movzx rdx, dl
+    #   48 8d 05 f0 0f 00 00  lea rax, [rip + 0xff0] -> 0x140002000 (.rdata jump table)
+    #   48 8b 04 d0           mov rax, [rax + rdx*8]
+    #   ff e0                 jmp rax
+    # Target 0 (dl==0, ecx!=0) @ 0x140001040: mov eax, 0x1111; ret
+    # Target 1 (dl==1, ecx==0) @ 0x140001060: mov eax, 0x2222; ret
+    entry = bytes.fromhex(
+        "85 c9"
+        "0f 94 c2"
+        "48 0f b6 d2"
+        "48 8d 05 f0 0f 00 00"
+        "48 8b 04 d0"
+        "ff e0"
+    )
+    # Fix exact RIP-relative disp32 from `lea rax, [rip + disp32]` (starts at +9, ends at +16 = 0x140001010)
+    disp = 0x140002000 - 0x140001010
+    entry = entry[:12] + struct.pack("<i", disp) + entry[16:]
+
+    t0 = b"\xb8" + struct.pack("<I", 0x1111) + b"\xc3"
+    t1 = b"\xb8" + struct.pack("<I", 0x2222) + b"\xc3"
+
+    text = bytearray(b"\xCC" * 0x200)
+    text[0x00 : len(entry)] = entry
+    text[0x40 : 0x40 + len(t0)] = t0
+    text[0x60 : 0x60 + len(t1)] = t1
+
+    rdata = struct.pack("<QQ", 0x140001040, 0x140001060)
+    exe = tmp_path / "setcc_branchless.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), rdata))
+    proj = karyo.create(exe, tmp_path / "ws_setcc")
+
+    with proj.experiment("fork_on_setcc") as exp:
+        cfg = karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="branchless_jcc",
+            num_args=1,
+            call_boundary=karyo.CallBoundarySpec(
+                entry_va=0x140001000,
+                entry_end_va=0x140001200,
+                vm_ranges=[(0x140001000, 0x140001200)],
+            ),
+            max_nodes=64,
+            optimize=True,
+            fork_on_setcc=True,
+        )
+        res = proj.explore_concolic(cfg)
+        assert res.ir.verify()[0]
+        assert res.vm_exits == 2
+        assert "4369" in res.ir.text  # 0x1111
+        assert "8738" in res.ir.text  # 0x2222
+        assert "call i64 %" not in res.ir.text
+        exp.commit("fork_on_setcc_ok")
+

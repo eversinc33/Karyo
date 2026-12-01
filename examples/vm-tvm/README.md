@@ -5,8 +5,7 @@ Generic, CLI-driven devirtualizer for **Tencent VM (`.tvm*`)** protected x64 Win
 ## Overview
 
 - **Stack-Anchored VM Context**: Tracks TVM's `rbp`-relative Virtual Instruction Pointer at `[rbp+0x60]` via `StateExpr.reg_mem("rbp", 0x60, 8)`.
-- **Branchless `JCC` Forking (`OverlayMap`)**: Automatically locates all `popfq; [REX] setcc <reg8>` condition handlers in `.tvm*` and replaces them in an in-memory overlay with equivalent native `jcc` trampolines that tag a promoted 1-byte scratch arena (`key_exprs=[StateExpr.mem(tag_va, 1)]`). This lets Karyo's `ConcolicExplorer` fork on every virtual conditional branch and keep both arms' VIPs concrete.
-- **MBA Constant Shadow Relocation**: TVM reads its own `.tvm*` code bytes as RIP-relative MBA constant pools. Any RIP-relative read in `.tvm*` overlapping a patched `setcc` span is automatically redirected in the overlay to a shadow copy of the original unpatched bytes so handler arithmetic stays bit-exact.
+- **Native Branchless `SETcc` Forking**: Uses Karyo's `ConcolicConfig(fork_on_setcc=True)` to fork natively on TVM's branchless `setcc` condition handlers without patching `.tvm*` code (preserving self-reading RIP-relative MBA constants).
 - **Single-Function & Full-Binary (`--all`) Modes**: Defaults to devirtualizing `GsDriverEntry` + auto-discovered `DriverEntry`, or pass `--all` to batch-devirtualize every `.tvm*`-protected `.pdata` function in the binary and emit a patched native PE/driver.
 
 ## CLI Usage

@@ -369,6 +369,7 @@ class ConcolicConfig:
     max_node_revisits: int = 16
     optimize: bool = True
     run_cobra_mba: bool = False
+    fork_on_setcc: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -390,6 +391,7 @@ class ConcolicConfig:
             "max_node_revisits": self.max_node_revisits,
             "optimize": self.optimize,
             "run_cobra_mba": self.run_cobra_mba,
+            "fork_on_setcc": self.fork_on_setcc,
         }
 
 

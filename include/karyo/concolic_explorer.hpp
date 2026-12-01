@@ -202,6 +202,10 @@ struct ConcolicOptions {
   bool optimize = true;
   /// Runs Trail of Bits CoBRA MBA simplification during Round 2 optimization.
   bool run_cobra_mba = false;
+  /// Forks concolic execution on symbolic x86 `SETcc` instructions, concretizing the
+  /// destination byte to `1`/`0` in each arm and tagging `NodeKey` with branch polarity
+  /// so branchless VM conditional branches (e.g. Tencent VM `.tvm0`) stay concrete.
+  bool fork_on_setcc = false;
 };
 
 struct ConcolicReport {

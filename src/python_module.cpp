@@ -1543,6 +1543,7 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
   if (PyObject* mr = PyDict_GetItemString(cfg_dict, "max_node_revisits")) opts.max_node_revisits = static_cast<uint32_t>(PyLong_AsUnsignedLong(mr));
   if (PyObject* opt = PyDict_GetItemString(cfg_dict, "optimize")) opts.optimize = PyObject_IsTrue(opt);
   if (PyObject* cmba = PyDict_GetItemString(cfg_dict, "run_cobra_mba")) opts.run_cobra_mba = PyObject_IsTrue(cmba);
+  if (PyObject* fscc = PyDict_GetItemString(cfg_dict, "fork_on_setcc")) opts.fork_on_setcc = PyObject_IsTrue(fscc);
 
   if (PyObject* ir = PyDict_GetItemString(cfg_dict, "initial_regs"); ir && PyDict_Check(ir)) {
     if (!parse_reg_dict(ir, opts.initial_regs)) return false;

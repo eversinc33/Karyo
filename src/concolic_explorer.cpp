@@ -357,6 +357,7 @@ struct ConcolicState {
   std::vector<uint8_t> regs;
   KnownSet reg_known;
   SymMemOverlay mem_ov;
+  uint8_t branch_tag = 0;
 };
 
 struct StateViewImpl final : public ConcolicStateView {
@@ -435,6 +436,7 @@ enum class SpecialInsnKind : uint8_t {
 struct CachedInsn {
   InstructionInfo dis;
   SpecialInsnKind special = SpecialInsnKind::None;
+  bool is_setcc = false;
   PCodeInsn pcode;
 };
 
@@ -947,6 +949,11 @@ class ExplorerSession {
       }
     }
 
+    if (st.branch_tag != 0) {
+      h ^= static_cast<uint64_t>(st.branch_tag) * 0x9e3779b97f4a7c15ULL;
+      h *= kFnv1aPrime;
+    }
+
     if (opts_.node_key.custom_key_fn) {
       h = opts_.node_key.custom_key_fn(view, next_addr, h);
     }
@@ -996,6 +1003,10 @@ class ExplorerSession {
         ci.pcode.va = cur;
         ci.pcode.length = di->length;
       } else {
+        if (di->mnemonic.size() >= 4 && di->mnemonic.rfind("set", 0) == 0 &&
+            di->operands.size() == 1 && di->mnemonic != "setssbsy") {
+          ci.is_setcc = true;
+        }
         ci.pcode = sleigh_.lift_insn(overlay_, cur);
       }
 
@@ -1232,6 +1243,7 @@ class ExplorerSession {
         }
       }
       merged.mem_ov.merge_from(es.mem_ov, overlay_);
+      if (merged.branch_tag != es.branch_tag) merged.branch_tag = 0;
     }
 
     auto bb_it = node_bb_.find(tk);
@@ -1758,7 +1770,8 @@ class ExplorerSession {
         break;
       }
       case TargetKind::IndirectCall: {
-        if (is_call || (read_reg_u64(s.st, sp_reg_name_).has_value())) {
+        bool in_disp = in_va_ranges(nk.addr, opts_.node_key.dispatcher_ranges);
+        if (is_call || (!in_disp && read_reg_u64(s.st, sp_reg_name_).has_value())) {
           // Check if `[RSP]` holds a concrete return address (either `call reg` or VMEXIT `jmp reg`
           // with pushed re-entry stub!)
           auto sp_opt = read_reg_u64(s.st, sp_reg_name_);
@@ -2842,6 +2855,53 @@ class ExplorerSession {
             }
           }
           if (forked_or_terminated) break;
+        }
+
+        if (!forked_or_terminated && opts_.fork_on_setcc && cinsn.is_setcc && !ops.empty()) {
+          const auto& last_op = ops.back();
+          if (last_op.output.has_value() && last_op.output->space == VarnodeSpace::Register &&
+              last_op.output->size == 1) {
+            SymVal dst_sv = read_vn(*last_op.output);
+            if (!dst_sv.cval) {
+              llvm::Value* cond_i1 =
+                  ir.CreateICmpNE(dst_sv.ir, llvm::ConstantInt::get(dst_sv.ir->getType(), 0));
+              auto* t_bb = llvm::BasicBlock::Create(*ctx_, "forkT", out_fn_);
+              auto* f_bb = llvm::BasicBlock::Create(*ctx_, "forkF", out_fn_);
+              node_fork_bbs_[nk].push_back(t_bb);
+              node_fork_bbs_[nk].push_back(f_bb);
+              ir.CreateCondBr(cond_i1, t_bb, f_bb);
+
+              uint32_t coff = resolve_reg_compact_off(last_op.output->offset, 1);
+              auto write_reg8_const = [&](ExecStep& es, llvm::BasicBlock* bb, uint8_t val) {
+                es.st.regs[coff] = val;
+                es.st.reg_known.mark(coff, 1, true);
+                es.reg_ssa_cache.clear();
+                llvm::IRBuilder<> bir(bb);
+                llvm::Value* cv = llvm::ConstantInt::get(bir.getInt8Ty(), val);
+                bir.CreateStore(cv,
+                                bir.CreateInBoundsGEP(bir.getInt8Ty(), out_regs_, bir.getInt64(coff)));
+              };
+
+              ExecStep ft = s;
+              ft.dst_bb = t_bb;
+              ft.st.branch_tag = 1;
+              write_reg8_const(ft, t_bb, 1);
+              ft.insn_idx = s.insn_idx + 1;
+              ft.op_idx = 0;
+
+              ExecStep ff = std::move(s);
+              ff.dst_bb = f_bb;
+              ff.st.branch_tag = 2;
+              write_reg8_const(ff, f_bb, 0);
+              ff.insn_idx = ff.insn_idx + 1;
+              ff.op_idx = 0;
+
+              stack.push_back(std::move(ff));
+              stack.push_back(std::move(ft));
+              forked_or_terminated = true;
+              break;
+            }
+          }
         }
       }
 
