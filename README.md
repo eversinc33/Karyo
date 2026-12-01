@@ -57,6 +57,10 @@ Prompt your agent, e.g.:
 * Devirtualizer for Tencent VM (`.tvm0`, x64) binaries & kernel drivers ([`examples/vm-tvm/devirtualize.py`](examples/vm-tvm/devirtualize.py))
 * Structured-IR XOR string-table decoder & optimizer ([`examples/structured-ir-xor-fold/solve.py`](examples/structured-ir-xor-fold/solve.py))
 
+Devirtualized Tencent VM DriverEntry for ACE:
+
+![](./docs/tvm.jpeg)
+
 ### Disclaimer
 
 **Karyo** is experimental software, and as any software, not free of bugs. Feel free to [report bugs and request features via GitHub Issues](https://github.com/eversinc33/Karyo/issues). Please include a minimal reproducer (or the sample), the exact commands/scripts you ran, and the relevant logs.
