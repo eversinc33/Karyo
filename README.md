@@ -28,7 +28,7 @@ Karyo models deobfuscation as a lifting pipeline (x86 -> SLEIGH -> LLVM) and wor
 
 ### Getting started
 
-#### 1. Build the Docker image (Recommended)
+#### 1. Build the Docker image
 
 Karyo bundles LLVM 19, LIEF, Zydis, Unicorn, Z3, SLEIGH, and CoBRA inside a single Docker image so there are no host dependency issues:
 
@@ -38,36 +38,11 @@ cd Karyo
 docker build -t karyo .
 ```
 
-#### 2. Run Karyo with a mounted workspace directory
+#### 2. Install the agent skill
 
-Containers are ephemeral (`--rm`), so **always mount your working directory to `/work`**. Any `*.karyo/` SQLite workspace DB, Python analysis scripts, and patched binaries written under `/work` persist on the host between runs:
+The skill contains the documentation for your agent to use **Karyo** (including how to run the container with a mounted persistent workspace). Copy [`skills/karyo/SKILL.md`](skills/karyo/SKILL.md) into your agent's skills directory.
 
-```bash
-# Initialize a persistent workspace on the host (./sample.karyo/) and triage
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
-  karyo init /work/sample.exe /work/sample.karyo
-
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
-  karyo triage /work/sample.karyo --limit 10
-
-# Run a Python deobfuscation script against the same persistent workspace
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
-  python3 /work/deobf.py
-
-# Run an inline Python one-liner
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
-  python3 -c 'import karyo; p = karyo.open("/work/sample.karyo"); print(p.triage(5))'
-
-# Run the C++ and Python test suites inside the container
-docker run --rm karyo bash -c \
-  "ctest --test-dir /opt/karyo/build --output-on-failure && pytest /opt/karyo/tests/python -v"
-```
-
-#### 3. Install the agent skill
-
-The skill contains the documentation for your agent to use **Karyo**. Copy [`skills/karyo/SKILL.md`](skills/karyo/SKILL.md) into your agent's skills directory.
-
-#### 4. Use it 
+#### 3. Use it 
 
 Prompt your agent, e.g.:
 
