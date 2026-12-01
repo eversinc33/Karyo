@@ -561,6 +561,19 @@ PyObject* py_module_from_bitcode(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
+PyObject* py_module_from_ir(PyObject*, PyObject* args) {
+  const char* ir_s = nullptr;
+  Py_ssize_t ir_len = 0;
+  const char* arch_s = "x86_64";
+  unsigned long long entry_va = 0;
+  if (!PyArg_ParseTuple(args, "s#|sK", &ir_s, &ir_len, &arch_s, &entry_va)) return nullptr;
+  KARYO_PY_TRY
+    auto m = karyo::LiftedModule::from_ir(std::string(ir_s, static_cast<size_t>(ir_len)),
+                                         parse_arch(arch_s), entry_va);
+    return wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(m)), kModuleCap);
+  KARYO_PY_CATCH
+}
+
 PyObject* py_module_metrics(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
   if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
@@ -2110,6 +2123,7 @@ PyMethodDef kMethods[] = {
     {"module_ir_string", py_module_ir_string, METH_VARARGS, "Get LLVM IR text."},
     {"module_bitcode", py_module_bitcode, METH_VARARGS, "Serialize LLVM module to bitcode."},
     {"module_from_bitcode", py_module_from_bitcode, METH_VARARGS, "Restore LLVM module from bitcode."},
+    {"module_from_ir", py_module_from_ir, METH_VARARGS, "Parse LLVM module from textual IR."},
     {"module_metrics", py_module_metrics, METH_VARARGS, "Get IR complexity metrics."},
     {"module_fold_overlay", py_module_fold_overlay, METH_VARARGS, "Fold constant OverlayMap loads."},
     {"module_promote_stack", py_module_promote_stack, METH_VARARGS,

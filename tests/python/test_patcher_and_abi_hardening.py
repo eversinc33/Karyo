@@ -450,3 +450,37 @@ def test_lifted_ir_external_call_targets_discovery(tmp_path: Path) -> None:
         )
     )
     assert res.ir.external_call_targets == [0x140001200]
+
+
+def test_emulator_record_trace_false_counts_insns_and_custom_pass_api(tmp_path: Path) -> None:
+    """Verify record_trace=False reports accurate insns_executed, and test CustomPass/replace_ir/from_ir."""
+    # mov rax, rcx; add rax, 7; ret
+    code = b"\x48\x89\xC8\x48\x83\xC0\x07\xC3"
+    exe = tmp_path / "custom_pass.exe"
+    exe.write_bytes(build_pe64_three_sections(code + b"\xCC" * (0x400 - len(code)), b""))
+    proj = karyo.create(exe, tmp_path / "ws")
+
+    r_true = proj.emulate(0x140001000, regs={"rcx": 10}, record_trace=True)
+    r_false = proj.emulate(0x140001000, regs={"rcx": 10}, record_trace=False)
+    assert r_true.halted_cleanly and r_false.halted_cleanly
+    assert r_false.insns_executed == r_true.insns_executed and r_false.insns_executed > 0
+    assert r_false.final_regs["rax"] == 17
+
+    # Test CustomPass, module_from_bitcode, module_from_ir, and Function.replace_ir
+    def double_add_imm(ir_text: str) -> str:
+        return ir_text.replace("add i64 %rcx, 7", "add i64 %rcx, 14")
+
+    with proj.experiment("custom_pass") as exp:
+        fn = proj.func(0x140001000)
+        ir = fn.lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
+        bc_copy = karyo.module_from_bitcode(ir.bitcode, arch="x86_64", entry_va=0x140001000)
+        assert bc_copy.verify()[0]
+        ir.run_passes([karyo.passes.CustomPass(double_add_imm), karyo.passes.O1])
+        assert "add i64 %rcx, 14" in ir.text
+        # Test replace_ir with textual IR + module_from_ir
+        reloaded = fn.replace_ir(karyo.module_from_ir(ir.text, arch="x86_64", entry_va=0x140001000))
+        assert "add i64 %rcx, 14" in reloaded.text
+        exp.commit("applied custom pass")
+
+    saved = proj.func(0x140001000).load_ir()
+    assert saved is not None and "add i64 %rcx, 14" in saved.text

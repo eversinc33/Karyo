@@ -54,6 +54,8 @@ class LiftedModule {
   std::vector<uint8_t> to_bitcode() const;
   static std::unique_ptr<LiftedModule> from_bitcode(const std::vector<uint8_t>& bc, Arch arch,
                                                     VA entry_va = 0);
+  static std::unique_ptr<LiftedModule> from_ir(const std::string& ir_text, Arch arch,
+                                               VA entry_va = 0);
 
   /// Runs a custom Karyo OverlayConstantFoldPass: replaces addrspace(1) loads
   /// from constant addresses backed by `overlay` with LLVM ConstantInts.

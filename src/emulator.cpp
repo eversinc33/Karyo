@@ -1,6 +1,8 @@
 #include <karyo/disasm.hpp>
 #include <karyo/emulator.hpp>
 
+#include <Zydis/Zydis.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -9,6 +11,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 // Minimal Unicorn 2.1 C ABI declarations (linked directly against system libunicorn.so.2)
 extern "C" {
@@ -23,6 +26,7 @@ constexpr unsigned int KARYO_UC_MODE_64 = 8;
 constexpr int KARYO_UC_ERR_OK = 0;
 constexpr uint32_t KARYO_UC_PROT_ALL = 7;
 constexpr int KARYO_UC_HOOK_CODE = 4;
+constexpr int KARYO_UC_HOOK_BLOCK = 8;
 constexpr int KARYO_UC_HOOK_MEM_WRITE = 2048;
 
 // Unicorn 2.1 x86 register IDs (verified from system unicorn/x86_const.py)
@@ -166,7 +170,45 @@ struct TraceHookCtx {
   uint32_t indirect_jumps_seen = 0;
   uint64_t ret_sentinel = 0;
   uc_engine* uc = nullptr;
+  ZydisDecoder zydis_dec{};
+  std::unordered_map<uint64_t, uint32_t> block_insn_cache;
 };
+
+void block_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_data) {
+  auto* ctx = static_cast<TraceHookCtx*>(user_data);
+  if (address == ctx->ret_sentinel) {
+    ctx->stopped_cleanly = true;
+    uc_emu_stop(uc);
+    return;
+  }
+  uint64_t key = address ^ (static_cast<uint64_t>(size) << 48);
+  auto it = ctx->block_insn_cache.find(key);
+  if (it != ctx->block_insn_cache.end()) {
+    ctx->count += it->second;
+    return;
+  }
+  uint32_t n = 0;
+  if (size > 0 && size <= 4096) {
+    std::array<uint8_t, 4096> buf;
+    if (uc_mem_read(uc, address, buf.data(), size) == KARYO_UC_ERR_OK) {
+      size_t off = 0;
+      ZydisDecodedInstruction ins;
+      while (off < size) {
+        if (ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&ctx->zydis_dec, nullptr,
+                                                       buf.data() + off, size - off, &ins))) {
+          ++n;
+          off += ins.length;
+        } else {
+          ++n;
+          ++off;
+        }
+      }
+    }
+  }
+  if (n == 0) n = 1;
+  ctx->block_insn_cache.emplace(key, n);
+  ctx->count += n;
+}
 
 void mem_write_hook_cb(uc_engine* uc, int /*type*/, uint64_t address, int size, int64_t value,
                        void* user_data) {
@@ -491,16 +533,26 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va,
       0,
       ret_sentinel,
       guard.uc,
+      {},
+      {},
   };
 
+  ZydisDecoderInit(&hook_ctx.zydis_dec,
+                   arch_ == Arch::X86_64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
+                   arch_ == Arch::X86_64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
+
   // JIT Fast-Path: only attach global [1, 0] UC_HOOK_CODE when per-instruction tracing or
-  // indirect-jump counting is requested; otherwise Unicorn's native `count = opts.max_insns`
-  // runs uninterrupted inside TCG JIT!
+  // indirect-jump counting is requested; otherwise use UC_HOOK_BLOCK (once per basic block)
+  // so Unicorn stays in TCG JIT while still reporting accurate `insns_executed`.
   const bool need_global_code_hook =
       opts.record_trace || opts.count_insns || opts.stop_after_indirect_jumps > 0;
   if (need_global_code_hook) {
     uc_hook hh_code = 0;
     uc_hook_add(guard.uc, &hh_code, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&code_hook_cb),
+                &hook_ctx, 1, 0);
+  } else {
+    uc_hook hh_block = 0;
+    uc_hook_add(guard.uc, &hh_block, KARYO_UC_HOOK_BLOCK, reinterpret_cast<void*>(&block_hook_cb),
                 &hook_ctx, 1, 0);
   }
 

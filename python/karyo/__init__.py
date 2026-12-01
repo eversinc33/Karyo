@@ -32,6 +32,8 @@ from .project import (
     cobra_simplify,
     create,
     from_raw_code,
+    module_from_bitcode,
+    module_from_ir,
     open,
 )
 from . import passes, z3
@@ -70,6 +72,8 @@ __all__ = [
     "cobra_simplify",
     "create",
     "from_raw_code",
+    "module_from_bitcode",
+    "module_from_ir",
     "open",
     "passes",
     "z3",

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, Sequence, Union
+from typing import Callable, Iterable, Sequence, Union
 
 
 @dataclass(frozen=True)
@@ -14,6 +14,14 @@ class PassSpec:
 
     def to_pipeline_token(self) -> str:
         return self.name
+
+
+@dataclass(frozen=True)
+class CustomPass:
+    """User-defined Python IR pass `(ir_text: str) -> str` composable inside `run_passes`."""
+
+    fn: Callable[[str], str]
+    name: str = "custom"
 
 
 # Karyo custom helper passes

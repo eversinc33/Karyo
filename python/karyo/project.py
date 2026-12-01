@@ -18,7 +18,7 @@ except ImportError:
     import _karyo_native as _native
 
 from . import z3 as _z3_mod
-from .passes import PassSpec, format_pipeline
+from .passes import CustomPass, PassSpec, format_pipeline
 
 
 @dataclass(frozen=True)
@@ -593,6 +593,28 @@ class LiftedIR:
         self._project = project
         self._va = va
 
+    @classmethod
+    def from_bitcode(cls, bitcode: bytes, arch: str = "x86_64", entry_va: int = 0) -> "LiftedIR":
+        """Reconstruct a LiftedIR from serialized LLVM bitcode."""
+        return cls(_native.module_from_bitcode(bitcode, arch, int(entry_va)), va=int(entry_va))
+
+    @classmethod
+    def from_ir(cls, ir_text: str, arch: str = "x86_64", entry_va: int = 0) -> "LiftedIR":
+        """Parse textual LLVM IR into a verified LiftedIR."""
+        return cls(_native.module_from_ir(ir_text, arch, int(entry_va)), va=int(entry_va))
+
+    def apply_pass(self, fn: Callable[[str], str]) -> "LiftedIR":
+        """Apply a Python IR transform `(ir_text: str) -> str` in-place and sync workspace."""
+        arch = self._project.arch if self._project is not None else "x86_64"
+        new_ir_text = fn(self.text)
+        new_handle = _native.module_from_ir(new_ir_text, arch, int(self._va))
+        ok, err = _native.module_verify(new_handle)
+        if not ok:
+            raise ValueError(f"CustomPass produced invalid LLVM IR: {err}")
+        self._handle = new_handle
+        self._sync_workspace()
+        return self
+
     @property
     def text(self) -> str:
         return _native.module_ir_string(self._handle)
@@ -740,14 +762,36 @@ class LiftedIR:
 
     def run_passes(
         self,
-        pipeline: Union[str, Iterable[Union[str, PassSpec]]],
+        pipeline: Union[str, Iterable[Union[str, PassSpec, CustomPass]]],
         overlay: Optional[OverlayMap] = None,
     ) -> IRMetrics:
-        pipe_str = format_pipeline(pipeline)
         ov_handle = overlay._handle if overlay is not None else None
-        raw = _native.module_run_passes(self._handle, pipe_str, ov_handle)
-        self._sync_workspace()
-        return IRMetrics.from_dict(raw)
+        if isinstance(pipeline, str):
+            raw = _native.module_run_passes(self._handle, pipeline, ov_handle)
+            self._sync_workspace()
+            return IRMetrics.from_dict(raw)
+
+        items = list(pipeline)
+        if not any(isinstance(p, CustomPass) for p in items):
+            pipe_str = format_pipeline(items)
+            raw = _native.module_run_passes(self._handle, pipe_str, ov_handle)
+            self._sync_workspace()
+            return IRMetrics.from_dict(raw)
+
+        chunk: List[Union[str, PassSpec]] = []
+        for p in items:
+            if isinstance(p, CustomPass):
+                if chunk:
+                    _native.module_run_passes(self._handle, format_pipeline(chunk), ov_handle)
+                    chunk.clear()
+                self.apply_pass(p.fn)
+            else:
+                chunk.append(p)
+        if chunk:
+            raw = _native.module_run_passes(self._handle, format_pipeline(chunk), ov_handle)
+            self._sync_workspace()
+            return IRMetrics.from_dict(raw)
+        return self.metrics
 
     optimize = run_passes
 
@@ -928,6 +972,18 @@ class Function:
         mod_handle = _native.ws_load_ir(self._project._handle, self.va, ref)
         if mod_handle is None:
             return None
+        return LiftedIR(mod_handle, project=self._project, va=self.va)
+
+    def replace_ir(self, ir: Union[LiftedIR, str]) -> LiftedIR:
+        """Replace this function's IR in the current experiment/workspace with a modified LiftedIR or IR string."""
+        if isinstance(ir, str):
+            mod_handle = _native.module_from_ir(ir, self._project.arch, int(self.va))
+        else:
+            mod_handle = ir._handle
+        ok, err = _native.module_verify(mod_handle)
+        if not ok:
+            raise ValueError(f"replace_ir received invalid LLVM IR: {err}")
+        _native.ws_save_ir(self._project._handle, self.va, mod_handle)
         return LiftedIR(mod_handle, project=self._project, va=self.va)
 
     def compile_coff(self, out_path: Optional[Union[str, Path]] = None) -> bytes:
@@ -1401,6 +1457,16 @@ def create(binary_path: Union[str, Path], workspace_dir: Union[str, Path]) -> Pr
 
 def open(workspace_dir: Union[str, Path]) -> Project:
     return Project(_native.project_open(str(workspace_dir)))
+
+
+def module_from_bitcode(bitcode: bytes, arch: str = "x86_64", entry_va: int = 0) -> LiftedIR:
+    """Restore a LiftedIR from serialized LLVM bitcode."""
+    return LiftedIR.from_bitcode(bitcode, arch=arch, entry_va=entry_va)
+
+
+def module_from_ir(ir_text: str, arch: str = "x86_64", entry_va: int = 0) -> LiftedIR:
+    """Parse a LiftedIR from textual LLVM IR."""
+    return LiftedIR.from_ir(ir_text, arch=arch, entry_va=entry_va)
 
 
 def from_raw_code(

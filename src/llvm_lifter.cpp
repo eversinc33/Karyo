@@ -4,8 +4,10 @@
 
 #include "opcodes.hh"
 
+#include <llvm/AsmParser/Parser.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/Support/SourceMgr.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
@@ -161,6 +163,27 @@ std::unique_ptr<LiftedModule> LiftedModule::from_bitcode(const std::vector<uint8
     throw std::runtime_error("Failed to parse LLVM bitcode: " + err);
   }
   lm->mod_ = std::move(*parsed);
+  for (const auto& F : *lm->mod_) {
+    if (!F.isDeclaration()) {
+      lm->func_name_ = F.getName().str();
+      break;
+    }
+  }
+  return lm;
+}
+
+std::unique_ptr<LiftedModule> LiftedModule::from_ir(const std::string& ir_text,
+                                                    Arch arch, VA entry_va) {
+  auto lm = std::make_unique<LiftedModule>(arch, "restored", entry_va);
+  llvm::SMDiagnostic err;
+  auto parsed = llvm::parseAssemblyString(ir_text, err, *lm->ctx_);
+  if (!parsed) {
+    std::string msg;
+    llvm::raw_string_ostream os(msg);
+    err.print("karyo", os);
+    throw std::runtime_error("Failed to parse LLVM IR: " + os.str());
+  }
+  lm->mod_ = std::move(parsed);
   for (const auto& F : *lm->mod_) {
     if (!F.isDeclaration()) {
       lm->func_name_ = F.getName().str();
