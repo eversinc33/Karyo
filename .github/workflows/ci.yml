@@ -63,5 +63,7 @@ jobs:
       - name: Run C++ tests (ctest)
         run: ctest --test-dir build --output-on-failure
 
-      - name: Run Python tests (pytest)
-        run: PYTHONPATH=build/python:python pytest tests/python -v
+      - name: Run Python syntax & test suite (pytest)
+        run: |
+          python3 -m compileall -q python tests/python
+          PYTHONPATH=build/python:python pytest tests/python -v

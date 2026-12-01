@@ -525,6 +525,7 @@ _AURA_SAMPLE = (
 
 
 @pytest.mark.skipif(not _VMP3_SAMPLE.exists(), reason="Local VMP 3.0.9 sample not present")
+@pytest.mark.live
 def test_live_vmp3_extracted_entry_0x40c890(tmp_path: Path) -> None:
     """Live regression on VMP 3.0.9 sample function 0x40c890."""
     proj = karyo.create(_VMP3_SAMPLE, tmp_path / "vmp3_ws")

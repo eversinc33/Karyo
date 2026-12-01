@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(karyo VERSION 0.1.0 LANGUAGES CXX C)
+project(karyo VERSION 0.5.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -53,6 +53,7 @@ add_library(karyo_core STATIC
   src/emulator.cpp
   src/sleigh_engine.cpp
   src/llvm_lifter.cpp
+  src/ir_verbs.cpp
   src/cobra_mba.cpp
   src/z3_engine.cpp
   src/concolic_explorer.cpp

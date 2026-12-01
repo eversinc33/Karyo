@@ -2,7 +2,9 @@
 .github/
 .pytest_cache/
 .tmp/
+.venv/
 build/
+uv.lock
 **/*.karyo/
 **/__pycache__/
 **/*.pyc

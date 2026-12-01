@@ -6,7 +6,7 @@
   <a href="https://github.com/eversinc33/Karyo/actions"><img src="https://img.shields.io/github/actions/workflow/status/eversinc33/Karyo/ci.yml?style=flat&colorA=222222&colorB=3FB950" alt="CI"></a>
   <a href="https://github.com/eversinc33/Karyo/blob/main/LICENSE"><img src="https://img.shields.io/github/license/eversinc33/Karyo?style=flat&colorA=222222&colorB=58A6FF" alt="License"></a>
   <img src="https://img.shields.io/badge/language-c++-blue" alt="C++">
-  <img src="https://img.shields.io/badge/language-python-blue" alt="C++">
+  <img src="https://img.shields.io/badge/language-python-blue" alt="Python">
 </p>
 
 **Karyo** is an **Agent-First** deobfuscation and binary lifting framework, integrating LLVM, z3, CoBRA and Unicorn. Agents drive a Python-API based on an Object-Oriented sqlite database, representing the program state. Deobfuscation passes are **experiments**, that can be rolled back if they did not produce the desired outcome. The final result of a Karyo-run is a patched binary, which can be run or loaded into any tooling such as IDA Pro or Ghidra. Karyo is powered by SLEIGH.
@@ -54,6 +54,7 @@ Prompt your agent, e.g.:
 
 * Devirtualizer for a VMProtect 3.0.9 (x86) crackme
 * Devirtualizer for the AuraStealer VM 1.8.1 (x64)
+* Structured-IR XOR string-table decoder & optimizer ([`examples/structured-ir-xor-fold/solve.py`](examples/structured-ir-xor-fold/solve.py))
 
 ### Disclaimer
 
