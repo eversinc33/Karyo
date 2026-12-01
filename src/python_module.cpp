@@ -227,6 +227,24 @@ PyObject* py_project_functions(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
+PyObject* py_project_add_function(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  unsigned long long va = 0;
+  const char* name = "";
+  unsigned long long size_hint = 0;
+  if (!PyArg_ParseTuple(args, "OK|sK", &cap, &va, &name, &size_hint)) return nullptr;
+  auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
+  if (!proj) return nullptr;
+  KARYO_PY_TRY
+    auto f = proj->add_function(va, name ? name : "", size_hint);
+    return Py_BuildValue("{s:K,s:s,s:K,s:s}",
+                         "va", static_cast<unsigned long long>(f.va),
+                         "name", f.name.c_str(),
+                         "size_hint", static_cast<unsigned long long>(f.size_hint),
+                         "source", f.source.c_str());
+  KARYO_PY_CATCH
+}
+
 PyObject* py_project_triage(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
   unsigned long limit = 20;
@@ -395,10 +413,12 @@ PyObject* py_project_build_cfg(PyObject*, PyObject* args) {
       PyList_SET_ITEM(unres, static_cast<Py_ssize_t>(u),
                       PyLong_FromUnsignedLongLong(cfg.unresolved_indirect_blocks[u]));
     }
-    return Py_BuildValue("{s:K,s:N,s:N}",
+    return Py_BuildValue("{s:K,s:N,s:N,s:O,s:k}",
                          "entry_va", static_cast<unsigned long long>(cfg.entry_va),
                          "blocks", blocks_list,
-                         "unresolved_indirect_blocks", unres);
+                         "unresolved_indirect_blocks", unres,
+                         "truncated", cfg.truncated ? Py_True : Py_False,
+                         "reachable_leaders", static_cast<unsigned long>(cfg.reachable_leaders));
   KARYO_PY_CATCH
 }
 
@@ -1782,9 +1802,12 @@ PyObject* py_project_resolve_indirect_jumps(PyObject*, PyObject* args) {
       PyList_SET_ITEM(unres, static_cast<Py_ssize_t>(u),
                       PyLong_FromUnsignedLongLong(rep.cfg.unresolved_indirect_blocks[u]));
     }
-    PyObject* cfg_dict = Py_BuildValue("{s:K,s:N,s:N}", "entry_va",
-                                       static_cast<unsigned long long>(rep.cfg.entry_va),
-                                       "blocks", blocks_list, "unresolved_indirect_blocks", unres);
+    PyObject* cfg_dict = Py_BuildValue(
+        "{s:K,s:N,s:N,s:O,s:k}", "entry_va",
+        static_cast<unsigned long long>(rep.cfg.entry_va), "blocks", blocks_list,
+        "unresolved_indirect_blocks", unres,
+        "truncated", rep.cfg.truncated ? Py_True : Py_False,
+        "reachable_leaders", static_cast<unsigned long>(rep.cfg.reachable_leaders));
 
     PyObject* mod_cap =
         wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(rep.module)), kModuleCap);
@@ -2092,6 +2115,7 @@ PyMethodDef kMethods[] = {
     {"project_exports", py_project_exports, METH_VARARGS, "List PE exports."},
     {"project_pdata_entries", py_project_pdata_entries, METH_VARARGS, "List Win64 .pdata entries."},
     {"project_functions", py_project_functions, METH_VARARGS, "List discovered functions."},
+    {"project_add_function", py_project_add_function, METH_VARARGS, "Register a function VA in the workspace."},
     {"project_triage", py_project_triage, METH_VARARGS, "Rank functions by obfuscation score."},
     {"project_disasm", py_project_disasm, METH_VARARGS, "Disassemble instructions at VA."},
     {"project_show_disassembly", py_project_show_disassembly, METH_VARARGS, "Show formatted disassembly."},

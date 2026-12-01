@@ -175,6 +175,7 @@ class IndirectResolveResult:
     ir: "LiftedIR"
     resolved_edges: Dict[int, List[int]]
     iterations: int
+    reasons: Dict[int, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -507,12 +508,16 @@ class CFG:
     entry_va: int
     blocks: Dict[int, BasicBlock]
     unresolved_indirect_blocks: List[int]
+    truncated: bool = False
+    reachable_leaders: int = 0
 
     def outline(self) -> Dict[str, Any]:
         """Token-efficient structural summary for agents."""
         return {
             "entry": hex(self.entry_va),
             "block_count": len(self.blocks),
+            "reachable_leaders": self.reachable_leaders,
+            "truncated": self.truncated,
             "unresolved_indirect": [hex(a) for a in self.unresolved_indirect_blocks],
             "blocks": [
                 {
@@ -577,6 +582,13 @@ class OverlayMap:
 
     def read(self, va: int, size: int) -> Optional[bytes]:
         return _native.overlay_read(self._handle, va, size)
+
+    def read_bytes(self, va: int, size: int) -> bytes:
+        """Read `size` bytes at `va` or raise KeyError if any byte is unmapped."""
+        data = self.read(va, size)
+        if data is None or len(data) != size:
+            raise KeyError(f"Unmapped or truncated read at {va:#x} (size={size})")
+        return data
 
     def read_const_uint(self, va: int, width: int) -> Optional[int]:
         return _native.overlay_read_const_uint(self._handle, va, width)
@@ -762,7 +774,7 @@ class LiftedIR:
 
     def run_passes(
         self,
-        pipeline: Union[str, Iterable[Union[str, PassSpec, CustomPass]]],
+        pipeline: Union[str, PassSpec, CustomPass, Iterable[Union[str, PassSpec, CustomPass]]],
         overlay: Optional[OverlayMap] = None,
     ) -> IRMetrics:
         ov_handle = overlay._handle if overlay is not None else None
@@ -771,7 +783,10 @@ class LiftedIR:
             self._sync_workspace()
             return IRMetrics.from_dict(raw)
 
-        items = list(pipeline)
+        if isinstance(pipeline, (PassSpec, CustomPass)):
+            items = [pipeline]
+        else:
+            items = list(pipeline)
         if not any(isinstance(p, CustomPass) for p in items):
             pipe_str = format_pipeline(items)
             raw = _native.module_run_passes(self._handle, pipe_str, ov_handle)
@@ -794,6 +809,22 @@ class LiftedIR:
         return self.metrics
 
     optimize = run_passes
+
+    def optimize_if_smaller(
+        self,
+        pipeline: Union[str, Iterable[Union[str, PassSpec, CustomPass]]],
+        overlay: Optional[OverlayMap] = None,
+    ) -> tuple[bool, IRMetrics]:
+        """Run `pipeline` and keep the result only if instruction count strictly decreases."""
+        before_bc = self.bitcode
+        before_m = self.metrics
+        after_m = self.run_passes(pipeline, overlay=overlay)
+        if after_m.insn_count < before_m.insn_count:
+            return True, after_m
+        arch = self._project.arch if self._project is not None else "x86_64"
+        self._handle = _native.module_from_bitcode(before_bc, arch, int(self._va))
+        self._sync_workspace()
+        return False, before_m
 
     def emit_coff(self, out_path: Optional[Union[str, Path]] = None) -> bytes:
         obj = _native.module_emit_coff(self._handle)
@@ -939,6 +970,8 @@ class Function:
             entry_va=raw["entry_va"],
             blocks=blocks,
             unresolved_indirect_blocks=raw["unresolved_indirect_blocks"],
+            truncated=bool(raw.get("truncated", False)),
+            reachable_leaders=int(raw.get("reachable_leaders", len(blocks))),
         )
 
     def lift(
@@ -1008,13 +1041,22 @@ class Function:
             entry_va=raw_cfg["entry_va"],
             blocks=blocks,
             unresolved_indirect_blocks=raw_cfg["unresolved_indirect_blocks"],
+            truncated=bool(raw_cfg.get("truncated", False)),
+            reachable_leaders=int(raw_cfg.get("reachable_leaders", len(blocks))),
         )
         ir = LiftedIR(raw["module"], project=self._project, va=self.va)
+        res_edges = {int(k): list(v) for k, v in raw["resolved_edges"].items()}
+        reasons: Dict[int, str] = {}
+        for rva, tgts in res_edges.items():
+            reasons[rva] = "resolved" if tgts else "no_feasible_exec_targets_or_solver_limit"
+        for uva in cfg.unresolved_indirect_blocks:
+            reasons.setdefault(uva, "unresolved_indirect_branch")
         return IndirectResolveResult(
             cfg=cfg,
             ir=ir,
-            resolved_edges=raw["resolved_edges"],
+            resolved_edges=res_edges,
             iterations=raw["iterations"],
+            reasons=reasons,
         )
 
     def emulate(
@@ -1199,8 +1241,40 @@ class Project:
                 return f
         raise KeyError(f"Function not found: {va_or_name}")
 
-    def triage(self, limit: int = 20) -> List[TriageEntry]:
-        return [TriageEntry(**r) for r in _native.project_triage(self._handle, limit)]
+    def add_function(self, va: int, name: Optional[str] = None, size_hint: int = 0) -> Function:
+        """Register a function VA in the workspace so it appears in `functions` and `triage()`."""
+        _native.project_add_function(self._handle, int(va), name or "", int(size_hint))
+        return self.func(int(va))
+
+    def triage(
+        self,
+        limit: int = 20,
+        *,
+        vas: Optional[Sequence[int]] = None,
+        min_cc: int = 0,
+        section: Optional[str] = None,
+    ) -> List[TriageEntry]:
+        """Rank functions by obfuscation score, optionally registering/filtering `vas`, `min_cc`, or `section`."""
+        if vas is not None:
+            existing = {f.va for f in self.functions}
+            for v in vas:
+                if int(v) not in existing:
+                    self.add_function(int(v))
+            entries = [TriageEntry(**r) for r in _native.project_triage(self._handle, max(len(self.functions), limit))]
+            va_set = {int(v) for v in vas}
+            entries = [e for e in entries if e.va in va_set]
+        else:
+            fetch = limit if (min_cc <= 0 and section is None) else max(limit, len(self.functions))
+            entries = [TriageEntry(**r) for r in _native.project_triage(self._handle, fetch)]
+        if min_cc > 0:
+            entries = [e for e in entries if e.cyclomatic_complexity >= min_cc]
+        if section is not None:
+            sec = next((s for s in self.sections if s["name"] == section), None)
+            if sec is None:
+                return []
+            lo, hi = sec["va"], sec["va"] + max(sec["virtual_size"], sec["raw_size"])
+            entries = [e for e in entries if lo <= e.va < hi]
+        return entries[:limit]
 
     @property
     def branch(self) -> str:

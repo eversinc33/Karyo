@@ -78,7 +78,21 @@ with proj.experiment("z3_deobf") as exp:
 
 # 3. Interleaved CFG <-> LLVM <-> Z3 indirect jump recovery (jump tables / computed jumps)
 res = fn.resolve_indirect_jumps()
-print(res.cfg.outline(), res.resolved_edges)
+print(res.cfg.outline(), res.resolved_edges, res.reasons)  # `cfg.truncated` flags incomplete CFGs
+
+# 3b. Manual function registration & filtered triage (useful on stripped/32-bit binaries)
+proj.add_function(0x401234, name="helper_fn")
+top_entries = proj.triage(10, min_cc=5, section=".text")  # or `vas=[0x401234, ...]`
+
+# 3c. Custom Python IR passes, `replace_ir`, `optimize_if_smaller`, and strict `overlay.read_bytes`
+# Note: `overlay.read(va, size)` returns `Optional[bytes]` (`None` if unmapped); use `overlay.read_bytes(va, size)` to raise `KeyError`.
+# Note: `ir.run_passes(...)` / `ir.optimize(...)` mutate the IR and return `IRMetrics` (not `LiftedIR`).
+with proj.experiment("custom_ir_pass") as exp:
+    ir = fn.lift()
+    ir.run_passes([passes.Mem2Reg, passes.CustomPass(lambda txt: txt), passes.O1])
+    kept, metrics = ir.optimize_if_smaller(passes.DEOBF_Z3_PIPELINE)
+    fn.replace_ir(ir)  # or `karyo.module_from_bitcode(bc, arch, va)` / `karyo.module_from_ir(txt, arch, va)`
+    exp.commit("Applied custom pass")
 
 # 4. Trail of Bits CoBRA MBA Simplification (standalone expression OR lifted IR)
 mba = karyo.cobra_simplify(
@@ -103,16 +117,16 @@ op0 = proj.disasm(cmpxchg_vas[0], max_insns=1)[0]["operands"][0]  # {"type": "me
 emu = proj.emulate(
     0x140937BAA,
     regs={"rcx": proj.image_base},
-    record_trace=False,       # skips global UC_HOOK_CODE -> full Unicorn TCG JIT speed!
+    record_trace=False,       # skips per-insn UC_HOOK_CODE (uses cached UC_HOOK_BLOCK for insns_executed; no executed_pcs trace)
     map_teb_peb=True,
     stub_iat=True,
     watch_pcs=cmpxchg_vas,    # captures full GPR snapshots (`emu.bp_hits`) at watched PCs without halting
-    watch_write_ranges=[(data_va, data_size)],
-    snapshot_ranges=[(data_va, data_size)],
+    watch_write_ranges=[(data_va, data_size)],  # required: `emu.mem_writes` is empty unless ranges are supplied
+    snapshot_ranges=[(data_va, data_size)],     # required: `emu.snapshots` is empty unless ranges are supplied
     max_write_events=30000,
     max_insns=50000,
 )
-# Read deobfuscated registers from `emu.bp_hits[0].regs` and `.data` writes from `emu.mem_writes`!
+# Read deobfuscated registers from `emu.bp_hits[0].regs` and write events (`addr`, `pc`, `size`, `value`, `step`, `regs`) from `emu.mem_writes`!
 
 # 3. VPC-Sensitive Concolic Devirtualization (`explore_concolic` or shared-cache `explore_concolic_batch`)
 with proj.experiment("concolic_devirt") as exp:
@@ -200,5 +214,6 @@ PYTHONPATH=build/python:python python3 -m karyo diff-test sample.karyo 0x1400010
 - `passes.CoBRAMBA` (`"cobra_mba"`): Runs Trail of Bits' 36-pass **CoBRA** MBA engine across lifted LLVM IR (handling linear, semilinear/constant-masked, polynomial, mixed-product, and narrowed `trunc` MBAs) with per-expression Z3 `QF_BV` / exhaustive / full-width equivalence verification (included automatically in `DEOBF_Z3_PIPELINE`, or callable via `ir.cobra_simplify()`).
 - `passes.Z3OpaquePred` (`"z3_opaque_pred"`): Queries Z3 under exact path reachability constraints to fold provably constant (`AlwaysTrue` / `AlwaysFalse`) branches into unconditional jumps.
 - `passes.Z3IndirectBr` (`"z3_indirect_br"`): Enumerates feasible `@karyo.jump_indirect` targets via Z3 + `OverlayMap` and rewrites resolved jumps into LLVM `SwitchInst`s.
+- Custom Python passes: `passes.CustomPass(fn)` (`(ir_text: str) -> str`), `ir.apply_pass(fn)`, `ir.optimize_if_smaller(pipeline)`, `fn.replace_ir(ir)`, `karyo.module_from_bitcode(bc, arch, va)`, `karyo.module_from_ir(txt, arch, va)`.
 - Standard LLVM 19 passes: `Mem2Reg`, `SROA`, `InstCombine`, `GVN`, `SCCP`, `SimplifyCFG`, `ADCE`, `DCE`, `O1`, `O2`, `O3`.
-- Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`, `passes.DEOBF_Z3_PIPELINE`, `passes.CONCOLIC_CLEANUP_PIPELINE`.
+- Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`, `passes.DEOBF_CFF_PIPELINE`, `passes.DEOBF_Z3_PIPELINE`, `passes.CONCOLIC_CLEANUP_PIPELINE`.

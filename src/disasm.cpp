@@ -354,6 +354,9 @@ CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
     }
   }
 
+  cfg.reachable_leaders = static_cast<uint32_t>(leaders.size());
+  cfg.truncated = (built >= max_blocks) || (insn_map.size() >= kMaxInsnsPerFunc) ||
+                  !cfg.unresolved_indirect_blocks.empty();
   return cfg;
 }
 
@@ -396,8 +399,78 @@ std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image,
   }
 
   // 3. Win64 .pdata exception table (highly accurate)
-  for (const auto& pf : image.pdata_functions()) {
+  const auto& pdata_funcs = image.pdata_functions();
+  for (const auto& pf : pdata_funcs) {
     add_func(pf.va, pf.name.empty() ? hex_name(pf.va) : pf.name, pf.size_hint, "pdata");
+  }
+
+  // 3b. When `.pdata` is absent (PE32 or stripped PE32+), scan executable sections for
+  // common function prologues and valid `E8 rel32` direct call targets so indirect-entry
+  // binaries (e.g. mixed-mode/packed stubs) still yield a rich function list.
+  if (pdata_funcs.empty()) {
+    auto is_boundary_byte = [](uint8_t b) {
+      return b == 0xC3 || b == 0xCC || b == 0x90;  // ret / int3 / nop padding
+    };
+    for (const auto& sec : image.sections()) {
+      if (!image.is_executable(sec.va) || sec.virtual_size == 0) continue;
+      auto bytes = mem.read(sec.va, static_cast<size_t>(sec.virtual_size));
+      if (!bytes || bytes->size() < 4) continue;
+      const auto& b = *bytes;
+      for (size_t i = 0; i + 4 <= b.size(); ++i) {
+        VA cur_va = sec.va + i;
+        bool at_boundary = (i == 0) || is_boundary_byte(b[i - 1]) || ((cur_va & 0xF) == 0);
+        if (at_boundary) {
+          bool is_prologue = false;
+          if (arch_ == Arch::X86) {
+            // push ebp; mov ebp, esp  |  mov edi, edi; push ebp; mov ebp, esp
+            if ((b[i] == 0x55 && (b[i + 1] == 0x8B && b[i + 2] == 0xEC)) ||
+                (b[i] == 0x55 && (b[i + 1] == 0x89 && b[i + 2] == 0xE5)) ||
+                (i + 5 <= b.size() && b[i] == 0x8B && b[i + 1] == 0xFF &&
+                 b[i + 2] == 0x55 && b[i + 3] == 0x8B && b[i + 4] == 0xEC)) {
+              is_prologue = true;
+            }
+          } else {
+            // mov [rsp+..], rbx | sub rsp, imm8/imm32 | rex push reg
+            if ((b[i] == 0x48 && b[i + 1] == 0x89 && b[i + 2] == 0x5C && b[i + 3] == 0x24) ||
+                (b[i] == 0x48 && b[i + 1] == 0x83 && b[i + 2] == 0xEC) ||
+                (b[i] == 0x48 && b[i + 1] == 0x81 && b[i + 2] == 0xEC) ||
+                (b[i] == 0x40 && (b[i + 1] == 0x53 || b[i + 1] == 0x55 ||
+                                  b[i + 1] == 0x56 || b[i + 1] == 0x57))) {
+              is_prologue = true;
+            }
+          }
+          if (is_prologue) {
+            auto ins = decode_one(mem, cur_va);
+            if (ins && ins->length > 0) {
+              add_func(cur_va, hex_name(cur_va), 0, "prologue");
+            }
+          }
+        }
+        // Heuristic `E8 rel32` target scan: only accept targets that land on a prologue or push/sub
+        if (b[i] == 0xE8 && i + 5 <= b.size()) {
+          int32_t rel = 0;
+          std::memcpy(&rel, b.data() + i + 1, 4);
+          VA tgt = static_cast<VA>(static_cast<int64_t>(cur_va + 5) + rel);
+          if (image.is_executable(tgt) && !funcs.contains(tgt)) {
+            auto tins = decode_one(mem, tgt);
+            if (tins && tins->length > 0 &&
+                (tins->mnemonic == "push" || tins->mnemonic == "sub" ||
+                 tins->mnemonic == "mov" || tins->mnemonic == "jmp")) {
+              // Confirm target is preceded by padding/ret/jmp or 16-byte aligned to filter data false positives
+              bool tgt_aligned = ((tgt & 0xF) == 0);
+              bool prev_pad = false;
+              if (tgt > sec.va && tgt - sec.va <= b.size()) {
+                uint8_t pb = b[tgt - sec.va - 1];
+                prev_pad = is_boundary_byte(pb);
+              }
+              if (tgt_aligned || prev_pad) {
+                add_func(tgt, hex_name(tgt), 0, "call_scan");
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   // 4. Direct call targets discovered by walking known functions
@@ -408,7 +481,7 @@ std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image,
     scanned.insert(va);
   }
 
-  constexpr size_t kMaxAutoDiscover = 2048;
+  constexpr size_t kMaxAutoDiscover = 8192;
   while (!scan_queue.empty() && funcs.size() < kMaxAutoDiscover) {
     VA fva = scan_queue.front();
     scan_queue.pop();

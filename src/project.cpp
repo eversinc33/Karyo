@@ -79,6 +79,21 @@ std::optional<FunctionInfo> Project::function_info(VA va) const {
   return workspace_->get_function(va);
 }
 
+FunctionInfo Project::add_function(VA va, const std::string& name, uint64_t size_hint) {
+  if (!image_->is_executable(va)) {
+    throw std::invalid_argument("Project::add_function: VA is not in an executable section");
+  }
+  std::string fn_name = name;
+  if (fn_name.empty()) {
+    std::ostringstream oss;
+    oss << "sub_" << std::hex << va;
+    fn_name = oss.str();
+  }
+  FunctionInfo fi{va, std::move(fn_name), size_hint, "manual"};
+  workspace_->upsert_function(fi);
+  return fi;
+}
+
 std::string Project::show_disassembly(VA va, size_t max_insns, bool cfg_mode,
                                     bool show_bytes,
                                     const OverlayMap* overlay) const {

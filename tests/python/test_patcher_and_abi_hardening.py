@@ -484,3 +484,64 @@ def test_emulator_record_trace_false_counts_insns_and_custom_pass_api(tmp_path: 
 
     saved = proj.func(0x140001000).load_ir()
     assert saved is not None and "add i64 %rcx, 14" in saved.text
+
+
+def test_pe32_prologue_discovery_add_function_and_filtered_triage(tmp_path: Path) -> None:
+    """Verify PE32 prologue discovery, Project.add_function, and filtered Project.triage."""
+    text = bytearray(b"\xCC" * 0x400)
+    # 0x401000 (entry_point): indirect jmp [0x403000] so entry closure alone finds only 1 fn
+    text[0x00:0x06] = b"\xFF\x25" + struct.pack("<I", 0x403000)
+    # 0x401020: push ebp; mov ebp, esp; mov eax, [ebp+8]; pop ebp; ret
+    text[0x20:0x28] = b"\x55\x8B\xEC\x8B\x45\x08\x5D\xC3"
+    # 0x401100: non-standard leaf without push ebp (xor eax, eax; inc eax; ret), registered manually
+    text[0x100:0x104] = b"\x31\xC0\x40\xC3"
+
+    exe = tmp_path / "pe32_disc.exe"
+    exe.write_bytes(_build_pe32_three_sections(bytes(text)))
+    proj = karyo.create(exe, tmp_path / "ws")
+
+    vas = {f.va for f in proj.functions}
+    assert 0x401020 in vas, f"Expected prologue scan to discover 0x401020, got {[hex(v) for v in vas]}"
+    assert 0x401100 not in vas
+
+    proj.add_function(0x401100, name="manual_fn")
+    assert proj.func(0x401100).name == "manual_fn"
+
+    filtered = proj.triage(10, vas=[0x401020, 0x401100], min_cc=1, section=".text")
+    assert {e.va for e in filtered} == {0x401020, 0x401100}
+    assert proj.triage(10, section=".nonexistent") == []
+
+
+def test_cfg_truncated_resolve_reasons_optimize_if_smaller_and_read_bytes(tmp_path: Path) -> None:
+    """Verify CFG.truncated, IndirectResolveResult.reasons, optimize_if_smaller, and read_bytes."""
+    import pytest
+
+    text = bytearray(b"\xCC" * 0x400)
+    # 0x140001000: jmp rcx (unresolved indirect branch -> cfg.truncated = True)
+    text[0x00:0x02] = b"\xFF\xE1"
+    # 0x140001100: mov rax, rcx; ret
+    text[0x100:0x104] = b"\x48\x89\xC8\xC3"
+
+    exe = tmp_path / "cfg_cov.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), b""))
+    proj = karyo.create(exe, tmp_path / "ws")
+
+    cfg = proj.func(0x140001000).cfg()
+    assert cfg.truncated is True
+    assert cfg.reachable_leaders >= 1
+
+    res = proj.func(0x140001000).resolve_indirect_jumps()
+    assert 0x140001000 in res.reasons
+
+    # Strict overlay.read_bytes
+    assert proj.overlay.read_bytes(0x140001100, 4) == b"\x48\x89\xC8\xC3"
+    with pytest.raises(KeyError):
+        proj.overlay.read_bytes(0x140099999, 4)
+
+    # optimize_if_smaller keeps or rolls back cleanly
+    with proj.experiment("opt_smaller") as exp:
+        ir = proj.func(0x140001100).lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
+        kept, _ = ir.optimize_if_smaller(karyo.passes.O3)
+        assert isinstance(kept, bool)
+        assert ir.verify()[0]
+        exp.commit("checked")

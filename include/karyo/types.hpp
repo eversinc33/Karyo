@@ -126,6 +126,8 @@ struct CFG {
   VA entry_va = 0;
   std::map<VA, BasicBlock> blocks;
   std::vector<VA> unresolved_indirect_blocks;
+  bool truncated = false;
+  uint32_t reachable_leaders = 0;
 };
 
 struct TriageMetrics {

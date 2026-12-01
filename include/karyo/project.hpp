@@ -44,6 +44,7 @@ class Project {
 
   std::vector<FunctionInfo> functions() const;
   std::optional<FunctionInfo> function_info(VA va) const;
+  FunctionInfo add_function(VA va, const std::string& name = "", uint64_t size_hint = 0);
   std::vector<TriageMetrics> triage(size_t limit = 20) const;
 
   /// Formats human/agent-readable Intel disassembly starting at `va` (linear or structured CFG).
