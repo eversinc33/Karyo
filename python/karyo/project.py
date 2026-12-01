@@ -287,7 +287,6 @@ class NodeKeySpec:
     dispatcher_stack_window: int = 0xD0
     dispatcher_stack_value_ranges: Sequence[tuple[int, int]] = ()
     custom_key_fn: Optional[Callable[[ConcolicStateProxy, int, int], int]] = None
-    full_state_hash: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         wrapped_key_fn = None
@@ -308,7 +307,6 @@ class NodeKeySpec:
                 (int(lo), int(hi)) for lo, hi in self.dispatcher_stack_value_ranges
             ],
             "custom_key_fn": wrapped_key_fn,
-            "full_state_hash": bool(self.full_state_hash),
         }
 
 
@@ -1333,39 +1331,6 @@ class Project:
             )
         return out
 
-    def suggest_wipe_ranges(self, max_prologue_insns: int = 256) -> List[tuple[int, int]]:
-        """Return an executable range to wipe and reuse, if protected `.pdata` functions exist.
-
-        A protected function is a `.pdata` entry whose prologue contains a direct jump into the
-        earlier executable region. When such entries exist, the first one marks the low end of
-        the protected VM region; the next function start marks the high end.
-        """
-        sections = {s["name"]: s for s in self.sections}
-        text = sections.get(".text")
-        if text is None:
-            return []
-        pdatas = self.pdata_entries
-        if not pdatas:
-            return []
-        vm_lo = int(text["va"])
-        vm_hi = min(int(p.start_va) for p in pdatas) & ~0xFFF
-        if vm_hi <= vm_lo:
-            return []
-        protected = 0
-        for p in pdatas:
-            if int(p.start_va) < vm_hi or int(p.end_va) <= int(p.start_va):
-                continue
-            for ins in self.disasm(int(p.start_va), max_insns=max_prologue_insns):
-                if int(ins["va"]) >= int(p.end_va):
-                    break
-                target = ins.get("direct_target")
-                if ins["mnemonic"] == "jmp" and target is not None and vm_lo <= int(target) < vm_hi:
-                    protected += 1
-                    break
-        if protected == 0:
-            return []
-        return [(vm_lo, vm_hi - vm_lo)]
-
     def patch_binary(
         self,
         output_path: Union[str, Path],
@@ -1384,8 +1349,6 @@ class Project:
             else int(f)
             for f in functions
         ]
-        if wipe_ranges is None:
-            wipe_ranges = self.suggest_wipe_ranges() or None
         raw = _native.project_patch_binary(
             self._handle,
             str(output_path),

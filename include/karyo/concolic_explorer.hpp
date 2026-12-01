@@ -42,8 +42,6 @@ class SymMemOverlay {
 
   bool operator==(const SymMemOverlay& other) const;
   bool operator!=(const SymMemOverlay& other) const { return !(*this == other); }
-  /// Full-state FNV-1a hash of every overlay page, used by optional full state keying.
-  uint64_t hash() const;
 
   /// Performs sound abstract join (widening mismatched concrete bytes to symbolic).
   /// Returns true if `this` changed.
@@ -104,8 +102,7 @@ struct MemoryArenaSpec {
 };
 
 /// Configures how exploration graph nodes `NodeKey = (addr, vpc, rsp, state_hash)` are keyed.
-/// `state_hash` mirrors the GT devirt `callCtxOf`: dispatcher stack window values plus the
-/// return address and configured rolling-key/state expressions.
+/// Describes dispatcher stack window values plus return address and configured key expressions.
 struct NodeKeySpec {
   /// Expression extracting the Virtual Program Counter (`VIP` / `VPC`). Evaluates to `0` if unset
   /// or currently symbolic/uninitialized (e.g. inside `VMENTER` before `VIP` is loaded).
@@ -138,10 +135,6 @@ struct NodeKeySpec {
 
   /// Optional custom callback `(state, next_addr, default_ctx) -> state_hash` (usable from C++ or Python).
   std::function<uint64_t(const ConcolicStateView&, VA, uint64_t)> custom_key_fn;
-
-  /// Also hash the full concrete register file and memory overlay into `state_hash`.
-  /// Different concrete states then become different nodes, at the cost of more unrolling.
-  bool full_state_hash = false;
 };
 
 /// Configures VM internal code vs. external call / VMEXIT / re-entry boundaries.

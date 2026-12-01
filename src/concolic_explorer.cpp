@@ -139,21 +139,6 @@ void SymMemOverlay::set(VA va, int16_t v) {
   (*it->second)[va & 0xFF] = v;
 }
 
-uint64_t SymMemOverlay::hash() const {
-  constexpr uint64_t kOffset = 14695981039346656037ULL;
-  constexpr uint64_t kPrime = 1099511628211ULL;
-  uint64_t h = kOffset;
-  for (const auto& [page, data] : pages_) {
-    h ^= page;
-    h *= kPrime;
-    for (int16_t v : *data) {
-      h ^= static_cast<uint16_t>(v);
-      h *= kPrime;
-    }
-  }
-  return h;
-}
-
 bool SymMemOverlay::has_dirty_in_range(VA va, uint32_t size) const {
   for (uint32_t i = 0; i < size; ++i) {
     int16_t v = get(va + i);
@@ -520,13 +505,20 @@ struct NodeKey {
   VA vpc = 0;
   uint64_t rsp = 0;
   uint64_t state_hash = 0;
+  uint32_t split_id = 0;
 
   bool operator<(const NodeKey& o) const {
     if (addr != o.addr) return addr < o.addr;
     if (vpc != o.vpc) return vpc < o.vpc;
     if (rsp != o.rsp) return rsp < o.rsp;
-    return state_hash < o.state_hash;
+    if (state_hash != o.state_hash) return state_hash < o.state_hash;
+    return split_id < o.split_id;
   }
+};
+
+struct ConcreteDeps {
+  std::vector<std::pair<uint32_t, uint32_t>> regs;
+  std::vector<std::pair<VA, uint32_t>> mems;
 };
 
 enum class SpecialInsnKind : uint8_t {
@@ -547,6 +539,7 @@ struct CachedBlock {
   VA start_va = 0;
   std::vector<CachedInsn> insns;
   bool valid = false;
+  bool has_indirect_transfer = false;
 };
 
 struct SymVal {
@@ -641,6 +634,7 @@ class ExplorerSession {
                                                   : sanitize_ident(arenas_[i].name);
       auto* ai = eb.CreateAlloca(aty, nullptr, aname);
       ai->setAlignment(llvm::Align(16));
+      eb.CreateMemSet(ai, eb.getInt8(0), arenas_[i].size, llvm::Align(16));
       arena_allocas_[i] = ai;
       if (aname == "karyo_cstack" || aname == "stack") {
         stack_alloca_idx_ = static_cast<int>(i);
@@ -987,18 +981,6 @@ class ExplorerSession {
       }
     }
 
-    if (opts_.node_key.full_state_hash) {
-      uint64_t full = 14695981039346656037ULL;
-      for (size_t i = 0; i < st.regs.size(); ++i) {
-        uint64_t v = st.reg_known.known(i, 1) ? st.regs[i] : 0x80000000ULL + (i & 0xFF);
-        full ^= v;
-        full *= 1099511628211ULL;
-      }
-      full ^= st.mem_ov.hash();
-      full *= 1099511628211ULL;
-      h ^= full;
-      h *= 1099511628211ULL;
-    }
     if (opts_.node_key.custom_key_fn) {
       h = opts_.node_key.custom_key_fn(view, next_addr, h);
     }
@@ -1056,6 +1038,16 @@ class ExplorerSession {
     // unless block ends in `ret`)
     if (!cb.insns.empty()) {
       eliminate_dead_block_temps(cb);
+      for (const auto& ci : cb.insns) {
+        for (const auto& op : ci.pcode.ops) {
+          auto opc = static_cast<ghidra::OpCode>(op.opcode);
+          if (opc == ghidra::CPUI_BRANCHIND || opc == ghidra::CPUI_RETURN) {
+            cb.has_indirect_transfer = true;
+            break;
+          }
+        }
+        if (cb.has_indirect_transfer) break;
+      }
       cb.valid = true;
     }
 
@@ -1182,9 +1174,79 @@ class ExplorerSession {
     }
     uint64_t next_rsp = track_rsp_for(next_addr, st);
     uint64_t state_hash = eval_state_hash(st, next_addr);
-    NodeKey tk{next_addr, next_vpc, next_rsp, state_hash};
+    NodeKey tk{next_addr, next_vpc, next_rsp, state_hash, 0};
 
-    incoming_edges_[tk][from_nk] = st;
+    const bool in_disp_node =
+        (opts_.node_key.vpc_expr && next_vpc == 0) ||
+        in_va_ranges(next_addr, opts_.node_key.dispatcher_ranges);
+
+    // Guard dispatcher / indirect-transfer blocks against destructive widening:
+    // if `st` disagrees with an existing split on any concrete control-flow dependency
+    // (regs/mem read by the block, or `vpc`/`key_exprs`), route `st` to a fresh split so
+    // neither path widens `VIP` or an indirect jump target to symbolic!
+    auto preserves_key_exprs = [&](const ConcolicState& prev, const ConcolicState& cand_merged) -> bool {
+      if (opts_.node_key.vpc_expr && eval_vpc(prev) != 0 && eval_vpc(cand_merged) == 0) {
+        return false;
+      }
+      StateViewImpl pv(prev, overlay_, reg_by_name_, opts_.teb_base);
+      StateViewImpl mv(cand_merged, overlay_, reg_by_name_, opts_.teb_base);
+      for (const auto& ke : opts_.node_key.key_exprs) {
+        if (!ke) continue;
+        if (pv.eval(*ke).has_value() && !mv.eval(*ke).has_value()) return false;
+      }
+      return true;
+    };
+
+    const bool track_block_deps =
+        in_disp_node || get_or_lift_block(next_addr).has_indirect_transfer;
+    bool split_capped = false;
+    if (opts_.max_node_revisits > 0 && track_block_deps) {
+      auto agrees_on_deps = [&](const NodeKey& cand) -> bool {
+        auto dit = node_cf_deps_.find(cand);
+        if (dit == node_cf_deps_.end()) return true;
+        const ConcolicState& prev = node_entry_state_.at(cand);
+        for (const auto& [coff, sz] : dit->second.regs) {
+          if (!prev.reg_known.known(coff, sz)) continue;
+          if (!st.reg_known.known(coff, sz)) return false;
+          if (std::memcmp(prev.regs.data() + coff, st.regs.data() + coff, sz) != 0) return false;
+        }
+        for (const auto& [mva, sz] : dit->second.mems) {
+          llvm::APInt pv, sv;
+          if (!read_concrete_mem(mva, sz, prev, pv)) continue;
+          if (!read_concrete_mem(mva, sz, st, sv) || pv != sv) return false;
+        }
+        return true;
+      };
+
+      bool found = false;
+      const uint32_t max_splits = 64;
+      for (uint32_t sid = 0; sid < max_splits; ++sid) {
+        tk.split_id = sid;
+        if (!node_bb_.contains(tk) || agrees_on_deps(tk)) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        tk.split_id = 0;
+        split_capped = true;
+      }
+    }
+
+    auto& edge_map = incoming_edges_[tk];
+    if (auto existing = edge_map.find(from_nk); existing != edge_map.end()) {
+      // Join multiple intra-node forks from the same `from_nk` instead of overwriting
+      ConcolicState& es = existing->second;
+      for (size_t i = 0; i < es.reg_known.size(); ++i) {
+        if (es.reg_known.known(i, 1) &&
+            (!st.reg_known.known(i, 1) || es.regs[i] != st.regs[i])) {
+          es.reg_known.mark(i, 1, false);
+        }
+      }
+      es.mem_ov.merge_from(st.mem_ov, overlay_);
+    } else {
+      edge_map[from_nk] = st;
+    }
     outgoing_edges_[from_nk].insert(tk);
 
     // Compute abstract join over all live incoming edges
@@ -1221,7 +1283,8 @@ class ExplorerSession {
           }
         }
       }
-      if (changed && node_revisits_[tk] < opts_.max_node_revisits) {
+      if (changed && !split_capped && node_revisits_[tk] < opts_.max_node_revisits &&
+          preserves_key_exprs(prev, merged)) {
         prev = std::move(merged);
         ++node_revisits_[tk];
         ++rep_.merge_widens;
@@ -1275,16 +1338,21 @@ class ExplorerSession {
       uint64_t hi = p;
       int aidx = find_arena_index(p, 1);
       if (aidx >= 0) {
+        uint64_t win = (aidx == stack_alloca_idx_) ? std::max<uint64_t>(0x100ULL, opts_.call_boundary.stack_out_param_sync_bytes) : 0x100ULL;
+        uint64_t arena_hi = arenas_[aidx].base_va + arenas_[aidx].size;
+        if (aidx == stack_alloca_idx_ && opts_.fresh_stack) {
+          arena_hi = std::min<uint64_t>(arena_hi, opts_.stack_top);
+        }
         lo = std::max<uint64_t>(p, arenas_[aidx].base_va);
-        hi = std::min<uint64_t>(p + 0x1000ULL, arenas_[aidx].base_va + arenas_[aidx].size);
+        hi = std::min<uint64_t>(p + win, arena_hi);
       } else {
         const SectionInfo* sec = image_.section_at(p);
         if (!sec || image_.is_readonly(p)) continue;
         lo = p;
-        hi = std::min<uint64_t>(p + 0x1000ULL, sec->va + sec->virtual_size);
+        hi = std::min<uint64_t>(p + 0x400ULL, sec->va + sec->virtual_size);
       }
-      // Do not clobber the return-address slot at [rsp]; the post-call continuation reads it.
       if (rsp && lo <= rsp && rsp < hi) hi = rsp;
+      if (lo >= hi) continue;
       for (uint64_t b = lo; b < hi; ++b) {
         st.mem_ov.set(b, SymMemOverlay::kDirtySym);
       }
@@ -1559,7 +1627,11 @@ class ExplorerSession {
                           const NodeKey& nk, llvm::IRBuilder<>& ir) {
     ++rep_.external_calls;
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
-    arity = std::max(4, arity);
+    if (arch_ == Arch::X86_64) {
+      arity = std::max(4, arity);
+    } else {
+      arity = std::max(0, arity);
+    }
 
     VA sp_at_call = read_reg_u64(s.st, sp_reg_name_).value_or(0);
     std::vector<llvm::Value*> args;
@@ -1570,29 +1642,42 @@ class ExplorerSession {
         args.push_back(load_reg_arg(s, regs[a], ir));
         if (auto cv = read_reg_u64(s.st, regs[a])) ptr_args.push_back(*cv);
       }
-    } else {
-      const char* regs[2] = {"ECX", "EDX"};
-      for (int a = 0; a < arity && a < 2; ++a) {
-        args.push_back(load_reg_arg(s, regs[a], ir));
-        if (auto cv = read_reg_u64(s.st, regs[a])) ptr_args.push_back(*cv);
+      for (int a = 4; a < arity; ++a) {
+        VA slot_va = sp_at_call + 0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL;
+        llvm::APInt sv;
+        if (sp_at_call && read_concrete_mem(slot_va, ptr_bytes_, s.st, sv)) {
+          uint64_t u = sv.getZExtValue();
+          args.push_back(llvm::ConstantInt::get(iptr_ty, u));
+          ptr_args.push_back(u);
+        } else if (sp_at_call && find_arena_index(slot_va, ptr_bytes_) >= 0) {
+          int aidx = find_arena_index(slot_va, ptr_bytes_);
+          uint64_t rel = slot_va - arenas_[aidx].base_va;
+          auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
+          args.push_back(ir.CreateLoad(iptr_ty, gep));
+        } else {
+          auto* ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, slot_va),
+                                        llvm::PointerType::get(*ctx_, kTargetAS));
+          args.push_back(ir.CreateLoad(iptr_ty, ptr));
+        }
       }
-    }
-    for (int a = 4; a < arity; ++a) {
-      VA slot_va = sp_at_call + 0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL;
-      llvm::APInt sv;
-      if (sp_at_call && read_concrete_mem(slot_va, ptr_bytes_, s.st, sv)) {
-        uint64_t u = sv.getZExtValue();
-        args.push_back(llvm::ConstantInt::get(iptr_ty, u));
-        ptr_args.push_back(u);
-      } else if (sp_at_call && find_arena_index(slot_va, ptr_bytes_) >= 0) {
-        int aidx = find_arena_index(slot_va, ptr_bytes_);
-        uint64_t rel = slot_va - arenas_[aidx].base_va;
-        auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
-        args.push_back(ir.CreateLoad(iptr_ty, gep));
-      } else {
-        auto* ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, slot_va),
-                                      llvm::PointerType::get(*ctx_, kTargetAS));
-        args.push_back(ir.CreateLoad(iptr_ty, ptr));
+    } else {
+      for (int a = 0; a < arity; ++a) {
+        VA slot_va = sp_at_call + 0x04ULL + static_cast<uint64_t>(a) * 4ULL;
+        llvm::APInt sv;
+        if (sp_at_call && read_concrete_mem(slot_va, ptr_bytes_, s.st, sv)) {
+          uint64_t u = sv.getZExtValue();
+          args.push_back(llvm::ConstantInt::get(iptr_ty, u));
+          ptr_args.push_back(u);
+        } else if (sp_at_call && find_arena_index(slot_va, ptr_bytes_) >= 0) {
+          int aidx = find_arena_index(slot_va, ptr_bytes_);
+          uint64_t rel = slot_va - arenas_[aidx].base_va;
+          auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
+          args.push_back(ir.CreateLoad(iptr_ty, gep));
+        } else {
+          auto* ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, slot_va),
+                                        llvm::PointerType::get(*ctx_, kTargetAS));
+          args.push_back(ir.CreateLoad(iptr_ty, ptr));
+        }
       }
     }
 
@@ -1698,6 +1783,23 @@ class ExplorerSession {
     }
     outgoing_edges_[nk].clear();
 
+    // Erase any intra-node fork blocks owned by a previous emission of `nk`
+    if (auto fit = node_fork_bbs_.find(nk); fit != node_fork_bbs_.end()) {
+      for (llvm::BasicBlock* fbb : fit->second) {
+        while (!fbb->empty()) {
+          auto& inst = fbb->back();
+          if (!inst.getType()->isVoidTy()) {
+            inst.replaceAllUsesWith(llvm::PoisonValue::get(inst.getType()));
+          }
+          inst.eraseFromParent();
+        }
+      }
+      for (llvm::BasicBlock* fbb : fit->second) {
+        fbb->eraseFromParent();
+      }
+      fit->second.clear();
+    }
+
     // Clear previous instructions if re-emitted after merge widening
     while (!dst_bb->empty()) {
       auto& inst = dst_bb->back();
@@ -1714,6 +1816,29 @@ class ExplorerSession {
       ir.CreateRet(llvm::ConstantInt::get(iptr_ty, static_cast<uint64_t>(-1)));
       return;
     }
+
+    const bool track_cf_deps =
+        blk.has_indirect_transfer || (opts_.node_key.vpc_expr && nk.vpc == 0) ||
+        in_va_ranges(nk.addr, opts_.node_key.dispatcher_ranges);
+    ConcreteDeps* cf_deps = track_cf_deps ? &node_cf_deps_[nk] : nullptr;
+    if (cf_deps) {
+      cf_deps->regs.clear();
+      cf_deps->mems.clear();
+    }
+    auto record_reg_dep = [&](uint32_t coff, uint32_t sz) {
+      if (!cf_deps) return;
+      for (const auto& p : cf_deps->regs) {
+        if (p.first == coff && p.second == sz) return;
+      }
+      cf_deps->regs.emplace_back(coff, sz);
+    };
+    auto record_mem_dep = [&](VA va, uint32_t sz) {
+      if (!cf_deps) return;
+      for (const auto& p : cf_deps->mems) {
+        if (p.first == va && p.second == sz) return;
+      }
+      cf_deps->mems.emplace_back(va, sz);
+    };
 
     std::vector<ExecStep> stack;
     {
@@ -1747,11 +1872,15 @@ class ExplorerSession {
       };
 
       auto fp_type = [&](unsigned sz) -> llvm::Type* {
-        return sz == 4 ? ir.getFloatTy() : ir.getDoubleTy();
+        if (sz == 4) return ir.getFloatTy();
+        if (sz == 8) return ir.getDoubleTy();
+        return nullptr;
       };
       auto to_fp = [&](const SymVal& sv, unsigned sz) -> llvm::Value* {
+        auto* fpt = fp_type(sz);
+        if (!fpt) return nullptr;
         llvm::Value* iv = coerce_sv(sv, sz * 8).ir;
-        return ir.CreateBitCast(iv, fp_type(sz));
+        return ir.CreateBitCast(iv, fpt);
       };
       auto from_fp = [&](llvm::Value* fv, unsigned sz) -> SymVal {
         auto* ity = llvm::Type::getIntNTy(*ctx_, sz * 8);
@@ -1765,6 +1894,7 @@ class ExplorerSession {
           VA va = addr_sv.cval->getZExtValue();
           llvm::APInt cv;
           if (read_concrete_mem(va, sz, s.st, cv)) {
+            record_mem_dep(va, sz);
             return SymVal{llvm::ConstantInt::get(*ctx_, cv), cv};
           }
           // Caller stack argument (`[entry_rsp + 0x28..]` on x64, `[entry_esp + 4..]` on x86)
@@ -1851,6 +1981,7 @@ class ExplorerSession {
           case VarnodeSpace::Register: {
             uint32_t coff = resolve_reg_compact_off(vn.offset, vn.size);
             if (s.st.reg_known.known(coff, vn.size)) {
+              record_reg_dep(coff, vn.size);
               llvm::APInt c = load_le_apint(s.st.regs.data() + coff, vn.size);
               return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
             }
@@ -2437,6 +2568,8 @@ class ExplorerSession {
                   ir.CreateICmpNE(cond_sv.ir, llvm::ConstantInt::get(cond_sv.ir->getType(), 0));
               auto* t_bb = llvm::BasicBlock::Create(*ctx_, "forkT", out_fn_);
               auto* f_bb = llvm::BasicBlock::Create(*ctx_, "forkF", out_fn_);
+              node_fork_bbs_[nk].push_back(t_bb);
+              node_fork_bbs_[nk].push_back(f_bb);
               ir.CreateCondBr(cond_i1, t_bb, f_bb);
 
               if (op.inputs[0].space == VarnodeSpace::Const) {
@@ -2568,9 +2701,12 @@ class ExplorerSession {
 
             case ghidra::CPUI_FLOAT_INT2FLOAT: {
               if (!op.output) break;
+              unsigned isz = op.inputs[0].size;
               unsigned osz = op.output->size;
-              llvm::Value* iv = coerce_sv(read_vn(op.inputs[0]), osz * 8).ir;
-              write_vn(*op.output, from_fp(ir.CreateSIToFP(iv, fp_type(osz)), osz));
+              if (auto* fpt = fp_type(osz)) {
+                llvm::Value* iv = coerce_sv(read_vn(op.inputs[0]), isz * 8).ir;
+                write_vn(*op.output, from_fp(ir.CreateSIToFP(iv, fpt), osz));
+              }
               break;
             }
             case ghidra::CPUI_FLOAT_FLOAT2FLOAT: {
@@ -2578,24 +2714,40 @@ class ExplorerSession {
               unsigned isz = op.inputs[0].size;
               unsigned osz = op.output->size;
               llvm::Value* fv = to_fp(read_vn(op.inputs[0]), isz);
-              if (isz < osz) fv = ir.CreateFPExt(fv, fp_type(osz));
-              else if (isz > osz) fv = ir.CreateFPTrunc(fv, fp_type(osz));
-              write_vn(*op.output, from_fp(fv, osz));
+              auto* out_fpt = fp_type(osz);
+              if (fv && out_fpt) {
+                if (isz < osz) fv = ir.CreateFPExt(fv, out_fpt);
+                else if (isz > osz) fv = ir.CreateFPTrunc(fv, out_fpt);
+                write_vn(*op.output, from_fp(fv, osz));
+              }
               break;
             }
-            case ghidra::CPUI_FLOAT_TRUNC:
+            case ghidra::CPUI_FLOAT_TRUNC: {
+              // Ghidra SLEIGH CPUI_FLOAT_TRUNC converts floating-point to signed integer
+              // (truncating toward zero, i.e., x86 CVTTSD2SI / CVTTSS2SI).
+              if (!op.output) break;
+              unsigned isz = op.inputs[0].size;
+              unsigned osz = op.output->size;
+              if (llvm::Value* fv = to_fp(read_vn(op.inputs[0]), isz)) {
+                auto* ity = llvm::Type::getIntNTy(*ctx_, osz * 8);
+                write_vn(*op.output, SymVal{ir.CreateFPToSI(fv, ity), std::nullopt});
+              }
+              break;
+            }
             case ghidra::CPUI_FLOAT_CEIL:
             case ghidra::CPUI_FLOAT_FLOOR:
             case ghidra::CPUI_FLOAT_ROUND: {
               if (!op.output) break;
               unsigned sz = op.output->size;
               llvm::Value* fv = to_fp(read_vn(op.inputs[0]), sz);
-              llvm::Intrinsic::ID iid = llvm::Intrinsic::nearbyint;
-              if (op.opcode == ghidra::CPUI_FLOAT_TRUNC) iid = llvm::Intrinsic::trunc;
-              else if (op.opcode == ghidra::CPUI_FLOAT_CEIL) iid = llvm::Intrinsic::ceil;
-              else if (op.opcode == ghidra::CPUI_FLOAT_FLOOR) iid = llvm::Intrinsic::floor;
-              llvm::Function* fn = llvm::Intrinsic::getDeclaration(mod_, iid, {fp_type(sz)});
-              write_vn(*op.output, from_fp(ir.CreateCall(fn, {fv}), sz));
+              auto* fpt = fp_type(sz);
+              if (fv && fpt) {
+                llvm::Intrinsic::ID iid = llvm::Intrinsic::nearbyint;
+                if (op.opcode == ghidra::CPUI_FLOAT_CEIL) iid = llvm::Intrinsic::ceil;
+                else if (op.opcode == ghidra::CPUI_FLOAT_FLOOR) iid = llvm::Intrinsic::floor;
+                llvm::Function* fn = llvm::Intrinsic::getDeclaration(mod_, iid, {fpt});
+                write_vn(*op.output, from_fp(ir.CreateCall(fn, {fv}), sz));
+              }
               break;
             }
             case ghidra::CPUI_FLOAT_NEG:
@@ -2604,15 +2756,18 @@ class ExplorerSession {
               if (!op.output) break;
               unsigned sz = op.output->size;
               llvm::Value* fv = to_fp(read_vn(op.inputs[0]), sz);
-              if (op.opcode == ghidra::CPUI_FLOAT_NEG) fv = ir.CreateFNeg(fv);
-              else {
-                llvm::Intrinsic::ID iid =
-                    op.opcode == ghidra::CPUI_FLOAT_ABS ? llvm::Intrinsic::fabs
-                                                       : llvm::Intrinsic::sqrt;
-                llvm::Function* fn = llvm::Intrinsic::getDeclaration(mod_, iid, {fp_type(sz)});
-                fv = ir.CreateCall(fn, {fv});
+              auto* fpt = fp_type(sz);
+              if (fv && fpt) {
+                if (op.opcode == ghidra::CPUI_FLOAT_NEG) fv = ir.CreateFNeg(fv);
+                else {
+                  llvm::Intrinsic::ID iid =
+                      op.opcode == ghidra::CPUI_FLOAT_ABS ? llvm::Intrinsic::fabs
+                                                         : llvm::Intrinsic::sqrt;
+                  llvm::Function* fn = llvm::Intrinsic::getDeclaration(mod_, iid, {fpt});
+                  fv = ir.CreateCall(fn, {fv});
+                }
+                write_vn(*op.output, from_fp(fv, sz));
               }
-              write_vn(*op.output, from_fp(fv, sz));
               break;
             }
             case ghidra::CPUI_FLOAT_ADD:
@@ -2623,11 +2778,13 @@ class ExplorerSession {
               unsigned sz = op.output->size;
               llvm::Value* a = to_fp(read_vn(op.inputs[0]), sz);
               llvm::Value* b = to_fp(read_vn(op.inputs[1]), sz);
-              if (op.opcode == ghidra::CPUI_FLOAT_ADD) a = ir.CreateFAdd(a, b);
-              else if (op.opcode == ghidra::CPUI_FLOAT_SUB) a = ir.CreateFSub(a, b);
-              else if (op.opcode == ghidra::CPUI_FLOAT_MULT) a = ir.CreateFMul(a, b);
-              else a = ir.CreateFDiv(a, b);
-              write_vn(*op.output, from_fp(a, sz));
+              if (a && b) {
+                if (op.opcode == ghidra::CPUI_FLOAT_ADD) a = ir.CreateFAdd(a, b);
+                else if (op.opcode == ghidra::CPUI_FLOAT_SUB) a = ir.CreateFSub(a, b);
+                else if (op.opcode == ghidra::CPUI_FLOAT_MULT) a = ir.CreateFMul(a, b);
+                else a = ir.CreateFDiv(a, b);
+                write_vn(*op.output, from_fp(a, sz));
+              }
               break;
             }
             case ghidra::CPUI_FLOAT_EQUAL:
@@ -2641,16 +2798,18 @@ class ExplorerSession {
               llvm::Value* b = (op.opcode == ghidra::CPUI_FLOAT_NAN)
                                    ? a
                                    : to_fp(read_vn(op.inputs[1]), sz);
-              llvm::CmpInst::Predicate pred = llvm::CmpInst::FCMP_OEQ;
-              if (op.opcode == ghidra::CPUI_FLOAT_NOTEQUAL) pred = llvm::CmpInst::FCMP_UNE;
-              else if (op.opcode == ghidra::CPUI_FLOAT_LESS) pred = llvm::CmpInst::FCMP_OLT;
-              else if (op.opcode == ghidra::CPUI_FLOAT_LESSEQUAL) pred =
-                  llvm::CmpInst::FCMP_OLE;
-              else if (op.opcode == ghidra::CPUI_FLOAT_NAN) pred = llvm::CmpInst::FCMP_UNO;
-              llvm::Value* c = ir.CreateFCmp(pred, a, b);
-              write_vn(*op.output,
-                       SymVal{ir.CreateZExt(c, llvm::Type::getIntNTy(*ctx_, op.output->size * 8)),
-                              std::nullopt});
+              if (a && b) {
+                llvm::CmpInst::Predicate pred = llvm::CmpInst::FCMP_OEQ;
+                if (op.opcode == ghidra::CPUI_FLOAT_NOTEQUAL) pred = llvm::CmpInst::FCMP_UNE;
+                else if (op.opcode == ghidra::CPUI_FLOAT_LESS) pred = llvm::CmpInst::FCMP_OLT;
+                else if (op.opcode == ghidra::CPUI_FLOAT_LESSEQUAL) pred =
+                    llvm::CmpInst::FCMP_OLE;
+                else if (op.opcode == ghidra::CPUI_FLOAT_NAN) pred = llvm::CmpInst::FCMP_UNO;
+                llvm::Value* c = ir.CreateFCmp(pred, a, b);
+                write_vn(*op.output,
+                         SymVal{ir.CreateZExt(c, llvm::Type::getIntNTy(*ctx_, op.output->size * 8)),
+                                std::nullopt});
+              }
               break;
             }
             default: {
@@ -2832,7 +2991,7 @@ class ExplorerSession {
       std::string aname = arenas_[i].name.empty() ? ("karyo_arena_" + std::to_string(i))
                                                   : sanitize_ident(arenas_[i].name);
       lm.promote_memory_arena(arenas_[i].base_va, static_cast<uint32_t>(arenas_[i].size), aname,
-                              /*zero_init=*/false);
+                              /*zero_init=*/true);
     }
 
     // Round 2: SROA on `%vmctx` & `%karyo_cstack` + GVN + DSE + MBA simplification
@@ -2888,6 +3047,8 @@ class ExplorerSession {
 
   std::unordered_map<VA, CachedBlock>& block_cache_;
   std::map<NodeKey, llvm::BasicBlock*> node_bb_;
+  std::map<NodeKey, std::vector<llvm::BasicBlock*>> node_fork_bbs_;
+  std::map<NodeKey, ConcreteDeps> node_cf_deps_;
   std::map<NodeKey, ConcolicState> node_entry_state_;
   std::map<NodeKey, std::map<NodeKey, ConcolicState>> incoming_edges_;
   std::map<NodeKey, std::set<NodeKey>> outgoing_edges_;

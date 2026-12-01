@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import shutil
-import re
 import struct
 import sys
 import time
@@ -163,8 +162,8 @@ def main() -> None:
         memcpy_hits[0]: ("memcpy", 3),
     }
 
-    def make_cfg(p, revisits: int) -> karyo.ConcolicConfig:
-        return karyo.ConcolicConfig(
+    batch_cfgs = [
+        karyo.ConcolicConfig(
             entry_va=p.start_va,
             func_name=f"sub_{p.start_va:x}",
             initial_regs={"RBP": ctx1},
@@ -192,80 +191,45 @@ def main() -> None:
                 custom_symbols=custom_syms,
             ),
             max_nodes=200000,
-            max_node_revisits=revisits,
+            max_node_revisits=16,
             optimize=True,
         )
+        for p in vm_protected_pdatas
+    ]
 
-    # Re-emitting a revisited node drops its old fork blocks and orphans paths already explored
-    # through it. Keep both variants: loops need re-emission, straight VM dispatches lose paths.
-    batch_cfgs = []
-    for p in vm_protected_pdatas:
-        batch_cfgs.append(make_cfg(p, 16))
-        batch_cfgs.append(make_cfg(p, 0))
-
-    print(f"[3] Starting dual-path concolic exploration across {len(vm_protected_pdatas)} VM functions ({len(batch_cfgs)} configs)...")
+    print(f"[3] Starting batch concolic exploration across ALL {len(batch_cfgs)} VM functions...")
     t_batch0 = time.perf_counter()
     with proj.experiment("devirt_all_aurastealer") as exp:
         batch_res = proj.explore_concolic_batch(batch_cfgs, overlay=devirt_ov)
-        chosen: list[karyo.ConcolicResult] = []
-
-        def block_count(r: karyo.ConcolicResult) -> int:
-            # Labels carry a trailing "; preds = ..." comment, so match the label prefix.
-            return sum(1 for line in r.ir.text.splitlines() if re.match(r"[A-Za-z0-9_.]+:", line))
-
-        def external_target_count(r: karyo.ConcolicResult) -> int:
-            hits = re.findall(
-                r"@(__karyo_va_[0-9a-fA-F]+|__karyo_iat_\w+|karyo\.call_indirect)",
-                r.ir.text,
-            )
-            return len(set(hits))
-
-        for i, p in enumerate(vm_protected_pdatas):
-            r_loop = batch_res[2 * i]
-            r_first = batch_res[2 * i + 1]
-            b_loop, b_first = block_count(r_loop), block_count(r_first)
-            n_loop, n_first = external_target_count(r_loop), external_target_count(r_first)
-            # Reviewer TODO: heuristic workaround for re-emission path loss. Prefer the variant
-            # that reaches more external targets. If both reach the same set, take the smaller
-            # graph to avoid duplicate over-exploration. With no external calls, take the larger
-            # graph so loop convergence is preserved.
-            if n_loop != n_first:
-                r = r_loop if n_loop > n_first else r_first
-            elif n_loop > 0:
-                r = r_loop if b_loop < b_first else r_first
-            else:
-                r = r_loop if b_loop > b_first else r_first
+        for p, r in zip(vm_protected_pdatas, batch_res):
             ok, err = r.ir.verify()
             if not ok:
                 print(f"Error: IR verification failed on {p.start_va:#x}: {err}", file=sys.stderr)
                 sys.exit(1)
-            r.ir._sync_workspace()
-            chosen.append(r)
-
         exp.commit("Devirtualized all AuraStealer VM functions")
     t_batch = time.perf_counter() - t_batch0
-    print(f"[3] Devirtualized and verified {len(chosen)} functions in {t_batch:.2f}s ({(t_batch/len(chosen))*1000:.1f}ms/fn avg).")
+    print(f"[3] Devirtualized and verified {len(batch_res)} functions in {t_batch:.2f}s ({(t_batch/len(batch_res))*1000:.1f}ms/fn avg).")
 
     # 4. Optional IR dumping
     if args.dump_ir:
         args.dump_ir.mkdir(parents=True, exist_ok=True)
-        for p, r in zip(vm_protected_pdatas, chosen):
+        for p, r in zip(vm_protected_pdatas, batch_res):
             ir_path = args.dump_ir / f"sub_{p.start_va:x}.ll"
             ir_path.write_text(r.ir.text)
-        print(f"[*] Dumped LLVM IR for {len(chosen)} functions to {args.dump_ir}")
+        print(f"[*] Dumped LLVM IR for {len(batch_res)} functions to {args.dump_ir}")
 
-    # 5. Optional binary patching (wipes dead VM handler region [vm_lo, vm_hi) with 0xCC)
+    # 5. Optional binary patching (wipes dead VM handler region [vm_lo, vm_hi) with 0xCC and patches in-place)
     patched_pe_candidate = None
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         print(f"[*] Emitting patched PE binary to {args.out}...")
-        # Karyo derives the wipe range from protected .pdata stubs by default.
         rep = proj.patch_binary(
             args.out,
-            functions=chosen,
+            functions=batch_res,
+            wipe_ranges=[(vm_lo, vm_hi - vm_lo)],
             extra_symbols={"memcpy": memcpy_hits[0], "memmove": memcpy_hits[0], "memset": memset_hits[0]},
         )
-        print(f"[*] Successfully wrote patched binary to {args.out}: {rep.to_dict()['karyo_section_size']} bytes in .karyo")
+        print(f"[*] Successfully wrote patched binary to {args.out}: {rep.to_dict()['karyo_section_size']} bytes placed at {rep.karyo_section_va:#x}")
         patched_pe_candidate = args.out
 
     # 6. Optional djb2 emulation equivalence check (against emitted patched PE on disk when --out is given!)
