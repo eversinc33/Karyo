@@ -1,5 +1,10 @@
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/emulator.hpp>
+#include <karyo/z3_engine.hpp>
+
+#include <atomic>
+#include <mutex>
+#include <thread>
 
 #include "opcodes.hh"
 
@@ -572,6 +577,65 @@ class ExplorerSession {
       }
     }
 
+    // Z3 bounded switch recovery for unresolved symbolic `BRANCHIND` sites:
+    // if `karyo.jump_indirect` was emitted, ask Z3 to enumerate feasible targets inside
+    // `exec_ranges_` and expand complete bounded jump tables into LLVM `SwitchInst`s.
+    if (mod_->getFunction("karyo.jump_indirect") != nullptr && !indirect_sites_.empty() &&
+        rep_.nodes_emitted < opts_.max_nodes) {
+      auto tsets = Z3Engine::enumerate_indirect_targets(*lm, &overlay_, /*max_targets=*/32,
+                                                        /*timeout_ms=*/1000);
+      bool expanded = false;
+      for (const auto& tset : tsets) {
+        if (!tset.complete || tset.targets.empty()) continue;
+        auto sit = indirect_sites_.find(tset.block_name);
+        if (sit == indirect_sites_.end()) continue;
+        bool all_exec = std::all_of(tset.targets.begin(), tset.targets.end(), [&](VA va) {
+          return in_va_ranges(va, exec_ranges_) && overlay_.is_mapped(va, 1);
+        });
+        if (!all_exec) continue;
+
+        auto& site = sit->second;
+        llvm::BasicBlock* bb = site.bb;
+        llvm::CallInst* jcall = site.call;
+        llvm::Value* target_val = jcall->getArgOperand(0);
+        // Remove `call @karyo.jump_indirect` and the trailing `ret`
+        if (auto* term = bb->getTerminator()) term->eraseFromParent();
+        jcall->eraseFromParent();
+
+        llvm::BasicBlock* def_bb =
+            llvm::BasicBlock::Create(*ctx_, bb->getName().str() + ".swdef", out_fn_);
+        llvm::IRBuilder<> dfb(def_bb);
+        dfb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
+
+        llvm::IRBuilder<> sb(bb);
+        llvm::SwitchInst* sw = sb.CreateSwitch(target_val, def_bb, tset.targets.size());
+        for (VA tgt_va : tset.targets) {
+          llvm::BasicBlock* case_bb = llvm::BasicBlock::Create(
+              *ctx_, bb->getName().str() + ".case_" + std::to_string(tgt_va), out_fn_);
+          llvm::IRBuilder<> cb(case_bb);
+          enqueue_target(site.from_nk, tgt_va, site.st, cb);
+          sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
+        }
+        expanded = true;
+      }
+      if (expanded) {
+        while (!worklist_.empty() && rep_.nodes_emitted < opts_.max_nodes) {
+          NodeKey nk = worklist_.front();
+          worklist_.pop_front();
+          in_queue_.erase(nk);
+          if (nk.vpc != 0) seen_vpcs_.insert(nk.vpc);
+          emit_node(nk);
+        }
+        rep_.unique_vstates = static_cast<uint32_t>(seen_vpcs_.size());
+        for (auto& BB : *out_fn_) {
+          if (!BB.getTerminator()) {
+            llvm::IRBuilder<> tb(&BB);
+            tb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
+          }
+        }
+      }
+    }
+
     if (opts_.optimize) {
       run_three_round_optimization(*lm);
     }
@@ -751,17 +815,20 @@ class ExplorerSession {
       if (it == reg_by_name_.end() || arg_idx >= out_fn_->arg_size()) return;
       auto [off, sz] = it->second;
       st.reg_known.mark(off, sz, false);
-      eb.CreateStore(out_fn_->getArg(arg_idx),
-                     eb.CreateInBoundsGEP(i8_ty, out_regs_, eb.getInt64(off)));
+      llvm::Value* arg_v = out_fn_->getArg(arg_idx);
+      if (sz > ptr_bytes_) {
+        arg_v = eb.CreateZExt(arg_v, llvm::Type::getIntNTy(*ctx_, sz * 8));
+      }
+      eb.CreateStore(arg_v, eb.CreateInBoundsGEP(i8_ty, out_regs_, eb.getInt64(off)));
     };
 
     for (const auto& sr : sym_regs) {
       std::string up = to_upper_ascii(sr);
       if (arch_ == Arch::X86_64) {
-        if (up == "RCX") { bind_arg_reg("RCX", 0); continue; }
-        if (up == "RDX") { bind_arg_reg("RDX", 1); continue; }
-        if (up == "R8")  { bind_arg_reg("R8", 2);  continue; }
-        if (up == "R9")  { bind_arg_reg("R9", 3);  continue; }
+        if (up == "RCX" || up == "XMM0") { bind_arg_reg(up.c_str(), 0); continue; }
+        if (up == "RDX" || up == "XMM1") { bind_arg_reg(up.c_str(), 1); continue; }
+        if (up == "R8"  || up == "XMM2") { bind_arg_reg(up.c_str(), 2); continue; }
+        if (up == "R9"  || up == "XMM3") { bind_arg_reg(up.c_str(), 3); continue; }
       } else {
         if (up == "ECX") { bind_arg_reg("ECX", 0); continue; }
         if (up == "EDX") { bind_arg_reg("EDX", 1); continue; }
@@ -1363,7 +1430,14 @@ class ExplorerSession {
         cit != opts_.call_boundary.custom_symbols.end()) {
       out_sym = cit->second.first;
       out_arity = cit->second.second;
-      if (arch_ == Arch::X86) out_stdcall_pop = win32_stdcall_pop_bytes(out_sym);
+      if (arch_ == Arch::X86) {
+        if (auto pit = opts_.call_boundary.custom_stdcall_pops.find(target);
+            pit != opts_.call_boundary.custom_stdcall_pops.end()) {
+          out_stdcall_pop = pit->second;
+        } else {
+          out_stdcall_pop = win32_stdcall_pop_bytes(out_sym);
+        }
+      }
       return TargetKind::ExternalCall;
     }
 
@@ -1693,7 +1767,9 @@ class ExplorerSession {
         }
         auto* jty = llvm::FunctionType::get(ir.getVoidTy(), {iptr_ty, iptr_ty}, false);
         auto jfn = mod_->getOrInsertFunction("karyo.jump_indirect", jty);
-        ir.CreateCall(jfn, {target_sv.ir, llvm::ConstantInt::get(iptr_ty, nk.addr)});
+        auto* jcall = ir.CreateCall(jfn, {target_sv.ir, llvm::ConstantInt::get(iptr_ty, nk.addr)});
+        llvm::BasicBlock* jbb = ir.GetInsertBlock();
+        indirect_sites_[jbb->getName().str()] = JumpIndirectSite{jcall, jbb, nk, s.st};
         ir.CreateRet(load_reg_arg(s, ret_reg_name_.c_str(), ir));
         break;
       }
@@ -2983,6 +3059,13 @@ class ExplorerSession {
   std::set<NodeKey> in_queue_;
   std::unordered_set<VA> seen_vpcs_;
 
+  struct JumpIndirectSite {
+    llvm::CallInst* call = nullptr;
+    llvm::BasicBlock* bb = nullptr;
+    NodeKey from_nk;
+    ConcolicState st;
+  };
+  std::unordered_map<std::string, JumpIndirectSite> indirect_sites_;
   ConcolicReport rep_;
 };
 
@@ -3046,11 +3129,53 @@ std::vector<ConcolicReport> ConcolicExplorer::explore_batch(
     }
   }
   impl_->sync_overlay(overlay);
-  std::vector<ConcolicReport> out;
-  out.reserve(batch_opts.size());
-  for (const auto& opts : batch_opts) {
-    ExplorerSession session(image_, disasm_, sleigh_, overlay, opts, impl_->block_cache);
-    out.push_back(session.run());
+  const size_t n = batch_opts.size();
+  std::vector<ConcolicReport> out(n);
+  if (n <= 1) {
+    if (n == 1) {
+      ExplorerSession session(image_, disasm_, sleigh_, overlay, batch_opts[0], impl_->block_cache);
+      out[0] = session.run();
+    }
+    return out;
+  }
+
+  unsigned hw = std::thread::hardware_concurrency();
+  size_t num_workers = std::min<size_t>(n, std::min<size_t>(8, hw ? hw : 4));
+  std::vector<std::unordered_map<VA, CachedBlock>> worker_caches(num_workers);
+  for (size_t w = 0; w < num_workers; ++w) {
+    worker_caches[w] = impl_->block_cache;
+  }
+
+  std::atomic<size_t> next_idx{0};
+  std::exception_ptr first_err;
+  std::mutex err_mu;
+  std::vector<std::thread> threads;
+  threads.reserve(num_workers);
+
+  for (size_t w = 0; w < num_workers; ++w) {
+    threads.emplace_back([&, w]() {
+      try {
+        SleighEngine worker_sleigh(image_.arch());
+        auto& wcache = worker_caches[w];
+        while (true) {
+          size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= n) break;
+          ExplorerSession session(image_, disasm_, worker_sleigh, overlay, batch_opts[idx], wcache);
+          out[idx] = session.run();
+        }
+      } catch (...) {
+        std::lock_guard<std::mutex> lk(err_mu);
+        if (!first_err) first_err = std::current_exception();
+      }
+    });
+  }
+  for (auto& t : threads) t.join();
+  if (first_err) std::rethrow_exception(first_err);
+
+  for (auto& wcache : worker_caches) {
+    for (auto& [va, cb] : wcache) {
+      impl_->block_cache.try_emplace(va, std::move(cb));
+    }
   }
   return out;
 }

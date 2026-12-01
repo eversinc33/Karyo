@@ -317,7 +317,7 @@ class CallBoundarySpec:
     vm_ranges: Sequence[tuple[int, int]] = ()
     native_call_ranges: Sequence[tuple[int, int]] = ()
     noop_vas: Sequence[int] = ()
-    custom_symbols: Dict[int, tuple[str, int]] = field(default_factory=dict)
+    custom_symbols: Dict[int, tuple[str, int] | tuple[str, int, int]] = field(default_factory=dict)
     force_succ: Dict[int, int] = field(default_factory=dict)
     stack_out_param_sync_bytes: int = 32
     custom_call_fn: Optional[Callable[[ConcolicStateProxy, int], Optional[tuple[str, int]]]] = None
@@ -333,7 +333,14 @@ class CallBoundarySpec:
             "vm_ranges": [(int(lo), int(hi)) for lo, hi in self.vm_ranges],
             "native_call_ranges": [(int(lo), int(hi)) for lo, hi in self.native_call_ranges],
             "noop_vas": [int(v) for v in self.noop_vas],
-            "custom_symbols": {int(k): (str(v[0]), int(v[1])) for k, v in self.custom_symbols.items()},
+            "custom_symbols": {
+                int(k): (
+                    (str(v[0]), int(v[1]), int(v[2]))
+                    if len(v) >= 3
+                    else (str(v[0]), int(v[1]))
+                )
+                for k, v in self.custom_symbols.items()
+            },
             "force_succ": {int(k): int(v) for k, v in self.force_succ.items()},
             "stack_out_param_sync_bytes": int(self.stack_out_param_sync_bytes),
             "custom_call_fn": wrapped_call_fn,

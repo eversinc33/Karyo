@@ -158,6 +158,9 @@ struct CallBoundarySpec {
   /// Explicit callee overrides `target_va -> (symbol_name, arity)`.
   std::unordered_map<VA, std::pair<std::string, int>> custom_symbols;
 
+  /// Optional 32-bit x86 stdcall callee stack-pop bytes per target VA (e.g. `16` for 4-arg stdcall).
+  std::unordered_map<VA, uint32_t> custom_stdcall_pops;
+
   /// Optional forced control-flow overrides `block_va -> target_va`.
   std::unordered_map<VA, VA> force_succ;
 

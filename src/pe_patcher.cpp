@@ -892,14 +892,17 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     throw std::runtime_error("PEPatcher: karyo_buf size exceeds chosen wipe range available space");
   }
 
-  // Add DIR64 relocations for raw `mov r64, imm64` image addresses in `.karyo`. LLVM emits
-  // these for constant global pointers; without DIR64 the code breaks if the image is relocated.
+  // Add DIR64 (x64) / HIGHLOW (x86) base relocations for absolute image addresses in COFF code
+  // sections so patched functions remain ASLR-safe when the image is rebased.
   std::unordered_set<uint32_t> reloc_rvas;
   for (const auto& [rva, _] : new_base_relocs) reloc_rvas.insert(rva);
   const uint64_t image_end = image_base + pe->virtual_size();
-  if (arch == Arch::X86_64) {
+  {
     ZydisDecoder dec;
-    ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    ZydisDecoderInit(
+        &dec,
+        arch == Arch::X86_64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
+        arch == Arch::X86_64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
     for (const auto& lay : layouts) {
       for (const llvm::object::SectionRef& sec : lay.coff->sections()) {
         const auto* csec = lay.coff->getCOFFSection(sec);
@@ -913,15 +916,47 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         while (pos < sec_sz) {
           ZydisDecodedInstruction ins;
           ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-          if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, karyo_buf.data() + sec_off + pos, sec_sz - pos, &ins, ops))) {
-            if (ins.mnemonic == ZYDIS_MNEMONIC_MOV && ins.operand_count_visible >= 2 &&
-                ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].size == 64 && ins.raw.imm[0].size == 64) {
-              uint64_t imm = ops[1].imm.value.u;
-              if (imm >= image_base && imm < image_end) {
-                size_t imm_off = sec_off + pos + ins.raw.imm[0].offset;
-                uint32_t rva = static_cast<uint32_t>((karyo_va + imm_off) - image_base);
-                if (reloc_rvas.insert(rva).second) {
-                  new_base_relocs.emplace_back(rva, LIEF::PE::RelocationEntry::BASE_TYPES::DIR64);
+          if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, karyo_buf.data() + sec_off + pos,
+                                                  sec_sz - pos, &ins, ops))) {
+            if (arch == Arch::X86_64) {
+              if (ins.mnemonic == ZYDIS_MNEMONIC_MOV && ins.operand_count_visible >= 2 &&
+                  ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].size == 64 &&
+                  ins.raw.imm[0].size == 64) {
+                uint64_t imm = ops[1].imm.value.u;
+                if (imm >= image_base && imm < image_end) {
+                  size_t imm_off = sec_off + pos + ins.raw.imm[0].offset;
+                  uint32_t rva = static_cast<uint32_t>((karyo_va + imm_off) - image_base);
+                  if (reloc_rvas.insert(rva).second) {
+                    new_base_relocs.emplace_back(rva,
+                                                 LIEF::PE::RelocationEntry::BASE_TYPES::DIR64);
+                  }
+                }
+              }
+            } else if (image_base >= 0x10000) {
+              for (uint8_t oi = 0; oi < ins.operand_count_visible; ++oi) {
+                if (ops[oi].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                    !ops[oi].imm.is_relative && ins.raw.imm[0].size == 32) {
+                  uint64_t imm = ops[oi].imm.value.u & 0xFFFFFFFFULL;
+                  if (imm >= image_base && imm < image_end) {
+                    size_t imm_off = sec_off + pos + ins.raw.imm[0].offset;
+                    uint32_t rva = static_cast<uint32_t>((karyo_va + imm_off) - image_base);
+                    if (reloc_rvas.insert(rva).second) {
+                      new_base_relocs.emplace_back(
+                          rva, LIEF::PE::RelocationEntry::BASE_TYPES::HIGHLOW);
+                    }
+                  }
+                } else if (ops[oi].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                           ops[oi].mem.base == ZYDIS_REGISTER_NONE &&
+                           ops[oi].mem.disp.has_displacement && ins.raw.disp.size == 32) {
+                  uint64_t disp_u = static_cast<uint64_t>(ops[oi].mem.disp.value) & 0xFFFFFFFFULL;
+                  if (disp_u >= image_base && disp_u < image_end) {
+                    size_t disp_off = sec_off + pos + ins.raw.disp.offset;
+                    uint32_t rva = static_cast<uint32_t>((karyo_va + disp_off) - image_base);
+                    if (reloc_rvas.insert(rva).second) {
+                      new_base_relocs.emplace_back(
+                          rva, LIEF::PE::RelocationEntry::BASE_TYPES::HIGHLOW);
+                    }
+                  }
                 }
               }
             }
@@ -986,6 +1021,11 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
             LIEF::PE::RelocationEntry(0, LIEF::PE::RelocationEntry::BASE_TYPES::ABS));
       }
       pe->add_relocation(block);
+    }
+    // Remove the stale original `.reloc` section so LIEF Builder emits one merged `.reloc`
+    // section instead of appending a duplicate `.reloc` section.
+    while (pe->get_section(".reloc") != nullptr) {
+      pe->remove_section(".reloc", false);
     }
     report.base_relocations_added = static_cast<uint32_t>(new_base_relocs.size());
     bcfg.relocations = true;

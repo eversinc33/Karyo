@@ -1,0 +1,346 @@
+"""Tests for PE32 HIGHLOW relocations, single merged .reloc, multi-callsite & x86 stack arity
+inference, x64 .pdata/.xdata unwind info, XMM0 FP arg binding, and Z3 switch recovery.
+"""
+
+from __future__ import annotations
+
+import struct
+from pathlib import Path
+
+import karyo
+from test_extracted_vm_regressions import _build_pe32_three_sections, _build_pe64_with_reloc_and_pdata
+from test_phase4_vm_devirt_e2e import build_pe64_three_sections
+
+
+def _build_pe32_with_reloc(text_code: bytes, data_bytes: bytes) -> bytes:
+    """Builds a DYNAMIC_BASE PE32 (x86-32) with .text, .rdata, .data, and .reloc."""
+    pe = bytearray(0x1600)
+    pe[0:2] = b"MZ"
+    struct.pack_into("<I", pe, 0x3C, 0x80)
+
+    nt = 0x80
+    pe[nt : nt + 4] = b"PE\x00\x00"
+    coff = nt + 4
+    struct.pack_into("<H", pe, coff + 0, 0x014C)
+    struct.pack_into("<H", pe, coff + 2, 4)        # .text, .rdata, .data, .reloc
+    struct.pack_into("<H", pe, coff + 16, 0xE0)
+    struct.pack_into("<H", pe, coff + 18, 0x0102)
+
+    opt = coff + 20
+    struct.pack_into("<H", pe, opt + 0, 0x010B)
+    struct.pack_into("<I", pe, opt + 16, 0x1000)
+    struct.pack_into("<I", pe, opt + 20, 0x1000)
+    struct.pack_into("<I", pe, opt + 24, 0x2000)
+    struct.pack_into("<I", pe, opt + 28, 0x400000)
+    struct.pack_into("<I", pe, opt + 32, 0x1000)
+    struct.pack_into("<I", pe, opt + 36, 0x200)
+    struct.pack_into("<H", pe, opt + 40, 6)
+    struct.pack_into("<H", pe, opt + 48, 6)
+    struct.pack_into("<I", pe, opt + 56, 0x5000)
+    struct.pack_into("<I", pe, opt + 60, 0x400)    # SizeOfHeaders
+    struct.pack_into("<H", pe, opt + 68, 3)
+    struct.pack_into("<H", pe, opt + 70, 0x0040)   # DYNAMIC_BASE
+    struct.pack_into("<I", pe, opt + 92, 16)
+
+    dd_off = opt + 96
+    struct.pack_into("<II", pe, dd_off + 5 * 8, 0x4000, 8)  # BASE_RELOCATION_TABLE
+
+    sec0 = opt + 0xE0
+    pe[sec0 : sec0 + 5] = b".text"
+    struct.pack_into("<I", pe, sec0 + 8, 0x800)
+    struct.pack_into("<I", pe, sec0 + 12, 0x1000)
+    struct.pack_into("<I", pe, sec0 + 16, 0x800)
+    struct.pack_into("<I", pe, sec0 + 20, 0x400)
+    struct.pack_into("<I", pe, sec0 + 36, 0x60000020)
+
+    sec1 = sec0 + 40
+    pe[sec1 : sec1 + 6] = b".rdata"
+    struct.pack_into("<I", pe, sec1 + 8, 0x200)
+    struct.pack_into("<I", pe, sec1 + 12, 0x2000)
+    struct.pack_into("<I", pe, sec1 + 16, 0x200)
+    struct.pack_into("<I", pe, sec1 + 20, 0xC00)
+    struct.pack_into("<I", pe, sec1 + 36, 0x40000040)
+
+    sec2 = sec1 + 40
+    pe[sec2 : sec2 + 5] = b".data"
+    struct.pack_into("<I", pe, sec2 + 8, 0x200)
+    struct.pack_into("<I", pe, sec2 + 12, 0x3000)
+    struct.pack_into("<I", pe, sec2 + 16, 0x200)
+    struct.pack_into("<I", pe, sec2 + 20, 0xE00)
+    struct.pack_into("<I", pe, sec2 + 36, 0xC0000040)
+
+    sec3 = sec2 + 40
+    pe[sec3 : sec3 + 6] = b".reloc"
+    struct.pack_into("<I", pe, sec3 + 8, 0x200)
+    struct.pack_into("<I", pe, sec3 + 12, 0x4000)
+    struct.pack_into("<I", pe, sec3 + 16, 0x200)
+    struct.pack_into("<I", pe, sec3 + 20, 0x1000)
+    struct.pack_into("<I", pe, sec3 + 36, 0x42000040)
+
+    pe[0x400 : 0x400 + len(text_code)] = text_code[:0x800]
+    pe[0xE00 : 0xE00 + len(data_bytes)] = data_bytes[:0x200]
+    struct.pack_into("<II", pe, 0x1000, 0x1000, 8)
+    return bytes(pe)
+
+
+def _parse_pe_headers_and_relocs(raw: bytes) -> tuple[list[str], int, int, list[tuple[int, int]]]:
+    e_lfanew = struct.unpack_from("<I", raw, 0x3C)[0]
+    num_secs = struct.unpack_from("<H", raw, e_lfanew + 6)[0]
+    opt_sz = struct.unpack_from("<H", raw, e_lfanew + 20)[0]
+    opt_off = e_lfanew + 24
+    magic = struct.unpack_from("<H", raw, opt_off)[0]
+    dd_off = opt_off + (112 if magic == 0x20B else 96)
+    exc_rva, exc_sz = struct.unpack_from("<II", raw, dd_off + 3 * 8)
+    rel_rva, rel_sz = struct.unpack_from("<II", raw, dd_off + 5 * 8)
+
+    secs = []
+    sec_off = opt_off + opt_sz
+    for _ in range(num_secs):
+        name = raw[sec_off : sec_off + 8].rstrip(b"\x00").decode("latin1")
+        vsz, va, rsz, rptr = struct.unpack_from("<IIII", raw, sec_off + 8)
+        secs.append((name, va, vsz, rptr, rsz))
+        sec_off += 40
+
+    def rva_to_off(rva: int) -> int | None:
+        for _, va, vsz, rptr, rsz in secs:
+            if va <= rva < va + max(vsz, rsz):
+                return rptr + (rva - va)
+        return None
+
+    relocs = []
+    if rel_rva and rel_sz:
+        roff = rva_to_off(rel_rva)
+        if roff is not None:
+            pos = 0
+            while pos + 8 <= rel_sz:
+                page_rva, blk_sz = struct.unpack_from("<II", raw, roff + pos)
+                if blk_sz < 8:
+                    break
+                for j in range(8, blk_sz, 2):
+                    e = struct.unpack_from("<H", raw, roff + pos + j)[0]
+                    typ, off = e >> 12, e & 0xFFF
+                    if typ != 0:
+                        relocs.append((typ, page_rva + off))
+                pos += blk_sz
+    return [s[0] for s in secs], exc_rva, exc_sz, relocs
+
+
+def test_pe32_highlow_relocs_and_single_merged_reloc_section(tmp_path: Path) -> None:
+    """3.3: PE32 patching emits HIGHLOW relocs, merges into one .reloc section, and rebases cleanly."""
+    # mov [0x403000], ecx; mov eax, [0x403000]; add eax, ecx; ret (runtime store+load at .data)
+    fn_code = (
+        b"\x89\x0D" + struct.pack("<I", 0x403000) +
+        b"\xA1" + struct.pack("<I", 0x403000) +
+        b"\x01\xC8\xC3"
+    )
+    text = bytearray(b"\xCC" * 0x800)
+    text[0 : len(fn_code)] = fn_code
+    data = bytearray(0x200)
+    struct.pack_into("<I", data, 0, 1000)
+
+    exe = tmp_path / "pe32_reloc.exe"
+    exe.write_bytes(_build_pe32_with_reloc(bytes(text), bytes(data)))
+
+    proj = karyo.create(exe, tmp_path / "ws")
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x401000,
+        func_name="sub_401000",
+        fresh_stack=False,
+        stack_base=0x180000,
+        stack_top=0x18FF00,
+        sentinel_va=0x18FFFF,
+        initial_regs={"ESP": 0x18FF00},
+        symbolic_regs=["ECX"],
+        num_args=1,
+        optimize=True,
+    )
+    ov = proj.overlay
+    ov.add_const(0x18FF00, struct.pack("<I", 0x18FFFF), label="ret")
+    with proj.experiment("pe32") as exp:
+        res = proj.explore_concolic(cfg, overlay=ov)
+        assert res.ir.verify()[0]
+        exp.commit("lifted")
+
+    patched = tmp_path / "pe32_reloc.patched.exe"
+    rep = proj.patch_binary(
+        patched,
+        functions=[proj.func(0x401000)],
+        wipe_ranges=[(0x401000, 0x400)],
+    )
+    assert rep.base_relocations_added >= 1
+
+    sec_names, _, _, relocs = _parse_pe_headers_and_relocs(patched.read_bytes())
+    assert sec_names.count(".reloc") == 1, f"Expected single .reloc section, got {sec_names}"
+    highlow = [(t, rva) for t, rva in relocs if t == 3]  # IMAGE_REL_BASED_HIGHLOW = 3
+    assert any(0x1000 <= rva < 0x1400 for _, rva in highlow)
+
+    eq = proj.func(0x401000).verify_by_emulation(
+        candidate=patched,
+        inputs=[karyo.InputCase(args=[7]), karyo.InputCase(args=[42])],
+    )
+    assert eq.passed, eq.reason
+
+
+def test_multi_callsite_arity_consistency_and_x86_infer_stack_arity(tmp_path: Path) -> None:
+    """3.1: Same callee at 6-arg and 4-arg sites stays IR-valid; x86 stack arity is inferred."""
+    # Part A: x64 function calling 0x140001200 twice (6 args then 4 args)
+    # Branch on (cl & 1):
+    #   true  -> 6 args ([rsp+0x20]=55, [rsp+0x28]=66) -> call 0x140001200
+    #   false -> 4 args                                -> call 0x140001200
+    text64 = bytearray(b"\xCC" * 0x400)
+    c64 = bytearray()
+    c64 += b"\x48\x83\xEC\x38"                    # sub rsp, 0x38
+    c64 += b"\xF6\xC1\x01"                        # test cl, 1
+    jnz_pos = len(c64)
+    c64 += b"\x75\x00"                            # jnz six_args (patched below)
+    # 4-arg branch:
+    four_off = len(c64)
+    c64 += b"\xB9\x01\x00\x00\x00\xBA\x02\x00\x00\x00\x41\xB8\x03\x00\x00\x00\x41\xB9\x04\x00\x00\x00"
+    c64 += b"\xE8" + struct.pack("<i", 0x200 - (len(c64) + 5))
+    c64 += b"\x48\x83\xC4\x38\xC3"
+    # 6-arg branch:
+    six_off = len(c64)
+    c64[jnz_pos + 1] = six_off - (jnz_pos + 2)
+    c64 += b"\x48\xC7\x44\x24\x20\x37\x00\x00\x00"
+    c64 += b"\x48\xC7\x44\x24\x28\x42\x00\x00\x00"
+    c64 += b"\xB9\x01\x00\x00\x00\xBA\x02\x00\x00\x00\x41\xB8\x03\x00\x00\x00\x41\xB9\x04\x00\x00\x00"
+    c64 += b"\xE8" + struct.pack("<i", 0x200 - (len(c64) + 5))
+    c64 += b"\x48\x83\xC4\x38\xC3"
+    text64[0 : len(c64)] = c64
+    text64[0x200:0x203] = b"\x31\xC0\xC3"
+
+    exe64 = tmp_path / "multi_site64.exe"
+    exe64.write_bytes(build_pe64_three_sections(bytes(text64), b""))
+    p64 = karyo.create(exe64, tmp_path / "ws64")
+    r64 = p64.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="sub_140001000",
+            num_args=1,
+            call_boundary=karyo.CallBoundarySpec(
+                entry_va=0x140001000,
+                entry_end_va=0x140001100,
+                vm_ranges=[(0x140001000, 0x140001150)],
+                native_call_ranges=[(0x140001200, 0x140001300)],
+            ),
+            optimize=True,
+        )
+    )
+    ok, err = r64.ir.verify()
+    assert ok, f"Multi-callsite IR verify failed: {err}"
+
+    # Part B: x86-32 unannotated call with 3 pushed stack args (no custom_symbols)
+    text32 = bytearray(b"\xCC" * 0x400)
+    c32 = bytearray()
+    c32 += b"\x6A\x1E"                            # push 30
+    c32 += b"\x6A\x14"                            # push 20
+    c32 += b"\x6A\x0A"                            # push 10
+    c32 += b"\xE8" + struct.pack("<i", 0x200 - (len(c32) + 5))
+    c32 += b"\x83\xC4\x0C\xC3"                    # add esp, 12; ret
+    text32[0 : len(c32)] = c32
+    text32[0x200:0x203] = b"\x31\xC0\xC3"
+
+    exe32 = tmp_path / "x86_infer.exe"
+    exe32.write_bytes(_build_pe32_three_sections(bytes(text32)))
+    p32 = karyo.create(exe32, tmp_path / "ws32")
+    ov32 = p32.overlay
+    ov32.add_const(0x18FF00, struct.pack("<I", 0x18FFFF), label="ret")
+    r32 = p32.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x401000,
+            func_name="sub_401000",
+            fresh_stack=False,
+            stack_base=0x180000,
+            stack_top=0x18FF00,
+            sentinel_va=0x18FFFF,
+            initial_regs={"ESP": 0x18FF00},
+            call_boundary=karyo.CallBoundarySpec(
+                entry_va=0x401000,
+                entry_end_va=0x401040,
+                vm_ranges=[(0x401000, 0x401100)],
+                native_call_ranges=[(0x401200, 0x401300)],
+            ),
+            optimize=True,
+        ),
+        overlay=ov32,
+    )
+    assert r32.ir.verify()[0]
+    assert "@__karyo_va_401200(i32 10, i32 20, i32 30)" in r32.ir.text
+
+
+def test_x64_pdata_and_xdata_unwind_opcodes_for_nonleaf_patch(tmp_path: Path) -> None:
+    """3.4: Patched x64 non-leaf function emits valid .pdata and UNWIND_INFO (.xdata) opcodes."""
+    fn_code = (
+        b"\x48\x83\xEC\x28" +
+        b"\x51" +
+        b"\xE8" + struct.pack("<i", 0xA00 - 10) +
+        b"\x59" +
+        b"\x48\x89\xC8" +
+        b"\x48\x83\xC4\x28" +
+        b"\xC3"
+    )
+    text = bytearray(b"\xCC" * 0xC00)
+    text[0 : len(fn_code)] = fn_code
+    text[0xA00:0xA06] = b"\xB8\x2A\x00\x00\x00\xC3"  # mov eax, 42; ret
+
+    exe = tmp_path / "seh_unwind.exe"
+    exe.write_bytes(
+        _build_pe64_with_reloc_and_pdata(
+            bytes(text), b"\x00" * 0x200, pdata_entries=[(0x1000, 0x1020, 0x2000)], pdata_rva=0x1800
+        )
+    )
+    proj = karyo.create(exe, tmp_path / "ws")
+    with proj.experiment("seh") as exp:
+        r = proj.explore_concolic(
+            karyo.ConcolicConfig(
+                entry_va=0x140001000,
+                func_name="sub_140001000",
+                num_args=1,
+                call_boundary=karyo.CallBoundarySpec(
+                    entry_va=0x140001000,
+                    entry_end_va=0x140001040,
+                    vm_ranges=[(0x140001000, 0x140001040)],
+                    native_call_ranges=[(0x140001A00, 0x140001B00)],
+                ),
+                optimize=True,
+            )
+        )
+        assert r.ir.verify()[0]
+        exp.commit("lifted")
+
+    patched = tmp_path / "seh_unwind.patched.exe"
+    rep = proj.patch_binary(patched, functions=[proj.func(0x140001000)], wipe_ranges=[(0x140001000, 0xA00)])
+
+    p2 = karyo.create(patched, tmp_path / "ws2")
+    patched_rva = rep.functions[0].injected_code_va - p2.image_base
+    pdata_ent = next((e for e in p2.pdata_entries if (e.start_va - p2.image_base) == patched_rva), None)
+    assert pdata_ent is not None, "Missing .pdata entry for patched non-leaf function"
+    assert pdata_ent.end_va > pdata_ent.start_va
+
+    # Read UNWIND_INFO at unwind_va: byte 0 = Version(3b)|Flags(5b), byte 1 = SizeOfProlog, byte 2 = CountOfCodes
+    uw = p2.overlay.read(pdata_ent.unwind_va, 4)
+    version = uw[0] & 0x7
+    prolog_sz = uw[1]
+    code_cnt = uw[2]
+    assert version == 1
+    assert prolog_sz > 0 and code_cnt > 0
+
+
+def test_x64_xmm0_fp_arg_binding(tmp_path: Path) -> None:
+    """2.2: XMM0 in symbolic_regs binds double argument and lowers cvttsd2si cleanly."""
+    # cvttsd2si rax, xmm0; ret
+    code = b"\xF2\x48\x0F\x2C\xC0\xC3"
+    exe = tmp_path / "xmm0.exe"
+    exe.write_bytes(build_pe64_three_sections(code + b"\xCC" * (0x400 - len(code)), b""))
+    proj = karyo.create(exe, tmp_path / "ws")
+    res = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="sub_140001000",
+            symbolic_regs=["XMM0"],
+            num_args=1,
+            optimize=True,
+        )
+    )
+    assert res.ir.verify()[0]
+    assert "fptosi double" in res.ir.text

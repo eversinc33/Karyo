@@ -94,9 +94,9 @@ def main():
             if data and len(data) == 4:
                 target_va = struct.unpack("<I", data)[0]
                 if func_name == "GetTickCount":
-                    custom_symbols[target_va] = ("GetTickCount", 0)
+                    custom_symbols[target_va] = ("GetTickCount", 0, 0)
                 elif func_name == "MessageBoxW":
-                    custom_symbols[target_va] = ("MessageBoxW", 4)
+                    custom_symbols[target_va] = ("MessageBoxW", 4, 16)
 
     # Add sub_401000 swprintf_s wrapper
     custom_symbols[0x401000] = ("sub_401000", 4)

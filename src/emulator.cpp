@@ -293,54 +293,7 @@ uint32_t win32_stdcall_pop_bytes(const std::string& raw_name) {
       return static_cast<uint32_t>(std::stoul(name.substr(at + 1)));
     }
   }
-
-  static const std::unordered_map<std::string, uint32_t> kStdcallBytes = {
-      // 0-arg stdcall
-      {"GetLastError", 0}, {"GetCurrentProcess", 0}, {"GetCurrentProcessId", 0},
-      {"GetCurrentThread", 0}, {"GetCurrentThreadId", 0}, {"GetTickCount", 0},
-      {"GetCommandLineA", 0}, {"GetCommandLineW", 0}, {"IsDebuggerPresent", 0},
-      {"GetProcessHeap", 0}, {"CoUninitialize", 0},
-      // 1-arg (4 bytes)
-      {"ExitProcess", 4}, {"GetSystemMetrics", 4}, {"Sleep", 4}, {"CloseHandle", 4},
-      {"LoadLibraryA", 4}, {"LoadLibraryW", 4}, {"FreeLibrary", 4},
-      {"GetModuleHandleA", 4}, {"GetModuleHandleW", 4}, {"LocalFree", 4}, {"GlobalFree", 4},
-      {"GlobalLock", 4}, {"GlobalUnlock", 4}, {"SetLastError", 4}, {"TlsGetValue", 4},
-      {"EncodePointer", 4}, {"DecodePointer", 4}, {"InitializeCriticalSection", 4},
-      {"EnterCriticalSection", 4}, {"LeaveCriticalSection", 4}, {"DeleteCriticalSection", 4},
-      {"CoInitialize", 4}, {"FindClose", 4}, {"RegCloseKey", 4}, {"InternetCloseHandle", 4},
-      {"DeleteFileA", 4}, {"DeleteFileW", 4}, {"GetFileSize", 8},
-      // 2-arg (8 bytes)
-      {"GetProcAddress", 8}, {"GetAdaptersInfo", 8}, {"TlsSetValue", 8}, {"CoInitializeEx", 8},
-      {"CreateDirectoryA", 8}, {"CreateDirectoryW", 8}, {"FindFirstFileA", 8},
-      {"FindFirstFileW", 8}, {"FindNextFileA", 8}, {"FindNextFileW", 8},
-      {"SetFilePointer", 16}, {"CryptReleaseContext", 8}, {"CryptDestroyHash", 4},
-      {"CryptDestroyKey", 4},
-      // 3-arg (12 bytes)
-      {"HeapAlloc", 12}, {"HeapFree", 12}, {"VirtualFree", 12}, {"OpenProcess", 12},
-      {"ExpandEnvironmentStringsA", 12}, {"ExpandEnvironmentStringsW", 12},
-      {"GetModuleFileNameA", 12}, {"GetModuleFileNameW", 12},
-      {"GetEnvironmentVariableA", 12}, {"GetEnvironmentVariableW", 12},
-      {"MultiByteToWideChar", 24}, {"WideCharToMultiByte", 32},
-      // 4-arg (16 bytes)
-      {"VirtualAlloc", 16}, {"VirtualProtect", 16}, {"MessageBoxA", 16}, {"MessageBoxW", 16},
-      {"HeapReAlloc", 16}, {"WaitForSingleObject", 8}, {"InternetOpenW", 20},
-      {"InternetOpenA", 20}, {"InternetOpenUrlA", 24}, {"InternetOpenUrlW", 24},
-      {"InternetReadFile", 16},
-      // 5-arg (20 bytes)
-      {"ReadFile", 20}, {"WriteFile", 20}, {"RegOpenKeyExA", 20}, {"RegOpenKeyExW", 20},
-      {"CryptAcquireContextA", 20}, {"CryptAcquireContextW", 20}, {"CoCreateInstance", 20},
-      {"SHGetFolderPathA", 20}, {"SHGetFolderPathW", 20},
-      // 6-arg (24 bytes)
-      {"CreateThread", 24}, {"RegQueryValueExA", 24}, {"RegQueryValueExW", 24},
-      {"FindFirstFileExW", 24}, {"FindFirstFileExA", 24}, {"CompareStringW", 24},
-      {"CompareStringA", 24},
-      // 7-arg (28 bytes)
-      {"CreateFileA", 28}, {"CreateFileW", 28},
-      // 9-10 arg
-      {"CoInitializeSecurity", 36}, {"CreateProcessA", 40}, {"CreateProcessW", 40},
-  };
-  auto it = kStdcallBytes.find(name);
-  return (it != kStdcallBytes.end()) ? it->second : 0;
+  return 0;
 }
 
 MicroEmulator::MicroEmulator(Arch arch) : arch_(arch) {}

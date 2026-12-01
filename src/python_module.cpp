@@ -1360,7 +1360,13 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
         karyo::VA cva = PyLong_AsUnsignedLongLong(k);
         const char* sym = nullptr;
         int arity = 4;
-        if (!PyArg_ParseTuple(v, "si", &sym, &arity)) return false;
+        unsigned int pop_bytes = 0;
+        if (PyTuple_Check(v) && PyTuple_Size(v) == 3) {
+          if (!PyArg_ParseTuple(v, "siI", &sym, &arity, &pop_bytes)) return false;
+          opts.call_boundary.custom_stdcall_pops[cva] = pop_bytes;
+        } else {
+          if (!PyArg_ParseTuple(v, "si", &sym, &arity)) return false;
+        }
         opts.call_boundary.custom_symbols[cva] = {sym, arity};
       }
     }
@@ -1472,7 +1478,15 @@ PyObject* py_project_explore_concolic_batch(PyObject*, PyObject* args) {
   if (PyErr_Occurred()) return nullptr;
 
   KARYO_PY_TRY
-    auto reps = proj->explore_concolic_batch(batch_opts, ov.get());
+    std::vector<karyo::ConcolicReport> reps;
+    Py_BEGIN_ALLOW_THREADS
+    try {
+      reps = proj->explore_concolic_batch(batch_opts, ov.get());
+    } catch (...) {
+      Py_BLOCK_THREADS
+      throw;
+    }
+    Py_END_ALLOW_THREADS
     PyObject* list = PyList_New(static_cast<Py_ssize_t>(reps.size()));
     for (size_t i = 0; i < reps.size(); ++i) {
       PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), concolic_report_to_pydict(std::move(reps[i])));

@@ -543,7 +543,7 @@ def test_live_vmp3_extracted_entry_0x40c890(tmp_path: Path) -> None:
             data = proj.overlay.read(iat_va, 4)
             if data and len(data) == 4:
                 tgt = struct.unpack("<I", data)[0]
-                custom_symbols[tgt] = (name, 0 if name == "GetTickCount" else 4)
+                custom_symbols[tgt] = (name, 0, 0) if name == "GetTickCount" else (name, 4, 16)
 
     ov = proj.overlay
     ov.add_const(0x0018FF00, struct.pack("<I", 0x0018FFFF), label="ret_slot")
