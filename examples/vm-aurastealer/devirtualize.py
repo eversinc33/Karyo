@@ -210,6 +210,63 @@ def main() -> None:
     t_batch = time.perf_counter() - t_batch0
     print(f"[3] Devirtualized and verified {len(batch_res)} functions in {t_batch:.2f}s ({(t_batch/len(batch_res))*1000:.1f}ms/fn avg).")
 
+    # Discover any non-.pdata VM-protected helpers called by the devirtualized functions
+    known_vas = {p.start_va for p in vm_protected_pdatas}
+    extra_helper_vas: list[int] = []
+    for r in batch_res:
+        for tgt_va in r.ir.external_call_targets:
+            if tgt_va in known_vas or tgt_va < vm_hi or tgt_va >= text_end:
+                continue
+            known_vas.add(tgt_va)
+            for ins in proj.disasm(tgt_va, max_insns=16):
+                if ins["mnemonic"] == "jmp" and ins["direct_target"] is not None:
+                    if vm_lo <= ins["direct_target"] < vm_hi:
+                        extra_helper_vas.append(tgt_va)
+                        break
+    if extra_helper_vas:
+        print(f"[3b] Found {len(extra_helper_vas)} non-.pdata VM-protected helpers; devirtualizing...")
+        extra_cfgs = [
+            karyo.ConcolicConfig(
+                entry_va=va,
+                func_name=f"sub_{va:x}",
+                initial_regs={"RBP": ctx1},
+                arenas=[karyo.MemoryArena("vmctx", ctx0 - 0x100, (ctx1 - ctx0) + 0x700)],
+                node_key=karyo.NodeKeySpec(
+                    vpc_expr=karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + vip_off, 8),
+                    track_rsp_in_ranges=[(vm_lo, vm_hi)],
+                    hash_tos_in_vm_ranges=True,
+                    key_exprs=[
+                        karyo.StateExpr.reg("RBP"),
+                        karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + rkey_off, 4),
+                    ],
+                    dispatcher_ranges=dispatcher_ranges,
+                    dispatcher_stack_window=0xD0,
+                    dispatcher_stack_value_ranges=[(vm_lo, text_end), (0x80000, text_end - ib)],
+                ),
+                call_boundary=karyo.CallBoundarySpec(
+                    entry_va=va,
+                    entry_end_va=va + 0x40,
+                    vm_ranges=[(vm_lo, vm_hi)],
+                    native_call_ranges=[(vm_hi, text_end)],
+                    noop_vas=[chkstk_hits[0]],
+                    custom_symbols=custom_syms,
+                ),
+                max_nodes=200000,
+                max_node_revisits=16,
+                optimize=True,
+            )
+            for va in extra_helper_vas
+        ]
+        with proj.experiment("devirt_extra_helpers") as exp2:
+            extra_res = proj.explore_concolic_batch(extra_cfgs, overlay=devirt_ov)
+            for va, er in zip(extra_helper_vas, extra_res):
+                ok, err = er.ir.verify()
+                if not ok:
+                    print(f"Error: IR verification failed on helper {va:#x}: {err}", file=sys.stderr)
+                    sys.exit(1)
+            exp2.commit("Devirtualized non-.pdata VM helpers")
+        batch_res.extend(extra_res)
+
     # 4. Optional IR dumping
     if args.dump_ir:
         args.dump_ir.mkdir(parents=True, exist_ok=True)

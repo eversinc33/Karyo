@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re as _re
 import sys as _sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -606,6 +607,14 @@ class LiftedIR:
     @property
     def metrics(self) -> IRMetrics:
         return IRMetrics.from_dict(_native.module_metrics(self._handle))
+
+    @property
+    def external_call_targets(self) -> List[int]:
+        """Returns sorted unique target VAs referenced as `@__karyo_va_<hex>` in this IR."""
+        seen: set[int] = set()
+        for m in _re.finditer(r"@__karyo_va_([0-9a-fA-F]+)\b", self.text):
+            seen.add(int(m.group(1), 16))
+        return sorted(seen)
 
     def verify(self) -> tuple[bool, str]:
         return _native.module_verify(self._handle)

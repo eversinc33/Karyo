@@ -344,3 +344,109 @@ def test_x64_xmm0_fp_arg_binding(tmp_path: Path) -> None:
     )
     assert res.ir.verify()[0]
     assert "fptosi double" in res.ir.text
+
+
+def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> None:
+    """1b/2.2: Symbolic BRANCHIND jump table in ConcolicExplorer expands via Z3 into SwitchInst."""
+    text = bytearray(b"\xCC" * 0x400)
+    # 0x140001000: sub rsp, 0x28; and ecx, 3; movabs rax, 0x140002000; jmp qword ptr [rax + rcx*8]
+    entry = (
+        b"\x48\x83\xEC\x28" +
+        b"\x83\xE1\x03" +
+        b"\x48\xB8" + struct.pack("<Q", 0x140002000) +
+        b"\xFF\x24\xC8"
+    )
+    text[0 : len(entry)] = entry
+    # Case targets at 0x140001100, 0x140001110, 0x140001120, 0x140001130: mov eax, val; add rsp, 0x28; ret
+    for idx, val in enumerate([11, 22, 33, 44]):
+        off = 0x100 + idx * 0x10
+        text[off : off + 10] = b"\xB8" + struct.pack("<I", val) + b"\x48\x83\xC4\x28\xC3"
+
+    rdata = bytearray(0x200)
+    struct.pack_into("<QQQQ", rdata, 0, 0x140001100, 0x140001110, 0x140001120, 0x140001130)
+
+    exe = tmp_path / "z3_switch.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), bytes(rdata)))
+    proj = karyo.create(exe, tmp_path / "ws")
+    ov = proj.overlay
+    ov.add_const(0x140002000, bytes(rdata[:32]), label="jtbl")
+
+    res = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="sub_140001000",
+            num_args=1,
+            optimize=True,
+        ),
+        overlay=ov,
+    )
+    assert res.ir.verify()[0]
+    assert "karyo.jump_indirect" not in res.ir.text
+    assert "switch i64" in res.ir.text or "select " in res.ir.text
+
+    patched = tmp_path / "z3_switch.patched.exe"
+    with proj.experiment("sw") as exp:
+        r2 = proj.explore_concolic(
+            karyo.ConcolicConfig(entry_va=0x140001000, func_name="sub_140001000", num_args=1, optimize=True),
+            overlay=ov,
+        )
+        assert r2.ir.verify()[0]
+        exp.commit("switch")
+    proj.patch_binary(patched, functions=[proj.func(0x140001000)])
+    eq = proj.func(0x140001000).verify_by_emulation(
+        candidate=patched,
+        inputs=[karyo.InputCase(args=[i]) for i in range(6)],
+    )
+    assert eq.passed, eq.reason
+
+
+def test_concolic_z3_verify_equiv_raw_vs_optimized(tmp_path: Path) -> None:
+    """4: Prove semantic equivalence (Z3 QF_BV) between raw and optimized ConcolicExplorer IR."""
+    # Linear MBA `(rcx ^ rdx) + 2 * (rcx & rdx)` == `rcx + rdx`
+    # mov rax, rcx; xor rax, rdx; and rcx, rdx; lea rax, [rax + rcx*2]; ret
+    code = (
+        b"\x48\x89\xC8" +  # mov rax, rcx
+        b"\x48\x31\xD0" +  # xor rax, rdx
+        b"\x48\x21\xD1" +  # and rcx, rdx
+        b"\x48\x8D\x04\x48" +  # lea rax, [rax + rcx*2]
+        b"\xC3"
+    )
+    exe = tmp_path / "z3_equiv.exe"
+    exe.write_bytes(build_pe64_three_sections(code + b"\xCC" * (0x400 - len(code)), b""))
+    proj = karyo.create(exe, tmp_path / "ws")
+
+    raw_res = proj.explore_concolic(
+        karyo.ConcolicConfig(entry_va=0x140001000, func_name="sub_140001000", num_args=2, optimize=False)
+    )
+    opt_res = proj.explore_concolic(
+        karyo.ConcolicConfig(entry_va=0x140001000, func_name="sub_140001000", num_args=2, optimize=True)
+    )
+    assert raw_res.ir.verify()[0] and opt_res.ir.verify()[0]
+    proof = karyo.z3.verify_equiv(raw_res.ir, opt_res.ir)
+    assert proof.equivalent, proof.reason
+
+
+def test_lifted_ir_external_call_targets_discovery(tmp_path: Path) -> None:
+    """3: LiftedIR.external_call_targets extracts @__karyo_va_<hex> helper VAs cleanly."""
+    # call 0x140001200; ret
+    text = bytearray(b"\xCC" * 0x400)
+    text[0:6] = b"\xE8" + struct.pack("<i", 0x200 - 5) + b"\xC3"
+    text[0x200:0x203] = b"\x31\xC0\xC3"
+    exe = tmp_path / "ext_targets.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), b""))
+    proj = karyo.create(exe, tmp_path / "ws")
+    res = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="sub_140001000",
+            num_args=1,
+            call_boundary=karyo.CallBoundarySpec(
+                entry_va=0x140001000,
+                entry_end_va=0x140001020,
+                vm_ranges=[(0x140001000, 0x140001050)],
+                native_call_ranges=[(0x140001200, 0x140001300)],
+            ),
+            optimize=True,
+        )
+    )
+    assert res.ir.external_call_targets == [0x140001200]
