@@ -233,6 +233,18 @@ class StateExpr:
         addr_expr = cls.const(addr) if isinstance(addr, int) else addr
         return cls(kind="mem", byte_width=width, lhs=addr_expr)
 
+    @classmethod
+    def reg_mem(cls, reg_name: str, offset: int = 0, width: int = 8) -> StateExpr:
+        """Register-relative memory expression `[reg_name + offset]` (supports signed offsets)."""
+        base = cls.reg(reg_name)
+        if offset > 0:
+            addr: StateExpr = base + offset
+        elif offset < 0:
+            addr = base - (-offset)
+        else:
+            addr = base
+        return cls.mem(addr, width=width)
+
     def __add__(self, other: Union[int, StateExpr]) -> StateExpr:
         return StateExpr(kind="add", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
     def __sub__(self, other: Union[int, StateExpr]) -> StateExpr:

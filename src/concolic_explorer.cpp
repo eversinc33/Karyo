@@ -990,6 +990,11 @@ class ExplorerSession {
         ci.special = SpecialInsnKind::Rdtsc;
       } else if (di->mnemonic == "rdtscp") {
         ci.special = SpecialInsnKind::Rdtscp;
+      } else if (di->mnemonic == "endbr64" || di->mnemonic == "endbr32" ||
+                 di->mnemonic == "incsspq" || di->mnemonic == "incsspd" ||
+                 di->mnemonic == "rdsspq" || di->mnemonic == "rdsspd") {
+        ci.pcode.va = cur;
+        ci.pcode.length = di->length;
       } else {
         ci.pcode = sleigh_.lift_insn(overlay_, cur);
       }

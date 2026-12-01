@@ -2732,6 +2732,21 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
 
       if (i_idx < bb.instructions.size()) {
         const std::string& mnem = bb.instructions[i_idx].mnemonic;
+        if (mnem == "endbr64" || mnem == "endbr32" || mnem == "incsspq" || mnem == "incsspd") {
+          continue;
+        }
+        if (mnem == "rdsspq" || mnem == "rdsspd") {
+          const auto& ops = bb.instructions[i_idx].operands;
+          if (!ops.empty() && ops[0].type == "reg" && !ops[0].reg.empty()) {
+            std::string rn = ops[0].reg;
+            std::transform(rn.begin(), rn.end(), rn.begin(), ::toupper);
+            if (reg_by_name.contains(rn)) {
+              auto* rty = llvm::Type::getIntNTy(ctx, reg_by_name[rn]->size * 8);
+              builder.CreateStore(llvm::ConstantInt::get(rty, 0), reg_by_name[rn]->alloca);
+            }
+          }
+          continue;
+        }
         if (mnem == "cpuid") {
           auto* i32_ty = builder.getInt32Ty();
           auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty, i32_ty});

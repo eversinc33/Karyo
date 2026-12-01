@@ -970,3 +970,75 @@ def test_chkstk_stack_probe_promotion_va_propagation_and_resolve_diagnostics(tmp
     assert diag["status"] in ("unconstrained_or_unmapped", "unmapped_candidates", "no_feasible_targets")
     assert res.reasons[0x140001200] == diag["status"]
     assert "candidates" in diag and "rejected_unmapped" in diag and "complete" in diag
+
+
+def test_cet_lifting_state_expr_reg_mem_and_monolithic_pdata_split(tmp_path: Path) -> None:
+    """Verify Intel CET lifting, StateExpr.reg_mem, and non-overlapping .pdata splitting in PEPatcher."""
+    # 1. Intel CET instructions (`endbr64`, `rdsspq rdx`, `incsspq rdx`) + `lea rax, [rcx + 7]; ret`
+    cet_code = (
+        b"\xF3\x0F\x1E\xFA"      # endbr64
+        b"\xF3\x48\x0F\x1E\xCA"  # rdsspq rdx
+        b"\xF3\x48\x0F\xAE\xEA"  # incsspq rdx
+        b"\x48\x8D\x41\x07"      # lea rax, [rcx + 7]
+        b"\xC3"                  # ret
+    )
+    # 2. Non-leaf function @ 0x140001080 (calls 0x140001000) so COFF emits a .pdata entry
+    nonleaf_code = (
+        b"\x48\x83\xEC\x28"      # sub rsp, 0x28
+        + b"\xE8" + struct.pack("<i", 0x00 - (0x84 + 5))  # call 0x140001000
+        + b"\x48\x83\xC4\x28"    # add rsp, 0x28
+        + b"\xC3"                # ret
+    )
+
+    text = bytearray(b"\xCC" * 0x400)
+    text[0x00 : len(cet_code)] = cet_code
+    text[0x80 : 0x80 + len(nonleaf_code)] = nonleaf_code
+
+    # Add a monolithic .pdata entry covering [0x1000, 0x1400) in .rdata and point EXCEPTION_TABLE to it
+    pe_bytes = bytearray(build_pe64_three_sections(bytes(text), struct.pack("<III", 0x1000, 0x1400, 0x2010)))
+    # Patch EXCEPTION_TABLE DataDirectory (index 3) in OptionalHeader (PE64: opt_off + 112 + 3*8)
+    pe_off = struct.unpack_from("<I", pe_bytes, 0x3C)[0]
+    dd_exc_off = pe_off + 24 + 112 + 3 * 8
+    struct.pack_into("<II", pe_bytes, dd_exc_off, 0x2000, 12)
+
+    exe = tmp_path / "cet_pdata.exe"
+    exe.write_bytes(bytes(pe_bytes))
+    proj = karyo.create(exe, tmp_path / "ws_cet")
+
+    # Verify CET lifting + optimization collapses cleanly to `add i64 %rcx, 7`
+    with proj.experiment("cet_lift") as exp:
+        ir = proj.func(0x140001000).lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
+        assert ir.verify()[0]
+        assert "add i64 %rcx, 7" in ir.text
+        exp.commit("cet_ok")
+
+    # Verify StateExpr.reg_mem signed offsets & ConcolicExplorer handling of CET instructions
+    e_pos = karyo.StateExpr.reg_mem("rbp", 0x10, 8)
+    assert e_pos.kind == "mem" and e_pos.lhs is not None and e_pos.lhs.kind == "add"
+    e_neg = karyo.StateExpr.reg_mem("rsp", -0x8, 4)
+    assert e_neg.kind == "mem" and e_neg.lhs is not None and e_neg.lhs.kind == "sub"
+
+    with proj.experiment("cet_concolic") as exp:
+        cfg = karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            node_key=karyo.NodeKeySpec(vpc_expr=karyo.StateExpr.reg_mem("rbp", 0x10, 8)),
+            max_nodes=32,
+        )
+        res = proj.func(0x140001000).explore_concolic(config=cfg)
+        assert res.ir.verify()[0]
+        exp.commit("cet_concolic_ok")
+
+    # Verify PEPatcher splits the monolithic [0x1000, 0x1400) .pdata entry without overlaps
+    with proj.experiment("pdata_split") as exp:
+        ir_nl = proj.func(0x140001080).lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
+        assert ir_nl.verify()[0]
+        exp.commit("nonleaf_lifted")
+
+    patched = tmp_path / "cet_pdata_patched.exe"
+    proj.patch_binary(patched, [0x140001080], wipe_ranges=[(0x140001100, 0x140001380)])
+    proj2 = karyo.create(patched, tmp_path / "ws_cet_patched")
+    pdatas = proj2.pdata_entries
+    assert len(pdatas) >= 2
+    for prev, cur in zip(pdatas, pdatas[1:]):
+        assert prev.start_va < prev.end_va
+        assert prev.end_va <= cur.start_va, f"Overlapping .pdata: {prev} vs {cur}"

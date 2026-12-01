@@ -184,7 +184,7 @@ with proj.experiment("concolic_devirt") as exp:
         entry_va=fn.va,
         arenas=[karyo.MemoryArena("vmctx", ctx_va - 0x100, 0x700)],
         node_key=karyo.NodeKeySpec(
-            vpc_expr=karyo.StateExpr.mem(ctx_va + vip_off, 8),
+            vpc_expr=karyo.StateExpr.mem(ctx_va + vip_off, 8),  # or `StateExpr.reg_mem("rbp", 0x10, 8)` for stack-anchored VMs
             track_rsp_in_ranges=[(vm_lo, vm_hi)],
             key_exprs=[karyo.StateExpr.mem(ctx_va + rkey_off, 4)],
             dispatcher_ranges=[(a - 0x500, a + 0xC00) for a in cmpxchg_vas],

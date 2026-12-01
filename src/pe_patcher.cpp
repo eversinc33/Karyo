@@ -541,7 +541,8 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     }
   }
 
-  size_t total_needed = align_up(karyo_buf.size(), 4) + (surviving_pdata.size() + new_pdata_count) * 12 + 16;
+  size_t total_needed =
+      align_up(karyo_buf.size(), 4) + (surviving_pdata.size() + new_pdata_count * 2) * 12 + 16;
   bool placed_in_wipe = false;
   size_t chosen_wipe_avail = 0;
 
@@ -841,8 +842,10 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     });
   }
 
-  // Merge surviving original .pdata entries + new COFF .pdata entries
-  std::vector<std::array<uint32_t, 3>> rt_entries = surviving_pdata;
+  // Collect new COFF .pdata entries and subtract their intervals from any overlapping
+  // surviving original .pdata entries so Windows RtlLookupFunctionEntry sees strictly
+  // sorted, non-overlapping [begin, end) ranges (even when patching inside a monolithic .pdata).
+  std::vector<std::array<uint32_t, 3>> new_rt_entries;
   for (auto& lay : layouts) {
     for (const llvm::object::SectionRef& sec : lay.coff->sections()) {
       auto exp_name = sec.getName();
@@ -861,10 +864,33 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         std::memcpy(&end, karyo_buf.data() + off + e + 4, 4);
         std::memcpy(&unwind, karyo_buf.data() + off + e + 8, 4);
         if (begin == 0 && end == 0 && unwind == 0) continue;
-        rt_entries.push_back({begin, end, unwind});
+        new_rt_entries.push_back({begin, end, unwind});
       }
     }
   }
+
+  std::vector<std::array<uint32_t, 3>> split_surviving = surviving_pdata;
+  for (const auto& ne : new_rt_entries) {
+    uint32_t nb = ne[0];
+    uint32_t nend = ne[1];
+    std::vector<std::array<uint32_t, 3>> next_surviving;
+    next_surviving.reserve(split_surviving.size() + 1);
+    for (const auto& se : split_surviving) {
+      uint32_t sb = se[0];
+      uint32_t send = se[1];
+      uint32_t su = se[2];
+      if (send <= nb || sb >= nend) {
+        next_surviving.push_back(se);
+      } else {
+        if (sb < nb) next_surviving.push_back({sb, nb, su});
+        if (nend < send) next_surviving.push_back({nend, send, su});
+      }
+    }
+    split_surviving = std::move(next_surviving);
+  }
+
+  std::vector<std::array<uint32_t, 3>> rt_entries = std::move(split_surviving);
+  rt_entries.insert(rt_entries.end(), new_rt_entries.begin(), new_rt_entries.end());
   std::sort(rt_entries.begin(), rt_entries.end(),
             [](const auto& a, const auto& b) { return a[0] < b[0]; });
   rt_entries.erase(std::unique(rt_entries.begin(), rt_entries.end(),
