@@ -123,6 +123,7 @@ def main() -> None:
                 entry_end_va=end_va if end_va is not None else pdata_end_for(proj, va),
                 vm_ranges=vm_ranges,
                 native_call_ranges=native_call_ranges,
+                stack_out_param_sync_bytes=16,
             ),
             max_nodes=50000,
             max_node_revisits=16,

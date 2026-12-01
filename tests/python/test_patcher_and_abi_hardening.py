@@ -1220,3 +1220,79 @@ def test_patch_binary_add_imports_raw_patches_import_rewrites_and_disasm_range(t
     assert [i["mnemonic"] for i in proj2.disasm_range(0x140001080, 0x140001083)] == ["nop", "nop", "ret"]
 
 
+def test_concolic_subbuffer_splitting_folds_stack_xor_string_loop(tmp_path):
+    """Sub-buffer arena splitting carves external-call stack buffers into isolated small allocas
+    and attaches pointer-induction `PHINode` loops (`*p++ ^= i`) to them, allowing LLVM O3 to
+    unroll and fold stack-string XOR decryptors directly into plaintext constants."""
+    # Plaintext: b"ACE-CORE30\x00" (11 bytes)
+    # Encrypted with buf[i] ^= i:
+    #   qword0 = 0x42544a472e474241 ("ABG.GJTB"), dword1 = 0x000a393b (";9\n\0")
+    # Function @ 0x140001000:
+    #   48 83 ec 48                      sub rsp, 0x48
+    #   48 b8 41 42 47 2e 47 4a 54 42    mov rax, 0x42544a472e474241
+    #   48 89 44 24 20                   mov [rsp+0x20], rax
+    #   c7 44 24 28 3b 39 0a 00          mov dword ptr [rsp+0x28], 0x000a393b
+    #   48 8d 54 24 20                   lea rdx, [rsp+0x20]
+    #   31 c0                            xor eax, eax
+    # loop (@ +32 = 0x140001020):
+    #   89 c1                            mov ecx, eax
+    #   30 0a                            xor [rdx], cl
+    #   48 ff c2                         inc rdx
+    #   ff c0                            inc eax
+    #   83 f8 0b                         cmp eax, 11
+    #   72 f2                            jb loop (-14)
+    #   48 8d 54 24 20                   lea rdx, [rsp+0x20]
+    #   e8 ...                           call 0x140001080 (external native helper)
+    #   48 83 c4 48                      add rsp, 0x48
+    #   c3                               ret
+    fn = bytes.fromhex(
+        "48 83 ec 48"
+        "48 b8 41 42 47 2e 47 4a 54 42"
+        "48 89 44 24 20"
+        "c7 44 24 28 3b 39 0a 00"
+        "48 8d 54 24 20"
+        "31 c0"
+        "89 c1"
+        "30 0a"
+        "48 ff c2"
+        "ff c0"
+        "83 f8 0b"
+        "72 f2"
+        "48 8d 54 24 20"
+    )
+    call_va = 0x140001000 + len(fn)
+    fn += b"\xe8" + struct.pack("<i", 0x140001080 - (call_va + 5)) + bytes.fromhex("48 83 c4 48 c3")
+
+    text = bytearray(b"\xCC" * 0x200)
+    text[0x00 : len(fn)] = fn
+    text[0x80 : 0x83] = b"\x31\xc0\xc3"  # external helper @ 0x140001080
+
+    exe = tmp_path / "stack_xor_str.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 0x200))
+    proj = karyo.create(exe, tmp_path / "ws_stack_xor")
+
+    with proj.experiment("stack_xor_fold") as exp:
+        cfg = karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="decrypt_stack_str",
+            num_args=1,
+            call_boundary=karyo.CallBoundarySpec(
+                entry_va=0x140001000,
+                entry_end_va=0x140001080,
+                vm_ranges=[(0x140001000, 0x140001080)],
+                native_call_ranges=[(0x140001080, 0x140001200)],
+                stack_out_param_sync_bytes=16,
+            ),
+            max_nodes=128,
+            optimize=True,
+        )
+        res = proj.explore_concolic(cfg)
+        assert res.ir.verify()[0]
+        assert "xor i8" not in res.ir.text, f"Expected XOR loop to fold completely:\n{res.ir.text}"
+        # Plaintext "ACE-CORE" (0x45524f432d454341 = 4995142086648218433) and "30\0" (12339)
+        assert "4995142086648218433" in res.ir.text, res.ir.text
+        assert "12339" in res.ir.text, res.ir.text
+        exp.commit("stack_xor_fold_ok")
+
+
+

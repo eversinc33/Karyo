@@ -3052,6 +3052,188 @@ class ExplorerSession {
     for (auto* df : dead_decls) df->eraseFromParent();
   }
 
+  struct SubBuffer {
+    int parent_aidx = -1;
+    VA lo = 0;
+    VA hi = 0;
+    llvm::AllocaInst* alloca_inst = nullptr;
+  };
+
+  std::vector<SubBuffer> precarve_ext_stack_subbuffers() {
+    std::vector<SubBuffer> subs;
+    if (stack_alloca_idx_ < 0 || !arena_allocas_[stack_alloca_idx_]) return subs;
+    llvm::AllocaInst* stk_alloca = arena_allocas_[stack_alloca_idx_];
+    VA stk_base = arenas_[stack_alloca_idx_].base_va;
+    VA stk_end = stk_base + arenas_[stack_alloca_idx_].size;
+    const llvm::DataLayout& dl = mod_->getDataLayout();
+    auto* i8_ty = llvm::Type::getInt8Ty(*ctx_);
+    auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+
+    // Collect constant stack VAs passed to `__karyo_ext_stack_write` (contiguous slots form buffers).
+    std::set<VA> sync_vas;
+    for (auto& BB : *out_fn_) {
+      for (auto& I : BB) {
+        if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
+          if (auto* cf = ci->getCalledFunction(); cf && cf->getName() == "__karyo_ext_stack_write") {
+            if (auto* cva = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(0))) {
+              VA v = cva->getZExtValue();
+              if (v >= stk_base && v + ptr_bytes_ <= stk_end) sync_vas.insert(v);
+            }
+          }
+        }
+      }
+    }
+    if (sync_vas.empty()) return subs;
+
+    // Merge contiguous synced slots into `[lo, hi)` sub-buffer intervals.
+    std::vector<std::pair<VA, VA>> intervals;
+    for (VA v : sync_vas) {
+      if (!intervals.empty() && v <= intervals.back().second) {
+        intervals.back().second = std::max<VA>(intervals.back().second, v + ptr_bytes_);
+      } else {
+        intervals.emplace_back(v, std::min<VA>(stk_end, v + ptr_bytes_));
+      }
+    }
+
+    size_t sub_idx = 0;
+    for (auto [lo, hi] : intervals) {
+      uint64_t sub_sz = hi - lo;
+      uint64_t rel_lo = lo - stk_base;
+      uint64_t rel_hi = hi - stk_base;
+      llvm::IRBuilder<> eb(&out_fn_->getEntryBlock(), out_fn_->getEntryBlock().getFirstInsertionPt());
+      auto* sub_alloca = eb.CreateAlloca(llvm::ArrayType::get(i8_ty, sub_sz), nullptr,
+                                         "karyo_subbuf_" + std::to_string(sub_idx++));
+      sub_alloca->setAlignment(llvm::Align(16));
+      eb.CreateMemSet(sub_alloca, llvm::ConstantInt::get(i8_ty, 0), sub_sz, llvm::Align(16));
+
+      // Re-home constant-offset GEPs on `%karyo_cstack` falling inside `[rel_lo, rel_hi)`.
+      std::vector<llvm::GetElementPtrInst*> geps_to_move;
+      for (llvm::User* u : stk_alloca->users()) {
+        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(u)) {
+          llvm::APInt ap(64, 0);
+          if (gep->accumulateConstantOffset(dl, ap)) {
+            int64_t off = ap.getSExtValue();
+            if (off >= static_cast<int64_t>(rel_lo) && off < static_cast<int64_t>(rel_hi)) {
+              geps_to_move.push_back(gep);
+            }
+          }
+        }
+      }
+      for (llvm::GetElementPtrInst* gep : geps_to_move) {
+        llvm::APInt ap(64, 0);
+        gep->accumulateConstantOffset(dl, ap);
+        uint64_t new_off = static_cast<uint64_t>(ap.getSExtValue()) - rel_lo;
+        llvm::IRBuilder<> gb(gep);
+        llvm::Value* new_gep =
+            gb.CreateInBoundsGEP(i8_ty, sub_alloca, llvm::ConstantInt::get(i64_ty, new_off));
+        gep->replaceAllUsesWith(new_gep);
+        gep->eraseFromParent();
+      }
+      subs.push_back({stack_alloca_idx_, lo, hi, sub_alloca});
+    }
+    return subs;
+  }
+
+  void attach_induction_loops_to_subbuffers(const std::vector<SubBuffer>& subs) {
+    if (subs.empty()) return;
+    auto* i8_ty = llvm::Type::getInt8Ty(*ctx_);
+    auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+
+    struct IndAccess {
+      llvm::Instruction* mem_inst = nullptr;
+      llvm::PHINode* phi = nullptr;
+      const SubBuffer* sub = nullptr;
+    };
+    std::vector<IndAccess> accesses;
+
+    for (auto& BB : *out_fn_) {
+      for (auto& I : BB) {
+        llvm::Value* ptr_op = nullptr;
+        if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+          if (ld->getPointerAddressSpace() == kTargetAS) ptr_op = ld->getPointerOperand();
+        } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+          if (st->getPointerAddressSpace() == kTargetAS) ptr_op = st->getPointerOperand();
+        }
+        if (!ptr_op) continue;
+        auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr_op);
+        if (!itp) continue;
+        auto* phi = llvm::dyn_cast<llvm::PHINode>(itp->getOperand(0));
+        if (!phi || phi->getNumIncomingValues() < 2 || !phi->getType()->isIntegerTy()) continue;
+
+        const SubBuffer* matched_sub = nullptr;
+        bool all_ok = true;
+        for (unsigned pi = 0; pi < phi->getNumIncomingValues(); ++pi) {
+          llvm::Value* iv = phi->getIncomingValue(pi);
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(iv)) {
+            VA va = ci->getZExtValue();
+            const SubBuffer* found = nullptr;
+            for (const auto& sb : subs) {
+              if (va >= sb.lo && va < sb.hi) {
+                found = &sb;
+                break;
+              }
+            }
+            if (!found || (matched_sub && matched_sub != found)) {
+              all_ok = false;
+              break;
+            }
+            matched_sub = found;
+          } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(iv);
+                     bo &&
+                     (bo->getOpcode() == llvm::Instruction::Add ||
+                      bo->getOpcode() == llvm::Instruction::Sub) &&
+                     (bo->getOperand(0) == phi || bo->getOperand(1) == phi)) {
+            // Inductive step `phi +/- step`
+          } else {
+            all_ok = false;
+            break;
+          }
+        }
+        if (all_ok && matched_sub) {
+          accesses.push_back({&I, phi, matched_sub});
+        }
+      }
+    }
+
+    // Build a 0-based relative offset PHI for each matched induction PHI so
+    // `remap_ext_stack_helpers_and_frame()` never rewrites the induction base to `%local_frame_base`.
+    std::unordered_map<llvm::PHINode*, llvm::PHINode*> rel_phis;
+    for (const auto& acc : accesses) {
+      if (rel_phis.contains(acc.phi)) continue;
+      llvm::IRBuilder<> pb(acc.phi);
+      auto* rphi = pb.CreatePHI(i64_ty, acc.phi->getNumIncomingValues(), "karyo_sub_idx");
+      rel_phis[acc.phi] = rphi;
+      for (unsigned pi = 0; pi < acc.phi->getNumIncomingValues(); ++pi) {
+        llvm::BasicBlock* ibb = acc.phi->getIncomingBlock(pi);
+        llvm::Value* iv = acc.phi->getIncomingValue(pi);
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(iv)) {
+          rphi->addIncoming(llvm::ConstantInt::get(i64_ty, ci->getZExtValue() - acc.sub->lo), ibb);
+        } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(iv)) {
+          llvm::Value* step = (bo->getOperand(0) == acc.phi) ? bo->getOperand(1) : bo->getOperand(0);
+          llvm::IRBuilder<> sb(bo);
+          llvm::Value* step64 = (step->getType() == i64_ty) ? step : sb.CreateZExtOrTrunc(step, i64_ty);
+          llvm::Value* next_r = (bo->getOpcode() == llvm::Instruction::Add)
+                                    ? sb.CreateAdd(rphi, step64)
+                                    : sb.CreateSub(rphi, step64);
+          rphi->addIncoming(next_r, ibb);
+        }
+      }
+    }
+
+    for (const auto& acc : accesses) {
+      llvm::IRBuilder<> B(acc.mem_inst);
+      llvm::Value* gep = B.CreateGEP(i8_ty, acc.sub->alloca_inst, rel_phis.at(acc.phi));
+      if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(acc.mem_inst)) {
+        auto* nld = B.CreateAlignedLoad(ld->getType(), gep, ld->getAlign());
+        ld->replaceAllUsesWith(nld);
+        ld->eraseFromParent();
+      } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(acc.mem_inst)) {
+        B.CreateAlignedStore(st->getValueOperand(), gep, st->getAlign());
+        st->eraseFromParent();
+      }
+    }
+  }
+
   void run_three_round_optimization(LiftedModule& lm) {
     // Build a constant-folding overlay view where PE IAT slots are Volatile so data loads
     // from `[__imp_Foo]` are never folded into synthetic `0x7DF00xxx` stub addresses.
@@ -3061,9 +3243,33 @@ class ExplorerSession {
       fold_ov.add_region(iat_va, dummy_ptr, MemoryMutability::Volatile, "iat_volatile");
     }
 
-    // Round 1: Collapse straight-line handler blocks + SROA on `%karyo_regs`
-    lm.run_passes("simplifycfg,sroa,early-cse,partial_reg_cleanup,instcombine,simplifycfg",
-                  &fold_ov);
+    // Pre-carve external-call stack buffers into small isolated sub-allocas and anchor ONLY
+    // those sub-allocas during Round 1 so `%karyo_cstack` (including VM virtual registers and
+    // loop counters) still scalarizes completely into SSA PHIs in Round 1.
+    auto sub_bufs = precarve_ext_stack_subbuffers();
+    auto* keep_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx_),
+                                            {llvm::PointerType::get(*ctx_, 0)}, false);
+    auto keep_fn = mod_->getOrInsertFunction("__karyo_keep_subbuf", keep_ty);
+    std::vector<llvm::CallInst*> keep_calls;
+    if (!sub_bufs.empty()) {
+      llvm::IRBuilder<> kb(&out_fn_->getEntryBlock(), out_fn_->getEntryBlock().getFirstInsertionPt());
+      for (const auto& sb : sub_bufs) {
+        keep_calls.push_back(kb.CreateCall(keep_fn, {sb.alloca_inst}));
+      }
+    }
+
+    // Round 1: Collapse straight-line handler blocks + SROA on `%karyo_regs` & `%karyo_cstack`
+    lm.run_passes(
+        "simplifycfg,sroa,early-cse,partial_reg_cleanup,instcombine,mba_simplify,instcombine,simplifycfg",
+        &fold_ov);
+
+    // Attach any pointer-induction stack-buffer loops (e.g. XOR string decryptors) to their
+    // isolated sub-buffer alloca, then release the sub-buffer anchors for Round 2/3 unrolling.
+    attach_induction_loops_to_subbuffers(sub_bufs);
+    for (llvm::CallInst* kc : keep_calls) kc->eraseFromParent();
+    if (auto* kf = mod_->getFunction("__karyo_keep_subbuf"); kf && kf->use_empty()) {
+      kf->eraseFromParent();
+    }
 
     auto promote_all_arenas = [&]() {
       for (size_t i = 0; i < arenas_.size(); ++i) {
