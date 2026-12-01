@@ -7,6 +7,33 @@ description: Headless Windows PE (x86/x86-64) reverse engineering and deobfuscat
 
 Karyo is a headless, standalone C++20/Python deobfuscation framework targeting **Windows PE32 / PE32+ (x86 / x86-64)** binaries. It uses a local transactional SQLite workspace (`target.karyo/`)—**no MCP or background server is needed**. Write concise Python scripts directly against `import karyo`.
 
+## 0. Docker-First Execution (Persistent Workspace Across Ephemeral Runs)
+
+Prefer running Karyo inside Docker so LLVM 19, LIEF, Zydis, Unicorn, Z3, and SLEIGH work identically with zero host setup.
+
+1. **Build the image once** (from the Karyo repository root, if `docker image inspect karyo` fails):
+   ```bash
+   docker build -t karyo /path/to/Karyo
+   ```
+2. **Always bind-mount your host case directory to `/work`** and pass `--user "$(id -u):$(id -g)"` so `target.karyo/` (the SQLite DB + content-addressed objects), scripts, and patched PEs persist on the host across ephemeral `docker run --rm` calls:
+   ```bash
+   # CLI commands (`karyo` and `karyo-cli` are on PATH; PYTHONPATH is preconfigured)
+   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
+     karyo init /work/sample.exe /work/sample.karyo
+
+   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
+     karyo triage /work/sample.karyo --limit 10
+
+   # Python scripts (write your script to the mounted host directory and execute it)
+   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
+     python3 /work/solve.py
+
+   # Quick inline Python snippet (re-opens the persisted /work/sample.karyo DB)
+   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
+     python3 -c 'import karyo; p = karyo.open("/work/sample.karyo"); print(p.triage(5))'
+   ```
+   > **Tip for agents:** Keep one persistent `/work/<sample>.karyo` directory across turns. Subsequent `docker run --rm` calls simply `karyo.open("/work/<sample>.karyo")` to resume experiments, overlays, and lifted IR without re-initializing or re-lifting.
+
 ## 1. Progressive Disclosure Workflow (Save Context Tokens)
 
 Never dump raw disassembly or full LLVM IR for an entire binary. Always follow this ladder:

@@ -1,0 +1,15 @@
+.git/
+.github/
+.pytest_cache/
+.tmp/
+build/
+**/*.karyo/
+**/__pycache__/
+**/*.pyc
+python/karyo.egg-info/
+compile_commands.json
+*.exe
+*.dll
+*.obj
+*.bin
+*.til
