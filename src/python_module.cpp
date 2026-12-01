@@ -735,6 +735,30 @@ PyObject* py_module_fold_load_const(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
+PyObject* py_module_fold_table_load(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  unsigned long bb_idx = 0;
+  unsigned long inst_idx = 0;
+  unsigned long long base_va = 0;
+  unsigned long long lo = 0;
+  unsigned long long hi = 0;
+  PyObject* ov_cap = nullptr;
+  int require_const = 0;
+  if (!PyArg_ParseTuple(args, "OkkKKKO|p", &cap, &bb_idx, &inst_idx, &base_va, &lo, &hi, &ov_cap,
+                        &require_const)) {
+    return nullptr;
+  }
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  auto ov = unwrap_shared<karyo::OverlayMap>(ov_cap, kOverlayCap);
+  if (!m || !ov) return nullptr;
+  KARYO_PY_TRY
+    bool ok = m->fold_table_load(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx),
+                                 static_cast<karyo::VA>(base_va), static_cast<uint64_t>(lo),
+                                 static_cast<uint64_t>(hi), *ov, require_const != 0);
+    return PyBool_FromLong(ok ? 1 : 0);
+  KARYO_PY_CATCH
+}
+
 PyObject* py_module_replace_uses_with_const(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
   unsigned long bb_idx = 0;
@@ -2385,6 +2409,8 @@ PyMethodDef kMethods[] = {
      "Structured read-only view of basic blocks, instructions, operands, and !karyo.va."},
     {"module_fold_load_const", py_module_fold_load_const, METH_VARARGS,
      "Fold an integer LoadInst to a ConstantInt and erase it."},
+    {"module_fold_table_load", py_module_fold_table_load, METH_VARARGS,
+     "Fold an indexed addrspace(1) table load into a constant addrspace(0) lookup table."},
     {"module_replace_uses_with_const", py_module_replace_uses_with_const, METH_VARARGS,
      "Replace all uses of an integer instruction with a ConstantInt."},
     {"module_erase_if_dead", py_module_erase_if_dead, METH_VARARGS,

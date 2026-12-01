@@ -124,15 +124,18 @@ with proj.experiment("custom_ir_pass") as exp:
 # 3d. Structured IR inspection (`!karyo.va` provenance) & invariant-preserving mutation verbs
 with proj.experiment("structured_ir_fold") as exp:
     ir = fn.lift(opt_pipeline=passes.CLEAN_LIFT_PIPELINE)
+    print(ir.count_foldable(), ir.count_resolvable())  # applicability diagnostics before scanning
     for bb in ir.blocks:
         for ins in bb.insts:
             # Typed fields: `ins.opcode`, `ins.type`, `ins.va` (!karyo.va), `ins.addrspace`, `ins.operands` (IRValue)
+            # Predicates: `ins.is_karyo_indirect_br()` (matches both `indirectbr` and `@karyo.jump_indirect`)
             if ins.opcode == "load" and ins.addrspace == 1 and ins.bitwidth == 8:
-                # Safe SSA/addrspace-checked mutation verbs:
+                # Safe SSA/addrspace-checked mutation verbs (re-read `ir.blocks` after mutating):
                 #   ir.fold_load_const(ins, 0x41)
+                #   ir.fold_table_load(ins, base_va=0x477C94, lo=0, hi=16, overlay=proj.overlay)
                 #   ir.replace_uses_with_const(ins, 0x41, erase=True)
                 #   ir.erase_if_dead(ins)
-                #   ir.replace_indirect_br(call_or_ibr, {0x401200: "bb_401200"})
+                #   ir.replace_indirect_br(call_or_ibr, {0x401200: "bb_401200"})  # includes PHI fixup & self-loops
                 #   ir.redirect_branch(bb.terminator, "bb_old", "bb_new")
                 pass
     exp.commit("Structured IR pass")

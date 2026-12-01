@@ -3445,6 +3445,116 @@ bool LiftedModule::fold_load_const(uint32_t bb_index, uint32_t inst_index, uint6
   return true;
 }
 
+bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA base_va, uint64_t lo,
+                                   uint64_t hi, const OverlayMap& overlay, bool require_const) {
+  if (lo >= hi || (hi - lo) > 65536) {
+    throw std::invalid_argument("fold_table_load requires 0 <= lo < hi and (hi - lo) <= 65536");
+  }
+  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
+  llvm::Instruction* I = lookup_instruction(fn, bb_index, inst_index);
+  auto* li = llvm::dyn_cast<llvm::LoadInst>(I);
+  if (!li || !li->getType()->isIntegerTy()) {
+    throw std::invalid_argument("fold_table_load requires an integer-typed 'load' instruction");
+  }
+  if (li->getPointerAddressSpace() != 1) {
+    throw std::invalid_argument("fold_table_load requires an addrspace(1) load");
+  }
+  unsigned bits = li->getType()->getIntegerBitWidth();
+  if (bits != 8 && bits != 16 && bits != 32 && bits != 64) {
+    throw std::invalid_argument("fold_table_load supports 8, 16, 32, or 64-bit integer loads");
+  }
+
+  auto extract_const_ptr_va = [](llvm::Value* v) -> std::optional<VA> {
+    if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(v)) {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(itp->getOperand(0))) {
+        return ci->getZExtValue();
+      }
+    } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
+      if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
+          return ci->getZExtValue();
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
+  llvm::Value* ptr = li->getPointerOperand();
+  llvm::Value* idx_val = nullptr;
+  uint64_t elem_scale = 1;
+
+  if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr)) {
+    llvm::Value* addr = itp->getOperand(0);
+    if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(addr);
+        bo && bo->getOpcode() == llvm::Instruction::Add) {
+      if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
+          c0 && c0->getZExtValue() == base_va) {
+        idx_val = bo->getOperand(1);
+      } else if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+                 c1 && c1->getZExtValue() == base_va) {
+        idx_val = bo->getOperand(0);
+      }
+    } else if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(addr);
+               ci && ci->getZExtValue() == base_va) {
+      idx_val = llvm::ConstantInt::get(llvm::Type::getInt64Ty(*ctx_), 0);
+    }
+  } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr)) {
+    if (auto pva = extract_const_ptr_va(gep->getPointerOperand());
+        pva && *pva == base_va && gep->getNumIndices() == 1) {
+      idx_val = gep->getOperand(1);
+      llvm::Type* src_ty = gep->getSourceElementType();
+      if (src_ty->isIntegerTy()) {
+        elem_scale = src_ty->getIntegerBitWidth() / 8;
+      }
+    }
+  }
+
+  if (!idx_val) {
+    throw std::invalid_argument(
+        "fold_table_load: load pointer does not match indexed access to base_va");
+  }
+
+  size_t byte_len = static_cast<size_t>(hi - lo);
+  if (require_const && !overlay.is_constant(base_va + lo, byte_len)) {
+    throw std::invalid_argument("fold_table_load: table range is not constant in overlay");
+  }
+  auto raw = overlay.read(base_va + lo, byte_len);
+  if (!raw || raw->size() < byte_len) {
+    throw std::invalid_argument("fold_table_load: unmapped or truncated table range in overlay");
+  }
+
+  auto* arr_const =
+      llvm::ConstantDataArray::get(*ctx_, llvm::ArrayRef<uint8_t>(raw->data(), raw->size()));
+  std::ostringstream gname;
+  gname << "karyo_tbl_" << std::hex << (base_va + lo);
+  auto* gv = new llvm::GlobalVariable(
+      *mod_, arr_const->getType(), /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+      arr_const, gname.str(), nullptr, llvm::GlobalValue::NotThreadLocal, /*AddressSpace=*/0);
+  gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+
+  llvm::IRBuilder<> B(li);
+  llvm::Value* idx64 = B.CreateZExtOrTrunc(idx_val, B.getInt64Ty());
+  if (elem_scale > 1) {
+    idx64 = B.CreateMul(idx64, B.getInt64(elem_scale));
+  }
+  if (lo != 0) {
+    idx64 = B.CreateSub(idx64, B.getInt64(lo));
+  }
+  llvm::Value* gep = B.CreateInBoundsGEP(arr_const->getType(), gv, {B.getInt64(0), idx64});
+  auto* new_load = B.CreateAlignedLoad(li->getType(), gep, llvm::Align(1));
+  if (auto* md = li->getMetadata(ctx_->getMDKindID("karyo.va"))) {
+    new_load->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+  }
+  li->replaceAllUsesWith(new_load);
+  li->eraseFromParent();
+
+  std::string err;
+  if (!verify(&err)) {
+    throw std::runtime_error("IR verification failed after fold_table_load: " + err);
+  }
+  return true;
+}
+
 bool LiftedModule::replace_uses_with_const(uint32_t bb_index, uint32_t inst_index, uint64_t value,
                                            bool erase_if_unused) {
   llvm::Function* fn = primary_defined_function(*mod_, func_name_);
@@ -3524,6 +3634,9 @@ bool LiftedModule::replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
     if (!tbb) {
       throw std::invalid_argument("Target basic block not found: " + bname);
     }
+    if (tbb == &fn->getEntryBlock()) {
+      throw std::invalid_argument("Cannot branch to function entry block: " + bname);
+    }
     resolved_cases.emplace_back(val, tbb);
   }
 
@@ -3533,17 +3646,56 @@ bool LiftedModule::replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
     if (!def_bb) {
       throw std::invalid_argument("Default basic block not found: " + default_block);
     }
+    if (def_bb == &fn->getEntryBlock()) {
+      throw std::invalid_argument("Cannot branch to function entry block: " + default_block);
+    }
   } else {
     def_bb = llvm::BasicBlock::Create(*ctx_, "karyo_switch_default", fn);
     llvm::IRBuilder<> DB(def_bb);
     DB.CreateUnreachable();
   }
 
-  // Update PHIs in old successors before dropping old terminator
-  if (auto* old_term = bb->getTerminator()) {
+  // Count how many switch edges will target each destination block (LLVM requires one PHI
+  // incoming entry per predecessor edge, including duplicate cases and default edge).
+  std::unordered_map<llvm::BasicBlock*, uint32_t> target_edge_counts;
+  target_edge_counts[def_bb] += 1;
+  for (const auto& [_, tbb] : resolved_cases) {
+    target_edge_counts[tbb] += 1;
+  }
+
+  // Compute dominators and preserve any existing PHI incoming values from `bb` before
+  // removing the old terminator.
+  llvm::DominatorTree DT(*fn);
+  llvm::Instruction* orig_term = bb->getTerminator();
+  std::unordered_map<llvm::PHINode*, llvm::Value*> saved_incoming;
+  for (const auto& [tbb, _] : target_edge_counts) {
+    for (auto& phi : tbb->phis()) {
+      int idx = phi.getBasicBlockIndex(bb);
+      if (idx >= 0) {
+        saved_incoming[&phi] = phi.getIncomingValue(static_cast<unsigned>(idx));
+      } else if (tbb == bb) {
+        saved_incoming[&phi] = &phi;
+      } else {
+        llvm::Value* chosen = nullptr;
+        for (unsigned k = 0; k < phi.getNumIncomingValues(); ++k) {
+          llvm::Value* iv = phi.getIncomingValue(k);
+          if (llvm::isa<llvm::UndefValue>(iv)) continue;
+          if (llvm::isa<llvm::Constant>(iv) || llvm::isa<llvm::Argument>(iv) ||
+              (orig_term && DT.dominates(iv, orig_term))) {
+            chosen = iv;
+            break;
+          }
+        }
+        saved_incoming[&phi] = chosen ? chosen : llvm::UndefValue::get(phi.getType());
+      }
+    }
+  }
+
+  // Remove old predecessor entries from old successors before dropping old terminator
+  if (orig_term) {
     std::set<llvm::BasicBlock*> old_succs;
-    for (unsigned s = 0; s < old_term->getNumSuccessors(); ++s) {
-      old_succs.insert(old_term->getSuccessor(s));
+    for (unsigned s = 0; s < orig_term->getNumSuccessors(); ++s) {
+      old_succs.insert(orig_term->getSuccessor(s));
     }
     for (llvm::BasicBlock* os : old_succs) {
       os->removePredecessor(bb);
@@ -3573,6 +3725,24 @@ bool LiftedModule::replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
     sw->addCase(llvm::ConstantInt::get(target_int_ty, val, false), tbb);
   }
 
+  // Repair PHINodes in every switch target block so each edge from `bb` has a valid entry
+  for (const auto& [tbb, needed] : target_edge_counts) {
+    for (auto& phi : tbb->phis()) {
+      llvm::Value* v = saved_incoming.count(&phi) ? saved_incoming[&phi]
+                                                  : llvm::UndefValue::get(phi.getType());
+      // Count how many entries for `bb` remain (should be 0 after removePredecessor,
+      // except if `tbb == bb` and `bb` wasn't an old successor).
+      uint32_t have = 0;
+      for (unsigned k = 0; k < phi.getNumIncomingValues(); ++k) {
+        if (phi.getIncomingBlock(k) == bb) ++have;
+      }
+      while (have < needed) {
+        phi.addIncoming(v, bb);
+        ++have;
+      }
+    }
+  }
+
   std::string err;
   if (!verify(&err)) {
     throw std::runtime_error("IR verification failed after replace_indirect_br: " + err);
@@ -3592,25 +3762,45 @@ bool LiftedModule::redirect_branch(uint32_t bb_index, uint32_t inst_index,
   llvm::BasicBlock* new_bb = find_block_by_name(fn, new_succ);
   if (!old_bb) throw std::invalid_argument("old_succ basic block not found: " + old_succ);
   if (!new_bb) throw std::invalid_argument("new_succ basic block not found: " + new_succ);
-
-  // Refuse redirecting into a block with PHIs unless `bb` is already an incoming block
-  for (auto& phi : new_bb->phis()) {
-    if (phi.getBasicBlockIndex(bb) < 0) {
-      throw std::invalid_argument(
-          "redirect_branch refused: target block has PHI nodes without an incoming edge from " +
-          bb->getName().str());
-    }
+  if (new_bb == &fn->getEntryBlock()) {
+    throw std::invalid_argument("Cannot redirect branch to function entry block: " + new_succ);
   }
 
-  bool changed = false;
+  llvm::DominatorTree DT(*fn);
+  uint32_t redirected_edges = 0;
   for (unsigned s = 0; s < I->getNumSuccessors(); ++s) {
     if (I->getSuccessor(s) == old_bb) {
       I->setSuccessor(s, new_bb);
-      changed = true;
+      ++redirected_edges;
     }
   }
-  if (!changed) {
+  if (redirected_edges == 0) {
     throw std::invalid_argument("Terminator does not have successor: " + old_succ);
+  }
+
+  // Fix up PHINodes in new_bb for the newly redirected edge(s) from `bb`
+  for (auto& phi : new_bb->phis()) {
+    llvm::Value* chosen = nullptr;
+    int existing = phi.getBasicBlockIndex(bb);
+    if (existing >= 0) {
+      chosen = phi.getIncomingValue(static_cast<unsigned>(existing));
+    } else if (new_bb == bb) {
+      chosen = &phi;
+    } else {
+      for (unsigned k = 0; k < phi.getNumIncomingValues(); ++k) {
+        llvm::Value* iv = phi.getIncomingValue(k);
+        if (llvm::isa<llvm::UndefValue>(iv)) continue;
+        if (llvm::isa<llvm::Constant>(iv) || llvm::isa<llvm::Argument>(iv) ||
+            DT.dominates(iv, I)) {
+          chosen = iv;
+          break;
+        }
+      }
+      if (!chosen) chosen = llvm::UndefValue::get(phi.getType());
+    }
+    for (uint32_t e = 0; e < redirected_edges; ++e) {
+      phi.addIncoming(chosen, bb);
+    }
   }
 
   // If old_bb is no longer a successor of bb, update its PHIs

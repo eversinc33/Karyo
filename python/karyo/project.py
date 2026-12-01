@@ -580,15 +580,28 @@ class OverlayMap:
     def mark_const(self, va: int, size: int, label: str = "const_mark") -> bool:
         return bool(_native.overlay_mark_const(self._handle, va, size, label))
 
-    def read(self, va: int, size: int) -> Optional[bytes]:
+    def read(self, va: int, size: int, *, const_only: bool = False) -> Optional[bytes]:
+        """Read `size` bytes from any mapped overlay region (including mutable/zero-filled BSS).
+
+        Pass `const_only=True` (or use `read_const_bytes`) to return `None` unless the entire
+        range is marked constant (matching `read_const_uint`).
+        """
+        if const_only and not self.is_constant(va, size):
+            return None
         return _native.overlay_read(self._handle, va, size)
 
-    def read_bytes(self, va: int, size: int) -> bytes:
-        """Read `size` bytes at `va` or raise KeyError if any byte is unmapped."""
+    def read_bytes(self, va: int, size: int, *, const_only: bool = False) -> bytes:
+        """Read `size` bytes at `va` or raise KeyError if unmapped/truncated (or non-constant when `const_only=True`)."""
+        if const_only and not self.is_constant(va, size):
+            raise KeyError(f"Non-constant range at {va:#x} (size={size})")
         data = self.read(va, size)
         if data is None or len(data) != size:
             raise KeyError(f"Unmapped or truncated read at {va:#x} (size={size})")
         return data
+
+    def read_const_bytes(self, va: int, size: int) -> Optional[bytes]:
+        """Read `size` bytes only if `[va, va + size)` is marked constant; otherwise `None`."""
+        return self.read(va, size, const_only=True)
 
     def read_const_uint(self, va: int, width: int) -> Optional[int]:
         return _native.overlay_read_const_uint(self._handle, va, width)
@@ -647,9 +660,16 @@ class IRInstruction:
     num_uses: int
     text: str
     operands: Tuple[IRValue, ...]
+    ir_version: Optional[int] = None
+
+    def is_karyo_indirect_br(self) -> bool:
+        """True if this instruction is an `indirectbr` or a `@karyo.jump_indirect` call."""
+        return self.opcode == "indirectbr" or (
+            self.opcode == "call" and self.callee == "karyo.jump_indirect"
+        )
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "IRInstruction":
+    def from_dict(cls, d: Dict[str, Any], *, ir_version: Optional[int] = None) -> "IRInstruction":
         return cls(
             bb_index=int(d["bb_index"]),
             inst_index=int(d["inst_index"]),
@@ -664,6 +684,7 @@ class IRInstruction:
             num_uses=int(d.get("num_uses", 0)),
             text=str(d.get("text", "")),
             operands=tuple(IRValue.from_dict(op) for op in d.get("operands", [])),
+            ir_version=ir_version,
         )
 
 
@@ -683,14 +704,16 @@ class IRBasicBlock:
         return self.insts[-1] if self.insts else None
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "IRBasicBlock":
+    def from_dict(cls, d: Dict[str, Any], *, ir_version: Optional[int] = None) -> "IRBasicBlock":
         return cls(
             index=int(d["index"]),
             name=str(d.get("name", "")),
             va=int(d["va"]) if d.get("va") is not None else None,
             preds=tuple(str(p) for p in d.get("preds", [])),
             succs=tuple(str(s) for s in d.get("succs", [])),
-            insts=tuple(IRInstruction.from_dict(ins) for ins in d.get("insts", [])),
+            insts=tuple(
+                IRInstruction.from_dict(ins, ir_version=ir_version) for ins in d.get("insts", [])
+            ),
         )
 
 
@@ -701,6 +724,7 @@ class LiftedIR:
         self._handle = handle
         self._project = project
         self._va = va
+        self._version = 0
 
     @classmethod
     def from_bitcode(cls, bitcode: bytes, arch: str = "x86_64", entry_va: int = 0) -> "LiftedIR":
@@ -754,17 +778,111 @@ class LiftedIR:
     def blocks(self) -> List[IRBasicBlock]:
         """Structured read-only view of basic blocks, instructions, operands, and `!karyo.va`."""
         raw = _native.module_inspect_blocks(self._handle)
-        return [IRBasicBlock.from_dict(b) for b in raw]
+        return [IRBasicBlock.from_dict(b, ir_version=self._version) for b in raw]
 
     def instructions(self) -> List[IRInstruction]:
         """Flat list of all instructions across `self.blocks`."""
         return [ins for bb in self.blocks for ins in bb.insts]
 
+    def _check_fresh(self, inst: IRInstruction) -> None:
+        if inst.ir_version is not None and inst.ir_version != self._version:
+            raise RuntimeError(
+                f"Instruction already erased or stale ({inst.opcode} {inst.name} at "
+                f"bb={inst.bb_index}, idx={inst.inst_index}); re-read ir.blocks after mutating IR"
+            )
+
+    def count_foldable(self, overlay: Optional[OverlayMap] = None) -> Dict[str, int]:
+        """Diagnostic: count addrspace(1) loads eligible for scalar vs indexed-table folding."""
+        ov = overlay if overlay is not None else (self._project.overlay if self._project else None)
+        insts = self.instructions()
+        by_pos = {(i.bb_index, i.inst_index): i for i in insts}
+        const_loads = 0
+        indexed_table_loads = 0
+        total_as1 = 0
+        for ins in insts:
+            if ins.opcode != "load" or ins.addrspace != 1 or ins.bitwidth not in (8, 16, 32, 64):
+                continue
+            total_as1 += 1
+            ptr = ins.operands[0] if ins.operands else None
+            if ptr is None:
+                continue
+            if ptr.is_const and ptr.const_int is not None:
+                if ov is None or ov.is_constant(ptr.const_int, ins.bitwidth // 8):
+                    const_loads += 1
+                continue
+            if ptr.def_bb_index is not None and ptr.def_inst_index is not None:
+                pdef = by_pos.get((ptr.def_bb_index, ptr.def_inst_index))
+                if pdef is None:
+                    continue
+                if pdef.opcode == "inttoptr" and pdef.operands:
+                    op0 = pdef.operands[0]
+                    if op0.is_const and op0.const_int is not None:
+                        if ov is None or ov.is_constant(op0.const_int, ins.bitwidth // 8):
+                            const_loads += 1
+                    elif op0.def_bb_index is not None and op0.def_inst_index is not None:
+                        adef = by_pos.get((op0.def_bb_index, op0.def_inst_index))
+                        if adef and adef.opcode == "add":
+                            if any(o.is_const and o.const_int is not None for o in adef.operands):
+                                indexed_table_loads += 1
+                elif pdef.opcode == "getelementptr" and pdef.operands:
+                    base = pdef.operands[0]
+                    if base.is_const and base.const_int is not None:
+                        indexed_table_loads += 1
+        return {
+            "const_loads": const_loads,
+            "indexed_table_loads": indexed_table_loads,
+            "total_addrspace1_loads": total_as1,
+        }
+
+    def count_resolvable(self) -> Dict[str, int]:
+        """Diagnostic: count indirect branch sites eligible for `replace_indirect_br`."""
+        ibr = 0
+        kji = 0
+        for ins in self.instructions():
+            if ins.opcode == "indirectbr":
+                ibr += 1
+            elif ins.opcode == "call" and ins.callee == "karyo.jump_indirect":
+                kji += 1
+        return {"indirect_brs": ibr, "karyo_jump_indirect": kji, "total": ibr + kji}
+
     def fold_load_const(self, inst: IRInstruction, value: int) -> bool:
         """Fold an integer `load` instruction to `ConstantInt(value)`, erase it, and verify IR."""
+        if value is None or isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"fold_load_const requires an integer value, got {value!r}")
+        self._check_fresh(inst)
         ok = bool(
             _native.module_fold_load_const(
                 self._handle, int(inst.bb_index), int(inst.inst_index), int(value)
+            )
+        )
+        self._sync_workspace()
+        return ok
+
+    def fold_table_load(
+        self,
+        inst: IRInstruction,
+        base_va: int,
+        lo: int,
+        hi: int,
+        overlay: Optional[OverlayMap] = None,
+        *,
+        require_const: bool = False,
+    ) -> bool:
+        """Fold an indexed addrspace(1) table load `load(inttoptr(add(i, base_va)))` over `[lo, hi)`."""
+        self._check_fresh(inst)
+        ov = overlay if overlay is not None else (self._project.overlay if self._project else None)
+        if ov is None:
+            raise ValueError("fold_table_load requires an OverlayMap (or a Project-bound LiftedIR)")
+        ok = bool(
+            _native.module_fold_table_load(
+                self._handle,
+                int(inst.bb_index),
+                int(inst.inst_index),
+                int(base_va),
+                int(lo),
+                int(hi),
+                ov._handle,
+                bool(require_const),
             )
         )
         self._sync_workspace()
@@ -774,6 +892,9 @@ class LiftedIR:
         self, inst: IRInstruction, value: int, *, erase: bool = True
     ) -> bool:
         """Replace all uses of an integer instruction with `ConstantInt(value)` and verify IR."""
+        if value is None or isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"replace_uses_with_const requires an integer value, got {value!r}")
+        self._check_fresh(inst)
         ok = bool(
             _native.module_replace_uses_with_const(
                 self._handle,
@@ -788,6 +909,7 @@ class LiftedIR:
 
     def erase_if_dead(self, inst: IRInstruction) -> bool:
         """Erase a non-terminator instruction if it has zero remaining uses."""
+        self._check_fresh(inst)
         ok = bool(
             _native.module_erase_if_dead(
                 self._handle, int(inst.bb_index), int(inst.inst_index)
@@ -803,7 +925,8 @@ class LiftedIR:
         cases: Dict[int, str],
         default_block: str = "",
     ) -> bool:
-        """Replace an `indirectbr` or `@karyo.jump_indirect` with a verified `SwitchInst`."""
+        """Replace an `indirectbr` or `@karyo.jump_indirect` with a verified `SwitchInst` (with PHI fixup)."""
+        self._check_fresh(inst)
         norm_cases = {int(k): str(v) for k, v in cases.items()}
         ok = bool(
             _native.module_replace_indirect_br(
@@ -818,7 +941,8 @@ class LiftedIR:
         return ok
 
     def redirect_branch(self, inst: IRInstruction, old_succ: str, new_succ: str) -> bool:
-        """Redirect terminator edges `old_succ` -> `new_succ` with PHI & SSA verification."""
+        """Redirect terminator edges `old_succ` -> `new_succ` with PHI fixup & SSA verification."""
+        self._check_fresh(inst)
         ok = bool(
             _native.module_redirect_branch(
                 self._handle,
@@ -1011,6 +1135,7 @@ class LiftedIR:
         return obj
 
     def _sync_workspace(self) -> None:
+        self._version += 1
         if self._project is not None and self._va != 0:
             _native.ws_save_ir(self._project._handle, self._va, self._handle)
 

@@ -804,3 +804,96 @@ def test_multi_string_xor_loop_with_stack_probe_structured_folding(tmp_path: Pat
         assert found_xor_vas == expected_xor_vas
         assert ir.verify()[0]
         exp.commit("verified_multi_xor_loops")
+
+
+def test_replace_indirect_br_phi_fixup_fold_table_load_and_guards(tmp_path: Path) -> None:
+    """Verify PHI fixup in replace_indirect_br (merge & self-loop), fold_table_load, diagnostics, and guards."""
+    import pytest
+
+    # 1. PHI-heavy CFF merge block + self-loop for replace_indirect_br
+    ir_text = """
+declare void @karyo.jump_indirect(i64)
+
+define i64 @cff_phi_test(i64 %x, i64 %target) {
+entry:
+  %cmp = icmp eq i64 %x, 0
+  br i1 %cmp, label %left, label %right
+
+left:
+  %v1 = add i64 %x, 10
+  br label %merge
+
+right:
+  %v2 = add i64 %x, 20
+  br label %merge
+
+merge:
+  %p = phi i64 [ %v1, %left ], [ %v2, %right ]
+  call void @karyo.jump_indirect(i64 %target)
+  ret i64 %p
+}
+"""
+    ir = karyo.module_from_ir(ir_text, "x86_64", 0x140001000)
+    assert ir.count_resolvable() == {"indirect_brs": 0, "karyo_jump_indirect": 1, "total": 1}
+    jcalls = [ins for ins in ir.instructions() if ins.is_karyo_indirect_br()]
+    assert len(jcalls) == 1
+    # Target both self-loop (`merge`, which has a PHI) and `left` (plus duplicate case -> same target)
+    assert ir.replace_indirect_br(jcalls[0], {1: "merge", 2: "merge", 3: "left"})
+    ok, err = ir.verify()
+    assert ok, err
+    assert ir.count_resolvable()["total"] == 0
+
+    # Stale IRInstruction guard after mutation
+    with pytest.raises(RuntimeError, match="already erased or stale"):
+        ir.replace_indirect_br(jcalls[0], {1: "left"})
+
+    # 2. fold_table_load + count_foldable + None guard + stale erase guard + const_only overlay read
+    tbl = b"HELLO_KARYO_TBL\x00"
+    rdata = bytearray(0x200)
+    rdata[0 : len(tbl)] = tbl  # VA = 0x140002000
+
+    # mov rax, 0x140002000; movzx eax, byte ptr [rax + rcx]; ret
+    code = b"\x48\xB8" + struct.pack("<Q", 0x140002000) + b"\x0F\xB6\x04\x08\xC3"
+    text = bytearray(b"\xCC" * 0x400)
+    text[0 : len(code)] = code
+
+    exe = tmp_path / "tbl_fold.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), bytes(rdata)))
+    proj = karyo.create(exe, tmp_path / "ws_tbl")
+
+    # Overlay const_only vs mutable read consistency
+    ov = proj.overlay.clone()
+    ov.add_mutable(0x140009000, b"\x00\x00\x00\x00", label="bss_zero")
+    assert ov.is_constant(0x140009000, 1) is False
+    assert ov.read(0x140009000, 1) == b"\x00"
+    assert ov.read(0x140009000, 1, const_only=True) is None
+    assert ov.read_const_bytes(0x140009000, 1) is None
+    with pytest.raises(KeyError):
+        ov.read_bytes(0x140009000, 1, const_only=True)
+
+    with proj.experiment("tbl_fold_exp") as exp:
+        ir2 = proj.func(0x140001000).lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
+        diag = ir2.count_foldable()
+        assert diag["indexed_table_loads"] == 1
+        assert diag["total_addrspace1_loads"] == 1
+
+        loads = [ins for ins in ir2.instructions() if ins.opcode == "load" and ins.addrspace == 1]
+        assert len(loads) == 1
+
+        # None guard raises ValueError (not TypeError)
+        with pytest.raises(ValueError):
+            ir2.fold_load_const(loads[0], None)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            ir2.replace_uses_with_const(loads[0], None)  # type: ignore[arg-type]
+
+        # Fold indexed table load into addrspace(0) private constant table
+        assert ir2.fold_table_load(loads[0], 0x140002000, 0, len(tbl))
+        ok, err = ir2.verify()
+        assert ok, err
+        assert "karyo_tbl_140002000" in ir2.text
+        assert ir2.count_foldable()["total_addrspace1_loads"] == 0
+
+        # Stale instruction reuse raises clear error
+        with pytest.raises(RuntimeError, match="already erased or stale"):
+            ir2.replace_uses_with_const(loads[0], 0)
+        exp.commit("folded_table")

@@ -171,6 +171,8 @@ class LiftedModule {
 
   /// Closed invariant-preserving IR mutation verbs (each validates types/SSA and runs verify()):
   bool fold_load_const(uint32_t bb_index, uint32_t inst_index, uint64_t value);
+  bool fold_table_load(uint32_t bb_index, uint32_t inst_index, VA base_va, uint64_t lo,
+                       uint64_t hi, const OverlayMap& overlay, bool require_const = false);
   bool replace_uses_with_const(uint32_t bb_index, uint32_t inst_index, uint64_t value,
                                bool erase_if_unused = true);
   bool erase_if_dead(uint32_t bb_index, uint32_t inst_index);
