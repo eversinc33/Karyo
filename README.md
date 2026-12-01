@@ -8,14 +8,14 @@
 
 ### Features & Architecture
 
-Karyo models deobfuscation as a **single-source-of-truth pipeline** from machine code to verified native code:
+Karyo models deobfuscation as a lifting pipeline (x86 -> SLEIGH -> LLVM) and works as a bin2bin deobfuscator.
 
 - **Transactional Workspace (`state.sqlite` + content-addressed objects):** Every analysis or deobfuscation run happens inside an explicit `experiment` branch. Agents can inspect lifted LLVM IR, verify equivalence, and `commit` or `rollback` at any step.
 - **PE32 / PE32+ Loader & Layered `OverlayMap`:** Loads Windows x86/x64 binaries via LIEF and layers virtual memory snapshots (e.g., decrypted bytecode, unpacked `.data`, or runtime-initialized VM tables) on top of the original image without mutating it.
-- **SLEIGH $\rightarrow$ LLVM 19 Lifter:** Lifts x86/x64 instructions via Ghidra SLEIGH (`libsla`) into LLVM IR (`addrspace(0)` for local registers/promoted arenas, `addrspace(1)` for target virtual memory), preserving exact instruction semantics.
-- **VPC-Sensitive Concolic Explorer:** Explores virtualized or obfuscated functions with a configurable `NodeKey` (`StateExpr` for `VIP`/rolling keys, memory arenas promoted to stack allocas, call-boundary modeling, and dependency-guided dispatcher splitting) to specialize VM handlers into clean, flat LLVM IR.
+- **SLEIGH -> LLVM 19 Lifter:** Lifts x86/x64 instructions via Ghidra SLEIGH into LLVM IR, preserving exact instruction semantics.
+- **VPC-Sensitive Concolic Explorer:** Explores virtualized or obfuscated functions with a configurable `NodeKey` to lift VM handlers into clean, flat LLVM IR.
 - **Deobfuscation Passes & CoBRA MBA:** Includes `OverlayFold`, `StackPromotion`, `PartialRegCleanup`, `CFFUnflatten`, `OpaquePredicatePass`, `IndirectBranchResolvePass`, and Trail of Bits' `CoBRA` MBA simplifier.
-- **Formal & Differential Verification (`Z3` + `Unicorn`):** Proves IR equivalence via `z3.verify_equiv` (`QF_BV` + `Array` + `UF`) and runs side-by-side Unicorn emulation (`verify_by_emulation`) against the original binary with JIT watchpoints and TEB/PEB stubs.
+- **Formal & Differential Verification (`Z3` + `Unicorn`):** Proves IR equivalence via `z3.verify_equiv` (`QF_BV` + `Array` + `UF`) and runs side-by-side Unicorn emulation (`verify_by_emulation`) against the original binary.
 - **In-Place PE Patching:** Compiles simplified LLVM IR to Windows COFF `.obj`, resolves IAT/helper symbols, places devirtualized code in-place inside wiped dead `.text` ranges (or a fallback section), merges surviving + new `.pdata` unwind entries, emits `DIR64`/`HIGHLOW` base relocations, and writes detour jumps.
 
 ### Getting started
