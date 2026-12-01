@@ -126,8 +126,8 @@ struct NodeKeySpec {
   std::vector<std::pair<VA, VA>> dispatcher_ranges;
 
   /// Stack window `[RSP .. RSP + dispatcher_stack_window]` scanned during dispatcher execution for
-  /// pushed bytecode RVAs / return stubs matching `dispatcher_stack_value_ranges`.
-  uint64_t dispatcher_stack_window = 0xD0;
+  /// pushed bytecode RVAs / return stubs matching `dispatcher_stack_value_ranges` (0 = disabled).
+  uint64_t dispatcher_stack_window = 0;
 
   /// Value intervals `[lo, hi)` hashed when scanning the dispatcher stack window (e.g., VM code VAs
   /// `[vm_lo, text_end)` and bytecode RVAs `[min_rva, text_rva_end)`).

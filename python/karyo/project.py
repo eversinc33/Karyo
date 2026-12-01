@@ -284,7 +284,7 @@ class NodeKeySpec:
     hash_tos_in_vm_ranges: bool = True
     key_exprs: Sequence[StateExpr] = ()
     dispatcher_ranges: Sequence[tuple[int, int]] = ()
-    dispatcher_stack_window: int = 0xD0
+    dispatcher_stack_window: int = 0
     dispatcher_stack_value_ranges: Sequence[tuple[int, int]] = ()
     custom_key_fn: Optional[Callable[[ConcolicStateProxy, int, int], int]] = None
 

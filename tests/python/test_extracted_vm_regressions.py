@@ -561,6 +561,7 @@ def test_live_vmp3_extracted_entry_0x40c890(tmp_path: Path) -> None:
             vpc_expr=karyo.StateExpr.reg("ESI"),
             track_rsp_in_ranges=[(vmp_lo, vmp_hi), (0x40C890, 0x40C90A)],
             hash_tos_in_vm_ranges=True,
+            dispatcher_stack_window=0xD0,
         ),
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x40C890,

@@ -126,6 +126,7 @@ def main():
             vpc_expr=karyo.StateExpr.reg("esi"),
             key_exprs=[karyo.StateExpr.reg("edi"), karyo.StateExpr.reg("ebx"), karyo.StateExpr.reg("ebp")],
             track_rsp_in_ranges=vm_ranges,
+            dispatcher_stack_window=0xD0,
         ),
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x40C890,
