@@ -94,6 +94,22 @@ with proj.experiment("custom_ir_pass") as exp:
     fn.replace_ir(ir)  # or `karyo.module_from_bitcode(bc, arch, va)` / `karyo.module_from_ir(txt, arch, va)`
     exp.commit("Applied custom pass")
 
+# 3d. Structured IR inspection (`!karyo.va` provenance) & invariant-preserving mutation verbs
+with proj.experiment("structured_ir_fold") as exp:
+    ir = fn.lift(opt_pipeline=passes.CLEAN_LIFT_PIPELINE)
+    for bb in ir.blocks:
+        for ins in bb.insts:
+            # Typed fields: `ins.opcode`, `ins.type`, `ins.va` (!karyo.va), `ins.addrspace`, `ins.operands` (IRValue)
+            if ins.opcode == "load" and ins.addrspace == 1 and ins.bitwidth == 8:
+                # Safe SSA/addrspace-checked mutation verbs:
+                #   ir.fold_load_const(ins, 0x41)
+                #   ir.replace_uses_with_const(ins, 0x41, erase=True)
+                #   ir.erase_if_dead(ins)
+                #   ir.replace_indirect_br(call_or_ibr, {0x401200: "bb_401200"})
+                #   ir.redirect_branch(bb.terminator, "bb_old", "bb_new")
+                pass
+    exp.commit("Structured IR pass")
+
 # 4. Trail of Bits CoBRA MBA Simplification (standalone expression OR lifted IR)
 mba = karyo.cobra_simplify(
     "((x | 0x5C90) * (x & 0x5C90)) + (((x & 0x5C90) ^ 0x5C90) * (x & 0xA36F))",

@@ -597,6 +597,103 @@ class OverlayMap:
         return bool(_native.overlay_is_constant(self._handle, va, size))
 
 
+@dataclass(frozen=True)
+class IRValue:
+    """Typed read-only view of an LLVM operand / SSA value."""
+
+    name: str
+    type: str
+    bitwidth: int
+    addrspace: Optional[int]
+    is_const: bool
+    const_int: Optional[int]
+    is_arg: bool
+    is_inst: bool
+    def_bb_index: Optional[int]
+    def_inst_index: Optional[int]
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "IRValue":
+        return cls(
+            name=str(d.get("name", "")),
+            type=str(d.get("type", "")),
+            bitwidth=int(d.get("bitwidth", 0)),
+            addrspace=int(d["addrspace"]) if d.get("addrspace") is not None else None,
+            is_const=bool(d.get("is_const", False)),
+            const_int=int(d["const_int"]) if d.get("const_int") is not None else None,
+            is_arg=bool(d.get("is_arg", False)),
+            is_inst=bool(d.get("is_inst", False)),
+            def_bb_index=int(d["def_bb_index"]) if d.get("def_bb_index") is not None else None,
+            def_inst_index=(
+                int(d["def_inst_index"]) if d.get("def_inst_index") is not None else None
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class IRInstruction:
+    """Typed read-only view of an LLVM instruction with `!karyo.va` provenance."""
+
+    bb_index: int
+    inst_index: int
+    parent: str
+    name: str
+    opcode: str
+    type: str
+    bitwidth: int
+    addrspace: Optional[int]
+    va: Optional[int]
+    callee: Optional[str]
+    num_uses: int
+    text: str
+    operands: Tuple[IRValue, ...]
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "IRInstruction":
+        return cls(
+            bb_index=int(d["bb_index"]),
+            inst_index=int(d["inst_index"]),
+            parent=str(d.get("parent", "")),
+            name=str(d.get("name", "")),
+            opcode=str(d.get("opcode", "")),
+            type=str(d.get("type", "")),
+            bitwidth=int(d.get("bitwidth", 0)),
+            addrspace=int(d["addrspace"]) if d.get("addrspace") is not None else None,
+            va=int(d["va"]) if d.get("va") is not None else None,
+            callee=str(d["callee"]) if d.get("callee") is not None else None,
+            num_uses=int(d.get("num_uses", 0)),
+            text=str(d.get("text", "")),
+            operands=tuple(IRValue.from_dict(op) for op in d.get("operands", [])),
+        )
+
+
+@dataclass(frozen=True)
+class IRBasicBlock:
+    """Typed read-only view of an LLVM basic block."""
+
+    index: int
+    name: str
+    va: Optional[int]
+    preds: Tuple[str, ...]
+    succs: Tuple[str, ...]
+    insts: Tuple[IRInstruction, ...]
+
+    @property
+    def terminator(self) -> Optional[IRInstruction]:
+        return self.insts[-1] if self.insts else None
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "IRBasicBlock":
+        return cls(
+            index=int(d["index"]),
+            name=str(d.get("name", "")),
+            va=int(d["va"]) if d.get("va") is not None else None,
+            preds=tuple(str(p) for p in d.get("preds", [])),
+            succs=tuple(str(s) for s in d.get("succs", [])),
+            insts=tuple(IRInstruction.from_dict(ins) for ins in d.get("insts", [])),
+        )
+
+
 class LiftedIR:
     """Wrapper around a lifted LLVM 19 Module with pass helpers and COFF emission."""
 
@@ -652,6 +749,87 @@ class LiftedIR:
 
     def verify(self) -> tuple[bool, str]:
         return _native.module_verify(self._handle)
+
+    @property
+    def blocks(self) -> List[IRBasicBlock]:
+        """Structured read-only view of basic blocks, instructions, operands, and `!karyo.va`."""
+        raw = _native.module_inspect_blocks(self._handle)
+        return [IRBasicBlock.from_dict(b) for b in raw]
+
+    def instructions(self) -> List[IRInstruction]:
+        """Flat list of all instructions across `self.blocks`."""
+        return [ins for bb in self.blocks for ins in bb.insts]
+
+    def fold_load_const(self, inst: IRInstruction, value: int) -> bool:
+        """Fold an integer `load` instruction to `ConstantInt(value)`, erase it, and verify IR."""
+        ok = bool(
+            _native.module_fold_load_const(
+                self._handle, int(inst.bb_index), int(inst.inst_index), int(value)
+            )
+        )
+        self._sync_workspace()
+        return ok
+
+    def replace_uses_with_const(
+        self, inst: IRInstruction, value: int, *, erase: bool = True
+    ) -> bool:
+        """Replace all uses of an integer instruction with `ConstantInt(value)` and verify IR."""
+        ok = bool(
+            _native.module_replace_uses_with_const(
+                self._handle,
+                int(inst.bb_index),
+                int(inst.inst_index),
+                int(value),
+                bool(erase),
+            )
+        )
+        self._sync_workspace()
+        return ok
+
+    def erase_if_dead(self, inst: IRInstruction) -> bool:
+        """Erase a non-terminator instruction if it has zero remaining uses."""
+        ok = bool(
+            _native.module_erase_if_dead(
+                self._handle, int(inst.bb_index), int(inst.inst_index)
+            )
+        )
+        if ok:
+            self._sync_workspace()
+        return ok
+
+    def replace_indirect_br(
+        self,
+        inst: IRInstruction,
+        cases: Dict[int, str],
+        default_block: str = "",
+    ) -> bool:
+        """Replace an `indirectbr` or `@karyo.jump_indirect` with a verified `SwitchInst`."""
+        norm_cases = {int(k): str(v) for k, v in cases.items()}
+        ok = bool(
+            _native.module_replace_indirect_br(
+                self._handle,
+                int(inst.bb_index),
+                int(inst.inst_index),
+                norm_cases,
+                str(default_block),
+            )
+        )
+        self._sync_workspace()
+        return ok
+
+    def redirect_branch(self, inst: IRInstruction, old_succ: str, new_succ: str) -> bool:
+        """Redirect terminator edges `old_succ` -> `new_succ` with PHI & SSA verification."""
+        ok = bool(
+            _native.module_redirect_branch(
+                self._handle,
+                int(inst.bb_index),
+                int(inst.inst_index),
+                str(old_succ),
+                str(new_succ),
+            )
+        )
+        self._sync_workspace()
+        return ok
 
     def fold_overlay(self, overlay: OverlayMap) -> int:
         count = int(_native.module_fold_overlay(self._handle, overlay._handle))

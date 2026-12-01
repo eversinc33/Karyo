@@ -8,6 +8,7 @@
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/Support/SourceMgr.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
@@ -18,7 +19,9 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
+#include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/ModuleSlotTracker.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/Verifier.h>
@@ -2440,6 +2443,20 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
     return mod.getOrInsertFunction("karyo.jump_indirect", jty);
   };
 
+  const unsigned karyo_va_kind = ctx.getMDKindID("karyo.va");
+  auto make_va_md = [&](VA va) -> llvm::MDNode* {
+    return llvm::MDNode::get(
+        ctx, {llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, va))});
+  };
+  auto tag_untagged_block = [&](llvm::BasicBlock* b, llvm::MDNode* md) {
+    if (!b || !md) return;
+    for (auto& I : *b) {
+      if (!I.getMetadata(karyo_va_kind)) {
+        I.setMetadata(karyo_va_kind, md);
+      }
+    }
+  };
+
   // Lift each CFG basic block
   for (const auto& [bb_va, bb] : cfg.blocks) {
     PCodeBlock pblock = sleigh_.lift_block(mem, bb);
@@ -2557,6 +2574,27 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
       const auto& pinsn = pblock.insns[i_idx];
       if (builder.GetInsertBlock()->getTerminator() != nullptr) break;
 
+      llvm::MDNode* insn_va_md = make_va_md(pinsn.va);
+      llvm::BasicBlock* start_bb = builder.GetInsertBlock();
+      std::map<size_t, llvm::BasicBlock*> intra_bbs;
+      llvm::BasicBlock* next_insn_bb = nullptr;
+      struct InsnVaTagger {
+        llvm::BasicBlock* start_bb;
+        llvm::IRBuilder<>& builder;
+        std::map<size_t, llvm::BasicBlock*>& intra_bbs;
+        llvm::BasicBlock*& next_insn_bb;
+        llvm::MDNode* md;
+        std::function<void(llvm::BasicBlock*, llvm::MDNode*)> tag_fn;
+        ~InsnVaTagger() {
+          tag_fn(start_bb, md);
+          tag_fn(builder.GetInsertBlock(), md);
+          for (auto& [_, ibb] : intra_bbs) {
+            tag_fn(ibb, md);
+          }
+          tag_fn(next_insn_bb, md);
+        }
+      } va_tagger{start_bb, builder, intra_bbs, next_insn_bb, insn_va_md, tag_untagged_block};
+
       if (i_idx < bb.instructions.size()) {
         const std::string& mnem = bb.instructions[i_idx].mnemonic;
         if (mnem == "cpuid") {
@@ -2607,7 +2645,6 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
       }
 
       // Pre-scan for intra-instruction relative P-Code branch targets (CMOVcc, REP, etc.)
-      std::map<size_t, llvm::BasicBlock*> intra_bbs;
       for (size_t op_i = 0; op_i < pinsn.ops.size(); ++op_i) {
         const auto& op = pinsn.ops[op_i];
         auto opc = static_cast<ghidra::OpCode>(op.opcode);
@@ -2626,7 +2663,6 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
 
       VA insn_next_va = pinsn.va + pinsn.length;
       const bool has_next_insn_in_bb = (i_idx + 1 < pblock.insns.size());
-      llvm::BasicBlock* next_insn_bb = nullptr;
       auto get_next_insn_bb = [&]() -> llvm::BasicBlock* {
         if (!next_insn_bb) {
           next_insn_bb = llvm::BasicBlock::Create(ctx, "inst_next", fn);
@@ -3113,10 +3149,15 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
 
     // Ensure basic block has a valid LLVM terminator
     if (builder.GetInsertBlock()->getTerminator() == nullptr) {
+      llvm::Instruction* term = nullptr;
       if (!bb.successors.empty() && va_to_bb.contains(bb.successors[0])) {
-        builder.CreateBr(va_to_bb[bb.successors[0]]);
+        term = builder.CreateBr(va_to_bb[bb.successors[0]]);
       } else {
-        builder.CreateBr(exit_bb);
+        term = builder.CreateBr(exit_bb);
+      }
+      if (term) {
+        VA term_va = pblock.insns.empty() ? bb_va : pblock.insns.back().va;
+        term->setMetadata(karyo_va_kind, make_va_md(term_va));
       }
     }
   }
@@ -3174,6 +3215,421 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
   }
 
   return lm;
+}
+
+namespace {
+
+llvm::Function* primary_defined_function(llvm::Module& mod, const std::string& preferred) {
+  if (!preferred.empty()) {
+    if (auto* f = mod.getFunction(preferred); f && !f->isDeclaration()) {
+      return f;
+    }
+  }
+  for (auto& f : mod) {
+    if (!f.isDeclaration()) return &f;
+  }
+  return nullptr;
+}
+
+llvm::Instruction* lookup_instruction(llvm::Function* fn, uint32_t bb_index, uint32_t inst_index) {
+  if (!fn) throw std::invalid_argument("Module has no defined function");
+  uint32_t b_i = 0;
+  for (auto& BB : *fn) {
+    if (b_i == bb_index) {
+      uint32_t i_i = 0;
+      for (auto& I : BB) {
+        if (i_i == inst_index) return &I;
+        ++i_i;
+      }
+      throw std::out_of_range("inst_index out of range for basic block");
+    }
+    ++b_i;
+  }
+  throw std::out_of_range("bb_index out of range for function");
+}
+
+llvm::BasicBlock* find_block_by_name(llvm::Function* fn, const std::string& name) {
+  if (!fn) return nullptr;
+  for (auto& BB : *fn) {
+    if (BB.getName() == name) return &BB;
+  }
+  return nullptr;
+}
+
+std::string type_to_string(const llvm::Type* ty) {
+  if (!ty) return "";
+  std::string s;
+  llvm::raw_string_ostream os(s);
+  ty->print(os);
+  return s;
+}
+
+std::string value_display_name(const llvm::Value* v, llvm::ModuleSlotTracker& mst) {
+  if (!v) return "";
+  if (llvm::isa<llvm::BasicBlock>(v)) {
+    if (v->hasName()) return v->getName().str();
+    int slot = mst.getLocalSlot(v);
+    return slot >= 0 ? std::to_string(slot) : "";
+  }
+  if (llvm::isa<llvm::GlobalValue>(v)) {
+    if (v->hasName()) return "@" + v->getName().str();
+    return "";
+  }
+  if (v->hasName()) return "%" + v->getName().str();
+  if (!v->getType()->isVoidTy() && !llvm::isa<llvm::Constant>(v)) {
+    int slot = mst.getLocalSlot(v);
+    if (slot >= 0) return "%" + std::to_string(slot);
+  }
+  return "";
+}
+
+}  // namespace
+
+std::vector<IRBasicBlockInfo> LiftedModule::inspect_blocks() const {
+  std::vector<IRBasicBlockInfo> out;
+  const llvm::Function* fn = primary_defined_function(*mod_, func_name_);
+  if (!fn) return out;
+
+  llvm::ModuleSlotTracker mst(mod_.get());
+  mst.incorporateFunction(*fn);
+
+  const unsigned karyo_va_kind = ctx_->getMDKindID("karyo.va");
+
+  // Map Instruction* -> (bb_index, inst_index) for operand def references
+  std::unordered_map<const llvm::Instruction*, std::pair<uint32_t, uint32_t>> inst_pos;
+  uint32_t b_idx = 0;
+  for (const auto& BB : *fn) {
+    uint32_t i_idx = 0;
+    for (const auto& I : BB) {
+      inst_pos[&I] = {b_idx, i_idx};
+      ++i_idx;
+    }
+    ++b_idx;
+  }
+
+  b_idx = 0;
+  for (const auto& BB : *fn) {
+    IRBasicBlockInfo binfo;
+    binfo.index = b_idx;
+    binfo.name = value_display_name(&BB, mst);
+
+    for (const llvm::BasicBlock* pred : llvm::predecessors(&BB)) {
+      binfo.preds.push_back(value_display_name(pred, mst));
+    }
+    for (const llvm::BasicBlock* succ : llvm::successors(&BB)) {
+      binfo.succs.push_back(value_display_name(succ, mst));
+    }
+
+    uint32_t i_idx = 0;
+    for (const auto& I : BB) {
+      IRInstructionInfo iinfo;
+      iinfo.bb_index = b_idx;
+      iinfo.inst_index = i_idx;
+      iinfo.parent = binfo.name;
+      iinfo.name = value_display_name(&I, mst);
+      iinfo.opcode = I.getOpcodeName();
+      iinfo.type = type_to_string(I.getType());
+      if (I.getType()->isIntegerTy()) {
+        iinfo.bitwidth = I.getType()->getIntegerBitWidth();
+      }
+      if (I.getType()->isPointerTy()) {
+        iinfo.addrspace = I.getType()->getPointerAddressSpace();
+      } else if (const auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        iinfo.addrspace = li->getPointerAddressSpace();
+      } else if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        iinfo.addrspace = si->getPointerAddressSpace();
+      }
+      if (const auto* md = I.getMetadata(karyo_va_kind)) {
+        if (md->getNumOperands() >= 1) {
+          if (const auto* cam = llvm::dyn_cast<llvm::ConstantAsMetadata>(md->getOperand(0))) {
+            if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cam->getValue())) {
+              iinfo.va = ci->getZExtValue();
+            }
+          }
+        }
+      }
+      if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        if (const auto* callee = cb->getCalledFunction()) {
+          iinfo.callee = callee->getName().str();
+        }
+      }
+      iinfo.num_uses = I.getNumUses();
+      {
+        std::string txt;
+        llvm::raw_string_ostream os(txt);
+        I.print(os);
+        size_t first = txt.find_first_not_of(" \t");
+        iinfo.text = (first == std::string::npos) ? txt : txt.substr(first);
+      }
+
+      iinfo.operands.reserve(I.getNumOperands());
+      for (const llvm::Use& u : I.operands()) {
+        const llvm::Value* op = u.get();
+        IRValueInfo vinfo;
+        vinfo.name = value_display_name(op, mst);
+        vinfo.type = type_to_string(op->getType());
+        if (op->getType()->isIntegerTy()) {
+          vinfo.bitwidth = op->getType()->getIntegerBitWidth();
+        }
+        if (op->getType()->isPointerTy()) {
+          vinfo.addrspace = op->getType()->getPointerAddressSpace();
+        }
+        vinfo.is_const = llvm::isa<llvm::Constant>(op);
+        if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op)) {
+          if (ci->getBitWidth() <= 64) {
+            vinfo.const_int = ci->getZExtValue();
+          }
+        } else if (const auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(op)) {
+          if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
+            if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
+              if (ci->getBitWidth() <= 64) {
+                vinfo.const_int = ci->getZExtValue();
+              }
+            }
+          }
+        }
+        vinfo.is_arg = llvm::isa<llvm::Argument>(op);
+        if (const auto* def_i = llvm::dyn_cast<llvm::Instruction>(op)) {
+          vinfo.is_inst = true;
+          if (auto it = inst_pos.find(def_i); it != inst_pos.end()) {
+            vinfo.def_bb_index = it->second.first;
+            vinfo.def_inst_index = it->second.second;
+          }
+        }
+        iinfo.operands.push_back(std::move(vinfo));
+      }
+
+      if (!binfo.va.has_value() && iinfo.va.has_value()) {
+        binfo.va = iinfo.va;
+      }
+      binfo.insts.push_back(std::move(iinfo));
+      ++i_idx;
+    }
+
+    if (!binfo.va.has_value() && binfo.name.rfind("bb_", 0) == 0 && binfo.name.size() > 3) {
+      try {
+        size_t pos = 0;
+        std::string hex = binfo.name.substr(3);
+        VA parsed = std::stoull(hex, &pos, 16);
+        if (pos == hex.size() && parsed >= 0x1000) {
+          binfo.va = parsed;
+        }
+      } catch (...) {
+      }
+    }
+
+    out.push_back(std::move(binfo));
+    ++b_idx;
+  }
+  return out;
+}
+
+bool LiftedModule::fold_load_const(uint32_t bb_index, uint32_t inst_index, uint64_t value) {
+  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
+  llvm::Instruction* I = lookup_instruction(fn, bb_index, inst_index);
+  auto* li = llvm::dyn_cast<llvm::LoadInst>(I);
+  if (!li) {
+    throw std::invalid_argument("fold_load_const requires a 'load' instruction");
+  }
+  if (!li->getType()->isIntegerTy()) {
+    throw std::invalid_argument("fold_load_const requires an integer-typed load");
+  }
+  auto* c = llvm::ConstantInt::get(li->getType(), value, false);
+  li->replaceAllUsesWith(c);
+  li->eraseFromParent();
+
+  std::string err;
+  if (!verify(&err)) {
+    throw std::runtime_error("IR verification failed after fold_load_const: " + err);
+  }
+  return true;
+}
+
+bool LiftedModule::replace_uses_with_const(uint32_t bb_index, uint32_t inst_index, uint64_t value,
+                                           bool erase_if_unused) {
+  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
+  llvm::Instruction* I = lookup_instruction(fn, bb_index, inst_index);
+  if (!I->getType()->isIntegerTy()) {
+    throw std::invalid_argument(
+        "replace_uses_with_const requires an integer-typed instruction (preserves addrspace safety)");
+  }
+  auto* c = llvm::ConstantInt::get(I->getType(), value, false);
+  I->replaceAllUsesWith(c);
+  if (erase_if_unused && !I->isTerminator() && I->use_empty() &&
+      (!I->mayHaveSideEffects() || llvm::isa<llvm::LoadInst>(I))) {
+    I->eraseFromParent();
+  }
+
+  std::string err;
+  if (!verify(&err)) {
+    throw std::runtime_error("IR verification failed after replace_uses_with_const: " + err);
+  }
+  return true;
+}
+
+bool LiftedModule::erase_if_dead(uint32_t bb_index, uint32_t inst_index) {
+  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
+  llvm::Instruction* I = lookup_instruction(fn, bb_index, inst_index);
+  if (I->isTerminator() || !I->use_empty()) {
+    return false;
+  }
+  I->eraseFromParent();
+
+  std::string err;
+  if (!verify(&err)) {
+    throw std::runtime_error("IR verification failed after erase_if_dead: " + err);
+  }
+  return true;
+}
+
+bool LiftedModule::replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
+                                       const std::vector<std::pair<uint64_t, std::string>>& cases,
+                                       const std::string& default_block) {
+  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
+  llvm::Instruction* I = lookup_instruction(fn, bb_index, inst_index);
+  llvm::BasicBlock* bb = I->getParent();
+
+  llvm::Value* target_val = nullptr;
+  bool is_indirect_br = false;
+  if (auto* ibr = llvm::dyn_cast<llvm::IndirectBrInst>(I)) {
+    is_indirect_br = true;
+    llvm::IRBuilder<> B(ibr);
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, arch_ == Arch::X86_64 ? 64 : 32);
+    target_val = B.CreatePtrToInt(ibr->getAddress(), iptr_ty);
+  } else if (auto* ci = llvm::dyn_cast<llvm::CallInst>(I)) {
+    if (!ci->getCalledFunction() || ci->getCalledFunction()->getName() != "karyo.jump_indirect" ||
+        ci->arg_size() < 1) {
+      throw std::invalid_argument(
+          "replace_indirect_br requires an indirectbr or @karyo.jump_indirect call");
+    }
+    target_val = ci->getArgOperand(0);
+    if (!target_val->getType()->isIntegerTy()) {
+      throw std::invalid_argument("@karyo.jump_indirect target operand must be integer-typed");
+    }
+  } else {
+    throw std::invalid_argument(
+        "replace_indirect_br requires an indirectbr or @karyo.jump_indirect call");
+  }
+
+  auto* target_int_ty = llvm::cast<llvm::IntegerType>(target_val->getType());
+
+  std::vector<std::pair<uint64_t, llvm::BasicBlock*>> resolved_cases;
+  std::set<uint64_t> seen_vals;
+  resolved_cases.reserve(cases.size());
+  for (const auto& [val, bname] : cases) {
+    if (!seen_vals.insert(val).second) {
+      throw std::invalid_argument("Duplicate case value in replace_indirect_br");
+    }
+    llvm::BasicBlock* tbb = find_block_by_name(fn, bname);
+    if (!tbb) {
+      throw std::invalid_argument("Target basic block not found: " + bname);
+    }
+    resolved_cases.emplace_back(val, tbb);
+  }
+
+  llvm::BasicBlock* def_bb = nullptr;
+  if (!default_block.empty()) {
+    def_bb = find_block_by_name(fn, default_block);
+    if (!def_bb) {
+      throw std::invalid_argument("Default basic block not found: " + default_block);
+    }
+  } else {
+    def_bb = llvm::BasicBlock::Create(*ctx_, "karyo_switch_default", fn);
+    llvm::IRBuilder<> DB(def_bb);
+    DB.CreateUnreachable();
+  }
+
+  // Update PHIs in old successors before dropping old terminator
+  if (auto* old_term = bb->getTerminator()) {
+    std::set<llvm::BasicBlock*> old_succs;
+    for (unsigned s = 0; s < old_term->getNumSuccessors(); ++s) {
+      old_succs.insert(old_term->getSuccessor(s));
+    }
+    for (llvm::BasicBlock* os : old_succs) {
+      os->removePredecessor(bb);
+    }
+  }
+
+  if (is_indirect_br) {
+    I->eraseFromParent();
+  } else {
+    // Erase all instructions after the @karyo.jump_indirect call (up to & including terminator)
+    std::vector<llvm::Instruction*> to_erase;
+    for (auto it = std::next(I->getIterator()); it != bb->end(); ++it) {
+      to_erase.push_back(&*it);
+    }
+    for (auto it = to_erase.rbegin(); it != to_erase.rend(); ++it) {
+      (*it)->dropAllReferences();
+    }
+    for (auto it = to_erase.rbegin(); it != to_erase.rend(); ++it) {
+      (*it)->eraseFromParent();
+    }
+    I->eraseFromParent();
+  }
+
+  llvm::IRBuilder<> B(bb);
+  auto* sw = B.CreateSwitch(target_val, def_bb, static_cast<unsigned>(resolved_cases.size()));
+  for (const auto& [val, tbb] : resolved_cases) {
+    sw->addCase(llvm::ConstantInt::get(target_int_ty, val, false), tbb);
+  }
+
+  std::string err;
+  if (!verify(&err)) {
+    throw std::runtime_error("IR verification failed after replace_indirect_br: " + err);
+  }
+  return true;
+}
+
+bool LiftedModule::redirect_branch(uint32_t bb_index, uint32_t inst_index,
+                                   const std::string& old_succ, const std::string& new_succ) {
+  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
+  llvm::Instruction* I = lookup_instruction(fn, bb_index, inst_index);
+  if (!I->isTerminator()) {
+    throw std::invalid_argument("redirect_branch requires a terminator instruction");
+  }
+  llvm::BasicBlock* bb = I->getParent();
+  llvm::BasicBlock* old_bb = find_block_by_name(fn, old_succ);
+  llvm::BasicBlock* new_bb = find_block_by_name(fn, new_succ);
+  if (!old_bb) throw std::invalid_argument("old_succ basic block not found: " + old_succ);
+  if (!new_bb) throw std::invalid_argument("new_succ basic block not found: " + new_succ);
+
+  // Refuse redirecting into a block with PHIs unless `bb` is already an incoming block
+  for (auto& phi : new_bb->phis()) {
+    if (phi.getBasicBlockIndex(bb) < 0) {
+      throw std::invalid_argument(
+          "redirect_branch refused: target block has PHI nodes without an incoming edge from " +
+          bb->getName().str());
+    }
+  }
+
+  bool changed = false;
+  for (unsigned s = 0; s < I->getNumSuccessors(); ++s) {
+    if (I->getSuccessor(s) == old_bb) {
+      I->setSuccessor(s, new_bb);
+      changed = true;
+    }
+  }
+  if (!changed) {
+    throw std::invalid_argument("Terminator does not have successor: " + old_succ);
+  }
+
+  // If old_bb is no longer a successor of bb, update its PHIs
+  bool still_succ = false;
+  for (unsigned s = 0; s < I->getNumSuccessors(); ++s) {
+    if (I->getSuccessor(s) == old_bb) {
+      still_succ = true;
+      break;
+    }
+  }
+  if (!still_succ) {
+    old_bb->removePredecessor(bb);
+  }
+
+  std::string err;
+  if (!verify(&err)) {
+    throw std::runtime_error("IR verification failed after redirect_branch: " + err);
+  }
+  return true;
 }
 
 }  // namespace karyo

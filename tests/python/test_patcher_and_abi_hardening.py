@@ -545,3 +545,262 @@ def test_cfg_truncated_resolve_reasons_optimize_if_smaller_and_read_bytes(tmp_pa
         assert isinstance(kept, bool)
         assert ir.verify()[0]
         exp.commit("checked")
+
+
+def test_structured_ir_read_va_provenance_and_mutation_verbs(tmp_path: Path) -> None:
+    """Verify !karyo.va provenance, IRBasicBlock/IRInstruction/IRValue reads, and all 5 mutation verbs."""
+    import pytest
+
+    # Function 1 @ 0x140001000:
+    #   48 8B 01   mov rax, [rcx]      (addrspace(1) i64 load at 0x140001000)
+    #   48 83 C0 05 add rax, 5         (at 0x140001003)
+    #   C3         ret                 (at 0x140001007)
+    # Function 2 @ 0x140001100:
+    #   FF E1      jmp rcx             (unresolved indirect branch -> @karyo.jump_indirect)
+    # Function 3 @ 0x140001200:
+    #   85 C9      test ecx, ecx
+    #   74 05      je +5 (0x140001209)
+    #   B8 01 00 00 00 mov eax, 1; C3 ret
+    #   B8 02 00 00 00 mov eax, 2; C3 ret
+    text = bytearray(b"\xCC" * 0x400)
+    text[0x00:0x08] = b"\x48\x8B\x01\x48\x83\xC0\x05\xC3"
+    text[0x100:0x102] = b"\xFF\xE1"
+    text[0x200:0x210] = (
+        b"\x85\xC9"
+        b"\x74\x06"
+        b"\xB8\x01\x00\x00\x00\xC3"
+        b"\xB8\x02\x00\x00\x00\xC3"
+    )
+
+    exe = tmp_path / "ir_verbs.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), b""))
+    proj = karyo.create(exe, tmp_path / "ws")
+
+    # 1. Structured read + !karyo.va provenance + fold_load_const + replace_uses_with_const
+    with proj.experiment("verbs_1") as exp:
+        ir = proj.func(0x140001000).lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
+        blocks = ir.blocks
+        assert len(blocks) >= 1
+        vas = {ins.va for ins in ir.instructions() if ins.va is not None}
+        assert 0x140001000 in vas
+        assert 0x140001003 in vas or 0x140001007 in vas
+
+        loads = [ins for ins in ir.instructions() if ins.opcode == "load" and ins.addrspace == 1]
+        assert len(loads) == 1
+        assert loads[0].bitwidth == 64
+        assert loads[0].va == 0x140001000
+
+        # Reject folding non-load with fold_load_const
+        rets = [ins for ins in ir.instructions() if ins.opcode == "ret"]
+        assert len(rets) >= 1
+        with pytest.raises(RuntimeError):
+            ir.fold_load_const(rets[0], 0)
+
+        # Reject replace_uses_with_const on pointer-typed instruction (addrspace safety)
+        ptrs = [ins for ins in ir.instructions() if ins.addrspace is not None and ins.opcode == "inttoptr"]
+        if ptrs:
+            with pytest.raises(RuntimeError):
+                ir.replace_uses_with_const(ptrs[0], 0)
+
+        # Fold the addrspace(1) load to 37 -> add 37 + 5 = 42
+        assert ir.fold_load_const(loads[0], 37)
+        ir.run_passes([karyo.passes.InstCombine, karyo.passes.DCE])
+        assert ir.verify()[0]
+        assert "ret i64 42" in ir.text
+
+        # Test erase_if_dead returns False on terminator
+        term = ir.blocks[0].terminator
+        assert term is not None
+        assert ir.erase_if_dead(term) is False
+        exp.commit("folded_load")
+
+    # 2. replace_indirect_br on @karyo.jump_indirect
+    with proj.experiment("verbs_2") as exp:
+        ir2 = proj.func(0x140001100).lift(opt_pipeline="")
+        jcalls = [
+            ins for ins in ir2.instructions()
+            if ins.opcode == "call" and ins.callee == "karyo.jump_indirect"
+        ]
+        assert len(jcalls) == 1
+        target_bb = ir2.blocks[-1].name
+        assert ir2.replace_indirect_br(jcalls[0], {0x140001100: target_bb})
+        assert ir2.verify()[0]
+        assert any(ins.opcode == "switch" for ins in ir2.instructions())
+        exp.commit("replaced_indirect_br")
+
+    # 3. redirect_branch on conditional terminator
+    with proj.experiment("verbs_3") as exp:
+        ir3 = proj.func(0x140001200).lift(opt_pipeline="mem2reg")
+        br_bb = next(bb for bb in ir3.blocks if len(bb.succs) == 2)
+        old_s, new_s = br_bb.succs[0], br_bb.succs[1]
+        assert br_bb.terminator is not None
+        assert ir3.redirect_branch(br_bb.terminator, old_s, new_s)
+        assert ir3.verify()[0]
+        exp.commit("redirected_branch")
+
+
+def test_synthetic_two_table_xor_string_obfuscation_folding(tmp_path: Path) -> None:
+    """End-to-end structured-IR detection & folding of a two-table byte-XOR string decryptor."""
+    # Mirrors the 86ea366f!0x402494 pattern: byte_tblA[i] ^ byte_tblB[i] with two .rdata tables.
+    secret = b"python312._pth\x00"
+    key = bytes((0x5A + i * 7) & 0xFF for i in range(len(secret)))
+    enc = bytes(a ^ b for a, b in zip(secret, key))
+
+    rdata = bytearray(0x200)
+    rdata[0x00 : len(enc)] = enc      # VA = 0x140002000
+    rdata[0x40 : 0x40 + len(key)] = key  # VA = 0x140002040
+
+    # x86-64 function @ 0x140001000(rcx = index):
+    #   mov rax, 0x140002000; movzx eax, byte ptr [rax + rcx]
+    #   mov rdx, 0x140002040; movzx edx, byte ptr [rdx + rcx]
+    #   xor eax, edx; ret
+    code = (
+        b"\x48\xB8" + struct.pack("<Q", 0x140002000)
+        + b"\x0F\xB6\x04\x08"  # movzx eax, byte ptr [rax + rcx]
+        + b"\x48\xBA" + struct.pack("<Q", 0x140002040)
+        + b"\x0F\xB6\x14\x0A"  # movzx edx, byte ptr [rdx + rcx]
+        + b"\x31\xD0"          # xor eax, edx
+        + b"\xC3"              # ret
+    )
+    text = bytearray(b"\xCC" * 0x400)
+    text[0 : len(code)] = code
+
+    exe = tmp_path / "xor_tables.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), bytes(rdata)))
+    proj = karyo.create(exe, tmp_path / "ws")
+
+    with proj.experiment("xor_table_fold") as exp:
+        ir = proj.func(0x140001000).lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
+
+        # Pure structured-IR detection (no regex over ir.text!)
+        inst_by_pos = {(ins.bb_index, ins.inst_index): ins for ins in ir.instructions()}
+
+        def trace_table_va(val: karyo.IRValue) -> int | None:
+            if val.is_const and val.const_int is not None and val.const_int >= 0x140002000:
+                return val.const_int
+            if val.def_bb_index is not None and val.def_inst_index is not None:
+                def_ins = inst_by_pos[(val.def_bb_index, val.def_inst_index)]
+                for op in def_ins.operands:
+                    hit = trace_table_va(op)
+                    if hit is not None:
+                        return hit
+            return None
+
+        xor_insts = [ins for ins in ir.instructions() if ins.opcode == "xor"]
+        assert len(xor_insts) == 1
+        table_vas = [trace_table_va(op) for op in xor_insts[0].operands]
+        assert sorted(v for v in table_vas if v is not None) == [0x140002000, 0x140002040]
+
+        # Decode string via strict overlay.read_bytes
+        b0 = proj.overlay.read_bytes(table_vas[0], len(secret))
+        b1 = proj.overlay.read_bytes(table_vas[1], len(secret))
+        decoded = bytes(x ^ y for x, y in zip(b0, b1))
+        assert decoded == secret
+
+        # Fold index-0 decrypted byte directly into the IR via closed mutation verb
+        assert ir.replace_uses_with_const(xor_insts[0], decoded[0])
+        ir.run_passes([karyo.passes.InstCombine, karyo.passes.DCE])
+        assert ir.verify()[0]
+        assert f"ret i64 {ord('p')}" in ir.text
+        exp.commit("folded_xor_string")
+
+
+def test_multi_string_xor_loop_with_stack_probe_structured_folding(tmp_path: Path) -> None:
+    """Self-contained regression mirroring 86ea366f!0x402494: stack probe + counted two-table XOR loops."""
+    strings = [b"LOCALAPPDATA\x00", b"python.zip\x00", b"main.py\x00"]
+    rdata_base = 0x140002000
+    rdata = bytearray(0x400)
+    off = 0
+    table_pairs: list[tuple[int, int, int]] = []
+    for idx, s in enumerate(strings):
+        key = bytes(((0x37 + idx * 19 + i * 11) & 0xFF) for i in range(len(s)))
+        enc = bytes(a ^ b for a, b in zip(s, key))
+        va_enc = rdata_base + off
+        rdata[off : off + len(enc)] = enc
+        off += 0x40
+        va_key = rdata_base + off
+        rdata[off : off + len(key)] = key
+        off += 0x40
+        table_pairs.append((va_enc, va_key, len(s)))
+
+    # Build x86-64 function @ 0x140001000:
+    #   mov eax, 0x1000; call chkstk (0x140001300); sub rsp, rax
+    #   For each (va_enc, va_key, n):
+    #     xor rcx, rcx
+    #     loop: mov r8, va_enc; mov al, [r8+rcx]; mov r9, va_key; xor al, [r9+rcx];
+    #           mov [rsp+rcx], al; inc rcx; cmp rcx, n; jb loop
+    #   add rsp, 0x1000; mov eax, 1; ret
+    code = bytearray()
+    code += b"\xB8\x00\x10\x00\x00"  # mov eax, 0x1000
+    call_pos = len(code)
+    code += b"\xE8" + struct.pack("<i", 0x300 - (call_pos + 5))  # call 0x140001300 (__chkstk)
+    code += b"\x48\x29\xC4"  # sub rsp, rax
+
+    expected_xor_vas: set[int] = set()
+    for va_enc, va_key, n in table_pairs:
+        code += b"\x48\x31\xC9"  # xor rcx, rcx
+        loop_start = len(code)
+        code += b"\x49\xB8" + struct.pack("<Q", va_enc)  # mov r8, va_enc
+        code += b"\x41\x8A\x04\x08"  # mov al, [r8 + rcx]
+        code += b"\x49\xB9" + struct.pack("<Q", va_key)  # mov r9, va_key
+        expected_xor_vas.add(0x140001000 + len(code))
+        code += b"\x41\x32\x04\x09"  # xor al, [r9 + rcx]
+        code += b"\x88\x04\x0C"  # mov [rsp + rcx], al
+        code += b"\x48\xFF\xC1"  # inc rcx
+        code += b"\x48\x83\xF9" + bytes([n])  # cmp rcx, n
+        rel = loop_start - (len(code) + 2)
+        code += b"\x72" + struct.pack("<b", rel)  # jb loop_start
+
+    code += b"\x48\x81\xC4\x00\x10\x00\x00"  # add rsp, 0x1000
+    code += b"\xB8\x01\x00\x00\x00"  # mov eax, 1
+    code += b"\xC3"  # ret
+
+    text = bytearray(b"\xCC" * 0x400)
+    text[0 : len(code)] = code
+    text[0x300:0x301] = b"\xC3"  # stub __chkstk @ 0x140001300
+
+    exe = tmp_path / "xor_loops_chkstk.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), bytes(rdata)))
+    proj = karyo.create(exe, tmp_path / "ws_xor_loops")
+
+    with proj.experiment("structured_xor_loops") as exp:
+        ir = proj.func(0x140001000).lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
+        inst_by_pos = {(ins.bb_index, ins.inst_index): ins for ins in ir.instructions()}
+
+        def bfs_table_base(start: karyo.IRValue) -> int | None:
+            queue = [start]
+            seen: set[tuple[int, int]] = set()
+            while queue:
+                cur = queue.pop(0)
+                if cur.is_const and cur.const_int is not None:
+                    if rdata_base <= cur.const_int < rdata_base + 0x400:
+                        return cur.const_int
+                if cur.def_bb_index is not None and cur.def_inst_index is not None:
+                    pos = (cur.def_bb_index, cur.def_inst_index)
+                    if pos in seen:
+                        continue
+                    seen.add(pos)
+                    def_ins = inst_by_pos[pos]
+                    if def_ins.opcode == "phi":
+                        continue
+                    queue.extend(def_ins.operands)
+            return None
+
+        recovered: set[str] = set()
+        found_xor_vas: set[int] = set()
+        for ins in ir.instructions():
+            if ins.opcode == "xor" and ins.bitwidth == 8 and len(ins.operands) == 2:
+                va_a = bfs_table_base(ins.operands[0])
+                va_b = bfs_table_base(ins.operands[1])
+                if va_a and va_b and va_a != va_b:
+                    if ins.va is not None:
+                        found_xor_vas.add(ins.va)
+                    raw_a = proj.overlay.read_bytes(va_a, 32)
+                    raw_b = proj.overlay.read_bytes(va_b, 32)
+                    dec = bytes(x ^ y for x, y in zip(raw_a, raw_b)).split(b"\x00", 1)[0]
+                    recovered.add(dec.decode("ascii"))
+
+        assert recovered == {"LOCALAPPDATA", "python.zip", "main.py"}
+        assert found_xor_vas == expected_xor_vas
+        assert ir.verify()[0]
+        exp.commit("verified_multi_xor_loops")

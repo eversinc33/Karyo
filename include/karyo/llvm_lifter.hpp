@@ -31,6 +31,44 @@ struct PathSpecializeOptions {
   uint32_t max_iters = 64;
 };
 
+struct IRValueInfo {
+  std::string name;
+  std::string type;
+  uint32_t bitwidth = 0;
+  std::optional<uint32_t> addrspace;
+  bool is_const = false;
+  std::optional<uint64_t> const_int;
+  bool is_arg = false;
+  bool is_inst = false;
+  std::optional<uint32_t> def_bb_index;
+  std::optional<uint32_t> def_inst_index;
+};
+
+struct IRInstructionInfo {
+  uint32_t bb_index = 0;
+  uint32_t inst_index = 0;
+  std::string parent;
+  std::string name;
+  std::string opcode;
+  std::string type;
+  uint32_t bitwidth = 0;
+  std::optional<uint32_t> addrspace;
+  std::optional<VA> va;
+  std::optional<std::string> callee;
+  uint32_t num_uses = 0;
+  std::string text;
+  std::vector<IRValueInfo> operands;
+};
+
+struct IRBasicBlockInfo {
+  uint32_t index = 0;
+  std::string name;
+  std::optional<VA> va;
+  std::vector<std::string> preds;
+  std::vector<std::string> succs;
+  std::vector<IRInstructionInfo> insts;
+};
+
 /// Owns a lifted LLVM Module and its LLVMContext.
 class LiftedModule {
  public:
@@ -126,6 +164,21 @@ class LiftedModule {
 
   IRMetrics metrics() const;
   bool verify(std::string* error_out = nullptr) const;
+
+  /// Structured read-only view of the primary function's basic blocks and instructions
+  /// (including per-instruction `!karyo.va` provenance).
+  std::vector<IRBasicBlockInfo> inspect_blocks() const;
+
+  /// Closed invariant-preserving IR mutation verbs (each validates types/SSA and runs verify()):
+  bool fold_load_const(uint32_t bb_index, uint32_t inst_index, uint64_t value);
+  bool replace_uses_with_const(uint32_t bb_index, uint32_t inst_index, uint64_t value,
+                               bool erase_if_unused = true);
+  bool erase_if_dead(uint32_t bb_index, uint32_t inst_index);
+  bool replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
+                           const std::vector<std::pair<uint64_t, std::string>>& cases,
+                           const std::string& default_block = "");
+  bool redirect_branch(uint32_t bb_index, uint32_t inst_index,
+                       const std::string& old_succ, const std::string& new_succ);
 
   /// Compiles the LLVM module to a Windows COFF (.obj) relocatable object file.
   std::vector<uint8_t> emit_coff_object() const;
