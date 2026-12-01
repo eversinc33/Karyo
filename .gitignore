@@ -22,3 +22,8 @@ compile_commands.json
 python/karyo.egg-info/
 uv.lock
 .tmp/
+examples/**/*.ll
+examples/**/*.sys
+examples/**/*.exes
+examples/**/*.exe
+examples/**/*.o
