@@ -1,0 +1,630 @@
+"""Typed data models for Karyo CFG, IR, emulation, concolic, patching, and CoBRA APIs."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from ._native_loader import _native
+
+
+@dataclass(frozen=True)
+class DispatcherInfo:
+    block_name: str
+    pred_count: int
+    succ_count: int
+    resolvable_preds: int
+    has_switch: bool
+    state_phis: List[str]
+
+
+@dataclass(frozen=True)
+class TriageEntry:
+    va: int
+    name: str
+    block_count: int
+    insn_count: int
+    edge_count: int
+    cyclomatic_complexity: int
+    indirect_branch_count: int
+    bitwise_op_count: int
+    bitwise_ratio: float
+    obfuscation_score: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "va": hex(self.va),
+            "name": self.name,
+            "blocks": self.block_count,
+            "insns": self.insn_count,
+            "edges": self.edge_count,
+            "cyclomatic_complexity": self.cyclomatic_complexity,
+            "indirect_branches": self.indirect_branch_count,
+            "bitwise_ratio": round(self.bitwise_ratio, 3),
+            "obfuscation_score": round(self.obfuscation_score, 2),
+        }
+
+
+@dataclass(frozen=True)
+class IRMetrics:
+    block_count: int
+    insn_count: int
+    alloca_count: int
+    load_count: int
+    store_count: int
+    intrinsic_count: int
+    indirect_br_count: int
+
+    def to_dict(self) -> Dict[str, int]:
+        return {
+            "block_count": self.block_count,
+            "insn_count": self.insn_count,
+            "alloca_count": self.alloca_count,
+            "load_count": self.load_count,
+            "store_count": self.store_count,
+            "intrinsic_count": self.intrinsic_count,
+            "indirect_br_count": self.indirect_br_count,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, int]) -> "IRMetrics":
+        return cls(**d)
+
+
+@dataclass
+class InputCase:
+    """Concrete input test vector for `fn.verify_by_emulation(...)`.
+
+    - `args`: Scalars (`int`) or buffer payloads (`bytes`/`bytearray`/`str`). Byte/string
+      buffers are automatically allocated in scratch memory (`0x60000000+`) and bound to
+      ABI parameter slots (`rcx, rdx, r8, r9, [rsp+0x28]...` on x64; `[esp+4]...` on x86).
+    - `regs`: Explicit register overrides (`{"ecx": ...}`).
+    - `stack_args`: Additional explicit caller stack arguments.
+    - `mem`: Explicit `{va: bytes}` memory writes applied before running both functions.
+    - `compare_mem`: Optional `[(va, size), ...]` ranges (globals or output buffers) verified
+      for byte-for-byte equality after execution.
+    """
+
+    args: Sequence[Union[int, bytes, bytearray, str]] = field(default_factory=list)
+    regs: Dict[str, int] = field(default_factory=dict)
+    stack_args: Sequence[int] = field(default_factory=list)
+    mem: Dict[int, bytes] = field(default_factory=dict)
+    compare_mem: Sequence[tuple[int, int]] = field(default_factory=list)
+
+    def to_native_dict(self) -> Dict[str, Any]:
+        norm_args: List[Union[int, bytes]] = []
+        for a in self.args:
+            if isinstance(a, str):
+                norm_args.append(a.encode("utf-8") + b"\x00")
+            elif isinstance(a, (bytes, bytearray)):
+                norm_args.append(bytes(a))
+            else:
+                norm_args.append(int(a))
+        return {
+            "args": norm_args,
+            "regs": {k: int(v) for k, v in self.regs.items()},
+            "stack_args": [int(x) for x in self.stack_args],
+            "mem": {int(k): bytes(v) for k, v in self.mem.items()},
+            "compare_mem": [(int(va), int(sz)) for va, sz in self.compare_mem],
+        }
+
+
+@dataclass(frozen=True)
+class ExperimentDiff:
+    from_commit: str
+    to_commit: str
+    function_va: int
+    blocks_delta: int
+    insns_delta: int
+    indirect_br_delta: int
+    insns_ratio: float
+
+
+@dataclass(frozen=True)
+class PatchedFunctionRecord:
+    original_va: int
+    injected_code_va: int
+    detour_target_va: int
+    code_size: int
+    relocations_applied: int
+
+
+@dataclass(frozen=True)
+class PatchReport:
+    output_path: str
+    karyo_section_va: int
+    karyo_section_size: int
+    base_relocations_added: int
+    functions: List[PatchedFunctionRecord]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "output_path": self.output_path,
+            "karyo_section_va": hex(self.karyo_section_va),
+            "karyo_section_size": self.karyo_section_size,
+            "base_relocations_added": self.base_relocations_added,
+            "functions": [
+                {
+                    "original_va": hex(f.original_va),
+                    "injected_code_va": hex(f.injected_code_va),
+                    "detour_target_va": hex(f.detour_target_va),
+                    "code_size": f.code_size,
+                    "relocations_applied": f.relocations_applied,
+                }
+                for f in self.functions
+            ],
+        }
+
+
+@dataclass(frozen=True)
+class IndirectResolveResult:
+    cfg: "CFG"
+    ir: "LiftedIR"
+    resolved_edges: Dict[int, List[int]]
+    iterations: int
+    reasons: Dict[int, str] = field(default_factory=dict)
+    diagnostics: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PDataEntry:
+    start_va: int
+    end_va: int
+    unwind_va: int
+
+
+@dataclass(frozen=True)
+class MemWriteEvent:
+    step: int
+    pc: int
+    addr: int
+    size: int
+    value: int
+    regs: Dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class BreakpointHit:
+    step: int
+    pc: int
+    regs: Dict[str, int]
+
+
+@dataclass(frozen=True)
+class EmulationResult:
+    halted_cleanly: bool
+    insns_executed: int
+    final_pc: int
+    final_regs: Dict[str, int]
+    executed_pcs: List[int]
+    observed_indirect_edges: Dict[int, List[int]]
+    snapshots: Dict[int, bytes]
+    mem_writes: List[MemWriteEvent]
+    bp_hits: List[BreakpointHit]
+    error: str
+
+    def apply_snapshots(self, overlay: "OverlayMap", const: bool = True, label: str = "emu_snap") -> None:
+        for va, data in self.snapshots.items():
+            if const:
+                overlay.add_const(va, data, label=label)
+            else:
+                overlay.add_mutable(va, data, label=label)
+
+
+@dataclass
+class StateExpr:
+    kind: str
+    imm: int = 0
+    reg_name: str = ""
+    byte_width: int = 8
+    lhs: Optional[StateExpr] = None
+    rhs: Optional[StateExpr] = None
+
+    @classmethod
+    def const(cls, val: int) -> StateExpr:
+        return cls(kind="const", imm=int(val))
+
+    @classmethod
+    def reg(cls, name: str) -> StateExpr:
+        return cls(kind="reg", reg_name=str(name))
+
+    @classmethod
+    def mem(cls, addr: Union[int, StateExpr], width: int = 8) -> StateExpr:
+        addr_expr = cls.const(addr) if isinstance(addr, int) else addr
+        return cls(kind="mem", byte_width=width, lhs=addr_expr)
+
+    def __add__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="add", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+    def __sub__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="sub", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+    def __and__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="and", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+    def __or__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="or", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+    def __xor__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="xor", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+    def __lshift__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="shl", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+    def __rshift__(self, other: Union[int, StateExpr]) -> StateExpr:
+        return StateExpr(kind="lshr", lhs=self, rhs=other if isinstance(other, StateExpr) else StateExpr.const(other))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "imm": self.imm,
+            "reg_name": self.reg_name,
+            "byte_width": self.byte_width,
+            "lhs": self.lhs.to_dict() if self.lhs else None,
+            "rhs": self.rhs.to_dict() if self.rhs else None,
+        }
+
+
+@dataclass
+class MemoryArena:
+    name: str
+    base_va: int
+    size: int
+
+
+@dataclass
+class NodeKeySpec:
+    vpc_expr: Optional[StateExpr] = None
+    track_rsp_in_ranges: Sequence[tuple[int, int]] = ()
+    track_rsp_always: bool = False
+    hash_tos_in_vm_ranges: bool = True
+    key_exprs: Sequence[StateExpr] = ()
+    dispatcher_ranges: Sequence[tuple[int, int]] = ()
+    dispatcher_stack_window: int = 0
+    dispatcher_stack_value_ranges: Sequence[tuple[int, int]] = ()
+    custom_key_fn: Optional[Callable[[ConcolicStateProxy, int, int], int]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        wrapped_key_fn = None
+        if self.custom_key_fn is not None:
+            fn = self.custom_key_fn
+            wrapped_key_fn = lambda cap, next_va, default_ctx: int(
+                fn(ConcolicStateProxy(cap), next_va, default_ctx)
+            )
+        return {
+            "vpc_expr": self.vpc_expr.to_dict() if self.vpc_expr else None,
+            "track_rsp_in_ranges": [(int(lo), int(hi)) for lo, hi in self.track_rsp_in_ranges],
+            "track_rsp_always": bool(self.track_rsp_always),
+            "hash_tos_in_vm_ranges": bool(self.hash_tos_in_vm_ranges),
+            "key_exprs": [e.to_dict() for e in self.key_exprs],
+            "dispatcher_ranges": [(int(lo), int(hi)) for lo, hi in self.dispatcher_ranges],
+            "dispatcher_stack_window": int(self.dispatcher_stack_window),
+            "dispatcher_stack_value_ranges": [
+                (int(lo), int(hi)) for lo, hi in self.dispatcher_stack_value_ranges
+            ],
+            "custom_key_fn": wrapped_key_fn,
+        }
+
+
+@dataclass
+class CallBoundarySpec:
+    entry_va: int = 0
+    entry_end_va: int = 0
+    vm_ranges: Sequence[tuple[int, int]] = ()
+    native_call_ranges: Sequence[tuple[int, int]] = ()
+    noop_vas: Sequence[int] = ()
+    custom_symbols: Dict[int, tuple[str, int] | tuple[str, int, int]] = field(default_factory=dict)
+    force_succ: Dict[int, int] = field(default_factory=dict)
+    stack_out_param_sync_bytes: int = 32
+    custom_call_fn: Optional[Callable[[ConcolicStateProxy, int], Optional[tuple[str, int]]]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        wrapped_call_fn = None
+        if self.custom_call_fn is not None:
+            fn = self.custom_call_fn
+            wrapped_call_fn = lambda cap, target_va: fn(ConcolicStateProxy(cap), target_va)
+        return {
+            "entry_va": int(self.entry_va),
+            "entry_end_va": int(self.entry_end_va),
+            "vm_ranges": [(int(lo), int(hi)) for lo, hi in self.vm_ranges],
+            "native_call_ranges": [(int(lo), int(hi)) for lo, hi in self.native_call_ranges],
+            "noop_vas": [int(v) for v in self.noop_vas],
+            "custom_symbols": {
+                int(k): (
+                    (str(v[0]), int(v[1]), int(v[2]))
+                    if len(v) >= 3
+                    else (str(v[0]), int(v[1]))
+                )
+                for k, v in self.custom_symbols.items()
+            },
+            "force_succ": {int(k): int(v) for k, v in self.force_succ.items()},
+            "stack_out_param_sync_bytes": int(self.stack_out_param_sync_bytes),
+            "custom_call_fn": wrapped_call_fn,
+        }
+
+
+@dataclass
+class ConcolicConfig:
+    entry_va: int = 0
+    func_name: str = ""
+    fresh_stack: bool = True
+    stack_base: int = 0x5000000F0000
+    stack_top: int = 0x500000100000
+    sentinel_va: int = 0x500000FFFF
+    teb_base: int = 0x7FFDF0000000
+    initial_regs: Dict[str, int] = field(default_factory=dict)
+    symbolic_regs: Sequence[str] = ()
+    num_args: int = 4
+    symbolic_caller_stack_args: bool = True
+    arenas: Sequence[MemoryArena] = ()
+    node_key: NodeKeySpec = field(default_factory=NodeKeySpec)
+    call_boundary: CallBoundarySpec = field(default_factory=CallBoundarySpec)
+    max_nodes: int = 25000
+    max_node_revisits: int = 16
+    optimize: bool = True
+    run_cobra_mba: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "entry_va": self.entry_va,
+            "func_name": self.func_name,
+            "fresh_stack": self.fresh_stack,
+            "stack_base": self.stack_base,
+            "stack_top": self.stack_top,
+            "sentinel_va": self.sentinel_va,
+            "teb_base": self.teb_base,
+            "initial_regs": dict(self.initial_regs),
+            "symbolic_regs": list(self.symbolic_regs),
+            "num_args": self.num_args,
+            "symbolic_caller_stack_args": self.symbolic_caller_stack_args,
+            "arenas": [{"name": a.name, "base_va": a.base_va, "size": a.size} for a in self.arenas],
+            "node_key": self.node_key.to_dict(),
+            "call_boundary": self.call_boundary.to_dict(),
+            "max_nodes": self.max_nodes,
+            "max_node_revisits": self.max_node_revisits,
+            "optimize": self.optimize,
+            "run_cobra_mba": self.run_cobra_mba,
+        }
+
+
+@dataclass(frozen=True)
+class ConcolicResult:
+    ir: LiftedIR
+    nodes_emitted: int
+    unique_vstates: int
+    external_calls: int
+    vm_exits: int
+    merge_widens: int
+    vip_symbolized: bool
+
+
+class ConcolicStateProxy:
+    def __init__(self, handle: Any):
+        self._handle = handle
+
+    def reg(self, name: str) -> Optional[int]:
+        return _native.state_view_read_reg(self._handle, name)
+
+    def mem(self, va: int, size: int = 8) -> Optional[int]:
+        return _native.state_view_read_mem(self._handle, va, size)
+
+
+@dataclass(frozen=True)
+class DifferentialTestResult:
+    passed: bool
+    vectors_tested: int
+    total_insns_a: int
+    total_insns_b: int
+    failing_input: Dict[str, int]
+    expected_ret: int
+    actual_ret: int
+    reason: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "vectors_tested": self.vectors_tested,
+            "total_insns_a": self.total_insns_a,
+            "total_insns_b": self.total_insns_b,
+            "speedup_ratio": round(self.total_insns_a / max(1, self.total_insns_b), 2),
+            "failing_input": {k: hex(v) for k, v in self.failing_input.items()},
+            "expected_ret": hex(self.expected_ret),
+            "actual_ret": hex(self.actual_ret),
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class CoBRAResult:
+    """Result of Trail of Bits CoBRA MBA expression simplification & Z3 verification."""
+
+    simplified: bool
+    verified: bool
+    z3_proven: bool
+    input_expr: str
+    output_expr: str
+    semantic_class: str
+    bitwidth: int
+    variables: List[str]
+    active_variables: List[str]
+    reason: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "simplified": self.simplified,
+            "verified": self.verified,
+            "z3_proven": self.z3_proven,
+            "input_expr": self.input_expr,
+            "output_expr": self.output_expr,
+            "semantic_class": self.semantic_class,
+            "bitwidth": self.bitwidth,
+            "variables": list(self.variables),
+            "active_variables": list(self.active_variables),
+            "reason": self.reason,
+        }
+
+
+def cobra_simplify(
+    expr: str,
+    *,
+    bitwidth: int = 64,
+    verify_z3: bool = True,
+    max_vars: int = 16,
+) -> CoBRAResult:
+    """Simplify a standalone MBA expression string via Trail of Bits' CoBRA + Z3 proof."""
+    d = _native.cobra_simplify_expr(expr, bitwidth, bool(verify_z3), max_vars)
+    return CoBRAResult(
+        simplified=bool(d["simplified"]),
+        verified=bool(d["verified"]),
+        z3_proven=bool(d["z3_proven"]),
+        input_expr=d["input_expr"],
+        output_expr=d["output_expr"],
+        semantic_class=d["semantic_class"],
+        bitwidth=int(d["bitwidth"]),
+        variables=list(d["variables"]),
+        active_variables=list(d["active_variables"]),
+        reason=d["reason"],
+    )
+
+
+@dataclass(frozen=True)
+class BasicBlock:
+    start_va: int
+    end_va: int
+    instructions: List[Dict[str, Any]]
+    successors: List[int]
+    has_indirect_branch: bool
+    is_return_block: bool
+
+
+@dataclass(frozen=True)
+class CFG:
+    entry_va: int
+    blocks: Dict[int, BasicBlock]
+    unresolved_indirect_blocks: List[int]
+    truncated: bool = False
+    reachable_leaders: int = 0
+
+    def outline(self) -> Dict[str, Any]:
+        """Token-efficient structural summary for agents."""
+        return {
+            "entry": hex(self.entry_va),
+            "block_count": len(self.blocks),
+            "reachable_leaders": self.reachable_leaders,
+            "truncated": self.truncated,
+            "unresolved_indirect": [hex(a) for a in self.unresolved_indirect_blocks],
+            "blocks": [
+                {
+                    "va": hex(bb.start_va),
+                    "insns": len(bb.instructions),
+                    "successors": [hex(s) for s in bb.successors],
+                    "ret": bb.is_return_block,
+                    "indirect": bb.has_indirect_branch,
+                }
+                for bb in self.blocks.values()
+            ],
+        }
+
+
+
+@dataclass(frozen=True)
+class IRValue:
+    """Typed read-only view of an LLVM operand / SSA value."""
+
+    name: str
+    type: str
+    bitwidth: int
+    addrspace: Optional[int]
+    is_const: bool
+    const_int: Optional[int]
+    is_arg: bool
+    is_inst: bool
+    def_bb_index: Optional[int]
+    def_inst_index: Optional[int]
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "IRValue":
+        return cls(
+            name=str(d.get("name", "")),
+            type=str(d.get("type", "")),
+            bitwidth=int(d.get("bitwidth", 0)),
+            addrspace=int(d["addrspace"]) if d.get("addrspace") is not None else None,
+            is_const=bool(d.get("is_const", False)),
+            const_int=int(d["const_int"]) if d.get("const_int") is not None else None,
+            is_arg=bool(d.get("is_arg", False)),
+            is_inst=bool(d.get("is_inst", False)),
+            def_bb_index=int(d["def_bb_index"]) if d.get("def_bb_index") is not None else None,
+            def_inst_index=(
+                int(d["def_inst_index"]) if d.get("def_inst_index") is not None else None
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class IRInstruction:
+    """Typed read-only view of an LLVM instruction with `!karyo.va` provenance."""
+
+    bb_index: int
+    inst_index: int
+    parent: str
+    name: str
+    opcode: str
+    type: str
+    bitwidth: int
+    addrspace: Optional[int]
+    va: Optional[int]
+    callee: Optional[str]
+    num_uses: int
+    text: str
+    operands: Tuple[IRValue, ...]
+    ir_version: Optional[int] = None
+
+    def is_karyo_indirect_br(self) -> bool:
+        """True if this instruction is an `indirectbr` or a `@karyo.jump_indirect` call."""
+        return self.opcode == "indirectbr" or (
+            self.opcode == "call" and self.callee == "karyo.jump_indirect"
+        )
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any], *, ir_version: Optional[int] = None) -> "IRInstruction":
+        return cls(
+            bb_index=int(d["bb_index"]),
+            inst_index=int(d["inst_index"]),
+            parent=str(d.get("parent", "")),
+            name=str(d.get("name", "")),
+            opcode=str(d.get("opcode", "")),
+            type=str(d.get("type", "")),
+            bitwidth=int(d.get("bitwidth", 0)),
+            addrspace=int(d["addrspace"]) if d.get("addrspace") is not None else None,
+            va=int(d["va"]) if d.get("va") is not None else None,
+            callee=str(d["callee"]) if d.get("callee") is not None else None,
+            num_uses=int(d.get("num_uses", 0)),
+            text=str(d.get("text", "")),
+            operands=tuple(IRValue.from_dict(op) for op in d.get("operands", [])),
+            ir_version=ir_version,
+        )
+
+
+@dataclass(frozen=True)
+class IRBasicBlock:
+    """Typed read-only view of an LLVM basic block."""
+
+    index: int
+    name: str
+    va: Optional[int]
+    preds: Tuple[str, ...]
+    succs: Tuple[str, ...]
+    insts: Tuple[IRInstruction, ...]
+
+    @property
+    def terminator(self) -> Optional[IRInstruction]:
+        return self.insts[-1] if self.insts else None
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any], *, ir_version: Optional[int] = None) -> "IRBasicBlock":
+        return cls(
+            index=int(d["index"]),
+            name=str(d.get("name", "")),
+            va=int(d["va"]) if d.get("va") is not None else None,
+            preds=tuple(str(p) for p in d.get("preds", [])),
+            succs=tuple(str(s) for s in d.get("succs", [])),
+            insts=tuple(
+                IRInstruction.from_dict(ins, ir_version=ir_version) for ins in d.get("insts", [])
+            ),
+        )
+
+
