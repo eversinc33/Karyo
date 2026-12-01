@@ -32,7 +32,9 @@ jobs:
             ninja-build \
             pkg-config \
             python3-dev \
-            python3-pytest
+            python3-pytest \
+            python3-setuptools \
+            python3-unicorn
 
       - name: Cache LIEF C++ SDK
         id: cache-lief

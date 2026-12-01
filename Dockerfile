@@ -19,6 +19,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     python3-dev \
     python3-pytest \
+    python3-setuptools \
+    python3-unicorn \
     && rm -rf /var/lib/apt/lists/*
 
 # Install LIEF C++ SDK
