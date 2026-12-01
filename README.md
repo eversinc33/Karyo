@@ -54,7 +54,7 @@ Prompt your agent, e.g.:
 
 * Devirtualizer for a VMProtect 3.0.9 (x86) crackme
 * Devirtualizer for the AuraStealer VM 1.8.1 (x64)
-* Devirtualizer for a Tencent VM (`.tvm0`, x64) kernel driver `DriverEntry` ([`examples/vm-tvm/devirtualize.py`](examples/vm-tvm/devirtualize.py))
+* Devirtualizer for Tencent VM (`.tvm0`, x64) binaries & kernel drivers ([`examples/vm-tvm/devirtualize.py`](examples/vm-tvm/devirtualize.py))
 * Structured-IR XOR string-table decoder & optimizer ([`examples/structured-ir-xor-fold/solve.py`](examples/structured-ir-xor-fold/solve.py))
 
 ### Disclaimer

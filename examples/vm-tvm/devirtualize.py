@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Devirtualize GsDriverEntry and DriverEntry in a Tencent VM (.tvm0) x64 driver using Karyo.
+"""Generic Tencent VM (.tvm0) x64 devirtualizer built using ONLY Karyo's Python API.
 
-Built using ONLY Karyo's Python API (import karyo).
+Supports both targeted entry-point devirtualization (`GsDriverEntry` + `DriverEntry`)
+and full-binary batch devirtualization (`--all`) across every `.tvm*`-protected function.
 
 How it works:
-  1. Opens the PE32+ driver in a Karyo workspace and locates `.text`, `INIT`, and `.tvm0`.
-  2. Scans `.tvm0` for TVM's branchless `popfq; setcc <reg8>` condition-flag handlers and
-     replaces them in an in-memory overlay with equivalent native `jcc` trampolines that
-     write a 1-byte branch-polarity tag into a promoted scratch arena. This allows Karyo's
-     ConcolicExplorer to fork on virtual conditional branches and keep both arms' VIPs
-     concrete in `NodeKey`.
-  3. Devirtualizes `GsDriverEntry` (the PE entry point), automatically discovers the
-     tail-called `DriverEntry` VA from its recovered IR, and devirtualizes `DriverEntry`
-     into clean, verified LLVM IR.
-  4. Optionally dumps the recovered `.ll` files and emits a patched native `.sys` binary.
+  1. Opens the PE32+ binary in a Karyo workspace and locates `.tvm*` plus native code
+     sections (`.text`, `INIT`, `PAGE`, etc.).
+  2. Scans `.tvm*` for TVM's branchless `popfq; [REX] setcc <reg8>` condition handlers and
+     replaces them in an in-memory `OverlayMap` with equivalent native `jcc` trampolines
+     that tag a promoted 1-byte scratch arena (`key_exprs=[StateExpr.mem(tag_va, 1)]`).
+  3. TVM reads its own `.tvm*` code bytes as RIP-relative MBA constants; any RIP-relative
+     memory read in `.tvm*` overlapping a patched `setcc` span is automatically redirected
+     in the overlay to a shadow copy of the original unpatched bytes.
+  4. Runs Karyo's `ConcolicExplorer` (single or `explore_concolic_batch`) with TVM's
+     stack-anchored VIP (`[rbp+0x60]`), verifies every lifted LLVM IR module, and
+     optionally dumps `.ll` files and emits a patched native PE/driver binary.
 """
 from __future__ import annotations
 
@@ -44,6 +46,10 @@ REG8_MOV: dict[str, tuple[bytes, bytes]] = {
     "r9b": (b"\x41\xb1\x00", b"\x41\xb1\x01"),
     "r10b": (b"\x41\xb2\x00", b"\x41\xb2\x01"),
     "r11b": (b"\x41\xb3\x00", b"\x41\xb3\x01"),
+    "r12b": (b"\x41\xb4\x00", b"\x41\xb4\x01"),
+    "r13b": (b"\x41\xb5\x00", b"\x41\xb5\x01"),
+    "r14b": (b"\x41\xb6\x00", b"\x41\xb6\x01"),
+    "r15b": (b"\x41\xb7\x00", b"\x41\xb7\x01"),
 }
 
 
@@ -56,29 +62,39 @@ def install_setcc_fork_trampolines(
     ov: karyo.OverlayMap,
     tvm_lo: int,
     tvm_hi: int,
-) -> tuple[int, int, int, int]:
-    """Patch TVM `popfq; setcc <reg8>` sites in `ov` into native `jcc` trampolines.
+) -> tuple[int, int, int, int, int]:
+    """Patch TVM `popfq; [REX] setcc <reg8>` sites in `ov` into native `jcc` trampolines
+    and shadow-relocate any RIP-relative MBA constant reads overlapping the patched spans.
 
-    Returns (tramp_base, tramp_size, tag_va, patched_count).
+    Returns (tramp_base, tramp_size, tag_va, patched_count, relocated_mba_refs).
     """
+    orig_tvm = proj.overlay.read_bytes(tvm_lo, tvm_hi - tvm_lo)
     tramp_base = align(tvm_hi, 0x1000)
+    shadow_base = tramp_base + 0x8000
     tag_va = tramp_base + 0x10000
     ov.add_mutable(tag_va, b"\x00" * 8, label="tvm_branch_tag")
 
-    popfq_setcc: list[tuple[int, int, str]] = []
+    # Discover both non-REX (`9D 0F 9x`) and REX-prefixed (`9D 4x 0F 9x`) `popfq; setcc` sites.
+    popfq_setcc: dict[int, tuple[int, str]] = {}
     for op in range(0x90, 0xA0):
         for h in proj.find_pattern(f"9D 0F {op:02X}", va_range=(tvm_lo, tvm_hi)):
             insns = proj.disasm(h + 1, max_insns=1)
             if insns and insns[0]["mnemonic"].startswith("set"):
-                popfq_setcc.append((h + 1, op, insns[0]["text"]))
+                popfq_setcc[h + 1] = (op, insns[0]["text"])
+        for rex in (0x40, 0x41, 0x44, 0x45):
+            for h in proj.find_pattern(f"9D {rex:02X} 0F {op:02X}", va_range=(tvm_lo, tvm_hi)):
+                insns = proj.disasm(h + 1, max_insns=1)
+                if insns and insns[0]["mnemonic"].startswith("set"):
+                    popfq_setcc[h + 1] = (op, insns[0]["text"])
 
     tramp_buf = bytearray()
-    patched = 0
-    for va, op, txt in popfq_setcc:
+    patched_spans: list[tuple[int, int]] = []
+    for va in sorted(popfq_setcc):
+        op, txt = popfq_setcc[va]
         reg8 = txt.split()[-1]
         if reg8 not in REG8_MOV:
             continue
-        insns = proj.disasm(va, max_insns=4)
+        insns = proj.disasm(va, max_insns=5)
         if len(insns) < 3:
             continue
 
@@ -88,7 +104,7 @@ def install_setcc_fork_trampolines(
         k = 1
         while end_va - va < 5 and k < len(insns):
             next_va = insns[k + 1]["va"] if k + 1 < len(insns) else insns[k]["va"] + 1
-            copied.extend(proj.overlay.read_bytes(insns[k]["va"], next_va - insns[k]["va"]))
+            copied.extend(orig_tvm[insns[k]["va"] - tvm_lo : next_va - tvm_lo])
             end_va = next_va
             k += 1
         if end_va - va < 5:
@@ -127,11 +143,46 @@ def install_setcc_fork_trampolines(
 
         patch_bytes = (b"\xe9" + struct.pack("<i", tramp_va - (va + 5))).ljust(end_va - va, b"\x90")
         ov.add_const(va, patch_bytes, label=f"tvm_setcc_fork_{va:x}")
-        patched += 1
+        patched_spans.append((va, end_va))
 
     if tramp_buf:
         ov.add_const(tramp_base, bytes(tramp_buf), label="tvm_setcc_trampolines")
-    return tramp_base, len(tramp_buf), tag_va, patched
+
+    # TVM uses its own `.tvm*` code bytes as RIP-relative MBA constant pools.
+    # Redirect any RIP-relative read in `.tvm*` that overlaps a patched `setcc` span
+    # to a shadow copy of the original unpatched bytes so arithmetic stays bit-exact.
+    shadow_buf = bytearray()
+    relocated_refs = 0
+    if patched_spans:
+        for off in range(len(orig_tvm) - 5):
+            if (orig_tvm[off] & 0xC7) == 0x05:  # ModRM mod=00, rm=101 (RIP-relative disp32)
+                disp = struct.unpack_from("<i", orig_tvm, off + 1)[0]
+                tgt = tvm_lo + off + 5 + disp
+                if tvm_lo <= tgt <= tvm_hi - 8 and any(lo - 7 <= tgt < hi for lo, hi in patched_spans):
+                    shadow_va = shadow_base + len(shadow_buf)
+                    shadow_buf.extend(orig_tvm[tgt - tvm_lo : tgt - tvm_lo + 8])
+                    new_disp = shadow_va - (tvm_lo + off + 5)
+                    ov.add_const(tvm_lo + off + 1, struct.pack("<i", new_disp), label=f"tvm_mba_reloc_{tvm_lo+off:x}")
+                    relocated_refs += 1
+        if shadow_buf:
+            ov.add_const(shadow_base, bytes(shadow_buf), label="tvm_mba_shadow_pool")
+
+    return tramp_base, len(tramp_buf), tag_va, len(patched_spans), relocated_refs
+
+
+def discover_tvm_pdata_functions(
+    proj: karyo.Project, tvm_lo: int, tvm_hi: int
+) -> list[karyo.PDataEntry]:
+    """Return all `.pdata` entries outside `.tvm*` whose entry jumps into `.tvm*`."""
+    out: list[karyo.PDataEntry] = []
+    for p in proj.pdata_entries:
+        if tvm_lo <= p.start_va < tvm_hi or p.end_va <= p.start_va:
+            continue
+        insns = proj.disasm(p.start_va, max_insns=4)
+        if insns and insns[0]["mnemonic"] == "jmp" and insns[0]["direct_target"] is not None:
+            if tvm_lo <= insns[0]["direct_target"] < tvm_hi:
+                out.append(p)
+    return out
 
 
 def pdata_end_for(proj: karyo.Project, va: int, default_size: int = 0x40) -> int:
@@ -143,18 +194,22 @@ def pdata_end_for(proj: karyo.Project, va: int, default_size: int = 0x40) -> int
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Devirtualize DriverEntry in a Tencent VM (.tvm0) x64 driver using Karyo."
+        description="Generic Tencent VM (.tvm0) x64 devirtualizer using Karyo."
     )
-    parser.add_argument("--binary", required=True, type=Path, help="Path to input .sys driver binary")
+    parser.add_argument("--binary", required=True, type=Path, help="Path to input PE/driver binary")
     parser.add_argument("--workspace", type=Path, default=None, help="Path to Karyo workspace directory")
-    parser.add_argument("--dump-ir", type=Path, default=None, help="Directory to write recovered .ll IR files")
-    parser.add_argument("--out", type=Path, default=None, help="Optional path to write patched native .sys binary")
+    parser.add_argument("--all", action="store_true", help="Devirtualize ALL .tvm*-protected .pdata functions in batch")
     parser.add_argument(
         "--driver-entry",
+        "--func",
+        dest="target_va",
         type=lambda x: int(x, 0),
         default=None,
-        help="Override DriverEntry VA (default: auto-discovered from GsDriverEntry)",
+        help="Target a specific virtualized function VA (default: GsDriverEntry + auto-discovered DriverEntry)",
     )
+    parser.add_argument("--no-cobra", action="store_true", help="Skip CoBRA MBA pass (faster in --all batch mode)")
+    parser.add_argument("--dump-ir", type=Path, default=None, help="Directory to write recovered .ll IR files")
+    parser.add_argument("--out", type=Path, default=None, help="Optional path to write patched native PE/.sys binary")
     args = parser.parse_args()
 
     binary_path = args.binary.expanduser().resolve()
@@ -162,7 +217,7 @@ def main() -> None:
         print(f"Error: binary {binary_path} does not exist.", file=sys.stderr)
         sys.exit(1)
 
-    ws_path = args.workspace.resolve() if args.workspace else Path("/tmp/karyo_tvm_driverentry.karyo")
+    ws_path = args.workspace.resolve() if args.workspace else Path("/tmp/karyo_tvm_devirt.karyo")
     if ws_path.exists():
         shutil.rmtree(ws_path)
 
@@ -170,34 +225,41 @@ def main() -> None:
     print(f"[*] Creating Karyo workspace at {ws_path} for {binary_path.name}...")
     proj = karyo.create(binary_path, ws_path)
 
-    sections = {s["name"]: s for s in proj.sections}
-    if ".tvm0" not in sections:
-        print("Error: .tvm0 section not found in binary.", file=sys.stderr)
+    # Locate the `.tvm*` section and all other executable code sections.
+    tvm_sec = next((s for s in proj.sections if s["name"].lower().startswith(".tvm")), None)
+    if tvm_sec is None:
+        print("Error: no .tvm* section found in binary.", file=sys.stderr)
         sys.exit(1)
 
-    tvm_sec = sections[".tvm0"]
     tvm_lo = tvm_sec["va"]
     tvm_hi = tvm_lo + align(max(tvm_sec["virtual_size"], tvm_sec["raw_size"]))
 
     native_call_ranges: list[tuple[int, int]] = []
-    for name in (".text", "INIT"):
-        if name in sections:
-            s = sections[name]
+    text_range: tuple[int, int] | None = None
+    for s in proj.sections:
+        if s["name"] == tvm_sec["name"]:
+            continue
+        if "x" in s.get("perm", ""):
             lo = s["va"]
             hi = lo + align(max(s["virtual_size"], s["raw_size"]))
             native_call_ranges.append((lo, hi))
+            if s["name"] == ".text":
+                text_range = (lo, hi)
 
-    # Install in-memory `setcc` -> `jcc` fork trampolines for TVM conditional branches.
+    # Install in-memory `setcc` -> `jcc` fork trampolines + MBA shadow relocations.
     ov = proj.overlay
-    tramp_base, tramp_sz, tag_va, n_patched = install_setcc_fork_trampolines(proj, ov, tvm_lo, tvm_hi)
+    tramp_base, tramp_sz, tag_va, n_patched, n_reloc = install_setcc_fork_trampolines(proj, ov, tvm_lo, tvm_hi)
     vm_ranges = [(tvm_lo, tvm_hi), (tramp_base, tramp_base + max(tramp_sz, 0x100))]
-    print(f"[1] Patched {n_patched} TVM `popfq; setcc` handlers into {tramp_sz}B trampolines at {tramp_base:#x}.")
+    print(
+        f"[1] Patched {n_patched} TVM `popfq; setcc` handlers into {tramp_sz}B trampolines at {tramp_base:#x} "
+        f"(relocated {n_reloc} overlapping MBA constant reads)."
+    )
 
-    def make_config(va: int, name: str) -> karyo.ConcolicConfig:
+    def make_config(va: int, name: str, num_args: int = 4, end_va: int | None = None) -> karyo.ConcolicConfig:
         return karyo.ConcolicConfig(
             entry_va=va,
             func_name=name,
-            num_args=2,
+            num_args=num_args,
             arenas=[karyo.MemoryArena("tvm_branch_tag", tag_va, 8)],
             node_key=karyo.NodeKeySpec(
                 vpc_expr=karyo.StateExpr.reg_mem("rbp", 0x60, 8),
@@ -207,73 +269,105 @@ def main() -> None:
             ),
             call_boundary=karyo.CallBoundarySpec(
                 entry_va=va,
-                entry_end_va=pdata_end_for(proj, va),
+                entry_end_va=end_va if end_va is not None else pdata_end_for(proj, va),
                 vm_ranges=vm_ranges,
                 native_call_ranges=native_call_ranges,
             ),
             max_nodes=50000,
             max_node_revisits=16,
             optimize=True,
-            run_cobra_mba=True,
+            run_cobra_mba=not args.no_cobra,
         )
 
-    results = []
-    with proj.experiment("devirt_tvm_driverentry") as exp:
-        # Step A: Devirtualize PE entry point (GsDriverEntry).
-        gs_va = proj.entry_point
-        t_gs = time.perf_counter()
-        gs_res = proj.explore_concolic(make_config(gs_va, "GsDriverEntry"), overlay=ov)
-        ok, err = gs_res.ir.verify()
-        if not ok:
-            print(f"Error: GsDriverEntry IR verification failed: {err}", file=sys.stderr)
-            sys.exit(1)
-        results.append(("GsDriverEntry", gs_va, gs_res))
+    results: list[tuple[str, int, karyo.ConcolicResult]] = []
+
+    if args.all:
+        vm_funcs = discover_tvm_pdata_functions(proj, tvm_lo, tvm_hi)
+        print(f"[2] Discovered {len(vm_funcs)} TVM-virtualized .pdata functions; starting batch devirtualization...")
+        t_batch = time.perf_counter()
+        cfgs = [
+            make_config(
+                p.start_va,
+                "GsDriverEntry" if p.start_va == proj.entry_point else f"sub_{p.start_va:x}",
+                num_args=2 if p.start_va == proj.entry_point else 4,
+                end_va=p.end_va,
+            )
+            for p in vm_funcs
+        ]
+        with proj.experiment("devirt_all_tvm") as exp:
+            batch_res = proj.explore_concolic_batch(cfgs, overlay=ov)
+            clean_cnt = 0
+            for p, res in zip(vm_funcs, batch_res):
+                ok, err = res.ir.verify()
+                if not ok:
+                    print(f"Error: IR verification failed on {p.start_va:#x}: {err}", file=sys.stderr)
+                    sys.exit(1)
+                if res.vm_exits > 0:
+                    clean_cnt += 1
+                nm = "GsDriverEntry" if p.start_va == proj.entry_point else f"sub_{p.start_va:x}"
+                results.append((nm, p.start_va, res))
+            exp.commit(f"Devirtualized {len(results)} TVM functions")
+        dt_b = time.perf_counter() - t_batch
         print(
-            f"[2] GsDriverEntry ({gs_va:#x}) devirtualized in {(time.perf_counter() - t_gs)*1000:.1f}ms: "
-            f"{gs_res.unique_vstates} vstates -> {gs_res.ir.metrics.block_count} blocks, "
-            f"{gs_res.ir.metrics.insn_count} insns"
+            f"[2] Devirtualized and verified {len(results)}/{len(vm_funcs)} functions "
+            f"({clean_cnt} with clean exits) in {dt_b:.2f}s ({(dt_b/max(len(results),1))*1000:.1f}ms/fn avg)."
         )
-
-        # Step B: Discover the real DriverEntry VA from GsDriverEntry's external calls (or use --driver-entry).
-        de_va = args.driver_entry
-        if de_va is None:
-            text_lo, text_hi = native_call_ranges[0]
-            text_targets = [va for va in gs_res.ir.external_call_targets if text_lo <= va < text_hi]
-            if text_targets:
-                de_va = text_targets[-1]
-
-        if de_va is not None and de_va != gs_va:
-            t_de = time.perf_counter()
-            de_res = proj.explore_concolic(make_config(de_va, "DriverEntry"), overlay=ov)
-            ok, err = de_res.ir.verify()
+    else:
+        with proj.experiment("devirt_tvm_entry") as exp:
+            gs_va = proj.entry_point
+            t_gs = time.perf_counter()
+            gs_res = proj.explore_concolic(make_config(gs_va, "GsDriverEntry", num_args=2), overlay=ov)
+            ok, err = gs_res.ir.verify()
             if not ok:
-                print(f"Error: DriverEntry IR verification failed: {err}", file=sys.stderr)
+                print(f"Error: GsDriverEntry IR verification failed: {err}", file=sys.stderr)
                 sys.exit(1)
-            results.append(("DriverEntry", de_va, de_res))
+            results.append(("GsDriverEntry", gs_va, gs_res))
             print(
-                f"[3] DriverEntry ({de_va:#x}) devirtualized in {(time.perf_counter() - t_de)*1000:.1f}ms: "
-                f"{de_res.unique_vstates} vstates -> {de_res.ir.metrics.block_count} blocks, "
-                f"{de_res.ir.metrics.insn_count} insns, {de_res.vm_exits} exits"
+                f"[2] GsDriverEntry ({gs_va:#x}) devirtualized in {(time.perf_counter() - t_gs)*1000:.1f}ms: "
+                f"{gs_res.unique_vstates} vstates -> {gs_res.ir.metrics.block_count} blocks, "
+                f"{gs_res.ir.metrics.insn_count} insns"
             )
 
-        exp.commit("Devirtualized TVM GsDriverEntry and DriverEntry")
+            de_va = args.target_va
+            if de_va is None and text_range is not None:
+                t_lo, t_hi = text_range
+                text_targets = [va for va in gs_res.ir.external_call_targets if t_lo <= va < t_hi]
+                if text_targets:
+                    de_va = text_targets[-1]
 
-    for name, va, res in results:
-        print(f"\n================ {name} ({va:#x}) ================")
-        print(res.ir.text)
+            if de_va is not None and de_va != gs_va:
+                name = "DriverEntry" if args.target_va is None else f"sub_{de_va:x}"
+                t_de = time.perf_counter()
+                de_res = proj.explore_concolic(make_config(de_va, name, num_args=4), overlay=ov)
+                ok, err = de_res.ir.verify()
+                if not ok:
+                    print(f"Error: {name} IR verification failed: {err}", file=sys.stderr)
+                    sys.exit(1)
+                results.append((name, de_va, de_res))
+                print(
+                    f"[3] {name} ({de_va:#x}) devirtualized in {(time.perf_counter() - t_de)*1000:.1f}ms: "
+                    f"{de_res.unique_vstates} vstates -> {de_res.ir.metrics.block_count} blocks, "
+                    f"{de_res.ir.metrics.insn_count} insns, {de_res.vm_exits} exits"
+                )
+
+            exp.commit("Devirtualized TVM entry functions")
+
+        for name, va, res in results:
+            print(f"\n================ {name} ({va:#x}) ================")
+            print(res.ir.text)
 
     if args.dump_ir:
         args.dump_ir.mkdir(parents=True, exist_ok=True)
         for name, va, res in results:
             out_ll = args.dump_ir / f"{name}_{va:x}.ll"
             out_ll.write_text(res.ir.text)
-            print(f"[*] Wrote {out_ll}")
+        print(f"[*] Wrote {len(results)} LLVM IR files to {args.dump_ir}")
 
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         rep = proj.patch_binary(args.out, functions=[r for _, _, r in results])
         print(
-            f"[*] Patched binary written to {args.out} "
+            f"[*] Patched {len(results)} functions to {args.out} "
             f"(.karyo @ {rep.karyo_section_va:#x}, {rep.karyo_section_size} bytes)"
         )
 
