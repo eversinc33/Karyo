@@ -3,9 +3,9 @@
 **Date:** 2026-12-02
 
 ## Summary
-Devirtualized a live **VMProtect 3.9.4 (x86-64)** binary (`vmp_loop_const_64.vmp.exe`, function `0x140001000`) end-to-end into a pure `memory(none)` native LLVM IR loop (`sum_{i=0..35} (i ^ (uint32_t)rcx)`) in **2.02s**, reducing dynamic instruction count from **961,092** to **1,212** (**793× reduction**) with 5/5 bit-exact Unicorn equivalence matches (`rcx ∈ {0, 1, 5, 10, 0x12345678}`).
+Devirtualized a live **VMProtect 3.9.4 (x86-64)** binary (`vmp_loop_const_64.vmp.exe`, function `0x140001000`) end-to-end into a single branchless, `willreturn memory(none)` native LLVM IR block (`sum_{i=0..35} (i ^ (uint32_t)rcx)`) in **2.32s**, reducing dynamic instruction count from **961,092** to **63** (**15,255× reduction**) with 5/5 bit-exact Unicorn equivalence matches (`rcx ∈ {0, 1, 5, 10, 0x12345678}`).
 
-Three generic, protector-agnostic `ConcolicExplorer` improvements in `src/concolic_explorer.cpp` made this possible:
+Four generic, protector-agnostic `ConcolicExplorer` improvements in `src/concolic_explorer.cpp` made this possible:
 
 1. **x86-64 32-bit GPR zero-extension invariant (`gpr64_compact_offs_`):**
    - Ghidra SLEIGH omits `ZEXT(32->64)` on certain 32-bit x86-64 memory/register ops (such as `xchg [mem], esi`), leaving stale upper-32-bit garbage in 64-bit GPRs (`0x2_7FF7FFC0`).
@@ -17,8 +17,11 @@ Three generic, protector-agnostic `ConcolicExplorer` improvements in `src/concol
    - Introduced `TwoVal { v0, v1, bits }` on `SymVal` and `ConcolicState` (`reg_twoval`, `mem_twoval`) with lattice-preserving state joins (`Concrete(c) ⊔ TwoVal{v0, v1} = TwoVal{v0, v1}` when `c ∈ {v0, v1}`).
    - Created from single-bit masks (`and(sym, 2^k)` → `{0, 2^k}`, `or(sym, ~2^k)` → `{~2^k, ~0}` — handling VMP's `V_NOR`-synthesized masks too) and boolean/compare/carry ops (`{0, 1}`), and propagated soundly across arithmetic, shifts, unary ops, casts, registers, and concrete stack slots.
    - At `CPUI_LOAD` (within `vm_ranges` or when `fork_on_setcc` is enabled), if a symbolic address has `TwoVal{va0, va1}` and both addresses hold concrete values `val0 != val1`, `ConcolicExplorer` forks cleanly on `icmp eq addr, va1` (tagging `branch_tag = 1 / 2`) into concrete `val0` and `val1`. Also forks `CPUI_BRANCHIND` when the jump target has `TwoVal`.
+4. **Intra-block byte-granular store-to-load forwarding (`forward_overlapping_alloca_loads`):**
+   - Tracks non-escaping `AllocaInst`s at 1-byte granularity (`Const(u8)` or `Slice{src, byte_idx}`), reconstructing loaded integers from overlapping/misaligned stores (e.g. `store i64` at `+2` + `store i32` at `+0` + `load i64` at `+0`) that LLVM SROA/GVN leave unpromoted.
+   - Eliminates VMP's unaligned RFLAGS stack-slot artifacts completely so LLVM O3 collapses the loop exit condition and vectorizes/unrolls the function to 63 instructions.
 
 ## Verification
-- `ctest --test-dir build --output-on-failure`: **20/20 passed** (`6.66s`).
-- `PYTHONPATH=build/python:python pytest tests/python -v`: **46/46 passed** (including 2 new regression tests in `tests/python/test_patcher_and_abi_hardening.py`: `test_concolic_x64_32bit_xchg_zero_extends_and_absorbing_folds` and `test_concolic_twoval_branchless_table_load_forks_vm_jcc_loop`).
-- Live VMP 3.9.4 x64 (`vmp_loop_const_64.vmp.exe`): `0x140001000` devirtualized in `2.02s`, `vm_exits=2`, zero `karyo.jump_indirect`, patched PE verified 5/5 bit-exact against original VMP binary via Unicorn.
+- `ctest --test-dir build --output-on-failure`: **20/20 passed** (`6.83s`).
+- `PYTHONPATH=build/python:python pytest tests/python -v`: **47/47 passed** (including 3 new regression tests in `tests/python/test_patcher_and_abi_hardening.py`: `test_concolic_x64_32bit_xchg_zero_extends_and_absorbing_folds`, `test_concolic_twoval_branchless_table_load_forks_vm_jcc_loop`, and `test_concolic_overlapping_misaligned_alloca_store_to_load_forwarding`).
+- Live VMP 3.9.4 x64 (`vmp_loop_const_64.vmp.exe`): `0x140001000` devirtualized in `2.32s`, `vm_exits=2`, zero `karyo.jump_indirect`, zero `alloca`s, `961,092 -> 63` insns (**15,255× reduction**), patched PE verified 5/5 bit-exact against original VMP binary via Unicorn.

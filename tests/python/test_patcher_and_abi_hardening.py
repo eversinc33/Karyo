@@ -1408,5 +1408,47 @@ def test_concolic_twoval_branchless_table_load_forks_vm_jcc_loop(tmp_path: Path)
         assert r_new.final_regs["rax"] == expected
 
 
+def test_concolic_overlapping_misaligned_alloca_store_to_load_forwarding(tmp_path: Path):
+    """Regression (VMP 3.9.4): byte-granular intra-block store-to-load forwarding collapses
+    misaligned overlapping stores (`store i64` at `+2`, `store i32` at `+0`, `load i64` at `+0`)
+    that LLVM SROA/GVN leave unpromoted."""
+    # Function @ 0x140001000(ecx):
+    #   sub rsp, 0x28
+    #   mov rax, 0x0014000000000000
+    #   mov [rsp+0x12], rax     ; writes bytes [0x12..0x19] (0x00 at 0x12..0x17, 0x14 at 0x18)
+    #   mov [rsp+0x10], ecx     ; overwrites bytes [0x10..0x13] with symbolic ecx
+    #   mov rax, [rsp+0x10]     ; reads bytes [0x10..0x17] -> must forward to `zext i32 ecx to i64`
+    #   add rsp, 0x28
+    #   ret
+    fn = bytes.fromhex(
+        "48 83 ec 28"
+        "48 b8 00 00 00 00 00 00 14 00"
+        "48 89 44 24 12"
+        "89 4c 24 10"
+        "48 8b 44 24 10"
+        "48 83 c4 28 c3"
+    )
+    text = bytearray(b"\xCC" * 0x200)
+    text[0 : len(fn)] = fn
+
+    exe = tmp_path / "misaligned_alloca_fwd.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 0x200))
+    proj = karyo.create(exe, tmp_path / "ws_misaligned_fwd")
+
+    res = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="misaligned_fwd",
+            num_args=1,
+            max_nodes=64,
+            optimize=True,
+        )
+    )
+    assert res.ir.verify()[0]
+    assert "alloca" not in res.ir.text, f"Expected misaligned alloca to be eliminated:\n{res.ir.text}"
+    assert "and i64 %rcx, 4294967295" in res.ir.text, res.ir.text
+
+
+
 
 
