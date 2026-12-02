@@ -48,6 +48,10 @@ Prompt your agent, e.g.:
 
 > Load the `karyo` skill and fold the string encryption in `sample.exe`
 
+or
+
+> Devirtualize the anti-cheat driver `sample.sys`
+
 ### Examples
 
 [examples](examples/) contains Karyo-script examples.
