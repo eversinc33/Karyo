@@ -2,12 +2,12 @@ BasedOnStyle: Google
 Language: Cpp
 Standard: c++20
 IndentWidth: 2
-ColumnLimit: 100
+ColumnLimit: 120
 PointerAlignment: Left
 ReferenceAlignment: Left
 AllowShortIfStatementsOnASingleLine: AllIfsAndElse
-AllowShortLoopsOnASingleLine: true
-AllowShortBlocksOnASingleLine: Always
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Empty
 AllowShortFunctionsOnASingleLine: Inline
 AllowShortLambdasOnASingleLine: All
 SortIncludes: Never

@@ -28,6 +28,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 
 #include <algorithm>
 #include <cctype>
@@ -105,7 +106,8 @@ class KnownSet {
 
   void mark(size_t off, size_t len, bool k) {
     if (off + len > known_.size()) known_.resize(off + len, false);
-    for (size_t i = 0; i < len; ++i) known_[off + i] = k;
+    for (size_t i = 0; i < len; ++i)
+      known_[off + i] = k;
   }
 
   size_t size() const { return known_.size(); }
@@ -281,8 +283,7 @@ std::shared_ptr<StateExpr> StateExpr::make_reg(std::string name) {
   return e;
 }
 
-std::shared_ptr<StateExpr> StateExpr::make_mem(std::shared_ptr<StateExpr> addr,
-                                                uint32_t byte_width) {
+std::shared_ptr<StateExpr> StateExpr::make_mem(std::shared_ptr<StateExpr> addr, uint32_t byte_width) {
   auto e = std::make_shared<StateExpr>();
   e->kind = StateExprKind::Mem;
   e->lhs = std::move(addr);
@@ -291,7 +292,7 @@ std::shared_ptr<StateExpr> StateExpr::make_mem(std::shared_ptr<StateExpr> addr,
 }
 
 std::shared_ptr<StateExpr> StateExpr::make_bin(StateExprKind kind, std::shared_ptr<StateExpr> a,
-                                                std::shared_ptr<StateExpr> b) {
+                                               std::shared_ptr<StateExpr> b) {
   auto e = std::make_shared<StateExpr>();
   e->kind = kind;
   e->lhs = std::move(a);
@@ -374,8 +375,7 @@ inline std::optional<TwoVal> make_twoval_opt(uint64_t a, uint64_t b, unsigned bi
 }
 
 template <typename KeyT>
-inline void erase_overlapping_twoval(std::map<KeyT, std::pair<uint32_t, TwoVal>>& m, KeyT start,
-                                     uint32_t sz) {
+inline void erase_overlapping_twoval(std::map<KeyT, std::pair<uint32_t, TwoVal>>& m, KeyT start, uint32_t sz) {
   if (m.empty() || sz == 0) return;
   KeyT end = start + sz;
   auto it = m.lower_bound(start);
@@ -426,8 +426,7 @@ struct StateViewImpl final : public ConcolicStateView {
         if (ov < 0) return std::nullopt;
         b = static_cast<uint8_t>(ov);
       } else {
-        if (teb_base != 0 && bva >= teb_base && bva < teb_base + 0x2000 &&
-            !base_mem.is_mapped(bva, 1)) {
+        if (teb_base != 0 && bva >= teb_base && bva < teb_base + 0x2000 && !base_mem.is_mapped(bva, 1)) {
           return std::nullopt;
         }
         MemoryMutability mut = MemoryMutability::Mutable;
@@ -492,9 +491,8 @@ struct SymVal {
 
 class ExplorerSession {
  public:
-  ExplorerSession(const PEImage& image, Disassembler& disasm, SleighEngine& sleigh,
-                  const OverlayMap& overlay, const ConcolicOptions& opts,
-                  std::unordered_map<VA, CachedBlock>& shared_block_cache)
+  ExplorerSession(const PEImage& image, Disassembler& disasm, SleighEngine& sleigh, const OverlayMap& overlay,
+                  const ConcolicOptions& opts, std::unordered_map<VA, CachedBlock>& shared_block_cache)
       : image_(image),
         disasm_(disasm),
         sleigh_(sleigh),
@@ -564,8 +562,7 @@ class ExplorerSession {
         }
       }
       if (!has_stack) {
-        arenas_.push_back(
-            MemoryArenaSpec{"karyo_cstack", opts_.stack_base, stack_arena_end_ - opts_.stack_base});
+        arenas_.push_back(MemoryArenaSpec{"karyo_cstack", opts_.stack_base, stack_arena_end_ - opts_.stack_base});
       }
     }
 
@@ -573,8 +570,8 @@ class ExplorerSession {
     for (size_t i = 0; i < arenas_.size(); ++i) {
       if (arenas_[i].size == 0) continue;
       auto* aty = llvm::ArrayType::get(i8_ty, arenas_[i].size);
-      std::string aname = arenas_[i].name.empty() ? ("karyo_arena_" + std::to_string(i))
-                                                  : sanitize_ident(arenas_[i].name);
+      std::string aname =
+          arenas_[i].name.empty() ? ("karyo_arena_" + std::to_string(i)) : sanitize_ident(arenas_[i].name);
       auto* ai = eb.CreateAlloca(aty, nullptr, aname);
       ai->setAlignment(llvm::Align(16));
       eb.CreateMemSet(ai, eb.getInt8(0), arenas_[i].size, llvm::Align(16));
@@ -617,25 +614,205 @@ class ExplorerSession {
       }
     }
 
-    // Z3 bounded switch recovery for unresolved symbolic `BRANCHIND` sites:
-    // if `karyo.jump_indirect` was emitted, ask Z3 to enumerate feasible targets inside
-    // `exec_ranges_` and expand complete bounded jump tables into LLVM `SwitchInst`s.
-    // Guarded to bounded CFGs (<= 64 blocks) so huge VM functions do not blow up Z3 memory.
-    if (mod_->getFunction("karyo.jump_indirect") != nullptr && !indirect_sites_.empty() &&
-        out_fn_->size() <= 64 && rep_.nodes_emitted < opts_.max_nodes) {
-      auto tsets = Z3Engine::enumerate_indirect_targets(*lm, &overlay_, /*max_targets=*/32,
-                                                        /*timeout_ms=*/1000);
+    // Iterative bounded indirect-jump recovery for unresolved symbolic `BRANCHIND` sites:
+    // 1. Fast path: clone `mod_`, run CFG-preserving `sroa,early-cse,instcombine` (keeps all
+    //    BasicBlock names 1:1 with `indirect_sites_`), and extract exact finite constant target
+    //    sets from `ConstantInt` / `SelectInst` / `PHINode` / constant-op trees (handles MBA
+    //    opaque constants and N-way branchless `cmov`/`select` dispatchers in milliseconds even
+    //    when guarded by 64-bit hashes that Z3 cannot invert quickly).
+    // 2. Fallback: if the fast path resolves nothing on a small CFG (<= 128 blocks), ask Z3.
+    auto collect_finite_targets = [&](llvm::Value* v, std::vector<VA>& out) -> bool {
+      constexpr size_t kMaxSet = 16;
+      std::unordered_set<llvm::Value*> visiting;
+      std::function<bool(llvm::Value*, std::vector<uint64_t>&)> rec = [&](llvm::Value* cur,
+                                                                          std::vector<uint64_t>& acc) -> bool {
+        if (!cur) return false;
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
+          if (ci->getBitWidth() > 64) return false;
+          acc.push_back(ci->getZExtValue());
+          return true;
+        }
+        // Any boolean `i1` value can only evaluate to `{0, 1}`.
+        if (cur->getType()->isIntegerTy(1)) {
+          acc.push_back(0);
+          acc.push_back(1);
+          return true;
+        }
+        if (!visiting.insert(cur).second) return false;
+        bool ok = false;
+        if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+          std::vector<uint64_t> a, b;
+          if (rec(sel->getTrueValue(), a) && rec(sel->getFalseValue(), b)) {
+            acc.insert(acc.end(), a.begin(), a.end());
+            acc.insert(acc.end(), b.begin(), b.end());
+            ok = true;
+          }
+        } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(cur)) {
+          ok = (phi->getNumIncomingValues() > 0);
+          for (unsigned i = 0; ok && i < phi->getNumIncomingValues(); ++i) {
+            std::vector<uint64_t> sub;
+            if (!rec(phi->getIncomingValue(i), sub)) {
+              ok = false;
+              break;
+            }
+            acc.insert(acc.end(), sub.begin(), sub.end());
+            if (acc.size() > kMaxSet * 2) {
+              ok = false;
+              break;
+            }
+          }
+        } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
+          auto opc = bo->getOpcode();
+          if (opc == llvm::Instruction::And) {
+            auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
+            auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+            auto* mask_c = c1 ? c1 : c0;
+            if (mask_c && mask_c->getBitWidth() <= 64 && mask_c->getValue().popcount() == 1) {
+              acc.push_back(0);
+              acc.push_back(mask_c->getZExtValue());
+              ok = true;
+            }
+          }
+          if (!ok && (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Xor ||
+                      opc == llvm::Instruction::Or || opc == llvm::Instruction::And || opc == llvm::Instruction::Mul)) {
+            // Require at least one operand to be a single constant (or size-1 set) so we never
+            // take an unconstrained Cartesian product of two correlated conditions (which could
+            // synthesize infeasible mid-instruction addresses like `base + d1 + d2`).
+            std::vector<uint64_t> la, rb;
+            if (rec(bo->getOperand(0), la) && rec(bo->getOperand(1), rb) && (la.size() == 1 || rb.size() == 1) &&
+                la.size() * rb.size() <= kMaxSet) {
+              for (uint64_t x : la) {
+                for (uint64_t y : rb) {
+                  uint64_t r = 0;
+                  if (opc == llvm::Instruction::Add) r = x + y;
+                  else if (opc == llvm::Instruction::Sub) r = x - y;
+                  else if (opc == llvm::Instruction::Xor) r = x ^ y;
+                  else if (opc == llvm::Instruction::Or) r = x | y;
+                  else if (opc == llvm::Instruction::And) r = x & y;
+                  else r = x * y;
+                  acc.push_back(r);
+                }
+              }
+              ok = true;
+            }
+          }
+        } else if (auto* ci_cast = llvm::dyn_cast<llvm::CastInst>(cur)) {
+          if (ci_cast->getOpcode() == llvm::Instruction::ZExt || ci_cast->getOpcode() == llvm::Instruction::SExt ||
+              ci_cast->getOpcode() == llvm::Instruction::Trunc) {
+            unsigned dst_bits = ci_cast->getType()->getIntegerBitWidth();
+            unsigned src_bits = ci_cast->getSrcTy()->getIntegerBitWidth();
+            std::vector<uint64_t> sub;
+            if (dst_bits <= 64 && src_bits <= 64 && rec(ci_cast->getOperand(0), sub)) {
+              for (uint64_t x : sub) {
+                llvm::APInt ap(src_bits, x);
+                if (ci_cast->getOpcode() == llvm::Instruction::ZExt) ap = ap.zext(dst_bits);
+                else if (ci_cast->getOpcode() == llvm::Instruction::SExt) ap = ap.sext(dst_bits);
+                else ap = ap.trunc(dst_bits);
+                acc.push_back(ap.getZExtValue());
+              }
+              ok = true;
+            }
+          }
+        }
+        visiting.erase(cur);
+        if (!ok) return false;
+        std::sort(acc.begin(), acc.end());
+        acc.erase(std::unique(acc.begin(), acc.end()), acc.end());
+        return !acc.empty() && acc.size() <= kMaxSet;
+      };
+      std::vector<uint64_t> raw;
+      if (!rec(v, raw)) return false;
+      out.assign(raw.begin(), raw.end());
+      return true;
+    };
+
+    for (int z3_round = 0; z3_round < 128; ++z3_round) {
+      if (mod_->getFunction("karyo.jump_indirect") == nullptr || indirect_sites_.empty() || out_fn_->size() > 16384 ||
+          rep_.nodes_emitted >= opts_.max_nodes) {
+        break;
+      }
+
+      std::vector<IndirectTargetSet> tsets;
+      // Fast path: full O2 simplification on a lightweight module clone, tracking sites via
+      // `!karyo.site` metadata so CFG simplifications (`simplifycfg`, `gvn`, `correlated-propagation`)
+      // can fold complex branchless dispatchers into clean `ConstantInt` / `SelectInst` trees.
+      {
+        auto cloned = llvm::CloneModule(*mod_);
+        if (auto* cfn = cloned->getFunction(out_fn_->getName())) {
+          llvm::PassBuilder pb;
+          llvm::LoopAnalysisManager lam;
+          llvm::FunctionAnalysisManager fam;
+          llvm::CGSCCAnalysisManager cgam;
+          llvm::ModuleAnalysisManager mam;
+          pb.registerModuleAnalyses(mam);
+          pb.registerCGSCCAnalyses(cgam);
+          pb.registerFunctionAnalyses(fam);
+          pb.registerLoopAnalyses(lam);
+          pb.crossRegisterProxies(lam, fam, cgam, mam);
+          llvm::ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
+          mpm.run(*cloned, mam);
+
+          std::unordered_map<std::string, std::pair<bool, std::vector<VA>>> per_site;
+          for (llvm::BasicBlock& cbb : *cfn) {
+            for (llvm::Instruction& inst : cbb) {
+              auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+              if (!call || !call->getCalledFunction() ||
+                  call->getCalledFunction()->getName() != "karyo.jump_indirect") {
+                continue;
+              }
+              auto* md = call->getMetadata("karyo.site");
+              if (!md || md->getNumOperands() < 1) continue;
+              auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0));
+              if (!mds) continue;
+              std::string bname = mds->getString().str();
+              if (!indirect_sites_.contains(bname)) continue;
+
+              auto& entry = per_site[bname];
+              if (entry.second.empty() && !entry.first) entry.first = true;
+              if (!entry.first) continue;
+              std::vector<VA> tgts;
+              if (collect_finite_targets(call->getArgOperand(0), tgts)) {
+                for (VA va : tgts) {
+                  if (in_va_ranges(va, exec_ranges_) && overlay_.is_mapped(va, 1)) {
+                    entry.second.push_back(va);
+                  }
+                }
+              } else {
+                entry.first = false;
+                entry.second.clear();
+              }
+            }
+          }
+          for (auto& [bname, pr] : per_site) {
+            if (!pr.first || pr.second.empty()) continue;
+            std::sort(pr.second.begin(), pr.second.end());
+            pr.second.erase(std::unique(pr.second.begin(), pr.second.end()), pr.second.end());
+            IndirectTargetSet its;
+            its.block_name = bname;
+            its.targets = std::move(pr.second);
+            its.complete = true;
+            tsets.push_back(std::move(its));
+          }
+        }
+      }
+
+      // Fallback to Z3 only if fast clone analysis resolved nothing and CFG is small
+      if (tsets.empty() && out_fn_->size() <= 128) {
+        tsets = Z3Engine::enumerate_indirect_targets(*lm, &overlay_, /*max_targets=*/32,
+                                                     /*timeout_ms=*/1500);
+      }
+
       bool expanded = false;
       for (const auto& tset : tsets) {
         if (!tset.complete || tset.targets.empty()) continue;
         auto sit = indirect_sites_.find(tset.block_name);
         if (sit == indirect_sites_.end()) continue;
-        bool all_exec = std::all_of(tset.targets.begin(), tset.targets.end(), [&](VA va) {
-          return in_va_ranges(va, exec_ranges_) && overlay_.is_mapped(va, 1);
-        });
+        bool all_exec = std::all_of(tset.targets.begin(), tset.targets.end(),
+                                    [&](VA va) { return in_va_ranges(va, exec_ranges_) && overlay_.is_mapped(va, 1); });
         if (!all_exec) continue;
 
-        auto& site = sit->second;
+        JumpIndirectSite site = std::move(sit->second);
+        indirect_sites_.erase(sit);
         llvm::BasicBlock* bb = site.bb;
         llvm::CallInst* jcall = site.call;
         llvm::Value* target_val = jcall->getArgOperand(0);
@@ -643,38 +820,45 @@ class ExplorerSession {
         if (auto* term = bb->getTerminator()) term->eraseFromParent();
         jcall->eraseFromParent();
 
-        llvm::BasicBlock* def_bb =
-            llvm::BasicBlock::Create(*ctx_, bb->getName().str() + ".swdef", out_fn_);
-        llvm::IRBuilder<> dfb(def_bb);
-        dfb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
+        if (tset.targets.size() == 1) {
+          llvm::IRBuilder<> sb(bb);
+          enqueue_target(site.from_nk, tset.targets[0], site.st, sb);
+        } else {
+          llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, bb->getName().str() + ".swdef", out_fn_);
+          llvm::IRBuilder<> dfb(def_bb);
+          dfb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
 
-        llvm::IRBuilder<> sb(bb);
-        llvm::SwitchInst* sw = sb.CreateSwitch(target_val, def_bb, tset.targets.size());
-        for (VA tgt_va : tset.targets) {
-          llvm::BasicBlock* case_bb = llvm::BasicBlock::Create(
-              *ctx_, bb->getName().str() + ".case_" + std::to_string(tgt_va), out_fn_);
-          llvm::IRBuilder<> cb(case_bb);
-          enqueue_target(site.from_nk, tgt_va, site.st, cb);
-          sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
+          llvm::IRBuilder<> sb(bb);
+          llvm::SwitchInst* sw = sb.CreateSwitch(target_val, def_bb, tset.targets.size());
+          for (VA tgt_va : tset.targets) {
+            llvm::BasicBlock* case_bb =
+                llvm::BasicBlock::Create(*ctx_, bb->getName().str() + ".case_" + std::to_string(tgt_va), out_fn_);
+            llvm::IRBuilder<> cb(case_bb);
+            enqueue_target(site.from_nk, tgt_va, site.st, cb);
+            sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
+          }
         }
         expanded = true;
       }
-      if (expanded) {
-        while (!worklist_.empty() && rep_.nodes_emitted < opts_.max_nodes) {
-          NodeKey nk = worklist_.front();
-          worklist_.pop_front();
-          in_queue_.erase(nk);
-          if (nk.vpc != 0) seen_vpcs_.insert(nk.vpc);
-          emit_node(nk);
-        }
-        rep_.unique_vstates = static_cast<uint32_t>(seen_vpcs_.size());
-        for (auto& BB : *out_fn_) {
-          if (!BB.getTerminator()) {
-            llvm::IRBuilder<> tb(&BB);
-            tb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
-          }
+      if (!expanded) break;
+      while (!worklist_.empty() && rep_.nodes_emitted < opts_.max_nodes) {
+        NodeKey nk = worklist_.front();
+        worklist_.pop_front();
+        in_queue_.erase(nk);
+        if (nk.vpc != 0) seen_vpcs_.insert(nk.vpc);
+        emit_node(nk);
+      }
+      rep_.unique_vstates = static_cast<uint32_t>(seen_vpcs_.size());
+      for (auto& BB : *out_fn_) {
+        if (!BB.getTerminator()) {
+          llvm::IRBuilder<> tb(&BB);
+          tb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
         }
       }
+    }
+
+    for (auto& [_, site] : indirect_sites_) {
+      if (site.call) site.call->setMetadata("karyo.site", nullptr);
     }
 
     if (opts_.optimize) {
@@ -698,8 +882,8 @@ class ExplorerSession {
     };
 
     if (arch_ == Arch::X86_64) {
-      for (const char* r : {"RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP",
-                            "R8",  "R9",  "R10", "R11", "R12", "R13", "R14", "R15"}) {
+      for (const char* r : {"RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP", "R8", "R9", "R10", "R11", "R12",
+                            "R13", "R14", "R15"}) {
         add_reg(r, 8);
         if (auto it = reg_by_name_.find(r); it != reg_by_name_.end()) {
           gpr64_compact_offs_.insert(it->second.first);
@@ -708,8 +892,8 @@ class ExplorerSession {
       for (const char* r : {"RIP", "GS_OFFSET", "FS_OFFSET", "rflags"}) {
         add_reg(r, 8);
       }
-      for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7",
-                            "XMM8", "XMM9", "XMM10", "XMM11", "XMM12", "XMM13", "XMM14", "XMM15"}) {
+      for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7", "XMM8", "XMM9", "XMM10",
+                            "XMM11", "XMM12", "XMM13", "XMM14", "XMM15"}) {
         add_reg(x, 16);
       }
       // Common sub-register aliases for `read_reg` / `initial_regs`
@@ -717,14 +901,28 @@ class ExplorerSession {
         auto it = reg_by_name_.find(full);
         if (it != reg_by_name_.end()) reg_by_name_[sub] = {it->second.first + delta, sz};
       };
-      alias_low("EAX", "RAX", 4); alias_low("AX", "RAX", 2); alias_low("AL", "RAX", 1); alias_low("AH", "RAX", 1, 1);
-      alias_low("EBX", "RBX", 4); alias_low("ECX", "RCX", 4); alias_low("EDX", "RDX", 4);
-      alias_low("ESI", "RSI", 4); alias_low("EDI", "RDI", 4); alias_low("EBP", "RBP", 4); alias_low("ESP", "RSP", 4);
-      alias_low("R8D", "R8", 4);  alias_low("R9D", "R9", 4);  alias_low("R10D", "R10", 4); alias_low("R11D", "R11", 4);
-      alias_low("R12D", "R12", 4); alias_low("R13D", "R13", 4); alias_low("R14D", "R14", 4); alias_low("R15D", "R15", 4);
+      alias_low("EAX", "RAX", 4);
+      alias_low("AX", "RAX", 2);
+      alias_low("AL", "RAX", 1);
+      alias_low("AH", "RAX", 1, 1);
+      alias_low("EBX", "RBX", 4);
+      alias_low("ECX", "RCX", 4);
+      alias_low("EDX", "RDX", 4);
+      alias_low("ESI", "RSI", 4);
+      alias_low("EDI", "RDI", 4);
+      alias_low("EBP", "RBP", 4);
+      alias_low("ESP", "RSP", 4);
+      alias_low("R8D", "R8", 4);
+      alias_low("R9D", "R9", 4);
+      alias_low("R10D", "R10", 4);
+      alias_low("R11D", "R11", 4);
+      alias_low("R12D", "R12", 4);
+      alias_low("R13D", "R13", 4);
+      alias_low("R14D", "R14", 4);
+      alias_low("R15D", "R15", 4);
     } else {
-      for (const char* r : {"EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP", "ESP", "EIP",
-                            "FS_OFFSET", "GS_OFFSET", "eflags"}) {
+      for (const char* r :
+           {"EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP", "ESP", "EIP", "FS_OFFSET", "GS_OFFSET", "eflags"}) {
         add_reg(r, 4);
       }
       for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7"}) {
@@ -732,8 +930,7 @@ class ExplorerSession {
       }
     }
 
-    for (const char* fl :
-         {"CF", "PF", "AF", "ZF", "SF", "TF", "IF", "DF", "OF", "NT", "AC", "VIF", "VIP", "ID"}) {
+    for (const char* fl : {"CF", "PF", "AF", "ZF", "SF", "TF", "IF", "DF", "OF", "NT", "AC", "VIF", "VIP", "ID"}) {
       add_reg(fl, 1);
       if (std::strcmp(fl, "CF") == 0 || std::strcmp(fl, "PF") == 0 || std::strcmp(fl, "AF") == 0 ||
           std::strcmp(fl, "ZF") == 0 || std::strcmp(fl, "SF") == 0 || std::strcmp(fl, "OF") == 0) {
@@ -811,8 +1008,7 @@ class ExplorerSession {
       store_le_apint(st.regs.data() + off, ap, sz);
       st.reg_known.mark(off, sz, true);
       auto* rty = llvm::Type::getIntNTy(*ctx_, sz * 8);
-      eb.CreateStore(llvm::ConstantInt::get(rty, ap),
-                     eb.CreateInBoundsGEP(i8_ty, out_regs_, eb.getInt64(off)));
+      eb.CreateStore(llvm::ConstantInt::get(rty, ap), eb.CreateInBoundsGEP(i8_ty, out_regs_, eb.getInt64(off)));
     };
 
     if (opts_.fresh_stack) {
@@ -823,12 +1019,10 @@ class ExplorerSession {
         st.mem_ov.set(opts_.stack_top + b, byte_v);
       }
       if (stack_alloca_idx_ >= 0 &&
-          opts_.stack_top + ptr_bytes_ <=
-              arenas_[stack_alloca_idx_].base_va + arenas_[stack_alloca_idx_].size) {
+          opts_.stack_top + ptr_bytes_ <= arenas_[stack_alloca_idx_].base_va + arenas_[stack_alloca_idx_].size) {
         uint64_t rel = opts_.stack_top - arenas_[stack_alloca_idx_].base_va;
-        eb.CreateStore(
-            llvm::ConstantInt::get(iptr_ty, opts_.sentinel_va),
-            eb.CreateInBoundsGEP(i8_ty, arena_allocas_[stack_alloca_idx_], eb.getInt64(rel)));
+        eb.CreateStore(llvm::ConstantInt::get(iptr_ty, opts_.sentinel_va),
+                       eb.CreateInBoundsGEP(i8_ty, arena_allocas_[stack_alloca_idx_], eb.getInt64(rel)));
       }
     }
 
@@ -871,13 +1065,31 @@ class ExplorerSession {
     for (const auto& sr : sym_regs) {
       std::string up = to_upper_ascii(sr);
       if (arch_ == Arch::X86_64) {
-        if (up == "RCX" || up == "XMM0") { bind_arg_reg(up.c_str(), 0); continue; }
-        if (up == "RDX" || up == "XMM1") { bind_arg_reg(up.c_str(), 1); continue; }
-        if (up == "R8"  || up == "XMM2") { bind_arg_reg(up.c_str(), 2); continue; }
-        if (up == "R9"  || up == "XMM3") { bind_arg_reg(up.c_str(), 3); continue; }
+        if (up == "RCX" || up == "XMM0") {
+          bind_arg_reg(up.c_str(), 0);
+          continue;
+        }
+        if (up == "RDX" || up == "XMM1") {
+          bind_arg_reg(up.c_str(), 1);
+          continue;
+        }
+        if (up == "R8" || up == "XMM2") {
+          bind_arg_reg(up.c_str(), 2);
+          continue;
+        }
+        if (up == "R9" || up == "XMM3") {
+          bind_arg_reg(up.c_str(), 3);
+          continue;
+        }
       } else {
-        if (up == "ECX") { bind_arg_reg("ECX", 0); continue; }
-        if (up == "EDX") { bind_arg_reg("EDX", 1); continue; }
+        if (up == "ECX") {
+          bind_arg_reg("ECX", 0);
+          continue;
+        }
+        if (up == "EDX") {
+          bind_arg_reg("EDX", 1);
+          continue;
+        }
       }
       auto it = reg_by_name_.find(up);
       if (it != reg_by_name_.end()) {
@@ -904,8 +1116,7 @@ class ExplorerSession {
     return load_le_apint(st.regs.data() + off, sz).getZExtValue();
   }
 
-  bool read_concrete_mem(VA va, uint32_t size, const ConcolicState& st,
-                         llvm::APInt& out) const {
+  bool read_concrete_mem(VA va, uint32_t size, const ConcolicState& st, llvm::APInt& out) const {
     if (size == 0 || size > 16) return false;
     llvm::APInt acc(size * 8, 0);
     for (uint32_t i = 0; i < size; ++i) {
@@ -938,8 +1149,7 @@ class ExplorerSession {
   }
 
   uint64_t track_rsp_for(VA next_addr, const ConcolicState& st) const {
-    bool track = opts_.node_key.track_rsp_always ||
-                 in_va_ranges(next_addr, opts_.node_key.track_rsp_in_ranges);
+    bool track = opts_.node_key.track_rsp_always || in_va_ranges(next_addr, opts_.node_key.track_rsp_in_ranges);
     if (!track) return 0;
     return read_reg_u64(st, sp_reg_name_).value_or(0);
   }
@@ -949,12 +1159,12 @@ class ExplorerSession {
     uint64_t h = kFnv1aOffset;
     VA cur_vpc = opts_.node_key.vpc_expr ? view.eval(*opts_.node_key.vpc_expr).value_or(0) : 0;
 
-    bool in_disp = (opts_.node_key.vpc_expr && cur_vpc == 0) ||
-                   in_va_ranges(next_addr, opts_.node_key.dispatcher_ranges);
+    bool in_disp =
+        (opts_.node_key.vpc_expr && cur_vpc == 0) || in_va_ranges(next_addr, opts_.node_key.dispatcher_ranges);
 
     auto rsp_opt = read_reg_u64(st, sp_reg_name_);
-    if (in_disp && rsp_opt && opts_.node_key.dispatcher_stack_window > 0 &&
-        *rsp_opt >= opts_.stack_base && *rsp_opt <= stack_arena_end_) {
+    if (in_disp && rsp_opt && opts_.node_key.dispatcher_stack_window > 0 && *rsp_opt >= opts_.stack_base &&
+        *rsp_opt <= stack_arena_end_) {
       uint64_t rsp = *rsp_opt;
       uint64_t hi = std::min<uint64_t>(rsp + opts_.node_key.dispatcher_stack_window, opts_.stack_top);
       uint64_t aligned = (rsp + (ptr_bytes_ - 1)) & ~static_cast<uint64_t>(ptr_bytes_ - 1);
@@ -974,9 +1184,8 @@ class ExplorerSession {
     } else {
       if (opts_.node_key.hash_tos_in_vm_ranges && rsp_opt) {
         if (auto tos = view.read_mem(*rsp_opt, ptr_bytes_)) {
-          bool in_vm = opts_.call_boundary.vm_ranges.empty()
-                           ? in_va_ranges(*tos, exec_ranges_)
-                           : in_va_ranges(*tos, opts_.call_boundary.vm_ranges);
+          bool in_vm = opts_.call_boundary.vm_ranges.empty() ? in_va_ranges(*tos, exec_ranges_)
+                                                             : in_va_ranges(*tos, opts_.call_boundary.vm_ranges);
           if (in_vm) {
             h ^= *tos;
             h *= kFnv1aPrime;
@@ -1005,8 +1214,7 @@ class ExplorerSession {
 
   llvm::BasicBlock* create_node_bb(const NodeKey& nk) {
     std::ostringstream ss;
-    ss << "bb_" << std::hex << nk.addr << "_" << nk.vpc << "_" << (nk.rsp & 0xFFFF) << "_"
-       << (nk.state_hash & 0xFFFF);
+    ss << "bb_" << std::hex << nk.addr << "_" << nk.vpc << "_" << (nk.rsp & 0xFFFF) << "_" << (nk.state_hash & 0xFFFF);
     return llvm::BasicBlock::Create(*ctx_, ss.str(), out_fn_);
   }
 
@@ -1040,14 +1248,13 @@ class ExplorerSession {
         ci.special = SpecialInsnKind::Rdtsc;
       } else if (di->mnemonic == "rdtscp") {
         ci.special = SpecialInsnKind::Rdtscp;
-      } else if (di->mnemonic == "endbr64" || di->mnemonic == "endbr32" ||
-                 di->mnemonic == "incsspq" || di->mnemonic == "incsspd" ||
-                 di->mnemonic == "rdsspq" || di->mnemonic == "rdsspd") {
+      } else if (di->mnemonic == "endbr64" || di->mnemonic == "endbr32" || di->mnemonic == "incsspq" ||
+                 di->mnemonic == "incsspd" || di->mnemonic == "rdsspq" || di->mnemonic == "rdsspd") {
         ci.pcode.va = cur;
         ci.pcode.length = di->length;
       } else {
-        if (di->mnemonic.size() >= 4 && di->mnemonic.rfind("set", 0) == 0 &&
-            di->operands.size() == 1 && di->mnemonic != "setssbsy") {
+        if (di->mnemonic.size() >= 4 && di->mnemonic.rfind("set", 0) == 0 && di->operands.size() == 1 &&
+            di->mnemonic != "setssbsy") {
           ci.is_setcc = true;
         }
         ci.pcode = sleigh_.lift_insn(overlay_, cur);
@@ -1183,16 +1390,14 @@ class ExplorerSession {
 
   int find_arena_index(VA va, uint32_t sz) const {
     for (size_t i = 0; i < arenas_.size(); ++i) {
-      if (arena_allocas_[i] && va >= arenas_[i].base_va &&
-          (va - arenas_[i].base_va) + sz <= arenas_[i].size) {
+      if (arena_allocas_[i] && va >= arenas_[i].base_va && (va - arenas_[i].base_va) + sz <= arenas_[i].size) {
         return static_cast<int>(i);
       }
     }
     return -1;
   }
 
-  void enqueue_target(const NodeKey& from_nk, VA next_addr, const ConcolicState& st,
-                      llvm::IRBuilder<>& ir) {
+  void enqueue_target(const NodeKey& from_nk, VA next_addr, const ConcolicState& st, llvm::IRBuilder<>& ir) {
     VA next_vpc = eval_vpc(st);
     if (from_nk.vpc != 0 && next_vpc == 0) {
       rep_.vip_symbolized = true;
@@ -1202,8 +1407,7 @@ class ExplorerSession {
     NodeKey tk{next_addr, next_vpc, next_rsp, state_hash, 0};
 
     const bool in_disp_node =
-        (opts_.node_key.vpc_expr && next_vpc == 0) ||
-        in_va_ranges(next_addr, opts_.node_key.dispatcher_ranges);
+        (opts_.node_key.vpc_expr && next_vpc == 0) || in_va_ranges(next_addr, opts_.node_key.dispatcher_ranges);
 
     // Guard dispatcher / indirect-transfer blocks against destructive widening:
     // if `st` disagrees with an existing split on any concrete control-flow dependency
@@ -1222,8 +1426,7 @@ class ExplorerSession {
       return true;
     };
 
-    const bool track_block_deps =
-        in_disp_node || get_or_lift_block(next_addr).has_indirect_transfer;
+    const bool track_block_deps = in_disp_node || get_or_lift_block(next_addr).has_indirect_transfer;
     bool split_capped = false;
     if (opts_.max_node_revisits > 0 && track_block_deps) {
       auto agrees_on_deps = [&](const NodeKey& cand) -> bool {
@@ -1258,13 +1461,11 @@ class ExplorerSession {
       }
     }
 
-    auto read_state_reg_u64 = [&](const ConcolicState& st_in, uint32_t off,
-                                  uint32_t sz) -> std::optional<uint64_t> {
+    auto read_state_reg_u64 = [&](const ConcolicState& st_in, uint32_t off, uint32_t sz) -> std::optional<uint64_t> {
       if (sz == 0 || sz > 8 || !st_in.reg_known.known(off, sz)) return std::nullopt;
       return load_le_apint(st_in.regs.data() + off, sz).getZExtValue();
     };
-    auto read_state_mem_u64 = [&](const ConcolicState& st_in, VA va,
-                                  uint32_t sz) -> std::optional<uint64_t> {
+    auto read_state_mem_u64 = [&](const ConcolicState& st_in, VA va, uint32_t sz) -> std::optional<uint64_t> {
       llvm::APInt ap;
       if (sz == 0 || sz > 8 || !read_concrete_mem(va, sz, st_in, ap)) return std::nullopt;
       return ap.getZExtValue();
@@ -1276,8 +1477,7 @@ class ExplorerSession {
         auto [sz, tv] = ent;
         if (auto sit = src.reg_twoval.find(off); sit != src.reg_twoval.end() && sit->second == ent) {
           new_reg_tv[off] = ent;
-        } else if (auto sc = read_state_reg_u64(src, off, sz);
-                   sc && (*sc == tv.v0 || *sc == tv.v1)) {
+        } else if (auto sc = read_state_reg_u64(src, off, sz); sc && (*sc == tv.v0 || *sc == tv.v1)) {
           new_reg_tv[off] = ent;
         }
       }
@@ -1294,8 +1494,7 @@ class ExplorerSession {
         auto [sz, tv] = ent;
         if (auto sit = src.mem_twoval.find(va); sit != src.mem_twoval.end() && sit->second == ent) {
           new_mem_tv[va] = ent;
-        } else if (auto sc = read_state_mem_u64(src, va, sz);
-                   sc && (*sc == tv.v0 || *sc == tv.v1)) {
+        } else if (auto sc = read_state_mem_u64(src, va, sz); sc && (*sc == tv.v0 || *sc == tv.v1)) {
           new_mem_tv[va] = ent;
         }
       }
@@ -1307,8 +1506,7 @@ class ExplorerSession {
         }
       }
       for (size_t i = 0; i < dst.reg_known.size(); ++i) {
-        if (dst.reg_known.known(i, 1) &&
-            (!src.reg_known.known(i, 1) || dst.regs[i] != src.regs[i])) {
+        if (dst.reg_known.known(i, 1) && (!src.reg_known.known(i, 1) || dst.regs[i] != src.regs[i])) {
           dst.reg_known.mark(i, 1, false);
         }
       }
@@ -1381,7 +1579,8 @@ class ExplorerSession {
       uint32_t esz = pair.first;
       if (k < off + sz && off < k + esz) del.push_back(k);
     }
-    for (uint32_t k : del) s.reg_ssa_cache.erase(k);
+    for (uint32_t k : del)
+      s.reg_ssa_cache.erase(k);
   }
 
   llvm::Value* load_reg_arg(const ExecStep& s, const char* rname, llvm::IRBuilder<>& ir) {
@@ -1410,7 +1609,9 @@ class ExplorerSession {
       uint64_t hi = p;
       int aidx = find_arena_index(p, 1);
       if (aidx >= 0) {
-        uint64_t win = (aidx == stack_alloca_idx_) ? std::max<uint64_t>(0x100ULL, opts_.call_boundary.stack_out_param_sync_bytes) : 0x100ULL;
+        uint64_t win = (aidx == stack_alloca_idx_)
+                           ? std::max<uint64_t>(0x100ULL, opts_.call_boundary.stack_out_param_sync_bytes)
+                           : 0x100ULL;
         uint64_t arena_hi = arenas_[aidx].base_va + arenas_[aidx].size;
         if (aidx == stack_alloca_idx_ && opts_.fresh_stack) {
           arena_hi = std::min<uint64_t>(arena_hi, opts_.stack_top);
@@ -1431,8 +1632,7 @@ class ExplorerSession {
     }
   }
 
-  std::vector<VA> collect_stack_sync_slots(const ConcolicState& st,
-                                           const std::vector<VA>& ptr_args,
+  std::vector<VA> collect_stack_sync_slots(const ConcolicState& st, const std::vector<VA>& ptr_args,
                                            VA rsp_at_call) const {
     std::vector<VA> slots;
     if (!opts_.fresh_stack || stack_alloca_idx_ < 0 || opts_.call_boundary.stack_out_param_sync_bytes == 0) {
@@ -1443,16 +1643,14 @@ class ExplorerSession {
       if (base_va < opts_.stack_base || base_va < rsp_at_call || base_va >= opts_.stack_top) {
         continue;
       }
-      for (uint64_t off = 0; off < opts_.call_boundary.stack_out_param_sync_bytes;
-           off += ptr_bytes_) {
+      for (uint64_t off = 0; off < opts_.call_boundary.stack_out_param_sync_bytes; off += ptr_bytes_) {
         VA slot_va = base_va + off;
         if (slot_va + ptr_bytes_ > opts_.stack_top) break;
         llvm::APInt cur_v;
         if (read_concrete_mem(slot_va, ptr_bytes_, st, cur_v)) {
           uint64_t cv = cur_v.getZExtValue();
-          bool looks_like_code_or_ctx =
-              (cv == opts_.sentinel_va) || (cv >= image_lo_ && cv < image_hi_) ||
-              (find_arena_index(cv, 1) >= 0 && find_arena_index(cv, 1) != stack_alloca_idx_);
+          bool looks_like_code_or_ctx = (cv == opts_.sentinel_va) || (cv >= image_lo_ && cv < image_hi_) ||
+                                        (find_arena_index(cv, 1) >= 0 && find_arena_index(cv, 1) != stack_alloca_idx_);
           if (looks_like_code_or_ctx) break;
         }
         if (std::find(slots.begin(), slots.end(), slot_va) == slots.end()) {
@@ -1463,8 +1661,7 @@ class ExplorerSession {
     return slots;
   }
 
-  void flush_stack_sync_slots(const ConcolicState& st, const std::vector<VA>& slots,
-                              llvm::IRBuilder<>& ir) {
+  void flush_stack_sync_slots(const ConcolicState& st, const std::vector<VA>& slots, llvm::IRBuilder<>& ir) {
     if (slots.empty() || stack_alloca_idx_ < 0) return;
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
     auto* fn_ty = llvm::FunctionType::get(ir.getVoidTy(), {iptr_ty, iptr_ty}, false);
@@ -1473,15 +1670,13 @@ class ExplorerSession {
     for (VA sva : slots) {
       if (!st.mem_ov.has_dirty_in_range(sva, ptr_bytes_)) continue;
       uint64_t rel = sva - arenas_[stack_alloca_idx_].base_va;
-      auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[stack_alloca_idx_],
-                                       ir.getInt64(rel));
+      auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[stack_alloca_idx_], ir.getInt64(rel));
       auto* cur_v = ir.CreateLoad(iptr_ty, gep);
       ir.CreateCall(wr_fn, {llvm::ConstantInt::get(iptr_ty, sva), cur_v});
     }
   }
 
-  void reload_stack_sync_slots(ConcolicState& st, const std::vector<VA>& slots,
-                               llvm::IRBuilder<>& ir) {
+  void reload_stack_sync_slots(ConcolicState& st, const std::vector<VA>& slots, llvm::IRBuilder<>& ir) {
     if (slots.empty() || stack_alloca_idx_ < 0) return;
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
     auto* fn_ty = llvm::FunctionType::get(iptr_ty, {iptr_ty}, false);
@@ -1498,8 +1693,7 @@ class ExplorerSession {
       }
       auto* opaque = ir.CreateCall(rd_fn, {llvm::ConstantInt::get(iptr_ty, sva)});
       uint64_t rel = sva - arenas_[stack_alloca_idx_].base_va;
-      auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[stack_alloca_idx_],
-                                       ir.getInt64(rel));
+      auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[stack_alloca_idx_], ir.getInt64(rel));
       ir.CreateStore(opaque, gep);
     }
   }
@@ -1512,9 +1706,8 @@ class ExplorerSession {
     IndirectCall,
   };
 
-  TargetKind classify_target(const ConcolicState& st, bool has_target, VA target,
-                             bool is_call_or_jmp_out, std::string& out_sym, int& out_arity,
-                             uint32_t& out_stdcall_pop) const {
+  TargetKind classify_target(const ConcolicState& st, bool has_target, VA target, bool is_call_or_jmp_out,
+                             std::string& out_sym, int& out_arity, uint32_t& out_stdcall_pop) const {
     out_sym.clear();
     out_arity = (arch_ == Arch::X86_64) ? 4 : 2;
     out_stdcall_pop = 0;
@@ -1533,8 +1726,7 @@ class ExplorerSession {
       }
     }
 
-    if (auto cit = opts_.call_boundary.custom_symbols.find(target);
-        cit != opts_.call_boundary.custom_symbols.end()) {
+    if (auto cit = opts_.call_boundary.custom_symbols.find(target); cit != opts_.call_boundary.custom_symbols.end()) {
       out_sym = cit->second.first;
       out_arity = cit->second.second;
       if (arch_ == Arch::X86) {
@@ -1595,8 +1787,8 @@ class ExplorerSession {
     return TargetKind::IndirectCall;
   }
 
-  void pop_and_continue_after_call(ExecStep& s, const NodeKey& nk, llvm::Value* call_res,
-                                   uint32_t extra_pop, llvm::IRBuilder<>& ir) {
+  void pop_and_continue_after_call(ExecStep& s, const NodeKey& nk, llvm::Value* call_res, uint32_t extra_pop,
+                                   llvm::IRBuilder<>& ir) {
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
     auto sp_opt = read_reg_u64(s.st, sp_reg_name_);
     llvm::APInt ret_ap;
@@ -1644,8 +1836,8 @@ class ExplorerSession {
     return arity;
   }
 
-  void emit_external_call(ExecStep& s, const std::string& sym_name, int arity,
-                          uint32_t stdcall_pop, const NodeKey& nk, llvm::IRBuilder<>& ir) {
+  void emit_external_call(ExecStep& s, const std::string& sym_name, int arity, uint32_t stdcall_pop, const NodeKey& nk,
+                          llvm::IRBuilder<>& ir) {
     ++rep_.external_calls;
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
     VA sp_at_call = read_reg_u64(s.st, sp_reg_name_).value_or(0);
@@ -1678,10 +1870,8 @@ class ExplorerSession {
           }
         }
       } else {
-        uint64_t slot_va =
-            (arch_ == Arch::X86_64)
-                ? (sp_at_call + 0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL)
-                : (sp_at_call + 0x04ULL + static_cast<uint64_t>(a) * 4ULL);
+        uint64_t slot_va = (arch_ == Arch::X86_64) ? (sp_at_call + 0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL)
+                                                   : (sp_at_call + 0x04ULL + static_cast<uint64_t>(a) * 4ULL);
         llvm::APInt sv;
         if (sp_at_call && read_concrete_mem(slot_va, ptr_bytes_, s.st, sv)) {
           uint64_t u = sv.getZExtValue();
@@ -1696,8 +1886,8 @@ class ExplorerSession {
           auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
           call_args.push_back(ir.CreateLoad(iptr_ty, gep));
         } else {
-          auto* ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, slot_va),
-                                        llvm::PointerType::get(*ctx_, kTargetAS));
+          auto* ptr =
+              ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, slot_va), llvm::PointerType::get(*ctx_, kTargetAS));
           call_args.push_back(ir.CreateLoad(iptr_ty, ptr));
         }
       }
@@ -1717,11 +1907,14 @@ class ExplorerSession {
       invalidate_reg_cache(s, it->second.first, it->second.second);
     };
     if (arch_ == Arch::X86_64) {
-      for (const char* vr : {"RAX", "RCX", "RDX", "R8", "R9", "R10", "R11"}) mark_sym_reg(vr);
+      for (const char* vr : {"RAX", "RCX", "RDX", "R8", "R9", "R10", "R11"})
+        mark_sym_reg(vr);
     } else {
-      for (const char* vr : {"EAX", "ECX", "EDX"}) mark_sym_reg(vr);
+      for (const char* vr : {"EAX", "ECX", "EDX"})
+        mark_sym_reg(vr);
     }
-    for (const char* fl : {"CF", "PF", "AF", "ZF", "SF", "OF"}) mark_sym_reg(fl);
+    for (const char* fl : {"CF", "PF", "AF", "ZF", "SF", "OF"})
+      mark_sym_reg(fl);
 
     auto [ret_off, ret_sz] = reg_by_name_.at(ret_reg_name_);
     ir.CreateStore(res, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(ret_off)));
@@ -1731,8 +1924,7 @@ class ExplorerSession {
     pop_and_continue_after_call(s, nk, res, stdcall_pop, ir);
   }
 
-  void emit_indirect_call(ExecStep& s, llvm::Value* target_val, int arity,
-                          const NodeKey& nk, llvm::IRBuilder<>& ir) {
+  void emit_indirect_call(ExecStep& s, llvm::Value* target_val, int arity, const NodeKey& nk, llvm::IRBuilder<>& ir) {
     ++rep_.external_calls;
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
     VA sp_at_call = read_reg_u64(s.st, sp_reg_name_).value_or(0);
@@ -1762,8 +1954,8 @@ class ExplorerSession {
           auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
           args.push_back(ir.CreateLoad(iptr_ty, gep));
         } else {
-          auto* ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, slot_va),
-                                        llvm::PointerType::get(*ctx_, kTargetAS));
+          auto* ptr =
+              ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, slot_va), llvm::PointerType::get(*ctx_, kTargetAS));
           args.push_back(ir.CreateLoad(iptr_ty, ptr));
         }
       }
@@ -1781,8 +1973,8 @@ class ExplorerSession {
           auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
           args.push_back(ir.CreateLoad(iptr_ty, gep));
         } else {
-          auto* ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, slot_va),
-                                        llvm::PointerType::get(*ctx_, kTargetAS));
+          auto* ptr =
+              ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, slot_va), llvm::PointerType::get(*ctx_, kTargetAS));
           args.push_back(ir.CreateLoad(iptr_ty, ptr));
         }
       }
@@ -1806,9 +1998,11 @@ class ExplorerSession {
       invalidate_reg_cache(s, it->second.first, it->second.second);
     };
     if (arch_ == Arch::X86_64) {
-      for (const char* vr : {"RAX", "RCX", "RDX", "R8", "R9", "R10", "R11"}) mark_sym_reg(vr);
+      for (const char* vr : {"RAX", "RCX", "RDX", "R8", "R9", "R10", "R11"})
+        mark_sym_reg(vr);
     } else {
-      for (const char* vr : {"EAX", "ECX", "EDX"}) mark_sym_reg(vr);
+      for (const char* vr : {"EAX", "ECX", "EDX"})
+        mark_sym_reg(vr);
     }
 
     auto [ret_off, ret_sz] = reg_by_name_.at(ret_reg_name_);
@@ -1819,14 +2013,13 @@ class ExplorerSession {
     pop_and_continue_after_call(s, nk, res, 0, ir);
   }
 
-  void handle_control_transfer(ExecStep& s, const SymVal& target_sv, bool is_call,
-                               const NodeKey& nk, llvm::IRBuilder<>& ir) {
+  void handle_control_transfer(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
+                               llvm::IRBuilder<>& ir) {
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
     VA target = target_sv.cval ? target_sv.cval->getZExtValue() : 0;
     bool has_target = target_sv.cval.has_value();
 
-    if (auto fit = opts_.call_boundary.force_succ.find(nk.addr);
-        fit != opts_.call_boundary.force_succ.end()) {
+    if (auto fit = opts_.call_boundary.force_succ.find(nk.addr); fit != opts_.call_boundary.force_succ.end()) {
       target = fit->second;
       has_target = true;
     }
@@ -1834,8 +2027,8 @@ class ExplorerSession {
     std::string sym_name;
     int arity = 4;
     uint32_t stdcall_pop = 0;
-    TargetKind kind = classify_target(s.st, has_target, target, /*is_call_or_jmp_out=*/true,
-                                      sym_name, arity, stdcall_pop);
+    TargetKind kind =
+        classify_target(s.st, has_target, target, /*is_call_or_jmp_out=*/true, sym_name, arity, stdcall_pop);
 
     switch (kind) {
       case TargetKind::SentinelExit: {
@@ -1877,7 +2070,9 @@ class ExplorerSession {
         auto jfn = mod_->getOrInsertFunction("karyo.jump_indirect", jty);
         auto* jcall = ir.CreateCall(jfn, {target_sv.ir, llvm::ConstantInt::get(iptr_ty, nk.addr)});
         llvm::BasicBlock* jbb = ir.GetInsertBlock();
-        indirect_sites_[jbb->getName().str()] = JumpIndirectSite{jcall, jbb, nk, s.st};
+        std::string bname = jbb->getName().str();
+        jcall->setMetadata("karyo.site", llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, bname)));
+        indirect_sites_[bname] = JumpIndirectSite{jcall, jbb, nk, s.st};
         ir.CreateRet(load_reg_arg(s, ret_reg_name_.c_str(), ir));
         break;
       }
@@ -1927,9 +2122,8 @@ class ExplorerSession {
       return;
     }
 
-    const bool track_cf_deps =
-        blk.has_indirect_transfer || (opts_.node_key.vpc_expr && nk.vpc == 0) ||
-        in_va_ranges(nk.addr, opts_.node_key.dispatcher_ranges);
+    const bool track_cf_deps = blk.has_indirect_transfer || (opts_.node_key.vpc_expr && nk.vpc == 0) ||
+                               in_va_ranges(nk.addr, opts_.node_key.dispatcher_ranges);
     ConcreteDeps* cf_deps = track_cf_deps ? &node_cf_deps_[nk] : nullptr;
     if (cf_deps) {
       cf_deps->regs.clear();
@@ -2018,8 +2212,7 @@ class ExplorerSession {
           // rather than folding them into Karyo's synthetic `0x7DF00xxx` stub addresses; still
           // resolve direct `call [__imp_Foo]` / `jmp [__imp_Foo]` instructions to the import.
           bool is_iat_data_load = (sz == ptr_bytes_ && iat_imports_.contains(va) &&
-                                   !blk.insns[s.insn_idx].dis.is_call &&
-                                   !blk.insns[s.insn_idx].dis.is_branch);
+                                   !blk.insns[s.insn_idx].dis.is_call && !blk.insns[s.insn_idx].dis.is_branch);
           llvm::APInt cv;
           if (!is_iat_data_load && read_concrete_mem(va, sz, s.st, cv)) {
             record_mem_dep(va, sz);
@@ -2029,12 +2222,11 @@ class ExplorerSession {
           VA caller_lo = opts_.stack_top + (arch_ == Arch::X86_64 ? 0x28ULL : 0x04ULL);
           VA caller_hi = opts_.stack_top + 0x200ULL;
           if (opts_.fresh_stack && va >= caller_lo && va + sz <= caller_hi) {
-            llvm::Function* fn_aora = llvm::Intrinsic::getDeclaration(
-                mod_, llvm::Intrinsic::addressofreturnaddress, {llvm::PointerType::get(*ctx_, 0)});
+            llvm::Function* fn_aora = llvm::Intrinsic::getDeclaration(mod_, llvm::Intrinsic::addressofreturnaddress,
+                                                                      {llvm::PointerType::get(*ctx_, 0)});
             llvm::Value* base_p = ir.CreateCall(fn_aora, {});
             llvm::Value* base_i = ir.CreatePtrToInt(base_p, iptr_ty);
-            llvm::Value* arg_i =
-                ir.CreateAdd(base_i, llvm::ConstantInt::get(iptr_ty, va - opts_.stack_top));
+            llvm::Value* arg_i = ir.CreateAdd(base_i, llvm::ConstantInt::get(iptr_ty, va - opts_.stack_top));
             llvm::Value* arg_p = ir.CreateIntToPtr(arg_i, llvm::PointerType::get(*ctx_, kTargetAS));
             return SymVal{ir.CreateLoad(ty, arg_p), std::nullopt};
           }
@@ -2048,12 +2240,10 @@ class ExplorerSession {
           int aidx = find_arena_index(va, sz);
           if (aidx >= 0) {
             uint64_t rel = va - arenas_[aidx].base_va;
-            auto* gep =
-                ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
+            auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
             std::optional<TwoVal> tv;
             if (sz <= 8) {
-              if (auto tit = s.st.mem_twoval.find(va);
-                  tit != s.st.mem_twoval.end() && tit->second.first >= sz) {
+              if (auto tit = s.st.mem_twoval.find(va); tit != s.st.mem_twoval.end() && tit->second.first >= sz) {
                 uint64_t a = twoval_mask(tit->second.second.v0, bits);
                 uint64_t b = twoval_mask(tit->second.second.v1, bits);
                 if (a == b) {
@@ -2076,8 +2266,7 @@ class ExplorerSession {
           erase_overlapping_twoval(s.st.mem_twoval, va, sz);
           if (val_sv.cval) {
             for (uint32_t b = 0; b < sz; ++b) {
-              uint8_t byte_v =
-                  static_cast<uint8_t>(val_sv.cval->lshr(b * 8).trunc(8).getZExtValue());
+              uint8_t byte_v = static_cast<uint8_t>(val_sv.cval->lshr(b * 8).trunc(8).getZExtValue());
               s.st.mem_ov.set(va + b, byte_v);
             }
           } else {
@@ -2098,8 +2287,7 @@ class ExplorerSession {
           int aidx = find_arena_index(va, sz);
           if (aidx >= 0) {
             uint64_t rel = va - arenas_[aidx].base_va;
-            auto* gep =
-                ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
+            auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
             ir.CreateStore(val_sv.ir, gep);
             return;
           }
@@ -2134,15 +2322,26 @@ class ExplorerSession {
             }
             std::optional<TwoVal> tv;
             if (vn.size <= 8) {
-              if (auto tit = s.st.reg_twoval.find(coff);
-                  tit != s.st.reg_twoval.end() && tit->second.first >= vn.size) {
-                uint64_t a = twoval_mask(tit->second.second.v0, bits);
-                uint64_t b = twoval_mask(tit->second.second.v1, bits);
-                if (a == b) {
-                  llvm::APInt c(bits, a);
-                  return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
+              if (auto tit = s.st.reg_twoval.find(coff); tit != s.st.reg_twoval.end()) {
+                uint32_t esz = tit->second.first;
+                const TwoVal& etv = tit->second.second;
+                if (esz >= vn.size) {
+                  uint64_t a = twoval_mask(etv.v0, bits);
+                  uint64_t b = twoval_mask(etv.v1, bits);
+                  if (a == b) {
+                    llvm::APInt c(bits, a);
+                    return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
+                  }
+                  tv = make_twoval_opt(a, b, bits);
+                } else if (s.st.reg_known.known(coff + esz, vn.size - esz)) {
+                  // Low `esz` bytes are TwoVal and upper bytes are concrete (e.g. `xor eax, eax;
+                  // setcc al; and eax, edi`): compose the exact wider TwoVal!
+                  uint64_t hi = load_le_apint(s.st.regs.data() + coff + esz, vn.size - esz).getZExtValue();
+                  uint64_t hi_shifted = hi << (esz * 8);
+                  uint64_t a = hi_shifted | twoval_mask(etv.v0, esz * 8);
+                  uint64_t b = hi_shifted | twoval_mask(etv.v1, esz * 8);
+                  tv = make_twoval_opt(a, b, bits);
                 }
-                tv = make_twoval_opt(a, b, bits);
               }
             }
             auto cit = s.reg_ssa_cache.find(coff);
@@ -2249,8 +2448,7 @@ class ExplorerSession {
             if (s.st.reg_known.known(off, 4)) {
               return llvm::ConstantInt::get(*ctx_, load_le_apint(s.st.regs.data() + off, 4));
             }
-            return ir.CreateLoad(
-                i32_ty, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
+            return ir.CreateLoad(i32_ty, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
           };
           auto store_zext32 = [&](const char* rname, llvm::Value* v32) {
             auto [off, sz] = reg_by_name_.at(rname);
@@ -2261,9 +2459,8 @@ class ExplorerSession {
             ir.CreateStore(ext, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
           };
 
-          llvm::Value* res = ir.CreateCall(
-              cpuid_fn, {load_low32(arch_ == Arch::X86_64 ? "RAX" : "EAX"),
-                         load_low32(arch_ == Arch::X86_64 ? "RCX" : "ECX")});
+          llvm::Value* res = ir.CreateCall(cpuid_fn, {load_low32(arch_ == Arch::X86_64 ? "RAX" : "EAX"),
+                                                      load_low32(arch_ == Arch::X86_64 ? "RCX" : "ECX")});
           store_zext32(arch_ == Arch::X86_64 ? "RAX" : "EAX", ir.CreateExtractValue(res, 0));
           store_zext32(arch_ == Arch::X86_64 ? "RBX" : "EBX", ir.CreateExtractValue(res, 1));
           store_zext32(arch_ == Arch::X86_64 ? "RCX" : "ECX", ir.CreateExtractValue(res, 2));
@@ -2284,8 +2481,7 @@ class ExplorerSession {
             ir.CreateStore(ext, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
           };
           store_zext32(arch_ == Arch::X86_64 ? "RAX" : "EAX", ir.CreateTrunc(tsc, ir.getInt32Ty()));
-          store_zext32(arch_ == Arch::X86_64 ? "RDX" : "EDX",
-                       ir.CreateTrunc(ir.CreateLShr(tsc, 32), ir.getInt32Ty()));
+          store_zext32(arch_ == Arch::X86_64 ? "RDX" : "EDX", ir.CreateTrunc(ir.CreateLShr(tsc, 32), ir.getInt32Ty()));
           if (cinsn.special == SpecialInsnKind::Rdtscp) {
             store_zext32(arch_ == Arch::X86_64 ? "RCX" : "ECX", ir.getInt32(0));
           }
@@ -2376,8 +2572,8 @@ class ExplorerSession {
               std::optional<TwoVal> out_tv;
               bool collapsed = false;
               llvm::APInt collapsed_val(bw, 0);
-              auto eval_tv_pair = [&](const llvm::APInt& x0, const llvm::APInt& y0,
-                                      const llvm::APInt& x1, const llvm::APInt& y1) {
+              auto eval_tv_pair = [&](const llvm::APInt& x0, const llvm::APInt& y0, const llvm::APInt& x1,
+                                      const llvm::APInt& y1) {
                 llvm::APInt r0 = ap_fn(x0, y0);
                 llvm::APInt r1 = ap_fn(x1, y1);
                 if (r0 == r1) {
@@ -2388,14 +2584,16 @@ class ExplorerSession {
                 }
               };
               if (a.twoval && b.cval) {
-                eval_tv_pair(llvm::APInt(bw, a.twoval->v0), *b.cval,
-                             llvm::APInt(bw, a.twoval->v1), *b.cval);
+                eval_tv_pair(llvm::APInt(bw, a.twoval->v0), *b.cval, llvm::APInt(bw, a.twoval->v1), *b.cval);
               } else if (a.cval && b.twoval) {
-                eval_tv_pair(*a.cval, llvm::APInt(bw, b.twoval->v0),
-                             *a.cval, llvm::APInt(bw, b.twoval->v1));
+                eval_tv_pair(*a.cval, llvm::APInt(bw, b.twoval->v0), *a.cval, llvm::APInt(bw, b.twoval->v1));
               } else if (a.twoval && b.twoval && a.ir == b.ir) {
                 eval_tv_pair(llvm::APInt(bw, a.twoval->v0), llvm::APInt(bw, a.twoval->v0),
                              llvm::APInt(bw, a.twoval->v1), llvm::APInt(bw, a.twoval->v1));
+              } else if (a.twoval && b.twoval && a.twoval->v0 == 0 && a.twoval->v1 == 1 && b.twoval->v0 == 0 &&
+                         b.twoval->v1 == 1 &&
+                         (opc == ghidra::CPUI_INT_OR || opc == ghidra::CPUI_INT_AND || opc == ghidra::CPUI_INT_XOR)) {
+                out_tv = make_twoval_opt(0, 1, bw);
               } else if (opc == ghidra::CPUI_INT_AND) {
                 if (a.cval && a.cval->popcount() == 1) {
                   out_tv = make_twoval_opt(0, a.cval->getZExtValue(), bw);
@@ -2404,16 +2602,13 @@ class ExplorerSession {
                 }
               } else if (opc == ghidra::CPUI_INT_OR) {
                 if (a.cval && (~(*a.cval)).popcount() == 1) {
-                  out_tv = make_twoval_opt(a.cval->getZExtValue(),
-                                           llvm::APInt::getAllOnes(bw).getZExtValue(), bw);
+                  out_tv = make_twoval_opt(a.cval->getZExtValue(), llvm::APInt::getAllOnes(bw).getZExtValue(), bw);
                 } else if (b.cval && (~(*b.cval)).popcount() == 1) {
-                  out_tv = make_twoval_opt(b.cval->getZExtValue(),
-                                           llvm::APInt::getAllOnes(bw).getZExtValue(), bw);
+                  out_tv = make_twoval_opt(b.cval->getZExtValue(), llvm::APInt::getAllOnes(bw).getZExtValue(), bw);
                 }
               }
               if (collapsed) {
-                write_vn(*op.output,
-                         SymVal{llvm::ConstantInt::get(*ctx_, collapsed_val), collapsed_val});
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, collapsed_val), collapsed_val});
                 return;
               }
               if (out_tv) {
@@ -2450,9 +2645,8 @@ class ExplorerSession {
               return;
             }
             llvm::Value* cmp = ir.CreateICmp(pred, a.ir, b.ir);
-            write_vn(*op.output,
-                     SymVal{ir.CreateZExt(cmp, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                            std::nullopt, make_twoval_opt(0, 1, out_bits)});
+            write_vn(*op.output, SymVal{ir.CreateZExt(cmp, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt,
+                                        make_twoval_opt(0, 1, out_bits)});
           };
 
           switch (opc) {
@@ -2475,16 +2669,14 @@ class ExplorerSession {
                   }
                   // Branchless 2-way concrete table load (e.g. VMP V_JCC `load [vsp + idx]`):
                   // fork cleanly into concrete `val0` (addr == va0) and `val1` (addr == va1)!
-                  llvm::Value* cond_i1 = ir.CreateICmpEQ(
-                      addr.ir, llvm::ConstantInt::get(addr.ir->getType(), va1));
+                  llvm::Value* cond_i1 = ir.CreateICmpEQ(addr.ir, llvm::ConstantInt::get(addr.ir->getType(), va1));
                   auto* t_bb = llvm::BasicBlock::Create(*ctx_, "forkT", out_fn_);
                   auto* f_bb = llvm::BasicBlock::Create(*ctx_, "forkF", out_fn_);
                   node_fork_bbs_[nk].push_back(t_bb);
                   node_fork_bbs_[nk].push_back(f_bb);
                   ir.CreateCondBr(cond_i1, t_bb, f_bb);
 
-                  auto write_fork_out = [&](ExecStep& fs, llvm::BasicBlock* bb,
-                                            const llvm::APInt& cv) {
+                  auto write_fork_out = [&](ExecStep& fs, llvm::BasicBlock* bb, const llvm::APInt& cv) {
                     llvm::IRBuilder<> fir(bb);
                     SymVal sv{llvm::ConstantInt::get(*ctx_, cv), cv};
                     if (op.output->space == VarnodeSpace::Unique) {
@@ -2497,17 +2689,14 @@ class ExplorerSession {
                       fs.st.reg_known.mark(coff, op.output->size, true);
                       invalidate_reg_cache(fs, coff, op.output->size);
                       fs.reg_ssa_cache[coff] = {op.output->size, sv.ir};
-                      auto* gep = fir.CreateInBoundsGEP(fir.getInt8Ty(), out_regs_,
-                                                        fir.getInt64(coff));
+                      auto* gep = fir.CreateInBoundsGEP(fir.getInt8Ty(), out_regs_, fir.getInt64(coff));
                       fir.CreateStore(sv.ir, gep);
-                      if (arch_ == Arch::X86_64 && op.output->size == 4 &&
-                          gpr64_compact_offs_.contains(coff)) {
+                      if (arch_ == Arch::X86_64 && op.output->size == 4 && gpr64_compact_offs_.contains(coff)) {
                         std::memset(fs.st.regs.data() + coff + 4, 0, 4);
                         fs.st.reg_known.mark(coff + 4, 4, true);
                         erase_overlapping_twoval(fs.st.reg_twoval, coff + 4, 4);
                         invalidate_reg_cache(fs, coff + 4, 4);
-                        auto* gep_hi = fir.CreateInBoundsGEP(fir.getInt8Ty(), out_regs_,
-                                                             fir.getInt64(coff + 4));
+                        auto* gep_hi = fir.CreateInBoundsGEP(fir.getInt8Ty(), out_regs_, fir.getInt64(coff + 4));
                         fir.CreateStore(llvm::ConstantInt::get(fir.getInt32Ty(), 0), gep_hi);
                       }
                     }
@@ -2614,8 +2803,7 @@ class ExplorerSession {
                     tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
                   }
                   write_vn(*op.output,
-                           SymVal{ir.CreateShl(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)),
-                                  std::nullopt, tv});
+                           SymVal{ir.CreateShl(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)), std::nullopt, tv});
                 }
               } else {
                 auto* bw_c = llvm::ConstantInt::get(a.ir->getType(), bw);
@@ -2657,8 +2845,7 @@ class ExplorerSession {
                     tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
                   }
                   write_vn(*op.output,
-                           SymVal{ir.CreateLShr(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)),
-                                  std::nullopt, tv});
+                           SymVal{ir.CreateLShr(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)), std::nullopt, tv});
                 }
               } else {
                 auto* bw_c = llvm::ConstantInt::get(a.ir->getType(), bw);
@@ -2676,8 +2863,7 @@ class ExplorerSession {
               SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
               if (a.cval && b.cval) {
                 uint64_t sh = b.cval->getLimitedValue(bw);
-                llvm::APInt r = (sh >= bw) ? (a.cval->isNegative() ? llvm::APInt::getAllOnes(bw)
-                                                                   : llvm::APInt(bw, 0))
+                llvm::APInt r = (sh >= bw) ? (a.cval->isNegative() ? llvm::APInt::getAllOnes(bw) : llvm::APInt(bw, 0))
                                            : a.cval->ashr(static_cast<unsigned>(sh));
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else if (a.cval && (a.cval->isZero() || a.cval->isAllOnes())) {
@@ -2698,9 +2884,8 @@ class ExplorerSession {
                     }
                     tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
                   }
-                  write_vn(*op.output,
-                           SymVal{ir.CreateAShr(a.ir, llvm::ConstantInt::get(a.ir->getType(), clamped)),
-                                  std::nullopt, tv});
+                  write_vn(*op.output, SymVal{ir.CreateAShr(a.ir, llvm::ConstantInt::get(a.ir->getType(), clamped)),
+                                              std::nullopt, tv});
                 }
               } else {
                 auto* max_c = llvm::ConstantInt::get(a.ir->getType(), bw - 1);
@@ -2759,8 +2944,7 @@ class ExplorerSession {
                   tv = make_twoval_opt(r0, r1, out_bits);
                 }
                 write_vn(*op.output,
-                         SymVal{ir.CreateZExtOrTrunc(a.ir, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt, tv});
+                         SymVal{ir.CreateZExtOrTrunc(a.ir, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt, tv});
               }
               break;
             }
@@ -2783,8 +2967,7 @@ class ExplorerSession {
                   tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), out_bits);
                 }
                 write_vn(*op.output,
-                         SymVal{ir.CreateSExtOrTrunc(a.ir, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt, tv});
+                         SymVal{ir.CreateSExtOrTrunc(a.ir, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt, tv});
               }
               break;
             }
@@ -2824,8 +3007,7 @@ class ExplorerSession {
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else if (((opc == ghidra::CPUI_INT_CARRY || opc == ghidra::CPUI_INT_SCARRY) &&
                           ((a.cval && a.cval->isZero()) || (b.cval && b.cval->isZero()))) ||
-                         (opc == ghidra::CPUI_INT_SBORROW &&
-                          ((b.cval && b.cval->isZero()) || a.ir == b.ir))) {
+                         (opc == ghidra::CPUI_INT_SBORROW && ((b.cval && b.cval->isZero()) || a.ir == b.ir))) {
                 llvm::APInt r(out_bits, 0);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
@@ -2835,9 +3017,8 @@ class ExplorerSession {
                                                                  : llvm::Intrinsic::ssub_with_overflow);
                 auto* ov_s = ir.CreateBinaryIntrinsic(iid, a.ir, b.ir);
                 llvm::Value* cf = ir.CreateExtractValue(ov_s, 1);
-                write_vn(*op.output,
-                         SymVal{ir.CreateZExt(cf, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt, make_twoval_opt(0, 1, out_bits)});
+                write_vn(*op.output, SymVal{ir.CreateZExt(cf, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt,
+                                            make_twoval_opt(0, 1, out_bits)});
               }
               break;
             }
@@ -2850,9 +3031,8 @@ class ExplorerSession {
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
                 llvm::Value* z = ir.CreateICmpEQ(a.ir, llvm::ConstantInt::get(a.ir->getType(), 0));
-                write_vn(*op.output,
-                         SymVal{ir.CreateZExt(z, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt, make_twoval_opt(0, 1, out_bits)});
+                write_vn(*op.output, SymVal{ir.CreateZExt(z, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt,
+                                            make_twoval_opt(0, 1, out_bits)});
               }
               break;
             }
@@ -2866,9 +3046,8 @@ class ExplorerSession {
               if (a.cval && b.cval) {
                 bool ba = !a.cval->isZero();
                 bool bb = !b.cval->isZero();
-                bool br = (opc == ghidra::CPUI_BOOL_AND)
-                              ? (ba && bb)
-                              : (opc == ghidra::CPUI_BOOL_OR ? (ba || bb) : (ba != bb));
+                bool br = (opc == ghidra::CPUI_BOOL_AND) ? (ba && bb)
+                                                         : (opc == ghidra::CPUI_BOOL_OR ? (ba || bb) : (ba != bb));
                 llvm::APInt r(out_bits, br ? 1 : 0);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else if (opc == ghidra::CPUI_BOOL_AND &&
@@ -2887,11 +3066,9 @@ class ExplorerSession {
                 llvm::Value* bb = ir.CreateICmpNE(b.ir, llvm::ConstantInt::get(b.ir->getType(), 0));
                 llvm::Value* res = (opc == ghidra::CPUI_BOOL_AND)
                                        ? ir.CreateAnd(ba, bb)
-                                       : (opc == ghidra::CPUI_BOOL_OR ? ir.CreateOr(ba, bb)
-                                                                      : ir.CreateXor(ba, bb));
-                write_vn(*op.output,
-                         SymVal{ir.CreateZExt(res, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt, make_twoval_opt(0, 1, out_bits)});
+                                       : (opc == ghidra::CPUI_BOOL_OR ? ir.CreateOr(ba, bb) : ir.CreateXor(ba, bb));
+                write_vn(*op.output, SymVal{ir.CreateZExt(res, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt,
+                                            make_twoval_opt(0, 1, out_bits)});
               }
               break;
             }
@@ -2901,10 +3078,9 @@ class ExplorerSession {
               uint64_t low_byte = op.inputs[1].offset;
               unsigned out_bits = op.output->size * 8;
               if (v.cval) {
-                llvm::APInt shifted =
-                    (low_byte * 8 >= v.cval->getBitWidth())
-                        ? llvm::APInt(v.cval->getBitWidth(), 0)
-                        : v.cval->lshr(static_cast<unsigned>(low_byte * 8));
+                llvm::APInt shifted = (low_byte * 8 >= v.cval->getBitWidth())
+                                          ? llvm::APInt(v.cval->getBitWidth(), 0)
+                                          : v.cval->lshr(static_cast<unsigned>(low_byte * 8));
                 llvm::APInt r = shifted.zextOrTrunc(out_bits);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
@@ -2926,8 +3102,7 @@ class ExplorerSession {
                   iv = ir.CreateLShr(iv, llvm::ConstantInt::get(iv->getType(), low_byte * 8));
                 }
                 write_vn(*op.output,
-                         SymVal{ir.CreateZExtOrTrunc(iv, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt, tv});
+                         SymVal{ir.CreateZExtOrTrunc(iv, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt, tv});
               }
               break;
             }
@@ -2938,8 +3113,7 @@ class ExplorerSession {
               unsigned out_bits = op.output->size * 8;
               unsigned shift_bits = op.inputs[1].size * 8;
               if (hi.cval && lo.cval) {
-                llvm::APInt r = (hi.cval->zextOrTrunc(out_bits) << shift_bits) |
-                                lo.cval->zextOrTrunc(out_bits);
+                llvm::APInt r = (hi.cval->zextOrTrunc(out_bits) << shift_bits) | lo.cval->zextOrTrunc(out_bits);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
                 auto* out_ty = llvm::Type::getIntNTy(*ctx_, out_bits);
@@ -2961,8 +3135,7 @@ class ExplorerSession {
               } else {
                 llvm::Value* pc = ir.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, v.ir);
                 write_vn(*op.output,
-                         SymVal{ir.CreateZExtOrTrunc(pc, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt});
+                         SymVal{ir.CreateZExtOrTrunc(pc, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt});
               }
               break;
             }
@@ -2974,12 +3147,10 @@ class ExplorerSession {
                 llvm::APInt r(out_bits, v.cval->countl_zero());
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
-                llvm::Function* ctlz = llvm::Intrinsic::getDeclaration(
-                    mod_, llvm::Intrinsic::ctlz, {v.ir->getType()});
+                llvm::Function* ctlz = llvm::Intrinsic::getDeclaration(mod_, llvm::Intrinsic::ctlz, {v.ir->getType()});
                 llvm::Value* lz = ir.CreateCall(ctlz, {v.ir, ir.getFalse()});
                 write_vn(*op.output,
-                         SymVal{ir.CreateZExtOrTrunc(lz, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt});
+                         SymVal{ir.CreateZExtOrTrunc(lz, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt});
               }
               break;
             }
@@ -3037,8 +3208,7 @@ class ExplorerSession {
               }
 
               // Symbolic branch condition -> fork execution frame cleanly!
-              llvm::Value* cond_i1 =
-                  ir.CreateICmpNE(cond_sv.ir, llvm::ConstantInt::get(cond_sv.ir->getType(), 0));
+              llvm::Value* cond_i1 = ir.CreateICmpNE(cond_sv.ir, llvm::ConstantInt::get(cond_sv.ir->getType(), 0));
               auto* t_bb = llvm::BasicBlock::Create(*ctx_, "forkT", out_fn_);
               auto* f_bb = llvm::BasicBlock::Create(*ctx_, "forkF", out_fn_);
               node_fork_bbs_[nk].push_back(t_bb);
@@ -3107,8 +3277,7 @@ class ExplorerSession {
               if (!target.cval && target.twoval) {
                 VA va0 = target.twoval->v0;
                 VA va1 = target.twoval->v1;
-                llvm::Value* cond_i1 = ir.CreateICmpEQ(
-                    target.ir, llvm::ConstantInt::get(target.ir->getType(), va1));
+                llvm::Value* cond_i1 = ir.CreateICmpEQ(target.ir, llvm::ConstantInt::get(target.ir->getType(), va1));
                 auto* t_bb = llvm::BasicBlock::Create(*ctx_, "forkT", out_fn_);
                 auto* f_bb = llvm::BasicBlock::Create(*ctx_, "forkF", out_fn_);
                 node_fork_bbs_[nk].push_back(t_bb);
@@ -3178,8 +3347,8 @@ class ExplorerSession {
             case ghidra::CPUI_CALLOTHER: {
               uint32_t uidx = !op.inputs.empty() ? static_cast<uint32_t>(op.inputs[0].offset) : 0;
               std::string uname = sleigh_.userop_name(uidx);
-              if (uname == "LOCK" || uname == "UNLOCK" || uname == "MFENCE" || uname == "SFENCE" ||
-                  uname == "LFENCE" || uname == "PAUSE") {
+              if (uname == "LOCK" || uname == "UNLOCK" || uname == "MFENCE" || uname == "SFENCE" || uname == "LFENCE" ||
+                  uname == "PAUSE") {
                 break;
               }
               std::vector<llvm::Value*> args;
@@ -3189,9 +3358,8 @@ class ExplorerSession {
                 args.push_back(v.ir);
                 arg_tys.push_back(v.ir->getType());
               }
-              llvm::Type* rty = op.output.has_value()
-                                    ? llvm::Type::getIntNTy(*ctx_, op.output->size * 8)
-                                    : ir.getVoidTy();
+              llvm::Type* rty =
+                  op.output.has_value() ? llvm::Type::getIntNTy(*ctx_, op.output->size * 8) : ir.getVoidTy();
               auto* cty = llvm::FunctionType::get(rty, arg_tys, false);
               auto callee = mod_->getOrInsertFunction("karyo.intrinsic." + uname, cty);
               llvm::Value* cres = ir.CreateCall(callee, args);
@@ -3263,8 +3431,7 @@ class ExplorerSession {
                 if (op.opcode == ghidra::CPUI_FLOAT_NEG) fv = ir.CreateFNeg(fv);
                 else {
                   llvm::Intrinsic::ID iid =
-                      op.opcode == ghidra::CPUI_FLOAT_ABS ? llvm::Intrinsic::fabs
-                                                         : llvm::Intrinsic::sqrt;
+                      op.opcode == ghidra::CPUI_FLOAT_ABS ? llvm::Intrinsic::fabs : llvm::Intrinsic::sqrt;
                   llvm::Function* fn = llvm::Intrinsic::getDeclaration(mod_, iid, {fpt});
                   fv = ir.CreateCall(fn, {fv});
                 }
@@ -3297,20 +3464,16 @@ class ExplorerSession {
               if (!op.output) break;
               unsigned sz = op.inputs[0].size;
               llvm::Value* a = to_fp(read_vn(op.inputs[0]), sz);
-              llvm::Value* b = (op.opcode == ghidra::CPUI_FLOAT_NAN)
-                                   ? a
-                                   : to_fp(read_vn(op.inputs[1]), sz);
+              llvm::Value* b = (op.opcode == ghidra::CPUI_FLOAT_NAN) ? a : to_fp(read_vn(op.inputs[1]), sz);
               if (a && b) {
                 llvm::CmpInst::Predicate pred = llvm::CmpInst::FCMP_OEQ;
                 if (op.opcode == ghidra::CPUI_FLOAT_NOTEQUAL) pred = llvm::CmpInst::FCMP_UNE;
                 else if (op.opcode == ghidra::CPUI_FLOAT_LESS) pred = llvm::CmpInst::FCMP_OLT;
-                else if (op.opcode == ghidra::CPUI_FLOAT_LESSEQUAL) pred =
-                    llvm::CmpInst::FCMP_OLE;
+                else if (op.opcode == ghidra::CPUI_FLOAT_LESSEQUAL) pred = llvm::CmpInst::FCMP_OLE;
                 else if (op.opcode == ghidra::CPUI_FLOAT_NAN) pred = llvm::CmpInst::FCMP_UNO;
                 llvm::Value* c = ir.CreateFCmp(pred, a, b);
                 write_vn(*op.output,
-                         SymVal{ir.CreateZExt(c, llvm::Type::getIntNTy(*ctx_, op.output->size * 8)),
-                                std::nullopt});
+                         SymVal{ir.CreateZExt(c, llvm::Type::getIntNTy(*ctx_, op.output->size * 8)), std::nullopt});
               }
               break;
             }
@@ -3323,9 +3486,8 @@ class ExplorerSession {
                 args.push_back(v.ir);
                 arg_tys.push_back(v.ir->getType());
               }
-              llvm::Type* rty = op.output.has_value()
-                                    ? llvm::Type::getIntNTy(*ctx_, op.output->size * 8)
-                                    : ir.getVoidTy();
+              llvm::Type* rty =
+                  op.output.has_value() ? llvm::Type::getIntNTy(*ctx_, op.output->size * 8) : ir.getVoidTy();
               auto* cty = llvm::FunctionType::get(rty, arg_tys, false);
               auto callee = mod_->getOrInsertFunction(uname, cty);
               llvm::Value* res = ir.CreateCall(callee, args);
@@ -3344,8 +3506,7 @@ class ExplorerSession {
               last_op.output->size == 1) {
             SymVal dst_sv = read_vn(*last_op.output);
             if (!dst_sv.cval) {
-              llvm::Value* cond_i1 =
-                  ir.CreateICmpNE(dst_sv.ir, llvm::ConstantInt::get(dst_sv.ir->getType(), 0));
+              llvm::Value* cond_i1 = ir.CreateICmpNE(dst_sv.ir, llvm::ConstantInt::get(dst_sv.ir->getType(), 0));
               auto* t_bb = llvm::BasicBlock::Create(*ctx_, "forkT", out_fn_);
               auto* f_bb = llvm::BasicBlock::Create(*ctx_, "forkF", out_fn_);
               node_fork_bbs_[nk].push_back(t_bb);
@@ -3359,8 +3520,7 @@ class ExplorerSession {
                 es.reg_ssa_cache.clear();
                 llvm::IRBuilder<> bir(bb);
                 llvm::Value* cv = llvm::ConstantInt::get(bir.getInt8Ty(), val);
-                bir.CreateStore(cv,
-                                bir.CreateInBoundsGEP(bir.getInt8Ty(), out_regs_, bir.getInt64(coff)));
+                bir.CreateStore(cv, bir.CreateInBoundsGEP(bir.getInt8Ty(), out_regs_, bir.getInt64(coff)));
               };
 
               ExecStep ft = s;
@@ -3481,8 +3641,7 @@ class ExplorerSession {
 
         std::unordered_map<VA, llvm::Value*> stk_int_vals;
         for (VA sva : live_stack_vas) {
-          stk_int_vals[sva] = eb.CreateAdd(
-              frame_base_int, llvm::ConstantInt::get(iptr_ty, sva - frame_lo));
+          stk_int_vals[sva] = eb.CreateAdd(frame_base_int, llvm::ConstantInt::get(iptr_ty, sva - frame_lo));
         }
 
         for (auto& BB : *out_fn_) {
@@ -3502,11 +3661,12 @@ class ExplorerSession {
                   if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
                     VA v = ci->getZExtValue();
                     if (stk_int_vals.contains(v)) {
-                      llvm::IRBuilder<> B(&I);
-                      llvm::Value* gep = B.CreateInBoundsGEP(
-                          i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, v - frame_lo));
+                      // Emit in the entry block (where `frame_alloca` dominates every block)
+                      // so we never insert a non-PHI instruction before a `PHINode`.
+                      llvm::Value* gep =
+                          eb.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, v - frame_lo));
                       if (gep->getType() != ce->getType()) {
-                        gep = B.CreateAddrSpaceCast(gep, ce->getType());
+                        gep = eb.CreateAddrSpaceCast(gep, ce->getType());
                       }
                       I.setOperand(oi, gep);
                     }
@@ -3524,7 +3684,8 @@ class ExplorerSession {
     for (auto& F : lm.module()) {
       if (F.isDeclaration() && F.use_empty()) dead_decls.push_back(&F);
     }
-    for (auto* df : dead_decls) df->eraseFromParent();
+    for (auto* df : dead_decls)
+      df->eraseFromParent();
   }
 
   struct SubBuffer {
@@ -3576,8 +3737,8 @@ class ExplorerSession {
       uint64_t rel_lo = lo - stk_base;
       uint64_t rel_hi = hi - stk_base;
       llvm::IRBuilder<> eb(&out_fn_->getEntryBlock(), out_fn_->getEntryBlock().getFirstInsertionPt());
-      auto* sub_alloca = eb.CreateAlloca(llvm::ArrayType::get(i8_ty, sub_sz), nullptr,
-                                         "karyo_subbuf_" + std::to_string(sub_idx++));
+      auto* sub_alloca =
+          eb.CreateAlloca(llvm::ArrayType::get(i8_ty, sub_sz), nullptr, "karyo_subbuf_" + std::to_string(sub_idx++));
       sub_alloca->setAlignment(llvm::Align(16));
       eb.CreateMemSet(sub_alloca, llvm::ConstantInt::get(i8_ty, 0), sub_sz, llvm::Align(16));
 
@@ -3599,8 +3760,7 @@ class ExplorerSession {
         gep->accumulateConstantOffset(dl, ap);
         uint64_t new_off = static_cast<uint64_t>(ap.getSExtValue()) - rel_lo;
         llvm::IRBuilder<> gb(gep);
-        llvm::Value* new_gep =
-            gb.CreateInBoundsGEP(i8_ty, sub_alloca, llvm::ConstantInt::get(i64_ty, new_off));
+        llvm::Value* new_gep = gb.CreateInBoundsGEP(i8_ty, sub_alloca, llvm::ConstantInt::get(i64_ty, new_off));
         gep->replaceAllUsesWith(new_gep);
         gep->eraseFromParent();
       }
@@ -3654,9 +3814,7 @@ class ExplorerSession {
             }
             matched_sub = found;
           } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(iv);
-                     bo &&
-                     (bo->getOpcode() == llvm::Instruction::Add ||
-                      bo->getOpcode() == llvm::Instruction::Sub) &&
+                     bo && (bo->getOpcode() == llvm::Instruction::Add || bo->getOpcode() == llvm::Instruction::Sub) &&
                      (bo->getOperand(0) == phi || bo->getOperand(1) == phi)) {
             // Inductive step `phi +/- step`
           } else {
@@ -3687,9 +3845,8 @@ class ExplorerSession {
           llvm::Value* step = (bo->getOperand(0) == acc.phi) ? bo->getOperand(1) : bo->getOperand(0);
           llvm::IRBuilder<> sb(bo);
           llvm::Value* step64 = (step->getType() == i64_ty) ? step : sb.CreateZExtOrTrunc(step, i64_ty);
-          llvm::Value* next_r = (bo->getOpcode() == llvm::Instruction::Add)
-                                    ? sb.CreateAdd(rphi, step64)
-                                    : sb.CreateSub(rphi, step64);
+          llvm::Value* next_r =
+              (bo->getOpcode() == llvm::Instruction::Add) ? sb.CreateAdd(rphi, step64) : sb.CreateSub(rphi, step64);
           rphi->addIncoming(next_r, ibb);
         }
       }
@@ -3762,8 +3919,7 @@ class ExplorerSession {
       uint8_t src_byte = 0;
     };
 
-    auto resolve_ptr = [&](llvm::Value* ptr, llvm::AllocaInst*& out_ai,
-                           int64_t& out_off) -> bool {
+    auto resolve_ptr = [&](llvm::Value* ptr, llvm::AllocaInst*& out_ai, int64_t& out_off) -> bool {
       llvm::APInt off(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
       llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
       auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
@@ -3800,8 +3956,7 @@ class ExplorerSession {
           llvm::Value* val = si->getValueOperand();
           auto* ity = llvm::dyn_cast<llvm::IntegerType>(val->getType());
           unsigned bits = ity ? ity->getBitWidth() : 0;
-          if (si->isVolatile() || si->isAtomic() || off < 0 || !ity || (bits % 8) != 0 ||
-              bits == 0 || bits > 64) {
+          if (si->isVolatile() || si->isAtomic() || off < 0 || !ity || (bits % 8) != 0 || bits == 0 || bits > 64) {
             state[ai].clear();
             continue;
           }
@@ -3908,7 +4063,8 @@ class ExplorerSession {
           changed = true;
         }
       }
-      for (llvm::LoadInst* li : to_erase) li->eraseFromParent();
+      for (llvm::LoadInst* li : to_erase)
+        li->eraseFromParent();
     }
     return changed;
   }
@@ -3926,8 +4082,7 @@ class ExplorerSession {
     // those sub-allocas during Round 1 so `%karyo_cstack` (including VM virtual registers and
     // loop counters) still scalarizes completely into SSA PHIs in Round 1.
     auto sub_bufs = precarve_ext_stack_subbuffers();
-    auto* keep_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx_),
-                                            {llvm::PointerType::get(*ctx_, 0)}, false);
+    auto* keep_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx_), {llvm::PointerType::get(*ctx_, 0)}, false);
     auto keep_fn = mod_->getOrInsertFunction("__karyo_keep_subbuf", keep_ty);
     std::vector<llvm::CallInst*> keep_calls;
     if (!sub_bufs.empty()) {
@@ -3938,14 +4093,14 @@ class ExplorerSession {
     }
 
     // Round 1: Collapse straight-line handler blocks + SROA on `%karyo_regs` & `%karyo_cstack`
-    lm.run_passes(
-        "simplifycfg,sroa,early-cse,partial_reg_cleanup,instcombine,mba_simplify,instcombine,simplifycfg",
-        &fold_ov);
+    lm.run_passes("simplifycfg,sroa,early-cse,partial_reg_cleanup,instcombine,mba_simplify,instcombine,simplifycfg",
+                  &fold_ov);
 
     // Attach any pointer-induction stack-buffer loops (e.g. XOR string decryptors) to their
     // isolated sub-buffer alloca, then release the sub-buffer anchors for Round 2/3 unrolling.
     attach_induction_loops_to_subbuffers(sub_bufs);
-    for (llvm::CallInst* kc : keep_calls) kc->eraseFromParent();
+    for (llvm::CallInst* kc : keep_calls)
+      kc->eraseFromParent();
     if (auto* kf = mod_->getFunction("__karyo_keep_subbuf"); kf && kf->use_empty()) {
       kf->eraseFromParent();
     }
@@ -3953,8 +4108,8 @@ class ExplorerSession {
     auto promote_all_arenas = [&]() {
       for (size_t i = 0; i < arenas_.size(); ++i) {
         if (arenas_[i].size == 0) continue;
-        std::string aname = arenas_[i].name.empty() ? ("karyo_arena_" + std::to_string(i))
-                                                    : sanitize_ident(arenas_[i].name);
+        std::string aname =
+            arenas_[i].name.empty() ? ("karyo_arena_" + std::to_string(i)) : sanitize_ident(arenas_[i].name);
         lm.promote_memory_arena(arenas_[i].base_va, static_cast<uint32_t>(arenas_[i].size), aname,
                                 /*zero_init=*/true);
       }
@@ -3966,8 +4121,7 @@ class ExplorerSession {
     promote_all_arenas();
 
     // Round 2: SROA on `%vmctx` & `%karyo_cstack` + GVN + DSE + MBA simplification
-    std::string r2 =
-        "sroa,early-cse,gvn,partial_reg_cleanup,instcombine,mba_simplify,simplifycfg,dse,adce,simplifycfg";
+    std::string r2 = "sroa,early-cse,gvn,partial_reg_cleanup,instcombine,mba_simplify,simplifycfg,dse,adce,simplifycfg";
     if (opts_.run_cobra_mba) {
       r2 += ",cobra_mba,instcombine";
     }
@@ -3979,8 +4133,7 @@ class ExplorerSession {
 
     // Round 3: Collapse split 32/64-bit PHIs + full LLVM O3 optimization + byte-granular
     // store-to-load forwarding for any misaligned overlapping non-escaping allocas.
-    lm.run_passes("cleanup_split_phis,default<O3>,cleanup_split_phis,default<O3>,mba_simplify,adce",
-                  &fold_ov);
+    lm.run_passes("cleanup_split_phis,default<O3>,cleanup_split_phis,default<O3>,mba_simplify,adce", &fold_ov);
     if (forward_overlapping_alloca_loads()) {
       lm.run_passes("cleanup_split_phis,default<O3>,mba_simplify,adce", &fold_ov);
     }
@@ -4074,8 +4227,7 @@ struct ConcolicExplorer::Impl {
   }
 };
 
-ConcolicExplorer::ConcolicExplorer(const PEImage& image, Disassembler& disasm,
-                                   SleighEngine& sleigh)
+ConcolicExplorer::ConcolicExplorer(const PEImage& image, Disassembler& disasm, SleighEngine& sleigh)
     : image_(image), disasm_(disasm), sleigh_(sleigh), impl_(std::make_unique<Impl>()) {}
 
 ConcolicExplorer::~ConcolicExplorer() = default;
@@ -4085,7 +4237,9 @@ void ConcolicExplorer::clear_cache() {
   impl_->overlay_fp = 0;
 }
 
-size_t ConcolicExplorer::cached_block_count() const { return impl_->block_cache.size(); }
+size_t ConcolicExplorer::cached_block_count() const {
+  return impl_->block_cache.size();
+}
 
 ConcolicReport ConcolicExplorer::explore(const OverlayMap& overlay, const ConcolicOptions& opts) {
   if (opts.entry_va == 0) {
@@ -4096,8 +4250,8 @@ ConcolicReport ConcolicExplorer::explore(const OverlayMap& overlay, const Concol
   return session.run();
 }
 
-std::vector<ConcolicReport> ConcolicExplorer::explore_batch(
-    const OverlayMap& overlay, const std::vector<ConcolicOptions>& batch_opts) {
+std::vector<ConcolicReport> ConcolicExplorer::explore_batch(const OverlayMap& overlay,
+                                                            const std::vector<ConcolicOptions>& batch_opts) {
   for (const auto& opts : batch_opts) {
     if (opts.entry_va == 0) {
       throw std::invalid_argument("ConcolicExplorer::explore_batch requires non-zero entry_va");
@@ -4144,7 +4298,8 @@ std::vector<ConcolicReport> ConcolicExplorer::explore_batch(
       }
     });
   }
-  for (auto& t : threads) t.join();
+  for (auto& t : threads)
+    t.join();
   if (first_err) std::rethrow_exception(first_err);
 
   for (auto& wcache : worker_caches) {
