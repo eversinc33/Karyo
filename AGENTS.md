@@ -5,7 +5,6 @@ Welcome to **Karyo**. This repository follows a **Spec-Driven Development (SDD)*
 ## SDD Documentation Layout
 All SDD Markdown documents live under `docs/`:
 - [docs/spec/SPEC.md](docs/spec/SPEC.md) — Source of truth for architecture, module boundaries, invariants, and phase roadmap.
-- [docs/worklogs/README.md](docs/worklogs/README.md) — Index of per-milestone engineering worklogs (`docs/worklogs/NNN-*.md`).
 
 Agent config & usage guides stay in their standard discovery locations:
 - [AGENTS.md](AGENTS.md) — Repository SDD rules and invariants.
@@ -14,9 +13,8 @@ Agent config & usage guides stay in their standard discovery locations:
 ## SDD Workflow Rules
 1. **Check the spec first:** Every new subsystem or public API must align with `docs/spec/SPEC.md`. If design realities force a change, update `docs/spec/SPEC.md` in the same commit.
 2. **Small, verified commits:** Keep git history clean with atomic, passing commits (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`). Never commit failing builds or failing tests.
-3. **Add a worklog in `docs/worklogs/` on every milestone:** Record what was built, commands/tests verified, key design decisions, and exact next steps so the next agent can resume immediately with zero rediscovery.
-4. **Verify end-to-end:** Always run both C++ tests (`ctest --test-dir build --output-on-failure`) and Python tests (`PYTHONPATH=build/python:python pytest tests/python -v`) before committing.
-5. **Commit-message drift guard (`.githooks/`):** Enable with `git config core.hooksPath .githooks`. Every commit message must include `[Docs, spec and skill updated or not relevant]` after checking `README.md`, `docs/spec/SPEC.md`, `docs/worklogs/`, and `skills/karyo/SKILL.md`.
+3. **Verify end-to-end:** Always run both C++ tests (`ctest --test-dir build --output-on-failure`) and Python tests (`PYTHONPATH=build/python:python pytest tests/python -v`) before committing.
+4. **Commit-message drift guard (`.githooks/`):** Enable with `git config core.hooksPath .githooks`. Every commit message must include `[Docs, spec and skill updated or not relevant]` after checking `README.md`, `docs/spec/SPEC.md`, and `skills/karyo/SKILL.md`.
 
 ## Build & Test Commands
 ```bash

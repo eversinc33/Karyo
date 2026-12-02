@@ -19,3 +19,16 @@ markers = [
     "live: tests requiring host-local external malware samples",
 ]
 addopts = "-m 'not live'"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+exclude = ["third_party", "build", ".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = [
+    "E501", # allow descriptive strings / hex tables > 120 chars
+    "E402", # example scripts add build/python to sys.path before importing karyo
+    "E701", # allow compact one-line guards
+]
