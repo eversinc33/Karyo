@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Karyo commit-msg hook: prevent docs, spec, and skill drift.
+set -euo pipefail
+
+MSG_FILE="${1:-}"
+if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
+    exit 0
+fi
+
+MARKER='[Docs, spec and skill updated or not relevant]'
+
+if ! grep -Fq "$MARKER" "$MSG_FILE"; then
+    cat >&2 <<EOF
+
+Commit rejected: missing required documentation check marker.
+
+Please check whether your changes affect any of:
+  - README.md / docs/worklogs/
+  - docs/spec/SPEC.md
+  - skills/karyo/SKILL.md
+
+Update them if needed, then include the following marker in your commit message:
+  $MARKER
+
+EOF
+    exit 1
+fi
+
+exit 0

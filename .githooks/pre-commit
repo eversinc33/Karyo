@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Karyo pre-commit hook: run configured linters if present (skip otherwise).
+set -euo pipefail
+
+# Run ruff on staged Python files only if ruff is installed and explicitly configured
+if command -v ruff >/dev/null 2>&1 && { [ -f ruff.toml ] || [ -f .ruff.toml ] || grep -q '\[tool\.ruff' pyproject.toml 2>/dev/null; }; then
+    mapfile -t py_files < <(git diff --cached --name-only --diff-filter=ACM -- '*.py')
+    if [ "${#py_files[@]}" -gt 0 ]; then
+        ruff check "${py_files[@]}"
+    fi
+fi
+
+# Run clang-format check on staged C/C++ files only if clang-format is installed and .clang-format exists
+if command -v clang-format >/dev/null 2>&1 && [ -f .clang-format ]; then
+    mapfile -t cpp_files < <(git diff --cached --name-only --diff-filter=ACM -- '*.cpp' '*.hpp' '*.h' '*.c')
+    if [ "${#cpp_files[@]}" -gt 0 ]; then
+        clang-format --dry-run --Werror "${cpp_files[@]}"
+    fi
+fi
+
+exit 0
