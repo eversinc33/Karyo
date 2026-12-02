@@ -15,11 +15,14 @@ from .types import (
     BasicBlock,
     BreakpointHit,
     CallBoundarySpec,
+    CallEffect,
     CFG,
     CoBRAResult,
     ConcolicConfig,
+    ConcolicPlace,
     ConcolicResult,
     ConcolicStateProxy,
+    ConcolicUnresolvedSite,
     DifferentialTestResult,
     DispatcherInfo,
     EmulationResult,
@@ -89,11 +92,20 @@ class LiftedIR:
         return IRMetrics.from_dict(_native.module_metrics(self._handle))
 
     @property
+    def extern_symbols(self) -> Dict[str, int]:
+        """Returns custom external symbol -> target VA bindings recorded in `!karyo.extern_syms`."""
+        return {str(k): int(v) for k, v in _native.module_extern_symbols(self._handle).items()}
+
+    @property
     def external_call_targets(self) -> List[int]:
-        """Returns sorted unique target VAs referenced as `@__karyo_va_<hex>` in this IR."""
+        """Returns sorted unique target VAs referenced as `@__karyo_va_<hex>` or custom external symbols."""
+        txt = self.text
         seen: set[int] = set()
-        for m in _re.finditer(r"@__karyo_va_([0-9a-fA-F]+)\b", self.text):
+        for m in _re.finditer(r"@__karyo_va_([0-9a-fA-F]+)\b", txt):
             seen.add(int(m.group(1), 16))
+        for sym, va in self.extern_symbols.items():
+            if f"@{sym}(" in txt or f'@"{sym}"(' in txt:
+                seen.add(int(va))
         return sorted(seen)
 
     def verify(self) -> tuple[bool, str]:
@@ -827,6 +839,10 @@ class Project:
         return self._info["entry_point"]
 
     @property
+    def security_cookie_va(self) -> Optional[int]:
+        return self._info.get("security_cookie_va")
+
+    @property
     def path(self) -> str:
         return self._info["path"]
 
@@ -1081,6 +1097,32 @@ class Project:
         raw["bp_hits"] = [BreakpointHit(**bh) for bh in raw.get("bp_hits", [])]
         return EmulationResult(**raw)
 
+    @staticmethod
+    def _build_concolic_result(mod: LiftedIR, raw: Dict[str, Any]) -> ConcolicResult:
+        vip_lost = int(raw.get("first_vip_lost_va", 0))
+        rsp_lost = int(raw.get("first_rsp_lost_va", 0))
+        return ConcolicResult(
+            ir=mod,
+            nodes_emitted=int(raw["nodes_emitted"]),
+            unique_vstates=int(raw["unique_vstates"]),
+            external_calls=int(raw["external_calls"]),
+            vm_exits=int(raw["vm_exits"]),
+            merge_widens=int(raw["merge_widens"]),
+            vip_symbolized=bool(raw["vip_symbolized"]),
+            unique_nodes=int(raw.get("unique_nodes", 0)),
+            fastfails=int(raw.get("fastfails", 0)),
+            split_cap_hits=int(raw.get("split_cap_hits", 0)),
+            revisit_cap_hits=int(raw.get("revisit_cap_hits", 0)),
+            max_nodes_hits=int(raw.get("max_nodes_hits", 0)),
+            first_vip_lost_va=vip_lost if vip_lost != 0 else None,
+            first_rsp_lost_va=rsp_lost if rsp_lost != 0 else None,
+            places=tuple(ConcolicPlace(**p) for p in raw.get("places", ())),
+            edges=tuple((int(a), int(b)) for a, b in raw.get("edges", ())),
+            unresolved_sites=tuple(
+                ConcolicUnresolvedSite(**u) for u in raw.get("unresolved_sites", ())
+            ),
+        )
+
     def explore_concolic(
         self,
         config: ConcolicConfig,
@@ -1090,15 +1132,7 @@ class Project:
         ov_handle = overlay._handle if overlay is not None else None
         raw = _native.project_explore_concolic(self._handle, config.to_dict(), ov_handle)
         mod = LiftedIR(raw["module"], project=self, va=config.entry_va)
-        return ConcolicResult(
-            ir=mod,
-            nodes_emitted=raw["nodes_emitted"],
-            unique_vstates=raw["unique_vstates"],
-            external_calls=raw["external_calls"],
-            vm_exits=raw["vm_exits"],
-            merge_widens=raw["merge_widens"],
-            vip_symbolized=raw["vip_symbolized"],
-        )
+        return self._build_concolic_result(mod, raw)
 
     def explore_concolic_batch(
         self,
@@ -1121,17 +1155,7 @@ class Project:
         out: List[ConcolicResult] = []
         for c, raw in zip(configs, raw_list):
             mod = LiftedIR(raw["module"], project=self, va=c.entry_va)
-            out.append(
-                ConcolicResult(
-                    ir=mod,
-                    nodes_emitted=raw["nodes_emitted"],
-                    unique_vstates=raw["unique_vstates"],
-                    external_calls=raw["external_calls"],
-                    vm_exits=raw["vm_exits"],
-                    merge_widens=raw["merge_widens"],
-                    vip_symbolized=raw["vip_symbolized"],
-                )
-            )
+            out.append(self._build_concolic_result(mod, raw))
         return out
 
     def patch_binary(

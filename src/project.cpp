@@ -24,17 +24,14 @@ void populate_iat_bindings(const PEImage& img, LiftOptions& opts) {
 
 }  // namespace
 
-std::unique_ptr<Project> Project::create(const std::string& binary_path,
-                                         const std::string& workspace_dir) {
+std::unique_ptr<Project> Project::create(const std::string& binary_path, const std::string& workspace_dir) {
   auto proj = std::unique_ptr<Project>(new Project());
   proj->image_ = PEImage::load_file(binary_path);
   proj->disasm_ = std::make_unique<Disassembler>(proj->image_->arch());
   proj->lifter_ = std::make_unique<LLVMLifter>(proj->image_->arch());
-  proj->concolic_explorer_ = std::make_unique<ConcolicExplorer>(
-      *proj->image_, *proj->disasm_, proj->lifter_->sleigh());
-  proj->workspace_ = Workspace::create(workspace_dir, binary_path, proj->image_->arch(),
-                                       proj->image_->image_base(), proj->image_->entry_point(),
-                                       proj->image_->sha256());
+  proj->concolic_explorer_ = std::make_unique<ConcolicExplorer>(*proj->image_, *proj->disasm_, proj->lifter_->sleigh());
+  proj->workspace_ = Workspace::create(workspace_dir, binary_path, proj->image_->arch(), proj->image_->image_base(),
+                                       proj->image_->entry_point(), proj->image_->sha256());
 
   auto discovered = proj->disasm_->discover_functions(*proj->image_, proj->image_->base_overlay());
   for (const auto& fn : discovered) {
@@ -50,22 +47,18 @@ std::unique_ptr<Project> Project::open(const std::string& workspace_dir) {
   proj->image_ = PEImage::load_file(bin_path);
   proj->disasm_ = std::make_unique<Disassembler>(proj->image_->arch());
   proj->lifter_ = std::make_unique<LLVMLifter>(proj->image_->arch());
-  proj->concolic_explorer_ = std::make_unique<ConcolicExplorer>(
-      *proj->image_, *proj->disasm_, proj->lifter_->sleigh());
+  proj->concolic_explorer_ = std::make_unique<ConcolicExplorer>(*proj->image_, *proj->disasm_, proj->lifter_->sleigh());
   return proj;
 }
 
-std::unique_ptr<Project> Project::from_raw_code(Arch arch, VA image_base, VA code_va,
-                                                const std::vector<uint8_t>& code,
+std::unique_ptr<Project> Project::from_raw_code(Arch arch, VA image_base, VA code_va, const std::vector<uint8_t>& code,
                                                 const std::string& workspace_dir) {
   auto proj = std::unique_ptr<Project>(new Project());
   proj->image_ = PEImage::from_raw_code(arch, image_base, code_va, code, "<raw>");
   proj->disasm_ = std::make_unique<Disassembler>(arch);
   proj->lifter_ = std::make_unique<LLVMLifter>(arch);
-  proj->concolic_explorer_ = std::make_unique<ConcolicExplorer>(
-      *proj->image_, *proj->disasm_, proj->lifter_->sleigh());
-  proj->workspace_ = Workspace::create(workspace_dir, "<raw>", arch, image_base, code_va,
-                                       proj->image_->sha256());
+  proj->concolic_explorer_ = std::make_unique<ConcolicExplorer>(*proj->image_, *proj->disasm_, proj->lifter_->sleigh());
+  proj->workspace_ = Workspace::create(workspace_dir, "<raw>", arch, image_base, code_va, proj->image_->sha256());
 
   std::ostringstream oss;
   oss << "sub_" << std::hex << code_va;
@@ -73,7 +66,9 @@ std::unique_ptr<Project> Project::from_raw_code(Arch arch, VA image_base, VA cod
   return proj;
 }
 
-std::vector<FunctionInfo> Project::functions() const { return workspace_->list_functions(); }
+std::vector<FunctionInfo> Project::functions() const {
+  return workspace_->list_functions();
+}
 
 std::optional<FunctionInfo> Project::function_info(VA va) const {
   return workspace_->get_function(va);
@@ -94,9 +89,8 @@ FunctionInfo Project::add_function(VA va, const std::string& name, uint64_t size
   return fi;
 }
 
-std::string Project::show_disassembly(VA va, size_t max_insns, bool cfg_mode,
-                                    bool show_bytes,
-                                    const OverlayMap* overlay) const {
+std::string Project::show_disassembly(VA va, size_t max_insns, bool cfg_mode, bool show_bytes,
+                                      const OverlayMap* overlay) const {
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
   if (cfg_mode) {
     CFG cfg = disasm_->build_cfg(mem, va);
@@ -106,20 +100,14 @@ std::string Project::show_disassembly(VA va, size_t max_insns, bool cfg_mode,
   }
 }
 
-std::vector<VA> Project::find_bytes(const std::vector<uint8_t>& pattern,
-                                    std::optional<VA> start_va,
-                                    std::optional<VA> end_va,
-                                    size_t max_hits,
-                                    const OverlayMap* overlay) const {
+std::vector<VA> Project::find_bytes(const std::vector<uint8_t>& pattern, std::optional<VA> start_va,
+                                    std::optional<VA> end_va, size_t max_hits, const OverlayMap* overlay) const {
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
   return mem.find_bytes(pattern, start_va, end_va, max_hits);
 }
 
-std::vector<VA> Project::find_pattern(const std::string& pattern,
-                                      std::optional<VA> start_va,
-                                      std::optional<VA> end_va,
-                                      size_t max_hits,
-                                      const OverlayMap* overlay) const {
+std::vector<VA> Project::find_pattern(const std::string& pattern, std::optional<VA> start_va, std::optional<VA> end_va,
+                                      size_t max_hits, const OverlayMap* overlay) const {
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
   return mem.find_pattern(pattern, start_va, end_va, max_hits);
 }
@@ -132,25 +120,23 @@ std::vector<TriageMetrics> Project::triage(size_t limit) const {
     CFG cfg = disasm_->build_cfg(image_->base_overlay(), fn.va, {}, 512);
     scores.push_back(Disassembler::score_function(cfg, fn.name));
   }
-  std::sort(scores.begin(), scores.end(), [](const TriageMetrics& a, const TriageMetrics& b) {
-    return a.obfuscation_score > b.obfuscation_score;
-  });
+  std::sort(scores.begin(), scores.end(),
+            [](const TriageMetrics& a, const TriageMetrics& b) { return a.obfuscation_score > b.obfuscation_score; });
   if (scores.size() > limit) {
     scores.resize(limit);
   }
   return scores;
 }
 
-CFG Project::build_cfg(VA va, const OverlayMap* overlay,
-                       const std::unordered_map<VA, std::vector<VA>>& extra_edges,
+CFG Project::build_cfg(VA va, const OverlayMap* overlay, const std::unordered_map<VA, std::vector<VA>>& extra_edges,
                        size_t max_blocks) const {
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
   return disasm_->build_cfg(mem, va, extra_edges, max_blocks);
 }
 
-std::unique_ptr<LiftedModule> Project::lift_function(
-    VA va, const OverlayMap* overlay, const LiftOptions& opts,
-    const std::unordered_map<VA, std::vector<VA>>& extra_edges, size_t max_blocks) {
+std::unique_ptr<LiftedModule> Project::lift_function(VA va, const OverlayMap* overlay, const LiftOptions& opts,
+                                                     const std::unordered_map<VA, std::vector<VA>>& extra_edges,
+                                                     size_t max_blocks) {
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
   CFG cfg = disasm_->build_cfg(mem, va, extra_edges, max_blocks);
   auto fi = workspace_->get_function(va);
@@ -172,9 +158,8 @@ std::unique_ptr<LiftedModule> Project::lift_function(
   return mod;
 }
 
-IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* overlay,
-                                                      const LiftOptions& opts, uint32_t max_iters,
-                                                      uint32_t max_targets) {
+IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* overlay, const LiftOptions& opts,
+                                                      uint32_t max_iters, uint32_t max_targets) {
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
   auto fi = workspace_->get_function(va);
   std::string name;
@@ -197,8 +182,7 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
   auto cfg_has_any_indirect_jmp = [](const CFG& c) {
     if (!c.unresolved_indirect_blocks.empty()) return true;
     for (const auto& [_, bb] : c.blocks) {
-      if (!bb.instructions.empty() && bb.instructions.back().is_branch &&
-          bb.instructions.back().is_indirect) {
+      if (!bb.instructions.empty() && bb.instructions.back().is_branch && bb.instructions.back().is_indirect) {
         return true;
       }
     }
@@ -259,8 +243,7 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
   rep.cfg = disasm_->build_cfg(mem, va, rep.resolved_edges);
   for (VA ubb : rep.cfg.unresolved_indirect_blocks) {
     VA site_va = ubb;
-    if (auto bit = rep.cfg.blocks.find(ubb);
-        bit != rep.cfg.blocks.end() && !bit->second.instructions.empty()) {
+    if (auto bit = rep.cfg.blocks.find(ubb); bit != rep.cfg.blocks.end() && !bit->second.instructions.empty()) {
       site_va = bit->second.instructions.back().va;
     }
     if (!rep.diagnostics.contains(site_va)) {
@@ -281,14 +264,12 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
   return rep;
 }
 
-EmulationResult Project::emulate_function(VA va, const OverlayMap* overlay,
-                                          const EmulationOptions& opts) const {
+EmulationResult Project::emulate_function(VA va, const OverlayMap* overlay, const EmulationOptions& opts) const {
   MicroEmulator emu(image_->arch());
   return emu.emulate(*image_, va, overlay, opts);
 }
 
-ConcolicReport Project::explore_concolic(const ConcolicOptions& opts,
-                                         const OverlayMap* overlay) {
+ConcolicReport Project::explore_concolic(const ConcolicOptions& opts, const OverlayMap* overlay) {
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
   ConcolicOptions full_opts = opts;
   if (full_opts.func_name.empty()) {
@@ -311,8 +292,8 @@ ConcolicReport Project::explore_concolic(const ConcolicOptions& opts,
   return rep;
 }
 
-std::vector<ConcolicReport> Project::explore_concolic_batch(
-    const std::vector<ConcolicOptions>& batch_opts, const OverlayMap* overlay) {
+std::vector<ConcolicReport> Project::explore_concolic_batch(const std::vector<ConcolicOptions>& batch_opts,
+                                                            const OverlayMap* overlay) {
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
   std::vector<ConcolicOptions> full_batch = batch_opts;
   for (auto& fo : full_batch) {
@@ -330,8 +311,7 @@ std::vector<ConcolicReport> Project::explore_concolic_batch(
   auto reps = concolic_explorer_->explore_batch(mem, full_batch);
   for (size_t i = 0; i < reps.size(); ++i) {
     if (reps[i].module && full_batch[i].entry_va != 0) {
-      workspace_->save_function_ir(full_batch[i].entry_va, reps[i].module->to_bitcode(),
-                                   reps[i].module->metrics());
+      workspace_->save_function_ir(full_batch[i].entry_va, reps[i].module->to_bitcode(), reps[i].module->metrics());
       if (overlay != nullptr) {
         workspace_->save_function_overlay(full_batch[i].entry_va, *overlay);
       }
@@ -340,27 +320,22 @@ std::vector<ConcolicReport> Project::explore_concolic_batch(
   return reps;
 }
 
-DifferentialTestResult Project::differential_test_patched(VA va,
-                                                          const std::string& patched_pe_path,
+DifferentialTestResult Project::differential_test_patched(VA va, const std::string& patched_pe_path,
                                                           uint32_t num_vectors) const {
   auto patched_img = PEImage::load_file(patched_pe_path);
   return MicroEmulator::differential_test(*image_, va, *patched_img, va, num_vectors);
 }
 
-DifferentialTestResult Project::verify_by_emulation(
-    VA va, const std::vector<EmulationInputCase>& cases,
-    const LiftedModule* candidate_mod,
-    const std::string& patched_pe_path,
-    bool use_raw_state_shim,
-    bool stub_iat,
-    size_t max_insns) {
+DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<EmulationInputCase>& cases,
+                                                    const LiftedModule* candidate_mod,
+                                                    const std::string& patched_pe_path, bool use_raw_state_shim,
+                                                    bool stub_iat, size_t max_insns) {
   std::shared_ptr<PEImage> patched_img;
   if (!patched_pe_path.empty()) {
     patched_img = PEImage::load_file(patched_pe_path);
   } else {
     if (image_->raw_bytes().empty()) {
-      throw std::runtime_error(
-          "Project::verify_by_emulation requires a PE-backed project (not raw shellcode)");
+      throw std::runtime_error("Project::verify_by_emulation requires a PE-backed project (not raw shellcode)");
     }
     std::unique_ptr<LiftedModule> owned_mod;
     const LiftedModule* mod_ptr = candidate_mod;
@@ -379,22 +354,20 @@ DifferentialTestResult Project::verify_by_emulation(
     ps.original_va = va;
     ps.symbol_name = mod_ptr->func_name();
     ps.coff_object = mod_ptr->emit_coff_object();
+    ps.extern_symbols = mod_ptr->extern_symbols();
     ps.use_raw_state_shim = use_raw_state_shim;
 
     auto [_, patched_bytes] = PEPatcher::patch_pe_to_memory(image_->raw_bytes(), {std::move(ps)});
     patched_img = PEImage::load_bytes(patched_bytes, "<patched-memory>");
   }
 
-  return MicroEmulator::verify_by_emulation(*image_, va, *patched_img, va, cases, nullptr, nullptr,
-                                            stub_iat, max_insns);
+  return MicroEmulator::verify_by_emulation(*image_, va, *patched_img, va, cases, nullptr, nullptr, stub_iat,
+                                            max_insns);
 }
 
-PatchReport Project::patch_binary(const std::string& output_pe_path,
-                                  const std::vector<VA>& function_vas,
-                                  bool use_raw_state_shim,
-                                  const std::vector<std::pair<VA, size_t>>& wipe_ranges,
-                                  const std::unordered_map<std::string, VA>& extra_symbols,
-                                  const PatchExtras& extras) {
+PatchReport Project::patch_binary(const std::string& output_pe_path, const std::vector<VA>& function_vas,
+                                  bool use_raw_state_shim, const std::vector<std::pair<VA, size_t>>& wipe_ranges,
+                                  const std::unordered_map<std::string, VA>& extra_symbols, const PatchExtras& extras) {
   if (image_->path() == "<raw>" || image_->path() == "<memory>") {
     throw std::runtime_error("Project::patch_binary requires a file-backed PE binary");
   }
@@ -416,12 +389,12 @@ PatchReport Project::patch_binary(const std::string& output_pe_path,
     ps.original_va = va;
     ps.symbol_name = mod->func_name();
     ps.coff_object = mod->emit_coff_object();
+    ps.extern_symbols = mod->extern_symbols();
     ps.use_raw_state_shim = use_raw_state_shim;
     specs.push_back(std::move(ps));
   }
 
-  return PEPatcher::patch_pe_file(image_->path(), specs, output_pe_path, extra_symbols, wipe_ranges,
-                                  extras);
+  return PEPatcher::patch_pe_file(image_->path(), specs, output_pe_path, extra_symbols, wipe_ranges, extras);
 }
 
 }  // namespace karyo

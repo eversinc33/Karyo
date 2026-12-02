@@ -55,6 +55,12 @@ class OverlayMap:
     def mark_const(self, va: int, size: int, label: str = "const_mark") -> bool:
         return bool(_native.overlay_mark_const(self._handle, va, size, label))
 
+    def mark_mutable(self, va: int, size: int, label: str = "mutable_mark") -> bool:
+        return bool(_native.overlay_mark_mutable(self._handle, va, size, label))
+
+    def mark_volatile(self, va: int, size: int, label: str = "volatile_mark") -> bool:
+        return bool(_native.overlay_mark_volatile(self._handle, va, size, label))
+
     def read(self, va: int, size: int, *, const_only: bool = False) -> Optional[bytes]:
         """Read `size` bytes from any mapped overlay region (including mutable/zero-filled BSS).
 

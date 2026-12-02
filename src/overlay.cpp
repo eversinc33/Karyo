@@ -6,8 +6,7 @@
 
 namespace karyo {
 
-void OverlayMap::add_region(VA va, std::vector<uint8_t> data, MemoryMutability mutability,
-                            std::string label) {
+void OverlayMap::add_region(VA va, std::vector<uint8_t> data, MemoryMutability mutability, std::string label) {
   if (data.empty()) {
     return;
   }
@@ -20,6 +19,24 @@ bool OverlayMap::mark_const_range(VA va, size_t size, std::string label) {
     return false;
   }
   add_region(va, std::move(*bytes), MemoryMutability::Constant, std::move(label));
+  return true;
+}
+
+bool OverlayMap::mark_mutable_range(VA va, size_t size, std::string label) {
+  auto bytes = read(va, size);
+  if (!bytes) {
+    return false;
+  }
+  add_region(va, std::move(*bytes), MemoryMutability::Mutable, std::move(label));
+  return true;
+}
+
+bool OverlayMap::mark_volatile_range(VA va, size_t size, std::string label) {
+  auto bytes = read(va, size);
+  if (!bytes) {
+    return false;
+  }
+  add_region(va, std::move(*bytes), MemoryMutability::Volatile, std::move(label));
   return true;
 }
 
@@ -101,10 +118,8 @@ bool OverlayMap::is_mapped(VA va, size_t size) const {
   return true;
 }
 
-std::vector<VA> OverlayMap::find_bytes(const std::vector<uint8_t>& pattern,
-                                        std::optional<VA> start_va,
-                                        std::optional<VA> end_va,
-                                        size_t max_hits) const {
+std::vector<VA> OverlayMap::find_bytes(const std::vector<uint8_t>& pattern, std::optional<VA> start_va,
+                                       std::optional<VA> end_va, size_t max_hits) const {
   std::vector<VA> hits;
   if (pattern.empty() || max_hits == 0 || regions_.empty()) {
     return hits;
@@ -125,9 +140,7 @@ std::vector<VA> OverlayMap::find_bytes(const std::vector<uint8_t>& pattern,
   }
   if (intervals.empty()) return hits;
 
-  std::sort(intervals.begin(), intervals.end(), [](const auto& a, const auto& b) {
-    return a.start < b.start;
-  });
+  std::sort(intervals.begin(), intervals.end(), [](const auto& a, const auto& b) { return a.start < b.start; });
 
   std::vector<Interval> coalesced;
   coalesced.push_back(intervals[0]);
@@ -183,10 +196,8 @@ std::vector<VA> OverlayMap::find_bytes(const std::vector<uint8_t>& pattern,
   return hits;
 }
 
-std::vector<VA> OverlayMap::find_pattern(const std::string& pattern,
-                                         std::optional<VA> start_va,
-                                         std::optional<VA> end_va,
-                                         size_t max_hits) const {
+std::vector<VA> OverlayMap::find_pattern(const std::string& pattern, std::optional<VA> start_va,
+                                         std::optional<VA> end_va, size_t max_hits) const {
   std::vector<VA> hits;
   if (pattern.empty() || max_hits == 0 || regions_.empty()) {
     return hits;
@@ -270,9 +281,7 @@ std::vector<VA> OverlayMap::find_pattern(const std::string& pattern,
   }
   if (intervals.empty()) return hits;
 
-  std::sort(intervals.begin(), intervals.end(), [](const auto& a, const auto& b) {
-    return a.start < b.start;
-  });
+  std::sort(intervals.begin(), intervals.end(), [](const auto& a, const auto& b) { return a.start < b.start; });
 
   std::vector<Interval> coalesced;
   coalesced.push_back(intervals[0]);
@@ -350,7 +359,7 @@ std::vector<VA> OverlayMap::find_pattern(const std::string& pattern,
         if (hit_va >= range_min && hit_va < range_max) {
           hits.push_back(hit_va);
         }
-        ++i; // advance by 1 or pat_len; advancing by 1 allows overlapping matches
+        ++i;  // advance by 1 or pat_len; advancing by 1 allows overlapping matches
       } else {
         ++i;
       }

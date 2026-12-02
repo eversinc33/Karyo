@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from ._native_loader import _native
 
@@ -321,37 +321,89 @@ class NodeKeySpec:
 
 
 @dataclass
+class CallEffect:
+    """Rich external-call effect specification for `CallBoundarySpec`."""
+
+    symbol_name: str
+    arity: int = 4
+    stdcall_pop_bytes: int = 0
+    is_noreturn: bool = False
+    clobber_writable_image: bool = False
+    clobber_ranges: Sequence[tuple[int, int]] = ()
+    preserved_regs: Sequence[str] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "symbol_name": str(self.symbol_name),
+            "arity": int(self.arity),
+            "stdcall_pop_bytes": int(self.stdcall_pop_bytes),
+            "is_noreturn": bool(self.is_noreturn),
+            "clobber_writable_image": bool(self.clobber_writable_image),
+            "clobber_ranges": [(int(va), int(sz)) for va, sz in self.clobber_ranges],
+            "preserved_regs": [str(r) for r in self.preserved_regs],
+        }
+
+
+@dataclass
 class CallBoundarySpec:
     entry_va: int = 0
     entry_end_va: int = 0
     vm_ranges: Sequence[tuple[int, int]] = ()
     native_call_ranges: Sequence[tuple[int, int]] = ()
     noop_vas: Sequence[int] = ()
-    custom_symbols: Dict[int, tuple[str, int] | tuple[str, int, int]] = field(default_factory=dict)
-    force_succ: Dict[int, int] = field(default_factory=dict)
+    noreturn_vas: Sequence[int] = ()
+    custom_symbols: Dict[int, tuple[str, int] | tuple[str, int, int] | CallEffect] = field(
+        default_factory=dict
+    )
+    force_succ: Dict[int, int | Sequence[int]] = field(default_factory=dict)
     stack_out_param_sync_bytes: int = 32
-    custom_call_fn: Optional[Callable[[ConcolicStateProxy, int], Optional[tuple[str, int]]]] = None
+    custom_call_fn: Optional[
+        Callable[
+            [ConcolicStateProxy, int],
+            Optional[tuple[str, int] | tuple[str, int, int] | CallEffect],
+        ]
+    ] = None
 
     def to_dict(self) -> Dict[str, Any]:
+        effect_by_va: Dict[int, Dict[str, Any]] = {}
+        plain_syms: Dict[int, tuple[str, int] | tuple[str, int, int]] = {}
+        for k, v in self.custom_symbols.items():
+            if isinstance(v, CallEffect):
+                effect_by_va[int(k)] = v.to_dict()
+            elif len(v) >= 3:
+                plain_syms[int(k)] = (str(v[0]), int(v[1]), int(v[2]))
+            else:
+                plain_syms[int(k)] = (str(v[0]), int(v[1]))
+
         wrapped_call_fn = None
-        if self.custom_call_fn is not None:
+        if self.custom_call_fn is not None or effect_by_va:
             fn = self.custom_call_fn
-            wrapped_call_fn = lambda cap, target_va: fn(ConcolicStateProxy(cap), target_va)
+
+            def _wrap_call(cap: Any, target_va: int) -> Any:
+                tva = int(target_va)
+                if tva in effect_by_va:
+                    return effect_by_va[tva]
+                if fn is None:
+                    return None
+                res = fn(ConcolicStateProxy(cap), tva)
+                if isinstance(res, CallEffect):
+                    return res.to_dict()
+                return res
+
+            wrapped_call_fn = _wrap_call
+
         return {
             "entry_va": int(self.entry_va),
             "entry_end_va": int(self.entry_end_va),
             "vm_ranges": [(int(lo), int(hi)) for lo, hi in self.vm_ranges],
             "native_call_ranges": [(int(lo), int(hi)) for lo, hi in self.native_call_ranges],
             "noop_vas": [int(v) for v in self.noop_vas],
-            "custom_symbols": {
-                int(k): (
-                    (str(v[0]), int(v[1]), int(v[2]))
-                    if len(v) >= 3
-                    else (str(v[0]), int(v[1]))
-                )
-                for k, v in self.custom_symbols.items()
+            "noreturn_vas": [int(v) for v in self.noreturn_vas],
+            "custom_symbols": plain_syms,
+            "force_succ": {
+                int(k): ([int(x) for x in v] if isinstance(v, (list, tuple, set)) else int(v))
+                for k, v in self.force_succ.items()
             },
-            "force_succ": {int(k): int(v) for k, v in self.force_succ.items()},
             "stack_out_param_sync_bytes": int(self.stack_out_param_sync_bytes),
             "custom_call_fn": wrapped_call_fn,
         }
@@ -368,18 +420,47 @@ class ConcolicConfig:
     teb_base: int = 0x7FFDF0000000
     initial_regs: Dict[str, int] = field(default_factory=dict)
     symbolic_regs: Sequence[str] = ()
+    initial_reg_policy: str = "symbolic"  # "symbolic" | "zero"
+    symbolic_non_arg_regs: Optional[bool] = None
     num_args: int = 4
     symbolic_caller_stack_args: bool = True
+    writable_image: str = "file"  # "file" | "unknown"
+    writable_image_unknown: Optional[bool] = None
+    symbolic_store_invalidates_writable: bool = False
     arenas: Sequence[MemoryArena] = ()
     node_key: NodeKeySpec = field(default_factory=NodeKeySpec)
     call_boundary: CallBoundarySpec = field(default_factory=CallBoundarySpec)
     max_nodes: int = 25000
     max_node_revisits: int = 16
+    max_node_splits: int = 64
+    max_concrete_loop_iters: int = 2048
     optimize: bool = True
     run_cobra_mba: bool = False
     fork_on_setcc: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
+        if self.symbolic_non_arg_regs is not None:
+            sym_non_arg = bool(self.symbolic_non_arg_regs)
+        elif self.initial_reg_policy == "symbolic":
+            sym_non_arg = True
+        elif self.initial_reg_policy == "zero":
+            sym_non_arg = False
+        else:
+            raise ValueError(
+                f"ConcolicConfig.initial_reg_policy must be 'symbolic' or 'zero', got {self.initial_reg_policy!r}"
+            )
+
+        if self.writable_image_unknown is not None:
+            wr_unk = bool(self.writable_image_unknown)
+        elif self.writable_image == "unknown":
+            wr_unk = True
+        elif self.writable_image == "file":
+            wr_unk = False
+        else:
+            raise ValueError(
+                f"ConcolicConfig.writable_image must be 'file' or 'unknown', got {self.writable_image!r}"
+            )
+
         return {
             "entry_va": self.entry_va,
             "func_name": self.func_name,
@@ -390,17 +471,39 @@ class ConcolicConfig:
             "teb_base": self.teb_base,
             "initial_regs": dict(self.initial_regs),
             "symbolic_regs": list(self.symbolic_regs),
+            "symbolic_non_arg_regs": sym_non_arg,
             "num_args": self.num_args,
             "symbolic_caller_stack_args": self.symbolic_caller_stack_args,
+            "writable_image_unknown": wr_unk,
+            "symbolic_store_invalidates_writable": bool(self.symbolic_store_invalidates_writable),
             "arenas": [{"name": a.name, "base_va": a.base_va, "size": a.size} for a in self.arenas],
             "node_key": self.node_key.to_dict(),
             "call_boundary": self.call_boundary.to_dict(),
             "max_nodes": self.max_nodes,
             "max_node_revisits": self.max_node_revisits,
+            "max_node_splits": self.max_node_splits,
+            "max_concrete_loop_iters": self.max_concrete_loop_iters,
             "optimize": self.optimize,
             "run_cobra_mba": self.run_cobra_mba,
             "fork_on_setcc": self.fork_on_setcc,
         }
+
+
+@dataclass(frozen=True)
+class ConcolicPlace:
+    addr: int
+    vpc: int
+    rsp: int
+    state_hash: int
+    split_id: int
+    revisit_count: int
+
+
+@dataclass(frozen=True)
+class ConcolicUnresolvedSite:
+    block_va: int
+    vpc: int
+    kind: str
 
 
 @dataclass(frozen=True)
@@ -412,6 +515,16 @@ class ConcolicResult:
     vm_exits: int
     merge_widens: int
     vip_symbolized: bool
+    unique_nodes: int = 0
+    fastfails: int = 0
+    split_cap_hits: int = 0
+    revisit_cap_hits: int = 0
+    max_nodes_hits: int = 0
+    first_vip_lost_va: Optional[int] = None
+    first_rsp_lost_va: Optional[int] = None
+    places: Tuple[ConcolicPlace, ...] = ()
+    edges: Tuple[Tuple[int, int], ...] = ()
+    unresolved_sites: Tuple[ConcolicUnresolvedSite, ...] = ()
 
 
 class ConcolicStateProxy:

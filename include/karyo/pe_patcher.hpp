@@ -22,15 +22,15 @@ struct PatchExtras {
   /// writes a 6-byte `FF 25 disp32` (`jmp [__imp_<name>]`) thunk directly at `va`.
   std::unordered_map<VA, std::string> import_rewrites;
 
-  bool empty() const {
-    return add_imports.empty() && raw_patches.empty() && import_rewrites.empty();
-  }
+  bool empty() const { return add_imports.empty() && raw_patches.empty() && import_rewrites.empty(); }
 };
 
 struct FunctionPatchSpec {
   VA original_va = 0;
   std::string symbol_name;
   std::vector<uint8_t> coff_object;
+  /// Optional external symbol -> target VA bindings carried from `LiftedModule::extern_symbols()`.
+  std::unordered_map<std::string, VA> extern_symbols;
   /// When true, wraps the compiled function in a GPR-preserving ABI shim matching
   /// `LiftOptions::raw_state_abi` (`RAX..R15` on x64, `EAX..ESP` on x86).
   bool use_raw_state_shim = false;
@@ -64,31 +64,25 @@ class PEPatcher {
   /// Links COFF `.obj` blobs into a new `.karyo` section, resolves all relocations & IAT/helper
   /// thunks, writes detour trampolines, and returns the patched PE image bytes in memory.
   static std::pair<PatchReport, std::vector<uint8_t>> patch_pe_to_memory(
-      const std::vector<uint8_t>& input_pe_bytes,
-      const std::vector<FunctionPatchSpec>& specs,
+      const std::vector<uint8_t>& input_pe_bytes, const std::vector<FunctionPatchSpec>& specs,
       const std::unordered_map<std::string, VA>& extra_symbols = {},
-      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {},
-      const PatchExtras& extras = {});
+      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {}, const PatchExtras& extras = {});
 
   /// Links one or more LLVM-compiled COFF `.obj` blobs into a new `.karyo` executable section
   /// inside `input_pe_bytes`, resolves internal and `__karyo_va_*` / `__karyo_iat_*` symbols,
   /// emits `.reloc` base relocations for ASLR safety, writes detour trampolines at each
   /// `original_va`, and writes the patched PE binary to `output_pe_path`.
-  static PatchReport patch_pe_bytes(
-      const std::vector<uint8_t>& input_pe_bytes,
-      const std::vector<FunctionPatchSpec>& specs,
-      const std::string& output_pe_path,
-      const std::unordered_map<std::string, VA>& extra_symbols = {},
-      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {},
-      const PatchExtras& extras = {});
+  static PatchReport patch_pe_bytes(const std::vector<uint8_t>& input_pe_bytes,
+                                    const std::vector<FunctionPatchSpec>& specs, const std::string& output_pe_path,
+                                    const std::unordered_map<std::string, VA>& extra_symbols = {},
+                                    const std::vector<std::pair<VA, size_t>>& wipe_ranges = {},
+                                    const PatchExtras& extras = {});
 
-  static PatchReport patch_pe_file(
-      const std::string& input_pe_path,
-      const std::vector<FunctionPatchSpec>& specs,
-      const std::string& output_pe_path,
-      const std::unordered_map<std::string, VA>& extra_symbols = {},
-      const std::vector<std::pair<VA, size_t>>& wipe_ranges = {},
-      const PatchExtras& extras = {});
+  static PatchReport patch_pe_file(const std::string& input_pe_path, const std::vector<FunctionPatchSpec>& specs,
+                                   const std::string& output_pe_path,
+                                   const std::unordered_map<std::string, VA>& extra_symbols = {},
+                                   const std::vector<std::pair<VA, size_t>>& wipe_ranges = {},
+                                   const PatchExtras& extras = {});
 
   /// Generates a standalone machine-code ABI shim matching `LiftOptions::raw_state_abi`:
   /// saves all GPRs into a stack `State` array, passes `&State` to `target_fn_va`,

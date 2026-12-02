@@ -76,9 +76,9 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
 ### 4.1 PE Image, Virtual Memory & Overlay Maps
 - **Unified `PEImage` Abstraction:** Loads PE32 / PE32+ via LIEF into a virtual address space (`VirtualMemory`) with section permissions (`R/W/X`), imports (IAT), exports, `.pdata` runtime functions, relocations, and image base.
 - **`OverlayMap` (First-Class Primitive):** Composable, layered view over virtual memory. Each layer maps `[va_start, va_end)` to bytes with mutability (`Constant`, `Mutable`, `Volatile`):
-  - **Base Image Layer:** Original PE sections (`.text`, `.rdata` default to `Constant`; `.data`/`.bss` default to `Mutable`).
+  - **Base Image Layer:** Original PE sections (`.text`, `.rdata` default to `Constant`; `.data`/`.bss` default to `Mutable`; IAT slots and the PE Load Configuration `SecurityCookie` default to `Volatile` so static/concolic passes never fold placeholder on-disk cookie/IAT values, while Unicorn still reads valid initial bytes).
   - **Snapshot Overlays:** Captured from Unicorn emulation (decrypted VM bytecode, unpacked code, resolved IATs) and marked `Constant` for LLVM folding.
-  - **Agent-Defined Overlays:** Explicit memory assumptions (`overlay.set_const(va, bytes)` / `overlay.mark_const(va, size)`).
+  - **Agent-Defined Overlays:** Explicit memory assumptions (`overlay.add_const`, `overlay.add_mutable`, `overlay.add_volatile`, and range-level `overlay.mark_const`, `overlay.mark_mutable`, `overlay.mark_volatile`).
 
 ### 4.2 Disassembly, Function Identification, Pattern Scanning & Interleaved CFG Recovery
 - **Fast Pass (Zydis):** Linear/recursive sweep seeded from PE entry point, exports, `.pdata` exception directory (`PEImage::pdata_entries()` exposing `(start_va, end_va, unwind_va)`), and direct call targets; `Disassembler::decode_one` populates structured Zydis `OperandInfo` (`reg`, `mem` with `segment`/`base_reg`/`index_reg`/`scale`/`disp`, and `imm`).
@@ -119,7 +119,7 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
 | **`PEPatcher` `wipe_ranges`** | Wipes dead-VM code and original dispatcher bodies during final PE patching. |
 
 ### 4.4b Composable VM Analysis & Concolic Devirtualization Primitives
-- **`ConcolicExplorer` (`explore_concolic` & `explore_concolic_batch`):** SLEIGH P-Code on-demand block lifter with shared `CachedBlock` caching across batch runs + CoW 256-byte page `SymMemOverlay` + declarative `StateExpr` & hybrid C++/Python `NodeKey` (`(addr, VPC, RSP, call_ctx)` with rolling-key & bounded dispatcher stack hashing) + sound abstract state join (`TOP` widening on loops) + programmable `CallBoundarySpec` (VMEXIT external calls, re-entry stub continuation, stack out-parameter flush/reload, `gs:`/`fs:` TEB/PEB lowering, and `cpuid`/`rdtsc` inline-asm lowering).
+- **`ConcolicExplorer` (`explore_concolic` & `explore_concolic_batch`):** SLEIGH P-Code on-demand block lifter with shared `CachedBlock` caching across batch runs + CoW 256-byte page `SymMemOverlay` + online `llvm::simplifyBinOp` cancellation & intra-block SSA store-to-load forwarding + declarative `StateExpr` & hybrid C++/Python `NodeKey` (`(addr, VPC, RSP, call_ctx)` with rolling-key & bounded dispatcher stack hashing) + sound abstract state join (`TOP` widening on loops, configurable `max_node_splits` / `max_concrete_loop_iters` without unsound split-0 tie-back, `@karyo.intrinsic.unexplored` leaf markers, symbolic non-arg entry GPRs via `@karyo.intrinsic.entry_reg`, and writable-image policies) + programmable `CallBoundarySpec` / `CallEffect` (`custom_call_fn`, `noreturn_vas`, `int 29h` `@karyo.intrinsic.fastfail`, `force_succ`, memory clobber specs, speculative `ret` tail-call recovery, stack out-parameter flush/reload, `gs:`/`fs:` TEB/PEB lowering, and `cpuid`/`rdtsc`/ring-0 fallback lowering) + structured `ConcolicReport` graph diagnostics (`places`, `edges`, `unresolved_sites`, `first_vip_lost_va`, `first_rsp_lost_va`).
 - **JIT Fast-Path `MicroEmulator` Breakpoints & Watchpoints:** Coalesced interval memory mapping, ranged `[pc, pc]` execution breakpoints (`break_on_pcs`) and non-stopping PC watchpoints (`watch_pcs`) with full GPR snapshots (`BreakpointHit`), ranged `watch_write_ranges` (`capture_write_regs`), `stop_after_indirect_jumps`, and `map_teb_peb` for `<0.2s` dynamic VM layout auto-discovery when `record_trace=False`.
 
 ### 4.5 LLVM IR $\rightarrow$ Z3 Lifter & Verification Engine
@@ -129,7 +129,7 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
 
 ### 4.6 COFF Emission & PE Binary Patching
 - **COFF Codegen (`llvm::TargetMachine`):** Emits relocatable Windows COFF `.obj` files (`x86_64-pc-windows-msvc` / `i386-pc-windows-msvc`) with `"no-stack-arg-probe"`, naming host references as `__karyo_va_<hex>` and `__karyo_iat_<name>`.
-- **ABI Shim Generator & Built-In Runtime Stubs:** Wraps non-standard ABI functions with thin prologue/epilogue adapters encoded via Zydis, and synthesizes `.karyo` stubs for `__chkstk`, `memcpy`, `memmove`, `memset`, `karyo.call_indirect`, and `karyo.intrinsic.*`.
+- **ABI Shim Generator & Built-In Runtime Stubs:** Wraps non-standard ABI functions with thin prologue/epilogue adapters encoded via Zydis, auto-resolves `__karyo_va_<hex>`, `sub_<hex>`, and `!karyo.extern_syms` custom external symbols, and synthesizes `.karyo` stubs for `__chkstk`, `memcpy`, `memmove`, `memset`, `karyo.call_indirect`, `karyo.intrinsic.fastfail` (`int 0x29`), and `karyo.intrinsic.*`.
 - **PE Mini-Linker & Detour Patcher (LIEF):** Injects a `.karyo` executable section (on disk via `patch_pe_file` or zero-disk-IO in-memory via `patch_pe_to_memory`), resolves COFF relocations (`IMAGE_REL_AMD64_REL32`, `IMAGE_REL_AMD64_ADDR64`, `IMAGE_REL_I386_DIR32`, `IMAGE_REL_I386_REL32`), emits `.reloc` base relocation entries for ASLR safety, and patches a detour jump at the original function entry.
 
 ---

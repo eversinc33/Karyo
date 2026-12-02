@@ -77,6 +77,8 @@ with proj.experiment("fold_rodata_and_o2") as exp:
 
     ir = fn.lift(overlay=ov, opt_pipeline=passes.DEOBF_STANDARD_PIPELINE)
     diff = exp.diff(fn)
+    # Note: `ir.verify()` checks LLVM IR structural/SSA validity (`llvm::verifyModule`); use `exp.verify_equiv(fn)` (Z3)
+    # or `fn.verify_by_emulation(...)` (Unicorn) to verify semantic equivalence against the original binary!
     ok, err = ir.verify()
 
     if ok and diff.insns_delta < 0:
@@ -179,9 +181,15 @@ with proj.experiment("concolic_devirt") as exp:
     ov = proj.overlay
     ov.add_mutable(data_va, emu.snapshots[data_va], label="vm_boot_data")
     ov.add_const(tbl_va, tbl_bytes, label="relocated_handler_table")
+    # Range-level mutability helpers (note: PE LoadConfig `proj.security_cookie_va` and IAT are already Volatile by default):
+    #   ov.mark_const(va, size) / ov.mark_mutable(va, size) / ov.mark_volatile(va, size)
 
     cfg = karyo.ConcolicConfig(
         entry_va=fn.va,
+        initial_reg_policy="symbolic",  # or "zero" (non-arg GPRs default to symbolic `@karyo.intrinsic.entry_reg`)
+        writable_image="file",          # or "unknown" (treats non-Constant writable image sections as symbolic)
+        max_node_splits=64,
+        max_concrete_loop_iters=2048,   # allows concrete init/relocation loops > 64 iterations to finish cleanly
         arenas=[karyo.MemoryArena("vmctx", ctx_va - 0x100, 0x700)],
         node_key=karyo.NodeKeySpec(
             vpc_expr=karyo.StateExpr.mem(ctx_va + vip_off, 8),  # or `StateExpr.reg_mem("rbp", 0x10, 8)` for stack-anchored VMs
@@ -196,9 +204,15 @@ with proj.experiment("concolic_devirt") as exp:
             vm_ranges=[(vm_lo, vm_hi)],
             native_call_ranges=[(vm_hi, text_end)],
             noop_vas=[chkstk_va],
+            noreturn_vas=[],  # `int 29h` (__fastfail) is modeled as noreturn `@karyo.intrinsic.fastfail` automatically
+            # `custom_call_fn` / `custom_symbols` may return `(name, arity)` or `karyo.CallEffect(symbol_name, arity,
+            # is_noreturn=..., clobber_writable_image=..., clobber_ranges=[...], preserved_regs=[...])`;
+            # custom symbol addresses are recorded in `!karyo.extern_syms` so `patch_binary` resolves them automatically.
         ),
     )
     dev = fn.explore_concolic(config=cfg, overlay=ov)
+    # Inspect structured exploration diagnostics if exploration stops early:
+    #   dev.places, dev.edges, dev.unresolved_sites, dev.first_vip_lost_va, dev.first_rsp_lost_va, dev.fastfails
     # Or across N functions sharing the decoded SLEIGH P-Code cache:
     # batch_results = proj.explore_concolic_batch(configs_list, overlay=ov)
     ok, err = dev.ir.verify()

@@ -20,10 +20,8 @@ struct Disassembler::Impl {
 };
 
 Disassembler::Disassembler(Arch arch) : arch_(arch), impl_(std::make_unique<Impl>()) {
-  ZydisMachineMode mode =
-      (arch == Arch::X86_64) ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
-  ZydisStackWidth sw =
-      (arch == Arch::X86_64) ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32;
+  ZydisMachineMode mode = (arch == Arch::X86_64) ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
+  ZydisStackWidth sw = (arch == Arch::X86_64) ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32;
   if (!ZYAN_SUCCESS(ZydisDecoderInit(&impl_->decoder, mode, sw))) {
     throw std::runtime_error("Failed to initialize ZydisDecoder");
   }
@@ -73,8 +71,7 @@ std::optional<InstructionInfo> Disassembler::decode_one(const OverlayMap& mem, V
 
   ZydisDecodedInstruction zinsn;
   ZydisDecodedOperand zops[ZYDIS_MAX_OPERAND_COUNT];
-  if (!ZYAN_SUCCESS(
-          ZydisDecoderDecodeFull(&impl_->decoder, buf, avail, &zinsn, zops))) {
+  if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&impl_->decoder, buf, avail, &zinsn, zops))) {
     return std::nullopt;
   }
 
@@ -85,9 +82,8 @@ std::optional<InstructionInfo> Disassembler::decode_one(const OverlayMap& mem, V
   info.mnemonic = mn ? mn : "invalid";
 
   char text_buf[256]{};
-  if (ZYAN_SUCCESS(ZydisFormatterFormatInstruction(
-          &impl_->formatter, &zinsn, zops, zinsn.operand_count_visible, text_buf,
-          sizeof(text_buf), va, ZYAN_NULL))) {
+  if (ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&impl_->formatter, &zinsn, zops, zinsn.operand_count_visible,
+                                                   text_buf, sizeof(text_buf), va, ZYAN_NULL))) {
     info.text = text_buf;
   } else {
     info.text = info.mnemonic;
@@ -206,8 +202,7 @@ std::optional<InstructionInfo> Disassembler::decode_one(const OverlayMap& mem, V
   return info;
 }
 
-std::vector<InstructionInfo> Disassembler::disassemble_range(const OverlayMap& mem, VA va,
-                                                             size_t max_insns) const {
+std::vector<InstructionInfo> Disassembler::disassemble_range(const OverlayMap& mem, VA va, size_t max_insns) const {
   std::vector<InstructionInfo> out;
   out.reserve(max_insns);
   VA cur = va;
@@ -221,8 +216,7 @@ std::vector<InstructionInfo> Disassembler::disassemble_range(const OverlayMap& m
 }
 
 CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
-                            const std::unordered_map<VA, std::vector<VA>>& extra_edges,
-                            size_t max_blocks) const {
+                            const std::unordered_map<VA, std::vector<VA>>& extra_edges, size_t max_blocks) const {
   CFG cfg;
   cfg.entry_va = entry_va;
 
@@ -263,7 +257,11 @@ CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
         }
       }
 
-      if (ii.is_ret || ii.mnemonic == "int3" || ii.mnemonic == "ud2" || ii.mnemonic == "hlt") {
+      auto is_fastfail = [](const InstructionInfo& ins) {
+        return ins.mnemonic == "int" && !ins.operands.empty() && ins.operands[0].type == "imm" &&
+               ins.operands[0].imm == 0x29;
+      };
+      if (ii.is_ret || ii.mnemonic == "int3" || ii.mnemonic == "ud2" || ii.mnemonic == "hlt" || is_fastfail(ii)) {
         break;
       }
 
@@ -307,7 +305,9 @@ CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
         bb.is_return_block = true;
         break;
       }
-      if (ii.mnemonic == "int3" || ii.mnemonic == "ud2" || ii.mnemonic == "hlt") {
+      if (ii.mnemonic == "int3" || ii.mnemonic == "ud2" || ii.mnemonic == "hlt" ||
+          (ii.mnemonic == "int" && !ii.operands.empty() && ii.operands[0].type == "imm" &&
+           ii.operands[0].imm == 0x29)) {
         break;
       }
       if (ii.is_branch) {
@@ -355,17 +355,15 @@ CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
   }
 
   cfg.reachable_leaders = static_cast<uint32_t>(leaders.size());
-  cfg.truncated = (built >= max_blocks) || (insn_map.size() >= kMaxInsnsPerFunc) ||
-                  !cfg.unresolved_indirect_blocks.empty();
+  cfg.truncated =
+      (built >= max_blocks) || (insn_map.size() >= kMaxInsnsPerFunc) || !cfg.unresolved_indirect_blocks.empty();
   return cfg;
 }
 
-std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image,
-                                                           const OverlayMap& mem) const {
+std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image, const OverlayMap& mem) const {
   std::map<VA, FunctionInfo> funcs;
 
-  auto add_func = [&](VA va, const std::string& name, uint64_t size_hint,
-                      const std::string& source) {
+  auto add_func = [&](VA va, const std::string& name, uint64_t size_hint, const std::string& source) {
     if (va == 0 || !image.is_executable(va)) return;
     auto it = funcs.find(va);
     if (it == funcs.end()) {
@@ -425,8 +423,8 @@ std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image,
             // push ebp; mov ebp, esp  |  mov edi, edi; push ebp; mov ebp, esp
             if ((b[i] == 0x55 && (b[i + 1] == 0x8B && b[i + 2] == 0xEC)) ||
                 (b[i] == 0x55 && (b[i + 1] == 0x89 && b[i + 2] == 0xE5)) ||
-                (i + 5 <= b.size() && b[i] == 0x8B && b[i + 1] == 0xFF &&
-                 b[i + 2] == 0x55 && b[i + 3] == 0x8B && b[i + 4] == 0xEC)) {
+                (i + 5 <= b.size() && b[i] == 0x8B && b[i + 1] == 0xFF && b[i + 2] == 0x55 && b[i + 3] == 0x8B &&
+                 b[i + 4] == 0xEC)) {
               is_prologue = true;
             }
           } else {
@@ -434,8 +432,7 @@ std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image,
             if ((b[i] == 0x48 && b[i + 1] == 0x89 && b[i + 2] == 0x5C && b[i + 3] == 0x24) ||
                 (b[i] == 0x48 && b[i + 1] == 0x83 && b[i + 2] == 0xEC) ||
                 (b[i] == 0x48 && b[i + 1] == 0x81 && b[i + 2] == 0xEC) ||
-                (b[i] == 0x40 && (b[i + 1] == 0x53 || b[i + 1] == 0x55 ||
-                                  b[i + 1] == 0x56 || b[i + 1] == 0x57))) {
+                (b[i] == 0x40 && (b[i + 1] == 0x53 || b[i + 1] == 0x55 || b[i + 1] == 0x56 || b[i + 1] == 0x57))) {
               is_prologue = true;
             }
           }
@@ -454,8 +451,8 @@ std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image,
           if (image.is_executable(tgt) && !funcs.contains(tgt)) {
             auto tins = decode_one(mem, tgt);
             if (tins && tins->length > 0 &&
-                (tins->mnemonic == "push" || tins->mnemonic == "sub" ||
-                 tins->mnemonic == "mov" || tins->mnemonic == "jmp")) {
+                (tins->mnemonic == "push" || tins->mnemonic == "sub" || tins->mnemonic == "mov" ||
+                 tins->mnemonic == "jmp")) {
               // Confirm target is preceded by padding/ret/jmp or 16-byte aligned to filter data false positives
               bool tgt_aligned = ((tgt & 0xF) == 0);
               bool prev_pad = false;
@@ -536,9 +533,8 @@ TriageMetrics Disassembler::score_function(const CFG& cfg, const std::string& na
   // Cyclomatic complexity: E - N + 2 (clamped >= 1)
   int32_t cc = static_cast<int32_t>(m.edge_count) - static_cast<int32_t>(m.block_count) + 2;
   m.cyclomatic_complexity = static_cast<uint32_t>(std::max<int32_t>(1, cc));
-  m.bitwise_ratio = m.insn_count > 0
-                        ? static_cast<double>(m.bitwise_op_count) / static_cast<double>(m.insn_count)
-                        : 0.0;
+  m.bitwise_ratio =
+      m.insn_count > 0 ? static_cast<double>(m.bitwise_op_count) / static_cast<double>(m.insn_count) : 0.0;
 
   // Composite obfuscation heuristic:
   // - high cyclomatic complexity (CFF / bogus CF)
@@ -548,8 +544,7 @@ TriageMetrics Disassembler::score_function(const CFG& cfg, const std::string& na
   double dispatcher_bonus = max_in_degree >= 5 ? static_cast<double>(max_in_degree) * 2.5 : 0.0;
   double mba_bonus = m.bitwise_ratio > 0.45 ? (m.bitwise_ratio - 0.45) * 40.0 : 0.0;
   m.obfuscation_score = static_cast<double>(m.cyclomatic_complexity) * 1.2 +
-                        static_cast<double>(m.indirect_branch_count) * 15.0 +
-                        dispatcher_bonus + mba_bonus;
+                        static_cast<double>(m.indirect_branch_count) * 15.0 + dispatcher_bonus + mba_bonus;
   return m;
 }
 
@@ -561,8 +556,7 @@ std::vector<uint8_t> Disassembler::encode_jmp_rel32(VA from_va, VA to_va) const 
   ZydisEncoderRequest req;
   std::memset(&req, 0, sizeof(req));
   req.mnemonic = ZYDIS_MNEMONIC_JMP;
-  req.machine_mode =
-      (arch_ == Arch::X86_64) ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
+  req.machine_mode = (arch_ == Arch::X86_64) ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
   req.branch_type = ZYDIS_BRANCH_TYPE_NEAR;
   req.branch_width = ZYDIS_BRANCH_WIDTH_32;
   req.operand_count = 1;
@@ -647,8 +641,8 @@ std::unordered_map<VA, std::string> build_symbol_map(const PEImage* image) {
 
 }  // namespace
 
-std::string Disassembler::format_disassembly(const OverlayMap& mem, VA va, size_t max_insns,
-                                             bool show_bytes, const PEImage* image) const {
+std::string Disassembler::format_disassembly(const OverlayMap& mem, VA va, size_t max_insns, bool show_bytes,
+                                             const PEImage* image) const {
   auto insns = disassemble_range(mem, va, max_insns);
   auto sym_map = build_symbol_map(image);
   std::ostringstream oss;
@@ -659,8 +653,8 @@ std::string Disassembler::format_disassembly(const OverlayMap& mem, VA va, size_
   return oss.str();
 }
 
-std::string Disassembler::format_cfg_disassembly(const OverlayMap& mem, const CFG& cfg,
-                                                bool show_bytes, const PEImage* image) const {
+std::string Disassembler::format_cfg_disassembly(const OverlayMap& mem, const CFG& cfg, bool show_bytes,
+                                                 const PEImage* image) const {
   auto sym_map = build_symbol_map(image);
 
   // Compute predecessor map for blocks

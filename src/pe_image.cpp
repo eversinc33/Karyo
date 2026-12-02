@@ -15,26 +15,22 @@ namespace {
 
 std::string sha256_bytes(const uint8_t* data, size_t len) {
   static constexpr uint32_t k[64] = {
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-      0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-      0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-      0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-      0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-      0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-      0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-      0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-      0xc67178f2};
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
   auto rotr = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); };
   std::array<uint32_t, 8> state = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
   auto transform = [&](const uint8_t block[64]) {
     uint32_t w[64];
     for (int i = 0; i < 16; ++i) {
-      w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
-             (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
-             (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
-             static_cast<uint32_t>(block[i * 4 + 3]);
+      w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) | (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+             (static_cast<uint32_t>(block[i * 4 + 2]) << 8) | static_cast<uint32_t>(block[i * 4 + 3]);
     }
     for (int i = 16; i < 64; ++i) {
       uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
@@ -81,11 +77,13 @@ std::string sha256_bytes(const uint8_t* data, size_t len) {
   }
   buf[blen++] = 0x80;
   if (blen > 56) {
-    while (blen < 64) buf[blen++] = 0;
+    while (blen < 64)
+      buf[blen++] = 0;
     transform(buf);
     blen = 0;
   }
-  while (blen < 56) buf[blen++] = 0;
+  while (blen < 56)
+    buf[blen++] = 0;
   for (int i = 7; i >= 0; --i) {
     buf[blen++] = static_cast<uint8_t>((total_bits >> (i * 8)) & 0xFF);
   }
@@ -93,7 +91,8 @@ std::string sha256_bytes(const uint8_t* data, size_t len) {
 
   std::ostringstream oss;
   oss << std::hex << std::setfill('0');
-  for (uint32_t h : state) oss << std::setw(8) << h;
+  for (uint32_t h : state)
+    oss << std::setw(8) << h;
   return oss.str();
 }
 
@@ -113,8 +112,7 @@ std::shared_ptr<PEImage> PEImage::load_file(const std::string& path) {
   return load_bytes(bytes, path);
 }
 
-std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes,
-                                             const std::string& name) {
+std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, const std::string& name) {
   LIEF::PE::ParserConfig cfg = LIEF::PE::ParserConfig::default_conf();
   std::unique_ptr<LIEF::PE::Binary> pe = LIEF::PE::Parser::parse(bytes, cfg);
   if (!pe) {
@@ -158,16 +156,15 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes,
     }
 
     auto span = sec.content();
-    size_t mapped_sz = static_cast<size_t>(
-        std::max({si.virtual_size, si.raw_size, static_cast<uint64_t>(span.size())}));
+    size_t mapped_sz =
+        static_cast<size_t>(std::max({si.virtual_size, si.raw_size, static_cast<uint64_t>(span.size())}));
     std::vector<uint8_t> buf(mapped_sz, 0);
     if (!span.empty()) {
       std::memcpy(buf.data(), span.data(), std::min(buf.size(), span.size()));
     }
 
     // Non-writable sections (.text, .rdata, etc.) default to Constant for LLVM folding
-    MemoryMutability mut = has_perm(si.perm, MemPerm::Write) ? MemoryMutability::Mutable
-                                                             : MemoryMutability::Constant;
+    MemoryMutability mut = has_perm(si.perm, MemPerm::Write) ? MemoryMutability::Mutable : MemoryMutability::Constant;
     img->base_overlay_.add_region(si.va, std::move(buf), mut, "sec:" + si.name);
     img->sections_.push_back(std::move(si));
   }
@@ -195,8 +192,7 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes,
           uint32_t v32 = static_cast<uint32_t>(synth_va);
           std::memcpy(ptr_bytes.data(), &v32, 4);
         }
-        img->base_overlay_.add_region(ii.iat_va, std::move(ptr_bytes), MemoryMutability::Constant,
-                                      "iat:" + ii.name);
+        img->base_overlay_.add_region(ii.iat_va, std::move(ptr_bytes), MemoryMutability::Constant, "iat:" + ii.name);
 
         img->imports_.push_back(std::move(ii));
       }
@@ -270,11 +266,22 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes,
     }
   }
 
+  // 5. Load Configuration SecurityCookie — initialized dynamically by the Windows PE/kernel
+  // loader at runtime; mark Volatile by default so static/concolic passes never fold the on-disk
+  // placeholder cookie into the `__report_gsfailure` / `int 29h` fail-fast branch.
+  if (const auto* lc = pe->load_configuration(); lc && lc->security_cookie() != 0) {
+    VA cookie_va = lc->security_cookie();
+    size_t cookie_sz = (arch == Arch::X86_64) ? 8 : 4;
+    if (img->base_overlay_.is_mapped(cookie_va, cookie_sz)) {
+      img->security_cookie_va_ = cookie_va;
+      img->base_overlay_.mark_volatile_range(cookie_va, cookie_sz, "load_config:security_cookie");
+    }
+  }
+
   return img;
 }
 
-std::shared_ptr<PEImage> PEImage::from_raw_code(Arch arch, VA image_base, VA code_va,
-                                                const std::vector<uint8_t>& code,
+std::shared_ptr<PEImage> PEImage::from_raw_code(Arch arch, VA image_base, VA code_va, const std::vector<uint8_t>& code,
                                                 const std::string& name) {
   auto img = std::shared_ptr<PEImage>(new PEImage());
   img->arch_ = arch;
@@ -299,7 +306,9 @@ std::optional<std::vector<uint8_t>> PEImage::read(VA va, size_t size) const {
   return base_overlay_.read(va, size);
 }
 
-bool PEImage::is_mapped(VA va, size_t size) const { return base_overlay_.is_mapped(va, size); }
+bool PEImage::is_mapped(VA va, size_t size) const {
+  return base_overlay_.is_mapped(va, size);
+}
 
 const SectionInfo* PEImage::section_at(VA va) const {
   for (const auto& s : sections_) {

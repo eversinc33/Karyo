@@ -46,21 +46,20 @@ karyo::Arch parse_arch(const char* s) {
 }
 
 PyObject* metrics_to_dict(const karyo::IRMetrics& m) {
-  return Py_BuildValue("{s:k,s:k,s:k,s:k,s:k,s:k,s:k}",
-                       "block_count", static_cast<unsigned long>(m.block_count),
-                       "insn_count", static_cast<unsigned long>(m.insn_count),
-                       "alloca_count", static_cast<unsigned long>(m.alloca_count),
-                       "load_count", static_cast<unsigned long>(m.load_count),
-                       "store_count", static_cast<unsigned long>(m.store_count),
-                       "intrinsic_count", static_cast<unsigned long>(m.intrinsic_count),
-                       "indirect_br_count", static_cast<unsigned long>(m.indirect_br_count));
+  return Py_BuildValue(
+      "{s:k,s:k,s:k,s:k,s:k,s:k,s:k}", "block_count", static_cast<unsigned long>(m.block_count), "insn_count",
+      static_cast<unsigned long>(m.insn_count), "alloca_count", static_cast<unsigned long>(m.alloca_count),
+      "load_count", static_cast<unsigned long>(m.load_count), "store_count", static_cast<unsigned long>(m.store_count),
+      "intrinsic_count", static_cast<unsigned long>(m.intrinsic_count), "indirect_br_count",
+      static_cast<unsigned long>(m.indirect_br_count));
 }
 
 #define KARYO_PY_TRY try {
-#define KARYO_PY_CATCH                                    \
-  } catch (const std::exception& e) {                     \
-    PyErr_SetString(PyExc_RuntimeError, e.what());        \
-    return nullptr;                                       \
+#define KARYO_PY_CATCH                             \
+  }                                                \
+  catch (const std::exception& e) {                \
+    PyErr_SetString(PyExc_RuntimeError, e.what()); \
+    return nullptr;                                \
   }
 
 // ---- Project ----
@@ -70,8 +69,8 @@ PyObject* py_project_create(PyObject*, PyObject* args) {
   const char* ws_dir = nullptr;
   if (!PyArg_ParseTuple(args, "ss", &bin_path, &ws_dir)) return nullptr;
   KARYO_PY_TRY
-    auto p = karyo::Project::create(bin_path, ws_dir);
-    return wrap_shared(std::shared_ptr<karyo::Project>(std::move(p)), kProjectCap);
+  auto p = karyo::Project::create(bin_path, ws_dir);
+  return wrap_shared(std::shared_ptr<karyo::Project>(std::move(p)), kProjectCap);
   KARYO_PY_CATCH
 }
 
@@ -79,8 +78,8 @@ PyObject* py_project_open(PyObject*, PyObject* args) {
   const char* ws_dir = nullptr;
   if (!PyArg_ParseTuple(args, "s", &ws_dir)) return nullptr;
   KARYO_PY_TRY
-    auto p = karyo::Project::open(ws_dir);
-    return wrap_shared(std::shared_ptr<karyo::Project>(std::move(p)), kProjectCap);
+  auto p = karyo::Project::open(ws_dir);
+  return wrap_shared(std::shared_ptr<karyo::Project>(std::move(p)), kProjectCap);
   KARYO_PY_CATCH
 }
 
@@ -93,12 +92,11 @@ PyObject* py_project_from_raw_code(PyObject*, PyObject* args) {
   if (!PyArg_ParseTuple(args, "sKKy*s", &arch_s, &image_base, &code_va, &buf, &ws_dir)) {
     return nullptr;
   }
-  std::vector<uint8_t> code(static_cast<const uint8_t*>(buf.buf),
-                            static_cast<const uint8_t*>(buf.buf) + buf.len);
+  std::vector<uint8_t> code(static_cast<const uint8_t*>(buf.buf), static_cast<const uint8_t*>(buf.buf) + buf.len);
   PyBuffer_Release(&buf);
   KARYO_PY_TRY
-    auto p = karyo::Project::from_raw_code(parse_arch(arch_s), image_base, code_va, code, ws_dir);
-    return wrap_shared(std::shared_ptr<karyo::Project>(std::move(p)), kProjectCap);
+  auto p = karyo::Project::from_raw_code(parse_arch(arch_s), image_base, code_va, code, ws_dir);
+  return wrap_shared(std::shared_ptr<karyo::Project>(std::move(p)), kProjectCap);
   KARYO_PY_CATCH
 }
 
@@ -108,14 +106,14 @@ PyObject* py_project_info(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    const auto& img = proj->image();
-    return Py_BuildValue("{s:s,s:K,s:K,s:s,s:s,s:s}",
-                         "arch", karyo::arch_name(img.arch()),
-                         "image_base", static_cast<unsigned long long>(img.image_base()),
-                         "entry_point", static_cast<unsigned long long>(img.entry_point()),
-                         "path", img.path().c_str(),
-                         "sha256", img.sha256().c_str(),
-                         "workspace_dir", proj->workspace().dir().c_str());
+  const auto& img = proj->image();
+  PyObject* cookie_obj = img.security_cookie_va().has_value() ? PyLong_FromUnsignedLongLong(*img.security_cookie_va())
+                                                              : Py_NewRef(Py_None);
+  return Py_BuildValue("{s:s,s:K,s:K,s:s,s:s,s:s,s:N}", "arch", karyo::arch_name(img.arch()), "image_base",
+                       static_cast<unsigned long long>(img.image_base()), "entry_point",
+                       static_cast<unsigned long long>(img.entry_point()), "path", img.path().c_str(), "sha256",
+                       img.sha256().c_str(), "workspace_dir", proj->workspace().dir().c_str(), "security_cookie_va",
+                       cookie_obj);
   KARYO_PY_CATCH
 }
 
@@ -125,23 +123,21 @@ PyObject* py_project_sections(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    const auto& secs = proj->image().sections();
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(secs.size()));
-    for (size_t i = 0; i < secs.size(); ++i) {
-      const auto& s = secs[i];
-      std::string perm;
-      perm += karyo::has_perm(s.perm, karyo::MemPerm::Read) ? 'r' : '-';
-      perm += karyo::has_perm(s.perm, karyo::MemPerm::Write) ? 'w' : '-';
-      perm += karyo::has_perm(s.perm, karyo::MemPerm::Exec) ? 'x' : '-';
-      PyObject* item = Py_BuildValue("{s:s,s:K,s:K,s:K,s:s}",
-                                     "name", s.name.c_str(),
-                                     "va", static_cast<unsigned long long>(s.va),
-                                     "virtual_size", static_cast<unsigned long long>(s.virtual_size),
-                                     "raw_size", static_cast<unsigned long long>(s.raw_size),
-                                     "perm", perm.c_str());
-      PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
-    }
-    return list;
+  const auto& secs = proj->image().sections();
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(secs.size()));
+  for (size_t i = 0; i < secs.size(); ++i) {
+    const auto& s = secs[i];
+    std::string perm;
+    perm += karyo::has_perm(s.perm, karyo::MemPerm::Read) ? 'r' : '-';
+    perm += karyo::has_perm(s.perm, karyo::MemPerm::Write) ? 'w' : '-';
+    perm += karyo::has_perm(s.perm, karyo::MemPerm::Exec) ? 'x' : '-';
+    PyObject* item =
+        Py_BuildValue("{s:s,s:K,s:K,s:K,s:s}", "name", s.name.c_str(), "va", static_cast<unsigned long long>(s.va),
+                      "virtual_size", static_cast<unsigned long long>(s.virtual_size), "raw_size",
+                      static_cast<unsigned long long>(s.raw_size), "perm", perm.c_str());
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
+  }
+  return list;
   KARYO_PY_CATCH
 }
 
@@ -151,18 +147,15 @@ PyObject* py_project_imports(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    const auto& imps = proj->image().imports();
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(imps.size()));
-    for (size_t i = 0; i < imps.size(); ++i) {
-      const auto& imp = imps[i];
-      PyObject* item = Py_BuildValue("{s:s,s:s,s:H,s:K}",
-                                     "dll", imp.dll.c_str(),
-                                     "name", imp.name.c_str(),
-                                     "ordinal", imp.ordinal,
-                                     "iat_va", static_cast<unsigned long long>(imp.iat_va));
-      PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
-    }
-    return list;
+  const auto& imps = proj->image().imports();
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(imps.size()));
+  for (size_t i = 0; i < imps.size(); ++i) {
+    const auto& imp = imps[i];
+    PyObject* item = Py_BuildValue("{s:s,s:s,s:H,s:K}", "dll", imp.dll.c_str(), "name", imp.name.c_str(), "ordinal",
+                                   imp.ordinal, "iat_va", static_cast<unsigned long long>(imp.iat_va));
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
+  }
+  return list;
   KARYO_PY_CATCH
 }
 
@@ -172,17 +165,15 @@ PyObject* py_project_exports(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    const auto& exps = proj->image().exports();
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(exps.size()));
-    for (size_t i = 0; i < exps.size(); ++i) {
-      const auto& e = exps[i];
-      PyObject* item = Py_BuildValue("{s:s,s:k,s:K}",
-                                     "name", e.name.c_str(),
-                                     "ordinal", static_cast<unsigned long>(e.ordinal),
-                                     "va", static_cast<unsigned long long>(e.va));
-      PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
-    }
-    return list;
+  const auto& exps = proj->image().exports();
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(exps.size()));
+  for (size_t i = 0; i < exps.size(); ++i) {
+    const auto& e = exps[i];
+    PyObject* item = Py_BuildValue("{s:s,s:k,s:K}", "name", e.name.c_str(), "ordinal",
+                                   static_cast<unsigned long>(e.ordinal), "va", static_cast<unsigned long long>(e.va));
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
+  }
+  return list;
   KARYO_PY_CATCH
 }
 
@@ -192,17 +183,16 @@ PyObject* py_project_pdata_entries(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    const auto& entries = proj->image().pdata_entries();
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(entries.size()));
-    for (size_t i = 0; i < entries.size(); ++i) {
-      const auto& p = entries[i];
-      PyObject* item = Py_BuildValue("{s:K,s:K,s:K}",
-                                     "start_va", static_cast<unsigned long long>(p.start_va),
-                                     "end_va", static_cast<unsigned long long>(p.end_va),
-                                     "unwind_va", static_cast<unsigned long long>(p.unwind_va));
-      PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
-    }
-    return list;
+  const auto& entries = proj->image().pdata_entries();
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(entries.size()));
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const auto& p = entries[i];
+    PyObject* item = Py_BuildValue("{s:K,s:K,s:K}", "start_va", static_cast<unsigned long long>(p.start_va), "end_va",
+                                   static_cast<unsigned long long>(p.end_va), "unwind_va",
+                                   static_cast<unsigned long long>(p.unwind_va));
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
+  }
+  return list;
   KARYO_PY_CATCH
 }
 
@@ -212,18 +202,16 @@ PyObject* py_project_functions(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    auto funcs = proj->functions();
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(funcs.size()));
-    for (size_t i = 0; i < funcs.size(); ++i) {
-      const auto& f = funcs[i];
-      PyObject* item = Py_BuildValue("{s:K,s:s,s:K,s:s}",
-                                     "va", static_cast<unsigned long long>(f.va),
-                                     "name", f.name.c_str(),
-                                     "size_hint", static_cast<unsigned long long>(f.size_hint),
-                                     "source", f.source.c_str());
-      PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
-    }
-    return list;
+  auto funcs = proj->functions();
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(funcs.size()));
+  for (size_t i = 0; i < funcs.size(); ++i) {
+    const auto& f = funcs[i];
+    PyObject* item =
+        Py_BuildValue("{s:K,s:s,s:K,s:s}", "va", static_cast<unsigned long long>(f.va), "name", f.name.c_str(),
+                      "size_hint", static_cast<unsigned long long>(f.size_hint), "source", f.source.c_str());
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
+  }
+  return list;
   KARYO_PY_CATCH
 }
 
@@ -236,12 +224,9 @@ PyObject* py_project_add_function(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    auto f = proj->add_function(va, name ? name : "", size_hint);
-    return Py_BuildValue("{s:K,s:s,s:K,s:s}",
-                         "va", static_cast<unsigned long long>(f.va),
-                         "name", f.name.c_str(),
-                         "size_hint", static_cast<unsigned long long>(f.size_hint),
-                         "source", f.source.c_str());
+  auto f = proj->add_function(va, name ? name : "", size_hint);
+  return Py_BuildValue("{s:K,s:s,s:K,s:s}", "va", static_cast<unsigned long long>(f.va), "name", f.name.c_str(),
+                       "size_hint", static_cast<unsigned long long>(f.size_hint), "source", f.source.c_str());
   KARYO_PY_CATCH
 }
 
@@ -252,25 +237,21 @@ PyObject* py_project_triage(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    auto rows = proj->triage(limit);
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(rows.size()));
-    for (size_t i = 0; i < rows.size(); ++i) {
-      const auto& r = rows[i];
-      PyObject* item = Py_BuildValue(
-          "{s:K,s:s,s:k,s:k,s:k,s:k,s:k,s:k,s:d,s:d}",
-          "va", static_cast<unsigned long long>(r.va),
-          "name", r.name.c_str(),
-          "block_count", static_cast<unsigned long>(r.block_count),
-          "insn_count", static_cast<unsigned long>(r.insn_count),
-          "edge_count", static_cast<unsigned long>(r.edge_count),
-          "cyclomatic_complexity", static_cast<unsigned long>(r.cyclomatic_complexity),
-          "indirect_branch_count", static_cast<unsigned long>(r.indirect_branch_count),
-          "bitwise_op_count", static_cast<unsigned long>(r.bitwise_op_count),
-          "bitwise_ratio", r.bitwise_ratio,
-          "obfuscation_score", r.obfuscation_score);
-      PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
-    }
-    return list;
+  auto rows = proj->triage(limit);
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(rows.size()));
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const auto& r = rows[i];
+    PyObject* item =
+        Py_BuildValue("{s:K,s:s,s:k,s:k,s:k,s:k,s:k,s:k,s:d,s:d}", "va", static_cast<unsigned long long>(r.va), "name",
+                      r.name.c_str(), "block_count", static_cast<unsigned long>(r.block_count), "insn_count",
+                      static_cast<unsigned long>(r.insn_count), "edge_count", static_cast<unsigned long>(r.edge_count),
+                      "cyclomatic_complexity", static_cast<unsigned long>(r.cyclomatic_complexity),
+                      "indirect_branch_count", static_cast<unsigned long>(r.indirect_branch_count), "bitwise_op_count",
+                      static_cast<unsigned long>(r.bitwise_op_count), "bitwise_ratio", r.bitwise_ratio,
+                      "obfuscation_score", r.obfuscation_score);
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
+  }
+  return list;
   KARYO_PY_CATCH
 }
 
@@ -282,37 +263,20 @@ PyObject* instruction_to_dict(const karyo::InstructionInfo& ii) {
   PyObject* ops_list = PyList_New(static_cast<Py_ssize_t>(ii.operands.size()));
   for (size_t i = 0; i < ii.operands.size(); ++i) {
     const auto& op = ii.operands[i];
-    PyObject* op_dict = Py_BuildValue(
-        "{s:s,s:H,s:s,s:s,s:s,s:s,s:s,s:B,s:L,s:K,s:L,s:O}",
-        "type", op.type.c_str(),
-        "size_bits", op.size_bits,
-        "access", op.access.c_str(),
-        "reg", op.reg.c_str(),
-        "segment", op.segment.c_str(),
-        "base_reg", op.base_reg.c_str(),
-        "index_reg", op.index_reg.c_str(),
-        "scale", op.scale,
-        "disp", static_cast<long long>(op.disp),
-        "imm", static_cast<unsigned long long>(op.imm),
-        "signed_imm", static_cast<long long>(op.signed_imm),
-        "is_signed", op.is_signed ? Py_True : Py_False);
+    PyObject* op_dict =
+        Py_BuildValue("{s:s,s:H,s:s,s:s,s:s,s:s,s:s,s:B,s:L,s:K,s:L,s:O}", "type", op.type.c_str(), "size_bits",
+                      op.size_bits, "access", op.access.c_str(), "reg", op.reg.c_str(), "segment", op.segment.c_str(),
+                      "base_reg", op.base_reg.c_str(), "index_reg", op.index_reg.c_str(), "scale", op.scale, "disp",
+                      static_cast<long long>(op.disp), "imm", static_cast<unsigned long long>(op.imm), "signed_imm",
+                      static_cast<long long>(op.signed_imm), "is_signed", op.is_signed ? Py_True : Py_False);
     PyList_SET_ITEM(ops_list, static_cast<Py_ssize_t>(i), op_dict);
   }
   return Py_BuildValue(
-      "{s:K,s:B,s:N,s:s,s:s,s:O,s:O,s:O,s:O,s:O,s:N,s:N,s:N}",
-      "va", static_cast<unsigned long long>(ii.va),
-      "length", ii.length,
-      "bytes", bbytes,
-      "mnemonic", ii.mnemonic.c_str(),
-      "text", ii.text.c_str(),
-      "is_branch", ii.is_branch ? Py_True : Py_False,
-      "is_conditional", ii.is_conditional ? Py_True : Py_False,
-      "is_call", ii.is_call ? Py_True : Py_False,
-      "is_ret", ii.is_ret ? Py_True : Py_False,
-      "is_indirect", ii.is_indirect ? Py_True : Py_False,
-      "direct_target", dt_obj,
-      "mem_target", mt_obj,
-      "operands", ops_list);
+      "{s:K,s:B,s:N,s:s,s:s,s:O,s:O,s:O,s:O,s:O,s:N,s:N,s:N}", "va", static_cast<unsigned long long>(ii.va), "length",
+      ii.length, "bytes", bbytes, "mnemonic", ii.mnemonic.c_str(), "text", ii.text.c_str(), "is_branch",
+      ii.is_branch ? Py_True : Py_False, "is_conditional", ii.is_conditional ? Py_True : Py_False, "is_call",
+      ii.is_call ? Py_True : Py_False, "is_ret", ii.is_ret ? Py_True : Py_False, "is_indirect",
+      ii.is_indirect ? Py_True : Py_False, "direct_target", dt_obj, "mem_target", mt_obj, "operands", ops_list);
 }
 
 PyObject* py_project_disasm(PyObject*, PyObject* args) {
@@ -329,18 +293,17 @@ PyObject* py_project_disasm(PyObject*, PyObject* args) {
     if (!ov) return nullptr;
   }
   KARYO_PY_TRY
-    const auto& mem = ov ? *ov : proj->image().base_overlay();
-    auto insns = proj->disasm().disassemble_range(mem, va, max_insns);
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(insns.size()));
-    for (size_t i = 0; i < insns.size(); ++i) {
-      PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), instruction_to_dict(insns[i]));
-    }
-    return list;
+  const auto& mem = ov ? *ov : proj->image().base_overlay();
+  auto insns = proj->disasm().disassemble_range(mem, va, max_insns);
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(insns.size()));
+  for (size_t i = 0; i < insns.size(); ++i) {
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), instruction_to_dict(insns[i]));
+  }
+  return list;
   KARYO_PY_CATCH
 }
 
-bool parse_extra_edges_dict(PyObject* extra_dict,
-                            std::unordered_map<karyo::VA, std::vector<karyo::VA>>& extra_edges) {
+bool parse_extra_edges_dict(PyObject* extra_dict, std::unordered_map<karyo::VA, std::vector<karyo::VA>>& extra_edges) {
   if (!extra_dict || extra_dict == Py_None) return true;
   if (!PyDict_Check(extra_dict)) {
     PyErr_SetString(PyExc_TypeError, "extra_edges must be a dict[int, Sequence[int]]");
@@ -385,40 +348,32 @@ PyObject* py_project_build_cfg(PyObject*, PyObject* args) {
   std::unordered_map<karyo::VA, std::vector<karyo::VA>> extra_edges;
   if (!parse_extra_edges_dict(extra_dict, extra_edges)) return nullptr;
   KARYO_PY_TRY
-    auto cfg = proj->build_cfg(va, ov.get(), extra_edges, max_blocks);
-    PyObject* blocks_list = PyList_New(static_cast<Py_ssize_t>(cfg.blocks.size()));
-    Py_ssize_t bi = 0;
-    for (const auto& [bva, bb] : cfg.blocks) {
-      PyObject* succs = PyList_New(static_cast<Py_ssize_t>(bb.successors.size()));
-      for (size_t s = 0; s < bb.successors.size(); ++s) {
-        PyList_SET_ITEM(succs, static_cast<Py_ssize_t>(s),
-                        PyLong_FromUnsignedLongLong(bb.successors[s]));
-      }
-      PyObject* insns = PyList_New(static_cast<Py_ssize_t>(bb.instructions.size()));
-      for (size_t j = 0; j < bb.instructions.size(); ++j) {
-        PyList_SET_ITEM(insns, static_cast<Py_ssize_t>(j), instruction_to_dict(bb.instructions[j]));
-      }
-      PyObject* bdict = Py_BuildValue(
-          "{s:K,s:K,s:N,s:N,s:O,s:O}",
-          "start_va", static_cast<unsigned long long>(bb.start_va),
-          "end_va", static_cast<unsigned long long>(bb.end_va),
-          "instructions", insns,
-          "successors", succs,
-          "has_indirect_branch", bb.has_indirect_branch ? Py_True : Py_False,
-          "is_return_block", bb.is_return_block ? Py_True : Py_False);
-      PyList_SET_ITEM(blocks_list, bi++, bdict);
+  auto cfg = proj->build_cfg(va, ov.get(), extra_edges, max_blocks);
+  PyObject* blocks_list = PyList_New(static_cast<Py_ssize_t>(cfg.blocks.size()));
+  Py_ssize_t bi = 0;
+  for (const auto& [bva, bb] : cfg.blocks) {
+    PyObject* succs = PyList_New(static_cast<Py_ssize_t>(bb.successors.size()));
+    for (size_t s = 0; s < bb.successors.size(); ++s) {
+      PyList_SET_ITEM(succs, static_cast<Py_ssize_t>(s), PyLong_FromUnsignedLongLong(bb.successors[s]));
     }
-    PyObject* unres = PyList_New(static_cast<Py_ssize_t>(cfg.unresolved_indirect_blocks.size()));
-    for (size_t u = 0; u < cfg.unresolved_indirect_blocks.size(); ++u) {
-      PyList_SET_ITEM(unres, static_cast<Py_ssize_t>(u),
-                      PyLong_FromUnsignedLongLong(cfg.unresolved_indirect_blocks[u]));
+    PyObject* insns = PyList_New(static_cast<Py_ssize_t>(bb.instructions.size()));
+    for (size_t j = 0; j < bb.instructions.size(); ++j) {
+      PyList_SET_ITEM(insns, static_cast<Py_ssize_t>(j), instruction_to_dict(bb.instructions[j]));
     }
-    return Py_BuildValue("{s:K,s:N,s:N,s:O,s:k}",
-                         "entry_va", static_cast<unsigned long long>(cfg.entry_va),
-                         "blocks", blocks_list,
-                         "unresolved_indirect_blocks", unres,
-                         "truncated", cfg.truncated ? Py_True : Py_False,
-                         "reachable_leaders", static_cast<unsigned long>(cfg.reachable_leaders));
+    PyObject* bdict = Py_BuildValue(
+        "{s:K,s:K,s:N,s:N,s:O,s:O}", "start_va", static_cast<unsigned long long>(bb.start_va), "end_va",
+        static_cast<unsigned long long>(bb.end_va), "instructions", insns, "successors", succs, "has_indirect_branch",
+        bb.has_indirect_branch ? Py_True : Py_False, "is_return_block", bb.is_return_block ? Py_True : Py_False);
+    PyList_SET_ITEM(blocks_list, bi++, bdict);
+  }
+  PyObject* unres = PyList_New(static_cast<Py_ssize_t>(cfg.unresolved_indirect_blocks.size()));
+  for (size_t u = 0; u < cfg.unresolved_indirect_blocks.size(); ++u) {
+    PyList_SET_ITEM(unres, static_cast<Py_ssize_t>(u), PyLong_FromUnsignedLongLong(cfg.unresolved_indirect_blocks[u]));
+  }
+  return Py_BuildValue("{s:K,s:N,s:N,s:O,s:k}", "entry_va", static_cast<unsigned long long>(cfg.entry_va), "blocks",
+                       blocks_list, "unresolved_indirect_blocks", unres, "truncated",
+                       cfg.truncated ? Py_True : Py_False, "reachable_leaders",
+                       static_cast<unsigned long>(cfg.reachable_leaders));
   KARYO_PY_CATCH
 }
 
@@ -428,8 +383,8 @@ PyObject* py_project_base_overlay(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    auto ov = std::make_shared<karyo::OverlayMap>(proj->image().clone_overlay());
-    return wrap_shared(ov, kOverlayCap);
+  auto ov = std::make_shared<karyo::OverlayMap>(proj->image().clone_overlay());
+  return wrap_shared(ov, kOverlayCap);
   KARYO_PY_CATCH
 }
 
@@ -444,8 +399,8 @@ PyObject* py_project_lift_function(PyObject*, PyObject* args) {
   const char* opt_pipeline = "mem2reg,instcombine,dce";
   PyObject* extra_dict = Py_None;
   unsigned long max_blocks = 4096;
-  if (!PyArg_ParseTuple(args, "OK|OppppsOk", &cap, &va, &ov_cap, &elim_dead_flags, &promote_regs,
-                        &fold_overlay, &raw_state_abi, &opt_pipeline, &extra_dict, &max_blocks)) {
+  if (!PyArg_ParseTuple(args, "OK|OppppsOk", &cap, &va, &ov_cap, &elim_dead_flags, &promote_regs, &fold_overlay,
+                        &raw_state_abi, &opt_pipeline, &extra_dict, &max_blocks)) {
     return nullptr;
   }
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
@@ -458,14 +413,14 @@ PyObject* py_project_lift_function(PyObject*, PyObject* args) {
   std::unordered_map<karyo::VA, std::vector<karyo::VA>> extra_edges;
   if (!parse_extra_edges_dict(extra_dict, extra_edges)) return nullptr;
   KARYO_PY_TRY
-    karyo::LiftOptions opts;
-    opts.eliminate_dead_flags = elim_dead_flags != 0;
-    opts.promote_registers = promote_regs != 0;
-    opts.fold_overlay_constants = fold_overlay != 0;
-    opts.raw_state_abi = raw_state_abi != 0;
-    opts.opt_pipeline = opt_pipeline ? opt_pipeline : "";
-    auto mod = proj->lift_function(va, ov.get(), opts, extra_edges, max_blocks);
-    return wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(mod)), kModuleCap);
+  karyo::LiftOptions opts;
+  opts.eliminate_dead_flags = elim_dead_flags != 0;
+  opts.promote_registers = promote_regs != 0;
+  opts.fold_overlay_constants = fold_overlay != 0;
+  opts.raw_state_abi = raw_state_abi != 0;
+  opts.opt_pipeline = opt_pipeline ? opt_pipeline : "";
+  auto mod = proj->lift_function(va, ov.get(), opts, extra_edges, max_blocks);
+  return wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(mod)), kModuleCap);
   KARYO_PY_CATCH
 }
 
@@ -491,8 +446,7 @@ PyObject* py_overlay_add_region(PyObject*, PyObject* args) {
   const char* label = "";
   if (!PyArg_ParseTuple(args, "OKy*|is", &cap, &va, &buf, &mut_int, &label)) return nullptr;
   auto ov = unwrap_shared<karyo::OverlayMap>(cap, kOverlayCap);
-  std::vector<uint8_t> data(static_cast<const uint8_t*>(buf.buf),
-                            static_cast<const uint8_t*>(buf.buf) + buf.len);
+  std::vector<uint8_t> data(static_cast<const uint8_t*>(buf.buf), static_cast<const uint8_t*>(buf.buf) + buf.len);
   PyBuffer_Release(&buf);
   if (!ov) return nullptr;
   ov->add_region(va, std::move(data), static_cast<karyo::MemoryMutability>(mut_int), label);
@@ -508,6 +462,30 @@ PyObject* py_overlay_mark_const(PyObject*, PyObject* args) {
   auto ov = unwrap_shared<karyo::OverlayMap>(cap, kOverlayCap);
   if (!ov) return nullptr;
   bool ok = ov->mark_const_range(va, size, label);
+  return PyBool_FromLong(ok ? 1 : 0);
+}
+
+PyObject* py_overlay_mark_mutable(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  unsigned long long va = 0;
+  unsigned long size = 0;
+  const char* label = "mutable_mark";
+  if (!PyArg_ParseTuple(args, "OKk|s", &cap, &va, &size, &label)) return nullptr;
+  auto ov = unwrap_shared<karyo::OverlayMap>(cap, kOverlayCap);
+  if (!ov) return nullptr;
+  bool ok = ov->mark_mutable_range(va, size, label);
+  return PyBool_FromLong(ok ? 1 : 0);
+}
+
+PyObject* py_overlay_mark_volatile(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  unsigned long long va = 0;
+  unsigned long size = 0;
+  const char* label = "volatile_mark";
+  if (!PyArg_ParseTuple(args, "OKk|s", &cap, &va, &size, &label)) return nullptr;
+  auto ov = unwrap_shared<karyo::OverlayMap>(cap, kOverlayCap);
+  if (!ov) return nullptr;
+  bool ok = ov->mark_volatile_range(va, size, label);
   return PyBool_FromLong(ok ? 1 : 0);
 }
 
@@ -563,8 +541,7 @@ PyObject* py_module_bitcode(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   auto bc = m->to_bitcode();
-  return PyBytes_FromStringAndSize(reinterpret_cast<const char*>(bc.data()),
-                                   static_cast<Py_ssize_t>(bc.size()));
+  return PyBytes_FromStringAndSize(reinterpret_cast<const char*>(bc.data()), static_cast<Py_ssize_t>(bc.size()));
 }
 
 PyObject* py_module_from_bitcode(PyObject*, PyObject* args) {
@@ -572,12 +549,11 @@ PyObject* py_module_from_bitcode(PyObject*, PyObject* args) {
   const char* arch_s = "x86_64";
   unsigned long long entry_va = 0;
   if (!PyArg_ParseTuple(args, "y*|sK", &buf, &arch_s, &entry_va)) return nullptr;
-  std::vector<uint8_t> bc(static_cast<const uint8_t*>(buf.buf),
-                          static_cast<const uint8_t*>(buf.buf) + buf.len);
+  std::vector<uint8_t> bc(static_cast<const uint8_t*>(buf.buf), static_cast<const uint8_t*>(buf.buf) + buf.len);
   PyBuffer_Release(&buf);
   KARYO_PY_TRY
-    auto m = karyo::LiftedModule::from_bitcode(bc, parse_arch(arch_s), entry_va);
-    return wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(m)), kModuleCap);
+  auto m = karyo::LiftedModule::from_bitcode(bc, parse_arch(arch_s), entry_va);
+  return wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(m)), kModuleCap);
   KARYO_PY_CATCH
 }
 
@@ -588,9 +564,8 @@ PyObject* py_module_from_ir(PyObject*, PyObject* args) {
   unsigned long long entry_va = 0;
   if (!PyArg_ParseTuple(args, "s#|sK", &ir_s, &ir_len, &arch_s, &entry_va)) return nullptr;
   KARYO_PY_TRY
-    auto m = karyo::LiftedModule::from_ir(std::string(ir_s, static_cast<size_t>(ir_len)),
-                                         parse_arch(arch_s), entry_va);
-    return wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(m)), kModuleCap);
+  auto m = karyo::LiftedModule::from_ir(std::string(ir_s, static_cast<size_t>(ir_len)), parse_arch(arch_s), entry_va);
+  return wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(m)), kModuleCap);
   KARYO_PY_CATCH
 }
 
@@ -625,98 +600,98 @@ PyObject* py_module_inspect_blocks(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    auto blocks = m->inspect_blocks();
-    PyObject* blist = PyList_New(static_cast<Py_ssize_t>(blocks.size()));
-    for (size_t bi = 0; bi < blocks.size(); ++bi) {
-      const auto& b = blocks[bi];
-      PyObject* bd = PyDict_New();
-      dict_set_u64(bd, "index", b.index);
-      dict_set_str(bd, "name", b.name);
-      if (b.va.has_value()) {
-        dict_set_u64(bd, "va", *b.va);
-      } else {
-        PyDict_SetItemString(bd, "va", Py_None);
-      }
-      PyObject* preds = PyList_New(static_cast<Py_ssize_t>(b.preds.size()));
-      for (size_t k = 0; k < b.preds.size(); ++k) {
-        PyList_SET_ITEM(preds, static_cast<Py_ssize_t>(k), PyUnicode_FromString(b.preds[k].c_str()));
-      }
-      dict_set_steal(bd, "preds", preds);
-
-      PyObject* succs = PyList_New(static_cast<Py_ssize_t>(b.succs.size()));
-      for (size_t k = 0; k < b.succs.size(); ++k) {
-        PyList_SET_ITEM(succs, static_cast<Py_ssize_t>(k), PyUnicode_FromString(b.succs[k].c_str()));
-      }
-      dict_set_steal(bd, "succs", succs);
-
-      PyObject* ilist = PyList_New(static_cast<Py_ssize_t>(b.insts.size()));
-      for (size_t ii = 0; ii < b.insts.size(); ++ii) {
-        const auto& ins = b.insts[ii];
-        PyObject* id = PyDict_New();
-        dict_set_u64(id, "bb_index", ins.bb_index);
-        dict_set_u64(id, "inst_index", ins.inst_index);
-        dict_set_str(id, "parent", ins.parent);
-        dict_set_str(id, "name", ins.name);
-        dict_set_str(id, "opcode", ins.opcode);
-        dict_set_str(id, "type", ins.type);
-        dict_set_u64(id, "bitwidth", ins.bitwidth);
-        if (ins.addrspace.has_value()) {
-          dict_set_u64(id, "addrspace", *ins.addrspace);
-        } else {
-          PyDict_SetItemString(id, "addrspace", Py_None);
-        }
-        if (ins.va.has_value()) {
-          dict_set_u64(id, "va", *ins.va);
-        } else {
-          PyDict_SetItemString(id, "va", Py_None);
-        }
-        if (ins.callee.has_value()) {
-          dict_set_str(id, "callee", *ins.callee);
-        } else {
-          PyDict_SetItemString(id, "callee", Py_None);
-        }
-        dict_set_u64(id, "num_uses", ins.num_uses);
-        dict_set_str(id, "text", ins.text);
-
-        PyObject* olist = PyList_New(static_cast<Py_ssize_t>(ins.operands.size()));
-        for (size_t oi = 0; oi < ins.operands.size(); ++oi) {
-          const auto& op = ins.operands[oi];
-          PyObject* od = PyDict_New();
-          dict_set_str(od, "name", op.name);
-          dict_set_str(od, "type", op.type);
-          dict_set_u64(od, "bitwidth", op.bitwidth);
-          if (op.addrspace.has_value()) {
-            dict_set_u64(od, "addrspace", *op.addrspace);
-          } else {
-            PyDict_SetItemString(od, "addrspace", Py_None);
-          }
-          dict_set_bool(od, "is_const", op.is_const);
-          if (op.const_int.has_value()) {
-            dict_set_u64(od, "const_int", *op.const_int);
-          } else {
-            PyDict_SetItemString(od, "const_int", Py_None);
-          }
-          dict_set_bool(od, "is_arg", op.is_arg);
-          dict_set_bool(od, "is_inst", op.is_inst);
-          if (op.def_bb_index.has_value()) {
-            dict_set_u64(od, "def_bb_index", *op.def_bb_index);
-          } else {
-            PyDict_SetItemString(od, "def_bb_index", Py_None);
-          }
-          if (op.def_inst_index.has_value()) {
-            dict_set_u64(od, "def_inst_index", *op.def_inst_index);
-          } else {
-            PyDict_SetItemString(od, "def_inst_index", Py_None);
-          }
-          PyList_SET_ITEM(olist, static_cast<Py_ssize_t>(oi), od);
-        }
-        dict_set_steal(id, "operands", olist);
-        PyList_SET_ITEM(ilist, static_cast<Py_ssize_t>(ii), id);
-      }
-      dict_set_steal(bd, "insts", ilist);
-      PyList_SET_ITEM(blist, static_cast<Py_ssize_t>(bi), bd);
+  auto blocks = m->inspect_blocks();
+  PyObject* blist = PyList_New(static_cast<Py_ssize_t>(blocks.size()));
+  for (size_t bi = 0; bi < blocks.size(); ++bi) {
+    const auto& b = blocks[bi];
+    PyObject* bd = PyDict_New();
+    dict_set_u64(bd, "index", b.index);
+    dict_set_str(bd, "name", b.name);
+    if (b.va.has_value()) {
+      dict_set_u64(bd, "va", *b.va);
+    } else {
+      PyDict_SetItemString(bd, "va", Py_None);
     }
-    return blist;
+    PyObject* preds = PyList_New(static_cast<Py_ssize_t>(b.preds.size()));
+    for (size_t k = 0; k < b.preds.size(); ++k) {
+      PyList_SET_ITEM(preds, static_cast<Py_ssize_t>(k), PyUnicode_FromString(b.preds[k].c_str()));
+    }
+    dict_set_steal(bd, "preds", preds);
+
+    PyObject* succs = PyList_New(static_cast<Py_ssize_t>(b.succs.size()));
+    for (size_t k = 0; k < b.succs.size(); ++k) {
+      PyList_SET_ITEM(succs, static_cast<Py_ssize_t>(k), PyUnicode_FromString(b.succs[k].c_str()));
+    }
+    dict_set_steal(bd, "succs", succs);
+
+    PyObject* ilist = PyList_New(static_cast<Py_ssize_t>(b.insts.size()));
+    for (size_t ii = 0; ii < b.insts.size(); ++ii) {
+      const auto& ins = b.insts[ii];
+      PyObject* id = PyDict_New();
+      dict_set_u64(id, "bb_index", ins.bb_index);
+      dict_set_u64(id, "inst_index", ins.inst_index);
+      dict_set_str(id, "parent", ins.parent);
+      dict_set_str(id, "name", ins.name);
+      dict_set_str(id, "opcode", ins.opcode);
+      dict_set_str(id, "type", ins.type);
+      dict_set_u64(id, "bitwidth", ins.bitwidth);
+      if (ins.addrspace.has_value()) {
+        dict_set_u64(id, "addrspace", *ins.addrspace);
+      } else {
+        PyDict_SetItemString(id, "addrspace", Py_None);
+      }
+      if (ins.va.has_value()) {
+        dict_set_u64(id, "va", *ins.va);
+      } else {
+        PyDict_SetItemString(id, "va", Py_None);
+      }
+      if (ins.callee.has_value()) {
+        dict_set_str(id, "callee", *ins.callee);
+      } else {
+        PyDict_SetItemString(id, "callee", Py_None);
+      }
+      dict_set_u64(id, "num_uses", ins.num_uses);
+      dict_set_str(id, "text", ins.text);
+
+      PyObject* olist = PyList_New(static_cast<Py_ssize_t>(ins.operands.size()));
+      for (size_t oi = 0; oi < ins.operands.size(); ++oi) {
+        const auto& op = ins.operands[oi];
+        PyObject* od = PyDict_New();
+        dict_set_str(od, "name", op.name);
+        dict_set_str(od, "type", op.type);
+        dict_set_u64(od, "bitwidth", op.bitwidth);
+        if (op.addrspace.has_value()) {
+          dict_set_u64(od, "addrspace", *op.addrspace);
+        } else {
+          PyDict_SetItemString(od, "addrspace", Py_None);
+        }
+        dict_set_bool(od, "is_const", op.is_const);
+        if (op.const_int.has_value()) {
+          dict_set_u64(od, "const_int", *op.const_int);
+        } else {
+          PyDict_SetItemString(od, "const_int", Py_None);
+        }
+        dict_set_bool(od, "is_arg", op.is_arg);
+        dict_set_bool(od, "is_inst", op.is_inst);
+        if (op.def_bb_index.has_value()) {
+          dict_set_u64(od, "def_bb_index", *op.def_bb_index);
+        } else {
+          PyDict_SetItemString(od, "def_bb_index", Py_None);
+        }
+        if (op.def_inst_index.has_value()) {
+          dict_set_u64(od, "def_inst_index", *op.def_inst_index);
+        } else {
+          PyDict_SetItemString(od, "def_inst_index", Py_None);
+        }
+        PyList_SET_ITEM(olist, static_cast<Py_ssize_t>(oi), od);
+      }
+      dict_set_steal(id, "operands", olist);
+      PyList_SET_ITEM(ilist, static_cast<Py_ssize_t>(ii), id);
+    }
+    dict_set_steal(bd, "insts", ilist);
+    PyList_SET_ITEM(blist, static_cast<Py_ssize_t>(bi), bd);
+  }
+  return blist;
   KARYO_PY_CATCH
 }
 
@@ -729,9 +704,9 @@ PyObject* py_module_fold_load_const(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    bool ok = m->fold_load_const(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx),
-                                 static_cast<uint64_t>(value));
-    return PyBool_FromLong(ok ? 1 : 0);
+  bool ok =
+      m->fold_load_const(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx), static_cast<uint64_t>(value));
+  return PyBool_FromLong(ok ? 1 : 0);
   KARYO_PY_CATCH
 }
 
@@ -744,18 +719,17 @@ PyObject* py_module_fold_table_load(PyObject*, PyObject* args) {
   unsigned long long hi = 0;
   PyObject* ov_cap = nullptr;
   int require_const = 0;
-  if (!PyArg_ParseTuple(args, "OkkKKKO|p", &cap, &bb_idx, &inst_idx, &base_va, &lo, &hi, &ov_cap,
-                        &require_const)) {
+  if (!PyArg_ParseTuple(args, "OkkKKKO|p", &cap, &bb_idx, &inst_idx, &base_va, &lo, &hi, &ov_cap, &require_const)) {
     return nullptr;
   }
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   auto ov = unwrap_shared<karyo::OverlayMap>(ov_cap, kOverlayCap);
   if (!m || !ov) return nullptr;
   KARYO_PY_TRY
-    bool ok = m->fold_table_load(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx),
-                                 static_cast<karyo::VA>(base_va), static_cast<uint64_t>(lo),
-                                 static_cast<uint64_t>(hi), *ov, require_const != 0);
-    return PyBool_FromLong(ok ? 1 : 0);
+  bool ok = m->fold_table_load(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx),
+                               static_cast<karyo::VA>(base_va), static_cast<uint64_t>(lo), static_cast<uint64_t>(hi),
+                               *ov, require_const != 0);
+  return PyBool_FromLong(ok ? 1 : 0);
   KARYO_PY_CATCH
 }
 
@@ -771,10 +745,9 @@ PyObject* py_module_replace_uses_with_const(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    bool ok = m->replace_uses_with_const(static_cast<uint32_t>(bb_idx),
-                                         static_cast<uint32_t>(inst_idx),
-                                         static_cast<uint64_t>(value), erase_if_unused != 0);
-    return PyBool_FromLong(ok ? 1 : 0);
+  bool ok = m->replace_uses_with_const(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx),
+                                       static_cast<uint64_t>(value), erase_if_unused != 0);
+  return PyBool_FromLong(ok ? 1 : 0);
   KARYO_PY_CATCH
 }
 
@@ -786,8 +759,8 @@ PyObject* py_module_erase_if_dead(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    bool ok = m->erase_if_dead(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx));
-    return PyBool_FromLong(ok ? 1 : 0);
+  bool ok = m->erase_if_dead(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx));
+  return PyBool_FromLong(ok ? 1 : 0);
   KARYO_PY_CATCH
 }
 
@@ -833,10 +806,9 @@ PyObject* py_module_replace_indirect_br(PyObject*, PyObject* args) {
   }
 
   KARYO_PY_TRY
-    bool ok = m->replace_indirect_br(static_cast<uint32_t>(bb_idx),
-                                     static_cast<uint32_t>(inst_idx), cases,
-                                     default_block ? std::string(default_block) : "");
-    return PyBool_FromLong(ok ? 1 : 0);
+  bool ok = m->replace_indirect_br(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx), cases,
+                                   default_block ? std::string(default_block) : "");
+  return PyBool_FromLong(ok ? 1 : 0);
   KARYO_PY_CATCH
 }
 
@@ -852,9 +824,8 @@ PyObject* py_module_redirect_branch(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    bool ok = m->redirect_branch(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx),
-                                 old_succ, new_succ);
-    return PyBool_FromLong(ok ? 1 : 0);
+  bool ok = m->redirect_branch(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx), old_succ, new_succ);
+  return PyBool_FromLong(ok ? 1 : 0);
   KARYO_PY_CATCH
 }
 
@@ -866,7 +837,7 @@ PyObject* py_module_fold_overlay(PyObject*, PyObject* args) {
   auto ov = unwrap_shared<karyo::OverlayMap>(ov_cap, kOverlayCap);
   if (!m || !ov) return nullptr;
   KARYO_PY_TRY
-    return PyLong_FromUnsignedLong(m->fold_overlay_constants(*ov));
+  return PyLong_FromUnsignedLong(m->fold_overlay_constants(*ov));
   KARYO_PY_CATCH
 }
 
@@ -876,7 +847,7 @@ PyObject* py_module_promote_stack(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    return PyLong_FromUnsignedLong(m->promote_stack());
+  return PyLong_FromUnsignedLong(m->promote_stack());
   KARYO_PY_CATCH
 }
 
@@ -886,7 +857,7 @@ PyObject* py_module_cleanup_partial_regs(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    return PyLong_FromUnsignedLong(m->cleanup_partial_regs());
+  return PyLong_FromUnsignedLong(m->cleanup_partial_regs());
   KARYO_PY_CATCH
 }
 
@@ -896,25 +867,22 @@ PyObject* py_module_find_dispatchers(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    auto dispatchers = m->find_dispatchers();
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(dispatchers.size()));
-    for (size_t i = 0; i < dispatchers.size(); ++i) {
-      const auto& d = dispatchers[i];
-      PyObject* phis = PyList_New(static_cast<Py_ssize_t>(d.state_phis.size()));
-      for (size_t j = 0; j < d.state_phis.size(); ++j) {
-        PyList_SET_ITEM(phis, static_cast<Py_ssize_t>(j), PyUnicode_FromString(d.state_phis[j].c_str()));
-      }
-      PyObject* item = Py_BuildValue(
-          "{s:s,s:I,s:I,s:I,s:O,s:N}",
-          "block_name", d.block_name.c_str(),
-          "pred_count", static_cast<unsigned int>(d.pred_count),
-          "succ_count", static_cast<unsigned int>(d.succ_count),
-          "resolvable_preds", static_cast<unsigned int>(d.resolvable_preds),
-          "has_switch", d.has_switch ? Py_True : Py_False,
-          "state_phis", phis);
-      PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
+  auto dispatchers = m->find_dispatchers();
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(dispatchers.size()));
+  for (size_t i = 0; i < dispatchers.size(); ++i) {
+    const auto& d = dispatchers[i];
+    PyObject* phis = PyList_New(static_cast<Py_ssize_t>(d.state_phis.size()));
+    for (size_t j = 0; j < d.state_phis.size(); ++j) {
+      PyList_SET_ITEM(phis, static_cast<Py_ssize_t>(j), PyUnicode_FromString(d.state_phis[j].c_str()));
     }
-    return list;
+    PyObject* item =
+        Py_BuildValue("{s:s,s:I,s:I,s:I,s:O,s:N}", "block_name", d.block_name.c_str(), "pred_count",
+                      static_cast<unsigned int>(d.pred_count), "succ_count", static_cast<unsigned int>(d.succ_count),
+                      "resolvable_preds", static_cast<unsigned int>(d.resolvable_preds), "has_switch",
+                      d.has_switch ? Py_True : Py_False, "state_phis", phis);
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
+  }
+  return list;
   KARYO_PY_CATCH
 }
 
@@ -966,7 +934,7 @@ PyObject* py_module_specialize_paths(PyObject*, PyObject* args) {
     if (PyErr_Occurred()) return nullptr;
   }
   KARYO_PY_TRY
-    return PyLong_FromUnsignedLong(m->specialize_paths(opts, ov.get()));
+  return PyLong_FromUnsignedLong(m->specialize_paths(opts, ov.get()));
   KARYO_PY_CATCH
 }
 
@@ -976,7 +944,7 @@ PyObject* py_module_simplify_mba(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    return PyLong_FromUnsignedLong(m->simplify_mba());
+  return PyLong_FromUnsignedLong(m->simplify_mba());
   KARYO_PY_CATCH
 }
 
@@ -993,8 +961,7 @@ PyObject* py_module_fold_opaque_predicates(PyObject*, PyObject* args) {
     if (!ov) return nullptr;
   }
   KARYO_PY_TRY
-    return PyLong_FromUnsignedLong(
-        m->fold_opaque_predicates(ov.get(), static_cast<uint32_t>(timeout_ms)));
+  return PyLong_FromUnsignedLong(m->fold_opaque_predicates(ov.get(), static_cast<uint32_t>(timeout_ms)));
   KARYO_PY_CATCH
 }
 
@@ -1012,25 +979,21 @@ PyObject* py_module_enumerate_indirect_targets(PyObject*, PyObject* args) {
     if (!ov) return nullptr;
   }
   KARYO_PY_TRY
-    auto sets = karyo::Z3Engine::enumerate_indirect_targets(
-        *m, ov.get(), static_cast<uint32_t>(max_targets), static_cast<uint32_t>(timeout_ms));
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(sets.size()));
-    for (size_t i = 0; i < sets.size(); ++i) {
-      const auto& s = sets[i];
-      PyObject* tlist = PyList_New(static_cast<Py_ssize_t>(s.targets.size()));
-      for (size_t j = 0; j < s.targets.size(); ++j) {
-        PyList_SET_ITEM(tlist, static_cast<Py_ssize_t>(j),
-                        PyLong_FromUnsignedLongLong(s.targets[j]));
-      }
-      PyObject* item = Py_BuildValue(
-          "{s:K,s:s,s:N,s:O}",
-          "insn_va", static_cast<unsigned long long>(s.insn_va),
-          "block_name", s.block_name.c_str(),
-          "targets", tlist,
-          "complete", s.complete ? Py_True : Py_False);
-      PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
+  auto sets = karyo::Z3Engine::enumerate_indirect_targets(*m, ov.get(), static_cast<uint32_t>(max_targets),
+                                                          static_cast<uint32_t>(timeout_ms));
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(sets.size()));
+  for (size_t i = 0; i < sets.size(); ++i) {
+    const auto& s = sets[i];
+    PyObject* tlist = PyList_New(static_cast<Py_ssize_t>(s.targets.size()));
+    for (size_t j = 0; j < s.targets.size(); ++j) {
+      PyList_SET_ITEM(tlist, static_cast<Py_ssize_t>(j), PyLong_FromUnsignedLongLong(s.targets[j]));
     }
-    return list;
+    PyObject* item =
+        Py_BuildValue("{s:K,s:s,s:N,s:O}", "insn_va", static_cast<unsigned long long>(s.insn_va), "block_name",
+                      s.block_name.c_str(), "targets", tlist, "complete", s.complete ? Py_True : Py_False);
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
+  }
+  return list;
   KARYO_PY_CATCH
 }
 
@@ -1048,8 +1011,8 @@ PyObject* py_module_resolve_indirect_branches(PyObject*, PyObject* args) {
     if (!ov) return nullptr;
   }
   KARYO_PY_TRY
-    return PyLong_FromUnsignedLong(m->resolve_indirect_branches(
-        ov.get(), static_cast<uint32_t>(max_targets), static_cast<uint32_t>(timeout_ms)));
+  return PyLong_FromUnsignedLong(
+      m->resolve_indirect_branches(ov.get(), static_cast<uint32_t>(max_targets), static_cast<uint32_t>(timeout_ms)));
   KARYO_PY_CATCH
 }
 
@@ -1061,7 +1024,7 @@ PyObject* py_module_promote_vm_context(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    return PyLong_FromUnsignedLong(m->promote_vm_context(ctx_va, static_cast<uint32_t>(ctx_sz)));
+  return PyLong_FromUnsignedLong(m->promote_vm_context(ctx_va, static_cast<uint32_t>(ctx_sz)));
   KARYO_PY_CATCH
 }
 
@@ -1074,9 +1037,8 @@ PyObject* py_module_simplify_mba_cobra(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    return PyLong_FromUnsignedLong(m->simplify_mba_cobra(verify_z3 != 0,
-                                                         static_cast<uint32_t>(max_vars),
-                                                         static_cast<uint32_t>(min_ast_size)));
+  return PyLong_FromUnsignedLong(
+      m->simplify_mba_cobra(verify_z3 != 0, static_cast<uint32_t>(max_vars), static_cast<uint32_t>(min_ast_size)));
   KARYO_PY_CATCH
 }
 
@@ -1087,30 +1049,21 @@ PyObject* py_cobra_simplify_expr(PyObject*, PyObject* args) {
   unsigned long max_vars = 16;
   if (!PyArg_ParseTuple(args, "s|kpk", &expr, &bitwidth, &verify_z3, &max_vars)) return nullptr;
   KARYO_PY_TRY
-    auto res = karyo::CoBRAEngine::simplify_expression(
-        expr, static_cast<uint32_t>(bitwidth), verify_z3 != 0, static_cast<uint32_t>(max_vars));
-    PyObject* vars_list = PyList_New(static_cast<Py_ssize_t>(res.variables.size()));
-    for (size_t i = 0; i < res.variables.size(); ++i) {
-      PyList_SET_ITEM(vars_list, static_cast<Py_ssize_t>(i),
-                      PyUnicode_FromString(res.variables[i].c_str()));
-    }
-    PyObject* active_list = PyList_New(static_cast<Py_ssize_t>(res.active_variables.size()));
-    for (size_t i = 0; i < res.active_variables.size(); ++i) {
-      PyList_SET_ITEM(active_list, static_cast<Py_ssize_t>(i),
-                      PyUnicode_FromString(res.active_variables[i].c_str()));
-    }
-    return Py_BuildValue(
-        "{s:O,s:O,s:O,s:s,s:s,s:s,s:k,s:N,s:N,s:s}",
-        "simplified", res.simplified ? Py_True : Py_False,
-        "verified", res.verified ? Py_True : Py_False,
-        "z3_proven", res.z3_proven ? Py_True : Py_False,
-        "input_expr", res.input_expr.c_str(),
-        "output_expr", res.output_expr.c_str(),
-        "semantic_class", res.semantic_class.c_str(),
-        "bitwidth", static_cast<unsigned long>(res.bitwidth),
-        "variables", vars_list,
-        "active_variables", active_list,
-        "reason", res.reason.c_str());
+  auto res = karyo::CoBRAEngine::simplify_expression(expr, static_cast<uint32_t>(bitwidth), verify_z3 != 0,
+                                                     static_cast<uint32_t>(max_vars));
+  PyObject* vars_list = PyList_New(static_cast<Py_ssize_t>(res.variables.size()));
+  for (size_t i = 0; i < res.variables.size(); ++i) {
+    PyList_SET_ITEM(vars_list, static_cast<Py_ssize_t>(i), PyUnicode_FromString(res.variables[i].c_str()));
+  }
+  PyObject* active_list = PyList_New(static_cast<Py_ssize_t>(res.active_variables.size()));
+  for (size_t i = 0; i < res.active_variables.size(); ++i) {
+    PyList_SET_ITEM(active_list, static_cast<Py_ssize_t>(i), PyUnicode_FromString(res.active_variables[i].c_str()));
+  }
+  return Py_BuildValue("{s:O,s:O,s:O,s:s,s:s,s:s,s:k,s:N,s:N,s:s}", "simplified", res.simplified ? Py_True : Py_False,
+                       "verified", res.verified ? Py_True : Py_False, "z3_proven", res.z3_proven ? Py_True : Py_False,
+                       "input_expr", res.input_expr.c_str(), "output_expr", res.output_expr.c_str(), "semantic_class",
+                       res.semantic_class.c_str(), "bitwidth", static_cast<unsigned long>(res.bitwidth), "variables",
+                       vars_list, "active_variables", active_list, "reason", res.reason.c_str());
   KARYO_PY_CATCH
 }
 
@@ -1227,11 +1180,10 @@ PyObject* py_project_emulate_function(PyObject*, PyObject* args) {
   PyObject* watch_pcs_obj = Py_None;
   unsigned long max_bp_hits = 256;
   int capture_write_regs = 0;
-  if (!PyArg_ParseTuple(args, "OK|OOOkOpOppOOkkOOkp", &cap, &va, &ov_cap, &regs_obj, &stop_va_obj,
-                        &max_insns, &snaps_obj, &record_trace, &stack_args_obj, &stub_iat,
-                        &map_teb_peb, &stack_base_obj, &watch_ranges_obj, &max_write_events,
-                        &stop_after_indirect_jumps, &break_pcs_obj, &watch_pcs_obj,
-                        &max_bp_hits, &capture_write_regs)) {
+  if (!PyArg_ParseTuple(args, "OK|OOOkOpOppOOkkOOkp", &cap, &va, &ov_cap, &regs_obj, &stop_va_obj, &max_insns,
+                        &snaps_obj, &record_trace, &stack_args_obj, &stub_iat, &map_teb_peb, &stack_base_obj,
+                        &watch_ranges_obj, &max_write_events, &stop_after_indirect_jumps, &break_pcs_obj,
+                        &watch_pcs_obj, &max_bp_hits, &capture_write_regs)) {
     return nullptr;
   }
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
@@ -1277,75 +1229,63 @@ PyObject* py_project_emulate_function(PyObject*, PyObject* args) {
   }
 
   KARYO_PY_TRY
-    auto res = proj->emulate_function(va, ov.get(), opts);
+  auto res = proj->emulate_function(va, ov.get(), opts);
 
-    PyObject* fregs = reg_map_to_pydict(res.final_regs);
+  PyObject* fregs = reg_map_to_pydict(res.final_regs);
 
-    PyObject* pcs = PyList_New(static_cast<Py_ssize_t>(res.executed_pcs.size()));
-    for (size_t i = 0; i < res.executed_pcs.size(); ++i) {
-      PyList_SET_ITEM(pcs, static_cast<Py_ssize_t>(i),
-                      PyLong_FromUnsignedLongLong(res.executed_pcs[i]));
+  PyObject* pcs = PyList_New(static_cast<Py_ssize_t>(res.executed_pcs.size()));
+  for (size_t i = 0; i < res.executed_pcs.size(); ++i) {
+    PyList_SET_ITEM(pcs, static_cast<Py_ssize_t>(i), PyLong_FromUnsignedLongLong(res.executed_pcs[i]));
+  }
+
+  PyObject* edges = PyDict_New();
+  for (const auto& [from_va, targets] : res.observed_indirect_edges) {
+    PyObject* k = PyLong_FromUnsignedLongLong(from_va);
+    PyObject* tl = PyList_New(static_cast<Py_ssize_t>(targets.size()));
+    for (size_t i = 0; i < targets.size(); ++i) {
+      PyList_SET_ITEM(tl, static_cast<Py_ssize_t>(i), PyLong_FromUnsignedLongLong(targets[i]));
     }
+    PyDict_SetItem(edges, k, tl);
+    Py_DECREF(k);
+    Py_DECREF(tl);
+  }
 
-    PyObject* edges = PyDict_New();
-    for (const auto& [from_va, targets] : res.observed_indirect_edges) {
-      PyObject* k = PyLong_FromUnsignedLongLong(from_va);
-      PyObject* tl = PyList_New(static_cast<Py_ssize_t>(targets.size()));
-      for (size_t i = 0; i < targets.size(); ++i) {
-        PyList_SET_ITEM(tl, static_cast<Py_ssize_t>(i), PyLong_FromUnsignedLongLong(targets[i]));
-      }
-      PyDict_SetItem(edges, k, tl);
-      Py_DECREF(k);
-      Py_DECREF(tl);
-    }
+  PyObject* snaps = PyDict_New();
+  for (const auto& [sva, sbytes] : res.snapshots) {
+    PyObject* k = PyLong_FromUnsignedLongLong(sva);
+    PyObject* b =
+        PyBytes_FromStringAndSize(reinterpret_cast<const char*>(sbytes.data()), static_cast<Py_ssize_t>(sbytes.size()));
+    PyDict_SetItem(snaps, k, b);
+    Py_DECREF(k);
+    Py_DECREF(b);
+  }
 
-    PyObject* snaps = PyDict_New();
-    for (const auto& [sva, sbytes] : res.snapshots) {
-      PyObject* k = PyLong_FromUnsignedLongLong(sva);
-      PyObject* b = PyBytes_FromStringAndSize(reinterpret_cast<const char*>(sbytes.data()),
-                                              static_cast<Py_ssize_t>(sbytes.size()));
-      PyDict_SetItem(snaps, k, b);
-      Py_DECREF(k);
-      Py_DECREF(b);
-    }
+  PyObject* mws = PyList_New(static_cast<Py_ssize_t>(res.mem_writes.size()));
+  for (size_t i = 0; i < res.mem_writes.size(); ++i) {
+    const auto& mw = res.mem_writes[i];
+    PyObject* mw_regs = reg_map_to_pydict(mw.regs);
+    PyObject* mitem = Py_BuildValue(
+        "{s:K,s:K,s:K,s:k,s:K,s:N}", "step", static_cast<unsigned long long>(mw.step), "pc",
+        static_cast<unsigned long long>(mw.pc), "addr", static_cast<unsigned long long>(mw.addr), "size",
+        static_cast<unsigned long>(mw.size), "value", static_cast<unsigned long long>(mw.value), "regs", mw_regs);
+    PyList_SET_ITEM(mws, static_cast<Py_ssize_t>(i), mitem);
+  }
 
-    PyObject* mws = PyList_New(static_cast<Py_ssize_t>(res.mem_writes.size()));
-    for (size_t i = 0; i < res.mem_writes.size(); ++i) {
-      const auto& mw = res.mem_writes[i];
-      PyObject* mw_regs = reg_map_to_pydict(mw.regs);
-      PyObject* mitem = Py_BuildValue("{s:K,s:K,s:K,s:k,s:K,s:N}",
-                                      "step", static_cast<unsigned long long>(mw.step),
-                                      "pc", static_cast<unsigned long long>(mw.pc),
-                                      "addr", static_cast<unsigned long long>(mw.addr),
-                                      "size", static_cast<unsigned long>(mw.size),
-                                      "value", static_cast<unsigned long long>(mw.value),
-                                      "regs", mw_regs);
-      PyList_SET_ITEM(mws, static_cast<Py_ssize_t>(i), mitem);
-    }
+  PyObject* bphs = PyList_New(static_cast<Py_ssize_t>(res.bp_hits.size()));
+  for (size_t i = 0; i < res.bp_hits.size(); ++i) {
+    const auto& bh = res.bp_hits[i];
+    PyObject* bh_regs = reg_map_to_pydict(bh.regs);
+    PyObject* bitem = Py_BuildValue("{s:K,s:K,s:N}", "step", static_cast<unsigned long long>(bh.step), "pc",
+                                    static_cast<unsigned long long>(bh.pc), "regs", bh_regs);
+    PyList_SET_ITEM(bphs, static_cast<Py_ssize_t>(i), bitem);
+  }
 
-    PyObject* bphs = PyList_New(static_cast<Py_ssize_t>(res.bp_hits.size()));
-    for (size_t i = 0; i < res.bp_hits.size(); ++i) {
-      const auto& bh = res.bp_hits[i];
-      PyObject* bh_regs = reg_map_to_pydict(bh.regs);
-      PyObject* bitem = Py_BuildValue("{s:K,s:K,s:N}",
-                                      "step", static_cast<unsigned long long>(bh.step),
-                                      "pc", static_cast<unsigned long long>(bh.pc),
-                                      "regs", bh_regs);
-      PyList_SET_ITEM(bphs, static_cast<Py_ssize_t>(i), bitem);
-    }
-
-    return Py_BuildValue(
-        "{s:O,s:K,s:K,s:N,s:N,s:N,s:N,s:N,s:N,s:s}",
-        "halted_cleanly", res.halted_cleanly ? Py_True : Py_False,
-        "insns_executed", static_cast<unsigned long long>(res.insns_executed),
-        "final_pc", static_cast<unsigned long long>(res.final_pc),
-        "final_regs", fregs,
-        "executed_pcs", pcs,
-        "observed_indirect_edges", edges,
-        "snapshots", snaps,
-        "mem_writes", mws,
-        "bp_hits", bphs,
-        "error", res.error.c_str());
+  return Py_BuildValue("{s:O,s:K,s:K,s:N,s:N,s:N,s:N,s:N,s:N,s:s}", "halted_cleanly",
+                       res.halted_cleanly ? Py_True : Py_False, "insns_executed",
+                       static_cast<unsigned long long>(res.insns_executed), "final_pc",
+                       static_cast<unsigned long long>(res.final_pc), "final_regs", fregs, "executed_pcs", pcs,
+                       "observed_indirect_edges", edges, "snapshots", snaps, "mem_writes", mws, "bp_hits", bphs,
+                       "error", res.error.c_str());
   KARYO_PY_CATCH
 }
 
@@ -1365,8 +1305,8 @@ PyObject* py_project_show_disassembly(PyObject*, PyObject* args) {
     if (!ov) return nullptr;
   }
   KARYO_PY_TRY
-    std::string s = proj->show_disassembly(va, max_insns, cfg_mode != 0, show_bytes != 0, ov.get());
-    return PyUnicode_FromStringAndSize(s.data(), static_cast<Py_ssize_t>(s.size()));
+  std::string s = proj->show_disassembly(va, max_insns, cfg_mode != 0, show_bytes != 0, ov.get());
+  return PyUnicode_FromStringAndSize(s.data(), static_cast<Py_ssize_t>(s.size()));
   KARYO_PY_CATCH
 }
 
@@ -1378,9 +1318,11 @@ PyObject* py_overlay_find_bytes(PyObject*, PyObject* args) {
   unsigned long max_hits = 4096;
   if (!PyArg_ParseTuple(args, "Oy*|OOk", &cap, &buf, &start_va_obj, &end_va_obj, &max_hits)) return nullptr;
   auto ov = unwrap_shared<karyo::OverlayMap>(cap, kOverlayCap);
-  if (!ov) { PyBuffer_Release(&buf); return nullptr; }
-  std::vector<uint8_t> pattern(static_cast<const uint8_t*>(buf.buf),
-                              static_cast<const uint8_t*>(buf.buf) + buf.len);
+  if (!ov) {
+    PyBuffer_Release(&buf);
+    return nullptr;
+  }
+  std::vector<uint8_t> pattern(static_cast<const uint8_t*>(buf.buf), static_cast<const uint8_t*>(buf.buf) + buf.len);
   PyBuffer_Release(&buf);
   std::optional<karyo::VA> start_va;
   if (start_va_obj != Py_None) {
@@ -1393,12 +1335,12 @@ PyObject* py_overlay_find_bytes(PyObject*, PyObject* args) {
     if (PyErr_Occurred()) return nullptr;
   }
   KARYO_PY_TRY
-    auto hits = ov->find_bytes(pattern, start_va, end_va, max_hits);
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(hits.size()));
-    for (size_t i = 0; i < hits.size(); ++i) {
-      PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), PyLong_FromUnsignedLongLong(hits[i]));
-    }
-    return list;
+  auto hits = ov->find_bytes(pattern, start_va, end_va, max_hits);
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(hits.size()));
+  for (size_t i = 0; i < hits.size(); ++i) {
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), PyLong_FromUnsignedLongLong(hits[i]));
+  }
+  return list;
   KARYO_PY_CATCH
 }
 
@@ -1424,12 +1366,12 @@ PyObject* py_overlay_find_pattern(PyObject*, PyObject* args) {
     if (PyErr_Occurred()) return nullptr;
   }
   KARYO_PY_TRY
-    auto hits = ov->find_pattern(pattern_str ? pattern_str : "", start_va, end_va, max_hits);
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(hits.size()));
-    for (size_t i = 0; i < hits.size(); ++i) {
-      PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), PyLong_FromUnsignedLongLong(hits[i]));
-    }
-    return list;
+  auto hits = ov->find_pattern(pattern_str ? pattern_str : "", start_va, end_va, max_hits);
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(hits.size()));
+  for (size_t i = 0; i < hits.size(); ++i) {
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), PyLong_FromUnsignedLongLong(hits[i]));
+  }
+  return list;
   KARYO_PY_CATCH
 }
 
@@ -1443,7 +1385,8 @@ PyObject* py_module_promote_memory_arena(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    return PyLong_FromUnsignedLong(m->promote_memory_arena(base_va, static_cast<uint32_t>(size), name ? name : "karyo_arena", zero_init != 0));
+  return PyLong_FromUnsignedLong(
+      m->promote_memory_arena(base_va, static_cast<uint32_t>(size), name ? name : "karyo_arena", zero_init != 0));
   KARYO_PY_CATCH
 }
 
@@ -1453,7 +1396,7 @@ PyObject* py_module_cleanup_split_phis(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    return PyLong_FromUnsignedLong(m->cleanup_split_phis());
+  return PyLong_FromUnsignedLong(m->cleanup_split_phis());
   KARYO_PY_CATCH
 }
 
@@ -1498,7 +1441,7 @@ std::shared_ptr<karyo::StateExpr> parse_state_expr(PyObject* d) {
 }
 
 constexpr const char* kStateViewCap = "karyo.ConcolicStateView";
-} // namespace
+}  // namespace
 
 PyObject* py_state_view_read_reg(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
@@ -1507,9 +1450,9 @@ PyObject* py_state_view_read_reg(PyObject*, PyObject* args) {
   auto* view = static_cast<const karyo::ConcolicStateView*>(PyCapsule_GetPointer(cap, kStateViewCap));
   if (!view) return nullptr;
   KARYO_PY_TRY
-    auto val = view->read_reg(reg_name ? reg_name : "");
-    if (!val) Py_RETURN_NONE;
-    return PyLong_FromUnsignedLongLong(*val);
+  auto val = view->read_reg(reg_name ? reg_name : "");
+  if (!val) Py_RETURN_NONE;
+  return PyLong_FromUnsignedLongLong(*val);
   KARYO_PY_CATCH
 }
 
@@ -1521,9 +1464,9 @@ PyObject* py_state_view_read_mem(PyObject*, PyObject* args) {
   auto* view = static_cast<const karyo::ConcolicStateView*>(PyCapsule_GetPointer(cap, kStateViewCap));
   if (!view) return nullptr;
   KARYO_PY_TRY
-    auto val = view->read_mem(va, static_cast<uint32_t>(size));
-    if (!val) Py_RETURN_NONE;
-    return PyLong_FromUnsignedLongLong(*val);
+  auto val = view->read_mem(va, static_cast<uint32_t>(size));
+  if (!val) Py_RETURN_NONE;
+  return PyLong_FromUnsignedLongLong(*val);
   KARYO_PY_CATCH
 }
 
@@ -1531,16 +1474,31 @@ namespace {
 bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opts) {
   if (!cfg_dict || !PyDict_Check(cfg_dict)) return true;
   if (PyObject* ev = PyDict_GetItemString(cfg_dict, "entry_va")) opts.entry_va = PyLong_AsUnsignedLongLong(ev);
-  if (PyObject* fn = PyDict_GetItemString(cfg_dict, "func_name"); fn && PyUnicode_Check(fn)) opts.func_name = PyUnicode_AsUTF8(fn);
+  if (PyObject* fn = PyDict_GetItemString(cfg_dict, "func_name"); fn && PyUnicode_Check(fn))
+    opts.func_name = PyUnicode_AsUTF8(fn);
   if (PyObject* fs = PyDict_GetItemString(cfg_dict, "fresh_stack")) opts.fresh_stack = PyObject_IsTrue(fs);
   if (PyObject* sb = PyDict_GetItemString(cfg_dict, "stack_base")) opts.stack_base = PyLong_AsUnsignedLongLong(sb);
   if (PyObject* st = PyDict_GetItemString(cfg_dict, "stack_top")) opts.stack_top = PyLong_AsUnsignedLongLong(st);
   if (PyObject* sv = PyDict_GetItemString(cfg_dict, "sentinel_va")) opts.sentinel_va = PyLong_AsUnsignedLongLong(sv);
   if (PyObject* tb = PyDict_GetItemString(cfg_dict, "teb_base")) opts.teb_base = PyLong_AsUnsignedLongLong(tb);
-  if (PyObject* na = PyDict_GetItemString(cfg_dict, "num_args")) opts.num_args = static_cast<uint32_t>(PyLong_AsUnsignedLong(na));
-  if (PyObject* sc = PyDict_GetItemString(cfg_dict, "symbolic_caller_stack_args")) opts.symbolic_caller_stack_args = PyObject_IsTrue(sc);
-  if (PyObject* mn = PyDict_GetItemString(cfg_dict, "max_nodes")) opts.max_nodes = static_cast<uint32_t>(PyLong_AsUnsignedLong(mn));
-  if (PyObject* mr = PyDict_GetItemString(cfg_dict, "max_node_revisits")) opts.max_node_revisits = static_cast<uint32_t>(PyLong_AsUnsignedLong(mr));
+  if (PyObject* na = PyDict_GetItemString(cfg_dict, "num_args"))
+    opts.num_args = static_cast<uint32_t>(PyLong_AsUnsignedLong(na));
+  if (PyObject* snar = PyDict_GetItemString(cfg_dict, "symbolic_non_arg_regs"))
+    opts.symbolic_non_arg_regs = PyObject_IsTrue(snar);
+  if (PyObject* sc = PyDict_GetItemString(cfg_dict, "symbolic_caller_stack_args"))
+    opts.symbolic_caller_stack_args = PyObject_IsTrue(sc);
+  if (PyObject* wiu = PyDict_GetItemString(cfg_dict, "writable_image_unknown"))
+    opts.writable_image_unknown = PyObject_IsTrue(wiu);
+  if (PyObject* ssiw = PyDict_GetItemString(cfg_dict, "symbolic_store_invalidates_writable"))
+    opts.symbolic_store_invalidates_writable = PyObject_IsTrue(ssiw);
+  if (PyObject* mn = PyDict_GetItemString(cfg_dict, "max_nodes"))
+    opts.max_nodes = static_cast<uint32_t>(PyLong_AsUnsignedLong(mn));
+  if (PyObject* mr = PyDict_GetItemString(cfg_dict, "max_node_revisits"))
+    opts.max_node_revisits = static_cast<uint32_t>(PyLong_AsUnsignedLong(mr));
+  if (PyObject* mns = PyDict_GetItemString(cfg_dict, "max_node_splits"))
+    opts.max_node_splits = static_cast<uint32_t>(PyLong_AsUnsignedLong(mns));
+  if (PyObject* mcli = PyDict_GetItemString(cfg_dict, "max_concrete_loop_iters"))
+    opts.max_concrete_loop_iters = static_cast<uint32_t>(PyLong_AsUnsignedLong(mcli));
   if (PyObject* opt = PyDict_GetItemString(cfg_dict, "optimize")) opts.optimize = PyObject_IsTrue(opt);
   if (PyObject* cmba = PyDict_GetItemString(cfg_dict, "run_cobra_mba")) opts.run_cobra_mba = PyObject_IsTrue(cmba);
   if (PyObject* fscc = PyDict_GetItemString(cfg_dict, "fork_on_setcc")) opts.fork_on_setcc = PyObject_IsTrue(fscc);
@@ -1578,8 +1536,10 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
     if (PyObject* trr = PyDict_GetItemString(nk, "track_rsp_in_ranges")) {
       if (!parse_va_pairs(trr, opts.node_key.track_rsp_in_ranges)) return false;
     }
-    if (PyObject* tr = PyDict_GetItemString(nk, "track_rsp_always")) opts.node_key.track_rsp_always = PyObject_IsTrue(tr);
-    if (PyObject* ht = PyDict_GetItemString(nk, "hash_tos_in_vm_ranges")) opts.node_key.hash_tos_in_vm_ranges = PyObject_IsTrue(ht);
+    if (PyObject* tr = PyDict_GetItemString(nk, "track_rsp_always"))
+      opts.node_key.track_rsp_always = PyObject_IsTrue(tr);
+    if (PyObject* ht = PyDict_GetItemString(nk, "hash_tos_in_vm_ranges"))
+      opts.node_key.hash_tos_in_vm_ranges = PyObject_IsTrue(ht);
     if (PyObject* ke = PyDict_GetItemString(nk, "key_exprs"); ke && PySequence_Check(ke)) {
       PyObject* it = PyObject_GetIter(ke);
       PyObject* item = nullptr;
@@ -1592,7 +1552,8 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
     if (PyObject* dr = PyDict_GetItemString(nk, "dispatcher_ranges")) {
       if (!parse_va_pairs(dr, opts.node_key.dispatcher_ranges)) return false;
     }
-    if (PyObject* dsw = PyDict_GetItemString(nk, "dispatcher_stack_window")) opts.node_key.dispatcher_stack_window = PyLong_AsUnsignedLongLong(dsw);
+    if (PyObject* dsw = PyDict_GetItemString(nk, "dispatcher_stack_window"))
+      opts.node_key.dispatcher_stack_window = PyLong_AsUnsignedLongLong(dsw);
     if (PyObject* dsvr = PyDict_GetItemString(nk, "dispatcher_stack_value_ranges")) {
       if (!parse_va_pairs(dsvr, opts.node_key.dispatcher_stack_value_ranges)) return false;
     }
@@ -1600,10 +1561,12 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
     PyObject* ck = PyDict_GetItemString(nk, "custom_key_fn");
     if (ck && ck != Py_None && PyCallable_Check(ck)) {
       auto holder = make_gil_py_holder(ck);
-      opts.node_key.custom_key_fn = [holder](const karyo::ConcolicStateView& view, karyo::VA next_va, uint64_t default_ctx) -> uint64_t {
+      opts.node_key.custom_key_fn = [holder](const karyo::ConcolicStateView& view, karyo::VA next_va,
+                                             uint64_t default_ctx) -> uint64_t {
         PyGILState_STATE gstate = PyGILState_Ensure();
         PyObject* v_cap = PyCapsule_New(const_cast<karyo::ConcolicStateView*>(&view), kStateViewCap, nullptr);
-        PyObject* cargs = Py_BuildValue("(OKK)", v_cap, static_cast<unsigned long long>(next_va), static_cast<unsigned long long>(default_ctx));
+        PyObject* cargs = Py_BuildValue("(OKK)", v_cap, static_cast<unsigned long long>(next_va),
+                                        static_cast<unsigned long long>(default_ctx));
         PyObject* res = PyObject_CallObject(holder.get(), cargs);
         Py_DECREF(cargs);
         Py_DECREF(v_cap);
@@ -1626,8 +1589,10 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
   }
 
   if (PyObject* cb = PyDict_GetItemString(cfg_dict, "call_boundary"); cb && PyDict_Check(cb)) {
-    if (PyObject* ev = PyDict_GetItemString(cb, "entry_va")) opts.call_boundary.entry_va = PyLong_AsUnsignedLongLong(ev);
-    if (PyObject* eev = PyDict_GetItemString(cb, "entry_end_va")) opts.call_boundary.entry_end_va = PyLong_AsUnsignedLongLong(eev);
+    if (PyObject* ev = PyDict_GetItemString(cb, "entry_va"))
+      opts.call_boundary.entry_va = PyLong_AsUnsignedLongLong(ev);
+    if (PyObject* eev = PyDict_GetItemString(cb, "entry_end_va"))
+      opts.call_boundary.entry_end_va = PyLong_AsUnsignedLongLong(eev);
     if (PyObject* vmr = PyDict_GetItemString(cb, "vm_ranges")) {
       if (!parse_va_pairs(vmr, opts.call_boundary.vm_ranges)) return false;
     }
@@ -1639,6 +1604,15 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
       PyObject* item = nullptr;
       while (it && (item = PyIter_Next(it)) != nullptr) {
         opts.call_boundary.noop_vas.insert(PyLong_AsUnsignedLongLong(item));
+        Py_DECREF(item);
+      }
+      Py_XDECREF(it);
+    }
+    if (PyObject* nrvas = PyDict_GetItemString(cb, "noreturn_vas"); nrvas && PySequence_Check(nrvas)) {
+      PyObject* it = PyObject_GetIter(nrvas);
+      PyObject* item = nullptr;
+      while (it && (item = PyIter_Next(it)) != nullptr) {
+        opts.call_boundary.noreturn_vas.insert(PyLong_AsUnsignedLongLong(item));
         Py_DECREF(item);
       }
       Py_XDECREF(it);
@@ -1664,14 +1638,30 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
       PyObject *k, *v;
       Py_ssize_t pos = 0;
       while (PyDict_Next(fs, &pos, &k, &v)) {
-        opts.call_boundary.force_succ[PyLong_AsUnsignedLongLong(k)] = PyLong_AsUnsignedLongLong(v);
+        karyo::VA kva = PyLong_AsUnsignedLongLong(k);
+        std::vector<karyo::VA> tgts;
+        if (PyLong_Check(v)) {
+          tgts.push_back(PyLong_AsUnsignedLongLong(v));
+        } else if (PySequence_Check(v)) {
+          Py_ssize_t n = PySequence_Size(v);
+          for (Py_ssize_t i = 0; i < n; ++i) {
+            PyObject* item = PySequence_GetItem(v, i);
+            if (item) {
+              tgts.push_back(PyLong_AsUnsignedLongLong(item));
+              Py_DECREF(item);
+            }
+          }
+        }
+        if (!tgts.empty()) opts.call_boundary.force_succ[kva] = std::move(tgts);
       }
     }
-    if (PyObject* sop = PyDict_GetItemString(cb, "stack_out_param_sync_bytes")) opts.call_boundary.stack_out_param_sync_bytes = PyLong_AsUnsignedLongLong(sop);
+    if (PyObject* sop = PyDict_GetItemString(cb, "stack_out_param_sync_bytes"))
+      opts.call_boundary.stack_out_param_sync_bytes = PyLong_AsUnsignedLongLong(sop);
     PyObject* cc = PyDict_GetItemString(cb, "custom_call_fn");
     if (cc && cc != Py_None && PyCallable_Check(cc)) {
       auto holder = make_gil_py_holder(cc);
-      opts.call_boundary.custom_call_fn = [holder](const karyo::ConcolicStateView& view, karyo::VA target_va) -> std::optional<std::pair<std::string, int>> {
+      opts.call_boundary.custom_call_effect_fn = [holder](const karyo::ConcolicStateView& view,
+                                                          karyo::VA target_va) -> std::optional<karyo::CallEffect> {
         PyGILState_STATE gstate = PyGILState_Ensure();
         PyObject* v_cap = PyCapsule_New(const_cast<karyo::ConcolicStateView*>(&view), kStateViewCap, nullptr);
         PyObject* cargs = Py_BuildValue("(OK)", v_cap, static_cast<unsigned long long>(target_va));
@@ -1683,15 +1673,57 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
           PyGILState_Release(gstate);
           throw std::runtime_error("Python exception in CallBoundarySpec.custom_call_fn");
         }
-        std::optional<std::pair<std::string, int>> ret;
-        if (res != Py_None && PyTuple_Check(res) && PyTuple_Size(res) == 2) {
-          PyObject* s_obj = PyTuple_GetItem(res, 0);
-          PyObject* a_obj = PyTuple_GetItem(res, 1);
-          if (PyUnicode_Check(s_obj)) {
-            std::string sym = PyUnicode_AsUTF8(s_obj);
-            int arity = static_cast<int>(PyLong_AsLong(a_obj));
-            ret = std::make_pair(sym, arity);
+        std::optional<karyo::CallEffect> ret;
+        if (res != Py_None) {
+          if (PyDict_Check(res)) {
+            karyo::CallEffect ce;
+            if (PyObject* s = PyDict_GetItemString(res, "symbol_name"); s && PyUnicode_Check(s)) {
+              ce.symbol_name = PyUnicode_AsUTF8(s);
+            }
+            if (PyObject* a = PyDict_GetItemString(res, "arity")) {
+              ce.arity = static_cast<int>(PyLong_AsLong(a));
+            }
+            if (PyObject* p = PyDict_GetItemString(res, "stdcall_pop_bytes")) {
+              ce.stdcall_pop_bytes = static_cast<uint32_t>(PyLong_AsUnsignedLong(p));
+            }
+            if (PyObject* nr = PyDict_GetItemString(res, "is_noreturn")) {
+              ce.is_noreturn = PyObject_IsTrue(nr);
+            }
+            if (PyObject* cw = PyDict_GetItemString(res, "clobber_writable_image")) {
+              ce.clobber_writable_image = PyObject_IsTrue(cw);
+            }
+            if (PyObject* cr = PyDict_GetItemString(res, "clobber_ranges")) {
+              parse_va_pairs(cr, ce.clobber_ranges);
+            }
+            if (PyObject* pr = PyDict_GetItemString(res, "preserved_regs"); pr && PySequence_Check(pr)) {
+              PyObject* it = PyObject_GetIter(pr);
+              PyObject* item = nullptr;
+              while (it && (item = PyIter_Next(it)) != nullptr) {
+                if (PyUnicode_Check(item)) ce.preserved_regs.emplace_back(PyUnicode_AsUTF8(item));
+                Py_DECREF(item);
+              }
+              Py_XDECREF(it);
+            }
+            if (!ce.symbol_name.empty()) ret = std::move(ce);
+          } else if (PyTuple_Check(res) && PyTuple_Size(res) >= 2) {
+            PyObject* s_obj = PyTuple_GetItem(res, 0);
+            PyObject* a_obj = PyTuple_GetItem(res, 1);
+            if (PyUnicode_Check(s_obj)) {
+              karyo::CallEffect ce;
+              ce.symbol_name = PyUnicode_AsUTF8(s_obj);
+              ce.arity = static_cast<int>(PyLong_AsLong(a_obj));
+              if (PyTuple_Size(res) >= 3) {
+                ce.stdcall_pop_bytes = static_cast<uint32_t>(PyLong_AsUnsignedLong(PyTuple_GetItem(res, 2)));
+              }
+              ret = std::move(ce);
+            }
           }
+        }
+        if (PyErr_Occurred()) {
+          PyErr_Print();
+          Py_DECREF(res);
+          PyGILState_Release(gstate);
+          throw std::runtime_error("Python exception parsing CallBoundarySpec.custom_call_fn result");
         }
         Py_DECREF(res);
         PyGILState_Release(gstate);
@@ -1704,14 +1736,41 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
 
 PyObject* concolic_report_to_pydict(karyo::ConcolicReport&& rep) {
   PyObject* mod_cap = wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(rep.module)), kModuleCap);
-  return Py_BuildValue("{s:N,s:k,s:k,s:k,s:k,s:k,s:O}",
-                       "module", mod_cap,
-                       "nodes_emitted", static_cast<unsigned long>(rep.nodes_emitted),
-                       "unique_vstates", static_cast<unsigned long>(rep.unique_vstates),
-                       "external_calls", static_cast<unsigned long>(rep.external_calls),
-                       "vm_exits", static_cast<unsigned long>(rep.vm_exits),
-                       "merge_widens", static_cast<unsigned long>(rep.merge_widens),
-                       "vip_symbolized", rep.vip_symbolized ? Py_True : Py_False);
+  PyObject* places_list = PyList_New(static_cast<Py_ssize_t>(rep.places.size()));
+  for (size_t i = 0; i < rep.places.size(); ++i) {
+    const auto& p = rep.places[i];
+    PyList_SET_ITEM(places_list, static_cast<Py_ssize_t>(i),
+                    Py_BuildValue("{s:K,s:K,s:K,s:K,s:I,s:I}", "addr", static_cast<unsigned long long>(p.addr), "vpc",
+                                  static_cast<unsigned long long>(p.vpc), "rsp", static_cast<unsigned long long>(p.rsp),
+                                  "state_hash", static_cast<unsigned long long>(p.state_hash), "split_id",
+                                  static_cast<unsigned int>(p.split_id), "revisit_count",
+                                  static_cast<unsigned int>(p.revisit_count)));
+  }
+  PyObject* edges_list = PyList_New(static_cast<Py_ssize_t>(rep.edges.size()));
+  for (size_t i = 0; i < rep.edges.size(); ++i) {
+    PyList_SET_ITEM(edges_list, static_cast<Py_ssize_t>(i),
+                    Py_BuildValue("(II)", static_cast<unsigned int>(rep.edges[i].first),
+                                  static_cast<unsigned int>(rep.edges[i].second)));
+  }
+  PyObject* unres_list = PyList_New(static_cast<Py_ssize_t>(rep.unresolved_sites.size()));
+  for (size_t i = 0; i < rep.unresolved_sites.size(); ++i) {
+    const auto& u = rep.unresolved_sites[i];
+    PyList_SET_ITEM(unres_list, static_cast<Py_ssize_t>(i),
+                    Py_BuildValue("{s:K,s:K,s:s}", "block_va", static_cast<unsigned long long>(u.block_va), "vpc",
+                                  static_cast<unsigned long long>(u.vpc), "kind", u.kind.c_str()));
+  }
+  return Py_BuildValue(
+      "{s:N,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:O,s:K,s:K,s:N,s:N,s:N}", "module", mod_cap, "nodes_emitted",
+      static_cast<unsigned long>(rep.nodes_emitted), "unique_nodes", static_cast<unsigned long>(rep.unique_nodes),
+      "unique_vstates", static_cast<unsigned long>(rep.unique_vstates), "external_calls",
+      static_cast<unsigned long>(rep.external_calls), "vm_exits", static_cast<unsigned long>(rep.vm_exits),
+      "merge_widens", static_cast<unsigned long>(rep.merge_widens), "fastfails",
+      static_cast<unsigned long>(rep.fastfails), "split_cap_hits", static_cast<unsigned long>(rep.split_cap_hits),
+      "revisit_cap_hits", static_cast<unsigned long>(rep.revisit_cap_hits), "max_nodes_hits",
+      static_cast<unsigned long>(rep.max_nodes_hits), "vip_symbolized", rep.vip_symbolized ? Py_True : Py_False,
+      "first_vip_lost_va", static_cast<unsigned long long>(rep.first_vip_lost_va), "first_rsp_lost_va",
+      static_cast<unsigned long long>(rep.first_rsp_lost_va), "places", places_list, "edges", edges_list,
+      "unresolved_sites", unres_list);
 }
 }  // namespace
 
@@ -1732,8 +1791,8 @@ PyObject* py_project_explore_concolic(PyObject*, PyObject* args) {
   if (!parse_concolic_options_dict(cfg_dict, opts)) return nullptr;
 
   KARYO_PY_TRY
-    auto rep = proj->explore_concolic(opts, ov.get());
-    return concolic_report_to_pydict(std::move(rep));
+  auto rep = proj->explore_concolic(opts, ov.get());
+  return concolic_report_to_pydict(std::move(rep));
   KARYO_PY_CATCH
 }
 
@@ -1768,20 +1827,15 @@ PyObject* py_project_explore_concolic_batch(PyObject*, PyObject* args) {
   if (PyErr_Occurred()) return nullptr;
 
   KARYO_PY_TRY
-    std::vector<karyo::ConcolicReport> reps;
-    Py_BEGIN_ALLOW_THREADS
-    try {
-      reps = proj->explore_concolic_batch(batch_opts, ov.get());
-    } catch (...) {
-      Py_BLOCK_THREADS
-      throw;
-    }
-    Py_END_ALLOW_THREADS
-    PyObject* list = PyList_New(static_cast<Py_ssize_t>(reps.size()));
-    for (size_t i = 0; i < reps.size(); ++i) {
-      PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), concolic_report_to_pydict(std::move(reps[i])));
-    }
-    return list;
+  std::vector<karyo::ConcolicReport> reps;
+  Py_BEGIN_ALLOW_THREADS try { reps = proj->explore_concolic_batch(batch_opts, ov.get()); } catch (...) {
+    Py_BLOCK_THREADS throw;
+  }
+  Py_END_ALLOW_THREADS PyObject* list = PyList_New(static_cast<Py_ssize_t>(reps.size()));
+  for (size_t i = 0; i < reps.size(); ++i) {
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), concolic_report_to_pydict(std::move(reps[i])));
+  }
+  return list;
   KARYO_PY_CATCH
 }
 
@@ -1794,23 +1848,19 @@ PyObject* py_project_differential_test_patched(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    auto r = proj->differential_test_patched(va, patched_path, static_cast<uint32_t>(num_vectors));
-    PyObject* fin = PyDict_New();
-    for (const auto& [k, v] : r.failing_input) {
-      PyObject* pv = PyLong_FromUnsignedLongLong(v);
-      PyDict_SetItemString(fin, k.c_str(), pv);
-      Py_DECREF(pv);
-    }
-    return Py_BuildValue(
-        "{s:O,s:k,s:K,s:K,s:N,s:K,s:K,s:s}",
-        "passed", r.passed ? Py_True : Py_False,
-        "vectors_tested", static_cast<unsigned long>(r.vectors_tested),
-        "total_insns_a", static_cast<unsigned long long>(r.total_insns_a),
-        "total_insns_b", static_cast<unsigned long long>(r.total_insns_b),
-        "failing_input", fin,
-        "expected_ret", static_cast<unsigned long long>(r.expected_ret),
-        "actual_ret", static_cast<unsigned long long>(r.actual_ret),
-        "reason", r.reason.c_str());
+  auto r = proj->differential_test_patched(va, patched_path, static_cast<uint32_t>(num_vectors));
+  PyObject* fin = PyDict_New();
+  for (const auto& [k, v] : r.failing_input) {
+    PyObject* pv = PyLong_FromUnsignedLongLong(v);
+    PyDict_SetItemString(fin, k.c_str(), pv);
+    Py_DECREF(pv);
+  }
+  return Py_BuildValue("{s:O,s:k,s:K,s:K,s:N,s:K,s:K,s:s}", "passed", r.passed ? Py_True : Py_False, "vectors_tested",
+                       static_cast<unsigned long>(r.vectors_tested), "total_insns_a",
+                       static_cast<unsigned long long>(r.total_insns_a), "total_insns_b",
+                       static_cast<unsigned long long>(r.total_insns_b), "failing_input", fin, "expected_ret",
+                       static_cast<unsigned long long>(r.expected_ret), "actual_ret",
+                       static_cast<unsigned long long>(r.actual_ret), "reason", r.reason.c_str());
   KARYO_PY_CATCH
 }
 
@@ -1823,8 +1873,8 @@ PyObject* py_project_verify_by_emulation(PyObject*, PyObject* args) {
   int use_raw_shim = 0;
   int stub_iat = 1;
   unsigned long max_insns = 100000;
-  if (!PyArg_ParseTuple(args, "OK|OOsiiK", &cap, &va, &cases_obj, &cand_mod_obj, &patched_path,
-                        &use_raw_shim, &stub_iat, &max_insns)) {
+  if (!PyArg_ParseTuple(args, "OK|OOsiiK", &cap, &va, &cases_obj, &cand_mod_obj, &patched_path, &use_raw_shim,
+                        &stub_iat, &max_insns)) {
     return nullptr;
   }
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
@@ -1851,7 +1901,11 @@ PyObject* py_project_verify_by_emulation(PyObject*, PyObject* args) {
       karyo::EmulationInputCase ic;
       if (PyObject* a_seq = PyDict_GetItemString(item, "args"); a_seq && a_seq != Py_None) {
         PyObject* a_it = PyObject_GetIter(a_seq);
-        if (!a_it) { Py_DECREF(item); Py_DECREF(iter); return nullptr; }
+        if (!a_it) {
+          Py_DECREF(item);
+          Py_DECREF(iter);
+          return nullptr;
+        }
         PyObject* av = nullptr;
         while ((av = PyIter_Next(a_it)) != nullptr) {
           karyo::EmulationArg ea;
@@ -1860,39 +1914,54 @@ PyObject* py_project_verify_by_emulation(PyObject*, PyObject* args) {
             char* bptr = nullptr;
             Py_ssize_t blen = 0;
             PyBytes_AsStringAndSize(av, &bptr, &blen);
-            ea.buffer.assign(reinterpret_cast<const uint8_t*>(bptr),
-                             reinterpret_cast<const uint8_t*>(bptr) + blen);
+            ea.buffer.assign(reinterpret_cast<const uint8_t*>(bptr), reinterpret_cast<const uint8_t*>(bptr) + blen);
           } else if (PyByteArray_Check(av)) {
             ea.is_buffer = true;
             const char* bptr = PyByteArray_AsString(av);
             Py_ssize_t blen = PyByteArray_Size(av);
-            ea.buffer.assign(reinterpret_cast<const uint8_t*>(bptr),
-                             reinterpret_cast<const uint8_t*>(bptr) + blen);
+            ea.buffer.assign(reinterpret_cast<const uint8_t*>(bptr), reinterpret_cast<const uint8_t*>(bptr) + blen);
           } else {
             ea.is_buffer = false;
             ea.scalar = PyLong_AsUnsignedLongLongMask(av);
           }
           Py_DECREF(av);
-          if (PyErr_Occurred()) { Py_DECREF(a_it); Py_DECREF(item); Py_DECREF(iter); return nullptr; }
+          if (PyErr_Occurred()) {
+            Py_DECREF(a_it);
+            Py_DECREF(item);
+            Py_DECREF(iter);
+            return nullptr;
+          }
           ic.args.push_back(std::move(ea));
         }
         Py_DECREF(a_it);
       }
 
       if (PyObject* r_d = PyDict_GetItemString(item, "regs")) {
-        if (!parse_reg_dict(r_d, ic.regs)) { Py_DECREF(item); Py_DECREF(iter); return nullptr; }
+        if (!parse_reg_dict(r_d, ic.regs)) {
+          Py_DECREF(item);
+          Py_DECREF(iter);
+          return nullptr;
+        }
       }
 
       if (PyObject* sa_seq = PyDict_GetItemString(item, "stack_args"); sa_seq && sa_seq != Py_None) {
         PyObject* sa_it = PyObject_GetIter(sa_seq);
-        if (!sa_it) { Py_DECREF(item); Py_DECREF(iter); return nullptr; }
+        if (!sa_it) {
+          Py_DECREF(item);
+          Py_DECREF(iter);
+          return nullptr;
+        }
         PyObject* sv = nullptr;
         while ((sv = PyIter_Next(sa_it)) != nullptr) {
           ic.stack_args.push_back(PyLong_AsUnsignedLongLongMask(sv));
           Py_DECREF(sv);
         }
         Py_DECREF(sa_it);
-        if (PyErr_Occurred()) { Py_DECREF(item); Py_DECREF(iter); return nullptr; }
+        if (PyErr_Occurred()) {
+          Py_DECREF(item);
+          Py_DECREF(iter);
+          return nullptr;
+        }
       }
 
       if (PyObject* m_d = PyDict_GetItemString(item, "mem"); m_d && m_d != Py_None && PyDict_Check(m_d)) {
@@ -1906,8 +1975,7 @@ PyObject* py_project_verify_by_emulation(PyObject*, PyObject* args) {
             Py_DECREF(iter);
             return nullptr;
           }
-          ic.mem[mva].assign(static_cast<const uint8_t*>(mbuf.buf),
-                             static_cast<const uint8_t*>(mbuf.buf) + mbuf.len);
+          ic.mem[mva].assign(static_cast<const uint8_t*>(mbuf.buf), static_cast<const uint8_t*>(mbuf.buf) + mbuf.len);
           PyBuffer_Release(&mbuf);
         }
       }
@@ -1927,25 +1995,20 @@ PyObject* py_project_verify_by_emulation(PyObject*, PyObject* args) {
   }
 
   KARYO_PY_TRY
-    auto r = proj->verify_by_emulation(va, cases, cand_mod.get(),
-                                       patched_path ? patched_path : "",
-                                       use_raw_shim != 0, stub_iat != 0, max_insns);
-    PyObject* fin = PyDict_New();
-    for (const auto& [k, v] : r.failing_input) {
-      PyObject* pv = PyLong_FromUnsignedLongLong(v);
-      PyDict_SetItemString(fin, k.c_str(), pv);
-      Py_DECREF(pv);
-    }
-    return Py_BuildValue(
-        "{s:O,s:k,s:K,s:K,s:N,s:K,s:K,s:s}",
-        "passed", r.passed ? Py_True : Py_False,
-        "vectors_tested", static_cast<unsigned long>(r.vectors_tested),
-        "total_insns_a", static_cast<unsigned long long>(r.total_insns_a),
-        "total_insns_b", static_cast<unsigned long long>(r.total_insns_b),
-        "failing_input", fin,
-        "expected_ret", static_cast<unsigned long long>(r.expected_ret),
-        "actual_ret", static_cast<unsigned long long>(r.actual_ret),
-        "reason", r.reason.c_str());
+  auto r = proj->verify_by_emulation(va, cases, cand_mod.get(), patched_path ? patched_path : "", use_raw_shim != 0,
+                                     stub_iat != 0, max_insns);
+  PyObject* fin = PyDict_New();
+  for (const auto& [k, v] : r.failing_input) {
+    PyObject* pv = PyLong_FromUnsignedLongLong(v);
+    PyDict_SetItemString(fin, k.c_str(), pv);
+    Py_DECREF(pv);
+  }
+  return Py_BuildValue("{s:O,s:k,s:K,s:K,s:N,s:K,s:K,s:s}", "passed", r.passed ? Py_True : Py_False, "vectors_tested",
+                       static_cast<unsigned long>(r.vectors_tested), "total_insns_a",
+                       static_cast<unsigned long long>(r.total_insns_a), "total_insns_b",
+                       static_cast<unsigned long long>(r.total_insns_b), "failing_input", fin, "expected_ret",
+                       static_cast<unsigned long long>(r.expected_ret), "actual_ret",
+                       static_cast<unsigned long long>(r.actual_ret), "reason", r.reason.c_str());
   KARYO_PY_CATCH
 }
 
@@ -1956,8 +2019,7 @@ PyObject* py_z3_verify_equiv(PyObject*, PyObject* args) {
   unsigned long fuzz_rounds = 64;
   unsigned long timeout_ms = 5000;
   unsigned long max_loop_iters = 4;
-  if (!PyArg_ParseTuple(args, "OO|Okkk", &cap_a, &cap_b, &ov_cap, &fuzz_rounds, &timeout_ms,
-                        &max_loop_iters)) {
+  if (!PyArg_ParseTuple(args, "OO|Okkk", &cap_a, &cap_b, &ov_cap, &fuzz_rounds, &timeout_ms, &max_loop_iters)) {
     return nullptr;
   }
   auto ma = unwrap_shared<karyo::LiftedModule>(cap_a, kModuleCap);
@@ -1969,26 +2031,22 @@ PyObject* py_z3_verify_equiv(PyObject*, PyObject* args) {
     if (!ov) return nullptr;
   }
   KARYO_PY_TRY
-    karyo::EquivOptions opts;
-    opts.fuzz_rounds = static_cast<uint32_t>(fuzz_rounds);
-    opts.timeout_ms = static_cast<uint32_t>(timeout_ms);
-    opts.max_loop_iters = static_cast<uint32_t>(max_loop_iters);
-    opts.overlay = ov.get();
+  karyo::EquivOptions opts;
+  opts.fuzz_rounds = static_cast<uint32_t>(fuzz_rounds);
+  opts.timeout_ms = static_cast<uint32_t>(timeout_ms);
+  opts.max_loop_iters = static_cast<uint32_t>(max_loop_iters);
+  opts.overlay = ov.get();
 
-    auto res = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
-    PyObject* ce_dict = PyDict_New();
-    for (const auto& [k, v] : res.counterexample) {
-      PyObject* py_v = PyLong_FromUnsignedLongLong(v);
-      PyDict_SetItemString(ce_dict, k.c_str(), py_v);
-      Py_DECREF(py_v);
-    }
-    return Py_BuildValue(
-        "{s:s,s:O,s:O,s:N,s:s}",
-        "status", karyo::equiv_status_name(res.status),
-        "equivalent", res.equivalent ? Py_True : Py_False,
-        "fuzz_passed", res.fuzz_passed ? Py_True : Py_False,
-        "counterexample", ce_dict,
-        "reason", res.reason.c_str());
+  auto res = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
+  PyObject* ce_dict = PyDict_New();
+  for (const auto& [k, v] : res.counterexample) {
+    PyObject* py_v = PyLong_FromUnsignedLongLong(v);
+    PyDict_SetItemString(ce_dict, k.c_str(), py_v);
+    Py_DECREF(py_v);
+  }
+  return Py_BuildValue("{s:s,s:O,s:O,s:N,s:s}", "status", karyo::equiv_status_name(res.status), "equivalent",
+                       res.equivalent ? Py_True : Py_False, "fuzz_passed", res.fuzz_passed ? Py_True : Py_False,
+                       "counterexample", ce_dict, "reason", res.reason.c_str());
   KARYO_PY_CATCH
 }
 
@@ -1999,8 +2057,7 @@ PyObject* py_project_resolve_indirect_jumps(PyObject*, PyObject* args) {
   const char* opt_pipeline = "mem2reg,instcombine,dce";
   unsigned long max_iters = 4;
   unsigned long max_targets = 32;
-  if (!PyArg_ParseTuple(args, "OK|Oskk", &cap, &va, &ov_cap, &opt_pipeline, &max_iters,
-                        &max_targets)) {
+  if (!PyArg_ParseTuple(args, "OK|Oskk", &cap, &va, &ov_cap, &opt_pipeline, &max_iters, &max_targets)) {
     return nullptr;
   }
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
@@ -2011,95 +2068,77 @@ PyObject* py_project_resolve_indirect_jumps(PyObject*, PyObject* args) {
     if (!ov) return nullptr;
   }
   KARYO_PY_TRY
-    karyo::LiftOptions lopts;
-    lopts.opt_pipeline = opt_pipeline ? opt_pipeline : "";
-    auto rep = proj->resolve_indirect_jumps(va, ov.get(), lopts, static_cast<uint32_t>(max_iters),
-                                            static_cast<uint32_t>(max_targets));
+  karyo::LiftOptions lopts;
+  lopts.opt_pipeline = opt_pipeline ? opt_pipeline : "";
+  auto rep = proj->resolve_indirect_jumps(va, ov.get(), lopts, static_cast<uint32_t>(max_iters),
+                                          static_cast<uint32_t>(max_targets));
 
-    PyObject* edges_dict = PyDict_New();
-    for (const auto& [insn_va, targets] : rep.resolved_edges) {
-      PyObject* k = PyLong_FromUnsignedLongLong(insn_va);
-      PyObject* tlist = PyList_New(static_cast<Py_ssize_t>(targets.size()));
-      for (size_t i = 0; i < targets.size(); ++i) {
-        PyList_SET_ITEM(tlist, static_cast<Py_ssize_t>(i),
-                        PyLong_FromUnsignedLongLong(targets[i]));
-      }
-      PyDict_SetItem(edges_dict, k, tlist);
-      Py_DECREF(k);
-      Py_DECREF(tlist);
+  PyObject* edges_dict = PyDict_New();
+  for (const auto& [insn_va, targets] : rep.resolved_edges) {
+    PyObject* k = PyLong_FromUnsignedLongLong(insn_va);
+    PyObject* tlist = PyList_New(static_cast<Py_ssize_t>(targets.size()));
+    for (size_t i = 0; i < targets.size(); ++i) {
+      PyList_SET_ITEM(tlist, static_cast<Py_ssize_t>(i), PyLong_FromUnsignedLongLong(targets[i]));
     }
+    PyDict_SetItem(edges_dict, k, tlist);
+    Py_DECREF(k);
+    Py_DECREF(tlist);
+  }
 
-    PyObject* blocks_list = PyList_New(static_cast<Py_ssize_t>(rep.cfg.blocks.size()));
-    Py_ssize_t bi = 0;
-    for (const auto& [_, bb] : rep.cfg.blocks) {
-      PyObject* succs = PyList_New(static_cast<Py_ssize_t>(bb.successors.size()));
-      for (size_t s = 0; s < bb.successors.size(); ++s) {
-        PyList_SET_ITEM(succs, static_cast<Py_ssize_t>(s),
-                        PyLong_FromUnsignedLongLong(bb.successors[s]));
-      }
-      PyObject* insns = PyList_New(static_cast<Py_ssize_t>(bb.instructions.size()));
-      for (size_t j = 0; j < bb.instructions.size(); ++j) {
-        const auto& ii = bb.instructions[j];
-        PyList_SET_ITEM(insns, static_cast<Py_ssize_t>(j),
-                        Py_BuildValue("{s:K,s:B,s:s,s:s}", "va",
-                                      static_cast<unsigned long long>(ii.va), "length", ii.length,
-                                      "mnemonic", ii.mnemonic.c_str(), "text", ii.text.c_str()));
-      }
-      PyList_SET_ITEM(
-          blocks_list, bi++,
-          Py_BuildValue("{s:K,s:K,s:N,s:N,s:O,s:O}", "start_va",
-                        static_cast<unsigned long long>(bb.start_va), "end_va",
-                        static_cast<unsigned long long>(bb.end_va), "instructions", insns,
-                        "successors", succs, "has_indirect_branch",
-                        bb.has_indirect_branch ? Py_True : Py_False, "is_return_block",
-                        bb.is_return_block ? Py_True : Py_False));
+  PyObject* blocks_list = PyList_New(static_cast<Py_ssize_t>(rep.cfg.blocks.size()));
+  Py_ssize_t bi = 0;
+  for (const auto& [_, bb] : rep.cfg.blocks) {
+    PyObject* succs = PyList_New(static_cast<Py_ssize_t>(bb.successors.size()));
+    for (size_t s = 0; s < bb.successors.size(); ++s) {
+      PyList_SET_ITEM(succs, static_cast<Py_ssize_t>(s), PyLong_FromUnsignedLongLong(bb.successors[s]));
     }
-    PyObject* unres = PyList_New(static_cast<Py_ssize_t>(rep.cfg.unresolved_indirect_blocks.size()));
-    for (size_t u = 0; u < rep.cfg.unresolved_indirect_blocks.size(); ++u) {
-      PyList_SET_ITEM(unres, static_cast<Py_ssize_t>(u),
-                      PyLong_FromUnsignedLongLong(rep.cfg.unresolved_indirect_blocks[u]));
+    PyObject* insns = PyList_New(static_cast<Py_ssize_t>(bb.instructions.size()));
+    for (size_t j = 0; j < bb.instructions.size(); ++j) {
+      const auto& ii = bb.instructions[j];
+      PyList_SET_ITEM(insns, static_cast<Py_ssize_t>(j),
+                      Py_BuildValue("{s:K,s:B,s:s,s:s}", "va", static_cast<unsigned long long>(ii.va), "length",
+                                    ii.length, "mnemonic", ii.mnemonic.c_str(), "text", ii.text.c_str()));
     }
-    PyObject* cfg_dict = Py_BuildValue(
-        "{s:K,s:N,s:N,s:O,s:k}", "entry_va",
-        static_cast<unsigned long long>(rep.cfg.entry_va), "blocks", blocks_list,
-        "unresolved_indirect_blocks", unres,
-        "truncated", rep.cfg.truncated ? Py_True : Py_False,
-        "reachable_leaders", static_cast<unsigned long>(rep.cfg.reachable_leaders));
+    PyList_SET_ITEM(
+        blocks_list, bi++,
+        Py_BuildValue("{s:K,s:K,s:N,s:N,s:O,s:O}", "start_va", static_cast<unsigned long long>(bb.start_va), "end_va",
+                      static_cast<unsigned long long>(bb.end_va), "instructions", insns, "successors", succs,
+                      "has_indirect_branch", bb.has_indirect_branch ? Py_True : Py_False, "is_return_block",
+                      bb.is_return_block ? Py_True : Py_False));
+  }
+  PyObject* unres = PyList_New(static_cast<Py_ssize_t>(rep.cfg.unresolved_indirect_blocks.size()));
+  for (size_t u = 0; u < rep.cfg.unresolved_indirect_blocks.size(); ++u) {
+    PyList_SET_ITEM(unres, static_cast<Py_ssize_t>(u),
+                    PyLong_FromUnsignedLongLong(rep.cfg.unresolved_indirect_blocks[u]));
+  }
+  PyObject* cfg_dict = Py_BuildValue(
+      "{s:K,s:N,s:N,s:O,s:k}", "entry_va", static_cast<unsigned long long>(rep.cfg.entry_va), "blocks", blocks_list,
+      "unresolved_indirect_blocks", unres, "truncated", rep.cfg.truncated ? Py_True : Py_False, "reachable_leaders",
+      static_cast<unsigned long>(rep.cfg.reachable_leaders));
 
-    PyObject* mod_cap =
-        wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(rep.module)), kModuleCap);
+  PyObject* mod_cap = wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(rep.module)), kModuleCap);
 
-    PyObject* diag_dict = PyDict_New();
-    for (const auto& [sva, d] : rep.diagnostics) {
-      PyObject* cands = PyList_New(static_cast<Py_ssize_t>(d.candidates.size()));
-      for (size_t k = 0; k < d.candidates.size(); ++k) {
-        PyList_SET_ITEM(cands, static_cast<Py_ssize_t>(k),
-                        PyLong_FromUnsignedLongLong(d.candidates[k]));
-      }
-      PyObject* rej = PyList_New(static_cast<Py_ssize_t>(d.rejected_unmapped.size()));
-      for (size_t k = 0; k < d.rejected_unmapped.size(); ++k) {
-        PyList_SET_ITEM(rej, static_cast<Py_ssize_t>(k),
-                        PyLong_FromUnsignedLongLong(d.rejected_unmapped[k]));
-      }
-      PyObject* entry = Py_BuildValue(
-          "{s:K,s:s,s:N,s:N,s:O}",
-          "insn_va", static_cast<unsigned long long>(d.insn_va),
-          "status", d.status.c_str(),
-          "candidates", cands,
-          "rejected_unmapped", rej,
-          "complete", d.complete ? Py_True : Py_False);
-      PyObject* key = PyLong_FromUnsignedLongLong(sva);
-      PyDict_SetItem(diag_dict, key, entry);
-      Py_DECREF(key);
-      Py_DECREF(entry);
+  PyObject* diag_dict = PyDict_New();
+  for (const auto& [sva, d] : rep.diagnostics) {
+    PyObject* cands = PyList_New(static_cast<Py_ssize_t>(d.candidates.size()));
+    for (size_t k = 0; k < d.candidates.size(); ++k) {
+      PyList_SET_ITEM(cands, static_cast<Py_ssize_t>(k), PyLong_FromUnsignedLongLong(d.candidates[k]));
     }
+    PyObject* rej = PyList_New(static_cast<Py_ssize_t>(d.rejected_unmapped.size()));
+    for (size_t k = 0; k < d.rejected_unmapped.size(); ++k) {
+      PyList_SET_ITEM(rej, static_cast<Py_ssize_t>(k), PyLong_FromUnsignedLongLong(d.rejected_unmapped[k]));
+    }
+    PyObject* entry = Py_BuildValue("{s:K,s:s,s:N,s:N,s:O}", "insn_va", static_cast<unsigned long long>(d.insn_va),
+                                    "status", d.status.c_str(), "candidates", cands, "rejected_unmapped", rej,
+                                    "complete", d.complete ? Py_True : Py_False);
+    PyObject* key = PyLong_FromUnsignedLongLong(sva);
+    PyDict_SetItem(diag_dict, key, entry);
+    Py_DECREF(key);
+    Py_DECREF(entry);
+  }
 
-    return Py_BuildValue("{s:N,s:N,s:N,s:N,s:k}",
-                         "cfg", cfg_dict,
-                         "module", mod_cap,
-                         "resolved_edges", edges_dict,
-                         "diagnostics", diag_dict,
-                         "iterations", static_cast<unsigned long>(rep.iterations));
+  return Py_BuildValue("{s:N,s:N,s:N,s:N,s:k}", "cfg", cfg_dict, "module", mod_cap, "resolved_edges", edges_dict,
+                       "diagnostics", diag_dict, "iterations", static_cast<unsigned long>(rep.iterations));
   KARYO_PY_CATCH
 }
 
@@ -2113,8 +2152,8 @@ PyObject* py_project_patch_binary(PyObject*, PyObject* args) {
   PyObject* add_imports_obj = Py_None;
   PyObject* raw_patches_obj = Py_None;
   PyObject* import_rewrites_obj = Py_None;
-  if (!PyArg_ParseTuple(args, "OsO|pOOOOO", &cap, &out_path, &vas_seq, &raw_shim, &wipe_obj,
-                        &extra_syms_obj, &add_imports_obj, &raw_patches_obj, &import_rewrites_obj))
+  if (!PyArg_ParseTuple(args, "OsO|pOOOOO", &cap, &out_path, &vas_seq, &raw_shim, &wipe_obj, &extra_syms_obj,
+                        &add_imports_obj, &raw_patches_obj, &import_rewrites_obj))
     return nullptr;
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
@@ -2193,10 +2232,9 @@ PyObject* py_project_patch_binary(PyObject*, PyObject* args) {
         Py_DECREF(piter);
         return nullptr;
       }
-      extras.raw_patches.emplace_back(
-          static_cast<karyo::VA>(pva),
-          std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(pdata),
-                               reinterpret_cast<const uint8_t*>(pdata) + plen));
+      extras.raw_patches.emplace_back(static_cast<karyo::VA>(pva),
+                                      std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(pdata),
+                                                           reinterpret_cast<const uint8_t*>(pdata) + plen));
       Py_DECREF(pitem);
     }
     Py_DECREF(piter);
@@ -2220,41 +2258,36 @@ PyObject* py_project_patch_binary(PyObject*, PyObject* args) {
   }
 
   KARYO_PY_TRY
-    auto rep = proj->patch_binary(out_path, vas, raw_shim != 0, wipe_ranges, extra_syms, extras);
-    PyObject* flist = PyList_New(static_cast<Py_ssize_t>(rep.functions.size()));
-    for (size_t i = 0; i < rep.functions.size(); ++i) {
-      const auto& f = rep.functions[i];
-      PyObject* fdict = Py_BuildValue(
-          "{s:K,s:K,s:K,s:k,s:k}",
-          "original_va", static_cast<unsigned long long>(f.original_va),
-          "injected_code_va", static_cast<unsigned long long>(f.injected_code_va),
-          "detour_target_va", static_cast<unsigned long long>(f.detour_target_va),
-          "code_size", static_cast<unsigned long>(f.code_size),
-          "relocations_applied", static_cast<unsigned long>(f.relocations_applied));
-      PyList_SET_ITEM(flist, static_cast<Py_ssize_t>(i), fdict);
-    }
-    PyObject* iat_dict = PyDict_New();
-    for (const auto& [nm, va] : rep.import_iat_vas) {
-      PyObject* v = PyLong_FromUnsignedLongLong(va);
-      PyDict_SetItemString(iat_dict, nm.c_str(), v);
-      Py_DECREF(v);
-    }
-    PyObject* thk_dict = PyDict_New();
-    for (const auto& [nm, va] : rep.import_thunk_vas) {
-      PyObject* v = PyLong_FromUnsignedLongLong(va);
-      PyDict_SetItemString(thk_dict, nm.c_str(), v);
-      Py_DECREF(v);
-    }
-    return Py_BuildValue("{s:s,s:K,s:k,s:k,s:N,s:N,s:N,s:k,s:k}",
-                         "output_path", rep.output_path.c_str(),
-                         "karyo_section_va", static_cast<unsigned long long>(rep.karyo_section_va),
-                         "karyo_section_size", static_cast<unsigned long>(rep.karyo_section_size),
-                         "base_relocations_added", static_cast<unsigned long>(rep.base_relocations_added),
-                         "functions", flist,
-                         "import_iat_vas", iat_dict,
-                         "import_thunk_vas", thk_dict,
-                         "raw_patches_applied", static_cast<unsigned long>(rep.raw_patches_applied),
-                         "import_rewrites_applied", static_cast<unsigned long>(rep.import_rewrites_applied));
+  auto rep = proj->patch_binary(out_path, vas, raw_shim != 0, wipe_ranges, extra_syms, extras);
+  PyObject* flist = PyList_New(static_cast<Py_ssize_t>(rep.functions.size()));
+  for (size_t i = 0; i < rep.functions.size(); ++i) {
+    const auto& f = rep.functions[i];
+    PyObject* fdict = Py_BuildValue(
+        "{s:K,s:K,s:K,s:k,s:k}", "original_va", static_cast<unsigned long long>(f.original_va), "injected_code_va",
+        static_cast<unsigned long long>(f.injected_code_va), "detour_target_va",
+        static_cast<unsigned long long>(f.detour_target_va), "code_size", static_cast<unsigned long>(f.code_size),
+        "relocations_applied", static_cast<unsigned long>(f.relocations_applied));
+    PyList_SET_ITEM(flist, static_cast<Py_ssize_t>(i), fdict);
+  }
+  PyObject* iat_dict = PyDict_New();
+  for (const auto& [nm, va] : rep.import_iat_vas) {
+    PyObject* v = PyLong_FromUnsignedLongLong(va);
+    PyDict_SetItemString(iat_dict, nm.c_str(), v);
+    Py_DECREF(v);
+  }
+  PyObject* thk_dict = PyDict_New();
+  for (const auto& [nm, va] : rep.import_thunk_vas) {
+    PyObject* v = PyLong_FromUnsignedLongLong(va);
+    PyDict_SetItemString(thk_dict, nm.c_str(), v);
+    Py_DECREF(v);
+  }
+  return Py_BuildValue("{s:s,s:K,s:k,s:k,s:N,s:N,s:N,s:k,s:k}", "output_path", rep.output_path.c_str(),
+                       "karyo_section_va", static_cast<unsigned long long>(rep.karyo_section_va), "karyo_section_size",
+                       static_cast<unsigned long>(rep.karyo_section_size), "base_relocations_added",
+                       static_cast<unsigned long>(rep.base_relocations_added), "functions", flist, "import_iat_vas",
+                       iat_dict, "import_thunk_vas", thk_dict, "raw_patches_applied",
+                       static_cast<unsigned long>(rep.raw_patches_applied), "import_rewrites_applied",
+                       static_cast<unsigned long>(rep.import_rewrites_applied));
   KARYO_PY_CATCH
 }
 
@@ -2271,8 +2304,8 @@ PyObject* py_module_run_passes(PyObject*, PyObject* args) {
     if (!ov) return nullptr;
   }
   KARYO_PY_TRY
-    auto met = m->run_passes(pipeline, ov.get());
-    return metrics_to_dict(met);
+  auto met = m->run_passes(pipeline, ov.get());
+  return metrics_to_dict(met);
   KARYO_PY_CATCH
 }
 
@@ -2292,9 +2325,23 @@ PyObject* py_module_emit_coff(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-    auto obj = m->emit_coff_object();
-    return PyBytes_FromStringAndSize(reinterpret_cast<const char*>(obj.data()),
-                                     static_cast<Py_ssize_t>(obj.size()));
+  auto obj = m->emit_coff_object();
+  return PyBytes_FromStringAndSize(reinterpret_cast<const char*>(obj.data()), static_cast<Py_ssize_t>(obj.size()));
+  KARYO_PY_CATCH
+}
+
+PyObject* py_module_extern_symbols(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  KARYO_PY_TRY
+  auto syms = m->extern_symbols();
+  PyObject* d = PyDict_New();
+  for (const auto& [nm, va] : syms) {
+    dict_set_u64(d, nm.c_str(), va);
+  }
+  return d;
   KARYO_PY_CATCH
 }
 
@@ -2339,13 +2386,9 @@ PyObject* py_ws_history(PyObject*, PyObject* args) {
   PyObject* list = PyList_New(static_cast<Py_ssize_t>(hist.size()));
   for (size_t i = 0; i < hist.size(); ++i) {
     const auto& c = hist[i];
-    PyObject* item = Py_BuildValue("{s:s,s:s,s:s,s:s,s:L,s:s}",
-                                   "id", c.id.c_str(),
-                                   "parent_id", c.parent_id.c_str(),
-                                   "branch", c.branch.c_str(),
-                                   "message", c.message.c_str(),
-                                   "timestamp", static_cast<long long>(c.timestamp),
-                                   "metrics_json", c.metrics_json.c_str());
+    PyObject* item = Py_BuildValue("{s:s,s:s,s:s,s:s,s:L,s:s}", "id", c.id.c_str(), "parent_id", c.parent_id.c_str(),
+                                   "branch", c.branch.c_str(), "message", c.message.c_str(), "timestamp",
+                                   static_cast<long long>(c.timestamp), "metrics_json", c.metrics_json.c_str());
     PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), item);
   }
   return list;
@@ -2358,7 +2401,7 @@ PyObject* py_ws_begin_experiment(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    return PyUnicode_FromString(proj->workspace().begin_experiment(name).c_str());
+  return PyUnicode_FromString(proj->workspace().begin_experiment(name).c_str());
   KARYO_PY_CATCH
 }
 
@@ -2370,7 +2413,7 @@ PyObject* py_ws_commit_experiment(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    return PyUnicode_FromString(proj->workspace().commit_experiment(msg, metrics_json).c_str());
+  return PyUnicode_FromString(proj->workspace().commit_experiment(msg, metrics_json).c_str());
   KARYO_PY_CATCH
 }
 
@@ -2380,8 +2423,8 @@ PyObject* py_ws_rollback_experiment(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    proj->workspace().rollback_experiment();
-    Py_RETURN_NONE;
+  proj->workspace().rollback_experiment();
+  Py_RETURN_NONE;
   KARYO_PY_CATCH
 }
 
@@ -2392,8 +2435,8 @@ PyObject* py_ws_checkout(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    proj->workspace().checkout(ref);
-    Py_RETURN_NONE;
+  proj->workspace().checkout(ref);
+  Py_RETURN_NONE;
   KARYO_PY_CATCH
 }
 
@@ -2406,8 +2449,8 @@ PyObject* py_ws_save_ir(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(mod_cap, kModuleCap);
   if (!proj || !m) return nullptr;
   KARYO_PY_TRY
-    proj->workspace().save_function_ir(va, m->to_bitcode(), m->metrics());
-    Py_RETURN_NONE;
+  proj->workspace().save_function_ir(va, m->to_bitcode(), m->metrics());
+  Py_RETURN_NONE;
   KARYO_PY_CATCH
 }
 
@@ -2419,10 +2462,10 @@ PyObject* py_ws_load_ir(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    auto bc = proj->workspace().load_function_ir(va, ref ? ref : "");
-    if (!bc) Py_RETURN_NONE;
-    auto m = karyo::LiftedModule::from_bitcode(*bc, proj->image().arch(), va);
-    return wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(m)), kModuleCap);
+  auto bc = proj->workspace().load_function_ir(va, ref ? ref : "");
+  if (!bc) Py_RETURN_NONE;
+  auto m = karyo::LiftedModule::from_bitcode(*bc, proj->image().arch(), va);
+  return wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(m)), kModuleCap);
   KARYO_PY_CATCH
 }
 
@@ -2435,8 +2478,8 @@ PyObject* py_ws_save_overlay(PyObject*, PyObject* args) {
   auto ov = unwrap_shared<karyo::OverlayMap>(ov_cap, kOverlayCap);
   if (!proj || !ov) return nullptr;
   KARYO_PY_TRY
-    proj->workspace().save_function_overlay(va, *ov);
-    Py_RETURN_NONE;
+  proj->workspace().save_function_overlay(va, *ov);
+  Py_RETURN_NONE;
   KARYO_PY_CATCH
 }
 
@@ -2448,9 +2491,9 @@ PyObject* py_ws_load_overlay(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    auto ov = proj->workspace().load_function_overlay(va, ref ? ref : "");
-    if (!ov) Py_RETURN_NONE;
-    return wrap_shared(std::make_shared<karyo::OverlayMap>(std::move(*ov)), kOverlayCap);
+  auto ov = proj->workspace().load_function_overlay(va, ref ? ref : "");
+  if (!ov) Py_RETURN_NONE;
+  return wrap_shared(std::make_shared<karyo::OverlayMap>(std::move(*ov)), kOverlayCap);
   KARYO_PY_CATCH
 }
 
@@ -2463,24 +2506,18 @@ PyObject* py_ws_diff_function(PyObject*, PyObject* args) {
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
   if (!proj) return nullptr;
   KARYO_PY_TRY
-    auto d = proj->workspace().diff_function(va, from_ref ? from_ref : "HEAD",
-                                             to_ref ? to_ref : "");
-    return Py_BuildValue("{s:s,s:s,s:K,s:i,s:i,s:i,s:d}",
-                         "from_commit", d.from_commit.c_str(),
-                         "to_commit", d.to_commit.c_str(),
-                         "function_va", static_cast<unsigned long long>(d.function_va),
-                         "blocks_delta", d.blocks_delta,
-                         "insns_delta", d.insns_delta,
-                         "indirect_br_delta", d.indirect_br_delta,
-                         "insns_ratio", d.insns_ratio);
+  auto d = proj->workspace().diff_function(va, from_ref ? from_ref : "HEAD", to_ref ? to_ref : "");
+  return Py_BuildValue("{s:s,s:s,s:K,s:i,s:i,s:i,s:d}", "from_commit", d.from_commit.c_str(), "to_commit",
+                       d.to_commit.c_str(), "function_va", static_cast<unsigned long long>(d.function_va),
+                       "blocks_delta", d.blocks_delta, "insns_delta", d.insns_delta, "indirect_br_delta",
+                       d.indirect_br_delta, "insns_ratio", d.insns_ratio);
   KARYO_PY_CATCH
 }
 
 PyMethodDef kMethods[] = {
     {"project_create", py_project_create, METH_VARARGS, "Create Karyo project from PE binary."},
     {"project_open", py_project_open, METH_VARARGS, "Open existing Karyo workspace."},
-    {"project_from_raw_code", py_project_from_raw_code, METH_VARARGS,
-     "Create project from raw x86/x64 machine code."},
+    {"project_from_raw_code", py_project_from_raw_code, METH_VARARGS, "Create project from raw x86/x64 machine code."},
     {"project_info", py_project_info, METH_VARARGS, "Get project metadata."},
     {"project_sections", py_project_sections, METH_VARARGS, "List PE sections."},
     {"project_imports", py_project_imports, METH_VARARGS, "List PE imports."},
@@ -2509,9 +2546,10 @@ PyMethodDef kMethods[] = {
     {"overlay_clone", py_overlay_clone, METH_VARARGS, "Clone OverlayMap."},
     {"overlay_add_region", py_overlay_add_region, METH_VARARGS, "Add memory region to OverlayMap."},
     {"overlay_mark_const", py_overlay_mark_const, METH_VARARGS, "Mark existing VA range constant."},
+    {"overlay_mark_mutable", py_overlay_mark_mutable, METH_VARARGS, "Mark existing VA range mutable."},
+    {"overlay_mark_volatile", py_overlay_mark_volatile, METH_VARARGS, "Mark existing VA range volatile."},
     {"overlay_read", py_overlay_read, METH_VARARGS, "Read bytes from OverlayMap."},
-    {"overlay_read_const_uint", py_overlay_read_const_uint, METH_VARARGS,
-     "Read constant integer from OverlayMap."},
+    {"overlay_read_const_uint", py_overlay_read_const_uint, METH_VARARGS, "Read constant integer from OverlayMap."},
     {"overlay_is_constant", py_overlay_is_constant, METH_VARARGS, "Check if range is constant."},
     {"overlay_find_bytes", py_overlay_find_bytes, METH_VARARGS, "Scan overlay for byte pattern."},
     {"overlay_find_pattern", py_overlay_find_pattern, METH_VARARGS, "Scan overlay for wildcard hex pattern."},
@@ -2570,6 +2608,8 @@ PyMethodDef kMethods[] = {
     {"module_run_passes", py_module_run_passes, METH_VARARGS, "Run LLVM / Karyo pass pipeline."},
     {"module_verify", py_module_verify, METH_VARARGS, "Verify LLVM module."},
     {"module_emit_coff", py_module_emit_coff, METH_VARARGS, "Emit Windows COFF .obj bytes."},
+    {"module_extern_symbols", py_module_extern_symbols, METH_VARARGS,
+     "Get custom external symbol -> VA map from !karyo.extern_syms."},
 
     {"ws_current_branch", py_ws_current_branch, METH_VARARGS, "Get current branch."},
     {"ws_head_commit", py_ws_head_commit, METH_VARARGS, "Get HEAD commit ID."},
@@ -2588,13 +2628,11 @@ PyMethodDef kMethods[] = {
 };
 
 PyModuleDef kModuleDef = {
-    PyModuleDef_HEAD_INIT,
-    "_karyo_native",
-    "Karyo C++20 native reverse engineering & deobfuscation core",
-    -1,
-    kMethods,
+    PyModuleDef_HEAD_INIT, "_karyo_native", "Karyo C++20 native reverse engineering & deobfuscation core", -1, kMethods,
 };
 
 }  // namespace
 
-PyMODINIT_FUNC PyInit__karyo_native(void) { return PyModule_Create(&kModuleDef); }
+PyMODINIT_FUNC PyInit__karyo_native(void) {
+  return PyModule_Create(&kModuleDef);
+}

@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace llvm {
@@ -90,10 +91,8 @@ class LiftedModule {
 
   std::string to_ir_string() const;
   std::vector<uint8_t> to_bitcode() const;
-  static std::unique_ptr<LiftedModule> from_bitcode(const std::vector<uint8_t>& bc, Arch arch,
-                                                    VA entry_va = 0);
-  static std::unique_ptr<LiftedModule> from_ir(const std::string& ir_text, Arch arch,
-                                               VA entry_va = 0);
+  static std::unique_ptr<LiftedModule> from_bitcode(const std::vector<uint8_t>& bc, Arch arch, VA entry_va = 0);
+  static std::unique_ptr<LiftedModule> from_ir(const std::string& ir_text, Arch arch, VA entry_va = 0);
 
   /// Runs a custom Karyo OverlayConstantFoldPass: replaces addrspace(1) loads
   /// from constant addresses backed by `overlay` with LLVM ConstantInts.
@@ -117,8 +116,7 @@ class LiftedModule {
   /// and restores valid SSA dominance.
   /// Returns the number of flattened dispatcher edges bypassed.
   std::vector<DispatcherInfo> find_dispatchers() const;
-   uint32_t specialize_paths(const PathSpecializeOptions& opts = {},
-                             const OverlayMap* overlay = nullptr);
+  uint32_t specialize_paths(const PathSpecializeOptions& opts = {}, const OverlayMap* overlay = nullptr);
 
   /// Runs Karyo's algebraic MBA simplification pass (collapses linear MBA identities
   /// that stock LLVM InstCombine/-O2 misses, e.g. `(x^y) + 2*(x&y) -> x+y`).
@@ -128,8 +126,7 @@ class LiftedModule {
   /// Runs Trail of Bits' CoBRA 36-pass MBA solver across all functions in the module
   /// (handling linear, semilinear/constant-masked, polynomial, mixed-product, and narrowed
   /// `trunc` MBAs), optionally gated by per-expression Z3 equivalence proof.
-  uint32_t simplify_mba_cobra(bool verify_z3 = true, uint32_t max_vars = 16,
-                              uint32_t min_ast_size = 3);
+  uint32_t simplify_mba_cobra(bool verify_z3 = true, uint32_t max_vars = 16, uint32_t min_ast_size = 3);
 
   /// Runs Karyo's Z3-backed OpaquePredicatePass: folds provably constant conditional
   /// branches into unconditional jumps under exact path constraints.
@@ -145,8 +142,7 @@ class LiftedModule {
   /// scalarize virtual registers, scratch pools, or custom stacks into SSA values.
   /// When `zero_init` is true, emits an entry-block `llvm.memset` to zero; otherwise leaves
   /// uninitialized slots symbolic/undef (or seeded from `init_overlay` if provided).
-  uint32_t promote_memory_arena(VA base_va, uint32_t size,
-                                const std::string& alloca_name = "karyo_arena",
+  uint32_t promote_memory_arena(VA base_va, uint32_t size, const std::string& alloca_name = "karyo_arena",
                                 bool zero_init = false);
 
   uint32_t promote_vm_context(VA ctx_base_va, uint32_t ctx_size = 256) {
@@ -171,19 +167,21 @@ class LiftedModule {
 
   /// Closed invariant-preserving IR mutation verbs (each validates types/SSA and runs verify()):
   bool fold_load_const(uint32_t bb_index, uint32_t inst_index, uint64_t value);
-  bool fold_table_load(uint32_t bb_index, uint32_t inst_index, VA base_va, uint64_t lo,
-                       uint64_t hi, const OverlayMap& overlay, bool require_const = false);
-  bool replace_uses_with_const(uint32_t bb_index, uint32_t inst_index, uint64_t value,
-                               bool erase_if_unused = true);
+  bool fold_table_load(uint32_t bb_index, uint32_t inst_index, VA base_va, uint64_t lo, uint64_t hi,
+                       const OverlayMap& overlay, bool require_const = false);
+  bool replace_uses_with_const(uint32_t bb_index, uint32_t inst_index, uint64_t value, bool erase_if_unused = true);
   bool erase_if_dead(uint32_t bb_index, uint32_t inst_index);
   bool replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
                            const std::vector<std::pair<uint64_t, std::string>>& cases,
                            const std::string& default_block = "");
-  bool redirect_branch(uint32_t bb_index, uint32_t inst_index,
-                       const std::string& old_succ, const std::string& new_succ);
+  bool redirect_branch(uint32_t bb_index, uint32_t inst_index, const std::string& old_succ,
+                       const std::string& new_succ);
 
   /// Compiles the LLVM module to a Windows COFF (.obj) relocatable object file.
   std::vector<uint8_t> emit_coff_object() const;
+
+  /// Extracts any custom external symbol -> target VA bindings recorded in `!karyo.extern_syms`.
+  std::unordered_map<std::string, VA> extern_symbols() const;
 
  private:
   Arch arch_;
@@ -199,8 +197,7 @@ class LLVMLifter {
   explicit LLVMLifter(Arch arch, const std::string& spec_dir = KARYO_SLEIGH_SPEC_DIR);
   ~LLVMLifter() = default;
 
-  std::unique_ptr<LiftedModule> lift_cfg(const CFG& cfg, const OverlayMap& mem,
-                                         const std::string& func_name = "",
+  std::unique_ptr<LiftedModule> lift_cfg(const CFG& cfg, const OverlayMap& mem, const std::string& func_name = "",
                                          const LiftOptions& opts = {});
 
   SleighEngine& sleigh() { return sleigh_; }

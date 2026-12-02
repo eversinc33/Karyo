@@ -23,13 +23,19 @@ class OverlayMap {
  public:
   OverlayMap() = default;
 
-  void add_region(VA va, std::vector<uint8_t> data,
-                  MemoryMutability mutability = MemoryMutability::Constant,
+  void add_region(VA va, std::vector<uint8_t> data, MemoryMutability mutability = MemoryMutability::Constant,
                   std::string label = "");
 
   /// Marks an existing readable VA range as Constant (copies current bytes into a top layer).
   /// Returns false if any byte in the range is unmapped.
   bool mark_const_range(VA va, size_t size, std::string label = "const_mark");
+
+  /// Marks an existing readable VA range as Mutable (copies current bytes into a top layer).
+  bool mark_mutable_range(VA va, size_t size, std::string label = "mutable_mark");
+
+  /// Marks an existing readable VA range as Volatile (copies current bytes into a top layer so
+  /// concrete emulators still read initial bytes while static/concolic folders treat it as unknown).
+  bool mark_volatile_range(VA va, size_t size, std::string label = "volatile_mark");
 
   /// Reads a single byte and optionally reports its mutability.
   std::optional<uint8_t> read_byte(VA va, MemoryMutability* out_mut = nullptr) const;
@@ -51,19 +57,15 @@ class OverlayMap {
 
   /// Scans mapped memory (optionally restricted to `[start_va, end_va)`) for exact occurrences of
   /// `pattern`, returning up to `max_hits` matching virtual addresses in ascending order.
-  std::vector<VA> find_bytes(const std::vector<uint8_t>& pattern,
-                            std::optional<VA> start_va = std::nullopt,
-                            std::optional<VA> end_va = std::nullopt,
-                            size_t max_hits = 4096) const;
+  std::vector<VA> find_bytes(const std::vector<uint8_t>& pattern, std::optional<VA> start_va = std::nullopt,
+                             std::optional<VA> end_va = std::nullopt, size_t max_hits = 4096) const;
 
   /// Scans mapped memory (optionally restricted to `[start_va, end_va)`) for an IDA/YARA-style
   /// hex byte pattern with `?` / `??` wildcards (e.g. `"48 8B C1 4C 8D 15 ?? ?? ?? ?? 49 83 F8 0F"`,
   /// `"F0 0F B1"`, `"4? 89"`), returning up to `max_hits` matching VAs in ascending order.
   /// Throws `std::invalid_argument` on invalid hex characters.
-  std::vector<VA> find_pattern(const std::string& pattern,
-                               std::optional<VA> start_va = std::nullopt,
-                               std::optional<VA> end_va = std::nullopt,
-                               size_t max_hits = 4096) const;
+  std::vector<VA> find_pattern(const std::string& pattern, std::optional<VA> start_va = std::nullopt,
+                               std::optional<VA> end_va = std::nullopt, size_t max_hits = 4096) const;
 
   OverlayMap clone() const;
   const std::vector<OverlayRegion>& regions() const { return regions_; }

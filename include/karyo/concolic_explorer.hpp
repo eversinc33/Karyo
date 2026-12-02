@@ -47,6 +47,9 @@ class SymMemOverlay {
   /// Returns true if `this` changed.
   bool merge_from(const SymMemOverlay& other, const OverlayMap& base_mem);
 
+  /// Marks any concrete byte (`0..255`) at `va` matching `pred(va)` as `kCleanSym`.
+  void invalidate_if(const std::function<bool(VA)>& pred);
+
  private:
   std::map<uint64_t, PagePtr> pages_;
 };
@@ -76,8 +79,7 @@ struct StateExpr {
 
   static std::shared_ptr<StateExpr> make_const(uint64_t val);
   static std::shared_ptr<StateExpr> make_reg(std::string name);
-  static std::shared_ptr<StateExpr> make_mem(std::shared_ptr<StateExpr> addr,
-                                             uint32_t byte_width = 8);
+  static std::shared_ptr<StateExpr> make_mem(std::shared_ptr<StateExpr> addr, uint32_t byte_width = 8);
   static std::shared_ptr<StateExpr> make_bin(StateExprKind kind, std::shared_ptr<StateExpr> a,
                                              std::shared_ptr<StateExpr> b);
 };
@@ -137,6 +139,18 @@ struct NodeKeySpec {
   std::function<uint64_t(const ConcolicStateView&, VA, uint64_t)> custom_key_fn;
 };
 
+/// Rich effect specification returned by `CallBoundarySpec::custom_call_effect_fn`.
+struct CallEffect {
+  std::string symbol_name;
+  int arity = 4;
+  uint32_t stdcall_pop_bytes = 0;
+  bool is_noreturn = false;
+  bool clobber_writable_image = false;
+  std::vector<std::pair<VA, uint64_t>> clobber_ranges;
+  /// Register names preserved across this call (empty = standard Win64 / x86 callee-saved ABI).
+  std::vector<std::string> preserved_regs;
+};
+
 /// Configures VM internal code vs. external call / VMEXIT / re-entry boundaries.
 struct CallBoundarySpec {
   /// Optional `[entry_va, entry_end_va)` bounds of the function prologue being devirtualized.
@@ -155,21 +169,26 @@ struct CallBoundarySpec {
   /// Helper VAs (such as MSVC `__chkstk`) treated as register-preserving stack-probe no-ops.
   std::unordered_set<VA> noop_vas;
 
+  /// Callee VAs that never return (e.g. `KeBugCheckEx`, `__report_gsfailure`, `ExitProcess`).
+  std::unordered_set<VA> noreturn_vas;
+
   /// Explicit callee overrides `target_va -> (symbol_name, arity)`.
   std::unordered_map<VA, std::pair<std::string, int>> custom_symbols;
 
   /// Optional 32-bit x86 stdcall callee stack-pop bytes per target VA (e.g. `16` for 4-arg stdcall).
   std::unordered_map<VA, uint32_t> custom_stdcall_pops;
 
-  /// Optional forced control-flow overrides `block_va -> target_va`.
-  std::unordered_map<VA, VA> force_succ;
+  /// Optional forced control-flow overrides `block_va -> target_vas` (1 target = direct branch, >1 = switch).
+  std::unordered_map<VA, std::vector<VA>> force_succ;
 
   /// Number of bytes (`N` pointer slots) flushed/reloaded around concrete stack out-parameter pointers.
   uint64_t stack_out_param_sync_bytes = 32;
 
   /// Optional custom callback `(state, target_va) -> optional<(symbol_name, arity)>`.
-  std::function<std::optional<std::pair<std::string, int>>(const ConcolicStateView&, VA)>
-      custom_call_fn;
+  std::function<std::optional<std::pair<std::string, int>>(const ConcolicStateView&, VA)> custom_call_fn;
+
+  /// Optional rich custom callback `(state, target_va) -> optional<CallEffect>`.
+  std::function<std::optional<CallEffect>(const ConcolicStateView&, VA)> custom_call_effect_fn;
 };
 
 struct ConcolicOptions {
@@ -185,8 +204,19 @@ struct ConcolicOptions {
   std::map<std::string, uint64_t> initial_regs;
   /// Architectural registers left symbolic on entry (defaults to Win64 `RCX,RDX,R8,R9` or x86 `ECX,EDX`).
   std::vector<std::string> symbolic_regs;
+  /// When true (default), all non-argument general-purpose registers not listed in `initial_regs`
+  /// (excluding `RSP`/`ESP` and `GS_OFFSET`/`FS_OFFSET`) start symbolic (`@karyo.intrinsic.entry_reg`)
+  /// rather than concrete zero.
+  bool symbolic_non_arg_regs = true;
   uint32_t num_args = 4;
   bool symbolic_caller_stack_args = true;
+
+  /// When true, non-constant `Mutable` image sections (`.data`/`.bss`) are treated as unknown unless
+  /// written during exploration or explicitly marked `Constant` in the `OverlayMap`.
+  bool writable_image_unknown = false;
+  /// When true, stores through non-concrete addresses also mark base `OverlayMap` `Mutable`
+  /// image sections unknown (path-local `mem_ov` stores outside stack/arenas are always invalidated).
+  bool symbolic_store_invalidates_writable = false;
 
   /// Additional promotable memory arenas (e.g., `MemoryArenaSpec{"vmctx", ctx_va - 0x100, 0x700}`).
   /// The synthetic frame `[stack_base, stack_top + shadow)` is automatically promoted as `"karyo_cstack"`.
@@ -197,6 +227,10 @@ struct ConcolicOptions {
 
   uint32_t max_nodes = 25000;
   uint32_t max_node_revisits = 16;
+  uint32_t max_node_splits = 64;
+  /// Separate split budget for loops whose incoming state has no symbolic registers/memory
+  /// (e.g., 500–2,000 iteration VM handler-table relocation loops).
+  uint32_t max_concrete_loop_iters = 2048;
 
   /// Runs the 3-round SROA + Arena/Overlay Promotion + CleanupSplit64Phis + O3 pipeline.
   bool optimize = true;
@@ -208,14 +242,39 @@ struct ConcolicOptions {
   bool fork_on_setcc = false;
 };
 
+struct ConcolicNodeInfo {
+  VA addr = 0;
+  VA vpc = 0;
+  uint64_t rsp = 0;
+  uint64_t state_hash = 0;
+  uint32_t split_id = 0;
+  uint32_t revisit_count = 0;
+};
+
+struct ConcolicUnresolvedSite {
+  VA block_va = 0;
+  VA vpc = 0;
+  std::string kind;
+};
+
 struct ConcolicReport {
   std::unique_ptr<LiftedModule> module;
   uint32_t nodes_emitted = 0;
+  uint32_t unique_nodes = 0;
   uint32_t unique_vstates = 0;
   uint32_t external_calls = 0;
   uint32_t vm_exits = 0;
   uint32_t merge_widens = 0;
+  uint32_t fastfails = 0;
+  uint32_t split_cap_hits = 0;
+  uint32_t revisit_cap_hits = 0;
+  uint32_t max_nodes_hits = 0;
   bool vip_symbolized = false;
+  VA first_vip_lost_va = 0;
+  VA first_rsp_lost_va = 0;
+  std::vector<ConcolicNodeInfo> places;
+  std::vector<std::pair<uint32_t, uint32_t>> edges;
+  std::vector<ConcolicUnresolvedSite> unresolved_sites;
 };
 
 /// VPC-sensitive concolic CFG explorer & specialization engine backed by Ghidra SLEIGH + LLVM 19.
@@ -228,8 +287,7 @@ class ConcolicExplorer {
 
   /// Explores a batch of functions sharing the decoded SLEIGH P-Code block cache across all runs
   /// so VM dispatchers and handlers are decoded/normalized at most once.
-  std::vector<ConcolicReport> explore_batch(const OverlayMap& overlay,
-                                            const std::vector<ConcolicOptions>& batch_opts);
+  std::vector<ConcolicReport> explore_batch(const OverlayMap& overlay, const std::vector<ConcolicOptions>& batch_opts);
 
   void clear_cache();
   size_t cached_block_count() const;
