@@ -1295,4 +1295,118 @@ def test_concolic_subbuffer_splitting_folds_stack_xor_string_loop(tmp_path):
         exp.commit("stack_xor_fold_ok")
 
 
+def test_concolic_x64_32bit_xchg_zero_extends_and_absorbing_folds(tmp_path: Path):
+    """Regression (VMP 3.9.4): x86-64 32-bit GPR writes (e.g. `xchg [mem], esi`) must
+    zero-extend the upper 32 bits, and absorbing ops (`0 & sym`) must fold to concrete 0."""
+    fn = bytes.fromhex(
+        "48 83 ec 28"                    # sub rsp, 0x28
+        "c7 44 24 10 00 00 00 00"        # mov dword ptr [rsp+0x10], 0
+        "48 be 05 00 00 00 02 00 00 00"  # mov rsi, 0x0000000200000005
+        "87 74 24 10"                    # xchg dword ptr [rsp+0x10], esi  -> rsi must become 0
+        "83 f9 05"                       # cmp ecx, 5 (symbolic)
+        "0f 92 c0"                       # setb al    (symbolic)
+        "24 00"                          # and al, 0  (absorbing fold -> concrete 0)
+        "0f b6 c0"                       # movzx eax, al
+        "48 01 f0"                       # add rax, rsi (0 + 0 = concrete 0)
+        "48 c7 44 24 18 2a 00 00 00"     # mov qword ptr [rsp+0x18], 42
+        "48 8b 44 04 18"                 # mov rax, [rsp + rax + 0x18]
+        "48 83 c4 28 c3"                 # add rsp, 0x28; ret
+    )
+    text = bytearray(b"\xCC" * 0x200)
+    text[0 : len(fn)] = fn
+
+    exe = tmp_path / "x64_xchg_zext_absorb.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 0x200))
+    proj = karyo.create(exe, tmp_path / "ws_xchg_zext")
+
+    res = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="xchg_zext_absorb",
+            num_args=1,
+            max_nodes=64,
+            optimize=True,
+        )
+    )
+    assert res.ir.verify()[0]
+    assert res.vm_exits >= 1
+    assert "inttoptr" not in res.ir.text, res.ir.text
+    assert "ret i64 42" in res.ir.text, res.ir.text
+
+
+def test_concolic_twoval_branchless_table_load_forks_vm_jcc_loop(tmp_path: Path):
+    """Regression (VMP 3.9.4): TwoVal flat-pair domain propagates 2-valued branchless
+    offsets across registers and concrete stack slots, forking `load [vsp + idx]` cleanly
+    to recover a native loop with zero indirect branches."""
+    loop_va = 0x140001030
+    exit_va = 0x140001060
+
+    entry = (
+        bytes.fromhex("48 83 ec 28 31 c0 31 d2")
+        + b"\x48\xbb" + struct.pack("<Q", exit_va)
+        + bytes.fromhex("48 89 5c 24 10")
+        + b"\x48\xbb" + struct.pack("<Q", loop_va)
+        + bytes.fromhex("48 89 5c 24 18")
+    )
+    jmp_src = 0x140001000 + len(entry)
+    entry += b"\xeb" + struct.pack("<b", loop_va - (jmp_src + 2))
+
+    loop_body = bytes.fromhex(
+        "89 d6"              # mov esi, edx
+        "31 ce"              # xor esi, ecx
+        "01 f0"              # add eax, esi
+        "ff c2"              # inc edx
+        "83 fa 0a"           # cmp edx, 10
+        "0f 92 c3"           # setb bl
+        "0f b6 db"           # movzx ebx, bl
+        "48 c1 e3 03"        # shl rbx, 3         -> TwoVal{0, 8}
+        "48 83 e3 08"        # and rbx, 8
+        "48 8d 7c 24 10"     # lea rdi, [rsp+0x10]
+        "48 01 df"           # add rdi, rbx       -> TwoVal{rsp+0x10, rsp+0x18}
+        "48 89 3c 24"        # mov [rsp], rdi     (round-trip through mem_twoval)
+        "48 8b 3c 24"        # mov rdi, [rsp]
+        "48 8b 37"           # mov rsi, [rdi]     (2-way concrete table load -> fork!)
+        "ff e6"              # jmp rsi
+    )
+    exit_body = bytes.fromhex("48 83 c4 28 c3")
+
+    text = bytearray(b"\xCC" * 0x200)
+    text[0x00 : len(entry)] = entry
+    text[0x30 : 0x30 + len(loop_body)] = loop_body
+    text[0x60 : 0x60 + len(exit_body)] = exit_body
+
+    exe = tmp_path / "twoval_vm_jcc_loop.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 0x200))
+    proj = karyo.create(exe, tmp_path / "ws_twoval_jcc")
+
+    res = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="twoval_loop",
+            num_args=1,
+            call_boundary=karyo.CallBoundarySpec(
+                entry_va=0x140001000,
+                entry_end_va=0x140001080,
+                vm_ranges=[(0x140001000, 0x140001080)],
+            ),
+            max_nodes=256,
+            optimize=True,
+        )
+    )
+    assert res.ir.verify()[0]
+    assert res.vm_exits >= 1
+    assert "karyo.jump_indirect" not in res.ir.text, res.ir.text
+
+    patched = tmp_path / "twoval_vm_jcc_loop.patched.exe"
+    proj.patch_binary(patched, [res.ir])
+    proj_p = karyo.create(patched, tmp_path / "ws_twoval_jcc_patched")
+    for x in (0, 3, 7, 0x1234):
+        expected = sum((i ^ x) for i in range(10)) & 0xFFFFFFFF
+        r_orig = proj.emulate(0x140001000, regs={"rcx": x}, max_insns=2000)
+        r_new = proj_p.emulate(0x140001000, regs={"rcx": x}, max_insns=2000)
+        assert r_orig.final_regs["rax"] == expected
+        assert r_new.final_regs["rax"] == expected
+
+
+
 

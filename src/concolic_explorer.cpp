@@ -353,10 +353,47 @@ struct CompactReg {
   uint32_t compact_off = 0;
 };
 
+struct TwoVal {
+  uint64_t v0 = 0;
+  uint64_t v1 = 0;
+  uint8_t bits = 0;  // 1..64
+  bool operator==(const TwoVal& o) const = default;
+};
+
+inline uint64_t twoval_mask(uint64_t v, unsigned bits) {
+  return (bits >= 64) ? v : (v & ((1ULL << bits) - 1ULL));
+}
+
+inline std::optional<TwoVal> make_twoval_opt(uint64_t a, uint64_t b, unsigned bits) {
+  if (bits == 0 || bits > 64) return std::nullopt;
+  a = twoval_mask(a, bits);
+  b = twoval_mask(b, bits);
+  if (a == b) return std::nullopt;
+  if (a > b) std::swap(a, b);
+  return TwoVal{a, b, static_cast<uint8_t>(bits)};
+}
+
+template <typename KeyT>
+inline void erase_overlapping_twoval(std::map<KeyT, std::pair<uint32_t, TwoVal>>& m, KeyT start,
+                                     uint32_t sz) {
+  if (m.empty() || sz == 0) return;
+  KeyT end = start + sz;
+  auto it = m.lower_bound(start);
+  if (it != m.begin()) {
+    auto prev = std::prev(it);
+    if (prev->first + prev->second.first > start) it = prev;
+  }
+  while (it != m.end() && it->first < end) {
+    it = m.erase(it);
+  }
+}
+
 struct ConcolicState {
   std::vector<uint8_t> regs;
   KnownSet reg_known;
   SymMemOverlay mem_ov;
+  std::map<uint32_t, std::pair<uint32_t, TwoVal>> reg_twoval;
+  std::map<VA, std::pair<uint32_t, TwoVal>> mem_twoval;
   uint8_t branch_tag = 0;
 };
 
@@ -450,6 +487,7 @@ struct CachedBlock {
 struct SymVal {
   llvm::Value* ir = nullptr;
   std::optional<llvm::APInt> cval;
+  std::optional<TwoVal> twoval = std::nullopt;
 };
 
 class ExplorerSession {
@@ -661,8 +699,13 @@ class ExplorerSession {
 
     if (arch_ == Arch::X86_64) {
       for (const char* r : {"RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP",
-                            "R8",  "R9",  "R10", "R11", "R12", "R13", "R14", "R15", "RIP",
-                            "GS_OFFSET", "FS_OFFSET", "rflags"}) {
+                            "R8",  "R9",  "R10", "R11", "R12", "R13", "R14", "R15"}) {
+        add_reg(r, 8);
+        if (auto it = reg_by_name_.find(r); it != reg_by_name_.end()) {
+          gpr64_compact_offs_.insert(it->second.first);
+        }
+      }
+      for (const char* r : {"RIP", "GS_OFFSET", "FS_OFFSET", "rflags"}) {
         add_reg(r, 8);
       }
       for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7",
@@ -1215,17 +1258,69 @@ class ExplorerSession {
       }
     }
 
+    auto read_state_reg_u64 = [&](const ConcolicState& st_in, uint32_t off,
+                                  uint32_t sz) -> std::optional<uint64_t> {
+      if (sz == 0 || sz > 8 || !st_in.reg_known.known(off, sz)) return std::nullopt;
+      return load_le_apint(st_in.regs.data() + off, sz).getZExtValue();
+    };
+    auto read_state_mem_u64 = [&](const ConcolicState& st_in, VA va,
+                                  uint32_t sz) -> std::optional<uint64_t> {
+      llvm::APInt ap;
+      if (sz == 0 || sz > 8 || !read_concrete_mem(va, sz, st_in, ap)) return std::nullopt;
+      return ap.getZExtValue();
+    };
+    auto join_states = [&](ConcolicState& dst, const ConcolicState& src) {
+      // Join reg_twoval using the lattice Concrete(c) <= TwoVal{v0,v1} <= Top
+      std::map<uint32_t, std::pair<uint32_t, TwoVal>> new_reg_tv;
+      for (const auto& [off, ent] : dst.reg_twoval) {
+        auto [sz, tv] = ent;
+        if (auto sit = src.reg_twoval.find(off); sit != src.reg_twoval.end() && sit->second == ent) {
+          new_reg_tv[off] = ent;
+        } else if (auto sc = read_state_reg_u64(src, off, sz);
+                   sc && (*sc == tv.v0 || *sc == tv.v1)) {
+          new_reg_tv[off] = ent;
+        }
+      }
+      for (const auto& [off, ent] : src.reg_twoval) {
+        if (new_reg_tv.contains(off)) continue;
+        auto [sz, tv] = ent;
+        if (auto dc = read_state_reg_u64(dst, off, sz); dc && (*dc == tv.v0 || *dc == tv.v1)) {
+          new_reg_tv[off] = ent;
+        }
+      }
+      // Join mem_twoval using the same lattice Concrete(c) <= TwoVal{v0,v1} <= Top
+      std::map<VA, std::pair<uint32_t, TwoVal>> new_mem_tv;
+      for (const auto& [va, ent] : dst.mem_twoval) {
+        auto [sz, tv] = ent;
+        if (auto sit = src.mem_twoval.find(va); sit != src.mem_twoval.end() && sit->second == ent) {
+          new_mem_tv[va] = ent;
+        } else if (auto sc = read_state_mem_u64(src, va, sz);
+                   sc && (*sc == tv.v0 || *sc == tv.v1)) {
+          new_mem_tv[va] = ent;
+        }
+      }
+      for (const auto& [va, ent] : src.mem_twoval) {
+        if (new_mem_tv.contains(va)) continue;
+        auto [sz, tv] = ent;
+        if (auto dc = read_state_mem_u64(dst, va, sz); dc && (*dc == tv.v0 || *dc == tv.v1)) {
+          new_mem_tv[va] = ent;
+        }
+      }
+      for (size_t i = 0; i < dst.reg_known.size(); ++i) {
+        if (dst.reg_known.known(i, 1) &&
+            (!src.reg_known.known(i, 1) || dst.regs[i] != src.regs[i])) {
+          dst.reg_known.mark(i, 1, false);
+        }
+      }
+      dst.mem_ov.merge_from(src.mem_ov, overlay_);
+      dst.reg_twoval = std::move(new_reg_tv);
+      dst.mem_twoval = std::move(new_mem_tv);
+    };
+
     auto& edge_map = incoming_edges_[tk];
     if (auto existing = edge_map.find(from_nk); existing != edge_map.end()) {
       // Join multiple intra-node forks from the same `from_nk` instead of overwriting
-      ConcolicState& es = existing->second;
-      for (size_t i = 0; i < es.reg_known.size(); ++i) {
-        if (es.reg_known.known(i, 1) &&
-            (!st.reg_known.known(i, 1) || es.regs[i] != st.regs[i])) {
-          es.reg_known.mark(i, 1, false);
-        }
-      }
-      es.mem_ov.merge_from(st.mem_ov, overlay_);
+      join_states(existing->second, st);
     } else {
       edge_map[from_nk] = st;
     }
@@ -1236,13 +1331,7 @@ class ExplorerSession {
     ConcolicState merged = edges.begin()->second;
     for (auto it = std::next(edges.begin()); it != edges.end(); ++it) {
       const ConcolicState& es = it->second;
-      for (size_t i = 0; i < merged.reg_known.size(); ++i) {
-        if (merged.reg_known.known(i, 1) &&
-            (!es.reg_known.known(i, 1) || merged.regs[i] != es.regs[i])) {
-          merged.reg_known.mark(i, 1, false);
-        }
-      }
-      merged.mem_ov.merge_from(es.mem_ov, overlay_);
+      join_states(merged, es);
       if (merged.branch_tag != es.branch_tag) merged.branch_tag = 0;
     }
 
@@ -1884,12 +1973,24 @@ class ExplorerSession {
           else if (c.getBitWidth() > dst_bits) c = c.trunc(dst_bits);
           return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
         }
+        if (sv.twoval && dst_bits <= 64) {
+          uint64_t a = twoval_mask(sv.twoval->v0, dst_bits);
+          uint64_t b = twoval_mask(sv.twoval->v1, dst_bits);
+          if (a == b) {
+            llvm::APInt c(dst_bits, a);
+            return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
+          }
+        }
         llvm::Value* v = sv.ir;
         if (v->getType() != dst_ty) {
           unsigned sb = v->getType()->getIntegerBitWidth();
           v = (sb < dst_bits) ? ir.CreateZExt(v, dst_ty) : ir.CreateTrunc(v, dst_ty);
         }
-        return SymVal{v, std::nullopt};
+        std::optional<TwoVal> tv;
+        if (sv.twoval && dst_bits <= 64) {
+          tv = make_twoval_opt(sv.twoval->v0, sv.twoval->v1, dst_bits);
+        }
+        return SymVal{v, std::nullopt, tv};
       };
 
       auto fp_type = [&](unsigned sz) -> llvm::Type* {
@@ -1949,7 +2050,20 @@ class ExplorerSession {
             uint64_t rel = va - arenas_[aidx].base_va;
             auto* gep =
                 ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
-            return SymVal{ir.CreateLoad(ty, gep), std::nullopt};
+            std::optional<TwoVal> tv;
+            if (sz <= 8) {
+              if (auto tit = s.st.mem_twoval.find(va);
+                  tit != s.st.mem_twoval.end() && tit->second.first >= sz) {
+                uint64_t a = twoval_mask(tit->second.second.v0, bits);
+                uint64_t b = twoval_mask(tit->second.second.v1, bits);
+                if (a == b) {
+                  llvm::APInt c(bits, a);
+                  return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
+                }
+                tv = make_twoval_opt(a, b, bits);
+              }
+            }
+            return SymVal{ir.CreateLoad(ty, gep), std::nullopt, tv};
           }
         }
         llvm::Value* ptr = ir.CreateIntToPtr(addr_sv.ir, llvm::PointerType::get(*ctx_, kTargetAS));
@@ -1959,6 +2073,7 @@ class ExplorerSession {
       auto mem_store = [&](const SymVal& addr_sv, const SymVal& val_sv, uint32_t sz) {
         if (addr_sv.cval) {
           VA va = addr_sv.cval->getZExtValue();
+          erase_overlapping_twoval(s.st.mem_twoval, va, sz);
           if (val_sv.cval) {
             for (uint32_t b = 0; b < sz; ++b) {
               uint8_t byte_v =
@@ -1968,6 +2083,9 @@ class ExplorerSession {
           } else {
             for (uint32_t b = 0; b < sz; ++b) {
               s.st.mem_ov.set(va + b, SymMemOverlay::kDirtySym);
+            }
+            if (val_sv.twoval && sz <= 8) {
+              s.st.mem_twoval[va] = {sz, *val_sv.twoval};
             }
           }
           if (opts_.teb_base != 0 && va >= opts_.teb_base && va + sz <= opts_.teb_base + 0x2000) {
@@ -1985,6 +2103,8 @@ class ExplorerSession {
             ir.CreateStore(val_sv.ir, gep);
             return;
           }
+        } else {
+          s.st.mem_twoval.clear();
         }
         llvm::Value* ptr = ir.CreateIntToPtr(addr_sv.ir, llvm::PointerType::get(*ctx_, kTargetAS));
         ir.CreateStore(val_sv.ir, ptr);
@@ -2012,16 +2132,29 @@ class ExplorerSession {
               llvm::APInt c = load_le_apint(s.st.regs.data() + coff, vn.size);
               return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
             }
+            std::optional<TwoVal> tv;
+            if (vn.size <= 8) {
+              if (auto tit = s.st.reg_twoval.find(coff);
+                  tit != s.st.reg_twoval.end() && tit->second.first >= vn.size) {
+                uint64_t a = twoval_mask(tit->second.second.v0, bits);
+                uint64_t b = twoval_mask(tit->second.second.v1, bits);
+                if (a == b) {
+                  llvm::APInt c(bits, a);
+                  return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
+                }
+                tv = make_twoval_opt(a, b, bits);
+              }
+            }
             auto cit = s.reg_ssa_cache.find(coff);
             if (cit != s.reg_ssa_cache.end() && cit->second.first >= vn.size) {
               llvm::Value* cached = cit->second.second;
               if (cached->getType() != ty) cached = ir.CreateTrunc(cached, ty);
-              return SymVal{cached, std::nullopt};
+              return SymVal{cached, std::nullopt, tv};
             }
             auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(coff));
             llvm::Value* ld = ir.CreateLoad(ty, gep);
             s.reg_ssa_cache[coff] = {vn.size, ld};
-            return SymVal{ld, std::nullopt};
+            return SymVal{ld, std::nullopt, tv};
           }
           case VarnodeSpace::Ram: {
             llvm::APInt addr_ap(ptr_bits_, vn.offset);
@@ -2045,11 +2178,15 @@ class ExplorerSession {
           }
           case VarnodeSpace::Register: {
             uint32_t coff = resolve_reg_compact_off(vn.offset, vn.size);
+            erase_overlapping_twoval(s.st.reg_twoval, coff, vn.size);
             if (sv.cval) {
               store_le_apint(s.st.regs.data() + coff, *sv.cval, vn.size);
               s.st.reg_known.mark(coff, vn.size, true);
             } else {
               s.st.reg_known.mark(coff, vn.size, false);
+              if (sv.twoval && vn.size <= 8) {
+                s.st.reg_twoval[coff] = {vn.size, *sv.twoval};
+              }
             }
             invalidate_reg_cache(s, coff, vn.size);
             s.reg_ssa_cache[coff] = {vn.size, sv.ir};
@@ -2057,6 +2194,19 @@ class ExplorerSession {
             if (idx_rip == reg_by_name_.end() || coff != idx_rip->second.first) {
               auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(coff));
               ir.CreateStore(sv.ir, gep);
+            }
+            // x86-64 architectural invariant: ANY 32-bit GPR write (EAX..R15D) zero-extends
+            // to 64 bits. Ghidra SLEIGH omits ZEXT on some 32-bit ops (e.g. `xchg [mem], r32`).
+            if (arch_ == Arch::X86_64 && vn.size == 4 && gpr64_compact_offs_.contains(coff)) {
+              std::memset(s.st.regs.data() + coff + 4, 0, 4);
+              s.st.reg_known.mark(coff + 4, 4, true);
+              erase_overlapping_twoval(s.st.reg_twoval, coff + 4, 4);
+              if (!sv.cval && sv.twoval) {
+                s.st.reg_twoval[coff] = {8, TwoVal{sv.twoval->v0, sv.twoval->v1, 64}};
+              }
+              invalidate_reg_cache(s, coff + 4, 4);
+              auto* gep_hi = ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(coff + 4));
+              ir.CreateStore(llvm::ConstantInt::get(ir.getInt32Ty(), 0), gep_hi);
             }
             break;
           }
@@ -2151,15 +2301,125 @@ class ExplorerSession {
             SymVal a = read_vn(op.inputs[0]);
             unsigned bw = a.ir->getType()->getIntegerBitWidth();
             SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+            if (a.cval && b.cval) {
+              llvm::APInt r = ap_fn(*a.cval, *b.cval);
+              write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              return;
+            }
             if ((opc == ghidra::CPUI_INT_XOR || opc == ghidra::CPUI_INT_SUB) && a.ir == b.ir) {
               llvm::APInt z(bw, 0);
               write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
               return;
             }
-            if (a.cval && b.cval) {
-              llvm::APInt r = ap_fn(*a.cval, *b.cval);
-              write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
-              return;
+            // Sound absorbing & identity algebraic folds so dead/cancelled symbolic values
+            // (e.g. `0 & sym_CF`, `sym | ~0`, `0 * sym`, `sym + 0`) stay concrete instead of
+            // polluting downstream registers, flags, and memory addresses.
+            if (opc == ghidra::CPUI_INT_AND) {
+              if ((a.cval && a.cval->isZero()) || (b.cval && b.cval->isZero())) {
+                llvm::APInt z(bw, 0);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
+                return;
+              }
+              if ((a.cval && a.cval->isAllOnes()) || a.ir == b.ir) {
+                write_vn(*op.output, b);
+                return;
+              }
+              if (b.cval && b.cval->isAllOnes()) {
+                write_vn(*op.output, a);
+                return;
+              }
+            } else if (opc == ghidra::CPUI_INT_OR) {
+              if ((a.cval && a.cval->isAllOnes()) || (b.cval && b.cval->isAllOnes())) {
+                llvm::APInt ones = llvm::APInt::getAllOnes(bw);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, ones), ones});
+                return;
+              }
+              if ((a.cval && a.cval->isZero()) || a.ir == b.ir) {
+                write_vn(*op.output, b);
+                return;
+              }
+              if (b.cval && b.cval->isZero()) {
+                write_vn(*op.output, a);
+                return;
+              }
+            } else if (opc == ghidra::CPUI_INT_MULT) {
+              if ((a.cval && a.cval->isZero()) || (b.cval && b.cval->isZero())) {
+                llvm::APInt z(bw, 0);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
+                return;
+              }
+              if (a.cval && a.cval->isOne()) {
+                write_vn(*op.output, b);
+                return;
+              }
+              if (b.cval && b.cval->isOne()) {
+                write_vn(*op.output, a);
+                return;
+              }
+            } else if (opc == ghidra::CPUI_INT_ADD || opc == ghidra::CPUI_INT_XOR) {
+              if (a.cval && a.cval->isZero()) {
+                write_vn(*op.output, b);
+                return;
+              }
+              if (b.cval && b.cval->isZero()) {
+                write_vn(*op.output, a);
+                return;
+              }
+            } else if (opc == ghidra::CPUI_INT_SUB) {
+              if (b.cval && b.cval->isZero()) {
+                write_vn(*op.output, a);
+                return;
+              }
+            }
+            // TwoVal propagation through binary operations (2-element flat-pair abstract domain)
+            if (bw <= 64) {
+              std::optional<TwoVal> out_tv;
+              bool collapsed = false;
+              llvm::APInt collapsed_val(bw, 0);
+              auto eval_tv_pair = [&](const llvm::APInt& x0, const llvm::APInt& y0,
+                                      const llvm::APInt& x1, const llvm::APInt& y1) {
+                llvm::APInt r0 = ap_fn(x0, y0);
+                llvm::APInt r1 = ap_fn(x1, y1);
+                if (r0 == r1) {
+                  collapsed = true;
+                  collapsed_val = r0;
+                } else {
+                  out_tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
+                }
+              };
+              if (a.twoval && b.cval) {
+                eval_tv_pair(llvm::APInt(bw, a.twoval->v0), *b.cval,
+                             llvm::APInt(bw, a.twoval->v1), *b.cval);
+              } else if (a.cval && b.twoval) {
+                eval_tv_pair(*a.cval, llvm::APInt(bw, b.twoval->v0),
+                             *a.cval, llvm::APInt(bw, b.twoval->v1));
+              } else if (a.twoval && b.twoval && a.ir == b.ir) {
+                eval_tv_pair(llvm::APInt(bw, a.twoval->v0), llvm::APInt(bw, a.twoval->v0),
+                             llvm::APInt(bw, a.twoval->v1), llvm::APInt(bw, a.twoval->v1));
+              } else if (opc == ghidra::CPUI_INT_AND) {
+                if (a.cval && a.cval->popcount() == 1) {
+                  out_tv = make_twoval_opt(0, a.cval->getZExtValue(), bw);
+                } else if (b.cval && b.cval->popcount() == 1) {
+                  out_tv = make_twoval_opt(0, b.cval->getZExtValue(), bw);
+                }
+              } else if (opc == ghidra::CPUI_INT_OR) {
+                if (a.cval && (~(*a.cval)).popcount() == 1) {
+                  out_tv = make_twoval_opt(a.cval->getZExtValue(),
+                                           llvm::APInt::getAllOnes(bw).getZExtValue(), bw);
+                } else if (b.cval && (~(*b.cval)).popcount() == 1) {
+                  out_tv = make_twoval_opt(b.cval->getZExtValue(),
+                                           llvm::APInt::getAllOnes(bw).getZExtValue(), bw);
+                }
+              }
+              if (collapsed) {
+                write_vn(*op.output,
+                         SymVal{llvm::ConstantInt::get(*ctx_, collapsed_val), collapsed_val});
+                return;
+              }
+              if (out_tv) {
+                write_vn(*op.output, SymVal{ir_fn(a.ir, b.ir), std::nullopt, out_tv});
+                return;
+              }
             }
             write_vn(*op.output, SymVal{ir_fn(a.ir, b.ir), std::nullopt});
           };
@@ -2175,9 +2435,24 @@ class ExplorerSession {
               write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, rv), rv});
               return;
             }
+            if (a.ir == b.ir) {
+              bool r = (pred == llvm::CmpInst::ICMP_EQ || pred == llvm::CmpInst::ICMP_ULE ||
+                        pred == llvm::CmpInst::ICMP_SLE);
+              llvm::APInt rv(out_bits, r ? 1 : 0);
+              write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, rv), rv});
+              return;
+            }
+            if ((pred == llvm::CmpInst::ICMP_ULT && b.cval && b.cval->isZero()) ||
+                (pred == llvm::CmpInst::ICMP_ULE && a.cval && a.cval->isZero())) {
+              bool r = (pred == llvm::CmpInst::ICMP_ULE);
+              llvm::APInt rv(out_bits, r ? 1 : 0);
+              write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, rv), rv});
+              return;
+            }
             llvm::Value* cmp = ir.CreateICmp(pred, a.ir, b.ir);
             write_vn(*op.output,
-                     SymVal{ir.CreateZExt(cmp, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt});
+                     SymVal{ir.CreateZExt(cmp, llvm::Type::getIntNTy(*ctx_, out_bits)),
+                            std::nullopt, make_twoval_opt(0, 1, out_bits)});
           };
 
           switch (opc) {
@@ -2187,6 +2462,77 @@ class ExplorerSession {
 
             case ghidra::CPUI_LOAD: {
               SymVal addr = coerce_sv(read_vn(op.inputs[1]), ptr_bits_);
+              if (!addr.cval && addr.twoval &&
+                  (opts_.fork_on_setcc || in_va_ranges(nk.addr, opts_.call_boundary.vm_ranges))) {
+                VA va0 = addr.twoval->v0;
+                VA va1 = addr.twoval->v1;
+                llvm::APInt val0, val1;
+                if (read_concrete_mem(va0, op.output->size, s.st, val0) &&
+                    read_concrete_mem(va1, op.output->size, s.st, val1)) {
+                  if (val0 == val1) {
+                    write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, val0), val0});
+                    break;
+                  }
+                  // Branchless 2-way concrete table load (e.g. VMP V_JCC `load [vsp + idx]`):
+                  // fork cleanly into concrete `val0` (addr == va0) and `val1` (addr == va1)!
+                  llvm::Value* cond_i1 = ir.CreateICmpEQ(
+                      addr.ir, llvm::ConstantInt::get(addr.ir->getType(), va1));
+                  auto* t_bb = llvm::BasicBlock::Create(*ctx_, "forkT", out_fn_);
+                  auto* f_bb = llvm::BasicBlock::Create(*ctx_, "forkF", out_fn_);
+                  node_fork_bbs_[nk].push_back(t_bb);
+                  node_fork_bbs_[nk].push_back(f_bb);
+                  ir.CreateCondBr(cond_i1, t_bb, f_bb);
+
+                  auto write_fork_out = [&](ExecStep& fs, llvm::BasicBlock* bb,
+                                            const llvm::APInt& cv) {
+                    llvm::IRBuilder<> fir(bb);
+                    SymVal sv{llvm::ConstantInt::get(*ctx_, cv), cv};
+                    if (op.output->space == VarnodeSpace::Unique) {
+                      uint64_t key = (op.output->offset << 8) | (op.output->size & 0xFF);
+                      fs.uniques[key] = sv;
+                    } else if (op.output->space == VarnodeSpace::Register) {
+                      uint32_t coff = resolve_reg_compact_off(op.output->offset, op.output->size);
+                      erase_overlapping_twoval(fs.st.reg_twoval, coff, op.output->size);
+                      store_le_apint(fs.st.regs.data() + coff, cv, op.output->size);
+                      fs.st.reg_known.mark(coff, op.output->size, true);
+                      invalidate_reg_cache(fs, coff, op.output->size);
+                      fs.reg_ssa_cache[coff] = {op.output->size, sv.ir};
+                      auto* gep = fir.CreateInBoundsGEP(fir.getInt8Ty(), out_regs_,
+                                                        fir.getInt64(coff));
+                      fir.CreateStore(sv.ir, gep);
+                      if (arch_ == Arch::X86_64 && op.output->size == 4 &&
+                          gpr64_compact_offs_.contains(coff)) {
+                        std::memset(fs.st.regs.data() + coff + 4, 0, 4);
+                        fs.st.reg_known.mark(coff + 4, 4, true);
+                        erase_overlapping_twoval(fs.st.reg_twoval, coff + 4, 4);
+                        invalidate_reg_cache(fs, coff + 4, 4);
+                        auto* gep_hi = fir.CreateInBoundsGEP(fir.getInt8Ty(), out_regs_,
+                                                             fir.getInt64(coff + 4));
+                        fir.CreateStore(llvm::ConstantInt::get(fir.getInt32Ty(), 0), gep_hi);
+                      }
+                    }
+                  };
+
+                  ExecStep ft = s;
+                  ft.dst_bb = t_bb;
+                  ft.reg_ssa_cache.clear();
+                  ft.op_idx = s.op_idx + 1;
+                  ft.st.branch_tag = 1;
+                  write_fork_out(ft, t_bb, val1);
+
+                  ExecStep ff = std::move(s);
+                  ff.dst_bb = f_bb;
+                  ff.reg_ssa_cache.clear();
+                  ff.op_idx += 1;
+                  ff.st.branch_tag = 2;
+                  write_fork_out(ff, f_bb, val0);
+
+                  stack.push_back(std::move(ff));
+                  stack.push_back(std::move(ft));
+                  forked_or_terminated = true;
+                  break;
+                }
+              }
               write_vn(*op.output, mem_load(addr, op.output->size));
               break;
             }
@@ -2246,6 +2592,9 @@ class ExplorerSession {
                 uint64_t sh = b.cval->getLimitedValue(bw);
                 llvm::APInt r = (sh >= bw) ? llvm::APInt(bw, 0) : a.cval->shl(static_cast<unsigned>(sh));
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else if (a.cval && a.cval->isZero()) {
+                llvm::APInt z(bw, 0);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
               } else if (b.cval) {
                 uint64_t sh = b.cval->getLimitedValue(bw);
                 if (sh >= bw) {
@@ -2254,9 +2603,19 @@ class ExplorerSession {
                 } else if (sh == 0) {
                   write_vn(*op.output, a);
                 } else {
+                  std::optional<TwoVal> tv;
+                  if (a.twoval && bw <= 64) {
+                    llvm::APInt r0 = llvm::APInt(bw, a.twoval->v0).shl(static_cast<unsigned>(sh));
+                    llvm::APInt r1 = llvm::APInt(bw, a.twoval->v1).shl(static_cast<unsigned>(sh));
+                    if (r0 == r1) {
+                      write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
+                      break;
+                    }
+                    tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
+                  }
                   write_vn(*op.output,
                            SymVal{ir.CreateShl(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)),
-                                  std::nullopt});
+                                  std::nullopt, tv});
                 }
               } else {
                 auto* bw_c = llvm::ConstantInt::get(a.ir->getType(), bw);
@@ -2276,6 +2635,9 @@ class ExplorerSession {
                 uint64_t sh = b.cval->getLimitedValue(bw);
                 llvm::APInt r = (sh >= bw) ? llvm::APInt(bw, 0) : a.cval->lshr(static_cast<unsigned>(sh));
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else if (a.cval && a.cval->isZero()) {
+                llvm::APInt z(bw, 0);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
               } else if (b.cval) {
                 uint64_t sh = b.cval->getLimitedValue(bw);
                 if (sh >= bw) {
@@ -2284,9 +2646,19 @@ class ExplorerSession {
                 } else if (sh == 0) {
                   write_vn(*op.output, a);
                 } else {
+                  std::optional<TwoVal> tv;
+                  if (a.twoval && bw <= 64) {
+                    llvm::APInt r0 = llvm::APInt(bw, a.twoval->v0).lshr(static_cast<unsigned>(sh));
+                    llvm::APInt r1 = llvm::APInt(bw, a.twoval->v1).lshr(static_cast<unsigned>(sh));
+                    if (r0 == r1) {
+                      write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
+                      break;
+                    }
+                    tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
+                  }
                   write_vn(*op.output,
                            SymVal{ir.CreateLShr(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)),
-                                  std::nullopt});
+                                  std::nullopt, tv});
                 }
               } else {
                 auto* bw_c = llvm::ConstantInt::get(a.ir->getType(), bw);
@@ -2308,15 +2680,27 @@ class ExplorerSession {
                                                                    : llvm::APInt(bw, 0))
                                            : a.cval->ashr(static_cast<unsigned>(sh));
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else if (a.cval && (a.cval->isZero() || a.cval->isAllOnes())) {
+                write_vn(*op.output, a);
               } else if (b.cval) {
                 uint64_t sh = b.cval->getLimitedValue(bw);
                 unsigned clamped = (sh >= bw) ? (bw - 1) : static_cast<unsigned>(sh);
                 if (clamped == 0) {
                   write_vn(*op.output, a);
                 } else {
+                  std::optional<TwoVal> tv;
+                  if (a.twoval && bw <= 64) {
+                    llvm::APInt r0 = llvm::APInt(bw, a.twoval->v0).ashr(clamped);
+                    llvm::APInt r1 = llvm::APInt(bw, a.twoval->v1).ashr(clamped);
+                    if (r0 == r1) {
+                      write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
+                      break;
+                    }
+                    tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
+                  }
                   write_vn(*op.output,
                            SymVal{ir.CreateAShr(a.ir, llvm::ConstantInt::get(a.ir->getType(), clamped)),
-                                  std::nullopt});
+                                  std::nullopt, tv});
                 }
               } else {
                 auto* max_c = llvm::ConstantInt::get(a.ir->getType(), bw - 1);
@@ -2332,7 +2716,12 @@ class ExplorerSession {
                 llvm::APInt r = -(*a.cval);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
-                write_vn(*op.output, SymVal{ir.CreateNeg(a.ir), std::nullopt});
+                unsigned bw = a.ir->getType()->getIntegerBitWidth();
+                std::optional<TwoVal> tv;
+                if (a.twoval && bw <= 64) {
+                  tv = make_twoval_opt(-a.twoval->v0, -a.twoval->v1, bw);
+                }
+                write_vn(*op.output, SymVal{ir.CreateNeg(a.ir), std::nullopt, tv});
               }
               break;
             }
@@ -2342,7 +2731,12 @@ class ExplorerSession {
                 llvm::APInt r = ~(*a.cval);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
-                write_vn(*op.output, SymVal{ir.CreateNot(a.ir), std::nullopt});
+                unsigned bw = a.ir->getType()->getIntegerBitWidth();
+                std::optional<TwoVal> tv;
+                if (a.twoval && bw <= 64) {
+                  tv = make_twoval_opt(~a.twoval->v0, ~a.twoval->v1, bw);
+                }
+                write_vn(*op.output, SymVal{ir.CreateNot(a.ir), std::nullopt, tv});
               }
               break;
             }
@@ -2353,9 +2747,20 @@ class ExplorerSession {
                 llvm::APInt r = a.cval->zextOrTrunc(out_bits);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
+                std::optional<TwoVal> tv;
+                if (a.twoval && out_bits <= 64) {
+                  uint64_t r0 = twoval_mask(a.twoval->v0, out_bits);
+                  uint64_t r1 = twoval_mask(a.twoval->v1, out_bits);
+                  if (r0 == r1) {
+                    llvm::APInt c(out_bits, r0);
+                    write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, c), c});
+                    break;
+                  }
+                  tv = make_twoval_opt(r0, r1, out_bits);
+                }
                 write_vn(*op.output,
                          SymVal{ir.CreateZExtOrTrunc(a.ir, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt});
+                                std::nullopt, tv});
               }
               break;
             }
@@ -2366,9 +2771,20 @@ class ExplorerSession {
                 llvm::APInt r = a.cval->sextOrTrunc(out_bits);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
+                std::optional<TwoVal> tv;
+                if (a.twoval && out_bits <= 64) {
+                  unsigned sb = a.twoval->bits;
+                  llvm::APInt r0 = llvm::APInt(sb, a.twoval->v0).sextOrTrunc(out_bits);
+                  llvm::APInt r1 = llvm::APInt(sb, a.twoval->v1).sextOrTrunc(out_bits);
+                  if (r0 == r1) {
+                    write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
+                    break;
+                  }
+                  tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), out_bits);
+                }
                 write_vn(*op.output,
                          SymVal{ir.CreateSExtOrTrunc(a.ir, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt});
+                                std::nullopt, tv});
               }
               break;
             }
@@ -2406,6 +2822,12 @@ class ExplorerSession {
                 else (void)a.cval->ssub_ov(*b.cval, ov);
                 llvm::APInt r(out_bits, ov ? 1 : 0);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else if (((opc == ghidra::CPUI_INT_CARRY || opc == ghidra::CPUI_INT_SCARRY) &&
+                          ((a.cval && a.cval->isZero()) || (b.cval && b.cval->isZero()))) ||
+                         (opc == ghidra::CPUI_INT_SBORROW &&
+                          ((b.cval && b.cval->isZero()) || a.ir == b.ir))) {
+                llvm::APInt r(out_bits, 0);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
                 auto iid = (opc == ghidra::CPUI_INT_CARRY)
                                ? llvm::Intrinsic::uadd_with_overflow
@@ -2415,7 +2837,7 @@ class ExplorerSession {
                 llvm::Value* cf = ir.CreateExtractValue(ov_s, 1);
                 write_vn(*op.output,
                          SymVal{ir.CreateZExt(cf, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt});
+                                std::nullopt, make_twoval_opt(0, 1, out_bits)});
               }
               break;
             }
@@ -2430,7 +2852,7 @@ class ExplorerSession {
                 llvm::Value* z = ir.CreateICmpEQ(a.ir, llvm::ConstantInt::get(a.ir->getType(), 0));
                 write_vn(*op.output,
                          SymVal{ir.CreateZExt(z, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt});
+                                std::nullopt, make_twoval_opt(0, 1, out_bits)});
               }
               break;
             }
@@ -2449,6 +2871,17 @@ class ExplorerSession {
                               : (opc == ghidra::CPUI_BOOL_OR ? (ba || bb) : (ba != bb));
                 llvm::APInt r(out_bits, br ? 1 : 0);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else if (opc == ghidra::CPUI_BOOL_AND &&
+                         ((a.cval && a.cval->isZero()) || (b.cval && b.cval->isZero()))) {
+                llvm::APInt r(out_bits, 0);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else if (opc == ghidra::CPUI_BOOL_OR &&
+                         ((a.cval && !a.cval->isZero()) || (b.cval && !b.cval->isZero()))) {
+                llvm::APInt r(out_bits, 1);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+              } else if (opc == ghidra::CPUI_BOOL_XOR && a.ir == b.ir) {
+                llvm::APInt r(out_bits, 0);
+                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
                 llvm::Value* ba = ir.CreateICmpNE(a.ir, llvm::ConstantInt::get(a.ir->getType(), 0));
                 llvm::Value* bb = ir.CreateICmpNE(b.ir, llvm::ConstantInt::get(b.ir->getType(), 0));
@@ -2458,7 +2891,7 @@ class ExplorerSession {
                                                                       : ir.CreateXor(ba, bb));
                 write_vn(*op.output,
                          SymVal{ir.CreateZExt(res, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt});
+                                std::nullopt, make_twoval_opt(0, 1, out_bits)});
               }
               break;
             }
@@ -2475,13 +2908,26 @@ class ExplorerSession {
                 llvm::APInt r = shifted.zextOrTrunc(out_bits);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
+                std::optional<TwoVal> tv;
+                if (v.twoval && out_bits <= 64) {
+                  uint64_t r0 = (low_byte * 8 >= 64) ? 0ULL : (v.twoval->v0 >> (low_byte * 8));
+                  uint64_t r1 = (low_byte * 8 >= 64) ? 0ULL : (v.twoval->v1 >> (low_byte * 8));
+                  r0 = twoval_mask(r0, out_bits);
+                  r1 = twoval_mask(r1, out_bits);
+                  if (r0 == r1) {
+                    llvm::APInt c(out_bits, r0);
+                    write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, c), c});
+                    break;
+                  }
+                  tv = make_twoval_opt(r0, r1, out_bits);
+                }
                 llvm::Value* iv = v.ir;
                 if (low_byte > 0) {
                   iv = ir.CreateLShr(iv, llvm::ConstantInt::get(iv->getType(), low_byte * 8));
                 }
                 write_vn(*op.output,
                          SymVal{ir.CreateZExtOrTrunc(iv, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                std::nullopt});
+                                std::nullopt, tv});
               }
               break;
             }
@@ -2658,6 +3104,35 @@ class ExplorerSession {
 
             case ghidra::CPUI_BRANCHIND: {
               SymVal target = coerce_sv(read_vn(op.inputs[0]), ptr_bits_);
+              if (!target.cval && target.twoval) {
+                VA va0 = target.twoval->v0;
+                VA va1 = target.twoval->v1;
+                llvm::Value* cond_i1 = ir.CreateICmpEQ(
+                    target.ir, llvm::ConstantInt::get(target.ir->getType(), va1));
+                auto* t_bb = llvm::BasicBlock::Create(*ctx_, "forkT", out_fn_);
+                auto* f_bb = llvm::BasicBlock::Create(*ctx_, "forkF", out_fn_);
+                node_fork_bbs_[nk].push_back(t_bb);
+                node_fork_bbs_[nk].push_back(f_bb);
+                ir.CreateCondBr(cond_i1, t_bb, f_bb);
+
+                llvm::IRBuilder<> irt(t_bb);
+                llvm::APInt tap(ptr_bits_, va1);
+                ExecStep ft = s;
+                ft.dst_bb = t_bb;
+                ft.reg_ssa_cache.clear();
+                handle_control_transfer(ft, SymVal{llvm::ConstantInt::get(*ctx_, tap), tap},
+                                        /*is_call=*/false, nk, irt);
+
+                llvm::IRBuilder<> irf(f_bb);
+                llvm::APInt fap(ptr_bits_, va0);
+                ExecStep ff = std::move(s);
+                ff.dst_bb = f_bb;
+                ff.reg_ssa_cache.clear();
+                handle_control_transfer(ff, SymVal{llvm::ConstantInt::get(*ctx_, fap), fap},
+                                        /*is_call=*/false, nk, irf);
+                forked_or_terminated = true;
+                break;
+              }
               handle_control_transfer(s, target, /*is_call=*/false, nk, ir);
               forked_or_terminated = true;
               break;
@@ -3317,6 +3792,7 @@ class ExplorerSession {
   std::vector<CompactReg> compact_regs_;
   std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> reg_by_name_;
   std::unordered_map<uint64_t, uint32_t> dyn_reg_offsets_;
+  std::unordered_set<uint32_t> gpr64_compact_offs_;
   std::unordered_set<uint64_t> flag_sleigh_offsets_;
   std::string sp_reg_name_;
   std::string ret_reg_name_;
