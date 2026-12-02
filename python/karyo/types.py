@@ -525,6 +525,7 @@ class ConcolicResult:
     places: Tuple[ConcolicPlace, ...] = ()
     edges: Tuple[Tuple[int, int], ...] = ()
     unresolved_sites: Tuple[ConcolicUnresolvedSite, ...] = ()
+    resolved_indirect: Dict[int, List[int]] = field(default_factory=dict)
 
 
 class ConcolicStateProxy:

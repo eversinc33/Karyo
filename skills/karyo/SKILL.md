@@ -212,7 +212,7 @@ with proj.experiment("concolic_devirt") as exp:
     )
     dev = fn.explore_concolic(config=cfg, overlay=ov)
     # Inspect structured exploration diagnostics if exploration stops early:
-    #   dev.places, dev.edges, dev.unresolved_sites, dev.first_vip_lost_va, dev.first_rsp_lost_va, dev.fastfails
+    #   dev.places, dev.edges, dev.unresolved_sites, dev.resolved_indirect, dev.first_vip_lost_va, dev.first_rsp_lost_va, dev.fastfails
     # Or across N functions sharing the decoded SLEIGH P-Code cache:
     # batch_results = proj.explore_concolic_batch(configs_list, overlay=ov)
     ok, err = dev.ir.verify()

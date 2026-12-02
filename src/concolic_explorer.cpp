@@ -772,8 +772,7 @@ class ExplorerSession {
       // can fold complex branchless dispatchers and speculative `ret` tail-calls into clean
       // `ConstantInt` / `SelectInst` trees.
       {
-        auto cloned = llvm::CloneModule(*mod_);
-        if (auto* cfn = cloned->getFunction(out_fn_->getName())) {
+        auto run_fast_clone_opt = [&](llvm::Module& m) {
           llvm::PassBuilder pb;
           llvm::LoopAnalysisManager lam;
           llvm::FunctionAnalysisManager fam;
@@ -784,20 +783,22 @@ class ExplorerSession {
           pb.registerFunctionAnalyses(fam);
           pb.registerLoopAnalyses(lam);
           pb.crossRegisterProxies(lam, fam, cgam, mam);
-          auto opt_lvl = (out_fn_->size() > 2000) ? llvm::OptimizationLevel::O1 : llvm::OptimizationLevel::O2;
-          llvm::ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(opt_lvl);
-          mpm.run(*cloned, mam);
-          if (scalarize_small_byte_allocas(*cfn)) {
-            llvm::LoopAnalysisManager lam2;
-            llvm::FunctionAnalysisManager fam2;
-            llvm::CGSCCAnalysisManager cgam2;
-            llvm::ModuleAnalysisManager mam2;
-            pb.registerModuleAnalyses(mam2);
-            pb.registerCGSCCAnalyses(cgam2);
-            pb.registerFunctionAnalyses(fam2);
-            pb.registerLoopAnalyses(lam2);
-            pb.crossRegisterProxies(lam2, fam2, cgam2, mam2);
-            pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O1).run(*cloned, mam2);
+          llvm::ModulePassManager mpm;
+          constexpr const char* kFastClonePasses =
+              "function(simplifycfg,sroa,early-cse,instcombine<no-verify-fixpoint>,sccp,gvn,"
+              "correlated-propagation,simplifycfg)";
+          if (auto err = pb.parsePassPipeline(mpm, kFastClonePasses)) {
+            llvm::consumeError(std::move(err));
+            pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O1).run(m, mam);
+          } else {
+            mpm.run(m, mam);
+          }
+        };
+        auto cloned = llvm::CloneModule(*mod_);
+        if (auto* cfn = cloned->getFunction(out_fn_->getName())) {
+          run_fast_clone_opt(*cloned);
+          if (out_fn_->size() <= 512 && scalarize_small_byte_allocas(*cfn)) {
+            run_fast_clone_opt(*cloned);
           }
 
           std::unordered_map<std::string, std::pair<bool, std::vector<VA>>> per_site;
@@ -881,6 +882,14 @@ class ExplorerSession {
 
         JumpIndirectSite site = std::move(sit->second);
         indirect_sites_.erase(sit);
+        if (!site.is_tail_call && site.from_nk.addr != 0) {
+          auto& dst_vec = rep_.resolved_indirect[site.from_nk.addr];
+          for (VA tva : tset.targets) {
+            if (std::find(dst_vec.begin(), dst_vec.end(), tva) == dst_vec.end()) {
+              dst_vec.push_back(tva);
+            }
+          }
+        }
         llvm::BasicBlock* bb = site.bb;
         llvm::CallInst* jcall = site.call;
         llvm::Value* target_val = site.target_expr ? site.target_expr : jcall->getArgOperand(0);
@@ -4511,7 +4520,8 @@ class ExplorerSession {
           }
         }
       }
-      if (ok && (!plan.loads.empty() || !plan.stores.empty() || !plan.memsets.empty())) {
+      if (ok && (!plan.loads.empty() || !plan.stores.empty() || !plan.memsets.empty()) &&
+          !ai->getName().starts_with("karyo_regs") && plan.loads.size() + plan.stores.size() <= 128) {
         plans.push_back(std::move(plan));
       }
     }

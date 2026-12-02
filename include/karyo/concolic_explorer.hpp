@@ -275,6 +275,7 @@ struct ConcolicReport {
   std::vector<ConcolicNodeInfo> places;
   std::vector<std::pair<uint32_t, uint32_t>> edges;
   std::vector<ConcolicUnresolvedSite> unresolved_sites;
+  std::unordered_map<VA, std::vector<VA>> resolved_indirect;
 };
 
 /// VPC-sensitive concolic CFG explorer & specialization engine backed by Ghidra SLEIGH + LLVM 19.

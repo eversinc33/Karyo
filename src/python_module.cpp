@@ -1759,8 +1759,20 @@ PyObject* concolic_report_to_pydict(karyo::ConcolicReport&& rep) {
                     Py_BuildValue("{s:K,s:K,s:s}", "block_va", static_cast<unsigned long long>(u.block_va), "vpc",
                                   static_cast<unsigned long long>(u.vpc), "kind", u.kind.c_str()));
   }
+  PyObject* res_ind_dict = PyDict_New();
+  for (const auto& [fva, tgts] : rep.resolved_indirect) {
+    PyObject* k = PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(fva));
+    PyObject* tl = PyList_New(static_cast<Py_ssize_t>(tgts.size()));
+    for (size_t i = 0; i < tgts.size(); ++i) {
+      PyList_SET_ITEM(tl, static_cast<Py_ssize_t>(i),
+                      PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(tgts[i])));
+    }
+    PyDict_SetItem(res_ind_dict, k, tl);
+    Py_DECREF(k);
+    Py_DECREF(tl);
+  }
   return Py_BuildValue(
-      "{s:N,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:O,s:K,s:K,s:N,s:N,s:N}", "module", mod_cap, "nodes_emitted",
+      "{s:N,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:O,s:K,s:K,s:N,s:N,s:N,s:N}", "module", mod_cap, "nodes_emitted",
       static_cast<unsigned long>(rep.nodes_emitted), "unique_nodes", static_cast<unsigned long>(rep.unique_nodes),
       "unique_vstates", static_cast<unsigned long>(rep.unique_vstates), "external_calls",
       static_cast<unsigned long>(rep.external_calls), "vm_exits", static_cast<unsigned long>(rep.vm_exits),
@@ -1770,7 +1782,7 @@ PyObject* concolic_report_to_pydict(karyo::ConcolicReport&& rep) {
       static_cast<unsigned long>(rep.max_nodes_hits), "vip_symbolized", rep.vip_symbolized ? Py_True : Py_False,
       "first_vip_lost_va", static_cast<unsigned long long>(rep.first_vip_lost_va), "first_rsp_lost_va",
       static_cast<unsigned long long>(rep.first_rsp_lost_va), "places", places_list, "edges", edges_list,
-      "unresolved_sites", unres_list);
+      "unresolved_sites", unres_list, "resolved_indirect", res_ind_dict);
 }
 }  // namespace
 

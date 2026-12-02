@@ -1121,6 +1121,9 @@ class Project:
             unresolved_sites=tuple(
                 ConcolicUnresolvedSite(**u) for u in raw.get("unresolved_sites", ())
             ),
+            resolved_indirect={
+                int(k): [int(x) for x in v] for k, v in raw.get("resolved_indirect", {}).items()
+            },
         )
 
     def explore_concolic(
