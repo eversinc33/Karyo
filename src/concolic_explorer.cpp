@@ -4450,7 +4450,9 @@ class ExplorerSession {
 
             case ghidra::CPUI_BRANCH: {
               if (op.inputs[0].space == VarnodeSpace::Const) {
-                int64_t rel = static_cast<int64_t>(op.inputs[0].offset);
+                const auto& tvn = op.inputs[0];
+                int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
+                                                             : static_cast<int64_t>(tvn.offset);
                 int64_t tidx = static_cast<int64_t>(s.op_idx) + rel;
                 if (tidx >= 0 && static_cast<size_t>(tidx) < ops.size()) {
                   if (static_cast<size_t>(tidx) <= s.op_idx) {
@@ -4486,7 +4488,9 @@ class ExplorerSession {
                 bool taken = !cond_sv.cval->isZero();
                 if (!taken) break;
                 if (op.inputs[0].space == VarnodeSpace::Const) {
-                  int64_t rel = static_cast<int64_t>(op.inputs[0].offset);
+                  const auto& tvn = op.inputs[0];
+                  int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
+                                                               : static_cast<int64_t>(tvn.offset);
                   int64_t tidx = static_cast<int64_t>(s.op_idx) + rel;
                   if (tidx >= 0 && static_cast<size_t>(tidx) < ops.size()) {
                     if (static_cast<size_t>(tidx) <= s.op_idx) {
@@ -4523,7 +4527,9 @@ class ExplorerSession {
               ir.CreateCondBr(cond_i1, t_bb, f_bb);
 
               if (op.inputs[0].space == VarnodeSpace::Const) {
-                int64_t rel = static_cast<int64_t>(op.inputs[0].offset);
+                const auto& tvn = op.inputs[0];
+                int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
+                                                             : static_cast<int64_t>(tvn.offset);
                 int64_t tidx = static_cast<int64_t>(s.op_idx) + rel;
                 if (tidx >= 0 && static_cast<size_t>(tidx) <= s.op_idx) {
                   // Backward intra-instruction P-Code loop (e.g. `REP MOVS`/`STOS`/`SCAS` with symbolic count):

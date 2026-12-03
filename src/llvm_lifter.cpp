@@ -694,7 +694,8 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
   llvm::ModulePassManager cleanup_mpm;
-  if (auto err = PB.parsePassPipeline(cleanup_mpm, "function(mem2reg,simplifycfg,instcombine,adce)")) {
+  if (auto err =
+          PB.parsePassPipeline(cleanup_mpm, "function(mem2reg,simplifycfg,instcombine<no-verify-fixpoint>,adce)")) {
     llvm::consumeError(std::move(err));
   }
 
@@ -970,6 +971,18 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
           return nullptr;
         } else {
           return cur;
+        }
+      }
+
+      if (cur != disp_bb) {
+        if (!all_insts_evaluated) return cur;
+        for (auto& I : *cur) {
+          if (I.isTerminator()) continue;
+          for (llvm::User* u : I.users()) {
+            if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && ui->getParent() != cur) {
+              return cur;
+            }
+          }
         }
       }
 
@@ -2734,11 +2747,14 @@ PCodeBlock eliminate_dead_flags_in_block(const PCodeBlock& block, const std::uno
     auto opc = static_cast<ghidra::OpCode>(op.opcode);
     if ((opc == ghidra::CPUI_BRANCH || opc == ghidra::CPUI_CBRANCH) && !op.inputs.empty() &&
         op.inputs[0].space == VarnodeSpace::Const) {
-      int64_t rel = static_cast<int64_t>(op.inputs[0].offset);
+      const auto& tvn = op.inputs[0];
+      int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
+                                                   : static_cast<int64_t>(tvn.offset);
       int64_t old_target = static_cast<int64_t>(old_j) + rel;
       if (old_target >= 0 && old_target <= static_cast<int64_t>(block.insns[i].ops.size())) {
         int64_t new_target = static_cast<int64_t>(old_to_new[i][static_cast<size_t>(old_target)]);
         op.inputs[0].offset = static_cast<uint64_t>(new_target - static_cast<int64_t>(new_j));
+        op.inputs[0].size = 8;
       }
     }
   }
@@ -3192,7 +3208,9 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
         auto opc = static_cast<ghidra::OpCode>(op.opcode);
         if ((opc == ghidra::CPUI_BRANCH || opc == ghidra::CPUI_CBRANCH) && !op.inputs.empty()) {
           if (op.inputs[0].space == VarnodeSpace::Const) {
-            int64_t rel = static_cast<int64_t>(op.inputs[0].offset);
+            const auto& tvn = op.inputs[0];
+            int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
+                                                         : static_cast<int64_t>(tvn.offset);
             int64_t target_idx = static_cast<int64_t>(op_i) + rel;
             if (target_idx >= 0 && target_idx <= static_cast<int64_t>(pinsn.ops.size())) {
               size_t tidx = static_cast<size_t>(target_idx);
@@ -3453,7 +3471,10 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
 
           case ghidra::CPUI_BRANCH: {
             if (op.inputs[0].space == VarnodeSpace::Const) {
-              int64_t tidx = static_cast<int64_t>(op_i) + static_cast<int64_t>(op.inputs[0].offset);
+              const auto& tvn = op.inputs[0];
+              int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
+                                                           : static_cast<int64_t>(tvn.offset);
+              int64_t tidx = static_cast<int64_t>(op_i) + rel;
               auto it = intra_bbs.find(static_cast<size_t>(tidx));
               if (it != intra_bbs.end()) {
                 builder.CreateBr(it->second);
@@ -3477,7 +3498,10 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
             llvm::Value* cond_raw = read_varnode(op.inputs[1]);
             llvm::Value* cond = builder.CreateICmpNE(cond_raw, llvm::ConstantInt::get(cond_raw->getType(), 0));
             if (op.inputs[0].space == VarnodeSpace::Const) {
-              int64_t tidx = static_cast<int64_t>(op_i) + static_cast<int64_t>(op.inputs[0].offset);
+              const auto& tvn = op.inputs[0];
+              int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
+                                                           : static_cast<int64_t>(tvn.offset);
+              int64_t tidx = static_cast<int64_t>(op_i) + rel;
               llvm::BasicBlock* true_bb =
                   intra_bbs.contains(static_cast<size_t>(tidx)) ? intra_bbs[static_cast<size_t>(tidx)] : exit_bb;
               llvm::BasicBlock* fall_bb = llvm::BasicBlock::Create(ctx, "intra_cont", fn);

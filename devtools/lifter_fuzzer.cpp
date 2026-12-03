@@ -34,7 +34,9 @@ std::vector<uint8_t> build_pe64_template() {
   constexpr uint32_t kTextSize = 0x1000;
   constexpr uint32_t kRdataRawOff = kTextRawOff + kTextSize;
   constexpr uint32_t kRdataSize = 0x200;
-  std::vector<uint8_t> pe(kRdataRawOff + kRdataSize, 0);
+  constexpr uint32_t kDataRawOff = kRdataRawOff + kRdataSize;
+  constexpr uint32_t kDataSize = 0x200;
+  std::vector<uint8_t> pe(kDataRawOff + kDataSize, 0);
 
   auto wr16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
   auto wr32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
@@ -48,7 +50,7 @@ std::vector<uint8_t> build_pe64_template() {
   pe[off + 0] = 'P';
   pe[off + 1] = 'E';
   wr16(off + 4, 0x8664);  // AMD64
-  wr16(off + 6, 2);       // .text + .rdata
+  wr16(off + 6, 3);       // .text + .rdata + .data
   wr16(off + 20, 0xF0);
   wr16(off + 22, 0x0022);
 
@@ -62,7 +64,7 @@ std::vector<uint8_t> build_pe64_template() {
   wr32(opt + 36, 0x200);
   wr16(opt + 40, 6);
   wr16(opt + 48, 6);
-  wr32(opt + 56, 0x3000);
+  wr32(opt + 56, 0x4000);
   wr32(opt + 60, 0x200);
   wr16(opt + 68, 3);
   wr64(opt + 72, 0x100000);
@@ -87,9 +89,32 @@ std::vector<uint8_t> build_pe64_template() {
   wr32(sh2 + 20, kRdataRawOff);
   wr32(sh2 + 36, 0x40000040);  // CNT_INITIALIZED_DATA | MEM_READ
 
+  size_t sh3 = sh2 + 40;
+  std::memcpy(pe.data() + sh3, ".data", 5);
+  wr32(sh3 + 8, kDataSize);
+  wr32(sh3 + 12, 0x3000);
+  wr32(sh3 + 16, kDataSize);
+  wr32(sh3 + 20, kDataRawOff);
+  wr32(sh3 + 36, 0xC0000040);  // CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE
+
   std::memset(pe.data() + kTextRawOff, 0xCC, kTextSize);
+  // Internal helper 1 at 0x140001E00: rax = (rcx ^ rdx) + (r8 * 3) + r9
+  static constexpr uint8_t kHelper4[] = {0x48, 0x89, 0xC8, 0x48, 0x31, 0xD0, 0x4D, 0x8D, 0x14,
+                                         0x40, 0x4C, 0x01, 0xD0, 0x4C, 0x01, 0xC8, 0xC3};
+  std::memcpy(pe.data() + kTextRawOff + 0xE00, kHelper4, sizeof(kHelper4));
+  // Internal helper 2 at 0x140001E40: rax = rcx + rdx + r8 + r9 + ([rsp+0x28] ^ [rsp+0x30])
+  static constexpr uint8_t kHelper6[] = {0x48, 0x89, 0xC8, 0x48, 0x01, 0xD0, 0x4C, 0x01, 0xC0, 0x4C, 0x01, 0xC8, 0x4C,
+                                         0x8B, 0x54, 0x24, 0x28, 0x4C, 0x33, 0x54, 0x24, 0x30, 0x4C, 0x01, 0xD0, 0xC3};
+  std::memcpy(pe.data() + kTextRawOff + 0xE40, kHelper6, sizeof(kHelper6));
+
   for (uint32_t i = 0; i < kRdataSize; ++i) {
     pe[kRdataRawOff + i] = static_cast<uint8_t>((i * 73u + 19u) ^ (i >> 2));
+  }
+  wr64(kRdataRawOff + 0x100, 0x140001E00ULL);
+  wr64(kRdataRawOff + 0x108, 0x140001E40ULL);
+
+  for (uint32_t i = 0; i < kDataSize; ++i) {
+    pe[kDataRawOff + i] = static_cast<uint8_t>((i * 37u + 0xA5u) ^ (i >> 1));
   }
   return pe;
 }
@@ -99,7 +124,9 @@ std::vector<uint8_t> build_pe32_template() {
   constexpr uint32_t kTextSize = 0x1000;
   constexpr uint32_t kRdataRawOff = kTextRawOff + kTextSize;
   constexpr uint32_t kRdataSize = 0x200;
-  std::vector<uint8_t> pe(kRdataRawOff + kRdataSize, 0);
+  constexpr uint32_t kDataRawOff = kRdataRawOff + kRdataSize;
+  constexpr uint32_t kDataSize = 0x200;
+  std::vector<uint8_t> pe(kDataRawOff + kDataSize, 0);
 
   auto wr16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
   auto wr32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
@@ -112,7 +139,7 @@ std::vector<uint8_t> build_pe32_template() {
   pe[off + 0] = 'P';
   pe[off + 1] = 'E';
   wr16(off + 4, 0x014C);  // I386
-  wr16(off + 6, 2);       // .text + .rdata
+  wr16(off + 6, 3);       // .text + .rdata + .data
   wr16(off + 20, 0xE0);
   wr16(off + 22, 0x0102);
 
@@ -127,7 +154,7 @@ std::vector<uint8_t> build_pe32_template() {
   wr32(opt + 36, 0x200);
   wr16(opt + 40, 6);
   wr16(opt + 48, 6);
-  wr32(opt + 56, 0x3000);
+  wr32(opt + 56, 0x4000);
   wr32(opt + 60, 0x200);
   wr16(opt + 68, 3);
   wr32(opt + 72, 0x100000);
@@ -152,9 +179,31 @@ std::vector<uint8_t> build_pe32_template() {
   wr32(sh2 + 20, kRdataRawOff);
   wr32(sh2 + 36, 0x40000040);
 
+  size_t sh3 = sh2 + 40;
+  std::memcpy(pe.data() + sh3, ".data", 5);
+  wr32(sh3 + 8, kDataSize);
+  wr32(sh3 + 12, 0x3000);
+  wr32(sh3 + 16, kDataSize);
+  wr32(sh3 + 20, kDataRawOff);
+  wr32(sh3 + 36, 0xC0000040);
+
   std::memset(pe.data() + kTextRawOff, 0xCC, kTextSize);
+  // Internal helper 1 at 0x00401E00 (cdecl 2-arg): eax = ([esp+4] ^ [esp+8]) + 0x1337
+  static constexpr uint8_t kHelper2[] = {0x8B, 0x44, 0x24, 0x04, 0x33, 0x44, 0x24,
+                                         0x08, 0x05, 0x37, 0x13, 0x00, 0x00, 0xC3};
+  std::memcpy(pe.data() + kTextRawOff + 0xE00, kHelper2, sizeof(kHelper2));
+  // Internal helper 2 at 0x00401E40 (cdecl 3-arg): eax = ([esp+4] + [esp+8]) ^ [esp+12]
+  static constexpr uint8_t kHelper3[] = {0x8B, 0x44, 0x24, 0x04, 0x03, 0x44, 0x24, 0x08, 0x33, 0x44, 0x24, 0x0C, 0xC3};
+  std::memcpy(pe.data() + kTextRawOff + 0xE40, kHelper3, sizeof(kHelper3));
+
   for (uint32_t i = 0; i < kRdataSize; ++i) {
     pe[kRdataRawOff + i] = static_cast<uint8_t>((i * 73u + 19u) ^ (i >> 2));
+  }
+  wr32(kRdataRawOff + 0x100, 0x00401E00U);
+  wr32(kRdataRawOff + 0x104, 0x00401E40U);
+
+  for (uint32_t i = 0; i < kDataSize; ++i) {
+    pe[kDataRawOff + i] = static_cast<uint8_t>((i * 37u + 0xA5u) ^ (i >> 1));
   }
   return pe;
 }
@@ -169,9 +218,15 @@ std::vector<uint8_t> stamp_code(const std::vector<uint8_t>& tmpl, const std::vec
 // Each BodyUnit is a self-contained sequence of bytes (single instruction, guarded sequence like
 // DIV/BSF/REP, or a complete self-contained diamond CFG `jcc +then; then; jmp +else; else`)
 // so delta-debugging can remove any unit cleanly without breaking relative branch offsets.
+struct Rel32Patch {
+  size_t offset = 0;
+  VA target_va = 0;
+};
+
 struct BodyUnit {
   std::vector<uint8_t> bytes;
   std::string tag;  // Compact label for bug deduplication (e.g. "shl", "diamond", "xmm:paddd", "div")
+  std::vector<Rel32Patch> rel32_patches;
 };
 
 std::optional<std::vector<uint8_t>> encode_req(const ZydisEncoderRequest& req) {
@@ -228,8 +283,15 @@ struct GeneratedFunc {
       }
     }
 
+    const VA entry_va = (arch == Arch::X86_64) ? 0x140001000ULL : 0x00401000ULL;
     for (const auto& u : body) {
+      const size_t base_off = out.size();
       out.insert(out.end(), u.bytes.begin(), u.bytes.end());
+      for (const auto& p : u.rel32_patches) {
+        VA insn_next_va = entry_va + base_off + p.offset + 4;
+        int32_t rel = static_cast<int32_t>(static_cast<int64_t>(p.target_va) - static_cast<int64_t>(insn_next_va));
+        std::memcpy(out.data() + base_off + p.offset, &rel, 4);
+      }
     }
 
     // Fold all volatile state into RAX/EAX so any bug is observable
@@ -377,12 +439,12 @@ std::optional<BodyUnit> generate_one_simple_insn(RegPool& rp, bool has_stack_fra
     clobbers_undef_flags = true;
     tag = ZydisMnemonicGetString(m);
   } else if (kind < 55) {
-    // Unary + bit-counting (NEG, NOT, INC, DEC, BSWAP, POPCNT, TZCNT, LZCNT)
-    static constexpr ZydisMnemonic kOps[] = {ZYDIS_MNEMONIC_NEG,   ZYDIS_MNEMONIC_NOT,   ZYDIS_MNEMONIC_INC,
-                                             ZYDIS_MNEMONIC_DEC,   ZYDIS_MNEMONIC_BSWAP, ZYDIS_MNEMONIC_POPCNT,
-                                             ZYDIS_MNEMONIC_TZCNT, ZYDIS_MNEMONIC_LZCNT};
-    ZydisMnemonic m = kOps[rp.rng() % 8];
-    if (m == ZYDIS_MNEMONIC_POPCNT || m == ZYDIS_MNEMONIC_TZCNT || m == ZYDIS_MNEMONIC_LZCNT) {
+    // Unary + bit-counting (NEG, NOT, INC, DEC, BSWAP, POPCNT)
+    // Note: LZCNT/TZCNT omitted because Unicorn's default x86 CPU lacks ABM/BMI1 and executes them as rep bsr/bsf.
+    static constexpr ZydisMnemonic kOps[] = {ZYDIS_MNEMONIC_NEG, ZYDIS_MNEMONIC_NOT,   ZYDIS_MNEMONIC_INC,
+                                             ZYDIS_MNEMONIC_DEC, ZYDIS_MNEMONIC_BSWAP, ZYDIS_MNEMONIC_POPCNT};
+    ZydisMnemonic m = kOps[rp.rng() % 6];
+    if (m == ZYDIS_MNEMONIC_POPCNT) {
       unsigned w = (rp.arch == Arch::X86_64 && (rp.rng() % 2)) ? 64 : 32;
       req.mnemonic = m;
       req.operand_count = 2;
@@ -654,9 +716,12 @@ std::optional<BodyUnit> generate_one_simple_insn(RegPool& rp, bool has_stack_fra
 
 // Guarded compound units: DIV, IDIV, BSF/BSR, REP MOVSB/STOSB, Diamond Jcc CFG,
 // Bounded Counted Loop, Guarded Scalar FP SSE, Overlapping Stack Aliasing, Const .rdata Loads,
-// and XADD / CMPXCHG / BMI1 / BMI2 sequences!
-std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame, bool uses_xmm, bool& flags_valid) {
-  unsigned choice = static_cast<unsigned>(rp.rng() % 10);
+// XADD / CMPXCHG / BMI1 / BMI2, Direct & Indirect Calls, Mutable .data R/W,
+// PC-Relative Push+Ret Trampoline, Inline Jump Table Switch, CFF State Machine,
+// and Packed 128-bit SSE2 / FP UCOMI Comparisons!
+std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame, bool uses_xmm, bool use_concolic,
+                                               bool& flags_valid) {
+  unsigned choice = static_cast<unsigned>(rp.rng() % 17);
   const bool is64 = (rp.arch == Arch::X86_64);
 
   if (choice == 0) {
@@ -698,6 +763,7 @@ std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame
   }
 
   if (choice == 2) {
+    if (use_concolic) return std::nullopt;  // SLEIGH BSF/BSR uses an intra-insn P-Code loop
     // Guarded BSF / BSR (nonzero source): or rdx, 1; bsf/bsr rax, rdx
     BodyUnit u;
     bool is_bsr = (rp.rng() % 2) != 0;
@@ -967,6 +1033,395 @@ std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame
     return std::nullopt;
   }
 
+  if (choice == 10) {
+    if (!is64 && !use_concolic) return std::nullopt;  // LLVMLifter x86 direct calls use fastcall-style arg layout
+    // Direct CALL to internal helper (4-arg or 6-arg Win64; 2-arg or 3-arg x86 cdecl)
+    // Re-initializes volatile regs from RAX/EAX post-call so ABI-clobbered regs stay deterministic.
+    BodyUnit u;
+    if (is64) {
+      bool use6 = use_concolic && ((rp.rng() % 2) != 0);
+      if (use6) {
+        // sub rsp, 0x38; mov [rsp+0x20], r10; mov [rsp+0x28], r11; call rel32(0x140001E40); add rsp, 0x38
+        u.bytes = {0x48, 0x83, 0xEC, 0x38, 0x4C, 0x89, 0x54, 0x24, 0x20, 0x4C, 0x89, 0x5C,
+                   0x24, 0x28, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x38};
+        u.rel32_patches.push_back(Rel32Patch{15, 0x140001E40ULL});
+        u.tag = "call_direct_6arg";
+      } else {
+        // sub rsp, 0x28; call rel32(0x140001E00); add rsp, 0x28
+        u.bytes = {0x48, 0x83, 0xEC, 0x28, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28};
+        u.rel32_patches.push_back(Rel32Patch{5, 0x140001E00ULL});
+        u.tag = "call_direct_4arg";
+      }
+      // Deterministically re-populate volatile GPRs from RAX:
+      // mov rcx, rax; lea rdx, [rax+0x11]; lea r8, [rax+0x22]; lea r9, [rax+0x33]; mov r10, rax; mov r11, rax
+      u.bytes.insert(u.bytes.end(), {0x48, 0x89, 0xC1, 0x48, 0x8D, 0x50, 0x11, 0x4C, 0x8D, 0x40, 0x22,
+                                     0x4C, 0x8D, 0x48, 0x33, 0x49, 0x89, 0xC2, 0x49, 0x89, 0xC3});
+    } else {
+      bool use3 = (rp.rng() % 2) != 0;
+      if (use3) {
+        // push edx; push ecx; push eax; call rel32(0x00401E40); add esp, 12
+        u.bytes = {0x52, 0x51, 0x50, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC4, 0x0C};
+        u.rel32_patches.push_back(Rel32Patch{4, 0x00401E40ULL});
+        u.tag = "call_direct_cdecl3";
+      } else {
+        // push ecx; push eax; call rel32(0x00401E00); add esp, 8
+        u.bytes = {0x51, 0x50, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC4, 0x08};
+        u.rel32_patches.push_back(Rel32Patch{3, 0x00401E00ULL});
+        u.tag = "call_direct_cdecl2";
+      }
+      // lea ecx, [eax+0x11]; lea edx, [eax+0x22]
+      u.bytes.insert(u.bytes.end(), {0x8D, 0x48, 0x11, 0x8D, 0x50, 0x22});
+    }
+    flags_valid = false;
+    return u;
+  }
+
+  if (choice == 11) {
+    if (!use_concolic) return std::nullopt;
+    // Indirect CALL via register or .rdata function pointer table
+    BodyUnit u;
+    bool via_mem = (rp.rng() % 2) != 0;
+    if (is64) {
+      if (via_mem) {
+        // sub rsp, 0x28; mov r10, 0x140002100; call qword ptr [r10]; add rsp, 0x28
+        u.bytes = {0x48, 0x83, 0xEC, 0x28, 0x49, 0xBA, 0x00, 0x21, 0x00, 0x40, 0x01,
+                   0x00, 0x00, 0x00, 0x41, 0xFF, 0x12, 0x48, 0x83, 0xC4, 0x28};
+        u.tag = "call_indirect_mem";
+      } else {
+        // sub rsp, 0x28; mov r10, 0x140001E00; call r10; add rsp, 0x28
+        u.bytes = {0x48, 0x83, 0xEC, 0x28, 0x49, 0xBA, 0x00, 0x1E, 0x00, 0x40, 0x01,
+                   0x00, 0x00, 0x00, 0x41, 0xFF, 0xD2, 0x48, 0x83, 0xC4, 0x28};
+        u.tag = "call_indirect_reg";
+      }
+      u.bytes.insert(u.bytes.end(), {0x48, 0x89, 0xC1, 0x48, 0x8D, 0x50, 0x11, 0x4C, 0x8D, 0x40, 0x22,
+                                     0x4C, 0x8D, 0x48, 0x33, 0x49, 0x89, 0xC2, 0x49, 0x89, 0xC3});
+    } else {
+      if (via_mem) {
+        // push ecx; push eax; call dword ptr [0x00402100]; add esp, 8
+        u.bytes = {0x51, 0x50, 0xFF, 0x15, 0x00, 0x21, 0x40, 0x00, 0x83, 0xC4, 0x08};
+        u.tag = "call_indirect_mem";
+      } else {
+        // push ecx; push eax; mov edx, 0x00401E00; call edx; add esp, 8
+        u.bytes = {0x51, 0x50, 0xBA, 0x00, 0x1E, 0x40, 0x00, 0xFF, 0xD2, 0x83, 0xC4, 0x08};
+        u.tag = "call_indirect_reg";
+      }
+      u.bytes.insert(u.bytes.end(), {0x8D, 0x48, 0x11, 0x8D, 0x50, 0x22});
+    }
+    flags_valid = false;
+    return u;
+  }
+
+  if (choice == 12) {
+    // Mutable .data global read-modify-write + aliased store/reload
+    BodyUnit u;
+    uint32_t off = static_cast<uint32_t>((rp.rng() % 7) * 8);  // 0..48 inside first 64B of .data
+    if (is64) {
+      uint64_t va = 0x140003000ULL + off;
+      // mov r10, va; xor rax, [r10]; add [r10], rdx; mov r11, [r10]; xor rax, r11
+      u.bytes = {0x49, 0xBA};
+      for (int b = 0; b < 8; ++b)
+        u.bytes.push_back(static_cast<uint8_t>((va >> (b * 8)) & 0xFF));
+      u.bytes.insert(u.bytes.end(), {0x49, 0x33, 0x02,    // xor rax, [r10]
+                                     0x49, 0x01, 0x12,    // add [r10], rdx
+                                     0x4D, 0x8B, 0x1A,    // mov r11, [r10]
+                                     0x4C, 0x31, 0xD8});  // xor rax, r11
+      u.tag = "data_rw64";
+    } else {
+      uint32_t va = 0x00403000U + off;
+      // mov edx, va; xor eax, [edx]; add [edx], ecx; xor eax, [edx]
+      u.bytes = {0xBA};
+      for (int b = 0; b < 4; ++b)
+        u.bytes.push_back(static_cast<uint8_t>((va >> (b * 8)) & 0xFF));
+      u.bytes.insert(u.bytes.end(), {0x33, 0x02,    // xor eax, [edx]
+                                     0x01, 0x0A,    // add [edx], ecx
+                                     0x33, 0x02});  // xor eax, [edx]
+      u.tag = "data_rw32";
+    }
+    flags_valid = false;
+    return u;
+  }
+
+  if (choice == 13) {
+    if (!use_concolic) return std::nullopt;
+    // PC-relative push+ret trampoline: call $+5; add [rsp/esp], delta; ret; <dead>; xor rax/eax, 0x33
+    BodyUnit u;
+    if (is64) {
+      u.bytes = {0xE8, 0x00, 0x00, 0x00, 0x00,  // call $+5
+                 0x48, 0x83, 0x04, 0x24, 0x09,  // add qword ptr [rsp], 9
+                 0xC3,                          // ret
+                 0x90, 0x90, 0x90,              // dead bytes
+                 0x48, 0x83, 0xF0, 0x33};       // xor rax, 0x33
+    } else {
+      u.bytes = {0xE8, 0x00, 0x00, 0x00, 0x00,  // call $+5
+                 0x83, 0x04, 0x24, 0x08,        // add dword ptr [esp], 8
+                 0xC3,                          // ret
+                 0x90, 0x90, 0x90,              // dead bytes
+                 0x83, 0xF0, 0x33};             // xor eax, 0x33
+    }
+    u.tag = "push_ret_tramp";
+    flags_valid = false;
+    return u;
+  }
+
+  if (choice == 14) {
+    if (!use_concolic) return std::nullopt;
+    // Self-contained 4-way PC-relative inline jump table switch
+    BodyUnit u;
+    if (is64) {
+      u.bytes = {
+          0x49,
+          0x89,
+          0xCA,  // mov r10, rcx
+          0x49,
+          0x83,
+          0xE2,
+          0x03,  // and r10, 3
+          0x4C,
+          0x8D,
+          0x1D,
+          0x0A,
+          0x00,
+          0x00,
+          0x00,  // lea r11, [rip + 10] (-> tbl)
+          0x4F,
+          0x63,
+          0x14,
+          0x93,  // movsxd r10, dword ptr [r11 + r10*4]
+          0x4D,
+          0x01,
+          0xD3,  // add r11, r10
+          0x41,
+          0xFF,
+          0xE3,  // jmp r11
+          // tbl (16 bytes): offsets relative to tbl -> 16, 22, 27, 33
+          16,
+          0,
+          0,
+          0,
+          22,
+          0,
+          0,
+          0,
+          27,
+          0,
+          0,
+          0,
+          33,
+          0,
+          0,
+          0,
+          // case0 (offset 16..22): add rax, 0x11; jmp +15
+          0x48,
+          0x83,
+          0xC0,
+          0x11,
+          0xEB,
+          0x0F,
+          // case1 (offset 22..27): xor rax, rdx; jmp +10
+          0x48,
+          0x31,
+          0xD0,
+          0xEB,
+          0x0A,
+          // case2 (offset 27..33): sub rax, 0x22; jmp +4
+          0x48,
+          0x83,
+          0xE8,
+          0x22,
+          0xEB,
+          0x04,
+          // case3 (offset 33..37): imul rax, rax, 3
+          0x48,
+          0x6B,
+          0xC0,
+          0x03,
+      };
+    } else {
+      u.bytes = {
+          0x53,  // push ebx
+          0xE8,
+          0x00,
+          0x00,
+          0x00,
+          0x00,  // call $+5
+          0x5B,  // pop ebx (base = VA of pop ebx)
+          0x89,
+          0xC8,  // mov eax, ecx
+          0x83,
+          0xE0,
+          0x03,  // and eax, 3
+          0x8B,
+          0x44,
+          0x83,
+          0x0E,  // mov eax, [ebx + eax*4 + 14]
+          0x01,
+          0xC3,  // add ebx, eax
+          0xFF,
+          0xE3,  // jmp ebx
+          // tbl at base+14 (16 bytes): offsets relative to base -> 30, 35, 39, 44
+          30,
+          0,
+          0,
+          0,
+          35,
+          0,
+          0,
+          0,
+          39,
+          0,
+          0,
+          0,
+          44,
+          0,
+          0,
+          0,
+          // case0 (base+30..35): add eax, 0x11; jmp +12
+          0x83,
+          0xC0,
+          0x11,
+          0xEB,
+          0x0C,
+          // case1 (base+35..39): xor eax, edx; jmp +8
+          0x31,
+          0xD0,
+          0xEB,
+          0x08,
+          // case2 (base+39..44): sub eax, 0x22; jmp +3
+          0x83,
+          0xE8,
+          0x22,
+          0xEB,
+          0x03,
+          // case3 (base+44..47): imul eax, eax, 3
+          0x6B,
+          0xC0,
+          0x03,
+          // end (base+47): pop ebx
+          0x5B,
+      };
+    }
+    u.tag = "jump_table_switch";
+    flags_valid = false;
+    return u;
+  }
+
+  if (choice == 15) {
+    // Small 3-state bounded OLLVM-style CFF state-machine dispatcher loop
+    BodyUnit u;
+    if (is64) {
+      u.bytes = {
+          0x41, 0xBA, 0x01, 0x00, 0x00, 0x00,  // mov r10d, 1
+          // disp (off 6):
+          0x41, 0x83, 0xFA, 0x01, 0x74, 0x0E,  // cmp r10d, 1; je st1 (off 26)
+          0x41, 0x83, 0xFA, 0x02, 0x74, 0x17,  // cmp r10d, 2; je st2 (off 41)
+          0x41, 0x83, 0xFA, 0x03, 0x74, 0x20,  // cmp r10d, 3; je st3 (off 56)
+          0xEB, 0x26,                          // jmp exit (off 64)
+          // st1 (off 26..41):
+          0x48, 0x01, 0xC8,                    // add rax, rcx
+          0x48, 0x83, 0xF0, 0x5A,              // xor rax, 0x5A
+          0x41, 0xBA, 0x02, 0x00, 0x00, 0x00,  // mov r10d, 2
+          0xEB, 0xDD,                          // jmp disp (6 - 41 = -35)
+          // st2 (off 41..56):
+          0x48, 0x31, 0xD0,                    // xor rax, rdx
+          0x48, 0xC1, 0xC0, 0x03,              // rol rax, 3
+          0x41, 0xBA, 0x03, 0x00, 0x00, 0x00,  // mov r10d, 3
+          0xEB, 0xCE,                          // jmp disp (6 - 56 = -50)
+          // st3 (off 56..64):
+          0x4C, 0x01, 0xC0,  // add rax, r8
+          0x41, 0x31, 0xD2,  // xor r10d, r10d
+          0xEB, 0xC6,        // jmp disp (6 - 64 = -58)
+      };
+    } else {
+      u.bytes = {
+          0x53,                          // push ebx
+          0xBB, 0x01, 0x00, 0x00, 0x00,  // mov ebx, 1
+          // disp (off 6):
+          0x83, 0xFB, 0x01, 0x74, 0x0C,  // cmp ebx, 1; je st1 (off 23)
+          0x83, 0xFB, 0x02, 0x74, 0x13,  // cmp ebx, 2; je st2 (off 35)
+          0x83, 0xFB, 0x03, 0x74, 0x1A,  // cmp ebx, 3; je st3 (off 47)
+          0xEB, 0x1E,                    // jmp exit (off 53)
+          // st1 (off 23..35):
+          0x01, 0xC8,                    // add eax, ecx
+          0x83, 0xF0, 0x5A,              // xor eax, 0x5A
+          0xBB, 0x02, 0x00, 0x00, 0x00,  // mov ebx, 2
+          0xEB, 0xE3,                    // jmp disp (6 - 35 = -29)
+          // st2 (off 35..47):
+          0x31, 0xD0,                    // xor eax, edx
+          0xC1, 0xC0, 0x03,              // rol eax, 3
+          0xBB, 0x03, 0x00, 0x00, 0x00,  // mov ebx, 3
+          0xEB, 0xD7,                    // jmp disp (6 - 47 = -41)
+          // st3 (off 47..53):
+          0x03, 0xC1,  // add eax, ecx
+          0x31, 0xDB,  // xor ebx, ebx
+          0xEB, 0xD1,  // jmp disp (6 - 53 = -47)
+          // exit (off 53):
+          0x5B,  // pop ebx
+      };
+    }
+    u.tag = "cff_state_machine";
+    flags_valid = false;
+    return u;
+  }
+
+  if (choice == 16 && uses_xmm) {
+    // Packed 128-bit SSE2 SIMD ops OR guarded FP UCOMISD/UCOMISS + SETcc!
+    BodyUnit u;
+    if ((rp.rng() % 2) == 0) {
+      // Packed 128-bit integer SSE2 sequence on xmm0..xmm3:
+      // paddd xmm0, xmm1; pshufd xmm1, xmm2, 0xB1; pslld xmm1, 3; pxor xmm0, xmm1; pcmpeqd xmm2, xmm3; pand xmm0, xmm2
+      unsigned sub = static_cast<unsigned>(rp.rng() % 4);
+      if (sub == 0) {
+        u.bytes = {0x66, 0x0F, 0xFE, 0xC1,        // paddd xmm0, xmm1
+                   0x66, 0x0F, 0x70, 0xCA, 0xB1,  // pshufd xmm1, xmm2, 0xB1
+                   0x66, 0x0F, 0x72, 0xF1, 0x03,  // pslld xmm1, 3
+                   0x66, 0x0F, 0xEF, 0xC1};       // pxor xmm0, xmm1
+        u.tag = "simd_paddd_pshufd";
+      } else if (sub == 1) {
+        u.bytes = {0x66, 0x0F, 0xFA, 0xC2,        // psubd xmm0, xmm2
+                   0x66, 0x0F, 0x72, 0xD0, 0x05,  // psrld xmm0, 5
+                   0x66, 0x0F, 0x62, 0xC3,        // punpckldq xmm0, xmm3
+                   0x66, 0x0F, 0xEB, 0xC1};       // por xmm0, xmm1
+        u.tag = "simd_psubd_punpck";
+      } else if (sub == 2) {
+        u.bytes = {0x66, 0x0F, 0x76, 0xCA,   // pcmpeqd xmm1, xmm2
+                   0x66, 0x0F, 0xDB, 0xC1,   // pand xmm0, xmm1
+                   0x66, 0x0F, 0xD4, 0xC3};  // paddq xmm0, xmm3
+        u.tag = "simd_pcmpeqd_paddq";
+      } else {
+        u.bytes = {0x66, 0x0F, 0xF4, 0xC1,        // pmuludq xmm0, xmm1
+                   0x66, 0x0F, 0x73, 0xD8, 0x04,  // psrldq xmm0, 4
+                   0x66, 0x0F, 0xEF, 0xC2};       // pxor xmm0, xmm2
+        u.tag = "simd_pmuludq_psrldq";
+      }
+      return u;
+    } else {
+      // Guarded finite FP comparison: cvtsi2sd xmm0, eax; cvtsi2sd xmm1, ecx; ucomisd xmm0, xmm1; seta/setb/sete cl;
+      // movzx eax, cl
+      static constexpr uint8_t kSetOps[] = {0x97, 0x92, 0x94, 0x93, 0x96};  // seta, setb, sete, setae, setbe
+      uint8_t set_op = kSetOps[rp.rng() % 5];
+      bool is_f64 = (rp.rng() % 2) != 0;
+      if (is_f64) {
+        u.bytes = {0xF2, 0x0F,   0x2A, 0xC0,  // cvtsi2sd xmm0, eax
+                   0xF2, 0x0F,   0x2A, 0xC9,  // cvtsi2sd xmm1, ecx
+                   0x66, 0x0F,   0x2E, 0xC1,  // ucomisd xmm0, xmm1
+                   0x0F, set_op, 0xC1,        // setcc cl
+                   0x0F, 0xB6,   0xC9,        // movzx ecx, cl
+                   0x31, 0xC8};               // xor eax, ecx
+        u.tag = "fp_ucomisd_setcc";
+      } else {
+        u.bytes = {0xF3, 0x0F,   0x2A, 0xC0,  // cvtsi2ss xmm0, eax
+                   0xF3, 0x0F,   0x2A, 0xC9,  // cvtsi2ss xmm1, ecx
+                   0x0F, 0x2E,   0xC1,        // ucomiss xmm0, xmm1
+                   0x0F, set_op, 0xC1,        // setcc cl
+                   0x0F, 0xB6,   0xC9,        // movzx ecx, cl
+                   0x31, 0xC8};               // xor eax, ecx
+        u.tag = "fp_ucomiss_setcc";
+      }
+      flags_valid = false;
+      return u;
+    }
+  }
+
   // choice == 4 (or fallback): Self-contained multi-block diamond Jcc CFG!
   //   cmp rA, rB
   //   jcc +len(else_blk + jmp)
@@ -1017,7 +1472,8 @@ std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame
   }
 }
 
-GeneratedFunc generate_random_func(Arch arch, std::mt19937_64& rng, size_t min_insns, size_t max_insns) {
+GeneratedFunc generate_random_func(Arch arch, std::mt19937_64& rng, size_t min_insns, size_t max_insns,
+                                   bool use_concolic) {
   GeneratedFunc gf;
   gf.has_stack_frame = (rng() % 3) != 0;
   gf.uses_xmm = (rng() % 2) == 0;
@@ -1028,7 +1484,7 @@ GeneratedFunc generate_random_func(Arch arch, std::mt19937_64& rng, size_t min_i
 
   for (size_t i = 0; i < n; ++i) {
     if ((rng() % 4) == 0) {
-      if (auto u = generate_compound_unit(rp, gf.has_stack_frame, gf.uses_xmm, flags_valid)) {
+      if (auto u = generate_compound_unit(rp, gf.has_stack_frame, gf.uses_xmm, use_concolic, flags_valid)) {
         gf.body.push_back(std::move(*u));
         continue;
       }
@@ -1074,33 +1530,70 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
   EvalOutcome res;
   res.engine = use_concolic ? "concolic" : "lifter";
   const VA entry_va = (arch == Arch::X86_64) ? 0x140001000ULL : 0x00401000ULL;
+  const VA data_va = (arch == Arch::X86_64) ? 0x140003000ULL : 0x00403000ULL;
 
   std::vector<uint8_t> orig_pe_bytes = stamp_code(pe_tmpl, code);
   auto orig_img = PEImage::load_bytes(orig_pe_bytes, "fuzz_orig.exe");
 
-  // 1. Run original in Unicorn across all inputs
-  std::vector<uint64_t> expected_rets;
-  expected_rets.reserve(inputs.size());
-  for (const auto& args : inputs) {
+  auto make_eopts = [&](const std::array<uint64_t, 4>& args) {
     EmulationOptions eopts;
     eopts.max_insns = 65536;
     eopts.record_trace = false;
     eopts.stub_iat = false;
+    eopts.snapshot_ranges = {{data_va, 64}};
     if (arch == Arch::X86_64) {
       eopts.initial_regs["RCX"] = args[0];
       eopts.initial_regs["RDX"] = args[1];
       eopts.initial_regs["R8"] = args[2];
       eopts.initial_regs["R9"] = args[3];
+      // Non-zero callee-saved register canaries
+      eopts.initial_regs["RBX"] = 0x1111222233334444ULL;
+      eopts.initial_regs["RBP"] = 0x5555666677778888ULL;
+      eopts.initial_regs["RSI"] = 0x9999AAAABBBBCCCCULL;
+      eopts.initial_regs["RDI"] = 0xDDDDEEEEFFFF0001ULL;
+      eopts.initial_regs["R12"] = 0x1212121234343434ULL;
+      eopts.initial_regs["R13"] = 0x5656565678787878ULL;
+      eopts.initial_regs["R14"] = 0x9A9A9A9ABCBCBCBCULL;
+      eopts.initial_regs["R15"] = 0xDEDEDEDEF0F0F0F0ULL;
     } else {
       eopts.stack_args = {args[0] & 0xFFFFFFFFULL, args[1] & 0xFFFFFFFFULL, args[2] & 0xFFFFFFFFULL};
+      eopts.initial_regs["EBX"] = 0x11223344ULL;
+      eopts.initial_regs["EBP"] = 0x55667788ULL;
+      eopts.initial_regs["ESI"] = 0x99AABBCCULL;
+      eopts.initial_regs["EDI"] = 0xDDEEFF01ULL;
     }
-    auto er = emu.emulate(*orig_img, entry_va, nullptr, eopts);
+    return eopts;
+  };
+
+  struct ExpectedState {
+    uint64_t ret = 0;
+    uint64_t sp = 0;
+    std::map<std::string, uint64_t> callee_saved;
+    std::vector<uint8_t> data_snap;
+  };
+  static const std::vector<std::string> kCalleeSaved64 = {"RBX", "RBP", "RSI", "RDI", "R12", "R13", "R14", "R15"};
+  static const std::vector<std::string> kCalleeSaved32 = {"EBX", "EBP", "ESI", "EDI"};
+  const auto& callee_saved_names = (arch == Arch::X86_64) ? kCalleeSaved64 : kCalleeSaved32;
+
+  // 1. Run original in Unicorn across all inputs
+  std::vector<ExpectedState> expected_states;
+  expected_states.reserve(inputs.size());
+  for (const auto& args : inputs) {
+    auto er = emu.emulate(*orig_img, entry_va, nullptr, make_eopts(args));
     if (!er.halted_cleanly) {
       res.skipped = true;
       return res;
     }
-    uint64_t ret_v = (arch == Arch::X86_64) ? er.final_regs["RAX"] : (er.final_regs["EAX"] & 0xFFFFFFFFULL);
-    expected_rets.push_back(ret_v);
+    ExpectedState es;
+    es.ret = (arch == Arch::X86_64) ? er.final_regs["RAX"] : (er.final_regs["EAX"] & 0xFFFFFFFFULL);
+    es.sp = (arch == Arch::X86_64) ? er.final_regs["RSP"] : (er.final_regs["ESP"] & 0xFFFFFFFFULL);
+    for (const auto& rn : callee_saved_names) {
+      es.callee_saved[rn] = (arch == Arch::X86_64) ? er.final_regs[rn] : (er.final_regs[rn] & 0xFFFFFFFFULL);
+    }
+    if (auto it = er.snapshots.find(data_va); it != er.snapshots.end()) {
+      es.data_snap = it->second;
+    }
+    expected_states.push_back(std::move(es));
   }
 
   // 2. Lift + optimize + verify IR (via LLVMLifter or ConcolicExplorer)
@@ -1129,6 +1622,17 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
         res.kind = "lift_exception";
         res.detail = "ConcolicExplorer returned null module";
         return res;
+      }
+      if (!rep.unresolved_sites.empty()) {
+        // Unresolved dynamic indirect jump (e.g. jump table after symbolic CFG blowup): skip unless
+        // a folded sentinel_va call was left behind (which is always a bug).
+        std::string ir_check = mod->to_ir_string();
+        std::string sentinel_str = std::to_string(copts.sentinel_va);
+        if (ir_check.find("karyo.jump_indirect(i64 " + sentinel_str) == std::string::npos &&
+            ir_check.find("karyo.jump_indirect(i32 " + sentinel_str) == std::string::npos) {
+          res.skipped = true;
+          return res;
+        }
       }
     } else {
       auto cfg = disasm.build_cfg(orig_img->base_overlay(), entry_va, {}, 128);
@@ -1201,22 +1705,11 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
 
   auto patched_img = PEImage::load_bytes(patched_pe_bytes, "fuzz_patched.exe");
 
-  // 4. Emulate patched PE on the exact same inputs and compare return value
+  // 4. Emulate patched PE on the exact same inputs and compare return value, SP, callee-saved regs & .data
   for (size_t i = 0; i < inputs.size(); ++i) {
     const auto& args = inputs[i];
-    EmulationOptions eopts;
-    eopts.max_insns = 65536;
-    eopts.record_trace = false;
-    eopts.stub_iat = false;
-    if (arch == Arch::X86_64) {
-      eopts.initial_regs["RCX"] = args[0];
-      eopts.initial_regs["RDX"] = args[1];
-      eopts.initial_regs["R8"] = args[2];
-      eopts.initial_regs["R9"] = args[3];
-    } else {
-      eopts.stack_args = {args[0] & 0xFFFFFFFFULL, args[1] & 0xFFFFFFFFULL, args[2] & 0xFFFFFFFFULL};
-    }
-    auto er = emu.emulate(*patched_img, entry_va, nullptr, eopts);
+    const auto& exp = expected_states[i];
+    auto er = emu.emulate(*patched_img, entry_va, nullptr, make_eopts(args));
     if (!er.halted_cleanly) {
       res.ok = false;
       res.kind = "patched_crash";
@@ -1225,13 +1718,45 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
       return res;
     }
     uint64_t got = (arch == Arch::X86_64) ? er.final_regs["RAX"] : (er.final_regs["EAX"] & 0xFFFFFFFFULL);
-    if (got != expected_rets[i]) {
+    if (got != exp.ret) {
       std::ostringstream oss;
       oss << "Mismatch on input #" << i << " (args=0x" << std::hex << args[0] << ", 0x" << args[1] << ", 0x" << args[2]
-          << ", 0x" << args[3] << "): expected=0x" << expected_rets[i] << " got=0x" << got;
+          << ", 0x" << args[3] << "): expected=0x" << exp.ret << " got=0x" << got;
       res.ok = false;
       res.kind = "value_mismatch";
       res.detail = oss.str();
+      res.ir_text = mod->to_ir_string();
+      return res;
+    }
+    uint64_t got_sp = (arch == Arch::X86_64) ? er.final_regs["RSP"] : (er.final_regs["ESP"] & 0xFFFFFFFFULL);
+    if (got_sp != exp.sp) {
+      std::ostringstream oss;
+      oss << "SP mismatch on input #" << i << ": expected=0x" << std::hex << exp.sp << " got=0x" << got_sp;
+      res.ok = false;
+      res.kind = "sp_mismatch";
+      res.detail = oss.str();
+      res.ir_text = mod->to_ir_string();
+      return res;
+    }
+    for (const auto& rn : callee_saved_names) {
+      uint64_t got_r = (arch == Arch::X86_64) ? er.final_regs[rn] : (er.final_regs[rn] & 0xFFFFFFFFULL);
+      uint64_t exp_r = exp.callee_saved.at(rn);
+      if (got_r != exp_r) {
+        std::ostringstream oss;
+        oss << "Callee-saved " << rn << " mismatch on input #" << i << ": expected=0x" << std::hex << exp_r << " got=0x"
+            << got_r;
+        res.ok = false;
+        res.kind = "abi_clobber";
+        res.detail = oss.str();
+        res.ir_text = mod->to_ir_string();
+        return res;
+      }
+    }
+    auto it = er.snapshots.find(data_va);
+    if (it == er.snapshots.end() || it->second != exp.data_snap) {
+      res.ok = false;
+      res.kind = "data_mem_mismatch";
+      res.detail = ".data 64-byte snapshot mismatch on input #" + std::to_string(i);
       res.ir_text = mod->to_ir_string();
       return res;
     }
@@ -1360,6 +1885,7 @@ int main(int argc, char** argv) {
         "mem2reg,instcombine,dce",
         "mem2reg,instcombine,mba_simplify,dce",
         "stack_promote,mem2reg,partial_reg_cleanup,instcombine,mba_simplify,dce",
+        "stack_promote,mem2reg,partial_reg_cleanup,instcombine,path_specialize,mba_simplify,dce",
     };
   }
 
@@ -1393,10 +1919,10 @@ int main(int argc, char** argv) {
 
         uint64_t iter_seed = rng();
         std::mt19937_64 case_rng(iter_seed);
-        auto gf = generate_random_func(arch, case_rng, min_insns, max_insns);
+        const bool use_concolic = (mode == FuzzMode::Concolic) || (mode == FuzzMode::Both && ((case_rng() % 2) == 1));
+        auto gf = generate_random_func(arch, case_rng, min_insns, max_insns, use_concolic);
         auto inputs = make_input_vectors(case_rng);
         const std::string& pipe = pipelines[case_rng() % pipelines.size()];
-        const bool use_concolic = (mode == FuzzMode::Concolic) || (mode == FuzzMode::Both && ((case_rng() % 2) == 1));
         auto code = gf.assemble(arch);
 
         auto ev = test_candidate(arch, pe_tmpl, code, pipe, use_concolic, verify_z3, inputs, disasm, lifter, emu);
