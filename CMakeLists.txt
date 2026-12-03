@@ -50,6 +50,7 @@ add_library(karyo_core STATIC
   src/pe_image.cpp
   src/pe_patcher.cpp
   src/disasm.cpp
+  src/win32_abi_db.cpp
   src/emulator.cpp
   src/sleigh_engine.cpp
   src/llvm_lifter.cpp
@@ -96,6 +97,15 @@ target_compile_options(karyo_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # ---------------------------------------------------------------------------
 add_executable(karyo-cli src/cli_main.cpp)
 target_link_libraries(karyo-cli PRIVATE karyo_core)
+
+# ---------------------------------------------------------------------------
+# Developer tools (devtools/)
+# ---------------------------------------------------------------------------
+option(KARYO_BUILD_DEVTOOLS "Build developer fuzzing and analysis tools" ON)
+if(KARYO_BUILD_DEVTOOLS)
+  add_executable(karyo-fuzzer devtools/lifter_fuzzer.cpp)
+  target_link_libraries(karyo-fuzzer PRIVATE karyo_core)
+endif()
 
 # ---------------------------------------------------------------------------
 # Python C++20 native extension: _karyo_native

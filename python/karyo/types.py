@@ -438,6 +438,7 @@ class ConcolicConfig:
     run_cobra_mba: bool = False
     fork_on_setcc: bool = False
     resume_from: Optional["ConcolicResult"] = None
+    site_targets: Dict[Union[int, str], Sequence[int]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         if self.symbolic_non_arg_regs is not None:
@@ -493,6 +494,7 @@ class ConcolicConfig:
                 if (self.resume_from is not None and self.resume_from.ir is not None)
                 else None
             ),
+            "site_targets": {k: [int(x) for x in v] for k, v in self.site_targets.items()},
         }
 
 
@@ -514,6 +516,30 @@ class ConcolicUnresolvedSite:
 
 
 @dataclass(frozen=True)
+class JumpIndirectSiteInfo:
+    site_id: int
+    block_name: str
+    from_va: int
+    vpc: int
+    rsp: int
+    state_hash: int
+    is_call_xfer: bool
+    is_tail_call: bool
+    target_ssa_name: str
+
+
+@dataclass(frozen=True)
+class ConcolicRetSite:
+    ret_va: int
+    from_vpc: int
+    rsp_at_ret: Optional[int]
+    stack_top_delta: Optional[int]
+    outcome: str
+    target_va: Optional[int]
+    target_expr_preview: str
+
+
+@dataclass(frozen=True)
 class ConcolicResult:
     ir: LiftedIR
     nodes_emitted: int
@@ -532,6 +558,8 @@ class ConcolicResult:
     places: Tuple[ConcolicPlace, ...] = ()
     edges: Tuple[Tuple[int, int], ...] = ()
     unresolved_sites: Tuple[ConcolicUnresolvedSite, ...] = ()
+    jump_indirect_sites: Tuple[JumpIndirectSiteInfo, ...] = ()
+    ret_sites: Tuple[ConcolicRetSite, ...] = ()
     resolved_indirect: Dict[int, List[int]] = field(default_factory=dict)
     _session: Any = field(default=None, repr=False, compare=False)
 

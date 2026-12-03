@@ -1,6 +1,18 @@
 """Karyo — Headless, agent-first Windows x86/x86-64 deobfuscation framework."""
 
+from .experiment import Experiment
+from .function import Function
+from .ir import LiftedIR
+from .overlay import OverlayMap
 from .project import (
+    Project,
+    create,
+    from_raw_code,
+    module_from_bitcode,
+    module_from_ir,
+    open,
+)
+from .types import (
     BasicBlock,
     BreakpointHit,
     CallBoundarySpec,
@@ -9,38 +21,30 @@ from .project import (
     CoBRAResult,
     ConcolicConfig,
     ConcolicPlace,
+    ConcolicRetSite,
     ConcolicResult,
     ConcolicStateProxy,
     ConcolicUnresolvedSite,
     DifferentialTestResult,
     DispatcherInfo,
     EmulationResult,
-    Experiment,
     ExperimentDiff,
-    Function,
     IndirectResolveResult,
     InputCase,
     IRBasicBlock,
     IRInstruction,
     IRMetrics,
     IRValue,
-    LiftedIR,
+    JumpIndirectSiteInfo,
     MemoryArena,
     MemWriteEvent,
     NodeKeySpec,
-    OverlayMap,
     PatchedFunctionRecord,
     PatchReport,
     PDataEntry,
-    Project,
     StateExpr,
     TriageEntry,
     cobra_simplify,
-    create,
-    from_raw_code,
-    module_from_bitcode,
-    module_from_ir,
-    open,
 )
 from . import passes, z3
 from .z3 import EquivProof
@@ -54,6 +58,7 @@ __all__ = [
     "CoBRAResult",
     "ConcolicConfig",
     "ConcolicPlace",
+    "ConcolicRetSite",
     "ConcolicResult",
     "ConcolicStateProxy",
     "ConcolicUnresolvedSite",
@@ -70,6 +75,7 @@ __all__ = [
     "IRInstruction",
     "IRMetrics",
     "IRValue",
+    "JumpIndirectSiteInfo",
     "LiftedIR",
     "MemoryArena",
     "MemWriteEvent",

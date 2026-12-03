@@ -1,0 +1,1190 @@
+#include <karyo/concolic_explorer.hpp>
+#include <karyo/disasm.hpp>
+#include <karyo/emulator.hpp>
+#include <karyo/llvm_lifter.hpp>
+#include <karyo/pe_image.hpp>
+#include <karyo/pe_patcher.hpp>
+
+#include <Zydis/Zydis.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+using namespace karyo;
+
+std::vector<uint8_t> build_pe64_template() {
+  constexpr uint32_t kTextRawOff = 0x200;
+  constexpr uint32_t kTextSize = 0x1000;
+  std::vector<uint8_t> pe(kTextRawOff + kTextSize, 0);
+
+  auto wr16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+  auto wr32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+  auto wr64 = [&](size_t off, uint64_t v) { std::memcpy(pe.data() + off, &v, 8); };
+
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  wr32(0x3C, 0x80);
+
+  size_t off = 0x80;
+  pe[off + 0] = 'P';
+  pe[off + 1] = 'E';
+  wr16(off + 4, 0x8664);  // AMD64
+  wr16(off + 6, 1);
+  wr16(off + 20, 0xF0);
+  wr16(off + 22, 0x0022);
+
+  size_t opt = off + 24;
+  wr16(opt + 0, 0x020B);
+  wr32(opt + 4, kTextSize);
+  wr32(opt + 16, 0x1000);
+  wr32(opt + 20, 0x1000);
+  wr64(opt + 24, 0x140000000ULL);
+  wr32(opt + 32, 0x1000);
+  wr32(opt + 36, 0x200);
+  wr16(opt + 40, 6);
+  wr16(opt + 48, 6);
+  wr32(opt + 56, 0x2000);
+  wr32(opt + 60, 0x200);
+  wr16(opt + 68, 3);
+  wr64(opt + 72, 0x100000);
+  wr64(opt + 80, 0x1000);
+  wr64(opt + 88, 0x100000);
+  wr64(opt + 96, 0x1000);
+  wr32(opt + 108, 16);
+
+  size_t sh = opt + 0xF0;
+  std::memcpy(pe.data() + sh, ".text", 5);
+  wr32(sh + 8, kTextSize);
+  wr32(sh + 12, 0x1000);
+  wr32(sh + 16, kTextSize);
+  wr32(sh + 20, kTextRawOff);
+  wr32(sh + 36, 0x60000020);
+
+  std::memset(pe.data() + kTextRawOff, 0xCC, kTextSize);
+  return pe;
+}
+
+std::vector<uint8_t> build_pe32_template() {
+  constexpr uint32_t kTextRawOff = 0x200;
+  constexpr uint32_t kTextSize = 0x1000;
+  std::vector<uint8_t> pe(kTextRawOff + kTextSize, 0);
+
+  auto wr16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+  auto wr32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  wr32(0x3C, 0x80);
+
+  size_t off = 0x80;
+  pe[off + 0] = 'P';
+  pe[off + 1] = 'E';
+  wr16(off + 4, 0x014C);  // I386
+  wr16(off + 6, 1);
+  wr16(off + 20, 0xE0);
+  wr16(off + 22, 0x0102);
+
+  size_t opt = off + 24;
+  wr16(opt + 0, 0x010B);
+  wr32(opt + 4, kTextSize);
+  wr32(opt + 16, 0x1000);
+  wr32(opt + 20, 0x1000);
+  wr32(opt + 24, 0x2000);
+  wr32(opt + 28, 0x00400000U);
+  wr32(opt + 32, 0x1000);
+  wr32(opt + 36, 0x200);
+  wr16(opt + 40, 6);
+  wr16(opt + 48, 6);
+  wr32(opt + 56, 0x2000);
+  wr32(opt + 60, 0x200);
+  wr16(opt + 68, 3);
+  wr32(opt + 72, 0x100000);
+  wr32(opt + 76, 0x1000);
+  wr32(opt + 80, 0x100000);
+  wr32(opt + 84, 0x1000);
+  wr32(opt + 92, 16);
+
+  size_t sh = opt + 0xE0;
+  std::memcpy(pe.data() + sh, ".text", 5);
+  wr32(sh + 8, kTextSize);
+  wr32(sh + 12, 0x1000);
+  wr32(sh + 16, kTextSize);
+  wr32(sh + 20, kTextRawOff);
+  wr32(sh + 36, 0x60000020);
+
+  std::memset(pe.data() + kTextRawOff, 0xCC, kTextSize);
+  return pe;
+}
+
+std::vector<uint8_t> stamp_code(const std::vector<uint8_t>& tmpl, const std::vector<uint8_t>& code) {
+  std::vector<uint8_t> pe = tmpl;
+  if (code.size() > 0xE00) return pe;
+  std::memcpy(pe.data() + 0x200, code.data(), code.size());
+  return pe;
+}
+
+// Each BodyUnit is a self-contained sequence of bytes (single instruction, guarded sequence like
+// DIV/BSF/REP, or a complete self-contained diamond CFG `jcc +then; then; jmp +else; else`)
+// so delta-debugging can remove any unit cleanly without breaking relative branch offsets.
+struct BodyUnit {
+  std::vector<uint8_t> bytes;
+  std::string tag;  // Compact label for bug deduplication (e.g. "shl", "diamond", "xmm:paddd", "div")
+};
+
+std::optional<std::vector<uint8_t>> encode_req(const ZydisEncoderRequest& req) {
+  uint8_t buf[16]{};
+  ZyanUSize len = sizeof(buf);
+  if (!ZYAN_SUCCESS(ZydisEncoderEncodeInstruction(&req, buf, &len))) {
+    return std::nullopt;
+  }
+  return std::vector<uint8_t>(buf, buf + len);
+}
+
+struct GeneratedFunc {
+  bool has_stack_frame = false;
+  bool uses_xmm = false;
+  std::vector<BodyUnit> body;
+
+  std::vector<uint8_t> assemble(Arch arch) const {
+    std::vector<uint8_t> out;
+    if (arch == Arch::X86_64) {
+      if (has_stack_frame) {
+        // sub rsp, 0x40; init all 8 qwords from rcx/rdx/r8/r9
+        out.insert(out.end(), {0x48, 0x83, 0xEC, 0x40, 0x48, 0x89, 0x0C, 0x24, 0x48, 0x89, 0x54, 0x24, 0x08, 0x4C, 0x89,
+                               0x44, 0x24, 0x10, 0x4C, 0x89, 0x4C, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x89,
+                               0x54, 0x24, 0x28, 0x4C, 0x89, 0x44, 0x24, 0x30, 0x4C, 0x89, 0x4C, 0x24, 0x38});
+      }
+      if (uses_xmm) {
+        // Initialize XMM0..XMM3 deterministically from rcx/rdx/r8/r9:
+        // movq xmm0, rcx; movq xmm1, rdx; punpcklqdq xmm0, xmm1
+        // movq xmm2, r8;  movq xmm3, r9;  punpcklqdq xmm2, xmm3
+        // movdqa xmm1, xmm2; pxor xmm3, xmm0
+        out.insert(out.end(), {0x66, 0x48, 0x0F, 0x6E, 0xC1,  // movq xmm0, rcx
+                               0x66, 0x48, 0x0F, 0x6E, 0xCA,  // movq xmm1, rdx
+                               0x66, 0x0F, 0x6C, 0xC1,        // punpcklqdq xmm0, xmm1
+                               0x66, 0x49, 0x0F, 0x6E, 0xD0,  // movq xmm2, r8
+                               0x66, 0x49, 0x0F, 0x6E, 0xD9,  // movq xmm3, r9
+                               0x66, 0x0F, 0x6C, 0xD3,        // punpcklqdq xmm2, xmm3
+                               0x66, 0x0F, 0x6F, 0xCA,        // movdqa xmm1, xmm2
+                               0x66, 0x0F, 0xEF, 0xD8});      // pxor xmm3, xmm0
+      }
+      // mov rax, rcx; mov r10, rdx; mov r11, r8; cmp rcx, rdx (defines all flags!)
+      out.insert(out.end(), {0x48, 0x89, 0xC8, 0x49, 0x89, 0xD2, 0x4D, 0x89, 0xC3, 0x48, 0x39, 0xD1});
+    } else {
+      // mov eax, [esp+4]; mov ecx, [esp+8]; mov edx, [esp+12]; cmp eax, ecx
+      out.insert(out.end(), {0x8B, 0x44, 0x24, 0x04, 0x8B, 0x4C, 0x24, 0x08, 0x8B, 0x54, 0x24, 0x0C, 0x39, 0xC8});
+      if (has_stack_frame) {
+        out.insert(out.end(), {0x83, 0xEC, 0x20, 0x89, 0x04, 0x24, 0x89, 0x4C, 0x24, 0x04, 0x89, 0x54,
+                               0x24, 0x08, 0x89, 0x44, 0x24, 0x0C, 0x89, 0x4C, 0x24, 0x10, 0x89, 0x54,
+                               0x24, 0x14, 0x89, 0x44, 0x24, 0x18, 0x89, 0x4C, 0x24, 0x1C});
+      }
+      if (uses_xmm) {
+        // movd xmm0, eax; movd xmm1, ecx; movd xmm2, edx; pshufd xmm0, xmm0, 0x1B; pxor xmm3, xmm3
+        out.insert(out.end(), {0x66, 0x0F, 0x6E, 0xC0, 0x66, 0x0F, 0x6E, 0xC9, 0x66, 0x0F, 0x6E,
+                               0xD2, 0x66, 0x0F, 0x70, 0xC0, 0x1B, 0x66, 0x0F, 0xEF, 0xDB});
+      }
+    }
+
+    for (const auto& u : body) {
+      out.insert(out.end(), u.bytes.begin(), u.bytes.end());
+    }
+
+    // Fold all volatile state into RAX/EAX so any bug is observable
+    if (arch == Arch::X86_64) {
+      out.insert(out.end(), {0x48, 0x31, 0xC8, 0x48, 0x01, 0xD0, 0x4C, 0x31, 0xC0, 0x4C, 0x01, 0xC8, 0x4C, 0x31, 0xD0,
+                             0x4C, 0x01, 0xD8});
+      if (uses_xmm) {
+        // pxor xmm0, xmm1; paddq xmm0, xmm2; pxor xmm0, xmm3
+        // movq r10, xmm0; psrldq xmm0, 8; movq r11, xmm0; xor rax, r10; add rax, r11
+        out.insert(out.end(), {0x66, 0x0F, 0xEF, 0xC1, 0x66, 0x0F, 0xD4, 0xC2, 0x66, 0x0F, 0xEF,
+                               0xC3, 0x66, 0x49, 0x0F, 0x7E, 0xC2, 0x66, 0x0F, 0x73, 0xD8, 0x08,
+                               0x66, 0x49, 0x0F, 0x7E, 0xC3, 0x4C, 0x31, 0xD0, 0x4C, 0x01, 0xD8});
+      }
+      if (has_stack_frame) {
+        out.insert(out.end(), {0x48, 0x33, 0x04, 0x24, 0x48, 0x03, 0x44, 0x24, 0x10, 0x48, 0x83, 0xC4, 0x40});
+      }
+    } else {
+      out.insert(out.end(), {0x31, 0xC8, 0x01, 0xD0});
+      if (uses_xmm) {
+        // pxor xmm0, xmm1; paddd xmm0, xmm2; pxor xmm0, xmm3; movd ecx, xmm0; xor eax, ecx
+        out.insert(out.end(), {0x66, 0x0F, 0xEF, 0xC1, 0x66, 0x0F, 0xFE, 0xC2, 0x66, 0x0F, 0xEF, 0xC3, 0x66, 0x0F, 0x7E,
+                               0xC1, 0x31, 0xC8});
+      }
+      if (has_stack_frame) {
+        out.insert(out.end(), {0x33, 0x04, 0x24, 0x03, 0x44, 0x24, 0x08, 0x83, 0xC4, 0x20});
+      }
+    }
+    out.push_back(0xC3);
+    return out;
+  }
+};
+
+struct RegPool {
+  Arch arch;
+  std::mt19937_64& rng;
+
+  static constexpr ZydisRegister kRegs64[] = {ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX,
+                                              ZYDIS_REGISTER_R8,  ZYDIS_REGISTER_R9,  ZYDIS_REGISTER_R10,
+                                              ZYDIS_REGISTER_R11};
+  static constexpr ZydisRegister kRegs32_64[] = {ZYDIS_REGISTER_EAX, ZYDIS_REGISTER_ECX, ZYDIS_REGISTER_EDX,
+                                                 ZYDIS_REGISTER_R8D, ZYDIS_REGISTER_R9D, ZYDIS_REGISTER_R10D,
+                                                 ZYDIS_REGISTER_R11D};
+  static constexpr ZydisRegister kRegs16_64[] = {ZYDIS_REGISTER_AX,  ZYDIS_REGISTER_CX,  ZYDIS_REGISTER_DX,
+                                                 ZYDIS_REGISTER_R8W, ZYDIS_REGISTER_R9W, ZYDIS_REGISTER_R10W,
+                                                 ZYDIS_REGISTER_R11W};
+  static constexpr ZydisRegister kRegs8_64[] = {ZYDIS_REGISTER_AL,  ZYDIS_REGISTER_CL,  ZYDIS_REGISTER_DL,
+                                                ZYDIS_REGISTER_R8B, ZYDIS_REGISTER_R9B, ZYDIS_REGISTER_R10B,
+                                                ZYDIS_REGISTER_R11B};
+  static constexpr ZydisRegister kHighRegs8[] = {ZYDIS_REGISTER_AH, ZYDIS_REGISTER_CH, ZYDIS_REGISTER_DH};
+  static constexpr ZydisRegister kRegs32_32[] = {ZYDIS_REGISTER_EAX, ZYDIS_REGISTER_ECX, ZYDIS_REGISTER_EDX};
+  static constexpr ZydisRegister kRegs16_32[] = {ZYDIS_REGISTER_AX, ZYDIS_REGISTER_CX, ZYDIS_REGISTER_DX};
+  static constexpr ZydisRegister kRegs8_32[] = {ZYDIS_REGISTER_AL, ZYDIS_REGISTER_CL, ZYDIS_REGISTER_DL};
+  static constexpr ZydisRegister kXmms[] = {ZYDIS_REGISTER_XMM0, ZYDIS_REGISTER_XMM1, ZYDIS_REGISTER_XMM2,
+                                            ZYDIS_REGISTER_XMM3};
+
+  ZydisRegister pick_reg(unsigned width) {
+    if (arch == Arch::X86_64) {
+      if (width == 64) return kRegs64[rng() % 7];
+      if (width == 32) return kRegs32_64[rng() % 7];
+      if (width == 16) return kRegs16_64[rng() % 7];
+      if ((rng() % 4) == 0) return kHighRegs8[rng() % 3];
+      return kRegs8_64[rng() % 7];
+    }
+    if (width == 32) return kRegs32_32[rng() % 3];
+    if (width == 16) return kRegs16_32[rng() % 3];
+    if ((rng() % 3) == 0) return kHighRegs8[rng() % 3];
+    return kRegs8_32[rng() % 3];
+  }
+
+  ZydisRegister pick_xmm() { return kXmms[rng() % 4]; }
+
+  unsigned pick_width() {
+    static constexpr unsigned kW64[] = {8, 16, 32, 64, 64, 32};
+    static constexpr unsigned kW32[] = {8, 16, 32, 32};
+    return (arch == Arch::X86_64) ? kW64[rng() % 6] : kW32[rng() % 4];
+  }
+
+  int64_t pick_imm(unsigned width) {
+    static constexpr int64_t kEdge[] = {0, 1, -1, 2, 7, 8, 15, 16, 31, 32, 63, 64, 127, -128, 0xFF, 0x7FFF, 0x12345678};
+    if ((rng() % 2) == 0) return kEdge[rng() % (sizeof(kEdge) / sizeof(kEdge[0]))];
+    int64_t v = static_cast<int64_t>(rng());
+    if (width == 8) return static_cast<int8_t>(v);
+    if (width == 16) return static_cast<int16_t>(v);
+    return static_cast<int32_t>(v);
+  }
+};
+
+std::optional<BodyUnit> generate_one_simple_insn(RegPool& rp, bool has_stack_frame, bool uses_xmm, bool& flags_valid) {
+  const ZydisMachineMode mode = (rp.arch == Arch::X86_64) ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
+  ZydisEncoderRequest req{};
+  req.machine_mode = mode;
+
+  unsigned kind = static_cast<unsigned>(rp.rng() % 100);
+  bool defines_all = false;
+  bool clobbers_undef_flags = false;
+  std::string tag;
+
+  if (kind < 20) {
+    static constexpr ZydisMnemonic kOps[] = {
+        ZYDIS_MNEMONIC_ADD, ZYDIS_MNEMONIC_SUB,  ZYDIS_MNEMONIC_AND, ZYDIS_MNEMONIC_OR,  ZYDIS_MNEMONIC_XOR,
+        ZYDIS_MNEMONIC_CMP, ZYDIS_MNEMONIC_TEST, ZYDIS_MNEMONIC_MOV, ZYDIS_MNEMONIC_ADC, ZYDIS_MNEMONIC_SBB};
+    unsigned w = rp.pick_width();
+    ZydisMnemonic m = kOps[rp.rng() % (flags_valid ? 10 : 8)];
+    req.mnemonic = m;
+    req.operand_count = 2;
+    req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+    req.operands[0].reg.value = rp.pick_reg(w);
+    req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+    req.operands[1].reg.value = rp.pick_reg(w);
+    if (m != ZYDIS_MNEMONIC_MOV) defines_all = true;
+    tag = ZydisMnemonicGetString(m);
+  } else if (kind < 32) {
+    static constexpr ZydisMnemonic kOps[] = {ZYDIS_MNEMONIC_ADD,  ZYDIS_MNEMONIC_SUB, ZYDIS_MNEMONIC_AND,
+                                             ZYDIS_MNEMONIC_OR,   ZYDIS_MNEMONIC_XOR, ZYDIS_MNEMONIC_CMP,
+                                             ZYDIS_MNEMONIC_TEST, ZYDIS_MNEMONIC_MOV};
+    unsigned w = rp.pick_width();
+    ZydisMnemonic m = kOps[rp.rng() % 8];
+    req.mnemonic = m;
+    req.operand_count = 2;
+    req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+    req.operands[0].reg.value = rp.pick_reg(w);
+    req.operands[1].type = ZYDIS_OPERAND_TYPE_IMMEDIATE;
+    req.operands[1].imm.s = rp.pick_imm(w);
+    if (m != ZYDIS_MNEMONIC_MOV) defines_all = true;
+    tag = ZydisMnemonicGetString(m);
+  } else if (kind < 46) {
+    // Shifts & rotates (including RCL/RCR when flags_valid!)
+    static constexpr ZydisMnemonic kOps[] = {ZYDIS_MNEMONIC_SHL, ZYDIS_MNEMONIC_SHR, ZYDIS_MNEMONIC_SAR,
+                                             ZYDIS_MNEMONIC_ROL, ZYDIS_MNEMONIC_ROR, ZYDIS_MNEMONIC_RCL,
+                                             ZYDIS_MNEMONIC_RCR};
+    unsigned w = rp.pick_width();
+    ZydisMnemonic m = kOps[rp.rng() % (flags_valid ? 7 : 5)];
+    req.mnemonic = m;
+    req.operand_count = 2;
+    req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+    req.operands[0].reg.value = rp.pick_reg(w);
+    if ((rp.rng() % 2) == 0) {
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = ZYDIS_REGISTER_CL;
+    } else {
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_IMMEDIATE;
+      static constexpr int64_t kShiftImms[] = {0, 1, 2, 7, 8, 15, 16, 31, 32, 63, 64};
+      req.operands[1].imm.u = static_cast<uint64_t>(kShiftImms[rp.rng() % 11]);
+    }
+    clobbers_undef_flags = true;
+    tag = ZydisMnemonicGetString(m);
+  } else if (kind < 55) {
+    // Unary + bit-counting (NEG, NOT, INC, DEC, BSWAP, POPCNT, TZCNT, LZCNT)
+    static constexpr ZydisMnemonic kOps[] = {ZYDIS_MNEMONIC_NEG,   ZYDIS_MNEMONIC_NOT,   ZYDIS_MNEMONIC_INC,
+                                             ZYDIS_MNEMONIC_DEC,   ZYDIS_MNEMONIC_BSWAP, ZYDIS_MNEMONIC_POPCNT,
+                                             ZYDIS_MNEMONIC_TZCNT, ZYDIS_MNEMONIC_LZCNT};
+    ZydisMnemonic m = kOps[rp.rng() % 8];
+    if (m == ZYDIS_MNEMONIC_POPCNT || m == ZYDIS_MNEMONIC_TZCNT || m == ZYDIS_MNEMONIC_LZCNT) {
+      unsigned w = (rp.arch == Arch::X86_64 && (rp.rng() % 2)) ? 64 : 32;
+      req.mnemonic = m;
+      req.operand_count = 2;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_reg(w);
+      clobbers_undef_flags = true;
+    } else {
+      unsigned w =
+          (m == ZYDIS_MNEMONIC_BSWAP) ? ((rp.arch == Arch::X86_64 && (rp.rng() % 2)) ? 64 : 32) : rp.pick_width();
+      req.mnemonic = m;
+      req.operand_count = 1;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      if (m == ZYDIS_MNEMONIC_NEG) defines_all = true;
+    }
+    tag = ZydisMnemonicGetString(m);
+  } else if (kind < 64) {
+    // IMUL / MUL / SHLD / SHRD
+    unsigned sub = static_cast<unsigned>(rp.rng() % 4);
+    unsigned w = (rp.arch == Arch::X86_64 && (rp.rng() % 2)) ? 64 : 32;
+    if (sub == 0) {
+      req.mnemonic = ZYDIS_MNEMONIC_IMUL;
+      req.operand_count = 2;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_reg(w);
+    } else if (sub == 1) {
+      req.mnemonic = ZYDIS_MNEMONIC_IMUL;
+      req.operand_count = 3;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_reg(w);
+      req.operands[2].type = ZYDIS_OPERAND_TYPE_IMMEDIATE;
+      req.operands[2].imm.s = rp.pick_imm(32);
+    } else if (sub == 2) {
+      req.mnemonic = ZYDIS_MNEMONIC_MUL;
+      req.operand_count = 1;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+    } else {
+      req.mnemonic = (rp.rng() % 2) ? ZYDIS_MNEMONIC_SHLD : ZYDIS_MNEMONIC_SHRD;
+      req.operand_count = 3;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_reg(w);
+      if (rp.rng() % 2) {
+        req.operands[2].type = ZYDIS_OPERAND_TYPE_REGISTER;
+        req.operands[2].reg.value = ZYDIS_REGISTER_CL;
+      } else {
+        req.operands[2].type = ZYDIS_OPERAND_TYPE_IMMEDIATE;
+        req.operands[2].imm.u = rp.rng() % 65;
+      }
+    }
+    clobbers_undef_flags = true;
+    tag = ZydisMnemonicGetString(req.mnemonic);
+  } else if (kind < 73) {
+    // CMOVcc / SETcc
+    if (!flags_valid) {
+      unsigned w = (rp.arch == Arch::X86_64) ? 64 : 32;
+      req.mnemonic = ZYDIS_MNEMONIC_CMP;
+      req.operand_count = 2;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_reg(w);
+      defines_all = true;
+      tag = "cmp";
+    } else if ((rp.rng() % 2) == 0) {
+      static constexpr ZydisMnemonic kCmov[] = {
+          ZYDIS_MNEMONIC_CMOVZ,  ZYDIS_MNEMONIC_CMOVNZ,  ZYDIS_MNEMONIC_CMOVB, ZYDIS_MNEMONIC_CMOVNB,
+          ZYDIS_MNEMONIC_CMOVBE, ZYDIS_MNEMONIC_CMOVNBE, ZYDIS_MNEMONIC_CMOVL, ZYDIS_MNEMONIC_CMOVNL,
+          ZYDIS_MNEMONIC_CMOVLE, ZYDIS_MNEMONIC_CMOVNLE, ZYDIS_MNEMONIC_CMOVS, ZYDIS_MNEMONIC_CMOVNS,
+          ZYDIS_MNEMONIC_CMOVO,  ZYDIS_MNEMONIC_CMOVNO,  ZYDIS_MNEMONIC_CMOVP, ZYDIS_MNEMONIC_CMOVNP};
+      unsigned w = (rp.arch == Arch::X86_64 && (rp.rng() % 2)) ? 64 : ((rp.rng() % 3 == 0) ? 16 : 32);
+      req.mnemonic = kCmov[rp.rng() % 16];
+      req.operand_count = 2;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_reg(w);
+      tag = ZydisMnemonicGetString(req.mnemonic);
+    } else {
+      static constexpr ZydisMnemonic kSet[] = {
+          ZYDIS_MNEMONIC_SETZ,  ZYDIS_MNEMONIC_SETNZ,  ZYDIS_MNEMONIC_SETB, ZYDIS_MNEMONIC_SETNB,
+          ZYDIS_MNEMONIC_SETBE, ZYDIS_MNEMONIC_SETNBE, ZYDIS_MNEMONIC_SETL, ZYDIS_MNEMONIC_SETNL,
+          ZYDIS_MNEMONIC_SETLE, ZYDIS_MNEMONIC_SETNLE, ZYDIS_MNEMONIC_SETS, ZYDIS_MNEMONIC_SETNS,
+          ZYDIS_MNEMONIC_SETO,  ZYDIS_MNEMONIC_SETNO,  ZYDIS_MNEMONIC_SETP, ZYDIS_MNEMONIC_SETNP};
+      req.mnemonic = kSet[rp.rng() % 16];
+      req.operand_count = 1;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(8);
+      tag = ZydisMnemonicGetString(req.mnemonic);
+    }
+  } else if (kind < 82) {
+    // MOVSX / MOVZX / XCHG / LEA / BT* / CBW..CQO
+    unsigned sub = static_cast<unsigned>(rp.rng() % 6);
+    if (sub == 0 || sub == 1) {
+      req.mnemonic = (sub == 0) ? ZYDIS_MNEMONIC_MOVSX : ZYDIS_MNEMONIC_MOVZX;
+      unsigned dst_w = (rp.arch == Arch::X86_64 && (rp.rng() % 2)) ? 64 : 32;
+      unsigned src_w = (rp.rng() % 2) ? 8 : 16;
+      req.operand_count = 2;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(dst_w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_reg(src_w);
+    } else if (sub == 2) {
+      unsigned w = rp.pick_width();
+      req.mnemonic = ZYDIS_MNEMONIC_XCHG;
+      req.operand_count = 2;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_reg(w);
+    } else if (sub == 3) {
+      unsigned w = (rp.arch == Arch::X86_64 && (rp.rng() % 2)) ? 64 : 32;
+      req.mnemonic = ZYDIS_MNEMONIC_LEA;
+      req.operand_count = 2;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_MEMORY;
+      req.operands[1].mem.base = rp.pick_reg(rp.arch == Arch::X86_64 ? 64 : 32);
+      if (rp.rng() % 2) {
+        req.operands[1].mem.index = rp.pick_reg(rp.arch == Arch::X86_64 ? 64 : 32);
+        static constexpr uint8_t kScales[] = {1, 2, 4, 8};
+        req.operands[1].mem.scale = kScales[rp.rng() % 4];
+      }
+      req.operands[1].mem.displacement = rp.pick_imm(32);
+    } else if (sub == 4) {
+      static constexpr ZydisMnemonic kBt[] = {ZYDIS_MNEMONIC_BT, ZYDIS_MNEMONIC_BTS, ZYDIS_MNEMONIC_BTR,
+                                              ZYDIS_MNEMONIC_BTC};
+      unsigned w = (rp.arch == Arch::X86_64 && (rp.rng() % 2)) ? 64 : 32;
+      req.mnemonic = kBt[rp.rng() % 4];
+      req.operand_count = 2;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_IMMEDIATE;
+      req.operands[1].imm.u = rp.rng() % w;
+      clobbers_undef_flags = true;
+    } else {
+      if (rp.arch == Arch::X86_64) {
+        static constexpr ZydisMnemonic kCvt[] = {ZYDIS_MNEMONIC_CBW, ZYDIS_MNEMONIC_CWDE, ZYDIS_MNEMONIC_CDQE,
+                                                 ZYDIS_MNEMONIC_CDQ, ZYDIS_MNEMONIC_CQO};
+        req.mnemonic = kCvt[rp.rng() % 5];
+      } else {
+        static constexpr ZydisMnemonic kCvt[] = {ZYDIS_MNEMONIC_CBW, ZYDIS_MNEMONIC_CWDE, ZYDIS_MNEMONIC_CDQ};
+        req.mnemonic = kCvt[rp.rng() % 3];
+      }
+      req.operand_count = 0;
+    }
+    tag = ZydisMnemonicGetString(req.mnemonic);
+  } else if (kind < 92 && uses_xmm) {
+    // SSE / XMM integer vector ops + unaligned stack MOVUPS
+    unsigned sub = static_cast<unsigned>(rp.rng() % 5);
+    if (sub < 3) {
+      static constexpr ZydisMnemonic kXmmBin[] = {
+          ZYDIS_MNEMONIC_PXOR,    ZYDIS_MNEMONIC_POR,     ZYDIS_MNEMONIC_PAND,       ZYDIS_MNEMONIC_PANDN,
+          ZYDIS_MNEMONIC_PADDB,   ZYDIS_MNEMONIC_PADDW,   ZYDIS_MNEMONIC_PADDD,      ZYDIS_MNEMONIC_PADDQ,
+          ZYDIS_MNEMONIC_PSUBB,   ZYDIS_MNEMONIC_PSUBW,   ZYDIS_MNEMONIC_PSUBD,      ZYDIS_MNEMONIC_PSUBQ,
+          ZYDIS_MNEMONIC_PCMPEQD, ZYDIS_MNEMONIC_PCMPGTD, ZYDIS_MNEMONIC_PUNPCKLQDQ, ZYDIS_MNEMONIC_PUNPCKHQDQ,
+          ZYDIS_MNEMONIC_PMULLD,  ZYDIS_MNEMONIC_MOVDQA};
+      ZydisMnemonic m = kXmmBin[rp.rng() % 18];
+      req.mnemonic = m;
+      req.operand_count = 2;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_xmm();
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_xmm();
+      tag = std::string("xmm:") + ZydisMnemonicGetString(m);
+    } else if (sub == 3) {
+      static constexpr ZydisMnemonic kXmmImm[] = {ZYDIS_MNEMONIC_PSLLD, ZYDIS_MNEMONIC_PSRLD, ZYDIS_MNEMONIC_PSRAD,
+                                                  ZYDIS_MNEMONIC_PSLLQ, ZYDIS_MNEMONIC_PSRLQ, ZYDIS_MNEMONIC_PSHUFD};
+      ZydisMnemonic m = kXmmImm[rp.rng() % 6];
+      req.mnemonic = m;
+      if (m == ZYDIS_MNEMONIC_PSHUFD) {
+        req.operand_count = 3;
+        req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+        req.operands[0].reg.value = rp.pick_xmm();
+        req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+        req.operands[1].reg.value = rp.pick_xmm();
+        req.operands[2].type = ZYDIS_OPERAND_TYPE_IMMEDIATE;
+        req.operands[2].imm.u = rp.rng() & 0xFF;
+      } else {
+        req.operand_count = 2;
+        req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+        req.operands[0].reg.value = rp.pick_xmm();
+        req.operands[1].type = ZYDIS_OPERAND_TYPE_IMMEDIATE;
+        req.operands[1].imm.u = rp.rng() % 65;
+      }
+      tag = std::string("xmm:") + ZydisMnemonicGetString(m);
+    } else if (has_stack_frame) {
+      // Unaligned 16-byte MOVUPS load/store on scratch stack
+      int64_t max_off = (rp.arch == Arch::X86_64 ? 0x40 : 0x20) - 16;
+      int64_t disp = static_cast<int64_t>(rp.rng() % static_cast<uint64_t>(max_off + 1));
+      ZydisEncoderOperand mem{};
+      mem.type = ZYDIS_OPERAND_TYPE_MEMORY;
+      mem.mem.base = (rp.arch == Arch::X86_64) ? ZYDIS_REGISTER_RSP : ZYDIS_REGISTER_ESP;
+      mem.mem.displacement = disp;
+      mem.mem.size = 16;
+      ZydisEncoderOperand xreg{};
+      xreg.type = ZYDIS_OPERAND_TYPE_REGISTER;
+      xreg.reg.value = rp.pick_xmm();
+      req.mnemonic = ZYDIS_MNEMONIC_MOVUPS;
+      req.operand_count = 2;
+      if (rp.rng() % 2) {
+        req.operands[0] = mem;
+        req.operands[1] = xreg;
+      } else {
+        req.operands[0] = xreg;
+        req.operands[1] = mem;
+      }
+      tag = "xmm:movups";
+    } else {
+      return std::nullopt;
+    }
+  } else if (has_stack_frame) {
+    unsigned w = rp.pick_width();
+    uint16_t byte_w = static_cast<uint16_t>(w / 8);
+    int64_t max_off = (rp.arch == Arch::X86_64 ? 0x40 : 0x20) - byte_w;
+    int64_t disp = static_cast<int64_t>(rp.rng() % static_cast<uint64_t>(max_off + 1));
+
+    ZydisEncoderOperand mem{};
+    mem.type = ZYDIS_OPERAND_TYPE_MEMORY;
+    mem.mem.base = (rp.arch == Arch::X86_64) ? ZYDIS_REGISTER_RSP : ZYDIS_REGISTER_ESP;
+    mem.mem.displacement = disp;
+    mem.mem.size = byte_w;
+
+    ZydisEncoderOperand reg{};
+    reg.type = ZYDIS_OPERAND_TYPE_REGISTER;
+    reg.reg.value = rp.pick_reg(w);
+
+    static constexpr ZydisMnemonic kMemOps[] = {ZYDIS_MNEMONIC_MOV, ZYDIS_MNEMONIC_ADD, ZYDIS_MNEMONIC_XOR,
+                                                ZYDIS_MNEMONIC_SUB};
+    ZydisMnemonic m = kMemOps[rp.rng() % 4];
+    req.mnemonic = m;
+    req.operand_count = 2;
+    if (rp.rng() % 2) {
+      req.operands[0] = mem;
+      req.operands[1] = reg;
+    } else {
+      req.operands[0] = reg;
+      req.operands[1] = mem;
+    }
+    if (m != ZYDIS_MNEMONIC_MOV) defines_all = true;
+    tag = std::string("mem:") + ZydisMnemonicGetString(m);
+  } else {
+    unsigned w = rp.pick_width();
+    req.mnemonic = ZYDIS_MNEMONIC_ADD;
+    req.operand_count = 2;
+    req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+    req.operands[0].reg.value = rp.pick_reg(w);
+    req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+    req.operands[1].reg.value = rp.pick_reg(w);
+    defines_all = true;
+    tag = "add";
+  }
+
+  if (auto enc = encode_req(req)) {
+    if (defines_all) flags_valid = true;
+    if (clobbers_undef_flags) flags_valid = false;
+    return BodyUnit{std::move(*enc), std::move(tag)};
+  }
+  return std::nullopt;
+}
+
+// Guarded compound units: DIV, IDIV, BSF/BSR (nonzero), REP MOVSB/STOSB, and Diamond Jcc CFG!
+std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame, bool uses_xmm, bool& flags_valid) {
+  unsigned choice = static_cast<unsigned>(rp.rng() % 5);
+  const bool is64 = (rp.arch == Arch::X86_64);
+
+  if (choice == 0) {
+    // Guarded DIV (unsigned): xor rdx, rdx; or rcx, 1; div rcx (or 32-bit)
+    BodyUnit u;
+    if (is64 && (rp.rng() % 2)) {
+      u.bytes = {0x48, 0x31, 0xD2,        // xor rdx, rdx
+                 0x48, 0x83, 0xC9, 0x01,  // or rcx, 1
+                 0x48, 0xF7, 0xF1};       // div rcx
+      u.tag = "div64";
+    } else {
+      u.bytes = {0x31, 0xD2,        // xor edx, edx
+                 0x83, 0xC9, 0x01,  // or ecx, 1
+                 0xF7, 0xF1};       // div ecx
+      u.tag = "div32";
+    }
+    flags_valid = false;
+    return u;
+  }
+
+  if (choice == 1) {
+    // Guarded IDIV (signed): sar rax, 1; or rcx, 3; cqo; idiv rcx (cannot #DE: divisor != 0 and != -1!)
+    BodyUnit u;
+    if (is64 && (rp.rng() % 2)) {
+      u.bytes = {0x48, 0xD1, 0xF8,        // sar rax, 1
+                 0x48, 0x83, 0xC9, 0x03,  // or rcx, 3 (never 0, never -1)
+                 0x48, 0x99,              // cqo
+                 0x48, 0xF7, 0xF9};       // idiv rcx
+      u.tag = "idiv64";
+    } else {
+      u.bytes = {0xD1, 0xF8,        // sar eax, 1
+                 0x83, 0xC9, 0x03,  // or ecx, 3
+                 0x99,              // cdq
+                 0xF7, 0xF9};       // idiv ecx
+      u.tag = "idiv32";
+    }
+    flags_valid = false;
+    return u;
+  }
+
+  if (choice == 2) {
+    // Guarded BSF / BSR (nonzero source): or rdx, 1; bsf/bsr rax, rdx
+    BodyUnit u;
+    bool is_bsr = (rp.rng() % 2) != 0;
+    if (is64 && (rp.rng() % 2)) {
+      u.bytes = {0x48, 0x83, 0xCA,
+                 0x01,  // or rdx, 1
+                 0x48, 0x0F, static_cast<uint8_t>(is_bsr ? 0xBD : 0xBC),
+                 0xC2};  // bsr/bsf rax, rdx
+      u.tag = is_bsr ? "bsr64" : "bsf64";
+    } else {
+      u.bytes = {0x83, 0xCA,
+                 0x01,  // or edx, 1
+                 0x0F, static_cast<uint8_t>(is_bsr ? 0xBD : 0xBC),
+                 0xC2};  // bsr/bsf eax, edx
+      u.tag = is_bsr ? "bsr32" : "bsf32";
+    }
+    flags_valid = false;
+    return u;
+  }
+
+  if (choice == 3 && has_stack_frame && is64) {
+    // Bounded REP STOSB or REP MOVSB inside [rsp+0..0x40), preserving rdi/rsi
+    BodyUnit u;
+    bool is_movsb = (rp.rng() % 2) != 0;
+    if (is_movsb) {
+      u.bytes = {
+          0x57, 0x56,                    // push rdi; push rsi
+          0x48, 0x8D, 0x7C, 0x24, 0x10,  // lea rdi, [rsp+0x10] (shifted by 16 for 2 pushes)
+          0x48, 0x8D, 0x74, 0x24, 0x30,  // lea rsi, [rsp+0x30]
+          0x48, 0x83, 0xE1, 0x0F,        // and rcx, 15
+          0xFC, 0xF3, 0xA4,              // cld; rep movsb
+          0x5E, 0x5F                     // pop rsi; pop rdi
+      };
+      u.tag = "rep_movsb";
+    } else {
+      u.bytes = {
+          0x57,                          // push rdi
+          0x48, 0x8D, 0x7C, 0x24, 0x08,  // lea rdi, [rsp+0x08] (shifted by 8 for push)
+          0x48, 0x83, 0xE1, 0x0F,        // and rcx, 15
+          0xFC, 0xF3, 0xAA,              // cld; rep stosb
+          0x5F                           // pop rdi
+      };
+      u.tag = "rep_stosb";
+    }
+    flags_valid = false;
+    return u;
+  }
+
+  // choice == 4 (or fallback): Self-contained multi-block diamond Jcc CFG!
+  //   cmp rA, rB
+  //   jcc +len(else_blk + jmp)
+  //   <else_blk (1..3 insns)>
+  //   jmp +len(then_blk)
+  //   <then_blk (1..3 insns)>
+  {
+    std::vector<uint8_t> cmp_bytes;
+    if (is64) {
+      cmp_bytes = {0x48, 0x39, 0xD0};  // cmp rax, rdx
+    } else {
+      cmp_bytes = {0x39, 0xD0};  // cmp eax, edx
+    }
+    bool fv_else = true;
+    bool fv_then = true;
+    std::vector<uint8_t> else_bytes, then_bytes;
+    size_t n_else = 1 + (rp.rng() % 3);
+    size_t n_then = 1 + (rp.rng() % 3);
+    for (size_t k = 0; k < n_else; ++k) {
+      if (auto sub = generate_one_simple_insn(rp, has_stack_frame, uses_xmm, fv_else)) {
+        else_bytes.insert(else_bytes.end(), sub->bytes.begin(), sub->bytes.end());
+      }
+    }
+    for (size_t k = 0; k < n_then; ++k) {
+      if (auto sub = generate_one_simple_insn(rp, has_stack_frame, uses_xmm, fv_then)) {
+        then_bytes.insert(then_bytes.end(), sub->bytes.begin(), sub->bytes.end());
+      }
+    }
+    if (else_bytes.empty() || then_bytes.empty() || else_bytes.size() + 2 > 120 || then_bytes.size() > 120) {
+      return std::nullopt;
+    }
+
+    static constexpr uint8_t kJccShortOpcodes[] = {0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77,
+                                                   0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x7F};
+    uint8_t jcc_op = kJccShortOpcodes[rp.rng() % 16];
+
+    BodyUnit u;
+    u.bytes.insert(u.bytes.end(), cmp_bytes.begin(), cmp_bytes.end());
+    u.bytes.push_back(jcc_op);
+    u.bytes.push_back(static_cast<uint8_t>(else_bytes.size() + 2));  // skip else_bytes + 2-byte jmp
+    u.bytes.insert(u.bytes.end(), else_bytes.begin(), else_bytes.end());
+    u.bytes.push_back(0xEB);  // jmp rel8
+    u.bytes.push_back(static_cast<uint8_t>(then_bytes.size()));
+    u.bytes.insert(u.bytes.end(), then_bytes.begin(), then_bytes.end());
+    u.tag = "diamond_jcc";
+    flags_valid = fv_else && fv_then;
+    return u;
+  }
+}
+
+GeneratedFunc generate_random_func(Arch arch, std::mt19937_64& rng, size_t min_insns, size_t max_insns) {
+  GeneratedFunc gf;
+  gf.has_stack_frame = (rng() % 3) != 0;
+  gf.uses_xmm = (rng() % 2) == 0;
+
+  RegPool rp{arch, rng};
+  const size_t n = min_insns + (rng() % (max_insns - min_insns + 1));
+  bool flags_valid = true;
+
+  for (size_t i = 0; i < n; ++i) {
+    if ((rng() % 7) == 0) {
+      if (auto u = generate_compound_unit(rp, gf.has_stack_frame, gf.uses_xmm, flags_valid)) {
+        gf.body.push_back(std::move(*u));
+        continue;
+      }
+    }
+    if (auto u = generate_one_simple_insn(rp, gf.has_stack_frame, gf.uses_xmm, flags_valid)) {
+      gf.body.push_back(std::move(*u));
+    }
+  }
+  return gf;
+}
+
+std::vector<std::array<uint64_t, 4>> make_input_vectors(std::mt19937_64& rng) {
+  std::vector<std::array<uint64_t, 4>> vecs = {
+      {0, 0, 0, 0},
+      {1, 1, 1, 1},
+      {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL, 0x8000000000000000ULL, 0x7FFFFFFFFFFFFFFFULL},
+      {0x0123456789ABCDEFULL, 0, 0xFEDCBA9876543210ULL, 7},
+      {0xDEADBEEFCAFEBABEULL, 8, 0x00000000FFFFFFFFULL, 16},
+      {0x8000000000000001ULL, 31, 0x00FF00FF00FF00FFULL, 63},
+      {0x5555555555555555ULL, 64, 0xAAAAAAAAAAAAAAAAULL, 0xFF},
+  };
+  for (int i = 0; i < 4; ++i) {
+    vecs.push_back({rng(), rng(), rng(), rng()});
+  }
+  return vecs;
+}
+
+enum class FuzzMode { Lifter, Concolic, Both };
+
+struct EvalOutcome {
+  bool ok = true;
+  bool skipped = false;
+  std::string engine;  // "lifter" or "concolic"
+  std::string kind;    // "ir_verify_fail", "lift_exception", "patch_exception", "value_mismatch", "patched_crash"
+  std::string detail;
+  std::string ir_text;
+};
+
+EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const std::vector<uint8_t>& code,
+                           const std::string& pipeline, bool use_concolic,
+                           const std::vector<std::array<uint64_t, 4>>& inputs, Disassembler& disasm, LLVMLifter& lifter,
+                           MicroEmulator& emu) {
+  EvalOutcome res;
+  res.engine = use_concolic ? "concolic" : "lifter";
+  const VA entry_va = (arch == Arch::X86_64) ? 0x140001000ULL : 0x00401000ULL;
+
+  std::vector<uint8_t> orig_pe_bytes = stamp_code(pe_tmpl, code);
+  auto orig_img = PEImage::load_bytes(orig_pe_bytes, "fuzz_orig.exe");
+
+  // 1. Run original in Unicorn across all inputs
+  std::vector<uint64_t> expected_rets;
+  expected_rets.reserve(inputs.size());
+  for (const auto& args : inputs) {
+    EmulationOptions eopts;
+    eopts.max_insns = 65536;
+    eopts.record_trace = false;
+    eopts.stub_iat = false;
+    if (arch == Arch::X86_64) {
+      eopts.initial_regs["RCX"] = args[0];
+      eopts.initial_regs["RDX"] = args[1];
+      eopts.initial_regs["R8"] = args[2];
+      eopts.initial_regs["R9"] = args[3];
+    } else {
+      eopts.stack_args = {args[0] & 0xFFFFFFFFULL, args[1] & 0xFFFFFFFFULL, args[2] & 0xFFFFFFFFULL};
+    }
+    auto er = emu.emulate(*orig_img, entry_va, nullptr, eopts);
+    if (!er.halted_cleanly) {
+      res.skipped = true;
+      return res;
+    }
+    uint64_t ret_v = (arch == Arch::X86_64) ? er.final_regs["RAX"] : (er.final_regs["EAX"] & 0xFFFFFFFFULL);
+    expected_rets.push_back(ret_v);
+  }
+
+  // 2. Lift + optimize + verify IR (via LLVMLifter or ConcolicExplorer)
+  std::unique_ptr<LiftedModule> mod;
+  try {
+    if (use_concolic) {
+      ConcolicExplorer explorer(*orig_img, disasm, lifter.sleigh());
+      ConcolicOptions copts;
+      copts.entry_va = entry_va;
+      copts.func_name = "fuzz_fn";
+      copts.optimize = true;
+      copts.max_nodes = 256;
+      if (arch == Arch::X86_64) {
+        copts.num_args = 4;
+        copts.symbolic_regs = {"RCX", "RDX", "R8", "R9"};
+      } else {
+        copts.stack_base = 0x500F0000ULL;
+        copts.stack_top = 0x50100000ULL;
+        copts.sentinel_va = 0x5000FFFFULL;
+        copts.num_args = 3;
+      }
+      auto rep = explorer.explore(orig_img->base_overlay(), copts);
+      mod = std::move(rep.module);
+      if (!mod) {
+        res.ok = false;
+        res.kind = "lift_exception";
+        res.detail = "ConcolicExplorer returned null module";
+        return res;
+      }
+    } else {
+      auto cfg = disasm.build_cfg(orig_img->base_overlay(), entry_va, {}, 128);
+      LiftOptions lopts;
+      lopts.opt_pipeline = pipeline;
+      mod = lifter.lift_cfg(cfg, orig_img->base_overlay(), "fuzz_fn", lopts);
+    }
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.kind = "lift_exception";
+    res.detail = e.what();
+    return res;
+  }
+
+  std::string verr;
+  if (!mod->verify(&verr)) {
+    res.ok = false;
+    res.kind = "ir_verify_fail";
+    res.detail = verr;
+    res.ir_text = mod->to_ir_string();
+    return res;
+  }
+
+  // 3. Emit COFF + patch in-memory PE
+  std::vector<uint8_t> patched_pe_bytes;
+  try {
+    auto coff = mod->emit_coff_object();
+    FunctionPatchSpec spec;
+    spec.original_va = entry_va;
+    spec.symbol_name = "fuzz_fn";
+    spec.coff_object = std::move(coff);
+    auto [rep, out_bytes] = PEPatcher::patch_pe_to_memory(orig_pe_bytes, {spec});
+    patched_pe_bytes = std::move(out_bytes);
+  } catch (const std::exception& e) {
+    res.ok = false;
+    res.kind = "patch_exception";
+    res.detail = e.what();
+    res.ir_text = mod->to_ir_string();
+    return res;
+  }
+
+  auto patched_img = PEImage::load_bytes(patched_pe_bytes, "fuzz_patched.exe");
+
+  // 4. Emulate patched PE on the exact same inputs and compare return value
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const auto& args = inputs[i];
+    EmulationOptions eopts;
+    eopts.max_insns = 65536;
+    eopts.record_trace = false;
+    eopts.stub_iat = false;
+    if (arch == Arch::X86_64) {
+      eopts.initial_regs["RCX"] = args[0];
+      eopts.initial_regs["RDX"] = args[1];
+      eopts.initial_regs["R8"] = args[2];
+      eopts.initial_regs["R9"] = args[3];
+    } else {
+      eopts.stack_args = {args[0] & 0xFFFFFFFFULL, args[1] & 0xFFFFFFFFULL, args[2] & 0xFFFFFFFFULL};
+    }
+    auto er = emu.emulate(*patched_img, entry_va, nullptr, eopts);
+    if (!er.halted_cleanly) {
+      res.ok = false;
+      res.kind = "patched_crash";
+      res.detail = "Patched execution failed on input #" + std::to_string(i) + ": " + er.error;
+      res.ir_text = mod->to_ir_string();
+      return res;
+    }
+    uint64_t got = (arch == Arch::X86_64) ? er.final_regs["RAX"] : (er.final_regs["EAX"] & 0xFFFFFFFFULL);
+    if (got != expected_rets[i]) {
+      std::ostringstream oss;
+      oss << "Mismatch on input #" << i << " (args=0x" << std::hex << args[0] << ", 0x" << args[1] << ", 0x" << args[2]
+          << ", 0x" << args[3] << "): expected=0x" << expected_rets[i] << " got=0x" << got;
+      res.ok = false;
+      res.kind = "value_mismatch";
+      res.detail = oss.str();
+      res.ir_text = mod->to_ir_string();
+      return res;
+    }
+  }
+  return res;
+}
+
+GeneratedFunc shrink_func(Arch arch, const std::vector<uint8_t>& pe_tmpl, GeneratedFunc gf, const std::string& pipeline,
+                          bool use_concolic, const std::vector<std::array<uint64_t, 4>>& inputs, Disassembler& disasm,
+                          LLVMLifter& lifter, MicroEmulator& emu, const std::string& target_kind) {
+  bool progress = true;
+  while (progress && gf.body.size() > 1) {
+    progress = false;
+    for (size_t i = 0; i < gf.body.size(); ++i) {
+      GeneratedFunc cand = gf;
+      cand.body.erase(cand.body.begin() + static_cast<ptrdiff_t>(i));
+      auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, inputs, disasm, lifter, emu);
+      if (!ev.ok && ev.kind == target_kind) {
+        gf = std::move(cand);
+        progress = true;
+        break;
+      }
+    }
+  }
+  if (gf.has_stack_frame) {
+    GeneratedFunc cand = gf;
+    cand.has_stack_frame = false;
+    auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, inputs, disasm, lifter, emu);
+    if (!ev.ok && ev.kind == target_kind) {
+      gf = std::move(cand);
+    }
+  }
+  if (gf.uses_xmm) {
+    GeneratedFunc cand = gf;
+    cand.uses_xmm = false;
+    auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, inputs, disasm, lifter, emu);
+    if (!ev.ok && ev.kind == target_kind) {
+      gf = std::move(cand);
+    }
+  }
+  return gf;
+}
+
+std::string disasm_bytes_str(Disassembler& disasm, const std::vector<uint8_t>& code, VA base_va) {
+  OverlayMap ov;
+  ov.add_region(base_va, code, MemoryMutability::Constant, "fuzz");
+  auto insns = disasm.disassemble_range(ov, base_va, 256);
+  std::ostringstream oss;
+  for (const auto& ii : insns) {
+    oss << "  0x" << std::hex << ii.va << ": " << ii.text << "\n";
+  }
+  return oss.str();
+}
+
+std::string hex_str(const std::vector<uint8_t>& bytes) {
+  std::ostringstream oss;
+  oss << std::hex << std::setfill('0');
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    if (i > 0) oss << ' ';
+    oss << std::setw(2) << static_cast<unsigned>(bytes[i]);
+  }
+  return oss.str();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  Arch arch = Arch::X86_64;
+  FuzzMode mode = FuzzMode::Lifter;
+  uint64_t duration_sec = 60;
+  size_t jobs = std::max<size_t>(1, std::min<size_t>(4, std::thread::hardware_concurrency()));
+  uint64_t base_seed = 0x5EED123456789ABCULL;
+  std::string out_dir = "fuzz_crashes";
+  std::string fixed_pipeline;
+  size_t min_insns = 4;
+  size_t max_insns = 20;
+
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a == "--arch" && i + 1 < argc) {
+      std::string v = argv[++i];
+      arch = (v == "x86" || v == "x86_32" || v == "i386") ? Arch::X86 : Arch::X86_64;
+    } else if (a == "--mode" && i + 1 < argc) {
+      std::string v = argv[++i];
+      if (v == "concolic") mode = FuzzMode::Concolic;
+      else if (v == "both") mode = FuzzMode::Both;
+      else mode = FuzzMode::Lifter;
+    } else if (a == "--duration" && i + 1 < argc) {
+      duration_sec = std::stoull(argv[++i]);
+    } else if (a == "--jobs" && i + 1 < argc) {
+      jobs = std::stoull(argv[++i]);
+    } else if (a == "--seed" && i + 1 < argc) {
+      base_seed = std::stoull(argv[++i]);
+    } else if (a == "--out-dir" && i + 1 < argc) {
+      out_dir = argv[++i];
+    } else if (a == "--pipeline" && i + 1 < argc) {
+      fixed_pipeline = argv[++i];
+    } else if (a == "--min-insns" && i + 1 < argc) {
+      min_insns = std::stoull(argv[++i]);
+    } else if (a == "--max-insns" && i + 1 < argc) {
+      max_insns = std::stoull(argv[++i]);
+    } else if (a == "-h" || a == "--help") {
+      std::cout << "Usage: karyo-fuzzer [--arch x86_64|x86] [--mode lifter|concolic|both]\n"
+                << "                    [--duration SEC] [--jobs N] [--seed SEED] [--pipeline STR]\n"
+                << "                    [--out-dir DIR] [--min-insns N] [--max-insns N]\n";
+      return 0;
+    }
+  }
+
+  std::filesystem::create_directories(out_dir);
+  const std::vector<uint8_t> pe_tmpl = (arch == Arch::X86_64) ? build_pe64_template() : build_pe32_template();
+  const VA entry_va = (arch == Arch::X86_64) ? 0x140001000ULL : 0x00401000ULL;
+
+  std::vector<std::string> pipelines;
+  if (!fixed_pipeline.empty()) {
+    pipelines.push_back(fixed_pipeline);
+  } else {
+    pipelines = {
+        "mem2reg,instcombine,dce",
+        "mem2reg,instcombine,mba_simplify,dce",
+        "stack_promote,mem2reg,partial_reg_cleanup,instcombine,mba_simplify,dce",
+    };
+  }
+
+  const char* mode_str = (mode == FuzzMode::Concolic) ? "concolic" : (mode == FuzzMode::Both ? "both" : "lifter");
+  std::cout << "[karyo-fuzzer] arch=" << arch_name(arch) << " mode=" << mode_str << " duration=" << duration_sec
+            << "s jobs=" << jobs << " seed=0x" << std::hex << base_seed << std::dec << " out=" << out_dir << std::endl;
+
+  std::atomic<uint64_t> total_tested{0};
+  std::atomic<uint64_t> total_skipped{0};
+  std::atomic<uint64_t> total_bugs{0};
+  std::atomic<uint64_t> unique_bugs{0};
+  std::atomic<bool> stop{false};
+
+  std::mutex report_mu;
+  std::unordered_set<std::string> seen_signatures;
+
+  auto t_start = std::chrono::steady_clock::now();
+  auto deadline = t_start + std::chrono::seconds(duration_sec);
+
+  std::vector<std::thread> workers;
+  workers.reserve(jobs);
+  for (size_t tid = 0; tid < jobs; ++tid) {
+    workers.emplace_back([&, tid]() {
+      Disassembler disasm(arch);
+      LLVMLifter lifter(arch);
+      MicroEmulator emu(arch);
+      std::mt19937_64 rng(base_seed ^ (0x9E3779B97F4A7C15ULL * (tid + 1)));
+
+      while (!stop.load(std::memory_order_relaxed)) {
+        if (std::chrono::steady_clock::now() >= deadline) break;
+
+        uint64_t iter_seed = rng();
+        std::mt19937_64 case_rng(iter_seed);
+        auto gf = generate_random_func(arch, case_rng, min_insns, max_insns);
+        auto inputs = make_input_vectors(case_rng);
+        const std::string& pipe = pipelines[case_rng() % pipelines.size()];
+        const bool use_concolic = (mode == FuzzMode::Concolic) || (mode == FuzzMode::Both && ((case_rng() % 2) == 1));
+        auto code = gf.assemble(arch);
+
+        auto ev = test_candidate(arch, pe_tmpl, code, pipe, use_concolic, inputs, disasm, lifter, emu);
+        if (ev.skipped) {
+          total_skipped.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+        total_tested.fetch_add(1, std::memory_order_relaxed);
+
+        if (!ev.ok) {
+          total_bugs.fetch_add(1, std::memory_order_relaxed);
+          auto min_gf =
+              shrink_func(arch, pe_tmpl, std::move(gf), pipe, use_concolic, inputs, disasm, lifter, emu, ev.kind);
+          auto min_code = min_gf.assemble(arch);
+          auto min_ev = test_candidate(arch, pe_tmpl, min_code, pipe, use_concolic, inputs, disasm, lifter, emu);
+
+          std::ostringstream sig_ss;
+          sig_ss << min_ev.engine << ":" << min_ev.kind << ":";
+          for (const auto& u : min_gf.body) {
+            sig_ss << u.tag << ";";
+          }
+          std::string sig = sig_ss.str();
+
+          std::lock_guard<std::mutex> lk(report_mu);
+          if (seen_signatures.insert(sig).second) {
+            uint64_t bug_id = unique_bugs.fetch_add(1, std::memory_order_relaxed) + 1;
+            std::ostringstream fname;
+            fname << out_dir << "/bug_" << std::setw(4) << std::setfill('0') << bug_id << "_" << min_ev.engine << "_"
+                  << min_ev.kind << ".txt";
+            std::ofstream ofs(fname.str());
+            ofs << "Bug #" << bug_id << " (" << min_ev.engine << " / " << min_ev.kind << ")\n"
+                << "Arch: " << arch_name(arch) << "\n"
+                << "Pipeline: " << (use_concolic ? "<concolic>" : pipe) << "\n"
+                << "Case Seed: 0x" << std::hex << iter_seed << std::dec << "\n"
+                << "Signature: " << sig << "\n"
+                << "Detail: " << min_ev.detail << "\n\n"
+                << "Minimized Body (" << min_gf.body.size() << " units, stack_frame=" << min_gf.has_stack_frame
+                << ", xmm=" << min_gf.uses_xmm << "):\n";
+            for (const auto& u : min_gf.body) {
+              ofs << "  [" << u.tag << "]\n" << disasm_bytes_str(disasm, u.bytes, entry_va);
+            }
+            ofs << "\nFull Function Hex (" << min_code.size() << " bytes):\n"
+                << hex_str(min_code) << "\n\n"
+                << "Full Disassembly:\n"
+                << disasm_bytes_str(disasm, min_code, entry_va) << "\n"
+                << "Lifted IR:\n"
+                << min_ev.ir_text << "\n";
+            std::cout << "[BUG #" << bug_id << "] " << min_ev.engine << "/" << min_ev.kind << " | sig=" << sig
+                      << " | saved -> " << fname.str() << std::endl;
+          }
+        }
+      }
+    });
+  }
+
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::seconds(10));
+    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t_start).count();
+    uint64_t tested = total_tested.load(std::memory_order_relaxed);
+    double rate = elapsed > 0 ? static_cast<double>(tested) / static_cast<double>(elapsed) : 0.0;
+    std::cout << "[status] elapsed=" << elapsed << "s tested=" << tested << " (" << std::fixed << std::setprecision(1)
+              << rate << "/s)"
+              << " skipped=" << total_skipped.load(std::memory_order_relaxed)
+              << " bugs=" << total_bugs.load(std::memory_order_relaxed)
+              << " unique=" << unique_bugs.load(std::memory_order_relaxed) << std::endl;
+  }
+  stop.store(true, std::memory_order_relaxed);
+  for (auto& t : workers)
+    t.join();
+
+  auto total_elapsed =
+      std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t_start).count();
+  std::cout << "[karyo-fuzzer] DONE elapsed=" << total_elapsed << "s tested=" << total_tested.load()
+            << " skipped=" << total_skipped.load() << " bugs=" << total_bugs.load() << " unique=" << unique_bugs.load()
+            << std::endl;
+  return 0;
+}

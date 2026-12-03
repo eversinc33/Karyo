@@ -31,3 +31,5 @@ PYTHONPATH=build/python:python pytest tests/python -v
   - `addrspace(1)` = target PE virtual memory (heap, globals, unpromoted stack, overlay-backed memory).
 - **Single Source of Truth for x86 Semantics:** SLEIGH P-Code $\rightarrow$ Pre-LLVM Normalization $\rightarrow$ LLVM IR $\rightarrow$ Z3. Do not duplicate x86 instruction semantics in Z3.
 - **Transactional State:** Mutations to a workspace's lifted IR, overlays, or CFG happen inside explicit experiment commits/branches in `state.sqlite` + content-addressed `objects/`.
+- **No Backwards Compatibility Shims:** Karyo is an unreleased framework. Backwards compatibility is bloat—never add compatibility aliases, deprecated wrappers, legacy fallbacks, or re-export shims when refactoring or changing APIs; update callers cleanly instead.
+- **No Spec/Proposal References in Code Comments:** Comments must describe what the code does directly—never reference proposal numbers, roadmap phases, or spec section numbers in source code comments.

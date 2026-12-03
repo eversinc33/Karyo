@@ -3,6 +3,7 @@
 #include <sqlite3.h>
 #include <zstd.h>
 
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -11,6 +12,11 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace karyo {
 
@@ -36,11 +42,13 @@ class Sha256 {
     uint64_t total_bits = bit_len_ + buf_len_ * 8;
     buf_[buf_len_++] = 0x80;
     if (buf_len_ > 56) {
-      while (buf_len_ < 64) buf_[buf_len_++] = 0;
+      while (buf_len_ < 64)
+        buf_[buf_len_++] = 0;
       transform(buf_);
       buf_len_ = 0;
     }
-    while (buf_len_ < 56) buf_[buf_len_++] = 0;
+    while (buf_len_ < 56)
+      buf_[buf_len_++] = 0;
     for (int i = 7; i >= 0; --i) {
       buf_[buf_len_++] = static_cast<uint8_t>((total_bits >> (i * 8)) & 0xFF);
     }
@@ -68,31 +76,26 @@ class Sha256 {
   static inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
 
   void reset() {
-    state_ = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-              0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    state_ = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     bit_len_ = 0;
     buf_len_ = 0;
   }
 
   void transform(const uint8_t block[64]) {
     static constexpr uint32_t k[64] = {
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2};
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
 
     uint32_t w[64];
     for (int i = 0; i < 16; ++i) {
-      w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
-             (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
-             (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
-             static_cast<uint32_t>(block[i * 4 + 3]);
+      w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) | (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+             (static_cast<uint32_t>(block[i * 4 + 2]) << 8) | static_cast<uint32_t>(block[i * 4 + 3]);
     }
     for (int i = 16; i < 64; ++i) {
       uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
@@ -138,8 +141,7 @@ class Sha256 {
 };
 
 int64_t now_epoch_ms() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::system_clock::now().time_since_epoch())
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
       .count();
 }
 
@@ -151,6 +153,37 @@ void exec_sql(sqlite3* db, const char* sql) {
     if (err) sqlite3_free(err);
     throw std::runtime_error("SQLite error: " + msg);
   }
+}
+
+void prepare_sql(sqlite3* db, const char* sql, sqlite3_stmt** out) {
+  if (sqlite3_prepare_v2(db, sql, -1, out, nullptr) != SQLITE_OK) {
+    throw std::runtime_error(std::string("SQLite prepare error: ") + sqlite3_errmsg(db));
+  }
+}
+
+void step_done(sqlite3* db, sqlite3_stmt* stmt) {
+  if (sqlite3_step(stmt) != SQLITE_DONE) {
+    throw std::runtime_error(std::string("SQLite step error: ") + sqlite3_errmsg(db));
+  }
+}
+
+void rollback_quietly(sqlite3* db) noexcept {
+  if (db && !sqlite3_get_autocommit(db)) {
+    sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+  }
+}
+
+uint64_t current_pid() noexcept {
+#ifdef _WIN32
+  return static_cast<uint64_t>(_getpid());
+#else
+  return static_cast<uint64_t>(getpid());
+#endif
+}
+
+std::string col_text(sqlite3_stmt* stmt, int col) {
+  const unsigned char* txt = sqlite3_column_text(stmt, col);
+  return txt ? std::string(reinterpret_cast<const char*>(txt)) : std::string();
 }
 
 struct StmtGuard {
@@ -172,23 +205,15 @@ struct Workspace::Impl {
 
   void set_meta(const std::string& key, const std::string& val) {
     StmtGuard g;
-    if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", -1,
-                           &g.stmt, nullptr) != SQLITE_OK) {
-      throw std::runtime_error(sqlite3_errmsg(db));
-    }
+    prepare_sql(db, "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", &g.stmt);
     sqlite3_bind_text(g.stmt, 1, key.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(g.stmt, 2, val.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(g.stmt) != SQLITE_DONE) {
-      throw std::runtime_error(sqlite3_errmsg(db));
-    }
+    step_done(db, g.stmt);
   }
 
   std::string get_meta(const std::string& key, const std::string& def = "") const {
     StmtGuard g;
-    if (sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key = ?", -1, &g.stmt, nullptr) !=
-        SQLITE_OK) {
-      throw std::runtime_error(sqlite3_errmsg(db));
-    }
+    prepare_sql(db, "SELECT value FROM meta WHERE key = ?", &g.stmt);
     sqlite3_bind_text(g.stmt, 1, key.c_str(), -1, SQLITE_TRANSIENT);
     if (sqlite3_step(g.stmt) == SQLITE_ROW) {
       const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 0));
@@ -204,21 +229,20 @@ struct Workspace::Impl {
     // Check branch table first
     {
       StmtGuard g;
-      sqlite3_prepare_v2(db, "SELECT commit_id FROM branches WHERE name = ?", -1, &g.stmt, nullptr);
+      prepare_sql(db, "SELECT commit_id FROM branches WHERE name = ?", &g.stmt);
       sqlite3_bind_text(g.stmt, 1, ref.c_str(), -1, SQLITE_TRANSIENT);
       if (sqlite3_step(g.stmt) == SQLITE_ROW) {
-        return reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 0));
+        return col_text(g.stmt, 0);
       }
     }
     // Check commit table (exact or prefix match)
     {
       StmtGuard g;
-      sqlite3_prepare_v2(db, "SELECT id FROM commits WHERE id LIKE ? LIMIT 1", -1, &g.stmt,
-                         nullptr);
+      prepare_sql(db, "SELECT id FROM commits WHERE id LIKE ? LIMIT 1", &g.stmt);
       std::string pat = ref + "%";
       sqlite3_bind_text(g.stmt, 1, pat.c_str(), -1, SQLITE_TRANSIENT);
       if (sqlite3_step(g.stmt) == SQLITE_ROW) {
-        return reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 0));
+        return col_text(g.stmt, 0);
       }
     }
     throw std::runtime_error("Unknown workspace ref: " + ref);
@@ -281,10 +305,8 @@ CREATE TABLE IF NOT EXISTS working_states (
 );
 )SQL";
 
-std::unique_ptr<Workspace> Workspace::create(const std::string& workspace_dir,
-                                             const std::string& binary_path, Arch arch,
-                                             VA image_base, VA entry_point,
-                                             const std::string& sha256) {
+std::unique_ptr<Workspace> Workspace::create(const std::string& workspace_dir, const std::string& binary_path,
+                                             Arch arch, VA image_base, VA entry_point, const std::string& sha256) {
   std::filesystem::path dir(workspace_dir);
   std::filesystem::create_directories(dir / "objects");
 
@@ -297,6 +319,7 @@ std::unique_ptr<Workspace> Workspace::create(const std::string& workspace_dir,
   if (sqlite3_open(db_path.c_str(), &ws->impl_->db) != SQLITE_OK) {
     throw std::runtime_error("Failed to open SQLite DB: " + db_path.string());
   }
+  sqlite3_busy_timeout(ws->impl_->db, 5000);
   exec_sql(ws->impl_->db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
   exec_sql(ws->impl_->db, kSchemaSQL);
 
@@ -310,25 +333,29 @@ std::unique_ptr<Workspace> Workspace::create(const std::string& workspace_dir,
   if (ws->impl_->get_meta("head_commit").empty()) {
     int64_t ts = now_epoch_ms();
     std::string root_id = Sha256::hash("root:" + sha256 + ":" + std::to_string(ts)).substr(0, 16);
-    StmtGuard g;
-    sqlite3_prepare_v2(
-        ws->impl_->db,
-        "INSERT INTO commits(id, parent_id, branch, message, timestamp, metrics_json) "
-        "VALUES(?, '', 'main', 'Initial workspace import', ?, '{}')",
-        -1, &g.stmt, nullptr);
-    sqlite3_bind_text(g.stmt, 1, root_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(g.stmt, 2, ts);
-    sqlite3_step(g.stmt);
+    exec_sql(ws->impl_->db, "BEGIN IMMEDIATE;");
+    try {
+      StmtGuard g;
+      prepare_sql(ws->impl_->db,
+                  "INSERT INTO commits(id, parent_id, branch, message, timestamp, metrics_json) "
+                  "VALUES(?, '', 'main', 'Initial workspace import', ?, '{}')",
+                  &g.stmt);
+      sqlite3_bind_text(g.stmt, 1, root_id.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(g.stmt, 2, ts);
+      step_done(ws->impl_->db, g.stmt);
 
-    StmtGuard b;
-    sqlite3_prepare_v2(ws->impl_->db,
-                       "INSERT OR REPLACE INTO branches(name, commit_id) VALUES('main', ?)", -1,
-                       &b.stmt, nullptr);
-    sqlite3_bind_text(b.stmt, 1, root_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(b.stmt);
+      StmtGuard b;
+      prepare_sql(ws->impl_->db, "INSERT OR REPLACE INTO branches(name, commit_id) VALUES('main', ?)", &b.stmt);
+      sqlite3_bind_text(b.stmt, 1, root_id.c_str(), -1, SQLITE_TRANSIENT);
+      step_done(ws->impl_->db, b.stmt);
 
-    ws->impl_->set_meta("current_branch", "main");
-    ws->impl_->set_meta("head_commit", root_id);
+      ws->impl_->set_meta("current_branch", "main");
+      ws->impl_->set_meta("head_commit", root_id);
+      exec_sql(ws->impl_->db, "COMMIT;");
+    } catch (...) {
+      rollback_quietly(ws->impl_->db);
+      throw;
+    }
   }
   return ws;
 }
@@ -349,19 +376,28 @@ std::unique_ptr<Workspace> Workspace::open(const std::string& workspace_dir) {
   if (sqlite3_open(db_path.c_str(), &ws->impl_->db) != SQLITE_OK) {
     throw std::runtime_error("Failed to open SQLite DB: " + db_path.string());
   }
+  sqlite3_busy_timeout(ws->impl_->db, 5000);
   exec_sql(ws->impl_->db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
   return ws;
 }
 
 Workspace::~Workspace() = default;
 
-std::string Workspace::binary_path() const { return impl_->get_meta("binary_path"); }
+std::string Workspace::binary_path() const {
+  return impl_->get_meta("binary_path");
+}
 Arch Workspace::arch() const {
   return impl_->get_meta("arch") == "x86" ? Arch::X86 : Arch::X86_64;
 }
-VA Workspace::image_base() const { return std::stoull(impl_->get_meta("image_base", "0")); }
-VA Workspace::entry_point() const { return std::stoull(impl_->get_meta("entry_point", "0")); }
-std::string Workspace::binary_sha256() const { return impl_->get_meta("sha256"); }
+VA Workspace::image_base() const {
+  return std::stoull(impl_->get_meta("image_base", "0"));
+}
+VA Workspace::entry_point() const {
+  return std::stoull(impl_->get_meta("entry_point", "0"));
+}
+std::string Workspace::binary_sha256() const {
+  return impl_->get_meta("sha256");
+}
 
 std::string Workspace::put_blob(const std::vector<uint8_t>& raw) {
   std::string h = Sha256::hash(raw.data(), raw.size());
@@ -378,22 +414,67 @@ std::string Workspace::put_blob(const std::vector<uint8_t>& raw) {
   }
   compressed.resize(csize);
 
-  std::ofstream ofs(p, std::ios::binary);
-  ofs.write(reinterpret_cast<const char*>(compressed.data()),
-            static_cast<std::streamsize>(compressed.size()));
+  static std::atomic<uint64_t> tmp_seq{0};
+  std::filesystem::path tmp_path =
+      impl_->objects_dir / (h + ".zst.tmp." + std::to_string(current_pid()) + "." + std::to_string(now_epoch_ms()) +
+                            "." + std::to_string(++tmp_seq));
+  {
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      throw std::runtime_error("Failed to create temp blob file: " + tmp_path.string());
+    }
+    if (!compressed.empty()) {
+      ofs.write(reinterpret_cast<const char*>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
+    }
+    ofs.flush();
+    if (!ofs) {
+      std::error_code ec;
+      std::filesystem::remove(tmp_path, ec);
+      throw std::runtime_error("Failed writing blob file: " + tmp_path.string());
+    }
+  }
+  std::error_code rename_ec;
+  std::filesystem::rename(tmp_path, p, rename_ec);
+  if (rename_ec) {
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_path, rm_ec);
+    if (!std::filesystem::exists(p)) {
+      throw std::runtime_error("Failed to commit blob file: " + rename_ec.message());
+    }
+  }
   return h;
 }
 
 std::optional<std::vector<uint8_t>> Workspace::get_blob(const std::string& hash) const {
   if (hash.empty()) return std::nullopt;
+  if (hash.size() != 64) {
+    throw std::runtime_error("Invalid blob hash: " + hash);
+  }
+  for (char c : hash) {
+    const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    if (!is_hex) {
+      throw std::runtime_error("Invalid blob hash: " + hash);
+    }
+  }
   std::filesystem::path p = impl_->objects_dir / (hash + ".zst");
   if (!std::filesystem::exists(p)) return std::nullopt;
 
   std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+  if (!ifs) {
+    throw std::runtime_error("Failed to open blob: " + hash);
+  }
   std::streamsize sz = ifs.tellg();
+  if (sz < 0) {
+    throw std::runtime_error("Failed to stat blob: " + hash);
+  }
   ifs.seekg(0, std::ios::beg);
   std::vector<uint8_t> compressed(static_cast<size_t>(sz));
-  ifs.read(reinterpret_cast<char*>(compressed.data()), sz);
+  if (sz > 0) {
+    ifs.read(reinterpret_cast<char*>(compressed.data()), sz);
+    if (ifs.gcount() != sz) {
+      throw std::runtime_error("Truncated read for blob: " + hash);
+    }
+  }
 
   unsigned long long raw_sz = ZSTD_getFrameContentSize(compressed.data(), compressed.size());
   if (raw_sz == ZSTD_CONTENTSIZE_ERROR || raw_sz == ZSTD_CONTENTSIZE_UNKNOWN) {
@@ -409,30 +490,24 @@ std::optional<std::vector<uint8_t>> Workspace::get_blob(const std::string& hash)
 
 void Workspace::upsert_function(const FunctionInfo& fn) {
   StmtGuard g;
-  sqlite3_prepare_v2(
-      impl_->db,
-      "INSERT OR REPLACE INTO functions(va, name, size_hint, source) VALUES(?, ?, ?, ?)", -1,
-      &g.stmt, nullptr);
+  prepare_sql(impl_->db, "INSERT OR REPLACE INTO functions(va, name, size_hint, source) VALUES(?, ?, ?, ?)", &g.stmt);
   sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(fn.va));
   sqlite3_bind_text(g.stmt, 2, fn.name.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_int64(g.stmt, 3, static_cast<sqlite3_int64>(fn.size_hint));
   sqlite3_bind_text(g.stmt, 4, fn.source.c_str(), -1, SQLITE_TRANSIENT);
-  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
-    throw std::runtime_error(sqlite3_errmsg(impl_->db));
-  }
+  step_done(impl_->db, g.stmt);
 }
 
 std::vector<FunctionInfo> Workspace::list_functions() const {
   std::vector<FunctionInfo> out;
   StmtGuard g;
-  sqlite3_prepare_v2(impl_->db, "SELECT va, name, size_hint, source FROM functions ORDER BY va", -1,
-                     &g.stmt, nullptr);
+  prepare_sql(impl_->db, "SELECT va, name, size_hint, source FROM functions ORDER BY va", &g.stmt);
   while (sqlite3_step(g.stmt) == SQLITE_ROW) {
     FunctionInfo fn;
     fn.va = static_cast<VA>(sqlite3_column_int64(g.stmt, 0));
-    fn.name = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 1));
+    fn.name = col_text(g.stmt, 1);
     fn.size_hint = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 2));
-    fn.source = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 3));
+    fn.source = col_text(g.stmt, 3);
     out.push_back(std::move(fn));
   }
   return out;
@@ -440,29 +515,32 @@ std::vector<FunctionInfo> Workspace::list_functions() const {
 
 std::optional<FunctionInfo> Workspace::get_function(VA va) const {
   StmtGuard g;
-  sqlite3_prepare_v2(impl_->db, "SELECT va, name, size_hint, source FROM functions WHERE va = ?",
-                     -1, &g.stmt, nullptr);
+  prepare_sql(impl_->db, "SELECT va, name, size_hint, source FROM functions WHERE va = ?", &g.stmt);
   sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
   if (sqlite3_step(g.stmt) == SQLITE_ROW) {
     FunctionInfo fn;
     fn.va = static_cast<VA>(sqlite3_column_int64(g.stmt, 0));
-    fn.name = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 1));
+    fn.name = col_text(g.stmt, 1);
     fn.size_hint = static_cast<uint64_t>(sqlite3_column_int64(g.stmt, 2));
-    fn.source = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 3));
+    fn.source = col_text(g.stmt, 3);
     return fn;
   }
   return std::nullopt;
 }
 
-std::string Workspace::current_branch() const { return impl_->get_meta("current_branch", "main"); }
-std::string Workspace::head_commit() const { return impl_->get_meta("head_commit"); }
+std::string Workspace::current_branch() const {
+  return impl_->get_meta("current_branch", "main");
+}
+std::string Workspace::head_commit() const {
+  return impl_->get_meta("head_commit");
+}
 
 std::vector<std::string> Workspace::list_branches() const {
   std::vector<std::string> out;
   StmtGuard g;
-  sqlite3_prepare_v2(impl_->db, "SELECT name FROM branches ORDER BY name", -1, &g.stmt, nullptr);
+  prepare_sql(impl_->db, "SELECT name FROM branches ORDER BY name", &g.stmt);
   while (sqlite3_step(g.stmt) == SQLITE_ROW) {
-    out.emplace_back(reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 0)));
+    out.emplace_back(col_text(g.stmt, 0));
   }
   return out;
 }
@@ -470,20 +548,19 @@ std::vector<std::string> Workspace::list_branches() const {
 std::vector<ExperimentCommit> Workspace::history(size_t limit) const {
   std::vector<ExperimentCommit> out;
   StmtGuard g;
-  sqlite3_prepare_v2(
-      impl_->db,
-      "SELECT id, parent_id, branch, message, timestamp, metrics_json FROM commits "
-      "ORDER BY timestamp DESC LIMIT ?",
-      -1, &g.stmt, nullptr);
+  prepare_sql(impl_->db,
+              "SELECT id, parent_id, branch, message, timestamp, metrics_json FROM commits "
+              "ORDER BY timestamp DESC LIMIT ?",
+              &g.stmt);
   sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(limit));
   while (sqlite3_step(g.stmt) == SQLITE_ROW) {
     ExperimentCommit c;
-    c.id = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 0));
-    c.parent_id = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 1));
-    c.branch = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 2));
-    c.message = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 3));
+    c.id = col_text(g.stmt, 0);
+    c.parent_id = col_text(g.stmt, 1);
+    c.branch = col_text(g.stmt, 2);
+    c.message = col_text(g.stmt, 3);
     c.timestamp = sqlite3_column_int64(g.stmt, 4);
-    c.metrics_json = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 5));
+    c.metrics_json = col_text(g.stmt, 5);
     out.push_back(std::move(c));
   }
   return out;
@@ -501,101 +578,90 @@ std::string Workspace::begin_experiment(const std::string& name) {
     impl_->set_meta("current_branch", exp_branch);
 
     StmtGuard b;
-    sqlite3_prepare_v2(impl_->db,
-                       "INSERT OR REPLACE INTO branches(name, commit_id) VALUES(?, ?)", -1,
-                       &b.stmt, nullptr);
+    prepare_sql(impl_->db, "INSERT OR REPLACE INTO branches(name, commit_id) VALUES(?, ?)", &b.stmt);
     sqlite3_bind_text(b.stmt, 1, exp_branch.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(b.stmt, 2, base_commit.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(b.stmt);
+    step_done(impl_->db, b.stmt);
 
     exec_sql(impl_->db, "DELETE FROM working_states;");
     exec_sql(impl_->db, "COMMIT;");
   } catch (...) {
-    exec_sql(impl_->db, "ROLLBACK;");
+    rollback_quietly(impl_->db);
     throw;
   }
   return exp_branch;
 }
 
-std::string Workspace::commit_experiment(const std::string& message,
-                                         const std::string& metrics_json) {
+std::string Workspace::commit_experiment(const std::string& message, const std::string& metrics_json) {
   std::string parent_id = head_commit();
   std::string branch = current_branch();
   int64_t ts = now_epoch_ms();
   std::string commit_id =
-      Sha256::hash(parent_id + ":" + branch + ":" + message + ":" + std::to_string(ts))
-          .substr(0, 16);
+      Sha256::hash(parent_id + ":" + branch + ":" + message + ":" + std::to_string(ts)).substr(0, 16);
 
   exec_sql(impl_->db, "BEGIN IMMEDIATE;");
   try {
     // 1. Insert commit record
     {
       StmtGuard g;
-      sqlite3_prepare_v2(
-          impl_->db,
-          "INSERT INTO commits(id, parent_id, branch, message, timestamp, metrics_json) "
-          "VALUES(?, ?, ?, ?, ?, ?)",
-          -1, &g.stmt, nullptr);
+      prepare_sql(impl_->db,
+                  "INSERT INTO commits(id, parent_id, branch, message, timestamp, metrics_json) "
+                  "VALUES(?, ?, ?, ?, ?, ?)",
+                  &g.stmt);
       sqlite3_bind_text(g.stmt, 1, commit_id.c_str(), -1, SQLITE_TRANSIENT);
       sqlite3_bind_text(g.stmt, 2, parent_id.c_str(), -1, SQLITE_TRANSIENT);
       sqlite3_bind_text(g.stmt, 3, branch.c_str(), -1, SQLITE_TRANSIENT);
       sqlite3_bind_text(g.stmt, 4, message.c_str(), -1, SQLITE_TRANSIENT);
       sqlite3_bind_int64(g.stmt, 5, ts);
       sqlite3_bind_text(g.stmt, 6, metrics_json.c_str(), -1, SQLITE_TRANSIENT);
-      if (sqlite3_step(g.stmt) != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db));
+      step_done(impl_->db, g.stmt);
     }
 
     // 2. Copy parent's function_states to new commit
     {
       StmtGuard g;
-      sqlite3_prepare_v2(
-          impl_->db,
-          "INSERT INTO function_states(commit_id, va, ir_blob_hash, overlay_blob_hash, "
-          "blocks, insns, allocas, loads, stores, intrinsics, indirect_brs) "
-          "SELECT ?, va, ir_blob_hash, overlay_blob_hash, "
-          "blocks, insns, allocas, loads, stores, intrinsics, indirect_brs "
-          "FROM function_states WHERE commit_id = ?",
-          -1, &g.stmt, nullptr);
+      prepare_sql(impl_->db,
+                  "INSERT INTO function_states(commit_id, va, ir_blob_hash, overlay_blob_hash, "
+                  "blocks, insns, allocas, loads, stores, intrinsics, indirect_brs) "
+                  "SELECT ?, va, ir_blob_hash, overlay_blob_hash, "
+                  "blocks, insns, allocas, loads, stores, intrinsics, indirect_brs "
+                  "FROM function_states WHERE commit_id = ?",
+                  &g.stmt);
       sqlite3_bind_text(g.stmt, 1, commit_id.c_str(), -1, SQLITE_TRANSIENT);
       sqlite3_bind_text(g.stmt, 2, parent_id.c_str(), -1, SQLITE_TRANSIENT);
-      if (sqlite3_step(g.stmt) != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db));
+      step_done(impl_->db, g.stmt);
     }
 
     // 3. Apply working_states overrides onto new commit
     {
       StmtGuard g;
-      sqlite3_prepare_v2(
-          impl_->db,
-          "INSERT OR REPLACE INTO function_states(commit_id, va, ir_blob_hash, overlay_blob_hash, "
-          "blocks, insns, allocas, loads, stores, intrinsics, indirect_brs) "
-          "SELECT ?, va, ir_blob_hash, overlay_blob_hash, "
-          "blocks, insns, allocas, loads, stores, intrinsics, indirect_brs "
-          "FROM working_states",
-          -1, &g.stmt, nullptr);
+      prepare_sql(impl_->db,
+                  "INSERT OR REPLACE INTO function_states(commit_id, va, ir_blob_hash, overlay_blob_hash, "
+                  "blocks, insns, allocas, loads, stores, intrinsics, indirect_brs) "
+                  "SELECT ?, va, ir_blob_hash, overlay_blob_hash, "
+                  "blocks, insns, allocas, loads, stores, intrinsics, indirect_brs "
+                  "FROM working_states",
+                  &g.stmt);
       sqlite3_bind_text(g.stmt, 1, commit_id.c_str(), -1, SQLITE_TRANSIENT);
-      if (sqlite3_step(g.stmt) != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(impl_->db));
+      step_done(impl_->db, g.stmt);
     }
 
     // 4. Advance branch pointer (and fast-forward base branch if inside an experiment)
     {
       StmtGuard g;
-      sqlite3_prepare_v2(impl_->db,
-                         "INSERT OR REPLACE INTO branches(name, commit_id) VALUES(?, ?)", -1,
-                         &g.stmt, nullptr);
+      prepare_sql(impl_->db, "INSERT OR REPLACE INTO branches(name, commit_id) VALUES(?, ?)", &g.stmt);
       sqlite3_bind_text(g.stmt, 1, branch.c_str(), -1, SQLITE_TRANSIENT);
       sqlite3_bind_text(g.stmt, 2, commit_id.c_str(), -1, SQLITE_TRANSIENT);
-      sqlite3_step(g.stmt);
+      step_done(impl_->db, g.stmt);
     }
 
     std::string base_branch = impl_->get_meta("active_exp_base_branch");
     if (!base_branch.empty()) {
       StmtGuard g;
-      sqlite3_prepare_v2(impl_->db,
-                         "INSERT OR REPLACE INTO branches(name, commit_id) VALUES(?, ?)", -1,
-                         &g.stmt, nullptr);
+      prepare_sql(impl_->db, "INSERT OR REPLACE INTO branches(name, commit_id) VALUES(?, ?)", &g.stmt);
       sqlite3_bind_text(g.stmt, 1, base_branch.c_str(), -1, SQLITE_TRANSIENT);
       sqlite3_bind_text(g.stmt, 2, commit_id.c_str(), -1, SQLITE_TRANSIENT);
-      sqlite3_step(g.stmt);
+      step_done(impl_->db, g.stmt);
 
       impl_->set_meta("current_branch", base_branch);
       impl_->set_meta("active_exp_base_branch", "");
@@ -606,7 +672,7 @@ std::string Workspace::commit_experiment(const std::string& message,
     exec_sql(impl_->db, "DELETE FROM working_states;");
     exec_sql(impl_->db, "COMMIT;");
   } catch (...) {
-    exec_sql(impl_->db, "ROLLBACK;");
+    rollback_quietly(impl_->db);
     throw;
   }
   return commit_id;
@@ -626,7 +692,7 @@ void Workspace::rollback_experiment() {
     }
     exec_sql(impl_->db, "COMMIT;");
   } catch (...) {
-    exec_sql(impl_->db, "ROLLBACK;");
+    rollback_quietly(impl_->db);
     throw;
   }
 }
@@ -638,7 +704,7 @@ void Workspace::checkout(const std::string& ref) {
     exec_sql(impl_->db, "DELETE FROM working_states;");
     // Check if ref is a branch name
     StmtGuard g;
-    sqlite3_prepare_v2(impl_->db, "SELECT name FROM branches WHERE name = ?", -1, &g.stmt, nullptr);
+    prepare_sql(impl_->db, "SELECT name FROM branches WHERE name = ?", &g.stmt);
     sqlite3_bind_text(g.stmt, 1, ref.c_str(), -1, SQLITE_TRANSIENT);
     if (sqlite3_step(g.stmt) == SQLITE_ROW) {
       impl_->set_meta("current_branch", ref);
@@ -650,91 +716,86 @@ void Workspace::checkout(const std::string& ref) {
     impl_->set_meta("active_exp_base_commit", "");
     exec_sql(impl_->db, "COMMIT;");
   } catch (...) {
-    exec_sql(impl_->db, "ROLLBACK;");
+    rollback_quietly(impl_->db);
     throw;
   }
 }
 
-void Workspace::save_function_ir(VA va, const std::vector<uint8_t>& bitcode,
-                                 const IRMetrics& metrics) {
+void Workspace::save_function_ir(VA va, const std::vector<uint8_t>& bitcode, const IRMetrics& metrics) {
   std::string ir_hash = put_blob(bitcode);
 
-  // Preserve any existing overlay hash for this va in working_states or HEAD
-  std::string ov_hash;
-  {
-    StmtGuard g;
-    sqlite3_prepare_v2(impl_->db, "SELECT overlay_blob_hash FROM working_states WHERE va = ?", -1,
-                       &g.stmt, nullptr);
-    sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
-    if (sqlite3_step(g.stmt) == SQLITE_ROW) {
-      ov_hash = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 0));
+  exec_sql(impl_->db, "BEGIN IMMEDIATE;");
+  try {
+    // Preserve any existing overlay hash for this va in working_states or HEAD
+    std::string ov_hash;
+    {
+      StmtGuard g;
+      prepare_sql(impl_->db, "SELECT overlay_blob_hash FROM working_states WHERE va = ?", &g.stmt);
+      sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
+      if (sqlite3_step(g.stmt) == SQLITE_ROW) {
+        ov_hash = col_text(g.stmt, 0);
+      }
     }
-  }
-  if (ov_hash.empty()) {
-    StmtGuard g;
-    std::string head = head_commit();
-    sqlite3_prepare_v2(
-        impl_->db, "SELECT overlay_blob_hash FROM function_states WHERE commit_id = ? AND va = ?",
-        -1, &g.stmt, nullptr);
-    sqlite3_bind_text(g.stmt, 1, head.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(va));
-    if (sqlite3_step(g.stmt) == SQLITE_ROW) {
-      ov_hash = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 0));
+    if (ov_hash.empty()) {
+      StmtGuard g;
+      std::string head = head_commit();
+      prepare_sql(impl_->db, "SELECT overlay_blob_hash FROM function_states WHERE commit_id = ? AND va = ?", &g.stmt);
+      sqlite3_bind_text(g.stmt, 1, head.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(va));
+      if (sqlite3_step(g.stmt) == SQLITE_ROW) {
+        ov_hash = col_text(g.stmt, 0);
+      }
     }
-  }
 
-  StmtGuard g;
-  sqlite3_prepare_v2(
-      impl_->db,
-      "INSERT OR REPLACE INTO working_states(va, ir_blob_hash, overlay_blob_hash, "
-      "blocks, insns, allocas, loads, stores, intrinsics, indirect_brs) "
-      "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      -1, &g.stmt, nullptr);
-  sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
-  sqlite3_bind_text(g.stmt, 2, ir_hash.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_text(g.stmt, 3, ov_hash.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_int(g.stmt, 4, static_cast<int>(metrics.block_count));
-  sqlite3_bind_int(g.stmt, 5, static_cast<int>(metrics.insn_count));
-  sqlite3_bind_int(g.stmt, 6, static_cast<int>(metrics.alloca_count));
-  sqlite3_bind_int(g.stmt, 7, static_cast<int>(metrics.load_count));
-  sqlite3_bind_int(g.stmt, 8, static_cast<int>(metrics.store_count));
-  sqlite3_bind_int(g.stmt, 9, static_cast<int>(metrics.intrinsic_count));
-  sqlite3_bind_int(g.stmt, 10, static_cast<int>(metrics.indirect_br_count));
-  if (sqlite3_step(g.stmt) != SQLITE_DONE) {
-    throw std::runtime_error(sqlite3_errmsg(impl_->db));
+    StmtGuard g;
+    prepare_sql(impl_->db,
+                "INSERT OR REPLACE INTO working_states(va, ir_blob_hash, overlay_blob_hash, "
+                "blocks, insns, allocas, loads, stores, intrinsics, indirect_brs) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                &g.stmt);
+    sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
+    sqlite3_bind_text(g.stmt, 2, ir_hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(g.stmt, 3, ov_hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(g.stmt, 4, static_cast<int>(metrics.block_count));
+    sqlite3_bind_int(g.stmt, 5, static_cast<int>(metrics.insn_count));
+    sqlite3_bind_int(g.stmt, 6, static_cast<int>(metrics.alloca_count));
+    sqlite3_bind_int(g.stmt, 7, static_cast<int>(metrics.load_count));
+    sqlite3_bind_int(g.stmt, 8, static_cast<int>(metrics.store_count));
+    sqlite3_bind_int(g.stmt, 9, static_cast<int>(metrics.intrinsic_count));
+    sqlite3_bind_int(g.stmt, 10, static_cast<int>(metrics.indirect_br_count));
+    step_done(impl_->db, g.stmt);
+    exec_sql(impl_->db, "COMMIT;");
+  } catch (...) {
+    rollback_quietly(impl_->db);
+    throw;
   }
 }
 
-std::optional<std::vector<uint8_t>> Workspace::load_function_ir(
-    VA va, const std::string& commit_ref) const {
+std::optional<std::vector<uint8_t>> Workspace::load_function_ir(VA va, const std::string& commit_ref) const {
   std::string hash;
   if (commit_ref.empty()) {
     StmtGuard g;
-    sqlite3_prepare_v2(impl_->db, "SELECT ir_blob_hash FROM working_states WHERE va = ?", -1,
-                       &g.stmt, nullptr);
+    prepare_sql(impl_->db, "SELECT ir_blob_hash FROM working_states WHERE va = ?", &g.stmt);
     sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
     if (sqlite3_step(g.stmt) == SQLITE_ROW) {
-      hash = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 0));
+      hash = col_text(g.stmt, 0);
     }
   }
   if (hash.empty()) {
     std::string cid = impl_->resolve_ref(commit_ref);
     StmtGuard g;
-    sqlite3_prepare_v2(impl_->db,
-                       "SELECT ir_blob_hash FROM function_states WHERE commit_id = ? AND va = ?",
-                       -1, &g.stmt, nullptr);
+    prepare_sql(impl_->db, "SELECT ir_blob_hash FROM function_states WHERE commit_id = ? AND va = ?", &g.stmt);
     sqlite3_bind_text(g.stmt, 1, cid.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(va));
     if (sqlite3_step(g.stmt) == SQLITE_ROW) {
-      hash = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 0));
+      hash = col_text(g.stmt, 0);
     }
   }
   if (hash.empty()) return std::nullopt;
   return get_blob(hash);
 }
 
-std::optional<IRMetrics> Workspace::load_function_metrics(VA va,
-                                                          const std::string& commit_ref) const {
+std::optional<IRMetrics> Workspace::load_function_metrics(VA va, const std::string& commit_ref) const {
   auto read_row = [](sqlite3_stmt* st) {
     IRMetrics m;
     m.block_count = static_cast<uint32_t>(sqlite3_column_int(st, 0));
@@ -749,19 +810,19 @@ std::optional<IRMetrics> Workspace::load_function_metrics(VA va,
 
   if (commit_ref.empty()) {
     StmtGuard g;
-    sqlite3_prepare_v2(impl_->db,
-                       "SELECT blocks, insns, allocas, loads, stores, intrinsics, indirect_brs "
-                       "FROM working_states WHERE va = ?",
-                       -1, &g.stmt, nullptr);
+    prepare_sql(impl_->db,
+                "SELECT blocks, insns, allocas, loads, stores, intrinsics, indirect_brs "
+                "FROM working_states WHERE va = ?",
+                &g.stmt);
     sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
     if (sqlite3_step(g.stmt) == SQLITE_ROW) return read_row(g.stmt);
   }
   std::string cid = impl_->resolve_ref(commit_ref);
   StmtGuard g;
-  sqlite3_prepare_v2(impl_->db,
-                     "SELECT blocks, insns, allocas, loads, stores, intrinsics, indirect_brs "
-                     "FROM function_states WHERE commit_id = ? AND va = ?",
-                     -1, &g.stmt, nullptr);
+  prepare_sql(impl_->db,
+              "SELECT blocks, insns, allocas, loads, stores, intrinsics, indirect_brs "
+              "FROM function_states WHERE commit_id = ? AND va = ?",
+              &g.stmt);
   sqlite3_bind_text(g.stmt, 1, cid.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(va));
   if (sqlite3_step(g.stmt) == SQLITE_ROW) return read_row(g.stmt);
@@ -771,91 +832,91 @@ std::optional<IRMetrics> Workspace::load_function_metrics(VA va,
 void Workspace::save_function_overlay(VA va, const OverlayMap& overlay) {
   std::string ov_hash = put_blob(overlay.serialize());
 
-  std::string ir_hash;
-  IRMetrics m{};
-  {
-    StmtGuard g;
-    sqlite3_prepare_v2(
-        impl_->db,
-        "SELECT ir_blob_hash, blocks, insns, allocas, loads, stores, intrinsics, indirect_brs "
-        "FROM working_states WHERE va = ?",
-        -1, &g.stmt, nullptr);
-    sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
-    if (sqlite3_step(g.stmt) == SQLITE_ROW) {
-      ir_hash = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 0));
-      m.block_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 1));
-      m.insn_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 2));
-      m.alloca_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 3));
-      m.load_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 4));
-      m.store_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 5));
-      m.intrinsic_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 6));
-      m.indirect_br_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 7));
+  exec_sql(impl_->db, "BEGIN IMMEDIATE;");
+  try {
+    std::string ir_hash;
+    IRMetrics m{};
+    {
+      StmtGuard g;
+      prepare_sql(impl_->db,
+                  "SELECT ir_blob_hash, blocks, insns, allocas, loads, stores, intrinsics, indirect_brs "
+                  "FROM working_states WHERE va = ?",
+                  &g.stmt);
+      sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
+      if (sqlite3_step(g.stmt) == SQLITE_ROW) {
+        ir_hash = col_text(g.stmt, 0);
+        m.block_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 1));
+        m.insn_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 2));
+        m.alloca_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 3));
+        m.load_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 4));
+        m.store_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 5));
+        m.intrinsic_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 6));
+        m.indirect_br_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 7));
+      }
     }
-  }
-  if (ir_hash.empty()) {
-    std::string head = head_commit();
-    StmtGuard g;
-    sqlite3_prepare_v2(
-        impl_->db,
-        "SELECT ir_blob_hash, blocks, insns, allocas, loads, stores, intrinsics, indirect_brs "
-        "FROM function_states WHERE commit_id = ? AND va = ?",
-        -1, &g.stmt, nullptr);
-    sqlite3_bind_text(g.stmt, 1, head.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(va));
-    if (sqlite3_step(g.stmt) == SQLITE_ROW) {
-      ir_hash = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 0));
-      m.block_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 1));
-      m.insn_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 2));
-      m.alloca_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 3));
-      m.load_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 4));
-      m.store_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 5));
-      m.intrinsic_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 6));
-      m.indirect_br_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 7));
+    if (ir_hash.empty()) {
+      std::string head = head_commit();
+      StmtGuard g;
+      prepare_sql(impl_->db,
+                  "SELECT ir_blob_hash, blocks, insns, allocas, loads, stores, intrinsics, indirect_brs "
+                  "FROM function_states WHERE commit_id = ? AND va = ?",
+                  &g.stmt);
+      sqlite3_bind_text(g.stmt, 1, head.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(va));
+      if (sqlite3_step(g.stmt) == SQLITE_ROW) {
+        ir_hash = col_text(g.stmt, 0);
+        m.block_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 1));
+        m.insn_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 2));
+        m.alloca_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 3));
+        m.load_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 4));
+        m.store_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 5));
+        m.intrinsic_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 6));
+        m.indirect_br_count = static_cast<uint32_t>(sqlite3_column_int(g.stmt, 7));
+      }
     }
-  }
 
-  StmtGuard g;
-  sqlite3_prepare_v2(
-      impl_->db,
-      "INSERT OR REPLACE INTO working_states(va, ir_blob_hash, overlay_blob_hash, "
-      "blocks, insns, allocas, loads, stores, intrinsics, indirect_brs) "
-      "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      -1, &g.stmt, nullptr);
-  sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
-  sqlite3_bind_text(g.stmt, 2, ir_hash.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_text(g.stmt, 3, ov_hash.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_int(g.stmt, 4, static_cast<int>(m.block_count));
-  sqlite3_bind_int(g.stmt, 5, static_cast<int>(m.insn_count));
-  sqlite3_bind_int(g.stmt, 6, static_cast<int>(m.alloca_count));
-  sqlite3_bind_int(g.stmt, 7, static_cast<int>(m.load_count));
-  sqlite3_bind_int(g.stmt, 8, static_cast<int>(m.store_count));
-  sqlite3_bind_int(g.stmt, 9, static_cast<int>(m.intrinsic_count));
-  sqlite3_bind_int(g.stmt, 10, static_cast<int>(m.indirect_br_count));
-  sqlite3_step(g.stmt);
+    StmtGuard g;
+    prepare_sql(impl_->db,
+                "INSERT OR REPLACE INTO working_states(va, ir_blob_hash, overlay_blob_hash, "
+                "blocks, insns, allocas, loads, stores, intrinsics, indirect_brs) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                &g.stmt);
+    sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
+    sqlite3_bind_text(g.stmt, 2, ir_hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(g.stmt, 3, ov_hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(g.stmt, 4, static_cast<int>(m.block_count));
+    sqlite3_bind_int(g.stmt, 5, static_cast<int>(m.insn_count));
+    sqlite3_bind_int(g.stmt, 6, static_cast<int>(m.alloca_count));
+    sqlite3_bind_int(g.stmt, 7, static_cast<int>(m.load_count));
+    sqlite3_bind_int(g.stmt, 8, static_cast<int>(m.store_count));
+    sqlite3_bind_int(g.stmt, 9, static_cast<int>(m.intrinsic_count));
+    sqlite3_bind_int(g.stmt, 10, static_cast<int>(m.indirect_br_count));
+    step_done(impl_->db, g.stmt);
+    exec_sql(impl_->db, "COMMIT;");
+  } catch (...) {
+    rollback_quietly(impl_->db);
+    throw;
+  }
 }
 
-std::optional<OverlayMap> Workspace::load_function_overlay(VA va,
-                                                           const std::string& commit_ref) const {
+std::optional<OverlayMap> Workspace::load_function_overlay(VA va, const std::string& commit_ref) const {
   std::string hash;
   if (commit_ref.empty()) {
     StmtGuard g;
-    sqlite3_prepare_v2(impl_->db, "SELECT overlay_blob_hash FROM working_states WHERE va = ?", -1,
-                       &g.stmt, nullptr);
+    prepare_sql(impl_->db, "SELECT overlay_blob_hash FROM working_states WHERE va = ?", &g.stmt);
     sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(va));
     if (sqlite3_step(g.stmt) == SQLITE_ROW) {
-      hash = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 0));
+      hash = col_text(g.stmt, 0);
     }
   }
   if (hash.empty()) {
     std::string cid = impl_->resolve_ref(commit_ref);
     StmtGuard g;
-    sqlite3_prepare_v2(
-        impl_->db, "SELECT overlay_blob_hash FROM function_states WHERE commit_id = ? AND va = ?",
-        -1, &g.stmt, nullptr);
+    prepare_sql(impl_->db, "SELECT overlay_blob_hash FROM function_states WHERE commit_id = ? AND va = ?", &g.stmt);
     sqlite3_bind_text(g.stmt, 1, cid.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(va));
     if (sqlite3_step(g.stmt) == SQLITE_ROW) {
-      hash = reinterpret_cast<const char*>(sqlite3_column_text(g.stmt, 0));
+      hash = col_text(g.stmt, 0);
     }
   }
   if (hash.empty()) return std::nullopt;
@@ -864,8 +925,7 @@ std::optional<OverlayMap> Workspace::load_function_overlay(VA va,
   return OverlayMap::deserialize(*blob);
 }
 
-ExperimentDiff Workspace::diff_function(VA va, const std::string& from_ref,
-                                        const std::string& to_ref) const {
+ExperimentDiff Workspace::diff_function(VA va, const std::string& from_ref, const std::string& to_ref) const {
   ExperimentDiff d;
   d.from_commit = impl_->resolve_ref(from_ref);
   d.to_commit = to_ref.empty() ? "WORKING" : impl_->resolve_ref(to_ref);
@@ -878,11 +938,8 @@ ExperimentDiff Workspace::diff_function(VA va, const std::string& from_ref,
 
   d.blocks_delta = static_cast<int32_t>(mb.block_count) - static_cast<int32_t>(ma.block_count);
   d.insns_delta = static_cast<int32_t>(mb.insn_count) - static_cast<int32_t>(ma.insn_count);
-  d.indirect_br_delta =
-      static_cast<int32_t>(mb.indirect_br_count) - static_cast<int32_t>(ma.indirect_br_count);
-  d.insns_ratio = ma.insn_count > 0
-                      ? static_cast<double>(mb.insn_count) / static_cast<double>(ma.insn_count)
-                      : 1.0;
+  d.indirect_br_delta = static_cast<int32_t>(mb.indirect_br_count) - static_cast<int32_t>(ma.indirect_br_count);
+  d.insns_ratio = ma.insn_count > 0 ? static_cast<double>(mb.insn_count) / static_cast<double>(ma.insn_count) : 1.0;
   return d;
 }
 

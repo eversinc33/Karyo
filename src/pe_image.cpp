@@ -171,8 +171,11 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, 
 
   // 2. Imports (IAT) — also bind synthetic loader VAs (`kSyntheticImportBase + idx*16`) into
   //    `base_overlay_` so `call [iat]` and `mov reg, [iat]; call reg` resolve to exact imports
-  //    instead of unlinked Hint/Name RVAs on disk.
+  //    instead of unlinked Hint/Name RVAs on disk. Coalesce contiguous IAT slots into a single
+  //    overlay region per run to keep `regions()` compact.
   if (pe->has_imports()) {
+    const size_t ptr_sz = (arch == Arch::X86_64) ? 8 : 4;
+    std::vector<std::pair<VA, VA>> iat_entries;
     for (const auto& imp : pe->imports()) {
       for (const auto& entry : imp.entries()) {
         ImportInfo ii;
@@ -184,18 +187,31 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, 
         img->iat_index_[ii.iat_va] = idx;
 
         VA synth_va = kSyntheticImportBase + idx * kSyntheticImportStride;
-        std::vector<uint8_t> ptr_bytes(arch == Arch::X86_64 ? 8 : 4, 0);
-        if (arch == Arch::X86_64) {
-          uint64_t v64 = synth_va;
-          std::memcpy(ptr_bytes.data(), &v64, 8);
-        } else {
-          uint32_t v32 = static_cast<uint32_t>(synth_va);
-          std::memcpy(ptr_bytes.data(), &v32, 4);
-        }
-        img->base_overlay_.add_region(ii.iat_va, std::move(ptr_bytes), MemoryMutability::Constant, "iat:" + ii.name);
-
+        iat_entries.emplace_back(ii.iat_va, synth_va);
         img->imports_.push_back(std::move(ii));
       }
+    }
+    std::stable_sort(iat_entries.begin(), iat_entries.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    size_t i = 0;
+    while (i < iat_entries.size()) {
+      VA run_start = iat_entries[i].first;
+      std::vector<uint8_t> run_bytes;
+      VA expected_va = run_start;
+      while (i < iat_entries.size() && iat_entries[i].first == expected_va) {
+        size_t off = run_bytes.size();
+        run_bytes.resize(off + ptr_sz, 0);
+        if (arch == Arch::X86_64) {
+          uint64_t v64 = iat_entries[i].second;
+          std::memcpy(run_bytes.data() + off, &v64, 8);
+        } else {
+          uint32_t v32 = static_cast<uint32_t>(iat_entries[i].second);
+          std::memcpy(run_bytes.data() + off, &v32, 4);
+        }
+        expected_va += ptr_sz;
+        ++i;
+      }
+      img->base_overlay_.add_region(run_start, std::move(run_bytes), MemoryMutability::Constant, "iat:coalesced");
     }
   }
 
@@ -213,23 +229,39 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, 
   }
 
   // 4. Win64 .pdata IMAGE_RUNTIME_FUNCTION_ENTRY table (12-byte <beg, end, unwind> records,
-  // zero-terminated per Windows RtlLookupFunctionEntry semantics)
+  // zero-terminated per Windows RtlLookupFunctionEntry semantics).
+  // Use EXCEPTION_TABLE Data Directory when it points into `.pdata` or when no `.pdata` section
+  // exists; if a packer redirected EXCEPTION_TABLE away from an intact `.pdata` section,
+  // preserve the `.pdata` table.
   if (arch == Arch::X86_64) {
     VA pdata_va = 0;
     size_t pdata_sz = 0;
+    const SectionInfo* pdata_sec = nullptr;
     for (const auto& s : img->sections_) {
       if (s.name.rfind(".pdata", 0) == 0) {
-        pdata_va = s.va;
-        pdata_sz = static_cast<size_t>(std::max<uint64_t>(s.virtual_size, s.raw_size));
+        pdata_sec = &s;
         break;
       }
     }
-    if (pdata_va == 0) {
-      if (const auto* dd = pe->data_directory(LIEF::PE::DataDirectory::TYPES::EXCEPTION_TABLE);
-          dd && dd->RVA() != 0 && dd->size() >= 12) {
-        pdata_va = img->image_base_ + dd->RVA();
-        pdata_sz = dd->size();
+    VA dd_va = 0;
+    size_t dd_sz = 0;
+    if (const auto* dd = pe->data_directory(LIEF::PE::DataDirectory::TYPES::EXCEPTION_TABLE);
+        dd && dd->RVA() != 0 && dd->size() >= 12) {
+      dd_va = img->image_base_ + dd->RVA();
+      dd_sz = dd->size();
+    }
+    if (pdata_sec) {
+      size_t sec_sz = static_cast<size_t>(std::max<uint64_t>(pdata_sec->virtual_size, pdata_sec->raw_size));
+      if (dd_va >= pdata_sec->va && dd_va < pdata_sec->va + sec_sz) {
+        pdata_va = dd_va;
+        pdata_sz = dd_sz;
+      } else {
+        pdata_va = pdata_sec->va;
+        pdata_sz = sec_sz;
       }
+    } else if (dd_va != 0) {
+      pdata_va = dd_va;
+      pdata_sz = dd_sz;
     }
 
     if (pdata_va != 0 && pdata_sz >= 12) {

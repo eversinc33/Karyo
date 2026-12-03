@@ -6,9 +6,13 @@
 #include "xml.hh"
 
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
 #include <sstream>
 #include <stdexcept>
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#endif
 
 namespace karyo {
 
@@ -59,11 +63,10 @@ VarnodeSpace classify_space(const ghidra::AddrSpace* spc) {
 
 class KaryoPcodeEmit final : public ghidra::PcodeEmit {
  public:
-  KaryoPcodeEmit(const ghidra::Sleigh& sleigh, std::vector<PCodeOp>& out)
-      : sleigh_(sleigh), out_(out) {}
+  KaryoPcodeEmit(const ghidra::Sleigh& sleigh, std::vector<PCodeOp>& out) : sleigh_(sleigh), out_(out) {}
 
-  void dump(const ghidra::Address& /*addr*/, ghidra::OpCode opc, ghidra::VarnodeData* outvar,
-            ghidra::VarnodeData* vars, ghidra::int4 isize) override {
+  void dump(const ghidra::Address& /*addr*/, ghidra::OpCode opc, ghidra::VarnodeData* outvar, ghidra::VarnodeData* vars,
+            ghidra::int4 isize) override {
     PCodeOp op;
     op.opcode = static_cast<uint32_t>(opc);
     if (outvar) {
@@ -102,12 +105,44 @@ struct SleighEngine::Impl {
   std::vector<std::string> userops;
 };
 
-SleighEngine::SleighEngine(Arch arch, const std::string& spec_dir)
-    : arch_(arch), impl_(std::make_unique<Impl>()) {
-  std::filesystem::path sla_path =
-      std::filesystem::path(spec_dir) / (arch == Arch::X86_64 ? "x86-64.sla" : "x86.sla");
-  if (!std::filesystem::exists(sla_path)) {
-    throw std::runtime_error("SLEIGH spec file not found: " + sla_path.string());
+SleighEngine::SleighEngine(Arch arch, const std::string& spec_dir) : arch_(arch), impl_(std::make_unique<Impl>()) {
+  const std::string sla_name = (arch == Arch::X86_64) ? "x86-64.sla" : "x86.sla";
+  std::filesystem::path sla_path;
+
+  // 1. Environment override `KARYO_SLEIGH_SPEC_DIR` (enables relocatable wheels / custom installs)
+  if (const char* env_dir = std::getenv("KARYO_SLEIGH_SPEC_DIR"); env_dir && env_dir[0] != '\0') {
+    std::filesystem::path cand = std::filesystem::path(env_dir) / sla_name;
+    if (std::filesystem::exists(cand)) {
+      sla_path = cand;
+    }
+  }
+  // 2. Caller-provided / compiled-in spec_dir
+  if (sla_path.empty() && !spec_dir.empty()) {
+    std::filesystem::path cand = std::filesystem::path(spec_dir) / sla_name;
+    if (std::filesystem::exists(cand)) {
+      sla_path = cand;
+    }
+  }
+  // 3. Relative to the loaded native library / executable (`sleigh_specs/` or `../sleigh_specs/`)
+#if defined(__linux__) || defined(__APPLE__)
+  if (sla_path.empty()) {
+    static const int kModuleAnchor = 0;
+    Dl_info dli{};
+    if (dladdr(&kModuleAnchor, &dli) != 0 && dli.dli_fname) {
+      std::filesystem::path lib_dir = std::filesystem::path(dli.dli_fname).parent_path();
+      for (const auto& rel : {std::filesystem::path("sleigh_specs"), std::filesystem::path("../sleigh_specs"),
+                              std::filesystem::path("karyo/sleigh_specs")}) {
+        std::filesystem::path cand = lib_dir / rel / sla_name;
+        if (std::filesystem::exists(cand)) {
+          sla_path = cand;
+          break;
+        }
+      }
+    }
+  }
+#endif
+  if (sla_path.empty()) {
+    throw std::runtime_error("SLEIGH spec file not found: " + (std::filesystem::path(spec_dir) / sla_name).string());
   }
 
   impl_->sleigh = std::make_unique<ghidra::Sleigh>(&impl_->loader, &impl_->context_db);
@@ -136,7 +171,11 @@ SleighEngine::SleighEngine(Arch arch, const std::string& spec_dir)
 SleighEngine::~SleighEngine() = default;
 
 PCodeInsn SleighEngine::lift_insn(const OverlayMap& mem, VA va) {
-  impl_->loader.set_overlay(&mem);
+  struct OverlayGuard {
+    OverlayLoadImage& loader;
+    explicit OverlayGuard(OverlayLoadImage& l, const OverlayMap* m) : loader(l) { loader.set_overlay(m); }
+    ~OverlayGuard() { loader.set_overlay(nullptr); }
+  } overlay_guard(impl_->loader, &mem);
   impl_->sleigh->fastReset();
 
   PCodeInsn insn;
@@ -148,13 +187,11 @@ PCodeInsn SleighEngine::lift_insn(const OverlayMap& mem, VA va) {
     ghidra::int4 len = impl_->sleigh->oneInstruction(emitter, addr);
     insn.length = static_cast<uint32_t>(len > 0 ? len : 0);
   } catch (const ghidra::LowlevelError& e) {
-    throw std::runtime_error(std::string("SLEIGH decode error at 0x") +
-                             [va]() {
-                               std::ostringstream oss;
-                               oss << std::hex << va;
-                               return oss.str();
-                             }() +
-                             ": " + e.explain);
+    throw std::runtime_error(std::string("SLEIGH decode error at 0x") + [va]() {
+      std::ostringstream oss;
+      oss << std::hex << va;
+      return oss.str();
+    }() + ": " + e.explain);
   }
   return insn;
 }

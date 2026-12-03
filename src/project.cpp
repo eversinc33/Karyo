@@ -270,6 +270,7 @@ EmulationResult Project::emulate_function(VA va, const OverlayMap* overlay, cons
 }
 
 ConcolicReport Project::explore_concolic(const ConcolicOptions& opts, const OverlayMap* overlay) {
+  std::lock_guard<std::recursive_mutex> lk(mutex_);
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
   ConcolicOptions full_opts = opts;
   if (full_opts.func_name.empty()) {
@@ -295,6 +296,7 @@ ConcolicReport Project::explore_concolic(const ConcolicOptions& opts, const Over
 
 std::vector<ConcolicReport> Project::explore_concolic_batch(const std::vector<ConcolicOptions>& batch_opts,
                                                             const OverlayMap* overlay) {
+  std::lock_guard<std::recursive_mutex> lk(mutex_);
   const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
   std::vector<ConcolicOptions> full_batch = batch_opts;
   for (auto& fo : full_batch) {

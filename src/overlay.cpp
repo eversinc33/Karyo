@@ -10,7 +10,37 @@ void OverlayMap::add_region(VA va, std::vector<uint8_t> data, MemoryMutability m
   if (data.empty()) {
     return;
   }
+  const size_t len = data.size();
+  const VA s = va;
+  const VA e_inc = (UINT64_MAX - va < len - 1) ? UINT64_MAX : (va + static_cast<VA>(len - 1));
+  const size_t ridx = regions_.size();
   regions_.push_back(OverlayRegion{va, std::move(data), mutability, std::move(label)});
+
+  // Update non-overlapping sorted interval index in O(log K + overlaps).
+  auto it = spans_.upper_bound(s);
+  if (it != spans_.begin()) {
+    auto prev = std::prev(it);
+    if (prev->second.end_inclusive >= s) {
+      it = prev;
+    }
+  }
+  std::vector<FlatSpan> remainders;
+  while (it != spans_.end() && it->second.start <= e_inc) {
+    FlatSpan cur = it->second;
+    it = spans_.erase(it);
+    if (cur.start < s) {
+      remainders.push_back(FlatSpan{cur.start, s - 1, cur.region_idx, cur.region_off, cur.mutability});
+    }
+    if (cur.end_inclusive > e_inc) {
+      size_t delta = static_cast<size_t>((e_inc - cur.start) + 1);
+      remainders.push_back(
+          FlatSpan{e_inc + 1, cur.end_inclusive, cur.region_idx, cur.region_off + delta, cur.mutability});
+    }
+  }
+  for (const auto& rem : remainders) {
+    spans_.emplace(rem.start, rem);
+  }
+  spans_.emplace(s, FlatSpan{s, e_inc, ridx, 0, mutability});
 }
 
 bool OverlayMap::mark_const_range(VA va, size_t size, std::string label) {
@@ -41,25 +71,46 @@ bool OverlayMap::mark_volatile_range(VA va, size_t size, std::string label) {
 }
 
 std::optional<uint8_t> OverlayMap::read_byte(VA va, MemoryMutability* out_mut) const {
-  for (auto it = regions_.rbegin(); it != regions_.rend(); ++it) {
-    if (va >= it->va && (va - it->va) < it->data.size()) {
-      if (out_mut) {
-        *out_mut = it->mutability;
-      }
-      return it->data[static_cast<size_t>(va - it->va)];
+  auto it = spans_.upper_bound(va);
+  if (it == spans_.begin()) return std::nullopt;
+  --it;
+  const FlatSpan& sp = it->second;
+  if (va >= sp.start && va <= sp.end_inclusive) {
+    if (out_mut) {
+      *out_mut = sp.mutability;
     }
+    return regions_[sp.region_idx].data[sp.region_off + static_cast<size_t>(va - sp.start)];
   }
   return std::nullopt;
 }
 
 std::optional<std::vector<uint8_t>> OverlayMap::read(VA va, size_t size) const {
   std::vector<uint8_t> out(size);
-  for (size_t i = 0; i < size; ++i) {
-    auto b = read_byte(va + i);
-    if (!b) {
-      return std::nullopt;
+  if (size == 0) return out;
+  VA cur = va;
+  size_t remaining = size;
+  size_t dst_off = 0;
+
+  auto it = spans_.upper_bound(cur);
+  if (it == spans_.begin()) return std::nullopt;
+  --it;
+
+  while (remaining > 0) {
+    if (it == spans_.end()) return std::nullopt;
+    const FlatSpan& sp = it->second;
+    if (cur < sp.start || cur > sp.end_inclusive) return std::nullopt;
+    uint64_t avail_m1 = sp.end_inclusive - cur;
+    size_t chunk = (remaining - 1 <= avail_m1) ? remaining : static_cast<size_t>(avail_m1 + 1);
+    const auto& src = regions_[sp.region_idx].data;
+    size_t src_off = sp.region_off + static_cast<size_t>(cur - sp.start);
+    std::memcpy(out.data() + dst_off, src.data() + src_off, chunk);
+    dst_off += chunk;
+    remaining -= chunk;
+    if (remaining > 0) {
+      if (sp.end_inclusive == UINT64_MAX) return std::nullopt;
+      cur = sp.end_inclusive + 1;
     }
-    out[i] = *b;
+    ++it;
   }
   return out;
 }
@@ -83,37 +134,58 @@ std::optional<uint64_t> OverlayMap::read_const_uint(VA va, size_t width) const {
   if (width != 1 && width != 2 && width != 4 && width != 8) {
     return std::nullopt;
   }
-  uint64_t val = 0;
-  for (size_t i = 0; i < width; ++i) {
-    MemoryMutability mut = MemoryMutability::Mutable;
-    auto b = read_byte(va + i, &mut);
-    if (!b || mut != MemoryMutability::Constant) {
-      return std::nullopt;
-    }
-    val |= (static_cast<uint64_t>(*b) << (8 * i));
+  if (!is_constant(va, width)) {
+    return std::nullopt;
   }
-  return val;
+  return read_uint(va, width);
 }
 
 bool OverlayMap::is_constant(VA va, size_t size) const {
   if (size == 0) {
     return false;
   }
-  for (size_t i = 0; i < size; ++i) {
-    MemoryMutability mut = MemoryMutability::Mutable;
-    auto b = read_byte(va + i, &mut);
-    if (!b || mut != MemoryMutability::Constant) {
+  VA cur = va;
+  size_t remaining = size;
+  auto it = spans_.upper_bound(cur);
+  if (it == spans_.begin()) return false;
+  --it;
+  while (remaining > 0) {
+    if (it == spans_.end()) return false;
+    const FlatSpan& sp = it->second;
+    if (cur < sp.start || cur > sp.end_inclusive || sp.mutability != MemoryMutability::Constant) {
       return false;
     }
+    uint64_t avail_m1 = sp.end_inclusive - cur;
+    size_t chunk = (remaining - 1 <= avail_m1) ? remaining : static_cast<size_t>(avail_m1 + 1);
+    remaining -= chunk;
+    if (remaining > 0) {
+      if (sp.end_inclusive == UINT64_MAX) return false;
+      cur = sp.end_inclusive + 1;
+    }
+    ++it;
   }
   return true;
 }
 
 bool OverlayMap::is_mapped(VA va, size_t size) const {
-  for (size_t i = 0; i < size; ++i) {
-    if (!read_byte(va + i).has_value()) {
-      return false;
+  if (size == 0) return true;
+  VA cur = va;
+  size_t remaining = size;
+  auto it = spans_.upper_bound(cur);
+  if (it == spans_.begin()) return false;
+  --it;
+  while (remaining > 0) {
+    if (it == spans_.end()) return false;
+    const FlatSpan& sp = it->second;
+    if (cur < sp.start || cur > sp.end_inclusive) return false;
+    uint64_t avail_m1 = sp.end_inclusive - cur;
+    size_t chunk = (remaining - 1 <= avail_m1) ? remaining : static_cast<size_t>(avail_m1 + 1);
+    remaining -= chunk;
+    if (remaining > 0) {
+      if (sp.end_inclusive == UINT64_MAX) return false;
+      cur = sp.end_inclusive + 1;
     }
+    ++it;
   }
   return true;
 }
@@ -385,7 +457,7 @@ void append_u32(std::vector<uint8_t>& buf, uint32_t v) {
   }
 }
 uint64_t read_u64(const std::vector<uint8_t>& buf, size_t& pos) {
-  if (pos + 8 > buf.size()) throw std::runtime_error("Truncated overlay blob");
+  if (pos > buf.size() || buf.size() - pos < 8) throw std::runtime_error("Truncated overlay blob");
   uint64_t v = 0;
   for (int i = 0; i < 8; ++i) {
     v |= static_cast<uint64_t>(buf[pos++]) << (8 * i);
@@ -393,7 +465,7 @@ uint64_t read_u64(const std::vector<uint8_t>& buf, size_t& pos) {
   return v;
 }
 uint32_t read_u32(const std::vector<uint8_t>& buf, size_t& pos) {
-  if (pos + 4 > buf.size()) throw std::runtime_error("Truncated overlay blob");
+  if (pos > buf.size() || buf.size() - pos < 4) throw std::runtime_error("Truncated overlay blob");
   uint32_t v = 0;
   for (int i = 0; i < 4; ++i) {
     v |= static_cast<uint32_t>(buf[pos++]) << (8 * i);
@@ -433,15 +505,23 @@ OverlayMap OverlayMap::deserialize(const std::vector<uint8_t>& blob) {
   for (uint32_t i = 0; i < count; ++i) {
     VA va = read_u64(blob, pos);
     if (pos >= blob.size()) throw std::runtime_error("Truncated overlay blob");
-    auto mut = static_cast<MemoryMutability>(blob[pos++]);
+    uint8_t mut_raw = blob[pos++];
+    if (mut_raw > static_cast<uint8_t>(MemoryMutability::Volatile)) {
+      throw std::runtime_error("Invalid OverlayMap mutability value");
+    }
+    auto mut = static_cast<MemoryMutability>(mut_raw);
     uint32_t label_len = read_u32(blob, pos);
-    if (pos + label_len > blob.size()) throw std::runtime_error("Truncated overlay label");
+    if (static_cast<size_t>(label_len) > blob.size() - pos) {
+      throw std::runtime_error("Truncated overlay label");
+    }
     std::string label(reinterpret_cast<const char*>(blob.data() + pos), label_len);
     pos += label_len;
     uint64_t data_len = read_u64(blob, pos);
-    if (pos + data_len > blob.size()) throw std::runtime_error("Truncated overlay data");
+    if (data_len > static_cast<uint64_t>(blob.size() - pos)) {
+      throw std::runtime_error("Truncated overlay data");
+    }
     std::vector<uint8_t> data(blob.begin() + static_cast<std::ptrdiff_t>(pos),
-                              blob.begin() + static_cast<std::ptrdiff_t>(pos + data_len));
+                              blob.begin() + static_cast<std::ptrdiff_t>(pos + static_cast<size_t>(data_len)));
     pos += static_cast<size_t>(data_len);
     map.add_region(va, std::move(data), mut, std::move(label));
   }

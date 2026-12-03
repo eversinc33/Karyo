@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -76,7 +77,16 @@ class OverlayMap {
   static OverlayMap deserialize(const std::vector<uint8_t>& blob);
 
  private:
+  struct FlatSpan {
+    VA start = 0;
+    VA end_inclusive = 0;
+    size_t region_idx = 0;
+    size_t region_off = 0;
+    MemoryMutability mutability = MemoryMutability::Mutable;
+  };
+
   std::vector<OverlayRegion> regions_;
+  std::map<VA, FlatSpan> spans_;
 };
 
 }  // namespace karyo

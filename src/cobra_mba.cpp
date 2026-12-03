@@ -18,18 +18,22 @@ namespace {
 
 const char* semantic_class_str(cobra::SemanticClass cls) {
   switch (cls) {
-    case cobra::SemanticClass::kLinear: return "linear";
-    case cobra::SemanticClass::kSemilinear: return "semilinear";
-    case cobra::SemanticClass::kPolynomial: return "polynomial";
-    case cobra::SemanticClass::kNonPolynomial: return "mixed_nonpolynomial";
+    case cobra::SemanticClass::kLinear:
+      return "linear";
+    case cobra::SemanticClass::kSemilinear:
+      return "semilinear";
+    case cobra::SemanticClass::kPolynomial:
+      return "polynomial";
+    case cobra::SemanticClass::kNonPolynomial:
+      return "mixed_nonpolynomial";
   }
   return "unknown";
 }
 
 }  // namespace
 
-CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, uint32_t bitwidth,
-                                                     bool verify_z3, uint32_t max_vars) {
+CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, uint32_t bitwidth, bool verify_z3,
+                                                     uint32_t max_vars) {
   CoBRASimplifyResult out;
   out.input_expr = expr;
   out.bitwidth = bitwidth;
@@ -49,8 +53,14 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
   out.variables = vars;
   const auto num_vars = static_cast<uint32_t>(vars.size());
   if (num_vars > max_vars) {
-    out.reason = "Variable count (" + std::to_string(num_vars) + ") exceeds max_vars (" +
-                 std::to_string(max_vars) + ")";
+    out.reason =
+        "Variable count (" + std::to_string(num_vars) + ") exceeds max_vars (" + std::to_string(max_vars) + ")";
+    return out;
+  }
+
+  if (max_vars > 20) max_vars = 20;
+  if (num_vars > max_vars) {
+    out.reason = "Expression exceeds max_vars limit";
     return out;
   }
 
@@ -60,8 +70,8 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
 
   const size_t sig_len = size_t{1} << num_vars;
   std::vector<uint64_t> sig(sig_len);
+  std::vector<uint64_t> var_values(num_vars);
   for (size_t i = 0; i < sig_len; ++i) {
-    std::vector<uint64_t> var_values(num_vars);
     for (uint32_t v = 0; v < num_vars; ++v) {
       var_values[v] = (i >> v) & 1ULL;
     }
@@ -69,8 +79,7 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
   }
 
   cobra::Options opts{.bitwidth = bitwidth, .max_vars = max_vars, .spot_check = true};
-  opts.evaluator =
-      cobra::Evaluator::FromExpr(*folded, bitwidth, cobra::EvaluatorTraceKind::kCliOriginalAst);
+  opts.evaluator = cobra::Evaluator::FromExpr(*folded, bitwidth, cobra::EvaluatorTraceKind::kCliOriginalAst);
 
   auto result = cobra::Simplify(sig, vars, folded.get(), opts);
   if (!result.has_value()) {
@@ -123,8 +132,7 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
         for (uint32_t v = 0; v < num_vars; ++v) {
           in_vals[v] = (s >> (v * bitwidth)) & mask;
         }
-        if (cobra::EvalExpr(*folded, in_vals, bitwidth) !=
-            cobra::EvalExpr(*z3_expr, in_vals, bitwidth)) {
+        if (cobra::EvalExpr(*folded, in_vals, bitwidth) != cobra::EvalExpr(*z3_expr, in_vals, bitwidth)) {
           out.verified = false;
           out.reason = "Exhaustive equivalence check found counterexample";
           return out;
@@ -133,9 +141,16 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
       out.z3_proven = true;
     } else {
       // Z3 timed out bit-blasting wide non-linear `bvmul`: run extended 256-vector corner + random check
+      // (z3_proven stays false so callers can require strict SMT proofs when desired).
       const uint64_t mask = (bitwidth >= 64) ? UINT64_MAX : ((1ULL << bitwidth) - 1ULL);
-      const uint64_t corners[] = {0ULL, 1ULL, 2ULL, mask, mask >> 1, (mask >> 1) + 1ULL,
-                                  0x5555555555555555ULL & mask, 0xAAAAAAAAAAAAAAAAULL & mask};
+      const uint64_t corners[] = {0ULL,
+                                  1ULL,
+                                  2ULL,
+                                  mask,
+                                  mask >> 1,
+                                  (mask >> 1) + 1ULL,
+                                  0x5555555555555555ULL & mask,
+                                  0xAAAAAAAAAAAAAAAAULL & mask};
       uint64_t seed = 0x9E3779B97F4A7C15ULL;
       auto next_u64 = [&]() {
         seed ^= seed >> 12;
@@ -143,8 +158,8 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
         seed ^= seed >> 27;
         return (seed * 0x2545F4914F6CDD1DULL) & mask;
       };
+      std::vector<uint64_t> in_vals(num_vars);
       for (uint32_t t = 0; t < 256; ++t) {
-        std::vector<uint64_t> in_vals(num_vars);
         for (uint32_t v = 0; v < num_vars; ++v) {
           in_vals[v] = (t < 64) ? corners[(t + v * 3) & 7] : next_u64();
         }
@@ -172,8 +187,7 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
   return out;
 }
 
-uint32_t CoBRAEngine::simplify_module(LiftedModule& mod, bool verify_z3, uint32_t max_vars,
-                                      uint32_t min_ast_size) {
+uint32_t CoBRAEngine::simplify_module(LiftedModule& mod, bool verify_z3, uint32_t max_vars, uint32_t min_ast_size) {
   // Normalize common subexpressions (e.g. duplicate ZExt/SExt leaves) before tree extraction
   mod.run_passes("early-cse,instcombine");
 

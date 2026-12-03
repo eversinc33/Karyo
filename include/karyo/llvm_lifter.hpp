@@ -12,6 +12,7 @@
 namespace llvm {
 class LLVMContext;
 class Module;
+class Value;
 }  // namespace llvm
 
 namespace karyo {
@@ -176,6 +177,16 @@ class LiftedModule {
                            const std::string& default_block = "");
   bool redirect_branch(uint32_t bb_index, uint32_t inst_index, const std::string& old_succ,
                        const std::string& new_succ);
+  bool dominates(const std::string& bb_a, const std::string& bb_b) const;
+  bool fold_icmp(uint32_t bb_index, uint32_t inst_index, bool value);
+  bool fold_branch(uint32_t bb_index, uint32_t inst_index, bool take_true);
+  bool prune_switch_default(uint32_t bb_index, uint32_t inst_index,
+                            std::optional<uint64_t> fallback_case_val = std::nullopt);
+  uint32_t prune_covered_switches();
+
+  /// Exact lockstep boolean-domain cone evaluator over `{0, 1}` leaves (scalar & `<2 x iN>`).
+  std::optional<std::vector<uint64_t>> eval_boolean_cone(uint32_t bb_index, uint32_t inst_index, bool strict_01 = true,
+                                                         uint32_t max_leaves = 14) const;
 
   /// Compiles the LLVM module to a Windows COFF (.obj) relocatable object file.
   std::vector<uint8_t> emit_coff_object() const;
@@ -192,6 +203,10 @@ class LiftedModule {
 };
 
 /// Lifts an x86 / x86-64 CFG via SLEIGH P-Code + dead-flag elimination into clean LLVM IR.
+/// Native C++ boolean-domain cone evaluator for correlated `{0, 1}` arithmetic/select cones.
+std::optional<std::vector<uint64_t>> eval_boolean_domain_cone(llvm::Value* root, bool strict_01 = true,
+                                                              uint32_t max_leaves = 14);
+
 class LLVMLifter {
  public:
   explicit LLVMLifter(Arch arch, const std::string& spec_dir = KARYO_SLEIGH_SPEC_DIR);
