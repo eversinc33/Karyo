@@ -190,3 +190,53 @@ def test_prune_switch_default_preserves_phi_multiplicity():
     # case1 is now default, case 1 arm removed -> case1 still has exactly 1 incoming edge from %entry
     assert "i64 1, label %case1" not in ir.text
     assert "label %case1 [" in ir.text
+
+
+def test_mba_simplify_ring_cancel_disjoint_masks_and_select_cancel():
+    """mba_simplify cancels ring-linear opposite multiples, merges disjoint AND masks,
+    and distributes Add/Sub into single-use Select when an arm cancels a variable term."""
+    ir_text = """
+define i64 @test_ring_cancel(i64 %r15) {
+entry:
+  %rbp = mul i64 %r15, -2578038227735635447
+  %r11_0 = mul i64 %r15, 2578038227735635447
+  %r11_1 = add i64 %r11_0, %rbp
+  %r11_2 = add i64 %r11_1, 87960931269216
+  ret i64 %r11_2
+}
+
+define i64 @test_disjoint_masks(i64 %x, i64 %y) {
+entry:
+  %a = and i64 %x, 4294967295
+  %b = and i64 %x, 1095216660480
+  %c = and i64 %x, -1099511627776
+  %d = sub i64 %a, %y
+  %e = add i64 %d, %b
+  %f = add i64 %e, %c
+  ret i64 %f
+}
+
+define i64 @test_select_cancel(i1 %cond, i64 %x, i64 %a) {
+entry:
+  %m1 = mul i64 %x, -2578038227735635447
+  %m2 = mul i64 %x, 2578038227735635447
+  %s0 = add i64 %a, %m2
+  %sel = select i1 %cond, i64 %s0, i64 0
+  %out = add i64 %sel, %m1
+  ret i64 %out
+}
+"""
+    ir = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    ir.run_passes("mba_simplify,function(instcombine,dce)")
+    ok, err = ir.verify()
+    assert ok, err
+
+    txt = ir.text
+    assert "ret i64 87960931269216" in txt
+    assert "sub i64 %x, %y" in txt
+    assert "4294967295" not in txt
+    assert "1095216660480" not in txt
+    # Only the negative multiple survives on the false arm of select; the positive multiple is gone.
+    assert " 2578038227735635447" not in txt
+    assert "select i1 %cond, i64 %a," in txt
+

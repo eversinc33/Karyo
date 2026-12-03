@@ -1714,6 +1714,229 @@ uint32_t LiftedModule::simplify_mba() {
       I->replaceAllUsesWith(replacement);
       I->eraseFromParent();
       ++total;
+      continue;
+    }
+
+    // Patterns 5, 6, 7: Ring-linear cancellation, disjoint-mask recombination,
+    // and select-add cancellation on scalar integer add/sub trees.
+    if (I->getType()->isIntegerTy() &&
+        (I->getOpcode() == llvm::Instruction::Add || I->getOpcode() == llvm::Instruction::Sub)) {
+      unsigned bw = I->getType()->getIntegerBitWidth();
+      llvm::Type* ity = I->getType();
+
+      struct LinearForm {
+        std::vector<std::pair<llvm::Value*, llvm::APInt>> terms;
+        llvm::APInt const_term;
+        bool had_duplicate_var = false;
+      };
+
+      auto collect_linear = [&](llvm::Value* root, bool allow_multi_use_root) -> LinearForm {
+        LinearForm lf;
+        lf.const_term = llvm::APInt::getZero(bw);
+        std::vector<std::pair<llvm::Value*, llvm::APInt>> raw;
+
+        std::function<void(llvm::Value*, llvm::APInt, int)> walk = [&](llvm::Value* v, llvm::APInt coeff, int depth) {
+          if (coeff.isZero()) return;
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+            lf.const_term += coeff * ci->getValue();
+            return;
+          }
+          if (depth < 8 && raw.size() < 24) {
+            if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+              bool expandable =
+                  (depth == 0 && allow_multi_use_root) || bo->hasOneUse() || bo->getOpcode() == llvm::Instruction::Mul;
+              if (expandable && bo->getOpcode() == llvm::Instruction::Add) {
+                walk(bo->getOperand(0), coeff, depth + 1);
+                walk(bo->getOperand(1), coeff, depth + 1);
+                return;
+              }
+              if (expandable && bo->getOpcode() == llvm::Instruction::Sub) {
+                walk(bo->getOperand(0), coeff, depth + 1);
+                walk(bo->getOperand(1), -coeff, depth + 1);
+                return;
+              }
+              if (bo->getOpcode() == llvm::Instruction::Mul) {
+                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+                  walk(bo->getOperand(0), coeff * ci->getValue(), depth + 1);
+                  return;
+                }
+                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) {
+                  walk(bo->getOperand(1), coeff * ci->getValue(), depth + 1);
+                  return;
+                }
+              }
+            }
+          }
+          raw.emplace_back(v, coeff);
+        };
+        walk(root, llvm::APInt(bw, 1), 0);
+
+        for (auto& [val, coeff] : raw) {
+          bool found = false;
+          for (auto& [ev, ec] : lf.terms) {
+            if (ev == val) {
+              ec += coeff;
+              lf.had_duplicate_var = true;
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            lf.terms.emplace_back(val, coeff);
+          }
+        }
+        return lf;
+      };
+
+      auto build_linear = [&](const LinearForm& lf) -> llvm::Value* {
+        llvm::Value* acc = nullptr;
+        auto add_term = [&](llvm::Value* v, const llvm::APInt& coeff) {
+          if (coeff.isZero()) return;
+          if (coeff.isOne()) {
+            acc = acc ? B.CreateAdd(acc, v) : v;
+          } else if (coeff.isAllOnes()) {
+            acc = acc ? B.CreateSub(acc, v) : B.CreateNeg(v);
+          } else {
+            llvm::Value* prod = B.CreateMul(v, llvm::ConstantInt::get(ity, coeff));
+            acc = acc ? B.CreateAdd(acc, prod) : prod;
+          }
+        };
+        // Emit positive-coefficient terms first so `a - b` is preferred over `(-b) + a`.
+        for (const auto& [v, c] : lf.terms) {
+          if (!c.isZero() && !c.isAllOnes()) add_term(v, c);
+        }
+        for (const auto& [v, c] : lf.terms) {
+          if (c.isAllOnes()) add_term(v, c);
+        }
+        if (!lf.const_term.isZero()) {
+          llvm::Value* cv = llvm::ConstantInt::get(ity, lf.const_term);
+          acc = acc ? B.CreateAdd(acc, cv) : cv;
+        }
+        if (!acc) {
+          acc = llvm::ConstantInt::get(ity, 0);
+        }
+        return acc;
+      };
+
+      LinearForm lf = collect_linear(I, true);
+
+      // Pattern 5: Ring-linear cancellation (e.g. x*C + x*(-C) -> 0, (x*C + K) + x*(-C) -> K).
+      if (lf.had_duplicate_var) {
+        size_t nonzero_vars = 0;
+        for (const auto& [v, c] : lf.terms) {
+          if (!c.isZero()) ++nonzero_vars;
+        }
+        // Only rewrite when combining duplicates actually simplified at least one variable term.
+        if (nonzero_vars < lf.terms.size() || lf.terms.size() == 1) {
+          replacement = build_linear(lf);
+        }
+      }
+
+      // Pattern 6: Disjoint-mask recombination: (X & m1) + (X & m2) -> X & (m1 | m2) when (m1 & m2) == 0.
+      if (!replacement && lf.terms.size() >= 2) {
+        bool merged_mask = false;
+        for (size_t i = 0; i < lf.terms.size() && !merged_mask; ++i) {
+          if (lf.terms[i].second.isZero()) continue;
+          llvm::Value* x1 = nullptr;
+          const llvm::APInt* m1 = nullptr;
+          if (!match(lf.terms[i].first, m_And(m_Value(x1), m_APInt(m1)))) continue;
+          for (size_t j = i + 1; j < lf.terms.size() && !merged_mask; ++j) {
+            if (lf.terms[j].second != lf.terms[i].second) continue;
+            llvm::Value* x2 = nullptr;
+            const llvm::APInt* m2 = nullptr;
+            if (!match(lf.terms[j].first, m_And(m_Value(x2), m_APInt(m2)))) continue;
+            if (x1 == x2 && (*m1 & *m2).isZero()) {
+              llvm::APInt combined = *m1 | *m2;
+              llvm::Value* merged_v =
+                  combined.isAllOnes() ? x1 : B.CreateAnd(x1, llvm::ConstantInt::get(ity, combined));
+              lf.terms[i].first = merged_v;
+              lf.terms[j].second = llvm::APInt::getZero(bw);
+              merged_mask = true;
+            }
+          }
+        }
+        if (merged_mask) {
+          replacement = build_linear(lf);
+        }
+      }
+
+      // Pattern 7: Distribute Add/Sub into a single-use Select when at least one arm cancels a variable term.
+      if (!replacement) {
+        auto try_select_cancel = [&](llvm::Value* sel_v, llvm::Value* other_v, bool sub_other,
+                                     bool other_minus_sel) -> llvm::Value* {
+          auto* si = llvm::dyn_cast<llvm::SelectInst>(sel_v);
+          if (!si || !si->hasOneUse()) return nullptr;
+          LinearForm lf_other = collect_linear(other_v, true);
+          if (lf_other.terms.empty()) return nullptr;
+
+          auto check_arm = [&](llvm::Value* arm_v, LinearForm& out_lf) -> bool {
+            LinearForm lf_arm = collect_linear(arm_v, true);
+            out_lf.const_term = llvm::APInt::getZero(bw);
+            if (other_minus_sel) {
+              out_lf.const_term = lf_other.const_term - lf_arm.const_term;
+            } else if (sub_other) {
+              out_lf.const_term = lf_arm.const_term - lf_other.const_term;
+            } else {
+              out_lf.const_term = lf_arm.const_term + lf_other.const_term;
+            }
+            out_lf.terms = lf_arm.terms;
+            if (other_minus_sel) {
+              for (auto& [v, c] : out_lf.terms)
+                c = -c;
+            }
+            bool cancelled = false;
+            for (const auto& [ov, oc] : lf_other.terms) {
+              llvm::APInt add_c = sub_other ? -oc : oc;
+              bool found = false;
+              for (auto& [av, ac] : out_lf.terms) {
+                if (av == ov) {
+                  ac += add_c;
+                  if (ac.isZero()) cancelled = true;
+                  found = true;
+                  break;
+                }
+              }
+              if (!found) {
+                out_lf.terms.emplace_back(ov, add_c);
+              }
+            }
+            return cancelled;
+          };
+
+          LinearForm lf_true, lf_false;
+          bool c_true = check_arm(si->getTrueValue(), lf_true);
+          bool c_false = check_arm(si->getFalseValue(), lf_false);
+          if (!c_true && !c_false) return nullptr;
+
+          llvm::Value* new_t = build_linear(lf_true);
+          llvm::Value* new_f = build_linear(lf_false);
+          return B.CreateSelect(si->getCondition(), new_t, new_f);
+        };
+
+        llvm::Value* op0 = I->getOperand(0);
+        llvm::Value* op1 = I->getOperand(1);
+        if (I->getOpcode() == llvm::Instruction::Add) {
+          replacement = try_select_cancel(op0, op1, false, false);
+          if (!replacement) replacement = try_select_cancel(op1, op0, false, false);
+        } else {
+          replacement = try_select_cancel(op0, op1, true, false);
+          if (!replacement) replacement = try_select_cancel(op1, op0, false, true);
+        }
+      }
+
+      if (replacement) {
+        for (llvm::User* u : I->users()) {
+          if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && ui != I) {
+            push_inst(ui);
+          }
+        }
+        if (auto* ri = llvm::dyn_cast<llvm::Instruction>(replacement)) {
+          push_inst(ri);
+        }
+        I->replaceAllUsesWith(replacement);
+        I->eraseFromParent();
+        ++total;
+      }
     }
   }
   return total;
