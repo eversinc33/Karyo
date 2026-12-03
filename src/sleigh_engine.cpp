@@ -59,11 +59,10 @@ VarnodeSpace classify_space(const ghidra::AddrSpace* spc) {
 
 class KaryoPcodeEmit final : public ghidra::PcodeEmit {
  public:
-  KaryoPcodeEmit(const ghidra::Sleigh& sleigh, std::vector<PCodeOp>& out)
-      : sleigh_(sleigh), out_(out) {}
+  KaryoPcodeEmit(const ghidra::Sleigh& sleigh, std::vector<PCodeOp>& out) : sleigh_(sleigh), out_(out) {}
 
-  void dump(const ghidra::Address& /*addr*/, ghidra::OpCode opc, ghidra::VarnodeData* outvar,
-            ghidra::VarnodeData* vars, ghidra::int4 isize) override {
+  void dump(const ghidra::Address& /*addr*/, ghidra::OpCode opc, ghidra::VarnodeData* outvar, ghidra::VarnodeData* vars,
+            ghidra::int4 isize) override {
     PCodeOp op;
     op.opcode = static_cast<uint32_t>(opc);
     if (outvar) {
@@ -102,10 +101,8 @@ struct SleighEngine::Impl {
   std::vector<std::string> userops;
 };
 
-SleighEngine::SleighEngine(Arch arch, const std::string& spec_dir)
-    : arch_(arch), impl_(std::make_unique<Impl>()) {
-  std::filesystem::path sla_path =
-      std::filesystem::path(spec_dir) / (arch == Arch::X86_64 ? "x86-64.sla" : "x86.sla");
+SleighEngine::SleighEngine(Arch arch, const std::string& spec_dir) : arch_(arch), impl_(std::make_unique<Impl>()) {
+  std::filesystem::path sla_path = std::filesystem::path(spec_dir) / (arch == Arch::X86_64 ? "x86-64.sla" : "x86.sla");
   if (!std::filesystem::exists(sla_path)) {
     throw std::runtime_error("SLEIGH spec file not found: " + sla_path.string());
   }
@@ -136,7 +133,11 @@ SleighEngine::SleighEngine(Arch arch, const std::string& spec_dir)
 SleighEngine::~SleighEngine() = default;
 
 PCodeInsn SleighEngine::lift_insn(const OverlayMap& mem, VA va) {
-  impl_->loader.set_overlay(&mem);
+  struct OverlayGuard {
+    OverlayLoadImage& loader;
+    explicit OverlayGuard(OverlayLoadImage& l, const OverlayMap* m) : loader(l) { loader.set_overlay(m); }
+    ~OverlayGuard() { loader.set_overlay(nullptr); }
+  } overlay_guard(impl_->loader, &mem);
   impl_->sleigh->fastReset();
 
   PCodeInsn insn;
@@ -148,13 +149,11 @@ PCodeInsn SleighEngine::lift_insn(const OverlayMap& mem, VA va) {
     ghidra::int4 len = impl_->sleigh->oneInstruction(emitter, addr);
     insn.length = static_cast<uint32_t>(len > 0 ? len : 0);
   } catch (const ghidra::LowlevelError& e) {
-    throw std::runtime_error(std::string("SLEIGH decode error at 0x") +
-                             [va]() {
-                               std::ostringstream oss;
-                               oss << std::hex << va;
-                               return oss.str();
-                             }() +
-                             ": " + e.explain);
+    throw std::runtime_error(std::string("SLEIGH decode error at 0x") + [va]() {
+      std::ostringstream oss;
+      oss << std::hex << va;
+      return oss.str();
+    }() + ": " + e.explain);
   }
   return insn;
 }

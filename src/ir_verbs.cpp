@@ -216,8 +216,7 @@ std::vector<IRBasicBlockInfo> LiftedModule::inspect_blocks() const {
         if (pos == hex.size() && parsed >= 0x1000) {
           binfo.va = parsed;
         }
-      } catch (...) {
-      }
+      } catch (...) {}
     }
 
     out.push_back(std::move(binfo));
@@ -247,8 +246,8 @@ bool LiftedModule::fold_load_const(uint32_t bb_index, uint32_t inst_index, uint6
   return true;
 }
 
-bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA base_va, uint64_t lo,
-                                   uint64_t hi, const OverlayMap& overlay, bool require_const) {
+bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA base_va, uint64_t lo, uint64_t hi,
+                                   const OverlayMap& overlay, bool require_const) {
   if (lo >= hi || (hi - lo) > 65536) {
     throw std::invalid_argument("fold_table_load requires 0 <= lo < hi and (hi - lo) <= 65536");
   }
@@ -268,12 +267,14 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
 
   auto extract_const_ptr_va = [](llvm::Value* v) -> std::optional<VA> {
     if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(v)) {
-      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(itp->getOperand(0))) {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(itp->getOperand(0));
+          ci && ci->getValue().getActiveBits() <= 64) {
         return ci->getZExtValue();
       }
     } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
       if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
-        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0));
+            ci && ci->getValue().getActiveBits() <= 64) {
           return ci->getZExtValue();
         }
       }
@@ -287,17 +288,16 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
 
   if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr)) {
     llvm::Value* addr = itp->getOperand(0);
-    if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(addr);
-        bo && bo->getOpcode() == llvm::Instruction::Add) {
+    if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(addr); bo && bo->getOpcode() == llvm::Instruction::Add) {
       if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
-          c0 && c0->getZExtValue() == base_va) {
+          c0 && c0->getValue().getActiveBits() <= 64 && c0->getZExtValue() == base_va) {
         idx_val = bo->getOperand(1);
       } else if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-                 c1 && c1->getZExtValue() == base_va) {
+                 c1 && c1->getValue().getActiveBits() <= 64 && c1->getZExtValue() == base_va) {
         idx_val = bo->getOperand(0);
       }
     } else if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(addr);
-               ci && ci->getZExtValue() == base_va) {
+               ci && ci->getValue().getActiveBits() <= 64 && ci->getZExtValue() == base_va) {
       idx_val = llvm::ConstantInt::get(llvm::Type::getInt64Ty(*ctx_), 0);
     }
   } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr)) {
@@ -305,18 +305,20 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
         pva && *pva == base_va && gep->getNumIndices() == 1) {
       idx_val = gep->getOperand(1);
       llvm::Type* src_ty = gep->getSourceElementType();
-      if (src_ty->isIntegerTy()) {
-        elem_scale = src_ty->getIntegerBitWidth() / 8;
+      if (src_ty->isSized()) {
+        elem_scale = mod_->getDataLayout().getTypeAllocSize(src_ty);
       }
     }
   }
 
   if (!idx_val) {
-    throw std::invalid_argument(
-        "fold_table_load: load pointer does not match indexed access to base_va");
+    throw std::invalid_argument("fold_table_load: load pointer does not match indexed access to base_va");
   }
 
   size_t byte_len = static_cast<size_t>(hi - lo);
+  if (byte_len < bits / 8) {
+    throw std::invalid_argument("fold_table_load: table range (hi - lo) is smaller than load width");
+  }
   if (require_const && !overlay.is_constant(base_va + lo, byte_len)) {
     throw std::invalid_argument("fold_table_load: table range is not constant in overlay");
   }
@@ -325,24 +327,24 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
     throw std::invalid_argument("fold_table_load: unmapped or truncated table range in overlay");
   }
 
-  auto* arr_const =
-      llvm::ConstantDataArray::get(*ctx_, llvm::ArrayRef<uint8_t>(raw->data(), raw->size()));
+  auto* arr_const = llvm::ConstantDataArray::get(*ctx_, llvm::ArrayRef<uint8_t>(raw->data(), raw->size()));
   std::ostringstream gname;
   gname << "karyo_tbl_" << std::hex << (base_va + lo);
-  auto* gv = new llvm::GlobalVariable(
-      *mod_, arr_const->getType(), /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
-      arr_const, gname.str(), nullptr, llvm::GlobalValue::NotThreadLocal, /*AddressSpace=*/0);
+  auto* gv =
+      new llvm::GlobalVariable(*mod_, arr_const->getType(), /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+                               arr_const, gname.str(), nullptr, llvm::GlobalValue::NotThreadLocal, /*AddressSpace=*/0);
   gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
 
   llvm::IRBuilder<> B(li);
-  llvm::Value* idx64 = B.CreateZExtOrTrunc(idx_val, B.getInt64Ty());
+  llvm::Value* idx64 = (arch_ == Arch::X86) ? B.CreateSExtOrTrunc(idx_val, B.getInt64Ty())
+                                            : B.CreateZExtOrTrunc(idx_val, B.getInt64Ty());
   if (elem_scale > 1) {
     idx64 = B.CreateMul(idx64, B.getInt64(elem_scale));
   }
   if (lo != 0) {
     idx64 = B.CreateSub(idx64, B.getInt64(lo));
   }
-  llvm::Value* gep = B.CreateInBoundsGEP(arr_const->getType(), gv, {B.getInt64(0), idx64});
+  llvm::Value* gep = B.CreateGEP(arr_const->getType(), gv, {B.getInt64(0), idx64});
   auto* new_load = B.CreateAlignedLoad(li->getType(), gep, llvm::Align(1));
   if (auto* md = li->getMetadata(ctx_->getMDKindID("karyo.va"))) {
     new_load->setMetadata(ctx_->getMDKindID("karyo.va"), md);
@@ -382,7 +384,7 @@ bool LiftedModule::replace_uses_with_const(uint32_t bb_index, uint32_t inst_inde
 bool LiftedModule::erase_if_dead(uint32_t bb_index, uint32_t inst_index) {
   llvm::Function* fn = primary_defined_function(*mod_, func_name_);
   llvm::Instruction* I = lookup_instruction(fn, bb_index, inst_index);
-  if (I->isTerminator() || !I->use_empty()) {
+  if (I->isTerminator() || !I->use_empty() || I->mayHaveSideEffects()) {
     return false;
   }
   I->eraseFromParent();
@@ -409,18 +411,15 @@ bool LiftedModule::replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, arch_ == Arch::X86_64 ? 64 : 32);
     target_val = B.CreatePtrToInt(ibr->getAddress(), iptr_ty);
   } else if (auto* ci = llvm::dyn_cast<llvm::CallInst>(I)) {
-    if (!ci->getCalledFunction() || ci->getCalledFunction()->getName() != "karyo.jump_indirect" ||
-        ci->arg_size() < 1) {
-      throw std::invalid_argument(
-          "replace_indirect_br requires an indirectbr or @karyo.jump_indirect call");
+    if (!ci->getCalledFunction() || ci->getCalledFunction()->getName() != "karyo.jump_indirect" || ci->arg_size() < 1) {
+      throw std::invalid_argument("replace_indirect_br requires an indirectbr or @karyo.jump_indirect call");
     }
     target_val = ci->getArgOperand(0);
     if (!target_val->getType()->isIntegerTy()) {
       throw std::invalid_argument("@karyo.jump_indirect target operand must be integer-typed");
     }
   } else {
-    throw std::invalid_argument(
-        "replace_indirect_br requires an indirectbr or @karyo.jump_indirect call");
+    throw std::invalid_argument("replace_indirect_br requires an indirectbr or @karyo.jump_indirect call");
   }
 
   auto* target_int_ty = llvm::cast<llvm::IntegerType>(target_val->getType());
@@ -478,17 +477,24 @@ bool LiftedModule::replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
       } else if (tbb == bb) {
         saved_incoming[&phi] = &phi;
       } else {
-        llvm::Value* chosen = nullptr;
+        // Only reuse an incoming value if all non-undef incoming values agree and dominate `bb`;
+        // otherwise use `undef` rather than fabricating an arbitrary unrelated predecessor's value.
+        llvm::Value* unique_val = nullptr;
+        bool ambiguous = false;
         for (unsigned k = 0; k < phi.getNumIncomingValues(); ++k) {
           llvm::Value* iv = phi.getIncomingValue(k);
           if (llvm::isa<llvm::UndefValue>(iv)) continue;
-          if (llvm::isa<llvm::Constant>(iv) || llvm::isa<llvm::Argument>(iv) ||
-              (orig_term && DT.dominates(iv, orig_term))) {
-            chosen = iv;
+          if (!unique_val) {
+            unique_val = iv;
+          } else if (unique_val != iv) {
+            ambiguous = true;
             break;
           }
         }
-        saved_incoming[&phi] = chosen ? chosen : llvm::UndefValue::get(phi.getType());
+        bool dom_ok = unique_val && !ambiguous &&
+                      (llvm::isa<llvm::Constant>(unique_val) || llvm::isa<llvm::Argument>(unique_val) ||
+                       (orig_term && DT.dominates(unique_val, orig_term)));
+        saved_incoming[&phi] = dom_ok ? unique_val : llvm::UndefValue::get(phi.getType());
       }
     }
   }
@@ -530,8 +536,7 @@ bool LiftedModule::replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
   // Repair PHINodes in every switch target block so each edge from `bb` has a valid entry
   for (const auto& [tbb, needed] : target_edge_counts) {
     for (auto& phi : tbb->phis()) {
-      llvm::Value* v = saved_incoming.count(&phi) ? saved_incoming[&phi]
-                                                  : llvm::UndefValue::get(phi.getType());
+      llvm::Value* v = saved_incoming.count(&phi) ? saved_incoming[&phi] : llvm::UndefValue::get(phi.getType());
       // Count how many entries for `bb` remain (should be 0 after removePredecessor,
       // except if `tbb == bb` and `bb` wasn't an old successor).
       uint32_t have = 0;
@@ -552,8 +557,8 @@ bool LiftedModule::replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
   return true;
 }
 
-bool LiftedModule::redirect_branch(uint32_t bb_index, uint32_t inst_index,
-                                   const std::string& old_succ, const std::string& new_succ) {
+bool LiftedModule::redirect_branch(uint32_t bb_index, uint32_t inst_index, const std::string& old_succ,
+                                   const std::string& new_succ) {
   llvm::Function* fn = primary_defined_function(*mod_, func_name_);
   llvm::Instruction* I = lookup_instruction(fn, bb_index, inst_index);
   if (!I->isTerminator()) {
@@ -566,6 +571,9 @@ bool LiftedModule::redirect_branch(uint32_t bb_index, uint32_t inst_index,
   if (!new_bb) throw std::invalid_argument("new_succ basic block not found: " + new_succ);
   if (new_bb == &fn->getEntryBlock()) {
     throw std::invalid_argument("Cannot redirect branch to function entry block: " + new_succ);
+  }
+  if (old_bb == new_bb) {
+    return false;
   }
 
   llvm::DominatorTree DT(*fn);
@@ -589,16 +597,22 @@ bool LiftedModule::redirect_branch(uint32_t bb_index, uint32_t inst_index,
     } else if (new_bb == bb) {
       chosen = &phi;
     } else {
+      llvm::Value* unique_val = nullptr;
+      bool ambiguous = false;
       for (unsigned k = 0; k < phi.getNumIncomingValues(); ++k) {
         llvm::Value* iv = phi.getIncomingValue(k);
         if (llvm::isa<llvm::UndefValue>(iv)) continue;
-        if (llvm::isa<llvm::Constant>(iv) || llvm::isa<llvm::Argument>(iv) ||
-            DT.dominates(iv, I)) {
-          chosen = iv;
+        if (!unique_val) {
+          unique_val = iv;
+        } else if (unique_val != iv) {
+          ambiguous = true;
           break;
         }
       }
-      if (!chosen) chosen = llvm::UndefValue::get(phi.getType());
+      bool dom_ok = unique_val && !ambiguous &&
+                    (llvm::isa<llvm::Constant>(unique_val) || llvm::isa<llvm::Argument>(unique_val) ||
+                     DT.dominates(unique_val, I));
+      chosen = dom_ok ? unique_val : llvm::UndefValue::get(phi.getType());
     }
     for (uint32_t e = 0; e < redirected_edges; ++e) {
       phi.addIncoming(chosen, bb);
