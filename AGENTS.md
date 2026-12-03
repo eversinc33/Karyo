@@ -14,7 +14,7 @@ Agent config & usage guides stay in their standard discovery locations:
 1. **Check the spec first:** Every new subsystem or public API must align with `docs/spec/SPEC.md`. If design realities force a change, update `docs/spec/SPEC.md` in the same commit.
 2. **Small, verified commits:** Keep git history clean with atomic, passing commits (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`). Never commit failing builds or failing tests.
 3. **Verify end-to-end:** Always run both C++ tests (`ctest --test-dir build --output-on-failure`) and Python tests (`PYTHONPATH=build/python:python pytest tests/python -v`) before committing.
-4. **Commit-message drift guard (`.githooks/`):** Enable with `git config core.hooksPath .githooks`. Every commit message must include `[Docs, spec and skill updated or not relevant]` after checking `README.md`, `docs/spec/SPEC.md`, and `skills/karyo/SKILL.md`.
+4. **Commit-message drift guard (`.githooks/`):** Enable with `git config core.hooksPath .githooks`. Every commit message must include `[CONFIRMING: DOCS UPDATED OR NO CHANGES NEEDED]` after checking `README.md`, `docs/spec/SPEC.md`, and `skills/karyo/SKILL.md`.
 
 ## Build & Test Commands
 ```bash
@@ -22,6 +22,22 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure
 PYTHONPATH=build/python:python pytest tests/python -v
+```
+
+## Fuzzing & Sanitizers
+Run the differential lifter/concolic fuzzer (`karyo-fuzzer`) against Unicorn + Z3:
+```bash
+./build/karyo-fuzzer --arch x86_64 --duration 60 --jobs 4
+./build/karyo-fuzzer --arch x86 --duration 60 --jobs 4
+```
+
+To build and fuzz with AddressSanitizer + UndefinedBehaviorSanitizer (`KARYO_ENABLE_SANITIZERS=ON`):
+```bash
+cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DKARYO_ENABLE_SANITIZERS=ON -DKARYO_BUILD_PYTHON=OFF
+cmake --build build-asan -j$(nproc)
+ctest --test-dir build-asan --output-on-failure
+ASAN_OPTIONS=quarantine_size_mb=32:detect_leaks=0 ./build-asan/karyo-fuzzer --arch x86_64 --duration 60 --jobs 2
+ASAN_OPTIONS=quarantine_size_mb=32:detect_leaks=0 ./build-asan/karyo-fuzzer --arch x86 --duration 60 --jobs 2
 ```
 
 ## Key Invariants
