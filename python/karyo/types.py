@@ -437,6 +437,7 @@ class ConcolicConfig:
     optimize: bool = True
     run_cobra_mba: bool = False
     fork_on_setcc: bool = False
+    resume_from: Optional["ConcolicResult"] = None
 
     def to_dict(self) -> Dict[str, Any]:
         if self.symbolic_non_arg_regs is not None:
@@ -486,6 +487,12 @@ class ConcolicConfig:
             "optimize": self.optimize,
             "run_cobra_mba": self.run_cobra_mba,
             "fork_on_setcc": self.fork_on_setcc,
+            "resume_session": self.resume_from._session if self.resume_from is not None else None,
+            "resume_module": (
+                self.resume_from.ir._handle
+                if (self.resume_from is not None and self.resume_from.ir is not None)
+                else None
+            ),
         }
 
 
@@ -526,6 +533,7 @@ class ConcolicResult:
     edges: Tuple[Tuple[int, int], ...] = ()
     unresolved_sites: Tuple[ConcolicUnresolvedSite, ...] = ()
     resolved_indirect: Dict[int, List[int]] = field(default_factory=dict)
+    _session: Any = field(default=None, repr=False, compare=False)
 
 
 class ConcolicStateProxy:

@@ -283,10 +283,11 @@ ConcolicReport Project::explore_concolic(const ConcolicOptions& opts, const Over
   }
 
   auto rep = concolic_explorer_->explore(mem, full_opts);
-  if (rep.module && full_opts.entry_va != 0) {
-    workspace_->save_function_ir(full_opts.entry_va, rep.module->to_bitcode(), rep.module->metrics());
+  VA save_va = full_opts.entry_va ? full_opts.entry_va : (rep.module ? rep.module->entry_va() : 0);
+  if (rep.module && save_va != 0) {
+    workspace_->save_function_ir(save_va, rep.module->to_bitcode(), rep.module->metrics());
     if (overlay != nullptr) {
-      workspace_->save_function_overlay(full_opts.entry_va, *overlay);
+      workspace_->save_function_overlay(save_va, *overlay);
     }
   }
   return rep;
@@ -310,10 +311,11 @@ std::vector<ConcolicReport> Project::explore_concolic_batch(const std::vector<Co
 
   auto reps = concolic_explorer_->explore_batch(mem, full_batch);
   for (size_t i = 0; i < reps.size(); ++i) {
-    if (reps[i].module && full_batch[i].entry_va != 0) {
-      workspace_->save_function_ir(full_batch[i].entry_va, reps[i].module->to_bitcode(), reps[i].module->metrics());
+    VA save_va = full_batch[i].entry_va ? full_batch[i].entry_va : (reps[i].module ? reps[i].module->entry_va() : 0);
+    if (reps[i].module && save_va != 0) {
+      workspace_->save_function_ir(save_va, reps[i].module->to_bitcode(), reps[i].module->metrics());
       if (overlay != nullptr) {
-        workspace_->save_function_overlay(full_batch[i].entry_va, *overlay);
+        workspace_->save_function_overlay(save_va, *overlay);
       }
     }
   }

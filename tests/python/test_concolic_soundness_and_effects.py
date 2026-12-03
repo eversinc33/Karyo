@@ -208,3 +208,127 @@ def test_call_effect_and_auto_resolved_custom_symbols_in_pe_patcher(tmp_path: Pa
     out_pe = tmp_path / "calleff_patched.exe"
     rep = proj.patch_binary(out_pe, [res.ir])
     assert rep.karyo_section_size > 0
+
+
+def test_concolic_resume_from_incremental_force_succ(tmp_path: Path) -> None:
+    """`explore_concolic(..., resume_from=prev)` expands new `force_succ` cases incrementally without
+    re-emitting prefix nodes and rejects reusing an already-consumed session."""
+    buf = bytearray(b"\xCC" * 0x300)
+    # 0x140001000: mov rax, rcx; jmp rax (5 bytes)
+    buf[0x000:0x005] = b"\x48\x89\xC8\xFF\xE0"
+    # 0x140001100: mov eax, 0xAA; ret
+    buf[0x100:0x106] = b"\xB8\xAA\x00\x00\x00\xC3"
+    # 0x140001200: mov eax, 0xBB; ret
+    buf[0x200:0x206] = b"\xB8\xBB\x00\x00\x00\xC3"
+
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, bytes(buf), tmp_path / "res_inc_ws")
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001020)]),
+    )
+    res1 = proj.explore_concolic(cfg)
+    assert res1.nodes_emitted == 1
+    assert res1.vm_exits == 0
+    assert any(u.block_va == 0x140001000 and u.kind == "jump_indirect" for u in res1.unresolved_sites)
+
+    # Round 2: force first case 0x140001100 -> only 1 additional node emitted!
+    cfg.call_boundary.force_succ[0x140001000] = [0x140001100]
+    res2 = proj.explore_concolic(cfg, resume_from=res1)
+    ok, err = res2.ir.verify()
+    assert ok, err
+    assert res2.nodes_emitted == 2
+    assert res2.vm_exits == 1
+    assert "170" in res2.ir.text  # 0xAA
+
+    # Consumed session cannot be resumed a second time
+    import pytest
+
+    with pytest.raises(RuntimeError, match="already consumed"):
+        proj.explore_concolic(cfg, resume_from=res1)
+
+    # Round 3: append second case 0x140001200 -> SwitchInst expanded in-place, only 1 new node emitted!
+    cfg.call_boundary.force_succ[0x140001000] = [0x140001100, 0x140001200]
+    res3 = proj.explore_concolic(cfg, resume_from=res2)
+    ok, err = res3.ir.verify()
+    assert ok, err
+    assert res3.nodes_emitted == 3
+    assert res3.vm_exits == 2
+    assert "170" in res3.ir.text and "187" in res3.ir.text
+
+
+def test_concolic_resume_from_post_pass_folded_tail_call(tmp_path: Path) -> None:
+    """`explore_concolic(..., resume_from=prev, resume_ir=...)` harvests indirect tail-call targets
+    folded by post-exploration passes and continues into stage 2."""
+    buf = bytearray(b"\xCC" * 0x300)
+    # 0x140001000 (outside dispatcher_ranges, [RSP] == sentinel_va):
+    #   mov rax, rdx; jmp rax -> emits speculative indirect tail-call `call i64 %fn_ptr(...)` + `ret`
+    buf[0x000:0x005] = b"\x48\x89\xD0\xFF\xE0"
+    # 0x140001180: lea rax, [rcx + 0x42]; ret
+    buf[0x180:0x185] = b"\x48\x8D\x41\x42\xC3"
+
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, bytes(buf), tmp_path / "res_tail_ws")
+    cfg = karyo.ConcolicConfig(entry_va=0x140001000)
+    res1 = proj.explore_concolic(cfg)
+    assert res1.nodes_emitted == 1
+    assert res1.external_calls == 1
+    assert any(u.kind == "call_indirect" for u in res1.unresolved_sites)
+
+    # Simulate a custom post-exploration deobfuscation pass folding `%rdx` target to `0x140001180`
+    folded_txt = res1.ir.text.replace(
+        "inttoptr i64 %rdx to ptr", f"inttoptr i64 {0x140001180} to ptr"
+    )
+    folded_ir = karyo.LiftedIR.from_ir(folded_txt, arch="x86_64", entry_va=0x140001000, project=proj)
+
+    res2 = proj.explore_concolic(cfg, resume_from=res1, resume_ir=folded_ir)
+    ok, err = res2.ir.verify()
+    assert ok, err
+    assert res2.nodes_emitted == 2
+    assert res2.external_calls == 0
+    assert res2.vm_exits == 1
+    assert res2.unresolved_sites == ()
+    assert "add i64 %rcx, 66" in res2.ir.text
+
+
+def test_xmm_16byte_movups_preserves_partial_concrete_slot(tmp_path: Path) -> None:
+    """Copying a 16-byte frame slice `[sym_qword, concrete_va]` via `movups xmm0` preserves
+    byte-level concreteness of `concrete_va` during single-pass exploration."""
+    buf = bytearray(b"\xCC" * 0x200)
+    # 0x140001000:
+    #   sub rsp, 0x40
+    #   mov [rsp], rcx                    ; [rsp+0x00..0x07] = symbolic rcx
+    #   mov rax, 0x140001100
+    #   mov [rsp+0x08], rax               ; [rsp+0x08..0x0F] = concrete 0x140001100
+    #   movups xmm0, [rsp]                ; 16-byte mixed sym+concrete load
+    #   movups [rsp+0x20], xmm0           ; 16-byte mixed sym+concrete store
+    #   mov rdx, [rsp+0x20]               ; symbolic rcx
+    #   mov rax, [rsp+0x28]               ; concrete 0x140001100!
+    #   add rsp, 0x40
+    #   jmp rax
+    entry = (
+        b"\x48\x83\xEC\x40"
+        b"\x48\x89\x0C\x24"
+        b"\x48\xB8" + struct.pack("<Q", 0x140001100)
+        + b"\x48\x89\x44\x24\x08"
+        b"\x0F\x10\x04\x24"
+        b"\x0F\x11\x44\x24\x20"
+        b"\x48\x8B\x54\x24\x20"
+        b"\x48\x8B\x44\x24\x28"
+        b"\x48\x83\xC4\x40"
+        b"\xFF\xE0"
+    )
+    buf[0x000 : len(entry)] = entry
+    # 0x140001100: lea rax, [rdx + 5]; ret
+    buf[0x100:0x105] = b"\x48\x8D\x42\x05\xC3"
+
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, bytes(buf), tmp_path / "xmm_partial_ws")
+    # Even with optimize=False (zero Z3/clone passes), `mov rax, [rsp+0x28]` must be concrete online!
+    res_raw = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, optimize=False))
+    assert res_raw.vm_exits == 1
+    assert res_raw.unresolved_sites == ()
+    assert res_raw.nodes_emitted == 2
+
+    res_opt = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, optimize=True))
+    ok, err = res_opt.ir.verify()
+    assert ok, err
+    assert "add i64 %rcx, 5" in res_opt.ir.text
+

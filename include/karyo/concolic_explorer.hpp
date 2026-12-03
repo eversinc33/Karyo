@@ -21,6 +21,8 @@
 
 namespace karyo {
 
+struct ConcolicSession;
+
 /// Copy-on-Write 256-byte page overlay tracking concrete vs. symbolic bytes during concolic
 /// exploration:
 ///   kAbsent   (-3): not modified (falls back to base OverlayMap)
@@ -240,6 +242,12 @@ struct ConcolicOptions {
   /// destination byte to `1`/`0` in each arm and tagging `NodeKey` with branch polarity
   /// so branchless VM conditional branches (e.g. Tencent VM `.tvm0`) stay concrete.
   bool fork_on_setcc = false;
+
+  /// Optional live session from a previous `ConcolicReport` for incremental resumption
+  /// (`resume_from` in Python), plus an optional cleaned-up `LiftedModule` from which
+  /// newly-folded indirect jump/call/RSP constants are harvested before continuing.
+  std::shared_ptr<ConcolicSession> resume_session;
+  std::shared_ptr<const LiftedModule> resume_module;
 };
 
 struct ConcolicNodeInfo {
@@ -276,6 +284,7 @@ struct ConcolicReport {
   std::vector<std::pair<uint32_t, uint32_t>> edges;
   std::vector<ConcolicUnresolvedSite> unresolved_sites;
   std::unordered_map<VA, std::vector<VA>> resolved_indirect;
+  std::shared_ptr<ConcolicSession> session;
 };
 
 /// VPC-sensitive concolic CFG explorer & specialization engine backed by Ghidra SLEIGH + LLVM 19.

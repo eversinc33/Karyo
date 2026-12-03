@@ -17,6 +17,7 @@ namespace {
 constexpr const char* kProjectCap = "karyo.Project";
 constexpr const char* kOverlayCap = "karyo.OverlayMap";
 constexpr const char* kModuleCap = "karyo.LiftedModule";
+constexpr const char* kConcolicSessionCap = "karyo.ConcolicSession";
 
 template <typename T>
 void capsule_destructor(PyObject* cap) {
@@ -1502,6 +1503,14 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
   if (PyObject* opt = PyDict_GetItemString(cfg_dict, "optimize")) opts.optimize = PyObject_IsTrue(opt);
   if (PyObject* cmba = PyDict_GetItemString(cfg_dict, "run_cobra_mba")) opts.run_cobra_mba = PyObject_IsTrue(cmba);
   if (PyObject* fscc = PyDict_GetItemString(cfg_dict, "fork_on_setcc")) opts.fork_on_setcc = PyObject_IsTrue(fscc);
+  if (PyObject* rs = PyDict_GetItemString(cfg_dict, "resume_session"); rs && rs != Py_None) {
+    opts.resume_session = unwrap_shared<karyo::ConcolicSession>(rs, kConcolicSessionCap);
+    if (!opts.resume_session) return false;
+  }
+  if (PyObject* rm = PyDict_GetItemString(cfg_dict, "resume_module"); rm && rm != Py_None) {
+    opts.resume_module = unwrap_shared<karyo::LiftedModule>(rm, kModuleCap);
+    if (!opts.resume_module) return false;
+  }
 
   if (PyObject* ir = PyDict_GetItemString(cfg_dict, "initial_regs"); ir && PyDict_Check(ir)) {
     if (!parse_reg_dict(ir, opts.initial_regs)) return false;
@@ -1771,18 +1780,26 @@ PyObject* concolic_report_to_pydict(karyo::ConcolicReport&& rep) {
     Py_DECREF(k);
     Py_DECREF(tl);
   }
+  PyObject* sess_obj = nullptr;
+  if (rep.session) {
+    sess_obj = wrap_shared(std::move(rep.session), kConcolicSessionCap);
+  } else {
+    Py_INCREF(Py_None);
+    sess_obj = Py_None;
+  }
   return Py_BuildValue(
-      "{s:N,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:O,s:K,s:K,s:N,s:N,s:N,s:N}", "module", mod_cap, "nodes_emitted",
-      static_cast<unsigned long>(rep.nodes_emitted), "unique_nodes", static_cast<unsigned long>(rep.unique_nodes),
-      "unique_vstates", static_cast<unsigned long>(rep.unique_vstates), "external_calls",
-      static_cast<unsigned long>(rep.external_calls), "vm_exits", static_cast<unsigned long>(rep.vm_exits),
-      "merge_widens", static_cast<unsigned long>(rep.merge_widens), "fastfails",
-      static_cast<unsigned long>(rep.fastfails), "split_cap_hits", static_cast<unsigned long>(rep.split_cap_hits),
-      "revisit_cap_hits", static_cast<unsigned long>(rep.revisit_cap_hits), "max_nodes_hits",
+      "{s:N,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:O,s:K,s:K,s:N,s:N,s:N,s:N,s:N}", "module", mod_cap,
+      "nodes_emitted", static_cast<unsigned long>(rep.nodes_emitted), "unique_nodes",
+      static_cast<unsigned long>(rep.unique_nodes), "unique_vstates", static_cast<unsigned long>(rep.unique_vstates),
+      "external_calls", static_cast<unsigned long>(rep.external_calls), "vm_exits",
+      static_cast<unsigned long>(rep.vm_exits), "merge_widens", static_cast<unsigned long>(rep.merge_widens),
+      "fastfails", static_cast<unsigned long>(rep.fastfails), "split_cap_hits",
+      static_cast<unsigned long>(rep.split_cap_hits), "revisit_cap_hits",
+      static_cast<unsigned long>(rep.revisit_cap_hits), "max_nodes_hits",
       static_cast<unsigned long>(rep.max_nodes_hits), "vip_symbolized", rep.vip_symbolized ? Py_True : Py_False,
       "first_vip_lost_va", static_cast<unsigned long long>(rep.first_vip_lost_va), "first_rsp_lost_va",
       static_cast<unsigned long long>(rep.first_rsp_lost_va), "places", places_list, "edges", edges_list,
-      "unresolved_sites", unres_list, "resolved_indirect", res_ind_dict);
+      "unresolved_sites", unres_list, "resolved_indirect", res_ind_dict, "session", sess_obj);
 }
 }  // namespace
 

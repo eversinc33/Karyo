@@ -55,14 +55,26 @@ class LiftedIR:
         self._version = 0
 
     @classmethod
-    def from_bitcode(cls, bitcode: bytes, arch: str = "x86_64", entry_va: int = 0) -> "LiftedIR":
+    def from_bitcode(
+        cls,
+        bitcode: bytes,
+        arch: str = "x86_64",
+        entry_va: int = 0,
+        project: Optional["Project"] = None,
+    ) -> "LiftedIR":
         """Reconstruct a LiftedIR from serialized LLVM bitcode."""
-        return cls(_native.module_from_bitcode(bitcode, arch, int(entry_va)), va=int(entry_va))
+        return cls(_native.module_from_bitcode(bitcode, arch, int(entry_va)), project=project, va=int(entry_va))
 
     @classmethod
-    def from_ir(cls, ir_text: str, arch: str = "x86_64", entry_va: int = 0) -> "LiftedIR":
+    def from_ir(
+        cls,
+        ir_text: str,
+        arch: str = "x86_64",
+        entry_va: int = 0,
+        project: Optional["Project"] = None,
+    ) -> "LiftedIR":
         """Parse textual LLVM IR into a verified LiftedIR."""
-        return cls(_native.module_from_ir(ir_text, arch, int(entry_va)), va=int(entry_va))
+        return cls(_native.module_from_ir(ir_text, arch, int(entry_va)), project=project, va=int(entry_va))
 
     def apply_pass(self, fn: Callable[[str], str]) -> "LiftedIR":
         """Apply a Python IR transform `(ir_text: str) -> str` in-place and sync workspace."""
@@ -797,6 +809,8 @@ class Function:
         vpc_expr: Optional[StateExpr] = None,
         arenas: Sequence[MemoryArena] = (),
         overlay: Optional[OverlayMap] = None,
+        resume_from: Optional[ConcolicResult] = None,
+        resume_ir: Optional[LiftedIR] = None,
         **kwargs,
     ) -> ConcolicResult:
         cfg = config if config is not None else ConcolicConfig()
@@ -816,7 +830,9 @@ class Function:
                 cfg.stack_top = 0x50100000
             if cfg.sentinel_va == 0x500000FFFF:
                 cfg.sentinel_va = 0x5000FFFF
-        return self._project.explore_concolic(cfg, overlay=overlay)
+        return self._project.explore_concolic(
+            cfg, overlay=overlay, resume_from=resume_from, resume_ir=resume_ir
+        )
 
 
 class Project:
@@ -1124,6 +1140,7 @@ class Project:
             resolved_indirect={
                 int(k): [int(x) for x in v] for k, v in raw.get("resolved_indirect", {}).items()
             },
+            _session=raw.get("session"),
         )
 
     def explore_concolic(
@@ -1131,10 +1148,34 @@ class Project:
         config: ConcolicConfig,
         *,
         overlay: Optional[OverlayMap] = None,
+        resume_from: Optional[ConcolicResult] = None,
+        resume_ir: Optional[LiftedIR] = None,
     ) -> ConcolicResult:
         ov_handle = overlay._handle if overlay is not None else None
-        raw = _native.project_explore_concolic(self._handle, config.to_dict(), ov_handle)
-        mod = LiftedIR(raw["module"], project=self, va=config.entry_va)
+        if self.arch == "x86":
+            if config.stack_base == 0x5000000F0000:
+                config.stack_base = 0x500F0000
+            if config.stack_top == 0x500000100000:
+                config.stack_top = 0x50100000
+            if config.sentinel_va == 0x500000FFFF:
+                config.sentinel_va = 0x5000FFFF
+        cfg_dict = config.to_dict()
+        eff_resume = resume_from if resume_from is not None else config.resume_from
+        if eff_resume is not None:
+            if eff_resume._session is None:
+                raise ValueError("resume_from ConcolicResult does not carry an active ConcolicSession")
+            cfg_dict["resume_session"] = eff_resume._session
+            eff_ir = resume_ir if resume_ir is not None else eff_resume.ir
+            cfg_dict["resume_module"] = eff_ir._handle if eff_ir is not None else None
+        elif resume_ir is not None:
+            cfg_dict["resume_module"] = resume_ir._handle
+        raw = _native.project_explore_concolic(self._handle, cfg_dict, ov_handle)
+        va = config.entry_va or (
+            eff_resume.ir._va
+            if (eff_resume is not None and eff_resume.ir is not None and eff_resume.ir._va)
+            else 0
+        )
+        mod = LiftedIR(raw["module"], project=self, va=va)
         return self._build_concolic_result(mod, raw)
 
     def explore_concolic_batch(
@@ -1157,7 +1198,12 @@ class Project:
         raw_list = _native.project_explore_concolic_batch(self._handle, cfg_dicts, ov_handle)
         out: List[ConcolicResult] = []
         for c, raw in zip(configs, raw_list):
-            mod = LiftedIR(raw["module"], project=self, va=c.entry_va)
+            eff_va = c.entry_va or (
+                c.resume_from.ir._va
+                if (c.resume_from is not None and c.resume_from.ir is not None and c.resume_from.ir._va)
+                else 0
+            )
+            mod = LiftedIR(raw["module"], project=self, va=eff_va)
             out.append(self._build_concolic_result(mod, raw))
         return out
 
