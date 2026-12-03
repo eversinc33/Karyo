@@ -1,27 +1,22 @@
 #!/usr/bin/env python3
-"""EasyAntiCheat (EAC) x64 DriverEntry devirtualizer built on Karyo's structured IR & site-scoped APIs.
+"""EasyAntiCheat (EAC) x64 DriverEntry devirtualizer built from scratch on Karyo's native APIs.
 
-Architecture:
-  1. Discovers `.text` and EAC's executable VM section(s) from the PE32+ image.
-  2. Configures `ConcolicConfig` for EAC's `r12`-anchored VM context:
-       - `vpc_expr = [r12 + 0x190]`
-       - `custom_key_fn` hashing `[r12 + 0x198]` and `[r12 + 0x199]` unconditionally
-       - `dispatcher_stack_window = 16`
-       - `CallBoundarySpec.custom_call_fn` separating real `.text` subfunctions (`.pdata`
-         entries or `jmp <vm_section>` thunks) from inline VM handler continuations.
-  3. Runs a site-scoped iterative resolution loop (`resume_from` + `resume_ir` + `site_targets`):
-       - Unpacks SLP vectors (`scalarizer`) and folds EAC's SplitMix64 hash-collision opaque
-         predicates via Karyo's structured IR (`ir.blocks`, `ir.sccs("cfg")`, `ir.fold_icmp`).
-       - Prunes covered `switch` defaults via native `ir.prune_covered_switches()`.
-       - Evaluates remaining `@karyo.jump_indirect(..., site_id)` sites per `site_id` using
-         Karyo's native `ir.eval_boolean_cone(..., strict_01=True)` and injects valid EAC stub
-         targets via `site_targets={site_id: [...]}` (zero `force_succ` cross-site pollution).
-       - Prints `res.ret_sites` stack/return telemetry on every round.
-  4. Resolves EAC's dynamic 20-byte keyed API-hash lookups via `proj.emulate` against a
-     synthetic `ntoskrnl.exe` PE32+ export table, rewrites resolved calls in IR to
-     `@__karyo_iat_<ApiName>`, and emits real PE IAT imports via `proj.patch_binary(..., add_imports=...)`.
-  5. Runs final LLVM + MBA cleanup, verifies IR, and optionally emits `.ll`, COFF `.obj`,
-     or a patched `.sys` binary.
+Pipeline:
+  1. Fast single-target workspace creation (`karyo.create(..., discover_functions=False)`),
+     auto-discovering `.text`, EAC's VM section(s), and `DriverEntry` from `GsDriverEntry`.
+  2. VPC-sensitive concolic exploration with fast discovery-round optimization
+     (`ConcolicConfig.opt_pipeline`) and site-scoped resumption (`resume_from` + `resume_ir` +
+     `site_targets`), using `r12`-anchored VM context keys (`[r12 + 0x190]`, `[r12 + 0x198/0x199]`).
+  3. Native structured IR cleanup (zero regex IR rewriting):
+       - Sound SplitMix64 hash-collision opaque predicate folding (`ir.blocks`, `ir.sccs("cfg")`, `ir.fold_icmp`)
+       - Covered switch default pruning (`ir.prune_covered_switches`)
+       - Boolean-cone target harvesting (`ir.eval_boolean_cone(..., strict_01=True)`)
+       - Overlapping `i128` / `<2 x i64>` alloca splitting (`ir.split_overlapping_allocas`)
+       - Constant-folded indirect call canonicalization (`ir.canonicalize_constant_calls`)
+       - Bounded CoBRA MBA simplification (`ir.cobra_simplify(..., total_timeout_ms=5000, max_exprs=200)`)
+  4. Generic Unicorn API-hash resolution (`proj.emulate(..., input_case=...)` against a synthetic
+     `ntoskrnl.exe` PE32+ export table) with native `ir.replace_call_with_iat(...)` and real PE IAT
+     import emission via `proj.patch_binary(..., add_imports=...)`.
 """
 from __future__ import annotations
 
@@ -42,339 +37,7 @@ import karyo
 
 MASK64 = (1 << 64) - 1
 
-
-def align(v: int, a: int = 0x1000) -> int:
-    return (v + a - 1) & ~(a - 1)
-
-
-def find_driver_entry_va(proj: karyo.Project) -> int:
-    """Locate DriverEntry called from GsDriverEntry (the PE EntryPoint)."""
-    calls = [
-        insn["direct_target"]
-        for insn in proj.disasm(proj.entry_point, max_insns=20)
-        if insn["is_call"] and insn["direct_target"] is not None
-    ]
-    return calls[-1] if calls else proj.entry_point
-
-
-def find_exec_sections(
-    proj: karyo.Project,
-) -> tuple[tuple[int, int], tuple[int, int], list[tuple[int, int]]]:
-    """Return (.text range, primary VM section range, all executable ranges)."""
-    text_range: tuple[int, int] | None = None
-    vm_candidates: list[tuple[int, int]] = []
-    all_exec: list[tuple[int, int]] = []
-    for sec in proj.sections:
-        if "x" not in sec["perm"]:
-            continue
-        lo = sec["va"]
-        hi = lo + align(max(sec["virtual_size"], sec["raw_size"]))
-        all_exec.append((lo, hi))
-        if sec["name"] == ".text":
-            text_range = (lo, hi)
-        else:
-            vm_candidates.append((lo, hi))
-    if text_range is None:
-        raise RuntimeError("Could not find executable .text section")
-    vm_range = max(vm_candidates, key=lambda r: r[1] - r[0]) if vm_candidates else text_range
-    return text_range, vm_range, all_exec
-
-
-def classify_eac_stub(proj: karyo.Project, va: int) -> tuple[bool, bool]:
-    """Follow up to 8 direct `jmp` hops and return (is_valid_eac_stub, is_vmexit_ret_stub)."""
-    cur = va
-    for _ in range(8):
-        insns = proj.disasm(cur, max_insns=6)
-        if not insns:
-            return False, False
-        if insns[0]["mnemonic"] == "jmp" and insns[0]["direct_target"] is not None:
-            cur = insns[0]["direct_target"]
-            continue
-        txts = [i["text"] for i in insns]
-        if len(txts) >= 4 and txts[0] == "mov rsp, r12" and txts[3] == "ret":
-            return True, True
-        if txts[0].startswith(("mov rsp, r12", "lea rsp, [rsp-0x1C0]", "mov rax, 0x")) or (
-            txts[0].startswith("mov ") and "[r12" in txts[0]
-        ):
-            return True, False
-        if len(txts) >= 2 and txts[0] == "push rbp" and txts[1] == "mov rbp, rsp":
-            return True, False
-        if len(txts) >= 3 and txts[0] == "and rsp, 0xFFFFFFFFFFFFFFF0" and txts[1] == "sub rsp, 0x08":
-            return True, False
-        return False, False
-    return False, False
-
-
-def _is_large_odd_const(op: karyo.IRValue) -> bool:
-    if not op.is_const or op.const_int is None:
-        return False
-    u = op.const_int & MASK64
-    return (u & 1) == 1 and u > 0x100000000 and ((MASK64 - u) > 0x100000000)
-
-
-def _is_hash_cmp_const(op: karyo.IRValue, image_base: int, vm_hi: int) -> bool:
-    """True if `op` is a 64-bit SplitMix64 hash-comparison constant (not a small int or image VA)."""
-    if not op.is_const or op.const_int is None:
-        return False
-    u = op.const_int & MASK64
-    if u < 0x10000000 or u > (MASK64 - 0x10000000):
-        return False
-    if image_base <= u < vm_hi:
-        return False
-    return True
-
-
-def fold_eac_splitmix_predicates(
-    ir: karyo.LiftedIR,
-    image_base: int,
-    vm_hi: int,
-    *,
-    allow_phi_taint: bool = False,
-) -> int:
-    """Fold EAC's SplitMix64 hash-collision opaque `icmp eq/ne` predicates via structured IR verbs.
-
-    Uses `ir.sccs("ssa")` to protect loop-variant SCC cycles from ever being folded into
-    infinite loops, and folds each qualifying `icmp` directly with `ir.fold_icmp(...)`.
-    """
-    blocks = ir.blocks
-    by_pos: dict[tuple[int, int], karyo.IRInstruction] = {}
-    for bb in blocks:
-        for ins in bb.insts:
-            by_pos[(ins.bb_index, ins.inst_index)] = ins
-
-    # Identify only true small-loop induction PHIs (PHIs inside a <=4-block CFG loop whose
-    # incoming value is a simple add/sub recurrence) so VM-wide CFG cycles don't block
-    # folding EAC's SplitMix64 hash-collision opaque predicates.
-    small_loop_bbs: set[str] = set()
-    bb_map = {bb.name: bb for bb in blocks}
-    for comp in ir.sccs("cfg"):
-        if 1 < len(comp) <= 4:
-            small_loop_bbs.update(comp)
-        elif len(comp) == 1:
-            only = next(iter(comp))
-            if only in bb_map and only in bb_map[only].succs:
-                small_loop_bbs.add(only)
-
-    induction_phis: set[str] = set()
-    for bb in blocks:
-        if bb.name not in small_loop_bbs:
-            continue
-        for ins in bb.insts:
-            if ins.opcode == "phi" and ins.name:
-                induction_phis.add(ins.name)
-
-    def get_def(val: karyo.IRValue) -> karyo.IRInstruction | None:
-        if val.def_bb_index is None or val.def_inst_index is None:
-            return None
-        return by_pos.get((val.def_bb_index, val.def_inst_index))
-
-    # 1. O(V + E) SplitMix64 shift & hash-node detection
-    memo_lshr32: dict[tuple[int, int], bool] = {}
-
-    def has_splitmix_shift(ins: karyo.IRInstruction) -> bool:
-        key = (ins.bb_index, ins.inst_index)
-        if key in memo_lshr32:
-            return memo_lshr32[key]
-        memo_lshr32[key] = False
-        res = False
-        if ins.opcode == "lshr":
-            if len(ins.operands) >= 2 and ins.operands[1].is_const and ins.operands[1].const_int in (32, 60):
-                res = True
-            elif len(ins.operands) >= 2:
-                d0, d1 = get_def(ins.operands[0]), get_def(ins.operands[1])
-                if (d0 is not None and has_splitmix_shift(d0)) or (d1 is not None and has_splitmix_shift(d1)):
-                    res = True
-        elif ins.opcode in ("xor", "mul", "add", "sub", "shufflevector", "extractelement", "insertelement"):
-            for op in ins.operands:
-                d = get_def(op)
-                if d is not None and has_splitmix_shift(d):
-                    res = True
-                    break
-        memo_lshr32[key] = res
-        return res
-
-    memo_sm: dict[tuple[int, int], bool] = {}
-
-    def is_splitmix_node(ins: karyo.IRInstruction) -> bool:
-        key = (ins.bb_index, ins.inst_index)
-        if key in memo_sm:
-            return memo_sm[key]
-        memo_sm[key] = False
-        res = False
-        if ins.opcode == "mul" and ins.bitwidth == 64:
-            if any(_is_large_odd_const(op) for op in ins.operands):
-                for op in ins.operands:
-                    d = get_def(op)
-                    if d is not None and has_splitmix_shift(d):
-                        res = True
-                        break
-        elif ins.opcode in ("xor", "add", "sub", "select", "freeze", "extractelement", "shufflevector"):
-            for op in ins.operands:
-                d = get_def(op)
-                if d is not None and is_splitmix_node(d):
-                    res = True
-                    break
-        elif ins.opcode == "phi" and allow_phi_taint and ins.name not in induction_phis:
-            for op in ins.operands:
-                d = get_def(op)
-                if d is not None and is_splitmix_node(d):
-                    res = True
-                    break
-        memo_sm[key] = res
-        return res
-
-    # 2. O(V + E) runtime-tainted SSA cone detection
-    #    - Stage 0 (`allow_phi_taint=False`): stops at every PHI.
-    #    - Stage 1 (`allow_phi_taint=True`): traverses PHIs outside small-loop induction headers.
-    memo_taint: dict[tuple[int, int], bool] = {}
-
-    def is_runtime_tainted(ins: karyo.IRInstruction) -> bool:
-        key = (ins.bb_index, ins.inst_index)
-        if key in memo_taint:
-            return memo_taint[key]
-        memo_taint[key] = False
-        res = False
-        if ins.opcode in ("load", "call", "ptrtoint", "alloca"):
-            res = True
-        elif ins.opcode == "phi":
-            if not allow_phi_taint or ins.name in induction_phis:
-                return False
-            # Never taint a PHI with any constant incoming operand (e.g. `[ 0, %entry ]` on a loop counter).
-            if not ins.operands or any(op.is_const for op in ins.operands):
-                return False
-            has_tainted_edge = False
-            for op in ins.operands:
-                if op.is_arg:
-                    has_tainted_edge = True
-                    continue
-                d = get_def(op)
-                if d is None:
-                    return False
-                dkey = (d.bb_index, d.inst_index)
-                if dkey in memo_taint and not memo_taint[dkey]:
-                    continue
-                if not is_runtime_tainted(d):
-                    return False
-                has_tainted_edge = True
-            res = has_tainted_edge
-        else:
-            for op in ins.operands:
-                if op.is_arg:
-                    res = True
-                    break
-                d = get_def(op)
-                if d is not None and is_runtime_tainted(d):
-                    res = True
-                    break
-        memo_taint[key] = res
-        return res
-
-    # 3. Collect all qualifying `icmp eq/ne i64 %sm, <hash_const>`
-    to_fold: list[tuple[karyo.IRInstruction, bool]] = []
-    for ins in by_pos.values():
-        if ins.opcode != "icmp" or len(ins.operands) != 2:
-            continue
-        txt = ins.text
-        if "icmp eq i64 " in txt:
-            fold_val = False
-        elif "icmp ne i64 " in txt:
-            fold_val = True
-        else:
-            continue
-        op0, op1 = ins.operands[0], ins.operands[1]
-        if _is_hash_cmp_const(op1, image_base, vm_hi):
-            lhs = get_def(op0)
-        elif _is_hash_cmp_const(op0, image_base, vm_hi):
-            lhs = get_def(op1)
-        else:
-            continue
-        if lhs is None:
-            continue
-        if is_splitmix_node(lhs) and is_runtime_tainted(lhs):
-            to_fold.append((ins, fold_val))
-
-    # Fold in descending (bb_index, inst_index) order so erasing an icmp never shifts earlier indices
-    folded_total = 0
-    for ins, val in sorted(to_fold, key=lambda x: (x[0].bb_index, x[0].inst_index), reverse=True):
-        fresh_ins = dataclasses.replace(ins, ir_version=ir._version)
-        if ir.fold_icmp(fresh_ins, val):
-            folded_total += 1
-
-    return folded_total
-
-
-def harvest_site_targets(
-    proj: karyo.Project,
-    res: karyo.ConcolicResult,
-    text_lo: int,
-    vm_hi: int,
-) -> tuple[dict[int, list[int]], list[tuple[int, int, list[int]]]]:
-    """Evaluate open `@karyo.jump_indirect(..., site_id)` sites per `site_id` using
-    Karyo's native `ir.eval_boolean_cone(..., strict_01=True)`."""
-    ir = res.ir
-    by_pos: dict[tuple[int, int], karyo.IRInstruction] = {}
-    ji_insts: list[karyo.IRInstruction] = []
-    for bb in ir.blocks:
-        for ins in bb.insts:
-            by_pos[(ins.bb_index, ins.inst_index)] = ins
-            if ins.is_karyo_indirect_br() and ins.callee == "karyo.jump_indirect":
-                ji_insts.append(ins)
-
-    open_site_ids = {s.site_id: s for s in res.jump_indirect_sites}
-    site_targets: dict[int, list[int]] = {}
-    vmexit_hits: list[tuple[int, int, list[int]]] = []
-    image_base = proj.image_base
-    max_rva = vm_hi - image_base
-
-    for ins in ji_insts:
-        if len(ins.operands) < 3:
-            continue
-        tgt_op, from_op, sid_op = ins.operands[0], ins.operands[1], ins.operands[2]
-        if not sid_op.is_const or sid_op.const_int is None:
-            continue
-        site_id = int(sid_op.const_int)
-        if open_site_ids and site_id not in open_site_ids:
-            continue
-        from_va = int(from_op.const_int) & MASK64 if (from_op.is_const and from_op.const_int is not None) else 0
-
-        raw_vals: list[int] | None = None
-        if tgt_op.is_const and tgt_op.const_int is not None:
-            raw_vals = [int(tgt_op.const_int) & MASK64]
-        elif tgt_op.def_bb_index is not None and tgt_op.def_inst_index is not None:
-            def_ins = by_pos.get((tgt_op.def_bb_index, tgt_op.def_inst_index))
-            if def_ins is not None:
-                raw_vals = ir.eval_boolean_cone(def_ins, strict_01=True, max_leaves=14)
-
-        if not raw_vals:
-            continue
-
-        candidates: set[int] = set()
-        for v in raw_vals:
-            v64 = v & MASK64
-            candidates.add(v64)
-            if 0x1000 <= v64 < max_rva:
-                candidates.add(image_base + v64)
-
-        valid: list[int] = []
-        ret_stubs: list[int] = []
-        for va in sorted(candidates):
-            if text_lo <= va < vm_hi:
-                ok, is_ret = classify_eac_stub(proj, va)
-                if ok:
-                    valid.append(va)
-                    if is_ret:
-                        ret_stubs.append(va)
-
-        if valid:
-            merged = sorted(set(site_targets.get(site_id, [])) | set(valid))
-            site_targets[site_id] = merged
-            if ret_stubs:
-                vmexit_hits.append((site_id, from_va, ret_stubs))
-
-    return site_targets, vmexit_hits
-
-
-NTOSKRNL_CANDIDATE_EXPORTS: tuple[str, ...] = tuple(
+NTOSKRNL_EXPORTS: tuple[str, ...] = tuple(
     sorted(
         {
             "ZwOpenKey", "ZwOpenKeyEx", "ZwCreateKey", "ZwQueryValueKey", "ZwSetValueKey",
@@ -433,6 +96,291 @@ NTOSKRNL_CANDIDATE_EXPORTS: tuple[str, ...] = tuple(
 )
 
 
+def align(v: int, a: int = 0x1000) -> int:
+    return (v + a - 1) & ~(a - 1)
+
+
+def find_exec_sections(proj: karyo.Project) -> tuple[tuple[int, int], tuple[int, int], list[tuple[int, int]]]:
+    """Return `(text_range, primary_vm_range, all_exec_ranges)` from PE sections."""
+    exec_secs: list[tuple[str, int, int]] = []
+    for sec in proj.sections:
+        if "x" not in sec["perm"]:
+            continue
+        lo = sec["va"]
+        hi = align(lo + max(sec["virtual_size"], sec["raw_size"]))
+        exec_secs.append((sec["name"], lo, hi))
+    if not exec_secs:
+        raise RuntimeError("No executable sections found in PE image.")
+
+    text = next(((lo, hi) for name, lo, hi in exec_secs if name == ".text"), (exec_secs[0][1], exec_secs[0][2]))
+    non_text = [(lo, hi) for name, lo, hi in exec_secs if (lo, hi) != text]
+    vm = max(non_text, key=lambda r: r[1] - r[0]) if non_text else text
+    return text, vm, [(lo, hi) for _, lo, hi in exec_secs]
+
+
+def find_driver_entry_va(proj: karyo.Project) -> int:
+    """Locate real `DriverEntry` from the `GsDriverEntry` wrapper (2nd direct call/jmp before `ret`)."""
+    ep = proj.entry_point
+    targets: list[int] = []
+    for insn in proj.disasm(ep, max_insns=24):
+        mn = insn["mnemonic"]
+        if mn in ("call", "jmp") and insn["direct_target"] is not None:
+            targets.append(int(insn["direct_target"]))
+        elif mn == "ret":
+            break
+    return targets[-1] if targets else ep
+
+
+def classify_eac_stub(proj: karyo.Project, va: int) -> tuple[bool, bool]:
+    """Return `(is_valid_eac_stub, is_vmexit_ret_stub)` for a candidate target VA."""
+    insns = proj.disasm(va, max_insns=12)
+    if not insns:
+        return False, False
+    if insns[0]["mnemonic"] == "int3":
+        return False, False
+    for i, ins in enumerate(insns):
+        mn = ins["mnemonic"]
+        if mn == "ret":
+            return True, True
+        if mn == "jmp" and i <= 10:
+            return True, False
+    return False, False
+
+
+def _is_large_odd_const(op: karyo.IRValue) -> bool:
+    if not op.is_const or op.const_int is None:
+        return False
+    u = op.const_int & MASK64
+    return (u & 1) == 1 and u > 0xFFFFFFFF
+
+
+def _is_hash_cmp_const(op: karyo.IRValue, image_base: int, vm_hi: int) -> bool:
+    if not op.is_const or op.const_int is None:
+        return False
+    u = op.const_int & MASK64
+    if u < 0x100000000 or u > 0xFFFFFFFFFFFF0000:
+        return False
+    if (image_base - 0x1000000) <= u <= (vm_hi + 0x1000000):
+        return False
+    return True
+
+
+def fold_eac_splitmix_predicates(
+    ir: karyo.LiftedIR,
+    image_base: int,
+    vm_hi: int,
+    *,
+    allow_phi_taint: bool = False,
+) -> int:
+    """Fold EAC's SplitMix64 hash-collision opaque predicates via Karyo's native SSA/CFG APIs.
+
+    Soundness invariant: a `phi` is only treated as runtime-tainted when `allow_phi_taint=True`,
+    the PHI is not in a small CFG loop header, it has NO constant incoming operand (preventing
+    mis-folding deterministic loop counters), and ALL non-cycle incoming edges are runtime-tainted.
+    """
+    blocks = ir.blocks
+    by_pos: dict[tuple[int, int], karyo.IRInstruction] = {}
+    for bb in blocks:
+        for ins in bb.insts:
+            by_pos[(ins.bb_index, ins.inst_index)] = ins
+
+    small_loop_bbs: set[str] = set()
+    for comp in ir.sccs("cfg"):
+        if 1 < len(comp) <= 4:
+            small_loop_bbs.update(comp)
+    for bb in blocks:
+        if bb.name in bb.succs:
+            small_loop_bbs.add(bb.name)
+
+    induction_phis: set[str] = set()
+    for bb in blocks:
+        if bb.name in small_loop_bbs:
+            for ins in bb.insts:
+                if ins.opcode == "phi" and ins.name:
+                    induction_phis.add(ins.name)
+
+    def get_def(val: karyo.IRValue) -> karyo.IRInstruction | None:
+        if val.def_bb_index is None or val.def_inst_index is None:
+            return None
+        return by_pos.get((val.def_bb_index, val.def_inst_index))
+
+    memo_lshr: dict[tuple[int, int], bool] = {}
+
+    def has_splitmix_shift(ins: karyo.IRInstruction) -> bool:
+        key = (ins.bb_index, ins.inst_index)
+        if key in memo_lshr:
+            return memo_lshr[key]
+        memo_lshr[key] = False
+        res = False
+        if ins.opcode == "lshr":
+            if len(ins.operands) >= 2 and ins.operands[1].is_const and ins.operands[1].const_int in (32, 60):
+                res = True
+            elif len(ins.operands) >= 2:
+                d0, d1 = get_def(ins.operands[0]), get_def(ins.operands[1])
+                res = bool((d0 and has_splitmix_shift(d0)) or (d1 and has_splitmix_shift(d1)))
+        elif ins.opcode in ("xor", "mul", "add", "sub", "shufflevector", "extractelement", "insertelement"):
+            for op in ins.operands:
+                d = get_def(op)
+                if d is not None and has_splitmix_shift(d):
+                    res = True
+                    break
+        memo_lshr[key] = res
+        return res
+
+    memo_sm: dict[tuple[int, int], bool] = {}
+
+    def is_splitmix_node(ins: karyo.IRInstruction) -> bool:
+        key = (ins.bb_index, ins.inst_index)
+        if key in memo_sm:
+            return memo_sm[key]
+        memo_sm[key] = False
+        res = False
+        if ins.opcode == "mul" and ins.bitwidth == 64:
+            if any(_is_large_odd_const(op) for op in ins.operands):
+                res = any((d := get_def(op)) is not None and has_splitmix_shift(d) for op in ins.operands)
+        elif ins.opcode in ("xor", "add", "sub", "select", "freeze", "extractelement", "shufflevector"):
+            res = any((d := get_def(op)) is not None and is_splitmix_node(d) for op in ins.operands)
+        elif ins.opcode == "phi" and allow_phi_taint and ins.name not in induction_phis:
+            res = any((d := get_def(op)) is not None and is_splitmix_node(d) for op in ins.operands)
+        memo_sm[key] = res
+        return res
+
+    memo_taint: dict[tuple[int, int], bool] = {}
+
+    def is_runtime_tainted(ins: karyo.IRInstruction) -> bool:
+        key = (ins.bb_index, ins.inst_index)
+        if key in memo_taint:
+            return memo_taint[key]
+        memo_taint[key] = False
+        res = False
+        if ins.opcode in ("load", "call", "ptrtoint", "alloca"):
+            res = True
+        elif ins.opcode == "phi":
+            if not allow_phi_taint or ins.name in induction_phis:
+                return False
+            if not ins.operands or any(op.is_const for op in ins.operands):
+                return False
+            has_tainted_edge = False
+            for op in ins.operands:
+                if op.is_arg:
+                    has_tainted_edge = True
+                    continue
+                d = get_def(op)
+                if d is None:
+                    return False
+                dkey = (d.bb_index, d.inst_index)
+                if dkey in memo_taint and not memo_taint[dkey]:
+                    continue
+                if not is_runtime_tainted(d):
+                    return False
+                has_tainted_edge = True
+            res = has_tainted_edge
+        else:
+            for op in ins.operands:
+                if op.is_arg:
+                    res = True
+                    break
+                d = get_def(op)
+                if d is not None and is_runtime_tainted(d):
+                    res = True
+                    break
+        memo_taint[key] = res
+        return res
+
+    to_fold: list[tuple[karyo.IRInstruction, bool]] = []
+    for ins in by_pos.values():
+        if ins.opcode != "icmp" or len(ins.operands) != 2:
+            continue
+        if "icmp eq i64 " in ins.text:
+            fold_val = False
+        elif "icmp ne i64 " in ins.text:
+            fold_val = True
+        else:
+            continue
+        op0, op1 = ins.operands
+        if _is_hash_cmp_const(op1, image_base, vm_hi):
+            lhs = get_def(op0)
+        elif _is_hash_cmp_const(op0, image_base, vm_hi):
+            lhs = get_def(op1)
+        else:
+            continue
+        if lhs is not None and is_splitmix_node(lhs) and is_runtime_tainted(lhs):
+            to_fold.append((ins, fold_val))
+
+    folded = 0
+    for ins, val in sorted(to_fold, key=lambda x: (x[0].bb_index, x[0].inst_index), reverse=True):
+        if ir.fold_icmp(dataclasses.replace(ins, ir_version=ir._version), val):
+            folded += 1
+    return folded
+
+
+def harvest_site_targets(
+    proj: karyo.Project,
+    res: karyo.ConcolicResult,
+    text_lo: int,
+    vm_hi: int,
+) -> tuple[dict[int, list[int]], list[tuple[int, int, list[int]]]]:
+    """Evaluate open `@karyo.jump_indirect(..., site_id)` sites via `ir.eval_boolean_cone`."""
+    ir = res.ir
+    by_pos: dict[tuple[int, int], karyo.IRInstruction] = {}
+    ji_insts: list[karyo.IRInstruction] = []
+    for bb in ir.blocks:
+        for ins in bb.insts:
+            by_pos[(ins.bb_index, ins.inst_index)] = ins
+            if ins.is_karyo_indirect_br() and ins.callee == "karyo.jump_indirect":
+                ji_insts.append(ins)
+
+    open_sites = {s.site_id: s for s in res.jump_indirect_sites}
+    site_targets: dict[int, list[int]] = {}
+    vmexit_hits: list[tuple[int, int, list[int]]] = []
+    image_base = proj.image_base
+    max_rva = vm_hi - image_base
+
+    for ins in ji_insts:
+        if len(ins.operands) < 3:
+            continue
+        tgt_op, from_op, sid_op = ins.operands[0], ins.operands[1], ins.operands[2]
+        if not sid_op.is_const or sid_op.const_int is None:
+            continue
+        site_id = int(sid_op.const_int)
+        if open_sites and site_id not in open_sites:
+            continue
+        from_va = int(from_op.const_int) & MASK64 if (from_op.is_const and from_op.const_int is not None) else 0
+
+        raw_vals: list[int] | None = None
+        if tgt_op.is_const and tgt_op.const_int is not None:
+            raw_vals = [int(tgt_op.const_int) & MASK64]
+        elif tgt_op.def_bb_index is not None and tgt_op.def_inst_index is not None:
+            def_ins = by_pos.get((tgt_op.def_bb_index, tgt_op.def_inst_index))
+            if def_ins is not None:
+                raw_vals = ir.eval_boolean_cone(def_ins, strict_01=True, max_leaves=14)
+        if not raw_vals:
+            continue
+
+        candidates: set[int] = set()
+        for v in raw_vals:
+            v64 = v & MASK64
+            candidates.add(v64)
+            if 0x1000 <= v64 < max_rva:
+                candidates.add(image_base + v64)
+
+        valid: list[int] = []
+        ret_stubs: list[int] = []
+        for va in sorted(candidates):
+            if text_lo <= va < vm_hi:
+                ok, is_ret = classify_eac_stub(proj, va)
+                if ok:
+                    valid.append(va)
+                    if is_ret:
+                        ret_stubs.append(va)
+        if valid:
+            site_targets[site_id] = sorted(set(site_targets.get(site_id, [])) | set(valid))
+            if ret_stubs:
+                vmexit_hits.append((site_id, from_va, ret_stubs))
+
+    return site_targets, vmexit_hits
+
+
 def _build_synthetic_pe(dll_name: str, export_names: tuple[str, ...]) -> bytes:
     """Build a minimal PE32+ image with an ASCII-sorted Export Directory for Unicorn probing."""
     n = len(export_names)
@@ -440,27 +388,23 @@ def _build_synthetic_pe(dll_name: str, export_names: tuple[str, ...]) -> bytes:
     pe[0:2] = b"MZ"
     struct.pack_into("<I", pe, 0x3C, 0x80)
     pe[0x80:0x84] = b"PE\x00\x00"
-    struct.pack_into("<H", pe, 0x84, 0x8664)  # IMAGE_FILE_MACHINE_AMD64
-    struct.pack_into("<H", pe, 0x86, 1)       # NumberOfSections
-    struct.pack_into("<H", pe, 0x94, 0xF0)    # SizeOfOptionalHeader
-    struct.pack_into("<H", pe, 0x98, 0x20B)   # PE32+ magic
-    struct.pack_into("<I", pe, 0x98 + 0x38, len(pe))  # SizeOfImage
-    struct.pack_into("<I", pe, 0x98 + 0x6C, 16)       # NumberOfRvaAndSizes
-    struct.pack_into("<II", pe, 0x108, 0x200, 0x6000) # Export directory RVA, Size
+    struct.pack_into("<H", pe, 0x84, 0x8664)
+    struct.pack_into("<H", pe, 0x86, 1)
+    struct.pack_into("<H", pe, 0x94, 0xF0)
+    struct.pack_into("<H", pe, 0x98, 0x20B)
+    struct.pack_into("<I", pe, 0x98 + 0x38, len(pe))
+    struct.pack_into("<I", pe, 0x98 + 0x6C, 16)
+    struct.pack_into("<II", pe, 0x108, 0x200, 0x6000)
 
-    funcs_rva = 0x300
-    names_rva = 0x900
-    ords_rva = 0xF00
-    str_off = 0x1300
-
+    funcs_rva, names_rva, ords_rva, str_off = 0x300, 0x900, 0xF00, 0x1300
     dll_bytes = dll_name.encode("ascii") + b"\x00"
     struct.pack_into("<I", pe, 0x200 + 0x0C, str_off)
     pe[str_off : str_off + len(dll_bytes)] = dll_bytes
     str_off = align(str_off + len(dll_bytes), 16)
 
-    struct.pack_into("<I", pe, 0x200 + 0x10, 1)  # OrdinalBase
-    struct.pack_into("<I", pe, 0x200 + 0x14, n)  # NumberOfFunctions
-    struct.pack_into("<I", pe, 0x200 + 0x18, n)  # NumberOfNames
+    struct.pack_into("<I", pe, 0x200 + 0x10, 1)
+    struct.pack_into("<I", pe, 0x200 + 0x14, n)
+    struct.pack_into("<I", pe, 0x200 + 0x18, n)
     struct.pack_into("<I", pe, 0x200 + 0x1C, funcs_rva)
     struct.pack_into("<I", pe, 0x200 + 0x20, names_rva)
     struct.pack_into("<I", pe, 0x200 + 0x24, ords_rva)
@@ -472,15 +416,13 @@ def _build_synthetic_pe(dll_name: str, export_names: tuple[str, ...]) -> bytes:
         nb = name.encode("ascii") + b"\x00"
         pe[str_off : str_off + len(nb)] = nb
         str_off += len(nb)
-
     return bytes(pe)
 
 
 def _trace_addr_base_offset(
-    op,
+    op: karyo.IRValue,
     by_pos: dict[tuple[int, int], karyo.IRInstruction],
 ) -> tuple[tuple[int, int] | str, int] | None:
-    """Resolve an SSA i64/ptr operand to `(base_key, byte_offset)` across `inttoptr`/`add`."""
     if op.is_const and op.const_int is not None:
         return ("__const__", int(op.const_int) & MASK64)
     if op.def_bb_index is None or op.def_inst_index is None:
@@ -509,10 +451,8 @@ def _store_value_bytes(
     by_pos: dict[tuple[int, int], karyo.IRInstruction],
     ov: karyo.OverlayMap,
 ) -> bytes | None:
-    """Extract raw little-endian bytes written by a `store` of a constant or `.rdata` load."""
     if not ins.operands:
         return None
-    val_op = ins.operands[0]
     m_ty = re.match(r"^\s*store\s+i(\d+)\s+([^,]+),", ins.text)
     if not m_ty:
         return None
@@ -522,8 +462,8 @@ def _store_value_bytes(
     nbytes = bw // 8
     raw_val = m_ty.group(2).strip()
     if raw_val.lstrip("-").isdigit():
-        iv = int(raw_val) & ((1 << bw) - 1)
-        return iv.to_bytes(nbytes, "little")
+        return (int(raw_val) & ((1 << bw) - 1)).to_bytes(nbytes, "little")
+    val_op = ins.operands[0]
     if val_op.def_bb_index is not None and val_op.def_inst_index is not None:
         def_ins = by_pos.get((val_op.def_bb_index, val_op.def_inst_index))
         if def_ins is not None and def_ins.opcode == "load" and def_ins.operands:
@@ -542,31 +482,20 @@ def resolve_eac_api_hashes(
     proj: karyo.Project,
     ir: karyo.LiftedIR,
 ) -> list[tuple[str, int, str]]:
-    """Resolve EAC dynamic 20-byte keyed API-hash calls via Unicorn and rewrite to `@__karyo_iat_*`.
-
-    Scans external `@sub_<va>(buf_ptr, key, mod_base, ...)` calls whose `buf_ptr` holds 20 constant
-    bytes written in the same block and whose `key` is a 64-bit constant, probes each call with
-    `proj.emulate` against a synthetic `ntoskrnl.exe` PE32+ export table, and rewrites resolved
-    calls to `ptrtoint ptr @__karyo_iat_<ApiName> to i64`.
-    """
+    """Resolve 20-byte keyed API-hash lookups via `proj.emulate(..., input_case=...)` and rewrite via native IAT verb."""
     blocks = ir.blocks
-    by_pos: dict[tuple[int, int], karyo.IRInstruction] = {}
-    for bb in blocks:
-        for ins in bb.insts:
-            by_pos[(ins.bb_index, ins.inst_index)] = ins
+    by_pos = {(ins.bb_index, ins.inst_index): ins for bb in blocks for ins in bb.insts}
 
     ov = proj.overlay
-    fake_pe = _build_synthetic_pe("ntoskrnl.exe", NTOSKRNL_CANDIDATE_EXPORTS)
-    buf_va = 0x60000000
+    fake_pe = _build_synthetic_pe("ntoskrnl.exe", NTOSKRNL_EXPORTS)
     fake_mod = 0x70000000
-    n_exports = len(NTOSKRNL_CANDIDATE_EXPORTS)
+    n_exports = len(NTOSKRNL_EXPORTS)
 
     emu_cache: dict[tuple[int, bytes, int], str | None] = {}
     replacements: list[tuple[karyo.IRInstruction, str]] = []
-    resolved_hits: list[tuple[str, int, str]] = []  # (ssa_name, resolver_va, api_name)
+    resolved_hits: list[tuple[str, int, str]] = []
 
     for bb in blocks:
-        # Track latest constant bytes stored to `(base_key, byte_offset)` within this block.
         mem_bytes: dict[tuple[tuple[int, int] | str, int], int] = {}
         for ins in bb.insts:
             if ins.opcode == "store" and len(ins.operands) >= 2:
@@ -601,14 +530,14 @@ def resolve_eac_api_hashes(
 
             cache_key = (resolver_va, blob20, key_u64)
             if cache_key not in emu_cache:
-                ov_run = ov.clone()
-                ov_run.add_mutable(buf_va, blob20 + b"\x00" * 44, label="eac_hash_buf")
-                ov_run.add_mutable(fake_mod, fake_pe, label="fake_ntoskrnl")
+                ic = karyo.InputCase(
+                    args=[blob20 + b"\x00" * 44, key_u64, fake_mod, 0],
+                    mem={fake_mod: fake_pe},
+                )
                 try:
                     emu = proj.emulate(
                         resolver_va,
-                        regs={"rcx": buf_va, "rdx": key_u64, "r8": fake_mod, "r9": 0},
-                        overlay=ov_run,
+                        input_case=ic,
                         map_teb_peb=True,
                         stub_iat=True,
                         record_trace=False,
@@ -616,7 +545,7 @@ def resolve_eac_api_hashes(
                     )
                     rax = emu.final_regs.get("rax", 0)
                     if emu.halted_cleanly and (fake_mod + 0x2000) <= rax < (fake_mod + 0x2000 + n_exports):
-                        emu_cache[cache_key] = NTOSKRNL_CANDIDATE_EXPORTS[rax - (fake_mod + 0x2000)]
+                        emu_cache[cache_key] = NTOSKRNL_EXPORTS[rax - (fake_mod + 0x2000)]
                     else:
                         emu_cache[cache_key] = None
                 except Exception:
@@ -630,107 +559,16 @@ def resolve_eac_api_hashes(
     if not replacements:
         return []
 
-    # Apply in descending (bb_index, inst_index) order so erasing a CallInst never shifts earlier indices.
     for ins, api_name in sorted(replacements, key=lambda x: (x[0].bb_index, x[0].inst_index), reverse=True):
-        fresh_ins = dataclasses.replace(ins, ir_version=ir._version)
-        ir.replace_call_with_iat(fresh_ins, api_name)
-
+        ir.replace_call_with_iat(dataclasses.replace(ins, ir_version=ir._version), api_name)
     ir.run_passes("function(instcombine<no-verify-fixpoint>,dce)")
     return resolved_hits
-
-
-def split_cstack_misaligned_allocas(ir: karyo.LiftedIR) -> int:
-    """Byte-split remaining non-escaping small `%karyo_cstack.sroa.*` allocas so SROA promotes them."""
-    split_count = 0
-
-    def _rewrite(txt: str) -> str:
-        nonlocal split_count
-        allocas = set(re.findall(r"(%karyo_cstack\.sroa\.[^\s=]+)\s*=\s*alloca\s+\[(\d+)\s+x\s+i8\]", txt))
-        small_allocas = {name for name, sz in allocas if int(sz) <= 64}
-        if not small_allocas:
-            return txt
-        # Only split allocas that have zero ptrtoint / non-load/store/gep pointer escapes
-        safe_allocas: set[str] = set()
-        for name in small_allocas:
-            escaped = False
-            for l in txt.splitlines():
-                if f"ptr {name}" in l:
-                    s = l.strip()
-                    if not (s.startswith("store ") or " = load " in s or " = getelementptr " in s):
-                        escaped = True
-                        break
-            if not escaped:
-                safe_allocas.add(name)
-        if not safe_allocas:
-            return txt
-
-        out: list[str] = []
-        uid = 0
-        for line in txt.splitlines():
-            m = re.match(
-                r"^(\s*)(%[^\s=]+)\s*=\s*load\s+i(16|32|64),\s*ptr\s+(%karyo_cstack\.sroa\.[^\s,]+),\s*align\s+\d+",
-                line,
-            )
-            if m and any(m.group(4) == a or m.group(4).startswith(a + ".") for a in safe_allocas):
-                ind, dst, bws, ptr = m.groups()
-                bw = int(bws)
-                nb = bw // 8
-                uid += 1
-                prev = ""
-                for b in range(nb):
-                    p_b = ptr if b == 0 else f"%__bm_p_{uid}_{b}"
-                    if b > 0:
-                        out.append(f"{ind}{p_b} = getelementptr inbounds i8, ptr {ptr}, i64 {b}")
-                    ld, zx = f"%__bm_ld_{uid}_{b}", f"%__bm_zx_{uid}_{b}"
-                    out.append(f"{ind}{ld} = load i8, ptr {p_b}, align 1")
-                    out.append(f"{ind}{zx} = zext i8 {ld} to i{bw}")
-                    if b == 0:
-                        prev = zx
-                    else:
-                        sh = f"%__bm_sh_{uid}_{b}"
-                        out.append(f"{ind}{sh} = shl nuw i{bw} {zx}, {b * 8}")
-                        res = dst if b == nb - 1 else f"%__bm_or_{uid}_{b}"
-                        out.append(f"{ind}{res} = or disjoint i{bw} {prev}, {sh}")
-                        prev = res
-                continue
-            m = re.match(
-                r"^(\s*)store\s+i(16|32|64)\s+([^,]+),\s*ptr\s+(%karyo_cstack\.sroa\.[^\s,]+),\s*align\s+\d+",
-                line,
-            )
-            if m and any(m.group(4) == a or m.group(4).startswith(a + ".") for a in safe_allocas):
-                ind, bws, val, ptr = m.groups()
-                bw = int(bws)
-                nb = bw // 8
-                val = val.strip()
-                uid += 1
-                is_int = val.lstrip("-").isdigit()
-                iv = (int(val) & ((1 << bw) - 1)) if is_int else 0
-                for b in range(nb):
-                    p_b = ptr if b == 0 else f"%__bms_p_{uid}_{b}"
-                    if b > 0:
-                        out.append(f"{ind}{p_b} = getelementptr inbounds i8, ptr {ptr}, i64 {b}")
-                    if is_int:
-                        out.append(f"{ind}store i8 {(iv >> (b * 8)) & 0xFF}, ptr {p_b}, align 1")
-                    else:
-                        if b == 0:
-                            out.append(f"{ind}%__bms_tr_{uid}_{b} = trunc i{bw} {val} to i8")
-                        else:
-                            out.append(f"{ind}%__bms_sh_{uid}_{b} = lshr i{bw} {val}, {b * 8}")
-                            out.append(f"{ind}%__bms_tr_{uid}_{b} = trunc i{bw} %__bms_sh_{uid}_{b} to i8")
-                        out.append(f"{ind}store i8 %__bms_tr_{uid}_{b}, ptr {p_b}, align 1")
-                continue
-            out.append(line)
-        split_count = uid
-        return "\n".join(out) + "\n"
-
-    ir.apply_pass(_rewrite)
-    return split_count
 
 
 def main() -> None:
     sys.setrecursionlimit(20000)
     parser = argparse.ArgumentParser(
-        description="EasyAntiCheat (EAC) x64 DriverEntry devirtualizer using Karyo."
+        description="EasyAntiCheat (EAC) x64 DriverEntry devirtualizer built on Karyo's native APIs."
     )
     parser.add_argument("--binary", required=True, type=Path, help="Path to EAC PE32+ driver binary")
     parser.add_argument(
@@ -757,12 +595,12 @@ def main() -> None:
         shutil.rmtree(ws_path)
 
     t0 = time.perf_counter()
-    print(f"[*] Creating Karyo workspace at {ws_path} for {binary_path.name}...")
-    proj = karyo.create(binary_path, ws_path)
+    print(f"[*] Creating fast single-target Karyo workspace at {ws_path} for {binary_path.name}...")
+    proj = karyo.create(binary_path, ws_path, discover_functions=False)
 
     (text_lo, text_hi), (vm_lo, vm_hi), all_exec = find_exec_sections(proj)
     entry_va = args.func if args.func is not None else find_driver_entry_va(proj)
-    print(f"    Target func:   {entry_va:#x}")
+    print(f"    Target func:   {entry_va:#x} ({time.perf_counter() - t0:.2f}s startup)")
     print(f"    .text range:   [{text_lo:#x}, {text_hi:#x})")
     print(f"    Primary VM:    [{vm_lo:#x}, {vm_hi:#x})")
 
@@ -779,19 +617,17 @@ def main() -> None:
             sub_cache[va] = True
             return True
         insns = proj.disasm(va, max_insns=1)
-        res = bool(
+        is_sub = bool(
             insns
             and insns[0]["mnemonic"] == "jmp"
             and insns[0]["direct_target"] is not None
             and vm_lo <= insns[0]["direct_target"] < vm_hi
         )
-        sub_cache[va] = res
-        return res
+        sub_cache[va] = is_sub
+        return is_sub
 
     def call_boundary_fn(_state, target_va: int):
-        if is_external_sub(target_va):
-            return (f"sub_{target_va:x}", 4)
-        return None
+        return (f"sub_{target_va:x}", 4) if is_external_sub(target_va) else None
 
     def custom_key_fn(state, _next_addr: int, h: int) -> int:
         r12 = state.reg("r12")
@@ -831,15 +667,14 @@ def main() -> None:
     )
 
     scalar_opt = (
+        "function(simplifycfg),forward_alloca_loads,"
         "function(scalarizer,sroa,early-cse,sccp,gvn,correlated-propagation,"
         "jump-threading,instcombine<no-verify-fixpoint>,dse,adce,simplifycfg)"
     )
 
     res: karyo.ConcolicResult | None = None
     next_site_targets: dict[int, list[int]] | None = None
-    prev_ir_len = -1
-    prev_open_sites = -1
-    prev_from_sig: tuple[tuple[int, tuple[int, ...]], ...] | None = None
+    prev_sig: tuple[int, int, tuple[tuple[int, tuple[int, ...]], ...]] | None = None
 
     with proj.experiment("eac_devirt") as exp:
         for rnd in range(max(1, args.resolve_rounds)):
@@ -854,8 +689,6 @@ def main() -> None:
                     site_targets=next_site_targets,
                 )
 
-            # Unpack SLP vectors, fold EAC SplitMix64 opaque predicates (Stage 0 -> Stage 1)
-            # BEFORE running heavier algebraic passes like `mba_simplify`, then prune switches.
             res.ir.run_passes("function(scalarizer,instcombine<no-verify-fixpoint>,early-cse,dce)")
             res.ir.run_passes("cleanup_split_phis,partial_reg_cleanup")
 
@@ -890,9 +723,8 @@ def main() -> None:
                 f"folded_sm={f0}+{f1_total}, pruned_sw={pruned}, "
                 f"caps=(revisit={res.revisit_cap_hits},split={res.split_cap_hits},max={res.max_nodes_hits})"
             )
-            non_internal_rets = [rs for rs in res.ret_sites if rs.outcome != "internal_ret"]
-            if non_internal_rets:
-                for rs in non_internal_rets:
+            for rs in res.ret_sites:
+                if rs.outcome != "internal_ret":
                     delta_s = f"{rs.stack_top_delta:+#x}" if rs.stack_top_delta is not None else "sym"
                     tgt_s = f"{rs.target_va:#x}" if rs.target_va is not None else rs.target_expr_preview
                     print(
@@ -918,9 +750,10 @@ def main() -> None:
             if not site_targets:
                 print("    No new site targets harvested; stopping.")
                 for s in res.jump_indirect_sites[:10]:
+                    tv_s = f" two_vals={tuple(hex(v) for v in s.two_vals)}" if s.two_vals else ""
                     print(
-                        f"    [open] site={s.site_id} bb={s.block_name} from={s.from_va:#x} "
-                        f"vpc={s.vpc:#x} rsp={s.rsp:#x} tgt={s.target_ssa_name}"
+                        f"    [open] site={s.site_id} from={s.from_va:#x} kind={s.target_kind}{tv_s} "
+                        f"expr={s.target_expr_preview[:90]}"
                     )
                 break
 
@@ -933,37 +766,36 @@ def main() -> None:
                     for sid, tgts in site_targets.items()
                 )
             )
-            if len(ir_lines) == prev_ir_len and open_sites == prev_open_sites and from_sig == prev_from_sig:
-                print("    Converged (plateau reached on loop-back site); stopping.")
+            cur_sig = (len(ir_lines), open_sites, from_sig)
+            if cur_sig == prev_sig:
+                print("    Converged (plateau reached); stopping.")
                 break
-            prev_ir_len = len(ir_lines)
-            prev_open_sites = open_sites
-            prev_from_sig = from_sig
+            prev_sig = cur_sig
             next_site_targets = site_targets
 
         assert res is not None
+        # Final O3 + SplitMix64 + native overlapping-alloca splitting + MBA + bounded CoBRA + API IAT resolution
         res.ir.run_passes("default<O3>,function(scalarizer,instcombine<no-verify-fixpoint>,early-cse,dce,simplifycfg)")
         for _ in range(3):
-            f_post = fold_eac_splitmix_predicates(res.ir, proj.image_base, vm_hi, allow_phi_taint=True)
-            if f_post == 0:
+            if fold_eac_splitmix_predicates(res.ir, proj.image_base, vm_hi, allow_phi_taint=True) == 0:
                 break
             res.ir.run_passes(scalar_opt)
+
         res.ir.run_passes("cleanup_split_phis,partial_reg_cleanup")
-        if res.ir.split_overlapping_allocas():
+        n_split = res.ir.split_overlapping_allocas()
+        if n_split:
+            print(f"    [+] Split {n_split} overlapping i128/<2 x i64> alloca op(s) -> SROA")
             res.ir.run_passes(scalar_opt)
-        # Try promoting remaining misaligned small cstack allocas; keep only if return paths stay intact
-        had_ret = "  ret i64" in res.ir.text
-        saved_ir_text = res.ir.text
-        if split_cstack_misaligned_allocas(res.ir):
-            res.ir.run_passes(scalar_opt)
-            if had_ret and "  ret i64" not in res.ir.text:
-                res.ir = karyo.module_from_ir(saved_ir_text, arch="x86_64", entry_va=entry_va)
-            else:
-                res.ir.run_passes("cleanup_split_phis,partial_reg_cleanup")
+
         for _ in range(2):
             res.ir.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)")
         if res.ir.prune_covered_switches():
             res.ir.run_passes("function(simplifycfg,adce,dce)")
+
+        n_cobra = res.ir.cobra_simplify(verify_z3=True, max_vars=4, min_ast_size=5, total_timeout_ms=5000, max_exprs=200)
+        if n_cobra:
+            print(f"    [+] CoBRA simplified {n_cobra} MBA root(s)")
+            res.ir.run_passes("function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)")
 
         n_canon = res.ir.canonicalize_constant_calls([(text_lo, vm_hi)])
         if n_canon:
