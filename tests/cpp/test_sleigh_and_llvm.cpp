@@ -16,13 +16,7 @@ TEST(SleighLLVMTest, MBACollapsesToSingleAddAndEmitsCoff) {
   //   add rax, r10         (4c 01 d0)
   //   ret                  (c3)
   std::vector<uint8_t> mba_add = {
-      0x48, 0x89, 0xC8,
-      0x48, 0x31, 0xD0,
-      0x49, 0x89, 0xCA,
-      0x49, 0x21, 0xD2,
-      0x49, 0xD1, 0xE2,
-      0x4C, 0x01, 0xD0,
-      0xC3,
+      0x48, 0x89, 0xC8, 0x48, 0x31, 0xD0, 0x49, 0x89, 0xCA, 0x49, 0x21, 0xD2, 0x49, 0xD1, 0xE2, 0x4C, 0x01, 0xD0, 0xC3,
   };
 
   karyo::OverlayMap ov;
@@ -73,9 +67,7 @@ TEST(SleighLLVMTest, OverlayConstantFoldingEliminatesMemoryLoad) {
   //   0x140001007: xor rax, rcx            (48 31 c8)
   //   0x14000100a: ret                     (c3)
   std::vector<uint8_t> code = {
-      0x48, 0x8B, 0x05, 0xF9, 0x0F, 0x00, 0x00,
-      0x48, 0x31, 0xC8,
-      0xC3,
+      0x48, 0x8B, 0x05, 0xF9, 0x0F, 0x00, 0x00, 0x48, 0x31, 0xC8, 0xC3,
   };
   // Constant key 0x1122334455667788 at 0x140002000
   std::vector<uint8_t> key = {0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11};
@@ -97,8 +89,7 @@ TEST(SleighLLVMTest, OverlayConstantFoldingEliminatesMemoryLoad) {
   ASSERT_TRUE(mod->verify(&err)) << err;
   EXPECT_EQ(mod->metrics().load_count, 0u) << mod->to_ir_string();
   // 0x1122334455667788 == 1234605616436508552 decimal
-  EXPECT_NE(mod->to_ir_string().find("1234605616436508552"), std::string::npos)
-      << mod->to_ir_string();
+  EXPECT_NE(mod->to_ir_string().find("1234605616436508552"), std::string::npos) << mod->to_ir_string();
 }
 
 TEST(SleighLLVMTest, X86_32BitLiftAndCoffEmit) {
@@ -118,4 +109,45 @@ TEST(SleighLLVMTest, X86_32BitLiftAndCoffEmit) {
   ASSERT_GT(coff.size(), 64u);
   uint16_t machine = static_cast<uint16_t>(coff[0]) | (static_cast<uint16_t>(coff[1]) << 8);
   EXPECT_EQ(machine, 0x014Cu);  // IMAGE_FILE_MACHINE_I386
+}
+
+TEST(SleighLLVMTest, BitscanNormalizationEliminatesIntraInsnLoops) {
+  karyo::SleighEngine sleigh(karyo::Arch::X86_64);
+  const std::vector<std::pair<std::string, std::vector<uint8_t>>> cases = {
+      {"bsf64", {0x48, 0x0F, 0xBC, 0xC1}},
+      {"bsf32", {0x0F, 0xBC, 0xC1}},
+      {"bsf16", {0x66, 0x0F, 0xBC, 0xC1}},
+      {"bsr64", {0x48, 0x0F, 0xBD, 0xC1}},
+      {"bsr32", {0x0F, 0xBD, 0xC1}},
+      {"bsr16", {0x66, 0x0F, 0xBD, 0xC1}},
+      {"tzcnt64", {0xF3, 0x48, 0x0F, 0xBC, 0xC1}},
+      {"tzcnt32", {0xF3, 0x0F, 0xBC, 0xC1}},
+      {"tzcnt16", {0x66, 0xF3, 0x0F, 0xBC, 0xC1}},
+  };
+  for (const auto& [name, bytes] : cases) {
+    karyo::OverlayMap ov;
+    ov.add_region(0x140001000ULL, bytes, karyo::MemoryMutability::Constant);
+    auto insn = sleigh.lift_insn(ov, 0x140001000ULL);
+    bool has_branch = false;
+    bool has_lzcount = false;
+    std::ostringstream dump;
+    for (size_t i = 0; i < insn.ops.size(); ++i) {
+      const auto& op = insn.ops[i];
+      const char* nm = karyo::SleighEngine::opcode_name(op.opcode);
+      if (std::string(nm) == "BRANCH" || std::string(nm) == "CBRANCH") has_branch = true;
+      if (std::string(nm) == "LZCOUNT") has_lzcount = true;
+      dump << "  " << i << ": " << nm;
+      if (op.output) {
+        dump << " out=(" << static_cast<int>(op.output->space) << ":" << std::hex << op.output->offset << ":"
+             << std::dec << op.output->size << ")";
+      }
+      for (const auto& in : op.inputs) {
+        dump << " in=(" << static_cast<int>(in.space) << ":" << std::hex << in.offset << ":" << std::dec << in.size
+             << ")";
+      }
+      dump << "\n";
+    }
+    EXPECT_FALSE(has_branch) << name << " still has intra-insn branch:\n" << dump.str();
+    EXPECT_TRUE(has_lzcount) << name << " missing LZCOUNT:\n" << dump.str();
+  }
 }

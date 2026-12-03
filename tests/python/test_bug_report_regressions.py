@@ -1,0 +1,213 @@
+"""Regression tests for TwoVal propagation, bit-scan normalization, split stack arrays,
+moved .pdata directories, and __security_check_cookie auto-detection."""
+
+from __future__ import annotations
+
+import struct
+from pathlib import Path
+
+import karyo
+from karyo import CallBoundarySpec, ConcolicConfig, InputCase
+from test_concolic_soundness_and_effects import _build_pe64_with_load_config_cookie
+from test_phase2_patching_e2e import build_pe64
+from test_phase4_vm_devirt_e2e import build_pe64_three_sections
+
+
+def test_twoval_propagates_across_spilled_copies_and_nand(tmp_path: Path) -> None:
+    """Two-valued tags survive binary ops on distinct spilled/reloaded copies (e.g. NAND)."""
+    # Target table in .rdata at 0x140002000: [0x140001060, 0x140001068]
+    target0 = 0x140001060
+    target1 = 0x140001068
+    rdata = struct.pack("<QQ", target0, target1)
+
+    text = bytearray()
+    text += bytes([0x48, 0x83, 0xEC, 0x28])              # sub rsp, 0x28
+    # cmp ecx, edx; sete al; movzx eax, al; shl eax, 31; or eax, 0x7fffffff
+    # -> eax is TwoVal {0x7fffffff, 0xffffffff}
+    text += bytes([0x39, 0xD1])                          # cmp ecx, edx
+    text += bytes([0x0F, 0x94, 0xC0])                    # sete al
+    text += bytes([0x0F, 0xB6, 0xC0])                    # movzx eax, al
+    text += bytes([0xC1, 0xE0, 0x1F])                    # shl eax, 31
+    text += bytes([0x0D, 0xFF, 0xFF, 0xFF, 0x7F])        # or eax, 0x7fffffff
+    # Spill to two distinct stack slots and reload into eax and edx (distinct IR values!)
+    text += bytes([0x89, 0x44, 0x24, 0x08])              # mov [rsp+8], eax
+    text += bytes([0x89, 0x44, 0x24, 0x0C])              # mov [rsp+12], eax
+    text += bytes([0x8B, 0x44, 0x24, 0x08])              # mov eax, [rsp+8]
+    text += bytes([0x8B, 0x54, 0x24, 0x0C])              # mov edx, [rsp+12]
+    # NAND(eax, edx): and eax, edx; not eax -> TwoVal {0x00000000, 0x80000000}
+    text += bytes([0x21, 0xD0])                          # and eax, edx
+    text += bytes([0xF7, 0xD0])                          # not eax
+    # shr eax, 28 -> TwoVal {0, 8} (32-bit write zero-extends rax)
+    text += bytes([0xC1, 0xE8, 0x1C])                    # shr eax, 28
+    # Load target from [0x140002000 + rax] and jump to it
+    text += bytes([0x48, 0xB9]) + struct.pack("<Q", 0x140002000)  # mov rcx, 0x140002000
+    text += bytes([0x48, 0x8B, 0x04, 0x01])              # mov rax, [rcx + rax]
+    text += bytes([0x48, 0x83, 0xC4, 0x28])              # add rsp, 0x28
+    text += bytes([0xFF, 0xE0])                          # jmp rax
+
+    assert len(text) <= 0x60
+    text += b"\xCC" * (0x60 - len(text))
+    # 0x140001060: return 111
+    text += bytes([0xB8, 111, 0, 0, 0, 0xC3, 0xCC, 0xCC])
+    # 0x140001068: return 222
+    text += bytes([0xB8, 222, 0, 0, 0, 0xC3])
+
+    pe_path = tmp_path / "twoval_nand.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), rdata, b"\x00" * 64))
+    proj = karyo.create(pe_path, tmp_path / "ws")
+    fn = proj.func(proj.entry_point)
+    with proj.experiment("twoval_nand") as exp:
+        rep = fn.explore_concolic(optimize=True, fork_on_setcc=True)
+        assert len(rep.unresolved_sites) == 0, f"Unexpected unresolved sites: {rep.unresolved_sites}"
+        assert rep.vm_exits == 2
+        assert "karyo.jump_indirect" not in rep.ir.text
+
+        inputs = [
+            InputCase(args=[5, 5, 0, 0]),
+            InputCase(args=[5, 6, 0, 0]),
+            InputCase(args=[0, 0, 0, 0]),
+            InputCase(args=[42, 99, 0, 0]),
+        ]
+        eq = exp.verify_by_emulation(fn, inputs=inputs)
+        assert eq.passed, f"Differential mismatch: {eq.reason}"
+
+
+def test_symbolic_bsf_bsr_tzcnt_lower_branchless_and_match_unicorn(tmp_path: Path) -> None:
+    """Symbolic bsf/bsr/tzcnt lower without hitting symbolic_intra_loop and match Unicorn."""
+    cases = [
+        ("bsf64", bytes.fromhex("480fbcc1c3"), [1, 2, 8, 0x1000, 1 << 63, 0x123400]),
+        ("bsr64", bytes.fromhex("480fbdc1c3"), [1, 2, 8, 0x1000, 1 << 63, 0x123400]),
+        # Unicorn's default CPU lacks BMI1 and executes F3 0F BC as `rep bsf` on zero;
+        # test non-zero inputs differentially against Unicorn and check zero-input = bitwidth below.
+        ("tzcnt64", bytes.fromhex("f3480fbcc1c3"), [1, 2, 8, 0x1000, 1 << 63, 0x123400]),
+        ("bsf32", bytes.fromhex("0fbcc1c3"), [1, 4, 0x80000000, 0x100020]),
+        ("bsr32", bytes.fromhex("0fbdc1c3"), [1, 4, 0x80000000, 0x100020]),
+        ("tzcnt32", bytes.fromhex("f30fbcc1c3"), [1, 4, 0x80000000, 0x100020]),
+        ("bsf64_zf", bytes.fromhex("480fbcc10f94c00fb6c0c3"), [0, 1, 0x80]),
+    ]
+    for name, code, vals in cases:
+        sub = tmp_path / name
+        sub.mkdir()
+        pe_path = sub / f"{name}.exe"
+        pe_path.write_bytes(build_pe64(code))
+        proj = karyo.create(pe_path, sub / "ws")
+        fn = proj.func(proj.entry_point)
+        with proj.experiment(name) as exp:
+            rep = fn.explore_concolic(optimize=True)
+            assert len(rep.unresolved_sites) == 0, f"{name}: {rep.unresolved_sites}"
+            assert rep.vm_exits == 1, f"{name}: exits={rep.vm_exits}"
+            assert "karyo.intrinsic.unexplored" not in rep.ir.text, f"{name}:\n{rep.ir.text}"
+
+            inputs = [InputCase(args=[x, 0, 0, 0]) for x in vals]
+            eq = exp.verify_by_emulation(fn, inputs=inputs)
+            assert eq.passed, f"{name} differential mismatch: {eq.reason}"
+
+            if name in ("tzcnt64", "tzcnt32"):
+                expected_zero = 64 if name == "tzcnt64" else 32
+                zero_eq = exp.verify_by_emulation(fn, inputs=[InputCase(args=[0, 0, 0, 0])])
+                assert zero_eq.results[0].actual_ret == expected_zero
+
+
+def test_stack_array_split_across_block_boundary_preserves_stores(tmp_path: Path) -> None:
+    """Indexed stack load in a later block preserves concrete stack stores and matches Unicorn."""
+    code = bytes([
+        0x48, 0x83, 0xEC, 0x28,              # sub rsp, 0x28
+        0x89, 0x54, 0x24, 0x08,              # mov [rsp+8], edx   (t[0] = a)
+        0x44, 0x89, 0x44, 0x24, 0x0C,        # mov [rsp+12], r8d  (t[1] = b)
+        0xC7, 0x44, 0x24, 0x10, 7, 0, 0, 0,  # mov dword [rsp+16], 7
+        0xC7, 0x44, 0x24, 0x14, 9, 0, 0, 0,  # mov dword [rsp+20], 9
+        0x83, 0xE1, 0x03,                    # and ecx, 3
+        0xEB, 0x01, 0x90,                    # jmp +1; nop (block boundary)
+        0x8B, 0x44, 0x8C, 0x08,              # mov eax, [rsp + rcx*4 + 8]
+        0x48, 0x83, 0xC4, 0x28,              # add rsp, 0x28
+        0xC3,                                # ret
+    ])
+    pe_path = tmp_path / "stack_split.exe"
+    pe_path.write_bytes(build_pe64(code))
+    proj = karyo.create(pe_path, tmp_path / "ws")
+    fn = proj.func(proj.entry_point)
+    with proj.experiment("stack_split") as exp:
+        rep = fn.explore_concolic(optimize=True)
+        assert len(rep.unresolved_sites) == 0, f"Unexpected unresolved sites: {rep.unresolved_sites}"
+        assert "addrspace(1)" not in rep.ir.text, f"Unpromoted stack access:\n{rep.ir.text}"
+
+        inputs = [InputCase(args=[i, 101, 202, 0]) for i in (0, 1, 2, 3, 4, 7)]
+        eq = exp.verify_by_emulation(fn, inputs=inputs)
+        assert eq.passed, f"Differential mismatch: {eq.reason}"
+
+
+def test_pdata_prefers_moved_exception_directory_over_corrupt_pdata_section(tmp_path: Path) -> None:
+    """When EXCEPTION_TABLE points outside a corrupt .pdata section, parse the directory."""
+    # Put a valid RUNTIME_FUNCTION table in .rdata (RVA 0x2000), and garbage in the 3rd section
+    # renamed to `.pdata` (RVA 0x3000), then point EXCEPTION_TABLE at RVA 0x2000.
+    valid_table = struct.pack("<III", 0x1000, 0x1020, 0x2080) + struct.pack("<III", 0, 0, 0)
+    rdata = valid_table + b"\x00" * (0x200 - len(valid_table))
+    garbage_pdata = struct.pack("<III", 0x66C39C18, 0x30DD27A4, 0xAF4E7F47) + b"\x00" * 52
+    pe = bytearray(build_pe64_three_sections(b"\x90" * 0x20 + b"\xC3", rdata, garbage_pdata))
+
+    pe_off = struct.unpack_from("<I", pe, 0x3C)[0]
+    dd_off = pe_off + 24 + 112  # OptionalHeader64 DataDirectory[0]
+    struct.pack_into("<II", pe, dd_off + 3 * 8, 0x2000, 24)  # EXCEPTION_TABLE -> .rdata
+
+    # Rename the 3rd section (`.data`) to `.pdata`
+    num_secs = struct.unpack_from("<H", pe, pe_off + 6)[0]
+    opt_sz = struct.unpack_from("<H", pe, pe_off + 20)[0]
+    sec_off = pe_off + 24 + opt_sz
+    renamed = False
+    for i in range(num_secs):
+        so = sec_off + i * 40
+        if bytes(pe[so : so + 8]).rstrip(b"\x00") == b".data":
+            pe[so : so + 8] = b".pdata\x00\x00"
+            renamed = True
+            break
+    assert renamed
+
+    pe_path = tmp_path / "moved_pdata.exe"
+    pe_path.write_bytes(bytes(pe))
+    proj = karyo.create(pe_path, tmp_path / "ws")
+
+    assert len(proj.pdata_entries) == 1
+    assert proj.pdata_entries[0].start_va == proj.image_base + 0x1000
+    assert proj.pdata_entries[0].end_va == proj.image_base + 0x1020
+
+
+def test_security_check_cookie_auto_detected_preserves_rax(tmp_path: Path) -> None:
+    """MSVC __security_check_cookie is auto-detected from security_cookie_va and preserves RAX."""
+    text = bytearray()
+    text += bytes([0x48, 0x83, 0xEC, 0x28])        # sub rsp, 0x28
+    text += bytes([0x48, 0x8D, 0x04, 0x11])        # lea rax, [rcx + rdx]
+    text += bytes([0xB9, 0x78, 0x56, 0x34, 0x12])  # mov ecx, 0x12345678
+    call_pos = len(text)
+    rel32 = 0x100 - (call_pos + 5)
+    text += bytes([0xE8]) + struct.pack("<i", rel32)  # call 0x140001100
+    text += bytes([0x48, 0x83, 0xC4, 0x28])        # add rsp, 0x28
+    text += bytes([0xC3])                          # ret
+
+    text += b"\xCC" * (0x100 - len(text))
+    # 0x140001100 (__security_check_cookie):
+    #   cmp rcx, [rip + disp32]  -> 0x140003000 (security_cookie_va)
+    #   jne +1
+    #   ret
+    #   int 29h
+    cookie_va = 0x140003000
+    disp = cookie_va - (0x140001100 + 7)
+    text += bytes([0x48, 0x3B, 0x0D]) + struct.pack("<i", disp)
+    text += bytes([0x75, 0x01])
+    text += bytes([0xC3])
+    text += bytes([0xCD, 0x29])
+
+    pe_path = tmp_path / "sec_cookie_check.exe"
+    pe_path.write_bytes(_build_pe64_with_load_config_cookie(bytes(text)))
+    proj = karyo.create(pe_path, tmp_path / "ws")
+    assert proj.security_cookie_va == cookie_va
+
+    fn = proj.func(proj.entry_point)
+    cfg = ConcolicConfig(
+        optimize=True,
+        call_boundary=CallBoundarySpec(native_call_ranges=[(0x140001100, 0x140001120)]),
+    )
+    rep = fn.explore_concolic(cfg)
+
+    assert len(rep.unresolved_sites) == 0, f"Unexpected unresolved sites: {rep.unresolved_sites}"
+    assert "__karyo_va_140001100" not in rep.ir.text, f"Cookie check was not treated as RAX-preserving:\n{rep.ir.text}"
+    assert "add i64" in rep.ir.text, f"Expected rax = rcx + rdx to survive:\n{rep.ir.text}"

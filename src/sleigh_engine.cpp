@@ -95,6 +95,297 @@ class KaryoPcodeEmit final : public ghidra::PcodeEmit {
   std::vector<PCodeOp>& out_;
 };
 
+int64_t rel_pcode_delta(const PCodeVarnode& vn) {
+  if (vn.size == 4) return static_cast<int32_t>(vn.offset);
+  if (vn.size == 2) return static_cast<int16_t>(vn.offset);
+  if (vn.size == 1) return static_cast<int8_t>(vn.offset);
+  return static_cast<int64_t>(vn.offset);
+}
+
+bool is_const_val(const PCodeVarnode& vn, uint64_t val) {
+  return vn.space == VarnodeSpace::Const && vn.offset == val;
+}
+
+/// Normalize SLEIGH's bit-by-bit intra-instruction loops for `bsf`, `bsr`, and `tzcnt` into
+/// branchless pure P-Code using `CPUI_LZCOUNT`, preserving all surrounding SLEIGH flag writes,
+/// memory loads, and partial/32-bit register writes.
+void normalize_bitscan_loops(PCodeInsn& insn) {
+  auto& ops = insn.ops;
+  if (ops.size() < 6) return;
+
+  // Locate a unique backward relative CPUI_BRANCH.
+  int64_t back_idx = -1;
+  int64_t loop_idx = -1;
+  for (size_t i = 0; i < ops.size(); ++i) {
+    if (ops[i].opcode == ghidra::CPUI_BRANCH && !ops[i].inputs.empty() &&
+        ops[i].inputs[0].space == VarnodeSpace::Const) {
+      int64_t target = static_cast<int64_t>(i) + rel_pcode_delta(ops[i].inputs[0]);
+      if (target >= 0 && target < static_cast<int64_t>(i)) {
+        if (back_idx >= 0) return;  // More than one backward branch
+        back_idx = static_cast<int64_t>(i);
+        loop_idx = target;
+      }
+    }
+  }
+  if (back_idx < 0 || loop_idx < 0) return;
+
+  const int64_t done_idx = back_idx + 1;
+
+  // Require an exit CBRANCH inside [loop_idx, back_idx) targeting `done_idx`.
+  int64_t exit_cb_idx = -1;
+  for (int64_t i = loop_idx; i < back_idx; ++i) {
+    if (ops[i].opcode == ghidra::CPUI_CBRANCH && ops[i].inputs.size() >= 2 &&
+        ops[i].inputs[0].space == VarnodeSpace::Const) {
+      int64_t target = i + rel_pcode_delta(ops[i].inputs[0]);
+      if (target == done_idx) {
+        if (exit_cb_idx >= 0) return;
+        exit_cb_idx = i;
+      } else {
+        return;  // Unexpected branch inside loop
+      }
+    }
+  }
+  if (exit_cb_idx < 0) return;
+
+  enum class ScanKind { None, Bsf, Bsr, Tzcnt };
+  ScanKind kind = ScanKind::None;
+  PCodeVarnode counter_vn{};
+  PCodeVarnode src_vn{};
+
+  // Pattern A (BSF):
+  //   t1 = INT_RIGHT(src, u)
+  //   t2 = INT_AND(t1, 1)
+  //   ... exit CBRANCH on (t2 != 0) -> done_idx
+  //   u = INT_ADD(u, 1)
+  //   BRANCH -> loop_idx
+  for (int64_t i = loop_idx; i < exit_cb_idx && kind == ScanKind::None; ++i) {
+    if (ops[i].opcode == ghidra::CPUI_INT_RIGHT && ops[i].output && ops[i].inputs.size() == 2) {
+      const PCodeVarnode& cand_src = ops[i].inputs[0];
+      const PCodeVarnode& u = ops[i].inputs[1];
+      const PCodeVarnode& shifted = *ops[i].output;
+      if (u.size != 2 && u.size != 4 && u.size != 8) continue;
+      if (cand_src.size != u.size) continue;
+      bool found_and1 = false;
+      for (int64_t j = i + 1; j < exit_cb_idx; ++j) {
+        if (ops[j].opcode == ghidra::CPUI_INT_AND && ops[j].inputs.size() == 2 &&
+            ((ops[j].inputs[0] == shifted && is_const_val(ops[j].inputs[1], 1)) ||
+             (ops[j].inputs[1] == shifted && is_const_val(ops[j].inputs[0], 1)))) {
+          found_and1 = true;
+          break;
+        }
+      }
+      bool found_inc = false;
+      for (int64_t j = exit_cb_idx + 1; j < back_idx; ++j) {
+        if (ops[j].opcode == ghidra::CPUI_INT_ADD && ops[j].output && *ops[j].output == u &&
+            ops[j].inputs.size() == 2 &&
+            ((ops[j].inputs[0] == u && is_const_val(ops[j].inputs[1], 1)) ||
+             (ops[j].inputs[1] == u && is_const_val(ops[j].inputs[0], 1)))) {
+          found_inc = true;
+          break;
+        }
+      }
+      if (found_and1 && found_inc) {
+        kind = ScanKind::Bsf;
+        counter_vn = u;
+        src_vn = cand_src;
+      }
+    }
+  }
+
+  // Pattern B (BSR):
+  //   t1 = INT_RIGHT(src, u)
+  //   ... exit CBRANCH on (t1 != 0) -> done_idx
+  //   u = INT_SUB(u, 1)  [or INT_ADD(u, -1)]
+  //   BRANCH -> loop_idx
+  for (int64_t i = loop_idx; i < exit_cb_idx && kind == ScanKind::None; ++i) {
+    if (ops[i].opcode == ghidra::CPUI_INT_RIGHT && ops[i].output && ops[i].inputs.size() == 2) {
+      const PCodeVarnode& cand_src = ops[i].inputs[0];
+      const PCodeVarnode& u = ops[i].inputs[1];
+      if (u.size != 2 && u.size != 4 && u.size != 8) continue;
+      if (cand_src.size != u.size) continue;
+      uint64_t all_ones = (u.size == 8) ? ~0ULL : ((1ULL << (u.size * 8)) - 1ULL);
+      bool found_dec = false;
+      for (int64_t j = exit_cb_idx + 1; j < back_idx; ++j) {
+        if (ops[j].output && *ops[j].output == u && ops[j].inputs.size() == 2) {
+          if (ops[j].opcode == ghidra::CPUI_INT_SUB && ops[j].inputs[0] == u && is_const_val(ops[j].inputs[1], 1)) {
+            found_dec = true;
+            break;
+          }
+          if (ops[j].opcode == ghidra::CPUI_INT_ADD &&
+              ((ops[j].inputs[0] == u && is_const_val(ops[j].inputs[1], all_ones)) ||
+               (ops[j].inputs[1] == u && is_const_val(ops[j].inputs[0], all_ones)))) {
+            found_dec = true;
+            break;
+          }
+        }
+      }
+      if (found_dec) {
+        kind = ScanKind::Bsr;
+        counter_vn = u;
+        src_vn = cand_src;
+      }
+    }
+  }
+
+  // Pattern C (TZCNT):
+  //   t0 = INT_AND(u2, 1)
+  //   ... exit CBRANCH on (t0 != 0) -> done_idx
+  //   u = INT_ADD(u, 1)
+  //   t2 = INT_RIGHT(u2, 1)
+  //   u2 = INT_OR(t2, 1 << (bw - 1))
+  //   BRANCH -> loop_idx
+  for (int64_t i = loop_idx; i < exit_cb_idx && kind == ScanKind::None; ++i) {
+    if (ops[i].opcode == ghidra::CPUI_INT_AND && ops[i].output && ops[i].inputs.size() == 2 &&
+        (is_const_val(ops[i].inputs[1], 1) || is_const_val(ops[i].inputs[0], 1))) {
+      const PCodeVarnode& u2 = is_const_val(ops[i].inputs[1], 1) ? ops[i].inputs[0] : ops[i].inputs[1];
+      if (u2.size != 2 && u2.size != 4 && u2.size != 8) continue;
+      const uint64_t msb = 1ULL << (u2.size * 8 - 1);
+      bool found_shift_or = false;
+      bool found_inc = false;
+      PCodeVarnode cand_u{};
+      for (int64_t j = exit_cb_idx + 1; j < back_idx; ++j) {
+        if (ops[j].opcode == ghidra::CPUI_INT_ADD && ops[j].output && ops[j].inputs.size() == 2 &&
+            ops[j].output->size == u2.size &&
+            ((*ops[j].output == ops[j].inputs[0] && is_const_val(ops[j].inputs[1], 1)) ||
+             (*ops[j].output == ops[j].inputs[1] && is_const_val(ops[j].inputs[0], 1)))) {
+          cand_u = *ops[j].output;
+          found_inc = true;
+        }
+        if (ops[j].opcode == ghidra::CPUI_INT_OR && ops[j].output && *ops[j].output == u2 &&
+            ops[j].inputs.size() == 2 && (is_const_val(ops[j].inputs[1], msb) || is_const_val(ops[j].inputs[0], msb))) {
+          found_shift_or = true;
+        }
+      }
+      if (found_inc && found_shift_or) {
+        kind = ScanKind::Tzcnt;
+        counter_vn = cand_u;
+        src_vn = u2;
+      }
+    }
+  }
+
+  if (kind == ScanKind::None) return;
+
+  // Include an immediately-preceding early-exit `CBRANCH -> done_idx` (e.g. `if (src == 0) goto done`)
+  // in the replaced region so the normalized instruction is completely branchless.
+  int64_t rep_start = loop_idx;
+  if (rep_start > 0 && ops[rep_start - 1].opcode == ghidra::CPUI_CBRANCH && ops[rep_start - 1].inputs.size() >= 2 &&
+      ops[rep_start - 1].inputs[0].space == VarnodeSpace::Const &&
+      (rep_start - 1) + rel_pcode_delta(ops[rep_start - 1].inputs[0]) == done_idx) {
+    --rep_start;
+  }
+
+  // Ensure no other relative branches jump into [rep_start, back_idx].
+  for (size_t i = 0; i < ops.size(); ++i) {
+    if (static_cast<int64_t>(i) >= rep_start && static_cast<int64_t>(i) <= back_idx) continue;
+    if ((ops[i].opcode == ghidra::CPUI_BRANCH || ops[i].opcode == ghidra::CPUI_CBRANCH) && !ops[i].inputs.empty() &&
+        ops[i].inputs[0].space == VarnodeSpace::Const) {
+      int64_t target = static_cast<int64_t>(i) + rel_pcode_delta(ops[i].inputs[0]);
+      if (target >= rep_start && target <= back_idx) return;
+    }
+  }
+
+  // Allocate fresh Unique varnode offsets disjoint from any existing unique varnodes in `ops`.
+  uint64_t next_uniq = 0x10000000ULL;
+  auto bump_uniq = [&](const PCodeVarnode& vn) {
+    if (vn.space == VarnodeSpace::Unique) {
+      uint64_t end = (vn.offset + vn.size + 15ULL) & ~15ULL;
+      if (end > next_uniq) next_uniq = end;
+    }
+  };
+  for (const auto& op : ops) {
+    if (op.output) bump_uniq(*op.output);
+    for (const auto& in : op.inputs)
+      bump_uniq(in);
+  }
+  auto mk_uniq = [&](uint32_t sz) -> PCodeVarnode {
+    PCodeVarnode vn;
+    vn.space = VarnodeSpace::Unique;
+    vn.offset = next_uniq;
+    vn.size = sz;
+    next_uniq += (sz + 15ULL) & ~15ULL;
+    return vn;
+  };
+  auto mk_const = [](uint64_t val, uint32_t sz) -> PCodeVarnode {
+    PCodeVarnode vn;
+    vn.space = VarnodeSpace::Const;
+    vn.offset = val;
+    vn.size = sz;
+    return vn;
+  };
+
+  const uint32_t sz = counter_vn.size;
+  const uint64_t bw = static_cast<uint64_t>(sz) * 8ULL;
+  std::vector<PCodeOp> repl;
+  auto emit_op = [&](ghidra::OpCode opc, PCodeVarnode out, std::vector<PCodeVarnode> ins) {
+    PCodeOp op;
+    op.opcode = static_cast<uint32_t>(opc);
+    op.output = std::move(out);
+    op.inputs = std::move(ins);
+    repl.push_back(std::move(op));
+  };
+
+  // Compute raw bit index (for non-zero input) via CPUI_LZCOUNT:
+  //   BSR:   (bw - 1) - lzcount(src)
+  //   BSF/TZCNT: (bw - 1) - lzcount(src & -src)
+  PCodeVarnode lz_in = src_vn;
+  if (kind == ScanKind::Bsf || kind == ScanKind::Tzcnt) {
+    PCodeVarnode neg_src = mk_uniq(sz);
+    PCodeVarnode lsb = mk_uniq(sz);
+    emit_op(ghidra::CPUI_INT_2COMP, neg_src, {src_vn});
+    emit_op(ghidra::CPUI_INT_AND, lsb, {src_vn, neg_src});
+    lz_in = lsb;
+  }
+  PCodeVarnode lz = mk_uniq(sz);
+  PCodeVarnode idx = mk_uniq(sz);
+  emit_op(ghidra::CPUI_LZCOUNT, lz, {lz_in});
+  emit_op(ghidra::CPUI_INT_SUB, idx, {mk_const(bw - 1, sz), lz});
+
+  // Branchless zero-input handling matching SLEIGH semantics:
+  //   BSF:   src == 0 ? 0      : idx
+  //   BSR:   src == 0 ? bw - 1 : idx
+  //   TZCNT: src == 0 ? bw     : idx
+  PCodeVarnode is_zero = mk_uniq(1);
+  PCodeVarnode is_zero_ext = mk_uniq(sz);
+  PCodeVarnode zmask = mk_uniq(sz);
+  PCodeVarnode nzmask = mk_uniq(sz);
+  PCodeVarnode nz_part = mk_uniq(sz);
+  emit_op(ghidra::CPUI_INT_EQUAL, is_zero, {src_vn, mk_const(0, sz)});
+  emit_op(ghidra::CPUI_INT_ZEXT, is_zero_ext, {is_zero});
+  emit_op(ghidra::CPUI_INT_2COMP, zmask, {is_zero_ext});
+  emit_op(ghidra::CPUI_INT_NEGATE, nzmask, {zmask});
+  emit_op(ghidra::CPUI_INT_AND, nz_part, {idx, nzmask});
+
+  if (kind == ScanKind::Bsf) {
+    emit_op(ghidra::CPUI_COPY, counter_vn, {nz_part});
+  } else {
+    uint64_t zero_val = (kind == ScanKind::Bsr) ? (bw - 1) : bw;
+    PCodeVarnode z_part = mk_uniq(sz);
+    emit_op(ghidra::CPUI_INT_AND, z_part, {mk_const(zero_val, sz), zmask});
+    emit_op(ghidra::CPUI_INT_OR, counter_vn, {nz_part, z_part});
+  }
+
+  // Adjust any surviving relative branches that cross the replaced region.
+  const int64_t old_len = back_idx - rep_start + 1;
+  const int64_t shift = static_cast<int64_t>(repl.size()) - old_len;
+  for (size_t i = 0; i < ops.size(); ++i) {
+    if (static_cast<int64_t>(i) >= rep_start && static_cast<int64_t>(i) <= back_idx) continue;
+    if ((ops[i].opcode == ghidra::CPUI_BRANCH || ops[i].opcode == ghidra::CPUI_CBRANCH) && !ops[i].inputs.empty() &&
+        ops[i].inputs[0].space == VarnodeSpace::Const) {
+      int64_t cur_delta = rel_pcode_delta(ops[i].inputs[0]);
+      int64_t target = static_cast<int64_t>(i) + cur_delta;
+      if (static_cast<int64_t>(i) < rep_start && target > back_idx) {
+        ops[i].inputs[0].offset = static_cast<uint64_t>(cur_delta + shift);
+      } else if (static_cast<int64_t>(i) > back_idx && target < rep_start) {
+        ops[i].inputs[0].offset = static_cast<uint64_t>(cur_delta - shift);
+      }
+    }
+  }
+
+  ops.erase(ops.begin() + rep_start, ops.begin() + back_idx + 1);
+  ops.insert(ops.begin() + rep_start, repl.begin(), repl.end());
+}
+
 }  // namespace
 
 struct SleighEngine::Impl {
@@ -193,6 +484,7 @@ PCodeInsn SleighEngine::lift_insn(const OverlayMap& mem, VA va) {
       return oss.str();
     }() + ": " + e.explain);
   }
+  normalize_bitscan_loops(insn);
   return insn;
 }
 
