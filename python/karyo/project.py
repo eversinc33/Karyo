@@ -17,12 +17,14 @@ from .types import (
     DifferentialTestResult,
     EmulationResult,
     ExperimentDiff,
+    InputCase,
     JumpIndirectSiteInfo,
     MemWriteEvent,
     PatchedFunctionRecord,
     PatchReport,
     PDataEntry,
     TriageEntry,
+    VectorDiffResult,
 )
 
 
@@ -100,6 +102,26 @@ class Project:
             if f.name == va_or_name:
                 return f
         raise KeyError(f"Function not found: {va_or_name}")
+
+    def func_containing(self, va: int) -> Optional[Function]:
+        """Return the Function whose `.pdata` range or discovered `size_hint` contains `va`, or None."""
+        target = int(va)
+        for pd in self.pdata_entries:
+            if pd.start_va <= target < pd.end_va:
+                for f in self.functions:
+                    if f.va == pd.start_va:
+                        return f
+                return Function(
+                    self,
+                    va=pd.start_va,
+                    name=f"sub_{pd.start_va:x}",
+                    size_hint=pd.end_va - pd.start_va,
+                    source="pdata",
+                )
+        for f in self.functions:
+            if f.size_hint > 0 and f.va <= target < f.va + f.size_hint:
+                return f
+        return None
 
     def add_function(self, va: int, name: Optional[str] = None, size_hint: int = 0) -> Function:
         """Register a function VA in the workspace so it appears in `functions` and `triage()`."""
@@ -281,19 +303,66 @@ class Project:
         watch_pcs: Optional[Sequence[int]] = None,
         max_bp_hits: int = 256,
         capture_write_regs: bool = False,
+        input_case: Optional[InputCase] = None,
     ) -> EmulationResult:
         va = self._resolve_va(va_or_fn)
-        ov_handle = overlay._handle if overlay is not None else None
+        eff_overlay = overlay
+        eff_regs: Optional[Dict[str, int]] = dict(regs) if regs is not None else None
+        eff_stack_args: Optional[List[int]] = list(stack_args) if stack_args is not None else None
+        eff_snaps: Optional[List[tuple[int, int]]] = (
+            list(snapshot_ranges) if snapshot_ranges is not None else None
+        )
+        if input_case is not None:
+            ic = input_case.to_native_dict()
+            eff_overlay = (overlay if overlay is not None else self.overlay).clone()
+            staged_regs: Dict[str, int] = {}
+            staged_stack: List[int] = []
+            win64_arg_regs = ("rcx", "rdx", "r8", "r9")
+            next_scratch = 0x60000000
+            for ai, aval in enumerate(ic["args"]):
+                if isinstance(aval, (bytes, bytearray)):
+                    arg_va = next_scratch
+                    payload = bytes(aval) if aval else b"\x00"
+                    eff_overlay.add_mutable(arg_va, payload, label="emu_arg_buf")
+                    next_scratch = (next_scratch + len(payload) + 0xFF) & ~0xFF
+                    bind_val = arg_va
+                else:
+                    bind_val = int(aval)
+                if self.arch == "x86_64":
+                    if ai < 4:
+                        staged_regs[win64_arg_regs[ai]] = bind_val
+                    else:
+                        staged_stack.append(bind_val)
+                else:
+                    staged_stack.append(bind_val)
+                    if ai == 0 and "ecx" not in ic["regs"]:
+                        staged_regs["ecx"] = bind_val
+                    if ai == 1 and "edx" not in ic["regs"]:
+                        staged_regs["edx"] = bind_val
+            staged_regs.update(ic["regs"])
+            if eff_regs is not None:
+                staged_regs.update(eff_regs)
+            eff_regs = staged_regs
+            staged_stack.extend(ic["stack_args"])
+            if eff_stack_args is not None:
+                staged_stack.extend(eff_stack_args)
+            eff_stack_args = staged_stack if staged_stack else None
+            for mva, mbytes in ic["mem"].items():
+                eff_overlay.add_mutable(int(mva), bytes(mbytes), label="emu_case_mem")
+            if ic["compare_mem"]:
+                eff_snaps = list(eff_snaps or []) + list(ic["compare_mem"])
+
+        ov_handle = eff_overlay._handle if eff_overlay is not None else None
         raw = _native.project_emulate_function(
             self._handle,
             va,
             ov_handle,
-            regs,
+            eff_regs,
             stop_va,
             max_insns,
-            snapshot_ranges,
+            eff_snaps,
             record_trace,
-            list(stack_args) if stack_args is not None else None,
+            list(eff_stack_args) if eff_stack_args is not None else None,
             stub_iat,
             1 if map_teb_peb else 0,
             stack_base_override,
@@ -473,11 +542,19 @@ class Project:
         raw = _native.project_differential_test_patched(
             self._handle, va, str(patched_pe_path), num_vectors
         )
-        return DifferentialTestResult(**raw)
+        vec_results = tuple(VectorDiffResult(**r) for r in raw.pop("results", ()))
+        return DifferentialTestResult(**raw, results=vec_results)
 
 
-def create(binary_path: Union[str, Path], workspace_dir: Union[str, Path]) -> Project:
-    return Project(_native.project_create(str(binary_path), str(workspace_dir)))
+def create(
+    binary_path: Union[str, Path],
+    workspace_dir: Union[str, Path],
+    *,
+    discover_functions: bool = True,
+) -> Project:
+    return Project(
+        _native.project_create(str(binary_path), str(workspace_dir), bool(discover_functions))
+    )
 
 
 def open(workspace_dir: Union[str, Path]) -> Project:

@@ -39,7 +39,8 @@ struct IndirectResolveReport {
 /// Top-level Karyo Project tying PEImage, Disassembler, LLVMLifter, Z3Engine, and Workspace together.
 class Project {
  public:
-  static std::unique_ptr<Project> create(const std::string& binary_path, const std::string& workspace_dir);
+  static std::unique_ptr<Project> create(const std::string& binary_path, const std::string& workspace_dir,
+                                         bool discover_functions = true);
   static std::unique_ptr<Project> open(const std::string& workspace_dir);
   static std::unique_ptr<Project> from_raw_code(Arch arch, VA image_base, VA code_va, const std::vector<uint8_t>& code,
                                                 const std::string& workspace_dir);

@@ -205,12 +205,13 @@ with proj.experiment("concolic_devirt") as exp:
         max_concrete_loop_iters=2048,   # allows concrete init/relocation loops > 64 iterations to finish cleanly
         arenas=[karyo.MemoryArena("vmctx", ctx_va - 0x100, 0x700)],
         node_key=karyo.NodeKeySpec(
-            vpc_expr=karyo.StateExpr.mem(ctx_va + vip_off, 8),  # or `StateExpr.reg_mem("rbp", 0x10, 8)` for stack-anchored VMs
+            vpc_expr=karyo.StateExpr.mem(ctx_va + vip_off, 8),  # or `StateExpr.reg_mem("rbp", 0x10, 8)` / `hash_regs_in_ranges=[(vm_lo, vm_hi)]`
             track_rsp_in_ranges=[(vm_lo, vm_hi)],
             key_exprs=[karyo.StateExpr.mem(ctx_va + rkey_off, 4)],
             dispatcher_ranges=[(a - 0x500, a + 0xC00) for a in cmpxchg_vas],
             dispatcher_stack_value_ranges=[(vm_lo, text_end), (0x80000, text_end - proj.image_base)],
         ),
+        # opt_level="full" (default) | "regs_only" (promote %karyo_regs only) | "none"; opt_pipeline customizes Round 3
         call_boundary=karyo.CallBoundarySpec(
             entry_va=fn.va,
             entry_end_va=fn_end_va,
@@ -225,8 +226,8 @@ with proj.experiment("concolic_devirt") as exp:
     )
     dev = fn.explore_concolic(config=cfg, overlay=ov)
     # Inspect structured exploration diagnostics if exploration stops early:
-    #   dev.places, dev.edges, dev.unresolved_sites, dev.jump_indirect_sites, dev.ret_sites,
-    #   dev.resolved_indirect, dev.first_vip_lost_va, dev.first_rsp_lost_va, dev.fastfails
+    #   dev.places, dev.edges, dev.unresolved_sites, dev.jump_indirect_sites (`target_kind`, `two_vals`, `target_expr_preview`),
+    #   dev.ret_sites, dev.resolved_indirect, dev.first_vip_lost_va, dev.first_rsp_lost_va, dev.fastfails
     # Incrementally resume exploration without re-exploring prefix nodes (by `resume_ir` or per-site `site_targets`):
     #   dev = fn.explore_concolic(config=cfg, overlay=ov, resume_from=dev, resume_ir=cleaned_ir)
     #   dev = proj.explore_concolic(cfg, overlay=ov, resume_from=dev, site_targets={site.site_id: [0x140001010]})

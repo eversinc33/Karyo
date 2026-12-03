@@ -138,6 +138,11 @@ struct NodeKeySpec {
   /// `[vm_lo, text_end)` and bytecode RVAs `[min_rva, text_rva_end)`).
   std::vector<std::pair<uint64_t, uint64_t>> dispatcher_stack_value_ranges;
 
+  /// Native range-based register hashing: hash every concrete pointer-sized GPR (other than SP)
+  /// whose value lies in any `[lo, hi)` interval (eliminates per-node Python `custom_key_fn` callbacks
+  /// for rolling/unfixed VIP registers).
+  std::vector<std::pair<uint64_t, uint64_t>> hash_regs_in_ranges;
+
   /// Optional custom callback `(state, next_addr, default_ctx) -> state_hash` (usable from C++ or Python).
   std::function<uint64_t(const ConcolicStateView&, VA, uint64_t)> custom_key_fn;
 };
@@ -237,6 +242,9 @@ struct ConcolicOptions {
 
   /// Runs the 3-round SROA + Arena/Overlay Promotion + CleanupSplit64Phis + O3 pipeline.
   bool optimize = true;
+  /// Optimization level: `"full"` (default when `optimize=True`), `"regs_only"` (promote `%karyo_regs`
+  /// to readable SSA without algebraic/O3 passes), or `"none"` (raw lifted IR).
+  std::string opt_level = "full";
   /// Optional custom Round-3 pass pipeline (empty = default `cleanup_split_phis,default<O3>,mba_simplify,adce`).
   /// Useful for faster intermediate discovery rounds (e.g.
   /// `cleanup_split_phis,function(early-cse,instcombine,adce,simplifycfg)`).
@@ -286,6 +294,9 @@ struct JumpIndirectSiteInfo {
   bool is_call_xfer = false;
   bool is_tail_call = false;
   std::string target_ssa_name;
+  std::string target_kind = "symbolic";  // "symbolic" | "two_val" | "partial"
+  std::optional<std::pair<VA, VA>> two_vals;
+  std::string target_expr_preview;
 };
 
 /// Telemetry for every executed x86 `RET` (`CPUI_RETURN`) site.

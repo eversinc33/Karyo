@@ -123,9 +123,10 @@ PyObject* metrics_to_dict(const karyo::IRMetrics& m) {
 PyObject* py_project_create(PyObject*, PyObject* args) {
   const char* bin_path = nullptr;
   const char* ws_dir = nullptr;
-  if (!PyArg_ParseTuple(args, "ss", &bin_path, &ws_dir)) return nullptr;
+  int discover_functions = 1;
+  if (!PyArg_ParseTuple(args, "ss|p", &bin_path, &ws_dir, &discover_functions)) return nullptr;
   KARYO_PY_TRY
-  auto p = karyo::Project::create(bin_path, ws_dir);
+  auto p = karyo::Project::create(bin_path, ws_dir, discover_functions != 0);
   return wrap_shared(std::shared_ptr<karyo::Project>(std::move(p)), kProjectCap);
   KARYO_PY_CATCH
 }
@@ -1743,6 +1744,9 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
   if (PyObject* mcli = PyDict_GetItemString(cfg_dict, "max_concrete_loop_iters"))
     opts.max_concrete_loop_iters = static_cast<uint32_t>(PyLong_AsUnsignedLong(mcli));
   if (PyObject* opt = PyDict_GetItemString(cfg_dict, "optimize")) opts.optimize = PyObject_IsTrue(opt);
+  if (PyObject* ol = PyDict_GetItemString(cfg_dict, "opt_level"); ol && PyUnicode_Check(ol)) {
+    opts.opt_level = PyUnicode_AsUTF8(ol);
+  }
   if (PyObject* op = PyDict_GetItemString(cfg_dict, "opt_pipeline"); op && PyUnicode_Check(op)) {
     opts.opt_pipeline = PyUnicode_AsUTF8(op);
   }
@@ -1810,6 +1814,9 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
       opts.node_key.dispatcher_stack_window = PyLong_AsUnsignedLongLong(dsw);
     if (PyObject* dsvr = PyDict_GetItemString(nk, "dispatcher_stack_value_ranges")) {
       if (!parse_va_pairs(dsvr, opts.node_key.dispatcher_stack_value_ranges)) return false;
+    }
+    if (PyObject* hrr = PyDict_GetItemString(nk, "hash_regs_in_ranges")) {
+      if (!parse_va_pairs(hrr, opts.node_key.hash_regs_in_ranges)) return false;
     }
 
     PyObject* ck = PyDict_GetItemString(nk, "custom_key_fn");
@@ -2063,14 +2070,19 @@ PyObject* concolic_report_to_pydict(karyo::ConcolicReport&& rep) {
   PyObject* jis_list = PyList_New(static_cast<Py_ssize_t>(rep.jump_indirect_sites.size()));
   for (size_t i = 0; i < rep.jump_indirect_sites.size(); ++i) {
     const auto& s = rep.jump_indirect_sites[i];
+    PyObject* tv_obj = s.two_vals ? Py_BuildValue("(KK)", static_cast<unsigned long long>(s.two_vals->first),
+                                                  static_cast<unsigned long long>(s.two_vals->second))
+                                  : Py_NewRef(Py_None);
     PyList_SET_ITEM(
         jis_list, static_cast<Py_ssize_t>(i),
-        Py_BuildValue("{s:K,s:s,s:K,s:K,s:K,s:K,s:O,s:O,s:s}", "site_id", static_cast<unsigned long long>(s.site_id),
-                      "block_name", s.block_name.c_str(), "from_va", static_cast<unsigned long long>(s.from_va), "vpc",
-                      static_cast<unsigned long long>(s.vpc), "rsp", static_cast<unsigned long long>(s.rsp),
-                      "state_hash", static_cast<unsigned long long>(s.state_hash), "is_call_xfer",
+        Py_BuildValue("{s:K,s:s,s:K,s:K,s:K,s:K,s:O,s:O,s:s,s:s,s:N,s:s}", "site_id",
+                      static_cast<unsigned long long>(s.site_id), "block_name", s.block_name.c_str(), "from_va",
+                      static_cast<unsigned long long>(s.from_va), "vpc", static_cast<unsigned long long>(s.vpc), "rsp",
+                      static_cast<unsigned long long>(s.rsp), "state_hash",
+                      static_cast<unsigned long long>(s.state_hash), "is_call_xfer",
                       s.is_call_xfer ? Py_True : Py_False, "is_tail_call", s.is_tail_call ? Py_True : Py_False,
-                      "target_ssa_name", s.target_ssa_name.c_str()));
+                      "target_ssa_name", s.target_ssa_name.c_str(), "target_kind", s.target_kind.c_str(), "two_vals",
+                      tv_obj, "target_expr_preview", s.target_expr_preview.c_str()));
   }
   PyObject* ret_list = PyList_New(static_cast<Py_ssize_t>(rep.ret_sites.size()));
   for (size_t i = 0; i < rep.ret_sites.size(); ++i) {
@@ -2190,12 +2202,24 @@ PyObject* py_project_differential_test_patched(PyObject*, PyObject* args) {
     PyDict_SetItemString(fin, k.c_str(), pv);
     Py_DECREF(pv);
   }
-  return Py_BuildValue("{s:O,s:k,s:K,s:K,s:N,s:K,s:K,s:s}", "passed", r.passed ? Py_True : Py_False, "vectors_tested",
-                       static_cast<unsigned long>(r.vectors_tested), "total_insns_a",
+  PyObject* res_list = PyList_New(static_cast<Py_ssize_t>(r.results.size()));
+  for (size_t i = 0; i < r.results.size(); ++i) {
+    const auto& vr = r.results[i];
+    PyList_SET_ITEM(
+        res_list, static_cast<Py_ssize_t>(i),
+        Py_BuildValue("{s:k,s:s,s:K,s:K,s:O,s:O,s:K,s:K,s:s}", "index", static_cast<unsigned long>(vr.index), "status",
+                      vr.status.c_str(), "expected_ret", static_cast<unsigned long long>(vr.expected_ret), "actual_ret",
+                      static_cast<unsigned long long>(vr.actual_ret), "orig_halted",
+                      vr.orig_halted ? Py_True : Py_False, "patched_halted", vr.patched_halted ? Py_True : Py_False,
+                      "orig_insns", static_cast<unsigned long long>(vr.orig_insns), "patched_insns",
+                      static_cast<unsigned long long>(vr.patched_insns), "reason", vr.reason.c_str()));
+  }
+  return Py_BuildValue("{s:O,s:k,s:K,s:K,s:N,s:K,s:K,s:s,s:N}", "passed", r.passed ? Py_True : Py_False,
+                       "vectors_tested", static_cast<unsigned long>(r.vectors_tested), "total_insns_a",
                        static_cast<unsigned long long>(r.total_insns_a), "total_insns_b",
                        static_cast<unsigned long long>(r.total_insns_b), "failing_input", fin, "expected_ret",
                        static_cast<unsigned long long>(r.expected_ret), "actual_ret",
-                       static_cast<unsigned long long>(r.actual_ret), "reason", r.reason.c_str());
+                       static_cast<unsigned long long>(r.actual_ret), "reason", r.reason.c_str(), "results", res_list);
   KARYO_PY_CATCH
 }
 
@@ -2338,12 +2362,24 @@ PyObject* py_project_verify_by_emulation(PyObject*, PyObject* args) {
     PyDict_SetItemString(fin, k.c_str(), pv);
     Py_DECREF(pv);
   }
-  return Py_BuildValue("{s:O,s:k,s:K,s:K,s:N,s:K,s:K,s:s}", "passed", r.passed ? Py_True : Py_False, "vectors_tested",
-                       static_cast<unsigned long>(r.vectors_tested), "total_insns_a",
+  PyObject* res_list = PyList_New(static_cast<Py_ssize_t>(r.results.size()));
+  for (size_t i = 0; i < r.results.size(); ++i) {
+    const auto& vr = r.results[i];
+    PyList_SET_ITEM(
+        res_list, static_cast<Py_ssize_t>(i),
+        Py_BuildValue("{s:k,s:s,s:K,s:K,s:O,s:O,s:K,s:K,s:s}", "index", static_cast<unsigned long>(vr.index), "status",
+                      vr.status.c_str(), "expected_ret", static_cast<unsigned long long>(vr.expected_ret), "actual_ret",
+                      static_cast<unsigned long long>(vr.actual_ret), "orig_halted",
+                      vr.orig_halted ? Py_True : Py_False, "patched_halted", vr.patched_halted ? Py_True : Py_False,
+                      "orig_insns", static_cast<unsigned long long>(vr.orig_insns), "patched_insns",
+                      static_cast<unsigned long long>(vr.patched_insns), "reason", vr.reason.c_str()));
+  }
+  return Py_BuildValue("{s:O,s:k,s:K,s:K,s:N,s:K,s:K,s:s,s:N}", "passed", r.passed ? Py_True : Py_False,
+                       "vectors_tested", static_cast<unsigned long>(r.vectors_tested), "total_insns_a",
                        static_cast<unsigned long long>(r.total_insns_a), "total_insns_b",
                        static_cast<unsigned long long>(r.total_insns_b), "failing_input", fin, "expected_ret",
                        static_cast<unsigned long long>(r.expected_ret), "actual_ret",
-                       static_cast<unsigned long long>(r.actual_ret), "reason", r.reason.c_str());
+                       static_cast<unsigned long long>(r.actual_ret), "reason", r.reason.c_str(), "results", res_list);
   KARYO_PY_CATCH
 }
 

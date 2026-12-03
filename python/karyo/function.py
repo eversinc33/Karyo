@@ -24,6 +24,7 @@ from .types import (
     InputCase,
     MemoryArena,
     StateExpr,
+    VectorDiffResult,
 )
 
 
@@ -235,7 +236,8 @@ class Function:
             1 if stub_iat else 0,
             max_insns,
         )
-        return DifferentialTestResult(**raw)
+        vec_results = tuple(VectorDiffResult(**r) for r in raw.pop("results", ()))
+        return DifferentialTestResult(**raw, results=vec_results)
 
     def show_disassembly(
         self,

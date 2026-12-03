@@ -790,6 +790,8 @@ class ExplorerSession {
     opts_.max_node_splits = new_opts.max_node_splits;
     opts_.max_concrete_loop_iters = new_opts.max_concrete_loop_iters;
     opts_.optimize = new_opts.optimize;
+    opts_.opt_level = new_opts.opt_level;
+    opts_.opt_pipeline = new_opts.opt_pipeline;
     opts_.run_cobra_mba = new_opts.run_cobra_mba;
     opts_.fork_on_setcc = new_opts.fork_on_setcc;
     opts_.writable_image_unknown = new_opts.writable_image_unknown;
@@ -1389,7 +1391,10 @@ class ExplorerSession {
 
     auto out_lm = LiftedModule::from_bitcode(raw_lm_->to_bitcode(), arch_, opts_.entry_va);
     opt_resolved_sentinel_sites_.clear();
-    if (opts_.optimize) {
+    opt_unresolved_sites_.clear();
+    const bool do_regs_only = (opts_.opt_level == "regs_only");
+    const bool do_full_opt = opts_.optimize && opts_.opt_level != "none" && !do_regs_only;
+    if (do_full_opt || do_regs_only) {
       llvm::LLVMContext* saved_ctx = ctx_;
       llvm::Module* saved_mod = mod_;
       llvm::Function* saved_fn = out_fn_;
@@ -1438,7 +1443,30 @@ class ExplorerSession {
           arena_allocas_[i] = it->second;
         }
       }
-      run_three_round_optimization(*out_lm);
+      if (do_regs_only) {
+        // Anchor non-register allocas so only `%karyo_regs` promotes to readable SSA registers.
+        auto* keep_ty =
+            llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx_), {llvm::PointerType::get(*ctx_, 0)}, false);
+        auto keep_fn = mod_->getOrInsertFunction("__karyo_keep_arena", keep_ty);
+        std::vector<llvm::WeakVH> anchors;
+        for (size_t i = 0; i < arena_allocas_.size(); ++i) {
+          if (auto* ai = live_arena_alloca(i)) {
+            llvm::IRBuilder<> kb(ai->getNextNode());
+            anchors.push_back(kb.CreateCall(keep_fn, {ai}));
+          }
+        }
+        out_lm->run_passes("function(sroa,simplifycfg)");
+        for (const llvm::WeakVH& vh : anchors) {
+          if (auto* kc = llvm::dyn_cast_or_null<llvm::CallInst>(vh); kc && kc->getParent()) {
+            kc->eraseFromParent();
+          }
+        }
+        if (auto* kf = mod_->getFunction("__karyo_keep_arena"); kf && kf->use_empty()) {
+          kf->eraseFromParent();
+        }
+      } else {
+        run_three_round_optimization(*out_lm);
+      }
     }
 
     ConcolicReport out;
@@ -1459,6 +1487,7 @@ class ExplorerSession {
     out.resolved_indirect = rep_.resolved_indirect;
     out.unresolved_sites = rep_.unresolved_sites;
     out.unresolved_sites.insert(out.unresolved_sites.end(), max_nodes_unresolved_.begin(), max_nodes_unresolved_.end());
+    out.unresolved_sites.insert(out.unresolved_sites.end(), opt_unresolved_sites_.begin(), opt_unresolved_sites_.end());
     for (const auto& [bname, site] : indirect_sites_) {
       if (!site.is_tail_call && opt_resolved_sentinel_sites_.contains(bname)) {
         ++out.vm_exits;
@@ -1467,15 +1496,32 @@ class ExplorerSession {
       out.unresolved_sites.push_back(ConcolicUnresolvedSite{site.from_nk.addr, site.from_nk.vpc,
                                                             site.is_tail_call ? "call_indirect" : "jump_indirect"});
       std::string ssa_nm;
+      std::string expr_prev;
       if (site.target_expr) {
-        llvm::raw_string_ostream rso(ssa_nm);
-        site.target_expr->printAsOperand(rso, /*PrintType=*/false);
-        rso.flush();
+        {
+          llvm::raw_string_ostream rso(ssa_nm);
+          site.target_expr->printAsOperand(rso, /*PrintType=*/false);
+          rso.flush();
+        }
+        {
+          llvm::raw_string_ostream rso(expr_prev);
+          site.target_expr->print(rso);
+          rso.flush();
+          while (!expr_prev.empty() && expr_prev.front() == ' ')
+            expr_prev.erase(expr_prev.begin());
+          if (expr_prev.size() > 160) expr_prev.resize(160);
+        }
       }
       out.jump_indirect_sites.push_back(JumpIndirectSiteInfo{site.site_id, bname, site.from_nk.addr, site.from_nk.vpc,
                                                              site.from_nk.rsp, site.from_nk.state_hash,
-                                                             site.is_call_xfer, site.is_tail_call, std::move(ssa_nm)});
+                                                             site.is_call_xfer, site.is_tail_call, std::move(ssa_nm),
+                                                             site.target_kind, site.two_vals, std::move(expr_prev)});
     }
+    // Release Python callback closures held in `opts_` so ConcolicSession never creates a
+    // reference cycle with caller-owned ConcolicResult/Project objects (`resume()` supplies fresh callbacks).
+    opts_.node_key.custom_key_fn = {};
+    opts_.call_boundary.custom_call_fn = {};
+    opts_.call_boundary.custom_call_effect_fn = {};
     std::sort(out.jump_indirect_sites.begin(), out.jump_indirect_sites.end(),
               [](const JumpIndirectSiteInfo& a, const JumpIndirectSiteInfo& b) { return a.site_id < b.site_id; });
     out.ret_sites = rep_.ret_sites;
@@ -2030,6 +2076,19 @@ class ExplorerSession {
     if (st.branch_tag != 0) {
       h ^= static_cast<uint64_t>(st.branch_tag) * 0x9e3779b97f4a7c15ULL;
       h *= kFnv1aPrime;
+    }
+
+    if (!opts_.node_key.hash_regs_in_ranges.empty()) {
+      for (const auto& cr : compact_regs_) {
+        if (cr.size != ptr_bytes_ || cr.name == sp_reg_name_) continue;
+        if (cr.compact_off + ptr_bytes_ > st.reg_known.size()) continue;
+        if (!st.reg_known.known(cr.compact_off, ptr_bytes_)) continue;
+        VA rv = load_le_apint(st.regs.data() + cr.compact_off, ptr_bytes_).getZExtValue();
+        if (in_va_ranges(rv, opts_.node_key.hash_regs_in_ranges)) {
+          h ^= (static_cast<uint64_t>(cr.compact_off) << 48) ^ rv;
+          h *= kFnv1aPrime;
+        }
+      }
     }
 
     if (opts_.node_key.custom_key_fn) {
@@ -2690,6 +2749,33 @@ class ExplorerSession {
     IndirectCall,
   };
 
+  bool is_security_check_cookie(VA target) const {
+    const auto cookie_opt = image_.security_cookie_va();
+    if (!cookie_opt || *cookie_opt == 0 || !overlay_.is_mapped(target, 8)) return false;
+    const VA cookie_va = *cookie_opt;
+    uint8_t b[9] = {};
+    for (size_t i = 0; i < 9; ++i) {
+      auto byte = overlay_.read_byte(target + i);
+      if (!byte) {
+        if (i < 8) return false;
+        break;
+      }
+      b[i] = *byte;
+    }
+    if (arch_ == Arch::X86_64) {
+      if (b[0] != 0x48 || (b[1] != 0x3B && b[1] != 0x39) || b[2] != 0x0D) return false;
+      int32_t disp = 0;
+      std::memcpy(&disp, b + 3, 4);
+      if (static_cast<VA>(static_cast<int64_t>(target + 7) + static_cast<int64_t>(disp)) != cookie_va) return false;
+      return b[7] == 0x75 || (b[7] == 0x0F && b[8] == 0x85);
+    }
+    if ((b[0] != 0x3B && b[0] != 0x39) || b[1] != 0x0D) return false;
+    uint32_t addr = 0;
+    std::memcpy(&addr, b + 2, 4);
+    if (static_cast<VA>(addr) != cookie_va) return false;
+    return b[6] == 0x75 || (b[6] == 0x0F && b[7] == 0x85);
+  }
+
   TargetKind classify_target(const ConcolicState& st, bool has_target, VA target, bool is_call_or_jmp_out,
                              CallEffect& out_eff) {
     out_eff = CallEffect{};
@@ -2783,6 +2869,7 @@ class ExplorerSession {
     };
 
     if (in_va_ranges(target, opts_.call_boundary.native_call_ranges) && !in_entry_body) {
+      if (is_security_check_cookie(target)) return TargetKind::NoopHelper;
       std::ostringstream ss;
       ss << "__karyo_va_" << std::hex << target;
       out_eff.symbol_name = ss.str();
@@ -2799,6 +2886,7 @@ class ExplorerSession {
     }
     if (in_va_ranges(target, exec_ranges_) && overlay_.is_mapped(target, 1)) {
       if (!opts_.call_boundary.vm_ranges.empty()) {
+        if (is_security_check_cookie(target)) return TargetKind::NoopHelper;
         std::ostringstream ss;
         ss << "__karyo_va_" << std::hex << target;
         out_eff.symbol_name = ss.str();
@@ -3188,6 +3276,12 @@ class ExplorerSession {
           def_site.st = s.st;
           def_site.is_tail_call = false;
           def_site.is_call_xfer = is_call;
+          if (target_sv.twoval) {
+            def_site.target_kind = "two_val";
+            def_site.two_vals = std::make_pair(target_sv.twoval->v0, target_sv.twoval->v1);
+          } else if (target_sv.partial_known_mask != 0) {
+            def_site.target_kind = "partial";
+          }
           def_site.parent_sw = sw;
           def_site.base_bb_name = base_name;
           def_site.forced_cases = std::move(seen_cases);
@@ -3258,6 +3352,12 @@ class ExplorerSession {
         site.st = s.st;
         site.is_tail_call = false;
         site.is_call_xfer = is_call;
+        if (target_sv.twoval) {
+          site.target_kind = "two_val";
+          site.two_vals = std::make_pair(target_sv.twoval->v0, target_sv.twoval->v1);
+        } else if (target_sv.partial_known_mask != 0) {
+          site.target_kind = "partial";
+        }
         indirect_sites_[bname] = std::move(site);
         ir.CreateRet(load_reg_arg(s, ret_reg_name_.c_str(), ir));
         break;
@@ -4944,6 +5044,54 @@ class ExplorerSession {
     auto* i8_ty = llvm::Type::getInt8Ty(*ctx_);
     auto* target_ptr_ty = llvm::PointerType::get(*ctx_, kTargetAS);
 
+    // 0. Flag any non-volatile `addrspace(1)` load/store whose pointer still references the
+    // synthetic stack `[stack_base, stack_top)` after Round-1/2 promotion, so an unpromoted
+    // stack access is reported instead of silently reading an uninitialized `%karyo_local_frame`.
+    if (opts_.fresh_stack && opts_.stack_base < opts_.stack_top) {
+      auto references_synth_stack = [&](llvm::Value* v, auto& self, int depth) -> bool {
+        if (depth > 8 || !v) return false;
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+          if (ci->getBitWidth() <= 64) {
+            VA va = ci->getZExtValue();
+            return va >= opts_.stack_base && va < opts_.stack_top;
+          }
+          return false;
+        }
+        if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
+          for (llvm::Value* op : ce->operands()) {
+            if (self(op, self, depth + 1)) return true;
+          }
+          return false;
+        }
+        if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
+          for (llvm::Value* op : inst->operands()) {
+            if (self(op, self, depth + 1)) return true;
+          }
+        }
+        return false;
+      };
+      bool reported_unpromoted_stack = false;
+      for (auto& BB : *out_fn_) {
+        for (auto& I : BB) {
+          llvm::Value* ptr = nullptr;
+          if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I);
+              ld && !ld->isVolatile() && ld->getPointerAddressSpace() == kTargetAS) {
+            ptr = ld->getPointerOperand();
+          } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I);
+                     st && !st->isVolatile() && st->getPointerAddressSpace() == kTargetAS) {
+            ptr = st->getPointerOperand();
+          }
+          if (ptr && references_synth_stack(ptr, references_synth_stack, 0)) {
+            opt_unresolved_sites_.push_back(
+                ConcolicUnresolvedSite{opts_.entry_va, 0, "unpromoted_synthetic_stack_access"});
+            reported_unpromoted_stack = true;
+            break;
+          }
+        }
+        if (reported_unpromoted_stack) break;
+      }
+    }
+
     // 1. Replace `__karyo_ext_stack_read(va)` / `__karyo_ext_stack_write(va, val)` with `addrspace(1)`
     // loads/stores
     std::vector<llvm::CallInst*> helper_calls;
@@ -6409,6 +6557,8 @@ class ExplorerSession {
     ConcolicState st;
     bool is_tail_call = false;
     bool is_call_xfer = false;
+    std::string target_kind = "symbolic";
+    std::optional<std::pair<VA, VA>> two_vals;
     llvm::SwitchInst* parent_sw = nullptr;
     std::string base_bb_name{};
     std::unordered_set<VA> forced_cases{};
@@ -6417,6 +6567,7 @@ class ExplorerSession {
   std::unordered_map<uint64_t, std::string> site_id_to_bname_;
   std::unordered_map<std::string, JumpIndirectSite> indirect_sites_;
   std::unordered_set<std::string> opt_resolved_sentinel_sites_;
+  std::vector<ConcolicUnresolvedSite> opt_unresolved_sites_;
   std::unordered_map<VA, FunctionSummary> summary_cache_;
   std::map<std::string, VA> auto_bound_syms_;
   ConcolicReport rep_;

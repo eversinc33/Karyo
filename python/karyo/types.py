@@ -300,6 +300,7 @@ class NodeKeySpec:
     dispatcher_ranges: Sequence[tuple[int, int]] = ()
     dispatcher_stack_window: int = 0
     dispatcher_stack_value_ranges: Sequence[tuple[int, int]] = ()
+    hash_regs_in_ranges: Sequence[tuple[int, int]] = ()
     custom_key_fn: Optional[Callable[[ConcolicStateProxy, int, int], int]] = None
 
     def to_dict(self) -> Dict[str, Any]:
@@ -320,6 +321,7 @@ class NodeKeySpec:
             "dispatcher_stack_value_ranges": [
                 (int(lo), int(hi)) for lo, hi in self.dispatcher_stack_value_ranges
             ],
+            "hash_regs_in_ranges": [(int(lo), int(hi)) for lo, hi in self.hash_regs_in_ranges],
             "custom_key_fn": wrapped_key_fn,
         }
 
@@ -441,6 +443,7 @@ class ConcolicConfig:
     max_node_splits: int = 64
     max_concrete_loop_iters: int = 2048
     optimize: bool = True
+    opt_level: str = "full"  # "full" | "regs_only" | "none"
     opt_pipeline: str = ""
     run_cobra_mba: bool = False
     fork_on_setcc: bool = False
@@ -493,6 +496,7 @@ class ConcolicConfig:
             "max_node_splits": self.max_node_splits,
             "max_concrete_loop_iters": self.max_concrete_loop_iters,
             "optimize": self.optimize,
+            "opt_level": self.opt_level,
             "opt_pipeline": self.opt_pipeline,
             "run_cobra_mba": self.run_cobra_mba,
             "fork_on_setcc": self.fork_on_setcc,
@@ -534,6 +538,9 @@ class JumpIndirectSiteInfo:
     is_call_xfer: bool
     is_tail_call: bool
     target_ssa_name: str
+    target_kind: str = "symbolic"
+    two_vals: Optional[tuple[int, int]] = None
+    target_expr_preview: str = ""
 
 
 @dataclass(frozen=True)
@@ -584,6 +591,32 @@ class ConcolicStateProxy:
 
 
 @dataclass(frozen=True)
+class VectorDiffResult:
+    index: int
+    status: str  # "match" | "ret_mismatch" | "mem_mismatch" | "both_faulted" | "one_faulted" | "budget_exceeded"
+    expected_ret: int
+    actual_ret: int
+    orig_halted: bool
+    patched_halted: bool
+    orig_insns: int
+    patched_insns: int
+    reason: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "index": self.index,
+            "status": self.status,
+            "expected_ret": hex(self.expected_ret),
+            "actual_ret": hex(self.actual_ret),
+            "orig_halted": self.orig_halted,
+            "patched_halted": self.patched_halted,
+            "orig_insns": self.orig_insns,
+            "patched_insns": self.patched_insns,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
 class DifferentialTestResult:
     passed: bool
     vectors_tested: int
@@ -593,6 +626,7 @@ class DifferentialTestResult:
     expected_ret: int
     actual_ret: int
     reason: str
+    results: Tuple[VectorDiffResult, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {

@@ -310,3 +310,95 @@ def test_concolic_custom_opt_pipeline(tmp_path):
     assert "add i64" in res.ir.text
 
 
+def test_concolic_diagnostics_regs_only_hash_regs_and_no_callback_cycle(tmp_path):
+    """Verify JumpIndirectSiteInfo diagnostics, opt_level='regs_only', hash_regs_in_ranges, and callback cleanup."""
+    # Indirect jump to symbolic rcx: jmp rcx (FF E1)
+    code = bytes.fromhex("ff e1")
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code, tmp_path / "diag_ws")
+
+    called = [0]
+
+    def key_fn(st, next_va, h):
+        called[0] += 1
+        return h
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        num_args=1,
+        opt_level="regs_only",
+        node_key=karyo.NodeKeySpec(
+            hash_regs_in_ranges=[(0x140001000, 0x140002000)],
+            custom_key_fn=key_fn,
+        ),
+    )
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+    # regs_only promotes %karyo_regs to SSA (no %karyo_regs alloca left)
+    assert "%karyo_regs = alloca" not in res.ir.text
+    assert len(res.jump_indirect_sites) == 1
+    site = res.jump_indirect_sites[0]
+    assert site.target_kind == "symbolic"
+    assert site.two_vals is None
+    assert site.target_expr_preview != ""
+
+
+def test_project_fast_create_func_containing_emulate_input_case_ret_edges_and_per_vector_verify(tmp_path):
+    """Verify discover_functions=False, func_containing, emulate(input_case=...), ret edges, and per-vector verify."""
+    # Function at 0x140001000:
+    #   push 0x140001009; ret   (internal ret dispatch -> 0x140001009)
+    # 0x140001009:
+    #   mov eax, [rcx]          ; read 32-bit int from InputCase buffer arg0
+    #   add eax, edx            ; add arg1
+    #   ret
+    code = bytes.fromhex(
+        "48 b8 09 10 00 40 01 00 00 00 "  # movabs rax, 0x140001009 (10 bytes: 0x00..0x09 -> wait, target is +12!)
+    )
+    # Exact layout:
+    # +0x00: movabs rax, 0x14000100c (10 bytes)
+    # +0x0a: push rax                (1 byte)
+    # +0x0b: ret                     (1 byte) -> lands at 0x14000100c
+    # +0x0c: mov eax, [rcx]          (2 bytes)
+    # +0x0e: add eax, edx            (2 bytes)
+    # +0x10: ret                     (1 byte)
+    code = bytes.fromhex("48 b8 0c 10 00 40 01 00 00 00 50 c3 8b 01 01 d0 c3")
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code, tmp_path / "emu_ws")
+
+    # 1. func_containing maps interior VA to function entry
+    fn_hit = proj.func_containing(0x14000100C)
+    assert fn_hit is not None and fn_hit.va == 0x140001000
+    assert proj.func_containing(0x140099999) is None
+
+    # 2. emulate with InputCase (buffer arg0 + scalar arg1) + observed_indirect_edges records internal ret at 0x14000100b
+    ic = karyo.InputCase(args=[(100).to_bytes(4, "little"), 23])
+    eres = proj.emulate(0x140001000, input_case=ic, record_trace=True)
+    assert eres.halted_cleanly
+    assert (eres.final_regs["rax"] & 0xFFFFFFFF) == 123
+    assert 0x14000100B in eres.observed_indirect_edges
+    assert 0x14000100C in eres.observed_indirect_edges[0x14000100B]
+
+    # 3. discover_functions=False on a PE image + per-vector verify_by_emulation results
+    from test_concolic_soundness_and_effects import build_pe64_three_sections
+
+    text = bytearray(0x200)
+    text[: len(code)] = code
+    pe_path = tmp_path / "fast_create.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj_fast = karyo.create(pe_path, tmp_path / "fast_ws", discover_functions=False)
+    assert proj_fast.functions == []
+    fn = proj_fast.add_function(0x140001000, name="test_fn", size_hint=len(code))
+    res = proj_fast.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=2))
+    diff = fn.verify_by_emulation(
+        res.ir,
+        inputs=[
+            karyo.InputCase(args=[(10).to_bytes(4, "little"), 5]),
+            karyo.InputCase(args=[(20).to_bytes(4, "little"), 7]),
+        ],
+    )
+    assert diff.passed
+    assert len(diff.results) == 2
+    assert all(r.status == "match" for r in diff.results)
+    assert diff.results[0].expected_ret == 15 and diff.results[1].expected_ret == 27
+
+
+

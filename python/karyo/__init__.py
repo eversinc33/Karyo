@@ -44,6 +44,7 @@ from .types import (
     PDataEntry,
     StateExpr,
     TriageEntry,
+    VectorDiffResult,
     cobra_simplify,
 )
 from . import passes, z3
@@ -87,6 +88,7 @@ __all__ = [
     "Project",
     "StateExpr",
     "TriageEntry",
+    "VectorDiffResult",
     "cobra_simplify",
     "create",
     "from_raw_code",

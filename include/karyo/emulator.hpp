@@ -48,9 +48,11 @@ struct EmulationOptions {
   std::vector<std::pair<VA, size_t>> watch_write_ranges;
   size_t max_write_events = 4096;
   uint32_t stop_after_indirect_jumps = 0;
-  /// Execution breakpoints: stops emulation cleanly upon reaching any PC in `break_on_pcs` and records a `BreakpointHit` with full GPR snapshot.
+  /// Execution breakpoints: stops emulation cleanly upon reaching any PC in `break_on_pcs` and records a
+  /// `BreakpointHit` with full GPR snapshot.
   std::vector<VA> break_on_pcs;
-  /// Non-stopping execution watchpoints: records a `BreakpointHit` (with full GPR snapshot) up to `max_bp_hits` times whenever execution reaches any PC in `watch_pcs`, without halting.
+  /// Non-stopping execution watchpoints: records a `BreakpointHit` (with full GPR snapshot) up to `max_bp_hits` times
+  /// whenever execution reaches any PC in `watch_pcs`, without halting.
   std::vector<VA> watch_pcs;
   size_t max_bp_hits = 256;
   /// When true, each `MemWriteEvent` also captures all GPRs + eflags at the moment of the write.
@@ -63,9 +65,7 @@ struct EmulationArg {
   std::vector<uint8_t> buffer;
 
   static EmulationArg from_scalar(uint64_t v) { return EmulationArg{false, v, {}}; }
-  static EmulationArg from_bytes(std::vector<uint8_t> b) {
-    return EmulationArg{true, 0, std::move(b)};
-  }
+  static EmulationArg from_bytes(std::vector<uint8_t> b) { return EmulationArg{true, 0, std::move(b)}; }
 };
 
 struct EmulationInputCase {
@@ -101,9 +101,21 @@ struct EmulationResult {
   std::string error;
 
   /// Layers all captured `snapshots` onto `ov` (defaulting to `Constant` for VM bytecode folding).
-  void apply_snapshots_to_overlay(OverlayMap& ov,
-                                  MemoryMutability mut = MemoryMutability::Constant,
+  void apply_snapshots_to_overlay(OverlayMap& ov, MemoryMutability mut = MemoryMutability::Constant,
                                   const std::string& label = "emu_snapshot") const;
+};
+
+struct VectorDiffResult {
+  uint32_t index = 0;
+  /// Status: "match" | "ret_mismatch" | "mem_mismatch" | "both_faulted" | "one_faulted" | "budget_exceeded".
+  std::string status;
+  uint64_t expected_ret = 0;
+  uint64_t actual_ret = 0;
+  bool orig_halted = false;
+  bool patched_halted = false;
+  uint64_t orig_insns = 0;
+  uint64_t patched_insns = 0;
+  std::string reason;
 };
 
 struct DifferentialTestResult {
@@ -115,6 +127,7 @@ struct DifferentialTestResult {
   uint64_t expected_ret = 0;
   uint64_t actual_ret = 0;
   std::string reason;
+  std::vector<VectorDiffResult> results;
 };
 
 /// Unicorn-backed concrete x86 / x86-64 micro-emulator for unpacking, VM bytecode
@@ -126,25 +139,20 @@ class MicroEmulator {
 
   Arch arch() const { return arch_; }
 
-  EmulationResult emulate(const PEImage& image, VA start_va,
-                          const OverlayMap* overlay = nullptr,
+  EmulationResult emulate(const PEImage& image, VA start_va, const OverlayMap* overlay = nullptr,
                           const EmulationOptions& opts = {}) const;
 
-  static DifferentialTestResult differential_test(const PEImage& image_a, VA va_a,
-                                                  const PEImage& image_b, VA va_b,
-                                                  uint32_t num_vectors = 24,
-                                                  size_t max_insns = 100000);
+  static DifferentialTestResult differential_test(const PEImage& image_a, VA va_a, const PEImage& image_b, VA va_b,
+                                                  uint32_t num_vectors = 24, size_t max_insns = 100000);
 
   /// Runs structured concrete equivalence verification between `(image_a, va_a)` and a relocated
   /// `(image_b, va_b)` across caller-supplied `EmulationInputCase`s (supporting pointer/buffer
   /// arguments like strings for `djb2`/`crc32`, caller stack args, global memory checks, and IAT stubs).
-  static DifferentialTestResult verify_by_emulation(
-      const PEImage& image_a, VA va_a, const PEImage& image_b, VA va_b,
-      const std::vector<EmulationInputCase>& cases,
-      const OverlayMap* base_overlay_a = nullptr,
-      const OverlayMap* base_overlay_b = nullptr,
-      bool stub_iat = true,
-      size_t max_insns = 100000);
+  static DifferentialTestResult verify_by_emulation(const PEImage& image_a, VA va_a, const PEImage& image_b, VA va_b,
+                                                    const std::vector<EmulationInputCase>& cases,
+                                                    const OverlayMap* base_overlay_a = nullptr,
+                                                    const OverlayMap* base_overlay_b = nullptr, bool stub_iat = true,
+                                                    size_t max_insns = 100000);
 
  private:
   Arch arch_;

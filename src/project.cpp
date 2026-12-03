@@ -24,7 +24,8 @@ void populate_iat_bindings(const PEImage& img, LiftOptions& opts) {
 
 }  // namespace
 
-std::unique_ptr<Project> Project::create(const std::string& binary_path, const std::string& workspace_dir) {
+std::unique_ptr<Project> Project::create(const std::string& binary_path, const std::string& workspace_dir,
+                                         bool discover_functions) {
   auto proj = std::unique_ptr<Project>(new Project());
   proj->image_ = PEImage::load_file(binary_path);
   proj->disasm_ = std::make_unique<Disassembler>(proj->image_->arch());
@@ -33,9 +34,11 @@ std::unique_ptr<Project> Project::create(const std::string& binary_path, const s
   proj->workspace_ = Workspace::create(workspace_dir, binary_path, proj->image_->arch(), proj->image_->image_base(),
                                        proj->image_->entry_point(), proj->image_->sha256());
 
-  auto discovered = proj->disasm_->discover_functions(*proj->image_, proj->image_->base_overlay());
-  for (const auto& fn : discovered) {
-    proj->workspace_->upsert_function(fn);
+  if (discover_functions) {
+    auto discovered = proj->disasm_->discover_functions(*proj->image_, proj->image_->base_overlay());
+    for (const auto& fn : discovered) {
+      proj->workspace_->upsert_function(fn);
+    }
   }
   return proj;
 }

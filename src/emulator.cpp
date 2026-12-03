@@ -613,7 +613,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       if (it == decoded_cache.end()) {
         it = decoded_cache.emplace(cur_pc, dis.decode_one(post_mem, cur_pc)).first;
       }
-      if (it->second && it->second->is_branch && it->second->is_indirect) {
+      if (it->second && ((it->second->is_branch && it->second->is_indirect) || it->second->is_ret)) {
         auto& vec = res.observed_indirect_edges[cur_pc];
         if (std::find(vec.begin(), vec.end(), next_pc) == vec.end()) {
           vec.push_back(next_pc);
@@ -757,47 +757,86 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
     auto ra = emu.emulate(image_a, va_a, &ova, opts);
     auto rb = emu.emulate(image_b, va_b, &ovb, opts);
 
-    if (!ra.halted_cleanly || !rb.halted_cleanly) {
-      out.failing_input = opts.initial_regs;
-      out.failing_input["case_index"] = ci;
-      out.reason = "Case #" + std::to_string(ci) + " emulation error: A='" + ra.error + "' B='" + rb.error + "'";
-      return out;
-    }
+    uint64_t ret_a = ra.final_regs.contains(ret_reg) ? ra.final_regs[ret_reg] : 0;
+    uint64_t ret_b = rb.final_regs.contains(ret_reg) ? rb.final_regs[ret_reg] : 0;
+
+    VectorDiffResult vr;
+    vr.index = static_cast<uint32_t>(ci);
+    vr.expected_ret = ret_a;
+    vr.actual_ret = ret_b;
+    vr.orig_halted = ra.halted_cleanly;
+    vr.patched_halted = rb.halted_cleanly;
+    vr.orig_insns = ra.insns_executed;
+    vr.patched_insns = rb.insns_executed;
 
     out.total_insns_a += ra.insns_executed;
     out.total_insns_b += rb.insns_executed;
     ++out.vectors_tested;
 
-    uint64_t ret_a = ra.final_regs[ret_reg];
-    uint64_t ret_b = rb.final_regs[ret_reg];
-    if (ret_a != ret_b) {
-      out.failing_input = opts.initial_regs;
-      out.failing_input["case_index"] = ci;
-      out.expected_ret = ret_a;
-      out.actual_ret = ret_b;
-      out.reason = "Return value mismatch on InputCase #" + std::to_string(ci);
-      return out;
+    auto record_first_failure = [&](const std::string& msg) {
+      if (out.reason.empty()) {
+        out.failing_input = opts.initial_regs;
+        out.failing_input["case_index"] = ci;
+        out.expected_ret = ret_a;
+        out.actual_ret = ret_b;
+        out.reason = msg;
+      }
+    };
+
+    if (!ra.halted_cleanly || !rb.halted_cleanly) {
+      bool a_budget =
+          !ra.halted_cleanly && (ra.insns_executed >= max_insns || ra.error.find("max_insns") != std::string::npos ||
+                                 ra.error.find("budget") != std::string::npos);
+      bool b_budget =
+          !rb.halted_cleanly && (rb.insns_executed >= max_insns || rb.error.find("max_insns") != std::string::npos ||
+                                 rb.error.find("budget") != std::string::npos);
+      if (a_budget || b_budget) {
+        vr.status = "budget_exceeded";
+      } else if (!ra.halted_cleanly && !rb.halted_cleanly) {
+        vr.status = "both_faulted";
+      } else {
+        vr.status = "one_faulted";
+      }
+      vr.reason = "Case #" + std::to_string(ci) + " emulation error: A='" + ra.error + "' B='" + rb.error + "'";
+      record_first_failure(vr.reason);
+      out.results.push_back(std::move(vr));
+      continue;
     }
 
+    if (ret_a != ret_b) {
+      vr.status = "ret_mismatch";
+      vr.reason = "Return value mismatch on InputCase #" + std::to_string(ci);
+      record_first_failure(vr.reason);
+      out.results.push_back(std::move(vr));
+      continue;
+    }
+
+    bool mem_ok = true;
     for (const auto& [cmp_va, cmp_sz] : ic.compare_mem) {
       auto ita = ra.snapshots.find(cmp_va);
       auto itb = rb.snapshots.find(cmp_va);
       if (ita == ra.snapshots.end() || itb == rb.snapshots.end() || ita->second.size() != cmp_sz ||
           itb->second.size() != cmp_sz || ita->second != itb->second) {
-        out.failing_input = opts.initial_regs;
-        out.failing_input["case_index"] = ci;
-        out.expected_ret = ret_a;
-        out.actual_ret = ret_b;
         std::ostringstream hs;
         hs << std::hex << cmp_va;
-        out.reason = "Memory/global mismatch at VA 0x" + hs.str() + " on InputCase #" + std::to_string(ci);
-        return out;
+        vr.status = "mem_mismatch";
+        vr.reason = "Memory/global mismatch at VA 0x" + hs.str() + " on InputCase #" + std::to_string(ci);
+        record_first_failure(vr.reason);
+        mem_ok = false;
+        break;
       }
     }
+    if (mem_ok) {
+      vr.status = "match";
+      vr.reason = "matched";
+    }
+    out.results.push_back(std::move(vr));
   }
 
-  out.passed = true;
-  out.reason = "All relocated-PE InputCase emulations matched";
+  out.passed = out.reason.empty();
+  if (out.passed) {
+    out.reason = "All relocated-PE InputCase emulations matched";
+  }
   return out;
 }
 
