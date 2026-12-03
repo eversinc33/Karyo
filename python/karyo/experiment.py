@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Dict, Literal, Optional, Sequence, Union
+
+if TYPE_CHECKING:
+    from .project import Project
 
 from ._native_loader import _native
 from . import z3 as _z3_mod
@@ -108,7 +111,7 @@ class Experiment:
             _native.ws_rollback_experiment(self._project._handle)
             self._active = False
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Literal[False]:
         if self._active and not self._committed:
             self.rollback()
         return False

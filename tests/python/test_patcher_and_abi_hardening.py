@@ -194,7 +194,6 @@ def test_multi_callsite_arity_consistency_and_x86_infer_stack_arity(tmp_path: Pa
     jnz_pos = len(c64)
     c64 += b"\x75\x00"                            # jnz six_args (patched below)
     # 4-arg branch:
-    four_off = len(c64)
     c64 += b"\xB9\x01\x00\x00\x00\xBA\x02\x00\x00\x00\x41\xB8\x03\x00\x00\x00\x41\xB9\x04\x00\x00\x00"
     c64 += b"\xE8" + struct.pack("<i", 0x200 - (len(c64) + 5))
     c64 += b"\x48\x83\xC4\x38\xC3"
