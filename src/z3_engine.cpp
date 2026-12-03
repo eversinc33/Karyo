@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <optional>
@@ -68,11 +69,11 @@ struct ConcreteRunResult {
   bool ok = false;
   uint64_t ret_val = 0;
   std::map<uint64_t, uint64_t> state_out;
+  std::unordered_map<uint64_t, uint8_t> target_writes;
 };
 
 ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
-                                         const std::map<std::string, uint64_t>& inputs,
-                                         const OverlayMap* overlay,
+                                         const std::map<std::string, uint64_t>& inputs, const OverlayMap* overlay,
                                          uint32_t max_steps = 2048) {
   ConcreteRunResult res;
   const llvm::DataLayout& dl = F.getParent()->getDataLayout();
@@ -87,19 +88,19 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
   std::unordered_map<uint64_t, uint8_t> local_mem;
   std::unordered_map<uint64_t, uint8_t> target_writes;
 
-  auto write_le = [&](std::unordered_map<uint64_t, uint8_t>& mem, uint64_t addr,
-                      const llvm::APInt& val) {
-    unsigned bytes = (val.getBitWidth() + 7) / 8;
+  auto write_le = [&](std::unordered_map<uint64_t, uint8_t>& mem, uint64_t addr, const llvm::APInt& val) {
+    unsigned bw = val.getBitWidth();
+    unsigned bytes = (bw + 7) / 8;
+    llvm::APInt padded = (bytes * 8 > bw) ? val.zext(bytes * 8) : val;
     for (unsigned i = 0; i < bytes; ++i) {
-      uint8_t b = static_cast<uint8_t>(val.extractBitsAsZExtValue(8, i * 8));
+      uint8_t b = static_cast<uint8_t>(padded.extractBitsAsZExtValue(8, i * 8));
       mem[addr + i] = b;
     }
   };
 
-  auto read_le = [&](const std::unordered_map<uint64_t, uint8_t>& mem, uint64_t addr,
-                     unsigned bits) -> llvm::APInt {
+  auto read_le = [&](const std::unordered_map<uint64_t, uint8_t>& mem, uint64_t addr, unsigned bits) -> llvm::APInt {
     unsigned bytes = (bits + 7) / 8;
-    llvm::APInt out(bits, 0);
+    llvm::APInt out(bytes * 8, 0);
     for (unsigned i = 0; i < bytes; ++i) {
       uint8_t b = 0;
       if (auto it = mem.find(addr + i); it != mem.end()) b = it->second;
@@ -135,8 +136,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       return llvm::APInt(bw, 0);
     }
     if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
-      if (ce->getOpcode() == llvm::Instruction::IntToPtr ||
-          ce->getOpcode() == llvm::Instruction::PtrToInt) {
+      if (ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) {
         return get_v(ce->getOperand(0));
       }
       if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ce)) {
@@ -162,7 +162,8 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       if (!pv) return res;
       phi_updates.emplace_back(&phi, *pv);
     }
-    for (auto& [p, val] : phi_updates) env[p] = std::move(val);
+    for (auto& [p, val] : phi_updates)
+      env[p] = std::move(val);
 
     const llvm::BasicBlock* next_bb = nullptr;
     for (const auto& I : *cur_bb) {
@@ -170,6 +171,11 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
 
       if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
         uint64_t sz = dl.getTypeAllocSize(ai->getAllocatedType());
+        if (ai->isArrayAllocation()) {
+          auto* cnt = llvm::dyn_cast<llvm::ConstantInt>(ai->getArraySize());
+          if (!cnt || cnt->getValue().getActiveBits() > 64) return res;
+          sz *= cnt->getZExtValue();
+        }
         uint64_t addr = next_alloca_addr;
         next_alloca_addr = (next_alloca_addr + sz + 15) & ~15ULL;
         env[&I] = llvm::APInt(ptr_bits, addr);
@@ -243,9 +249,15 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         if (!a || !b) return res;
         unsigned bw = a->getBitWidth();
         switch (bo->getOpcode()) {
-          case llvm::Instruction::Add: env[&I] = *a + *b; break;
-          case llvm::Instruction::Sub: env[&I] = *a - *b; break;
-          case llvm::Instruction::Mul: env[&I] = *a * *b; break;
+          case llvm::Instruction::Add:
+            env[&I] = *a + *b;
+            break;
+          case llvm::Instruction::Sub:
+            env[&I] = *a - *b;
+            break;
+          case llvm::Instruction::Mul:
+            env[&I] = *a * *b;
+            break;
           case llvm::Instruction::UDiv:
             if (b->isZero()) return res;
             env[&I] = a->udiv(*b);
@@ -269,14 +281,19 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
             env[&I] = b->uge(bw) ? llvm::APInt(bw, 0) : a->lshr(*b);
             break;
           case llvm::Instruction::AShr:
-            env[&I] = b->uge(bw) ? (a->isNegative() ? llvm::APInt::getAllOnes(bw)
-                                                    : llvm::APInt(bw, 0))
-                                 : a->ashr(*b);
+            env[&I] = b->uge(bw) ? (a->isNegative() ? llvm::APInt::getAllOnes(bw) : llvm::APInt(bw, 0)) : a->ashr(*b);
             break;
-          case llvm::Instruction::And: env[&I] = *a & *b; break;
-          case llvm::Instruction::Or:  env[&I] = *a | *b; break;
-          case llvm::Instruction::Xor: env[&I] = *a ^ *b; break;
-          default: return res;
+          case llvm::Instruction::And:
+            env[&I] = *a & *b;
+            break;
+          case llvm::Instruction::Or:
+            env[&I] = *a | *b;
+            break;
+          case llvm::Instruction::Xor:
+            env[&I] = *a ^ *b;
+            break;
+          default:
+            return res;
         }
         continue;
       }
@@ -284,16 +301,24 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       if (auto* ci = llvm::dyn_cast<llvm::CastInst>(&I)) {
         auto src = get_v(ci->getOperand(0));
         if (!src) return res;
-        unsigned dst_bw =
-            ci->getDestTy()->isIntegerTy() ? ci->getDestTy()->getIntegerBitWidth() : ptr_bits;
+        unsigned dst_bw = ci->getDestTy()->isIntegerTy() ? ci->getDestTy()->getIntegerBitWidth() : ptr_bits;
         switch (ci->getOpcode()) {
-          case llvm::Instruction::Trunc:    env[&I] = src->trunc(dst_bw); break;
-          case llvm::Instruction::ZExt:     env[&I] = src->zext(dst_bw); break;
-          case llvm::Instruction::SExt:     env[&I] = src->sext(dst_bw); break;
+          case llvm::Instruction::Trunc:
+            env[&I] = src->trunc(dst_bw);
+            break;
+          case llvm::Instruction::ZExt:
+            env[&I] = src->zext(dst_bw);
+            break;
+          case llvm::Instruction::SExt:
+            env[&I] = src->sext(dst_bw);
+            break;
           case llvm::Instruction::PtrToInt:
           case llvm::Instruction::IntToPtr:
-          case llvm::Instruction::BitCast:  env[&I] = src->zextOrTrunc(dst_bw); break;
-          default: return res;
+          case llvm::Instruction::BitCast:
+            env[&I] = src->zextOrTrunc(dst_bw);
+            break;
+          default:
+            return res;
         }
         continue;
       }
@@ -326,13 +351,26 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         bool ovf = false;
         llvm::APInt r(a->getBitWidth(), 0);
         switch (call->getIntrinsicID()) {
-          case llvm::Intrinsic::uadd_with_overflow: r = a->uadd_ov(*b, ovf); break;
-          case llvm::Intrinsic::sadd_with_overflow: r = a->sadd_ov(*b, ovf); break;
-          case llvm::Intrinsic::usub_with_overflow: r = a->usub_ov(*b, ovf); break;
-          case llvm::Intrinsic::ssub_with_overflow: r = a->ssub_ov(*b, ovf); break;
-          case llvm::Intrinsic::umul_with_overflow: r = a->umul_ov(*b, ovf); break;
-          case llvm::Intrinsic::smul_with_overflow: r = a->smul_ov(*b, ovf); break;
-          default: return res;
+          case llvm::Intrinsic::uadd_with_overflow:
+            r = a->uadd_ov(*b, ovf);
+            break;
+          case llvm::Intrinsic::sadd_with_overflow:
+            r = a->sadd_ov(*b, ovf);
+            break;
+          case llvm::Intrinsic::usub_with_overflow:
+            r = a->usub_ov(*b, ovf);
+            break;
+          case llvm::Intrinsic::ssub_with_overflow:
+            r = a->ssub_ov(*b, ovf);
+            break;
+          case llvm::Intrinsic::umul_with_overflow:
+            r = a->umul_ov(*b, ovf);
+            break;
+          case llvm::Intrinsic::smul_with_overflow:
+            r = a->smul_ov(*b, ovf);
+            break;
+          default:
+            return res;
         }
         env[&I] = (idx == 0) ? r : llvm::APInt(1, ovf ? 1 : 0);
         continue;
@@ -402,10 +440,10 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         if (raw_abi) {
           for (size_t i = 0; i < rnames.size(); ++i) {
             if (rnames[i] == "rsp" || rnames[i] == "esp") continue;
-            res.state_out[i] =
-                read_le(local_mem, kStateBase + i * ptr_bytes, ptr_bits).getZExtValue();
+            res.state_out[i] = read_le(local_mem, kStateBase + i * ptr_bytes, ptr_bits).getZExtValue();
           }
         }
+        res.target_writes = std::move(target_writes);
         res.ok = true;
         return res;
       }
@@ -428,6 +466,11 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
 
 struct SymFunctionResult {
   z3::expr ret_expr;
+  z3::expr ram_mem;
+  z3::expr returned;
+  z3::expr truncated;
+  bool sound = true;
+  std::string unsound_reason;
   std::map<size_t, z3::expr> state_out;
   // Per-block reachability boolean expression
   std::unordered_map<const llvm::BasicBlock*, z3::expr> block_reach;
@@ -442,7 +485,8 @@ struct SymFunctionResult {
   };
   std::vector<IndirectJumpSite> indirect_jumps;
 
-  explicit SymFunctionResult(z3::context& c) : ret_expr(c) {}
+  explicit SymFunctionResult(z3::context& c)
+      : ret_expr(c), ram_mem(c), returned(c.bool_val(false)), truncated(c.bool_val(false)) {}
 };
 
 class Z3Translator {
@@ -498,8 +542,7 @@ class Z3Translator {
         if (ce->getOpcode() == llvm::Instruction::IntToPtr) cur = ce->getOperand(0);
       }
       if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
-        if (bo->getOpcode() == llvm::Instruction::Add ||
-            bo->getOpcode() == llvm::Instruction::Or) {
+        if (bo->getOpcode() == llvm::Instruction::Add || bo->getOpcode() == llvm::Instruction::Or) {
           for (unsigned k = 0; k < 2; ++k) {
             if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(k))) {
               if (ci->getBitWidth() <= 64) {
@@ -532,6 +575,15 @@ class Z3Translator {
       for (const auto& I : BB) {
         if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
           uint64_t sz = dl.getTypeAllocSize(ai->getAllocatedType());
+          if (ai->isArrayAllocation()) {
+            if (auto* cnt = llvm::dyn_cast<llvm::ConstantInt>(ai->getArraySize());
+                cnt && cnt->getValue().getActiveBits() <= 64) {
+              sz *= cnt->getZExtValue();
+            } else {
+              out.sound = false;
+              out.unsound_reason = "Dynamic array alloca not supported in Z3Translator";
+            }
+          }
           alloca_addrs[ai] = next_alloca_va;
           next_alloca_va = (next_alloca_va + sz + 15) & ~15ULL;
         }
@@ -555,8 +607,7 @@ class Z3Translator {
       return arr;
     };
 
-    auto read_array_le = [&](const z3::expr& arr, const z3::expr& addr,
-                             unsigned bits) -> z3::expr {
+    auto read_array_le = [&](const z3::expr& arr, const z3::expr& addr, unsigned bits) -> z3::expr {
       unsigned bytes = (bits + 7) / 8;
       z3::expr acc = z3::select(arr, addr);
       for (unsigned b = 1; b < bytes; ++b) {
@@ -574,8 +625,7 @@ class Z3Translator {
       init_state.env.emplace(F.getArg(0), ctx_.bv_val(kStatePtrVal, ptr_bits_));
       for (size_t i = 0; i < rnames.size(); ++i) {
         init_state.local_mem = write_array_le(
-            init_state.local_mem, ctx_.bv_val(kStatePtrVal + i * ptr_bytes_, ptr_bits_),
-            input_regs_.at(rnames[i]));
+            init_state.local_mem, ctx_.bv_val(kStatePtrVal + i * ptr_bytes_, ptr_bits_), input_regs_.at(rnames[i]));
       }
     } else {
       for (unsigned i = 0; i < F.arg_size(); ++i) {
@@ -629,6 +679,7 @@ class Z3Translator {
       z3::expr cond;
       z3::expr val;
       z3::expr local_mem;
+      z3::expr ram_mem;
     };
     std::vector<ReturnExit> returns;
 
@@ -640,34 +691,25 @@ class Z3Translator {
         return ctx_.bv_val(0, bw);
       }
       if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
-        if (ce->getOpcode() == llvm::Instruction::IntToPtr ||
-            ce->getOpcode() == llvm::Instruction::PtrToInt) {
+        if (ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) {
           if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
             return bv_from_apint(ci->getValue().zextOrTrunc(ptr_bits_));
           }
         }
-        if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ce)) {
-          llvm::APInt off(ptr_bits_, 0);
-          if (gep->accumulateConstantOffset(dl, off)) {
-            if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(gep->getPointerOperand())) {
-              return ctx_.bv_val(alloca_addrs.at(ai), ptr_bits_) + bv_from_apint(off);
-            }
-          }
-        }
       }
+      out.sound = false;
+      if (out.unsound_reason.empty()) out.unsound_reason = "Unsupported LLVM value/ConstantExpr in Z3Translator";
       unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits_;
       return ctx_.bv_val(0, bw);
     };
 
-    auto merge_incoming = [&](const llvm::BasicBlock* bb,
-                              const std::vector<IncomingEdge>& edges) -> SymState {
+    auto merge_incoming = [&](const llvm::BasicBlock* bb, const std::vector<IncomingEdge>& edges) -> SymState {
       if (edges.size() == 1) {
         SymState merged = edges[0].state;
         merged.reach = edges[0].edge_cond.simplify();
         for (const auto& phi : bb->phis()) {
           if (edges[0].pred) {
-            merged.env.insert_or_assign(&phi,
-                                        eval_value(edges[0].state, phi.getIncomingValueForBlock(edges[0].pred)));
+            merged.env.insert_or_assign(&phi, eval_value(edges[0].state, phi.getIncomingValueForBlock(edges[0].pred)));
           }
         }
         return merged;
@@ -681,8 +723,12 @@ class Z3Translator {
       z3::expr lmem = edges.back().state.local_mem;
       z3::expr rmem = edges.back().state.ram_mem;
       for (int i = static_cast<int>(edges.size()) - 2; i >= 0; --i) {
-        lmem = z3::ite(edges[i].edge_cond, edges[i].state.local_mem, lmem);
-        rmem = z3::ite(edges[i].edge_cond, edges[i].state.ram_mem, rmem);
+        if (!z3::eq(edges[i].state.local_mem, lmem)) {
+          lmem = z3::ite(edges[i].edge_cond, edges[i].state.local_mem, lmem);
+        }
+        if (!z3::eq(edges[i].state.ram_mem, rmem)) {
+          rmem = z3::ite(edges[i].edge_cond, edges[i].state.ram_mem, rmem);
+        }
       }
 
       SymState merged(ctx_, reach_or.simplify(), std::move(lmem), std::move(rmem));
@@ -690,7 +736,8 @@ class Z3Translator {
       // Merge all SSA values present in incoming environments
       std::unordered_set<const llvm::Value*> keys;
       for (const auto& e : edges) {
-        for (const auto& [k, _] : e.state.env) keys.insert(k);
+        for (const auto& [k, _] : e.state.env)
+          keys.insert(k);
       }
       for (const llvm::Value* k : keys) {
         std::optional<z3::expr> acc;
@@ -699,7 +746,7 @@ class Z3Translator {
           if (it == edges[i].state.env.end()) continue;
           if (!acc) {
             acc = it->second;
-          } else {
+          } else if (!z3::eq(it->second, *acc)) {
             acc = z3::ite(edges[i].edge_cond, it->second, *acc);
           }
         }
@@ -716,7 +763,7 @@ class Z3Translator {
           z3::expr v = eval_value(edges[i].state, phi.getIncomingValue(idx));
           if (!pval) {
             pval = v;
-          } else {
+          } else if (!z3::eq(v, *pval)) {
             pval = z3::ite(edges[i].edge_cond, v, *pval);
           }
         }
@@ -741,13 +788,14 @@ class Z3Translator {
           out.block_reach.emplace(bb, st.reach);
         }
 
-        auto push_edge = [&](const llvm::BasicBlock* succ, const z3::expr& cond,
-                             const SymState& cur_st) {
+        auto push_edge = [&](const llvm::BasicBlock* succ, const z3::expr& cond, const SymState& cur_st) {
           z3::expr full_c = (cur_st.reach && cond).simplify();
           if (full_c.is_false()) return;
           if (rpo_idx[succ] <= rpo_idx[bb]) {
             if (iter + 1 < passes) {
               next_iter_backedges[succ].push_back({bb, full_c, cur_st});
+            } else {
+              out.truncated = (out.truncated || full_c).simplify();
             }
           } else {
             pending_in[succ].push_back({bb, full_c, cur_st});
@@ -790,8 +838,7 @@ class Z3Translator {
           }
 
           if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-            unsigned bw =
-                li->getType()->isIntegerTy() ? li->getType()->getIntegerBitWidth() : ptr_bits_;
+            unsigned bw = li->getType()->isIntegerTy() ? li->getType()->getIntegerBitWidth() : ptr_bits_;
             z3::expr ptr_e = eval_value(st, li->getPointerOperand()).simplify();
             if (li->getPointerAddressSpace() == kTargetAS) {
               // Recursive helper for ConstantInt and SelectInst-of-ConstantInt VAs (e.g. Remus `.data` 2-way tables)
@@ -842,8 +889,7 @@ class Z3Translator {
                   for (int k = 63; k >= 0; --k) {
                     VA entry_va = *base_va + static_cast<VA>(k) * stride;
                     if (auto entry_val = overlay_->read_const_uint(entry_va, stride)) {
-                      acc = z3::ite(ptr_e == ctx_.bv_val(entry_va, ptr_bits_),
-                                    ctx_.bv_val(*entry_val, bw), acc);
+                      acc = z3::ite(ptr_e == ctx_.bv_val(entry_va, ptr_bits_), ctx_.bv_val(*entry_val, bw), acc);
                     }
                   }
                   st.env.insert_or_assign(&I, acc.simplify());
@@ -874,13 +920,27 @@ class Z3Translator {
             unsigned bw = a.get_sort().bv_size();
             z3::expr r(ctx_);
             switch (bo->getOpcode()) {
-              case llvm::Instruction::Add:  r = a + b; break;
-              case llvm::Instruction::Sub:  r = a - b; break;
-              case llvm::Instruction::Mul:  r = a * b; break;
-              case llvm::Instruction::UDiv: r = z3::udiv(a, b); break;
-              case llvm::Instruction::SDiv: r = a / b; break;
-              case llvm::Instruction::URem: r = z3::urem(a, b); break;
-              case llvm::Instruction::SRem: r = z3::srem(a, b); break;
+              case llvm::Instruction::Add:
+                r = a + b;
+                break;
+              case llvm::Instruction::Sub:
+                r = a - b;
+                break;
+              case llvm::Instruction::Mul:
+                r = a * b;
+                break;
+              case llvm::Instruction::UDiv:
+                r = z3::udiv(a, b);
+                break;
+              case llvm::Instruction::SDiv:
+                r = a / b;
+                break;
+              case llvm::Instruction::URem:
+                r = z3::urem(a, b);
+                break;
+              case llvm::Instruction::SRem:
+                r = z3::srem(a, b);
+                break;
               case llvm::Instruction::Shl:
                 r = z3::ite(z3::uge(b, ctx_.bv_val(bw, bw)), ctx_.bv_val(0, bw), z3::shl(a, b));
                 break;
@@ -888,13 +948,20 @@ class Z3Translator {
                 r = z3::ite(z3::uge(b, ctx_.bv_val(bw, bw)), ctx_.bv_val(0, bw), z3::lshr(a, b));
                 break;
               case llvm::Instruction::AShr:
-                r = z3::ite(z3::uge(b, ctx_.bv_val(bw, bw)),
-                            z3::ashr(a, ctx_.bv_val(bw - 1, bw)), z3::ashr(a, b));
+                r = z3::ite(z3::uge(b, ctx_.bv_val(bw, bw)), z3::ashr(a, ctx_.bv_val(bw - 1, bw)), z3::ashr(a, b));
                 break;
-              case llvm::Instruction::And:  r = a & b; break;
-              case llvm::Instruction::Or:   r = a | b; break;
-              case llvm::Instruction::Xor:  r = a ^ b; break;
-              default: r = ctx_.bv_val(0, bw); break;
+              case llvm::Instruction::And:
+                r = a & b;
+                break;
+              case llvm::Instruction::Or:
+                r = a | b;
+                break;
+              case llvm::Instruction::Xor:
+                r = a ^ b;
+                break;
+              default:
+                r = ctx_.bv_val(0, bw);
+                break;
             }
             st.env.insert_or_assign(&I, r);
             continue;
@@ -903,8 +970,7 @@ class Z3Translator {
           if (auto* ci = llvm::dyn_cast<llvm::CastInst>(&I)) {
             z3::expr s = eval_value(st, ci->getOperand(0));
             unsigned sbw = s.get_sort().bv_size();
-            unsigned dbw =
-                ci->getDestTy()->isIntegerTy() ? ci->getDestTy()->getIntegerBitWidth() : ptr_bits_;
+            unsigned dbw = ci->getDestTy()->isIntegerTy() ? ci->getDestTy()->getIntegerBitWidth() : ptr_bits_;
             z3::expr r = s;
             if (ci->getOpcode() == llvm::Instruction::Trunc && dbw < sbw) {
               r = s.extract(dbw - 1, 0);
@@ -926,20 +992,41 @@ class Z3Translator {
             z3::expr b = eval_value(st, ic->getOperand(1));
             z3::expr cond_b(ctx_);
             switch (ic->getPredicate()) {
-              case llvm::CmpInst::ICMP_EQ:  cond_b = (a == b); break;
-              case llvm::CmpInst::ICMP_NE:  cond_b = (a != b); break;
-              case llvm::CmpInst::ICMP_UGT: cond_b = z3::ugt(a, b); break;
-              case llvm::CmpInst::ICMP_UGE: cond_b = z3::uge(a, b); break;
-              case llvm::CmpInst::ICMP_ULT: cond_b = z3::ult(a, b); break;
-              case llvm::CmpInst::ICMP_ULE: cond_b = z3::ule(a, b); break;
-              case llvm::CmpInst::ICMP_SGT: cond_b = (a > b); break;
-              case llvm::CmpInst::ICMP_SGE: cond_b = (a >= b); break;
-              case llvm::CmpInst::ICMP_SLT: cond_b = (a < b); break;
-              case llvm::CmpInst::ICMP_SLE: cond_b = (a <= b); break;
-              default: cond_b = ctx_.bool_val(false); break;
+              case llvm::CmpInst::ICMP_EQ:
+                cond_b = (a == b);
+                break;
+              case llvm::CmpInst::ICMP_NE:
+                cond_b = (a != b);
+                break;
+              case llvm::CmpInst::ICMP_UGT:
+                cond_b = z3::ugt(a, b);
+                break;
+              case llvm::CmpInst::ICMP_UGE:
+                cond_b = z3::uge(a, b);
+                break;
+              case llvm::CmpInst::ICMP_ULT:
+                cond_b = z3::ult(a, b);
+                break;
+              case llvm::CmpInst::ICMP_ULE:
+                cond_b = z3::ule(a, b);
+                break;
+              case llvm::CmpInst::ICMP_SGT:
+                cond_b = (a > b);
+                break;
+              case llvm::CmpInst::ICMP_SGE:
+                cond_b = (a >= b);
+                break;
+              case llvm::CmpInst::ICMP_SLT:
+                cond_b = (a < b);
+                break;
+              case llvm::CmpInst::ICMP_SLE:
+                cond_b = (a <= b);
+                break;
+              default:
+                cond_b = ctx_.bool_val(false);
+                break;
             }
-            st.env.insert_or_assign(
-                &I, z3::ite(cond_b, ctx_.bv_val(1, 1), ctx_.bv_val(0, 1)));
+            st.env.insert_or_assign(&I, z3::ite(cond_b, ctx_.bv_val(1, 1), ctx_.bv_val(0, 1)));
             continue;
           }
 
@@ -982,21 +1069,26 @@ class Z3Translator {
                     ov_b = !z3::bvadd_no_overflow(a, b, /*is_signed=*/false);
                     break;
                   case llvm::Intrinsic::sadd_with_overflow:
-                    ov_b = !z3::bvadd_no_overflow(a, b, /*is_signed=*/true) ||
-                           !z3::bvadd_no_underflow(a, b);
+                    ov_b = !z3::bvadd_no_overflow(a, b, /*is_signed=*/true) || !z3::bvadd_no_underflow(a, b);
                     break;
                   case llvm::Intrinsic::usub_with_overflow:
                     ov_b = !z3::bvsub_no_underflow(a, b, /*is_signed=*/false);
                     break;
                   case llvm::Intrinsic::ssub_with_overflow:
-                    ov_b = !z3::bvsub_no_overflow(a, b) ||
-                           !z3::bvsub_no_underflow(a, b, /*is_signed=*/true);
+                    ov_b = !z3::bvsub_no_overflow(a, b) || !z3::bvsub_no_underflow(a, b, /*is_signed=*/true);
+                    break;
+                  case llvm::Intrinsic::umul_with_overflow:
+                    ov_b = !z3::bvmul_no_overflow(a, b, /*is_signed=*/false);
+                    break;
+                  case llvm::Intrinsic::smul_with_overflow:
+                    ov_b = !z3::bvmul_no_overflow(a, b, /*is_signed=*/true) || !z3::bvmul_no_underflow(a, b);
                     break;
                   default:
+                    out.sound = false;
+                    out.unsound_reason = "Unsupported overflow intrinsic in Z3Translator";
                     break;
                 }
-                st.env.insert_or_assign(
-                    &I, z3::ite(ov_b, ctx_.bv_val(1, 1), ctx_.bv_val(0, 1)));
+                st.env.insert_or_assign(&I, z3::ite(ov_b, ctx_.bv_val(1, 1), ctx_.bv_val(0, 1)));
               }
               continue;
             }
@@ -1005,6 +1097,12 @@ class Z3Translator {
           if (auto* call = llvm::dyn_cast<llvm::CallBase>(&I)) {
             if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(&I)) {
               if (intr->getType()->isStructTy()) continue;
+              if (intr->getIntrinsicID() == llvm::Intrinsic::memset) {
+                // Local addrspace(0) zero-init memset (e.g. %karyo_regs / %karyo_cstack)
+                if (intr->arg_size() >= 3 && intr->getArgOperand(0)->getType()->getPointerAddressSpace() == 0) {
+                  continue;
+                }
+              }
               if (intr->getIntrinsicID() == llvm::Intrinsic::addressofreturnaddress) {
                 st.env.insert_or_assign(&I, ctx_.bv_val(uint64_t{0x7FFF0000ULL}, ptr_bits_));
                 continue;
@@ -1032,8 +1130,7 @@ class Z3Translator {
               if (intr->getIntrinsicID() == llvm::Intrinsic::ctlz) {
                 z3::expr res_lz = ctx_.bv_val(bw, bw);
                 for (unsigned k = 0; k < bw; ++k) {
-                  res_lz = z3::ite(a.extract(k, k) == ctx_.bv_val(1, 1),
-                                   ctx_.bv_val(bw - 1 - k, bw), res_lz);
+                  res_lz = z3::ite(a.extract(k, k) == ctx_.bv_val(1, 1), ctx_.bv_val(bw - 1 - k, bw), res_lz);
                 }
                 st.env.insert_or_assign(&I, res_lz);
                 continue;
@@ -1050,12 +1147,15 @@ class Z3Translator {
                     insn_va = ci->getZExtValue();
                   }
                 }
-                out.indirect_jumps.push_back(
-                    {insn_va, bb->getName().str(), st.reach, target_bv});
+                out.indirect_jumps.push_back({insn_va, bb->getName().str(), st.reach, target_bv});
                 continue;
               }
 
-              // Model external functions / opaque intrinsics as Z3 uninterpreted functions (UF)!
+              const bool is_pure_uf = cname.starts_with("karyo.intrinsic.entry_reg") || callee->doesNotAccessMemory();
+              if (!is_pure_uf) {
+                out.sound = false;
+                out.unsound_reason = "Impure external call: " + cname.str();
+              }
               if (call->getType()->isIntegerTy()) {
                 unsigned rbw = call->getType()->getIntegerBitWidth();
                 z3::sort_vector domain(ctx_);
@@ -1069,6 +1169,9 @@ class Z3Translator {
                 st.env.insert_or_assign(&I, uf(args));
                 continue;
               }
+            } else {
+              out.sound = false;
+              out.unsound_reason = "Indirect call not supported in Z3Translator";
             }
             continue;
           }
@@ -1109,10 +1212,16 @@ class Z3Translator {
           }
 
           if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(&I)) {
-            z3::expr rv = ret->getReturnValue() ? eval_value(st, ret->getReturnValue())
-                                                : ctx_.bv_val(0, ptr_bits_);
-            returns.push_back({st.reach, rv, st.local_mem});
+            z3::expr rv = ret->getReturnValue() ? eval_value(st, ret->getReturnValue()) : ctx_.bv_val(0, ptr_bits_);
+            returns.push_back({st.reach, rv, st.local_mem, st.ram_mem});
             break;
+          }
+
+          if (!llvm::isa<llvm::UnreachableInst>(&I)) {
+            out.sound = false;
+            if (out.unsound_reason.empty()) {
+              out.unsound_reason = std::string("Unsupported instruction in Z3Translator: ") + I.getOpcodeName();
+            }
           }
         }
       }
@@ -1123,21 +1232,27 @@ class Z3Translator {
 
     if (returns.empty()) {
       out.ret_expr = ctx_.bv_val(0, ptr_bits_);
+      out.ram_mem = initial_ram_;
+      out.returned = ctx_.bool_val(false);
     } else {
       z3::expr acc_ret = returns.back().val;
       z3::expr acc_lmem = returns.back().local_mem;
+      z3::expr acc_rmem = returns.back().ram_mem;
+      z3::expr any_ret = returns.back().cond;
       for (int i = static_cast<int>(returns.size()) - 2; i >= 0; --i) {
         acc_ret = z3::ite(returns[i].cond, returns[i].val, acc_ret);
         acc_lmem = z3::ite(returns[i].cond, returns[i].local_mem, acc_lmem);
+        acc_rmem = z3::ite(returns[i].cond, returns[i].ram_mem, acc_rmem);
+        any_ret = any_ret || returns[i].cond;
       }
       out.ret_expr = acc_ret.simplify();
+      out.ram_mem = acc_rmem.simplify();
+      out.returned = any_ret.simplify();
       if (raw_abi) {
         for (size_t i = 0; i < rnames.size(); ++i) {
           if (rnames[i] == "rsp" || rnames[i] == "esp") continue;
           out.state_out.emplace(
-              i, read_array_le(acc_lmem, ctx_.bv_val(kStatePtrVal + i * ptr_bytes_, ptr_bits_),
-                               ptr_bits_)
-                     .simplify());
+              i, read_array_le(acc_lmem, ctx_.bv_val(kStatePtrVal + i * ptr_bytes_, ptr_bits_), ptr_bits_).simplify());
         }
       }
     }
@@ -1161,8 +1276,7 @@ class Z3Translator {
 // Public Z3Engine API
 // ============================================================================
 
-EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule& mod_b,
-                                   const EquivOptions& opts) {
+EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule& mod_b, const EquivOptions& opts) {
   EquivResult result;
   if (mod_a.arch() != mod_b.arch()) {
     result.status = EquivStatus::Unknown;
@@ -1218,7 +1332,8 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
         break;
       }
 
-      bool mismatch = (ra.ret_val != rb.ret_val) || (ra.state_out != rb.state_out);
+      bool mismatch =
+          (ra.ret_val != rb.ret_val) || (ra.state_out != rb.state_out) || (ra.target_writes != rb.target_writes);
       if (mismatch) {
         result.status = EquivStatus::CounterexampleFound;
         result.equivalent = false;
@@ -1231,12 +1346,52 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
     result.fuzz_passed = all_concrete_ran;
   }
 
+  auto ret_types_match = [](const llvm::Type* ta, const llvm::Type* tb) -> bool {
+    if (ta->isVoidTy() != tb->isVoidTy()) return false;
+    if (ta->isVoidTy()) return true;
+    if (ta->isIntegerTy() && tb->isIntegerTy()) {
+      return ta->getIntegerBitWidth() == tb->getIntegerBitWidth();
+    }
+    return ta->getTypeID() == tb->getTypeID();
+  };
+  if (!ret_types_match(fa->getReturnType(), fb->getReturnType())) {
+    result.status = EquivStatus::CounterexampleFound;
+    result.equivalent = false;
+    result.reason = "Return types differ between functions";
+    return result;
+  }
+
   // Stage 2: Exact Z3 Bitvector & Array Equivalence Proof
   z3::context ctx;
   Z3Translator translator(ctx, arch, opts.overlay);
 
   SymFunctionResult sa = translator.translate(*fa, opts.max_loop_iters);
   SymFunctionResult sb = translator.translate(*fb, opts.max_loop_iters);
+
+  if (!sa.sound || !sb.sound) {
+    result.status = EquivStatus::Unknown;
+    result.equivalent = false;
+    result.reason = !sa.sound ? sa.unsound_reason : sb.unsound_reason;
+    return result;
+  }
+
+  z3::solver solver(ctx);
+  z3::params p(ctx);
+  p.set("timeout", opts.timeout_ms);
+  solver.set(p);
+
+  if (!sa.truncated.is_false() || !sb.truncated.is_false()) {
+    solver.push();
+    solver.add(sa.truncated || sb.truncated);
+    auto tres = solver.check();
+    solver.pop();
+    if (tres != z3::unsat) {
+      result.status = EquivStatus::Unknown;
+      result.equivalent = false;
+      result.reason = "Loop unrolling bound exceeded; cannot prove equivalence";
+      return result;
+    }
+  }
 
   z3::expr ret_a = sa.ret_expr;
   z3::expr ret_b = sb.ret_expr;
@@ -1245,19 +1400,16 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
   if (bwa < bwb) ret_a = z3::zext(ret_a, bwb - bwa);
   if (bwb < bwa) ret_b = z3::zext(ret_b, bwa - bwb);
 
-  z3::expr diff_cond = (ret_a != ret_b);
+  z3::expr diff_cond =
+      (sa.returned != sb.returned) || (sa.returned && ((ret_a != ret_b) || (sa.ram_mem != sb.ram_mem)));
   if (is_raw_state_func(*fa) && is_raw_state_func(*fb)) {
     for (const auto& [slot_idx, expr_a] : sa.state_out) {
       if (sb.state_out.contains(slot_idx)) {
-        diff_cond = diff_cond || (expr_a != sb.state_out.at(slot_idx));
+        diff_cond = diff_cond || (sa.returned && (expr_a != sb.state_out.at(slot_idx)));
       }
     }
   }
 
-  z3::solver solver(ctx);
-  z3::params p(ctx);
-  p.set("timeout", opts.timeout_ms);
-  solver.set(p);
   solver.add(diff_cond);
 
   switch (solver.check()) {
@@ -1291,8 +1443,8 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
   return result;
 }
 
-uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* overlay,
-                                          uint32_t timeout_ms, uint32_t /*max_loop_iters*/) {
+uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* overlay, uint32_t timeout_ms,
+                                          uint32_t /*max_loop_iters*/) {
   llvm::Function* F = find_main_func_mut(mod.module());
   if (!F) return 0;
 
@@ -1333,8 +1485,7 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
   std::vector<z3::expr> phi_invariants;
   std::unordered_set<const llvm::PHINode*> constrained_phis;
 
-  std::function<z3::expr(const llvm::Value*, int)> eval_cone =
-      [&](const llvm::Value* v, int depth) -> z3::expr {
+  std::function<z3::expr(const llvm::Value*, int)> eval_cone = [&](const llvm::Value* v, int depth) -> z3::expr {
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
       return bv_from_ap(ci->getValue());
     }
@@ -1343,8 +1494,7 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
       return get_leaf_bv(v, bw);
     }
     if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
-      if (ce->getOpcode() == llvm::Instruction::IntToPtr ||
-          ce->getOpcode() == llvm::Instruction::PtrToInt) {
+      if (ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) {
         if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
           return bv_from_ap(ci->getValue().zextOrTrunc(ptr_bits));
         }
@@ -1361,8 +1511,7 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
 
     if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
       z3::expr leaf = get_leaf_bv(phi, v_bw);
-      if (phi->getNumIncomingValues() > 0 && phi->getNumIncomingValues() <= 16 &&
-          constrained_phis.insert(phi).second) {
+      if (phi->getNumIncomingValues() > 0 && phi->getNumIncomingValues() <= 16 && constrained_phis.insert(phi).second) {
         bool all_const = true;
         std::vector<z3::expr> opts_c;
         for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
@@ -1377,7 +1526,8 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
         }
         if (all_const && !opts_c.empty()) {
           z3::expr disj = opts_c[0];
-          for (size_t i = 1; i < opts_c.size(); ++i) disj = disj || opts_c[i];
+          for (size_t i = 1; i < opts_c.size(); ++i)
+            disj = disj || opts_c[i];
           phi_invariants.push_back(disj.simplify());
         }
       }
@@ -1415,13 +1565,27 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
       unsigned bw = a.get_sort().bv_size();
       z3::expr r(ctx);
       switch (bo->getOpcode()) {
-        case llvm::Instruction::Add:  r = a + b; break;
-        case llvm::Instruction::Sub:  r = a - b; break;
-        case llvm::Instruction::Mul:  r = a * b; break;
-        case llvm::Instruction::UDiv: r = z3::udiv(a, b); break;
-        case llvm::Instruction::SDiv: r = a / b; break;
-        case llvm::Instruction::URem: r = z3::urem(a, b); break;
-        case llvm::Instruction::SRem: r = z3::srem(a, b); break;
+        case llvm::Instruction::Add:
+          r = a + b;
+          break;
+        case llvm::Instruction::Sub:
+          r = a - b;
+          break;
+        case llvm::Instruction::Mul:
+          r = a * b;
+          break;
+        case llvm::Instruction::UDiv:
+          r = z3::udiv(a, b);
+          break;
+        case llvm::Instruction::SDiv:
+          r = a / b;
+          break;
+        case llvm::Instruction::URem:
+          r = z3::urem(a, b);
+          break;
+        case llvm::Instruction::SRem:
+          r = z3::srem(a, b);
+          break;
         case llvm::Instruction::Shl:
           r = z3::ite(z3::uge(b, ctx.bv_val(bw, bw)), ctx.bv_val(0, bw), z3::shl(a, b));
           break;
@@ -1429,35 +1593,50 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
           r = z3::ite(z3::uge(b, ctx.bv_val(bw, bw)), ctx.bv_val(0, bw), z3::lshr(a, b));
           break;
         case llvm::Instruction::AShr:
-          r = z3::ite(z3::uge(b, ctx.bv_val(bw, bw)), z3::ashr(a, ctx.bv_val(bw - 1, bw)),
-                      z3::ashr(a, b));
+          r = z3::ite(z3::uge(b, ctx.bv_val(bw, bw)), z3::ashr(a, ctx.bv_val(bw - 1, bw)), z3::ashr(a, b));
           break;
-        case llvm::Instruction::And:  r = a & b; break;
-        case llvm::Instruction::Or:   r = a | b; break;
-        case llvm::Instruction::Xor:  r = a ^ b; break;
-        default: r = get_leaf_bv(v, v_bw); break;
+        case llvm::Instruction::And:
+          r = a & b;
+          break;
+        case llvm::Instruction::Or:
+          r = a | b;
+          break;
+        case llvm::Instruction::Xor:
+          r = a ^ b;
+          break;
+        default:
+          r = get_leaf_bv(v, v_bw);
+          break;
       }
       cone_memo.emplace(v, r);
       return r;
     }
 
     if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
-      z3::expr s = eval_cone(ci->getOperand(0), depth + 1);
-      unsigned sbw = s.get_sort().bv_size();
-      z3::expr r = s;
-      if (ci->getOpcode() == llvm::Instruction::Trunc && v_bw < sbw) {
-        r = s.extract(v_bw - 1, 0);
-      } else if (ci->getOpcode() == llvm::Instruction::ZExt && v_bw > sbw) {
-        r = z3::zext(s, v_bw - sbw);
-      } else if (ci->getOpcode() == llvm::Instruction::SExt && v_bw > sbw) {
-        r = z3::sext(s, v_bw - sbw);
-      } else if (v_bw < sbw) {
-        r = s.extract(v_bw - 1, 0);
-      } else if (v_bw > sbw) {
-        r = z3::zext(s, v_bw - sbw);
+      auto opc = ci->getOpcode();
+      if (opc == llvm::Instruction::Trunc || opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt ||
+          opc == llvm::Instruction::PtrToInt || opc == llvm::Instruction::IntToPtr ||
+          (opc == llvm::Instruction::BitCast && ci->getSrcTy()->isIntegerTy() && ci->getDestTy()->isIntegerTy())) {
+        z3::expr s = eval_cone(ci->getOperand(0), depth + 1);
+        unsigned sbw = s.get_sort().bv_size();
+        z3::expr r = s;
+        if (opc == llvm::Instruction::Trunc && v_bw < sbw) {
+          r = s.extract(v_bw - 1, 0);
+        } else if (opc == llvm::Instruction::ZExt && v_bw > sbw) {
+          r = z3::zext(s, v_bw - sbw);
+        } else if (opc == llvm::Instruction::SExt && v_bw > sbw) {
+          r = z3::sext(s, v_bw - sbw);
+        } else if (v_bw < sbw) {
+          r = s.extract(v_bw - 1, 0);
+        } else if (v_bw > sbw) {
+          r = z3::zext(s, v_bw - sbw);
+        }
+        cone_memo.emplace(v, r);
+        return r;
       }
-      cone_memo.emplace(v, r);
-      return r;
+      z3::expr leaf = get_leaf_bv(v, v_bw);
+      cone_memo.emplace(v, leaf);
+      return leaf;
     }
 
     if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(v)) {
@@ -1465,17 +1644,39 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
       z3::expr b = eval_cone(ic->getOperand(1), depth + 1);
       z3::expr cb(ctx);
       switch (ic->getPredicate()) {
-        case llvm::CmpInst::ICMP_EQ:  cb = (a == b); break;
-        case llvm::CmpInst::ICMP_NE:  cb = (a != b); break;
-        case llvm::CmpInst::ICMP_UGT: cb = z3::ugt(a, b); break;
-        case llvm::CmpInst::ICMP_UGE: cb = z3::uge(a, b); break;
-        case llvm::CmpInst::ICMP_ULT: cb = z3::ult(a, b); break;
-        case llvm::CmpInst::ICMP_ULE: cb = z3::ule(a, b); break;
-        case llvm::CmpInst::ICMP_SGT: cb = (a > b); break;
-        case llvm::CmpInst::ICMP_SGE: cb = (a >= b); break;
-        case llvm::CmpInst::ICMP_SLT: cb = (a < b); break;
-        case llvm::CmpInst::ICMP_SLE: cb = (a <= b); break;
-        default: cb = ctx.bool_val(false); break;
+        case llvm::CmpInst::ICMP_EQ:
+          cb = (a == b);
+          break;
+        case llvm::CmpInst::ICMP_NE:
+          cb = (a != b);
+          break;
+        case llvm::CmpInst::ICMP_UGT:
+          cb = z3::ugt(a, b);
+          break;
+        case llvm::CmpInst::ICMP_UGE:
+          cb = z3::uge(a, b);
+          break;
+        case llvm::CmpInst::ICMP_ULT:
+          cb = z3::ult(a, b);
+          break;
+        case llvm::CmpInst::ICMP_ULE:
+          cb = z3::ule(a, b);
+          break;
+        case llvm::CmpInst::ICMP_SGT:
+          cb = (a > b);
+          break;
+        case llvm::CmpInst::ICMP_SGE:
+          cb = (a >= b);
+          break;
+        case llvm::CmpInst::ICMP_SLT:
+          cb = (a < b);
+          break;
+        case llvm::CmpInst::ICMP_SLE:
+          cb = (a <= b);
+          break;
+        default:
+          cb = ctx.bool_val(false);
+          break;
       }
       z3::expr r = z3::ite(cb, ctx.bv_val(1, 1), ctx.bv_val(0, 1));
       cone_memo.emplace(v, r);
@@ -1500,26 +1701,39 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
         if (idx == 0) {
           switch (intr->getIntrinsicID()) {
             case llvm::Intrinsic::uadd_with_overflow:
-            case llvm::Intrinsic::sadd_with_overflow: r = a + b; break;
+            case llvm::Intrinsic::sadd_with_overflow:
+              r = a + b;
+              break;
             case llvm::Intrinsic::usub_with_overflow:
-            case llvm::Intrinsic::ssub_with_overflow: r = a - b; break;
+            case llvm::Intrinsic::ssub_with_overflow:
+              r = a - b;
+              break;
             case llvm::Intrinsic::umul_with_overflow:
-            case llvm::Intrinsic::smul_with_overflow: r = a * b; break;
-            default: break;
+            case llvm::Intrinsic::smul_with_overflow:
+              r = a * b;
+              break;
+            default:
+              break;
           }
         } else {
           z3::expr ov_b = ctx.bool_val(false);
           bool known = true;
           switch (intr->getIntrinsicID()) {
             case llvm::Intrinsic::uadd_with_overflow:
-              ov_b = !z3::bvadd_no_overflow(a, b, false); break;
+              ov_b = !z3::bvadd_no_overflow(a, b, false);
+              break;
             case llvm::Intrinsic::sadd_with_overflow:
-              ov_b = !z3::bvadd_no_overflow(a, b, true) || !z3::bvadd_no_underflow(a, b); break;
+              ov_b = !z3::bvadd_no_overflow(a, b, true) || !z3::bvadd_no_underflow(a, b);
+              break;
             case llvm::Intrinsic::usub_with_overflow:
-              ov_b = !z3::bvsub_no_underflow(a, b, false); break;
+              ov_b = !z3::bvsub_no_underflow(a, b, false);
+              break;
             case llvm::Intrinsic::ssub_with_overflow:
-              ov_b = !z3::bvsub_no_overflow(a, b) || !z3::bvsub_no_underflow(a, b, true); break;
-            default: known = false; break;
+              ov_b = !z3::bvsub_no_overflow(a, b) || !z3::bvsub_no_underflow(a, b, true);
+              break;
+            default:
+              known = false;
+              break;
           }
           if (known) r = z3::ite(ov_b, ctx.bv_val(1, 1), ctx.bv_val(0, 1));
         }
@@ -1547,6 +1761,7 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
 
     phi_invariants.clear();
     constrained_phis.clear();
+    cone_memo.clear();
 
     z3::expr cond_bv = eval_cone(br->getCondition(), 0);
     z3::expr cond = (cond_bv == ctx.bv_val(1, 1)).simplify();
@@ -1608,10 +1823,8 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
   uint32_t folded = 0;
   for (const auto& act : actions) {
     llvm::BasicBlock* parent_bb = act.br->getParent();
-    llvm::BasicBlock* live_succ =
-        act.always_true ? act.br->getSuccessor(0) : act.br->getSuccessor(1);
-    llvm::BasicBlock* dead_succ =
-        act.always_true ? act.br->getSuccessor(1) : act.br->getSuccessor(0);
+    llvm::BasicBlock* live_succ = act.always_true ? act.br->getSuccessor(0) : act.br->getSuccessor(1);
+    llvm::BasicBlock* dead_succ = act.always_true ? act.br->getSuccessor(1) : act.br->getSuccessor(0);
 
     if (live_succ != dead_succ) {
       dead_succ->removePredecessor(parent_bb);
@@ -1625,10 +1838,8 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
   return folded;
 }
 
-std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const LiftedModule& mod,
-                                                                    const OverlayMap* overlay,
-                                                                    uint32_t max_targets,
-                                                                    uint32_t timeout_ms,
+std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const LiftedModule& mod, const OverlayMap* overlay,
+                                                                    uint32_t max_targets, uint32_t timeout_ms,
                                                                     uint32_t max_loop_iters) {
   std::vector<IndirectTargetSet> out;
   const llvm::Function* F = find_main_func(mod.module());
@@ -1650,8 +1861,7 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
       return collect_ir_targets(itp->getOperand(0), dst, depth + 1);
     }
     if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
-      if (ce->getOpcode() == llvm::Instruction::IntToPtr ||
-          ce->getOpcode() == llvm::Instruction::ZExt ||
+      if (ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::ZExt ||
           ce->getOpcode() == llvm::Instruction::BitCast) {
         return collect_ir_targets(ce->getOperand(0), dst, depth + 1);
       }
@@ -1662,8 +1872,7 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
       return ok_t && ok_f;
     }
     if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
-      if (phi->getNumIncomingValues() == 0 || phi->getNumIncomingValues() > max_targets)
-        return false;
+      if (phi->getNumIncomingValues() == 0 || phi->getNumIncomingValues() > max_targets) return false;
       bool all_ok = true;
       for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
         const llvm::Value* inc = phi->getIncomingValue(i);
@@ -1698,8 +1907,8 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
   for (const auto& BB : *F) {
     for (const auto& I : BB) {
       auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
-      if (!ci || !ci->getCalledFunction() ||
-          ci->getCalledFunction()->getName() != "karyo.jump_indirect" || ci->arg_size() < 2) {
+      if (!ci || !ci->getCalledFunction() || ci->getCalledFunction()->getName() != "karyo.jump_indirect" ||
+          ci->arg_size() < 2) {
         continue;
       }
       auto* va_ci = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1));
@@ -1728,8 +1937,7 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
   for (const auto& BB : *F) {
     for (const auto& I : BB) {
       if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
-        if (ci->getCalledFunction() &&
-            ci->getCalledFunction()->getName() == "karyo.jump_indirect") {
+        if (ci->getCalledFunction() && ci->getCalledFunction()->getName() == "karyo.jump_indirect") {
           ++total_sites;
         }
       }
@@ -1743,19 +1951,39 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
   Z3Translator translator(ctx, mod.arch(), overlay);
   SymFunctionResult sym = translator.translate(*F, max_loop_iters);
 
+  // Merge loop-unrolled IndirectJumpSites by (block_name, insn_va) and enforce a total
+  // wall-clock budget (`timeout_ms`) across the target enumeration loop.
+  std::map<std::pair<std::string, VA>, size_t> site_idx;
   for (const auto& site : sym.indirect_jumps) {
     if (resolved_blocks.contains(site.block_name)) continue;
-    IndirectTargetSet tset;
-    tset.insn_va = site.insn_va;
-    tset.block_name = site.block_name;
+    auto key = std::make_pair(site.block_name, site.insn_va);
+    auto it = site_idx.find(key);
+    if (it == site_idx.end()) {
+      site_idx[key] = out.size();
+      IndirectTargetSet tset;
+      tset.insn_va = site.insn_va;
+      tset.block_name = site.block_name;
+      out.push_back(std::move(tset));
+      it = site_idx.find(key);
+    }
+    IndirectTargetSet& tset = out[it->second];
 
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     z3::solver solver(ctx);
-    z3::params p(ctx);
-    p.set("timeout", timeout_ms);
-    solver.set(p);
     solver.add(site.reach);
+    for (VA existing : tset.targets) {
+      solver.add(site.target != ctx.bv_val(existing, site.target.get_sort().bv_size()));
+    }
 
-    for (uint32_t k = 0; k < max_targets; ++k) {
+    for (uint32_t k = static_cast<uint32_t>(tset.targets.size()); k < max_targets; ++k) {
+      auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) break;
+      auto rem_ms =
+          static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+      z3::params p(ctx);
+      p.set("timeout", std::max<uint32_t>(1u, rem_ms));
+      solver.set(p);
+
       auto res = solver.check();
       if (res == z3::unsat) {
         tset.complete = true;
@@ -1774,16 +2002,13 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
 
     std::sort(tset.targets.begin(), tset.targets.end());
     tset.targets.erase(std::unique(tset.targets.begin(), tset.targets.end()), tset.targets.end());
-    out.push_back(std::move(tset));
   }
 
   return out;
 }
 
-uint32_t Z3Engine::resolve_in_module_indirect_branches(LiftedModule& mod,
-                                                       const OverlayMap* overlay,
-                                                       uint32_t max_targets,
-                                                       uint32_t timeout_ms) {
+uint32_t Z3Engine::resolve_in_module_indirect_branches(LiftedModule& mod, const OverlayMap* overlay,
+                                                       uint32_t max_targets, uint32_t timeout_ms) {
   llvm::Function* F = find_main_func_mut(mod.module());
   if (!F) return 0;
 
@@ -1810,8 +2035,7 @@ uint32_t Z3Engine::resolve_in_module_indirect_branches(LiftedModule& mod,
       llvm::CallInst* jmp_call = nullptr;
       for (auto& I : BB) {
         if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
-          if (ci->getCalledFunction() &&
-              ci->getCalledFunction()->getName() == "karyo.jump_indirect") {
+          if (ci->getCalledFunction() && ci->getCalledFunction()->getName() == "karyo.jump_indirect") {
             jmp_call = ci;
             break;
           }
@@ -1828,11 +2052,26 @@ uint32_t Z3Engine::resolve_in_module_indirect_branches(LiftedModule& mod,
       if (matched.empty()) continue;
 
       llvm::Value* target_val = jmp_call->getArgOperand(0);
+      if (!llvm::isa<llvm::IntegerType>(target_val->getType())) continue;
       auto* term = BB.getTerminator();
-      llvm::BasicBlock* def_dest =
-          (term && term->getNumSuccessors() > 0) ? term->getSuccessor(0) : &F->back();
-
-      if (term) term->eraseFromParent();
+      llvm::BasicBlock* def_dest = nullptr;
+      if (term && term->getNumSuccessors() > 0) {
+        def_dest = term->getSuccessor(0);
+      } else {
+        def_dest = llvm::BasicBlock::Create(F->getContext(), BB.getName() + ".ind_default", F);
+        llvm::IRBuilder<> db(def_dest);
+        db.CreateUnreachable();
+      }
+      if (term) {
+        std::set<llvm::BasicBlock*> old_succs;
+        for (unsigned s = 0; s < term->getNumSuccessors(); ++s) {
+          if (term->getSuccessor(s) != def_dest) old_succs.insert(term->getSuccessor(s));
+        }
+        for (llvm::BasicBlock* os : old_succs) {
+          os->removePredecessor(&BB);
+        }
+        term->eraseFromParent();
+      }
       jmp_call->eraseFromParent();
 
       llvm::IRBuilder<> B(&BB);

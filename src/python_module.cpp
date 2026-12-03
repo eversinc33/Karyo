@@ -1793,7 +1793,7 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
     }
   }
 
-  // Proposal 1: `site_targets` (dict mapping int site_id or str block_name -> list[int])
+  // `site_targets`: dict mapping int site_id or str block_name -> list[int]
   if (PyObject* st = PyDict_GetItemString(cfg_dict, "site_targets"); st && PyDict_Check(st)) {
     PyObject* k = nullptr;
     PyObject* v = nullptr;

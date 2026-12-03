@@ -314,7 +314,7 @@ class LiftedIR:
         strict_01: bool = True,
         max_leaves: int = 14,
     ) -> Optional[List[int]]:
-        """Proposal 2: Exact lockstep evaluation of a bounded `{0, 1}` boolean-domain cone."""
+        """Exact lockstep evaluation of a bounded `{0, 1}` boolean-domain cone."""
         self._check_fresh(inst)
         res = _native.module_eval_boolean_cone(
             self._handle,

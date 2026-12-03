@@ -1641,7 +1641,7 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
       }
     }
 
-    // Proposal 5.1: compute conservative 64-bit unsigned ConstantRange for dynamic offsets
+    // Compute conservative 64-bit unsigned ConstantRange for dynamic offsets
     // using llvm::computeKnownBits + recursive bounds over Select/ZExt/SExt/And/Add/Mul/Shl/LShr.
     std::function<llvm::ConstantRange(llvm::Value*, unsigned)> compute_range64 =
         [&](llvm::Value* v, unsigned depth) -> llvm::ConstantRange {

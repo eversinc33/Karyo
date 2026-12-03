@@ -322,7 +322,7 @@ void code_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_dat
 uint32_t win32_stdcall_pop_bytes(const std::string& raw_name) {
   std::string name = raw_name;
   // Strip optional @N stdcall suffix if decorated
-  if (auto at = name.rfind('@'); at != std::string::npos && at > 0) {
+  if (auto at = name.rfind('@'); at != std::string::npos && at > 0 && at + 1 < name.size()) {
     bool all_digits = true;
     for (size_t i = at + 1; i < name.size(); ++i) {
       if (name[i] < '0' || name[i] > '9') {
@@ -331,7 +331,12 @@ uint32_t win32_stdcall_pop_bytes(const std::string& raw_name) {
       }
     }
     if (all_digits) {
-      return static_cast<uint32_t>(std::stoul(name.substr(at + 1)));
+      try {
+        unsigned long val = std::stoul(name.substr(at + 1));
+        if (val <= 0xFFFFul) return static_cast<uint32_t>(val);
+      } catch (...) {
+        return 0;
+      }
     }
   }
   return 0;
@@ -566,14 +571,19 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   uint64_t until_va = opts.stop_va.value_or(ret_sentinel);
   err = uc_emu_start(guard.uc, start_va, until_va, 0, opts.max_insns);
   res.insns_executed = hook_ctx.count;
-  if (err == KARYO_UC_ERR_OK || hook_ctx.stopped_cleanly) {
+  res.final_regs = read_all_gprs(guard.uc, arch_, rtable);
+  res.final_pc = res.final_regs[arch_ == Arch::X86_64 ? "rip" : "eip"];
+  if (err == KARYO_UC_ERR_OK) {
+    if (hook_ctx.stopped_cleanly || res.final_pc == until_va || opts.max_insns == 0) {
+      res.halted_cleanly = true;
+    } else {
+      res.error = "Exceeded max_insns without reaching stop address";
+    }
+  } else if (hook_ctx.stopped_cleanly) {
     res.halted_cleanly = true;
   } else {
     res.error = uc_strerror(err);
   }
-
-  res.final_regs = read_all_gprs(guard.uc, arch_, rtable);
-  res.final_pc = res.final_regs[arch_ == Arch::X86_64 ? "rip" : "eip"];
 
   // Capture requested memory snapshots (and overlay view for post-unpack disassembly!)
   OverlayMap post_mem = mem.clone();
@@ -766,7 +776,10 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
     }
 
     for (const auto& [cmp_va, cmp_sz] : ic.compare_mem) {
-      if (ra.snapshots[cmp_va] != rb.snapshots[cmp_va]) {
+      auto ita = ra.snapshots.find(cmp_va);
+      auto itb = rb.snapshots.find(cmp_va);
+      if (ita == ra.snapshots.end() || itb == rb.snapshots.end() || ita->second.size() != cmp_sz ||
+          itb->second.size() != cmp_sz || ita->second != itb->second) {
         out.failing_input = opts.initial_regs;
         out.failing_input["case_index"] = ci;
         out.expected_ret = ret_a;

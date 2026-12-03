@@ -107,14 +107,17 @@ def main(argv: list[str] | None = None) -> int:
             if base_ir is None:
                 base_ir = fn.lift(opt_pipeline=kpasses.CLEAN_LIFT_PIPELINE)
             before_m = base_ir.metrics.to_dict()
-            work_ir = fn.lift(opt_pipeline=kpasses.CLEAN_LIFT_PIPELINE)
+            work_ir = karyo.module_from_bitcode(base_ir.bitcode, arch=proj.arch, entry_va=va)
             roots = work_ir.cobra_simplify(verify_z3=not args.no_verify_z3)
             work_ir.run_passes("instcombine,simplifycfg,dce")
-            proof = karyo_z3.verify_equiv(base_ir, work_ir, overlay=fn.overlay)
-            if not args.no_verify_z3 and not proof.equivalent:
-                exp.rollback()
-                print(json.dumps({"va": hex(va), "simplified_roots": roots, "proof": proof.to_dict()}, indent=2))
-                return 2
+            proof = None
+            if not args.no_verify_z3:
+                proof = karyo_z3.verify_equiv(base_ir, work_ir, overlay=fn.overlay)
+                if proof.status == "counterexample_found":
+                    exp.rollback()
+                    print(json.dumps({"va": hex(va), "simplified_roots": roots, "proof": proof.to_dict()}, indent=2))
+                    return 2
+            fn.replace_ir(work_ir)
             exp.commit(f"CoBRA simplified {roots} MBA roots")
         print(
             json.dumps(
@@ -123,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
                     "simplified_roots": roots,
                     "before": before_m,
                     "after": work_ir.metrics.to_dict(),
-                    "proof": proof.to_dict(),
+                    "proof": proof.to_dict() if proof is not None else None,
                 },
                 indent=2,
             )

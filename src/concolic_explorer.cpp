@@ -525,7 +525,7 @@ struct SymVal {
 };
 
 static bool collect_finite_targets_from_val(llvm::Value* v, std::vector<VA>& out) {
-  // Proposal 2: Try exact lockstep boolean-domain cone evaluation first (handles correlated
+  // Try exact lockstep boolean-domain cone evaluation first (handles correlated
   // scalar & `<2 x iN>` arithmetic/select dispatchers in <1ms without Cartesian over-approximation).
   if (auto cone = eval_boolean_domain_cone(v, /*strict_01=*/true, /*max_leaves=*/14)) {
     if (!cone->empty() && cone->size() <= 64) {
@@ -865,7 +865,7 @@ class ExplorerSession {
 
     recover_constant_rsp_for_sites();
 
-    // 0. Proposal 1: Direct per-site target injection (`site_targets` / `site_targets_by_name`).
+    // 0. Direct per-site target injection (`site_targets` / `site_targets_by_name`).
     //    1 target -> direct branch (no SwitchInst, no `.fswdef`); >=2 targets -> closed SwitchInst.
     if (!new_opts.site_targets.empty() || !new_opts.site_targets_by_name.empty()) {
       std::vector<IndirectTargetSet> direct_tsets;
@@ -1060,7 +1060,7 @@ class ExplorerSession {
             if (!target_expr) continue;
 
             std::vector<std::string> matched_bnames;
-            // Proposal 1: Prefer metadata-proof explicit `site_id` operand first
+            // Prefer metadata-proof explicit `site_id` operand first
             if (ji_site_id != 0) {
               if (auto id_it = site_id_to_bname_.find(ji_site_id); id_it != site_id_to_bname_.end()) {
                 if (auto sit = indirect_sites_.find(id_it->second);
@@ -4616,7 +4616,7 @@ class ExplorerSession {
               // `[RSP+4]` holds `arg0`, matching `handle_control_transfer`!
               SymVal target = coerce_sv(read_vn(op.inputs[0]), ptr_bits_);
 
-              // Proposal 4: Record CPUI_RETURN & stack-balance telemetry
+              // Record CPUI_RETURN & stack-balance telemetry
               ConcolicRetSite rs;
               rs.ret_va = cinsn.dis.va;
               rs.from_vpc = nk.vpc;

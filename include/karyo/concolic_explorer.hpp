@@ -250,7 +250,7 @@ struct ConcolicOptions {
   std::shared_ptr<ConcolicSession> resume_session;
   std::shared_ptr<const LiftedModule> resume_module;
 
-  /// Proposal 1: Direct per-site indirect target injection (keyed by `site_id` or `block_name`).
+  /// Direct per-site indirect target injection (keyed by `site_id` or `block_name`).
   /// 1 target -> direct branch; >=2 targets -> closed SwitchInst scoped strictly to that site.
   std::unordered_map<uint64_t, std::vector<VA>> site_targets;
   std::unordered_map<std::string, std::vector<VA>> site_targets_by_name;
@@ -271,7 +271,7 @@ struct ConcolicUnresolvedSite {
   std::string kind;
 };
 
-/// Proposal 1: Structured open indirect jump/tail-call site metadata.
+/// Structured open indirect jump/tail-call site metadata.
 struct JumpIndirectSiteInfo {
   uint64_t site_id = 0;
   std::string block_name;
@@ -284,7 +284,7 @@ struct JumpIndirectSiteInfo {
   std::string target_ssa_name;
 };
 
-/// Proposal 4: Telemetry for every executed x86 `RET` (`CPUI_RETURN`) site.
+/// Telemetry for every executed x86 `RET` (`CPUI_RETURN`) site.
 struct ConcolicRetSite {
   VA ret_va = 0;
   VA from_vpc = 0;
