@@ -6,9 +6,13 @@
 #include "xml.hh"
 
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
 #include <sstream>
 #include <stdexcept>
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#endif
 
 namespace karyo {
 
@@ -102,9 +106,43 @@ struct SleighEngine::Impl {
 };
 
 SleighEngine::SleighEngine(Arch arch, const std::string& spec_dir) : arch_(arch), impl_(std::make_unique<Impl>()) {
-  std::filesystem::path sla_path = std::filesystem::path(spec_dir) / (arch == Arch::X86_64 ? "x86-64.sla" : "x86.sla");
-  if (!std::filesystem::exists(sla_path)) {
-    throw std::runtime_error("SLEIGH spec file not found: " + sla_path.string());
+  const std::string sla_name = (arch == Arch::X86_64) ? "x86-64.sla" : "x86.sla";
+  std::filesystem::path sla_path;
+
+  // 1. Environment override `KARYO_SLEIGH_SPEC_DIR` (enables relocatable wheels / custom installs)
+  if (const char* env_dir = std::getenv("KARYO_SLEIGH_SPEC_DIR"); env_dir && env_dir[0] != '\0') {
+    std::filesystem::path cand = std::filesystem::path(env_dir) / sla_name;
+    if (std::filesystem::exists(cand)) {
+      sla_path = cand;
+    }
+  }
+  // 2. Caller-provided / compiled-in spec_dir
+  if (sla_path.empty() && !spec_dir.empty()) {
+    std::filesystem::path cand = std::filesystem::path(spec_dir) / sla_name;
+    if (std::filesystem::exists(cand)) {
+      sla_path = cand;
+    }
+  }
+  // 3. Relative to the loaded native library / executable (`sleigh_specs/` or `../sleigh_specs/`)
+#if defined(__linux__) || defined(__APPLE__)
+  if (sla_path.empty()) {
+    static const int kModuleAnchor = 0;
+    Dl_info dli{};
+    if (dladdr(&kModuleAnchor, &dli) != 0 && dli.dli_fname) {
+      std::filesystem::path lib_dir = std::filesystem::path(dli.dli_fname).parent_path();
+      for (const auto& rel : {std::filesystem::path("sleigh_specs"), std::filesystem::path("../sleigh_specs"),
+                              std::filesystem::path("karyo/sleigh_specs")}) {
+        std::filesystem::path cand = lib_dir / rel / sla_name;
+        if (std::filesystem::exists(cand)) {
+          sla_path = cand;
+          break;
+        }
+      }
+    }
+  }
+#endif
+  if (sla_path.empty()) {
+    throw std::runtime_error("SLEIGH spec file not found: " + (std::filesystem::path(spec_dir) / sla_name).string());
   }
 
   impl_->sleigh = std::make_unique<ghidra::Sleigh>(&impl_->loader, &impl_->context_db);
