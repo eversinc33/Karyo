@@ -59,13 +59,17 @@ struct X86FlagOffsets {
   static constexpr uint64_t kOF = 0x20B;
 };
 
-/// Canonical SLEIGH register-space base & stride for AVX/SSE vector registers (YMM0..YMM15 / XMM0..XMM15).
+/// Canonical SLEIGH register-space base & stride for AVX/SSE/AVX-512 vector & x87 FPU registers.
 struct X86SimdLayout {
   static constexpr uint64_t kYmmBase = 0x1200;
   static constexpr uint64_t kYmmStride = 0x20;
   static constexpr uint32_t kMaxYmmRegs = 16;
+  static constexpr uint32_t kMaxZmmRegs = 32;
   static constexpr uint32_t kXmmWidthBytes = 16;
   static constexpr uint32_t kYmmWidthBytes = 32;
+  static constexpr uint32_t kZmmWidthBytes = 64;
+  static constexpr uint32_t kX87RegCount = 8;
+  static constexpr uint32_t kX87WidthBytes = 10;
 };
 
 inline constexpr bool is_x86_flag_offset(uint64_t off) {

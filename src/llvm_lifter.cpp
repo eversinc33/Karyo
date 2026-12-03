@@ -2470,9 +2470,36 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
   cloned->setDataLayout(tm->createDataLayout());
   cloned->setTargetTriple(triple_str);
 
-  // Lower addrspace(1) loads/stores/inttoptr to addrspace(0) for native X86 COFF codegen
+  // Lower addrspace(1) loads/stores/inttoptr to addrspace(0) for native X86 COFF codegen.
+  // Constant image-neighborhood VAs are lowered to external DSO-local `__karyo_va_<hex>` globals
+  // so LLVM emits real COFF relocations (RIP-relative REL32 on x64, DIR32 + HIGHLOW on x86).
   llvm::LLVMContext& c = cloned->getContext();
   auto* ptr0 = llvm::PointerType::get(c, 0);
+  auto* i8_ty = llvm::Type::getInt8Ty(c);
+  auto try_symbolic_va_ptr = [&](llvm::Value* p) -> llvm::Value* {
+    if (entry_va_ == 0) return nullptr;
+    llvm::Value* int_op = nullptr;
+    if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
+      int_op = itp->getOperand(0);
+    } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(p); ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
+      int_op = ce->getOperand(0);
+    }
+    auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(int_op);
+    if (!ci || ci->getBitWidth() > 64) return nullptr;
+    VA va = ci->getZExtValue();
+    // Only symbolize VAs within the same 256 MB image neighborhood as entry_va_ (not TEB/stack/sentinel)
+    if (va < 0x10000ULL || (va & ~0xFFFFFFFULL) != (entry_va_ & ~0xFFFFFFFULL)) return nullptr;
+    std::ostringstream ss;
+    ss << "__karyo_va_" << std::hex << va;
+    std::string sym = ss.str();
+    if (auto* existing = cloned->getNamedValue(sym)) {
+      return existing;
+    }
+    auto* gv = new llvm::GlobalVariable(*cloned, i8_ty, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+                                        /*Initializer=*/nullptr, sym);
+    gv->setDSOLocal(true);
+    return gv;
+  };
   for (auto& F : *cloned) {
     if (F.isDeclaration()) continue;
     std::vector<llvm::Instruction*> to_erase;
@@ -2482,7 +2509,9 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
           if (li->getPointerAddressSpace() == kTargetAS) {
             llvm::IRBuilder<> B(li);
             llvm::Value* p = li->getPointerOperand();
-            if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
+            if (llvm::Value* sym_p = try_symbolic_va_ptr(p)) {
+              p = sym_p;
+            } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
               p = B.CreateIntToPtr(itp->getOperand(0), ptr0);
             } else {
               p = B.CreateAddrSpaceCast(p, ptr0);
@@ -2495,7 +2524,9 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
           if (si->getPointerAddressSpace() == kTargetAS) {
             llvm::IRBuilder<> B(si);
             llvm::Value* p = si->getPointerOperand();
-            if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
+            if (llvm::Value* sym_p = try_symbolic_va_ptr(p)) {
+              p = sym_p;
+            } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
               p = B.CreateIntToPtr(itp->getOperand(0), ptr0);
             } else {
               p = B.CreateAddrSpaceCast(p, ptr0);
@@ -2807,22 +2838,35 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
     }
   };
 
+  auto add_vector_regs = [&](int count) {
+    for (int i = 0; i < count; ++i) {
+      std::string zmm = "ZMM" + std::to_string(i);
+      std::string ymm = "YMM" + std::to_string(i);
+      std::string xmm = "XMM" + std::to_string(i);
+      if (sleigh_.register_varnode(zmm)) {
+        add_canonical(zmm);
+      } else if (sleigh_.register_varnode(ymm)) {
+        add_canonical(ymm);
+      } else {
+        add_canonical(xmm);
+      }
+    }
+  };
+
   if (arch_ == Arch::X86_64) {
     for (const char* r : {"RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP", "R8", "R9", "R10", "R11", "R12",
                           "R13", "R14", "R15", "RIP"}) {
       add_canonical(r);
     }
-    for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7", "XMM8", "XMM9", "XMM10",
-                          "XMM11", "XMM12", "XMM13", "XMM14", "XMM15"}) {
-      add_canonical(x);
-    }
+    add_vector_regs(32);
   } else {
     for (const char* r : {"EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP", "ESP", "EIP"}) {
       add_canonical(r);
     }
-    for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7"}) {
-      add_canonical(x);
-    }
+    add_vector_regs(8);
+  }
+  for (int i = 0; i < 8; ++i) {
+    add_canonical("ST" + std::to_string(i));
   }
 
   std::unordered_set<uint64_t> flag_offsets;

@@ -1,5 +1,6 @@
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/emulator.hpp>
+#include <karyo/func_summary.hpp>
 #include <karyo/pcode_lowering.hpp>
 #include <karyo/z3_engine.hpp>
 
@@ -1520,15 +1521,22 @@ class ExplorerSession {
       for (const char* r : {"RIP", "GS_OFFSET", "FS_OFFSET", "rflags"}) {
         add_reg(r, 8);
       }
-      for (int xi = 0; xi < 16; ++xi) {
+      for (int xi = 0; xi < 32; ++xi) {
+        std::string zmm_nm = "ZMM" + std::to_string(xi);
         std::string ymm_nm = "YMM" + std::to_string(xi);
         std::string xmm_nm = "XMM" + std::to_string(xi);
-        if (sleigh_->register_varnode(ymm_nm)) {
+        if (sleigh_->register_varnode(zmm_nm)) {
+          add_reg(zmm_nm.c_str(), 64);
+          if (auto it = reg_by_name_.find(zmm_nm); it != reg_by_name_.end()) {
+            reg_by_name_[ymm_nm] = {it->second.first, 32};
+            reg_by_name_[xmm_nm] = {it->second.first, 16};
+          }
+        } else if (xi < 16 && sleigh_->register_varnode(ymm_nm)) {
           add_reg(ymm_nm.c_str(), 32);
           if (auto it = reg_by_name_.find(ymm_nm); it != reg_by_name_.end()) {
             reg_by_name_[xmm_nm] = {it->second.first, 16};
           }
-        } else {
+        } else if (xi < 16) {
           add_reg(xmm_nm.c_str(), 16);
         }
       }
@@ -1562,9 +1570,16 @@ class ExplorerSession {
         add_reg(r, 4);
       }
       for (int xi = 0; xi < 8; ++xi) {
+        std::string zmm_nm = "ZMM" + std::to_string(xi);
         std::string ymm_nm = "YMM" + std::to_string(xi);
         std::string xmm_nm = "XMM" + std::to_string(xi);
-        if (sleigh_->register_varnode(ymm_nm)) {
+        if (sleigh_->register_varnode(zmm_nm)) {
+          add_reg(zmm_nm.c_str(), 64);
+          if (auto it = reg_by_name_.find(zmm_nm); it != reg_by_name_.end()) {
+            reg_by_name_[ymm_nm] = {it->second.first, 32};
+            reg_by_name_[xmm_nm] = {it->second.first, 16};
+          }
+        } else if (sleigh_->register_varnode(ymm_nm)) {
           add_reg(ymm_nm.c_str(), 32);
           if (auto it = reg_by_name_.find(ymm_nm); it != reg_by_name_.end()) {
             reg_by_name_[xmm_nm] = {it->second.first, 16};
@@ -1572,6 +1587,12 @@ class ExplorerSession {
         } else {
           add_reg(xmm_nm.c_str(), 16);
         }
+      }
+    }
+    for (int si = 0; si < 8; ++si) {
+      std::string st_nm = "ST" + std::to_string(si);
+      if (sleigh_->register_varnode(st_nm)) {
+        add_reg(st_nm.c_str(), 10);
       }
     }
 
@@ -2688,11 +2709,26 @@ class ExplorerSession {
       return TargetKind::ExternalCall;
     }
 
+    auto apply_func_summary = [&](VA tgt, CallEffect& eff) {
+      if (!overlay_.is_mapped(tgt, 1)) return;
+      auto it = summary_cache_.find(tgt);
+      if (it == summary_cache_.end()) {
+        it = summary_cache_.emplace(tgt, summarize_function(disasm_, overlay_, tgt)).first;
+      }
+      const FunctionSummary& fs = it->second;
+      if (!fs.analyzed) return;
+      if (fs.is_noreturn) eff.is_noreturn = true;
+      if (arch_ == Arch::X86 && eff.stdcall_pop_bytes == 0 && fs.stdcall_pop_bytes > 0) {
+        eff.stdcall_pop_bytes = fs.stdcall_pop_bytes;
+      }
+    };
+
     if (in_va_ranges(target, opts_.call_boundary.native_call_ranges) && !in_entry_body) {
       std::ostringstream ss;
       ss << "__karyo_va_" << std::hex << target;
       out_eff.symbol_name = ss.str();
       out_eff.arity = -1;
+      apply_func_summary(target, out_eff);
       return TargetKind::ExternalCall;
     }
 
@@ -2708,6 +2744,7 @@ class ExplorerSession {
         ss << "__karyo_va_" << std::hex << target;
         out_eff.symbol_name = ss.str();
         out_eff.arity = -1;
+        apply_func_summary(target, out_eff);
         return TargetKind::ExternalCall;
       }
       return TargetKind::InternalCode;
@@ -5858,6 +5895,7 @@ class ExplorerSession {
   std::unordered_map<uint64_t, std::string> site_id_to_bname_;
   std::unordered_map<std::string, JumpIndirectSite> indirect_sites_;
   std::unordered_set<std::string> opt_resolved_sentinel_sites_;
+  std::unordered_map<VA, FunctionSummary> summary_cache_;
   std::map<std::string, VA> auto_bound_syms_;
   ConcolicReport rep_;
 };

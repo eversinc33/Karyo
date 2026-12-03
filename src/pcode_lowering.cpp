@@ -27,6 +27,7 @@ namespace {
 llvm::Type* ieee_fp_type(llvm::LLVMContext& ctx, uint32_t sz_bytes) {
   if (sz_bytes == 4) return llvm::Type::getFloatTy(ctx);
   if (sz_bytes == 8) return llvm::Type::getDoubleTy(ctx);
+  if (sz_bytes == 10) return llvm::Type::getX86_FP80Ty(ctx);
   return nullptr;
 }
 
