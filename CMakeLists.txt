@@ -99,6 +99,15 @@ add_executable(karyo-cli src/cli_main.cpp)
 target_link_libraries(karyo-cli PRIVATE karyo_core)
 
 # ---------------------------------------------------------------------------
+# Developer tools (devtools/)
+# ---------------------------------------------------------------------------
+option(KARYO_BUILD_DEVTOOLS "Build developer fuzzing and analysis tools" ON)
+if(KARYO_BUILD_DEVTOOLS)
+  add_executable(karyo-fuzzer devtools/lifter_fuzzer.cpp)
+  target_link_libraries(karyo-fuzzer PRIVATE karyo_core)
+endif()
+
+# ---------------------------------------------------------------------------
 # Python C++20 native extension: _karyo_native
 # ---------------------------------------------------------------------------
 if(KARYO_BUILD_PYTHON)
