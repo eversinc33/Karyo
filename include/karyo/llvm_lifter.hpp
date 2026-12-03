@@ -154,10 +154,14 @@ class LiftedModule {
   /// Collapses split 32/64-bit masked PHIs & Selects left behind after SROA on x86-64 partial-register writes.
   uint32_t cleanup_split_phis();
 
+  /// Sound intra-block byte-granular store-to-load forwarding for non-escaping allocas.
+  uint32_t forward_alloca_loads();
+
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
   /// Also recognizes Karyo helper pass names:
   ///   "overlay_fold", "stack_promote", "partial_reg_cleanup", "cff_unflatten",
-  ///   "mba_simplify", "z3_opaque_pred", "z3_indirect_br", "cleanup_split_phis".
+  ///   "mba_simplify", "z3_opaque_pred", "z3_indirect_br", "cleanup_split_phis",
+  ///   "forward_alloca_loads".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
 
   IRMetrics metrics() const;

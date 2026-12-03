@@ -2470,6 +2470,282 @@ uint32_t LiftedModule::cleanup_split_phis() {
   return total;
 }
 
+uint32_t LiftedModule::forward_alloca_loads() {
+  if (!mod_) return 0;
+  const llvm::DataLayout& dl = mod_->getDataLayout();
+  if (!dl.isLittleEndian()) return 0;
+
+  auto collect_escapes = [](llvm::AllocaInst* ai) -> std::unordered_set<llvm::Instruction*> {
+    std::unordered_set<llvm::Instruction*> escapes;
+    std::vector<llvm::Value*> work{ai};
+    std::unordered_set<llvm::Value*> seen{ai};
+    while (!work.empty()) {
+      llvm::Value* cur = work.back();
+      work.pop_back();
+      for (llvm::Use& u : cur->uses()) {
+        llvm::User* usr = u.getUser();
+        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
+          if (seen.insert(gep).second) work.push_back(gep);
+        } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
+          if (seen.insert(bc).second) work.push_back(bc);
+        } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
+          if (li->getPointerOperand() != cur) escapes.insert(li);
+        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
+          if (si->getPointerOperand() != cur || si->getValueOperand() == cur) escapes.insert(si);
+        } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
+          if (msi->getRawDest() != cur) escapes.insert(msi);
+        } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(usr)) {
+          auto id = ii->getIntrinsicID();
+          if (id != llvm::Intrinsic::lifetime_start && id != llvm::Intrinsic::lifetime_end) {
+            escapes.insert(ii);
+          }
+        } else if (auto* inst = llvm::dyn_cast<llvm::Instruction>(usr)) {
+          escapes.insert(inst);
+        } else {
+          // ConstantExpr or non-instruction use: treat as escaped from entry.
+          escapes.insert(ai);
+        }
+      }
+    }
+    return escapes;
+  };
+
+  auto byte_width_of = [](llvm::Type* t) -> unsigned {
+    if (auto* it = llvm::dyn_cast<llvm::IntegerType>(t)) {
+      if ((it->getBitWidth() % 8) == 0 && it->getBitWidth() > 0 && it->getBitWidth() <= 128) {
+        return it->getBitWidth() / 8;
+      }
+    } else if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(t)) {
+      if (auto* et = llvm::dyn_cast<llvm::IntegerType>(vt->getElementType())) {
+        unsigned tot = et->getBitWidth() * vt->getNumElements();
+        if ((et->getBitWidth() % 8) == 0 && tot > 0 && tot <= 128) return tot / 8;
+      }
+    }
+    return 0;
+  };
+
+  struct ByteVal {
+    bool is_const = false;
+    uint8_t cbyte = 0;
+    llvm::Value* src = nullptr;
+    uint8_t src_byte = 0;
+  };
+
+  uint32_t forwarded = 0;
+  for (llvm::Function& fn : *mod_) {
+    if (fn.isDeclaration() || fn.empty()) continue;
+
+    std::unordered_set<llvm::AllocaInst*> tracked;
+    std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::Instruction*>> alloca_escapes;
+    std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::BasicBlock*>> escaped_on_entry;
+    for (llvm::Instruction& inst : fn.getEntryBlock()) {
+      if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst)) {
+        auto escs = collect_escapes(ai);
+        if (escs.contains(ai)) continue;  // ConstantExpr / unknown escape from entry
+        tracked.insert(ai);
+        if (!escs.empty()) {
+          // BFS from successors of each escaping instruction's block to find all blocks
+          // where `ai` is already escaped upon block entry.
+          std::unordered_set<llvm::BasicBlock*> esc_entry;
+          std::deque<llvm::BasicBlock*> q;
+          for (llvm::Instruction* e : escs) {
+            for (llvm::BasicBlock* succ : llvm::successors(e->getParent())) {
+              if (esc_entry.insert(succ).second) q.push_back(succ);
+            }
+          }
+          while (!q.empty()) {
+            llvm::BasicBlock* cur_bb = q.front();
+            q.pop_front();
+            for (llvm::BasicBlock* succ : llvm::successors(cur_bb)) {
+              if (esc_entry.insert(succ).second) q.push_back(succ);
+            }
+          }
+          alloca_escapes[ai] = std::move(escs);
+          escaped_on_entry[ai] = std::move(esc_entry);
+        }
+      }
+    }
+    if (tracked.empty()) continue;
+
+    auto resolve_ptr = [&](llvm::Value* ptr, llvm::AllocaInst*& out_ai, int64_t& out_off) -> bool {
+      llvm::APInt off(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
+      llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
+      auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
+      if (!ai || !tracked.contains(ai)) return false;
+      out_ai = ai;
+      out_off = off.getSExtValue();
+      return true;
+    };
+
+    auto find_underlying_tracked = [&](llvm::Value* ptr) -> llvm::AllocaInst* {
+      llvm::Value* base = ptr->stripPointerCastsAndAliases();
+      while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+        base = gep->getPointerOperand()->stripPointerCastsAndAliases();
+      }
+      auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
+      return (ai && tracked.contains(ai)) ? ai : nullptr;
+    };
+
+    for (llvm::BasicBlock& bb : fn) {
+      std::unordered_map<llvm::AllocaInst*, std::map<int64_t, ByteVal>> state;
+      std::unordered_set<llvm::AllocaInst*> currently_escaped;
+      for (const auto& [ai, bset] : escaped_on_entry) {
+        if (bset.contains(&bb)) currently_escaped.insert(ai);
+      }
+      std::vector<llvm::LoadInst*> to_erase;
+
+      for (llvm::Instruction& inst : bb) {
+        // Flip any alloca whose escaping instruction executes here.
+        for (const auto& [ai, eset] : alloca_escapes) {
+          if (eset.contains(&inst)) currently_escaped.insert(ai);
+        }
+        if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+          if (!llvm::isa<llvm::MemSetInst>(cb)) {
+            auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb);
+            bool is_lifetime = ii && (ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
+                                      ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end);
+            if (!is_lifetime && !cb->doesNotAccessMemory() && !cb->onlyReadsMemory()) {
+              for (llvm::AllocaInst* eai : currently_escaped)
+                state[eai].clear();
+            }
+          }
+        }
+        if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          llvm::AllocaInst* ai = nullptr;
+          int64_t off = 0;
+          if (!resolve_ptr(si->getPointerOperand(), ai, off)) {
+            if (auto* uai = find_underlying_tracked(si->getPointerOperand())) {
+              state[uai].clear();
+            } else {
+              // Store through an arbitrary/addrspace(1) pointer may alias any currently-escaped alloca.
+              for (llvm::AllocaInst* eai : currently_escaped)
+                state[eai].clear();
+            }
+            continue;
+          }
+          llvm::Value* val = si->getValueOperand();
+          unsigned w = byte_width_of(val->getType());
+          if (si->isVolatile() || si->isAtomic() || off < 0 || w == 0) {
+            state[ai].clear();
+            continue;
+          }
+          auto& bmap = state[ai];
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(val)) {
+            const llvm::APInt& cv = ci->getValue();
+            for (unsigned k = 0; k < w; ++k) {
+              uint8_t byte_v = static_cast<uint8_t>(cv.lshr(k * 8).trunc(8).getZExtValue());
+              bmap[off + k] = ByteVal{true, byte_v, nullptr, 0};
+            }
+          } else {
+            for (unsigned k = 0; k < w; ++k) {
+              bmap[off + k] = ByteVal{false, 0, val, static_cast<uint8_t>(k)};
+            }
+          }
+        } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(&inst)) {
+          llvm::AllocaInst* ai = nullptr;
+          int64_t off = 0;
+          if (!resolve_ptr(msi->getRawDest(), ai, off)) {
+            if (auto* uai = find_underlying_tracked(msi->getRawDest())) state[uai].clear();
+            continue;
+          }
+          auto* cval = llvm::dyn_cast<llvm::ConstantInt>(msi->getValue());
+          auto* clen = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
+          if (!cval || !clen || off < 0 || clen->getZExtValue() > 4096) {
+            state[ai].clear();
+            continue;
+          }
+          uint8_t fill = static_cast<uint8_t>(cval->getZExtValue());
+          uint64_t len = clen->getZExtValue();
+          auto& bmap = state[ai];
+          for (uint64_t k = 0; k < len; ++k) {
+            bmap[off + static_cast<int64_t>(k)] = ByteVal{true, fill, nullptr, 0};
+          }
+        } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          if (li->isVolatile() || li->isAtomic()) continue;
+          unsigned w = byte_width_of(li->getType());
+          if (w == 0) continue;
+          unsigned bits = w * 8;
+          auto* wide_ity = llvm::Type::getIntNTy(*ctx_, bits);
+          llvm::AllocaInst* ai = nullptr;
+          int64_t off = 0;
+          if (!resolve_ptr(li->getPointerOperand(), ai, off) || off < 0) continue;
+          auto sit = state.find(ai);
+          if (sit == state.end()) continue;
+          const auto& bmap = sit->second;
+          bool all_known = true;
+          std::array<ByteVal, 16> bytes{};
+          for (unsigned k = 0; k < w; ++k) {
+            auto bit = bmap.find(off + k);
+            if (bit == bmap.end()) {
+              all_known = false;
+              break;
+            }
+            bytes[k] = bit->second;
+          }
+          if (!all_known) continue;
+
+          llvm::IRBuilder<> ir(li);
+          llvm::APInt const_acc(bits, 0);
+          llvm::Value* dyn_acc = nullptr;
+          unsigned k = 0;
+          while (k < w) {
+            if (bytes[k].is_const) {
+              const_acc |= llvm::APInt(bits, bytes[k].cbyte).shl(k * 8);
+              ++k;
+              continue;
+            }
+            llvm::Value* src = bytes[k].src;
+            unsigned src_start = bytes[k].src_byte;
+            unsigned run = 1;
+            while (k + run < w && !bytes[k + run].is_const && bytes[k + run].src == src &&
+                   bytes[k + run].src_byte == src_start + run) {
+              ++run;
+            }
+            llvm::Value* piece = src;
+            if (piece->getType()->isVectorTy()) {
+              unsigned sbits = static_cast<unsigned>(dl.getTypeSizeInBits(piece->getType()).getFixedValue());
+              piece = ir.CreateBitCast(piece, llvm::Type::getIntNTy(*ctx_, sbits));
+            }
+            if (src_start > 0) {
+              piece = ir.CreateLShr(piece, llvm::ConstantInt::get(piece->getType(), src_start * 8));
+            }
+            auto* run_ty = llvm::Type::getIntNTy(*ctx_, run * 8);
+            if (piece->getType() != run_ty) {
+              piece = ir.CreateTrunc(piece, run_ty);
+            }
+            if (piece->getType() != wide_ity) {
+              piece = ir.CreateZExt(piece, wide_ity);
+            }
+            if (k > 0) {
+              piece = ir.CreateShl(piece, llvm::ConstantInt::get(wide_ity, k * 8));
+            }
+            dyn_acc = dyn_acc ? ir.CreateOr(dyn_acc, piece) : piece;
+            k += run;
+          }
+
+          llvm::Value* repl = nullptr;
+          if (!dyn_acc) {
+            repl = llvm::ConstantInt::get(*ctx_, const_acc);
+          } else if (!const_acc.isZero()) {
+            repl = ir.CreateOr(dyn_acc, llvm::ConstantInt::get(*ctx_, const_acc));
+          } else {
+            repl = dyn_acc;
+          }
+          if (li->getType()->isVectorTy()) {
+            repl = ir.CreateBitCast(repl, li->getType());
+          }
+          li->replaceAllUsesWith(repl);
+          to_erase.push_back(li);
+          ++forwarded;
+        }
+      }
+      for (llvm::LoadInst* li : to_erase)
+        li->eraseFromParent();
+    }
+  }
+  return forwarded;
+}
+
 IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap* overlay) {
   if (pipeline.empty()) return metrics();
 

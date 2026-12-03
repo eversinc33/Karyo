@@ -117,7 +117,19 @@ class KnownSet {
       known_[off + i] = k;
   }
 
+  bool any(size_t off, size_t len) const {
+    if (off >= known_.size()) return false;
+    size_t end = std::min(off + len, known_.size());
+    for (size_t i = off; i < end; ++i) {
+      if (known_[i]) return true;
+    }
+    return false;
+  }
+
   size_t size() const { return known_.size(); }
+
+  bool operator==(const KnownSet& other) const = default;
+  bool operator!=(const KnownSet& other) const = default;
 
  private:
   std::vector<bool> known_;
@@ -424,6 +436,7 @@ inline void erase_overlapping_twoval(std::map<KeyT, std::pair<uint32_t, TwoVal>>
 struct ConcolicState {
   std::vector<uint8_t> regs;
   KnownSet reg_known;
+  KnownSet reg_stack_taint;
   SymMemOverlay mem_ov;
   std::map<uint32_t, std::pair<uint32_t, TwoVal>> reg_twoval;
   std::map<VA, std::pair<uint32_t, TwoVal>> mem_twoval;
@@ -1719,6 +1732,7 @@ class ExplorerSession {
     st.regs.assign(reg_buf_size_, 0);
     st.reg_known = KnownSet(reg_buf_size_);
     st.reg_known.mark(0, reg_buf_size_, true);
+    st.reg_stack_taint = KnownSet(reg_buf_size_);
 
     auto* i8_ty = eb.getInt8Ty();
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
@@ -1731,6 +1745,8 @@ class ExplorerSession {
       llvm::APInt ap(sz * 8, v);
       store_le_apint(st.regs.data() + off, ap, sz);
       st.reg_known.mark(off, sz, true);
+      bool is_stk = opts_.fresh_stack && sz == ptr_bytes_ && v >= opts_.stack_base && v < stack_arena_end_;
+      st.reg_stack_taint.mark(off, sz, is_stk);
       auto* rty = llvm::Type::getIntNTy(*ctx_, sz * 8);
       eb.CreateStore(llvm::ConstantInt::get(rty, ap), eb.CreateInBoundsGEP(i8_ty, out_regs_, eb.getInt64(off)));
     };
@@ -1911,7 +1927,9 @@ class ExplorerSession {
     });
   }
 
-  bool may_alias_local_stack(llvm::Value* addr_ir, bool stack_addr_escaped) const {
+  bool is_local_stack_va(VA va) const { return opts_.fresh_stack && va >= opts_.stack_base && va < stack_arena_end_; }
+
+  bool may_alias_local_stack(llvm::Value* addr_ir, const ConcolicState& st) const {
     if (!opts_.fresh_stack || !addr_ir) return false;
     llvm::SmallVector<llvm::Value*, 32> wl;
     llvm::DenseSet<llvm::Value*> vis;
@@ -1920,18 +1938,41 @@ class ExplorerSession {
     size_t visited_nodes = 0;
     while (!wl.empty()) {
       llvm::Value* v = wl.pop_back_val();
-      if (++visited_nodes > 128) return stack_addr_escaped;
+      if (++visited_nodes > 256) return st.stack_addr_escaped;
       if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-        if (ci->getBitWidth() <= 64) {
-          VA cva = ci->getZExtValue();
-          if (cva >= opts_.stack_base && cva < stack_arena_end_) return true;
-        }
+        if (ci->getBitWidth() <= 64 && is_local_stack_va(ci->getZExtValue())) return true;
         continue;
       }
-      if (llvm::isa<llvm::AllocaInst>(v)) return true;
+      if (llvm::isa<llvm::AllocaInst>(v)) {
+        if (v != out_regs_) return true;
+        continue;
+      }
       if (llvm::isa<llvm::Argument>(v) || llvm::isa<llvm::Constant>(v)) continue;
-      if (llvm::isa<llvm::LoadInst>(v) || llvm::isa<llvm::CallBase>(v)) {
-        if (stack_addr_escaped) return true;
+      if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(v)) {
+        llvm::Value* ptr = ld->getPointerOperand();
+        uint64_t reg_off = 0;
+        bool is_reg_load = false;
+        if (ptr == out_regs_) {
+          is_reg_load = true;
+          reg_off = 0;
+        } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr)) {
+          if (gep->getPointerOperand() == out_regs_ && gep->getNumIndices() == 1) {
+            if (auto* idx_ci = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1))) {
+              is_reg_load = true;
+              reg_off = idx_ci->getZExtValue();
+            }
+          }
+        }
+        if (is_reg_load) {
+          uint64_t load_sz = mod_->getDataLayout().getTypeStoreSize(ld->getType());
+          if (st.reg_stack_taint.any(reg_off, load_sz)) return true;
+          continue;
+        }
+        if (st.stack_addr_escaped) return true;
+        continue;
+      }
+      if (llvm::isa<llvm::CallBase>(v)) {
+        if (st.stack_addr_escaped) return true;
         continue;
       }
       if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
@@ -1940,7 +1981,7 @@ class ExplorerSession {
         }
         continue;
       }
-      if (stack_addr_escaped) return true;
+      if (st.stack_addr_escaped) return true;
     }
     return false;
   }
@@ -2468,22 +2509,11 @@ class ExplorerSession {
           new_mem_tv[va] = ent;
         }
       }
-      if (opts_.fresh_stack && !dst.stack_addr_escaped) {
-        for (const auto& cr : compact_regs_) {
-          if (cr.size != ptr_bytes_ || cr.compact_off + ptr_bytes_ > dst.reg_known.size()) continue;
-          bool dk = dst.reg_known.known(cr.compact_off, ptr_bytes_);
-          bool sk = src.reg_known.known(cr.compact_off, ptr_bytes_);
-          if (dk != sk || (dk && std::memcmp(dst.regs.data() + cr.compact_off, src.regs.data() + cr.compact_off,
-                                             ptr_bytes_) != 0)) {
-            if (dk) {
-              VA dv = load_le_apint(dst.regs.data() + cr.compact_off, ptr_bytes_).getZExtValue();
-              if (dv >= opts_.stack_base && dv < stack_arena_end_) dst.stack_addr_escaped = true;
-            }
-            if (sk) {
-              VA sv = load_le_apint(src.regs.data() + cr.compact_off, ptr_bytes_).getZExtValue();
-              if (sv >= opts_.stack_base && sv < stack_arena_end_) dst.stack_addr_escaped = true;
-            }
-            if (dst.stack_addr_escaped) break;
+      if (opts_.fresh_stack) {
+        size_t n = std::max(dst.reg_stack_taint.size(), src.reg_stack_taint.size());
+        for (size_t i = 0; i < n; ++i) {
+          if (src.reg_stack_taint.any(i, 1)) {
+            dst.reg_stack_taint.mark(i, 1, true);
           }
         }
       }
@@ -2558,7 +2588,8 @@ class ExplorerSession {
       ConcolicState& prev = node_entry_state_[tk];
       bool changed = (prev.mem_ov != merged.mem_ov) ||
                      (prev.writable_image_invalidated != merged.writable_image_invalidated) ||
-                     (prev.stack_addr_escaped != merged.stack_addr_escaped) || (prev.reg_twoval != merged.reg_twoval) ||
+                     (prev.stack_addr_escaped != merged.stack_addr_escaped) ||
+                     (prev.reg_stack_taint != merged.reg_stack_taint) || (prev.reg_twoval != merged.reg_twoval) ||
                      (prev.mem_twoval != merged.mem_twoval) || (prev.branch_tag != merged.branch_tag);
       if (!changed) {
         for (size_t i = 0; i < prev.reg_known.size(); ++i) {
@@ -3593,6 +3624,22 @@ class ExplorerSession {
       };
 
       auto mem_store = [&](const SymVal& addr_sv, const SymVal& val_sv, uint32_t sz) {
+        if (opts_.fresh_stack && !s.st.stack_addr_escaped) {
+          bool val_is_stk = false;
+          if (val_sv.cval) {
+            val_is_stk = (sz == ptr_bytes_ && val_sv.cval->getBitWidth() <= 64 &&
+                          is_local_stack_va(val_sv.cval->getZExtValue()));
+          } else if (sz >= ptr_bytes_) {
+            val_is_stk = may_alias_local_stack(val_sv.ir, s.st);
+          }
+          if (val_is_stk) {
+            bool concrete_to_local_stack =
+                addr_sv.cval && val_sv.cval && is_local_stack_va(addr_sv.cval->getZExtValue());
+            if (!concrete_to_local_stack) {
+              s.st.stack_addr_escaped = true;
+            }
+          }
+        }
         if (addr_sv.cval) {
           VA va = addr_sv.cval->getZExtValue();
           erase_overlapping_twoval(s.st.mem_twoval, va, sz);
@@ -3645,7 +3692,7 @@ class ExplorerSession {
         } else {
           s.st.mem_twoval.clear();
           s.mem_ssa_cache.clear();
-          bool alias_stack = may_alias_local_stack(addr_sv.ir, s.st.stack_addr_escaped);
+          bool alias_stack = may_alias_local_stack(addr_sv.ir, s.st);
           invalidate_non_arena_mem_ov(s.st, alias_stack);
           if (opts_.symbolic_store_invalidates_writable) {
             invalidate_writable_image(s.st);
@@ -3762,6 +3809,11 @@ class ExplorerSession {
             if (sv.cval) {
               store_le_apint(s.st.regs.data() + coff, *sv.cval, vn.size);
               s.st.reg_known.mark(coff, vn.size, true);
+              if (opts_.fresh_stack) {
+                bool is_stk = (vn.size == ptr_bytes_ && sv.cval->getBitWidth() <= 64 &&
+                               is_local_stack_va(sv.cval->getZExtValue()));
+                s.st.reg_stack_taint.mark(coff, vn.size, is_stk);
+              }
             } else {
               for (uint32_t b = 0; b < vn.size; ++b) {
                 if (b < 16 && ((sv.partial_known_mask >> b) & 1u)) {
@@ -3770,6 +3822,10 @@ class ExplorerSession {
                 } else {
                   s.st.reg_known.mark(coff + b, 1, false);
                 }
+              }
+              if (opts_.fresh_stack) {
+                bool is_stk = (vn.size >= ptr_bytes_) && may_alias_local_stack(sv.ir, s.st);
+                s.st.reg_stack_taint.mark(coff, vn.size, is_stk);
               }
               if (sv.twoval && vn.size <= 8) {
                 s.st.reg_twoval[coff] = {vn.size, *sv.twoval};
@@ -3787,6 +3843,7 @@ class ExplorerSession {
             if (arch_ == Arch::X86_64 && vn.size == 4 && gpr64_compact_offs_.contains(coff)) {
               std::memset(s.st.regs.data() + coff + 4, 0, 4);
               s.st.reg_known.mark(coff + 4, 4, true);
+              if (opts_.fresh_stack) s.st.reg_stack_taint.mark(coff + 4, 4, false);
               erase_overlapping_twoval(s.st.reg_twoval, coff + 4, 4);
               if (!sv.cval && sv.twoval) {
                 s.st.reg_twoval[coff] = {8, TwoVal{sv.twoval->v0, sv.twoval->v1, 64}};
@@ -4068,17 +4125,6 @@ class ExplorerSession {
             else if (opc == ghidra::CPUI_INT_XOR) llvm_bin_opc = llvm::Instruction::Xor;
             else if (opc == ghidra::CPUI_INT_AND) llvm_bin_opc = llvm::Instruction::And;
             else if (opc == ghidra::CPUI_INT_OR) llvm_bin_opc = llvm::Instruction::Or;
-            auto mark_stack_escape_if_needed = [&]() {
-              if (!opts_.fresh_stack || s.st.stack_addr_escaped || bw != ptr_bits_ || llvm_bin_opc == 0) return;
-              auto is_stk = [&](const std::optional<llvm::APInt>& cv) {
-                if (!cv || cv->getBitWidth() > 64) return false;
-                VA v = cv->getZExtValue();
-                return v >= opts_.stack_base && v < stack_arena_end_;
-              };
-              if (is_stk(a.cval) || is_stk(b.cval)) {
-                s.st.stack_addr_escaped = true;
-              }
-            };
             if (llvm_bin_opc != 0) {
               if (llvm::Value* simp = llvm::simplifyBinOp(static_cast<llvm::Instruction::BinaryOps>(llvm_bin_opc), a.ir,
                                                           b.ir, mod_->getDataLayout())) {
@@ -4086,12 +4132,10 @@ class ExplorerSession {
                   write_vn(*op.output, SymVal{ci, ci->getValue()});
                   return;
                 }
-                mark_stack_escape_if_needed();
                 write_vn(*op.output, SymVal{simp, std::nullopt, out_tv});
                 return;
               }
             }
-            mark_stack_escape_if_needed();
             write_vn(*op.output, SymVal{ir_fn(a.ir, b.ir), std::nullopt, out_tv});
           };
 
@@ -5469,6 +5513,55 @@ class ExplorerSession {
       return false;
     };
 
+    auto is_plausible_offset = [](llvm::Value* v, auto& self, int depth) -> bool {
+      if (depth > 8) return false;
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+        if (ci->getBitWidth() > 64) return false;
+        int64_t sv = ci->getSExtValue();
+        return sv >= -0x100000LL && sv <= 0x100000LL;
+      }
+      if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
+        auto opc = ci->getOpcode();
+        if (opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt) {
+          return ci->getOperand(0)->getType()->getIntegerBitWidth() <= 32;
+        }
+        return false;
+      }
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+        auto opc = bo->getOpcode();
+        if (opc == llvm::Instruction::And) {
+          if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+            return c1->getBitWidth() <= 64 && c1->getZExtValue() <= 0xFFFFULL;
+          }
+          if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) {
+            return c0->getBitWidth() <= 64 && c0->getZExtValue() <= 0xFFFFULL;
+          }
+          return false;
+        }
+        if (opc == llvm::Instruction::Shl) {
+          if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+            return sh->getBitWidth() <= 64 && sh->getZExtValue() <= 4 && self(bo->getOperand(0), self, depth + 1);
+          }
+          return false;
+        }
+        if (opc == llvm::Instruction::Mul) {
+          if (auto* mc = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+            int64_t mv = mc->getSExtValue();
+            return mv >= -16 && mv <= 16 && self(bo->getOperand(0), self, depth + 1);
+          }
+          return false;
+        }
+        if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub) {
+          return self(bo->getOperand(0), self, depth + 1) && self(bo->getOperand(1), self, depth + 1);
+        }
+        return false;
+      }
+      if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+        return self(sel->getTrueValue(), self, depth + 1) && self(sel->getFalseValue(), self, depth + 1);
+      }
+      return false;
+    };
+
     auto can_derive = [&](llvm::Value* v, VA lo, VA hi, llvm::DenseSet<llvm::PHINode*>& active_phis, bool& has_base,
                           VA& min_base_va, auto& self, int depth) -> bool {
       if (depth > 16) return false;
@@ -5505,10 +5598,12 @@ class ExplorerSession {
           llvm::Value* op0 = bo->getOperand(0);
           llvm::Value* op1 = bo->getOperand(1);
           if (!contains_va_in_range(op1, lo, hi, contains_va_in_range, 0) &&
+              is_plausible_offset(op1, is_plausible_offset, 0) &&
               self(op0, lo, hi, active_phis, has_base, min_base_va, self, depth + 1)) {
             return true;
           }
           if (!contains_va_in_range(op0, lo, hi, contains_va_in_range, 0) &&
+              is_plausible_offset(op0, is_plausible_offset, 0) &&
               self(op1, lo, hi, active_phis, has_base, min_base_va, self, depth + 1)) {
             return true;
           }
@@ -5518,6 +5613,7 @@ class ExplorerSession {
           llvm::Value* op0 = bo->getOperand(0);
           llvm::Value* op1 = bo->getOperand(1);
           if (!contains_va_in_range(op1, lo, hi, contains_va_in_range, 0) &&
+              is_plausible_offset(op1, is_plausible_offset, 0) &&
               self(op0, lo, hi, active_phis, has_base, min_base_va, self, depth + 1)) {
             return true;
           }
@@ -5707,6 +5803,7 @@ class ExplorerSession {
           VA va = ci->getZExtValue();
           for (const auto& tgt : targets) {
             if (tgt.is_subbuf) continue;
+            if (tgt.arena_idx == stack_alloca_idx_ && !stk_dyn_used) continue;
             if (va >= tgt.lo && va < tgt.hi) {
               llvm::Value*& base_int = arena_base_ints[tgt.arena_idx];
               if (!base_int) {
@@ -6007,232 +6104,6 @@ class ExplorerSession {
     return true;
   }
 
-  bool forward_overlapping_alloca_loads() {
-    const llvm::DataLayout& dl = mod_->getDataLayout();
-    if (!dl.isLittleEndian()) return false;
-
-    auto is_non_escaping = [](llvm::AllocaInst* ai) -> bool {
-      std::vector<llvm::Value*> work{ai};
-      std::unordered_set<llvm::Value*> seen{ai};
-      while (!work.empty()) {
-        llvm::Value* cur = work.back();
-        work.pop_back();
-        for (llvm::Use& u : cur->uses()) {
-          llvm::User* usr = u.getUser();
-          if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
-            if (seen.insert(gep).second) work.push_back(gep);
-          } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
-            if (seen.insert(bc).second) work.push_back(bc);
-          } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
-            if (li->getPointerOperand() != cur) return false;
-          } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
-            if (si->getPointerOperand() != cur || si->getValueOperand() == cur) return false;
-          } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
-            if (msi->getRawDest() != cur) return false;
-          } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(usr)) {
-            auto id = ii->getIntrinsicID();
-            if (id != llvm::Intrinsic::lifetime_start && id != llvm::Intrinsic::lifetime_end) {
-              return false;
-            }
-          } else {
-            return false;
-          }
-        }
-      }
-      return true;
-    };
-
-    std::unordered_set<llvm::AllocaInst*> tracked;
-    for (llvm::Instruction& inst : out_fn_->getEntryBlock()) {
-      if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst)) {
-        if (is_non_escaping(ai)) tracked.insert(ai);
-      }
-    }
-    if (tracked.empty()) return false;
-
-    struct ByteVal {
-      bool is_const = false;
-      uint8_t cbyte = 0;
-      llvm::Value* src = nullptr;
-      uint8_t src_byte = 0;
-    };
-
-    auto resolve_ptr = [&](llvm::Value* ptr, llvm::AllocaInst*& out_ai, int64_t& out_off) -> bool {
-      llvm::APInt off(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
-      llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
-      auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
-      if (!ai || !tracked.contains(ai)) return false;
-      out_ai = ai;
-      out_off = off.getSExtValue();
-      return true;
-    };
-
-    auto find_underlying_tracked = [&](llvm::Value* ptr) -> llvm::AllocaInst* {
-      llvm::Value* base = ptr->stripPointerCastsAndAliases();
-      while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
-        base = gep->getPointerOperand()->stripPointerCastsAndAliases();
-      }
-      auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
-      return (ai && tracked.contains(ai)) ? ai : nullptr;
-    };
-
-    bool changed = false;
-    for (llvm::BasicBlock& bb : *out_fn_) {
-      std::unordered_map<llvm::AllocaInst*, std::map<int64_t, ByteVal>> state;
-      std::vector<llvm::LoadInst*> to_erase;
-
-      for (llvm::Instruction& inst : bb) {
-        if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-          llvm::AllocaInst* ai = nullptr;
-          int64_t off = 0;
-          if (!resolve_ptr(si->getPointerOperand(), ai, off)) {
-            if (auto* uai = find_underlying_tracked(si->getPointerOperand())) {
-              state[uai].clear();
-            }
-            continue;
-          }
-          llvm::Value* val = si->getValueOperand();
-          auto byte_width_of = [](llvm::Type* t) -> unsigned {
-            if (auto* it = llvm::dyn_cast<llvm::IntegerType>(t)) {
-              if ((it->getBitWidth() % 8) == 0 && it->getBitWidth() > 0 && it->getBitWidth() <= 128) {
-                return it->getBitWidth() / 8;
-              }
-            } else if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(t)) {
-              if (auto* et = llvm::dyn_cast<llvm::IntegerType>(vt->getElementType())) {
-                unsigned tot = et->getBitWidth() * vt->getNumElements();
-                if ((et->getBitWidth() % 8) == 0 && tot > 0 && tot <= 128) return tot / 8;
-              }
-            }
-            return 0;
-          };
-          unsigned w = byte_width_of(val->getType());
-          if (si->isVolatile() || si->isAtomic() || off < 0 || w == 0) {
-            state[ai].clear();
-            continue;
-          }
-          auto& bmap = state[ai];
-          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(val)) {
-            const llvm::APInt& cv = ci->getValue();
-            for (unsigned k = 0; k < w; ++k) {
-              uint8_t byte_v = static_cast<uint8_t>(cv.lshr(k * 8).trunc(8).getZExtValue());
-              bmap[off + k] = ByteVal{true, byte_v, nullptr, 0};
-            }
-          } else {
-            for (unsigned k = 0; k < w; ++k) {
-              bmap[off + k] = ByteVal{false, 0, val, static_cast<uint8_t>(k)};
-            }
-          }
-        } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(&inst)) {
-          llvm::AllocaInst* ai = nullptr;
-          int64_t off = 0;
-          if (!resolve_ptr(msi->getRawDest(), ai, off)) {
-            if (auto* uai = find_underlying_tracked(msi->getRawDest())) state[uai].clear();
-            continue;
-          }
-          auto* cval = llvm::dyn_cast<llvm::ConstantInt>(msi->getValue());
-          auto* clen = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
-          if (!cval || !clen || off < 0 || clen->getZExtValue() > 4096) {
-            state[ai].clear();
-            continue;
-          }
-          uint8_t fill = static_cast<uint8_t>(cval->getZExtValue());
-          uint64_t len = clen->getZExtValue();
-          auto& bmap = state[ai];
-          for (uint64_t k = 0; k < len; ++k) {
-            bmap[off + static_cast<int64_t>(k)] = ByteVal{true, fill, nullptr, 0};
-          }
-        } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
-          if (li->isVolatile() || li->isAtomic()) continue;
-          unsigned bits = 0;
-          if (auto* it = llvm::dyn_cast<llvm::IntegerType>(li->getType())) {
-            bits = it->getBitWidth();
-          } else if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(li->getType())) {
-            if (auto* et = llvm::dyn_cast<llvm::IntegerType>(vt->getElementType())) {
-              if ((et->getBitWidth() % 8) == 0) bits = et->getBitWidth() * vt->getNumElements();
-            }
-          }
-          if ((bits % 8) != 0 || bits == 0 || bits > 128) continue;
-          auto* wide_ity = llvm::Type::getIntNTy(*ctx_, bits);
-          llvm::AllocaInst* ai = nullptr;
-          int64_t off = 0;
-          if (!resolve_ptr(li->getPointerOperand(), ai, off) || off < 0) continue;
-          auto sit = state.find(ai);
-          if (sit == state.end()) continue;
-          const auto& bmap = sit->second;
-          unsigned w = bits / 8;
-          bool all_known = true;
-          std::array<ByteVal, 16> bytes{};
-          for (unsigned k = 0; k < w; ++k) {
-            auto bit = bmap.find(off + k);
-            if (bit == bmap.end()) {
-              all_known = false;
-              break;
-            }
-            bytes[k] = bit->second;
-          }
-          if (!all_known) continue;
-
-          llvm::IRBuilder<> ir(li);
-          llvm::APInt const_acc(bits, 0);
-          llvm::Value* dyn_acc = nullptr;
-          unsigned k = 0;
-          while (k < w) {
-            if (bytes[k].is_const) {
-              const_acc |= llvm::APInt(bits, bytes[k].cbyte).shl(k * 8);
-              ++k;
-              continue;
-            }
-            llvm::Value* src = bytes[k].src;
-            unsigned src_start = bytes[k].src_byte;
-            unsigned run = 1;
-            while (k + run < w && !bytes[k + run].is_const && bytes[k + run].src == src &&
-                   bytes[k + run].src_byte == src_start + run) {
-              ++run;
-            }
-            llvm::Value* piece = src;
-            if (piece->getType()->isVectorTy()) {
-              unsigned sbits = static_cast<unsigned>(dl.getTypeSizeInBits(piece->getType()).getFixedValue());
-              piece = ir.CreateBitCast(piece, llvm::Type::getIntNTy(*ctx_, sbits));
-            }
-            if (src_start > 0) {
-              piece = ir.CreateLShr(piece, llvm::ConstantInt::get(piece->getType(), src_start * 8));
-            }
-            auto* run_ty = llvm::Type::getIntNTy(*ctx_, run * 8);
-            if (piece->getType() != run_ty) {
-              piece = ir.CreateTrunc(piece, run_ty);
-            }
-            if (piece->getType() != wide_ity) {
-              piece = ir.CreateZExt(piece, wide_ity);
-            }
-            if (k > 0) {
-              piece = ir.CreateShl(piece, llvm::ConstantInt::get(wide_ity, k * 8));
-            }
-            dyn_acc = dyn_acc ? ir.CreateOr(dyn_acc, piece) : piece;
-            k += run;
-          }
-
-          llvm::Value* repl = nullptr;
-          if (!dyn_acc) {
-            repl = llvm::ConstantInt::get(*ctx_, const_acc);
-          } else if (!const_acc.isZero()) {
-            repl = ir.CreateOr(dyn_acc, llvm::ConstantInt::get(*ctx_, const_acc));
-          } else {
-            repl = dyn_acc;
-          }
-          if (li->getType()->isVectorTy()) {
-            repl = ir.CreateBitCast(repl, li->getType());
-          }
-          li->replaceAllUsesWith(repl);
-          to_erase.push_back(li);
-          changed = true;
-        }
-      }
-      for (llvm::LoadInst* li : to_erase)
-        li->eraseFromParent();
-    }
-    return changed;
-  }
-
   bool resolve_folded_constant_indirect_calls() {
     if (!out_fn_ || out_fn_->empty()) return false;
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
@@ -6471,7 +6342,8 @@ class ExplorerSession {
     lm.fold_overlay_constants(fold_ov);
     promote_all_arenas(/*allow_create_new=*/false);
 
-    // Round 2: SROA on `%vmctx` & `%karyo_cstack` + GVN + DSE + MBA simplification
+    // Round 2: SROA on `%vmctx` & `%karyo_cstack` + byte-granular forwarding + GVN + DSE + MBA
+    lm.forward_alloca_loads();
     std::string r2 = "sroa,early-cse,gvn,partial_reg_cleanup,instcombine,mba_simplify,simplifycfg,dse,adce,simplifycfg";
     if (opts_.run_cobra_mba) {
       r2 += ",cobra_mba,instcombine";
@@ -6488,7 +6360,7 @@ class ExplorerSession {
         opts_.opt_pipeline.empty() ? "cleanup_split_phis,default<O3>,mba_simplify,adce" : opts_.opt_pipeline;
     lm.run_passes(round3_pipe, &fold_ov);
     bool byte_changed = scalarize_small_byte_allocas(*out_fn_);
-    byte_changed |= forward_overlapping_alloca_loads();
+    byte_changed |= (lm.forward_alloca_loads() > 0);
     if (byte_changed) {
       lm.run_passes(round3_pipe, &fold_ov);
     }

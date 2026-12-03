@@ -112,6 +112,7 @@ All 9 Karyo passes are registered as native LLVM New PassManager `PassInfoMixin`
 | **`StackPromotionPass`** | Converts constant-offset `rsp`-relative (or custom VM stack pointer) accesses into `addrspace(0)` `alloca`s so `SROA` + `mem2reg` eliminate push/pop noise. |
 | **`ArenaPromotionPass`** | (`promote_memory_arena`) Promotes arbitrary `[base_va, base_va + size)` memory arenas (`%vmctx`, `%karyo_cstack`) into `addrspace(0)` allocas. |
 | **`CleanupSplit64PhisPass`** | (`cleanup_split_phis`) Collapses split 32/64-bit masked PHIs & Selects after `SROA`. |
+| **`ForwardAllocaLoadsPass`** | (`forward_alloca_loads`) Sound escape-aware intra-block byte-granular store-to-load forwarding for static allocas. |
 | **`PartialRegCleanupPass`** | Simplifies x86 bitmask/shift idioms from partial register writes. |
 | **`MBAAlgebraicPass`** | Fast algebraic/linear MBA simplification (`mba_simplify`). |
 | **`CoBRAMBAPass`** | Vendored **Trail of Bits CoBRA** 36-pass MBA solver (`cobra_mba`) handling linear, semilinear/constant-masked, polynomial, mixed-product, and C-integer-promoted narrowed (`trunc`) MBAs, gated by Z3 `QF_BV` / exhaustive / full-width equivalence verification. |
