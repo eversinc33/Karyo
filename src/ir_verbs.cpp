@@ -796,12 +796,16 @@ std::optional<std::vector<uint64_t>> eval_boolean_domain_cone(llvm::Value* root,
           opc == llvm::Instruction::And || opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor ||
           opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr || opc == llvm::Instruction::AShr) {
         size_t saved_leaves = leaves.size();
+        size_t saved_topo = topo.size();
         if (collect(bo->getOperand(0)) && collect(bo->getOperand(1))) {
           ok = true;
         } else {
+          for (size_t i = saved_topo; i < topo.size(); ++i) {
+            visited.erase(topo[i]);
+          }
+          topo.resize(saved_topo);
           for (size_t i = saved_leaves; i < leaves.size(); ++i) {
             leaf_bit.erase(leaves[i]);
-            visited.erase(leaves[i]);
           }
           leaves.resize(saved_leaves);
           if (!is_vec && is_provably_01(cur)) {
@@ -810,14 +814,42 @@ std::optional<std::vector<uint64_t>> eval_boolean_domain_cone(llvm::Value* root,
         }
       }
     } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
-      ok = collect(sel->getCondition()) && collect(sel->getTrueValue()) && collect(sel->getFalseValue());
+      size_t saved_leaves = leaves.size();
+      size_t saved_topo = topo.size();
+      if (collect(sel->getCondition()) && collect(sel->getTrueValue()) && collect(sel->getFalseValue())) {
+        ok = true;
+      } else {
+        for (size_t i = saved_topo; i < topo.size(); ++i) {
+          visited.erase(topo[i]);
+        }
+        topo.resize(saved_topo);
+        for (size_t i = saved_leaves; i < leaves.size(); ++i) {
+          leaf_bit.erase(leaves[i]);
+        }
+        leaves.resize(saved_leaves);
+        if (!is_vec && is_provably_01(cur)) {
+          ok = register_leaf(cur);
+        }
+      }
     } else if (auto* ci_cast = llvm::dyn_cast<llvm::CastInst>(cur)) {
       auto opc = ci_cast->getOpcode();
       if (opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt || opc == llvm::Instruction::Trunc) {
+        size_t saved_leaves = leaves.size();
+        size_t saved_topo = topo.size();
         if (collect(ci_cast->getOperand(0))) {
           ok = true;
-        } else if (!is_vec && is_provably_01(cur)) {
-          ok = register_leaf(cur);
+        } else {
+          for (size_t i = saved_topo; i < topo.size(); ++i) {
+            visited.erase(topo[i]);
+          }
+          topo.resize(saved_topo);
+          for (size_t i = saved_leaves; i < leaves.size(); ++i) {
+            leaf_bit.erase(leaves[i]);
+          }
+          leaves.resize(saved_leaves);
+          if (!is_vec && is_provably_01(cur)) {
+            ok = register_leaf(cur);
+          }
         }
       }
     } else if (auto* ee = llvm::dyn_cast<llvm::ExtractElementInst>(cur)) {
