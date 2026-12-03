@@ -5,7 +5,14 @@ description: Headless Windows PE (x86/x86-64) reverse engineering and deobfuscat
 
 # Karyo Agent Playbook
 
-Karyo is a headless, standalone C++20/Python deobfuscation framework targeting **Windows PE32 / PE32+ (x86 / x86-64)** binaries. It uses a local transactional SQLite workspace (`target.karyo/`)—**no MCP or background server is needed**. Write concise Python scripts directly against `import karyo`.
+Karyo is a headless, standalone C++20/Python deobfuscation and devirtualization **framework** targeting **Windows PE32 / PE32+ (x86 / x86-64)** binaries. It uses a local transactional SQLite workspace (`target.karyo/`)—**no MCP or background server is needed**. Write concise Python scripts directly against `import karyo`.
+
+> **Important — Framework, Not an Out-of-the-Box (OOTB) Deobfuscator:**
+> Karyo is **not** a magic one-click unpacker or OOTB devirtualizer. Built-in pipelines (`DEOBF_STANDARD_PIPELINE`, `DEOBF_Z3_PIPELINE`) and default `explore_concolic()` settings provide general-purpose building blocks, **not** turnkey solutions for bespoke obfuscators or custom VMs.
+> As an agent, you are expected to **reverse-engineer the target's protection mechanics** and **write custom passes, state/boundary hooks, and binary patches** on top of Karyo's primitives:
+> - **Custom VM / Concolic Hooks:** Configure target-specific `NodeKeySpec` (`vpc_expr`, `key_exprs`, `custom_key_fn`), `CallBoundarySpec` (`custom_call_fn`, `CallEffect`, site-specific `resume_ir` target harvesting via `resume_from` — or `force_succ` only for non-shared native jump sites), and `MemoryArena` promotions.
+> - **Custom IR Passes & Mutation Verbs:** Write target-specific IR transforms via `ir.apply_pass(fn)` / `passes.CustomPass(fn)` or structured IR verbs (`ir.blocks`, `ir.fold_load_const`, `ir.fold_table_load`, `ir.replace_uses_with_const`, `ir.replace_indirect_br`, `ir.redirect_branch`) for custom opaque predicates (e.g., hash collisions), bitsliced/custom MBAs, or dispatcher clamping, interleaved with LLVM/CoBRA/Z3 passes.
+> - **Custom Overlays & Binary Patching:** Combine Unicorn micro-emulation (`proj.emulate` snapshots/write traces) with `OverlayMap` constant/mutable layers and `proj.patch_binary` (`add_imports`, `import_rewrites`, `wipe_ranges`, `!karyo.extern_syms`).
 
 ## 0. Docker-First Execution (Persistent Workspace Across Ephemeral Runs)
 
@@ -41,7 +48,7 @@ Never dump raw disassembly or full LLVM IR for an entire binary. Follow this lad
 2. **Triage First:** Call `proj.triage(limit=10)` to rank functions by `obfuscation_score` (cyclomatic complexity, indirect branches, dispatcher fan-in, bitwise/MBA ratio).
 3. **Inspect Structure & Prologues:** Call `proj.show_disassembly(va, mode="linear"|"cfg")` and `proj.find_bytes(b"\xf0\x0f\xb1", section=".text")` to inspect function prologues, `VMENTER` thunks, dispatchers, and VM handlers.
 4. **Inspect Structure Before IR:** Call `fn.cfg().outline()` for compact block/edge JSON before lifting.
-5. **Experiment Transactionally:** Always wrap speculative deobfuscation passes and overlays inside `with proj.experiment("name") as exp:` so failed attempts auto-rollback cleanly.
+5. **Build Target-Specific Passes & Patches Transactionally:** Wrap speculative custom passes, overlays, and `explore_concolic` iterations inside `with proj.experiment("name") as exp:` so failed hypotheses auto-rollback cleanly while verified passes are committed.
 
 ## 2. Core OOP API Quick Reference
 
@@ -213,16 +220,30 @@ with proj.experiment("concolic_devirt") as exp:
     dev = fn.explore_concolic(config=cfg, overlay=ov)
     # Inspect structured exploration diagnostics if exploration stops early:
     #   dev.places, dev.edges, dev.unresolved_sites, dev.resolved_indirect, dev.first_vip_lost_va, dev.first_rsp_lost_va, dev.fastfails
-    # Incrementally resume exploration after updating `cfg.call_boundary.force_succ` or folding indirect targets in custom passes
-    # (avoids re-exploring prefix nodes; pass `resume_ir=cleaned_ir` if custom passes built a new `LiftedIR`):
+    # Incrementally resume exploration without re-exploring prefix nodes:
     #   dev = fn.explore_concolic(config=cfg, overlay=ov, resume_from=dev, resume_ir=cleaned_ir)
     # Or across N functions sharing the decoded SLEIGH P-Code cache:
     # batch_results = proj.explore_concolic_batch(configs_list, overlay=ov)
     ok, err = dev.ir.verify()
     assert ok, err
-    dev.ir._sync_workspace()
+    fn.replace_ir(dev.ir)
     exp.commit(f"Devirtualized {hex(fn.va)} ({dev.unique_vstates} vstates -> {dev.ir.metrics.block_count} blocks)")
+```
 
+#### Concolic Exploration Gotchas & Best Practices (Read Before Multi-Round VM Loops)
+
+1. **`resume_ir` (Per-`!karyo.site`, Closed) vs. `force_succ` (Global `from_va`, Open) — Critical Distinction:**
+   - **Prefer `resume_ir=cleaned_ir` for VM dispatchers and shared handler jumps:** Every unresolved `@karyo.jump_indirect(i64 %tgt, i64 <from_va>)` emitted by `ConcolicExplorer` carries `!karyo.site !{!"<block_name>"}` metadata identifying its exact `NodeKey = (addr, vpc, rsp, state_hash)` basic block (plus `!karyo.rsp_site` for constant `RSP` recovery). When you pass `resume_ir=cleaned_ir`, Karyo matches each site by `!karyo.site` and expands **only that specific `NodeKey`** into a closed edge (`1` target $\rightarrow$ direct `br`; $\ge 2$ targets $\rightarrow$ closed `switch` with no `.fswdef` stub).
+   - **What `resume_ir`'s C++ harvester accepts:** `collect_finite_targets_from_val` extracts targets from `ConstantInt`, `select` trees, `phi`s, single-bit `and`, `zext`/`sext`/`trunc`, and binary ops where *at least one* operand is single-valued. If your custom Python pass resolves a correlated multi-leaf arithmetic cone to concrete targets `[t0, t1, ...]`, rewrite `arg0` of that `@karyo.jump_indirect` in `cleaned_ir` to `i64 t0` (or a nested `select` tree over `t0, t1, ...`) **while keeping its `!karyo.site !N` metadata intact**, and pass `resume_ir=cleaned_ir` (avoid running `simplifycfg` tail-merging across distinct `!karyo.site` calls beforehand so `!karyo.site` is not dropped).
+   - **Avoid `CallBoundarySpec.force_succ[from_va]` on shared VM handler gadgets:** `force_succ` is keyed solely by native instruction `from_va` (ignoring `vpc`, `rsp`, and `state_hash`) and keeps an open `.fswdef` fallback block alive. In VMs that reuse handler epilogue `jmp reg` instructions across different virtual states, accumulating targets in `force_succ[from_va]` retroactively cross-wires every earlier visit's `ConcolicState` into every later visit's targets, causing exponential CFG/switch bloat. Use `force_succ` **only** when `from_va` is a dedicated, single-context native jump site.
+2. **Interpreting `dev.vm_exits == 0`:**
+   - `vm_exits` increments **only** when `CPUI_RETURN` pops `ConcolicOptions.sentinel_va` (`0x500000FFFF`, seeded at `[stack_top]` = `[0x500000100000]`).
+   - If `dev.vm_exits == 0` even after reaching a `VMEXIT` stub, check remaining `@karyo.jump_indirect` sites in native `.text` epilogues: an inlined callee that should have been intercepted in `custom_call_fn`, a mismatched frame adjustment (`RSP != stack_top`), or an encrypted/obfuscated return address on the stack will emit `@karyo.jump_indirect(i64 %ret_val, i64 <ret_insn_va>)` instead of incrementing `vm_exits`.
+3. **Pass Budgeting on Large Multi-Round Modules & Offline `.zst` Iteration:**
+   - Do **not** run heavy Z3/SMT passes (`cobra_mba`, `z3_opaque_pred`, `z3_indirect_br`) inside every intermediate `resume_from` round once IR grows past a few thousand lines—they have no global pass timeout and will stall per-round iteration. Use fast algebraic/scalar passes (`scalarizer`, `sroa`, `early-cse`, `gvn`, `instcombine`, `cleanup_split_phis`, `partial_reg_cleanup`, `mba_simplify`) inside the discovery loop, and run `cobra_mba` / Z3 cone passes once after CFG convergence.
+   - Workspace snapshots live in `<workspace>.karyo/objects/*.zst` (zstd-compressed LLVM bitcode). When debugging a custom pass on round $N$, test it directly in `<1s` against the saved `.zst` bitcode (`karyo.module_from_bitcode` or `llvm-dis-19` / `opt-19 -passes=verify`) instead of re-running rounds $0 \dots N-1$.
+
+```python
 # 4. Verify via relocated-PE emulation and patch with dead-VM code wiping (`(va, size)`)
 emu_eq = fn.verify_by_emulation(inputs=[karyo.InputCase(args=[b"hello\x00"])], max_insns=250000)
 assert emu_eq.passed, emu_eq.to_dict()
@@ -237,7 +258,10 @@ proj.patch_binary("sample_devirt.exe", [fn], wipe_ranges=[(vm_lo, vm_hi - vm_lo)
 coff_bytes = fn.compile_coff("out/sub_140001000.obj")
 
 # Or recompile, link into a new `.karyo` section, resolve COFF relocations
-# (`__karyo_va_*` / `__karyo_iat_*`), emit `.reloc` base relocations, and detour-patch:
+# (`__karyo_va_*` / `__karyo_iat_*` / `!karyo.extern_syms`), emit `.reloc` base relocations, and detour-patch:
+# Note: Bind custom/in-memory `LiftedIR` via `fn.replace_ir(ir)` inside an experiment before patching `[fn]`.
+# `patch_binary` overwrites `fn.va` with a `jmp` detour into `.karyo` (`report.karyo_section_va`); external
+# decompilers (e.g. IDA/Hex-Rays) inspecting `fn.va` will see a 1-line thunk jumping to the `.karyo` body.
 report = proj.patch_binary("sample_deobf.exe", functions=[fn])
 print(report.to_dict())
 
