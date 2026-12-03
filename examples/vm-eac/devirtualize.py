@@ -657,6 +657,79 @@ def resolve_eac_api_hashes(
     return resolved_hits
 
 
+def split_cstack_i128_allocas(ir: karyo.LiftedIR) -> int:
+    """Split overlapping `i128` / `<2 x i64>` loads & stores on `%karyo_cstack.*` allocas into `i64` pairs.
+
+    LLVM `SROA` refuses to promote a 32-40 byte alloca when `i128` accesses straddle `i64` writes
+    (e.g. `store i64` at +0/+8 followed by `load i128` at +0 or +8). Splitting those `i128`/`<2 x i64>`
+    ops into two `i64` ops lets `SROA` promote the allocas directly into SSA registers.
+    """
+    split_count = 0
+
+    def _rewrite(txt: str) -> str:
+        nonlocal split_count
+        out: list[str] = []
+        uid = 0
+        for line in txt.splitlines():
+            m = re.match(
+                r"^(\s*)(%[^\s=]+)\s*=\s*load\s+i128,\s*ptr\s+(%karyo_cstack\.[^\s,]+),\s*align\s+\d+",
+                line,
+            )
+            if m:
+                ind, dst, ptr = m.groups()
+                uid += 1
+                out.append(f"{ind}%__sp_lo_{uid} = load i64, ptr {ptr}, align 1")
+                out.append(f"{ind}%__sp_p1_{uid} = getelementptr inbounds i8, ptr {ptr}, i64 8")
+                out.append(f"{ind}%__sp_hi_{uid} = load i64, ptr %__sp_p1_{uid}, align 1")
+                out.append(f"{ind}%__sp_z0_{uid} = zext i64 %__sp_lo_{uid} to i128")
+                out.append(f"{ind}%__sp_z1_{uid} = zext i64 %__sp_hi_{uid} to i128")
+                out.append(f"{ind}%__sp_sh_{uid} = shl nuw i128 %__sp_z1_{uid}, 64")
+                out.append(f"{ind}{dst} = or disjoint i128 %__sp_sh_{uid}, %__sp_z0_{uid}")
+                continue
+            m = re.match(
+                r"^(\s*)(%[^\s=]+)\s*=\s*load\s+<2 x i64>,\s*ptr\s+(%karyo_cstack\.[^\s,]+),\s*align\s+\d+",
+                line,
+            )
+            if m:
+                ind, dst, ptr = m.groups()
+                uid += 1
+                out.append(f"{ind}%__sp_lo_{uid} = load i64, ptr {ptr}, align 1")
+                out.append(f"{ind}%__sp_p1_{uid} = getelementptr inbounds i8, ptr {ptr}, i64 8")
+                out.append(f"{ind}%__sp_hi_{uid} = load i64, ptr %__sp_p1_{uid}, align 1")
+                out.append(f"{ind}%__sp_v0_{uid} = insertelement <2 x i64> poison, i64 %__sp_lo_{uid}, i64 0")
+                out.append(f"{ind}{dst} = insertelement <2 x i64> %__sp_v0_{uid}, i64 %__sp_hi_{uid}, i64 1")
+                continue
+            m = re.match(
+                r"^(\s*)store\s+i128\s+([^,]+),\s*ptr\s+(%karyo_cstack\.[^\s,]+),\s*align\s+\d+",
+                line,
+            )
+            if m:
+                ind, val, ptr = m.groups()
+                val = val.strip()
+                uid += 1
+                if val.lstrip("-").isdigit():
+                    iv = int(val) & ((1 << 128) - 1)
+                    lo = iv & MASK64
+                    hi = (iv >> 64) & MASK64
+                    out.append(f"{ind}store i64 {lo}, ptr {ptr}, align 1")
+                    out.append(f"{ind}%__sp_p1_{uid} = getelementptr inbounds i8, ptr {ptr}, i64 8")
+                    out.append(f"{ind}store i64 {hi}, ptr %__sp_p1_{uid}, align 1")
+                else:
+                    out.append(f"{ind}%__sp_lo_{uid} = trunc i128 {val} to i64")
+                    out.append(f"{ind}%__sp_sh_{uid} = lshr i128 {val}, 64")
+                    out.append(f"{ind}%__sp_hi_{uid} = trunc nuw i128 %__sp_sh_{uid} to i64")
+                    out.append(f"{ind}store i64 %__sp_lo_{uid}, ptr {ptr}, align 1")
+                    out.append(f"{ind}%__sp_p1_{uid} = getelementptr inbounds i8, ptr {ptr}, i64 8")
+                    out.append(f"{ind}store i64 %__sp_hi_{uid}, ptr %__sp_p1_{uid}, align 1")
+                continue
+            out.append(line)
+        split_count = uid
+        return "\n".join(out) + "\n"
+
+    ir.apply_pass(_rewrite)
+    return split_count
+
+
 def main() -> None:
     sys.setrecursionlimit(20000)
     parser = argparse.ArgumentParser(
@@ -799,7 +872,7 @@ def main() -> None:
                 f1_total += f1
                 res.ir.run_passes(scalar_opt)
 
-            res.ir.run_passes("mba_simplify")
+            res.ir.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)")
             pruned = res.ir.prune_covered_switches()
             if pruned:
                 res.ir.run_passes("function(simplifycfg,adce,dce)")
@@ -877,7 +950,11 @@ def main() -> None:
             if f_post == 0:
                 break
             res.ir.run_passes(scalar_opt)
-        res.ir.run_passes("cleanup_split_phis,partial_reg_cleanup,mba_simplify")
+        res.ir.run_passes("cleanup_split_phis,partial_reg_cleanup")
+        if split_cstack_i128_allocas(res.ir):
+            res.ir.run_passes(scalar_opt)
+        for _ in range(2):
+            res.ir.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)")
         if res.ir.prune_covered_switches():
             res.ir.run_passes("function(simplifycfg,adce,dce)")
 
@@ -887,6 +964,7 @@ def main() -> None:
             print(f"    [+] Resolved {len(resolved_api_hits)} dynamic API hash call(s) via Unicorn:")
             for ssa_name, rva, api_name in resolved_api_hits:
                 print(f"        {ssa_name} = sub_{rva:x}(...) -> ntoskrnl.exe!{api_name} (@__karyo_iat_{api_name})")
+            res.ir.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)")
 
         ok, err = res.ir.verify()
         assert ok, f"Final IR verification failed: {err}"
