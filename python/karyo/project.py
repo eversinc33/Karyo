@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re as _re
 from pathlib import Path
@@ -306,6 +307,147 @@ class LiftedIR:
         if ok:
             self._sync_workspace()
         return ok
+
+    def def_of(self, ssa_name: str) -> Optional[IRInstruction]:
+        """Look up the defining `IRInstruction` for an SSA value name (with or without leading `%`)."""
+        norm = ssa_name if ssa_name.startswith("%") else f"%{ssa_name}"
+        for ins in self.instructions():
+            if ins.name == norm:
+                return ins
+        return None
+
+    def users_of(self, ssa_name: str) -> List[IRInstruction]:
+        """Return all `IRInstruction`s whose operands reference `ssa_name`."""
+        norm = ssa_name if ssa_name.startswith("%") else f"%{ssa_name}"
+        out: List[IRInstruction] = []
+        for ins in self.instructions():
+            if any(op.name == norm for op in ins.operands):
+                out.append(ins)
+        return out
+
+    def dominates(self, bb_a: str, bb_b: str) -> bool:
+        """Return True iff basic block `bb_a` dominates `bb_b` (LLVM DominatorTree)."""
+        return bool(_native.module_dominates(self._handle, str(bb_a), str(bb_b)))
+
+    def sccs(self, graph: str = "cfg") -> List[set[str]]:
+        """Compute Tarjan strongly connected components over `'cfg'` (blocks) or `'ssa'` (def-use)."""
+        adj: Dict[str, List[str]] = {}
+        if graph == "cfg":
+            for bb in self.blocks:
+                adj[bb.name] = list(bb.succs)
+        elif graph == "ssa":
+            defined: set[str] = set()
+            for ins in self.instructions():
+                if ins.name:
+                    defined.add(ins.name)
+                    adj.setdefault(ins.name, [])
+            for ins in self.instructions():
+                if not ins.name:
+                    continue
+                for op in ins.operands:
+                    if op.name in defined:
+                        adj[op.name].append(ins.name)
+        else:
+            raise ValueError(f"sccs() graph must be 'cfg' or 'ssa', got {graph!r}")
+
+        index_counter = 0
+        indices: Dict[str, int] = {}
+        lowlink: Dict[str, int] = {}
+        stack: List[str] = []
+        on_stack: set[str] = set()
+        result: List[set[str]] = []
+
+        # Iterative Tarjan to avoid Python recursion limits on large IR graphs
+        for start in adj:
+            if start in indices:
+                continue
+            call_stack: List[tuple[str, int]] = [(start, 0)]
+            indices[start] = lowlink[start] = index_counter
+            index_counter += 1
+            stack.append(start)
+            on_stack.add(start)
+
+            while call_stack:
+                v, ni = call_stack[-1]
+                neighbors = adj.get(v, [])
+                if ni < len(neighbors):
+                    call_stack[-1] = (v, ni + 1)
+                    w = neighbors[ni]
+                    if w not in adj:
+                        continue
+                    if w not in indices:
+                        indices[w] = lowlink[w] = index_counter
+                        index_counter += 1
+                        stack.append(w)
+                        on_stack.add(w)
+                        call_stack.append((w, 0))
+                    elif w in on_stack:
+                        if indices[w] < lowlink[v]:
+                            lowlink[v] = indices[w]
+                else:
+                    call_stack.pop()
+                    if call_stack:
+                        parent = call_stack[-1][0]
+                        if lowlink[v] < lowlink[parent]:
+                            lowlink[parent] = lowlink[v]
+                    if lowlink[v] == indices[v]:
+                        comp: set[str] = set()
+                        while True:
+                            w = stack.pop()
+                            on_stack.discard(w)
+                            comp.add(w)
+                            if w == v:
+                                break
+                        result.append(comp)
+        return result
+
+    def fold_icmp(self, inst: IRInstruction, value: bool) -> bool:
+        """Replace an `icmp` instruction with constant `true`/`false` and verify IR."""
+        self._check_fresh(inst)
+        ok = bool(
+            _native.module_fold_icmp(
+                self._handle, int(inst.bb_index), int(inst.inst_index), bool(value)
+            )
+        )
+        if ok:
+            self._sync_workspace()
+        return ok
+
+    def fold_branch(self, term: IRInstruction, take_true: bool) -> bool:
+        """Rewrite conditional `br` into unconditional `br`, updating dead-successor PHIs."""
+        self._check_fresh(term)
+        ok = bool(
+            _native.module_fold_branch(
+                self._handle, int(term.bb_index), int(term.inst_index), bool(take_true)
+            )
+        )
+        if ok:
+            self._sync_workspace()
+        return ok
+
+    def prune_switch_default(
+        self, sw_inst: IRInstruction, fallback_case_val: Optional[int] = None
+    ) -> bool:
+        """Redirect a `switch`'s unreachable `default:` to a case block while preserving PHI multiplicity."""
+        self._check_fresh(sw_inst)
+        ok = bool(
+            _native.module_prune_switch_default(
+                self._handle,
+                int(sw_inst.bb_index),
+                int(sw_inst.inst_index),
+                int(fallback_case_val) if fallback_case_val is not None else None,
+            )
+        )
+        if ok:
+            self._sync_workspace()
+        return ok
+
+    def prune_covered_switches(self) -> int:
+        """Prune unreachable `switch` defaults whose boolean-domain cone is fully covered by cases."""
+        count = int(_native.module_prune_covered_switches(self._handle))
+        if count > 0:
+            self._sync_workspace()
+        return count
 
     def eval_boolean_cone(
         self,
@@ -834,7 +976,7 @@ class Function:
         resume_ir: Optional[LiftedIR] = None,
         **kwargs,
     ) -> ConcolicResult:
-        cfg = config if config is not None else ConcolicConfig()
+        cfg = copy.deepcopy(config) if config is not None else ConcolicConfig()
         if cfg.entry_va == 0:
             cfg.entry_va = self.va
         if vpc_expr is not None:
@@ -842,8 +984,9 @@ class Function:
         if arenas:
             cfg.arenas = arenas
         for k, v in kwargs.items():
-            if hasattr(cfg, k):
-                setattr(cfg, k, v)
+            if not hasattr(cfg, k):
+                raise TypeError(f"explore_concolic() got an unexpected keyword argument {k!r}")
+            setattr(cfg, k, v)
         if self._project.arch == "x86":
             if cfg.stack_base == 0x5000000F0000:
                 cfg.stack_base = 0x500F0000
@@ -1249,16 +1392,20 @@ class Project:
         raw_patches: Optional[Sequence[tuple[int, bytes]]] = None,
         import_rewrites: Optional[Dict[int, str]] = None,
     ) -> PatchReport:
-        vas = [
-            f.va
-            if isinstance(f, Function)
-            else f._va
-            if isinstance(f, LiftedIR)
-            else f.ir._va
-            if isinstance(f, ConcolicResult)
-            else int(f)
-            for f in functions
-        ]
+        vas: List[int] = []
+        for f in functions:
+            if isinstance(f, Function):
+                vas.append(f.va)
+            elif isinstance(f, LiftedIR):
+                if f._va != 0:
+                    _native.ws_save_ir(self._handle, f._va, f._handle)
+                vas.append(f._va)
+            elif isinstance(f, ConcolicResult):
+                if f.ir._va != 0:
+                    _native.ws_save_ir(self._handle, f.ir._va, f.ir._handle)
+                vas.append(f.ir._va)
+            else:
+                vas.append(int(f))
         raw = _native.project_patch_binary(
             self._handle,
             str(output_path),

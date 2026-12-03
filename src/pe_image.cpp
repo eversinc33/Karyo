@@ -213,23 +213,39 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, 
   }
 
   // 4. Win64 .pdata IMAGE_RUNTIME_FUNCTION_ENTRY table (12-byte <beg, end, unwind> records,
-  // zero-terminated per Windows RtlLookupFunctionEntry semantics)
+  // zero-terminated per Windows RtlLookupFunctionEntry semantics).
+  // Use EXCEPTION_TABLE Data Directory when it points into `.pdata` or when no `.pdata` section
+  // exists; if a packer redirected EXCEPTION_TABLE away from an intact `.pdata` section,
+  // preserve the `.pdata` table.
   if (arch == Arch::X86_64) {
     VA pdata_va = 0;
     size_t pdata_sz = 0;
+    const SectionInfo* pdata_sec = nullptr;
     for (const auto& s : img->sections_) {
       if (s.name.rfind(".pdata", 0) == 0) {
-        pdata_va = s.va;
-        pdata_sz = static_cast<size_t>(std::max<uint64_t>(s.virtual_size, s.raw_size));
+        pdata_sec = &s;
         break;
       }
     }
-    if (pdata_va == 0) {
-      if (const auto* dd = pe->data_directory(LIEF::PE::DataDirectory::TYPES::EXCEPTION_TABLE);
-          dd && dd->RVA() != 0 && dd->size() >= 12) {
-        pdata_va = img->image_base_ + dd->RVA();
-        pdata_sz = dd->size();
+    VA dd_va = 0;
+    size_t dd_sz = 0;
+    if (const auto* dd = pe->data_directory(LIEF::PE::DataDirectory::TYPES::EXCEPTION_TABLE);
+        dd && dd->RVA() != 0 && dd->size() >= 12) {
+      dd_va = img->image_base_ + dd->RVA();
+      dd_sz = dd->size();
+    }
+    if (pdata_sec) {
+      size_t sec_sz = static_cast<size_t>(std::max<uint64_t>(pdata_sec->virtual_size, pdata_sec->raw_size));
+      if (dd_va >= pdata_sec->va && dd_va < pdata_sec->va + sec_sz) {
+        pdata_va = dd_va;
+        pdata_sz = dd_sz;
+      } else {
+        pdata_va = pdata_sec->va;
+        pdata_sz = sec_sz;
       }
+    } else if (dd_va != 0) {
+      pdata_va = dd_va;
+      pdata_sz = dd_sz;
     }
 
     if (pdata_va != 0 && pdata_sz >= 12) {

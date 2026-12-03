@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
-import _karyo_native as _native
+from ._native_loader import _native
 
 if TYPE_CHECKING:
     from .project import LiftedIR, OverlayMap

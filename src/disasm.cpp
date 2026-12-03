@@ -124,10 +124,11 @@ std::optional<InstructionInfo> Disassembler::decode_one(const OverlayMap& mem, V
     }
   }
 
-  // Check for RIP/EIP-relative or absolute memory operands
+  // Check for RIP/EIP-relative or absolute flat memory operands (exclude FS:/GS: TEB/PEB accesses)
   for (int i = 0; i < zinsn.operand_count_visible; ++i) {
     const auto& op = zops[i];
-    if (op.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+    if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.segment != ZYDIS_REGISTER_GS &&
+        op.mem.segment != ZYDIS_REGISTER_FS &&
         (op.mem.base == ZYDIS_REGISTER_RIP || op.mem.base == ZYDIS_REGISTER_EIP ||
          op.mem.base == ZYDIS_REGISTER_NONE)) {
       ZyanU64 mem_addr = 0;
@@ -282,12 +283,26 @@ CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
     }
   }
 
-  // Phase 2: Partition decoded instructions into basic blocks using leaders.
+  // Phase 2: Partition decoded instructions into basic blocks in BFS order from entry_va
+  // so max_blocks truncation always preserves entry_va and nearest reachable blocks.
+  std::queue<VA> bfs_q;
+  std::unordered_set<VA> bfs_seen;
+  auto bfs_push = [&](VA v) {
+    if (leaders.contains(v) && insn_map.contains(v) && bfs_seen.insert(v).second) {
+      bfs_q.push(v);
+    }
+  };
+  bfs_push(entry_va);
+
   size_t built = 0;
-  for (VA leader : leaders) {
-    if (built >= max_blocks) break;
-    auto it = insn_map.find(leader);
-    if (it == insn_map.end()) continue;
+  bool dropped_blocks = false;
+  while (!bfs_q.empty()) {
+    if (built >= max_blocks) {
+      dropped_blocks = true;
+      break;
+    }
+    VA leader = bfs_q.front();
+    bfs_q.pop();
 
     BasicBlock bb;
     bb.start_va = leader;
@@ -302,7 +317,13 @@ CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
       bb.end_va = next_va;
 
       if (ii.is_ret) {
-        bb.is_return_block = true;
+        if (auto ex = extra_edges.find(cur); ex != extra_edges.end() && !ex->second.empty()) {
+          for (VA t : ex->second) {
+            if (insn_map.contains(t)) bb.successors.push_back(t);
+          }
+        } else {
+          bb.is_return_block = true;
+        }
         break;
       }
       if (ii.mnemonic == "int3" || ii.mnemonic == "ud2" || ii.mnemonic == "hlt" ||
@@ -346,6 +367,7 @@ CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
       for (VA s : bb.successors) {
         if (std::find(uniq.begin(), uniq.end(), s) == uniq.end()) {
           uniq.push_back(s);
+          bfs_push(s);
         }
       }
       bb.successors = std::move(uniq);
@@ -354,9 +376,16 @@ CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
     }
   }
 
+  // Prune any dangling successor VAs that were truncated by max_blocks
+  for (auto& [va, bb] : cfg.blocks) {
+    bb.successors.erase(
+        std::remove_if(bb.successors.begin(), bb.successors.end(), [&](VA s) { return !cfg.blocks.contains(s); }),
+        bb.successors.end());
+  }
+
   cfg.reachable_leaders = static_cast<uint32_t>(leaders.size());
-  cfg.truncated =
-      (built >= max_blocks) || (insn_map.size() >= kMaxInsnsPerFunc) || !cfg.unresolved_indirect_blocks.empty();
+  cfg.truncated = dropped_blocks || (built >= max_blocks) || (insn_map.size() >= kMaxInsnsPerFunc) ||
+                  !cfg.unresolved_indirect_blocks.empty();
   return cfg;
 }
 

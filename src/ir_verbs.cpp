@@ -953,4 +953,180 @@ std::optional<std::vector<uint64_t>> LiftedModule::eval_boolean_cone(uint32_t bb
   return eval_boolean_domain_cone(I, strict_01, max_leaves);
 }
 
+bool LiftedModule::dominates(const std::string& bb_a, const std::string& bb_b) const {
+  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
+  if (!fn) return false;
+  auto resolve_bb = [&](const std::string& name) -> llvm::BasicBlock* {
+    if (auto* bb = find_block_by_name(fn, name)) return bb;
+    llvm::ModuleSlotTracker mst(mod_.get());
+    mst.incorporateFunction(*fn);
+    for (auto& BB : *fn) {
+      if (value_display_name(&BB, mst) == name) return &BB;
+    }
+    return nullptr;
+  };
+  llvm::BasicBlock* a = resolve_bb(bb_a);
+  llvm::BasicBlock* b = resolve_bb(bb_b);
+  if (!a || !b) {
+    throw std::invalid_argument("dominates: unknown basic block name");
+  }
+  llvm::DominatorTree dt(*fn);
+  return dt.dominates(a, b);
+}
+
+bool LiftedModule::fold_icmp(uint32_t bb_index, uint32_t inst_index, bool value) {
+  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
+  llvm::Instruction* I = lookup_instruction(fn, bb_index, inst_index);
+  auto* icmp = llvm::dyn_cast<llvm::ICmpInst>(I);
+  if (!icmp) {
+    throw std::invalid_argument("fold_icmp requires an 'icmp' instruction");
+  }
+  llvm::Constant* replacement =
+      value ? llvm::Constant::getAllOnesValue(icmp->getType()) : llvm::Constant::getNullValue(icmp->getType());
+  icmp->replaceAllUsesWith(replacement);
+  icmp->eraseFromParent();
+
+  std::string err;
+  if (!verify(&err)) {
+    throw std::runtime_error("IR verification failed after fold_icmp: " + err);
+  }
+  return true;
+}
+
+bool LiftedModule::fold_branch(uint32_t bb_index, uint32_t inst_index, bool take_true) {
+  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
+  llvm::Instruction* I = lookup_instruction(fn, bb_index, inst_index);
+  auto* bi = llvm::dyn_cast<llvm::BranchInst>(I);
+  if (!bi || !bi->isConditional()) {
+    throw std::invalid_argument("fold_branch requires a conditional 'br' terminator");
+  }
+  llvm::BasicBlock* bb = bi->getParent();
+  llvm::BasicBlock* live = take_true ? bi->getSuccessor(0) : bi->getSuccessor(1);
+  llvm::BasicBlock* dead = take_true ? bi->getSuccessor(1) : bi->getSuccessor(0);
+  if (dead != live) {
+    dead->removePredecessor(bb, /*KeepOneInputPHIs=*/true);
+  }
+  auto* new_br = llvm::BranchInst::Create(live, bb);
+  if (auto* md = bi->getMetadata(ctx_->getMDKindID("karyo.va"))) {
+    new_br->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+  }
+  bi->eraseFromParent();
+
+  std::string err;
+  if (!verify(&err)) {
+    throw std::runtime_error("IR verification failed after fold_branch: " + err);
+  }
+  return true;
+}
+
+namespace {
+
+bool prune_switch_default_impl(llvm::SwitchInst* sw, std::optional<uint64_t> fallback_case_val,
+                               llvm::LLVMContext& ctx) {
+  if (!sw || sw->getNumCases() == 0) return false;
+  llvm::BasicBlock* bb = sw->getParent();
+  llvm::BasicBlock* old_def = sw->getDefaultDest();
+
+  auto chosen = sw->case_end();
+  if (fallback_case_val.has_value()) {
+    auto* cond_ty = llvm::cast<llvm::IntegerType>(sw->getCondition()->getType());
+    auto* cv = llvm::ConstantInt::get(cond_ty, *fallback_case_val, false);
+    auto it = sw->findCaseValue(cv);
+    if (it == sw->case_default()) {
+      throw std::invalid_argument("prune_switch_default: fallback_case_val not found in switch cases");
+    }
+    chosen = it;
+  } else {
+    chosen = sw->case_begin();
+  }
+
+  llvm::BasicBlock* new_def = chosen->getCaseSuccessor();
+  if (sw->getNumCases() == 1) {
+    // Only one explicit case remains and default is unreachable: collapse to unconditional branch.
+    // Remove one predecessor edge from old_def (which covers both old_def != new_def and old_def == new_def).
+    old_def->removePredecessor(bb, /*KeepOneInputPHIs=*/true);
+    auto* new_br = llvm::BranchInst::Create(new_def, bb);
+    if (auto* md = sw->getMetadata(ctx.getMDKindID("karyo.va"))) {
+      new_br->setMetadata(ctx.getMDKindID("karyo.va"), md);
+    }
+    sw->eraseFromParent();
+    return true;
+  }
+
+  // >= 2 cases: redirect default -> new_def and remove the chosen case arm.
+  // Net edge delta: new_def (-1 case + 1 default = 0), old_def (-1 default).
+  // If old_def == new_def, net delta is -1 on old_def.
+  old_def->removePredecessor(bb, /*KeepOneInputPHIs=*/true);
+  sw->setDefaultDest(new_def);
+  sw->removeCase(chosen);
+  return true;
+}
+
+}  // namespace
+
+bool LiftedModule::prune_switch_default(uint32_t bb_index, uint32_t inst_index,
+                                        std::optional<uint64_t> fallback_case_val) {
+  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
+  llvm::Instruction* I = lookup_instruction(fn, bb_index, inst_index);
+  auto* sw = llvm::dyn_cast<llvm::SwitchInst>(I);
+  if (!sw) {
+    throw std::invalid_argument("prune_switch_default requires a 'switch' terminator");
+  }
+  if (sw->getNumCases() == 0) {
+    return false;
+  }
+  bool ok = prune_switch_default_impl(sw, fallback_case_val, *ctx_);
+  if (ok) {
+    std::string err;
+    if (!verify(&err)) {
+      throw std::runtime_error("IR verification failed after prune_switch_default: " + err);
+    }
+  }
+  return ok;
+}
+
+uint32_t LiftedModule::prune_covered_switches() {
+  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
+  if (!fn) return 0;
+
+  std::vector<llvm::SwitchInst*> switches;
+  for (auto& BB : *fn) {
+    if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(BB.getTerminator())) {
+      if (sw->getNumCases() >= 1) {
+        switches.push_back(sw);
+      }
+    }
+  }
+
+  uint32_t pruned = 0;
+  for (llvm::SwitchInst* sw : switches) {
+    auto vals = eval_boolean_domain_cone(sw->getCondition(), /*strict_01=*/true, /*max_leaves=*/14);
+    if (!vals || vals->empty()) continue;
+
+    auto* cond_ty = llvm::dyn_cast<llvm::IntegerType>(sw->getCondition()->getType());
+    if (!cond_ty) continue;
+    bool all_covered = true;
+    for (uint64_t v : *vals) {
+      auto* cv = llvm::ConstantInt::get(cond_ty, v, false);
+      if (sw->findCaseValue(cv) == sw->case_default()) {
+        all_covered = false;
+        break;
+      }
+    }
+    if (!all_covered) continue;
+
+    if (prune_switch_default_impl(sw, (*vals)[0], *ctx_)) {
+      ++pruned;
+    }
+  }
+
+  if (pruned > 0) {
+    std::string err;
+    if (!verify(&err)) {
+      throw std::runtime_error("IR verification failed after prune_covered_switches: " + err);
+    }
+  }
+  return pruned;
+}
+
 }  // namespace karyo
