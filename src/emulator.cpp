@@ -1,5 +1,6 @@
 #include <karyo/disasm.hpp>
 #include <karyo/emulator.hpp>
+#include <karyo/win32_abi_db.hpp>
 
 #include <Zydis/Zydis.h>
 
@@ -338,6 +339,9 @@ uint32_t win32_stdcall_pop_bytes(const std::string& raw_name) {
         return 0;
       }
     }
+  }
+  if (auto sig = lookup_win32_api(name)) {
+    return sig->x86_stdcall_pop_bytes();
   }
   return 0;
 }

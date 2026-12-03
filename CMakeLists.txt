@@ -50,6 +50,7 @@ add_library(karyo_core STATIC
   src/pe_image.cpp
   src/pe_patcher.cpp
   src/disasm.cpp
+  src/win32_abi_db.cpp
   src/emulator.cpp
   src/sleigh_engine.cpp
   src/llvm_lifter.cpp
