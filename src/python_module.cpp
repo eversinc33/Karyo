@@ -1,9 +1,11 @@
-#define PY_SSIZE_T_CLEAN
-#include <Python.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
 
 #include <karyo/cobra_mba.hpp>
-#include <karyo/project.hpp>
 #include <karyo/concolic_explorer.hpp>
+#include <karyo/project.hpp>
 #include <karyo/z3_engine.hpp>
 
 #include <memory>
@@ -12,7 +14,51 @@
 #include <unordered_map>
 #include <vector>
 
+namespace nb = nanobind;
+
 namespace {
+
+struct ProjectHandle {
+  std::shared_ptr<karyo::Project> ptr;
+};
+struct OverlayHandle {
+  std::shared_ptr<karyo::OverlayMap> ptr;
+};
+struct ModuleHandle {
+  std::shared_ptr<karyo::LiftedModule> ptr;
+};
+struct SessionHandle {
+  std::shared_ptr<karyo::ConcolicSession> ptr;
+};
+struct StateViewBox {
+  const karyo::ConcolicStateView* view = nullptr;
+};
+struct StateViewHandle {
+  std::shared_ptr<StateViewBox> box;
+};
+
+template <typename T>
+struct HandleTraits;
+template <>
+struct HandleTraits<karyo::Project> {
+  using Handle = ProjectHandle;
+  static constexpr const char* kName = "ProjectHandle";
+};
+template <>
+struct HandleTraits<karyo::OverlayMap> {
+  using Handle = OverlayHandle;
+  static constexpr const char* kName = "OverlayHandle";
+};
+template <>
+struct HandleTraits<karyo::LiftedModule> {
+  using Handle = ModuleHandle;
+  static constexpr const char* kName = "ModuleHandle";
+};
+template <>
+struct HandleTraits<karyo::ConcolicSession> {
+  using Handle = SessionHandle;
+  static constexpr const char* kName = "SessionHandle";
+};
 
 constexpr const char* kProjectCap = "karyo.Project";
 constexpr const char* kOverlayCap = "karyo.OverlayMap";
@@ -20,28 +66,28 @@ constexpr const char* kModuleCap = "karyo.LiftedModule";
 constexpr const char* kConcolicSessionCap = "karyo.ConcolicSession";
 
 template <typename T>
-void capsule_destructor(PyObject* cap) {
-  auto* ptr = static_cast<std::shared_ptr<T>*>(PyCapsule_GetPointer(cap, PyCapsule_GetName(cap)));
-  delete ptr;
+PyObject* wrap_shared(std::shared_ptr<T> ptr, const char*) {
+  using H = typename HandleTraits<T>::Handle;
+  return nb::cast(H{std::move(ptr)}).release().ptr();
 }
 
 template <typename T>
-PyObject* wrap_shared(std::shared_ptr<T> ptr, const char* name) {
-  auto* holder = new std::shared_ptr<T>(std::move(ptr));
-  PyObject* cap = PyCapsule_New(holder, name, capsule_destructor<T>);
-  if (!cap) delete holder;
-  return cap;
-}
-
-template <typename T>
-std::shared_ptr<T> unwrap_shared(PyObject* cap, const char* name) {
-  auto* holder = static_cast<std::shared_ptr<T>*>(PyCapsule_GetPointer(cap, name));
-  if (!holder) return nullptr;
-  if (!*holder) {
+std::shared_ptr<T> unwrap_shared(PyObject* obj, const char*) {
+  using H = typename HandleTraits<T>::Handle;
+  if (!obj || obj == Py_None) {
+    PyErr_Format(PyExc_TypeError, "Expected %s, got None", HandleTraits<T>::kName);
+    return nullptr;
+  }
+  H* h = nullptr;
+  if (!nb::try_cast<H*>(nb::handle(obj), h) || !h) {
+    PyErr_Format(PyExc_TypeError, "Expected %s", HandleTraits<T>::kName);
+    return nullptr;
+  }
+  if (!h->ptr) {
     PyErr_SetString(PyExc_RuntimeError, "Invalid or null native Karyo handle");
     return nullptr;
   }
-  return *holder;
+  return h->ptr;
 }
 
 PyObject* py_str_lossy(const std::string& s) {
@@ -1563,15 +1609,17 @@ std::shared_ptr<karyo::StateExpr> parse_state_expr(PyObject* d) {
   return expr;
 }
 
-constexpr const char* kStateViewCap = "karyo.ConcolicStateView";
-
-struct StateViewBox {
-  const karyo::ConcolicStateView* view = nullptr;
-};
-
-void destroy_state_view_box(PyObject* cap) {
-  auto* box = static_cast<StateViewBox*>(PyCapsule_GetPointer(cap, kStateViewCap));
-  delete box;
+StateViewHandle* unwrap_state_view(PyObject* obj) {
+  if (!obj || obj == Py_None) {
+    PyErr_SetString(PyExc_TypeError, "Expected StateViewHandle");
+    return nullptr;
+  }
+  StateViewHandle* h = nullptr;
+  if (!nb::try_cast<StateViewHandle*>(nb::handle(obj), h) || !h) {
+    PyErr_SetString(PyExc_TypeError, "Expected StateViewHandle");
+    return nullptr;
+  }
+  return h;
 }
 }  // namespace
 
@@ -1579,14 +1627,14 @@ PyObject* py_state_view_read_reg(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
   const char* reg_name = nullptr;
   if (!PyArg_ParseTuple(args, "Os", &cap, &reg_name)) return nullptr;
-  auto* box = static_cast<StateViewBox*>(PyCapsule_GetPointer(cap, kStateViewCap));
-  if (!box) return nullptr;
-  if (!box->view) {
+  auto* h = unwrap_state_view(cap);
+  if (!h) return nullptr;
+  if (!h->box || !h->box->view) {
     PyErr_SetString(PyExc_RuntimeError, "ConcolicStateProxy expired outside callback");
     return nullptr;
   }
   KARYO_PY_TRY
-  auto val = box->view->read_reg(reg_name ? reg_name : "");
+  auto val = h->box->view->read_reg(reg_name ? reg_name : "");
   if (!val) Py_RETURN_NONE;
   return PyLong_FromUnsignedLongLong(*val);
   KARYO_PY_CATCH
@@ -1597,14 +1645,14 @@ PyObject* py_state_view_read_mem(PyObject*, PyObject* args) {
   unsigned long long va = 0;
   unsigned long size = 8;
   if (!PyArg_ParseTuple(args, "OK|k", &cap, &va, &size)) return nullptr;
-  auto* box = static_cast<StateViewBox*>(PyCapsule_GetPointer(cap, kStateViewCap));
-  if (!box) return nullptr;
-  if (!box->view) {
+  auto* h = unwrap_state_view(cap);
+  if (!h) return nullptr;
+  if (!h->box || !h->box->view) {
     PyErr_SetString(PyExc_RuntimeError, "ConcolicStateProxy expired outside callback");
     return nullptr;
   }
   KARYO_PY_TRY
-  auto val = box->view->read_mem(va, static_cast<uint32_t>(size));
+  auto val = h->box->view->read_mem(va, static_cast<uint32_t>(size));
   if (!val) Py_RETURN_NONE;
   return PyLong_FromUnsignedLongLong(*val);
   KARYO_PY_CATCH
@@ -1711,34 +1759,28 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
       auto holder = make_gil_py_holder(ck);
       opts.node_key.custom_key_fn = [holder](const karyo::ConcolicStateView& view, karyo::VA next_va,
                                              uint64_t default_ctx) -> uint64_t {
-        PyGILState_STATE gstate = PyGILState_Ensure();
-        auto* vbox = new StateViewBox{&view};
-        PyObject* v_cap = PyCapsule_New(vbox, kStateViewCap, destroy_state_view_box);
-        if (!v_cap) {
-          delete vbox;
-          PyErr_Print();
-          PyGILState_Release(gstate);
-          throw std::runtime_error("Failed to allocate ConcolicStateView capsule");
-        }
-        PyObject* cargs = Py_BuildValue("(OKK)", v_cap, static_cast<unsigned long long>(next_va),
+        nb::gil_scoped_acquire gil;
+        auto vbox = std::make_shared<StateViewBox>(StateViewBox{&view});
+        struct InvalidateGuard {
+          std::shared_ptr<StateViewBox> b;
+          ~InvalidateGuard() { b->view = nullptr; }
+        } guard{vbox};
+        nb::object v_obj = nb::cast(StateViewHandle{vbox});
+        PyObject* cargs = Py_BuildValue("(OKK)", v_obj.ptr(), static_cast<unsigned long long>(next_va),
                                         static_cast<unsigned long long>(default_ctx));
         PyObject* res = cargs ? PyObject_CallObject(holder.get(), cargs) : nullptr;
         vbox->view = nullptr;
         Py_XDECREF(cargs);
-        Py_DECREF(v_cap);
         if (!res) {
           PyErr_Print();
-          PyGILState_Release(gstate);
           throw std::runtime_error("Python exception in NodeKeySpec.custom_key_fn");
         }
         uint64_t ret = PyLong_AsUnsignedLongLongMask(res);
         Py_DECREF(res);
         if (PyErr_Occurred()) {
           PyErr_Print();
-          PyGILState_Release(gstate);
           throw std::runtime_error("Python exception converting NodeKeySpec.custom_key_fn return value");
         }
-        PyGILState_Release(gstate);
         return ret;
       };
     }
@@ -1818,23 +1860,19 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
       auto holder = make_gil_py_holder(cc);
       opts.call_boundary.custom_call_effect_fn = [holder](const karyo::ConcolicStateView& view,
                                                           karyo::VA target_va) -> std::optional<karyo::CallEffect> {
-        PyGILState_STATE gstate = PyGILState_Ensure();
-        auto* vbox = new StateViewBox{&view};
-        PyObject* v_cap = PyCapsule_New(vbox, kStateViewCap, destroy_state_view_box);
-        if (!v_cap) {
-          delete vbox;
-          PyErr_Print();
-          PyGILState_Release(gstate);
-          throw std::runtime_error("Failed to allocate ConcolicStateView capsule");
-        }
-        PyObject* cargs = Py_BuildValue("(OK)", v_cap, static_cast<unsigned long long>(target_va));
+        nb::gil_scoped_acquire gil;
+        auto vbox = std::make_shared<StateViewBox>(StateViewBox{&view});
+        struct InvalidateGuard {
+          std::shared_ptr<StateViewBox> b;
+          ~InvalidateGuard() { b->view = nullptr; }
+        } guard{vbox};
+        nb::object v_obj = nb::cast(StateViewHandle{vbox});
+        PyObject* cargs = Py_BuildValue("(OK)", v_obj.ptr(), static_cast<unsigned long long>(target_va));
         PyObject* res = cargs ? PyObject_CallObject(holder.get(), cargs) : nullptr;
         vbox->view = nullptr;
         Py_XDECREF(cargs);
-        Py_DECREF(v_cap);
         if (!res) {
           PyErr_Print();
-          PyGILState_Release(gstate);
           throw std::runtime_error("Python exception in CallBoundarySpec.custom_call_fn");
         }
         std::optional<karyo::CallEffect> ret;
@@ -1886,11 +1924,9 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
         if (PyErr_Occurred()) {
           PyErr_Print();
           Py_DECREF(res);
-          PyGILState_Release(gstate);
           throw std::runtime_error("Python exception parsing CallBoundarySpec.custom_call_fn result");
         }
         Py_DECREF(res);
-        PyGILState_Release(gstate);
         return ret;
       };
     }
@@ -2068,10 +2104,11 @@ PyObject* py_project_explore_concolic_batch(PyObject*, PyObject* args) {
 
   KARYO_PY_TRY
   std::vector<karyo::ConcolicReport> reps;
-  Py_BEGIN_ALLOW_THREADS try { reps = proj->explore_concolic_batch(batch_opts, ov.get()); } catch (...) {
-    Py_BLOCK_THREADS throw;
+  {
+    nb::gil_scoped_release release;
+    reps = proj->explore_concolic_batch(batch_opts, ov.get());
   }
-  Py_END_ALLOW_THREADS PyObject* list = PyList_New(static_cast<Py_ssize_t>(reps.size()));
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(reps.size()));
   for (size_t i = 0; i < reps.size(); ++i) {
     PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), concolic_report_to_pydict(std::move(reps[i])));
   }
@@ -2765,137 +2802,152 @@ PyObject* py_ws_diff_function(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
-PyMethodDef kMethods[] = {
-    {"project_create", py_project_create, METH_VARARGS, "Create Karyo project from PE binary."},
-    {"project_open", py_project_open, METH_VARARGS, "Open existing Karyo workspace."},
-    {"project_from_raw_code", py_project_from_raw_code, METH_VARARGS, "Create project from raw x86/x64 machine code."},
-    {"project_info", py_project_info, METH_VARARGS, "Get project metadata."},
-    {"project_sections", py_project_sections, METH_VARARGS, "List PE sections."},
-    {"project_imports", py_project_imports, METH_VARARGS, "List PE imports."},
-    {"project_exports", py_project_exports, METH_VARARGS, "List PE exports."},
-    {"project_pdata_entries", py_project_pdata_entries, METH_VARARGS, "List Win64 .pdata entries."},
-    {"project_functions", py_project_functions, METH_VARARGS, "List discovered functions."},
-    {"project_add_function", py_project_add_function, METH_VARARGS, "Register a function VA in the workspace."},
-    {"project_triage", py_project_triage, METH_VARARGS, "Rank functions by obfuscation score."},
-    {"project_disasm", py_project_disasm, METH_VARARGS, "Disassemble instructions at VA."},
-    {"project_show_disassembly", py_project_show_disassembly, METH_VARARGS, "Show formatted disassembly."},
-    {"project_build_cfg", py_project_build_cfg, METH_VARARGS, "Build CFG for function."},
-    {"project_base_overlay", py_project_base_overlay, METH_VARARGS, "Clone base OverlayMap."},
-    {"project_lift_function", py_project_lift_function, METH_VARARGS, "Lift function to LLVM IR."},
-    {"project_patch_binary", py_project_patch_binary, METH_VARARGS,
-     "Compile COFF objects, inject .karyo section, and patch PE binary."},
-    {"project_resolve_indirect_jumps", py_project_resolve_indirect_jumps, METH_VARARGS,
-     "Interleaved Z3 + LLVM indirect jump CFG recovery."},
-    {"project_emulate_function", py_project_emulate_function, METH_VARARGS,
-     "Run Unicorn concrete micro-emulation on function."},
-    {"project_differential_test_patched", py_project_differential_test_patched, METH_VARARGS,
-     "Run Unicorn differential execution comparing original vs patched PE."},
-    {"project_verify_by_emulation", py_project_verify_by_emulation, METH_VARARGS,
-     "Run relocated-PE Unicorn equivalence verification across custom InputCases."},
+nb::object invoke_py_cfunc(PyCFunction fn, const nb::args& args) {
+  PyObject* res = fn(nullptr, args.ptr());
+  if (!res) throw nb::python_error();
+  return nb::steal<nb::object>(res);
+}
 
-    {"overlay_create", py_overlay_create, METH_NOARGS, "Create empty OverlayMap."},
-    {"overlay_clone", py_overlay_clone, METH_VARARGS, "Clone OverlayMap."},
-    {"overlay_add_region", py_overlay_add_region, METH_VARARGS, "Add memory region to OverlayMap."},
-    {"overlay_mark_const", py_overlay_mark_const, METH_VARARGS, "Mark existing VA range constant."},
-    {"overlay_mark_mutable", py_overlay_mark_mutable, METH_VARARGS, "Mark existing VA range mutable."},
-    {"overlay_mark_volatile", py_overlay_mark_volatile, METH_VARARGS, "Mark existing VA range volatile."},
-    {"overlay_read", py_overlay_read, METH_VARARGS, "Read bytes from OverlayMap."},
-    {"overlay_read_const_uint", py_overlay_read_const_uint, METH_VARARGS, "Read constant integer from OverlayMap."},
-    {"overlay_is_constant", py_overlay_is_constant, METH_VARARGS, "Check if range is constant."},
-    {"overlay_find_bytes", py_overlay_find_bytes, METH_VARARGS, "Scan overlay for byte pattern."},
-    {"overlay_find_pattern", py_overlay_find_pattern, METH_VARARGS, "Scan overlay for wildcard hex pattern."},
-
-    {"module_ir_string", py_module_ir_string, METH_VARARGS, "Get LLVM IR text."},
-    {"module_bitcode", py_module_bitcode, METH_VARARGS, "Serialize LLVM module to bitcode."},
-    {"module_from_bitcode", py_module_from_bitcode, METH_VARARGS, "Restore LLVM module from bitcode."},
-    {"module_from_ir", py_module_from_ir, METH_VARARGS, "Parse LLVM module from textual IR."},
-    {"module_metrics", py_module_metrics, METH_VARARGS, "Get IR complexity metrics."},
-    {"module_inspect_blocks", py_module_inspect_blocks, METH_VARARGS,
-     "Structured read-only view of basic blocks, instructions, operands, and !karyo.va."},
-    {"module_fold_load_const", py_module_fold_load_const, METH_VARARGS,
-     "Fold an integer LoadInst to a ConstantInt and erase it."},
-    {"module_fold_table_load", py_module_fold_table_load, METH_VARARGS,
-     "Fold an indexed addrspace(1) table load into a constant addrspace(0) lookup table."},
-    {"module_replace_uses_with_const", py_module_replace_uses_with_const, METH_VARARGS,
-     "Replace all uses of an integer instruction with a ConstantInt."},
-    {"module_erase_if_dead", py_module_erase_if_dead, METH_VARARGS,
-     "Erase a non-terminator instruction if it has no remaining uses."},
-    {"module_replace_indirect_br", py_module_replace_indirect_br, METH_VARARGS,
-     "Replace an indirectbr or @karyo.jump_indirect with a SwitchInst."},
-    {"module_redirect_branch", py_module_redirect_branch, METH_VARARGS,
-     "Redirect terminator successor edges old_succ -> new_succ safely."},
-    {"module_eval_boolean_cone", py_module_eval_boolean_cone, METH_VARARGS,
-     "Evaluate bounded {0, 1} boolean-domain cone over an IR instruction."},
-    {"module_dominates", py_module_dominates, METH_VARARGS,
-     "Return True if basic block bb_a dominates basic block bb_b."},
-    {"module_fold_icmp", py_module_fold_icmp, METH_VARARGS,
-     "Fold an icmp instruction to a constant boolean and erase it."},
-    {"module_fold_branch", py_module_fold_branch, METH_VARARGS,
-     "Fold a conditional branch to an unconditional branch with PHI cleanup."},
-    {"module_prune_switch_default", py_module_prune_switch_default, METH_VARARGS,
-     "Redirect a switch default edge to a case block while preserving PHI multiplicity."},
-    {"module_prune_covered_switches", py_module_prune_covered_switches, METH_VARARGS,
-     "Prune unreachable switch default edges whose boolean-domain cone is covered by cases."},
-    {"module_fold_overlay", py_module_fold_overlay, METH_VARARGS, "Fold constant OverlayMap loads."},
-    {"module_promote_stack", py_module_promote_stack, METH_VARARGS,
-     "Promote RSP/ESP stack memory accesses to addrspace(0) allocas."},
-    {"module_cleanup_partial_regs", py_module_cleanup_partial_regs, METH_VARARGS,
-     "Simplify redundant partial-register bitmasks."},
-    {"module_find_dispatchers", py_module_find_dispatchers, METH_VARARGS,
-     "Find control-flow-flattening dispatchers in module."},
-    {"module_specialize_paths", py_module_specialize_paths, METH_VARARGS,
-     "Specialize execution paths across flattened dispatchers."},
-    {"module_simplify_mba", py_module_simplify_mba, METH_VARARGS,
-     "Simplify linear Mixed Boolean-Arithmetic identities."},
-    {"module_simplify_mba_cobra", py_module_simplify_mba_cobra, METH_VARARGS,
-     "Simplify linear, semilinear, polynomial, and mixed MBAs via Trail of Bits CoBRA."},
-    {"cobra_simplify_expr", py_cobra_simplify_expr, METH_VARARGS,
-     "Simplify a standalone MBA expression string via Trail of Bits CoBRA + Z3."},
-    {"module_fold_opaque_predicates", py_module_fold_opaque_predicates, METH_VARARGS,
-     "Fold provably constant conditional branches via Z3."},
-    {"module_enumerate_indirect_targets", py_module_enumerate_indirect_targets, METH_VARARGS,
-     "Enumerate indirect jump targets via Z3."},
-    {"module_resolve_indirect_branches", py_module_resolve_indirect_branches, METH_VARARGS,
-     "Convert resolved in-module indirect jumps into LLVM SwitchInst."},
-    {"module_promote_vm_context", py_module_promote_vm_context, METH_VARARGS,
-     "Promote target-memory VM context region into local SSA-promotable alloca."},
-    {"module_promote_memory_arena", py_module_promote_memory_arena, METH_VARARGS, "Promote memory arena to alloca."},
-    {"module_cleanup_split_phis", py_module_cleanup_split_phis, METH_VARARGS, "Cleanup split PHIs."},
-    {"state_view_read_reg", py_state_view_read_reg, METH_VARARGS, "Read register from StateView."},
-    {"state_view_read_mem", py_state_view_read_mem, METH_VARARGS, "Read memory from StateView."},
-    {"project_explore_concolic", py_project_explore_concolic, METH_VARARGS, "Run concolic exploration."},
-    {"project_explore_concolic_batch", py_project_explore_concolic_batch, METH_VARARGS,
-     "Run shared-cache batch concolic exploration."},
-    {"z3_verify_equiv", py_z3_verify_equiv, METH_VARARGS,
-     "Fuzz-then-prove semantic equivalence between two LiftedModules."},
-    {"module_run_passes", py_module_run_passes, METH_VARARGS, "Run LLVM / Karyo pass pipeline."},
-    {"module_verify", py_module_verify, METH_VARARGS, "Verify LLVM module."},
-    {"module_emit_coff", py_module_emit_coff, METH_VARARGS, "Emit Windows COFF .obj bytes."},
-    {"module_extern_symbols", py_module_extern_symbols, METH_VARARGS,
-     "Get custom external symbol -> VA map from !karyo.extern_syms."},
-
-    {"ws_current_branch", py_ws_current_branch, METH_VARARGS, "Get current branch."},
-    {"ws_head_commit", py_ws_head_commit, METH_VARARGS, "Get HEAD commit ID."},
-    {"ws_branches", py_ws_branches, METH_VARARGS, "List branches."},
-    {"ws_history", py_ws_history, METH_VARARGS, "Get commit history."},
-    {"ws_begin_experiment", py_ws_begin_experiment, METH_VARARGS, "Begin experiment branch."},
-    {"ws_commit_experiment", py_ws_commit_experiment, METH_VARARGS, "Commit experiment."},
-    {"ws_rollback_experiment", py_ws_rollback_experiment, METH_VARARGS, "Rollback experiment."},
-    {"ws_checkout", py_ws_checkout, METH_VARARGS, "Checkout ref."},
-    {"ws_save_ir", py_ws_save_ir, METH_VARARGS, "Stage function IR in workspace."},
-    {"ws_load_ir", py_ws_load_ir, METH_VARARGS, "Load function IR from workspace."},
-    {"ws_save_overlay", py_ws_save_overlay, METH_VARARGS, "Stage function overlay."},
-    {"ws_load_overlay", py_ws_load_overlay, METH_VARARGS, "Load function overlay."},
-    {"ws_diff_function", py_ws_diff_function, METH_VARARGS, "Diff function metrics across refs."},
-    {nullptr, nullptr, 0, nullptr},
-};
-
-PyModuleDef kModuleDef = {
-    PyModuleDef_HEAD_INIT, "_karyo_native", "Karyo C++20 native reverse engineering & deobfuscation core", -1, kMethods,
-};
+nb::object invoke_py_noargs(PyCFunction fn) {
+  PyObject* res = fn(nullptr, nullptr);
+  if (!res) throw nb::python_error();
+  return nb::steal<nb::object>(res);
+}
 
 }  // namespace
 
-PyMODINIT_FUNC PyInit__karyo_native(void) {
-  return PyModule_Create(&kModuleDef);
+NB_MODULE(_karyo_native, m) {
+  m.doc() = "Karyo C++20 native reverse engineering & deobfuscation core";
+
+  nb::class_<ProjectHandle>(m, "ProjectHandle");
+  nb::class_<OverlayHandle>(m, "OverlayHandle");
+  nb::class_<ModuleHandle>(m, "ModuleHandle");
+  nb::class_<SessionHandle>(m, "SessionHandle");
+  nb::class_<StateViewHandle>(m, "StateViewHandle");
+
+  auto bind_varargs = [&](const char* name, PyCFunction fn, const char* doc) {
+    m.def(name, [fn](nb::args args) -> nb::object { return invoke_py_cfunc(fn, args); }, doc);
+  };
+  auto bind_noargs = [&](const char* name, PyCFunction fn, const char* doc) {
+    m.def(name, [fn]() -> nb::object { return invoke_py_noargs(fn); }, doc);
+  };
+
+  bind_varargs("project_create", py_project_create, "Create Karyo project from PE binary.");
+  bind_varargs("project_open", py_project_open, "Open existing Karyo workspace.");
+  bind_varargs("project_from_raw_code", py_project_from_raw_code, "Create project from raw x86/x64 machine code.");
+  bind_varargs("project_info", py_project_info, "Get project metadata.");
+  bind_varargs("project_sections", py_project_sections, "List PE sections.");
+  bind_varargs("project_imports", py_project_imports, "List PE imports.");
+  bind_varargs("project_exports", py_project_exports, "List PE exports.");
+  bind_varargs("project_pdata_entries", py_project_pdata_entries, "List Win64 .pdata entries.");
+  bind_varargs("project_functions", py_project_functions, "List discovered functions.");
+  bind_varargs("project_add_function", py_project_add_function, "Register a function VA in the workspace.");
+  bind_varargs("project_triage", py_project_triage, "Rank functions by obfuscation score.");
+  bind_varargs("project_disasm", py_project_disasm, "Disassemble instructions at VA.");
+  bind_varargs("project_show_disassembly", py_project_show_disassembly, "Show formatted disassembly.");
+  bind_varargs("project_build_cfg", py_project_build_cfg, "Build CFG for function.");
+  bind_varargs("project_base_overlay", py_project_base_overlay, "Clone base OverlayMap.");
+  bind_varargs("project_lift_function", py_project_lift_function, "Lift function to LLVM IR.");
+  bind_varargs("project_patch_binary", py_project_patch_binary,
+               "Compile COFF objects, inject .karyo section, and patch PE binary.");
+  bind_varargs("project_resolve_indirect_jumps", py_project_resolve_indirect_jumps,
+               "Interleaved Z3 + LLVM indirect jump CFG recovery.");
+  bind_varargs("project_emulate_function", py_project_emulate_function,
+               "Run Unicorn concrete micro-emulation on function.");
+  bind_varargs("project_differential_test_patched", py_project_differential_test_patched,
+               "Run Unicorn differential execution comparing original vs patched PE.");
+  bind_varargs("project_verify_by_emulation", py_project_verify_by_emulation,
+               "Run relocated-PE Unicorn equivalence verification across custom InputCases.");
+
+  bind_noargs("overlay_create", py_overlay_create, "Create empty OverlayMap.");
+  bind_varargs("overlay_clone", py_overlay_clone, "Clone OverlayMap.");
+  bind_varargs("overlay_add_region", py_overlay_add_region, "Add memory region to OverlayMap.");
+  bind_varargs("overlay_mark_const", py_overlay_mark_const, "Mark existing VA range constant.");
+  bind_varargs("overlay_mark_mutable", py_overlay_mark_mutable, "Mark existing VA range mutable.");
+  bind_varargs("overlay_mark_volatile", py_overlay_mark_volatile, "Mark existing VA range volatile.");
+  bind_varargs("overlay_read", py_overlay_read, "Read bytes from OverlayMap.");
+  bind_varargs("overlay_read_const_uint", py_overlay_read_const_uint, "Read constant integer from OverlayMap.");
+  bind_varargs("overlay_is_constant", py_overlay_is_constant, "Check if range is constant.");
+  bind_varargs("overlay_find_bytes", py_overlay_find_bytes, "Scan overlay for byte pattern.");
+  bind_varargs("overlay_find_pattern", py_overlay_find_pattern, "Scan overlay for wildcard hex pattern.");
+
+  bind_varargs("module_ir_string", py_module_ir_string, "Get LLVM IR text.");
+  bind_varargs("module_bitcode", py_module_bitcode, "Serialize LLVM module to bitcode.");
+  bind_varargs("module_from_bitcode", py_module_from_bitcode, "Restore LLVM module from bitcode.");
+  bind_varargs("module_from_ir", py_module_from_ir, "Parse LLVM module from textual IR.");
+  bind_varargs("module_metrics", py_module_metrics, "Get IR complexity metrics.");
+  bind_varargs("module_inspect_blocks", py_module_inspect_blocks,
+               "Structured read-only view of basic blocks, instructions, operands, and !karyo.va.");
+  bind_varargs("module_fold_load_const", py_module_fold_load_const,
+               "Fold an integer LoadInst to a ConstantInt and erase it.");
+  bind_varargs("module_fold_table_load", py_module_fold_table_load,
+               "Fold an indexed addrspace(1) table load into a constant addrspace(0) lookup table.");
+  bind_varargs("module_replace_uses_with_const", py_module_replace_uses_with_const,
+               "Replace all uses of an integer instruction with a ConstantInt.");
+  bind_varargs("module_erase_if_dead", py_module_erase_if_dead,
+               "Erase a non-terminator instruction if it has no remaining uses.");
+  bind_varargs("module_replace_indirect_br", py_module_replace_indirect_br,
+               "Replace an indirectbr or @karyo.jump_indirect with a SwitchInst.");
+  bind_varargs("module_redirect_branch", py_module_redirect_branch,
+               "Redirect terminator successor edges old_succ -> new_succ safely.");
+  bind_varargs("module_eval_boolean_cone", py_module_eval_boolean_cone,
+               "Evaluate bounded {0, 1} boolean-domain cone over an IR instruction.");
+  bind_varargs("module_dominates", py_module_dominates, "Return True if basic block bb_a dominates basic block bb_b.");
+  bind_varargs("module_fold_icmp", py_module_fold_icmp, "Fold an icmp instruction to a constant boolean and erase it.");
+  bind_varargs("module_fold_branch", py_module_fold_branch,
+               "Fold a conditional branch to an unconditional branch with PHI cleanup.");
+  bind_varargs("module_prune_switch_default", py_module_prune_switch_default,
+               "Redirect a switch default edge to a case block while preserving PHI multiplicity.");
+  bind_varargs("module_prune_covered_switches", py_module_prune_covered_switches,
+               "Prune unreachable switch default edges whose boolean-domain cone is covered by cases.");
+  bind_varargs("module_fold_overlay", py_module_fold_overlay, "Fold constant OverlayMap loads.");
+  bind_varargs("module_promote_stack", py_module_promote_stack,
+               "Promote RSP/ESP stack memory accesses to addrspace(0) allocas.");
+  bind_varargs("module_cleanup_partial_regs", py_module_cleanup_partial_regs,
+               "Simplify redundant partial-register bitmasks.");
+  bind_varargs("module_find_dispatchers", py_module_find_dispatchers,
+               "Find control-flow-flattening dispatchers in module.");
+  bind_varargs("module_specialize_paths", py_module_specialize_paths,
+               "Specialize execution paths across flattened dispatchers.");
+  bind_varargs("module_simplify_mba", py_module_simplify_mba, "Simplify linear Mixed Boolean-Arithmetic identities.");
+  bind_varargs("module_simplify_mba_cobra", py_module_simplify_mba_cobra,
+               "Simplify linear, semilinear, polynomial, and mixed MBAs via Trail of Bits CoBRA.");
+  bind_varargs("cobra_simplify_expr", py_cobra_simplify_expr,
+               "Simplify a standalone MBA expression string via Trail of Bits CoBRA + Z3.");
+  bind_varargs("module_fold_opaque_predicates", py_module_fold_opaque_predicates,
+               "Fold provably constant conditional branches via Z3.");
+  bind_varargs("module_enumerate_indirect_targets", py_module_enumerate_indirect_targets,
+               "Enumerate indirect jump targets via Z3.");
+  bind_varargs("module_resolve_indirect_branches", py_module_resolve_indirect_branches,
+               "Convert resolved in-module indirect jumps into LLVM SwitchInst.");
+  bind_varargs("module_promote_vm_context", py_module_promote_vm_context,
+               "Promote target-memory VM context region into local SSA-promotable alloca.");
+  bind_varargs("module_promote_memory_arena", py_module_promote_memory_arena, "Promote memory arena to alloca.");
+  bind_varargs("module_cleanup_split_phis", py_module_cleanup_split_phis, "Cleanup split PHIs.");
+  bind_varargs("state_view_read_reg", py_state_view_read_reg, "Read register from StateView.");
+  bind_varargs("state_view_read_mem", py_state_view_read_mem, "Read memory from StateView.");
+  bind_varargs("project_explore_concolic", py_project_explore_concolic, "Run concolic exploration.");
+  bind_varargs("project_explore_concolic_batch", py_project_explore_concolic_batch,
+               "Run shared-cache batch concolic exploration.");
+  bind_varargs("z3_verify_equiv", py_z3_verify_equiv,
+               "Fuzz-then-prove semantic equivalence between two LiftedModules.");
+  bind_varargs("module_run_passes", py_module_run_passes, "Run LLVM / Karyo pass pipeline.");
+  bind_varargs("module_verify", py_module_verify, "Verify LLVM module.");
+  bind_varargs("module_emit_coff", py_module_emit_coff, "Emit Windows COFF .obj bytes.");
+  bind_varargs("module_extern_symbols", py_module_extern_symbols,
+               "Get custom external symbol -> VA map from !karyo.extern_syms.");
+
+  bind_varargs("ws_current_branch", py_ws_current_branch, "Get current branch.");
+  bind_varargs("ws_head_commit", py_ws_head_commit, "Get HEAD commit ID.");
+  bind_varargs("ws_branches", py_ws_branches, "List branches.");
+  bind_varargs("ws_history", py_ws_history, "Get commit history.");
+  bind_varargs("ws_begin_experiment", py_ws_begin_experiment, "Begin experiment branch.");
+  bind_varargs("ws_commit_experiment", py_ws_commit_experiment, "Commit experiment.");
+  bind_varargs("ws_rollback_experiment", py_ws_rollback_experiment, "Rollback experiment.");
+  bind_varargs("ws_checkout", py_ws_checkout, "Checkout ref.");
+  bind_varargs("ws_save_ir", py_ws_save_ir, "Stage function IR in workspace.");
+  bind_varargs("ws_load_ir", py_ws_load_ir, "Load function IR from workspace.");
+  bind_varargs("ws_save_overlay", py_ws_save_overlay, "Stage function overlay.");
+  bind_varargs("ws_load_overlay", py_ws_load_overlay, "Load function overlay.");
+  bind_varargs("ws_diff_function", py_ws_diff_function, "Diff function metrics across refs.");
 }

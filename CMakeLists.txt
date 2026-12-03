@@ -110,11 +110,33 @@ if(KARYO_BUILD_DEVTOOLS)
 endif()
 
 # ---------------------------------------------------------------------------
-# Python C++20 native extension: _karyo_native
+# Python C++20 native extension: _karyo_native (nanobind)
 # ---------------------------------------------------------------------------
 if(KARYO_BUILD_PYTHON)
-  find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
-  Python3_add_library(_karyo_native MODULE src/python_module.cpp)
+  find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
+  if(NOT DEFINED nanobind_DIR)
+    execute_process(
+      COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      OUTPUT_VARIABLE _nb_cmake_dir
+      RESULT_VARIABLE _nb_res
+      ERROR_QUIET
+    )
+    if(NOT _nb_res EQUAL 0 AND EXISTS "${CMAKE_SOURCE_DIR}/.venv/bin/python3")
+      execute_process(
+        COMMAND "${CMAKE_SOURCE_DIR}/.venv/bin/python3" -m nanobind --cmake_dir
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        OUTPUT_VARIABLE _nb_cmake_dir
+        RESULT_VARIABLE _nb_res
+        ERROR_QUIET
+      )
+    endif()
+    if(_nb_res EQUAL 0 AND EXISTS "${_nb_cmake_dir}")
+      set(nanobind_DIR "${_nb_cmake_dir}")
+    endif()
+  endif()
+  find_package(nanobind CONFIG REQUIRED)
+  nanobind_add_module(_karyo_native NB_STATIC src/python_module.cpp)
   target_link_libraries(_karyo_native PRIVATE karyo_core)
   set_target_properties(_karyo_native PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
