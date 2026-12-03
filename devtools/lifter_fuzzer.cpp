@@ -833,7 +833,7 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
   expected_rets.reserve(inputs.size());
   for (const auto& args : inputs) {
     EmulationOptions eopts;
-    eopts.max_insns = 4096;
+    eopts.max_insns = 65536;
     eopts.record_trace = false;
     eopts.stub_iat = false;
     if (arch == Arch::X86_64) {
@@ -926,7 +926,7 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
   for (size_t i = 0; i < inputs.size(); ++i) {
     const auto& args = inputs[i];
     EmulationOptions eopts;
-    eopts.max_insns = 4096;
+    eopts.max_insns = 65536;
     eopts.record_trace = false;
     eopts.stub_iat = false;
     if (arch == Arch::X86_64) {

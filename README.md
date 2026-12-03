@@ -76,10 +76,11 @@ All material in this repository is licensed under MIT License, except for TODO v
 
 Please use the following BibTeX template to cite Karyo in scientific discourse:
 
+```
 @misc{karyo,
    author = {eversinc33},
    year = {2026},
    note = {https://github.com/eversinc33/Karyo},
    title = {Karyo: Agent-first Binary Lifter and API for Deobfuscation and Devirtualization}
 }
-
+```

@@ -162,7 +162,7 @@ std::vector<IRBasicBlockInfo> LiftedModule::inspect_blocks() const {
       {
         std::string txt;
         llvm::raw_string_ostream os(txt);
-        I.print(os);
+        I.print(os, mst);
         size_t first = txt.find_first_not_of(" \t");
         iinfo.text = (first == std::string::npos) ? txt : txt.substr(first);
       }

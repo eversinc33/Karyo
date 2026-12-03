@@ -307,12 +307,13 @@ class LiftedIR:
             for bb in self.blocks:
                 adj[bb.name] = list(bb.succs)
         elif graph == "ssa":
+            insts = self.instructions()
             defined: set[str] = set()
-            for ins in self.instructions():
+            for ins in insts:
                 if ins.name:
                     defined.add(ins.name)
                     adj.setdefault(ins.name, [])
-            for ins in self.instructions():
+            for ins in insts:
                 if not ins.name:
                     continue
                 for op in ins.operands:
