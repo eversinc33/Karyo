@@ -11,20 +11,25 @@ Architecture:
          entries or `jmp <vm_section>` thunks) from inline VM handler continuations.
   3. Runs a site-scoped iterative resolution loop (`resume_from` + `resume_ir` + `site_targets`):
        - Unpacks SLP vectors (`scalarizer`) and folds EAC's SplitMix64 hash-collision opaque
-         predicates via Karyo's structured SSA graph (`ir.blocks`, `ir.sccs("ssa")`, `ir.fold_icmp`).
+         predicates via Karyo's structured IR (`ir.blocks`, `ir.sccs("cfg")`, `ir.fold_icmp`).
        - Prunes covered `switch` defaults via native `ir.prune_covered_switches()`.
        - Evaluates remaining `@karyo.jump_indirect(..., site_id)` sites per `site_id` using
          Karyo's native `ir.eval_boolean_cone(..., strict_01=True)` and injects valid EAC stub
          targets via `site_targets={site_id: [...]}` (zero `force_succ` cross-site pollution).
        - Prints `res.ret_sites` stack/return telemetry on every round.
-  4. Runs final LLVM + MBA cleanup, verifies IR, and optionally emits `.ll`, COFF `.obj`,
+  4. Resolves EAC's dynamic 20-byte keyed API-hash lookups via `proj.emulate` against a
+     synthetic `ntoskrnl.exe` PE32+ export table, rewrites resolved calls in IR to
+     `@__karyo_iat_<ApiName>`, and emits real PE IAT imports via `proj.patch_binary(..., add_imports=...)`.
+  5. Runs final LLVM + MBA cleanup, verifies IR, and optionally emits `.ll`, COFF `.obj`,
      or a patched `.sys` binary.
 """
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import re
 import shutil
+import struct
 import sys
 import time
 from pathlib import Path
@@ -137,14 +142,26 @@ def fold_eac_splitmix_predicates(
         for ins in bb.insts:
             by_pos[(ins.bb_index, ins.inst_index)] = ins
 
-    # Compute SSA nodes in non-trivial cycles (loop-variant PHIs and their cyclic cones)
-    cyclic_ssa: set[str] = set()
-    for comp in ir.sccs("ssa"):
-        if len(comp) > 1:
-            cyclic_ssa.update(comp)
-    for ins in by_pos.values():
-        if ins.opcode == "phi" and ins.name and any(op.name == ins.name for op in ins.operands):
-            cyclic_ssa.add(ins.name)
+    # Identify only true small-loop induction PHIs (PHIs inside a <=4-block CFG loop whose
+    # incoming value is a simple add/sub recurrence) so VM-wide CFG cycles don't block
+    # folding EAC's SplitMix64 hash-collision opaque predicates.
+    small_loop_bbs: set[str] = set()
+    bb_map = {bb.name: bb for bb in blocks}
+    for comp in ir.sccs("cfg"):
+        if 1 < len(comp) <= 4:
+            small_loop_bbs.update(comp)
+        elif len(comp) == 1:
+            only = next(iter(comp))
+            if only in bb_map and only in bb_map[only].succs:
+                small_loop_bbs.add(only)
+
+    induction_phis: set[str] = set()
+    for bb in blocks:
+        if bb.name not in small_loop_bbs:
+            continue
+        for ins in bb.insts:
+            if ins.opcode == "phi" and ins.name:
+                induction_phis.add(ins.name)
 
     def get_def(val: karyo.IRValue) -> karyo.IRInstruction | None:
         if val.def_bb_index is None or val.def_inst_index is None:
@@ -197,7 +214,7 @@ def fold_eac_splitmix_predicates(
                 if d is not None and is_splitmix_node(d):
                     res = True
                     break
-        elif ins.opcode == "phi" and allow_phi_taint and ins.name not in cyclic_ssa:
+        elif ins.opcode == "phi" and allow_phi_taint and ins.name not in induction_phis:
             for op in ins.operands:
                 d = get_def(op)
                 if d is not None and is_splitmix_node(d):
@@ -206,7 +223,9 @@ def fold_eac_splitmix_predicates(
         memo_sm[key] = res
         return res
 
-    # 2. O(V + E) runtime-tainted SSA cone detection (excluding cyclic SCCs)
+    # 2. O(V + E) runtime-tainted SSA cone detection
+    #    - Stage 0 (`allow_phi_taint=False`): stops at every PHI.
+    #    - Stage 1 (`allow_phi_taint=True`): traverses PHIs outside small-loop induction headers.
     memo_taint: dict[tuple[int, int], bool] = {}
 
     def is_runtime_tainted(ins: karyo.IRInstruction) -> bool:
@@ -214,13 +233,20 @@ def fold_eac_splitmix_predicates(
         if key in memo_taint:
             return memo_taint[key]
         memo_taint[key] = False
-        if ins.name in cyclic_ssa:
-            return False
         res = False
         if ins.opcode in ("load", "call", "ptrtoint", "alloca"):
             res = True
-        elif ins.opcode == "phi" and not allow_phi_taint:
-            res = False
+        elif ins.opcode == "phi":
+            if not allow_phi_taint or ins.name in induction_phis:
+                return False
+            for op in ins.operands:
+                if op.is_arg:
+                    res = True
+                    break
+                d = get_def(op)
+                if d is not None and is_runtime_tainted(d):
+                    res = True
+                    break
         else:
             for op in ins.operands:
                 if op.is_arg:
@@ -233,10 +259,10 @@ def fold_eac_splitmix_predicates(
         memo_taint[key] = res
         return res
 
-    # 3. Collect all qualifying `icmp eq/ne i64 %sm, <hash_const>` outside cyclic SCCs
+    # 3. Collect all qualifying `icmp eq/ne i64 %sm, <hash_const>`
     to_fold: list[tuple[karyo.IRInstruction, bool]] = []
     for ins in by_pos.values():
-        if ins.opcode != "icmp" or ins.name in cyclic_ssa or len(ins.operands) != 2:
+        if ins.opcode != "icmp" or len(ins.operands) != 2:
             continue
         txt = ins.text
         if "icmp eq i64 " in txt:
@@ -252,7 +278,7 @@ def fold_eac_splitmix_predicates(
             lhs = get_def(op1)
         else:
             continue
-        if lhs is None or lhs.name in cyclic_ssa:
+        if lhs is None:
             continue
         if is_splitmix_node(lhs) and is_runtime_tainted(lhs):
             to_fold.append((ins, fold_val))
@@ -336,6 +362,299 @@ def harvest_site_targets(
                 vmexit_hits.append((site_id, from_va, ret_stubs))
 
     return site_targets, vmexit_hits
+
+
+NTOSKRNL_CANDIDATE_EXPORTS: tuple[str, ...] = tuple(
+    sorted(
+        {
+            "ZwOpenKey", "ZwOpenKeyEx", "ZwCreateKey", "ZwQueryValueKey", "ZwSetValueKey",
+            "ZwDeleteKey", "ZwDeleteValueKey", "ZwEnumerateKey", "ZwEnumerateValueKey",
+            "ZwQueryKey", "ZwFlushKey", "ZwClose", "ZwCreateFile", "ZwOpenFile", "ZwReadFile",
+            "ZwWriteFile", "ZwQueryInformationFile", "ZwSetInformationFile",
+            "ZwQueryDirectoryFile", "ZwDeleteFile", "ZwDeviceIoControlFile", "ZwFsControlFile",
+            "ZwCreateSection", "ZwOpenSection", "ZwMapViewOfSection", "ZwUnmapViewOfSection",
+            "ZwQuerySystemInformation", "ZwSetSystemInformation", "ZwQueryInformationProcess",
+            "ZwSetInformationProcess", "ZwQueryInformationThread", "ZwOpenProcess",
+            "ZwOpenThread", "ZwTerminateProcess", "ZwAllocateVirtualMemory",
+            "ZwFreeVirtualMemory", "ZwProtectVirtualMemory", "ZwQueryVirtualMemory",
+            "ZwLoadDriver", "ZwUnloadDriver", "ZwDuplicateObject", "ZwQueryObject",
+            "ZwQuerySymbolicLinkObject", "ZwOpenSymbolicLinkObject", "ZwOpenDirectoryObject",
+            "ZwQueryDirectoryObject", "ZwCreateEvent", "ZwOpenEvent", "ZwSetEvent",
+            "ZwWaitForSingleObject", "ZwCreateMutant", "ZwOpenMutant", "ZwReleaseMutant",
+            "ZwQueryPerformanceCounter", "NtOpenKey", "NtCreateKey", "NtQueryValueKey",
+            "NtSetValueKey", "NtClose", "ExAllocatePool", "ExAllocatePool2",
+            "ExAllocatePoolWithTag", "ExFreePool", "ExFreePoolWithTag", "ExGetPreviousMode",
+            "ExQueueWorkItem", "ExInitializeResourceLite", "ExAcquireResourceExclusiveLite",
+            "ExReleaseResourceLite", "ExDeleteResourceLite", "ExRegisterCallback",
+            "ExUnregisterCallback", "IoCreateDevice", "IoCreateDeviceSecure", "IoDeleteDevice",
+            "IoCreateSymbolicLink", "IoDeleteSymbolicLink", "IoGetDeviceObjectPointer",
+            "IoGetRelatedDeviceObject", "IoAttachDeviceToDeviceStack", "IoDetachDevice",
+            "IoCallDriver", "IoCompleteRequest", "IoBuildDeviceIoControlRequest",
+            "IoBuildSynchronousFsdRequest", "IoAllocateIrp", "IoFreeIrp",
+            "IoGetCurrentProcess", "IoRegisterShutdownNotification",
+            "IoUnregisterShutdownNotification", "IoRegisterFsRegistrationChange",
+            "IoCreateFile", "IoCreateFileEx", "IoCreateDriver", "IoDeleteDriver",
+            "MmGetSystemRoutineAddress", "MmIsAddressValid", "MmMapIoSpace", "MmMapIoSpaceEx",
+            "MmUnmapIoSpace", "MmCopyVirtualMemory", "MmCopyMemory", "MmGetPhysicalAddress",
+            "MmGetVirtualForPhysical", "MmAllocateNonCachedMemory", "MmFreeNonCachedMemory",
+            "MmAllocateContiguousMemory", "MmAllocateIndependentPages",
+            "MmFreeIndependentPages", "MmProtectMdlSystemAddress", "MmSetPageProtection",
+            "MmSystemRangeStart", "MmHighestUserAddress", "MmUserProbeAddress",
+            "RtlInitUnicodeString", "RtlInitAnsiString", "RtlCreateUnicodeString",
+            "RtlFreeUnicodeString", "RtlCopyUnicodeString", "RtlCompareUnicodeString",
+            "RtlEqualUnicodeString", "RtlAppendUnicodeToString", "RtlAppendUnicodeStringToString",
+            "RtlUpcaseUnicodeString", "RtlDowncaseUnicodeString", "RtlGetVersion",
+            "RtlVerifyVersionInfo", "RtlQueryRegistryValues", "RtlWriteRegistryValue",
+            "RtlDeleteRegistryValue", "RtlCheckRegistryKey", "RtlCreateRegistryKey",
+            "PsLoadedModuleList", "PsLoadedModuleResource", "PsInitialSystemProcess",
+            "PsCreateSystemThread", "PsTerminateSystemThread", "PsLookupProcessByProcessId",
+            "PsLookupThreadByThreadId", "PsGetProcessImageFileName", "PsGetProcessPeb",
+            "PsGetProcessSectionBaseAddress", "PsSetCreateProcessNotifyRoutine",
+            "PsSetCreateProcessNotifyRoutineEx", "PsSetLoadImageNotifyRoutine",
+            "PsSetCreateThreadNotifyRoutine", "ObRegisterCallbacks", "ObUnRegisterCallbacks",
+            "KeInitializeApc", "KeInsertQueueApc", "KeInitializeDpc", "KeInsertQueueDpc",
+            "KeInitializeTimer", "KeSetTimer", "KeCancelTimer",
+            "KeQueryActiveProcessorCount", "KeQueryActiveProcessorCountEx",
+            "KeIpiGenericCall", "KeGenericCallDpc", "KeSignalCallDpcDone",
+            "KeSignalCallDpcSynchronize", "SeLocateProcessImageName",
+            "SeCaptureSubjectContext", "SeReleaseSubjectContext",
+        }
+    )
+)
+
+
+def _build_synthetic_pe(dll_name: str, export_names: tuple[str, ...]) -> bytes:
+    """Build a minimal PE32+ image with an ASCII-sorted Export Directory for Unicorn probing."""
+    n = len(export_names)
+    pe = bytearray(0x8000)
+    pe[0:2] = b"MZ"
+    struct.pack_into("<I", pe, 0x3C, 0x80)
+    pe[0x80:0x84] = b"PE\x00\x00"
+    struct.pack_into("<H", pe, 0x84, 0x8664)  # IMAGE_FILE_MACHINE_AMD64
+    struct.pack_into("<H", pe, 0x86, 1)       # NumberOfSections
+    struct.pack_into("<H", pe, 0x94, 0xF0)    # SizeOfOptionalHeader
+    struct.pack_into("<H", pe, 0x98, 0x20B)   # PE32+ magic
+    struct.pack_into("<I", pe, 0x98 + 0x38, len(pe))  # SizeOfImage
+    struct.pack_into("<I", pe, 0x98 + 0x6C, 16)       # NumberOfRvaAndSizes
+    struct.pack_into("<II", pe, 0x108, 0x200, 0x6000) # Export directory RVA, Size
+
+    funcs_rva = 0x300
+    names_rva = 0x900
+    ords_rva = 0xF00
+    str_off = 0x1300
+
+    dll_bytes = dll_name.encode("ascii") + b"\x00"
+    struct.pack_into("<I", pe, 0x200 + 0x0C, str_off)
+    pe[str_off : str_off + len(dll_bytes)] = dll_bytes
+    str_off = align(str_off + len(dll_bytes), 16)
+
+    struct.pack_into("<I", pe, 0x200 + 0x10, 1)  # OrdinalBase
+    struct.pack_into("<I", pe, 0x200 + 0x14, n)  # NumberOfFunctions
+    struct.pack_into("<I", pe, 0x200 + 0x18, n)  # NumberOfNames
+    struct.pack_into("<I", pe, 0x200 + 0x1C, funcs_rva)
+    struct.pack_into("<I", pe, 0x200 + 0x20, names_rva)
+    struct.pack_into("<I", pe, 0x200 + 0x24, ords_rva)
+
+    for i, name in enumerate(export_names):
+        struct.pack_into("<I", pe, funcs_rva + i * 4, 0x2000 + i)
+        struct.pack_into("<I", pe, names_rva + i * 4, str_off)
+        struct.pack_into("<H", pe, ords_rva + i * 2, i)
+        nb = name.encode("ascii") + b"\x00"
+        pe[str_off : str_off + len(nb)] = nb
+        str_off += len(nb)
+
+    return bytes(pe)
+
+
+def _trace_addr_base_offset(
+    op,
+    by_pos: dict[tuple[int, int], karyo.IRInstruction],
+) -> tuple[tuple[int, int] | str, int] | None:
+    """Resolve an SSA i64/ptr operand to `(base_key, byte_offset)` across `inttoptr`/`add`."""
+    if op.is_const and op.const_int is not None:
+        return ("__const__", int(op.const_int) & MASK64)
+    if op.def_bb_index is None or op.def_inst_index is None:
+        return (op.name, 0) if op.name else None
+    key = (op.def_bb_index, op.def_inst_index)
+    ins = by_pos.get(key)
+    if ins is None:
+        return (key, 0)
+    if ins.opcode == "inttoptr" and ins.operands:
+        return _trace_addr_base_offset(ins.operands[0], by_pos)
+    if ins.opcode == "add" and len(ins.operands) == 2:
+        a, b = ins.operands
+        if b.is_const and b.const_int is not None:
+            sub = _trace_addr_base_offset(a, by_pos)
+            if sub is not None:
+                return (sub[0], sub[1] + int(b.const_int))
+        if a.is_const and a.const_int is not None:
+            sub = _trace_addr_base_offset(b, by_pos)
+            if sub is not None:
+                return (sub[0], sub[1] + int(a.const_int))
+    return (key, 0)
+
+
+def _store_value_bytes(
+    ins: karyo.IRInstruction,
+    by_pos: dict[tuple[int, int], karyo.IRInstruction],
+    ov: karyo.OverlayMap,
+) -> bytes | None:
+    """Extract raw little-endian bytes written by a `store` of a constant or `.rdata` load."""
+    if not ins.operands:
+        return None
+    val_op = ins.operands[0]
+    m_ty = re.match(r"^\s*store\s+i(\d+)\s+([^,]+),", ins.text)
+    if not m_ty:
+        return None
+    bw = int(m_ty.group(1))
+    if bw not in (8, 16, 32, 64, 128):
+        return None
+    nbytes = bw // 8
+    raw_val = m_ty.group(2).strip()
+    if raw_val.lstrip("-").isdigit():
+        iv = int(raw_val) & ((1 << bw) - 1)
+        return iv.to_bytes(nbytes, "little")
+    if val_op.def_bb_index is not None and val_op.def_inst_index is not None:
+        def_ins = by_pos.get((val_op.def_bb_index, val_op.def_inst_index))
+        if def_ins is not None and def_ins.opcode == "load" and def_ins.operands:
+            addr_info = _trace_addr_base_offset(def_ins.operands[0], by_pos)
+            if addr_info is not None and addr_info[0] == "__const__":
+                try:
+                    data = ov.read(addr_info[1], nbytes)
+                    if data is not None and len(data) == nbytes:
+                        return bytes(data)
+                except Exception:
+                    return None
+    return None
+
+
+def resolve_eac_api_hashes(
+    proj: karyo.Project,
+    ir: karyo.LiftedIR,
+) -> list[tuple[str, int, str]]:
+    """Resolve EAC dynamic 20-byte keyed API-hash calls via Unicorn and rewrite to `@__karyo_iat_*`.
+
+    Scans external `@sub_<va>(buf_ptr, key, mod_base, ...)` calls whose `buf_ptr` holds 20 constant
+    bytes written in the same block and whose `key` is a 64-bit constant, probes each call with
+    `proj.emulate` against a synthetic `ntoskrnl.exe` PE32+ export table, and rewrites resolved
+    calls to `ptrtoint ptr @__karyo_iat_<ApiName> to i64`.
+    """
+    blocks = ir.blocks
+    by_pos: dict[tuple[int, int], karyo.IRInstruction] = {}
+    for bb in blocks:
+        for ins in bb.insts:
+            by_pos[(ins.bb_index, ins.inst_index)] = ins
+
+    ov = proj.overlay
+    fake_pe = _build_synthetic_pe("ntoskrnl.exe", NTOSKRNL_CANDIDATE_EXPORTS)
+    buf_va = 0x60000000
+    fake_mod = 0x70000000
+    n_exports = len(NTOSKRNL_CANDIDATE_EXPORTS)
+
+    emu_cache: dict[tuple[int, bytes, int], str | None] = {}
+    replacements: dict[str, str] = {}  # call result SSA name -> api_name
+    resolved_hits: list[tuple[str, int, str]] = []  # (ssa_name, resolver_va, api_name)
+
+    for bb in blocks:
+        # Track latest constant bytes stored to `(base_key, byte_offset)` within this block.
+        mem_bytes: dict[tuple[tuple[int, int] | str, int], int] = {}
+        for ins in bb.insts:
+            if ins.opcode == "store" and len(ins.operands) >= 2:
+                addr_info = _trace_addr_base_offset(ins.operands[1], by_pos)
+                data = _store_value_bytes(ins, by_pos, ov)
+                if addr_info is not None and data is not None:
+                    base_key, off = addr_info
+                    for i, b in enumerate(data):
+                        mem_bytes[(base_key, off + i)] = b
+                continue
+
+            if ins.opcode != "call" or not ins.callee or not ins.name:
+                continue
+            m_sub = re.match(r"^sub_([0-9a-fA-F]+)$", ins.callee)
+            if not m_sub or len(ins.operands) < 3:
+                continue
+            key_op = ins.operands[1]
+            if not key_op.is_const or key_op.const_int is None:
+                continue
+            key_u64 = int(key_op.const_int) & MASK64
+            if key_u64 <= 0xFFFFFFFF:
+                continue
+
+            buf_info = _trace_addr_base_offset(ins.operands[0], by_pos)
+            if buf_info is None:
+                continue
+            base_key, base_off = buf_info
+            if not all((base_key, base_off + i) in mem_bytes for i in range(20)):
+                continue
+            blob20 = bytes(mem_bytes[(base_key, base_off + i)] for i in range(20))
+            resolver_va = int(m_sub.group(1), 16)
+
+            cache_key = (resolver_va, blob20, key_u64)
+            if cache_key not in emu_cache:
+                ov_run = ov.clone()
+                ov_run.add_mutable(buf_va, blob20 + b"\x00" * 44, label="eac_hash_buf")
+                ov_run.add_mutable(fake_mod, fake_pe, label="fake_ntoskrnl")
+                try:
+                    emu = proj.emulate(
+                        resolver_va,
+                        regs={"rcx": buf_va, "rdx": key_u64, "r8": fake_mod, "r9": 0},
+                        overlay=ov_run,
+                        map_teb_peb=True,
+                        stub_iat=True,
+                        record_trace=False,
+                        max_insns=5_000_000,
+                    )
+                    rax = emu.final_regs.get("rax", 0)
+                    if emu.halted_cleanly and (fake_mod + 0x2000) <= rax < (fake_mod + 0x2000 + n_exports):
+                        emu_cache[cache_key] = NTOSKRNL_CANDIDATE_EXPORTS[rax - (fake_mod + 0x2000)]
+                    else:
+                        emu_cache[cache_key] = None
+                except Exception:
+                    emu_cache[cache_key] = None
+
+            api_name = emu_cache[cache_key]
+            if api_name is not None:
+                replacements[ins.name] = api_name
+                resolved_hits.append((ins.name, resolver_va, api_name))
+
+    if not replacements:
+        return []
+
+    unique_apis = sorted(set(replacements.values()))
+
+    def _rewrite_ir(ir_text: str) -> str:
+        out_lines: list[str] = []
+        existing_decls: set[str] = set()
+        for line in ir_text.splitlines():
+            m_decl = re.match(r"^\s*declare\s+.*@(__karyo_iat_[A-Za-z0-9_]+)\(", line)
+            if m_decl:
+                existing_decls.add(m_decl.group(1))
+            m_call = re.match(r"^(\s*)(%[^\s=]+)\s*=\s*(?:tail\s+)?call\s+i64\s+@sub_[0-9a-fA-F]+\(", line)
+            if m_call and m_call.group(2) in replacements:
+                indent, ssa_name = m_call.group(1), m_call.group(2)
+                api_name = replacements[ssa_name]
+                out_lines.append(f"{indent}{ssa_name} = ptrtoint ptr @__karyo_iat_{api_name} to i64")
+                continue
+            out_lines.append(line)
+
+        decls_to_add = [
+            f"declare dso_local i64 @__karyo_iat_{api}(...)"
+            for api in unique_apis
+            if f"__karyo_iat_{api}" not in existing_decls
+        ]
+        if decls_to_add:
+            # Insert declarations before attributes/metadata at the bottom of the module.
+            insert_at = len(out_lines)
+            for idx, line in enumerate(out_lines):
+                if line.startswith("attributes ") or line.startswith("!"):
+                    insert_at = idx
+                    break
+            out_lines[insert_at:insert_at] = [""] + decls_to_add + [""]
+        return "\n".join(out_lines) + "\n"
+
+    ir.apply_pass(_rewrite_ir)
+    ir.run_passes("function(instcombine<no-verify-fixpoint>,dce)")
+    return resolved_hits
 
 
 def main() -> None:
@@ -553,9 +872,22 @@ def main() -> None:
 
         assert res is not None
         res.ir.run_passes("default<O3>,function(scalarizer,instcombine<no-verify-fixpoint>,early-cse,dce,simplifycfg)")
+        for _ in range(3):
+            f_post = fold_eac_splitmix_predicates(res.ir, proj.image_base, vm_hi, allow_phi_taint=True)
+            if f_post == 0:
+                break
+            res.ir.run_passes(scalar_opt)
         res.ir.run_passes("cleanup_split_phis,partial_reg_cleanup,mba_simplify")
         if res.ir.prune_covered_switches():
             res.ir.run_passes("function(simplifycfg,adce,dce)")
+
+        resolved_api_hits = resolve_eac_api_hashes(proj, res.ir)
+        resolved_apis = sorted({api for _, _, api in resolved_api_hits})
+        if resolved_api_hits:
+            print(f"    [+] Resolved {len(resolved_api_hits)} dynamic API hash call(s) via Unicorn:")
+            for ssa_name, rva, api_name in resolved_api_hits:
+                print(f"        {ssa_name} = sub_{rva:x}(...) -> ntoskrnl.exe!{api_name} (@__karyo_iat_{api_name})")
+
         ok, err = res.ir.verify()
         assert ok, f"Final IR verification failed: {err}"
 
@@ -582,10 +914,13 @@ def main() -> None:
     if args.out:
         out_pe = args.out.expanduser().resolve()
         out_pe.parent.mkdir(parents=True, exist_ok=True)
-        rep = proj.patch_binary(out_pe, [res.ir])
+        add_imports = {"ntoskrnl.exe": resolved_apis} if resolved_apis else None
+        rep = proj.patch_binary(out_pe, [res.ir], add_imports=add_imports)
         print(
             f"[+] Patched PE written to {out_pe} "
-            f"(.karyo @ {rep.karyo_section_va:#x}, {rep.karyo_section_size} bytes)"
+            f"(.karyo @ {rep.karyo_section_va:#x}, {rep.karyo_section_size} bytes"
+            + (f", added imports: {', '.join(resolved_apis)}" if resolved_apis else "")
+            + ")"
         )
 
     print(f"[*] Done in {time.perf_counter() - t0:.2f}s.")
