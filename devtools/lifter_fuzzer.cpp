@@ -723,7 +723,7 @@ std::optional<BodyUnit> generate_one_simple_insn(RegPool& rp, bool has_stack_fra
 // and Packed 128-bit SSE2 / FP UCOMI Comparisons!
 std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame, bool uses_xmm, bool use_concolic,
                                                bool& flags_valid) {
-  unsigned choice = static_cast<unsigned>(rp.rng() % 17);
+  unsigned choice = static_cast<unsigned>(rp.rng() % 19);
   const bool is64 = (rp.arch == Arch::X86_64);
 
   if (choice == 0) {
@@ -993,12 +993,14 @@ std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame
       req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
       req.operands[1].reg.value = rp.pick_reg(w);
     } else if (sub == 1) {
+      // Unicorn 2 unconditionally zero-extends RAX on 32-bit cmpxchg even when ZF=1 (CPU leaves RAX intact).
+      unsigned cw = is64 ? 64 : 32;
       req.mnemonic = ZYDIS_MNEMONIC_CMPXCHG;
       req.operand_count = 2;
       req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
-      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[0].reg.value = rp.pick_reg(cw);
       req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
-      req.operands[1].reg.value = rp.pick_reg(w);
+      req.operands[1].reg.value = rp.pick_reg(cw);
     } else if (sub >= 2 && sub <= 4) {
       static constexpr ZydisMnemonic kBmi1[] = {ZYDIS_MNEMONIC_BLSI, ZYDIS_MNEMONIC_BLSMSK, ZYDIS_MNEMONIC_BLSR};
       req.mnemonic = kBmi1[sub - 2];
@@ -1424,6 +1426,70 @@ std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame
     }
   }
 
+  if (choice == 17 && has_stack_frame) {
+    // 80-bit x87 FPU arithmetic on exact 16-bit signed integer inputs (no rounding ambiguity, no overflow):
+    // movsx eax, ax; mov [rsp/esp], eax; movsx edx, dx; mov [rsp/esp+4], edx;
+    // fild dword [rsp/esp]; fild dword [rsp/esp+4]; faddp/fsubp/fmulp; fistp dword [rsp/esp]; xor eax, [rsp/esp]
+    BodyUnit u;
+    u.bytes = {
+        0x0F, 0xBF, 0xC0,        // movsx eax, ax
+        0x89, 0x04, 0x24,        // mov dword ptr [rsp/esp], eax
+        0x0F, 0xBF, 0xD2,        // movsx edx, dx
+        0x89, 0x54, 0x24, 0x04,  // mov dword ptr [rsp/esp+4], edx
+        0xDB, 0x04, 0x24,        // fild dword ptr [rsp/esp]
+        0xDB, 0x44, 0x24, 0x04,  // fild dword ptr [rsp/esp+4]
+    };
+    unsigned fop = static_cast<unsigned>(rp.rng() % 3);
+    if (fop == 0) {
+      u.bytes.insert(u.bytes.end(), {0xDE, 0xC1});  // faddp st(1), st(0)
+      u.tag = "x87_faddp";
+    } else if (fop == 1) {
+      u.bytes.insert(u.bytes.end(), {0xDE, 0xE9});  // fsubp st(1), st(0)
+      u.tag = "x87_fsubp";
+    } else {
+      u.bytes.insert(u.bytes.end(), {0xDE, 0xC9});  // fmulp st(1), st(0)
+      u.tag = "x87_fmulp";
+    }
+    u.bytes.insert(u.bytes.end(), {
+                                      0xDB, 0x1C, 0x24,  // fistp dword ptr [rsp/esp]
+                                      0x33, 0x04, 0x24,  // xor eax, dword ptr [rsp/esp]
+                                  });
+    flags_valid = false;
+    return u;
+  }
+
+  if (choice == 18 && uses_xmm && is64) {
+    // 256-bit AVX2 integer SIMD on ymm0..ymm2, extracting upper 128-bit lane back into xmm0/eax
+    BodyUnit u;
+    u.bytes = {
+        0xC4, 0xE2, 0x7D, 0x58, 0xC0,  // vpbroadcastd ymm0, xmm0
+        0xC4, 0xE2, 0x7D, 0x58, 0xC9,  // vpbroadcastd ymm1, xmm1
+        0xC4, 0xE2, 0x7D, 0x58, 0xD2,  // vpbroadcastd ymm2, xmm2
+    };
+    unsigned vop = static_cast<unsigned>(rp.rng() % 3);
+    if (vop == 0) {
+      u.bytes.insert(u.bytes.end(), {0xC5, 0xFD, 0xFE, 0xC1,    // vpaddd ymm0, ymm0, ymm1
+                                     0xC5, 0xFD, 0xEF, 0xC2});  // vpxor ymm0, ymm0, ymm2
+      u.tag = "avx2_vpaddd_vpxor";
+    } else if (vop == 1) {
+      u.bytes.insert(u.bytes.end(), {0xC5, 0xFD, 0xFA, 0xC1,    // vpsubd ymm0, ymm0, ymm1
+                                     0xC5, 0xFD, 0xEB, 0xC2});  // vpor ymm0, ymm0, ymm2
+      u.tag = "avx2_vpsubd_vpor";
+    } else {
+      u.bytes.insert(u.bytes.end(), {0xC5, 0xFD, 0xDB, 0xC1,    // vpand ymm0, ymm0, ymm1
+                                     0xC5, 0xFD, 0xFE, 0xC2});  // vpaddd ymm0, ymm0, ymm2
+      u.tag = "avx2_vpand_vpaddd";
+    }
+    u.bytes.insert(u.bytes.end(), {
+                                      0xC4, 0xE3, 0x7D, 0x39, 0xC0, 0x01,  // vextracti128 xmm0, ymm0, 1
+                                      0x66, 0x0F, 0x7E, 0xC2,              // movd edx, xmm0
+                                      0x31, 0xD0,                          // xor eax, edx
+                                      0xC5, 0xF8, 0x77,                    // vzeroupper
+                                  });
+    flags_valid = false;
+    return u;
+  }
+
   // choice == 4 (or fallback): Self-contained multi-block diamond Jcc CFG!
   //   cmp rA, rB
   //   jcc +len(else_blk + jmp)
@@ -1663,7 +1729,8 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
     try {
       auto cfg = disasm.build_cfg(orig_img->base_overlay(), entry_va, {}, 128);
       LiftOptions raw_opts;
-      raw_opts.opt_pipeline = "";
+      raw_opts.opt_pipeline =
+          (pipeline.find("stack_promote") != std::string::npos) ? "stack_promote,mem2reg" : "mem2reg";
       auto raw_mod = lifter.lift_cfg(cfg, orig_img->base_overlay(), "fuzz_fn", raw_opts);
       EquivOptions zopts;
       zopts.overlay = &orig_img->base_overlay();
@@ -1888,6 +1955,7 @@ int main(int argc, char** argv) {
         "mem2reg,instcombine,mba_simplify,dce",
         "stack_promote,mem2reg,partial_reg_cleanup,instcombine,mba_simplify,dce",
         "stack_promote,mem2reg,partial_reg_cleanup,instcombine,path_specialize,mba_simplify,dce",
+        "stack_promote,function(mem2reg,instcombine),overlay_fold,partial_reg_cleanup,mba_simplify,default<O2>",
     };
   }
 

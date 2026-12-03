@@ -1,6 +1,7 @@
 #include <karyo/pcode_lowering.hpp>
 
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/Support/MathExtras.h>
 
@@ -263,6 +264,11 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
       llvm::Type* fty = ieee_fp_type(ctx, out_bytes);
       llvm::Value* fv = int_bits_to_fp(builder, inputs[0], out_bytes);
       if (!fty || !fv) return nullptr;
+      if (opc == ghidra::CPUI_FLOAT_ROUND && out_bytes == 10) {
+        auto* asm_ty = llvm::FunctionType::get(fty, {fty}, false);
+        auto* frndint_asm = llvm::InlineAsm::get(asm_ty, "frndint", "={st},{st}", /*hasSideEffects=*/false);
+        return builder.CreateBitCast(builder.CreateCall(frndint_asm, {fv}), out_ty);
+      }
       llvm::Intrinsic::ID iid = llvm::Intrinsic::nearbyint;
       if (opc == ghidra::CPUI_FLOAT_CEIL) iid = llvm::Intrinsic::ceil;
       else if (opc == ghidra::CPUI_FLOAT_FLOOR) iid = llvm::Intrinsic::floor;
