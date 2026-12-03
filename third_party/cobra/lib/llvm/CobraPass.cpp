@@ -26,21 +26,36 @@
 #include "llvm/Passes/PassPlugin.h"
 #endif
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace cobra {
 
-uint32_t RunCobraOnFunction(llvm::Function &f, uint32_t max_vars, uint32_t min_ast_size, bool verify_z3) {
+uint32_t RunCobraOnFunction(llvm::Function &f, uint32_t max_vars, uint32_t min_ast_size, bool verify_z3,
+                            uint32_t total_timeout_ms, uint32_t max_exprs) {
   uint32_t simplified_count = 0;
+  uint32_t processed_exprs = 0;
+  const auto start_tp = std::chrono::steady_clock::now();
 
   auto candidates = DetectMbaCandidates(f, min_ast_size, max_vars);
 
   for (auto &cand : candidates) {
+    if (max_exprs > 0 && processed_exprs >= max_exprs) {
+      break;
+    }
+    if (total_timeout_ms > 0) {
+      auto elapsed =
+          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count();
+      if (elapsed >= static_cast<int64_t>(total_timeout_ms)) {
+        break;
+      }
+    }
     if (cand.expr == nullptr) {
       continue;
     }
+    ++processed_exprs;
 
     auto folded_orig = FoldConstantBitwise(CloneExpr(*cand.expr), cand.bitwidth);
 

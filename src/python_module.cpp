@@ -1002,6 +1002,56 @@ PyObject* py_module_prune_covered_switches(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
+PyObject* py_module_canonicalize_constant_calls(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  PyObject* ranges_obj = Py_None;
+  if (!PyArg_ParseTuple(args, "O|O", &cap, &ranges_obj)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  std::vector<std::pair<karyo::VA, karyo::VA>> ranges;
+  if (ranges_obj && ranges_obj != Py_None) {
+    PyObject* seq = PySequence_Fast(ranges_obj, "va_ranges must be a sequence of (lo, hi) tuples");
+    if (!seq) return nullptr;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+      PyObject* item = PySequence_Fast_GET_ITEM(seq, i);
+      unsigned long long lo = 0, hi = 0;
+      if (!PyArg_ParseTuple(item, "KK", &lo, &hi)) {
+        Py_DECREF(seq);
+        return nullptr;
+      }
+      ranges.emplace_back(static_cast<karyo::VA>(lo), static_cast<karyo::VA>(hi));
+    }
+    Py_DECREF(seq);
+  }
+  KARYO_PY_TRY
+  return PyLong_FromUnsignedLong(m->canonicalize_constant_calls(ranges));
+  KARYO_PY_CATCH
+}
+
+PyObject* py_module_replace_call_with_iat(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  unsigned long bb_idx = 0, inst_idx = 0;
+  const char* api_name = nullptr;
+  if (!PyArg_ParseTuple(args, "Okks", &cap, &bb_idx, &inst_idx, &api_name)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  KARYO_PY_TRY
+  return PyBool_FromLong(
+      m->replace_call_with_iat(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx), api_name) ? 1 : 0);
+  KARYO_PY_CATCH
+}
+
+PyObject* py_module_split_overlapping_allocas(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  KARYO_PY_TRY
+  return PyLong_FromUnsignedLong(m->split_overlapping_allocas());
+  KARYO_PY_CATCH
+}
+
 PyObject* py_module_fold_overlay(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
   PyObject* ov_cap = nullptr;
@@ -1203,12 +1253,16 @@ PyObject* py_module_simplify_mba_cobra(PyObject*, PyObject* args) {
   int verify_z3 = 1;
   unsigned long max_vars = 16;
   unsigned long min_ast_size = 3;
-  if (!PyArg_ParseTuple(args, "O|pkk", &cap, &verify_z3, &max_vars, &min_ast_size)) return nullptr;
+  unsigned long total_timeout_ms = 0;
+  unsigned long max_exprs = 0;
+  if (!PyArg_ParseTuple(args, "O|pkkkk", &cap, &verify_z3, &max_vars, &min_ast_size, &total_timeout_ms, &max_exprs))
+    return nullptr;
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
   return PyLong_FromUnsignedLong(
-      m->simplify_mba_cobra(verify_z3 != 0, static_cast<uint32_t>(max_vars), static_cast<uint32_t>(min_ast_size)));
+      m->simplify_mba_cobra(verify_z3 != 0, static_cast<uint32_t>(max_vars), static_cast<uint32_t>(min_ast_size),
+                            static_cast<uint32_t>(total_timeout_ms), static_cast<uint32_t>(max_exprs)));
   KARYO_PY_CATCH
 }
 
@@ -1689,6 +1743,9 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
   if (PyObject* mcli = PyDict_GetItemString(cfg_dict, "max_concrete_loop_iters"))
     opts.max_concrete_loop_iters = static_cast<uint32_t>(PyLong_AsUnsignedLong(mcli));
   if (PyObject* opt = PyDict_GetItemString(cfg_dict, "optimize")) opts.optimize = PyObject_IsTrue(opt);
+  if (PyObject* op = PyDict_GetItemString(cfg_dict, "opt_pipeline"); op && PyUnicode_Check(op)) {
+    opts.opt_pipeline = PyUnicode_AsUTF8(op);
+  }
   if (PyObject* cmba = PyDict_GetItemString(cfg_dict, "run_cobra_mba")) opts.run_cobra_mba = PyObject_IsTrue(cmba);
   if (PyObject* fscc = PyDict_GetItemString(cfg_dict, "fork_on_setcc")) opts.fork_on_setcc = PyObject_IsTrue(fscc);
   if (PyObject* rs = PyDict_GetItemString(cfg_dict, "resume_session"); rs && rs != Py_None) {
@@ -2901,6 +2958,12 @@ NB_MODULE(_karyo_native, m) {
                "Redirect a switch default edge to a case block while preserving PHI multiplicity.");
   bind_varargs("module_prune_covered_switches", py_module_prune_covered_switches,
                "Prune unreachable switch default edges whose boolean-domain cone is covered by cases.");
+  bind_varargs("module_canonicalize_constant_calls", py_module_canonicalize_constant_calls,
+               "Rewrite constant-folded inttoptr calls into named @sub_<va> calls and !karyo.extern_syms.");
+  bind_varargs("module_replace_call_with_iat", py_module_replace_call_with_iat,
+               "Replace a dynamic API-lookup CallInst with ptrtoint @__karyo_iat_<api_name>.");
+  bind_varargs("module_split_overlapping_allocas", py_module_split_overlapping_allocas,
+               "Split overlapping i128/<2 x i64> loads and stores on non-escaping stack allocas into i64 pairs.");
   bind_varargs("module_fold_overlay", py_module_fold_overlay, "Fold constant OverlayMap loads.");
   bind_varargs("module_promote_stack", py_module_promote_stack,
                "Promote RSP/ESP stack memory accesses to addrspace(0) allocas.");

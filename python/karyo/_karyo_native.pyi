@@ -177,6 +177,21 @@ def module_prune_covered_switches(*args) -> object:
     Prune unreachable switch default edges whose boolean-domain cone is covered by cases.
     """
 
+def module_canonicalize_constant_calls(*args) -> object:
+    """
+    Rewrite constant-folded inttoptr calls into named @sub_<va> calls and !karyo.extern_syms.
+    """
+
+def module_replace_call_with_iat(*args) -> object:
+    """
+    Replace a dynamic API-lookup CallInst with ptrtoint @__karyo_iat_<api_name>.
+    """
+
+def module_split_overlapping_allocas(*args) -> object:
+    """
+    Split overlapping i128/<2 x i64> loads and stores on non-escaping stack allocas into i64 pairs.
+    """
+
 def module_fold_overlay(*args) -> object:
     """Fold constant OverlayMap loads."""
 

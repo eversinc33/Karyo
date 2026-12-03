@@ -127,7 +127,8 @@ class LiftedModule {
   /// Runs Trail of Bits' CoBRA 36-pass MBA solver across all functions in the module
   /// (handling linear, semilinear/constant-masked, polynomial, mixed-product, and narrowed
   /// `trunc` MBAs), optionally gated by per-expression Z3 equivalence proof.
-  uint32_t simplify_mba_cobra(bool verify_z3 = true, uint32_t max_vars = 16, uint32_t min_ast_size = 3);
+  uint32_t simplify_mba_cobra(bool verify_z3 = true, uint32_t max_vars = 16, uint32_t min_ast_size = 3,
+                              uint32_t total_timeout_ms = 0, uint32_t max_exprs = 0);
 
   /// Runs Karyo's Z3-backed OpaquePredicatePass: folds provably constant conditional
   /// branches into unconditional jumps under exact path constraints.
@@ -183,6 +184,16 @@ class LiftedModule {
   bool prune_switch_default(uint32_t bb_index, uint32_t inst_index,
                             std::optional<uint64_t> fallback_case_val = std::nullopt);
   uint32_t prune_covered_switches();
+
+  /// Rewrite constant-folded `call inttoptr (i64 <VA> to ptr)(...)` calls into named `@sub_<va>` calls
+  /// and record their VAs in `!karyo.extern_syms`. If `va_ranges` is non-empty, restricts to those ranges.
+  uint32_t canonicalize_constant_calls(const std::vector<std::pair<VA, VA>>& va_ranges = {});
+
+  /// Replace a dynamic API-lookup `CallInst` with `ptrtoint ptr @__karyo_iat_<api_name> to iN`.
+  bool replace_call_with_iat(uint32_t bb_index, uint32_t inst_index, const std::string& api_name);
+
+  /// Split overlapping `i128` / `<2 x i64>` loads & stores on non-escaping `addrspace(0)` allocas into `i64` pairs.
+  uint32_t split_overlapping_allocas();
 
   /// Exact lockstep boolean-domain cone evaluator over `{0, 1}` leaves (scalar & `<2 x iN>`).
   std::optional<std::vector<uint64_t>> eval_boolean_cone(uint32_t bb_index, uint32_t inst_index, bool strict_01 = true,

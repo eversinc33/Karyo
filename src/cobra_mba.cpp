@@ -187,14 +187,15 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
   return out;
 }
 
-uint32_t CoBRAEngine::simplify_module(LiftedModule& mod, bool verify_z3, uint32_t max_vars, uint32_t min_ast_size) {
+uint32_t CoBRAEngine::simplify_module(LiftedModule& mod, bool verify_z3, uint32_t max_vars, uint32_t min_ast_size,
+                                      uint32_t total_timeout_ms, uint32_t max_exprs) {
   // Normalize common subexpressions (e.g. duplicate ZExt/SExt leaves) before tree extraction
   mod.run_passes("early-cse,instcombine");
 
   uint32_t total = 0;
   for (auto& F : mod.module()) {
     if (F.isDeclaration()) continue;
-    total += cobra::RunCobraOnFunction(F, max_vars, min_ast_size, verify_z3);
+    total += cobra::RunCobraOnFunction(F, max_vars, min_ast_size, verify_z3, total_timeout_ms, max_exprs);
   }
   if (total > 0) {
     mod.run_passes("instcombine,dce");

@@ -237,6 +237,10 @@ struct ConcolicOptions {
 
   /// Runs the 3-round SROA + Arena/Overlay Promotion + CleanupSplit64Phis + O3 pipeline.
   bool optimize = true;
+  /// Optional custom Round-3 pass pipeline (empty = default `cleanup_split_phis,default<O3>,mba_simplify,adce`).
+  /// Useful for faster intermediate discovery rounds (e.g.
+  /// `cleanup_split_phis,function(early-cse,instcombine,adce,simplifycfg)`).
+  std::string opt_pipeline;
   /// Runs Trail of Bits CoBRA MBA simplification during Round 2 optimization.
   bool run_cobra_mba = false;
   /// Forks concolic execution on symbolic x86 `SETcc` instructions, concretizing the

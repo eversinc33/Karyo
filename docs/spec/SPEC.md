@@ -152,7 +152,7 @@ target.karyo/
 ## 6. Agent-First Interface (OOP Python API + CLI + `SKILL.md`)
 
 - **No MCP.** Agents write concise Python scripts against `karyo.open("target.karyo")` or run `karyo <cmd> --json`.
-- **Modular Python Package (`python/karyo/`):** Split by domain into `project.py` (`Project`), `function.py` (`Function`), `ir.py` (`LiftedIR` with SSA/CFG graph queries `def_of`, `users_of`, `dominates`, `sccs`, boolean-cone solver `eval_boolean_cone`, and PHI-safe verbs `fold_icmp`, `fold_branch`, `prune_switch_default`, `prune_covered_switches`), `experiment.py` (`Experiment`), `overlay.py`, `types.py`, `passes.py`, `z3.py`, and `cli.py`.
+- **Modular Python Package (`python/karyo/`):** Split by domain into `project.py` (`Project`), `function.py` (`Function`), `ir.py` (`LiftedIR` with SSA/CFG graph queries `def_of`, `users_of`, `dominates`, `sccs`, boolean-cone solver `eval_boolean_cone`, PHI-safe verbs `fold_icmp`, `fold_branch`, `prune_switch_default`, `prune_covered_switches`, and rewrite verbs `canonicalize_constant_calls`, `replace_call_with_iat`, `split_overlapping_allocas`), `experiment.py` (`Experiment`), `overlay.py`, `types.py` (including `ConcolicConfig.opt_pipeline`), `passes.py`, `z3.py`, and `cli.py`.
 - **`SKILL.md`** documents the OOP API, progressive-disclosure triage workflow, pass recipes, and Z3 equivalence verification patterns.
 
 ---

@@ -32,6 +32,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/PassManager.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 
@@ -744,7 +745,7 @@ class ExplorerSession {
       }
     }
 
-    arena_allocas_.resize(arenas_.size(), nullptr);
+    arena_allocas_.assign(arenas_.size(), llvm::WeakVH());
     for (size_t i = 0; i < arenas_.size(); ++i) {
       if (arenas_[i].size == 0) continue;
       auto* aty = llvm::ArrayType::get(i8_ty, arenas_[i].size);
@@ -1394,7 +1395,7 @@ class ExplorerSession {
       llvm::Function* saved_fn = out_fn_;
       llvm::BasicBlock* saved_ebb = entry_bb_;
       llvm::AllocaInst* saved_regs = out_regs_;
-      std::vector<llvm::AllocaInst*> saved_arenas = arena_allocas_;
+      std::vector<llvm::WeakVH> saved_arenas = arena_allocas_;
 
       struct RestoreGuard {
         ExplorerSession* self;
@@ -1403,7 +1404,7 @@ class ExplorerSession {
         llvm::Function* f;
         llvm::BasicBlock* e;
         llvm::AllocaInst* r;
-        std::vector<llvm::AllocaInst*> a;
+        std::vector<llvm::WeakVH> a;
         ~RestoreGuard() {
           self->ctx_ = c;
           self->mod_ = m;
@@ -1419,7 +1420,7 @@ class ExplorerSession {
       out_fn_ = mod_->getFunction(fname_);
       entry_bb_ = &out_fn_->getEntryBlock();
       out_regs_ = nullptr;
-      arena_allocas_.assign(arenas_.size(), nullptr);
+      arena_allocas_.assign(arenas_.size(), llvm::WeakVH());
       std::unordered_map<std::string, llvm::AllocaInst*> by_name;
       for (auto& I : *entry_bb_) {
         if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
@@ -1862,6 +1863,40 @@ class ExplorerSession {
       if (overlay_.read_byte(va, &mut) && mut == MemoryMutability::Constant) return false;
       return true;
     });
+  }
+
+  bool may_alias_local_stack(llvm::Value* addr_ir, bool stack_addr_escaped) const {
+    if (!opts_.fresh_stack || !addr_ir) return false;
+    llvm::SmallVector<llvm::Value*, 32> wl;
+    llvm::DenseSet<llvm::Value*> vis;
+    wl.push_back(addr_ir);
+    vis.insert(addr_ir);
+    size_t visited_nodes = 0;
+    while (!wl.empty()) {
+      llvm::Value* v = wl.pop_back_val();
+      if (++visited_nodes > 128) return stack_addr_escaped;
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+        if (ci->getBitWidth() <= 64) {
+          VA cva = ci->getZExtValue();
+          if (cva >= opts_.stack_base && cva < stack_arena_end_) return true;
+        }
+        continue;
+      }
+      if (llvm::isa<llvm::AllocaInst>(v)) return true;
+      if (llvm::isa<llvm::Argument>(v) || llvm::isa<llvm::Constant>(v)) continue;
+      if (llvm::isa<llvm::LoadInst>(v) || llvm::isa<llvm::CallBase>(v)) {
+        if (stack_addr_escaped) return true;
+        continue;
+      }
+      if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
+        for (llvm::Value* op : inst->operands()) {
+          if (vis.insert(op).second) wl.push_back(op);
+        }
+        continue;
+      }
+      if (stack_addr_escaped) return true;
+    }
+    return false;
   }
 
   void invalidate_non_arena_mem_ov(ConcolicState& st, bool invalidate_stack = false) const {
@@ -3510,7 +3545,8 @@ class ExplorerSession {
         } else {
           s.st.mem_twoval.clear();
           s.mem_ssa_cache.clear();
-          invalidate_non_arena_mem_ov(s.st, s.st.stack_addr_escaped);
+          bool alias_stack = may_alias_local_stack(addr_sv.ir, s.st.stack_addr_escaped);
+          invalidate_non_arena_mem_ov(s.st, alias_stack);
           if (opts_.symbolic_store_invalidates_writable) {
             invalidate_writable_image(s.st);
           }
@@ -3885,10 +3921,27 @@ class ExplorerSession {
               } else if (a.twoval && b.twoval && a.ir == b.ir) {
                 eval_tv_pair(llvm::APInt(bw, a.twoval->v0), llvm::APInt(bw, a.twoval->v0),
                              llvm::APInt(bw, a.twoval->v1), llvm::APInt(bw, a.twoval->v1));
-              } else if (a.twoval && b.twoval && a.twoval->v0 == 0 && a.twoval->v1 == 1 && b.twoval->v0 == 0 &&
-                         b.twoval->v1 == 1 &&
-                         (opc == ghidra::CPUI_INT_OR || opc == ghidra::CPUI_INT_AND || opc == ghidra::CPUI_INT_XOR)) {
-                out_tv = make_twoval_opt(0, 1, bw);
+              } else if (a.twoval && b.twoval &&
+                         (opc == ghidra::CPUI_INT_OR || opc == ghidra::CPUI_INT_AND || opc == ghidra::CPUI_INT_XOR ||
+                          opc == ghidra::CPUI_INT_ADD || opc == ghidra::CPUI_INT_SUB || opc == ghidra::CPUI_INT_MULT ||
+                          opc == ghidra::CPUI_INT_LEFT || opc == ghidra::CPUI_INT_RIGHT ||
+                          opc == ghidra::CPUI_INT_SRIGHT || opc == ghidra::CPUI_INT_EQUAL ||
+                          opc == ghidra::CPUI_INT_NOTEQUAL || opc == ghidra::CPUI_INT_LESS ||
+                          opc == ghidra::CPUI_INT_SLESS || opc == ghidra::CPUI_INT_LESSEQUAL ||
+                          opc == ghidra::CPUI_INT_SLESSEQUAL)) {
+                const llvm::APInt a0(bw, a.twoval->v0), a1(bw, a.twoval->v1);
+                const llvm::APInt b0(bw, b.twoval->v0), b1(bw, b.twoval->v1);
+                const llvm::APInt combos[4] = {ap_fn(a0, b0), ap_fn(a0, b1), ap_fn(a1, b0), ap_fn(a1, b1)};
+                llvm::SmallVector<llvm::APInt, 4> distinct;
+                for (const auto& c : combos) {
+                  if (std::find(distinct.begin(), distinct.end(), c) == distinct.end()) distinct.push_back(c);
+                }
+                if (distinct.size() == 1) {
+                  collapsed = true;
+                  collapsed_val = distinct[0];
+                } else if (distinct.size() == 2) {
+                  out_tv = make_twoval_opt(distinct[0].getZExtValue(), distinct[1].getZExtValue(), bw);
+                }
               } else if (opc == ghidra::CPUI_INT_AND) {
                 if (a.cval && a.cval->popcount() == 1) {
                   out_tv = make_twoval_opt(0, a.cval->getZExtValue(), bw);
@@ -5030,13 +5083,25 @@ class ExplorerSession {
     int parent_aidx = -1;
     VA lo = 0;
     VA hi = 0;
-    llvm::AllocaInst* alloca_inst = nullptr;
+    llvm::WeakVH alloca_inst;
+
+    llvm::AllocaInst* live_alloca() const {
+      auto* ai = llvm::dyn_cast_or_null<llvm::AllocaInst>(alloca_inst);
+      return (ai && ai->getParent()) ? ai : nullptr;
+    }
   };
+
+  llvm::AllocaInst* live_arena_alloca(size_t idx) const {
+    if (idx >= arena_allocas_.size()) return nullptr;
+    auto* ai = llvm::dyn_cast_or_null<llvm::AllocaInst>(arena_allocas_[idx]);
+    return (ai && ai->getParent()) ? ai : nullptr;
+  }
 
   std::vector<SubBuffer> precarve_ext_stack_subbuffers() {
     std::vector<SubBuffer> subs;
-    if (stack_alloca_idx_ < 0 || !arena_allocas_[stack_alloca_idx_]) return subs;
-    llvm::AllocaInst* stk_alloca = arena_allocas_[stack_alloca_idx_];
+    if (stack_alloca_idx_ < 0) return subs;
+    llvm::AllocaInst* stk_alloca = live_arena_alloca(static_cast<size_t>(stack_alloca_idx_));
+    if (!stk_alloca) return subs;
     VA stk_base = arenas_[stack_alloca_idx_].base_va;
     VA stk_end = stk_base + arenas_[stack_alloca_idx_].size;
     const llvm::DataLayout& dl = mod_->getDataLayout();
@@ -5141,7 +5206,7 @@ class ExplorerSession {
             VA va = ci->getZExtValue();
             const SubBuffer* found = nullptr;
             for (const auto& sb : subs) {
-              if (va >= sb.lo && va < sb.hi) {
+              if (sb.live_alloca() && va >= sb.lo && va < sb.hi) {
                 found = &sb;
                 break;
               }
@@ -5195,8 +5260,10 @@ class ExplorerSession {
     }
 
     for (const auto& acc : accesses) {
+      auto* sub_ai = acc.sub->live_alloca();
+      if (!sub_ai) continue;
       llvm::IRBuilder<> B(acc.mem_inst);
-      llvm::Value* gep = B.CreateGEP(i8_ty, acc.sub->alloca_inst, rel_phis.at(acc.phi));
+      llvm::Value* gep = B.CreateGEP(i8_ty, sub_ai, rel_phis.at(acc.phi));
       if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(acc.mem_inst)) {
         auto* nld = B.CreateAlignedLoad(ld->getType(), gep, ld->getAlign());
         ld->replaceAllUsesWith(nld);
@@ -5223,14 +5290,15 @@ class ExplorerSession {
     };
     std::vector<ArenaTarget> targets;
     for (const auto& sb : subs) {
-      if (sb.alloca_inst && sb.alloca_inst->getParent()) {
-        targets.push_back({sb.lo, sb.hi, sb.alloca_inst, sb.parent_aidx, true});
+      if (auto* ai = sb.live_alloca()) {
+        targets.push_back({sb.lo, sb.hi, ai, sb.parent_aidx, true});
       }
     }
     for (size_t i = 0; i < arenas_.size(); ++i) {
-      if (arenas_[i].size > 0 && arena_allocas_[i] && arena_allocas_[i]->getParent()) {
-        targets.push_back(
-            {arenas_[i].base_va, arenas_[i].base_va + arenas_[i].size, arena_allocas_[i], static_cast<int>(i), false});
+      if (arenas_[i].size > 0) {
+        if (auto* ai = live_arena_alloca(i)) {
+          targets.push_back({arenas_[i].base_va, arenas_[i].base_va + arenas_[i].size, ai, static_cast<int>(i), false});
+        }
       }
     }
     if (targets.empty()) return {false, 0};
@@ -5515,9 +5583,9 @@ class ExplorerSession {
   }
 
   void compact_dynamic_stack_arena(uint64_t min_dyn_off) {
-    if (stack_alloca_idx_ < 0 || !arena_allocas_[stack_alloca_idx_]) return;
-    llvm::AllocaInst* stk_alloca = arena_allocas_[stack_alloca_idx_];
-    if (!stk_alloca->getParent()) return;
+    if (stack_alloca_idx_ < 0) return;
+    llvm::AllocaInst* stk_alloca = live_arena_alloca(static_cast<size_t>(stack_alloca_idx_));
+    if (!stk_alloca) return;
     const llvm::DataLayout& dl = mod_->getDataLayout();
     uint64_t stk_size = arenas_[stack_alloca_idx_].size;
     uint64_t min_off = std::min(min_dyn_off, stk_size);
@@ -6170,7 +6238,7 @@ class ExplorerSession {
     auto sub_bufs = precarve_ext_stack_subbuffers();
     auto* keep_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx_), {llvm::PointerType::get(*ctx_, 0)}, false);
     auto keep_fn = mod_->getOrInsertFunction("__karyo_keep_subbuf", keep_ty);
-    std::vector<llvm::CallInst*> keep_calls;
+    std::vector<llvm::WeakVH> keep_calls;
     bool has_dyn_as1 = false;
     for (auto& BB : *out_fn_) {
       for (auto& I : BB) {
@@ -6190,14 +6258,14 @@ class ExplorerSession {
     }
     if (!sub_bufs.empty() || has_dyn_as1) {
       for (const auto& sb : sub_bufs) {
-        if (sb.alloca_inst && sb.alloca_inst->getParent()) {
-          llvm::IRBuilder<> kb(sb.alloca_inst->getNextNode());
-          keep_calls.push_back(kb.CreateCall(keep_fn, {sb.alloca_inst}));
+        if (auto* ai = sb.live_alloca()) {
+          llvm::IRBuilder<> kb(ai->getNextNode());
+          keep_calls.push_back(kb.CreateCall(keep_fn, {ai}));
         }
       }
       if (has_dyn_as1) {
-        for (llvm::AllocaInst* ai : arena_allocas_) {
-          if (ai && ai->getParent()) {
+        for (size_t i = 0; i < arena_allocas_.size(); ++i) {
+          if (auto* ai = live_arena_alloca(i)) {
             llvm::IRBuilder<> kb(ai->getNextNode());
             keep_calls.push_back(kb.CreateCall(keep_fn, {ai}));
           }
@@ -6238,8 +6306,11 @@ class ExplorerSession {
     // sub-buffer / arena allocas, then release the anchors for Round 2/3 optimization.
     attach_induction_loops_to_subbuffers(sub_bufs);
     auto [stk_dyn_used, stk_min_dyn_off] = attach_dynamic_accesses_to_arenas(sub_bufs);
-    for (llvm::CallInst* kc : keep_calls)
-      kc->eraseFromParent();
+    for (const llvm::WeakVH& vh : keep_calls) {
+      if (auto* kc = llvm::dyn_cast_or_null<llvm::CallInst>(vh); kc && kc->getParent()) {
+        kc->eraseFromParent();
+      }
+    }
     if (auto* kf = mod_->getFunction("__karyo_keep_subbuf"); kf && kf->use_empty()) {
       kf->eraseFromParent();
     }
@@ -6263,13 +6334,15 @@ class ExplorerSession {
     // Remap external-call stack sync helpers & materialize compact local stack frame if needed
     remap_ext_stack_helpers_and_frame(lm);
 
-    // Round 3: Collapse split 32/64-bit PHIs + full LLVM O3 optimization + byte-granular
-    // scalarization/forwarding for any misaligned overlapping non-escaping allocas.
-    lm.run_passes("cleanup_split_phis,default<O3>,mba_simplify,adce", &fold_ov);
+    // Round 3: Collapse split 32/64-bit PHIs + full LLVM O3 (or custom `opt_pipeline`) +
+    // byte-granular scalarization/forwarding for any misaligned overlapping non-escaping allocas.
+    const std::string round3_pipe =
+        opts_.opt_pipeline.empty() ? "cleanup_split_phis,default<O3>,mba_simplify,adce" : opts_.opt_pipeline;
+    lm.run_passes(round3_pipe, &fold_ov);
     bool byte_changed = scalarize_small_byte_allocas(*out_fn_);
     byte_changed |= forward_overlapping_alloca_loads();
     if (byte_changed) {
-      lm.run_passes("cleanup_split_phis,default<O3>,mba_simplify,adce", &fold_ov);
+      lm.run_passes(round3_pipe, &fold_ov);
     }
     if (resolve_folded_constant_indirect_calls()) {
       lm.run_passes("dce,adce,simplifycfg", &fold_ov);
@@ -6310,7 +6383,7 @@ class ExplorerSession {
   llvm::AllocaInst* out_regs_ = nullptr;
 
   std::vector<MemoryArenaSpec> arenas_;
-  std::vector<llvm::AllocaInst*> arena_allocas_;
+  std::vector<llvm::WeakVH> arena_allocas_;
   int stack_alloca_idx_ = -1;
   VA stack_arena_end_ = 0;
 

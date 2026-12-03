@@ -1942,8 +1942,9 @@ uint32_t LiftedModule::simplify_mba() {
   return total;
 }
 
-uint32_t LiftedModule::simplify_mba_cobra(bool verify_z3, uint32_t max_vars, uint32_t min_ast_size) {
-  return CoBRAEngine::simplify_module(*this, verify_z3, max_vars, min_ast_size);
+uint32_t LiftedModule::simplify_mba_cobra(bool verify_z3, uint32_t max_vars, uint32_t min_ast_size,
+                                          uint32_t total_timeout_ms, uint32_t max_exprs) {
+  return CoBRAEngine::simplify_module(*this, verify_z3, max_vars, min_ast_size, total_timeout_ms, max_exprs);
 }
 
 uint32_t LiftedModule::fold_opaque_predicates(const OverlayMap* overlay, uint32_t timeout_ms) {

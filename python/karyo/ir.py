@@ -424,6 +424,36 @@ class LiftedIR:
             self._sync_workspace()
         return count
 
+    def canonicalize_constant_calls(
+        self,
+        va_ranges: Optional[Sequence[tuple[int, int]]] = None,
+    ) -> int:
+        """Rewrite constant-folded `call inttoptr (i64 <VA> to ptr)(...)` into `@sub_<va>` + `!karyo.extern_syms`."""
+        ranges_arg = [(int(lo), int(hi)) for lo, hi in va_ranges] if va_ranges is not None else None
+        count = int(_native.module_canonicalize_constant_calls(self._handle, ranges_arg))
+        if count > 0:
+            self._sync_workspace()
+        return count
+
+    def replace_call_with_iat(self, inst: IRInstruction, api_name: str) -> bool:
+        """Replace a dynamic API-lookup `CallInst` with `ptrtoint ptr @__karyo_iat_<api_name> to iN`."""
+        self._check_fresh(inst)
+        ok = bool(
+            _native.module_replace_call_with_iat(
+                self._handle, int(inst.bb_index), int(inst.inst_index), str(api_name)
+            )
+        )
+        if ok:
+            self._sync_workspace()
+        return ok
+
+    def split_overlapping_allocas(self) -> int:
+        """Split overlapping `i128`/`<2 x i64>` loads & stores on non-escaping `addrspace(0)` allocas into `i64` pairs."""
+        count = int(_native.module_split_overlapping_allocas(self._handle))
+        if count > 0:
+            self._sync_workspace()
+        return count
+
     def eval_boolean_cone(
         self,
         inst: IRInstruction,
@@ -505,11 +535,13 @@ class LiftedIR:
         verify_z3: bool = True,
         max_vars: int = 16,
         min_ast_size: int = 3,
+        total_timeout_ms: int = 0,
+        max_exprs: int = 0,
     ) -> int:
         """Simplify MBA expression trees in this LLVM IR module via Trail of Bits' CoBRA."""
         count = int(
             _native.module_simplify_mba_cobra(
-                self._handle, bool(verify_z3), max_vars, min_ast_size
+                self._handle, bool(verify_z3), max_vars, min_ast_size, total_timeout_ms, max_exprs
             )
         )
         self._sync_workspace()

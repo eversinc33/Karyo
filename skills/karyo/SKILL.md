@@ -146,6 +146,8 @@ with proj.experiment("structured_ir_fold") as exp:
                 #   ir.fold_table_load(ins, base_va=0x477C94, lo=0, hi=16, overlay=proj.overlay)
                 #   ir.fold_icmp(icmp_ins, True) / ir.fold_branch(br_ins, True)
                 #   ir.prune_switch_default(sw_ins) / ir.prune_covered_switches()
+                #   ir.canonicalize_constant_calls([(text_lo, vm_hi)]) / ir.replace_call_with_iat(call_ins, "ZwOpenKey")
+                #   ir.split_overlapping_allocas()
                 #   ir.replace_uses_with_const(ins, 0x41, erase=True)
                 #   ir.erase_if_dead(ins)
                 #   ir.replace_indirect_br(call_or_ibr, {0x401200: "bb_401200"})  # includes PHI fixup & self-loops
@@ -306,7 +308,7 @@ PYTHONPATH=build/python:python python3 -m karyo diff-test sample.karyo 0x1400010
 - `passes.PartialRegCleanup` (`"partial_reg_cleanup"`): Simplifies redundant `AL`/`AX`/`EAX` partial-register bitmasks.
 - `ir.find_dispatchers()` & `passes.PathSpecialize` (`"path_specialize"` / `ir.specialize_paths(target_blocks=..., state_phis=..., max_iters=32)`): Composable CFF inspection & path-specialization primitives. `find_dispatchers()` returns `DispatcherInfo` hubs (`block_name`, `state_phi_name`, `num_predecessors`, `resolvable_predecessors`, `switch_cases`), and `specialize_paths()` evaluates bounded arithmetic/`select` trees and clones upstream merge blocks to wire predecessors directly to target blocks while preserving SSA dominance.
 - `passes.MBASimplify` (`"mba_simplify"`): Collapses linear, disjoint-OR/XOR, and two's-complement masked Mixed Boolean-Arithmetic identities (e.g. `(x^y) + 2*(x&y) -> x+y`, `(x|y) - (x&y) -> x^y`, `((c - y) & m) -> (((y + ~c) & m) ^ m)`) that stock LLVM `-O2`/`-O3` miss.
-- `passes.CoBRAMBA` (`"cobra_mba"`): Runs Trail of Bits' 36-pass **CoBRA** MBA engine across lifted LLVM IR (handling linear, semilinear/constant-masked, polynomial, mixed-product, and narrowed `trunc` MBAs) with per-expression Z3 `QF_BV` / exhaustive / full-width equivalence verification (included automatically in `DEOBF_Z3_PIPELINE`, or callable via `ir.cobra_simplify()`).
+- `passes.CoBRAMBA` (`"cobra_mba"`): Runs Trail of Bits' 36-pass **CoBRA** MBA engine across lifted LLVM IR (handling linear, semilinear/constant-masked, polynomial, mixed-product, and narrowed `trunc` MBAs) with per-expression Z3 `QF_BV` / exhaustive / full-width equivalence verification (included automatically in `DEOBF_Z3_PIPELINE`, or callable via `ir.cobra_simplify(verify_z3=True, max_vars=16, min_ast_size=3, total_timeout_ms=0, max_exprs=0)`).
 - `passes.Z3OpaquePred` (`"z3_opaque_pred"`): Queries Z3 under exact path reachability constraints to fold provably constant (`AlwaysTrue` / `AlwaysFalse`) branches into unconditional jumps.
 - `passes.Z3IndirectBr` (`"z3_indirect_br"`): Enumerates feasible `@karyo.jump_indirect` targets via Z3 + `OverlayMap` and rewrites resolved jumps into LLVM `SwitchInst`s.
 - Custom Python passes: `passes.CustomPass(fn)` (`(ir_text: str) -> str`), `ir.apply_pass(fn)`, `ir.optimize_if_smaller(pipeline)`, `fn.replace_ir(ir)`, `karyo.module_from_bitcode(bc, arch, va)`, `karyo.module_from_ir(txt, arch, va)`.

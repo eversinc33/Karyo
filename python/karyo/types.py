@@ -441,6 +441,7 @@ class ConcolicConfig:
     max_node_splits: int = 64
     max_concrete_loop_iters: int = 2048
     optimize: bool = True
+    opt_pipeline: str = ""
     run_cobra_mba: bool = False
     fork_on_setcc: bool = False
     resume_from: Optional["ConcolicResult"] = None
@@ -492,6 +493,7 @@ class ConcolicConfig:
             "max_node_splits": self.max_node_splits,
             "max_concrete_loop_iters": self.max_concrete_loop_iters,
             "optimize": self.optimize,
+            "opt_pipeline": self.opt_pipeline,
             "run_cobra_mba": self.run_cobra_mba,
             "fork_on_setcc": self.fork_on_setcc,
             "resume_session": self.resume_from._session if self.resume_from is not None else None,

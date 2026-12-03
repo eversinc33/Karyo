@@ -240,3 +240,73 @@ entry:
     assert " 2578038227735635447" not in txt
     assert "select i1 %cond, i64 %a," in txt
 
+
+def test_native_ir_verbs_canonicalize_calls_iat_and_split_allocas():
+    """Verify canonicalize_constant_calls, replace_call_with_iat, split_overlapping_allocas, and cobra budget."""
+    ir_text = """
+define i64 @fn(i64 %a, i64 %b) {
+entry:
+  %buf = alloca [16 x i8], align 16
+  store i64 %a, ptr %buf, align 8
+  %p8 = getelementptr inbounds i8, ptr %buf, i64 8
+  store i64 %b, ptr %p8, align 8
+  %wide = load i128, ptr %buf, align 16
+  %lo = trunc i128 %wide to i64
+  %hi_sh = lshr i128 %wide, 64
+  %hi = trunc i128 %hi_sh to i64
+  %r1 = call i64 inttoptr (i64 5368713216 to ptr)(i64 %lo, i64 %hi)
+  %r2 = call i64 inttoptr (i64 5368717312 to ptr)(i64 %r1, i64 0)
+  %sum = add i64 %r1, %r2
+  ret i64 %sum
+}
+"""
+    ir = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+
+    # 1. split_overlapping_allocas splits i128 load on non-escaping alloca so SROA promotes it
+    n_split = ir.split_overlapping_allocas()
+    assert n_split == 1
+    ir.run_passes("function(sroa,instcombine,dce)")
+    assert "alloca" not in ir.text
+
+    # 2. canonicalize_constant_calls rewrites only in-range inttoptr calls to @sub_* + !karyo.extern_syms
+    n_canon = ir.canonicalize_constant_calls([(0x140001000, 0x140002000)])
+    assert n_canon == 1
+    assert "@sub_140001000(" in ir.text
+    assert 0x140001000 in ir.external_call_targets
+    assert 0x140002000 not in ir.external_call_targets
+
+    # Canonicalize remaining call without range filter
+    assert ir.canonicalize_constant_calls() == 1
+    assert "@sub_140002000(" in ir.text
+
+    # 3. replace_call_with_iat replaces @sub_140002000 with ptrtoint @__karyo_iat_ZwOpenKey
+    target_call = next(
+        ins for bb in ir.blocks for ins in bb.insts if ins.opcode == "call" and ins.callee == "sub_140002000"
+    )
+    assert ir.replace_call_with_iat(target_call, "ZwOpenKey")
+    assert "@__karyo_iat_ZwOpenKey" in ir.text
+    assert "ptrtoint" in ir.text
+
+    # 4. cobra_simplify accepts total_timeout_ms and max_exprs budgets cleanly
+    assert ir.cobra_simplify(verify_z3=True, total_timeout_ms=500, max_exprs=10) == 0
+    ok, err = ir.verify()
+    assert ok, err
+
+
+def test_concolic_custom_opt_pipeline(tmp_path):
+    """ConcolicConfig.opt_pipeline overrides the Round-3 O3 pass pipeline cleanly."""
+    # mov rax, rcx; add rax, rdx; ret
+    code = bytes.fromhex("48 89 c8 48 01 d0 c3")
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code, tmp_path / "opt_pipe_ws")
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        num_args=2,
+        optimize=True,
+        opt_pipeline="cleanup_split_phis,function(early-cse,instcombine<no-verify-fixpoint>,adce,simplifycfg)",
+    )
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+    assert "add i64" in res.ir.text
+
+

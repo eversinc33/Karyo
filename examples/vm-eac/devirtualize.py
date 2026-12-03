@@ -239,14 +239,24 @@ def fold_eac_splitmix_predicates(
         elif ins.opcode == "phi":
             if not allow_phi_taint or ins.name in induction_phis:
                 return False
+            # Never taint a PHI with any constant incoming operand (e.g. `[ 0, %entry ]` on a loop counter).
+            if not ins.operands or any(op.is_const for op in ins.operands):
+                return False
+            has_tainted_edge = False
             for op in ins.operands:
                 if op.is_arg:
-                    res = True
-                    break
+                    has_tainted_edge = True
+                    continue
                 d = get_def(op)
-                if d is not None and is_runtime_tainted(d):
-                    res = True
-                    break
+                if d is None:
+                    return False
+                dkey = (d.bb_index, d.inst_index)
+                if dkey in memo_taint and not memo_taint[dkey]:
+                    continue
+                if not is_runtime_tainted(d):
+                    return False
+                has_tainted_edge = True
+            res = has_tainted_edge
         else:
             for op in ins.operands:
                 if op.is_arg:
@@ -552,7 +562,7 @@ def resolve_eac_api_hashes(
     n_exports = len(NTOSKRNL_CANDIDATE_EXPORTS)
 
     emu_cache: dict[tuple[int, bytes, int], str | None] = {}
-    replacements: dict[str, str] = {}  # call result SSA name -> api_name
+    replacements: list[tuple[karyo.IRInstruction, str]] = []
     resolved_hits: list[tuple[str, int, str]] = []  # (ssa_name, resolver_va, api_name)
 
     for bb in blocks:
@@ -614,113 +624,100 @@ def resolve_eac_api_hashes(
 
             api_name = emu_cache[cache_key]
             if api_name is not None:
-                replacements[ins.name] = api_name
+                replacements.append((ins, api_name))
                 resolved_hits.append((ins.name, resolver_va, api_name))
 
     if not replacements:
         return []
 
-    unique_apis = sorted(set(replacements.values()))
+    # Apply in descending (bb_index, inst_index) order so erasing a CallInst never shifts earlier indices.
+    for ins, api_name in sorted(replacements, key=lambda x: (x[0].bb_index, x[0].inst_index), reverse=True):
+        fresh_ins = dataclasses.replace(ins, ir_version=ir._version)
+        ir.replace_call_with_iat(fresh_ins, api_name)
 
-    def _rewrite_ir(ir_text: str) -> str:
-        out_lines: list[str] = []
-        existing_decls: set[str] = set()
-        for line in ir_text.splitlines():
-            m_decl = re.match(r"^\s*declare\s+.*@(__karyo_iat_[A-Za-z0-9_]+)\(", line)
-            if m_decl:
-                existing_decls.add(m_decl.group(1))
-            m_call = re.match(r"^(\s*)(%[^\s=]+)\s*=\s*(?:tail\s+)?call\s+i64\s+@sub_[0-9a-fA-F]+\(", line)
-            if m_call and m_call.group(2) in replacements:
-                indent, ssa_name = m_call.group(1), m_call.group(2)
-                api_name = replacements[ssa_name]
-                out_lines.append(f"{indent}{ssa_name} = ptrtoint ptr @__karyo_iat_{api_name} to i64")
-                continue
-            out_lines.append(line)
-
-        decls_to_add = [
-            f"declare dso_local i64 @__karyo_iat_{api}(...)"
-            for api in unique_apis
-            if f"__karyo_iat_{api}" not in existing_decls
-        ]
-        if decls_to_add:
-            # Insert declarations before attributes/metadata at the bottom of the module.
-            insert_at = len(out_lines)
-            for idx, line in enumerate(out_lines):
-                if line.startswith("attributes ") or line.startswith("!"):
-                    insert_at = idx
-                    break
-            out_lines[insert_at:insert_at] = [""] + decls_to_add + [""]
-        return "\n".join(out_lines) + "\n"
-
-    ir.apply_pass(_rewrite_ir)
     ir.run_passes("function(instcombine<no-verify-fixpoint>,dce)")
     return resolved_hits
 
 
-def split_cstack_i128_allocas(ir: karyo.LiftedIR) -> int:
-    """Split overlapping `i128` / `<2 x i64>` loads & stores on `%karyo_cstack.*` allocas into `i64` pairs.
-
-    LLVM `SROA` refuses to promote a 32-40 byte alloca when `i128` accesses straddle `i64` writes
-    (e.g. `store i64` at +0/+8 followed by `load i128` at +0 or +8). Splitting those `i128`/`<2 x i64>`
-    ops into two `i64` ops lets `SROA` promote the allocas directly into SSA registers.
-    """
+def split_cstack_misaligned_allocas(ir: karyo.LiftedIR) -> int:
+    """Byte-split remaining non-escaping small `%karyo_cstack.sroa.*` allocas so SROA promotes them."""
     split_count = 0
 
     def _rewrite(txt: str) -> str:
         nonlocal split_count
+        allocas = set(re.findall(r"(%karyo_cstack\.sroa\.[^\s=]+)\s*=\s*alloca\s+\[(\d+)\s+x\s+i8\]", txt))
+        small_allocas = {name for name, sz in allocas if int(sz) <= 64}
+        if not small_allocas:
+            return txt
+        # Only split allocas that have zero ptrtoint / non-load/store/gep pointer escapes
+        safe_allocas: set[str] = set()
+        for name in small_allocas:
+            escaped = False
+            for l in txt.splitlines():
+                if f"ptr {name}" in l:
+                    s = l.strip()
+                    if not (s.startswith("store ") or " = load " in s or " = getelementptr " in s):
+                        escaped = True
+                        break
+            if not escaped:
+                safe_allocas.add(name)
+        if not safe_allocas:
+            return txt
+
         out: list[str] = []
         uid = 0
         for line in txt.splitlines():
             m = re.match(
-                r"^(\s*)(%[^\s=]+)\s*=\s*load\s+i128,\s*ptr\s+(%karyo_cstack\.[^\s,]+),\s*align\s+\d+",
+                r"^(\s*)(%[^\s=]+)\s*=\s*load\s+i(16|32|64),\s*ptr\s+(%karyo_cstack\.sroa\.[^\s,]+),\s*align\s+\d+",
                 line,
             )
-            if m:
-                ind, dst, ptr = m.groups()
+            if m and any(m.group(4) == a or m.group(4).startswith(a + ".") for a in safe_allocas):
+                ind, dst, bws, ptr = m.groups()
+                bw = int(bws)
+                nb = bw // 8
                 uid += 1
-                out.append(f"{ind}%__sp_lo_{uid} = load i64, ptr {ptr}, align 1")
-                out.append(f"{ind}%__sp_p1_{uid} = getelementptr inbounds i8, ptr {ptr}, i64 8")
-                out.append(f"{ind}%__sp_hi_{uid} = load i64, ptr %__sp_p1_{uid}, align 1")
-                out.append(f"{ind}%__sp_z0_{uid} = zext i64 %__sp_lo_{uid} to i128")
-                out.append(f"{ind}%__sp_z1_{uid} = zext i64 %__sp_hi_{uid} to i128")
-                out.append(f"{ind}%__sp_sh_{uid} = shl nuw i128 %__sp_z1_{uid}, 64")
-                out.append(f"{ind}{dst} = or disjoint i128 %__sp_sh_{uid}, %__sp_z0_{uid}")
+                prev = ""
+                for b in range(nb):
+                    p_b = ptr if b == 0 else f"%__bm_p_{uid}_{b}"
+                    if b > 0:
+                        out.append(f"{ind}{p_b} = getelementptr inbounds i8, ptr {ptr}, i64 {b}")
+                    ld, zx = f"%__bm_ld_{uid}_{b}", f"%__bm_zx_{uid}_{b}"
+                    out.append(f"{ind}{ld} = load i8, ptr {p_b}, align 1")
+                    out.append(f"{ind}{zx} = zext i8 {ld} to i{bw}")
+                    if b == 0:
+                        prev = zx
+                    else:
+                        sh = f"%__bm_sh_{uid}_{b}"
+                        out.append(f"{ind}{sh} = shl nuw i{bw} {zx}, {b * 8}")
+                        res = dst if b == nb - 1 else f"%__bm_or_{uid}_{b}"
+                        out.append(f"{ind}{res} = or disjoint i{bw} {prev}, {sh}")
+                        prev = res
                 continue
             m = re.match(
-                r"^(\s*)(%[^\s=]+)\s*=\s*load\s+<2 x i64>,\s*ptr\s+(%karyo_cstack\.[^\s,]+),\s*align\s+\d+",
+                r"^(\s*)store\s+i(16|32|64)\s+([^,]+),\s*ptr\s+(%karyo_cstack\.sroa\.[^\s,]+),\s*align\s+\d+",
                 line,
             )
-            if m:
-                ind, dst, ptr = m.groups()
-                uid += 1
-                out.append(f"{ind}%__sp_lo_{uid} = load i64, ptr {ptr}, align 1")
-                out.append(f"{ind}%__sp_p1_{uid} = getelementptr inbounds i8, ptr {ptr}, i64 8")
-                out.append(f"{ind}%__sp_hi_{uid} = load i64, ptr %__sp_p1_{uid}, align 1")
-                out.append(f"{ind}%__sp_v0_{uid} = insertelement <2 x i64> poison, i64 %__sp_lo_{uid}, i64 0")
-                out.append(f"{ind}{dst} = insertelement <2 x i64> %__sp_v0_{uid}, i64 %__sp_hi_{uid}, i64 1")
-                continue
-            m = re.match(
-                r"^(\s*)store\s+i128\s+([^,]+),\s*ptr\s+(%karyo_cstack\.[^\s,]+),\s*align\s+\d+",
-                line,
-            )
-            if m:
-                ind, val, ptr = m.groups()
+            if m and any(m.group(4) == a or m.group(4).startswith(a + ".") for a in safe_allocas):
+                ind, bws, val, ptr = m.groups()
+                bw = int(bws)
+                nb = bw // 8
                 val = val.strip()
                 uid += 1
-                if val.lstrip("-").isdigit():
-                    iv = int(val) & ((1 << 128) - 1)
-                    lo = iv & MASK64
-                    hi = (iv >> 64) & MASK64
-                    out.append(f"{ind}store i64 {lo}, ptr {ptr}, align 1")
-                    out.append(f"{ind}%__sp_p1_{uid} = getelementptr inbounds i8, ptr {ptr}, i64 8")
-                    out.append(f"{ind}store i64 {hi}, ptr %__sp_p1_{uid}, align 1")
-                else:
-                    out.append(f"{ind}%__sp_lo_{uid} = trunc i128 {val} to i64")
-                    out.append(f"{ind}%__sp_sh_{uid} = lshr i128 {val}, 64")
-                    out.append(f"{ind}%__sp_hi_{uid} = trunc nuw i128 %__sp_sh_{uid} to i64")
-                    out.append(f"{ind}store i64 %__sp_lo_{uid}, ptr {ptr}, align 1")
-                    out.append(f"{ind}%__sp_p1_{uid} = getelementptr inbounds i8, ptr {ptr}, i64 8")
-                    out.append(f"{ind}store i64 %__sp_hi_{uid}, ptr %__sp_p1_{uid}, align 1")
+                is_int = val.lstrip("-").isdigit()
+                iv = (int(val) & ((1 << bw) - 1)) if is_int else 0
+                for b in range(nb):
+                    p_b = ptr if b == 0 else f"%__bms_p_{uid}_{b}"
+                    if b > 0:
+                        out.append(f"{ind}{p_b} = getelementptr inbounds i8, ptr {ptr}, i64 {b}")
+                    if is_int:
+                        out.append(f"{ind}store i8 {(iv >> (b * 8)) & 0xFF}, ptr {p_b}, align 1")
+                    else:
+                        if b == 0:
+                            out.append(f"{ind}%__bms_tr_{uid}_{b} = trunc i{bw} {val} to i8")
+                        else:
+                            out.append(f"{ind}%__bms_sh_{uid}_{b} = lshr i{bw} {val}, {b * 8}")
+                            out.append(f"{ind}%__bms_tr_{uid}_{b} = trunc i{bw} %__bms_sh_{uid}_{b} to i8")
+                        out.append(f"{ind}store i8 %__bms_tr_{uid}_{b}, ptr {p_b}, align 1")
                 continue
             out.append(line)
         split_count = uid
@@ -830,6 +827,7 @@ def main() -> None:
         max_node_revisits=64,
         max_node_splits=128,
         optimize=True,
+        opt_pipeline="cleanup_split_phis,function(early-cse,instcombine<no-verify-fixpoint>,adce,simplifycfg)",
     )
 
     scalar_opt = (
@@ -951,12 +949,25 @@ def main() -> None:
                 break
             res.ir.run_passes(scalar_opt)
         res.ir.run_passes("cleanup_split_phis,partial_reg_cleanup")
-        if split_cstack_i128_allocas(res.ir):
+        if res.ir.split_overlapping_allocas():
             res.ir.run_passes(scalar_opt)
+        # Try promoting remaining misaligned small cstack allocas; keep only if return paths stay intact
+        had_ret = "  ret i64" in res.ir.text
+        saved_ir_text = res.ir.text
+        if split_cstack_misaligned_allocas(res.ir):
+            res.ir.run_passes(scalar_opt)
+            if had_ret and "  ret i64" not in res.ir.text:
+                res.ir = karyo.module_from_ir(saved_ir_text, arch="x86_64", entry_va=entry_va)
+            else:
+                res.ir.run_passes("cleanup_split_phis,partial_reg_cleanup")
         for _ in range(2):
             res.ir.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)")
         if res.ir.prune_covered_switches():
             res.ir.run_passes("function(simplifycfg,adce,dce)")
+
+        n_canon = res.ir.canonicalize_constant_calls([(text_lo, vm_hi)])
+        if n_canon:
+            print(f"    [+] Canonicalized {n_canon} constant-folded inttoptr call(s) to @sub_*")
 
         resolved_api_hits = resolve_eac_api_hashes(proj, res.ir)
         resolved_apis = sorted({api for _, _, api in resolved_api_hits})
