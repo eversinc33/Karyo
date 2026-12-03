@@ -452,4 +452,103 @@ def test_folded_sentinel_jump_indirect_is_stripped(tmp_path: Path) -> None:
         assert patched.final_regs["rax"] == orig.final_regs["rax"]
 
 
+def test_rep_stosb_on_stack_frame_aliases_concrete_stack_loads(tmp_path: Path) -> None:
+    """Symbolic-count `rep stosb` targeting the local stack frame must alias concrete
+    stack loads (`[rsp+6]`, `[rsp]`) so Round-1 SROA never folds stale pre-loop values."""
+    code = bytes.fromhex(
+        "48 83 ec 40 48 89 0c 24 48 89 54 24 08 4c 89 44 24 10 4c 89 4c 24 18 "
+        "48 89 4c 24 20 48 89 54 24 28 4c 89 44 24 30 4c 89 4c 24 38 48 89 c8 "
+        "49 89 d2 4d 89 c3 48 39 d1 57 48 8d 7c 24 08 48 83 e1 0f fc f3 aa 5f "
+        "48 39 d0 7b 0e 03 44 24 06 0f ba e0 0b 49 83 fa 80 eb 05 66 33 4c 24 "
+        "06 d3 ca 49 ba 08 30 00 40 01 00 00 00 49 33 02 49 01 12 4d 8b 1a 4c "
+        "31 d8 48 31 c8 48 01 d0 4c 31 c0 4c 01 c8 4c 31 d0 4c 01 d8 48 33 04 "
+        "24 48 03 44 24 10 48 83 c4 40 c3"
+    )
+    text = bytearray(0x200)
+    text[: len(code)] = code
+    data_init = bytes((i * 37 + 11) & 0xFF for i in range(64))
+
+    pe_path = tmp_path / "rep_stosb_stack_alias.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, data_init + b"\x00" * (0x200 - 64)))
+    proj = karyo.create(pe_path, tmp_path / "rep_stosb_stack_alias_ws")
+
+    cfg = karyo.ConcolicConfig(entry_va=0x140001000, num_args=4)
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+
+    out_pe = tmp_path / "rep_stosb_stack_alias_patched.exe"
+    proj.patch_binary(out_pe, [res.ir])
+    proj_patched = karyo.create(out_pe, tmp_path / "rep_stosb_stack_alias_ver_ws")
+
+    test_vectors = [
+        {"rcx": 0x1122334455667700, "rdx": 0x1122334455667701, "r8": 0x2, "r9": 0x3},
+        {"rcx": 0x1122334455667701, "rdx": 0xAABBCCDDEEFF0011, "r8": 0x4, "r9": 0x5},
+        {"rcx": 0x1122334455667707, "rdx": 0x123456789ABCDEF0, "r8": 0x6, "r9": 0x7},
+        {"rcx": 0xFEDCBA987654320A, "rdx": 0xCAFEBABE1337BEEF, "r8": 0x1122334455667788, "r9": 0x99},
+        {"rcx": 0x55AA33CC11EE770F, "rdx": 0x8000000000000001, "r8": 0x42, "r9": 0x84},
+    ]
+    for regs in test_vectors:
+        orig = proj.emulate(0x140001000, regs=regs, max_insns=5000, snapshot_ranges=[(0x140003000, 64)])
+        patched = proj_patched.emulate(0x140001000, regs=regs, max_insns=5000, snapshot_ranges=[(0x140003000, 64)])
+        assert orig.halted_cleanly
+        assert patched.halted_cleanly
+        assert patched.final_regs["rax"] == orig.final_regs["rax"]
+        assert patched.snapshots[0x140003000] == orig.snapshots[0x140003000]
+
+
+def test_rep_stosb_on_const_initialized_stack_invalidates_concrete_overlay(tmp_path: Path) -> None:
+    """When concrete constants are stored to the stack before a symbolic-count `rep stosb`,
+    concolic exploration must invalidate concrete stack overlay bytes instead of folding stale constants."""
+    # sub rsp, 0x20
+    # mov rax, 0x1122334455667788
+    # mov [rsp], rax
+    # mov [rsp+8], rax
+    # mov rax, rdx          ; fill byte al = dl
+    # lea rdi, [rsp]
+    # and rcx, 0x0f
+    # cld
+    # rep stosb
+    # mov rax, [rsp+4]
+    # add rsp, 0x20
+    # ret
+    code = bytes.fromhex(
+        "48 83 ec 20 "
+        "48 b8 88 77 66 55 44 33 22 11 "
+        "48 89 04 24 "
+        "48 89 44 24 08 "
+        "48 89 d0 "
+        "48 8d 3c 24 "
+        "48 83 e1 0f "
+        "fc f3 aa "
+        "48 8b 44 24 04 "
+        "48 83 c4 20 "
+        "c3"
+    )
+    text = bytearray(0x200)
+    text[: len(code)] = code
+
+    pe_path = tmp_path / "rep_stosb_const_stack.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "rep_stosb_const_stack_ws")
+
+    cfg = karyo.ConcolicConfig(entry_va=0x140001000, num_args=2)
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+
+    out_pe = tmp_path / "rep_stosb_const_stack_patched.exe"
+    proj.patch_binary(out_pe, [res.ir])
+    proj_patched = karyo.create(out_pe, tmp_path / "rep_stosb_const_stack_ver_ws")
+
+    for count in (0, 1, 4, 7, 10, 15):
+        regs = {"rcx": count, "rdx": 0xAB}
+        orig = proj.emulate(0x140001000, regs=regs, max_insns=5000)
+        patched = proj_patched.emulate(0x140001000, regs=regs, max_insns=5000)
+        assert orig.halted_cleanly
+        assert patched.halted_cleanly
+        assert patched.final_regs["rax"] == orig.final_regs["rax"], f"mismatch for count={count}"
+
+
+
 
