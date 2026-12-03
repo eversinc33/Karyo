@@ -179,3 +179,119 @@ def test_python_cli_json(tmp_path: Path) -> None:
     rows = json.loads(res_triage.stdout)
     assert len(rows) == 1
     assert rows[0]["va"] == "0x140001000"
+
+
+def test_cpp_and_python_cli_schema_parity(tmp_path: Path) -> None:
+    """Verify karyo-cli (C++) and python -m karyo emit identical JSON keys across commands."""
+    cli_bin = Path(__file__).resolve().parents[2] / "build" / "karyo-cli"
+    assert cli_bin.exists(), f"Missing {cli_bin}"
+
+    code = bytes([0x48, 0x8D, 0x41, 0x01, 0xC3])  # lea rax, [rcx+1]; ret
+    pe_path = tmp_path / "parity.exe"
+    pe_path.write_bytes(build_synthetic_pe64(code, b"\x00" * 16))
+    ws_py = tmp_path / "py.karyo"
+    ws_cpp = tmp_path / "cpp.karyo"
+
+    py_init = json.loads(
+        subprocess.run(
+            [sys.executable, "-m", "karyo", "init", str(pe_path), str(ws_py)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    cpp_init = json.loads(
+        subprocess.run(
+            [str(cli_bin), "init", str(pe_path), str(ws_cpp)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert set(py_init.keys()) == set(cpp_init.keys())
+
+    py_triage = json.loads(
+        subprocess.run(
+            [sys.executable, "-m", "karyo", "triage", str(ws_py), "--limit", "5"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    cpp_triage = json.loads(
+        subprocess.run(
+            [str(cli_bin), "triage", str(ws_cpp), "--limit", "5"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert set(py_triage[0].keys()) == set(cpp_triage[0].keys())
+
+    py_cfg = json.loads(
+        subprocess.run(
+            [sys.executable, "-m", "karyo", "cfg", str(ws_py), "0x140001000"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    cpp_cfg = json.loads(
+        subprocess.run(
+            [str(cli_bin), "cfg", str(ws_cpp), "0x140001000"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert set(py_cfg.keys()) == set(cpp_cfg.keys())
+    assert set(py_cfg["blocks"][0].keys()) == set(cpp_cfg["blocks"][0].keys())
+
+    py_comp = json.loads(
+        subprocess.run(
+            [sys.executable, "-m", "karyo", "compile", str(ws_py), "0x140001000", str(tmp_path / "py.obj")],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    cpp_comp = json.loads(
+        subprocess.run(
+            [str(cli_bin), "compile", str(ws_cpp), "0x140001000", str(tmp_path / "cpp.obj")],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert set(py_comp.keys()) == set(cpp_comp.keys())
+
+    py_patch = json.loads(
+        subprocess.run(
+            [sys.executable, "-m", "karyo", "patch", str(ws_py), str(tmp_path / "py.exe"), "0x140001000"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    cpp_patch = json.loads(
+        subprocess.run(
+            [str(cli_bin), "patch", str(ws_cpp), str(tmp_path / "cpp.exe"), "0x140001000"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert set(py_patch.keys()) == set(cpp_patch.keys())
+    assert set(py_patch["functions"][0].keys()) == set(cpp_patch["functions"][0].keys())
+
+
+def test_native_llvm_newpm_nested_pipeline(tmp_path: Path) -> None:
+    """Karyo PassInfoMixin passes compose inside explicit LLVM NewPM module/function syntax."""
+    code = bytes([0x48, 0x8D, 0x41, 0x05, 0xC3])  # lea rax, [rcx+5]; ret
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code, tmp_path / "newpm_ws")
+    fn = proj.func(0x140001000)
+    ir = fn.lift(opt_pipeline="module(stack_promote,function(mem2reg,instcombine<no-verify-fixpoint>,dce),mba_simplify)")
+    ok, err = ir.verify()
+    assert ok, err
+    assert "add i64 %rcx, 5" in ir.text
+

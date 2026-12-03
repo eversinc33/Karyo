@@ -1,5 +1,6 @@
 #include <karyo/cobra_mba.hpp>
 #include <karyo/llvm_lifter.hpp>
+#include <karyo/llvm_passes.hpp>
 #include <karyo/pcode_lowering.hpp>
 #include <karyo/z3_engine.hpp>
 
@@ -2248,103 +2249,88 @@ uint32_t LiftedModule::cleanup_split_phis() {
 IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap* overlay) {
   if (pipeline.empty()) return metrics();
 
-  // Split pipeline into segments separated by ','
-  std::vector<std::string> tokens;
-  {
-    std::stringstream ss(pipeline);
-    std::string tok;
-    while (std::getline(ss, tok, ',')) {
-      tok = trim(tok);
-      if (!tok.empty()) tokens.push_back(tok);
-    }
-  }
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
 
-  auto run_llvm_segment = [&](const std::vector<std::string>& seg) {
-    if (seg.empty()) return;
-    std::string joined;
-    for (size_t i = 0; i < seg.size(); ++i) {
-      if (i > 0) joined += ",";
-      joined += seg[i];
-    }
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+  register_karyo_passes(PB, *this, overlay);
 
-    llvm::LoopAnalysisManager LAM;
-    llvm::FunctionAnalysisManager FAM;
-    llvm::CGSCCAnalysisManager CGAM;
-    llvm::ModuleAnalysisManager MAM;
-
-    llvm::PassBuilder PB;
-    PB.registerModuleAnalyses(MAM);
-    PB.registerCGSCCAnalyses(CGAM);
-    PB.registerFunctionAnalyses(FAM);
-    PB.registerLoopAnalyses(LAM);
-    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
-
+  // If the caller already passed structured NewPM syntax (contains '(' or ')'), parse directly
+  // after rewriting bare `instcombine` to `instcombine<no-verify-fixpoint>`.
+  if (pipeline.find('(') != std::string::npos || pipeline.find(')') != std::string::npos) {
     llvm::ModulePassManager MPM;
-    if (auto err = PB.parsePassPipeline(MPM, joined)) {
-      llvm::consumeError(std::move(err));
-      // Retry wrapped as function(...) pipeline for convenience (e.g. "mem2reg,instcombine,dce")
-      llvm::ModulePassManager MPM2;
-      std::string wrapped = "function(" + joined + ")";
-      if (auto err2 = PB.parsePassPipeline(MPM2, wrapped)) {
-        throw std::runtime_error("Invalid LLVM pass pipeline '" + joined + "': " + llvm::toString(std::move(err2)));
+    if (auto err = PB.parsePassPipeline(MPM, pipeline)) {
+      throw std::runtime_error("Invalid LLVM pass pipeline '" + pipeline + "': " + llvm::toString(std::move(err)));
+    }
+    MPM.run(*mod_, MAM);
+  } else {
+    // Split flat comma-separated pipeline into module-level items (Karyo PassInfoMixin passes,
+    // `default<O*>`, and LLVM module passes) and function-level pass groups wrapped in `function(...)`.
+    std::vector<std::string> tokens;
+    {
+      std::stringstream ss(pipeline);
+      std::string tok;
+      while (std::getline(ss, tok, ',')) {
+        tok = trim(tok);
+        if (!tok.empty()) tokens.push_back(tok);
       }
-      MPM2.run(*mod_, MAM);
-    } else {
+    }
+
+    auto is_module_level = [&](const std::string& tok) -> bool {
+      if (is_karyo_pass_name(tok) || tok.starts_with("default<")) return true;
+      llvm::FunctionPassManager probe_fpm;
+      if (auto err = PB.parsePassPipeline(probe_fpm, tok)) {
+        llvm::consumeError(std::move(err));
+        return true;
+      }
+      return false;
+    };
+
+    std::vector<std::string> module_elems;
+    std::vector<std::string> pending_fn;
+    auto flush_fn = [&]() {
+      if (pending_fn.empty()) return;
+      std::string group = "function(";
+      for (size_t i = 0; i < pending_fn.size(); ++i) {
+        if (i > 0) group += ",";
+        group += pending_fn[i];
+      }
+      group += ")";
+      module_elems.push_back(std::move(group));
+      pending_fn.clear();
+    };
+
+    for (const auto& tok : tokens) {
+      std::string norm = (tok == "instcombine") ? "instcombine<no-verify-fixpoint>" : tok;
+      if (is_module_level(norm)) {
+        flush_fn();
+        module_elems.push_back(std::move(norm));
+      } else {
+        pending_fn.push_back(std::move(norm));
+      }
+    }
+    flush_fn();
+
+    if (!module_elems.empty()) {
+      std::string joined;
+      for (size_t i = 0; i < module_elems.size(); ++i) {
+        if (i > 0) joined += ",";
+        joined += module_elems[i];
+      }
+      llvm::ModulePassManager MPM;
+      if (auto err = PB.parsePassPipeline(MPM, joined)) {
+        throw std::runtime_error("Invalid LLVM pass pipeline '" + joined + "': " + llvm::toString(std::move(err)));
+      }
       MPM.run(*mod_, MAM);
     }
-  };
-
-  std::vector<std::string> pending_llvm;
-  for (const auto& tok : tokens) {
-    if (tok == "overlay_fold") {
-      run_llvm_segment(pending_llvm);
-      pending_llvm.clear();
-      if (overlay) {
-        fold_overlay_constants(*overlay);
-      }
-    } else if (tok == "stack_promote") {
-      run_llvm_segment(pending_llvm);
-      pending_llvm.clear();
-      promote_stack();
-    } else if (tok == "partial_reg_cleanup") {
-      run_llvm_segment(pending_llvm);
-      pending_llvm.clear();
-      cleanup_partial_regs();
-    } else if (tok == "path_specialize") {
-      run_llvm_segment(pending_llvm);
-      pending_llvm.clear();
-      specialize_paths({}, overlay);
-    } else if (tok == "mba_simplify") {
-      run_llvm_segment(pending_llvm);
-      pending_llvm.clear();
-      simplify_mba();
-    } else if (tok == "cobra_mba" || tok == "cobra-simplify") {
-      run_llvm_segment(pending_llvm);
-      pending_llvm.clear();
-      simplify_mba_cobra(/*verify_z3=*/true);
-    } else if (tok == "z3_opaque_pred") {
-      run_llvm_segment(pending_llvm);
-      pending_llvm.clear();
-      fold_opaque_predicates(overlay);
-    } else if (tok == "z3_indirect_br") {
-      run_llvm_segment(pending_llvm);
-      pending_llvm.clear();
-      resolve_indirect_branches(overlay);
-    } else if (tok == "cleanup_split_phis") {
-      run_llvm_segment(pending_llvm);
-      pending_llvm.clear();
-      cleanup_split_phis();
-    } else if (tok.starts_with("default<")) {
-      run_llvm_segment(pending_llvm);
-      pending_llvm.clear();
-      run_llvm_segment({tok});
-    } else if (tok == "instcombine") {
-      pending_llvm.push_back("instcombine<no-verify-fixpoint>");
-    } else {
-      pending_llvm.push_back(tok);
-    }
   }
-  run_llvm_segment(pending_llvm);
 
   // Propagate `!karyo.va` metadata to PHIs and newly synthesized instructions (e.g. folded icmp/select)
   // created by LLVM passes so instruction-level VA provenance remains near-complete.
