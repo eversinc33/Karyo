@@ -830,6 +830,28 @@ PyObject* py_module_redirect_branch(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
+PyObject* py_module_eval_boolean_cone(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  unsigned long bb_idx = 0;
+  unsigned long inst_idx = 0;
+  int strict_01 = 1;
+  unsigned long max_leaves = 14;
+  if (!PyArg_ParseTuple(args, "Okk|pk", &cap, &bb_idx, &inst_idx, &strict_01, &max_leaves)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  KARYO_PY_TRY
+  auto res = m->eval_boolean_cone(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx), strict_01 != 0,
+                                  static_cast<uint32_t>(max_leaves));
+  if (!res) Py_RETURN_NONE;
+  PyObject* lst = PyList_New(static_cast<Py_ssize_t>(res->size()));
+  for (size_t i = 0; i < res->size(); ++i) {
+    PyList_SET_ITEM(lst, static_cast<Py_ssize_t>(i),
+                    PyLong_FromUnsignedLongLong(static_cast<unsigned long long>((*res)[i])));
+  }
+  return lst;
+  KARYO_PY_CATCH
+}
+
 PyObject* py_module_fold_overlay(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
   PyObject* ov_cap = nullptr;
@@ -1770,6 +1792,32 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
       };
     }
   }
+
+  // Proposal 1: `site_targets` (dict mapping int site_id or str block_name -> list[int])
+  if (PyObject* st = PyDict_GetItemString(cfg_dict, "site_targets"); st && PyDict_Check(st)) {
+    PyObject* k = nullptr;
+    PyObject* v = nullptr;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(st, &pos, &k, &v)) {
+      if (!PySequence_Check(v)) continue;
+      std::vector<karyo::VA> tgts;
+      PyObject* it = PyObject_GetIter(v);
+      PyObject* item = nullptr;
+      while (it && (item = PyIter_Next(it)) != nullptr) {
+        tgts.push_back(PyLong_AsUnsignedLongLong(item));
+        Py_DECREF(item);
+      }
+      Py_XDECREF(it);
+      if (PyErr_Occurred()) return false;
+      if (PyLong_Check(k)) {
+        opts.site_targets[PyLong_AsUnsignedLongLong(k)] = std::move(tgts);
+      } else if (PyUnicode_Check(k)) {
+        const char* ks = PyUnicode_AsUTF8(k);
+        if (!ks) return false;
+        opts.site_targets_by_name[ks] = std::move(tgts);
+      }
+    }
+  }
   return !PyErr_Occurred();
 }
 
@@ -1810,6 +1858,30 @@ PyObject* concolic_report_to_pydict(karyo::ConcolicReport&& rep) {
     Py_DECREF(k);
     Py_DECREF(tl);
   }
+  PyObject* jis_list = PyList_New(static_cast<Py_ssize_t>(rep.jump_indirect_sites.size()));
+  for (size_t i = 0; i < rep.jump_indirect_sites.size(); ++i) {
+    const auto& s = rep.jump_indirect_sites[i];
+    PyList_SET_ITEM(
+        jis_list, static_cast<Py_ssize_t>(i),
+        Py_BuildValue("{s:K,s:s,s:K,s:K,s:K,s:K,s:O,s:O,s:s}", "site_id", static_cast<unsigned long long>(s.site_id),
+                      "block_name", s.block_name.c_str(), "from_va", static_cast<unsigned long long>(s.from_va), "vpc",
+                      static_cast<unsigned long long>(s.vpc), "rsp", static_cast<unsigned long long>(s.rsp),
+                      "state_hash", static_cast<unsigned long long>(s.state_hash), "is_call_xfer",
+                      s.is_call_xfer ? Py_True : Py_False, "is_tail_call", s.is_tail_call ? Py_True : Py_False,
+                      "target_ssa_name", s.target_ssa_name.c_str()));
+  }
+  PyObject* ret_list = PyList_New(static_cast<Py_ssize_t>(rep.ret_sites.size()));
+  for (size_t i = 0; i < rep.ret_sites.size(); ++i) {
+    const auto& r = rep.ret_sites[i];
+    PyObject* rsp_obj = r.rsp_at_ret ? PyLong_FromUnsignedLongLong(*r.rsp_at_ret) : Py_NewRef(Py_None);
+    PyObject* delta_obj = r.stack_top_delta ? PyLong_FromLongLong(*r.stack_top_delta) : Py_NewRef(Py_None);
+    PyObject* tgt_obj = r.target_va ? PyLong_FromUnsignedLongLong(*r.target_va) : Py_NewRef(Py_None);
+    PyList_SET_ITEM(ret_list, static_cast<Py_ssize_t>(i),
+                    Py_BuildValue("{s:K,s:K,s:N,s:N,s:s,s:N,s:s}", "ret_va", static_cast<unsigned long long>(r.ret_va),
+                                  "from_vpc", static_cast<unsigned long long>(r.from_vpc), "rsp_at_ret", rsp_obj,
+                                  "stack_top_delta", delta_obj, "outcome", r.outcome.c_str(), "target_va", tgt_obj,
+                                  "target_expr_preview", r.target_expr_preview.c_str()));
+  }
   PyObject* sess_obj = nullptr;
   if (rep.session) {
     sess_obj = wrap_shared(std::move(rep.session), kConcolicSessionCap);
@@ -1818,7 +1890,7 @@ PyObject* concolic_report_to_pydict(karyo::ConcolicReport&& rep) {
     sess_obj = Py_None;
   }
   return Py_BuildValue(
-      "{s:N,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:O,s:K,s:K,s:N,s:N,s:N,s:N,s:N}", "module", mod_cap,
+      "{s:N,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:O,s:K,s:K,s:N,s:N,s:N,s:N,s:N,s:N,s:N}", "module", mod_cap,
       "nodes_emitted", static_cast<unsigned long>(rep.nodes_emitted), "unique_nodes",
       static_cast<unsigned long>(rep.unique_nodes), "unique_vstates", static_cast<unsigned long>(rep.unique_vstates),
       "external_calls", static_cast<unsigned long>(rep.external_calls), "vm_exits",
@@ -1829,7 +1901,8 @@ PyObject* concolic_report_to_pydict(karyo::ConcolicReport&& rep) {
       static_cast<unsigned long>(rep.max_nodes_hits), "vip_symbolized", rep.vip_symbolized ? Py_True : Py_False,
       "first_vip_lost_va", static_cast<unsigned long long>(rep.first_vip_lost_va), "first_rsp_lost_va",
       static_cast<unsigned long long>(rep.first_rsp_lost_va), "places", places_list, "edges", edges_list,
-      "unresolved_sites", unres_list, "resolved_indirect", res_ind_dict, "session", sess_obj);
+      "unresolved_sites", unres_list, "jump_indirect_sites", jis_list, "ret_sites", ret_list, "resolved_indirect",
+      res_ind_dict, "session", sess_obj);
 }
 }  // namespace
 
@@ -2632,6 +2705,8 @@ PyMethodDef kMethods[] = {
      "Replace an indirectbr or @karyo.jump_indirect with a SwitchInst."},
     {"module_redirect_branch", py_module_redirect_branch, METH_VARARGS,
      "Redirect terminator successor edges old_succ -> new_succ safely."},
+    {"module_eval_boolean_cone", py_module_eval_boolean_cone, METH_VARARGS,
+     "Evaluate bounded {0, 1} boolean-domain cone over an IR instruction."},
     {"module_fold_overlay", py_module_fold_overlay, METH_VARARGS, "Fold constant OverlayMap loads."},
     {"module_promote_stack", py_module_promote_stack, METH_VARARGS,
      "Promote RSP/ESP stack memory accesses to addrspace(0) allocas."},

@@ -47,7 +47,8 @@ class SymMemOverlay {
 
   /// Performs sound abstract join (widening mismatched concrete bytes to symbolic).
   /// Returns true if `this` changed.
-  bool merge_from(const SymMemOverlay& other, const OverlayMap& base_mem);
+  bool merge_from(const SymMemOverlay& other, const OverlayMap& base_mem, bool dst_writable_unk = false,
+                  bool src_writable_unk = false);
 
   /// Marks any concrete byte (`0..255`) at `va` matching `pred(va)` as `kCleanSym`.
   void invalidate_if(const std::function<bool(VA)>& pred);
@@ -248,6 +249,11 @@ struct ConcolicOptions {
   /// newly-folded indirect jump/call/RSP constants are harvested before continuing.
   std::shared_ptr<ConcolicSession> resume_session;
   std::shared_ptr<const LiftedModule> resume_module;
+
+  /// Proposal 1: Direct per-site indirect target injection (keyed by `site_id` or `block_name`).
+  /// 1 target -> direct branch; >=2 targets -> closed SwitchInst scoped strictly to that site.
+  std::unordered_map<uint64_t, std::vector<VA>> site_targets;
+  std::unordered_map<std::string, std::vector<VA>> site_targets_by_name;
 };
 
 struct ConcolicNodeInfo {
@@ -263,6 +269,30 @@ struct ConcolicUnresolvedSite {
   VA block_va = 0;
   VA vpc = 0;
   std::string kind;
+};
+
+/// Proposal 1: Structured open indirect jump/tail-call site metadata.
+struct JumpIndirectSiteInfo {
+  uint64_t site_id = 0;
+  std::string block_name;
+  VA from_va = 0;
+  VA vpc = 0;
+  uint64_t rsp = 0;
+  uint64_t state_hash = 0;
+  bool is_call_xfer = false;
+  bool is_tail_call = false;
+  std::string target_ssa_name;
+};
+
+/// Proposal 4: Telemetry for every executed x86 `RET` (`CPUI_RETURN`) site.
+struct ConcolicRetSite {
+  VA ret_va = 0;
+  VA from_vpc = 0;
+  std::optional<uint64_t> rsp_at_ret;
+  std::optional<int64_t> stack_top_delta;
+  std::string outcome;  // "vm_exit_sentinel" | "internal_ret" | "symbolic_indirect" | "unmapped"
+  std::optional<VA> target_va;
+  std::string target_expr_preview;
 };
 
 struct ConcolicReport {
@@ -283,6 +313,8 @@ struct ConcolicReport {
   std::vector<ConcolicNodeInfo> places;
   std::vector<std::pair<uint32_t, uint32_t>> edges;
   std::vector<ConcolicUnresolvedSite> unresolved_sites;
+  std::vector<JumpIndirectSiteInfo> jump_indirect_sites;
+  std::vector<ConcolicRetSite> ret_sites;
   std::unordered_map<VA, std::vector<VA>> resolved_indirect;
   std::shared_ptr<ConcolicSession> session;
 };

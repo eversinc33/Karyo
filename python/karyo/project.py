@@ -20,6 +20,7 @@ from .types import (
     CoBRAResult,
     ConcolicConfig,
     ConcolicPlace,
+    ConcolicRetSite,
     ConcolicResult,
     ConcolicStateProxy,
     ConcolicUnresolvedSite,
@@ -33,6 +34,7 @@ from .types import (
     IRInstruction,
     IRMetrics,
     IRValue,
+    JumpIndirectSiteInfo,
     MemoryArena,
     MemWriteEvent,
     NodeKeySpec,
@@ -301,8 +303,27 @@ class LiftedIR:
                 str(new_succ),
             )
         )
-        self._sync_workspace()
+        if ok:
+            self._sync_workspace()
         return ok
+
+    def eval_boolean_cone(
+        self,
+        inst: IRInstruction,
+        *,
+        strict_01: bool = True,
+        max_leaves: int = 14,
+    ) -> Optional[List[int]]:
+        """Proposal 2: Exact lockstep evaluation of a bounded `{0, 1}` boolean-domain cone."""
+        self._check_fresh(inst)
+        res = _native.module_eval_boolean_cone(
+            self._handle,
+            int(inst.bb_index),
+            int(inst.inst_index),
+            bool(strict_01),
+            int(max_leaves),
+        )
+        return [int(x) for x in res] if res is not None else None
 
     def fold_overlay(self, overlay: OverlayMap) -> int:
         count = int(_native.module_fold_overlay(self._handle, overlay._handle))
@@ -1137,6 +1158,10 @@ class Project:
             unresolved_sites=tuple(
                 ConcolicUnresolvedSite(**u) for u in raw.get("unresolved_sites", ())
             ),
+            jump_indirect_sites=tuple(
+                JumpIndirectSiteInfo(**s) for s in raw.get("jump_indirect_sites", ())
+            ),
+            ret_sites=tuple(ConcolicRetSite(**r) for r in raw.get("ret_sites", ())),
             resolved_indirect={
                 int(k): [int(x) for x in v] for k, v in raw.get("resolved_indirect", {}).items()
             },
@@ -1150,6 +1175,7 @@ class Project:
         overlay: Optional[OverlayMap] = None,
         resume_from: Optional[ConcolicResult] = None,
         resume_ir: Optional[LiftedIR] = None,
+        site_targets: Optional[Dict[Any, Sequence[int]]] = None,
     ) -> ConcolicResult:
         ov_handle = overlay._handle if overlay is not None else None
         if self.arch == "x86":
@@ -1160,6 +1186,11 @@ class Project:
             if config.sentinel_va == 0x500000FFFF:
                 config.sentinel_va = 0x5000FFFF
         cfg_dict = config.to_dict()
+        if site_targets is not None:
+            merged = dict(cfg_dict.get("site_targets", {}))
+            for k, v in site_targets.items():
+                merged[k] = [int(x) for x in v]
+            cfg_dict["site_targets"] = merged
         eff_resume = resume_from if resume_from is not None else config.resume_from
         if eff_resume is not None:
             if eff_resume._session is None:
