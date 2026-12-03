@@ -653,8 +653,10 @@ static bool collect_finite_targets_from_val(llvm::Value* v, std::vector<VA>& out
 
 class ExplorerSession {
  public:
+  using BlockCacheMap = std::unordered_map<VA, std::shared_ptr<const CachedBlock>>;
+
   ExplorerSession(const PEImage& image, Disassembler& disasm, SleighEngine& sleigh, OverlayMap overlay,
-                  ConcolicOptions opts, std::unordered_map<VA, CachedBlock>& shared_block_cache)
+                  ConcolicOptions opts, BlockCacheMap& shared_block_cache)
       : image_(image),
         disasm_(disasm),
         sleigh_(&sleigh),
@@ -672,7 +674,7 @@ class ExplorerSession {
 
   VA entry_va() const { return opts_.entry_va; }
 
-  void rebind_host(SleighEngine& main_sleigh, std::unordered_map<VA, CachedBlock>& main_cache) {
+  void rebind_host(SleighEngine& main_sleigh, BlockCacheMap& main_cache) {
     sleigh_ = &main_sleigh;
     block_cache_ = &main_cache;
   }
@@ -1956,9 +1958,10 @@ class ExplorerSession {
 
   const CachedBlock& get_or_lift_block(VA start_va) {
     auto it = block_cache_->find(start_va);
-    if (it != block_cache_->end()) return it->second;
+    if (it != block_cache_->end()) return *it->second;
 
-    CachedBlock cb;
+    auto cb_ptr = std::make_shared<CachedBlock>();
+    CachedBlock& cb = *cb_ptr;
     cb.start_va = start_va;
     VA cur = start_va;
     constexpr size_t kMaxBlockInsns = 256;
@@ -2036,7 +2039,7 @@ class ExplorerSession {
       cb.valid = true;
     }
 
-    return block_cache_->emplace(start_va, std::move(cb)).first->second;
+    return *block_cache_->emplace(start_va, std::move(cb_ptr)).first->second;
   }
 
   void eliminate_dead_block_temps(CachedBlock& cb) {
@@ -5891,7 +5894,7 @@ class ExplorerSession {
   int stack_alloca_idx_ = -1;
   VA stack_arena_end_ = 0;
 
-  std::unordered_map<VA, CachedBlock>* block_cache_ = nullptr;
+  BlockCacheMap* block_cache_ = nullptr;
   std::map<NodeKey, llvm::BasicBlock*> node_bb_;
   std::map<NodeKey, std::vector<llvm::BasicBlock*>> node_fork_bbs_;
   std::map<NodeKey, ConcreteDeps> node_cf_deps_;
@@ -5951,7 +5954,7 @@ struct ConcolicSession {
 };
 
 struct ConcolicExplorer::Impl {
-  std::unordered_map<VA, CachedBlock> block_cache;
+  std::unordered_map<VA, std::shared_ptr<const CachedBlock>> block_cache;
   uint64_t overlay_fp = 0;
 
   void sync_overlay(const OverlayMap& ov) {
@@ -6021,7 +6024,7 @@ std::vector<ConcolicReport> ConcolicExplorer::explore_batch(const OverlayMap& ov
 
   unsigned hw = std::thread::hardware_concurrency();
   size_t num_workers = std::min<size_t>(n, std::min<size_t>(4, hw ? hw : 4));
-  std::vector<std::unordered_map<VA, CachedBlock>> worker_caches(num_workers);
+  std::vector<std::unordered_map<VA, std::shared_ptr<const CachedBlock>>> worker_caches(num_workers);
   for (size_t w = 0; w < num_workers; ++w) {
     worker_caches[w] = impl_->block_cache;
   }

@@ -10,7 +10,38 @@ void OverlayMap::add_region(VA va, std::vector<uint8_t> data, MemoryMutability m
   if (data.empty()) {
     return;
   }
+  const size_t len = data.size();
+  const VA s = va;
+  const VA e = (UINT64_MAX - va < len) ? UINT64_MAX : (va + static_cast<VA>(len));
+  const size_t ridx = regions_.size();
   regions_.push_back(OverlayRegion{va, std::move(data), mutability, std::move(label)});
+
+  if (s >= e) return;
+
+  // Update non-overlapping sorted interval index in O(log K + overlaps).
+  auto it = spans_.upper_bound(s);
+  if (it != spans_.begin()) {
+    auto prev = std::prev(it);
+    if (prev->second.end > s) {
+      it = prev;
+    }
+  }
+  std::vector<FlatSpan> remainders;
+  while (it != spans_.end() && it->second.start < e) {
+    FlatSpan cur = it->second;
+    it = spans_.erase(it);
+    if (cur.start < s) {
+      remainders.push_back(FlatSpan{cur.start, s, cur.region_idx, cur.region_off, cur.mutability});
+    }
+    if (cur.end > e) {
+      size_t delta = static_cast<size_t>(e - cur.start);
+      remainders.push_back(FlatSpan{e, cur.end, cur.region_idx, cur.region_off + delta, cur.mutability});
+    }
+  }
+  for (const auto& rem : remainders) {
+    spans_.emplace(rem.start, rem);
+  }
+  spans_.emplace(s, FlatSpan{s, e, ridx, 0, mutability});
 }
 
 bool OverlayMap::mark_const_range(VA va, size_t size, std::string label) {
@@ -41,25 +72,43 @@ bool OverlayMap::mark_volatile_range(VA va, size_t size, std::string label) {
 }
 
 std::optional<uint8_t> OverlayMap::read_byte(VA va, MemoryMutability* out_mut) const {
-  for (auto it = regions_.rbegin(); it != regions_.rend(); ++it) {
-    if (va >= it->va && (va - it->va) < it->data.size()) {
-      if (out_mut) {
-        *out_mut = it->mutability;
-      }
-      return it->data[static_cast<size_t>(va - it->va)];
+  auto it = spans_.upper_bound(va);
+  if (it == spans_.begin()) return std::nullopt;
+  --it;
+  const FlatSpan& sp = it->second;
+  if (va >= sp.start && va < sp.end) {
+    if (out_mut) {
+      *out_mut = sp.mutability;
     }
+    return regions_[sp.region_idx].data[sp.region_off + static_cast<size_t>(va - sp.start)];
   }
   return std::nullopt;
 }
 
 std::optional<std::vector<uint8_t>> OverlayMap::read(VA va, size_t size) const {
   std::vector<uint8_t> out(size);
-  for (size_t i = 0; i < size; ++i) {
-    auto b = read_byte(va + i);
-    if (!b) {
-      return std::nullopt;
-    }
-    out[i] = *b;
+  if (size == 0) return out;
+  VA cur = va;
+  size_t remaining = size;
+  size_t dst_off = 0;
+
+  auto it = spans_.upper_bound(cur);
+  if (it == spans_.begin()) return std::nullopt;
+  --it;
+
+  while (remaining > 0) {
+    if (it == spans_.end()) return std::nullopt;
+    const FlatSpan& sp = it->second;
+    if (cur < sp.start || cur >= sp.end) return std::nullopt;
+    size_t avail = static_cast<size_t>(sp.end - cur);
+    size_t chunk = std::min(remaining, avail);
+    const auto& src = regions_[sp.region_idx].data;
+    size_t src_off = sp.region_off + static_cast<size_t>(cur - sp.start);
+    std::memcpy(out.data() + dst_off, src.data() + src_off, chunk);
+    cur += chunk;
+    dst_off += chunk;
+    remaining -= chunk;
+    ++it;
   }
   return out;
 }
@@ -83,37 +132,52 @@ std::optional<uint64_t> OverlayMap::read_const_uint(VA va, size_t width) const {
   if (width != 1 && width != 2 && width != 4 && width != 8) {
     return std::nullopt;
   }
-  uint64_t val = 0;
-  for (size_t i = 0; i < width; ++i) {
-    MemoryMutability mut = MemoryMutability::Mutable;
-    auto b = read_byte(va + i, &mut);
-    if (!b || mut != MemoryMutability::Constant) {
-      return std::nullopt;
-    }
-    val |= (static_cast<uint64_t>(*b) << (8 * i));
+  if (!is_constant(va, width)) {
+    return std::nullopt;
   }
-  return val;
+  return read_uint(va, width);
 }
 
 bool OverlayMap::is_constant(VA va, size_t size) const {
   if (size == 0) {
     return false;
   }
-  for (size_t i = 0; i < size; ++i) {
-    MemoryMutability mut = MemoryMutability::Mutable;
-    auto b = read_byte(va + i, &mut);
-    if (!b || mut != MemoryMutability::Constant) {
+  VA cur = va;
+  size_t remaining = size;
+  auto it = spans_.upper_bound(cur);
+  if (it == spans_.begin()) return false;
+  --it;
+  while (remaining > 0) {
+    if (it == spans_.end()) return false;
+    const FlatSpan& sp = it->second;
+    if (cur < sp.start || cur >= sp.end || sp.mutability != MemoryMutability::Constant) {
       return false;
     }
+    size_t avail = static_cast<size_t>(sp.end - cur);
+    size_t chunk = std::min(remaining, avail);
+    cur += chunk;
+    remaining -= chunk;
+    ++it;
   }
   return true;
 }
 
 bool OverlayMap::is_mapped(VA va, size_t size) const {
-  for (size_t i = 0; i < size; ++i) {
-    if (!read_byte(va + i).has_value()) {
-      return false;
-    }
+  if (size == 0) return true;
+  VA cur = va;
+  size_t remaining = size;
+  auto it = spans_.upper_bound(cur);
+  if (it == spans_.begin()) return false;
+  --it;
+  while (remaining > 0) {
+    if (it == spans_.end()) return false;
+    const FlatSpan& sp = it->second;
+    if (cur < sp.start || cur >= sp.end) return false;
+    size_t avail = static_cast<size_t>(sp.end - cur);
+    size_t chunk = std::min(remaining, avail);
+    cur += chunk;
+    remaining -= chunk;
+    ++it;
   }
   return true;
 }

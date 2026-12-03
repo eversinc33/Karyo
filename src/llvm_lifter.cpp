@@ -533,63 +533,85 @@ uint32_t LiftedModule::cleanup_partial_regs() {
   using namespace llvm::PatternMatch;
   uint32_t simplified = 0;
 
-  bool changed = true;
-  while (changed) {
-    changed = false;
-    for (auto& F : *mod_) {
-      if (F.isDeclaration()) continue;
-      for (auto& BB : F) {
-        for (auto it = BB.begin(); it != BB.end();) {
-          llvm::Instruction& I = *it++;
-          llvm::IRBuilder<> B(&I);
+  std::deque<llvm::Instruction*> worklist;
+  std::unordered_set<llvm::Instruction*> in_wl;
+  auto push_inst = [&](llvm::Instruction* inst) {
+    if (inst && in_wl.insert(inst).second) {
+      worklist.push_back(inst);
+    }
+  };
 
-          // Pattern 1: trunc_iM(or(and(X, C_mask), Z)) where low M bits of C_mask are 0 -> trunc_iM(Z)
-          if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(&I)) {
-            unsigned dst_bits = tr->getDestTy()->getIntegerBitWidth();
-            llvm::Value *x = nullptr, *z = nullptr;
-            const llvm::APInt* c_mask = nullptr;
-            llvm::Value* src = tr->getOperand(0);
-            if ((match(src, m_Or(m_And(m_Value(x), m_APInt(c_mask)), m_Value(z))) ||
-                 match(src, m_Or(m_Value(z), m_And(m_Value(x), m_APInt(c_mask))))) &&
-                c_mask->trunc(dst_bits).isZero()) {
-              llvm::Value* rep = B.CreateTruncOrBitCast(z, tr->getDestTy());
-              I.replaceAllUsesWith(rep);
-              I.eraseFromParent();
-              ++simplified;
-              changed = true;
-              continue;
+  for (auto& F : *mod_) {
+    if (F.isDeclaration()) continue;
+    for (auto& BB : F) {
+      for (auto& I : BB) {
+        if (llvm::isa<llvm::TruncInst>(&I) ||
+            (llvm::isa<llvm::BinaryOperator>(&I) && I.getOpcode() == llvm::Instruction::Or)) {
+          push_inst(&I);
+        }
+      }
+    }
+  }
+
+  while (!worklist.empty()) {
+    llvm::Instruction* I = worklist.front();
+    worklist.pop_front();
+    in_wl.erase(I);
+
+    llvm::IRBuilder<> B(I);
+    llvm::Value* rep = nullptr;
+
+    // Pattern 1: trunc_iM(or(and(X, C_mask), Z)) where low M bits of C_mask are 0 -> trunc_iM(Z)
+    if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(I)) {
+      unsigned dst_bits = tr->getDestTy()->getIntegerBitWidth();
+      llvm::Value *x = nullptr, *z = nullptr;
+      const llvm::APInt* c_mask = nullptr;
+      llvm::Value* src = tr->getOperand(0);
+      if ((match(src, m_Or(m_And(m_Value(x), m_APInt(c_mask)), m_Value(z))) ||
+           match(src, m_Or(m_Value(z), m_And(m_Value(x), m_APInt(c_mask))))) &&
+          c_mask->trunc(dst_bits).isZero()) {
+        rep = B.CreateTruncOrBitCast(z, tr->getDestTy());
+      }
+    }
+
+    // Pattern 2: dead narrower partial write overwritten by wider partial write:
+    // or(and(or(and(X, C1), V1), C2), V2) where C2 clears all bits that ~C1 allowed V1 to set,
+    // i.e., (~C1 & C2) == 0 and V1 only touches ~C1 (verified via zext/and).
+    if (!rep) {
+      llvm::Value *inner_or = nullptr, *v2 = nullptr;
+      const llvm::APInt* c2 = nullptr;
+      if (match(I, m_c_Or(m_And(m_Value(inner_or), m_APInt(c2)), m_Value(v2)))) {
+        llvm::Value *x = nullptr, *v1 = nullptr, *v1_inner = nullptr;
+        const llvm::APInt* c1 = nullptr;
+        if (match(inner_or, m_c_Or(m_And(m_Value(x), m_APInt(c1)), m_Value(v1)))) {
+          llvm::APInt written1 = ~(*c1);
+          bool v1_bounded = false;
+          if (match(v1, m_ZExt(m_Value(v1_inner)))) {
+            unsigned w = v1_inner->getType()->getIntegerBitWidth();
+            if (w < c1->getBitWidth() && llvm::APInt::getLowBitsSet(c1->getBitWidth(), w).isSubsetOf(written1)) {
+              v1_bounded = true;
             }
           }
-
-          // Pattern 2: dead narrower partial write overwritten by wider partial write:
-          // or(and(or(and(X, C1), V1), C2), V2) where C2 clears all bits that ~C1 allowed V1 to set,
-          // i.e., (~C1 & C2) == 0 and V1 only touches ~C1 (verified via zext/and).
-          llvm::Value *inner_or = nullptr, *v2 = nullptr;
-          const llvm::APInt* c2 = nullptr;
-          if (match(&I, m_c_Or(m_And(m_Value(inner_or), m_APInt(c2)), m_Value(v2)))) {
-            llvm::Value *x = nullptr, *v1 = nullptr, *v1_inner = nullptr;
-            const llvm::APInt* c1 = nullptr;
-            if (match(inner_or, m_c_Or(m_And(m_Value(x), m_APInt(c1)), m_Value(v1)))) {
-              llvm::APInt written1 = ~(*c1);
-              bool v1_bounded = false;
-              if (match(v1, m_ZExt(m_Value(v1_inner)))) {
-                unsigned w = v1_inner->getType()->getIntegerBitWidth();
-                if (w < c1->getBitWidth() && llvm::APInt::getLowBitsSet(c1->getBitWidth(), w).isSubsetOf(written1)) {
-                  v1_bounded = true;
-                }
-              }
-              if (v1_bounded && (written1 & (*c2)).isZero()) {
-                llvm::Value* new_and = B.CreateAnd(x, llvm::ConstantInt::get(I.getType(), *c2));
-                llvm::Value* rep = B.CreateOr(new_and, v2);
-                I.replaceAllUsesWith(rep);
-                I.eraseFromParent();
-                ++simplified;
-                changed = true;
-              }
-            }
+          if (v1_bounded && (written1 & (*c2)).isZero()) {
+            llvm::Value* new_and = B.CreateAnd(x, llvm::ConstantInt::get(I->getType(), *c2));
+            rep = B.CreateOr(new_and, v2);
           }
         }
       }
+    }
+
+    if (rep) {
+      for (llvm::User* u : I->users()) {
+        if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u)) {
+          push_inst(ui);
+        }
+      }
+      if (auto* ri = llvm::dyn_cast<llvm::Instruction>(rep)) {
+        push_inst(ri);
+      }
+      I->replaceAllUsesWith(rep);
+      I->eraseFromParent();
+      ++simplified;
     }
   }
   return simplified;
@@ -618,6 +640,23 @@ std::vector<DispatcherInfo> LiftedModule::find_dispatchers() const {
 
 uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const OverlayMap* overlay) {
   uint32_t total_bypassed = 0;
+
+  // Hoist PassBuilder + analysis managers once so repeated specialization iterations
+  // reuse the parsed cleanup pipeline instead of rebuilding LLVM pass infrastructure.
+  llvm::PassBuilder PB;
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+  llvm::ModulePassManager cleanup_mpm;
+  if (auto err = PB.parsePassPipeline(cleanup_mpm, "function(mem2reg,simplifycfg,instcombine,adce)")) {
+    llvm::consumeError(std::move(err));
+  }
 
   for (auto& F : *mod_) {
     if (F.isDeclaration()) continue;
@@ -1427,7 +1466,11 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
       }
 
       llvm::EliminateUnreachableBlocks(F);
-      run_passes("mem2reg,simplifycfg,instcombine,adce");
+      MAM.clear();
+      FAM.clear();
+      LAM.clear();
+      CGAM.clear();
+      cleanup_mpm.run(*mod_, MAM);
     }
   }
 
@@ -1453,146 +1496,169 @@ uint32_t LiftedModule::simplify_mba() {
     return false;
   };
 
-  bool changed = true;
-  while (changed) {
-    changed = false;
-    for (auto& F : *mod_) {
-      if (F.isDeclaration()) continue;
-      for (auto& BB : F) {
-        for (auto it = BB.begin(); it != BB.end();) {
-          llvm::Instruction& I = *it++;
-          llvm::Value *lhs = nullptr, *rhs = nullptr;
-          llvm::Value* replacement = nullptr;
-          llvm::IRBuilder<> B(&I);
+  std::deque<llvm::Instruction*> worklist;
+  std::unordered_set<llvm::Instruction*> in_wl;
+  auto push_inst = [&](llvm::Instruction* inst) {
+    if (!inst) return;
+    if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+      unsigned opc = bo->getOpcode();
+      if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Xor ||
+          opc == llvm::Instruction::Or || opc == llvm::Instruction::And) {
+        if (in_wl.insert(inst).second) {
+          worklist.push_back(inst);
+        }
+      }
+    }
+  };
 
-          // Pattern 1 & 2: associative add-tree matching (resilient to LLVM Reassociate/-O2)
-          // Handles (x ^ y) + ... + 2*(x & y) -> (x + y) + ...
-          // and     (x | y) + ... + (x & y)   -> (x + y) + ...
-          if (llvm::isa<llvm::BinaryOperator>(&I) && I.getOpcode() == llvm::Instruction::Add) {
-            std::vector<llvm::Value*> terms;
-            std::function<void(llvm::Value*, bool)> collect = [&](llvm::Value* v, bool is_root) {
-              if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
-                if (bo->getOpcode() == llvm::Instruction::Add && (is_root || bo->hasOneUse())) {
-                  collect(bo->getOperand(0), false);
-                  collect(bo->getOperand(1), false);
-                  return;
-                }
-              }
-              terms.push_back(v);
-            };
-            collect(&I, true);
+  for (auto& F : *mod_) {
+    if (F.isDeclaration()) continue;
+    for (auto& BB : F) {
+      for (auto& I : BB) {
+        push_inst(&I);
+      }
+    }
+  }
 
-            bool matched_pair = false;
-            for (size_t i = 0; i < terms.size() && !matched_pair; ++i) {
-              for (size_t j = 0; j < terms.size() && !matched_pair; ++j) {
-                if (i == j) continue;
-                llvm::Value *x = nullptr, *y = nullptr, *inner = nullptr, *a = nullptr, *b = nullptr;
-                bool is_xor_2and = match(terms[i], m_Xor(m_Value(x), m_Value(y))) && match_2x(terms[j], inner) &&
-                                   match(inner, m_And(m_Value(a), m_Value(b))) && same_pair(x, y, a, b);
-                bool is_or_and = !is_xor_2and && match(terms[i], m_Or(m_Value(x), m_Value(y))) &&
-                                 match(terms[j], m_And(m_Value(a), m_Value(b))) && same_pair(x, y, a, b);
-                if (is_xor_2and || is_or_and) {
-                  llvm::Value* acc = B.CreateAdd(x, y);
-                  for (size_t k = 0; k < terms.size(); ++k) {
-                    if (k == i || k == j) continue;
-                    acc = B.CreateAdd(acc, terms[k]);
-                  }
-                  replacement = acc;
-                  matched_pair = true;
-                }
-              }
-            }
+  while (!worklist.empty()) {
+    llvm::Instruction* I = worklist.front();
+    worklist.pop_front();
+    in_wl.erase(I);
+
+    llvm::Value *lhs = nullptr, *rhs = nullptr;
+    llvm::Value* replacement = nullptr;
+    llvm::IRBuilder<> B(I);
+
+    // Pattern 1 & 2: associative add-tree matching (resilient to LLVM Reassociate/-O2)
+    // Handles (x ^ y) + ... + 2*(x & y) -> (x + y) + ...
+    // and     (x | y) + ... + (x & y)   -> (x + y) + ...
+    if (llvm::isa<llvm::BinaryOperator>(I) && I->getOpcode() == llvm::Instruction::Add) {
+      std::vector<llvm::Value*> terms;
+      std::function<void(llvm::Value*, bool)> collect = [&](llvm::Value* v, bool is_root) {
+        if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+          if (bo->getOpcode() == llvm::Instruction::Add && (is_root || bo->hasOneUse())) {
+            collect(bo->getOperand(0), false);
+            collect(bo->getOperand(1), false);
+            return;
           }
+        }
+        terms.push_back(v);
+      };
+      collect(I, true);
 
-          // Pattern 3: sub-based linear MBA identities
-          if (!replacement && match(&I, m_Sub(m_Value(lhs), m_Value(rhs)))) {
-            llvm::Value *x = nullptr, *y = nullptr, *inner = nullptr, *a = nullptr, *b = nullptr;
-            // (x | y) - (x & y) == x ^ y
-            if (match(lhs, m_Or(m_Value(x), m_Value(y))) && match(rhs, m_And(m_Value(a), m_Value(b))) &&
-                same_pair(x, y, a, b)) {
-              replacement = B.CreateXor(x, y);
+      bool matched_pair = false;
+      for (size_t i = 0; i < terms.size() && !matched_pair; ++i) {
+        for (size_t j = 0; j < terms.size() && !matched_pair; ++j) {
+          if (i == j) continue;
+          llvm::Value *x = nullptr, *y = nullptr, *inner = nullptr, *a = nullptr, *b = nullptr;
+          bool is_xor_2and = match(terms[i], m_Xor(m_Value(x), m_Value(y))) && match_2x(terms[j], inner) &&
+                             match(inner, m_And(m_Value(a), m_Value(b))) && same_pair(x, y, a, b);
+          bool is_or_and = !is_xor_2and && match(terms[i], m_Or(m_Value(x), m_Value(y))) &&
+                           match(terms[j], m_And(m_Value(a), m_Value(b))) && same_pair(x, y, a, b);
+          if (is_xor_2and || is_or_and) {
+            llvm::Value* acc = B.CreateAdd(x, y);
+            for (size_t k = 0; k < terms.size(); ++k) {
+              if (k == i || k == j) continue;
+              acc = B.CreateAdd(acc, terms[k]);
             }
-            // 2*(x | y) - (x ^ y) == x + y
-            else if (match_2x(lhs, inner) && match(inner, m_Or(m_Value(x), m_Value(y))) &&
-                     match(rhs, m_Xor(m_Value(a), m_Value(b))) && same_pair(x, y, a, b)) {
-              replacement = B.CreateAdd(x, y);
-            }
-            // (x + y) - 2*(x & y) == x ^ y
-            else if (match(lhs, m_Add(m_Value(x), m_Value(y))) && match_2x(rhs, inner) &&
-                     match(inner, m_And(m_Value(a), m_Value(b))) && same_pair(x, y, a, b)) {
-              replacement = B.CreateXor(x, y);
-            }
-            // (x ^ y) - 2*(~x & y) == x - y
-            else if (match(lhs, m_Xor(m_Value(x), m_Value(y))) && match_2x(rhs, inner) &&
-                     match(inner, m_c_And(m_Not(m_Value(a)), m_Value(b))) && same_pair(x, y, a, b)) {
-              replacement = B.CreateSub(a, b);
-            }
-          }
-
-          // Pattern 4: Disjoint-OR / XOR & two's-complement mask identities
-          // 4a. ((x & c2) | c3) ^ (x & c1) -> (x & (c1 ^ c2)) ^ c3  when (c2 & c3) == 0
-          if (!replacement && llvm::isa<llvm::BinaryOperator>(&I) && I.getOpcode() == llvm::Instruction::Xor) {
-            llvm::Value *op0 = I.getOperand(0), *op1 = I.getOperand(1);
-            const llvm::APInt *c1 = nullptr, *c2 = nullptr;
-            // Also fold (v ^ c1) ^ c2 -> v ^ (c1 ^ c2)
-            llvm::Value* v_inner = nullptr;
-            if (match(op0, m_Xor(m_Value(v_inner), m_APInt(c1))) && match(op1, m_APInt(c2))) {
-              replacement = B.CreateXor(v_inner, llvm::ConstantInt::get(I.getType(), *c1 ^ *c2));
-            } else {
-              auto try_or_xor = [&](llvm::Value* or_side, llvm::Value* and_side) -> llvm::Value* {
-                llvm::Value *x1 = nullptr, *x2 = nullptr;
-                const llvm::APInt *m1 = nullptr, *m2 = nullptr, *k3 = nullptr;
-                if (match(or_side, m_c_Or(m_And(m_Value(x2), m_APInt(m2)), m_APInt(k3))) &&
-                    match(and_side, m_And(m_Value(x1), m_APInt(m1))) && x1 == x2 && (*m2 & *k3).isZero()) {
-                  llvm::Value* merged_and = B.CreateAnd(x1, llvm::ConstantInt::get(I.getType(), *m1 ^ *m2));
-                  return B.CreateXor(merged_and, llvm::ConstantInt::get(I.getType(), *k3));
-                }
-                return nullptr;
-              };
-              replacement = try_or_xor(op0, op1);
-              if (!replacement) replacement = try_or_xor(op1, op0);
-            }
-          }
-
-          // 4b. ((x & m) ^ c1) | c2 -> (x & m) ^ (c1 | c2)  when (m & c2) == 0
-          if (!replacement && llvm::isa<llvm::BinaryOperator>(&I) && I.getOpcode() == llvm::Instruction::Or) {
-            llvm::Value* x = nullptr;
-            const llvm::APInt *m = nullptr, *c1 = nullptr, *c2 = nullptr;
-            if (match(&I, m_c_Or(m_Xor(m_And(m_Value(x), m_APInt(m)), m_APInt(c1)), m_APInt(c2))) &&
-                (*m & *c2).isZero()) {
-              llvm::Value* xm = B.CreateAnd(x, llvm::ConstantInt::get(I.getType(), *m));
-              replacement = B.CreateXor(xm, llvm::ConstantInt::get(I.getType(), *c1 | *c2));
-            }
-          }
-
-          // 4c. ((c - y) & m) -> (((y + ~c) & m) ^ m) when c < 0 (VMProtect NOR/NAND ~add idiom)
-          // and (((z & mask2) + k) & m) -> ((z + k) & m) when ~mask2 = 2^b - 1 and (k & ~mask2) == 0 && (m & ~mask2) ==
-          // 0
-          if (!replacement && llvm::isa<llvm::BinaryOperator>(&I) && I.getOpcode() == llvm::Instruction::And) {
-            llvm::Value *y = nullptr, *z = nullptr;
-            const llvm::APInt *c = nullptr, *m = nullptr, *mask2 = nullptr, *k = nullptr;
-            if (match(&I, m_And(m_Sub(m_APInt(c), m_Value(y)), m_APInt(m))) && c->isNegative()) {
-              llvm::APInt not_c = ~(*c);
-              llvm::Value* add_v = B.CreateAdd(y, llvm::ConstantInt::get(I.getType(), not_c));
-              llvm::Value* masked = B.CreateAnd(add_v, llvm::ConstantInt::get(I.getType(), *m));
-              replacement = B.CreateXor(masked, llvm::ConstantInt::get(I.getType(), *m));
-            } else if (match(&I, m_And(m_Add(m_And(m_Value(z), m_APInt(mask2)), m_APInt(k)), m_APInt(m)))) {
-              llvm::APInt inv_m2 = ~(*mask2);
-              if ((inv_m2 + 1).isPowerOf2() && (*k & inv_m2).isZero() && (*m & inv_m2).isZero()) {
-                llvm::Value* add_v = B.CreateAdd(z, llvm::ConstantInt::get(I.getType(), *k));
-                replacement = B.CreateAnd(add_v, llvm::ConstantInt::get(I.getType(), *m));
-              }
-            }
-          }
-
-          if (replacement) {
-            I.replaceAllUsesWith(replacement);
-            I.eraseFromParent();
-            ++total;
-            changed = true;
+            replacement = acc;
+            matched_pair = true;
           }
         }
       }
+    }
+
+    // Pattern 3: sub-based linear MBA identities
+    if (!replacement && match(I, m_Sub(m_Value(lhs), m_Value(rhs)))) {
+      llvm::Value *x = nullptr, *y = nullptr, *inner = nullptr, *a = nullptr, *b = nullptr;
+      // (x | y) - (x & y) == x ^ y
+      if (match(lhs, m_Or(m_Value(x), m_Value(y))) && match(rhs, m_And(m_Value(a), m_Value(b))) &&
+          same_pair(x, y, a, b)) {
+        replacement = B.CreateXor(x, y);
+      }
+      // 2*(x | y) - (x ^ y) == x + y
+      else if (match_2x(lhs, inner) && match(inner, m_Or(m_Value(x), m_Value(y))) &&
+               match(rhs, m_Xor(m_Value(a), m_Value(b))) && same_pair(x, y, a, b)) {
+        replacement = B.CreateAdd(x, y);
+      }
+      // (x + y) - 2*(x & y) == x ^ y
+      else if (match(lhs, m_Add(m_Value(x), m_Value(y))) && match_2x(rhs, inner) &&
+               match(inner, m_And(m_Value(a), m_Value(b))) && same_pair(x, y, a, b)) {
+        replacement = B.CreateXor(x, y);
+      }
+      // (x ^ y) - 2*(~x & y) == x - y
+      else if (match(lhs, m_Xor(m_Value(x), m_Value(y))) && match_2x(rhs, inner) &&
+               match(inner, m_c_And(m_Not(m_Value(a)), m_Value(b))) && same_pair(x, y, a, b)) {
+        replacement = B.CreateSub(a, b);
+      }
+    }
+
+    // Pattern 4: Disjoint-OR / XOR & two's-complement mask identities
+    // 4a. ((x & c2) | c3) ^ (x & c1) -> (x & (c1 ^ c2)) ^ c3  when (c2 & c3) == 0
+    if (!replacement && llvm::isa<llvm::BinaryOperator>(I) && I->getOpcode() == llvm::Instruction::Xor) {
+      llvm::Value *op0 = I->getOperand(0), *op1 = I->getOperand(1);
+      const llvm::APInt *c1 = nullptr, *c2 = nullptr;
+      // Also fold (v ^ c1) ^ c2 -> v ^ (c1 ^ c2)
+      llvm::Value* v_inner = nullptr;
+      if (match(op0, m_Xor(m_Value(v_inner), m_APInt(c1))) && match(op1, m_APInt(c2))) {
+        replacement = B.CreateXor(v_inner, llvm::ConstantInt::get(I->getType(), *c1 ^ *c2));
+      } else {
+        auto try_or_xor = [&](llvm::Value* or_side, llvm::Value* and_side) -> llvm::Value* {
+          llvm::Value *x1 = nullptr, *x2 = nullptr;
+          const llvm::APInt *m1 = nullptr, *m2 = nullptr, *k3 = nullptr;
+          if (match(or_side, m_c_Or(m_And(m_Value(x2), m_APInt(m2)), m_APInt(k3))) &&
+              match(and_side, m_And(m_Value(x1), m_APInt(m1))) && x1 == x2 && (*m2 & *k3).isZero()) {
+            llvm::Value* merged_and = B.CreateAnd(x1, llvm::ConstantInt::get(I->getType(), *m1 ^ *m2));
+            return B.CreateXor(merged_and, llvm::ConstantInt::get(I->getType(), *k3));
+          }
+          return nullptr;
+        };
+        replacement = try_or_xor(op0, op1);
+        if (!replacement) replacement = try_or_xor(op1, op0);
+      }
+    }
+
+    // 4b. ((x & m) ^ c1) | c2 -> (x & m) ^ (c1 | c2)  when (m & c2) == 0
+    if (!replacement && llvm::isa<llvm::BinaryOperator>(I) && I->getOpcode() == llvm::Instruction::Or) {
+      llvm::Value* x = nullptr;
+      const llvm::APInt *m = nullptr, *c1 = nullptr, *c2 = nullptr;
+      if (match(I, m_c_Or(m_Xor(m_And(m_Value(x), m_APInt(m)), m_APInt(c1)), m_APInt(c2))) && (*m & *c2).isZero()) {
+        llvm::Value* xm = B.CreateAnd(x, llvm::ConstantInt::get(I->getType(), *m));
+        replacement = B.CreateXor(xm, llvm::ConstantInt::get(I->getType(), *c1 | *c2));
+      }
+    }
+
+    // 4c. ((c - y) & m) -> (((y + ~c) & m) ^ m) when c < 0 (VMProtect NOR/NAND ~add idiom)
+    // and (((z & mask2) + k) & m) -> ((z + k) & m) when ~mask2 = 2^b - 1 and (k & ~mask2) == 0 && (m & ~mask2) == 0
+    if (!replacement && llvm::isa<llvm::BinaryOperator>(I) && I->getOpcode() == llvm::Instruction::And) {
+      llvm::Value *y = nullptr, *z = nullptr;
+      const llvm::APInt *c = nullptr, *m = nullptr, *mask2 = nullptr, *k = nullptr;
+      if (match(I, m_And(m_Sub(m_APInt(c), m_Value(y)), m_APInt(m))) && c->isNegative()) {
+        llvm::APInt not_c = ~(*c);
+        llvm::Value* add_v = B.CreateAdd(y, llvm::ConstantInt::get(I->getType(), not_c));
+        llvm::Value* masked = B.CreateAnd(add_v, llvm::ConstantInt::get(I->getType(), *m));
+        replacement = B.CreateXor(masked, llvm::ConstantInt::get(I->getType(), *m));
+      } else if (match(I, m_And(m_Add(m_And(m_Value(z), m_APInt(mask2)), m_APInt(k)), m_APInt(m)))) {
+        llvm::APInt inv_m2 = ~(*mask2);
+        if ((inv_m2 + 1).isPowerOf2() && (*k & inv_m2).isZero() && (*m & inv_m2).isZero()) {
+          llvm::Value* add_v = B.CreateAdd(z, llvm::ConstantInt::get(I->getType(), *k));
+          replacement = B.CreateAnd(add_v, llvm::ConstantInt::get(I->getType(), *m));
+        }
+      }
+    }
+
+    if (replacement) {
+      for (llvm::User* u : I->users()) {
+        if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u)) {
+          push_inst(ui);
+        }
+      }
+      if (auto* ri = llvm::dyn_cast<llvm::Instruction>(replacement)) {
+        push_inst(ri);
+      }
+      I->replaceAllUsesWith(replacement);
+      I->eraseFromParent();
+      ++total;
     }
   }
   return total;
