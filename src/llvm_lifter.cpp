@@ -3695,6 +3695,113 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
             break;
           }
 
+          case ghidra::CPUI_FLOAT_INT2FLOAT:
+          case ghidra::CPUI_FLOAT_FLOAT2FLOAT:
+          case ghidra::CPUI_FLOAT_TRUNC:
+          case ghidra::CPUI_FLOAT_ADD:
+          case ghidra::CPUI_FLOAT_SUB:
+          case ghidra::CPUI_FLOAT_MULT:
+          case ghidra::CPUI_FLOAT_DIV:
+          case ghidra::CPUI_FLOAT_NEG:
+          case ghidra::CPUI_FLOAT_ABS:
+          case ghidra::CPUI_FLOAT_SQRT:
+          case ghidra::CPUI_FLOAT_EQUAL:
+          case ghidra::CPUI_FLOAT_NOTEQUAL:
+          case ghidra::CPUI_FLOAT_LESS:
+          case ghidra::CPUI_FLOAT_LESSEQUAL:
+          case ghidra::CPUI_FLOAT_NAN: {
+            auto fp_ty_for = [&](uint32_t sz_bytes) -> llvm::Type* {
+              if (sz_bytes == 4) return llvm::Type::getFloatTy(ctx);
+              if (sz_bytes == 8) return llvm::Type::getDoubleTy(ctx);
+              return nullptr;
+            };
+            bool handled_fp = false;
+            if (op.output.has_value() && !op.inputs.empty()) {
+              llvm::Type* out_int_ty = llvm::Type::getIntNTy(ctx, op.output->size * 8);
+              if (opc == ghidra::CPUI_FLOAT_INT2FLOAT) {
+                if (llvm::Type* fty = fp_ty_for(op.output->size)) {
+                  llvm::Value* iv = read_varnode(op.inputs[0]);
+                  llvm::Value* fv = builder.CreateSIToFP(iv, fty);
+                  write_varnode(*op.output, builder.CreateBitCast(fv, out_int_ty));
+                  handled_fp = true;
+                }
+              } else if (opc == ghidra::CPUI_FLOAT_FLOAT2FLOAT) {
+                llvm::Type* src_fty = fp_ty_for(op.inputs[0].size);
+                llvm::Type* dst_fty = fp_ty_for(op.output->size);
+                if (src_fty && dst_fty) {
+                  llvm::Value* sf = builder.CreateBitCast(read_varnode(op.inputs[0]), src_fty);
+                  llvm::Value* df = (op.output->size > op.inputs[0].size)   ? builder.CreateFPExt(sf, dst_fty)
+                                    : (op.output->size < op.inputs[0].size) ? builder.CreateFPTrunc(sf, dst_fty)
+                                                                            : sf;
+                  write_varnode(*op.output, builder.CreateBitCast(df, out_int_ty));
+                  handled_fp = true;
+                }
+              } else if (opc == ghidra::CPUI_FLOAT_TRUNC) {
+                if (llvm::Type* src_fty = fp_ty_for(op.inputs[0].size)) {
+                  llvm::Value* sf = builder.CreateBitCast(read_varnode(op.inputs[0]), src_fty);
+                  write_varnode(*op.output, builder.CreateFPToSI(sf, out_int_ty));
+                  handled_fp = true;
+                }
+              } else if (opc == ghidra::CPUI_FLOAT_ADD || opc == ghidra::CPUI_FLOAT_SUB ||
+                         opc == ghidra::CPUI_FLOAT_MULT || opc == ghidra::CPUI_FLOAT_DIV) {
+                llvm::Type* fty = fp_ty_for(op.output->size);
+                if (fty && op.inputs.size() >= 2 && op.inputs[0].size == op.output->size &&
+                    op.inputs[1].size == op.output->size) {
+                  llvm::Value* a = builder.CreateBitCast(read_varnode(op.inputs[0]), fty);
+                  llvm::Value* b = builder.CreateBitCast(read_varnode(op.inputs[1]), fty);
+                  llvm::Value* r = nullptr;
+                  if (opc == ghidra::CPUI_FLOAT_ADD) r = builder.CreateFAdd(a, b);
+                  else if (opc == ghidra::CPUI_FLOAT_SUB) r = builder.CreateFSub(a, b);
+                  else if (opc == ghidra::CPUI_FLOAT_MULT) r = builder.CreateFMul(a, b);
+                  else r = builder.CreateFDiv(a, b);
+                  write_varnode(*op.output, builder.CreateBitCast(r, out_int_ty));
+                  handled_fp = true;
+                }
+              } else if (opc == ghidra::CPUI_FLOAT_NEG || opc == ghidra::CPUI_FLOAT_ABS ||
+                         opc == ghidra::CPUI_FLOAT_SQRT) {
+                llvm::Type* fty = fp_ty_for(op.output->size);
+                if (fty && op.inputs[0].size == op.output->size) {
+                  llvm::Value* a = builder.CreateBitCast(read_varnode(op.inputs[0]), fty);
+                  llvm::Value* r = nullptr;
+                  if (opc == ghidra::CPUI_FLOAT_NEG) {
+                    r = builder.CreateFNeg(a);
+                  } else if (opc == ghidra::CPUI_FLOAT_ABS) {
+                    auto* fn_abs = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::fabs, {fty});
+                    r = builder.CreateCall(fn_abs, {a});
+                  } else {
+                    auto* fn_sqrt = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::sqrt, {fty});
+                    r = builder.CreateCall(fn_sqrt, {a});
+                  }
+                  write_varnode(*op.output, builder.CreateBitCast(r, out_int_ty));
+                  handled_fp = true;
+                }
+              } else if (opc == ghidra::CPUI_FLOAT_NAN) {
+                if (llvm::Type* fty = fp_ty_for(op.inputs[0].size)) {
+                  llvm::Value* a = builder.CreateBitCast(read_varnode(op.inputs[0]), fty);
+                  llvm::Value* c = builder.CreateFCmpUNO(a, a);
+                  write_varnode(*op.output, builder.CreateZExt(c, out_int_ty));
+                  handled_fp = true;
+                }
+              } else {
+                // FLOAT_EQUAL / FLOAT_NOTEQUAL / FLOAT_LESS / FLOAT_LESSEQUAL
+                llvm::Type* fty = fp_ty_for(op.inputs[0].size);
+                if (fty && op.inputs.size() >= 2 && op.inputs[1].size == op.inputs[0].size) {
+                  llvm::Value* a = builder.CreateBitCast(read_varnode(op.inputs[0]), fty);
+                  llvm::Value* b = builder.CreateBitCast(read_varnode(op.inputs[1]), fty);
+                  llvm::Value* c = nullptr;
+                  if (opc == ghidra::CPUI_FLOAT_EQUAL) c = builder.CreateFCmpOEQ(a, b);
+                  else if (opc == ghidra::CPUI_FLOAT_NOTEQUAL) c = builder.CreateFCmpUNE(a, b);
+                  else if (opc == ghidra::CPUI_FLOAT_LESS) c = builder.CreateFCmpOLT(a, b);
+                  else c = builder.CreateFCmpOLE(a, b);
+                  write_varnode(*op.output, builder.CreateZExt(c, out_int_ty));
+                  handled_fp = true;
+                }
+              }
+            }
+            if (handled_fp) break;
+            [[fallthrough]];
+          }
+
           default: {
             // Unsupported/rare P-Code op (e.g. exotic x87 float): emit named intrinsic placeholder
             std::string uname = std::string("karyo.pcode.") + SleighEngine::opcode_name(op.opcode);

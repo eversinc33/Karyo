@@ -4,6 +4,7 @@
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/pe_patcher.hpp>
+#include <karyo/z3_engine.hpp>
 
 #include <Zydis/Zydis.h>
 
@@ -31,7 +32,9 @@ using namespace karyo;
 std::vector<uint8_t> build_pe64_template() {
   constexpr uint32_t kTextRawOff = 0x200;
   constexpr uint32_t kTextSize = 0x1000;
-  std::vector<uint8_t> pe(kTextRawOff + kTextSize, 0);
+  constexpr uint32_t kRdataRawOff = kTextRawOff + kTextSize;
+  constexpr uint32_t kRdataSize = 0x200;
+  std::vector<uint8_t> pe(kRdataRawOff + kRdataSize, 0);
 
   auto wr16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
   auto wr32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
@@ -45,7 +48,7 @@ std::vector<uint8_t> build_pe64_template() {
   pe[off + 0] = 'P';
   pe[off + 1] = 'E';
   wr16(off + 4, 0x8664);  // AMD64
-  wr16(off + 6, 1);
+  wr16(off + 6, 2);       // .text + .rdata
   wr16(off + 20, 0xF0);
   wr16(off + 22, 0x0022);
 
@@ -59,7 +62,7 @@ std::vector<uint8_t> build_pe64_template() {
   wr32(opt + 36, 0x200);
   wr16(opt + 40, 6);
   wr16(opt + 48, 6);
-  wr32(opt + 56, 0x2000);
+  wr32(opt + 56, 0x3000);
   wr32(opt + 60, 0x200);
   wr16(opt + 68, 3);
   wr64(opt + 72, 0x100000);
@@ -76,14 +79,27 @@ std::vector<uint8_t> build_pe64_template() {
   wr32(sh + 20, kTextRawOff);
   wr32(sh + 36, 0x60000020);
 
+  size_t sh2 = sh + 40;
+  std::memcpy(pe.data() + sh2, ".rdata", 6);
+  wr32(sh2 + 8, kRdataSize);
+  wr32(sh2 + 12, 0x2000);
+  wr32(sh2 + 16, kRdataSize);
+  wr32(sh2 + 20, kRdataRawOff);
+  wr32(sh2 + 36, 0x40000040);  // CNT_INITIALIZED_DATA | MEM_READ
+
   std::memset(pe.data() + kTextRawOff, 0xCC, kTextSize);
+  for (uint32_t i = 0; i < kRdataSize; ++i) {
+    pe[kRdataRawOff + i] = static_cast<uint8_t>((i * 73u + 19u) ^ (i >> 2));
+  }
   return pe;
 }
 
 std::vector<uint8_t> build_pe32_template() {
   constexpr uint32_t kTextRawOff = 0x200;
   constexpr uint32_t kTextSize = 0x1000;
-  std::vector<uint8_t> pe(kTextRawOff + kTextSize, 0);
+  constexpr uint32_t kRdataRawOff = kTextRawOff + kTextSize;
+  constexpr uint32_t kRdataSize = 0x200;
+  std::vector<uint8_t> pe(kRdataRawOff + kRdataSize, 0);
 
   auto wr16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
   auto wr32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
@@ -96,7 +112,7 @@ std::vector<uint8_t> build_pe32_template() {
   pe[off + 0] = 'P';
   pe[off + 1] = 'E';
   wr16(off + 4, 0x014C);  // I386
-  wr16(off + 6, 1);
+  wr16(off + 6, 2);       // .text + .rdata
   wr16(off + 20, 0xE0);
   wr16(off + 22, 0x0102);
 
@@ -111,7 +127,7 @@ std::vector<uint8_t> build_pe32_template() {
   wr32(opt + 36, 0x200);
   wr16(opt + 40, 6);
   wr16(opt + 48, 6);
-  wr32(opt + 56, 0x2000);
+  wr32(opt + 56, 0x3000);
   wr32(opt + 60, 0x200);
   wr16(opt + 68, 3);
   wr32(opt + 72, 0x100000);
@@ -128,7 +144,18 @@ std::vector<uint8_t> build_pe32_template() {
   wr32(sh + 20, kTextRawOff);
   wr32(sh + 36, 0x60000020);
 
+  size_t sh2 = sh + 40;
+  std::memcpy(pe.data() + sh2, ".rdata", 6);
+  wr32(sh2 + 8, kRdataSize);
+  wr32(sh2 + 12, 0x2000);
+  wr32(sh2 + 16, kRdataSize);
+  wr32(sh2 + 20, kRdataRawOff);
+  wr32(sh2 + 36, 0x40000040);
+
   std::memset(pe.data() + kTextRawOff, 0xCC, kTextSize);
+  for (uint32_t i = 0; i < kRdataSize; ++i) {
+    pe[kRdataRawOff + i] = static_cast<uint8_t>((i * 73u + 19u) ^ (i >> 2));
+  }
   return pe;
 }
 
@@ -625,9 +652,11 @@ std::optional<BodyUnit> generate_one_simple_insn(RegPool& rp, bool has_stack_fra
   return std::nullopt;
 }
 
-// Guarded compound units: DIV, IDIV, BSF/BSR (nonzero), REP MOVSB/STOSB, and Diamond Jcc CFG!
+// Guarded compound units: DIV, IDIV, BSF/BSR, REP MOVSB/STOSB, Diamond Jcc CFG,
+// Bounded Counted Loop, Guarded Scalar FP SSE, Overlapping Stack Aliasing, Const .rdata Loads,
+// and XADD / CMPXCHG / BMI1 / BMI2 sequences!
 std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame, bool uses_xmm, bool& flags_valid) {
-  unsigned choice = static_cast<unsigned>(rp.rng() % 5);
+  unsigned choice = static_cast<unsigned>(rp.rng() % 10);
   const bool is64 = (rp.arch == Arch::X86_64);
 
   if (choice == 0) {
@@ -717,6 +746,227 @@ std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame
     return u;
   }
 
+  if (choice == 5) {
+    // Bounded counted loop (2..6 iterations) using callee-saved RBX/EBX as counter
+    // so body instructions freely mutate volatile regs without risking infinite loops.
+    uint8_t iters = static_cast<uint8_t>(2 + (rp.rng() % 5));
+    bool fv_loop = true;
+    std::vector<uint8_t> loop_body;
+    size_t n_body = 2 + (rp.rng() % 3);
+    for (size_t k = 0; k < n_body; ++k) {
+      if (auto sub = generate_one_simple_insn(rp, /*has_stack_frame=*/false, uses_xmm, fv_loop)) {
+        loop_body.insert(loop_body.end(), sub->bytes.begin(), sub->bytes.end());
+      }
+    }
+    if (loop_body.empty() || loop_body.size() > 96) return std::nullopt;
+    BodyUnit u;
+    u.bytes.push_back(0x53);  // push rbx/ebx
+    // mov ebx, iters (BB <u32>)
+    u.bytes.push_back(0xBB);
+    u.bytes.push_back(iters);
+    u.bytes.push_back(0);
+    u.bytes.push_back(0);
+    u.bytes.push_back(0);
+    size_t loop_start = u.bytes.size();
+    u.bytes.insert(u.bytes.end(), loop_body.begin(), loop_body.end());
+    // dec ebx (FF CB) + jnz rel8 (75 <delta>)
+    u.bytes.push_back(0xFF);
+    u.bytes.push_back(0xCB);
+    u.bytes.push_back(0x75);
+    int8_t rel = static_cast<int8_t>(static_cast<int>(loop_start) - static_cast<int>(u.bytes.size() + 1));
+    u.bytes.push_back(static_cast<uint8_t>(rel));
+    u.bytes.push_back(0x5B);  // pop rbx/ebx
+    u.tag = "loop_cnt";
+    flags_valid = false;
+    return u;
+  }
+
+  if (choice == 6 && uses_xmm && is64) {
+    // Guarded scalar FP SSE: convert bounded 15-bit signed ints -> double/float,
+    // run addsd/subsd/mulsd/divsd/cvtsd2ss/cvtss2sd/ucomisd, and convert back via cvttsd2si.
+    BodyUnit u;
+    // movsx r10d, ax; cvtsi2sd xmm0, r10d; movsx r11d, dx; or r11d, 1; cvtsi2sd xmm1, r11d
+    u.bytes = {
+        0x44, 0x0F, 0xBF, 0xD0,        // movsx r10d, ax
+        0xF2, 0x41, 0x0F, 0x2A, 0xC2,  // cvtsi2sd xmm0, r10d
+        0x44, 0x0F, 0xBF, 0xDA,        // movsx r11d, dx
+        0x41, 0x83, 0xCB, 0x01,        // or r11d, 1 (never 0!)
+        0xF2, 0x41, 0x0F, 0x2A, 0xCB,  // cvtsi2sd xmm1, r11d
+    };
+    unsigned fop = static_cast<unsigned>(rp.rng() % 5);
+    if (fop == 0) {
+      u.bytes.insert(u.bytes.end(), {0xF2, 0x0F, 0x58, 0xC1});  // addsd xmm0, xmm1
+      u.tag = "fp:addsd";
+    } else if (fop == 1) {
+      u.bytes.insert(u.bytes.end(), {0xF2, 0x0F, 0x5C, 0xC1});  // subsd xmm0, xmm1
+      u.tag = "fp:subsd";
+    } else if (fop == 2) {
+      u.bytes.insert(u.bytes.end(), {0xF2, 0x0F, 0x59, 0xC1});  // mulsd xmm0, xmm1
+      u.tag = "fp:mulsd";
+    } else if (fop == 3) {
+      u.bytes.insert(u.bytes.end(), {0xF2, 0x0F, 0x5E, 0xC1});  // divsd xmm0, xmm1 (xmm1 != 0)
+      u.tag = "fp:divsd";
+    } else {
+      // Round-trip double -> float -> addss -> double
+      u.bytes.insert(u.bytes.end(), {0xF2, 0x0F, 0x5A, 0xC0,    // cvtsd2ss xmm0, xmm0
+                                     0xF2, 0x0F, 0x5A, 0xC9,    // cvtsd2ss xmm1, xmm1
+                                     0xF3, 0x0F, 0x58, 0xC1,    // addss xmm0, xmm1
+                                     0xF3, 0x0F, 0x5A, 0xC0});  // cvtss2sd xmm0, xmm0
+      u.tag = "fp:cvt_addss";
+    }
+    // ucomisd xmm0, xmm1; setb al; movzx r10, al; cvttsd2si rax, xmm0; xor rax, r10
+    u.bytes.insert(u.bytes.end(), {0x66, 0x0F, 0x2E, 0xC1,        // ucomisd xmm0, xmm1
+                                   0x0F, 0x92, 0xC0,              // setb al
+                                   0x4C, 0x0F, 0xB6, 0xD0,        // movzx r10, al
+                                   0xF2, 0x48, 0x0F, 0x2C, 0xC0,  // cvttsd2si rax, xmm0
+                                   0x4C, 0x31, 0xD0});            // xor rax, r10
+    flags_valid = false;
+    return u;
+  }
+
+  if (choice == 7 && has_stack_frame) {
+    // Overlapping partial-width stack store/load aliasing (tests stack_promote & SymMemOverlay)
+    BodyUnit u;
+    if (is64) {
+      uint8_t base = static_cast<uint8_t>(rp.rng() % 0x30);
+      u.bytes = {
+          0x48,
+          0x89,
+          0x44,
+          0x24,
+          base,  // mov [rsp+base], rax
+          0x88,
+          0x4C,
+          0x24,
+          static_cast<uint8_t>(base + 1),  // mov [rsp+base+1], cl
+          0x66,
+          0x89,
+          0x54,
+          0x24,
+          static_cast<uint8_t>(base + 2),  // mov [rsp+base+2], dx
+          0x8B,
+          0x44,
+          0x24,
+          base,  // mov eax, [rsp+base]
+          0x33,
+          0x44,
+          0x24,
+          static_cast<uint8_t>(base + 1),  // xor eax, [rsp+base+1]
+      };
+      u.tag = "stack_alias64";
+    } else {
+      uint8_t base = static_cast<uint8_t>(rp.rng() % 0x14);
+      u.bytes = {
+          0x89,
+          0x44,
+          0x24,
+          base,  // mov [esp+base], eax
+          0x88,
+          0x4C,
+          0x24,
+          static_cast<uint8_t>(base + 1),  // mov [esp+base+1], cl
+          0x66,
+          0x89,
+          0x54,
+          0x24,
+          static_cast<uint8_t>(base + 2),  // mov [esp+base+2], dx
+          0x8B,
+          0x44,
+          0x24,
+          base,  // mov eax, [esp+base]
+          0x33,
+          0x44,
+          0x24,
+          static_cast<uint8_t>(base + 1),  // xor eax, [esp+base+1]
+      };
+      u.tag = "stack_alias32";
+    }
+    flags_valid = true;
+    return u;
+  }
+
+  if (choice == 8) {
+    // Indexed constant .rdata table load (tests overlay constant folding & PE relocs)
+    BodyUnit u;
+    if (is64) {
+      // mov r10d, ecx; and r10d, 0x3F; mov r11, 0x140002000; xor rax, [r11 + r10*4]
+      u.bytes = {
+          0x41, 0x89, 0xCA,                                            // mov r10d, ecx
+          0x41, 0x83, 0xE2, 0x3F,                                      // and r10d, 0x3F
+          0x49, 0xBB, 0x00, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,  // mov r11, 0x140002000
+          0x4B, 0x33, 0x04, 0x93,                                      // xor rax, [r11 + r10*4]
+      };
+      u.tag = "rdata_load64";
+    } else {
+      // mov edx, ecx; and edx, 0x3F; xor eax, [edx*4 + 0x00402000]
+      u.bytes = {
+          0x89, 0xCA,                                // mov edx, ecx
+          0x83, 0xE2, 0x3F,                          // and edx, 0x3F
+          0x33, 0x04, 0x95, 0x00, 0x20, 0x40, 0x00,  // xor eax, [edx*4 + 0x00402000]
+      };
+      u.tag = "rdata_load32";
+    }
+    flags_valid = true;
+    return u;
+  }
+
+  if (choice == 9) {
+    // Atomic RMW (XADD / CMPXCHG) & BMI1/BMI2 (ANDN, BLSI, BLSMSK, BLSR, RORX, SHLX, SHRX, SARX)
+    const ZydisMachineMode mode = is64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
+    ZydisEncoderRequest req{};
+    req.machine_mode = mode;
+    unsigned w = (is64 && (rp.rng() % 2)) ? 64 : 32;
+    unsigned sub = static_cast<unsigned>(rp.rng() % 10);
+    if (sub == 0) {
+      req.mnemonic = ZYDIS_MNEMONIC_XADD;
+      req.operand_count = 2;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_reg(w);
+    } else if (sub == 1) {
+      req.mnemonic = ZYDIS_MNEMONIC_CMPXCHG;
+      req.operand_count = 2;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_reg(w);
+    } else if (sub >= 2 && sub <= 4) {
+      static constexpr ZydisMnemonic kBmi1[] = {ZYDIS_MNEMONIC_BLSI, ZYDIS_MNEMONIC_BLSMSK, ZYDIS_MNEMONIC_BLSR};
+      req.mnemonic = kBmi1[sub - 2];
+      req.operand_count = 2;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_reg(w);
+    } else if (sub == 5) {
+      req.mnemonic = ZYDIS_MNEMONIC_RORX;
+      req.operand_count = 3;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_reg(w);
+      req.operands[2].type = ZYDIS_OPERAND_TYPE_IMMEDIATE;
+      req.operands[2].imm.u = rp.rng() % w;
+    } else {
+      static constexpr ZydisMnemonic kBmi3[] = {ZYDIS_MNEMONIC_ANDN, ZYDIS_MNEMONIC_SHLX, ZYDIS_MNEMONIC_SHRX,
+                                                ZYDIS_MNEMONIC_SARX};
+      req.mnemonic = kBmi3[(sub - 6) % 4];
+      req.operand_count = 3;
+      req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[0].reg.value = rp.pick_reg(w);
+      req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[1].reg.value = rp.pick_reg(w);
+      req.operands[2].type = ZYDIS_OPERAND_TYPE_REGISTER;
+      req.operands[2].reg.value = rp.pick_reg(w);
+    }
+    if (auto enc = encode_req(req)) {
+      flags_valid = false;
+      return BodyUnit{std::move(*enc), std::string("bmi:") + ZydisMnemonicGetString(req.mnemonic)};
+    }
+    return std::nullopt;
+  }
+
   // choice == 4 (or fallback): Self-contained multi-block diamond Jcc CFG!
   //   cmp rA, rB
   //   jcc +len(else_blk + jmp)
@@ -777,7 +1027,7 @@ GeneratedFunc generate_random_func(Arch arch, std::mt19937_64& rng, size_t min_i
   bool flags_valid = true;
 
   for (size_t i = 0; i < n; ++i) {
-    if ((rng() % 7) == 0) {
+    if ((rng() % 4) == 0) {
       if (auto u = generate_compound_unit(rp, gf.has_stack_frame, gf.uses_xmm, flags_valid)) {
         gf.body.push_back(std::move(*u));
         continue;
@@ -818,7 +1068,7 @@ struct EvalOutcome {
 };
 
 EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const std::vector<uint8_t>& code,
-                           const std::string& pipeline, bool use_concolic,
+                           const std::string& pipeline, bool use_concolic, bool verify_z3,
                            const std::vector<std::array<uint64_t, 4>>& inputs, Disassembler& disasm, LLVMLifter& lifter,
                            MicroEmulator& emu) {
   EvalOutcome res;
@@ -902,6 +1152,35 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
     return res;
   }
 
+  // Optional Z3 equivalence oracle: compare raw unoptimized lifted IR vs optimized IR
+  if (verify_z3 && !use_concolic && !pipeline.empty()) {
+    try {
+      auto cfg = disasm.build_cfg(orig_img->base_overlay(), entry_va, {}, 128);
+      LiftOptions raw_opts;
+      raw_opts.opt_pipeline = "";
+      auto raw_mod = lifter.lift_cfg(cfg, orig_img->base_overlay(), "fuzz_fn", raw_opts);
+      EquivOptions zopts;
+      zopts.overlay = &orig_img->base_overlay();
+      zopts.fuzz_rounds = 4;
+      zopts.timeout_ms = 500;
+      zopts.max_loop_iters = 4;
+      auto zres = Z3Engine::verify_equiv(*raw_mod, *mod, zopts);
+      if (zres.status == EquivStatus::CounterexampleFound) {
+        res.ok = false;
+        res.kind = "z3_counterexample";
+        res.detail = "Z3 found counterexample between raw and optimized IR: " + zres.reason;
+        res.ir_text = mod->to_ir_string();
+        return res;
+      }
+    } catch (const std::exception& e) {
+      res.ok = false;
+      res.kind = "z3_exception";
+      res.detail = e.what();
+      res.ir_text = mod->to_ir_string();
+      return res;
+    }
+  }
+
   // 3. Emit COFF + patch in-memory PE
   std::vector<uint8_t> patched_pe_bytes;
   try {
@@ -961,15 +1240,17 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
 }
 
 GeneratedFunc shrink_func(Arch arch, const std::vector<uint8_t>& pe_tmpl, GeneratedFunc gf, const std::string& pipeline,
-                          bool use_concolic, const std::vector<std::array<uint64_t, 4>>& inputs, Disassembler& disasm,
-                          LLVMLifter& lifter, MicroEmulator& emu, const std::string& target_kind) {
+                          bool use_concolic, bool verify_z3, const std::vector<std::array<uint64_t, 4>>& inputs,
+                          Disassembler& disasm, LLVMLifter& lifter, MicroEmulator& emu,
+                          const std::string& target_kind) {
   bool progress = true;
   while (progress && gf.body.size() > 1) {
     progress = false;
     for (size_t i = 0; i < gf.body.size(); ++i) {
       GeneratedFunc cand = gf;
       cand.body.erase(cand.body.begin() + static_cast<ptrdiff_t>(i));
-      auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, inputs, disasm, lifter, emu);
+      auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, verify_z3, inputs, disasm,
+                               lifter, emu);
       if (!ev.ok && ev.kind == target_kind) {
         gf = std::move(cand);
         progress = true;
@@ -980,7 +1261,8 @@ GeneratedFunc shrink_func(Arch arch, const std::vector<uint8_t>& pe_tmpl, Genera
   if (gf.has_stack_frame) {
     GeneratedFunc cand = gf;
     cand.has_stack_frame = false;
-    auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, inputs, disasm, lifter, emu);
+    auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, verify_z3, inputs, disasm,
+                             lifter, emu);
     if (!ev.ok && ev.kind == target_kind) {
       gf = std::move(cand);
     }
@@ -988,7 +1270,8 @@ GeneratedFunc shrink_func(Arch arch, const std::vector<uint8_t>& pe_tmpl, Genera
   if (gf.uses_xmm) {
     GeneratedFunc cand = gf;
     cand.uses_xmm = false;
-    auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, inputs, disasm, lifter, emu);
+    auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, verify_z3, inputs, disasm,
+                             lifter, emu);
     if (!ev.ok && ev.kind == target_kind) {
       gf = std::move(cand);
     }
@@ -1022,6 +1305,7 @@ std::string hex_str(const std::vector<uint8_t>& bytes) {
 int main(int argc, char** argv) {
   Arch arch = Arch::X86_64;
   FuzzMode mode = FuzzMode::Lifter;
+  bool verify_z3 = false;
   uint64_t duration_sec = 60;
   size_t jobs = std::max<size_t>(1, std::min<size_t>(4, std::thread::hardware_concurrency()));
   uint64_t base_seed = 0x5EED123456789ABCULL;
@@ -1040,12 +1324,14 @@ int main(int argc, char** argv) {
       if (v == "concolic") mode = FuzzMode::Concolic;
       else if (v == "both") mode = FuzzMode::Both;
       else mode = FuzzMode::Lifter;
+    } else if (a == "--verify-z3") {
+      verify_z3 = true;
     } else if (a == "--duration" && i + 1 < argc) {
       duration_sec = std::stoull(argv[++i]);
     } else if (a == "--jobs" && i + 1 < argc) {
       jobs = std::stoull(argv[++i]);
     } else if (a == "--seed" && i + 1 < argc) {
-      base_seed = std::stoull(argv[++i]);
+      base_seed = std::stoull(argv[++i], nullptr, 0);
     } else if (a == "--out-dir" && i + 1 < argc) {
       out_dir = argv[++i];
     } else if (a == "--pipeline" && i + 1 < argc) {
@@ -1055,7 +1341,7 @@ int main(int argc, char** argv) {
     } else if (a == "--max-insns" && i + 1 < argc) {
       max_insns = std::stoull(argv[++i]);
     } else if (a == "-h" || a == "--help") {
-      std::cout << "Usage: karyo-fuzzer [--arch x86_64|x86] [--mode lifter|concolic|both]\n"
+      std::cout << "Usage: karyo-fuzzer [--arch x86_64|x86] [--mode lifter|concolic|both] [--verify-z3]\n"
                 << "                    [--duration SEC] [--jobs N] [--seed SEED] [--pipeline STR]\n"
                 << "                    [--out-dir DIR] [--min-insns N] [--max-insns N]\n";
       return 0;
@@ -1113,7 +1399,7 @@ int main(int argc, char** argv) {
         const bool use_concolic = (mode == FuzzMode::Concolic) || (mode == FuzzMode::Both && ((case_rng() % 2) == 1));
         auto code = gf.assemble(arch);
 
-        auto ev = test_candidate(arch, pe_tmpl, code, pipe, use_concolic, inputs, disasm, lifter, emu);
+        auto ev = test_candidate(arch, pe_tmpl, code, pipe, use_concolic, verify_z3, inputs, disasm, lifter, emu);
         if (ev.skipped) {
           total_skipped.fetch_add(1, std::memory_order_relaxed);
           continue;
@@ -1122,10 +1408,11 @@ int main(int argc, char** argv) {
 
         if (!ev.ok) {
           total_bugs.fetch_add(1, std::memory_order_relaxed);
-          auto min_gf =
-              shrink_func(arch, pe_tmpl, std::move(gf), pipe, use_concolic, inputs, disasm, lifter, emu, ev.kind);
+          auto min_gf = shrink_func(arch, pe_tmpl, std::move(gf), pipe, use_concolic, verify_z3, inputs, disasm, lifter,
+                                    emu, ev.kind);
           auto min_code = min_gf.assemble(arch);
-          auto min_ev = test_candidate(arch, pe_tmpl, min_code, pipe, use_concolic, inputs, disasm, lifter, emu);
+          auto min_ev =
+              test_candidate(arch, pe_tmpl, min_code, pipe, use_concolic, verify_z3, inputs, disasm, lifter, emu);
 
           std::ostringstream sig_ss;
           sig_ss << min_ev.engine << ":" << min_ev.kind << ":";
