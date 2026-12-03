@@ -7,7 +7,7 @@ if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
     exit 0
 fi
 
-MARKER='[Docs, spec and skill updated or not relevant]'
+MARKER='[CONFIRMING: DOCS UPDATED OR NO CHANGES NEEDED]'
 
 if ! grep -Fq "$MARKER" "$MSG_FILE"; then
     cat >&2 <<EOF
