@@ -72,7 +72,12 @@ Devirtualized Tencent VM DriverEntry for ACE:
 
 ### License and Attribution
 
-All material in this repository is licensed under MIT License, except for TODO venddored moodules
+All original material in this repository is licensed under the [MIT License](LICENSE), except for the vendored third-party modules under `third_party/`, which retain their respective licenses:
+
+- [`third_party/sleigh/`](third_party/sleigh/) (Ghidra SLEIGH) — **Apache License 2.0** ([`LICENSE`](third_party/sleigh/LICENSE))
+- [`third_party/cobra/`](third_party/cobra/) (Trail of Bits CoBRA) — **Apache License 2.0** ([`LICENSE`](third_party/cobra/LICENSE))
+
+External system dependencies linked at build time include LLVM 19 (Apache-2.0 with LLVM Exception), LIEF (Apache-2.0), Zydis (MIT), Z3 (MIT), SQLite3 (Public Domain), zstd (BSD-3-Clause), and Unicorn Engine (**GPL-2.0-only**). Karyo is distributed as source code only (build locally via `Dockerfile` or CMake) rather than pre-built binaries or images.
 
 Please use the following BibTeX template to cite Karyo in scientific discourse:
 
