@@ -57,7 +57,8 @@ or
 
 [examples](examples/) contains Karyo-script examples.
 
-* Devirtualizer for a VMProtect 3.0.9 (x86) crackme ([`examples/vm-vmp3/devirtualize.py`](examples/vm-vmp3/devirtualize.py))
+* Devirtualizer for a VMProtect 3.0.9 (x86) crackme ([`examples/vm-vmp3.0.9/devirtualize.py`](examples/vm-vmp3.0.9/devirtualize.py))
+* Devirtualizer for VMProtect 3.9.4 (x64) ([`examples/vm-vmp3.9.4/devirtualize.py`](examples/vm-vmp3.9.4/devirtualize.py))
 * Devirtualizer for the AuraStealer VM 1.8.1 (x64) ([`examples/vm-aurastealer/devirtualize.py`](examples/vm-aurastealer/devirtualize.py))
 * Devirtualizer & dynamic API resolver for Tencent VM (`.tvm0`, x64) binaries & kernel drivers ([`examples/vm-tvm/devirtualize.py`](examples/vm-tvm/devirtualize.py), [`examples/vm-tvm/resolve_apis.py`](examples/vm-tvm/resolve_apis.py))
 * Structured-IR XOR string-table decoder & optimizer ([`examples/structured-ir-xor-fold/solve.py`](examples/structured-ir-xor-fold/solve.py))
@@ -72,7 +73,12 @@ Devirtualized Tencent VM DriverEntry for ACE:
 
 ### License and Attribution
 
-All material in this repository is licensed under MIT License, except for TODO venddored moodules
+All original material in this repository is licensed under the [MIT License](LICENSE), except for the vendored third-party modules under `third_party/`, which retain their respective licenses:
+
+- [`third_party/sleigh/`](third_party/sleigh/) (Ghidra SLEIGH) — **Apache License 2.0** ([`LICENSE`](third_party/sleigh/LICENSE))
+- [`third_party/cobra/`](third_party/cobra/) (Trail of Bits CoBRA) — **Apache License 2.0** ([`LICENSE`](third_party/cobra/LICENSE))
+
+External system dependencies linked at build time include LLVM 19 (Apache-2.0 with LLVM Exception), LIEF (Apache-2.0), Zydis (MIT), Z3 (MIT), SQLite3 (Public Domain), zstd (BSD-3-Clause), nanobind (BSD-3-Clause), and Unicorn Engine (**GPL-2.0-only**). Karyo is distributed as source code only (build locally via `Dockerfile` or CMake) rather than pre-built binaries or images.
 
 Please use the following BibTeX template to cite Karyo in scientific discourse:
 

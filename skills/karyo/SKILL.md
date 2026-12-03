@@ -280,6 +280,8 @@ proj.patch_binary("sample_deobf.exe", functions=[fn_custom], use_raw_state_shim=
 
 ## 3. CLI Quick Reference
 
+Both `python3 -m karyo` and native `karyo-cli` share the same JSON output schema and core flags (`--limit`, `--passes`, `--count`).
+
 ```bash
 PYTHONPATH=build/python:python python3 -m karyo init sample.exe sample.karyo
 PYTHONPATH=build/python:python python3 -m karyo triage sample.karyo --limit 10
@@ -308,5 +310,6 @@ PYTHONPATH=build/python:python python3 -m karyo diff-test sample.karyo 0x1400010
 - `passes.Z3OpaquePred` (`"z3_opaque_pred"`): Queries Z3 under exact path reachability constraints to fold provably constant (`AlwaysTrue` / `AlwaysFalse`) branches into unconditional jumps.
 - `passes.Z3IndirectBr` (`"z3_indirect_br"`): Enumerates feasible `@karyo.jump_indirect` targets via Z3 + `OverlayMap` and rewrites resolved jumps into LLVM `SwitchInst`s.
 - Custom Python passes: `passes.CustomPass(fn)` (`(ir_text: str) -> str`), `ir.apply_pass(fn)`, `ir.optimize_if_smaller(pipeline)`, `fn.replace_ir(ir)`, `karyo.module_from_bitcode(bc, arch, va)`, `karyo.module_from_ir(txt, arch, va)`.
-- Standard LLVM 19 passes: `Mem2Reg`, `SROA`, `InstCombine`, `GVN`, `SCCP`, `SimplifyCFG`, `ADCE`, `DCE`, `O1`, `O2`, `O3`.
+- Standard LLVM 19 passes: `Mem2Reg`, `SROA`, `InstCombine`, `GVN`, `SCCP`, `SimplifyCFG`, `ADCE`, `DCE`, `O1`, `O2`, `O3`. All Karyo passes are registered as native LLVM New PassManager module passes and can be freely composed with nested LLVM pipeline strings (e.g. `stack_promote,function(mem2reg,instcombine),mba_simplify,default<O2>`).
 - Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`, `passes.DEOBF_CFF_PIPELINE`, `passes.DEOBF_Z3_PIPELINE`, `passes.CONCOLIC_CLEANUP_PIPELINE`.
+- Architecture & codegen coverage: GPRs, 80-bit x87 FPU (`x86_fp80`), SSE (`XMM0..15`), AVX2/AVX-512 (`YMM0..15`, `ZMM0..31`), automatic interprocedural `noreturn`/`stdcall` callee summaries during concolic exploration, and symbolic `__karyo_va_*` COFF relocations for constant image-data globals.

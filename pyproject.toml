@@ -32,3 +32,6 @@ ignore = [
     "E402", # example scripts add build/python to sys.path before importing karyo
     "E701", # allow compact one-line guards
 ]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/python/*" = ["E702"] # allow compact semicolon-separated machine-code assembly lines

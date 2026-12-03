@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import re as _re
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Union
+
+if TYPE_CHECKING:
+    from .project import Project
 
 from ._native_loader import _native
 from .overlay import OverlayMap
@@ -570,11 +573,14 @@ class LiftedIR:
             return IRMetrics.from_dict(raw)
 
         if isinstance(pipeline, (PassSpec, CustomPass)):
-            items = [pipeline]
+            items: List[Union[str, PassSpec, CustomPass]] = [pipeline]
         else:
             items = list(pipeline)
         if not any(isinstance(p, CustomPass) for p in items):
-            pipe_str = format_pipeline(items)
+            native_items: List[Union[str, PassSpec]] = [
+                p for p in items if not isinstance(p, CustomPass)
+            ]
+            pipe_str = format_pipeline(native_items)
             raw = _native.module_run_passes(self._handle, pipe_str, ov_handle)
             self._sync_workspace()
             return IRMetrics.from_dict(raw)

@@ -9,6 +9,23 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(KARYO_BUILD_TESTS "Build C++ unit tests" ON)
 option(KARYO_BUILD_PYTHON "Build CPython native extension module" ON)
+option(KARYO_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
+set(KARYO_SANITIZER_COMPILE_FLAGS "")
+set(KARYO_SANITIZER_LINK_FLAGS "")
+if(KARYO_ENABLE_SANITIZERS)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(KARYO_SANITIZER_COMPILE_FLAGS
+      -fsanitize=address,undefined
+      -fno-omit-frame-pointer
+      -fno-sanitize-recover=all
+    )
+    set(KARYO_SANITIZER_LINK_FLAGS -fsanitize=address,undefined)
+    message(STATUS "Karyo sanitizers enabled: AddressSanitizer + UndefinedBehaviorSanitizer")
+  else()
+    message(WARNING "KARYO_ENABLE_SANITIZERS is only supported on GCC and Clang")
+  endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # External dependencies (system-installed)
@@ -50,9 +67,11 @@ add_library(karyo_core STATIC
   src/pe_image.cpp
   src/pe_patcher.cpp
   src/disasm.cpp
+  src/func_summary.cpp
   src/win32_abi_db.cpp
   src/emulator.cpp
   src/sleigh_engine.cpp
+  src/pcode_lowering.cpp
   src/llvm_lifter.cpp
   src/ir_verbs.cpp
   src/cobra_mba.cpp
@@ -90,12 +109,17 @@ target_link_libraries(karyo_core
     ${KARYO_LLVM_LIBS}
 )
 
-target_compile_options(karyo_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_compile_options(karyo_core PRIVATE
+  -Wall -Wextra -Wno-unused-parameter
+  ${KARYO_SANITIZER_COMPILE_FLAGS}
+)
+target_link_options(karyo_core PUBLIC ${KARYO_SANITIZER_LINK_FLAGS})
 
 # ---------------------------------------------------------------------------
 # Native CLI: karyo-cli
 # ---------------------------------------------------------------------------
 add_executable(karyo-cli src/cli_main.cpp)
+target_compile_options(karyo-cli PRIVATE ${KARYO_SANITIZER_COMPILE_FLAGS})
 target_link_libraries(karyo-cli PRIVATE karyo_core)
 
 # ---------------------------------------------------------------------------
@@ -104,15 +128,39 @@ target_link_libraries(karyo-cli PRIVATE karyo_core)
 option(KARYO_BUILD_DEVTOOLS "Build developer fuzzing and analysis tools" ON)
 if(KARYO_BUILD_DEVTOOLS)
   add_executable(karyo-fuzzer devtools/lifter_fuzzer.cpp)
+  target_compile_options(karyo-fuzzer PRIVATE ${KARYO_SANITIZER_COMPILE_FLAGS})
   target_link_libraries(karyo-fuzzer PRIVATE karyo_core)
 endif()
 
 # ---------------------------------------------------------------------------
-# Python C++20 native extension: _karyo_native
+# Python C++20 native extension: _karyo_native (nanobind)
 # ---------------------------------------------------------------------------
 if(KARYO_BUILD_PYTHON)
-  find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
-  Python3_add_library(_karyo_native MODULE src/python_module.cpp)
+  find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
+  if(NOT DEFINED nanobind_DIR)
+    execute_process(
+      COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      OUTPUT_VARIABLE _nb_cmake_dir
+      RESULT_VARIABLE _nb_res
+      ERROR_QUIET
+    )
+    if(NOT _nb_res EQUAL 0 AND EXISTS "${CMAKE_SOURCE_DIR}/.venv/bin/python3")
+      execute_process(
+        COMMAND "${CMAKE_SOURCE_DIR}/.venv/bin/python3" -m nanobind --cmake_dir
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        OUTPUT_VARIABLE _nb_cmake_dir
+        RESULT_VARIABLE _nb_res
+        ERROR_QUIET
+      )
+    endif()
+    if(_nb_res EQUAL 0 AND EXISTS "${_nb_cmake_dir}")
+      set(nanobind_DIR "${_nb_cmake_dir}")
+    endif()
+  endif()
+  find_package(nanobind CONFIG REQUIRED)
+  nanobind_add_module(_karyo_native NB_STATIC src/python_module.cpp)
+  target_compile_options(_karyo_native PRIVATE ${KARYO_SANITIZER_COMPILE_FLAGS})
   target_link_libraries(_karyo_native PRIVATE karyo_core)
   set_target_properties(_karyo_native PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
@@ -136,7 +184,14 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_phase4_vm_devirt.cpp
     tests/cpp/test_phase5_cobra_mba.cpp
   )
+  target_compile_options(karyo_tests PRIVATE ${KARYO_SANITIZER_COMPILE_FLAGS})
   target_link_libraries(karyo_tests PRIVATE karyo_core GTest::gtest_main)
   include(GoogleTest)
-  gtest_discover_tests(karyo_tests)
+  if(KARYO_ENABLE_SANITIZERS)
+    gtest_discover_tests(karyo_tests
+      PROPERTIES ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/cmake/lsan.supp"
+    )
+  else()
+    gtest_discover_tests(karyo_tests)
+  endif()
 endif()

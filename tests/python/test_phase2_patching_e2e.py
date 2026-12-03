@@ -270,7 +270,7 @@ def test_computed_state_expression_and_rolling_lcg_cff_primitives(tmp_path: Path
     proj = karyo.create(orig_exe, ws_dir)
     fn = proj.func(0x140001000)
     ir = fn.lift(opt_pipeline=passes.DEOBF_CFF_PIPELINE)
-    dispatchers = ir.find_dispatchers()
+    ir.find_dispatchers()
     spec_count = ir.specialize_paths()
     assert spec_count >= 0
     res = fn.explore_concolic(config=karyo.ConcolicConfig(node_key=karyo.NodeKeySpec(key_exprs=[karyo.StateExpr.reg("R8")])))

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+if TYPE_CHECKING:
+    from .ir import LiftedIR
+    from .overlay import OverlayMap
 
 from ._native_loader import _native
 
@@ -302,9 +306,9 @@ class NodeKeySpec:
         wrapped_key_fn = None
         if self.custom_key_fn is not None:
             fn = self.custom_key_fn
-            wrapped_key_fn = lambda cap, next_va, default_ctx: int(
-                fn(ConcolicStateProxy(cap), next_va, default_ctx)
-            )
+
+            def wrapped_key_fn(cap: Any, next_va: int, default_ctx: int) -> int:
+                return int(fn(ConcolicStateProxy(cap), next_va, default_ctx))
         return {
             "vpc_expr": self.vpc_expr.to_dict() if self.vpc_expr else None,
             "track_rsp_in_ranges": [(int(lo), int(hi)) for lo, hi in self.track_rsp_in_ranges],
@@ -401,7 +405,9 @@ class CallBoundarySpec:
             "noreturn_vas": [int(v) for v in self.noreturn_vas],
             "custom_symbols": plain_syms,
             "force_succ": {
-                int(k): ([int(x) for x in v] if isinstance(v, (list, tuple, set)) else int(v))
+                int(k): (
+                    int(v) if isinstance(v, int) else [int(x) for x in v]
+                )
                 for k, v in self.force_succ.items()
             },
             "stack_out_param_sync_bytes": int(self.stack_out_param_sync_bytes),

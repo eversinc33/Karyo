@@ -407,3 +407,49 @@ def test_folded_constant_indirect_call_resolves_to_extern_symbol(tmp_path: Path)
     assert emu.final_regs["rax"] == 42
 
 
+def test_folded_sentinel_jump_indirect_is_stripped(tmp_path: Path) -> None:
+    """When symbolic `rep movsb` invalidates concrete stack tracking before `ret`,
+    post-optimization folding of `@karyo.jump_indirect(sentinel_va, ...)` must strip
+    the dead sentinel call so patching produces an equivalent binary."""
+    code = bytes.fromhex(
+        "48 83 ec 40 48 89 0c 24 48 89 54 24 08 4c 89 44 24 10 4c 89 4c 24 18 "
+        "48 89 4c 24 20 48 89 54 24 28 4c 89 44 24 30 4c 89 4c 24 38 48 89 c8 "
+        "49 89 d2 4d 89 c3 48 39 d1 57 56 48 8d 7c 24 10 48 8d 74 24 30 48 83 "
+        "e1 0f fc f3 a4 5e 5f 48 29 c9 d1 f8 83 c9 03 99 f7 f9 57 48 8d 7c 24 "
+        "08 48 83 e1 0f fc f3 aa 5f 48 31 c8 48 01 d0 4c 31 c0 4c 01 c8 4c 31 "
+        "d0 4c 01 d8 48 33 04 24 48 03 44 24 10 48 83 c4 40 c3"
+    )
+    text = bytearray(0x200)
+    text[: len(code)] = code
+
+    pe_path = tmp_path / "sentinel_fold.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "sentinel_fold_ws")
+
+    cfg = karyo.ConcolicConfig(entry_va=0x140001000, num_args=4)
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+    assert "karyo.jump_indirect" not in res.ir.text
+    assert not res.unresolved_sites
+    assert not res.jump_indirect_sites
+    assert res.vm_exits >= 1
+
+    out_pe = tmp_path / "sentinel_fold_patched.exe"
+    proj.patch_binary(out_pe, [res.ir])
+    proj_patched = karyo.create(out_pe, tmp_path / "sentinel_fold_ver_ws")
+
+    test_vectors = [
+        {"rcx": 0x0, "rdx": 0x1, "r8": 0x2, "r9": 0x3},
+        {"rcx": 0x123456789ABCDEF5, "rdx": 0xCAFEBABE, "r8": 0x1122334455667788, "r9": 0xFEDCBA9876543210},
+        {"rcx": 0xFFFFFFFFFFFFFFFE, "rdx": 0x7FFFFFFFFFFFFFFF, "r8": 0x8000000000000000, "r9": 0x42},
+    ]
+    for regs in test_vectors:
+        orig = proj.emulate(0x140001000, regs=regs, max_insns=5000)
+        patched = proj_patched.emulate(0x140001000, regs=regs, max_insns=5000)
+        assert orig.halted_cleanly
+        assert patched.halted_cleanly
+        assert patched.final_regs["rax"] == orig.final_regs["rax"]
+
+
+
