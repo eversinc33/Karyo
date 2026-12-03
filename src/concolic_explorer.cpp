@@ -1,5 +1,6 @@
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/emulator.hpp>
+#include <karyo/pcode_lowering.hpp>
 #include <karyo/z3_engine.hpp>
 
 #include <atomic>
@@ -3304,22 +3305,6 @@ class ExplorerSession {
         return SymVal{v, std::nullopt, tv, pmask, pbytes};
       };
 
-      auto fp_type = [&](unsigned sz) -> llvm::Type* {
-        if (sz == 4) return ir.getFloatTy();
-        if (sz == 8) return ir.getDoubleTy();
-        return nullptr;
-      };
-      auto to_fp = [&](const SymVal& sv, unsigned sz) -> llvm::Value* {
-        auto* fpt = fp_type(sz);
-        if (!fpt) return nullptr;
-        llvm::Value* iv = coerce_sv(sv, sz * 8).ir;
-        return ir.CreateBitCast(iv, fpt);
-      };
-      auto from_fp = [&](llvm::Value* fv, unsigned sz) -> SymVal {
-        auto* ity = llvm::Type::getIntNTy(*ctx_, sz * 8);
-        return SymVal{ir.CreateBitCast(fv, ity), std::nullopt};
-      };
-
       auto mem_load = [&](const SymVal& addr_sv, uint32_t sz) -> SymVal {
         unsigned bits = sz * 8;
         auto* ty = llvm::Type::getIntNTy(*ctx_, bits);
@@ -4256,14 +4241,8 @@ class ExplorerSession {
                 llvm::APInt r(out_bits, 0);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
-                auto iid = (opc == ghidra::CPUI_INT_CARRY)
-                               ? llvm::Intrinsic::uadd_with_overflow
-                               : (opc == ghidra::CPUI_INT_SCARRY ? llvm::Intrinsic::sadd_with_overflow
-                                                                 : llvm::Intrinsic::ssub_with_overflow);
-                auto* ov_s = ir.CreateBinaryIntrinsic(iid, a.ir, b.ir);
-                llvm::Value* cf = ir.CreateExtractValue(ov_s, 1);
-                write_vn(*op.output, SymVal{ir.CreateZExt(cf, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt,
-                                            make_twoval_opt(0, 1, out_bits)});
+                llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+                write_vn(*op.output, SymVal{res, std::nullopt, make_twoval_opt(0, 1, out_bits)});
               }
               break;
             }
@@ -4275,9 +4254,8 @@ class ExplorerSession {
                 llvm::APInt r(out_bits, a.cval->isZero() ? 1 : 0);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
-                llvm::Value* z = ir.CreateICmpEQ(a.ir, llvm::ConstantInt::get(a.ir->getType(), 0));
-                write_vn(*op.output, SymVal{ir.CreateZExt(z, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt,
-                                            make_twoval_opt(0, 1, out_bits)});
+                llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir}, op.output->size);
+                write_vn(*op.output, SymVal{res, std::nullopt, make_twoval_opt(0, 1, out_bits)});
               }
               break;
             }
@@ -4307,13 +4285,8 @@ class ExplorerSession {
                 llvm::APInt r(out_bits, 0);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
-                llvm::Value* ba = ir.CreateICmpNE(a.ir, llvm::ConstantInt::get(a.ir->getType(), 0));
-                llvm::Value* bb = ir.CreateICmpNE(b.ir, llvm::ConstantInt::get(b.ir->getType(), 0));
-                llvm::Value* res = (opc == ghidra::CPUI_BOOL_AND)
-                                       ? ir.CreateAnd(ba, bb)
-                                       : (opc == ghidra::CPUI_BOOL_OR ? ir.CreateOr(ba, bb) : ir.CreateXor(ba, bb));
-                write_vn(*op.output, SymVal{ir.CreateZExt(res, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt,
-                                            make_twoval_opt(0, 1, out_bits)});
+                llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+                write_vn(*op.output, SymVal{res, std::nullopt, make_twoval_opt(0, 1, out_bits)});
               }
               break;
             }
@@ -4426,9 +4399,8 @@ class ExplorerSession {
                 llvm::APInt r(out_bits, v.cval->popcount());
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
-                llvm::Value* pc = ir.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, v.ir);
                 write_vn(*op.output,
-                         SymVal{ir.CreateZExtOrTrunc(pc, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt});
+                         SymVal{lower_pure_pcode_op(ir, *mod_, op.opcode, {v.ir}, op.output->size), std::nullopt});
               }
               break;
             }
@@ -4440,20 +4412,15 @@ class ExplorerSession {
                 llvm::APInt r(out_bits, v.cval->countl_zero());
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
-                llvm::Function* ctlz = llvm::Intrinsic::getDeclaration(mod_, llvm::Intrinsic::ctlz, {v.ir->getType()});
-                llvm::Value* lz = ir.CreateCall(ctlz, {v.ir, ir.getFalse()});
                 write_vn(*op.output,
-                         SymVal{ir.CreateZExtOrTrunc(lz, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt});
+                         SymVal{lower_pure_pcode_op(ir, *mod_, op.opcode, {v.ir}, op.output->size), std::nullopt});
               }
               break;
             }
 
             case ghidra::CPUI_BRANCH: {
               if (op.inputs[0].space == VarnodeSpace::Const) {
-                const auto& tvn = op.inputs[0];
-                int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
-                                                             : static_cast<int64_t>(tvn.offset);
-                int64_t tidx = static_cast<int64_t>(s.op_idx) + rel;
+                int64_t tidx = static_cast<int64_t>(s.op_idx) + sext_pcode_rel(op.inputs[0]);
                 if (tidx >= 0 && static_cast<size_t>(tidx) < ops.size()) {
                   if (static_cast<size_t>(tidx) <= s.op_idx) {
                     if (s.intra_forks_in_insn > 0 || ++s.intra_back_edges > 65536u) {
@@ -4488,10 +4455,7 @@ class ExplorerSession {
                 bool taken = !cond_sv.cval->isZero();
                 if (!taken) break;
                 if (op.inputs[0].space == VarnodeSpace::Const) {
-                  const auto& tvn = op.inputs[0];
-                  int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
-                                                               : static_cast<int64_t>(tvn.offset);
-                  int64_t tidx = static_cast<int64_t>(s.op_idx) + rel;
+                  int64_t tidx = static_cast<int64_t>(s.op_idx) + sext_pcode_rel(op.inputs[0]);
                   if (tidx >= 0 && static_cast<size_t>(tidx) < ops.size()) {
                     if (static_cast<size_t>(tidx) <= s.op_idx) {
                       if (s.intra_forks_in_insn > 0 || ++s.intra_back_edges > 65536u) {
@@ -4527,10 +4491,7 @@ class ExplorerSession {
               ir.CreateCondBr(cond_i1, t_bb, f_bb);
 
               if (op.inputs[0].space == VarnodeSpace::Const) {
-                const auto& tvn = op.inputs[0];
-                int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
-                                                             : static_cast<int64_t>(tvn.offset);
-                int64_t tidx = static_cast<int64_t>(s.op_idx) + rel;
+                int64_t tidx = static_cast<int64_t>(s.op_idx) + sext_pcode_rel(op.inputs[0]);
                 if (tidx >= 0 && static_cast<size_t>(tidx) <= s.op_idx) {
                   // Backward intra-instruction P-Code loop (e.g. `REP MOVS`/`STOS`/`SCAS` with symbolic count):
                   // do not unroll infinitely on `stack`; emit an explicit unexplored cap leaf on the taken back-edge.
@@ -4758,123 +4719,17 @@ class ExplorerSession {
               break;
             }
 
-            case ghidra::CPUI_FLOAT_INT2FLOAT: {
-              if (!op.output) break;
-              unsigned isz = op.inputs[0].size;
-              unsigned osz = op.output->size;
-              if (auto* fpt = fp_type(osz)) {
-                llvm::Value* iv = coerce_sv(read_vn(op.inputs[0]), isz * 8).ir;
-                write_vn(*op.output, from_fp(ir.CreateSIToFP(iv, fpt), osz));
-                break;
-              }
-              goto pcode_fallback;
-            }
-            case ghidra::CPUI_FLOAT_FLOAT2FLOAT: {
-              if (!op.output) break;
-              unsigned isz = op.inputs[0].size;
-              unsigned osz = op.output->size;
-              llvm::Value* fv = to_fp(read_vn(op.inputs[0]), isz);
-              auto* out_fpt = fp_type(osz);
-              if (fv && out_fpt) {
-                if (isz < osz) fv = ir.CreateFPExt(fv, out_fpt);
-                else if (isz > osz) fv = ir.CreateFPTrunc(fv, out_fpt);
-                write_vn(*op.output, from_fp(fv, osz));
-                break;
-              }
-              goto pcode_fallback;
-            }
-            case ghidra::CPUI_FLOAT_TRUNC: {
-              // Ghidra SLEIGH CPUI_FLOAT_TRUNC converts floating-point to signed integer
-              // (truncating toward zero, i.e., x86 CVTTSD2SI / CVTTSS2SI).
-              if (!op.output) break;
-              unsigned isz = op.inputs[0].size;
-              unsigned osz = op.output->size;
-              if (llvm::Value* fv = to_fp(read_vn(op.inputs[0]), isz)) {
-                auto* ity = llvm::Type::getIntNTy(*ctx_, osz * 8);
-                write_vn(*op.output, SymVal{ir.CreateFPToSI(fv, ity), std::nullopt});
-                break;
-              }
-              goto pcode_fallback;
-            }
-            case ghidra::CPUI_FLOAT_CEIL:
-            case ghidra::CPUI_FLOAT_FLOOR:
-            case ghidra::CPUI_FLOAT_ROUND: {
-              if (!op.output) break;
-              unsigned sz = op.output->size;
-              llvm::Value* fv = to_fp(read_vn(op.inputs[0]), sz);
-              auto* fpt = fp_type(sz);
-              if (fv && fpt) {
-                llvm::Intrinsic::ID iid = llvm::Intrinsic::nearbyint;
-                if (op.opcode == ghidra::CPUI_FLOAT_CEIL) iid = llvm::Intrinsic::ceil;
-                else if (op.opcode == ghidra::CPUI_FLOAT_FLOOR) iid = llvm::Intrinsic::floor;
-                llvm::Function* fn = llvm::Intrinsic::getDeclaration(mod_, iid, {fpt});
-                write_vn(*op.output, from_fp(ir.CreateCall(fn, {fv}), sz));
-                break;
-              }
-              goto pcode_fallback;
-            }
-            case ghidra::CPUI_FLOAT_NEG:
-            case ghidra::CPUI_FLOAT_ABS:
-            case ghidra::CPUI_FLOAT_SQRT: {
-              if (!op.output) break;
-              unsigned sz = op.output->size;
-              llvm::Value* fv = to_fp(read_vn(op.inputs[0]), sz);
-              auto* fpt = fp_type(sz);
-              if (fv && fpt) {
-                if (op.opcode == ghidra::CPUI_FLOAT_NEG) fv = ir.CreateFNeg(fv);
-                else {
-                  llvm::Intrinsic::ID iid =
-                      op.opcode == ghidra::CPUI_FLOAT_ABS ? llvm::Intrinsic::fabs : llvm::Intrinsic::sqrt;
-                  llvm::Function* fn = llvm::Intrinsic::getDeclaration(mod_, iid, {fpt});
-                  fv = ir.CreateCall(fn, {fv});
+            default: {
+              if (op.output.has_value() && !op.inputs.empty()) {
+                llvm::SmallVector<llvm::Value*, 4> pure_ins;
+                for (const auto& inp : op.inputs) {
+                  pure_ins.push_back(read_vn(inp).ir);
                 }
-                write_vn(*op.output, from_fp(fv, sz));
-                break;
+                if (llvm::Value* lowered = lower_pure_pcode_op(ir, *mod_, op.opcode, pure_ins, op.output->size)) {
+                  write_vn(*op.output, SymVal{lowered, std::nullopt});
+                  break;
+                }
               }
-              goto pcode_fallback;
-            }
-            case ghidra::CPUI_FLOAT_ADD:
-            case ghidra::CPUI_FLOAT_SUB:
-            case ghidra::CPUI_FLOAT_MULT:
-            case ghidra::CPUI_FLOAT_DIV: {
-              if (!op.output) break;
-              unsigned sz = op.output->size;
-              llvm::Value* a = to_fp(read_vn(op.inputs[0]), sz);
-              llvm::Value* b = to_fp(read_vn(op.inputs[1]), sz);
-              if (a && b) {
-                if (op.opcode == ghidra::CPUI_FLOAT_ADD) a = ir.CreateFAdd(a, b);
-                else if (op.opcode == ghidra::CPUI_FLOAT_SUB) a = ir.CreateFSub(a, b);
-                else if (op.opcode == ghidra::CPUI_FLOAT_MULT) a = ir.CreateFMul(a, b);
-                else a = ir.CreateFDiv(a, b);
-                write_vn(*op.output, from_fp(a, sz));
-                break;
-              }
-              goto pcode_fallback;
-            }
-            case ghidra::CPUI_FLOAT_EQUAL:
-            case ghidra::CPUI_FLOAT_NOTEQUAL:
-            case ghidra::CPUI_FLOAT_LESS:
-            case ghidra::CPUI_FLOAT_LESSEQUAL:
-            case ghidra::CPUI_FLOAT_NAN: {
-              if (!op.output) break;
-              unsigned sz = op.inputs[0].size;
-              llvm::Value* a = to_fp(read_vn(op.inputs[0]), sz);
-              llvm::Value* b = (op.opcode == ghidra::CPUI_FLOAT_NAN) ? a : to_fp(read_vn(op.inputs[1]), sz);
-              if (a && b) {
-                llvm::CmpInst::Predicate pred = llvm::CmpInst::FCMP_OEQ;
-                if (op.opcode == ghidra::CPUI_FLOAT_NOTEQUAL) pred = llvm::CmpInst::FCMP_UNE;
-                else if (op.opcode == ghidra::CPUI_FLOAT_LESS) pred = llvm::CmpInst::FCMP_OLT;
-                else if (op.opcode == ghidra::CPUI_FLOAT_LESSEQUAL) pred = llvm::CmpInst::FCMP_OLE;
-                else if (op.opcode == ghidra::CPUI_FLOAT_NAN) pred = llvm::CmpInst::FCMP_UNO;
-                llvm::Value* c = ir.CreateFCmp(pred, a, b);
-                write_vn(*op.output,
-                         SymVal{ir.CreateZExt(c, llvm::Type::getIntNTy(*ctx_, op.output->size * 8)), std::nullopt});
-                break;
-              }
-              goto pcode_fallback;
-            }
-            default:
-            pcode_fallback: {
               std::string uname = std::string("karyo.pcode.") + SleighEngine::opcode_name(op.opcode);
               std::vector<llvm::Value*> args;
               std::vector<llvm::Type*> arg_tys;

@@ -1,5 +1,6 @@
 #include <karyo/cobra_mba.hpp>
 #include <karyo/llvm_lifter.hpp>
+#include <karyo/pcode_lowering.hpp>
 #include <karyo/z3_engine.hpp>
 
 #include "opcodes.hh"
@@ -2747,9 +2748,7 @@ PCodeBlock eliminate_dead_flags_in_block(const PCodeBlock& block, const std::uno
     auto opc = static_cast<ghidra::OpCode>(op.opcode);
     if ((opc == ghidra::CPUI_BRANCH || opc == ghidra::CPUI_CBRANCH) && !op.inputs.empty() &&
         op.inputs[0].space == VarnodeSpace::Const) {
-      const auto& tvn = op.inputs[0];
-      int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
-                                                   : static_cast<int64_t>(tvn.offset);
+      int64_t rel = sext_pcode_rel(op.inputs[0]);
       int64_t old_target = static_cast<int64_t>(old_j) + rel;
       if (old_target >= 0 && old_target <= static_cast<int64_t>(block.insns[i].ops.size())) {
         int64_t new_target = static_cast<int64_t>(old_to_new[i][static_cast<size_t>(old_target)]);
@@ -3208,9 +3207,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
         auto opc = static_cast<ghidra::OpCode>(op.opcode);
         if ((opc == ghidra::CPUI_BRANCH || opc == ghidra::CPUI_CBRANCH) && !op.inputs.empty()) {
           if (op.inputs[0].space == VarnodeSpace::Const) {
-            const auto& tvn = op.inputs[0];
-            int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
-                                                         : static_cast<int64_t>(tvn.offset);
+            int64_t rel = sext_pcode_rel(op.inputs[0]);
             int64_t target_idx = static_cast<int64_t>(op_i) + rel;
             if (target_idx >= 0 && target_idx <= static_cast<int64_t>(pinsn.ops.size())) {
               size_t tidx = static_cast<size_t>(target_idx);
@@ -3254,19 +3251,6 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
         const auto& op = pinsn.ops[op_i];
         auto opc = static_cast<ghidra::OpCode>(op.opcode);
 
-        auto bin_int = [&](auto fn_build) {
-          llvm::Value* a = read_varnode(op.inputs[0]);
-          llvm::Value* b = coerce_int(read_varnode(op.inputs[1]), a->getType()->getIntegerBitWidth());
-          write_varnode(*op.output, fn_build(a, b));
-        };
-
-        auto cmp_int = [&](llvm::CmpInst::Predicate pred) {
-          llvm::Value* a = read_varnode(op.inputs[0]);
-          llvm::Value* b = coerce_int(read_varnode(op.inputs[1]), a->getType()->getIntegerBitWidth());
-          llvm::Value* cmp = builder.CreateICmp(pred, a, b);
-          write_varnode(*op.output, builder.CreateZExt(cmp, llvm::Type::getIntNTy(ctx, op.output->size * 8)));
-        };
-
         switch (opc) {
           case ghidra::CPUI_COPY:
             write_varnode(*op.output, read_varnode(op.inputs[0]));
@@ -3290,191 +3274,9 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
             break;
           }
 
-          case ghidra::CPUI_INT_ADD:
-            bin_int([&](auto* a, auto* b) { return builder.CreateAdd(a, b); });
-            break;
-          case ghidra::CPUI_INT_SUB:
-            bin_int([&](auto* a, auto* b) { return builder.CreateSub(a, b); });
-            break;
-          case ghidra::CPUI_INT_MULT:
-            bin_int([&](auto* a, auto* b) { return builder.CreateMul(a, b); });
-            break;
-          case ghidra::CPUI_INT_DIV:
-            bin_int([&](auto* a, auto* b) { return builder.CreateUDiv(a, b); });
-            break;
-          case ghidra::CPUI_INT_SDIV:
-            bin_int([&](auto* a, auto* b) { return builder.CreateSDiv(a, b); });
-            break;
-          case ghidra::CPUI_INT_REM:
-            bin_int([&](auto* a, auto* b) { return builder.CreateURem(a, b); });
-            break;
-          case ghidra::CPUI_INT_SREM:
-            bin_int([&](auto* a, auto* b) { return builder.CreateSRem(a, b); });
-            break;
-          case ghidra::CPUI_INT_AND:
-            bin_int([&](auto* a, auto* b) { return builder.CreateAnd(a, b); });
-            break;
-          case ghidra::CPUI_INT_OR:
-            bin_int([&](auto* a, auto* b) { return builder.CreateOr(a, b); });
-            break;
-          case ghidra::CPUI_INT_XOR:
-            bin_int([&](auto* a, auto* b) { return builder.CreateXor(a, b); });
-            break;
-          case ghidra::CPUI_INT_LEFT:
-            bin_int([&](auto* a, auto* b) -> llvm::Value* {
-              unsigned bw = a->getType()->getIntegerBitWidth();
-              auto* zero = llvm::ConstantInt::get(a->getType(), 0);
-              auto* in_range = builder.CreateICmpULT(b, llvm::ConstantInt::get(b->getType(), bw));
-              auto* safe_b = builder.CreateSelect(in_range, b, zero);
-              return builder.CreateSelect(in_range, builder.CreateShl(a, safe_b), zero);
-            });
-            break;
-          case ghidra::CPUI_INT_RIGHT:
-            bin_int([&](auto* a, auto* b) -> llvm::Value* {
-              unsigned bw = a->getType()->getIntegerBitWidth();
-              auto* zero = llvm::ConstantInt::get(a->getType(), 0);
-              auto* in_range = builder.CreateICmpULT(b, llvm::ConstantInt::get(b->getType(), bw));
-              auto* safe_b = builder.CreateSelect(in_range, b, zero);
-              return builder.CreateSelect(in_range, builder.CreateLShr(a, safe_b), zero);
-            });
-            break;
-          case ghidra::CPUI_INT_SRIGHT:
-            bin_int([&](auto* a, auto* b) -> llvm::Value* {
-              unsigned bw = a->getType()->getIntegerBitWidth();
-              auto* zero = llvm::ConstantInt::get(a->getType(), 0);
-              auto* in_range = builder.CreateICmpULT(b, llvm::ConstantInt::get(b->getType(), bw));
-              auto* safe_b = builder.CreateSelect(in_range, b, zero);
-              auto* sign_fill = (bw > 1) ? builder.CreateAShr(a, llvm::ConstantInt::get(a->getType(), bw - 1)) : a;
-              return builder.CreateSelect(in_range, builder.CreateAShr(a, safe_b), sign_fill);
-            });
-            break;
-          case ghidra::CPUI_INT_2COMP:
-            write_varnode(*op.output, builder.CreateNeg(read_varnode(op.inputs[0])));
-            break;
-          case ghidra::CPUI_INT_NEGATE:
-            write_varnode(*op.output, builder.CreateNot(read_varnode(op.inputs[0])));
-            break;
-          case ghidra::CPUI_INT_ZEXT:
-            write_varnode(*op.output, builder.CreateZExtOrTrunc(read_varnode(op.inputs[0]),
-                                                                llvm::Type::getIntNTy(ctx, op.output->size * 8)));
-            break;
-          case ghidra::CPUI_INT_SEXT:
-            write_varnode(*op.output, builder.CreateSExtOrTrunc(read_varnode(op.inputs[0]),
-                                                                llvm::Type::getIntNTy(ctx, op.output->size * 8)));
-            break;
-
-          case ghidra::CPUI_INT_EQUAL:
-            cmp_int(llvm::CmpInst::ICMP_EQ);
-            break;
-          case ghidra::CPUI_INT_NOTEQUAL:
-            cmp_int(llvm::CmpInst::ICMP_NE);
-            break;
-          case ghidra::CPUI_INT_LESS:
-            cmp_int(llvm::CmpInst::ICMP_ULT);
-            break;
-          case ghidra::CPUI_INT_LESSEQUAL:
-            cmp_int(llvm::CmpInst::ICMP_ULE);
-            break;
-          case ghidra::CPUI_INT_SLESS:
-            cmp_int(llvm::CmpInst::ICMP_SLT);
-            break;
-          case ghidra::CPUI_INT_SLESSEQUAL:
-            cmp_int(llvm::CmpInst::ICMP_SLE);
-            break;
-
-          case ghidra::CPUI_INT_CARRY: {
-            llvm::Value* a = read_varnode(op.inputs[0]);
-            unsigned bw = a->getType()->getIntegerBitWidth();
-            llvm::Value* b = coerce_int(read_varnode(op.inputs[1]), bw);
-            auto* ov = builder.CreateBinaryIntrinsic(llvm::Intrinsic::uadd_with_overflow, a, b);
-            llvm::Value* cflag = builder.CreateExtractValue(ov, 1);
-            write_varnode(*op.output, builder.CreateZExt(cflag, llvm::Type::getIntNTy(ctx, op.output->size * 8)));
-            break;
-          }
-          case ghidra::CPUI_INT_SCARRY: {
-            llvm::Value* a = read_varnode(op.inputs[0]);
-            unsigned bw = a->getType()->getIntegerBitWidth();
-            llvm::Value* b = coerce_int(read_varnode(op.inputs[1]), bw);
-            auto* ov = builder.CreateBinaryIntrinsic(llvm::Intrinsic::sadd_with_overflow, a, b);
-            llvm::Value* cflag = builder.CreateExtractValue(ov, 1);
-            write_varnode(*op.output, builder.CreateZExt(cflag, llvm::Type::getIntNTy(ctx, op.output->size * 8)));
-            break;
-          }
-          case ghidra::CPUI_INT_SBORROW: {
-            llvm::Value* a = read_varnode(op.inputs[0]);
-            unsigned bw = a->getType()->getIntegerBitWidth();
-            llvm::Value* b = coerce_int(read_varnode(op.inputs[1]), bw);
-            auto* ov = builder.CreateBinaryIntrinsic(llvm::Intrinsic::ssub_with_overflow, a, b);
-            llvm::Value* cflag = builder.CreateExtractValue(ov, 1);
-            write_varnode(*op.output, builder.CreateZExt(cflag, llvm::Type::getIntNTy(ctx, op.output->size * 8)));
-            break;
-          }
-
-          case ghidra::CPUI_BOOL_NEGATE: {
-            llvm::Value* a = read_varnode(op.inputs[0]);
-            llvm::Value* is_zero = builder.CreateICmpEQ(a, llvm::ConstantInt::get(a->getType(), 0));
-            write_varnode(*op.output, builder.CreateZExt(is_zero, llvm::Type::getIntNTy(ctx, op.output->size * 8)));
-            break;
-          }
-          case ghidra::CPUI_BOOL_AND:
-          case ghidra::CPUI_BOOL_OR:
-          case ghidra::CPUI_BOOL_XOR: {
-            llvm::Value* a =
-                builder.CreateICmpNE(read_varnode(op.inputs[0]),
-                                     llvm::ConstantInt::get(llvm::Type::getIntNTy(ctx, op.inputs[0].size * 8), 0));
-            llvm::Value* b =
-                builder.CreateICmpNE(read_varnode(op.inputs[1]),
-                                     llvm::ConstantInt::get(llvm::Type::getIntNTy(ctx, op.inputs[1].size * 8), 0));
-            llvm::Value* res = (opc == ghidra::CPUI_BOOL_AND)
-                                   ? builder.CreateAnd(a, b)
-                                   : (opc == ghidra::CPUI_BOOL_OR ? builder.CreateOr(a, b) : builder.CreateXor(a, b));
-            write_varnode(*op.output, builder.CreateZExt(res, llvm::Type::getIntNTy(ctx, op.output->size * 8)));
-            break;
-          }
-
-          case ghidra::CPUI_SUBPIECE: {
-            // out = trunc(in0 >> (in1 * 8))
-            llvm::Value* v = read_varnode(op.inputs[0]);
-            uint64_t low_byte = op.inputs[1].offset;
-            if (low_byte > 0) {
-              v = builder.CreateLShr(v, llvm::ConstantInt::get(v->getType(), low_byte * 8));
-            }
-            write_varnode(*op.output, coerce_int(v, op.output->size * 8));
-            break;
-          }
-
-          case ghidra::CPUI_PIECE: {
-            // out = (zext(hi) << (lo_bytes * 8)) | zext(lo)
-            unsigned out_bits = op.output->size * 8;
-            auto* out_ty = llvm::Type::getIntNTy(ctx, out_bits);
-            llvm::Value* hi = builder.CreateZExtOrTrunc(read_varnode(op.inputs[0]), out_ty);
-            llvm::Value* lo = builder.CreateZExtOrTrunc(read_varnode(op.inputs[1]), out_ty);
-            llvm::Value* shifted = builder.CreateShl(hi, llvm::ConstantInt::get(out_ty, op.inputs[1].size * 8));
-            write_varnode(*op.output, builder.CreateOr(shifted, lo));
-            break;
-          }
-
-          case ghidra::CPUI_POPCOUNT: {
-            llvm::Value* v = read_varnode(op.inputs[0]);
-            llvm::Value* pc = builder.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, v);
-            write_varnode(*op.output, coerce_int(pc, op.output->size * 8));
-            break;
-          }
-
-          case ghidra::CPUI_LZCOUNT: {
-            llvm::Value* v = read_varnode(op.inputs[0]);
-            llvm::Function* ctlz = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::ctlz, {v->getType()});
-            llvm::Value* lz = builder.CreateCall(ctlz, {v, llvm::ConstantInt::getFalse(ctx)});
-            write_varnode(*op.output, coerce_int(lz, op.output->size * 8));
-            break;
-          }
-
           case ghidra::CPUI_BRANCH: {
             if (op.inputs[0].space == VarnodeSpace::Const) {
-              const auto& tvn = op.inputs[0];
-              int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
-                                                           : static_cast<int64_t>(tvn.offset);
-              int64_t tidx = static_cast<int64_t>(op_i) + rel;
+              int64_t tidx = static_cast<int64_t>(op_i) + sext_pcode_rel(op.inputs[0]);
               auto it = intra_bbs.find(static_cast<size_t>(tidx));
               if (it != intra_bbs.end()) {
                 builder.CreateBr(it->second);
@@ -3498,10 +3300,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
             llvm::Value* cond_raw = read_varnode(op.inputs[1]);
             llvm::Value* cond = builder.CreateICmpNE(cond_raw, llvm::ConstantInt::get(cond_raw->getType(), 0));
             if (op.inputs[0].space == VarnodeSpace::Const) {
-              const auto& tvn = op.inputs[0];
-              int64_t rel = (tvn.size > 0 && tvn.size < 8) ? llvm::SignExtend64(tvn.offset, tvn.size * 8)
-                                                           : static_cast<int64_t>(tvn.offset);
-              int64_t tidx = static_cast<int64_t>(op_i) + rel;
+              int64_t tidx = static_cast<int64_t>(op_i) + sext_pcode_rel(op.inputs[0]);
               llvm::BasicBlock* true_bb =
                   intra_bbs.contains(static_cast<size_t>(tidx)) ? intra_bbs[static_cast<size_t>(tidx)] : exit_bb;
               llvm::BasicBlock* fall_bb = llvm::BasicBlock::Create(ctx, "intra_cont", fn);
@@ -3719,114 +3518,27 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
             break;
           }
 
-          case ghidra::CPUI_FLOAT_INT2FLOAT:
-          case ghidra::CPUI_FLOAT_FLOAT2FLOAT:
-          case ghidra::CPUI_FLOAT_TRUNC:
-          case ghidra::CPUI_FLOAT_ADD:
-          case ghidra::CPUI_FLOAT_SUB:
-          case ghidra::CPUI_FLOAT_MULT:
-          case ghidra::CPUI_FLOAT_DIV:
-          case ghidra::CPUI_FLOAT_NEG:
-          case ghidra::CPUI_FLOAT_ABS:
-          case ghidra::CPUI_FLOAT_SQRT:
-          case ghidra::CPUI_FLOAT_EQUAL:
-          case ghidra::CPUI_FLOAT_NOTEQUAL:
-          case ghidra::CPUI_FLOAT_LESS:
-          case ghidra::CPUI_FLOAT_LESSEQUAL:
-          case ghidra::CPUI_FLOAT_NAN: {
-            auto fp_ty_for = [&](uint32_t sz_bytes) -> llvm::Type* {
-              if (sz_bytes == 4) return llvm::Type::getFloatTy(ctx);
-              if (sz_bytes == 8) return llvm::Type::getDoubleTy(ctx);
-              return nullptr;
-            };
-            bool handled_fp = false;
+          default: {
             if (op.output.has_value() && !op.inputs.empty()) {
-              llvm::Type* out_int_ty = llvm::Type::getIntNTy(ctx, op.output->size * 8);
-              if (opc == ghidra::CPUI_FLOAT_INT2FLOAT) {
-                if (llvm::Type* fty = fp_ty_for(op.output->size)) {
-                  llvm::Value* iv = read_varnode(op.inputs[0]);
-                  llvm::Value* fv = builder.CreateSIToFP(iv, fty);
-                  write_varnode(*op.output, builder.CreateBitCast(fv, out_int_ty));
-                  handled_fp = true;
-                }
-              } else if (opc == ghidra::CPUI_FLOAT_FLOAT2FLOAT) {
-                llvm::Type* src_fty = fp_ty_for(op.inputs[0].size);
-                llvm::Type* dst_fty = fp_ty_for(op.output->size);
-                if (src_fty && dst_fty) {
-                  llvm::Value* sf = builder.CreateBitCast(read_varnode(op.inputs[0]), src_fty);
-                  llvm::Value* df = (op.output->size > op.inputs[0].size)   ? builder.CreateFPExt(sf, dst_fty)
-                                    : (op.output->size < op.inputs[0].size) ? builder.CreateFPTrunc(sf, dst_fty)
-                                                                            : sf;
-                  write_varnode(*op.output, builder.CreateBitCast(df, out_int_ty));
-                  handled_fp = true;
-                }
-              } else if (opc == ghidra::CPUI_FLOAT_TRUNC) {
-                if (llvm::Type* src_fty = fp_ty_for(op.inputs[0].size)) {
-                  llvm::Value* sf = builder.CreateBitCast(read_varnode(op.inputs[0]), src_fty);
-                  write_varnode(*op.output, builder.CreateFPToSI(sf, out_int_ty));
-                  handled_fp = true;
-                }
-              } else if (opc == ghidra::CPUI_FLOAT_ADD || opc == ghidra::CPUI_FLOAT_SUB ||
-                         opc == ghidra::CPUI_FLOAT_MULT || opc == ghidra::CPUI_FLOAT_DIV) {
-                llvm::Type* fty = fp_ty_for(op.output->size);
-                if (fty && op.inputs.size() >= 2 && op.inputs[0].size == op.output->size &&
-                    op.inputs[1].size == op.output->size) {
-                  llvm::Value* a = builder.CreateBitCast(read_varnode(op.inputs[0]), fty);
-                  llvm::Value* b = builder.CreateBitCast(read_varnode(op.inputs[1]), fty);
-                  llvm::Value* r = nullptr;
-                  if (opc == ghidra::CPUI_FLOAT_ADD) r = builder.CreateFAdd(a, b);
-                  else if (opc == ghidra::CPUI_FLOAT_SUB) r = builder.CreateFSub(a, b);
-                  else if (opc == ghidra::CPUI_FLOAT_MULT) r = builder.CreateFMul(a, b);
-                  else r = builder.CreateFDiv(a, b);
-                  write_varnode(*op.output, builder.CreateBitCast(r, out_int_ty));
-                  handled_fp = true;
-                }
-              } else if (opc == ghidra::CPUI_FLOAT_NEG || opc == ghidra::CPUI_FLOAT_ABS ||
-                         opc == ghidra::CPUI_FLOAT_SQRT) {
-                llvm::Type* fty = fp_ty_for(op.output->size);
-                if (fty && op.inputs[0].size == op.output->size) {
-                  llvm::Value* a = builder.CreateBitCast(read_varnode(op.inputs[0]), fty);
-                  llvm::Value* r = nullptr;
-                  if (opc == ghidra::CPUI_FLOAT_NEG) {
-                    r = builder.CreateFNeg(a);
-                  } else if (opc == ghidra::CPUI_FLOAT_ABS) {
-                    auto* fn_abs = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::fabs, {fty});
-                    r = builder.CreateCall(fn_abs, {a});
-                  } else {
-                    auto* fn_sqrt = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::sqrt, {fty});
-                    r = builder.CreateCall(fn_sqrt, {a});
-                  }
-                  write_varnode(*op.output, builder.CreateBitCast(r, out_int_ty));
-                  handled_fp = true;
-                }
-              } else if (opc == ghidra::CPUI_FLOAT_NAN) {
-                if (llvm::Type* fty = fp_ty_for(op.inputs[0].size)) {
-                  llvm::Value* a = builder.CreateBitCast(read_varnode(op.inputs[0]), fty);
-                  llvm::Value* c = builder.CreateFCmpUNO(a, a);
-                  write_varnode(*op.output, builder.CreateZExt(c, out_int_ty));
-                  handled_fp = true;
-                }
+              llvm::SmallVector<llvm::Value*, 4> pure_ins;
+              uint64_t aux_bytes = 0;
+              if (opc == ghidra::CPUI_SUBPIECE && op.inputs.size() >= 2) {
+                pure_ins.push_back(read_varnode(op.inputs[0]));
+                aux_bytes = op.inputs[1].offset;
               } else {
-                // FLOAT_EQUAL / FLOAT_NOTEQUAL / FLOAT_LESS / FLOAT_LESSEQUAL
-                llvm::Type* fty = fp_ty_for(op.inputs[0].size);
-                if (fty && op.inputs.size() >= 2 && op.inputs[1].size == op.inputs[0].size) {
-                  llvm::Value* a = builder.CreateBitCast(read_varnode(op.inputs[0]), fty);
-                  llvm::Value* b = builder.CreateBitCast(read_varnode(op.inputs[1]), fty);
-                  llvm::Value* c = nullptr;
-                  if (opc == ghidra::CPUI_FLOAT_EQUAL) c = builder.CreateFCmpOEQ(a, b);
-                  else if (opc == ghidra::CPUI_FLOAT_NOTEQUAL) c = builder.CreateFCmpUNE(a, b);
-                  else if (opc == ghidra::CPUI_FLOAT_LESS) c = builder.CreateFCmpOLT(a, b);
-                  else c = builder.CreateFCmpOLE(a, b);
-                  write_varnode(*op.output, builder.CreateZExt(c, out_int_ty));
-                  handled_fp = true;
+                for (const auto& inp : op.inputs) {
+                  pure_ins.push_back(read_varnode(inp));
+                }
+                if (opc == ghidra::CPUI_PIECE && op.inputs.size() >= 2) {
+                  aux_bytes = op.inputs[1].size;
                 }
               }
+              if (llvm::Value* lowered =
+                      lower_pure_pcode_op(builder, mod, op.opcode, pure_ins, op.output->size, aux_bytes)) {
+                write_varnode(*op.output, lowered);
+                break;
+              }
             }
-            if (handled_fp) break;
-            [[fallthrough]];
-          }
-
-          default: {
             // Unsupported/rare P-Code op (e.g. exotic x87 float): emit named intrinsic placeholder
             std::string uname = std::string("karyo.pcode.") + SleighEngine::opcode_name(op.opcode);
             std::vector<llvm::Value*> args;
