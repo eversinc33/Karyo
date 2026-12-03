@@ -1382,6 +1382,7 @@ class ExplorerSession {
     }
 
     auto out_lm = LiftedModule::from_bitcode(raw_lm_->to_bitcode(), arch_, opts_.entry_va);
+    opt_resolved_sentinel_sites_.clear();
     if (opts_.optimize) {
       llvm::LLVMContext* saved_ctx = ctx_;
       llvm::Module* saved_mod = mod_;
@@ -1453,6 +1454,10 @@ class ExplorerSession {
     out.unresolved_sites = rep_.unresolved_sites;
     out.unresolved_sites.insert(out.unresolved_sites.end(), max_nodes_unresolved_.begin(), max_nodes_unresolved_.end());
     for (const auto& [bname, site] : indirect_sites_) {
+      if (!site.is_tail_call && opt_resolved_sentinel_sites_.contains(bname)) {
+        ++out.vm_exits;
+        continue;
+      }
       out.unresolved_sites.push_back(ConcolicUnresolvedSite{site.from_nk.addr, site.from_nk.vpc,
                                                             site.is_tail_call ? "call_indirect" : "jump_indirect"});
       std::string ssa_nm;
@@ -5706,12 +5711,30 @@ class ExplorerSession {
 
     std::vector<llvm::CallInst*> to_erase;
     std::vector<llvm::Instruction*> maybe_dead_ptrs;
+    std::unordered_set<std::string> candidate_sentinel_sites;
+    const VA ptr_mask = (ptr_bits_ == 64) ? ~0ULL : ((1ULL << ptr_bits_) - 1ULL);
+    const VA sentinel_masked = opts_.sentinel_va & ptr_mask;
     bool changed = false;
 
     for (llvm::BasicBlock& bb : *out_fn_) {
       for (llvm::Instruction& inst : bb) {
         auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
-        if (!call || call->getCalledFunction() != nullptr || call->getType() != iptr_ty) continue;
+        if (!call) continue;
+        if (call->getCalledFunction() && call->getCalledFunction()->getName() == "karyo.jump_indirect" &&
+            call->arg_size() >= 1) {
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+              ci && ci->getBitWidth() <= 64 && (ci->getZExtValue() & ptr_mask) == sentinel_masked) {
+            if (auto* md = call->getMetadata("karyo.site"); md && md->getNumOperands() >= 1) {
+              if (auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0))) {
+                candidate_sentinel_sites.insert(mds->getString().str());
+              }
+            }
+            to_erase.push_back(call);
+            changed = true;
+          }
+          continue;
+        }
+        if (call->getCalledFunction() != nullptr || call->getType() != iptr_ty) continue;
         llvm::Value* callee = call->getCalledOperand();
         if (!callee || llvm::Operator::getOpcode(callee) != llvm::Instruction::IntToPtr) continue;
         auto* ci = llvm::dyn_cast<llvm::ConstantInt>(llvm::cast<llvm::Operator>(callee)->getOperand(0));
@@ -5780,6 +5803,25 @@ class ExplorerSession {
     if (!changed) return false;
     for (llvm::CallInst* c : to_erase) {
       c->eraseFromParent();
+    }
+    if (!candidate_sentinel_sites.empty()) {
+      for (llvm::BasicBlock& bb : *out_fn_) {
+        for (llvm::Instruction& inst : bb) {
+          auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+          if (!call || !call->getCalledFunction() || call->getCalledFunction()->getName() != "karyo.jump_indirect") {
+            continue;
+          }
+          if (auto* md = call->getMetadata("karyo.site"); md && md->getNumOperands() >= 1) {
+            if (auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0))) {
+              candidate_sentinel_sites.erase(mds->getString().str());
+            }
+          }
+        }
+      }
+      opt_resolved_sentinel_sites_.insert(candidate_sentinel_sites.begin(), candidate_sentinel_sites.end());
+    }
+    if (auto* jfn = mod_->getFunction("karyo.jump_indirect"); jfn && jfn->use_empty()) {
+      jfn->eraseFromParent();
     }
     for (llvm::Instruction* p : maybe_dead_ptrs) {
       if (p && p->use_empty()) p->eraseFromParent();
@@ -5954,6 +5996,7 @@ class ExplorerSession {
   uint64_t next_site_id_ = 1;
   std::unordered_map<uint64_t, std::string> site_id_to_bname_;
   std::unordered_map<std::string, JumpIndirectSite> indirect_sites_;
+  std::unordered_set<std::string> opt_resolved_sentinel_sites_;
   std::map<std::string, VA> auto_bound_syms_;
   ConcolicReport rep_;
 };
