@@ -69,3 +69,17 @@ Devirtualized Tencent VM DriverEntry for ACE:
 ### Disclaimer
 
 **Karyo** is experimental software, and as any software, not free of bugs. Feel free to [report bugs and request features via GitHub Issues](https://github.com/eversinc33/Karyo/issues). Please include a minimal reproducer (or the sample), the exact commands/scripts you ran, and the relevant logs.
+
+### License and Attribution
+
+All material in this repository is licensed under MIT License, except for TODO venddored moodules
+
+Please use the following BibTeX template to cite Karyo in scientific discourse:
+
+@misc{karyo,
+   author = {eversinc33},
+   year = {2026},
+   note = {https://github.com/eversinc33/Karyo},
+   title = {Karyo: Agent-first Binary Lifter and API for Deobfuscation and Devirtualization}
+}
+
