@@ -447,6 +447,9 @@ def main() -> None:
 
     res: karyo.ConcolicResult | None = None
     next_site_targets: dict[int, list[int]] | None = None
+    prev_ir_len = -1
+    prev_open_sites = -1
+    prev_from_sig: tuple[tuple[int, tuple[int, ...]], ...] | None = None
 
     with proj.experiment("eac_devirt") as exp:
         for rnd in range(max(1, args.resolve_rounds)):
@@ -530,6 +533,22 @@ def main() -> None:
                         f"vpc={s.vpc:#x} rsp={s.rsp:#x} tgt={s.target_ssa_name}"
                     )
                 break
+
+            from_sig = tuple(
+                sorted(
+                    (
+                        next((s.from_va for s in res.jump_indirect_sites if s.site_id == sid), 0),
+                        tuple(tgts),
+                    )
+                    for sid, tgts in site_targets.items()
+                )
+            )
+            if len(ir_lines) == prev_ir_len and open_sites == prev_open_sites and from_sig == prev_from_sig:
+                print("    Converged (plateau reached on loop-back site); stopping.")
+                break
+            prev_ir_len = len(ir_lines)
+            prev_open_sites = open_sites
+            prev_from_sig = from_sig
             next_site_targets = site_targets
 
         assert res is not None
