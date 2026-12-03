@@ -30,10 +30,10 @@ std::vector<uint8_t> build_minimal_pe64(const std::vector<uint8_t>& text_code,
 
   // COFF File Header (20 bytes at nt+4)
   size_t coff = nt + 4;
-  write_u16(coff + 0, 0x8664);  // Machine = AMD64
-  write_u16(coff + 2, 2);       // NumberOfSections = 2 (.text, .rdata)
-  write_u16(coff + 16, 0xF0);   // SizeOfOptionalHeader = 240
-  write_u16(coff + 18, 0x0022); // Characteristics = EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+  write_u16(coff + 0, 0x8664);   // Machine = AMD64
+  write_u16(coff + 2, 2);        // NumberOfSections = 2 (.text, .rdata)
+  write_u16(coff + 16, 0xF0);    // SizeOfOptionalHeader = 240
+  write_u16(coff + 18, 0x0022);  // Characteristics = EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
 
   // Optional Header PE32+ (240 bytes at coff+20)
   size_t opt = coff + 20;
@@ -120,4 +120,35 @@ TEST(PEImageTest, LoadSyntheticPE64) {
   EXPECT_TRUE(img->is_readonly(0x140002000ULL));
   EXPECT_TRUE(img->base_overlay().is_constant(0x140002000ULL, 8));
   EXPECT_EQ(img->base_overlay().read_const_uint(0x140002000ULL, 4).value(), 0xDEADBEEFu);
+}
+
+TEST(OverlayTest, DeserializeRejectsOverflowAndInvalidMutability) {
+  auto append_u32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+    for (int i = 0; i < 4; ++i)
+      buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+  };
+  auto append_u64 = [](std::vector<uint8_t>& buf, uint64_t v) {
+    for (int i = 0; i < 8; ++i)
+      buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+  };
+
+  // Crafted blob with data_len = UINT64_MAX - 10 (would wrap pos + data_len)
+  std::vector<uint8_t> overflow_blob = {'K', 'R', 'O', 'V'};
+  append_u32(overflow_blob, 1);  // version
+  append_u32(overflow_blob, 1);  // count
+  append_u64(overflow_blob, 0x1000);
+  overflow_blob.push_back(static_cast<uint8_t>(karyo::MemoryMutability::Constant));
+  append_u32(overflow_blob, 0);  // label_len
+  append_u64(overflow_blob, UINT64_MAX - 10);
+  EXPECT_THROW(karyo::OverlayMap::deserialize(overflow_blob), std::runtime_error);
+
+  // Crafted blob with invalid mutability enum byte (99)
+  std::vector<uint8_t> bad_mut_blob = {'K', 'R', 'O', 'V'};
+  append_u32(bad_mut_blob, 1);
+  append_u32(bad_mut_blob, 1);
+  append_u64(bad_mut_blob, 0x1000);
+  bad_mut_blob.push_back(99);
+  append_u32(bad_mut_blob, 0);
+  append_u64(bad_mut_blob, 0);
+  EXPECT_THROW(karyo::OverlayMap::deserialize(bad_mut_blob), std::runtime_error);
 }

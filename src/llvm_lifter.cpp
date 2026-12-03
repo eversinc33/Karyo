@@ -1206,12 +1206,16 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
       if (!found_disp || !found_phi) break;
 
       if (opt_merge_pred && opt_sub_phi) {
+        std::vector<llvm::PHINode*> to_demote;
         for (auto& bbb : F) {
           for (auto& p : bbb.phis()) {
             if (&p != found_phi && &p != opt_sub_phi) {
-              llvm::DemotePHIToStack(&p);
+              to_demote.push_back(&p);
             }
           }
+        }
+        for (auto* p : to_demote) {
+          llvm::DemotePHIToStack(p);
         }
         std::vector<llvm::Instruction*> escaping_in_merge;
         for (auto& I : *opt_merge_pred) {

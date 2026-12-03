@@ -7,8 +7,8 @@ TEST(WorkspaceTest, ExperimentCommitRollbackAndDiff) {
   auto tmp = std::filesystem::temp_directory_path() / "karyo_test_ws_exp";
   std::filesystem::remove_all(tmp);
 
-  auto ws = karyo::Workspace::create(tmp.string(), "dummy.exe", karyo::Arch::X86_64,
-                                     0x140000000ULL, 0x140001000ULL, "deadbeef");
+  auto ws = karyo::Workspace::create(tmp.string(), "dummy.exe", karyo::Arch::X86_64, 0x140000000ULL, 0x140001000ULL,
+                                     "deadbeef");
   std::string root = ws->head_commit();
   EXPECT_EQ(ws->current_branch(), "main");
 
@@ -52,6 +52,22 @@ TEST(WorkspaceTest, ExperimentCommitRollbackAndDiff) {
 
   ws2->checkout(c1);
   EXPECT_EQ(ws2->load_function_metrics(0x140001000ULL)->insn_count, 100u);
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(WorkspaceTest, GetBlobRejectsPathTraversalAndMalformedHashes) {
+  auto tmp = std::filesystem::temp_directory_path() / "karyo_test_ws_traversal";
+  std::filesystem::remove_all(tmp);
+
+  auto ws = karyo::Workspace::create(tmp.string(), "dummy.exe", karyo::Arch::X86_64, 0x140000000ULL, 0x140001000ULL,
+                                     "deadbeef");
+  EXPECT_THROW(ws->get_blob("../../etc/passwd"), std::runtime_error);
+  EXPECT_THROW(ws->get_blob("/etc/passwd"), std::runtime_error);
+  EXPECT_THROW(ws->get_blob("not_a_64_char_hex_hash"), std::runtime_error);
+  EXPECT_THROW(ws->get_blob(std::string(64, 'G')), std::runtime_error);
+  // Valid 64-hex hash that does not exist returns nullopt cleanly
+  EXPECT_FALSE(ws->get_blob(std::string(64, 'a')).has_value());
 
   std::filesystem::remove_all(tmp);
 }

@@ -892,13 +892,10 @@ PyObject* py_module_specialize_paths(PyObject*, PyObject* args) {
   PyObject* target_blocks_obj = Py_None;
   PyObject* state_phis_obj = Py_None;
   unsigned long max_hops = 24;
-  unsigned long max_iters = 64;
+  unsigned long long max_iters = 64;
   PyObject* ov_cap = Py_None;
   if (!PyArg_ParseTuple(args, "O|OOkKO", &cap, &target_blocks_obj, &state_phis_obj, &max_hops, &max_iters, &ov_cap)) {
-    PyErr_Clear();
-    if (!PyArg_ParseTuple(args, "O|OOkkO", &cap, &target_blocks_obj, &state_phis_obj, &max_hops, &max_iters, &ov_cap)) {
-      return nullptr;
-    }
+    return nullptr;
   }
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
@@ -1442,16 +1439,29 @@ std::shared_ptr<karyo::StateExpr> parse_state_expr(PyObject* d) {
 }
 
 constexpr const char* kStateViewCap = "karyo.ConcolicStateView";
+
+struct StateViewBox {
+  const karyo::ConcolicStateView* view = nullptr;
+};
+
+void destroy_state_view_box(PyObject* cap) {
+  auto* box = static_cast<StateViewBox*>(PyCapsule_GetPointer(cap, kStateViewCap));
+  delete box;
+}
 }  // namespace
 
 PyObject* py_state_view_read_reg(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
   const char* reg_name = nullptr;
   if (!PyArg_ParseTuple(args, "Os", &cap, &reg_name)) return nullptr;
-  auto* view = static_cast<const karyo::ConcolicStateView*>(PyCapsule_GetPointer(cap, kStateViewCap));
-  if (!view) return nullptr;
+  auto* box = static_cast<StateViewBox*>(PyCapsule_GetPointer(cap, kStateViewCap));
+  if (!box) return nullptr;
+  if (!box->view) {
+    PyErr_SetString(PyExc_RuntimeError, "ConcolicStateProxy expired outside callback");
+    return nullptr;
+  }
   KARYO_PY_TRY
-  auto val = view->read_reg(reg_name ? reg_name : "");
+  auto val = box->view->read_reg(reg_name ? reg_name : "");
   if (!val) Py_RETURN_NONE;
   return PyLong_FromUnsignedLongLong(*val);
   KARYO_PY_CATCH
@@ -1462,10 +1472,14 @@ PyObject* py_state_view_read_mem(PyObject*, PyObject* args) {
   unsigned long long va = 0;
   unsigned long size = 8;
   if (!PyArg_ParseTuple(args, "OK|k", &cap, &va, &size)) return nullptr;
-  auto* view = static_cast<const karyo::ConcolicStateView*>(PyCapsule_GetPointer(cap, kStateViewCap));
-  if (!view) return nullptr;
+  auto* box = static_cast<StateViewBox*>(PyCapsule_GetPointer(cap, kStateViewCap));
+  if (!box) return nullptr;
+  if (!box->view) {
+    PyErr_SetString(PyExc_RuntimeError, "ConcolicStateProxy expired outside callback");
+    return nullptr;
+  }
   KARYO_PY_TRY
-  auto val = view->read_mem(va, static_cast<uint32_t>(size));
+  auto val = box->view->read_mem(va, static_cast<uint32_t>(size));
   if (!val) Py_RETURN_NONE;
   return PyLong_FromUnsignedLongLong(*val);
   KARYO_PY_CATCH
@@ -1573,11 +1587,19 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
       opts.node_key.custom_key_fn = [holder](const karyo::ConcolicStateView& view, karyo::VA next_va,
                                              uint64_t default_ctx) -> uint64_t {
         PyGILState_STATE gstate = PyGILState_Ensure();
-        PyObject* v_cap = PyCapsule_New(const_cast<karyo::ConcolicStateView*>(&view), kStateViewCap, nullptr);
+        auto* vbox = new StateViewBox{&view};
+        PyObject* v_cap = PyCapsule_New(vbox, kStateViewCap, destroy_state_view_box);
+        if (!v_cap) {
+          delete vbox;
+          PyErr_Print();
+          PyGILState_Release(gstate);
+          throw std::runtime_error("Failed to allocate ConcolicStateView capsule");
+        }
         PyObject* cargs = Py_BuildValue("(OKK)", v_cap, static_cast<unsigned long long>(next_va),
                                         static_cast<unsigned long long>(default_ctx));
-        PyObject* res = PyObject_CallObject(holder.get(), cargs);
-        Py_DECREF(cargs);
+        PyObject* res = cargs ? PyObject_CallObject(holder.get(), cargs) : nullptr;
+        vbox->view = nullptr;
+        Py_XDECREF(cargs);
         Py_DECREF(v_cap);
         if (!res) {
           PyErr_Print();
@@ -1672,10 +1694,18 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
       opts.call_boundary.custom_call_effect_fn = [holder](const karyo::ConcolicStateView& view,
                                                           karyo::VA target_va) -> std::optional<karyo::CallEffect> {
         PyGILState_STATE gstate = PyGILState_Ensure();
-        PyObject* v_cap = PyCapsule_New(const_cast<karyo::ConcolicStateView*>(&view), kStateViewCap, nullptr);
+        auto* vbox = new StateViewBox{&view};
+        PyObject* v_cap = PyCapsule_New(vbox, kStateViewCap, destroy_state_view_box);
+        if (!v_cap) {
+          delete vbox;
+          PyErr_Print();
+          PyGILState_Release(gstate);
+          throw std::runtime_error("Failed to allocate ConcolicStateView capsule");
+        }
         PyObject* cargs = Py_BuildValue("(OK)", v_cap, static_cast<unsigned long long>(target_va));
-        PyObject* res = PyObject_CallObject(holder.get(), cargs);
-        Py_DECREF(cargs);
+        PyObject* res = cargs ? PyObject_CallObject(holder.get(), cargs) : nullptr;
+        vbox->view = nullptr;
+        Py_XDECREF(cargs);
         Py_DECREF(v_cap);
         if (!res) {
           PyErr_Print();
@@ -1901,7 +1931,7 @@ PyObject* py_project_verify_by_emulation(PyObject*, PyObject* args) {
   const char* patched_path = "";
   int use_raw_shim = 0;
   int stub_iat = 1;
-  unsigned long max_insns = 100000;
+  unsigned long long max_insns = 100000;
   if (!PyArg_ParseTuple(args, "OK|OOsiiK", &cap, &va, &cases_obj, &cand_mod_obj, &patched_path, &use_raw_shim,
                         &stub_iat, &max_insns)) {
     return nullptr;

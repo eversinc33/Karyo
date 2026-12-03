@@ -599,7 +599,59 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
 
     // Reserve tiny helper stubs in `.karyo` for MSVC `__chkstk`, `karyo.intrinsic.*`, and `karyo.call_indirect`
     const size_t chkstk_stub_off = align_up(karyo_buf.size(), 8);
-    karyo_buf.push_back(0xC3);  // ret
+    karyo_buf.resize(chkstk_stub_off, 0xCC);
+    if (arch == Arch::X86_64) {
+      // Win64 `__chkstk`: RAX = requested bytes; probe every 4KB down to (caller_rsp - RAX),
+      // preserving RAX, RSP, R10, R11.
+      karyo_buf.insert(karyo_buf.end(), {
+                                            0x48, 0x83, 0xEC, 0x10,        // sub rsp, 16
+                                            0x4C, 0x89, 0x14, 0x24,        // mov [rsp], r10
+                                            0x4C, 0x89, 0x5C, 0x24, 0x08,  // mov [rsp+8], r11
+                                            0x4C, 0x8D, 0x5C, 0x24, 0x18,  // lea r11, [rsp+24]
+                                            0x4D, 0x89, 0xDA,              // mov r10, r11
+                                            0x49, 0x29, 0xC2,              // sub r10, rax
+                                            0x73, 0x03,                    // jae .loop
+                                            0x45, 0x31, 0xD2,              // xor r10d, r10d
+                                            // .loop:
+                                            0x49, 0x81, 0xEB, 0x00, 0x10, 0x00, 0x00,  // sub r11, 0x1000
+                                            0x72, 0x0B,                                // jb .done
+                                            0x4D, 0x39, 0xD3,                          // cmp r11, r10
+                                            0x76, 0x06,                                // jbe .done
+                                            0x41, 0xF6, 0x03, 0x00,                    // test byte ptr [r11], 0
+                                            0xEB, 0xEC,                                // jmp .loop
+                                            // .done:
+                                            0x48, 0x85, 0xC0,        // test rax, rax
+                                            0x74, 0x04,              // jz .ret
+                                            0x41, 0xF6, 0x02, 0x00,  // test byte ptr [r10], 0
+                                            // .ret:
+                                            0x4C, 0x8B, 0x14, 0x24,        // mov r10, [rsp]
+                                            0x4C, 0x8B, 0x5C, 0x24, 0x08,  // mov r11, [rsp+8]
+                                            0x48, 0x83, 0xC4, 0x10,        // add rsp, 16
+                                            0xC3                           // ret
+                                        });
+    } else {
+      // Win32 `_chkstk` / `_alloca_probe`: EAX = requested bytes; probe every 4KB,
+      // allocate ESP = caller_esp - EAX, preserve ECX, and jump to return address.
+      karyo_buf.insert(karyo_buf.end(), {
+                                            0x51,                    // push ecx
+                                            0x8D, 0x4C, 0x24, 0x08,  // lea ecx, [esp+8]
+                                            // .loop:
+                                            0x3D, 0x00, 0x10, 0x00, 0x00,        // cmp eax, 0x1000
+                                            0x72, 0x0F,                          // jb .last
+                                            0x81, 0xE9, 0x00, 0x10, 0x00, 0x00,  // sub ecx, 0x1000
+                                            0x85, 0x01,                          // test [ecx], eax
+                                            0x2D, 0x00, 0x10, 0x00, 0x00,        // sub eax, 0x1000
+                                            0xEB, 0xEA,                          // jmp .loop
+                                            // .last:
+                                            0x29, 0xC1,        // sub ecx, eax
+                                            0x85, 0x01,        // test [ecx], eax
+                                            0x89, 0xE0,        // mov eax, esp
+                                            0x89, 0xCC,        // mov esp, ecx
+                                            0x8B, 0x08,        // mov ecx, [eax]
+                                            0x8B, 0x40, 0x04,  // mov eax, [eax+4]
+                                            0xFF, 0xE0         // jmp eax
+                                        });
+    }
 
     const size_t swi_stub_off = align_up(karyo_buf.size(), 8);
     karyo_buf.resize(swi_stub_off, 0xCC);

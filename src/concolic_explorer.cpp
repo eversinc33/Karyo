@@ -1391,9 +1391,17 @@ class ExplorerSession {
       for (const char* r : {"RIP", "GS_OFFSET", "FS_OFFSET", "rflags"}) {
         add_reg(r, 8);
       }
-      for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7", "XMM8", "XMM9", "XMM10",
-                            "XMM11", "XMM12", "XMM13", "XMM14", "XMM15"}) {
-        add_reg(x, 16);
+      for (int xi = 0; xi < 16; ++xi) {
+        std::string ymm_nm = "YMM" + std::to_string(xi);
+        std::string xmm_nm = "XMM" + std::to_string(xi);
+        if (sleigh_->register_varnode(ymm_nm)) {
+          add_reg(ymm_nm.c_str(), 32);
+          if (auto it = reg_by_name_.find(ymm_nm); it != reg_by_name_.end()) {
+            reg_by_name_[xmm_nm] = {it->second.first, 16};
+          }
+        } else {
+          add_reg(xmm_nm.c_str(), 16);
+        }
       }
       // Common sub-register aliases for `read_reg` / `initial_regs`
       auto alias_low = [&](const char* sub, const char* full, uint32_t sz, uint32_t delta = 0) {
@@ -1424,8 +1432,17 @@ class ExplorerSession {
            {"EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP", "ESP", "EIP", "FS_OFFSET", "GS_OFFSET", "eflags"}) {
         add_reg(r, 4);
       }
-      for (const char* x : {"XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7"}) {
-        add_reg(x, 16);
+      for (int xi = 0; xi < 8; ++xi) {
+        std::string ymm_nm = "YMM" + std::to_string(xi);
+        std::string xmm_nm = "XMM" + std::to_string(xi);
+        if (sleigh_->register_varnode(ymm_nm)) {
+          add_reg(ymm_nm.c_str(), 32);
+          if (auto it = reg_by_name_.find(ymm_nm); it != reg_by_name_.end()) {
+            reg_by_name_[xmm_nm] = {it->second.first, 16};
+          }
+        } else {
+          add_reg(xmm_nm.c_str(), 16);
+        }
       }
     }
 
@@ -1439,9 +1456,9 @@ class ExplorerSession {
       }
     }
 
-    // Reserve extra space for any rare on-demand SLEIGH register varnodes
+    // Reserve extra space for any rare on-demand SLEIGH register varnodes (e.g. x87/AVX-512/CR/DR)
     dynamic_reg_cursor_ = (reg_buf_size_ + 15) & ~15u;
-    reg_buf_size_ = dynamic_reg_cursor_ + 256;
+    reg_buf_size_ = dynamic_reg_cursor_ + 2048;
 
     sp_reg_name_ = (arch_ == Arch::X86_64) ? "RSP" : "ESP";
     ret_reg_name_ = (arch_ == Arch::X86_64) ? "RAX" : "EAX";
@@ -1478,14 +1495,18 @@ class ExplorerSession {
         return cr.compact_off + static_cast<uint32_t>(sleigh_off - cr.sleigh_off);
       }
     }
-    uint64_t key = (sleigh_off << 8) | (size & 0xFF);
-    auto it = dyn_reg_offsets_.find(key);
-    if (it != dyn_reg_offsets_.end()) return it->second;
-    uint32_t off = dynamic_reg_cursor_;
-    if (off + size <= reg_buf_size_) {
-      dynamic_reg_cursor_ += size;
+    for (const auto& dr : dyn_regs_) {
+      if (sleigh_off >= dr.sleigh_off && (sleigh_off + size) <= (dr.sleigh_off + dr.size)) {
+        return dr.compact_off + static_cast<uint32_t>(sleigh_off - dr.sleigh_off);
+      }
     }
-    dyn_reg_offsets_[key] = off;
+    uint32_t off = dynamic_reg_cursor_;
+    if (size > reg_buf_size_ || off > reg_buf_size_ - size) {
+      throw std::runtime_error("ConcolicExplorer register buffer exhausted (sleigh_off=" + std::to_string(sleigh_off) +
+                               ", size=" + std::to_string(size) + ")");
+    }
+    dynamic_reg_cursor_ += size;
+    dyn_regs_.push_back(CompactReg{"", sleigh_off, size, off});
     return off;
   }
 
@@ -2282,6 +2303,8 @@ class ExplorerSession {
   struct ExecStep {
     size_t insn_idx = 0;
     size_t op_idx = 0;
+    uint32_t intra_forks_in_insn = 0;
+    uint32_t intra_back_edges = 0;
     llvm::BasicBlock* dst_bb = nullptr;
     ConcolicState st;
     std::unordered_map<uint64_t, SymVal> uniques;
@@ -3377,6 +3400,10 @@ class ExplorerSession {
       bool forked_or_terminated = false;
 
       for (; s.insn_idx < blk.insns.size() && !forked_or_terminated; ++s.insn_idx, s.op_idx = 0) {
+        if (s.op_idx == 0) {
+          s.intra_forks_in_insn = 0;
+          s.intra_back_edges = 0;
+        }
         const CachedInsn& cinsn = blk.insns[s.insn_idx];
         VA insn_next_va = cinsn.dis.va + cinsn.dis.length;
         bool has_more_insns = (s.insn_idx + 1 < blk.insns.size());
@@ -4195,6 +4222,13 @@ class ExplorerSession {
                 int64_t rel = static_cast<int64_t>(op.inputs[0].offset);
                 int64_t tidx = static_cast<int64_t>(s.op_idx) + rel;
                 if (tidx >= 0 && static_cast<size_t>(tidx) < ops.size()) {
+                  if (static_cast<size_t>(tidx) <= s.op_idx) {
+                    if (s.intra_forks_in_insn > 0 || ++s.intra_back_edges > 65536u) {
+                      emit_unexplored_cap_leaf(nk, cinsn.dis.va, nk.vpc, "symbolic_intra_loop", ir);
+                      forked_or_terminated = true;
+                      break;
+                    }
+                  }
                   s.op_idx = static_cast<size_t>(tidx) - 1;  // loop will ++s.op_idx
                   break;
                 }
@@ -4253,21 +4287,38 @@ class ExplorerSession {
               if (op.inputs[0].space == VarnodeSpace::Const) {
                 int64_t rel = static_cast<int64_t>(op.inputs[0].offset);
                 int64_t tidx = static_cast<int64_t>(s.op_idx) + rel;
-                ExecStep ft = s;
-                ft.dst_bb = t_bb;
-                ft.reg_ssa_cache.clear();
-                if (tidx >= 0 && static_cast<size_t>(tidx) < ops.size()) {
-                  ft.op_idx = static_cast<size_t>(tidx);
+                if (tidx >= 0 && static_cast<size_t>(tidx) <= s.op_idx) {
+                  // Backward intra-instruction P-Code loop (e.g. `REP MOVS`/`STOS`/`SCAS` with symbolic count):
+                  // do not unroll infinitely on `stack`; emit an explicit unexplored cap leaf on the taken back-edge.
+                  llvm::IRBuilder<> irt(t_bb);
+                  emit_unexplored_cap_leaf(nk, cinsn.dis.va, nk.vpc, "symbolic_intra_loop", irt);
+                  ExecStep ff = std::move(s);
+                  ff.dst_bb = f_bb;
+                  ff.reg_ssa_cache.clear();
+                  ff.op_idx += 1;
+                  ff.intra_forks_in_insn += 1;
+                  stack.push_back(std::move(ff));
                 } else {
-                  ft.insn_idx = s.insn_idx + 1;
-                  ft.op_idx = 0;
+                  ExecStep ft = s;
+                  ft.dst_bb = t_bb;
+                  ft.reg_ssa_cache.clear();
+                  ft.intra_forks_in_insn += 1;
+                  if (tidx >= 0 && static_cast<size_t>(tidx) < ops.size()) {
+                    ft.op_idx = static_cast<size_t>(tidx);
+                  } else {
+                    ft.insn_idx = s.insn_idx + 1;
+                    ft.op_idx = 0;
+                    ft.intra_forks_in_insn = 0;
+                    ft.intra_back_edges = 0;
+                  }
+                  ExecStep ff = std::move(s);
+                  ff.dst_bb = f_bb;
+                  ff.reg_ssa_cache.clear();
+                  ff.op_idx += 1;
+                  ff.intra_forks_in_insn += 1;
+                  stack.push_back(std::move(ff));
+                  stack.push_back(std::move(ft));
                 }
-                ExecStep ff = std::move(s);
-                ff.dst_bb = f_bb;
-                ff.reg_ssa_cache.clear();
-                ff.op_idx += 1;
-                stack.push_back(std::move(ff));
-                stack.push_back(std::move(ft));
               } else {
                 VA target = op.inputs[0].offset;
                 if (target == insn_next_va && has_more_insns) {
@@ -5536,7 +5587,7 @@ class ExplorerSession {
   uint32_t dynamic_reg_cursor_ = 0;
   std::vector<CompactReg> compact_regs_;
   std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> reg_by_name_;
-  std::unordered_map<uint64_t, uint32_t> dyn_reg_offsets_;
+  std::vector<CompactReg> dyn_regs_;
   std::unordered_set<uint32_t> gpr64_compact_offs_;
   std::unordered_set<uint64_t> flag_sleigh_offsets_;
   std::string sp_reg_name_;

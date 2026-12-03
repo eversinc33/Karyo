@@ -385,7 +385,7 @@ void append_u32(std::vector<uint8_t>& buf, uint32_t v) {
   }
 }
 uint64_t read_u64(const std::vector<uint8_t>& buf, size_t& pos) {
-  if (pos + 8 > buf.size()) throw std::runtime_error("Truncated overlay blob");
+  if (pos > buf.size() || buf.size() - pos < 8) throw std::runtime_error("Truncated overlay blob");
   uint64_t v = 0;
   for (int i = 0; i < 8; ++i) {
     v |= static_cast<uint64_t>(buf[pos++]) << (8 * i);
@@ -393,7 +393,7 @@ uint64_t read_u64(const std::vector<uint8_t>& buf, size_t& pos) {
   return v;
 }
 uint32_t read_u32(const std::vector<uint8_t>& buf, size_t& pos) {
-  if (pos + 4 > buf.size()) throw std::runtime_error("Truncated overlay blob");
+  if (pos > buf.size() || buf.size() - pos < 4) throw std::runtime_error("Truncated overlay blob");
   uint32_t v = 0;
   for (int i = 0; i < 4; ++i) {
     v |= static_cast<uint32_t>(buf[pos++]) << (8 * i);
@@ -433,15 +433,23 @@ OverlayMap OverlayMap::deserialize(const std::vector<uint8_t>& blob) {
   for (uint32_t i = 0; i < count; ++i) {
     VA va = read_u64(blob, pos);
     if (pos >= blob.size()) throw std::runtime_error("Truncated overlay blob");
-    auto mut = static_cast<MemoryMutability>(blob[pos++]);
+    uint8_t mut_raw = blob[pos++];
+    if (mut_raw > static_cast<uint8_t>(MemoryMutability::Volatile)) {
+      throw std::runtime_error("Invalid OverlayMap mutability value");
+    }
+    auto mut = static_cast<MemoryMutability>(mut_raw);
     uint32_t label_len = read_u32(blob, pos);
-    if (pos + label_len > blob.size()) throw std::runtime_error("Truncated overlay label");
+    if (static_cast<size_t>(label_len) > blob.size() - pos) {
+      throw std::runtime_error("Truncated overlay label");
+    }
     std::string label(reinterpret_cast<const char*>(blob.data() + pos), label_len);
     pos += label_len;
     uint64_t data_len = read_u64(blob, pos);
-    if (pos + data_len > blob.size()) throw std::runtime_error("Truncated overlay data");
+    if (data_len > static_cast<uint64_t>(blob.size() - pos)) {
+      throw std::runtime_error("Truncated overlay data");
+    }
     std::vector<uint8_t> data(blob.begin() + static_cast<std::ptrdiff_t>(pos),
-                              blob.begin() + static_cast<std::ptrdiff_t>(pos + data_len));
+                              blob.begin() + static_cast<std::ptrdiff_t>(pos + static_cast<size_t>(data_len)));
     pos += static_cast<size_t>(data_len);
     map.add_region(va, std::move(data), mut, std::move(label));
   }
