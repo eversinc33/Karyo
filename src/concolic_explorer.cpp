@@ -5346,6 +5346,106 @@ class ExplorerSession {
     return changed;
   }
 
+  bool resolve_folded_constant_indirect_calls() {
+    if (!out_fn_ || out_fn_->empty()) return false;
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    ConcolicState empty_st;
+    empty_st.regs.assign(reg_buf_size_, 0);
+    empty_st.reg_known = KnownSet(reg_buf_size_);
+
+    std::vector<llvm::CallInst*> to_erase;
+    std::vector<llvm::Instruction*> maybe_dead_ptrs;
+    bool changed = false;
+
+    for (llvm::BasicBlock& bb : *out_fn_) {
+      for (llvm::Instruction& inst : bb) {
+        auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (!call || call->getCalledFunction() != nullptr || call->getType() != iptr_ty) continue;
+        llvm::Value* callee = call->getCalledOperand();
+        if (!callee || llvm::Operator::getOpcode(callee) != llvm::Instruction::IntToPtr) continue;
+        auto* ci = llvm::dyn_cast<llvm::ConstantInt>(llvm::cast<llvm::Operator>(callee)->getOperand(0));
+        if (!ci || ci->getBitWidth() > 64) continue;
+
+        VA target = ci->getZExtValue();
+        CallEffect eff;
+        TargetKind kind = classify_target(empty_st, /*has_target=*/true, target, /*is_call_or_jmp_out=*/true, eff);
+        if (kind != TargetKind::ExternalCall || eff.symbol_name.empty()) continue;
+
+        int arity = eff.arity;
+        if (auto* existing = mod_->getFunction(eff.symbol_name)) {
+          if (existing->getReturnType() != iptr_ty || existing->isVarArg()) continue;
+          bool sig_ok = true;
+          for (const llvm::Argument& arg : existing->args()) {
+            if (arg.getType() != iptr_ty) {
+              sig_ok = false;
+              break;
+            }
+          }
+          if (!sig_ok) continue;
+          arity = static_cast<int>(existing->arg_size());
+        } else if (arity < 0) {
+          arity = static_cast<int>(call->arg_size());
+        }
+        arity = std::clamp(arity, 0, 12);
+
+        bool args_ok = true;
+        std::vector<llvm::Value*> call_args;
+        call_args.reserve(static_cast<size_t>(arity));
+        for (int a = 0; a < arity; ++a) {
+          if (static_cast<unsigned>(a) < call->arg_size()) {
+            llvm::Value* av = call->getArgOperand(static_cast<unsigned>(a));
+            if (av->getType() != iptr_ty) {
+              args_ok = false;
+              break;
+            }
+            call_args.push_back(av);
+          } else {
+            call_args.push_back(llvm::ConstantInt::get(iptr_ty, 0));
+          }
+        }
+        if (!args_ok) continue;
+
+        std::vector<llvm::Type*> arg_tys(static_cast<size_t>(arity), iptr_ty);
+        auto* ext_ty = llvm::FunctionType::get(iptr_ty, arg_tys, false);
+        auto ext_fn = mod_->getOrInsertFunction(eff.symbol_name, ext_ty);
+
+        llvm::IRBuilder<> B(call);
+        llvm::CallInst* repl = B.CreateCall(ext_fn, call_args);
+        if (eff.is_noreturn) {
+          if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee())) {
+            fdecl->setDoesNotReturn();
+          }
+          repl->setDoesNotReturn();
+        }
+        call->replaceAllUsesWith(repl);
+        to_erase.push_back(call);
+        if (auto* itp = llvm::dyn_cast<llvm::Instruction>(callee)) {
+          maybe_dead_ptrs.push_back(itp);
+        }
+        changed = true;
+      }
+    }
+
+    if (!changed) return false;
+    for (llvm::CallInst* c : to_erase) {
+      c->eraseFromParent();
+    }
+    for (llvm::Instruction* p : maybe_dead_ptrs) {
+      if (p && p->use_empty()) p->eraseFromParent();
+    }
+    if (!auto_bound_syms_.empty()) {
+      auto* nmd = mod_->getOrInsertNamedMetadata("karyo.extern_syms");
+      nmd->clearOperands();
+      auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+      for (const auto& [sym, va] : auto_bound_syms_) {
+        llvm::Metadata* ops[2] = {llvm::MDString::get(*ctx_, sym),
+                                  llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, va))};
+        nmd->addOperand(llvm::MDNode::get(*ctx_, ops));
+      }
+    }
+    return true;
+  }
+
   void run_three_round_optimization(LiftedModule& lm) {
     // Build a constant-folding overlay view where PE IAT slots are Volatile so data loads
     // from `[__imp_Foo]` are never folded into synthetic `0x7DF00xxx` stub addresses.
@@ -5415,6 +5515,9 @@ class ExplorerSession {
     byte_changed |= forward_overlapping_alloca_loads();
     if (byte_changed) {
       lm.run_passes("cleanup_split_phis,default<O3>,mba_simplify,adce", &fold_ov);
+    }
+    if (resolve_folded_constant_indirect_calls()) {
+      lm.run_passes("dce,adce,simplifycfg", &fold_ov);
     }
   }
 

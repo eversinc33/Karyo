@@ -332,3 +332,78 @@ def test_xmm_16byte_movups_preserves_partial_concrete_slot(tmp_path: Path) -> No
     assert ok, err
     assert "add i64 %rcx, 5" in res_opt.ir.text
 
+
+def test_folded_constant_indirect_call_resolves_to_extern_symbol(tmp_path: Path) -> None:
+    """Indirect `call reg` whose MBA-obfuscated target folds to a constant VA during post-exploration
+    optimization is resolved to a named external symbol (`!karyo.extern_syms`) with exact arity."""
+    text = bytearray(b"\xCC" * 0x300)
+    # 0x140001000:
+    #   sub rsp, 0x38
+    #   mov qword ptr [rsp+0x28], 0xDEAD  ; dirty stack slot that inflates inferred indirect arity
+    #   ; compute MBA zero: ((rcx ^ rdx) + 2*(rcx & rdx)) - (rcx + rdx) == 0
+    #   mov rax, rcx
+    #   xor rax, rdx
+    #   mov r8, rcx
+    #   and r8, rdx
+    #   lea rax, [rax + r8*2]
+    #   sub rax, rcx
+    #   sub rax, rdx
+    #   mov r9, 0x140001100
+    #   add rax, r9
+    #   call rax                          ; symbolic at step time -> folds to 0x140001100 in opt!
+    #   add rsp, 0x38
+    #   ret
+    entry = (
+        b"\x48\x83\xEC\x38"
+        b"\x48\xC7\x44\x24\x28\xAD\xDE\x00\x00"
+        b"\x48\x89\xC8"
+        b"\x48\x31\xD0"
+        b"\x49\x89\xC8"
+        b"\x49\x21\xD0"
+        b"\x4A\x8D\x04\x40"
+        b"\x48\x29\xC8"
+        b"\x48\x29\xD0"
+        b"\x49\xB9" + struct.pack("<Q", 0x140001100)
+        + b"\x4C\x01\xC8"
+        b"\xFF\xD0"
+        b"\x48\x83\xC4\x38"
+        b"\xC3"
+    )
+    text[0 : len(entry)] = entry
+    # 0x140001100: lea rax, [rcx + rdx + 7]; ret
+    callee = b"\x48\x8D\x44\x11\x07\xC3"
+    text[0x100 : 0x100 + len(callee)] = callee
+
+    pe_path = tmp_path / "indcall_fold.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "indcall_fold_ws")
+
+    def on_call(_state: karyo.ConcolicStateProxy, target_va: int):
+        if target_va == 0x140001100:
+            return ("sub_140001100", 2)
+        return None
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        num_args=2,
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000,
+            entry_end_va=0x140001080,
+            custom_call_fn=on_call,
+        ),
+    )
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+    ir_txt = res.ir.text
+    assert "inttoptr (i64 5368713472 to ptr)" not in ir_txt
+    assert "@sub_140001100(i64 %rcx, i64 %rdx)" in ir_txt
+    assert res.ir.extern_symbols.get("sub_140001100") == 0x140001100
+
+    out_pe = tmp_path / "indcall_fold_patched.exe"
+    proj.patch_binary(out_pe, [res.ir])
+    proj_patched = karyo.create(out_pe, tmp_path / "indcall_fold_ver_ws")
+    emu = proj_patched.emulate(0x140001000, regs={"rcx": 10, "rdx": 25}, max_insns=500)
+    assert emu.final_regs["rax"] == 42
+
+
