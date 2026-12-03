@@ -6,7 +6,6 @@ from .ir import LiftedIR
 from .overlay import OverlayMap
 from .project import (
     Project,
-    cobra_simplify,
     create,
     from_raw_code,
     module_from_bitcode,
@@ -45,6 +44,7 @@ from .types import (
     PDataEntry,
     StateExpr,
     TriageEntry,
+    cobra_simplify,
 )
 from . import passes, z3
 from .z3 import EquivProof

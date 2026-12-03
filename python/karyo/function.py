@@ -3,49 +3,24 @@
 
 from __future__ import annotations
 
-import copy
-import json
-import re as _re
+import dataclasses
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
 
 from ._native_loader import _native
-from . import z3 as _z3_mod
 from .overlay import OverlayMap
-from .passes import CustomPass, PassSpec, format_pipeline
+from .passes import PassSpec, format_pipeline
 from .types import (
     BasicBlock,
-    BreakpointHit,
-    CallBoundarySpec,
-    CallEffect,
     CFG,
-    CoBRAResult,
     ConcolicConfig,
-    ConcolicPlace,
-    ConcolicRetSite,
     ConcolicResult,
-    ConcolicStateProxy,
-    ConcolicUnresolvedSite,
     DifferentialTestResult,
-    DispatcherInfo,
     EmulationResult,
-    ExperimentDiff,
     IndirectResolveResult,
     InputCase,
-    IRBasicBlock,
-    IRInstruction,
-    IRMetrics,
-    IRValue,
-    JumpIndirectSiteInfo,
     MemoryArena,
-    MemWriteEvent,
-    NodeKeySpec,
-    PatchedFunctionRecord,
-    PatchReport,
-    PDataEntry,
     StateExpr,
-    TriageEntry,
-    cobra_simplify,
 )
 
 
@@ -282,7 +257,14 @@ class Function:
         resume_ir: Optional[LiftedIR] = None,
         **kwargs,
     ) -> ConcolicResult:
-        cfg = copy.deepcopy(config) if config is not None else ConcolicConfig()
+        if config is not None:
+            cfg = dataclasses.replace(
+                config,
+                node_key=dataclasses.replace(config.node_key),
+                call_boundary=dataclasses.replace(config.call_boundary),
+            )
+        else:
+            cfg = ConcolicConfig()
         if cfg.entry_va == 0:
             cfg.entry_va = self.va
         if vpc_expr is not None:

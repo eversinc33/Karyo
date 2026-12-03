@@ -384,8 +384,7 @@ CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
   }
 
   cfg.reachable_leaders = static_cast<uint32_t>(leaders.size());
-  cfg.truncated = dropped_blocks || (built >= max_blocks) || (insn_map.size() >= kMaxInsnsPerFunc) ||
-                  !cfg.unresolved_indirect_blocks.empty();
+  cfg.truncated = dropped_blocks || (insn_map.size() >= kMaxInsnsPerFunc) || !cfg.unresolved_indirect_blocks.empty();
   return cfg;
 }
 

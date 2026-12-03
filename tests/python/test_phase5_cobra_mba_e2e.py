@@ -153,7 +153,11 @@ def test_remus_style_mixed_product_mba_wstring_decryptor_deobf_and_verify(
     ws_cli = tmp_path / "remus_cli.karyo"
     karyo.create(exe_path, ws_cli)
     capsys.readouterr()
-    rc = cli_main(["cobra-simplify", "--workspace", str(ws_cli), "--va", "0x140001000"])
+    # Dynamic-length loop yields Z3 `unknown`, so default fail-closed gate rejects without `--allow-unknown`
+    rc_closed = cli_main(["cobra-simplify", "--workspace", str(ws_cli), "--va", "0x140001000"])
+    assert rc_closed == 2
+    capsys.readouterr()
+    rc = cli_main(["cobra-simplify", "--workspace", str(ws_cli), "--va", "0x140001000", "--allow-unknown"])
     assert rc == 0
     cli_out = json.loads(capsys.readouterr().out)
     assert cli_out["simplified_roots"] >= 1

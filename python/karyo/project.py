@@ -2,49 +2,27 @@
 
 from __future__ import annotations
 
-import copy
-import json
-import re as _re
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
 
 from ._native_loader import _native
-from . import z3 as _z3_mod
 from .overlay import OverlayMap
-from .passes import CustomPass, PassSpec, format_pipeline
 from .types import (
-    BasicBlock,
     BreakpointHit,
-    CallBoundarySpec,
-    CallEffect,
-    CFG,
-    CoBRAResult,
     ConcolicConfig,
     ConcolicPlace,
     ConcolicRetSite,
     ConcolicResult,
-    ConcolicStateProxy,
     ConcolicUnresolvedSite,
     DifferentialTestResult,
-    DispatcherInfo,
     EmulationResult,
     ExperimentDiff,
-    IndirectResolveResult,
-    InputCase,
-    IRBasicBlock,
-    IRInstruction,
-    IRMetrics,
-    IRValue,
     JumpIndirectSiteInfo,
-    MemoryArena,
     MemWriteEvent,
-    NodeKeySpec,
     PatchedFunctionRecord,
     PatchReport,
     PDataEntry,
-    StateExpr,
     TriageEntry,
-    cobra_simplify,
 )
 
 
@@ -375,14 +353,14 @@ class Project:
         site_targets: Optional[Dict[Any, Sequence[int]]] = None,
     ) -> ConcolicResult:
         ov_handle = overlay._handle if overlay is not None else None
-        if self.arch == "x86":
-            if config.stack_base == 0x5000000F0000:
-                config.stack_base = 0x500F0000
-            if config.stack_top == 0x500000100000:
-                config.stack_top = 0x50100000
-            if config.sentinel_va == 0x500000FFFF:
-                config.sentinel_va = 0x5000FFFF
         cfg_dict = config.to_dict()
+        if self.arch == "x86":
+            if cfg_dict["stack_base"] == 0x5000000F0000:
+                cfg_dict["stack_base"] = 0x500F0000
+            if cfg_dict["stack_top"] == 0x500000100000:
+                cfg_dict["stack_top"] = 0x50100000
+            if cfg_dict["sentinel_va"] == 0x500000FFFF:
+                cfg_dict["sentinel_va"] = 0x5000FFFF
         if site_targets is not None:
             merged = dict(cfg_dict.get("site_targets", {}))
             for k, v in site_targets.items():
@@ -415,14 +393,15 @@ class Project:
         ov_handle = overlay._handle if overlay is not None else None
         cfg_dicts = []
         for c in configs:
+            cd = c.to_dict()
             if self.arch == "x86":
-                if c.stack_base == 0x5000000F0000:
-                    c.stack_base = 0x500F0000
-                if c.stack_top == 0x500000100000:
-                    c.stack_top = 0x50100000
-                if c.sentinel_va == 0x500000FFFF:
-                    c.sentinel_va = 0x5000FFFF
-            cfg_dicts.append(c.to_dict())
+                if cd["stack_base"] == 0x5000000F0000:
+                    cd["stack_base"] = 0x500F0000
+                if cd["stack_top"] == 0x500000100000:
+                    cd["stack_top"] = 0x50100000
+                if cd["sentinel_va"] == 0x500000FFFF:
+                    cd["sentinel_va"] = 0x5000FFFF
+            cfg_dicts.append(cd)
         raw_list = _native.project_explore_concolic_batch(self._handle, cfg_dicts, ov_handle)
         out: List[ConcolicResult] = []
         for c, raw in zip(configs, raw_list):

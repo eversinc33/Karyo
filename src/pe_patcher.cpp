@@ -280,8 +280,8 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
   auto record_overwritten_va = [&](VA va, size_t len) {
     if (va >= image_base && len > 0) {
       uint64_t rva_start = va - image_base;
-      uint64_t rva_end = rva_start + len;
-      if (rva_end <= UINT32_MAX) {
+      if (rva_start <= UINT32_MAX && len <= UINT32_MAX - rva_start) {
+        uint64_t rva_end = rva_start + len;
         overwritten_rva_ranges.emplace_back(static_cast<uint32_t>(rva_start), static_cast<uint32_t>(rva_end));
       }
     }
@@ -793,6 +793,91 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
                         0x5F, 0xC3});                  // pop edi; ret
     }
 
+    // Conditionally emit 128-bit (x64) or 64-bit (x86-32) division/remainder helper stubs
+    // only when a COFF object references them (LLVM lowers wide sdiv/udiv/srem/urem to these).
+    bool needs_div_helpers = false;
+    for (const auto& lay : layouts) {
+      for (const llvm::object::SymbolRef& sym : lay.coff->symbols()) {
+        auto exp_nm = sym.getName();
+        if (!exp_nm) {
+          llvm::consumeError(exp_nm.takeError());
+          continue;
+        }
+        llvm::StringRef nm = *exp_nm;
+        if (nm == "__divti3" || nm == "__udivti3" || nm == "__modti3" || nm == "__umodti3" || nm == "__alldiv" ||
+            nm == "__aulldiv" || nm == "__allrem" || nm == "__aullrem" || nm == "_alldiv" || nm == "_aulldiv" ||
+            nm == "_allrem" || nm == "_aullrem") {
+          needs_div_helpers = true;
+          break;
+        }
+      }
+      if (needs_div_helpers) break;
+    }
+
+    size_t div_helpers_off = 0;
+    if (needs_div_helpers) {
+      div_helpers_off = align_up(karyo_buf.size(), 16);
+      karyo_buf.resize(div_helpers_off, 0xCC);
+      if (arch == Arch::X86_64) {
+        // Position-independent Win64 128-bit restoring division helpers (args in [rcx]/[rdx], ret in xmm0):
+        //   +0x00: udivmod128 (internal)
+        //   +0x31: __udivti3
+        //   +0x53: __umodti3
+        //   +0x75: __divti3
+        //   +0xD8: __modti3
+        karyo_buf.insert(
+            karyo_buf.end(),
+            {
+                0x31, 0xD2, 0x45, 0x31, 0xDB, 0xB9, 0x80, 0x00, 0x00, 0x00, 0x48, 0xD1, 0xE0, 0x49, 0xD1, 0xD0, 0x48,
+                0xD1, 0xD2, 0x49, 0xD1, 0xD3, 0x4D, 0x39, 0xD3, 0x72, 0x11, 0x77, 0x05, 0x4C, 0x39, 0xCA, 0x72, 0x0A,
+                0x4C, 0x29, 0xCA, 0x4D, 0x19, 0xD3, 0x48, 0x83, 0xC8, 0x01, 0xFF, 0xC9, 0x75, 0xDA, 0xC3, 0x48, 0x8B,
+                0x01, 0x4C, 0x8B, 0x41, 0x08, 0x4C, 0x8B, 0x0A, 0x4C, 0x8B, 0x52, 0x08, 0xE8, 0xBC, 0xFF, 0xFF, 0xFF,
+                0x66, 0x48, 0x0F, 0x6E, 0xC0, 0x66, 0x49, 0x0F, 0x6E, 0xC8, 0x66, 0x0F, 0x6C, 0xC1, 0xC3, 0x48, 0x8B,
+                0x01, 0x4C, 0x8B, 0x41, 0x08, 0x4C, 0x8B, 0x0A, 0x4C, 0x8B, 0x52, 0x08, 0xE8, 0x9A, 0xFF, 0xFF, 0xFF,
+                0x66, 0x48, 0x0F, 0x6E, 0xC2, 0x66, 0x49, 0x0F, 0x6E, 0xCB, 0x66, 0x0F, 0x6C, 0xC1, 0xC3, 0x53, 0x48,
+                0x8B, 0x01, 0x4C, 0x8B, 0x41, 0x08, 0x4C, 0x8B, 0x0A, 0x4C, 0x8B, 0x52, 0x08, 0x4C, 0x89, 0xC3, 0x4C,
+                0x31, 0xD3, 0x4D, 0x85, 0xC0, 0x79, 0x0E, 0x48, 0xF7, 0xD0, 0x49, 0xF7, 0xD0, 0x48, 0x83, 0xC0, 0x01,
+                0x49, 0x83, 0xD0, 0x00, 0x4D, 0x85, 0xD2, 0x79, 0x0E, 0x49, 0xF7, 0xD1, 0x49, 0xF7, 0xD2, 0x49, 0x83,
+                0xC1, 0x01, 0x49, 0x83, 0xD2, 0x00, 0xE8, 0x4B, 0xFF, 0xFF, 0xFF, 0x48, 0x85, 0xDB, 0x79, 0x0E, 0x48,
+                0xF7, 0xD0, 0x49, 0xF7, 0xD0, 0x48, 0x83, 0xC0, 0x01, 0x49, 0x83, 0xD0, 0x00, 0x66, 0x48, 0x0F, 0x6E,
+                0xC0, 0x66, 0x49, 0x0F, 0x6E, 0xC8, 0x66, 0x0F, 0x6C, 0xC1, 0x5B, 0xC3, 0x53, 0x48, 0x8B, 0x01, 0x4C,
+                0x8B, 0x41, 0x08, 0x4C, 0x8B, 0x0A, 0x4C, 0x8B, 0x52, 0x08, 0x4C, 0x89, 0xC3, 0x4D, 0x85, 0xC0, 0x79,
+                0x0E, 0x48, 0xF7, 0xD0, 0x49, 0xF7, 0xD0, 0x48, 0x83, 0xC0, 0x01, 0x49, 0x83, 0xD0, 0x00, 0x4D, 0x85,
+                0xD2, 0x79, 0x0E, 0x49, 0xF7, 0xD1, 0x49, 0xF7, 0xD2, 0x49, 0x83, 0xC1, 0x01, 0x49, 0x83, 0xD2, 0x00,
+                0xE8, 0xEB, 0xFE, 0xFF, 0xFF, 0x48, 0x85, 0xDB, 0x79, 0x0E, 0x48, 0xF7, 0xD2, 0x49, 0xF7, 0xD3, 0x48,
+                0x83, 0xC2, 0x01, 0x49, 0x83, 0xD3, 0x00, 0x66, 0x48, 0x0F, 0x6E, 0xC2, 0x66, 0x49, 0x0F, 0x6E, 0xCB,
+                0x66, 0x0F, 0x6C, 0xC1, 0x5B, 0xC3,
+            });
+      } else {
+        // Position-independent Win32 64-bit MSVC __stdcall (ret 16) restoring division helpers (ret in edx:eax):
+        //   +0x00: udivmod64 (internal)
+        //   +0x26: __aulldiv
+        //   +0x46: __aullrem
+        //   +0x6A: __alldiv
+        //   +0xBA: __allrem
+        karyo_buf.insert(
+            karyo_buf.end(),
+            {
+                0x31, 0xDB, 0x31, 0xED, 0xB9, 0x40, 0x00, 0x00, 0x00, 0xD1, 0xE0, 0xD1, 0xD2, 0xD1, 0xD3, 0xD1, 0xD5,
+                0x39, 0xFD, 0x72, 0x0D, 0x77, 0x04, 0x39, 0xF3, 0x72, 0x07, 0x29, 0xF3, 0x19, 0xFD, 0x83, 0xC8, 0x01,
+                0x49, 0x75, 0xE4, 0xC3, 0x53, 0x56, 0x57, 0x55, 0x8B, 0x44, 0x24, 0x14, 0x8B, 0x54, 0x24, 0x18, 0x8B,
+                0x74, 0x24, 0x1C, 0x8B, 0x7C, 0x24, 0x20, 0xE8, 0xC1, 0xFF, 0xFF, 0xFF, 0x5D, 0x5F, 0x5E, 0x5B, 0xC2,
+                0x10, 0x00, 0x53, 0x56, 0x57, 0x55, 0x8B, 0x44, 0x24, 0x14, 0x8B, 0x54, 0x24, 0x18, 0x8B, 0x74, 0x24,
+                0x1C, 0x8B, 0x7C, 0x24, 0x20, 0xE8, 0xA1, 0xFF, 0xFF, 0xFF, 0x89, 0xD8, 0x89, 0xEA, 0x5D, 0x5F, 0x5E,
+                0x5B, 0xC2, 0x10, 0x00, 0x53, 0x56, 0x57, 0x55, 0x8B, 0x44, 0x24, 0x14, 0x8B, 0x54, 0x24, 0x18, 0x8B,
+                0x74, 0x24, 0x1C, 0x8B, 0x7C, 0x24, 0x20, 0x89, 0xD1, 0x31, 0xF9, 0x51, 0x85, 0xD2, 0x79, 0x0A, 0xF7,
+                0xD0, 0xF7, 0xD2, 0x83, 0xC0, 0x01, 0x83, 0xD2, 0x00, 0x85, 0xFF, 0x79, 0x0A, 0xF7, 0xD6, 0xF7, 0xD7,
+                0x83, 0xC6, 0x01, 0x83, 0xD7, 0x00, 0xE8, 0x5C, 0xFF, 0xFF, 0xFF, 0x59, 0x85, 0xC9, 0x79, 0x0A, 0xF7,
+                0xD0, 0xF7, 0xD2, 0x83, 0xC0, 0x01, 0x83, 0xD2, 0x00, 0x5D, 0x5F, 0x5E, 0x5B, 0xC2, 0x10, 0x00, 0x53,
+                0x56, 0x57, 0x55, 0x8B, 0x44, 0x24, 0x14, 0x8B, 0x54, 0x24, 0x18, 0x8B, 0x74, 0x24, 0x1C, 0x8B, 0x7C,
+                0x24, 0x20, 0x52, 0x85, 0xD2, 0x79, 0x0A, 0xF7, 0xD0, 0xF7, 0xD2, 0x83, 0xC0, 0x01, 0x83, 0xD2, 0x00,
+                0x85, 0xFF, 0x79, 0x0A, 0xF7, 0xD6, 0xF7, 0xD7, 0x83, 0xC6, 0x01, 0x83, 0xD7, 0x00, 0xE8, 0x10, 0xFF,
+                0xFF, 0xFF, 0x89, 0xD8, 0x89, 0xEA, 0x59, 0x85, 0xC9, 0x79, 0x0A, 0xF7, 0xD0, 0xF7, 0xD2, 0x83, 0xC0,
+                0x01, 0x83, 0xD2, 0x00, 0x5D, 0x5F, 0x5E, 0x5B, 0xC2, 0x10, 0x00,
+            });
+      }
+    }
+
     // Pass 2: Place code either in a wiped executable range (GT-style in-place patch) or, when no
     // wipe range is given, in a dedicated section. In-place placement keeps the PE layout as-is.
     LIEF::PE::Section* added_sec = nullptr;
@@ -981,6 +1066,19 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       if (clean == "memset") {
         return karyo_va + memset_stub_off;
       }
+      if (needs_div_helpers) {
+        if (arch == Arch::X86_64) {
+          if (sname == "__udivti3") return karyo_va + div_helpers_off + 0x31;
+          if (sname == "__umodti3") return karyo_va + div_helpers_off + 0x53;
+          if (sname == "__divti3") return karyo_va + div_helpers_off + 0x75;
+          if (sname == "__modti3") return karyo_va + div_helpers_off + 0xD8;
+        } else {
+          if (sname == "__aulldiv" || unmangled == "_aulldiv") return karyo_va + div_helpers_off + 0x26;
+          if (sname == "__aullrem" || unmangled == "_aullrem") return karyo_va + div_helpers_off + 0x46;
+          if (sname == "__alldiv" || unmangled == "_alldiv") return karyo_va + div_helpers_off + 0x6A;
+          if (sname == "__allrem" || unmangled == "_allrem") return karyo_va + div_helpers_off + 0xBA;
+        }
+      }
       throw std::runtime_error("PEPatcher: unresolved external symbol '" + sname + "'");
     };
 
@@ -1002,6 +1100,8 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
             throw std::runtime_error("PEPatcher: COFF relocation without target symbol");
           }
 
+          const bool is_abs_sym =
+              (lay.coff->getCOFFSymbol(*sym_it).getSectionNumber() == llvm::COFF::IMAGE_SYM_ABSOLUTE);
           VA target_va = resolve_symbol_va(lay, *sym_it);
           size_t patch_off = sec_base_off + crel->VirtualAddress;
           VA patch_va = karyo_va + patch_off;
@@ -1027,12 +1127,15 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
               std::memcpy(&addend, karyo_buf.data() + patch_off, 8);
               uint64_t val64 = static_cast<uint64_t>(static_cast<int64_t>(target_va) + addend);
               std::memcpy(karyo_buf.data() + patch_off, &val64, 8);
-              uint32_t rva = static_cast<uint32_t>(patch_va - image_base);
-              new_base_relocs.emplace_back(rva, LIEF::PE::RelocationEntry::BASE_TYPES::DIR64);
+              if (!is_abs_sym) {
+                uint32_t rva = static_cast<uint32_t>(patch_va - image_base);
+                new_base_relocs.emplace_back(rva, LIEF::PE::RelocationEntry::BASE_TYPES::DIR64);
+              }
             } else if (rtype == llvm::COFF::IMAGE_REL_AMD64_ADDR32NB) {
               int32_t addend = 0;
               std::memcpy(&addend, karyo_buf.data() + patch_off, 4);
-              uint32_t rva_val = static_cast<uint32_t>((target_va - image_base) + static_cast<int64_t>(addend));
+              uint64_t base_val = is_abs_sym ? target_va : (target_va - image_base);
+              uint32_t rva_val = static_cast<uint32_t>(base_val + static_cast<int64_t>(addend));
               std::memcpy(karyo_buf.data() + patch_off, &rva_val, 4);
             } else {
               throw std::runtime_error("PEPatcher: unsupported AMD64 COFF relocation type " + std::to_string(rtype));
@@ -1050,12 +1153,15 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
               std::memcpy(&addend, karyo_buf.data() + patch_off, 4);
               uint32_t val32 = static_cast<uint32_t>(static_cast<int64_t>(target_va) + addend);
               std::memcpy(karyo_buf.data() + patch_off, &val32, 4);
-              uint32_t rva = static_cast<uint32_t>(patch_va - image_base);
-              new_base_relocs.emplace_back(rva, LIEF::PE::RelocationEntry::BASE_TYPES::HIGHLOW);
+              if (!is_abs_sym) {
+                uint32_t rva = static_cast<uint32_t>(patch_va - image_base);
+                new_base_relocs.emplace_back(rva, LIEF::PE::RelocationEntry::BASE_TYPES::HIGHLOW);
+              }
             } else if (rtype == llvm::COFF::IMAGE_REL_I386_DIR32NB) {
               int32_t addend = 0;
               std::memcpy(&addend, karyo_buf.data() + patch_off, 4);
-              uint32_t rva_val = static_cast<uint32_t>((target_va - image_base) + static_cast<int64_t>(addend));
+              uint64_t base_val = is_abs_sym ? target_va : (target_va - image_base);
+              uint32_t rva_val = static_cast<uint32_t>(base_val + static_cast<int64_t>(addend));
               std::memcpy(karyo_buf.data() + patch_off, &rva_val, 4);
             } else {
               throw std::runtime_error("PEPatcher: unsupported I386 COFF relocation type " + std::to_string(rtype));
@@ -1406,7 +1512,7 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       }
       pe->remove_all_relocations();
       for (auto& [page_rva, entries] : by_page) {
-        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::sort(entries.begin(), entries.end());
         entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
         LIEF::PE::Relocation block(page_rva);
         for (const auto& [off, rtype] : entries) {
@@ -1423,7 +1529,15 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         pe->remove_section(".reloc", false);
       }
       report.base_relocations_added = static_cast<uint32_t>(new_base_relocs.size());
-      bcfg.relocations = true;
+      if (by_page.empty()) {
+        if (auto* dd = pe->data_directory(LIEF::PE::DataDirectory::TYPES::BASE_RELOCATION_TABLE)) {
+          dd->RVA(0);
+          dd->size(0);
+        }
+        bcfg.relocations = false;
+      } else {
+        bcfg.relocations = true;
+      }
     }
   }
 

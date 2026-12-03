@@ -139,9 +139,13 @@ with proj.experiment("structured_ir_fold") as exp:
             # Typed fields: `ins.opcode`, `ins.type`, `ins.va` (!karyo.va), `ins.addrspace`, `ins.operands` (IRValue)
             # Predicates: `ins.is_karyo_indirect_br()` (matches both `indirectbr` and `@karyo.jump_indirect`)
             if ins.opcode == "load" and ins.addrspace == 1 and ins.bitwidth == 8:
-                # Safe SSA/addrspace-checked mutation verbs (re-read `ir.blocks` after mutating):
+                # Safe SSA/addrspace-checked mutation verbs & graph queries (re-read `ir.blocks` after mutating):
+                #   ir.def_of(val) / ir.users_of(ins) / ir.dominates(a, b) / ir.sccs()
+                #   ir.eval_boolean_cone(ins, strict_01=True)
                 #   ir.fold_load_const(ins, 0x41)
                 #   ir.fold_table_load(ins, base_va=0x477C94, lo=0, hi=16, overlay=proj.overlay)
+                #   ir.fold_icmp(icmp_ins, True) / ir.fold_branch(br_ins, True)
+                #   ir.prune_switch_default(sw_ins) / ir.prune_covered_switches()
                 #   ir.replace_uses_with_const(ins, 0x41, erase=True)
                 #   ir.erase_if_dead(ins)
                 #   ir.replace_indirect_br(call_or_ibr, {0x401200: "bb_401200"})  # includes PHI fixup & self-loops
@@ -219,9 +223,11 @@ with proj.experiment("concolic_devirt") as exp:
     )
     dev = fn.explore_concolic(config=cfg, overlay=ov)
     # Inspect structured exploration diagnostics if exploration stops early:
-    #   dev.places, dev.edges, dev.unresolved_sites, dev.resolved_indirect, dev.first_vip_lost_va, dev.first_rsp_lost_va, dev.fastfails
-    # Incrementally resume exploration without re-exploring prefix nodes:
+    #   dev.places, dev.edges, dev.unresolved_sites, dev.jump_indirect_sites, dev.ret_sites,
+    #   dev.resolved_indirect, dev.first_vip_lost_va, dev.first_rsp_lost_va, dev.fastfails
+    # Incrementally resume exploration without re-exploring prefix nodes (by `resume_ir` or per-site `site_targets`):
     #   dev = fn.explore_concolic(config=cfg, overlay=ov, resume_from=dev, resume_ir=cleaned_ir)
+    #   dev = proj.explore_concolic(cfg, overlay=ov, resume_from=dev, site_targets={site.site_id: [0x140001010]})
     # Or across N functions sharing the decoded SLEIGH P-Code cache:
     # batch_results = proj.explore_concolic_batch(configs_list, overlay=ov)
     ok, err = dev.ir.verify()

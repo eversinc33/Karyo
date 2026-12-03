@@ -79,7 +79,7 @@ class OverlayMap {
  private:
   struct FlatSpan {
     VA start = 0;
-    VA end = 0;  // exclusive
+    VA end_inclusive = 0;
     size_t region_idx = 0;
     size_t region_off = 0;
     MemoryMutability mutability = MemoryMutability::Mutable;

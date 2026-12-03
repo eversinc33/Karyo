@@ -1,4 +1,4 @@
-"""Phase B regression tests: lifter soundness, LLVM passes, Proposal 5.1, and IR verbs."""
+"""Regression tests: lifter soundness, LLVM passes, memory arena promotion, and IR verbs."""
 
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ def test_lifter_shl_r_cl_preserves_flags_when_cl_zero_and_cmov_last_insn(tmp_pat
 
 
 def test_promote_memory_arena_proposal_5_1_range_check_and_select_split() -> None:
-    """Proposal 5.1: refuse unbounded dynamic offsets & non-disjoint OR; split mixed select loads."""
+    """Refuse unbounded dynamic offsets & non-disjoint OR; split mixed select loads."""
     ir_text = """
 target triple = "x86_64-pc-windows-msvc"
 define i64 @arena_test(i1 %cond, i64 %unbounded, i64 %idx) {
@@ -179,3 +179,24 @@ entry:
     ok, err = ir.verify()
     assert ok, err
     assert "getelementptr inbounds" not in ir.text
+
+
+def test_promote_memory_arena_x86_signed_and_wraparound_soundness() -> None:
+    """x86 `and i32 %x, 0x8000000F` and wrapping `add i32` must not be falsely promoted."""
+    ir_text = """
+target triple = "i386-pc-windows-msvc"
+define i32 @arena_x86(i32 %x) {
+entry:
+  ; 0x8000000F has bit 31 set, so sign-extending to 64-bit can be negative (-2^31)
+  %m = and i32 %x, -2147483633
+  %p_i = add i32 268435456, %m
+  %p = inttoptr i32 %p_i to ptr addrspace(1)
+  %v = load i32, ptr addrspace(1) %p, align 1
+  ret i32 %v
+}
+"""
+    ir = karyo.module_from_ir(ir_text, arch="x86", entry_va=0x00401000)
+    promoted = ir.promote_memory_arena(0x10000000, 0x1000, "arena")
+    assert promoted == 0
+    assert "ptr addrspace(1)" in ir.text
+

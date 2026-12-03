@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import struct
+import zlib
 from pathlib import Path
 from typing import List, Tuple
 
@@ -96,7 +97,7 @@ def test_differential_lifter_oracle_x64(tmp_path: Path, name: str, code: bytes) 
     proj = karyo.create(exe, tmp_path / f"ws_{name}")
     fn = proj.func(0x140001000)
 
-    rng = random.Random(0xC0FFEE ^ hash(name) & 0xFFFFFFFF)
+    rng = random.Random(0xC0FFEE ^ (zlib.crc32(name.encode("utf-8")) & 0xFFFFFFFF))
     # Include boundary shift counts (0, 1, 7, 8, 15, 16, 31, 32, 63, 64) + random 64-bit values
     edge_counts = [0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 0xFF]
     inputs: List[InputCase] = []

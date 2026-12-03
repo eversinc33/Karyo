@@ -650,7 +650,7 @@ std::optional<std::vector<uint64_t>> eval_boolean_domain_cone(llvm::Value* root,
   // Co-inductive {0, 1} classifier for scalar integer and <2 x iN> values
   std::unordered_map<llvm::Value*, bool> is01_memo;
   std::unordered_set<llvm::Value*> is01_visiting;
-  std::function<bool(llvm::Value*)> is_provably_01 = [&](llvm::Value* v) -> bool {
+  std::function<bool(llvm::Value*, bool&)> is_provably_01_impl = [&](llvm::Value* v, bool& used_cycle) -> bool {
     if (!v) return false;
     if (auto it = is01_memo.find(v); it != is01_memo.end()) return it->second;
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
@@ -670,23 +670,26 @@ std::optional<std::vector<uint64_t>> eval_boolean_domain_cone(llvm::Value* root,
     }
     if (!is01_visiting.insert(v).second) {
       // Co-inductive assumption for self-referential loop PHIs
+      used_cycle = true;
       return true;
     }
+    bool local_cycle = false;
     bool res = false;
     if (llvm::isa<llvm::ICmpInst>(v)) {
       res = true;
     } else if (auto* z = llvm::dyn_cast<llvm::ZExtInst>(v)) {
-      res = is_provably_01(z->getOperand(0));
+      res = is_provably_01_impl(z->getOperand(0), local_cycle);
     } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
-      res = tr->getType()->isIntegerTy(1) || is_provably_01(tr->getOperand(0));
+      res = tr->getType()->isIntegerTy(1) || is_provably_01_impl(tr->getOperand(0), local_cycle);
     } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
-      res = is_provably_01(sel->getTrueValue()) && is_provably_01(sel->getFalseValue());
+      res = is_provably_01_impl(sel->getTrueValue(), local_cycle) &&
+            is_provably_01_impl(sel->getFalseValue(), local_cycle);
     } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
       res = phi->getNumIncomingValues() > 0;
       for (unsigned i = 0; res && i < phi->getNumIncomingValues(); ++i) {
         llvm::Value* iv = phi->getIncomingValue(i);
         if (iv == phi) continue;
-        if (!is_provably_01(iv)) res = false;
+        if (!is_provably_01_impl(iv, local_cycle)) res = false;
       }
     } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
       auto opc = bo->getOpcode();
@@ -696,7 +699,13 @@ std::optional<std::vector<uint64_t>> eval_boolean_domain_cone(llvm::Value* root,
         if ((c0 && c0->isOne()) || (c1 && c1->isOne())) {
           res = true;
         } else {
-          res = is_provably_01(bo->getOperand(0)) || is_provably_01(bo->getOperand(1));
+          bool c_lhs = false;
+          if (is_provably_01_impl(bo->getOperand(0), c_lhs)) {
+            res = true;
+            local_cycle = local_cycle || c_lhs;
+          } else {
+            res = is_provably_01_impl(bo->getOperand(1), local_cycle);
+          }
         }
       } else if (opc == llvm::Instruction::LShr) {
         if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
@@ -705,12 +714,21 @@ std::optional<std::vector<uint64_t>> eval_boolean_domain_cone(llvm::Value* root,
           res = true;
         }
       } else if (opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor || opc == llvm::Instruction::Mul) {
-        res = is_provably_01(bo->getOperand(0)) && is_provably_01(bo->getOperand(1));
+        res =
+            is_provably_01_impl(bo->getOperand(0), local_cycle) && is_provably_01_impl(bo->getOperand(1), local_cycle);
       }
     }
     is01_visiting.erase(v);
-    is01_memo[v] = res;
+    if (!res || !local_cycle || is01_visiting.empty()) {
+      is01_memo[v] = res;
+    } else {
+      used_cycle = true;
+    }
     return res;
+  };
+  auto is_provably_01 = [&](llvm::Value* v) -> bool {
+    bool used_cycle = false;
+    return is_provably_01_impl(v, used_cycle);
   };
 
   struct EvalVal {
@@ -777,10 +795,18 @@ std::optional<std::vector<uint64_t>> eval_boolean_domain_cone(llvm::Value* root,
       if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Mul ||
           opc == llvm::Instruction::And || opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor ||
           opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr || opc == llvm::Instruction::AShr) {
+        size_t saved_leaves = leaves.size();
         if (collect(bo->getOperand(0)) && collect(bo->getOperand(1))) {
           ok = true;
-        } else if (!is_vec && is_provably_01(cur)) {
-          ok = register_leaf(cur);
+        } else {
+          for (size_t i = saved_leaves; i < leaves.size(); ++i) {
+            leaf_bit.erase(leaves[i]);
+            visited.erase(leaves[i]);
+          }
+          leaves.resize(saved_leaves);
+          if (!is_vec && is_provably_01(cur)) {
+            ok = register_leaf(cur);
+          }
         }
       }
     } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
@@ -1003,9 +1029,7 @@ bool LiftedModule::fold_branch(uint32_t bb_index, uint32_t inst_index, bool take
   llvm::BasicBlock* bb = bi->getParent();
   llvm::BasicBlock* live = take_true ? bi->getSuccessor(0) : bi->getSuccessor(1);
   llvm::BasicBlock* dead = take_true ? bi->getSuccessor(1) : bi->getSuccessor(0);
-  if (dead != live) {
-    dead->removePredecessor(bb, /*KeepOneInputPHIs=*/true);
-  }
+  dead->removePredecessor(bb, /*KeepOneInputPHIs=*/true);
   auto* new_br = llvm::BranchInst::Create(live, bb);
   if (auto* md = bi->getMetadata(ctx_->getMDKindID("karyo.va"))) {
     new_br->setMetadata(ctx_->getMDKindID("karyo.va"), md);

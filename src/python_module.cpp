@@ -1913,11 +1913,16 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
       Py_XDECREF(it);
       if (PyErr_Occurred()) return false;
       if (PyLong_Check(k)) {
-        opts.site_targets[PyLong_AsUnsignedLongLong(k)] = std::move(tgts);
+        uint64_t sid = PyLong_AsUnsignedLongLong(k);
+        if (PyErr_Occurred()) return false;
+        opts.site_targets[sid] = std::move(tgts);
       } else if (PyUnicode_Check(k)) {
         const char* ks = PyUnicode_AsUTF8(k);
         if (!ks) return false;
         opts.site_targets_by_name[ks] = std::move(tgts);
+      } else {
+        PyErr_SetString(PyExc_TypeError, "site_targets keys must be int (site_id) or str (block_name)");
+        return false;
       }
     }
   }

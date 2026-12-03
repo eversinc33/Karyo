@@ -12,7 +12,11 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
-#include <thread>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace karyo {
 
@@ -161,6 +165,20 @@ void step_done(sqlite3* db, sqlite3_stmt* stmt) {
   if (sqlite3_step(stmt) != SQLITE_DONE) {
     throw std::runtime_error(std::string("SQLite step error: ") + sqlite3_errmsg(db));
   }
+}
+
+void rollback_quietly(sqlite3* db) noexcept {
+  if (db && !sqlite3_get_autocommit(db)) {
+    sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+  }
+}
+
+uint64_t current_pid() noexcept {
+#ifdef _WIN32
+  return static_cast<uint64_t>(_getpid());
+#else
+  return static_cast<uint64_t>(getpid());
+#endif
 }
 
 std::string col_text(sqlite3_stmt* stmt, int col) {
@@ -335,7 +353,7 @@ std::unique_ptr<Workspace> Workspace::create(const std::string& workspace_dir, c
       ws->impl_->set_meta("head_commit", root_id);
       exec_sql(ws->impl_->db, "COMMIT;");
     } catch (...) {
-      exec_sql(ws->impl_->db, "ROLLBACK;");
+      rollback_quietly(ws->impl_->db);
       throw;
     }
   }
@@ -398,7 +416,8 @@ std::string Workspace::put_blob(const std::vector<uint8_t>& raw) {
 
   static std::atomic<uint64_t> tmp_seq{0};
   std::filesystem::path tmp_path =
-      impl_->objects_dir / (h + ".zst.tmp." + std::to_string(now_epoch_ms()) + "." + std::to_string(++tmp_seq));
+      impl_->objects_dir / (h + ".zst.tmp." + std::to_string(current_pid()) + "." + std::to_string(now_epoch_ms()) +
+                            "." + std::to_string(++tmp_seq));
   {
     std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
     if (!ofs) {
@@ -567,7 +586,7 @@ std::string Workspace::begin_experiment(const std::string& name) {
     exec_sql(impl_->db, "DELETE FROM working_states;");
     exec_sql(impl_->db, "COMMIT;");
   } catch (...) {
-    exec_sql(impl_->db, "ROLLBACK;");
+    rollback_quietly(impl_->db);
     throw;
   }
   return exp_branch;
@@ -653,7 +672,7 @@ std::string Workspace::commit_experiment(const std::string& message, const std::
     exec_sql(impl_->db, "DELETE FROM working_states;");
     exec_sql(impl_->db, "COMMIT;");
   } catch (...) {
-    exec_sql(impl_->db, "ROLLBACK;");
+    rollback_quietly(impl_->db);
     throw;
   }
   return commit_id;
@@ -673,7 +692,7 @@ void Workspace::rollback_experiment() {
     }
     exec_sql(impl_->db, "COMMIT;");
   } catch (...) {
-    exec_sql(impl_->db, "ROLLBACK;");
+    rollback_quietly(impl_->db);
     throw;
   }
 }
@@ -697,7 +716,7 @@ void Workspace::checkout(const std::string& ref) {
     impl_->set_meta("active_exp_base_commit", "");
     exec_sql(impl_->db, "COMMIT;");
   } catch (...) {
-    exec_sql(impl_->db, "ROLLBACK;");
+    rollback_quietly(impl_->db);
     throw;
   }
 }
@@ -747,7 +766,7 @@ void Workspace::save_function_ir(VA va, const std::vector<uint8_t>& bitcode, con
     step_done(impl_->db, g.stmt);
     exec_sql(impl_->db, "COMMIT;");
   } catch (...) {
-    exec_sql(impl_->db, "ROLLBACK;");
+    rollback_quietly(impl_->db);
     throw;
   }
 }
@@ -875,7 +894,7 @@ void Workspace::save_function_overlay(VA va, const OverlayMap& overlay) {
     step_done(impl_->db, g.stmt);
     exec_sql(impl_->db, "COMMIT;");
   } catch (...) {
-    exec_sql(impl_->db, "ROLLBACK;");
+    rollback_quietly(impl_->db);
     throw;
   }
 }

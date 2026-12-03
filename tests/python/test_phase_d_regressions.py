@@ -1,4 +1,4 @@
-"""Phase D regression tests: Z3Engine, CoBRA, and MicroEmulator verification soundness."""
+"""Regression tests: Z3Engine, CoBRA, and MicroEmulator verification soundness."""
 
 from __future__ import annotations
 
@@ -149,3 +149,47 @@ def test_emulator_infinite_loop_max_insns_not_halted_cleanly(tmp_path: Path) -> 
     res = proj.emulate(0x140001000, max_insns=20)
     assert not res.halted_cleanly
     assert "max_insns" in res.error
+
+
+def test_z3_verify_equiv_models_addrspace0_memset() -> None:
+    """llvm.memset on addrspace(0) must overwrite prior stores instead of being silently skipped."""
+    ir_a = karyo.module_from_ir(
+        """
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+define i64 @f() {
+entry:
+  %p = alloca i64, align 8
+  store i64 42, ptr %p, align 8
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 8, i1 false)
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+""",
+        arch="x86_64",
+        entry_va=0x140001000,
+    )
+    ir_42 = karyo.module_from_ir(
+        """
+define i64 @f() {
+entry:
+  ret i64 42
+}
+""",
+        arch="x86_64",
+        entry_va=0x140001000,
+    )
+    ir_0 = karyo.module_from_ir(
+        """
+define i64 @f() {
+entry:
+  ret i64 0
+}
+""",
+        arch="x86_64",
+        entry_va=0x140001000,
+    )
+    proof_wrong = karyo.z3.verify_equiv(ir_a, ir_42, fuzz_rounds=0)
+    assert not proof_wrong.equivalent
+    proof_right = karyo.z3.verify_equiv(ir_a, ir_0, fuzz_rounds=0)
+    assert proof_right.equivalent
+

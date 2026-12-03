@@ -12,36 +12,35 @@ void OverlayMap::add_region(VA va, std::vector<uint8_t> data, MemoryMutability m
   }
   const size_t len = data.size();
   const VA s = va;
-  const VA e = (UINT64_MAX - va < len) ? UINT64_MAX : (va + static_cast<VA>(len));
+  const VA e_inc = (UINT64_MAX - va < len - 1) ? UINT64_MAX : (va + static_cast<VA>(len - 1));
   const size_t ridx = regions_.size();
   regions_.push_back(OverlayRegion{va, std::move(data), mutability, std::move(label)});
-
-  if (s >= e) return;
 
   // Update non-overlapping sorted interval index in O(log K + overlaps).
   auto it = spans_.upper_bound(s);
   if (it != spans_.begin()) {
     auto prev = std::prev(it);
-    if (prev->second.end > s) {
+    if (prev->second.end_inclusive >= s) {
       it = prev;
     }
   }
   std::vector<FlatSpan> remainders;
-  while (it != spans_.end() && it->second.start < e) {
+  while (it != spans_.end() && it->second.start <= e_inc) {
     FlatSpan cur = it->second;
     it = spans_.erase(it);
     if (cur.start < s) {
-      remainders.push_back(FlatSpan{cur.start, s, cur.region_idx, cur.region_off, cur.mutability});
+      remainders.push_back(FlatSpan{cur.start, s - 1, cur.region_idx, cur.region_off, cur.mutability});
     }
-    if (cur.end > e) {
-      size_t delta = static_cast<size_t>(e - cur.start);
-      remainders.push_back(FlatSpan{e, cur.end, cur.region_idx, cur.region_off + delta, cur.mutability});
+    if (cur.end_inclusive > e_inc) {
+      size_t delta = static_cast<size_t>((e_inc - cur.start) + 1);
+      remainders.push_back(
+          FlatSpan{e_inc + 1, cur.end_inclusive, cur.region_idx, cur.region_off + delta, cur.mutability});
     }
   }
   for (const auto& rem : remainders) {
     spans_.emplace(rem.start, rem);
   }
-  spans_.emplace(s, FlatSpan{s, e, ridx, 0, mutability});
+  spans_.emplace(s, FlatSpan{s, e_inc, ridx, 0, mutability});
 }
 
 bool OverlayMap::mark_const_range(VA va, size_t size, std::string label) {
@@ -76,7 +75,7 @@ std::optional<uint8_t> OverlayMap::read_byte(VA va, MemoryMutability* out_mut) c
   if (it == spans_.begin()) return std::nullopt;
   --it;
   const FlatSpan& sp = it->second;
-  if (va >= sp.start && va < sp.end) {
+  if (va >= sp.start && va <= sp.end_inclusive) {
     if (out_mut) {
       *out_mut = sp.mutability;
     }
@@ -99,15 +98,18 @@ std::optional<std::vector<uint8_t>> OverlayMap::read(VA va, size_t size) const {
   while (remaining > 0) {
     if (it == spans_.end()) return std::nullopt;
     const FlatSpan& sp = it->second;
-    if (cur < sp.start || cur >= sp.end) return std::nullopt;
-    size_t avail = static_cast<size_t>(sp.end - cur);
-    size_t chunk = std::min(remaining, avail);
+    if (cur < sp.start || cur > sp.end_inclusive) return std::nullopt;
+    uint64_t avail_m1 = sp.end_inclusive - cur;
+    size_t chunk = (remaining - 1 <= avail_m1) ? remaining : static_cast<size_t>(avail_m1 + 1);
     const auto& src = regions_[sp.region_idx].data;
     size_t src_off = sp.region_off + static_cast<size_t>(cur - sp.start);
     std::memcpy(out.data() + dst_off, src.data() + src_off, chunk);
-    cur += chunk;
     dst_off += chunk;
     remaining -= chunk;
+    if (remaining > 0) {
+      if (sp.end_inclusive == UINT64_MAX) return std::nullopt;
+      cur = sp.end_inclusive + 1;
+    }
     ++it;
   }
   return out;
@@ -150,13 +152,16 @@ bool OverlayMap::is_constant(VA va, size_t size) const {
   while (remaining > 0) {
     if (it == spans_.end()) return false;
     const FlatSpan& sp = it->second;
-    if (cur < sp.start || cur >= sp.end || sp.mutability != MemoryMutability::Constant) {
+    if (cur < sp.start || cur > sp.end_inclusive || sp.mutability != MemoryMutability::Constant) {
       return false;
     }
-    size_t avail = static_cast<size_t>(sp.end - cur);
-    size_t chunk = std::min(remaining, avail);
-    cur += chunk;
+    uint64_t avail_m1 = sp.end_inclusive - cur;
+    size_t chunk = (remaining - 1 <= avail_m1) ? remaining : static_cast<size_t>(avail_m1 + 1);
     remaining -= chunk;
+    if (remaining > 0) {
+      if (sp.end_inclusive == UINT64_MAX) return false;
+      cur = sp.end_inclusive + 1;
+    }
     ++it;
   }
   return true;
@@ -172,11 +177,14 @@ bool OverlayMap::is_mapped(VA va, size_t size) const {
   while (remaining > 0) {
     if (it == spans_.end()) return false;
     const FlatSpan& sp = it->second;
-    if (cur < sp.start || cur >= sp.end) return false;
-    size_t avail = static_cast<size_t>(sp.end - cur);
-    size_t chunk = std::min(remaining, avail);
-    cur += chunk;
+    if (cur < sp.start || cur > sp.end_inclusive) return false;
+    uint64_t avail_m1 = sp.end_inclusive - cur;
+    size_t chunk = (remaining - 1 <= avail_m1) ? remaining : static_cast<size_t>(avail_m1 + 1);
     remaining -= chunk;
+    if (remaining > 0) {
+      if (sp.end_inclusive == UINT64_MAX) return false;
+      cur = sp.end_inclusive + 1;
+    }
     ++it;
   }
   return true;

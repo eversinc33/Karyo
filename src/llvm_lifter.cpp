@@ -392,6 +392,30 @@ uint32_t LiftedModule::promote_stack() {
       return load_sz > 0;
     };
 
+    // Any caller-stack byte (`>= kEntryStackOff + ptr_bytes`) read by a load without a dominating
+    // local store must stay in `caller_frame_base` (`addrspace(1)`) for all overlapping loads and
+    // stores so conditional caller-stack stores are not split across `stack_alloca` and caller RAM.
+    std::unordered_set<int64_t> caller_frame_bytes;
+    for (auto& BB : F) {
+      for (auto& I : BB) {
+        auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
+        if (!li || li->getPointerAddressSpace() != kTargetAS) continue;
+        uint64_t access_sz = dl.getTypeStoreSize(li->getType());
+        auto off = extract_stack_ptr_off(li->getPointerOperand());
+        if (off && *off >= kEntryStackOff + ptr_bytes && !has_dominating_local_store(li, *off, access_sz)) {
+          for (uint64_t b = 0; b < access_sz; ++b) {
+            caller_frame_bytes.insert(*off + static_cast<int64_t>(b));
+          }
+        }
+      }
+    }
+    auto overlaps_caller_frame = [&](int64_t off, uint64_t sz) -> bool {
+      for (uint64_t b = 0; b < sz; ++b) {
+        if (caller_frame_bytes.contains(off + static_cast<int64_t>(b))) return true;
+      }
+      return false;
+    };
+
     llvm::Value* caller_frame_base = nullptr;
     auto get_caller_frame_base = [&]() -> llvm::Value* {
       if (caller_frame_base) return caller_frame_base;
@@ -447,7 +471,8 @@ uint32_t LiftedModule::promote_stack() {
           // Caller stack arguments (`[esp + 4..]` on x86, `[rsp + 0x28..]` on x64) not locally spilled:
           // bind via `ptrtoint(@llvm.addressofreturnaddress()) + rel_off` -> `ptr addrspace(1)` so
           // LLVM `BasicAA` never treats `+rel_off` as out-of-bounds of the 8-byte return-addr slot!
-          if (*off >= kEntryStackOff + ptr_bytes && !has_dominating_local_store(li, *off, access_sz)) {
+          if (*off >= kEntryStackOff + ptr_bytes &&
+              (!has_dominating_local_store(li, *off, access_sz) || overlaps_caller_frame(*off, access_sz))) {
             llvm::IRBuilder<> B(li);
             auto* iptr_ty = (arch_ == Arch::X86_64) ? llvm::Type::getInt64Ty(*ctx_) : llvm::Type::getInt32Ty(*ctx_);
             llvm::Value* base_p = get_caller_frame_base();
@@ -477,6 +502,21 @@ uint32_t LiftedModule::promote_stack() {
           if (si->getPointerAddressSpace() != kTargetAS) continue;
           uint64_t access_sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
           auto off = extract_stack_ptr_off(si->getPointerOperand());
+          if (off && *off >= kEntryStackOff + ptr_bytes && overlaps_caller_frame(*off, access_sz)) {
+            llvm::IRBuilder<> B(si);
+            auto* iptr_ty = (arch_ == Arch::X86_64) ? llvm::Type::getInt64Ty(*ctx_) : llvm::Type::getInt32Ty(*ctx_);
+            llvm::Value* base_p = get_caller_frame_base();
+            llvm::Value* base_int = B.CreatePtrToInt(base_p, iptr_ty, "caller_sp_int");
+            llvm::Value* arg_int = B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, *off - kEntryStackOff));
+            llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(*ctx_, kTargetAS));
+            auto* new_si = B.CreateAlignedStore(si->getValueOperand(), arg_ptr, si->getAlign(), si->isVolatile());
+            if (auto* md = si->getMetadata(ctx_->getMDKindID("karyo.va"))) {
+              new_si->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+            }
+            to_erase.push_back(si);
+            ++promoted;
+            continue;
+          }
           if (off && *off >= 0 && static_cast<uint64_t>(*off) + access_sz <= stack_size) {
             llvm::IRBuilder<> B(si);
             llvm::Value* gep =
@@ -562,7 +602,7 @@ uint32_t LiftedModule::cleanup_partial_regs() {
     llvm::Value* rep = nullptr;
 
     // Pattern 1: trunc_iM(or(and(X, C_mask), Z)) where low M bits of C_mask are 0 -> trunc_iM(Z)
-    if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(I)) {
+    if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(I); tr && tr->getDestTy()->isIntegerTy()) {
       unsigned dst_bits = tr->getDestTy()->getIntegerBitWidth();
       llvm::Value *x = nullptr, *z = nullptr;
       const llvm::APInt* c_mask = nullptr;
@@ -586,7 +626,7 @@ uint32_t LiftedModule::cleanup_partial_regs() {
         if (match(inner_or, m_c_Or(m_And(m_Value(x), m_APInt(c1)), m_Value(v1)))) {
           llvm::APInt written1 = ~(*c1);
           bool v1_bounded = false;
-          if (match(v1, m_ZExt(m_Value(v1_inner)))) {
+          if (match(v1, m_ZExt(m_Value(v1_inner))) && v1_inner->getType()->isIntegerTy()) {
             unsigned w = v1_inner->getType()->getIntegerBitWidth();
             if (w < c1->getBitWidth() && llvm::APInt::getLowBitsSet(c1->getBitWidth(), w).isSubsetOf(written1)) {
               v1_bounded = true;
@@ -602,7 +642,7 @@ uint32_t LiftedModule::cleanup_partial_regs() {
 
     if (rep) {
       for (llvm::User* u : I->users()) {
-        if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u)) {
+        if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && ui != I) {
           push_inst(ui);
         }
       }
@@ -1649,7 +1689,7 @@ uint32_t LiftedModule::simplify_mba() {
 
     if (replacement) {
       for (llvm::User* u : I->users()) {
-        if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u)) {
+        if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && ui != I) {
           push_inst(ui);
         }
       }
@@ -1707,63 +1747,72 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
       }
     }
 
-    // Compute conservative 64-bit unsigned ConstantRange for dynamic offsets
-    // using llvm::computeKnownBits + recursive bounds over Select/ZExt/SExt/And/Add/Mul/Shl/LShr.
-    std::function<llvm::ConstantRange(llvm::Value*, unsigned)> compute_range64 =
+    // Compute conservative native-width ConstantRange for dynamic offsets
+    // using llvm::computeKnownBits + recursive bounds over Select/ZExt/SExt/And/Add/Mul/Shl/LShr,
+    // then extend to 64 bits matching the runtime extension (sext on x86, zext on x86-64).
+    std::function<llvm::ConstantRange(llvm::Value*, unsigned)> compute_range_native =
         [&](llvm::Value* v, unsigned depth) -> llvm::ConstantRange {
       if (!v || !v->getType()->isIntegerTy()) return llvm::ConstantRange::getFull(64);
       unsigned bw = v->getType()->getIntegerBitWidth();
-      if (bw > 64) return llvm::ConstantRange::getFull(64);
+      if (bw == 0 || bw > 64) return llvm::ConstantRange::getFull(64);
       if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-        llvm::APInt ap = (arch_ == Arch::X86 && bw < 64) ? ci->getValue().sext(64) : ci->getValue().zextOrTrunc(64);
-        return llvm::ConstantRange(ap);
+        return llvm::ConstantRange(ci->getValue());
       }
 
       llvm::KnownBits kb = llvm::computeKnownBits(v, dl);
       llvm::ConstantRange base_r = llvm::ConstantRange::fromKnownBits(kb, /*isSigned=*/false);
-      if (bw < 64) {
-        base_r = (arch_ == Arch::X86) ? base_r.signExtend(64) : base_r.zeroExtend(64);
-      }
       if (depth == 0) return base_r;
 
-      llvm::ConstantRange rec_r = llvm::ConstantRange::getFull(64);
+      llvm::ConstantRange rec_r = llvm::ConstantRange::getFull(bw);
       if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
-        rec_r =
-            compute_range64(sel->getTrueValue(), depth - 1).unionWith(compute_range64(sel->getFalseValue(), depth - 1));
+        rec_r = compute_range_native(sel->getTrueValue(), depth - 1)
+                    .unionWith(compute_range_native(sel->getFalseValue(), depth - 1));
       } else if (auto* zext = llvm::dyn_cast<llvm::ZExtInst>(v)) {
-        if (zext->getSrcTy()->isIntegerTy() && zext->getSrcTy()->getIntegerBitWidth() <= 64) {
-          unsigned sbw = zext->getSrcTy()->getIntegerBitWidth();
-          llvm::KnownBits skb = llvm::computeKnownBits(zext->getOperand(0), dl);
-          rec_r = llvm::ConstantRange::fromKnownBits(skb, false).zeroExtend(64);
-          if (sbw < 64) {
-            rec_r = rec_r.intersectWith(llvm::ConstantRange(llvm::APInt(64, 0), llvm::APInt(64, 1ULL << sbw)));
-          }
+        if (zext->getSrcTy()->isIntegerTy() && zext->getSrcTy()->getIntegerBitWidth() < bw) {
+          rec_r = compute_range_native(zext->getOperand(0), depth - 1).zeroExtend(bw);
+        }
+      } else if (auto* sext = llvm::dyn_cast<llvm::SExtInst>(v)) {
+        if (sext->getSrcTy()->isIntegerTy() && sext->getSrcTy()->getIntegerBitWidth() < bw) {
+          rec_r = compute_range_native(sext->getOperand(0), depth - 1).signExtend(bw);
         }
       } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
         if (bo->getOpcode() == llvm::Instruction::And) {
           if (auto* mask = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-              mask && mask->getBitWidth() <= 64 && mask->getZExtValue() < UINT64_MAX) {
-            rec_r = llvm::ConstantRange(llvm::APInt(64, 0), llvm::APInt(64, mask->getZExtValue() + 1));
+              mask && mask->getBitWidth() == bw && !mask->isMaxValue(false)) {
+            rec_r = llvm::ConstantRange(llvm::APInt(bw, 0), mask->getValue() + 1);
           }
         } else if (bo->getOpcode() == llvm::Instruction::Add) {
-          rec_r = compute_range64(bo->getOperand(0), depth - 1).add(compute_range64(bo->getOperand(1), depth - 1));
+          rec_r = compute_range_native(bo->getOperand(0), depth - 1)
+                      .add(compute_range_native(bo->getOperand(1), depth - 1));
         } else if (bo->getOpcode() == llvm::Instruction::Mul) {
-          rec_r = compute_range64(bo->getOperand(0), depth - 1).multiply(compute_range64(bo->getOperand(1), depth - 1));
+          rec_r = compute_range_native(bo->getOperand(0), depth - 1)
+                      .multiply(compute_range_native(bo->getOperand(1), depth - 1));
         } else if (bo->getOpcode() == llvm::Instruction::Shl) {
           if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-              sh && sh->getBitWidth() <= 64 && sh->getZExtValue() < 64) {
-            rec_r = compute_range64(bo->getOperand(0), depth - 1)
-                        .shl(llvm::ConstantRange(llvm::APInt(64, sh->getZExtValue())));
+              sh && sh->getBitWidth() == bw && sh->getValue().ult(bw)) {
+            rec_r = compute_range_native(bo->getOperand(0), depth - 1).shl(llvm::ConstantRange(sh->getValue()));
           }
         } else if (bo->getOpcode() == llvm::Instruction::LShr) {
           if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-              sh && sh->getBitWidth() <= 64 && sh->getZExtValue() < 64) {
-            rec_r = compute_range64(bo->getOperand(0), depth - 1)
-                        .lshr(llvm::ConstantRange(llvm::APInt(64, sh->getZExtValue())));
+              sh && sh->getBitWidth() == bw && sh->getValue().ult(bw)) {
+            rec_r = compute_range_native(bo->getOperand(0), depth - 1).lshr(llvm::ConstantRange(sh->getValue()));
           }
         }
       }
-      return base_r.intersectWith(rec_r);
+      llvm::ConstantRange merged = base_r.intersectWith(rec_r);
+      return merged.isEmptySet() ? llvm::ConstantRange::getFull(bw) : merged;
+    };
+
+    auto compute_range64 = [&](llvm::Value* v, unsigned depth) -> llvm::ConstantRange {
+      if (!v || !v->getType()->isIntegerTy()) return llvm::ConstantRange::getFull(64);
+      unsigned bw = v->getType()->getIntegerBitWidth();
+      if (bw == 0 || bw > 64) return llvm::ConstantRange::getFull(64);
+      llvm::ConstantRange r = compute_range_native(v, depth);
+      if (r.isEmptySet()) return llvm::ConstantRange::getFull(64);
+      if (bw < 64) {
+        r = (arch_ == Arch::X86) ? r.signExtend(64) : r.zeroExtend(64);
+      }
+      return r;
     };
 
     auto match_arena_int = [&](llvm::Value* int_v, int64_t extra_const, uint64_t access_sz,
@@ -1793,7 +1842,8 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
                 llvm::ConstantRange dyn_r = compute_range64(dyn_part, 8);
                 llvm::ConstantRange full_r = dyn_r.add(llvm::ConstantRange(llvm::APInt(64, base_rel)));
                 // Provably in-bounds: every runtime offset + access_sz fits within [0, size].
-                if (full_r.isFullSet() || full_r.isWrappedSet() || full_r.getUnsignedMax().ugt(size - access_sz)) {
+                if (full_r.isEmptySet() || full_r.isFullSet() || full_r.isWrappedSet() ||
+                    full_r.getUnsignedMax().ugt(size - access_sz)) {
                   continue;
                 }
                 if (!B) return dyn_part;  // Dry-run probe: do not emit IR

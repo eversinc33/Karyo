@@ -174,10 +174,18 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         if (ai->isArrayAllocation()) {
           auto* cnt = llvm::dyn_cast<llvm::ConstantInt>(ai->getArraySize());
           if (!cnt || cnt->getValue().getActiveBits() > 64) return res;
-          sz *= cnt->getZExtValue();
+          if (__builtin_mul_overflow(sz, cnt->getZExtValue(), &sz)) return res;
         }
         uint64_t addr = next_alloca_addr;
-        next_alloca_addr = (next_alloca_addr + sz + 15) & ~15ULL;
+        uint64_t end_addr = 0;
+        if (__builtin_add_overflow(next_alloca_addr, sz, &end_addr) ||
+            __builtin_add_overflow(end_addr, uint64_t{15}, &end_addr)) {
+          return res;
+        }
+        uint64_t aligned_next = end_addr & ~15ULL;
+        const uint64_t max_addr = (ptr_bits == 32) ? uint64_t{0xFFFFFFFFULL} : UINT64_MAX;
+        if (aligned_next > max_addr) return res;
+        next_alloca_addr = aligned_next;
         env[&I] = llvm::APInt(ptr_bits, addr);
         continue;
       }
@@ -575,17 +583,30 @@ class Z3Translator {
       for (const auto& I : BB) {
         if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
           uint64_t sz = dl.getTypeAllocSize(ai->getAllocatedType());
+          bool overflowed = false;
           if (ai->isArrayAllocation()) {
             if (auto* cnt = llvm::dyn_cast<llvm::ConstantInt>(ai->getArraySize());
                 cnt && cnt->getValue().getActiveBits() <= 64) {
-              sz *= cnt->getZExtValue();
+              if (__builtin_mul_overflow(sz, cnt->getZExtValue(), &sz)) overflowed = true;
             } else {
               out.sound = false;
               out.unsound_reason = "Dynamic array alloca not supported in Z3Translator";
             }
           }
           alloca_addrs[ai] = next_alloca_va;
-          next_alloca_va = (next_alloca_va + sz + 15) & ~15ULL;
+          uint64_t end_va = 0;
+          if (!overflowed && (__builtin_add_overflow(next_alloca_va, sz, &end_va) ||
+                              __builtin_add_overflow(end_va, uint64_t{15}, &end_va))) {
+            overflowed = true;
+          }
+          const uint64_t max_va = (ptr_bits_ == 32) ? uint64_t{0xFFFFFFFFULL} : UINT64_MAX;
+          uint64_t aligned_next = end_va & ~15ULL;
+          if (overflowed || aligned_next > max_va) {
+            out.sound = false;
+            out.unsound_reason = "Alloca address space overflow in Z3Translator";
+          } else {
+            next_alloca_va = aligned_next;
+          }
         }
       }
     }
@@ -1059,6 +1080,8 @@ class Z3Translator {
                     st.env.insert_or_assign(&I, a * b);
                     break;
                   default:
+                    out.sound = false;
+                    out.unsound_reason = "Unsupported overflow intrinsic in Z3Translator";
                     st.env.insert_or_assign(&I, ctx_.bv_val(0, bw));
                     break;
                 }
@@ -1098,8 +1121,31 @@ class Z3Translator {
             if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(&I)) {
               if (intr->getType()->isStructTy()) continue;
               if (intr->getIntrinsicID() == llvm::Intrinsic::memset) {
-                // Local addrspace(0) zero-init memset (e.g. %karyo_regs / %karyo_cstack)
                 if (intr->arg_size() >= 3 && intr->getArgOperand(0)->getType()->getPointerAddressSpace() == 0) {
+                  z3::expr dst = eval_value(st, intr->getArgOperand(0));
+                  z3::expr fill = eval_value(st, intr->getArgOperand(1));
+                  if (fill.get_sort().bv_size() != 8) {
+                    fill = (fill.get_sort().bv_size() > 8) ? fill.extract(7, 0)
+                                                           : z3::zext(fill, 8 - fill.get_sort().bv_size());
+                  }
+                  auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(intr->getArgOperand(2));
+                  if (len_ci && len_ci->getValue().getActiveBits() <= 64 && len_ci->getZExtValue() <= 64) {
+                    uint64_t len = len_ci->getZExtValue();
+                    for (uint64_t b = 0; b < len; ++b) {
+                      z3::expr off_addr = (b == 0) ? dst : (dst + ctx_.bv_val(b, ptr_bits_));
+                      st.local_mem = z3::store(st.local_mem, off_addr, fill);
+                    }
+                  } else {
+                    z3::expr len_e = eval_value(st, intr->getArgOperand(2));
+                    if (len_e.get_sort().bv_size() != ptr_bits_) {
+                      len_e = (len_e.get_sort().bv_size() > ptr_bits_)
+                                  ? len_e.extract(ptr_bits_ - 1, 0)
+                                  : z3::zext(len_e, ptr_bits_ - len_e.get_sort().bv_size());
+                    }
+                    z3::expr idx = ctx_.bv_const("__memset_idx", ptr_bits_);
+                    z3::expr in_range = z3::ult(idx - dst, len_e);
+                    st.local_mem = z3::lambda(idx, z3::ite(in_range, fill, z3::select(st.local_mem, idx)));
+                  }
                   continue;
                 }
               }
@@ -1332,8 +1378,44 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
         break;
       }
 
-      bool mismatch =
-          (ra.ret_val != rb.ret_val) || (ra.state_out != rb.state_out) || (ra.target_writes != rb.target_writes);
+      bool mismatch = (ra.ret_val != rb.ret_val) || (ra.state_out != rb.state_out);
+      if (!mismatch && ra.target_writes != rb.target_writes) {
+        bool inconclusive = false;
+        auto check_addr = [&](uint64_t addr) {
+          std::optional<uint8_t> ba;
+          if (auto it = ra.target_writes.find(addr); it != ra.target_writes.end()) {
+            ba = it->second;
+          } else if (opts.overlay) {
+            ba = opts.overlay->read_byte(addr);
+          }
+          std::optional<uint8_t> bb;
+          if (auto it = rb.target_writes.find(addr); it != rb.target_writes.end()) {
+            bb = it->second;
+          } else if (opts.overlay) {
+            bb = opts.overlay->read_byte(addr);
+          }
+          if (!ba || !bb) {
+            inconclusive = true;
+          } else if (*ba != *bb) {
+            mismatch = true;
+          }
+        };
+        for (const auto& [addr, _] : ra.target_writes) {
+          check_addr(addr);
+          if (mismatch || inconclusive) break;
+        }
+        if (!mismatch && !inconclusive) {
+          for (const auto& [addr, _] : rb.target_writes) {
+            if (ra.target_writes.contains(addr)) continue;
+            check_addr(addr);
+            if (mismatch || inconclusive) break;
+          }
+        }
+        if (inconclusive && !mismatch) {
+          all_concrete_ran = false;
+          break;
+        }
+      }
       if (mismatch) {
         result.status = EquivStatus::CounterexampleFound;
         result.equivalent = false;
@@ -1951,6 +2033,18 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
   Z3Translator translator(ctx, mod.arch(), overlay);
   SymFunctionResult sym = translator.translate(*F, max_loop_iters);
 
+  bool sym_complete_base = sym.sound;
+  if (sym_complete_base && !sym.truncated.is_false()) {
+    z3::solver trunc_s(ctx);
+    z3::params tp(ctx);
+    tp.set("timeout", std::max<uint32_t>(1u, timeout_ms));
+    trunc_s.set(tp);
+    trunc_s.add(sym.truncated);
+    if (trunc_s.check() != z3::unsat) {
+      sym_complete_base = false;
+    }
+  }
+
   // Merge loop-unrolled IndirectJumpSites by (block_name, insn_va) and enforce a total
   // wall-clock budget (`timeout_ms`) across the target enumeration loop.
   std::map<std::pair<std::string, VA>, size_t> site_idx;
@@ -1963,6 +2057,7 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
       IndirectTargetSet tset;
       tset.insn_va = site.insn_va;
       tset.block_name = site.block_name;
+      tset.complete = sym_complete_base;
       out.push_back(std::move(tset));
       it = site_idx.find(key);
     }
@@ -1975,7 +2070,8 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
       solver.add(site.target != ctx.bv_val(existing, site.target.get_sort().bv_size()));
     }
 
-    for (uint32_t k = static_cast<uint32_t>(tset.targets.size()); k < max_targets; ++k) {
+    bool site_exhausted = false;
+    for (uint32_t k = static_cast<uint32_t>(tset.targets.size()); k <= max_targets; ++k) {
       auto now = std::chrono::steady_clock::now();
       if (now >= deadline) break;
       auto rem_ms =
@@ -1986,10 +2082,14 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
 
       auto res = solver.check();
       if (res == z3::unsat) {
-        tset.complete = true;
+        site_exhausted = true;
         break;
       }
       if (res != z3::sat) {
+        break;
+      }
+      if (k == max_targets) {
+        // At least one more target exists beyond max_targets.
         break;
       }
       z3::model mdl = solver.get_model();
@@ -1998,6 +2098,9 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
       if (!tv.is_numeral_u64(val)) break;
       tset.targets.push_back(static_cast<VA>(val));
       solver.add(site.target != ctx.bv_val(val, site.target.get_sort().bv_size()));
+    }
+    if (!site_exhausted) {
+      tset.complete = false;
     }
 
     std::sort(tset.targets.begin(), tset.targets.end());
@@ -2062,10 +2165,15 @@ uint32_t Z3Engine::resolve_in_module_indirect_branches(LiftedModule& mod, const 
         llvm::IRBuilder<> db(def_dest);
         db.CreateUnreachable();
       }
+      std::set<llvm::BasicBlock*> matched_bbs;
+      for (const auto& [_, dest_bb] : matched) {
+        matched_bbs.insert(dest_bb);
+      }
       if (term) {
         std::set<llvm::BasicBlock*> old_succs;
         for (unsigned s = 0; s < term->getNumSuccessors(); ++s) {
-          if (term->getSuccessor(s) != def_dest) old_succs.insert(term->getSuccessor(s));
+          llvm::BasicBlock* succ = term->getSuccessor(s);
+          if (succ != def_dest && !matched_bbs.contains(succ)) old_succs.insert(succ);
         }
         for (llvm::BasicBlock* os : old_succs) {
           os->removePredecessor(&BB);
@@ -2078,6 +2186,7 @@ uint32_t Z3Engine::resolve_in_module_indirect_branches(LiftedModule& mod, const 
       auto* sw = B.CreateSwitch(target_val, def_dest, static_cast<unsigned>(matched.size()));
       auto* int_ty = llvm::cast<llvm::IntegerType>(target_val->getType());
       for (const auto& [tva, dest_bb] : matched) {
+        if (dest_bb == def_dest) continue;
         sw->addCase(llvm::ConstantInt::get(int_ty, tva), dest_bb);
       }
       ++resolved;

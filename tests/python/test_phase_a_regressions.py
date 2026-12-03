@@ -1,4 +1,4 @@
-"""Phase A P0 regression tests: memory safety, UAF, hangs, AVX reg buffer, __chkstk."""
+"""Regression tests: memory safety, UAF, hangs, AVX reg buffer, __chkstk."""
 
 from __future__ import annotations
 
@@ -64,12 +64,22 @@ def test_concolic_avx_ymm_registers_no_overflow(tmp_path: Path) -> None:
     """Touching YMM0..YMM15 must not overflow the compact register buffer or break XMM aliasing."""
     # vpxor ymm0, ymm0, ymm0; vpxor ymm1..ymm15; movq rax, xmm0; ret
     code = bytearray()
-    # VEX 3-byte / 2-byte vpxor ymmN, ymmN, ymmN for N=0..7 (C5 F5 EF C0, etc.)
+    # VEX 2-byte vpxor ymmN, ymmN, ymmN for N=0..7 (C5 F5 EF C0, etc.)
     for i in range(8):
         vvvv = (~i) & 0xF
         byte1 = (1 << 7) | (vvvv << 3) | (1 << 2) | 1  # R=1, vvvv, L=1 (256-bit), pp=01 (66)
         modrm = 0xC0 | (i << 3) | i
         code += bytes([0xC5, byte1, 0xEF, modrm])
+    # VEX 3-byte vpxor ymmN, ymmN, ymmN for N=8..15 (C4 41 .. EF ..)
+    for i in range(8, 16):
+        lo = i & 7
+        vvvv = (~i) & 0xF
+        # byte1: R=0 (ext reg), X=1, B=0 (ext rm), mmmmm=00001 (0F) -> 0x41
+        byte1 = 0x41
+        # byte2: W=0, vvvv, L=1 (256-bit), pp=01 (66)
+        byte2 = (vvvv << 3) | (1 << 2) | 1
+        modrm = 0xC0 | (lo << 3) | lo
+        code += bytes([0xC4, byte1, byte2, 0xEF, modrm])
     # movq rax, xmm0 (66 48 0F 7E C0); ret (C3)
     code += b"\x66\x48\x0F\x7E\xC0\xC3"
 
@@ -79,6 +89,7 @@ def test_concolic_avx_ymm_registers_no_overflow(tmp_path: Path) -> None:
     assert res.ir is not None
     ok, err = res.ir.verify()
     assert ok, f"IR verification failed: {err}"
+    assert "ret i64 0" in res.ir.text
 
 
 def test_x86_32_emulator_read_all_gprs_with_teb(tmp_path: Path) -> None:

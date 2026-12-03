@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import project as karyo
 from . import z3 as karyo_z3
+from .types import InputCase, cobra_simplify
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -82,11 +83,16 @@ def main(argv: list[str] | None = None) -> int:
     p_cobra.add_argument("--workspace", "-w", default=None, help="Workspace path for function IR mode")
     p_cobra.add_argument("--va", default=None, help="Function VA (hex or int) for function IR mode")
     p_cobra.add_argument("--no-verify-z3", action="store_true", help="Skip Z3 equivalence proof gate")
+    p_cobra.add_argument(
+        "--allow-unknown",
+        action="store_true",
+        help="Commit when whole-function Z3 proof is 'unknown' (still fails on counterexample)",
+    )
 
     args = parser.parse_args(argv)
 
     if args.cmd == "cobra-simplify" and args.expr is not None:
-        cres = karyo.cobra_simplify(
+        cres = cobra_simplify(
             args.expr,
             bitwidth=args.bitwidth,
             verify_z3=not args.no_verify_z3,
@@ -113,7 +119,8 @@ def main(argv: list[str] | None = None) -> int:
             proof = None
             if not args.no_verify_z3:
                 proof = karyo_z3.verify_equiv(base_ir, work_ir, overlay=fn.overlay)
-                if proof.status == "counterexample_found":
+                failed = (proof.status == "counterexample_found") if args.allow_unknown else (not proof.equivalent)
+                if failed:
                     exp.rollback()
                     print(json.dumps({"va": hex(va), "simplified_roots": roots, "proof": proof.to_dict()}, indent=2))
                     return 2
@@ -217,9 +224,9 @@ def main(argv: list[str] | None = None) -> int:
         va = int(args.va, 0)
         cases = []
         for s in args.arg_str:
-            cases.append(karyo.InputCase(args=[s]))
+            cases.append(InputCase(args=[s]))
         for n in args.arg_int:
-            cases.append(karyo.InputCase(args=[int(n, 0)]))
+            cases.append(InputCase(args=[int(n, 0)]))
         dres = proj.func(va).verify_by_emulation(
             candidate=args.patched_exe,
             inputs=cases if cases else None,

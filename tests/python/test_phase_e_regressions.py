@@ -1,4 +1,4 @@
-"""Phase E regression tests: PE patcher, disasm, Python API hardening, and SSA/CFG queries & verbs."""
+"""Regression tests: PE patcher, disasm, Python API hardening, and SSA/CFG queries & verbs."""
 
 from __future__ import annotations
 

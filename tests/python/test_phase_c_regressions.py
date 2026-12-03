@@ -1,4 +1,4 @@
-"""Phase C regression tests: ConcolicExplorer soundness + Proposals 1, 2, and 4."""
+"""Regression tests: ConcolicExplorer soundness, site targets, boolean cones, and ret sites."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from test_phase4_vm_devirt_e2e import build_pe64_three_sections
 
 
 def test_proposal_1_site_id_and_direct_site_targets_resume(tmp_path: Path) -> None:
-    """Proposal 1: JumpIndirectSiteInfo + per-site site_targets resolves without .fswdef."""
+    """JumpIndirectSiteInfo + per-site site_targets resolves without .fswdef."""
     # 0x140001000: jmp rcx (FF E1)
     # 0x140001010: mov eax, 99 (B8 63 00 00 00); ret (C3)
     code = bytearray(0x20)
@@ -48,7 +48,7 @@ def test_proposal_1_site_id_and_direct_site_targets_resume(tmp_path: Path) -> No
 
 
 def test_proposal_2_eval_boolean_cone_correlated_scalar_and_vec2() -> None:
-    """Proposal 2: exact lockstep {0,1} cone (correlated scalar, <2 x i64>, and strict fail-closed)."""
+    """Exact lockstep {0,1} cone (correlated scalar, <2 x i64>, and strict fail-closed)."""
     ir_text = """
 define i64 @cone_test(i64 %x, i64 %y) {
 entry:
@@ -85,7 +85,7 @@ entry:
 
 
 def test_proposal_4_ret_sites_balanced_and_imbalanced(tmp_path: Path) -> None:
-    """Proposal 4: ConcolicReport.ret_sites reports exact ret_va, stack_top_delta, and outcome."""
+    """ConcolicReport.ret_sites reports exact ret_va, stack_top_delta, and outcome."""
     # Balanced: mov eax, 7; ret
     code_ok = b"\xB8\x07\x00\x00\x00\xC3"
     proj_ok = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code_ok, tmp_path / "ret_ok")
@@ -133,12 +133,6 @@ def test_writable_image_unknown_merge_from_soundness(tmp_path: Path) -> None:
     data = bytearray(0x200)
     data[0] = 0x42
     code = (
-        b"\x85\xC9"                              # test ecx, ecx
-        b"\x74\x0B"                              # jz +11 (.merge)
-        b"\x48\xBA" + struct.pack("<Q", 0x140003000) + b"\xC6\x02\x42"  # wait: 10+3 = 13 bytes
-    )
-    # Fix jz displacement to exact 13 (0x0D):
-    code = (
         b"\x85\xC9"                                      # test ecx, ecx (2)
         b"\x74\x0D"                                      # jz +13 (2)
         b"\x48\xBA" + struct.pack("<Q", 0x140003000)     # mov rdx, 0x140003000 (10)
@@ -162,3 +156,56 @@ def test_writable_image_unknown_merge_from_soundness(tmp_path: Path) -> None:
     res = proj.explore_concolic(cfg)
     assert "ret i64 66" not in res.ir.text
     assert "load i8, ptr addrspace(1)" in res.ir.text
+
+
+def test_eval_boolean_cone_mutual_phi_cycle_does_not_poison() -> None:
+    """Mutual PHI cycle where one PHI takes an arbitrary input must not poison the other PHI as {0,1}."""
+    ir_text = """
+define i64 @phi_cycle(i1 %cond, i64 %arbitrary) {
+entry:
+  br label %loop
+loop:
+  %phiA = phi i64 [ %arbitrary, %entry ], [ %phiB, %loop ]
+  %phiB = phi i64 [ 0, %entry ], [ %phiA, %loop ]
+  br i1 %cond, label %loop, label %exit
+exit:
+  %r = add i64 %phiA, %phiB
+  ret i64 %r
+}
+"""
+    ir = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    by_name = {ins.name: ins for ins in ir.instructions() if ins.name}
+    assert ir.eval_boolean_cone(by_name["%phiA"], strict_01=True) is None
+    assert ir.eval_boolean_cone(by_name["%phiB"], strict_01=True) is None
+
+
+def test_function_explore_concolic_resume_from_does_not_crash_deepcopy(tmp_path: Path) -> None:
+    """Function.explore_concolic(ConcolicConfig(resume_from=...)) must not deepcopy PyCapsules."""
+    code = bytearray(0x20)
+    code[0x00:0x02] = b"\xFF\xE1"
+    code[0x10:0x16] = b"\xB8\x2A\x00\x00\x00\xC3"
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, bytes(code), tmp_path / "fn_resume_ws")
+    fn = proj.func(0x140001000)
+    cfg1 = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        symbolic_regs=["RCX"],
+        node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001010)]),
+        max_nodes=32,
+        optimize=False,
+    )
+    res1 = fn.explore_concolic(cfg1)
+    assert len(res1.jump_indirect_sites) == 1
+    sid = res1.jump_indirect_sites[0].site_id
+
+    cfg2 = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        symbolic_regs=["RCX"],
+        node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001010)]),
+        max_nodes=32,
+        optimize=True,
+        resume_from=res1,
+        site_targets={sid: [0x140001010]},
+    )
+    res2 = fn.explore_concolic(cfg2)
+    assert "ret i64 42" in res2.ir.text
+

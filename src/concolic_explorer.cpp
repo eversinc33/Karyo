@@ -870,29 +870,33 @@ class ExplorerSession {
     // 0. Direct per-site target injection (`site_targets` / `site_targets_by_name`).
     //    1 target -> direct branch (no SwitchInst, no `.fswdef`); >=2 targets -> closed SwitchInst.
     if (!new_opts.site_targets.empty() || !new_opts.site_targets_by_name.empty()) {
-      std::vector<IndirectTargetSet> direct_tsets;
-      auto queue_site = [&](const std::string& bn, const std::vector<VA>& vas) {
+      std::map<std::string, std::vector<VA>> merged_by_bn;
+      std::map<std::string, std::unordered_set<VA>> seen_by_bn;
+      auto merge_site = [&](const std::string& bn, const std::vector<VA>& vas) {
         if (vas.empty() || !indirect_sites_.contains(bn)) return;
-        std::vector<VA> dedup_vas;
-        std::unordered_set<VA> seen;
+        auto& dst = merged_by_bn[bn];
+        auto& seen = seen_by_bn[bn];
         for (VA v : vas) {
-          if (seen.insert(v).second) dedup_vas.push_back(v);
+          if (seen.insert(v).second) dst.push_back(v);
         }
-        if (dedup_vas.empty()) return;
-        IndirectTargetSet ts;
-        ts.block_name = bn;
-        ts.insn_va = indirect_sites_[bn].from_nk.addr;
-        ts.targets = std::move(dedup_vas);
-        ts.complete = true;
-        direct_tsets.push_back(std::move(ts));
       };
       for (const auto& [sid, vas] : new_opts.site_targets) {
         if (auto it = site_id_to_bname_.find(sid); it != site_id_to_bname_.end()) {
-          queue_site(it->second, vas);
+          merge_site(it->second, vas);
         }
       }
       for (const auto& [bn, vas] : new_opts.site_targets_by_name) {
-        queue_site(bn, vas);
+        merge_site(bn, vas);
+      }
+      std::vector<IndirectTargetSet> direct_tsets;
+      for (auto& [bn, vas] : merged_by_bn) {
+        if (vas.empty()) continue;
+        IndirectTargetSet ts;
+        ts.block_name = bn;
+        ts.insn_va = indirect_sites_[bn].from_nk.addr;
+        ts.targets = std::move(vas);
+        ts.complete = true;
+        direct_tsets.push_back(std::move(ts));
       }
       if (!direct_tsets.empty() && expand_target_sets(direct_tsets)) {
         any_expanded = true;
@@ -1176,9 +1180,11 @@ class ExplorerSession {
       if (!tset.complete || tset.targets.empty()) continue;
       auto sit = indirect_sites_.find(tset.block_name);
       if (sit == indirect_sites_.end()) continue;
-      bool all_exec = std::all_of(tset.targets.begin(), tset.targets.end(),
-                                  [&](VA va) { return in_va_ranges(va, exec_ranges_) && overlay_.is_mapped(va, 1); });
-      if (!all_exec) continue;
+      if (!sit->second.is_call_xfer) {
+        bool all_exec = std::all_of(tset.targets.begin(), tset.targets.end(),
+                                    [&](VA va) { return in_va_ranges(va, exec_ranges_) && overlay_.is_mapped(va, 1); });
+        if (!all_exec) continue;
+      }
 
       if (sit->second.is_tail_call) {
         // Only convert a speculative tail-call into internal CFG edges when every target classifies
@@ -1222,9 +1228,21 @@ class ExplorerSession {
         jcall->eraseFromParent();
       }
 
+      auto emit_case_transfer = [&](llvm::BasicBlock* target_bb, VA tgt_va, llvm::IRBuilder<>& cb) {
+        if (site.is_call_xfer) {
+          SymVal case_sv{llvm::ConstantInt::get(iptr_ty, tgt_va), llvm::APInt(ptr_bits_, tgt_va)};
+          ExecStep cs;
+          cs.dst_bb = target_bb;
+          cs.st = site.st;
+          handle_control_transfer(cs, case_sv, /*is_call=*/true, site.from_nk, cb);
+        } else {
+          enqueue_target(site.from_nk, tgt_va, site.st, cb);
+        }
+      };
+
       if (tset.targets.size() == 1) {
         llvm::IRBuilder<> sb(bb);
-        enqueue_target(site.from_nk, tset.targets[0], site.st, sb);
+        emit_case_transfer(bb, tset.targets[0], sb);
       } else {
         llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, bb->getName().str() + ".swdef", out_fn_);
         node_fork_bbs_[site.from_nk].push_back(def_bb);
@@ -1238,7 +1256,7 @@ class ExplorerSession {
               llvm::BasicBlock::Create(*ctx_, bb->getName().str() + ".case_" + std::to_string(tgt_va), out_fn_);
           node_fork_bbs_[site.from_nk].push_back(case_bb);
           llvm::IRBuilder<> cb(case_bb);
-          enqueue_target(site.from_nk, tgt_va, site.st, cb);
+          emit_case_transfer(case_bb, tgt_va, cb);
           sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
         }
       }
@@ -1603,6 +1621,10 @@ class ExplorerSession {
     for (const auto& dr : dyn_regs_) {
       if (sleigh_off >= dr.sleigh_off && (sleigh_off + size) <= (dr.sleigh_off + dr.size)) {
         return dr.compact_off + static_cast<uint32_t>(sleigh_off - dr.sleigh_off);
+      }
+      if (sleigh_off < (dr.sleigh_off + dr.size) && dr.sleigh_off < (sleigh_off + size)) {
+        throw std::runtime_error("ConcolicExplorer partially overlapping dynamic register access (sleigh_off=" +
+                                 std::to_string(sleigh_off) + ", size=" + std::to_string(size) + ")");
       }
     }
     uint32_t off = dynamic_reg_cursor_;
@@ -2362,10 +2384,10 @@ class ExplorerSession {
       edge_map[from_nk] = st;
     }
     auto rollback_edge = [&]() {
-      outgoing_edges_[from_nk].erase(tk);
       if (had_prev_edge) {
         edge_map[from_nk] = std::move(prev_edge_st);
       } else {
+        outgoing_edges_[from_nk].erase(tk);
         edge_map.erase(from_nk);
       }
     };
@@ -2849,7 +2871,8 @@ class ExplorerSession {
       s.st.reg_known.mark(off, sz, false);
       invalidate_reg_cache(s, off, sz);
       if (sz > 0 && sz <= 16) {
-        ir.CreateStore(llvm::UndefValue::get(llvm::Type::getIntNTy(*ctx_, sz * 8)),
+        auto* clob_ty = llvm::Type::getIntNTy(*ctx_, sz * 8);
+        ir.CreateStore(ir.CreateFreeze(llvm::PoisonValue::get(clob_ty)),
                        ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
       }
     };
@@ -2992,7 +3015,8 @@ class ExplorerSession {
       s.st.reg_known.mark(off, sz, false);
       invalidate_reg_cache(s, off, sz);
       if (sz > 0 && sz <= 16) {
-        ir.CreateStore(llvm::UndefValue::get(llvm::Type::getIntNTy(*ctx_, sz * 8)),
+        auto* clob_ty = llvm::Type::getIntNTy(*ctx_, sz * 8);
+        ir.CreateStore(ir.CreateFreeze(llvm::PoisonValue::get(clob_ty)),
                        ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
       }
     };
@@ -4460,6 +4484,13 @@ class ExplorerSession {
                   int64_t rel = static_cast<int64_t>(op.inputs[0].offset);
                   int64_t tidx = static_cast<int64_t>(s.op_idx) + rel;
                   if (tidx >= 0 && static_cast<size_t>(tidx) < ops.size()) {
+                    if (static_cast<size_t>(tidx) <= s.op_idx) {
+                      if (s.intra_forks_in_insn > 0 || ++s.intra_back_edges > 65536u) {
+                        emit_unexplored_cap_leaf(nk, cinsn.dis.va, nk.vpc, "symbolic_intra_loop", ir);
+                        forked_or_terminated = true;
+                        break;
+                      }
+                    }
                     s.op_idx = static_cast<size_t>(tidx) - 1;
                     break;
                   }

@@ -191,7 +191,8 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, 
         img->imports_.push_back(std::move(ii));
       }
     }
-    std::sort(iat_entries.begin(), iat_entries.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::stable_sort(iat_entries.begin(), iat_entries.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
     size_t i = 0;
     while (i < iat_entries.size()) {
       VA run_start = iat_entries[i].first;
