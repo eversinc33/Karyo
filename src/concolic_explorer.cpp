@@ -4,6 +4,7 @@
 #include <karyo/func_summary.hpp>
 #include <karyo/iat_binding.hpp>
 #include <karyo/pcode_lowering.hpp>
+#include <karyo/win32_abi_db.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
@@ -555,8 +556,8 @@ inline TwoValReconResult reconstruct_twoval_bytes(KeyT start, uint32_t sz, uint1
   return TwoValReconResult{TwoValReconKind::TwoVal, 0, *tv};
 }
 
-template <typename KeyT>
-inline void erase_overlapping_twoval(std::map<KeyT, std::pair<uint32_t, TwoVal>>& m, KeyT start, uint32_t sz) {
+template <typename KeyT, typename ValT>
+inline void erase_overlapping_range(std::map<KeyT, std::pair<uint32_t, ValT>>& m, KeyT start, uint32_t sz) {
   if (m.empty() || sz == 0) return;
   KeyT end = start + sz;
   auto it = m.lower_bound(start);
@@ -569,6 +570,11 @@ inline void erase_overlapping_twoval(std::map<KeyT, std::pair<uint32_t, TwoVal>>
   }
 }
 
+template <typename KeyT>
+inline void erase_overlapping_twoval(std::map<KeyT, std::pair<uint32_t, TwoVal>>& m, KeyT start, uint32_t sz) {
+  erase_overlapping_range(m, start, sz);
+}
+
 struct ConcolicState {
   std::vector<uint8_t> regs;
   KnownSet reg_known;
@@ -576,6 +582,8 @@ struct ConcolicState {
   SymMemOverlay mem_ov;
   std::map<uint32_t, std::pair<uint32_t, TwoVal>> reg_twoval;
   std::map<VA, std::pair<uint32_t, TwoVal>> mem_twoval;
+  std::map<uint32_t, std::pair<uint32_t, VA>> reg_iat_slot;
+  std::map<VA, std::pair<uint32_t, VA>> mem_iat_slot;
   uint8_t branch_tag = 0;
   bool writable_image_invalidated = false;
   bool stack_addr_escaped = false;
@@ -684,6 +692,7 @@ struct SymVal {
   std::optional<TwoVal> twoval = std::nullopt;
   uint16_t partial_known_mask = 0;
   std::array<uint8_t, 16> partial_bytes{};
+  std::optional<VA> iat_slot_va = std::nullopt;
 };
 
 class ExplorerSession {
@@ -1981,6 +1990,15 @@ class ExplorerSession {
         ++it;
       }
     }
+    for (auto it = st.mem_iat_slot.begin(); it != st.mem_iat_slot.end();) {
+      VA va = it->first;
+      bool is_stack = opts_.fresh_stack && va >= opts_.stack_base && va < stack_arena_end_ + 0x200ULL;
+      if (!is_stack && find_arena_index(va, 1) < 0) {
+        it = st.mem_iat_slot.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
 
   bool is_local_stack_va(VA va) const { return opts_.fresh_stack && va >= opts_.stack_base && va < stack_arena_end_; }
@@ -2167,7 +2185,8 @@ class ExplorerSession {
   static bool states_equal(const ConcolicState& a, const ConcolicState& b) {
     if (a.mem_ov != b.mem_ov || a.writable_image_invalidated != b.writable_image_invalidated ||
         a.stack_addr_escaped != b.stack_addr_escaped || a.reg_stack_taint != b.reg_stack_taint ||
-        a.reg_twoval != b.reg_twoval || a.mem_twoval != b.mem_twoval || a.branch_tag != b.branch_tag) {
+        a.reg_twoval != b.reg_twoval || a.mem_twoval != b.mem_twoval || a.reg_iat_slot != b.reg_iat_slot ||
+        a.mem_iat_slot != b.mem_iat_slot || a.branch_tag != b.branch_tag) {
       return false;
     }
     if (a.reg_known.size() != b.reg_known.size()) return false;
@@ -2744,6 +2763,22 @@ class ExplorerSession {
                             opts_.writable_image_unknown, &arenas_);
       dst.reg_twoval = std::move(new_reg_tv);
       dst.mem_twoval = std::move(new_mem_tv);
+      for (auto it = dst.reg_iat_slot.begin(); it != dst.reg_iat_slot.end();) {
+        auto sit = src.reg_iat_slot.find(it->first);
+        if (sit == src.reg_iat_slot.end() || sit->second != it->second) {
+          it = dst.reg_iat_slot.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      for (auto it = dst.mem_iat_slot.begin(); it != dst.mem_iat_slot.end();) {
+        auto sit = src.mem_iat_slot.find(it->first);
+        if (sit == src.mem_iat_slot.end() || sit->second != it->second) {
+          it = dst.mem_iat_slot.erase(it);
+        } else {
+          ++it;
+        }
+      }
       dst.writable_image_invalidated = dst.writable_image_invalidated || src.writable_image_invalidated;
       dst.stack_addr_escaped = dst.stack_addr_escaped || src.stack_addr_escaped;
     };
@@ -2939,6 +2974,7 @@ class ExplorerSession {
       if (rsp && lo <= rsp && rsp < hi) hi = rsp;
       if (lo >= hi) continue;
       erase_overlapping_twoval(st.mem_twoval, lo, static_cast<uint32_t>(std::min<uint64_t>(hi - lo, 0xFFFFFFFFULL)));
+      erase_overlapping_range(st.mem_iat_slot, lo, static_cast<uint32_t>(std::min<uint64_t>(hi - lo, 0xFFFFFFFFULL)));
       for (uint64_t b = lo; b < hi; ++b) {
         st.mem_ov.set(b, SymMemOverlay::kDirtySym);
       }
@@ -3049,6 +3085,108 @@ class ExplorerSession {
     return b[6] == 0x75 || (b[6] == 0x0F && b[7] == 0x85);
   }
 
+  const IATImportBinding* resolve_iat_load_target(const llvm::Value* v) const {
+    if (!v || (iat_imports_.empty() && synth_imports_.empty())) return nullptr;
+    auto unwrap_trivial = [](const llvm::Value* cur) -> const llvm::Value* {
+      for (int depth = 0; depth < 16 && cur; ++depth) {
+        if (auto* ci = llvm::dyn_cast<llvm::CastInst>(cur)) {
+          switch (ci->getOpcode()) {
+            case llvm::Instruction::BitCast:
+            case llvm::Instruction::IntToPtr:
+            case llvm::Instruction::PtrToInt:
+            case llvm::Instruction::ZExt:
+            case llvm::Instruction::SExt:
+            case llvm::Instruction::Trunc:
+              cur = ci->getOperand(0);
+              continue;
+            default:
+              return cur;
+          }
+        }
+        if (auto* fi = llvm::dyn_cast<llvm::FreezeInst>(cur)) {
+          cur = fi->getOperand(0);
+          continue;
+        }
+        if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
+          switch (ce->getOpcode()) {
+            case llvm::Instruction::BitCast:
+            case llvm::Instruction::IntToPtr:
+            case llvm::Instruction::PtrToInt:
+            case llvm::Instruction::ZExt:
+            case llvm::Instruction::SExt:
+            case llvm::Instruction::Trunc:
+              cur = ce->getOperand(0);
+              continue;
+            default:
+              return cur;
+          }
+        }
+        break;
+      }
+      return cur;
+    };
+
+    const llvm::Value* base = unwrap_trivial(v);
+    if (!base) return nullptr;
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(base)) {
+      if (ci->getBitWidth() <= 64) {
+        if (auto it = synth_imports_.find(ci->getZExtValue()); it != synth_imports_.end()) {
+          return &it->second;
+        }
+      }
+      return nullptr;
+    }
+    auto* ld = llvm::dyn_cast<llvm::LoadInst>(base);
+    if (!ld || ld->getPointerAddressSpace() != kTargetAS) return nullptr;
+    const llvm::Value* ptr = ld->getPointerOperand();
+    for (int depth = 0; depth < 8 && ptr; ++depth) {
+      if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(ptr)) {
+        ptr = bc->getOperand(0);
+      } else if (auto* fi = llvm::dyn_cast<llvm::FreezeInst>(ptr)) {
+        ptr = fi->getOperand(0);
+      } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(ptr);
+                 ce && ce->getOpcode() == llvm::Instruction::BitCast) {
+        ptr = ce->getOperand(0);
+      } else {
+        break;
+      }
+    }
+    std::optional<VA> slot_va;
+    if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(ptr); ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)); ci && ci->getBitWidth() <= 64) {
+        slot_va = ci->getZExtValue();
+      }
+    } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr)) {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(itp->getOperand(0)); ci && ci->getBitWidth() <= 64) {
+        slot_va = ci->getZExtValue();
+      }
+    }
+    if (!slot_va) return nullptr;
+    if (auto it = iat_imports_.find(*slot_va); it != iat_imports_.end()) {
+      return &it->second;
+    }
+    return nullptr;
+  }
+
+  void populate_iat_call_effect(const IATImportBinding& binding, CallEffect& out_eff) const {
+    out_eff.symbol_name = "__karyo_iat_" + binding.name;
+    out_eff.arity = -1;
+    out_eff.stdcall_pop_bytes = binding.stdcall_bytes;
+    if (auto sig = lookup_win32_api(binding.name)) {
+      out_eff.arity = static_cast<int>(sig->num_args);
+      if (arch_ == Arch::X86 && out_eff.stdcall_pop_bytes == 0) {
+        out_eff.stdcall_pop_bytes = sig->x86_stdcall_pop_bytes();
+      }
+      if (sig->is_noreturn) {
+        out_eff.is_noreturn = true;
+      }
+    }
+    if (opts_.call_boundary.noreturn_vas.contains(binding.synth_va) ||
+        opts_.call_boundary.noreturn_vas.contains(binding.iat_va)) {
+      out_eff.is_noreturn = true;
+    }
+  }
+
   TargetKind classify_target(const ConcolicState& st, bool has_target, VA target, bool is_call_or_jmp_out,
                              CallEffect& out_eff) {
     out_eff = CallEffect{};
@@ -3100,10 +3238,7 @@ class ExplorerSession {
     }
 
     if (auto iit = synth_imports_.find(target); iit != synth_imports_.end()) {
-      out_eff.symbol_name = "__karyo_iat_" + iit->second.name;
-      out_eff.arity = -1;
-      out_eff.stdcall_pop_bytes = iit->second.stdcall_bytes;
-      if (opts_.call_boundary.noreturn_vas.contains(target)) out_eff.is_noreturn = true;
+      populate_iat_call_effect(iit->second, out_eff);
       return TargetKind::ExternalCall;
     }
 
@@ -3241,7 +3376,11 @@ class ExplorerSession {
     if (auto* existing = mod_->getFunction(sym_name)) {
       arity = static_cast<int>(existing->arg_size());
     } else if (arity < 0) {
-      arity = infer_stack_arity(s.st, sp_at_call, arch_ == Arch::X86_64 ? 4 : 0);
+      if (arch_ == Arch::X86 && stdcall_pop > 0 && (stdcall_pop % 4u) == 0 && stdcall_pop <= 48u) {
+        arity = static_cast<int>(stdcall_pop / 4u);
+      } else {
+        arity = infer_stack_arity(s.st, sp_at_call, arch_ == Arch::X86_64 ? 4 : 0);
+      }
     } else if (arity > 12) {
       arity = 4;
     }
@@ -3249,6 +3388,13 @@ class ExplorerSession {
     std::vector<llvm::Type*> arg_tys(static_cast<size_t>(arity), iptr_ty);
     auto* ext_ty = llvm::FunctionType::get(iptr_ty, arg_tys, false);
     auto ext_fn = mod_->getOrInsertFunction(sym_name, ext_ty);
+    const bool use_x86_stdcall =
+        (arch_ == Arch::X86 && stdcall_pop > 0 && static_cast<uint32_t>(arity) * 4u == stdcall_pop);
+    if (use_x86_stdcall) {
+      if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee())) {
+        fdecl->setCallingConv(llvm::CallingConv::X86_StdCall);
+      }
+    }
 
     std::vector<llvm::Value*> call_args;
     std::vector<VA> ptr_args;
@@ -3299,6 +3445,12 @@ class ExplorerSession {
     flush_stack_sync_slots(s.st, sync_slots, ir);
 
     llvm::CallInst* res = ir.CreateCall(ext_fn, call_args);
+    if (use_x86_stdcall) {
+      res->setCallingConv(llvm::CallingConv::X86_StdCall);
+    } else if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee());
+               fdecl && fdecl->getCallingConv() == llvm::CallingConv::X86_StdCall) {
+      res->setCallingConv(llvm::CallingConv::X86_StdCall);
+    }
     if (eff.is_noreturn) {
       if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee())) {
         fdecl->setDoesNotReturn();
@@ -3316,6 +3468,7 @@ class ExplorerSession {
     for (const auto& [cva, csz] : eff.clobber_ranges) {
       if (csz == 0) continue;
       erase_overlapping_twoval(s.st.mem_twoval, cva, static_cast<uint32_t>(std::min<uint64_t>(csz, 0xFFFFFFFFULL)));
+      erase_overlapping_range(s.st.mem_iat_slot, cva, static_cast<uint32_t>(std::min<uint64_t>(csz, 0xFFFFFFFFULL)));
       for (uint64_t b = 0; b < csz; ++b) {
         s.st.mem_ov.set(cva + b, SymMemOverlay::kDirtySym);
       }
@@ -3339,6 +3492,7 @@ class ExplorerSession {
       if (it == reg_by_name_.end()) return;
       auto [off, sz] = it->second;
       erase_overlapping_twoval(s.st.reg_twoval, off, sz);
+      erase_overlapping_range(s.st.reg_iat_slot, off, sz);
       s.st.reg_known.mark(off, sz, false);
       invalidate_reg_cache(s, off, sz);
       if (sz > 0 && sz <= 16) {
@@ -3473,6 +3627,7 @@ class ExplorerSession {
       if (it == reg_by_name_.end()) return;
       auto [off, sz] = it->second;
       erase_overlapping_twoval(s.st.reg_twoval, off, sz);
+      erase_overlapping_range(s.st.reg_iat_slot, off, sz);
       s.st.reg_known.mark(off, sz, false);
       invalidate_reg_cache(s, off, sz);
       if (sz > 0 && sz <= 16) {
@@ -3498,6 +3653,21 @@ class ExplorerSession {
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
     VA target = target_sv.cval ? target_sv.cval->getZExtValue() : 0;
     bool has_target = target_sv.cval.has_value();
+
+    if (!has_target) {
+      if (target_sv.iat_slot_va) {
+        if (auto iit = iat_imports_.find(*target_sv.iat_slot_va); iit != iat_imports_.end()) {
+          target = iit->second.synth_va;
+          has_target = true;
+        }
+      }
+      if (!has_target) {
+        if (const IATImportBinding* iat = resolve_iat_load_target(target_sv.ir)) {
+          target = iat->synth_va;
+          has_target = true;
+        }
+      }
+    }
 
     if (!has_target) {
       if (auto fit = opts_.call_boundary.force_succ.find(nk.addr);
@@ -3759,7 +3929,8 @@ class ExplorerSession {
         if (sv.twoval && dst_bits <= 64) {
           tv = make_twoval_opt(sv.twoval->val_for(false), sv.twoval->val_for(true), dst_bits, sv.twoval->origin_id);
         }
-        return SymVal{v, std::nullopt, tv, pmask, pbytes};
+        std::optional<VA> iat_slot = (dst_bits == ptr_bits_) ? sv.iat_slot_va : std::nullopt;
+        return SymVal{v, std::nullopt, tv, pmask, pbytes, iat_slot};
       };
 
       auto mem_load = [&](const SymVal& addr_sv, uint32_t sz) -> SymVal {
@@ -3778,6 +3949,14 @@ class ExplorerSession {
           if (!is_iat_data_load && read_concrete_mem(va, sz, s.st, cv)) {
             record_mem_dep(va, sz);
             return SymVal{llvm::ConstantInt::get(*ctx_, cv), cv};
+          }
+          std::optional<VA> iat_slot;
+          if (sz == ptr_bytes_ && iat_imports_.contains(va)) {
+            iat_slot = va;
+          } else if (!is_iat_data_load && sz == ptr_bytes_) {
+            if (auto iit = s.st.mem_iat_slot.find(va); iit != s.st.mem_iat_slot.end() && iit->second.first == sz) {
+              iat_slot = iit->second.second;
+            }
           }
           if (!is_iat_data_load && sz <= 16) {
             read_partial_concrete_mem(va, sz, s.st, pmask, pbytes);
@@ -3811,7 +3990,7 @@ class ExplorerSession {
             if (auto cit = s.mem_ssa_cache.find(va); cit != s.mem_ssa_cache.end() && cit->second.first >= sz) {
               llvm::Value* cached = cit->second.second;
               if (cached->getType() != ty) cached = ir.CreateTrunc(cached, ty);
-              return SymVal{cached, std::nullopt, recon_tv, pmask, pbytes};
+              return SymVal{cached, std::nullopt, recon_tv, pmask, pbytes, iat_slot};
             }
           }
           // Caller stack argument (`[entry_rsp + 0x28..]` on x64, `[entry_esp + 4..]` on x86)
@@ -3824,23 +4003,24 @@ class ExplorerSession {
             llvm::Value* base_i = ir.CreatePtrToInt(base_p, iptr_ty);
             llvm::Value* arg_i = ir.CreateAdd(base_i, llvm::ConstantInt::get(iptr_ty, va - opts_.stack_top));
             llvm::Value* arg_p = ir.CreateIntToPtr(arg_i, llvm::PointerType::get(*ctx_, kTargetAS));
-            return SymVal{ir.CreateLoad(ty, arg_p), std::nullopt, recon_tv, pmask, pbytes};
+            return SymVal{ir.CreateLoad(ty, arg_p), std::nullopt, recon_tv, pmask, pbytes, iat_slot};
           }
           // TEB segment load (`gs:[off]` on x64, `fs:[off]` on x86)
           if (opts_.teb_base != 0 && va >= opts_.teb_base && va + sz <= opts_.teb_base + 0x2000) {
             unsigned seg_as = (arch_ == Arch::X86_64) ? kX64GsAS : kX86FsAS;
             auto* seg_ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, va - opts_.teb_base),
                                               llvm::PointerType::get(*ctx_, seg_as));
-            return SymVal{ir.CreateAlignedLoad(ty, seg_ptr, llvm::Align(1)), std::nullopt, recon_tv, pmask, pbytes};
+            return SymVal{
+                ir.CreateAlignedLoad(ty, seg_ptr, llvm::Align(1)), std::nullopt, recon_tv, pmask, pbytes, iat_slot};
           }
           int aidx = find_arena_index(va, sz);
           if (aidx >= 0) {
             uint64_t rel = va - arenas_[aidx].base_va;
             auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
-            return SymVal{ir.CreateLoad(ty, gep), std::nullopt, recon_tv, pmask, pbytes};
+            return SymVal{ir.CreateLoad(ty, gep), std::nullopt, recon_tv, pmask, pbytes, iat_slot};
           }
           llvm::Value* ptr = ir.CreateIntToPtr(addr_sv.ir, llvm::PointerType::get(*ctx_, kTargetAS));
-          return SymVal{ir.CreateLoad(ty, ptr), std::nullopt, recon_tv, pmask, pbytes};
+          return SymVal{ir.CreateLoad(ty, ptr), std::nullopt, recon_tv, pmask, pbytes, iat_slot};
         }
         llvm::Value* ptr = ir.CreateIntToPtr(addr_sv.ir, llvm::PointerType::get(*ctx_, kTargetAS));
         return SymVal{ir.CreateLoad(ty, ptr), std::nullopt, std::nullopt, pmask, pbytes};
@@ -3866,6 +4046,7 @@ class ExplorerSession {
         if (addr_sv.cval) {
           VA va = addr_sv.cval->getZExtValue();
           erase_overlapping_twoval(s.st.mem_twoval, va, sz);
+          erase_overlapping_range(s.st.mem_iat_slot, va, sz);
           invalidate_mem_cache(s, va, sz);
           if (val_sv.cval) {
             for (uint32_t b = 0; b < sz; ++b) {
@@ -3883,6 +4064,9 @@ class ExplorerSession {
             s.mem_ssa_cache[va] = {sz, val_sv.ir};
             if (val_sv.twoval && sz <= 8) {
               s.st.mem_twoval[va] = {sz, *val_sv.twoval};
+            }
+            if (val_sv.iat_slot_va && sz == ptr_bytes_) {
+              s.st.mem_iat_slot[va] = {sz, *val_sv.iat_slot_va};
             }
           }
           if (opts_.teb_base != 0 && va >= opts_.teb_base && va + sz <= opts_.teb_base + 0x2000) {
@@ -3914,6 +4098,7 @@ class ExplorerSession {
           }
         } else {
           s.st.mem_twoval.clear();
+          s.st.mem_iat_slot.clear();
           s.mem_ssa_cache.clear();
           bool alias_stack = may_alias_local_stack(addr_sv.ir, s.st);
           invalidate_non_arena_mem_ov(s.st, alias_stack);
@@ -3983,16 +4168,23 @@ class ExplorerSession {
                 tv = recon.tv;
               }
             }
+            std::optional<VA> iat_slot;
+            if (vn.size == ptr_bytes_) {
+              if (auto iit = s.st.reg_iat_slot.find(coff);
+                  iit != s.st.reg_iat_slot.end() && iit->second.first == vn.size) {
+                iat_slot = iit->second.second;
+              }
+            }
             auto cit = s.reg_ssa_cache.find(coff);
             if (cit != s.reg_ssa_cache.end() && cit->second.first >= vn.size) {
               llvm::Value* cached = cit->second.second;
               if (cached->getType() != ty) cached = ir.CreateTrunc(cached, ty);
-              return SymVal{cached, std::nullopt, tv, pmask, pbytes};
+              return SymVal{cached, std::nullopt, tv, pmask, pbytes, iat_slot};
             }
             auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(coff));
             llvm::Value* ld = ir.CreateLoad(ty, gep);
             s.reg_ssa_cache[coff] = {vn.size, ld};
-            return SymVal{ld, std::nullopt, tv, pmask, pbytes};
+            return SymVal{ld, std::nullopt, tv, pmask, pbytes, iat_slot};
           }
           case VarnodeSpace::Ram: {
             llvm::APInt addr_ap(ptr_bits_, vn.offset);
@@ -4017,6 +4209,7 @@ class ExplorerSession {
           case VarnodeSpace::Register: {
             uint32_t coff = resolve_reg_compact_off(vn.offset, vn.size);
             erase_overlapping_twoval(s.st.reg_twoval, coff, vn.size);
+            erase_overlapping_range(s.st.reg_iat_slot, coff, vn.size);
             if (sv.cval) {
               store_le_apint(s.st.regs.data() + coff, *sv.cval, vn.size);
               s.st.reg_known.mark(coff, vn.size, true);
@@ -4041,6 +4234,9 @@ class ExplorerSession {
               if (sv.twoval && vn.size <= 8) {
                 s.st.reg_twoval[coff] = {vn.size, *sv.twoval};
               }
+              if (sv.iat_slot_va && vn.size == ptr_bytes_) {
+                s.st.reg_iat_slot[coff] = {vn.size, *sv.iat_slot_va};
+              }
             }
             invalidate_reg_cache(s, coff, vn.size);
             s.reg_ssa_cache[coff] = {vn.size, sv.ir};
@@ -4060,6 +4256,7 @@ class ExplorerSession {
               s.st.reg_known.mark(hi_off, hi_sz, true);
               if (opts_.fresh_stack) s.st.reg_stack_taint.mark(hi_off, hi_sz, false);
               erase_overlapping_twoval(s.st.reg_twoval, hi_off, hi_sz);
+              erase_overlapping_range(s.st.reg_iat_slot, hi_off, hi_sz);
               if (!sv.cval && sv.twoval) {
                 s.st.reg_twoval[coff] = {wr_plan.parent_bytes, TwoVal{sv.twoval->v0, sv.twoval->v1, 64,
                                                                       sv.twoval->origin_id, sv.twoval->inverted}};
@@ -4134,6 +4331,7 @@ class ExplorerSession {
           auto store_zext32 = [&](const char* rname, llvm::Value* v32) {
             auto [off, sz] = reg_by_name_.at(rname);
             erase_overlapping_twoval(s.st.reg_twoval, off, sz);
+            erase_overlapping_range(s.st.reg_iat_slot, off, sz);
             s.st.reg_known.mark(off, sz, false);
             invalidate_reg_cache(s, off, sz);
             llvm::Value* ext = (sz == 8) ? ir.CreateZExt(v32, ir.getInt64Ty()) : v32;
@@ -4154,6 +4352,7 @@ class ExplorerSession {
           auto store_zext32 = [&](const char* rname, llvm::Value* v32) {
             auto [off, sz] = reg_by_name_.at(rname);
             erase_overlapping_twoval(s.st.reg_twoval, off, sz);
+            erase_overlapping_range(s.st.reg_iat_slot, off, sz);
             s.st.reg_known.mark(off, sz, false);
             invalidate_reg_cache(s, off, sz);
             llvm::Value* ext = (sz == 8) ? ir.CreateZExt(v32, ir.getInt64Ty()) : v32;
@@ -4186,6 +4385,7 @@ class ExplorerSession {
           ir.CreateCall(sys_fn, {llvm::ConstantInt::get(iptr_ty, cinsn.dis.va)});
           s.mem_ssa_cache.clear();
           s.st.mem_twoval.clear();
+          s.st.mem_iat_slot.clear();
           invalidate_writable_image(s.st);
           const uint64_t clobber_site_id = next_clobber_site_id_++;
           for (const auto& opnd : cinsn.dis.operands) {
@@ -4211,6 +4411,7 @@ class ExplorerSession {
                 if (arch_ == Arch::X86_64 && sz == 4 && gpr64_compact_offs_.contains(off)) {
                   // 32-bit GPR writes in x86-64 zero-extend into the full 64-bit register.
                   erase_overlapping_twoval(s.st.reg_twoval, off, 8);
+                  erase_overlapping_range(s.st.reg_iat_slot, off, 8);
                   s.st.reg_known.mark(off, 8, false);
                   invalidate_reg_cache(s, off, 8);
                   llvm::Value* lo32 = emit_clobber_reg_value(off, 4, next_clobber_site_id_++, ir);
@@ -4219,6 +4420,7 @@ class ExplorerSession {
                   ir.CreateStore(ext64, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
                 } else {
                   erase_overlapping_twoval(s.st.reg_twoval, off, sz);
+                  erase_overlapping_range(s.st.reg_iat_slot, off, sz);
                   s.st.reg_known.mark(off, sz, false);
                   invalidate_reg_cache(s, off, sz);
                   if (sz > 0 && sz <= 16) {
@@ -4595,6 +4797,7 @@ class ExplorerSession {
                     } else if (op.output->space == VarnodeSpace::Register) {
                       uint32_t coff = resolve_reg_compact_off(op.output->offset, op.output->size);
                       erase_overlapping_twoval(fs.st.reg_twoval, coff, op.output->size);
+                      erase_overlapping_range(fs.st.reg_iat_slot, coff, op.output->size);
                       store_le_apint(fs.st.regs.data() + coff, cv, op.output->size);
                       fs.st.reg_known.mark(coff, op.output->size, true);
                       invalidate_reg_cache(fs, coff, op.output->size);
@@ -4610,6 +4813,7 @@ class ExplorerSession {
                         std::memset(fs.st.regs.data() + hi_off, 0, hi_sz);
                         fs.st.reg_known.mark(hi_off, hi_sz, true);
                         erase_overlapping_twoval(fs.st.reg_twoval, hi_off, hi_sz);
+                        erase_overlapping_range(fs.st.reg_iat_slot, hi_off, hi_sz);
                         invalidate_reg_cache(fs, hi_off, hi_sz);
                         auto* gep_hi = fir.CreateInBoundsGEP(fir.getInt8Ty(), out_regs_, fir.getInt64(hi_off));
                         fir.CreateStore(llvm::ConstantInt::get(llvm::Type::getIntNTy(*ctx_, hi_sz * 8), 0), gep_hi);
@@ -5442,6 +5646,7 @@ class ExplorerSession {
               uint32_t coff = resolve_reg_compact_off(last_op.output->offset, 1);
               auto write_reg8_const = [&](ExecStep& es, llvm::BasicBlock* bb, uint32_t off, uint8_t val) {
                 erase_overlapping_twoval(es.st.reg_twoval, off, 1);
+                erase_overlapping_range(es.st.reg_iat_slot, off, 1);
                 es.st.regs[off] = val;
                 es.st.reg_known.mark(off, 1, true);
                 es.reg_ssa_cache.clear();

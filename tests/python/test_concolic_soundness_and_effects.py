@@ -2076,6 +2076,121 @@ def test_twoval_loop_reopening_does_not_correlate_distinct_iterations(tmp_path: 
         )
 
 
+def test_x86_iat_load_indirect_call_and_vm_ret_transfer(tmp_path: Path) -> None:
+    """Loading an IAT slot (`mov eax, [__imp_lstrlenW]`) and transferring via `call eax`,
+    cached callee-saved `call esi`, or VM-style `push ret; push eax; ret` must resolve to
+    `@__karyo_iat_lstrlenW` with exact Win32 ABI arity (1) and `x86_stdcallcc` callee-pop
+    (4 bytes) so ESP stays balanced across sequential calls and `verify_by_emulation` passes."""
+    from test_extracted_vm_regressions import _build_pe32_three_sections
+
+    # 1. Build a PE32 binary and add KERNEL32.dll!lstrlenW to its IAT.
+    base_exe = tmp_path / "iat_x86_base.exe"
+    base_exe.write_bytes(_build_pe32_three_sections(b"\xC3" + b"\xCC" * 0x2FF, b"\x00" * 0x200, b"\x00" * 0x200))
+    p0 = karyo.create(base_exe, tmp_path / "ws_iat_x86_0", discover_functions=False)
+    imp_exe = tmp_path / "iat_x86_imp.exe"
+    rep = p0.patch_binary(imp_exe, add_imports={"KERNEL32.dll": ["lstrlenW"]})
+    iat_va = rep.import_iat_vas["lstrlenW"]
+
+    # Function 1 @ 0x401000: `mov eax, [iat_va]; push arg; call eax` twice in sequence.
+    fn1_va = 0x401000
+    fn1_code = (
+        b"\x53"                                  # push ebx
+        b"\xA1" + struct.pack("<I", iat_va)      # mov eax, [iat_va]
+        + b"\xFF\x74\x24\x08"                    # push dword ptr [esp+8]
+        b"\xFF\xD0"                              # call eax
+        b"\x89\xC3"                              # mov ebx, eax
+        b"\xA1" + struct.pack("<I", iat_va)      # mov eax, [iat_va]
+        + b"\xFF\x74\x24\x0C"                    # push dword ptr [esp+12]
+        b"\xFF\xD0"                              # call eax
+        b"\x01\xD8"                              # add eax, ebx
+        b"\x5B"                                  # pop ebx
+        b"\xC3"                                  # ret
+    )
+
+    # Function 2 @ 0x401080: `mov esi, [iat_va]` once, then `push arg; call esi` twice across blocks.
+    fn2_va = 0x401080
+    fn2_code = (
+        b"\x53"                                  # push ebx
+        b"\x56"                                  # push esi
+        b"\x8B\x35" + struct.pack("<I", iat_va)  # mov esi, [iat_va]
+        + b"\xFF\x74\x24\x0C"                    # push dword ptr [esp+12]
+        b"\xFF\xD6"                              # call esi
+        b"\x89\xC3"                              # mov ebx, eax
+        b"\xFF\x74\x24\x10"                      # push dword ptr [esp+16]
+        b"\xFF\xD6"                              # call esi
+        b"\x01\xD8"                              # add eax, ebx
+        b"\x5E"                                  # pop esi
+        b"\x5B"                                  # pop ebx
+        b"\xC3"                                  # ret
+    )
+
+    # Function 3 @ 0x401100: VM-style `push arg; push ret_addr; push eax; ret` twice in sequence.
+    fn3_va = 0x401100
+    ret1_va = fn3_va + 0x11
+    ret2_va = fn3_va + 0x23
+    fn3_code = (
+        b"\x53"                                  # push ebx
+        b"\xA1" + struct.pack("<I", iat_va)      # mov eax, [iat_va]
+        + b"\xFF\x74\x24\x08"                    # push dword ptr [esp+8]
+        b"\x68" + struct.pack("<I", ret1_va)     # push ret1_va
+        + b"\x50"                                # push eax
+        b"\xC3"                                  # ret
+        b"\x89\xC3"                              # ret1: mov ebx, eax
+        b"\xA1" + struct.pack("<I", iat_va)      # mov eax, [iat_va]
+        + b"\xFF\x74\x24\x0C"                    # push dword ptr [esp+12]
+        b"\x68" + struct.pack("<I", ret2_va)     # push ret2_va
+        + b"\x50"                                # push eax
+        b"\xC3"                                  # ret
+        b"\x01\xD8"                              # ret2: add eax, ebx
+        b"\x5B"                                  # pop ebx
+        b"\xC3"                                  # ret
+    )
+
+    p1 = karyo.create(imp_exe, tmp_path / "ws_iat_x86_1", discover_functions=False)
+    final_exe = tmp_path / "iat_x86_final.exe"
+    rep2 = p1.patch_binary(
+        final_exe,
+        raw_patches=[(fn1_va, fn1_code), (fn2_va, fn2_code), (fn3_va, fn3_code)],
+    )
+    assert rep2.raw_patches_applied == 3
+
+    proj = karyo.create(final_exe, tmp_path / "ws_iat_x86_2", discover_functions=False)
+    assert any(imp["name"] == "lstrlenW" and imp["iat_va"] == iat_va for imp in proj.imports)
+
+    for label, fva in [
+        ("call_eax_twice", fn1_va),
+        ("call_esi_cached_twice", fn2_va),
+        ("vm_ret_into_iat_twice", fn3_va),
+    ]:
+        fn = proj.add_function(fva, name=label, size_hint=0x40)
+        cfg = karyo.ConcolicConfig(
+            entry_va=fva,
+            func_name=label,
+            num_args=2,
+            max_nodes=64,
+            optimize=True,
+        )
+        res = proj.explore_concolic(cfg)
+        ok, err = res.ir.verify()
+        assert ok, f"[{label}] IR verify failed: {err}\n{res.ir.text}"
+        assert res.vm_exits == 1, f"[{label}] Expected 1 clean exit (ESP balanced), got {res.vm_exits}\n{res.ir.text}"
+        assert len(res.unresolved_sites) == 0, f"[{label}] Unresolved sites: {res.unresolved_sites}\n{res.ir.text}"
+        assert res.ir.text.count("call x86_stdcallcc i32 @__karyo_iat_lstrlenW(i32 ") == 2, (
+            f"[{label}] Expected 2 x86_stdcallcc 1-arg calls to @__karyo_iat_lstrlenW:\n{res.ir.text}"
+        )
+        assert "call i32 %" not in res.ir.text, (
+            f"[{label}] Unexpected generic indirect call in IR:\n{res.ir.text}"
+        )
+
+        # Verify end-to-end COFF codegen + IAT thunk linking + Unicorn emulation parity!
+        diff = fn.verify_by_emulation(
+            res.ir,
+            inputs=[karyo.InputCase(args=[0x402000, 0x402020])],
+        )
+        assert diff.passed, f"[{label}] verify_by_emulation failed: {diff.results}\n{res.ir.text}"
+
+
+
 
 
 

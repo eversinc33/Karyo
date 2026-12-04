@@ -236,7 +236,7 @@ def test_vmp3_x86_stack_arg_indirect_call_and_mba(tmp_path: Path) -> None:
     ir_txt = res.ir.text
     assert "call i32 @GetTickCount()" in ir_txt
     assert "call i32 @sub_401010(i32 4206848, i32 256, i32 4202496, i32 " in ir_txt
-    assert "call i32 @MessageBoxW(i32 0, i32 4206848, i32 4202528, i32 64)" in ir_txt
+    assert "call x86_stdcallcc i32 @MessageBoxW(i32 0, i32 4206848, i32 4202528, i32 64)" in ir_txt
 
 
 def test_aurastealer_float_trunc_and_int2float_pe_patch(tmp_path: Path) -> None:
