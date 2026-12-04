@@ -1789,6 +1789,49 @@ def test_pushf_sets_reserved_bit_one_in_x64_and_x86_matching_unicorn(tmp_path: P
     assert "ret i32 2" in res32.ir.text, f"pushfd lost reserved bit 1:\n{res32.ir.text}"
 
 
+def test_subreg_self_identity_folds_prune_unreachable_branch(tmp_path: Path) -> None:
+    """Self-referential binary ops on a 32-bit sub-register of a symbolic 64-bit register
+    (`xor eax, eax`, `sub eax, eax`, `cmp eax, eax`) must reuse the LHS `SymVal` so identity
+    folds collapse `ZF=1` online and never explore the unreachable `jnz` target."""
+    cases = [
+        (
+            "xor_self",
+            # mov rax, rcx; xor eax, eax; jnz +6; mov eax, 1; ret; L: jmp rdx
+            b"\x48\x89\xC8\x31\xC0\x75\x06\xB8\x01\x00\x00\x00\xC3\xFF\xE2",
+        ),
+        (
+            "sub_self",
+            # mov rax, rcx; sub eax, eax; jnz +6; mov eax, 1; ret; L: jmp rdx
+            b"\x48\x89\xC8\x29\xC0\x75\x06\xB8\x01\x00\x00\x00\xC3\xFF\xE2",
+        ),
+        (
+            "cmp_self",
+            # mov rax, rcx; cmp eax, eax; jnz +6; mov eax, 1; ret; L: jmp rdx
+            b"\x48\x89\xC8\x39\xC0\x75\x06\xB8\x01\x00\x00\x00\xC3\xFF\xE2",
+        ),
+    ]
+
+    for name, code in cases:
+        proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code, tmp_path / f"{name}_ws")
+        emu = proj.emulate(
+            0x140001000,
+            regs={"rcx": 0x123456789ABCDEF0, "rdx": 0x140009000},
+            max_insns=100,
+        )
+        assert emu.halted_cleanly, f"{name}: Unicorn failed to halt cleanly"
+        assert emu.final_regs["rax"] == 1, f"{name}: Unicorn returned {emu.final_regs['rax']:#x}, expected 1"
+
+        res = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=2))
+        ok, err = res.ir.verify()
+        assert ok, f"{name}: {err}"
+        assert res.vm_exits == 1, f"{name}: expected 1 vm_exit, got {res.vm_exits}\n{res.ir.text}"
+        assert len(res.unresolved_sites) == 0, (
+            f"{name}: explored unreachable jnz branch with unresolved_sites={res.unresolved_sites}\n{res.ir.text}"
+        )
+        assert "ret i64 1" in res.ir.text, f"{name}: expected constant return 1:\n{res.ir.text}"
+
+
+
 
 
 

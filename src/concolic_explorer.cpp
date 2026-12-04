@@ -4125,10 +4125,14 @@ class ExplorerSession {
           const PCodeOp& op = ops[s.op_idx];
           auto opc = static_cast<ghidra::OpCode>(op.opcode);
 
+          auto read_rhs = [&](const SymVal& lhs) -> SymVal {
+            return op.inputs[1] == op.inputs[0] ? lhs : read_vn(op.inputs[1]);
+          };
+
           auto eval_bin = [&](auto ap_fn) {
             SymVal a = read_vn(op.inputs[0]);
             unsigned bw = a.ir->getType()->getIntegerBitWidth();
-            SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+            SymVal b = coerce_sv(read_rhs(a), bw);
             if (a.cval && b.cval) {
               llvm::APInt r = ap_fn(*a.cval, *b.cval);
               write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
@@ -4287,7 +4291,7 @@ class ExplorerSession {
           auto eval_cmp = [&](llvm::CmpInst::Predicate pred) {
             SymVal a = read_vn(op.inputs[0]);
             unsigned bw = a.ir->getType()->getIntegerBitWidth();
-            SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+            SymVal b = coerce_sv(read_rhs(a), bw);
             unsigned out_bits = op.output->size * 8;
             if (a.cval && b.cval) {
               bool r = llvm::ICmpInst::compare(*a.cval, *b.cval, pred);
@@ -4417,7 +4421,7 @@ class ExplorerSession {
             case ghidra::CPUI_INT_SREM: {
               SymVal a = read_vn(op.inputs[0]);
               unsigned bw = a.ir->getType()->getIntegerBitWidth();
-              SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+              SymVal b = coerce_sv(read_rhs(a), bw);
               if (a.cval && b.cval) {
                 bool is_signed = (opc == ghidra::CPUI_INT_SDIV || opc == ghidra::CPUI_INT_SREM);
                 bool defined = is_signed ? is_sdiv_defined(*a.cval, *b.cval) : is_udiv_defined(*b.cval);
@@ -4448,7 +4452,7 @@ class ExplorerSession {
             case ghidra::CPUI_INT_SRIGHT: {
               SymVal a = read_vn(op.inputs[0]);
               unsigned bw = a.ir->getType()->getIntegerBitWidth();
-              SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+              SymVal b = coerce_sv(read_rhs(a), bw);
               auto eval_shift = [&](const llvm::APInt& lhs, const llvm::APInt& rhs) {
                 if (opc == ghidra::CPUI_INT_LEFT) return eval_pcode_shl(lhs, rhs);
                 if (opc == ghidra::CPUI_INT_RIGHT) return eval_pcode_lshr(lhs, rhs);
@@ -4556,7 +4560,7 @@ class ExplorerSession {
             case ghidra::CPUI_INT_SBORROW: {
               SymVal a = read_vn(op.inputs[0]);
               unsigned bw = a.ir->getType()->getIntegerBitWidth();
-              SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+              SymVal b = coerce_sv(read_rhs(a), bw);
               unsigned out_bits = op.output->size * 8;
               if (a.cval && b.cval) {
                 bool ov = false;
@@ -4594,7 +4598,7 @@ class ExplorerSession {
             case ghidra::CPUI_BOOL_OR:
             case ghidra::CPUI_BOOL_XOR: {
               SymVal a = read_vn(op.inputs[0]);
-              SymVal b = read_vn(op.inputs[1]);
+              SymVal b = read_rhs(a);
               unsigned out_bits = op.output->size * 8;
               if (a.cval && b.cval) {
                 bool ba = !a.cval->isZero();
@@ -4675,7 +4679,7 @@ class ExplorerSession {
 
             case ghidra::CPUI_PIECE: {
               SymVal hi = read_vn(op.inputs[0]);
-              SymVal lo = read_vn(op.inputs[1]);
+              SymVal lo = read_rhs(hi);
               uint32_t out_sz = op.output->size;
               uint32_t lo_sz = op.inputs[1].size;
               uint32_t hi_sz = op.inputs[0].size;
