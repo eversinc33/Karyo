@@ -1232,6 +1232,249 @@ def test_split0_tieback_guard_compares_full_abstract_state(tmp_path: Path) -> No
     assert diff.results[1].expected_ret == 0x222
 
 
+def test_func_summary_writes_global_memory_invalidates_data(tmp_path: Path) -> None:
+    """A summarized external callee with `writes_global_memory == True` must invalidate
+    cached concrete global `.data` bytes (both stored and initial mutable image bytes)
+    so post-call reloads are NOT folded back to stale pre-call constants."""
+    text = bytearray(b"\xCC" * 0x300)
+    # 0x140001000:
+    #   sub rsp, 0x28                         (48 83 EC 28)          [4]
+    #   movabs rax, 0x140003040               (48 B8 <qword>)        [10] -> 0x100E
+    #   mov qword ptr [rax], 0x11111111       (48 C7 00 11 11 11 11) [7]  -> 0x1015
+    #   call 0x140001100                      (E8 E6 00 00 00)       [5]  -> 0x101A
+    #   movabs rax, 0x140003040               (48 B8 <qword>)        [10] -> 0x1024
+    #   mov rax, [rax]                        (48 8B 00)             [3]  -> 0x1027
+    #   movabs rdx, 0x140003048               (48 BA <qword>)        [10] -> 0x1031
+    #   add rax, [rdx]                        (48 03 02)             [3]  -> 0x1034
+    #   add rsp, 0x28                         (48 83 C4 28)          [4]  -> 0x1038
+    #   ret                                   (C3)                   [1]  -> 0x1039
+    entry = (
+        b"\x48\x83\xEC\x28"
+        b"\x48\xB8" + struct.pack("<Q", 0x140003040)
+        + b"\x48\xC7\x00\x11\x11\x11\x11"
+        b"\xE8\xE6\x00\x00\x00"
+        b"\x48\xB8" + struct.pack("<Q", 0x140003040)
+        + b"\x48\x8B\x00"
+        b"\x48\xBA" + struct.pack("<Q", 0x140003048)
+        + b"\x48\x03\x02"
+        b"\x48\x83\xC4\x28"
+        b"\xC3"
+    )
+    text[0 : len(entry)] = entry
+
+    # 0x140001100 (native callee that writes global `.data` memory):
+    #   movabs rax, 0x140003040
+    #   mov qword ptr [rax], 0x99999999
+    #   xor eax, eax
+    #   ret
+    callee = (
+        b"\x48\xB8" + struct.pack("<Q", 0x140003040)
+        + b"\x48\xC7\x00\x99\x99\x99\x99"
+        b"\x31\xC0\xC3"
+    )
+    text[0x100 : 0x100 + len(callee)] = callee
+
+    data = bytearray(b"\x00" * 0x200)
+    data[0x40:0x48] = struct.pack("<Q", 0x42424242)
+    data[0x48:0x50] = struct.pack("<Q", 0x55555555)
+
+    pe_path = tmp_path / "summary_global_write.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, bytes(data)))
+    proj = karyo.create(pe_path, tmp_path / "summary_global_write_ws", discover_functions=False)
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000,
+            entry_end_va=0x140001080,
+            native_call_ranges=[(0x140001100, 0x140001200)],
+        ),
+    )
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+    ir_txt = res.ir.text
+    # The pre-call stored constant 0x11111111 (286331153) must NEVER be folded across a
+    # callee whose summary has `writes_global_memory == True` (nor sum 0x66666666 = 1717986918).
+    assert "ret i64 286331153" not in ir_txt, f"Folded stale stored .data constant:\n{ir_txt}"
+    assert "ret i64 1717986918" not in ir_txt, f"Folded stale .data constants:\n{ir_txt}"
+    assert "load i64, ptr addrspace(1)" in ir_txt, (
+        f"Expected runtime load from stored global .data address after global-writing call:\n{ir_txt}"
+    )
+
+    # With `symbolic_store_invalidates_writable=True`, even untouched mutable `.data`
+    # initial bytes (0x55555555 at 0x140003048) must also be invalidated across the call.
+    cfg_strict = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        symbolic_store_invalidates_writable=True,
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000,
+            entry_end_va=0x140001080,
+            native_call_ranges=[(0x140001100, 0x140001200)],
+        ),
+    )
+    res_strict = proj.explore_concolic(cfg_strict)
+    ok, err = res_strict.ir.verify()
+    assert ok, err
+    ir_strict = res_strict.ir.text
+    assert "1431655765" not in ir_strict, f"Folded untouched mutable .data constant 0x55555555:\n{ir_strict}"
+    assert ir_strict.count("load i64, ptr addrspace(1)") >= 2, (
+        f"Expected runtime loads from both global .data addresses in strict mode:\n{ir_strict}"
+    )
+
+
+def test_resume_clears_func_summary_cache_on_overlay_change(tmp_path: Path) -> None:
+    """`resume()` must clear `summary_cache_` when the overlay is replaced so a callee whose
+    bytes changed (e.g. from pure to writing global memory) gets re-summarized."""
+    text = bytearray(b"\xCC" * 0x300)
+    # 0x140001000:
+    #   sub rsp, 0x28          (48 83 EC 28) [4]
+    #   test rcx, rcx          (48 85 C9)    [3]
+    #   jz 0x140001030         (74 27)       [2] -> next = 0x1009, 0x1009 + 0x27 = 0x1030
+    #   jmp rcx                (FF E1)       [2] -> unresolved indirect jump for resume_from
+    entry = b"\x48\x83\xEC\x28\x48\x85\xC9\x74\x27\xFF\xE1"
+    text[0 : len(entry)] = entry
+
+    # 0x140001030 (branch 1: calls 0x140001100 during initial explore, populating summary_cache_):
+    #   call 0x140001100       (E8 CB 00 00 00) -> next = 0x1035, 0x1035 + 0xCB = 0x1100
+    #   add rsp, 0x28          (48 83 C4 28)
+    #   ret                    (C3)
+    b1 = b"\xE8\xCB\x00\x00\x00\x48\x83\xC4\x28\xC3"
+    text[0x30 : 0x30 + len(b1)] = b1
+
+    # 0x140001060 (branch 2, forced on resume_from after patching 0x140001100):
+    #   movabs rax, 0x140003040               (10) -> 0x106A
+    #   mov qword ptr [rax], 0x22222222       (7)  -> 0x1071
+    #   call 0x140001100                      (5)  -> next = 0x1076, rel32 = 0x8A
+    #   movabs rax, 0x140003040               (10)
+    #   mov rax, [rax]                        (3)
+    #   add rsp, 0x28                         (4)
+    #   ret                                   (1)
+    b2 = (
+        b"\x48\xB8" + struct.pack("<Q", 0x140003040)
+        + b"\x48\xC7\x00\x22\x22\x22\x22"
+        b"\xE8\x8A\x00\x00\x00"
+        b"\x48\xB8" + struct.pack("<Q", 0x140003040)
+        + b"\x48\x8B\x00"
+        b"\x48\x83\xC4\x28"
+        b"\xC3"
+    )
+    text[0x60 : 0x60 + len(b2)] = b2
+
+    # Initially 0x140001100 is pure (writes_global_memory == False): xor eax, eax; ret
+    text[0x100 : 0x103] = b"\x31\xC0\xC3"
+
+    pe_path = tmp_path / "resume_summary_cache.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "resume_summary_cache_ws", discover_functions=False)
+
+    cb = karyo.CallBoundarySpec(
+        entry_va=0x140001000,
+        entry_end_va=0x1400010C0,
+        native_call_ranges=[(0x140001100, 0x140001200)],
+    )
+    res1 = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=1, call_boundary=cb))
+    assert len(res1.unresolved_sites) == 1
+
+    # Replace 0x140001100 in a new overlay with a global-memory-writing callee:
+    #   movabs rax, 0x140003040; mov qword ptr [rax], 0x88888888; xor eax, eax; ret
+    patched_callee = (
+        b"\x48\xB8" + struct.pack("<Q", 0x140003040)
+        + b"\x48\xC7\x00\x88\x88\x88\x88"
+        b"\x31\xC0\xC3"
+    )
+    ov2 = proj.overlay.clone()
+    ov2.add_const(0x140001100, patched_callee, label="patched_callee_global_write")
+
+    site_va = res1.unresolved_sites[0].block_va
+    cb2 = karyo.CallBoundarySpec(
+        entry_va=0x140001000,
+        entry_end_va=0x1400010C0,
+        native_call_ranges=[(0x140001100, 0x140001200)],
+        force_succ={site_va: [0x140001060]},
+    )
+    res2 = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            call_boundary=cb2,
+        ),
+        overlay=ov2,
+        resume_from=res1,
+    )
+    ok, err = res2.ir.verify()
+    assert ok, err
+    ir_txt = res2.ir.text
+    # Stale cached pure summary would fold [0x140003040] back to 0x22222222 (572662306)
+    # in the return phi instead of emitting a runtime load after the call.
+    assert "[ 572662306," not in ir_txt and "ret i64 572662306" not in ir_txt, (
+        f"Stale summary_cache_ entry folded 0x22222222 after resume:\n{ir_txt}"
+    )
+    assert "load i64, ptr addrspace(1)" in ir_txt, f"Expected post-call reload from .data:\n{ir_txt}"
+
+
+def test_sys_insn_invalidates_memory_and_uses_distinct_clobber_outputs(tmp_path: Path) -> None:
+    """SLEIGH lift failures (`SpecialInsnKind::SysInsn`) must emit a memory-clobbering
+    `@karyo.x86.sys_insn` barrier, invalidate abstract global memory, and assign each written
+    output register a fresh `@karyo.intrinsic.clobber_reg` value (not reuse the single
+    `sys_insn` return value or leak stale upper bits)."""
+    # Part A: Memory invalidation across `movdiri [rax], rcx` (triggers SysInsn).
+    text_a = bytearray(b"\xCC" * 0x200)
+    # 0x140001000:
+    #   movabs rax, 0x140003040
+    #   mov qword ptr [rax], 0x33333333
+    #   movdiri [rax], rcx                (0F 38 F9 08 -> SLEIGH lift failure -> SysInsn)
+    #   mov rax, [rax]
+    #   ret
+    code_a = (
+        b"\x48\xB8" + struct.pack("<Q", 0x140003040)
+        + b"\x48\xC7\x00\x33\x33\x33\x33"
+        b"\x0F\x38\xF9\x08"
+        b"\x48\x8B\x00"
+        b"\xC3"
+    )
+    text_a[0 : len(code_a)] = code_a
+    pe_a = tmp_path / "sys_insn_mem.exe"
+    pe_a.write_bytes(build_pe64_three_sections(bytes(text_a), b"\x00" * 64, b"\x00" * 0x200))
+    proj_a = karyo.create(pe_a, tmp_path / "sys_insn_mem_ws", discover_functions=False)
+    res_a = proj_a.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=1))
+    ok, err = res_a.ir.verify()
+    assert ok, err
+    ir_a = res_a.ir.text
+    assert "@karyo.x86.sys_insn" in ir_a, f"Expected sys_insn barrier:\n{ir_a}"
+    assert "ret i64 858993459" not in ir_a, f"SysInsn failed to invalidate global .data (folded 0x33333333):\n{ir_a}"
+    assert "load i64, ptr addrspace(1)" in ir_a, f"Expected runtime load after SysInsn:\n{ir_a}"
+
+    # Part B: Written register gets distinct `@karyo.intrinsic.clobber_reg` and 32-bit GPR write
+    # does not leak stale upper 32 bits from pre-instruction RAX.
+    text_b = bytearray(b"\xCC" * 0x200)
+    # 0x140001000:
+    #   movabs rax, 0x1122334455667788
+    #   encodekey128 eax, ecx             (F3 0F 38 FA C1 -> SysInsn writing EAX)
+    #   ret
+    code_b = (
+        b"\x48\xB8" + struct.pack("<Q", 0x1122334455667788)
+        + b"\xF3\x0F\x38\xFA\xC1"
+        b"\xC3"
+    )
+    text_b[0 : len(code_b)] = code_b
+    pe_b = tmp_path / "sys_insn_reg.exe"
+    pe_b.write_bytes(build_pe64_three_sections(bytes(text_b), b"\x00" * 64, b"\x00" * 0x200))
+    proj_b = karyo.create(pe_b, tmp_path / "sys_insn_reg_ws", discover_functions=False)
+    res_b = proj_b.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=1))
+    ok, err = res_b.ir.verify()
+    assert ok, err
+    ir_b = res_b.ir.text
+    assert "@karyo.x86.sys_insn" in ir_b, f"Expected sys_insn barrier:\n{ir_b}"
+    assert "@karyo.intrinsic.clobber_reg" in ir_b, (
+        f"Expected distinct clobber_reg output rather than raw sys_insn return value:\n{ir_b}"
+    )
+    assert "1234605616436508552" not in ir_b and "287454020" not in ir_b, (
+        f"Stale upper 32 bits of RAX leaked across 32-bit SysInsn write:\n{ir_b}"
+    )
+
+
+
 
 
 

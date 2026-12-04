@@ -217,17 +217,26 @@ bool SymMemOverlay::concrete_bytes_equal(const SymMemOverlay& other) const {
   return true;
 }
 
-bool SymMemOverlay::merge_from(const SymMemOverlay& other, const OverlayMap& base_mem, bool dst_writable_unk,
-                               bool src_writable_unk) {
+bool SymMemOverlay::merge_from(const SymMemOverlay& other, const OverlayMap& base_mem, bool dst_writable_inv,
+                               bool src_writable_inv, bool global_writable_unk,
+                               const std::vector<MemoryArenaSpec>* arenas) {
   bool changed = false;
   auto it1 = pages_.begin();
   auto it2 = other.pages_.begin();
 
-  auto base_byte = [&](VA va, uint8_t& out, bool writable_unk) -> bool {
+  auto in_arena = [&](VA va) -> bool {
+    if (!arenas) return false;
+    for (const auto& a : *arenas) {
+      if (a.size > 0 && va >= a.base_va && va < a.base_va + a.size) return true;
+    }
+    return false;
+  };
+
+  auto base_byte = [&](VA va, uint8_t& out, bool writable_inv) -> bool {
     MemoryMutability mut = MemoryMutability::Mutable;
     auto b = base_mem.read_byte(va, &mut);
     if (!b || mut == MemoryMutability::Volatile) return false;
-    if (writable_unk && mut == MemoryMutability::Mutable) return false;
+    if (mut == MemoryMutability::Mutable && (global_writable_unk || (writable_inv && !in_arena(va)))) return false;
     out = *b;
     return true;
   };
@@ -236,12 +245,12 @@ bool SymMemOverlay::merge_from(const SymMemOverlay& other, const OverlayMap& bas
     if (a == b) return a;
     if (a == kAbsent) {
       uint8_t bb = 0;
-      if (b >= 0 && base_byte(va, bb, dst_writable_unk) && bb == b) return a;
+      if (b >= 0 && base_byte(va, bb, dst_writable_inv) && bb == b) return a;
       return (b == kCleanSym) ? kCleanSym : kDirtySym;
     }
     if (b == kAbsent) {
       uint8_t bb = 0;
-      if (a >= 0 && base_byte(va, bb, src_writable_unk) && bb == a) return a;
+      if (a >= 0 && base_byte(va, bb, src_writable_inv) && bb == a) return a;
       return (a == kCleanSym) ? kCleanSym : kDirtySym;
     }
     if (a < 0 && b < 0) {
@@ -482,11 +491,28 @@ struct StateViewImpl final : public ConcolicStateView {
   const OverlayMap& base_mem;
   const std::unordered_map<std::string, std::pair<uint32_t, uint32_t>>& reg_lookup;
   VA teb_base = 0;
-  bool writable_unknown = false;
+  bool writable_image_unknown = false;
+  const std::vector<MemoryArenaSpec>* arenas = nullptr;
+  bool symbolic_store_invalidates_writable = false;
 
   StateViewImpl(const ConcolicState& s, const OverlayMap& bm,
-                const std::unordered_map<std::string, std::pair<uint32_t, uint32_t>>& rl, VA tb, bool wu = false)
-      : st(s), base_mem(bm), reg_lookup(rl), teb_base(tb), writable_unknown(wu) {}
+                const std::unordered_map<std::string, std::pair<uint32_t, uint32_t>>& rl, VA tb, bool wiu = false,
+                const std::vector<MemoryArenaSpec>* ar = nullptr, bool ssiw = false)
+      : st(s),
+        base_mem(bm),
+        reg_lookup(rl),
+        teb_base(tb),
+        writable_image_unknown(wiu),
+        arenas(ar),
+        symbolic_store_invalidates_writable(ssiw) {}
+
+  bool in_arena(VA va) const {
+    if (!arenas) return false;
+    for (const auto& a : *arenas) {
+      if (a.size > 0 && va >= a.base_va && va < a.base_va + a.size) return true;
+    }
+    return false;
+  }
 
   std::optional<uint64_t> read_reg(const std::string& name) const override {
     auto it = reg_lookup.find(to_upper_ascii(name));
@@ -513,7 +539,11 @@ struct StateViewImpl final : public ConcolicStateView {
         MemoryMutability mut = MemoryMutability::Mutable;
         auto mb = base_mem.read_byte(bva, &mut);
         if (!mb || mut == MemoryMutability::Volatile) return std::nullopt;
-        if (writable_unknown && mut == MemoryMutability::Mutable) return std::nullopt;
+        if (mut == MemoryMutability::Mutable &&
+            (writable_image_unknown ||
+             (symbolic_store_invalidates_writable && st.writable_image_invalidated && !in_arena(bva)))) {
+          return std::nullopt;
+        }
         b = *mb;
       }
       acc |= static_cast<uint64_t>(b) << (i * 8);
@@ -844,6 +874,7 @@ class ExplorerSession {
   ConcolicReport resume(OverlayMap new_overlay, const ConcolicOptions& new_opts,
                         std::shared_ptr<ConcolicSession> self_sess) {
     overlay_ = std::move(new_overlay);
+    summary_cache_.clear();
     opts_.call_boundary = new_opts.call_boundary;
     opts_.node_key = new_opts.node_key;
     opts_.max_nodes = new_opts.max_nodes;
@@ -1987,6 +2018,15 @@ class ExplorerSession {
       if (overlay_.read_byte(va, &mut) && mut == MemoryMutability::Constant) return false;
       return true;
     });
+    for (auto it = st.mem_twoval.begin(); it != st.mem_twoval.end();) {
+      VA va = it->first;
+      bool is_stack = opts_.fresh_stack && va >= opts_.stack_base && va < stack_arena_end_ + 0x200ULL;
+      if (!is_stack && find_arena_index(va, 1) < 0) {
+        it = st.mem_twoval.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
 
   bool is_local_stack_va(VA va) const { return opts_.fresh_stack && va >= opts_.stack_base && va < stack_arena_end_; }
@@ -2063,7 +2103,6 @@ class ExplorerSession {
 
   bool read_concrete_mem(VA va, uint32_t size, const ConcolicState& st, llvm::APInt& out) const {
     if (size == 0 || size > 16) return false;
-    const bool w_unk = is_writable_unknown(st);
     llvm::APInt acc(size * 8, 0);
     for (uint32_t i = 0; i < size; ++i) {
       VA bva = va + i;
@@ -2080,7 +2119,11 @@ class ExplorerSession {
         MemoryMutability mut = MemoryMutability::Mutable;
         auto mb = overlay_.read_byte(bva, &mut);
         if (!mb || mut == MemoryMutability::Volatile) return false;
-        if (w_unk && mut == MemoryMutability::Mutable) return false;
+        if (mut == MemoryMutability::Mutable &&
+            (opts_.writable_image_unknown || (opts_.symbolic_store_invalidates_writable &&
+                                              st.writable_image_invalidated && find_arena_index(bva, 1) < 0))) {
+          return false;
+        }
         b = *mb;
       }
       acc |= (llvm::APInt(size * 8, b) << (i * 8));
@@ -2093,7 +2136,6 @@ class ExplorerSession {
                                  std::array<uint8_t, 16>& out_bytes) const {
     out_mask = 0;
     if (size == 0 || size > 16) return;
-    const bool w_unk = is_writable_unknown(st);
     for (uint32_t i = 0; i < size; ++i) {
       VA bva = va + i;
       int16_t ov = st.mem_ov.get(bva);
@@ -2110,7 +2152,11 @@ class ExplorerSession {
         MemoryMutability mut = MemoryMutability::Mutable;
         auto mb = overlay_.read_byte(bva, &mut);
         if (!mb || mut == MemoryMutability::Volatile) continue;
-        if (w_unk && mut == MemoryMutability::Mutable) continue;
+        if (mut == MemoryMutability::Mutable &&
+            (opts_.writable_image_unknown || (opts_.symbolic_store_invalidates_writable &&
+                                              st.writable_image_invalidated && find_arena_index(bva, 1) < 0))) {
+          continue;
+        }
         out_mask |= static_cast<uint16_t>(1u << i);
         out_bytes[i] = *mb;
       }
@@ -2119,7 +2165,9 @@ class ExplorerSession {
 
   VA eval_vpc(const ConcolicState& st) const {
     if (!opts_.node_key.vpc_expr) return 0;
-    StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, is_writable_unknown(st));
+    StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
+                       opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
+                       opts_.symbolic_store_invalidates_writable);
     return view.eval(*opts_.node_key.vpc_expr).value_or(0);
   }
 
@@ -2185,7 +2233,9 @@ class ExplorerSession {
     nk.rsp = rsp_key;
     nk.split_id = split_id;
 
-    StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, is_writable_unknown(st));
+    StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
+                       opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
+                       opts_.symbolic_store_invalidates_writable);
     uint64_t h = kFnv1aOffset;
 
     bool in_disp =
@@ -2516,8 +2566,10 @@ class ExplorerSession {
         return false;
       }
       if (!in_disp_node) {
-        StateViewImpl pv(prev, overlay_, reg_by_name_, opts_.teb_base, is_writable_unknown(prev));
-        StateViewImpl mv(cand_merged, overlay_, reg_by_name_, opts_.teb_base, is_writable_unknown(cand_merged));
+        StateViewImpl pv(prev, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown, &arenas_,
+                         opts_.symbolic_store_invalidates_writable);
+        StateViewImpl mv(cand_merged, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown, &arenas_,
+                         opts_.symbolic_store_invalidates_writable);
         for (const auto& ke : opts_.node_key.key_exprs) {
           if (!ke) continue;
           if (pv.eval(*ke).has_value() && !mv.eval(*ke).has_value()) return false;
@@ -2532,8 +2584,10 @@ class ExplorerSession {
       auto agrees_on_deps = [&](const NodeKey& cand) -> bool {
         const ConcolicState& prev = node_entry_state_.at(cand);
         if (in_disp_node && !opts_.node_key.key_exprs.empty()) {
-          StateViewImpl pv(prev, overlay_, reg_by_name_, opts_.teb_base, is_writable_unknown(prev));
-          StateViewImpl sv(st, overlay_, reg_by_name_, opts_.teb_base, is_writable_unknown(st));
+          StateViewImpl pv(prev, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown, &arenas_,
+                           opts_.symbolic_store_invalidates_writable);
+          StateViewImpl sv(st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown, &arenas_,
+                           opts_.symbolic_store_invalidates_writable);
           for (const auto& ke : opts_.node_key.key_exprs) {
             if (!ke) continue;
             auto pkv = pv.eval(*ke);
@@ -2663,8 +2717,10 @@ class ExplorerSession {
           dst.reg_known.mark(i, 1, false);
         }
       }
-      dst.mem_ov.merge_from(src.mem_ov, overlay_, opts_.writable_image_unknown || dst.writable_image_invalidated,
-                            opts_.writable_image_unknown || src.writable_image_invalidated);
+      dst.mem_ov.merge_from(src.mem_ov, overlay_,
+                            opts_.symbolic_store_invalidates_writable && dst.writable_image_invalidated,
+                            opts_.symbolic_store_invalidates_writable && src.writable_image_invalidated,
+                            opts_.writable_image_unknown, &arenas_);
       dst.reg_twoval = std::move(new_reg_tv);
       dst.mem_twoval = std::move(new_mem_tv);
       dst.writable_image_invalidated = dst.writable_image_invalidated || src.writable_image_invalidated;
@@ -2981,7 +3037,9 @@ class ExplorerSession {
     if (target == opts_.sentinel_va) return TargetKind::SentinelExit;
     if (opts_.call_boundary.noop_vas.contains(target)) return TargetKind::NoopHelper;
 
-    StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, is_writable_unknown(st));
+    StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
+                       opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
+                       opts_.symbolic_store_invalidates_writable);
     if (opts_.call_boundary.custom_call_effect_fn) {
       if (auto ce = opts_.call_boundary.custom_call_effect_fn(view, target)) {
         out_eff = std::move(*ce);
@@ -3051,14 +3109,21 @@ class ExplorerSession {
     }
 
     auto apply_func_summary = [&](VA tgt, CallEffect& eff) {
-      if (!overlay_.is_mapped(tgt, 1)) return;
+      if (!overlay_.is_mapped(tgt, 1)) {
+        eff.clobber_writable_image = true;
+        return;
+      }
       auto it = summary_cache_.find(tgt);
       if (it == summary_cache_.end()) {
         it = summary_cache_.emplace(tgt, summarize_function(disasm_, overlay_, tgt)).first;
       }
       const FunctionSummary& fs = it->second;
-      if (!fs.analyzed) return;
+      if (!fs.analyzed) {
+        eff.clobber_writable_image = true;
+        return;
+      }
       if (fs.is_noreturn) eff.is_noreturn = true;
+      if (fs.writes_global_memory) eff.clobber_writable_image = true;
       if (arch_ == Arch::X86 && eff.stdcall_pop_bytes == 0 && fs.stdcall_pop_bytes > 0) {
         eff.stdcall_pop_bytes = fs.stdcall_pop_bytes;
       }
@@ -3877,8 +3942,9 @@ class ExplorerSession {
             uint64_t key = (vn.offset << 8) | (vn.size & 0xFF);
             auto it = s.uniques.find(key);
             if (it != s.uniques.end()) return coerce_sv(it->second, bits);
-            llvm::APInt z(bits, 0);
-            return SymVal{llvm::ConstantInt::get(*ctx_, z), z};
+            llvm::Value* opaque =
+                emit_clobber_reg_value(static_cast<uint32_t>(vn.offset), vn.size, next_clobber_site_id_++, ir);
+            return SymVal{opaque, std::nullopt};
           }
           case VarnodeSpace::Register: {
             uint32_t coff = resolve_reg_compact_off(vn.offset, vn.size);
@@ -4125,18 +4191,56 @@ class ExplorerSession {
         if (cinsn.special == SpecialInsnKind::SysInsn) {
           auto* fn_ty = llvm::FunctionType::get(iptr_ty, {iptr_ty}, false);
           auto sys_fn = mod_->getOrInsertFunction("karyo.x86.sys_insn", fn_ty);
-          llvm::Value* sys_rv = ir.CreateCall(sys_fn, {llvm::ConstantInt::get(iptr_ty, cinsn.dis.va)});
+          ir.CreateCall(sys_fn, {llvm::ConstantInt::get(iptr_ty, cinsn.dis.va)});
+          s.mem_ssa_cache.clear();
+          s.st.mem_twoval.clear();
+          invalidate_writable_image(s.st);
+          const uint64_t clobber_site_id = next_clobber_site_id_++;
           for (const auto& opnd : cinsn.dis.operands) {
             if (opnd.type == "reg" && (opnd.access == "write" || opnd.access == "readwrite")) {
-              auto rit = reg_by_name_.find(to_upper_ascii(opnd.reg));
+              std::string rname = to_upper_ascii(opnd.reg);
+              if (rname == "RFLAGS" || rname == "EFLAGS" || rname == "FLAGS") {
+                for (const char* fl : {"CF", "PF", "AF", "ZF", "SF", "OF"}) {
+                  auto fit = reg_by_name_.find(fl);
+                  if (fit == reg_by_name_.end()) continue;
+                  auto [foff, fsz] = fit->second;
+                  erase_overlapping_twoval(s.st.reg_twoval, foff, fsz);
+                  s.st.reg_known.mark(foff, fsz, false);
+                  invalidate_reg_cache(s, foff, fsz);
+                  llvm::Value* fval = emit_clobber_reg_value(foff, fsz, clobber_site_id, ir);
+                  s.reg_ssa_cache[foff] = {fsz, fval};
+                  ir.CreateStore(fval, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(foff)));
+                }
+                continue;
+              }
+              auto rit = reg_by_name_.find(rname);
               if (rit != reg_by_name_.end()) {
                 auto [off, sz] = rit->second;
-                erase_overlapping_twoval(s.st.reg_twoval, off, sz);
-                s.st.reg_known.mark(off, sz, false);
-                invalidate_reg_cache(s, off, sz);
-                llvm::Value* val = (sz * 8 == ptr_bits_) ? sys_rv : ir.CreateZExtOrTrunc(sys_rv, ir.getIntNTy(sz * 8));
-                s.reg_ssa_cache[off] = {sz, val};
-                ir.CreateStore(val, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
+                if (arch_ == Arch::X86_64 && sz == 4 && gpr64_compact_offs_.contains(off)) {
+                  // 32-bit GPR writes in x86-64 zero-extend into the full 64-bit register.
+                  erase_overlapping_twoval(s.st.reg_twoval, off, 8);
+                  s.st.reg_known.mark(off, 8, false);
+                  invalidate_reg_cache(s, off, 8);
+                  llvm::Value* lo32 = emit_clobber_reg_value(off, 4, next_clobber_site_id_++, ir);
+                  llvm::Value* ext64 = ir.CreateZExt(lo32, ir.getInt64Ty());
+                  s.reg_ssa_cache[off] = {8, ext64};
+                  ir.CreateStore(ext64, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
+                } else {
+                  erase_overlapping_twoval(s.st.reg_twoval, off, sz);
+                  s.st.reg_known.mark(off, sz, false);
+                  invalidate_reg_cache(s, off, sz);
+                  if (sz > 0 && sz <= 16) {
+                    llvm::Value* val = emit_clobber_reg_value(off, sz, next_clobber_site_id_++, ir);
+                    s.reg_ssa_cache[off] = {sz, val};
+                    ir.CreateStore(val, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
+                  } else if (sz > 16) {
+                    for (uint32_t c = 0; c < sz; c += 16) {
+                      uint32_t chunk = std::min<uint32_t>(16, sz - c);
+                      llvm::Value* val = emit_clobber_reg_value(off + c, chunk, next_clobber_site_id_++, ir);
+                      ir.CreateStore(val, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off + c)));
+                    }
+                  }
+                }
               }
             }
           }

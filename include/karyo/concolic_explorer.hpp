@@ -22,6 +22,7 @@
 namespace karyo {
 
 struct ConcolicSession;
+struct MemoryArenaSpec;
 
 /// Copy-on-Write 256-byte page overlay tracking concrete vs. symbolic bytes during concolic
 /// exploration:
@@ -48,8 +49,9 @@ class SymMemOverlay {
 
   /// Performs sound abstract join (widening mismatched concrete bytes to symbolic).
   /// Returns true if `this` changed.
-  bool merge_from(const SymMemOverlay& other, const OverlayMap& base_mem, bool dst_writable_unk = false,
-                  bool src_writable_unk = false);
+  bool merge_from(const SymMemOverlay& other, const OverlayMap& base_mem, bool dst_writable_inv = false,
+                  bool src_writable_inv = false, bool global_writable_unk = false,
+                  const std::vector<MemoryArenaSpec>* arenas = nullptr);
 
   /// Marks any concrete byte (`0..255`) at `va` matching `pred(va)` as `kCleanSym`.
   void invalidate_if(const std::function<bool(VA)>& pred);
