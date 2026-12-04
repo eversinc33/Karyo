@@ -467,7 +467,13 @@ struct CompactReg {
 struct TwoVal {
   uint64_t v0 = 0;
   uint64_t v1 = 0;
-  uint8_t bits = 0;  // 1..64
+  uint8_t bits = 0;        // 1..64
+  uint64_t origin_id = 0;  // 0 = uncorrelated
+  bool inverted = false;   // when origin_id != 0: false => (0->v0, 1->v1), true => (0->v1, 1->v0)
+
+  uint64_t val_for(bool outcome) const { return (outcome ^ inverted) ? v1 : v0; }
+  TwoVal strip_origin() const { return TwoVal{v0, v1, bits, 0, false}; }
+
   bool operator==(const TwoVal& o) const = default;
 };
 
@@ -475,13 +481,78 @@ inline uint64_t twoval_mask(uint64_t v, unsigned bits) {
   return (bits >= 64) ? v : (v & ((1ULL << bits) - 1ULL));
 }
 
-inline std::optional<TwoVal> make_twoval_opt(uint64_t a, uint64_t b, unsigned bits) {
+inline std::optional<TwoVal> make_twoval_opt(uint64_t out0, uint64_t out1, unsigned bits, uint64_t origin_id = 0) {
   if (bits == 0 || bits > 64) return std::nullopt;
-  a = twoval_mask(a, bits);
-  b = twoval_mask(b, bits);
-  if (a == b) return std::nullopt;
-  if (a > b) std::swap(a, b);
-  return TwoVal{a, b, static_cast<uint8_t>(bits)};
+  out0 = twoval_mask(out0, bits);
+  out1 = twoval_mask(out1, bits);
+  if (out0 == out1) return std::nullopt;
+  if (origin_id == 0) {
+    if (out0 > out1) std::swap(out0, out1);
+    return TwoVal{out0, out1, static_cast<uint8_t>(bits), 0, false};
+  }
+  if (out0 < out1) {
+    return TwoVal{out0, out1, static_cast<uint8_t>(bits), origin_id, false};
+  }
+  return TwoVal{out1, out0, static_cast<uint8_t>(bits), origin_id, true};
+}
+
+enum class TwoValReconKind : uint8_t { None, Concrete, TwoVal };
+
+struct TwoValReconResult {
+  TwoValReconKind kind = TwoValReconKind::None;
+  uint64_t concrete = 0;
+  TwoVal tv{};
+};
+
+template <typename KeyT>
+inline TwoValReconResult reconstruct_twoval_bytes(KeyT start, uint32_t sz, uint16_t pmask,
+                                                  const std::array<uint8_t, 16>& pbytes,
+                                                  const std::map<KeyT, std::pair<uint32_t, TwoVal>>& tv_map) {
+  if (sz == 0 || sz > 8 || tv_map.empty()) return {};
+  uint64_t val0 = 0;
+  uint64_t val1 = 0;
+  bool has_entry = false;
+  KeyT first_key = 0;
+  uint64_t common_oid = 0;
+
+  for (uint32_t i = 0; i < sz; ++i) {
+    if (((pmask >> i) & 1u) != 0) {
+      uint64_t b = pbytes[i];
+      val0 |= b << (i * 8);
+      val1 |= b << (i * 8);
+      continue;
+    }
+    KeyT bkey = start + i;
+    auto it = tv_map.upper_bound(bkey);
+    if (it == tv_map.begin()) return {};
+    --it;
+    KeyT ekey = it->first;
+    uint32_t esz = it->second.first;
+    const TwoVal& etv = it->second.second;
+    if (bkey < ekey || bkey >= ekey + esz) return {};
+
+    if (!has_entry) {
+      has_entry = true;
+      first_key = ekey;
+      common_oid = etv.origin_id;
+    } else if (ekey != first_key) {
+      if (common_oid == 0 || etv.origin_id != common_oid) return {};
+    }
+
+    uint32_t boff = static_cast<uint32_t>(bkey - ekey);
+    uint64_t b0 = (etv.val_for(false) >> (boff * 8)) & 0xFFULL;
+    uint64_t b1 = (etv.val_for(true) >> (boff * 8)) & 0xFFULL;
+    val0 |= b0 << (i * 8);
+    val1 |= b1 << (i * 8);
+  }
+
+  if (!has_entry) return {};
+  if (val0 == val1) {
+    return TwoValReconResult{TwoValReconKind::Concrete, val0, {}};
+  }
+  auto tv = make_twoval_opt(val0, val1, sz * 8, common_oid);
+  if (!tv) return {};
+  return TwoValReconResult{TwoValReconKind::TwoVal, 0, *tv};
 }
 
 template <typename KeyT>
@@ -2553,14 +2624,44 @@ class ExplorerSession {
       return ap.getZExtValue();
     };
     auto join_states = [&](ConcolicState& dst, const ConcolicState& src) {
-      // Join reg_twoval using the lattice Concrete(c) <= TwoVal{v0,v1} <= Top
+      // Join reg_twoval and mem_twoval using the lattice Concrete(c) <= TwoVal{v0,v1} <= Top.
+      // Preserve `origin_id` only when every surviving entry of that origin has the exact same
+      // join provenance (either both sides identical, or one side concrete matching a single
+      // consistent outcome across all entries of that origin); otherwise strip `origin_id` to 0.
+      enum class OriginJoinKind : uint8_t {
+        BothSame = 0,
+        DstTvSrcConst0 = 1,
+        DstTvSrcConst1 = 2,
+        SrcTvDstConst0 = 3,
+        SrcTvDstConst1 = 4,
+        Invalid = 5,
+      };
+      std::unordered_map<uint64_t, OriginJoinKind> origin_join_status;
+      auto record_origin_join = [&](uint64_t oid, OriginJoinKind kind) {
+        if (oid == 0) return;
+        auto [it, ins] = origin_join_status.emplace(oid, kind);
+        if (!ins && it->second != kind) {
+          it->second = OriginJoinKind::Invalid;
+        }
+      };
+
       std::map<uint32_t, std::pair<uint32_t, TwoVal>> new_reg_tv;
       for (const auto& [off, ent] : dst.reg_twoval) {
         auto [sz, tv] = ent;
-        if (auto sit = src.reg_twoval.find(off); sit != src.reg_twoval.end() && sit->second == ent) {
-          new_reg_tv[off] = ent;
+        if (auto sit = src.reg_twoval.find(off); sit != src.reg_twoval.end() && sit->second.first == sz) {
+          const TwoVal& stv = sit->second.second;
+          if (stv == tv) {
+            new_reg_tv[off] = ent;
+            record_origin_join(tv.origin_id, OriginJoinKind::BothSame);
+          } else if (stv.v0 == tv.v0 && stv.v1 == tv.v1 && stv.bits == tv.bits) {
+            new_reg_tv[off] = {sz, tv.strip_origin()};
+          }
         } else if (auto sc = read_state_reg_u64(src, off, sz); sc && (*sc == tv.v0 || *sc == tv.v1)) {
           new_reg_tv[off] = ent;
+          if (tv.origin_id != 0) {
+            bool out = (*sc == tv.val_for(true));
+            record_origin_join(tv.origin_id, out ? OriginJoinKind::DstTvSrcConst1 : OriginJoinKind::DstTvSrcConst0);
+          }
         }
       }
       for (const auto& [off, ent] : src.reg_twoval) {
@@ -2568,16 +2669,30 @@ class ExplorerSession {
         auto [sz, tv] = ent;
         if (auto dc = read_state_reg_u64(dst, off, sz); dc && (*dc == tv.v0 || *dc == tv.v1)) {
           new_reg_tv[off] = ent;
+          if (tv.origin_id != 0) {
+            bool out = (*dc == tv.val_for(true));
+            record_origin_join(tv.origin_id, out ? OriginJoinKind::SrcTvDstConst1 : OriginJoinKind::SrcTvDstConst0);
+          }
         }
       }
-      // Join mem_twoval using the same lattice Concrete(c) <= TwoVal{v0,v1} <= Top
+
       std::map<VA, std::pair<uint32_t, TwoVal>> new_mem_tv;
       for (const auto& [va, ent] : dst.mem_twoval) {
         auto [sz, tv] = ent;
-        if (auto sit = src.mem_twoval.find(va); sit != src.mem_twoval.end() && sit->second == ent) {
-          new_mem_tv[va] = ent;
+        if (auto sit = src.mem_twoval.find(va); sit != src.mem_twoval.end() && sit->second.first == sz) {
+          const TwoVal& stv = sit->second.second;
+          if (stv == tv) {
+            new_mem_tv[va] = ent;
+            record_origin_join(tv.origin_id, OriginJoinKind::BothSame);
+          } else if (stv.v0 == tv.v0 && stv.v1 == tv.v1 && stv.bits == tv.bits) {
+            new_mem_tv[va] = {sz, tv.strip_origin()};
+          }
         } else if (auto sc = read_state_mem_u64(src, va, sz); sc && (*sc == tv.v0 || *sc == tv.v1)) {
           new_mem_tv[va] = ent;
+          if (tv.origin_id != 0) {
+            bool out = (*sc == tv.val_for(true));
+            record_origin_join(tv.origin_id, out ? OriginJoinKind::DstTvSrcConst1 : OriginJoinKind::DstTvSrcConst0);
+          }
         }
       }
       for (const auto& [va, ent] : src.mem_twoval) {
@@ -2585,6 +2700,29 @@ class ExplorerSession {
         auto [sz, tv] = ent;
         if (auto dc = read_state_mem_u64(dst, va, sz); dc && (*dc == tv.v0 || *dc == tv.v1)) {
           new_mem_tv[va] = ent;
+          if (tv.origin_id != 0) {
+            bool out = (*dc == tv.val_for(true));
+            record_origin_join(tv.origin_id, out ? OriginJoinKind::SrcTvDstConst1 : OriginJoinKind::SrcTvDstConst0);
+          }
+        }
+      }
+
+      for (auto& [off, ent] : new_reg_tv) {
+        uint64_t oid = ent.second.origin_id;
+        if (oid != 0) {
+          auto it = origin_join_status.find(oid);
+          if (it == origin_join_status.end() || it->second == OriginJoinKind::Invalid) {
+            ent.second = ent.second.strip_origin();
+          }
+        }
+      }
+      for (auto& [va, ent] : new_mem_tv) {
+        uint64_t oid = ent.second.origin_id;
+        if (oid != 0) {
+          auto it = origin_join_status.find(oid);
+          if (it == origin_join_status.end() || it->second == OriginJoinKind::Invalid) {
+            ent.second = ent.second.strip_origin();
+          }
         }
       }
       if (opts_.fresh_stack) {
@@ -3583,10 +3721,10 @@ class ExplorerSession {
           return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
         }
         if (sv.twoval && dst_bits <= 64) {
-          uint64_t a = twoval_mask(sv.twoval->v0, dst_bits);
-          uint64_t b = twoval_mask(sv.twoval->v1, dst_bits);
-          if (a == b) {
-            llvm::APInt c(dst_bits, a);
+          uint64_t r0 = twoval_mask(sv.twoval->val_for(false), dst_bits);
+          uint64_t r1 = twoval_mask(sv.twoval->val_for(true), dst_bits);
+          if (r0 == r1) {
+            llvm::APInt c(dst_bits, r0);
             return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
           }
         }
@@ -3619,7 +3757,7 @@ class ExplorerSession {
         llvm::Value* v = coerce_pcode_int(ir, sv.ir, dst_bits);
         std::optional<TwoVal> tv;
         if (sv.twoval && dst_bits <= 64) {
-          tv = make_twoval_opt(sv.twoval->v0, sv.twoval->v1, dst_bits);
+          tv = make_twoval_opt(sv.twoval->val_for(false), sv.twoval->val_for(true), dst_bits, sv.twoval->origin_id);
         }
         return SymVal{v, std::nullopt, tv, pmask, pbytes};
       };
@@ -3658,19 +3796,22 @@ class ExplorerSession {
               }
             }
           }
+          std::optional<TwoVal> recon_tv;
+          if (!is_iat_data_load && sz <= 8) {
+            TwoValReconResult recon = reconstruct_twoval_bytes(va, sz, pmask, pbytes, s.st.mem_twoval);
+            if (recon.kind == TwoValReconKind::Concrete) {
+              llvm::APInt c(bits, recon.concrete);
+              return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
+            }
+            if (recon.kind == TwoValReconKind::TwoVal) {
+              recon_tv = recon.tv;
+            }
+          }
           if (!is_iat_data_load) {
             if (auto cit = s.mem_ssa_cache.find(va); cit != s.mem_ssa_cache.end() && cit->second.first >= sz) {
               llvm::Value* cached = cit->second.second;
               if (cached->getType() != ty) cached = ir.CreateTrunc(cached, ty);
-              std::optional<TwoVal> tv;
-              if (sz <= 8) {
-                if (auto tit = s.st.mem_twoval.find(va); tit != s.st.mem_twoval.end() && tit->second.first >= sz) {
-                  uint64_t a = twoval_mask(tit->second.second.v0, bits);
-                  uint64_t b = twoval_mask(tit->second.second.v1, bits);
-                  tv = make_twoval_opt(a, b, bits);
-                }
-              }
-              return SymVal{cached, std::nullopt, tv, pmask, pbytes};
+              return SymVal{cached, std::nullopt, recon_tv, pmask, pbytes};
             }
           }
           // Caller stack argument (`[entry_rsp + 0x28..]` on x64, `[entry_esp + 4..]` on x86)
@@ -3683,33 +3824,23 @@ class ExplorerSession {
             llvm::Value* base_i = ir.CreatePtrToInt(base_p, iptr_ty);
             llvm::Value* arg_i = ir.CreateAdd(base_i, llvm::ConstantInt::get(iptr_ty, va - opts_.stack_top));
             llvm::Value* arg_p = ir.CreateIntToPtr(arg_i, llvm::PointerType::get(*ctx_, kTargetAS));
-            return SymVal{ir.CreateLoad(ty, arg_p), std::nullopt, std::nullopt, pmask, pbytes};
+            return SymVal{ir.CreateLoad(ty, arg_p), std::nullopt, recon_tv, pmask, pbytes};
           }
           // TEB segment load (`gs:[off]` on x64, `fs:[off]` on x86)
           if (opts_.teb_base != 0 && va >= opts_.teb_base && va + sz <= opts_.teb_base + 0x2000) {
             unsigned seg_as = (arch_ == Arch::X86_64) ? kX64GsAS : kX86FsAS;
             auto* seg_ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, va - opts_.teb_base),
                                               llvm::PointerType::get(*ctx_, seg_as));
-            return SymVal{ir.CreateAlignedLoad(ty, seg_ptr, llvm::Align(1)), std::nullopt, std::nullopt, pmask, pbytes};
+            return SymVal{ir.CreateAlignedLoad(ty, seg_ptr, llvm::Align(1)), std::nullopt, recon_tv, pmask, pbytes};
           }
           int aidx = find_arena_index(va, sz);
           if (aidx >= 0) {
             uint64_t rel = va - arenas_[aidx].base_va;
             auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
-            std::optional<TwoVal> tv;
-            if (sz <= 8) {
-              if (auto tit = s.st.mem_twoval.find(va); tit != s.st.mem_twoval.end() && tit->second.first >= sz) {
-                uint64_t a = twoval_mask(tit->second.second.v0, bits);
-                uint64_t b = twoval_mask(tit->second.second.v1, bits);
-                if (a == b) {
-                  llvm::APInt c(bits, a);
-                  return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
-                }
-                tv = make_twoval_opt(a, b, bits);
-              }
-            }
-            return SymVal{ir.CreateLoad(ty, gep), std::nullopt, tv, pmask, pbytes};
+            return SymVal{ir.CreateLoad(ty, gep), std::nullopt, recon_tv, pmask, pbytes};
           }
+          llvm::Value* ptr = ir.CreateIntToPtr(addr_sv.ir, llvm::PointerType::get(*ctx_, kTargetAS));
+          return SymVal{ir.CreateLoad(ty, ptr), std::nullopt, recon_tv, pmask, pbytes};
         }
         llvm::Value* ptr = ir.CreateIntToPtr(addr_sv.ir, llvm::PointerType::get(*ctx_, kTargetAS));
         return SymVal{ir.CreateLoad(ty, ptr), std::nullopt, std::nullopt, pmask, pbytes};
@@ -3843,26 +3974,13 @@ class ExplorerSession {
             }
             std::optional<TwoVal> tv;
             if (vn.size <= 8) {
-              if (auto tit = s.st.reg_twoval.find(coff); tit != s.st.reg_twoval.end()) {
-                uint32_t esz = tit->second.first;
-                const TwoVal& etv = tit->second.second;
-                if (esz >= vn.size) {
-                  uint64_t a = twoval_mask(etv.v0, bits);
-                  uint64_t b = twoval_mask(etv.v1, bits);
-                  if (a == b) {
-                    llvm::APInt c(bits, a);
-                    return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
-                  }
-                  tv = make_twoval_opt(a, b, bits);
-                } else if (s.st.reg_known.known(coff + esz, vn.size - esz)) {
-                  // Low `esz` bytes are TwoVal and upper bytes are concrete (e.g. `xor eax, eax;
-                  // setcc al; and eax, edi`): compose the exact wider TwoVal!
-                  uint64_t hi = load_le_apint(s.st.regs.data() + coff + esz, vn.size - esz).getZExtValue();
-                  uint64_t hi_shifted = hi << (esz * 8);
-                  uint64_t a = hi_shifted | twoval_mask(etv.v0, esz * 8);
-                  uint64_t b = hi_shifted | twoval_mask(etv.v1, esz * 8);
-                  tv = make_twoval_opt(a, b, bits);
-                }
+              TwoValReconResult recon = reconstruct_twoval_bytes(coff, vn.size, pmask, pbytes, s.st.reg_twoval);
+              if (recon.kind == TwoValReconKind::Concrete) {
+                llvm::APInt c(bits, recon.concrete);
+                return SymVal{llvm::ConstantInt::get(*ctx_, c), c};
+              }
+              if (recon.kind == TwoValReconKind::TwoVal) {
+                tv = recon.tv;
               }
             }
             auto cit = s.reg_ssa_cache.find(coff);
@@ -3943,7 +4061,8 @@ class ExplorerSession {
               if (opts_.fresh_stack) s.st.reg_stack_taint.mark(hi_off, hi_sz, false);
               erase_overlapping_twoval(s.st.reg_twoval, hi_off, hi_sz);
               if (!sv.cval && sv.twoval) {
-                s.st.reg_twoval[coff] = {wr_plan.parent_bytes, TwoVal{sv.twoval->v0, sv.twoval->v1, 64}};
+                s.st.reg_twoval[coff] = {wr_plan.parent_bytes, TwoVal{sv.twoval->v0, sv.twoval->v1, 64,
+                                                                      sv.twoval->origin_id, sv.twoval->inverted}};
               }
               invalidate_reg_cache(s, hi_off, hi_sz);
               auto* gep_hi = ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(hi_off));
@@ -4129,6 +4248,78 @@ class ExplorerSession {
             return op.inputs[1] == op.inputs[0] ? lhs : read_vn(op.inputs[1]);
           };
 
+          auto open_twoval_origin = [&](ExecStep& step, VA pc, uint32_t op_idx) -> uint64_t {
+            auto [it, inserted] = twoval_site_origins_.emplace(std::make_pair(pc, op_idx), next_twoval_origin_id_);
+            if (inserted) ++next_twoval_origin_id_;
+            const uint64_t oid = it->second;
+            for (auto& [off, ent] : step.st.reg_twoval) {
+              if (ent.second.origin_id == oid) ent.second = ent.second.strip_origin();
+            }
+            for (auto& [va, ent] : step.st.mem_twoval) {
+              if (ent.second.origin_id == oid) ent.second = ent.second.strip_origin();
+            }
+            for (auto& [ukey, sv] : step.uniques) {
+              if (sv.twoval && sv.twoval->origin_id == oid) sv.twoval = sv.twoval->strip_origin();
+            }
+            return oid;
+          };
+
+          auto pin_twoval_origin = [&](ExecStep& fs, llvm::BasicBlock* bb, uint64_t oid, bool outcome) {
+            if (oid == 0) return;
+            llvm::IRBuilder<> pir(bb);
+            auto idx_rip = reg_by_name_.find(ip_reg_name(arch_));
+
+            std::vector<std::tuple<uint32_t, uint32_t, TwoVal>> reg_pins;
+            for (auto it = fs.st.reg_twoval.begin(); it != fs.st.reg_twoval.end();) {
+              if (it->second.second.origin_id == oid) {
+                reg_pins.emplace_back(it->first, it->second.first, it->second.second);
+                it = fs.st.reg_twoval.erase(it);
+              } else {
+                ++it;
+              }
+            }
+            for (const auto& [coff, sz, tv] : reg_pins) {
+              uint64_t c = tv.val_for(outcome);
+              llvm::APInt cv(sz * 8, c);
+              store_le_apint(fs.st.regs.data() + coff, cv, sz);
+              fs.st.reg_known.mark(coff, sz, true);
+              if (opts_.fresh_stack) {
+                bool is_stk = (sz == ptr_bytes_ && is_local_stack_va(c));
+                fs.st.reg_stack_taint.mark(coff, sz, is_stk);
+              }
+              invalidate_reg_cache(fs, coff, sz);
+              if (idx_rip == reg_by_name_.end() || coff != idx_rip->second.first) {
+                auto* gep = pir.CreateInBoundsGEP(pir.getInt8Ty(), out_regs_, pir.getInt64(coff));
+                pir.CreateStore(llvm::ConstantInt::get(*ctx_, cv), gep);
+              }
+            }
+
+            std::vector<std::tuple<VA, uint32_t, TwoVal>> mem_pins;
+            for (auto it = fs.st.mem_twoval.begin(); it != fs.st.mem_twoval.end();) {
+              if (it->second.second.origin_id == oid) {
+                mem_pins.emplace_back(it->first, it->second.first, it->second.second);
+                it = fs.st.mem_twoval.erase(it);
+              } else {
+                ++it;
+              }
+            }
+            for (const auto& [va, sz, tv] : mem_pins) {
+              uint64_t c = tv.val_for(outcome);
+              for (uint32_t b = 0; b < sz; ++b) {
+                fs.st.mem_ov.set(va + b, static_cast<uint8_t>((c >> (b * 8)) & 0xFFULL));
+              }
+              invalidate_mem_cache(fs, va, sz);
+            }
+
+            for (auto& [ukey, sv] : fs.uniques) {
+              if (!sv.cval && sv.twoval && sv.twoval->origin_id == oid) {
+                unsigned bw = sv.ir->getType()->getIntegerBitWidth();
+                llvm::APInt cv(bw, sv.twoval->val_for(outcome));
+                sv = SymVal{llvm::ConstantInt::get(*ctx_, cv), cv};
+              }
+            }
+          };
+
           auto eval_bin = [&](auto ap_fn) {
             SymVal a = read_vn(op.inputs[0]);
             unsigned bw = a.ir->getType()->getIntegerBitWidth();
@@ -4203,29 +4394,37 @@ class ExplorerSession {
                 return;
               }
             }
-            // TwoVal propagation through binary operations (2-element flat-pair abstract domain)
+            // TwoVal propagation through binary operations (correlated origin-tracking abstract domain)
             std::optional<TwoVal> out_tv;
             if (bw <= 64) {
               bool collapsed = false;
               llvm::APInt collapsed_val(bw, 0);
               auto eval_tv_pair = [&](const llvm::APInt& x0, const llvm::APInt& y0, const llvm::APInt& x1,
-                                      const llvm::APInt& y1) {
+                                      const llvm::APInt& y1, uint64_t oid) {
                 llvm::APInt r0 = ap_fn(x0, y0);
                 llvm::APInt r1 = ap_fn(x1, y1);
                 if (r0 == r1) {
                   collapsed = true;
                   collapsed_val = r0;
                 } else {
-                  out_tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
+                  out_tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw, oid);
                 }
               };
               if (a.twoval && b.cval) {
-                eval_tv_pair(llvm::APInt(bw, a.twoval->v0), *b.cval, llvm::APInt(bw, a.twoval->v1), *b.cval);
+                eval_tv_pair(llvm::APInt(bw, a.twoval->val_for(false)), *b.cval,
+                             llvm::APInt(bw, a.twoval->val_for(true)), *b.cval, a.twoval->origin_id);
               } else if (a.cval && b.twoval) {
-                eval_tv_pair(*a.cval, llvm::APInt(bw, b.twoval->v0), *a.cval, llvm::APInt(bw, b.twoval->v1));
+                eval_tv_pair(*a.cval, llvm::APInt(bw, b.twoval->val_for(false)), *a.cval,
+                             llvm::APInt(bw, b.twoval->val_for(true)), b.twoval->origin_id);
+              } else if (a.twoval && b.twoval && a.twoval->origin_id != 0 &&
+                         a.twoval->origin_id == b.twoval->origin_id) {
+                eval_tv_pair(llvm::APInt(bw, a.twoval->val_for(false)), llvm::APInt(bw, b.twoval->val_for(false)),
+                             llvm::APInt(bw, a.twoval->val_for(true)), llvm::APInt(bw, b.twoval->val_for(true)),
+                             a.twoval->origin_id);
               } else if (a.twoval && b.twoval && a.ir == b.ir) {
-                eval_tv_pair(llvm::APInt(bw, a.twoval->v0), llvm::APInt(bw, a.twoval->v0),
-                             llvm::APInt(bw, a.twoval->v1), llvm::APInt(bw, a.twoval->v1));
+                eval_tv_pair(llvm::APInt(bw, a.twoval->val_for(false)), llvm::APInt(bw, a.twoval->val_for(false)),
+                             llvm::APInt(bw, a.twoval->val_for(true)), llvm::APInt(bw, a.twoval->val_for(true)),
+                             a.twoval->origin_id);
               } else if (a.twoval && b.twoval &&
                          (opc == ghidra::CPUI_INT_OR || opc == ghidra::CPUI_INT_AND || opc == ghidra::CPUI_INT_XOR ||
                           opc == ghidra::CPUI_INT_ADD || opc == ghidra::CPUI_INT_SUB || opc == ghidra::CPUI_INT_MULT ||
@@ -4245,19 +4444,23 @@ class ExplorerSession {
                   collapsed = true;
                   collapsed_val = distinct[0];
                 } else if (distinct.size() == 2) {
-                  out_tv = make_twoval_opt(distinct[0].getZExtValue(), distinct[1].getZExtValue(), bw);
+                  out_tv = make_twoval_opt(distinct[0].getZExtValue(), distinct[1].getZExtValue(), bw, 0);
                 }
               } else if (opc == ghidra::CPUI_INT_AND) {
                 if (a.cval && a.cval->popcount() == 1) {
-                  out_tv = make_twoval_opt(0, a.cval->getZExtValue(), bw);
+                  uint64_t oid = open_twoval_origin(s, cinsn.dis.va, static_cast<uint32_t>(s.op_idx));
+                  out_tv = make_twoval_opt(0, a.cval->getZExtValue(), bw, oid);
                 } else if (b.cval && b.cval->popcount() == 1) {
-                  out_tv = make_twoval_opt(0, b.cval->getZExtValue(), bw);
+                  uint64_t oid = open_twoval_origin(s, cinsn.dis.va, static_cast<uint32_t>(s.op_idx));
+                  out_tv = make_twoval_opt(0, b.cval->getZExtValue(), bw, oid);
                 }
               } else if (opc == ghidra::CPUI_INT_OR) {
                 if (a.cval && (~(*a.cval)).popcount() == 1) {
-                  out_tv = make_twoval_opt(a.cval->getZExtValue(), llvm::APInt::getAllOnes(bw).getZExtValue(), bw);
+                  uint64_t oid = open_twoval_origin(s, cinsn.dis.va, static_cast<uint32_t>(s.op_idx));
+                  out_tv = make_twoval_opt(a.cval->getZExtValue(), llvm::APInt::getAllOnes(bw).getZExtValue(), bw, oid);
                 } else if (b.cval && (~(*b.cval)).popcount() == 1) {
-                  out_tv = make_twoval_opt(b.cval->getZExtValue(), llvm::APInt::getAllOnes(bw).getZExtValue(), bw);
+                  uint64_t oid = open_twoval_origin(s, cinsn.dis.va, static_cast<uint32_t>(s.op_idx));
+                  out_tv = make_twoval_opt(b.cval->getZExtValue(), llvm::APInt::getAllOnes(bw).getZExtValue(), bw, oid);
                 }
               }
               if (collapsed) {
@@ -4313,8 +4516,45 @@ class ExplorerSession {
               write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, rv), rv});
               return;
             }
+            std::optional<TwoVal> out_tv;
+            if (bw <= 64) {
+              auto eval_cmp_tv = [&](const llvm::APInt& x0, const llvm::APInt& y0, const llvm::APInt& x1,
+                                     const llvm::APInt& y1, uint64_t oid) -> bool {
+                uint64_t r0 = llvm::ICmpInst::compare(x0, y0, pred) ? 1ULL : 0ULL;
+                uint64_t r1 = llvm::ICmpInst::compare(x1, y1, pred) ? 1ULL : 0ULL;
+                if (r0 == r1) {
+                  llvm::APInt rv(out_bits, r0);
+                  write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, rv), rv});
+                  return true;
+                }
+                out_tv = make_twoval_opt(r0, r1, out_bits, oid);
+                return false;
+              };
+              if (a.twoval && b.cval) {
+                if (eval_cmp_tv(llvm::APInt(bw, a.twoval->val_for(false)), *b.cval,
+                                llvm::APInt(bw, a.twoval->val_for(true)), *b.cval, a.twoval->origin_id)) {
+                  return;
+                }
+              } else if (a.cval && b.twoval) {
+                if (eval_cmp_tv(*a.cval, llvm::APInt(bw, b.twoval->val_for(false)), *a.cval,
+                                llvm::APInt(bw, b.twoval->val_for(true)), b.twoval->origin_id)) {
+                  return;
+                }
+              } else if (a.twoval && b.twoval && a.twoval->origin_id != 0 &&
+                         a.twoval->origin_id == b.twoval->origin_id) {
+                if (eval_cmp_tv(llvm::APInt(bw, a.twoval->val_for(false)), llvm::APInt(bw, b.twoval->val_for(false)),
+                                llvm::APInt(bw, a.twoval->val_for(true)), llvm::APInt(bw, b.twoval->val_for(true)),
+                                a.twoval->origin_id)) {
+                  return;
+                }
+              }
+            }
+            if (!out_tv) {
+              uint64_t oid = open_twoval_origin(s, cinsn.dis.va, static_cast<uint32_t>(s.op_idx));
+              out_tv = make_twoval_opt(0, 1, out_bits, oid);
+            }
             llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir, b.ir}, op.output->size);
-            write_vn(*op.output, SymVal{res, std::nullopt, make_twoval_opt(0, 1, out_bits)});
+            write_vn(*op.output, SymVal{res, std::nullopt, out_tv});
           };
 
           switch (opc) {
@@ -4326,8 +4566,9 @@ class ExplorerSession {
               SymVal addr = coerce_sv(read_vn(op.inputs[1]), ptr_bits_);
               if (!addr.cval && addr.twoval &&
                   (opts_.fork_on_setcc || in_va_ranges(nk.addr, opts_.call_boundary.vm_ranges))) {
-                VA va0 = addr.twoval->v0;
-                VA va1 = addr.twoval->v1;
+                uint64_t fork_oid = addr.twoval->origin_id;
+                VA va0 = addr.twoval->val_for(false);
+                VA va1 = addr.twoval->val_for(true);
                 llvm::APInt val0, val1;
                 if (read_concrete_mem(va0, op.output->size, s.st, val0) &&
                     read_concrete_mem(va1, op.output->size, s.st, val1)) {
@@ -4335,8 +4576,9 @@ class ExplorerSession {
                     write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, val0), val0});
                     break;
                   }
-                  // Branchless 2-way concrete table load (e.g. VMP V_JCC `load [vsp + idx]`):
-                  // fork cleanly into concrete `val0` (addr == va0) and `val1` (addr == va1)!
+                  // Branchless 2-way concrete table load:
+                  // fork cleanly into concrete `val0` (addr == va0) and `val1` (addr == va1),
+                  // pinning all state values sharing `fork_oid` on each arm.
                   llvm::Value* cond_i1 = ir.CreateICmpEQ(addr.ir, llvm::ConstantInt::get(addr.ir->getType(), va1));
                   auto* t_bb = llvm::BasicBlock::Create(*ctx_, "forkT", out_fn_);
                   auto* f_bb = llvm::BasicBlock::Create(*ctx_, "forkF", out_fn_);
@@ -4380,6 +4622,7 @@ class ExplorerSession {
                   ft.reg_ssa_cache.clear();
                   ft.op_idx = s.op_idx + 1;
                   ft.st.branch_tag = 1;
+                  pin_twoval_origin(ft, t_bb, fork_oid, /*outcome=*/true);
                   write_fork_out(ft, t_bb, val1);
 
                   ExecStep ff = std::move(s);
@@ -4387,6 +4630,7 @@ class ExplorerSession {
                   ff.reg_ssa_cache.clear();
                   ff.op_idx += 1;
                   ff.st.branch_tag = 2;
+                  pin_twoval_origin(ff, f_bb, fork_oid, /*outcome=*/false);
                   write_fork_out(ff, f_bb, val0);
 
                   stack.push_back(std::move(ff));
@@ -4472,20 +4716,43 @@ class ExplorerSession {
                 } else {
                   std::optional<TwoVal> tv;
                   if (a.twoval && bw <= 64) {
-                    llvm::APInt r0 = eval_shift(llvm::APInt(bw, a.twoval->v0), *b.cval);
-                    llvm::APInt r1 = eval_shift(llvm::APInt(bw, a.twoval->v1), *b.cval);
+                    llvm::APInt r0 = eval_shift(llvm::APInt(bw, a.twoval->val_for(false)), *b.cval);
+                    llvm::APInt r1 = eval_shift(llvm::APInt(bw, a.twoval->val_for(true)), *b.cval);
                     if (r0 == r1) {
                       write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
                       break;
                     }
-                    tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
+                    tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw, a.twoval->origin_id);
                   }
                   llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir, b.ir}, op.output->size);
                   write_vn(*op.output, SymVal{res, std::nullopt, tv});
                 }
               } else {
+                std::optional<TwoVal> tv;
+                if (bw <= 64) {
+                  if (a.cval && b.twoval) {
+                    llvm::APInt r0 = eval_shift(*a.cval, llvm::APInt(bw, b.twoval->val_for(false)));
+                    llvm::APInt r1 = eval_shift(*a.cval, llvm::APInt(bw, b.twoval->val_for(true)));
+                    if (r0 == r1) {
+                      write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
+                      break;
+                    }
+                    tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw, b.twoval->origin_id);
+                  } else if (a.twoval && b.twoval && a.twoval->origin_id != 0 &&
+                             a.twoval->origin_id == b.twoval->origin_id) {
+                    llvm::APInt r0 = eval_shift(llvm::APInt(bw, a.twoval->val_for(false)),
+                                                llvm::APInt(bw, b.twoval->val_for(false)));
+                    llvm::APInt r1 =
+                        eval_shift(llvm::APInt(bw, a.twoval->val_for(true)), llvm::APInt(bw, b.twoval->val_for(true)));
+                    if (r0 == r1) {
+                      write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
+                      break;
+                    }
+                    tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw, a.twoval->origin_id);
+                  }
+                }
                 llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir, b.ir}, op.output->size);
-                write_vn(*op.output, SymVal{res, std::nullopt});
+                write_vn(*op.output, SymVal{res, std::nullopt, tv});
               }
               break;
             }
@@ -4499,9 +4766,9 @@ class ExplorerSession {
                 unsigned bw = a.ir->getType()->getIntegerBitWidth();
                 std::optional<TwoVal> tv;
                 if (a.twoval && bw <= 64) {
-                  uint64_t v0 = (opc == ghidra::CPUI_INT_2COMP) ? -a.twoval->v0 : ~a.twoval->v0;
-                  uint64_t v1 = (opc == ghidra::CPUI_INT_2COMP) ? -a.twoval->v1 : ~a.twoval->v1;
-                  tv = make_twoval_opt(v0, v1, bw);
+                  uint64_t r0 = (opc == ghidra::CPUI_INT_2COMP) ? -a.twoval->val_for(false) : ~a.twoval->val_for(false);
+                  uint64_t r1 = (opc == ghidra::CPUI_INT_2COMP) ? -a.twoval->val_for(true) : ~a.twoval->val_for(true);
+                  tv = make_twoval_opt(r0, r1, bw, a.twoval->origin_id);
                 }
                 llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir}, op.output->size);
                 write_vn(*op.output, SymVal{res, std::nullopt, tv});
@@ -4522,13 +4789,13 @@ class ExplorerSession {
                 std::optional<TwoVal> tv;
                 if (a.twoval && out_bits <= 64) {
                   unsigned sb = a.twoval->bits;
-                  llvm::APInt r0 = llvm::APInt(sb, a.twoval->v0).sextOrTrunc(out_bits);
-                  llvm::APInt r1 = llvm::APInt(sb, a.twoval->v1).sextOrTrunc(out_bits);
+                  llvm::APInt r0 = llvm::APInt(sb, a.twoval->val_for(false)).sextOrTrunc(out_bits);
+                  llvm::APInt r1 = llvm::APInt(sb, a.twoval->val_for(true)).sextOrTrunc(out_bits);
                   if (r0 == r1) {
                     write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
                     break;
                   }
-                  tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), out_bits);
+                  tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), out_bits, a.twoval->origin_id);
                 }
                 llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir}, op.output->size);
                 write_vn(*op.output, SymVal{res, std::nullopt, tv});
@@ -4575,8 +4842,9 @@ class ExplorerSession {
                 llvm::APInt r(out_bits, 0);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
+                uint64_t oid = open_twoval_origin(s, cinsn.dis.va, static_cast<uint32_t>(s.op_idx));
                 llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir, b.ir}, op.output->size);
-                write_vn(*op.output, SymVal{res, std::nullopt, make_twoval_opt(0, 1, out_bits)});
+                write_vn(*op.output, SymVal{res, std::nullopt, make_twoval_opt(0, 1, out_bits, oid)});
               }
               break;
             }
@@ -4588,8 +4856,22 @@ class ExplorerSession {
                 llvm::APInt r(out_bits, a.cval->isZero() ? 1 : 0);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
+                std::optional<TwoVal> tv;
+                if (a.twoval) {
+                  uint64_t r0 = (a.twoval->val_for(false) == 0) ? 1ULL : 0ULL;
+                  uint64_t r1 = (a.twoval->val_for(true) == 0) ? 1ULL : 0ULL;
+                  if (r0 == r1) {
+                    llvm::APInt r(out_bits, r0);
+                    write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+                    break;
+                  }
+                  tv = make_twoval_opt(r0, r1, out_bits, a.twoval->origin_id);
+                } else {
+                  uint64_t oid = open_twoval_origin(s, cinsn.dis.va, static_cast<uint32_t>(s.op_idx));
+                  tv = make_twoval_opt(0, 1, out_bits, oid);
+                }
                 llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir}, op.output->size);
-                write_vn(*op.output, SymVal{res, std::nullopt, make_twoval_opt(0, 1, out_bits)});
+                write_vn(*op.output, SymVal{res, std::nullopt, tv});
               }
               break;
             }
@@ -4600,12 +4882,13 @@ class ExplorerSession {
               SymVal a = read_vn(op.inputs[0]);
               SymVal b = read_rhs(a);
               unsigned out_bits = op.output->size * 8;
-              if (a.cval && b.cval) {
-                bool ba = !a.cval->isZero();
-                bool bb = !b.cval->isZero();
+              auto eval_bool_op = [&](bool ba, bool bb) -> uint64_t {
                 bool br = (opc == ghidra::CPUI_BOOL_AND) ? (ba && bb)
                                                          : (opc == ghidra::CPUI_BOOL_OR ? (ba || bb) : (ba != bb));
-                llvm::APInt r(out_bits, br ? 1 : 0);
+                return br ? 1ULL : 0ULL;
+              };
+              if (a.cval && b.cval) {
+                llvm::APInt r(out_bits, eval_bool_op(!a.cval->isZero(), !b.cval->isZero()));
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else if (opc == ghidra::CPUI_BOOL_AND &&
                          ((a.cval && a.cval->isZero()) || (b.cval && b.cval->isZero()))) {
@@ -4619,8 +4902,42 @@ class ExplorerSession {
                 llvm::APInt r(out_bits, 0);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
+                std::optional<TwoVal> tv;
+                if (a.twoval && b.twoval && a.twoval->origin_id != 0 && a.twoval->origin_id == b.twoval->origin_id) {
+                  uint64_t r0 = eval_bool_op(a.twoval->val_for(false) != 0, b.twoval->val_for(false) != 0);
+                  uint64_t r1 = eval_bool_op(a.twoval->val_for(true) != 0, b.twoval->val_for(true) != 0);
+                  if (r0 == r1) {
+                    llvm::APInt r(out_bits, r0);
+                    write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+                    break;
+                  }
+                  tv = make_twoval_opt(r0, r1, out_bits, a.twoval->origin_id);
+                } else if (a.twoval && b.cval) {
+                  bool bb = !b.cval->isZero();
+                  uint64_t r0 = eval_bool_op(a.twoval->val_for(false) != 0, bb);
+                  uint64_t r1 = eval_bool_op(a.twoval->val_for(true) != 0, bb);
+                  if (r0 == r1) {
+                    llvm::APInt r(out_bits, r0);
+                    write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+                    break;
+                  }
+                  tv = make_twoval_opt(r0, r1, out_bits, a.twoval->origin_id);
+                } else if (a.cval && b.twoval) {
+                  bool ba = !a.cval->isZero();
+                  uint64_t r0 = eval_bool_op(ba, b.twoval->val_for(false) != 0);
+                  uint64_t r1 = eval_bool_op(ba, b.twoval->val_for(true) != 0);
+                  if (r0 == r1) {
+                    llvm::APInt r(out_bits, r0);
+                    write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+                    break;
+                  }
+                  tv = make_twoval_opt(r0, r1, out_bits, b.twoval->origin_id);
+                } else {
+                  uint64_t oid = open_twoval_origin(s, cinsn.dis.va, static_cast<uint32_t>(s.op_idx));
+                  tv = make_twoval_opt(0, 1, out_bits, oid);
+                }
                 llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir, b.ir}, op.output->size);
-                write_vn(*op.output, SymVal{res, std::nullopt, make_twoval_opt(0, 1, out_bits)});
+                write_vn(*op.output, SymVal{res, std::nullopt, tv});
               }
               break;
             }
@@ -4660,8 +4977,8 @@ class ExplorerSession {
                 }
                 std::optional<TwoVal> tv;
                 if (v.twoval && out_bits <= 64) {
-                  uint64_t r0 = (low_byte * 8 >= 64) ? 0ULL : (v.twoval->v0 >> (low_byte * 8));
-                  uint64_t r1 = (low_byte * 8 >= 64) ? 0ULL : (v.twoval->v1 >> (low_byte * 8));
+                  uint64_t r0 = (low_byte * 8 >= 64) ? 0ULL : (v.twoval->val_for(false) >> (low_byte * 8));
+                  uint64_t r1 = (low_byte * 8 >= 64) ? 0ULL : (v.twoval->val_for(true) >> (low_byte * 8));
                   r0 = twoval_mask(r0, out_bits);
                   r1 = twoval_mask(r1, out_bits);
                   if (r0 == r1) {
@@ -4669,7 +4986,7 @@ class ExplorerSession {
                     write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, c), c});
                     break;
                   }
-                  tv = make_twoval_opt(r0, r1, out_bits);
+                  tv = make_twoval_opt(r0, r1, out_bits, v.twoval->origin_id);
                 }
                 llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {v.ir}, out_sz, low_byte);
                 write_vn(*op.output, SymVal{res, std::nullopt, tv, pmask, pbytes});
@@ -4712,8 +5029,30 @@ class ExplorerSession {
                     }
                   }
                 }
+                std::optional<TwoVal> tv;
+                if (out_bits <= 64) {
+                  auto eval_piece_tv = [&](const llvm::APInt& h0, const llvm::APInt& l0, const llvm::APInt& h1,
+                                           const llvm::APInt& l1, uint64_t oid) {
+                    llvm::APInt r0 = eval_pcode_piece(h0, l0, out_bits, shift_bits);
+                    llvm::APInt r1 = eval_pcode_piece(h1, l1, out_bits, shift_bits);
+                    tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), out_bits, oid);
+                  };
+                  if (hi.cval && lo.twoval) {
+                    eval_piece_tv(*hi.cval, llvm::APInt(lo_sz * 8, lo.twoval->val_for(false)), *hi.cval,
+                                  llvm::APInt(lo_sz * 8, lo.twoval->val_for(true)), lo.twoval->origin_id);
+                  } else if (hi.twoval && lo.cval) {
+                    eval_piece_tv(llvm::APInt(hi_sz * 8, hi.twoval->val_for(false)), *lo.cval,
+                                  llvm::APInt(hi_sz * 8, hi.twoval->val_for(true)), *lo.cval, hi.twoval->origin_id);
+                  } else if (hi.twoval && lo.twoval && hi.twoval->origin_id != 0 &&
+                             hi.twoval->origin_id == lo.twoval->origin_id) {
+                    eval_piece_tv(llvm::APInt(hi_sz * 8, hi.twoval->val_for(false)),
+                                  llvm::APInt(lo_sz * 8, lo.twoval->val_for(false)),
+                                  llvm::APInt(hi_sz * 8, hi.twoval->val_for(true)),
+                                  llvm::APInt(lo_sz * 8, lo.twoval->val_for(true)), hi.twoval->origin_id);
+                  }
+                }
                 llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {hi.ir, lo.ir}, out_sz, lo_sz);
-                write_vn(*op.output, SymVal{res, std::nullopt, std::nullopt, pmask, pbytes});
+                write_vn(*op.output, SymVal{res, std::nullopt, tv, pmask, pbytes});
               }
               break;
             }
@@ -4892,8 +5231,9 @@ class ExplorerSession {
             case ghidra::CPUI_BRANCHIND: {
               SymVal target = coerce_sv(read_vn(op.inputs[0]), ptr_bits_);
               if (!target.cval && target.twoval) {
-                VA va0 = target.twoval->v0;
-                VA va1 = target.twoval->v1;
+                uint64_t fork_oid = target.twoval->origin_id;
+                VA va0 = target.twoval->val_for(false);
+                VA va1 = target.twoval->val_for(true);
                 llvm::Value* cond_i1 = ir.CreateICmpEQ(target.ir, llvm::ConstantInt::get(target.ir->getType(), va1));
                 auto* t_bb = llvm::BasicBlock::Create(*ctx_, "forkT", out_fn_);
                 auto* f_bb = llvm::BasicBlock::Create(*ctx_, "forkF", out_fn_);
@@ -4906,6 +5246,7 @@ class ExplorerSession {
                 ExecStep ft = s;
                 ft.dst_bb = t_bb;
                 ft.reg_ssa_cache.clear();
+                pin_twoval_origin(ft, t_bb, fork_oid, /*outcome=*/true);
                 handle_control_transfer(ft, SymVal{llvm::ConstantInt::get(*ctx_, tap), tap},
                                         /*is_call=*/false, nk, irt);
 
@@ -4914,6 +5255,7 @@ class ExplorerSession {
                 ExecStep ff = std::move(s);
                 ff.dst_bb = f_bb;
                 ff.reg_ssa_cache.clear();
+                pin_twoval_origin(ff, f_bb, fork_oid, /*outcome=*/false);
                 handle_control_transfer(ff, SymVal{llvm::ConstantInt::get(*ctx_, fap), fap},
                                         /*is_call=*/false, nk, irf);
                 forked_or_terminated = true;
@@ -6548,6 +6890,8 @@ class ExplorerSession {
 
   uint64_t next_site_id_ = 1;
   uint64_t next_clobber_site_id_ = 1;
+  std::map<std::pair<VA, uint32_t>, uint64_t> twoval_site_origins_;
+  uint64_t next_twoval_origin_id_ = 1;
   std::unordered_map<uint64_t, std::string> site_id_to_bname_;
   std::unordered_map<std::string, JumpIndirectSite> indirect_sites_;
   std::unordered_set<std::string> opt_resolved_sentinel_sites_;

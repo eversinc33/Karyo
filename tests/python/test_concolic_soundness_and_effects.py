@@ -1831,6 +1831,251 @@ def test_subreg_self_identity_folds_prune_unreachable_branch(tmp_path: Path) -> 
         assert "ret i64 1" in res.ir.text, f"{name}: expected constant return 1:\n{res.ir.text}"
 
 
+def _assemble_chunks(chunks: list[tuple[int, bytes]], size: int) -> bytes:
+    buf = bytearray(b"\x90" * size)
+    for off, data in chunks:
+        buf[off : off + len(data)] = data
+    return bytes(buf)
+
+
+def _lea_r9(at: int, target: int) -> bytes:
+    return b"\x4C\x8D\x0D" + struct.pack("<i", target - (at + 7))
+
+
+def _lea_r10(at: int, target: int) -> bytes:
+    return b"\x4C\x8D\x15" + struct.pack("<i", target - (at + 7))
+
+
+def test_twoval_correlated_select_and_controls_match_unicorn(tmp_path: Path) -> None:
+    """Correlated `TwoVal` origin tracking resolves branchless pointer select
+    `p = (A & (c - 1)) + (B & -c); jmp [p]` (`twoval_select`) as well as the
+    `twoval_index` control, with 2 exits, 0 unresolved sites, and full Unicorn parity."""
+    code_va = 0x140001000
+    ret1 = b"\xB8\x01\x00\x00\x00\xC3"  # mov eax, 1; ret
+    ret2 = b"\xB8\x02\x00\x00\x00\xC3"  # mov eax, 2; ret
+    two_targets = [
+        (0x30, ret1),
+        (0x38, ret2),
+        (0x40, struct.pack("<QQ", code_va + 0x30, code_va + 0x38)),
+    ]
+
+    # Control: one two-valued value {0, 1} indexes the two-entry table.
+    twoval_index = _assemble_chunks(
+        [
+            (0x00, b"\x39\xD1"),                  # cmp ecx, edx
+            (0x02, b"\x0F\x94\xC0"),              # sete al
+            (0x05, b"\x0F\xB6\xC0"),              # movzx eax, al
+            (0x08, _lea_r9(0x08, 0x40)),          # lea r9, [table]
+            (0x0F, b"\x49\x8B\x04\xC1"),          # mov rax, [r9 + rax*8]
+            (0x13, b"\xFF\xE0"),                  # jmp rax
+        ]
+        + two_targets,
+        0x50,
+    )
+
+    # Branchless select of a pointer: p = (A & (c - 1)) + (B & -c).
+    twoval_select = _assemble_chunks(
+        [
+            (0x00, b"\x39\xD1"),                  # cmp ecx, edx
+            (0x02, b"\x0F\x94\xC0"),              # sete al
+            (0x05, b"\x0F\xB6\xC0"),              # movzx eax, al          -> c in {0, 1}
+            (0x08, b"\x48\x8D\x50\xFF"),          # lea rdx, [rax - 1]     -> c - 1
+            (0x0C, b"\x48\xF7\xD8"),              # neg rax                -> -c
+            (0x0F, _lea_r9(0x0F, 0x40)),          # lea r9, [A]
+            (0x16, b"\x49\x21\xD1"),              # and r9, rdx            -> A & (c - 1)
+            (0x19, _lea_r10(0x19, 0x48)),         # lea r10, [B]
+            (0x20, b"\x49\x21\xC2"),              # and r10, rax           -> B & -c
+            (0x23, b"\x4D\x01\xD1"),              # add r9, r10
+            (0x26, b"\x49\x8B\x01"),              # mov rax, [r9]
+            (0x29, b"\xFF\xE0"),                  # jmp rax
+        ]
+        + two_targets,
+        0x50,
+    )
+
+    for name, code in [("twoval_index", twoval_index), ("twoval_select", twoval_select)]:
+        text = bytearray(b"\xCC" * 0x200)
+        text[0 : len(code)] = code
+        pe_path = tmp_path / f"{name}.exe"
+        pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+        proj = karyo.create(pe_path, tmp_path / f"{name}_ws", discover_functions=False)
+
+        span = [(code_va, code_va + len(code))]
+        cfg = karyo.ConcolicConfig(
+            entry_va=code_va,
+            func_name=name,
+            num_args=2,
+            call_boundary=karyo.CallBoundarySpec(vm_ranges=span),
+        )
+        res = proj.explore_concolic(cfg)
+        ok, err = res.ir.verify()
+        assert ok, f"{name}: {err}"
+        assert res.vm_exits == 2, f"{name}: expected 2 vm_exits, got {res.vm_exits}\n{res.ir.text}"
+        assert len(res.unresolved_sites) == 0, (
+            f"{name}: expected 0 unresolved_sites, got {res.unresolved_sites}\n{res.ir.text}"
+        )
+
+        out_pe = tmp_path / f"{name}_patched.exe"
+        proj.patch_binary(out_pe, [res.ir])
+        proj_patched = karyo.create(out_pe, tmp_path / f"{name}_ver_ws", discover_functions=False)
+        for rcx, rdx in [(1, 1), (1, 2)]:
+            orig = proj.emulate(code_va, regs={"rcx": rcx, "rdx": rdx}, max_insns=200)
+            patched = proj_patched.emulate(code_va, regs={"rcx": rcx, "rdx": rdx}, max_insns=200)
+            assert orig.halted_cleanly and patched.halted_cleanly, f"{name}: emulation failed on ({rcx}, {rdx})"
+            assert patched.final_regs["rax"] == orig.final_regs["rax"], (
+                f"{name}: parity mismatch on ({rcx}, {rdx}): "
+                f"patched={patched.final_regs['rax']:#x}, orig={orig.final_regs['rax']:#x}"
+            )
+
+
+def test_twoval_bytewise_mem_load_spill32_and_spill64_match_unicorn(tmp_path: Path) -> None:
+    """Reloading a 64-bit pointer from `[rsp-8]` after overwriting its low 32 bits with a
+    32-bit `TwoVal` (`twoval_spill32`) reconstructs the full 64-bit `TwoVal` byte-wise,
+    matching the `twoval_spill64` control and Unicorn on both `(0,)` and `(8,)`."""
+    code_va = 0x140001000
+    ret1 = b"\xB8\x01\x00\x00\x00\xC3"
+    ret2 = b"\xB8\x02\x00\x00\x00\xC3"
+    two_targets = [
+        (0x30, ret1),
+        (0x38, ret2),
+        (0x40, struct.pack("<QQ", code_va + 0x30, code_va + 0x38)),
+    ]
+
+    # Control: 64-bit two-valued pointer spilled and reloaded whole.
+    twoval_spill64 = _assemble_chunks(
+        [
+            (0x00, _lea_r9(0x00, 0x40)),          # lea r9, [table]
+            (0x07, b"\x89\xC8"),                  # mov eax, ecx
+            (0x09, b"\x83\xE0\x08"),              # and eax, 8             -> {0, 8}
+            (0x0C, b"\x4C\x01\xC8"),              # add rax, r9
+            (0x0F, b"\x48\x89\x44\x24\xF8"),      # mov [rsp-8], rax
+            (0x14, b"\xEB\x01\xCC"),              # jmp +1
+            (0x17, b"\x48\x8B\x44\x24\xF8"),      # mov rax, [rsp-8]
+            (0x1C, b"\x48\x8B\x00"),              # mov rax, [rax]
+            (0x1F, b"\xFF\xE0"),                  # jmp rax
+        ]
+        + two_targets,
+        0x50,
+    )
+
+    # Low 32 bits of spilled 64-bit pointer overwritten with a 32-bit TwoVal; 64-bit reload in next block.
+    twoval_spill32 = _assemble_chunks(
+        [
+            (0x00, _lea_r9(0x00, 0x40)),          # lea r9, [table]
+            (0x07, b"\x4C\x89\x4C\x24\xF8"),      # mov [rsp-8], r9
+            (0x0C, b"\x89\xC8"),                  # mov eax, ecx
+            (0x0E, b"\x83\xE0\x08"),              # and eax, 8             -> {0, 8}
+            (0x11, b"\x44\x01\xC8"),              # add eax, r9d
+            (0x14, b"\x89\x44\x24\xF8"),          # mov [rsp-8], eax
+            (0x18, b"\xEB\x01\xCC"),              # jmp +1
+            (0x1B, b"\x48\x8B\x44\x24\xF8"),      # mov rax, [rsp-8]
+            (0x20, b"\x48\x8B\x00"),              # mov rax, [rax]
+            (0x23, b"\xFF\xE0"),                  # jmp rax
+        ]
+        + two_targets,
+        0x50,
+    )
+
+    for name, code in [("twoval_spill64", twoval_spill64), ("twoval_spill32", twoval_spill32)]:
+        text = bytearray(b"\xCC" * 0x200)
+        text[0 : len(code)] = code
+        pe_path = tmp_path / f"{name}.exe"
+        pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+        proj = karyo.create(pe_path, tmp_path / f"{name}_ws", discover_functions=False)
+
+        span = [(code_va, code_va + len(code))]
+        cfg = karyo.ConcolicConfig(
+            entry_va=code_va,
+            func_name=name,
+            num_args=1,
+            call_boundary=karyo.CallBoundarySpec(vm_ranges=span),
+        )
+        res = proj.explore_concolic(cfg)
+        ok, err = res.ir.verify()
+        assert ok, f"{name}: {err}"
+        assert res.vm_exits == 2, f"{name}: expected 2 vm_exits, got {res.vm_exits}\n{res.ir.text}"
+        assert len(res.unresolved_sites) == 0, (
+            f"{name}: expected 0 unresolved_sites, got {res.unresolved_sites}\n{res.ir.text}"
+        )
+
+        out_pe = tmp_path / f"{name}_patched.exe"
+        proj.patch_binary(out_pe, [res.ir])
+        proj_patched = karyo.create(out_pe, tmp_path / f"{name}_ver_ws", discover_functions=False)
+        for rcx in (0, 8):
+            orig = proj.emulate(code_va, regs={"rcx": rcx}, max_insns=200)
+            patched = proj_patched.emulate(code_va, regs={"rcx": rcx}, max_insns=200)
+            assert orig.halted_cleanly and patched.halted_cleanly, f"{name}: emulation failed on ({rcx},)"
+            assert patched.final_regs["rax"] == orig.final_regs["rax"], (
+                f"{name}: parity mismatch on ({rcx},): "
+                f"patched={patched.final_regs['rax']:#x}, orig={orig.final_regs['rax']:#x}"
+            )
+
+
+def test_twoval_loop_reopening_does_not_correlate_distinct_iterations(tmp_path: Path) -> None:
+    """Re-executing a comparison site in a loop must untie/clear the old `origin_id` from
+    prior iterations so `c1 ^ c2` (from independent inputs `ecx == 0` and `edx == 0`)
+    never falsely collapses to constant 0."""
+    code_va = 0x140001000
+    # 0x00: mov r8d, 2
+    # 0x06: mov eax, ecx        ; iter 1: arg0, iter 2: arg1
+    # 0x08: mov ecx, edx
+    # 0x0a: test eax, eax
+    # 0x0c: sete al             ; opens TwoVal origin at the same (pc, op_idx) on both iterations
+    # 0x0f: movzx eax, al
+    # 0x12: push rax            ; saves c1 on iter 1, c2 on iter 2
+    # 0x13: dec r8d
+    # 0x16: jnz 0x06
+    # 0x18: pop rax             ; c2
+    # 0x19: pop r9              ; c1
+    # 0x1b: xor eax, r9d        ; must NOT collapse to 0!
+    # 0x1e: ret
+    code = (
+        b"\x41\xB8\x02\x00\x00\x00"
+        b"\x89\xC8"
+        b"\x89\xD1"
+        b"\x85\xC0"
+        b"\x0F\x94\xC0"
+        b"\x0F\xB6\xC0"
+        b"\x50"
+        b"\x41\xFF\xC8"
+        b"\x75\xEE"
+        b"\x58"
+        b"\x41\x59"
+        b"\x44\x31\xC8"
+        b"\xC3"
+    )
+    text = bytearray(b"\xCC" * 0x200)
+    text[0 : len(code)] = code
+    pe_path = tmp_path / "twoval_loop_reopen.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "twoval_loop_reopen_ws", discover_functions=False)
+
+    res = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=code_va,
+            func_name="twoval_loop_reopen",
+            num_args=2,
+        )
+    )
+    ok, err = res.ir.verify()
+    assert ok, err
+    assert res.vm_exits == 1
+    assert "ret i64 0" not in res.ir.text, f"Loop re-opening falsely correlated c1 and c2:\n{res.ir.text}"
+
+    out_pe = tmp_path / "twoval_loop_reopen_patched.exe"
+    proj.patch_binary(out_pe, [res.ir])
+    proj_patched = karyo.create(out_pe, tmp_path / "twoval_loop_reopen_ver_ws", discover_functions=False)
+    for rcx, rdx, expected in [(0, 0, 0), (0, 1, 1), (1, 0, 1), (1, 1, 0)]:
+        orig = proj.emulate(code_va, regs={"rcx": rcx, "rdx": rdx}, max_insns=200)
+        patched = proj_patched.emulate(code_va, regs={"rcx": rcx, "rdx": rdx}, max_insns=200)
+        assert orig.halted_cleanly and patched.halted_cleanly
+        assert orig.final_regs["rax"] == expected
+        assert patched.final_regs["rax"] == expected, (
+            f"Loop reopen parity mismatch on ({rcx}, {rdx}): "
+            f"got {patched.final_regs['rax']:#x}, expected {expected:#x}"
+        )
+
+
 
 
 
