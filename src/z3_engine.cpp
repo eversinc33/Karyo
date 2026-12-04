@@ -132,9 +132,8 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       [&](const llvm::Value* v) -> std::optional<llvm::APInt> {
     if (auto it = env.find(v); it != env.end()) return it->second;
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) return ci->getValue();
-    if (llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::PoisonValue>(v)) {
-      unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits;
-      return llvm::APInt(bw, 0);
+    if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v)) {
+      return std::nullopt;
     }
     if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
       if (ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) {
@@ -704,9 +703,17 @@ class Z3Translator {
     auto eval_value = [&](const SymState& st, const llvm::Value* v) -> z3::expr {
       if (auto it = st.env.find(v); it != st.env.end()) return it->second;
       if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) return bv_from_apint(ci->getValue());
-      if (llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::PoisonValue>(v)) {
+      if (llvm::isa<llvm::PoisonValue>(v)) {
+        out.sound = false;
+        if (out.unsound_reason.empty()) out.unsound_reason = "Poison value encountered in Z3Translator";
         unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits_;
-        return ctx_.bv_val(0, bw);
+        std::string nm = "poison_" + std::to_string(next_undef_id_++);
+        return ctx_.bv_const(nm.c_str(), bw);
+      }
+      if (llvm::isa<llvm::UndefValue>(v)) {
+        unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits_;
+        std::string nm = "undef_" + std::to_string(next_undef_id_++);
+        return ctx_.bv_const(nm.c_str(), bw);
       }
       if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
         if (ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) {
@@ -1311,6 +1318,7 @@ class Z3Translator {
   const OverlayMap* overlay_;
   z3::expr initial_ram_;
   std::map<std::string, z3::expr> input_regs_;
+  uint64_t next_undef_id_ = 0;
 };
 
 }  // namespace
@@ -1450,7 +1458,8 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
   if (!sa.sound || !sb.sound) {
     result.status = EquivStatus::Unknown;
     result.equivalent = false;
-    result.reason = !sa.sound ? sa.unsound_reason : sb.unsound_reason;
+    std::string why = !sa.sound ? sa.unsound_reason : sb.unsound_reason;
+    result.reason = why.empty() ? "Symbolic translation was unsound; cannot prove equivalence" : std::move(why);
     return result;
   }
 
@@ -1542,6 +1551,7 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
 
   std::unordered_map<const llvm::Value*, z3::expr> sym_leaves;
   uint32_t next_sym_id = 0;
+  bool saw_poison = false;
 
   auto bv_from_ap = [&](const llvm::APInt& ap) -> z3::expr {
     unsigned bw = ap.getBitWidth();
@@ -1552,6 +1562,15 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
   };
 
   auto get_leaf_bv = [&](const llvm::Value* v, unsigned bw) -> z3::expr {
+    if (llvm::isa<llvm::PoisonValue>(v)) {
+      saw_poison = true;
+      std::string nm = "op_poison_" + std::to_string(next_sym_id++);
+      return ctx.bv_const(nm.c_str(), bw);
+    }
+    if (llvm::isa<llvm::UndefValue>(v)) {
+      std::string nm = "op_undef_" + std::to_string(next_sym_id++);
+      return ctx.bv_const(nm.c_str(), bw);
+    }
     auto it = sym_leaves.find(v);
     if (it != sym_leaves.end()) return it->second;
     std::string nm = "op_leaf_" + std::to_string(next_sym_id++);
@@ -1568,9 +1587,16 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
       return bv_from_ap(ci->getValue());
     }
-    if (llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::PoisonValue>(v)) {
+    if (llvm::isa<llvm::PoisonValue>(v)) {
+      saw_poison = true;
       unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits;
-      return get_leaf_bv(v, bw);
+      std::string nm = "op_poison_" + std::to_string(next_sym_id++);
+      return ctx.bv_const(nm.c_str(), bw);
+    }
+    if (llvm::isa<llvm::UndefValue>(v)) {
+      unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits;
+      std::string nm = "op_undef_" + std::to_string(next_sym_id++);
+      return ctx.bv_const(nm.c_str(), bw);
     }
     if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
       if (ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) {
@@ -1841,8 +1867,10 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
     phi_invariants.clear();
     constrained_phis.clear();
     cone_memo.clear();
+    saw_poison = false;
 
     z3::expr cond_bv = eval_cone(br->getCondition(), 0);
+    if (saw_poison) continue;
     z3::expr cond = (cond_bv == ctx.bv_val(1, 1)).simplify();
 
     // Collect sound dominating edge conditions up the immediate-dominator tree
@@ -1853,11 +1881,21 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
       if (auto* dbr = llvm::dyn_cast<llvm::BranchInst>(dom_bb->getTerminator())) {
         if (dbr->isConditional() && dbr->getSuccessor(0) != dbr->getSuccessor(1)) {
           if (DT.dominates(llvm::BasicBlockEdge(dom_bb, dbr->getSuccessor(0)), &BB)) {
-            z3::expr dc = (eval_cone(dbr->getCondition(), 0) == ctx.bv_val(1, 1));
-            reach = reach && dc;
+            saw_poison = false;
+            z3::expr dcond = eval_cone(dbr->getCondition(), 0);
+            if (!saw_poison) {
+              reach = reach && (dcond == ctx.bv_val(1, 1));
+            } else {
+              cone_memo.clear();
+            }
           } else if (DT.dominates(llvm::BasicBlockEdge(dom_bb, dbr->getSuccessor(1)), &BB)) {
-            z3::expr dc = (eval_cone(dbr->getCondition(), 0) == ctx.bv_val(0, 1));
-            reach = reach && dc;
+            saw_poison = false;
+            z3::expr dcond = eval_cone(dbr->getCondition(), 0);
+            if (!saw_poison) {
+              reach = reach && (dcond == ctx.bv_val(0, 1));
+            } else {
+              cone_memo.clear();
+            }
           }
         }
       }

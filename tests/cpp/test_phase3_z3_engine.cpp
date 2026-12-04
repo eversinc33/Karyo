@@ -12,13 +12,13 @@
 TEST(Phase3Z3Test, VerifyEquivProvesMBAAndCatches64BitMagicCornerCase) {
   // Function A: MBA `(rcx ^ rdx) + 2*(rcx & rdx)`
   std::vector<uint8_t> mba_code = {
-      0x48, 0x89, 0xC8,        // mov rax, rcx
-      0x48, 0x31, 0xD0,        // xor rax, rdx
-      0x49, 0x89, 0xCA,        // mov r10, rcx
-      0x49, 0x21, 0xD2,        // and r10, rdx
-      0x49, 0xD1, 0xE2,        // shl r10, 1
-      0x4C, 0x01, 0xD0,        // add rax, r10
-      0xC3,                    // ret
+      0x48, 0x89, 0xC8,  // mov rax, rcx
+      0x48, 0x31, 0xD0,  // xor rax, rdx
+      0x49, 0x89, 0xCA,  // mov r10, rcx
+      0x49, 0x21, 0xD2,  // and r10, rdx
+      0x49, 0xD1, 0xE2,  // shl r10, 1
+      0x4C, 0x01, 0xD0,  // add rax, r10
+      0xC3,              // ret
   };
   // Function B: Clean `lea rax, [rcx + rdx]; ret`
   std::vector<uint8_t> clean_code = {
@@ -52,13 +52,8 @@ TEST(Phase3Z3Test, VerifyEquivProvesMBAAndCatches64BitMagicCornerCase) {
   //   xor eax, eax                    (31 c0)
   //   ret                             (c3)
   std::vector<uint8_t> buggy_code = {
-      0x49, 0xBA, 0x00, 0x00, 0x37, 0x13, 0xEF, 0xBE, 0xAD, 0xDE,
-      0x4C, 0x39, 0xD1,
-      0x74, 0x05,
-      0x48, 0x8D, 0x04, 0x11,
-      0xC3,
-      0x31, 0xC0,
-      0xC3,
+      0x49, 0xBA, 0x00, 0x00, 0x37, 0x13, 0xEF, 0xBE, 0xAD, 0xDE, 0x4C, 0x39,
+      0xD1, 0x74, 0x05, 0x48, 0x8D, 0x04, 0x11, 0xC3, 0x31, 0xC0, 0xC3,
   };
   karyo::OverlayMap ov_c;
   ov_c.add_region(0x140001000ULL, buggy_code, karyo::MemoryMutability::Constant);
@@ -84,14 +79,8 @@ TEST(Phase3Z3Test, OpaquePredicatePassEliminatesConsecutiveProductParityBranch) 
   //   mov eax, 0xdead           (b8 ad de 00 00)
   //   ret                       (c3)
   std::vector<uint8_t> code = {
-      0x48, 0x8D, 0x41, 0x01,
-      0x48, 0x0F, 0xAF, 0xC1,
-      0xA8, 0x01,
-      0x75, 0x05,
-      0x48, 0x8D, 0x41, 0x07,
-      0xC3,
-      0xB8, 0xAD, 0xDE, 0x00, 0x00,
-      0xC3,
+      0x48, 0x8D, 0x41, 0x01, 0x48, 0x0F, 0xAF, 0xC1, 0xA8, 0x01, 0x75, 0x05,
+      0x48, 0x8D, 0x41, 0x07, 0xC3, 0xB8, 0xAD, 0xDE, 0x00, 0x00, 0xC3,
   };
 
   karyo::OverlayMap ov;
@@ -129,10 +118,7 @@ TEST(Phase3Z3Test, InterleavedIndirectJumpTableCFGRecovery) {
   // Targets at 0x140001030, 0x140001040, 0x140001050, 0x140001060:
   std::vector<uint8_t> text(0x80, 0xCC);
   std::vector<uint8_t> dispatch = {
-      0x83, 0xE1, 0x03,
-      0x49, 0xBA, 0x00, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,
-      0x49, 0x8B, 0x04, 0xCA,
-      0xFF, 0xE0,
+      0x83, 0xE1, 0x03, 0x49, 0xBA, 0x00, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x49, 0x8B, 0x04, 0xCA, 0xFF, 0xE0,
   };
   std::memcpy(text.data(), dispatch.data(), dispatch.size());
 
@@ -152,8 +138,7 @@ TEST(Phase3Z3Test, InterleavedIndirectJumpTableCFGRecovery) {
   auto ws_dir = std::filesystem::temp_directory_path() / "karyo_test_z3_jtable.karyo";
   std::filesystem::remove_all(ws_dir);
 
-  auto proj = karyo::Project::from_raw_code(karyo::Arch::X86_64, 0x140000000ULL, 0x140001000ULL,
-                                            text, ws_dir.string());
+  auto proj = karyo::Project::from_raw_code(karyo::Arch::X86_64, 0x140000000ULL, 0x140001000ULL, text, ws_dir.string());
   karyo::OverlayMap ov = proj->image().clone_overlay();
   ov.add_region(0x140002000ULL, jtable, karyo::MemoryMutability::Constant, "jump_table");
 
@@ -171,8 +156,121 @@ TEST(Phase3Z3Test, InterleavedIndirectJumpTableCFGRecovery) {
 
   std::string err;
   ASSERT_TRUE(rep.module->verify(&err)) << err;
-  EXPECT_NE(rep.module->to_ir_string().find("switch"), std::string::npos)
-      << rep.module->to_ir_string();
+  EXPECT_NE(rep.module->to_ir_string().find("switch"), std::string::npos) << rep.module->to_ir_string();
 
   std::filesystem::remove_all(ws_dir);
+}
+
+TEST(Phase3Z3Test, VerifyEquivRejectsUndefAndPoisonConcretization) {
+  auto mod_undef = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  ret i32 undef
+}
+)",
+                                                karyo::Arch::X86_64);
+  auto mod_zero = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  ret i32 0
+}
+)",
+                                               karyo::Arch::X86_64);
+  ASSERT_NE(mod_undef, nullptr);
+  ASSERT_NE(mod_zero, nullptr);
+
+  // `ret i32 undef` vs `ret i32 0` must NOT be proven equivalent, and concrete fuzzing must bail.
+  auto res_undef = karyo::Z3Engine::verify_equiv(*mod_undef, *mod_zero);
+  EXPECT_FALSE(res_undef.equivalent) << res_undef.reason;
+  EXPECT_NE(res_undef.status, karyo::EquivStatus::Proven) << res_undef.reason;
+  EXPECT_FALSE(res_undef.fuzz_passed);
+
+  // `ret i32 poison` vs `ret i32 0` must fail-closed as Unknown (not Proven).
+  auto mod_poison = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  ret i32 poison
+}
+)",
+                                                 karyo::Arch::X86_64);
+  ASSERT_NE(mod_poison, nullptr);
+  auto res_poison = karyo::Z3Engine::verify_equiv(*mod_poison, *mod_zero);
+  EXPECT_FALSE(res_poison.equivalent) << res_poison.reason;
+  EXPECT_EQ(res_poison.status, karyo::EquivStatus::Unknown) << res_poison.reason;
+  EXPECT_FALSE(res_poison.fuzz_passed);
+
+  // `add i32 %x, undef` vs `add i32 %x, 0` must NOT be proven equivalent.
+  auto mod_add_undef = karyo::LiftedModule::from_ir(R"(
+define i32 @f(i32 %x) {
+entry:
+  %r = add i32 %x, undef
+  ret i32 %r
+}
+)",
+                                                    karyo::Arch::X86_64);
+  auto mod_add_zero = karyo::LiftedModule::from_ir(R"(
+define i32 @f(i32 %x) {
+entry:
+  %r = add i32 %x, 0
+  ret i32 %r
+}
+)",
+                                                   karyo::Arch::X86_64);
+  ASSERT_NE(mod_add_undef, nullptr);
+  ASSERT_NE(mod_add_zero, nullptr);
+  auto res_add = karyo::Z3Engine::verify_equiv(*mod_add_undef, *mod_add_zero);
+  EXPECT_FALSE(res_add.equivalent) << res_add.reason;
+  EXPECT_NE(res_add.status, karyo::EquivStatus::Proven) << res_add.reason;
+  EXPECT_FALSE(res_add.fuzz_passed);
+
+  // Two independent `ret i32 undef` functions must also NOT share a single undef symbol.
+  auto mod_undef2 = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  ret i32 undef
+}
+)",
+                                                 karyo::Arch::X86_64);
+  ASSERT_NE(mod_undef2, nullptr);
+  auto res_undef_both = karyo::Z3Engine::verify_equiv(*mod_undef, *mod_undef2);
+  EXPECT_FALSE(res_undef_both.equivalent) << res_undef_both.reason;
+  EXPECT_NE(res_undef_both.status, karyo::EquivStatus::Proven) << res_undef_both.reason;
+}
+
+TEST(Phase3Z3Test, FoldOpaquePredicatesDoesNotFoldUndefOrPoisonComparisons) {
+  // `icmp eq i32 undef, undef` must use fresh unconstrained symbols per use site
+  // and must NOT fold to constant true.
+  auto mod_undef_cmp = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  %c = icmp eq i32 undef, undef
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)",
+                                                    karyo::Arch::X86_64);
+  ASSERT_NE(mod_undef_cmp, nullptr);
+  uint32_t folded_undef = karyo::Z3Engine::fold_opaque_predicates(*mod_undef_cmp);
+  EXPECT_EQ(folded_undef, 0u) << mod_undef_cmp->to_ir_string();
+
+  // Branch depending on `poison` must NOT fold even if bitvector algebra would collapse it.
+  auto mod_poison_cmp = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  %p = and i32 poison, 0
+  %c = icmp eq i32 %p, 0
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)",
+                                                     karyo::Arch::X86_64);
+  ASSERT_NE(mod_poison_cmp, nullptr);
+  uint32_t folded_poison = karyo::Z3Engine::fold_opaque_predicates(*mod_poison_cmp);
+  EXPECT_EQ(folded_poison, 0u) << mod_poison_cmp->to_ir_string();
 }
