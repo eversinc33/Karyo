@@ -2,6 +2,7 @@
 #include <karyo/emulator.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/func_summary.hpp>
+#include <karyo/iat_binding.hpp>
 #include <karyo/pcode_lowering.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
@@ -1671,17 +1672,7 @@ class ExplorerSession {
   }
 
   void init_iat_and_bounds() {
-    const auto& imps = image_.imports();
-    for (size_t i = 0; i < imps.size(); ++i) {
-      IATImportBinding b;
-      b.dll = imps[i].dll;
-      b.name = imps[i].name;
-      b.iat_va = imps[i].iat_va;
-      b.synth_va = PEImage::kSyntheticImportBase + i * PEImage::kSyntheticImportStride;
-      b.stdcall_bytes = (arch_ == Arch::X86) ? win32_stdcall_pop_bytes(imps[i].name) : 0;
-      synth_imports_[b.synth_va] = b;
-      iat_imports_[b.iat_va] = b;
-    }
+    populate_iat_bindings(image_, synth_imports_, iat_imports_);
 
     image_lo_ = image_.image_base();
     image_hi_ = image_lo_;

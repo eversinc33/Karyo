@@ -66,6 +66,7 @@ add_library(karyo_core STATIC
   src/overlay.cpp
   src/pe_image.cpp
   src/pe_patcher.cpp
+  src/iat_binding.cpp
   src/disasm.cpp
   src/func_summary.cpp
   src/win32_abi_db.cpp

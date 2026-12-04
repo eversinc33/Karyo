@@ -1,8 +1,13 @@
 #include <gtest/gtest.h>
+#include <karyo/iat_binding.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
+#include <karyo/pe_patcher.hpp>
+#include <karyo/project.hpp>
 
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace {
@@ -151,4 +156,168 @@ TEST(OverlayTest, DeserializeRejectsOverflowAndInvalidMutability) {
   append_u32(bad_mut_blob, 0);
   append_u64(bad_mut_blob, 0);
   EXPECT_THROW(karyo::OverlayMap::deserialize(bad_mut_blob), std::runtime_error);
+}
+
+TEST(PEImageTest, IATBindingConsistencyAcrossProjectAndConcolic) {
+  // Build a minimal PE64 and extend its Import Directory with real Win32 imports.
+  std::vector<uint8_t> placeholder_code = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3};
+  std::vector<uint8_t> rdata = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  auto base_pe = build_minimal_pe64(placeholder_code, rdata);
+
+  karyo::PatchExtras add_extras;
+  add_extras.add_imports["KERNEL32.dll"] = {"GetTickCount", "Sleep"};
+  add_extras.add_imports["USER32.dll"] = {"MessageBoxA"};
+  auto [rep1, pe_with_imports] = karyo::PEPatcher::patch_pe_to_memory(base_pe, {}, {}, {}, add_extras);
+  ASSERT_TRUE(rep1.import_iat_vas.contains("GetTickCount"));
+  ASSERT_TRUE(rep1.import_iat_vas.contains("Sleep"));
+  ASSERT_TRUE(rep1.import_iat_vas.contains("MessageBoxA"));
+
+  const karyo::VA entry_va = 0x140001000ULL;
+  const karyo::VA gtc_iat_va = rep1.import_iat_vas.at("GetTickCount");
+  const int32_t disp32 = static_cast<int32_t>(static_cast<int64_t>(gtc_iat_va) - static_cast<int64_t>(entry_va + 6));
+  std::vector<uint8_t> call_code = {
+      0xFF,
+      0x15,
+      static_cast<uint8_t>(disp32 & 0xFF),
+      static_cast<uint8_t>((disp32 >> 8) & 0xFF),
+      static_cast<uint8_t>((disp32 >> 16) & 0xFF),
+      static_cast<uint8_t>((disp32 >> 24) & 0xFF),
+      0xC3,
+  };
+
+  karyo::PatchExtras patch_code_extras;
+  patch_code_extras.raw_patches.emplace_back(entry_va, call_code);
+  auto [rep2, final_pe] = karyo::PEPatcher::patch_pe_to_memory(pe_with_imports, {}, {}, {}, patch_code_extras);
+  (void)rep2;
+
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / "karyo_iat_binding_char_test";
+  fs::remove_all(tmp_dir);
+  fs::create_directories(tmp_dir);
+  const fs::path pe_path = tmp_dir / "iat_test.exe";
+  const fs::path ws_dir = tmp_dir / "ws";
+  {
+    std::ofstream ofs(pe_path, std::ios::binary);
+    ASSERT_TRUE(ofs.good());
+    ofs.write(reinterpret_cast<const char*>(final_pe.data()), static_cast<std::streamsize>(final_pe.size()));
+  }
+
+  auto proj = karyo::Project::create(pe_path.string(), ws_dir.string(), false);
+  ASSERT_NE(proj, nullptr);
+
+  // 1. Verify PEImage imports and synthetic IAT slot overlay entries.
+  const auto& imps = proj->image().imports();
+  ASSERT_EQ(imps.size(), 3u);
+  for (size_t i = 0; i < imps.size(); ++i) {
+    const karyo::VA expected_synth = karyo::PEImage::kSyntheticImportBase + i * karyo::PEImage::kSyntheticImportStride;
+    auto slot_val = proj->image().base_overlay().read_const_uint(imps[i].iat_va, 8);
+    ASSERT_TRUE(slot_val.has_value());
+    EXPECT_EQ(slot_val.value(), expected_synth);
+    EXPECT_TRUE(proj->image().base_overlay().is_constant(imps[i].iat_va, 8));
+  }
+  auto looked_up = proj->image().lookup_import(gtc_iat_va);
+  ASSERT_TRUE(looked_up.has_value());
+  EXPECT_EQ(looked_up->dll, "KERNEL32.dll");
+  EXPECT_EQ(looked_up->name, "GetTickCount");
+
+  // 2. Verify Project::lift_function resolves the IAT call to GetTickCount.
+  auto lifted = proj->lift_function(entry_va);
+  ASSERT_NE(lifted, nullptr);
+  const std::string lifted_ir = lifted->to_ir_string();
+  EXPECT_NE(lifted_ir.find("GetTickCount"), std::string::npos) << lifted_ir;
+
+  // 3. Verify ConcolicExplorer resolves the same IAT call consistently to GetTickCount.
+  karyo::ConcolicOptions copts;
+  copts.entry_va = entry_va;
+  copts.num_args = 0;
+  auto crep = proj->explore_concolic(copts);
+  ASSERT_NE(crep.module, nullptr);
+  const std::string concolic_ir = crep.module->to_ir_string();
+  EXPECT_NE(concolic_ir.find("GetTickCount"), std::string::npos) << concolic_ir;
+
+  // 4. Verify populate_iat_bindings directly populates both maps identically for PE64.
+  karyo::LiftOptions lift_opts;
+  karyo::populate_iat_bindings(proj->image(), lift_opts);
+  ASSERT_EQ(lift_opts.synth_imports.size(), 3u);
+  ASSERT_EQ(lift_opts.iat_imports.size(), 3u);
+  for (size_t i = 0; i < imps.size(); ++i) {
+    const karyo::VA expected_synth = karyo::PEImage::kSyntheticImportBase + i * karyo::PEImage::kSyntheticImportStride;
+    ASSERT_TRUE(lift_opts.synth_imports.contains(expected_synth));
+    ASSERT_TRUE(lift_opts.iat_imports.contains(imps[i].iat_va));
+    const auto& sb = lift_opts.synth_imports.at(expected_synth);
+    const auto& ib = lift_opts.iat_imports.at(imps[i].iat_va);
+    EXPECT_EQ(sb.dll, imps[i].dll);
+    EXPECT_EQ(sb.name, imps[i].name);
+    EXPECT_EQ(sb.iat_va, imps[i].iat_va);
+    EXPECT_EQ(sb.synth_va, expected_synth);
+    EXPECT_EQ(sb.stdcall_bytes, 0u);
+    EXPECT_EQ(ib.dll, sb.dll);
+    EXPECT_EQ(ib.name, sb.name);
+    EXPECT_EQ(ib.iat_va, sb.iat_va);
+    EXPECT_EQ(ib.synth_va, sb.synth_va);
+    EXPECT_EQ(ib.stdcall_bytes, 0u);
+  }
+
+  fs::remove_all(tmp_dir);
+}
+
+TEST(PEImageTest, PopulateIATBindingsComputesX86StdcallBytes) {
+  // Build a minimal valid Windows PE32 (x86) binary and add Win32 imports with known stdcall arities.
+  std::vector<uint8_t> pe(0x1000, 0);
+  auto write_u16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+  auto write_u32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  write_u32(0x3C, 0x80);
+  size_t nt = 0x80;
+  pe[nt + 0] = 'P';
+  pe[nt + 1] = 'E';
+  size_t coff = nt + 4;
+  write_u16(coff + 0, 0x014C);   // Machine = I386
+  write_u16(coff + 2, 1);        // NumberOfSections = 1 (.text)
+  write_u16(coff + 16, 0xE0);    // SizeOfOptionalHeader = 224
+  write_u16(coff + 18, 0x0102);  // EXECUTABLE_IMAGE | 32BIT_MACHINE
+
+  size_t opt = coff + 20;
+  write_u16(opt + 0, 0x010B);       // Magic = PE32
+  write_u32(opt + 16, 0x1000);      // AddressOfEntryPoint
+  write_u32(opt + 28, 0x00400000);  // ImageBase
+  write_u32(opt + 32, 0x1000);      // SectionAlignment
+  write_u32(opt + 36, 0x200);       // FileAlignment
+  write_u16(opt + 40, 6);           // MajorOperatingSystemVersion
+  write_u16(opt + 48, 6);           // MajorSubsystemVersion
+  write_u32(opt + 56, 0x2000);      // SizeOfImage
+  write_u32(opt + 60, 0x200);       // SizeOfHeaders
+  write_u16(opt + 68, 3);           // Subsystem = CUI
+  write_u32(opt + 92, 16);          // NumberOfRvaAndSizes
+
+  size_t sec = opt + 0xE0;
+  std::memcpy(pe.data() + sec, ".text", 5);
+  write_u32(sec + 8, 1);
+  write_u32(sec + 12, 0x1000);
+  write_u32(sec + 16, 0x200);
+  write_u32(sec + 20, 0x200);
+  write_u32(sec + 36, 0x60000020);
+  pe[0x200] = 0xC3;  // ret
+
+  karyo::PatchExtras extras;
+  extras.add_imports["KERNEL32.dll"] = {"GetTickCount", "Sleep"};
+  extras.add_imports["USER32.dll"] = {"MessageBoxA"};
+  auto [rep, pe_with_imports] = karyo::PEPatcher::patch_pe_to_memory(pe, {}, {}, {}, extras);
+  ASSERT_TRUE(rep.import_iat_vas.contains("MessageBoxA"));
+
+  auto img = karyo::PEImage::load_bytes(pe_with_imports, "synthetic_x86.exe");
+  ASSERT_NE(img, nullptr);
+  ASSERT_EQ(img->arch(), karyo::Arch::X86);
+
+  std::unordered_map<karyo::VA, karyo::IATImportBinding> synth_map;
+  std::unordered_map<karyo::VA, karyo::IATImportBinding> iat_map;
+  karyo::populate_iat_bindings(*img, synth_map, iat_map);
+
+  ASSERT_EQ(synth_map.size(), 3u);
+  ASSERT_EQ(iat_map.size(), 3u);
+  EXPECT_EQ(iat_map.at(rep.import_iat_vas.at("GetTickCount")).stdcall_bytes, 0u);
+  EXPECT_EQ(iat_map.at(rep.import_iat_vas.at("Sleep")).stdcall_bytes, 4u);
+  EXPECT_EQ(iat_map.at(rep.import_iat_vas.at("MessageBoxA")).stdcall_bytes, 16u);
 }

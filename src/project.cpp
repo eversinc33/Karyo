@@ -1,28 +1,12 @@
 #include <karyo/project.hpp>
 
+#include <karyo/iat_binding.hpp>
+
 #include <algorithm>
 #include <sstream>
 #include <stdexcept>
 
 namespace karyo {
-
-namespace {
-
-void populate_iat_bindings(const PEImage& img, LiftOptions& opts) {
-  const auto& imps = img.imports();
-  for (size_t i = 0; i < imps.size(); ++i) {
-    IATImportBinding b;
-    b.dll = imps[i].dll;
-    b.name = imps[i].name;
-    b.iat_va = imps[i].iat_va;
-    b.synth_va = PEImage::kSyntheticImportBase + i * PEImage::kSyntheticImportStride;
-    b.stdcall_bytes = (img.arch() == Arch::X86) ? win32_stdcall_pop_bytes(imps[i].name) : 0;
-    opts.synth_imports[b.synth_va] = b;
-    opts.iat_imports[b.iat_va] = std::move(b);
-  }
-}
-
-}  // namespace
 
 std::unique_ptr<Project> Project::create(const std::string& binary_path, const std::string& workspace_dir,
                                          bool discover_functions) {
