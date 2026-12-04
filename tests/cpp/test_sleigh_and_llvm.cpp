@@ -1,13 +1,19 @@
 #include <gtest/gtest.h>
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/disasm.hpp>
+#include <karyo/emulator.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pcode_lowering.hpp>
+#include <karyo/pe_image.hpp>
+#include <karyo/pe_patcher.hpp>
 #include <karyo/sleigh_engine.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
+
+#include <array>
+#include <cstring>
 
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
@@ -1017,5 +1023,427 @@ TEST(SleighLLVMTest, UnsupportedPCodeOpcodeThrowsInsteadOfEmittingSilentIntrinsi
     EXPECT_TRUE(threw) << "Expected throw for opcode " << tc.expected_opcode;
     EXPECT_NE(what.find(tc.expected_opcode), std::string::npos) << "Exception missing opcode name: " << what;
     EXPECT_NE(what.find("140001003"), std::string::npos) << "Exception missing instruction VA: " << what;
+  }
+}
+
+namespace {
+
+std::vector<uint8_t> build_regression_pe32(const std::vector<uint8_t>& text_code) {
+  constexpr uint32_t kTextRawOff = 0x200;
+  constexpr uint32_t kTextSize = 0x1000;
+  constexpr uint32_t kRdataRawOff = kTextRawOff + kTextSize;
+  constexpr uint32_t kRdataSize = 0x200;
+  constexpr uint32_t kDataRawOff = kRdataRawOff + kRdataSize;
+  constexpr uint32_t kDataSize = 0x200;
+  std::vector<uint8_t> pe(kDataRawOff + kDataSize, 0);
+
+  auto wr16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+  auto wr32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  wr32(0x3C, 0x80);
+
+  size_t off = 0x80;
+  pe[off + 0] = 'P';
+  pe[off + 1] = 'E';
+  wr16(off + 4, 0x014C);  // I386
+  wr16(off + 6, 3);       // .text + .rdata + .data
+  wr16(off + 20, 0xE0);
+  wr16(off + 22, 0x0102);
+
+  size_t opt = off + 24;
+  wr16(opt + 0, 0x010B);
+  wr32(opt + 4, kTextSize);
+  wr32(opt + 16, 0x1000);
+  wr32(opt + 20, 0x1000);
+  wr32(opt + 24, 0x2000);
+  wr32(opt + 28, 0x00400000U);
+  wr32(opt + 32, 0x1000);
+  wr32(opt + 36, 0x200);
+  wr16(opt + 40, 6);
+  wr16(opt + 48, 6);
+  wr32(opt + 56, 0x4000);
+  wr32(opt + 60, 0x200);
+  wr16(opt + 68, 3);
+  wr32(opt + 72, 0x100000);
+  wr32(opt + 76, 0x1000);
+  wr32(opt + 80, 0x100000);
+  wr32(opt + 84, 0x1000);
+  wr32(opt + 92, 16);
+
+  size_t sh = opt + 0xE0;
+  std::memcpy(pe.data() + sh, ".text", 5);
+  wr32(sh + 8, kTextSize);
+  wr32(sh + 12, 0x1000);
+  wr32(sh + 16, kTextSize);
+  wr32(sh + 20, kTextRawOff);
+  wr32(sh + 36, 0x60000020);
+
+  size_t sh2 = sh + 40;
+  std::memcpy(pe.data() + sh2, ".rdata", 6);
+  wr32(sh2 + 8, kRdataSize);
+  wr32(sh2 + 12, 0x2000);
+  wr32(sh2 + 16, kRdataSize);
+  wr32(sh2 + 20, kRdataRawOff);
+  wr32(sh2 + 36, 0x40000040);
+
+  size_t sh3 = sh2 + 40;
+  std::memcpy(pe.data() + sh3, ".data", 5);
+  wr32(sh3 + 8, kDataSize);
+  wr32(sh3 + 12, 0x3000);
+  wr32(sh3 + 16, kDataSize);
+  wr32(sh3 + 20, kDataRawOff);
+  wr32(sh3 + 36, 0xC0000040);
+
+  std::memset(pe.data() + kTextRawOff, 0xCC, kTextSize);
+  std::memcpy(pe.data() + kTextRawOff, text_code.data(), text_code.size());
+  for (uint32_t i = 0; i < kRdataSize; ++i) {
+    pe[kRdataRawOff + i] = static_cast<uint8_t>((i * 73u + 19u) ^ (i >> 2));
+  }
+  for (uint32_t i = 0; i < kDataSize; ++i) {
+    pe[kDataRawOff + i] = static_cast<uint8_t>((i * 37u + 0xA5u) ^ (i >> 1));
+  }
+  return pe;
+}
+
+std::vector<uint8_t> build_regression_pe64(const std::vector<uint8_t>& text_code) {
+  constexpr uint32_t kTextRawOff = 0x200;
+  constexpr uint32_t kTextSize = 0x1000;
+  constexpr uint32_t kRdataRawOff = kTextRawOff + kTextSize;
+  constexpr uint32_t kRdataSize = 0x200;
+  constexpr uint32_t kDataRawOff = kRdataRawOff + kRdataSize;
+  constexpr uint32_t kDataSize = 0x200;
+  std::vector<uint8_t> pe(kDataRawOff + kDataSize, 0);
+
+  auto wr16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+  auto wr32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+  auto wr64 = [&](size_t off, uint64_t v) { std::memcpy(pe.data() + off, &v, 8); };
+
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  wr32(0x3C, 0x80);
+
+  size_t off = 0x80;
+  pe[off + 0] = 'P';
+  pe[off + 1] = 'E';
+  wr16(off + 4, 0x8664);  // AMD64
+  wr16(off + 6, 3);       // .text + .rdata + .data
+  wr16(off + 20, 0xF0);
+  wr16(off + 22, 0x0022);
+
+  size_t opt = off + 24;
+  wr16(opt + 0, 0x020B);
+  wr32(opt + 4, kTextSize);
+  wr32(opt + 16, 0x1000);
+  wr32(opt + 20, 0x1000);
+  wr64(opt + 24, 0x140000000ULL);
+  wr32(opt + 32, 0x1000);
+  wr32(opt + 36, 0x200);
+  wr16(opt + 40, 6);
+  wr16(opt + 48, 6);
+  wr32(opt + 56, 0x4000);
+  wr32(opt + 60, 0x200);
+  wr16(opt + 68, 3);
+  wr64(opt + 72, 0x100000);
+  wr64(opt + 80, 0x1000);
+  wr64(opt + 88, 0x100000);
+  wr64(opt + 96, 0x1000);
+  wr32(opt + 108, 16);
+
+  size_t sh = opt + 0xF0;
+  std::memcpy(pe.data() + sh, ".text", 5);
+  wr32(sh + 8, kTextSize);
+  wr32(sh + 12, 0x1000);
+  wr32(sh + 16, kTextSize);
+  wr32(sh + 20, kTextRawOff);
+  wr32(sh + 36, 0x60000020);
+
+  size_t sh2 = sh + 40;
+  std::memcpy(pe.data() + sh2, ".rdata", 6);
+  wr32(sh2 + 8, kRdataSize);
+  wr32(sh2 + 12, 0x2000);
+  wr32(sh2 + 16, kRdataSize);
+  wr32(sh2 + 20, kRdataRawOff);
+  wr32(sh2 + 36, 0x40000040);
+
+  size_t sh3 = sh2 + 40;
+  std::memcpy(pe.data() + sh3, ".data", 5);
+  wr32(sh3 + 8, kDataSize);
+  wr32(sh3 + 12, 0x3000);
+  wr32(sh3 + 16, kDataSize);
+  wr32(sh3 + 20, kDataRawOff);
+  wr32(sh3 + 36, 0xC0000040);
+
+  std::memset(pe.data() + kTextRawOff, 0xCC, kTextSize);
+  std::memcpy(pe.data() + kTextRawOff, text_code.data(), text_code.size());
+  for (uint32_t i = 0; i < kRdataSize; ++i) {
+    pe[kRdataRawOff + i] = static_cast<uint8_t>((i * 73u + 19u) ^ (i >> 2));
+  }
+  for (uint32_t i = 0; i < kDataSize; ++i) {
+    pe[kDataRawOff + i] = static_cast<uint8_t>((i * 37u + 0xA5u) ^ (i >> 1));
+  }
+  return pe;
+}
+
+}  // namespace
+
+TEST(SleighLLVMTest, FuzzCrashX86LifterDataMemParity) {
+  // Exact x86 function from fuzz_crashes_x86/bug_0001_lifter_data_mem_mismatch.txt:
+  // reads 3 cdecl stack args ([esp+4], [esp+8], [esp+0xC]), runs cvtsi2ss/ucomiss/setnb,
+  // and updates .data at 0x00403018.
+  const std::vector<uint8_t> code = {
+      0x8b, 0x44, 0x24, 0x04, 0x8b, 0x4c, 0x24, 0x08, 0x8b, 0x54, 0x24, 0x0c, 0x39, 0xc8, 0x83, 0xe2, 0x08, 0x66, 0x89,
+      0xd1, 0x09, 0xc1, 0xf3, 0x0f, 0x2a, 0xc0, 0xf3, 0x0f, 0x2a, 0xc9, 0x0f, 0x2e, 0xc1, 0x0f, 0x93, 0xc1, 0x0f, 0xb6,
+      0xc9, 0x31, 0xc8, 0xba, 0x18, 0x30, 0x40, 0x00, 0x33, 0x02, 0x01, 0x0a, 0x33, 0x02, 0x31, 0xc8, 0x01, 0xd0, 0xc3,
+  };
+  constexpr karyo::VA kEntryVa = 0x00401000ULL;
+  constexpr karyo::VA kDataVa = 0x00403000ULL;
+
+  const auto orig_pe_bytes = build_regression_pe32(code);
+  auto orig_img = karyo::PEImage::load_bytes(orig_pe_bytes, "fuzz_x86_orig.exe");
+
+  karyo::Disassembler dis(karyo::Arch::X86);
+  karyo::LLVMLifter lifter(karyo::Arch::X86);
+  auto cfg = dis.build_cfg(orig_img->base_overlay(), kEntryVa, {}, 128);
+  karyo::LiftOptions lopts;
+  lopts.opt_pipeline =
+      "stack_promote,function(mem2reg,instcombine),overlay_fold,partial_reg_cleanup,mba_simplify,default<O2>";
+  auto mod = lifter.lift_cfg(cfg, orig_img->base_overlay(), "fuzz_fn", lopts);
+  std::string verr;
+  ASSERT_TRUE(mod->verify(&verr)) << verr;
+  // Caller-frame accesses via @llvm.addressofreturnaddress() must remain in addrspace(0),
+  // never cast to target PE virtual memory addrspace(1).
+  {
+    const std::string ir = mod->to_ir_string();
+    EXPECT_EQ(ir.find("to ptr addrspace(1),"), std::string::npos)
+        << "Caller-frame pointer should stay in addrspace(0), not addrspace(1):\n"
+        << ir;
+  }
+
+  karyo::FunctionPatchSpec spec;
+  spec.original_va = kEntryVa;
+  spec.symbol_name = "fuzz_fn";
+  spec.coff_object = mod->emit_coff_object();
+  auto [rep, patched_pe_bytes] = karyo::PEPatcher::patch_pe_to_memory(orig_pe_bytes, {spec});
+  auto patched_img = karyo::PEImage::load_bytes(patched_pe_bytes, "fuzz_x86_patched.exe");
+
+  const std::vector<std::array<uint64_t, 4>> inputs = {
+      {0, 0, 0, 0},
+      {1, 1, 1, 1},
+      {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL, 0x8000000000000000ULL, 0x7FFFFFFFFFFFFFFFULL},
+      {0x0123456789ABCDEFULL, 0, 0xFEDCBA9876543210ULL, 7},
+      {0xDEADBEEFCAFEBABEULL, 8, 0x00000000FFFFFFFFULL, 16},
+      {0x8000000000000001ULL, 31, 0x00FF00FF00FF00FFULL, 63},
+      {0x5555555555555555ULL, 64, 0xAAAAAAAAAAAAAAAAULL, 0xFF},
+  };
+
+  karyo::MicroEmulator emu(karyo::Arch::X86);
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    karyo::EmulationOptions eopts;
+    eopts.max_insns = 65536;
+    eopts.record_trace = false;
+    eopts.stub_iat = false;
+    eopts.snapshot_ranges = {{kDataVa, 64}};
+    eopts.stack_args = {inputs[i][0] & 0xFFFFFFFFULL, inputs[i][1] & 0xFFFFFFFFULL, inputs[i][2] & 0xFFFFFFFFULL};
+    eopts.initial_regs["EBX"] = 0x11223344ULL;
+    eopts.initial_regs["EBP"] = 0x55667788ULL;
+    eopts.initial_regs["ESI"] = 0x99AABBCCULL;
+    eopts.initial_regs["EDI"] = 0xDDEEFF01ULL;
+
+    auto orig_res = emu.emulate(*orig_img, kEntryVa, nullptr, eopts);
+    ASSERT_TRUE(orig_res.halted_cleanly) << "orig failed on input #" << i << ": " << orig_res.error;
+    auto patched_res = emu.emulate(*patched_img, kEntryVa, nullptr, eopts);
+    ASSERT_TRUE(patched_res.halted_cleanly)
+        << "patched failed on input #" << i << ": " << patched_res.error << "\nIR:\n"
+        << mod->to_ir_string();
+
+    ASSERT_TRUE(orig_res.final_regs.contains("eax"));
+    ASSERT_TRUE(patched_res.final_regs.contains("eax"));
+    EXPECT_EQ(patched_res.final_regs.at("eax") & 0xFFFFFFFFULL, orig_res.final_regs.at("eax") & 0xFFFFFFFFULL)
+        << "EAX mismatch on input #" << i << "\nIR:\n"
+        << mod->to_ir_string();
+    EXPECT_EQ(patched_res.final_regs.at("esp") & 0xFFFFFFFFULL, orig_res.final_regs.at("esp") & 0xFFFFFFFFULL)
+        << "ESP mismatch on input #" << i;
+    for (const char* rn : {"ebx", "ebp", "esi", "edi"}) {
+      EXPECT_EQ(patched_res.final_regs.at(rn) & 0xFFFFFFFFULL, orig_res.final_regs.at(rn) & 0xFFFFFFFFULL)
+          << rn << " mismatch on input #" << i;
+    }
+    ASSERT_TRUE(orig_res.snapshots.contains(kDataVa));
+    ASSERT_TRUE(patched_res.snapshots.contains(kDataVa));
+    EXPECT_EQ(patched_res.snapshots.at(kDataVa), orig_res.snapshots.at(kDataVa))
+        << ".data 64-byte snapshot mismatch on input #" << i << "\nIR:\n"
+        << mod->to_ir_string();
+  }
+}
+
+TEST(SleighLLVMTest, FuzzCrashX64ConcolicRepStosbDataMemParity) {
+  // Exact x86-64 function from fuzz_crashes_x64/bug_0001_concolic_data_mem_mismatch.txt:
+  // writes local stack slots, runs `rep stosb` over [rsp+0..rsp+rcx-1], reads [rsp+6] in a
+  // diamond Jcc, shifts edx by cl, and updates .data at 0x140003008.
+  const std::vector<uint8_t> code = {
+      0x48, 0x83, 0xec, 0x40, 0x48, 0x89, 0x0c, 0x24, 0x48, 0x89, 0x54, 0x24, 0x08, 0x4c, 0x89, 0x44, 0x24, 0x10, 0x4c,
+      0x89, 0x4c, 0x24, 0x18, 0x48, 0x89, 0x4c, 0x24, 0x20, 0x48, 0x89, 0x54, 0x24, 0x28, 0x4c, 0x89, 0x44, 0x24, 0x30,
+      0x4c, 0x89, 0x4c, 0x24, 0x38, 0x48, 0x89, 0xc8, 0x49, 0x89, 0xd2, 0x4d, 0x89, 0xc3, 0x48, 0x39, 0xd1, 0x57, 0x48,
+      0x8d, 0x7c, 0x24, 0x08, 0x48, 0x83, 0xe1, 0x0f, 0xfc, 0xf3, 0xaa, 0x5f, 0x48, 0x39, 0xd0, 0x7b, 0x0e, 0x03, 0x44,
+      0x24, 0x06, 0x0f, 0xba, 0xe0, 0x0b, 0x49, 0x83, 0xfa, 0x80, 0xeb, 0x05, 0x66, 0x33, 0x4c, 0x24, 0x06, 0xd3, 0xca,
+      0x49, 0xba, 0x08, 0x30, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x49, 0x33, 0x02, 0x49, 0x01, 0x12, 0x4d, 0x8b, 0x1a,
+      0x4c, 0x31, 0xd8, 0x48, 0x31, 0xc8, 0x48, 0x01, 0xd0, 0x4c, 0x31, 0xc0, 0x4c, 0x01, 0xc8, 0x4c, 0x31, 0xd0, 0x4c,
+      0x01, 0xd8, 0x48, 0x33, 0x04, 0x24, 0x48, 0x03, 0x44, 0x24, 0x10, 0x48, 0x83, 0xc4, 0x40, 0xc3,
+  };
+  constexpr karyo::VA kEntryVa = 0x140001000ULL;
+  constexpr karyo::VA kDataVa = 0x140003000ULL;
+
+  const auto orig_pe_bytes = build_regression_pe64(code);
+  auto orig_img = karyo::PEImage::load_bytes(orig_pe_bytes, "fuzz_x64_orig.exe");
+
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  karyo::ConcolicExplorer explorer(*orig_img, dis, lifter.sleigh());
+  karyo::ConcolicOptions copts;
+  copts.entry_va = kEntryVa;
+  copts.func_name = "fuzz_fn";
+  copts.optimize = true;
+  copts.max_nodes = 256;
+  copts.num_args = 4;
+  copts.symbolic_regs = {"RCX", "RDX", "R8", "R9"};
+
+  auto concolic_rep = explorer.explore(orig_img->base_overlay(), copts);
+  ASSERT_NE(concolic_rep.module, nullptr);
+  std::string verr;
+  ASSERT_TRUE(concolic_rep.module->verify(&verr)) << verr;
+
+  karyo::FunctionPatchSpec spec;
+  spec.original_va = kEntryVa;
+  spec.symbol_name = "fuzz_fn";
+  spec.coff_object = concolic_rep.module->emit_coff_object();
+  auto [rep, patched_pe_bytes] = karyo::PEPatcher::patch_pe_to_memory(orig_pe_bytes, {spec});
+  auto patched_img = karyo::PEImage::load_bytes(patched_pe_bytes, "fuzz_x64_patched.exe");
+
+  const std::vector<std::array<uint64_t, 4>> inputs = {
+      {0, 0, 0, 0},
+      {1, 1, 1, 1},
+      {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL, 0x8000000000000000ULL, 0x7FFFFFFFFFFFFFFFULL},
+      {0x0123456789ABCDEFULL, 0, 0xFEDCBA9876543210ULL, 7},
+      {0xDEADBEEFCAFEBABEULL, 8, 0x00000000FFFFFFFFULL, 16},
+      {0x8000000000000001ULL, 31, 0x00FF00FF00FF00FFULL, 63},
+      {0x5555555555555555ULL, 64, 0xAAAAAAAAAAAAAAAAULL, 0xFF},
+  };
+
+  karyo::MicroEmulator emu(karyo::Arch::X86_64);
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    karyo::EmulationOptions eopts;
+    eopts.max_insns = 65536;
+    eopts.record_trace = false;
+    eopts.stub_iat = false;
+    eopts.snapshot_ranges = {{kDataVa, 64}};
+    eopts.initial_regs["RCX"] = inputs[i][0];
+    eopts.initial_regs["RDX"] = inputs[i][1];
+    eopts.initial_regs["R8"] = inputs[i][2];
+    eopts.initial_regs["R9"] = inputs[i][3];
+    eopts.initial_regs["RBX"] = 0x1111222233334444ULL;
+    eopts.initial_regs["RBP"] = 0x5555666677778888ULL;
+    eopts.initial_regs["RSI"] = 0x9999AAAABBBBCCCCULL;
+    eopts.initial_regs["RDI"] = 0xDDDDEEEEFFFF0001ULL;
+    eopts.initial_regs["R12"] = 0x1212121234343434ULL;
+    eopts.initial_regs["R13"] = 0x5656565678787878ULL;
+    eopts.initial_regs["R14"] = 0x9A9A9A9ABCBCBCBCULL;
+    eopts.initial_regs["R15"] = 0xDEDEDEDEF0F0F0F0ULL;
+
+    auto orig_res = emu.emulate(*orig_img, kEntryVa, nullptr, eopts);
+    ASSERT_TRUE(orig_res.halted_cleanly) << "orig failed on input #" << i << ": " << orig_res.error;
+    auto patched_res = emu.emulate(*patched_img, kEntryVa, nullptr, eopts);
+    ASSERT_TRUE(patched_res.halted_cleanly)
+        << "patched failed on input #" << i << ": " << patched_res.error << "\nIR:\n"
+        << concolic_rep.module->to_ir_string();
+
+    ASSERT_TRUE(orig_res.final_regs.contains("rax"));
+    ASSERT_TRUE(patched_res.final_regs.contains("rax"));
+    EXPECT_EQ(patched_res.final_regs.at("rax"), orig_res.final_regs.at("rax"))
+        << "RAX mismatch on input #" << i << "\nIR:\n"
+        << concolic_rep.module->to_ir_string();
+    EXPECT_EQ(patched_res.final_regs.at("rsp"), orig_res.final_regs.at("rsp")) << "RSP mismatch on input #" << i;
+    for (const char* rn : {"rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"}) {
+      EXPECT_EQ(patched_res.final_regs.at(rn), orig_res.final_regs.at(rn)) << rn << " mismatch on input #" << i;
+    }
+    ASSERT_TRUE(orig_res.snapshots.contains(kDataVa));
+    ASSERT_TRUE(patched_res.snapshots.contains(kDataVa));
+    EXPECT_EQ(patched_res.snapshots.at(kDataVa), orig_res.snapshots.at(kDataVa))
+        << ".data 64-byte snapshot mismatch on input #" << i << "\nIR:\n"
+        << concolic_rep.module->to_ir_string();
+  }
+}
+
+TEST(SleighLLVMTest, ConcolicDynamicStackStoreNoCrossSpaceAliasing) {
+  // x86-64 function with a local stack slot written statically, then overwritten via a dynamic
+  // register index (`[rsp + rdx]`, inputs 0..7) that must alias the same stack frame and NOT split
+  // across `%karyo_cstack` (addrspace(0)) and a separate `%karyo_local_frame` (addrspace(1)):
+  //   sub rsp, 0x40               ; 48 83 ec 40
+  //   mov [rsp], rcx              ; 48 89 0c 24
+  //   mov [rsp + rdx], r8b        ; 44 88 04 14
+  //   mov rax, [rsp]              ; 48 8b 04 24
+  //   add rsp, 0x40               ; 48 83 c4 40
+  //   ret                         ; c3
+  const std::vector<uint8_t> code = {
+      0x48, 0x83, 0xec, 0x40, 0x48, 0x89, 0x0c, 0x24, 0x44, 0x88, 0x04,
+      0x14, 0x48, 0x8b, 0x04, 0x24, 0x48, 0x83, 0xc4, 0x40, 0xc3,
+  };
+  constexpr karyo::VA kEntryVa = 0x140001000ULL;
+
+  const auto orig_pe_bytes = build_regression_pe64(code);
+  auto orig_img = karyo::PEImage::load_bytes(orig_pe_bytes, "dyn_stk_orig.exe");
+
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  karyo::ConcolicExplorer explorer(*orig_img, dis, lifter.sleigh());
+  karyo::ConcolicOptions copts;
+  copts.entry_va = kEntryVa;
+  copts.func_name = "dyn_stk_fn";
+  copts.optimize = true;
+  copts.max_nodes = 128;
+  copts.num_args = 4;
+  copts.symbolic_regs = {"RCX", "RDX", "R8", "R9"};
+
+  auto concolic_rep = explorer.explore(orig_img->base_overlay(), copts);
+  ASSERT_NE(concolic_rep.module, nullptr);
+  std::string verr;
+  ASSERT_TRUE(concolic_rep.module->verify(&verr)) << verr;
+
+  // Must not leave a separate %karyo_local_frame cast into addrspace(1).
+  const std::string ir = concolic_rep.module->to_ir_string();
+  EXPECT_EQ(ir.find("local_frame_base"), std::string::npos) << "Unexpected cross-space local_frame_base in IR:\n" << ir;
+
+  karyo::FunctionPatchSpec spec;
+  spec.original_va = kEntryVa;
+  spec.symbol_name = "dyn_stk_fn";
+  spec.coff_object = concolic_rep.module->emit_coff_object();
+  auto [rep, patched_pe_bytes] = karyo::PEPatcher::patch_pe_to_memory(orig_pe_bytes, {spec});
+  auto patched_img = karyo::PEImage::load_bytes(patched_pe_bytes, "dyn_stk_patched.exe");
+
+  const std::vector<std::array<uint64_t, 4>> inputs = {
+      {0x1122334455667788ULL, 0, 0xAA, 0},
+      {0x1122334455667788ULL, 1, 0xBB, 0},
+      {0x1122334455667788ULL, 3, 0xCC, 0},
+      {0x1122334455667788ULL, 7, 0xDD, 0},
+  };
+
+  karyo::MicroEmulator emu(karyo::Arch::X86_64);
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    karyo::EmulationOptions eopts;
+    eopts.max_insns = 65536;
+    eopts.record_trace = false;
+    eopts.stub_iat = false;
+    eopts.initial_regs["RCX"] = inputs[i][0];
+    eopts.initial_regs["RDX"] = inputs[i][1];
+    eopts.initial_regs["R8"] = inputs[i][2];
+    eopts.initial_regs["R9"] = inputs[i][3];
+
+    auto orig_res = emu.emulate(*orig_img, kEntryVa, nullptr, eopts);
+    ASSERT_TRUE(orig_res.halted_cleanly) << orig_res.error;
+    auto patched_res = emu.emulate(*patched_img, kEntryVa, nullptr, eopts);
+    ASSERT_TRUE(patched_res.halted_cleanly) << patched_res.error << "\nIR:\n" << ir;
+    EXPECT_EQ(patched_res.final_regs.at("rax"), orig_res.final_regs.at("rax"))
+        << "RAX mismatch on input #" << i << " (stale stack load across dynamic store!)\nIR:\n"
+        << ir;
   }
 }

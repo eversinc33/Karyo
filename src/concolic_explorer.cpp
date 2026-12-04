@@ -4031,7 +4031,7 @@ class ExplorerSession {
             llvm::Value* base_p = ir.CreateCall(fn_aora, {});
             llvm::Value* base_i = ir.CreatePtrToInt(base_p, iptr_ty);
             llvm::Value* arg_i = ir.CreateAdd(base_i, llvm::ConstantInt::get(iptr_ty, va - opts_.stack_top));
-            llvm::Value* arg_p = ir.CreateIntToPtr(arg_i, llvm::PointerType::get(*ctx_, kTargetAS));
+            llvm::Value* arg_p = ir.CreateIntToPtr(arg_i, llvm::PointerType::get(*ctx_, 0));
             return SymVal{ir.CreateLoad(ty, arg_p), std::nullopt, recon_tv, pmask, pbytes, iat_slot};
           }
           // TEB segment load (`gs:[off]` on x64, `fs:[off]` on x86)
@@ -4113,7 +4113,7 @@ class ExplorerSession {
                                                                         {llvm::PointerType::get(*ctx_, 0)});
               llvm::Value* sp_base = ir.CreatePtrToInt(ir.CreateCall(fn_aora, {}), iptr_ty);
               llvm::Value* arg_addr = ir.CreateAdd(sp_base, llvm::ConstantInt::get(iptr_ty, va - opts_.stack_top));
-              llvm::Value* arg_ptr = ir.CreateIntToPtr(arg_addr, llvm::PointerType::get(*ctx_, kTargetAS));
+              llvm::Value* arg_ptr = ir.CreateIntToPtr(arg_addr, llvm::PointerType::get(*ctx_, 0));
               ir.CreateAlignedStore(val_sv.ir, arg_ptr, llvm::Align(1));
               return;
             }
@@ -5861,14 +5861,34 @@ class ExplorerSession {
       }
 
       if (!live_stack_vas.empty()) {
-        VA frame_lo = (*live_stack_vas.begin()) & ~0xFULL;
-        VA frame_hi = ((*live_stack_vas.rbegin()) + 64ULL + 0xFULL) & ~0xFULL;
-        uint64_t frame_sz = frame_hi - frame_lo;
+        auto* ptr0_ty = llvm::PointerType::get(*ctx_, 0);
+        llvm::AllocaInst* frame_alloca = nullptr;
+        VA frame_lo = 0;
+
+        // Reuse the live stack arena alloca whenever it covers all surviving synthetic stack VAs
+        // so stack accesses are never split across two distinct allocas.
+        if (stack_alloca_idx_ >= 0) {
+          if (auto* live_stk = live_arena_alloca(static_cast<size_t>(stack_alloca_idx_))) {
+            VA arena_lo = arenas_[stack_alloca_idx_].base_va;
+            VA arena_hi = arena_lo + arenas_[stack_alloca_idx_].size;
+            if (*live_stack_vas.begin() >= arena_lo && *live_stack_vas.rbegin() < arena_hi) {
+              frame_alloca = live_stk;
+              frame_lo = arena_lo;
+            }
+          }
+        }
 
         llvm::IRBuilder<> eb(&out_fn_->getEntryBlock(), out_fn_->getEntryBlock().getFirstInsertionPt());
-        auto* frame_ty = llvm::ArrayType::get(i8_ty, frame_sz);
-        auto* frame_alloca = eb.CreateAlloca(frame_ty, nullptr, "karyo_local_frame");
-        frame_alloca->setAlignment(llvm::Align(16));
+        if (!frame_alloca) {
+          frame_lo = (*live_stack_vas.begin()) & ~0xFULL;
+          VA frame_hi = ((*live_stack_vas.rbegin()) + 64ULL + 0xFULL) & ~0xFULL;
+          uint64_t frame_sz = frame_hi - frame_lo;
+          auto* frame_ty = llvm::ArrayType::get(i8_ty, frame_sz);
+          frame_alloca = eb.CreateAlloca(frame_ty, nullptr, "karyo_local_frame");
+          frame_alloca->setAlignment(llvm::Align(16));
+        } else {
+          eb.SetInsertPoint(frame_alloca->getNextNode());
+        }
         llvm::Value* frame_base_int = eb.CreatePtrToInt(frame_alloca, iptr_ty, "local_frame_base");
 
         std::unordered_map<VA, llvm::Value*> stk_int_vals;
@@ -5876,9 +5896,46 @@ class ExplorerSession {
           stk_int_vals[sva] = eb.CreateAdd(frame_base_int, llvm::ConstantInt::get(iptr_ty, sva - frame_lo));
         }
 
+        std::vector<llvm::Instruction*> to_erase;
         for (auto& BB : *out_fn_) {
           for (auto& I : BB) {
             if (&I == frame_base_int) continue;
+            // Rewrite direct ConstantExpr::IntToPtr loads/stores into addrspace(0) GEPs on
+            // `frame_alloca` instead of casting `frame_alloca` into addrspace(1).
+            if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I); ld && ld->getPointerAddressSpace() == kTargetAS) {
+              if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(ld->getPointerOperand());
+                  ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
+                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
+                  VA v = ci->getZExtValue();
+                  if (stk_int_vals.contains(v)) {
+                    llvm::IRBuilder<> B(ld);
+                    llvm::Value* gep =
+                        B.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, v - frame_lo));
+                    auto* nld = B.CreateAlignedLoad(ld->getType(), gep, ld->getAlign(), ld->isVolatile());
+                    ld->replaceAllUsesWith(nld);
+                    to_erase.push_back(ld);
+                    continue;
+                  }
+                }
+              }
+            } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I);
+                       st && st->getPointerAddressSpace() == kTargetAS) {
+              if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(st->getPointerOperand());
+                  ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
+                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
+                  VA v = ci->getZExtValue();
+                  if (stk_int_vals.contains(v)) {
+                    llvm::IRBuilder<> B(st);
+                    llvm::Value* gep =
+                        B.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, v - frame_lo));
+                    B.CreateAlignedStore(st->getValueOperand(), gep, st->getAlign(), st->isVolatile());
+                    to_erase.push_back(st);
+                    continue;
+                  }
+                }
+              }
+            }
+
             auto* sw_inst = llvm::dyn_cast<llvm::SwitchInst>(&I);
             auto* intr_inst = llvm::dyn_cast<llvm::IntrinsicInst>(&I);
             for (unsigned oi = 0; oi < I.getNumOperands(); ++oi) {
@@ -5899,20 +5956,72 @@ class ExplorerSession {
                   if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
                     VA v = ci->getZExtValue();
                     if (stk_int_vals.contains(v)) {
-                      // Emit in the entry block (where `frame_alloca` dominates every block)
-                      // so we never insert a non-PHI instruction before a `PHINode`.
                       llvm::Value* gep =
                           eb.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, v - frame_lo));
-                      if (gep->getType() != ce->getType()) {
-                        gep = eb.CreateAddrSpaceCast(gep, ce->getType());
+                      if (gep->getType() == ce->getType()) {
+                        I.setOperand(oi, gep);
+                      } else {
+                        I.setOperand(oi, eb.CreateIntToPtr(stk_int_vals.at(v), ce->getType()));
                       }
-                      I.setOperand(oi, gep);
                     }
                   }
                 }
               }
             }
           }
+        }
+        for (llvm::Instruction* dead : to_erase) {
+          dead->eraseFromParent();
+        }
+
+        // Convert any `addrspace(1)` loads/stores whose pointer is now derived from
+        // `frame_base_int` (`ptrtoint %frame_alloca`) into `addrspace(0)` loads/stores so
+        // `frame_alloca` is never accessed through `addrspace(1)`.
+        auto derives_from_frame = [&](llvm::Value* v) -> bool {
+          std::unordered_set<llvm::Value*> seen;
+          std::vector<llvm::Value*> work{v};
+          while (!work.empty()) {
+            llvm::Value* cur = work.back();
+            work.pop_back();
+            if (!cur || !seen.insert(cur).second) continue;
+            if (cur == frame_base_int || cur == frame_alloca) return true;
+            if (auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
+              if (llvm::isa<llvm::LoadInst>(inst) || llvm::isa<llvm::CallBase>(inst)) continue;
+              for (llvm::Value* op : inst->operands()) {
+                if (llvm::isa<llvm::Instruction>(op) || llvm::isa<llvm::Operator>(op)) {
+                  work.push_back(op);
+                }
+              }
+            }
+          }
+          return false;
+        };
+        std::vector<llvm::Instruction*> as_erase;
+        for (auto& BB : *out_fn_) {
+          for (auto& I : BB) {
+            if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I); ld && ld->getPointerAddressSpace() == kTargetAS) {
+              if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ld->getPointerOperand());
+                  itp && derives_from_frame(itp->getOperand(0))) {
+                llvm::IRBuilder<> B(ld);
+                llvm::Value* p0 = B.CreateIntToPtr(itp->getOperand(0), ptr0_ty);
+                auto* nld = B.CreateAlignedLoad(ld->getType(), p0, ld->getAlign(), ld->isVolatile());
+                ld->replaceAllUsesWith(nld);
+                as_erase.push_back(ld);
+              }
+            } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I);
+                       st && st->getPointerAddressSpace() == kTargetAS) {
+              if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(st->getPointerOperand());
+                  itp && derives_from_frame(itp->getOperand(0))) {
+                llvm::IRBuilder<> B(st);
+                llvm::Value* p0 = B.CreateIntToPtr(itp->getOperand(0), ptr0_ty);
+                B.CreateAlignedStore(st->getValueOperand(), p0, st->getAlign(), st->isVolatile());
+                as_erase.push_back(st);
+              }
+            }
+          }
+        }
+        for (llvm::Instruction* dead : as_erase) {
+          dead->eraseFromParent();
         }
       }
     }
@@ -6170,6 +6279,9 @@ class ExplorerSession {
 
     auto is_plausible_offset = [](llvm::Value* v, auto& self, int depth) -> bool {
       if (depth > 8) return false;
+      if (llvm::isa<llvm::Argument>(v)) {
+        return v->getType()->isIntegerTy();
+      }
       if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
         if (ci->getBitWidth() > 64) return false;
         int64_t sv = ci->getSExtValue();
@@ -6193,6 +6305,18 @@ class ExplorerSession {
           }
           return false;
         }
+        if (opc == llvm::Instruction::LShr || opc == llvm::Instruction::AShr) {
+          if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+            return sh->getBitWidth() <= 64 && sh->getZExtValue() > 0;
+          }
+          return false;
+        }
+        if (opc == llvm::Instruction::URem) {
+          if (auto* dv = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+            return dv->getBitWidth() <= 64 && dv->getZExtValue() > 0 && dv->getZExtValue() <= 0x10000ULL;
+          }
+          return false;
+        }
         if (opc == llvm::Instruction::Shl) {
           if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
             return sh->getBitWidth() <= 64 && sh->getZExtValue() <= 4 && self(bo->getOperand(0), self, depth + 1);
@@ -6206,7 +6330,8 @@ class ExplorerSession {
           }
           return false;
         }
-        if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub) {
+        if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Xor ||
+            opc == llvm::Instruction::Or) {
           return self(bo->getOperand(0), self, depth + 1) && self(bo->getOperand(1), self, depth + 1);
         }
         return false;

@@ -473,8 +473,9 @@ uint32_t LiftedModule::promote_stack() {
           if (*off < 0) continue;
 
           // Caller stack arguments (`[esp + 4..]` on x86, `[rsp + 0x28..]` on x64) not locally spilled:
-          // bind via `ptrtoint(@llvm.addressofreturnaddress()) + rel_off` -> `ptr addrspace(1)` so
-          // LLVM `BasicAA` never treats `+rel_off` as out-of-bounds of the 8-byte return-addr slot!
+          // bind via `ptrtoint(@llvm.addressofreturnaddress()) + rel_off` -> `ptr` (addrspace(0)) so
+          // host stack accesses stay in addrspace(0) while avoiding BasicAA OOB assumptions on the
+          // return-address slot.
           if (*off >= kEntryStackOff + ptr_bytes &&
               (!has_dominating_local_store(li, *off, access_sz) || overlaps_caller_frame(*off, access_sz))) {
             llvm::IRBuilder<> B(li);
@@ -482,8 +483,11 @@ uint32_t LiftedModule::promote_stack() {
             llvm::Value* base_p = get_caller_frame_base();
             llvm::Value* base_int = B.CreatePtrToInt(base_p, iptr_ty, "caller_sp_int");
             llvm::Value* arg_int = B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, *off - kEntryStackOff));
-            llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(*ctx_, kTargetAS));
+            llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(*ctx_, 0));
             auto* new_li = B.CreateAlignedLoad(li->getType(), arg_ptr, li->getAlign(), li->isVolatile());
+            if (auto* md = li->getMetadata(ctx_->getMDKindID("karyo.va"))) {
+              new_li->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+            }
             li->replaceAllUsesWith(new_li);
             to_erase.push_back(li);
             ++promoted;
@@ -512,7 +516,7 @@ uint32_t LiftedModule::promote_stack() {
             llvm::Value* base_p = get_caller_frame_base();
             llvm::Value* base_int = B.CreatePtrToInt(base_p, iptr_ty, "caller_sp_int");
             llvm::Value* arg_int = B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, *off - kEntryStackOff));
-            llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(*ctx_, kTargetAS));
+            llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(*ctx_, 0));
             auto* new_si = B.CreateAlignedStore(si->getValueOperand(), arg_ptr, si->getAlign(), si->isVolatile());
             if (auto* md = si->getMetadata(ctx_->getMDKindID("karyo.va"))) {
               new_si->setMetadata(ctx_->getMDKindID("karyo.va"), md);
@@ -569,6 +573,69 @@ uint32_t LiftedModule::promote_stack() {
 
     for (auto* inst : to_erase)
       inst->eraseFromParent();
+
+    // Ensure any remaining dynamic `addrspace(1)` loads/stores derived from `stack_alloca`
+    // (e.g. PHI-based `rep stosb` pointers) are rebound to `addrspace(0)` so `stack_alloca`
+    // is never split across `addrspace(0)` and `addrspace(1)`.
+    auto derives_from_stack = [&](llvm::Value* v) -> bool {
+      std::unordered_set<llvm::Value*> seen;
+      std::vector<llvm::Value*> work{v};
+      while (!work.empty()) {
+        llvm::Value* cur = work.back();
+        work.pop_back();
+        if (!cur || !seen.insert(cur).second) continue;
+        if (cur == stack_alloca) return true;
+        if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(cur)) {
+          llvm::APInt ap_off(64, 0);
+          if (pti->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, ap_off, true) == stack_alloca) {
+            return true;
+          }
+        } else if (auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
+          if (llvm::isa<llvm::LoadInst>(inst) || llvm::isa<llvm::CallBase>(inst)) continue;
+          for (llvm::Value* op : inst->operands()) {
+            if (llvm::isa<llvm::Instruction>(op) || llvm::isa<llvm::Operator>(op)) {
+              work.push_back(op);
+            }
+          }
+        }
+      }
+      return false;
+    };
+    auto* ptr0_ty = llvm::PointerType::get(*ctx_, 0);
+    std::vector<llvm::Instruction*> cross_erase;
+    for (auto& BB : F) {
+      for (auto& I : BB) {
+        if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I); li && li->getPointerAddressSpace() == kTargetAS) {
+          if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(li->getPointerOperand());
+              itp && derives_from_stack(itp->getOperand(0))) {
+            llvm::IRBuilder<> B(li);
+            llvm::Value* p0 = B.CreateIntToPtr(itp->getOperand(0), ptr0_ty);
+            auto* new_li = B.CreateAlignedLoad(li->getType(), p0, li->getAlign(), li->isVolatile());
+            if (auto* md = li->getMetadata(ctx_->getMDKindID("karyo.va"))) {
+              new_li->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+            }
+            li->replaceAllUsesWith(new_li);
+            cross_erase.push_back(li);
+            ++promoted;
+          }
+        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I); si && si->getPointerAddressSpace() == kTargetAS) {
+          if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(si->getPointerOperand());
+              itp && derives_from_stack(itp->getOperand(0))) {
+            llvm::IRBuilder<> B(si);
+            llvm::Value* p0 = B.CreateIntToPtr(itp->getOperand(0), ptr0_ty);
+            auto* new_si = B.CreateAlignedStore(si->getValueOperand(), p0, si->getAlign(), si->isVolatile());
+            if (auto* md = si->getMetadata(ctx_->getMDKindID("karyo.va"))) {
+              new_si->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+            }
+            cross_erase.push_back(si);
+            ++promoted;
+          }
+        }
+      }
+    }
+    for (auto* inst : cross_erase) {
+      inst->eraseFromParent();
+    }
   }
   return promoted;
 }
@@ -2976,7 +3043,10 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
 
   llvm::TargetOptions opt;
   auto rm = std::optional<llvm::Reloc::Model>(llvm::Reloc::PIC_);
-  std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(triple_str, "generic", "", opt, rm));
+  // Enable SSE2 on 32-bit x86 so IEEE-754 float/double IR lowers to SSE/SSE2 instructions
+  // (`cvtsi2ss`, `ucomiss`, etc.) rather than 80-bit x87 extended precision (`fild`/`fucompp`).
+  const std::string features = (arch_ == Arch::X86) ? "+sse2" : "";
+  std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(triple_str, "generic", features, opt, rm));
   if (!tm) {
     throw std::runtime_error("Failed to create LLVM TargetMachine for " + triple_str);
   }
