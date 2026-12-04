@@ -613,6 +613,7 @@ std::string SleighEngine::userop_name(uint32_t index) const {
 }
 
 const char* SleighEngine::opcode_name(uint32_t opcode) {
+  if (opcode >= static_cast<uint32_t>(ghidra::CPUI_MAX)) return "UNKNOWN";
   return ghidra::get_opname(static_cast<ghidra::OpCode>(opcode));
 }
 

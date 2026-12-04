@@ -4,6 +4,7 @@
 #include <karyo/sleigh_engine.hpp>
 #include <karyo/types.hpp>
 
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -225,6 +226,9 @@ class LLVMLifter {
 
   std::unique_ptr<LiftedModule> lift_cfg(const CFG& cfg, const OverlayMap& mem, const std::string& func_name = "",
                                          const LiftOptions& opts = {});
+  std::unique_ptr<LiftedModule> lift_pcode_cfg(const CFG& cfg, const std::map<VA, PCodeBlock>& pcode_blocks,
+                                               const OverlayMap& mem, const std::string& func_name = "",
+                                               const LiftOptions& opts = {});
 
   SleighEngine& sleigh() { return sleigh_; }
 

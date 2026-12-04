@@ -923,3 +923,99 @@ TEST(SleighLLVMTest, PushfSetsReservedBitOneInX64AndX86) {
     EXPECT_NE(lifted->to_ir_string().find("ret i32 2"), std::string::npos) << lifted->to_ir_string();
   }
 }
+
+TEST(SleighLLVMTest, UnsupportedPCodeOpcodeThrowsInsteadOfEmittingSilentIntrinsic) {
+  // Base function at 0x140001000: mov rax, rcx (48 89 C8); ret (C3)
+  constexpr karyo::VA kBaseVa = 0x140001000ULL;
+  constexpr karyo::VA kUnsupportedInsnVa = 0x140001003ULL;
+  std::vector<uint8_t> code = {0x48, 0x89, 0xC8, 0xC3};
+
+  karyo::OverlayMap ov;
+  ov.add_region(kBaseVa, code, karyo::MemoryMutability::Constant);
+
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  auto cfg = dis.build_cfg(ov, kBaseVa);
+  ASSERT_TRUE(cfg.blocks.contains(kBaseVa));
+
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  const auto rax_vn = lifter.sleigh().register_varnode("RAX");
+  const auto rcx_vn = lifter.sleigh().register_varnode("RCX");
+  const auto ax_vn = lifter.sleigh().register_varnode("AX");
+  const auto cx_vn = lifter.sleigh().register_varnode("CX");
+  ASSERT_TRUE(rax_vn.has_value());
+  ASSERT_TRUE(rcx_vn.has_value());
+  ASSERT_TRUE(ax_vn.has_value());
+  ASSERT_TRUE(cx_vn.has_value());
+
+  karyo::PCodeBlock base_block = lifter.sleigh().lift_block(ov, cfg.blocks.at(kBaseVa));
+  ASSERT_GE(base_block.insns.size(), 2u);
+
+  struct Case {
+    const char* expected_opcode;
+    karyo::PCodeOp op;
+  };
+
+  karyo::PCodeOp cast_op;
+  cast_op.opcode = static_cast<uint32_t>(ghidra::CPUI_CAST);
+  cast_op.output = *rax_vn;
+  cast_op.inputs = {*rcx_vn};
+
+  karyo::PCodeOp phi_op;
+  phi_op.opcode = static_cast<uint32_t>(ghidra::CPUI_MULTIEQUAL);
+  phi_op.output = *rax_vn;
+  phi_op.inputs = {*rcx_vn, *rax_vn};
+
+  // Unsupported 2-byte float width causes lower_pure_pcode_op to return nullptr.
+  karyo::PCodeOp fp16_add_op;
+  fp16_add_op.opcode = static_cast<uint32_t>(ghidra::CPUI_FLOAT_ADD);
+  fp16_add_op.output = *ax_vn;
+  fp16_add_op.inputs = {*ax_vn, *cx_vn};
+
+  // Unsupported opcode without an output varnode.
+  karyo::PCodeOp void_op;
+  void_op.opcode = static_cast<uint32_t>(ghidra::CPUI_NEW);
+  void_op.inputs = {*rcx_vn};
+
+  // Out-of-range opcode ID must not OOB-read opcode_name[] and must fail loudly.
+  karyo::PCodeOp bogus_op;
+  bogus_op.opcode = static_cast<uint32_t>(ghidra::CPUI_MAX) + 5u;
+  bogus_op.output = *rax_vn;
+  bogus_op.inputs = {*rcx_vn};
+
+  std::vector<Case> cases = {
+      {"CAST", cast_op}, {"BUILD", phi_op}, {"FLOAT_ADD", fp16_add_op}, {"NEW", void_op}, {"UNKNOWN", bogus_op},
+  };
+
+  karyo::LiftOptions opts;
+  opts.eliminate_dead_flags = false;
+  opts.promote_registers = false;
+  opts.opt_pipeline = "";
+
+  for (const auto& tc : cases) {
+    karyo::PCodeBlock mutated = base_block;
+    karyo::PCodeInsn bad_insn;
+    bad_insn.va = kUnsupportedInsnVa;
+    bad_insn.length = 1;
+    bad_insn.ops.push_back(tc.op);
+    // Insert before the final RET instruction so the op is reachable and lifted.
+    mutated.insns.insert(mutated.insns.end() - 1, bad_insn);
+
+    std::map<karyo::VA, karyo::PCodeBlock> pcode_blocks;
+    pcode_blocks.emplace(kBaseVa, std::move(mutated));
+
+    bool threw = false;
+    std::string what;
+    try {
+      auto mod = lifter.lift_pcode_cfg(cfg, pcode_blocks, ov, "unsupported_pcode_test", opts);
+      ADD_FAILURE() << "Expected std::runtime_error for unsupported opcode " << tc.expected_opcode
+                    << ", but lift_pcode_cfg succeeded with IR:\n"
+                    << mod->to_ir_string();
+    } catch (const std::runtime_error& e) {
+      threw = true;
+      what = e.what();
+    }
+    EXPECT_TRUE(threw) << "Expected throw for opcode " << tc.expected_opcode;
+    EXPECT_NE(what.find(tc.expected_opcode), std::string::npos) << "Exception missing opcode name: " << what;
+    EXPECT_NE(what.find("140001003"), std::string::npos) << "Exception missing instruction VA: " << what;
+  }
+}

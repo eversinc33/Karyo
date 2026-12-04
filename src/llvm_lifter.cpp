@@ -3307,6 +3307,16 @@ LLVMLifter::LLVMLifter(Arch arch, const std::string& spec_dir) : arch_(arch), sl
 
 std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const OverlayMap& mem, const std::string& func_name,
                                                    const LiftOptions& opts) {
+  std::map<VA, PCodeBlock> pcode_blocks;
+  for (const auto& [bb_va, bb] : cfg.blocks) {
+    pcode_blocks.emplace(bb_va, sleigh_.lift_block(mem, bb));
+  }
+  return lift_pcode_cfg(cfg, pcode_blocks, mem, func_name, opts);
+}
+
+std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const std::map<VA, PCodeBlock>& pcode_blocks,
+                                                         const OverlayMap& mem, const std::string& func_name,
+                                                         const LiftOptions& opts) {
   std::string fname = func_name;
   if (fname.empty()) {
     std::ostringstream oss;
@@ -3548,7 +3558,8 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
 
   // Lift each CFG basic block
   for (const auto& [bb_va, bb] : cfg.blocks) {
-    PCodeBlock pblock = sleigh_.lift_block(mem, bb);
+    auto pbit = pcode_blocks.find(bb_va);
+    PCodeBlock pblock = (pbit != pcode_blocks.end()) ? pbit->second : sleigh_.lift_block(mem, bb);
     if (opts.eliminate_dead_flags) {
       pblock = eliminate_dead_flags_in_block(pblock, flag_offsets, bb.is_return_block);
     }
@@ -4093,29 +4104,10 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
                 break;
               }
             }
-            // Unsupported/rare P-Code op (e.g. exotic x87 float): emit named intrinsic placeholder
-            std::string uname = std::string("karyo.pcode.") + SleighEngine::opcode_name(op.opcode);
-            std::vector<llvm::Value*> args;
-            std::vector<llvm::Type*> arg_tys;
-            for (const auto& inp : op.inputs) {
-              llvm::Value* v = read_varnode(inp);
-              args.push_back(v);
-              arg_tys.push_back(v->getType());
-            }
-            llvm::Type* rty = op.output.has_value() ? llvm::Type::getIntNTy(ctx, op.output->size * 8) : void_ty;
-            auto* cty = llvm::FunctionType::get(rty, arg_tys, false);
-            if (auto* existing = mod.getFunction(uname); existing && existing->getFunctionType() != cty) {
-              uname += ".r" + std::to_string(rty->isVoidTy() ? 0u : rty->getIntegerBitWidth());
-              for (auto* at : arg_tys) {
-                uname += "_a" + std::to_string(at->isIntegerTy() ? at->getIntegerBitWidth() : 0u);
-              }
-            }
-            auto callee = mod.getOrInsertFunction(uname, cty);
-            llvm::Value* res = builder.CreateCall(callee, args);
-            if (op.output.has_value()) {
-              write_varnode(*op.output, res);
-            }
-            break;
+            std::ostringstream oss;
+            oss << "Unsupported P-Code opcode " << SleighEngine::opcode_name(op.opcode) << " (" << op.opcode
+                << ") at VA 0x" << std::hex << pinsn.va;
+            throw std::runtime_error(oss.str());
           }
         }
       }

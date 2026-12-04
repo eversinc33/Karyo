@@ -5632,29 +5632,10 @@ class ExplorerSession {
                   break;
                 }
               }
-              std::string uname = std::string("karyo.pcode.") + SleighEngine::opcode_name(op.opcode);
-              std::vector<llvm::Value*> args;
-              std::vector<llvm::Type*> arg_tys;
-              for (const auto& inp : op.inputs) {
-                SymVal v = read_vn(inp);
-                args.push_back(v.ir);
-                arg_tys.push_back(v.ir->getType());
-              }
-              llvm::Type* rty =
-                  op.output.has_value() ? llvm::Type::getIntNTy(*ctx_, op.output->size * 8) : ir.getVoidTy();
-              auto* cty = llvm::FunctionType::get(rty, arg_tys, false);
-              if (auto* existing = mod_->getFunction(uname); existing && existing->getFunctionType() != cty) {
-                uname += ".r" + std::to_string(rty->isVoidTy() ? 0u : rty->getIntegerBitWidth());
-                for (auto* at : arg_tys) {
-                  uname += "_a" + std::to_string(at->isIntegerTy() ? at->getIntegerBitWidth() : 0u);
-                }
-              }
-              auto callee = mod_->getOrInsertFunction(uname, cty);
-              llvm::Value* res = ir.CreateCall(callee, args);
-              if (op.output.has_value()) {
-                write_vn(*op.output, SymVal{res, std::nullopt});
-              }
-              break;
+              std::ostringstream oss;
+              oss << "Unsupported P-Code opcode " << SleighEngine::opcode_name(op.opcode) << " (" << op.opcode
+                  << ") at VA 0x" << std::hex << cinsn.dis.va;
+              throw std::runtime_error(oss.str());
             }
           }
           if (forked_or_terminated) break;
