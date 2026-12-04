@@ -186,6 +186,37 @@ bool SymMemOverlay::operator==(const SymMemOverlay& other) const {
   return true;
 }
 
+bool SymMemOverlay::concrete_bytes_equal(const SymMemOverlay& other) const {
+  auto page_has_concrete = [](const Page& p) {
+    for (int16_t v : p) {
+      if (v >= 0) return true;
+    }
+    return false;
+  };
+  auto it1 = pages_.begin();
+  auto it2 = other.pages_.begin();
+  while (it1 != pages_.end() || it2 != other.pages_.end()) {
+    if (it1 != pages_.end() && (it2 == other.pages_.end() || it1->first < it2->first)) {
+      if (page_has_concrete(*it1->second)) return false;
+      ++it1;
+    } else if (it2 != other.pages_.end() && (it1 == pages_.end() || it2->first < it1->first)) {
+      if (page_has_concrete(*it2->second)) return false;
+      ++it2;
+    } else {
+      if (it1->second != it2->second) {
+        const Page& p1 = *it1->second;
+        const Page& p2 = *it2->second;
+        for (unsigned i = 0; i < 256; ++i) {
+          if ((p1[i] >= 0 || p2[i] >= 0) && p1[i] != p2[i]) return false;
+        }
+      }
+      ++it1;
+      ++it2;
+    }
+  }
+  return true;
+}
+
 bool SymMemOverlay::merge_from(const SymMemOverlay& other, const OverlayMap& base_mem, bool dst_writable_unk,
                                bool src_writable_unk) {
   bool changed = false;
@@ -491,21 +522,7 @@ struct StateViewImpl final : public ConcolicStateView {
   }
 };
 
-struct NodeKey {
-  VA addr = 0;
-  VA vpc = 0;
-  uint64_t rsp = 0;
-  uint64_t state_hash = 0;
-  uint32_t split_id = 0;
-
-  bool operator<(const NodeKey& o) const {
-    if (addr != o.addr) return addr < o.addr;
-    if (vpc != o.vpc) return vpc < o.vpc;
-    if (rsp != o.rsp) return rsp < o.rsp;
-    if (state_hash != o.state_hash) return state_hash < o.state_hash;
-    return split_id < o.split_id;
-  }
-};
+using NodeKey = ConcolicNodeKey;
 
 struct ConcreteDeps {
   std::vector<std::pair<uint32_t, uint32_t>> regs;
@@ -810,8 +827,7 @@ class ExplorerSession {
 
     VA init_vpc = eval_vpc(init_st);
     uint64_t init_rsp = track_rsp_for(opts_.entry_va, init_st);
-    uint64_t init_state_hash = eval_state_hash(init_st, opts_.entry_va);
-    NodeKey root_key{opts_.entry_va, init_vpc, init_rsp, init_state_hash};
+    NodeKey root_key = make_node_key(init_st, opts_.entry_va, init_vpc, init_rsp, 0);
 
     auto* root_bb = create_node_bb(root_key);
     node_bb_[root_key] = root_bb;
@@ -2113,10 +2129,64 @@ class ExplorerSession {
     return read_reg_u64(st, sp_reg_name_).value_or(0);
   }
 
-  uint64_t eval_state_hash(const ConcolicState& st, VA next_addr) const {
+  bool agrees_on_code_ptr_regs(const ConcolicState& prev, const ConcolicState& st) const {
+    for (const auto& cr : compact_regs_) {
+      if (cr.size != ptr_bytes_ || flag_sleigh_offsets_.contains(cr.sleigh_off)) continue;
+      if (cr.compact_off + ptr_bytes_ > prev.reg_known.size() || cr.compact_off + ptr_bytes_ > st.reg_known.size()) {
+        continue;
+      }
+      bool pk = prev.reg_known.known(cr.compact_off, ptr_bytes_);
+      bool sk = st.reg_known.known(cr.compact_off, ptr_bytes_);
+      if (!pk && !sk) continue;
+      VA pv = pk ? load_le_apint(prev.regs.data() + cr.compact_off, ptr_bytes_).getZExtValue() : 0;
+      VA sv = sk ? load_le_apint(st.regs.data() + cr.compact_off, ptr_bytes_).getZExtValue() : 0;
+      bool p_code = pk && in_va_ranges(pv, exec_ranges_) && overlay_.is_mapped(pv, 1);
+      bool s_code = sk && in_va_ranges(sv, exec_ranges_) && overlay_.is_mapped(sv, 1);
+      if ((p_code || s_code) && (pk != sk || pv != sv)) return false;
+    }
+    return true;
+  }
+
+  bool agrees_on_full_concrete_state(const ConcolicState& prev, const ConcolicState& st) const {
+    for (const auto& cr : compact_regs_) {
+      if (flag_sleigh_offsets_.contains(cr.sleigh_off)) continue;
+      if (cr.compact_off + cr.size > prev.reg_known.size() || cr.compact_off + cr.size > st.reg_known.size()) continue;
+      for (uint32_t i = 0; i < cr.size; ++i) {
+        uint32_t off = cr.compact_off + i;
+        bool pk = prev.reg_known.known(off, 1);
+        bool sk = st.reg_known.known(off, 1);
+        if (pk != sk || (pk && prev.regs[off] != st.regs[off])) return false;
+      }
+    }
+    if (!prev.mem_ov.concrete_bytes_equal(st.mem_ov)) return false;
+    return true;
+  }
+
+  static bool states_equal(const ConcolicState& a, const ConcolicState& b) {
+    if (a.mem_ov != b.mem_ov || a.writable_image_invalidated != b.writable_image_invalidated ||
+        a.stack_addr_escaped != b.stack_addr_escaped || a.reg_stack_taint != b.reg_stack_taint ||
+        a.reg_twoval != b.reg_twoval || a.mem_twoval != b.mem_twoval || a.branch_tag != b.branch_tag) {
+      return false;
+    }
+    if (a.reg_known.size() != b.reg_known.size()) return false;
+    for (size_t i = 0; i < a.reg_known.size(); ++i) {
+      bool ak = a.reg_known.known(i, 1);
+      bool bk = b.reg_known.known(i, 1);
+      if (ak != bk || (ak && a.regs[i] != b.regs[i])) return false;
+    }
+    return true;
+  }
+
+  NodeKey make_node_key(const ConcolicState& st, VA next_addr, VA cur_vpc, uint64_t rsp_key,
+                        uint32_t split_id = 0) const {
+    NodeKey nk;
+    nk.addr = next_addr;
+    nk.vpc = cur_vpc;
+    nk.rsp = rsp_key;
+    nk.split_id = split_id;
+
     StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, is_writable_unknown(st));
     uint64_t h = kFnv1aOffset;
-    VA cur_vpc = opts_.node_key.vpc_expr ? view.eval(*opts_.node_key.vpc_expr).value_or(0) : 0;
 
     bool in_disp =
         (opts_.node_key.vpc_expr && cur_vpc == 0) || in_va_ranges(next_addr, opts_.node_key.dispatcher_ranges);
@@ -2133,6 +2203,7 @@ class ExplorerSession {
                           ? (*v >= image_lo_ && *v < image_hi_)
                           : in_va_ranges(*v, opts_.node_key.dispatcher_stack_value_ranges);
           if (keep) {
+            nk.disp_stack_vals.emplace_back(a, *v);
             h ^= a;
             h *= kFnv1aPrime;
             h ^= *v;
@@ -2143,17 +2214,22 @@ class ExplorerSession {
     } else {
       if (opts_.node_key.hash_tos_in_vm_ranges && rsp_opt) {
         if (auto tos = view.read_mem(*rsp_opt, ptr_bytes_)) {
-          bool in_vm = opts_.call_boundary.vm_ranges.empty() ? in_va_ranges(*tos, exec_ranges_)
-                                                             : in_va_ranges(*tos, opts_.call_boundary.vm_ranges);
-          if (in_vm) {
+          bool is_exec_code =
+              (in_va_ranges(*tos, exec_ranges_) && overlay_.is_mapped(*tos, 1)) ||
+              (!opts_.call_boundary.vm_ranges.empty() && in_va_ranges(*tos, opts_.call_boundary.vm_ranges));
+          if (is_exec_code) {
+            nk.has_tos = true;
+            nk.tos = *tos;
             h ^= *tos;
             h *= kFnv1aPrime;
           }
         }
       }
-      for (const auto& ke : opts_.node_key.key_exprs) {
+      for (uint32_t idx = 0; idx < opts_.node_key.key_exprs.size(); ++idx) {
+        const auto& ke = opts_.node_key.key_exprs[idx];
         if (!ke) continue;
         if (auto kv = view.eval(*ke)) {
+          nk.key_expr_vals.emplace_back(idx, *kv);
           h ^= *kv;
           h *= kFnv1aPrime;
         }
@@ -2161,6 +2237,7 @@ class ExplorerSession {
     }
 
     if (st.branch_tag != 0) {
+      nk.branch_tag = st.branch_tag;
       h ^= static_cast<uint64_t>(st.branch_tag) * 0x9e3779b97f4a7c15ULL;
       h *= kFnv1aPrime;
     }
@@ -2172,6 +2249,7 @@ class ExplorerSession {
         if (!st.reg_known.known(cr.compact_off, ptr_bytes_)) continue;
         VA rv = load_le_apint(st.regs.data() + cr.compact_off, ptr_bytes_).getZExtValue();
         if (in_va_ranges(rv, opts_.node_key.hash_regs_in_ranges)) {
+          nk.reg_range_vals.emplace_back(cr.compact_off, rv);
           h ^= (static_cast<uint64_t>(cr.compact_off) << 48) ^ rv;
           h *= kFnv1aPrime;
         }
@@ -2180,8 +2258,11 @@ class ExplorerSession {
 
     if (opts_.node_key.custom_key_fn) {
       h = opts_.node_key.custom_key_fn(view, next_addr, h);
+      nk.has_custom_key = true;
+      nk.custom_key = h;
     }
-    return h;
+    nk.state_hash = h;
+    return nk;
   }
 
   llvm::BasicBlock* create_node_bb(const NodeKey& nk) {
@@ -2421,8 +2502,7 @@ class ExplorerSession {
     if (rsp_tracked && from_nk.rsp != 0 && next_rsp == 0 && rep_.first_rsp_lost_va == 0) {
       rep_.first_rsp_lost_va = from_nk.addr;
     }
-    uint64_t state_hash = eval_state_hash(st, next_addr);
-    NodeKey tk{next_addr, next_vpc, next_rsp, state_hash, 0};
+    NodeKey tk = make_node_key(st, next_addr, next_vpc, next_rsp, 0);
 
     const bool in_disp_node =
         (opts_.node_key.vpc_expr && next_vpc == 0) || in_va_ranges(next_addr, opts_.node_key.dispatcher_ranges);
@@ -2463,7 +2543,13 @@ class ExplorerSession {
           }
         }
         auto dit = node_cf_deps_.find(cand);
-        if (dit == node_cf_deps_.end()) return true;
+        if (cand.split_id == 0 || dit == node_cf_deps_.end()) {
+          if (!opts_.node_key.vpc_expr) {
+            return agrees_on_full_concrete_state(prev, st);
+          }
+          if (!agrees_on_code_ptr_regs(prev, st)) return false;
+          if (dit == node_cf_deps_.end()) return true;
+        }
         for (const auto& [coff, sz] : dit->second.regs) {
           if (!prev.reg_known.known(coff, sz)) continue;
           if (!st.reg_known.known(coff, sz)) return false;
@@ -2641,21 +2727,7 @@ class ExplorerSession {
       ir.CreateBr(nbb);
     } else {
       ConcolicState& prev = node_entry_state_[tk];
-      bool changed = (prev.mem_ov != merged.mem_ov) ||
-                     (prev.writable_image_invalidated != merged.writable_image_invalidated) ||
-                     (prev.stack_addr_escaped != merged.stack_addr_escaped) ||
-                     (prev.reg_stack_taint != merged.reg_stack_taint) || (prev.reg_twoval != merged.reg_twoval) ||
-                     (prev.mem_twoval != merged.mem_twoval) || (prev.branch_tag != merged.branch_tag);
-      if (!changed) {
-        for (size_t i = 0; i < prev.reg_known.size(); ++i) {
-          bool pk = prev.reg_known.known(i, 1);
-          bool mk = merged.reg_known.known(i, 1);
-          if (pk != mk || (pk && prev.regs[i] != merged.regs[i])) {
-            changed = true;
-            break;
-          }
-        }
-      }
+      bool changed = !states_equal(prev, merged);
       if (changed) {
         if (!preserves_key_exprs(prev, merged)) {
           ++rep_.revisit_cap_hits;

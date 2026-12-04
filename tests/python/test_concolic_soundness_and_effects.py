@@ -1064,6 +1064,175 @@ def test_call_effect_clobber_ranges_marks_dirty_sym(tmp_path: Path) -> None:
     )
 
 
+def _build_two_call_helper_pe64() -> bytes:
+    """PE64 with two calls to a shared helper at 0x140001100 from outside vm_ranges."""
+    text = bytearray(b"\xCC" * 0x300)
+    # 0x140001000:
+    #   test rcx, rcx             (48 85 C9)
+    #   jz 0x140001010            (74 0B)
+    #   call 0x140001100          (E8 F6 00 00 00) -> ret_va = 0x14000100A
+    #   mov eax, 1                (B8 01 00 00 00)
+    #   ret                       (C3)
+    b1 = b"\x48\x85\xC9\x74\x0B\xE8\xF6\x00\x00\x00\xB8\x01\x00\x00\x00\xC3"
+    text[0x000 : len(b1)] = b1
+    # 0x140001010:
+    #   call 0x140001100          (E8 EB 00 00 00) -> ret_va = 0x140001015
+    #   mov eax, 2                (B8 02 00 00 00)
+    #   ret                       (C3)
+    b2 = b"\xE8\xEB\x00\x00\x00\xB8\x02\x00\x00\x00\xC3"
+    text[0x010 : 0x010 + len(b2)] = b2
+    # 0x140001100 (shared helper inside vm_ranges):
+    #   add eax, 10               (83 C0 0A)
+    #   ret                       (C3)
+    helper = b"\x83\xC0\x0A\xC3"
+    text[0x100 : 0x100 + len(helper)] = helper
+    return build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200)
+
+
+def test_node_key_tos_return_outside_vm_ranges_no_ret_collision(tmp_path: Path) -> None:
+    """Two calls to a shared helper from distinct return addresses outside vm_ranges must not collide."""
+    pe_path = tmp_path / "tos_outside_vm.exe"
+    pe_path.write_bytes(_build_two_call_helper_pe64())
+    proj = karyo.create(pe_path, tmp_path / "tos_outside_vm_ws", discover_functions=False)
+    fn = proj.add_function(0x140001000, name="caller_fn", size_hint=0x120)
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        num_args=1,
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000,
+            entry_end_va=0x140001020,
+            vm_ranges=[(0x140001100, 0x140001200)],
+        ),
+    )
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+    helper_places = [pl for pl in res.places if pl.addr == 0x140001100]
+    assert len(helper_places) == 2, (
+        f"Expected 2 distinct NodeKeys at helper 0x140001100 (one per return address outside vm_ranges), "
+        f"got {len(helper_places)}: {helper_places}"
+    )
+    assert res.merge_widens == 0, f"Expected 0 merge_widens at helper, got {res.merge_widens}"
+    assert len(res.unresolved_sites) == 0, f"Unexpected unresolved sites: {res.unresolved_sites}"
+    assert res.vm_exits == 2, f"Expected 2 clean returns (eax=1 and eax=2), got {res.vm_exits}\n{res.ir.text}"
+
+    diff = fn.verify_by_emulation(
+        res.ir,
+        inputs=[karyo.InputCase(args=[1]), karyo.InputCase(args=[0])],
+    )
+    assert diff.passed, f"Unicorn differential check failed: {diff.results}\n{res.ir.text}"
+    assert diff.results[0].expected_ret == 1
+    assert diff.results[1].expected_ret == 2
+
+
+def test_node_key_constant_custom_key_fn_does_not_merge_distinct_states(tmp_path: Path) -> None:
+    """A custom_key_fn returning a constant must not merge distinct structural NodeKey states."""
+    pe_path = tmp_path / "const_custom_key.exe"
+    pe_path.write_bytes(_build_two_call_helper_pe64())
+    proj = karyo.create(pe_path, tmp_path / "const_custom_key_ws", discover_functions=False)
+    fn = proj.add_function(0x140001000, name="caller_fn", size_hint=0x120)
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        num_args=1,
+        node_key=karyo.NodeKeySpec(
+            custom_key_fn=lambda _st, _va, _h: 0,
+        ),
+    )
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+    helper_places = [pl for pl in res.places if pl.addr == 0x140001100]
+    assert len(helper_places) == 2, (
+        f"Expected 2 distinct NodeKeys at helper 0x140001100 despite constant custom_key_fn, "
+        f"got {len(helper_places)}: {helper_places}"
+    )
+    assert res.merge_widens == 0, f"Expected 0 merge_widens at helper, got {res.merge_widens}"
+    assert len(res.unresolved_sites) == 0, f"Unexpected unresolved sites: {res.unresolved_sites}"
+    assert res.vm_exits == 2, f"Expected 2 clean returns despite constant custom_key_fn, got {res.vm_exits}\n{res.ir.text}"
+
+    diff = fn.verify_by_emulation(
+        res.ir,
+        inputs=[karyo.InputCase(args=[1]), karyo.InputCase(args=[0])],
+    )
+    assert diff.passed, f"Unicorn differential check failed: {diff.results}\n{res.ir.text}"
+    assert diff.results[0].expected_ret == 1
+    assert diff.results[1].expected_ret == 2
+
+
+def test_split0_tieback_guard_compares_full_abstract_state(tmp_path: Path) -> None:
+    """Two paths reaching a split-0 indirect-branch block with matching recorded deps (rdx)
+    but a differing concrete register (r8) used downstream must NOT tie back into split 0."""
+    text = bytearray(b"\xCC" * 0x500)
+    # 0x140001000:
+    #   test rcx, rcx                     (48 85 C9)
+    #   jz 0x140001020                    (74 1B)
+    #   movabs rdx, 0x140001200           (48 BA 00 12 00 40 01 00 00 00)
+    #   movabs r8,  0x140001300           (49 B8 00 13 00 40 01 00 00 00)
+    #   jmp 0x140001100                   (E9 E2 00 00 00)
+    p1 = (
+        b"\x48\x85\xC9"
+        b"\x74\x1B"
+        b"\x48\xBA" + struct.pack("<Q", 0x140001200)
+        + b"\x49\xB8" + struct.pack("<Q", 0x140001300)
+        + b"\xE9\xE2\x00\x00\x00"
+    )
+    text[0x000 : len(p1)] = p1
+
+    # 0x140001020:
+    #   movabs rdx, 0x140001200           (same rdx -> matches B1's recorded dep!)
+    #   movabs r8,  0x140001340           (different r8 -> used downstream in B2!)
+    #   jmp 0x140001040                   (extra hop so B1 split=0 is emitted first)
+    p2 = (
+        b"\x48\xBA" + struct.pack("<Q", 0x140001200)
+        + b"\x49\xB8" + struct.pack("<Q", 0x140001340)
+        + b"\xEB\x0A"
+    )
+    text[0x020 : 0x020 + len(p2)] = p2
+
+    # 0x140001040: jmp 0x140001100 (0x1045 + 0xBB = 0x1100)
+    text[0x040 : 0x045] = b"\xE9\xBB\x00\x00\x00"
+
+    # 0x140001100 (B1): jmp rdx
+    text[0x100 : 0x102] = b"\xFF\xE2"
+
+    # 0x140001200 (B2): jmp r8
+    text[0x200 : 0x203] = b"\x41\xFF\xE0"
+
+    # 0x140001300 (exit1): mov eax, 0x111; ret
+    text[0x300 : 0x306] = b"\xB8\x11\x01\x00\x00\xC3"
+
+    # 0x140001340 (exit2): mov eax, 0x222; ret
+    text[0x340 : 0x346] = b"\xB8\x22\x02\x00\x00\xC3"
+
+    pe_path = tmp_path / "split0_tieback.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "split0_tieback_ws", discover_functions=False)
+    fn = proj.add_function(0x140001000, name="split0_fn", size_hint=0x410)
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        num_args=1,
+    )
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+    assert len(res.unresolved_sites) == 0, (
+        f"Unexpected unresolved sites (r8 widened on split-0 tie-back): {res.unresolved_sites}"
+    )
+    assert res.vm_exits == 2, f"Expected 2 clean exits, got {res.vm_exits}\n{res.ir.text}"
+
+    diff = fn.verify_by_emulation(
+        res.ir,
+        inputs=[karyo.InputCase(args=[1]), karyo.InputCase(args=[0])],
+    )
+    assert diff.passed, f"Unicorn differential check failed: {diff.results}\n{res.ir.text}"
+    assert diff.results[0].expected_ret == 0x111
+    assert diff.results[1].expected_ret == 0x222
+
+
+
 
 
 

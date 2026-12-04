@@ -44,6 +44,7 @@ class SymMemOverlay {
 
   bool operator==(const SymMemOverlay& other) const;
   bool operator!=(const SymMemOverlay& other) const { return !(*this == other); }
+  bool concrete_bytes_equal(const SymMemOverlay& other) const;
 
   /// Performs sound abstract join (widening mismatched concrete bytes to symbolic).
   /// Returns true if `this` changed.
@@ -118,8 +119,9 @@ struct NodeKeySpec {
   std::vector<std::pair<VA, VA>> track_rsp_in_ranges;
   bool track_rsp_always = false;
 
-  /// When true and `vpc != 0`, hashes `[RSP]` into `state_hash` whenever `[RSP]` points into one of
-  /// `CallBoundarySpec::vm_ranges` (disambiguates `push <reg>; ret` handler dispatch gadgets).
+  /// When true, includes `[RSP]` in `NodeKey` and `state_hash` whenever `[RSP]` points into any
+  /// mapped executable code VA or `CallBoundarySpec::vm_ranges` (disambiguates shared helper calls
+  /// and `push <reg>; ret` handler dispatch gadgets).
   bool hash_tos_in_vm_ranges = true;
 
   /// Additional concrete `StateExpr` values hashed into `state_hash` when `vpc != 0` (e.g., primary
@@ -145,6 +147,46 @@ struct NodeKeySpec {
 
   /// Optional custom callback `(state, next_addr, default_ctx) -> state_hash` (usable from C++ or Python).
   std::function<uint64_t(const ConcolicStateView&, VA, uint64_t)> custom_key_fn;
+};
+
+/// Structural exploration graph node identity.
+/// `state_hash` is a fast ordering prefix, never the sole identity: structural key fields
+/// (`branch_tag`, `tos`, `custom_key`, `disp_stack_vals`, `key_expr_vals`, `reg_range_vals`)
+/// are compared directly so hash collisions or constant `custom_key_fn` return values never
+/// merge distinct keyed states.
+struct ConcolicNodeKey {
+  VA addr = 0;
+  VA vpc = 0;
+  uint64_t rsp = 0;
+  uint64_t state_hash = 0;
+  uint32_t split_id = 0;
+
+  uint8_t branch_tag = 0;
+  bool has_tos = false;
+  VA tos = 0;
+  bool has_custom_key = false;
+  uint64_t custom_key = 0;
+  std::vector<std::pair<VA, uint64_t>> disp_stack_vals;
+  std::vector<std::pair<uint32_t, uint64_t>> key_expr_vals;
+  std::vector<std::pair<uint32_t, uint64_t>> reg_range_vals;
+
+  bool operator<(const ConcolicNodeKey& o) const {
+    if (addr != o.addr) return addr < o.addr;
+    if (vpc != o.vpc) return vpc < o.vpc;
+    if (rsp != o.rsp) return rsp < o.rsp;
+    if (state_hash != o.state_hash) return state_hash < o.state_hash;
+    if (split_id != o.split_id) return split_id < o.split_id;
+    if (branch_tag != o.branch_tag) return branch_tag < o.branch_tag;
+    if (has_tos != o.has_tos) return has_tos < o.has_tos;
+    if (tos != o.tos) return tos < o.tos;
+    if (has_custom_key != o.has_custom_key) return has_custom_key < o.has_custom_key;
+    if (custom_key != o.custom_key) return custom_key < o.custom_key;
+    if (disp_stack_vals != o.disp_stack_vals) return disp_stack_vals < o.disp_stack_vals;
+    if (key_expr_vals != o.key_expr_vals) return key_expr_vals < o.key_expr_vals;
+    return reg_range_vals < o.reg_range_vals;
+  }
+
+  bool operator==(const ConcolicNodeKey& o) const = default;
 };
 
 /// Rich effect specification returned by `CallBoundarySpec::custom_call_effect_fn`.

@@ -451,3 +451,58 @@ attributes #0 = { noreturn nounwind }
       },
       std::runtime_error);
 }
+
+TEST(ConcolicExplorer, NodeKeyStructuralIdentitySurvivesHashCollision) {
+  karyo::ConcolicNodeKey k1;
+  k1.addr = 0x140001100ULL;
+  k1.vpc = 0x140002000ULL;
+  k1.rsp = 0x5000000FFF0ULL;
+  k1.state_hash = 0xDEADBEEFCAFEBABEULL;
+  k1.split_id = 0;
+  k1.has_tos = true;
+  k1.tos = 0x14000100AULL;
+
+  // Identical (addr, vpc, rsp, state_hash, split_id), simulating a 64-bit FNV collision,
+  // but differing structural `tos`: must NOT compare equal in std::map.
+  karyo::ConcolicNodeKey k2 = k1;
+  k2.tos = 0x140001015ULL;
+
+  EXPECT_NE(k1, k2);
+  EXPECT_TRUE((k1 < k2) || (k2 < k1));
+  EXPECT_FALSE((k1 < k2) && (k2 < k1));
+
+  // Identical state_hash, differing key_expr_vals
+  karyo::ConcolicNodeKey k3 = k1;
+  k3.key_expr_vals = {{0, 0x1111ULL}};
+  karyo::ConcolicNodeKey k4 = k1;
+  k4.key_expr_vals = {{0, 0x2222ULL}};
+
+  // Identical state_hash, differing disp_stack_vals
+  karyo::ConcolicNodeKey k5 = k1;
+  k5.disp_stack_vals = {{0x5000000FFF8ULL, 0x140001200ULL}};
+
+  // Identical state_hash, differing reg_range_vals
+  karyo::ConcolicNodeKey k6 = k1;
+  k6.reg_range_vals = {{8, 0x140001300ULL}};
+
+  // Identical state_hash, differing branch_tag
+  karyo::ConcolicNodeKey k7 = k1;
+  k7.branch_tag = 1;
+
+  std::map<karyo::ConcolicNodeKey, int> m;
+  m[k1] = 1;
+  m[k2] = 2;
+  m[k3] = 3;
+  m[k4] = 4;
+  m[k5] = 5;
+  m[k6] = 6;
+  m[k7] = 7;
+  EXPECT_EQ(m.size(), 7u);
+  EXPECT_EQ(m[k1], 1);
+  EXPECT_EQ(m[k2], 2);
+  EXPECT_EQ(m[k3], 3);
+  EXPECT_EQ(m[k4], 4);
+  EXPECT_EQ(m[k5], 5);
+  EXPECT_EQ(m[k6], 6);
+  EXPECT_EQ(m[k7], 7);
+}
