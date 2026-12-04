@@ -3071,6 +3071,14 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
               llvm::Value* hi = B.CreateShl(B.CreateZExt(B.CreateExtractValue(pair, 1), B.getInt64Ty()), 32);
               ci->replaceAllUsesWith(B.CreateOr(hi, lo));
               to_erase.push_back(ci);
+            } else if (cf->getName() == "karyo.x86.rdtscp") {
+              llvm::IRBuilder<> B(ci);
+              auto* ia =
+                  llvm::InlineAsm::get(cf->getFunctionType(), "rdtscp", "={ax},={dx},={cx},~{dirflag},~{fpsr},~{flags}",
+                                       /*hasSideEffects=*/true);
+              llvm::Value* res = B.CreateCall(ia, {});
+              ci->replaceAllUsesWith(res);
+              to_erase.push_back(ci);
             }
           }
         }
@@ -3731,19 +3739,27 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
           continue;
         }
         if (mnem == "rdtsc" || mnem == "rdtscp") {
-          auto* cty = llvm::FunctionType::get(i64_ty, {}, false);
-          auto tsc_fn = mod.getOrInsertFunction("karyo.x86.rdtsc", cty);
-          llvm::Value* tsc = builder.CreateCall(tsc_fn, {});
           auto store_res32 = [&](const char* r64, const char* r32, llvm::Value* v32) {
             const char* rn = (arch_ == Arch::X86_64) ? r64 : r32;
             if (!reg_by_name.contains(rn)) return;
             llvm::Value* ext = (arch_ == Arch::X86_64) ? builder.CreateZExt(v32, i64_ty) : v32;
             builder.CreateStore(ext, reg_by_name[rn]->alloca);
           };
-          store_res32("RAX", "EAX", builder.CreateTrunc(tsc, builder.getInt32Ty()));
-          store_res32("RDX", "EDX", builder.CreateTrunc(builder.CreateLShr(tsc, 32), builder.getInt32Ty()));
-          if (mnem == "rdtscp") {
-            store_res32("RCX", "ECX", builder.getInt32(0));
+          if (mnem == "rdtsc") {
+            auto* cty = llvm::FunctionType::get(i64_ty, {}, false);
+            auto tsc_fn = mod.getOrInsertFunction("karyo.x86.rdtsc", cty);
+            llvm::Value* tsc = builder.CreateCall(tsc_fn, {});
+            store_res32("RAX", "EAX", builder.CreateTrunc(tsc, builder.getInt32Ty()));
+            store_res32("RDX", "EDX", builder.CreateTrunc(builder.CreateLShr(tsc, 32), builder.getInt32Ty()));
+          } else {
+            auto* i32_ty = builder.getInt32Ty();
+            auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty});
+            auto* cty = llvm::FunctionType::get(ret_ty, {}, false);
+            auto tscp_fn = mod.getOrInsertFunction("karyo.x86.rdtscp", cty);
+            llvm::Value* res = builder.CreateCall(tscp_fn, {});
+            store_res32("RAX", "EAX", builder.CreateExtractValue(res, 0));
+            store_res32("RDX", "EDX", builder.CreateExtractValue(res, 1));
+            store_res32("RCX", "ECX", builder.CreateExtractValue(res, 2));
           }
           continue;
         }

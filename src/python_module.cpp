@@ -1633,6 +1633,9 @@ std::shared_ptr<karyo::StateExpr> parse_state_expr(PyObject* d) {
   if (!kind_obj || !PyUnicode_Check(kind_obj)) return nullptr;
   std::string kind = PyUnicode_AsUTF8(kind_obj);
   auto expr = std::make_shared<karyo::StateExpr>();
+  if (PyObject* w_obj = PyDict_GetItemString(d, "byte_width"); w_obj && w_obj != Py_None) {
+    expr->byte_width = static_cast<uint32_t>(PyLong_AsUnsignedLong(w_obj));
+  }
   if (kind == "const") {
     expr->kind = karyo::StateExprKind::Const;
     PyObject* imm_obj = PyDict_GetItemString(d, "imm");
@@ -1643,8 +1646,6 @@ std::shared_ptr<karyo::StateExpr> parse_state_expr(PyObject* d) {
     if (r_obj && PyUnicode_Check(r_obj)) expr->reg_name = PyUnicode_AsUTF8(r_obj);
   } else if (kind == "mem") {
     expr->kind = karyo::StateExprKind::Mem;
-    PyObject* w_obj = PyDict_GetItemString(d, "byte_width");
-    if (w_obj) expr->byte_width = static_cast<uint32_t>(PyLong_AsUnsignedLong(w_obj));
     PyObject* lhs_obj = PyDict_GetItemString(d, "lhs");
     expr->lhs = parse_state_expr(lhs_obj);
   } else {

@@ -39,6 +39,20 @@ llvm::Value* int_bits_to_fp(llvm::IRBuilder<>& builder, llvm::Value* v, uint32_t
   return builder.CreateBitCast(coerce_pcode_int(builder, v, sz_bytes * 8), fty);
 }
 
+llvm::Value* emit_div_fault(llvm::IRBuilder<>& builder, llvm::Module& mod, llvm::Type* out_ty, llvm::Value* a,
+                            llvm::Value* b) {
+  unsigned bits = out_ty->getIntegerBitWidth();
+  std::string fn_name = "karyo.intrinsic.div_fault.i" + std::to_string(bits);
+  auto* fn_ty = llvm::FunctionType::get(out_ty, {out_ty, out_ty}, false);
+  auto fn_cal = mod.getOrInsertFunction(fn_name, fn_ty);
+  if (auto* fdecl = llvm::dyn_cast<llvm::Function>(fn_cal.getCallee())) {
+    fdecl->setDoesNotAccessMemory();
+    fdecl->setDoesNotThrow();
+    fdecl->setWillReturn();
+  }
+  return builder.CreateCall(fn_cal, {a, b});
+}
+
 }  // namespace
 
 llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, uint32_t opcode,
@@ -85,24 +99,42 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
       if (inputs.size() < 2) return nullptr;
       {
         auto [a, b] = bin_operands();
+        if (auto* cb = llvm::dyn_cast<llvm::ConstantInt>(b); cb && !is_udiv_defined(cb->getValue())) {
+          return emit_div_fault(builder, mod, out_ty, a, b);
+        }
         return builder.CreateUDiv(a, b);
       }
     case ghidra::CPUI_INT_SDIV:
       if (inputs.size() < 2) return nullptr;
       {
         auto [a, b] = bin_operands();
+        if (auto* cb = llvm::dyn_cast<llvm::ConstantInt>(b)) {
+          if (cb->getValue().isZero()) return emit_div_fault(builder, mod, out_ty, a, b);
+          if (auto* ca = llvm::dyn_cast<llvm::ConstantInt>(a); ca && !is_sdiv_defined(ca->getValue(), cb->getValue())) {
+            return emit_div_fault(builder, mod, out_ty, a, b);
+          }
+        }
         return builder.CreateSDiv(a, b);
       }
     case ghidra::CPUI_INT_REM:
       if (inputs.size() < 2) return nullptr;
       {
         auto [a, b] = bin_operands();
+        if (auto* cb = llvm::dyn_cast<llvm::ConstantInt>(b); cb && !is_udiv_defined(cb->getValue())) {
+          return emit_div_fault(builder, mod, out_ty, a, b);
+        }
         return builder.CreateURem(a, b);
       }
     case ghidra::CPUI_INT_SREM:
       if (inputs.size() < 2) return nullptr;
       {
         auto [a, b] = bin_operands();
+        if (auto* cb = llvm::dyn_cast<llvm::ConstantInt>(b)) {
+          if (cb->getValue().isZero()) return emit_div_fault(builder, mod, out_ty, a, b);
+          if (auto* ca = llvm::dyn_cast<llvm::ConstantInt>(a); ca && !is_sdiv_defined(ca->getValue(), cb->getValue())) {
+            return emit_div_fault(builder, mod, out_ty, a, b);
+          }
+        }
         return builder.CreateSRem(a, b);
       }
     case ghidra::CPUI_INT_AND:
@@ -254,7 +286,7 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
       if (!fty || !fv) return nullptr;
       if (opc == ghidra::CPUI_FLOAT_ROUND && out_bytes == 10) {
         auto* asm_ty = llvm::FunctionType::get(fty, {fty}, false);
-        auto* frndint_asm = llvm::InlineAsm::get(asm_ty, "frndint", "={st},{st}", /*hasSideEffects=*/false);
+        auto* frndint_asm = llvm::InlineAsm::get(asm_ty, "frndint", "={st},0", /*hasSideEffects=*/false);
         return builder.CreateBitCast(builder.CreateCall(frndint_asm, {fv}), out_ty);
       }
       llvm::Intrinsic::ID iid = llvm::Intrinsic::nearbyint;

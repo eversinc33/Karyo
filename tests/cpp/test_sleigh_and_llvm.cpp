@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <karyo/concolic_explorer.hpp>
 #include <karyo/disasm.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/overlay.hpp>
@@ -8,6 +9,8 @@
 #include <karyo/z3_engine.hpp>
 
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/Instructions.h>
 #include <opcodes.hh>
 
 TEST(SleighLLVMTest, MBACollapsesToSingleAddAndEmitsCoff) {
@@ -385,4 +388,148 @@ TEST(SleighLLVMTest, SharedX86SemanticsPredicatesAndEvaluators) {
   EXPECT_EQ(karyo::bit_width_to_byte_size(12u), 2u);
   EXPECT_EQ(karyo::bit_width_to_byte_size(16u), 2u);
   EXPECT_EQ(karyo::bit_width_to_byte_size(64u), 8u);
+}
+
+TEST(SleighLLVMTest, FrndintInlineAsmConstraintTiesInputAndOutput) {
+  auto lifted = std::make_unique<karyo::LiftedModule>(karyo::Arch::X86_64, "frndint_test", 0x140001000ULL);
+  auto& ctx = lifted->context();
+  auto& mod = lifted->module();
+  auto* i80_ty = llvm::Type::getIntNTy(ctx, 80);
+  auto* fn_ty = llvm::FunctionType::get(i80_ty, {i80_ty}, false);
+  auto* fn = llvm::Function::Create(fn_ty, llvm::Function::ExternalLinkage, "frndint_test", mod);
+  auto* bb = llvm::BasicBlock::Create(ctx, "entry", fn);
+  llvm::IRBuilder<> builder(bb);
+
+  llvm::Value* rounded = karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_FLOAT_ROUND),
+                                                    {fn->getArg(0)}, /*out_bytes=*/10);
+  ASSERT_NE(rounded, nullptr);
+  builder.CreateRet(rounded);
+
+  std::string err;
+  ASSERT_TRUE(lifted->verify(&err)) << err;
+
+  llvm::InlineAsm* found_asm = nullptr;
+  for (auto& I : *bb) {
+    if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
+      if (auto* ia = llvm::dyn_cast<llvm::InlineAsm>(ci->getCalledOperand())) {
+        found_asm = ia;
+      }
+    }
+  }
+  ASSERT_NE(found_asm, nullptr) << "Expected inline asm call for 80-bit CPUI_FLOAT_ROUND";
+  EXPECT_EQ(found_asm->getAsmString(), "frndint");
+  EXPECT_EQ(found_asm->getConstraintString(), "={st},0");
+}
+
+TEST(SleighLLVMTest, PCodeLoweringDivZeroAndSdivOverflowAvoidUBAndDoNotFoldToNumerator) {
+  auto lifted = std::make_unique<karyo::LiftedModule>(karyo::Arch::X86_64, "div_fault_test", 0x140001000ULL);
+  auto& ctx = lifted->context();
+  auto& mod = lifted->module();
+  auto* i32_ty = llvm::Type::getInt32Ty(ctx);
+  auto* fn_ty = llvm::FunctionType::get(i32_ty, {i32_ty}, false);
+  auto* fn = llvm::Function::Create(fn_ty, llvm::Function::ExternalLinkage, "div_fault_test", mod);
+  auto* bb = llvm::BasicBlock::Create(ctx, "entry", fn);
+  llvm::IRBuilder<> builder(bb);
+
+  llvm::Value* num = fn->getArg(0);
+  llvm::Value* zero = llvm::ConstantInt::get(i32_ty, 0);
+  llvm::Value* int_min = llvm::ConstantInt::get(i32_ty, 0x80000000u);
+  llvm::Value* neg_one = llvm::ConstantInt::get(i32_ty, 0xFFFFFFFFu);
+
+  llvm::Value* udiv0 =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_DIV), {num, zero}, 4);
+  llvm::Value* urem0 =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_REM), {num, zero}, 4);
+  llvm::Value* sdiv_ovf =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_SDIV), {int_min, neg_one}, 4);
+  llvm::Value* srem_ovf =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_SREM), {int_min, neg_one}, 4);
+
+  ASSERT_NE(udiv0, nullptr);
+  ASSERT_NE(urem0, nullptr);
+  ASSERT_NE(sdiv_ovf, nullptr);
+  ASSERT_NE(srem_ovf, nullptr);
+
+  auto expect_fault_call = [](llvm::Value* v, llvm::Value* forbidden_num) {
+    EXPECT_NE(v, forbidden_num) << "Faulting division must not fold to numerator";
+    EXPECT_FALSE(llvm::isa<llvm::PoisonValue>(v)) << "Faulting division must not produce LLVM poison UB";
+    EXPECT_FALSE(llvm::isa<llvm::UndefValue>(v)) << "Faulting division must not produce LLVM undef";
+    auto* ci = llvm::dyn_cast<llvm::CallInst>(v);
+    ASSERT_NE(ci, nullptr) << "Expected opaque div_fault intrinsic call";
+    ASSERT_NE(ci->getCalledFunction(), nullptr);
+    EXPECT_TRUE(ci->getCalledFunction()->getName().starts_with("karyo.intrinsic.div_fault"))
+        << "Unexpected callee: " << ci->getCalledFunction()->getName().str();
+  };
+
+  expect_fault_call(udiv0, num);
+  expect_fault_call(urem0, num);
+  expect_fault_call(sdiv_ovf, int_min);
+  expect_fault_call(srem_ovf, int_min);
+
+  llvm::Value* sum = builder.CreateAdd(builder.CreateAdd(udiv0, urem0), builder.CreateAdd(sdiv_ovf, srem_ovf));
+  builder.CreateRet(sum);
+  std::string err;
+  ASSERT_TRUE(lifted->verify(&err)) << err;
+}
+
+TEST(SleighLLVMTest, StateExprRespectsByteWidthWrapping) {
+  class MockStateView : public karyo::ConcolicStateView {
+   public:
+    std::optional<uint64_t> read_reg(const std::string& name) const override {
+      if (name == "EAX") return 0xFFFFFFFFULL;
+      if (name == "EBX") return 1ULL;
+      if (name == "ECX") return 0ULL;
+      if (name == "EDX") return 0x100000008ULL;
+      return std::nullopt;
+    }
+    std::optional<uint64_t> read_mem(karyo::VA, uint32_t) const override { return std::nullopt; }
+  } view;
+
+  auto eax = karyo::StateExpr::make_reg("EAX");
+  auto ebx = karyo::StateExpr::make_reg("EBX");
+  auto ecx = karyo::StateExpr::make_reg("ECX");
+  auto edx = karyo::StateExpr::make_reg("EDX");
+
+  auto add32 = karyo::StateExpr::make_bin(karyo::StateExprKind::Add, eax, ebx);
+  add32->byte_width = 4;
+  EXPECT_EQ(view.eval(*add32), std::optional<uint64_t>(0ULL));
+
+  auto sub32 = karyo::StateExpr::make_bin(karyo::StateExprKind::Sub, ecx, ebx);
+  sub32->byte_width = 4;
+  EXPECT_EQ(view.eval(*sub32), std::optional<uint64_t>(0xFFFFFFFFULL));
+
+  auto shl32 = karyo::StateExpr::make_bin(karyo::StateExprKind::Shl, ebx, karyo::StateExpr::make_const(32));
+  shl32->byte_width = 4;
+  EXPECT_EQ(view.eval(*shl32), std::optional<uint64_t>(0ULL));
+
+  auto lshr32 = karyo::StateExpr::make_bin(karyo::StateExprKind::LShr, edx, ebx);
+  lshr32->byte_width = 4;
+  EXPECT_EQ(view.eval(*lshr32), std::optional<uint64_t>(4ULL));
+
+  // Default 64-bit width continues to compute full 64-bit arithmetic.
+  auto add64 = karyo::StateExpr::make_bin(karyo::StateExprKind::Add, eax, ebx);
+  EXPECT_EQ(view.eval(*add64), std::optional<uint64_t>(0x100000000ULL));
+}
+
+TEST(SleighLLVMTest, SleighX86ShiftMasksCountBeforePCodeShift) {
+  // Confirm x86 SLEIGH masks variable shift counts before emitting CPUI_INT_LEFT,
+  // while raw P-Code CPUI_INT_LEFT/RIGHT follows Ghidra P-Code semantics (0 when count >= bw).
+  karyo::OverlayMap ov;
+  ov.add_region(0x140001000ULL, {0xD3, 0xE0}, karyo::MemoryMutability::Constant);  // shl eax, cl
+  karyo::SleighEngine sleigh(karyo::Arch::X86_64);
+  auto pinsn = sleigh.lift_insn(ov, 0x140001000ULL);
+  bool saw_mask_0x1f = false;
+  bool saw_int_left = false;
+  for (const auto& op : pinsn.ops) {
+    auto opc = static_cast<ghidra::OpCode>(op.opcode);
+    if (opc == ghidra::CPUI_INT_AND && op.inputs.size() >= 2 && op.inputs[1].space == karyo::VarnodeSpace::Const &&
+        op.inputs[1].offset == 0x1f) {
+      saw_mask_0x1f = true;
+    }
+    if (opc == ghidra::CPUI_INT_LEFT) {
+      saw_int_left = true;
+    }
+  }
+  EXPECT_TRUE(saw_mask_0x1f) << "Expected SLEIGH x86 shl eax, cl to mask count with 0x1f before INT_LEFT";
+  EXPECT_TRUE(saw_int_left);
 }

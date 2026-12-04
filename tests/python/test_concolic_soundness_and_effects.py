@@ -1474,6 +1474,169 @@ def test_sys_insn_invalidates_memory_and_uses_distinct_clobber_outputs(tmp_path:
     )
 
 
+def test_rdtscp_ecx_is_symbolic_not_constant_zero(tmp_path: Path) -> None:
+    """`RDTSCP` must model ECX (TSC_AUX) as an opaque symbolic value rather than constant 0,
+    so anti-analysis code branching on ECX retains both paths."""
+    text = bytearray(b"\xCC" * 0x200)
+    # 0x140001000:
+    #   rdtscp                  ; 0F 01 F9
+    #   test ecx, ecx           ; 85 C9
+    #   jz +6                   ; 74 06 -> 0x14000100D
+    #   mov eax, 0x11111111     ; B8 11 11 11 11 (286331153)
+    #   ret                     ; C3
+    # 0x14000100D:
+    #   mov eax, 0x22222222     ; B8 22 22 22 22 (572662306)
+    #   ret                     ; C3
+    code = (
+        b"\x0F\x01\xF9"
+        b"\x85\xC9"
+        b"\x74\x06"
+        b"\xB8\x11\x11\x11\x11"
+        b"\xC3"
+        b"\xB8\x22\x22\x22\x22"
+        b"\xC3"
+    )
+    text[0 : len(code)] = code
+    pe = tmp_path / "rdtscp_aux.exe"
+    pe.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe, tmp_path / "rdtscp_aux_ws", discover_functions=False)
+    res = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=0))
+    ok, err = res.ir.verify()
+    assert ok, err
+    ir = res.ir.text
+    assert "ret i64 572662306" not in ir, f"RDTSCP folded ECX to constant 0:\n{ir}"
+    assert "286331153" in ir and "572662306" in ir, (
+        f"Expected both non-zero and zero ECX branches to remain reachable:\n{ir}"
+    )
+
+
+def test_concolic_div_zero_and_sdiv_overflow_do_not_fold_to_numerator(tmp_path: Path) -> None:
+    """Concrete divide-by-zero and signed INT_MIN / -1 in ConcolicExplorer must not fold
+    to the numerator."""
+    # Part A: concrete unsigned divide by zero
+    text_a = bytearray(b"\xCC" * 0x200)
+    #   xor edx, edx            ; 31 D2
+    #   mov eax, 0x12345678     ; B8 78 56 34 12 (305419896)
+    #   xor ecx, ecx            ; 31 C9
+    #   div ecx                 ; F7 F1
+    #   ret                     ; C3
+    code_a = b"\x31\xD2\xB8\x78\x56\x34\x12\x31\xC9\xF7\xF1\xC3"
+    text_a[0 : len(code_a)] = code_a
+    pe_a = tmp_path / "div_zero.exe"
+    pe_a.write_bytes(build_pe64_three_sections(bytes(text_a), b"\x00" * 64, b"\x00" * 0x200))
+    proj_a = karyo.create(pe_a, tmp_path / "div_zero_ws", discover_functions=False)
+    res_a = proj_a.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=0))
+    ok, err = res_a.ir.verify()
+    assert ok, err
+    ir_a = res_a.ir.text
+    assert "ret i64 305419896" not in ir_a, f"Unsigned divide-by-zero folded to numerator:\n{ir_a}"
+    assert "@karyo.intrinsic.div_fault" in ir_a, f"Expected div_fault intrinsic for div-by-zero:\n{ir_a}"
+
+    # Part B: concrete signed INT64_MIN / -1 (EDX:EAX = 0x80000000_00000000, ECX = -1)
+    text_b = bytearray(b"\xCC" * 0x200)
+    #   mov edx, 0x80000000     ; BA 00 00 00 80
+    #   xor eax, eax            ; 31 C0
+    #   mov ecx, 0xFFFFFFFF     ; B9 FF FF FF FF
+    #   idiv ecx                ; F7 F9  -> 64-bit INT64_MIN / -1 at CPUI_INT_SDIV
+    #   ret                     ; C3
+    code_b = b"\xBA\x00\x00\x00\x80\x31\xC0\xB9\xFF\xFF\xFF\xFF\xF7\xF9\xC3"
+    text_b[0 : len(code_b)] = code_b
+    pe_b = tmp_path / "sdiv_ovf.exe"
+    pe_b.write_bytes(build_pe64_three_sections(bytes(text_b), b"\x00" * 64, b"\x00" * 0x200))
+    proj_b = karyo.create(pe_b, tmp_path / "sdiv_ovf_ws", discover_functions=False)
+    res_b = proj_b.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=0))
+    ok, err = res_b.ir.verify()
+    assert ok, err
+    ir_b = res_b.ir.text
+    assert "ret i64 0" not in ir_b, f"Signed INT_MIN / -1 folded to numerator low 32 bits:\n{ir_b}"
+    assert "@karyo.intrinsic.div_fault" in ir_b, f"Expected div_fault intrinsic for signed div overflow:\n{ir_b}"
+
+
+def test_fork_on_setcc_correlates_flags_eliminating_infeasible_paths(tmp_path: Path) -> None:
+    """When `fork_on_setcc` splits on `sete al` / `setc al`, it must concretize the corresponding
+    flag(s) (`ZF` / `CF`) on each forked branch so subsequent `jz` / `jc` does not explore
+    infeasible `(al==1 && flag==0)` or `(al==0 && flag==1)` paths."""
+    # Part A: sete al; jz ...
+    text_a = bytearray(b"\xCC" * 0x200)
+    #   xor eax, eax            ; 31 C0
+    #   test ecx, ecx           ; 85 C9   (ZF = (ecx == 0))
+    #   sete al                 ; 0F 94 C0
+    #   jz +6                   ; 74 06
+    #   or eax, 0x100           ; 0D 00 01 00 00 -> 256 if al==0 (feasible), 257 if al==1 (infeasible!)
+    #   ret                     ; C3
+    # .zf_one:
+    #   or eax, 0x200           ; 0D 00 02 00 00 -> 513 if al==1 (feasible), 512 if al==0 (infeasible!)
+    #   ret                     ; C3
+    code_a = (
+        b"\x31\xC0"
+        b"\x85\xC9"
+        b"\x0F\x94\xC0"
+        b"\x74\x06"
+        b"\x0D\x00\x01\x00\x00"
+        b"\xC3"
+        b"\x0D\x00\x02\x00\x00"
+        b"\xC3"
+    )
+    text_a[0 : len(code_a)] = code_a
+    pe_a = tmp_path / "setcc_zf.exe"
+    pe_a.write_bytes(build_pe64_three_sections(bytes(text_a), b"\x00" * 64, b"\x00" * 0x200))
+    proj_a = karyo.create(pe_a, tmp_path / "setcc_zf_ws", discover_functions=False)
+    res_a = proj_a.explore_concolic(
+        karyo.ConcolicConfig(entry_va=0x140001000, num_args=1, fork_on_setcc=True)
+    )
+    ok, err = res_a.ir.verify()
+    assert ok, err
+    ir_a = res_a.ir.text
+    assert "256" in ir_a and "513" in ir_a, f"Expected feasible paths (256 and 513):\n{ir_a}"
+    assert "257" not in ir_a and "512" not in ir_a, (
+        f"Infeasible (al!=ZF) paths were explored after fork_on_setcc:\n{ir_a}"
+    )
+    assert res_a.nodes_emitted == 3 and len(res_a.edges) == 2 and len(res_a.ret_sites) == 2, (
+        f"fork_on_setcc explored infeasible (al!=ZF) paths: nodes={res_a.nodes_emitted}, "
+        f"edges={res_a.edges}, ret_sites={len(res_a.ret_sites)}"
+    )
+
+    # Part B: setc al; jc ...
+    text_b = bytearray(b"\xCC" * 0x200)
+    #   xor eax, eax            ; 31 C0
+    #   cmp ecx, 10             ; 83 F9 0A  (CF = (ecx < 10))
+    #   setc al                 ; 0F 92 C0
+    #   jc +6                   ; 72 06
+    #   or eax, 0x100           ; 0D 00 01 00 00 -> 256 if al==0 (feasible), 257 if al==1 (infeasible!)
+    #   ret                     ; C3
+    # .cf_one:
+    #   or eax, 0x200           ; 0D 00 02 00 00 -> 513 if al==1 (feasible), 512 if al==0 (infeasible!)
+    #   ret                     ; C3
+    code_b = (
+        b"\x31\xC0"
+        b"\x83\xF9\x0A"
+        b"\x0F\x92\xC0"
+        b"\x72\x06"
+        b"\x0D\x00\x01\x00\x00"
+        b"\xC3"
+        b"\x0D\x00\x02\x00\x00"
+        b"\xC3"
+    )
+    text_b[0 : len(code_b)] = code_b
+    pe_b = tmp_path / "setcc_cf.exe"
+    pe_b.write_bytes(build_pe64_three_sections(bytes(text_b), b"\x00" * 64, b"\x00" * 0x200))
+    proj_b = karyo.create(pe_b, tmp_path / "setcc_cf_ws", discover_functions=False)
+    res_b = proj_b.explore_concolic(
+        karyo.ConcolicConfig(entry_va=0x140001000, num_args=1, fork_on_setcc=True)
+    )
+    ok, err = res_b.ir.verify()
+    assert ok, err
+    ir_b = res_b.ir.text
+    assert "256" in ir_b and "513" in ir_b, f"Expected feasible paths (256 and 513):\n{ir_b}"
+    assert "257" not in ir_b and "512" not in ir_b, (
+        f"Infeasible (al!=CF) paths were explored after fork_on_setcc:\n{ir_b}"
+    )
+    assert res_b.nodes_emitted == 3 and len(res_b.edges) == 2 and len(res_b.ret_sites) == 2, (
+        f"fork_on_setcc explored infeasible (al!=CF) paths: nodes={res_b.nodes_emitted}, "
+        f"edges={res_b.edges}, ret_sites={len(res_b.ret_sites)}"
+    )
+
+
 
 
 

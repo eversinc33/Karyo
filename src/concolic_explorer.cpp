@@ -387,11 +387,21 @@ std::shared_ptr<StateExpr> StateExpr::make_bin(StateExprKind kind, std::shared_p
 }
 
 std::optional<uint64_t> ConcolicStateView::eval(const StateExpr& expr) const {
+  auto mask_width = [](uint64_t v, uint32_t byte_width) -> uint64_t {
+    if (byte_width > 0 && byte_width < 8) {
+      return v & ((1ULL << (byte_width * 8)) - 1ULL);
+    }
+    return v;
+  };
+  const unsigned bits = (expr.byte_width > 0 && expr.byte_width < 8) ? (expr.byte_width * 8u) : 64u;
   switch (expr.kind) {
     case StateExprKind::Const:
-      return expr.imm;
-    case StateExprKind::Reg:
-      return read_reg(expr.reg_name);
+      return mask_width(expr.imm, expr.byte_width);
+    case StateExprKind::Reg: {
+      auto v = read_reg(expr.reg_name);
+      if (!v) return std::nullopt;
+      return mask_width(*v, expr.byte_width);
+    }
     case StateExprKind::Mem: {
       if (!expr.lhs) return std::nullopt;
       auto addr = eval(*expr.lhs);
@@ -403,24 +413,35 @@ std::optional<uint64_t> ConcolicStateView::eval(const StateExpr& expr) const {
       auto a = eval(*expr.lhs);
       auto b = eval(*expr.rhs);
       if (!a || !b) return std::nullopt;
+      uint64_t lhs_v = mask_width(*a, expr.byte_width);
+      uint64_t rhs_v = mask_width(*b, expr.byte_width);
+      uint64_t res = 0;
       switch (expr.kind) {
         case StateExprKind::Add:
-          return *a + *b;
+          res = lhs_v + rhs_v;
+          break;
         case StateExprKind::Sub:
-          return *a - *b;
+          res = lhs_v - rhs_v;
+          break;
         case StateExprKind::And:
-          return *a & *b;
+          res = lhs_v & rhs_v;
+          break;
         case StateExprKind::Or:
-          return *a | *b;
+          res = lhs_v | rhs_v;
+          break;
         case StateExprKind::Xor:
-          return *a ^ *b;
+          res = lhs_v ^ rhs_v;
+          break;
         case StateExprKind::Shl:
-          return (*b >= 64) ? 0ULL : (*a << *b);
+          res = (rhs_v >= bits) ? 0ULL : (lhs_v << rhs_v);
+          break;
         case StateExprKind::LShr:
-          return (*b >= 64) ? 0ULL : (*a >> *b);
+          res = (rhs_v >= bits) ? 0ULL : (lhs_v >> rhs_v);
+          break;
         default:
           return std::nullopt;
       }
+      return mask_width(res, expr.byte_width);
     }
   }
 }
@@ -4168,9 +4189,6 @@ class ExplorerSession {
         }
 
         if (cinsn.special == SpecialInsnKind::Rdtsc || cinsn.special == SpecialInsnKind::Rdtscp) {
-          auto* fn_ty = llvm::FunctionType::get(ir.getInt64Ty(), {}, false);
-          auto tsc_fn = mod_->getOrInsertFunction("karyo.x86.rdtsc", fn_ty);
-          llvm::Value* tsc = ir.CreateCall(tsc_fn, {});
           auto store_zext32 = [&](const char* rname, llvm::Value* v32) {
             auto [off, sz] = reg_by_name_.at(rname);
             erase_overlapping_twoval(s.st.reg_twoval, off, sz);
@@ -4180,10 +4198,22 @@ class ExplorerSession {
             s.reg_ssa_cache[off] = {sz, ext};
             ir.CreateStore(ext, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
           };
-          store_zext32(arch_ == Arch::X86_64 ? "RAX" : "EAX", ir.CreateTrunc(tsc, ir.getInt32Ty()));
-          store_zext32(arch_ == Arch::X86_64 ? "RDX" : "EDX", ir.CreateTrunc(ir.CreateLShr(tsc, 32), ir.getInt32Ty()));
-          if (cinsn.special == SpecialInsnKind::Rdtscp) {
-            store_zext32(arch_ == Arch::X86_64 ? "RCX" : "ECX", ir.getInt32(0));
+          if (cinsn.special == SpecialInsnKind::Rdtsc) {
+            auto* fn_ty = llvm::FunctionType::get(ir.getInt64Ty(), {}, false);
+            auto tsc_fn = mod_->getOrInsertFunction("karyo.x86.rdtsc", fn_ty);
+            llvm::Value* tsc = ir.CreateCall(tsc_fn, {});
+            store_zext32(arch_ == Arch::X86_64 ? "RAX" : "EAX", ir.CreateTrunc(tsc, ir.getInt32Ty()));
+            store_zext32(arch_ == Arch::X86_64 ? "RDX" : "EDX",
+                         ir.CreateTrunc(ir.CreateLShr(tsc, 32), ir.getInt32Ty()));
+          } else {
+            auto* i32_ty = ir.getInt32Ty();
+            auto* ret_ty = llvm::StructType::get(*ctx_, {i32_ty, i32_ty, i32_ty});
+            auto* fn_ty = llvm::FunctionType::get(ret_ty, {}, false);
+            auto tscp_fn = mod_->getOrInsertFunction("karyo.x86.rdtscp", fn_ty);
+            llvm::Value* res = ir.CreateCall(tscp_fn, {});
+            store_zext32(arch_ == Arch::X86_64 ? "RAX" : "EAX", ir.CreateExtractValue(res, 0));
+            store_zext32(arch_ == Arch::X86_64 ? "RDX" : "EDX", ir.CreateExtractValue(res, 1));
+            store_zext32(arch_ == Arch::X86_64 ? "RCX" : "ECX", ir.CreateExtractValue(res, 2));
           }
           continue;
         }
@@ -4542,21 +4572,28 @@ class ExplorerSession {
                        [&](auto* a, auto* b) { return ir.CreateMul(a, b); });
               break;
             case ghidra::CPUI_INT_DIV:
-              eval_bin([](const auto& a, const auto& b) { return is_udiv_defined(b) ? a.udiv(b) : a; },
-                       [&](auto* a, auto* b) { return ir.CreateUDiv(a, b); });
-              break;
             case ghidra::CPUI_INT_SDIV:
-              eval_bin([](const auto& a, const auto& b) { return is_sdiv_defined(a, b) ? a.sdiv(b) : a; },
-                       [&](auto* a, auto* b) { return ir.CreateSDiv(a, b); });
-              break;
             case ghidra::CPUI_INT_REM:
-              eval_bin([](const auto& a, const auto& b) { return is_udiv_defined(b) ? a.urem(b) : a; },
-                       [&](auto* a, auto* b) { return ir.CreateURem(a, b); });
+            case ghidra::CPUI_INT_SREM: {
+              SymVal a = read_vn(op.inputs[0]);
+              unsigned bw = a.ir->getType()->getIntegerBitWidth();
+              SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+              if (a.cval && b.cval) {
+                bool is_signed = (opc == ghidra::CPUI_INT_SDIV || opc == ghidra::CPUI_INT_SREM);
+                bool defined = is_signed ? is_sdiv_defined(*a.cval, *b.cval) : is_udiv_defined(*b.cval);
+                if (defined) {
+                  llvm::APInt r = (opc == ghidra::CPUI_INT_DIV)    ? a.cval->udiv(*b.cval)
+                                  : (opc == ghidra::CPUI_INT_SDIV) ? a.cval->sdiv(*b.cval)
+                                  : (opc == ghidra::CPUI_INT_REM)  ? a.cval->urem(*b.cval)
+                                                                   : a.cval->srem(*b.cval);
+                  write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
+                  break;
+                }
+              }
+              llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+              write_vn(*op.output, SymVal{res, std::nullopt});
               break;
-            case ghidra::CPUI_INT_SREM:
-              eval_bin([](const auto& a, const auto& b) { return is_sdiv_defined(a, b) ? a.srem(b) : a; },
-                       [&](auto* a, auto* b) { return ir.CreateSRem(a, b); });
-              break;
+            }
             case ghidra::CPUI_INT_AND:
               eval_bin([](const auto& a, const auto& b) { return a & b; },
                        [&](auto* a, auto* b) { return ir.CreateAnd(a, b); });
@@ -5301,26 +5338,68 @@ class ExplorerSession {
               ir.CreateCondBr(cond_i1, t_bb, f_bb);
 
               uint32_t coff = resolve_reg_compact_off(last_op.output->offset, 1);
-              auto write_reg8_const = [&](ExecStep& es, llvm::BasicBlock* bb, uint8_t val) {
-                es.st.regs[coff] = val;
-                es.st.reg_known.mark(coff, 1, true);
+              auto write_reg8_const = [&](ExecStep& es, llvm::BasicBlock* bb, uint32_t off, uint8_t val) {
+                erase_overlapping_twoval(es.st.reg_twoval, off, 1);
+                es.st.regs[off] = val;
+                es.st.reg_known.mark(off, 1, true);
                 es.reg_ssa_cache.clear();
                 llvm::IRBuilder<> bir(bb);
                 llvm::Value* cv = llvm::ConstantInt::get(bir.getInt8Ty(), val);
-                bir.CreateStore(cv, bir.CreateInBoundsGEP(bir.getInt8Ty(), out_regs_, bir.getInt64(coff)));
+                bir.CreateStore(cv, bir.CreateInBoundsGEP(bir.getInt8Ty(), out_regs_, bir.getInt64(off)));
+              };
+              auto write_flag_const = [&](ExecStep& es, llvm::BasicBlock* bb, const char* fname, uint8_t val) {
+                auto fit = reg_by_name_.find(fname);
+                if (fit == reg_by_name_.end() || fit->second.second != 1) return;
+                write_reg8_const(es, bb, fit->second.first, val);
+              };
+              auto correlate_setcc_flags = [&](ExecStep& es, llvm::BasicBlock* bb, bool branch_val) {
+                const std::string& m = cinsn.dis.mnemonic;
+                if (m == "sete" || m == "setz") {
+                  write_flag_const(es, bb, "ZF", branch_val ? 1 : 0);
+                } else if (m == "setne" || m == "setnz") {
+                  write_flag_const(es, bb, "ZF", branch_val ? 0 : 1);
+                } else if (m == "setb" || m == "setc" || m == "setnae") {
+                  write_flag_const(es, bb, "CF", branch_val ? 1 : 0);
+                } else if (m == "setae" || m == "setnb" || m == "setnc") {
+                  write_flag_const(es, bb, "CF", branch_val ? 0 : 1);
+                } else if (m == "sets") {
+                  write_flag_const(es, bb, "SF", branch_val ? 1 : 0);
+                } else if (m == "setns") {
+                  write_flag_const(es, bb, "SF", branch_val ? 0 : 1);
+                } else if (m == "seto") {
+                  write_flag_const(es, bb, "OF", branch_val ? 1 : 0);
+                } else if (m == "setno") {
+                  write_flag_const(es, bb, "OF", branch_val ? 0 : 1);
+                } else if (m == "setp" || m == "setpe") {
+                  write_flag_const(es, bb, "PF", branch_val ? 1 : 0);
+                } else if (m == "setnp" || m == "setpo") {
+                  write_flag_const(es, bb, "PF", branch_val ? 0 : 1);
+                } else if ((m == "setbe" || m == "setna") && !branch_val) {
+                  write_flag_const(es, bb, "CF", 0);
+                  write_flag_const(es, bb, "ZF", 0);
+                } else if ((m == "seta" || m == "setnbe") && branch_val) {
+                  write_flag_const(es, bb, "CF", 0);
+                  write_flag_const(es, bb, "ZF", 0);
+                } else if ((m == "setle" || m == "setng") && !branch_val) {
+                  write_flag_const(es, bb, "ZF", 0);
+                } else if ((m == "setg" || m == "setnle") && branch_val) {
+                  write_flag_const(es, bb, "ZF", 0);
+                }
               };
 
               ExecStep ft = s;
               ft.dst_bb = t_bb;
               ft.st.branch_tag = 1;
-              write_reg8_const(ft, t_bb, 1);
+              write_reg8_const(ft, t_bb, coff, 1);
+              correlate_setcc_flags(ft, t_bb, true);
               ft.insn_idx = s.insn_idx + 1;
               ft.op_idx = 0;
 
               ExecStep ff = std::move(s);
               ff.dst_bb = f_bb;
               ff.st.branch_tag = 2;
-              write_reg8_const(ff, f_bb, 0);
+              write_reg8_const(ff, f_bb, coff, 0);
+              correlate_setcc_flags(ff, f_bb, false);
               ff.insn_idx = ff.insn_idx + 1;
               ff.op_idx = 0;
 
