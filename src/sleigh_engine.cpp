@@ -1,4 +1,5 @@
 #include <karyo/sleigh_engine.hpp>
+#include <karyo/x86_reg_layout.hpp>
 
 #include "loadimage.hh"
 #include "opcodes.hh"
@@ -386,6 +387,90 @@ void normalize_bitscan_loops(PCodeInsn& insn) {
   ops.insert(ops.begin() + rep_start, repl.begin(), repl.end());
 }
 
+bool is_of_reg(const PCodeVarnode& vn) {
+  return vn.space == VarnodeSpace::Register && vn.offset == X86FlagOffsets::kOF && vn.size == 1;
+}
+
+/// Normalize one-bit `SHR` (`D0 /5`, `D1 /5`) so `OF` receives the pre-shift MSB (`operand s< 0`)
+/// instead of SLEIGH's constant `0`.
+void normalize_shr1_of(PCodeInsn& insn) {
+  auto& ops = insn.ops;
+  for (size_t i = 0; i + 1 < ops.size(); ++i) {
+    if (ops[i].opcode != ghidra::CPUI_COPY || !ops[i].output || !is_of_reg(*ops[i].output) ||
+        ops[i].inputs.size() != 1 || !is_const_val(ops[i].inputs[0], 0)) {
+      continue;
+    }
+
+    auto make_of_sless = [](const PCodeVarnode& of_vn, const PCodeVarnode& operand) -> PCodeOp {
+      PCodeOp op;
+      op.opcode = static_cast<uint32_t>(ghidra::CPUI_INT_SLESS);
+      op.output = of_vn;
+      PCodeVarnode zero;
+      zero.space = VarnodeSpace::Const;
+      zero.offset = 0;
+      zero.size = operand.size;
+      op.inputs = {operand, zero};
+      return op;
+    };
+
+    const auto& next = ops[i + 1];
+    if (next.opcode == ghidra::CPUI_INT_RIGHT && next.inputs.size() == 2 && is_const_val(next.inputs[1], 1)) {
+      ops[i] = make_of_sless(*ops[i].output, next.inputs[0]);
+      continue;
+    }
+
+    if (i + 2 < ops.size() && next.opcode == ghidra::CPUI_LOAD && next.output) {
+      const auto& sh = ops[i + 2];
+      if (sh.opcode == ghidra::CPUI_INT_RIGHT && sh.inputs.size() == 2 && sh.inputs[0] == *next.output &&
+          is_const_val(sh.inputs[1], 1)) {
+        PCodeVarnode of_vn = *ops[i].output;
+        PCodeOp load_op = std::move(ops[i + 1]);
+        PCodeVarnode loaded_vn = *load_op.output;
+        ops[i] = std::move(load_op);
+        ops[i + 1] = make_of_sless(of_vn, loaded_vn);
+        ++i;
+      }
+    }
+  }
+}
+
+/// Normalize `PUSHF`/`PUSHFD`/`PUSHFQ` so reserved bit 1 (`0x2`) is always set in the stored
+/// flags image (`rflags`/`eflags`/`flags`), matching x86/x86-64 hardware.
+void normalize_pushf_reserved_bit1(PCodeInsn& insn) {
+  auto& ops = insn.ops;
+  for (size_t i = 0; i < ops.size(); ++i) {
+    if (ops[i].opcode != ghidra::CPUI_STORE || ops[i].inputs.size() != 3) continue;
+    const PCodeVarnode& val = ops[i].inputs[2];
+    if (val.space != VarnodeSpace::Register) continue;
+    if (val.reg_name != "rflags" && val.reg_name != "eflags" && val.reg_name != "flags") continue;
+
+    const int64_t ins_idx = static_cast<int64_t>(i);
+    for (size_t j = 0; j < ops.size(); ++j) {
+      if ((ops[j].opcode == ghidra::CPUI_BRANCH || ops[j].opcode == ghidra::CPUI_CBRANCH) && !ops[j].inputs.empty() &&
+          ops[j].inputs[0].space == VarnodeSpace::Const) {
+        int64_t cur_delta = rel_pcode_delta(ops[j].inputs[0]);
+        int64_t target = static_cast<int64_t>(j) + cur_delta;
+        if (static_cast<int64_t>(j) < ins_idx && target >= ins_idx) {
+          ops[j].inputs[0].offset = static_cast<uint64_t>(cur_delta + 1);
+        } else if (static_cast<int64_t>(j) >= ins_idx && target < ins_idx) {
+          ops[j].inputs[0].offset = static_cast<uint64_t>(cur_delta - 1);
+        }
+      }
+    }
+
+    PCodeOp or_bit1;
+    or_bit1.opcode = static_cast<uint32_t>(ghidra::CPUI_INT_OR);
+    or_bit1.output = val;
+    PCodeVarnode bit1;
+    bit1.space = VarnodeSpace::Const;
+    bit1.offset = 2;
+    bit1.size = val.size;
+    or_bit1.inputs = {val, bit1};
+    ops.insert(ops.begin() + ins_idx, std::move(or_bit1));
+    ++i;
+  }
+}
+
 }  // namespace
 
 struct SleighEngine::Impl {
@@ -485,6 +570,8 @@ PCodeInsn SleighEngine::lift_insn(const OverlayMap& mem, VA va) {
     }() + ": " + e.explain);
   }
   normalize_bitscan_loops(insn);
+  normalize_shr1_of(insn);
+  normalize_pushf_reserved_bit1(insn);
   return insn;
 }
 

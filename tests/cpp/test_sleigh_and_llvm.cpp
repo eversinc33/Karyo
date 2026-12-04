@@ -764,3 +764,162 @@ TEST(SleighLLVMTest, PCodeLoweringSymbolicDivAndRemGuardDefinednessAndAgreeWithC
   std::string err;
   ASSERT_TRUE(lifted->verify(&err)) << err;
 }
+
+TEST(SleighLLVMTest, ShrByOneSetsOFToPreShiftMSBAndSarByOneClearsOF) {
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  karyo::LiftOptions opts;
+  opts.opt_pipeline = "default<O2>";
+
+  struct ShrCase {
+    const char* name;
+    std::vector<uint8_t> code;
+    const char* expected_ir;
+  };
+  const std::vector<ShrCase> cases = {
+      // mov al, cl; shr al, 1; seto al; movzx eax, al; ret
+      {"shr1_r8",
+       {0x88, 0xC8, 0xD0, 0xE8, 0x0F, 0x90, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3},
+       R"(
+         define i64 @exp_r8(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %sh = lshr i64 %rcx, 7
+           %bit = and i64 %sh, 1
+           ret i64 %bit
+         }
+       )"},
+      // mov ax, cx; shr ax, 1; seto al; movzx eax, al; ret
+      {"shr1_r16",
+       {0x66, 0x89, 0xC8, 0x66, 0xD1, 0xE8, 0x0F, 0x90, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3},
+       R"(
+         define i64 @exp_r16(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %sh = lshr i64 %rcx, 15
+           %bit = and i64 %sh, 1
+           ret i64 %bit
+         }
+       )"},
+      // mov eax, ecx; shr eax, 1; seto al; movzx eax, al; ret
+      {"shr1_r32",
+       {0x89, 0xC8, 0xD1, 0xE8, 0x0F, 0x90, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3},
+       R"(
+         define i64 @exp_r32(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %sh = lshr i64 %rcx, 31
+           %bit = and i64 %sh, 1
+           ret i64 %bit
+         }
+       )"},
+      // mov rax, rcx; shr rax, 1; seto al; movzx eax, al; ret
+      {"shr1_r64",
+       {0x48, 0x89, 0xC8, 0x48, 0xD1, 0xE8, 0x0F, 0x90, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3},
+       R"(
+         define i64 @exp_r64(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %sh = lshr i64 %rcx, 63
+           ret i64 %sh
+         }
+       )"},
+      // mov [rsp-8], cl; shr byte ptr [rsp-8], 1; seto al; movzx eax, al; ret
+      {"shr1_m8",
+       {0x88, 0x4C, 0x24, 0xF8, 0xD0, 0x6C, 0x24, 0xF8, 0x0F, 0x90, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3},
+       R"(
+         define i64 @exp_m8(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %sh = lshr i64 %rcx, 7
+           %bit = and i64 %sh, 1
+           ret i64 %bit
+         }
+       )"},
+      // mov [rsp-8], cx; shr word ptr [rsp-8], 1; seto al; movzx eax, al; ret
+      {"shr1_m16",
+       {0x66, 0x89, 0x4C, 0x24, 0xF8, 0x66, 0xD1, 0x6C, 0x24, 0xF8, 0x0F, 0x90, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3},
+       R"(
+         define i64 @exp_m16(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %sh = lshr i64 %rcx, 15
+           %bit = and i64 %sh, 1
+           ret i64 %bit
+         }
+       )"},
+      // mov [rsp-8], ecx; shr dword ptr [rsp-8], 1; seto al; movzx eax, al; ret
+      {"shr1_m32",
+       {0x89, 0x4C, 0x24, 0xF8, 0xD1, 0x6C, 0x24, 0xF8, 0x0F, 0x90, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3},
+       R"(
+         define i64 @exp_m32(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %sh = lshr i64 %rcx, 31
+           %bit = and i64 %sh, 1
+           ret i64 %bit
+         }
+       )"},
+      // mov [rsp-8], rcx; shr qword ptr [rsp-8], 1; seto al; movzx eax, al; ret
+      {"shr1_m64",
+       {0x48, 0x89, 0x4C, 0x24, 0xF8, 0x48, 0xD1, 0x6C, 0x24, 0xF8, 0x0F, 0x90, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3},
+       R"(
+         define i64 @exp_m64(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           %sh = lshr i64 %rcx, 63
+           ret i64 %sh
+         }
+       )"},
+      // Contrast: SAR by 1 MUST still clear OF to 0!
+      // mov eax, ecx; sar eax, 1; seto al; movzx eax, al; ret
+      {"sar1_r32",
+       {0x89, 0xC8, 0xD1, 0xF8, 0x0F, 0x90, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3},
+       R"(
+         define i64 @exp_sar1(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+           ret i64 0
+         }
+       )"},
+  };
+
+  for (const auto& tc : cases) {
+    karyo::OverlayMap ov;
+    ov.add_region(0x140001000ULL, tc.code, karyo::MemoryMutability::Constant);
+    auto lifted = lifter.lift_cfg(dis.build_cfg(ov, 0x140001000ULL), ov, tc.name, opts);
+    std::string err;
+    ASSERT_TRUE(lifted->verify(&err)) << tc.name << ": " << err;
+    auto expected = karyo::LiftedModule::from_ir(tc.expected_ir, karyo::Arch::X86_64);
+    ASSERT_NE(expected, nullptr);
+    auto proof = karyo::Z3Engine::verify_equiv(*lifted, *expected);
+    EXPECT_TRUE(proof.equivalent) << tc.name << " failed Z3 equiv: " << proof.reason << "\nIR:\n"
+                                  << lifted->to_ir_string();
+  }
+}
+
+TEST(SleighLLVMTest, PushfSetsReservedBitOneInX64AndX86) {
+  karyo::LiftOptions opts;
+  opts.opt_pipeline = "default<O2>";
+
+  // x86-64: pushfq; pop rax; and eax, 2; ret
+  {
+    std::vector<uint8_t> code = {0x9C, 0x58, 0x83, 0xE0, 0x02, 0xC3};
+    karyo::OverlayMap ov;
+    ov.add_region(0x140001000ULL, code, karyo::MemoryMutability::Constant);
+    karyo::Disassembler dis(karyo::Arch::X86_64);
+    karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+    auto lifted = lifter.lift_cfg(dis.build_cfg(ov, 0x140001000ULL), ov, "pushfq_bit1", opts);
+    std::string err;
+    ASSERT_TRUE(lifted->verify(&err)) << err;
+    EXPECT_NE(lifted->to_ir_string().find("ret i64 2"), std::string::npos) << lifted->to_ir_string();
+  }
+
+  // x86-64 16-bit: pushfw (66 9C); pop ax (66 58); movzx eax, ax (0F B7 C0); and eax, 2 (83 E0 02); ret (C3)
+  {
+    std::vector<uint8_t> code = {0x66, 0x9C, 0x66, 0x58, 0x0F, 0xB7, 0xC0, 0x83, 0xE0, 0x02, 0xC3};
+    karyo::OverlayMap ov;
+    ov.add_region(0x140001000ULL, code, karyo::MemoryMutability::Constant);
+    karyo::Disassembler dis(karyo::Arch::X86_64);
+    karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+    auto lifted = lifter.lift_cfg(dis.build_cfg(ov, 0x140001000ULL), ov, "pushfw_bit1", opts);
+    std::string err;
+    ASSERT_TRUE(lifted->verify(&err)) << err;
+    EXPECT_NE(lifted->to_ir_string().find("ret i64 2"), std::string::npos) << lifted->to_ir_string();
+  }
+
+  // x86-32: pushfd; pop eax; and eax, 2; ret
+  {
+    std::vector<uint8_t> code = {0x9C, 0x58, 0x83, 0xE0, 0x02, 0xC3};
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, code, karyo::MemoryMutability::Constant);
+    karyo::Disassembler dis(karyo::Arch::X86);
+    karyo::LLVMLifter lifter(karyo::Arch::X86);
+    auto lifted = lifter.lift_cfg(dis.build_cfg(ov, 0x00401000ULL), ov, "pushfd_bit1", opts);
+    std::string err;
+    ASSERT_TRUE(lifted->verify(&err)) << err;
+    EXPECT_NE(lifted->to_ir_string().find("ret i32 2"), std::string::npos) << lifted->to_ir_string();
+  }
+}

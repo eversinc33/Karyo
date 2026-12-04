@@ -1712,6 +1712,84 @@ def test_concolic_symbolic_div_idiv_guarded_and_matches_lifter(tmp_path: Path) -
     assert proof_c.equivalent, f"LLVMLifter vs ConcolicExplorer mismatch on idiv -1: {proof_c.reason}"
 
 
+def test_shr_by_one_sets_of_to_pre_shift_msb_and_matches_unicorn(tmp_path: Path) -> None:
+    """One-bit `SHR` (`D0 /5`, `D1 /5`) sets `OF` to the pre-shift MSB of the operand across
+    register and memory widths (`r8`, `r32`, `m8`), matching Unicorn on both MSB=0 and MSB=1."""
+    cases = [
+        (
+            "shr1_of_r8",
+            # mov al, cl; shr al, 1; seto al; movzx eax, al; ret
+            b"\x88\xC8\xD0\xE8\x0F\x90\xC0\x0F\xB6\xC0\xC3",
+            [(0x00, 0), (0x01, 0), (0x7F, 0), (0x80, 1), (0xFF, 1)],
+        ),
+        (
+            "shr1_of_r32",
+            # mov eax, ecx; shr eax, 1; seto al; movzx eax, al; ret
+            b"\x89\xC8\xD1\xE8\x0F\x90\xC0\x0F\xB6\xC0\xC3",
+            [(0x00, 0), (0x01, 0), (0x7FFFFFFF, 0), (0x80000000, 1), (0xFFFFFFFF, 1)],
+        ),
+        (
+            "shr1_of_m8",
+            # mov [rsp-8], cl; shr byte ptr [rsp-8], 1; seto al; movzx eax, al; ret
+            b"\x88\x4C\x24\xF8\xD0\x6C\x24\xF8\x0F\x90\xC0\x0F\xB6\xC0\xC3",
+            [(0x00, 0), (0x01, 0), (0x7F, 0), (0x80, 1), (0xFF, 1)],
+        ),
+    ]
+
+    for name, code, vectors in cases:
+        text = bytearray(b"\xCC" * 0x200)
+        text[0 : len(code)] = code
+        pe_path = tmp_path / f"{name}.exe"
+        pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+        proj = karyo.create(pe_path, tmp_path / f"{name}_ws", discover_functions=False)
+
+        res = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=1))
+        ok, err = res.ir.verify()
+        assert ok, f"{name}: {err}"
+        assert "ret i64 0" not in res.ir.text, f"{name} collapsed OF to constant 0:\n{res.ir.text}"
+
+        lifted = proj.add_function(0x140001000).lift(opt_pipeline="default<O2>")
+        proof = karyo.z3.verify_equiv(lifted, res.ir, fuzz_rounds=0)
+        assert proof.equivalent, f"{name}: LLVMLifter vs ConcolicExplorer mismatch: {proof.reason}"
+
+        out_pe = tmp_path / f"{name}_patched.exe"
+        proj.patch_binary(out_pe, [res.ir])
+        proj_patched = karyo.create(out_pe, tmp_path / f"{name}_ver_ws", discover_functions=False)
+        for val, expected in vectors:
+            orig = proj.emulate(0x140001000, regs={"rcx": val}, max_insns=200)
+            patched = proj_patched.emulate(0x140001000, regs={"rcx": val}, max_insns=200)
+            assert orig.halted_cleanly and patched.halted_cleanly
+            assert orig.final_regs["rax"] == expected, f"{name} unicorn mismatch for {val:#x}"
+            assert patched.final_regs["rax"] == orig.final_regs["rax"], (
+                f"{name} patched mismatch for {val:#x}: got {patched.final_regs['rax']}, want {expected}"
+            )
+
+
+def test_pushf_sets_reserved_bit_one_in_x64_and_x86_matching_unicorn(tmp_path: Path) -> None:
+    """`PUSHFQ` (x86-64) and `PUSHFD` (x86-32) must set reserved bit 1 (`0x2`) in the pushed
+    flags image, returning 2 (not 0) and matching Unicorn."""
+    # x86-64: pushfq; pop rax; and eax, 2; ret
+    code_x64 = b"\x9C\x58\x83\xE0\x02\xC3"
+    proj64 = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code_x64, tmp_path / "pushfq_ws")
+    emu64 = proj64.emulate(0x140001000, regs={}, max_insns=100)
+    assert emu64.halted_cleanly and emu64.final_regs["rax"] == 2
+    res64 = proj64.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000))
+    ok, err = res64.ir.verify()
+    assert ok, err
+    assert "ret i64 2" in res64.ir.text, f"pushfq lost reserved bit 1:\n{res64.ir.text}"
+
+    # x86-32: pushfd; pop eax; and eax, 2; ret
+    code_x86 = b"\x9C\x58\x83\xE0\x02\xC3"
+    proj32 = karyo.from_raw_code("x86", 0x00400000, 0x00401000, code_x86, tmp_path / "pushfd_ws")
+    emu32 = proj32.emulate(0x00401000, regs={}, max_insns=100)
+    assert emu32.halted_cleanly and emu32.final_regs["eax"] == 2
+    res32 = proj32.explore_concolic(karyo.ConcolicConfig(entry_va=0x00401000))
+    ok32, err32 = res32.ir.verify()
+    assert ok32, err32
+    assert "ret i32 2" in res32.ir.text, f"pushfd lost reserved bit 1:\n{res32.ir.text}"
+
+
+
 
 
 
