@@ -821,6 +821,250 @@ def test_call_clobbered_reg_does_not_fold_to_constant_or_collapse_indirect_jump(
     assert rep4.karyo_section_size > 0
 
 
+def test_external_call_pointer_clobber_invalidates_promoted_arena_ir(tmp_path: Path) -> None:
+    """External and indirect calls receiving a pointer into a promoted arena must emit opaque
+    arena clobber stores so SROA/GVN do not fold post-call loads back to stale pre-call constants."""
+    # Case 1A: Direct external call with pointer arg into promoted `vmctx` arena (no clobber_ranges).
+    text1 = bytearray(b"\xCC" * 0x200)
+    # 0x140001000:
+    #   sub rsp, 0x28                     (4 bytes)
+    #   mov rcx, 0x140003080              (10 bytes)
+    #   mov qword ptr [rcx], 0x11111111   (7 bytes)
+    #   call 0x140001100                  (5 bytes -> next RIP = 0x14000101A, rel32 = 0xE6)
+    #   mov rax, 0x140003080              (10 bytes)
+    #   mov rax, [rax]                    (3 bytes)
+    #   add rsp, 0x28                     (4 bytes)
+    #   ret                               (1 byte)
+    entry1 = (
+        b"\x48\x83\xEC\x28"
+        b"\x48\xB9" + struct.pack("<Q", 0x140003080)
+        + b"\x48\xC7\x01\x11\x11\x11\x11"
+        b"\xE8\xE6\x00\x00\x00"
+        b"\x48\xB8" + struct.pack("<Q", 0x140003080)
+        + b"\x48\x8B\x00"
+        b"\x48\x83\xC4\x28"
+        b"\xC3"
+    )
+    text1[0 : len(entry1)] = entry1
+    # 0x140001100: mov qword ptr [rcx], 0x99; xor eax, eax; ret
+    text1[0x100 : 0x10A] = b"\x48\xC7\x01\x99\x00\x00\x00\x31\xC0\xC3"
+
+    pe1 = tmp_path / "ptr_clobber_vmctx.exe"
+    pe1.write_bytes(build_pe64_three_sections(bytes(text1), b"\x00" * 64, b"\x00" * 0x200))
+    proj1 = karyo.create(pe1, tmp_path / "ptr_clobber_vmctx_ws")
+
+    def on_call_1(_state: karyo.ConcolicStateProxy, target_va: int):
+        if target_va == 0x140001100:
+            return ("mutate_vmctx", 1)
+        return None
+
+    cfg1 = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        arenas=[karyo.MemoryArena("vmctx", 0x140003000, 0x100)],
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000,
+            entry_end_va=0x140001080,
+            custom_call_fn=on_call_1,
+        ),
+    )
+    res1 = proj1.explore_concolic(cfg1)
+    ok, err = res1.ir.verify()
+    assert ok, err
+    ir1 = res1.ir.text
+    assert "ret i64 286331153" not in ir1, f"SROA/GVN folded stale pre-call constant 0x11111111:\n{ir1}"
+    assert "karyo.intrinsic.mem_clobber_byte" in ir1, f"Expected opaque arena clobber in IR:\n{ir1}"
+    # Unread bytes in the 0x100 clobber window must be eliminated by DCE/SROA (only 8 live bytes + decl).
+    assert ir1.count("karyo.intrinsic.mem_clobber_byte") <= 16, f"Dead mem_clobber_byte calls survived:\n{ir1}"
+    out_pe1 = tmp_path / "ptr_clobber_vmctx_patched.exe"
+    rep1 = proj1.patch_binary(out_pe1, [res1.ir])
+    assert rep1.karyo_section_size > 0
+
+    # Case 1B: Indirect call (`call rax`) with pointer arg into promoted `vmctx` arena.
+    text2 = bytearray(b"\xCC" * 0x200)
+    # 0x140001000:
+    #   sub rsp, 0x28
+    #   mov rax, rcx                      ; symbolic callee
+    #   mov rcx, 0x140003040              ; pointer into promoted vmctx arena
+    #   mov qword ptr [rcx], 0x22222222
+    #   call rax
+    #   mov rax, 0x140003040
+    #   mov rax, [rax]
+    #   add rsp, 0x28
+    #   ret
+    entry2 = (
+        b"\x48\x83\xEC\x28"
+        b"\x48\x89\xC8"
+        b"\x48\xB9" + struct.pack("<Q", 0x140003040)
+        + b"\x48\xC7\x01\x22\x22\x22\x22"
+        b"\xFF\xD0"
+        b"\x48\xB8" + struct.pack("<Q", 0x140003040)
+        + b"\x48\x8B\x00"
+        b"\x48\x83\xC4\x28"
+        b"\xC3"
+    )
+    text2[0 : len(entry2)] = entry2
+    pe2 = tmp_path / "ptr_clobber_indcall.exe"
+    pe2.write_bytes(build_pe64_three_sections(bytes(text2), b"\x00" * 64, b"\x00" * 0x200))
+    proj2 = karyo.create(pe2, tmp_path / "ptr_clobber_indcall_ws")
+    cfg2 = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        num_args=1,
+        arenas=[karyo.MemoryArena("vmctx", 0x140003000, 0x100)],
+    )
+    res2 = proj2.explore_concolic(cfg2)
+    ok, err = res2.ir.verify()
+    assert ok, err
+    ir2 = res2.ir.text
+    assert "ret i64 572662306" not in ir2, f"Indirect call folded stale pre-call constant 0x22222222:\n{ir2}"
+    assert "karyo.intrinsic.mem_clobber_byte" in ir2
+
+    # Case 1C: External call with pointer into promoted stack arena when stack_out_param_sync_bytes=0.
+    text3 = bytearray(b"\xCC" * 0x200)
+    # 0x140001000:
+    #   sub rsp, 0x48                     (4 bytes)
+    #   lea rcx, [rsp + 0x20]             (5 bytes)
+    #   mov qword ptr [rcx], 0x33333333   (7 bytes)
+    #   call 0x140001100                  (5 bytes -> next RIP = 0x140001015, rel32 = 0xEB)
+    #   mov rax, [rsp + 0x20]             (5 bytes)
+    #   add rsp, 0x48                     (4 bytes)
+    #   ret                               (1 byte)
+    entry3 = (
+        b"\x48\x83\xEC\x48"
+        b"\x48\x8D\x4C\x24\x20"
+        b"\x48\xC7\x01\x33\x33\x33\x33"
+        b"\xE8\xEB\x00\x00\x00"
+        b"\x48\x8B\x44\x24\x20"
+        b"\x48\x83\xC4\x48"
+        b"\xC3"
+    )
+    text3[0 : len(entry3)] = entry3
+    text3[0x100 : 0x10A] = b"\x48\xC7\x01\x77\x00\x00\x00\x31\xC0\xC3"
+    pe3 = tmp_path / "ptr_clobber_stack.exe"
+    pe3.write_bytes(build_pe64_three_sections(bytes(text3), b"\x00" * 64, b"\x00" * 0x200))
+    proj3 = karyo.create(pe3, tmp_path / "ptr_clobber_stack_ws")
+    cfg3 = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000,
+            entry_end_va=0x140001080,
+            custom_call_fn=on_call_1,
+            stack_out_param_sync_bytes=0,
+        ),
+    )
+    res3 = proj3.explore_concolic(cfg3)
+    ok, err = res3.ir.verify()
+    assert ok, err
+    ir3 = res3.ir.text
+    assert "ret i64 858993459" not in ir3, f"Stack pointer clobber folded stale constant 0x33333333:\n{ir3}"
+
+
+def test_call_effect_clobber_ranges_marks_dirty_sym(tmp_path: Path) -> None:
+    """`CallEffect.clobber_ranges` must mark clobbered bytes `kDirtySym` (not `kCleanSym`) for
+    both image `.data` and stack/arena memory."""
+    # Case 2A: Image `.data` constant clobbered via `clobber_ranges` must not fold to stale `.data` bytes.
+    data1 = bytearray(0x200)
+    struct.pack_into("<Q", data1, 0x20, 0x55667788)
+    text1 = bytearray(b"\xCC" * 0x200)
+    # 0x140001000:
+    #   sub rsp, 0x28          (4 bytes)
+    #   call 0x140001100       (5 bytes -> next RIP = 0x140001009, rel32 = 0xF7)
+    #   mov rax, [0x140003020] (10 bytes: 48 A1 <imm64>)
+    #   add rsp, 0x28          (4 bytes)
+    #   ret                    (1 byte)
+    entry1 = (
+        b"\x48\x83\xEC\x28"
+        b"\xE8\xF7\x00\x00\x00"
+        b"\x48\xA1" + struct.pack("<Q", 0x140003020)
+        + b"\x48\x83\xC4\x28"
+        b"\xC3"
+    )
+    text1[0 : len(entry1)] = entry1
+    text1[0x100 : 0x103] = b"\x31\xC0\xC3"
+
+    pe1 = tmp_path / "clobber_range_data.exe"
+    pe1.write_bytes(build_pe64_three_sections(bytes(text1), b"\x00" * 64, bytes(data1)))
+    proj1 = karyo.create(pe1, tmp_path / "clobber_range_data_ws")
+
+    def on_call_data(_state: karyo.ConcolicStateProxy, target_va: int):
+        if target_va == 0x140001100:
+            return karyo.CallEffect(
+                symbol_name="ext_mutate_data",
+                arity=0,
+                clobber_ranges=[(0x140003020, 8)],
+            )
+        return None
+
+    cfg1 = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000,
+            entry_end_va=0x140001080,
+            custom_call_fn=on_call_data,
+        ),
+    )
+    res1 = proj1.explore_concolic(cfg1)
+    ok, err = res1.ir.verify()
+    assert ok, err
+    ir1 = res1.ir.text
+    assert "ret i64 1432778632" not in ir1, f"Clobbered .data constant 0x55667788 was folded:\n{ir1}"
+
+    # Case 2B: `clobber_ranges` marking a stack arg slot dirty must be seen by `has_dirty_in_range`
+    # so a subsequent call with inferred arity (-1) includes the 5th argument slot.
+    text2 = bytearray(b"\xCC" * 0x300)
+    # 0x140001000:
+    #   sub rsp, 0x38          (4 bytes; rsp = stack_top - 0x38)
+    #   call 0x140001100       (5 bytes; next RIP = 0x140001009, rel32 = 0xF7)
+    #   call 0x140001200       (5 bytes; next RIP = 0x14000100E, rel32 = 0x1F2; at call: rsp = stack_top - 0x40,
+    #                           5th arg slot = rsp + 0x28 = stack_top - 0x18)
+    #   add rsp, 0x38          (4 bytes)
+    #   ret                    (1 byte)
+    entry2 = (
+        b"\x48\x83\xEC\x38"
+        b"\xE8\xF7\x00\x00\x00"
+        b"\xE8\xF2\x01\x00\x00"
+        b"\x48\x83\xC4\x38"
+        b"\xC3"
+    )
+    text2[0 : len(entry2)] = entry2
+    text2[0x100 : 0x103] = b"\x31\xC0\xC3"
+    text2[0x200 : 0x203] = b"\x31\xC0\xC3"
+
+    pe2 = tmp_path / "clobber_range_dirty_arity.exe"
+    pe2.write_bytes(build_pe64_three_sections(bytes(text2), b"\x00" * 64, b"\x00" * 0x200))
+    proj2 = karyo.create(pe2, tmp_path / "clobber_range_dirty_arity_ws")
+
+    stack_top = 0x50000010000
+    arg5_slot = stack_top - 0x18
+
+    def on_call_arity(_state: karyo.ConcolicStateProxy, target_va: int):
+        if target_va == 0x140001100:
+            return karyo.CallEffect(
+                symbol_name="fill_arg5",
+                arity=0,
+                clobber_ranges=[(arg5_slot, 8)],
+            )
+        return None
+
+    cfg2 = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        stack_top=stack_top,
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000,
+            entry_end_va=0x140001080,
+            native_call_ranges=[(0x140001200, 0x140001220)],
+            custom_call_fn=on_call_arity,
+        ),
+    )
+    res2 = proj2.explore_concolic(cfg2)
+    ok, err = res2.ir.verify()
+    assert ok, err
+    ir2 = res2.ir.text
+    assert "declare i64 @__karyo_va_140001200(i64, i64, i64, i64, i64)" in ir2, (
+        f"Expected clobber_ranges to mark arg5 slot kDirtySym so inferred arity is 5:\n{ir2}"
+    )
+
+
+
 
 
 

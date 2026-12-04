@@ -2726,10 +2726,45 @@ class ExplorerSession {
     return ir.CreateLoad(iptr_ty, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
   }
 
+  void emit_arena_clobber_stores(int aidx, VA lo, VA hi, llvm::IRBuilder<>& ir,
+                                 const std::vector<VA>* skip_slots = nullptr) {
+    if (aidx < 0 || lo >= hi) return;
+    llvm::AllocaInst* ai = live_arena_alloca(static_cast<size_t>(aidx));
+    if (!ai) return;
+    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    auto* fn_ty = llvm::FunctionType::get(ir.getInt8Ty(), {iptr_ty}, false);
+    auto rd_fn = mod_->getOrInsertFunction("karyo.intrinsic.mem_clobber_byte", fn_ty);
+    if (auto* fdecl = llvm::dyn_cast<llvm::Function>(rd_fn.getCallee())) {
+      fdecl->setOnlyReadsMemory();
+      fdecl->setDoesNotThrow();
+      fdecl->setWillReturn();
+    }
+    VA arena_base = arenas_[aidx].base_va;
+    VA arena_end = arena_base + arenas_[aidx].size;
+    VA start_va = std::max<VA>(lo, arena_base);
+    VA end_va = std::min<VA>(hi, arena_end);
+    for (VA p = start_va; p < end_va; ++p) {
+      if (skip_slots && !skip_slots->empty()) {
+        bool covered = false;
+        for (VA sva : *skip_slots) {
+          if (p >= sva && p < sva + ptr_bytes_) {
+            covered = true;
+            break;
+          }
+        }
+        if (covered) continue;
+      }
+      auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), ai, ir.getInt64(p - arena_base));
+      ir.CreateStore(ir.CreateCall(rd_fn, {llvm::ConstantInt::get(iptr_ty, p)}), gep);
+    }
+  }
+
   // An external call can write through any pointer argument. Mark the reachable data as
-  // symbolic so later loads do not fold stale pre-call values. Without an object size, use a
+  // symbolic and emit opaque clobber stores into promoted arena allocas so neither concolic
+  // stepping nor LLVM SROA/GVN fold stale pre-call values. Without an object size, use a
   // bounded window inside the containing arena/section.
-  void clobber_pointer_memory(ConcolicState& st, const std::vector<VA>& args) const {
+  void clobber_pointer_memory(ConcolicState& st, const std::vector<VA>& args, llvm::IRBuilder<>& ir,
+                              const std::vector<VA>* synced_slots = nullptr) {
     const uint64_t rsp = read_reg_u64(st, sp_reg_name_).value_or(0);
     for (VA p : args) {
       if (p == 0 || p == opts_.sentinel_va) continue;
@@ -2757,6 +2792,9 @@ class ExplorerSession {
       erase_overlapping_twoval(st.mem_twoval, lo, static_cast<uint32_t>(std::min<uint64_t>(hi - lo, 0xFFFFFFFFULL)));
       for (uint64_t b = lo; b < hi; ++b) {
         st.mem_ov.set(b, SymMemOverlay::kDirtySym);
+      }
+      if (aidx >= 0) {
+        emit_arena_clobber_stores(aidx, lo, hi, ir, (aidx == stack_alloca_idx_) ? synced_slots : nullptr);
       }
     }
   }
@@ -3112,7 +3150,7 @@ class ExplorerSession {
       return;
     }
 
-    clobber_pointer_memory(s.st, ptr_args);
+    clobber_pointer_memory(s.st, ptr_args, ir, &sync_slots);
     s.mem_ssa_cache.clear();
     if (eff.clobber_writable_image) {
       invalidate_writable_image(s.st);
@@ -3121,18 +3159,15 @@ class ExplorerSession {
       if (csz == 0) continue;
       erase_overlapping_twoval(s.st.mem_twoval, cva, static_cast<uint32_t>(std::min<uint64_t>(csz, 0xFFFFFFFFULL)));
       for (uint64_t b = 0; b < csz; ++b) {
-        s.st.mem_ov.set(cva + b, SymMemOverlay::kCleanSym);
+        s.st.mem_ov.set(cva + b, SymMemOverlay::kDirtySym);
       }
-      int aidx = find_arena_index(cva, 1);
-      if (aidx >= 0) {
-        // Reload clobbered arena slice from opaque external memory helper so SROA sees fresh values
-        auto* fn_ty = llvm::FunctionType::get(ir.getInt8Ty(), {iptr_ty}, false);
-        auto rd_fn = mod_->getOrInsertFunction("karyo.intrinsic.mem_clobber_byte", fn_ty);
-        uint64_t end_va = std::min<uint64_t>(cva + csz, arenas_[aidx].base_va + arenas_[aidx].size);
-        for (VA p = std::max<VA>(cva, arenas_[aidx].base_va); p < end_va; ++p) {
-          auto* gep =
-              ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(p - arenas_[aidx].base_va));
-          ir.CreateStore(ir.CreateCall(rd_fn, {llvm::ConstantInt::get(iptr_ty, p)}), gep);
+      for (size_t i = 0; i < arenas_.size(); ++i) {
+        VA abase = arenas_[i].base_va;
+        VA aend = abase + arenas_[i].size;
+        VA olo = std::max<VA>(cva, abase);
+        VA ohi = std::min<VA>(cva + csz, aend);
+        if (olo < ohi) {
+          emit_arena_clobber_stores(static_cast<int>(i), olo, ohi, ir);
         }
       }
     }
@@ -3281,7 +3316,7 @@ class ExplorerSession {
       tsite.is_tail_call = true;
       indirect_sites_[bname] = std::move(tsite);
     }
-    clobber_pointer_memory(s.st, ptr_args);
+    clobber_pointer_memory(s.st, ptr_args, ir, &sync_slots);
     s.mem_ssa_cache.clear();
 
     const uint64_t clobber_site_id = next_clobber_site_id_++;
