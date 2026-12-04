@@ -999,3 +999,268 @@ bb_140001000:
   ASSERT_EQ(sets[0].targets.size(), 1u);
   EXPECT_EQ(sets[0].targets[0], 0x140001090ULL);
 }
+
+TEST(Phase3Z3Test, VerifyEquivRejectsFloatingPointOpsAndCasts) {
+  auto make_mod = [](const char* ir) {
+    auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(m, nullptr) << ir;
+    return m;
+  };
+
+  // 1. fadd float %a, %b vs fsub float %a, %b must be Unknown (never Proven)
+  {
+    auto mod_add = make_mod(R"(
+define float @f(float %a, float %b) {
+entry:
+  %r = fadd float %a, %b
+  ret float %r
+}
+)");
+    auto mod_sub = make_mod(R"(
+define float @f(float %a, float %b) {
+entry:
+  %r = fsub float %a, %b
+  ret float %r
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_add, *mod_sub);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+
+  // 2. fptosi float %a to i32 vs fptoui float %a to i32 must be Unknown (never Proven)
+  {
+    auto mod_si = make_mod(R"(
+define i32 @f(float %a) {
+entry:
+  %r = fptosi float %a to i32
+  ret i32 %r
+}
+)");
+    auto mod_ui = make_mod(R"(
+define i32 @f(float %a) {
+entry:
+  %r = fptoui float %a to i32
+  ret i32 %r
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_si, *mod_ui);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+
+  // 3. sitofp i32 %a to float vs uitofp i32 %a to float must be Unknown
+  {
+    auto mod_si = make_mod(R"(
+define float @f(i32 %a) {
+entry:
+  %r = sitofp i32 %a to float
+  ret float %r
+}
+)");
+    auto mod_ui = make_mod(R"(
+define float @f(i32 %a) {
+entry:
+  %r = uitofp i32 %a to float
+  ret float %r
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_si, *mod_ui);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+
+  // 4. fneg float %a vs fsub float -0.0, %a and fcmp oeq vs fcmp une must be Unknown
+  {
+    auto mod_neg = make_mod(R"(
+define i1 @f(float %a, float %b) {
+entry:
+  %n = fneg float %a
+  %c = fcmp oeq float %n, %b
+  ret i1 %c
+}
+)");
+    auto mod_cmp = make_mod(R"(
+define i1 @f(float %a, float %b) {
+entry:
+  %c = fcmp une float %a, %b
+  ret i1 %c
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_neg, *mod_cmp);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+
+  // 5. bitcast i32 %x to float followed by fadd must bail concrete fuzzing and return Unknown
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %x, i32 %y) {
+entry:
+  %fx = bitcast i32 %x to float
+  %fy = bitcast i32 %y to float
+  %sum = fadd float %fx, %fy
+  %r = bitcast float %sum to i32
+  ret i32 %r
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %x, i32 %y) {
+entry:
+  %fx = bitcast i32 %x to float
+  %fy = bitcast i32 %y to float
+  %diff = fsub float %fx, %fy
+  %r = bitcast float %diff to i32
+  ret i32 %r
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+}
+
+TEST(Phase3Z3Test, VerifyEquivRejectsVectorOpsAndElementExtraction) {
+  auto make_mod = [](const char* ir) {
+    auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(m, nullptr) << ir;
+    return m;
+  };
+
+  // 1. add <4 x i32> %a, %b vs xor <4 x i32> %a, %b must be Unknown (not Proven)
+  {
+    auto mod_add = make_mod(R"(
+define <4 x i32> @f(<4 x i32> %a, <4 x i32> %b) {
+entry:
+  %r = add <4 x i32> %a, %b
+  ret <4 x i32> %r
+}
+)");
+    auto mod_xor = make_mod(R"(
+define <4 x i32> @f(<4 x i32> %a, <4 x i32> %b) {
+entry:
+  %r = xor <4 x i32> %a, %b
+  ret <4 x i32> %r
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_add, *mod_xor);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+
+  // 2. Identical vector add must also be Unknown because vector lane arithmetic is not modeled
+  {
+    auto mod_add1 = make_mod(R"(
+define <4 x i32> @f(<4 x i32> %a, <4 x i32> %b) {
+entry:
+  %r = add <4 x i32> %a, %b
+  ret <4 x i32> %r
+}
+)");
+    auto mod_add2 = make_mod(R"(
+define <4 x i32> @f(<4 x i32> %a, <4 x i32> %b) {
+entry:
+  %r = add <4 x i32> %a, %b
+  ret <4 x i32> %r
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_add1, *mod_add2);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+
+  // 3. extractelement lane 0 vs lane 1 must be Unknown (not Proven)
+  {
+    auto mod_e0 = make_mod(R"(
+define i32 @f(<4 x i32> %a) {
+entry:
+  %r = extractelement <4 x i32> %a, i32 0
+  ret i32 %r
+}
+)");
+    auto mod_e1 = make_mod(R"(
+define i32 @f(<4 x i32> %a) {
+entry:
+  %r = extractelement <4 x i32> %a, i32 1
+  ret i32 %r
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_e0, *mod_e1);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+}
+
+TEST(Phase3Z3Test, FoldOpaquePredicatesDoesNotFoldFPOrVectorOps) {
+  auto check_no_fold = [](const char* ir) {
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr) << ir;
+    uint32_t folded = karyo::Z3Engine::fold_opaque_predicates(*mod);
+    EXPECT_EQ(folded, 0u) << mod->to_ir_string();
+  };
+
+  // 1. Branch comparing fadd float %a, %b to 0.0 must NOT fold
+  check_no_fold(R"(
+define i32 @f(float %a, float %b) {
+entry:
+  %s = fadd float %a, %b
+  %c = fcmp oeq float %s, 0.0
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)");
+
+  // 2. Branch comparing fptosi(fadd float %a, %b) to 0 must NOT fold
+  check_no_fold(R"(
+define i32 @f(float %a, float %b) {
+entry:
+  %s = fadd float %a, %b
+  %i = fptosi float %s to i32
+  %c = icmp eq i32 %i, 0
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)");
+
+  // 3. Branch comparing fcmp oeq float %a, %a (false for NaN) must NOT fold
+  check_no_fold(R"(
+define i32 @f(float %a) {
+entry:
+  %c = fcmp oeq float %a, %a
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)");
+
+  // 4. Branch depending on vector trunc + bitcast must NOT fold
+  check_no_fold(R"(
+define i32 @f(<2 x i32> %a) {
+entry:
+  %t = trunc <2 x i32> %a to <2 x i16>
+  %i = bitcast <2 x i16> %t to i32
+  %c = icmp eq i32 %i, 0
+  br i1 %c, label %t_bb, label %f_bb
+t_bb:
+  ret i32 1
+f_bb:
+  ret i32 2
+}
+)");
+}

@@ -62,6 +62,24 @@ std::vector<std::string> state_reg_names(Arch arch) {
   return {"eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"};
 }
 
+std::optional<unsigned> fixed_type_bits(const llvm::Type* ty, uint32_t ptr_bits) {
+  if (!ty) return std::nullopt;
+  if (ty->isIntegerTy()) return ty->getIntegerBitWidth();
+  if (ty->isPointerTy()) return ptr_bits;
+  if (ty->isFloatingPointTy()) {
+    unsigned bits = static_cast<unsigned>(ty->getPrimitiveSizeInBits().getFixedValue());
+    return bits > 0 ? std::optional<unsigned>(bits) : std::nullopt;
+  }
+  if (auto* fvt = llvm::dyn_cast<llvm::FixedVectorType>(ty)) {
+    auto elem_bits = fixed_type_bits(fvt->getElementType(), ptr_bits);
+    if (!elem_bits) return std::nullopt;
+    uint64_t total = static_cast<uint64_t>(fvt->getNumElements()) * (*elem_bits);
+    if (total == 0 || total > 65536) return std::nullopt;
+    return static_cast<unsigned>(total);
+  }
+  return std::nullopt;
+}
+
 // ============================================================================
 // Stage 1: Fast Concrete APInt Interpreter for Fuzz-Then-Prove
 // ============================================================================
@@ -136,10 +154,12 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       return std::nullopt;
     }
     if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
-      if (ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) {
+      if ((ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) &&
+          !ce->getType()->isVectorTy()) {
         return get_v(ce->getOperand(0));
       }
       if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ce)) {
+        if (gep->getType()->isVectorTy()) return std::nullopt;
         auto base = get_v(gep->getPointerOperand());
         llvm::APInt off(ptr_bits, 0);
         if (base && gep->accumulateConstantOffset(dl, off)) {
@@ -170,6 +190,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       if (llvm::isa<llvm::PHINode>(&I)) continue;
 
       if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+        if (ai->getAllocatedType()->isScalableTy()) return res;
         uint64_t sz = dl.getTypeAllocSize(ai->getAllocatedType());
         if (ai->isArrayAllocation()) {
           auto* cnt = llvm::dyn_cast<llvm::ConstantInt>(ai->getArraySize());
@@ -191,6 +212,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       }
 
       if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+        if (gep->getType()->isVectorTy()) return res;
         auto base = get_v(gep->getPointerOperand());
         if (!base) return res;
         llvm::APInt total = *base;
@@ -242,6 +264,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
 
       if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
         if (si->isVolatile() || si->isAtomic()) return res;
+        if (!si->getValueOperand()->getType()->isIntOrPtrTy()) return res;
         auto val = get_v(si->getValueOperand());
         auto p = get_v(si->getPointerOperand());
         if (!val || !p) return res;
@@ -255,6 +278,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       }
 
       if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+        if (!bo->getType()->isIntegerTy()) return res;
         auto a = get_v(bo->getOperand(0));
         auto b = get_v(bo->getOperand(1));
         if (!a || !b) return res;
@@ -312,23 +336,36 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       }
 
       if (auto* ci = llvm::dyn_cast<llvm::CastInst>(&I)) {
+        const llvm::Type* src_ty = ci->getSrcTy();
+        const llvm::Type* dst_ty = ci->getDestTy();
+        if (!src_ty->isIntOrPtrTy() || !dst_ty->isIntOrPtrTy()) return res;
         auto src = get_v(ci->getOperand(0));
         if (!src) return res;
-        unsigned dst_bw = ci->getDestTy()->isIntegerTy() ? ci->getDestTy()->getIntegerBitWidth() : ptr_bits;
+        unsigned dst_bw = dst_ty->isIntegerTy() ? dst_ty->getIntegerBitWidth() : ptr_bits;
         switch (ci->getOpcode()) {
           case llvm::Instruction::Trunc:
+            if (!src_ty->isIntegerTy() || !dst_ty->isIntegerTy()) return res;
             env[&I] = src->trunc(dst_bw);
             break;
           case llvm::Instruction::ZExt:
+            if (!src_ty->isIntegerTy() || !dst_ty->isIntegerTy()) return res;
             env[&I] = src->zext(dst_bw);
             break;
           case llvm::Instruction::SExt:
+            if (!src_ty->isIntegerTy() || !dst_ty->isIntegerTy()) return res;
             env[&I] = src->sext(dst_bw);
             break;
           case llvm::Instruction::PtrToInt:
-          case llvm::Instruction::IntToPtr:
-          case llvm::Instruction::BitCast:
+            if (!src_ty->isPointerTy() || !dst_ty->isIntegerTy()) return res;
             env[&I] = src->zextOrTrunc(dst_bw);
+            break;
+          case llvm::Instruction::IntToPtr:
+            if (!src_ty->isIntegerTy() || !dst_ty->isPointerTy()) return res;
+            env[&I] = src->zextOrTrunc(dst_bw);
+            break;
+          case llvm::Instruction::BitCast:
+            if (src->getBitWidth() != dst_bw) return res;
+            env[&I] = *src;
             break;
           default:
             return res;
@@ -337,6 +374,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       }
 
       if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+        if (!ic->getType()->isIntegerTy(1) || !ic->getOperand(0)->getType()->isIntOrPtrTy()) return res;
         auto a = get_v(ic->getOperand(0));
         auto b = get_v(ic->getOperand(1));
         if (!a || !b) return res;
@@ -346,6 +384,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       }
 
       if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+        if (!sel->getCondition()->getType()->isIntegerTy(1) || !sel->getType()->isIntOrPtrTy()) return res;
         auto c = get_v(sel->getCondition());
         auto tv = get_v(sel->getTrueValue());
         auto fv = get_v(sel->getFalseValue());
@@ -356,7 +395,10 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
 
       if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(&I)) {
         auto* call = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand());
-        if (!call || ev->getNumIndices() != 1) return res;
+        if (!call || ev->getNumIndices() != 1 || !ev->getType()->isIntegerTy() ||
+            !call->getArgOperand(0)->getType()->isIntegerTy()) {
+          return res;
+        }
         auto a = get_v(call->getArgOperand(0));
         auto b = get_v(call->getArgOperand(1));
         if (!a || !b) return res;
@@ -399,6 +441,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
           continue;
         }
         if (intr->arg_size() == 0) return res;
+        if (!intr->getType()->isIntegerTy() || !intr->getArgOperand(0)->getType()->isIntegerTy()) return res;
         auto a = get_v(intr->getArgOperand(0));
         if (!a) return res;
         switch (intr->getIntrinsicID()) {
@@ -446,6 +489,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
 
       if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(&I)) {
         if (ret->getReturnValue()) {
+          if (!ret->getReturnValue()->getType()->isIntOrPtrTy()) return res;
           auto rv = get_v(ret->getReturnValue());
           if (!rv) return res;
           res.ret_val = rv->zextOrTrunc(64).getZExtValue();
@@ -612,6 +656,24 @@ class Z3Translator {
     const bool raw_abi = is_raw_state_func(F);
     auto rnames = state_reg_names(arch_);
 
+    auto mark_unsound = [&](const std::string& reason) {
+      out.sound = false;
+      if (out.unsound_reason.empty()) out.unsound_reason = reason;
+    };
+
+    auto type_bw = [&](const llvm::Type* ty) -> unsigned {
+      if (auto bw = fixed_type_bits(ty, ptr_bits_)) return *bw;
+      mark_unsound("Unsupported or scalable LLVM type in Z3Translator");
+      return ptr_bits_;
+    };
+
+    auto fresh_unsound_bv = [&](const char* prefix, const llvm::Type* ty, const std::string& reason) -> z3::expr {
+      mark_unsound(reason);
+      unsigned bw = type_bw(ty);
+      std::string nm = std::string(prefix) + "_" + std::to_string(next_undef_id_++);
+      return ctx_.bv_const(nm.c_str(), bw);
+    };
+
     // Helper to extract a ConstantInt base VA from a target pointer expression
     // (handles IntToPtr over Add, Or-disjoint, Sub, or GEPOperator)
     auto find_const_table_base = [&](const llvm::Value* ptr_op) -> std::optional<VA> {
@@ -658,6 +720,11 @@ class Z3Translator {
     for (const auto& BB : F) {
       for (const auto& I : BB) {
         if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+          if (ai->getAllocatedType()->isScalableTy()) {
+            mark_unsound("Scalable alloca type not supported in Z3Translator");
+            alloca_addrs[ai] = next_alloca_va;
+            continue;
+          }
           uint64_t sz = dl.getTypeAllocSize(ai->getAllocatedType());
           bool overflowed = false;
           if (ai->isArrayAllocation()) {
@@ -725,7 +792,7 @@ class Z3Translator {
       for (unsigned i = 0; i < F.arg_size(); ++i) {
         const auto* arg = F.getArg(i);
         std::string nm = arg->getName().str();
-        unsigned bw = arg->getType()->isIntegerTy() ? arg->getType()->getIntegerBitWidth() : ptr_bits_;
+        unsigned bw = type_bw(arg->getType());
         if (input_regs_.contains(nm)) {
           z3::expr reg_e = input_regs_.at(nm);
           if (reg_e.get_sort().bv_size() != bw) {
@@ -781,28 +848,23 @@ class Z3Translator {
       if (auto it = st.env.find(v); it != st.env.end()) return it->second;
       if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) return bv_from_apint(ci->getValue());
       if (llvm::isa<llvm::PoisonValue>(v)) {
-        out.sound = false;
-        if (out.unsound_reason.empty()) out.unsound_reason = "Poison value encountered in Z3Translator";
-        unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits_;
-        std::string nm = "poison_" + std::to_string(next_undef_id_++);
-        return ctx_.bv_const(nm.c_str(), bw);
+        return fresh_unsound_bv("poison", v->getType(), "Poison value encountered in Z3Translator");
       }
       if (llvm::isa<llvm::UndefValue>(v)) {
-        unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits_;
+        unsigned bw = type_bw(v->getType());
         std::string nm = "undef_" + std::to_string(next_undef_id_++);
         return ctx_.bv_const(nm.c_str(), bw);
       }
       if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
-        if (ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) {
+        if ((ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) &&
+            !ce->getType()->isVectorTy()) {
           if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
-            return bv_from_apint(ci->getValue().zextOrTrunc(ptr_bits_));
+            unsigned dst_bw = type_bw(ce->getType());
+            return bv_from_apint(ci->getValue().zextOrTrunc(dst_bw));
           }
         }
       }
-      out.sound = false;
-      if (out.unsound_reason.empty()) out.unsound_reason = "Unsupported LLVM value/ConstantExpr in Z3Translator";
-      unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits_;
-      return ctx_.bv_val(0, bw);
+      return fresh_unsound_bv("unsupported_val", v->getType(), "Unsupported LLVM value/ConstantExpr in Z3Translator");
     };
 
     auto merge_incoming = [&](const llvm::BasicBlock* bb, const std::vector<IncomingEdge>& edges) -> SymState {
@@ -913,6 +975,11 @@ class Z3Translator {
           }
 
           if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+            if (gep->getType()->isVectorTy()) {
+              st.env.insert_or_assign(
+                  &I, fresh_unsound_bv("unsupported_gep", gep->getType(), "Vector GEP not supported in Z3Translator"));
+              continue;
+            }
             z3::expr base = eval_value(st, gep->getPointerOperand());
             llvm::APInt const_off(ptr_bits_, 0);
             if (gep->accumulateConstantOffset(dl, const_off)) {
@@ -940,14 +1007,10 @@ class Z3Translator {
           }
 
           if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-            unsigned bw = li->getType()->isIntegerTy() ? li->getType()->getIntegerBitWidth() : ptr_bits_;
+            unsigned bw = type_bw(li->getType());
             if (li->isVolatile() || li->isAtomic()) {
-              out.sound = false;
-              if (out.unsound_reason.empty()) {
-                out.unsound_reason = "Volatile/atomic load not supported in Z3Translator";
-              }
-              std::string nm = "volatile_load_" + std::to_string(next_undef_id_++);
-              st.env.insert_or_assign(&I, ctx_.bv_const(nm.c_str(), bw));
+              st.env.insert_or_assign(&I, fresh_unsound_bv("volatile_load", li->getType(),
+                                                           "Volatile/atomic load not supported in Z3Translator"));
               continue;
             }
             z3::expr ptr_e = eval_value(st, li->getPointerOperand()).simplify();
@@ -1072,6 +1135,13 @@ class Z3Translator {
           }
 
           if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+            if (!bo->getType()->isIntegerTy()) {
+              st.env.insert_or_assign(
+                  &I, fresh_unsound_bv("unsupported_binop", bo->getType(),
+                                       std::string("Unsupported non-integer BinaryOperator in Z3Translator: ") +
+                                           bo->getOpcodeName()));
+              continue;
+            }
             z3::expr a = eval_value(st, bo->getOperand(0));
             z3::expr b = eval_value(st, bo->getOperand(1));
             unsigned bw = a.get_sort().bv_size();
@@ -1133,7 +1203,8 @@ class Z3Translator {
                 r = a ^ b;
                 break;
               default:
-                r = ctx_.bv_val(0, bw);
+                r = fresh_unsound_bv("unsupported_binop", bo->getType(),
+                                     std::string("Unsupported BinaryOperator in Z3Translator: ") + bo->getOpcodeName());
                 break;
             }
             st.env.insert_or_assign(&I, r);
@@ -1141,15 +1212,34 @@ class Z3Translator {
           }
 
           if (auto* ci = llvm::dyn_cast<llvm::CastInst>(&I)) {
+            auto opc = ci->getOpcode();
+            const llvm::Type* src_ty = ci->getSrcTy();
+            const llvm::Type* dst_ty = ci->getDestTy();
+            const auto src_bits_opt = fixed_type_bits(src_ty, ptr_bits_);
+            const auto dst_bits_opt = fixed_type_bits(dst_ty, ptr_bits_);
+            const bool is_supported_cast =
+                src_bits_opt && dst_bits_opt &&
+                (((opc == llvm::Instruction::Trunc || opc == llvm::Instruction::ZExt ||
+                   opc == llvm::Instruction::SExt) &&
+                  src_ty->isIntegerTy() && dst_ty->isIntegerTy()) ||
+                 (opc == llvm::Instruction::PtrToInt && src_ty->isPointerTy() && dst_ty->isIntegerTy()) ||
+                 (opc == llvm::Instruction::IntToPtr && src_ty->isIntegerTy() && dst_ty->isPointerTy()) ||
+                 (opc == llvm::Instruction::BitCast && *src_bits_opt == *dst_bits_opt));
+            if (!is_supported_cast) {
+              st.env.insert_or_assign(
+                  &I, fresh_unsound_bv("unsupported_cast", dst_ty,
+                                       std::string("Unsupported CastInst in Z3Translator: ") + ci->getOpcodeName()));
+              continue;
+            }
             z3::expr s = eval_value(st, ci->getOperand(0));
             unsigned sbw = s.get_sort().bv_size();
-            unsigned dbw = ci->getDestTy()->isIntegerTy() ? ci->getDestTy()->getIntegerBitWidth() : ptr_bits_;
+            unsigned dbw = *dst_bits_opt;
             z3::expr r = s;
-            if (ci->getOpcode() == llvm::Instruction::Trunc && dbw < sbw) {
+            if (opc == llvm::Instruction::Trunc && dbw < sbw) {
               r = s.extract(dbw - 1, 0);
-            } else if (ci->getOpcode() == llvm::Instruction::ZExt && dbw > sbw) {
+            } else if (opc == llvm::Instruction::ZExt && dbw > sbw) {
               r = z3::zext(s, dbw - sbw);
-            } else if (ci->getOpcode() == llvm::Instruction::SExt && dbw > sbw) {
+            } else if (opc == llvm::Instruction::SExt && dbw > sbw) {
               r = z3::sext(s, dbw - sbw);
             } else if (dbw < sbw) {
               r = s.extract(dbw - 1, 0);
@@ -1161,9 +1251,15 @@ class Z3Translator {
           }
 
           if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+            if (!ic->getType()->isIntegerTy(1) || !ic->getOperand(0)->getType()->isIntOrPtrTy()) {
+              st.env.insert_or_assign(&I, fresh_unsound_bv("unsupported_icmp", ic->getType(),
+                                                           "Vector/non-scalar ICmpInst not supported in Z3Translator"));
+              continue;
+            }
             z3::expr a = eval_value(st, ic->getOperand(0));
             z3::expr b = eval_value(st, ic->getOperand(1));
             z3::expr cond_b(ctx_);
+            bool pred_ok = true;
             switch (ic->getPredicate()) {
               case llvm::CmpInst::ICMP_EQ:
                 cond_b = (a == b);
@@ -1196,14 +1292,24 @@ class Z3Translator {
                 cond_b = (a <= b);
                 break;
               default:
-                cond_b = ctx_.bool_val(false);
+                pred_ok = false;
                 break;
+            }
+            if (!pred_ok) {
+              st.env.insert_or_assign(&I, fresh_unsound_bv("unsupported_icmp", ic->getType(),
+                                                           "Unsupported ICmp predicate in Z3Translator"));
+              continue;
             }
             st.env.insert_or_assign(&I, z3::ite(cond_b, ctx_.bv_val(1, 1), ctx_.bv_val(0, 1)));
             continue;
           }
 
           if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+            if (!sel->getCondition()->getType()->isIntegerTy(1)) {
+              st.env.insert_or_assign(&I, fresh_unsound_bv("unsupported_select", sel->getType(),
+                                                           "Vector SelectInst not supported in Z3Translator"));
+              continue;
+            }
             z3::expr c = eval_value(st, sel->getCondition());
             z3::expr tv = eval_value(st, sel->getTrueValue());
             z3::expr fv = eval_value(st, sel->getFalseValue());
@@ -1213,59 +1319,65 @@ class Z3Translator {
 
           if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(&I)) {
             if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand())) {
-              z3::expr a = eval_value(st, intr->getArgOperand(0));
-              z3::expr b = eval_value(st, intr->getArgOperand(1));
-              unsigned bw = a.get_sort().bv_size();
-              unsigned idx = ev->getIndices()[0];
-              if (idx == 0) {
-                switch (intr->getIntrinsicID()) {
-                  case llvm::Intrinsic::uadd_with_overflow:
-                  case llvm::Intrinsic::sadd_with_overflow:
-                    st.env.insert_or_assign(&I, a + b);
-                    break;
-                  case llvm::Intrinsic::usub_with_overflow:
-                  case llvm::Intrinsic::ssub_with_overflow:
-                    st.env.insert_or_assign(&I, a - b);
-                    break;
-                  case llvm::Intrinsic::umul_with_overflow:
-                  case llvm::Intrinsic::smul_with_overflow:
-                    st.env.insert_or_assign(&I, a * b);
-                    break;
-                  default:
-                    out.sound = false;
-                    out.unsound_reason = "Unsupported overflow intrinsic in Z3Translator";
-                    st.env.insert_or_assign(&I, ctx_.bv_val(0, bw));
-                    break;
+              if (ev->getNumIndices() == 1 && ev->getType()->isIntegerTy() && intr->arg_size() >= 2 &&
+                  intr->getArgOperand(0)->getType()->isIntegerTy()) {
+                z3::expr a = eval_value(st, intr->getArgOperand(0));
+                z3::expr b = eval_value(st, intr->getArgOperand(1));
+                unsigned idx = ev->getIndices()[0];
+                if (idx == 0) {
+                  switch (intr->getIntrinsicID()) {
+                    case llvm::Intrinsic::uadd_with_overflow:
+                    case llvm::Intrinsic::sadd_with_overflow:
+                      st.env.insert_or_assign(&I, a + b);
+                      break;
+                    case llvm::Intrinsic::usub_with_overflow:
+                    case llvm::Intrinsic::ssub_with_overflow:
+                      st.env.insert_or_assign(&I, a - b);
+                      break;
+                    case llvm::Intrinsic::umul_with_overflow:
+                    case llvm::Intrinsic::smul_with_overflow:
+                      st.env.insert_or_assign(&I, a * b);
+                      break;
+                    default:
+                      st.env.insert_or_assign(&I, fresh_unsound_bv("unsupported_ovf", ev->getType(),
+                                                                   "Unsupported overflow intrinsic in Z3Translator"));
+                      break;
+                  }
+                } else {
+                  z3::expr ov_b = ctx_.bool_val(false);
+                  bool known = true;
+                  switch (intr->getIntrinsicID()) {
+                    case llvm::Intrinsic::uadd_with_overflow:
+                      ov_b = !z3::bvadd_no_overflow(a, b, /*is_signed=*/false);
+                      break;
+                    case llvm::Intrinsic::sadd_with_overflow:
+                      ov_b = !z3::bvadd_no_overflow(a, b, /*is_signed=*/true) || !z3::bvadd_no_underflow(a, b);
+                      break;
+                    case llvm::Intrinsic::usub_with_overflow:
+                      ov_b = !z3::bvsub_no_underflow(a, b, /*is_signed=*/false);
+                      break;
+                    case llvm::Intrinsic::ssub_with_overflow:
+                      ov_b = !z3::bvsub_no_overflow(a, b) || !z3::bvsub_no_underflow(a, b, /*is_signed=*/true);
+                      break;
+                    case llvm::Intrinsic::umul_with_overflow:
+                      ov_b = !z3::bvmul_no_overflow(a, b, /*is_signed=*/false);
+                      break;
+                    case llvm::Intrinsic::smul_with_overflow:
+                      ov_b = !z3::bvmul_no_overflow(a, b, /*is_signed=*/true) || !z3::bvmul_no_underflow(a, b);
+                      break;
+                    default:
+                      known = false;
+                      break;
+                  }
+                  if (known) {
+                    st.env.insert_or_assign(&I, z3::ite(ov_b, ctx_.bv_val(1, 1), ctx_.bv_val(0, 1)));
+                  } else {
+                    st.env.insert_or_assign(&I, fresh_unsound_bv("unsupported_ovf", ev->getType(),
+                                                                 "Unsupported overflow intrinsic in Z3Translator"));
+                  }
                 }
-              } else {
-                z3::expr ov_b = ctx_.bool_val(false);
-                switch (intr->getIntrinsicID()) {
-                  case llvm::Intrinsic::uadd_with_overflow:
-                    ov_b = !z3::bvadd_no_overflow(a, b, /*is_signed=*/false);
-                    break;
-                  case llvm::Intrinsic::sadd_with_overflow:
-                    ov_b = !z3::bvadd_no_overflow(a, b, /*is_signed=*/true) || !z3::bvadd_no_underflow(a, b);
-                    break;
-                  case llvm::Intrinsic::usub_with_overflow:
-                    ov_b = !z3::bvsub_no_underflow(a, b, /*is_signed=*/false);
-                    break;
-                  case llvm::Intrinsic::ssub_with_overflow:
-                    ov_b = !z3::bvsub_no_overflow(a, b) || !z3::bvsub_no_underflow(a, b, /*is_signed=*/true);
-                    break;
-                  case llvm::Intrinsic::umul_with_overflow:
-                    ov_b = !z3::bvmul_no_overflow(a, b, /*is_signed=*/false);
-                    break;
-                  case llvm::Intrinsic::smul_with_overflow:
-                    ov_b = !z3::bvmul_no_overflow(a, b, /*is_signed=*/true) || !z3::bvmul_no_underflow(a, b);
-                    break;
-                  default:
-                    out.sound = false;
-                    out.unsound_reason = "Unsupported overflow intrinsic in Z3Translator";
-                    break;
-                }
-                st.env.insert_or_assign(&I, z3::ite(ov_b, ctx_.bv_val(1, 1), ctx_.bv_val(0, 1)));
+                continue;
               }
-              continue;
             }
           }
 
@@ -1305,33 +1417,35 @@ class Z3Translator {
                 st.env.insert_or_assign(&I, ctx_.bv_val(uint64_t{0x7FFF0000ULL}, ptr_bits_));
                 continue;
               }
-              if (intr->arg_size() == 0) continue;
-              z3::expr a = eval_value(st, intr->getArgOperand(0));
-              unsigned bw = a.get_sort().bv_size();
-              if (intr->getIntrinsicID() == llvm::Intrinsic::ctpop) {
-                z3::expr sum = ctx_.bv_val(0, bw);
-                for (unsigned k = 0; k < bw; ++k) {
-                  sum = sum + z3::zext(a.extract(k, k), bw - 1);
+              if (intr->arg_size() > 0 && intr->getType()->isIntegerTy() &&
+                  intr->getArgOperand(0)->getType()->isIntegerTy()) {
+                z3::expr a = eval_value(st, intr->getArgOperand(0));
+                unsigned bw = a.get_sort().bv_size();
+                if (intr->getIntrinsicID() == llvm::Intrinsic::ctpop) {
+                  z3::expr sum = ctx_.bv_val(0, bw);
+                  for (unsigned k = 0; k < bw; ++k) {
+                    sum = sum + z3::zext(a.extract(k, k), bw - 1);
+                  }
+                  st.env.insert_or_assign(&I, sum);
+                  continue;
                 }
-                st.env.insert_or_assign(&I, sum);
-                continue;
-              }
-              if (intr->getIntrinsicID() == llvm::Intrinsic::bswap && (bw % 16 == 0)) {
-                unsigned bytes = bw / 8;
-                z3::expr swp = a.extract(bytes * 8 - 1, (bytes - 1) * 8);
-                for (int b_i = static_cast<int>(bytes) - 2; b_i >= 0; --b_i) {
-                  swp = z3::concat(a.extract(b_i * 8 + 7, b_i * 8), swp);
+                if (intr->getIntrinsicID() == llvm::Intrinsic::bswap && (bw % 16 == 0)) {
+                  unsigned bytes = bw / 8;
+                  z3::expr swp = a.extract(bytes * 8 - 1, (bytes - 1) * 8);
+                  for (int b_i = static_cast<int>(bytes) - 2; b_i >= 0; --b_i) {
+                    swp = z3::concat(a.extract(b_i * 8 + 7, b_i * 8), swp);
+                  }
+                  st.env.insert_or_assign(&I, swp);
+                  continue;
                 }
-                st.env.insert_or_assign(&I, swp);
-                continue;
-              }
-              if (intr->getIntrinsicID() == llvm::Intrinsic::ctlz) {
-                z3::expr res_lz = ctx_.bv_val(bw, bw);
-                for (unsigned k = 0; k < bw; ++k) {
-                  res_lz = z3::ite(a.extract(k, k) == ctx_.bv_val(1, 1), ctx_.bv_val(bw - 1 - k, bw), res_lz);
+                if (intr->getIntrinsicID() == llvm::Intrinsic::ctlz) {
+                  z3::expr res_lz = ctx_.bv_val(bw, bw);
+                  for (unsigned k = 0; k < bw; ++k) {
+                    res_lz = z3::ite(a.extract(k, k) == ctx_.bv_val(1, 1), ctx_.bv_val(bw - 1 - k, bw), res_lz);
+                  }
+                  st.env.insert_or_assign(&I, res_lz);
+                  continue;
                 }
-                st.env.insert_or_assign(&I, res_lz);
-                continue;
               }
             }
 
@@ -1369,11 +1483,21 @@ class Z3Translator {
                 st.env.insert_or_assign(&I, uf(args));
                 continue;
               }
+              if (!call->getType()->isVoidTy()) {
+                st.env.insert_or_assign(
+                    &I, fresh_unsound_bv("unsupported_call", call->getType(),
+                                         "Unsupported non-integer call return type in Z3Translator: " + cname.str()));
+                continue;
+              }
             } else {
               out.sound = false;
               out.unsound_reason = "Indirect call not supported in Z3Translator";
               st.ram_mem = ctx_.constant(("ram_postcall_" + std::to_string(next_undef_id_++)).c_str(),
                                          ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+              if (!call->getType()->isVoidTy()) {
+                st.env.insert_or_assign(&I, fresh_unsound_bv("unsupported_icall", call->getType(),
+                                                             "Indirect call not supported in Z3Translator"));
+              }
             }
             continue;
           }
@@ -1420,9 +1544,11 @@ class Z3Translator {
           }
 
           if (!llvm::isa<llvm::UnreachableInst>(&I)) {
-            out.sound = false;
-            if (out.unsound_reason.empty()) {
-              out.unsound_reason = std::string("Unsupported instruction in Z3Translator: ") + I.getOpcodeName();
+            std::string reason = std::string("Unsupported instruction in Z3Translator: ") + I.getOpcodeName();
+            if (!I.getType()->isVoidTy()) {
+              st.env.insert_or_assign(&I, fresh_unsound_bv("unsupported_inst", I.getType(), reason));
+            } else {
+              mark_unsound(reason);
             }
           }
         }
@@ -1604,6 +1730,12 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
     if (ta->isIntegerTy() && tb->isIntegerTy()) {
       return ta->getIntegerBitWidth() == tb->getIntegerBitWidth();
     }
+    if (auto* va = llvm::dyn_cast<llvm::FixedVectorType>(ta)) {
+      auto* vb = llvm::dyn_cast<llvm::FixedVectorType>(tb);
+      if (!vb || va->getNumElements() != vb->getNumElements()) return false;
+      return va->getElementType()->getTypeID() == vb->getElementType()->getTypeID() &&
+             va->getElementType()->getPrimitiveSizeInBits() == vb->getElementType()->getPrimitiveSizeInBits();
+    }
     return ta->getTypeID() == tb->getTypeID();
   };
   if (!ret_types_match(fa->getReturnType(), fb->getReturnType())) {
@@ -1764,25 +1896,33 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
   z3::expr cone_ub = ctx.bool_val(false);
   bool track_ub = false;
 
+  auto cone_type_bw = [&](const llvm::Type* ty) -> unsigned {
+    if (auto bw = fixed_type_bits(ty, ptr_bits)) return *bw;
+    saw_poison = true;
+    return ptr_bits;
+  };
+
   std::function<z3::expr(const llvm::Value*, int)> eval_cone = [&](const llvm::Value* v, int depth) -> z3::expr {
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
       return bv_from_ap(ci->getValue());
     }
     if (llvm::isa<llvm::PoisonValue>(v)) {
       saw_poison = true;
-      unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits;
+      unsigned bw = cone_type_bw(v->getType());
       std::string nm = "op_poison_" + std::to_string(next_sym_id++);
       return ctx.bv_const(nm.c_str(), bw);
     }
     if (llvm::isa<llvm::UndefValue>(v)) {
-      unsigned bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits;
+      unsigned bw = cone_type_bw(v->getType());
       std::string nm = "op_undef_" + std::to_string(next_sym_id++);
       return ctx.bv_const(nm.c_str(), bw);
     }
     if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
-      if (ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) {
+      if ((ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) &&
+          !ce->getType()->isVectorTy()) {
         if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
-          return bv_from_ap(ci->getValue().zextOrTrunc(ptr_bits));
+          unsigned dst_bw = cone_type_bw(ce->getType());
+          return bv_from_ap(ci->getValue().zextOrTrunc(dst_bw));
         }
       }
     }
@@ -1790,14 +1930,15 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
     auto mit = cone_memo.find(v);
     if (mit != cone_memo.end()) return mit->second;
 
-    unsigned v_bw = v->getType()->isIntegerTy() ? v->getType()->getIntegerBitWidth() : ptr_bits;
+    unsigned v_bw = cone_type_bw(v->getType());
     if (depth > 48) {
       return get_leaf_bv(v, v_bw);
     }
 
     if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
       z3::expr leaf = get_leaf_bv(phi, v_bw);
-      if (phi->getNumIncomingValues() > 0 && phi->getNumIncomingValues() <= 16 && constrained_phis.insert(phi).second) {
+      if (phi->getType()->isIntegerTy() && phi->getNumIncomingValues() > 0 && phi->getNumIncomingValues() <= 16 &&
+          constrained_phis.insert(phi).second) {
         bool all_const = true;
         std::vector<z3::expr> opts_c;
         for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
@@ -1822,8 +1963,8 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
     }
 
     if (auto* li = llvm::dyn_cast<llvm::LoadInst>(v)) {
-      if (overlay && !li->isVolatile() && !li->isAtomic() && li->getPointerAddressSpace() == kTargetAS &&
-          (v_bw == 8 || v_bw == 16 || v_bw == 32 || v_bw == 64)) {
+      if (overlay && !li->isVolatile() && !li->isAtomic() && li->getType()->isIntegerTy() &&
+          li->getPointerAddressSpace() == kTargetAS && (v_bw == 8 || v_bw == 16 || v_bw == 32 || v_bw == 64)) {
         const llvm::Value* p_op = li->getPointerOperand();
         if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p_op)) {
           p_op = itp->getOperand(0);
@@ -1850,6 +1991,11 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
     }
 
     if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+      if (!bo->getType()->isIntegerTy()) {
+        z3::expr leaf = get_leaf_bv(v, v_bw);
+        cone_memo.emplace(v, leaf);
+        return leaf;
+      }
       z3::expr a = eval_cone(bo->getOperand(0), depth + 1);
       z3::expr b = eval_cone(bo->getOperand(1), depth + 1);
       unsigned bw = a.get_sort().bv_size();
@@ -1922,9 +2068,15 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
 
     if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
       auto opc = ci->getOpcode();
-      if (opc == llvm::Instruction::Trunc || opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt ||
-          opc == llvm::Instruction::PtrToInt || opc == llvm::Instruction::IntToPtr ||
-          (opc == llvm::Instruction::BitCast && ci->getSrcTy()->isIntegerTy() && ci->getDestTy()->isIntegerTy())) {
+      const llvm::Type* src_ty = ci->getSrcTy();
+      const llvm::Type* dst_ty = ci->getDestTy();
+      const bool is_supported_cast =
+          ((opc == llvm::Instruction::Trunc || opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt) &&
+           src_ty->isIntegerTy() && dst_ty->isIntegerTy()) ||
+          (opc == llvm::Instruction::PtrToInt && src_ty->isPointerTy() && dst_ty->isIntegerTy()) ||
+          (opc == llvm::Instruction::IntToPtr && src_ty->isIntegerTy() && dst_ty->isPointerTy()) ||
+          (opc == llvm::Instruction::BitCast && src_ty->isIntegerTy() && dst_ty->isIntegerTy());
+      if (is_supported_cast) {
         z3::expr s = eval_cone(ci->getOperand(0), depth + 1);
         unsigned sbw = s.get_sort().bv_size();
         z3::expr r = s;
@@ -1948,9 +2100,15 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
     }
 
     if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(v)) {
+      if (!ic->getType()->isIntegerTy(1) || !ic->getOperand(0)->getType()->isIntOrPtrTy()) {
+        z3::expr leaf = get_leaf_bv(v, v_bw);
+        cone_memo.emplace(v, leaf);
+        return leaf;
+      }
       z3::expr a = eval_cone(ic->getOperand(0), depth + 1);
       z3::expr b = eval_cone(ic->getOperand(1), depth + 1);
       z3::expr cb(ctx);
+      bool pred_ok = true;
       switch (ic->getPredicate()) {
         case llvm::CmpInst::ICMP_EQ:
           cb = (a == b);
@@ -1983,8 +2141,13 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
           cb = (a <= b);
           break;
         default:
-          cb = ctx.bool_val(false);
+          pred_ok = false;
           break;
+      }
+      if (!pred_ok) {
+        z3::expr leaf = get_leaf_bv(v, v_bw);
+        cone_memo.emplace(v, leaf);
+        return leaf;
       }
       z3::expr r = z3::ite(cb, ctx.bv_val(1, 1), ctx.bv_val(0, 1));
       cone_memo.emplace(v, r);
@@ -1992,6 +2155,11 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
     }
 
     if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+      if (!sel->getCondition()->getType()->isIntegerTy(1) || !sel->getType()->isIntOrPtrTy()) {
+        z3::expr leaf = get_leaf_bv(v, v_bw);
+        cone_memo.emplace(v, leaf);
+        return leaf;
+      }
       z3::expr c = eval_cone(sel->getCondition(), depth + 1);
       z3::expr tv = eval_cone(sel->getTrueValue(), depth + 1);
       z3::expr fv = eval_cone(sel->getFalseValue(), depth + 1);
@@ -2002,51 +2170,54 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
 
     if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(v)) {
       if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand())) {
-        z3::expr a = eval_cone(intr->getArgOperand(0), depth + 1);
-        z3::expr b = eval_cone(intr->getArgOperand(1), depth + 1);
-        unsigned idx = ev->getIndices()[0];
-        z3::expr r = get_leaf_bv(v, v_bw);
-        if (idx == 0) {
-          switch (intr->getIntrinsicID()) {
-            case llvm::Intrinsic::uadd_with_overflow:
-            case llvm::Intrinsic::sadd_with_overflow:
-              r = a + b;
-              break;
-            case llvm::Intrinsic::usub_with_overflow:
-            case llvm::Intrinsic::ssub_with_overflow:
-              r = a - b;
-              break;
-            case llvm::Intrinsic::umul_with_overflow:
-            case llvm::Intrinsic::smul_with_overflow:
-              r = a * b;
-              break;
-            default:
-              break;
+        if (ev->getNumIndices() == 1 && ev->getType()->isIntegerTy() && intr->arg_size() >= 2 &&
+            intr->getArgOperand(0)->getType()->isIntegerTy()) {
+          z3::expr a = eval_cone(intr->getArgOperand(0), depth + 1);
+          z3::expr b = eval_cone(intr->getArgOperand(1), depth + 1);
+          unsigned idx = ev->getIndices()[0];
+          z3::expr r = get_leaf_bv(v, v_bw);
+          if (idx == 0) {
+            switch (intr->getIntrinsicID()) {
+              case llvm::Intrinsic::uadd_with_overflow:
+              case llvm::Intrinsic::sadd_with_overflow:
+                r = a + b;
+                break;
+              case llvm::Intrinsic::usub_with_overflow:
+              case llvm::Intrinsic::ssub_with_overflow:
+                r = a - b;
+                break;
+              case llvm::Intrinsic::umul_with_overflow:
+              case llvm::Intrinsic::smul_with_overflow:
+                r = a * b;
+                break;
+              default:
+                break;
+            }
+          } else {
+            z3::expr ov_b = ctx.bool_val(false);
+            bool known = true;
+            switch (intr->getIntrinsicID()) {
+              case llvm::Intrinsic::uadd_with_overflow:
+                ov_b = !z3::bvadd_no_overflow(a, b, false);
+                break;
+              case llvm::Intrinsic::sadd_with_overflow:
+                ov_b = !z3::bvadd_no_overflow(a, b, true) || !z3::bvadd_no_underflow(a, b);
+                break;
+              case llvm::Intrinsic::usub_with_overflow:
+                ov_b = !z3::bvsub_no_underflow(a, b, false);
+                break;
+              case llvm::Intrinsic::ssub_with_overflow:
+                ov_b = !z3::bvsub_no_overflow(a, b) || !z3::bvsub_no_underflow(a, b, true);
+                break;
+              default:
+                known = false;
+                break;
+            }
+            if (known) r = z3::ite(ov_b, ctx.bv_val(1, 1), ctx.bv_val(0, 1));
           }
-        } else {
-          z3::expr ov_b = ctx.bool_val(false);
-          bool known = true;
-          switch (intr->getIntrinsicID()) {
-            case llvm::Intrinsic::uadd_with_overflow:
-              ov_b = !z3::bvadd_no_overflow(a, b, false);
-              break;
-            case llvm::Intrinsic::sadd_with_overflow:
-              ov_b = !z3::bvadd_no_overflow(a, b, true) || !z3::bvadd_no_underflow(a, b);
-              break;
-            case llvm::Intrinsic::usub_with_overflow:
-              ov_b = !z3::bvsub_no_underflow(a, b, false);
-              break;
-            case llvm::Intrinsic::ssub_with_overflow:
-              ov_b = !z3::bvsub_no_overflow(a, b) || !z3::bvsub_no_underflow(a, b, true);
-              break;
-            default:
-              known = false;
-              break;
-          }
-          if (known) r = z3::ite(ov_b, ctx.bv_val(1, 1), ctx.bv_val(0, 1));
+          cone_memo.emplace(v, r);
+          return r;
         }
-        cone_memo.emplace(v, r);
-        return r;
       }
     }
 
