@@ -1,10 +1,16 @@
 #include <gtest/gtest.h>
 #include <Zydis/Zydis.h>
 #include <karyo/disasm.hpp>
+#include <karyo/finite_domain.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/pe_patcher.hpp>
+
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
 
 #include <cstring>
 #include <filesystem>
@@ -70,15 +76,8 @@ TEST(Phase2PassesTest, StackPromotionEliminatesPushPopAndSpills) {
   //   add rsp, 0x20         (48 83 c4 20)
   //   ret                   (c3)
   std::vector<uint8_t> code = {
-      0x51,
-      0x52,
-      0x48, 0x83, 0xEC, 0x10,
-      0x4C, 0x89, 0x44, 0x24, 0x08,
-      0x48, 0x8B, 0x44, 0x24, 0x18,
-      0x48, 0x03, 0x44, 0x24, 0x10,
-      0x48, 0x03, 0x44, 0x24, 0x08,
-      0x48, 0x83, 0xC4, 0x20,
-      0xC3,
+      0x51, 0x52, 0x48, 0x83, 0xEC, 0x10, 0x4C, 0x89, 0x44, 0x24, 0x08, 0x48, 0x8B, 0x44, 0x24, 0x18,
+      0x48, 0x03, 0x44, 0x24, 0x10, 0x48, 0x03, 0x44, 0x24, 0x08, 0x48, 0x83, 0xC4, 0x20, 0xC3,
   };
 
   karyo::OverlayMap ov;
@@ -108,11 +107,7 @@ TEST(Phase2PassesTest, PartialRegCleanupSimplifiesSubregOverwrites) {
   //   movzx eax, al      (0f b6 c0)  -> should simplify cleanly to constant 0x34!
   //   ret                (c3)
   std::vector<uint8_t> code = {
-      0x48, 0x89, 0xC8,
-      0xB0, 0x99,
-      0x66, 0xB8, 0x34, 0x12,
-      0x0F, 0xB6, 0xC0,
-      0xC3,
+      0x48, 0x89, 0xC8, 0xB0, 0x99, 0x66, 0xB8, 0x34, 0x12, 0x0F, 0xB6, 0xC0, 0xC3,
   };
 
   karyo::OverlayMap ov;
@@ -157,15 +152,15 @@ TEST(Phase2PassesTest, CFFUnflattenCollapsesOLLVMStyleStateMachine) {
   //     ret
   std::vector<uint8_t> code = {
       // 0x00: entry
-      0x41, 0xBB, 0x11, 0x11, 0x00, 0x00,              // mov r11d, 0x1111
+      0x41, 0xBB, 0x11, 0x11, 0x00, 0x00,  // mov r11d, 0x1111
       // 0x06: dispatcher
-      0x41, 0x81, 0xFB, 0x11, 0x11, 0x00, 0x00,        // cmp r11d, 0x1111
-      0x74, 0x19,                                      // je 0x28 (case_check)
-      0x41, 0x81, 0xFB, 0x22, 0x22, 0x00, 0x00,        // cmp r11d, 0x2222
-      0x74, 0x26,                                      // je 0x3E (case_zero)
-      0x41, 0x81, 0xFB, 0x33, 0x33, 0x00, 0x00,        // cmp r11d, 0x3333
-      0x74, 0x29,                                      // je 0x4A (case_nonzero)
-      0xEB, 0x33,                                      // jmp 0x56 (case_exit)
+      0x41, 0x81, 0xFB, 0x11, 0x11, 0x00, 0x00,  // cmp r11d, 0x1111
+      0x74, 0x19,                                // je 0x28 (case_check)
+      0x41, 0x81, 0xFB, 0x22, 0x22, 0x00, 0x00,  // cmp r11d, 0x2222
+      0x74, 0x26,                                // je 0x3E (case_zero)
+      0x41, 0x81, 0xFB, 0x33, 0x33, 0x00, 0x00,  // cmp r11d, 0x3333
+      0x74, 0x29,                                // je 0x4A (case_nonzero)
+      0xEB, 0x33,                                // jmp 0x56 (case_exit)
       // 0x28: case_check (0x06 + 0x19 + 9 = wait: let's verify exact offsets below!)
   };
 
@@ -189,34 +184,32 @@ TEST(Phase2PassesTest, CFFUnflattenCollapsesOLLVMStyleStateMachine) {
   emit({0xEB, 0x00});
 
   size_t off_case_check = fn_bytes.size();
-  emit({0x48, 0x85, 0xD2});                          // test rdx, rdx
-  emit({0x41, 0xBB, 0x33, 0x33, 0x00, 0x00});        // mov r11d, 0x3333
-  emit({0x41, 0xBA, 0x22, 0x22, 0x00, 0x00});        // mov r10d, 0x2222
-  emit({0x45, 0x0F, 0x44, 0xDA});                    // cmovz r11d, r10d
+  emit({0x48, 0x85, 0xD2});                    // test rdx, rdx
+  emit({0x41, 0xBB, 0x33, 0x33, 0x00, 0x00});  // mov r11d, 0x3333
+  emit({0x41, 0xBA, 0x22, 0x22, 0x00, 0x00});  // mov r10d, 0x2222
+  emit({0x45, 0x0F, 0x44, 0xDA});              // cmovz r11d, r10d
   size_t jmp_back1 = fn_bytes.size() + 1;
   emit({0xEB, 0x00});
 
   size_t off_case_zero = fn_bytes.size();
-  emit({0x48, 0x8D, 0x41, 0x0A});                    // lea rax, [rcx + 10]
-  emit({0x41, 0xBB, 0x44, 0x44, 0x00, 0x00});        // mov r11d, 0x4444
+  emit({0x48, 0x8D, 0x41, 0x0A});              // lea rax, [rcx + 10]
+  emit({0x41, 0xBB, 0x44, 0x44, 0x00, 0x00});  // mov r11d, 0x4444
   size_t jmp_back2 = fn_bytes.size() + 1;
   emit({0xEB, 0x00});
 
   size_t off_case_nonzero = fn_bytes.size();
-  emit({0x48, 0x8D, 0x04, 0x11});                    // lea rax, [rcx + rdx]
-  emit({0x41, 0xBB, 0x44, 0x44, 0x00, 0x00});        // mov r11d, 0x4444
+  emit({0x48, 0x8D, 0x04, 0x11});              // lea rax, [rcx + rdx]
+  emit({0x41, 0xBB, 0x44, 0x44, 0x00, 0x00});  // mov r11d, 0x4444
   size_t jmp_back3 = fn_bytes.size() + 1;
   emit({0xEB, 0x00});
 
   size_t off_case_exit = fn_bytes.size();
-  emit({0xC3});                                      // ret
+  emit({0xC3});  // ret
 
   fn_bytes[je1_patch] = static_cast<uint8_t>(static_cast<int8_t>(off_case_check - (je1_patch + 1)));
   fn_bytes[je2_patch] = static_cast<uint8_t>(static_cast<int8_t>(off_case_zero - (je2_patch + 1)));
-  fn_bytes[je3_patch] =
-      static_cast<uint8_t>(static_cast<int8_t>(off_case_nonzero - (je3_patch + 1)));
-  fn_bytes[jmp_exit_patch] =
-      static_cast<uint8_t>(static_cast<int8_t>(off_case_exit - (jmp_exit_patch + 1)));
+  fn_bytes[je3_patch] = static_cast<uint8_t>(static_cast<int8_t>(off_case_nonzero - (je3_patch + 1)));
+  fn_bytes[jmp_exit_patch] = static_cast<uint8_t>(static_cast<int8_t>(off_case_exit - (jmp_exit_patch + 1)));
   fn_bytes[jmp_back1] = static_cast<uint8_t>(static_cast<int8_t>(off_disp - (jmp_back1 + 1)));
   fn_bytes[jmp_back2] = static_cast<uint8_t>(static_cast<int8_t>(off_disp - (jmp_back2 + 1)));
   fn_bytes[jmp_back3] = static_cast<uint8_t>(static_cast<int8_t>(off_disp - (jmp_back3 + 1)));
@@ -259,10 +252,7 @@ TEST(Phase2PatcherTest, LinksExternalCallRelocationAndPatchesDetour) {
   //     ret                  (c3)
   std::vector<uint8_t> text(0x100, 0xCC);
   std::vector<uint8_t> fn_main = {
-      0x48, 0x83, 0xC1, 0x05,
-      0xE8, 0x37, 0x00, 0x00, 0x00,
-      0x48, 0x83, 0xC0, 0x01,
-      0xC3,
+      0x48, 0x83, 0xC1, 0x05, 0xE8, 0x37, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC0, 0x01, 0xC3,
   };
   std::vector<uint8_t> fn_helper = {0x48, 0x8D, 0x04, 0x09, 0xC3};
   std::memcpy(text.data(), fn_main.data(), fn_main.size());
@@ -302,4 +292,179 @@ TEST(Phase2PatcherTest, LinksExternalCallRelocationAndPatchesDetour) {
   EXPECT_EQ(*detour_insn->direct_target, rep.functions[0].detour_target_va);
 
   std::filesystem::remove(out_pe);
+}
+
+TEST(Phase2PassesTest, FiniteDomainDoesNotPruneCyclicPhiSwitchAndHandlesI128) {
+  // 1. Cyclic PHI in a loop: must NOT be treated as proven {0, 1} (CycleAssumed is incomplete).
+  const char* cyclic_ir = R"(
+define i32 @cyclic_phi_switch(i1 %cond) {
+entry:
+  br label %loop
+loop:
+  %x = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %next = xor i32 %x, 1
+  br i1 %cond, label %loop, label %exit
+exit:
+  switch i32 %x, label %def [
+    i32 0, label %c0
+    i32 1, label %c1
+  ]
+c0:
+  ret i32 10
+c1:
+  ret i32 20
+def:
+  ret i32 99
+}
+)";
+  {
+    auto mod = karyo::LiftedModule::from_ir(cyclic_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_FALSE(mod->eval_boolean_cone(/*bb_index=*/1, /*inst_index=*/0, /*strict_01=*/true).has_value());
+    EXPECT_EQ(mod->prune_covered_switches(), 0u) << mod->to_ir_string();
+    EXPECT_NE(mod->to_ir_string().find("label %def"), std::string::npos) << mod->to_ir_string();
+  }
+
+  // 2. Positive control: genuine non-cyclic {0, 1} cone IS proven and prunes switch default.
+  const char* noncyclic_ir = R"(
+define i32 @noncyclic_bool_switch(i64 %a) {
+entry:
+  %c = icmp eq i64 %a, 0
+  %z = zext i1 %c to i32
+  %t = mul i32 %z, 10
+  %v = add i32 %t, 5
+  switch i32 %v, label %def [
+    i32 5, label %c0
+    i32 15, label %c1
+  ]
+c0:
+  ret i32 1
+c1:
+  ret i32 2
+def:
+  ret i32 99
+}
+)";
+  {
+    auto mod = karyo::LiftedModule::from_ir(noncyclic_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->prune_covered_switches(), 1u) << mod->to_ir_string();
+    EXPECT_EQ(mod->to_ir_string().find("label %def"), std::string::npos) << mod->to_ir_string();
+  }
+
+  // 3. 128-bit APInt cone must evaluate cleanly without getZExtValue() assertions or >64-bit failure.
+  //    (1 << 80) + 7 = 1208925819614629174706183
+  const char* i128_ir = R"(
+define i32 @i128_switch(i64 %a) {
+entry:
+  %c = icmp eq i64 %a, 0
+  %z = zext i1 %c to i128
+  %hi = shl i128 %z, 80
+  %v = add i128 %hi, 7
+  switch i128 %v, label %def [
+    i128 7, label %c0
+    i128 1208925819614629174706183, label %c1
+  ]
+c0:
+  ret i32 1
+c1:
+  ret i32 2
+def:
+  ret i32 99
+}
+)";
+  {
+    auto mod = karyo::LiftedModule::from_ir(i128_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->prune_covered_switches(), 1u) << mod->to_ir_string();
+    EXPECT_EQ(mod->to_ir_string().find("label %def"), std::string::npos) << mod->to_ir_string();
+  }
+}
+
+TEST(Phase2PassesTest, FiniteDomainTriStateCertaintyAndOverlayLoads) {
+  auto find_val = [](llvm::Function& F, llvm::StringRef name) -> const llvm::Value* {
+    for (const auto& arg : F.args()) {
+      if (arg.getName() == name) return &arg;
+    }
+    for (const auto& BB : F) {
+      for (const auto& I : BB) {
+        if (I.getName() == name) return &I;
+      }
+    }
+    return nullptr;
+  };
+
+  // 1. Direct tri-state checks on Proven / NotProven / CycleAssumed.
+  const char* ir = R"(
+define i64 @tri_state(i1 %cond, i64 %arg) {
+entry:
+  %c = icmp eq i64 %arg, 42
+  %z = zext i1 %c to i64
+  %hi = lshr i64 %arg, 63
+  %sel = select i1 %cond, i64 %z, i64 %hi
+  %frz = freeze i64 %z
+  br label %loop
+loop:
+  %cyc_bool = phi i64 [ 0, %entry ], [ %cyc_next, %loop ]
+  %cyc_next = xor i64 %cyc_bool, 1
+  %cyc_inc = phi i64 [ 0, %entry ], [ %inc_next, %loop ]
+  %inc_next = add i64 %cyc_inc, 1
+  br i1 %cond, label %loop, label %exit
+exit:
+  %p1 = inttoptr i64 5368713216 to ptr addrspace(1)
+  %p2 = inttoptr i64 5368713224 to ptr addrspace(1)
+  %ptr = select i1 %cond, ptr addrspace(1) %p1, ptr addrspace(1) %p2
+  %tbl_load = load i64, ptr addrspace(1) %ptr, align 8
+  %sum = add i64 %sel, %tbl_load
+  %sum2 = add i64 %sum, %frz
+  ret i64 %sum2
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  llvm::Function* F = mod->module().getFunction("tri_state");
+  ASSERT_NE(F, nullptr);
+
+  EXPECT_EQ(karyo::is_provably_boolean(find_val(*F, "sel")), karyo::DomainCertainty::Proven);
+  EXPECT_EQ(karyo::is_provably_boolean(find_val(*F, "cyc_bool")), karyo::DomainCertainty::CycleAssumed);
+  EXPECT_EQ(karyo::is_provably_boolean(find_val(*F, "cyc_inc")), karyo::DomainCertainty::NotProven);
+  EXPECT_EQ(karyo::is_provably_boolean(find_val(*F, "arg")), karyo::DomainCertainty::NotProven);
+
+  // Cyclic boolean PHI must return CycleAssumed (never Proven) from collect_finite_targets.
+  auto cyc_res = karyo::collect_finite_targets(find_val(*F, "cyc_bool"));
+  EXPECT_EQ(cyc_res.certainty, karyo::DomainCertainty::CycleAssumed);
+  EXPECT_FALSE(cyc_res.is_proven());
+
+  // Freeze/poison guard rejects %frz when enabled.
+  karyo::FiniteDomainOptions frz_opts;
+  frz_opts.reject_undef_poison_freeze = true;
+  auto frz_res = karyo::collect_finite_targets(find_val(*F, "frz"), frz_opts);
+  EXPECT_EQ(frz_res.certainty, karyo::DomainCertainty::NotProven);
+
+  // OverlayMap constant load resolution (and alias rejection hook).
+  karyo::OverlayMap ov;
+  std::vector<uint8_t> tbl(16, 0);
+  uint64_t t0 = 0x140002000ULL;
+  uint64_t t1 = 0x140003000ULL;
+  std::memcpy(tbl.data(), &t0, 8);
+  std::memcpy(tbl.data() + 8, &t1, 8);
+  ov.add_region(5368713216ULL, tbl, karyo::MemoryMutability::Constant);
+
+  karyo::FiniteDomainOptions ov_opts;
+  ov_opts.overlay = &ov;
+  ov_opts.may_alias_target_write = [](karyo::VA, uint64_t) { return false; };
+  auto tbl_res = karyo::collect_finite_targets(find_val(*F, "tbl_load"), ov_opts);
+  EXPECT_TRUE(tbl_res.is_proven());
+  ASSERT_EQ(tbl_res.values.size(), 2u);
+  EXPECT_EQ(tbl_res.values[0], llvm::APInt(64, t0));
+  EXPECT_EQ(tbl_res.values[1], llvm::APInt(64, t1));
+  ASSERT_EQ(tbl_res.constants.size(), 2u);
+  EXPECT_EQ(tbl_res.constants[0]->getZExtValue(), t0);
+  EXPECT_EQ(tbl_res.constants[1]->getZExtValue(), t1);
+
+  // If may_alias_target_write returns true, load must NOT be proven.
+  ov_opts.may_alias_target_write = [](karyo::VA, uint64_t) { return true; };
+  auto aliased_res = karyo::collect_finite_targets(find_val(*F, "tbl_load"), ov_opts);
+  EXPECT_EQ(aliased_res.certainty, karyo::DomainCertainty::NotProven);
+  EXPECT_FALSE(aliased_res.is_proven());
 }

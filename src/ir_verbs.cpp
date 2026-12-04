@@ -1,3 +1,4 @@
+#include <karyo/finite_domain.hpp>
 #include <karyo/llvm_lifter.hpp>
 
 #include <llvm/ADT/DenseSet.h>
@@ -644,374 +645,19 @@ bool LiftedModule::redirect_branch(uint32_t bb_index, uint32_t inst_index, const
   return true;
 }
 
-std::optional<std::vector<uint64_t>> eval_boolean_domain_cone(llvm::Value* root, bool strict_01, uint32_t max_leaves) {
-  if (!root || !root->getType()->isIntegerTy() || root->getType()->getIntegerBitWidth() > 64) {
-    return std::nullopt;
-  }
-  max_leaves = std::min<uint32_t>(max_leaves, 14u);
-
-  // Co-inductive {0, 1} classifier for scalar integer and <2 x iN> values
-  std::unordered_map<llvm::Value*, bool> is01_memo;
-  std::unordered_set<llvm::Value*> is01_visiting;
-  std::function<bool(llvm::Value*, bool&)> is_provably_01_impl = [&](llvm::Value* v, bool& used_cycle) -> bool {
-    if (!v) return false;
-    if (auto it = is01_memo.find(v); it != is01_memo.end()) return it->second;
-    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-      bool ok = ci->isZero() || ci->isOne();
-      is01_memo[v] = ok;
-      return ok;
-    }
-    if (v->getType()->isIntegerTy(1)) {
-      is01_memo[v] = true;
-      return true;
-    }
-    if (auto* fvt = llvm::dyn_cast<llvm::FixedVectorType>(v->getType())) {
-      if (fvt->getElementType()->isIntegerTy(1)) {
-        is01_memo[v] = true;
-        return true;
-      }
-    }
-    if (!is01_visiting.insert(v).second) {
-      // Co-inductive assumption for self-referential loop PHIs
-      used_cycle = true;
-      return true;
-    }
-    bool local_cycle = false;
-    bool res = false;
-    if (llvm::isa<llvm::ICmpInst>(v)) {
-      res = true;
-    } else if (auto* z = llvm::dyn_cast<llvm::ZExtInst>(v)) {
-      res = is_provably_01_impl(z->getOperand(0), local_cycle);
-    } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
-      res = tr->getType()->isIntegerTy(1) || is_provably_01_impl(tr->getOperand(0), local_cycle);
-    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
-      res = is_provably_01_impl(sel->getTrueValue(), local_cycle) &&
-            is_provably_01_impl(sel->getFalseValue(), local_cycle);
-    } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
-      res = phi->getNumIncomingValues() > 0;
-      for (unsigned i = 0; res && i < phi->getNumIncomingValues(); ++i) {
-        llvm::Value* iv = phi->getIncomingValue(i);
-        if (iv == phi) continue;
-        if (!is_provably_01_impl(iv, local_cycle)) res = false;
-      }
-    } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
-      auto opc = bo->getOpcode();
-      if (opc == llvm::Instruction::And) {
-        auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
-        auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-        if ((c0 && c0->isOne()) || (c1 && c1->isOne())) {
-          res = true;
-        } else {
-          bool c_lhs = false;
-          if (is_provably_01_impl(bo->getOperand(0), c_lhs)) {
-            res = true;
-            local_cycle = local_cycle || c_lhs;
-          } else {
-            res = is_provably_01_impl(bo->getOperand(1), local_cycle);
-          }
-        }
-      } else if (opc == llvm::Instruction::LShr) {
-        if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-            sh && bo->getType()->isIntegerTy() && sh->getValue().getActiveBits() <= 64 &&
-            sh->getZExtValue() + 1 == bo->getType()->getIntegerBitWidth()) {
-          res = true;
-        }
-      } else if (opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor || opc == llvm::Instruction::Mul) {
-        res =
-            is_provably_01_impl(bo->getOperand(0), local_cycle) && is_provably_01_impl(bo->getOperand(1), local_cycle);
-      }
-    }
-    is01_visiting.erase(v);
-    if (!res || !local_cycle || is01_visiting.empty()) {
-      is01_memo[v] = res;
-    } else {
-      used_cycle = true;
-    }
-    return res;
-  };
-  auto is_provably_01 = [&](llvm::Value* v) -> bool {
-    bool used_cycle = false;
-    return is_provably_01_impl(v, used_cycle);
-  };
-
-  struct EvalVal {
-    bool is_vec = false;
-    unsigned elem_bits = 64;
-    llvm::APInt lane0{64, 0};
-    llvm::APInt lane1{64, 0};
-  };
-
-  auto is_supported_type = [](llvm::Type* ty, bool& is_vec, unsigned& elem_bits) -> bool {
-    if (ty->isIntegerTy()) {
-      unsigned bw = ty->getIntegerBitWidth();
-      if (bw == 0 || bw > 128) return false;
-      is_vec = false;
-      elem_bits = bw;
-      return true;
-    }
-    if (auto* fvt = llvm::dyn_cast<llvm::FixedVectorType>(ty)) {
-      if (fvt->getNumElements() == 2 && fvt->getElementType()->isIntegerTy()) {
-        unsigned bw = fvt->getElementType()->getIntegerBitWidth();
-        if (bw == 0 || bw > 128) return false;
-        is_vec = true;
-        elem_bits = bw;
-        return true;
-      }
-    }
-    return false;
-  };
-
-  // Build topological order and discover boolean leaf variables
-  std::vector<llvm::Value*> topo;
-  std::unordered_set<llvm::Value*> visited;
-  std::unordered_set<llvm::Value*> active;
-  std::unordered_map<llvm::Value*, uint32_t> leaf_bit;
-  std::vector<llvm::Value*> leaves;
-
-  auto register_leaf = [&](llvm::Value* v) -> bool {
-    if (leaf_bit.contains(v)) return true;
-    if (leaves.size() >= max_leaves) return false;
-    leaf_bit[v] = static_cast<uint32_t>(leaves.size());
-    leaves.push_back(v);
-    return true;
-  };
-
-  std::function<bool(llvm::Value*)> collect = [&](llvm::Value* cur) -> bool {
-    if (!cur) return false;
-    bool is_vec = false;
-    unsigned elem_bits = 0;
-    if (!is_supported_type(cur->getType(), is_vec, elem_bits)) return false;
-    if (visited.contains(cur)) return true;
-    if (!active.insert(cur).second) return false;  // cycle in cone
-
-    bool ok = false;
-    if (llvm::isa<llvm::ConstantInt>(cur) || llvm::isa<llvm::ConstantDataVector>(cur) ||
-        llvm::isa<llvm::ConstantVector>(cur) || llvm::isa<llvm::ConstantAggregateZero>(cur)) {
-      ok = true;
-    } else if (!is_vec && is_provably_01(cur) &&
-               (llvm::isa<llvm::ICmpInst>(cur) || llvm::isa<llvm::PHINode>(cur) || llvm::isa<llvm::Argument>(cur) ||
-                llvm::isa<llvm::LoadInst>(cur) || llvm::isa<llvm::CallBase>(cur))) {
-      // Treat atomic/opaque {0, 1} sources as boolean leaf bits directly
-      ok = register_leaf(cur);
-    } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
-      auto opc = bo->getOpcode();
-      if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Mul ||
-          opc == llvm::Instruction::And || opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor ||
-          opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr || opc == llvm::Instruction::AShr) {
-        size_t saved_leaves = leaves.size();
-        size_t saved_topo = topo.size();
-        if (collect(bo->getOperand(0)) && collect(bo->getOperand(1))) {
-          ok = true;
-        } else {
-          for (size_t i = saved_topo; i < topo.size(); ++i) {
-            visited.erase(topo[i]);
-          }
-          topo.resize(saved_topo);
-          for (size_t i = saved_leaves; i < leaves.size(); ++i) {
-            leaf_bit.erase(leaves[i]);
-          }
-          leaves.resize(saved_leaves);
-          if (!is_vec && is_provably_01(cur)) {
-            ok = register_leaf(cur);
-          }
-        }
-      }
-    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
-      size_t saved_leaves = leaves.size();
-      size_t saved_topo = topo.size();
-      if (collect(sel->getCondition()) && collect(sel->getTrueValue()) && collect(sel->getFalseValue())) {
-        ok = true;
-      } else {
-        for (size_t i = saved_topo; i < topo.size(); ++i) {
-          visited.erase(topo[i]);
-        }
-        topo.resize(saved_topo);
-        for (size_t i = saved_leaves; i < leaves.size(); ++i) {
-          leaf_bit.erase(leaves[i]);
-        }
-        leaves.resize(saved_leaves);
-        if (!is_vec && is_provably_01(cur)) {
-          ok = register_leaf(cur);
-        }
-      }
-    } else if (auto* ci_cast = llvm::dyn_cast<llvm::CastInst>(cur)) {
-      auto opc = ci_cast->getOpcode();
-      if (opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt || opc == llvm::Instruction::Trunc) {
-        size_t saved_leaves = leaves.size();
-        size_t saved_topo = topo.size();
-        if (collect(ci_cast->getOperand(0))) {
-          ok = true;
-        } else {
-          for (size_t i = saved_topo; i < topo.size(); ++i) {
-            visited.erase(topo[i]);
-          }
-          topo.resize(saved_topo);
-          for (size_t i = saved_leaves; i < leaves.size(); ++i) {
-            leaf_bit.erase(leaves[i]);
-          }
-          leaves.resize(saved_leaves);
-          if (!is_vec && is_provably_01(cur)) {
-            ok = register_leaf(cur);
-          }
-        }
-      }
-    } else if (auto* ee = llvm::dyn_cast<llvm::ExtractElementInst>(cur)) {
-      if (auto* idx_c = llvm::dyn_cast<llvm::ConstantInt>(ee->getIndexOperand());
-          idx_c && idx_c->getValue().getActiveBits() <= 64 && idx_c->getZExtValue() < 2) {
-        ok = collect(ee->getVectorOperand());
-      }
-    } else if (auto* ie = llvm::dyn_cast<llvm::InsertElementInst>(cur)) {
-      if (auto* idx_c = llvm::dyn_cast<llvm::ConstantInt>(ie->getOperand(2));
-          idx_c && idx_c->getValue().getActiveBits() <= 64 && idx_c->getZExtValue() < 2) {
-        bool v_ok = llvm::isa<llvm::PoisonValue>(ie->getOperand(0)) || llvm::isa<llvm::UndefValue>(ie->getOperand(0)) ||
-                    collect(ie->getOperand(0));
-        ok = v_ok && collect(ie->getOperand(1));
-      }
-    } else if (auto* sv = llvm::dyn_cast<llvm::ShuffleVectorInst>(cur)) {
-      bool v0_ok = llvm::isa<llvm::PoisonValue>(sv->getOperand(0)) || llvm::isa<llvm::UndefValue>(sv->getOperand(0)) ||
-                   collect(sv->getOperand(0));
-      bool v1_ok = llvm::isa<llvm::PoisonValue>(sv->getOperand(1)) || llvm::isa<llvm::UndefValue>(sv->getOperand(1)) ||
-                   collect(sv->getOperand(1));
-      ok = v0_ok && v1_ok;
-    } else if (!is_vec && (!strict_01 || is_provably_01(cur))) {
-      ok = register_leaf(cur);
-    }
-
-    active.erase(cur);
-    if (!ok) return false;
-    visited.insert(cur);
-    topo.push_back(cur);
-    return true;
-  };
-
-  if (!collect(root)) return std::nullopt;
-
-  auto eval_binop = [](unsigned opc, const llvm::APInt& a, const llvm::APInt& b) -> llvm::APInt {
-    unsigned bw = a.getBitWidth();
-    switch (opc) {
-      case llvm::Instruction::Add:
-        return a + b;
-      case llvm::Instruction::Sub:
-        return a - b;
-      case llvm::Instruction::Mul:
-        return a * b;
-      case llvm::Instruction::And:
-        return a & b;
-      case llvm::Instruction::Or:
-        return a | b;
-      case llvm::Instruction::Xor:
-        return a ^ b;
-      case llvm::Instruction::Shl:
-        return b.uge(bw) ? llvm::APInt(bw, 0) : a.shl(b.getZExtValue());
-      case llvm::Instruction::LShr:
-        return b.uge(bw) ? llvm::APInt(bw, 0) : a.lshr(b.getZExtValue());
-      case llvm::Instruction::AShr:
-        return b.uge(bw) ? (a.isNegative() ? llvm::APInt::getAllOnes(bw) : llvm::APInt(bw, 0))
-                         : a.ashr(b.getZExtValue());
-      default:
-        return llvm::APInt(bw, 0);
-    }
-  };
-
-  const uint32_t num_assignments = 1u << leaves.size();
-  std::vector<uint64_t> results;
-  results.reserve(num_assignments);
-  std::unordered_map<llvm::Value*, EvalVal> env;
-  env.reserve(topo.size() * 2);
-
-  for (uint32_t mask = 0; mask < num_assignments; ++mask) {
-    env.clear();
-    for (llvm::Value* cur : topo) {
-      bool is_vec = false;
-      unsigned bw = 0;
-      is_supported_type(cur->getType(), is_vec, bw);
-      EvalVal ev;
-      ev.is_vec = is_vec;
-      ev.elem_bits = bw;
-
-      if (auto lit = leaf_bit.find(cur); lit != leaf_bit.end()) {
-        uint64_t bit = (mask >> lit->second) & 1u;
-        ev.lane0 = llvm::APInt(bw, bit);
-      } else if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
-        ev.lane0 = ci->getValue();
-      } else if (llvm::isa<llvm::ConstantAggregateZero>(cur)) {
-        ev.lane0 = llvm::APInt(bw, 0);
-        ev.lane1 = llvm::APInt(bw, 0);
-      } else if (auto* cdv = llvm::dyn_cast<llvm::ConstantDataVector>(cur)) {
-        ev.lane0 = llvm::APInt(bw, cdv->getElementAsInteger(0));
-        ev.lane1 = llvm::APInt(bw, cdv->getElementAsInteger(1));
-      } else if (auto* cv = llvm::dyn_cast<llvm::ConstantVector>(cur)) {
-        auto get_c = [&](unsigned i) {
-          if (auto* e = llvm::dyn_cast<llvm::ConstantInt>(cv->getOperand(i))) return e->getValue();
-          return llvm::APInt(bw, 0);
-        };
-        ev.lane0 = get_c(0);
-        ev.lane1 = get_c(1);
-      } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
-        const EvalVal& a = env.at(bo->getOperand(0));
-        const EvalVal& b = env.at(bo->getOperand(1));
-        ev.lane0 = eval_binop(bo->getOpcode(), a.lane0, b.lane0);
-        if (is_vec) ev.lane1 = eval_binop(bo->getOpcode(), a.lane1, b.lane1);
-      } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
-        const EvalVal& c = env.at(sel->getCondition());
-        const EvalVal& t = env.at(sel->getTrueValue());
-        const EvalVal& f = env.at(sel->getFalseValue());
-        ev.lane0 = !c.lane0.isZero() ? t.lane0 : f.lane0;
-        if (is_vec) {
-          bool c1 = c.is_vec ? !c.lane1.isZero() : !c.lane0.isZero();
-          ev.lane1 = c1 ? t.lane1 : f.lane1;
-        }
-      } else if (auto* ci_cast = llvm::dyn_cast<llvm::CastInst>(cur)) {
-        const EvalVal& src = env.at(ci_cast->getOperand(0));
-        auto cast_ap = [&](const llvm::APInt& ap) -> llvm::APInt {
-          if (ci_cast->getOpcode() == llvm::Instruction::ZExt) return ap.zext(bw);
-          if (ci_cast->getOpcode() == llvm::Instruction::SExt) return ap.sext(bw);
-          return ap.trunc(bw);
-        };
-        ev.lane0 = cast_ap(src.lane0);
-        if (is_vec) ev.lane1 = cast_ap(src.lane1);
-      } else if (auto* ee = llvm::dyn_cast<llvm::ExtractElementInst>(cur)) {
-        const EvalVal& vec = env.at(ee->getVectorOperand());
-        uint64_t idx = llvm::cast<llvm::ConstantInt>(ee->getIndexOperand())->getZExtValue();
-        ev.lane0 = (idx == 0) ? vec.lane0 : vec.lane1;
-      } else if (auto* ie = llvm::dyn_cast<llvm::InsertElementInst>(cur)) {
-        if (auto it = env.find(ie->getOperand(0)); it != env.end()) {
-          ev.lane0 = it->second.lane0;
-          ev.lane1 = it->second.lane1;
-        } else {
-          ev.lane0 = llvm::APInt(bw, 0);
-          ev.lane1 = llvm::APInt(bw, 0);
-        }
-        const EvalVal& elem = env.at(ie->getOperand(1));
-        uint64_t idx = llvm::cast<llvm::ConstantInt>(ie->getOperand(2))->getZExtValue();
-        if (idx == 0) ev.lane0 = elem.lane0;
-        else ev.lane1 = elem.lane0;
-      } else if (auto* sv = llvm::dyn_cast<llvm::ShuffleVectorInst>(cur)) {
-        auto read_lane = [&](int idx) -> llvm::APInt {
-          if (idx < 0) return llvm::APInt(bw, 0);
-          llvm::Value* src_v = (idx < 2) ? sv->getOperand(0) : sv->getOperand(1);
-          auto it = env.find(src_v);
-          if (it == env.end()) return llvm::APInt(bw, 0);
-          return ((idx & 1) == 0) ? it->second.lane0 : it->second.lane1;
-        };
-        ev.lane0 = read_lane(sv->getMaskValue(0));
-        ev.lane1 = read_lane(sv->getMaskValue(1));
-      }
-      env[cur] = std::move(ev);
-    }
-    results.push_back(env.at(root).lane0.getZExtValue());
-  }
-
-  std::sort(results.begin(), results.end());
-  results.erase(std::unique(results.begin(), results.end()), results.end());
-  return results;
-}
-
 std::optional<std::vector<uint64_t>> LiftedModule::eval_boolean_cone(uint32_t bb_index, uint32_t inst_index,
                                                                      bool strict_01, uint32_t max_leaves) const {
   llvm::Function* fn = primary_defined_function(*mod_, func_name_);
   llvm::Instruction* I = lookup_instruction(fn, bb_index, inst_index);
-  return eval_boolean_domain_cone(I, strict_01, max_leaves);
+  FiniteTargets res = karyo::eval_boolean_cone(I, strict_01, max_leaves);
+  if (!res.is_proven()) return std::nullopt;
+  std::vector<uint64_t> out;
+  out.reserve(res.values.size());
+  for (const llvm::APInt& ap : res.values) {
+    if (ap.getActiveBits() > 64) return std::nullopt;
+    out.push_back(ap.getZExtValue());
+  }
+  return out;
 }
 
 bool LiftedModule::dominates(const std::string& bb_a, const std::string& bb_b) const {
@@ -1080,7 +726,7 @@ bool LiftedModule::fold_branch(uint32_t bb_index, uint32_t inst_index, bool take
 
 namespace {
 
-bool prune_switch_default_impl(llvm::SwitchInst* sw, std::optional<uint64_t> fallback_case_val,
+bool prune_switch_default_impl(llvm::SwitchInst* sw, const std::optional<llvm::APInt>& fallback_case_val,
                                llvm::LLVMContext& ctx) {
   if (!sw || sw->getNumCases() == 0) return false;
   llvm::BasicBlock* bb = sw->getParent();
@@ -1088,8 +734,7 @@ bool prune_switch_default_impl(llvm::SwitchInst* sw, std::optional<uint64_t> fal
 
   auto chosen = sw->case_end();
   if (fallback_case_val.has_value()) {
-    auto* cond_ty = llvm::cast<llvm::IntegerType>(sw->getCondition()->getType());
-    auto* cv = llvm::ConstantInt::get(cond_ty, *fallback_case_val, false);
+    auto* cv = llvm::ConstantInt::get(ctx, *fallback_case_val);
     auto it = sw->findCaseValue(cv);
     if (it == sw->case_default()) {
       throw std::invalid_argument("prune_switch_default: fallback_case_val not found in switch cases");
@@ -1134,7 +779,12 @@ bool LiftedModule::prune_switch_default(uint32_t bb_index, uint32_t inst_index,
   if (sw->getNumCases() == 0) {
     return false;
   }
-  bool ok = prune_switch_default_impl(sw, fallback_case_val, *ctx_);
+  std::optional<llvm::APInt> fallback_ap;
+  if (fallback_case_val.has_value()) {
+    auto* cond_ty = llvm::cast<llvm::IntegerType>(sw->getCondition()->getType());
+    fallback_ap = llvm::APInt(cond_ty->getBitWidth(), *fallback_case_val, false);
+  }
+  bool ok = prune_switch_default_impl(sw, fallback_ap, *ctx_);
   if (ok) {
     std::string err;
     if (!verify(&err)) {
@@ -1159,14 +809,14 @@ uint32_t LiftedModule::prune_covered_switches() {
 
   uint32_t pruned = 0;
   for (llvm::SwitchInst* sw : switches) {
-    auto vals = eval_boolean_domain_cone(sw->getCondition(), /*strict_01=*/true, /*max_leaves=*/14);
-    if (!vals || vals->empty()) continue;
+    FiniteTargets vals = karyo::eval_boolean_cone(sw->getCondition(), /*strict_01=*/true, /*max_leaves=*/14);
+    if (!vals.is_proven()) continue;
 
     auto* cond_ty = llvm::dyn_cast<llvm::IntegerType>(sw->getCondition()->getType());
     if (!cond_ty) continue;
     bool all_covered = true;
-    for (uint64_t v : *vals) {
-      auto* cv = llvm::ConstantInt::get(cond_ty, v, false);
+    for (const llvm::APInt& v : vals.values) {
+      auto* cv = llvm::ConstantInt::get(cond_ty->getContext(), v);
       if (sw->findCaseValue(cv) == sw->case_default()) {
         all_covered = false;
         break;
@@ -1174,7 +824,7 @@ uint32_t LiftedModule::prune_covered_switches() {
     }
     if (!all_covered) continue;
 
-    if (prune_switch_default_impl(sw, (*vals)[0], *ctx_)) {
+    if (prune_switch_default_impl(sw, vals.values[0], *ctx_)) {
       ++pruned;
     }
   }

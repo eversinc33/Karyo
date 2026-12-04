@@ -218,10 +218,6 @@ class LiftedModule {
 };
 
 /// Lifts an x86 / x86-64 CFG via SLEIGH P-Code + dead-flag elimination into clean LLVM IR.
-/// Native C++ boolean-domain cone evaluator for correlated `{0, 1}` arithmetic/select cones.
-std::optional<std::vector<uint64_t>> eval_boolean_domain_cone(llvm::Value* root, bool strict_01 = true,
-                                                              uint32_t max_leaves = 14);
-
 class LLVMLifter {
  public:
   explicit LLVMLifter(Arch arch, const std::string& spec_dir = KARYO_SLEIGH_SPEC_DIR);

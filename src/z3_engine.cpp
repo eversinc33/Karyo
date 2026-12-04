@@ -1,3 +1,4 @@
+#include <karyo/finite_domain.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
@@ -2782,66 +2783,13 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
   }
   if (all_sites.empty()) return {};
 
-  // Fast loop-independent IR target collector for `ConstantInt`, `SelectInst`, `PHINode`, and
-  // `LoadInst` from `Constant` overlay (handles jump sites located after long loops).
-  std::function<bool(const llvm::Value*, std::vector<VA>&, int)> collect_ir_targets =
-      [&](const llvm::Value* v, std::vector<VA>& dst, int depth) -> bool {
-    if (!v || depth > 12) return false;
-    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-      if (ci->getBitWidth() <= 64) {
-        dst.push_back(static_cast<VA>(ci->getZExtValue()));
-        return true;
-      }
-      return false;
-    }
-    if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(v)) {
-      return collect_ir_targets(itp->getOperand(0), dst, depth + 1);
-    }
-    if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
-      if (ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::ZExt ||
-          ce->getOpcode() == llvm::Instruction::BitCast) {
-        return collect_ir_targets(ce->getOperand(0), dst, depth + 1);
-      }
-    }
-    if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
-      bool ok_t = collect_ir_targets(sel->getTrueValue(), dst, depth + 1);
-      bool ok_f = collect_ir_targets(sel->getFalseValue(), dst, depth + 1);
-      return ok_t && ok_f;
-    }
-    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
-      if (phi->getNumIncomingValues() == 0 || phi->getNumIncomingValues() > max_targets) return false;
-      bool all_ok = true;
-      for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
-        const llvm::Value* inc = phi->getIncomingValue(i);
-        if (inc == phi) continue;
-        if (!collect_ir_targets(inc, dst, depth + 1)) all_ok = false;
-      }
-      return all_ok && !dst.empty();
-    }
-    if (auto* li = llvm::dyn_cast<llvm::LoadInst>(v)) {
-      if (overlay && !li->isVolatile() && !li->isAtomic() && li->getPointerAddressSpace() == kTargetAS &&
-          li->getType()->isIntegerTy()) {
-        unsigned bw = li->getType()->getIntegerBitWidth();
-        if (bw == 32 || bw == 64) {
-          std::vector<VA> ptrs;
-          if (collect_ir_targets(li->getPointerOperand(), ptrs, depth + 1) && !ptrs.empty()) {
-            bool all_const = true;
-            for (VA pva : ptrs) {
-              if (!may_alias_target_write(F, pva, bw / 8)) {
-                if (auto loaded = overlay->read_const_uint(pva, bw / 8)) {
-                  dst.push_back(static_cast<VA>(*loaded));
-                  continue;
-                }
-              }
-              all_const = false;
-            }
-            return all_const && !dst.empty();
-          }
-        }
-      }
-    }
-    return false;
-  };
+  FiniteDomainOptions fd_opts;
+  fd_opts.strict_01 = true;
+  fd_opts.max_leaves = 14;
+  fd_opts.max_targets = max_targets;
+  fd_opts.max_depth = 12;
+  fd_opts.overlay = overlay;
+  fd_opts.may_alias_target_write = [&F](VA pva, uint64_t bytes) { return may_alias_target_write(F, pva, bytes); };
 
   std::unordered_map<const llvm::CallInst*, IndirectTargetSet> static_results;
   std::unordered_set<const llvm::CallInst*> statically_complete_sites;
@@ -2853,8 +2801,17 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
       }
     }
 
+    FiniteTargets ft = collect_finite_targets(ci->getArgOperand(0), fd_opts);
+    bool complete = ft.is_proven();
     std::vector<VA> ir_targets;
-    bool complete = collect_ir_targets(ci->getArgOperand(0), ir_targets, 0);
+    ir_targets.reserve(ft.values.size());
+    for (const llvm::APInt& ap : ft.values) {
+      if (ap.getActiveBits() <= 64) {
+        ir_targets.push_back(static_cast<VA>(ap.getZExtValue()));
+      } else {
+        complete = false;
+      }
+    }
     if (!ir_targets.empty()) {
       std::sort(ir_targets.begin(), ir_targets.end());
       ir_targets.erase(std::unique(ir_targets.begin(), ir_targets.end()), ir_targets.end());

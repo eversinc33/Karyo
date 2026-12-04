@@ -1,5 +1,6 @@
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/emulator.hpp>
+#include <karyo/finite_domain.hpp>
 #include <karyo/func_summary.hpp>
 #include <karyo/pcode_lowering.hpp>
 #include <karyo/x86_reg_layout.hpp>
@@ -613,164 +614,6 @@ struct SymVal {
   std::array<uint8_t, 16> partial_bytes{};
 };
 
-static bool has_undef_poison_or_freeze(llvm::Value* root) {
-  if (!root) return true;
-  std::unordered_set<llvm::Value*> visited;
-  std::vector<llvm::Value*> stack;
-  stack.push_back(root);
-  constexpr size_t kMaxWalkNodes = 4096;
-  while (!stack.empty()) {
-    llvm::Value* cur = stack.back();
-    stack.pop_back();
-    if (!cur || !visited.insert(cur).second) continue;
-    if (visited.size() > kMaxWalkNodes) return true;
-    if (llvm::isa<llvm::UndefValue>(cur) || llvm::isa<llvm::PoisonValue>(cur) || llvm::isa<llvm::FreezeInst>(cur)) {
-      return true;
-    }
-    if (auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
-      if (llvm::isa<llvm::CallBase>(inst)) continue;
-      for (llvm::Value* op : inst->operands()) {
-        if (op && !llvm::isa<llvm::BasicBlock>(op) && !llvm::isa<llvm::MetadataAsValue>(op)) {
-          stack.push_back(op);
-        }
-      }
-    } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
-      for (llvm::Value* op : ce->operands()) {
-        if (op) stack.push_back(op);
-      }
-    }
-  }
-  return false;
-}
-
-static bool collect_finite_targets_from_val(llvm::Value* v, std::vector<VA>& out) {
-  if (!v || has_undef_poison_or_freeze(v)) return false;
-  // Try exact lockstep boolean-domain cone evaluation first (handles correlated
-  // scalar & `<2 x iN>` arithmetic/select dispatchers in <1ms without Cartesian over-approximation).
-  if (auto cone = eval_boolean_domain_cone(v, /*strict_01=*/true, /*max_leaves=*/14)) {
-    if (!cone->empty() && cone->size() <= 64) {
-      out.assign(cone->begin(), cone->end());
-      return true;
-    }
-  }
-
-  constexpr size_t kMaxSet = 16;
-  std::unordered_set<llvm::Value*> visiting;
-  std::unordered_map<llvm::Value*, std::pair<bool, std::vector<uint64_t>>> memo;
-  std::function<bool(llvm::Value*, std::vector<uint64_t>&)> rec = [&](llvm::Value* cur,
-                                                                      std::vector<uint64_t>& acc) -> bool {
-    if (!cur || !cur->getType()->isIntegerTy()) return false;
-    unsigned cur_bits = cur->getType()->getIntegerBitWidth();
-    if (cur_bits == 0 || cur_bits > 64) return false;
-    if (auto mit = memo.find(cur); mit != memo.end()) {
-      if (!mit->second.first) return false;
-      acc.insert(acc.end(), mit->second.second.begin(), mit->second.second.end());
-      return true;
-    }
-    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
-      acc.push_back(ci->getZExtValue());
-      return true;
-    }
-    if (cur_bits == 1) {
-      acc.push_back(0);
-      acc.push_back(1);
-      return true;
-    }
-    if (!visiting.insert(cur).second) return false;
-    std::vector<uint64_t> local;
-    bool ok = false;
-    if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
-      std::vector<uint64_t> a, b;
-      if (rec(sel->getTrueValue(), a) && rec(sel->getFalseValue(), b)) {
-        local.insert(local.end(), a.begin(), a.end());
-        local.insert(local.end(), b.begin(), b.end());
-        ok = true;
-      }
-    } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(cur)) {
-      ok = (phi->getNumIncomingValues() > 0);
-      for (unsigned i = 0; ok && i < phi->getNumIncomingValues(); ++i) {
-        std::vector<uint64_t> sub;
-        if (!rec(phi->getIncomingValue(i), sub)) {
-          ok = false;
-          break;
-        }
-        local.insert(local.end(), sub.begin(), sub.end());
-        if (local.size() > kMaxSet * 2) {
-          ok = false;
-          break;
-        }
-      }
-    } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
-      auto opc = bo->getOpcode();
-      if (opc == llvm::Instruction::And) {
-        auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
-        auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-        auto* mask_c = c1 ? c1 : c0;
-        if (mask_c && mask_c->getBitWidth() <= 64 && mask_c->getValue().popcount() == 1) {
-          local.push_back(0);
-          local.push_back(mask_c->getZExtValue());
-          ok = true;
-        }
-      }
-      if (!ok && (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Xor ||
-                  opc == llvm::Instruction::Or || opc == llvm::Instruction::And || opc == llvm::Instruction::Mul)) {
-        std::vector<uint64_t> la, rb;
-        if (rec(bo->getOperand(0), la) && rec(bo->getOperand(1), rb) && (la.size() == 1 || rb.size() == 1) &&
-            la.size() * rb.size() <= kMaxSet) {
-          for (uint64_t x : la) {
-            for (uint64_t y : rb) {
-              uint64_t r = 0;
-              if (opc == llvm::Instruction::Add) r = x + y;
-              else if (opc == llvm::Instruction::Sub) r = x - y;
-              else if (opc == llvm::Instruction::Xor) r = x ^ y;
-              else if (opc == llvm::Instruction::Or) r = x | y;
-              else if (opc == llvm::Instruction::And) r = x & y;
-              else r = x * y;
-              local.push_back(twoval_mask(r, cur_bits));
-            }
-          }
-          ok = true;
-        }
-      }
-    } else if (auto* ci_cast = llvm::dyn_cast<llvm::CastInst>(cur)) {
-      if ((ci_cast->getOpcode() == llvm::Instruction::ZExt || ci_cast->getOpcode() == llvm::Instruction::SExt ||
-           ci_cast->getOpcode() == llvm::Instruction::Trunc) &&
-          ci_cast->getSrcTy()->isIntegerTy()) {
-        unsigned dst_bits = ci_cast->getType()->getIntegerBitWidth();
-        unsigned src_bits = ci_cast->getSrcTy()->getIntegerBitWidth();
-        std::vector<uint64_t> sub;
-        if (dst_bits <= 64 && src_bits <= 64 && rec(ci_cast->getOperand(0), sub)) {
-          for (uint64_t x : sub) {
-            llvm::APInt ap(src_bits, x);
-            if (ci_cast->getOpcode() == llvm::Instruction::ZExt) ap = ap.zext(dst_bits);
-            else if (ci_cast->getOpcode() == llvm::Instruction::SExt) ap = ap.sext(dst_bits);
-            else ap = ap.trunc(dst_bits);
-            local.push_back(ap.getZExtValue());
-          }
-          ok = true;
-        }
-      }
-    }
-    visiting.erase(cur);
-    if (ok) {
-      std::sort(local.begin(), local.end());
-      local.erase(std::unique(local.begin(), local.end()), local.end());
-      ok = !local.empty() && local.size() <= kMaxSet;
-    }
-    memo[cur] = {ok, ok ? local : std::vector<uint64_t>{}};
-    if (!ok) return false;
-    acc.insert(acc.end(), local.begin(), local.end());
-    return true;
-  };
-  std::vector<uint64_t> raw;
-  if (!rec(v, raw)) return false;
-  std::sort(raw.begin(), raw.end());
-  raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
-  if (raw.empty() || raw.size() > kMaxSet) return false;
-  out.assign(raw.begin(), raw.end());
-  return true;
-}
-
 class ExplorerSession {
  public:
   using BlockCacheMap = std::unordered_map<VA, std::shared_ptr<const CachedBlock>>;
@@ -1227,8 +1070,25 @@ class ExplorerSession {
             }
             if (matched_bnames.empty()) continue;
 
+            FiniteDomainOptions fd_opts;
+            fd_opts.strict_01 = true;
+            fd_opts.max_leaves = 14;
+            fd_opts.max_targets = 64;
+            fd_opts.reject_undef_poison_freeze = true;
+            FiniteTargets ft = collect_finite_targets(target_expr, fd_opts);
+            bool finite_ok = ft.is_proven();
             std::vector<VA> raw_tgts;
-            bool finite_ok = collect_finite_targets_from_val(target_expr, raw_tgts);
+            if (finite_ok) {
+              raw_tgts.reserve(ft.values.size());
+              for (const llvm::APInt& ap : ft.values) {
+                if (ap.getActiveBits() > 64) {
+                  finite_ok = false;
+                  raw_tgts.clear();
+                  break;
+                }
+                raw_tgts.push_back(static_cast<VA>(ap.getZExtValue()));
+              }
+            }
             for (const std::string& bn : matched_bnames) {
               auto& entry = per_site[bn];
               if (entry.second.empty() && !entry.first) entry.first = true;
@@ -1468,8 +1328,26 @@ class ExplorerSession {
               auto& entry = per_site[bname];
               if (entry.second.empty() && !entry.first) entry.first = true;
               if (!entry.first) continue;
+              FiniteDomainOptions fd_opts;
+              fd_opts.strict_01 = true;
+              fd_opts.max_leaves = 14;
+              fd_opts.max_targets = 64;
+              fd_opts.reject_undef_poison_freeze = true;
+              FiniteTargets ft = collect_finite_targets(target_expr, fd_opts);
+              bool finite_ok = ft.is_proven();
               std::vector<VA> tgts;
-              if (collect_finite_targets_from_val(target_expr, tgts)) {
+              if (finite_ok) {
+                tgts.reserve(ft.values.size());
+                for (const llvm::APInt& ap : ft.values) {
+                  if (ap.getActiveBits() > 64) {
+                    finite_ok = false;
+                    tgts.clear();
+                    break;
+                  }
+                  tgts.push_back(static_cast<VA>(ap.getZExtValue()));
+                }
+              }
+              if (finite_ok) {
                 for (VA va : tgts) {
                   if (in_va_ranges(va, exec_ranges_) && overlay_.is_mapped(va, 1)) {
                     entry.second.push_back(va);

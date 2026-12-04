@@ -74,6 +74,7 @@ add_library(karyo_core STATIC
   src/x86_semantics.cpp
   src/pcode_lowering.cpp
   src/llvm_lifter.cpp
+  src/finite_domain.cpp
   src/ir_verbs.cpp
   src/cobra_mba.cpp
   src/z3_engine.cpp
