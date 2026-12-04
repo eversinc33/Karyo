@@ -3328,6 +3328,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
       fn->getArg(1)->setName("edx");
     }
   } else {
+    fn->addFnAttr("karyo.raw_state_abi");
     fn->getArg(0)->setName("state");
   }
 

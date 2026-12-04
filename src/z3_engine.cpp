@@ -36,22 +36,133 @@ namespace {
 
 constexpr unsigned kTargetAS = 1;
 
-const llvm::Function* find_main_func(const llvm::Module& mod) {
+const llvm::Function* find_primary_entry_func(const llvm::Module& mod) {
+  std::vector<const llvm::Function*> defs;
   for (const auto& F : mod) {
-    if (!F.isDeclaration()) return &F;
+    if (!F.isDeclaration()) defs.push_back(&F);
   }
+  if (defs.empty()) return nullptr;
+  if (defs.size() == 1) return defs[0];
+
+  std::vector<const llvm::Function*> ext_defs;
+  for (const auto* F : defs) {
+    if (!F->hasLocalLinkage()) ext_defs.push_back(F);
+  }
+  if (ext_defs.size() == 1) return ext_defs[0];
+
+  const auto& candidates = ext_defs.empty() ? defs : ext_defs;
+
+  std::vector<const llvm::Function*> sub_matches;
+  for (const auto* F : candidates) {
+    if (F->getName().starts_with("sub_")) sub_matches.push_back(F);
+  }
+  if (sub_matches.size() == 1) return sub_matches[0];
+
+  std::unordered_set<const llvm::Function*> called;
+  for (const auto* F : defs) {
+    for (const auto& BB : *F) {
+      for (const auto& I : BB) {
+        if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+          if (const auto* callee = cb->getCalledFunction()) {
+            if (callee != F && !callee->isDeclaration()) {
+              called.insert(callee);
+            }
+          }
+        }
+      }
+    }
+  }
+  std::vector<const llvm::Function*> roots;
+  for (const auto* F : candidates) {
+    if (!called.contains(F)) roots.push_back(F);
+  }
+  if (roots.size() == 1) return roots[0];
+
   return nullptr;
+}
+
+const llvm::Function* find_main_func(const llvm::Module& mod) {
+  return find_primary_entry_func(mod);
 }
 
 llvm::Function* find_main_func_mut(llvm::Module& mod) {
-  for (auto& F : mod) {
-    if (!F.isDeclaration()) return &F;
-  }
-  return nullptr;
+  return const_cast<llvm::Function*>(find_primary_entry_func(mod));
 }
 
-bool is_raw_state_func(const llvm::Function& F) {
-  return F.arg_size() == 1 && F.getArg(0)->getType()->isPointerTy();
+std::pair<const llvm::Function*, const llvm::Function*> select_entry_pair(const llvm::Module& mod_a,
+                                                                          const llvm::Module& mod_b,
+                                                                          std::string* err_reason) {
+  auto collect_defs = [](const llvm::Module& mod) {
+    std::vector<const llvm::Function*> defs;
+    for (const auto& F : mod) {
+      if (!F.isDeclaration()) defs.push_back(&F);
+    }
+    return defs;
+  };
+  auto find_by_name = [](const llvm::Module& mod, llvm::StringRef name) -> const llvm::Function* {
+    if (name.empty()) return nullptr;
+    if (const auto* F = mod.getFunction(name)) {
+      if (!F->isDeclaration()) return F;
+    }
+    return nullptr;
+  };
+
+  auto defs_a = collect_defs(mod_a);
+  auto defs_b = collect_defs(mod_b);
+  if (defs_a.empty() || defs_b.empty()) {
+    if (err_reason) *err_reason = "Missing function definition in module";
+    return {nullptr, nullptr};
+  }
+  if (defs_a.size() == 1 && defs_b.size() == 1) {
+    return {defs_a[0], defs_b[0]};
+  }
+
+  if (const auto* fa = find_primary_entry_func(mod_a)) {
+    if (const auto* fb = find_by_name(mod_b, fa->getName())) {
+      return {fa, fb};
+    }
+    if (const auto* fb = find_primary_entry_func(mod_b)) {
+      return {fa, fb};
+    }
+    if (err_reason) *err_reason = "Ambiguous entry function in target module";
+    return {nullptr, nullptr};
+  }
+
+  if (const auto* fb = find_primary_entry_func(mod_b)) {
+    if (const auto* fa = find_by_name(mod_a, fb->getName())) {
+      return {fa, fb};
+    }
+  }
+
+  if (err_reason) *err_reason = "Ambiguous entry function in module";
+  return {nullptr, nullptr};
+}
+
+bool is_raw_state_func(const llvm::Function& F, Arch arch) {
+  if (F.arg_size() != 1) return false;
+  const llvm::Argument* arg0 = F.getArg(0);
+  if (!arg0->getType()->isPointerTy()) return false;
+  if (arg0->getType()->getPointerAddressSpace() != 0) return false;
+  const uint32_t ptr_bits = arch_ptr_size(arch) * 8;
+  if (!F.getReturnType()->isIntegerTy(ptr_bits) && !F.getReturnType()->isVoidTy()) return false;
+  if (F.hasFnAttribute("karyo.raw_state_abi")) return true;
+  llvm::StringRef aname = arg0->getName();
+  return aname == "state" || aname == "regs";
+}
+
+bool llvm_types_compatible(const llvm::Type* ta, const llvm::Type* tb) {
+  if (!ta || !tb) return false;
+  if (ta->getTypeID() != tb->getTypeID()) return false;
+  if (ta->isVoidTy()) return true;
+  if (ta->isIntegerTy()) return ta->getIntegerBitWidth() == tb->getIntegerBitWidth();
+  if (ta->isPointerTy()) return ta->getPointerAddressSpace() == tb->getPointerAddressSpace();
+  if (ta->isFloatingPointTy()) return ta->getPrimitiveSizeInBits() == tb->getPrimitiveSizeInBits();
+  if (auto* va = llvm::dyn_cast<llvm::FixedVectorType>(ta)) {
+    auto* vb = llvm::dyn_cast<llvm::FixedVectorType>(tb);
+    return vb && va->getNumElements() == vb->getNumElements() &&
+           llvm_types_compatible(va->getElementType(), vb->getElementType());
+  }
+  return false;
 }
 
 std::vector<std::string> state_reg_names(Arch arch) {
@@ -93,6 +204,7 @@ struct ConcreteRunResult {
 
 ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
                                          const std::map<std::string, uint64_t>& inputs, const OverlayMap* overlay,
+                                         const std::vector<std::string>* arg_keys = nullptr,
                                          uint32_t max_steps = 2048) {
   ConcreteRunResult res;
   const llvm::DataLayout& dl = F.getParent()->getDataLayout();
@@ -128,7 +240,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
     return out.trunc(bits);
   };
 
-  const bool raw_abi = is_raw_state_func(F);
+  const bool raw_abi = is_raw_state_func(F, arch);
   auto rnames = state_reg_names(arch);
   if (raw_abi) {
     env[F.getArg(0)] = llvm::APInt(ptr_bits, kStateBase);
@@ -139,10 +251,17 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
   } else {
     for (unsigned i = 0; i < F.arg_size(); ++i) {
       const auto* arg = F.getArg(i);
-      if (!arg->getType()->isIntegerTy()) return res;
-      std::string aname = arg->getName().str();
-      uint64_t v = inputs.contains(aname) ? inputs.at(aname) : 0;
-      env[arg] = llvm::APInt(arg->getType()->getIntegerBitWidth(), v);
+      if (!arg->getType()->isIntOrPtrTy()) return res;
+      unsigned bw = arg->getType()->isIntegerTy() ? arg->getType()->getIntegerBitWidth() : ptr_bits;
+      uint64_t v = 0;
+      if (arg_keys && i < arg_keys->size() && inputs.contains((*arg_keys)[i])) {
+        v = inputs.at((*arg_keys)[i]);
+      } else if (std::string aname = arg->getName().str(); !aname.empty() && inputs.contains(aname)) {
+        v = inputs.at(aname);
+      } else if (std::string fallback = "arg_" + std::to_string(i); inputs.contains(fallback)) {
+        v = inputs.at(fallback);
+      }
+      env[arg] = llvm::APInt(bw, v);
     }
   }
 
@@ -628,6 +747,7 @@ class Z3Translator {
   }
 
   const std::map<std::string, z3::expr>& input_regs() const { return input_regs_; }
+  const std::map<std::string, z3::expr>& input_args() const { return input_args_; }
 
   void add_ram_init_constraints(z3::solver& solver) const {
     for (const auto& [va, byte] : seeded_ram_bytes_) {
@@ -651,10 +771,11 @@ class Z3Translator {
     return res;
   }
 
-  SymFunctionResult translate(const llvm::Function& F, uint32_t max_loop_iters = 4) {
+  SymFunctionResult translate(const llvm::Function& F, uint32_t max_loop_iters = 4,
+                              const std::vector<std::string>* arg_keys = nullptr) {
     SymFunctionResult out(ctx_);
     const llvm::DataLayout& dl = F.getParent()->getDataLayout();
-    const bool raw_abi = is_raw_state_func(F);
+    const bool raw_abi = is_raw_state_func(F, arch_);
     auto rnames = state_reg_names(arch_);
 
     auto mark_unsound = [&](const std::string& reason) {
@@ -792,17 +913,21 @@ class Z3Translator {
     } else {
       for (unsigned i = 0; i < F.arg_size(); ++i) {
         const auto* arg = F.getArg(i);
-        std::string nm = arg->getName().str();
+        std::string key = (arg_keys && i < arg_keys->size()) ? (*arg_keys)[i] : arg->getName().str();
         unsigned bw = type_bw(arg->getType());
-        if (input_regs_.contains(nm)) {
-          z3::expr reg_e = input_regs_.at(nm);
+        if (input_regs_.contains(key)) {
+          z3::expr reg_e = input_regs_.at(key);
           if (reg_e.get_sort().bv_size() != bw) {
             reg_e = bw < reg_e.get_sort().bv_size() ? reg_e.extract(bw - 1, 0)
                                                     : z3::zext(reg_e, bw - reg_e.get_sort().bv_size());
           }
           init_state.env.emplace(arg, reg_e);
+          input_args_.try_emplace(key, reg_e);
         } else {
-          init_state.env.emplace(arg, ctx_.bv_const(("arg_" + std::to_string(i)).c_str(), bw));
+          std::string sym_name = (arg_keys && i < arg_keys->size()) ? (*arg_keys)[i] : ("arg_" + std::to_string(i));
+          z3::expr arg_e = ctx_.bv_const(sym_name.c_str(), bw);
+          init_state.env.emplace(arg, arg_e);
+          input_args_.try_emplace(sym_name, arg_e);
         }
       }
     }
@@ -1466,23 +1591,36 @@ class Z3Translator {
                 continue;
               }
 
-              const bool is_pure_uf = cname.starts_with("karyo.intrinsic.entry_reg") || callee->doesNotAccessMemory();
-              if (!is_pure_uf) {
-                out.sound = false;
-                out.unsound_reason = "Impure external call: " + cname.str();
-                st.ram_mem = ctx_.constant(("ram_postcall_" + std::to_string(next_undef_id_++)).c_str(),
-                                           ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+              const bool is_pure_external_uf = cname.starts_with("karyo.intrinsic.entry_reg") ||
+                                               (callee->isDeclaration() && callee->doesNotAccessMemory());
+              if (!is_pure_external_uf) {
+                if (!callee->isDeclaration()) {
+                  mark_unsound("Call to defined helper function not inlined: " + cname.str());
+                } else {
+                  mark_unsound("Impure external call: " + cname.str());
+                }
+                if (!callee->doesNotAccessMemory() && !callee->onlyReadsMemory()) {
+                  st.ram_mem = ctx_.constant(("ram_postcall_" + std::to_string(next_undef_id_++)).c_str(),
+                                             ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+                }
               }
               if (call->getType()->isIntegerTy()) {
                 unsigned rbw = call->getType()->getIntegerBitWidth();
+                if (!is_pure_external_uf) {
+                  std::string nm = "call_ret_" + std::to_string(next_undef_id_++);
+                  st.env.insert_or_assign(&I, ctx_.bv_const(nm.c_str(), rbw));
+                  continue;
+                }
                 z3::sort_vector domain(ctx_);
                 z3::expr_vector args(ctx_);
+                std::string uf_name = cname.str() + "__r" + std::to_string(rbw);
                 for (unsigned k = 0; k < call->arg_size(); ++k) {
                   z3::expr av = eval_value(st, call->getArgOperand(k));
                   domain.push_back(av.get_sort());
                   args.push_back(av);
+                  uf_name += "_" + std::to_string(av.get_sort().bv_size());
                 }
-                z3::func_decl uf = ctx_.function(cname.str().c_str(), domain, ctx_.bv_sort(rbw));
+                z3::func_decl uf = ctx_.function(uf_name.c_str(), domain, ctx_.bv_sort(rbw));
                 st.env.insert_or_assign(&I, uf(args));
                 continue;
               }
@@ -1612,6 +1750,7 @@ class Z3Translator {
   z3::expr initial_ram_;
   std::map<VA, uint8_t> seeded_ram_bytes_;
   std::map<std::string, z3::expr> input_regs_;
+  std::map<std::string, z3::expr> input_args_;
   uint64_t next_undef_id_ = 0;
 };
 
@@ -1629,16 +1768,69 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
     return result;
   }
 
-  const llvm::Function* fa = find_main_func(mod_a.module());
-  const llvm::Function* fb = find_main_func(mod_b.module());
+  std::string entry_err;
+  auto [fa, fb] = select_entry_pair(mod_a.module(), mod_b.module(), &entry_err);
   if (!fa || !fb) {
     result.status = EquivStatus::Unknown;
-    result.reason = "Missing function definition in module";
+    result.reason = entry_err.empty() ? "Missing function definition in module" : std::move(entry_err);
     return result;
   }
 
   const Arch arch = mod_a.arch();
+  const uint32_t ptr_bits = arch_ptr_size(arch) * 8;
+  const bool raw_a = is_raw_state_func(*fa, arch);
+  const bool raw_b = is_raw_state_func(*fb, arch);
+  if (raw_a != raw_b) {
+    result.status = EquivStatus::Unknown;
+    result.reason = "Function ABI mode mismatch between modules";
+    return result;
+  }
+  if (fa->isVarArg() != fb->isVarArg()) {
+    result.status = EquivStatus::Unknown;
+    result.reason = "Variadic signature mismatch between functions";
+    return result;
+  }
+  if (fa->getCallingConv() != fb->getCallingConv()) {
+    result.status = EquivStatus::Unknown;
+    result.reason = "Calling convention mismatch between functions";
+    return result;
+  }
+  if (fa->arg_size() != fb->arg_size()) {
+    result.status = EquivStatus::Unknown;
+    result.reason = "Argument count mismatch between functions";
+    return result;
+  }
+  for (unsigned i = 0; i < fa->arg_size(); ++i) {
+    if (!llvm_types_compatible(fa->getArg(i)->getType(), fb->getArg(i)->getType())) {
+      result.status = EquivStatus::Unknown;
+      result.reason = "Argument type/width mismatch between functions";
+      return result;
+    }
+  }
+  if (!llvm_types_compatible(fa->getReturnType(), fb->getReturnType())) {
+    result.status = EquivStatus::Unknown;
+    result.reason = "Return types differ between functions";
+    return result;
+  }
+
+  const bool raw_abi = raw_a;
   const auto rnames = state_reg_names(arch);
+  std::unordered_set<std::string> reg_set(rnames.begin(), rnames.end());
+  std::vector<std::string> arg_keys;
+  if (!raw_abi) {
+    arg_keys.reserve(fa->arg_size());
+    for (unsigned i = 0; i < fa->arg_size(); ++i) {
+      std::string na = fa->getArg(i)->getName().str();
+      std::string nb = fb->getArg(i)->getName().str();
+      if (reg_set.contains(na) && (nb == na || !reg_set.contains(nb))) {
+        arg_keys.push_back(na);
+      } else if (reg_set.contains(nb) && !reg_set.contains(na)) {
+        arg_keys.push_back(nb);
+      } else {
+        arg_keys.push_back("arg_" + std::to_string(i));
+      }
+    }
+  }
 
   // Stage 1: Fast Concrete Fuzz-Then-Prove
   if (opts.fuzz_rounds > 0) {
@@ -1661,17 +1853,37 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
 
     for (uint32_t r = 0; r < opts.fuzz_rounds; ++r) {
       std::map<std::string, uint64_t> vec;
-      for (size_t i = 0; i < rnames.size(); ++i) {
-        uint64_t v = (r < kEdgeVals.size()) ? kEdgeVals[(r + i) % kEdgeVals.size()] : rng();
-        if (arch == Arch::X86) v &= 0xFFFFFFFFULL;
-        vec[rnames[i]] = v;
+      if (raw_abi) {
+        for (size_t i = 0; i < rnames.size(); ++i) {
+          uint64_t v = (r < kEdgeVals.size()) ? kEdgeVals[(r + i) % kEdgeVals.size()] : rng();
+          if (arch == Arch::X86) v &= 0xFFFFFFFFULL;
+          vec[rnames[i]] = v;
+        }
+        // Specifically exercise rdx == 0 and rcx == rdx on early rounds
+        if (r == 1 && vec.contains("rdx")) vec["rdx"] = 0;
+        if (r == 2 && vec.contains("rcx") && vec.contains("rdx")) vec["rdx"] = vec["rcx"];
+      } else {
+        for (size_t i = 0; i < arg_keys.size(); ++i) {
+          uint64_t v = (r < kEdgeVals.size()) ? kEdgeVals[(r + i) % kEdgeVals.size()] : rng();
+          const llvm::Type* aty = fa->getArg(static_cast<unsigned>(i))->getType();
+          if (auto bw = fixed_type_bits(aty, ptr_bits); bw && *bw < 64) {
+            v &= ((1ULL << *bw) - 1ULL);
+          }
+          vec[arg_keys[i]] = v;
+        }
+        if (r == 1 && arg_keys.size() >= 2) vec[arg_keys[1]] = 0;
+        if (r == 2 && arg_keys.size() >= 2) {
+          uint64_t v0 = vec[arg_keys[0]];
+          const llvm::Type* aty1 = fa->getArg(1)->getType();
+          if (auto bw1 = fixed_type_bits(aty1, ptr_bits); bw1 && *bw1 < 64) {
+            v0 &= ((1ULL << *bw1) - 1ULL);
+          }
+          vec[arg_keys[1]] = v0;
+        }
       }
-      // Specifically exercise rdx == 0 and rcx == rdx on early rounds
-      if (r == 1 && vec.contains("rdx")) vec["rdx"] = 0;
-      if (r == 2 && vec.contains("rcx") && vec.contains("rdx")) vec["rdx"] = vec["rcx"];
 
-      auto ra = eval_concrete_function(*fa, arch, vec, opts.overlay);
-      auto rb = eval_concrete_function(*fb, arch, vec, opts.overlay);
+      auto ra = eval_concrete_function(*fa, arch, vec, opts.overlay, raw_abi ? nullptr : &arg_keys);
+      auto rb = eval_concrete_function(*fb, arch, vec, opts.overlay, raw_abi ? nullptr : &arg_keys);
       if (!ra.ok || !rb.ok) {
         all_concrete_ran = false;
         break;
@@ -1727,33 +1939,12 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
     result.fuzz_passed = all_concrete_ran;
   }
 
-  auto ret_types_match = [](const llvm::Type* ta, const llvm::Type* tb) -> bool {
-    if (ta->isVoidTy() != tb->isVoidTy()) return false;
-    if (ta->isVoidTy()) return true;
-    if (ta->isIntegerTy() && tb->isIntegerTy()) {
-      return ta->getIntegerBitWidth() == tb->getIntegerBitWidth();
-    }
-    if (auto* va = llvm::dyn_cast<llvm::FixedVectorType>(ta)) {
-      auto* vb = llvm::dyn_cast<llvm::FixedVectorType>(tb);
-      if (!vb || va->getNumElements() != vb->getNumElements()) return false;
-      return va->getElementType()->getTypeID() == vb->getElementType()->getTypeID() &&
-             va->getElementType()->getPrimitiveSizeInBits() == vb->getElementType()->getPrimitiveSizeInBits();
-    }
-    return ta->getTypeID() == tb->getTypeID();
-  };
-  if (!ret_types_match(fa->getReturnType(), fb->getReturnType())) {
-    result.status = EquivStatus::CounterexampleFound;
-    result.equivalent = false;
-    result.reason = "Return types differ between functions";
-    return result;
-  }
-
   // Stage 2: Exact Z3 Bitvector & Array Equivalence Proof
   z3::context ctx;
   Z3Translator translator(ctx, arch, opts.overlay);
 
-  SymFunctionResult sa = translator.translate(*fa, opts.max_loop_iters);
-  SymFunctionResult sb = translator.translate(*fb, opts.max_loop_iters);
+  SymFunctionResult sa = translator.translate(*fa, opts.max_loop_iters, raw_abi ? nullptr : &arg_keys);
+  SymFunctionResult sb = translator.translate(*fb, opts.max_loop_iters, raw_abi ? nullptr : &arg_keys);
 
   if (!sa.sound || !sb.sound) {
     result.status = EquivStatus::Unknown;
@@ -1804,7 +1995,7 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
 
   z3::expr diff_cond =
       (sa.returned != sb.returned) || (sa.returned && ((ret_a != ret_b) || (sa.ram_mem != sb.ram_mem)));
-  if (is_raw_state_func(*fa) && is_raw_state_func(*fb)) {
+  if (raw_abi) {
     for (const auto& [slot_idx, expr_a] : sa.state_out) {
       if (sb.state_out.contains(slot_idx)) {
         diff_cond = diff_cond || (sa.returned && (expr_a != sb.state_out.at(slot_idx)));
@@ -1825,7 +2016,8 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
       result.status = EquivStatus::CounterexampleFound;
       result.equivalent = false;
       z3::model mdl = solver.get_model();
-      for (const auto& [nm, sym_v] : translator.input_regs()) {
+      const auto& sym_inputs = raw_abi ? translator.input_regs() : translator.input_args();
+      for (const auto& [nm, sym_v] : sym_inputs) {
         z3::expr mv = mdl.eval(sym_v, /*model_completion=*/true);
         uint64_t cval = 0;
         if (mv.is_numeral_u64(cval)) {

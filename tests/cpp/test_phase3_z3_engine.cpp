@@ -1493,3 +1493,364 @@ bb_140001040:
     EXPECT_TRUE(mod->verify(&err)) << err;
   }
 }
+
+TEST(Phase3Z3Test, VerifyEquivMatchesEntryFunctionIgnoringPrependedHelpers) {
+  // 1. Module B has a helper function prepended before `@target`:
+  //    `verify_equiv` must compare `@target` vs `@target`, NOT `@target` vs `@helper`.
+  {
+    auto mod_a = karyo::LiftedModule::from_ir(R"(
+define i32 @target(i32 %a, i32 %b) {
+entry:
+  %r = add i32 %a, %b
+  ret i32 %r
+}
+)",
+                                              karyo::Arch::X86_64);
+    auto mod_b = karyo::LiftedModule::from_ir(R"(
+define internal i32 @helper(i32 %x, i32 %y) {
+entry:
+  %r = xor i32 %x, %y
+  ret i32 %r
+}
+
+define i32 @target(i32 %a, i32 %b) {
+entry:
+  %r = add i32 %b, %a
+  ret i32 %r
+}
+)",
+                                              karyo::Arch::X86_64);
+    ASSERT_NE(mod_a, nullptr);
+    ASSERT_NE(mod_b, nullptr);
+
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_TRUE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
+  }
+
+  // 2. Module B has an external helper prepended before `@target`:
+  //    exact name matching must still select `@target`.
+  {
+    auto mod_a = karyo::LiftedModule::from_ir(R"(
+define i32 @target(i32 %a) {
+entry:
+  %r = add i32 %a, 5
+  ret i32 %r
+}
+)",
+                                              karyo::Arch::X86_64);
+    auto mod_b = karyo::LiftedModule::from_ir(R"(
+define i32 @unrelated_helper(i32 %a) {
+entry:
+  %r = mul i32 %a, 3
+  ret i32 %r
+}
+
+define i32 @target(i32 %a) {
+entry:
+  %r = add i32 %a, 5
+  ret i32 %r
+}
+)",
+                                              karyo::Arch::X86_64);
+    ASSERT_NE(mod_a, nullptr);
+    ASSERT_NE(mod_b, nullptr);
+
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_TRUE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
+  }
+
+  // 3. Ambiguous multi-function module B with no matching name and no unique entry:
+  //    must fail closed with Unknown rather than silently picking the first function.
+  {
+    auto mod_a = karyo::LiftedModule::from_ir(R"(
+define i32 @target(i32 %a) {
+entry:
+  %r = add i32 %a, 1
+  ret i32 %r
+}
+)",
+                                              karyo::Arch::X86_64);
+    auto mod_b = karyo::LiftedModule::from_ir(R"(
+define i32 @foo(i32 %a) {
+entry:
+  %r = add i32 %a, 1
+  ret i32 %r
+}
+
+define i32 @bar(i32 %a) {
+entry:
+  %r = add i32 %a, 2
+  ret i32 %r
+}
+)",
+                                              karyo::Arch::X86_64);
+    ASSERT_NE(mod_a, nullptr);
+    ASSERT_NE(mod_b, nullptr);
+
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+  }
+}
+
+TEST(Phase3Z3Test, VerifyEquivRejectsMismatchedSignaturesAndCallingConventions) {
+  auto make_mod = [](const char* ir) {
+    auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(m, nullptr) << ir;
+    return m;
+  };
+
+  // 1. Mismatched argument width: i32 (i32) vs i32 (i64)
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  ret i32 %x
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i64 %x) {
+entry:
+  %t = trunc i64 %x to i32
+  ret i32 %t
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+  }
+
+  // 2. Mismatched argument count: i32 (i32) vs i32 (i32, i32)
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  ret i32 0
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %x, i32 %y) {
+entry:
+  ret i32 0
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+  }
+
+  // 3. Mismatched calling convention: fastcc vs ccc
+  {
+    auto mod_a = make_mod(R"(
+define fastcc i32 @f(i32 %x) {
+entry:
+  ret i32 %x
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  ret i32 %x
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+  }
+}
+
+TEST(Phase3Z3Test, VerifyEquivFuzzesNonRawArgsAndExtractsReplayableCounterexample) {
+  auto mod_add = karyo::LiftedModule::from_ir(R"(
+define i32 @f(i32 %a, i32 %b) {
+entry:
+  %r = add i32 %a, %b
+  ret i32 %r
+}
+)",
+                                              karyo::Arch::X86_64);
+  auto mod_sub = karyo::LiftedModule::from_ir(R"(
+define i32 @g(i32 %a, i32 %b) {
+entry:
+  %r = sub i32 %a, %b
+  ret i32 %r
+}
+)",
+                                              karyo::Arch::X86_64);
+  ASSERT_NE(mod_add, nullptr);
+  ASSERT_NE(mod_sub, nullptr);
+
+  // Stage 1 concrete fuzzer must seed non-zero values for non-raw args and catch the mismatch.
+  {
+    auto res = karyo::Z3Engine::verify_equiv(*mod_add, *mod_sub);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed) << "Concrete fuzzer should have caught add vs sub with non-zero args";
+    ASSERT_TRUE(res.counterexample.contains("arg_0"));
+    ASSERT_TRUE(res.counterexample.contains("arg_1"));
+    uint32_t a = static_cast<uint32_t>(res.counterexample.at("arg_0"));
+    uint32_t b = static_cast<uint32_t>(res.counterexample.at("arg_1"));
+    EXPECT_NE(static_cast<uint32_t>(a + b), static_cast<uint32_t>(a - b));
+  }
+
+  // Stage 2 Z3 (fuzz_rounds = 0) must also extract replayable non-raw arg values.
+  {
+    karyo::EquivOptions z3_only;
+    z3_only.fuzz_rounds = 0;
+    auto res = karyo::Z3Engine::verify_equiv(*mod_add, *mod_sub, z3_only);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
+    ASSERT_TRUE(res.counterexample.contains("arg_0"));
+    ASSERT_TRUE(res.counterexample.contains("arg_1"));
+    uint32_t a = static_cast<uint32_t>(res.counterexample.at("arg_0"));
+    uint32_t b = static_cast<uint32_t>(res.counterexample.at("arg_1"));
+    EXPECT_NE(static_cast<uint32_t>(a + b), static_cast<uint32_t>(a - b));
+  }
+}
+
+TEST(Phase3Z3Test, VerifyEquivDoesNotMisclassifySinglePointerFunctionsAsRawState) {
+  // 1. `ptrtoint ptr %p to i64` vs constant `0x10000000` (the internal kStateBase constant!):
+  //    If `%p` is misclassified as raw_state_abi, `%p` gets hardcoded to 0x10000000 and falsely proven!
+  {
+    auto mod_a = karyo::LiftedModule::from_ir(R"(
+define i64 @ptr_to_int(ptr %p) {
+entry:
+  %v = ptrtoint ptr %p to i64
+  ret i64 %v
+}
+)",
+                                              karyo::Arch::X86_64);
+    auto mod_b = karyo::LiftedModule::from_ir(R"(
+define i64 @const_addr(ptr %p) {
+entry:
+  ret i64 268435456
+}
+)",
+                                              karyo::Arch::X86_64);
+    ASSERT_NE(mod_a, nullptr);
+    ASSERT_NE(mod_b, nullptr);
+
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
+    ASSERT_TRUE(res.counterexample.contains("arg_0"));
+    EXPECT_NE(res.counterexample.at("arg_0"), 0x10000000ULL);
+  }
+
+  // 2. `define i32 @deref_ptr(ptr addrspace(1) %p)` must NOT be treated as a raw state function.
+  {
+    auto mod_a = karyo::LiftedModule::from_ir(R"(
+define i32 @deref_ptr(ptr addrspace(1) %p) {
+entry:
+  %v = load i32, ptr addrspace(1) %p
+  ret i32 %v
+}
+)",
+                                              karyo::Arch::X86_64);
+    auto mod_b = karyo::LiftedModule::from_ir(R"(
+define i32 @deref_zero(ptr addrspace(1) %p) {
+entry:
+  ret i32 0
+}
+)",
+                                              karyo::Arch::X86_64);
+    ASSERT_NE(mod_a, nullptr);
+    ASSERT_NE(mod_b, nullptr);
+
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
+  }
+
+  // 3. Positive control: legitimate `raw_state_abi` lifted functions still verify cleanly.
+  {
+    std::vector<uint8_t> code_a = {0x48, 0x8D, 0x04, 0x11, 0xC3};              // lea rax, [rcx + rdx]; ret
+    std::vector<uint8_t> code_b = {0x48, 0x89, 0xC8, 0x48, 0x01, 0xD0, 0xC3};  // mov rax, rcx; add rax, rdx; ret
+    karyo::OverlayMap ov_a, ov_b;
+    ov_a.add_region(0x140001000ULL, code_a, karyo::MemoryMutability::Constant);
+    ov_b.add_region(0x140001000ULL, code_b, karyo::MemoryMutability::Constant);
+    karyo::Disassembler dis(karyo::Arch::X86_64);
+    karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+    karyo::LiftOptions opts;
+    opts.raw_state_abi = true;
+    auto mod_a = lifter.lift_cfg(dis.build_cfg(ov_a, 0x140001000ULL), ov_a, "raw_a", opts);
+    auto mod_b = lifter.lift_cfg(dis.build_cfg(ov_b, 0x140001000ULL), ov_b, "raw_b", opts);
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_TRUE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
+  }
+}
+
+TEST(Phase3Z3Test, VerifyEquivDoesNotSharePureUFForDefinedHelpersWithDifferentBodies) {
+  // 1. Same-named defined pure helper `@helper` with different bodies (`ret i32 1` vs `ret i32 2`):
+  //    `@main` is defined first so entry selection picks `@main`, which calls `@helper`.
+  //    `verify_equiv` must NOT treat `@helper` as a shared pure UF and must NOT return Proven!
+  {
+    auto mod_a = karyo::LiftedModule::from_ir(R"(
+define i32 @main(i32 %x) {
+entry:
+  %r = call i32 @helper(i32 %x)
+  ret i32 %r
+}
+
+define internal i32 @helper(i32 %x) readnone {
+entry:
+  ret i32 1
+}
+)",
+                                              karyo::Arch::X86_64);
+    auto mod_b = karyo::LiftedModule::from_ir(R"(
+define i32 @main(i32 %x) {
+entry:
+  %r = call i32 @helper(i32 %x)
+  ret i32 %r
+}
+
+define internal i32 @helper(i32 %x) readnone {
+entry:
+  ret i32 2
+}
+)",
+                                              karyo::Arch::X86_64);
+    ASSERT_NE(mod_a, nullptr);
+    ASSERT_NE(mod_b, nullptr);
+
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
+  }
+
+  // 2. Positive control: identical pure EXTERNAL declarations (`declare ... readnone`)
+  //    may still share an uninterpreted function and prove equivalence.
+  {
+    auto mod_a = karyo::LiftedModule::from_ir(R"(
+declare i32 @ext_pure(i32) readnone
+
+define i32 @main(i32 %x) {
+entry:
+  %r = call i32 @ext_pure(i32 %x)
+  %s = add i32 %r, 1
+  ret i32 %s
+}
+)",
+                                              karyo::Arch::X86_64);
+    auto mod_b = karyo::LiftedModule::from_ir(R"(
+declare i32 @ext_pure(i32) readnone
+
+define i32 @main(i32 %x) {
+entry:
+  %r = call i32 @ext_pure(i32 %x)
+  %s = add i32 1, %r
+  ret i32 %s
+}
+)",
+                                              karyo::Arch::X86_64);
+    ASSERT_NE(mod_a, nullptr);
+    ASSERT_NE(mod_b, nullptr);
+
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_TRUE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
+  }
+}
