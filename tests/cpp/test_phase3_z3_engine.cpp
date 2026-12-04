@@ -699,3 +699,303 @@ zero_bb:
   uint32_t folded_guarded = karyo::Z3Engine::fold_opaque_predicates(*mod_guarded);
   EXPECT_EQ(folded_guarded, 1u) << mod_guarded->to_ir_string();
 }
+
+TEST(Phase3Z3Test, VerifyEquivRespectsStoreOverConstantOverlay) {
+  karyo::OverlayMap ov;
+  // Constant region at 0x140002000 containing 0x11223344 (little-endian).
+  ov.add_region(0x140002000ULL, {0x44, 0x33, 0x22, 0x11}, karyo::MemoryMutability::Constant, "const_table");
+
+  auto mod_store_load = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  store i32 -559038737, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  %v = load i32, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  ret i32 %v
+}
+)",
+                                                     karyo::Arch::X86_64);
+  auto mod_store_init = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  store i32 -559038737, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  ret i32 287454020
+}
+)",
+                                                     karyo::Arch::X86_64);
+  auto mod_store_new = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  store i32 -559038737, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  ret i32 -559038737
+}
+)",
+                                                    karyo::Arch::X86_64);
+  ASSERT_NE(mod_store_load, nullptr);
+  ASSERT_NE(mod_store_init, nullptr);
+  ASSERT_NE(mod_store_new, nullptr);
+
+  // Test Stage 2 Z3 directly (fuzz_rounds = 0) so symbolic memory modeling is exercised.
+  karyo::EquivOptions z3_only;
+  z3_only.fuzz_rounds = 0;
+  z3_only.overlay = &ov;
+
+  auto vs_init = karyo::Z3Engine::verify_equiv(*mod_store_load, *mod_store_init, z3_only);
+  EXPECT_FALSE(vs_init.equivalent) << vs_init.reason;
+  EXPECT_EQ(vs_init.status, karyo::EquivStatus::CounterexampleFound) << vs_init.reason;
+
+  auto vs_new = karyo::Z3Engine::verify_equiv(*mod_store_load, *mod_store_new, z3_only);
+  EXPECT_TRUE(vs_new.equivalent) << vs_new.reason;
+  EXPECT_EQ(vs_new.status, karyo::EquivStatus::Proven) << vs_new.reason;
+
+  // Partial-byte overwrite: overwrite byte 1 (0x33 -> 0xAA) at 0x140002001, then load i32 at 0x140002000.
+  // Result must be 0x1122AA44 (287484484), proving unmodified bytes come from seeded ram0.
+  auto mod_partial_load = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  store i8 -86, ptr addrspace(1) inttoptr (i64 5368717313 to ptr addrspace(1))
+  %v = load i32, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  ret i32 %v
+}
+)",
+                                                       karyo::Arch::X86_64);
+  auto mod_partial_expected = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  store i8 -86, ptr addrspace(1) inttoptr (i64 5368717313 to ptr addrspace(1))
+  ret i32 287484484
+}
+)",
+                                                           karyo::Arch::X86_64);
+  auto mod_partial_stale = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  store i8 -86, ptr addrspace(1) inttoptr (i64 5368717313 to ptr addrspace(1))
+  ret i32 287454020
+}
+)",
+                                                        karyo::Arch::X86_64);
+  ASSERT_NE(mod_partial_load, nullptr);
+  ASSERT_NE(mod_partial_expected, nullptr);
+  ASSERT_NE(mod_partial_stale, nullptr);
+
+  auto partial_ok = karyo::Z3Engine::verify_equiv(*mod_partial_load, *mod_partial_expected, z3_only);
+  EXPECT_TRUE(partial_ok.equivalent) << partial_ok.reason;
+  EXPECT_EQ(partial_ok.status, karyo::EquivStatus::Proven) << partial_ok.reason;
+
+  auto partial_bad = karyo::Z3Engine::verify_equiv(*mod_partial_load, *mod_partial_stale, z3_only);
+  EXPECT_FALSE(partial_bad.equivalent) << partial_bad.reason;
+  EXPECT_EQ(partial_bad.status, karyo::EquivStatus::CounterexampleFound) << partial_bad.reason;
+}
+
+TEST(Phase3Z3Test, VerifyEquivSymbolicStoreAliasesConstantOverlay) {
+  karyo::OverlayMap ov;
+  ov.add_region(0x140002000ULL, {0x44, 0x33, 0x22, 0x11}, karyo::MemoryMutability::Constant, "const_table");
+
+  auto mod_sym_store_load = karyo::LiftedModule::from_ir(R"(
+define i32 @f(i64 %rcx, i32 %rdx) {
+entry:
+  %p = inttoptr i64 %rcx to ptr addrspace(1)
+  store i32 %rdx, ptr addrspace(1) %p
+  %v = load i32, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  ret i32 %v
+}
+)",
+                                                         karyo::Arch::X86_64);
+  auto mod_sym_store_const = karyo::LiftedModule::from_ir(R"(
+define i32 @f(i64 %rcx, i32 %rdx) {
+entry:
+  %p = inttoptr i64 %rcx to ptr addrspace(1)
+  store i32 %rdx, ptr addrspace(1) %p
+  ret i32 287454020
+}
+)",
+                                                          karyo::Arch::X86_64);
+  ASSERT_NE(mod_sym_store_load, nullptr);
+  ASSERT_NE(mod_sym_store_const, nullptr);
+
+  karyo::EquivOptions opts;
+  opts.fuzz_rounds = 0;
+  opts.overlay = &ov;
+
+  auto res = karyo::Z3Engine::verify_equiv(*mod_sym_store_load, *mod_sym_store_const, opts);
+  EXPECT_FALSE(res.equivalent) << res.reason;
+  EXPECT_EQ(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
+}
+
+TEST(Phase3Z3Test, VerifyEquivRejectsVolatileLoadAndNonConstantOverlayRegions) {
+  karyo::OverlayMap ov;
+  ov.add_region(0x140002000ULL, {0x44, 0x33, 0x22, 0x11}, karyo::MemoryMutability::Constant, "const_table");
+  ov.add_region(0x140003000ULL, {0x88, 0x77, 0x66, 0x55}, karyo::MemoryMutability::Mutable, "mutable_table");
+  ov.add_region(0x140004000ULL, {0xCC, 0xBB, 0xAA, 0x99}, karyo::MemoryMutability::Volatile, "volatile_table");
+
+  auto mod_volatile_load = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  %v = load volatile i32, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  ret i32 %v
+}
+)",
+                                                        karyo::Arch::X86_64);
+  auto mod_const_ret = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  ret i32 287454020
+}
+)",
+                                                    karyo::Arch::X86_64);
+  ASSERT_NE(mod_volatile_load, nullptr);
+  ASSERT_NE(mod_const_ret, nullptr);
+
+  karyo::EquivOptions opts;
+  opts.overlay = &ov;
+  auto vol_res = karyo::Z3Engine::verify_equiv(*mod_volatile_load, *mod_const_ret, opts);
+  EXPECT_FALSE(vol_res.equivalent) << vol_res.reason;
+  EXPECT_EQ(vol_res.status, karyo::EquivStatus::Unknown) << vol_res.reason;
+
+  // Mutable and Volatile overlay regions must NOT be folded to their initial bytes.
+  auto mod_mut_load = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  %v = load i32, ptr addrspace(1) inttoptr (i64 5368721408 to ptr addrspace(1))
+  ret i32 %v
+}
+)",
+                                                   karyo::Arch::X86_64);
+  auto mod_mut_ret = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  ret i32 1432778632
+}
+)",
+                                                  karyo::Arch::X86_64);
+  ASSERT_NE(mod_mut_load, nullptr);
+  ASSERT_NE(mod_mut_ret, nullptr);
+  auto mut_res = karyo::Z3Engine::verify_equiv(*mod_mut_load, *mod_mut_ret, opts);
+  EXPECT_FALSE(mut_res.equivalent) << mut_res.reason;
+  EXPECT_NE(mut_res.status, karyo::EquivStatus::Proven) << mut_res.reason;
+
+  auto mod_vol_region_load = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  %v = load i32, ptr addrspace(1) inttoptr (i64 5368725504 to ptr addrspace(1))
+  ret i32 %v
+}
+)",
+                                                          karyo::Arch::X86_64);
+  auto mod_vol_region_ret = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  ret i32 -1716864052
+}
+)",
+                                                         karyo::Arch::X86_64);
+  ASSERT_NE(mod_vol_region_load, nullptr);
+  ASSERT_NE(mod_vol_region_ret, nullptr);
+  auto vol_reg_res = karyo::Z3Engine::verify_equiv(*mod_vol_region_load, *mod_vol_region_ret, opts);
+  EXPECT_FALSE(vol_reg_res.equivalent) << vol_reg_res.reason;
+  EXPECT_NE(vol_reg_res.status, karyo::EquivStatus::Proven) << vol_reg_res.reason;
+}
+
+TEST(Phase3Z3Test, FoldOpaquePredicatesDoesNotFoldAfterStoreOrVolatileLoad) {
+  karyo::OverlayMap ov;
+  ov.add_region(0x140002000ULL, {0x44, 0x33, 0x22, 0x11}, karyo::MemoryMutability::Constant, "const_table");
+
+  // Concrete store to Constant overlay address before load: must NOT fold to initial constant.
+  auto mod_store = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  store i32 -559038737, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  %v = load i32, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  %c = icmp eq i32 %v, 287454020
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)",
+                                                karyo::Arch::X86_64);
+  ASSERT_NE(mod_store, nullptr);
+  EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(*mod_store, &ov), 0u) << mod_store->to_ir_string();
+
+  // Symbolic store before load: must NOT fold to initial constant.
+  auto mod_sym_store = karyo::LiftedModule::from_ir(R"(
+define i32 @f(i64 %p, i32 %x) {
+entry:
+  %ptr = inttoptr i64 %p to ptr addrspace(1)
+  store i32 %x, ptr addrspace(1) %ptr
+  %v = load i32, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  %c = icmp eq i32 %v, 287454020
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)",
+                                                    karyo::Arch::X86_64);
+  ASSERT_NE(mod_sym_store, nullptr);
+  EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(*mod_sym_store, &ov), 0u) << mod_sym_store->to_ir_string();
+
+  // Volatile load from Constant overlay: must NOT fold.
+  auto mod_volatile = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  %v = load volatile i32, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  %c = icmp eq i32 %v, 287454020
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)",
+                                                   karyo::Arch::X86_64);
+  ASSERT_NE(mod_volatile, nullptr);
+  EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(*mod_volatile, &ov), 0u) << mod_volatile->to_ir_string();
+
+  // Positive control: unmodified non-volatile load from Constant overlay MUST still fold.
+  auto mod_clean = karyo::LiftedModule::from_ir(R"(
+define i32 @f() {
+entry:
+  %v = load i32, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  %c = icmp eq i32 %v, 287454020
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)",
+                                                karyo::Arch::X86_64);
+  ASSERT_NE(mod_clean, nullptr);
+  EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(*mod_clean, &ov), 1u) << mod_clean->to_ir_string();
+}
+
+TEST(Phase3Z3Test, EnumerateIndirectTargetsSeesStoreOverConstantOverlay) {
+  karyo::OverlayMap ov;
+  uint64_t initial_target = 0x140001050ULL;
+  std::vector<uint8_t> init_bytes(8);
+  std::memcpy(init_bytes.data(), &initial_target, 8);
+  ov.add_region(0x140002000ULL, init_bytes, karyo::MemoryMutability::Constant, "jtable");
+
+  // Store 0x140001090 (5368713360) to 0x140002000 (5368717312), then load and jump_indirect.
+  auto mod = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define void @f() {
+bb_140001000:
+  store i64 5368713360, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  %t = load i64, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1))
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret void
+}
+)",
+                                          karyo::Arch::X86_64);
+  ASSERT_NE(mod, nullptr);
+
+  auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod, &ov);
+  ASSERT_EQ(sets.size(), 1u);
+  ASSERT_EQ(sets[0].targets.size(), 1u);
+  EXPECT_EQ(sets[0].targets[0], 0x140001090ULL);
+}

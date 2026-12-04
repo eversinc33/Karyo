@@ -210,6 +210,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       }
 
       if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        if (li->isVolatile() || li->isAtomic()) return res;
         if (!li->getType()->isIntegerTy()) return res;
         unsigned bw = li->getType()->getIntegerBitWidth();
         auto p = get_v(li->getPointerOperand());
@@ -223,8 +224,9 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
             if (auto tw = target_writes.find(addr + b); tw != target_writes.end()) {
               byte_val = tw->second;
             } else if (overlay) {
-              auto ob = overlay->read_byte(addr + b);
-              if (!ob) return res;
+              MemoryMutability mut = MemoryMutability::Mutable;
+              auto ob = overlay->read_byte(addr + b, &mut);
+              if (!ob || mut == MemoryMutability::Volatile) return res;
               byte_val = *ob;
             } else {
               return res;
@@ -239,6 +241,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       }
 
       if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        if (si->isVolatile() || si->isAtomic()) return res;
         auto val = get_v(si->getValueOperand());
         auto p = get_v(si->getPointerOperand());
         if (!val || !p) return res;
@@ -470,6 +473,66 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
   return res;
 }
 
+// Returns true if any instruction in `F` may write to target memory (`addrspace(1)`)
+// overlapping `[load_va, load_va + load_bytes)`.
+bool may_alias_target_write(const llvm::Function& F, VA load_va, uint64_t load_bytes) {
+  const llvm::DataLayout& dl = F.getParent()->getDataLayout();
+  auto extract_const_va = [](const llvm::Value* ptr) -> std::optional<VA> {
+    const llvm::Value* cur = ptr;
+    if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
+      cur = itp->getOperand(0);
+    } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
+      if (ce->getOpcode() == llvm::Instruction::IntToPtr) cur = ce->getOperand(0);
+    }
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
+      if (ci->getBitWidth() <= 64) return static_cast<VA>(ci->getZExtValue());
+    }
+    return std::nullopt;
+  };
+  auto ranges_overlap = [](VA a, uint64_t len_a, VA b, uint64_t len_b) -> bool {
+    if (len_a == 0 || len_b == 0) return false;
+    VA a_end = (UINT64_MAX - a < len_a - 1) ? UINT64_MAX : (a + len_a - 1);
+    VA b_end = (UINT64_MAX - b < len_b - 1) ? UINT64_MAX : (b + len_b - 1);
+    return a <= b_end && b <= a_end;
+  };
+
+  for (const auto& BB : F) {
+    for (const auto& I : BB) {
+      if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        if (si->getPointerAddressSpace() != kTargetAS) continue;
+        if (auto s_va = extract_const_va(si->getPointerOperand())) {
+          uint64_t s_bytes = dl.getTypeStoreSize(si->getValueOperand()->getType());
+          if (s_bytes == 0 || ranges_overlap(*s_va, s_bytes, load_va, load_bytes)) {
+            return true;
+          }
+        } else {
+          return true;
+        }
+        continue;
+      }
+      if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+        if (rmw->getPointerAddressSpace() == kTargetAS) return true;
+        continue;
+      }
+      if (auto* cmpx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+        if (cmpx->getPointerAddressSpace() == kTargetAS) return true;
+        continue;
+      }
+      if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        if (cb->doesNotAccessMemory() || cb->onlyReadsMemory()) continue;
+        if (const auto* callee = cb->getCalledFunction()) {
+          llvm::StringRef cname = callee->getName();
+          if (cname == "karyo.jump_indirect" || cname.starts_with("karyo.intrinsic.entry_reg")) {
+            continue;
+          }
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // ============================================================================
 // Stage 2: Exact LLVM IR -> Z3 Bitvector & Array Symbolic Translator
 // ============================================================================
@@ -520,6 +583,12 @@ class Z3Translator {
   }
 
   const std::map<std::string, z3::expr>& input_regs() const { return input_regs_; }
+
+  void add_ram_init_constraints(z3::solver& solver) const {
+    for (const auto& [va, byte] : seeded_ram_bytes_) {
+      solver.add(z3::select(initial_ram_, ctx_.bv_val(va, ptr_bits_)) == ctx_.bv_val(byte, 8));
+    }
+  }
 
   z3::expr bv_from_apint(const llvm::APInt& ap) {
     unsigned bw = ap.getBitWidth();
@@ -872,9 +941,43 @@ class Z3Translator {
 
           if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
             unsigned bw = li->getType()->isIntegerTy() ? li->getType()->getIntegerBitWidth() : ptr_bits_;
+            if (li->isVolatile() || li->isAtomic()) {
+              out.sound = false;
+              if (out.unsound_reason.empty()) {
+                out.unsound_reason = "Volatile/atomic load not supported in Z3Translator";
+              }
+              std::string nm = "volatile_load_" + std::to_string(next_undef_id_++);
+              st.env.insert_or_assign(&I, ctx_.bv_const(nm.c_str(), bw));
+              continue;
+            }
             z3::expr ptr_e = eval_value(st, li->getPointerOperand()).simplify();
             if (li->getPointerAddressSpace() == kTargetAS) {
-              // Recursive helper for ConstantInt and SelectInst-of-ConstantInt VAs (e.g. Remus `.data` 2-way tables)
+              const bool ram_unmodified = z3::eq(st.ram_mem, initial_ram_);
+              const unsigned byte_sz = bit_width_to_byte_size(bw);
+
+              // Seed initial_ram_ for Constant-overlay addresses referenced by a ConstantInt or SelectInst tree.
+              std::function<void(const llvm::Value*, int)> seed_const_select_addrs = [&](const llvm::Value* pop,
+                                                                                         int depth) {
+                if (!overlay_ || depth > 8) return;
+                const llvm::Value* cur = pop;
+                if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
+                  cur = itp->getOperand(0);
+                } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
+                  if (ce->getOpcode() == llvm::Instruction::IntToPtr) cur = ce->getOperand(0);
+                }
+                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
+                  if (ci->getBitWidth() <= 64) {
+                    seed_const_overlay_range(static_cast<VA>(ci->getZExtValue()), byte_sz);
+                  }
+                  return;
+                }
+                if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+                  seed_const_select_addrs(sel->getTrueValue(), depth + 1);
+                  seed_const_select_addrs(sel->getFalseValue(), depth + 1);
+                }
+              };
+
+              // Recursive helper for ConstantInt and SelectInst-of-ConstantInt VAs when st.ram_mem is unmodified.
               std::function<std::optional<z3::expr>(const llvm::Value*, int)> eval_const_select_load =
                   [&](const llvm::Value* pop, int depth) -> std::optional<z3::expr> {
                 if (!overlay_ || depth > 8) return std::nullopt;
@@ -886,7 +989,7 @@ class Z3Translator {
                 }
                 if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
                   if (ci->getBitWidth() <= 64) {
-                    if (auto cval = overlay_->read_const_uint(ci->getZExtValue(), bw / 8)) {
+                    if (auto cval = overlay_->read_const_uint(ci->getZExtValue(), byte_sz)) {
                       return ctx_.bv_val(*cval, bw);
                     }
                   }
@@ -906,27 +1009,38 @@ class Z3Translator {
               uint64_t const_va = 0;
               if (overlay_ && (bw == 8 || bw == 16 || bw == 32 || bw == 64)) {
                 if (ptr_e.is_numeral_u64(const_va)) {
-                  if (auto cval = overlay_->read_const_uint(const_va, bw / 8)) {
-                    st.env.insert_or_assign(&I, ctx_.bv_val(*cval, bw));
-                    continue;
-                  }
-                }
-                if (auto sel_val = eval_const_select_load(li->getPointerOperand(), 0)) {
-                  st.env.insert_or_assign(&I, *sel_val);
-                  continue;
-                }
-                // Fast QF_BV MUX for symbolic table loads rooted at a Constant OverlayMap base VA
-                if (auto base_va = find_const_table_base(li->getPointerOperand())) {
-                  unsigned stride = bw / 8;
-                  z3::expr acc = read_array_le(st.ram_mem, ptr_e, bw);
-                  for (int k = 63; k >= 0; --k) {
-                    VA entry_va = *base_va + static_cast<VA>(k) * stride;
-                    if (auto entry_val = overlay_->read_const_uint(entry_va, stride)) {
-                      acc = z3::ite(ptr_e == ctx_.bv_val(entry_va, ptr_bits_), ctx_.bv_val(*entry_val, bw), acc);
+                  seed_const_overlay_range(const_va, byte_sz);
+                  if (ram_unmodified) {
+                    if (auto cval = overlay_->read_const_uint(const_va, byte_sz)) {
+                      st.env.insert_or_assign(&I, ctx_.bv_val(*cval, bw));
+                      continue;
                     }
                   }
-                  st.env.insert_or_assign(&I, acc.simplify());
-                  continue;
+                } else {
+                  seed_const_select_addrs(li->getPointerOperand(), 0);
+                  if (ram_unmodified) {
+                    if (auto sel_val = eval_const_select_load(li->getPointerOperand(), 0)) {
+                      st.env.insert_or_assign(&I, *sel_val);
+                      continue;
+                    }
+                  }
+                  if (auto base_va = find_const_table_base(li->getPointerOperand())) {
+                    for (int k = 0; k < 64; ++k) {
+                      VA entry_va = *base_va + static_cast<VA>(k) * byte_sz;
+                      seed_const_overlay_range(entry_va, byte_sz);
+                    }
+                    if (ram_unmodified) {
+                      z3::expr acc = read_array_le(st.ram_mem, ptr_e, bw);
+                      for (int k = 63; k >= 0; --k) {
+                        VA entry_va = *base_va + static_cast<VA>(k) * byte_sz;
+                        if (auto entry_val = overlay_->read_const_uint(entry_va, byte_sz)) {
+                          acc = z3::ite(ptr_e == ctx_.bv_val(entry_va, ptr_bits_), ctx_.bv_val(*entry_val, bw), acc);
+                        }
+                      }
+                      st.env.insert_or_assign(&I, acc.simplify());
+                      continue;
+                    }
+                  }
                 }
               }
               st.env.insert_or_assign(&I, read_array_le(st.ram_mem, ptr_e, bw));
@@ -937,9 +1051,19 @@ class Z3Translator {
           }
 
           if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+            if (si->isVolatile() || si->isAtomic()) {
+              out.sound = false;
+              if (out.unsound_reason.empty()) {
+                out.unsound_reason = "Volatile/atomic store not supported in Z3Translator";
+              }
+            }
             z3::expr val_e = eval_value(st, si->getValueOperand());
-            z3::expr ptr_e = eval_value(st, si->getPointerOperand());
+            z3::expr ptr_e = eval_value(st, si->getPointerOperand()).simplify();
             if (si->getPointerAddressSpace() == kTargetAS) {
+              uint64_t store_va = 0;
+              if (overlay_ && ptr_e.is_numeral_u64(store_va)) {
+                seed_const_overlay_range(store_va, bit_width_to_byte_size(val_e.get_sort().bv_size()));
+              }
               st.ram_mem = write_array_le(st.ram_mem, ptr_e, val_e);
             } else {
               st.local_mem = write_array_le(st.local_mem, ptr_e, val_e);
@@ -1229,6 +1353,8 @@ class Z3Translator {
               if (!is_pure_uf) {
                 out.sound = false;
                 out.unsound_reason = "Impure external call: " + cname.str();
+                st.ram_mem = ctx_.constant(("ram_postcall_" + std::to_string(next_undef_id_++)).c_str(),
+                                           ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
               }
               if (call->getType()->isIntegerTy()) {
                 unsigned rbw = call->getType()->getIntegerBitWidth();
@@ -1246,6 +1372,8 @@ class Z3Translator {
             } else {
               out.sound = false;
               out.unsound_reason = "Indirect call not supported in Z3Translator";
+              st.ram_mem = ctx_.constant(("ram_postcall_" + std::to_string(next_undef_id_++)).c_str(),
+                                         ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
             }
             continue;
           }
@@ -1335,12 +1463,25 @@ class Z3Translator {
   }
 
  private:
+  void seed_const_overlay_range(VA va, size_t n) {
+    if (!overlay_) return;
+    for (size_t b = 0; b < n; ++b) {
+      if (UINT64_MAX - va < b) break;
+      MemoryMutability mut = MemoryMutability::Mutable;
+      auto ob = overlay_->read_byte(va + b, &mut);
+      if (ob && mut == MemoryMutability::Constant) {
+        seeded_ram_bytes_.emplace(va + b, *ob);
+      }
+    }
+  }
+
   z3::context& ctx_;
   Arch arch_;
   uint32_t ptr_bits_;
   uint32_t ptr_bytes_;
   const OverlayMap* overlay_;
   z3::expr initial_ram_;
+  std::map<VA, uint8_t> seeded_ram_bytes_;
   std::map<std::string, z3::expr> input_regs_;
   uint64_t next_undef_id_ = 0;
 };
@@ -1491,6 +1632,7 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
   z3::params p(ctx);
   p.set("timeout", opts.timeout_ms);
   solver.set(p);
+  translator.add_ram_init_constraints(solver);
 
   if (!sa.truncated.is_false() || !sb.truncated.is_false()) {
     solver.push();
@@ -1680,7 +1822,7 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
     }
 
     if (auto* li = llvm::dyn_cast<llvm::LoadInst>(v)) {
-      if (overlay && li->getPointerAddressSpace() == kTargetAS &&
+      if (overlay && !li->isVolatile() && !li->isAtomic() && li->getPointerAddressSpace() == kTargetAS &&
           (v_bw == 8 || v_bw == 16 || v_bw == 32 || v_bw == 64)) {
         const llvm::Value* p_op = li->getPointerOperand();
         if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p_op)) {
@@ -1690,10 +1832,14 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
         }
         if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(p_op)) {
           if (ci->getBitWidth() <= 64) {
-            if (auto cval = overlay->read_const_uint(ci->getZExtValue(), v_bw / 8)) {
-              z3::expr ce_val = ctx.bv_val(*cval, v_bw);
-              cone_memo.emplace(v, ce_val);
-              return ce_val;
+            const VA load_va = static_cast<VA>(ci->getZExtValue());
+            const uint64_t load_bytes = v_bw / 8;
+            if (!may_alias_target_write(*F, load_va, load_bytes)) {
+              if (auto cval = overlay->read_const_uint(load_va, load_bytes)) {
+                z3::expr ce_val = ctx.bv_val(*cval, v_bw);
+                cone_memo.emplace(v, ce_val);
+                return ce_val;
+              }
             }
           }
         }
@@ -2067,18 +2213,21 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
       return all_ok && !dst.empty();
     }
     if (auto* li = llvm::dyn_cast<llvm::LoadInst>(v)) {
-      if (overlay && li->getPointerAddressSpace() == kTargetAS && li->getType()->isIntegerTy()) {
+      if (overlay && !li->isVolatile() && !li->isAtomic() && li->getPointerAddressSpace() == kTargetAS &&
+          li->getType()->isIntegerTy()) {
         unsigned bw = li->getType()->getIntegerBitWidth();
         if (bw == 32 || bw == 64) {
           std::vector<VA> ptrs;
           if (collect_ir_targets(li->getPointerOperand(), ptrs, depth + 1) && !ptrs.empty()) {
             bool all_const = true;
             for (VA pva : ptrs) {
-              if (auto loaded = overlay->read_const_uint(pva, bw / 8)) {
-                dst.push_back(static_cast<VA>(*loaded));
-              } else {
-                all_const = false;
+              if (!may_alias_target_write(*F, pva, bw / 8)) {
+                if (auto loaded = overlay->read_const_uint(pva, bw / 8)) {
+                  dst.push_back(static_cast<VA>(*loaded));
+                  continue;
+                }
               }
+              all_const = false;
             }
             return all_const && !dst.empty();
           }
@@ -2142,6 +2291,7 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
     z3::params tp(ctx);
     tp.set("timeout", std::max<uint32_t>(1u, timeout_ms));
     trunc_s.set(tp);
+    translator.add_ram_init_constraints(trunc_s);
     trunc_s.add(sym.truncated);
     if (trunc_s.check() != z3::unsat) {
       sym_complete_base = false;
@@ -2152,6 +2302,7 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
     z3::params up(ctx);
     up.set("timeout", std::max<uint32_t>(1u, timeout_ms));
     ub_s.set(up);
+    translator.add_ram_init_constraints(ub_s);
     ub_s.add(sym.ub_triggered);
     if (ub_s.check() != z3::unsat) {
       sym_complete_base = false;
@@ -2178,6 +2329,7 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     z3::solver solver(ctx);
+    translator.add_ram_init_constraints(solver);
     solver.add(site.reach);
     for (VA existing : tset.targets) {
       solver.add(site.target != ctx.bv_val(existing, site.target.get_sort().bv_size()));
