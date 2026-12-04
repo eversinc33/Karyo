@@ -96,46 +96,46 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
         return builder.CreateMul(a, b);
       }
     case ghidra::CPUI_INT_DIV:
-      if (inputs.size() < 2) return nullptr;
-      {
-        auto [a, b] = bin_operands();
-        if (auto* cb = llvm::dyn_cast<llvm::ConstantInt>(b); cb && !is_udiv_defined(cb->getValue())) {
-          return emit_div_fault(builder, mod, out_ty, a, b);
-        }
-        return builder.CreateUDiv(a, b);
-      }
-    case ghidra::CPUI_INT_SDIV:
-      if (inputs.size() < 2) return nullptr;
-      {
-        auto [a, b] = bin_operands();
-        if (auto* cb = llvm::dyn_cast<llvm::ConstantInt>(b)) {
-          if (cb->getValue().isZero()) return emit_div_fault(builder, mod, out_ty, a, b);
-          if (auto* ca = llvm::dyn_cast<llvm::ConstantInt>(a); ca && !is_sdiv_defined(ca->getValue(), cb->getValue())) {
-            return emit_div_fault(builder, mod, out_ty, a, b);
-          }
-        }
-        return builder.CreateSDiv(a, b);
-      }
     case ghidra::CPUI_INT_REM:
       if (inputs.size() < 2) return nullptr;
       {
         auto [a, b] = bin_operands();
-        if (auto* cb = llvm::dyn_cast<llvm::ConstantInt>(b); cb && !is_udiv_defined(cb->getValue())) {
-          return emit_div_fault(builder, mod, out_ty, a, b);
+        if (auto* cb = llvm::dyn_cast<llvm::ConstantInt>(b)) {
+          if (!is_udiv_defined(cb->getValue())) {
+            return emit_div_fault(builder, mod, out_ty, a, b);
+          }
+          return (opc == ghidra::CPUI_INT_DIV) ? builder.CreateUDiv(a, b) : builder.CreateURem(a, b);
         }
-        return builder.CreateURem(a, b);
+        llvm::Value* defined = emit_udiv_defined(builder, b);
+        llvm::Value* safe_b = builder.CreateSelect(defined, b, llvm::ConstantInt::get(out_ty, 1));
+        llvm::Value* res =
+            (opc == ghidra::CPUI_INT_DIV) ? builder.CreateUDiv(a, safe_b) : builder.CreateURem(a, safe_b);
+        llvm::Value* fault = emit_div_fault(builder, mod, out_ty, a, b);
+        return builder.CreateSelect(defined, res, fault);
       }
+    case ghidra::CPUI_INT_SDIV:
     case ghidra::CPUI_INT_SREM:
       if (inputs.size() < 2) return nullptr;
       {
         auto [a, b] = bin_operands();
         if (auto* cb = llvm::dyn_cast<llvm::ConstantInt>(b)) {
           if (cb->getValue().isZero()) return emit_div_fault(builder, mod, out_ty, a, b);
-          if (auto* ca = llvm::dyn_cast<llvm::ConstantInt>(a); ca && !is_sdiv_defined(ca->getValue(), cb->getValue())) {
-            return emit_div_fault(builder, mod, out_ty, a, b);
+          if (!cb->getValue().isAllOnes()) {
+            return (opc == ghidra::CPUI_INT_SDIV) ? builder.CreateSDiv(a, b) : builder.CreateSRem(a, b);
+          }
+          if (auto* ca = llvm::dyn_cast<llvm::ConstantInt>(a)) {
+            if (!is_sdiv_defined(ca->getValue(), cb->getValue())) {
+              return emit_div_fault(builder, mod, out_ty, a, b);
+            }
+            return (opc == ghidra::CPUI_INT_SDIV) ? builder.CreateSDiv(a, b) : builder.CreateSRem(a, b);
           }
         }
-        return builder.CreateSRem(a, b);
+        llvm::Value* defined = emit_sdiv_defined(builder, a, b);
+        llvm::Value* safe_b = builder.CreateSelect(defined, b, llvm::ConstantInt::get(out_ty, 1));
+        llvm::Value* res =
+            (opc == ghidra::CPUI_INT_SDIV) ? builder.CreateSDiv(a, safe_b) : builder.CreateSRem(a, safe_b);
+        llvm::Value* fault = emit_div_fault(builder, mod, out_ty, a, b);
+        return builder.CreateSelect(defined, res, fault);
       }
     case ghidra::CPUI_INT_AND:
       if (inputs.size() < 2) return nullptr;

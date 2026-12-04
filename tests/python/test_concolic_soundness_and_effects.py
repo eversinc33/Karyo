@@ -1637,6 +1637,82 @@ def test_fork_on_setcc_correlates_flags_eliminating_infeasible_paths(tmp_path: P
     )
 
 
+def test_concolic_symbolic_div_idiv_guarded_and_matches_lifter(tmp_path: Path) -> None:
+    """Symbolic unsigned `div` and signed `idiv` in ConcolicExplorer must emit definedness-guarded
+    division IR (`select` + `@karyo.intrinsic.div_fault`) via shared `pcode_lowering`, avoid raw
+    LLVM UB on divisor 0 or `INT_MIN / -1`, and prove Z3-equivalent to `LLVMLifter` (including
+    `SUBPIECE` / `PIECE` parity)."""
+    # Part A: symbolic unsigned div (arg0=rcx divisor, arg1=rdx dividend)
+    #   mov eax, edx            ; 89 D0
+    #   xor edx, edx            ; 31 D2
+    #   div ecx                 ; F7 F1  -> eax = arg1 / arg0, edx = arg1 % arg0
+    #   ret                     ; C3
+    text_a = bytearray(b"\xCC" * 0x200)
+    code_a = b"\x89\xD0\x31\xD2\xF7\xF1\xC3"
+    text_a[0 : len(code_a)] = code_a
+    pe_a = tmp_path / "sym_udiv.exe"
+    pe_a.write_bytes(build_pe64_three_sections(bytes(text_a), b"\x00" * 64, b"\x00" * 0x200))
+    proj_a = karyo.create(pe_a, tmp_path / "sym_udiv_ws", discover_functions=False)
+    res_a = proj_a.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=2))
+    ok, err = res_a.ir.verify()
+    assert ok, err
+    ir_a = res_a.ir.text
+    assert "@karyo.intrinsic.div_fault" in ir_a, (
+        f"Symbolic unsigned div must guard against divisor 0 via div_fault:\n{ir_a}"
+    )
+    assert "select i1" in ir_a, f"Symbolic unsigned div must emit definedness select guard:\n{ir_a}"
+    lifted_a = proj_a.add_function(0x140001000).lift(opt_pipeline="default<O2>")
+    proof_a = karyo.z3.verify_equiv(lifted_a, res_a.ir, fuzz_rounds=0)
+    assert proof_a.equivalent, f"LLVMLifter vs ConcolicExplorer mismatch on symbolic udiv: {proof_a.reason}"
+
+    # Part B: symbolic signed idiv (arg0=rcx divisor, arg1=rdx dividend)
+    #   mov eax, edx            ; 89 D0
+    #   cdq                     ; 99     -> sign-extend eax into edx:eax (exercises PIECE/SUBPIECE)
+    #   idiv ecx                ; F7 F9  -> eax = sdiv(edx:eax, ecx)
+    #   ret                     ; C3
+    text_b = bytearray(b"\xCC" * 0x200)
+    code_b = b"\x89\xD0\x99\xF7\xF9\xC3"
+    text_b[0 : len(code_b)] = code_b
+    pe_b = tmp_path / "sym_sdiv.exe"
+    pe_b.write_bytes(build_pe64_three_sections(bytes(text_b), b"\x00" * 64, b"\x00" * 0x200))
+    proj_b = karyo.create(pe_b, tmp_path / "sym_sdiv_ws", discover_functions=False)
+    res_b = proj_b.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=2))
+    ok, err = res_b.ir.verify()
+    assert ok, err
+    ir_b = res_b.ir.text
+    assert "@karyo.intrinsic.div_fault" in ir_b, (
+        f"Symbolic signed idiv must guard against divisor 0 / INT_MIN / -1 via div_fault:\n{ir_b}"
+    )
+    assert "select i1" in ir_b, f"Symbolic signed idiv must emit definedness select guard:\n{ir_b}"
+    lifted_b = proj_b.add_function(0x140001000).lift(opt_pipeline="default<O2>")
+    proof_b = karyo.z3.verify_equiv(lifted_b, res_b.ir, fuzz_rounds=0)
+    assert proof_b.equivalent, f"LLVMLifter vs ConcolicExplorer mismatch on symbolic idiv: {proof_b.reason}"
+
+    # Part C: Symbolic 64-bit dividend (EDX:EAX, both symbolic) divided by constant -1
+    # Can overflow at INT64_MIN / -1 so it MUST still guard with div_fault!
+    text_c = bytearray(b"\xCC" * 0x200)
+    #   mov eax, ecx            ; 89 C8   (EAX = arg0, EDX = arg1 -> full 64-bit symbolic EDX:EAX)
+    #   mov r8d, -1             ; 41 B8 FF FF FF FF
+    #   idiv r8d                ; 41 F7 F8  -> 64-bit symbolic dividend / -1 (can be INT64_MIN / -1!)
+    #   ret                     ; C3
+    code_c = b"\x89\xC8\x41\xB8\xFF\xFF\xFF\xFF\x41\xF7\xF8\xC3"
+    text_c[0 : len(code_c)] = code_c
+    pe_c = tmp_path / "sym_sdiv_neg1.exe"
+    pe_c.write_bytes(build_pe64_three_sections(bytes(text_c), b"\x00" * 64, b"\x00" * 0x200))
+    proj_c = karyo.create(pe_c, tmp_path / "sym_sdiv_neg1_ws", discover_functions=False)
+    res_c = proj_c.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=2))
+    ok, err = res_c.ir.verify()
+    assert ok, err
+    ir_c = res_c.ir.text
+    assert "@karyo.intrinsic.div_fault" in ir_c, (
+        f"Symbolic dividend / -1 must still guard against INT_MIN / -1:\n{ir_c}"
+    )
+    lifted_c = proj_c.add_function(0x140001000).lift(opt_pipeline="default<O2>")
+    proof_c = karyo.z3.verify_equiv(lifted_c, res_c.ir, fuzz_rounds=0)
+    assert proof_c.equivalent, f"LLVMLifter vs ConcolicExplorer mismatch on idiv -1: {proof_c.reason}"
+
+
+
 
 
 

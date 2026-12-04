@@ -701,3 +701,66 @@ TEST(SleighLLVMTest, X86RegLayoutMatchesSleighAndStateOrdering) {
     EXPECT_NE(neq.counterexample.at("ebx"), neq.counterexample.at("ecx"));
   }
 }
+
+TEST(SleighLLVMTest, PCodeLoweringSymbolicDivAndRemGuardDefinednessAndAgreeWithConcrete) {
+  auto lifted = std::make_unique<karyo::LiftedModule>(karyo::Arch::X86_64, "sym_div_guard_test", 0x140001000ULL);
+  auto& ctx = lifted->context();
+  auto& mod = lifted->module();
+  auto* i32_ty = llvm::Type::getInt32Ty(ctx);
+  auto* fn_ty = llvm::FunctionType::get(i32_ty, {i32_ty, i32_ty}, false);
+  auto* fn = llvm::Function::Create(fn_ty, llvm::Function::ExternalLinkage, "sym_div_guard_test", mod);
+  auto* bb = llvm::BasicBlock::Create(ctx, "entry", fn);
+  llvm::IRBuilder<> builder(bb);
+
+  llvm::Value* a = fn->getArg(0);
+  llvm::Value* b = fn->getArg(1);
+  llvm::Value* neg_one = llvm::ConstantInt::get(i32_ty, 0xFFFFFFFFu);
+  llvm::Value* three = llvm::ConstantInt::get(i32_ty, 3u);
+
+  llvm::Value* udiv_sym =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_DIV), {a, b}, 4);
+  llvm::Value* urem_sym =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_REM), {a, b}, 4);
+  llvm::Value* sdiv_sym =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_SDIV), {a, b}, 4);
+  llvm::Value* srem_sym =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_SREM), {a, b}, 4);
+  llvm::Value* sdiv_neg1 =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_SDIV), {a, neg_one}, 4);
+  llvm::Value* udiv_const3 =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_DIV), {a, three}, 4);
+
+  auto expect_guarded_div = [](llvm::Value* v, unsigned expected_opc) {
+    ASSERT_NE(v, nullptr);
+    auto* outer_sel = llvm::dyn_cast<llvm::SelectInst>(v);
+    ASSERT_NE(outer_sel, nullptr) << "Symbolic div/rem must be guarded by select(defined, res, div_fault)";
+    auto* div_op = llvm::dyn_cast<llvm::BinaryOperator>(outer_sel->getTrueValue());
+    ASSERT_NE(div_op, nullptr) << "True arm of guarded div/rem must be the div/rem instruction";
+    EXPECT_EQ(div_op->getOpcode(), expected_opc);
+    auto* safe_divisor = llvm::dyn_cast<llvm::SelectInst>(div_op->getOperand(1));
+    ASSERT_NE(safe_divisor, nullptr) << "Divisor of symbolic div/rem must be guarded with safe select(defined, b, 1)";
+    auto* fault_call = llvm::dyn_cast<llvm::CallInst>(outer_sel->getFalseValue());
+    ASSERT_NE(fault_call, nullptr) << "False arm of guarded div/rem must be div_fault intrinsic call";
+    ASSERT_NE(fault_call->getCalledFunction(), nullptr);
+    EXPECT_TRUE(fault_call->getCalledFunction()->getName().starts_with("karyo.intrinsic.div_fault"))
+        << "Unexpected callee: " << fault_call->getCalledFunction()->getName().str();
+  };
+
+  expect_guarded_div(udiv_sym, llvm::Instruction::UDiv);
+  expect_guarded_div(urem_sym, llvm::Instruction::URem);
+  expect_guarded_div(sdiv_sym, llvm::Instruction::SDiv);
+  expect_guarded_div(srem_sym, llvm::Instruction::SRem);
+  expect_guarded_div(sdiv_neg1, llvm::Instruction::SDiv);
+
+  // Known safe constant divisor (3) emits a direct UDiv without div_fault overhead.
+  auto* direct_udiv = llvm::dyn_cast<llvm::BinaryOperator>(udiv_const3);
+  ASSERT_NE(direct_udiv, nullptr);
+  EXPECT_EQ(direct_udiv->getOpcode(), llvm::Instruction::UDiv);
+
+  llvm::Value* acc = builder.CreateAdd(builder.CreateAdd(udiv_sym, urem_sym), builder.CreateAdd(sdiv_sym, srem_sym));
+  acc = builder.CreateAdd(acc, builder.CreateAdd(sdiv_neg1, udiv_const3));
+  builder.CreateRet(acc);
+
+  std::string err;
+  ASSERT_TRUE(lifted->verify(&err)) << err;
+}

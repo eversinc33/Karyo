@@ -32,6 +32,11 @@ llvm::Value* emit_pcode_shl(llvm::IRBuilder<>& builder, llvm::Value* lhs, llvm::
   auto* ty = lhs->getType();
   const unsigned bw = ty->getIntegerBitWidth();
   auto* zero = llvm::ConstantInt::get(ty, 0);
+  if (auto* cr = llvm::dyn_cast<llvm::ConstantInt>(rhs)) {
+    if (!is_shift_count_defined(cr->getValue(), bw)) return zero;
+    if (cr->isZero()) return lhs;
+    return builder.CreateShl(lhs, cr);
+  }
   auto* in_range = builder.CreateICmpULT(rhs, llvm::ConstantInt::get(ty, bw));
   auto* safe_rhs = builder.CreateSelect(in_range, rhs, zero);
   return builder.CreateSelect(in_range, builder.CreateShl(lhs, safe_rhs), zero);
@@ -41,6 +46,11 @@ llvm::Value* emit_pcode_lshr(llvm::IRBuilder<>& builder, llvm::Value* lhs, llvm:
   auto* ty = lhs->getType();
   const unsigned bw = ty->getIntegerBitWidth();
   auto* zero = llvm::ConstantInt::get(ty, 0);
+  if (auto* cr = llvm::dyn_cast<llvm::ConstantInt>(rhs)) {
+    if (!is_shift_count_defined(cr->getValue(), bw)) return zero;
+    if (cr->isZero()) return lhs;
+    return builder.CreateLShr(lhs, cr);
+  }
   auto* in_range = builder.CreateICmpULT(rhs, llvm::ConstantInt::get(ty, bw));
   auto* safe_rhs = builder.CreateSelect(in_range, rhs, zero);
   return builder.CreateSelect(in_range, builder.CreateLShr(lhs, safe_rhs), zero);
@@ -49,6 +59,11 @@ llvm::Value* emit_pcode_lshr(llvm::IRBuilder<>& builder, llvm::Value* lhs, llvm:
 llvm::Value* emit_pcode_ashr(llvm::IRBuilder<>& builder, llvm::Value* lhs, llvm::Value* rhs) {
   auto* ty = lhs->getType();
   const unsigned bw = ty->getIntegerBitWidth();
+  if (auto* cr = llvm::dyn_cast<llvm::ConstantInt>(rhs)) {
+    unsigned clamped = clamped_ashr_count(cr->getValue().getLimitedValue(bw), bw);
+    if (clamped == 0u) return lhs;
+    return builder.CreateAShr(lhs, llvm::ConstantInt::get(ty, clamped));
+  }
   auto* zero = llvm::ConstantInt::get(ty, 0);
   auto* in_range = builder.CreateICmpULT(rhs, llvm::ConstantInt::get(ty, bw));
   auto* safe_rhs = builder.CreateSelect(in_range, rhs, zero);

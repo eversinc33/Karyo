@@ -3585,7 +3585,6 @@ class ExplorerSession {
       llvm::IRBuilder<> ir(s.dst_bb);
 
       auto coerce_sv = [&](const SymVal& sv, unsigned dst_bits) -> SymVal {
-        auto* dst_ty = llvm::Type::getIntNTy(*ctx_, dst_bits);
         if (sv.cval) {
           llvm::APInt c = *sv.cval;
           if (c.getBitWidth() < dst_bits) c = c.zext(dst_bits);
@@ -3626,10 +3625,7 @@ class ExplorerSession {
             }
           }
         }
-        llvm::Value* v = sv.ir;
-        if (v->getType() != dst_ty) {
-          v = (sb < dst_bits) ? ir.CreateZExt(v, dst_ty) : ir.CreateTrunc(v, dst_ty);
-        }
+        llvm::Value* v = coerce_pcode_int(ir, sv.ir, dst_bits);
         std::optional<TwoVal> tv;
         if (sv.twoval && dst_bits <= 64) {
           tv = make_twoval_opt(sv.twoval->v0, sv.twoval->v1, dst_bits);
@@ -4138,7 +4134,7 @@ class ExplorerSession {
           const PCodeOp& op = ops[s.op_idx];
           auto opc = static_cast<ghidra::OpCode>(op.opcode);
 
-          auto eval_bin = [&](auto ap_fn, auto ir_fn) {
+          auto eval_bin = [&](auto ap_fn) {
             SymVal a = read_vn(op.inputs[0]);
             unsigned bw = a.ir->getType()->getIntegerBitWidth();
             SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
@@ -4293,7 +4289,8 @@ class ExplorerSession {
                 return;
               }
             }
-            write_vn(*op.output, SymVal{ir_fn(a.ir, b.ir), std::nullopt, out_tv});
+            llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+            write_vn(*op.output, SymVal{res, std::nullopt, out_tv});
           };
 
           auto eval_cmp = [&](llvm::CmpInst::Predicate pred) {
@@ -4321,9 +4318,8 @@ class ExplorerSession {
               write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, rv), rv});
               return;
             }
-            llvm::Value* cmp = ir.CreateICmp(pred, a.ir, b.ir);
-            write_vn(*op.output, SymVal{ir.CreateZExt(cmp, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt,
-                                        make_twoval_opt(0, 1, out_bits)});
+            llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+            write_vn(*op.output, SymVal{res, std::nullopt, make_twoval_opt(0, 1, out_bits)});
           };
 
           switch (opc) {
@@ -4416,16 +4412,13 @@ class ExplorerSession {
             }
 
             case ghidra::CPUI_INT_ADD:
-              eval_bin([](const auto& a, const auto& b) { return a + b; },
-                       [&](auto* a, auto* b) { return ir.CreateAdd(a, b); });
+              eval_bin([](const auto& a, const auto& b) { return a + b; });
               break;
             case ghidra::CPUI_INT_SUB:
-              eval_bin([](const auto& a, const auto& b) { return a - b; },
-                       [&](auto* a, auto* b) { return ir.CreateSub(a, b); });
+              eval_bin([](const auto& a, const auto& b) { return a - b; });
               break;
             case ghidra::CPUI_INT_MULT:
-              eval_bin([](const auto& a, const auto& b) { return a * b; },
-                       [&](auto* a, auto* b) { return ir.CreateMul(a, b); });
+              eval_bin([](const auto& a, const auto& b) { return a * b; });
               break;
             case ghidra::CPUI_INT_DIV:
             case ghidra::CPUI_INT_SDIV:
@@ -4451,152 +4444,72 @@ class ExplorerSession {
               break;
             }
             case ghidra::CPUI_INT_AND:
-              eval_bin([](const auto& a, const auto& b) { return a & b; },
-                       [&](auto* a, auto* b) { return ir.CreateAnd(a, b); });
+              eval_bin([](const auto& a, const auto& b) { return a & b; });
               break;
             case ghidra::CPUI_INT_OR:
-              eval_bin([](const auto& a, const auto& b) { return a | b; },
-                       [&](auto* a, auto* b) { return ir.CreateOr(a, b); });
+              eval_bin([](const auto& a, const auto& b) { return a | b; });
               break;
             case ghidra::CPUI_INT_XOR:
-              eval_bin([](const auto& a, const auto& b) { return a ^ b; },
-                       [&](auto* a, auto* b) { return ir.CreateXor(a, b); });
+              eval_bin([](const auto& a, const auto& b) { return a ^ b; });
               break;
-            case ghidra::CPUI_INT_LEFT: {
-              SymVal a = read_vn(op.inputs[0]);
-              unsigned bw = a.ir->getType()->getIntegerBitWidth();
-              SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
-              if (a.cval && b.cval) {
-                llvm::APInt r = eval_pcode_shl(*a.cval, *b.cval);
-                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
-              } else if (a.cval && a.cval->isZero()) {
-                llvm::APInt z(bw, 0);
-                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
-              } else if (b.cval) {
-                if (!is_shift_count_defined(*b.cval, bw)) {
-                  llvm::APInt z(bw, 0);
-                  write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
-                } else {
-                  uint64_t sh = b.cval->getLimitedValue(bw);
-                  if (sh == 0) {
-                    write_vn(*op.output, a);
-                  } else {
-                    std::optional<TwoVal> tv;
-                    if (a.twoval && bw <= 64) {
-                      llvm::APInt r0 = llvm::APInt(bw, a.twoval->v0).shl(static_cast<unsigned>(sh));
-                      llvm::APInt r1 = llvm::APInt(bw, a.twoval->v1).shl(static_cast<unsigned>(sh));
-                      if (r0 == r1) {
-                        write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
-                        break;
-                      }
-                      tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
-                    }
-                    write_vn(*op.output,
-                             SymVal{ir.CreateShl(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)), std::nullopt, tv});
-                  }
-                }
-              } else {
-                write_vn(*op.output, SymVal{emit_pcode_shl(ir, a.ir, b.ir), std::nullopt});
-              }
-              break;
-            }
-            case ghidra::CPUI_INT_RIGHT: {
-              SymVal a = read_vn(op.inputs[0]);
-              unsigned bw = a.ir->getType()->getIntegerBitWidth();
-              SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
-              if (a.cval && b.cval) {
-                llvm::APInt r = eval_pcode_lshr(*a.cval, *b.cval);
-                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
-              } else if (a.cval && a.cval->isZero()) {
-                llvm::APInt z(bw, 0);
-                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
-              } else if (b.cval) {
-                if (!is_shift_count_defined(*b.cval, bw)) {
-                  llvm::APInt z(bw, 0);
-                  write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
-                } else {
-                  uint64_t sh = b.cval->getLimitedValue(bw);
-                  if (sh == 0) {
-                    write_vn(*op.output, a);
-                  } else {
-                    std::optional<TwoVal> tv;
-                    if (a.twoval && bw <= 64) {
-                      llvm::APInt r0 = llvm::APInt(bw, a.twoval->v0).lshr(static_cast<unsigned>(sh));
-                      llvm::APInt r1 = llvm::APInt(bw, a.twoval->v1).lshr(static_cast<unsigned>(sh));
-                      if (r0 == r1) {
-                        write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
-                        break;
-                      }
-                      tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
-                    }
-                    write_vn(*op.output, SymVal{ir.CreateLShr(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)),
-                                                std::nullopt, tv});
-                  }
-                }
-              } else {
-                write_vn(*op.output, SymVal{emit_pcode_lshr(ir, a.ir, b.ir), std::nullopt});
-              }
-              break;
-            }
+            case ghidra::CPUI_INT_LEFT:
+            case ghidra::CPUI_INT_RIGHT:
             case ghidra::CPUI_INT_SRIGHT: {
               SymVal a = read_vn(op.inputs[0]);
               unsigned bw = a.ir->getType()->getIntegerBitWidth();
               SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
+              auto eval_shift = [&](const llvm::APInt& lhs, const llvm::APInt& rhs) {
+                if (opc == ghidra::CPUI_INT_LEFT) return eval_pcode_shl(lhs, rhs);
+                if (opc == ghidra::CPUI_INT_RIGHT) return eval_pcode_lshr(lhs, rhs);
+                return eval_pcode_ashr(lhs, rhs);
+              };
               if (a.cval && b.cval) {
-                llvm::APInt r = eval_pcode_ashr(*a.cval, *b.cval);
+                llvm::APInt r = eval_shift(*a.cval, *b.cval);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
-              } else if (a.cval && (a.cval->isZero() || a.cval->isAllOnes())) {
+              } else if (a.cval && (a.cval->isZero() || (opc == ghidra::CPUI_INT_SRIGHT && a.cval->isAllOnes()))) {
                 write_vn(*op.output, a);
               } else if (b.cval) {
-                unsigned clamped = clamped_ashr_count(b.cval->getLimitedValue(bw), bw);
-                if (clamped == 0) {
+                if (opc != ghidra::CPUI_INT_SRIGHT && !is_shift_count_defined(*b.cval, bw)) {
+                  llvm::APInt z(bw, 0);
+                  write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
+                } else if (b.cval->isZero()) {
                   write_vn(*op.output, a);
                 } else {
                   std::optional<TwoVal> tv;
                   if (a.twoval && bw <= 64) {
-                    llvm::APInt r0 = llvm::APInt(bw, a.twoval->v0).ashr(clamped);
-                    llvm::APInt r1 = llvm::APInt(bw, a.twoval->v1).ashr(clamped);
+                    llvm::APInt r0 = eval_shift(llvm::APInt(bw, a.twoval->v0), *b.cval);
+                    llvm::APInt r1 = eval_shift(llvm::APInt(bw, a.twoval->v1), *b.cval);
                     if (r0 == r1) {
                       write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
                       break;
                     }
                     tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
                   }
-                  write_vn(*op.output, SymVal{ir.CreateAShr(a.ir, llvm::ConstantInt::get(a.ir->getType(), clamped)),
-                                              std::nullopt, tv});
+                  llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+                  write_vn(*op.output, SymVal{res, std::nullopt, tv});
                 }
               } else {
-                write_vn(*op.output, SymVal{emit_pcode_ashr(ir, a.ir, b.ir), std::nullopt});
+                llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+                write_vn(*op.output, SymVal{res, std::nullopt});
               }
               break;
             }
-            case ghidra::CPUI_INT_2COMP: {
-              SymVal a = read_vn(op.inputs[0]);
-              if (a.cval) {
-                llvm::APInt r = -(*a.cval);
-                write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
-              } else {
-                unsigned bw = a.ir->getType()->getIntegerBitWidth();
-                std::optional<TwoVal> tv;
-                if (a.twoval && bw <= 64) {
-                  tv = make_twoval_opt(-a.twoval->v0, -a.twoval->v1, bw);
-                }
-                write_vn(*op.output, SymVal{ir.CreateNeg(a.ir), std::nullopt, tv});
-              }
-              break;
-            }
+            case ghidra::CPUI_INT_2COMP:
             case ghidra::CPUI_INT_NEGATE: {
               SymVal a = read_vn(op.inputs[0]);
               if (a.cval) {
-                llvm::APInt r = ~(*a.cval);
+                llvm::APInt r = (opc == ghidra::CPUI_INT_2COMP) ? -(*a.cval) : ~(*a.cval);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
                 unsigned bw = a.ir->getType()->getIntegerBitWidth();
                 std::optional<TwoVal> tv;
                 if (a.twoval && bw <= 64) {
-                  tv = make_twoval_opt(~a.twoval->v0, ~a.twoval->v1, bw);
+                  uint64_t v0 = (opc == ghidra::CPUI_INT_2COMP) ? -a.twoval->v0 : ~a.twoval->v0;
+                  uint64_t v1 = (opc == ghidra::CPUI_INT_2COMP) ? -a.twoval->v1 : ~a.twoval->v1;
+                  tv = make_twoval_opt(v0, v1, bw);
                 }
-                write_vn(*op.output, SymVal{ir.CreateNot(a.ir), std::nullopt, tv});
+                llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir}, op.output->size);
+                write_vn(*op.output, SymVal{res, std::nullopt, tv});
               }
               break;
             }
@@ -4622,8 +4535,8 @@ class ExplorerSession {
                   }
                   tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), out_bits);
                 }
-                write_vn(*op.output,
-                         SymVal{ir.CreateSExtOrTrunc(a.ir, llvm::Type::getIntNTy(*ctx_, out_bits)), std::nullopt, tv});
+                llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {a.ir}, op.output->size);
+                write_vn(*op.output, SymVal{res, std::nullopt, tv});
               }
               break;
             }
@@ -4763,12 +4676,8 @@ class ExplorerSession {
                   }
                   tv = make_twoval_opt(r0, r1, out_bits);
                 }
-                llvm::Value* iv = v.ir;
-                if (low_byte > 0) {
-                  iv = ir.CreateLShr(iv, llvm::ConstantInt::get(iv->getType(), low_byte * 8));
-                }
-                write_vn(*op.output, SymVal{ir.CreateZExtOrTrunc(iv, llvm::Type::getIntNTy(*ctx_, out_bits)),
-                                            std::nullopt, tv, pmask, pbytes});
+                llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {v.ir}, out_sz, low_byte);
+                write_vn(*op.output, SymVal{res, std::nullopt, tv, pmask, pbytes});
               }
               break;
             }
@@ -4808,8 +4717,8 @@ class ExplorerSession {
                     }
                   }
                 }
-                write_vn(*op.output, SymVal{emit_pcode_piece(ir, hi.ir, lo.ir, out_bits, shift_bits), std::nullopt,
-                                            std::nullopt, pmask, pbytes});
+                llvm::Value* res = lower_pure_pcode_op(ir, *mod_, op.opcode, {hi.ir, lo.ir}, out_sz, lo_sz);
+                write_vn(*op.output, SymVal{res, std::nullopt, std::nullopt, pmask, pbytes});
               }
               break;
             }
