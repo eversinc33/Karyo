@@ -4,6 +4,11 @@
 #include <karyo/overlay.hpp>
 #include <karyo/project.hpp>
 #include <karyo/z3_engine.hpp>
+#include <karyo/z3_ir_eval.hpp>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
+#include <z3++.h>
 
 #include <cstring>
 #include <filesystem>
@@ -2052,4 +2057,550 @@ exit:
     EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(*md, nullptr, 1000, /*max_loop_iters=*/0), 1u)
         << md->to_ir_string();
   }
+}
+
+TEST(Phase3Z3Test, TranslatorAndOpaquePredicateBehavioralParityCorpus) {
+  enum class ExpectedTruth {
+    AlwaysTrue,
+    AlwaysFalse,
+    NotProvable,
+  };
+
+  struct ParityCase {
+    const char* name;
+    const char* decls;
+    const char* params;
+    const char* body;  // must define `i1 %pred`
+    ExpectedTruth expected;
+  };
+
+  const std::vector<ParityCase> corpus = {
+      // --- BinaryOperator: add/sub/mul/and/or/xor ---
+      {
+          "binop_mba_add_xor_and",
+          "",
+          "i32 %x, i32 %y",
+          R"(
+  %s1 = add i32 %x, %y
+  %xo = xor i32 %x, %y
+  %an = and i32 %x, %y
+  %sh = shl i32 %an, 1
+  %s2 = add i32 %xo, %sh
+  %pred = icmp eq i32 %s1, %s2
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      {
+          "binop_sub_mul_or_identity",
+          "",
+          "i32 %x",
+          R"(
+  %xp1 = add i32 %x, 1
+  %prod = mul i32 %x, %xp1
+  %bit = and i32 %prod, 1
+  %o = or i32 %bit, 0
+  %d = sub i32 %o, 0
+  %pred = icmp ne i32 %d, 0
+)",
+          ExpectedTruth::AlwaysFalse,
+      },
+      // --- BinaryOperator: guarded udiv/urem/sdiv/srem ---
+      {
+          "binop_guarded_udiv_urem",
+          "",
+          "i8 %x, i8 %y",
+          R"(
+  %d = or i8 %y, 1
+  %q = udiv i8 %x, %d
+  %r = urem i8 %x, %d
+  %qd = mul i8 %q, %d
+  %rec = add i8 %qd, %r
+  %pred = icmp eq i8 %rec, %x
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      {
+          "binop_guarded_sdiv_srem",
+          "",
+          "i8 %x",
+          R"(
+  %q = sdiv i8 %x, 3
+  %r = srem i8 %x, 3
+  %q3 = mul i8 %q, 3
+  %rec = add i8 %q3, %r
+  %pred = icmp eq i8 %rec, %x
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      // --- BinaryOperator: masked shl/lshr/ashr ---
+      {
+          "binop_masked_shifts",
+          "",
+          "i32 %x, i32 %s",
+          R"(
+  %sh1 = shl i32 %x, 1
+  %ls1 = lshr i32 %sh1, 1
+  %m = and i32 %x, 2147483647
+  %eq1 = icmp eq i32 %ls1, %m
+  %as = ashr i32 -8, 1
+  %eq2 = icmp eq i32 %as, -4
+  %pred = and i1 %eq1, %eq2
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      // --- CastInst: trunc/zext/sext/bitcast/ptrtoint/inttoptr ---
+      {
+          "cast_trunc_zext_sext_bitcast",
+          "",
+          "i32 %x",
+          R"(
+  %t = trunc i32 %x to i8
+  %z = zext i8 %t to i32
+  %m = and i32 %x, 255
+  %eq1 = icmp eq i32 %z, %m
+  %s = sext i8 -1 to i32
+  %eq2 = icmp eq i32 %s, -1
+  %bc = bitcast i32 %x to float
+  %bc2 = bitcast float %bc to i32
+  %eq3 = icmp eq i32 %bc2, %x
+  %a1 = and i1 %eq1, %eq2
+  %pred = and i1 %a1, %eq3
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      {
+          "cast_ptrtoint_inttoptr",
+          "",
+          "i64 %x",
+          R"(
+  %p = inttoptr i64 %x to ptr
+  %i = ptrtoint ptr %p to i64
+  %pred = icmp eq i64 %i, %x
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      // --- ICmp signed/unsigned & Select ---
+      {
+          "icmp_signed_unsigned_select",
+          "",
+          "i32 %x, i32 %y",
+          R"(
+  %slt = icmp slt i32 %x, %y
+  %sge = icmp sge i32 %x, %y
+  %s_ok = xor i1 %slt, %sge
+  %ugt = icmp ugt i32 %x, %y
+  %ule = icmp ule i32 %x, %y
+  %u_ok = xor i1 %ugt, %ule
+  %sel = select i1 %slt, i32 1, i32 1
+  %sel_ok = icmp eq i32 %sel, 1
+  %a1 = and i1 %s_ok, %u_ok
+  %pred = and i1 %a1, %sel_ok
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      // --- FreezeInst ---
+      {
+          "freeze_defined_value",
+          "",
+          "i32 %x",
+          R"(
+  %fx = freeze i32 %x
+  %pred = icmp eq i32 %fx, %x
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      {
+          "freeze_undef_self_equal",
+          "",
+          "i32 %x",
+          R"(
+  %fu = freeze i32 undef
+  %pred = icmp eq i32 %fu, %fu
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      {
+          "freeze_poison_self_equal",
+          "",
+          "i32 %x",
+          R"(
+  %fp = freeze i32 poison
+  %pred = icmp eq i32 %fp, %fp
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      // --- Scalar Intrinsics: bswap, bitreverse, ctlz, cttz, ctpop, fshl, fshr, smin, smax, umin, umax, abs ---
+      {
+          "intrinsic_bswap_involution",
+          "declare i32 @llvm.bswap.i32(i32)",
+          "i32 %x",
+          R"(
+  %b1 = call i32 @llvm.bswap.i32(i32 %x)
+  %b2 = call i32 @llvm.bswap.i32(i32 %b1)
+  %pred = icmp eq i32 %b2, %x
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      {
+          "intrinsic_bitreverse_involution",
+          "declare i16 @llvm.bitreverse.i16(i16)",
+          "i16 %x",
+          R"(
+  %r1 = call i16 @llvm.bitreverse.i16(i16 %x)
+  %r2 = call i16 @llvm.bitreverse.i16(i16 %r1)
+  %pred = icmp eq i16 %r2, %x
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      {
+          "intrinsic_ctlz_cttz_reverse_relation",
+          "declare i8 @llvm.ctlz.i8(i8, i1)\ndeclare i8 @llvm.cttz.i8(i8, i1)\ndeclare i8 @llvm.bitreverse.i8(i8)",
+          "i8 %x",
+          R"(
+  %rev = call i8 @llvm.bitreverse.i8(i8 %x)
+  %lz = call i8 @llvm.ctlz.i8(i8 %x, i1 false)
+  %tz = call i8 @llvm.cttz.i8(i8 %rev, i1 false)
+  %pred = icmp eq i8 %lz, %tz
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      {
+          "intrinsic_ctpop_complement",
+          "declare i8 @llvm.ctpop.i8(i8)",
+          "i8 %x",
+          R"(
+  %nx = xor i8 %x, -1
+  %p1 = call i8 @llvm.ctpop.i8(i8 %x)
+  %p2 = call i8 @llvm.ctpop.i8(i8 %nx)
+  %sum = add i8 %p1, %p2
+  %pred = icmp eq i8 %sum, 8
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      {
+          "intrinsic_fshl_fshr_rotate_inverse",
+          "declare i16 @llvm.fshl.i16(i16, i16, i16)\ndeclare i16 @llvm.fshr.i16(i16, i16, i16)",
+          "i16 %x, i16 %k",
+          R"(
+  %rl = call i16 @llvm.fshl.i16(i16 %x, i16 %x, i16 %k)
+  %rr = call i16 @llvm.fshr.i16(i16 %rl, i16 %rl, i16 %k)
+  %pred = icmp eq i16 %rr, %x
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      {
+          "intrinsic_smin_smax_umin_umax",
+          "declare i32 @llvm.smin.i32(i32, i32)\ndeclare i32 @llvm.smax.i32(i32, i32)\n"
+          "declare i32 @llvm.umin.i32(i32, i32)\ndeclare i32 @llvm.umax.i32(i32, i32)",
+          "i32 %x, i32 %y",
+          R"(
+  %sn = call i32 @llvm.smin.i32(i32 %x, i32 %y)
+  %sx = call i32 @llvm.smax.i32(i32 %x, i32 %y)
+  %s_le = icmp sle i32 %sn, %sx
+  %un = call i32 @llvm.umin.i32(i32 %x, i32 %y)
+  %ux = call i32 @llvm.umax.i32(i32 %x, i32 %y)
+  %u_le = icmp ule i32 %un, %ux
+  %pred = and i1 %s_le, %u_le
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      {
+          "intrinsic_abs_nonneg_when_not_intmin",
+          "declare i32 @llvm.abs.i32(i32, i1)",
+          "i32 %x",
+          R"(
+  %a = call i32 @llvm.abs.i32(i32 %x, i1 false)
+  %na = sub i32 0, %x
+  %a2 = call i32 @llvm.abs.i32(i32 %na, i1 false)
+  %pred = icmp eq i32 %a, %a2
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      // --- Overflow intrinsics + ExtractValueInst ---
+      {
+          "intrinsic_uadd_with_overflow_flag",
+          "declare {i32, i1} @llvm.uadd.with.overflow.i32(i32, i32)",
+          "i32 %x",
+          R"(
+  %m = and i32 %x, 65535
+  %ov = call {i32, i1} @llvm.uadd.with.overflow.i32(i32 %m, i32 %m)
+  %val = extractvalue {i32, i1} %ov, 0
+  %flg = extractvalue {i32, i1} %ov, 1
+  %v_ok = icmp eq i32 %val, %val
+  %not_flg = xor i1 %flg, true
+  %pred = and i1 %v_ok, %not_flg
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      {
+          "intrinsic_umul_with_overflow_flag",
+          "declare {i32, i1} @llvm.umul.with.overflow.i32(i32, i32)",
+          "i32 %x",
+          R"(
+  %m = and i32 %x, 255
+  %ov = call {i32, i1} @llvm.umul.with.overflow.i32(i32 %m, i32 %m)
+  %flg = extractvalue {i32, i1} %ov, 1
+  %pred = icmp eq i1 %flg, false
+)",
+          ExpectedTruth::AlwaysTrue,
+      },
+      {
+          "intrinsic_smul_with_overflow_flag",
+          "declare {i32, i1} @llvm.smul.with.overflow.i32(i32, i32)",
+          "i32 %x",
+          R"(
+  %m = and i32 %x, 255
+  %ov = call {i32, i1} @llvm.smul.with.overflow.i32(i32 %m, i32 %m)
+  %flg = extractvalue {i32, i1} %ov, 1
+  %pred = icmp eq i1 %flg, true
+)",
+          ExpectedTruth::AlwaysFalse,
+      },
+      // --- UB cases: must fail-closed in BOTH engines ---
+      {
+          "ub_udiv_by_zero",
+          "",
+          "i32 %x",
+          R"(
+  %q = udiv i32 %x, 0
+  %pred = icmp eq i32 %q, -1
+)",
+          ExpectedTruth::NotProvable,
+      },
+      {
+          "ub_sdiv_intmin_neg1",
+          "",
+          "i32 %x",
+          R"(
+  %q = sdiv i32 %x, -1
+  %n = sub i32 0, %x
+  %pred = icmp eq i32 %q, %n
+)",
+          ExpectedTruth::NotProvable,
+      },
+      {
+          "ub_oversized_shift",
+          "",
+          "i32 %x",
+          R"(
+  %s = shl i32 %x, 32
+  %pred = icmp eq i32 %s, 0
+)",
+          ExpectedTruth::NotProvable,
+      },
+      {
+          "ub_ctlz_zero_poison",
+          "declare i8 @llvm.ctlz.i8(i8, i1)",
+          "i8 %x",
+          R"(
+  %lz = call i8 @llvm.ctlz.i8(i8 %x, i1 true)
+  %pred = icmp ule i8 %lz, 8
+)",
+          ExpectedTruth::NotProvable,
+      },
+      {
+          "ub_abs_intmin_poison",
+          "declare i8 @llvm.abs.i8(i8, i1)",
+          "i8 %x",
+          R"(
+  %a = call i8 @llvm.abs.i8(i8 %x, i1 true)
+  %pred = icmp sge i8 %a, 0
+)",
+          ExpectedTruth::NotProvable,
+      },
+      // --- undef / poison ---
+      {
+          "undef_self_cmp",
+          "",
+          "i32 %x",
+          R"(
+  %pred = icmp eq i32 undef, undef
+)",
+          ExpectedTruth::NotProvable,
+      },
+      {
+          "poison_and_zero",
+          "",
+          "i32 %x",
+          R"(
+  %p = and i32 poison, 0
+  %pred = icmp eq i32 %p, 0
+)",
+          ExpectedTruth::NotProvable,
+      },
+      // --- FP / Vector fail-closed ---
+      {
+          "fp_fcmp_oeq_self",
+          "",
+          "float %a",
+          R"(
+  %pred = fcmp oeq float %a, %a
+)",
+          ExpectedTruth::NotProvable,
+      },
+      {
+          "vector_trunc_bitcast",
+          "",
+          "<2 x i32> %v",
+          R"(
+  %t = trunc <2 x i32> %v to <2 x i16>
+  %i = bitcast <2 x i16> %t to i32
+  %pred = icmp eq i32 %i, 0
+)",
+          ExpectedTruth::NotProvable,
+      },
+  };
+
+  karyo::EquivOptions no_fuzz;
+  no_fuzz.fuzz_rounds = 0;
+
+  for (const auto& tc : corpus) {
+    SCOPED_TRACE(tc.name);
+
+    std::string branch_ir = std::string(tc.decls) + "\ndefine i32 @f(" + tc.params + ") {\nentry:\n" + tc.body +
+                            "  br i1 %pred, label %t_bb, label %f_bb\nt_bb:\n  ret i32 1\nf_bb:\n  ret i32 2\n}\n";
+    auto mod_br = karyo::LiftedModule::from_ir(branch_ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod_br, nullptr) << branch_ir;
+
+    std::string pred_ir =
+        std::string(tc.decls) + "\ndefine i1 @f(" + tc.params + ") {\nentry:\n" + tc.body + "  ret i1 %pred\n}\n";
+    auto mod_pred = karyo::LiftedModule::from_ir(pred_ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod_pred, nullptr) << pred_ir;
+
+    std::string true_ir = std::string("define i1 @f(") + tc.params + ") {\nentry:\n  ret i1 true\n}\n";
+    std::string false_ir = std::string("define i1 @f(") + tc.params + ") {\nentry:\n  ret i1 false\n}\n";
+    auto mod_true = karyo::LiftedModule::from_ir(true_ir, karyo::Arch::X86_64);
+    auto mod_false = karyo::LiftedModule::from_ir(false_ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod_true, nullptr);
+    ASSERT_NE(mod_false, nullptr);
+
+    // 1. Evaluate via Z3Translator (verify_equiv)
+    auto eq_true = karyo::Z3Engine::verify_equiv(*mod_pred, *mod_true, no_fuzz);
+    auto eq_false = karyo::Z3Engine::verify_equiv(*mod_pred, *mod_false, no_fuzz);
+    ExpectedTruth translator_truth = ExpectedTruth::NotProvable;
+    if (eq_true.status == karyo::EquivStatus::Proven && eq_true.equivalent) {
+      translator_truth = ExpectedTruth::AlwaysTrue;
+    } else if (eq_false.status == karyo::EquivStatus::Proven && eq_false.equivalent) {
+      translator_truth = ExpectedTruth::AlwaysFalse;
+    }
+
+    // 2. Evaluate via fold_opaque_predicates (eval_cone)
+    uint32_t folded = karyo::Z3Engine::fold_opaque_predicates(*mod_br);
+    ExpectedTruth opaque_truth = ExpectedTruth::NotProvable;
+    if (folded == 1u) {
+      const llvm::Function* F = mod_br->module().getFunction("f");
+      ASSERT_NE(F, nullptr);
+      const auto* br = llvm::dyn_cast<llvm::BranchInst>(F->getEntryBlock().getTerminator());
+      ASSERT_NE(br, nullptr);
+      ASSERT_TRUE(br->isUnconditional());
+      if (br->getSuccessor(0)->getName() == "t_bb") {
+        opaque_truth = ExpectedTruth::AlwaysTrue;
+      } else if (br->getSuccessor(0)->getName() == "f_bb") {
+        opaque_truth = ExpectedTruth::AlwaysFalse;
+      }
+    }
+
+    EXPECT_EQ(translator_truth, tc.expected)
+        << "Z3Translator mismatch: eq_true=" << eq_true.reason << ", eq_false=" << eq_false.reason;
+    EXPECT_EQ(opaque_truth, tc.expected) << "fold_opaque_predicates mismatch (folded=" << folded << ")";
+    EXPECT_EQ(translator_truth, opaque_truth) << "Behavioral parity violation between Z3Translator and eval_cone";
+  }
+}
+
+TEST(Phase3Z3Test, SharedZ3IREvalDirectAPIAndNormalizedEquivalence) {
+  auto mod = karyo::LiftedModule::from_ir(R"(
+declare i16 @llvm.fshl.i16(i16, i16, i16)
+declare i16 @llvm.fshr.i16(i16, i16, i16)
+declare i16 @llvm.bitreverse.i16(i16)
+declare {i16, i1} @llvm.umul.with.overflow.i16(i16, i16)
+
+define i16 @f(i16 %x, i16 %k) {
+entry:
+  %rl = call i16 @llvm.fshl.i16(i16 %x, i16 %x, i16 %k)
+  %rr = call i16 @llvm.fshr.i16(i16 %rl, i16 %rl, i16 %k)
+  %br1 = call i16 @llvm.bitreverse.i16(i16 %rr)
+  %br2 = call i16 @llvm.bitreverse.i16(i16 %br1)
+  %ov = call {i16, i1} @llvm.umul.with.overflow.i16(i16 %br2, i16 1)
+  %val = extractvalue {i16, i1} %ov, 0
+  %flg = extractvalue {i16, i1} %ov, 1
+  %res = select i1 %flg, i16 0, i16 %val
+  ret i16 %res
+}
+)",
+                                          karyo::Arch::X86_64);
+  ASSERT_NE(mod, nullptr);
+  const llvm::Function* F = mod->module().getFunction("f");
+  ASSERT_NE(F, nullptr);
+
+  z3::context ctx;
+  uint64_t sym_id = 0;
+  bool saw_poison = false;
+  bool saw_ub = false;
+  std::unordered_map<const llvm::Value*, z3::expr> env;
+
+  z3::expr sym_x = ctx.bv_const("x", 16);
+  z3::expr sym_k = ctx.bv_const("k", 16);
+  env.emplace(F->getArg(0), sym_x);
+  env.emplace(F->getArg(1), sym_k);
+
+  karyo::Z3IREvalContext eval_ctx{
+      ctx,
+      64,
+      /*eval_operand=*/nullptr,
+      /*fresh_sym=*/
+      [&](const char* prefix, unsigned bw) {
+        std::string nm = std::string(prefix) + "_" + std::to_string(sym_id++);
+        return ctx.bv_const(nm.c_str(), bw);
+      },
+      /*on_ub=*/
+      [&](const z3::expr& defined, const z3::expr& total_res, unsigned bw) {
+        if (!defined.simplify().is_true()) saw_ub = true;
+        std::string nm = "ub_" + std::to_string(sym_id++);
+        return z3::ite(defined, total_res, ctx.bv_const(nm.c_str(), bw));
+      },
+      /*on_poison=*/[&](const llvm::Value*, const std::string&) { saw_poison = true; },
+      /*on_unsound=*/nullptr,
+  };
+  eval_ctx.eval_operand = [&](const llvm::Value* v) -> z3::expr {
+    if (auto it = env.find(v); it != env.end()) return it->second;
+    auto pv = karyo::z3_eval_pure_value(v, eval_ctx);
+    EXPECT_TRUE(pv.ok());
+    return *pv.expr;
+  };
+
+  for (const auto& I : F->getEntryBlock()) {
+    if (llvm::isa<llvm::ReturnInst>(&I)) break;
+    if (I.getType()->isStructTy()) continue;
+    auto res = karyo::z3_eval_pure_instruction(&I, eval_ctx);
+    ASSERT_TRUE(res.ok()) << I.getOpcodeName() << ": " << res.reason;
+    env.emplace(&I, std::move(*res.expr));
+  }
+
+  EXPECT_FALSE(saw_poison);
+  EXPECT_FALSE(saw_ub);
+
+  const auto* ret = llvm::cast<llvm::ReturnInst>(F->getEntryBlock().getTerminator());
+  z3::expr out_expr = eval_ctx.eval_operand(ret->getReturnValue());
+  z3::solver s(ctx);
+  s.add(out_expr != sym_x);
+  EXPECT_EQ(s.check(), z3::unsat) << "Expected lowered expression to equal %x for all inputs";
+
+  // Check wide APInt > 64 bits conversion
+  llvm::APInt wide(128, 0);
+  wide.setBit(127);
+  wide.setBit(0);
+  z3::expr wide_bv = karyo::z3_bv_from_apint(ctx, wide);
+  EXPECT_EQ(wide_bv.get_sort().bv_size(), 128u);
+  z3::solver s_wide(ctx);
+  s_wide.add(wide_bv.extract(127, 127) != ctx.bv_val(1, 1) || wide_bv.extract(0, 0) != ctx.bv_val(1, 1) ||
+             wide_bv.extract(126, 1) != ctx.bv_val(0, 126));
+  EXPECT_EQ(s_wide.check(), z3::unsat);
+
+  // Check fixed_type_bits on scalar, ptr, float, fixed vector, and void
+  auto& lctx = mod->module().getContext();
+  EXPECT_EQ(karyo::z3_fixed_type_bits(llvm::Type::getInt32Ty(lctx), 64), 32u);
+  EXPECT_EQ(karyo::z3_fixed_type_bits(llvm::PointerType::get(lctx, 0), 32), 32u);
+  EXPECT_EQ(karyo::z3_fixed_type_bits(llvm::Type::getFloatTy(lctx), 64), 32u);
+  EXPECT_EQ(karyo::z3_fixed_type_bits(llvm::FixedVectorType::get(llvm::Type::getInt32Ty(lctx), 4), 64), 128u);
+  EXPECT_EQ(karyo::z3_fixed_type_bits(llvm::Type::getVoidTy(lctx), 64), std::nullopt);
 }
