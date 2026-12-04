@@ -689,6 +689,139 @@ def test_max_nodes_truncation_records_all_dropped_nodes_and_seals_with_unexplore
     assert proj_patched.emulate(0x140001000, regs={"rcx": 1}, max_insns=200).final_regs["rax"] == 22
 
 
+def test_call_clobbered_reg_does_not_fold_to_constant_or_collapse_indirect_jump(tmp_path: Path) -> None:
+    """Call-clobbered volatile registers must use an opaque intrinsic (not `freeze poison`) so
+    clone optimization cannot fold them to concrete constants and fabricate closed target sets."""
+
+    def ext_hook(_state: karyo.ConcolicStateProxy, target_va: int):
+        if target_va == 0x140001100:
+            return karyo.CallEffect(symbol_name="ext_clobber_callee", arity=0)
+        return None
+
+    # Case 1: external call clobbers r10, then `rax = target_a + r10; jmp rax`.
+    # r10 is arbitrary after the call, so `jmp rax` must stay unresolved (never collapse to target_a).
+    text1 = bytearray(b"\xCC" * 0x200)
+    entry1 = (
+        b"\x48\x83\xEC\x28"  # sub rsp, 0x28
+        b"\xE8\xF7\x00\x00\x00"  # call 0x140001100
+        b"\x48\xB8" + struct.pack("<Q", 0x140001040)  # mov rax, 0x140001040
+        + b"\x4C\x01\xD0"  # add rax, r10
+        b"\xFF\xE0"  # jmp rax
+    )
+    text1[0 : len(entry1)] = entry1
+    text1[0x40 : 0x4A] = b"\xB8\x11\x11\x00\x00\x48\x83\xC4\x28\xC3"  # mov eax, 0x1111; add rsp, 0x28; ret
+    text1[0x100 : 0x103] = b"\x31\xC0\xC3"  # xor eax, eax; ret
+
+    pe1 = tmp_path / "clobber_unbounded.exe"
+    pe1.write_bytes(build_pe64_three_sections(bytes(text1), b"\x00" * 64, b"\x00" * 0x200))
+    proj1 = karyo.create(pe1, tmp_path / "clobber_unbounded_ws")
+    cfg1 = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000, entry_end_va=0x140001080, custom_call_fn=ext_hook
+        ),
+    )
+    res1 = proj1.explore_concolic(cfg1)
+    ok, err = res1.ir.verify()
+    assert ok, err
+    ir1 = res1.ir.text
+    assert "freeze" not in ir1, f"Clobbered register emitted `freeze poison`:\n{ir1}"
+    assert "@karyo.jump_indirect" in ir1, f"Unbounded indirect jump on clobbered r10 collapsed:\n{ir1}"
+    assert any(u.kind == "jump_indirect" for u in res1.unresolved_sites)
+    assert "4369" not in ir1, f"Bogus target 0x1111 was spuriously devirtualized:\n{ir1}"
+    assert 0x140001040 not in [va for tgts in res1.resolved_indirect.values() for va in tgts]
+
+    # Case 2: external call clobbers r10, then 2-way `cmovne` dispatch based on `test r10, r10`.
+    # Must preserve BOTH targets (0x140001050 and 0x140001060), never collapse to 1 via `freeze poison`.
+    text2 = bytearray(b"\xCC" * 0x200)
+    entry2 = (
+        b"\x48\x83\xEC\x28"  # sub rsp, 0x28
+        b"\xE8\xF7\x00\x00\x00"  # call 0x140001100
+        b"\x48\xB8" + struct.pack("<Q", 0x140001050)  # mov rax, 0x140001050
+        + b"\x48\xBA" + struct.pack("<Q", 0x140001060)  # mov rdx, 0x140001060
+        + b"\x4D\x85\xD2"  # test r10, r10
+        b"\x48\x0F\x45\xC2"  # cmovne rax, rdx
+        b"\xFF\xE0"  # jmp rax
+    )
+    text2[0 : len(entry2)] = entry2
+    text2[0x50 : 0x5A] = b"\xB8\xAA\x00\x00\x00\x48\x83\xC4\x28\xC3"  # mov eax, 0xAA (170); add rsp, 0x28; ret
+    text2[0x60 : 0x6A] = b"\xB8\xBB\x00\x00\x00\x48\x83\xC4\x28\xC3"  # mov eax, 0xBB (187); add rsp, 0x28; ret
+    text2[0x100 : 0x103] = b"\x31\xC0\xC3"  # xor eax, eax; ret
+
+    pe2 = tmp_path / "clobber_twoway.exe"
+    pe2.write_bytes(build_pe64_three_sections(bytes(text2), b"\x00" * 64, b"\x00" * 0x200))
+    proj2 = karyo.create(pe2, tmp_path / "clobber_twoway_ws")
+    cfg2 = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000, entry_end_va=0x140001080, custom_call_fn=ext_hook
+        ),
+    )
+    res2 = proj2.explore_concolic(cfg2)
+    ok, err = res2.ir.verify()
+    assert ok, err
+    ir2 = res2.ir.text
+    assert "freeze" not in ir2, f"Clobbered register emitted `freeze poison`:\n{ir2}"
+    assert "@karyo.intrinsic.clobber_reg" in ir2, f"Expected opaque clobber_reg intrinsic in IR:\n{ir2}"
+    assert res2.vm_exits == 2, f"Expected both branches of clobbered cmovne to survive, got {res2.vm_exits}:\n{ir2}"
+    assert "170" in ir2 and "187" in ir2, f"Expected both 0xAA and 0xBB return values:\n{ir2}"
+
+    # Case 3: indirect call (`call rcx`) clobbers r10, then `rax = target_a + r10; jmp rax`.
+    text3 = bytearray(b"\xCC" * 0x200)
+    entry3 = (
+        b"\x48\x83\xEC\x28"  # sub rsp, 0x28
+        b"\xFF\xD1"  # call rcx
+        b"\x48\xB8" + struct.pack("<Q", 0x140001040)  # mov rax, 0x140001040
+        + b"\x4C\x01\xD0"  # add rax, r10
+        b"\xFF\xE0"  # jmp rax
+    )
+    text3[0 : len(entry3)] = entry3
+    text3[0x40 : 0x4A] = b"\xB8\x22\x22\x00\x00\x48\x83\xC4\x28\xC3"  # mov eax, 0x2222; add rsp, 0x28; ret
+
+    pe3 = tmp_path / "clobber_indcall.exe"
+    pe3.write_bytes(build_pe64_three_sections(bytes(text3), b"\x00" * 64, b"\x00" * 0x200))
+    proj3 = karyo.create(pe3, tmp_path / "clobber_indcall_ws")
+    cfg3 = karyo.ConcolicConfig(entry_va=0x140001000, num_args=1)
+    res3 = proj3.explore_concolic(cfg3)
+    ok, err = res3.ir.verify()
+    assert ok, err
+    ir3 = res3.ir.text
+    assert "freeze" not in ir3, f"Indirect call clobbered register emitted `freeze poison`:\n{ir3}"
+    assert "@karyo.jump_indirect" in ir3, f"Unbounded jump after indirect call collapsed:\n{ir3}"
+    assert "8738" not in ir3, f"Bogus target 0x2222 was spuriously devirtualized:\n{ir3}"
+
+    # Case 4: dead clobbered registers are cleanly DCE'd and binary patching succeeds.
+    text4 = bytearray(b"\xCC" * 0x200)
+    entry4 = (
+        b"\x48\x83\xEC\x28"  # sub rsp, 0x28
+        b"\xE8\xF7\x00\x00\x00"  # call 0x140001100
+        b"\x48\x83\xC0\x01"  # add rax, 1
+        b"\x48\x83\xC4\x28"  # add rsp, 0x28
+        b"\xC3"  # ret
+    )
+    text4[0 : len(entry4)] = entry4
+    text4[0x100 : 0x106] = b"\xB8\x29\x00\x00\x00\xC3"  # mov eax, 41; ret
+
+    pe4 = tmp_path / "clobber_dead.exe"
+    pe4.write_bytes(build_pe64_three_sections(bytes(text4), b"\x00" * 64, b"\x00" * 0x200))
+    proj4 = karyo.create(pe4, tmp_path / "clobber_dead_ws")
+    cfg4 = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000, entry_end_va=0x140001080, custom_call_fn=ext_hook
+        ),
+    )
+    res4 = proj4.explore_concolic(cfg4)
+    ok, err = res4.ir.verify()
+    assert ok, err
+    ir4 = res4.ir.text
+    assert "clobber_reg" not in ir4, f"Dead clobbered register intrinsics were not DCE'd:\n{ir4}"
+    out_pe4 = tmp_path / "clobber_dead_patched.exe"
+    rep4 = proj4.patch_binary(out_pe4, [res4.ir])
+    assert rep4.karyo_section_size > 0
+
+
+
 
 
 

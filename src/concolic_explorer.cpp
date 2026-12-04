@@ -544,7 +544,38 @@ struct SymVal {
   std::array<uint8_t, 16> partial_bytes{};
 };
 
+static bool has_undef_poison_or_freeze(llvm::Value* root) {
+  if (!root) return true;
+  std::unordered_set<llvm::Value*> visited;
+  std::vector<llvm::Value*> stack;
+  stack.push_back(root);
+  constexpr size_t kMaxWalkNodes = 4096;
+  while (!stack.empty()) {
+    llvm::Value* cur = stack.back();
+    stack.pop_back();
+    if (!cur || !visited.insert(cur).second) continue;
+    if (visited.size() > kMaxWalkNodes) return true;
+    if (llvm::isa<llvm::UndefValue>(cur) || llvm::isa<llvm::PoisonValue>(cur) || llvm::isa<llvm::FreezeInst>(cur)) {
+      return true;
+    }
+    if (auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
+      if (llvm::isa<llvm::CallBase>(inst)) continue;
+      for (llvm::Value* op : inst->operands()) {
+        if (op && !llvm::isa<llvm::BasicBlock>(op) && !llvm::isa<llvm::MetadataAsValue>(op)) {
+          stack.push_back(op);
+        }
+      }
+    } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
+      for (llvm::Value* op : ce->operands()) {
+        if (op) stack.push_back(op);
+      }
+    }
+  }
+  return false;
+}
+
 static bool collect_finite_targets_from_val(llvm::Value* v, std::vector<VA>& out) {
+  if (!v || has_undef_poison_or_freeze(v)) return false;
   // Try exact lockstep boolean-domain cone evaluation first (handles correlated
   // scalar & `<2 x iN>` arithmetic/select dispatchers in <1ms without Cartesian over-approximation).
   if (auto cone = eval_boolean_domain_cone(v, /*strict_01=*/true, /*max_leaves=*/14)) {
@@ -3107,7 +3138,9 @@ class ExplorerSession {
     }
 
     // Store return value in RAX/EAX and clobber volatile caller-saved GPRs in both concrete state
-    // and `%karyo_regs` so LLVM SROA never forwards stale pre-call values.
+    // and `%karyo_regs` using unique opaque clobber intrinsics so SROA/SCCP/InstCombine cannot
+    // forward stale pre-call values or fold clobbered registers to concrete constants.
+    const uint64_t clobber_site_id = next_clobber_site_id_++;
     auto mark_sym_reg = [&](const char* rname) {
       auto it = reg_by_name_.find(rname);
       if (it == reg_by_name_.end()) return;
@@ -3116,8 +3149,7 @@ class ExplorerSession {
       s.st.reg_known.mark(off, sz, false);
       invalidate_reg_cache(s, off, sz);
       if (sz > 0 && sz <= 16) {
-        auto* clob_ty = llvm::Type::getIntNTy(*ctx_, sz * 8);
-        ir.CreateStore(ir.CreateFreeze(llvm::PoisonValue::get(clob_ty)),
+        ir.CreateStore(emit_clobber_reg_value(off, sz, clobber_site_id, ir),
                        ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
       }
     };
@@ -3252,6 +3284,7 @@ class ExplorerSession {
     clobber_pointer_memory(s.st, ptr_args);
     s.mem_ssa_cache.clear();
 
+    const uint64_t clobber_site_id = next_clobber_site_id_++;
     auto mark_sym_reg = [&](const char* rname) {
       auto it = reg_by_name_.find(rname);
       if (it == reg_by_name_.end()) return;
@@ -3260,8 +3293,7 @@ class ExplorerSession {
       s.st.reg_known.mark(off, sz, false);
       invalidate_reg_cache(s, off, sz);
       if (sz > 0 && sz <= 16) {
-        auto* clob_ty = llvm::Type::getIntNTy(*ctx_, sz * 8);
-        ir.CreateStore(ir.CreateFreeze(llvm::PoisonValue::get(clob_ty)),
+        ir.CreateStore(emit_clobber_reg_value(off, sz, clobber_site_id, ir),
                        ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
       }
     };
@@ -6450,7 +6482,22 @@ class ExplorerSession {
     std::string base_bb_name{};
     std::unordered_set<VA> forced_cases{};
   };
+  llvm::Value* emit_clobber_reg_value(uint32_t reg_off, uint32_t sz, uint64_t clobber_site_id, llvm::IRBuilder<>& ir) {
+    unsigned bits = sz * 8;
+    auto* clob_ty = llvm::Type::getIntNTy(*ctx_, bits);
+    std::string fn_name = "karyo.intrinsic.clobber_reg.i" + std::to_string(bits);
+    auto* fn_ty = llvm::FunctionType::get(clob_ty, {ir.getInt32Ty(), ir.getInt64Ty()}, false);
+    auto fn_cal = mod_->getOrInsertFunction(fn_name, fn_ty);
+    if (auto* fdecl = llvm::dyn_cast<llvm::Function>(fn_cal.getCallee())) {
+      fdecl->setDoesNotAccessMemory();
+      fdecl->setDoesNotThrow();
+      fdecl->setWillReturn();
+    }
+    return ir.CreateCall(fn_cal, {ir.getInt32(reg_off), ir.getInt64(clobber_site_id)});
+  }
+
   uint64_t next_site_id_ = 1;
+  uint64_t next_clobber_site_id_ = 1;
   std::unordered_map<uint64_t, std::string> site_id_to_bname_;
   std::unordered_map<std::string, JumpIndirectSite> indirect_sites_;
   std::unordered_set<std::string> opt_resolved_sentinel_sites_;

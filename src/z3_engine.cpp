@@ -685,7 +685,8 @@ bool may_alias_target_write(const llvm::Function& F, VA load_va, uint64_t load_b
         if (cb->doesNotAccessMemory() || cb->onlyReadsMemory()) continue;
         if (const auto* callee = cb->getCalledFunction()) {
           llvm::StringRef cname = callee->getName();
-          if (cname == "karyo.jump_indirect" || cname.starts_with("karyo.intrinsic.entry_reg")) {
+          if (cname == "karyo.jump_indirect" || cname.starts_with("karyo.intrinsic.entry_reg") ||
+              cname.starts_with("karyo.intrinsic.clobber_reg")) {
             continue;
           }
         }
@@ -1583,6 +1584,7 @@ class Z3Translator {
               }
 
               const bool is_pure_external_uf = cname.starts_with("karyo.intrinsic.entry_reg") ||
+                                               cname.starts_with("karyo.intrinsic.clobber_reg") ||
                                                (callee->isDeclaration() && callee->doesNotAccessMemory());
               if (!is_pure_external_uf) {
                 if (!callee->isDeclaration()) {
