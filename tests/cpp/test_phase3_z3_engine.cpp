@@ -274,3 +274,428 @@ f:
   uint32_t folded_poison = karyo::Z3Engine::fold_opaque_predicates(*mod_poison_cmp);
   EXPECT_EQ(folded_poison, 0u) << mod_poison_cmp->to_ir_string();
 }
+
+TEST(Phase3Z3Test, VerifyEquivRejectsUBDivRemAndOversizedShiftSemantics) {
+  auto make_mod = [](const char* ir) {
+    auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(m, nullptr) << ir;
+    return m;
+  };
+
+  // 1. udiv %x, 0 vs ret -1 (Z3 total udiv returns all-ones on div-by-zero)
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  %q = udiv i32 %x, 0
+  ret i32 %q
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  ret i32 -1
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+
+  // 2. urem %x, 0 vs ret %x (Z3 total urem returns %x on div-by-zero)
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  %r = urem i32 %x, 0
+  ret i32 %r
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  ret i32 %x
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+
+  // 3. sdiv %rcx, -1 vs sub 0, %rcx (diverges on INT_MIN / -1 UB in both concrete and Z3)
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %rcx) {
+entry:
+  %q = sdiv i32 %rcx, -1
+  ret i32 %q
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %rcx) {
+entry:
+  %n = sub i32 0, %rcx
+  ret i32 %n
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+
+  // 4. srem %rcx, -1 vs ret 0 (diverges on INT_MIN % -1 UB in both concrete and Z3)
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %rcx) {
+entry:
+  %r = srem i32 %rcx, -1
+  ret i32 %r
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %rcx) {
+entry:
+  ret i32 0
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+
+  // 4b. sdiv with non-register arg name (fuzzing skips edge values, Z3 still catches INT_MIN / -1)
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  %q = sdiv i32 %x, -1
+  ret i32 %q
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  %n = sub i32 0, %x
+  ret i32 %n
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
+  }
+
+  // 5. shl %x, 32 vs ret 0
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  %s = shl i32 %x, 32
+  ret i32 %s
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  ret i32 0
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+
+  // 6. lshr %x, 32 vs ret 0
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  %s = lshr i32 %x, 32
+  ret i32 %s
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  ret i32 0
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+
+  // 7. ashr %x, 32 vs ashr %x, 31
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  %s = ashr i32 %x, 32
+  ret i32 %s
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  %s = ashr i32 %x, 31
+  ret i32 %s
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+
+  // 8. Dead/unused udiv-by-zero is still immediate UB in LLVM IR
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  %dead = udiv i32 %x, 0
+  ret i32 0
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %x) {
+entry:
+  ret i32 0
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed);
+  }
+}
+
+TEST(Phase3Z3Test, VerifyEquivProvesGuardedDivAndMaskedShift) {
+  auto make_mod = [](const char* ir) {
+    auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(m, nullptr) << ir;
+    return m;
+  };
+
+  // Guarded unsigned division: `if (y != 0) return x / y; else return 0;`
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %x, i32 %y) {
+entry:
+  %nz = icmp ne i32 %y, 0
+  br i1 %nz, label %div_bb, label %zero_bb
+div_bb:
+  %q = udiv i32 %x, %y
+  ret i32 %q
+zero_bb:
+  ret i32 0
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %x, i32 %y) {
+entry:
+  %z = icmp eq i32 %y, 0
+  br i1 %z, label %zero_bb, label %div_bb
+div_bb:
+  %q = udiv i32 %x, %y
+  ret i32 %q
+zero_bb:
+  ret i32 0
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_TRUE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
+    EXPECT_TRUE(res.fuzz_passed);
+  }
+
+  // Guarded signed division excluding both `y == 0` and `INT_MIN / -1`
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %x, i32 %y) {
+entry:
+  %nz = icmp ne i32 %y, 0
+  %is_min = icmp eq i32 %x, -2147483648
+  %is_neg1 = icmp eq i32 %y, -1
+  %ov = and i1 %is_min, %is_neg1
+  %no_ov = xor i1 %ov, true
+  %ok = and i1 %nz, %no_ov
+  br i1 %ok, label %div_bb, label %zero_bb
+div_bb:
+  %q = sdiv i32 %x, %y
+  ret i32 %q
+zero_bb:
+  ret i32 0
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %x, i32 %y) {
+entry:
+  %nz = icmp ne i32 %y, 0
+  br i1 %nz, label %check_ov, label %zero_bb
+check_ov:
+  %is_min = icmp eq i32 %x, -2147483648
+  %is_neg1 = icmp eq i32 %y, -1
+  %ov = and i1 %is_min, %is_neg1
+  br i1 %ov, label %zero_bb, label %div_bb
+div_bb:
+  %q = sdiv i32 %x, %y
+  ret i32 %q
+zero_bb:
+  ret i32 0
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_TRUE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
+    EXPECT_TRUE(res.fuzz_passed);
+  }
+
+  // Masked shift: `shl i32 %x, (and i32 %s, 31)` is always in [0, 31]
+  {
+    auto mod_a = make_mod(R"(
+define i32 @f(i32 %x, i32 %s) {
+entry:
+  %m = and i32 %s, 31
+  %r = shl i32 %x, %m
+  ret i32 %r
+}
+)");
+    auto mod_b = make_mod(R"(
+define i32 @f(i32 %x, i32 %s) {
+entry:
+  %m = urem i32 %s, 32
+  %r = shl i32 %x, %m
+  ret i32 %r
+}
+)");
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_TRUE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
+    EXPECT_TRUE(res.fuzz_passed);
+  }
+}
+
+TEST(Phase3Z3Test, FoldOpaquePredicatesRejectsUBDivRemAndOversizedShifts) {
+  auto check_no_fold = [](const char* ir) {
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr) << ir;
+    uint32_t folded = karyo::Z3Engine::fold_opaque_predicates(*mod);
+    EXPECT_EQ(folded, 0u) << mod->to_ir_string();
+  };
+
+  // udiv by 0 == -1 must NOT fold to true
+  check_no_fold(R"(
+define i32 @f(i32 %x) {
+entry:
+  %q = udiv i32 %x, 0
+  %c = icmp eq i32 %q, -1
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)");
+
+  // sdiv %x, -1 == -%x must NOT fold to true (INT_MIN / -1 is UB)
+  check_no_fold(R"(
+define i32 @f(i32 %x) {
+entry:
+  %q = sdiv i32 %x, -1
+  %n = sub i32 0, %x
+  %c = icmp eq i32 %q, %n
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)");
+
+  // shl %x, 32 == 0 must NOT fold to true
+  check_no_fold(R"(
+define i32 @f(i32 %x) {
+entry:
+  %s = shl i32 %x, 32
+  %c = icmp eq i32 %s, 0
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)");
+
+  // lshr %x, 32 == 0 must NOT fold to true
+  check_no_fold(R"(
+define i32 @f(i32 %x) {
+entry:
+  %s = lshr i32 %x, 32
+  %c = icmp eq i32 %s, 0
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)");
+
+  // ashr %x, 32 == ashr %x, 31 must NOT fold to true
+  check_no_fold(R"(
+define i32 @f(i32 %x) {
+entry:
+  %s1 = ashr i32 %x, 32
+  %s2 = ashr i32 %x, 31
+  %c = icmp eq i32 %s1, %s2
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)");
+
+  // Poison from oversized shift masked with `& 0` must still NOT fold to true
+  check_no_fold(R"(
+define i32 @f(i32 %x) {
+entry:
+  %s = shl i32 %x, 32
+  %z = and i32 %s, 0
+  %c = icmp eq i32 %z, 0
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+)");
+
+  // Guarded division inside `y != 0` branch MUST still fold valid opaque predicates
+  auto mod_guarded = karyo::LiftedModule::from_ir(R"(
+define i32 @f(i32 %x, i32 %y) {
+entry:
+  %nz = icmp ne i32 %y, 0
+  br i1 %nz, label %div_bb, label %zero_bb
+div_bb:
+  %q = udiv i32 %x, %y
+  %z = xor i32 %q, %q
+  %c = icmp eq i32 %z, 0
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+zero_bb:
+  ret i32 0
+}
+)",
+                                                  karyo::Arch::X86_64);
+  ASSERT_NE(mod_guarded, nullptr);
+  uint32_t folded_guarded = karyo::Z3Engine::fold_opaque_predicates(*mod_guarded);
+  EXPECT_EQ(folded_guarded, 1u) << mod_guarded->to_ir_string();
+}

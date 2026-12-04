@@ -282,13 +282,16 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
             env[&I] = a->srem(*b);
             break;
           case llvm::Instruction::Shl:
-            env[&I] = eval_pcode_shl(*a, *b);
+            if (!is_shift_count_defined(*b, a->getBitWidth())) return res;
+            env[&I] = a->shl(static_cast<unsigned>(b->getLimitedValue(a->getBitWidth())));
             break;
           case llvm::Instruction::LShr:
-            env[&I] = eval_pcode_lshr(*a, *b);
+            if (!is_shift_count_defined(*b, a->getBitWidth())) return res;
+            env[&I] = a->lshr(static_cast<unsigned>(b->getLimitedValue(a->getBitWidth())));
             break;
           case llvm::Instruction::AShr:
-            env[&I] = eval_pcode_ashr(*a, *b);
+            if (!is_shift_count_defined(*b, a->getBitWidth())) return res;
+            env[&I] = a->ashr(static_cast<unsigned>(b->getLimitedValue(a->getBitWidth())));
             break;
           case llvm::Instruction::And:
             env[&I] = *a & *b;
@@ -476,6 +479,7 @@ struct SymFunctionResult {
   z3::expr ram_mem;
   z3::expr returned;
   z3::expr truncated;
+  z3::expr ub_triggered;
   bool sound = true;
   std::string unsound_reason;
   std::map<size_t, z3::expr> state_out;
@@ -493,7 +497,11 @@ struct SymFunctionResult {
   std::vector<IndirectJumpSite> indirect_jumps;
 
   explicit SymFunctionResult(z3::context& c)
-      : ret_expr(c), ram_mem(c), returned(c.bool_val(false)), truncated(c.bool_val(false)) {}
+      : ret_expr(c),
+        ram_mem(c),
+        returned(c.bool_val(false)),
+        truncated(c.bool_val(false)),
+        ub_triggered(c.bool_val(false)) {}
 };
 
 class Z3Translator {
@@ -943,6 +951,14 @@ class Z3Translator {
             z3::expr a = eval_value(st, bo->getOperand(0));
             z3::expr b = eval_value(st, bo->getOperand(1));
             unsigned bw = a.get_sort().bv_size();
+            auto record_ub_op = [&](const z3::expr& defined, const z3::expr& total_res) -> z3::expr {
+              z3::expr ub_cond = (st.reach && !defined).simplify();
+              if (!ub_cond.is_false()) {
+                out.ub_triggered = (out.ub_triggered || ub_cond).simplify();
+              }
+              std::string nm = "ub_" + std::to_string(next_undef_id_++);
+              return z3::ite(defined, total_res, ctx_.bv_const(nm.c_str(), bw));
+            };
             z3::expr r(ctx_);
             switch (bo->getOpcode()) {
               case llvm::Instruction::Add:
@@ -955,25 +971,33 @@ class Z3Translator {
                 r = a * b;
                 break;
               case llvm::Instruction::UDiv:
-                r = z3::udiv(a, b);
+                r = record_ub_op(b != ctx_.bv_val(0, bw), z3::udiv(a, b));
                 break;
-              case llvm::Instruction::SDiv:
-                r = a / b;
+              case llvm::Instruction::SDiv: {
+                z3::expr smin = bv_from_apint(llvm::APInt::getSignedMinValue(bw));
+                z3::expr neg1 = bv_from_apint(llvm::APInt::getAllOnes(bw));
+                z3::expr defined = (b != ctx_.bv_val(0, bw)) && !(a == smin && b == neg1);
+                r = record_ub_op(defined, a / b);
                 break;
+              }
               case llvm::Instruction::URem:
-                r = z3::urem(a, b);
+                r = record_ub_op(b != ctx_.bv_val(0, bw), z3::urem(a, b));
                 break;
-              case llvm::Instruction::SRem:
-                r = z3::srem(a, b);
+              case llvm::Instruction::SRem: {
+                z3::expr smin = bv_from_apint(llvm::APInt::getSignedMinValue(bw));
+                z3::expr neg1 = bv_from_apint(llvm::APInt::getAllOnes(bw));
+                z3::expr defined = (b != ctx_.bv_val(0, bw)) && !(a == smin && b == neg1);
+                r = record_ub_op(defined, z3::srem(a, b));
                 break;
+              }
               case llvm::Instruction::Shl:
-                r = z3::ite(z3::uge(b, ctx_.bv_val(bw, bw)), ctx_.bv_val(0, bw), z3::shl(a, b));
+                r = record_ub_op(z3::ult(b, bv_from_apint(llvm::APInt(bw, bw))), z3::shl(a, b));
                 break;
               case llvm::Instruction::LShr:
-                r = z3::ite(z3::uge(b, ctx_.bv_val(bw, bw)), ctx_.bv_val(0, bw), z3::lshr(a, b));
+                r = record_ub_op(z3::ult(b, bv_from_apint(llvm::APInt(bw, bw))), z3::lshr(a, b));
                 break;
               case llvm::Instruction::AShr:
-                r = z3::ite(z3::uge(b, ctx_.bv_val(bw, bw)), z3::ashr(a, ctx_.bv_val(bw - 1, bw)), z3::ashr(a, b));
+                r = record_ub_op(z3::ult(b, bv_from_apint(llvm::APInt(bw, bw))), z3::ashr(a, b));
                 break;
               case llvm::Instruction::And:
                 r = a & b;
@@ -1481,6 +1505,19 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
     }
   }
 
+  if (!sa.ub_triggered.is_false() || !sb.ub_triggered.is_false()) {
+    solver.push();
+    solver.add(sa.ub_triggered || sb.ub_triggered);
+    auto ub_res = solver.check();
+    solver.pop();
+    if (ub_res != z3::unsat) {
+      result.status = EquivStatus::Unknown;
+      result.equivalent = false;
+      result.reason = "Undefined behavior (division/remainder/shift) is reachable; cannot prove equivalence";
+      return result;
+    }
+  }
+
   z3::expr ret_a = sa.ret_expr;
   z3::expr ret_b = sb.ret_expr;
   unsigned bwa = ret_a.get_sort().bv_size();
@@ -1582,6 +1619,8 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
   std::unordered_map<const llvm::Value*, z3::expr> cone_memo;
   std::vector<z3::expr> phi_invariants;
   std::unordered_set<const llvm::PHINode*> constrained_phis;
+  z3::expr cone_ub = ctx.bool_val(false);
+  bool track_ub = false;
 
   std::function<z3::expr(const llvm::Value*, int)> eval_cone = [&](const llvm::Value* v, int depth) -> z3::expr {
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
@@ -1668,6 +1707,16 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
       z3::expr a = eval_cone(bo->getOperand(0), depth + 1);
       z3::expr b = eval_cone(bo->getOperand(1), depth + 1);
       unsigned bw = a.get_sort().bv_size();
+      auto eval_ub_op = [&](const z3::expr& defined, const z3::expr& total_res) -> z3::expr {
+        if (track_ub) {
+          z3::expr neg_def = (!defined).simplify();
+          if (!neg_def.is_false()) {
+            cone_ub = (cone_ub || neg_def).simplify();
+          }
+        }
+        std::string nm = "op_ub_" + std::to_string(next_sym_id++);
+        return z3::ite(defined, total_res, ctx.bv_const(nm.c_str(), bw));
+      };
       z3::expr r(ctx);
       switch (bo->getOpcode()) {
         case llvm::Instruction::Add:
@@ -1680,25 +1729,33 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
           r = a * b;
           break;
         case llvm::Instruction::UDiv:
-          r = z3::udiv(a, b);
+          r = eval_ub_op(b != ctx.bv_val(0, bw), z3::udiv(a, b));
           break;
-        case llvm::Instruction::SDiv:
-          r = a / b;
+        case llvm::Instruction::SDiv: {
+          z3::expr smin = bv_from_ap(llvm::APInt::getSignedMinValue(bw));
+          z3::expr neg1 = bv_from_ap(llvm::APInt::getAllOnes(bw));
+          z3::expr defined = (b != ctx.bv_val(0, bw)) && !(a == smin && b == neg1);
+          r = eval_ub_op(defined, a / b);
           break;
+        }
         case llvm::Instruction::URem:
-          r = z3::urem(a, b);
+          r = eval_ub_op(b != ctx.bv_val(0, bw), z3::urem(a, b));
           break;
-        case llvm::Instruction::SRem:
-          r = z3::srem(a, b);
+        case llvm::Instruction::SRem: {
+          z3::expr smin = bv_from_ap(llvm::APInt::getSignedMinValue(bw));
+          z3::expr neg1 = bv_from_ap(llvm::APInt::getAllOnes(bw));
+          z3::expr defined = (b != ctx.bv_val(0, bw)) && !(a == smin && b == neg1);
+          r = eval_ub_op(defined, z3::srem(a, b));
           break;
+        }
         case llvm::Instruction::Shl:
-          r = z3::ite(z3::uge(b, ctx.bv_val(bw, bw)), ctx.bv_val(0, bw), z3::shl(a, b));
+          r = eval_ub_op(z3::ult(b, bv_from_ap(llvm::APInt(bw, bw))), z3::shl(a, b));
           break;
         case llvm::Instruction::LShr:
-          r = z3::ite(z3::uge(b, ctx.bv_val(bw, bw)), ctx.bv_val(0, bw), z3::lshr(a, b));
+          r = eval_ub_op(z3::ult(b, bv_from_ap(llvm::APInt(bw, bw))), z3::lshr(a, b));
           break;
         case llvm::Instruction::AShr:
-          r = z3::ite(z3::uge(b, ctx.bv_val(bw, bw)), z3::ashr(a, ctx.bv_val(bw - 1, bw)), z3::ashr(a, b));
+          r = eval_ub_op(z3::ult(b, bv_from_ap(llvm::APInt(bw, bw))), z3::ashr(a, b));
           break;
         case llvm::Instruction::And:
           r = a & b;
@@ -1868,8 +1925,11 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
     constrained_phis.clear();
     cone_memo.clear();
     saw_poison = false;
+    cone_ub = ctx.bool_val(false);
+    track_ub = true;
 
     z3::expr cond_bv = eval_cone(br->getCondition(), 0);
+    track_ub = false;
     if (saw_poison) continue;
     z3::expr cond = (cond_bv == ctx.bv_val(1, 1)).simplify();
 
@@ -1912,6 +1972,14 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
       s_reach.set(p);
       s_reach.add(reach);
       if (s_reach.check() != z3::sat) continue;
+    }
+
+    // Refuse to fold if UB (div/rem/shift) is reachable in the condition cone under `reach`
+    if (!cone_ub.is_false()) {
+      z3::solver s_ub(ctx);
+      s_ub.set(p);
+      s_ub.add(reach && cone_ub);
+      if (s_ub.check() != z3::unsat) continue;
     }
 
     // Check if `cond == false` is UNSAT under `reach` -> AlwaysTrue!
@@ -2076,6 +2144,16 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
     trunc_s.set(tp);
     trunc_s.add(sym.truncated);
     if (trunc_s.check() != z3::unsat) {
+      sym_complete_base = false;
+    }
+  }
+  if (sym_complete_base && !sym.ub_triggered.is_false()) {
+    z3::solver ub_s(ctx);
+    z3::params up(ctx);
+    up.set("timeout", std::max<uint32_t>(1u, timeout_ms));
+    ub_s.set(up);
+    ub_s.add(sym.ub_triggered);
+    if (ub_s.check() != z3::unsat) {
       sym_complete_base = false;
     }
   }
