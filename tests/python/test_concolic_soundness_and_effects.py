@@ -5,6 +5,8 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
+import pytest
+
 import karyo
 from test_phase4_vm_devirt_e2e import build_pe64_three_sections
 
@@ -548,6 +550,144 @@ def test_rep_stosb_on_const_initialized_stack_invalidates_concrete_overlay(tmp_p
         assert orig.halted_cleanly
         assert patched.halted_cleanly
         assert patched.final_regs["rax"] == orig.final_regs["rax"], f"mismatch for count={count}"
+
+
+def test_cap_leaf_unexplored_is_noreturn_unreachable_and_rejected_by_codegen(tmp_path: Path) -> None:
+    """Cap leaves must emit a noreturn `@karyo.intrinsic.unexplored` + `unreachable` (never `ret 0`),
+    must survive `-O2` / `dce,adce,simplifycfg`, and must be rejected by COFF codegen and PE patching."""
+    # Entry at 0x140001000:
+    #   test rcx, rcx        ; 48 85 C9           (3 -> 0x1003)
+    #   jz fast_ret          ; 74 0F              (2 -> 0x1005, target 0x1014)
+    #   xor eax, eax         ; 31 C0              (2 -> 0x1007)
+    #   mov edx, 20          ; BA 14 00 00 00     (5 -> 0x100C)
+    # L (0x14000100c):
+    #   add eax, 3           ; 83 C0 03           (3 -> 0x100F)
+    #   dec edx              ; FF CA              (2 -> 0x1011)
+    #   jnz L                ; 75 F9              (2 -> 0x1013)
+    #   ret                  ; C3                 (1 -> 0x1014)
+    # fast_ret (0x140001014):
+    #   mov eax, 42          ; B8 2A 00 00 00
+    #   ret                  ; C3
+    code = (
+        b"\x48\x85\xC9"
+        b"\x74\x0F"
+        b"\x31\xC0"
+        b"\xBA\x14\x00\x00\x00"
+        b"\x83\xC0\x03"
+        b"\xFF\xCA"
+        b"\x75\xF9"
+        b"\xC3"
+        b"\xB8\x2A\x00\x00\x00"
+        b"\xC3"
+    )
+    text = bytearray(0x200)
+    text[: len(code)] = code
+
+    pe_path = tmp_path / "split_cap.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "split_cap_ws")
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        num_args=1,
+        max_node_revisits=0,
+        optimize=True,
+    )
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+    assert res.revisit_cap_hits >= 1
+    assert any(u.kind == "revisit_cap" for u in res.unresolved_sites), (
+        f"Expected revisit_cap leaf in unresolved_sites, got {res.unresolved_sites}"
+    )
+
+    # Run aggressive LLVM optimization passes to prove the marker cannot be DCE'd into `ret 0`
+    res.ir.run_passes("default<O2>")
+    res.ir.run_passes("function(dce,adce,simplifycfg)")
+    ir_txt = res.ir.text
+    assert "@karyo.intrinsic.unexplored" in ir_txt, f"Marker was deleted by LLVM opt:\n{ir_txt}"
+    assert "noreturn" in ir_txt, f"Expected noreturn attribute on unexplored marker:\n{ir_txt}"
+    assert "unreachable" in ir_txt, f"Expected unreachable terminator after unexplored marker:\n{ir_txt}"
+    assert "ret i64 0" not in ir_txt, f"Cap leaf silently turned into ret 0:\n{ir_txt}"
+
+    # Downstream codegen and PE patching must refuse incomplete IR containing unexplored leaves
+    with pytest.raises(RuntimeError, match="karyo\\.intrinsic\\.unexplored"):
+        res.ir.emit_coff()
+    with pytest.raises(RuntimeError, match="karyo\\.intrinsic\\.unexplored"):
+        proj.patch_binary(tmp_path / "split_cap_patched.exe", [res.ir])
+
+
+def test_max_nodes_truncation_records_all_dropped_nodes_and_seals_with_unexplored(tmp_path: Path) -> None:
+    """When `max_nodes` truncates exploration with multiple pending worklist nodes, ALL dropped
+    nodes must be recorded in `unresolved_sites`, pending edges must be sealed with noreturn
+    `@karyo.intrinsic.unexplored` + `unreachable` (never `ret 0`), and resuming with a higher
+    cap must complete cleanly and allow patching."""
+    # Entry at 0x140001000:
+    #   test rcx, 1          ; 48 F7 C1 01 00 00 00  (7 bytes -> next 0x140001007)
+    #   jnz branch_b         ; 75 07                 (2 bytes -> fallthrough 0x140001009, target 0x140001010)
+    # branch_a (0x140001009):
+    #   mov eax, 11          ; B8 0B 00 00 00
+    #   ret                  ; C3
+    #   nop                  ; 90
+    # branch_b (0x140001010):
+    #   mov eax, 22          ; B8 16 00 00 00
+    #   ret                  ; C3
+    code = (
+        b"\x48\xF7\xC1\x01\x00\x00\x00"
+        b"\x75\x07"
+        b"\xB8\x0B\x00\x00\x00\xC3\x90"
+        b"\xB8\x16\x00\x00\x00\xC3"
+    )
+    text = bytearray(0x200)
+    text[: len(code)] = code
+
+    pe_path = tmp_path / "max_nodes.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "max_nodes_ws")
+
+    cfg_trunc = karyo.ConcolicConfig(entry_va=0x140001000, num_args=1, max_nodes=1, optimize=True)
+    res_trunc = proj.explore_concolic(cfg_trunc)
+    ok, err = res_trunc.ir.verify()
+    assert ok, err
+    assert res_trunc.max_nodes_hits >= 1
+
+    dropped = [u for u in res_trunc.unresolved_sites if u.kind == "max_nodes_cap"]
+    dropped_vas = {u.block_va for u in dropped}
+    assert {0x140001009, 0x140001010}.issubset(dropped_vas), (
+        f"Expected both truncated branches in unresolved_sites, got {dropped}"
+    )
+
+    res_trunc.ir.run_passes("default<O2>")
+    ir_txt = res_trunc.ir.text
+    assert "@karyo.intrinsic.unexplored" in ir_txt, f"Truncated leaves missing unexplored marker:\n{ir_txt}"
+    assert "unreachable" in ir_txt, f"Expected unreachable terminator for truncated leaves:\n{ir_txt}"
+    assert "ret i64 0" not in ir_txt, f"Truncated leaf silently turned into ret 0:\n{ir_txt}"
+
+    with pytest.raises(RuntimeError, match="karyo\\.intrinsic\\.unexplored"):
+        res_trunc.ir.emit_coff()
+    with pytest.raises(RuntimeError, match="karyo\\.intrinsic\\.unexplored"):
+        proj.patch_binary(tmp_path / "max_nodes_trunc_patched.exe", [res_trunc.ir])
+
+    # Resuming with a sufficient `max_nodes` cap must complete both branches cleanly
+    cfg_full = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        num_args=1,
+        max_nodes=16,
+        optimize=True,
+        resume_from=res_trunc,
+    )
+    res_full = proj.explore_concolic(cfg_full)
+    ok2, err2 = res_full.ir.verify()
+    assert ok2, err2
+    assert not any(u.kind == "max_nodes_cap" for u in res_full.unresolved_sites)
+    assert "@karyo.intrinsic.unexplored" not in res_full.ir.text
+
+    out_pe = tmp_path / "max_nodes_full_patched.exe"
+    proj.patch_binary(out_pe, [res_full.ir])
+    proj_patched = karyo.create(out_pe, tmp_path / "max_nodes_full_ver_ws")
+    assert proj_patched.emulate(0x140001000, regs={"rcx": 0}, max_insns=200).final_regs["rax"] == 11
+    assert proj_patched.emulate(0x140001000, regs={"rcx": 1}, max_insns=200).final_regs["rax"] == 22
+
 
 
 

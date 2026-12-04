@@ -1171,7 +1171,6 @@ class ExplorerSession {
  private:
   void drain_worklist_only() {
     max_nodes_unresolved_.clear();
-    auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
     while (!worklist_.empty() && rep_.nodes_emitted < opts_.max_nodes) {
       NodeKey nk = worklist_.front();
       worklist_.pop_front();
@@ -1181,17 +1180,32 @@ class ExplorerSession {
     }
     if (!worklist_.empty() && rep_.nodes_emitted >= opts_.max_nodes) {
       ++rep_.max_nodes_hits;
-      max_nodes_unresolved_.push_back(
-          ConcolicUnresolvedSite{worklist_.front().addr, worklist_.front().vpc, "max_nodes_cap"});
+      for (const NodeKey& nk : worklist_) {
+        max_nodes_unresolved_.push_back(ConcolicUnresolvedSite{nk.addr, nk.vpc, "max_nodes_cap"});
+        if (auto it = node_bb_.find(nk); it != node_bb_.end() && !it->second->getTerminator()) {
+          llvm::IRBuilder<> tb(it->second);
+          emit_unexplored_terminator(nk.addr, tb);
+        }
+      }
     }
     rep_.unique_vstates = static_cast<uint32_t>(seen_vpcs_.size());
 
-    // Seal any unvisited placeholder blocks if `max_nodes` truncated exploration
+    // Seal any remaining unvisited placeholder blocks with a non-returning unexplored marker.
     for (auto& BB : *out_fn_) {
       if (!BB.getTerminator()) {
+        VA bb_va = 0;
+        for (const auto& [nk, nbb] : node_bb_) {
+          if (nbb == &BB) {
+            bb_va = nk.addr;
+            break;
+          }
+        }
         llvm::IRBuilder<> tb(&BB);
-        tb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
+        emit_unexplored_terminator(bb_va, tb);
       }
+    }
+    if (auto* unexp = mod_->getFunction("karyo.intrinsic.unexplored"); unexp && unexp->use_empty()) {
+      unexp->eraseFromParent();
     }
   }
 
@@ -2342,17 +2356,26 @@ class ExplorerSession {
     return -1;
   }
 
-  void emit_unexplored_cap_leaf(const NodeKey& from_nk, VA next_addr, VA next_vpc, const char* reason,
-                                llvm::IRBuilder<>& ir) {
+  void emit_unexplored_terminator(VA target_addr, llvm::IRBuilder<>& ir) {
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
     auto* uty = llvm::FunctionType::get(ir.getVoidTy(), {iptr_ty}, false);
     auto ufn = mod_->getOrInsertFunction("karyo.intrinsic.unexplored", uty);
+    if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ufn.getCallee())) {
+      fdecl->setDoesNotReturn();
+      fdecl->setDoesNotThrow();
+    }
+    auto* ucall = ir.CreateCall(ufn, {llvm::ConstantInt::get(iptr_ty, target_addr)});
+    ucall->setDoesNotReturn();
+    ir.CreateUnreachable();
+  }
+
+  void emit_unexplored_cap_leaf(const NodeKey& from_nk, VA next_addr, VA next_vpc, const char* reason,
+                                llvm::IRBuilder<>& ir) {
     llvm::BasicBlock* ubb = llvm::BasicBlock::Create(*ctx_, "cap_" + std::string(reason), out_fn_);
     node_fork_bbs_[from_nk].push_back(ubb);
     ir.CreateBr(ubb);
     llvm::IRBuilder<> ub(ubb);
-    ub.CreateCall(ufn, {llvm::ConstantInt::get(iptr_ty, next_addr)});
-    ub.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
+    emit_unexplored_terminator(next_addr, ub);
     rep_.unresolved_sites.push_back(ConcolicUnresolvedSite{next_addr, next_vpc, reason});
   }
 

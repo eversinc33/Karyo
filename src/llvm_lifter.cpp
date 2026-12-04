@@ -2950,6 +2950,20 @@ std::unordered_map<std::string, VA> LiftedModule::extern_symbols() const {
 }
 
 std::vector<uint8_t> LiftedModule::emit_coff_object() const {
+  // Refuse to compile incomplete IR that still contains live `@karyo.intrinsic.unexplored` leaves.
+  if (const llvm::Function* unexp = mod_->getFunction("karyo.intrinsic.unexplored")) {
+    size_t live_calls = 0;
+    for (const llvm::User* U : unexp->users()) {
+      if (llvm::isa<llvm::CallBase>(U)) {
+        ++live_calls;
+      }
+    }
+    if (live_calls > 0) {
+      throw std::runtime_error("LiftedModule::emit_coff_object: refusing to compile incomplete IR containing " +
+                               std::to_string(live_calls) + " `@karyo.intrinsic.unexplored` leaf call(s)");
+    }
+  }
+
   init_llvm_x86_once();
 
   std::string triple_str = windows_triple(arch_);

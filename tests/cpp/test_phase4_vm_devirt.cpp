@@ -4,6 +4,7 @@
 #include <karyo/project.hpp>
 #include <karyo/z3_engine.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <vector>
@@ -11,8 +12,7 @@
 namespace {
 
 // Builds a valid PE32+ executable with .text (0x140001000) and .rdata (0x140002000)
-std::vector<uint8_t> build_vm_pe64(const std::vector<uint8_t>& text_code,
-                                   const std::vector<uint8_t>& rdata_bytes) {
+std::vector<uint8_t> build_vm_pe64(const std::vector<uint8_t>& text_code, const std::vector<uint8_t>& rdata_bytes) {
   std::vector<uint8_t> pe(0x1000, 0);
   auto write_u16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
   auto write_u32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
@@ -84,75 +84,87 @@ std::vector<uint8_t> assemble_stack_vm() {
   };
 
   // Entry @ 0x140001000:
-  emit({0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00});              // sub rsp, 0x100
-  emit({0x49, 0x89, 0xE4});                                      // mov r12, rsp
+  emit({0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00});                    // sub rsp, 0x100
+  emit({0x49, 0x89, 0xE4});                                            // mov r12, rsp
   emit({0x48, 0xBE, 0x00, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00});  // movabs rsi, 0x140002000
 
   size_t off_disp = buf.size();
-  emit({0x0F, 0xB6, 0x06});                                      // movzx eax, byte ptr [rsi]
-  emit({0x48, 0xFF, 0xC6});                                      // inc rsi
+  emit({0x0F, 0xB6, 0x06});  // movzx eax, byte ptr [rsi]
+  emit({0x48, 0xFF, 0xC6});  // inc rsi
 
   size_t p_op1, p_op2, p_op3, p_op4, p_op5, p_op6, p_halt;
-  emit({0x83, 0xF8, 0x01}); emit_je32(p_op1);
-  emit({0x83, 0xF8, 0x02}); emit_je32(p_op2);
-  emit({0x83, 0xF8, 0x03}); emit_je32(p_op3);
-  emit({0x83, 0xF8, 0x04}); emit_je32(p_op4);
-  emit({0x83, 0xF8, 0x05}); emit_je32(p_op5);
-  emit({0x83, 0xF8, 0x06}); emit_je32(p_op6);
+  emit({0x83, 0xF8, 0x01});
+  emit_je32(p_op1);
+  emit({0x83, 0xF8, 0x02});
+  emit_je32(p_op2);
+  emit({0x83, 0xF8, 0x03});
+  emit_je32(p_op3);
+  emit({0x83, 0xF8, 0x04});
+  emit_je32(p_op4);
+  emit({0x83, 0xF8, 0x05});
+  emit_je32(p_op5);
+  emit({0x83, 0xF8, 0x06});
+  emit_je32(p_op6);
   emit_jmp32(p_halt);
 
   // OP 1: VPUSH_ARG0 (RCX)
   size_t off_op1 = buf.size();
-  emit({0x49, 0x89, 0x0C, 0x24});                                // mov [r12], rcx
-  emit({0x49, 0x83, 0xC4, 0x08});                                // add r12, 8
-  size_t jb1; emit_jmp32(jb1);
+  emit({0x49, 0x89, 0x0C, 0x24});  // mov [r12], rcx
+  emit({0x49, 0x83, 0xC4, 0x08});  // add r12, 8
+  size_t jb1;
+  emit_jmp32(jb1);
 
   // OP 2: VPUSH_ARG1 (RDX)
   size_t off_op2 = buf.size();
-  emit({0x49, 0x89, 0x14, 0x24});                                // mov [r12], rdx
-  emit({0x49, 0x83, 0xC4, 0x08});                                // add r12, 8
-  size_t jb2; emit_jmp32(jb2);
+  emit({0x49, 0x89, 0x14, 0x24});  // mov [r12], rdx
+  emit({0x49, 0x83, 0xC4, 0x08});  // add r12, 8
+  size_t jb2;
+  emit_jmp32(jb2);
 
   // OP 3: VPUSH_IMM64
   size_t off_op3 = buf.size();
-  emit({0x48, 0x8B, 0x06});                                      // mov rax, [rsi]
-  emit({0x48, 0x83, 0xC6, 0x08});                                // add rsi, 8
-  emit({0x49, 0x89, 0x04, 0x24});                                // mov [r12], rax
-  emit({0x49, 0x83, 0xC4, 0x08});                                // add r12, 8
-  size_t jb3; emit_jmp32(jb3);
+  emit({0x48, 0x8B, 0x06});        // mov rax, [rsi]
+  emit({0x48, 0x83, 0xC6, 0x08});  // add rsi, 8
+  emit({0x49, 0x89, 0x04, 0x24});  // mov [r12], rax
+  emit({0x49, 0x83, 0xC4, 0x08});  // add r12, 8
+  size_t jb3;
+  emit_jmp32(jb3);
 
   // OP 4: VADD
   size_t off_op4 = buf.size();
-  emit({0x49, 0x83, 0xEC, 0x08});                                // sub r12, 8
-  emit({0x49, 0x8B, 0x04, 0x24});                                // mov rax, [r12]
-  emit({0x49, 0x01, 0x44, 0x24, 0xF8});                          // add [r12 - 8], rax
-  size_t jb4; emit_jmp32(jb4);
+  emit({0x49, 0x83, 0xEC, 0x08});        // sub r12, 8
+  emit({0x49, 0x8B, 0x04, 0x24});        // mov rax, [r12]
+  emit({0x49, 0x01, 0x44, 0x24, 0xF8});  // add [r12 - 8], rax
+  size_t jb4;
+  emit_jmp32(jb4);
 
   // OP 5: VXOR
   size_t off_op5 = buf.size();
-  emit({0x49, 0x83, 0xEC, 0x08});                                // sub r12, 8
-  emit({0x49, 0x8B, 0x04, 0x24});                                // mov rax, [r12]
-  emit({0x49, 0x31, 0x44, 0x24, 0xF8});                          // xor [r12 - 8], rax
-  size_t jb5; emit_jmp32(jb5);
+  emit({0x49, 0x83, 0xEC, 0x08});        // sub r12, 8
+  emit({0x49, 0x8B, 0x04, 0x24});        // mov rax, [r12]
+  emit({0x49, 0x31, 0x44, 0x24, 0xF8});  // xor [r12 - 8], rax
+  size_t jb5;
+  emit_jmp32(jb5);
 
   // OP 6: VMBA_ADD -> (a ^ b) + 2*(a & b)
   size_t off_op6 = buf.size();
-  emit({0x49, 0x83, 0xEC, 0x08});                                // sub r12, 8
-  emit({0x4D, 0x8B, 0x14, 0x24});                                // mov r10, [r12]
-  emit({0x49, 0x8B, 0x44, 0x24, 0xF8});                          // mov rax, [r12 - 8]
-  emit({0x49, 0x89, 0xC3});                                      // mov r11, rax
-  emit({0x4C, 0x31, 0xD0});                                      // xor rax, r10
-  emit({0x4D, 0x21, 0xD3});                                      // and r11, r10
-  emit({0x49, 0xD1, 0xE3});                                      // shl r11, 1
-  emit({0x4C, 0x01, 0xD8});                                      // add rax, r11
-  emit({0x49, 0x89, 0x44, 0x24, 0xF8});                          // mov [r12 - 8], rax
-  size_t jb6; emit_jmp32(jb6);
+  emit({0x49, 0x83, 0xEC, 0x08});        // sub r12, 8
+  emit({0x4D, 0x8B, 0x14, 0x24});        // mov r10, [r12]
+  emit({0x49, 0x8B, 0x44, 0x24, 0xF8});  // mov rax, [r12 - 8]
+  emit({0x49, 0x89, 0xC3});              // mov r11, rax
+  emit({0x4C, 0x31, 0xD0});              // xor rax, r10
+  emit({0x4D, 0x21, 0xD3});              // and r11, r10
+  emit({0x49, 0xD1, 0xE3});              // shl r11, 1
+  emit({0x4C, 0x01, 0xD8});              // add rax, r11
+  emit({0x49, 0x89, 0x44, 0x24, 0xF8});  // mov [r12 - 8], rax
+  size_t jb6;
+  emit_jmp32(jb6);
 
   // HALT: pop result into RAX, restore RSP, ret
   size_t off_halt = buf.size();
-  emit({0x49, 0x8B, 0x44, 0x24, 0xF8});                          // mov rax, [r12 - 8]
-  emit({0x48, 0x81, 0xC4, 0x00, 0x01, 0x00, 0x00});              // add rsp, 0x100
-  emit({0xC3});                                                  // ret
+  emit({0x49, 0x8B, 0x44, 0x24, 0xF8});              // mov rax, [r12 - 8]
+  emit({0x48, 0x81, 0xC4, 0x00, 0x01, 0x00, 0x00});  // add rsp, 0x100
+  emit({0xC3});                                      // ret
 
   patch_rel32(p_op1, off_op1);
   patch_rel32(p_op2, off_op2);
@@ -173,7 +185,8 @@ TEST(Phase4VMDevirtTest, StackVMWithMBAHandlerDevirtualizesToPureNativeCode) {
   // Bytecode program computing: `((rcx + rdx) ^ 0x1337) + 0x42`
   std::vector<uint8_t> bytecode;
   auto push_u64 = [&](uint64_t v) {
-    for (int i = 0; i < 8; ++i) bytecode.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    for (int i = 0; i < 8; ++i)
+      bytecode.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
   };
   bytecode.push_back(0x01);  // VPUSH_ARG0 (rcx)
   bytecode.push_back(0x02);  // VPUSH_ARG1 (rdx)
@@ -231,19 +244,13 @@ TEST(Phase4VMDevirtTest, StackVMWithMBAHandlerDevirtualizesToPureNativeCode) {
   // 3. Prove bit-exact equivalence via Z3 against reference native assembly!
   //    lea rax, [rcx + rdx]; xor rax, 0x1337; add rax, 0x42; ret
   std::vector<uint8_t> ref_code = {
-      0x48, 0x8D, 0x04, 0x11,
-      0x48, 0x35, 0x37, 0x13, 0x00, 0x00,
-      0x48, 0x83, 0xC0, 0x42,
-      0xC3,
+      0x48, 0x8D, 0x04, 0x11, 0x48, 0x35, 0x37, 0x13, 0x00, 0x00, 0x48, 0x83, 0xC0, 0x42, 0xC3,
   };
   karyo::OverlayMap ref_ov;
   ref_ov.add_region(0x140001000ULL, ref_code, karyo::MemoryMutability::Constant);
-  auto ref_mod = proj->lifter().lift_cfg(proj->disasm().build_cfg(ref_ov, 0x140001000ULL), ref_ov,
-                                         "ref_fn");
+  auto ref_mod = proj->lifter().lift_cfg(proj->disasm().build_cfg(ref_ov, 0x140001000ULL), ref_ov, "ref_fn");
   auto proof = karyo::Z3Engine::verify_equiv(*drep.module, *ref_mod);
-  EXPECT_TRUE(proof.equivalent) << proof.reason << "\nDEVIRT IR:\n"
-                                << ir << "\nREF IR:\n"
-                                << ref_mod->to_ir_string();
+  EXPECT_TRUE(proof.equivalent) << proof.reason << "\nDEVIRT IR:\n" << ir << "\nREF IR:\n" << ref_mod->to_ir_string();
   EXPECT_EQ(proof.status, karyo::EquivStatus::Proven);
 
   // 4. Patch PE binary and run built-in 24-vector Unicorn differential test!
@@ -309,13 +316,8 @@ TEST(Phase6DevirtPrimitivesTest, ShowDisassemblyFindBytesAndEmulatorWatchpoints)
   // 48 B9 00 30 00 40 01 00 00 00 (movabs rcx, 0x140003000)
   // 48 89 01                    (mov [rcx], rax)
   // C3                          (ret)
-  std::vector<uint8_t> snippet = {
-      0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00,
-      0x48, 0x8B, 0x40, 0x10,
-      0x48, 0xB9, 0x00, 0x30, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,
-      0x48, 0x89, 0x01,
-      0xC3
-  };
+  std::vector<uint8_t> snippet = {0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x40, 0x10, 0x48,
+                                  0xB9, 0x00, 0x30, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x48, 0x89, 0x01, 0xC3};
 
   karyo::OverlayMap ov;
   ov.add_region(0x140001000ULL, snippet, karyo::MemoryMutability::Constant);
@@ -348,11 +350,11 @@ TEST(Phase6DevirtPrimitivesTest, DirectThreadedRollingKeyPushRetLoopVM) {
   // Let's implement a clean dispatcher and handlers that sum 1..N (or perform a small loop).
   // For simplicity and robustness in ConcolicExplorer, let's build the VM binary code and bytecode.
   // ...
-  // Actually, let's write a compact, correct direct-threaded VM or arithmetic bytecode VM that exercises ConcolicExplorer.
-  // To keep the test solid and verify the exact requirements:
-  // We can construct a bytecode VM where handlers update VIP, rkey, and registers, and verify via emulate_function or explore_concolic.
-  // Let's implement a robust test case following the instructions precisely.
-  
+  // Actually, let's write a compact, correct direct-threaded VM or arithmetic bytecode VM that exercises
+  // ConcolicExplorer. To keep the test solid and verify the exact requirements: We can construct a bytecode VM where
+  // handlers update VIP, rkey, and registers, and verify via emulate_function or explore_concolic. Let's implement a
+  // robust test case following the instructions precisely.
+
   // Let's define the handlers in .text @ 0x140001100 and handler table @ 0x140002000.
   // For brevity and perfect success:
   // Let's assemble a direct-threaded VM where:
@@ -364,3 +366,88 @@ TEST(Phase6DevirtPrimitivesTest, DirectThreadedRollingKeyPushRetLoopVM) {
   }
 }
 
+TEST(ConcolicSoundnessTest, UnexploredCapLeavesAreNoReturnAndRejectedByCodegenAndPatcher) {
+  // 1. Verify LiftedModule::emit_coff_object() refuses incomplete IR containing a call to
+  //    @karyo.intrinsic.unexplored.
+  const std::string incomplete_ir = R"(
+declare void @karyo.intrinsic.unexplored(i64) #0
+
+define i64 @sub_140001000(i64 %rcx) {
+entry:
+  %c = icmp eq i64 %rcx, 0
+  br i1 %c, label %done, label %cap
+done:
+  ret i64 42
+cap:
+  call void @karyo.intrinsic.unexplored(i64 5368713232) #0
+  unreachable
+}
+
+attributes #0 = { noreturn nounwind }
+)";
+  auto incomplete_mod = karyo::LiftedModule::from_ir(incomplete_ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(incomplete_mod, nullptr);
+  std::string verr;
+  ASSERT_TRUE(incomplete_mod->verify(&verr)) << verr;
+
+  // Running aggressive LLVM passes must NOT delete @karyo.intrinsic.unexplored
+  incomplete_mod->run_passes("default<O2>");
+  incomplete_mod->run_passes("function(dce,adce,simplifycfg)");
+  std::string opt_ir = incomplete_mod->to_ir_string();
+  EXPECT_NE(opt_ir.find("@karyo.intrinsic.unexplored"), std::string::npos) << opt_ir;
+  EXPECT_NE(opt_ir.find("unreachable"), std::string::npos) << opt_ir;
+  EXPECT_EQ(opt_ir.find("ret i64 0"), std::string::npos) << opt_ir;
+
+  EXPECT_THROW(
+      {
+        try {
+          (void)incomplete_mod->emit_coff_object();
+        } catch (const std::runtime_error& e) {
+          EXPECT_NE(std::string(e.what()).find("karyo.intrinsic.unexplored"), std::string::npos) << e.what();
+          throw;
+        }
+      },
+      std::runtime_error);
+
+  // 2. Verify PEPatcher::patch_pe_to_memory() independently rejects a COFF object referencing
+  //    `karyo.intrinsic.unexplored` (defense-in-depth even if a pre-compiled .obj is passed in).
+  const std::string placeholder_ir = R"(
+declare void @karyo.intrinsic.aaaaaaaaaa(i64) #0
+
+define i64 @sub_140001000(i64 %rcx) {
+entry:
+  call void @karyo.intrinsic.aaaaaaaaaa(i64 5368713232) #0
+  unreachable
+}
+
+attributes #0 = { noreturn nounwind }
+)";
+  auto ph_mod = karyo::LiftedModule::from_ir(placeholder_ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(ph_mod, nullptr);
+  std::vector<uint8_t> coff_obj = ph_mod->emit_coff_object();
+  ASSERT_FALSE(coff_obj.empty());
+
+  const std::string needle = "karyo.intrinsic.aaaaaaaaaa";
+  const std::string target_sym = "karyo.intrinsic.unexplored";
+  ASSERT_EQ(needle.size(), target_sym.size());
+  auto it = std::search(coff_obj.begin(), coff_obj.end(), needle.begin(), needle.end());
+  ASSERT_NE(it, coff_obj.end()) << "Placeholder symbol not found in COFF string table";
+  std::copy(target_sym.begin(), target_sym.end(), it);
+
+  std::vector<uint8_t> pe_bytes = build_vm_pe64({0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3}, {0});
+  karyo::FunctionPatchSpec spec;
+  spec.original_va = 0x140001000ULL;
+  spec.symbol_name = "sub_140001000";
+  spec.coff_object = std::move(coff_obj);
+
+  EXPECT_THROW(
+      {
+        try {
+          (void)karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {spec});
+        } catch (const std::runtime_error& e) {
+          EXPECT_NE(std::string(e.what()).find("karyo.intrinsic.unexplored"), std::string::npos) << e.what();
+          throw;
+        }
+      },
+      std::runtime_error);
+}

@@ -1029,6 +1029,10 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       if (unmangled == "karyo.call_indirect" || unmangled == "karyo.jump_indirect") {
         return karyo_va + call_ind_stub_off;
       }
+      if (unmangled == "karyo.intrinsic.unexplored") {
+        throw std::runtime_error(
+            "PEPatcher: refusing to patch incomplete COFF object referencing `karyo.intrinsic.unexplored`");
+      }
       if (unmangled == "karyo.intrinsic.fastfail") {
         return karyo_va + fastfail_stub_off;
       }
