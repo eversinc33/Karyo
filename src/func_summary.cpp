@@ -1,4 +1,5 @@
 #include <karyo/func_summary.hpp>
+#include <karyo/x86_reg_layout.hpp>
 
 #include <cctype>
 #include <optional>
@@ -120,13 +121,8 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
           mn == "STOSQ" || mn == "MOVSB" || mn == "MOVSW" || mn == "MOVSD" || mn == "MOVSQ") {
         sum.writes_global_memory = true;
         if (ins.is_call) {
-          if (arch == Arch::X86_64) {
-            for (const char* v : {"RAX", "RCX", "RDX", "R8", "R9", "R10", "R11"})
-              clobbered.insert(v);
-          } else {
-            for (const char* v : {"EAX", "ECX", "EDX"})
-              clobbered.insert(v);
-          }
+          for (const char* v : volatile_gprs(arch))
+            clobbered.insert(v);
         }
         continue;
       }
@@ -153,17 +149,13 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
     sum.stdcall_pop_bytes = *consistent_ret_pop;
   }
 
-  const std::vector<std::string> all_gprs =
-      (arch == Arch::X86_64) ? std::vector<std::string>{"RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP",
-                                                        "R8",  "R9",  "R10", "R11", "R12", "R13", "R14", "R15"}
-                             : std::vector<std::string>{"EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP", "ESP"};
-
-  for (const auto& g : all_gprs) {
+  for (const char* g_raw : state_gpr_order(arch)) {
+    std::string g(g_raw);
     bool saved_balanced = pushed.contains(g) && popped.contains(g);
     if (!clobbered.contains(g) || saved_balanced) {
-      sum.regs_preserved.push_back(g);
+      sum.regs_preserved.push_back(std::move(g));
     } else {
-      sum.regs_written.push_back(g);
+      sum.regs_written.push_back(std::move(g));
     }
   }
   return sum;

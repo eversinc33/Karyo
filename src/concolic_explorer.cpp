@@ -2,6 +2,7 @@
 #include <karyo/emulator.hpp>
 #include <karyo/func_summary.hpp>
 #include <karyo/pcode_lowering.hpp>
+#include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
 
@@ -1688,33 +1689,32 @@ class ExplorerSession {
     };
 
     if (arch_ == Arch::X86_64) {
-      for (const char* r : {"RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP", "R8", "R9", "R10", "R11", "R12",
-                            "R13", "R14", "R15"}) {
+      for (const char* r : state_gpr_order(Arch::X86_64)) {
         add_reg(r, 8);
         if (auto it = reg_by_name_.find(r); it != reg_by_name_.end()) {
           gpr64_compact_offs_.insert(it->second.first);
         }
       }
-      for (const char* r : {"RIP", "GS_OFFSET", "FS_OFFSET", "rflags"}) {
+      for (const char* r : {ip_reg_name(Arch::X86_64), "GS_OFFSET", "FS_OFFSET", "rflags"}) {
         add_reg(r, 8);
       }
-      for (int xi = 0; xi < 32; ++xi) {
+      for (uint32_t xi = 0; xi < X86SimdLayout::kMaxZmmRegs; ++xi) {
         std::string zmm_nm = "ZMM" + std::to_string(xi);
         std::string ymm_nm = "YMM" + std::to_string(xi);
         std::string xmm_nm = "XMM" + std::to_string(xi);
         if (sleigh_->register_varnode(zmm_nm)) {
-          add_reg(zmm_nm.c_str(), 64);
+          add_reg(zmm_nm.c_str(), X86SimdLayout::kZmmWidthBytes);
           if (auto it = reg_by_name_.find(zmm_nm); it != reg_by_name_.end()) {
-            reg_by_name_[ymm_nm] = {it->second.first, 32};
-            reg_by_name_[xmm_nm] = {it->second.first, 16};
+            reg_by_name_[ymm_nm] = {it->second.first, X86SimdLayout::kYmmWidthBytes};
+            reg_by_name_[xmm_nm] = {it->second.first, X86SimdLayout::kXmmWidthBytes};
           }
-        } else if (xi < 16 && sleigh_->register_varnode(ymm_nm)) {
-          add_reg(ymm_nm.c_str(), 32);
+        } else if (xi < X86SimdLayout::kMaxYmmRegs && sleigh_->register_varnode(ymm_nm)) {
+          add_reg(ymm_nm.c_str(), X86SimdLayout::kYmmWidthBytes);
           if (auto it = reg_by_name_.find(ymm_nm); it != reg_by_name_.end()) {
-            reg_by_name_[xmm_nm] = {it->second.first, 16};
+            reg_by_name_[xmm_nm] = {it->second.first, X86SimdLayout::kXmmWidthBytes};
           }
-        } else if (xi < 16) {
-          add_reg(xmm_nm.c_str(), 16);
+        } else if (xi < X86SimdLayout::kMaxYmmRegs) {
+          add_reg(xmm_nm.c_str(), X86SimdLayout::kXmmWidthBytes);
         }
       }
       // Common sub-register aliases for `read_reg` / `initial_regs`
@@ -1742,41 +1742,42 @@ class ExplorerSession {
       alias_low("R14D", "R14", 4);
       alias_low("R15D", "R15", 4);
     } else {
-      for (const char* r :
-           {"EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP", "ESP", "EIP", "FS_OFFSET", "GS_OFFSET", "eflags"}) {
+      for (const char* r : state_gpr_order(Arch::X86)) {
         add_reg(r, 4);
       }
-      for (int xi = 0; xi < 8; ++xi) {
+      for (const char* r : {ip_reg_name(Arch::X86), "FS_OFFSET", "GS_OFFSET", "eflags"}) {
+        add_reg(r, 4);
+      }
+      for (uint32_t xi = 0; xi < X86SimdLayout::kMaxX86VecRegs; ++xi) {
         std::string zmm_nm = "ZMM" + std::to_string(xi);
         std::string ymm_nm = "YMM" + std::to_string(xi);
         std::string xmm_nm = "XMM" + std::to_string(xi);
         if (sleigh_->register_varnode(zmm_nm)) {
-          add_reg(zmm_nm.c_str(), 64);
+          add_reg(zmm_nm.c_str(), X86SimdLayout::kZmmWidthBytes);
           if (auto it = reg_by_name_.find(zmm_nm); it != reg_by_name_.end()) {
-            reg_by_name_[ymm_nm] = {it->second.first, 32};
-            reg_by_name_[xmm_nm] = {it->second.first, 16};
+            reg_by_name_[ymm_nm] = {it->second.first, X86SimdLayout::kYmmWidthBytes};
+            reg_by_name_[xmm_nm] = {it->second.first, X86SimdLayout::kXmmWidthBytes};
           }
         } else if (sleigh_->register_varnode(ymm_nm)) {
-          add_reg(ymm_nm.c_str(), 32);
+          add_reg(ymm_nm.c_str(), X86SimdLayout::kYmmWidthBytes);
           if (auto it = reg_by_name_.find(ymm_nm); it != reg_by_name_.end()) {
-            reg_by_name_[xmm_nm] = {it->second.first, 16};
+            reg_by_name_[xmm_nm] = {it->second.first, X86SimdLayout::kXmmWidthBytes};
           }
         } else {
-          add_reg(xmm_nm.c_str(), 16);
+          add_reg(xmm_nm.c_str(), X86SimdLayout::kXmmWidthBytes);
         }
       }
     }
-    for (int si = 0; si < 8; ++si) {
+    for (uint32_t si = 0; si < X86SimdLayout::kX87RegCount; ++si) {
       std::string st_nm = "ST" + std::to_string(si);
       if (sleigh_->register_varnode(st_nm)) {
-        add_reg(st_nm.c_str(), 10);
+        add_reg(st_nm.c_str(), X86SimdLayout::kX87WidthBytes);
       }
     }
 
-    for (const char* fl : {"CF", "PF", "AF", "ZF", "SF", "TF", "IF", "DF", "OF", "NT", "AC", "VIF", "VIP", "ID"}) {
+    for (const char* fl : kX86AllFlagNames) {
       add_reg(fl, 1);
-      if (std::strcmp(fl, "CF") == 0 || std::strcmp(fl, "PF") == 0 || std::strcmp(fl, "AF") == 0 ||
-          std::strcmp(fl, "ZF") == 0 || std::strcmp(fl, "SF") == 0 || std::strcmp(fl, "OF") == 0) {
+      if (is_x86_core_status_flag(fl)) {
         if (auto vn = sleigh_->register_varnode(fl)) {
           flag_sleigh_offsets_.insert(vn->offset);
         }
@@ -1787,8 +1788,8 @@ class ExplorerSession {
     dynamic_reg_cursor_ = (reg_buf_size_ + 15) & ~15u;
     reg_buf_size_ = dynamic_reg_cursor_ + 2048;
 
-    sp_reg_name_ = (arch_ == Arch::X86_64) ? "RSP" : "ESP";
-    ret_reg_name_ = (arch_ == Arch::X86_64) ? "RAX" : "EAX";
+    sp_reg_name_ = sp_reg_name(arch_);
+    ret_reg_name_ = ret_reg_name(arch_);
   }
 
   void init_iat_and_bounds() {
@@ -1982,23 +1983,15 @@ class ExplorerSession {
     }
 
     if (opts_.symbolic_non_arg_regs) {
-      static const char* kGpr64[] = {"RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "R8",
-                                     "R9",  "R10", "R11", "R12", "R13", "R14", "R15"};
-      static const char* kGpr32[] = {"EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP"};
-      if (arch_ == Arch::X86_64) {
-        for (uint32_t idx = 0; idx < 15; ++idx) {
-          if (!explicit_init_or_arg.contains(kGpr64[idx])) {
-            seed_entry_sym_reg(kGpr64[idx], idx + 1);
-          }
-        }
-      } else {
-        for (uint32_t idx = 0; idx < 7; ++idx) {
-          if (!explicit_init_or_arg.contains(kGpr32[idx])) {
-            seed_entry_sym_reg(kGpr32[idx], idx + 1);
-          }
+      uint32_t gpr_idx = 0;
+      for (const char* r : state_gpr_order(arch_)) {
+        if (std::string_view(r) == sp_reg_name_) continue;
+        ++gpr_idx;
+        if (!explicit_init_or_arg.contains(r)) {
+          seed_entry_sym_reg(r, gpr_idx);
         }
       }
-      for (const char* fl : {"CF", "PF", "AF", "ZF", "SF", "OF"}) {
+      for (const char* fl : kX86CoreStatusFlags) {
         if (!explicit_init_or_arg.contains(fl)) {
           seed_entry_sym_reg(fl, ++sym_id_seq);
         }
@@ -3351,24 +3344,14 @@ class ExplorerSession {
       for (const auto& pr : eff.preserved_regs)
         keep.insert(to_upper_ascii(pr));
       keep.insert(sp_reg_name_);
-      if (arch_ == Arch::X86_64) {
-        for (const char* r :
-             {"RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"}) {
-          if (!keep.contains(r)) mark_sym_reg(r);
-        }
-      } else {
-        for (const char* r : {"EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP"}) {
-          if (!keep.contains(r)) mark_sym_reg(r);
-        }
+      for (const char* r : state_gpr_order(arch_)) {
+        if (!keep.contains(r)) mark_sym_reg(r);
       }
-    } else if (arch_ == Arch::X86_64) {
-      for (const char* vr : {"RAX", "RCX", "RDX", "R8", "R9", "R10", "R11"})
-        mark_sym_reg(vr);
     } else {
-      for (const char* vr : {"EAX", "ECX", "EDX"})
+      for (const char* vr : volatile_gprs(arch_))
         mark_sym_reg(vr);
     }
-    for (const char* fl : {"CF", "PF", "AF", "ZF", "SF", "OF"})
+    for (const char* fl : kX86CoreStatusFlags)
       mark_sym_reg(fl);
 
     auto [ret_off, ret_sz] = reg_by_name_.at(ret_reg_name_);
@@ -3490,14 +3473,9 @@ class ExplorerSession {
                        ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
       }
     };
-    if (arch_ == Arch::X86_64) {
-      for (const char* vr : {"RAX", "RCX", "RDX", "R8", "R9", "R10", "R11"})
-        mark_sym_reg(vr);
-    } else {
-      for (const char* vr : {"EAX", "ECX", "EDX"})
-        mark_sym_reg(vr);
-    }
-    for (const char* fl : {"CF", "PF", "AF", "ZF", "SF", "OF"})
+    for (const char* vr : volatile_gprs(arch_))
+      mark_sym_reg(vr);
+    for (const char* fl : kX86CoreStatusFlags)
       mark_sym_reg(fl);
 
     auto [ret_off, ret_sz] = reg_by_name_.at(ret_reg_name_);
@@ -4083,7 +4061,7 @@ class ExplorerSession {
             }
             invalidate_reg_cache(s, coff, vn.size);
             s.reg_ssa_cache[coff] = {vn.size, sv.ir};
-            auto idx_rip = reg_by_name_.find(arch_ == Arch::X86_64 ? "RIP" : "EIP");
+            auto idx_rip = reg_by_name_.find(ip_reg_name(arch_));
             if (idx_rip == reg_by_name_.end() || coff != idx_rip->second.first) {
               auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(coff));
               ir.CreateStore(sv.ir, gep);
@@ -4230,7 +4208,7 @@ class ExplorerSession {
             if (opnd.type == "reg" && (opnd.access == "write" || opnd.access == "readwrite")) {
               std::string rname = to_upper_ascii(opnd.reg);
               if (rname == "RFLAGS" || rname == "EFLAGS" || rname == "FLAGS") {
-                for (const char* fl : {"CF", "PF", "AF", "ZF", "SF", "OF"}) {
+                for (const char* fl : kX86CoreStatusFlags) {
                   auto fit = reg_by_name_.find(fl);
                   if (fit == reg_by_name_.end()) continue;
                   auto [foff, fsz] = fit->second;

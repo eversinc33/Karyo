@@ -2,6 +2,7 @@
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/pcode_lowering.hpp>
+#include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
 
@@ -3377,27 +3378,20 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
     }
   };
 
-  if (arch_ == Arch::X86_64) {
-    for (const char* r : {"RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP", "R8", "R9", "R10", "R11", "R12",
-                          "R13", "R14", "R15", "RIP"}) {
-      add_canonical(r);
-    }
-    add_vector_regs(32);
-  } else {
-    for (const char* r : {"EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP", "ESP", "EIP"}) {
-      add_canonical(r);
-    }
-    add_vector_regs(8);
+  for (const char* r : state_gpr_order(arch_)) {
+    add_canonical(r);
   }
-  for (int i = 0; i < 8; ++i) {
+  add_canonical(ip_reg_name(arch_));
+  add_vector_regs(static_cast<int>(X86SimdLayout::max_vec_regs(arch_)));
+  for (uint32_t i = 0; i < X86SimdLayout::kX87RegCount; ++i) {
     add_canonical("ST" + std::to_string(i));
   }
 
   std::unordered_set<uint64_t> flag_offsets;
-  for (const char* fl : {"CF", "PF", "AF", "ZF", "SF", "OF", "DF"}) {
+  for (const char* fl : kX86LiftedFlags) {
     if (auto vn = sleigh_.register_varnode(fl)) {
       canonical_regs.push_back(CanonicalReg{fl, vn->offset, vn->size, nullptr});
-      if (std::strcmp(fl, "DF") != 0) {
+      if (is_x86_core_status_flag(fl)) {
         flag_offsets.insert(vn->offset);
       }
     }
@@ -3429,13 +3423,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
     reg_by_name[cr.name] = &cr;
 
   // Ordered GPR table for raw_state_abi marshaling (matches PEPatcher ABI shim layout)
-  std::vector<const char*> state_gpr_order;
-  if (arch_ == Arch::X86_64) {
-    state_gpr_order = {"RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP",
-                       "R8",  "R9",  "R10", "R11", "R12", "R13", "R14", "R15"};
-  } else {
-    state_gpr_order = {"EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP", "ESP"};
-  }
+  const auto state_gpr_order = karyo::state_gpr_order(arch_);
 
   // Dynamic fallback allocas for any exotic register offset not in canonical_regs
   std::unordered_map<RegKey, llvm::AllocaInst*, RegKeyHash> extra_reg_allocas;
@@ -3483,7 +3471,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
     llvm::Value* state_ptr = fn->getArg(0);
     for (size_t idx = 0; idx < state_gpr_order.size(); ++idx) {
       const char* rname = state_gpr_order[idx];
-      if (std::strcmp(rname, "RSP") == 0 || std::strcmp(rname, "ESP") == 0) continue;
+      if (std::string_view(rname) == sp_reg_name(arch_)) continue;
       if (reg_by_name.contains(rname)) {
         llvm::Value* slot = builder.CreateInBoundsGEP(iptr_ty, state_ptr, llvm::ConstantInt::get(iptr_ty, idx));
         llvm::Value* val = builder.CreateLoad(iptr_ty, slot);
@@ -3508,7 +3496,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
       llvm::Value* state_ptr = fn->getArg(0);
       for (size_t idx = 0; idx < state_gpr_order.size(); ++idx) {
         const char* rname = state_gpr_order[idx];
-        if (std::strcmp(rname, "RSP") == 0 || std::strcmp(rname, "ESP") == 0) continue;
+        if (std::string_view(rname) == sp_reg_name(arch_)) continue;
         if (reg_by_name.contains(rname)) {
           llvm::Value* val = exb.CreateLoad(iptr_ty, reg_by_name[rname]->alloca);
           llvm::Value* slot = exb.CreateInBoundsGEP(iptr_ty, state_ptr, llvm::ConstantInt::get(iptr_ty, idx));
@@ -3516,7 +3504,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
         }
       }
     }
-    const char* ret_reg = (arch_ == Arch::X86_64) ? "RAX" : "EAX";
+    const char* ret_reg = ret_reg_name(arch_);
     llvm::Value* ret_val = llvm::ConstantInt::get(iptr_ty, 0);
     if (reg_by_name.contains(ret_reg)) {
       ret_val = exb.CreateLoad(iptr_ty, reg_by_name[ret_reg]->alloca, "ret_val");
@@ -3943,14 +3931,14 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
               llvm::Value* a2 = load_arg(arch_ == Arch::X86_64 ? "R8" : "EAX");
               llvm::Value* a3 = load_arg(arch_ == Arch::X86_64 ? "R9" : "EBX");
               llvm::Value* rv = builder.CreateCall(get_call_helper(sym.str()), {a0, a1, a2, a3});
-              const char* ret_r = arch_ == Arch::X86_64 ? "RAX" : "EAX";
+              const char* ret_r = ret_reg_name(arch_);
               if (reg_by_name.contains(ret_r)) {
                 builder.CreateStore(rv, reg_by_name[ret_r]->alloca);
               }
             }
             // SLEIGH's x86 `CALL` pushed the return address onto RSP/ESP before `CPUI_CALL`;
             // simulate the callee's `RET` popping the return address so RSP/ESP stays balanced!
-            const char* sp_r = arch_ == Arch::X86_64 ? "RSP" : "ESP";
+            const char* sp_r = sp_reg_name(arch_);
             if (reg_by_name.contains(sp_r)) {
               llvm::Value* sp_v = builder.CreateLoad(iptr_ty, reg_by_name[sp_r]->alloca);
               builder.CreateStore(builder.CreateAdd(sp_v, llvm::ConstantInt::get(iptr_ty, ptr_bits / 8)),
@@ -3974,7 +3962,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
                                                                 load_arg(arch_ == Arch::X86_64 ? "RDX" : "EDX"),
                                                                 load_arg(arch_ == Arch::X86_64 ? "R8" : "EAX"),
                                                                 load_arg(arch_ == Arch::X86_64 ? "R9" : "EBX")});
-            const char* ret_r = arch_ == Arch::X86_64 ? "RAX" : "EAX";
+            const char* ret_r = ret_reg_name(arch_);
             if (reg_by_name.contains(ret_r)) {
               builder.CreateStore(rv, reg_by_name[ret_r]->alloca);
             }
@@ -4025,7 +4013,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
                 }
               }
             }
-            const char* sp_r = arch_ == Arch::X86_64 ? "RSP" : "ESP";
+            const char* sp_r = sp_reg_name(arch_);
             if (reg_by_name.contains(sp_r)) {
               llvm::Value* sp_v = builder.CreateLoad(iptr_ty, reg_by_name[sp_r]->alloca);
               builder.CreateStore(builder.CreateAdd(sp_v, llvm::ConstantInt::get(iptr_ty, pop_bytes)),

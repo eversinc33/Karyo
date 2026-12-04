@@ -5,6 +5,7 @@
 #include <karyo/overlay.hpp>
 #include <karyo/pcode_lowering.hpp>
 #include <karyo/sleigh_engine.hpp>
+#include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
 
@@ -532,4 +533,171 @@ TEST(SleighLLVMTest, SleighX86ShiftMasksCountBeforePCodeShift) {
   }
   EXPECT_TRUE(saw_mask_0x1f) << "Expected SLEIGH x86 shl eax, cl to mask count with 0x1f before INT_LEFT";
   EXPECT_TRUE(saw_int_left);
+}
+
+TEST(SleighLLVMTest, X86RegLayoutMatchesSleighAndStateOrdering) {
+  auto verify_arch = [](karyo::Arch arch) {
+    karyo::SleighEngine sleigh(arch);
+    auto gprs = karyo::gpr_layout(arch);
+    auto state_order = karyo::state_gpr_order(arch);
+    ASSERT_EQ(gprs.size(), state_order.size());
+
+    // Every GPR in gpr_layout must match SLEIGH offset & width and map to its exact state_slot.
+    std::vector<bool> seen_slot(gprs.size(), false);
+    for (const auto& reg : gprs) {
+      auto vn = sleigh.register_varnode(reg.name);
+      ASSERT_TRUE(vn.has_value()) << "Missing SLEIGH reg: " << reg.name;
+      EXPECT_EQ(vn->offset, reg.sleigh_offset) << "Offset mismatch for " << reg.name;
+      EXPECT_EQ(vn->size, reg.width_bytes) << "Width mismatch for " << reg.name;
+      ASSERT_LT(reg.state_slot, state_order.size());
+      EXPECT_FALSE(seen_slot[reg.state_slot]) << "Duplicate state_slot " << reg.state_slot;
+      seen_slot[reg.state_slot] = true;
+      EXPECT_STREQ(state_order[reg.state_slot], reg.name) << "state_gpr_order mismatch at slot " << reg.state_slot;
+    }
+
+    // Verify canonical SP / IP / RET register names resolve in SLEIGH.
+    const uint32_t ptr_bytes = karyo::arch_ptr_size(arch);
+    for (const char* special : {karyo::sp_reg_name(arch), karyo::ip_reg_name(arch), karyo::ret_reg_name(arch)}) {
+      auto vn = sleigh.register_varnode(special);
+      ASSERT_TRUE(vn.has_value()) << "Missing SLEIGH reg: " << special;
+      EXPECT_EQ(vn->size, ptr_bytes) << "Width mismatch for " << special;
+    }
+
+    // Verify volatile GPRs are a subset of state_gpr_order.
+    for (const char* vreg : karyo::volatile_gprs(arch)) {
+      bool found = false;
+      for (const char* sreg : state_order) {
+        if (std::string_view(sreg) == vreg) {
+          found = true;
+          break;
+        }
+      }
+      EXPECT_TRUE(found) << "Volatile GPR not in state_gpr_order: " << vreg;
+    }
+
+    // Verify X86FlagOffsets (including DF) match SLEIGH exactly.
+    struct FlagCheck {
+      const char* name;
+      uint64_t expected_offset;
+      bool expect_is_flag;
+      bool expect_is_core;
+    };
+    const FlagCheck checks[] = {
+        {"CF", karyo::X86FlagOffsets::kCF, true, true},   {"PF", karyo::X86FlagOffsets::kPF, true, true},
+        {"AF", karyo::X86FlagOffsets::kAF, true, true},   {"ZF", karyo::X86FlagOffsets::kZF, true, true},
+        {"SF", karyo::X86FlagOffsets::kSF, true, true},   {"TF", karyo::X86FlagOffsets::kTF, false, false},
+        {"IF", karyo::X86FlagOffsets::kIF, false, false}, {"DF", karyo::X86FlagOffsets::kDF, true, false},
+        {"OF", karyo::X86FlagOffsets::kOF, true, true},
+    };
+    for (const auto& fc : checks) {
+      auto vn = sleigh.register_varnode(fc.name);
+      ASSERT_TRUE(vn.has_value()) << "Missing SLEIGH flag: " << fc.name;
+      EXPECT_EQ(vn->offset, fc.expected_offset) << "Flag offset mismatch for " << fc.name;
+      EXPECT_EQ(vn->size, 1u) << "Flag size mismatch for " << fc.name;
+      EXPECT_EQ(karyo::is_x86_flag_offset(vn->offset), fc.expect_is_flag) << fc.name;
+      EXPECT_EQ(karyo::is_x86_core_status_flag_offset(vn->offset), fc.expect_is_core) << fc.name;
+      EXPECT_EQ(karyo::is_x86_core_status_flag(fc.name), fc.expect_is_core) << fc.name;
+    }
+    EXPECT_FALSE(karyo::is_x86_flag_offset(gprs[0].sleigh_offset));
+    EXPECT_FALSE(karyo::is_x86_core_status_flag_offset(gprs[0].sleigh_offset));
+
+    // Verify kX86AllFlagNames, kX86LiftedFlags, and kX86CoreStatusFlags all resolve in SLEIGH.
+    EXPECT_EQ(karyo::kX86CoreStatusFlags.size(), 6u);
+    EXPECT_EQ(karyo::kX86LiftedFlags.size(), 7u);
+    EXPECT_EQ(karyo::kX86AllFlagNames.size(), 14u);
+    for (const char* fl : karyo::kX86AllFlagNames) {
+      auto vn = sleigh.register_varnode(fl);
+      ASSERT_TRUE(vn.has_value()) << "Missing SLEIGH flag in kX86AllFlagNames: " << fl;
+      EXPECT_EQ(vn->size, 1u) << fl;
+    }
+    for (const char* fl : karyo::kX86LiftedFlags) {
+      auto vn = sleigh.register_varnode(fl);
+      ASSERT_TRUE(vn.has_value()) << "Missing SLEIGH flag in kX86LiftedFlags: " << fl;
+      EXPECT_EQ(vn->size, 1u) << fl;
+    }
+    for (const char* fl : karyo::kX86CoreStatusFlags) {
+      EXPECT_TRUE(karyo::is_x86_core_status_flag(fl)) << fl;
+    }
+
+    // Verify X86SimdLayout against SLEIGH vector and x87 registers.
+    const uint32_t max_vecs = karyo::X86SimdLayout::max_vec_regs(arch);
+    const uint32_t max_ymm =
+        (arch == karyo::Arch::X86_64) ? karyo::X86SimdLayout::kMaxYmmRegs : karyo::X86SimdLayout::kMaxX86VecRegs;
+    for (uint32_t i = 0; i < max_vecs; ++i) {
+      auto zmm = sleigh.register_varnode("ZMM" + std::to_string(i));
+      if (zmm) {
+        EXPECT_EQ(zmm->size, karyo::X86SimdLayout::kZmmWidthBytes) << "ZMM" << i;
+        EXPECT_EQ(zmm->offset, karyo::X86SimdLayout::kYmmBase + i * karyo::X86SimdLayout::kYmmStride) << "ZMM" << i;
+      }
+      if (i < max_ymm) {
+        auto ymm = sleigh.register_varnode("YMM" + std::to_string(i));
+        ASSERT_TRUE(ymm.has_value()) << "Missing YMM" << i;
+        EXPECT_EQ(ymm->size, karyo::X86SimdLayout::kYmmWidthBytes) << "YMM" << i;
+        EXPECT_EQ(ymm->offset, karyo::X86SimdLayout::kYmmBase + i * karyo::X86SimdLayout::kYmmStride) << "YMM" << i;
+
+        auto xmm = sleigh.register_varnode("XMM" + std::to_string(i));
+        ASSERT_TRUE(xmm.has_value()) << "Missing XMM" << i;
+        EXPECT_EQ(xmm->size, karyo::X86SimdLayout::kXmmWidthBytes) << "XMM" << i;
+        EXPECT_EQ(xmm->offset, ymm->offset) << "XMM" << i << " should alias low bytes of YMM" << i;
+      }
+    }
+    for (uint32_t si = 0; si < karyo::X86SimdLayout::kX87RegCount; ++si) {
+      auto st = sleigh.register_varnode("ST" + std::to_string(si));
+      ASSERT_TRUE(st.has_value()) << "Missing ST" << si;
+      EXPECT_EQ(st->size, karyo::X86SimdLayout::kX87WidthBytes) << "ST" << si;
+    }
+  };
+
+  verify_arch(karyo::Arch::X86_64);
+  verify_arch(karyo::Arch::X86);
+
+  // Verify raw_state_abi slot ordering consistency between LLVMLifter and Z3Engine for both x64 and x86:
+  // `mov rax, rbx; ret` (slot 1) vs `mov rax, rcx; ret` (slot 2) must be equivalent to themselves
+  // and produce a counterexample distinguishing rbx/rcx (ebx/ecx) against each other.
+  {
+    std::vector<uint8_t> rbx_code = {0x48, 0x89, 0xD8, 0xC3};  // mov rax, rbx; ret
+    std::vector<uint8_t> rcx_code = {0x48, 0x89, 0xC8, 0xC3};  // mov rax, rcx; ret
+    karyo::OverlayMap ov_a, ov_b;
+    ov_a.add_region(0x140001000ULL, rbx_code, karyo::MemoryMutability::Constant);
+    ov_b.add_region(0x140001000ULL, rcx_code, karyo::MemoryMutability::Constant);
+    karyo::Disassembler dis(karyo::Arch::X86_64);
+    karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+    karyo::LiftOptions opts;
+    opts.raw_state_abi = true;
+    opts.opt_pipeline = "mem2reg,instcombine,dce";
+    auto mod_a = lifter.lift_cfg(dis.build_cfg(ov_a, 0x140001000ULL), ov_a, "raw64_rbx", opts);
+    auto mod_b = lifter.lift_cfg(dis.build_cfg(ov_b, 0x140001000ULL), ov_b, "raw64_rcx", opts);
+
+    auto eq = karyo::Z3Engine::verify_equiv(*mod_a, *mod_a);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason;
+
+    auto neq = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_EQ(neq.status, karyo::EquivStatus::CounterexampleFound) << neq.reason;
+    EXPECT_TRUE(neq.counterexample.contains("rbx"));
+    EXPECT_TRUE(neq.counterexample.contains("rcx"));
+    EXPECT_NE(neq.counterexample.at("rbx"), neq.counterexample.at("rcx"));
+  }
+  {
+    std::vector<uint8_t> ebx_code = {0x89, 0xD8, 0xC3};  // mov eax, ebx; ret
+    std::vector<uint8_t> ecx_code = {0x89, 0xC8, 0xC3};  // mov eax, ecx; ret
+    karyo::OverlayMap ov_a, ov_b;
+    ov_a.add_region(0x00401000ULL, ebx_code, karyo::MemoryMutability::Constant);
+    ov_b.add_region(0x00401000ULL, ecx_code, karyo::MemoryMutability::Constant);
+    karyo::Disassembler dis(karyo::Arch::X86);
+    karyo::LLVMLifter lifter(karyo::Arch::X86);
+    karyo::LiftOptions opts;
+    opts.raw_state_abi = true;
+    opts.opt_pipeline = "mem2reg,instcombine,dce";
+    auto mod_a = lifter.lift_cfg(dis.build_cfg(ov_a, 0x00401000ULL), ov_a, "raw32_ebx", opts);
+    auto mod_b = lifter.lift_cfg(dis.build_cfg(ov_b, 0x00401000ULL), ov_b, "raw32_ecx", opts);
+
+    auto eq = karyo::Z3Engine::verify_equiv(*mod_a, *mod_a);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason;
+
+    auto neq = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_EQ(neq.status, karyo::EquivStatus::CounterexampleFound) << neq.reason;
+    EXPECT_TRUE(neq.counterexample.contains("ebx"));
+    EXPECT_TRUE(neq.counterexample.contains("ecx"));
+    EXPECT_NE(neq.counterexample.at("ebx"), neq.counterexample.at("ecx"));
+  }
 }

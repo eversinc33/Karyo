@@ -1,3 +1,4 @@
+#include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
 
@@ -166,11 +167,17 @@ bool llvm_types_compatible(const llvm::Type* ta, const llvm::Type* tb) {
 }
 
 std::vector<std::string> state_reg_names(Arch arch) {
-  if (arch == Arch::X86_64) {
-    return {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
-            "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+  auto ordered = state_gpr_order(arch);
+  std::vector<std::string> names;
+  names.reserve(ordered.size());
+  for (const char* r : ordered) {
+    std::string lower(r);
+    for (char& c : lower) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    names.push_back(std::move(lower));
   }
-  return {"eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"};
+  return names;
 }
 
 std::optional<unsigned> fixed_type_bits(const llvm::Type* ty, uint32_t ptr_bits) {
