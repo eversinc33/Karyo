@@ -320,14 +320,11 @@ DifferentialTestResult Project::differential_test_patched(VA va, const std::stri
 DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<EmulationInputCase>& cases,
                                                     const LiftedModule* candidate_mod,
                                                     const std::string& patched_pe_path, bool use_raw_state_shim,
-                                                    bool stub_iat, size_t max_insns) {
+                                                    bool stub_iat, size_t max_insns, const OverlayMap* overlay) {
   std::shared_ptr<PEImage> patched_img;
   if (!patched_pe_path.empty()) {
     patched_img = PEImage::load_file(patched_pe_path);
   } else {
-    if (image_->raw_bytes().empty()) {
-      throw std::runtime_error("Project::verify_by_emulation requires a PE-backed project (not raw shellcode)");
-    }
     std::unique_ptr<LiftedModule> owned_mod;
     const LiftedModule* mod_ptr = candidate_mod;
     if (!mod_ptr) {
@@ -336,7 +333,7 @@ DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<Emu
       } else {
         LiftOptions opts;
         opts.raw_state_abi = use_raw_state_shim;
-        owned_mod = lift_function(va, nullptr, opts);
+        owned_mod = lift_function(va, overlay, opts);
       }
       mod_ptr = owned_mod.get();
     }
@@ -348,12 +345,57 @@ DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<Emu
     ps.extern_symbols = mod_ptr->extern_symbols();
     ps.use_raw_state_shim = use_raw_state_shim;
 
-    auto [_, patched_bytes] = PEPatcher::patch_pe_to_memory(image_->raw_bytes(), {std::move(ps)});
+    const std::vector<uint8_t> base_pe_bytes =
+        image_->raw_bytes().empty() ? image_->synthesize_pe_bytes() : image_->raw_bytes();
+    auto [_, patched_bytes] = PEPatcher::patch_pe_to_memory(base_pe_bytes, {std::move(ps)});
     patched_img = PEImage::load_bytes(patched_bytes, "<patched-memory>");
   }
 
-  return MicroEmulator::verify_by_emulation(*image_, va, *patched_img, va, cases, nullptr, nullptr, stub_iat,
-                                            max_insns);
+  std::optional<OverlayMap> ov_a;
+  std::optional<OverlayMap> ov_b;
+  if (overlay != nullptr) {
+    const auto& base_regs = image_->base_overlay().regions();
+    const auto& user_regs = overlay->regions();
+    bool cloned_from_base = (user_regs.size() >= base_regs.size());
+    if (cloned_from_base) {
+      for (size_t i = 0; i < base_regs.size(); ++i) {
+        if (user_regs[i].va != base_regs[i].va || user_regs[i].data.size() != base_regs[i].data.size() ||
+            user_regs[i].label != base_regs[i].label) {
+          cloned_from_base = false;
+          break;
+        }
+      }
+    }
+
+    if (cloned_from_base) {
+      ov_a = overlay->clone();
+      ov_b = patched_img->clone_overlay();
+      for (size_t i = base_regs.size(); i < user_regs.size(); ++i) {
+        ov_b->add_region(user_regs[i].va, user_regs[i].data, user_regs[i].mutability, user_regs[i].label);
+      }
+    } else {
+      ov_a = image_->clone_overlay();
+      ov_b = patched_img->clone_overlay();
+      for (const auto& reg : user_regs) {
+        ov_a->add_region(reg.va, reg.data, reg.mutability, reg.label);
+        ov_b->add_region(reg.va, reg.data, reg.mutability, reg.label);
+      }
+    }
+
+    // If a user overlay region overlapped the detoured function entry at `va`,
+    // preserve the patched detour trampoline bytes on `ov_b`.
+    auto orig_entry = image_->read(va, 16);
+    auto patched_entry = patched_img->read(va, 16);
+    if (patched_entry && (!orig_entry || *patched_entry != *orig_entry)) {
+      auto cur_b_entry = ov_b->read(va, patched_entry->size());
+      if (!cur_b_entry || *cur_b_entry != *patched_entry) {
+        ov_b->add_region(va, *patched_entry, MemoryMutability::Constant, "patched_detour");
+      }
+    }
+  }
+
+  return MicroEmulator::verify_by_emulation(*image_, va, *patched_img, va, cases, ov_a ? &*ov_a : nullptr,
+                                            ov_b ? &*ov_b : nullptr, stub_iat, max_insns);
 }
 
 PatchReport Project::patch_binary(const std::string& output_pe_path, const std::vector<VA>& function_vas,

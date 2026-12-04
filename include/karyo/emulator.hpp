@@ -92,6 +92,8 @@ struct EmulationResult {
   VA final_pc = 0;
   std::map<std::string, uint64_t> final_regs;
   std::vector<VA> executed_pcs;
+  /// True when `record_trace` hit the internal trace entry cap (250,000 instructions) and dropped subsequent PCs.
+  bool trace_truncated = false;
   /// Concrete indirect branch transitions `(branch_insn_va -> target_va)` observed during trace.
   std::unordered_map<VA, std::vector<VA>> observed_indirect_edges;
   /// Captured post-execution memory slices keyed by start VA.
@@ -143,7 +145,9 @@ class MicroEmulator {
                           const EmulationOptions& opts = {}) const;
 
   static DifferentialTestResult differential_test(const PEImage& image_a, VA va_a, const PEImage& image_b, VA va_b,
-                                                  uint32_t num_vectors = 24, size_t max_insns = 100000);
+                                                  uint32_t num_vectors = 24, size_t max_insns = 100000,
+                                                  const OverlayMap* base_overlay_a = nullptr,
+                                                  const OverlayMap* base_overlay_b = nullptr);
 
   /// Runs structured concrete equivalence verification between `(image_a, va_a)` and a relocated
   /// `(image_b, va_b)` across caller-supplied `EmulationInputCase`s (supporting pointer/buffer

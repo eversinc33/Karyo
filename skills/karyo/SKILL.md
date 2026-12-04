@@ -178,7 +178,7 @@ op0 = proj.disasm(cmpxchg_vas[0], max_insns=1)[0]["operands"][0]  # {"type": "me
 emu = proj.emulate(
     0x140937BAA,
     regs={"rcx": proj.image_base},
-    record_trace=False,       # skips per-insn UC_HOOK_CODE (uses cached UC_HOOK_BLOCK for insns_executed; no executed_pcs trace)
+    record_trace=False,       # skips per-insn UC_HOOK_CODE (uses cached UC_HOOK_BLOCK for insns_executed; when True, `emu.trace_truncated` flags >250k PC cap)
     map_teb_peb=True,
     stub_iat=True,
     watch_pcs=cmpxchg_vas,    # captures full GPR snapshots (`emu.bp_hits`) at watched PCs without halting
@@ -202,7 +202,7 @@ with proj.experiment("concolic_devirt") as exp:
         initial_reg_policy="symbolic",  # or "zero" (non-arg GPRs default to symbolic `@karyo.intrinsic.entry_reg`)
         writable_image="file",          # or "unknown" (treats non-Constant writable image sections as symbolic)
         max_node_splits=64,
-        max_concrete_loop_iters=2048,   # allows concrete init/relocation loops > 64 iterations to finish cleanly
+        max_concrete_loop_iters=2048,   # unrolls concrete init/relocation loops > 64 iterations cleanly (even outside dispatcher_ranges)
         arenas=[karyo.MemoryArena("vmctx", ctx_va - 0x100, 0x700)],
         node_key=karyo.NodeKeySpec(
             vpc_expr=karyo.StateExpr.mem(ctx_va + vip_off, 8),  # or `StateExpr.reg_mem("rbp", 0x10, 8)` / `hash_regs_in_ranges=[(vm_lo, vm_hi)]`
@@ -253,8 +253,8 @@ with proj.experiment("concolic_devirt") as exp:
    - Workspace snapshots live in `<workspace>.karyo/objects/*.zst` (zstd-compressed LLVM bitcode). When debugging a custom pass on round $N$, test it directly in `<1s` against the saved `.zst` bitcode (`karyo.module_from_bitcode` or `llvm-dis-19` / `opt-19 -passes=verify`) instead of re-running rounds $0 \dots N-1$.
 
 ```python
-# 4. Verify via relocated-PE emulation and patch with dead-VM code wiping (`(va, size)`)
-emu_eq = fn.verify_by_emulation(inputs=[karyo.InputCase(args=[b"hello\x00"])], max_insns=250000)
+# 4. Verify via relocated-PE emulation (works on both PE-backed and `from_raw_code` projects; accepts optional `overlay=ov`) and patch with dead-VM code wiping (`(va, size)`)
+emu_eq = fn.verify_by_emulation(inputs=[karyo.InputCase(args=[b"hello\x00"])], overlay=ov, max_insns=250000)
 assert emu_eq.passed, emu_eq.to_dict()
 
 proj.patch_binary("sample_devirt.exe", [fn], wipe_ranges=[(vm_lo, vm_hi - vm_lo)])

@@ -25,6 +25,9 @@ class PEImage {
   const std::string& path() const { return path_; }
   const std::string& sha256() const { return sha256_; }
   const std::vector<uint8_t>& raw_bytes() const { return raw_bytes_; }
+  /// Returns `raw_bytes()` for PE-backed images, or synthesizes a minimal valid PE32/PE32+
+  /// image in memory for raw-code images so `PEPatcher` can link & relocate functions.
+  std::vector<uint8_t> synthesize_pe_bytes() const;
 
   static constexpr VA kSyntheticImportBase = 0x7DF00000ULL;
   static constexpr uint64_t kSyntheticImportStride = 16;

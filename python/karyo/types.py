@@ -214,6 +214,7 @@ class EmulationResult:
     mem_writes: List[MemWriteEvent]
     bp_hits: List[BreakpointHit]
     error: str
+    trace_truncated: bool = False
 
     def apply_snapshots(self, overlay: "OverlayMap", const: bool = True, label: str = "emu_snap") -> None:
         for va, data in self.snapshots.items():

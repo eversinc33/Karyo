@@ -660,6 +660,7 @@ using NodeKey = ConcolicNodeKey;
 struct ConcreteDeps {
   std::vector<std::pair<uint32_t, uint32_t>> regs;
   std::vector<std::pair<VA, uint32_t>> mems;
+  bool had_symbolic_branch = false;
 };
 
 enum class SpecialInsnKind : uint8_t {
@@ -2551,9 +2552,60 @@ class ExplorerSession {
       return true;
     };
 
+    // Check if all control-flow dependencies of split 0 are completely concrete in `st`
+    // and split 0 took no symbolic branch (e.g. a concrete table-relocation or init loop):
+    // grant `max_concrete_loop_iters` even outside `dispatcher_ranges`.
+    bool is_concrete_loop = false;
+    NodeKey base_tk = tk;
+    base_tk.split_id = 0;
+    if (auto dit = node_cf_deps_.find(base_tk); dit != node_cf_deps_.end() && !dit->second.had_symbolic_branch &&
+                                                (!dit->second.regs.empty() || !dit->second.mems.empty())) {
+      is_concrete_loop = true;
+      for (const auto& [coff, sz] : dit->second.regs) {
+        if (!st.reg_known.known(coff, sz)) {
+          is_concrete_loop = false;
+          break;
+        }
+      }
+      if (is_concrete_loop) {
+        for (const auto& [mva, sz] : dit->second.mems) {
+          llvm::APInt sv;
+          if (!read_concrete_mem(mva, sz, st, sv)) {
+            is_concrete_loop = false;
+            break;
+          }
+        }
+      }
+    }
+
+    auto is_concrete_loop_reentry = [&]() -> bool {
+      if (!is_concrete_loop || opts_.max_concrete_loop_iters == 0) return false;
+      if (!node_bb_.contains(base_tk)) return false;
+      if (from_nk.addr == next_addr || from_nk.split_id > 0) return true;
+      // Bounded reachability from `base_tk` to `from_nk` detects multi-block concrete loop
+      // back-edges while avoiding splitting acyclic diamond merges.
+      std::vector<NodeKey> q;
+      std::set<NodeKey> vis;
+      q.push_back(base_tk);
+      vis.insert(base_tk);
+      constexpr size_t kMaxBfsNodes = 128;
+      for (size_t qi = 0; qi < q.size() && vis.size() <= kMaxBfsNodes; ++qi) {
+        auto oit = outgoing_edges_.find(q[qi]);
+        if (oit == outgoing_edges_.end()) continue;
+        for (const auto& nxt : oit->second) {
+          if (nxt == from_nk) return true;
+          if (vis.insert(nxt).second) {
+            q.push_back(nxt);
+          }
+        }
+      }
+      return false;
+    };
+
     const bool track_block_deps = in_disp_node || get_or_lift_block(next_addr).has_indirect_transfer;
+    const bool allow_split = track_block_deps || is_concrete_loop_reentry();
     bool split_capped = false;
-    if (opts_.max_node_revisits > 0 && track_block_deps) {
+    if (opts_.max_node_revisits > 0 && allow_split) {
       auto agrees_on_deps = [&](const NodeKey& cand) -> bool {
         const ConcolicState& prev = node_entry_state_.at(cand);
         if (in_disp_node && !opts_.node_key.key_exprs.empty()) {
@@ -2589,31 +2641,6 @@ class ExplorerSession {
         }
         return true;
       };
-
-      // Check if all control-flow dependencies of split 0 are completely concrete in `st`
-      // (e.g. a pure concrete VM handler-table initialization loop): grant `max_concrete_loop_iters`.
-      bool is_concrete_loop = false;
-      NodeKey base_tk = tk;
-      base_tk.split_id = 0;
-      if (auto dit = node_cf_deps_.find(base_tk);
-          dit != node_cf_deps_.end() && (!dit->second.regs.empty() || !dit->second.mems.empty())) {
-        is_concrete_loop = true;
-        for (const auto& [coff, sz] : dit->second.regs) {
-          if (!st.reg_known.known(coff, sz)) {
-            is_concrete_loop = false;
-            break;
-          }
-        }
-        if (is_concrete_loop) {
-          for (const auto& [mva, sz] : dit->second.mems) {
-            llvm::APInt sv;
-            if (!read_concrete_mem(mva, sz, st, sv)) {
-              is_concrete_loop = false;
-              break;
-            }
-          }
-        }
-      }
 
       const uint32_t max_splits =
           is_concrete_loop ? std::max(opts_.max_node_splits, opts_.max_concrete_loop_iters) : opts_.max_node_splits;
@@ -3847,11 +3874,13 @@ class ExplorerSession {
     }
 
     const bool track_cf_deps = blk.has_indirect_transfer || (opts_.node_key.vpc_expr && nk.vpc == 0) ||
-                               in_va_ranges(nk.addr, opts_.node_key.dispatcher_ranges);
+                               in_va_ranges(nk.addr, opts_.node_key.dispatcher_ranges) ||
+                               (opts_.max_node_revisits > 0 && opts_.max_concrete_loop_iters > 0);
     ConcreteDeps* cf_deps = track_cf_deps ? &node_cf_deps_[nk] : nullptr;
     if (cf_deps) {
       cf_deps->regs.clear();
       cf_deps->mems.clear();
+      cf_deps->had_symbolic_branch = false;
     }
     auto record_reg_dep = [&](uint32_t coff, uint32_t sz) {
       if (!cf_deps) return;
@@ -5352,6 +5381,7 @@ class ExplorerSession {
               }
 
               // Symbolic branch condition -> fork execution frame cleanly!
+              if (cf_deps) cf_deps->had_symbolic_branch = true;
               llvm::Value* cond_i1 = ir.CreateICmpNE(cond_sv.ir, llvm::ConstantInt::get(cond_sv.ir->getType(), 0));
               auto* t_bb = llvm::BasicBlock::Create(*ctx_, "forkT", out_fn_);
               auto* f_bb = llvm::BasicBlock::Create(*ctx_, "forkF", out_fn_);

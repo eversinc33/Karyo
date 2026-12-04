@@ -84,6 +84,7 @@ class Experiment:
         use_raw_state_shim: bool = False,
         stub_iat: bool = True,
         max_insns: int = 100000,
+        overlay: Optional[OverlayMap] = None,
     ) -> DifferentialTestResult:
         """Links & relocates the staged (or `candidate`) IR into an in-memory patched PE image
         and verifies equivalence against the original function across `inputs`."""
@@ -94,6 +95,7 @@ class Experiment:
             use_raw_state_shim=use_raw_state_shim,
             stub_iat=stub_iat,
             max_insns=max_insns,
+            overlay=overlay,
         )
 
     def commit(self, message: str = "", metrics: Optional[Dict[str, Any]] = None) -> str:

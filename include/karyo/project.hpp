@@ -101,11 +101,14 @@ class Project {
   /// Relocated-PE concrete equivalence verification across custom `EmulationInputCase`s
   /// (buffers/strings for `djb2`/`crc32`, caller stack args, `.data` globals, and IAT stubs).
   /// Links & relocates `candidate_mod` (or staged workspace IR) into a full in-memory patched
-  /// `PEImage` via `PEPatcher::patch_pe_to_memory` when `patched_pe_path` is empty!
+  /// `PEImage` via `PEPatcher::patch_pe_to_memory` when `patched_pe_path` is empty, including
+  /// raw-code projects (via a synthesized in-memory PE32/PE32+ image) and optional post-startup
+  /// `overlay` state.
   DifferentialTestResult verify_by_emulation(VA va, const std::vector<EmulationInputCase>& cases,
                                              const LiftedModule* candidate_mod = nullptr,
                                              const std::string& patched_pe_path = "", bool use_raw_state_shim = false,
-                                             bool stub_iat = true, size_t max_insns = 100000);
+                                             bool stub_iat = true, size_t max_insns = 100000,
+                                             const OverlayMap* overlay = nullptr);
 
   /// Compiles the specified functions (using persisted workspace IR or fresh lift) into COFF
   /// objects, links them into a `.karyo` section with detour trampolines, and writes a patched PE.

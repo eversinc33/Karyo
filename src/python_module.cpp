@@ -1505,12 +1505,12 @@ PyObject* py_project_emulate_function(PyObject*, PyObject* args) {
     PyList_SET_ITEM(bphs, static_cast<Py_ssize_t>(i), bitem);
   }
 
-  return Py_BuildValue("{s:O,s:K,s:K,s:N,s:N,s:N,s:N,s:N,s:N,s:s}", "halted_cleanly",
+  return Py_BuildValue("{s:O,s:K,s:K,s:N,s:N,s:O,s:N,s:N,s:N,s:N,s:s}", "halted_cleanly",
                        res.halted_cleanly ? Py_True : Py_False, "insns_executed",
                        static_cast<unsigned long long>(res.insns_executed), "final_pc",
                        static_cast<unsigned long long>(res.final_pc), "final_regs", fregs, "executed_pcs", pcs,
-                       "observed_indirect_edges", edges, "snapshots", snaps, "mem_writes", mws, "bp_hits", bphs,
-                       "error", res.error.c_str());
+                       "trace_truncated", res.trace_truncated ? Py_True : Py_False, "observed_indirect_edges", edges,
+                       "snapshots", snaps, "mem_writes", mws, "bp_hits", bphs, "error", res.error.c_str());
   KARYO_PY_CATCH
 }
 
@@ -2233,8 +2233,9 @@ PyObject* py_project_verify_by_emulation(PyObject*, PyObject* args) {
   int use_raw_shim = 0;
   int stub_iat = 1;
   unsigned long long max_insns = 100000;
-  if (!PyArg_ParseTuple(args, "OK|OOsiiK", &cap, &va, &cases_obj, &cand_mod_obj, &patched_path, &use_raw_shim,
-                        &stub_iat, &max_insns)) {
+  PyObject* ov_obj = Py_None;
+  if (!PyArg_ParseTuple(args, "OK|OOsiiKO", &cap, &va, &cases_obj, &cand_mod_obj, &patched_path, &use_raw_shim,
+                        &stub_iat, &max_insns, &ov_obj)) {
     return nullptr;
   }
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
@@ -2244,6 +2245,12 @@ PyObject* py_project_verify_by_emulation(PyObject*, PyObject* args) {
   if (cand_mod_obj != Py_None) {
     cand_mod = unwrap_shared<karyo::LiftedModule>(cand_mod_obj, kModuleCap);
     if (!cand_mod) return nullptr;
+  }
+
+  std::shared_ptr<karyo::OverlayMap> ov;
+  if (ov_obj != Py_None) {
+    ov = unwrap_shared<karyo::OverlayMap>(ov_obj, kOverlayCap);
+    if (!ov) return nullptr;
   }
 
   std::vector<karyo::EmulationInputCase> cases;
@@ -2356,7 +2363,7 @@ PyObject* py_project_verify_by_emulation(PyObject*, PyObject* args) {
 
   KARYO_PY_TRY
   auto r = proj->verify_by_emulation(va, cases, cand_mod.get(), patched_path ? patched_path : "", use_raw_shim != 0,
-                                     stub_iat != 0, max_insns);
+                                     stub_iat != 0, max_insns, ov.get());
   PyObject* fin = PyDict_New();
   for (const auto& [k, v] : r.failing_input) {
     PyObject* pv = PyLong_FromUnsignedLongLong(v);

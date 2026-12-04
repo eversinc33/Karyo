@@ -156,10 +156,13 @@ struct UcGuard {
   }
 };
 
+constexpr size_t kMaxTraceEntries = 250000;
+
 struct TraceHookCtx {
   uint64_t count = 0;
   bool record = true;
   bool stopped_cleanly = false;
+  bool trace_truncated = false;
   Arch arch = Arch::X86_64;
   const std::vector<RegMapEntry>* rtable = nullptr;
   std::vector<VA>* pcs = nullptr;
@@ -270,8 +273,12 @@ void code_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_dat
   auto* ctx = static_cast<TraceHookCtx*>(user_data);
   ctx->last_pc = static_cast<VA>(address);
   ++ctx->count;
-  if (ctx->record && ctx->pcs && ctx->pcs->size() < 250000) {
-    ctx->pcs->push_back(static_cast<VA>(address));
+  if (ctx->record && ctx->pcs) {
+    if (ctx->pcs->size() < kMaxTraceEntries) {
+      ctx->pcs->push_back(static_cast<VA>(address));
+    } else {
+      ctx->trace_truncated = true;
+    }
   }
 
   if (ctx->opts && ctx->opts->stop_after_indirect_jumps > 0 && ctx->uc) {
@@ -525,7 +532,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   }
 
   TraceHookCtx hook_ctx{
-      0, opts.record_trace, false,    arch_, &rtable, &res.executed_pcs, 0, &opts, &res.mem_writes, &res.bp_hits,
+      0, opts.record_trace, false,    false, arch_, &rtable, &res.executed_pcs, 0, &opts, &res.mem_writes, &res.bp_hits,
       0, ret_sentinel,      guard.uc, {},    {},
   };
 
@@ -575,6 +582,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   uint64_t until_va = opts.stop_va.value_or(ret_sentinel);
   err = uc_emu_start(guard.uc, start_va, until_va, 0, opts.max_insns);
   res.insns_executed = hook_ctx.count;
+  res.trace_truncated = hook_ctx.trace_truncated;
   res.final_regs = read_all_gprs(guard.uc, arch_, rtable);
   res.final_pc = res.final_regs[arch_ == Arch::X86_64 ? "rip" : "eip"];
   if (err == KARYO_UC_ERR_OK) {
@@ -626,7 +634,9 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
 }
 
 DifferentialTestResult MicroEmulator::differential_test(const PEImage& image_a, VA va_a, const PEImage& image_b,
-                                                        VA va_b, uint32_t num_vectors, size_t max_insns) {
+                                                        VA va_b, uint32_t num_vectors, size_t max_insns,
+                                                        const OverlayMap* base_overlay_a,
+                                                        const OverlayMap* base_overlay_b) {
   DifferentialTestResult out;
   if (image_a.arch() != image_b.arch()) {
     out.reason = "Architecture mismatch between images";
@@ -654,8 +664,8 @@ DifferentialTestResult MicroEmulator::differential_test(const PEImage& image_a, 
     }
     if (i == 1 && arg_regs.size() >= 2) opts.initial_regs[arg_regs[1]] = 0;
 
-    auto ra = emu.emulate(image_a, va_a, nullptr, opts);
-    auto rb = emu.emulate(image_b, va_b, nullptr, opts);
+    auto ra = emu.emulate(image_a, va_a, base_overlay_a, opts);
+    auto rb = emu.emulate(image_b, va_b, base_overlay_b, opts);
 
     if (!ra.halted_cleanly || !rb.halted_cleanly) {
       out.failing_input = opts.initial_regs;
@@ -689,7 +699,7 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
                                                           const OverlayMap* base_overlay_b, bool stub_iat,
                                                           size_t max_insns) {
   if (cases.empty()) {
-    return differential_test(image_a, va_a, image_b, va_b, 24, max_insns);
+    return differential_test(image_a, va_a, image_b, va_b, 24, max_insns, base_overlay_a, base_overlay_b);
   }
 
   DifferentialTestResult out;

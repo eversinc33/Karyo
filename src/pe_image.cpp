@@ -360,6 +360,101 @@ std::shared_ptr<PEImage> PEImage::from_raw_code(Arch arch, VA image_base, VA cod
   return img;
 }
 
+std::vector<uint8_t> PEImage::synthesize_pe_bytes() const {
+  if (!raw_bytes_.empty()) {
+    return raw_bytes_;
+  }
+  if (sections_.empty()) {
+    throw std::runtime_error("PEImage::synthesize_pe_bytes: image has no sections");
+  }
+
+  constexpr uint32_t kSecAlign = 0x1000;
+  constexpr uint32_t kFileAlign = 0x200;
+  auto align_up = [](uint64_t v, uint64_t a) -> uint64_t { return (v + a - 1) & ~(a - 1); };
+
+  const SectionInfo& code_sec = sections_.front();
+  const VA code_va = code_sec.va;
+  const VA sec_va = code_va & ~static_cast<VA>(kSecAlign - 1);
+  VA syn_base = image_base_;
+  if (sec_va <= syn_base) {
+    syn_base = (sec_va >= kSecAlign) ? (sec_va - kSecAlign) : 0;
+  }
+  const uint32_t text_rva = static_cast<uint32_t>(sec_va - syn_base);
+  const uint32_t code_off = static_cast<uint32_t>(code_va - sec_va);
+  const uint32_t entry_rva = static_cast<uint32_t>(entry_point_ - syn_base);
+
+  auto code_bytes = base_overlay_.read(code_va, code_sec.raw_size);
+  const size_t code_sz = code_bytes ? code_bytes->size() : 0;
+  // Pad `.text` by 0x100 bytes so detour trampolines always fit even for tiny snippets.
+  const uint32_t raw_size = static_cast<uint32_t>(align_up(code_off + code_sz + 0x100, kFileAlign));
+  const uint32_t virt_size = static_cast<uint32_t>(align_up(code_off + code_sz + 0x100, kSecAlign));
+  const uint32_t size_of_image = text_rva + virt_size;
+
+  const bool is64 = (arch_ == Arch::X86_64);
+  const uint16_t opt_size = is64 ? 0xF0 : 0xE0;
+  const uint32_t pe_off = 0x80;
+  const uint32_t hdr_size = kFileAlign;
+
+  std::vector<uint8_t> buf(hdr_size + raw_size, 0);
+  auto put_u16 = [&](size_t off, uint16_t v) { std::memcpy(buf.data() + off, &v, 2); };
+  auto put_u32 = [&](size_t off, uint32_t v) { std::memcpy(buf.data() + off, &v, 4); };
+  auto put_u64 = [&](size_t off, uint64_t v) { std::memcpy(buf.data() + off, &v, 8); };
+
+  // DOS header
+  buf[0] = 'M';
+  buf[1] = 'Z';
+  put_u32(0x3C, pe_off);
+
+  // PE signature + COFF header
+  buf[pe_off + 0] = 'P';
+  buf[pe_off + 1] = 'E';
+  const size_t coff = pe_off + 4;
+  put_u16(coff + 0,
+          static_cast<uint16_t>(is64 ? LIEF::PE::Header::MACHINE_TYPES::AMD64 : LIEF::PE::Header::MACHINE_TYPES::I386));
+  put_u16(coff + 2, 1);  // NumberOfSections
+  put_u16(coff + 16, opt_size);
+  put_u16(coff + 18, is64 ? 0x0022 : 0x0102);
+
+  // Optional header
+  const size_t opt = coff + 20;
+  put_u16(opt + 0, is64 ? 0x020B : 0x010B);
+  put_u32(opt + 4, raw_size);
+  put_u32(opt + 16, entry_rva);
+  put_u32(opt + 20, text_rva);
+  if (is64) {
+    put_u64(opt + 24, syn_base);
+  } else {
+    put_u32(opt + 24, text_rva);
+    put_u32(opt + 28, static_cast<uint32_t>(syn_base));
+  }
+  put_u32(opt + 32, kSecAlign);
+  put_u32(opt + 36, kFileAlign);
+  put_u16(opt + 40, 6);
+  put_u16(opt + 48, 6);
+  put_u32(opt + 56, size_of_image);
+  put_u32(opt + 60, hdr_size);
+  put_u16(opt + 68, 3);  // WINDOWS_CUI
+  put_u32(opt + (is64 ? 108 : 92), 16);
+
+  // Section header `.text`
+  const size_t sh = opt + opt_size;
+  std::memcpy(buf.data() + sh, ".text", 5);
+  put_u32(sh + 8, virt_size);
+  put_u32(sh + 12, text_rva);
+  put_u32(sh + 16, raw_size);
+  put_u32(sh + 20, hdr_size);
+  const uint32_t text_chars = static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::CNT_CODE) |
+                              static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE) |
+                              static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_READ);
+  put_u32(sh + 36, text_chars);
+
+  std::memset(buf.data() + hdr_size, 0xCC, raw_size);
+  if (code_bytes && !code_bytes->empty()) {
+    std::memcpy(buf.data() + hdr_size + code_off, code_bytes->data(), code_bytes->size());
+  }
+  return buf;
+}
+
 std::optional<std::vector<uint8_t>> PEImage::read(VA va, size_t size) const {
   return base_overlay_.read(va, size);
 }

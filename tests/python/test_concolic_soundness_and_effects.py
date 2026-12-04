@@ -2190,6 +2190,165 @@ def test_x86_iat_load_indirect_call_and_vm_ret_transfer(tmp_path: Path) -> None:
         assert diff.passed, f"[{label}] verify_by_emulation failed: {diff.results}\n{res.ir.text}"
 
 
+def test_concrete_loop_outside_dispatcher_ranges_unrolls_and_resolves_table(tmp_path: Path) -> None:
+    """A 300-pass concrete relocation loop of direct branches WITHOUT `dispatcher_ranges`
+    unrolls under `max_concrete_loop_iters` and resolves a subsequent indirect table jump,
+    while a symbolic loop does not blow up."""
+    image_base = 0x140000000
+    code_va = 0x140001000
+    handler_va = 0x140001100
+    table_va = 0x140003000
+    reloc_delta = 0x1000
+    n_entries = 300
+
+    buf = bytearray(b"\xCC" * 0x200)
+    # 0x140001000:
+    #   xor ecx, ecx                                ; 31 C9
+    #   mov rdx, table_va                           ; 48 BA <qword>
+    # L (0x14000100C):
+    #   add qword ptr [rdx + rcx*8], 0x1000         ; 48 81 04 CA 00 10 00 00
+    #   inc rcx                                     ; 48 FF C1
+    #   cmp rcx, 300                                ; 48 81 F9 2C 01 00 00
+    #   jb L                                        ; 72 EC
+    #   jmp qword ptr [rdx + 7*8]                   ; FF 62 38
+    entry_code = (
+        b"\x31\xC9"
+        + b"\x48\xBA" + struct.pack("<Q", table_va)
+        + b"\x48\x81\x04\xCA" + struct.pack("<I", reloc_delta)
+        + b"\x48\xFF\xC1"
+        + b"\x48\x81\xF9" + struct.pack("<I", n_entries)
+        + b"\x72\xEC"
+        + b"\xFF\x62\x38"
+    )
+    buf[0 : len(entry_code)] = entry_code
+    # Handler at 0x140001100: mov eax, 7; ret
+    buf[0x100:0x106] = b"\xB8\x07\x00\x00\x00\xC3"
+
+    proj = karyo.from_raw_code("x86_64", image_base, code_va, bytes(buf), tmp_path / "concrete_loop_ws")
+    ov = proj.overlay
+    raw_table = struct.pack("<Q", handler_va - reloc_delta) * n_entries
+    ov.add_mutable(table_va, raw_table, label="reloc_table")
+
+    # Crucially: NO dispatcher_ranges set!
+    cfg = karyo.ConcolicConfig(
+        entry_va=code_va,
+        max_node_splits=16,
+        max_concrete_loop_iters=512,
+    )
+    res = proj.explore_concolic(cfg, overlay=ov)
+    ok, err = res.ir.verify()
+    assert ok, f"IR verify failed: {err}\n{res.ir.text}"
+    assert len(res.unresolved_sites) == 0, f"Unexpected unresolved sites: {res.unresolved_sites}\n{res.ir.text}"
+    assert res.vm_exits == 1, f"Expected 1 clean exit, got {res.vm_exits}\n{res.ir.text}"
+    assert "ret i64 7" in res.ir.text, f"Expected `ret i64 7`:\n{res.ir.text}"
+
+    # Verify a symbolic loop (bound in rcx) does NOT blow up under max_concrete_loop_iters:
+    #   xor eax, eax; xor edx, edx
+    # L: cmp rdx, rcx; jae done; add eax, 3; inc rdx; jmp L
+    # done: ret
+    sym_loop = (
+        b"\x31\xC0"
+        b"\x31\xD2"
+        b"\x48\x39\xCA"
+        b"\x73\x08"
+        b"\x83\xC0\x03"
+        b"\x48\xFF\xC2"
+        b"\xEB\xF3"
+        b"\xC3"
+    )
+    proj_sym = karyo.from_raw_code("x86_64", image_base, code_va, sym_loop, tmp_path / "sym_loop_ws")
+    res_sym = proj_sym.explore_concolic(
+        karyo.ConcolicConfig(entry_va=code_va, max_node_splits=16, max_concrete_loop_iters=512)
+    )
+    ok_s, err_s = res_sym.ir.verify()
+    assert ok_s, f"Symbolic loop IR verify failed: {err_s}\n{res_sym.ir.text}"
+    assert len(res_sym.places) < 32, f"Symbolic loop blew up to {len(res_sym.places)} places!"
+
+
+def test_verify_by_emulation_raw_code_and_overlay(tmp_path: Path) -> None:
+    """`verify_by_emulation` supports `from_raw_code` projects (both x64 and x86) and
+    accepts an optional `overlay` for post-startup runtime state."""
+    # x86-64 raw function: mov rax, [0x140003000]; add rax, rcx; ret
+    data_va = 0x140003000
+    code64 = b"\x48\xA1" + struct.pack("<Q", data_va) + b"\x48\x01\xC8\xC3"
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code64, tmp_path / "raw64_ws")
+
+    ov = proj.overlay
+    ov.add_mutable(data_va, struct.pack("<Q", 0x1000), label="runtime_global")
+
+    # Lift matching IR (keeps load from runtime_global, or folds constant if const)
+    res_good = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=1), overlay=ov)
+    ok, err = res_good.ir.verify()
+    assert ok, err
+
+    # Build a mismatching IR from a different raw function: mov rax, 0x9999; ret
+    proj_bad = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, b"\xB8\x99\x99\x00\x00\xC3", tmp_path / "bad64_ws")
+    res_bad = proj_bad.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=1))
+
+    fn = proj.func(0x140001000)
+    cases = [karyo.InputCase(args=[1]), karyo.InputCase(args=[42])]
+
+    diff_ok = fn.verify_by_emulation(candidate=res_good.ir, inputs=cases, overlay=ov)
+    assert diff_ok.passed, f"Expected raw-code verify_by_emulation to pass: {diff_ok.reason} / {diff_ok.results}"
+    assert diff_ok.vectors_tested == 2
+    assert diff_ok.results[0].expected_ret == 0x1001
+    assert diff_ok.results[0].actual_ret == 0x1001
+    assert diff_ok.results[1].expected_ret == 0x102A
+    assert diff_ok.results[1].actual_ret == 0x102A
+
+    diff_bad = fn.verify_by_emulation(candidate=res_bad.ir, inputs=[karyo.InputCase(args=[1])], overlay=ov)
+    assert not diff_bad.passed
+    assert diff_bad.results[0].status == "ret_mismatch"
+    assert diff_bad.results[0].expected_ret == 0x1001
+    assert diff_bad.results[0].actual_ret == 0x9999
+
+    # Also test 32-bit x86 raw-code project with overlay!
+    data_va32 = 0x403000
+    # mov eax, [0x403000]; add eax, [esp+4]; ret
+    code32 = b"\xA1" + struct.pack("<I", data_va32) + b"\x03\x44\x24\x04\xC3"
+    proj32 = karyo.from_raw_code("x86", 0x400000, 0x401000, code32, tmp_path / "raw32_ws")
+    ov32 = proj32.overlay
+    ov32.add_mutable(data_va32, struct.pack("<I", 0x200), label="runtime_global32")
+    res32 = proj32.explore_concolic(karyo.ConcolicConfig(entry_va=0x401000, num_args=1), overlay=ov32)
+    diff32 = proj32.func(0x401000).verify_by_emulation(
+        candidate=res32.ir,
+        inputs=[karyo.InputCase(args=[5]), karyo.InputCase(args=[10])],
+        overlay=ov32,
+    )
+    assert diff32.passed, f"x86 raw-code verify_by_emulation failed: {diff32.reason} / {diff32.results}"
+    assert diff32.results[0].expected_ret == 0x205
+    assert diff32.results[1].actual_ret == 0x20A
+
+
+def test_emulator_trace_truncated_flag(tmp_path: Path) -> None:
+    """`EmulationResult.trace_truncated` is False on short runs and True when exceeding
+    the 250,000-entry `executed_pcs` trace cap."""
+    # Short run: xor eax, eax; inc eax; ret
+    short_code = b"\x31\xC0\xFF\xC0\xC3"
+    proj_short = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, short_code, tmp_path / "short_emu_ws")
+    r_short = proj_short.emulate(0x140001000, record_trace=True)
+    assert r_short.halted_cleanly
+    assert r_short.trace_truncated is False
+    assert len(r_short.executed_pcs) == r_short.insns_executed
+
+    # Long run (> 250,000 instructions):
+    #   mov ecx, 130000   ; B9 D0 FB 01 00
+    # L:
+    #   dec ecx           ; FF C9
+    #   jnz L             ; 75 FC
+    #   mov eax, 99       ; B8 63 00 00 00
+    #   ret               ; C3
+    long_code = b"\xB9" + struct.pack("<I", 130000) + b"\xFF\xC9\x75\xFC\xB8\x63\x00\x00\x00\xC3"
+    proj_long = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, long_code, tmp_path / "long_emu_ws")
+    r_long = proj_long.emulate(0x140001000, max_insns=300000, record_trace=True)
+    assert r_long.halted_cleanly, f"Expected clean halt, error={r_long.error}"
+    assert r_long.final_regs["rax"] == 99
+    assert r_long.insns_executed > 250000
+    assert len(r_long.executed_pcs) == 250000
+    assert r_long.trace_truncated is True
+
+
+
 
 
 
