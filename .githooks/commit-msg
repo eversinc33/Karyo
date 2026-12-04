@@ -26,4 +26,10 @@ EOF
     exit 1
 fi
 
+# Karyo architecture guard: fix commits must name the owning layer.
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -x "$HOOK_DIR/karyo-guard" ]; then
+    "$HOOK_DIR/karyo-guard" message "$MSG_FILE"
+fi
+
 exit 0

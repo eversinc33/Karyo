@@ -18,4 +18,10 @@ if command -v clang-format >/dev/null 2>&1 && [ -f .clang-format ]; then
     fi
 fi
 
+# Karyo architecture guard: reject new ad-hoc recognizers in the core.
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -x "$HOOK_DIR/karyo-guard" ]; then
+    "$HOOK_DIR/karyo-guard" diff
+fi
+
 exit 0

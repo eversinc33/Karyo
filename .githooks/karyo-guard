@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Karyo architecture guard.
+
+Invoked as:
+  karyo-guard diff              from .githooks/pre-commit
+  karyo-guard message <file>    from .githooks/commit-msg
+
+Both checks are about steering fixes to the layer that owns a concept instead of
+adding another special case in the middle of the lifting/concolic/Z3 core.
+"""
+
+import re
+import subprocess
+import sys
+
+ALLOW_MARKER = "KARYO-ALLOW:"
+
+CORE_PATH = re.compile(r"(?:src|include/karyo)/[^/]+\.(?:cpp|hpp|h|cc)$")
+LIFTER_PATH = re.compile(
+    r"(llvm_lifter|concolic_explorer|z3_engine|pe_patcher|disasm|emulator|project|ir_verbs|pcode_lowering)\.(cpp|hpp)$"
+)
+DECLARATIVE_PATH = re.compile(r"(win32_abi_db|x86_semantics|x86_reg_layout|overlay)\.(cpp|hpp)$")
+
+MAGIC_VA = re.compile(r"0x[0-9a-fA-F]{7,16}(?![0-9a-fA-F])")
+BENIGN_HEX = re.compile(r"0x(?:[fF]{4,}|0+|9e3779b97f4a7c15|517cc1b727220a95)(?![0-9a-fA-F])")
+BYTE_PATTERN = re.compile(r"(?:0x[0-9a-fA-F]{2}\s*,\s*){2,}0x[0-9a-fA-F]{2}")
+DISASM_TEXT_MATCH = re.compile(r'\.(?:find|contains|starts_with)\s*\(\s*"')
+
+FIX_SUBJECT = re.compile(r"^\s*fix(?:\([^)]*\))?\s*:", re.IGNORECASE)
+ROOT_CAUSE_LINE = re.compile(r"^Root cause: [^\s;].*; local patch avoided: \S.*$", re.MULTILINE)
+
+DIFF_GUIDANCE = """
+Commit rejected: a new ad-hoc recognizer was added to the core.
+
+Fix the concept in the declarative layer that owns it instead of adding a custom branch to
+llvm_lifter.cpp / concolic_explorer.cpp / z3_engine.cpp / pe_patcher.cpp:
+  - ABI/call behavior   -> CallBoundarySpec / CallEffect / win32_abi_db.hpp
+  - exploration state   -> NodeKeySpec / StateExpr / MemoryArena
+  - memory assumptions  -> OverlayMap
+  - register/flag layout-> x86_reg_layout.hpp
+  - P-Code semantics    -> pcode_lowering / x86_semantics
+  - instruction recog.  -> the shared recognizer/table for that concept
+
+If a hard-coded constant or byte pattern is genuinely unavoidable, keep it in a
+named constant in the owning layer and annotate the line:
+  // KARYO-ALLOW: <why this is the owning layer>
+"""
+
+MESSAGE_GUIDANCE = """
+Commit rejected: fix commit is missing its root-cause line.
+
+Every fix: / fix(...): commit must state where the fix belongs and which local
+patch you avoided. Add one line to the commit message:
+
+  Root cause: <owning declarative layer>; local patch avoided: <what you did not do>
+
+Example:
+  Root cause: CallEffect; local patch avoided: special-casing this call in emit_node()
+"""
+
+
+def staged_added_lines():
+    diff = subprocess.run(
+        ["git", "diff", "--cached", "-U0", "--", "*.cpp", "*.hpp", "*.h", "*.cc"],
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout
+    path = None
+    for line in diff.splitlines():
+        if line.startswith("+++ b/"):
+            path = line[6:]
+        elif line.startswith("+") and not line.startswith("+++") and path:
+            yield path, line[1:]
+
+
+def check_diff():
+    problems = []
+    for path, line in staged_added_lines():
+        if not CORE_PATH.search(path) or DECLARATIVE_PATH.search(path):
+            continue
+        if ALLOW_MARKER in line:
+            continue
+        for hex_lit in MAGIC_VA.findall(line):
+            if not BENIGN_HEX.fullmatch(hex_lit):
+                problems.append((path, "magic VA / hex constant", line))
+                break
+        if LIFTER_PATH.search(path):
+            if BYTE_PATTERN.search(line):
+                problems.append((path, "raw byte-pattern recognizer", line))
+            if DISASM_TEXT_MATCH.search(line):
+                problems.append((path, "disassembly text match", line))
+
+    if not problems:
+        return 0
+    sys.stderr.write(DIFF_GUIDANCE)
+    sys.stderr.write("\nOffending added lines:\n")
+    for path, rule, line in problems:
+        sys.stderr.write(f"  {path}: [{rule}] {line.strip()[:160]}\n")
+    sys.stderr.write("\n")
+    return 1
+
+
+def check_message(msg_file):
+    try:
+        text = open(msg_file, encoding="utf-8").read()
+    except OSError:
+        return 0
+    subject = text.splitlines()[0] if text.splitlines() else ""
+    if FIX_SUBJECT.match(subject) and not ROOT_CAUSE_LINE.search(text):
+        sys.stderr.write(MESSAGE_GUIDANCE)
+        return 1
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2:
+        return 0
+    mode = sys.argv[1]
+    if mode == "diff":
+        return check_diff()
+    if mode == "message" and len(sys.argv) >= 3:
+        return check_message(sys.argv[2])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
