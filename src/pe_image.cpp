@@ -169,6 +169,23 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, 
     img->sections_.push_back(std::move(si));
   }
 
+  // Map PE headers read-only at ImageBase (zero-filled up to the page boundary and capped at
+  // the first section RVA), matching the Windows loader.
+  uint64_t first_section_rva = UINT64_MAX;
+  for (const auto& si : img->sections_) {
+    if (si.va >= img->image_base_) {
+      first_section_rva = std::min<uint64_t>(first_section_rva, si.va - img->image_base_);
+    }
+  }
+  const uint64_t header_bytes =
+      std::min<uint64_t>(static_cast<uint64_t>(pe->optional_header().sizeof_headers()), bytes.size());
+  const uint64_t mapped_sz = std::min<uint64_t>((header_bytes + 0xFFFULL) & ~0xFFFULL, first_section_rva);
+  if (header_bytes > 0 && mapped_sz > 0 && mapped_sz != UINT64_MAX) {
+    std::vector<uint8_t> hdr_buf(static_cast<size_t>(mapped_sz), 0);
+    std::memcpy(hdr_buf.data(), bytes.data(), static_cast<size_t>(std::min<uint64_t>(header_bytes, mapped_sz)));
+    img->base_overlay_.add_region(img->image_base_, std::move(hdr_buf), MemoryMutability::Constant, "pe:headers");
+  }
+
   // 2. Imports (IAT) — also bind synthetic loader VAs (`kSyntheticImportBase + idx*16`) into
   //    `base_overlay_` so `call [iat]` and `mov reg, [iat]; call reg` resolve to exact imports
   //    instead of unlinked Hint/Name RVAs on disk. Coalesce contiguous IAT slots into a single

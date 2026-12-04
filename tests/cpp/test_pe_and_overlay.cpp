@@ -80,6 +80,54 @@ std::vector<uint8_t> build_minimal_pe64(const std::vector<uint8_t>& text_code,
   return pe;
 }
 
+// Constructs a minimal valid Windows PE32 (I386) binary in memory for testing LIEF loading.
+std::vector<uint8_t> build_minimal_pe32(const std::vector<uint8_t>& text_code) {
+  std::vector<uint8_t> pe(0x1000, 0);
+
+  auto write_u16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+  auto write_u32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  write_u32(0x3C, 0x80);
+
+  size_t nt = 0x80;
+  pe[nt + 0] = 'P';
+  pe[nt + 1] = 'E';
+  pe[nt + 2] = 0;
+  pe[nt + 3] = 0;
+
+  size_t coff = nt + 4;
+  write_u16(coff + 0, 0x014C);   // Machine = I386
+  write_u16(coff + 2, 1);        // NumberOfSections = 1 (.text)
+  write_u16(coff + 16, 0xE0);    // SizeOfOptionalHeader = 224
+  write_u16(coff + 18, 0x0102);  // EXECUTABLE_IMAGE | 32BIT_MACHINE
+
+  size_t opt = coff + 20;
+  write_u16(opt + 0, 0x010B);       // Magic = PE32
+  write_u32(opt + 16, 0x1000);      // AddressOfEntryPoint
+  write_u32(opt + 28, 0x00400000);  // ImageBase
+  write_u32(opt + 32, 0x1000);      // SectionAlignment
+  write_u32(opt + 36, 0x200);       // FileAlignment
+  write_u16(opt + 40, 6);           // MajorOperatingSystemVersion
+  write_u16(opt + 48, 6);           // MajorSubsystemVersion
+  write_u32(opt + 56, 0x2000);      // SizeOfImage
+  write_u32(opt + 60, 0x200);       // SizeOfHeaders
+  write_u16(opt + 68, 3);           // Subsystem = CUI
+  write_u32(opt + 92, 16);          // NumberOfRvaAndSizes
+
+  size_t sec = opt + 0xE0;
+  std::memcpy(pe.data() + sec, ".text", 5);
+  write_u32(sec + 8, static_cast<uint32_t>(text_code.size()));
+  write_u32(sec + 12, 0x1000);
+  write_u32(sec + 16, 0x200);
+  write_u32(sec + 20, 0x200);
+  write_u32(sec + 36, 0x60000020);  // CODE | MEM_EXECUTE | MEM_READ
+
+  std::memcpy(pe.data() + 0x200, text_code.data(), std::min<size_t>(0x200, text_code.size()));
+  return pe;
+}
+
 }  // namespace
 
 TEST(OverlayMapTest, LayeringMutabilityAndSerialization) {
@@ -320,4 +368,99 @@ TEST(PEImageTest, PopulateIATBindingsComputesX86StdcallBytes) {
   EXPECT_EQ(iat_map.at(rep.import_iat_vas.at("GetTickCount")).stdcall_bytes, 0u);
   EXPECT_EQ(iat_map.at(rep.import_iat_vas.at("Sleep")).stdcall_bytes, 4u);
   EXPECT_EQ(iat_map.at(rep.import_iat_vas.at("MessageBoxA")).stdcall_bytes, 16u);
+}
+
+TEST(PEImageTest, MapsPEHeadersForPE64AndPE32) {
+  auto verify_headers = [](const karyo::PEImage& img, const std::vector<uint8_t>& expected_code) {
+    const karyo::VA base = img.image_base();
+    const auto& ov = img.base_overlay();
+
+    auto mz = ov.read(base, 2);
+    ASSERT_TRUE(mz.has_value());
+    EXPECT_EQ(*mz, (std::vector<uint8_t>{'M', 'Z'}));
+
+    auto lfanew = ov.read_const_uint(base + 0x3C, 4);
+    ASSERT_TRUE(lfanew.has_value());
+    EXPECT_EQ(*lfanew, 0x80u);
+
+    auto pe_sig = ov.read(base + *lfanew, 4);
+    ASSERT_TRUE(pe_sig.has_value());
+    EXPECT_EQ(*pe_sig, (std::vector<uint8_t>{'P', 'E', 0, 0}));
+    auto pe_sig_u32 = ov.read_const_uint(base + *lfanew, 4);
+    ASSERT_TRUE(pe_sig_u32.has_value());
+    EXPECT_EQ(*pe_sig_u32, 0x00004550u);
+
+    // Headers are mapped constant and zero-filled up to the 0x1000 page boundary (first section RVA).
+    EXPECT_TRUE(ov.is_constant(base, 0x1000));
+    auto pad_start = ov.read_const_uint(base + 0x200, 4);
+    ASSERT_TRUE(pad_start.has_value());
+    EXPECT_EQ(*pad_start, 0u);
+    auto pad_end = ov.read_const_uint(base + 0xFFC, 4);
+    ASSERT_TRUE(pad_end.has_value());
+    EXPECT_EQ(*pad_end, 0u);
+
+    // First section (.text at RVA 0x1000) must remain intact.
+    auto code_read = ov.read(base + 0x1000, expected_code.size());
+    ASSERT_TRUE(code_read.has_value());
+    EXPECT_EQ(*code_read, expected_code);
+  };
+
+  std::vector<uint8_t> code64 = {0xB8, 0x37, 0x13, 0x00, 0x00, 0xC3};
+  std::vector<uint8_t> rdata64 = {0xEF, 0xBE, 0xAD, 0xDE, 0x00, 0x00, 0x00, 0x00};
+  auto img64 = karyo::PEImage::load_bytes(build_minimal_pe64(code64, rdata64), "headers64.exe");
+  ASSERT_NE(img64, nullptr);
+  verify_headers(*img64, code64);
+
+  std::vector<uint8_t> code32 = {0xB8, 0x42, 0x00, 0x00, 0x00, 0xC3};
+  auto img32 = karyo::PEImage::load_bytes(build_minimal_pe32(code32), "headers32.exe");
+  ASSERT_NE(img32, nullptr);
+  verify_headers(*img32, code32);
+}
+
+TEST(PEImageTest, EmulateAndConcolicReadOwnPEHeaders) {
+  // Function at 0x140001000:
+  //   movabs rcx, 0x140000000       ; 48 B9 00 00 00 40 01 00 00 00
+  //   mov eax, dword ptr [rcx+0x3C] ; 8B 41 3C
+  //   mov eax, dword ptr [rcx+rax]  ; 8B 04 01
+  //   ret                           ; C3
+  std::vector<uint8_t> code = {
+      0x48, 0xB9, 0x00, 0x00, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x8B, 0x41, 0x3C, 0x8B, 0x04, 0x01, 0xC3,
+  };
+  std::vector<uint8_t> rdata = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  auto pe_bytes = build_minimal_pe64(code, rdata);
+
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / "karyo_pe_headers_emu_concolic_test";
+  fs::remove_all(tmp_dir);
+  fs::create_directories(tmp_dir);
+  const fs::path pe_path = tmp_dir / "pe_headers_test.exe";
+  const fs::path ws_dir = tmp_dir / "ws";
+  {
+    std::ofstream ofs(pe_path, std::ios::binary);
+    ASSERT_TRUE(ofs.good());
+    ofs.write(reinterpret_cast<const char*>(pe_bytes.data()), static_cast<std::streamsize>(pe_bytes.size()));
+  }
+
+  auto proj = karyo::Project::create(pe_path.string(), ws_dir.string(), false);
+  ASSERT_NE(proj, nullptr);
+
+  const karyo::VA entry_va = 0x140001000ULL;
+
+  // 1. Concrete Unicorn emulation reads [image_base + 0x3C] -> e_lfanew -> [image_base + e_lfanew] == "PE\0\0"
+  auto emu = proj->emulate_function(entry_va);
+  EXPECT_TRUE(emu.halted_cleanly) << emu.error;
+  ASSERT_TRUE(emu.final_regs.contains("rax"));
+  EXPECT_EQ(emu.final_regs.at("rax"), 0x00004550ULL);
+
+  // 2. ConcolicExplorer folds both constant PE header reads into `ret i64 17744` (0x00004550).
+  karyo::ConcolicOptions copts;
+  copts.entry_va = entry_va;
+  copts.num_args = 0;
+  copts.optimize = true;
+  auto crep = proj->explore_concolic(copts);
+  ASSERT_NE(crep.module, nullptr);
+  const std::string ir = crep.module->to_ir_string();
+  EXPECT_NE(ir.find("ret i64 17744"), std::string::npos) << ir;
+
+  fs::remove_all(tmp_dir);
 }
