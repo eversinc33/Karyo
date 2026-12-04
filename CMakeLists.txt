@@ -71,6 +71,7 @@ add_library(karyo_core STATIC
   src/win32_abi_db.cpp
   src/emulator.cpp
   src/sleigh_engine.cpp
+  src/x86_semantics.cpp
   src/pcode_lowering.cpp
   src/llvm_lifter.cpp
   src/ir_verbs.cpp

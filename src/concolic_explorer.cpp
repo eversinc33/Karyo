@@ -2,6 +2,7 @@
 #include <karyo/emulator.hpp>
 #include <karyo/func_summary.hpp>
 #include <karyo/pcode_lowering.hpp>
+#include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
 
 #include <atomic>
@@ -3838,19 +3839,23 @@ class ExplorerSession {
               auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(coff));
               ir.CreateStore(sv.ir, gep);
             }
-            // x86-64 architectural invariant: ANY 32-bit GPR write (EAX..R15D) zero-extends
-            // to 64 bits. Ghidra SLEIGH omits ZEXT on some 32-bit ops (e.g. `xchg [mem], r32`).
-            if (arch_ == Arch::X86_64 && vn.size == 4 && gpr64_compact_offs_.contains(coff)) {
-              std::memset(s.st.regs.data() + coff + 4, 0, 4);
-              s.st.reg_known.mark(coff + 4, 4, true);
-              if (opts_.fresh_stack) s.st.reg_stack_taint.mark(coff + 4, 4, false);
-              erase_overlapping_twoval(s.st.reg_twoval, coff + 4, 4);
+            // Apply shared sub-register write policy (x86-64 32-bit GPR writes zero-extend to 64 bits).
+            const bool is_gpr64_base = gpr64_compact_offs_.contains(coff);
+            const SubRegWritePlan wr_plan =
+                plan_subreg_write(arch_, is_gpr64_base, is_gpr64_base ? 8u : vn.size, 0u, vn.size);
+            if (wr_plan.policy == SubRegWritePolicy::ZeroExtendFull) {
+              const uint32_t hi_off = coff + wr_plan.zero_hi_byte_offset;
+              const uint32_t hi_sz = wr_plan.zero_hi_bytes;
+              std::memset(s.st.regs.data() + hi_off, 0, hi_sz);
+              s.st.reg_known.mark(hi_off, hi_sz, true);
+              if (opts_.fresh_stack) s.st.reg_stack_taint.mark(hi_off, hi_sz, false);
+              erase_overlapping_twoval(s.st.reg_twoval, hi_off, hi_sz);
               if (!sv.cval && sv.twoval) {
-                s.st.reg_twoval[coff] = {8, TwoVal{sv.twoval->v0, sv.twoval->v1, 64}};
+                s.st.reg_twoval[coff] = {wr_plan.parent_bytes, TwoVal{sv.twoval->v0, sv.twoval->v1, 64}};
               }
-              invalidate_reg_cache(s, coff + 4, 4);
-              auto* gep_hi = ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(coff + 4));
-              ir.CreateStore(llvm::ConstantInt::get(ir.getInt32Ty(), 0), gep_hi);
+              invalidate_reg_cache(s, hi_off, hi_sz);
+              auto* gep_hi = ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(hi_off));
+              ir.CreateStore(llvm::ConstantInt::get(llvm::Type::getIntNTy(*ctx_, hi_sz * 8), 0), gep_hi);
             }
             break;
           }
@@ -4211,13 +4216,18 @@ class ExplorerSession {
                       fs.reg_ssa_cache[coff] = {op.output->size, sv.ir};
                       auto* gep = fir.CreateInBoundsGEP(fir.getInt8Ty(), out_regs_, fir.getInt64(coff));
                       fir.CreateStore(sv.ir, gep);
-                      if (arch_ == Arch::X86_64 && op.output->size == 4 && gpr64_compact_offs_.contains(coff)) {
-                        std::memset(fs.st.regs.data() + coff + 4, 0, 4);
-                        fs.st.reg_known.mark(coff + 4, 4, true);
-                        erase_overlapping_twoval(fs.st.reg_twoval, coff + 4, 4);
-                        invalidate_reg_cache(fs, coff + 4, 4);
-                        auto* gep_hi = fir.CreateInBoundsGEP(fir.getInt8Ty(), out_regs_, fir.getInt64(coff + 4));
-                        fir.CreateStore(llvm::ConstantInt::get(fir.getInt32Ty(), 0), gep_hi);
+                      const bool is_gpr64_base = gpr64_compact_offs_.contains(coff);
+                      const SubRegWritePlan wr_plan = plan_subreg_write(
+                          arch_, is_gpr64_base, is_gpr64_base ? 8u : op.output->size, 0u, op.output->size);
+                      if (wr_plan.policy == SubRegWritePolicy::ZeroExtendFull) {
+                        const uint32_t hi_off = coff + wr_plan.zero_hi_byte_offset;
+                        const uint32_t hi_sz = wr_plan.zero_hi_bytes;
+                        std::memset(fs.st.regs.data() + hi_off, 0, hi_sz);
+                        fs.st.reg_known.mark(hi_off, hi_sz, true);
+                        erase_overlapping_twoval(fs.st.reg_twoval, hi_off, hi_sz);
+                        invalidate_reg_cache(fs, hi_off, hi_sz);
+                        auto* gep_hi = fir.CreateInBoundsGEP(fir.getInt8Ty(), out_regs_, fir.getInt64(hi_off));
+                        fir.CreateStore(llvm::ConstantInt::get(llvm::Type::getIntNTy(*ctx_, hi_sz * 8), 0), gep_hi);
                       }
                     }
                   };
@@ -4266,19 +4276,19 @@ class ExplorerSession {
                        [&](auto* a, auto* b) { return ir.CreateMul(a, b); });
               break;
             case ghidra::CPUI_INT_DIV:
-              eval_bin([](const auto& a, const auto& b) { return b.isZero() ? a : a.udiv(b); },
+              eval_bin([](const auto& a, const auto& b) { return is_udiv_defined(b) ? a.udiv(b) : a; },
                        [&](auto* a, auto* b) { return ir.CreateUDiv(a, b); });
               break;
             case ghidra::CPUI_INT_SDIV:
-              eval_bin([](const auto& a, const auto& b) { return b.isZero() ? a : a.sdiv(b); },
+              eval_bin([](const auto& a, const auto& b) { return is_sdiv_defined(a, b) ? a.sdiv(b) : a; },
                        [&](auto* a, auto* b) { return ir.CreateSDiv(a, b); });
               break;
             case ghidra::CPUI_INT_REM:
-              eval_bin([](const auto& a, const auto& b) { return b.isZero() ? a : a.urem(b); },
+              eval_bin([](const auto& a, const auto& b) { return is_udiv_defined(b) ? a.urem(b) : a; },
                        [&](auto* a, auto* b) { return ir.CreateURem(a, b); });
               break;
             case ghidra::CPUI_INT_SREM:
-              eval_bin([](const auto& a, const auto& b) { return b.isZero() ? a : a.srem(b); },
+              eval_bin([](const auto& a, const auto& b) { return is_sdiv_defined(a, b) ? a.srem(b) : a; },
                        [&](auto* a, auto* b) { return ir.CreateSRem(a, b); });
               break;
             case ghidra::CPUI_INT_AND:
@@ -4298,40 +4308,36 @@ class ExplorerSession {
               unsigned bw = a.ir->getType()->getIntegerBitWidth();
               SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
               if (a.cval && b.cval) {
-                uint64_t sh = b.cval->getLimitedValue(bw);
-                llvm::APInt r = (sh >= bw) ? llvm::APInt(bw, 0) : a.cval->shl(static_cast<unsigned>(sh));
+                llvm::APInt r = eval_pcode_shl(*a.cval, *b.cval);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else if (a.cval && a.cval->isZero()) {
                 llvm::APInt z(bw, 0);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
               } else if (b.cval) {
-                uint64_t sh = b.cval->getLimitedValue(bw);
-                if (sh >= bw) {
+                if (!is_shift_count_defined(*b.cval, bw)) {
                   llvm::APInt z(bw, 0);
                   write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
-                } else if (sh == 0) {
-                  write_vn(*op.output, a);
                 } else {
-                  std::optional<TwoVal> tv;
-                  if (a.twoval && bw <= 64) {
-                    llvm::APInt r0 = llvm::APInt(bw, a.twoval->v0).shl(static_cast<unsigned>(sh));
-                    llvm::APInt r1 = llvm::APInt(bw, a.twoval->v1).shl(static_cast<unsigned>(sh));
-                    if (r0 == r1) {
-                      write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
-                      break;
+                  uint64_t sh = b.cval->getLimitedValue(bw);
+                  if (sh == 0) {
+                    write_vn(*op.output, a);
+                  } else {
+                    std::optional<TwoVal> tv;
+                    if (a.twoval && bw <= 64) {
+                      llvm::APInt r0 = llvm::APInt(bw, a.twoval->v0).shl(static_cast<unsigned>(sh));
+                      llvm::APInt r1 = llvm::APInt(bw, a.twoval->v1).shl(static_cast<unsigned>(sh));
+                      if (r0 == r1) {
+                        write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
+                        break;
+                      }
+                      tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
                     }
-                    tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
+                    write_vn(*op.output,
+                             SymVal{ir.CreateShl(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)), std::nullopt, tv});
                   }
-                  write_vn(*op.output,
-                           SymVal{ir.CreateShl(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)), std::nullopt, tv});
                 }
               } else {
-                auto* bw_c = llvm::ConstantInt::get(a.ir->getType(), bw);
-                auto* z_c = llvm::ConstantInt::get(a.ir->getType(), 0);
-                auto* oob = ir.CreateICmpUGE(b.ir, bw_c);
-                auto* safe_sh = ir.CreateSelect(oob, z_c, b.ir);
-                auto* res = ir.CreateSelect(oob, z_c, ir.CreateShl(a.ir, safe_sh));
-                write_vn(*op.output, SymVal{res, std::nullopt});
+                write_vn(*op.output, SymVal{emit_pcode_shl(ir, a.ir, b.ir), std::nullopt});
               }
               break;
             }
@@ -4340,40 +4346,36 @@ class ExplorerSession {
               unsigned bw = a.ir->getType()->getIntegerBitWidth();
               SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
               if (a.cval && b.cval) {
-                uint64_t sh = b.cval->getLimitedValue(bw);
-                llvm::APInt r = (sh >= bw) ? llvm::APInt(bw, 0) : a.cval->lshr(static_cast<unsigned>(sh));
+                llvm::APInt r = eval_pcode_lshr(*a.cval, *b.cval);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else if (a.cval && a.cval->isZero()) {
                 llvm::APInt z(bw, 0);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
               } else if (b.cval) {
-                uint64_t sh = b.cval->getLimitedValue(bw);
-                if (sh >= bw) {
+                if (!is_shift_count_defined(*b.cval, bw)) {
                   llvm::APInt z(bw, 0);
                   write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, z), z});
-                } else if (sh == 0) {
-                  write_vn(*op.output, a);
                 } else {
-                  std::optional<TwoVal> tv;
-                  if (a.twoval && bw <= 64) {
-                    llvm::APInt r0 = llvm::APInt(bw, a.twoval->v0).lshr(static_cast<unsigned>(sh));
-                    llvm::APInt r1 = llvm::APInt(bw, a.twoval->v1).lshr(static_cast<unsigned>(sh));
-                    if (r0 == r1) {
-                      write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
-                      break;
+                  uint64_t sh = b.cval->getLimitedValue(bw);
+                  if (sh == 0) {
+                    write_vn(*op.output, a);
+                  } else {
+                    std::optional<TwoVal> tv;
+                    if (a.twoval && bw <= 64) {
+                      llvm::APInt r0 = llvm::APInt(bw, a.twoval->v0).lshr(static_cast<unsigned>(sh));
+                      llvm::APInt r1 = llvm::APInt(bw, a.twoval->v1).lshr(static_cast<unsigned>(sh));
+                      if (r0 == r1) {
+                        write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r0), r0});
+                        break;
+                      }
+                      tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
                     }
-                    tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw);
+                    write_vn(*op.output, SymVal{ir.CreateLShr(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)),
+                                                std::nullopt, tv});
                   }
-                  write_vn(*op.output,
-                           SymVal{ir.CreateLShr(a.ir, llvm::ConstantInt::get(a.ir->getType(), sh)), std::nullopt, tv});
                 }
               } else {
-                auto* bw_c = llvm::ConstantInt::get(a.ir->getType(), bw);
-                auto* z_c = llvm::ConstantInt::get(a.ir->getType(), 0);
-                auto* oob = ir.CreateICmpUGE(b.ir, bw_c);
-                auto* safe_sh = ir.CreateSelect(oob, z_c, b.ir);
-                auto* res = ir.CreateSelect(oob, z_c, ir.CreateLShr(a.ir, safe_sh));
-                write_vn(*op.output, SymVal{res, std::nullopt});
+                write_vn(*op.output, SymVal{emit_pcode_lshr(ir, a.ir, b.ir), std::nullopt});
               }
               break;
             }
@@ -4382,15 +4384,12 @@ class ExplorerSession {
               unsigned bw = a.ir->getType()->getIntegerBitWidth();
               SymVal b = coerce_sv(read_vn(op.inputs[1]), bw);
               if (a.cval && b.cval) {
-                uint64_t sh = b.cval->getLimitedValue(bw);
-                llvm::APInt r = (sh >= bw) ? (a.cval->isNegative() ? llvm::APInt::getAllOnes(bw) : llvm::APInt(bw, 0))
-                                           : a.cval->ashr(static_cast<unsigned>(sh));
+                llvm::APInt r = eval_pcode_ashr(*a.cval, *b.cval);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else if (a.cval && (a.cval->isZero() || a.cval->isAllOnes())) {
                 write_vn(*op.output, a);
               } else if (b.cval) {
-                uint64_t sh = b.cval->getLimitedValue(bw);
-                unsigned clamped = (sh >= bw) ? (bw - 1) : static_cast<unsigned>(sh);
+                unsigned clamped = clamped_ashr_count(b.cval->getLimitedValue(bw), bw);
                 if (clamped == 0) {
                   write_vn(*op.output, a);
                 } else {
@@ -4408,10 +4407,7 @@ class ExplorerSession {
                                               std::nullopt, tv});
                 }
               } else {
-                auto* max_c = llvm::ConstantInt::get(a.ir->getType(), bw - 1);
-                auto* oob = ir.CreateICmpUGE(b.ir, max_c);
-                auto* safe_sh = ir.CreateSelect(oob, max_c, b.ir);
-                write_vn(*op.output, SymVal{ir.CreateAShr(a.ir, safe_sh), std::nullopt});
+                write_vn(*op.output, SymVal{emit_pcode_ashr(ir, a.ir, b.ir), std::nullopt});
               }
               break;
             }
@@ -4627,7 +4623,7 @@ class ExplorerSession {
               unsigned out_bits = out_sz * 8;
               unsigned shift_bits = lo_sz * 8;
               if (hi.cval && lo.cval) {
-                llvm::APInt r = (hi.cval->zextOrTrunc(out_bits) << shift_bits) | lo.cval->zextOrTrunc(out_bits);
+                llvm::APInt r = eval_pcode_piece(*hi.cval, *lo.cval, out_bits, shift_bits);
                 write_vn(*op.output, SymVal{llvm::ConstantInt::get(*ctx_, r), r});
               } else {
                 uint16_t pmask = 0;
@@ -4653,12 +4649,8 @@ class ExplorerSession {
                     }
                   }
                 }
-                auto* out_ty = llvm::Type::getIntNTy(*ctx_, out_bits);
-                llvm::Value* hv = ir.CreateZExtOrTrunc(hi.ir, out_ty);
-                llvm::Value* lv = ir.CreateZExtOrTrunc(lo.ir, out_ty);
-                write_vn(*op.output,
-                         SymVal{ir.CreateOr(ir.CreateShl(hv, llvm::ConstantInt::get(out_ty, shift_bits)), lv),
-                                std::nullopt, std::nullopt, pmask, pbytes});
+                write_vn(*op.output, SymVal{emit_pcode_piece(ir, hi.ir, lo.ir, out_bits, shift_bits), std::nullopt,
+                                            std::nullopt, pmask, pbytes});
               }
               break;
             }

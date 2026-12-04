@@ -89,8 +89,8 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
 
 ### 4.3 Lifting Pipeline: x86 $\rightarrow$ SLEIGH P-Code $\rightarrow$ Clean LLVM IR
 
-1. **Decode & Raw Semantics (SLEIGH P-Code $\rightarrow$ Shared `pcode_lowering`):**
-   - Translate basic block bytes using Ghidra's x86/x86-64 SLEIGH specs (`x86.sla` / `x86-64.sla`) into canonical `PCodeOp` sequences (varnodes: `Register`, `Unique`, `Const`, `Ram`), lowered through the shared `pcode_lowering` layer (`include/karyo/pcode_lowering.hpp`) used by both `LLVMLifter` and `ConcolicExplorer`, supporting GPRs, 80-bit x87 FPU (`x86_fp80`, `ST0..ST7`), SSE (`XMM0..15`), and AVX2/AVX-512 (`YMM0..15`, `ZMM0..31`).
+1. **Decode & Raw Semantics (SLEIGH P-Code $\rightarrow$ Shared `x86_semantics` & `pcode_lowering`):**
+   - Translate basic block bytes using Ghidra's x86/x86-64 SLEIGH specs (`x86.sla` / `x86-64.sla`) into canonical `PCodeOp` sequences (varnodes: `Register`, `Unique`, `Const`, `Ram`), lowered through the shared `x86_semantics` (`include/karyo/x86_semantics.hpp`: sub-register write policy, shift/piece masking, division/remainder definedness predicates, byte-width conversion) and `pcode_lowering` (`include/karyo/pcode_lowering.hpp`) layers shared across `LLVMLifter`, `ConcolicExplorer`, and `Z3Engine`, supporting GPRs, 80-bit x87 FPU (`x86_fp80`, `ST0..ST7`), SSE (`XMM0..15`), and AVX2/AVX-512 (`YMM0..15`, `ZMM0..31`).
 2. **Pre-LLVM P-Code Normalization:**
    - **Dead-Flag Elimination:** Backward liveness over `CF, PF, AF, ZF, SF, OF` before LLVM IR emission, cutting raw flag noise by ~70–80%.
    - **Sub-register Coalescing:** Normalizes partial register reads/writes (`AL`/`AX`/`EAX`/`RAX`) and x86-64 implicit 32-bit zero extension.

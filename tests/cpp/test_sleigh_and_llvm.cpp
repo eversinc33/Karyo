@@ -2,7 +2,13 @@
 #include <karyo/disasm.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/overlay.hpp>
+#include <karyo/pcode_lowering.hpp>
 #include <karyo/sleigh_engine.hpp>
+#include <karyo/x86_semantics.hpp>
+#include <karyo/z3_engine.hpp>
+
+#include <llvm/IR/IRBuilder.h>
+#include <opcodes.hh>
 
 TEST(SleighLLVMTest, MBACollapsesToSingleAddAndEmitsCoff) {
   // Classic linear MBA obfuscation for (rcx + rdx):
@@ -150,4 +156,233 @@ TEST(SleighLLVMTest, BitscanNormalizationEliminatesIntraInsnLoops) {
     EXPECT_FALSE(has_branch) << name << " still has intra-insn branch:\n" << dump.str();
     EXPECT_TRUE(has_lzcount) << name << " missing LZCOUNT:\n" << dump.str();
   }
+}
+
+TEST(SleighLLVMTest, X64SubRegister32BitWriteZeroExtendsWhile8And16BitPreserve) {
+  // x86-64: `xchg [rsp], eax` writes a 4-byte EAX register varnode in SLEIGH without an
+  // explicit ZEXT to RAX. Architectural x86-64 semantics require zeroing bits [32, 64) of RAX.
+  //   mov rax, rcx                      (48 89 c8)
+  //   mov dword ptr [rsp], 0x12345678   (c7 04 24 78 56 34 12)
+  //   xchg [rsp], eax                   (87 04 24)
+  //   ret                               (c3)
+  std::vector<uint8_t> xchg32_code = {
+      0x48, 0x89, 0xC8, 0xC7, 0x04, 0x24, 0x78, 0x56, 0x34, 0x12, 0x87, 0x04, 0x24, 0xC3,
+  };
+
+  karyo::OverlayMap ov;
+  ov.add_region(0x140001000ULL, xchg32_code, karyo::MemoryMutability::Constant);
+
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  karyo::LiftOptions opts;
+  opts.opt_pipeline = "default<O2>";
+  auto lifted = lifter.lift_cfg(dis.build_cfg(ov, 0x140001000ULL), ov, "xchg32_zext", opts);
+
+  std::string err;
+  ASSERT_TRUE(lifted->verify(&err)) << err;
+  std::string ir = lifted->to_ir_string();
+  // After O2, RAX must be the zero-extended 32-bit value 0x12345678 (305419896),
+  // with zero dependence on upper 32 bits of %rcx (no `and i64 %rcx, -4294967296`).
+  EXPECT_NE(ir.find("ret i64 305419896"), std::string::npos)
+      << "32-bit GPR write failed to zero-extend RAX upper 32 bits:\n"
+      << ir;
+  EXPECT_EQ(ir.find("-4294967296"), std::string::npos) << "32-bit GPR write preserved upper 32 bits of RAX:\n" << ir;
+
+  // Also verify pure register 32-bit write (`mov rax, rcx; add eax, edx; ret`) end-to-end via Z3.
+  std::vector<uint8_t> add32_code = {0x48, 0x89, 0xC8, 0x01, 0xD0, 0xC3};
+  karyo::OverlayMap ov_add32;
+  ov_add32.add_region(0x140001800ULL, add32_code, karyo::MemoryMutability::Constant);
+  auto lifted_add32 = lifter.lift_cfg(dis.build_cfg(ov_add32, 0x140001800ULL), ov_add32, "add32_zext", opts);
+  ASSERT_TRUE(lifted_add32->verify(&err)) << err;
+
+  auto expected_add32 = karyo::LiftedModule::from_ir(R"(
+    define i64 @expected_add32(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+      %a = trunc i64 %rcx to i32
+      %b = trunc i64 %rdx to i32
+      %s = add i32 %a, %b
+      %z = zext i32 %s to i64
+      ret i64 %z
+    }
+  )",
+                                                     karyo::Arch::X86_64);
+  ASSERT_NE(expected_add32, nullptr);
+  auto proof_add32 = karyo::Z3Engine::verify_equiv(*lifted_add32, *expected_add32);
+  EXPECT_TRUE(proof_add32.equivalent) << "32-bit add failed to zero-extend RAX: " << proof_add32.reason;
+
+  // Contrast: 8-bit (`mov al, dl`) and 16-bit (`mov ax, dx`) writes MUST preserve upper bits.
+  //   mov rax, rcx   (48 89 c8)
+  //   mov al, dl     (88 d0)
+  //   ret            (c3)
+  std::vector<uint8_t> mov8_code = {0x48, 0x89, 0xC8, 0x88, 0xD0, 0xC3};
+  karyo::OverlayMap ov8;
+  ov8.add_region(0x140002000ULL, mov8_code, karyo::MemoryMutability::Constant);
+  auto lifted8 = lifter.lift_cfg(dis.build_cfg(ov8, 0x140002000ULL), ov8, "mov8_preserve", opts);
+  ASSERT_TRUE(lifted8->verify(&err)) << err;
+
+  auto expected8 = karyo::LiftedModule::from_ir(R"(
+    define i64 @expected8(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+      %hi = and i64 %rcx, -256
+      %lo = and i64 %rdx, 255
+      %res = or i64 %hi, %lo
+      ret i64 %res
+    }
+  )",
+                                                karyo::Arch::X86_64);
+  auto proof8 = karyo::Z3Engine::verify_equiv(*lifted8, *expected8);
+  EXPECT_TRUE(proof8.equivalent) << "8-bit GPR write did not preserve upper bits: " << proof8.reason;
+
+  //   mov rax, rcx   (48 89 c8)
+  //   mov ax, dx     (66 89 d0)
+  //   ret            (c3)
+  std::vector<uint8_t> mov16_code = {0x48, 0x89, 0xC8, 0x66, 0x89, 0xD0, 0xC3};
+  karyo::OverlayMap ov16;
+  ov16.add_region(0x140003000ULL, mov16_code, karyo::MemoryMutability::Constant);
+  auto lifted16 = lifter.lift_cfg(dis.build_cfg(ov16, 0x140003000ULL), ov16, "mov16_preserve", opts);
+  ASSERT_TRUE(lifted16->verify(&err)) << err;
+
+  auto expected16 = karyo::LiftedModule::from_ir(R"(
+    define i64 @expected16(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+      %hi = and i64 %rcx, -65536
+      %lo = and i64 %rdx, 65535
+      %res = or i64 %hi, %lo
+      ret i64 %res
+    }
+  )",
+                                                 karyo::Arch::X86_64);
+  auto proof16 = karyo::Z3Engine::verify_equiv(*lifted16, *expected16);
+  EXPECT_TRUE(proof16.equivalent) << "16-bit GPR write did not preserve upper bits: " << proof16.reason;
+}
+
+TEST(SleighLLVMTest, PCodeLoweringPieceMasksLowOperandAndHandlesShifts) {
+  auto lifted = std::make_unique<karyo::LiftedModule>(karyo::Arch::X86_64, "piece_test", 0x140001000ULL);
+  auto& ctx = lifted->context();
+  auto& mod = lifted->module();
+  auto* i64_ty = llvm::Type::getInt64Ty(ctx);
+  auto* i32_ty = llvm::Type::getInt32Ty(ctx);
+  auto* i16_ty = llvm::Type::getInt16Ty(ctx);
+  auto* fn_ty = llvm::FunctionType::get(i64_ty, {i64_ty, i64_ty, i64_ty, i64_ty}, false);
+  auto* fn = llvm::Function::Create(fn_ty, llvm::Function::ExternalLinkage, "piece_test", mod);
+  fn->getArg(0)->setName("rcx");
+  fn->getArg(1)->setName("rdx");
+  fn->getArg(2)->setName("r8");
+  fn->getArg(3)->setName("r9");
+
+  auto* bb = llvm::BasicBlock::Create(ctx, "entry", fn);
+  llvm::IRBuilder<> builder(bb);
+
+  // CPUI_PIECE with hi = i16(rcx), lo = i32(rdx) (wider than aux_bytes = 2!), out_bytes = 4.
+  // Upper 16 bits of lo MUST be masked off so they do not bleed into hi.
+  llvm::Value* hi = builder.CreateTrunc(fn->getArg(0), i16_ty);
+  llvm::Value* lo = builder.CreateTrunc(fn->getArg(1), i32_ty);
+  llvm::Value* pieced = karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_PIECE), {hi, lo},
+                                                   /*out_bytes=*/4, /*aux_bytes=*/2);
+  ASSERT_NE(pieced, nullptr);
+  builder.CreateRet(builder.CreateZExt(pieced, i64_ty));
+
+  std::string err;
+  ASSERT_TRUE(lifted->verify(&err)) << err;
+
+  auto expected = karyo::LiftedModule::from_ir(R"(
+    define i64 @expected_piece(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+      %hi16 = and i64 %rcx, 65535
+      %hi_sh = shl i64 %hi16, 16
+      %lo16 = and i64 %rdx, 65535
+      %res = or i64 %hi_sh, %lo16
+      ret i64 %res
+    }
+  )",
+                                               karyo::Arch::X86_64);
+  ASSERT_NE(expected, nullptr);
+
+  auto proof = karyo::Z3Engine::verify_equiv(*lifted, *expected);
+  EXPECT_TRUE(proof.equivalent) << "CPUI_PIECE failed to mask low operand: " << proof.reason << "\nIR:\n"
+                                << lifted->to_ir_string();
+}
+
+TEST(SleighLLVMTest, Z3NonByteMultipleStoreLoadRoundTripMatchesConcrete) {
+  auto mod_store = karyo::LiftedModule::from_ir(R"(
+    define i64 @store_load_i12(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+      %slot = alloca i16, align 2
+      store i16 0, ptr %slot, align 2
+      %v12 = trunc i64 %rcx to i12
+      store i12 %v12, ptr %slot, align 2
+      %ld12 = load i12, ptr %slot, align 2
+      %res = zext i12 %ld12 to i64
+      ret i64 %res
+    }
+  )",
+                                                karyo::Arch::X86_64);
+  ASSERT_NE(mod_store, nullptr);
+
+  auto mod_ref = karyo::LiftedModule::from_ir(R"(
+    define i64 @ref_i12(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+      %res = and i64 %rcx, 4095
+      ret i64 %res
+    }
+  )",
+                                              karyo::Arch::X86_64);
+  ASSERT_NE(mod_ref, nullptr);
+
+  auto proof = karyo::Z3Engine::verify_equiv(*mod_store, *mod_ref);
+  EXPECT_TRUE(proof.equivalent) << "Non-byte-multiple i12 store/load disagreed in Z3Engine: " << proof.reason;
+}
+
+TEST(SleighLLVMTest, SharedX86SemanticsPredicatesAndEvaluators) {
+  // 1. Sub-register write policy
+  EXPECT_TRUE(karyo::is_x64_gpr_offset(0x00));     // RAX
+  EXPECT_TRUE(karyo::is_x64_gpr_offset(0xB8));     // R15
+  EXPECT_FALSE(karyo::is_x64_gpr_offset(0x200));   // CF flag
+  EXPECT_FALSE(karyo::is_x64_gpr_offset(0x1200));  // YMM0
+
+  auto p_full = karyo::plan_subreg_write(karyo::Arch::X86_64, true, 8, 0, 8);
+  EXPECT_EQ(p_full.policy, karyo::SubRegWritePolicy::FullReplace);
+
+  auto p_zext = karyo::plan_subreg_write(karyo::Arch::X86_64, true, 8, 0, 4);
+  EXPECT_EQ(p_zext.policy, karyo::SubRegWritePolicy::ZeroExtendFull);
+  EXPECT_EQ(p_zext.zero_hi_byte_offset, 4u);
+  EXPECT_EQ(p_zext.zero_hi_bytes, 4u);
+
+  auto p_pres8 = karyo::plan_subreg_write(karyo::Arch::X86_64, true, 8, 0, 1);
+  EXPECT_EQ(p_pres8.policy, karyo::SubRegWritePolicy::PreserveOuter);
+  auto p_pres_ah = karyo::plan_subreg_write(karyo::Arch::X86_64, true, 8, 1, 1);
+  EXPECT_EQ(p_pres_ah.policy, karyo::SubRegWritePolicy::PreserveOuter);
+  EXPECT_EQ(p_pres_ah.bit_shift, 8u);
+  auto p_pres_vec = karyo::plan_subreg_write(karyo::Arch::X86_64, false, 16, 0, 4);
+  EXPECT_EQ(p_pres_vec.policy, karyo::SubRegWritePolicy::PreserveOuter);
+
+  // 2. Shift count masks, range checks, and P-Code shift evaluators
+  EXPECT_EQ(karyo::x86_shift_count_mask(64), 0x3FULL);
+  EXPECT_EQ(karyo::x86_shift_count_mask(32), 0x1FULL);
+  EXPECT_EQ(karyo::x86_shift_count_mask(16), 0x1FULL);
+  EXPECT_EQ(karyo::x86_shift_count_mask(8), 0x1FULL);
+  EXPECT_TRUE(karyo::is_shift_count_defined(31u, 32u));
+  EXPECT_FALSE(karyo::is_shift_count_defined(32u, 32u));
+  EXPECT_EQ(karyo::clamped_ashr_count(40u, 32u), 31u);
+
+  EXPECT_EQ(karyo::eval_pcode_shl(llvm::APInt(32, 0x12345678u), llvm::APInt(32, 32u)), llvm::APInt(32, 0u));
+  EXPECT_EQ(karyo::eval_pcode_lshr(llvm::APInt(32, 0x80000000u), llvm::APInt(32, 32u)), llvm::APInt(32, 0u));
+  EXPECT_EQ(karyo::eval_pcode_ashr(llvm::APInt(32, 0x80000000u), llvm::APInt(32, 32u)), llvm::APInt::getAllOnes(32));
+  EXPECT_EQ(karyo::eval_pcode_ashr(llvm::APInt(32, 0x7FFFFFFFu), llvm::APInt(32, 32u)), llvm::APInt(32, 0u));
+
+  // CPUI_PIECE concrete low-operand masking
+  EXPECT_EQ(karyo::eval_pcode_piece(llvm::APInt(16, 0x5678u), llvm::APInt(32, 0xDEAD1234u), 32u, 16u),
+            llvm::APInt(32, 0x56781234u));
+  EXPECT_EQ(karyo::eval_pcode_piece(llvm::APInt(32, 0xAAAAAAAAu), llvm::APInt(32, 0x12345678u), 32u, 32u),
+            llvm::APInt(32, 0x12345678u));
+
+  // 3. Division/remainder definedness predicates
+  EXPECT_FALSE(karyo::is_udiv_defined(0u, 32u));
+  EXPECT_TRUE(karyo::is_udiv_defined(1u, 32u));
+  EXPECT_FALSE(karyo::is_sdiv_defined(0x80000000ULL, 0xFFFFFFFFULL, 32u));
+  EXPECT_TRUE(karyo::is_sdiv_defined(0x80000000ULL, 0xFFFFFFFEULL, 32u));
+  EXPECT_FALSE(karyo::is_sdiv_defined(llvm::APInt::getSignedMinValue(64), llvm::APInt::getAllOnes(64)));
+  EXPECT_FALSE(karyo::is_sdiv_defined(llvm::APInt(64, 42), llvm::APInt(64, 0)));
+  EXPECT_TRUE(karyo::is_sdiv_defined(llvm::APInt(64, 42), llvm::APInt(64, 7)));
+
+  // 4. Byte-width helper
+  EXPECT_EQ(karyo::bit_width_to_byte_size(1u), 1u);
+  EXPECT_EQ(karyo::bit_width_to_byte_size(8u), 1u);
+  EXPECT_EQ(karyo::bit_width_to_byte_size(12u), 2u);
+  EXPECT_EQ(karyo::bit_width_to_byte_size(16u), 2u);
+  EXPECT_EQ(karyo::bit_width_to_byte_size(64u), 8u);
 }

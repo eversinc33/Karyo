@@ -1,4 +1,5 @@
 #include <karyo/pcode_lowering.hpp>
+#include <karyo/x86_semantics.hpp>
 
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InlineAsm.h>
@@ -127,29 +128,19 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
       if (inputs.size() < 2) return nullptr;
       {
         auto [a, b] = bin_operands();
-        auto* zero = llvm::ConstantInt::get(out_ty, 0);
-        auto* in_range = builder.CreateICmpULT(b, llvm::ConstantInt::get(out_ty, out_bits));
-        auto* safe_b = builder.CreateSelect(in_range, b, zero);
-        return builder.CreateSelect(in_range, builder.CreateShl(a, safe_b), zero);
+        return emit_pcode_shl(builder, a, b);
       }
     case ghidra::CPUI_INT_RIGHT:
       if (inputs.size() < 2) return nullptr;
       {
         auto [a, b] = bin_operands();
-        auto* zero = llvm::ConstantInt::get(out_ty, 0);
-        auto* in_range = builder.CreateICmpULT(b, llvm::ConstantInt::get(out_ty, out_bits));
-        auto* safe_b = builder.CreateSelect(in_range, b, zero);
-        return builder.CreateSelect(in_range, builder.CreateLShr(a, safe_b), zero);
+        return emit_pcode_lshr(builder, a, b);
       }
     case ghidra::CPUI_INT_SRIGHT:
       if (inputs.size() < 2) return nullptr;
       {
         auto [a, b] = bin_operands();
-        auto* zero = llvm::ConstantInt::get(out_ty, 0);
-        auto* in_range = builder.CreateICmpULT(b, llvm::ConstantInt::get(out_ty, out_bits));
-        auto* safe_b = builder.CreateSelect(in_range, b, zero);
-        auto* sign_fill = (out_bits > 1) ? builder.CreateAShr(a, llvm::ConstantInt::get(out_ty, out_bits - 1)) : a;
-        return builder.CreateSelect(in_range, builder.CreateAShr(a, safe_b), sign_fill);
+        return emit_pcode_ashr(builder, a, b);
       }
 
     case ghidra::CPUI_INT_2COMP:
@@ -220,10 +211,7 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
 
     case ghidra::CPUI_PIECE: {
       if (inputs.size() < 2) return nullptr;
-      llvm::Value* hi = builder.CreateZExtOrTrunc(inputs[0], out_ty);
-      llvm::Value* lo = builder.CreateZExtOrTrunc(inputs[1], out_ty);
-      llvm::Value* shifted = builder.CreateShl(hi, llvm::ConstantInt::get(out_ty, aux_bytes * 8));
-      return builder.CreateOr(shifted, lo);
+      return emit_pcode_piece(builder, inputs[0], inputs[1], out_bits, static_cast<unsigned>(aux_bytes * 8));
     }
 
     case ghidra::CPUI_POPCOUNT: {

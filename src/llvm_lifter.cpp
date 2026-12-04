@@ -2,6 +2,7 @@
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/pcode_lowering.hpp>
+#include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
 
 #include "opcodes.hh"
@@ -3612,18 +3613,22 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_cfg(const CFG& cfg, const Overlay
         }
         case VarnodeSpace::Register: {
           if (auto* parent = find_parent_reg(vn.offset, vn.size)) {
-            if (vn.offset == parent->offset && vn.size == parent->size) {
+            const bool parent_is_gpr = (arch_ == Arch::X86_64) && is_x64_gpr_offset(parent->offset);
+            const uint32_t byte_off = static_cast<uint32_t>(vn.offset - parent->offset);
+            const SubRegWritePlan plan = plan_subreg_write(arch_, parent_is_gpr, parent->size, byte_off, vn.size);
+            if (plan.policy == SubRegWritePolicy::FullReplace) {
               builder.CreateStore(val, parent->alloca);
+            } else if (plan.policy == SubRegWritePolicy::ZeroExtendFull) {
+              auto* pty = llvm::Type::getIntNTy(ctx, parent->size * 8);
+              builder.CreateStore(builder.CreateZExt(val, pty), parent->alloca);
             } else {
               auto* pty = llvm::Type::getIntNTy(ctx, parent->size * 8);
-              uint64_t bit_shift = (vn.offset - parent->offset) * 8;
-              llvm::APInt mask = llvm::APInt::getBitsSet(parent->size * 8, static_cast<unsigned>(bit_shift),
-                                                         static_cast<unsigned>(bit_shift + bits));
+              llvm::APInt mask = subreg_write_bit_mask(parent->size * 8, plan.bit_shift, plan.bit_width);
               llvm::Value* old_v = builder.CreateLoad(pty, parent->alloca);
               llvm::Value* cleared = builder.CreateAnd(old_v, llvm::ConstantInt::get(pty, ~mask));
               llvm::Value* ext = builder.CreateZExt(val, pty);
-              if (bit_shift > 0) {
-                ext = builder.CreateShl(ext, llvm::ConstantInt::get(pty, bit_shift));
+              if (plan.bit_shift > 0) {
+                ext = builder.CreateShl(ext, llvm::ConstantInt::get(pty, plan.bit_shift));
               }
               builder.CreateStore(builder.CreateOr(cleared, ext), parent->alloca);
             }

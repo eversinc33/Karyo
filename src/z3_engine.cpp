@@ -1,3 +1,4 @@
+#include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
 
 #include <llvm/ADT/PostOrderIterator.h>
@@ -90,7 +91,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
 
   auto write_le = [&](std::unordered_map<uint64_t, uint8_t>& mem, uint64_t addr, const llvm::APInt& val) {
     unsigned bw = val.getBitWidth();
-    unsigned bytes = (bw + 7) / 8;
+    unsigned bytes = bit_width_to_byte_size(bw);
     llvm::APInt padded = (bytes * 8 > bw) ? val.zext(bytes * 8) : val;
     for (unsigned i = 0; i < bytes; ++i) {
       uint8_t b = static_cast<uint8_t>(padded.extractBitsAsZExtValue(8, i * 8));
@@ -99,7 +100,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
   };
 
   auto read_le = [&](const std::unordered_map<uint64_t, uint8_t>& mem, uint64_t addr, unsigned bits) -> llvm::APInt {
-    unsigned bytes = (bits + 7) / 8;
+    unsigned bytes = bit_width_to_byte_size(bits);
     llvm::APInt out(bytes * 8, 0);
     for (unsigned i = 0; i < bytes; ++i) {
       uint8_t b = 0;
@@ -216,8 +217,8 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         if (!p) return res;
         uint64_t addr = p->getZExtValue();
         if (li->getPointerAddressSpace() == kTargetAS) {
-          unsigned bytes = bw / 8;
-          llvm::APInt out(bw, 0);
+          unsigned bytes = bit_width_to_byte_size(bw);
+          llvm::APInt out(bytes * 8, 0);
           for (unsigned b = 0; b < bytes; ++b) {
             uint8_t byte_val = 0;
             if (auto tw = target_writes.find(addr + b); tw != target_writes.end()) {
@@ -231,7 +232,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
             }
             out.insertBits(llvm::APInt(8, byte_val), b * 8);
           }
-          env[&I] = out;
+          env[&I] = out.trunc(bw);
         } else {
           env[&I] = read_le(local_mem, addr, bw);
         }
@@ -255,7 +256,6 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         auto a = get_v(bo->getOperand(0));
         auto b = get_v(bo->getOperand(1));
         if (!a || !b) return res;
-        unsigned bw = a->getBitWidth();
         switch (bo->getOpcode()) {
           case llvm::Instruction::Add:
             env[&I] = *a + *b;
@@ -267,29 +267,29 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
             env[&I] = *a * *b;
             break;
           case llvm::Instruction::UDiv:
-            if (b->isZero()) return res;
+            if (!is_udiv_defined(*b)) return res;
             env[&I] = a->udiv(*b);
             break;
           case llvm::Instruction::SDiv:
-            if (b->isZero() || (a->isMinSignedValue() && b->isAllOnes())) return res;
+            if (!is_sdiv_defined(*a, *b)) return res;
             env[&I] = a->sdiv(*b);
             break;
           case llvm::Instruction::URem:
-            if (b->isZero()) return res;
+            if (!is_udiv_defined(*b)) return res;
             env[&I] = a->urem(*b);
             break;
           case llvm::Instruction::SRem:
-            if (b->isZero() || (a->isMinSignedValue() && b->isAllOnes())) return res;
+            if (!is_sdiv_defined(*a, *b)) return res;
             env[&I] = a->srem(*b);
             break;
           case llvm::Instruction::Shl:
-            env[&I] = b->uge(bw) ? llvm::APInt(bw, 0) : a->shl(*b);
+            env[&I] = eval_pcode_shl(*a, *b);
             break;
           case llvm::Instruction::LShr:
-            env[&I] = b->uge(bw) ? llvm::APInt(bw, 0) : a->lshr(*b);
+            env[&I] = eval_pcode_lshr(*a, *b);
             break;
           case llvm::Instruction::AShr:
-            env[&I] = b->uge(bw) ? (a->isNegative() ? llvm::APInt::getAllOnes(bw) : llvm::APInt(bw, 0)) : a->ashr(*b);
+            env[&I] = eval_pcode_ashr(*a, *b);
             break;
           case llvm::Instruction::And:
             env[&I] = *a & *b;
@@ -615,13 +615,10 @@ class Z3Translator {
 
     auto write_array_le = [&](z3::expr arr, const z3::expr& addr, const z3::expr& val) -> z3::expr {
       unsigned bits = val.get_sort().bv_size();
-      if (bits < 8) {
-        z3::expr z = z3::zext(val, 8 - bits);
-        return z3::store(arr, addr, z);
-      }
-      unsigned bytes = bits / 8;
+      unsigned bytes = bit_width_to_byte_size(bits);
+      z3::expr padded = (bytes * 8 > bits) ? z3::zext(val, bytes * 8 - bits) : val;
       for (unsigned b = 0; b < bytes; ++b) {
-        z3::expr byte_e = val.extract(b * 8 + 7, b * 8);
+        z3::expr byte_e = padded.extract(b * 8 + 7, b * 8);
         z3::expr off_addr = (b == 0) ? addr : (addr + ctx_.bv_val(b, ptr_bits_));
         arr = z3::store(arr, off_addr, byte_e);
       }
@@ -629,7 +626,7 @@ class Z3Translator {
     };
 
     auto read_array_le = [&](const z3::expr& arr, const z3::expr& addr, unsigned bits) -> z3::expr {
-      unsigned bytes = (bits + 7) / 8;
+      unsigned bytes = bit_width_to_byte_size(bits);
       z3::expr acc = z3::select(arr, addr);
       for (unsigned b = 1; b < bytes; ++b) {
         z3::expr hi = z3::select(arr, addr + ctx_.bv_val(b, ptr_bits_));
