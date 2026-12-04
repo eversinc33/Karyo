@@ -1264,3 +1264,232 @@ f_bb:
 }
 )");
 }
+
+TEST(Phase3Z3Test, ResolveIndirectBranchesRefusesIncompleteAndMissingTargets) {
+  // 1. Incomplete target set (`max_targets = 1` when 2 targets exist):
+  //    must NOT erase `@karyo.jump_indirect` or build a closed switch.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i64 %rcx) {
+bb_140001000:
+  %m = and i64 %rcx, 1
+  %off = shl i64 %m, 4
+  %t = add i64 5368713264, %off
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret i32 0
+bb_140001030:
+  ret i32 11
+bb_140001040:
+  ret i32 22
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+
+    auto sets_inc = karyo::Z3Engine::enumerate_indirect_targets(*mod, nullptr, /*max_targets=*/1);
+    ASSERT_EQ(sets_inc.size(), 1u);
+    EXPECT_FALSE(sets_inc[0].complete);
+
+    uint32_t resolved_inc = karyo::Z3Engine::resolve_in_module_indirect_branches(*mod, nullptr, /*max_targets=*/1);
+    EXPECT_EQ(resolved_inc, 0u) << mod->to_ir_string();
+    EXPECT_NE(mod->to_ir_string().find("call void @karyo.jump_indirect"), std::string::npos) << mod->to_ir_string();
+    EXPECT_EQ(mod->to_ir_string().find("switch "), std::string::npos) << mod->to_ir_string();
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err;
+
+    // Positive control: with `max_targets = 4`, enumeration is complete and resolves to a switch.
+    auto sets_ok = karyo::Z3Engine::enumerate_indirect_targets(*mod, nullptr, /*max_targets=*/4);
+    ASSERT_EQ(sets_ok.size(), 1u);
+    EXPECT_TRUE(sets_ok[0].complete);
+    EXPECT_EQ(sets_ok[0].targets, (std::vector<karyo::VA>{0x140001030ULL, 0x140001040ULL}));
+
+    uint32_t resolved_ok = karyo::Z3Engine::resolve_in_module_indirect_branches(*mod, nullptr, /*max_targets=*/4);
+    EXPECT_EQ(resolved_ok, 1u) << mod->to_ir_string();
+    EXPECT_EQ(mod->to_ir_string().find("call void @karyo.jump_indirect"), std::string::npos) << mod->to_ir_string();
+    EXPECT_NE(mod->to_ir_string().find("switch "), std::string::npos) << mod->to_ir_string();
+    EXPECT_TRUE(mod->verify(&err)) << err;
+  }
+
+  // 2. Complete target set where one target VA (`0x140001040`) has NO `bb_140001040` block in F:
+  //    must NOT silently drop `0x140001040` and rewrite into a closed switch.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i1 %c) {
+bb_140001000:
+  %t = select i1 %c, i64 5368713264, i64 5368713280
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret i32 0
+bb_140001030:
+  ret i32 11
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+
+    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod);
+    ASSERT_EQ(sets.size(), 1u);
+    EXPECT_TRUE(sets[0].complete);
+    EXPECT_EQ(sets[0].targets, (std::vector<karyo::VA>{0x140001030ULL, 0x140001040ULL}));
+
+    uint32_t resolved = karyo::Z3Engine::resolve_in_module_indirect_branches(*mod);
+    EXPECT_EQ(resolved, 0u) << mod->to_ir_string();
+    EXPECT_NE(mod->to_ir_string().find("call void @karyo.jump_indirect"), std::string::npos) << mod->to_ir_string();
+    EXPECT_EQ(mod->to_ir_string().find("switch "), std::string::npos) << mod->to_ir_string();
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err;
+  }
+
+  // 3. Complete switch must use a dedicated unreachable default arm, NOT redirect unlisted
+  //    values to an arbitrary old successor (`bb_fallthrough`).
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i1 %c) {
+bb_140001000:
+  %t = select i1 %c, i64 5368713264, i64 5368713280
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  br label %bb_fallthrough
+bb_fallthrough:
+  ret i32 99
+bb_140001030:
+  ret i32 11
+bb_140001040:
+  ret i32 22
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+
+    uint32_t resolved = karyo::Z3Engine::resolve_in_module_indirect_branches(*mod);
+    EXPECT_EQ(resolved, 1u) << mod->to_ir_string();
+    std::string ir = mod->to_ir_string();
+    EXPECT_EQ(ir.find("call void @karyo.jump_indirect"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("switch i64 %t, label %bb_140001000.ind_default"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("switch i64 %t, label %bb_fallthrough"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("unreachable"), std::string::npos) << ir;
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err;
+  }
+}
+
+TEST(Phase3Z3Test, EnumerateAndResolveReconcilesStaticPartialWithZ3AndMultipleSitesInSameBlock) {
+  // 1. Static collector finds a partial candidate (`0x140001030`) from one arm of a `select`,
+  //    while Z3 refines the full set (`0x140001030`, `0x140001040`, `0x140001050`).
+  //    `enumerate_indirect_targets` must return ONE authoritative entry (not a duplicate where
+  //    the partial static entry shadows Z3), and `resolve_in_module_indirect_branches` must
+  //    emit all 3 cases.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i1 %flag, i64 %rcx) {
+bb_140001000:
+  %m = and i64 %rcx, 1
+  %off = shl i64 %m, 4
+  %dyn = add i64 5368713280, %off
+  %t = select i1 %flag, i64 5368713264, i64 %dyn
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret i32 0
+bb_140001030:
+  ret i32 11
+bb_140001040:
+  ret i32 22
+bb_140001050:
+  ret i32 33
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+
+    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod);
+    ASSERT_EQ(sets.size(), 1u);
+    EXPECT_TRUE(sets[0].complete);
+    EXPECT_EQ(sets[0].insn_va, 0x140001010ULL);
+    EXPECT_EQ(sets[0].targets, (std::vector<karyo::VA>{0x140001030ULL, 0x140001040ULL, 0x140001050ULL}));
+
+    uint32_t resolved = karyo::Z3Engine::resolve_in_module_indirect_branches(*mod);
+    EXPECT_EQ(resolved, 1u) << mod->to_ir_string();
+    std::string ir = mod->to_ir_string();
+    EXPECT_EQ(ir.find("call void @karyo.jump_indirect"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("label %bb_140001030"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("label %bb_140001040"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("label %bb_140001050"), std::string::npos) << ir;
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err;
+  }
+
+  // 2. Two `@karyo.jump_indirect` sites in the SAME basic block:
+  //    Site 0 is statically complete (`select`), Site 1 requires Z3 (`add`/`shl`/`and`).
+  //    Keying by call instruction (not block name) must enumerate BOTH sites without suppressing Site 1.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i1 %c0, i64 %rcx) {
+bb_140001000:
+  %t0 = select i1 %c0, i64 5368713264, i64 5368713280
+  call void @karyo.jump_indirect(i64 %t0, i64 5368713232)
+  %m = and i64 %rcx, 1
+  %off = shl i64 %m, 4
+  %t1 = add i64 5368713296, %off
+  call void @karyo.jump_indirect(i64 %t1, i64 5368713248)
+  ret i32 0
+bb_140001030:
+  ret i32 11
+bb_140001040:
+  ret i32 22
+bb_140001050:
+  ret i32 33
+bb_140001060:
+  ret i32 44
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+
+    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod);
+    ASSERT_EQ(sets.size(), 2u);
+    EXPECT_EQ(sets[0].insn_va, 0x140001010ULL);
+    EXPECT_TRUE(sets[0].complete);
+    EXPECT_EQ(sets[0].targets, (std::vector<karyo::VA>{0x140001030ULL, 0x140001040ULL}));
+    EXPECT_EQ(sets[1].insn_va, 0x140001020ULL);
+    EXPECT_TRUE(sets[1].complete);
+    EXPECT_EQ(sets[1].targets, (std::vector<karyo::VA>{0x140001050ULL, 0x140001060ULL}));
+  }
+
+  // 3. Two `@karyo.jump_indirect` sites in the SAME basic block where Site 0 is incomplete
+  //    (unconstrained `%x`) and Site 1 is complete: Site 0 remains intact and Site 1 resolves cleanly.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i64 %x, i1 %c) {
+bb_140001000:
+  call void @karyo.jump_indirect(i64 %x, i64 5368713232)
+  %t1 = select i1 %c, i64 5368713264, i64 5368713280
+  call void @karyo.jump_indirect(i64 %t1, i64 5368713248)
+  ret i32 0
+bb_140001030:
+  ret i32 11
+bb_140001040:
+  ret i32 22
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+
+    uint32_t resolved = karyo::Z3Engine::resolve_in_module_indirect_branches(*mod, nullptr, /*max_targets=*/4);
+    EXPECT_EQ(resolved, 1u) << mod->to_ir_string();
+    std::string ir = mod->to_ir_string();
+    EXPECT_NE(ir.find("call void @karyo.jump_indirect(i64 %x, i64 5368713232)"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("5368713248"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("switch i64 %t1"), std::string::npos) << ir;
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err;
+  }
+}

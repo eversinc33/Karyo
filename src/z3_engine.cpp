@@ -594,9 +594,10 @@ struct SymFunctionResult {
   std::unordered_map<const llvm::BasicBlock*, z3::expr> block_reach;
   // Per conditional BranchInst: (reachability_bool, cond_bool)
   std::unordered_map<const llvm::BranchInst*, std::pair<z3::expr, z3::expr>> cond_branches;
-  // Per `@karyo.jump_indirect`: (insn_va, block_name, reachability_bool, target_bv)
+  // Per `@karyo.jump_indirect`: (call, insn_va, block_name, reachability_bool, target_bv)
   struct IndirectJumpSite {
-    VA insn_va;
+    const llvm::CallInst* call = nullptr;
+    VA insn_va = 0;
     std::string block_name;
     z3::expr reach;
     z3::expr target;
@@ -1459,7 +1460,9 @@ class Z3Translator {
                     insn_va = ci->getZExtValue();
                   }
                 }
-                out.indirect_jumps.push_back({insn_va, bb->getName().str(), st.reach, target_bv});
+                if (const auto* jmp_ci = llvm::dyn_cast<llvm::CallInst>(call)) {
+                  out.indirect_jumps.push_back({jmp_ci, insn_va, bb->getName().str(), st.reach, target_bv});
+                }
                 continue;
               }
 
@@ -2340,15 +2343,31 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
   return folded;
 }
 
-std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const LiftedModule& mod, const OverlayMap* overlay,
-                                                                    uint32_t max_targets, uint32_t timeout_ms,
-                                                                    uint32_t max_loop_iters) {
-  std::vector<IndirectTargetSet> out;
-  const llvm::Function* F = find_main_func(mod.module());
-  if (!F) return out;
+namespace {
+
+struct EnumeratedIndirectSite {
+  const llvm::CallInst* call = nullptr;
+  IndirectTargetSet target_set;
+};
+
+std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const llvm::Function& F, Arch arch,
+                                                                        const OverlayMap* overlay, uint32_t max_targets,
+                                                                        uint32_t timeout_ms, uint32_t max_loop_iters) {
+  std::vector<const llvm::CallInst*> all_sites;
+  for (const auto& BB : F) {
+    for (const auto& I : BB) {
+      auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
+      if (!ci || !ci->getCalledFunction() || ci->getCalledFunction()->getName() != "karyo.jump_indirect" ||
+          ci->arg_size() < 1) {
+        continue;
+      }
+      all_sites.push_back(ci);
+    }
+  }
+  if (all_sites.empty()) return {};
 
   // Fast loop-independent IR target collector for `ConstantInt`, `SelectInst`, `PHINode`, and
-  // `LoadInst` from `Constant` overlay (handles jump sites located after long loops!)
+  // `LoadInst` from `Constant` overlay (handles jump sites located after long loops).
   std::function<bool(const llvm::Value*, std::vector<VA>&, int)> collect_ir_targets =
       [&](const llvm::Value* v, std::vector<VA>& dst, int depth) -> bool {
     if (!v || depth > 12) return false;
@@ -2392,7 +2411,7 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
           if (collect_ir_targets(li->getPointerOperand(), ptrs, depth + 1) && !ptrs.empty()) {
             bool all_const = true;
             for (VA pva : ptrs) {
-              if (!may_alias_target_write(*F, pva, bw / 8)) {
+              if (!may_alias_target_write(F, pva, bw / 8)) {
                 if (auto loaded = overlay->read_const_uint(pva, bw / 8)) {
                   dst.push_back(static_cast<VA>(*loaded));
                   continue;
@@ -2408,53 +2427,46 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
     return false;
   };
 
-  std::unordered_set<std::string> resolved_blocks;
-  for (const auto& BB : *F) {
-    for (const auto& I : BB) {
-      auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
-      if (!ci || !ci->getCalledFunction() || ci->getCalledFunction()->getName() != "karyo.jump_indirect" ||
-          ci->arg_size() < 2) {
-        continue;
+  std::unordered_map<const llvm::CallInst*, IndirectTargetSet> static_results;
+  std::unordered_set<const llvm::CallInst*> statically_complete_sites;
+  for (const llvm::CallInst* ci : all_sites) {
+    VA insn_va = 0;
+    if (ci->arg_size() >= 2) {
+      if (auto* va_ci = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1))) {
+        insn_va = static_cast<VA>(va_ci->getZExtValue());
       }
-      auto* va_ci = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1));
-      if (!va_ci) continue;
+    }
 
-      std::vector<VA> ir_targets;
-      bool complete = collect_ir_targets(ci->getArgOperand(0), ir_targets, 0);
-      if (!ir_targets.empty()) {
-        std::sort(ir_targets.begin(), ir_targets.end());
-        ir_targets.erase(std::unique(ir_targets.begin(), ir_targets.end()), ir_targets.end());
-        if (ir_targets.size() <= max_targets) {
-          IndirectTargetSet tset;
-          tset.insn_va = static_cast<VA>(va_ci->getZExtValue());
-          tset.block_name = BB.getName().str();
-          tset.targets = std::move(ir_targets);
-          tset.complete = complete;
-          if (complete) resolved_blocks.insert(tset.block_name);
-          out.push_back(std::move(tset));
-        }
+    std::vector<VA> ir_targets;
+    bool complete = collect_ir_targets(ci->getArgOperand(0), ir_targets, 0);
+    if (!ir_targets.empty()) {
+      std::sort(ir_targets.begin(), ir_targets.end());
+      ir_targets.erase(std::unique(ir_targets.begin(), ir_targets.end()), ir_targets.end());
+      if (ir_targets.size() <= max_targets) {
+        IndirectTargetSet tset;
+        tset.insn_va = insn_va;
+        tset.block_name = ci->getParent()->getName().str();
+        tset.targets = std::move(ir_targets);
+        tset.complete = complete;
+        if (complete) statically_complete_sites.insert(ci);
+        static_results.emplace(ci, std::move(tset));
       }
     }
   }
 
-  // Check if all `karyo.jump_indirect` sites in F are already completely resolved via static IR
-  size_t total_sites = 0;
-  for (const auto& BB : *F) {
-    for (const auto& I : BB) {
-      if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
-        if (ci->getCalledFunction() && ci->getCalledFunction()->getName() == "karyo.jump_indirect") {
-          ++total_sites;
-        }
-      }
+  // If every `@karyo.jump_indirect` call site in F is already completely resolved via static IR, return directly.
+  if (statically_complete_sites.size() == all_sites.size()) {
+    std::vector<EnumeratedIndirectSite> out;
+    out.reserve(all_sites.size());
+    for (const llvm::CallInst* ci : all_sites) {
+      out.push_back({ci, std::move(static_results.at(ci))});
     }
-  }
-  if (total_sites > 0 && resolved_blocks.size() == total_sites) {
     return out;
   }
 
   z3::context ctx;
-  Z3Translator translator(ctx, mod.arch(), overlay);
-  SymFunctionResult sym = translator.translate(*F, max_loop_iters);
+  Z3Translator translator(ctx, arch, overlay);
+  SymFunctionResult sym = translator.translate(F, max_loop_iters);
 
   bool sym_complete_base = sym.sound;
   if (sym_complete_base && !sym.truncated.is_false()) {
@@ -2480,23 +2492,18 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
     }
   }
 
-  // Merge loop-unrolled IndirectJumpSites by (block_name, insn_va) and enforce a total
+  // Merge loop-unrolled IndirectJumpSites by exact CallInst identity and enforce a total
   // wall-clock budget (`timeout_ms`) across the target enumeration loop.
-  std::map<std::pair<std::string, VA>, size_t> site_idx;
+  std::unordered_map<const llvm::CallInst*, IndirectTargetSet> z3_results;
   for (const auto& site : sym.indirect_jumps) {
-    if (resolved_blocks.contains(site.block_name)) continue;
-    auto key = std::make_pair(site.block_name, site.insn_va);
-    auto it = site_idx.find(key);
-    if (it == site_idx.end()) {
-      site_idx[key] = out.size();
-      IndirectTargetSet tset;
+    if (!site.call || statically_complete_sites.contains(site.call)) continue;
+    auto [it, inserted] = z3_results.try_emplace(site.call);
+    IndirectTargetSet& tset = it->second;
+    if (inserted) {
       tset.insn_va = site.insn_va;
       tset.block_name = site.block_name;
       tset.complete = sym_complete_base;
-      out.push_back(std::move(tset));
-      it = site_idx.find(key);
     }
-    IndirectTargetSet& tset = out[it->second];
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     z3::solver solver(ctx);
@@ -2543,6 +2550,55 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
     tset.targets.erase(std::unique(tset.targets.begin(), tset.targets.end()), tset.targets.end());
   }
 
+  // Produce one authoritative IndirectTargetSet per CallInst in deterministic program order.
+  std::vector<EnumeratedIndirectSite> out;
+  out.reserve(all_sites.size());
+  for (const llvm::CallInst* ci : all_sites) {
+    if (statically_complete_sites.contains(ci)) {
+      out.push_back({ci, std::move(static_results.at(ci))});
+      continue;
+    }
+    if (auto zit = z3_results.find(ci); zit != z3_results.end()) {
+      IndirectTargetSet tset = std::move(zit->second);
+      if (!tset.complete) {
+        if (auto sit = static_results.find(ci); sit != static_results.end()) {
+          for (VA sv : sit->second.targets) {
+            if (tset.targets.size() >= max_targets) break;
+            if (std::find(tset.targets.begin(), tset.targets.end(), sv) == tset.targets.end()) {
+              tset.targets.push_back(sv);
+            }
+          }
+          std::sort(tset.targets.begin(), tset.targets.end());
+          tset.targets.erase(std::unique(tset.targets.begin(), tset.targets.end()), tset.targets.end());
+        }
+      }
+      out.push_back({ci, std::move(tset)});
+      continue;
+    }
+    if (!sym_complete_base) {
+      if (auto sit = static_results.find(ci); sit != static_results.end()) {
+        out.push_back({ci, std::move(sit->second)});
+      }
+    }
+  }
+
+  return out;
+}
+
+}  // namespace
+
+std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const LiftedModule& mod, const OverlayMap* overlay,
+                                                                    uint32_t max_targets, uint32_t timeout_ms,
+                                                                    uint32_t max_loop_iters) {
+  std::vector<IndirectTargetSet> out;
+  const llvm::Function* F = find_main_func(mod.module());
+  if (!F) return out;
+
+  auto sites = enumerate_indirect_targets_for_func(*F, mod.arch(), overlay, max_targets, timeout_ms, max_loop_iters);
+  out.reserve(sites.size());
+  for (auto& site : sites) {
+    out.push_back(std::move(site.target_set));
+  }
   return out;
 }
 
@@ -2551,8 +2607,9 @@ uint32_t Z3Engine::resolve_in_module_indirect_branches(LiftedModule& mod, const 
   llvm::Function* F = find_main_func_mut(mod.module());
   if (!F) return 0;
 
-  auto sets = enumerate_indirect_targets(mod, overlay, max_targets, timeout_ms);
-  if (sets.empty()) return 0;
+  auto sites =
+      enumerate_indirect_targets_for_func(*F, mod.arch(), overlay, max_targets, timeout_ms, /*max_loop_iters=*/4);
+  if (sites.empty()) return 0;
 
   // Map `bb_<hex>` -> BasicBlock*
   std::unordered_map<VA, llvm::BasicBlock*> va_blocks;
@@ -2566,67 +2623,146 @@ uint32_t Z3Engine::resolve_in_module_indirect_branches(LiftedModule& mod, const 
     }
   }
 
-  uint32_t resolved = 0;
-  for (const auto& tset : sets) {
-    if (tset.targets.empty()) continue;
-    for (auto& BB : *F) {
-      if (BB.getName() != tset.block_name) continue;
-      llvm::CallInst* jmp_call = nullptr;
-      for (auto& I : BB) {
-        if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
-          if (ci->getCalledFunction() && ci->getCalledFunction()->getName() == "karyo.jump_indirect") {
-            jmp_call = ci;
-            break;
-          }
-        }
-      }
-      if (!jmp_call) continue;
+  // Collect all planned rewrites before mutating `F` so block creation never invalidates iterators.
+  struct PlannedRewrite {
+    llvm::CallInst* jmp_call = nullptr;
+    llvm::BasicBlock* bb = nullptr;
+    std::vector<std::pair<VA, llvm::BasicBlock*>> matched;
+  };
+  std::vector<PlannedRewrite> plan;
+  std::unordered_set<llvm::BasicBlock*> planned_bbs;
 
-      std::vector<std::pair<VA, llvm::BasicBlock*>> matched;
-      for (VA t : tset.targets) {
-        if (auto it = va_blocks.find(t); it != va_blocks.end()) {
-          matched.emplace_back(t, it->second);
-        }
-      }
-      if (matched.empty()) continue;
+  for (const auto& site : sites) {
+    const auto& tset = site.target_set;
+    if (!tset.complete || tset.targets.empty()) continue;
 
-      llvm::Value* target_val = jmp_call->getArgOperand(0);
-      if (!llvm::isa<llvm::IntegerType>(target_val->getType())) continue;
-      auto* term = BB.getTerminator();
-      llvm::BasicBlock* def_dest = nullptr;
-      if (term && term->getNumSuccessors() > 0) {
-        def_dest = term->getSuccessor(0);
-      } else {
-        def_dest = llvm::BasicBlock::Create(F->getContext(), BB.getName() + ".ind_default", F);
-        llvm::IRBuilder<> db(def_dest);
-        db.CreateUnreachable();
-      }
-      std::set<llvm::BasicBlock*> matched_bbs;
-      for (const auto& [_, dest_bb] : matched) {
-        matched_bbs.insert(dest_bb);
-      }
-      if (term) {
-        std::set<llvm::BasicBlock*> old_succs;
-        for (unsigned s = 0; s < term->getNumSuccessors(); ++s) {
-          llvm::BasicBlock* succ = term->getSuccessor(s);
-          if (succ != def_dest && !matched_bbs.contains(succ)) old_succs.insert(succ);
-        }
-        for (llvm::BasicBlock* os : old_succs) {
-          os->removePredecessor(&BB);
-        }
-        term->eraseFromParent();
-      }
-      jmp_call->eraseFromParent();
+    auto* jmp_call = const_cast<llvm::CallInst*>(site.call);
+    if (!jmp_call || jmp_call->arg_size() < 1) continue;
+    llvm::BasicBlock* bb = jmp_call->getParent();
+    if (!bb || planned_bbs.contains(bb)) continue;
 
-      llvm::IRBuilder<> B(&BB);
-      auto* sw = B.CreateSwitch(target_val, def_dest, static_cast<unsigned>(matched.size()));
-      auto* int_ty = llvm::cast<llvm::IntegerType>(target_val->getType());
-      for (const auto& [tva, dest_bb] : matched) {
-        if (dest_bb == def_dest) continue;
-        sw->addCase(llvm::ConstantInt::get(int_ty, tva), dest_bb);
+    llvm::Value* target_val = jmp_call->getArgOperand(0);
+    if (!llvm::isa<llvm::IntegerType>(target_val->getType())) continue;
+
+    std::vector<std::pair<VA, llvm::BasicBlock*>> matched;
+    matched.reserve(tset.targets.size());
+    bool all_matched = true;
+    for (VA t : tset.targets) {
+      auto it = va_blocks.find(t);
+      if (it == va_blocks.end() || it->second == &F->getEntryBlock()) {
+        all_matched = false;
+        break;
       }
-      ++resolved;
+      matched.emplace_back(t, it->second);
     }
+    if (!all_matched) continue;
+
+    planned_bbs.insert(bb);
+    plan.push_back({jmp_call, bb, std::move(matched)});
+  }
+
+  uint32_t resolved = 0;
+  for (const auto& rw : plan) {
+    llvm::BasicBlock* bb = rw.bb;
+    llvm::CallInst* jmp_call = rw.jmp_call;
+    llvm::Value* target_val = jmp_call->getArgOperand(0);
+    auto* int_ty = llvm::cast<llvm::IntegerType>(target_val->getType());
+
+    // Always use a dedicated unreachable default arm rather than redirecting unlisted values
+    // to an arbitrary old successor.
+    llvm::BasicBlock* def_dest = llvm::BasicBlock::Create(F->getContext(), bb->getName() + ".ind_default", F);
+    {
+      llvm::IRBuilder<> db(def_dest);
+      db.CreateUnreachable();
+    }
+
+    std::set<llvm::BasicBlock*> matched_bbs;
+    for (const auto& [_, dest_bb] : rw.matched) {
+      matched_bbs.insert(dest_bb);
+    }
+
+    bool need_dom = false;
+    for (llvm::BasicBlock* dest_bb : matched_bbs) {
+      for (auto& phi : dest_bb->phis()) {
+        if (phi.getBasicBlockIndex(bb) < 0 && dest_bb != bb) {
+          need_dom = true;
+          break;
+        }
+      }
+      if (need_dom) break;
+    }
+    std::optional<llvm::DominatorTree> DT;
+    if (need_dom) DT.emplace(*F);
+
+    std::unordered_map<llvm::PHINode*, llvm::Value*> saved_incoming;
+    for (llvm::BasicBlock* dest_bb : matched_bbs) {
+      for (auto& phi : dest_bb->phis()) {
+        int idx = phi.getBasicBlockIndex(bb);
+        if (idx >= 0) {
+          saved_incoming[&phi] = phi.getIncomingValue(static_cast<unsigned>(idx));
+        } else if (dest_bb == bb) {
+          saved_incoming[&phi] = &phi;
+        } else {
+          llvm::Value* unique_val = nullptr;
+          bool ambiguous = false;
+          for (unsigned k = 0; k < phi.getNumIncomingValues(); ++k) {
+            llvm::Value* iv = phi.getIncomingValue(k);
+            if (llvm::isa<llvm::UndefValue>(iv)) continue;
+            if (!unique_val) {
+              unique_val = iv;
+            } else if (unique_val != iv) {
+              ambiguous = true;
+              break;
+            }
+          }
+          bool dom_ok = unique_val && !ambiguous &&
+                        (llvm::isa<llvm::Constant>(unique_val) || llvm::isa<llvm::Argument>(unique_val) ||
+                         (DT && DT->dominates(unique_val, jmp_call)));
+          saved_incoming[&phi] = dom_ok ? unique_val : llvm::UndefValue::get(phi.getType());
+        }
+      }
+    }
+
+    if (auto* term = bb->getTerminator()) {
+      std::set<llvm::BasicBlock*> old_succs;
+      for (unsigned s = 0; s < term->getNumSuccessors(); ++s) {
+        llvm::BasicBlock* succ = term->getSuccessor(s);
+        if (!matched_bbs.contains(succ)) old_succs.insert(succ);
+      }
+      for (llvm::BasicBlock* os : old_succs) {
+        os->removePredecessor(bb);
+      }
+    }
+
+    // Erase all instructions after `jmp_call` (up to & including the old terminator), then `jmp_call`.
+    std::vector<llvm::Instruction*> to_erase;
+    for (auto it = std::next(jmp_call->getIterator()); it != bb->end(); ++it) {
+      to_erase.push_back(&*it);
+    }
+    for (auto it = to_erase.rbegin(); it != to_erase.rend(); ++it) {
+      (*it)->dropAllReferences();
+    }
+    for (auto it = to_erase.rbegin(); it != to_erase.rend(); ++it) {
+      (*it)->eraseFromParent();
+    }
+    jmp_call->eraseFromParent();
+
+    llvm::IRBuilder<> B(bb);
+    auto* sw = B.CreateSwitch(target_val, def_dest, static_cast<unsigned>(rw.matched.size()));
+    for (const auto& [tva, dest_bb] : rw.matched) {
+      sw->addCase(llvm::ConstantInt::get(int_ty, tva), dest_bb);
+    }
+
+    for (llvm::BasicBlock* dest_bb : matched_bbs) {
+      for (auto& phi : dest_bb->phis()) {
+        if (phi.getBasicBlockIndex(bb) < 0) {
+          llvm::Value* v = saved_incoming.count(&phi) ? saved_incoming[&phi] : llvm::UndefValue::get(phi.getType());
+          phi.addIncoming(v, bb);
+        }
+      }
+    }
+
+    ++resolved;
   }
   return resolved;
 }
