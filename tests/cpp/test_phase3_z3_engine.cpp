@@ -1854,3 +1854,202 @@ entry:
     EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
   }
 }
+
+TEST(Phase3Z3Test, VerifyEquivFuzzPassedTruthfulWhenFuzzDisabledOrBailed) {
+  // 1. `fuzz_rounds = 0`: Z3 proves equivalence, but Stage 1 fuzzing never ran -> `fuzz_passed` MUST be false.
+  {
+    auto mod_a = karyo::LiftedModule::from_ir(R"(
+define i32 @f(i32 %x, i32 %y) {
+entry:
+  %r = add i32 %x, %y
+  ret i32 %r
+}
+)",
+                                              karyo::Arch::X86_64);
+    auto mod_b = karyo::LiftedModule::from_ir(R"(
+define i32 @g(i32 %x, i32 %y) {
+entry:
+  %r = add i32 %y, %x
+  ret i32 %r
+}
+)",
+                                              karyo::Arch::X86_64);
+    ASSERT_NE(mod_a, nullptr);
+    ASSERT_NE(mod_b, nullptr);
+
+    karyo::EquivOptions opts;
+    opts.fuzz_rounds = 0;
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, opts);
+    EXPECT_TRUE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed) << "fuzz_passed must be false when fuzz_rounds == 0";
+
+    // Positive control: when fuzz_rounds > 0 and concrete fuzzing completes, fuzz_passed is true.
+    karyo::EquivOptions opts_fuzz;
+    opts_fuzz.fuzz_rounds = 8;
+    auto res_fuzz = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, opts_fuzz);
+    EXPECT_TRUE(res_fuzz.equivalent) << res_fuzz.reason;
+    EXPECT_EQ(res_fuzz.status, karyo::EquivStatus::Proven) << res_fuzz.reason;
+    EXPECT_TRUE(res_fuzz.fuzz_passed) << "fuzz_passed must be true when concrete fuzzing ran and passed";
+  }
+
+  // 2. Stage 1 concrete fuzzing bails (pure external declaration cannot be concretely evaluated),
+  //    but Stage 2 Z3 proves equivalence via shared UF -> `fuzz_passed` MUST remain false.
+  {
+    auto mod_a = karyo::LiftedModule::from_ir(R"(
+declare i32 @ext_pure(i32) readnone
+
+define i32 @main(i32 %x) {
+entry:
+  %r = call i32 @ext_pure(i32 %x)
+  %s = add i32 %r, 1
+  ret i32 %s
+}
+)",
+                                              karyo::Arch::X86_64);
+    auto mod_b = karyo::LiftedModule::from_ir(R"(
+declare i32 @ext_pure(i32) readnone
+
+define i32 @main(i32 %x) {
+entry:
+  %r = call i32 @ext_pure(i32 %x)
+  %s = add i32 1, %r
+  ret i32 %s
+}
+)",
+                                              karyo::Arch::X86_64);
+    ASSERT_NE(mod_a, nullptr);
+    ASSERT_NE(mod_b, nullptr);
+
+    karyo::EquivOptions opts;
+    opts.fuzz_rounds = 8;
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, opts);
+    EXPECT_TRUE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
+    EXPECT_FALSE(res.fuzz_passed) << "fuzz_passed must be false when Stage 1 concrete fuzzing bailed";
+  }
+}
+
+TEST(Phase3Z3Test, FoldOpaquePredicatesRespectsMaxLoopIters) {
+  auto make_mod = [](const char* ir) {
+    auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(m, nullptr) << ir;
+    return m;
+  };
+
+  // 1. Pure-constant loop-carried PHI (`1` from entry, `2` from back-edge):
+  //    `max_loop_iters = 0` must NOT analyze loop back-edges (`0` folded);
+  //    `max_loop_iters = 1` proves `{1, 2}` is closed and folds `icmp eq %s, 3` (`1` folded).
+  const char* const_loop_ir = R"(
+define i32 @const_loop(i1 %keep) {
+entry:
+  br label %loop
+loop:
+  %s = phi i32 [ 1, %entry ], [ 2, %body ]
+  %opaque = icmp eq i32 %s, 3
+  br i1 %opaque, label %dead, label %body
+body:
+  br i1 %keep, label %loop, label %exit
+dead:
+  ret i32 999
+exit:
+  ret i32 %s
+}
+)";
+  {
+    auto m0 = make_mod(const_loop_ir);
+    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(*m0, nullptr, 1000, /*max_loop_iters=*/0), 0u)
+        << m0->to_ir_string();
+
+    auto m1 = make_mod(const_loop_ir);
+    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(*m1, nullptr, 1000, /*max_loop_iters=*/1), 1u)
+        << m1->to_ir_string();
+  }
+
+  // 2. 3-state cyclic loop PHI (`0 -> 1 -> 2 -> 0`):
+  //    Needs 2 iterations to discover {0, 1, 2} and close under transition.
+  //    `max_loop_iters = 0` and `1` must NOT fold; `max_loop_iters = 2` MUST fold.
+  const char* cyclic3_ir = R"(
+define i32 @cyclic3(i1 %keep) {
+entry:
+  br label %loop
+loop:
+  %s = phi i32 [ 0, %entry ], [ %next, %body ]
+  %opaque = icmp eq i32 %s, 7
+  br i1 %opaque, label %dead, label %body
+body:
+  %inc = add i32 %s, 1
+  %lt = icmp ult i32 %inc, 3
+  %next = select i1 %lt, i32 %inc, i32 0
+  br i1 %keep, label %loop, label %exit
+dead:
+  ret i32 999
+exit:
+  ret i32 %s
+}
+)";
+  {
+    auto m0 = make_mod(cyclic3_ir);
+    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(*m0, nullptr, 1000, /*max_loop_iters=*/0), 0u)
+        << m0->to_ir_string();
+
+    auto m1 = make_mod(cyclic3_ir);
+    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(*m1, nullptr, 1000, /*max_loop_iters=*/1), 0u)
+        << m1->to_ir_string();
+
+    auto m2 = make_mod(cyclic3_ir);
+    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(*m2, nullptr, 1000, /*max_loop_iters=*/2), 1u)
+        << m2->to_ir_string();
+  }
+
+  // 3. Soundness check: unbounded counter `%i = phi [0, %entry], [%i + 1, %body]`
+  //    must NEVER fold `icmp eq %i, 100` for any `max_loop_iters` (never reaches fixed point).
+  const char* unbounded_ir = R"(
+define i32 @unbounded(i1 %keep) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inc, %body ]
+  %hit = icmp eq i32 %i, 100
+  br i1 %hit, label %target, label %body
+body:
+  %inc = add i32 %i, 1
+  br i1 %keep, label %loop, label %exit
+target:
+  ret i32 42
+exit:
+  ret i32 %i
+}
+)";
+  {
+    auto mu = make_mod(unbounded_ir);
+    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(*mu, nullptr, 1000, /*max_loop_iters=*/4), 0u)
+        << mu->to_ir_string();
+  }
+
+  // 4. Non-loop diamond PHI (`1` from %then, `2` from %else) has NO loop back-edges:
+  //    Still folds even with `max_loop_iters = 0`.
+  const char* diamond_ir = R"(
+define i32 @diamond(i1 %c) {
+entry:
+  br i1 %c, label %then, label %else
+then:
+  br label %merge
+else:
+  br label %merge
+merge:
+  %p = phi i32 [ 1, %then ], [ 2, %else ]
+  %opaque = icmp eq i32 %p, 3
+  br i1 %opaque, label %dead, label %exit
+dead:
+  ret i32 999
+exit:
+  ret i32 %p
+}
+)";
+  {
+    auto md = make_mod(diamond_ir);
+    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(*md, nullptr, 1000, /*max_loop_iters=*/0), 1u)
+        << md->to_ir_string();
+  }
+}

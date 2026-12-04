@@ -709,10 +709,6 @@ struct SymFunctionResult {
   bool sound = true;
   std::string unsound_reason;
   std::map<size_t, z3::expr> state_out;
-  // Per-block reachability boolean expression
-  std::unordered_map<const llvm::BasicBlock*, z3::expr> block_reach;
-  // Per conditional BranchInst: (reachability_bool, cond_bool)
-  std::unordered_map<const llvm::BranchInst*, std::pair<z3::expr, z3::expr>> cond_branches;
   // Per `@karyo.jump_indirect`: (call, insn_va, block_name, reachability_bool, target_bv)
   struct IndirectJumpSite {
     const llvm::CallInst* call = nullptr;
@@ -1072,11 +1068,6 @@ class Z3Translator {
         pending_in.erase(in_it);
 
         SymState st = merge_incoming(bb, edges);
-        if (auto br_it = out.block_reach.find(bb); br_it != out.block_reach.end()) {
-          br_it->second = (br_it->second || st.reach).simplify();
-        } else {
-          out.block_reach.emplace(bb, st.reach);
-        }
 
         auto push_edge = [&](const llvm::BasicBlock* succ, const z3::expr& cond, const SymState& cur_st) {
           z3::expr full_c = (cur_st.reach && cond).simplify();
@@ -1649,16 +1640,6 @@ class Z3Translator {
             } else {
               z3::expr cv = eval_value(st, br->getCondition());
               z3::expr cb = (cv == ctx_.bv_val(1, 1)).simplify();
-              if (auto it = out.cond_branches.find(br); it != out.cond_branches.end()) {
-                // Accumulate across unrolled loop iterations:
-                // true_taken_ever = old_reach&&old_cond || reach&&cb
-                // Wait: store combined reach & effective condition under reach!
-                z3::expr new_reach = (it->second.first || st.reach).simplify();
-                z3::expr new_cond = z3::ite(st.reach, cb, it->second.second).simplify();
-                it->second = {new_reach, new_cond};
-              } else {
-                out.cond_branches.emplace(br, std::make_pair(st.reach, cb));
-              }
               push_edge(br->getSuccessor(0), cb, st);
               push_edge(br->getSuccessor(1), !cb, st);
             }
@@ -1850,6 +1831,7 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
     };
     std::mt19937_64 rng(0xC0FFEE123456789ULL);
     bool all_concrete_ran = true;
+    uint32_t completed_rounds = 0;
 
     for (uint32_t r = 0; r < opts.fuzz_rounds; ++r) {
       std::map<std::string, uint64_t> vec;
@@ -1935,604 +1917,837 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
         result.reason = "Concrete fuzzing found output mismatch";
         return result;
       }
+      ++completed_rounds;
     }
-    result.fuzz_passed = all_concrete_ran;
+    result.fuzz_passed = all_concrete_ran && (completed_rounds > 0);
   }
 
   // Stage 2: Exact Z3 Bitvector & Array Equivalence Proof
-  z3::context ctx;
-  Z3Translator translator(ctx, arch, opts.overlay);
+  try {
+    z3::context ctx;
+    Z3Translator translator(ctx, arch, opts.overlay);
 
-  SymFunctionResult sa = translator.translate(*fa, opts.max_loop_iters, raw_abi ? nullptr : &arg_keys);
-  SymFunctionResult sb = translator.translate(*fb, opts.max_loop_iters, raw_abi ? nullptr : &arg_keys);
+    SymFunctionResult sa = translator.translate(*fa, opts.max_loop_iters, raw_abi ? nullptr : &arg_keys);
+    SymFunctionResult sb = translator.translate(*fb, opts.max_loop_iters, raw_abi ? nullptr : &arg_keys);
 
-  if (!sa.sound || !sb.sound) {
-    result.status = EquivStatus::Unknown;
-    result.equivalent = false;
-    std::string why = !sa.sound ? sa.unsound_reason : sb.unsound_reason;
-    result.reason = why.empty() ? "Symbolic translation was unsound; cannot prove equivalence" : std::move(why);
-    return result;
-  }
-
-  z3::solver solver(ctx);
-  z3::params p(ctx);
-  p.set("timeout", opts.timeout_ms);
-  solver.set(p);
-  translator.add_ram_init_constraints(solver);
-
-  if (!sa.truncated.is_false() || !sb.truncated.is_false()) {
-    solver.push();
-    solver.add(sa.truncated || sb.truncated);
-    auto tres = solver.check();
-    solver.pop();
-    if (tres != z3::unsat) {
+    if (!sa.sound || !sb.sound) {
       result.status = EquivStatus::Unknown;
       result.equivalent = false;
-      result.reason = "Loop unrolling bound exceeded; cannot prove equivalence";
+      std::string why = !sa.sound ? sa.unsound_reason : sb.unsound_reason;
+      result.reason = why.empty() ? "Symbolic translation was unsound; cannot prove equivalence" : std::move(why);
       return result;
     }
-  }
 
-  if (!sa.ub_triggered.is_false() || !sb.ub_triggered.is_false()) {
-    solver.push();
-    solver.add(sa.ub_triggered || sb.ub_triggered);
-    auto ub_res = solver.check();
-    solver.pop();
-    if (ub_res != z3::unsat) {
-      result.status = EquivStatus::Unknown;
-      result.equivalent = false;
-      result.reason = "Undefined behavior (division/remainder/shift) is reachable; cannot prove equivalence";
-      return result;
-    }
-  }
+    z3::solver solver(ctx);
+    z3::params p(ctx);
+    p.set("timeout", opts.timeout_ms);
+    solver.set(p);
+    translator.add_ram_init_constraints(solver);
 
-  z3::expr ret_a = sa.ret_expr;
-  z3::expr ret_b = sb.ret_expr;
-  unsigned bwa = ret_a.get_sort().bv_size();
-  unsigned bwb = ret_b.get_sort().bv_size();
-  if (bwa < bwb) ret_a = z3::zext(ret_a, bwb - bwa);
-  if (bwb < bwa) ret_b = z3::zext(ret_b, bwa - bwb);
-
-  z3::expr diff_cond =
-      (sa.returned != sb.returned) || (sa.returned && ((ret_a != ret_b) || (sa.ram_mem != sb.ram_mem)));
-  if (raw_abi) {
-    for (const auto& [slot_idx, expr_a] : sa.state_out) {
-      if (sb.state_out.contains(slot_idx)) {
-        diff_cond = diff_cond || (sa.returned && (expr_a != sb.state_out.at(slot_idx)));
+    if (!sa.truncated.is_false() || !sb.truncated.is_false()) {
+      solver.push();
+      solver.add(sa.truncated || sb.truncated);
+      auto tres = solver.check();
+      solver.pop();
+      if (tres != z3::unsat) {
+        result.status = EquivStatus::Unknown;
+        result.equivalent = false;
+        result.reason = "Loop unrolling bound exceeded; cannot prove equivalence";
+        return result;
       }
     }
-  }
 
-  solver.add(diff_cond);
+    if (!sa.ub_triggered.is_false() || !sb.ub_triggered.is_false()) {
+      solver.push();
+      solver.add(sa.ub_triggered || sb.ub_triggered);
+      auto ub_res = solver.check();
+      solver.pop();
+      if (ub_res != z3::unsat) {
+        result.status = EquivStatus::Unknown;
+        result.equivalent = false;
+        result.reason = "Undefined behavior (division/remainder/shift) is reachable; cannot prove equivalence";
+        return result;
+      }
+    }
 
-  switch (solver.check()) {
-    case z3::unsat:
-      result.status = EquivStatus::Proven;
-      result.equivalent = true;
-      result.fuzz_passed = true;
-      result.reason = "Proven bit-exact equivalent across all inputs by Z3";
-      break;
-    case z3::sat: {
-      result.status = EquivStatus::CounterexampleFound;
-      result.equivalent = false;
-      z3::model mdl = solver.get_model();
-      const auto& sym_inputs = raw_abi ? translator.input_regs() : translator.input_args();
-      for (const auto& [nm, sym_v] : sym_inputs) {
-        z3::expr mv = mdl.eval(sym_v, /*model_completion=*/true);
-        uint64_t cval = 0;
-        if (mv.is_numeral_u64(cval)) {
-          result.counterexample[nm] = cval;
+    z3::expr ret_a = sa.ret_expr;
+    z3::expr ret_b = sb.ret_expr;
+    unsigned bwa = ret_a.get_sort().bv_size();
+    unsigned bwb = ret_b.get_sort().bv_size();
+    if (bwa < bwb) ret_a = z3::zext(ret_a, bwb - bwa);
+    if (bwb < bwa) ret_b = z3::zext(ret_b, bwa - bwb);
+
+    z3::expr diff_cond =
+        (sa.returned != sb.returned) || (sa.returned && ((ret_a != ret_b) || (sa.ram_mem != sb.ram_mem)));
+    if (raw_abi) {
+      for (const auto& [slot_idx, expr_a] : sa.state_out) {
+        if (sb.state_out.contains(slot_idx)) {
+          diff_cond = diff_cond || (sa.returned && (expr_a != sb.state_out.at(slot_idx)));
         }
       }
-      result.reason = "Z3 found concrete counterexample";
-      break;
     }
-    default:
-      result.status = EquivStatus::Unknown;
-      result.equivalent = false;
-      result.reason = "Z3 solver returned unknown / timed out";
-      break;
+
+    solver.add(diff_cond);
+
+    switch (solver.check()) {
+      case z3::unsat:
+        result.status = EquivStatus::Proven;
+        result.equivalent = true;
+        result.reason = "Proven bit-exact equivalent across all inputs by Z3";
+        break;
+      case z3::sat: {
+        result.status = EquivStatus::CounterexampleFound;
+        result.equivalent = false;
+        z3::model mdl = solver.get_model();
+        const auto& sym_inputs = raw_abi ? translator.input_regs() : translator.input_args();
+        for (const auto& [nm, sym_v] : sym_inputs) {
+          z3::expr mv = mdl.eval(sym_v, /*model_completion=*/true);
+          uint64_t cval = 0;
+          if (mv.is_numeral_u64(cval)) {
+            result.counterexample[nm] = cval;
+          }
+        }
+        result.reason = "Z3 found concrete counterexample";
+        break;
+      }
+      default:
+        result.status = EquivStatus::Unknown;
+        result.equivalent = false;
+        result.reason = "Z3 solver returned unknown / timed out";
+        break;
+    }
+  } catch (const z3::exception& e) {
+    result.status = EquivStatus::Unknown;
+    result.equivalent = false;
+    result.reason = std::string("Z3 exception: ") + e.msg();
   }
 
   return result;
 }
 
 uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* overlay, uint32_t timeout_ms,
-                                          uint32_t /*max_loop_iters*/) {
+                                          uint32_t max_loop_iters) {
   llvm::Function* F = find_main_func_mut(mod.module());
   if (!F) return 0;
 
-  // Sound over-approximate Cone-of-Influence + Dominator-Edge Z3 opaque predicate solver:
-  // - Avoids whole-function loop unrolling (which is unsound on >N-iteration CFF loops and
-  //   exponentially slow on 200+ block functions).
-  // - Models loop PHIs, non-constant loads, and arguments as memoized free bitvectors (with exact
-  //   constant-set disjunctions for pure-constant PHINodes), and conjoins dominating branch-edge
-  //   conditions proven via `llvm::DominatorTree::dominates(BasicBlockEdge, BB)`.
-  llvm::DominatorTree DT(*F);
-  const uint32_t ptr_bits = (mod.arch() == Arch::X86_64) ? 64 : 32;
+  try {
+    // Sound over-approximate Cone-of-Influence + Dominator-Edge Z3 opaque predicate solver:
+    // - Avoids whole-function loop unrolling (which is unsound on >N-iteration CFF loops and
+    //   exponentially slow on 200+ block functions).
+    // - Models loop PHIs, non-constant loads, and arguments as memoized free bitvectors (with exact
+    //   inductive constant-set disjunctions bounded by `max_loop_iters` for loop-carried PHIs),
+    //   and conjoins dominating branch-edge conditions proven via
+    //   `llvm::DominatorTree::dominates(BasicBlockEdge, BB)`.
+    llvm::DominatorTree DT(*F);
+    const uint32_t ptr_bits = (mod.arch() == Arch::X86_64) ? 64 : 32;
 
-  z3::context ctx;
-  z3::params p(ctx);
-  p.set("timeout", std::min<uint32_t>(timeout_ms, 250u));
+    z3::context ctx;
+    z3::params p(ctx);
+    p.set("timeout", std::min<uint32_t>(timeout_ms, 250u));
 
-  std::unordered_map<const llvm::Value*, z3::expr> sym_leaves;
-  uint32_t next_sym_id = 0;
-  bool saw_poison = false;
+    std::unordered_map<const llvm::Value*, z3::expr> sym_leaves;
+    uint32_t next_sym_id = 0;
+    bool saw_poison = false;
 
-  auto bv_from_ap = [&](const llvm::APInt& ap) -> z3::expr {
-    unsigned bw = ap.getBitWidth();
-    if (bw <= 64) return ctx.bv_val(ap.getZExtValue(), bw);
-    llvm::SmallString<64> dec;
-    ap.toStringUnsigned(dec, 10);
-    return ctx.bv_val(dec.c_str(), bw);
-  };
+    auto bv_from_ap = [&](const llvm::APInt& ap) -> z3::expr {
+      unsigned bw = ap.getBitWidth();
+      if (bw <= 64) return ctx.bv_val(ap.getZExtValue(), bw);
+      llvm::SmallString<64> dec;
+      ap.toStringUnsigned(dec, 10);
+      return ctx.bv_val(dec.c_str(), bw);
+    };
 
-  auto get_leaf_bv = [&](const llvm::Value* v, unsigned bw) -> z3::expr {
-    if (llvm::isa<llvm::PoisonValue>(v)) {
-      saw_poison = true;
-      std::string nm = "op_poison_" + std::to_string(next_sym_id++);
-      return ctx.bv_const(nm.c_str(), bw);
-    }
-    if (llvm::isa<llvm::UndefValue>(v)) {
-      std::string nm = "op_undef_" + std::to_string(next_sym_id++);
-      return ctx.bv_const(nm.c_str(), bw);
-    }
-    auto it = sym_leaves.find(v);
-    if (it != sym_leaves.end()) return it->second;
-    std::string nm = "op_leaf_" + std::to_string(next_sym_id++);
-    z3::expr e = ctx.bv_const(nm.c_str(), bw);
-    sym_leaves.emplace(v, e);
-    return e;
-  };
-
-  std::unordered_map<const llvm::Value*, z3::expr> cone_memo;
-  std::vector<z3::expr> phi_invariants;
-  std::unordered_set<const llvm::PHINode*> constrained_phis;
-  z3::expr cone_ub = ctx.bool_val(false);
-  bool track_ub = false;
-
-  auto cone_type_bw = [&](const llvm::Type* ty) -> unsigned {
-    if (auto bw = fixed_type_bits(ty, ptr_bits)) return *bw;
-    saw_poison = true;
-    return ptr_bits;
-  };
-
-  std::function<z3::expr(const llvm::Value*, int)> eval_cone = [&](const llvm::Value* v, int depth) -> z3::expr {
-    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-      return bv_from_ap(ci->getValue());
-    }
-    if (llvm::isa<llvm::PoisonValue>(v)) {
-      saw_poison = true;
-      unsigned bw = cone_type_bw(v->getType());
-      std::string nm = "op_poison_" + std::to_string(next_sym_id++);
-      return ctx.bv_const(nm.c_str(), bw);
-    }
-    if (llvm::isa<llvm::UndefValue>(v)) {
-      unsigned bw = cone_type_bw(v->getType());
-      std::string nm = "op_undef_" + std::to_string(next_sym_id++);
-      return ctx.bv_const(nm.c_str(), bw);
-    }
-    if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
-      if ((ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) &&
-          !ce->getType()->isVectorTy()) {
-        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
-          unsigned dst_bw = cone_type_bw(ce->getType());
-          return bv_from_ap(ci->getValue().zextOrTrunc(dst_bw));
-        }
+    auto get_leaf_bv = [&](const llvm::Value* v, unsigned bw) -> z3::expr {
+      if (llvm::isa<llvm::PoisonValue>(v)) {
+        saw_poison = true;
+        std::string nm = "op_poison_" + std::to_string(next_sym_id++);
+        return ctx.bv_const(nm.c_str(), bw);
       }
-    }
+      if (llvm::isa<llvm::UndefValue>(v)) {
+        std::string nm = "op_undef_" + std::to_string(next_sym_id++);
+        return ctx.bv_const(nm.c_str(), bw);
+      }
+      auto it = sym_leaves.find(v);
+      if (it != sym_leaves.end()) return it->second;
+      std::string nm = "op_leaf_" + std::to_string(next_sym_id++);
+      z3::expr e = ctx.bv_const(nm.c_str(), bw);
+      sym_leaves.emplace(v, e);
+      return e;
+    };
 
-    auto mit = cone_memo.find(v);
-    if (mit != cone_memo.end()) return mit->second;
+    std::unordered_map<const llvm::Value*, z3::expr> cone_memo;
+    std::vector<z3::expr> phi_invariants;
+    std::unordered_set<const llvm::PHINode*> constrained_phis;
+    z3::expr cone_ub = ctx.bool_val(false);
+    bool track_ub = false;
 
-    unsigned v_bw = cone_type_bw(v->getType());
-    if (depth > 48) {
-      return get_leaf_bv(v, v_bw);
-    }
+    auto cone_type_bw = [&](const llvm::Type* ty) -> unsigned {
+      if (auto bw = fixed_type_bits(ty, ptr_bits)) return *bw;
+      saw_poison = true;
+      return ptr_bits;
+    };
 
-    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
-      z3::expr leaf = get_leaf_bv(phi, v_bw);
-      if (phi->getType()->isIntegerTy() && phi->getNumIncomingValues() > 0 && phi->getNumIncomingValues() <= 16 &&
-          constrained_phis.insert(phi).second) {
-        bool all_const = true;
-        std::vector<z3::expr> opts_c;
-        for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
-          const llvm::Value* inc = phi->getIncomingValue(i);
-          if (inc == phi) continue;
-          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(inc)) {
-            opts_c.push_back(leaf == bv_from_ap(ci->getValue()));
-          } else {
-            all_const = false;
-            break;
+    std::function<z3::expr(const llvm::Value*, int)> eval_cone = [&](const llvm::Value* v, int depth) -> z3::expr {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+        return bv_from_ap(ci->getValue());
+      }
+      if (llvm::isa<llvm::PoisonValue>(v)) {
+        saw_poison = true;
+        unsigned bw = cone_type_bw(v->getType());
+        std::string nm = "op_poison_" + std::to_string(next_sym_id++);
+        return ctx.bv_const(nm.c_str(), bw);
+      }
+      if (llvm::isa<llvm::UndefValue>(v)) {
+        unsigned bw = cone_type_bw(v->getType());
+        std::string nm = "op_undef_" + std::to_string(next_sym_id++);
+        return ctx.bv_const(nm.c_str(), bw);
+      }
+      if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
+        if ((ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) &&
+            !ce->getType()->isVectorTy()) {
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
+            unsigned dst_bw = cone_type_bw(ce->getType());
+            return bv_from_ap(ci->getValue().zextOrTrunc(dst_bw));
           }
         }
-        if (all_const && !opts_c.empty()) {
-          z3::expr disj = opts_c[0];
-          for (size_t i = 1; i < opts_c.size(); ++i)
-            disj = disj || opts_c[i];
-          phi_invariants.push_back(disj.simplify());
-        }
       }
-      cone_memo.emplace(v, leaf);
-      return leaf;
-    }
 
-    if (auto* li = llvm::dyn_cast<llvm::LoadInst>(v)) {
-      if (overlay && !li->isVolatile() && !li->isAtomic() && li->getType()->isIntegerTy() &&
-          li->getPointerAddressSpace() == kTargetAS && (v_bw == 8 || v_bw == 16 || v_bw == 32 || v_bw == 64)) {
-        const llvm::Value* p_op = li->getPointerOperand();
-        if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p_op)) {
-          p_op = itp->getOperand(0);
-        } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(p_op)) {
-          if (ce->getOpcode() == llvm::Instruction::IntToPtr) p_op = ce->getOperand(0);
+      auto mit = cone_memo.find(v);
+      if (mit != cone_memo.end()) return mit->second;
+
+      unsigned v_bw = cone_type_bw(v->getType());
+      if (depth > 48) {
+        return get_leaf_bv(v, v_bw);
+      }
+
+      if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+        z3::expr leaf = get_leaf_bv(phi, v_bw);
+        if (phi->getType()->isIntegerTy() && v_bw <= 64 && phi->getNumIncomingValues() > 0 &&
+            phi->getNumIncomingValues() <= 16 && constrained_phis.insert(phi).second) {
+          constexpr size_t kMaxPhiConstSet = 16;
+          auto add_unique = [](std::vector<llvm::APInt>& dst, const llvm::APInt& val) -> bool {
+            for (const auto& existing : dst) {
+              if (existing == val) return false;
+            }
+            dst.push_back(val);
+            return true;
+          };
+
+          // Concrete pure-integer evaluator for back-edge transition expressions of `phi`.
+          std::function<bool(const llvm::Value*, const llvm::APInt&, std::vector<llvm::APInt>&, int)> eval_phi_step =
+              [&](const llvm::Value* expr, const llvm::APInt& phi_val, std::vector<llvm::APInt>& out_vals,
+                  int eval_depth) -> bool {
+            if (!expr || eval_depth > 16 || !expr->getType()->isIntegerTy()) return false;
+            if (expr == phi) {
+              add_unique(out_vals, phi_val);
+              return out_vals.size() <= kMaxPhiConstSet;
+            }
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(expr)) {
+              add_unique(out_vals, ci->getValue());
+              return out_vals.size() <= kMaxPhiConstSet;
+            }
+            if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(expr)) {
+              std::vector<llvm::APInt> lhs_vals;
+              std::vector<llvm::APInt> rhs_vals;
+              if (!eval_phi_step(bo->getOperand(0), phi_val, lhs_vals, eval_depth + 1) ||
+                  !eval_phi_step(bo->getOperand(1), phi_val, rhs_vals, eval_depth + 1)) {
+                return false;
+              }
+              for (const auto& a : lhs_vals) {
+                for (const auto& b : rhs_vals) {
+                  unsigned bw = a.getBitWidth();
+                  llvm::APInt r(bw, 0);
+                  switch (bo->getOpcode()) {
+                    case llvm::Instruction::Add:
+                      r = a + b;
+                      break;
+                    case llvm::Instruction::Sub:
+                      r = a - b;
+                      break;
+                    case llvm::Instruction::Mul:
+                      r = a * b;
+                      break;
+                    case llvm::Instruction::UDiv:
+                      if (b.isZero()) return false;
+                      r = a.udiv(b);
+                      break;
+                    case llvm::Instruction::SDiv:
+                      if (b.isZero() || (a.isMinSignedValue() && b.isAllOnes())) return false;
+                      r = a.sdiv(b);
+                      break;
+                    case llvm::Instruction::URem:
+                      if (b.isZero()) return false;
+                      r = a.urem(b);
+                      break;
+                    case llvm::Instruction::SRem:
+                      if (b.isZero() || (a.isMinSignedValue() && b.isAllOnes())) return false;
+                      r = a.srem(b);
+                      break;
+                    case llvm::Instruction::Shl:
+                      if (b.uge(bw)) return false;
+                      r = a.shl(b);
+                      break;
+                    case llvm::Instruction::LShr:
+                      if (b.uge(bw)) return false;
+                      r = a.lshr(b);
+                      break;
+                    case llvm::Instruction::AShr:
+                      if (b.uge(bw)) return false;
+                      r = a.ashr(b);
+                      break;
+                    case llvm::Instruction::And:
+                      r = a & b;
+                      break;
+                    case llvm::Instruction::Or:
+                      r = a | b;
+                      break;
+                    case llvm::Instruction::Xor:
+                      r = a ^ b;
+                      break;
+                    default:
+                      return false;
+                  }
+                  add_unique(out_vals, r);
+                  if (out_vals.size() > kMaxPhiConstSet) return false;
+                }
+              }
+              return !out_vals.empty();
+            }
+            if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(expr)) {
+              if (!ic->getType()->isIntegerTy(1) || !ic->getOperand(0)->getType()->isIntegerTy()) return false;
+              std::vector<llvm::APInt> lhs_vals;
+              std::vector<llvm::APInt> rhs_vals;
+              if (!eval_phi_step(ic->getOperand(0), phi_val, lhs_vals, eval_depth + 1) ||
+                  !eval_phi_step(ic->getOperand(1), phi_val, rhs_vals, eval_depth + 1)) {
+                return false;
+              }
+              for (const auto& a : lhs_vals) {
+                for (const auto& b : rhs_vals) {
+                  bool cmp = llvm::ICmpInst::compare(a, b, ic->getPredicate());
+                  add_unique(out_vals, llvm::APInt(1, cmp ? 1 : 0));
+                }
+              }
+              return !out_vals.empty();
+            }
+            if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(expr)) {
+              if (!sel->getCondition()->getType()->isIntegerTy(1)) return false;
+              std::vector<llvm::APInt> cond_vals;
+              bool cond_known = eval_phi_step(sel->getCondition(), phi_val, cond_vals, eval_depth + 1);
+              bool take_true = !cond_known;
+              bool take_false = !cond_known;
+              if (cond_known) {
+                for (const auto& cv : cond_vals) {
+                  if (cv.isOne()) take_true = true;
+                  if (cv.isZero()) take_false = true;
+                }
+              }
+              if (take_true && !eval_phi_step(sel->getTrueValue(), phi_val, out_vals, eval_depth + 1)) return false;
+              if (take_false && !eval_phi_step(sel->getFalseValue(), phi_val, out_vals, eval_depth + 1)) return false;
+              return !out_vals.empty() && out_vals.size() <= kMaxPhiConstSet;
+            }
+            if (auto* ci = llvm::dyn_cast<llvm::CastInst>(expr)) {
+              if (!ci->getSrcTy()->isIntegerTy() || !ci->getDestTy()->isIntegerTy()) return false;
+              std::vector<llvm::APInt> src_vals;
+              if (!eval_phi_step(ci->getOperand(0), phi_val, src_vals, eval_depth + 1)) return false;
+              unsigned dbw = ci->getDestTy()->getIntegerBitWidth();
+              for (const auto& sv : src_vals) {
+                llvm::APInt r = sv;
+                switch (ci->getOpcode()) {
+                  case llvm::Instruction::Trunc:
+                    r = sv.trunc(dbw);
+                    break;
+                  case llvm::Instruction::ZExt:
+                    r = sv.zext(dbw);
+                    break;
+                  case llvm::Instruction::SExt:
+                    r = sv.sext(dbw);
+                    break;
+                  case llvm::Instruction::BitCast:
+                    if (sv.getBitWidth() != dbw) return false;
+                    break;
+                  default:
+                    return false;
+                }
+                add_unique(out_vals, r);
+                if (out_vals.size() > kMaxPhiConstSet) return false;
+              }
+              return !out_vals.empty();
+            }
+            return false;
+          };
+
+          std::vector<llvm::APInt> const_set;
+          std::vector<const llvm::Value*> back_edges;
+          bool init_ok = true;
+          for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+            const llvm::Value* inc = phi->getIncomingValue(i);
+            if (inc == phi) continue;
+            const llvm::BasicBlock* inc_bb = phi->getIncomingBlock(i);
+            if (DT.dominates(phi->getParent(), inc_bb)) {
+              back_edges.push_back(inc);
+            } else if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(inc)) {
+              add_unique(const_set, ci->getValue());
+            } else {
+              init_ok = false;
+              break;
+            }
+          }
+
+          bool closed = false;
+          if (init_ok && !const_set.empty() && const_set.size() <= kMaxPhiConstSet) {
+            if (back_edges.empty()) {
+              closed = true;
+            } else if (max_loop_iters > 0) {
+              bool step_ok = true;
+              for (uint32_t iter = 0; iter < max_loop_iters && step_ok; ++iter) {
+                std::vector<llvm::APInt> next_vals;
+                for (const auto& cur_v : const_set) {
+                  for (const llvm::Value* be : back_edges) {
+                    if (!eval_phi_step(be, cur_v, next_vals, 0)) {
+                      step_ok = false;
+                      break;
+                    }
+                  }
+                  if (!step_ok) break;
+                }
+                if (!step_ok) break;
+                bool any_added = false;
+                for (const auto& nv : next_vals) {
+                  if (add_unique(const_set, nv)) any_added = true;
+                  if (const_set.size() > kMaxPhiConstSet) {
+                    step_ok = false;
+                    break;
+                  }
+                }
+                if (!step_ok) break;
+                if (!any_added) {
+                  closed = true;
+                  break;
+                }
+              }
+              // Verify inductive closure of `const_set` after exhausting expansion iterations.
+              if (step_ok && !closed) {
+                bool all_contained = true;
+                for (const auto& cur_v : const_set) {
+                  std::vector<llvm::APInt> check_vals;
+                  for (const llvm::Value* be : back_edges) {
+                    if (!eval_phi_step(be, cur_v, check_vals, 0)) {
+                      all_contained = false;
+                      break;
+                    }
+                  }
+                  if (!all_contained) break;
+                  for (const auto& cv : check_vals) {
+                    bool found = false;
+                    for (const auto& existing : const_set) {
+                      if (existing == cv) {
+                        found = true;
+                        break;
+                      }
+                    }
+                    if (!found) {
+                      all_contained = false;
+                      break;
+                    }
+                  }
+                  if (!all_contained) break;
+                }
+                closed = all_contained;
+              }
+            }
+          }
+
+          if (closed && !const_set.empty()) {
+            z3::expr disj = (leaf == bv_from_ap(const_set[0]));
+            for (size_t i = 1; i < const_set.size(); ++i) {
+              disj = disj || (leaf == bv_from_ap(const_set[i]));
+            }
+            phi_invariants.push_back(disj.simplify());
+          }
         }
-        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(p_op)) {
-          if (ci->getBitWidth() <= 64) {
-            const VA load_va = static_cast<VA>(ci->getZExtValue());
-            const uint64_t load_bytes = v_bw / 8;
-            if (!may_alias_target_write(*F, load_va, load_bytes)) {
-              if (auto cval = overlay->read_const_uint(load_va, load_bytes)) {
-                z3::expr ce_val = ctx.bv_val(*cval, v_bw);
-                cone_memo.emplace(v, ce_val);
-                return ce_val;
+        cone_memo.emplace(v, leaf);
+        return leaf;
+      }
+
+      if (auto* li = llvm::dyn_cast<llvm::LoadInst>(v)) {
+        if (overlay && !li->isVolatile() && !li->isAtomic() && li->getType()->isIntegerTy() &&
+            li->getPointerAddressSpace() == kTargetAS && (v_bw == 8 || v_bw == 16 || v_bw == 32 || v_bw == 64)) {
+          const llvm::Value* p_op = li->getPointerOperand();
+          if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p_op)) {
+            p_op = itp->getOperand(0);
+          } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(p_op)) {
+            if (ce->getOpcode() == llvm::Instruction::IntToPtr) p_op = ce->getOperand(0);
+          }
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(p_op)) {
+            if (ci->getBitWidth() <= 64) {
+              const VA load_va = static_cast<VA>(ci->getZExtValue());
+              const uint64_t load_bytes = v_bw / 8;
+              if (!may_alias_target_write(*F, load_va, load_bytes)) {
+                if (auto cval = overlay->read_const_uint(load_va, load_bytes)) {
+                  z3::expr ce_val = ctx.bv_val(*cval, v_bw);
+                  cone_memo.emplace(v, ce_val);
+                  return ce_val;
+                }
               }
             }
           }
         }
-      }
-      z3::expr leaf = get_leaf_bv(v, v_bw);
-      cone_memo.emplace(v, leaf);
-      return leaf;
-    }
-
-    if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
-      if (!bo->getType()->isIntegerTy()) {
         z3::expr leaf = get_leaf_bv(v, v_bw);
         cone_memo.emplace(v, leaf);
         return leaf;
       }
-      z3::expr a = eval_cone(bo->getOperand(0), depth + 1);
-      z3::expr b = eval_cone(bo->getOperand(1), depth + 1);
-      unsigned bw = a.get_sort().bv_size();
-      auto eval_ub_op = [&](const z3::expr& defined, const z3::expr& total_res) -> z3::expr {
-        if (track_ub) {
-          z3::expr neg_def = (!defined).simplify();
-          if (!neg_def.is_false()) {
-            cone_ub = (cone_ub || neg_def).simplify();
-          }
-        }
-        std::string nm = "op_ub_" + std::to_string(next_sym_id++);
-        return z3::ite(defined, total_res, ctx.bv_const(nm.c_str(), bw));
-      };
-      z3::expr r(ctx);
-      switch (bo->getOpcode()) {
-        case llvm::Instruction::Add:
-          r = a + b;
-          break;
-        case llvm::Instruction::Sub:
-          r = a - b;
-          break;
-        case llvm::Instruction::Mul:
-          r = a * b;
-          break;
-        case llvm::Instruction::UDiv:
-          r = eval_ub_op(b != ctx.bv_val(0, bw), z3::udiv(a, b));
-          break;
-        case llvm::Instruction::SDiv: {
-          z3::expr smin = bv_from_ap(llvm::APInt::getSignedMinValue(bw));
-          z3::expr neg1 = bv_from_ap(llvm::APInt::getAllOnes(bw));
-          z3::expr defined = (b != ctx.bv_val(0, bw)) && !(a == smin && b == neg1);
-          r = eval_ub_op(defined, a / b);
-          break;
-        }
-        case llvm::Instruction::URem:
-          r = eval_ub_op(b != ctx.bv_val(0, bw), z3::urem(a, b));
-          break;
-        case llvm::Instruction::SRem: {
-          z3::expr smin = bv_from_ap(llvm::APInt::getSignedMinValue(bw));
-          z3::expr neg1 = bv_from_ap(llvm::APInt::getAllOnes(bw));
-          z3::expr defined = (b != ctx.bv_val(0, bw)) && !(a == smin && b == neg1);
-          r = eval_ub_op(defined, z3::srem(a, b));
-          break;
-        }
-        case llvm::Instruction::Shl:
-          r = eval_ub_op(z3::ult(b, bv_from_ap(llvm::APInt(bw, bw))), z3::shl(a, b));
-          break;
-        case llvm::Instruction::LShr:
-          r = eval_ub_op(z3::ult(b, bv_from_ap(llvm::APInt(bw, bw))), z3::lshr(a, b));
-          break;
-        case llvm::Instruction::AShr:
-          r = eval_ub_op(z3::ult(b, bv_from_ap(llvm::APInt(bw, bw))), z3::ashr(a, b));
-          break;
-        case llvm::Instruction::And:
-          r = a & b;
-          break;
-        case llvm::Instruction::Or:
-          r = a | b;
-          break;
-        case llvm::Instruction::Xor:
-          r = a ^ b;
-          break;
-        default:
-          r = get_leaf_bv(v, v_bw);
-          break;
-      }
-      cone_memo.emplace(v, r);
-      return r;
-    }
 
-    if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
-      auto opc = ci->getOpcode();
-      const llvm::Type* src_ty = ci->getSrcTy();
-      const llvm::Type* dst_ty = ci->getDestTy();
-      const bool is_supported_cast =
-          ((opc == llvm::Instruction::Trunc || opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt) &&
-           src_ty->isIntegerTy() && dst_ty->isIntegerTy()) ||
-          (opc == llvm::Instruction::PtrToInt && src_ty->isPointerTy() && dst_ty->isIntegerTy()) ||
-          (opc == llvm::Instruction::IntToPtr && src_ty->isIntegerTy() && dst_ty->isPointerTy()) ||
-          (opc == llvm::Instruction::BitCast && src_ty->isIntegerTy() && dst_ty->isIntegerTy());
-      if (is_supported_cast) {
-        z3::expr s = eval_cone(ci->getOperand(0), depth + 1);
-        unsigned sbw = s.get_sort().bv_size();
-        z3::expr r = s;
-        if (opc == llvm::Instruction::Trunc && v_bw < sbw) {
-          r = s.extract(v_bw - 1, 0);
-        } else if (opc == llvm::Instruction::ZExt && v_bw > sbw) {
-          r = z3::zext(s, v_bw - sbw);
-        } else if (opc == llvm::Instruction::SExt && v_bw > sbw) {
-          r = z3::sext(s, v_bw - sbw);
-        } else if (v_bw < sbw) {
-          r = s.extract(v_bw - 1, 0);
-        } else if (v_bw > sbw) {
-          r = z3::zext(s, v_bw - sbw);
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+        if (!bo->getType()->isIntegerTy()) {
+          z3::expr leaf = get_leaf_bv(v, v_bw);
+          cone_memo.emplace(v, leaf);
+          return leaf;
+        }
+        z3::expr a = eval_cone(bo->getOperand(0), depth + 1);
+        z3::expr b = eval_cone(bo->getOperand(1), depth + 1);
+        unsigned bw = a.get_sort().bv_size();
+        auto eval_ub_op = [&](const z3::expr& defined, const z3::expr& total_res) -> z3::expr {
+          if (track_ub) {
+            z3::expr neg_def = (!defined).simplify();
+            if (!neg_def.is_false()) {
+              cone_ub = (cone_ub || neg_def).simplify();
+            }
+          }
+          std::string nm = "op_ub_" + std::to_string(next_sym_id++);
+          return z3::ite(defined, total_res, ctx.bv_const(nm.c_str(), bw));
+        };
+        z3::expr r(ctx);
+        switch (bo->getOpcode()) {
+          case llvm::Instruction::Add:
+            r = a + b;
+            break;
+          case llvm::Instruction::Sub:
+            r = a - b;
+            break;
+          case llvm::Instruction::Mul:
+            r = a * b;
+            break;
+          case llvm::Instruction::UDiv:
+            r = eval_ub_op(b != ctx.bv_val(0, bw), z3::udiv(a, b));
+            break;
+          case llvm::Instruction::SDiv: {
+            z3::expr smin = bv_from_ap(llvm::APInt::getSignedMinValue(bw));
+            z3::expr neg1 = bv_from_ap(llvm::APInt::getAllOnes(bw));
+            z3::expr defined = (b != ctx.bv_val(0, bw)) && !(a == smin && b == neg1);
+            r = eval_ub_op(defined, a / b);
+            break;
+          }
+          case llvm::Instruction::URem:
+            r = eval_ub_op(b != ctx.bv_val(0, bw), z3::urem(a, b));
+            break;
+          case llvm::Instruction::SRem: {
+            z3::expr smin = bv_from_ap(llvm::APInt::getSignedMinValue(bw));
+            z3::expr neg1 = bv_from_ap(llvm::APInt::getAllOnes(bw));
+            z3::expr defined = (b != ctx.bv_val(0, bw)) && !(a == smin && b == neg1);
+            r = eval_ub_op(defined, z3::srem(a, b));
+            break;
+          }
+          case llvm::Instruction::Shl:
+            r = eval_ub_op(z3::ult(b, bv_from_ap(llvm::APInt(bw, bw))), z3::shl(a, b));
+            break;
+          case llvm::Instruction::LShr:
+            r = eval_ub_op(z3::ult(b, bv_from_ap(llvm::APInt(bw, bw))), z3::lshr(a, b));
+            break;
+          case llvm::Instruction::AShr:
+            r = eval_ub_op(z3::ult(b, bv_from_ap(llvm::APInt(bw, bw))), z3::ashr(a, b));
+            break;
+          case llvm::Instruction::And:
+            r = a & b;
+            break;
+          case llvm::Instruction::Or:
+            r = a | b;
+            break;
+          case llvm::Instruction::Xor:
+            r = a ^ b;
+            break;
+          default:
+            r = get_leaf_bv(v, v_bw);
+            break;
         }
         cone_memo.emplace(v, r);
         return r;
       }
-      z3::expr leaf = get_leaf_bv(v, v_bw);
-      cone_memo.emplace(v, leaf);
-      return leaf;
-    }
 
-    if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(v)) {
-      if (!ic->getType()->isIntegerTy(1) || !ic->getOperand(0)->getType()->isIntOrPtrTy()) {
-        z3::expr leaf = get_leaf_bv(v, v_bw);
-        cone_memo.emplace(v, leaf);
-        return leaf;
-      }
-      z3::expr a = eval_cone(ic->getOperand(0), depth + 1);
-      z3::expr b = eval_cone(ic->getOperand(1), depth + 1);
-      z3::expr cb(ctx);
-      bool pred_ok = true;
-      switch (ic->getPredicate()) {
-        case llvm::CmpInst::ICMP_EQ:
-          cb = (a == b);
-          break;
-        case llvm::CmpInst::ICMP_NE:
-          cb = (a != b);
-          break;
-        case llvm::CmpInst::ICMP_UGT:
-          cb = z3::ugt(a, b);
-          break;
-        case llvm::CmpInst::ICMP_UGE:
-          cb = z3::uge(a, b);
-          break;
-        case llvm::CmpInst::ICMP_ULT:
-          cb = z3::ult(a, b);
-          break;
-        case llvm::CmpInst::ICMP_ULE:
-          cb = z3::ule(a, b);
-          break;
-        case llvm::CmpInst::ICMP_SGT:
-          cb = (a > b);
-          break;
-        case llvm::CmpInst::ICMP_SGE:
-          cb = (a >= b);
-          break;
-        case llvm::CmpInst::ICMP_SLT:
-          cb = (a < b);
-          break;
-        case llvm::CmpInst::ICMP_SLE:
-          cb = (a <= b);
-          break;
-        default:
-          pred_ok = false;
-          break;
-      }
-      if (!pred_ok) {
-        z3::expr leaf = get_leaf_bv(v, v_bw);
-        cone_memo.emplace(v, leaf);
-        return leaf;
-      }
-      z3::expr r = z3::ite(cb, ctx.bv_val(1, 1), ctx.bv_val(0, 1));
-      cone_memo.emplace(v, r);
-      return r;
-    }
-
-    if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
-      if (!sel->getCondition()->getType()->isIntegerTy(1) || !sel->getType()->isIntOrPtrTy()) {
-        z3::expr leaf = get_leaf_bv(v, v_bw);
-        cone_memo.emplace(v, leaf);
-        return leaf;
-      }
-      z3::expr c = eval_cone(sel->getCondition(), depth + 1);
-      z3::expr tv = eval_cone(sel->getTrueValue(), depth + 1);
-      z3::expr fv = eval_cone(sel->getFalseValue(), depth + 1);
-      z3::expr r = z3::ite(c == ctx.bv_val(1, 1), tv, fv);
-      cone_memo.emplace(v, r);
-      return r;
-    }
-
-    if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(v)) {
-      if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand())) {
-        if (ev->getNumIndices() == 1 && ev->getType()->isIntegerTy() && intr->arg_size() >= 2 &&
-            intr->getArgOperand(0)->getType()->isIntegerTy()) {
-          z3::expr a = eval_cone(intr->getArgOperand(0), depth + 1);
-          z3::expr b = eval_cone(intr->getArgOperand(1), depth + 1);
-          unsigned idx = ev->getIndices()[0];
-          z3::expr r = get_leaf_bv(v, v_bw);
-          if (idx == 0) {
-            switch (intr->getIntrinsicID()) {
-              case llvm::Intrinsic::uadd_with_overflow:
-              case llvm::Intrinsic::sadd_with_overflow:
-                r = a + b;
-                break;
-              case llvm::Intrinsic::usub_with_overflow:
-              case llvm::Intrinsic::ssub_with_overflow:
-                r = a - b;
-                break;
-              case llvm::Intrinsic::umul_with_overflow:
-              case llvm::Intrinsic::smul_with_overflow:
-                r = a * b;
-                break;
-              default:
-                break;
-            }
-          } else {
-            z3::expr ov_b = ctx.bool_val(false);
-            bool known = true;
-            switch (intr->getIntrinsicID()) {
-              case llvm::Intrinsic::uadd_with_overflow:
-                ov_b = !z3::bvadd_no_overflow(a, b, false);
-                break;
-              case llvm::Intrinsic::sadd_with_overflow:
-                ov_b = !z3::bvadd_no_overflow(a, b, true) || !z3::bvadd_no_underflow(a, b);
-                break;
-              case llvm::Intrinsic::usub_with_overflow:
-                ov_b = !z3::bvsub_no_underflow(a, b, false);
-                break;
-              case llvm::Intrinsic::ssub_with_overflow:
-                ov_b = !z3::bvsub_no_overflow(a, b) || !z3::bvsub_no_underflow(a, b, true);
-                break;
-              default:
-                known = false;
-                break;
-            }
-            if (known) r = z3::ite(ov_b, ctx.bv_val(1, 1), ctx.bv_val(0, 1));
+      if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
+        auto opc = ci->getOpcode();
+        const llvm::Type* src_ty = ci->getSrcTy();
+        const llvm::Type* dst_ty = ci->getDestTy();
+        const bool is_supported_cast =
+            ((opc == llvm::Instruction::Trunc || opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt) &&
+             src_ty->isIntegerTy() && dst_ty->isIntegerTy()) ||
+            (opc == llvm::Instruction::PtrToInt && src_ty->isPointerTy() && dst_ty->isIntegerTy()) ||
+            (opc == llvm::Instruction::IntToPtr && src_ty->isIntegerTy() && dst_ty->isPointerTy()) ||
+            (opc == llvm::Instruction::BitCast && src_ty->isIntegerTy() && dst_ty->isIntegerTy());
+        if (is_supported_cast) {
+          z3::expr s = eval_cone(ci->getOperand(0), depth + 1);
+          unsigned sbw = s.get_sort().bv_size();
+          z3::expr r = s;
+          if (opc == llvm::Instruction::Trunc && v_bw < sbw) {
+            r = s.extract(v_bw - 1, 0);
+          } else if (opc == llvm::Instruction::ZExt && v_bw > sbw) {
+            r = z3::zext(s, v_bw - sbw);
+          } else if (opc == llvm::Instruction::SExt && v_bw > sbw) {
+            r = z3::sext(s, v_bw - sbw);
+          } else if (v_bw < sbw) {
+            r = s.extract(v_bw - 1, 0);
+          } else if (v_bw > sbw) {
+            r = z3::zext(s, v_bw - sbw);
           }
           cone_memo.emplace(v, r);
           return r;
         }
+        z3::expr leaf = get_leaf_bv(v, v_bw);
+        cone_memo.emplace(v, leaf);
+        return leaf;
       }
-    }
 
-    z3::expr leaf = get_leaf_bv(v, v_bw);
-    cone_memo.emplace(v, leaf);
-    return leaf;
-  };
+      if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(v)) {
+        if (!ic->getType()->isIntegerTy(1) || !ic->getOperand(0)->getType()->isIntOrPtrTy()) {
+          z3::expr leaf = get_leaf_bv(v, v_bw);
+          cone_memo.emplace(v, leaf);
+          return leaf;
+        }
+        z3::expr a = eval_cone(ic->getOperand(0), depth + 1);
+        z3::expr b = eval_cone(ic->getOperand(1), depth + 1);
+        z3::expr cb(ctx);
+        bool pred_ok = true;
+        switch (ic->getPredicate()) {
+          case llvm::CmpInst::ICMP_EQ:
+            cb = (a == b);
+            break;
+          case llvm::CmpInst::ICMP_NE:
+            cb = (a != b);
+            break;
+          case llvm::CmpInst::ICMP_UGT:
+            cb = z3::ugt(a, b);
+            break;
+          case llvm::CmpInst::ICMP_UGE:
+            cb = z3::uge(a, b);
+            break;
+          case llvm::CmpInst::ICMP_ULT:
+            cb = z3::ult(a, b);
+            break;
+          case llvm::CmpInst::ICMP_ULE:
+            cb = z3::ule(a, b);
+            break;
+          case llvm::CmpInst::ICMP_SGT:
+            cb = (a > b);
+            break;
+          case llvm::CmpInst::ICMP_SGE:
+            cb = (a >= b);
+            break;
+          case llvm::CmpInst::ICMP_SLT:
+            cb = (a < b);
+            break;
+          case llvm::CmpInst::ICMP_SLE:
+            cb = (a <= b);
+            break;
+          default:
+            pred_ok = false;
+            break;
+        }
+        if (!pred_ok) {
+          z3::expr leaf = get_leaf_bv(v, v_bw);
+          cone_memo.emplace(v, leaf);
+          return leaf;
+        }
+        z3::expr r = z3::ite(cb, ctx.bv_val(1, 1), ctx.bv_val(0, 1));
+        cone_memo.emplace(v, r);
+        return r;
+      }
 
-  struct FoldAction {
-    llvm::BranchInst* br;
-    bool always_true;
-  };
-  std::vector<FoldAction> actions;
+      if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+        if (!sel->getCondition()->getType()->isIntegerTy(1) || !sel->getType()->isIntOrPtrTy()) {
+          z3::expr leaf = get_leaf_bv(v, v_bw);
+          cone_memo.emplace(v, leaf);
+          return leaf;
+        }
+        z3::expr c = eval_cone(sel->getCondition(), depth + 1);
+        z3::expr tv = eval_cone(sel->getTrueValue(), depth + 1);
+        z3::expr fv = eval_cone(sel->getFalseValue(), depth + 1);
+        z3::expr r = z3::ite(c == ctx.bv_val(1, 1), tv, fv);
+        cone_memo.emplace(v, r);
+        return r;
+      }
 
-  for (auto& BB : *F) {
-    if (!DT.isReachableFromEntry(&BB)) continue;
-    auto* br = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
-    if (!br || !br->isConditional()) continue;
-    if (llvm::isa<llvm::ConstantInt>(br->getCondition())) continue;
-
-    phi_invariants.clear();
-    constrained_phis.clear();
-    cone_memo.clear();
-    saw_poison = false;
-    cone_ub = ctx.bool_val(false);
-    track_ub = true;
-
-    z3::expr cond_bv = eval_cone(br->getCondition(), 0);
-    track_ub = false;
-    if (saw_poison) continue;
-    z3::expr cond = (cond_bv == ctx.bv_val(1, 1)).simplify();
-
-    // Collect sound dominating edge conditions up the immediate-dominator tree
-    z3::expr reach = ctx.bool_val(true);
-    llvm::DomTreeNode* node = DT.getNode(&BB);
-    for (int hop = 0; hop < 16 && node && node->getIDom(); ++hop) {
-      llvm::BasicBlock* dom_bb = node->getIDom()->getBlock();
-      if (auto* dbr = llvm::dyn_cast<llvm::BranchInst>(dom_bb->getTerminator())) {
-        if (dbr->isConditional() && dbr->getSuccessor(0) != dbr->getSuccessor(1)) {
-          if (DT.dominates(llvm::BasicBlockEdge(dom_bb, dbr->getSuccessor(0)), &BB)) {
-            saw_poison = false;
-            z3::expr dcond = eval_cone(dbr->getCondition(), 0);
-            if (!saw_poison) {
-              reach = reach && (dcond == ctx.bv_val(1, 1));
+      if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(v)) {
+        if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand())) {
+          if (ev->getNumIndices() == 1 && ev->getType()->isIntegerTy() && intr->arg_size() >= 2 &&
+              intr->getArgOperand(0)->getType()->isIntegerTy()) {
+            z3::expr a = eval_cone(intr->getArgOperand(0), depth + 1);
+            z3::expr b = eval_cone(intr->getArgOperand(1), depth + 1);
+            unsigned idx = ev->getIndices()[0];
+            z3::expr r = get_leaf_bv(v, v_bw);
+            if (idx == 0) {
+              switch (intr->getIntrinsicID()) {
+                case llvm::Intrinsic::uadd_with_overflow:
+                case llvm::Intrinsic::sadd_with_overflow:
+                  r = a + b;
+                  break;
+                case llvm::Intrinsic::usub_with_overflow:
+                case llvm::Intrinsic::ssub_with_overflow:
+                  r = a - b;
+                  break;
+                case llvm::Intrinsic::umul_with_overflow:
+                case llvm::Intrinsic::smul_with_overflow:
+                  r = a * b;
+                  break;
+                default:
+                  break;
+              }
             } else {
-              cone_memo.clear();
+              z3::expr ov_b = ctx.bool_val(false);
+              bool known = true;
+              switch (intr->getIntrinsicID()) {
+                case llvm::Intrinsic::uadd_with_overflow:
+                  ov_b = !z3::bvadd_no_overflow(a, b, false);
+                  break;
+                case llvm::Intrinsic::sadd_with_overflow:
+                  ov_b = !z3::bvadd_no_overflow(a, b, true) || !z3::bvadd_no_underflow(a, b);
+                  break;
+                case llvm::Intrinsic::usub_with_overflow:
+                  ov_b = !z3::bvsub_no_underflow(a, b, false);
+                  break;
+                case llvm::Intrinsic::ssub_with_overflow:
+                  ov_b = !z3::bvsub_no_overflow(a, b) || !z3::bvsub_no_underflow(a, b, true);
+                  break;
+                default:
+                  known = false;
+                  break;
+              }
+              if (known) r = z3::ite(ov_b, ctx.bv_val(1, 1), ctx.bv_val(0, 1));
             }
-          } else if (DT.dominates(llvm::BasicBlockEdge(dom_bb, dbr->getSuccessor(1)), &BB)) {
-            saw_poison = false;
-            z3::expr dcond = eval_cone(dbr->getCondition(), 0);
-            if (!saw_poison) {
-              reach = reach && (dcond == ctx.bv_val(0, 1));
-            } else {
-              cone_memo.clear();
-            }
+            cone_memo.emplace(v, r);
+            return r;
           }
         }
       }
-      node = node->getIDom();
-    }
-    for (const auto& inv : phi_invariants) {
-      reach = reach && inv;
-    }
-    reach = reach.simplify();
 
-    // Verify dominating guards themselves are satisfiable (skip dead blocks)
-    if (!reach.is_true()) {
-      z3::solver s_reach(ctx);
-      s_reach.set(p);
-      s_reach.add(reach);
-      if (s_reach.check() != z3::sat) continue;
-    }
+      z3::expr leaf = get_leaf_bv(v, v_bw);
+      cone_memo.emplace(v, leaf);
+      return leaf;
+    };
 
-    // Refuse to fold if UB (div/rem/shift) is reachable in the condition cone under `reach`
-    if (!cone_ub.is_false()) {
-      z3::solver s_ub(ctx);
-      s_ub.set(p);
-      s_ub.add(reach && cone_ub);
-      if (s_ub.check() != z3::unsat) continue;
-    }
+    struct FoldAction {
+      llvm::BranchInst* br;
+      bool always_true;
+    };
+    std::vector<FoldAction> actions;
 
-    // Check if `cond == false` is UNSAT under `reach` -> AlwaysTrue!
-    {
-      z3::solver s_false(ctx);
-      s_false.set(p);
-      s_false.add(reach && !cond);
-      if (s_false.check() == z3::unsat) {
-        actions.push_back({br, /*always_true=*/true});
-        continue;
+    for (auto& BB : *F) {
+      if (!DT.isReachableFromEntry(&BB)) continue;
+      auto* br = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
+      if (!br || !br->isConditional()) continue;
+      if (llvm::isa<llvm::ConstantInt>(br->getCondition())) continue;
+
+      phi_invariants.clear();
+      constrained_phis.clear();
+      cone_memo.clear();
+      saw_poison = false;
+      cone_ub = ctx.bool_val(false);
+      track_ub = true;
+
+      z3::expr cond_bv = eval_cone(br->getCondition(), 0);
+      track_ub = false;
+      if (saw_poison) continue;
+      z3::expr cond = (cond_bv == ctx.bv_val(1, 1)).simplify();
+
+      // Collect sound dominating edge conditions up the immediate-dominator tree
+      z3::expr reach = ctx.bool_val(true);
+      llvm::DomTreeNode* node = DT.getNode(&BB);
+      for (int hop = 0; hop < 16 && node && node->getIDom(); ++hop) {
+        llvm::BasicBlock* dom_bb = node->getIDom()->getBlock();
+        if (auto* dbr = llvm::dyn_cast<llvm::BranchInst>(dom_bb->getTerminator())) {
+          if (dbr->isConditional() && dbr->getSuccessor(0) != dbr->getSuccessor(1)) {
+            if (DT.dominates(llvm::BasicBlockEdge(dom_bb, dbr->getSuccessor(0)), &BB)) {
+              saw_poison = false;
+              z3::expr dcond = eval_cone(dbr->getCondition(), 0);
+              if (!saw_poison) {
+                reach = reach && (dcond == ctx.bv_val(1, 1));
+              } else {
+                cone_memo.clear();
+              }
+            } else if (DT.dominates(llvm::BasicBlockEdge(dom_bb, dbr->getSuccessor(1)), &BB)) {
+              saw_poison = false;
+              z3::expr dcond = eval_cone(dbr->getCondition(), 0);
+              if (!saw_poison) {
+                reach = reach && (dcond == ctx.bv_val(0, 1));
+              } else {
+                cone_memo.clear();
+              }
+            }
+          }
+        }
+        node = node->getIDom();
+      }
+      for (const auto& inv : phi_invariants) {
+        reach = reach && inv;
+      }
+      reach = reach.simplify();
+
+      // Verify dominating guards themselves are satisfiable (skip dead blocks)
+      if (!reach.is_true()) {
+        z3::solver s_reach(ctx);
+        s_reach.set(p);
+        s_reach.add(reach);
+        if (s_reach.check() != z3::sat) continue;
+      }
+
+      // Refuse to fold if UB (div/rem/shift) is reachable in the condition cone under `reach`
+      if (!cone_ub.is_false()) {
+        z3::solver s_ub(ctx);
+        s_ub.set(p);
+        s_ub.add(reach && cone_ub);
+        if (s_ub.check() != z3::unsat) continue;
+      }
+
+      // Check if `cond == false` is UNSAT under `reach` -> AlwaysTrue!
+      {
+        z3::solver s_false(ctx);
+        s_false.set(p);
+        s_false.add(reach && !cond);
+        if (s_false.check() == z3::unsat) {
+          actions.push_back({br, /*always_true=*/true});
+          continue;
+        }
+      }
+
+      // Check if `cond == true` is UNSAT under `reach` -> AlwaysFalse!
+      {
+        z3::solver s_true(ctx);
+        s_true.set(p);
+        s_true.add(reach && cond);
+        if (s_true.check() == z3::unsat) {
+          actions.push_back({br, /*always_true=*/false});
+          continue;
+        }
       }
     }
 
-    // Check if `cond == true` is UNSAT under `reach` -> AlwaysFalse!
-    {
-      z3::solver s_true(ctx);
-      s_true.set(p);
-      s_true.add(reach && cond);
-      if (s_true.check() == z3::unsat) {
-        actions.push_back({br, /*always_true=*/false});
-        continue;
+    uint32_t folded = 0;
+    for (const auto& act : actions) {
+      llvm::BasicBlock* parent_bb = act.br->getParent();
+      llvm::BasicBlock* live_succ = act.always_true ? act.br->getSuccessor(0) : act.br->getSuccessor(1);
+      llvm::BasicBlock* dead_succ = act.always_true ? act.br->getSuccessor(1) : act.br->getSuccessor(0);
+
+      if (live_succ != dead_succ) {
+        dead_succ->removePredecessor(parent_bb);
       }
+      llvm::IRBuilder<> B(act.br);
+      B.CreateBr(live_succ);
+      act.br->eraseFromParent();
+      ++folded;
     }
+
+    return folded;
+  } catch (const z3::exception&) {
+    return 0;
   }
-
-  uint32_t folded = 0;
-  for (const auto& act : actions) {
-    llvm::BasicBlock* parent_bb = act.br->getParent();
-    llvm::BasicBlock* live_succ = act.always_true ? act.br->getSuccessor(0) : act.br->getSuccessor(1);
-    llvm::BasicBlock* dead_succ = act.always_true ? act.br->getSuccessor(1) : act.br->getSuccessor(0);
-
-    if (live_succ != dead_succ) {
-      dead_succ->removePredecessor(parent_bb);
-    }
-    llvm::IRBuilder<> B(act.br);
-    B.CreateBr(live_succ);
-    act.br->eraseFromParent();
-    ++folded;
-  }
-
-  return folded;
 }
 
 namespace {
@@ -2656,90 +2871,98 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
     return out;
   }
 
-  z3::context ctx;
-  Z3Translator translator(ctx, arch, overlay);
-  SymFunctionResult sym = translator.translate(F, max_loop_iters);
-
-  bool sym_complete_base = sym.sound;
-  if (sym_complete_base && !sym.truncated.is_false()) {
-    z3::solver trunc_s(ctx);
-    z3::params tp(ctx);
-    tp.set("timeout", std::max<uint32_t>(1u, timeout_ms));
-    trunc_s.set(tp);
-    translator.add_ram_init_constraints(trunc_s);
-    trunc_s.add(sym.truncated);
-    if (trunc_s.check() != z3::unsat) {
-      sym_complete_base = false;
-    }
-  }
-  if (sym_complete_base && !sym.ub_triggered.is_false()) {
-    z3::solver ub_s(ctx);
-    z3::params up(ctx);
-    up.set("timeout", std::max<uint32_t>(1u, timeout_ms));
-    ub_s.set(up);
-    translator.add_ram_init_constraints(ub_s);
-    ub_s.add(sym.ub_triggered);
-    if (ub_s.check() != z3::unsat) {
-      sym_complete_base = false;
-    }
-  }
-
-  // Merge loop-unrolled IndirectJumpSites by exact CallInst identity and enforce a total
-  // wall-clock budget (`timeout_ms`) across the target enumeration loop.
+  bool sym_complete_base = false;
   std::unordered_map<const llvm::CallInst*, IndirectTargetSet> z3_results;
-  for (const auto& site : sym.indirect_jumps) {
-    if (!site.call || statically_complete_sites.contains(site.call)) continue;
-    auto [it, inserted] = z3_results.try_emplace(site.call);
-    IndirectTargetSet& tset = it->second;
-    if (inserted) {
-      tset.insn_va = site.insn_va;
-      tset.block_name = site.block_name;
-      tset.complete = sym_complete_base;
+  try {
+    z3::context ctx;
+    Z3Translator translator(ctx, arch, overlay);
+    SymFunctionResult sym = translator.translate(F, max_loop_iters);
+
+    sym_complete_base = sym.sound;
+    if (sym_complete_base && !sym.truncated.is_false()) {
+      z3::solver trunc_s(ctx);
+      z3::params tp(ctx);
+      tp.set("timeout", std::max<uint32_t>(1u, timeout_ms));
+      trunc_s.set(tp);
+      translator.add_ram_init_constraints(trunc_s);
+      trunc_s.add(sym.truncated);
+      if (trunc_s.check() != z3::unsat) {
+        sym_complete_base = false;
+      }
+    }
+    if (sym_complete_base && !sym.ub_triggered.is_false()) {
+      z3::solver ub_s(ctx);
+      z3::params up(ctx);
+      up.set("timeout", std::max<uint32_t>(1u, timeout_ms));
+      ub_s.set(up);
+      translator.add_ram_init_constraints(ub_s);
+      ub_s.add(sym.ub_triggered);
+      if (ub_s.check() != z3::unsat) {
+        sym_complete_base = false;
+      }
     }
 
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    z3::solver solver(ctx);
-    translator.add_ram_init_constraints(solver);
-    solver.add(site.reach);
-    for (VA existing : tset.targets) {
-      solver.add(site.target != ctx.bv_val(existing, site.target.get_sort().bv_size()));
-    }
+    // Merge loop-unrolled IndirectJumpSites by exact CallInst identity and enforce a total
+    // wall-clock budget (`timeout_ms`) across the target enumeration loop.
+    for (const auto& site : sym.indirect_jumps) {
+      if (!site.call || statically_complete_sites.contains(site.call)) continue;
+      auto [it, inserted] = z3_results.try_emplace(site.call);
+      IndirectTargetSet& tset = it->second;
+      if (inserted) {
+        tset.insn_va = site.insn_va;
+        tset.block_name = site.block_name;
+        tset.complete = sym_complete_base;
+      }
 
-    bool site_exhausted = false;
-    for (uint32_t k = static_cast<uint32_t>(tset.targets.size()); k <= max_targets; ++k) {
-      auto now = std::chrono::steady_clock::now();
-      if (now >= deadline) break;
-      auto rem_ms =
-          static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
-      z3::params p(ctx);
-      p.set("timeout", std::max<uint32_t>(1u, rem_ms));
-      solver.set(p);
+      auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+      z3::solver solver(ctx);
+      translator.add_ram_init_constraints(solver);
+      solver.add(site.reach);
+      for (VA existing : tset.targets) {
+        solver.add(site.target != ctx.bv_val(existing, site.target.get_sort().bv_size()));
+      }
 
-      auto res = solver.check();
-      if (res == z3::unsat) {
-        site_exhausted = true;
-        break;
+      bool site_exhausted = false;
+      for (uint32_t k = static_cast<uint32_t>(tset.targets.size()); k <= max_targets; ++k) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        auto rem_ms =
+            static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        z3::params p(ctx);
+        p.set("timeout", std::max<uint32_t>(1u, rem_ms));
+        solver.set(p);
+
+        auto res = solver.check();
+        if (res == z3::unsat) {
+          site_exhausted = true;
+          break;
+        }
+        if (res != z3::sat) {
+          break;
+        }
+        if (k == max_targets) {
+          // At least one more target exists beyond max_targets.
+          break;
+        }
+        z3::model mdl = solver.get_model();
+        z3::expr tv = mdl.eval(site.target, /*model_completion=*/true);
+        uint64_t val = 0;
+        if (!tv.is_numeral_u64(val)) break;
+        tset.targets.push_back(static_cast<VA>(val));
+        solver.add(site.target != ctx.bv_val(val, site.target.get_sort().bv_size()));
       }
-      if (res != z3::sat) {
-        break;
+      if (!site_exhausted) {
+        tset.complete = false;
       }
-      if (k == max_targets) {
-        // At least one more target exists beyond max_targets.
-        break;
-      }
-      z3::model mdl = solver.get_model();
-      z3::expr tv = mdl.eval(site.target, /*model_completion=*/true);
-      uint64_t val = 0;
-      if (!tv.is_numeral_u64(val)) break;
-      tset.targets.push_back(static_cast<VA>(val));
-      solver.add(site.target != ctx.bv_val(val, site.target.get_sort().bv_size()));
+
+      std::sort(tset.targets.begin(), tset.targets.end());
+      tset.targets.erase(std::unique(tset.targets.begin(), tset.targets.end()), tset.targets.end());
     }
-    if (!site_exhausted) {
+  } catch (const z3::exception&) {
+    sym_complete_base = false;
+    for (auto& [_, tset] : z3_results) {
       tset.complete = false;
     }
-
-    std::sort(tset.targets.begin(), tset.targets.end());
-    tset.targets.erase(std::unique(tset.targets.begin(), tset.targets.end()), tset.targets.end());
   }
 
   // Produce one authoritative IndirectTargetSet per CallInst in deterministic program order.
@@ -2786,10 +3009,14 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
   const llvm::Function* F = find_main_func(mod.module());
   if (!F) return out;
 
-  auto sites = enumerate_indirect_targets_for_func(*F, mod.arch(), overlay, max_targets, timeout_ms, max_loop_iters);
-  out.reserve(sites.size());
-  for (auto& site : sites) {
-    out.push_back(std::move(site.target_set));
+  try {
+    auto sites = enumerate_indirect_targets_for_func(*F, mod.arch(), overlay, max_targets, timeout_ms, max_loop_iters);
+    out.reserve(sites.size());
+    for (auto& site : sites) {
+      out.push_back(std::move(site.target_set));
+    }
+  } catch (const z3::exception&) {
+    out.clear();
   }
   return out;
 }
@@ -2799,8 +3026,12 @@ uint32_t Z3Engine::resolve_in_module_indirect_branches(LiftedModule& mod, const 
   llvm::Function* F = find_main_func_mut(mod.module());
   if (!F) return 0;
 
-  auto sites =
-      enumerate_indirect_targets_for_func(*F, mod.arch(), overlay, max_targets, timeout_ms, /*max_loop_iters=*/4);
+  std::vector<EnumeratedIndirectSite> sites;
+  try {
+    sites = enumerate_indirect_targets_for_func(*F, mod.arch(), overlay, max_targets, timeout_ms, /*max_loop_iters=*/4);
+  } catch (const z3::exception&) {
+    return 0;
+  }
   if (sites.empty()) return 0;
 
   // Map `bb_<hex>` -> BasicBlock*
