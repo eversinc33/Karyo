@@ -12,6 +12,7 @@ struct CoBRASimplifyResult {
   bool simplified = false;
   bool verified = false;
   bool z3_proven = false;
+  bool spot_checked = false;
   std::string input_expr;
   std::string output_expr;
   std::string semantic_class;
@@ -26,7 +27,7 @@ class CoBRAEngine {
   /// Simplify a standalone MBA expression string (`1..64` bits) via Trail of Bits' CoBRA
   /// 36-pass orchestrator, gated by full-width randomized probing and optional Z3 proof.
   static CoBRASimplifyResult simplify_expression(const std::string& expr, uint32_t bitwidth = 64, bool verify_z3 = true,
-                                                 uint32_t max_vars = 16);
+                                                 uint32_t max_vars = 16, uint32_t z3_timeout_ms = 1500);
 
   /// Simplify MBA expression trees across all functions in `mod` using CoBRA's LLVM IR
   /// detector, 36-pass solver, and Z3 equivalence proof gate. Returns count of simplified roots.

@@ -1272,10 +1272,12 @@ PyObject* py_cobra_simplify_expr(PyObject*, PyObject* args) {
   unsigned long bitwidth = 64;
   int verify_z3 = 1;
   unsigned long max_vars = 16;
-  if (!PyArg_ParseTuple(args, "s|kpk", &expr, &bitwidth, &verify_z3, &max_vars)) return nullptr;
+  unsigned long z3_timeout_ms = 1500;
+  if (!PyArg_ParseTuple(args, "s|kpkk", &expr, &bitwidth, &verify_z3, &max_vars, &z3_timeout_ms)) return nullptr;
   KARYO_PY_TRY
-  auto res = karyo::CoBRAEngine::simplify_expression(expr, static_cast<uint32_t>(bitwidth), verify_z3 != 0,
-                                                     static_cast<uint32_t>(max_vars));
+  auto res =
+      karyo::CoBRAEngine::simplify_expression(expr, static_cast<uint32_t>(bitwidth), verify_z3 != 0,
+                                              static_cast<uint32_t>(max_vars), static_cast<uint32_t>(z3_timeout_ms));
   PyObject* vars_list = PyList_New(static_cast<Py_ssize_t>(res.variables.size()));
   for (size_t i = 0; i < res.variables.size(); ++i) {
     PyList_SET_ITEM(vars_list, static_cast<Py_ssize_t>(i), PyUnicode_FromString(res.variables[i].c_str()));
@@ -1284,8 +1286,9 @@ PyObject* py_cobra_simplify_expr(PyObject*, PyObject* args) {
   for (size_t i = 0; i < res.active_variables.size(); ++i) {
     PyList_SET_ITEM(active_list, static_cast<Py_ssize_t>(i), PyUnicode_FromString(res.active_variables[i].c_str()));
   }
-  return Py_BuildValue("{s:O,s:O,s:O,s:s,s:s,s:s,s:k,s:N,s:N,s:s}", "simplified", res.simplified ? Py_True : Py_False,
-                       "verified", res.verified ? Py_True : Py_False, "z3_proven", res.z3_proven ? Py_True : Py_False,
+  return Py_BuildValue("{s:O,s:O,s:O,s:O,s:s,s:s,s:s,s:k,s:N,s:N,s:s}", "simplified",
+                       res.simplified ? Py_True : Py_False, "verified", res.verified ? Py_True : Py_False, "z3_proven",
+                       res.z3_proven ? Py_True : Py_False, "spot_checked", res.spot_checked ? Py_True : Py_False,
                        "input_expr", res.input_expr.c_str(), "output_expr", res.output_expr.c_str(), "semantic_class",
                        res.semantic_class.c_str(), "bitwidth", static_cast<unsigned long>(res.bitwidth), "variables",
                        vars_list, "active_variables", active_list, "reason", res.reason.c_str());

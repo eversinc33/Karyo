@@ -37,8 +37,50 @@ def test_cobra_standalone_expression_api_and_cli_tool_call(capsys) -> None:
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["simplified"] is True
+    assert payload["verified"] is True
     assert payload["z3_proven"] is True
+    assert payload["spot_checked"] is True
     assert set(payload["active_variables"]) == {"a", "b", "c"}
+
+
+def test_cobra_expression_fail_closed_on_z3_timeout_and_spot_check_flag(capsys) -> None:
+    # 1. Provable linear MBA: spot_checked, z3_proven, verified, simplified are all True
+    provable = karyo.cobra_simplify("(x ^ y) + 2 * (x & y)", bitwidth=64, verify_z3=True)
+    assert provable.simplified is True
+    assert provable.spot_checked is True
+    assert provable.z3_proven is True
+    assert provable.verified is True
+    assert provable.output_expr == "x + y"
+
+    # 2. Explicit verify_z3=False: simplified + spot_checked, but NOT verified or z3_proven
+    spot_only = karyo.cobra_simplify("(x ^ y) + 2 * (x & y)", bitwidth=64, verify_z3=False)
+    assert spot_only.simplified is True
+    assert spot_only.spot_checked is True
+    assert spot_only.z3_proven is False
+    assert spot_only.verified is False
+    assert spot_only.output_expr == "x + y"
+
+    # 3. Wide non-linear bvmul MBA that times out in Z3 -> MUST fail closed
+    quad_mixed = (
+        "-357*(x&~y)*(x&y)+102*(x&~y)*(x&~y)+374*(x&~y)*~(x^y)"
+        "-306*(x&~y)*~(x|y)-17*(x&~y)*~(x|~y)-105*~(x|~y)*(x&y)+30*~(x|~y)*(x&~y)"
+        "+110*~(x|~y)*~(x^y)-90*~(x|~y)*~(x|y)-5*~(x|~y)*~(x|~y)+34*(x&~y)*~x"
+        "-85*(x&~y)*~y+10*~(x|~y)*~x-25*~(x|~y)*~y"
+    )
+    timed_out = karyo.cobra_simplify(quad_mixed, bitwidth=64, verify_z3=True, z3_timeout_ms=1)
+    assert timed_out.spot_checked is True
+    assert timed_out.z3_proven is False
+    assert timed_out.verified is False
+    assert timed_out.simplified is False
+
+    # 4. CLI on the same timed-out expression must also fail closed with exit code 2
+    rc = cli_main(["cobra-simplify", f"--expr={quad_mixed}", "--bitwidth", "64"])
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["spot_checked"] is True
+    assert payload["z3_proven"] is False
+    assert payload["verified"] is False
+    assert payload["simplified"] is False
 
 
 def test_remus_style_mixed_product_mba_wstring_decryptor_deobf_and_verify(

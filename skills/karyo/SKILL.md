@@ -159,9 +159,9 @@ with proj.experiment("structured_ir_fold") as exp:
 mba = karyo.cobra_simplify(
     "((x | 0x5C90) * (x & 0x5C90)) + (((x & 0x5C90) ^ 0x5C90) * (x & 0xA36F))",
     bitwidth=16,
-    verify_z3=True,
+    verify_z3=True,  # fail-closed: `verified` is True only when Z3/exhaustive proof succeeds (`spot_checked` tracks randomized full-width checks)
 )
-assert mba.simplified and mba.z3_proven  # -> "23696 * x"
+assert mba.simplified and mba.verified and mba.z3_proven and mba.spot_checked  # -> "23696 * x"
 ```
 
 ### Micro-Emulation, Composable VM Analysis & Concolic Devirtualization

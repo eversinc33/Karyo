@@ -8,8 +8,11 @@
 #include "cobra/core/SignatureChecker.h"
 #include "cobra/core/Simplifier.h"
 #include "cobra/llvm/CobraPass.h"
+#ifdef COBRA_HAS_Z3
 #include "cobra/verify/Z3Verifier.h"
+#endif
 
+#include <exception>
 #include <llvm/IR/Module.h>
 
 namespace karyo {
@@ -33,7 +36,7 @@ const char* semantic_class_str(cobra::SemanticClass cls) {
 }  // namespace
 
 CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, uint32_t bitwidth, bool verify_z3,
-                                                     uint32_t max_vars) {
+                                                     uint32_t max_vars, uint32_t z3_timeout_ms) {
   CoBRASimplifyResult out;
   out.input_expr = expr;
   out.bitwidth = bitwidth;
@@ -109,22 +112,35 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
     out.reason = "Failed full-width randomized equivalence check";
     return out;
   }
-  out.verified = true;
+  out.spot_checked = true;
 
   if (verify_z3) {
+#ifdef COBRA_HAS_Z3
     auto z3_expr = cobra::CloneExpr(*outcome.expr);
     if (!var_map.empty()) {
       cobra::RemapVarIndices(*z3_expr, var_map);
     }
-    auto z3r = cobra::Z3VerifyExprs(*folded, *z3_expr, vars, bitwidth, 1500);
+    cobra::Z3VerifyResult z3r;
+    try {
+      z3r = cobra::Z3VerifyExprs(*folded, *z3_expr, vars, bitwidth, z3_timeout_ms);
+    } catch (const std::exception& e) {
+      out.verified = false;
+      out.z3_proven = false;
+      out.simplified = false;
+      out.reason = std::string("Z3 equivalence verification failed: ") + e.what();
+      return out;
+    }
     if (z3r.equivalent) {
       out.z3_proven = true;
+      out.verified = true;
     } else if (!z3r.timed_out) {
       out.verified = false;
+      out.z3_proven = false;
+      out.simplified = false;
       out.reason = "Z3 equivalence counterexample: " + z3r.counterexample;
       return out;
     } else if (num_vars > 0 && static_cast<uint64_t>(num_vars) * bitwidth <= 20) {
-      // Exhaustive proof over all 2^(num_vars * bitwidth) inputs (<= 1,048,576 states in <5ms!)
+      // Exhaustive proof over all 2^(num_vars * bitwidth) inputs (<= 1,048,576 states in <5ms)
       const uint64_t total_states = 1ULL << (num_vars * bitwidth);
       const uint64_t mask = (bitwidth >= 64) ? UINT64_MAX : ((1ULL << bitwidth) - 1ULL);
       std::vector<uint64_t> in_vals(num_vars);
@@ -133,15 +149,19 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
           in_vals[v] = (s >> (v * bitwidth)) & mask;
         }
         if (cobra::EvalExpr(*folded, in_vals, bitwidth) != cobra::EvalExpr(*z3_expr, in_vals, bitwidth)) {
+          out.spot_checked = false;
           out.verified = false;
+          out.z3_proven = false;
+          out.simplified = false;
           out.reason = "Exhaustive equivalence check found counterexample";
           return out;
         }
       }
       out.z3_proven = true;
+      out.verified = true;
     } else {
-      // Z3 timed out bit-blasting wide non-linear `bvmul`: run extended 256-vector corner + random check
-      // (z3_proven stays false so callers can require strict SMT proofs when desired).
+      // Z3 timed out on wide non-linear expression: run extended 256-vector corner + random check
+      // to catch concrete mismatches, but fail closed (verified=false, simplified=false).
       const uint64_t mask = (bitwidth >= 64) ? UINT64_MAX : ((1ULL << bitwidth) - 1ULL);
       const uint64_t corners[] = {0ULL,
                                   1ULL,
@@ -166,12 +186,28 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
         uint64_t lhs_v = cobra::EvalExpr(*folded, in_vals, bitwidth);
         uint64_t rhs_v = cobra::EvalExpr(*z3_expr, in_vals, bitwidth);
         if (lhs_v != rhs_v) {
+          out.spot_checked = false;
           out.verified = false;
+          out.z3_proven = false;
+          out.simplified = false;
           out.reason = "Extended full-width equivalence check failed after Z3 timeout";
           return out;
         }
       }
+      out.verified = false;
+      out.z3_proven = false;
+      out.simplified = false;
+      out.reason = "Z3 equivalence proof timed out after passing full-width spot check";
+      return out;
     }
+#else
+    (void)z3_timeout_ms;
+    out.verified = false;
+    out.z3_proven = false;
+    out.simplified = false;
+    out.reason = "Z3 verification requested but CoBRA was built without Z3 support";
+    return out;
+#endif
   }
 
   out.simplified = true;
@@ -179,10 +215,8 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
   out.output_expr = cobra::Render(*outcome.expr, outcome.real_vars, bitwidth);
   if (out.z3_proven) {
     out.reason = "Simplified and Z3-proven equivalent";
-  } else if (verify_z3) {
-    out.reason = "Simplified and verified via 256-vector full-width check (Z3 timed out on wide non-linear mul)";
   } else {
-    out.reason = "Simplified and spot-checked";
+    out.reason = "Simplified and spot-checked (Z3 verification disabled)";
   }
   return out;
 }

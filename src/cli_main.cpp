@@ -86,7 +86,8 @@ int main(int argc, char** argv) {
       auto res = karyo::CoBRAEngine::simplify_expression(expr, bw, /*verify_z3=*/true);
       std::cout << "{\"simplified\":" << (res.simplified ? "true" : "false")
                 << ",\"verified\":" << (res.verified ? "true" : "false")
-                << ",\"z3_proven\":" << (res.z3_proven ? "true" : "false") << ",\"bitwidth\":" << res.bitwidth
+                << ",\"z3_proven\":" << (res.z3_proven ? "true" : "false")
+                << ",\"spot_checked\":" << (res.spot_checked ? "true" : "false") << ",\"bitwidth\":" << res.bitwidth
                 << ",\"semantic_class\":\"" << json_escape(res.semantic_class) << "\""
                 << ",\"input_expr\":\"" << json_escape(res.input_expr) << "\""
                 << ",\"output_expr\":\"" << json_escape(res.output_expr) << "\""

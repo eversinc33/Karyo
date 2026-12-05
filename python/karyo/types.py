@@ -650,6 +650,7 @@ class CoBRAResult:
     simplified: bool
     verified: bool
     z3_proven: bool
+    spot_checked: bool
     input_expr: str
     output_expr: str
     semantic_class: str
@@ -663,6 +664,7 @@ class CoBRAResult:
             "simplified": self.simplified,
             "verified": self.verified,
             "z3_proven": self.z3_proven,
+            "spot_checked": self.spot_checked,
             "input_expr": self.input_expr,
             "output_expr": self.output_expr,
             "semantic_class": self.semantic_class,
@@ -679,13 +681,15 @@ def cobra_simplify(
     bitwidth: int = 64,
     verify_z3: bool = True,
     max_vars: int = 16,
+    z3_timeout_ms: int = 1500,
 ) -> CoBRAResult:
     """Simplify a standalone MBA expression string via Trail of Bits' CoBRA + Z3 proof."""
-    d = _native.cobra_simplify_expr(expr, bitwidth, bool(verify_z3), max_vars)
+    d = _native.cobra_simplify_expr(expr, bitwidth, bool(verify_z3), max_vars, z3_timeout_ms)
     return CoBRAResult(
         simplified=bool(d["simplified"]),
         verified=bool(d["verified"]),
         z3_proven=bool(d["z3_proven"]),
+        spot_checked=bool(d["spot_checked"]),
         input_expr=d["input_expr"],
         output_expr=d["output_expr"],
         semantic_class=d["semantic_class"],
