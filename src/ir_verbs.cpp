@@ -2,6 +2,7 @@
 #include <karyo/llvm_lifter.hpp>
 
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -242,6 +244,9 @@ bool LiftedModule::fold_load_const(uint32_t bb_index, uint32_t inst_index, uint6
   if (!li->getType()->isIntegerTy()) {
     throw std::invalid_argument("fold_load_const requires an integer-typed load");
   }
+  if (li->isVolatile() || li->isAtomic()) {
+    return false;
+  }
   auto* c = llvm::ConstantInt::get(li->getType(), value, false);
   li->replaceAllUsesWith(c);
   li->eraseFromParent();
@@ -266,6 +271,9 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
   }
   if (li->getPointerAddressSpace() != 1) {
     throw std::invalid_argument("fold_table_load requires an addrspace(1) load");
+  }
+  if (li->isVolatile() || li->isAtomic()) {
+    return false;
   }
   unsigned bits = li->getType()->getIntegerBitWidth();
   if (bits != 8 && bits != 16 && bits != 32 && bits != 64) {
@@ -342,21 +350,56 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
                                arr_const, gname.str(), nullptr, llvm::GlobalValue::NotThreadLocal, /*AddressSpace=*/0);
   gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
 
-  llvm::IRBuilder<> B(li);
+  size_t load_bytes = bits / 8;
+  uint64_t max_valid_offset_plus_1 = static_cast<uint64_t>(byte_len - load_bytes + 1);
+
+  llvm::BasicBlock* orig_bb = li->getParent();
+  llvm::BasicBlock* merge_bb = orig_bb->splitBasicBlock(li, "karyo_tbl_merge");
+  llvm::BasicBlock* fast_bb = llvm::BasicBlock::Create(*ctx_, "karyo_tbl_fast", fn, merge_bb);
+  llvm::BasicBlock* oob_bb = llvm::BasicBlock::Create(*ctx_, "karyo_tbl_oob", fn, merge_bb);
+
+  llvm::Instruction* old_br = orig_bb->getTerminator();
+  llvm::IRBuilder<> B(old_br);
   llvm::Value* idx64 = (arch_ == Arch::X86) ? B.CreateSExtOrTrunc(idx_val, B.getInt64Ty())
                                             : B.CreateZExtOrTrunc(idx_val, B.getInt64Ty());
+  llvm::Value* no_mul_ov = nullptr;
   if (elem_scale > 1) {
+    uint64_t max_elem = std::numeric_limits<uint64_t>::max() / elem_scale;
+    no_mul_ov = B.CreateICmpULE(idx64, B.getInt64(max_elem));
     idx64 = B.CreateMul(idx64, B.getInt64(elem_scale));
   }
   if (lo != 0) {
     idx64 = B.CreateSub(idx64, B.getInt64(lo));
   }
-  llvm::Value* gep = B.CreateGEP(arr_const->getType(), gv, {B.getInt64(0), idx64});
-  auto* new_load = B.CreateAlignedLoad(li->getType(), gep, llvm::Align(1));
-  if (auto* md = li->getMetadata(ctx_->getMDKindID("karyo.va"))) {
-    new_load->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+  llvm::Value* in_bounds = B.CreateICmpULT(idx64, B.getInt64(max_valid_offset_plus_1));
+  if (no_mul_ov) {
+    in_bounds = B.CreateAnd(no_mul_ov, in_bounds);
   }
-  li->replaceAllUsesWith(new_load);
+  B.CreateCondBr(in_bounds, fast_bb, oob_bb);
+  old_br->eraseFromParent();
+
+  auto* va_md = li->getMetadata(ctx_->getMDKindID("karyo.va"));
+
+  llvm::IRBuilder<> FB(fast_bb);
+  llvm::Value* gep = FB.CreateGEP(arr_const->getType(), gv, {FB.getInt64(0), idx64});
+  auto* fast_load = FB.CreateAlignedLoad(li->getType(), gep, llvm::Align(1));
+  if (va_md) {
+    fast_load->setMetadata(ctx_->getMDKindID("karyo.va"), va_md);
+  }
+  FB.CreateBr(merge_bb);
+
+  llvm::IRBuilder<> OB(oob_bb);
+  auto* oob_load = OB.CreateAlignedLoad(li->getType(), li->getPointerOperand(), li->getAlign());
+  if (va_md) {
+    oob_load->setMetadata(ctx_->getMDKindID("karyo.va"), va_md);
+  }
+  OB.CreateBr(merge_bb);
+
+  llvm::IRBuilder<> MB(li);
+  auto* phi = MB.CreatePHI(li->getType(), 2);
+  phi->addIncoming(fast_load, fast_bb);
+  phi->addIncoming(oob_load, oob_bb);
+  li->replaceAllUsesWith(phi);
   li->eraseFromParent();
 
   std::string err;
@@ -376,8 +419,9 @@ bool LiftedModule::replace_uses_with_const(uint32_t bb_index, uint32_t inst_inde
   }
   auto* c = llvm::ConstantInt::get(I->getType(), value, false);
   I->replaceAllUsesWith(c);
-  if (erase_if_unused && !I->isTerminator() && I->use_empty() &&
-      (!I->mayHaveSideEffects() || llvm::isa<llvm::LoadInst>(I))) {
+  const auto* li = llvm::dyn_cast<llvm::LoadInst>(I);
+  bool safe_to_erase = !I->mayHaveSideEffects() && (!li || (!li->isVolatile() && !li->isAtomic()));
+  if (erase_if_unused && !I->isTerminator() && I->use_empty() && safe_to_erase) {
     I->eraseFromParent();
   }
 
@@ -520,16 +564,26 @@ bool LiftedModule::replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
   if (is_indirect_br) {
     I->eraseFromParent();
   } else {
-    // Erase all instructions after the @karyo.jump_indirect call (up to & including terminator)
+    // Erase all instructions after the @karyo.jump_indirect call (up to & including terminator).
+    // Replace remaining uses (and any saved PHI incoming values) with poison before erasing
+    // so no dangling uses remain in other blocks.
     std::vector<llvm::Instruction*> to_erase;
+    llvm::SmallPtrSet<llvm::Instruction*, 16> erase_set;
     for (auto it = std::next(I->getIterator()); it != bb->end(); ++it) {
       to_erase.push_back(&*it);
+      erase_set.insert(&*it);
+    }
+    for (auto& [phi, val] : saved_incoming) {
+      if (auto* vi = llvm::dyn_cast_or_null<llvm::Instruction>(val); vi && erase_set.count(vi)) {
+        val = llvm::PoisonValue::get(vi->getType());
+      }
     }
     for (auto it = to_erase.rbegin(); it != to_erase.rend(); ++it) {
-      (*it)->dropAllReferences();
-    }
-    for (auto it = to_erase.rbegin(); it != to_erase.rend(); ++it) {
-      (*it)->eraseFromParent();
+      llvm::Instruction* dead = *it;
+      if (!dead->use_empty()) {
+        dead->replaceAllUsesWith(llvm::PoisonValue::get(dead->getType()));
+      }
+      dead->eraseFromParent();
     }
     I->eraseFromParent();
   }
@@ -766,6 +820,30 @@ bool prune_switch_default_impl(llvm::SwitchInst* sw, const std::optional<llvm::A
   return true;
 }
 
+bool is_switch_provably_covered(llvm::SwitchInst* sw, FiniteTargets* out_targets = nullptr) {
+  if (!sw || sw->getNumCases() == 0) return false;
+  auto* cond_ty = llvm::dyn_cast<llvm::IntegerType>(sw->getCondition()->getType());
+  if (!cond_ty) return false;
+
+  FiniteDomainOptions opts;
+  opts.strict_01 = true;
+  opts.max_leaves = 14;
+  opts.reject_undef_poison_freeze = true;
+  FiniteTargets vals = karyo::collect_finite_targets(sw->getCondition(), opts);
+  if (!vals.is_proven()) return false;
+
+  for (const llvm::APInt& v : vals.values) {
+    auto* cv = llvm::ConstantInt::get(cond_ty->getContext(), v);
+    if (sw->findCaseValue(cv) == sw->case_default()) {
+      return false;
+    }
+  }
+  if (out_targets) {
+    *out_targets = std::move(vals);
+  }
+  return true;
+}
+
 }  // namespace
 
 bool LiftedModule::prune_switch_default(uint32_t bb_index, uint32_t inst_index,
@@ -776,7 +854,7 @@ bool LiftedModule::prune_switch_default(uint32_t bb_index, uint32_t inst_index,
   if (!sw) {
     throw std::invalid_argument("prune_switch_default requires a 'switch' terminator");
   }
-  if (sw->getNumCases() == 0) {
+  if (sw->getNumCases() == 0 || !is_switch_provably_covered(sw)) {
     return false;
   }
   std::optional<llvm::APInt> fallback_ap;
@@ -809,20 +887,8 @@ uint32_t LiftedModule::prune_covered_switches() {
 
   uint32_t pruned = 0;
   for (llvm::SwitchInst* sw : switches) {
-    FiniteTargets vals = karyo::eval_boolean_cone(sw->getCondition(), /*strict_01=*/true, /*max_leaves=*/14);
-    if (!vals.is_proven()) continue;
-
-    auto* cond_ty = llvm::dyn_cast<llvm::IntegerType>(sw->getCondition()->getType());
-    if (!cond_ty) continue;
-    bool all_covered = true;
-    for (const llvm::APInt& v : vals.values) {
-      auto* cv = llvm::ConstantInt::get(cond_ty->getContext(), v);
-      if (sw->findCaseValue(cv) == sw->case_default()) {
-        all_covered = false;
-        break;
-      }
-    }
-    if (!all_covered) continue;
+    FiniteTargets vals;
+    if (!is_switch_provably_covered(sw, &vals)) continue;
 
     if (prune_switch_default_impl(sw, vals.values[0], *ctx_)) {
       ++pruned;

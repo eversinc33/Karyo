@@ -777,3 +777,189 @@ exit:
     EXPECT_NE(mod->to_ir_string().find("2459565876208275729"), std::string::npos) << mod->to_ir_string();
   }
 }
+
+TEST(Phase2PassesTest, IrVerbFoldLoadConstGuardsVolatileAndAtomic) {
+  const char* ir = R"(
+define i32 @vol_atom_fold(ptr addrspace(1) %p) {
+entry:
+  %v1 = load volatile i32, ptr addrspace(1) %p, align 4
+  %v2 = load atomic i32, ptr addrspace(1) %p acquire, align 4
+  %v3 = load i32, ptr addrspace(1) %p, align 4
+  %s1 = add i32 %v1, %v2
+  %s2 = add i32 %s1, %v3
+  ret i32 %s2
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  EXPECT_FALSE(mod->fold_load_const(0, 0, 0x11)) << "volatile load must not be folded";
+  EXPECT_FALSE(mod->fold_load_const(0, 1, 0x22)) << "atomic load must not be folded";
+  EXPECT_NE(mod->to_ir_string().find("load volatile i32"), std::string::npos);
+  EXPECT_NE(mod->to_ir_string().find("load atomic i32"), std::string::npos);
+  EXPECT_TRUE(mod->fold_load_const(0, 2, 0x33)) << "plain load should still fold";
+  std::string err;
+  EXPECT_TRUE(mod->verify(&err)) << err;
+}
+
+TEST(Phase2PassesTest, IrVerbReplaceUsesPreservesVolatileAndAtomicLoads) {
+  const char* ir = R"(
+define i32 @vol_atom_replace(ptr addrspace(1) %p) {
+entry:
+  %v1 = load volatile i32, ptr addrspace(1) %p, align 4
+  %v2 = load atomic i32, ptr addrspace(1) %p seq_cst, align 4
+  %v3 = load i32, ptr addrspace(1) %p, align 4
+  %s1 = add i32 %v1, %v2
+  %s2 = add i32 %s1, %v3
+  ret i32 %s2
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  EXPECT_TRUE(mod->replace_uses_with_const(0, 0, 1, /*erase_if_unused=*/true));
+  EXPECT_TRUE(mod->replace_uses_with_const(0, 1, 2, /*erase_if_unused=*/true));
+  EXPECT_NE(mod->to_ir_string().find("load volatile i32"), std::string::npos)
+      << "volatile load was erroneously erased:\n"
+      << mod->to_ir_string();
+  EXPECT_NE(mod->to_ir_string().find("load atomic i32"), std::string::npos) << "atomic load was erroneously erased:\n"
+                                                                            << mod->to_ir_string();
+  EXPECT_TRUE(mod->replace_uses_with_const(0, 2, 3, /*erase_if_unused=*/true));
+  EXPECT_EQ(mod->to_ir_string().find("= load i32,"), std::string::npos) << mod->to_ir_string();
+  std::string err;
+  EXPECT_TRUE(mod->verify(&err)) << err;
+}
+
+TEST(Phase2PassesTest, IrVerbFoldTableLoadEmitsBoundsGuard) {
+  const char* ir = R"(
+define i32 @unbounded_tbl(i64 %idx) {
+entry:
+  %addr = add i64 5368717312, %idx
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %v = load i32, ptr addrspace(1) %ptr, align 1
+  ret i32 %v
+}
+)";
+  karyo::OverlayMap ov;
+  ov.add_region(0x140002000ULL, {1, 2, 3, 4, 5, 6, 7, 8}, karyo::MemoryMutability::Constant, "tbl");
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  ASSERT_TRUE(mod->fold_table_load(0, 2, 0x140002000ULL, 0, 8, ov, /*require_const=*/true));
+  std::string err;
+  EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+  const std::string out_ir = mod->to_ir_string();
+  EXPECT_NE(out_ir.find("icmp ult"), std::string::npos)
+      << "fold_table_load must emit an unsigned bounds check for unbounded index:\n"
+      << out_ir;
+  EXPECT_NE(out_ir.find("karyo_tbl_140002000"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("addrspace(1)"), std::string::npos)
+      << "OOB fallback should preserve original addrspace(1) load:\n"
+      << out_ir;
+}
+
+TEST(Phase2PassesTest, IrVerbReplaceIndirectBrHandlesNonPhiTrailingUsers) {
+  const char* ir = R"(
+declare void @karyo.jump_indirect(i64)
+
+define i64 @dangling_after_jind(i64 %target, i64 %x) {
+entry:
+  call void @karyo.jump_indirect(i64 %target)
+  %dead_val = add i64 %x, 42
+  br label %t1
+
+t1:
+  %use_dead = add i64 %dead_val, 1
+  ret i64 %use_dead
+
+t2:
+  ret i64 0
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  EXPECT_TRUE(mod->replace_indirect_br(0, 0, {{1, "t1"}, {2, "t2"}}));
+  std::string err;
+  EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+  EXPECT_NE(mod->to_ir_string().find("poison"), std::string::npos) << mod->to_ir_string();
+}
+
+TEST(Phase2PassesTest, IrVerbPruneSwitchDefaultRequiresCoverageProof) {
+  // 1. Unconstrained argument -> not proven covered -> must return false and preserve default.
+  {
+    const char* ir_unconstrained = R"(
+define i64 @sw_unconstrained(i64 %k) {
+entry:
+  switch i64 %k, label %def_bb [
+    i64 1, label %c1
+    i64 2, label %c2
+  ]
+c1:
+  ret i64 10
+c2:
+  ret i64 20
+def_bb:
+  ret i64 99
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_unconstrained, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_FALSE(mod->prune_switch_default(0, 0, 1))
+        << "prune_switch_default must refuse unconstrained switch condition:\n"
+        << mod->to_ir_string();
+    EXPECT_NE(mod->to_ir_string().find("label %def_bb"), std::string::npos);
+  }
+
+  // 2. Cyclic PHI -> CycleAssumed (not Proven) -> must return false and preserve default.
+  {
+    const char* ir_cyclic = R"(
+define i64 @sw_cyclic(i1 %flag) {
+entry:
+  br label %loop
+loop:
+  %k = phi i64 [ 1, %entry ], [ %k_next, %c1 ]
+  switch i64 %k, label %def_bb [
+    i64 1, label %c1
+    i64 2, label %c2
+  ]
+c1:
+  %k_next = select i1 %flag, i64 2, i64 3
+  br label %loop
+c2:
+  ret i64 20
+def_bb:
+  ret i64 99
+}
+)";
+    auto mod_cyc = karyo::LiftedModule::from_ir(ir_cyclic, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_cyc, nullptr);
+    EXPECT_FALSE(mod_cyc->prune_switch_default(1, 1, 1))
+        << "prune_switch_default must refuse cyclic PHI switch condition:\n"
+        << mod_cyc->to_ir_string();
+    EXPECT_NE(mod_cyc->to_ir_string().find("label %def_bb"), std::string::npos);
+  }
+
+  // 3. Proven-covered switch condition -> must return true and prune default cleanly.
+  {
+    const char* ir_covered = R"(
+define i64 @sw_covered(i1 %b) {
+entry:
+  %k = select i1 %b, i64 1, i64 2
+  switch i64 %k, label %def_bb [
+    i64 1, label %c1
+    i64 2, label %c2
+  ]
+c1:
+  ret i64 10
+c2:
+  ret i64 20
+def_bb:
+  ret i64 99
+}
+)";
+    auto mod_cov = karyo::LiftedModule::from_ir(ir_covered, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_cov, nullptr);
+    EXPECT_TRUE(mod_cov->prune_switch_default(0, 1, 1)) << mod_cov->to_ir_string();
+    std::string err;
+    EXPECT_TRUE(mod_cov->verify(&err)) << err << "\n" << mod_cov->to_ir_string();
+    EXPECT_EQ(mod_cov->to_ir_string().find("switch i64 %k, label %def_bb"), std::string::npos)
+        << mod_cov->to_ir_string();
+  }
+}

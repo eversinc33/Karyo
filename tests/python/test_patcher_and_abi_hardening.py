@@ -890,12 +890,13 @@ merge:
         with pytest.raises(ValueError):
             ir2.replace_uses_with_const(loads[0], None)  # type: ignore[arg-type]
 
-        # Fold indexed table load into addrspace(0) private constant table
+        # Fold indexed table load into addrspace(0) private constant table with OOB guard
         assert ir2.fold_table_load(loads[0], 0x140002000, 0, len(tbl))
         ok, err = ir2.verify()
         assert ok, err
         assert "karyo_tbl_140002000" in ir2.text
-        assert ir2.count_foldable()["total_addrspace1_loads"] == 0
+        assert "icmp ult" in ir2.text
+        assert ir2.count_foldable()["total_addrspace1_loads"] == 1
 
         # Stale instruction reuse raises clear error
         with pytest.raises(RuntimeError, match="already erased or stale"):

@@ -164,8 +164,9 @@ def test_phi_safe_verbs_fold_icmp_fold_branch_and_prune_switch():
 
 def test_prune_switch_default_preserves_phi_multiplicity():
     ir_text = """
-    define i64 @test_sw_phi(i64 %k) {
+    define i64 @test_sw_phi(i1 %b) {
     entry:
+      %k = select i1 %b, i64 1, i64 2
       switch i64 %k, label %def_bb [
         i64 1, label %case1
         i64 2, label %case2
