@@ -468,3 +468,312 @@ exit:
   EXPECT_EQ(aliased_res.certainty, karyo::DomainCertainty::NotProven);
   EXPECT_FALSE(aliased_res.is_proven());
 }
+
+TEST(Phase2PassesTest, FoldOverlayConstantsGuardsAliasingWritesAndAtomics) {
+  constexpr karyo::VA kVaA = 0x140005000ULL;  // 5368729600
+  constexpr karyo::VA kVaB = 0x140005010ULL;  // 5368729616
+  constexpr uint64_t kValA = 0x1122334455667788ULL;
+  constexpr uint64_t kValB = 0xAABBCCDDEEFF0011ULL;
+
+  karyo::OverlayMap ov;
+  std::vector<uint8_t> bytes_a(8), bytes_b(8);
+  std::memcpy(bytes_a.data(), &kValA, 8);
+  std::memcpy(bytes_b.data(), &kValB, 8);
+  ov.add_region(kVaA, bytes_a, karyo::MemoryMutability::Constant);
+  ov.add_region(kVaB, bytes_b, karyo::MemoryMutability::Constant);
+
+  // 1. Overlapping constant-VA store to kVaA must prevent folding kVaA,
+  //    while non-overlapping kVaB still folds.
+  {
+    const char* ir = R"(
+define i64 @const_write_alias(i64 %new_val) {
+entry:
+  store i64 %new_val, ptr addrspace(1) inttoptr (i64 5368729600 to ptr addrspace(1)), align 8
+  %a = load i64, ptr addrspace(1) inttoptr (i64 5368729600 to ptr addrspace(1)), align 8
+  %b = load i64, ptr addrspace(1) inttoptr (i64 5368729616 to ptr addrspace(1)), align 8
+  %s = add i64 %a, %b
+  ret i64 %s
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->fold_overlay_constants(ov), 1u) << mod->to_ir_string();
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err;
+    EXPECT_EQ(mod->metrics().load_count, 1u) << mod->to_ir_string();
+  }
+
+  // 2. Symbolic addrspace(1) store may alias any target VA -> refuse to fold.
+  {
+    const char* ir = R"(
+define i64 @sym_write_alias(i64 %addr, i64 %new_val) {
+entry:
+  %p = inttoptr i64 %addr to ptr addrspace(1)
+  store i64 %new_val, ptr addrspace(1) %p, align 8
+  %a = load i64, ptr addrspace(1) inttoptr (i64 5368729600 to ptr addrspace(1)), align 8
+  ret i64 %a
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->fold_overlay_constants(ov), 0u) << mod->to_ir_string();
+    EXPECT_EQ(mod->metrics().load_count, 1u) << mod->to_ir_string();
+  }
+
+  // 3. Atomic load must never be folded.
+  {
+    const char* ir = R"(
+define i64 @atomic_load_guard() {
+entry:
+  %a = load atomic i64, ptr addrspace(1) inttoptr (i64 5368729600 to ptr addrspace(1)) seq_cst, align 8
+  ret i64 %a
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->fold_overlay_constants(ov), 0u) << mod->to_ir_string();
+    EXPECT_EQ(mod->metrics().load_count, 1u) << mod->to_ir_string();
+  }
+
+  // 4. Memory-writing external call may mutate target memory -> refuse to fold.
+  {
+    const char* ir = R"(
+declare void @ext_mutator()
+define i64 @call_write_alias() {
+entry:
+  call void @ext_mutator()
+  %a = load i64, ptr addrspace(1) inttoptr (i64 5368729600 to ptr addrspace(1)), align 8
+  ret i64 %a
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->fold_overlay_constants(ov), 0u) << mod->to_ir_string();
+    EXPECT_EQ(mod->metrics().load_count, 1u) << mod->to_ir_string();
+  }
+
+  // 5. Positive control: local addrspace(0) memset does NOT alias target memory -> folds cleanly.
+  {
+    const char* ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+define i64 @local_memset_only() {
+entry:
+  %buf = alloca [64 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %buf, i8 0, i64 64, i1 false)
+  %a = load i64, ptr addrspace(1) inttoptr (i64 5368729600 to ptr addrspace(1)), align 8
+  ret i64 %a
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->fold_overlay_constants(ov), 1u) << mod->to_ir_string();
+    EXPECT_EQ(mod->metrics().load_count, 0u) << mod->to_ir_string();
+  }
+
+  // 6. Loop-carried store after load in loop body may precede load on subsequent iterations -> refuse to fold.
+  {
+    const char* ir = R"(
+define i64 @loop_post_store_alias(i32 %n) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i1, %loop ]
+  %a = load i64, ptr addrspace(1) inttoptr (i64 5368729600 to ptr addrspace(1)), align 8
+  %next = add i64 %a, 1
+  store i64 %next, ptr addrspace(1) inttoptr (i64 5368729600 to ptr addrspace(1)), align 8
+  %i1 = add i32 %i, 1
+  %more = icmp ult i32 %i1, %n
+  br i1 %more, label %loop, label %exit
+
+exit:
+  ret i64 %a
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->fold_overlay_constants(ov), 0u) << mod->to_ir_string();
+    EXPECT_EQ(mod->metrics().load_count, 1u) << mod->to_ir_string();
+  }
+}
+
+TEST(Phase2PassesTest, SpecializePathsGuardsOverlayReadsAgainstAliasingStores) {
+  constexpr karyo::VA kVaTbl = 0x140006000ULL;  // 5368733696
+  uint32_t init_tag = 1;
+  karyo::OverlayMap ov;
+  std::vector<uint8_t> tbl_bytes(4);
+  std::memcpy(tbl_bytes.data(), &init_tag, 4);
+  ov.add_region(kVaTbl, tbl_bytes, karyo::MemoryMutability::Constant);
+
+  // 1. Positive control: read-only Constant overlay jump-table entry specializes cleanly.
+  {
+    const char* ir = R"(
+define i64 @spec_readonly(i1 %flag, i64 %dyn_va) {
+entry:
+  br i1 %flag, label %from_const, label %from_dyn
+
+from_const:
+  br label %disp
+
+from_dyn:
+  br label %disp
+
+disp:
+  %va = phi i64 [ 5368733696, %from_const ], [ %dyn_va, %from_dyn ]
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %tag = load i32, ptr addrspace(1) %ptr, align 4
+  switch i32 %tag, label %t0 [
+    i32 1, label %t1
+  ]
+
+t0:
+  ret i64 10
+
+t1:
+  ret i64 20
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_GE(mod->specialize_paths({}, &ov), 1u) << mod->to_ir_string();
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err;
+  }
+
+  // 2. Overlapping store to kVaTbl before dispatch must prevent specialization to stale overlay value.
+  {
+    const char* ir = R"(
+define i64 @spec_const_store(i1 %flag, i64 %dyn_va) {
+entry:
+  br i1 %flag, label %from_const, label %from_dyn
+
+from_const:
+  store i32 0, ptr addrspace(1) inttoptr (i64 5368733696 to ptr addrspace(1)), align 4
+  br label %disp
+
+from_dyn:
+  br label %disp
+
+disp:
+  %va = phi i64 [ 5368733696, %from_const ], [ %dyn_va, %from_dyn ]
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %tag = load i32, ptr addrspace(1) %ptr, align 4
+  switch i32 %tag, label %t0 [
+    i32 1, label %t1
+  ]
+
+t0:
+  ret i64 10
+
+t1:
+  ret i64 20
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->specialize_paths({}, &ov), 0u) << mod->to_ir_string();
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err;
+  }
+
+  // 3. Symbolic addrspace(1) store must also prevent specialization.
+  {
+    const char* ir = R"(
+define i64 @spec_sym_store(i1 %flag, i64 %dyn_va, i64 %wr_va) {
+entry:
+  br i1 %flag, label %from_const, label %from_dyn
+
+from_const:
+  %wp = inttoptr i64 %wr_va to ptr addrspace(1)
+  store i32 0, ptr addrspace(1) %wp, align 4
+  br label %disp
+
+from_dyn:
+  br label %disp
+
+disp:
+  %va = phi i64 [ 5368733696, %from_const ], [ %dyn_va, %from_dyn ]
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %tag = load i32, ptr addrspace(1) %ptr, align 4
+  switch i32 %tag, label %t0 [
+    i32 1, label %t1
+  ]
+
+t0:
+  ret i64 10
+
+t1:
+  ret i64 20
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->specialize_paths({}, &ov), 0u) << mod->to_ir_string();
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err;
+  }
+}
+
+TEST(Phase2PassesTest, CleanupSplitPhisRequiresDominanceAndLoopInvariance) {
+  // 1. Non-dominating s_lo (unreachable dead loop where s_lo is defined after bo and its user):
+  //    cleanup_split_phis must refuse to merge instead of producing broken dominance / invalid IR.
+  {
+    const char* ir = R"(
+define i64 @non_dom_split_phi(i1 %cond, i64 %x) {
+entry:
+  ret i64 0
+
+dead:
+  %p_lo = phi i64 [ %s_lo, %dead ], [ %bo, %dead_latch ]
+  %lo_m = and i64 %p_lo, 4294967295
+  %x_hi = and i64 %x, -4294967296
+  %s_hi = select i1 %cond, i64 %x_hi, i64 8589934592
+  %bo = or i64 %lo_m, %s_hi
+  %user_before_slo = add i64 %bo, 1
+  %s_lo = select i1 %cond, i64 %x, i64 1
+  br i1 %cond, label %dead, label %dead_latch
+
+dead_latch:
+  br label %dead
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    EXPECT_EQ(mod->cleanup_split_phis(), 0u) << mod->to_ir_string();
+    EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+  }
+
+  // 2. Positive control: valid loop-invariant select condition & dominating s_lo merges cleanly.
+  {
+    const char* ir = R"(
+define i64 @valid_invariant_split_phi(i1 %cond, i64 %x, i32 %n) {
+entry:
+  %s_lo = select i1 %cond, i64 %x, i64 286331153
+  %x_hi = and i64 %x, -4294967296
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i1, %loop ]
+  %p_lo = phi i64 [ %s_lo, %entry ], [ %bo, %loop ]
+  %lo_m = and i64 %p_lo, 4294967295
+  %s_hi = select i1 %cond, i64 %x_hi, i64 2459565875921944576
+  %bo = or i64 %lo_m, %s_hi
+  %i1 = add i32 %i, 1
+  %more = icmp ult i32 %i1, %n
+  br i1 %more, label %loop, label %exit
+
+exit:
+  ret i64 %bo
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    EXPECT_GE(mod->cleanup_split_phis(), 1u) << mod->to_ir_string();
+    EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    EXPECT_NE(mod->to_ir_string().find("2459565876208275729"), std::string::npos) << mod->to_ir_string();
+  }
+}

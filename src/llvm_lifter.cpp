@@ -8,6 +8,7 @@
 
 #include "opcodes.hh"
 
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -94,24 +95,26 @@ std::string trim(const std::string& s) {
 }
 
 // Resolve a constant target address from an addrspace(1) pointer operand
-std::optional<VA> extract_const_target_va(llvm::Value* ptr_val, Arch arch = Arch::X86_64) {
+std::optional<VA> extract_const_target_va(const llvm::Value* ptr_val, Arch arch = Arch::X86_64) {
   auto mask_va = [arch](uint64_t v) -> VA { return (arch == Arch::X86) ? (v & 0xFFFFFFFFULL) : v; };
-  if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(ptr_val)) {
+  if (const auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(ptr_val)) {
     if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
-      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)); ci && ci->getValue().getActiveBits() <= 64) {
+      if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0));
+          ci && ci->getValue().getActiveBits() <= 64) {
         return mask_va(ci->getZExtValue());
       }
     }
   }
-  if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr_val)) {
-    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(itp->getOperand(0)); ci && ci->getValue().getActiveBits() <= 64) {
+  if (const auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr_val)) {
+    if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(itp->getOperand(0));
+        ci && ci->getValue().getActiveBits() <= 64) {
       return mask_va(ci->getZExtValue());
     }
   }
-  if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ptr_val)) {
+  if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ptr_val)) {
     if (auto base = extract_const_target_va(gep->getPointerOperand(), arch)) {
       if (gep->getNumIndices() == 1) {
-        if (auto* idx = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1)); idx && idx->getBitWidth() <= 64) {
+        if (const auto* idx = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1)); idx && idx->getBitWidth() <= 64) {
           llvm::Type* src_ty = gep->getSourceElementType();
           if (src_ty->isIntegerTy(8)) {
             return mask_va(*base + static_cast<uint64_t>(idx->getSExtValue()));
@@ -122,6 +125,112 @@ std::optional<VA> extract_const_target_va(llvm::Value* ptr_val, Arch arch = Arch
   }
   return std::nullopt;
 }
+
+// Summarizes all instructions in a function that may write to target virtual
+// memory (addrspace(1)), enabling sound CFG-order alias queries before folding overlay loads.
+struct TargetWriteSummary {
+  struct ConstWrite {
+    const llvm::Instruction* inst;
+    VA va;
+    uint64_t bytes;
+  };
+
+  std::vector<const llvm::Instruction*> unknown_writes;
+  std::vector<ConstWrite> const_writes;
+  mutable std::unordered_map<const llvm::BasicBlock*, std::unordered_set<const llvm::BasicBlock*>> pred_cache;
+
+  static TargetWriteSummary collect(const llvm::Function& F, Arch arch) {
+    TargetWriteSummary summary;
+    const llvm::DataLayout& dl = F.getParent()->getDataLayout();
+    for (const auto& BB : F) {
+      for (const auto& I : BB) {
+        if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+          if (si->getPointerAddressSpace() != kTargetAS) continue;
+          if (auto s_va = extract_const_target_va(si->getPointerOperand(), arch)) {
+            uint64_t s_bytes = dl.getTypeStoreSize(si->getValueOperand()->getType());
+            if (s_bytes == 0) {
+              summary.unknown_writes.push_back(&I);
+            } else {
+              summary.const_writes.push_back({&I, *s_va, s_bytes});
+            }
+          } else {
+            summary.unknown_writes.push_back(&I);
+          }
+          continue;
+        }
+        if (const auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+          if (rmw->getPointerAddressSpace() == kTargetAS) {
+            summary.unknown_writes.push_back(&I);
+          }
+          continue;
+        }
+        if (const auto* cmpx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+          if (cmpx->getPointerAddressSpace() == kTargetAS) {
+            summary.unknown_writes.push_back(&I);
+          }
+          continue;
+        }
+        if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+          if (cb->doesNotAccessMemory() || cb->onlyReadsMemory()) continue;
+          if (const auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(cb)) {
+            if (mi->getDestAddressSpace() != kTargetAS) continue;
+            summary.unknown_writes.push_back(&I);
+            continue;
+          }
+          if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb)) {
+            if (ii->isLifetimeStartOrEnd()) continue;
+          }
+          if (const auto* callee = cb->getCalledFunction()) {
+            if (callee->getName() == "karyo.jump_indirect") continue;
+          }
+          summary.unknown_writes.push_back(&I);
+        }
+      }
+    }
+    return summary;
+  }
+
+  const std::unordered_set<const llvm::BasicBlock*>& strict_predecessors(const llvm::BasicBlock* bb) const {
+    auto it = pred_cache.find(bb);
+    if (it != pred_cache.end()) return it->second;
+    auto& reach = pred_cache[bb];
+    std::queue<const llvm::BasicBlock*> q;
+    for (const llvm::BasicBlock* p : llvm::predecessors(bb)) {
+      if (reach.insert(p).second) q.push(p);
+    }
+    while (!q.empty()) {
+      const llvm::BasicBlock* cur = q.front();
+      q.pop();
+      for (const llvm::BasicBlock* p : llvm::predecessors(cur)) {
+        if (reach.insert(p).second) q.push(p);
+      }
+    }
+    return reach;
+  }
+
+  bool write_may_precede(const llvm::Instruction* write_inst, const llvm::Instruction* load_inst) const {
+    const llvm::BasicBlock* w_bb = write_inst->getParent();
+    const llvm::BasicBlock* l_bb = load_inst->getParent();
+    if (w_bb == l_bb && write_inst->comesBefore(load_inst)) return true;
+    return strict_predecessors(l_bb).count(w_bb) > 0;
+  }
+
+  bool may_alias(const llvm::Instruction* load_inst, VA load_va, uint64_t load_bytes) const {
+    if (unknown_writes.empty() && const_writes.empty()) return false;
+    if (load_bytes == 0) return false;
+    for (const llvm::Instruction* w : unknown_writes) {
+      if (write_may_precede(w, load_inst)) return true;
+    }
+    VA load_end = (UINT64_MAX - load_va < load_bytes - 1) ? UINT64_MAX : (load_va + load_bytes - 1);
+    for (const auto& cw : const_writes) {
+      VA w_end = (UINT64_MAX - cw.va < cw.bytes - 1) ? UINT64_MAX : (cw.va + cw.bytes - 1);
+      if (load_va <= w_end && cw.va <= load_end && write_may_precede(cw.inst, load_inst)) {
+        return true;
+      }
+    }
+    return false;
+  }
+};
 
 }  // namespace
 
@@ -213,10 +322,11 @@ uint32_t LiftedModule::fold_overlay_constants(const OverlayMap& overlay) {
 
   for (auto& F : *mod_) {
     if (F.isDeclaration()) continue;
+    TargetWriteSummary target_writes = TargetWriteSummary::collect(F, arch_);
     for (auto& BB : F) {
       for (auto& I : BB) {
         auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
-        if (!li || li->isVolatile()) continue;
+        if (!li || li->isVolatile() || li->isAtomic()) continue;
         if (li->getPointerAddressSpace() != kTargetAS) continue;
 
         auto va = extract_const_target_va(li->getPointerOperand(), arch_);
@@ -226,12 +336,14 @@ uint32_t LiftedModule::fold_overlay_constants(const OverlayMap& overlay) {
         if (auto* int_ty = llvm::dyn_cast<llvm::IntegerType>(lty)) {
           unsigned bits = int_ty->getBitWidth();
           if (bits == 8 || bits == 16 || bits == 32 || bits == 64) {
+            if (target_writes.may_alias(li, *va, bits / 8)) continue;
             auto val = overlay.read_const_uint(*va, bits / 8);
             if (!val) continue;
             li->replaceAllUsesWith(llvm::ConstantInt::get(int_ty, *val, false));
             to_erase.push_back(li);
             ++folded;
           } else if (bits == 128) {
+            if (target_writes.may_alias(li, *va, 16)) continue;
             auto lo = overlay.read_const_uint(*va, 8);
             auto hi = overlay.read_const_uint(*va + 8, 8);
             if (!lo || !hi) continue;
@@ -242,6 +354,7 @@ uint32_t LiftedModule::fold_overlay_constants(const OverlayMap& overlay) {
             ++folded;
           }
         } else if (lty->isFloatTy()) {
+          if (target_writes.may_alias(li, *va, 4)) continue;
           auto val = overlay.read_const_uint(*va, 4);
           if (!val) continue;
           llvm::APFloat apf(llvm::APFloat::IEEEsingle(), llvm::APInt(32, static_cast<uint32_t>(*val)));
@@ -249,6 +362,7 @@ uint32_t LiftedModule::fold_overlay_constants(const OverlayMap& overlay) {
           to_erase.push_back(li);
           ++folded;
         } else if (lty->isDoubleTy()) {
+          if (target_writes.may_alias(li, *va, 8)) continue;
           auto val = overlay.read_const_uint(*va, 8);
           if (!val) continue;
           llvm::APFloat apf(llvm::APFloat::IEEEdouble(), llvm::APInt(64, *val));
@@ -816,6 +930,7 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
   };
 
   auto eval_dispatch = [&](llvm::BasicBlock* disp_bb, llvm::PHINode* state_phi, const llvm::APInt& state_val,
+                           const TargetWriteSummary& target_writes,
                            llvm::BasicBlock* pred_bb = nullptr) -> llvm::BasicBlock* {
     std::unordered_map<llvm::Value*, llvm::APInt> env;
     std::unordered_map<llvm::AllocaInst*, llvm::APInt> alloca_env;
@@ -889,6 +1004,16 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
       return std::nullopt;
     };
 
+    auto resolve_target_ptr_va = [&](llvm::Value* ptr) -> std::optional<VA> {
+      auto mask_va = [this](uint64_t v) -> VA { return (arch_ == Arch::X86) ? (v & 0xFFFFFFFFULL) : v; };
+      if (auto va = extract_const_target_va(ptr, arch_)) return va;
+      if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr)) {
+        if (auto v = get_val(itp->getOperand(0))) return mask_va(v->getZExtValue());
+      }
+      if (auto v = get_val(ptr)) return mask_va(v->getZExtValue());
+      return std::nullopt;
+    };
+
     llvm::BasicBlock* cur = disp_bb;
     for (uint32_t step = 0; step < opts.max_hops && cur != nullptr; ++step) {
       if (cur != disp_bb) {
@@ -898,14 +1023,15 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
             if (li->getPointerAddressSpace() == kLocalAS && llvm::isa<llvm::AllocaInst>(li->getPointerOperand())) {
               continue;
             }
-            if (li->getPointerAddressSpace() == kTargetAS && overlay != nullptr) {
-              auto ptr_v = get_val(li->getPointerOperand());
-              if (ptr_v) {
-                uint64_t va = ptr_v->getZExtValue();
+            if (li->getPointerAddressSpace() == kTargetAS && overlay != nullptr && !li->isVolatile() &&
+                !li->isAtomic() && li->getType()->isIntegerTy()) {
+              if (auto va = resolve_target_ptr_va(li->getPointerOperand())) {
                 uint32_t bsz = cur->getDataLayout().getTypeStoreSize(li->getType());
-                if (auto r = overlay->read_const_uint(va, bsz)) {
-                  env[&I] = llvm::APInt(bsz * 8, *r);
-                  continue;
+                if (bsz > 0 && bsz <= 8 && !target_writes.may_alias(li, *va, bsz)) {
+                  if (auto r = overlay->read_const_uint(*va, bsz)) {
+                    env[&I] = llvm::APInt(bsz * 8, *r);
+                    continue;
+                  }
                 }
               }
             }
@@ -937,19 +1063,26 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
               }
             }
           }
-          if (li->getPointerAddressSpace() == kTargetAS && overlay != nullptr) {
-            auto ptr_v = get_val(li->getPointerOperand());
-            if (ptr_v) {
-              uint64_t va = ptr_v->getZExtValue();
+          if (li->getPointerAddressSpace() == kTargetAS && overlay != nullptr && !li->isVolatile() && !li->isAtomic() &&
+              li->getType()->isIntegerTy()) {
+            if (auto va = resolve_target_ptr_va(li->getPointerOperand())) {
               uint32_t bsz = cur->getDataLayout().getTypeStoreSize(li->getType());
-              if (auto r = overlay->read_const_uint(va, bsz)) {
-                env[&I] = llvm::APInt(bsz * 8, *r);
-                continue;
+              if (bsz > 0 && bsz <= 8 && !target_writes.may_alias(li, *va, bsz)) {
+                if (auto r = overlay->read_const_uint(*va, bsz)) {
+                  env[&I] = llvm::APInt(bsz * 8, *r);
+                  continue;
+                }
               }
             }
           }
           if (cur == disp_bb) return nullptr;
           return cur;
+        } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(&I)) {
+          if (auto v = get_val(itp->getOperand(0))) {
+            env[&I] = *v;
+          } else {
+            all_insts_evaluated = false;
+          }
         } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
           auto lhs = get_val(ic->getOperand(0));
           auto rhs = get_val(ic->getOperand(1));
@@ -1248,9 +1381,11 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
     std::shared_ptr<DecisionNode> false_br;
   };
 
-  std::function<std::shared_ptr<DecisionNode>(llvm::BasicBlock*, llvm::PHINode*, llvm::Value*, llvm::BasicBlock*)>
+  std::function<std::shared_ptr<DecisionNode>(llvm::BasicBlock*, llvm::PHINode*, llvm::Value*, llvm::BasicBlock*,
+                                              const TargetWriteSummary&)>
       resolve_decision_tree = [&](llvm::BasicBlock* dbb, llvm::PHINode* dphi, llvm::Value* inc,
-                                  llvm::BasicBlock* pred_bb) -> std::shared_ptr<DecisionNode> {
+                                  llvm::BasicBlock* pred_bb,
+                                  const TargetWriteSummary& target_writes) -> std::shared_ptr<DecisionNode> {
     uint32_t leaf_c = 0;
     auto expr = eval_inc_expr(inc, 0, leaf_c, dbb);
     if (!expr) return nullptr;
@@ -1259,7 +1394,7 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
         [&](const std::shared_ptr<ExprNode>& en) -> std::shared_ptr<DecisionNode> {
       if (!en) return nullptr;
       if (!en->is_select) {
-        llvm::BasicBlock* dst = eval_dispatch(dbb, dphi, en->val, pred_bb);
+        llvm::BasicBlock* dst = eval_dispatch(dbb, dphi, en->val, target_writes, pred_bb);
         if (!dst || dst == dbb) return nullptr;
         return std::make_shared<DecisionNode>(DecisionNode{dst, nullptr, nullptr, nullptr});
       }
@@ -1300,6 +1435,8 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
           llvm::SplitCriticalEdge(term, s, ceso);
         }
       }
+
+      const TargetWriteSummary target_writes = TargetWriteSummary::collect(F, arch_);
 
       llvm::BasicBlock* found_disp = nullptr;
       llvm::PHINode* found_phi = nullptr;
@@ -1349,7 +1486,7 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
             auto* pbr = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
             if (!pbr || !pbr->isUnconditional() || pbr->getSuccessor(0) != &BB) continue;
 
-            if (resolve_decision_tree(&BB, &phi, inc, pred) != nullptr) {
+            if (resolve_decision_tree(&BB, &phi, inc, pred, target_writes) != nullptr) {
               resolves_any = true;
               break;
             }
@@ -1382,7 +1519,8 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
                       llvm::BasicBlock* sub_pred = sp->getIncomingBlock(k);
                       auto* sub_br = llvm::dyn_cast<llvm::BranchInst>(sub_pred->getTerminator());
                       if (sub_br && sub_br->isUnconditional() && sub_br->getSuccessor(0) == pred) {
-                        if (resolve_decision_tree(&BB, &phi, sp->getIncomingValue(k), sub_pred) != nullptr) {
+                        if (resolve_decision_tree(&BB, &phi, sp->getIncomingValue(k), sub_pred, target_writes) !=
+                            nullptr) {
                           found_disp = &BB;
                           found_phi = &phi;
                           opt_merge_pred = pred;
@@ -1438,7 +1576,7 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
           auto* sub_br = llvm::dyn_cast<llvm::BranchInst>(spred->getTerminator());
           if (sub_br && sub_br->isUnconditional() && sub_br->getSuccessor(0) == opt_merge_pred) {
             llvm::Value* sinc = opt_sub_phi->getIncomingValue(k);
-            if (resolve_decision_tree(found_disp, found_phi, sinc, spred) != nullptr) {
+            if (resolve_decision_tree(found_disp, found_phi, sinc, spred, target_writes) != nullptr) {
               resolvable_edges.push_back({spred, sinc});
             }
           }
@@ -1485,7 +1623,7 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
         if (!br || !br->isUnconditional() || br->getSuccessor(0) != found_disp) continue;
 
         llvm::Value* inc = found_phi->getIncomingValue(i);
-        if (auto tree = resolve_decision_tree(found_disp, found_phi, inc, pred)) {
+        if (auto tree = resolve_decision_tree(found_disp, found_phi, inc, pred, target_writes)) {
           plans.push_back({pred, tree});
         }
       }
@@ -2336,7 +2474,7 @@ uint32_t LiftedModule::cleanup_split_phis() {
     return false;
   };
 
-  auto simplify_paired_lo_hi = [&](llvm::Function& F) -> bool {
+  auto simplify_paired_lo_hi = [&](llvm::Function& F, llvm::DominatorTree& DT, llvm::LoopInfo& LI) -> bool {
     for (auto& bb : F) {
       for (auto& I : bb) {
         auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I);
@@ -2391,15 +2529,29 @@ uint32_t LiftedModule::cleanup_split_phis() {
 
         if (auto* s_hi = llvm::dyn_cast<llvm::SelectInst>(hi_val)) {
           if (auto* p_lo = llvm::dyn_cast<llvm::PHINode>(lo_base)) {
-            if (p_lo->getNumIncomingValues() == 2) {
+            if (p_lo->getNumIncomingValues() == 2 && DT.isReachableFromEntry(p_lo->getParent())) {
               llvm::SelectInst* s_lo = nullptr;
-              bool self_back = false;
+              llvm::BasicBlock* init_bb = nullptr;
+              llvm::BasicBlock* back_bb = nullptr;
               for (unsigned i = 0; i < 2; ++i) {
                 llvm::Value* inc = p_lo->getIncomingValue(i);
-                if (inc == bo) self_back = true;
-                else if (auto* sl = llvm::dyn_cast<llvm::SelectInst>(inc)) s_lo = sl;
+                llvm::BasicBlock* inc_bb = p_lo->getIncomingBlock(i);
+                if (inc == bo) {
+                  back_bb = inc_bb;
+                } else if (auto* sl = llvm::dyn_cast<llvm::SelectInst>(inc)) {
+                  s_lo = sl;
+                  init_bb = inc_bb;
+                }
               }
-              if (self_back && s_lo && s_lo->getCondition() == s_hi->getCondition()) {
+              llvm::Loop* L = LI.getLoopFor(p_lo->getParent());
+              const bool valid_loop_merge =
+                  back_bb != nullptr && init_bb != nullptr && s_lo != nullptr &&
+                  s_lo->getCondition() == s_hi->getCondition() && L != nullptr && L->getHeader() == p_lo->getParent() &&
+                  L->contains(back_bb) && !L->contains(init_bb) && DT.dominates(p_lo->getParent(), back_bb) &&
+                  !DT.dominates(p_lo->getParent(), init_bb) && s_lo->getParent() != p_lo->getParent() &&
+                  DT.dominates(s_lo, p_lo) && DT.dominates(s_lo, bo) && L->isLoopInvariant(s_lo) &&
+                  L->isLoopInvariant(s_lo->getCondition()) && L->isLoopInvariant(s_lo->getTrueValue());
+              if (valid_loop_merge) {
                 llvm::Value* ht_base = nullptr;
                 uint64_t ht_mask = 0;
                 auto* c_lof = llvm::dyn_cast<llvm::ConstantInt>(s_lo->getFalseValue());
@@ -2525,12 +2677,15 @@ uint32_t LiftedModule::cleanup_split_phis() {
   for (auto& F : *mod_) {
     if (F.isDeclaration()) continue;
     llvm::DominatorTree DT(F);
+    llvm::LoopInfo LI;
     bool progress = true;
     unsigned iter = 0;
     while (progress && ++iter < kMaxCleanupIters) {
       progress = false;
       DT.recalculate(F);
-      if (simplify_paired_lo_hi(F) || collapse_closed_split_phis(F, DT)) {
+      LI.releaseMemory();
+      LI.analyze(DT);
+      if (simplify_paired_lo_hi(F, DT, LI) || collapse_closed_split_phis(F, DT)) {
         ++total;
         progress = true;
       }
