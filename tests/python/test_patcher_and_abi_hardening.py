@@ -910,6 +910,7 @@ def test_chkstk_stack_probe_promotion_va_propagation_and_resolve_diagnostics(tmp
     #   mov eax, 0x1040
     #   call 0x140001300 (__chkstk)
     #   sub rsp, rax
+    #   and ecx, 0xff
     #   mov byte ptr [rsp + rcx], dl
     #   movzx eax, byte ptr [rsp + rcx]
     #   add rsp, 0x1040
@@ -919,6 +920,7 @@ def test_chkstk_stack_probe_promotion_va_propagation_and_resolve_diagnostics(tmp
     cpos = len(code1)
     code1 += b"\xE8" + struct.pack("<i", 0x300 - (cpos + 5))  # call 0x140001300
     code1 += b"\x48\x29\xC4"  # sub rsp, rax
+    code1 += b"\x81\xE1\xFF\x00\x00\x00"  # and ecx, 0xff
     code1 += b"\x88\x14\x0C"  # mov [rsp + rcx], dl
     code1 += b"\x0F\xB6\x04\x0C"  # movzx eax, byte ptr [rsp + rcx]
     code1 += b"\x48\x81\xC4\x40\x10\x00\x00"  # add rsp, 0x1040

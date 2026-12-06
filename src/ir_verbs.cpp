@@ -1087,6 +1087,10 @@ uint32_t LiftedModule::split_overlapping_allocas() {
         } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
           if (vis.insert(bc).second) wl.push_back(bc);
         } else if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(usr)) {
+          if (ld->isVolatile() || ld->isAtomic()) {
+            escaped = true;
+            break;
+          }
           llvm::Type* ty = ld->getType();
           if (ty == i128_ty || ty == v2i64_ty) {
             has_wide = true;
@@ -1095,7 +1099,7 @@ uint32_t LiftedModule::split_overlapping_allocas() {
             has_narrow = true;
           }
         } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(usr)) {
-          if (u.getOperandNo() != 1) {
+          if (u.getOperandNo() != 1 || st->isVolatile() || st->isAtomic()) {
             escaped = true;
             break;
           }
@@ -1106,8 +1110,12 @@ uint32_t LiftedModule::split_overlapping_allocas() {
           } else if (ty->isIntegerTy() && ty->getIntegerBitWidth() <= 64) {
             has_narrow = true;
           }
-        } else if (llvm::isa<llvm::MemIntrinsic>(usr)) {
-          // llvm.memset / llvm.memcpy on the alloca is SROA-compatible
+        } else if (auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(usr)) {
+          if (mi->isVolatile()) {
+            escaped = true;
+            break;
+          }
+          // Non-volatile llvm.memset / llvm.memcpy on the alloca is SROA-compatible
           continue;
         } else {
           escaped = true;

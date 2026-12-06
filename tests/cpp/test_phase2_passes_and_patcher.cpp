@@ -963,3 +963,201 @@ def_bb:
         << mod_cov->to_ir_string();
   }
 }
+
+TEST(Phase2PassesAndPatcher, PromoteStackSkipsVolatileAtomicAndUnboundedDynamicOffsets) {
+  const char* ir = R"(
+define i64 @test_promote_stack(i64 %arg, i64 %val) {
+entry:
+  %karyo_stack = alloca [65536 x i8], align 16
+  %sp_base = getelementptr inbounds i8, ptr %karyo_stack, i64 61440
+  %sp = ptrtoint ptr %sp_base to i64
+
+  ; 1. Volatile stack load & store at constant offset: must stay in addrspace(1).
+  %v_addr = add i64 %sp, -16
+  %v_ptr = inttoptr i64 %v_addr to ptr addrspace(1)
+  store volatile i64 %val, ptr addrspace(1) %v_ptr, align 8
+  %v_ld = load volatile i64, ptr addrspace(1) %v_ptr, align 8
+
+  ; 2. Atomic stack load & store at constant offset: must stay in addrspace(1).
+  %a_addr = add i64 %sp, -24
+  %a_ptr = inttoptr i64 %a_addr to ptr addrspace(1)
+  store atomic i64 %val, ptr addrspace(1) %a_ptr release, align 8
+  %a_ld = load atomic i64, ptr addrspace(1) %a_ptr acquire, align 8
+
+  ; 3. Unbounded dynamic offset from stack pointer: must NOT be bound into karyo_stack.
+  %u_base = add i64 %sp, -64
+  %u_addr = add i64 %u_base, %arg
+  %u_ptr = inttoptr i64 %u_addr to ptr addrspace(1)
+  store i64 %val, ptr addrspace(1) %u_ptr, align 8
+  %u_ld = load i64, ptr addrspace(1) %u_ptr, align 8
+
+  ; 4. Bounded dynamic offset (masked to 0..12): MUST promote into karyo_stack.
+  %b_idx = and i64 %arg, 12
+  %b_base = add i64 %sp, -128
+  %b_addr = add i64 %b_base, %b_idx
+  %b_ptr = inttoptr i64 %b_addr to ptr addrspace(1)
+  store i32 42, ptr addrspace(1) %b_ptr, align 4
+  %b_ld = load i32, ptr addrspace(1) %b_ptr, align 4
+
+  ; 5. Normal constant-offset stack access: MUST promote into karyo_stack.
+  %n_addr = add i64 %sp, -32
+  %n_ptr = inttoptr i64 %n_addr to ptr addrspace(1)
+  store i64 %val, ptr addrspace(1) %n_ptr, align 8
+  %n_ld = load i64, ptr addrspace(1) %n_ptr, align 8
+
+  %b_ext = zext i32 %b_ld to i64
+  %s1 = add i64 %v_ld, %a_ld
+  %s2 = add i64 %u_ld, %b_ext
+  %s3 = add i64 %s1, %s2
+  %res = add i64 %s3, %n_ld
+  ret i64 %res
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+
+  // Only the 2 bounded dynamic accesses + 2 normal constant accesses = 4 accesses should promote.
+  uint32_t promoted = mod->promote_stack();
+  std::string out_ir = mod->to_ir_string();
+  std::string err;
+  EXPECT_TRUE(mod->verify(&err)) << err << "\n" << out_ir;
+  EXPECT_EQ(promoted, 4u) << "Expected only bounded dynamic + normal accesses (4) to promote:\n" << out_ir;
+
+  // Volatile and atomic accesses must remain in addrspace(1).
+  EXPECT_NE(out_ir.find("store volatile i64 %val, ptr addrspace(1)"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("load volatile i64, ptr addrspace(1)"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("store atomic i64 %val, ptr addrspace(1)"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("load atomic i64, ptr addrspace(1)"), std::string::npos) << out_ir;
+
+  // Unbounded dynamic accesses must remain in addrspace(1).
+  EXPECT_NE(out_ir.find("store i64 %val, ptr addrspace(1) %u_ptr"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("load i64, ptr addrspace(1) %u_ptr"), std::string::npos) << out_ir;
+
+  // Bounded dynamic and normal accesses must no longer be in addrspace(1).
+  EXPECT_EQ(out_ir.find("ptr addrspace(1) %b_ptr"), std::string::npos) << out_ir;
+  EXPECT_EQ(out_ir.find("ptr addrspace(1) %n_ptr"), std::string::npos) << out_ir;
+}
+
+TEST(Phase2PassesAndPatcher, PromoteMemoryArenaSkipsVolatileAtomicAndUnboundedOffsets) {
+  constexpr karyo::VA kArenaBase = 0x140050000ULL;
+  const char* ir = R"(
+define i64 @test_promote_arena(i64 %arg, i64 %val) {
+entry:
+  ; 1. Volatile MMIO load & store in arena range: must stay in addrspace(1).
+  %v_ptr = inttoptr i64 5369036800 to ptr addrspace(1)
+  store volatile i64 %val, ptr addrspace(1) %v_ptr, align 8
+  %v_ld = load volatile i64, ptr addrspace(1) %v_ptr, align 8
+
+  ; 2. Atomic load & store in arena range: must stay in addrspace(1).
+  %a_ptr = inttoptr i64 5369036816 to ptr addrspace(1)
+  store atomic i64 %val, ptr addrspace(1) %a_ptr release, align 8
+  %a_ld = load atomic i64, ptr addrspace(1) %a_ptr acquire, align 8
+
+  ; 3. Unbounded dynamic offset into arena: must stay in addrspace(1).
+  %u_addr = add i64 5369036832, %arg
+  %u_ptr = inttoptr i64 %u_addr to ptr addrspace(1)
+  store i64 %val, ptr addrspace(1) %u_ptr, align 8
+  %u_ld = load i64, ptr addrspace(1) %u_ptr, align 8
+
+  ; 4. Bounded dynamic offset (masked to 0..12) into arena: MUST promote.
+  %b_idx = and i64 %arg, 12
+  %b_addr = add i64 5369036864, %b_idx
+  %b_ptr = inttoptr i64 %b_addr to ptr addrspace(1)
+  store i32 7, ptr addrspace(1) %b_ptr, align 4
+  %b_ld = load i32, ptr addrspace(1) %b_ptr, align 4
+
+  ; 5. Normal constant-offset access in arena: MUST promote.
+  %n_ptr = inttoptr i64 5369036896 to ptr addrspace(1)
+  store i64 %val, ptr addrspace(1) %n_ptr, align 8
+  %n_ld = load i64, ptr addrspace(1) %n_ptr, align 8
+
+  %b_ext = zext i32 %b_ld to i64
+  %s1 = add i64 %v_ld, %a_ld
+  %s2 = add i64 %u_ld, %b_ext
+  %s3 = add i64 %s1, %s2
+  %res = add i64 %s3, %n_ld
+  ret i64 %res
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+
+  uint32_t promoted = mod->promote_memory_arena(kArenaBase, 0x1000, "test_arena", /*zero_init=*/false);
+  std::string out_ir = mod->to_ir_string();
+  std::string err;
+  EXPECT_TRUE(mod->verify(&err)) << err << "\n" << out_ir;
+  EXPECT_EQ(promoted, 4u) << "Expected only bounded dynamic + normal accesses (4) to promote:\n" << out_ir;
+
+  // Volatile and atomic accesses must remain in addrspace(1).
+  EXPECT_NE(out_ir.find("store volatile i64 %val, ptr addrspace(1)"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("load volatile i64, ptr addrspace(1)"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("store atomic i64 %val, ptr addrspace(1)"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("load atomic i64, ptr addrspace(1)"), std::string::npos) << out_ir;
+
+  // Unbounded dynamic accesses must remain in addrspace(1).
+  EXPECT_NE(out_ir.find("store i64 %val, ptr addrspace(1) %u_ptr"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("load i64, ptr addrspace(1) %u_ptr"), std::string::npos) << out_ir;
+
+  // Bounded dynamic and normal accesses must be promoted out of addrspace(1).
+  EXPECT_EQ(out_ir.find("ptr addrspace(1) %b_ptr"), std::string::npos) << out_ir;
+  EXPECT_EQ(out_ir.find("ptr addrspace(1) %n_ptr"), std::string::npos) << out_ir;
+}
+
+TEST(Phase2PassesAndPatcher, SplitOverlappingAllocasSkipsVolatileAndAtomic) {
+  // 1. Volatile i128 load overlapping narrow i64 store: must NOT split.
+  {
+    const char* ir_vol = R"(
+define i128 @test_vol_i128(i64 %a, i64 %b) {
+entry:
+  %buf = alloca [16 x i8], align 16
+  store i64 %a, ptr %buf, align 8
+  %hi = getelementptr inbounds i8, ptr %buf, i64 8
+  store i64 %b, ptr %hi, align 8
+  %v = load volatile i128, ptr %buf, align 16
+  ret i128 %v
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_vol, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->split_overlapping_allocas(), 0u) << mod->to_ir_string();
+    EXPECT_NE(mod->to_ir_string().find("load volatile i128"), std::string::npos) << mod->to_ir_string();
+  }
+
+  // 2. Atomic i128 store overlapping narrow i64 load: must NOT split.
+  {
+    const char* ir_atom = R"(
+define i64 @test_atom_i128(i128 %v) {
+entry:
+  %buf = alloca [16 x i8], align 16
+  store atomic i128 %v, ptr %buf seq_cst, align 16
+  %lo = load i64, ptr %buf, align 8
+  ret i64 %lo
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_atom, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->split_overlapping_allocas(), 0u) << mod->to_ir_string();
+    EXPECT_NE(mod->to_ir_string().find("store atomic i128"), std::string::npos) << mod->to_ir_string();
+  }
+
+  // 3. Normal non-volatile/non-atomic overlapping i128/i64 alloca: MUST still split cleanly.
+  {
+    const char* ir_norm = R"(
+define i128 @test_norm_i128(i64 %a, i64 %b) {
+entry:
+  %buf = alloca [16 x i8], align 16
+  store i64 %a, ptr %buf, align 8
+  %hi = getelementptr inbounds i8, ptr %buf, i64 8
+  store i64 %b, ptr %hi, align 8
+  %v = load i128, ptr %buf, align 16
+  ret i128 %v
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_norm, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->split_overlapping_allocas(), 1u) << mod->to_ir_string();
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    EXPECT_EQ(mod->to_ir_string().find("load i128"), std::string::npos) << mod->to_ir_string();
+  }
+}
