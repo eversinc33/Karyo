@@ -23,12 +23,26 @@ class OverlayLoadImage final : public ghidra::LoadImage {
  public:
   OverlayLoadImage() : ghidra::LoadImage("karyo_overlay") {}
 
-  void set_overlay(const OverlayMap* mem) { mem_ = mem; }
+  void set_context(const OverlayMap* mem, VA target_va) {
+    mem_ = mem;
+    target_va_ = target_va;
+  }
+
+  void clear_context() {
+    mem_ = nullptr;
+    target_va_ = 0;
+  }
 
   void loadFill(ghidra::uint1* ptr, ghidra::int4 size, const ghidra::Address& addr) override {
-    std::memset(ptr, 0, static_cast<size_t>(size));
-    if (!mem_) return;
+    if (!mem_) {
+      throw ghidra::LowlevelError("No overlay attached to SLEIGH loader");
+    }
+    if (size <= 0) return;
     VA base = addr.getOffset();
+    if (base == target_va_ && !mem_->read_byte(base)) {
+      throw ghidra::LowlevelError("Unmapped instruction address");
+    }
+    std::memset(ptr, 0, static_cast<size_t>(size));
     for (ghidra::int4 i = 0; i < size; ++i) {
       auto b = mem_->read_byte(base + static_cast<VA>(i));
       if (b) {
@@ -42,6 +56,7 @@ class OverlayLoadImage final : public ghidra::LoadImage {
 
  private:
   const OverlayMap* mem_ = nullptr;
+  VA target_va_ = 0;
 };
 
 VarnodeSpace classify_space(const ghidra::AddrSpace* spc) {
@@ -547,11 +562,23 @@ SleighEngine::SleighEngine(Arch arch, const std::string& spec_dir) : arch_(arch)
 SleighEngine::~SleighEngine() = default;
 
 PCodeInsn SleighEngine::lift_insn(const OverlayMap& mem, VA va) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto hex_va = [](VA a) {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << a;
+    return oss.str();
+  };
+  if (!mem.is_mapped(va, 1)) {
+    throw std::runtime_error("SLEIGH cannot lift unmapped VA " + hex_va(va));
+  }
+
   struct OverlayGuard {
     OverlayLoadImage& loader;
-    explicit OverlayGuard(OverlayLoadImage& l, const OverlayMap* m) : loader(l) { loader.set_overlay(m); }
-    ~OverlayGuard() { loader.set_overlay(nullptr); }
-  } overlay_guard(impl_->loader, &mem);
+    explicit OverlayGuard(OverlayLoadImage& l, const OverlayMap* m, VA target) : loader(l) {
+      loader.set_context(m, target);
+    }
+    ~OverlayGuard() { loader.clear_context(); }
+  } overlay_guard(impl_->loader, &mem, va);
   impl_->sleigh->fastReset();
 
   PCodeInsn insn;
@@ -561,13 +588,12 @@ PCodeInsn SleighEngine::lift_insn(const OverlayMap& mem, VA va) {
   ghidra::Address addr(impl_->sleigh->getDefaultCodeSpace(), va);
   try {
     ghidra::int4 len = impl_->sleigh->oneInstruction(emitter, addr);
-    insn.length = static_cast<uint32_t>(len > 0 ? len : 0);
+    if (len <= 0 || !mem.is_mapped(va, static_cast<size_t>(len))) {
+      throw std::runtime_error("SLEIGH instruction at " + hex_va(va) + " extends into unmapped memory");
+    }
+    insn.length = static_cast<uint32_t>(len);
   } catch (const ghidra::LowlevelError& e) {
-    throw std::runtime_error(std::string("SLEIGH decode error at 0x") + [va]() {
-      std::ostringstream oss;
-      oss << std::hex << va;
-      return oss.str();
-    }() + ": " + e.explain);
+    throw std::runtime_error("SLEIGH decode error at " + hex_va(va) + ": " + e.explain);
   }
   normalize_bitscan_loops(insn);
   normalize_shr1_of(insn);
@@ -586,12 +612,14 @@ PCodeBlock SleighEngine::lift_block(const OverlayMap& mem, const BasicBlock& bb)
 }
 
 std::string SleighEngine::register_name(uint64_t offset, uint32_t size) const {
+  std::lock_guard<std::mutex> lock(mutex_);
   ghidra::AddrSpace* reg_space = impl_->sleigh->getSpaceByName("register");
   if (!reg_space) return "";
   return impl_->sleigh->getRegisterName(reg_space, offset, static_cast<ghidra::int4>(size));
 }
 
 std::optional<PCodeVarnode> SleighEngine::register_varnode(const std::string& name) const {
+  std::lock_guard<std::mutex> lock(mutex_);
   try {
     const ghidra::VarnodeData& vn = impl_->sleigh->getRegister(name);
     PCodeVarnode out;

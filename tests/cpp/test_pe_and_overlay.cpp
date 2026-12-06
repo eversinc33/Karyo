@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <karyo/emulator.hpp>
 #include <karyo/iat_binding.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
@@ -463,4 +464,52 @@ TEST(PEImageTest, EmulateAndConcolicReadOwnPEHeaders) {
   EXPECT_NE(ir.find("ret i64 17744"), std::string::npos) << ir;
 
   fs::remove_all(tmp_dir);
+}
+
+TEST(PEImageTest, EmulatorEnforcesWXPermissionsAndMaxInsnsZero) {
+  karyo::MicroEmulator emu(karyo::Arch::X86_64);
+
+  // 1. Writing to read-only `.rdata` (0x140002000) must fault under W^X enforcement.
+  //   0x140001000: mov dword ptr [rip + 0xFF6], 0x42   ; C7 05 F6 0F 00 00 42 00 00 00  (next RIP = 0x14000100A)
+  //   0x14000100A: ret                                 ; C3
+  std::vector<uint8_t> write_rdata_code = {
+      0xC7, 0x05, 0xF6, 0x0F, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0xC3,
+  };
+  std::vector<uint8_t> rdata = {0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x00, 0x00};
+  auto pe_rdata = karyo::PEImage::load_bytes(build_minimal_pe64(write_rdata_code, rdata), "write_rdata.exe");
+  ASSERT_NE(pe_rdata, nullptr);
+  auto res_rdata = emu.emulate(*pe_rdata, 0x140001000ULL);
+  EXPECT_FALSE(res_rdata.halted_cleanly) << "Write to read-only .rdata should have faulted";
+  EXPECT_FALSE(res_rdata.error.empty());
+
+  // 2. Self-modifying write to RX `.text` (0x140001000) must fault under W^X enforcement.
+  //   0x140001000: mov byte ptr [rip - 7], 0x90        ; C6 05 F9 FF FF FF 90  (next RIP = 0x140001007 -> target
+  //   0x140001000) 0x140001007: ret                                 ; C3
+  std::vector<uint8_t> smc_code = {
+      0xC6, 0x05, 0xF9, 0xFF, 0xFF, 0xFF, 0x90, 0xC3,
+  };
+  auto pe_smc = karyo::PEImage::load_bytes(build_minimal_pe64(smc_code, rdata), "smc_text.exe");
+  ASSERT_NE(pe_smc, nullptr);
+  auto res_smc = emu.emulate(*pe_smc, 0x140001000ULL);
+  EXPECT_FALSE(res_smc.halted_cleanly) << "Write to RX .text should have faulted";
+  EXPECT_FALSE(res_smc.error.empty());
+
+  // 3. `max_insns == 0` must NOT run unlimited instructions (Unicorn treats count=0 as unlimited).
+  //   mov ecx, 50       ; B9 32 00 00 00
+  //   dec ecx           ; FF C9
+  //   jnz -2            ; 75 FC
+  //   mov eax, 1        ; B8 01 00 00 00
+  //   ret               ; C3
+  std::vector<uint8_t> loop_code = {
+      0xB9, 0x32, 0x00, 0x00, 0x00, 0xFF, 0xC9, 0x75, 0xFC, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3,
+  };
+  auto pe_loop = karyo::PEImage::load_bytes(build_minimal_pe64(loop_code, rdata), "loop.exe");
+  ASSERT_NE(pe_loop, nullptr);
+  karyo::EmulationOptions zero_opts;
+  zero_opts.max_insns = 0;
+  zero_opts.count_insns = true;
+  auto res_zero = emu.emulate(*pe_loop, 0x140001000ULL, nullptr, zero_opts);
+  EXPECT_FALSE(res_zero.halted_cleanly) << "max_insns==0 must not run to clean completion";
+  EXPECT_EQ(res_zero.insns_executed, 0u);
+  EXPECT_FALSE(res_zero.error.empty());
 }

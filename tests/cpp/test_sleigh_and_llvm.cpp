@@ -13,7 +13,9 @@
 #include <karyo/z3_engine.hpp>
 
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <thread>
 
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
@@ -1582,4 +1584,66 @@ TEST(SleighLLVMTest, DeadFlagElimPreservesLoadProducingFlagInReturnBlock) {
 
   EXPECT_TRUE(saw_target_mem_load) << "CPUI_LOAD producing flag CF was dropped by dead-flag elimination!\n"
                                    << mod->to_ir_string();
+}
+
+TEST(SleighLLVMTest, LiftUnmappedAndBoundaryBytes) {
+  karyo::SleighEngine sleigh(karyo::Arch::X86_64);
+
+  // 1. Unmapped VA must throw instead of silently zero-filling (which would decode `00 00` = `add [rax], al`).
+  karyo::OverlayMap empty_ov;
+  EXPECT_THROW(sleigh.lift_insn(empty_ov, 0x140009000ULL), std::runtime_error);
+
+  // 2. Truncated multi-byte instruction at end of mapped region (`48 8B` needs ModRM byte past end) must throw.
+  karyo::OverlayMap trunc_ov;
+  trunc_ov.add_region(0x140001FFEULL, {0x48, 0x8B}, karyo::MemoryMutability::Constant, "trunc");
+  EXPECT_THROW(sleigh.lift_insn(trunc_ov, 0x140001FFEULL), std::runtime_error);
+
+  // 3. Valid 1-byte `ret` (`0xC3`) at the very last byte of a mapped region must still succeed.
+  karyo::OverlayMap boundary_ov;
+  boundary_ov.add_region(0x140001FFFULL, {0xC3}, karyo::MemoryMutability::Constant, "boundary_ret");
+  auto insn = sleigh.lift_insn(boundary_ov, 0x140001FFFULL);
+  EXPECT_EQ(insn.va, 0x140001FFFULL);
+  EXPECT_EQ(insn.length, 1u);
+  EXPECT_FALSE(insn.ops.empty());
+}
+
+TEST(SleighLLVMTest, ConcurrentLiftInsnThreadSafe) {
+  karyo::SleighEngine sleigh(karyo::Arch::X86_64);
+
+  // Distinct instruction encodings with known byte lengths:
+  //   mov rax, rcx (3), xor rax, rdx (3), bsf rax, rcx (4), ret (1)
+  const std::vector<std::pair<std::vector<uint8_t>, uint32_t>> samples = {
+      {{0x48, 0x89, 0xC8}, 3},
+      {{0x48, 0x31, 0xD0}, 3},
+      {{0x48, 0x0F, 0xBC, 0xC1}, 4},
+      {{0xC3}, 1},
+  };
+
+  std::atomic<int> failures{0};
+  std::vector<std::thread> threads;
+  constexpr int kThreads = 4;
+  constexpr int kIters = 200;
+
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      for (int i = 0; i < kIters; ++i) {
+        const auto& [bytes, expected_len] = samples[static_cast<size_t>((t + i) % samples.size())];
+        karyo::OverlayMap ov;
+        const karyo::VA va = 0x140010000ULL + static_cast<karyo::VA>(t * 0x1000 + i * 16);
+        ov.add_region(va, bytes, karyo::MemoryMutability::Constant, "mt");
+        try {
+          auto insn = sleigh.lift_insn(ov, va);
+          if (insn.length != expected_len || insn.ops.empty()) {
+            ++failures;
+          }
+        } catch (...) {
+          ++failures;
+        }
+      }
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
 }

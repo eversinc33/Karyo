@@ -25,6 +25,11 @@ constexpr unsigned int KARYO_UC_ARCH_X86 = 4;
 constexpr unsigned int KARYO_UC_MODE_32 = 4;
 constexpr unsigned int KARYO_UC_MODE_64 = 8;
 constexpr int KARYO_UC_ERR_OK = 0;
+constexpr int KARYO_UC_ERR_ARG = 15;
+constexpr uint32_t KARYO_UC_PROT_NONE = 0;
+constexpr uint32_t KARYO_UC_PROT_READ = 1;
+constexpr uint32_t KARYO_UC_PROT_WRITE = 2;
+constexpr uint32_t KARYO_UC_PROT_EXEC = 4;
 constexpr uint32_t KARYO_UC_PROT_ALL = 7;
 constexpr int KARYO_UC_HOOK_CODE = 4;
 constexpr int KARYO_UC_HOOK_BLOCK = 8;
@@ -66,6 +71,7 @@ uc_err uc_open(unsigned int arch, unsigned int mode, uc_engine** uc);
 uc_err uc_close(uc_engine* uc);
 const char* uc_strerror(uc_err code);
 uc_err uc_mem_map(uc_engine* uc, uint64_t address, size_t size, uint32_t perms);
+uc_err uc_mem_protect(uc_engine* uc, uint64_t address, size_t size, uint32_t perms);
 uc_err uc_mem_write(uc_engine* uc, uint64_t address, const void* bytes, size_t size);
 uc_err uc_mem_read(uc_engine* uc, uint64_t address, void* bytes, size_t size);
 uc_err uc_reg_write(uc_engine* uc, int regid, const void* value);
@@ -369,28 +375,109 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     return res;
   }
 
+  auto check_uc = [&](uc_err e, const char* what) -> bool {
+    if (e != KARYO_UC_ERR_OK) {
+      res.error = std::string(what) + " failed: " + uc_strerror(e);
+      return false;
+    }
+    return true;
+  };
+
   // Coalesce all required page-aligned [start, end) intervals before calling uc_mem_map once per
-  // contiguous range (avoids thousands of per-page uc_mem_map calls on large 10+ MB PE images).
+  // contiguous range (avoids thousands of per-page uc_mem_map calls on large 10+ MB PE images),
+  // while tracking per-page W^X permissions so PE sections retain their actual protection bits.
   const uint64_t stack_base = opts.stack_base_override.value_or(0x7FF00000ULL);
   const size_t stack_size = 0x80000;  // 512 KB
   const uint64_t ret_sentinel = 0x7FE00000ULL;
 
-  std::vector<std::pair<uint64_t, uint64_t>> map_ivs;
-  auto queue_map = [&](VA va, size_t sz) {
+  struct PermInterval {
+    uint64_t start = 0;
+    uint64_t end = 0;
+    uint32_t perms = KARYO_UC_PROT_NONE;
+  };
+  std::vector<PermInterval> all_ivs;
+  std::vector<std::pair<uint64_t, uint64_t>> sec_covered;
+
+  auto queue_perm = [&](VA va, size_t sz, uint32_t perms) {
     uint64_t p_start = va & ~0xFFFULL;
     uint64_t p_end = (va + std::max<size_t>(1, sz) + 0xFFFULL) & ~0xFFFULL;
-    if (p_end > p_start) map_ivs.emplace_back(p_start, p_end);
+    if (p_end > p_start) all_ivs.push_back({p_start, p_end, perms});
   };
+  auto queue_map = [&](VA va, size_t sz) { queue_perm(va, sz, KARYO_UC_PROT_READ | KARYO_UC_PROT_WRITE); };
 
+  uint64_t first_sec_page = UINT64_MAX;
   for (const auto& sec : image.sections()) {
     size_t sz = static_cast<size_t>(std::max<uint64_t>(sec.virtual_size, sec.raw_size));
-    queue_map(sec.va, sz == 0 ? 0x1000 : sz);
+    uint32_t perms = KARYO_UC_PROT_NONE;
+    if (has_perm(sec.perm, MemPerm::Read)) perms |= KARYO_UC_PROT_READ;
+    if (has_perm(sec.perm, MemPerm::Write)) perms |= KARYO_UC_PROT_WRITE;
+    if (has_perm(sec.perm, MemPerm::Exec)) perms |= KARYO_UC_PROT_EXEC;
+    uint64_t p_start = sec.va & ~0xFFFULL;
+    uint64_t p_end = (sec.va + std::max<size_t>(1, sz == 0 ? 0x1000 : sz) + 0xFFFULL) & ~0xFFFULL;
+    if (p_end > p_start) {
+      first_sec_page = std::min(first_sec_page, p_start);
+      sec_covered.emplace_back(p_start, p_end);
+      all_ivs.push_back({p_start, p_end, perms});
+    }
   }
+  std::sort(sec_covered.begin(), sec_covered.end());
+  {
+    size_t sw = 0;
+    for (size_t i = 0; i < sec_covered.size(); ++i) {
+      if (sw > 0 && sec_covered[i].first <= sec_covered[sw - 1].second) {
+        sec_covered[sw - 1].second = std::max(sec_covered[sw - 1].second, sec_covered[i].second);
+      } else {
+        sec_covered[sw++] = sec_covered[i];
+      }
+    }
+    sec_covered.resize(sw);
+  }
+
+  const bool has_pe_headers = !image.raw_bytes().empty() && first_sec_page != UINT64_MAX;
+  const uint64_t hdr_page_start = image.image_base() & ~0xFFFULL;
   for (const auto& reg : mem.regions()) {
-    queue_map(reg.va, reg.data.size());
+    uint64_t p_start = reg.va & ~0xFFFULL;
+    uint64_t p_end = (reg.va + std::max<size_t>(1, reg.data.size()) + 0xFFFULL) & ~0xFFFULL;
+    if (p_end <= p_start) continue;
+
+    // Subtract PE section ranges (which already carry exact PE section W^X permissions) and
+    // assign permissions to any remaining overlay sub-ranges outside PE sections.
+    uint64_t cur = p_start;
+    auto emit_non_sec = [&](uint64_t lo, uint64_t hi) {
+      if (hi <= lo) return;
+      if (has_pe_headers && lo < first_sec_page && hi > hdr_page_start) {
+        if (lo < hdr_page_start) {
+          uint32_t p = (reg.mutability == MemoryMutability::Constant) ? (KARYO_UC_PROT_READ | KARYO_UC_PROT_EXEC)
+                                                                      : (KARYO_UC_PROT_READ | KARYO_UC_PROT_WRITE);
+          all_ivs.push_back({lo, hdr_page_start, p});
+        }
+        uint64_t h_lo = std::max(lo, hdr_page_start);
+        uint64_t h_hi = std::min(hi, first_sec_page);
+        if (h_hi > h_lo) {
+          all_ivs.push_back({h_lo, h_hi, KARYO_UC_PROT_READ});
+        }
+        if (hi > first_sec_page) {
+          uint32_t p = (reg.mutability == MemoryMutability::Constant) ? (KARYO_UC_PROT_READ | KARYO_UC_PROT_EXEC)
+                                                                      : (KARYO_UC_PROT_READ | KARYO_UC_PROT_WRITE);
+          all_ivs.push_back({first_sec_page, hi, p});
+        }
+      } else {
+        uint32_t p = (reg.mutability == MemoryMutability::Constant) ? (KARYO_UC_PROT_READ | KARYO_UC_PROT_EXEC)
+                                                                    : (KARYO_UC_PROT_READ | KARYO_UC_PROT_WRITE);
+        all_ivs.push_back({lo, hi, p});
+      }
+    };
+    for (const auto& [s_lo, s_hi] : sec_covered) {
+      if (s_hi <= cur) continue;
+      if (s_lo >= p_end) break;
+      if (s_lo > cur) emit_non_sec(cur, s_lo);
+      cur = std::max(cur, s_hi);
+      if (cur >= p_end) break;
+    }
+    if (cur < p_end) emit_non_sec(cur, p_end);
   }
   queue_map(stack_base, stack_size);
-  queue_map(ret_sentinel, 0x1000);
+  queue_perm(ret_sentinel, 0x1000, KARYO_UC_PROT_READ | KARYO_UC_PROT_EXEC);
   if (opts.map_teb_peb) {
     if (arch_ == Arch::X86_64) {
       queue_map(0x7FFDF0000000ULL, 0x2000);
@@ -402,21 +489,49 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   }
   if (opts.stub_iat && !image.imports().empty()) {
     size_t stub_region_sz = image.imports().size() * PEImage::kSyntheticImportStride + 0x1000;
-    queue_map(PEImage::kSyntheticImportBase, stub_region_sz);
+    queue_perm(PEImage::kSyntheticImportBase, stub_region_sz, KARYO_UC_PROT_READ | KARYO_UC_PROT_EXEC);
   }
 
-  std::sort(map_ivs.begin(), map_ivs.end());
-  size_t w = 0;
-  for (size_t i = 0; i < map_ivs.size(); ++i) {
-    if (w > 0 && map_ivs[i].first <= map_ivs[w - 1].second) {
-      map_ivs[w - 1].second = std::max(map_ivs[w - 1].second, map_ivs[i].second);
+  // Sweep-line over page boundaries to OR permissions on shared pages and coalesce runs.
+  std::vector<uint64_t> coords;
+  coords.reserve(all_ivs.size() * 2);
+  for (const auto& iv : all_ivs) {
+    coords.push_back(iv.start);
+    coords.push_back(iv.end);
+  }
+  std::sort(coords.begin(), coords.end());
+  coords.erase(std::unique(coords.begin(), coords.end()), coords.end());
+
+  std::vector<PermInterval> coalesced_perms;
+  std::vector<std::pair<uint64_t, uint64_t>> map_ivs;
+  for (size_t i = 0; i + 1 < coords.size(); ++i) {
+    uint64_t lo = coords[i];
+    uint64_t hi = coords[i + 1];
+    bool covered = false;
+    uint32_t perms = KARYO_UC_PROT_NONE;
+    for (const auto& iv : all_ivs) {
+      if (iv.start <= lo && iv.end >= hi) {
+        covered = true;
+        perms |= iv.perms;
+      }
+    }
+    if (!covered) continue;
+    if (!map_ivs.empty() && map_ivs.back().second == lo) {
+      map_ivs.back().second = hi;
     } else {
-      map_ivs[w++] = map_ivs[i];
+      map_ivs.emplace_back(lo, hi);
+    }
+    if (!coalesced_perms.empty() && coalesced_perms.back().end == lo && coalesced_perms.back().perms == perms) {
+      coalesced_perms.back().end = hi;
+    } else {
+      coalesced_perms.push_back({lo, hi, perms});
     }
   }
-  map_ivs.resize(w);
+
   for (const auto& [iv_lo, iv_hi] : map_ivs) {
-    uc_mem_map(guard.uc, iv_lo, static_cast<size_t>(iv_hi - iv_lo), KARYO_UC_PROT_ALL);
+    if (!check_uc(uc_mem_map(guard.uc, iv_lo, static_cast<size_t>(iv_hi - iv_lo), KARYO_UC_PROT_ALL), "uc_mem_map")) {
+      return res;
+    }
   }
 
   // Write synthetic TEB & PEB FIRST so explicit overlay regions override cleanly if desired
@@ -438,9 +553,9 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       uint64_t img_base = image.image_base();
       std::memcpy(peb.data() + 0x10, &img_base, 8);
 
-      uc_mem_write(guard.uc, kTebBase64, teb.data(), teb.size());
-      uc_mem_write(guard.uc, kPebBase64, peb.data(), peb.size());
-      uc_reg_write(guard.uc, KARYO_UC_REG_GS_BASE, &kTebBase64);
+      if (!check_uc(uc_mem_write(guard.uc, kTebBase64, teb.data(), teb.size()), "uc_mem_write(TEB)")) return res;
+      if (!check_uc(uc_mem_write(guard.uc, kPebBase64, peb.data(), peb.size()), "uc_mem_write(PEB)")) return res;
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_GS_BASE, &kTebBase64), "uc_reg_write(GS_BASE)")) return res;
     } else {
       constexpr uint64_t kTebBase32 = 0x7FFDF000ULL;
       constexpr uint64_t kPebBase32 = 0x7FFD8000ULL;
@@ -458,20 +573,27 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       uint32_t img_base = static_cast<uint32_t>(image.image_base());
       std::memcpy(peb.data() + 0x08, &img_base, 4);
 
-      uc_mem_write(guard.uc, kTebBase32, teb.data(), teb.size());
-      uc_mem_write(guard.uc, kPebBase32, peb.data(), peb.size());
+      if (!check_uc(uc_mem_write(guard.uc, kTebBase32, teb.data(), teb.size()), "uc_mem_write(TEB)")) return res;
+      if (!check_uc(uc_mem_write(guard.uc, kPebBase32, peb.data(), peb.size()), "uc_mem_write(PEB)")) return res;
       uint64_t fs_b = kTebBase32;
-      uc_reg_write(guard.uc, KARYO_UC_REG_FS_BASE, &fs_b);
+      uc_err fs_err = uc_reg_write(guard.uc, KARYO_UC_REG_FS_BASE, &fs_b);
+      if (fs_err != KARYO_UC_ERR_OK && fs_err != KARYO_UC_ERR_ARG) {
+        if (!check_uc(fs_err, "uc_reg_write(FS_BASE)")) return res;
+      }
     }
   }
 
   for (const auto& reg : mem.regions()) {
     if (!reg.data.empty()) {
-      uc_mem_write(guard.uc, reg.va, reg.data.data(), reg.data.size());
+      if (!check_uc(uc_mem_write(guard.uc, reg.va, reg.data.data(), reg.data.size()), "uc_mem_write(overlay)")) {
+        return res;
+      }
     }
   }
   const uint8_t ret_stub[2] = {0x90, 0xC3};
-  uc_mem_write(guard.uc, ret_sentinel, ret_stub, sizeof(ret_stub));
+  if (!check_uc(uc_mem_write(guard.uc, ret_sentinel, ret_stub, sizeof(ret_stub)), "uc_mem_write(ret_sentinel)")) {
+    return res;
+  }
 
   // Optional deterministic stubs for imported Win32 IAT functions (`xor eax, eax; ret [N]`)
   if (opts.stub_iat && !image.imports().empty()) {
@@ -482,10 +604,14 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       if (pop_n > 0) {
         uint8_t stub_code[5] = {0x31, 0xC0, 0xC2, static_cast<uint8_t>(pop_n & 0xFF),
                                 static_cast<uint8_t>((pop_n >> 8) & 0xFF)};
-        uc_mem_write(guard.uc, stub_va, stub_code, sizeof(stub_code));
+        if (!check_uc(uc_mem_write(guard.uc, stub_va, stub_code, sizeof(stub_code)), "uc_mem_write(iat_stub)")) {
+          return res;
+        }
       } else {
         uint8_t stub_code[3] = {0x31, 0xC0, 0xC3};
-        uc_mem_write(guard.uc, stub_va, stub_code, sizeof(stub_code));
+        if (!check_uc(uc_mem_write(guard.uc, stub_va, stub_code, sizeof(stub_code)), "uc_mem_write(iat_stub)")) {
+          return res;
+        }
       }
     }
   }
@@ -496,21 +622,29 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   uint64_t sp_init = stack_base + stack_size - 0x1000 - ptr_sz;
   if (arch_ == Arch::X86_64) {
     uint64_t ret64 = ret_sentinel;
-    uc_mem_write(guard.uc, sp_init, &ret64, 8);
+    if (!check_uc(uc_mem_write(guard.uc, sp_init, &ret64, 8), "uc_mem_write(ret_addr)")) return res;
     for (size_t i = 0; i < opts.stack_args.size(); ++i) {
       uint64_t sarg = opts.stack_args[i];
-      uc_mem_write(guard.uc, sp_init + 0x28 + i * 8, &sarg, 8);
+      if (!check_uc(uc_mem_write(guard.uc, sp_init + 0x28 + i * 8, &sarg, 8), "uc_mem_write(stack_arg)")) return res;
     }
-    uc_reg_write(guard.uc, KARYO_UC_REG_RSP, &sp_init);
+    if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_RSP, &sp_init), "uc_reg_write(RSP)")) return res;
   } else {
     uint32_t ret32 = static_cast<uint32_t>(ret_sentinel);
     uint32_t sp32 = static_cast<uint32_t>(sp_init);
-    uc_mem_write(guard.uc, sp_init, &ret32, 4);
+    if (!check_uc(uc_mem_write(guard.uc, sp_init, &ret32, 4), "uc_mem_write(ret_addr)")) return res;
     for (size_t i = 0; i < opts.stack_args.size(); ++i) {
       uint32_t sarg = static_cast<uint32_t>(opts.stack_args[i]);
-      uc_mem_write(guard.uc, sp_init + 4 + i * 4, &sarg, 4);
+      if (!check_uc(uc_mem_write(guard.uc, sp_init + 4 + i * 4, &sarg, 4), "uc_mem_write(stack_arg)")) return res;
     }
-    uc_reg_write(guard.uc, KARYO_UC_REG_ESP, &sp32);
+    if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_ESP, &sp32), "uc_reg_write(ESP)")) return res;
+  }
+
+  // Apply W^X page permissions now that all initial memory contents have been populated.
+  for (const auto& iv : coalesced_perms) {
+    if (!check_uc(uc_mem_protect(guard.uc, iv.start, static_cast<size_t>(iv.end - iv.start), iv.perms),
+                  "uc_mem_protect")) {
+      return res;
+    }
   }
 
   // Apply caller-provided initial register values
@@ -521,10 +655,10 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       if (low == re.name) {
         if (arch_ == Arch::X86_64) {
           uint64_t v64 = rval;
-          uc_reg_write(guard.uc, re.uc_id, &v64);
+          if (!check_uc(uc_reg_write(guard.uc, re.uc_id, &v64), "uc_reg_write(initial_reg)")) return res;
         } else {
           uint32_t v32 = static_cast<uint32_t>(rval);
-          uc_reg_write(guard.uc, re.uc_id, &v32);
+          if (!check_uc(uc_reg_write(guard.uc, re.uc_id, &v32), "uc_reg_write(initial_reg)")) return res;
         }
         break;
       }
@@ -546,17 +680,29 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   const bool need_global_code_hook = opts.record_trace || opts.count_insns || opts.stop_after_indirect_jumps > 0;
   if (need_global_code_hook) {
     uc_hook hh_code = 0;
-    uc_hook_add(guard.uc, &hh_code, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&code_hook_cb), &hook_ctx, 1, 0);
+    if (!check_uc(uc_hook_add(guard.uc, &hh_code, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&code_hook_cb), &hook_ctx,
+                              1, 0),
+                  "uc_hook_add(code)")) {
+      return res;
+    }
   } else {
     uc_hook hh_block = 0;
-    uc_hook_add(guard.uc, &hh_block, KARYO_UC_HOOK_BLOCK, reinterpret_cast<void*>(&block_hook_cb), &hook_ctx, 1, 0);
+    if (!check_uc(uc_hook_add(guard.uc, &hh_block, KARYO_UC_HOOK_BLOCK, reinterpret_cast<void*>(&block_hook_cb),
+                              &hook_ctx, 1, 0),
+                  "uc_hook_add(block)")) {
+      return res;
+    }
   }
 
   std::set<VA> seen_watch_pcs;
   for (VA pc : opts.watch_pcs) {
     if (seen_watch_pcs.insert(pc).second) {
       uc_hook hh_wp = 0;
-      uc_hook_add(guard.uc, &hh_wp, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&bp_watch_hook_cb), &hook_ctx, pc, pc);
+      if (!check_uc(uc_hook_add(guard.uc, &hh_wp, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&bp_watch_hook_cb),
+                                &hook_ctx, pc, pc),
+                    "uc_hook_add(watch_pc)")) {
+        return res;
+      }
     }
   }
 
@@ -564,19 +710,45 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   for (VA pc : opts.break_on_pcs) {
     if (seen_break_pcs.insert(pc).second) {
       uc_hook hh_bp = 0;
-      uc_hook_add(guard.uc, &hh_bp, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&bp_stop_hook_cb), &hook_ctx, pc, pc);
+      if (!check_uc(uc_hook_add(guard.uc, &hh_bp, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&bp_stop_hook_cb),
+                                &hook_ctx, pc, pc),
+                    "uc_hook_add(break_pc)")) {
+        return res;
+      }
     }
   }
 
   for (const auto& [r_va, r_sz] : opts.watch_write_ranges) {
     uc_hook hh_write = 0;
     if (r_sz == 0) {
-      uc_hook_add(guard.uc, &hh_write, KARYO_UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(&mem_write_hook_cb), &hook_ctx,
-                  1, 0);
+      if (!check_uc(uc_hook_add(guard.uc, &hh_write, KARYO_UC_HOOK_MEM_WRITE,
+                                reinterpret_cast<void*>(&mem_write_hook_cb), &hook_ctx, 1, 0),
+                    "uc_hook_add(mem_write)")) {
+        return res;
+      }
       break;
     }
-    uc_hook_add(guard.uc, &hh_write, KARYO_UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(&mem_write_hook_cb), &hook_ctx,
-                r_va, r_va + r_sz - 1);
+    if (!check_uc(uc_hook_add(guard.uc, &hh_write, KARYO_UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(&mem_write_hook_cb),
+                              &hook_ctx, r_va, r_va + r_sz - 1),
+                  "uc_hook_add(mem_write)")) {
+      return res;
+    }
+  }
+
+  if (opts.max_insns == 0) {
+    if (arch_ == Arch::X86_64) {
+      uint64_t pc64 = start_va;
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_RIP, &pc64), "uc_reg_write(RIP)")) return res;
+    } else {
+      uint32_t pc32 = static_cast<uint32_t>(start_va);
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_EIP, &pc32), "uc_reg_write(EIP)")) return res;
+    }
+    res.final_regs = read_all_gprs(guard.uc, arch_, rtable);
+    res.final_pc = start_va;
+    res.insns_executed = 0;
+    res.halted_cleanly = false;
+    res.error = "max_insns is 0";
+    return res;
   }
 
   uint64_t until_va = opts.stop_va.value_or(ret_sentinel);
@@ -586,7 +758,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   res.final_regs = read_all_gprs(guard.uc, arch_, rtable);
   res.final_pc = res.final_regs[arch_ == Arch::X86_64 ? "rip" : "eip"];
   if (err == KARYO_UC_ERR_OK) {
-    if (hook_ctx.stopped_cleanly || res.final_pc == until_va || opts.max_insns == 0) {
+    if (hook_ctx.stopped_cleanly || res.final_pc == until_va) {
       res.halted_cleanly = true;
     } else {
       res.error = "Exceeded max_insns without reaching stop address";

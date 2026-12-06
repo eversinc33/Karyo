@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -25,9 +26,7 @@ struct PCodeVarnode {
   uint32_t size = 0;  // in bytes
   std::string reg_name;
 
-  bool operator==(const PCodeVarnode& o) const {
-    return space == o.space && offset == o.offset && size == o.size;
-  }
+  bool operator==(const PCodeVarnode& o) const { return space == o.space && offset == o.offset && size == o.size; }
 };
 
 struct PCodeOp {
@@ -70,6 +69,7 @@ class SleighEngine {
   Arch arch_;
   struct Impl;
   std::unique_ptr<Impl> impl_;
+  mutable std::mutex mutex_;
 };
 
 }  // namespace karyo
