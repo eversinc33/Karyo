@@ -2036,7 +2036,114 @@ uint32_t LiftedModule::simplify_mba() {
         }
       }
 
-      // Pattern 7: Distribute Add/Sub into a single-use Select when at least one arm cancels a variable term.
+      // Pattern 7a: Recombine pairs of same-condition (or inverted-condition) SelectInst terms
+      // in a linear form, eliminating the select completely when both arms evaluate to the same
+      // linear expression (e.g. `select(c, a, b) + select(c, 0, a - b) -> a`), or merging two
+      // single-use selects when at least one arm cancels a variable term.
+      if (!replacement && lf.terms.size() >= 2) {
+        auto normalize_terms = [](LinearForm& form) {
+          form.terms.erase(
+              std::remove_if(form.terms.begin(), form.terms.end(), [](const auto& kv) { return kv.second.isZero(); }),
+              form.terms.end());
+        };
+        auto linear_forms_equal = [](const LinearForm& a, const LinearForm& b) -> bool {
+          if (a.const_term != b.const_term || a.terms.size() != b.terms.size()) return false;
+          for (const auto& [av, ac] : a.terms) {
+            bool matched = false;
+            for (const auto& [bv, bc] : b.terms) {
+              if (av == bv && ac == bc) {
+                matched = true;
+                break;
+              }
+            }
+            if (!matched) return false;
+          }
+          return true;
+        };
+        auto combine_scaled_arms = [&](llvm::Value* a, const llvm::APInt& ca, llvm::Value* b,
+                                       const llvm::APInt& cb) -> std::pair<LinearForm, bool> {
+          LinearForm la = collect_linear(a, true);
+          LinearForm lb = collect_linear(b, true);
+          LinearForm out;
+          out.const_term = ca * la.const_term + cb * lb.const_term;
+          for (const auto& [av, ac] : la.terms) {
+            llvm::APInt sc = ca * ac;
+            if (!sc.isZero()) out.terms.emplace_back(av, sc);
+          }
+          bool cancelled = false;
+          for (const auto& [bv, bc] : lb.terms) {
+            llvm::APInt sc = cb * bc;
+            if (sc.isZero()) continue;
+            bool found = false;
+            for (auto& [ov, oc] : out.terms) {
+              if (ov == bv) {
+                oc += sc;
+                if (oc.isZero()) cancelled = true;
+                found = true;
+                break;
+              }
+            }
+            if (!found) {
+              out.terms.emplace_back(bv, sc);
+            }
+          }
+          normalize_terms(out);
+          return {std::move(out), cancelled};
+        };
+
+        for (size_t i = 0; i < lf.terms.size() && !replacement; ++i) {
+          if (lf.terms[i].second.isZero()) continue;
+          auto* s0 = llvm::dyn_cast<llvm::SelectInst>(lf.terms[i].first);
+          if (!s0 || !s0->getCondition()->getType()->isIntegerTy(1)) continue;
+          for (size_t j = i + 1; j < lf.terms.size() && !replacement; ++j) {
+            if (lf.terms[j].second.isZero()) continue;
+            auto* s1 = llvm::dyn_cast<llvm::SelectInst>(lf.terms[j].first);
+            if (!s1 || !s1->getCondition()->getType()->isIntegerTy(1)) continue;
+            llvm::Value* c0 = s0->getCondition();
+            llvm::Value* c1 = s1->getCondition();
+            bool inverted = false;
+            if (c0 != c1) {
+              if (match(c1, m_Not(m_Specific(c0))) || match(c0, m_Not(m_Specific(c1)))) {
+                inverted = true;
+              } else {
+                continue;
+              }
+            }
+            llvm::Value* t1 = inverted ? s1->getFalseValue() : s1->getTrueValue();
+            llvm::Value* f1 = inverted ? s1->getTrueValue() : s1->getFalseValue();
+            auto [lf_true, c_true] =
+                combine_scaled_arms(s0->getTrueValue(), lf.terms[i].second, t1, lf.terms[j].second);
+            auto [lf_false, c_false] =
+                combine_scaled_arms(s0->getFalseValue(), lf.terms[i].second, f1, lf.terms[j].second);
+
+            if (linear_forms_equal(lf_true, lf_false)) {
+              lf.terms[i].second = llvm::APInt::getZero(bw);
+              lf.terms[j].second = llvm::APInt::getZero(bw);
+              lf.const_term += lf_true.const_term;
+              for (const auto& [tv, tc] : lf_true.terms) {
+                bool found = false;
+                for (auto& [ev, ec] : lf.terms) {
+                  if (ev == tv) {
+                    ec += tc;
+                    found = true;
+                    break;
+                  }
+                }
+                if (!found) lf.terms.emplace_back(tv, tc);
+              }
+              replacement = build_linear(lf);
+            } else if (s0->hasOneUse() && s1->hasOneUse() && (c_true || c_false)) {
+              llvm::Value* merged_sel = B.CreateSelect(c0, build_linear(lf_true), build_linear(lf_false));
+              lf.terms[i].first = merged_sel;
+              lf.terms[i].second = llvm::APInt(bw, 1);
+              lf.terms[j].second = llvm::APInt::getZero(bw);
+              replacement = build_linear(lf);
+            }
+          }
+        }
+      }
+
+      // Pattern 7b: Distribute Add/Sub into a single-use Select when at least one arm cancels a variable term.
       if (!replacement) {
         auto try_select_cancel = [&](llvm::Value* sel_v, llvm::Value* other_v, bool sub_other,
                                      bool other_minus_sel) -> llvm::Value* {

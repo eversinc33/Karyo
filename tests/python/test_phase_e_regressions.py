@@ -535,4 +535,153 @@ def test_project_fast_create_func_containing_emulate_input_case_ret_edges_and_pe
     assert diff.results[0].expected_ret == 15 and diff.results[1].expected_ret == 27
 
 
+def test_mba_simplify_same_condition_select_pair_collapse(tmp_path):
+    """Pattern 7a collapses same-condition and inverted-condition select pairs in linear forms."""
+    ir_text = """
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
+
+define i64 @select_pair_collapse(i64 %cond_raw, i64 %a, i64 %b, i64 %phi) {
+entry:
+  %c = icmp eq i64 %cond_raw, 0
+  ; Direct select-pair collapse: select(c, a, b) + select(c, 0, a - b) == a
+  %s0 = select i1 %c, i64 %a, i64 %b
+  %diff = sub i64 %a, %b
+  %s1 = select i1 %c, i64 0, i64 %diff
+  %sum = add i64 %s1, %s0
+  %cancel = sub i64 %sum, %a
+  %out1 = add i64 %cancel, %phi
+
+  ; Inverted-condition select-pair collapse: select(c, a, b) + select(!c, a - b, 0) == a
+  %nc = xor i1 %c, true
+  %s2 = select i1 %c, i64 %a, i64 %b
+  %s3 = select i1 %nc, i64 %diff, i64 0
+  %sum2 = add i64 %s2, %s3
+  %cancel2 = sub i64 %sum2, %a
+
+  ; Single-use select-pair merge with cancellation:
+  ;   select(c, phi + a, b) + select(c, -a, 7) -> select(c, phi, b + 7)
+  %pa = add i64 %phi, %a
+  %na = sub i64 0, %a
+  %s4 = select i1 %c, i64 %pa, i64 %b
+  %s5 = select i1 %c, i64 %na, i64 7
+  %merged = add i64 %s4, %s5
+
+  %r0 = add i64 %out1, %cancel2
+  %r1 = add i64 %r0, %merged
+  ret i64 %r1
+}
+"""
+    ir_orig = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    ir_opt = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    ir_opt.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,dce,adce)")
+    ok, err = ir_opt.verify()
+    assert ok, err
+
+    # %s0+%s1-%a and %s2+%s3-%a both vanish completely, leaving only the single merged select.
+    assert ir_opt.text.count(" select ") == 1, f"Expected redundant select pairs to collapse:\n{ir_opt.text}"
+    # Formal Z3 equivalence check against the unsimplified IR.
+    eq = karyo.z3.verify_equiv(ir_orig, ir_opt)
+    assert eq.equivalent, f"Select pair collapse broke Z3 equivalence:\n{ir_opt.text}"
+
+
+def test_concolic_local_frame_negative_stack_const_and_full_top_sizing(tmp_path):
+    """Negative synthetic stack constants (-sva) cancel cleanly and %karyo_local_frame spans up to stack_top."""
+    import re
+    import struct
+    from test_concolic_soundness_and_effects import build_pe64_three_sections
+
+    # 0x140001000:
+    #   push rbx                    ; 53
+    #   push rsi                    ; 56
+    #   mov rbx, rcx                ; 48 89 cb
+    #   mov rsi, rdx                ; 48 89 d6
+    #   sub rsp, 0x208              ; 48 81 ec 08 02 00 00  (16-byte stack aligned for calls)
+    #   lea rcx, [rsp + 0x20]       ; 48 8d 4c 24 20
+    #   call 0x140001100            ; e8 <rel32> -> ext_id returns rcx (rsp + 0x20)
+    #   lea r8, [rsp + 0x20]        ; 4c 8d 44 24 20
+    #   sub rax, r8                 ; 4c 29 c0   -> canonicalizes to add %call_ret, -sva
+    #   xor edx, edx                ; 31 d2
+    #   test bl, 1                  ; f6 c3 01
+    #   cmovz rax, rdx              ; 48 0f 44 c2 -> select(bit, %call_ret - p0, 0) keeps -sva uncancelled
+    #   lea r9, [rsp + 0x180]       ; 4c 8d 8c 24 80 01 00 00
+    #   add rax, r9                 ; 4c 01 c8   -> select(bit, %call_ret - p0, 0) + p1 (at +0x160 past p0!)
+    #   mov [rax], rsi              ; 48 89 30   -> stores rdx into local frame at +0x160 past p0
+    #   mov rcx, rax                ; 48 89 c1
+    #   call 0x140001110            ; e8 <rel32> -> ext_read returns *(uint64_t*)rcx
+    #   add rsp, 0x208              ; 48 81 c4 08 02 00 00
+    #   pop rsi                     ; 5e
+    #   pop rbx                     ; 5b
+    #   ret                         ; c3
+    entry = bytearray()
+    entry += bytes.fromhex("53 56 48 89 cb 48 89 d6")
+    entry += bytes.fromhex("48 81 ec 08 02 00 00")
+    entry += bytes.fromhex("48 8d 4c 24 20")
+    call1_off = len(entry)
+    entry += b"\xe8" + struct.pack("<i", 0x100 - (call1_off + 5))
+    entry += bytes.fromhex("4c 8d 44 24 20")
+    entry += bytes.fromhex("4c 29 c0")
+    entry += bytes.fromhex("31 d2 f6 c3 01 48 0f 44 c2")
+    entry += bytes.fromhex("4c 8d 8c 24 80 01 00 00")
+    entry += bytes.fromhex("4c 01 c8")
+    entry += bytes.fromhex("48 89 30 48 89 c1")
+    call2_off = len(entry)
+    entry += b"\xe8" + struct.pack("<i", 0x110 - (call2_off + 5))
+    entry += bytes.fromhex("48 81 c4 08 02 00 00 5e 5b c3")
+
+    # 0x140001100 (ext_id):   mov rax, rcx; ret
+    # 0x140001110 (ext_read): mov rax, [rcx]; ret
+    helper_id = bytes.fromhex("48 89 c8 c3")
+    helper_read = bytes.fromhex("48 8b 01 c3")
+
+    text = bytearray(0x200)
+    text[: len(entry)] = entry
+    text[0x100 : 0x100 + len(helper_id)] = helper_id
+    text[0x110 : 0x110 + len(helper_read)] = helper_read
+
+    pe_path = tmp_path / "neg_stack_frame.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "neg_stack_ws", discover_functions=False)
+    fn = proj.add_function(0x140001000, name="neg_stack_fn", size_hint=len(entry))
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        func_name="neg_stack_fn",
+        num_args=2,
+        optimize=True,
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000,
+            entry_end_va=0x140001080,
+            native_call_ranges=[(0x140001100, 0x140001140)],
+            custom_symbols={
+                0x140001100: ("ext_id", 1),
+                0x140001110: ("ext_read", 1),
+            },
+        ),
+    )
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+
+    # No surviving synthetic stack constants (positive 0x5000000fxxxx or negative -0x5000000fxxxx).
+    assert "879609312" not in res.ir.text, f"Synthetic stack VA leaked into final IR:\n{res.ir.text}"
+    assert "-879609312" not in res.ir.text, f"Negated synthetic stack VA leaked into final IR:\n{res.ir.text}"
+
+    # Verify %karyo_local_frame / stack arena covers up to stack_top (>= 0x1e0 bytes) so +0x160 is in-bounds.
+    m_alloca = re.search(r"%(?:karyo_local_frame|karyo_cstack[^\s]*)\s*=\s*alloca\s*\[(\d+)\s*x\s*i8\]", res.ir.text)
+    assert m_alloca is not None, f"Expected local stack frame alloca in IR:\n{res.ir.text}"
+    assert int(m_alloca.group(1)) >= 0x1E0, f"Local frame alloca under-sized ({m_alloca.group(1)} B):\n{res.ir.text}"
+
+    # End-to-end COFF + PE patch + Unicorn behavioral parity check.
+    diff = fn.verify_by_emulation(
+        res.ir,
+        inputs=[
+            karyo.InputCase(args=[0, 0x1122334455667788]),
+            karyo.InputCase(args=[1, 0xCAFEBABEDEADBEEF]),
+        ],
+    )
+    assert diff.passed, f"Unicorn parity failed:\n{diff.results}\nIR:\n{res.ir.text}"
+
+
+
 
