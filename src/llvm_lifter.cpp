@@ -3036,8 +3036,7 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
   register_karyo_passes(PB, *this, overlay);
 
-  // If the caller already passed structured NewPM syntax (contains '(' or ')'), parse directly
-  // after rewriting bare `instcombine` to `instcombine<no-verify-fixpoint>`.
+  // If the caller already passed structured NewPM syntax (contains '(' or ')'), parse directly.
   if (pipeline.find('(') != std::string::npos || pipeline.find(')') != std::string::npos) {
     llvm::ModulePassManager MPM;
     if (auto err = PB.parsePassPipeline(MPM, pipeline)) {
@@ -3082,7 +3081,7 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
     };
 
     for (const auto& tok : tokens) {
-      std::string norm = (tok == "instcombine") ? "instcombine<no-verify-fixpoint>" : tok;
+      std::string norm = (tok == "instcombine") ? "instcombine<max-iterations=4>" : tok;
       if (is_module_level(norm)) {
         flush_fn();
         module_elems.push_back(std::move(norm));
@@ -3103,64 +3102,6 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
         throw std::runtime_error("Invalid LLVM pass pipeline '" + joined + "': " + llvm::toString(std::move(err)));
       }
       MPM.run(*mod_, MAM);
-    }
-  }
-
-  // Propagate `!karyo.va` metadata to PHIs and newly synthesized instructions (e.g. folded icmp/select)
-  // created by LLVM passes so instruction-level VA provenance remains near-complete.
-  const unsigned karyo_va_kind = ctx_->getMDKindID("karyo.va");
-  auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
-  for (auto& F : *mod_) {
-    if (F.isDeclaration()) continue;
-    for (auto& BB : F) {
-      llvm::MDNode* bb_md = nullptr;
-      std::string bname = BB.getName().str();
-      if (bname.rfind("bb_", 0) == 0 && bname.size() > 3) {
-        try {
-          size_t pos = 0;
-          std::string hex = bname.substr(3);
-          VA parsed = std::stoull(hex, &pos, 16);
-          if (pos == hex.size() && parsed >= 0x1000) {
-            bb_md = llvm::MDNode::get(*ctx_, {llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, parsed))});
-          }
-        } catch (...) {}
-      }
-      if (!bb_md) {
-        for (auto& I : BB) {
-          if (auto* md = I.getMetadata(karyo_va_kind)) {
-            bb_md = md;
-            break;
-          }
-        }
-      }
-      llvm::MDNode* last_md = nullptr;
-      for (auto& I : BB) {
-        if (auto* md = I.getMetadata(karyo_va_kind)) {
-          last_md = md;
-          continue;
-        }
-        if (llvm::isa<llvm::AllocaInst>(&I)) continue;
-        if (llvm::isa<llvm::PHINode>(&I)) {
-          if (bb_md) I.setMetadata(karyo_va_kind, bb_md);
-          continue;
-        }
-        llvm::MDNode* inherited = nullptr;
-        for (const llvm::Use& u : I.operands()) {
-          if (auto* op_i = llvm::dyn_cast<llvm::Instruction>(u.get())) {
-            if (op_i->getParent() == &BB) {
-              if (auto* omd = op_i->getMetadata(karyo_va_kind)) {
-                inherited = omd;
-                break;
-              }
-            }
-          }
-        }
-        if (!inherited) inherited = last_md ? last_md : bb_md;
-        if (inherited) {
-          I.setMetadata(karyo_va_kind, inherited);
-          last_md = inherited;
-        }
-      }
     }
   }
 

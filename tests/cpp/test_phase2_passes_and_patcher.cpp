@@ -1205,3 +1205,68 @@ entry:
     EXPECT_EQ(mod->to_ir_string().find("load i128"), std::string::npos) << mod->to_ir_string();
   }
 }
+
+TEST(Phase2PassesAndPatcher, RunPassesPreservesRealVaAndDoesNotFabricateMetadata) {
+  const char* ir = R"(
+define i64 @test_va_provenance(i1 %cond, i64 %a, i64 %b, i64 %c) {
+bb_140001000:
+  %real = udiv i64 %a, %b, !karyo.va !0
+  %synth_dep = mul i64 %real, %c
+  %synth_indep = xor i64 %b, 7
+  br i1 %cond, label %bb_140001020, label %bb_140001010
+
+bb_140001010:
+  %folded1 = add i64 %b, 3
+  %folded2 = add i64 %folded1, 5
+  br label %bb_140001020
+
+bb_140001020:
+  %merged = phi i64 [ %synth_dep, %bb_140001000 ], [ %folded2, %bb_140001010 ]
+  %out = add i64 %merged, %synth_indep
+  ret i64 %out
+}
+
+!0 = !{i64 5368713224}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+
+  mod->run_passes("instcombine");
+
+  std::string err;
+  EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+
+  // Standard instcombine must have folded add(add(%b, 3), 5) -> add(%b, 8).
+  const std::string out_ir = mod->to_ir_string();
+  EXPECT_NE(out_ir.find("add i64 %b, 8"), std::string::npos) << out_ir;
+
+  bool saw_real = false;
+  bool saw_synth_dep = false;
+  bool saw_synth_indep = false;
+  bool saw_phi = false;
+  for (const auto& bb : mod->inspect_blocks()) {
+    for (const auto& ins : bb.insts) {
+      if (ins.name == "%real") {
+        saw_real = true;
+        ASSERT_TRUE(ins.va.has_value()) << ins.text;
+        EXPECT_EQ(*ins.va, 0x140001008ULL) << ins.text;
+      } else if (ins.name == "%synth_dep") {
+        saw_synth_dep = true;
+        EXPECT_FALSE(ins.va.has_value())
+            << "Untagged operand-dependent instruction must not receive fabricated !karyo.va: " << ins.text;
+      } else if (ins.name == "%synth_indep") {
+        saw_synth_indep = true;
+        EXPECT_FALSE(ins.va.has_value()) << "Untagged instruction in bb_<hex> must not receive fabricated !karyo.va: "
+                                         << ins.text;
+      } else if (ins.opcode == "phi") {
+        saw_phi = true;
+        EXPECT_FALSE(ins.va.has_value()) << "Untagged PHI in bb_<hex> must not receive fabricated !karyo.va: "
+                                         << ins.text;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_real) << out_ir;
+  EXPECT_TRUE(saw_synth_dep) << out_ir;
+  EXPECT_TRUE(saw_synth_indep) << out_ir;
+  EXPECT_TRUE(saw_phi) << out_ir;
+}

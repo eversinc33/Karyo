@@ -952,17 +952,18 @@ def test_chkstk_stack_probe_promotion_va_propagation_and_resolve_diagnostics(tmp
         assert ir.verify()[0]
         exp.commit("chkstk_ok")
 
-    # 2. !karyo.va propagated to PHIs and icmp after optimization passes
+    # 2. Genuine !karyo.va preserved on lifted ops; synthesized PHIs do not get fabricated !karyo.va
     with proj.experiment("va_prop") as exp:
         ir2 = proj.func(0x140001100).lift(opt_pipeline=karyo.passes.CLEAN_LIFT_PIPELINE)
         non_allocas = [ins for ins in ir2.instructions() if ins.opcode != "alloca"]
-        with_va = [ins for ins in non_allocas if ins.va is not None]
         assert len(non_allocas) > 0
-        assert len(with_va) / len(non_allocas) >= 0.95
         phis = [ins for ins in non_allocas if ins.opcode == "phi"]
+        adds = [ins for ins in non_allocas if ins.opcode == "add"]
         icmps = [ins for ins in non_allocas if ins.opcode == "icmp"]
-        assert all(p.va is not None for p in phis)
-        assert all(ic.va is not None for ic in icmps)
+        assert len(phis) > 0
+        assert all(p.va is None for p in phis)
+        assert len(adds) > 0 and all(a.va == 0x140001102 for a in adds)
+        assert len(icmps) > 0 and all(ic.va == 0x140001105 for ic in icmps)
         exp.commit("va_prop_ok")
 
     # 3. Rich resolve_indirect_jumps diagnostics
