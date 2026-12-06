@@ -52,6 +52,85 @@ def find_vmp_and_native_ranges(
     return vm_ranges, native_ranges
 
 
+LOOP_PRESERVING_OPT_PIPELINE = (
+    "cleanup_split_phis,"
+    "function(sroa,early-cse,gvn,instcombine<no-verify-fixpoint>,loop-simplify,lcssa,indvars,"
+    "instcombine<no-verify-fixpoint>,correlated-propagation,gvn,instcombine<no-verify-fixpoint>,"
+    "simplifycfg,dse,adce),"
+    "mba_simplify,inferattrs,function-attrs,adce"
+)
+
+
+def build_concolic_config(
+    proj: karyo.Project,
+    entry_va: int,
+    *,
+    entry_end_va: int | None = None,
+    num_args: int = 1,
+    opt_pipeline: str = LOOP_PRESERVING_OPT_PIPELINE,
+    vm_ranges: list[tuple[int, int]] | None = None,
+    native_ranges: list[tuple[int, int]] | None = None,
+) -> karyo.ConcolicConfig:
+    """Build the VMP 3.9.4 ConcolicConfig for `entry_va`."""
+    if vm_ranges is None or native_ranges is None:
+        detected_vm, detected_native = find_vmp_and_native_ranges(proj)
+        if vm_ranges is None:
+            vm_ranges = detected_vm
+        if native_ranges is None:
+            native_ranges = detected_native
+    resolved_end_va = entry_end_va if entry_end_va is not None else entry_va + 0x62
+    return karyo.ConcolicConfig(
+        entry_va=entry_va,
+        func_name=f"sub_{entry_va:x}",
+        num_args=num_args,
+        node_key=karyo.NodeKeySpec(
+            vpc_expr=karyo.StateExpr.reg("rsi"),
+            track_rsp_in_ranges=vm_ranges,
+            hash_tos_in_vm_ranges=True,
+            key_exprs=tuple(karyo.StateExpr.reg(r) for r in ("r10", "rdi", "rbx")),
+        ),
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=entry_va,
+            entry_end_va=resolved_end_va,
+            vm_ranges=vm_ranges,
+            native_call_ranges=native_ranges,
+        ),
+        max_nodes=50000,
+        optimize=True,
+        opt_pipeline=opt_pipeline,
+    )
+
+
+def devirtualize_function(
+    proj: karyo.Project,
+    entry_va: int,
+    *,
+    entry_end_va: int | None = None,
+    num_args: int = 1,
+    opt_pipeline: str = LOOP_PRESERVING_OPT_PIPELINE,
+    vm_ranges: list[tuple[int, int]] | None = None,
+    native_ranges: list[tuple[int, int]] | None = None,
+    overlay: karyo.OverlayMap | None = None,
+) -> karyo.ConcolicResult:
+    """Run VMP 3.9.4 concolic devirtualization and commit the verified IR."""
+    cfg = build_concolic_config(
+        proj,
+        entry_va,
+        entry_end_va=entry_end_va,
+        num_args=num_args,
+        opt_pipeline=opt_pipeline,
+        vm_ranges=vm_ranges,
+        native_ranges=native_ranges,
+    )
+    with proj.experiment("devirt_vmp39") as exp:
+        res = proj.explore_concolic(cfg, overlay=overlay)
+        ok, err = res.ir.verify()
+        if not ok:
+            raise RuntimeError(f"LLVM IR verification failed: {err}")
+        exp.commit("vmp39_devirt_ok")
+    return res
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="VMProtect 3.9.4 x86-64 devirtualizer using Karyo."
@@ -60,6 +139,12 @@ def main() -> None:
     parser.add_argument("--func", type=lambda x: int(x, 0), default=0x140001000, help="Target virtualized function VA")
     parser.add_argument("--func-end", type=lambda x: int(x, 0), default=None, help="Optional entry stub end VA")
     parser.add_argument("--num-args", type=int, default=1, help="Number of integer arguments (default: 1)")
+    parser.add_argument(
+        "--opt-pipeline",
+        type=str,
+        default=LOOP_PRESERVING_OPT_PIPELINE,
+        help="Round-3 LLVM pass pipeline (default preserves loops without unrolling/vectorizing)",
+    )
     parser.add_argument("--workspace", type=Path, default=None, help="Path to Karyo workspace directory")
     parser.add_argument("--dump-ir", type=Path, default=None, help="Optional path to write recovered .ll IR")
     parser.add_argument("--emit-obj", type=Path, default=None, help="Optional path to emit COFF .obj")
@@ -78,42 +163,24 @@ def main() -> None:
 
     t0 = time.perf_counter()
     print(f"[*] Creating Karyo workspace at {ws_path} for {binary_path.name}...")
-    proj = karyo.create(binary_path, ws_path)
+    proj = karyo.create(binary_path, ws_path, discover_functions=False)
     vm_ranges, native_ranges = find_vmp_and_native_ranges(proj)
     print(f"    VM ranges:     {[(hex(a), hex(b)) for a, b in vm_ranges]}")
     print(f"    Native ranges: {[(hex(a), hex(b)) for a, b in native_ranges]}")
 
     entry_va = args.func
-    entry_end_va = args.func_end if args.func_end is not None else entry_va + 0x62
-
-    cfg = karyo.ConcolicConfig(
-        entry_va=entry_va,
-        func_name=f"sub_{entry_va:x}",
-        num_args=args.num_args,
-        node_key=karyo.NodeKeySpec(
-            vpc_expr=karyo.StateExpr.reg("rsi"),
-            track_rsp_in_ranges=vm_ranges,
-            hash_tos_in_vm_ranges=True,
-            key_exprs=tuple(karyo.StateExpr.reg(r) for r in ("r10", "rdi", "rbx")),
-        ),
-        call_boundary=karyo.CallBoundarySpec(
-            entry_va=entry_va,
-            entry_end_va=entry_end_va,
-            vm_ranges=vm_ranges,
-            native_call_ranges=native_ranges,
-        ),
-        max_nodes=50000,
-        optimize=True,
-    )
-
     t_exp = time.perf_counter()
-    with proj.experiment("devirt_vmp39") as exp:
-        res = proj.explore_concolic(cfg)
-        ok, err = res.ir.verify()
-        if not ok:
-            print(f"Error: LLVM IR verification failed: {err}", file=sys.stderr)
-            sys.exit(1)
-        exp.commit("vmp39_devirt_ok")
+    try:
+        res = devirtualize_function(
+            proj,
+            entry_va,
+            entry_end_va=args.func_end,
+            num_args=args.num_args,
+            opt_pipeline=args.opt_pipeline,
+        )
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     print(
         f"[+] Devirtualized {entry_va:#x} in {time.perf_counter() - t_exp:.2f}s: "
