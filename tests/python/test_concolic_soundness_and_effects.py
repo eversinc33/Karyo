@@ -2584,3 +2584,126 @@ def test_explicit_stack_invalidation_and_indirect_resolution_flags(tmp_path: Pat
     assert len(res_resumed.jump_indirect_sites) == 0
     assert "ret i64 99" in res_resumed.ir.text, res_resumed.ir.text
 
+
+def test_widened_loop_preserves_expanded_indirect_backedge(tmp_path: Path) -> None:
+    """When resuming an indirect jump forms a loop back-edge that widens and re-emits the loop
+    block, previously expanded targets must stay wired in an open SwitchInst so SROA preserves
+    the loop PHI and exposes the loop exit target instead of folding back to iteration 0."""
+    text = bytearray(b"\xCC" * 0x200)
+    # 0x140001000 (entry):
+    #   sub rsp, 0x28                       ; 48 83 EC 28
+    #   mov dword ptr [rsp], 0              ; C7 04 24 00 00 00 00
+    #   jmp 0x140001010                     ; EB 03
+    entry = b"\x48\x83\xEC\x28\xC7\x04\x24\x00\x00\x00\x00\xEB\x03"
+    text[0 : len(entry)] = entry
+
+    # 0x140001010 (loop_hdr):
+    #   mov eax, dword ptr [rsp]            ; 8B 04 24
+    #   inc eax                             ; FF C0
+    #   mov dword ptr [rsp], eax            ; 89 04 24
+    #   mov r9d, ecx                        ; 41 89 C9
+    #   and r9d, 3                          ; 41 83 E1 03
+    #   add r9d, 2                          ; 41 83 C1 02  (symbolic bound in [2, 5]; iter 0 never exits)
+    #   cmp eax, r9d                        ; 44 39 C8
+    #   sete dl                             ; 0F 94 C2
+    #   movzx edx, dl                       ; 0F B6 D2
+    #   mov r8, rcx                         ; 49 89 C8
+    #   shl r8, 2                           ; 49 C1 E0 02
+    #   and r8d, 3                          ; 41 83 E0 03 (0 in LLVM InstCombine, symbolic in emit_node)
+    #   or edx, r8d                         ; 44 09 C2
+    #   imul rdx, rdx, 0x70                 ; 48 6B D2 70
+    #   mov rax, 0x140001010                ; 48 B8 ...
+    #   add rax, rdx                        ; 48 01 D0
+    #   jmp rax                             ; FF E0
+    loop_hdr = (
+        b"\x8B\x04\x24"
+        b"\xFF\xC0"
+        b"\x89\x04\x24"
+        b"\x41\x89\xC9"
+        b"\x41\x83\xE1\x03"
+        b"\x41\x83\xC1\x02"
+        b"\x44\x39\xC8"
+        b"\x0F\x94\xC2"
+        b"\x0F\xB6\xD2"
+        b"\x49\x89\xC8"
+        b"\x49\xC1\xE0\x02"
+        b"\x41\x83\xE0\x03"
+        b"\x44\x09\xC2"
+        b"\x48\x6B\xD2\x70"
+        b"\x48\xB8" + struct.pack("<Q", 0x140001010)
+        + b"\x48\x01\xD0"
+        + b"\xFF\xE0"
+    )
+    text[0x10 : 0x10 + len(loop_hdr)] = loop_hdr
+
+    # 0x140001080 (exit):
+    #   mov eax, dword ptr [rsp]            ; 8B 04 24
+    #   add rsp, 0x28                       ; 48 83 C4 28
+    #   ret                                 ; C3
+    text[0x80 : 0x88] = b"\x8B\x04\x24\x48\x83\xC4\x28\xC3"
+
+    pe_path = tmp_path / "widened_loop_backedge.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "widened_loop_backedge_ws", discover_functions=False)
+    fn = proj.add_function(0x140001000, name="widened_loop", size_hint=0x100)
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        func_name="widened_loop",
+        num_args=1,
+        max_concrete_loop_iters=0,
+        max_node_splits=0,
+        resolve_indirect_finite_domain=False,
+    )
+
+    def harvest_targets(ir_mod: karyo.IRModule) -> list[int]:
+        by_pos = {(ins.bb_index, ins.inst_index): ins for bb in ir_mod.blocks for ins in bb.insts}
+        ji_inst = next(ins for ins in by_pos.values() if ins.callee == "karyo.jump_indirect")
+        tgt_op = ji_inst.operands[0]
+        if tgt_op.is_const:
+            return [int(tgt_op.const_int)]
+        def_ins = by_pos[(tgt_op.def_bb_index, tgt_op.def_inst_index)]
+        vals = ir_mod.eval_boolean_cone(def_ins, strict_01=True)
+        assert vals is not None, f"Could not resolve indirect target:\n{ir_mod.text}"
+        return sorted(int(v) for v in vals)
+
+    # Round 0: straight-line iteration 0 proves `1 != (ecx & 3) + 2`, folding target to loop_hdr only.
+    res0 = proj.explore_concolic(cfg)
+    assert res0.ir.verify()[0]
+    assert len(res0.jump_indirect_sites) == 1
+    sid0 = res0.jump_indirect_sites[0].site_id
+    r0_targets = harvest_targets(res0.ir)
+    assert r0_targets == [0x140001010], f"Expected iter-0 loop back-edge only, got {r0_targets}:\n{res0.ir.text}"
+
+    # Round 1: inject loop back-edge. Widening re-emits loop_hdr while preserving the
+    # 0x140001010 case on an open SwitchInst so the loop PHI survives and exposes 0x140001080.
+    res1 = proj.explore_concolic(cfg, resume_from=res0, site_targets={sid0: r0_targets})
+    assert res1.ir.verify()[0]
+    assert len(res1.jump_indirect_sites) == 1
+    sid1 = res1.jump_indirect_sites[0].site_id
+    r1_targets = harvest_targets(res1.ir)
+    assert 0x140001080 in r1_targets, (
+        f"Widened loop collapsed back to iter-0 back-edge instead of exposing exit 0x140001080; "
+        f"got {[hex(v) for v in r1_targets]}:\n{res1.ir.text}"
+    )
+
+    # Round 2: close switch with the exit target -> loop exits cleanly and matches Unicorn
+    # across all 4 symbolic trip counts.
+    res2 = proj.explore_concolic(cfg, resume_from=res1, site_targets={sid1: r1_targets})
+    assert res2.ir.verify()[0]
+    assert len(res2.jump_indirect_sites) == 0
+    assert res2.vm_exits == 1
+
+    diff = fn.verify_by_emulation(
+        res2.ir,
+        inputs=[
+            karyo.InputCase(args=[0]),
+            karyo.InputCase(args=[1]),
+            karyo.InputCase(args=[2]),
+            karyo.InputCase(args=[3]),
+            karyo.InputCase(args=[7]),
+        ],
+    )
+    assert diff.passed, f"Recovered widened loop diverged from Unicorn: {diff.results}\n{res2.ir.text}"
+    assert [r.expected_ret for r in diff.results] == [2, 3, 4, 5, 5]
+

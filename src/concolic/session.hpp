@@ -152,6 +152,8 @@ class ExplorerSession {
   void emit_external_call(ExecStep& s, const CallEffect& eff, const NodeKey& nk, llvm::IRBuilder<>& ir);
   void emit_indirect_call(ExecStep& s, llvm::Value* target_val, int arity, const NodeKey& nk, llvm::IRBuilder<>& ir,
                           bool is_tail_sentinel = false);
+  void emit_open_indirect_switch(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
+                                 const std::vector<VA>& targets, llvm::IRBuilder<>& ir);
   void handle_control_transfer(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
                                llvm::IRBuilder<>& ir);
 
@@ -217,6 +219,7 @@ class ExplorerSession {
   uint64_t next_twoval_origin_id_ = 1;
   std::unordered_map<uint64_t, std::string> site_id_to_bname_;
   std::unordered_map<std::string, JumpIndirectSite> indirect_sites_;
+  std::map<NodeKey, std::vector<VA>> expanded_node_targets_;
   std::unordered_set<std::string> opt_resolved_sentinel_sites_;
   std::vector<ConcolicUnresolvedSite> opt_unresolved_sites_;
   std::unordered_map<VA, FunctionSummary> summary_cache_;

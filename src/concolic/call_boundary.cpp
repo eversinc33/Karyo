@@ -737,6 +737,62 @@ void ExplorerSession::emit_indirect_call(ExecStep& s, llvm::Value* target_val, i
   pop_and_continue_after_call(s, nk, res, 0, ir);
 }
 
+void ExplorerSession::emit_open_indirect_switch(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
+                                                const std::vector<VA>& targets, llvm::IRBuilder<>& ir) {
+  auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+  llvm::BasicBlock* cur_bb = ir.GetInsertBlock();
+  std::string base_name = cur_bb->getName().str();
+  llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, base_name + ".fswdef", out_fn_);
+  node_fork_bbs_[nk].push_back(def_bb);
+  llvm::SwitchInst* sw = ir.CreateSwitch(target_sv.ir, def_bb, targets.size());
+  std::unordered_set<VA> seen_cases;
+  for (VA tgt_va : targets) {
+    if (!seen_cases.insert(tgt_va).second) continue;
+    llvm::BasicBlock* case_bb =
+        llvm::BasicBlock::Create(*ctx_, base_name + ".fcase_" + std::to_string(tgt_va), out_fn_);
+    node_fork_bbs_[nk].push_back(case_bb);
+    llvm::IRBuilder<> cb(case_bb);
+    SymVal case_sv;
+    case_sv.cval = llvm::APInt(ptr_bits_, tgt_va);
+    case_sv.ir = llvm::ConstantInt::get(iptr_ty, tgt_va);
+    ExecStep cs = s;
+    cs.dst_bb = case_bb;
+    handle_control_transfer(cs, case_sv, is_call, nk, cb);
+    sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
+  }
+
+  llvm::IRBuilder<> dfb(def_bb);
+  auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+  uint64_t sid = next_site_id_++;
+  auto* jty = llvm::FunctionType::get(dfb.getVoidTy(), {iptr_ty, iptr_ty, i64_ty}, false);
+  auto jfn = mod_->getOrInsertFunction("karyo.jump_indirect", jty);
+  auto* jcall = dfb.CreateCall(
+      jfn, {target_sv.ir, llvm::ConstantInt::get(iptr_ty, nk.addr), llvm::ConstantInt::get(i64_ty, sid)});
+  std::string def_bname = def_bb->getName().str();
+  jcall->setMetadata("karyo.site", llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, def_bname)));
+  JumpIndirectSite def_site;
+  def_site.site_id = sid;
+  def_site.call = jcall;
+  def_site.target_expr = target_sv.ir;
+  def_site.bb = def_bb;
+  def_site.from_nk = nk;
+  def_site.st = s.st;
+  def_site.is_tail_call = false;
+  def_site.is_call_xfer = is_call;
+  if (target_sv.twoval) {
+    def_site.target_kind = "two_val";
+    def_site.two_vals = std::make_pair(target_sv.twoval->v0, target_sv.twoval->v1);
+  } else if (target_sv.partial_known_mask != 0) {
+    def_site.target_kind = "partial";
+  }
+  def_site.parent_sw = sw;
+  def_site.base_bb_name = base_name;
+  def_site.forced_cases = std::move(seen_cases);
+  site_id_to_bname_[sid] = def_bname;
+  indirect_sites_[def_bname] = std::move(def_site);
+  dfb.CreateRet(load_reg_arg(s, ret_reg_name_.c_str(), dfb));
+}
+
 void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
                                               llvm::IRBuilder<>& ir) {
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
@@ -761,58 +817,7 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
   if (!has_target) {
     if (auto fit = opts_.call_boundary.force_succ.find(nk.addr);
         fit != opts_.call_boundary.force_succ.end() && !fit->second.empty()) {
-      llvm::BasicBlock* cur_bb = ir.GetInsertBlock();
-      std::string base_name = cur_bb->getName().str();
-      llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, base_name + ".fswdef", out_fn_);
-      node_fork_bbs_[nk].push_back(def_bb);
-      llvm::SwitchInst* sw = ir.CreateSwitch(target_sv.ir, def_bb, fit->second.size());
-      std::unordered_set<VA> seen_cases;
-      for (VA tgt_va : fit->second) {
-        if (!seen_cases.insert(tgt_va).second) continue;
-        llvm::BasicBlock* case_bb =
-            llvm::BasicBlock::Create(*ctx_, base_name + ".fcase_" + std::to_string(tgt_va), out_fn_);
-        node_fork_bbs_[nk].push_back(case_bb);
-        llvm::IRBuilder<> cb(case_bb);
-        SymVal case_sv;
-        case_sv.cval = llvm::APInt(ptr_bits_, tgt_va);
-        case_sv.ir = llvm::ConstantInt::get(iptr_ty, tgt_va);
-        ExecStep cs = s;
-        cs.dst_bb = case_bb;
-        handle_control_transfer(cs, case_sv, is_call, nk, cb);
-        sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
-      }
-      {
-        llvm::IRBuilder<> dfb(def_bb);
-        auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
-        uint64_t sid = next_site_id_++;
-        auto* jty = llvm::FunctionType::get(dfb.getVoidTy(), {iptr_ty, iptr_ty, i64_ty}, false);
-        auto jfn = mod_->getOrInsertFunction("karyo.jump_indirect", jty);
-        auto* jcall = dfb.CreateCall(
-            jfn, {target_sv.ir, llvm::ConstantInt::get(iptr_ty, nk.addr), llvm::ConstantInt::get(i64_ty, sid)});
-        std::string def_bname = def_bb->getName().str();
-        jcall->setMetadata("karyo.site", llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, def_bname)));
-        JumpIndirectSite def_site;
-        def_site.site_id = sid;
-        def_site.call = jcall;
-        def_site.target_expr = target_sv.ir;
-        def_site.bb = def_bb;
-        def_site.from_nk = nk;
-        def_site.st = s.st;
-        def_site.is_tail_call = false;
-        def_site.is_call_xfer = is_call;
-        if (target_sv.twoval) {
-          def_site.target_kind = "two_val";
-          def_site.two_vals = std::make_pair(target_sv.twoval->v0, target_sv.twoval->v1);
-        } else if (target_sv.partial_known_mask != 0) {
-          def_site.target_kind = "partial";
-        }
-        def_site.parent_sw = sw;
-        def_site.base_bb_name = base_name;
-        def_site.forced_cases = std::move(seen_cases);
-        site_id_to_bname_[sid] = def_bname;
-        indirect_sites_[def_bname] = std::move(def_site);
-        dfb.CreateRet(load_reg_arg(s, ret_reg_name_.c_str(), dfb));
-      }
+      emit_open_indirect_switch(s, target_sv, is_call, nk, fit->second, ir);
       return;
     }
   }
@@ -855,6 +860,13 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
             break;
           }
         }
+      }
+      // If this node previously had indirect targets expanded (e.g. a loop back-edge that
+      // caused widening and re-emission of `nk`), keep those cases wired in an open SwitchInst
+      // so the loop CFG stays intact while any newly-exposed targets remain open on default.
+      if (auto eit = expanded_node_targets_.find(nk); eit != expanded_node_targets_.end() && !eit->second.empty()) {
+        emit_open_indirect_switch(s, target_sv, is_call, nk, eit->second, ir);
+        break;
       }
       auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
       uint64_t sid = next_site_id_++;

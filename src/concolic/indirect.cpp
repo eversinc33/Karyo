@@ -541,6 +541,14 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
 
     JumpIndirectSite site = std::move(sit->second);
     indirect_sites_.erase(sit);
+    if (!site.is_tail_call) {
+      auto& saved = expanded_node_targets_[site.from_nk];
+      for (VA tva : tset.targets) {
+        if (std::find(saved.begin(), saved.end(), tva) == saved.end()) {
+          saved.push_back(tva);
+        }
+      }
+    }
     if (!site.is_tail_call && site.from_nk.addr != 0) {
       auto& dst_vec = rep_.resolved_indirect[site.from_nk.addr];
       for (VA tva : tset.targets) {
@@ -552,6 +560,44 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
     llvm::BasicBlock* bb = site.bb;
     llvm::CallInst* jcall = site.call;
     llvm::Value* target_val = site.target_expr ? site.target_expr : jcall->getArgOperand(0);
+
+    auto emit_case_transfer = [&](llvm::BasicBlock* target_bb, VA tgt_va, llvm::IRBuilder<>& cb) {
+      if (site.is_call_xfer) {
+        SymVal case_sv{llvm::ConstantInt::get(iptr_ty, tgt_va), llvm::APInt(ptr_bits_, tgt_va)};
+        ExecStep cs;
+        cs.dst_bb = target_bb;
+        cs.st = site.st;
+        handle_control_transfer(cs, case_sv, /*is_call=*/true, site.from_nk, cb);
+      } else {
+        enqueue_target(site.from_nk, tgt_va, site.st, cb);
+      }
+    };
+
+    if (site.parent_sw != nullptr) {
+      // Closing an open SwitchInst default block: add any newly discovered cases onto the
+      // existing switch and replace the default block body with a closed `ret 0`.
+      for (VA tgt_va : tset.targets) {
+        if (!site.forced_cases.insert(tgt_va).second) continue;
+        std::string cname =
+            (site.base_bb_name.empty() ? bb->getName().str() : site.base_bb_name) + ".case_" + std::to_string(tgt_va);
+        llvm::BasicBlock* case_bb = llvm::BasicBlock::Create(*ctx_, cname, out_fn_);
+        node_fork_bbs_[site.from_nk].push_back(case_bb);
+        llvm::IRBuilder<> cb(case_bb);
+        emit_case_transfer(case_bb, tgt_va, cb);
+        site.parent_sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
+      }
+      while (!bb->empty()) {
+        llvm::Instruction* last = &bb->back();
+        if (!last->getType()->isVoidTy()) {
+          last->replaceAllUsesWith(llvm::PoisonValue::get(last->getType()));
+        }
+        last->eraseFromParent();
+      }
+      llvm::IRBuilder<> dfb(bb);
+      dfb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
+      expanded = true;
+      continue;
+    }
 
     if (site.is_tail_call) {
       if (rep_.external_calls > 0) --rep_.external_calls;
@@ -569,18 +615,6 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
       if (auto* term = bb->getTerminator()) term->eraseFromParent();
       jcall->eraseFromParent();
     }
-
-    auto emit_case_transfer = [&](llvm::BasicBlock* target_bb, VA tgt_va, llvm::IRBuilder<>& cb) {
-      if (site.is_call_xfer) {
-        SymVal case_sv{llvm::ConstantInt::get(iptr_ty, tgt_va), llvm::APInt(ptr_bits_, tgt_va)};
-        ExecStep cs;
-        cs.dst_bb = target_bb;
-        cs.st = site.st;
-        handle_control_transfer(cs, case_sv, /*is_call=*/true, site.from_nk, cb);
-      } else {
-        enqueue_target(site.from_nk, tgt_va, site.st, cb);
-      }
-    };
 
     if (tset.targets.size() == 1) {
       llvm::IRBuilder<> sb(bb);
