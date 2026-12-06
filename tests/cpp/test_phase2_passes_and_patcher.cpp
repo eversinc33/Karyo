@@ -1270,3 +1270,352 @@ bb_140001020:
   EXPECT_TRUE(saw_synth_indep) << out_ir;
   EXPECT_TRUE(saw_phi) << out_ir;
 }
+
+namespace {
+
+std::vector<uint8_t> build_pe32_for_patch(const std::vector<uint8_t>& text_code) {
+  std::vector<uint8_t> pe(0x1000, 0);
+  auto write_u16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+  auto write_u32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  write_u32(0x3C, 0x80);
+
+  size_t nt = 0x80;
+  pe[nt + 0] = 'P';
+  pe[nt + 1] = 'E';
+  size_t coff = nt + 4;
+  write_u16(coff + 0, 0x014C);   // IMAGE_FILE_MACHINE_I386
+  write_u16(coff + 2, 1);        // NumberOfSections
+  write_u16(coff + 16, 0xE0);    // SizeOfOptionalHeader (PE32)
+  write_u16(coff + 18, 0x0102);  // EXECUTABLE_IMAGE | 32BIT_MACHINE
+
+  size_t opt = coff + 20;
+  write_u16(opt + 0, 0x010B);       // PE32 magic
+  write_u32(opt + 16, 0x1000);      // AddressOfEntryPoint
+  write_u32(opt + 28, 0x00400000);  // ImageBase
+  write_u32(opt + 32, 0x1000);      // SectionAlignment
+  write_u32(opt + 36, 0x200);       // FileAlignment
+  write_u16(opt + 40, 6);
+  write_u16(opt + 48, 6);
+  write_u32(opt + 56, 0x2000);  // SizeOfImage
+  write_u32(opt + 60, 0x200);   // SizeOfHeaders
+  write_u16(opt + 68, 3);       // Subsystem = CUI
+  write_u32(opt + 92, 16);      // NumberOfRvaAndSizes
+
+  size_t sec = opt + 0xE0;
+  std::memcpy(pe.data() + sec, ".text", 5);
+  write_u32(sec + 8, 0x400);
+  write_u32(sec + 12, 0x1000);
+  write_u32(sec + 16, 0x400);
+  write_u32(sec + 20, 0x200);
+  write_u32(sec + 36, 0x60000020);
+
+  std::memcpy(pe.data() + 0x200, text_code.data(), std::min<size_t>(0x400, text_code.size()));
+  return pe;
+}
+
+std::vector<uint8_t> build_amd64_coff_with_pdata(const std::vector<std::array<uint32_t, 3>>& pdata_entries) {
+  // Minimal AMD64 COFF object with .text (1 byte `ret`) and .pdata (12 bytes per entry).
+  constexpr uint32_t kCoffHdrSize = 20;
+  constexpr uint32_t kSecHdrSize = 40;
+  constexpr uint32_t kTextOff = kCoffHdrSize + 2 * kSecHdrSize;
+  constexpr uint32_t kTextSize = 1;
+  constexpr uint32_t kPdataOff = kTextOff + 4;
+  const uint32_t pdata_size = static_cast<uint32_t>(pdata_entries.size() * 12);
+  const uint32_t sym_off = kPdataOff + pdata_size;
+
+  std::vector<uint8_t> obj(sym_off + 4, 0);  // +4 for empty string table size field
+  auto write_u16 = [&](size_t off, uint16_t v) { std::memcpy(obj.data() + off, &v, 2); };
+  auto write_u32 = [&](size_t off, uint32_t v) { std::memcpy(obj.data() + off, &v, 4); };
+
+  // COFF File Header
+  write_u16(0, 0x8664);   // Machine = AMD64
+  write_u16(2, 2);        // NumberOfSections = 2
+  write_u32(8, sym_off);  // PointerToSymbolTable
+  write_u32(12, 0);       // NumberOfSymbols = 0
+
+  // Section 1: .text
+  size_t s1 = kCoffHdrSize;
+  std::memcpy(obj.data() + s1, ".text", 5);
+  write_u32(s1 + 16, kTextSize);
+  write_u32(s1 + 20, kTextOff);
+  write_u32(s1 + 36, 0x60000020);  // CNT_CODE | MEM_EXECUTE | MEM_READ
+
+  // Section 2: .pdata
+  size_t s2 = kCoffHdrSize + kSecHdrSize;
+  std::memcpy(obj.data() + s2, ".pdata", 6);
+  write_u32(s2 + 16, pdata_size);
+  write_u32(s2 + 20, kPdataOff);
+  write_u32(s2 + 36, 0x40000040);  // CNT_INITIALIZED_DATA | MEM_READ
+
+  obj[kTextOff] = 0xC3;  // ret
+  for (size_t i = 0; i < pdata_entries.size(); ++i) {
+    write_u32(kPdataOff + i * 12 + 0, pdata_entries[i][0]);
+    write_u32(kPdataOff + i * 12 + 4, pdata_entries[i][1]);
+    write_u32(kPdataOff + i * 12 + 8, pdata_entries[i][2]);
+  }
+  write_u32(sym_off, 4);  // COFF string table size = 4 (empty)
+  return obj;
+}
+
+}  // namespace
+
+TEST(Phase2PatcherTest, Rel32DisplacementOutOfRangeThrows) {
+  // 1. x86-32 raw state shim with target > INT32_MAX away must throw instead of wrapping.
+  EXPECT_THROW(karyo::PEPatcher::build_raw_state_shim(karyo::Arch::X86, 0x00401000ULL, 0x90401000ULL),
+               std::runtime_error);
+
+  // 2. x86-32 IMAGE_REL_I386_REL32 relocation out of signed 32-bit range must throw.
+  {
+    std::vector<uint8_t> text(0x40, 0x90);
+    text[0] = 0xC3;
+    auto pe32 = build_pe32_for_patch(text);
+    const char* ir32 = R"(
+declare i32 @far_callee()
+define i32 @caller32() {
+entry:
+  %r = call i32 @far_callee()
+  ret i32 %r
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir32, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(mod, nullptr);
+    karyo::FunctionPatchSpec spec;
+    spec.original_va = 0x00401000ULL;
+    spec.symbol_name = "caller32";
+    spec.coff_object = mod->emit_coff_object();
+    std::unordered_map<std::string, karyo::VA> extra_syms = {{"far_callee", 0x90000000ULL}};
+    EXPECT_THROW(karyo::PEPatcher::patch_pe_to_memory(pe32, {spec}, extra_syms), std::runtime_error);
+  }
+
+  // 3. x64 import_rewrites (both E8 call rel32 and FF 25 jmp [rip+disp32]) out of rel32 range must throw.
+  {
+    std::vector<uint8_t> pe(0x1000, 0);
+    auto write_u16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+    auto write_u32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+    auto write_u64 = [&](size_t off, uint64_t v) { std::memcpy(pe.data() + off, &v, 8); };
+
+    pe[0] = 'M';
+    pe[1] = 'Z';
+    write_u32(0x3C, 0x80);
+    size_t nt = 0x80;
+    pe[nt] = 'P';
+    pe[nt + 1] = 'E';
+    size_t coff = nt + 4;
+    write_u16(coff + 0, 0x8664);
+    write_u16(coff + 2, 2);  // .text + .far
+    write_u16(coff + 16, 0xF0);
+    write_u16(coff + 18, 0x0022);
+
+    size_t opt = coff + 20;
+    write_u16(opt + 0, 0x020B);
+    write_u32(opt + 16, 0x1000);
+    write_u64(opt + 24, 0x140000000ULL);
+    write_u32(opt + 32, 0x1000);
+    write_u32(opt + 36, 0x200);
+    write_u16(opt + 40, 6);
+    write_u16(opt + 48, 6);
+    write_u32(opt + 56, 0x80003000U);  // SizeOfImage > 2GB
+    write_u32(opt + 60, 0x200);
+    write_u16(opt + 68, 3);
+    write_u32(opt + 108, 16);
+
+    size_t s1 = opt + 0xF0;
+    std::memcpy(pe.data() + s1, ".text", 5);
+    write_u32(s1 + 8, 0x200);
+    write_u32(s1 + 12, 0x1000);
+    write_u32(s1 + 16, 0x200);
+    write_u32(s1 + 20, 0x200);
+    write_u32(s1 + 36, 0x60000020);
+
+    size_t s2 = s1 + 40;
+    std::memcpy(pe.data() + s2, ".far", 4);
+    write_u32(s2 + 8, 0x200);
+    write_u32(s2 + 12, 0x80002000U);  // > 2GB away from .text!
+    write_u32(s2 + 16, 0x200);
+    write_u32(s2 + 20, 0x400);
+    write_u32(s2 + 36, 0x40000040);
+
+    // At 0x140001000: `call rel32` (0xE8); at 0x140001010: `nop` (triggers FF 25 disp32).
+    pe[0x200] = 0xE8;
+    pe[0x210] = 0x90;
+
+    karyo::PatchExtras ex_call;
+    ex_call.add_imports["KERNEL32.dll"] = {"GetTickCount"};
+    ex_call.import_rewrites[0x140001000ULL] = "GetTickCount";
+    EXPECT_THROW(karyo::PEPatcher::patch_pe_to_memory(pe, {}, {}, {}, ex_call), std::runtime_error);
+
+    karyo::PatchExtras ex_jmp;
+    ex_jmp.add_imports["KERNEL32.dll"] = {"GetTickCount"};
+    ex_jmp.import_rewrites[0x140001010ULL] = "GetTickCount";
+    EXPECT_THROW(karyo::PEPatcher::patch_pe_to_memory(pe, {}, {}, {}, ex_jmp), std::runtime_error);
+  }
+}
+
+TEST(Phase2PatcherTest, SameNamedImportsFromDifferentDllsResolveDistinctly) {
+  std::vector<uint8_t> text(0x40, 0x90);
+  text[0x00] = 0xE8;  // call rel32 at 0x140001000
+  text[0x10] = 0xE8;  // call rel32 at 0x140001010
+  auto pe_bytes = build_pe64_for_patch(text);
+
+  karyo::PatchExtras extras;
+  extras.add_imports["DLL_A.dll"] = {"SharedApi"};
+  extras.add_imports["DLL_B.dll"] = {"SharedApi"};
+  extras.import_rewrites[0x140001000ULL] = "DLL_A.dll!SharedApi";
+  extras.import_rewrites[0x140001010ULL] = "DLL_B.dll!SharedApi";
+
+  auto [rep, patched_bytes] = karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {}, {}, {}, extras);
+  ASSERT_EQ(rep.import_rewrites_applied, 2u);
+  ASSERT_TRUE(rep.import_iat_vas.contains("DLL_A.dll!SharedApi"));
+  ASSERT_TRUE(rep.import_iat_vas.contains("DLL_B.dll!SharedApi"));
+  ASSERT_TRUE(rep.import_thunk_vas.contains("DLL_A.dll!SharedApi"));
+  ASSERT_TRUE(rep.import_thunk_vas.contains("DLL_B.dll!SharedApi"));
+  EXPECT_NE(rep.import_iat_vas.at("DLL_A.dll!SharedApi"), rep.import_iat_vas.at("DLL_B.dll!SharedApi"));
+  EXPECT_NE(rep.import_thunk_vas.at("DLL_A.dll!SharedApi"), rep.import_thunk_vas.at("DLL_B.dll!SharedApi"));
+
+  auto img = karyo::PEImage::load_bytes(patched_bytes, "dual_dll.exe");
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  auto call_a = dis.decode_one(img->base_overlay(), 0x140001000ULL);
+  auto call_b = dis.decode_one(img->base_overlay(), 0x140001010ULL);
+  ASSERT_TRUE(call_a && call_a->direct_target.has_value());
+  ASSERT_TRUE(call_b && call_b->direct_target.has_value());
+  EXPECT_EQ(*call_a->direct_target, rep.import_thunk_vas.at("DLL_A.dll!SharedApi"));
+  EXPECT_EQ(*call_b->direct_target, rep.import_thunk_vas.at("DLL_B.dll!SharedApi"));
+
+  // Ambiguous bare name across two DLLs must be rejected instead of silently picking one.
+  karyo::PatchExtras ambig_extras;
+  ambig_extras.add_imports["DLL_A.dll"] = {"SharedApi"};
+  ambig_extras.add_imports["DLL_B.dll"] = {"SharedApi"};
+  ambig_extras.import_rewrites[0x140001000ULL] = "SharedApi";
+  EXPECT_THROW(karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {}, {}, {}, ambig_extras), std::runtime_error);
+}
+
+TEST(Phase2PatcherTest, ImportDirectoryCopyHonorsDirectorySize) {
+  // Build a PE64 with .text (RVA 0x1000) and .idata (RVA 0x2000).
+  // .idata has 1 import descriptor (20 bytes) at offset 0, followed IMMEDIATELY by non-zero
+  // sentinel bytes (0xAA) with NO null terminator; DataDirectory[IMPORT_TABLE].Size is set to 20.
+  std::vector<uint8_t> pe(0x1000, 0);
+  auto write_u16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+  auto write_u32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+  auto write_u64 = [&](size_t off, uint64_t v) { std::memcpy(pe.data() + off, &v, 8); };
+
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  write_u32(0x3C, 0x80);
+  size_t nt = 0x80;
+  pe[nt] = 'P';
+  pe[nt + 1] = 'E';
+  size_t coff = nt + 4;
+  write_u16(coff + 0, 0x8664);
+  write_u16(coff + 2, 2);
+  write_u16(coff + 16, 0xF0);
+  write_u16(coff + 18, 0x0022);
+
+  size_t opt = coff + 20;
+  write_u16(opt + 0, 0x020B);
+  write_u32(opt + 16, 0x1000);
+  write_u64(opt + 24, 0x140000000ULL);
+  write_u32(opt + 32, 0x1000);
+  write_u32(opt + 36, 0x200);
+  write_u16(opt + 40, 6);
+  write_u16(opt + 48, 6);
+  write_u32(opt + 56, 0x3000);
+  write_u32(opt + 60, 0x200);
+  write_u16(opt + 68, 3);
+  write_u32(opt + 108, 16);
+  // DataDirectory[1] = IMPORT_TABLE (at opt + 112 + 8 = opt + 120)
+  write_u32(opt + 120, 0x2000);  // RVA = .idata
+  write_u32(opt + 124, 20);      // Size = exactly 1 descriptor (no null terminator)
+
+  size_t s1 = opt + 0xF0;
+  std::memcpy(pe.data() + s1, ".text", 5);
+  write_u32(s1 + 8, 0x200);
+  write_u32(s1 + 12, 0x1000);
+  write_u32(s1 + 16, 0x200);
+  write_u32(s1 + 20, 0x200);
+  write_u32(s1 + 36, 0x60000020);
+
+  size_t s2 = s1 + 40;
+  std::memcpy(pe.data() + s2, ".idata", 6);
+  write_u32(s2 + 8, 0x200);
+  write_u32(s2 + 12, 0x2000);
+  write_u32(s2 + 16, 0x200);
+  write_u32(s2 + 20, 0x400);
+  write_u32(s2 + 36, 0xC0000040);
+
+  pe[0x200] = 0xC3;
+  // Populate 1 descriptor at file offset 0x400 (RVA 0x2000)
+  // ILT @ 0x2080, Name @ 0x20A0 ("KERNEL32.dll"), IAT @ 0x2090, IBN @ 0x20C0 ("ExitProcess")
+  write_u32(0x400 + 0, 0x2080);   // OriginalFirstThunk
+  write_u32(0x400 + 12, 0x20A0);  // Name RVA
+  write_u32(0x400 + 16, 0x2090);  // FirstThunk
+  // Fill bytes [0x414 .. 0x480) with non-zero 0xAA sentinel (missing null terminator!)
+  std::memset(pe.data() + 0x414, 0xAA, 0x6C);
+  write_u64(0x480, 0x20C0);  // ILT[0]
+  write_u64(0x490, 0x20C0);  // IAT[0]
+  std::memcpy(pe.data() + 0x4A0, "KERNEL32.dll", 13);
+  std::memcpy(pe.data() + 0x4C2, "ExitProcess", 12);
+
+  karyo::PatchExtras extras;
+  extras.add_imports["USER32.dll"] = {"MessageBoxA"};
+
+  auto [rep, patched_bytes] = karyo::PEPatcher::patch_pe_to_memory(pe, {}, {}, {}, extras);
+  ASSERT_TRUE(rep.import_iat_vas.contains("MessageBoxA"));
+
+  // Check the output PE's IMPORT_TABLE DataDirectory size: must be exactly (1 old + 1 new + 1 null) * 20 = 60 bytes!
+  uint32_t out_nt = 0;
+  std::memcpy(&out_nt, patched_bytes.data() + 0x3C, 4);
+  uint32_t out_imp_size = 0;
+  std::memcpy(&out_imp_size, patched_bytes.data() + out_nt + 4 + 20 + 124, 4);
+  EXPECT_EQ(out_imp_size, 60u);
+}
+
+TEST(Phase2PatcherTest, RelocsStrippedWithDynamicBaseAndNewRelocsFailsClosed) {
+  std::vector<uint8_t> text(0x40, 0x90);
+  text[0] = 0xC3;
+  auto pe_bytes = build_pe64_for_patch(text);
+
+  // Set RELOCS_STRIPPED (0x0001) in COFF Characteristics AND DYNAMIC_BASE (0x0040) in DllCharacteristics.
+  constexpr size_t kCoff = 0x84;
+  constexpr size_t kOpt = kCoff + 20;
+  uint16_t chars = 0x0023;      // RELOCS_STRIPPED | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+  uint16_t dll_chars = 0x0040;  // DYNAMIC_BASE
+  std::memcpy(pe_bytes.data() + kCoff + 18, &chars, 2);
+  std::memcpy(pe_bytes.data() + kOpt + 70, &dll_chars, 2);
+
+  // Emit a COFF object with an absolute ADDR64 relocation (pointer to global data) so new_base_relocs is non-empty.
+  const char* ir = R"(
+@g_val = internal global i64 42, align 8
+@g_ptr = internal constant ptr @g_val, align 8
+define i64 @read_via_ptr() {
+entry:
+  %p = load ptr, ptr @g_ptr, align 8
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  karyo::FunctionPatchSpec spec;
+  spec.original_va = 0x140001000ULL;
+  spec.symbol_name = "read_via_ptr";
+  spec.coff_object = mod->emit_coff_object();
+
+  EXPECT_THROW(karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {spec}), std::runtime_error);
+}
+
+TEST(Phase2PatcherTest, OverlappingGeneratedPdataRangesRejected) {
+  std::vector<uint8_t> text(0x40, 0x90);
+  text[0] = 0xC3;
+  auto pe_bytes = build_pe64_for_patch(text);
+
+  // Two overlapping RUNTIME_FUNCTION ranges with distinct BeginAddress: [0x1000, 0x1040) and [0x1020, 0x1060).
+  auto bad_coff = build_amd64_coff_with_pdata({{0x1000, 0x1040, 0x1080}, {0x1020, 0x1060, 0x1080}});
+  karyo::FunctionPatchSpec spec;
+  spec.original_va = 0x140001000ULL;
+  spec.coff_object = bad_coff;
+
+  EXPECT_THROW(karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {spec}), std::runtime_error);
+}
