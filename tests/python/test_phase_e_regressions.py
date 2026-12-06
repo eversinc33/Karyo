@@ -742,6 +742,52 @@ dead:
     assert eq.equivalent, f"Odd-affine modular inverse broke Z3 equivalence:\n{ir_opt.text}"
 
 
+def test_mba_simplify_finite_set_phi_bit_invariant():
+    """Finite-set lattice propagation proves loop-carried bit invariants that single-constant SCCP drops to Top."""
+    # Positive case: PHI alternates between two distinct ODD constants (8266150012069388975 and -7830945847490261643),
+    # with an unreachable EVEN select arm gated on `trunc %phi to i1`. Bit 0 is provably 1 on all iterations!
+    ir_odd = """
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
+
+define i64 @odd_loop_invariant(i64 %n, i64 %flag) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %state = phi i64 [ 8266150012069388975, %entry ], [ %state.next, %loop ]
+  %bit1 = trunc i64 %state to i1
+  %s0 = select i1 %bit1, i64 8266150012069388975, i64 -5928736942442743234
+  %cond = icmp eq i64 %i, %flag
+  %state.next = select i1 %cond, i64 -7830945847490261643, i64 %s0
+  %lsb = and i64 %state, 1
+  %i.next = add i64 %i, 1
+  %done = icmp uge i64 %i.next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret i64 %lsb
+}
+"""
+    mod_odd = karyo.module_from_ir(ir_odd, arch="x86_64", entry_va=0x140001000)
+    mod_odd.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,dce,adce,simplifycfg)")
+    ok, err = mod_odd.verify()
+    assert ok, err
+    assert "ret i64 1" in mod_odd.text, f"Expected loop-carried odd invariant to fold ret to 1:\n{mod_odd.text}"
+    assert "-5928736942442743234" not in mod_odd.text, f"Dead even arm should vanish:\n{mod_odd.text}"
+
+    # Negative soundness case: if the alternate constant is EVEN (-7830945847490261642), bit 0 is NOT invariant!
+    ir_even = ir_odd.replace("-7830945847490261643", "-7830945847490261642")
+    mod_even = karyo.module_from_ir(ir_even, arch="x86_64", entry_va=0x140001000)
+    mod_even.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,dce,adce,simplifycfg)")
+    ok, err = mod_even.verify()
+    assert ok, err
+    assert "ret i64 1" not in mod_even.text, f"Soundness violation: folded non-invariant bit 0:\n{mod_even.text}"
+    assert "-5928736942442743234" in mod_even.text, f"Reachable even arm must be preserved:\n{mod_even.text}"
+
+
+
 
 
 
