@@ -1727,6 +1727,50 @@ uint32_t LiftedModule::simplify_mba() {
     return false;
   };
 
+  auto mod_inverse_odd = [](const llvm::APInt& a) -> llvm::APInt {
+    unsigned bw = a.getBitWidth();
+    llvm::APInt inv(bw, 1);
+    llvm::APInt two(bw, 2);
+    for (unsigned bits = 1; bits < bw; bits *= 2) {
+      inv = inv * (two - a * inv);
+    }
+    return inv;
+  };
+
+  // Match `v == out_x * out_a + out_b (mod 2^w)` with odd `out_a` (a unit in Z/2^wZ).
+  auto match_odd_affine = [](llvm::Value* v, llvm::Value*& out_x, llvm::APInt& out_a, llvm::APInt& out_b) -> bool {
+    if (!v || !v->getType()->isIntegerTy()) return false;
+    unsigned bw = v->getType()->getIntegerBitWidth();
+    if (bw < 2 || bw > 128) return false;
+    llvm::Value* x = nullptr;
+    const llvm::APInt *c = nullptr, *k = nullptr;
+    if (match(v, m_c_Mul(m_Value(x), m_APInt(c))) && c->getLoBits(1).isOne() && !c->isOne()) {
+      out_x = x;
+      out_a = *c;
+      out_b = llvm::APInt::getZero(bw);
+      return true;
+    }
+    if (match(v, m_c_Add(m_c_Mul(m_Value(x), m_APInt(c)), m_APInt(k))) && c->getLoBits(1).isOne()) {
+      out_x = x;
+      out_a = *c;
+      out_b = *k;
+      return true;
+    }
+    if (match(v, m_Sub(m_c_Mul(m_Value(x), m_APInt(c)), m_APInt(k))) && c->getLoBits(1).isOne()) {
+      out_x = x;
+      out_a = *c;
+      out_b = -(*k);
+      return true;
+    }
+    if (match(v, m_Sub(m_APInt(k), m_c_Mul(m_Value(x), m_APInt(c)))) && c->getLoBits(1).isOne()) {
+      out_x = x;
+      out_a = -(*c);
+      out_b = *k;
+      return true;
+    }
+    return false;
+  };
+
   std::deque<llvm::Instruction*> worklist;
   std::unordered_set<llvm::Instruction*> in_wl;
   auto push_inst = [&](llvm::Instruction* inst) {
@@ -1735,6 +1779,22 @@ uint32_t LiftedModule::simplify_mba() {
       unsigned opc = bo->getOpcode();
       if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Xor ||
           opc == llvm::Instruction::Or || opc == llvm::Instruction::And) {
+        if (in_wl.insert(inst).second) {
+          worklist.push_back(inst);
+        }
+      }
+    } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(inst)) {
+      if (ic->isEquality()) {
+        if (in_wl.insert(inst).second) {
+          worklist.push_back(inst);
+        }
+      }
+    } else if (llvm::isa<llvm::SwitchInst>(inst)) {
+      if (in_wl.insert(inst).second) {
+        worklist.push_back(inst);
+      }
+    } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(inst)) {
+      if (tr->getType()->isIntegerTy(1)) {
         if (in_wl.insert(inst).second) {
           worklist.push_back(inst);
         }
@@ -1859,10 +1919,54 @@ uint32_t LiftedModule::simplify_mba() {
       }
     }
 
-    // 4c. ((c - y) & m) -> (((y + ~c) & m) ^ m) when c < 0 (VMProtect NOR/NAND ~add idiom)
-    // and (((z & mask2) + k) & m) -> ((z + k) & m) when ~mask2 = 2^b - 1 and (k & ~mask2) == 0 && (m & ~mask2) == 0
+    // Pattern 4d: Odd-affine modular inverse in equality comparisons, switches, and LSB extraction.
+    // Because any odd constant `a` is a unit in Z/2^wZ:
+    //   (x * a + b) == C  <=>  x == (C - b) * a^{-1}   (exact mod 2^w, no overflow assumptions)
+    //   (x * a) & 1       ==   x & 1
+    if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(I)) {
+      llvm::Value* x = nullptr;
+      llvm::APInt a, b;
+      if (match_odd_affine(sw->getCondition(), x, a, b)) {
+        llvm::APInt inv_a = mod_inverse_odd(a);
+        sw->setCondition(x);
+        for (auto& ci : sw->cases()) {
+          llvm::APInt new_c = (ci.getCaseValue()->getValue() - b) * inv_a;
+          ci.setValue(llvm::ConstantInt::get(*ctx_, new_c));
+        }
+        push_inst(sw);
+        ++total;
+      }
+      continue;
+    }
+
+    if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(I)) {
+      if (ic->isEquality() && ic->getOperand(0)->getType()->isIntegerTy()) {
+        llvm::Value* x = nullptr;
+        llvm::APInt a, b;
+        const llvm::APInt* rhs_c = nullptr;
+        if (match(ic->getOperand(1), m_APInt(rhs_c)) && match_odd_affine(ic->getOperand(0), x, a, b)) {
+          llvm::APInt inv_a = mod_inverse_odd(a);
+          replacement = B.CreateICmp(ic->getPredicate(), x, llvm::ConstantInt::get(x->getType(), (*rhs_c - b) * inv_a));
+        } else if (match(ic->getOperand(0), m_APInt(rhs_c)) && match_odd_affine(ic->getOperand(1), x, a, b)) {
+          llvm::APInt inv_a = mod_inverse_odd(a);
+          replacement = B.CreateICmp(ic->getPredicate(), x, llvm::ConstantInt::get(x->getType(), (*rhs_c - b) * inv_a));
+        }
+      }
+    } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(I)) {
+      if (tr->getType()->isIntegerTy(1)) {
+        llvm::Value* x = nullptr;
+        const llvm::APInt* c = nullptr;
+        if (match(tr->getOperand(0), m_c_Mul(m_Value(x), m_APInt(c))) && c->getLoBits(1).isOne()) {
+          replacement = B.CreateTrunc(x, tr->getType());
+        }
+      }
+    }
+
+    // 4c. ((c - y) & m) -> (((y + ~c) & m) ^ m) when c < 0 (VMProtect NOR/NAND ~add idiom),
+    // (((z & mask2) + k) & m) -> ((z + k) & m) when ~mask2 = 2^b - 1 and (k & ~mask2) == 0 && (m & ~mask2) == 0,
+    // and ((x * c_odd) & 1) -> (x & 1).
     if (!replacement && llvm::isa<llvm::BinaryOperator>(I) && I->getOpcode() == llvm::Instruction::And) {
-      llvm::Value *y = nullptr, *z = nullptr;
+      llvm::Value *y = nullptr, *z = nullptr, *x = nullptr;
       const llvm::APInt *c = nullptr, *m = nullptr, *mask2 = nullptr, *k = nullptr;
       if (match(I, m_And(m_Sub(m_APInt(c), m_Value(y)), m_APInt(m))) && c->isNegative()) {
         llvm::APInt not_c = ~(*c);
@@ -1875,6 +1979,8 @@ uint32_t LiftedModule::simplify_mba() {
           llvm::Value* add_v = B.CreateAdd(z, llvm::ConstantInt::get(I->getType(), *k));
           replacement = B.CreateAnd(add_v, llvm::ConstantInt::get(I->getType(), *m));
         }
+      } else if (match(I, m_c_And(m_c_Mul(m_Value(x), m_APInt(c)), m_SpecificInt(1))) && c->getLoBits(1).isOne()) {
+        replacement = B.CreateAnd(x, llvm::ConstantInt::get(I->getType(), 1));
       }
     }
 
@@ -2306,6 +2412,87 @@ uint32_t LiftedModule::simplify_mba() {
         I->replaceAllUsesWith(replacement);
         I->eraseFromParent();
         ++total;
+      }
+    }
+  }
+
+  // Propagate dominating `{0, 1}` branch/switch conditions (`trunc x to i1`, `icmp eq/ne x, 0/1`)
+  // onto correlated `{0, 1}` values (`x` when known `{0, 1}`, `and x, 1`, `trunc x to i1`) along
+  // dominated single CFG edges.
+  const llvm::DataLayout& dl = mod_->getDataLayout();
+  for (auto& F : *mod_) {
+    if (F.isDeclaration()) continue;
+    llvm::DominatorTree DT(F);
+    auto propagate_bit0_on_edge = [&](llvm::Value* x, bool val, const llvm::BasicBlockEdge& edge) {
+      if (!edge.isSingleEdge() || !x || !x->getType()->isIntegerTy()) return;
+      auto replace_01 = [&](llvm::Value* v01, bool v) {
+        if (!v01 || !v01->getType()->isIntegerTy()) return;
+        llvm::Constant* c = llvm::ConstantInt::get(v01->getType(), v ? 1 : 0);
+        total += llvm::replaceDominatedUsesWith(v01, c, DT, edge);
+      };
+      unsigned xbw = x->getType()->getIntegerBitWidth();
+      if (xbw == 1 || llvm::computeKnownBits(x, dl).countMinLeadingZeros() >= xbw - 1) {
+        replace_01(x, val);
+      }
+      llvm::SmallVector<llvm::User*, 8> x_users(x->users().begin(), x->users().end());
+      for (llvm::User* u : x_users) {
+        if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(u); bo && bo->getOpcode() == llvm::Instruction::And) {
+          if (match(bo, m_c_And(m_Specific(x), m_SpecificInt(1)))) {
+            replace_01(bo, val);
+          }
+        } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(u); tr && tr->getType()->isIntegerTy(1)) {
+          replace_01(tr, val);
+        }
+      }
+    };
+
+    auto propagate_bool_on_edge = [&](llvm::Value* cond, bool is_true, const llvm::BasicBlockEdge& edge) {
+      if (!edge.isSingleEdge()) return;
+      propagate_bit0_on_edge(cond, is_true, edge);
+      if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(cond)) {
+        propagate_bit0_on_edge(tr->getOperand(0), is_true, edge);
+      } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(cond); ic && ic->isEquality()) {
+        llvm::Value* x = nullptr;
+        const llvm::APInt* c = nullptr;
+        if (match(ic->getOperand(1), m_APInt(c))) {
+          x = ic->getOperand(0);
+        } else if (match(ic->getOperand(0), m_APInt(c))) {
+          x = ic->getOperand(1);
+        }
+        if (x && x->getType()->isIntegerTy()) {
+          unsigned xbw = x->getType()->getIntegerBitWidth();
+          if (xbw > 1 && llvm::computeKnownBits(x, dl).countMinLeadingZeros() >= xbw - 1 &&
+              (c->isZero() || c->isOne())) {
+            bool x_is_one =
+                (ic->getPredicate() == llvm::ICmpInst::ICMP_EQ) ? (c->isOne() == is_true) : (c->isOne() != is_true);
+            propagate_bit0_on_edge(x, x_is_one, edge);
+          }
+        }
+      }
+    };
+
+    for (auto& BB : F) {
+      if (auto* br = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator()); br && br->isConditional()) {
+        if (br->getSuccessor(0) != br->getSuccessor(1)) {
+          propagate_bool_on_edge(br->getCondition(), true, llvm::BasicBlockEdge(&BB, br->getSuccessor(0)));
+          propagate_bool_on_edge(br->getCondition(), false, llvm::BasicBlockEdge(&BB, br->getSuccessor(1)));
+        }
+      } else if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(BB.getTerminator());
+                 sw && sw->getCondition()->getType()->isIntegerTy()) {
+        llvm::Value* sw_c = sw->getCondition();
+        unsigned bw = sw_c->getType()->getIntegerBitWidth();
+        if (bw == 1) {
+          for (const auto& ci : sw->cases()) {
+            propagate_bool_on_edge(sw_c, ci.getCaseValue()->isOne(), llvm::BasicBlockEdge(&BB, ci.getCaseSuccessor()));
+          }
+        } else if (llvm::computeKnownBits(sw_c, dl).countMinLeadingZeros() >= bw - 1) {
+          for (const auto& ci : sw->cases()) {
+            if (ci.getCaseValue()->isZero() || ci.getCaseValue()->isOne()) {
+              propagate_bit0_on_edge(sw_c, ci.getCaseValue()->isOne(),
+                                     llvm::BasicBlockEdge(&BB, ci.getCaseSuccessor()));
+            }
+          }
+        }
       }
     }
   }

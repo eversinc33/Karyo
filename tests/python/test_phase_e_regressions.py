@@ -683,5 +683,65 @@ def test_concolic_local_frame_negative_stack_const_and_full_top_sizing(tmp_path)
     assert diff.passed, f"Unicorn parity failed:\n{diff.results}\nIR:\n{res.ir.text}"
 
 
+def test_mba_simplify_odd_affine_modular_inverse_icmp_switch_and_lsb():
+    """Odd-affine modular inverse simplifies icmp eq/ne, switch conditions, and odd-mul LSB extraction."""
+    odd_k = -2662801631726918529
+    add_k = 1234567
+    target_u64 = (42 * odd_k + add_k) & ((1 << 64) - 1)
+    target_i64 = target_u64 - (1 << 64) if target_u64 >= (1 << 63) else target_u64
+    ir_text = f"""
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
+
+define i64 @odd_affine_test(i64 %x, i64 %y) {{
+entry:
+  %bit = and i64 %x, 1
+  ; Switch on odd-affine transform of a {{0, 1}} bit: bit * (-170267) + 5372393146
+  %m0 = mul i64 %bit, -170267
+  %sw_cond = add i64 %m0, 5372393146
+  switch i64 %sw_cond, label %dead [
+    i64 5372393146, label %arm0
+    i64 5372222879, label %arm1
+  ]
+
+arm0:
+  ; (y * odd + K) == (42 * odd + K) <=> y == 42
+  %my = mul i64 %y, {odd_k}
+  %ay = add i64 %my, {add_k}
+  %eq = icmp eq i64 %ay, {target_i64}
+  ; (y * odd) & 1 == y & 1
+  %lsb = and i64 %my, 1
+  %r0 = select i1 %eq, i64 100, i64 %lsb
+  ret i64 %r0
+
+arm1:
+  ; On arm1, bit == 1, so (bit * odd) & 1 must simplify to 1 via GVN/CVP after switch unwrapping!
+  %m1 = mul i64 %bit, {odd_k}
+  %b1 = and i64 %m1, 1
+  %r1 = add i64 %b1, 200
+  ret i64 %r1
+
+dead:
+  ret i64 999
+}}
+"""
+    ir_orig = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    ir_opt = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    ir_opt.run_passes(
+        "mba_simplify,function(instcombine<no-verify-fixpoint>,simplifycfg,gvn,correlated-propagation,instcombine<no-verify-fixpoint>,simplifycfg,dce)"
+    )
+    ok, err = ir_opt.verify()
+    assert ok, err
+
+    assert "mul i64" not in ir_opt.text, f"Expected all odd-affine multiplies eliminated:\n{ir_opt.text}"
+    assert "icmp eq i64 %y, 42" in ir_opt.text, f"Expected modular inverse to recover y == 42:\n{ir_opt.text}"
+    assert "201" in ir_opt.text and "200" not in ir_opt.text, (
+        f"Expected dominating bit == 1 to fold arm1 to constant 201:\n{ir_opt.text}"
+    )
+    eq = karyo.z3.verify_equiv(ir_orig, ir_opt)
+    assert eq.equivalent, f"Odd-affine modular inverse broke Z3 equivalence:\n{ir_opt.text}"
+
+
+
 
 
