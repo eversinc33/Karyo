@@ -711,6 +711,7 @@ class ExplorerSession {
         ptr_bytes_(arch_ptr_size(image.arch())),
         ptr_bits_(arch_ptr_size(image.arch()) * 8),
         block_cache_(&shared_block_cache) {
+    opts_.normalize_for_arch(arch_);
     opts_.resume_session.reset();
     opts_.resume_module.reset();
     init_registers();
@@ -733,6 +734,7 @@ class ExplorerSession {
     }
 
     raw_lm_ = std::make_unique<LiftedModule>(arch_, fname_, opts_.entry_va);
+    raw_lm_->set_image_bounds(image_lo_, image_hi_);
     ctx_ = &raw_lm_->context();
     mod_ = &raw_lm_->module();
 
@@ -1756,11 +1758,10 @@ class ExplorerSession {
     populate_iat_bindings(image_, synth_imports_, iat_imports_);
 
     image_lo_ = image_.image_base();
-    image_hi_ = image_lo_;
+    image_hi_ = image_.image_end();
     for (const auto& sec : image_.sections()) {
       uint64_t end = sec.va + std::max<uint64_t>(sec.virtual_size, sec.raw_size);
       end = (end + 0xFFFULL) & ~0xFFFULL;
-      if (end > image_hi_) image_hi_ = end;
       if (has_perm(sec.perm, MemPerm::Exec)) {
         exec_ranges_.emplace_back(sec.va, end);
       }
@@ -2361,10 +2362,18 @@ class ExplorerSession {
       if (term) break;
     }
 
-    // Intra-block dead-flag & dead-unique elimination (conservatively keeps all flags live at exit
-    // unless block ends in `ret`)
+    // Intra-block dead-flag & dead-unique elimination.
+    // In VMs, `push reg; ret` dispatches to another handler expecting flags preserved unless
+    // overwritten, so conservatively assume flags are live at block exit.
     if (!cb.insns.empty()) {
-      eliminate_dead_block_temps(cb);
+      std::vector<PCodeInsn*> pcode_insns;
+      pcode_insns.reserve(cb.insns.size());
+      for (auto& ci : cb.insns) {
+        if (ci.special == SpecialInsnKind::None) {
+          pcode_insns.push_back(&ci.pcode);
+        }
+      }
+      eliminate_dead_pcode_ops(pcode_insns, flag_sleigh_offsets_, /*flags_live_at_exit=*/true);
       for (const auto& ci : cb.insns) {
         for (const auto& op : ci.pcode.ops) {
           auto opc = static_cast<ghidra::OpCode>(op.opcode);
@@ -2379,108 +2388,6 @@ class ExplorerSession {
     }
 
     return *block_cache_->emplace(start_va, std::move(cb_ptr)).first->second;
-  }
-
-  void eliminate_dead_block_temps(CachedBlock& cb) {
-    struct FlatRef {
-      size_t insn_i;
-      size_t op_i;
-      PCodeOp* op;
-    };
-    std::vector<FlatRef> flat;
-    for (size_t i = 0; i < cb.insns.size(); ++i) {
-      if (cb.insns[i].special != SpecialInsnKind::None) continue;
-      for (size_t j = 0; j < cb.insns[i].pcode.ops.size(); ++j) {
-        flat.push_back({i, j, &cb.insns[i].pcode.ops[j]});
-      }
-    }
-    if (flat.empty()) return;
-
-    // Note: in VMs, `push reg; ret` dispatches to another handler expecting flags preserved unless
-    // overwritten, so ALWAYS assume flags are live at block exit (`live_flags = flag_sleigh_offsets_`)
-    // and only prune overwritten intra-block flags and dead Unique temporaries!
-    std::unordered_set<uint64_t> live_flags = flag_sleigh_offsets_;
-    std::unordered_set<uint64_t> live_uniques;
-    std::vector<bool> keep(flat.size(), true);
-
-    auto is_pure = [](uint32_t opc) {
-      switch (static_cast<ghidra::OpCode>(opc)) {
-        case ghidra::CPUI_STORE:
-        case ghidra::CPUI_BRANCH:
-        case ghidra::CPUI_CBRANCH:
-        case ghidra::CPUI_BRANCHIND:
-        case ghidra::CPUI_CALL:
-        case ghidra::CPUI_CALLIND:
-        case ghidra::CPUI_CALLOTHER:
-        case ghidra::CPUI_RETURN:
-          return false;
-        default:
-          return true;
-      }
-    };
-
-    for (int k = static_cast<int>(flat.size()) - 1; k >= 0; --k) {
-      const PCodeOp& op = *flat[k].op;
-      // Note: intra-instruction CBRANCH/BRANCH inside an instruction (like CMOVcc or lock cmpxchg)
-      // means linear backward liveness across intra-branches could kill a def on one arm; guard against
-      // killing flags/uniques inside instructions that contain intra-instruction branches!
-      const auto& host_ops = cb.insns[flat[k].insn_i].pcode.ops;
-      bool has_intra_br = false;
-      for (const auto& hop : host_ops) {
-        auto hopc = static_cast<ghidra::OpCode>(hop.opcode);
-        if ((hopc == ghidra::CPUI_BRANCH || hopc == ghidra::CPUI_CBRANCH) && !hop.inputs.empty() &&
-            hop.inputs[0].space == VarnodeSpace::Const) {
-          has_intra_br = true;
-          break;
-        }
-      }
-
-      bool dead = false;
-      if (!has_intra_br && is_pure(op.opcode) && op.output.has_value()) {
-        const auto& out = *op.output;
-        if (out.space == VarnodeSpace::Register && flag_sleigh_offsets_.contains(out.offset)) {
-          if (!live_flags.contains(out.offset)) {
-            dead = true;
-          } else {
-            live_flags.erase(out.offset);
-          }
-        } else if (out.space == VarnodeSpace::Unique) {
-          if (!live_uniques.contains(out.offset)) {
-            dead = true;
-          } else {
-            live_uniques.erase(out.offset);
-          }
-        }
-      }
-
-      if (dead) {
-        keep[k] = false;
-        continue;
-      }
-
-      if (has_intra_br) {
-        live_flags.insert(flag_sleigh_offsets_.begin(), flag_sleigh_offsets_.end());
-      }
-      for (const auto& inp : op.inputs) {
-        if (inp.space == VarnodeSpace::Register && flag_sleigh_offsets_.contains(inp.offset)) {
-          live_flags.insert(inp.offset);
-        } else if (inp.space == VarnodeSpace::Unique) {
-          live_uniques.insert(inp.offset);
-        }
-      }
-    }
-
-    for (size_t i = 0; i < cb.insns.size(); ++i) {
-      if (cb.insns[i].special != SpecialInsnKind::None) continue;
-      std::vector<PCodeOp> filtered;
-      filtered.reserve(cb.insns[i].pcode.ops.size());
-      for (size_t k = 0; k < flat.size(); ++k) {
-        if (flat[k].insn_i == i && keep[k]) {
-          filtered.push_back(std::move(*flat[k].op));
-        }
-      }
-      cb.insns[i].pcode.ops = std::move(filtered);
-    }
   }
 
   int find_arena_index(VA va, uint32_t sz) const {
@@ -7293,6 +7200,14 @@ void ConcolicExplorer::clear_cache() {
 
 size_t ConcolicExplorer::cached_block_count() const {
   return impl_->block_cache.size();
+}
+
+void ConcolicOptions::normalize_for_arch(Arch arch) {
+  if (arch != Arch::X86) return;
+  if (stack_base == kDefaultStackBase64) stack_base = kDefaultStackBase32;
+  if (stack_top == kDefaultStackTop64) stack_top = kDefaultStackTop32;
+  if (sentinel_va == kDefaultSentinelVa64) sentinel_va = kDefaultSentinelVa32;
+  if (teb_base == kDefaultTebBase64) teb_base = kDefaultTebBase32;
 }
 
 ConcolicReport ConcolicExplorer::explore(const OverlayMap& overlay, const ConcolicOptions& opts) {

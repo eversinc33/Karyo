@@ -43,6 +43,8 @@
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+
+#include <cctype>
 #include <llvm/Transforms/Utils/Local.h>
 
 #include <algorithm>
@@ -324,6 +326,35 @@ LiftedModule::~LiftedModule() = default;
 LiftedModule::LiftedModule(LiftedModule&&) noexcept = default;
 LiftedModule& LiftedModule::operator=(LiftedModule&&) noexcept = default;
 
+void LiftedModule::set_image_bounds(VA image_base, VA image_end) {
+  image_base_ = image_base;
+  image_end_ = image_end;
+  if (!mod_ || image_end_ <= image_base_) return;
+  if (auto* old = mod_->getNamedMetadata("karyo.image_bounds")) {
+    mod_->eraseNamedMetadata(old);
+  }
+  auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+  auto* nmd = mod_->getOrInsertNamedMetadata("karyo.image_bounds");
+  nmd->addOperand(
+      llvm::MDNode::get(*ctx_, {llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, image_base_)),
+                                llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, image_end_))}));
+}
+
+namespace {
+void restore_image_bounds_from_metadata(const llvm::Module& mod, VA& image_base, VA& image_end) {
+  auto* nmd = mod.getNamedMetadata("karyo.image_bounds");
+  if (!nmd || nmd->getNumOperands() == 0) return;
+  auto* node = nmd->getOperand(0);
+  if (!node || node->getNumOperands() < 2) return;
+  auto* c0 = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(node->getOperand(0));
+  auto* c1 = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(node->getOperand(1));
+  if (c0 && c1 && c1->getZExtValue() > c0->getZExtValue()) {
+    image_base = c0->getZExtValue();
+    image_end = c1->getZExtValue();
+  }
+}
+}  // namespace
+
 llvm::LLVMContext& LiftedModule::context() {
   return *ctx_;
 }
@@ -359,6 +390,7 @@ std::unique_ptr<LiftedModule> LiftedModule::from_bitcode(const std::vector<uint8
     throw std::runtime_error("Failed to parse LLVM bitcode: " + err);
   }
   lm->mod_ = std::move(*parsed);
+  restore_image_bounds_from_metadata(*lm->mod_, lm->image_base_, lm->image_end_);
   for (const auto& F : *lm->mod_) {
     if (!F.isDeclaration()) {
       lm->func_name_ = F.getName().str();
@@ -379,6 +411,7 @@ std::unique_ptr<LiftedModule> LiftedModule::from_ir(const std::string& ir_text, 
     throw std::runtime_error("Failed to parse LLVM IR: " + os.str());
   }
   lm->mod_ = std::move(parsed);
+  restore_image_bounds_from_metadata(*lm->mod_, lm->image_base_, lm->image_end_);
   for (const auto& F : *lm->mod_) {
     if (!F.isDeclaration()) {
       lm->func_name_ = F.getName().str();
@@ -3396,7 +3429,7 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
   auto* ptr0 = llvm::PointerType::get(c, 0);
   auto* i8_ty = llvm::Type::getInt8Ty(c);
   auto try_symbolic_va_ptr = [&](llvm::Value* p) -> llvm::Value* {
-    if (entry_va_ == 0) return nullptr;
+    if (image_end_ <= image_base_ && entry_va_ == 0) return nullptr;
     llvm::Value* int_op = nullptr;
     if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
       int_op = itp->getOperand(0);
@@ -3406,8 +3439,13 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
     auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(int_op);
     if (!ci || ci->getBitWidth() > 64) return nullptr;
     VA va = ci->getZExtValue();
-    // Only symbolize VAs within the same 256 MB image neighborhood as entry_va_ (not TEB/stack/sentinel)
-    if (va < 0x10000ULL || (va & ~0xFFFFFFFULL) != (entry_va_ & ~0xFFFFFFFULL)) return nullptr;
+    if (image_end_ > image_base_) {
+      if (va < image_base_ || va >= image_end_) return nullptr;
+    } else {
+      constexpr uint64_t kFallbackRadius = 1ULL << 28;
+      const uint64_t diff = (va >= entry_va_) ? (va - entry_va_) : (entry_va_ - va);
+      if (va < 0x10000ULL || diff >= kFallbackRadius) return nullptr;
+    }
     std::ostringstream ss;
     ss << "__karyo_va_" << std::hex << va;
     std::string sym = ss.str();
@@ -3541,170 +3579,6 @@ struct RegKeyHash {
   }
 };
 
-// Eliminates dead x86 flag writes (CF, PF, AF, ZF, SF, OF) and dead Unique temps within a block
-PCodeBlock eliminate_dead_flags_in_block(const PCodeBlock& block, const std::unordered_set<uint64_t>& flag_offsets,
-                                         bool block_returns) {
-  // Detect instructions containing intra-instruction control flow (e.g. SHL r, cl; BSF/BSR; CMOVcc; REP*).
-  // A linear backward scan cannot soundly kill flags across conditional/looping intra-instruction paths.
-  std::vector<bool> insn_has_intra_cf(block.insns.size(), false);
-  for (size_t i = 0; i < block.insns.size(); ++i) {
-    for (const auto& op : block.insns[i].ops) {
-      auto opc = static_cast<ghidra::OpCode>(op.opcode);
-      if (opc == ghidra::CPUI_BRANCH || opc == ghidra::CPUI_CBRANCH) {
-        if (!op.inputs.empty() &&
-            (op.inputs[0].space == VarnodeSpace::Const || op.inputs[0].offset == block.insns[i].va ||
-             op.inputs[0].offset == block.insns[i].va + block.insns[i].length)) {
-          insn_has_intra_cf[i] = true;
-          break;
-        }
-      }
-    }
-  }
-
-  // Flatten all ops with instruction boundaries preserved
-  struct FlatOp {
-    size_t insn_idx;
-    size_t op_idx;
-    const PCodeOp* op;
-  };
-  std::vector<FlatOp> flat;
-  for (size_t i = 0; i < block.insns.size(); ++i) {
-    for (size_t j = 0; j < block.insns[i].ops.size(); ++j) {
-      flat.push_back({i, j, &block.insns[i].ops[j]});
-    }
-  }
-
-  std::vector<bool> keep(flat.size(), true);
-
-  // Backward liveness for flag registers and byte-granular Unique temporaries.
-  // At block exit: flags are dead if block returns; otherwise conservatively live.
-  std::unordered_set<uint64_t> live_flags;
-  if (!block_returns) {
-    live_flags = flag_offsets;
-  }
-  std::unordered_set<uint64_t> live_unique_bytes;
-
-  auto is_pure_op = [](uint32_t opc) {
-    switch (static_cast<ghidra::OpCode>(opc)) {
-      case ghidra::CPUI_LOAD:
-      case ghidra::CPUI_STORE:
-      case ghidra::CPUI_BRANCH:
-      case ghidra::CPUI_CBRANCH:
-      case ghidra::CPUI_BRANCHIND:
-      case ghidra::CPUI_CALL:
-      case ghidra::CPUI_CALLIND:
-      case ghidra::CPUI_CALLOTHER:
-      case ghidra::CPUI_RETURN:
-        return false;
-      default:
-        return true;
-    }
-  };
-
-  size_t prev_insn_idx = block.insns.size();
-  for (int idx = static_cast<int>(flat.size()) - 1; idx >= 0; --idx) {
-    const size_t cur_insn = flat[idx].insn_idx;
-    if (cur_insn != prev_insn_idx) {
-      // SLEIGH Unique temporaries are instruction-local.
-      live_unique_bytes.clear();
-      prev_insn_idx = cur_insn;
-    }
-
-    const PCodeOp& op = *flat[idx].op;
-    const auto opc = static_cast<ghidra::OpCode>(op.opcode);
-
-    if (opc == ghidra::CPUI_CALL || opc == ghidra::CPUI_CALLIND || opc == ghidra::CPUI_CALLOTHER) {
-      // Conservatively assume callees and userops may read incoming flags.
-      live_flags.insert(flag_offsets.begin(), flag_offsets.end());
-    }
-
-    bool dead = false;
-    if (!insn_has_intra_cf[cur_insn] && is_pure_op(op.opcode) && op.output.has_value()) {
-      const auto& out = *op.output;
-      if (out.space == VarnodeSpace::Register && flag_offsets.contains(out.offset)) {
-        if (!live_flags.contains(out.offset)) {
-          dead = true;
-        } else {
-          live_flags.erase(out.offset);
-        }
-      } else if (out.space == VarnodeSpace::Unique) {
-        bool any_live = false;
-        for (uint32_t b = 0; b < out.size; ++b) {
-          if (live_unique_bytes.contains(out.offset + b)) {
-            any_live = true;
-            break;
-          }
-        }
-        if (!any_live) {
-          dead = true;
-        } else {
-          for (uint32_t b = 0; b < out.size; ++b) {
-            live_unique_bytes.erase(out.offset + b);
-          }
-        }
-      }
-    }
-
-    if (dead) {
-      keep[idx] = false;
-      continue;
-    }
-
-    // Mark inputs as live
-    for (const auto& in : op.inputs) {
-      if (in.space == VarnodeSpace::Register && flag_offsets.contains(in.offset)) {
-        live_flags.insert(in.offset);
-      } else if (in.space == VarnodeSpace::Unique) {
-        for (uint32_t b = 0; b < in.size; ++b) {
-          live_unique_bytes.insert(in.offset + b);
-        }
-      }
-    }
-  }
-
-  PCodeBlock cleaned;
-  cleaned.start_va = block.start_va;
-  cleaned.insns.resize(block.insns.size());
-  std::vector<std::vector<size_t>> old_to_new(block.insns.size());
-  for (size_t i = 0; i < block.insns.size(); ++i) {
-    cleaned.insns[i].va = block.insns[i].va;
-    cleaned.insns[i].length = block.insns[i].length;
-    old_to_new[i].assign(block.insns[i].ops.size() + 1, 0);
-  }
-  for (size_t k = 0; k < flat.size(); ++k) {
-    const size_t i = flat[k].insn_idx;
-    const size_t j = flat[k].op_idx;
-    old_to_new[i][j] = cleaned.insns[i].ops.size();
-    if (keep[k]) {
-      cleaned.insns[i].ops.push_back(*flat[k].op);
-    }
-  }
-  for (size_t i = 0; i < block.insns.size(); ++i) {
-    old_to_new[i][block.insns[i].ops.size()] = cleaned.insns[i].ops.size();
-  }
-
-  // Remap relative intra-instruction Const branch deltas to the compacted op indices
-  for (size_t k = 0; k < flat.size(); ++k) {
-    if (!keep[k]) continue;
-    const size_t i = flat[k].insn_idx;
-    const size_t old_j = flat[k].op_idx;
-    const size_t new_j = old_to_new[i][old_j];
-    PCodeOp& op = cleaned.insns[i].ops[new_j];
-    auto opc = static_cast<ghidra::OpCode>(op.opcode);
-    if ((opc == ghidra::CPUI_BRANCH || opc == ghidra::CPUI_CBRANCH) && !op.inputs.empty() &&
-        op.inputs[0].space == VarnodeSpace::Const) {
-      int64_t rel = sext_pcode_rel(op.inputs[0]);
-      int64_t old_target = static_cast<int64_t>(old_j) + rel;
-      if (old_target >= 0 && old_target <= static_cast<int64_t>(block.insns[i].ops.size())) {
-        int64_t new_target = static_cast<int64_t>(old_to_new[i][static_cast<size_t>(old_target)]);
-        op.inputs[0].offset = static_cast<uint64_t>(new_target - static_cast<int64_t>(new_j));
-        op.inputs[0].size = 8;
-      }
-    }
-  }
-  return cleaned;
-}
-
 }  // namespace
 
 LLVMLifter::LLVMLifter(Arch arch, const std::string& spec_dir) : arch_(arch), sleigh_(arch, spec_dir) {}
@@ -3729,6 +3603,9 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
   }
 
   auto lm = std::make_unique<LiftedModule>(arch_, fname, cfg.entry_va);
+  if (opts.image_end > opts.image_base) {
+    lm->set_image_bounds(opts.image_base, opts.image_end);
+  }
   llvm::LLVMContext& ctx = lm->context();
   llvm::Module& mod = lm->module();
   llvm::IRBuilder<> builder(ctx);
@@ -3965,7 +3842,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     auto pbit = pcode_blocks.find(bb_va);
     PCodeBlock pblock = (pbit != pcode_blocks.end()) ? pbit->second : sleigh_.lift_block(mem, bb);
     if (opts.eliminate_dead_flags) {
-      pblock = eliminate_dead_flags_in_block(pblock, flag_offsets, bb.is_return_block);
+      eliminate_dead_pcode_ops(pblock, flag_offsets, /*flags_live_at_exit=*/!bb.is_return_block);
     }
 
     llvm::BasicBlock* cur_bb = va_to_bb[bb_va];
@@ -4325,8 +4202,20 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
             bool is_stack_probe = false;
             if (opts.model_stack_probes && i_idx + 1 < bb.instructions.size()) {
               const auto& next_insn = bb.instructions[i_idx + 1];
-              if (next_insn.mnemonic == "sub" && (next_insn.text.find("rsp, rax") != std::string::npos ||
-                                                  next_insn.text.find("esp, eax") != std::string::npos)) {
+              auto eq_ci = [](std::string_view a, std::string_view b) {
+                if (a.size() != b.size()) return false;
+                for (size_t k = 0; k < a.size(); ++k) {
+                  if (std::tolower(static_cast<unsigned char>(a[k])) !=
+                      std::tolower(static_cast<unsigned char>(b[k]))) {
+                    return false;
+                  }
+                }
+                return true;
+              };
+              if (next_insn.mnemonic == "sub" && next_insn.operands.size() >= 2 &&
+                  next_insn.operands[0].type == "reg" && next_insn.operands[1].type == "reg" &&
+                  eq_ci(next_insn.operands[0].reg, sp_reg_name(arch_)) &&
+                  eq_ci(next_insn.operands[1].reg, ret_reg_name(arch_))) {
                 is_stack_probe = true;
               }
             }

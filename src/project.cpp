@@ -137,6 +137,10 @@ std::unique_ptr<LiftedModule> Project::lift_function(VA va, const OverlayMap* ov
   }
   LiftOptions full_opts = opts;
   populate_iat_bindings(*image_, full_opts);
+  if (full_opts.image_end <= full_opts.image_base) {
+    full_opts.image_base = image_->image_base();
+    full_opts.image_end = image_->image_end();
+  }
   auto mod = lifter_->lift_cfg(cfg, mem, name, full_opts);
   workspace_->save_function_ir(va, mod->to_bitcode(), mod->metrics());
   if (overlay) {
@@ -161,6 +165,10 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
   IndirectResolveReport rep;
   LiftOptions final_opts = opts;
   populate_iat_bindings(*image_, final_opts);
+  if (final_opts.image_end <= final_opts.image_base) {
+    final_opts.image_base = image_->image_base();
+    final_opts.image_end = image_->image_end();
+  }
   LiftOptions probe_opts = final_opts;
   probe_opts.emit_indirect_fallback_intrinsic = true;
   probe_opts.opt_pipeline =
@@ -330,6 +338,9 @@ DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<Emu
     if (!mod_ptr) {
       if (auto bc = workspace_->load_function_ir(va)) {
         owned_mod = LiftedModule::from_bitcode(*bc, image_->arch(), va);
+        if (owned_mod->image_end() <= owned_mod->image_base()) {
+          owned_mod->set_image_bounds(image_->image_base(), image_->image_end());
+        }
       } else {
         LiftOptions opts;
         opts.raw_state_abi = use_raw_state_shim;
@@ -412,6 +423,9 @@ PatchReport Project::patch_binary(const std::string& output_pe_path, const std::
     std::unique_ptr<LiftedModule> mod;
     if (auto bc = workspace_->load_function_ir(va)) {
       mod = LiftedModule::from_bitcode(*bc, image_->arch(), va);
+      if (mod->image_end() <= mod->image_base()) {
+        mod->set_image_bounds(image_->image_base(), image_->image_end());
+      }
     } else {
       LiftOptions opts;
       opts.raw_state_abi = use_raw_state_shim;

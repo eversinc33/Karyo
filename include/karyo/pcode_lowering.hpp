@@ -8,6 +8,8 @@
 #include <llvm/IR/Value.h>
 
 #include <cstdint>
+#include <unordered_set>
+#include <vector>
 
 namespace karyo {
 
@@ -17,6 +19,20 @@ int64_t sext_pcode_rel(const PCodeVarnode& vn);
 
 /// Coerce an integer LLVM value to `target_bits` via ZExt or Trunc (no-op if already matching).
 llvm::Value* coerce_pcode_int(llvm::IRBuilder<>& builder, llvm::Value* val, unsigned target_bits);
+
+/// Eliminates dead flag-register writes and dead instruction-local `Unique` temporaries across a
+/// sequence of P-Code instructions in a basic block, remapping any relative intra-instruction
+/// `Const` branch offsets.
+///
+/// Keeps `CPUI_LOAD`, `CPUI_STORE`, control-flow ops, and all ops within instructions containing
+/// intra-instruction control flow (e.g. `SHL r, cl`, `CMOVcc`, `REP*`). Conservatively marks all
+/// `flag_offsets` live across `CPUI_CALL`, `CPUI_CALLIND`, and `CPUI_CALLOTHER`.
+void eliminate_dead_pcode_ops(std::vector<PCodeInsn*>& insns, const std::unordered_set<uint64_t>& flag_offsets,
+                              bool flags_live_at_exit);
+
+/// Convenience overload eliminating dead flag writes and `Unique` temporaries in a `PCodeBlock`.
+void eliminate_dead_pcode_ops(PCodeBlock& block, const std::unordered_set<uint64_t>& flag_offsets,
+                              bool flags_live_at_exit);
 
 /// Lower a pure (non-memory, non-CFG) SLEIGH P-Code opcode to LLVM IR.
 /// Handles `CPUI_INT_*`, `CPUI_BOOL_*`, `CPUI_POPCOUNT`, `CPUI_LZCOUNT`, `CPUI_SUBPIECE`,

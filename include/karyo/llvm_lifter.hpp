@@ -85,6 +85,9 @@ class LiftedModule {
 
   Arch arch() const { return arch_; }
   VA entry_va() const { return entry_va_; }
+  VA image_base() const { return image_base_; }
+  VA image_end() const { return image_end_; }
+  void set_image_bounds(VA image_base, VA image_end);
   const std::string& func_name() const { return func_name_; }
 
   llvm::LLVMContext& context();
@@ -215,6 +218,8 @@ class LiftedModule {
   Arch arch_;
   std::string func_name_;
   VA entry_va_ = 0;
+  VA image_base_ = 0;
+  VA image_end_ = 0;
   std::unique_ptr<llvm::LLVMContext> ctx_;
   std::unique_ptr<llvm::Module> mod_;
 };

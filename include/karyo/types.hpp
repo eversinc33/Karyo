@@ -165,6 +165,9 @@ struct LiftOptions {
   std::unordered_map<VA, IATImportBinding> synth_imports;
   /// IAT slot VA (`image_base + iat_rva`) -> import metadata.
   std::unordered_map<VA, IATImportBinding> iat_imports;
+  /// Authoritative PE image bounds `[image_base, image_end)` for COFF VA symbolization (0 = unset).
+  VA image_base = 0;
+  VA image_end = 0;
 };
 
 struct IRMetrics {

@@ -1833,3 +1833,193 @@ TEST(SleighLLVMTest, PostLiftNoLeakedPoisonInvariant) {
   std::string perr;
   EXPECT_TRUE(lifted->verify_no_leaked_poison(&perr)) << perr;
 }
+
+TEST(SleighLLVMTest, ConcolicOptionsNormalizeForX86FixesStackSentinelAndTeb) {
+  karyo::ConcolicOptions opts;
+  opts.normalize_for_arch(karyo::Arch::X86_64);
+  EXPECT_EQ(opts.stack_base, 0x5000000F0000ULL);
+  EXPECT_EQ(opts.stack_top, 0x500000100000ULL);
+  EXPECT_EQ(opts.sentinel_va, 0x000000500000FFFFULL);
+  EXPECT_EQ(opts.teb_base, 0x7FFDF0000000ULL);
+
+  opts.normalize_for_arch(karyo::Arch::X86);
+  EXPECT_EQ(opts.stack_base, 0x500F0000ULL);
+  EXPECT_EQ(opts.stack_top, 0x50100000ULL);
+  EXPECT_EQ(opts.sentinel_va, 0x5000FFFFULL);
+  EXPECT_EQ(opts.teb_base, 0x7FFDF000ULL);
+  EXPECT_LE(opts.teb_base, UINT32_MAX);
+
+  // Explicit custom values must not be overwritten.
+  karyo::ConcolicOptions custom;
+  custom.stack_base = 0x10000000ULL;
+  custom.stack_top = 0x10010000ULL;
+  custom.sentinel_va = 0x1000FFFFULL;
+  custom.teb_base = 0x7FFE0000ULL;
+  custom.normalize_for_arch(karyo::Arch::X86);
+  EXPECT_EQ(custom.stack_base, 0x10000000ULL);
+  EXPECT_EQ(custom.stack_top, 0x10010000ULL);
+  EXPECT_EQ(custom.sentinel_va, 0x1000FFFFULL);
+  EXPECT_EQ(custom.teb_base, 0x7FFE0000ULL);
+
+  // End-to-end 32-bit x86 concolic exploration reading fs:[0x30] with default ConcolicOptions
+  // must automatically normalize teb_base/stack/sentinel and lower to addrspace(257).
+  const std::vector<uint8_t> code = {
+      0x64, 0xA1, 0x30, 0x00, 0x00, 0x00,  // mov eax, dword ptr fs:[0x30]
+      0xC3,                                // ret
+  };
+  auto img = karyo::PEImage::from_raw_code(karyo::Arch::X86, 0x00400000ULL, 0x00401000ULL, code);
+  karyo::Disassembler dis(karyo::Arch::X86);
+  karyo::SleighEngine sleigh(karyo::Arch::X86);
+  karyo::ConcolicExplorer explorer(*img, dis, sleigh);
+
+  karyo::ConcolicOptions run_opts;
+  run_opts.entry_va = 0x00401000ULL;
+  auto rep = explorer.explore(img->base_overlay(), run_opts);
+  ASSERT_NE(rep.module, nullptr);
+  std::string err;
+  EXPECT_TRUE(rep.module->verify(&err)) << err;
+  std::string ir = rep.module->to_ir_string();
+  EXPECT_NE(ir.find("addrspace(257)"), std::string::npos) << ir;
+}
+
+TEST(SleighLLVMTest, UnifiedPCodeDCEPreservesLoadsAndByteGranularUniques) {
+  constexpr uint64_t kZF = 0x206ULL;
+  constexpr uint64_t kCF = 0x200ULL;
+  std::unordered_set<uint64_t> flags = {kZF, kCF};
+
+  karyo::PCodeVarnode ram_space{karyo::VarnodeSpace::Const, 1, 8};
+  karyo::PCodeVarnode addr_reg{karyo::VarnodeSpace::Register, 0, 8};
+  karyo::PCodeVarnode dead_uniq{karyo::VarnodeSpace::Unique, 0x1000, 4};
+  karyo::PCodeVarnode dead_zf{karyo::VarnodeSpace::Register, kZF, 1};
+  karyo::PCodeVarnode uniq_wide{karyo::VarnodeSpace::Unique, 0x2000, 4};
+  karyo::PCodeVarnode uniq_mid_byte{karyo::VarnodeSpace::Unique, 0x2002, 1};
+  karyo::PCodeVarnode dst_reg{karyo::VarnodeSpace::Register, 8, 1};
+  karyo::PCodeVarnode const_one{karyo::VarnodeSpace::Const, 1, 4};
+
+  auto make_block = [&]() {
+    karyo::PCodeBlock blk;
+    blk.start_va = 0x140001000ULL;
+
+    karyo::PCodeInsn insn0;
+    insn0.va = 0x140001000ULL;
+    insn0.length = 4;
+    // Op 0: CPUI_LOAD into dead unique -> MUST be kept (LOAD is impure).
+    insn0.ops.push_back(karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_LOAD), dead_uniq, {ram_space, addr_reg}});
+    // Op 1: CPUI_LOAD into dead flag -> MUST be kept (LOAD is impure).
+    insn0.ops.push_back(karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_LOAD), dead_zf, {ram_space, addr_reg}});
+    // Op 2: Pure op writing 4-byte Unique[0x2000..0x2004) whose byte 0x2002 is read by Op 3 -> MUST be kept!
+    insn0.ops.push_back(karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_INT_ADD), uniq_wide, {addr_reg, const_one}});
+    // Op 3: Copy middle byte Unique[0x2002] to non-flag register -> kept.
+    insn0.ops.push_back(karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY), dst_reg, {uniq_mid_byte}});
+    // Op 4: Pure dead flag write overwritten by Op 5 -> MUST be eliminated!
+    insn0.ops.push_back(karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY), dead_zf, {const_one}});
+    // Op 5: Final flag write -> kept when flags_live_at_exit=true, eliminated when flags_live_at_exit=false.
+    insn0.ops.push_back(karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY), dead_zf, {const_one}});
+    blk.insns.push_back(std::move(insn0));
+    return blk;
+  };
+
+  // Mode 1: flags_live_at_exit = false (e.g., returning block in LLVMLifter)
+  {
+    auto blk = make_block();
+    karyo::eliminate_dead_pcode_ops(blk, flags, /*flags_live_at_exit=*/false);
+    ASSERT_EQ(blk.insns.size(), 1u);
+    // Ops 0, 1 (LOADs), 2 (wide unique), 3 (copy to reg) kept; Ops 4 & 5 (pure dead ZF writes) eliminated.
+    ASSERT_EQ(blk.insns[0].ops.size(), 4u);
+    EXPECT_EQ(blk.insns[0].ops[0].opcode, static_cast<uint32_t>(ghidra::CPUI_LOAD));
+    EXPECT_EQ(blk.insns[0].ops[1].opcode, static_cast<uint32_t>(ghidra::CPUI_LOAD));
+    EXPECT_EQ(blk.insns[0].ops[2].opcode, static_cast<uint32_t>(ghidra::CPUI_INT_ADD));
+    EXPECT_EQ(blk.insns[0].ops[3].opcode, static_cast<uint32_t>(ghidra::CPUI_COPY));
+  }
+
+  // Mode 2: flags_live_at_exit = true (e.g., ConcolicExplorer / non-returning block)
+  {
+    auto blk = make_block();
+    karyo::eliminate_dead_pcode_ops(blk, flags, /*flags_live_at_exit=*/true);
+    ASSERT_EQ(blk.insns.size(), 1u);
+    // Ops 0, 1 (LOADs), 2, 3, and 5 kept; Op 4 (overwritten pure ZF write) eliminated.
+    ASSERT_EQ(blk.insns[0].ops.size(), 5u);
+    EXPECT_EQ(blk.insns[0].ops[0].opcode, static_cast<uint32_t>(ghidra::CPUI_LOAD));
+    EXPECT_EQ(blk.insns[0].ops[1].opcode, static_cast<uint32_t>(ghidra::CPUI_LOAD));
+    EXPECT_EQ(blk.insns[0].ops[2].opcode, static_cast<uint32_t>(ghidra::CPUI_INT_ADD));
+    EXPECT_EQ(blk.insns[0].ops[3].opcode, static_cast<uint32_t>(ghidra::CPUI_COPY));
+    EXPECT_EQ(blk.insns[0].ops[4].opcode, static_cast<uint32_t>(ghidra::CPUI_COPY));
+  }
+}
+
+TEST(SleighLLVMTest, EmitCoffObjectUsesAuthoritativeImageBoundsAcross256MBBoundary) {
+  // Image spans [0x14FF00000, 0x150002000), crossing the 256 MB boundary 0x150000000.
+  // Function at 0x14FF01000 loads a mutable global at 0x150001000 (RIP-relative disp = 0xFFFF9):
+  //   0x14FF01000: mov rax, [rip + 0xFFFF9]  ; target = 0x14FF01007 + 0xFFFF9 = 0x150001000
+  //   0x14FF01007: ret
+  constexpr karyo::VA kImageBase = 0x14FF00000ULL;
+  constexpr karyo::VA kEntryVa = 0x14FF01000ULL;
+  constexpr karyo::VA kDataVa = 0x150001000ULL;
+  constexpr karyo::VA kImageEnd = 0x150002000ULL;
+
+  const std::vector<uint8_t> code = {
+      0x48, 0x8B, 0x05, 0xF9, 0xFF, 0x0F, 0x00,  // mov rax, [rip + 0xFFFF9]
+      0xC3,                                      // ret
+  };
+  const std::vector<uint8_t> data(8, 0x42);
+
+  karyo::OverlayMap ov;
+  ov.add_region(kEntryVa, code, karyo::MemoryMutability::Constant, ".text");
+  ov.add_region(kDataVa, data, karyo::MemoryMutability::Mutable, ".data");
+
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  auto cfg = dis.build_cfg(ov, kEntryVa);
+
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  karyo::LiftOptions opts;
+  opts.image_base = kImageBase;
+  opts.image_end = kImageEnd;
+  auto lm = lifter.lift_cfg(cfg, ov, "cross_256mb_fn", opts);
+  ASSERT_NE(lm, nullptr);
+  EXPECT_EQ(lm->image_base(), kImageBase);
+  EXPECT_EQ(lm->image_end(), kImageEnd);
+
+  auto coff = lm->emit_coff_object();
+  ASSERT_GT(coff.size(), 64u);
+  std::string coff_str(reinterpret_cast<const char*>(coff.data()), coff.size());
+  EXPECT_NE(coff_str.find("__karyo_va_150001000"), std::string::npos)
+      << "Expected __karyo_va_150001000 COFF symbol across 256MB boundary";
+}
+
+TEST(SleighLLVMTest, StackProbeChkstkDetectedViaStructuredOperands) {
+  // x86-64:
+  //   0x140001000: mov eax, 0x2000       (B8 00 20 00 00)
+  //   0x140001005: call 0x140002000      (E8 F6 0F 00 00)
+  //   0x14000100A: sub rsp, rax          (48 29 C4)
+  //   0x14000100D: add rsp, 0x2000       (48 81 C4 00 20 00 00)
+  //   0x140001014: mov rax, rcx          (48 89 C8)
+  //   0x140001017: ret                   (C3)
+  const std::vector<uint8_t> chkstk_code = {
+      0xB8, 0x00, 0x20, 0x00, 0x00, 0xE8, 0xF6, 0x0F, 0x00, 0x00, 0x48, 0x29,
+      0xC4, 0x48, 0x81, 0xC4, 0x00, 0x20, 0x00, 0x00, 0x48, 0x89, 0xC8, 0xC3,
+  };
+  karyo::OverlayMap ov;
+  ov.add_region(0x140001000ULL, chkstk_code, karyo::MemoryMutability::Constant, ".text");
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  auto cfg = dis.build_cfg(ov, 0x140001000ULL);
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  karyo::LiftOptions opts;
+  opts.model_stack_probes = true;
+  auto lm = lifter.lift_cfg(cfg, ov, "chkstk_fn", opts);
+  ASSERT_NE(lm, nullptr);
+  std::string ir = lm->to_ir_string();
+  EXPECT_EQ(ir.find("__karyo_va_140002000"), std::string::npos) << ir;
+
+  // Negative case: `call 0x140002000; sub rsp, rdx` must NOT be treated as __chkstk!
+  const std::vector<uint8_t> non_chkstk_code = {
+      0xB8, 0x00, 0x20, 0x00, 0x00, 0xE8, 0xF6, 0x0F, 0x00, 0x00, 0x48, 0x29,
+      0xD4, 0x48, 0x81, 0xC4, 0x00, 0x20, 0x00, 0x00, 0x48, 0x89, 0xC8, 0xC3,
+  };
+  karyo::OverlayMap ov2;
+  ov2.add_region(0x140001000ULL, non_chkstk_code, karyo::MemoryMutability::Constant, ".text");
+  auto cfg2 = dis.build_cfg(ov2, 0x140001000ULL);
+  auto lm2 = lifter.lift_cfg(cfg2, ov2, "non_chkstk_fn", opts);
+  ASSERT_NE(lm2, nullptr);
+  std::string ir2 = lm2->to_ir_string();
+  EXPECT_NE(ir2.find("__karyo_va_140002000"), std::string::npos) << ir2;
+}

@@ -423,13 +423,6 @@ class Project:
     ) -> ConcolicResult:
         ov_handle = overlay._handle if overlay is not None else None
         cfg_dict = config.to_dict()
-        if self.arch == "x86":
-            if cfg_dict["stack_base"] == 0x5000000F0000:
-                cfg_dict["stack_base"] = 0x500F0000
-            if cfg_dict["stack_top"] == 0x500000100000:
-                cfg_dict["stack_top"] = 0x50100000
-            if cfg_dict["sentinel_va"] == 0x500000FFFF:
-                cfg_dict["sentinel_va"] = 0x5000FFFF
         if site_targets is not None:
             merged = dict(cfg_dict.get("site_targets", {}))
             for k, v in site_targets.items():
@@ -460,17 +453,7 @@ class Project:
         overlay: Optional[OverlayMap] = None,
     ) -> List[ConcolicResult]:
         ov_handle = overlay._handle if overlay is not None else None
-        cfg_dicts = []
-        for c in configs:
-            cd = c.to_dict()
-            if self.arch == "x86":
-                if cd["stack_base"] == 0x5000000F0000:
-                    cd["stack_base"] = 0x500F0000
-                if cd["stack_top"] == 0x500000100000:
-                    cd["stack_top"] = 0x50100000
-                if cd["sentinel_va"] == 0x500000FFFF:
-                    cd["sentinel_va"] = 0x5000FFFF
-            cfg_dicts.append(cd)
+        cfg_dicts = [c.to_dict() for c in configs]
         raw_list = _native.project_explore_concolic_batch(self._handle, cfg_dicts, ov_handle)
         out: List[ConcolicResult] = []
         for c, raw in zip(configs, raw_list):

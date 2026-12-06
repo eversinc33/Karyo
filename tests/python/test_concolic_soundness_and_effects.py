@@ -2348,6 +2348,32 @@ def test_emulator_trace_truncated_flag(tmp_path: Path) -> None:
     assert r_long.trace_truncated is True
 
 
+def test_x86_concolic_normalizes_teb_and_stack_in_cpp(tmp_path: Path) -> None:
+    """32-bit x86 concolic exploration normalizes stack_base/stack_top/sentinel_va/teb_base
+    in C++ so `fs:[0x30]` lowers cleanly to `addrspace(257)` across all Python entrypoints."""
+    # mov eax, dword ptr fs:[0x30] ; 64 A1 30 00 00 00
+    # ret                          ; C3
+    code = b"\x64\xA1\x30\x00\x00\x00\xC3"
+    proj = karyo.from_raw_code("x86", 0x00400000, 0x00401000, code, tmp_path / "x86_teb_ws")
+
+    res_proj = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x00401000))
+    ok, err = res_proj.ir.verify()
+    assert ok, err
+    assert "addrspace(257)" in res_proj.ir.text, res_proj.ir.text
+
+    res_fn = proj.func(0x00401000).explore_concolic()
+    ok, err = res_fn.ir.verify()
+    assert ok, err
+    assert "addrspace(257)" in res_fn.ir.text, res_fn.ir.text
+
+    res_batch = proj.explore_concolic_batch([karyo.ConcolicConfig(entry_va=0x00401000)])
+    assert len(res_batch) == 1
+    ok, err = res_batch[0].ir.verify()
+    assert ok, err
+    assert "addrspace(257)" in res_batch[0].ir.text, res_batch[0].ir.text
+
+
+
 
 
 

@@ -350,4 +350,182 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
   }
 }
 
+void eliminate_dead_pcode_ops(std::vector<PCodeInsn*>& insns, const std::unordered_set<uint64_t>& flag_offsets,
+                              bool flags_live_at_exit) {
+  if (insns.empty()) return;
+
+  // Detect instructions containing intra-instruction control flow (e.g. SHL r, cl; BSF/BSR; CMOVcc; REP*).
+  // A linear backward scan cannot soundly kill flags or temporaries across conditional/looping
+  // intra-instruction paths.
+  std::vector<bool> insn_has_intra_cf(insns.size(), false);
+  for (size_t i = 0; i < insns.size(); ++i) {
+    const PCodeInsn* insn = insns[i];
+    if (!insn) continue;
+    for (const auto& op : insn->ops) {
+      auto opc = static_cast<ghidra::OpCode>(op.opcode);
+      if (opc == ghidra::CPUI_BRANCH || opc == ghidra::CPUI_CBRANCH) {
+        if (!op.inputs.empty() && (op.inputs[0].space == VarnodeSpace::Const || op.inputs[0].offset == insn->va ||
+                                   op.inputs[0].offset == insn->va + insn->length)) {
+          insn_has_intra_cf[i] = true;
+          break;
+        }
+      }
+    }
+  }
+
+  struct FlatOp {
+    size_t insn_idx;
+    size_t op_idx;
+    PCodeOp* op;
+  };
+  std::vector<FlatOp> flat;
+  for (size_t i = 0; i < insns.size(); ++i) {
+    if (!insns[i]) continue;
+    for (size_t j = 0; j < insns[i]->ops.size(); ++j) {
+      flat.push_back({i, j, &insns[i]->ops[j]});
+    }
+  }
+  if (flat.empty()) return;
+
+  std::vector<bool> keep(flat.size(), true);
+
+  std::unordered_set<uint64_t> live_flags;
+  if (flags_live_at_exit) {
+    live_flags = flag_offsets;
+  }
+  std::unordered_set<uint64_t> live_unique_bytes;
+
+  auto is_pure_op = [](uint32_t opc) {
+    switch (static_cast<ghidra::OpCode>(opc)) {
+      case ghidra::CPUI_LOAD:
+      case ghidra::CPUI_STORE:
+      case ghidra::CPUI_BRANCH:
+      case ghidra::CPUI_CBRANCH:
+      case ghidra::CPUI_BRANCHIND:
+      case ghidra::CPUI_CALL:
+      case ghidra::CPUI_CALLIND:
+      case ghidra::CPUI_CALLOTHER:
+      case ghidra::CPUI_RETURN:
+        return false;
+      default:
+        return true;
+    }
+  };
+
+  size_t prev_insn_idx = insns.size();
+  for (int idx = static_cast<int>(flat.size()) - 1; idx >= 0; --idx) {
+    const size_t cur_insn = flat[idx].insn_idx;
+    if (cur_insn != prev_insn_idx) {
+      // SLEIGH Unique temporaries are instruction-local.
+      live_unique_bytes.clear();
+      prev_insn_idx = cur_insn;
+    }
+
+    const PCodeOp& op = *flat[idx].op;
+    const auto opc = static_cast<ghidra::OpCode>(op.opcode);
+
+    if (opc == ghidra::CPUI_CALL || opc == ghidra::CPUI_CALLIND || opc == ghidra::CPUI_CALLOTHER) {
+      // Conservatively assume callees and userops may read incoming flags.
+      live_flags.insert(flag_offsets.begin(), flag_offsets.end());
+    }
+
+    bool dead = false;
+    if (!insn_has_intra_cf[cur_insn] && is_pure_op(op.opcode) && op.output.has_value()) {
+      const auto& out = *op.output;
+      if (out.space == VarnodeSpace::Register && flag_offsets.contains(out.offset)) {
+        if (!live_flags.contains(out.offset)) {
+          dead = true;
+        } else {
+          live_flags.erase(out.offset);
+        }
+      } else if (out.space == VarnodeSpace::Unique) {
+        bool any_live = false;
+        for (uint32_t b = 0; b < out.size; ++b) {
+          if (live_unique_bytes.contains(out.offset + b)) {
+            any_live = true;
+            break;
+          }
+        }
+        if (!any_live) {
+          dead = true;
+        } else {
+          for (uint32_t b = 0; b < out.size; ++b) {
+            live_unique_bytes.erase(out.offset + b);
+          }
+        }
+      }
+    }
+
+    if (dead) {
+      keep[idx] = false;
+      continue;
+    }
+
+    for (const auto& in : op.inputs) {
+      if (in.space == VarnodeSpace::Register && flag_offsets.contains(in.offset)) {
+        live_flags.insert(in.offset);
+      } else if (in.space == VarnodeSpace::Unique) {
+        for (uint32_t b = 0; b < in.size; ++b) {
+          live_unique_bytes.insert(in.offset + b);
+        }
+      }
+    }
+  }
+
+  std::vector<std::vector<PCodeOp>> filtered(insns.size());
+  std::vector<std::vector<size_t>> old_to_new(insns.size());
+  for (size_t i = 0; i < insns.size(); ++i) {
+    if (!insns[i]) continue;
+    filtered[i].reserve(insns[i]->ops.size());
+    old_to_new[i].assign(insns[i]->ops.size() + 1, 0);
+  }
+  for (size_t k = 0; k < flat.size(); ++k) {
+    const size_t i = flat[k].insn_idx;
+    const size_t j = flat[k].op_idx;
+    old_to_new[i][j] = filtered[i].size();
+    if (keep[k]) {
+      filtered[i].push_back(std::move(*flat[k].op));
+    }
+  }
+  for (size_t i = 0; i < insns.size(); ++i) {
+    if (!insns[i]) continue;
+    old_to_new[i][insns[i]->ops.size()] = filtered[i].size();
+  }
+
+  // Remap relative intra-instruction Const branch deltas to the compacted op indices.
+  for (size_t k = 0; k < flat.size(); ++k) {
+    if (!keep[k]) continue;
+    const size_t i = flat[k].insn_idx;
+    const size_t old_j = flat[k].op_idx;
+    const size_t new_j = old_to_new[i][old_j];
+    PCodeOp& op = filtered[i][new_j];
+    auto opc = static_cast<ghidra::OpCode>(op.opcode);
+    if ((opc == ghidra::CPUI_BRANCH || opc == ghidra::CPUI_CBRANCH) && !op.inputs.empty() &&
+        op.inputs[0].space == VarnodeSpace::Const) {
+      int64_t rel = sext_pcode_rel(op.inputs[0]);
+      int64_t old_target = static_cast<int64_t>(old_j) + rel;
+      if (old_target >= 0 && old_target <= static_cast<int64_t>(insns[i]->ops.size())) {
+        int64_t new_target = static_cast<int64_t>(old_to_new[i][static_cast<size_t>(old_target)]);
+        op.inputs[0].offset = static_cast<uint64_t>(new_target - static_cast<int64_t>(new_j));
+        op.inputs[0].size = 8;
+      }
+    }
+  }
+
+  for (size_t i = 0; i < insns.size(); ++i) {
+    if (!insns[i]) continue;
+    insns[i]->ops = std::move(filtered[i]);
+  }
+}
+
+void eliminate_dead_pcode_ops(PCodeBlock& block, const std::unordered_set<uint64_t>& flag_offsets,
+                              bool flags_live_at_exit) {
+  std::vector<PCodeInsn*> ptrs;
+  ptrs.reserve(block.insns.size());
+  for (auto& insn : block.insns) {
+    ptrs.push_back(&insn);
+  }
+  eliminate_dead_pcode_ops(ptrs, flag_offsets, flags_live_at_exit);
+}
+
 }  // namespace karyo

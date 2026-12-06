@@ -360,6 +360,16 @@ std::shared_ptr<PEImage> PEImage::from_raw_code(Arch arch, VA image_base, VA cod
   return img;
 }
 
+VA PEImage::image_end() const {
+  VA hi = image_base_;
+  for (const auto& sec : sections_) {
+    uint64_t end = sec.va + std::max<uint64_t>(sec.virtual_size, sec.raw_size);
+    end = (end + 0xFFFULL) & ~0xFFFULL;
+    if (end > hi) hi = end;
+  }
+  return hi;
+}
+
 std::vector<uint8_t> PEImage::synthesize_pe_bytes() const {
   if (!raw_bytes_.empty()) {
     return raw_bytes_;

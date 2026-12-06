@@ -282,13 +282,6 @@ class Function:
             if not hasattr(cfg, k):
                 raise TypeError(f"explore_concolic() got an unexpected keyword argument {k!r}")
             setattr(cfg, k, v)
-        if self._project.arch == "x86":
-            if cfg.stack_base == 0x5000000F0000:
-                cfg.stack_base = 0x500F0000
-            if cfg.stack_top == 0x500000100000:
-                cfg.stack_top = 0x50100000
-            if cfg.sentinel_va == 0x500000FFFF:
-                cfg.sentinel_va = 0x5000FFFF
         return self._project.explore_concolic(
             cfg, overlay=overlay, resume_from=resume_from, resume_ir=resume_ir
         )

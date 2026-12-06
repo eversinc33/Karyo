@@ -244,14 +244,30 @@ struct CallBoundarySpec {
 };
 
 struct ConcolicOptions {
+  static constexpr VA kDefaultStackBase64 =
+      0x5000000F0000ULL;  // KARYO-ALLOW: default synthetic 64-bit concolic stack base
+  static constexpr VA kDefaultStackTop64 =
+      0x500000100000ULL;  // KARYO-ALLOW: default synthetic 64-bit concolic stack top
+  static constexpr VA kDefaultSentinelVa64 =
+      0x000000500000FFFFULL;                                  // KARYO-ALLOW: default synthetic 64-bit return sentinel
+  static constexpr VA kDefaultTebBase64 = 0x7FFDF0000000ULL;  // KARYO-ALLOW: default synthetic 64-bit TEB base
+
+  static constexpr VA kDefaultStackBase32 = 0x500F0000ULL;  // KARYO-ALLOW: default synthetic 32-bit concolic stack base
+  static constexpr VA kDefaultStackTop32 = 0x50100000ULL;   // KARYO-ALLOW: default synthetic 32-bit concolic stack top
+  static constexpr VA kDefaultSentinelVa32 = 0x5000FFFFULL;  // KARYO-ALLOW: default synthetic 32-bit return sentinel
+  static constexpr VA kDefaultTebBase32 = 0x7FFDF000ULL;     // KARYO-ALLOW: default synthetic 32-bit TEB base
+
   VA entry_va = 0;
   std::string func_name;
 
   bool fresh_stack = true;
-  VA stack_base = 0x5000000F0000ULL;
-  VA stack_top = 0x500000100000ULL;
-  VA sentinel_va = 0x000000500000FFFFULL;
-  VA teb_base = 0x7FFDF0000000ULL;
+  VA stack_base = kDefaultStackBase64;
+  VA stack_top = kDefaultStackTop64;
+  VA sentinel_va = kDefaultSentinelVa64;
+  VA teb_base = kDefaultTebBase64;
+
+  /// Normalizes default 64-bit synthetic stack/sentinel/TEB addresses to 32-bit defaults when `arch == Arch::X86`.
+  void normalize_for_arch(Arch arch);
 
   std::map<std::string, uint64_t> initial_regs;
   /// Architectural registers left symbolic on entry (defaults to Win64 `RCX,RDX,R8,R9` or x86 `ECX,EDX`).

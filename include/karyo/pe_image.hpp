@@ -21,6 +21,7 @@ class PEImage {
 
   Arch arch() const { return arch_; }
   VA image_base() const { return image_base_; }
+  VA image_end() const;
   VA entry_point() const { return entry_point_; }
   const std::string& path() const { return path_; }
   const std::string& sha256() const { return sha256_; }
