@@ -167,6 +167,7 @@ class LiftedModule {
 
   IRMetrics metrics() const;
   bool verify(std::string* error_out = nullptr) const;
+  bool verify_no_leaked_poison(std::string* error_out = nullptr) const;
 
   /// Structured read-only view of the primary function's basic blocks and instructions
   /// (including per-instruction `!karyo.va` provenance).
@@ -236,5 +237,11 @@ class LLVMLifter {
   Arch arch_;
   SleighEngine sleigh_;
 };
+
+/// Verifies that no `llvm::PoisonValue` appears anywhere in non-declaration functions of `mod`
+/// (including nested inside aggregate/vector/expression constants), except as the base operand (0)
+/// of an `insertelement` or `insertvalue` chain that completely overwrites all lanes/leaf fields
+/// before any non-insert use.
+bool verify_no_leaked_poison(const llvm::Module& mod, std::string* error_out = nullptr);
 
 }  // namespace karyo

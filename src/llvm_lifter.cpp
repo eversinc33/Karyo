@@ -3145,6 +3145,193 @@ bool LiftedModule::verify(std::string* error_out) const {
   return !broken;
 }
 
+namespace {
+
+constexpr uint64_t kMaxAggregateLeaves = 4096;
+
+bool contains_poison_constant(const llvm::Constant* c, llvm::SmallPtrSetImpl<const llvm::Constant*>& visited) {
+  if (!c) return false;
+  if (llvm::isa<llvm::PoisonValue>(c)) return true;
+  if (llvm::isa<llvm::GlobalValue>(c)) return false;
+  if (!visited.insert(c).second) return false;
+  for (const llvm::Use& op : c->operands()) {
+    if (const auto* sub = llvm::dyn_cast<llvm::Constant>(op.get())) {
+      if (contains_poison_constant(sub, visited)) return true;
+    }
+  }
+  return false;
+}
+
+bool insert_element_chain_overwrites_all(const llvm::InsertElementInst* ie, uint64_t num_lanes,
+                                         std::vector<bool> covered, uint64_t covered_count) {
+  const auto* idx_ci = llvm::dyn_cast<llvm::ConstantInt>(ie->getOperand(2));
+  if (!idx_ci) return false;
+  const llvm::APInt& idx_ap = idx_ci->getValue();
+  if (idx_ap.uge(num_lanes)) return false;
+  const uint64_t lane = idx_ap.getZExtValue();
+  if (!covered[lane]) {
+    covered[lane] = true;
+    ++covered_count;
+  }
+  if (covered_count == num_lanes) return true;
+  if (ie->use_empty()) return false;
+  for (const llvm::Use& u : ie->uses()) {
+    const auto* next_ie = llvm::dyn_cast<llvm::InsertElementInst>(u.getUser());
+    if (!next_ie || u.getOperandNo() != 0) return false;
+    if (!insert_element_chain_overwrites_all(next_ie, num_lanes, covered, covered_count)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<uint64_t> aggregate_leaf_count(const llvm::Type* ty, uint64_t max_leaves) {
+  if (!ty) return std::nullopt;
+  if (const auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+    uint64_t total = 0;
+    for (unsigned i = 0; i < st->getNumElements(); ++i) {
+      auto sub = aggregate_leaf_count(st->getElementType(i), max_leaves - total);
+      if (!sub) return std::nullopt;
+      total += *sub;
+      if (total > max_leaves) return std::nullopt;
+    }
+    return total;
+  }
+  if (const auto* at = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+    uint64_t n = at->getNumElements();
+    if (n == 0) return 0;
+    auto elem = aggregate_leaf_count(at->getElementType(), max_leaves);
+    if (!elem) return std::nullopt;
+    if (*elem == 0) return 0;
+    if (n > max_leaves / *elem) return std::nullopt;
+    return n * (*elem);
+  }
+  return 1;
+}
+
+std::optional<std::pair<uint64_t, uint64_t>> insert_value_leaf_range(const llvm::Type* agg_ty,
+                                                                     llvm::ArrayRef<unsigned> indices,
+                                                                     uint64_t max_leaves) {
+  uint64_t offset = 0;
+  const llvm::Type* cur = agg_ty;
+  for (unsigned idx : indices) {
+    if (const auto* st = llvm::dyn_cast<llvm::StructType>(cur)) {
+      if (idx >= st->getNumElements()) return std::nullopt;
+      for (unsigned k = 0; k < idx; ++k) {
+        auto sub = aggregate_leaf_count(st->getElementType(k), max_leaves);
+        if (!sub) return std::nullopt;
+        offset += *sub;
+      }
+      cur = st->getElementType(idx);
+    } else if (const auto* at = llvm::dyn_cast<llvm::ArrayType>(cur)) {
+      if (idx >= at->getNumElements()) return std::nullopt;
+      auto elem = aggregate_leaf_count(at->getElementType(), max_leaves);
+      if (!elem) return std::nullopt;
+      offset += static_cast<uint64_t>(idx) * (*elem);
+      cur = at->getElementType();
+    } else {
+      return std::nullopt;
+    }
+  }
+  auto span = aggregate_leaf_count(cur, max_leaves);
+  if (!span) return std::nullopt;
+  return std::make_pair(offset, *span);
+}
+
+bool insert_value_chain_overwrites_all(const llvm::InsertValueInst* iv, const llvm::Type* agg_ty, uint64_t total_leaves,
+                                       std::vector<bool> covered, uint64_t covered_count) {
+  auto range = insert_value_leaf_range(agg_ty, iv->getIndices(), kMaxAggregateLeaves);
+  if (!range) return false;
+  auto [offset, span] = *range;
+  if (offset + span > total_leaves) return false;
+  for (uint64_t i = offset; i < offset + span; ++i) {
+    if (!covered[i]) {
+      covered[i] = true;
+      ++covered_count;
+    }
+  }
+  if (covered_count == total_leaves) return true;
+  if (iv->use_empty()) return false;
+  for (const llvm::Use& u : iv->uses()) {
+    const auto* next_iv = llvm::dyn_cast<llvm::InsertValueInst>(u.getUser());
+    if (!next_iv || u.getOperandNo() != 0) return false;
+    if (!insert_value_chain_overwrites_all(next_iv, agg_ty, total_leaves, covered, covered_count)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool verify_no_leaked_poison(const llvm::Module& mod, std::string* error_out) {
+  auto report_error = [&](const llvm::Function& F, const llvm::Instruction& I, unsigned op_idx, const char* reason) {
+    if (!error_out) return;
+    std::string msg;
+    llvm::raw_string_ostream rso(msg);
+    rso << "Leaked PoisonValue in function @" << F.getName() << " at operand " << op_idx << " (" << reason
+        << "): " << I;
+    rso.flush();
+    *error_out = std::move(msg);
+  };
+
+  for (const llvm::Function& F : mod) {
+    if (F.isDeclaration()) continue;
+    for (const llvm::BasicBlock& BB : F) {
+      for (const llvm::Instruction& I : BB) {
+        for (const llvm::Use& U : I.operands()) {
+          const llvm::Value* op = U.get();
+          const unsigned op_idx = U.getOperandNo();
+          if (llvm::isa<llvm::PoisonValue>(op)) {
+            if (const auto* ie = llvm::dyn_cast<llvm::InsertElementInst>(&I)) {
+              if (op_idx == 0) {
+                if (const auto* fvt = llvm::dyn_cast<llvm::FixedVectorType>(ie->getType())) {
+                  const uint64_t n = fvt->getNumElements();
+                  if (n > 0 && n <= kMaxAggregateLeaves &&
+                      insert_element_chain_overwrites_all(ie, n, std::vector<bool>(n, false), 0)) {
+                    continue;
+                  }
+                }
+              }
+              report_error(F, I, op_idx, "insertelement does not completely overwrite poison vector");
+              return false;
+            }
+            if (const auto* iv = llvm::dyn_cast<llvm::InsertValueInst>(&I)) {
+              if (op_idx == 0) {
+                if (auto total = aggregate_leaf_count(iv->getType(), kMaxAggregateLeaves);
+                    total && *total > 0 &&
+                    insert_value_chain_overwrites_all(iv, iv->getType(), *total, std::vector<bool>(*total, false), 0)) {
+                  continue;
+                }
+              }
+              report_error(F, I, op_idx, "insertvalue does not completely overwrite poison aggregate");
+              return false;
+            }
+            report_error(F, I, op_idx, "direct PoisonValue operand");
+            return false;
+          }
+          if (const auto* c = llvm::dyn_cast<llvm::Constant>(op)) {
+            llvm::SmallPtrSet<const llvm::Constant*, 16> visited;
+            if (contains_poison_constant(c, visited)) {
+              report_error(F, I, op_idx, "constant operand contains PoisonValue");
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool LiftedModule::verify_no_leaked_poison(std::string* error_out) const {
+  if (!mod_) {
+    if (error_out) *error_out = "LiftedModule has null llvm::Module";
+    return false;
+  }
+  return karyo::verify_no_leaked_poison(*mod_, error_out);
+}
+
 std::unordered_map<std::string, VA> LiftedModule::extern_symbols() const {
   std::unordered_map<std::string, VA> out;
   if (!mod_) return out;
@@ -4364,6 +4551,10 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
   std::string verify_err;
   if (!lm->verify(&verify_err)) {
     throw std::runtime_error("LLVM IR verification failed after lifting " + fname + ":\n" + verify_err);
+  }
+  std::string poison_err;
+  if (!lm->verify_no_leaked_poison(&poison_err)) {
+    throw std::runtime_error("Post-lift PoisonValue invariant failed after lifting " + fname + ":\n" + poison_err);
   }
 
   // Apply post-lifting cleanup passes as requested

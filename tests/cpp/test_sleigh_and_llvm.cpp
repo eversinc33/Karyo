@@ -1647,3 +1647,189 @@ TEST(SleighLLVMTest, ConcurrentLiftInsnThreadSafe) {
   }
   EXPECT_EQ(failures.load(), 0);
 }
+
+TEST(SleighLLVMTest, PostLiftNoLeakedPoisonInvariant) {
+  auto parse_and_check = [](const std::string& ir, bool expect_ok, const char* label) {
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr) << label;
+    std::string verr;
+    ASSERT_TRUE(mod->verify(&verr)) << label << " LLVM verify failed: " << verr;
+
+    std::string perr;
+    bool ok_member = mod->verify_no_leaked_poison(&perr);
+    std::string perr_free;
+    bool ok_free = karyo::verify_no_leaked_poison(mod->module(), &perr_free);
+    EXPECT_EQ(ok_member, ok_free) << label;
+    EXPECT_EQ(ok_member, expect_ok) << label << " err=" << perr;
+    if (!expect_ok) {
+      EXPECT_FALSE(perr.empty()) << label << " should report diagnostic context";
+    }
+  };
+
+  // 1. Direct `ret i32 poison` -> rejected.
+  parse_and_check(R"(
+    define i32 @ret_poison() {
+    entry:
+      ret i32 poison
+    }
+  )",
+                  false, "ret_poison");
+
+  // 2. Arithmetic operand `add i32 %x, poison` -> rejected.
+  parse_and_check(R"(
+    define i32 @add_poison(i32 %x) {
+    entry:
+      %r = add i32 %x, poison
+      ret i32 %r
+    }
+  )",
+                  false, "add_poison");
+
+  // 3. Constant aggregate / vector containing poison -> rejected.
+  parse_and_check(R"(
+    define <2 x i32> @const_vec_poison() {
+    entry:
+      ret <2 x i32> <i32 1, i32 poison>
+    }
+  )",
+                  false, "const_vec_poison");
+
+  parse_and_check(R"(
+    define { i32, i32 } @const_struct_poison() {
+    entry:
+      ret { i32, i32 } { i32 1, i32 poison }
+    }
+  )",
+                  false, "const_struct_poison");
+
+  // 4. Partially-overwritten insertelement <4 x i32> poison (lanes 0, 1, 2 only — lane 3 missing) -> rejected.
+  parse_and_check(R"(
+    define <4 x i32> @partial_ie(i32 %a, i32 %b, i32 %c) {
+    entry:
+      %v0 = insertelement <4 x i32> poison, i32 %a, i32 0
+      %v1 = insertelement <4 x i32> %v0, i32 %b, i32 1
+      %v2 = insertelement <4 x i32> %v1, i32 %c, i32 2
+      ret <4 x i32> %v2
+    }
+  )",
+                  false, "partial_ie");
+
+  // 5. Duplicate lane insertelement (4 inserts, lane 3 still missing) -> rejected.
+  parse_and_check(R"(
+    define <4 x i32> @dup_lane_ie(i32 %a, i32 %b, i32 %c, i32 %d) {
+    entry:
+      %v0 = insertelement <4 x i32> poison, i32 %a, i32 0
+      %v1 = insertelement <4 x i32> %v0, i32 %b, i32 0
+      %v2 = insertelement <4 x i32> %v1, i32 %c, i32 1
+      %v3 = insertelement <4 x i32> %v2, i32 %d, i32 2
+      ret <4 x i32> %v3
+    }
+  )",
+                  false, "dup_lane_ie");
+
+  // 6. Dynamic index insertelement -> rejected.
+  parse_and_check(R"(
+    define <2 x i32> @dyn_idx_ie(i32 %a, i32 %b, i32 %idx) {
+    entry:
+      %v0 = insertelement <2 x i32> poison, i32 %a, i32 %idx
+      %v1 = insertelement <2 x i32> %v0, i32 %b, i32 1
+      ret <2 x i32> %v1
+    }
+  )",
+                  false, "dyn_idx_ie");
+
+  // 7. Partially-overwritten insertvalue {i32, i32} poison (index 0 only) -> rejected.
+  parse_and_check(R"(
+    define { i32, i32 } @partial_iv(i32 %a) {
+    entry:
+      %s0 = insertvalue { i32, i32 } poison, i32 %a, 0
+      ret { i32, i32 } %s0
+    }
+  )",
+                  false, "partial_iv");
+
+  // 8. Mid-chain leak on insertelement (v0 stored before lane 1 written) -> rejected.
+  parse_and_check(R"(
+    define <2 x i32> @mid_chain_ie_leak(i32 %a, i32 %b, ptr %p) {
+    entry:
+      %v0 = insertelement <2 x i32> poison, i32 %a, i32 0
+      store <2 x i32> %v0, ptr %p
+      %v1 = insertelement <2 x i32> %v0, i32 %b, i32 1
+      ret <2 x i32> %v1
+    }
+  )",
+                  false, "mid_chain_ie_leak");
+
+  // 9. Mid-chain leak on insertvalue -> rejected.
+  parse_and_check(R"(
+    define { i32, i32 } @mid_chain_iv_leak(i32 %a, i32 %b, ptr %p) {
+    entry:
+      %s0 = insertvalue { i32, i32 } poison, i32 %a, 0
+      store { i32, i32 } %s0, ptr %p
+      %s1 = insertvalue { i32, i32 } %s0, i32 %b, 1
+      ret { i32, i32 } %s1
+    }
+  )",
+                  false, "mid_chain_iv_leak");
+
+  // 10. Completely-overwritten insertelement <4 x i32> poison (lanes 0..3) -> accepted.
+  parse_and_check(R"(
+    define <4 x i32> @complete_ie(i32 %a, i32 %b, i32 %c, i32 %d) {
+    entry:
+      %v0 = insertelement <4 x i32> poison, i32 %a, i32 0
+      %v1 = insertelement <4 x i32> %v0, i32 %b, i32 1
+      %v2 = insertelement <4 x i32> %v1, i32 %c, i32 2
+      %v3 = insertelement <4 x i32> %v2, i32 %d, i32 3
+      ret <4 x i32> %v3
+    }
+  )",
+                  true, "complete_ie");
+
+  // 11. Completely-overwritten insertvalue {i32, i32} poison and nested {i32, {i16, i16}} -> accepted.
+  parse_and_check(R"(
+    define { i32, i32 } @complete_iv(i32 %a, i32 %b) {
+    entry:
+      %s0 = insertvalue { i32, i32 } poison, i32 %a, 0
+      %s1 = insertvalue { i32, i32 } %s0, i32 %b, 1
+      ret { i32, i32 } %s1
+    }
+  )",
+                  true, "complete_iv");
+
+  parse_and_check(R"(
+    define { i32, { i16, i16 } } @complete_nested_iv(i32 %a, i16 %b, i16 %c) {
+    entry:
+      %s0 = insertvalue { i32, { i16, i16 } } poison, i32 %a, 0
+      %s1 = insertvalue { i32, { i16, i16 } } %s0, i16 %b, 1, 0
+      %s2 = insertvalue { i32, { i16, i16 } } %s1, i16 %c, 1, 1
+      ret { i32, { i16, i16 } } %s2
+    }
+  )",
+                  true, "complete_nested_iv");
+
+  // 12. Real freshly lifted x86-64 SIMD function (`movdqu xmm0, [rcx]; pxor xmm0, xmm1; paddd xmm0, xmm1; ret`)
+  // must pass the automatic post-lift invariant check inside LLVMLifter::lift_pcode_cfg() and explicit check.
+  const std::vector<uint8_t> simd_code = {
+      0xF3, 0x0F, 0x6F, 0x01,  // movdqu xmm0, [rcx]
+      0x66, 0x0F, 0xEF, 0xC1,  // pxor xmm0, xmm1
+      0x66, 0x0F, 0xFE, 0xC1,  // paddd xmm0, xmm1
+      0xC3,                    // ret
+  };
+  constexpr karyo::VA kSimdVa = 0x140020000ULL;
+  karyo::OverlayMap ov;
+  ov.add_region(kSimdVa, simd_code, karyo::MemoryMutability::Constant, "simd_fn");
+
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::CFG cfg = dis.build_cfg(ov, kSimdVa);
+
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  karyo::LiftOptions opts;
+  opts.promote_registers = false;
+  opts.fold_overlay_constants = false;
+  opts.opt_pipeline = "";
+
+  auto lifted = lifter.lift_cfg(cfg, ov, "simd_poison_check", opts);
+  ASSERT_NE(lifted, nullptr);
+  std::string perr;
+  EXPECT_TRUE(lifted->verify_no_leaked_poison(&perr)) << perr;
+}
