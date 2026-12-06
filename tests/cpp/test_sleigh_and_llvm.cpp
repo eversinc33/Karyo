@@ -2,6 +2,7 @@
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/disasm.hpp>
 #include <karyo/emulator.hpp>
+#include <karyo/func_summary.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pcode_lowering.hpp>
@@ -2022,4 +2023,118 @@ TEST(SleighLLVMTest, StackProbeChkstkDetectedViaStructuredOperands) {
   ASSERT_NE(lm2, nullptr);
   std::string ir2 = lm2->to_ir_string();
   EXPECT_NE(ir2.find("__karyo_va_140002000"), std::string::npos) << ir2;
+}
+
+TEST(SleighLLVMTest, FuncSummaryPrefixedStdcallRetAndCanonicalGpr) {
+  karyo::Disassembler dis32(karyo::Arch::X86);
+
+  // Prefixed `rep ret 0x10` (F3 C2 10 00): must extract stdcall_pop_bytes == 16 via decoded operands.
+  {
+    const std::vector<uint8_t> rep_ret16 = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,  // mov eax, 1
+        0xF3, 0xC2, 0x10, 0x00,        // rep ret 0x10
+    };
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, rep_ret16, karyo::MemoryMutability::Constant, ".text");
+    auto sum = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(sum.analyzed);
+    EXPECT_FALSE(sum.is_noreturn);
+    EXPECT_EQ(sum.stdcall_pop_bytes, 16u);
+  }
+
+  // Operand-size prefixed `66 C2 08 00` (`ret 0x08`): must extract stdcall_pop_bytes == 8.
+  {
+    const std::vector<uint8_t> pref_ret8 = {
+        0x31, 0xC0,              // xor eax, eax
+        0x66, 0xC2, 0x08, 0x00,  // data16 ret 0x08
+    };
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, pref_ret8, karyo::MemoryMutability::Constant, ".text");
+    auto sum = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(sum.analyzed);
+    EXPECT_FALSE(sum.is_noreturn);
+    EXPECT_EQ(sum.stdcall_pop_bytes, 8u);
+  }
+
+  // `__fastfail` (`int 0x29`, CD 29): must be recognized structurally as noreturn trap.
+  {
+    const std::vector<uint8_t> fastfail = {
+        0xB9, 0x05, 0x00, 0x00, 0x00,  // mov ecx, 5
+        0xCD, 0x29,                    // int 0x29
+    };
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, fastfail, karyo::MemoryMutability::Constant, ".text");
+    auto sum = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(sum.analyzed);
+    EXPECT_TRUE(sum.is_noreturn);
+  }
+
+  // Canonical GPR mapping lives in x86_reg_layout.hpp.
+  EXPECT_EQ(karyo::canonical_gpr("eax", karyo::Arch::X86_64), "RAX");
+  EXPECT_EQ(karyo::canonical_gpr("AL", karyo::Arch::X86_64), "RAX");
+  EXPECT_EQ(karyo::canonical_gpr("ah", karyo::Arch::X86_64), "RAX");
+  EXPECT_EQ(karyo::canonical_gpr("sil", karyo::Arch::X86_64), "RSI");
+  EXPECT_EQ(karyo::canonical_gpr("r8d", karyo::Arch::X86_64), "R8");
+  EXPECT_EQ(karyo::canonical_gpr("R15b", karyo::Arch::X86_64), "R15");
+  EXPECT_EQ(karyo::canonical_gpr("ax", karyo::Arch::X86), "EAX");
+  EXPECT_EQ(karyo::canonical_gpr("dl", karyo::Arch::X86), "EDX");
+  EXPECT_EQ(karyo::canonical_gpr("xmm0", karyo::Arch::X86_64), "");
+  EXPECT_EQ(karyo::canonical_gpr("r8", karyo::Arch::X86), "");
+}
+
+TEST(SleighLLVMTest, X86SetccDeclarativeTableAndFlagCorrelation) {
+  // Reject non-SETcc mnemonics (including CET `setssbsy`).
+  EXPECT_FALSE(karyo::is_x86_setcc_mnemonic("setssbsy"));
+  EXPECT_FALSE(karyo::is_x86_setcc_mnemonic("set"));
+  EXPECT_FALSE(karyo::is_x86_setcc_mnemonic("mov"));
+  EXPECT_FALSE(karyo::is_x86_setcc_mnemonic(""));
+  EXPECT_TRUE(karyo::x86_setcc_implied_flags("setssbsy", true).empty());
+  EXPECT_TRUE(karyo::x86_setcc_implied_flags("setssbsy", false).empty());
+
+  // Accept all x86 SETcc forms and aliases.
+  const std::array<const char*, 30> all_setcc = {
+      "seto",  "setno", "setb",  "setc",   "setnae", "setae",  "setnb", "setnc", "sete", "setz",
+      "setne", "setnz", "setbe", "setna",  "seta",   "setnbe", "sets",  "setns", "setp", "setpe",
+      "setnp", "setpo", "setl",  "setnge", "setge",  "setnl",  "setle", "setng", "setg", "setnle",
+  };
+  for (const char* mn : all_setcc) {
+    EXPECT_TRUE(karyo::is_x86_setcc_mnemonic(mn)) << "Expected SETcc: " << mn;
+  }
+
+  auto expect_flags = [](std::string_view mn, bool taken,
+                         std::initializer_list<std::pair<const char*, uint8_t>> expected) {
+    auto got = karyo::x86_setcc_implied_flags(mn, taken);
+    ASSERT_EQ(got.size(), expected.size()) << mn << " taken=" << taken;
+    size_t i = 0;
+    for (const auto& [ename, eval] : expected) {
+      EXPECT_STREQ(got[i].name, ename) << mn;
+      EXPECT_EQ(got[i].value, eval) << mn;
+      ++i;
+    }
+  };
+
+  expect_flags("sete", true, {{"ZF", 1}});
+  expect_flags("setz", false, {{"ZF", 0}});
+  expect_flags("setne", true, {{"ZF", 0}});
+  expect_flags("setnz", false, {{"ZF", 1}});
+  expect_flags("setb", true, {{"CF", 1}});
+  expect_flags("setc", false, {{"CF", 0}});
+  expect_flags("setae", true, {{"CF", 0}});
+  expect_flags("setnc", false, {{"CF", 1}});
+  expect_flags("sets", true, {{"SF", 1}});
+  expect_flags("setns", true, {{"SF", 0}});
+  expect_flags("seto", true, {{"OF", 1}});
+  expect_flags("setno", true, {{"OF", 0}});
+  expect_flags("setp", true, {{"PF", 1}});
+  expect_flags("setpo", true, {{"PF", 0}});
+  expect_flags("setbe", true, {});
+  expect_flags("setbe", false, {{"CF", 0}, {"ZF", 0}});
+  expect_flags("seta", true, {{"CF", 0}, {"ZF", 0}});
+  expect_flags("seta", false, {});
+  expect_flags("setle", true, {});
+  expect_flags("setle", false, {{"ZF", 0}});
+  expect_flags("setg", true, {{"ZF", 0}});
+  expect_flags("setg", false, {});
+  expect_flags("setl", true, {});
+  expect_flags("setge", false, {});
 }

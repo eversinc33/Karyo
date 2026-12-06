@@ -747,6 +747,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     res.final_pc = start_va;
     res.insns_executed = 0;
     res.halted_cleanly = false;
+    res.hit_insn_limit = true;
     res.error = "max_insns is 0";
     return res;
   }
@@ -761,11 +762,15 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     if (hook_ctx.stopped_cleanly || res.final_pc == until_va) {
       res.halted_cleanly = true;
     } else {
+      res.hit_insn_limit = true;
       res.error = "Exceeded max_insns without reaching stop address";
     }
   } else if (hook_ctx.stopped_cleanly) {
     res.halted_cleanly = true;
   } else {
+    if (res.insns_executed >= opts.max_insns) {
+      res.hit_insn_limit = true;
+    }
     res.error = uc_strerror(err);
   }
 
@@ -966,13 +971,7 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
     };
 
     if (!ra.halted_cleanly || !rb.halted_cleanly) {
-      bool a_budget =
-          !ra.halted_cleanly && (ra.insns_executed >= max_insns || ra.error.find("max_insns") != std::string::npos ||
-                                 ra.error.find("budget") != std::string::npos);
-      bool b_budget =
-          !rb.halted_cleanly && (rb.insns_executed >= max_insns || rb.error.find("max_insns") != std::string::npos ||
-                                 rb.error.find("budget") != std::string::npos);
-      if (a_budget || b_budget) {
+      if (ra.hit_insn_limit || rb.hit_insn_limit) {
         vr.status = "budget_exceeded";
       } else if (!ra.halted_cleanly && !rb.halted_cleanly) {
         vr.status = "both_faulted";

@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <span>
+#include <string_view>
 
 namespace karyo {
 
@@ -172,5 +174,19 @@ llvm::Value* emit_sdiv_defined(llvm::IRBuilder<>& builder, llvm::Value* lhs, llv
 inline constexpr unsigned bit_width_to_byte_size(unsigned bits) {
   return (bits + 7u) / 8u;
 }
+
+/// Concrete architectural status-flag assignment implied by a taken/untaken conditional instruction.
+struct X86ImpliedFlag {
+  const char* name = nullptr;
+  uint8_t value = 0;
+};
+
+/// Returns true iff `mnemonic` is an x86 / x86-64 `SETcc` conditional byte-set mnemonic
+/// (excluding non-conditional `set*` instructions such as CET `setssbsy`).
+bool is_x86_setcc_mnemonic(std::string_view mnemonic);
+
+/// Returns the concrete EFLAGS/RFLAGS assignments implied when `SETcc` `mnemonic`
+/// evaluates to `taken` (`true` -> byte 1, `false` -> byte 0).
+std::span<const X86ImpliedFlag> x86_setcc_implied_flags(std::string_view mnemonic, bool taken);
 
 }  // namespace karyo

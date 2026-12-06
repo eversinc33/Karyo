@@ -2338,8 +2338,7 @@ class ExplorerSession {
         ci.pcode.va = cur;
         ci.pcode.length = di->length;
       } else {
-        if (di->mnemonic.size() >= 4 && di->mnemonic.rfind("set", 0) == 0 && di->operands.size() == 1 &&
-            di->mnemonic != "setssbsy") {
+        if (di->operands.size() == 1 && is_x86_setcc_mnemonic(di->mnemonic)) {
           ci.is_setcc = true;
         }
         try {
@@ -5578,37 +5577,8 @@ class ExplorerSession {
                 write_reg8_const(es, bb, fit->second.first, val);
               };
               auto correlate_setcc_flags = [&](ExecStep& es, llvm::BasicBlock* bb, bool branch_val) {
-                const std::string& m = cinsn.dis.mnemonic;
-                if (m == "sete" || m == "setz") {
-                  write_flag_const(es, bb, "ZF", branch_val ? 1 : 0);
-                } else if (m == "setne" || m == "setnz") {
-                  write_flag_const(es, bb, "ZF", branch_val ? 0 : 1);
-                } else if (m == "setb" || m == "setc" || m == "setnae") {
-                  write_flag_const(es, bb, "CF", branch_val ? 1 : 0);
-                } else if (m == "setae" || m == "setnb" || m == "setnc") {
-                  write_flag_const(es, bb, "CF", branch_val ? 0 : 1);
-                } else if (m == "sets") {
-                  write_flag_const(es, bb, "SF", branch_val ? 1 : 0);
-                } else if (m == "setns") {
-                  write_flag_const(es, bb, "SF", branch_val ? 0 : 1);
-                } else if (m == "seto") {
-                  write_flag_const(es, bb, "OF", branch_val ? 1 : 0);
-                } else if (m == "setno") {
-                  write_flag_const(es, bb, "OF", branch_val ? 0 : 1);
-                } else if (m == "setp" || m == "setpe") {
-                  write_flag_const(es, bb, "PF", branch_val ? 1 : 0);
-                } else if (m == "setnp" || m == "setpo") {
-                  write_flag_const(es, bb, "PF", branch_val ? 0 : 1);
-                } else if ((m == "setbe" || m == "setna") && !branch_val) {
-                  write_flag_const(es, bb, "CF", 0);
-                  write_flag_const(es, bb, "ZF", 0);
-                } else if ((m == "seta" || m == "setnbe") && branch_val) {
-                  write_flag_const(es, bb, "CF", 0);
-                  write_flag_const(es, bb, "ZF", 0);
-                } else if ((m == "setle" || m == "setng") && !branch_val) {
-                  write_flag_const(es, bb, "ZF", 0);
-                } else if ((m == "setg" || m == "setnle") && branch_val) {
-                  write_flag_const(es, bb, "ZF", 0);
+                for (const auto& fl : x86_setcc_implied_flags(cinsn.dis.mnemonic, branch_val)) {
+                  write_flag_const(es, bb, fl.name, fl.value);
                 }
               };
 

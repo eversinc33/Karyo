@@ -88,6 +88,7 @@ uint32_t win32_stdcall_pop_bytes(const std::string& api_name);
 
 struct EmulationResult {
   bool halted_cleanly = false;
+  bool hit_insn_limit = false;
   uint64_t insns_executed = 0;
   VA final_pc = 0;
   std::map<std::string, uint64_t> final_regs;

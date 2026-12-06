@@ -16,34 +16,6 @@ std::string to_upper(std::string s) {
   return s;
 }
 
-std::string canonical_gpr(const std::string& tok, Arch arch) {
-  std::string u = to_upper(tok);
-  if (arch == Arch::X86_64) {
-    if (u == "RAX" || u == "EAX" || u == "AX" || u == "AL" || u == "AH") return "RAX";
-    if (u == "RBX" || u == "EBX" || u == "BX" || u == "BL" || u == "BH") return "RBX";
-    if (u == "RCX" || u == "ECX" || u == "CX" || u == "CL" || u == "CH") return "RCX";
-    if (u == "RDX" || u == "EDX" || u == "DX" || u == "DL" || u == "DH") return "RDX";
-    if (u == "RSI" || u == "ESI" || u == "SI" || u == "SIL") return "RSI";
-    if (u == "RDI" || u == "EDI" || u == "DI" || u == "DIL") return "RDI";
-    if (u == "RBP" || u == "EBP" || u == "BP" || u == "BPL") return "RBP";
-    if (u == "RSP" || u == "ESP" || u == "SP" || u == "SPL") return "RSP";
-    for (int i = 8; i <= 15; ++i) {
-      std::string r = "R" + std::to_string(i);
-      if (u == r || u == r + "D" || u == r + "W" || u == r + "B") return r;
-    }
-  } else {
-    if (u == "EAX" || u == "AX" || u == "AL" || u == "AH") return "EAX";
-    if (u == "EBX" || u == "BX" || u == "BL" || u == "BH") return "EBX";
-    if (u == "ECX" || u == "CX" || u == "CL" || u == "CH") return "ECX";
-    if (u == "EDX" || u == "DX" || u == "DL" || u == "DH") return "EDX";
-    if (u == "ESI" || u == "SI") return "ESI";
-    if (u == "EDI" || u == "DI") return "EDI";
-    if (u == "EBP" || u == "BP") return "EBP";
-    if (u == "ESP" || u == "SP") return "ESP";
-  }
-  return {};
-}
-
 }  // namespace
 
 FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap& mem, VA entry_va, size_t max_blocks) {
@@ -69,7 +41,7 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
   auto is_noreturn_trap = [](const InstructionInfo& ins) -> bool {
     std::string mn = to_upper(ins.mnemonic);
     if (mn == "UD2" || mn == "HLT") return true;
-    if (mn == "INT" && ins.raw_bytes.size() == 2 && ins.raw_bytes[0] == 0xCD && ins.raw_bytes[1] == 0x29) {
+    if (mn == "INT" && !ins.operands.empty() && ins.operands[0].type == "imm" && ins.operands[0].imm == 0x29) {
       return true;
     }
     return false;
@@ -95,8 +67,8 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
 
       if (ins.is_ret || mn == "RET" || mn == "RETN") {
         uint32_t pop_b = 0;
-        if (ins.raw_bytes.size() == 3 && ins.raw_bytes[0] == 0xC2) {
-          pop_b = static_cast<uint32_t>(ins.raw_bytes[1]) | (static_cast<uint32_t>(ins.raw_bytes[2]) << 8);
+        if (!ins.operands.empty() && ins.operands[0].type == "imm") {
+          pop_b = static_cast<uint32_t>(ins.operands[0].imm);
         }
         if (!consistent_ret_pop.has_value()) {
           consistent_ret_pop = pop_b;
@@ -107,13 +79,13 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
       }
 
       if (mn == "PUSH" && !ins.operands.empty() && ins.operands[0].type == "reg") {
-        std::string g = canonical_gpr(ins.operands[0].reg, arch);
-        if (!g.empty()) pushed.insert(g);
+        std::string_view g = canonical_gpr(ins.operands[0].reg, arch);
+        if (!g.empty()) pushed.emplace(g);
         continue;
       }
       if (mn == "POP" && !ins.operands.empty() && ins.operands[0].type == "reg") {
-        std::string g = canonical_gpr(ins.operands[0].reg, arch);
-        if (!g.empty()) popped.insert(g);
+        std::string_view g = canonical_gpr(ins.operands[0].reg, arch);
+        if (!g.empty()) popped.emplace(g);
         continue;
       }
 
@@ -137,8 +109,8 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
             sum.writes_global_memory = true;
           }
         } else if (op.type == "reg") {
-          std::string g = canonical_gpr(op.reg, arch);
-          if (!g.empty()) clobbered.insert(g);
+          std::string_view g = canonical_gpr(op.reg, arch);
+          if (!g.empty()) clobbered.emplace(g);
         }
       }
     }

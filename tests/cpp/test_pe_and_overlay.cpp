@@ -513,3 +513,55 @@ TEST(PEImageTest, EmulatorEnforcesWXPermissionsAndMaxInsnsZero) {
   EXPECT_EQ(res_zero.insns_executed, 0u);
   EXPECT_FALSE(res_zero.error.empty());
 }
+
+TEST(PEImageTest, EmulatorHitInsnLimitAndVerifyBudgetExceeded) {
+  karyo::MicroEmulator emu(karyo::Arch::X86_64);
+  const std::vector<uint8_t> rdata(8, 0);
+
+  // Infinite loop: jmp $ (EB FE)
+  const std::vector<uint8_t> inf_loop = {0xEB, 0xFE};
+  auto pe_inf = karyo::PEImage::load_bytes(build_minimal_pe64(inf_loop, rdata), "inf_loop.exe");
+  ASSERT_NE(pe_inf, nullptr);
+
+  karyo::EmulationOptions lim_opts;
+  lim_opts.max_insns = 5;
+  lim_opts.record_trace = false;
+  auto res_lim = emu.emulate(*pe_inf, 0x140001000ULL, nullptr, lim_opts);
+  EXPECT_FALSE(res_lim.halted_cleanly);
+  EXPECT_TRUE(res_lim.hit_insn_limit);
+
+  karyo::EmulationOptions zero_opts;
+  zero_opts.max_insns = 0;
+  auto res_zero = emu.emulate(*pe_inf, 0x140001000ULL, nullptr, zero_opts);
+  EXPECT_FALSE(res_zero.halted_cleanly);
+  EXPECT_TRUE(res_zero.hit_insn_limit);
+
+  // Clean return: mov eax, 7; ret
+  const std::vector<uint8_t> clean_ret = {0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};
+  auto pe_clean = karyo::PEImage::load_bytes(build_minimal_pe64(clean_ret, rdata), "clean_ret.exe");
+  ASSERT_NE(pe_clean, nullptr);
+  auto res_clean = emu.emulate(*pe_clean, 0x140001000ULL);
+  EXPECT_TRUE(res_clean.halted_cleanly) << res_clean.error;
+  EXPECT_FALSE(res_clean.hit_insn_limit);
+
+  // verify_by_emulation classifies instruction-budget exhaustion structurally as "budget_exceeded".
+  karyo::EmulationInputCase ic;
+  auto diff = karyo::MicroEmulator::verify_by_emulation(*pe_inf, 0x140001000ULL, *pe_clean, 0x140001000ULL, {ic},
+                                                        nullptr, nullptr, false, 10);
+  EXPECT_FALSE(diff.passed);
+  ASSERT_EQ(diff.results.size(), 1u);
+  EXPECT_EQ(diff.results[0].status, "budget_exceeded");
+}
+
+TEST(PEImageTest, PEImageSha256MatchesStandardVector) {
+  // NIST FIPS 180-4 SHA-256 test vector for "abc" (0x61, 0x62, 0x63):
+  const std::vector<uint8_t> abc = {'a', 'b', 'c'};
+  auto raw_img = karyo::PEImage::from_raw_code(karyo::Arch::X86_64, 0x140000000ULL, 0x140001000ULL, abc, "abc.bin");
+  ASSERT_NE(raw_img, nullptr);
+  EXPECT_EQ(raw_img->sha256(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+  // Empty input SHA-256 test vector:
+  auto empty_img = karyo::PEImage::from_raw_code(karyo::Arch::X86_64, 0x140000000ULL, 0x140001000ULL, {}, "empty.bin");
+  ASSERT_NE(empty_img, nullptr);
+  EXPECT_EQ(empty_img->sha256(), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+}

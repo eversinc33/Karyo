@@ -116,4 +116,56 @@ llvm::Value* emit_sdiv_defined(llvm::IRBuilder<>& builder, llvm::Value* lhs, llv
   return builder.CreateAnd(nz, not_ovf);
 }
 
+namespace {
+
+constexpr std::array<X86ImpliedFlag, 1> kCF0 = {{{"CF", 0}}};
+constexpr std::array<X86ImpliedFlag, 1> kCF1 = {{{"CF", 1}}};
+constexpr std::array<X86ImpliedFlag, 1> kPF0 = {{{"PF", 0}}};
+constexpr std::array<X86ImpliedFlag, 1> kPF1 = {{{"PF", 1}}};
+constexpr std::array<X86ImpliedFlag, 1> kZF0 = {{{"ZF", 0}}};
+constexpr std::array<X86ImpliedFlag, 1> kZF1 = {{{"ZF", 1}}};
+constexpr std::array<X86ImpliedFlag, 1> kSF0 = {{{"SF", 0}}};
+constexpr std::array<X86ImpliedFlag, 1> kSF1 = {{{"SF", 1}}};
+constexpr std::array<X86ImpliedFlag, 1> kOF0 = {{{"OF", 0}}};
+constexpr std::array<X86ImpliedFlag, 1> kOF1 = {{{"OF", 1}}};
+constexpr std::array<X86ImpliedFlag, 2> kCF0ZF0 = {{{"CF", 0}, {"ZF", 0}}};
+
+struct SetccSpec {
+  std::string_view mnemonic;
+  std::span<const X86ImpliedFlag> when_true;
+  std::span<const X86ImpliedFlag> when_false;
+};
+
+constexpr std::array<SetccSpec, 30> kSetccTable = {{
+    {"seto", kOF1, kOF0},   {"setno", kOF0, kOF1},  {"setb", kCF1, kCF0},  {"setc", kCF1, kCF0},
+    {"setnae", kCF1, kCF0}, {"setae", kCF0, kCF1},  {"setnb", kCF0, kCF1}, {"setnc", kCF0, kCF1},
+    {"sete", kZF1, kZF0},   {"setz", kZF1, kZF0},   {"setne", kZF0, kZF1}, {"setnz", kZF0, kZF1},
+    {"setbe", {}, kCF0ZF0}, {"setna", {}, kCF0ZF0}, {"seta", kCF0ZF0, {}}, {"setnbe", kCF0ZF0, {}},
+    {"sets", kSF1, kSF0},   {"setns", kSF0, kSF1},  {"setp", kPF1, kPF0},  {"setpe", kPF1, kPF0},
+    {"setnp", kPF0, kPF1},  {"setpo", kPF0, kPF1},  {"setl", {}, {}},      {"setnge", {}, {}},
+    {"setge", {}, {}},      {"setnl", {}, {}},      {"setle", {}, kZF0},   {"setng", {}, kZF0},
+    {"setg", kZF0, {}},     {"setnle", kZF0, {}},
+}};
+
+const SetccSpec* lookup_setcc(std::string_view mnemonic) {
+  for (const auto& entry : kSetccTable) {
+    if (detail::ascii_iequals(mnemonic, entry.mnemonic)) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+bool is_x86_setcc_mnemonic(std::string_view mnemonic) {
+  return lookup_setcc(mnemonic) != nullptr;
+}
+
+std::span<const X86ImpliedFlag> x86_setcc_implied_flags(std::string_view mnemonic, bool taken) {
+  const SetccSpec* spec = lookup_setcc(mnemonic);
+  if (!spec) return {};
+  return taken ? spec->when_true : spec->when_false;
+}
+
 }  // namespace karyo

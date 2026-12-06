@@ -93,6 +93,61 @@ inline constexpr const char* ret_reg_name(Arch arch) {
   return (arch == Arch::X86_64) ? "RAX" : "EAX";
 }
 
+namespace detail {
+
+inline constexpr bool ascii_iequals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    char ca = (a[i] >= 'a' && a[i] <= 'z') ? static_cast<char>(a[i] - 'a' + 'A') : a[i];
+    char cb = (b[i] >= 'a' && b[i] <= 'z') ? static_cast<char>(b[i] - 'a' + 'A') : b[i];
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+}  // namespace detail
+
+/// Maps an x86 / x86-64 GPR or sub-register name (case-insensitive, e.g. `eax`, `AX`, `al`,
+/// `ah`, `sil`, `r8d`) to its canonical full-width GPR name (`"RAX"`..`"R15"` on x86-64,
+/// `"EAX"`..`"EDI"` on x86), or `""` if not an architectural GPR for `arch`.
+inline constexpr std::string_view canonical_gpr(std::string_view tok, Arch arch) {
+  struct GprAlias {
+    std::string_view alias;
+    std::string_view canon;
+  };
+  if (arch == Arch::X86_64) {
+    constexpr std::array<GprAlias, 68> kX64Aliases = {{
+        {"RAX", "RAX"},  {"EAX", "RAX"},  {"AX", "RAX"},   {"AL", "RAX"},   {"AH", "RAX"},   {"RBX", "RBX"},
+        {"EBX", "RBX"},  {"BX", "RBX"},   {"BL", "RBX"},   {"BH", "RBX"},   {"RCX", "RCX"},  {"ECX", "RCX"},
+        {"CX", "RCX"},   {"CL", "RCX"},   {"CH", "RCX"},   {"RDX", "RDX"},  {"EDX", "RDX"},  {"DX", "RDX"},
+        {"DL", "RDX"},   {"DH", "RDX"},   {"RSI", "RSI"},  {"ESI", "RSI"},  {"SI", "RSI"},   {"SIL", "RSI"},
+        {"RDI", "RDI"},  {"EDI", "RDI"},  {"DI", "RDI"},   {"DIL", "RDI"},  {"RBP", "RBP"},  {"EBP", "RBP"},
+        {"BP", "RBP"},   {"BPL", "RBP"},  {"RSP", "RSP"},  {"ESP", "RSP"},  {"SP", "RSP"},   {"SPL", "RSP"},
+        {"R8", "R8"},    {"R8D", "R8"},   {"R8W", "R8"},   {"R8B", "R8"},   {"R9", "R9"},    {"R9D", "R9"},
+        {"R9W", "R9"},   {"R9B", "R9"},   {"R10", "R10"},  {"R10D", "R10"}, {"R10W", "R10"}, {"R10B", "R10"},
+        {"R11", "R11"},  {"R11D", "R11"}, {"R11W", "R11"}, {"R11B", "R11"}, {"R12", "R12"},  {"R12D", "R12"},
+        {"R12W", "R12"}, {"R12B", "R12"}, {"R13", "R13"},  {"R13D", "R13"}, {"R13W", "R13"}, {"R13B", "R13"},
+        {"R14", "R14"},  {"R14D", "R14"}, {"R14W", "R14"}, {"R14B", "R14"}, {"R15", "R15"},  {"R15D", "R15"},
+        {"R15W", "R15"}, {"R15B", "R15"},
+    }};
+    for (const auto& entry : kX64Aliases) {
+      if (detail::ascii_iequals(tok, entry.alias)) return entry.canon;
+    }
+    return {};
+  }
+
+  constexpr std::array<GprAlias, 24> kX86Aliases = {{
+      {"EAX", "EAX"}, {"AX", "EAX"}, {"AL", "EAX"},  {"AH", "EAX"}, {"EBX", "EBX"}, {"BX", "EBX"},
+      {"BL", "EBX"},  {"BH", "EBX"}, {"ECX", "ECX"}, {"CX", "ECX"}, {"CL", "ECX"},  {"CH", "ECX"},
+      {"EDX", "EDX"}, {"DX", "EDX"}, {"DL", "EDX"},  {"DH", "EDX"}, {"ESI", "ESI"}, {"SI", "ESI"},
+      {"EDI", "EDI"}, {"DI", "EDI"}, {"EBP", "EBP"}, {"BP", "EBP"}, {"ESP", "ESP"}, {"SP", "ESP"},
+  }};
+  for (const auto& entry : kX86Aliases) {
+    if (detail::ascii_iequals(tok, entry.alias)) return entry.canon;
+  }
+  return {};
+}
+
 /// Canonical SLEIGH register-space offsets for x86 / x86-64 EFLAGS/RFLAGS condition bits.
 struct X86FlagOffsets {
   static constexpr uint64_t kCF = 0x200;
