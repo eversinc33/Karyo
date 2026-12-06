@@ -846,6 +846,13 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
       break;
     }
     case TargetKind::IndirectCall: {
+      // If this node previously had indirect targets expanded (e.g. a loop back-edge or widened
+      // ancestor causing re-emission of `nk`), keep those cases wired in an open SwitchInst
+      // so the CFG stays intact while any newly-exposed targets remain open on default.
+      if (auto eit = expanded_node_targets_.find(nk); eit != expanded_node_targets_.end() && !eit->second.empty()) {
+        emit_open_indirect_switch(s, target_sv, is_call, nk, eit->second, ir);
+        break;
+      }
       bool in_disp = in_va_ranges(nk.addr, opts_.node_key.dispatcher_ranges);
       if (is_call ||
           (opts_.speculative_indirect_tail_calls && !in_disp && read_reg_u64(s.st, sp_reg_name_).has_value())) {
@@ -860,13 +867,6 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
             break;
           }
         }
-      }
-      // If this node previously had indirect targets expanded (e.g. a loop back-edge that
-      // caused widening and re-emission of `nk`), keep those cases wired in an open SwitchInst
-      // so the loop CFG stays intact while any newly-exposed targets remain open on default.
-      if (auto eit = expanded_node_targets_.find(nk); eit != expanded_node_targets_.end() && !eit->second.empty()) {
-        emit_open_indirect_switch(s, target_sv, is_call, nk, eit->second, ir);
-        break;
       }
       auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
       uint64_t sid = next_site_id_++;

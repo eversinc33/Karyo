@@ -2707,3 +2707,90 @@ def test_widened_loop_preserves_expanded_indirect_backedge(tmp_path: Path) -> No
     assert diff.passed, f"Recovered widened loop diverged from Unicorn: {diff.results}\n{res2.ir.text}"
     assert [r.expected_ret for r in diff.results] == [2, 3, 4, 5, 5]
 
+
+def test_widened_ancestor_reuses_orphaned_expanded_successor(tmp_path: Path) -> None:
+    """When a widened ancestor re-emits, an indirect-branch successor whose only predecessor was
+    that ancestor must be widened in-place rather than abandoned into a new split_id that orphans
+    its already-expanded downstream subgraph."""
+    text = bytearray(b"\xCC" * 0x200)
+    # 0x140001000 (entry):
+    #   xor edx, edx                        ; 31 D2
+    #   mov r10d, 1                         ; 41 BA 01 00 00 00
+    #   jmp 0x140001010                     ; EB 06
+    entry = b"\x31\xD2\x41\xBA\x01\x00\x00\x00\xEB\x06"
+    text[0 : len(entry)] = entry
+
+    # 0x140001010 (ancestor):
+    #   inc edx                             ; FF C2
+    #   jmp 0x140001020                     ; EB 0C
+    text[0x10:0x14] = b"\xFF\xC2\xEB\x0C"
+
+    # 0x140001020 (dispatch - indirect branch; uses r10 as concrete dep):
+    #   mov r8, rcx                         ; 49 89 C8
+    #   shl r8, 2                           ; 49 C1 E0 02
+    #   and r8d, 3                          ; 41 83 E0 03 (0 in LLVM, symbolic in emit_node)
+    #   mov rax, r10                        ; 4C 89 D0
+    #   xor rax, r10                        ; 4C 31 D0  (records r10 in node_cf_deps_, evaluates to 0)
+    #   or rax, r8                          ; 4C 09 C0
+    #   add rax, 0x140001060                ; 48 05 ... -> use movabs r9, 0x140001060; add rax, r9
+    #   jmp rax                             ; FF E0
+    dispatch = (
+        b"\x49\x89\xC8"
+        b"\x49\xC1\xE0\x02"
+        b"\x41\x83\xE0\x03"
+        b"\x4C\x89\xD0"
+        b"\x4C\x31\xD0"
+        b"\x4C\x09\xC0"
+        b"\x49\xB9" + struct.pack("<Q", 0x140001060)
+        + b"\x4C\x01\xC8"
+        + b"\xFF\xE0"
+    )
+    text[0x20 : 0x20 + len(dispatch)] = dispatch
+
+    # 0x140001060 (body):
+    #   cmp edx, 2                          ; 83 FA 02
+    #   jge 0x140001090                     ; 7D 2B (0x1065 + 0x2B = 0x1090)
+    #   mov r10d, 2                         ; 41 BA 02 00 00 00
+    #   jmp 0x140001010                     ; EB A3 (0x106D + (-93) = 0x1010)
+    body = b"\x83\xFA\x02\x7D\x2B\x41\xBA\x02\x00\x00\x00\xEB\xA3"
+    text[0x60 : 0x60 + len(body)] = body
+
+    # 0x140001090 (exit):
+    #   mov eax, edx                        ; 89 D0
+    #   add eax, r10d                       ; 44 01 D0  (2 + 2 = 4)
+    #   ret                                 ; C3
+    text[0x90:0x96] = b"\x89\xD0\x44\x01\xD0\xC3"
+
+    pe_path = tmp_path / "widened_ancestor_orphan.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "widened_ancestor_orphan_ws", discover_functions=False)
+    fn = proj.add_function(0x140001000, name="widened_ancestor_fn", size_hint=0x100)
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        func_name="widened_ancestor_fn",
+        num_args=1,
+        max_concrete_loop_iters=0,
+        max_node_splits=4,
+        resolve_indirect_finite_domain=False,
+    )
+
+    res0 = proj.explore_concolic(cfg)
+    assert res0.ir.verify()[0]
+    assert len(res0.jump_indirect_sites) == 1
+    sid0 = res0.jump_indirect_sites[0].site_id
+
+    # Round 1: expanding dispatch -> body widens ancestor (r10: 1 -> TOP).
+    # Ancestor must reuse its orphaned dispatch(split=0) rather than allocating split=1 and
+    # disconnecting body/exit.
+    res1 = proj.explore_concolic(cfg, resume_from=res0, site_targets={sid0: [0x140001060]})
+    assert res1.ir.verify()[0]
+    assert res1.vm_exits == 1, f"Downstream body/exit was orphaned on ancestor widening:\n{res1.ir.text}"
+    dispatch_places = [pl for pl in res1.places if pl.addr == 0x140001020]
+    assert len(dispatch_places) == 1, f"Expected dispatch(split=0) reused in-place, got {dispatch_places}"
+    assert "ret i64 4" in res1.ir.text, res1.ir.text
+
+    diff = fn.verify_by_emulation(res1.ir, inputs=[karyo.InputCase(args=[0]), karyo.InputCase(args=[5])])
+    assert diff.passed, f"Unicorn mismatch: {diff.results}\n{res1.ir.text}"
+    assert [r.expected_ret for r in diff.results] == [4, 4]
+

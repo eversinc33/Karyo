@@ -1840,10 +1840,18 @@ void ExplorerSession::emit_node(const NodeKey& nk) {
   ++rep_.nodes_emitted;
   llvm::BasicBlock* dst_bb = node_bb_[nk];
 
-  for (const auto& old_tk : outgoing_edges_[nk]) {
+  std::set<NodeKey> prev_outgoing = std::move(outgoing_edges_[nk]);
+  for (const auto& old_tk : prev_outgoing) {
     incoming_edges_[old_tk].erase(nk);
   }
   outgoing_edges_[nk].clear();
+
+  struct ReemitGuard {
+    const std::set<NodeKey>*& slot;
+    const std::set<NodeKey>* saved;
+    ~ReemitGuard() { slot = saved; }
+  } reemit_guard{reemit_prev_outgoing_, reemit_prev_outgoing_};
+  reemit_prev_outgoing_ = &prev_outgoing;
 
   // Clear previous instructions on `dst_bb` first so its terminator drops any references to
   // intra-node fork blocks before those fork blocks are erased from the function.

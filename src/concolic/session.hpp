@@ -207,6 +207,7 @@ class ExplorerSession {
   std::map<NodeKey, ConcolicState> node_entry_state_;
   std::map<NodeKey, std::map<NodeKey, ConcolicState>> incoming_edges_;
   std::map<NodeKey, std::set<NodeKey>> outgoing_edges_;
+  const std::set<NodeKey>* reemit_prev_outgoing_ = nullptr;
   std::map<NodeKey, uint32_t> node_revisits_;
   std::deque<NodeKey> worklist_;
   std::set<NodeKey> in_queue_;

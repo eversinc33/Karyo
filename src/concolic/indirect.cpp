@@ -541,7 +541,7 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
 
     JumpIndirectSite site = std::move(sit->second);
     indirect_sites_.erase(sit);
-    if (!site.is_tail_call) {
+    {
       auto& saved = expanded_node_targets_[site.from_nk];
       for (VA tva : tset.targets) {
         if (std::find(saved.begin(), saved.end(), tva) == saved.end()) {

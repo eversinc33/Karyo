@@ -1195,10 +1195,15 @@ void ExplorerSession::enqueue_target(const NodeKey& from_nk, VA next_addr, const
 
     const uint32_t max_splits =
         is_concrete_loop ? std::max(opts_.max_node_splits, opts_.max_concrete_loop_iters) : opts_.max_node_splits;
+    auto is_orphaned_own_succ = [&](const NodeKey& cand) -> bool {
+      if (!reemit_prev_outgoing_ || !reemit_prev_outgoing_->contains(cand)) return false;
+      auto eit = incoming_edges_.find(cand);
+      return eit != incoming_edges_.end() && eit->second.empty();
+    };
     bool found = false;
     for (uint32_t sid = 0; sid < max_splits; ++sid) {
       tk.split_id = sid;
-      if (!node_bb_.contains(tk) || agrees_on_deps(tk)) {
+      if (!node_bb_.contains(tk) || agrees_on_deps(tk) || is_orphaned_own_succ(tk)) {
         found = true;
         break;
       }
