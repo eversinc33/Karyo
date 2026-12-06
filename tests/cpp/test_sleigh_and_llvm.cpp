@@ -1447,3 +1447,139 @@ TEST(SleighLLVMTest, ConcolicDynamicStackStoreNoCrossSpaceAliasing) {
         << ir;
   }
 }
+
+TEST(SleighLLVMTest, DeadFlagElimPreservesFlagsAcrossDirectAndIndirectCallsInReturnBlock) {
+  auto check_case = [](const std::vector<uint8_t>& code, const std::string& name, const std::string& expected_callee) {
+    constexpr karyo::VA kEntryVa = 0x140001000ULL;
+    karyo::OverlayMap ov;
+    ov.add_region(kEntryVa, code, karyo::MemoryMutability::Constant);
+
+    karyo::Disassembler dis(karyo::Arch::X86_64);
+    auto cfg = dis.build_cfg(ov, kEntryVa);
+    ASSERT_EQ(cfg.blocks.size(), 1u) << name;
+    ASSERT_TRUE(cfg.blocks.at(kEntryVa).is_return_block) << name;
+
+    karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+    karyo::LiftOptions opts;
+    opts.eliminate_dead_flags = true;
+    opts.promote_registers = false;
+    opts.fold_overlay_constants = false;
+    opts.opt_pipeline = "";
+
+    auto mod = lifter.lift_cfg(cfg, ov, name, opts);
+    ASSERT_NE(mod, nullptr) << name;
+    std::string verr;
+    ASSERT_TRUE(mod->verify(&verr)) << name << ": " << verr;
+
+    llvm::Function* fn = mod->module().getFunction(name);
+    ASSERT_NE(fn, nullptr) << name;
+
+    bool saw_cf_set_before_call = false;
+    bool saw_call = false;
+    for (const auto& BB : *fn) {
+      if (BB.getName() == "entry") continue;
+      for (const auto& I : BB) {
+        if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+          if (st->getPointerOperand()->getName() == "CF") {
+            if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(st->getValueOperand())) {
+              if (ci->getZExtValue() == 1 && !saw_call) {
+                saw_cf_set_before_call = true;
+              }
+            }
+          }
+        }
+        if (const auto* call = llvm::dyn_cast<llvm::CallInst>(&I)) {
+          if (const auto* callee = call->getCalledFunction()) {
+            if (callee->getName().contains(expected_callee)) {
+              saw_call = true;
+            }
+          }
+        }
+      }
+    }
+
+    EXPECT_TRUE(saw_call) << name << " missing expected call\n" << mod->to_ir_string();
+    EXPECT_TRUE(saw_cf_set_before_call) << name << ": CF=1 store before call was deleted by dead-flag elimination!\n"
+                                        << mod->to_ir_string();
+  };
+
+  // Direct call in return block: stc; call +0x10; ret
+  check_case({0xF9, 0xE8, 0x10, 0x00, 0x00, 0x00, 0xC3}, "stc_call_direct_ret", "__karyo_va_");
+  // Indirect call in return block: stc; call rcx; ret
+  check_case({0xF9, 0xFF, 0xD1, 0xC3}, "stc_call_indirect_ret", "karyo.call_indirect");
+}
+
+TEST(SleighLLVMTest, DeadFlagElimPreservesLoadProducingFlagInReturnBlock) {
+  constexpr karyo::VA kEntryVa = 0x140001000ULL;
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+
+  auto cf_vn = lifter.sleigh().register_varnode("CF");
+  auto rcx_vn = lifter.sleigh().register_varnode("RCX");
+  auto rip_vn = lifter.sleigh().register_varnode("RIP");
+  ASSERT_TRUE(cf_vn.has_value());
+  ASSERT_TRUE(rcx_vn.has_value());
+  ASSERT_TRUE(rip_vn.has_value());
+
+  karyo::PCodeOp load_to_cf;
+  load_to_cf.opcode = static_cast<uint32_t>(ghidra::CPUI_LOAD);
+  load_to_cf.output = *cf_vn;
+  load_to_cf.inputs = {
+      karyo::PCodeVarnode{karyo::VarnodeSpace::Const, 0, 8, ""},
+      *rcx_vn,
+  };
+
+  karyo::PCodeOp ret_op;
+  ret_op.opcode = static_cast<uint32_t>(ghidra::CPUI_RETURN);
+  ret_op.inputs = {*rip_vn};
+
+  karyo::PCodeInsn insn;
+  insn.va = kEntryVa;
+  insn.length = 1;
+  insn.ops = {load_to_cf, ret_op};
+
+  karyo::PCodeBlock pblock;
+  pblock.start_va = kEntryVa;
+  pblock.insns = {insn};
+
+  karyo::BasicBlock bb;
+  bb.start_va = kEntryVa;
+  bb.end_va = kEntryVa + 1;
+  bb.is_return_block = true;
+
+  karyo::CFG cfg;
+  cfg.entry_va = kEntryVa;
+  cfg.blocks[kEntryVa] = bb;
+
+  std::map<karyo::VA, karyo::PCodeBlock> pcode_blocks;
+  pcode_blocks[kEntryVa] = pblock;
+
+  karyo::OverlayMap ov;
+  karyo::LiftOptions opts;
+  opts.eliminate_dead_flags = true;
+  opts.promote_registers = false;
+  opts.fold_overlay_constants = false;
+  opts.opt_pipeline = "";
+
+  auto mod = lifter.lift_pcode_cfg(cfg, pcode_blocks, ov, "load_flag_ret", opts);
+  ASSERT_NE(mod, nullptr);
+  std::string verr;
+  ASSERT_TRUE(mod->verify(&verr)) << verr;
+
+  llvm::Function* fn = mod->module().getFunction("load_flag_ret");
+  ASSERT_NE(fn, nullptr);
+
+  bool saw_target_mem_load = false;
+  for (const auto& BB : *fn) {
+    if (BB.getName() == "entry") continue;
+    for (const auto& I : BB) {
+      if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        if (ld->getPointerAddressSpace() == 1) {
+          saw_target_mem_load = true;
+        }
+      }
+    }
+  }
+
+  EXPECT_TRUE(saw_target_mem_load) << "CPUI_LOAD producing flag CF was dropped by dead-flag elimination!\n"
+                                   << mod->to_ir_string();
+}

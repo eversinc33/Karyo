@@ -3458,6 +3458,7 @@ PCodeBlock eliminate_dead_flags_in_block(const PCodeBlock& block, const std::uno
 
   auto is_pure_op = [](uint32_t opc) {
     switch (static_cast<ghidra::OpCode>(opc)) {
+      case ghidra::CPUI_LOAD:
       case ghidra::CPUI_STORE:
       case ghidra::CPUI_BRANCH:
       case ghidra::CPUI_CBRANCH:
@@ -3484,8 +3485,8 @@ PCodeBlock eliminate_dead_flags_in_block(const PCodeBlock& block, const std::uno
     const PCodeOp& op = *flat[idx].op;
     const auto opc = static_cast<ghidra::OpCode>(op.opcode);
 
-    if (opc == ghidra::CPUI_CALLOTHER) {
-      // Conservatively assume userops may read flags.
+    if (opc == ghidra::CPUI_CALL || opc == ghidra::CPUI_CALLIND || opc == ghidra::CPUI_CALLOTHER) {
+      // Conservatively assume callees and userops may read incoming flags.
       live_flags.insert(flag_offsets.begin(), flag_offsets.end());
     }
 
