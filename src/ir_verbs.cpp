@@ -20,9 +20,11 @@
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -752,6 +754,66 @@ bool LiftedModule::fold_icmp(uint32_t bb_index, uint32_t inst_index, bool value)
     throw std::runtime_error("IR verification failed after fold_icmp: " + err);
   }
   return true;
+}
+
+uint32_t LiftedModule::fold_icmps(const std::vector<std::tuple<uint32_t, uint32_t, bool>>& folds) {
+  if (folds.empty()) return 0;
+  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
+  if (!fn) throw std::invalid_argument("Module has no defined function");
+
+  std::vector<llvm::BasicBlock*> bbs;
+  bbs.reserve(fn->size());
+  for (auto& BB : *fn) {
+    bbs.push_back(&BB);
+  }
+
+  std::map<uint32_t, std::map<uint32_t, bool>> per_bb;
+  for (const auto& [bb_idx, inst_idx, val] : folds) {
+    if (bb_idx >= bbs.size()) {
+      throw std::out_of_range("bb_index out of range for function");
+    }
+    auto& m = per_bb[bb_idx];
+    auto [it, inserted] = m.emplace(inst_idx, val);
+    if (!inserted && it->second != val) {
+      throw std::invalid_argument("fold_icmps received conflicting boolean values for the same icmp instruction");
+    }
+  }
+
+  std::vector<std::pair<llvm::ICmpInst*, bool>> resolved;
+  resolved.reserve(folds.size());
+  for (const auto& [bb_idx, idx_map] : per_bb) {
+    llvm::BasicBlock* bb = bbs[bb_idx];
+    auto target_it = idx_map.begin();
+    uint32_t cur_idx = 0;
+    for (auto& I : *bb) {
+      if (target_it == idx_map.end()) break;
+      if (cur_idx == target_it->first) {
+        auto* icmp = llvm::dyn_cast<llvm::ICmpInst>(&I);
+        if (!icmp) {
+          throw std::invalid_argument("fold_icmps requires every target to be an 'icmp' instruction");
+        }
+        resolved.emplace_back(icmp, target_it->second);
+        ++target_it;
+      }
+      ++cur_idx;
+    }
+    if (target_it != idx_map.end()) {
+      throw std::out_of_range("inst_index out of range for basic block");
+    }
+  }
+
+  for (auto& [icmp, val] : resolved) {
+    llvm::Constant* replacement =
+        val ? llvm::Constant::getAllOnesValue(icmp->getType()) : llvm::Constant::getNullValue(icmp->getType());
+    icmp->replaceAllUsesWith(replacement);
+    icmp->eraseFromParent();
+  }
+
+  std::string err;
+  if (!verify(&err)) {
+    throw std::runtime_error("IR verification failed after fold_icmps: " + err);
+  }
+  return static_cast<uint32_t>(resolved.size());
 }
 
 bool LiftedModule::fold_branch(uint32_t bb_index, uint32_t inst_index, bool take_true) {

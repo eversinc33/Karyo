@@ -959,6 +959,34 @@ PyObject* py_module_fold_icmp(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
+PyObject* py_module_fold_icmps(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  PyObject* folds_obj = nullptr;
+  if (!PyArg_ParseTuple(args, "OO", &cap, &folds_obj)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  PyObject* seq = PySequence_Fast(folds_obj, "folds must be a sequence of (bb_index, inst_index, value) tuples");
+  if (!seq) return nullptr;
+  std::vector<std::tuple<uint32_t, uint32_t, bool>> folds;
+  Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+  folds.reserve(static_cast<size_t>(n));
+  for (Py_ssize_t i = 0; i < n; ++i) {
+    PyObject* item = PySequence_Fast_GET_ITEM(seq, i);
+    unsigned long bb_idx = 0;
+    unsigned long inst_idx = 0;
+    int value = 0;
+    if (!PyArg_ParseTuple(item, "kkp", &bb_idx, &inst_idx, &value)) {
+      Py_DECREF(seq);
+      return nullptr;
+    }
+    folds.emplace_back(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx), value != 0);
+  }
+  Py_DECREF(seq);
+  KARYO_PY_TRY
+  return PyLong_FromUnsignedLong(m->fold_icmps(folds));
+  KARYO_PY_CATCH
+}
+
 PyObject* py_module_fold_branch(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
   unsigned long bb_idx = 0;
@@ -3019,6 +3047,8 @@ NB_MODULE(_karyo_native, m) {
                "Evaluate bounded {0, 1} boolean-domain cone over an IR instruction.");
   bind_varargs("module_dominates", py_module_dominates, "Return True if basic block bb_a dominates basic block bb_b.");
   bind_varargs("module_fold_icmp", py_module_fold_icmp, "Fold an icmp instruction to a constant boolean and erase it.");
+  bind_varargs("module_fold_icmps", py_module_fold_icmps,
+               "Batch-fold icmp instructions to constant booleans and verify IR once.");
   bind_varargs("module_fold_branch", py_module_fold_branch,
                "Fold a conditional branch to an unconditional branch with PHI cleanup.");
   bind_varargs("module_prune_switch_default", py_module_prune_switch_default,

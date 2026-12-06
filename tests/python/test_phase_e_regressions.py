@@ -162,6 +162,46 @@ def test_phi_safe_verbs_fold_icmp_fold_branch_and_prune_switch():
     assert "label %dead_default" not in ir.text.split("dead_default:")[0]
 
 
+def test_fold_icmps_batch_atomic_and_stale_guard():
+    ir_text = """
+    define i64 @test_batch(i64 %x, i64 %y) {
+    entry:
+      %c1 = icmp eq i64 %x, 123
+      %c2 = icmp ne i64 %y, 456
+      %s1 = select i1 %c1, i64 10, i64 20
+      %s2 = select i1 %c2, i64 1, i64 2
+      %r = add i64 %s1, %s2
+      ret i64 %r
+    }
+    """
+    ir = LiftedIR.from_ir(ir_text)
+    insts = ir.blocks[0].insts
+    c1, c2, s1 = insts[0], insts[1], insts[2]
+
+    # Conflicting values on same icmp fails atomically without mutating IR.
+    with pytest.raises(RuntimeError):
+        ir.fold_icmps([(c1, False), (c1, True)])
+    assert "%c1 = icmp eq" in ir.text
+
+    # Non-icmp instruction fails atomically without mutating IR.
+    with pytest.raises(RuntimeError):
+        ir.fold_icmps([(c1, False), (s1, True)])
+    assert "%c1 = icmp eq" in ir.text
+
+    # Batch fold replaces both in one verified pass.
+    n = ir.fold_icmps([(c1, False), (c2, True)])
+    assert n == 2
+    ok, err = ir.verify()
+    assert ok, err
+    assert "icmp" not in ir.text
+    ir.run_passes("function(instcombine,dce)")
+    assert "ret i64 21" in ir.text
+
+    # Stale handle rejected after mutation.
+    with pytest.raises(RuntimeError):
+        ir.fold_icmps([(c1, False)])
+
+
 def test_prune_switch_default_preserves_phi_multiplicity():
     ir_text = """
     define i64 @test_sw_phi(i1 %b) {

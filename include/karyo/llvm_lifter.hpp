@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -189,6 +190,7 @@ class LiftedModule {
                        const std::string& new_succ);
   bool dominates(const std::string& bb_a, const std::string& bb_b) const;
   bool fold_icmp(uint32_t bb_index, uint32_t inst_index, bool value);
+  uint32_t fold_icmps(const std::vector<std::tuple<uint32_t, uint32_t, bool>>& folds);
   bool fold_branch(uint32_t bb_index, uint32_t inst_index, bool take_true);
   bool prune_switch_default(uint32_t bb_index, uint32_t inst_index,
                             std::optional<uint64_t> fallback_case_val = std::nullopt);

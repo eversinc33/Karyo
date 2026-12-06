@@ -388,6 +388,19 @@ class LiftedIR:
             self._sync_workspace()
         return ok
 
+    def fold_icmps(self, folds: Sequence[tuple[IRInstruction, bool]]) -> int:
+        """Batch-replace multiple `icmp` instructions with constant booleans, verifying IR once."""
+        if not folds:
+            return 0
+        raw: list[tuple[int, int, bool]] = []
+        for inst, value in folds:
+            self._check_fresh(inst)
+            raw.append((int(inst.bb_index), int(inst.inst_index), bool(value)))
+        count = int(_native.module_fold_icmps(self._handle, raw))
+        if count > 0:
+            self._sync_workspace()
+        return count
+
     def fold_branch(self, term: IRInstruction, take_true: bool) -> bool:
         """Rewrite conditional `br` into unconditional `br`, updating dead-successor PHIs."""
         self._check_fresh(term)
