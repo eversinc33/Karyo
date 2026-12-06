@@ -401,6 +401,10 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
   if (!has_target) return TargetKind::IndirectCall;
   if (target == opts_.sentinel_va) return TargetKind::SentinelExit;
   if (opts_.call_boundary.noop_vas.contains(target)) return TargetKind::NoopHelper;
+  VA entry_lo = opts_.call_boundary.entry_va ? opts_.call_boundary.entry_va : opts_.entry_va;
+  if (opts_.auto_noop_security_cookie && target != entry_lo && is_security_check_cookie(target)) {
+    return TargetKind::NoopHelper;
+  }
 
   StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
                      opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
@@ -458,7 +462,6 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
   }
 
   // Self-recursion (`target == entry_va` after initial entry)
-  VA entry_lo = opts_.call_boundary.entry_va ? opts_.call_boundary.entry_va : opts_.entry_va;
   VA entry_hi = opts_.call_boundary.entry_end_va;
   bool in_entry_body = (entry_hi > entry_lo) ? (target > entry_lo && target < entry_hi)
                                              : (target > entry_lo && target < entry_lo + 0x400);
@@ -492,7 +495,6 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
   };
 
   if (in_va_ranges(target, opts_.call_boundary.native_call_ranges) && !in_entry_body) {
-    if (opts_.auto_noop_security_cookie && is_security_check_cookie(target)) return TargetKind::NoopHelper;
     std::ostringstream ss;
     ss << "__karyo_va_" << std::hex << target;
     out_eff.symbol_name = ss.str();
@@ -509,7 +511,6 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
   }
   if (in_va_ranges(target, exec_ranges_) && overlay_.is_mapped(target, 1)) {
     if (!opts_.call_boundary.vm_ranges.empty()) {
-      if (opts_.auto_noop_security_cookie && is_security_check_cookie(target)) return TargetKind::NoopHelper;
       std::ostringstream ss;
       ss << "__karyo_va_" << std::hex << target;
       out_eff.symbol_name = ss.str();

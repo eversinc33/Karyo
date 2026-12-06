@@ -221,3 +221,17 @@ def test_security_check_cookie_auto_detected_preserves_rax(tmp_path: Path) -> No
     assert "__karyo_va_140001100" in rep_no_auto.ir.text, (
         f"auto_noop_security_cookie=False should not swallow cookie call:\n{rep_no_auto.ir.text}"
     )
+
+    # Even with a generic custom_call_fn (e.g. .pdata-based classifier), auto_noop_security_cookie=True
+    # still recognizes __security_check_cookie as NoopHelper while False delegates to custom_call_fn.
+    cb_custom = CallBoundarySpec(
+        entry_va=0x140001000,
+        entry_end_va=0x140001040,
+        custom_call_fn=lambda _st, va: (f"sub_{va:x}", 4) if va == 0x140001100 else None,
+    )
+    rep_custom_auto = fn.explore_concolic(ConcolicConfig(optimize=True, call_boundary=cb_custom))
+    assert "sub_140001100" not in rep_custom_auto.ir.text and "add i64" in rep_custom_auto.ir.text
+    rep_custom_off = fn.explore_concolic(
+        ConcolicConfig(optimize=True, auto_noop_security_cookie=False, call_boundary=cb_custom)
+    )
+    assert "sub_140001100" in rep_custom_off.ir.text
