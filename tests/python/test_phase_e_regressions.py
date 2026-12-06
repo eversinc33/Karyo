@@ -787,6 +787,104 @@ exit:
     assert "-5928736942442743234" in mod_even.text, f"Reachable even arm must be preserved:\n{mod_even.text}"
 
 
+def test_site_targets_closing_loop_backedge_stays_open_for_exit(tmp_path):
+    """Closing a CFG loop backedge via site_targets keeps .fswdef open even when loop header state is already symbolic."""
+    import struct
+    from test_concolic_soundness_and_effects import build_pe64_three_sections
+
+    # 0x140001000 (entry):
+    #   mov r9, rcx            ; 49 89 c9  (r9 = (rcx << 1) - (rcx + rcx): symbolic in concolic, 0 in InstCombine)
+    #   shl r9, 1              ; 49 d1 e1
+    #   mov rax, rcx           ; 48 89 c8
+    #   add rax, rcx           ; 48 01 c8
+    #   sub r9, rax            ; 49 29 c1
+    #   mov rax, r9            ; 4c 89 c8
+    #   mov rdx, r9            ; 4c 89 ca
+    #   mov r8, 0x140001040    ; 49 b8 40 10 00 40 01 00 00 00
+    #   test cl, 1             ; f6 c1 01  (diamond join strips TwoVal origin_ids on flags at 0x140001040 in r0)
+    #   jz +5                  ; 74 05
+    #   add rdx, r8            ; 4c 01 c2
+    #   jmp 0x140001040        ; eb 17
+    #   add rdx, r8            ; 4c 01 c2
+    #   jmp 0x140001040        ; eb 12
+    # 0x140001040 (loop):
+    #   add rax, 1             ; 48 83 c0 01
+    #   cmp rax, 4             ; 48 83 f8 04  (CF=1 iff rax < 4)
+    #   sbb rdx, rdx           ; 48 19 d2     (rdx = -1 if rax < 4 else 0; branchless, no intra-insn fork)
+    #   inc rdx                ; 48 ff c2     (rdx = 0 if rax < 4 else 1)
+    #   shl rdx, 6             ; 48 c1 e2 06  (rdx = 0 if rax < 4 else 0x40)
+    #   add rdx, r9            ; 4c 01 ca     (suppresses TwoVal in concolic; InstCombine folds rdx + 0 -> rdx)
+    #   mov r8, 0x140001040    ; 49 b8 40 10 00 40 01 00 00 00
+    #   add rdx, r8            ; 4c 01 c2
+    #   jmp rdx                ; ff e2
+    # 0x140001080 (exit):
+    #   ret                    ; c3 (returns rax == 4)
+    text = bytearray(0x100)
+    entry_code = (
+        bytes.fromhex("49 89 c9 49 d1 e1 48 89 c8 48 01 c8 49 29 c1 4c 89 c8 4c 89 ca 49 b8")
+        + struct.pack("<Q", 0x140001040)
+        + bytes.fromhex("f6 c1 01 74 05 4c 01 c2 eb 17 4c 01 c2 eb 12")
+    )
+    loop_code = (
+        bytes.fromhex("48 83 c0 01 48 83 f8 04 48 19 d2 48 ff c2 48 c1 e2 06 4c 01 ca 49 b8")
+        + struct.pack("<Q", 0x140001040)
+        + bytes.fromhex("4c 01 c2 ff e2")
+    )
+    text[0x00 : len(entry_code)] = entry_code
+    text[0x40 : 0x40 + len(loop_code)] = loop_code
+    text[0x80:0x81] = b"\xc3"
+
+    pe_path = tmp_path / "cycle_site_targets.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "cycle_st_ws", discover_functions=False)
+    fn = proj.add_function(0x140001000, name="cycle_loop_fn", size_hint=0x81)
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        func_name="cycle_loop_fn",
+        num_args=1,
+        symbolic_regs=["RCX"],
+        optimize=True,
+        resolve_indirect_finite_domain=False,
+        node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001100)]),
+    )
+
+    # Round 0: iteration 1 only -> LLVM folds r9 == 0, rax == 1 != 4 -> only backedge 0x140001040 visible.
+    r0 = proj.explore_concolic(cfg)
+    assert len(r0.jump_indirect_sites) == 1
+    s0 = r0.jump_indirect_sites[0]
+
+    # Round 1: inject single cycle-closing backedge [0x140001040].
+    # Because loop header already had fully widened symbolic state in ConcolicState, it does NOT widen or re-emit,
+    # yet closing the backedge MUST keep .fswdef open so the newly-exposed loop exit is discoverable!
+    r1 = proj.explore_concolic(cfg, resume_from=r0, resume_ir=r0.ir, site_targets={s0.site_id: [0x140001040]})
+    assert r1.merge_widens == r0.merge_widens, f"Expected zero re-widening on backedge merge: r0={r0}, r1={r1}"
+    assert r1.nodes_emitted == r0.nodes_emitted, f"Expected zero re-emission on backedge merge: r0={r0}, r1={r1}"
+    assert len(r1.jump_indirect_sites) == 1, f"Closing loop backedge prematurely sealed exit:\n{r1.ir.text}"
+    s1 = r1.jump_indirect_sites[0]
+
+    # Verify the newly opened .fswdef site now exposes the loop exit 0x140001080!
+    by_pos = {(ins.bb_index, ins.inst_index): ins for bb in r1.ir.blocks for ins in bb.insts}
+    ji = next(ins for ins in by_pos.values() if ins.is_karyo_indirect_br() and ins.callee == "karyo.jump_indirect")
+    tgt_op = ji.operands[0]
+    if tgt_op.is_const:
+        exit_targets = [tgt_op.const_int]
+    else:
+        exit_targets = r1.ir.eval_boolean_cone(by_pos[(tgt_op.def_bb_index, tgt_op.def_inst_index)], strict_01=True)
+    assert 0x140001080 in exit_targets, f"Expected loop exit 0x140001080, got {exit_targets}\n{r1.ir.text}"
+
+    # Round 2: resume with discovered exit -> forward exit closes .fswdef cleanly and matches Unicorn!
+    r2 = proj.explore_concolic(cfg, resume_from=r1, resume_ir=r1.ir, site_targets={s1.site_id: exit_targets})
+    assert len(r2.jump_indirect_sites) == 0, f"Expected all sites closed:\n{r2.ir.text}"
+    assert r2.vm_exits >= 1
+    diff = fn.verify_by_emulation(
+        r2.ir,
+        inputs=[karyo.InputCase(args=[0]), karyo.InputCase(args=[12345])],
+    )
+    assert diff.passed, f"Unicorn parity failed: {diff.results}\n{r2.ir.text}"
+
+
+
 
 
 

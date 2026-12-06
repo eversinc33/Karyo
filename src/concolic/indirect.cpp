@@ -7,6 +7,7 @@
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
@@ -18,6 +19,7 @@
 #include <llvm/Transforms/Utils/Cloning.h>
 
 #include <algorithm>
+#include <deque>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -573,19 +575,56 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
       }
     };
 
+    auto collect_ancestors = [&](const llvm::BasicBlock* start) {
+      llvm::DenseSet<const llvm::BasicBlock*> anc;
+      std::deque<const llvm::BasicBlock*> bq;
+      anc.insert(start);
+      bq.push_back(start);
+      while (!bq.empty()) {
+        const llvm::BasicBlock* cur = bq.front();
+        bq.pop_front();
+        for (const llvm::BasicBlock* pred : llvm::predecessors(cur)) {
+          if (anc.insert(pred).second) bq.push_back(pred);
+        }
+      }
+      return anc;
+    };
+    const bool check_cycle = !site.is_call_xfer && !llvm::isa<llvm::ConstantInt>(target_val);
+    const llvm::DenseSet<const llvm::BasicBlock*> ancestors =
+        check_cycle ? collect_ancestors(bb) : llvm::DenseSet<const llvm::BasicBlock*>{};
+    auto case_closes_cycle = [&](const llvm::BasicBlock* case_bb) -> bool {
+      if (ancestors.empty()) return false;
+      for (const llvm::BasicBlock* succ : llvm::successors(case_bb)) {
+        if (ancestors.contains(succ)) return true;
+      }
+      return false;
+    };
+
     if (site.parent_sw != nullptr) {
-      // Closing an open SwitchInst default block: add any newly discovered cases onto the
-      // existing switch and replace the default block body with a closed `ret 0`.
+      std::vector<VA> newly_added;
       for (VA tgt_va : tset.targets) {
-        if (!site.forced_cases.insert(tgt_va).second) continue;
+        if (!site.forced_cases.contains(tgt_va)) newly_added.push_back(tgt_va);
+      }
+      bool closed_cycle = false;
+      for (VA tgt_va : newly_added) {
+        site.forced_cases.insert(tgt_va);
         std::string cname =
             (site.base_bb_name.empty() ? bb->getName().str() : site.base_bb_name) + ".case_" + std::to_string(tgt_va);
         llvm::BasicBlock* case_bb = llvm::BasicBlock::Create(*ctx_, cname, out_fn_);
         node_fork_bbs_[site.from_nk].push_back(case_bb);
         llvm::IRBuilder<> cb(case_bb);
         emit_case_transfer(case_bb, tgt_va, cb);
+        if (case_closes_cycle(case_bb)) closed_cycle = true;
         site.parent_sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
       }
+      if (closed_cycle) {
+        // Adding a new loop back-edge introduces new loop PHIs that can expose additional
+        // targets on subsequent iterations; keep `.fswdef` open until a forward/fixed round.
+        indirect_sites_[tset.block_name] = std::move(site);
+        expanded = true;
+        continue;
+      }
+      // Closing an open SwitchInst default block once no new CFG cycle is introduced.
       while (!bb->empty()) {
         llvm::Instruction* last = &bb->back();
         if (!last->getType()->isVoidTy()) {
@@ -616,24 +655,78 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
       jcall->eraseFromParent();
     }
 
-    if (tset.targets.size() == 1) {
+    if (tset.targets.size() == 1 && !check_cycle) {
       llvm::IRBuilder<> sb(bb);
       emit_case_transfer(bb, tset.targets[0], sb);
     } else {
-      llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, bb->getName().str() + ".swdef", out_fn_);
-      node_fork_bbs_[site.from_nk].push_back(def_bb);
-      llvm::IRBuilder<> dfb(def_bb);
-      dfb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
-
-      llvm::IRBuilder<> sb(bb);
-      llvm::SwitchInst* sw = sb.CreateSwitch(target_val, def_bb, tset.targets.size());
+      std::string base_nm = bb->getName().str();
+      std::vector<std::pair<VA, llvm::BasicBlock*>> cases;
+      cases.reserve(tset.targets.size());
+      bool closed_cycle = false;
       for (VA tgt_va : tset.targets) {
         llvm::BasicBlock* case_bb =
-            llvm::BasicBlock::Create(*ctx_, bb->getName().str() + ".case_" + std::to_string(tgt_va), out_fn_);
+            llvm::BasicBlock::Create(*ctx_, base_nm + ".case_" + std::to_string(tgt_va), out_fn_);
         node_fork_bbs_[site.from_nk].push_back(case_bb);
         llvm::IRBuilder<> cb(case_bb);
         emit_case_transfer(case_bb, tgt_va, cb);
-        sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
+        if (case_closes_cycle(case_bb)) closed_cycle = true;
+        cases.emplace_back(tgt_va, case_bb);
+      }
+
+      llvm::IRBuilder<> sb(bb);
+      if (closed_cycle) {
+        // Expanding a target that actually closes a CFG back-edge creates new loop PHIs
+        // even when the loop header's concolic state is already widened. Keep an open default
+        // `@karyo.jump_indirect` so loop-exit targets exposed by the new PHIs are not sealed off.
+        auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+        llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, base_nm + ".fswdef", out_fn_);
+        node_fork_bbs_[site.from_nk].push_back(def_bb);
+        llvm::SwitchInst* sw = sb.CreateSwitch(target_val, def_bb, cases.size());
+        for (const auto& [tgt_va, case_bb] : cases) {
+          sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
+        }
+
+        llvm::IRBuilder<> dfb(def_bb);
+        uint64_t sid = next_site_id_++;
+        auto* jty = llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx_), {iptr_ty, iptr_ty, i64_ty}, false);
+        auto jfn = mod_->getOrInsertFunction("karyo.jump_indirect", jty);
+        auto* def_jcall = dfb.CreateCall(
+            jfn, {target_val, llvm::ConstantInt::get(iptr_ty, site.from_nk.addr), llvm::ConstantInt::get(i64_ty, sid)});
+        std::string def_bname = def_bb->getName().str();
+        def_jcall->setMetadata("karyo.site", llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, def_bname)));
+
+        JumpIndirectSite def_site;
+        def_site.site_id = sid;
+        def_site.call = def_jcall;
+        def_site.target_expr = target_val;
+        def_site.bb = def_bb;
+        def_site.from_nk = site.from_nk;
+        def_site.st = site.st;
+        def_site.is_tail_call = false;
+        def_site.is_call_xfer = site.is_call_xfer;
+        def_site.two_vals = site.two_vals;
+        def_site.parent_sw = sw;
+        def_site.base_bb_name = base_nm;
+        def_site.forced_cases.insert(tset.targets.begin(), tset.targets.end());
+        site_id_to_bname_[sid] = def_bname;
+        indirect_sites_[def_bname] = std::move(def_site);
+
+        ExecStep ds;
+        ds.dst_bb = def_bb;
+        ds.st = site.st;
+        dfb.CreateRet(load_reg_arg(ds, ret_reg_name_.c_str(), dfb));
+      } else if (cases.size() == 1) {
+        sb.CreateBr(cases[0].second);
+      } else {
+        llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, base_nm + ".swdef", out_fn_);
+        node_fork_bbs_[site.from_nk].push_back(def_bb);
+        llvm::IRBuilder<> dfb(def_bb);
+        dfb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
+
+        llvm::SwitchInst* sw = sb.CreateSwitch(target_val, def_bb, cases.size());
+        for (const auto& [tgt_va, case_bb] : cases) {
+          sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
+        }
       }
     }
     expanded = true;
