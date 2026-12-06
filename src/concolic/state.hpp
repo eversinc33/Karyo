@@ -300,4 +300,18 @@ StackStoreTarget analyze_stack_store_target(const SymVal& addr_sv, uint32_t stor
                                             VA stack_base, VA stack_top, VA stack_arena_end,
                                             const llvm::AllocaInst* regs_alloca, const llvm::DataLayout& dl);
 
+struct StateJoinContext {
+  const OverlayMap& overlay;
+  const std::vector<MemoryArenaSpec>& arenas;
+  VA teb_base = 0;
+  bool fresh_stack = true;
+  bool writable_image_unknown = false;
+  bool symbolic_store_invalidates_writable = false;
+};
+
+/// Sound lattice join `dst = dst |_| src` over concrete registers, `SymMemOverlay`,
+/// correlated `TwoVal` entries, IAT slot provenance, stack-pointer taint, and invalidation flags.
+void join_concolic_states(ConcolicState& dst, const ConcolicState& src, const StateJoinContext& jctx,
+                          bool merge_branch_tag = false);
+
 }  // namespace karyo::concolic

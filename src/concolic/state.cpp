@@ -767,5 +767,163 @@ StackStoreTarget analyze_stack_store_target(const SymVal& addr_sv, uint32_t stor
   return res;
 }
 
+void join_concolic_states(ConcolicState& dst, const ConcolicState& src, const StateJoinContext& jctx,
+                          bool merge_branch_tag) {
+  static const std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> kEmptyRegLookup;
+
+  auto read_state_reg_u64 = [](const ConcolicState& st_in, uint32_t off, uint32_t sz) -> std::optional<uint64_t> {
+    if (sz == 0 || sz > 8 || !st_in.reg_known.known(off, sz)) return std::nullopt;
+    return load_le_apint(st_in.regs.data() + off, sz).getZExtValue();
+  };
+  auto read_state_mem_u64 = [&](const ConcolicState& st_in, VA va, uint32_t sz) -> std::optional<uint64_t> {
+    StateViewImpl view(st_in, jctx.overlay, kEmptyRegLookup, jctx.teb_base, jctx.writable_image_unknown, &jctx.arenas,
+                       jctx.symbolic_store_invalidates_writable);
+    return view.read_mem(va, sz);
+  };
+
+  // Join reg_twoval and mem_twoval using the lattice Concrete(c) <= TwoVal{v0,v1} <= Top.
+  // Preserve `origin_id` only when every surviving entry of that origin has the exact same
+  // join provenance (either both sides identical, or one side concrete matching a single
+  // consistent outcome across all entries of that origin); otherwise strip `origin_id` to 0.
+  enum class OriginJoinKind : uint8_t {
+    BothSame = 0,
+    DstTvSrcConst0 = 1,
+    DstTvSrcConst1 = 2,
+    SrcTvDstConst0 = 3,
+    SrcTvDstConst1 = 4,
+    Invalid = 5,
+  };
+  std::unordered_map<uint64_t, OriginJoinKind> origin_join_status;
+  auto record_origin_join = [&](uint64_t oid, OriginJoinKind kind) {
+    if (oid == 0) return;
+    auto [it, ins] = origin_join_status.emplace(oid, kind);
+    if (!ins && it->second != kind) {
+      it->second = OriginJoinKind::Invalid;
+    }
+  };
+
+  std::map<uint32_t, std::pair<uint32_t, TwoVal>> new_reg_tv;
+  for (const auto& [off, ent] : dst.reg_twoval) {
+    auto [sz, tv] = ent;
+    if (auto sit = src.reg_twoval.find(off); sit != src.reg_twoval.end() && sit->second.first == sz) {
+      const TwoVal& stv = sit->second.second;
+      if (stv == tv) {
+        new_reg_tv[off] = ent;
+        record_origin_join(tv.origin_id, OriginJoinKind::BothSame);
+      } else if (stv.v0 == tv.v0 && stv.v1 == tv.v1 && stv.bits == tv.bits) {
+        new_reg_tv[off] = {sz, tv.strip_origin()};
+      }
+    } else if (auto sc = read_state_reg_u64(src, off, sz); sc && (*sc == tv.v0 || *sc == tv.v1)) {
+      new_reg_tv[off] = ent;
+      if (tv.origin_id != 0) {
+        bool out = (*sc == tv.val_for(true));
+        record_origin_join(tv.origin_id, out ? OriginJoinKind::DstTvSrcConst1 : OriginJoinKind::DstTvSrcConst0);
+      }
+    }
+  }
+  for (const auto& [off, ent] : src.reg_twoval) {
+    if (new_reg_tv.contains(off)) continue;
+    auto [sz, tv] = ent;
+    if (auto dc = read_state_reg_u64(dst, off, sz); dc && (*dc == tv.v0 || *dc == tv.v1)) {
+      new_reg_tv[off] = ent;
+      if (tv.origin_id != 0) {
+        bool out = (*dc == tv.val_for(true));
+        record_origin_join(tv.origin_id, out ? OriginJoinKind::SrcTvDstConst1 : OriginJoinKind::SrcTvDstConst0);
+      }
+    }
+  }
+
+  std::map<VA, std::pair<uint32_t, TwoVal>> new_mem_tv;
+  for (const auto& [va, ent] : dst.mem_twoval) {
+    auto [sz, tv] = ent;
+    if (auto sit = src.mem_twoval.find(va); sit != src.mem_twoval.end() && sit->second.first == sz) {
+      const TwoVal& stv = sit->second.second;
+      if (stv == tv) {
+        new_mem_tv[va] = ent;
+        record_origin_join(tv.origin_id, OriginJoinKind::BothSame);
+      } else if (stv.v0 == tv.v0 && stv.v1 == tv.v1 && stv.bits == tv.bits) {
+        new_mem_tv[va] = {sz, tv.strip_origin()};
+      }
+    } else if (auto sc = read_state_mem_u64(src, va, sz); sc && (*sc == tv.v0 || *sc == tv.v1)) {
+      new_mem_tv[va] = ent;
+      if (tv.origin_id != 0) {
+        bool out = (*sc == tv.val_for(true));
+        record_origin_join(tv.origin_id, out ? OriginJoinKind::DstTvSrcConst1 : OriginJoinKind::DstTvSrcConst0);
+      }
+    }
+  }
+  for (const auto& [va, ent] : src.mem_twoval) {
+    if (new_mem_tv.contains(va)) continue;
+    auto [sz, tv] = ent;
+    if (auto dc = read_state_mem_u64(dst, va, sz); dc && (*dc == tv.v0 || *dc == tv.v1)) {
+      new_mem_tv[va] = ent;
+      if (tv.origin_id != 0) {
+        bool out = (*dc == tv.val_for(true));
+        record_origin_join(tv.origin_id, out ? OriginJoinKind::SrcTvDstConst1 : OriginJoinKind::SrcTvDstConst0);
+      }
+    }
+  }
+
+  for (auto& [off, ent] : new_reg_tv) {
+    uint64_t oid = ent.second.origin_id;
+    if (oid != 0) {
+      auto it = origin_join_status.find(oid);
+      if (it == origin_join_status.end() || it->second == OriginJoinKind::Invalid) {
+        ent.second = ent.second.strip_origin();
+      }
+    }
+  }
+  for (auto& [va, ent] : new_mem_tv) {
+    uint64_t oid = ent.second.origin_id;
+    if (oid != 0) {
+      auto it = origin_join_status.find(oid);
+      if (it == origin_join_status.end() || it->second == OriginJoinKind::Invalid) {
+        ent.second = ent.second.strip_origin();
+      }
+    }
+  }
+
+  if (jctx.fresh_stack) {
+    size_t n = std::max(dst.reg_stack_taint.size(), src.reg_stack_taint.size());
+    for (size_t i = 0; i < n; ++i) {
+      if (src.reg_stack_taint.any(i, 1)) {
+        dst.reg_stack_taint.mark(i, 1, true);
+      }
+    }
+  }
+  for (size_t i = 0; i < dst.reg_known.size(); ++i) {
+    if (dst.reg_known.known(i, 1) && (!src.reg_known.known(i, 1) || dst.regs[i] != src.regs[i])) {
+      dst.reg_known.mark(i, 1, false);
+    }
+  }
+  dst.mem_ov.merge_from(src.mem_ov, jctx.overlay,
+                        jctx.symbolic_store_invalidates_writable && dst.writable_image_invalidated,
+                        jctx.symbolic_store_invalidates_writable && src.writable_image_invalidated,
+                        jctx.writable_image_unknown, &jctx.arenas);
+  dst.reg_twoval = std::move(new_reg_tv);
+  dst.mem_twoval = std::move(new_mem_tv);
+  for (auto it = dst.reg_iat_slot.begin(); it != dst.reg_iat_slot.end();) {
+    auto sit = src.reg_iat_slot.find(it->first);
+    if (sit == src.reg_iat_slot.end() || sit->second != it->second) {
+      it = dst.reg_iat_slot.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = dst.mem_iat_slot.begin(); it != dst.mem_iat_slot.end();) {
+    auto sit = src.mem_iat_slot.find(it->first);
+    if (sit == src.mem_iat_slot.end() || sit->second != it->second) {
+      it = dst.mem_iat_slot.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  dst.writable_image_invalidated = dst.writable_image_invalidated || src.writable_image_invalidated;
+  dst.stack_addr_escaped = dst.stack_addr_escaped || src.stack_addr_escaped;
+  if (merge_branch_tag && dst.branch_tag != src.branch_tag) {
+    dst.branch_tag = 0;
+  }
+}
+
 }  // namespace concolic
 }  // namespace karyo

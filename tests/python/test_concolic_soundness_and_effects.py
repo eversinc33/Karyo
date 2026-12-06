@@ -2519,14 +2519,68 @@ def test_explicit_stack_invalidation_and_indirect_resolution_flags(tmp_path: Pat
     assert res_no_fd.ir.verify()[0]
     assert len(res_no_fd.jump_indirect_sites) == 1
 
+    res_zero_rounds = proj2.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=2,
+            resolve_indirect_finite_domain=True,
+            max_indirect_resolve_rounds=0,
+            optimize=False,
+        )
+    )
+    assert res_zero_rounds.ir.verify()[0]
+    assert len(res_zero_rounds.jump_indirect_sites) == 1
+
     res_fd = proj2.explore_concolic(
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=2,
             resolve_indirect_finite_domain=True,
+            max_indirect_resolve_rounds=1,
         )
     )
     assert res_fd.ir.verify()[0]
     assert len(res_fd.jump_indirect_sites) == 0
     assert res_fd.vm_exits == 4
+
+    # 3. Explicit `speculative_indirect_tail_calls=False` keeps non-call `jmp rcx` with sentinel
+    #    on stack as `@karyo.jump_indirect` rather than emitting a speculative indirect tail call.
+    text3 = bytearray(b"\xCC" * 0x200)
+    # 0x140001000: jmp rcx (FF E1)
+    text3[0:2] = b"\xFF\xE1"
+    # 0x140001100: mov eax, 99; ret
+    text3[0x100 : 0x106] = b"\xB8\x63\x00\x00\x00\xC3"
+    pe3 = tmp_path / "spec_tail_policy.exe"
+    pe3.write_bytes(build_pe64_three_sections(bytes(text3), b"\x00" * 64, b"\x00" * 0x200))
+    proj3 = karyo.create(pe3, tmp_path / "spec_tail_policy_ws", discover_functions=False)
+
+    res_spec = proj3.explore_concolic(
+        karyo.ConcolicConfig(entry_va=0x140001000, num_args=1, speculative_indirect_tail_calls=True)
+    )
+    assert res_spec.ir.verify()[0]
+    assert res_spec.external_calls == 1
+    assert len(res_spec.jump_indirect_sites) == 1
+    assert res_spec.jump_indirect_sites[0].is_tail_call is True
+
+    res_nospec = proj3.explore_concolic(
+        karyo.ConcolicConfig(entry_va=0x140001000, num_args=1, speculative_indirect_tail_calls=False)
+    )
+    assert res_nospec.ir.verify()[0]
+    assert res_nospec.external_calls == 0
+    assert len(res_nospec.jump_indirect_sites) == 1
+    assert res_nospec.jump_indirect_sites[0].is_tail_call is False
+
+    res_resumed = proj3.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            speculative_indirect_tail_calls=False,
+            recover_rsp_on_resume=False,
+        ),
+        resume_from=res_nospec,
+        site_targets={res_nospec.jump_indirect_sites[0].site_id: [0x140001100]},
+    )
+    assert res_resumed.ir.verify()[0]
+    assert len(res_resumed.jump_indirect_sites) == 0
+    assert "ret i64 99" in res_resumed.ir.text, res_resumed.ir.text
 

@@ -86,12 +86,15 @@ class ExplorerSession {
     std::unordered_set<VA> forced_cases{};
   };
 
-  // --- Driver, worklist & indirect-target rounds (explorer.cpp) ---
+  // --- Driver, worklist & report building (explorer.cpp) ---
   void drain_worklist_only();
+  ConcolicReport build_report(std::shared_ptr<ConcolicSession> self_sess);
+
+  // --- Indirect-target resolution & incremental resumption (indirect.cpp) ---
+  void recover_constant_rsp_for_sites(const std::unordered_set<std::string>& candidate_sites);
   bool expand_target_sets(const std::vector<IndirectTargetSet>& tsets);
   std::vector<IndirectTargetSet> resolve_indirect_sites_finite_domain();
   void drain_worklist_and_resolve_indirect(bool allow_resolution);
-  ConcolicReport build_report(std::shared_ptr<ConcolicSession> self_sess);
 
   // --- Initialization, state queries, block cache & worklist enqueue (explorer.cpp) ---
   void init_registers();
@@ -123,10 +126,13 @@ class ExplorerSession {
                                 llvm::IRBuilder<>& ir);
   void enqueue_target(const NodeKey& from_nk, VA next_addr, const ConcolicState& st, llvm::IRBuilder<>& ir);
 
-  // --- Call boundaries, ABI/IAT handling & P-Code node stepping (step.cpp) ---
+  // --- Call boundaries, ABI/IAT handling & stack sync (call_boundary.cpp) ---
   void invalidate_mem_cache(ExecStep& s, VA va, uint32_t sz);
   void invalidate_reg_cache(ExecStep& s, uint32_t off, uint32_t sz);
   llvm::Value* load_reg_arg(const ExecStep& s, const char* rname, llvm::IRBuilder<>& ir);
+  llvm::Value* load_stack_arg(const ExecStep& s, VA sp_at_call, uint64_t slot_off, std::vector<VA>& ptr_args,
+                              std::vector<VA>* stack_ptr_args, llvm::IRBuilder<>& ir);
+  void clobber_volatile_regs(ExecStep& s, const std::vector<std::string>& preserved_regs, llvm::IRBuilder<>& ir);
   void emit_arena_clobber_stores(int aidx, VA lo, VA hi, llvm::IRBuilder<>& ir,
                                  const std::vector<VA>* skip_slots = nullptr);
   void clobber_pointer_memory(ConcolicState& st, const std::vector<VA>& args, llvm::IRBuilder<>& ir,
@@ -148,6 +154,9 @@ class ExplorerSession {
                           bool is_tail_sentinel = false);
   void handle_control_transfer(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
                                llvm::IRBuilder<>& ir);
+
+  // --- P-Code symbolic block stepping (step.cpp) ---
+  friend class NodeStepper;
   void emit_node(const NodeKey& nk);
 
   // --- Session state ---

@@ -75,6 +75,7 @@ add_library(karyo_core STATIC
   src/x86_semantics.cpp
   src/pcode_lowering.cpp
   src/llvm_lifter.cpp
+  src/llvm_passes.cpp
   src/finite_domain.cpp
   src/ir_verbs.cpp
   src/cobra_mba.cpp
@@ -82,6 +83,8 @@ add_library(karyo_core STATIC
   src/z3_engine.cpp
   src/concolic/state.cpp
   src/concolic/post_opt.cpp
+  src/concolic/indirect.cpp
+  src/concolic/call_boundary.cpp
   src/concolic/step.cpp
   src/concolic/explorer.cpp
   src/workspace.cpp

@@ -1760,12 +1760,20 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
   if (PyObject* fscc = PyDict_GetItemString(cfg_dict, "fork_on_setcc")) opts.fork_on_setcc = PyObject_IsTrue(fscc);
   if (PyObject* rifd = PyDict_GetItemString(cfg_dict, "resolve_indirect_finite_domain"))
     opts.resolve_indirect_finite_domain = PyObject_IsTrue(rifd);
+  if (PyObject* mirr = PyDict_GetItemString(cfg_dict, "max_indirect_resolve_rounds"))
+    opts.max_indirect_resolve_rounds = static_cast<uint32_t>(PyLong_AsUnsignedLong(mirr));
   if (PyObject* riz3 = PyDict_GetItemString(cfg_dict, "resolve_indirect_z3"))
     opts.resolve_indirect_z3 = PyObject_IsTrue(riz3);
   if (PyObject* z3t = PyDict_GetItemString(cfg_dict, "z3_indirect_timeout_ms"))
     opts.z3_indirect_timeout_ms = static_cast<uint32_t>(PyLong_AsUnsignedLong(z3t));
   if (PyObject* z3b = PyDict_GetItemString(cfg_dict, "z3_indirect_max_blocks"))
     opts.z3_indirect_max_blocks = static_cast<uint32_t>(PyLong_AsUnsignedLong(z3b));
+  if (PyObject* rror = PyDict_GetItemString(cfg_dict, "recover_rsp_on_resume"))
+    opts.recover_rsp_on_resume = PyObject_IsTrue(rror);
+  if (PyObject* ansc = PyDict_GetItemString(cfg_dict, "auto_noop_security_cookie"))
+    opts.auto_noop_security_cookie = PyObject_IsTrue(ansc);
+  if (PyObject* sitc = PyDict_GetItemString(cfg_dict, "speculative_indirect_tail_calls"))
+    opts.speculative_indirect_tail_calls = PyObject_IsTrue(sitc);
   if (PyObject* adaa = PyDict_GetItemString(cfg_dict, "attach_dynamic_arena_accesses"))
     opts.attach_dynamic_arena_accesses = PyObject_IsTrue(adaa);
   if (PyObject* rs = PyDict_GetItemString(cfg_dict, "resume_session"); rs && rs != Py_None) {

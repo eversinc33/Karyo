@@ -202,12 +202,22 @@ def test_security_check_cookie_auto_detected_preserves_rax(tmp_path: Path) -> No
     assert proj.security_cookie_va == cookie_va
 
     fn = proj.func(proj.entry_point)
-    cfg = ConcolicConfig(
-        optimize=True,
-        call_boundary=CallBoundarySpec(native_call_ranges=[(0x140001100, 0x140001120)]),
+    cb = CallBoundarySpec(
+        entry_va=0x140001000,
+        entry_end_va=0x140001040,
+        native_call_ranges=[(0x140001100, 0x140001120)],
     )
+    cfg = ConcolicConfig(optimize=True, call_boundary=cb)
     rep = fn.explore_concolic(cfg)
 
     assert len(rep.unresolved_sites) == 0, f"Unexpected unresolved sites: {rep.unresolved_sites}"
     assert "__karyo_va_140001100" not in rep.ir.text, f"Cookie check was not treated as RAX-preserving:\n{rep.ir.text}"
+    assert "fastfail" not in rep.ir.text, f"Cookie check was inlined instead of auto-nooped:\n{rep.ir.text}"
     assert "add i64" in rep.ir.text, f"Expected rax = rcx + rdx to survive:\n{rep.ir.text}"
+
+    # Explicit opt-out: `auto_noop_security_cookie=False` keeps it as an external call.
+    cfg_no_auto = ConcolicConfig(optimize=True, auto_noop_security_cookie=False, call_boundary=cb)
+    rep_no_auto = fn.explore_concolic(cfg_no_auto)
+    assert "__karyo_va_140001100" in rep_no_auto.ir.text, (
+        f"auto_noop_security_cookie=False should not swallow cookie call:\n{rep_no_auto.ir.text}"
+    )

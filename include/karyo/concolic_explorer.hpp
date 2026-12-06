@@ -325,11 +325,20 @@ struct ConcolicOptions {
 
   /// Run fast static clone + `FiniteDomain` indirect-target expansion rounds after the worklist drains.
   bool resolve_indirect_finite_domain = true;
+  /// Maximum internal indirect-target resolution rounds per `explore()` / `resume()` call (0 disables).
+  uint32_t max_indirect_resolve_rounds = 128;
   /// Explicit opt-in for Z3 SMT indirect-target enumeration (`Z3Engine::enumerate_indirect_targets`)
   /// when static finite-domain expansion makes no progress and CFG size <= `z3_indirect_max_blocks`.
   bool resolve_indirect_z3 = false;
   uint32_t z3_indirect_timeout_ms = 1500;
   uint32_t z3_indirect_max_blocks = 128;
+  /// Probe pending indirect sites with unknown `RSP` via a fast cloned optimization pass during `resume()`.
+  bool recover_rsp_on_resume = true;
+  /// Automatically classify MSVC `__security_check_cookie` targets matching the PE Load Config cookie as no-op helpers.
+  bool auto_noop_security_cookie = true;
+  /// Speculatively emit indirect tail-calls for non-`call` indirect transfers outside `dispatcher_ranges`
+  /// when `[RSP]` holds `sentinel_va` or an in-image return address.
+  bool speculative_indirect_tail_calls = true;
 
   /// Anchor arena allocas across Round-1 SROA and re-home dynamic arena-derived `addrspace(1)`
   /// accesses (e.g. `rep stosb` or indexed stack buffers) onto their arena allocas.

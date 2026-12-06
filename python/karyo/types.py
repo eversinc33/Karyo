@@ -450,9 +450,13 @@ class ConcolicConfig:
     run_cobra_mba: bool = False
     fork_on_setcc: bool = False
     resolve_indirect_finite_domain: bool = True
+    max_indirect_resolve_rounds: int = 128
     resolve_indirect_z3: bool = False
     z3_indirect_timeout_ms: int = 1500
     z3_indirect_max_blocks: int = 128
+    recover_rsp_on_resume: bool = True
+    auto_noop_security_cookie: bool = True
+    speculative_indirect_tail_calls: bool = True
     attach_dynamic_arena_accesses: bool = True
     resume_from: Optional["ConcolicResult"] = None
     site_targets: Dict[Union[int, str], Sequence[int]] = field(default_factory=dict)
@@ -509,9 +513,13 @@ class ConcolicConfig:
             "run_cobra_mba": self.run_cobra_mba,
             "fork_on_setcc": self.fork_on_setcc,
             "resolve_indirect_finite_domain": bool(self.resolve_indirect_finite_domain),
+            "max_indirect_resolve_rounds": int(self.max_indirect_resolve_rounds),
             "resolve_indirect_z3": bool(self.resolve_indirect_z3),
             "z3_indirect_timeout_ms": int(self.z3_indirect_timeout_ms),
             "z3_indirect_max_blocks": int(self.z3_indirect_max_blocks),
+            "recover_rsp_on_resume": bool(self.recover_rsp_on_resume),
+            "auto_noop_security_cookie": bool(self.auto_noop_security_cookie),
+            "speculative_indirect_tail_calls": bool(self.speculative_indirect_tail_calls),
             "attach_dynamic_arena_accesses": bool(self.attach_dynamic_arena_accesses),
             "resume_session": self.resume_from._session if self.resume_from is not None else None,
             "resume_module": (
