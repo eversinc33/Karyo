@@ -56,7 +56,7 @@ def test_text_match_outside_core_is_allowed(tmp_path: Path) -> None:
 
 def test_raw_byte_pattern_in_core_is_rejected(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _stage(repo, "src/concolic_explorer.cpp", "  const uint8_t pat[] = {0x48, 0x3B, 0x0D};\n")
+    _stage(repo, "src/concolic/step.cpp", "  const uint8_t pat[] = {0x48, 0x3B, 0x0D};\n")
     result = _check(repo, "diff")
     assert result.returncode == 1
     assert "raw byte-pattern recognizer" in result.stderr

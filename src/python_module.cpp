@@ -1739,6 +1739,8 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
     opts.writable_image_unknown = PyObject_IsTrue(wiu);
   if (PyObject* ssiw = PyDict_GetItemString(cfg_dict, "symbolic_store_invalidates_writable"))
     opts.symbolic_store_invalidates_writable = PyObject_IsTrue(ssiw);
+  if (PyObject* ssis = PyDict_GetItemString(cfg_dict, "symbolic_store_invalidates_stack"))
+    opts.symbolic_store_invalidates_stack = PyObject_IsTrue(ssis);
   if (PyObject* mn = PyDict_GetItemString(cfg_dict, "max_nodes"))
     opts.max_nodes = static_cast<uint32_t>(PyLong_AsUnsignedLong(mn));
   if (PyObject* mr = PyDict_GetItemString(cfg_dict, "max_node_revisits"))
@@ -1756,6 +1758,16 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
   }
   if (PyObject* cmba = PyDict_GetItemString(cfg_dict, "run_cobra_mba")) opts.run_cobra_mba = PyObject_IsTrue(cmba);
   if (PyObject* fscc = PyDict_GetItemString(cfg_dict, "fork_on_setcc")) opts.fork_on_setcc = PyObject_IsTrue(fscc);
+  if (PyObject* rifd = PyDict_GetItemString(cfg_dict, "resolve_indirect_finite_domain"))
+    opts.resolve_indirect_finite_domain = PyObject_IsTrue(rifd);
+  if (PyObject* riz3 = PyDict_GetItemString(cfg_dict, "resolve_indirect_z3"))
+    opts.resolve_indirect_z3 = PyObject_IsTrue(riz3);
+  if (PyObject* z3t = PyDict_GetItemString(cfg_dict, "z3_indirect_timeout_ms"))
+    opts.z3_indirect_timeout_ms = static_cast<uint32_t>(PyLong_AsUnsignedLong(z3t));
+  if (PyObject* z3b = PyDict_GetItemString(cfg_dict, "z3_indirect_max_blocks"))
+    opts.z3_indirect_max_blocks = static_cast<uint32_t>(PyLong_AsUnsignedLong(z3b));
+  if (PyObject* adaa = PyDict_GetItemString(cfg_dict, "attach_dynamic_arena_accesses"))
+    opts.attach_dynamic_arena_accesses = PyObject_IsTrue(adaa);
   if (PyObject* rs = PyDict_GetItemString(cfg_dict, "resume_session"); rs && rs != Py_None) {
     opts.resume_session = unwrap_shared<karyo::ConcolicSession>(rs, kConcolicSessionCap);
     if (!opts.resume_session) return false;

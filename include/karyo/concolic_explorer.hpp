@@ -56,6 +56,9 @@ class SymMemOverlay {
   /// Marks any concrete byte (`0..255`) at `va` matching `pred(va)` as `kCleanSym`.
   void invalidate_if(const std::function<bool(VA)>& pred);
 
+  /// Marks any concrete byte (`0..255`) in `[lo, hi)` as `kCleanSym`.
+  void invalidate_range(VA lo, VA hi);
+
  private:
   std::map<uint64_t, PagePtr> pages_;
 };
@@ -285,6 +288,10 @@ struct ConcolicOptions {
   /// When true, stores through non-concrete addresses also mark base `OverlayMap` `Mutable`
   /// image sections unknown (path-local `mem_ov` stores outside stack/arenas are always invalidated).
   bool symbolic_store_invalidates_writable = false;
+  /// When true (default), symbolic stores that may alias the local stack invalidate concrete
+  /// stack overlay bytes (narrowed to exact two-valued targets or provable byte ranges when possible).
+  /// Set false to preserve concrete stack overlay bytes across obfuscated/predicated symbolic stores.
+  bool symbolic_store_invalidates_stack = true;
 
   /// Additional promotable memory arenas (e.g., `MemoryArenaSpec{"vmctx", ctx_va - 0x100, 0x700}`).
   /// The synthetic frame `[stack_base, stack_top + shadow)` is automatically promoted as `"karyo_cstack"`.
@@ -315,6 +322,18 @@ struct ConcolicOptions {
   /// destination byte to `1`/`0` in each arm and tagging `NodeKey` with branch polarity
   /// so branchless VM conditional branches (e.g. Tencent VM `.tvm0`) stay concrete.
   bool fork_on_setcc = false;
+
+  /// Run fast static clone + `FiniteDomain` indirect-target expansion rounds after the worklist drains.
+  bool resolve_indirect_finite_domain = true;
+  /// Explicit opt-in for Z3 SMT indirect-target enumeration (`Z3Engine::enumerate_indirect_targets`)
+  /// when static finite-domain expansion makes no progress and CFG size <= `z3_indirect_max_blocks`.
+  bool resolve_indirect_z3 = false;
+  uint32_t z3_indirect_timeout_ms = 1500;
+  uint32_t z3_indirect_max_blocks = 128;
+
+  /// Anchor arena allocas across Round-1 SROA and re-home dynamic arena-derived `addrspace(1)`
+  /// accesses (e.g. `rep stosb` or indexed stack buffers) onto their arena allocas.
+  bool attach_dynamic_arena_accesses = true;
 
   /// Optional live session from a previous `ConcolicReport` for incremental resumption
   /// (`resume_from` in Python), plus an optional cleaned-up `LiftedModule` from which

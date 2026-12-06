@@ -212,6 +212,11 @@ with proj.experiment("concolic_devirt") as exp:
             dispatcher_stack_value_ranges=[(vm_lo, text_end), (0x80000, text_end - proj.image_base)],
         ),
         # opt_level="full" (default) | "regs_only" (promote %karyo_regs only) | "none"; opt_pipeline customizes Round 3
+        # Explicit exploration & memory policy flags (no hidden fallbacks):
+        #   resolve_indirect_finite_domain=True  (fast static FiniteDomain indirect-target expansion)
+        #   resolve_indirect_z3=False            (opt-in Z3 SMT indirect-target enumeration; z3_indirect_timeout_ms=1500, z3_indirect_max_blocks=128)
+        #   symbolic_store_invalidates_stack=True (narrows bounded/two-val stack writes; set False for VMs with predicated dummy stack stores)
+        #   attach_dynamic_arena_accesses=True   (re-home dynamic arena-derived addrspace(1) accesses onto arena allocas in post-opt)
         call_boundary=karyo.CallBoundarySpec(
             entry_va=fn.va,
             entry_end_va=fn_end_va,

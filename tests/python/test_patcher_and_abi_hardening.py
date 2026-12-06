@@ -370,12 +370,26 @@ def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> No
     ov = proj.overlay
     ov.add_const(0x140002000, bytes(rdata[:32]), label="jtbl")
 
+    # Default resolve_indirect_z3=False never invokes Z3 silently.
+    res_no_z3 = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="sub_140001000",
+            num_args=1,
+            optimize=True,
+        ),
+        overlay=ov,
+    )
+    assert res_no_z3.ir.verify()[0]
+    assert "karyo.jump_indirect" in res_no_z3.ir.text
+
     res = proj.explore_concolic(
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             func_name="sub_140001000",
             num_args=1,
             optimize=True,
+            resolve_indirect_z3=True,
         ),
         overlay=ov,
     )
@@ -386,7 +400,13 @@ def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> No
     patched = tmp_path / "z3_switch.patched.exe"
     with proj.experiment("sw") as exp:
         r2 = proj.explore_concolic(
-            karyo.ConcolicConfig(entry_va=0x140001000, func_name="sub_140001000", num_args=1, optimize=True),
+            karyo.ConcolicConfig(
+                entry_va=0x140001000,
+                func_name="sub_140001000",
+                num_args=1,
+                optimize=True,
+                resolve_indirect_z3=True,
+            ),
             overlay=ov,
         )
         assert r2.ir.verify()[0]

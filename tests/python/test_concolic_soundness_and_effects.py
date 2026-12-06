@@ -2373,16 +2373,160 @@ def test_x86_concolic_normalizes_teb_and_stack_in_cpp(tmp_path: Path) -> None:
     assert "addrspace(257)" in res_batch[0].ir.text, res_batch[0].ir.text
 
 
+def test_bounded_symbolic_stack_store_preserves_disjoint_concrete_slots(tmp_path: Path) -> None:
+    """A provably bounded stack write (`[rsp + (rcx & 7)]`) must invalidate `[rsp, rsp+8)` soundly
+    while preserving disjoint concrete stack slots (`[rsp+0x10]`, e.g. jump target / VM state)."""
+    text = bytearray(b"\xCC" * 0x300)
+    # 0x140001000:
+    #   sub rsp, 0x28                       ; 48 83 EC 28
+    #   mov rax, 0x1122334455667788         ; 48 B8 88 77 66 55 44 33 22 11
+    #   mov [rsp], rax                      ; 48 89 04 24
+    #   mov rax, 0x140001100                ; 48 B8 00 11 00 40 01 00 00 00
+    #   mov [rsp+0x10], rax                 ; 48 89 44 24 10
+    #   and rcx, 7                          ; 48 83 E1 07
+    #   mov byte ptr [rsp + rcx], dl        ; 88 14 0C
+    #   jmp qword ptr [rsp+0x10]            ; FF 64 24 10
+    entry = (
+        b"\x48\x83\xEC\x28"
+        b"\x48\xB8" + struct.pack("<Q", 0x1122334455667788)
+        + b"\x48\x89\x04\x24"
+        + b"\x48\xB8" + struct.pack("<Q", 0x140001100)
+        + b"\x48\x89\x44\x24\x10"
+        + b"\x48\x83\xE1\x07"
+        + b"\x88\x14\x0C"
+        + b"\xFF\x64\x24\x10"
+    )
+    text[0 : len(entry)] = entry
+    # 0x140001100:
+    #   mov rax, [rsp]                      ; 48 8B 04 24
+    #   add rsp, 0x28                       ; 48 83 C4 28
+    #   ret                                 ; C3
+    text[0x100 : 0x109] = b"\x48\x8B\x04\x24\x48\x83\xC4\x28\xC3"
+
+    pe_path = tmp_path / "bounded_stack_store.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "bounded_stack_store_ws", discover_functions=False)
+    fn = proj.add_function(0x140001000, name="bounded_stk", size_hint=0x120)
+
+    res = proj.explore_concolic(
+        karyo.ConcolicConfig(entry_va=0x140001000, func_name="bounded_stk", num_args=2)
+    )
+    ok, err = res.ir.verify()
+    assert ok, err
+    assert len(res.jump_indirect_sites) == 0, f"Disjoint [rsp+0x10] should stay concrete: {res.jump_indirect_sites}"
+    assert "karyo.jump_indirect" not in res.ir.text, res.ir.text
+
+    diff = fn.verify_by_emulation(
+        res.ir,
+        inputs=[
+            karyo.InputCase(args=[0, 0xAA]),
+            karyo.InputCase(args=[3, 0xBB]),
+            karyo.InputCase(args=[7, 0xCC]),
+            karyo.InputCase(args=[15, 0xDD]),
+        ],
+    )
+    assert diff.passed, f"Bounded stack write must still invalidate [rsp, rsp+8): {diff.results}\n{res.ir.text}"
 
 
+def test_explicit_stack_invalidation_and_indirect_resolution_flags(tmp_path: Path) -> None:
+    """Explicit ConcolicConfig policy flags (`symbolic_store_invalidates_stack`,
+    `resolve_indirect_finite_domain`, `attach_dynamic_arena_accesses`) behave predictably."""
+    # 1. Unbounded `[rsp + rcx]` store with a concrete jump target at `[rsp + 0x20]`.
+    text = bytearray(b"\xCC" * 0x300)
+    # 0x140001000:
+    #   sub rsp, 0x38                       ; 48 83 EC 38
+    #   mov rax, 0x140001100                ; 48 B8 00 11 00 40 01 00 00 00
+    #   mov [rsp+0x20], rax                 ; 48 89 44 24 20
+    #   mov byte ptr [rsp + rcx], dl        ; 88 14 0C
+    #   jmp qword ptr [rsp+0x20]            ; FF 64 24 20
+    entry = (
+        b"\x48\x83\xEC\x38"
+        b"\x48\xB8" + struct.pack("<Q", 0x140001100)
+        + b"\x48\x89\x44\x24\x20"
+        + b"\x88\x14\x0C"
+        + b"\xFF\x64\x24\x20"
+    )
+    text[0 : len(entry)] = entry
+    # 0x140001100: mov eax, 42; add rsp, 0x38; ret
+    text[0x100 : 0x10A] = b"\xB8\x2A\x00\x00\x00\x48\x83\xC4\x38\xC3"
 
+    pe_path = tmp_path / "unbounded_stack_policy.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "unbounded_stack_policy_ws", discover_functions=False)
 
+    # Default (sound): unbounded stack write invalidates [rsp+0x20], leaving jmp symbolic.
+    res_sound = proj.explore_concolic(
+        karyo.ConcolicConfig(entry_va=0x140001000, num_args=2, symbolic_store_invalidates_stack=True)
+    )
+    assert res_sound.ir.verify()[0]
+    assert len(res_sound.jump_indirect_sites) == 1
 
+    # Explicit opt-out: preserves concrete [rsp+0x20], resolving jmp directly to 0x140001100.
+    res_preserve = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=2,
+            symbolic_store_invalidates_stack=False,
+            attach_dynamic_arena_accesses=False,
+        )
+    )
+    assert res_preserve.ir.verify()[0]
+    assert len(res_preserve.jump_indirect_sites) == 0
+    assert "ret i64 42" in res_preserve.ir.text, res_preserve.ir.text
 
+    # 2. Explicit `resolve_indirect_finite_domain=False` skips static finite-domain expansion.
+    text2 = bytearray(b"\xCC" * 0x300)
+    # 0x140001000:
+    #   sub rsp, 0x28                       ; 48 83 EC 28
+    #   test rcx, rcx                       ; 48 85 C9
+    #   setnz al                            ; 0F 95 C0
+    #   movzx eax, al                       ; 0F B6 C0
+    #   shl rax, 4                          ; 48 C1 E0 04
+    #   test rdx, rdx                       ; 48 85 D2
+    #   setnz cl                            ; 0F 95 C1
+    #   movzx ecx, cl                       ; 0F B6 C9
+    #   shl rcx, 5                          ; 48 C1 E1 05
+    #   add rax, rcx                        ; 48 01 C8
+    #   mov rdx, 0x140001100                ; 48 BA ...
+    #   add rax, rdx                        ; 48 01 D0
+    #   jmp rax                             ; FF E0
+    branchless_entry = (
+        b"\x48\x83\xEC\x28"
+        b"\x48\x85\xC9\x0F\x95\xC0\x0F\xB6\xC0\x48\xC1\xE0\x04"
+        b"\x48\x85\xD2\x0F\x95\xC1\x0F\xB6\xC9\x48\xC1\xE1\x05"
+        b"\x48\x01\xC8"
+        b"\x48\xBA" + struct.pack("<Q", 0x140001100)
+        + b"\x48\x01\xD0"
+        + b"\xFF\xE0"
+    )
+    text2[0 : len(branchless_entry)] = branchless_entry
+    for idx, val in enumerate([1, 2, 3, 4]):
+        off = 0x100 + idx * 0x10
+        text2[off : off + 10] = b"\xB8" + struct.pack("<I", val) + b"\x48\x83\xC4\x28\xC3"
 
+    pe2 = tmp_path / "fd_flag.exe"
+    pe2.write_bytes(build_pe64_three_sections(bytes(text2), b"\x00" * 64, b"\x00" * 0x200))
+    proj2 = karyo.create(pe2, tmp_path / "fd_flag_ws", discover_functions=False)
 
+    res_no_fd = proj2.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=2,
+            resolve_indirect_finite_domain=False,
+            optimize=False,
+        )
+    )
+    assert res_no_fd.ir.verify()[0]
+    assert len(res_no_fd.jump_indirect_sites) == 1
 
-
-
-
+    res_fd = proj2.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=2,
+            resolve_indirect_finite_domain=True,
+        )
+    )
+    assert res_fd.ir.verify()[0]
+    assert len(res_fd.jump_indirect_sites) == 0
+    assert res_fd.vm_exits == 4
 

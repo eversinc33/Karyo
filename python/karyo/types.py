@@ -436,6 +436,7 @@ class ConcolicConfig:
     writable_image: str = "file"  # "file" | "unknown"
     writable_image_unknown: Optional[bool] = None
     symbolic_store_invalidates_writable: bool = False
+    symbolic_store_invalidates_stack: bool = True
     arenas: Sequence[MemoryArena] = ()
     node_key: NodeKeySpec = field(default_factory=NodeKeySpec)
     call_boundary: CallBoundarySpec = field(default_factory=CallBoundarySpec)
@@ -448,6 +449,11 @@ class ConcolicConfig:
     opt_pipeline: str = ""
     run_cobra_mba: bool = False
     fork_on_setcc: bool = False
+    resolve_indirect_finite_domain: bool = True
+    resolve_indirect_z3: bool = False
+    z3_indirect_timeout_ms: int = 1500
+    z3_indirect_max_blocks: int = 128
+    attach_dynamic_arena_accesses: bool = True
     resume_from: Optional["ConcolicResult"] = None
     site_targets: Dict[Union[int, str], Sequence[int]] = field(default_factory=dict)
 
@@ -489,6 +495,7 @@ class ConcolicConfig:
             "symbolic_caller_stack_args": self.symbolic_caller_stack_args,
             "writable_image_unknown": wr_unk,
             "symbolic_store_invalidates_writable": bool(self.symbolic_store_invalidates_writable),
+            "symbolic_store_invalidates_stack": bool(self.symbolic_store_invalidates_stack),
             "arenas": [{"name": a.name, "base_va": a.base_va, "size": a.size} for a in self.arenas],
             "node_key": self.node_key.to_dict(),
             "call_boundary": self.call_boundary.to_dict(),
@@ -501,6 +508,11 @@ class ConcolicConfig:
             "opt_pipeline": self.opt_pipeline,
             "run_cobra_mba": self.run_cobra_mba,
             "fork_on_setcc": self.fork_on_setcc,
+            "resolve_indirect_finite_domain": bool(self.resolve_indirect_finite_domain),
+            "resolve_indirect_z3": bool(self.resolve_indirect_z3),
+            "z3_indirect_timeout_ms": int(self.z3_indirect_timeout_ms),
+            "z3_indirect_max_blocks": int(self.z3_indirect_max_blocks),
+            "attach_dynamic_arena_accesses": bool(self.attach_dynamic_arena_accesses),
             "resume_session": self.resume_from._session if self.resume_from is not None else None,
             "resume_module": (
                 self.resume_from.ir._handle

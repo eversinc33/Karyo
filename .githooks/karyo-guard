@@ -15,9 +15,9 @@ import sys
 
 ALLOW_MARKER = "KARYO-ALLOW:"
 
-CORE_PATH = re.compile(r"(?:src|include/karyo)/[^/]+\.(?:cpp|hpp|h|cc)$")
+CORE_PATH = re.compile(r"(?:src(?:/[^/]+)*|include/karyo)/[^/]+\.(?:cpp|hpp|h|cc)$")
 LIFTER_PATH = re.compile(
-    r"(llvm_lifter|concolic_explorer|z3_engine|pe_patcher|disasm|emulator|project|ir_verbs|pcode_lowering)\.(cpp|hpp)$"
+    r"(?:src/concolic/[^/]+|(?:llvm_lifter|concolic_explorer|z3_engine|pe_patcher|disasm|emulator|project|ir_verbs|pcode_lowering))\.(cpp|hpp)$"
 )
 DECLARATIVE_PATH = re.compile(r"(win32_abi_db|x86_semantics|x86_reg_layout|overlay)\.(cpp|hpp)$")
 
@@ -33,7 +33,7 @@ DIFF_GUIDANCE = """
 Commit rejected: a new ad-hoc recognizer was added to the core.
 
 Fix the concept in the declarative layer that owns it instead of adding a custom branch to
-llvm_lifter.cpp / concolic_explorer.cpp / z3_engine.cpp / pe_patcher.cpp:
+llvm_lifter.cpp / src/concolic/*.cpp / z3_engine.cpp / pe_patcher.cpp:
   - ABI/call behavior   -> CallBoundarySpec / CallEffect / win32_abi_db.hpp
   - exploration state   -> NodeKeySpec / StateExpr / MemoryArena
   - memory assumptions  -> OverlayMap

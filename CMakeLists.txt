@@ -80,7 +80,10 @@ add_library(karyo_core STATIC
   src/cobra_mba.cpp
   src/z3_ir_eval.cpp
   src/z3_engine.cpp
-  src/concolic_explorer.cpp
+  src/concolic/state.cpp
+  src/concolic/post_opt.cpp
+  src/concolic/step.cpp
+  src/concolic/explorer.cpp
   src/workspace.cpp
   src/project.cpp
 )

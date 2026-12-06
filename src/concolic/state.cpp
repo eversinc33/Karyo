@@ -1,0 +1,771 @@
+#include "state.hpp"
+
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Operator.h>
+
+#include <algorithm>
+#include <cctype>
+#include <limits>
+
+namespace karyo {
+
+// ============================================================================
+// SymMemOverlay
+// ============================================================================
+
+int16_t SymMemOverlay::get(VA va) const {
+  auto it = pages_.find(va >> 8);
+  if (it == pages_.end()) return kAbsent;
+  return (*it->second)[va & 0xFF];
+}
+
+void SymMemOverlay::set(VA va, int16_t v) {
+  uint64_t pk = va >> 8;
+  auto it = pages_.find(pk);
+  if (it == pages_.end()) {
+    if (v == kAbsent) return;
+    auto p = std::make_shared<Page>();
+    p->fill(kAbsent);
+    (*p)[va & 0xFF] = v;
+    pages_.emplace(pk, std::move(p));
+    return;
+  }
+  if ((*it->second)[va & 0xFF] == v) return;
+  if (it->second.use_count() > 1) {
+    it->second = std::make_shared<Page>(*it->second);
+  }
+  (*it->second)[va & 0xFF] = v;
+}
+
+bool SymMemOverlay::has_dirty_in_range(VA va, uint32_t size) const {
+  for (uint32_t i = 0; i < size; ++i) {
+    int16_t v = get(va + i);
+    if (v >= 0 || v == kDirtySym) return true;
+  }
+  return false;
+}
+
+bool SymMemOverlay::operator==(const SymMemOverlay& other) const {
+  if (pages_.size() != other.pages_.size()) return false;
+  auto it1 = pages_.begin();
+  auto it2 = other.pages_.begin();
+  for (; it1 != pages_.end(); ++it1, ++it2) {
+    if (it1->first != it2->first) return false;
+    if (it1->second == it2->second) continue;
+    if (*it1->second != *it2->second) return false;
+  }
+  return true;
+}
+
+bool SymMemOverlay::concrete_bytes_equal(const SymMemOverlay& other) const {
+  auto page_has_concrete = [](const Page& p) {
+    for (int16_t v : p) {
+      if (v >= 0) return true;
+    }
+    return false;
+  };
+  auto it1 = pages_.begin();
+  auto it2 = other.pages_.begin();
+  while (it1 != pages_.end() || it2 != other.pages_.end()) {
+    if (it1 != pages_.end() && (it2 == other.pages_.end() || it1->first < it2->first)) {
+      if (page_has_concrete(*it1->second)) return false;
+      ++it1;
+    } else if (it2 != other.pages_.end() && (it1 == pages_.end() || it2->first < it1->first)) {
+      if (page_has_concrete(*it2->second)) return false;
+      ++it2;
+    } else {
+      if (it1->second != it2->second) {
+        const Page& p1 = *it1->second;
+        const Page& p2 = *it2->second;
+        for (unsigned i = 0; i < 256; ++i) {
+          if ((p1[i] >= 0 || p2[i] >= 0) && p1[i] != p2[i]) return false;
+        }
+      }
+      ++it1;
+      ++it2;
+    }
+  }
+  return true;
+}
+
+bool SymMemOverlay::merge_from(const SymMemOverlay& other, const OverlayMap& base_mem, bool dst_writable_inv,
+                               bool src_writable_inv, bool global_writable_unk,
+                               const std::vector<MemoryArenaSpec>* arenas) {
+  bool changed = false;
+  auto it1 = pages_.begin();
+  auto it2 = other.pages_.begin();
+
+  auto in_arena = [&](VA va) -> bool {
+    if (!arenas) return false;
+    for (const auto& a : *arenas) {
+      if (a.size > 0 && va >= a.base_va && va < a.base_va + a.size) return true;
+    }
+    return false;
+  };
+
+  auto base_byte = [&](VA va, uint8_t& out, bool writable_inv) -> bool {
+    MemoryMutability mut = MemoryMutability::Mutable;
+    auto b = base_mem.read_byte(va, &mut);
+    if (!b || mut == MemoryMutability::Volatile) return false;
+    if (mut == MemoryMutability::Mutable && (global_writable_unk || (writable_inv && !in_arena(va)))) return false;
+    out = *b;
+    return true;
+  };
+
+  auto merge_byte = [&](VA va, int16_t a, int16_t b) -> int16_t {
+    if (a == b) return a;
+    if (a == kAbsent) {
+      uint8_t bb = 0;
+      if (b >= 0 && base_byte(va, bb, dst_writable_inv) && bb == b) return a;
+      return (b == kCleanSym) ? kCleanSym : kDirtySym;
+    }
+    if (b == kAbsent) {
+      uint8_t bb = 0;
+      if (a >= 0 && base_byte(va, bb, src_writable_inv) && bb == a) return a;
+      return (a == kCleanSym) ? kCleanSym : kDirtySym;
+    }
+    if (a < 0 && b < 0) {
+      return (a == kDirtySym || b == kDirtySym) ? kDirtySym : kCleanSym;
+    }
+    return kDirtySym;
+  };
+
+  while (it1 != pages_.end() || it2 != other.pages_.end()) {
+    if (it1 != pages_.end() && (it2 == other.pages_.end() || it1->first < it2->first)) {
+      VA base_va = it1->first << 8;
+      const Page& p = *it1->second;
+      bool need_mut = false;
+      for (unsigned i = 0; i < 256; ++i) {
+        if (p[i] == kAbsent || p[i] == kDirtySym || p[i] == kCleanSym) continue;
+        if (merge_byte(base_va + i, p[i], kAbsent) != p[i]) {
+          need_mut = true;
+          break;
+        }
+      }
+      if (need_mut) {
+        changed = true;
+        if (it1->second.use_count() > 1) {
+          it1->second = std::make_shared<Page>(*it1->second);
+        }
+        Page& mp = *it1->second;
+        for (unsigned i = 0; i < 256; ++i) {
+          if (mp[i] != kAbsent) mp[i] = merge_byte(base_va + i, mp[i], kAbsent);
+        }
+      }
+      ++it1;
+    } else if (it2 != other.pages_.end() && (it1 == pages_.end() || it2->first < it1->first)) {
+      VA base_va = it2->first << 8;
+      const Page& op = *it2->second;
+      auto np = std::make_shared<Page>();
+      bool any_non_absent = false;
+      for (unsigned i = 0; i < 256; ++i) {
+        int16_t m = merge_byte(base_va + i, kAbsent, op[i]);
+        (*np)[i] = m;
+        if (m != kAbsent) any_non_absent = true;
+      }
+      if (any_non_absent) {
+        changed = true;
+        pages_.emplace_hint(it1, it2->first, std::move(np));
+      }
+      ++it2;
+    } else {
+      if (it1->second != it2->second) {
+        VA base_va = it1->first << 8;
+        const Page& p1 = *it1->second;
+        const Page& p2 = *it2->second;
+        bool need_mut = false;
+        for (unsigned i = 0; i < 256; ++i) {
+          if (p1[i] != p2[i] && merge_byte(base_va + i, p1[i], p2[i]) != p1[i]) {
+            need_mut = true;
+            break;
+          }
+        }
+        if (need_mut) {
+          changed = true;
+          if (it1->second.use_count() > 1) {
+            it1->second = std::make_shared<Page>(*it1->second);
+          }
+          Page& mp = *it1->second;
+          for (unsigned i = 0; i < 256; ++i) {
+            if (mp[i] != p2[i]) mp[i] = merge_byte(base_va + i, mp[i], p2[i]);
+          }
+        }
+      }
+      ++it1;
+      ++it2;
+    }
+  }
+  return changed;
+}
+
+void SymMemOverlay::invalidate_if(const std::function<bool(VA)>& pred) {
+  for (auto& [page_idx, page_ptr] : pages_) {
+    VA base_va = page_idx << 8;
+    const Page& p = *page_ptr;
+    bool need_mut = false;
+    for (unsigned i = 0; i < 256; ++i) {
+      if (p[i] >= 0 && pred(base_va + i)) {
+        need_mut = true;
+        break;
+      }
+    }
+    if (!need_mut) continue;
+    if (page_ptr.use_count() > 1) {
+      page_ptr = std::make_shared<Page>(*page_ptr);
+    }
+    Page& mp = *page_ptr;
+    for (unsigned i = 0; i < 256; ++i) {
+      if (mp[i] >= 0 && pred(base_va + i)) {
+        mp[i] = kCleanSym;
+      }
+    }
+  }
+}
+
+void SymMemOverlay::invalidate_range(VA lo, VA hi) {
+  if (lo >= hi || pages_.empty()) return;
+  uint64_t lo_page = lo >> 8;
+  uint64_t hi_page = (hi - 1) >> 8;
+  for (auto it = pages_.lower_bound(lo_page); it != pages_.end() && it->first <= hi_page; ++it) {
+    unsigned i_lo = (it->first == lo_page) ? static_cast<unsigned>(lo & 0xFF) : 0u;
+    unsigned i_hi = (it->first == hi_page) ? static_cast<unsigned>((hi - 1) & 0xFF) + 1u : 256u;
+    const Page& p = *it->second;
+    bool need_mut = false;
+    for (unsigned i = i_lo; i < i_hi; ++i) {
+      if (p[i] >= 0) {
+        need_mut = true;
+        break;
+      }
+    }
+    if (!need_mut) continue;
+    if (it->second.use_count() > 1) {
+      it->second = std::make_shared<Page>(*it->second);
+    }
+    Page& mp = *it->second;
+    for (unsigned i = i_lo; i < i_hi; ++i) {
+      if (mp[i] >= 0) mp[i] = kCleanSym;
+    }
+  }
+}
+
+// ============================================================================
+// StateExpr, ConcolicStateView & ConcolicOptions
+// ============================================================================
+
+std::shared_ptr<StateExpr> StateExpr::make_const(uint64_t val) {
+  auto e = std::make_shared<StateExpr>();
+  e->kind = StateExprKind::Const;
+  e->imm = val;
+  return e;
+}
+
+std::shared_ptr<StateExpr> StateExpr::make_reg(std::string name) {
+  auto e = std::make_shared<StateExpr>();
+  e->kind = StateExprKind::Reg;
+  e->reg_name = std::move(name);
+  return e;
+}
+
+std::shared_ptr<StateExpr> StateExpr::make_mem(std::shared_ptr<StateExpr> addr, uint32_t byte_width) {
+  auto e = std::make_shared<StateExpr>();
+  e->kind = StateExprKind::Mem;
+  e->lhs = std::move(addr);
+  e->byte_width = byte_width;
+  return e;
+}
+
+std::shared_ptr<StateExpr> StateExpr::make_bin(StateExprKind kind, std::shared_ptr<StateExpr> a,
+                                               std::shared_ptr<StateExpr> b) {
+  auto e = std::make_shared<StateExpr>();
+  e->kind = kind;
+  e->lhs = std::move(a);
+  e->rhs = std::move(b);
+  return e;
+}
+
+std::optional<uint64_t> ConcolicStateView::eval(const StateExpr& expr) const {
+  auto mask_width = [](uint64_t v, uint32_t byte_width) -> uint64_t {
+    if (byte_width > 0 && byte_width < 8) {
+      return v & ((1ULL << (byte_width * 8)) - 1ULL);
+    }
+    return v;
+  };
+  const unsigned bits = (expr.byte_width > 0 && expr.byte_width < 8) ? (expr.byte_width * 8u) : 64u;
+  switch (expr.kind) {
+    case StateExprKind::Const:
+      return mask_width(expr.imm, expr.byte_width);
+    case StateExprKind::Reg: {
+      auto v = read_reg(expr.reg_name);
+      if (!v) return std::nullopt;
+      return mask_width(*v, expr.byte_width);
+    }
+    case StateExprKind::Mem: {
+      if (!expr.lhs) return std::nullopt;
+      auto addr = eval(*expr.lhs);
+      if (!addr) return std::nullopt;
+      return read_mem(*addr, expr.byte_width);
+    }
+    default: {
+      if (!expr.lhs || !expr.rhs) return std::nullopt;
+      auto a = eval(*expr.lhs);
+      auto b = eval(*expr.rhs);
+      if (!a || !b) return std::nullopt;
+      uint64_t lhs_v = mask_width(*a, expr.byte_width);
+      uint64_t rhs_v = mask_width(*b, expr.byte_width);
+      uint64_t res = 0;
+      switch (expr.kind) {
+        case StateExprKind::Add:
+          res = lhs_v + rhs_v;
+          break;
+        case StateExprKind::Sub:
+          res = lhs_v - rhs_v;
+          break;
+        case StateExprKind::And:
+          res = lhs_v & rhs_v;
+          break;
+        case StateExprKind::Or:
+          res = lhs_v | rhs_v;
+          break;
+        case StateExprKind::Xor:
+          res = lhs_v ^ rhs_v;
+          break;
+        case StateExprKind::Shl:
+          res = (rhs_v >= bits) ? 0ULL : (lhs_v << rhs_v);
+          break;
+        case StateExprKind::LShr:
+          res = (rhs_v >= bits) ? 0ULL : (lhs_v >> rhs_v);
+          break;
+        default:
+          return std::nullopt;
+      }
+      return mask_width(res, expr.byte_width);
+    }
+  }
+}
+
+void ConcolicOptions::normalize_for_arch(Arch arch) {
+  if (arch != Arch::X86) return;
+  if (stack_base == kDefaultStackBase64) stack_base = kDefaultStackBase32;
+  if (stack_top == kDefaultStackTop64) stack_top = kDefaultStackTop32;
+  if (sentinel_va == kDefaultSentinelVa64) sentinel_va = kDefaultSentinelVa32;
+  if (teb_base == kDefaultTebBase64) teb_base = kDefaultTebBase32;
+}
+
+// ============================================================================
+// Internal State Helpers & Stack-Alias Range Analysis
+// ============================================================================
+
+namespace concolic {
+
+std::string to_upper_ascii(std::string s) {
+  for (char& c : s) {
+    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  }
+  return s;
+}
+
+std::string sanitize_ident(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
+      out.push_back(c);
+    } else {
+      out.push_back('_');
+    }
+  }
+  return out;
+}
+
+llvm::APInt load_le_apint(const uint8_t* bytes, uint32_t size) {
+  llvm::APInt val(size * 8, 0);
+  for (uint32_t i = 0; i < size; ++i) {
+    llvm::APInt b(size * 8, bytes[i]);
+    val |= (b << (i * 8));
+  }
+  return val;
+}
+
+void store_le_apint(uint8_t* dst, const llvm::APInt& val, uint32_t size) {
+  for (uint32_t i = 0; i < size; ++i) {
+    llvm::APInt shifted = val.lshr(i * 8);
+    dst[i] = static_cast<uint8_t>(shifted.trunc(8).getZExtValue());
+  }
+}
+
+bool in_va_ranges(VA va, const std::vector<std::pair<VA, VA>>& ranges) {
+  for (const auto& [lo, hi] : ranges) {
+    if (va >= lo && va < hi) return true;
+  }
+  return false;
+}
+
+std::optional<uint64_t> StateViewImpl::read_reg(const std::string& name) const {
+  auto it = reg_lookup.find(to_upper_ascii(name));
+  if (it == reg_lookup.end()) return std::nullopt;
+  auto [off, sz] = it->second;
+  if (sz > 8 || !st.reg_known.known(off, sz)) return std::nullopt;
+  return load_le_apint(st.regs.data() + off, sz).getZExtValue();
+}
+
+std::optional<uint64_t> StateViewImpl::read_mem(VA va, uint32_t size) const {
+  if (size == 0 || size > 8) return std::nullopt;
+  uint64_t acc = 0;
+  for (uint32_t i = 0; i < size; ++i) {
+    VA bva = va + i;
+    int16_t ov = st.mem_ov.get(bva);
+    uint8_t b = 0;
+    if (ov != SymMemOverlay::kAbsent) {
+      if (ov < 0) return std::nullopt;
+      b = static_cast<uint8_t>(ov);
+    } else {
+      if (teb_base != 0 && bva >= teb_base && bva < teb_base + 0x2000 && !base_mem.is_mapped(bva, 1)) {
+        return std::nullopt;
+      }
+      MemoryMutability mut = MemoryMutability::Mutable;
+      auto mb = base_mem.read_byte(bva, &mut);
+      if (!mb || mut == MemoryMutability::Volatile) return std::nullopt;
+      if (mut == MemoryMutability::Mutable &&
+          (writable_image_unknown ||
+           (symbolic_store_invalidates_writable && st.writable_image_invalidated && !in_arena(bva)))) {
+        return std::nullopt;
+      }
+      b = *mb;
+    }
+    acc |= static_cast<uint64_t>(b) << (i * 8);
+  }
+  return acc;
+}
+
+bool may_alias_local_stack(llvm::Value* addr_ir, const ConcolicState& st, VA stack_base, VA stack_arena_end,
+                           const llvm::AllocaInst* regs_alloca, const llvm::DataLayout& dl) {
+  if (!addr_ir || stack_base >= stack_arena_end) return false;
+  llvm::SmallVector<llvm::Value*, 32> wl;
+  llvm::DenseSet<llvm::Value*> vis;
+  wl.push_back(addr_ir);
+  vis.insert(addr_ir);
+  size_t visited_nodes = 0;
+  while (!wl.empty()) {
+    llvm::Value* v = wl.pop_back_val();
+    if (++visited_nodes > 256) return st.stack_addr_escaped;
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+      if (ci->getBitWidth() <= 64) {
+        VA cva = ci->getZExtValue();
+        if (cva >= stack_base && cva < stack_arena_end) return true;
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::AllocaInst>(v)) {
+      if (v != regs_alloca) return true;
+      continue;
+    }
+    if (llvm::isa<llvm::Argument>(v) || llvm::isa<llvm::Constant>(v)) continue;
+    if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(v)) {
+      llvm::Value* ptr = ld->getPointerOperand();
+      uint64_t reg_off = 0;
+      bool is_reg_load = false;
+      if (regs_alloca && ptr == regs_alloca) {
+        is_reg_load = true;
+        reg_off = 0;
+      } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr)) {
+        if (regs_alloca && gep->getPointerOperand() == regs_alloca && gep->getNumIndices() == 1) {
+          if (auto* idx_ci = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1))) {
+            is_reg_load = true;
+            reg_off = idx_ci->getZExtValue();
+          }
+        }
+      }
+      if (is_reg_load) {
+        uint64_t load_sz = dl.getTypeStoreSize(ld->getType());
+        if (st.reg_stack_taint.any(reg_off, load_sz)) return true;
+        continue;
+      }
+      if (st.stack_addr_escaped) return true;
+      continue;
+    }
+    if (llvm::isa<llvm::CallBase>(v)) {
+      if (st.stack_addr_escaped) return true;
+      continue;
+    }
+    if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
+      for (llvm::Value* op : inst->operands()) {
+        if (vis.insert(op).second) wl.push_back(op);
+      }
+      continue;
+    }
+    if (st.stack_addr_escaped) return true;
+  }
+  return false;
+}
+
+namespace {
+
+constexpr uint64_t kMaxBoundedOffset = 0x10000ULL;
+
+// Computes sound unsigned [lo, hi] bounds for small non-negative index/offset expressions.
+bool try_compute_small_unsigned_bounds(const llvm::Value* v, uint64_t& out_lo, uint64_t& out_hi, int depth) {
+  if (!v || depth > 8) return false;
+  if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+    if (ci->getBitWidth() > 64) return false;
+    uint64_t val = ci->getZExtValue();
+    if (val > kMaxBoundedOffset) return false;
+    out_lo = val;
+    out_hi = val;
+    return true;
+  }
+  if (auto* zext = llvm::dyn_cast<llvm::ZExtInst>(v)) {
+    unsigned src_bits = zext->getOperand(0)->getType()->getIntegerBitWidth();
+    uint64_t slo = 0, shi = 0;
+    if (try_compute_small_unsigned_bounds(zext->getOperand(0), slo, shi, depth + 1)) {
+      out_lo = slo;
+      out_hi = shi;
+      return true;
+    }
+    if (src_bits <= 16) {
+      out_lo = 0;
+      out_hi = (1ULL << src_bits) - 1ULL;
+      return out_hi <= kMaxBoundedOffset;
+    }
+    return false;
+  }
+  if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+    auto opc = bo->getOpcode();
+    if (opc == llvm::Instruction::And) {
+      if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+          c1 && c1->getBitWidth() <= 64 && c1->getZExtValue() <= kMaxBoundedOffset) {
+        out_lo = 0;
+        out_hi = c1->getZExtValue();
+        return true;
+      }
+      if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
+          c0 && c0->getBitWidth() <= 64 && c0->getZExtValue() <= kMaxBoundedOffset) {
+        out_lo = 0;
+        out_hi = c0->getZExtValue();
+        return true;
+      }
+      return false;
+    }
+    if (opc == llvm::Instruction::Shl) {
+      if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+          sh && sh->getBitWidth() <= 64 && sh->getZExtValue() <= 8) {
+        uint64_t shift = sh->getZExtValue();
+        uint64_t alo = 0, ahi = 0;
+        if (try_compute_small_unsigned_bounds(bo->getOperand(0), alo, ahi, depth + 1) &&
+            ahi <= (kMaxBoundedOffset >> shift)) {
+          out_lo = alo << shift;
+          out_hi = ahi << shift;
+          return true;
+        }
+      }
+      return false;
+    }
+    if (opc == llvm::Instruction::Mul) {
+      auto try_mul_const = [&](const llvm::Value* x, const llvm::ConstantInt* c) {
+        if (!c || c->getBitWidth() > 64) return false;
+        uint64_t cv = c->getZExtValue();
+        if (cv == 0) {
+          out_lo = 0;
+          out_hi = 0;
+          return true;
+        }
+        if (cv > 64) return false;
+        uint64_t xlo = 0, xhi = 0;
+        if (try_compute_small_unsigned_bounds(x, xlo, xhi, depth + 1) && xhi <= kMaxBoundedOffset / cv) {
+          out_lo = xlo * cv;
+          out_hi = xhi * cv;
+          return true;
+        }
+        return false;
+      };
+      if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) return try_mul_const(bo->getOperand(0), c1);
+      if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) return try_mul_const(bo->getOperand(1), c0);
+      return false;
+    }
+    if (opc == llvm::Instruction::Add) {
+      uint64_t alo = 0, ahi = 0, blo = 0, bhi = 0;
+      if (try_compute_small_unsigned_bounds(bo->getOperand(0), alo, ahi, depth + 1) &&
+          try_compute_small_unsigned_bounds(bo->getOperand(1), blo, bhi, depth + 1) && ahi <= kMaxBoundedOffset - bhi) {
+        out_lo = alo + blo;
+        out_hi = ahi + bhi;
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+  if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+    uint64_t tlo = 0, thi = 0, flo = 0, fhi = 0;
+    if (try_compute_small_unsigned_bounds(sel->getTrueValue(), tlo, thi, depth + 1) &&
+        try_compute_small_unsigned_bounds(sel->getFalseValue(), flo, fhi, depth + 1)) {
+      out_lo = std::min(tlo, flo);
+      out_hi = std::max(thi, fhi);
+      return true;
+    }
+  }
+  return false;
+}
+
+// Soundly narrows a stack-aliasing address expression to a byte interval [out_lo, out_hi)
+// (with out_lo > out_hi meaning the expression provably does not touch the stack).
+bool try_narrow_stack_addr(llvm::Value* v, uint32_t store_size, const ConcolicState& st, VA stack_base,
+                           VA stack_arena_end, const llvm::AllocaInst* regs_alloca, const llvm::DataLayout& dl,
+                           VA& out_lo, VA& out_hi, int depth) {
+  if (!v || depth > 10) return false;
+  if (!may_alias_local_stack(v, st, stack_base, stack_arena_end, regs_alloca, dl)) {
+    out_lo = 1;
+    out_hi = 0;  // Empty stack range
+    return true;
+  }
+  if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+    if (ci->getBitWidth() > 64) return false;
+    VA va = ci->getZExtValue();
+    if (va > std::numeric_limits<VA>::max() - store_size) return false;
+    if (va + store_size <= stack_base || va >= stack_arena_end) {
+      out_lo = 1;
+      out_hi = 0;
+      return true;
+    }
+    out_lo = va;
+    out_hi = va + store_size;
+    return true;
+  }
+  if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+    VA tlo = 1, thi = 0, flo = 1, fhi = 0;
+    if (!try_narrow_stack_addr(sel->getTrueValue(), store_size, st, stack_base, stack_arena_end, regs_alloca, dl, tlo,
+                               thi, depth + 1) ||
+        !try_narrow_stack_addr(sel->getFalseValue(), store_size, st, stack_base, stack_arena_end, regs_alloca, dl, flo,
+                               fhi, depth + 1)) {
+      return false;
+    }
+    bool t_empty = (tlo >= thi);
+    bool f_empty = (flo >= fhi);
+    if (t_empty && f_empty) {
+      out_lo = 1;
+      out_hi = 0;
+    } else if (t_empty) {
+      out_lo = flo;
+      out_hi = fhi;
+    } else if (f_empty) {
+      out_lo = tlo;
+      out_hi = thi;
+    } else {
+      out_lo = std::min(tlo, flo);
+      out_hi = std::max(thi, fhi);
+    }
+    return true;
+  }
+  if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+    auto opc = bo->getOpcode();
+    bool is_add_like = (opc == llvm::Instruction::Add) ||
+                       (opc == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint());
+    if (is_add_like) {
+      auto try_base_plus_off = [&](llvm::Value* base_v, llvm::Value* off_v) -> bool {
+        if (may_alias_local_stack(off_v, st, stack_base, stack_arena_end, regs_alloca, dl)) return false;
+        VA blo = 1, bhi = 0;
+        if (!try_narrow_stack_addr(base_v, store_size, st, stack_base, stack_arena_end, regs_alloca, dl, blo, bhi,
+                                   depth + 1) ||
+            blo >= bhi) {
+          return false;
+        }
+        // Handle small signed constant displacement (e.g. `base - 16` encoded as `add base, -16`).
+        if (auto* off_ci = llvm::dyn_cast<llvm::ConstantInt>(off_v); off_ci && off_ci->getBitWidth() <= 64) {
+          int64_t delta = off_ci->getSExtValue();
+          if (delta >= -static_cast<int64_t>(kMaxBoundedOffset) && delta <= static_cast<int64_t>(kMaxBoundedOffset)) {
+            if (delta < 0) {
+              uint64_t mag = static_cast<uint64_t>(-delta);
+              if (blo < mag) return false;
+              out_lo = blo - mag;
+              out_hi = bhi - mag;
+              return true;
+            }
+            uint64_t mag = static_cast<uint64_t>(delta);
+            if (bhi > std::numeric_limits<VA>::max() - mag) return false;
+            out_lo = blo + mag;
+            out_hi = bhi + mag;
+            return true;
+          }
+          return false;
+        }
+        uint64_t olo = 0, ohi = 0;
+        if (!try_compute_small_unsigned_bounds(off_v, olo, ohi, 0)) return false;
+        if (bhi > std::numeric_limits<VA>::max() - ohi) return false;
+        out_lo = blo + olo;
+        out_hi = bhi + ohi;
+        return true;
+      };
+      if (try_base_plus_off(bo->getOperand(0), bo->getOperand(1))) return true;
+      if (try_base_plus_off(bo->getOperand(1), bo->getOperand(0))) return true;
+      return false;
+    }
+    if (opc == llvm::Instruction::Sub) {
+      llvm::Value* base_v = bo->getOperand(0);
+      llvm::Value* off_v = bo->getOperand(1);
+      if (may_alias_local_stack(off_v, st, stack_base, stack_arena_end, regs_alloca, dl)) return false;
+      VA blo = 1, bhi = 0;
+      if (!try_narrow_stack_addr(base_v, store_size, st, stack_base, stack_arena_end, regs_alloca, dl, blo, bhi,
+                                 depth + 1) ||
+          blo >= bhi) {
+        return false;
+      }
+      uint64_t olo = 0, ohi = 0;
+      if (!try_compute_small_unsigned_bounds(off_v, olo, ohi, 0)) return false;
+      if (blo < ohi) return false;
+      out_lo = blo - ohi;
+      out_hi = bhi - olo;
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+StackStoreTarget analyze_stack_store_target(const SymVal& addr_sv, uint32_t store_size, const ConcolicState& st,
+                                            VA stack_base, VA stack_top, VA stack_arena_end,
+                                            const llvm::AllocaInst* regs_alloca, const llvm::DataLayout& dl) {
+  StackStoreTarget res;
+  if (stack_base >= stack_top || store_size == 0) return res;
+
+  // 1. Exact two-valued address: only invalidate the 1 or 2 concrete target slots overlapping the stack.
+  if (addr_sv.twoval) {
+    for (VA v : {addr_sv.twoval->v0, addr_sv.twoval->v1}) {
+      if (v <= std::numeric_limits<VA>::max() - store_size && v + store_size > stack_base && v < stack_top) {
+        res.exact_vas.push_back(v);
+      }
+    }
+    if (!res.exact_vas.empty()) {
+      res.kind = StackStoreTargetKind::ExactSet;
+    }
+    return res;
+  }
+
+  // 2. Alias check: if the address expression cannot derive from a local stack pointer, nothing to invalidate.
+  if (!may_alias_local_stack(addr_sv.ir, st, stack_base, stack_arena_end, regs_alloca, dl)) {
+    return res;
+  }
+
+  // 3. Sound structural narrowing (e.g. `select(c, heap, stack_slot)`, `base + (idx & mask)`).
+  VA nlo = 1, nhi = 0;
+  if (try_narrow_stack_addr(addr_sv.ir, store_size, st, stack_base, stack_arena_end, regs_alloca, dl, nlo, nhi, 0)) {
+    if (nlo >= nhi) return res;
+    VA clo = std::max(nlo, stack_base);
+    VA chi = std::min(nhi, stack_top);
+    if (clo < chi) {
+      res.kind = StackStoreTargetKind::Range;
+      res.range_lo = clo;
+      res.range_hi = chi;
+    }
+    return res;
+  }
+
+  // 4. Fallback: sound full local-stack invalidation `[stack_base, stack_top)`.
+  res.kind = StackStoreTargetKind::Unbounded;
+  res.range_lo = stack_base;
+  res.range_hi = stack_top;
+  return res;
+}
+
+}  // namespace concolic
+}  // namespace karyo
