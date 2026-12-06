@@ -273,24 +273,64 @@ FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_
   std::vector<const llvm::Value*> topo;
   std::unordered_set<const llvm::Value*> visited;
   std::unordered_set<const llvm::Value*> active;
+  std::unordered_map<const llvm::Value*, uint32_t> key_to_bit;
   std::unordered_map<const llvm::Value*, uint32_t> leaf_bit;
   std::vector<const llvm::Value*> leaves;
+  std::vector<const llvm::Value*> leaf_nodes;
+
+  auto canonical_bool_key = [](const llvm::Value* v) -> const llvm::Value* {
+    while (v) {
+      if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v)) {
+        v = ze->getOperand(0);
+        continue;
+      }
+      if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
+        v = tr->getOperand(0);
+        continue;
+      }
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::And) {
+        if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); c1 && c1->isOne()) {
+          v = bo->getOperand(0);
+          continue;
+        }
+        if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0)); c0 && c0->isOne()) {
+          v = bo->getOperand(1);
+          continue;
+        }
+      }
+      break;
+    }
+    return v;
+  };
 
   auto register_leaf = [&](const llvm::Value* v) -> bool {
     if (leaf_bit.contains(v)) return true;
+    const llvm::Value* key = canonical_bool_key(v);
+    if (auto kit = key_to_bit.find(key); kit != key_to_bit.end()) {
+      leaf_bit[v] = kit->second;
+      leaf_nodes.push_back(v);
+      return true;
+    }
     if (leaves.size() >= max_leaves) return false;
-    leaf_bit[v] = static_cast<uint32_t>(leaves.size());
-    leaves.push_back(v);
+    uint32_t bit = static_cast<uint32_t>(leaves.size());
+    key_to_bit[key] = bit;
+    leaves.push_back(key);
+    leaf_bit[v] = bit;
+    leaf_nodes.push_back(v);
     return true;
   };
 
-  auto rollback = [&](size_t saved_topo, size_t saved_leaves) {
+  auto rollback = [&](size_t saved_topo, size_t saved_leaves, size_t saved_leaf_nodes) {
     for (size_t i = saved_topo; i < topo.size(); ++i) {
       visited.erase(topo[i]);
     }
     topo.resize(saved_topo);
+    for (size_t i = saved_leaf_nodes; i < leaf_nodes.size(); ++i) {
+      leaf_bit.erase(leaf_nodes[i]);
+    }
+    leaf_nodes.resize(saved_leaf_nodes);
     for (size_t i = saved_leaves; i < leaves.size(); ++i) {
-      leaf_bit.erase(leaves[i]);
+      key_to_bit.erase(leaves[i]);
     }
     leaves.resize(saved_leaves);
   };
@@ -321,11 +361,12 @@ FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_
           opc == llvm::Instruction::And || opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor ||
           opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr || opc == llvm::Instruction::AShr) {
         size_t saved_leaves = leaves.size();
+        size_t saved_leaf_nodes = leaf_nodes.size();
         size_t saved_topo = topo.size();
         if (collect(bo->getOperand(0)) && collect(bo->getOperand(1))) {
           ok = true;
         } else {
-          rollback(saved_topo, saved_leaves);
+          rollback(saved_topo, saved_leaves, saved_leaf_nodes);
           if (!is_vec && is_proven_01(cur)) {
             ok = register_leaf(cur);
           }
@@ -333,11 +374,12 @@ FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_
       }
     } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
       size_t saved_leaves = leaves.size();
+      size_t saved_leaf_nodes = leaf_nodes.size();
       size_t saved_topo = topo.size();
       if (collect(sel->getCondition()) && collect(sel->getTrueValue()) && collect(sel->getFalseValue())) {
         ok = true;
       } else {
-        rollback(saved_topo, saved_leaves);
+        rollback(saved_topo, saved_leaves, saved_leaf_nodes);
         if (!is_vec && is_proven_01(cur)) {
           ok = register_leaf(cur);
         }
@@ -346,11 +388,12 @@ FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_
       auto opc = ci_cast->getOpcode();
       if (opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt || opc == llvm::Instruction::Trunc) {
         size_t saved_leaves = leaves.size();
+        size_t saved_leaf_nodes = leaf_nodes.size();
         size_t saved_topo = topo.size();
         if (collect(ci_cast->getOperand(0))) {
           ok = true;
         } else {
-          rollback(saved_topo, saved_leaves);
+          rollback(saved_topo, saved_leaves, saved_leaf_nodes);
           if (!is_vec && is_proven_01(cur)) {
             ok = register_leaf(cur);
           }

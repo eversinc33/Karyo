@@ -282,6 +282,99 @@ entry:
     assert "select i1 %cond, i64 %a," in txt
 
 
+def test_mba_simplify_bool_linear_interpolation_and_select_store_arena_sroa():
+    """mba_simplify lowers boolean linear interpolation (`a + (b - a)*bit01`, `a - (a - b)*bit01`,
+    `C0 + C1*bit01`, `C0 + (x - C0)*bit01`) to SelectInst (Z3-proven equivalent), and
+    promote_memory_arena splits predicated select stores so arenas SROA without escaping."""
+    ir_text = """
+define i64 @test_bool_lerp(i64 %a, i64 %b, i64 %raw) {
+entry:
+  %bit = and i64 %raw, 1
+  %d1 = sub i64 %b, %a
+  %m1 = mul i64 %d1, %bit
+  %r1 = add i64 %a, %m1
+
+  %d2 = add i64 %a, -1000
+  %m2 = mul i64 %d2, %bit
+  %r2 = sub i64 %a, %m2
+
+  %m3 = mul i64 %bit, -848
+  %r3 = add i64 %m3, 5497558203776
+
+  %d4 = add i64 %b, -5497558203000
+  %m4 = mul i64 %d4, %bit
+  %r4 = add i64 %m4, 5497558203000
+
+  %s1 = add i64 %r1, %r2
+  %s2 = add i64 %r3, %r4
+  %out = add i64 %s1, %s2
+  ret i64 %out
+}
+"""
+    orig = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    opt = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    opt.run_passes("mba_simplify,function(instcombine,dce)")
+    ok, err = opt.verify()
+    assert ok, err
+    assert "mul i64" not in opt.text, f"Expected all boolean lerp muls eliminated:\n{opt.text}"
+    assert "select i1" in opt.text, f"Expected SelectInst lowering:\n{opt.text}"
+
+    proof = karyo.z3.verify_equiv(orig, opt)
+    assert proof.equivalent, f"Z3 equivalence failed: {proof}\n{opt.text}"
+
+    # Verify predicated store between dummy stack slot and heap ptr splits cleanly and unlocks SROA.
+    arena_ir = """
+define i64 @test_pred_store(i64 %dst, i64 %raw) {
+entry:
+  %bit = and i64 %raw, 1
+  ; Constant write to stack slot +0x100 (0x5000000100 = 343597383936)
+  store i64 42, ptr addrspace(1) inttoptr (i64 343597383936 to ptr addrspace(1)), align 8
+  ; Predicated store to either real heap `%dst` (bit=1) or dummy stack slot +0x200 (0x5000000200 = 343597384192, bit=0)
+  %d = add i64 %dst, -343597384192
+  %m = mul i64 %d, %bit
+  %addr = add i64 %m, 343597384192
+  %p = inttoptr i64 %addr to ptr addrspace(1)
+  store i64 99, ptr addrspace(1) %p, align 8
+  ; Predicated store between two constant stack slots (+0x100 vs +0x200)
+  %m2 = mul i64 %bit, -256
+  %addr2 = add i64 %m2, 343597384192
+  %p2 = inttoptr i64 %addr2 to ptr addrspace(1)
+  store i64 77, ptr addrspace(1) %p2, align 8
+  ; Reload stack slot +0x100 -> must become `select i1 %cond, i64 77, i64 42` with zero alloca!
+  %v = load i64, ptr addrspace(1) inttoptr (i64 343597383936 to ptr addrspace(1)), align 8
+  ret i64 %v
+}
+"""
+    mod_a = karyo.module_from_ir(arena_ir, arch="x86_64", entry_va=0x140001000)
+    mod_a.run_passes("mba_simplify,function(instcombine,dce)")
+    promoted = mod_a.promote_memory_arena(0x5000000000, 0x400, "test_cstack", zero_init=True)
+    assert promoted >= 4, f"Expected >= 4 arena ops promoted, got {promoted}:\n{mod_a.text}"
+    mod_a.run_passes("function(sroa,early-cse,instcombine,dse,adce,simplifycfg)")
+    ok, err = mod_a.verify()
+    assert ok, err
+    assert "alloca" not in mod_a.text, f"Expected test_cstack completely promoted by SROA:\n{mod_a.text}"
+    assert "select i1" in mod_a.text and "77" in mod_a.text and "42" in mod_a.text, mod_a.text
+    assert "store i64 99, ptr addrspace(1)" in mod_a.text, mod_a.text
+
+    # Correlated `{0,1}` leaves (`and x, 1` vs `trunc x to i1`) must share one boolean variable
+    # in eval_boolean_cone so opposite terms cancel rather than fabricating impossible values.
+    corr_ir = """
+define i64 @test_corr_bit0(i64 %x) {
+entry:
+  %b_and = and i64 %x, 1
+  %b_tr = trunc i64 %x to i1
+  %neg = mul i64 %b_and, -375176
+  %sel = select i1 %b_tr, i64 5369094349, i64 5368719173
+  %sum = add i64 %neg, %sel
+  ret i64 %sum
+}
+"""
+    mod_c = karyo.module_from_ir(corr_ir, arch="x86_64", entry_va=0x140001000)
+    sum_ins = next(ins for bb in mod_c.blocks for ins in bb.insts if ins.opcode == "add")
+    vals = mod_c.eval_boolean_cone(sum_ins, strict_01=True)
+    assert vals == [5368719173], f"Expected correlated bit-0 cancellation to [5368719173], got {vals}"
+
+
 def test_native_ir_verbs_canonicalize_calls_iat_and_split_allocas():
     """Verify canonicalize_constant_calls, replace_call_with_iat, split_overlapping_allocas, and cobra budget."""
     ir_text = """

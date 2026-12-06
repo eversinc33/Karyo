@@ -175,6 +175,12 @@ void ConcolicPostOptimizer::run_full() {
   ctx_.lm.run_passes("simplifycfg,sroa,early-cse,partial_reg_cleanup,instcombine,mba_simplify,instcombine,simplifycfg",
                      &fold_ov);
 
+  // Promote newly-constant and select-predicated `addrspace(1)` accesses into still-live arenas
+  // BEFORE attaching dynamic indexed accesses, so 2-way predicated accesses become constant
+  // `addrspace(0)` GEPs instead of escaping the arena via `ptrtoint` or dynamic GEPs.
+  ctx_.lm.fold_overlay_constants(fold_ov);
+  promote_all_arenas(/*allow_create_new=*/false);
+
   // Attach pointer-induction loops and (when enabled) dynamic arena-derived `addrspace(1)` accesses
   // to their sub-buffer / arena allocas, then release the anchors for Round 2/3 optimization.
   attach_induction_loops_to_subbuffers(sub_bufs);
@@ -195,7 +201,7 @@ void ConcolicPostOptimizer::run_full() {
     compact_dynamic_stack_arena(stk_min_dyn_off);
   }
 
-  // Promote newly-constant `addrspace(1)` accesses into still-live arenas and
+  // Promote any remaining constant `addrspace(1)` accesses into still-live arenas and
   // fold Constant `OverlayMap` loads (never recreating an already-scalarized zero-init arena).
   ctx_.lm.fold_overlay_constants(fold_ov);
   promote_all_arenas(/*allow_create_new=*/false);

@@ -2100,6 +2100,93 @@ uint32_t LiftedModule::simplify_mba() {
         }
       }
 
+      // Pattern 8: Boolean linear interpolation -> SelectInst:
+      //   a + (b - a) * bit01  -> select(bit01 != 0, b, a)
+      //   a - (a - b) * bit01  -> select(bit01 != 0, b, a)
+      //   C0 + C1 * bit01      -> select(bit01 != 0, C0 + C1, C0)
+      if (!replacement && bw >= 8) {
+        const llvm::DataLayout& dl = mod_->getDataLayout();
+        auto is_bool01 = [&](llvm::Value* v) -> bool {
+          if (!v || !v->getType()->isIntegerTy(bw) || llvm::isa<llvm::Constant>(v)) return false;
+          if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v)) {
+            if (ze->getSrcTy()->isIntegerTy(1)) return true;
+          }
+          llvm::KnownBits kb = llvm::computeKnownBits(v, dl);
+          return kb.countMinLeadingZeros() >= bw - 1;
+        };
+        auto to_i1 = [&](llvm::Value* v) -> llvm::Value* {
+          if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v)) {
+            if (ze->getSrcTy()->isIntegerTy(1)) return ze->getOperand(0);
+          }
+          return B.CreateTrunc(v, B.getInt1Ty());
+        };
+        auto try_bool_lerp = [&](llvm::Value* mul_v, llvm::Value* base_v, bool is_sub_mul) -> llvm::Value* {
+          auto* mbo = llvm::dyn_cast<llvm::BinaryOperator>(mul_v);
+          if (!mbo || mbo->getOpcode() != llvm::Instruction::Mul) return nullptr;
+          llvm::Value* bit_v = nullptr;
+          llvm::Value* delta_v = nullptr;
+          if (is_bool01(mbo->getOperand(0))) {
+            bit_v = mbo->getOperand(0);
+            delta_v = mbo->getOperand(1);
+          } else if (is_bool01(mbo->getOperand(1))) {
+            bit_v = mbo->getOperand(1);
+            delta_v = mbo->getOperand(0);
+          } else {
+            return nullptr;
+          }
+
+          LinearForm lf_base = collect_linear(base_v, true);
+          LinearForm lf_delta = collect_linear(delta_v, true);
+          LinearForm lf_true = lf_base;
+          lf_true.const_term =
+              is_sub_mul ? (lf_base.const_term - lf_delta.const_term) : (lf_base.const_term + lf_delta.const_term);
+          bool cancelled_var = false;
+          for (const auto& [dv, dc] : lf_delta.terms) {
+            llvm::APInt add_c = is_sub_mul ? -dc : dc;
+            bool found = false;
+            for (auto& [bv, bc] : lf_true.terms) {
+              if (bv == dv) {
+                bc += add_c;
+                if (bc.isZero()) cancelled_var = true;
+                found = true;
+                break;
+              }
+            }
+            if (!found) {
+              lf_true.terms.emplace_back(dv, add_c);
+            }
+          }
+          bool both_const = lf_base.terms.empty() && lf_delta.terms.empty();
+          if (both_const && !bit_v->hasOneUse()) {
+            bool feeds_mem = false;
+            for (const llvm::User* u : I->users()) {
+              if (llvm::isa<llvm::IntToPtrInst>(u) || llvm::isa<llvm::GetElementPtrInst>(u) ||
+                  llvm::isa<llvm::LoadInst>(u) || llvm::isa<llvm::StoreInst>(u)) {
+                feeds_mem = true;
+                break;
+              }
+            }
+            if (!feeds_mem) both_const = false;
+          }
+          bool cancelled_const_base =
+              lf_base.terms.empty() && !lf_base.const_term.isZero() && lf_true.const_term.isZero();
+          if (!cancelled_var && !both_const && !cancelled_const_base) return nullptr;
+
+          llvm::Value* cond = to_i1(bit_v);
+          llvm::Value* true_arm = build_linear(lf_true);
+          return B.CreateSelect(cond, true_arm, base_v);
+        };
+
+        llvm::Value* op0 = I->getOperand(0);
+        llvm::Value* op1 = I->getOperand(1);
+        if (I->getOpcode() == llvm::Instruction::Add) {
+          replacement = try_bool_lerp(op0, op1, false);
+          if (!replacement) replacement = try_bool_lerp(op1, op0, false);
+        } else {
+          replacement = try_bool_lerp(op1, op0, true);
+        }
+      }
+
       if (replacement) {
         for (llvm::User* u : I->users()) {
           if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && ui != I) {
@@ -2228,8 +2315,57 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
       return match_arena_int(int_v, extra_const, access_sz, &B);
     };
 
+    struct SelectPtrSplit {
+      llvm::Value* cond = nullptr;
+      llvm::Value* t_int = nullptr;
+      int64_t t_extra = 0;
+      llvm::Value* f_int = nullptr;
+      int64_t f_extra = 0;
+    };
+
+    auto match_select_ptr = [&](llvm::Value* ptr_op, uint64_t sz, SelectPtrSplit& out) -> bool {
+      int64_t extra_const = 0;
+      llvm::Value* int_v = unwrap_target_int(ptr_op, extra_const);
+      if (auto* sel = llvm::dyn_cast_or_null<llvm::SelectInst>(int_v);
+          sel && sel->getCondition()->getType()->isIntegerTy(1)) {
+        bool t_in = match_arena_int(sel->getTrueValue(), extra_const, sz, nullptr) != nullptr;
+        bool f_in = match_arena_int(sel->getFalseValue(), extra_const, sz, nullptr) != nullptr;
+        if (t_in || f_in) {
+          out =
+              SelectPtrSplit{sel->getCondition(), sel->getTrueValue(), extra_const, sel->getFalseValue(), extra_const};
+          return true;
+        }
+      }
+      int64_t outer_extra = 0;
+      llvm::Value* cur = ptr_op;
+      while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+        llvm::APInt ap(64, 0);
+        if (!gep->accumulateConstantOffset(dl, ap)) return false;
+        outer_extra += ap.getSExtValue();
+        cur = gep->getPointerOperand();
+      }
+      if (auto* psel = llvm::dyn_cast<llvm::SelectInst>(cur); psel && psel->getCondition()->getType()->isIntegerTy(1)) {
+        int64_t te = 0;
+        int64_t fe = 0;
+        llvm::Value* ti = unwrap_target_int(psel->getTrueValue(), te);
+        llvm::Value* fi = unwrap_target_int(psel->getFalseValue(), fe);
+        if (ti && fi) {
+          te += outer_extra;
+          fe += outer_extra;
+          bool t_in = match_arena_int(ti, te, sz, nullptr) != nullptr;
+          bool f_in = match_arena_int(fi, fe, sz, nullptr) != nullptr;
+          if (t_in || f_in) {
+            out = SelectPtrSplit{psel->getCondition(), ti, te, fi, fe};
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
     std::vector<llvm::Instruction*> to_erase;
     std::vector<llvm::LoadInst*> select_loads_to_split;
+    std::vector<llvm::StoreInst*> select_stores_to_split;
     for (auto& BB : F) {
       for (auto& I : BB) {
         if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
@@ -2243,16 +2379,9 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
             to_erase.push_back(li);
             ++promoted;
           } else {
-            int64_t extra_const = 0;
-            llvm::Value* int_v = unwrap_target_int(li->getPointerOperand(), extra_const);
-            if (auto* sel = llvm::dyn_cast_or_null<llvm::SelectInst>(int_v)) {
-              if (sel->getCondition()->getType()->isIntegerTy(1)) {
-                bool t_in = match_arena_int(sel->getTrueValue(), extra_const, sz, nullptr) != nullptr;
-                bool f_in = match_arena_int(sel->getFalseValue(), extra_const, sz, nullptr) != nullptr;
-                if (t_in || f_in) {
-                  select_loads_to_split.push_back(li);
-                }
-              }
+            SelectPtrSplit sp;
+            if (match_select_ptr(li->getPointerOperand(), sz, sp)) {
+              select_loads_to_split.push_back(li);
             }
           }
         } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
@@ -2264,6 +2393,11 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
             B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
             to_erase.push_back(si);
             ++promoted;
+          } else {
+            SelectPtrSplit sp;
+            if (match_select_ptr(si->getPointerOperand(), sz, sp)) {
+              select_stores_to_split.push_back(si);
+            }
           }
         }
       }
@@ -2271,32 +2405,30 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
     for (auto* inst : to_erase)
       inst->eraseFromParent();
 
-    // Split mixed-arena `select` loads so the in-arena arm uses `addrspace(0)` (unlocking SROA)
-    // while the out-of-arena arm stays in `addrspace(1)`.
+    // Split mixed/predicated `select` loads so in-arena arms use `addrspace(0)` (unlocking SROA)
+    // while out-of-arena arms stay in `addrspace(1)`.
     for (llvm::LoadInst* li : select_loads_to_split) {
-      int64_t extra_const = 0;
-      llvm::Value* int_v = unwrap_target_int(li->getPointerOperand(), extra_const);
-      auto* sel = llvm::dyn_cast_or_null<llvm::SelectInst>(int_v);
-      if (!sel) continue;
       uint64_t sz = dl.getTypeStoreSize(li->getType());
+      SelectPtrSplit sp;
+      if (!match_select_ptr(li->getPointerOperand(), sz, sp)) continue;
       llvm::BasicBlock* orig_bb = li->getParent();
       llvm::BasicBlock* merge_bb = orig_bb->splitBasicBlock(li, orig_bb->getName() + ".asel.merge");
       llvm::BasicBlock* t_bb = llvm::BasicBlock::Create(*ctx_, "asel.t", &F, merge_bb);
       llvm::BasicBlock* f_bb = llvm::BasicBlock::Create(*ctx_, "asel.f", &F, merge_bb);
       orig_bb->getTerminator()->eraseFromParent();
       llvm::IRBuilder<> ob(orig_bb);
-      ob.CreateCondBr(sel->getCondition(), t_bb, f_bb);
+      ob.CreateCondBr(sp.cond, t_bb, f_bb);
 
-      auto emit_arm = [&](llvm::BasicBlock* arm_bb, llvm::Value* arm_int) -> llvm::Value* {
+      auto emit_arm = [&](llvm::BasicBlock* arm_bb, llvm::Value* arm_int, int64_t arm_extra) -> llvm::Value* {
         llvm::IRBuilder<> ab(arm_bb);
         llvm::Value* loaded = nullptr;
-        if (llvm::Value* rel_off = match_arena_int(arm_int, extra_const, sz, &ab)) {
+        if (llvm::Value* rel_off = match_arena_int(arm_int, arm_extra, sz, &ab)) {
           llvm::Value* gep = ab.CreateInBoundsGEP(i8_ty, arena_alloca, rel_off);
           loaded = ab.CreateAlignedLoad(li->getType(), gep, li->getAlign(), false);
         } else {
           llvm::Value* addr = arm_int;
-          if (extra_const != 0) {
-            addr = ab.CreateAdd(addr, llvm::ConstantInt::get(addr->getType(), static_cast<uint64_t>(extra_const)));
+          if (arm_extra != 0) {
+            addr = ab.CreateAdd(addr, llvm::ConstantInt::get(addr->getType(), static_cast<uint64_t>(arm_extra)));
           }
           llvm::Value* ptr = ab.CreateIntToPtr(addr, llvm::PointerType::get(*ctx_, kTargetAS));
           loaded = ab.CreateAlignedLoad(li->getType(), ptr, li->getAlign(), false);
@@ -2305,14 +2437,50 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
         return loaded;
       };
 
-      llvm::Value* t_val = emit_arm(t_bb, sel->getTrueValue());
-      llvm::Value* f_val = emit_arm(f_bb, sel->getFalseValue());
+      llvm::Value* t_val = emit_arm(t_bb, sp.t_int, sp.t_extra);
+      llvm::Value* f_val = emit_arm(f_bb, sp.f_int, sp.f_extra);
       llvm::IRBuilder<> mb(li);
       llvm::PHINode* phi = mb.CreatePHI(li->getType(), 2, "asel.val");
       phi->addIncoming(t_val, t_bb);
       phi->addIncoming(f_val, f_bb);
       li->replaceAllUsesWith(phi);
       li->eraseFromParent();
+      ++promoted;
+    }
+
+    // Split mixed/predicated `select` stores symmetrically so in-arena arms emit constant
+    // `addrspace(0)` GEPs (avoiding arena escape via `ptrtoint` or dynamic GEPs).
+    for (llvm::StoreInst* si : select_stores_to_split) {
+      uint64_t sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
+      SelectPtrSplit sp;
+      if (!match_select_ptr(si->getPointerOperand(), sz, sp)) continue;
+      llvm::BasicBlock* orig_bb = si->getParent();
+      llvm::BasicBlock* merge_bb = orig_bb->splitBasicBlock(si, orig_bb->getName() + ".assel.merge");
+      llvm::BasicBlock* t_bb = llvm::BasicBlock::Create(*ctx_, "assel.t", &F, merge_bb);
+      llvm::BasicBlock* f_bb = llvm::BasicBlock::Create(*ctx_, "assel.f", &F, merge_bb);
+      orig_bb->getTerminator()->eraseFromParent();
+      llvm::IRBuilder<> ob(orig_bb);
+      ob.CreateCondBr(sp.cond, t_bb, f_bb);
+
+      auto emit_store_arm = [&](llvm::BasicBlock* arm_bb, llvm::Value* arm_int, int64_t arm_extra) {
+        llvm::IRBuilder<> ab(arm_bb);
+        if (llvm::Value* rel_off = match_arena_int(arm_int, arm_extra, sz, &ab)) {
+          llvm::Value* gep = ab.CreateInBoundsGEP(i8_ty, arena_alloca, rel_off);
+          ab.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
+        } else {
+          llvm::Value* addr = arm_int;
+          if (arm_extra != 0) {
+            addr = ab.CreateAdd(addr, llvm::ConstantInt::get(addr->getType(), static_cast<uint64_t>(arm_extra)));
+          }
+          llvm::Value* ptr = ab.CreateIntToPtr(addr, llvm::PointerType::get(*ctx_, kTargetAS));
+          ab.CreateAlignedStore(si->getValueOperand(), ptr, si->getAlign(), false);
+        }
+        ab.CreateBr(merge_bb);
+      };
+
+      emit_store_arm(t_bb, sp.t_int, sp.t_extra);
+      emit_store_arm(f_bb, sp.f_int, sp.f_extra);
+      si->eraseFromParent();
       ++promoted;
     }
   }
