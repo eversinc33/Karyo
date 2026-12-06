@@ -542,6 +542,16 @@ class LiftedIR:
         self._sync_workspace()
         return count
 
+    def propagate_branch_conditions(self) -> int:
+        count = int(_native.module_propagate_branch_conditions(self._handle))
+        self._sync_workspace()
+        return count
+
+    def propagate_finite_sets(self) -> int:
+        count = int(_native.module_propagate_finite_sets(self._handle))
+        self._sync_workspace()
+        return count
+
     def cobra_simplify(
         self,
         *,

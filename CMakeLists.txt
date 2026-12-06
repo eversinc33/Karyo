@@ -76,6 +76,12 @@ add_library(karyo_core STATIC
   src/pcode_lowering.cpp
   src/llvm_lifter.cpp
   src/llvm_passes.cpp
+  src/passes/memory_passes.cpp
+  src/passes/reg_phi_passes.cpp
+  src/passes/path_specialize.cpp
+  src/passes/mba_simplify.cpp
+  src/passes/branch_cond_prop.cpp
+  src/passes/finite_set_prop.cpp
   src/finite_domain.cpp
   src/ir_verbs.cpp
   src/cobra_mba.cpp

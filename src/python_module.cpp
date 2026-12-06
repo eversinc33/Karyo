@@ -1197,6 +1197,26 @@ PyObject* py_module_simplify_mba(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
+PyObject* py_module_propagate_branch_conditions(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  KARYO_PY_TRY
+  return PyLong_FromUnsignedLong(m->propagate_branch_conditions());
+  KARYO_PY_CATCH
+}
+
+PyObject* py_module_propagate_finite_sets(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  KARYO_PY_TRY
+  return PyLong_FromUnsignedLong(m->propagate_finite_sets());
+  KARYO_PY_CATCH
+}
+
 PyObject* py_module_fold_opaque_predicates(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
   PyObject* ov_cap = Py_None;
@@ -3071,6 +3091,10 @@ NB_MODULE(_karyo_native, m) {
   bind_varargs("module_specialize_paths", py_module_specialize_paths,
                "Specialize execution paths across flattened dispatchers.");
   bind_varargs("module_simplify_mba", py_module_simplify_mba, "Simplify linear Mixed Boolean-Arithmetic identities.");
+  bind_varargs("module_propagate_branch_conditions", py_module_propagate_branch_conditions,
+               "Lower switches on select trees and propagate dominating branch conditions.");
+  bind_varargs("module_propagate_finite_sets", py_module_propagate_finite_sets,
+               "Run bounded finite-set multi-constant lattice propagation.");
   bind_varargs("module_simplify_mba_cobra", py_module_simplify_mba_cobra,
                "Simplify linear, semilinear, polynomial, and mixed MBAs via Trail of Bits CoBRA.");
   bind_varargs("cobra_simplify_expr", py_cobra_simplify_expr,

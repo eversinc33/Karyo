@@ -312,7 +312,8 @@ struct ConcolicOptions {
   /// Optimization level: `"full"` (default when `optimize=True`), `"regs_only"` (promote `%karyo_regs`
   /// to readable SSA without algebraic/O3 passes), or `"none"` (raw lifted IR).
   std::string opt_level = "full";
-  /// Optional custom Round-3 pass pipeline (empty = default `cleanup_split_phis,default<O3>,mba_simplify,adce`).
+  /// Optional custom Round-3 pass pipeline (empty = default
+  /// `cleanup_split_phis,default<O3>,mba_simplify,branch_cond_prop,finite_set_prop,adce`).
   /// Useful for faster intermediate discovery rounds (e.g.
   /// `cleanup_split_phis,function(early-cse,instcombine,adce,simplifycfg)`).
   std::string opt_pipeline;

@@ -213,6 +213,12 @@ def module_specialize_paths(*args) -> object:
 def module_simplify_mba(*args) -> object:
     """Simplify linear Mixed Boolean-Arithmetic identities."""
 
+def module_propagate_branch_conditions(*args) -> object:
+    """Lower switches on select trees and propagate dominating branch conditions."""
+
+def module_propagate_finite_sets(*args) -> object:
+    """Run bounded finite-set multi-constant lattice propagation."""
+
 def module_simplify_mba_cobra(*args) -> object:
     """
     Simplify linear, semilinear, polynomial, and mixed MBAs via Trail of Bits CoBRA.

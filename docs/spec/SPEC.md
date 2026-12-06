@@ -104,7 +104,7 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
 
 ### 4.4 LLVM Deobfuscation Pass Helpers & Composable VM Analysis
 
-All 9 Karyo passes are registered as native LLVM New PassManager `PassInfoMixin` module passes (`include/karyo/llvm_passes.hpp`), supporting arbitrary composition with nested LLVM pass pipelines (e.g. `stack_promote,function(mem2reg,instcombine),mba_simplify,default<O2>`).
+All 12 Karyo passes are registered as native LLVM New PassManager `PassInfoMixin` module passes (`include/karyo/llvm_passes.hpp`), supporting arbitrary composition with nested LLVM pass pipelines (e.g. `stack_promote,function(mem2reg,instcombine),mba_simplify,branch_cond_prop,finite_set_prop,default<O2>`).
 
 | Pass / Helper | Purpose |
 | :--- | :--- |
@@ -114,7 +114,9 @@ All 9 Karyo passes are registered as native LLVM New PassManager `PassInfoMixin`
 | **`CleanupSplit64PhisPass`** | (`cleanup_split_phis`) Collapses split 32/64-bit masked PHIs & Selects after `SROA`. |
 | **`ForwardAllocaLoadsPass`** | (`forward_alloca_loads`) Sound escape-aware intra-block byte-granular store-to-load forwarding for static allocas. |
 | **`PartialRegCleanupPass`** | Simplifies x86 bitmask/shift idioms from partial register writes. |
-| **`MBAAlgebraicPass`** | Fast algebraic/linear MBA simplification (`mba_simplify`). |
+| **`MBAAlgebraicPass`** | Fast CFG-preserving algebraic/linear/odd-affine MBA peephole simplification (`mba_simplify`). |
+| **`BranchCondPropPass`** | Lowers `switch` on pure `select` trees of constants into `br i1` decision trees, sinks pure single-successor chains, and propagates dominating `{0, 1}` branch/switch conditions & correlated `select`s (`branch_cond_prop`). |
+| **`FiniteSetPropPass`** | Bounded finite-set ($\le 8$ constants) forward lattice propagation across PHIs, selects, casts, arithmetic, and comparisons (`finite_set_prop`). |
 | **`CoBRAMBAPass`** | Vendored **Trail of Bits CoBRA** 36-pass MBA solver (`cobra_mba`) handling linear, semilinear/constant-masked, polynomial, mixed-product, and C-integer-promoted narrowed (`trunc`) MBAs, gated by Z3 `QF_BV` / exhaustive / full-width equivalence verification. |
 | **`OpaquePredicatePass`** | Uses Z3 to fold provably constant `i1` branch conditions into unconditional jumps. |
 | **`PathSpecializePass`** | (`find_dispatchers` + `specialize_paths` / `path_specialize`) Inspects high-fan-in state-PHI hubs and specializes incoming arithmetic/select trees + pure merge blocks into direct CFG branches. |

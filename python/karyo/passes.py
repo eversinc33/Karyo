@@ -30,10 +30,13 @@ StackPromote = PassSpec("stack_promote")
 PartialRegCleanup = PassSpec("partial_reg_cleanup")
 PathSpecialize = PassSpec("path_specialize")
 MBASimplify = PassSpec("mba_simplify")
+BranchCondProp = PassSpec("branch_cond_prop")
+FiniteSetProp = PassSpec("finite_set_prop")
 CoBRAMBA = PassSpec("cobra_mba")
 Z3OpaquePred = PassSpec("z3_opaque_pred")
 Z3IndirectBr = PassSpec("z3_indirect_br")
 CleanupSplitPhis = PassSpec("cleanup_split_phis")
+ForwardAllocaLoads = PassSpec("forward_alloca_loads")
 
 # Common LLVM passes
 Mem2Reg = PassSpec("mem2reg")

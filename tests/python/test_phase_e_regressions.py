@@ -728,7 +728,7 @@ dead:
     ir_orig = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
     ir_opt = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
     ir_opt.run_passes(
-        "mba_simplify,function(instcombine<no-verify-fixpoint>,simplifycfg,gvn,correlated-propagation,instcombine<no-verify-fixpoint>,simplifycfg,dce)"
+        "mba_simplify,branch_cond_prop,function(instcombine<no-verify-fixpoint>,simplifycfg,gvn,correlated-propagation,instcombine<no-verify-fixpoint>,simplifycfg,dce)"
     )
     ok, err = ir_opt.verify()
     assert ok, err
@@ -742,7 +742,7 @@ dead:
     assert eq.equivalent, f"Odd-affine modular inverse broke Z3 equivalence:\n{ir_opt.text}"
 
 
-def test_mba_simplify_finite_set_phi_bit_invariant():
+def test_finite_set_prop_phi_bit_invariant():
     """Finite-set lattice propagation proves loop-carried bit invariants that single-constant SCCP drops to Top."""
     # Positive case: PHI alternates between two distinct ODD constants (8266150012069388975 and -7830945847490261643),
     # with an unreachable EVEN select arm gated on `trunc %phi to i1`. Bit 0 is provably 1 on all iterations!
@@ -771,7 +771,7 @@ exit:
 }
 """
     mod_odd = karyo.module_from_ir(ir_odd, arch="x86_64", entry_va=0x140001000)
-    mod_odd.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,dce,adce,simplifycfg)")
+    mod_odd.run_passes("finite_set_prop,function(instcombine<no-verify-fixpoint>,dce,adce,simplifycfg)")
     ok, err = mod_odd.verify()
     assert ok, err
     assert "ret i64 1" in mod_odd.text, f"Expected loop-carried odd invariant to fold ret to 1:\n{mod_odd.text}"
@@ -780,11 +780,121 @@ exit:
     # Negative soundness case: if the alternate constant is EVEN (-7830945847490261642), bit 0 is NOT invariant!
     ir_even = ir_odd.replace("-7830945847490261643", "-7830945847490261642")
     mod_even = karyo.module_from_ir(ir_even, arch="x86_64", entry_va=0x140001000)
-    mod_even.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,dce,adce,simplifycfg)")
+    mod_even.run_passes("finite_set_prop,function(instcombine<no-verify-fixpoint>,dce,adce,simplifycfg)")
     ok, err = mod_even.verify()
     assert ok, err
     assert "ret i64 1" not in mod_even.text, f"Soundness violation: folded non-invariant bit 0:\n{mod_even.text}"
     assert "-5928736942442743234" in mod_even.text, f"Reachable even arm must be preserved:\n{mod_even.text}"
+
+
+def test_branch_cond_prop_lowers_select_tree_switch_and_specializes_uses():
+    """branch_cond_prop lowers switch(select-tree of constants) to br i1, sinks pure chains, and specializes selects."""
+    # 1. Acyclic 3-way select-tree switch verified formally with Z3.
+    ir_acyclic = """
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
+
+define i64 @switch_select_acyclic(i64 %a, i64 %b, i64 %base) {
+entry:
+  %c1 = icmp eq i64 %a, 7
+  %c2_raw = icmp eq i64 %b, 13
+  %c2 = freeze i1 %c2_raw
+  %v_inner = select i1 %c2, i64 %a, i64 %b
+  %v_outer = select i1 %c1, i64 999, i64 %v_inner
+  %k_sel = select i1 %c2, i64 -2683593091081662187, i64 0
+  %sub_k = sub i64 %k_sel, %base
+  %addr_k = add i64 %sub_k, 2110364470893761988
+  %sw_inner = select i1 %c2, i64 5369293326, i64 5369441054
+  %sw_outer = select i1 %c1, i64 5369306213, i64 %sw_inner
+  switch i64 %sw_outer, label %common.ret [
+    i64 5369441054, label %arm_false
+    i64 5369293326, label %arm_c2_true
+    i64 5369306213, label %arm_c1_true
+  ]
+
+arm_c1_true:
+  %r1 = add i64 %v_outer, 1
+  br label %common.ret
+
+arm_c2_true:
+  %lsb = and i64 %k_sel, 1
+  %r2 = xor i64 %addr_k, %lsb
+  %r2b = add i64 %r2, %v_outer
+  br label %common.ret
+
+arm_false:
+  %r3 = add i64 %v_outer, 2
+  br label %common.ret
+
+common.ret:
+  %retv = phi i64 [ 0, %entry ], [ %r1, %arm_c1_true ], [ %r2b, %arm_c2_true ], [ %r3, %arm_false ]
+  ret i64 %retv
+}
+"""
+    mod_orig = karyo.module_from_ir(ir_acyclic, arch="x86_64", entry_va=0x140001000)
+    mod_opt = karyo.module_from_ir(ir_acyclic, arch="x86_64", entry_va=0x140001000)
+    mod_opt.run_passes("branch_cond_prop,function(instcombine<no-verify-fixpoint>,dce,simplifycfg)")
+    ok, err = mod_opt.verify()
+    assert ok, err
+    assert "switch i64" not in mod_opt.text, f"Expected switch on select tree lowered to branches:\n{mod_opt.text}"
+    assert "select i1" not in mod_opt.text, f"Expected correlated selects specialized away on all arms:\n{mod_opt.text}"
+    assert "1000" in mod_opt.text, f"Expected arm_c1_true to fold v_outer+1 -> 1000:\n{mod_opt.text}"
+    eq = karyo.z3.verify_equiv(mod_orig, mod_opt)
+    assert eq.equivalent, f"branch_cond_prop broke Z3 equivalence:\n{mod_opt.text}"
+
+    # 2. Self-looping switch with PHI update on back-edge and dead default block.
+    ir_loop = """
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
+
+define i64 @switch_select_self_loop(i64 %n, i64 %base) {
+entry:
+  br label %loop
+
+loop:
+  %acc = phi i64 [ 10, %entry ], [ %next_acc, %loop ]
+  %i = phi i64 [ 0, %entry ], [ %i_next, %loop ]
+  %i_next = add i64 %i, 1
+  %c_abort = icmp eq i64 %acc, 777
+  %c_done = icmp uge i64 %i_next, %n
+  %t_val = add i64 %acc, 5
+  %f_val = add i64 %acc, 1
+  %v_inner = select i1 %c_done, i64 %t_val, i64 %f_val
+  %next_acc = select i1 %c_abort, i64 42, i64 %v_inner
+  %k_sel = select i1 %c_done, i64 100, i64 0
+  %k_off = sub i64 %k_sel, %base
+  %sw_in = select i1 %c_done, i64 200, i64 100
+  %sw_out = select i1 %c_abort, i64 300, i64 %sw_in
+  switch i64 %sw_out, label %dead_def [
+    i64 100, label %loop
+    i64 200, label %exit_done
+    i64 300, label %exit_abort
+  ]
+
+exit_done:
+  %out_d = add i64 %next_acc, %k_off
+  ret i64 %out_d
+
+exit_abort:
+  ret i64 %next_acc
+
+dead_def:
+  ret i64 -1
+}
+"""
+    mod_loop = karyo.module_from_ir(ir_loop, arch="x86_64", entry_va=0x140001000)
+    mod_loop.run_passes("branch_cond_prop,function(instcombine<no-verify-fixpoint>,dce,simplifycfg)")
+    ok, err = mod_loop.verify()
+    assert ok, err
+    assert "switch i64" not in mod_loop.text, f"Expected self-loop select switch lowered:\n{mod_loop.text}"
+    assert "select i1" not in mod_loop.text, f"Expected loop/exit selects specialized away:\n{mod_loop.text}"
+    assert "[ 42, %loop ]" in mod_loop.text or "ret i64 42" in mod_loop.text, (
+        f"Expected exit_abort specialized to 42:\n{mod_loop.text}"
+    )
+    assert "105" in mod_loop.text, f"Expected exit_done to fold (acc+5)+(100-base) -> (acc-base)+105:\n{mod_loop.text}"
+    assert "dead_def" not in mod_loop.text and "ret i64 -1" not in mod_loop.text, (
+        f"Expected unreachable default pruned:\n{mod_loop.text}"
+    )
 
 
 def test_site_targets_closing_loop_backedge_stays_open_for_exit(tmp_path):

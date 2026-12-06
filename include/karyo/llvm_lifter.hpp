@@ -127,7 +127,16 @@ class LiftedModule {
   /// Runs Karyo's algebraic MBA simplification pass (collapses linear MBA identities
   /// that stock LLVM InstCombine/-O2 misses, e.g. `(x^y) + 2*(x&y) -> x+y`).
   /// Returns the number of expressions simplified.
+  /// Collapses linear, disjoint-OR/XOR, odd-affine, and masked Mixed Boolean-Arithmetic identities.
   uint32_t simplify_mba();
+
+  /// Lowers switches on pure select trees of constants into branch trees, sinks pure
+  /// single-successor chains, and propagates dominating `{0, 1}` branch conditions & selects.
+  uint32_t propagate_branch_conditions();
+
+  /// Runs bounded finite-set (<= 8 constants) forward lattice propagation across PHIs, selects,
+  /// casts, arithmetic, and comparisons to fold multi-constant invariants.
+  uint32_t propagate_finite_sets();
 
   /// Runs Trail of Bits' CoBRA 36-pass MBA solver across all functions in the module
   /// (handling linear, semilinear/constant-masked, polynomial, mixed-product, and narrowed
@@ -164,9 +173,9 @@ class LiftedModule {
 
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
   /// Also recognizes Karyo helper pass names:
-  ///   "overlay_fold", "stack_promote", "partial_reg_cleanup", "cff_unflatten",
-  ///   "mba_simplify", "z3_opaque_pred", "z3_indirect_br", "cleanup_split_phis",
-  ///   "forward_alloca_loads".
+  ///   "overlay_fold", "stack_promote", "partial_reg_cleanup", "path_specialize",
+  ///   "mba_simplify", "branch_cond_prop", "finite_set_prop", "cobra_mba",
+  ///   "z3_opaque_pred", "z3_indirect_br", "cleanup_split_phis", "forward_alloca_loads".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
 
   IRMetrics metrics() const;

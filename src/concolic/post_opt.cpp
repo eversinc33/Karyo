@@ -208,7 +208,9 @@ void ConcolicPostOptimizer::run_full() {
 
   // Round 2: SROA on `%vmctx` & `%karyo_cstack` + byte-granular forwarding + GVN + DSE + MBA.
   ctx_.lm.forward_alloca_loads();
-  std::string r2 = "sroa,early-cse,gvn,partial_reg_cleanup,instcombine,mba_simplify,simplifycfg,dse,adce,simplifycfg";
+  std::string r2 =
+      "sroa,early-cse,gvn,partial_reg_cleanup,instcombine,mba_simplify,branch_cond_prop,finite_set_prop,"
+      "simplifycfg,dse,adce,simplifycfg";
   if (ctx_.opts.run_cobra_mba) {
     r2 += ",cobra_mba,instcombine";
   }
@@ -221,7 +223,9 @@ void ConcolicPostOptimizer::run_full() {
   // Round 3: Collapse split 32/64-bit PHIs + full LLVM O3 (or custom `opt_pipeline`) +
   // byte-granular scalarization/forwarding for any misaligned overlapping non-escaping allocas.
   const std::string round3_pipe =
-      ctx_.opts.opt_pipeline.empty() ? "cleanup_split_phis,default<O3>,mba_simplify,adce" : ctx_.opts.opt_pipeline;
+      ctx_.opts.opt_pipeline.empty()
+          ? "cleanup_split_phis,default<O3>,mba_simplify,branch_cond_prop,finite_set_prop,adce"
+          : ctx_.opts.opt_pipeline;
   ctx_.lm.run_passes(round3_pipe, &fold_ov);
   bool byte_changed = scalarize_small_byte_allocas(*fn_);
   byte_changed |= (ctx_.lm.forward_alloca_loads() > 0);

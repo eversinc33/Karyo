@@ -58,6 +58,24 @@ struct MBASimplifyPass : llvm::PassInfoMixin<MBASimplifyPass> {
   }
 };
 
+struct BranchCondPropPass : llvm::PassInfoMixin<BranchCondPropPass> {
+  LiftedModule* lm = nullptr;
+  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
+    if (!lm || lm->propagate_branch_conditions() == 0) return llvm::PreservedAnalyses::all();
+    return llvm::PreservedAnalyses::none();
+  }
+};
+
+struct FiniteSetPropPass : llvm::PassInfoMixin<FiniteSetPropPass> {
+  LiftedModule* lm = nullptr;
+  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
+    if (!lm || lm->propagate_finite_sets() == 0) return llvm::PreservedAnalyses::all();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
 struct CoBRAMBAPass : llvm::PassInfoMixin<CoBRAMBAPass> {
   LiftedModule* lm = nullptr;
   bool verify_z3 = true;
@@ -110,9 +128,9 @@ struct ForwardAllocaLoadsPass : llvm::PassInfoMixin<ForwardAllocaLoadsPass> {
 /// Returns true if `name` is a registered Karyo module-level `PassInfoMixin` pass name.
 inline bool is_karyo_pass_name(llvm::StringRef name) {
   return name == "overlay_fold" || name == "stack_promote" || name == "partial_reg_cleanup" ||
-         name == "path_specialize" || name == "mba_simplify" || name == "cobra_mba" || name == "cobra-simplify" ||
-         name == "z3_opaque_pred" || name == "z3_indirect_br" || name == "cleanup_split_phis" ||
-         name == "forward_alloca_loads";
+         name == "path_specialize" || name == "mba_simplify" || name == "branch_cond_prop" ||
+         name == "finite_set_prop" || name == "cobra_mba" || name == "cobra-simplify" || name == "z3_opaque_pred" ||
+         name == "z3_indirect_br" || name == "cleanup_split_phis" || name == "forward_alloca_loads";
 }
 
 /// Register all Karyo `PassInfoMixin` passes on an LLVM `PassBuilder` so they compose natively
@@ -139,6 +157,14 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, LiftedModule& lm, const
     }
     if (name == "mba_simplify") {
       mpm.addPass(MBASimplifyPass{{}, &lm});
+      return true;
+    }
+    if (name == "branch_cond_prop") {
+      mpm.addPass(BranchCondPropPass{{}, &lm});
+      return true;
+    }
+    if (name == "finite_set_prop") {
+      mpm.addPass(FiniteSetPropPass{{}, &lm});
       return true;
     }
     if (name == "cobra_mba" || name == "cobra-simplify") {
