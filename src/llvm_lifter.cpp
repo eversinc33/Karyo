@@ -4,6 +4,7 @@
 #include <karyo/x86_semantics.hpp>
 
 #include "opcodes.hh"
+#include "passes/pass_utils.hpp"
 
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -468,6 +469,10 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
   auto cloned = llvm::CloneModule(*mod_);
   cloned->setDataLayout(tm->createDataLayout());
   cloned->setTargetTriple(triple_str);
+
+  // Localize any surviving synthetic concolic stack addresses recorded in `!karyo.local_frame`
+  // before lowering target `addrspace(1)` accesses to native COFF codegen.
+  passes::localize_stack_frame_in_module(*cloned, arch_);
 
   // Lower addrspace(1) loads/stores/inttoptr to addrspace(0) for native X86 COFF codegen.
   // Constant image-neighborhood VAs are lowered to external DSO-local `__karyo_va_<hex>` globals

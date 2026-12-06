@@ -1217,6 +1217,16 @@ PyObject* py_module_propagate_finite_sets(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
+PyObject* py_module_localize_stack_frame(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  KARYO_PY_TRY
+  return PyLong_FromUnsignedLong(m->localize_stack_frame());
+  KARYO_PY_CATCH
+}
+
 PyObject* py_module_fold_opaque_predicates(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
   PyObject* ov_cap = Py_None;
@@ -3109,6 +3119,8 @@ NB_MODULE(_karyo_native, m) {
                "Promote target-memory VM context region into local SSA-promotable alloca.");
   bind_varargs("module_promote_memory_arena", py_module_promote_memory_arena, "Promote memory arena to alloca.");
   bind_varargs("module_cleanup_split_phis", py_module_cleanup_split_phis, "Cleanup split PHIs.");
+  bind_varargs("module_localize_stack_frame", py_module_localize_stack_frame,
+               "Localize surviving synthetic stack addresses onto local addrspace(0) frame alloca.");
   bind_varargs("state_view_read_reg", py_state_view_read_reg, "Read register from StateView.");
   bind_varargs("state_view_read_mem", py_state_view_read_mem, "Read memory from StateView.");
   bind_varargs("project_explore_concolic", py_project_explore_concolic, "Run concolic exploration.");

@@ -104,7 +104,7 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
 
 ### 4.4 LLVM Deobfuscation Pass Helpers & Composable VM Analysis
 
-All 12 Karyo passes are registered as native LLVM New PassManager `PassInfoMixin` module passes (`include/karyo/llvm_passes.hpp`), supporting arbitrary composition with nested LLVM pass pipelines (e.g. `stack_promote,function(mem2reg,instcombine),mba_simplify,branch_cond_prop,finite_set_prop,default<O2>`).
+All 13 Karyo passes are registered as native LLVM New PassManager `PassInfoMixin` module passes (`include/karyo/llvm_passes.hpp`), supporting arbitrary composition with nested LLVM pass pipelines (e.g. `stack_promote,function(mem2reg,instcombine),mba_simplify,branch_cond_prop,finite_set_prop,default<O2>`).
 
 | Pass / Helper | Purpose |
 | :--- | :--- |
@@ -113,6 +113,7 @@ All 12 Karyo passes are registered as native LLVM New PassManager `PassInfoMixin
 | **`ArenaPromotionPass`** | (`promote_memory_arena`) Promotes arbitrary `[base_va, base_va + size)` memory arenas (`%vmctx`, `%karyo_cstack`) into `addrspace(0)` allocas. |
 | **`CleanupSplit64PhisPass`** | (`cleanup_split_phis`) Collapses split 32/64-bit masked PHIs & Selects after `SROA`. |
 | **`ForwardAllocaLoadsPass`** | (`forward_alloca_loads`) Sound escape-aware intra-block byte-granular store-to-load forwarding for static allocas. |
+| **`LocalizeStackFramePass`** | (`localize_stack_frame`) Rewrites surviving synthetic concolic stack addresses recorded in `!karyo.local_frame` metadata (positive, negated, and `ConstantExpr::IntToPtr` loads/stores/selects) onto a local `addrspace(0)` frame alloca; also applied automatically before COFF emission. |
 | **`PartialRegCleanupPass`** | Simplifies x86 bitmask/shift idioms from partial register writes. |
 | **`MBAAlgebraicPass`** | Fast CFG-preserving algebraic/linear/odd-affine MBA peephole simplification (`mba_simplify`). |
 | **`BranchCondPropPass`** | Lowers `switch` on pure `select` trees of constants into `br i1` decision trees, sinks pure single-successor chains, and propagates dominating `{0, 1}` branch/switch conditions & correlated `select`s (`branch_cond_prop`). |

@@ -616,6 +616,11 @@ class LiftedIR:
         self._sync_workspace()
         return count
 
+    def localize_stack_frame(self) -> int:
+        count = int(_native.module_localize_stack_frame(self._handle))
+        self._sync_workspace()
+        return count
+
     def run_passes(
         self,
         pipeline: Union[str, PassSpec, CustomPass, Iterable[Union[str, PassSpec, CustomPass]]],

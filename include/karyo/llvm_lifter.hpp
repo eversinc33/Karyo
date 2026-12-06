@@ -171,11 +171,16 @@ class LiftedModule {
   /// Sound intra-block byte-granular store-to-load forwarding for non-escaping allocas.
   uint32_t forward_alloca_loads();
 
+  /// Rewrites surviving synthetic concolic stack VAs (recorded in `!karyo.local_frame`)
+  /// and frame-derived `addrspace(1)` accesses onto a local `addrspace(0)` stack frame alloca.
+  uint32_t localize_stack_frame();
+
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
   /// Also recognizes Karyo helper pass names:
   ///   "overlay_fold", "stack_promote", "partial_reg_cleanup", "path_specialize",
   ///   "mba_simplify", "branch_cond_prop", "finite_set_prop", "cobra_mba",
-  ///   "z3_opaque_pred", "z3_indirect_br", "cleanup_split_phis", "forward_alloca_loads".
+  ///   "z3_opaque_pred", "z3_indirect_br", "cleanup_split_phis", "forward_alloca_loads",
+  ///   "localize_stack_frame".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
 
   IRMetrics metrics() const;

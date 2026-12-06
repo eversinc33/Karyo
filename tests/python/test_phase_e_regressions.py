@@ -663,9 +663,10 @@ def test_concolic_local_frame_negative_stack_const_and_full_top_sizing(tmp_path)
     ok, err = res.ir.verify()
     assert ok, err
 
-    # No surviving synthetic stack constants (positive 0x5000000fxxxx or negative -0x5000000fxxxx).
-    assert "879609312" not in res.ir.text, f"Synthetic stack VA leaked into final IR:\n{res.ir.text}"
-    assert "-879609312" not in res.ir.text, f"Negated synthetic stack VA leaked into final IR:\n{res.ir.text}"
+    # No surviving synthetic stack constants in the function body (positive 0x5000000fxxxx or negative -0x5000000fxxxx).
+    fn_body = res.ir.text.split("!karyo.local_frame")[0]
+    assert "879609312" not in fn_body, f"Synthetic stack VA leaked into final IR:\n{res.ir.text}"
+    assert "-879609312" not in fn_body, f"Negated synthetic stack VA leaked into final IR:\n{res.ir.text}"
 
     # Verify %karyo_local_frame / stack arena covers up to stack_top (>= 0x1e0 bytes) so +0x160 is in-bounds.
     m_alloca = re.search(r"%(?:karyo_local_frame|karyo_cstack[^\s]*)\s*=\s*alloca\s*\[(\d+)\s*x\s*i8\]", res.ir.text)
@@ -992,6 +993,56 @@ def test_site_targets_closing_loop_backedge_stays_open_for_exit(tmp_path):
         inputs=[karyo.InputCase(args=[0]), karyo.InputCase(args=[12345])],
     )
     assert diff.passed, f"Unicorn parity failed: {diff.results}\n{r2.ir.text}"
+
+
+def test_localize_stack_frame_persists_metadata_and_rewrites_post_o3_constants():
+    """localize_stack_frame rewrites post-O3 ptr inttoptr & integer synthetic stack VAs and grows %karyo_local_frame."""
+    # Start with a module carrying !karyo.local_frame metadata (existing 0x100-byte frame covering
+    # [0x5000000fff00, 0x500000100000)) and newly-exposed post-O3 synthetic stack addresses including
+    # a lower address (0x5000000ffe80) that forces downward frame growth plus addrspace(0) ptr inttoptr.
+    ir_text = """
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
+
+define i64 @post_o3_stack_leak(i64 %flag, ptr %ext_ptr) {
+entry:
+  %karyo_local_frame = alloca [256 x i8], align 16
+  %local_frame_base = ptrtoint ptr %karyo_local_frame to i64
+  %cond = icmp ne i64 %flag, 0
+  %p0 = select i1 %cond, ptr inttoptr (i64 87960931270472 to ptr), ptr %ext_ptr
+  store i64 42, ptr inttoptr (i64 87960931270272 to ptr), align 8
+  %v0 = load i64, ptr inttoptr (i64 87960931270272 to ptr), align 8
+  %v1 = load i64, ptr %p0, align 8
+  %diff = add i64 %local_frame_base, -87960931270472
+  %sum = add i64 %v0, %v1
+  %out = xor i64 %sum, %diff
+  ret i64 %out
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 87960930222080, i64 87960931270656, i64 87960931270400, i64 87960931270656, !"karyo_local_frame"}
+"""
+    mod = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    # Round-trip through bitcode to confirm `!karyo.local_frame` persists across workspace storage.
+    rt = karyo.module_from_bitcode(mod.bitcode, arch="x86_64", entry_va=0x140001000)
+    assert "!karyo.local_frame" in rt.text
+
+    n = rt.localize_stack_frame()
+    assert n > 0
+    rt.run_passes("function(instcombine<no-verify-fixpoint>,dce,adce)")
+    ok, err = rt.verify()
+    assert ok, err
+
+    fn_body = rt.text.split("!karyo.local_frame")[0]
+    assert "87960931270472" not in fn_body, f"Leaked positive synthetic stack VA:\n{rt.text}"
+    assert "87960931270272" not in fn_body, f"Leaked lower synthetic stack VA:\n{rt.text}"
+    assert "-87960931270472" not in fn_body, f"Leaked negated synthetic stack VA:\n{rt.text}"
+    # Frame must have grown downward from 0x5000000fff00 to 0x5000000ffe80 (384 bytes total) and cancelled diff to -72.
+    assert "alloca [384 x i8]" in fn_body, f"Expected grown 384-byte local frame:\n{rt.text}"
+    assert "xor i64 %sum, -72" in fn_body, f"Expected frame_base - 0x5000000fff48 to cancel to -72:\n{rt.text}"
+    # COFF emission must succeed cleanly on both localized and pre-localized bitcode.
+    obj = mod.emit_coff()
+    assert len(obj) > 0
 
 
 

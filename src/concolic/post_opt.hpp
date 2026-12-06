@@ -74,7 +74,6 @@ class ConcolicPostOptimizer {
   std::pair<bool, uint64_t> attach_dynamic_accesses_to_arenas(const std::vector<SubBuffer>& subs);
   void compact_dynamic_stack_arena(uint64_t min_dyn_off);
   void remap_ext_stack_helpers_and_frame();
-  bool localize_synthetic_stack_frame();
   bool resolve_folded_constant_indirect_calls();
 
   PostOptContext ctx_;
@@ -84,10 +83,6 @@ class ConcolicPostOptimizer {
   llvm::Module* mod_ = nullptr;
   llvm::Function* fn_ = nullptr;
   std::vector<llvm::WeakVH> arena_allocas_;
-  llvm::WeakVH local_frame_alloca_;
-  llvm::WeakVH local_frame_base_int_;
-  VA local_frame_lo_ = 0;
-  VA local_frame_hi_ = 0;
 };
 
 }  // namespace karyo::concolic

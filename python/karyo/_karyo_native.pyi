@@ -249,6 +249,9 @@ def module_promote_memory_arena(*args) -> object:
 def module_cleanup_split_phis(*args) -> object:
     """Cleanup split PHIs."""
 
+def module_localize_stack_frame(*args) -> object:
+    """Localize surviving synthetic stack addresses onto local addrspace(0) frame alloca."""
+
 def state_view_read_reg(*args) -> object:
     """Read register from StateView."""
 
