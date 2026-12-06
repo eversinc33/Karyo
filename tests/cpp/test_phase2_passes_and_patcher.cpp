@@ -776,6 +776,50 @@ exit:
     EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
     EXPECT_NE(mod->to_ir_string().find("2459565876208275729"), std::string::npos) << mod->to_ir_string();
   }
+
+  // 3. Multi-block natural loop body with internal diamond (header -> body_a/body_b -> latch -> header):
+  //    s_lo is loop-invariant in entry and dominates both p_lo and bo in latch; merges cleanly.
+  {
+    const char* ir = R"(
+define i64 @multiblock_natural_loop_split_phi(i1 %cond, i1 %branch_cond, i64 %x, i32 %n) {
+entry:
+  %s_lo = select i1 %cond, i64 %x, i64 286331153
+  %x_hi = and i64 %x, -4294967296
+  br label %header
+
+header:
+  %i = phi i32 [ 0, %entry ], [ %i1, %latch ]
+  %p_lo = phi i64 [ %s_lo, %entry ], [ %bo, %latch ]
+  br i1 %branch_cond, label %body_a, label %body_b
+
+body_a:
+  %i_a = add i32 %i, 1
+  br label %latch
+
+body_b:
+  %i_b = add i32 %i, 2
+  br label %latch
+
+latch:
+  %i1 = phi i32 [ %i_a, %body_a ], [ %i_b, %body_b ]
+  %lo_m = and i64 %p_lo, 4294967295
+  %s_hi = select i1 %cond, i64 %x_hi, i64 2459565875921944576
+  %bo = or i64 %lo_m, %s_hi
+  %more = icmp ult i32 %i1, %n
+  br i1 %more, label %header, label %exit
+
+exit:
+  ret i64 %bo
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    EXPECT_GE(mod->cleanup_split_phis(), 1u) << mod->to_ir_string();
+    EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    EXPECT_NE(mod->to_ir_string().find("2459565876208275729"), std::string::npos) << mod->to_ir_string();
+  }
 }
 
 TEST(Phase2PassesTest, IrVerbFoldLoadConstGuardsVolatileAndAtomic) {

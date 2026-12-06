@@ -8,7 +8,6 @@
 
 #include "opcodes.hh"
 
-#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -2503,7 +2502,7 @@ uint32_t LiftedModule::cleanup_split_phis() {
     return false;
   };
 
-  auto simplify_paired_lo_hi = [&](llvm::Function& F, llvm::DominatorTree& DT, llvm::LoopInfo& LI) -> bool {
+  auto simplify_paired_lo_hi = [&](llvm::Function& F, llvm::DominatorTree& DT) -> bool {
     for (auto& bb : F) {
       for (auto& I : bb) {
         auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I);
@@ -2572,14 +2571,39 @@ uint32_t LiftedModule::cleanup_split_phis() {
                   init_bb = inc_bb;
                 }
               }
-              llvm::Loop* L = LI.getLoopFor(p_lo->getParent());
-              const bool valid_loop_merge =
-                  back_bb != nullptr && init_bb != nullptr && s_lo != nullptr &&
-                  s_lo->getCondition() == s_hi->getCondition() && L != nullptr && L->getHeader() == p_lo->getParent() &&
-                  L->contains(back_bb) && !L->contains(init_bb) && DT.dominates(p_lo->getParent(), back_bb) &&
-                  !DT.dominates(p_lo->getParent(), init_bb) && s_lo->getParent() != p_lo->getParent() &&
-                  DT.dominates(s_lo, p_lo) && DT.dominates(s_lo, bo) && L->isLoopInvariant(s_lo) &&
-                  L->isLoopInvariant(s_lo->getCondition()) && L->isLoopInvariant(s_lo->getTrueValue());
+              llvm::BasicBlock* header = p_lo->getParent();
+              bool valid_loop_merge = false;
+              if (back_bb != nullptr && init_bb != nullptr && s_lo != nullptr &&
+                  s_lo->getCondition() == s_hi->getCondition() && DT.dominates(header, back_bb) &&
+                  !DT.dominates(header, init_bb) && s_lo->getParent() != header && DT.dominates(s_lo, p_lo) &&
+                  DT.dominates(s_lo, bo)) {
+                // Compute the natural loop for backedge back_bb -> header:
+                // {header} U {B : B can reach back_bb without passing through header}.
+                std::unordered_set<llvm::BasicBlock*> loop_blocks;
+                loop_blocks.insert(header);
+                if (back_bb != header) {
+                  std::queue<llvm::BasicBlock*> work;
+                  loop_blocks.insert(back_bb);
+                  work.push(back_bb);
+                  while (!work.empty()) {
+                    llvm::BasicBlock* cur = work.front();
+                    work.pop();
+                    for (llvm::BasicBlock* pred : llvm::predecessors(cur)) {
+                      if (loop_blocks.insert(pred).second) {
+                        work.push(pred);
+                      }
+                    }
+                  }
+                }
+                auto is_loop_invariant = [&](llvm::Value* v) -> bool {
+                  auto* inst = llvm::dyn_cast<llvm::Instruction>(v);
+                  if (!inst) return true;
+                  return !loop_blocks.contains(inst->getParent()) && DT.dominates(inst, header);
+                };
+                valid_loop_merge = loop_blocks.contains(back_bb) && !loop_blocks.contains(init_bb) &&
+                                   is_loop_invariant(s_lo) && is_loop_invariant(s_lo->getCondition()) &&
+                                   is_loop_invariant(s_lo->getTrueValue());
+              }
               if (valid_loop_merge) {
                 llvm::Value* ht_base = nullptr;
                 uint64_t ht_mask = 0;
@@ -2706,15 +2730,12 @@ uint32_t LiftedModule::cleanup_split_phis() {
   for (auto& F : *mod_) {
     if (F.isDeclaration()) continue;
     llvm::DominatorTree DT(F);
-    llvm::LoopInfo LI;
     bool progress = true;
     unsigned iter = 0;
     while (progress && ++iter < kMaxCleanupIters) {
       progress = false;
       DT.recalculate(F);
-      LI.releaseMemory();
-      LI.analyze(DT);
-      if (simplify_paired_lo_hi(F, DT, LI) || collapse_closed_split_phis(F, DT)) {
+      if (simplify_paired_lo_hi(F, DT) || collapse_closed_split_phis(F, DT)) {
         ++total;
         progress = true;
       }
