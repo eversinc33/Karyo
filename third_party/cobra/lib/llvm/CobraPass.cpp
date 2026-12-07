@@ -102,7 +102,9 @@ uint32_t RunCobraOnFunction(llvm::Function &f, uint32_t max_vars, uint32_t min_a
       }
     }
 #else
-    (void)verify_z3;
+    if (verify_z3) {
+      continue;
+    }
 #endif
 
     llvm::IRBuilder<> builder(cand.root);

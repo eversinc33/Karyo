@@ -244,7 +244,9 @@ bool contains_poison_constant(const llvm::Constant* c, llvm::SmallPtrSetImpl<con
 }
 
 bool insert_element_chain_overwrites_all(const llvm::InsertElementInst* ie, uint64_t num_lanes,
-                                         std::vector<bool> covered, uint64_t covered_count) {
+                                         std::vector<bool> covered, uint64_t covered_count,
+                                         llvm::SmallPtrSetImpl<const llvm::Instruction*>& visited, unsigned depth) {
+  if (depth > 64 || !visited.insert(ie).second) return false;
   const auto* idx_ci = llvm::dyn_cast<llvm::ConstantInt>(ie->getOperand(2));
   if (!idx_ci) return false;
   const llvm::APInt& idx_ap = idx_ci->getValue();
@@ -259,7 +261,7 @@ bool insert_element_chain_overwrites_all(const llvm::InsertElementInst* ie, uint
   for (const llvm::Use& u : ie->uses()) {
     const auto* next_ie = llvm::dyn_cast<llvm::InsertElementInst>(u.getUser());
     if (!next_ie || u.getOperandNo() != 0) return false;
-    if (!insert_element_chain_overwrites_all(next_ie, num_lanes, covered, covered_count)) {
+    if (!insert_element_chain_overwrites_all(next_ie, num_lanes, covered, covered_count, visited, depth + 1)) {
       return false;
     }
   }
@@ -320,7 +322,9 @@ std::optional<std::pair<uint64_t, uint64_t>> insert_value_leaf_range(const llvm:
 }
 
 bool insert_value_chain_overwrites_all(const llvm::InsertValueInst* iv, const llvm::Type* agg_ty, uint64_t total_leaves,
-                                       std::vector<bool> covered, uint64_t covered_count) {
+                                       std::vector<bool> covered, uint64_t covered_count,
+                                       llvm::SmallPtrSetImpl<const llvm::Instruction*>& visited, unsigned depth) {
+  if (depth > 64 || !visited.insert(iv).second) return false;
   auto range = insert_value_leaf_range(agg_ty, iv->getIndices(), kMaxAggregateLeaves);
   if (!range) return false;
   auto [offset, span] = *range;
@@ -336,7 +340,7 @@ bool insert_value_chain_overwrites_all(const llvm::InsertValueInst* iv, const ll
   for (const llvm::Use& u : iv->uses()) {
     const auto* next_iv = llvm::dyn_cast<llvm::InsertValueInst>(u.getUser());
     if (!next_iv || u.getOperandNo() != 0) return false;
-    if (!insert_value_chain_overwrites_all(next_iv, agg_ty, total_leaves, covered, covered_count)) {
+    if (!insert_value_chain_overwrites_all(next_iv, agg_ty, total_leaves, covered, covered_count, visited, depth + 1)) {
       return false;
     }
   }
@@ -368,8 +372,9 @@ bool verify_no_leaked_poison(const llvm::Module& mod, std::string* error_out) {
               if (op_idx == 0) {
                 if (const auto* fvt = llvm::dyn_cast<llvm::FixedVectorType>(ie->getType())) {
                   const uint64_t n = fvt->getNumElements();
+                  llvm::SmallPtrSet<const llvm::Instruction*, 16> visited;
                   if (n > 0 && n <= kMaxAggregateLeaves &&
-                      insert_element_chain_overwrites_all(ie, n, std::vector<bool>(n, false), 0)) {
+                      insert_element_chain_overwrites_all(ie, n, std::vector<bool>(n, false), 0, visited, 0)) {
                     continue;
                   }
                 }
@@ -379,9 +384,11 @@ bool verify_no_leaked_poison(const llvm::Module& mod, std::string* error_out) {
             }
             if (const auto* iv = llvm::dyn_cast<llvm::InsertValueInst>(&I)) {
               if (op_idx == 0) {
+                llvm::SmallPtrSet<const llvm::Instruction*, 16> visited;
                 if (auto total = aggregate_leaf_count(iv->getType(), kMaxAggregateLeaves);
                     total && *total > 0 &&
-                    insert_value_chain_overwrites_all(iv, iv->getType(), *total, std::vector<bool>(*total, false), 0)) {
+                    insert_value_chain_overwrites_all(iv, iv->getType(), *total, std::vector<bool>(*total, false), 0,
+                                                      visited, 0)) {
                   continue;
                 }
               }
@@ -432,17 +439,22 @@ std::unordered_map<std::string, VA> LiftedModule::extern_symbols() const {
 }
 
 std::vector<uint8_t> LiftedModule::emit_coff_object() const {
-  // Refuse to compile incomplete IR that still contains live `@karyo.intrinsic.unexplored` leaves.
-  if (const llvm::Function* unexp = mod_->getFunction("karyo.intrinsic.unexplored")) {
+  // Refuse to compile incomplete IR containing live unexplored/indirect-jump/clobber-reg intrinsics.
+  static constexpr llvm::StringLiteral kClobberRegPrefix("karyo.intrinsic.clobber_reg");
+  for (const llvm::Function& F : *mod_) {
+    llvm::StringRef fname = F.getName();
+    const bool is_forbidden = fname == "karyo.intrinsic.unexplored" || fname == "karyo.jump_indirect" ||
+                              fname == "karyo.intrinsic.entry_reg" || fname.starts_with(kClobberRegPrefix);
+    if (!is_forbidden) continue;
     size_t live_calls = 0;
-    for (const llvm::User* U : unexp->users()) {
+    for (const llvm::User* U : F.users()) {
       if (llvm::isa<llvm::CallBase>(U)) {
         ++live_calls;
       }
     }
     if (live_calls > 0) {
       throw std::runtime_error("LiftedModule::emit_coff_object: refusing to compile incomplete IR containing " +
-                               std::to_string(live_calls) + " `@karyo.intrinsic.unexplored` leaf call(s)");
+                               std::to_string(live_calls) + " live `@" + fname.str() + "` call(s)");
     }
   }
 
@@ -473,6 +485,25 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
   // Localize any surviving synthetic concolic stack addresses recorded in `!karyo.local_frame`
   // before lowering target `addrspace(1)` accesses to native COFF codegen.
   passes::localize_stack_frame(*cloned, arch_);
+
+  // Drop surviving memory-barrier `@karyo.intrinsic.clobber_range` calls on the codegen clone
+  // so COFF output never emits external calls to a runtime stub.
+  if (llvm::Function* clob_range_fn = cloned->getFunction("karyo.intrinsic.clobber_range")) {
+    llvm::SmallVector<llvm::Instruction*, 16> to_erase;
+    for (llvm::User* U : clob_range_fn->users()) {
+      if (auto* cb = llvm::dyn_cast<llvm::CallBase>(U)) {
+        if (cb->getType()->isVoidTy()) {
+          to_erase.push_back(cb);
+        }
+      }
+    }
+    for (llvm::Instruction* inst : to_erase) {
+      inst->eraseFromParent();
+    }
+    if (clob_range_fn->use_empty()) {
+      clob_range_fn->eraseFromParent();
+    }
+  }
 
   // Lower addrspace(1) loads/stores/inttoptr to addrspace(0) for native X86 COFF codegen.
   // Constant image-neighborhood VAs are lowered to external DSO-local `__karyo_va_<hex>` globals

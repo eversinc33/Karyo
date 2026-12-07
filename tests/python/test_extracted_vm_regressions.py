@@ -425,6 +425,7 @@ def test_pe_patcher_inplace_pdata_merge_and_dir64_relocs(tmp_path: Path) -> None
             entry_end_va=0x140001040,
             internal_ranges=[(0x140001000, 0x140001040)],
             external_ranges=[(0x140001A00, 0x140001B00)],
+            custom_symbols={0x140001A00: ("__karyo_va_140001a00", 0)},
         ),
         optimize=True,
     )

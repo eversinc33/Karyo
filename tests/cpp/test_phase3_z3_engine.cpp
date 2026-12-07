@@ -2604,3 +2604,186 @@ entry:
   EXPECT_EQ(karyo::z3_fixed_type_bits(llvm::FixedVectorType::get(llvm::Type::getInt32Ty(lctx), 4), 64), 128u);
   EXPECT_EQ(karyo::z3_fixed_type_bits(llvm::Type::getVoidTy(lctx), 64), std::nullopt);
 }
+
+TEST(Phase3Z3Test, Phase1Soundness_Z3DynamicStructGepNotFalseProven) {
+  const std::string ir_a = R"(
+%S = type { i64, i64 }
+
+define i64 @f(ptr addrspace(1) %p, i64 %i) {
+entry:
+  %g = getelementptr %S, ptr addrspace(1) %p, i64 %i, i32 0
+  %v = load i64, ptr addrspace(1) %g, align 8
+  ret i64 %v
+}
+)";
+  const std::string ir_b = R"(
+%S = type { i64, i64 }
+
+define i64 @f(ptr addrspace(1) %p, i64 %i) {
+entry:
+  %g = getelementptr %S, ptr addrspace(1) %p, i64 %i, i32 1
+  %v = load i64, ptr addrspace(1) %g, align 8
+  ret i64 %v
+}
+)";
+  auto mod_a = karyo::LiftedModule::from_ir(ir_a, karyo::Arch::X86_64);
+  auto mod_b = karyo::LiftedModule::from_ir(ir_b, karyo::Arch::X86_64);
+  ASSERT_NE(mod_a, nullptr);
+  ASSERT_NE(mod_b, nullptr);
+
+  auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
+  EXPECT_FALSE(res.equivalent) << res.reason;
+}
+
+TEST(Phase3Z3Test, Phase1Soundness_Z3VoidReadnoneNoreturnNotIgnored) {
+  const std::string ir_a = R"(
+declare void @trap_a(i64) #0
+attributes #0 = { noreturn nounwind readnone }
+
+define i64 @f(i64 %x) {
+entry:
+  call void @trap_a(i64 %x)
+  ret i64 %x
+}
+)";
+  const std::string ir_b = R"(
+define i64 @f(i64 %x) {
+entry:
+  ret i64 %x
+}
+)";
+  auto mod_a = karyo::LiftedModule::from_ir(ir_a, karyo::Arch::X86_64);
+  auto mod_b = karyo::LiftedModule::from_ir(ir_b, karyo::Arch::X86_64);
+  ASSERT_NE(mod_a, nullptr);
+  ASSERT_NE(mod_b, nullptr);
+
+  karyo::EquivOptions opts;
+  opts.fuzz_rounds = 0;
+  auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, opts);
+  EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
+  EXPECT_FALSE(res.equivalent) << res.reason;
+}
+
+TEST(Phase3Z3Test, Phase1Soundness_Z3RespectsAllocaAlignment) {
+  const std::string ir_a = R"(
+define i64 @f() {
+entry:
+  %pad = alloca i64, align 8
+  %stk = alloca [65536 x i8], align 32
+  %p = ptrtoint ptr %stk to i64
+  %rem = and i64 %p, 31
+  %ok = icmp eq i64 %rem, 0
+  %res = zext i1 %ok to i64
+  ret i64 %res
+}
+)";
+  const std::string ir_b = R"(
+define i64 @f() {
+entry:
+  %pad = alloca i64, align 8
+  %stk = alloca [65536 x i8], align 32
+  ret i64 1
+}
+)";
+  auto mod_a = karyo::LiftedModule::from_ir(ir_a, karyo::Arch::X86_64);
+  auto mod_b = karyo::LiftedModule::from_ir(ir_b, karyo::Arch::X86_64);
+  ASSERT_NE(mod_a, nullptr);
+  ASSERT_NE(mod_b, nullptr);
+
+  auto res_default = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  EXPECT_EQ(res_default.status, karyo::EquivStatus::Proven) << res_default.reason;
+  EXPECT_TRUE(res_default.equivalent) << res_default.reason;
+
+  karyo::EquivOptions no_fuzz;
+  no_fuzz.fuzz_rounds = 0;
+  auto res_z3 = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, no_fuzz);
+  EXPECT_EQ(res_z3.status, karyo::EquivStatus::Proven) << res_z3.reason;
+  EXPECT_TRUE(res_z3.equivalent) << res_z3.reason;
+}
+
+TEST(Phase3Z3Test, Phase1Soundness_Z3ClobberRegFreshAcrossLoopAndClobberRangeInvalidatesLocalMem) {
+  const std::string ir_a = R"(
+declare i64 @karyo.intrinsic.clobber_reg.i64(i64, i64)
+
+define i64 @f() {
+entry:
+  %a = call i64 @karyo.intrinsic.clobber_reg.i64(i64 0, i64 1)
+  %b = call i64 @karyo.intrinsic.clobber_reg.i64(i64 0, i64 1)
+  %x = xor i64 %a, %b
+  ret i64 %x
+}
+)";
+  const std::string ir_zero = R"(
+define i64 @f() {
+entry:
+  ret i64 0
+}
+)";
+  auto mod_a = karyo::LiftedModule::from_ir(ir_a, karyo::Arch::X86_64);
+  auto mod_zero = karyo::LiftedModule::from_ir(ir_zero, karyo::Arch::X86_64);
+  ASSERT_NE(mod_a, nullptr);
+  ASSERT_NE(mod_zero, nullptr);
+
+  karyo::EquivOptions no_fuzz;
+  no_fuzz.fuzz_rounds = 0;
+  auto eq = karyo::Z3Engine::verify_equiv(*mod_a, *mod_zero, no_fuzz);
+  EXPECT_NE(eq.status, karyo::EquivStatus::Proven) << eq.reason;
+  EXPECT_FALSE(eq.equivalent) << eq.reason;
+
+  const std::string ir_clob = R"(
+declare void @karyo.intrinsic.clobber_range(ptr, i64)
+declare void @karyo.jump_indirect(i64, i64)
+
+define void @f() {
+entry:
+  %a = alloca [16 x i8], align 8
+  store i64 5368713216, ptr %a, align 8
+  call void @karyo.intrinsic.clobber_range(ptr %a, i64 8)
+  %t = load i64, ptr %a, align 8
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret void
+}
+)";
+  auto mod_clob = karyo::LiftedModule::from_ir(ir_clob, karyo::Arch::X86_64);
+  ASSERT_NE(mod_clob, nullptr);
+
+  auto tsets = karyo::Z3Engine::enumerate_indirect_targets(*mod_clob);
+  for (const auto& ts : tsets) {
+    bool is_false_closed_single = ts.complete && ts.targets.size() == 1 && ts.targets[0] == 0x140001000ULL;
+    EXPECT_FALSE(is_false_closed_single)
+        << "enumerate_indirect_targets falsely proved complete={0x140001000} across clobber_range";
+  }
+}
+
+TEST(Phase3Z3Test, Phase1Soundness_Z3Stage1CtlzZeroPoisonParity) {
+  const std::string ir_a = R"(
+declare i64 @llvm.ctlz.i64(i64, i1)
+
+define i64 @f(i64 %x) {
+entry:
+  %r = call i64 @llvm.ctlz.i64(i64 %x, i1 true)
+  ret i64 %r
+}
+)";
+  const std::string ir_b = R"(
+declare i64 @llvm.ctlz.i64(i64, i1)
+
+define i64 @f(i64 %x) {
+entry:
+  %is_z = icmp eq i64 %x, 0
+  %nz = call i64 @llvm.ctlz.i64(i64 %x, i1 false)
+  %r = select i1 %is_z, i64 0, i64 %nz
+  ret i64 %r
+}
+)";
+  auto mod_a = karyo::LiftedModule::from_ir(ir_a, karyo::Arch::X86_64);
+  auto mod_b = karyo::LiftedModule::from_ir(ir_b, karyo::Arch::X86_64);
+  ASSERT_NE(mod_a, nullptr);
+  ASSERT_NE(mod_b, nullptr);
+
+  karyo::EquivOptions opts;
+  opts.fuzz_rounds = 16;
+  auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, opts);
+  EXPECT_NE(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
+}

@@ -306,15 +306,17 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
           if (!cnt || cnt->getValue().getActiveBits() > 64) return res;
           if (__builtin_mul_overflow(sz, cnt->getZExtValue(), &sz)) return res;
         }
-        uint64_t addr = next_alloca_addr;
+        uint64_t align = std::max<uint64_t>(16, ai->getAlign().value());
+        uint64_t addr = 0;
+        if (__builtin_add_overflow(next_alloca_addr, align - 1, &addr)) return res;
+        addr &= ~(align - 1);
         uint64_t end_addr = 0;
-        if (__builtin_add_overflow(next_alloca_addr, sz, &end_addr) ||
-            __builtin_add_overflow(end_addr, uint64_t{15}, &end_addr)) {
+        if (__builtin_add_overflow(addr, sz, &end_addr) || __builtin_add_overflow(end_addr, uint64_t{15}, &end_addr)) {
           return res;
         }
         uint64_t aligned_next = end_addr & ~15ULL;
         const uint64_t max_addr = (ptr_bits == 32) ? uint64_t{0xFFFFFFFFULL} : UINT64_MAX;
-        if (aligned_next > max_addr) return res;
+        if (addr > max_addr || aligned_next > max_addr) return res;
         next_alloca_addr = aligned_next;
         env[&I] = llvm::APInt(ptr_bits, addr);
         continue;
@@ -553,14 +555,23 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         if (!intr->getType()->isIntegerTy() || !intr->getArgOperand(0)->getType()->isIntegerTy()) return res;
         auto a = get_v(intr->getArgOperand(0));
         if (!a) return res;
+        auto is_zero_poison = [&]() -> bool {
+          if (intr->arg_size() < 2) return false;
+          if (const auto* zpi = llvm::dyn_cast<llvm::ConstantInt>(intr->getArgOperand(1))) {
+            return zpi->isOne();
+          }
+          return true;
+        };
         switch (intr->getIntrinsicID()) {
           case llvm::Intrinsic::ctpop:
             env[&I] = llvm::APInt(a->getBitWidth(), a->popcount());
             break;
           case llvm::Intrinsic::ctlz:
+            if (a->isZero() && is_zero_poison()) return res;
             env[&I] = llvm::APInt(a->getBitWidth(), a->countl_zero());
             break;
           case llvm::Intrinsic::cttz:
+            if (a->isZero() && is_zero_poison()) return res;
             env[&I] = llvm::APInt(a->getBitWidth(), a->countr_zero());
             break;
           case llvm::Intrinsic::bswap:
@@ -829,13 +840,22 @@ class Z3Translator {
               out.unsound_reason = "Dynamic array alloca not supported in Z3Translator";
             }
           }
-          alloca_addrs[ai] = next_alloca_va;
+          uint64_t align = std::max<uint64_t>(16, ai->getAlign().value());
+          uint64_t aligned_va = 0;
+          if (!overflowed && __builtin_add_overflow(next_alloca_va, align - 1, &aligned_va)) {
+            overflowed = true;
+          }
+          aligned_va &= ~(align - 1);
+          const uint64_t max_va = (ptr_bits_ == 32) ? uint64_t{0xFFFFFFFFULL} : UINT64_MAX;
+          if (!overflowed && aligned_va > max_va) {
+            overflowed = true;
+          }
+          alloca_addrs[ai] = overflowed ? next_alloca_va : aligned_va;
           uint64_t end_va = 0;
-          if (!overflowed && (__builtin_add_overflow(next_alloca_va, sz, &end_va) ||
+          if (!overflowed && (__builtin_add_overflow(aligned_va, sz, &end_va) ||
                               __builtin_add_overflow(end_va, uint64_t{15}, &end_va))) {
             overflowed = true;
           }
-          const uint64_t max_va = (ptr_bits_ == 32) ? uint64_t{0xFFFFFFFFULL} : UINT64_MAX;
           uint64_t aligned_next = end_va & ~15ULL;
           if (overflowed || aligned_next > max_va) {
             out.sound = false;
@@ -1104,6 +1124,35 @@ class Z3Translator {
                   cur_ty = arr_ty->getElementType();
                   uint64_t elem_sz = dl.getTypeAllocSize(cur_ty);
                   acc = acc + idx * ctx_.bv_val(elem_sz, ptr_bits_);
+                } else if (auto* vec_ty = llvm::dyn_cast<llvm::VectorType>(cur_ty)) {
+                  cur_ty = vec_ty->getElementType();
+                  uint64_t elem_sz = dl.getTypeAllocSize(cur_ty);
+                  acc = acc + idx * ctx_.bv_val(elem_sz, ptr_bits_);
+                } else if (auto* st_ty = llvm::dyn_cast<llvm::StructType>(cur_ty)) {
+                  auto* idx_ci = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(op_i));
+                  if (!idx_ci || idx_ci->getValue().getActiveBits() > 32) {
+                    mark_unsound("Invalid struct field index in dynamic GEP");
+                    acc =
+                        fresh_unsound_bv("bad_gep_struct", gep->getType(), "Invalid struct field index in dynamic GEP");
+                    break;
+                  }
+                  uint64_t field_idx = idx_ci->getZExtValue();
+                  if (field_idx >= st_ty->getNumElements()) {
+                    mark_unsound("Out-of-bounds struct field index in dynamic GEP");
+                    acc = fresh_unsound_bv("oob_gep_struct", gep->getType(),
+                                           "Out-of-bounds struct field index in dynamic GEP");
+                    break;
+                  }
+                  uint64_t field_off = dl.getStructLayout(st_ty)->getElementOffset(static_cast<unsigned>(field_idx));
+                  if (field_off != 0) {
+                    acc = acc + ctx_.bv_val(field_off, ptr_bits_);
+                  }
+                  cur_ty = st_ty->getElementType(static_cast<unsigned>(field_idx));
+                } else {
+                  mark_unsound("Unsupported aggregate type in dynamic GEP");
+                  acc = fresh_unsound_bv("unsupported_gep_agg", gep->getType(),
+                                         "Unsupported aggregate type in dynamic GEP");
+                  break;
                 }
               }
               st.env.insert_or_assign(&I, acc);
@@ -1243,6 +1292,10 @@ class Z3Translator {
             if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(&I)) {
               if (intr->getType()->isStructTy()) continue;
               if (intr->getIntrinsicID() == llvm::Intrinsic::memset) {
+                if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(intr); msi && msi->isVolatile()) {
+                  mark_unsound("Volatile llvm.memset");
+                  continue;
+                }
                 if (intr->arg_size() >= 3 && intr->getArgOperand(0)->getType()->getPointerAddressSpace() == 0) {
                   z3::expr dst = eval_value(st, intr->getArgOperand(0));
                   z3::expr fill = eval_value(st, intr->getArgOperand(1));
@@ -1300,9 +1353,27 @@ class Z3Translator {
                 continue;
               }
 
-              const bool is_pure_external_uf = cname.starts_with("karyo.intrinsic.entry_reg") ||
-                                               cname.starts_with("karyo.intrinsic.clobber_reg") ||
-                                               (callee->isDeclaration() && callee->doesNotAccessMemory());
+              static constexpr llvm::StringLiteral kClobberRegPrefix("karyo.intrinsic.clobber_reg");
+              static constexpr llvm::StringLiteral kEntryRegPrefix("karyo.intrinsic.entry_reg");
+              if (cname.starts_with(kClobberRegPrefix)) {
+                if (call->getType()->isIntegerTy()) {
+                  unsigned rbw = call->getType()->getIntegerBitWidth();
+                  std::string nm = "clobber_reg_" + std::to_string(next_undef_id_++);
+                  st.env.insert_or_assign(&I, ctx_.bv_const(nm.c_str(), rbw));
+                } else {
+                  mark_unsound("Non-integer clobber_reg return type in Z3Translator");
+                  if (!call->getType()->isVoidTy()) {
+                    st.env.insert_or_assign(&I, fresh_unsound_bv("clobber_reg_bad", call->getType(),
+                                                                 "Non-integer clobber_reg return type"));
+                  }
+                }
+                continue;
+              }
+
+              const bool is_entry_reg = cname.starts_with(kEntryRegPrefix);
+              const bool is_pure_external_uf =
+                  is_entry_reg || (callee->isDeclaration() && callee->doesNotAccessMemory() && !call->doesNotReturn() &&
+                                   !callee->doesNotReturn() && !call->getType()->isVoidTy());
               if (!is_pure_external_uf) {
                 if (!callee->isDeclaration()) {
                   mark_unsound("Call to defined helper function not inlined: " + cname.str());
@@ -1312,6 +1383,8 @@ class Z3Translator {
                 if (!callee->doesNotAccessMemory() && !callee->onlyReadsMemory()) {
                   st.ram_mem = ctx_.constant(("ram_postcall_" + std::to_string(next_undef_id_++)).c_str(),
                                              ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+                  st.local_mem = ctx_.constant(("local_postcall_" + std::to_string(next_undef_id_++)).c_str(),
+                                               ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
                 }
               }
               if (call->getType()->isIntegerTy()) {

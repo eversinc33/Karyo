@@ -121,31 +121,40 @@ bool should_keep_coff_section(llvm::StringRef name, uint32_t characteristics) {
   return true;
 }
 
-std::optional<VA> parse_karyo_va_symbol(llvm::StringRef sym_name) {
-  // Strip optional leading '_' (cdecl/stdcall) or '@' (fastcall) x86 COFF decoration.
-  if (sym_name.starts_with("@")) {  // KARYO-ALLOW: COFF x86 fastcall symbol decoration
-    sym_name = sym_name.drop_front(1);
-  } else if (sym_name.starts_with("___karyo_")) {  // KARYO-ALLOW: COFF x86 cdecl/stdcall symbol decoration
-    sym_name = sym_name.drop_front(1);
-  } else if (sym_name.starts_with("_") && !sym_name.starts_with("__karyo_")) {  // KARYO-ALLOW: COFF symbol decoration
-    sym_name = sym_name.drop_front(1);
-  }
-  // Strip optional trailing '@<bytes>' x86 stdcall/fastcall stack-cleanup suffix.
-  if (size_t at = sym_name.rfind('@'); at != llvm::StringRef::npos && at > 0) {
-    uint64_t stack_bytes = 0;
-    if (!sym_name.drop_front(at + 1).getAsInteger(10, stack_bytes)) {
-      sym_name = sym_name.take_front(at);
+std::string demangle_coff_symbol(llvm::StringRef sym_name, Arch arch) {
+  if (arch == Arch::X86 && !sym_name.empty()) {
+    if (sym_name[0] == '@') {
+      sym_name = sym_name.drop_front(1);
+    } else if (sym_name[0] == '_') {
+      static constexpr llvm::StringLiteral kKaryoPrefix("__karyo_");
+      if (!sym_name.starts_with(kKaryoPrefix)) {
+        sym_name = sym_name.drop_front(1);
+      }
+    }
+    if (size_t at = sym_name.rfind('@'); at != llvm::StringRef::npos && at > 0) {
+      uint64_t stack_bytes = 0;
+      if (!sym_name.drop_front(at + 1).getAsInteger(10, stack_bytes)) {
+        sym_name = sym_name.take_front(at);
+      }
     }
   }
-  if (sym_name.starts_with("__karyo_va_")) {
-    llvm::StringRef hex_part = sym_name.drop_front(std::strlen("__karyo_va_"));
+  return sym_name.str();
+}
+
+std::optional<VA> parse_karyo_va_symbol(llvm::StringRef sym_name, Arch arch) {
+  std::string demangled = demangle_coff_symbol(sym_name, arch);
+  llvm::StringRef clean(demangled);
+  static constexpr llvm::StringLiteral kVaPrefix("__karyo_va_");
+  static constexpr llvm::StringLiteral kSubPrefix("sub_");
+  if (clean.starts_with(kVaPrefix)) {
+    llvm::StringRef hex_part = clean.drop_front(kVaPrefix.size());
     uint64_t val = 0;
     if (!hex_part.getAsInteger(16, val)) {
       return static_cast<VA>(val);
     }
   }
-  if (sym_name.starts_with("sub_")) {
-    llvm::StringRef hex_part = sym_name.drop_front(std::strlen("sub_"));
+  if (clean.starts_with(kSubPrefix)) {
+    llvm::StringRef hex_part = clean.drop_front(kSubPrefix.size());
     uint64_t val = 0;
     if (hex_part.size() >= 4 && !hex_part.getAsInteger(16, val)) {
       return static_cast<VA>(val);
@@ -301,8 +310,18 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         if (b_rva == 0 && e_rva == 0 && u_rva == 0) break;
         if (b_rva != 0 && e_rva > b_rva) {
           VA b_va = image_base + b_rva;
+          VA e_va = image_base + e_rva;
           if (!is_in_wipe(b_va) && !patched_vas.contains(b_va)) {
-            surviving_pdata.push_back({b_rva, e_rva, u_rva});
+            uint32_t trimmed_end_rva = e_rva;
+            for (const auto& [w_va, w_sz] : wipe_ranges) {
+              if (w_sz > 0 && w_va > b_va && w_va < e_va) {
+                uint32_t w_rva = static_cast<uint32_t>(w_va - image_base);
+                if (w_rva < trimmed_end_rva) trimmed_end_rva = w_rva;
+              }
+            }
+            if (trimmed_end_rva > b_rva) {
+              surviving_pdata.push_back({b_rva, trimmed_end_rva, u_rva});
+            }
           }
         }
       }
@@ -690,23 +709,21 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         std::string sname = exp_nm->str();
         int32_t sec_num = csym.getSectionNumber();
         if (sec_num > 0 && lay.sec_offsets.contains(sec_num)) {
-          lay.local_sym_offsets[sname] = lay.sec_offsets[sec_num] + csym.getValue();
+          size_t sym_off = lay.sec_offsets[sec_num] + csym.getValue();
+          lay.local_sym_offsets[sname] = sym_off;
+          lay.local_sym_offsets.try_emplace(demangle_coff_symbol(sname, arch), sym_off);
         } else if (sec_num == 0 && csym.getValue() > 0) {
           // COFF COMMON (tentative BSS) symbol: allocate zero-initialized writable storage
           size_t comm_off = align_up(karyo_buf.size(), 16);
           karyo_buf.resize(comm_off + csym.getValue(), 0x00);
           lay.local_sym_offsets[sname] = comm_off;
+          lay.local_sym_offsets.try_emplace(demangle_coff_symbol(sname, arch), comm_off);
           has_writable_coff_sec = true;
         } else if (sec_num == 0) {
-          std::string clean = sname;
-          if (arch == Arch::X86 && !clean.empty() && clean[0] == '_') {
-            clean = clean.substr(1);
-          }
-          if (clean.rfind("__karyo_iat_", 0) == 0) {
-            clean = clean.substr(std::strlen("__karyo_iat_"));
-          }
-          if (auto at_pos = clean.find('@'); at_pos != std::string::npos && at_pos > 0) {
-            clean = clean.substr(0, at_pos);
+          std::string clean = demangle_coff_symbol(sname, arch);
+          static constexpr llvm::StringLiteral kIatPrefix("__karyo_iat_");
+          if (clean.rfind(kIatPrefix.data(), 0) == 0) {
+            clean = clean.substr(kIatPrefix.size());
           }
           bool ambig = false;
           auto iat_opt = lookup_import_iat(clean, &ambig);
@@ -723,10 +740,12 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       }
 
       // Resolve entry symbol offset inside this COFF object
+      std::string entry_demangled =
+          spec.symbol_name.empty() ? std::string() : demangle_coff_symbol(spec.symbol_name, arch);
       if (!spec.symbol_name.empty() && lay.local_sym_offsets.contains(spec.symbol_name)) {
         lay.entry_offset = lay.local_sym_offsets[spec.symbol_name];
-      } else if (!spec.symbol_name.empty() && lay.local_sym_offsets.contains("_" + spec.symbol_name)) {
-        lay.entry_offset = lay.local_sym_offsets["_" + spec.symbol_name];
+      } else if (!entry_demangled.empty() && lay.local_sym_offsets.contains(entry_demangled)) {
+        lay.entry_offset = lay.local_sym_offsets[entry_demangled];
       } else if (first_text_off) {
         lay.entry_offset = *first_text_off;
       } else {
@@ -883,25 +902,46 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     memset_stub_off = align_up(karyo_buf.size(), 8);
     karyo_buf.resize(memset_stub_off, 0xCC);
     if (arch == Arch::X86_64) {
-      karyo_buf.insert(karyo_buf.end(),
-                       {0x57,              // push rdi
-                        0x49, 0x89, 0xC9,  // mov r9, rcx
-                        0x48, 0x89, 0xCF,  // mov rdi, rcx
-                        0x89, 0xD0,        // mov eax, edx
-                        0x4C, 0x89, 0xC1,  // mov rcx, r8
-                        0xFC, 0xF3, 0xAA,  // cld; rep stosb
-                        0x4C, 0x89, 0xC8,  // mov rax, r9
-                        0x5F, 0xC3});      // pop rdi; ret
+      karyo_buf.insert(
+          karyo_buf.end(),
+          {
+              0x57,                          // push rdi
+              0x49, 0x89, 0xC9,              // mov r9, rcx          // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x48, 0x89, 0xCF,              // mov rdi, rcx         // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x0F, 0xB6, 0xC2,              // movzx eax, dl        // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x49, 0xBA, 0x01, 0x01, 0x01,  // mov r10, imm64 lo // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x01, 0x01, 0x01, 0x01, 0x01,  // mov r10, imm64 hi // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x49, 0x0F, 0xAF, 0xC2,        // imul rax, r10        // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x4C, 0x89, 0xC1,              // mov rcx, r8          // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x48, 0xC1, 0xE9, 0x03,        // shr rcx, 3           // KARYO-ALLOW: PEPatcher runtime memset stub
+              0xFC,                          // cld
+              0xF3, 0x48, 0xAB,              // rep stosq            // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x44, 0x89, 0xC1,              // mov ecx, r8d         // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x83, 0xE1, 0x07,              // and ecx, 7           // KARYO-ALLOW: PEPatcher runtime memset stub
+              0xF3, 0xAA,                    // rep stosb
+              0x4C, 0x89, 0xC8,              // mov rax, r9          // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x5F, 0xC3,                    // pop rdi; ret
+          });
     } else {
-      karyo_buf.insert(karyo_buf.end(),
-                       {0x57,                          // push edi
-                        0x8B, 0x7C, 0x24, 0x08,        // mov edi, [esp+8]
-                        0x0F, 0xB6, 0x44, 0x24, 0x0C,  // movzx eax, byte ptr [esp+12]
-                        0x8B, 0x4C, 0x24, 0x10,        // mov ecx, [esp+16]
-                        0x89, 0xFA,                    // mov edx, edi
-                        0xFC, 0xF3, 0xAA,              // cld; rep stosb
-                        0x89, 0xD0,                    // mov eax, edx
-                        0x5F, 0xC3});                  // pop edi; ret
+      karyo_buf.insert(
+          karyo_buf.end(),
+          {
+              0x57,                          // push edi
+              0x8B, 0x7C, 0x24, 0x08,        // mov edi, [esp+8]          // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x0F, 0xB6, 0x44, 0x24, 0x0C,  // movzx eax, byte [esp+12]  // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x69, 0xC0, 0x01, 0x01, 0x01,  // imul eax, 0x01010101 // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x01,                          // imm32 hi byte        // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x8B, 0x54, 0x24, 0x10,        // mov edx, [esp+16]         // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x89, 0xD1,                    // mov ecx, edx
+              0xC1, 0xE9, 0x02,              // shr ecx, 2                // KARYO-ALLOW: PEPatcher runtime memset stub
+              0xFC,                          // cld
+              0xF3, 0xAB,                    // rep stosd
+              0x89, 0xD1,                    // mov ecx, edx
+              0x83, 0xE1, 0x03,              // and ecx, 3                // KARYO-ALLOW: PEPatcher runtime memset stub
+              0xF3, 0xAA,                    // rep stosb
+              0x8B, 0x44, 0x24, 0x08,        // mov eax, [esp+8]          // KARYO-ALLOW: PEPatcher runtime memset stub
+              0x5F, 0xC3,                    // pop edi; ret
+          });
     }
 
     // Conditionally emit 128-bit (x64) or 64-bit (x86-32) division/remainder helper stubs
@@ -1078,35 +1118,29 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
 
     // Global symbol map across all patched functions (so patched fn A can call patched fn B)
     std::unordered_map<std::string, VA> global_syms;
+    auto register_global_sym = [&](const std::string& name, VA addr) {
+      global_syms[name] = addr;
+      global_syms.try_emplace(demangle_coff_symbol(name, arch), addr);
+    };
     for (const auto& spec : specs) {
       for (const auto& [k, v] : spec.extern_symbols) {
-        global_syms[k] = v;
-        if (arch == Arch::X86 && !k.empty() && k[0] != '_') {
-          global_syms["_" + k] = v;
-        }
+        register_global_sym(k, v);
       }
     }
     for (const auto& [k, v] : extra_symbols) {
-      global_syms[k] = v;
-      if (arch == Arch::X86 && !k.empty() && k[0] == '_') {
-        global_syms[k.substr(1)] = v;
-      } else if (arch == Arch::X86 && !global_syms.contains("_" + k)) {
-        global_syms["_" + k] = v;
-      }
+      register_global_sym(k, v);
     }
     for (size_t i = 0; i < specs.size(); ++i) {
       VA fn_va = karyo_va + layouts[i].entry_offset;
       if (!specs[i].symbol_name.empty()) {
-        global_syms[specs[i].symbol_name] = fn_va;
-        global_syms["_" + specs[i].symbol_name] = fn_va;
+        register_global_sym(specs[i].symbol_name, fn_va);
       }
       // Also map `__karyo_va_<orig_hex>` for mutual calls? Keep `__karyo_va_*` pointing to
       // original VA (which itself gets detoured to the patched function) or directly to fn_va!
       std::ostringstream kv;
       kv << "__karyo_va_" << std::hex << specs[i].original_va;
       VA mapped_va = layouts[i].has_shim ? (karyo_va + layouts[i].shim_offset) : fn_va;
-      global_syms[kv.str()] = mapped_va;
-      global_syms["_" + kv.str()] = mapped_va;
+      register_global_sym(kv.str(), mapped_va);
     }
 
     // Pass 3: Resolve all COFF relocations & emit ABI shims
@@ -1128,21 +1162,21 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         throw std::runtime_error("PEPatcher: unnamed external COFF symbol");
       }
       std::string sname = exp_nm->str();
-      std::string unmangled = sname;
-      if (arch == Arch::X86 && !unmangled.empty() && unmangled[0] == '_') {
-        unmangled = unmangled.substr(1);
-      }
+      std::string unmangled = demangle_coff_symbol(sname, arch);
       if (sname == "__chkstk" || sname == "_chkstk" || sname == "___chkstk_ms" || sname == "__alloca_probe" ||
           sname == "_alloca_probe" || sname == "_alloca_probe_16" || unmangled == "_chkstk" ||
           unmangled == "_alloca_probe" || unmangled == "_alloca_probe_16") {
         return karyo_va + chkstk_stub_off;
       }
-      if (unmangled == "karyo.call_indirect" || unmangled == "karyo.jump_indirect") {
+      if (unmangled == "karyo.call_indirect") {
         return karyo_va + call_ind_stub_off;
       }
-      if (unmangled == "karyo.intrinsic.unexplored") {
-        throw std::runtime_error(
-            "PEPatcher: refusing to patch incomplete COFF object referencing `karyo.intrinsic.unexplored`");
+      static constexpr llvm::StringLiteral kClobberRegPrefix("karyo.intrinsic.clobber_reg");
+      static constexpr llvm::StringLiteral kKaryoIntrPrefix("karyo.intrinsic.");
+      static constexpr llvm::StringLiteral kKaryoX86Prefix("karyo.x86.");
+      if (unmangled == "karyo.jump_indirect" || unmangled == "karyo.intrinsic.unexplored" ||
+          unmangled == "karyo.intrinsic.entry_reg" || unmangled.rfind(kClobberRegPrefix.data(), 0) == 0) {
+        throw std::runtime_error("PEPatcher: refusing to patch incomplete COFF object referencing `" + unmangled + "`");
       }
       if (unmangled == "karyo.intrinsic.fastfail") {
         return karyo_va + fastfail_stub_off;
@@ -1150,24 +1184,25 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       if (unmangled == "karyo.intrinsic.swi") {
         return karyo_va + swi_stub_off;
       }
-      if (unmangled.rfind("karyo.intrinsic.", 0) == 0 || unmangled.rfind("karyo.x86.", 0) == 0) {
+      if (unmangled.rfind(kKaryoIntrPrefix.data(), 0) == 0 || unmangled.rfind(kKaryoX86Prefix.data(), 0) == 0) {
         return karyo_va + intr_stub_off;
       }
       if (auto it = lay.local_sym_offsets.find(sname); it != lay.local_sym_offsets.end()) {
         return karyo_va + it->second;
       }
+      if (auto it = lay.local_sym_offsets.find(unmangled); it != lay.local_sym_offsets.end()) {
+        return karyo_va + it->second;
+      }
       if (auto it = global_syms.find(sname); it != global_syms.end()) {
         return it->second;
       }
-      if (auto kva = parse_karyo_va_symbol(sname)) {
+      if (auto kva = parse_karyo_va_symbol(sname, arch)) {
         return *kva;
       }
       std::string clean = unmangled;
-      if (clean.rfind("__karyo_iat_", 0) == 0) {
-        clean = clean.substr(std::strlen("__karyo_iat_"));
-      }
-      if (auto at_pos = clean.find('@'); at_pos != std::string::npos && at_pos > 0) {
-        clean = clean.substr(0, at_pos);
+      static constexpr llvm::StringLiteral kIatPrefix("__karyo_iat_");
+      if (clean.rfind(kIatPrefix.data(), 0) == 0) {
+        clean = clean.substr(kIatPrefix.size());
       }
       if (auto it = iat_thunk_offsets.find(clean); it != iat_thunk_offsets.end()) {
         return karyo_va + it->second;
@@ -1246,8 +1281,13 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
             } else if (rtype == llvm::COFF::IMAGE_REL_AMD64_ADDR32NB) {
               int32_t addend = 0;
               std::memcpy(&addend, karyo_buf.data() + patch_off, 4);
-              uint64_t base_val = is_abs_sym ? target_va : (target_va - image_base);
-              uint32_t rva_val = static_cast<uint32_t>(base_val + static_cast<int64_t>(addend));
+              __int128 base_val = is_abs_sym ? static_cast<__int128>(target_va)
+                                             : (static_cast<__int128>(target_va) - static_cast<__int128>(image_base));
+              __int128 rva128 = base_val + static_cast<__int128>(addend);
+              if (rva128 < 0 || rva128 > static_cast<__int128>(UINT32_MAX)) {
+                throw std::runtime_error("PEPatcher: AMD64 ADDR32NB RVA out of 32-bit range");
+              }
+              uint32_t rva_val = static_cast<uint32_t>(rva128);
               std::memcpy(karyo_buf.data() + patch_off, &rva_val, 4);
             } else {
               throw std::runtime_error("PEPatcher: unsupported AMD64 COFF relocation type " + std::to_string(rtype));
@@ -1262,7 +1302,11 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
             } else if (rtype == llvm::COFF::IMAGE_REL_I386_DIR32) {
               int32_t addend = 0;
               std::memcpy(&addend, karyo_buf.data() + patch_off, 4);
-              uint32_t val32 = static_cast<uint32_t>(static_cast<int64_t>(target_va) + addend);
+              __int128 val128 = static_cast<__int128>(target_va) + static_cast<__int128>(addend);
+              if (val128 < 0 || val128 > static_cast<__int128>(UINT32_MAX)) {
+                throw std::runtime_error("PEPatcher: I386 DIR32 address out of 32-bit range");
+              }
+              uint32_t val32 = static_cast<uint32_t>(val128);
               std::memcpy(karyo_buf.data() + patch_off, &val32, 4);
               if (!is_abs_sym) {
                 uint32_t rva = static_cast<uint32_t>(patch_va - image_base);
@@ -1271,8 +1315,13 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
             } else if (rtype == llvm::COFF::IMAGE_REL_I386_DIR32NB) {
               int32_t addend = 0;
               std::memcpy(&addend, karyo_buf.data() + patch_off, 4);
-              uint64_t base_val = is_abs_sym ? target_va : (target_va - image_base);
-              uint32_t rva_val = static_cast<uint32_t>(base_val + static_cast<int64_t>(addend));
+              __int128 base_val = is_abs_sym ? static_cast<__int128>(target_va)
+                                             : (static_cast<__int128>(target_va) - static_cast<__int128>(image_base));
+              __int128 rva128 = base_val + static_cast<__int128>(addend);
+              if (rva128 < 0 || rva128 > static_cast<__int128>(UINT32_MAX)) {
+                throw std::runtime_error("PEPatcher: I386 DIR32NB RVA out of 32-bit range");
+              }
+              uint32_t rva_val = static_cast<uint32_t>(rva128);
               std::memcpy(karyo_buf.data() + patch_off, &rva_val, 4);
             } else {
               throw std::runtime_error("PEPatcher: unsupported I386 COFF relocation type " + std::to_string(rtype));
@@ -1309,8 +1358,8 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
 
       // Prefer 5-byte `JMP rel32`; fall back to 14-byte `FF 25 00 00 00 00 <u64>` on x64 if >2GB
       std::vector<uint8_t> detour;
-      int64_t rel = static_cast<int64_t>(detour_dest_va) - static_cast<int64_t>(spec.original_va + 5);
-      if (rel >= INT32_MIN && rel <= INT32_MAX) {
+      __int128 rel = static_cast<__int128>(detour_dest_va) - (static_cast<__int128>(spec.original_va) + 5);
+      if (rel >= static_cast<__int128>(INT32_MIN) && rel <= static_cast<__int128>(INT32_MAX)) {
         detour.resize(5);
         detour[0] = 0xE9;
         int32_t rel32 = static_cast<int32_t>(rel);
@@ -1397,9 +1446,11 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         uint32_t su = se[2];
         if (send <= nb || sb >= nend) {
           next_surviving.push_back(se);
-        } else {
-          if (sb < nb) next_surviving.push_back({sb, nb, su});
-          if (nend < send) next_surviving.push_back({nend, send, su});
+        } else if (sb < nb) {
+          // Only preserve the prefix [sb, nb) whose start still matches `su`;
+          // never fabricate a trailing [nend, send) entry because UNWIND_CODE offsets
+          // inside `su` are relative to `sb`.
+          next_surviving.push_back({sb, nb, su});
         }
       }
       split_surviving = std::move(next_surviving);
@@ -1416,8 +1467,7 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         const auto& prev = rt_entries.back();
         if (prev == cur) continue;
         if (prev[0] < cur[1] && cur[0] < prev[1]) {
-          if (cur[1] <= prev[1]) continue;
-          cur[0] = prev[1];
+          continue;
         }
       }
       rt_entries.push_back(cur);

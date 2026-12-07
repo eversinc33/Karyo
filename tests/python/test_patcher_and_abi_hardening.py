@@ -300,6 +300,7 @@ def test_x64_pdata_and_xdata_unwind_opcodes_for_nonleaf_patch(tmp_path: Path) ->
                     entry_end_va=0x140001040,
                     internal_ranges=[(0x140001000, 0x140001040)],
                     external_ranges=[(0x140001A00, 0x140001B00)],
+                    custom_symbols={0x140001A00: ("__karyo_va_140001a00", 0)},
                 ),
                 optimize=True,
             )
