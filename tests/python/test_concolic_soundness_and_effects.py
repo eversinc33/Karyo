@@ -2830,10 +2830,11 @@ def test_concolic_resume_prune_dead_sites_peels_branch_and_respects_site_targets
     assert 0x140001040 in by_va and 0x140001080 in by_va, res1.jump_indirect_sites
     dead_sid = by_va[0x140001040]
     live_sid = by_va[0x140001080]
-    assert res1.unique_nodes == 3
+    assert res1.unique_nodes == 4
 
     # Pass BOTH dead_sid and live_sid in prune_dead_sites while targeting live_sid in site_targets:
-    # dead_sid must be pruned and peeled, while live_sid must be expanded (site_targets wins).
+    # dead_sid must be pruned and peeled (along with its unconditional pred 0x140001009), while
+    # live_sid must be expanded (site_targets wins).
     res2 = proj.explore_concolic(
         cfg,
         resume_from=res1,
@@ -2844,7 +2845,75 @@ def test_concolic_resume_prune_dead_sites_peels_branch_and_respects_site_targets
     assert ok, err
     assert res2.jump_indirect_sites == (), f"Expected dead site pruned and live site expanded: {res2.jump_indirect_sites}"
     assert res2.vm_exits == 1
-    assert not any(p.addr == 0x140001040 for p in res2.places), f"Dead node 0x140001040 survived: {res2.places}"
+    assert not any(p.addr in (0x140001009, 0x140001040) for p in res2.places), (
+        f"Dead nodes survived pruning: {res2.places}"
+    )
     assert "ret i64 4919" in res2.ir.text, res2.ir.text
+
+
+def test_branch_tag_clears_across_call_and_branch_allowing_reconvergence(tmp_path: Path) -> None:
+    """A 2-way concrete table-load fork (`branch_tag` 1 vs 2) must clear `branch_tag` across
+    external calls and branch splits so downstream post-diamond join blocks reconverge into
+    a single node instead of duplicating the remainder of the function."""
+    text = bytearray(b"\xCC" * 0x200)
+    # 0x140001000:
+    #   sub rsp, 0x28                   ; 48 83 EC 28
+    #   and ecx, 1                      ; 83 E1 01       (two_val {0, 1})
+    #   mov rax, 0x140002000            ; 48 B8 <u64>
+    #   mov rcx, [rax + rcx*8]          ; 48 8B 0C C8    (2-way concrete load -> forkT tag=1, forkF tag=2)
+    #   call 0x140001180                ; E8 <rel32>     (external call -> clears branch_tag!)
+    #   jmp  0x140001100                ; E9 <rel32>     (shared post-call join block)
+    entry = bytearray()
+    entry += b"\x48\x83\xEC\x28"
+    entry += b"\x83\xE1\x01"
+    entry += b"\x48\xB8" + struct.pack("<Q", 0x140002000)
+    entry += b"\x48\x8B\x0C\xC8"
+    call_next = 0x140001000 + len(entry) + 5
+    entry += b"\xE8" + struct.pack("<i", 0x140001180 - call_next)
+    jmp_next = 0x140001000 + len(entry) + 5
+    entry += b"\xE9" + struct.pack("<i", 0x140001100 - jmp_next)
+    text[0 : len(entry)] = entry
+
+    # 0x140001100 (shared post-call join):
+    #   add rax, 7                      ; 48 83 C0 07
+    #   add rsp, 0x28                   ; 48 83 C4 28
+    #   ret                             ; C3
+    text[0x100:0x109] = b"\x48\x83\xC0\x07\x48\x83\xC4\x28\xC3"
+
+    # 0x140001180 (external helper):
+    #   lea rax, [rcx + 0x10]           ; 48 8D 41 10
+    #   ret                             ; C3
+    text[0x180:0x185] = b"\x48\x8D\x41\x10\xC3"
+
+    rdata = struct.pack("<QQ", 0x100, 0x200)
+    pe_path = tmp_path / "branch_tag_reconverge.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), rdata, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "branch_tag_reconverge_ws", discover_functions=False)
+    fn = proj.add_function(0x140001000, name="reconverge_fn", size_hint=0x120)
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        func_name="reconverge_fn",
+        num_args=1,
+        call_boundary=karyo.CallBoundarySpec(
+            entry_va=0x140001000,
+            entry_end_va=0x140001120,
+            vm_ranges=[(0x140001000, 0x140001120)],
+            custom_symbols={0x140001180: ("sub_140001180", 1)},
+        ),
+    )
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+    join_places = [p for p in res.places if p.addr == 0x140001100]
+    assert len(join_places) == 1, f"Expected single reconverged join node at 0x140001100, got {join_places}"
+    assert res.vm_exits == 1
+
+    diff = fn.verify_by_emulation(
+        res.ir, inputs=[karyo.InputCase(args=[0]), karyo.InputCase(args=[1])]
+    )
+    assert diff.passed, f"Unicorn mismatch: {diff.results}\n{res.ir.text}"
+    assert [r.expected_ret for r in diff.results] == [0x117, 0x217]
+
 
 

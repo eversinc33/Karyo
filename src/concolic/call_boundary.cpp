@@ -673,6 +673,7 @@ void ExplorerSession::emit_external_call(ExecStep& s, const CallEffect& eff, con
   s.reg_ssa_cache[ret_off] = {ret_sz, res};
 
   reload_stack_sync_slots(s.st, sync_slots, ir);
+  s.st.branch_tag = 0;
   pop_and_continue_after_call(s, nk, res, stdcall_pop, ir);
 }
 
@@ -735,6 +736,7 @@ void ExplorerSession::emit_indirect_call(ExecStep& s, llvm::Value* target_val, i
   s.reg_ssa_cache[ret_off] = {ret_sz, res};
 
   reload_stack_sync_slots(s.st, sync_slots, ir);
+  s.st.branch_tag = 0;
   pop_and_continue_after_call(s, nk, res, 0, ir);
 }
 
@@ -807,6 +809,7 @@ void ExplorerSession::emit_open_indirect_switch(ExecStep& s, const SymVal& targe
     case_sv.ir = llvm::ConstantInt::get(iptr_ty, tgt_va);
     ExecStep cs = s;
     cs.dst_bb = case_bb;
+    cs.st.branch_tag = 0;
     handle_control_transfer(cs, case_sv, is_call, nk, cb);
     cases.emplace_back(tgt_va, case_bb);
   }

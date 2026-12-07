@@ -438,6 +438,7 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
       ExecStep cs;
       cs.dst_bb = case_bb;
       cs.st = base_st;
+      cs.st.branch_tag = 0;
       handle_control_transfer(cs, case_sv, is_call_x, fnk, cb);
       return case_bb;
     };
@@ -532,14 +533,16 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
     llvm::Value* target_val = site.target_expr ? site.target_expr : jcall->getArgOperand(0);
 
     auto emit_case_transfer = [&](llvm::BasicBlock* target_bb, VA tgt_va, llvm::IRBuilder<>& cb) {
+      ConcolicState case_st = site.st;
+      case_st.branch_tag = 0;
       if (site.is_call_xfer) {
         SymVal case_sv{llvm::ConstantInt::get(iptr_ty, tgt_va), llvm::APInt(ptr_bits_, tgt_va)};
         ExecStep cs;
         cs.dst_bb = target_bb;
-        cs.st = site.st;
+        cs.st = std::move(case_st);
         handle_control_transfer(cs, case_sv, /*is_call=*/true, site.from_nk, cb);
       } else {
-        enqueue_target(site.from_nk, tgt_va, site.st, cb);
+        enqueue_target(site.from_nk, tgt_va, case_st, cb);
       }
     };
 

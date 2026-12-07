@@ -1601,6 +1601,7 @@ class NodeStepper {
             ExecStep ft = s;
             ft.dst_bb = t_bb;
             ft.reg_ssa_cache.clear();
+            ft.st.branch_tag = 0;
             sess_.handle_control_transfer(ft, SymVal{llvm::ConstantInt::get(*sess_.ctx_, tap), tap},
                                           /*is_call=*/false, nk_, irt);
 
@@ -1609,6 +1610,7 @@ class NodeStepper {
             ExecStep ff = std::move(s);
             ff.dst_bb = f_bb;
             ff.reg_ssa_cache.clear();
+            ff.st.branch_tag = 0;
             sess_.handle_control_transfer(ff, SymVal{llvm::ConstantInt::get(*sess_.ctx_, fap), fap},
                                           /*is_call=*/false, nk_, irf);
           }
@@ -1634,6 +1636,7 @@ class NodeStepper {
           ExecStep ft = s;
           ft.dst_bb = t_bb;
           ft.reg_ssa_cache.clear();
+          ft.st.branch_tag = 0;
           pin_twoval_origin(ft, t_bb, fork_oid, /*outcome=*/true);
           sess_.handle_control_transfer(ft, SymVal{llvm::ConstantInt::get(*sess_.ctx_, tap), tap},
                                         /*is_call=*/false, nk_, irt);
@@ -1643,6 +1646,7 @@ class NodeStepper {
           ExecStep ff = std::move(s);
           ff.dst_bb = f_bb;
           ff.reg_ssa_cache.clear();
+          ff.st.branch_tag = 0;
           pin_twoval_origin(ff, f_bb, fork_oid, /*outcome=*/false);
           sess_.handle_control_transfer(ff, SymVal{llvm::ConstantInt::get(*sess_.ctx_, fap), fap},
                                         /*is_call=*/false, nk_, irf);
