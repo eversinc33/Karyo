@@ -1,4 +1,8 @@
+#include <karyo/coff_symbols.hpp>
+#include <karyo/intrinsics.hpp>
 #include <karyo/pe_patcher.hpp>
+
+#include "pe_runtime_stubs.hpp"
 
 #include <LIEF/PE.hpp>
 #include <Zydis/Zydis.h>
@@ -119,48 +123,6 @@ bool should_keep_coff_section(llvm::StringRef name, uint32_t characteristics) {
     return false;
   }
   return true;
-}
-
-std::string demangle_coff_symbol(llvm::StringRef sym_name, Arch arch) {
-  if (arch == Arch::X86 && !sym_name.empty()) {
-    if (sym_name[0] == '@') {
-      sym_name = sym_name.drop_front(1);
-    } else if (sym_name[0] == '_') {
-      static constexpr llvm::StringLiteral kKaryoPrefix("__karyo_");
-      if (!sym_name.starts_with(kKaryoPrefix)) {
-        sym_name = sym_name.drop_front(1);
-      }
-    }
-    if (size_t at = sym_name.rfind('@'); at != llvm::StringRef::npos && at > 0) {
-      uint64_t stack_bytes = 0;
-      if (!sym_name.drop_front(at + 1).getAsInteger(10, stack_bytes)) {
-        sym_name = sym_name.take_front(at);
-      }
-    }
-  }
-  return sym_name.str();
-}
-
-std::optional<VA> parse_karyo_va_symbol(llvm::StringRef sym_name, Arch arch) {
-  std::string demangled = demangle_coff_symbol(sym_name, arch);
-  llvm::StringRef clean(demangled);
-  static constexpr llvm::StringLiteral kVaPrefix("__karyo_va_");
-  static constexpr llvm::StringLiteral kSubPrefix("sub_");
-  if (clean.starts_with(kVaPrefix)) {
-    llvm::StringRef hex_part = clean.drop_front(kVaPrefix.size());
-    uint64_t val = 0;
-    if (!hex_part.getAsInteger(16, val)) {
-      return static_cast<VA>(val);
-    }
-  }
-  if (clean.starts_with(kSubPrefix)) {
-    llvm::StringRef hex_part = clean.drop_front(kSubPrefix.size());
-    uint64_t val = 0;
-    if (hex_part.size() >= 4 && !hex_part.getAsInteger(16, val)) {
-      return static_cast<VA>(val);
-    }
-  }
-  return std::nullopt;
 }
 
 }  // namespace
@@ -711,19 +673,18 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         if (sec_num > 0 && lay.sec_offsets.contains(sec_num)) {
           size_t sym_off = lay.sec_offsets[sec_num] + csym.getValue();
           lay.local_sym_offsets[sname] = sym_off;
-          lay.local_sym_offsets.try_emplace(demangle_coff_symbol(sname, arch), sym_off);
+          lay.local_sym_offsets.try_emplace(karyo::demangle_coff_symbol(sname, arch).base_name, sym_off);
         } else if (sec_num == 0 && csym.getValue() > 0) {
           // COFF COMMON (tentative BSS) symbol: allocate zero-initialized writable storage
           size_t comm_off = align_up(karyo_buf.size(), 16);
           karyo_buf.resize(comm_off + csym.getValue(), 0x00);
           lay.local_sym_offsets[sname] = comm_off;
-          lay.local_sym_offsets.try_emplace(demangle_coff_symbol(sname, arch), comm_off);
+          lay.local_sym_offsets.try_emplace(karyo::demangle_coff_symbol(sname, arch).base_name, comm_off);
           has_writable_coff_sec = true;
         } else if (sec_num == 0) {
-          std::string clean = demangle_coff_symbol(sname, arch);
-          static constexpr llvm::StringLiteral kIatPrefix("__karyo_iat_");
-          if (clean.rfind(kIatPrefix.data(), 0) == 0) {
-            clean = clean.substr(kIatPrefix.size());
+          std::string clean = karyo::demangle_coff_symbol(sname, arch).base_name;
+          if (auto iat_name = karyo::parse_karyo_iat_symbol(sname, arch)) {
+            clean = *iat_name;
           }
           bool ambig = false;
           auto iat_opt = lookup_import_iat(clean, &ambig);
@@ -741,7 +702,7 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
 
       // Resolve entry symbol offset inside this COFF object
       std::string entry_demangled =
-          spec.symbol_name.empty() ? std::string() : demangle_coff_symbol(spec.symbol_name, arch);
+          spec.symbol_name.empty() ? std::string() : karyo::demangle_coff_symbol(spec.symbol_name, arch).base_name;
       if (!spec.symbol_name.empty() && lay.local_sym_offsets.contains(spec.symbol_name)) {
         lay.entry_offset = lay.local_sym_offsets[spec.symbol_name];
       } else if (!entry_demangled.empty() && lay.local_sym_offsets.contains(entry_demangled)) {
@@ -766,184 +727,6 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       karyo_buf.resize(16, 0xCC);
     }
 
-    // Reserve tiny helper stubs in `.karyo` for MSVC `__chkstk`, `karyo.intrinsic.*`, and `karyo.call_indirect`
-    const size_t chkstk_stub_off = align_up(karyo_buf.size(), 8);
-    karyo_buf.resize(chkstk_stub_off, 0xCC);
-    if (arch == Arch::X86_64) {
-      // Win64 `__chkstk`: RAX = requested bytes; probe every 4KB down to (caller_rsp - RAX),
-      // preserving RAX, RSP, R10, R11.
-      karyo_buf.insert(karyo_buf.end(), {
-                                            0x48, 0x83, 0xEC, 0x10,        // sub rsp, 16
-                                            0x4C, 0x89, 0x14, 0x24,        // mov [rsp], r10
-                                            0x4C, 0x89, 0x5C, 0x24, 0x08,  // mov [rsp+8], r11
-                                            0x4C, 0x8D, 0x5C, 0x24, 0x18,  // lea r11, [rsp+24]
-                                            0x4D, 0x89, 0xDA,              // mov r10, r11
-                                            0x49, 0x29, 0xC2,              // sub r10, rax
-                                            0x73, 0x03,                    // jae .loop
-                                            0x45, 0x31, 0xD2,              // xor r10d, r10d
-                                            // .loop:
-                                            0x49, 0x81, 0xEB, 0x00, 0x10, 0x00, 0x00,  // sub r11, 0x1000
-                                            0x72, 0x0B,                                // jb .done
-                                            0x4D, 0x39, 0xD3,                          // cmp r11, r10
-                                            0x76, 0x06,                                // jbe .done
-                                            0x41, 0xF6, 0x03, 0x00,                    // test byte ptr [r11], 0
-                                            0xEB, 0xEC,                                // jmp .loop
-                                            // .done:
-                                            0x48, 0x85, 0xC0,        // test rax, rax
-                                            0x74, 0x04,              // jz .ret
-                                            0x41, 0xF6, 0x02, 0x00,  // test byte ptr [r10], 0
-                                            // .ret:
-                                            0x4C, 0x8B, 0x14, 0x24,        // mov r10, [rsp]
-                                            0x4C, 0x8B, 0x5C, 0x24, 0x08,  // mov r11, [rsp+8]
-                                            0x48, 0x83, 0xC4, 0x10,        // add rsp, 16
-                                            0xC3                           // ret
-                                        });
-    } else {
-      // Win32 `_chkstk` / `_alloca_probe`: EAX = requested bytes; probe every 4KB,
-      // allocate ESP = caller_esp - EAX, preserve ECX, and jump to return address.
-      karyo_buf.insert(karyo_buf.end(), {
-                                            0x51,                    // push ecx
-                                            0x8D, 0x4C, 0x24, 0x08,  // lea ecx, [esp+8]
-                                            // .loop:
-                                            0x3D, 0x00, 0x10, 0x00, 0x00,        // cmp eax, 0x1000
-                                            0x72, 0x0F,                          // jb .last
-                                            0x81, 0xE9, 0x00, 0x10, 0x00, 0x00,  // sub ecx, 0x1000
-                                            0x85, 0x01,                          // test [ecx], eax
-                                            0x2D, 0x00, 0x10, 0x00, 0x00,        // sub eax, 0x1000
-                                            0xEB, 0xEA,                          // jmp .loop
-                                            // .last:
-                                            0x29, 0xC1,        // sub ecx, eax
-                                            0x85, 0x01,        // test [ecx], eax
-                                            0x89, 0xE0,        // mov eax, esp
-                                            0x89, 0xCC,        // mov esp, ecx
-                                            0x8B, 0x08,        // mov ecx, [eax]
-                                            0x8B, 0x40, 0x04,  // mov eax, [eax+4]
-                                            0xFF, 0xE0         // jmp eax
-                                        });
-    }
-
-    const size_t swi_stub_off = align_up(karyo_buf.size(), 8);
-    karyo_buf.resize(swi_stub_off, 0xCC);
-    karyo_buf.push_back(0xCC);  // int3
-    karyo_buf.push_back(0xC3);  // ret
-
-    const size_t fastfail_stub_off = align_up(karyo_buf.size(), 8);
-    karyo_buf.resize(fastfail_stub_off, 0xCC);
-    if (arch == Arch::X86_64) {
-      karyo_buf.insert(karyo_buf.end(), {0xCD, 0x29});  // int 0x29 (RCX already holds code)
-    } else {
-      karyo_buf.insert(karyo_buf.end(), {0x8B, 0x4C, 0x24, 0x04,  // mov ecx, [esp+4]
-                                         0xCD, 0x29});            // int 0x29
-    }
-
-    const size_t intr_stub_off = align_up(karyo_buf.size(), 8);
-    karyo_buf.resize(intr_stub_off, 0xCC);
-    karyo_buf.insert(karyo_buf.end(), {0x31, 0xC0, 0xC3});  // xor eax, eax; ret
-
-    const size_t call_ind_stub_off = align_up(karyo_buf.size(), 8);
-    karyo_buf.resize(call_ind_stub_off, 0xCC);
-    if (arch == Arch::X86_64) {
-      // Win64 `@karyo.call_indirect(target, rcx, rdx, r8, r9)`: shift args and `jmp rax`
-      karyo_buf.insert(karyo_buf.end(), {0x48, 0x89, 0xC8,              // mov rax, rcx
-                                         0x48, 0x89, 0xD1,              // mov rcx, rdx
-                                         0x4C, 0x89, 0xC2,              // mov rdx, r8
-                                         0x4D, 0x89, 0xC8,              // mov r8, r9
-                                         0x4C, 0x8B, 0x4C, 0x24, 0x28,  // mov r9, [rsp+0x28]
-                                         0xFF, 0xE0});                  // jmp rax
-    } else {
-      // x86 `@karyo.call_indirect(target, ecx, edx, ...)`:
-      // Tail-jump via `mov eax, [esp+4]; mov ecx, [esp+8]; mov edx, [esp+12]; jmp eax`
-      // so the callee sees the caller's return address directly on top of the stack.
-      karyo_buf.insert(karyo_buf.end(), {0x8B, 0x44, 0x24, 0x04,  // mov eax, [esp+4]
-                                         0x8B, 0x4C, 0x24, 0x08,  // mov ecx, [esp+8]
-                                         0x8B, 0x54, 0x24, 0x0C,  // mov edx, [esp+12]
-                                         0xFF, 0xE0});            // jmp eax
-    }
-
-    // Scalar float truncation helper. MSVC lowers `llvm.trunc.f64/f32` to a libcall named `trunc`.
-    size_t memcpy_stub_off = 0;
-    size_t memset_stub_off = 0;
-    memcpy_stub_off = align_up(karyo_buf.size(), 8);
-    karyo_buf.resize(memcpy_stub_off, 0xCC);
-    if (arch == Arch::X86_64) {
-      karyo_buf.insert(karyo_buf.end(), {0x57, 0x56,                    // push rdi; push rsi
-                                         0x48, 0x89, 0xC8,              // mov rax, rcx
-                                         0x48, 0x89, 0xCF,              // mov rdi, rcx
-                                         0x48, 0x89, 0xD6,              // mov rsi, rdx
-                                         0x4C, 0x89, 0xC1,              // mov rcx, r8
-                                         0x4D, 0x85, 0xC0,              // test r8, r8
-                                         0x74, 0x18,                    // jz +0x18 (done)
-                                         0x48, 0x39, 0xF7,              // cmp rdi, rsi
-                                         0x77, 0x05,                    // ja +5 (backward)
-                                         0xFC, 0xF3, 0xA4,              // cld; rep movsb
-                                         0xEB, 0x0E,                    // jmp +0x0e (done)
-                                         0x48, 0x8D, 0x7C, 0x0F, 0xFF,  // lea rdi, [rdi+rcx-1]
-                                         0x48, 0x8D, 0x74, 0x0E, 0xFF,  // lea rsi, [rsi+rcx-1]
-                                         0xFD, 0xF3, 0xA4, 0xFC,        // std; rep movsb; cld
-                                         0x5E, 0x5F, 0xC3});            // pop rsi; pop rdi; ret
-    } else {
-      karyo_buf.insert(karyo_buf.end(), {0x57, 0x56,              // push edi; push esi
-                                         0x8B, 0x7C, 0x24, 0x0C,  // mov edi, [esp+12]
-                                         0x8B, 0x74, 0x24, 0x10,  // mov esi, [esp+16]
-                                         0x8B, 0x4C, 0x24, 0x14,  // mov ecx, [esp+20]
-                                         0x89, 0xF8,              // mov eax, edi
-                                         0x85, 0xC9,              // test ecx, ecx
-                                         0x74, 0x15,              // jz +0x15 (done)
-                                         0x39, 0xF7,              // cmp edi, esi
-                                         0x77, 0x05,              // ja +5 (backward)
-                                         0xFC, 0xF3, 0xA4,        // cld; rep movsb
-                                         0xEB, 0x0C,              // jmp +0x0c (done)
-                                         0x8D, 0x7C, 0x0F, 0xFF,  // lea edi, [edi+ecx-1]
-                                         0x8D, 0x74, 0x0E, 0xFF,  // lea esi, [esi+ecx-1]
-                                         0xFD, 0xF3, 0xA4, 0xFC,  // std; rep movsb; cld
-                                         0x5E, 0x5F, 0xC3});      // pop esi; pop edi; ret
-    }
-
-    memset_stub_off = align_up(karyo_buf.size(), 8);
-    karyo_buf.resize(memset_stub_off, 0xCC);
-    if (arch == Arch::X86_64) {
-      karyo_buf.insert(
-          karyo_buf.end(),
-          {
-              0x57,                          // push rdi
-              0x49, 0x89, 0xC9,              // mov r9, rcx          // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x48, 0x89, 0xCF,              // mov rdi, rcx         // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x0F, 0xB6, 0xC2,              // movzx eax, dl        // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x49, 0xBA, 0x01, 0x01, 0x01,  // mov r10, imm64 lo // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x01, 0x01, 0x01, 0x01, 0x01,  // mov r10, imm64 hi // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x49, 0x0F, 0xAF, 0xC2,        // imul rax, r10        // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x4C, 0x89, 0xC1,              // mov rcx, r8          // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x48, 0xC1, 0xE9, 0x03,        // shr rcx, 3           // KARYO-ALLOW: PEPatcher runtime memset stub
-              0xFC,                          // cld
-              0xF3, 0x48, 0xAB,              // rep stosq            // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x44, 0x89, 0xC1,              // mov ecx, r8d         // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x83, 0xE1, 0x07,              // and ecx, 7           // KARYO-ALLOW: PEPatcher runtime memset stub
-              0xF3, 0xAA,                    // rep stosb
-              0x4C, 0x89, 0xC8,              // mov rax, r9          // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x5F, 0xC3,                    // pop rdi; ret
-          });
-    } else {
-      karyo_buf.insert(
-          karyo_buf.end(),
-          {
-              0x57,                          // push edi
-              0x8B, 0x7C, 0x24, 0x08,        // mov edi, [esp+8]          // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x0F, 0xB6, 0x44, 0x24, 0x0C,  // movzx eax, byte [esp+12]  // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x69, 0xC0, 0x01, 0x01, 0x01,  // imul eax, 0x01010101 // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x01,                          // imm32 hi byte        // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x8B, 0x54, 0x24, 0x10,        // mov edx, [esp+16]         // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x89, 0xD1,                    // mov ecx, edx
-              0xC1, 0xE9, 0x02,              // shr ecx, 2                // KARYO-ALLOW: PEPatcher runtime memset stub
-              0xFC,                          // cld
-              0xF3, 0xAB,                    // rep stosd
-              0x89, 0xD1,                    // mov ecx, edx
-              0x83, 0xE1, 0x03,              // and ecx, 3                // KARYO-ALLOW: PEPatcher runtime memset stub
-              0xF3, 0xAA,                    // rep stosb
-              0x8B, 0x44, 0x24, 0x08,        // mov eax, [esp+8]          // KARYO-ALLOW: PEPatcher runtime memset stub
-              0x5F, 0xC3,                    // pop edi; ret
-          });
-    }
-
     // Conditionally emit 128-bit (x64) or 64-bit (x86-32) division/remainder helper stubs
     // only when a COFF object references them (LLVM lowers wide sdiv/udiv/srem/urem to these).
     bool needs_div_helpers = false;
@@ -965,69 +748,7 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       if (needs_div_helpers) break;
     }
 
-    size_t div_helpers_off = 0;
-    if (needs_div_helpers) {
-      div_helpers_off = align_up(karyo_buf.size(), 16);
-      karyo_buf.resize(div_helpers_off, 0xCC);
-      if (arch == Arch::X86_64) {
-        // Position-independent Win64 128-bit restoring division helpers (args in [rcx]/[rdx], ret in xmm0):
-        //   +0x00: udivmod128 (internal)
-        //   +0x31: __udivti3
-        //   +0x53: __umodti3
-        //   +0x75: __divti3
-        //   +0xD8: __modti3
-        karyo_buf.insert(
-            karyo_buf.end(),
-            {
-                0x31, 0xD2, 0x45, 0x31, 0xDB, 0xB9, 0x80, 0x00, 0x00, 0x00, 0x48, 0xD1, 0xE0, 0x49, 0xD1, 0xD0, 0x48,
-                0xD1, 0xD2, 0x49, 0xD1, 0xD3, 0x4D, 0x39, 0xD3, 0x72, 0x11, 0x77, 0x05, 0x4C, 0x39, 0xCA, 0x72, 0x0A,
-                0x4C, 0x29, 0xCA, 0x4D, 0x19, 0xD3, 0x48, 0x83, 0xC8, 0x01, 0xFF, 0xC9, 0x75, 0xDA, 0xC3, 0x48, 0x8B,
-                0x01, 0x4C, 0x8B, 0x41, 0x08, 0x4C, 0x8B, 0x0A, 0x4C, 0x8B, 0x52, 0x08, 0xE8, 0xBC, 0xFF, 0xFF, 0xFF,
-                0x66, 0x48, 0x0F, 0x6E, 0xC0, 0x66, 0x49, 0x0F, 0x6E, 0xC8, 0x66, 0x0F, 0x6C, 0xC1, 0xC3, 0x48, 0x8B,
-                0x01, 0x4C, 0x8B, 0x41, 0x08, 0x4C, 0x8B, 0x0A, 0x4C, 0x8B, 0x52, 0x08, 0xE8, 0x9A, 0xFF, 0xFF, 0xFF,
-                0x66, 0x48, 0x0F, 0x6E, 0xC2, 0x66, 0x49, 0x0F, 0x6E, 0xCB, 0x66, 0x0F, 0x6C, 0xC1, 0xC3, 0x53, 0x48,
-                0x8B, 0x01, 0x4C, 0x8B, 0x41, 0x08, 0x4C, 0x8B, 0x0A, 0x4C, 0x8B, 0x52, 0x08, 0x4C, 0x89, 0xC3, 0x4C,
-                0x31, 0xD3, 0x4D, 0x85, 0xC0, 0x79, 0x0E, 0x48, 0xF7, 0xD0, 0x49, 0xF7, 0xD0, 0x48, 0x83, 0xC0, 0x01,
-                0x49, 0x83, 0xD0, 0x00, 0x4D, 0x85, 0xD2, 0x79, 0x0E, 0x49, 0xF7, 0xD1, 0x49, 0xF7, 0xD2, 0x49, 0x83,
-                0xC1, 0x01, 0x49, 0x83, 0xD2, 0x00, 0xE8, 0x4B, 0xFF, 0xFF, 0xFF, 0x48, 0x85, 0xDB, 0x79, 0x0E, 0x48,
-                0xF7, 0xD0, 0x49, 0xF7, 0xD0, 0x48, 0x83, 0xC0, 0x01, 0x49, 0x83, 0xD0, 0x00, 0x66, 0x48, 0x0F, 0x6E,
-                0xC0, 0x66, 0x49, 0x0F, 0x6E, 0xC8, 0x66, 0x0F, 0x6C, 0xC1, 0x5B, 0xC3, 0x53, 0x48, 0x8B, 0x01, 0x4C,
-                0x8B, 0x41, 0x08, 0x4C, 0x8B, 0x0A, 0x4C, 0x8B, 0x52, 0x08, 0x4C, 0x89, 0xC3, 0x4D, 0x85, 0xC0, 0x79,
-                0x0E, 0x48, 0xF7, 0xD0, 0x49, 0xF7, 0xD0, 0x48, 0x83, 0xC0, 0x01, 0x49, 0x83, 0xD0, 0x00, 0x4D, 0x85,
-                0xD2, 0x79, 0x0E, 0x49, 0xF7, 0xD1, 0x49, 0xF7, 0xD2, 0x49, 0x83, 0xC1, 0x01, 0x49, 0x83, 0xD2, 0x00,
-                0xE8, 0xEB, 0xFE, 0xFF, 0xFF, 0x48, 0x85, 0xDB, 0x79, 0x0E, 0x48, 0xF7, 0xD2, 0x49, 0xF7, 0xD3, 0x48,
-                0x83, 0xC2, 0x01, 0x49, 0x83, 0xD3, 0x00, 0x66, 0x48, 0x0F, 0x6E, 0xC2, 0x66, 0x49, 0x0F, 0x6E, 0xCB,
-                0x66, 0x0F, 0x6C, 0xC1, 0x5B, 0xC3,
-            });
-      } else {
-        // Position-independent Win32 64-bit MSVC __stdcall (ret 16) restoring division helpers (ret in edx:eax):
-        //   +0x00: udivmod64 (internal)
-        //   +0x26: __aulldiv
-        //   +0x46: __aullrem
-        //   +0x6A: __alldiv
-        //   +0xBA: __allrem
-        karyo_buf.insert(
-            karyo_buf.end(),
-            {
-                0x31, 0xDB, 0x31, 0xED, 0xB9, 0x40, 0x00, 0x00, 0x00, 0xD1, 0xE0, 0xD1, 0xD2, 0xD1, 0xD3, 0xD1, 0xD5,
-                0x39, 0xFD, 0x72, 0x0D, 0x77, 0x04, 0x39, 0xF3, 0x72, 0x07, 0x29, 0xF3, 0x19, 0xFD, 0x83, 0xC8, 0x01,
-                0x49, 0x75, 0xE4, 0xC3, 0x53, 0x56, 0x57, 0x55, 0x8B, 0x44, 0x24, 0x14, 0x8B, 0x54, 0x24, 0x18, 0x8B,
-                0x74, 0x24, 0x1C, 0x8B, 0x7C, 0x24, 0x20, 0xE8, 0xC1, 0xFF, 0xFF, 0xFF, 0x5D, 0x5F, 0x5E, 0x5B, 0xC2,
-                0x10, 0x00, 0x53, 0x56, 0x57, 0x55, 0x8B, 0x44, 0x24, 0x14, 0x8B, 0x54, 0x24, 0x18, 0x8B, 0x74, 0x24,
-                0x1C, 0x8B, 0x7C, 0x24, 0x20, 0xE8, 0xA1, 0xFF, 0xFF, 0xFF, 0x89, 0xD8, 0x89, 0xEA, 0x5D, 0x5F, 0x5E,
-                0x5B, 0xC2, 0x10, 0x00, 0x53, 0x56, 0x57, 0x55, 0x8B, 0x44, 0x24, 0x14, 0x8B, 0x54, 0x24, 0x18, 0x8B,
-                0x74, 0x24, 0x1C, 0x8B, 0x7C, 0x24, 0x20, 0x89, 0xD1, 0x31, 0xF9, 0x51, 0x85, 0xD2, 0x79, 0x0A, 0xF7,
-                0xD0, 0xF7, 0xD2, 0x83, 0xC0, 0x01, 0x83, 0xD2, 0x00, 0x85, 0xFF, 0x79, 0x0A, 0xF7, 0xD6, 0xF7, 0xD7,
-                0x83, 0xC6, 0x01, 0x83, 0xD7, 0x00, 0xE8, 0x5C, 0xFF, 0xFF, 0xFF, 0x59, 0x85, 0xC9, 0x79, 0x0A, 0xF7,
-                0xD0, 0xF7, 0xD2, 0x83, 0xC0, 0x01, 0x83, 0xD2, 0x00, 0x5D, 0x5F, 0x5E, 0x5B, 0xC2, 0x10, 0x00, 0x53,
-                0x56, 0x57, 0x55, 0x8B, 0x44, 0x24, 0x14, 0x8B, 0x54, 0x24, 0x18, 0x8B, 0x74, 0x24, 0x1C, 0x8B, 0x7C,
-                0x24, 0x20, 0x52, 0x85, 0xD2, 0x79, 0x0A, 0xF7, 0xD0, 0xF7, 0xD2, 0x83, 0xC0, 0x01, 0x83, 0xD2, 0x00,
-                0x85, 0xFF, 0x79, 0x0A, 0xF7, 0xD6, 0xF7, 0xD7, 0x83, 0xC6, 0x01, 0x83, 0xD7, 0x00, 0xE8, 0x10, 0xFF,
-                0xFF, 0xFF, 0x89, 0xD8, 0x89, 0xEA, 0x59, 0x85, 0xC9, 0x79, 0x0A, 0xF7, 0xD0, 0xF7, 0xD2, 0x83, 0xC0,
-                0x01, 0x83, 0xD2, 0x00, 0x5D, 0x5F, 0x5E, 0x5B, 0xC2, 0x10, 0x00,
-            });
-      }
-    }
+    const auto stubs = pe_stubs::emit_runtime_stubs(karyo_buf, arch, needs_div_helpers);
 
     // Pass 2: Place code either in a wiped executable range (GT-style in-place patch) or, when no
     // wipe range is given, in a dedicated section. In-place placement keeps the PE layout as-is.
@@ -1120,7 +841,7 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     std::unordered_map<std::string, VA> global_syms;
     auto register_global_sym = [&](const std::string& name, VA addr) {
       global_syms[name] = addr;
-      global_syms.try_emplace(demangle_coff_symbol(name, arch), addr);
+      global_syms.try_emplace(karyo::demangle_coff_symbol(name, arch).base_name, addr);
     };
     for (const auto& spec : specs) {
       for (const auto& [k, v] : spec.extern_symbols) {
@@ -1138,7 +859,7 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       // Also map `__karyo_va_<orig_hex>` for mutual calls? Keep `__karyo_va_*` pointing to
       // original VA (which itself gets detoured to the patched function) or directly to fn_va!
       std::ostringstream kv;
-      kv << "__karyo_va_" << std::hex << specs[i].original_va;
+      kv << intrinsics::kSymVaPrefix.data() << std::hex << specs[i].original_va;
       VA mapped_va = layouts[i].has_shim ? (karyo_va + layouts[i].shim_offset) : fn_va;
       register_global_sym(kv.str(), mapped_va);
     }
@@ -1162,30 +883,30 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         throw std::runtime_error("PEPatcher: unnamed external COFF symbol");
       }
       std::string sname = exp_nm->str();
-      std::string unmangled = demangle_coff_symbol(sname, arch);
+      std::string unmangled = karyo::demangle_coff_symbol(sname, arch).base_name;
       if (sname == "__chkstk" || sname == "_chkstk" || sname == "___chkstk_ms" || sname == "__alloca_probe" ||
           sname == "_alloca_probe" || sname == "_alloca_probe_16" || unmangled == "_chkstk" ||
           unmangled == "_alloca_probe" || unmangled == "_alloca_probe_16") {
-        return karyo_va + chkstk_stub_off;
+        return karyo_va + stubs.chkstk;
       }
-      if (unmangled == "karyo.call_indirect") {
-        return karyo_va + call_ind_stub_off;
-      }
-      static constexpr llvm::StringLiteral kClobberRegPrefix("karyo.intrinsic.clobber_reg");
-      static constexpr llvm::StringLiteral kKaryoIntrPrefix("karyo.intrinsic.");
-      static constexpr llvm::StringLiteral kKaryoX86Prefix("karyo.x86.");
-      if (unmangled == "karyo.jump_indirect" || unmangled == "karyo.intrinsic.unexplored" ||
-          unmangled == "karyo.intrinsic.entry_reg" || unmangled.rfind(kClobberRegPrefix.data(), 0) == 0) {
+      const intrinsics::Kind ikind = intrinsics::classify(unmangled);
+      if (intrinsics::coff_policy(ikind) == intrinsics::CoffPolicy::Reject) {
         throw std::runtime_error("PEPatcher: refusing to patch incomplete COFF object referencing `" + unmangled + "`");
       }
-      if (unmangled == "karyo.intrinsic.fastfail") {
-        return karyo_va + fastfail_stub_off;
+      switch (ikind) {
+        case intrinsics::Kind::CallIndirect:
+          return karyo_va + stubs.call_indirect;
+        case intrinsics::Kind::FastFail:
+          return karyo_va + stubs.fastfail;
+        case intrinsics::Kind::Swi:
+          return karyo_va + stubs.swi;
+        default:
+          break;
       }
-      if (unmangled == "karyo.intrinsic.swi") {
-        return karyo_va + swi_stub_off;
-      }
-      if (unmangled.rfind(kKaryoIntrPrefix.data(), 0) == 0 || unmangled.rfind(kKaryoX86Prefix.data(), 0) == 0) {
-        return karyo_va + intr_stub_off;
+      llvm::StringRef unmangled_ref(unmangled);
+      if (unmangled_ref.starts_with(intrinsics::kIntrinsicPrefix) ||
+          unmangled_ref.starts_with(intrinsics::kX86Prefix)) {
+        return karyo_va + stubs.intr_noop;
       }
       if (auto it = lay.local_sym_offsets.find(sname); it != lay.local_sym_offsets.end()) {
         return karyo_va + it->second;
@@ -1196,13 +917,12 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       if (auto it = global_syms.find(sname); it != global_syms.end()) {
         return it->second;
       }
-      if (auto kva = parse_karyo_va_symbol(sname, arch)) {
+      if (auto kva = karyo::parse_karyo_va_symbol(sname, arch)) {
         return *kva;
       }
       std::string clean = unmangled;
-      static constexpr llvm::StringLiteral kIatPrefix("__karyo_iat_");
-      if (clean.rfind(kIatPrefix.data(), 0) == 0) {
-        clean = clean.substr(kIatPrefix.size());
+      if (auto iat_name = karyo::parse_karyo_iat_symbol(sname, arch)) {
+        clean = *iat_name;
       }
       if (auto it = iat_thunk_offsets.find(clean); it != iat_thunk_offsets.end()) {
         return karyo_va + it->second;
@@ -1211,22 +931,22 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
         return it->second;
       }
       if (clean == "memcpy" || clean == "memmove") {
-        return karyo_va + memcpy_stub_off;
+        return karyo_va + stubs.memcpy_fn;
       }
       if (clean == "memset") {
-        return karyo_va + memset_stub_off;
+        return karyo_va + stubs.memset_fn;
       }
-      if (needs_div_helpers) {
+      if (stubs.has_divmod) {
         if (arch == Arch::X86_64) {
-          if (sname == "__udivti3") return karyo_va + div_helpers_off + 0x31;
-          if (sname == "__umodti3") return karyo_va + div_helpers_off + 0x53;
-          if (sname == "__divti3") return karyo_va + div_helpers_off + 0x75;
-          if (sname == "__modti3") return karyo_va + div_helpers_off + 0xD8;
+          if (sname == "__udivti3") return karyo_va + stubs.udivti3;
+          if (sname == "__umodti3") return karyo_va + stubs.umodti3;
+          if (sname == "__divti3") return karyo_va + stubs.divti3;
+          if (sname == "__modti3") return karyo_va + stubs.modti3;
         } else {
-          if (sname == "__aulldiv" || unmangled == "_aulldiv") return karyo_va + div_helpers_off + 0x26;
-          if (sname == "__aullrem" || unmangled == "_aullrem") return karyo_va + div_helpers_off + 0x46;
-          if (sname == "__alldiv" || unmangled == "_alldiv") return karyo_va + div_helpers_off + 0x6A;
-          if (sname == "__allrem" || unmangled == "_allrem") return karyo_va + div_helpers_off + 0xBA;
+          if (sname == "__aulldiv" || unmangled == "_aulldiv") return karyo_va + stubs.aulldiv;
+          if (sname == "__aullrem" || unmangled == "_aullrem") return karyo_va + stubs.aullrem;
+          if (sname == "__alldiv" || unmangled == "_alldiv") return karyo_va + stubs.alldiv;
+          if (sname == "__allrem" || unmangled == "_allrem") return karyo_va + stubs.allrem;
         }
       }
       throw std::runtime_error("PEPatcher: unresolved external symbol '" + sname + "'");

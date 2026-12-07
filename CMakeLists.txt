@@ -65,8 +65,10 @@ add_subdirectory(third_party/cobra)
 add_library(karyo_core STATIC
   src/overlay.cpp
   src/pe_image.cpp
+  src/pe_runtime_stubs.cpp
   src/pe_patcher.cpp
   src/iat_binding.cpp
+  src/coff_symbols.cpp
   src/disasm.cpp
   src/func_summary.cpp
   src/win32_abi_db.cpp

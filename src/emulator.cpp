@@ -1,3 +1,4 @@
+#include <karyo/coff_symbols.hpp>
 #include <karyo/disasm.hpp>
 #include <karyo/emulator.hpp>
 #include <karyo/win32_abi_db.hpp>
@@ -297,19 +298,16 @@ void code_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_dat
     uint8_t insn_bytes[16] = {0};
     size_t fetch_sz = std::min<size_t>(size > 0 ? size : 15, sizeof(insn_bytes));
     if (uc_mem_read(uc, address, insn_bytes, fetch_sz) == KARYO_UC_ERR_OK) {
-      bool is_indirect_branch = false;
-      size_t idx = 0;
-      if (fetch_sz > 0 && (insn_bytes[0] & 0xF0) == 0x40) {
-        idx = 1;
-      }
-      if (idx < fetch_sz) {
-        if (insn_bytes[idx] == 0xFF && (idx + 1 < fetch_sz)) {
-          uint8_t modrm = insn_bytes[idx + 1];
-          uint8_t reg_field = (modrm >> 3) & 0x07;
-          if (reg_field == 4 || reg_field == 2) {
+      ZydisDecodedInstruction zinsn;
+      ZydisDecodedOperand zops[ZYDIS_MAX_OPERAND_COUNT];
+      if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&ctx->zydis_dec, insn_bytes, fetch_sz, &zinsn, zops))) {
+        bool is_indirect_branch = false;
+        if (zinsn.mnemonic == ZYDIS_MNEMONIC_JMP || zinsn.mnemonic == ZYDIS_MNEMONIC_CALL) {
+          if (zinsn.operand_count_visible >= 1 &&
+              (zops[0].type == ZYDIS_OPERAND_TYPE_REGISTER || zops[0].type == ZYDIS_OPERAND_TYPE_MEMORY)) {
             is_indirect_branch = true;
           }
-        } else if (insn_bytes[idx] == 0xC3) {
+        } else if (zinsn.mnemonic == ZYDIS_MNEMONIC_RET) {
           uint64_t rsp_val = 0;
           int esp_reg = (ctx->arch == Arch::X86_64) ? KARYO_UC_REG_RSP : KARYO_UC_REG_ESP;
           if (uc_reg_read(uc, esp_reg, &rsp_val) == KARYO_UC_ERR_OK) {
@@ -322,10 +320,10 @@ void code_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_dat
             }
           }
         }
-      }
 
-      if (is_indirect_branch) {
-        ++ctx->indirect_jumps_seen;
+        if (is_indirect_branch) {
+          ++ctx->indirect_jumps_seen;
+        }
       }
     }
   }
@@ -334,26 +332,10 @@ void code_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_dat
 }  // namespace
 
 uint32_t win32_stdcall_pop_bytes(const std::string& raw_name) {
-  std::string name = raw_name;
-  // Strip optional @N stdcall suffix if decorated
-  if (auto at = name.rfind('@'); at != std::string::npos && at > 0 && at + 1 < name.size()) {
-    bool all_digits = true;
-    for (size_t i = at + 1; i < name.size(); ++i) {
-      if (name[i] < '0' || name[i] > '9') {
-        all_digits = false;
-        break;
-      }
-    }
-    if (all_digits) {
-      try {
-        unsigned long val = std::stoul(name.substr(at + 1));
-        if (val <= 0xFFFFul) return static_cast<uint32_t>(val);
-      } catch (...) {
-        return 0;
-      }
-    }
+  if (auto stack_bytes = demangle_coff_symbol(raw_name, Arch::X86).stack_bytes) {
+    return *stack_bytes;
   }
-  if (auto sig = lookup_win32_api(name)) {
+  if (auto sig = lookup_win32_api(raw_name)) {
     return sig->x86_stdcall_pop_bytes();
   }
   return 0;

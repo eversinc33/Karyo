@@ -1,3 +1,4 @@
+#include <karyo/coff_symbols.hpp>
 #include <karyo/win32_abi_db.hpp>
 
 #include <string>
@@ -6,15 +7,6 @@
 namespace karyo {
 
 namespace {
-
-std::string_view normalize_api_name(std::string_view name) {
-  if (name.starts_with("__imp_")) name.remove_prefix(6);
-  if (name.starts_with("_")) name.remove_prefix(1);
-  if (auto at = name.rfind('@'); at != std::string_view::npos && at > 0) {
-    name = name.substr(0, at);
-  }
-  return name;
-}
 
 const std::unordered_map<std::string_view, Win32ApiSig>& api_table() {
   static const std::unordered_map<std::string_view, Win32ApiSig> kTable = {
@@ -146,7 +138,7 @@ const std::unordered_map<std::string_view, Win32ApiSig>& api_table() {
 }  // namespace
 
 std::optional<Win32ApiSig> lookup_win32_api(std::string_view raw_name) {
-  std::string_view norm = normalize_api_name(raw_name);
+  const std::string norm = demangle_coff_symbol(raw_name, Arch::X86).base_name;
   const auto& tbl = api_table();
   if (auto it = tbl.find(norm); it != tbl.end()) {
     return it->second;
