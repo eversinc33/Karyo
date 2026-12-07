@@ -6,7 +6,9 @@
 #include <llvm/IR/Value.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -227,11 +229,27 @@ struct EvalVal {
   llvm::APInt lane1{64, 0};
 };
 
+constexpr uint32_t kNoPhiBlockChoice = std::numeric_limits<uint32_t>::max();
+constexpr uint32_t kMaxPhiPreds = 8;
+
+struct PhiBlockChoice {
+  const llvm::BasicBlock* bb = nullptr;
+  std::vector<const llvm::BasicBlock*> preds;
+};
+
+struct PhiNodeInfo {
+  uint32_t block_choice_idx = kNoPhiBlockChoice;
+  std::vector<const llvm::Value*> incoming;
+};
+
 struct BooleanConePlan {
   DomainCertainty certainty = DomainCertainty::NotProven;
   std::vector<const llvm::Value*> topo;
   std::unordered_map<const llvm::Value*, uint32_t> leaf_bit;
   std::vector<const llvm::Value*> leaves;
+  std::vector<PhiBlockChoice> phi_blocks;
+  std::unordered_map<const llvm::PHINode*, PhiNodeInfo> phi_nodes;
+  uint64_t total_assignments = 1;
 
   bool is_proven() const { return certainty == DomainCertainty::Proven; }
 };
@@ -242,6 +260,7 @@ BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_0
   unsigned root_bw = root->getType()->getIntegerBitWidth();
   if (root_bw == 0 || root_bw > kMaxEvalBits) return plan;
   max_leaves = std::min<uint32_t>(max_leaves, 14u);
+  const uint64_t max_assignments = uint64_t{1} << max_leaves;
 
   BooleanClassifier bool_classifier;
   bool saw_cycle = false;
@@ -254,10 +273,45 @@ BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_0
     return c == DomainCertainty::Proven;
   };
 
+  // Pre-scan PHIs per BasicBlock in the cone so boolean PHIs sharing a block with
+  // other cone PHIs expand in lockstep instead of becoming independent 0/1 leaves.
+  std::unordered_map<const llvm::BasicBlock*, uint32_t> cone_phi_count;
+  {
+    std::unordered_set<const llvm::Value*> scan_seen;
+    std::vector<const llvm::Value*> scan_stack;
+    scan_stack.push_back(root);
+    constexpr size_t kMaxScanNodes = 512;
+    while (!scan_stack.empty() && scan_seen.size() < kMaxScanNodes) {
+      const llvm::Value* v = scan_stack.back();
+      scan_stack.pop_back();
+      if (!v || !scan_seen.insert(v).second) continue;
+      bool iv = false;
+      unsigned eb = 0;
+      if (!is_supported_cone_type(v->getType(), iv, eb)) continue;
+      if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+        cone_phi_count[phi->getParent()] += 1;
+        for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+          scan_stack.push_back(phi->getIncomingValue(i));
+        }
+      } else if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
+        if (llvm::isa<llvm::BinaryOperator>(inst) || llvm::isa<llvm::SelectInst>(inst) ||
+            llvm::isa<llvm::CastInst>(inst) || llvm::isa<llvm::ICmpInst>(inst) ||
+            llvm::isa<llvm::ExtractElementInst>(inst) || llvm::isa<llvm::InsertElementInst>(inst) ||
+            llvm::isa<llvm::ShuffleVectorInst>(inst)) {
+          for (const llvm::Value* op : inst->operands()) {
+            scan_stack.push_back(op);
+          }
+        }
+      }
+    }
+  }
+
   std::unordered_set<const llvm::Value*> visited;
   std::unordered_set<const llvm::Value*> active;
   std::unordered_map<const llvm::Value*, uint32_t> key_to_bit;
   std::vector<const llvm::Value*> leaf_nodes;
+  std::unordered_map<const llvm::BasicBlock*, uint32_t> bb_to_choice_idx;
+  std::vector<const llvm::PHINode*> phi_node_order;
 
   auto canonical_bool_key = [](const llvm::Value* v) -> const llvm::Value* {
     while (v) {
@@ -292,28 +346,52 @@ BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_0
       leaf_nodes.push_back(v);
       return true;
     }
-    if (plan.leaves.size() >= max_leaves) return false;
+    if (plan.leaves.size() >= max_leaves || plan.total_assignments > max_assignments / 2) return false;
     uint32_t bit = static_cast<uint32_t>(plan.leaves.size());
     key_to_bit[key] = bit;
     plan.leaves.push_back(key);
     plan.leaf_bit[v] = bit;
     leaf_nodes.push_back(v);
+    plan.total_assignments *= 2;
     return true;
   };
 
-  auto rollback = [&](size_t saved_topo, size_t saved_leaves, size_t saved_leaf_nodes) {
-    for (size_t i = saved_topo; i < plan.topo.size(); ++i) {
+  struct SaveState {
+    size_t topo = 0;
+    size_t leaves = 0;
+    size_t leaf_nodes = 0;
+    size_t phi_blocks = 0;
+    size_t phi_nodes = 0;
+    uint64_t total_assignments = 1;
+  };
+
+  auto save = [&]() -> SaveState {
+    return {plan.topo.size(),       plan.leaves.size(),    leaf_nodes.size(),
+            plan.phi_blocks.size(), phi_node_order.size(), plan.total_assignments};
+  };
+
+  auto rollback = [&](const SaveState& st) {
+    for (size_t i = st.topo; i < plan.topo.size(); ++i) {
       visited.erase(plan.topo[i]);
     }
-    plan.topo.resize(saved_topo);
-    for (size_t i = saved_leaf_nodes; i < leaf_nodes.size(); ++i) {
+    plan.topo.resize(st.topo);
+    for (size_t i = st.leaf_nodes; i < leaf_nodes.size(); ++i) {
       plan.leaf_bit.erase(leaf_nodes[i]);
     }
-    leaf_nodes.resize(saved_leaf_nodes);
-    for (size_t i = saved_leaves; i < plan.leaves.size(); ++i) {
+    leaf_nodes.resize(st.leaf_nodes);
+    for (size_t i = st.leaves; i < plan.leaves.size(); ++i) {
       key_to_bit.erase(plan.leaves[i]);
     }
-    plan.leaves.resize(saved_leaves);
+    plan.leaves.resize(st.leaves);
+    for (size_t i = st.phi_nodes; i < phi_node_order.size(); ++i) {
+      plan.phi_nodes.erase(phi_node_order[i]);
+    }
+    phi_node_order.resize(st.phi_nodes);
+    for (size_t i = st.phi_blocks; i < plan.phi_blocks.size(); ++i) {
+      bb_to_choice_idx.erase(plan.phi_blocks[i].bb);
+    }
+    plan.phi_blocks.resize(st.phi_blocks);
+    plan.total_assignments = st.total_assignments;
   };
 
   std::function<bool(const llvm::Value*)> collect = [&](const llvm::Value* cur) -> bool {
@@ -331,22 +409,134 @@ BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_0
     if (llvm::isa<llvm::ConstantInt>(cur) || llvm::isa<llvm::ConstantDataVector>(cur) ||
         llvm::isa<llvm::ConstantVector>(cur) || llvm::isa<llvm::ConstantAggregateZero>(cur)) {
       ok = true;
+    } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(cur)) {
+      const bool phi_is_bool = !is_vec && is_proven_01(cur);
+      const bool correlated_block =
+          bb_to_choice_idx.contains(phi->getParent()) || cone_phi_count[phi->getParent()] >= 2;
+      const bool try_structural = !phi_is_bool || correlated_block;
+      if (try_structural && phi->getNumIncomingValues() > 0) {
+        SaveState saved = save();
+        bool saved_saw_cycle = saw_cycle;
+        const llvm::BasicBlock* bb = phi->getParent();
+
+        std::vector<const llvm::BasicBlock*> distinct_preds;
+        std::unordered_map<const llvm::BasicBlock*, const llvm::Value*> pred_to_val;
+        bool edges_ok = true;
+        for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+          const llvm::BasicBlock* pb = phi->getIncomingBlock(i);
+          const llvm::Value* iv = phi->getIncomingValue(i);
+          if (!pb || !iv) {
+            edges_ok = false;
+            break;
+          }
+          auto [it, inserted] = pred_to_val.emplace(pb, iv);
+          if (inserted) {
+            distinct_preds.push_back(pb);
+          } else if (it->second != iv) {
+            edges_ok = false;
+            break;
+          }
+        }
+
+        if (edges_ok && !distinct_preds.empty()) {
+          PhiNodeInfo info;
+          bool all_same = true;
+          const llvm::Value* first_val = pred_to_val.at(distinct_preds[0]);
+          for (size_t i = 1; i < distinct_preds.size(); ++i) {
+            if (pred_to_val.at(distinct_preds[i]) != first_val) {
+              all_same = false;
+              break;
+            }
+          }
+
+          if (distinct_preds.size() == 1 || all_same) {
+            info.block_choice_idx = kNoPhiBlockChoice;
+            info.incoming.push_back(first_val);
+            if (collect(first_val)) {
+              plan.phi_nodes.emplace(phi, std::move(info));
+              phi_node_order.push_back(phi);
+              ok = true;
+            }
+          } else if (distinct_preds.size() <= kMaxPhiPreds) {
+            uint32_t choice_idx = kNoPhiBlockChoice;
+            bool choice_ok = true;
+            if (auto bbit = bb_to_choice_idx.find(bb); bbit != bb_to_choice_idx.end()) {
+              choice_idx = bbit->second;
+              const auto& canon_preds = plan.phi_blocks[choice_idx].preds;
+              if (canon_preds.size() != distinct_preds.size()) {
+                choice_ok = false;
+              } else {
+                info.incoming.reserve(canon_preds.size());
+                for (const llvm::BasicBlock* cp : canon_preds) {
+                  auto vit = pred_to_val.find(cp);
+                  if (vit == pred_to_val.end()) {
+                    choice_ok = false;
+                    break;
+                  }
+                  info.incoming.push_back(vit->second);
+                }
+              }
+            } else {
+              const uint64_t m = distinct_preds.size();
+              if (plan.total_assignments <= max_assignments / m) {
+                choice_idx = static_cast<uint32_t>(plan.phi_blocks.size());
+                bb_to_choice_idx[bb] = choice_idx;
+                plan.phi_blocks.push_back(PhiBlockChoice{bb, distinct_preds});
+                plan.total_assignments *= m;
+                info.incoming.reserve(distinct_preds.size());
+                for (const llvm::BasicBlock* cp : distinct_preds) {
+                  info.incoming.push_back(pred_to_val.at(cp));
+                }
+              } else {
+                choice_ok = false;
+              }
+            }
+
+            if (choice_ok) {
+              bool inc_ok = true;
+              for (const llvm::Value* iv : info.incoming) {
+                if (!collect(iv)) {
+                  inc_ok = false;
+                  break;
+                }
+              }
+              if (inc_ok) {
+                info.block_choice_idx = choice_idx;
+                plan.phi_nodes.emplace(phi, std::move(info));
+                phi_node_order.push_back(phi);
+                ok = true;
+              }
+            }
+          }
+        }
+
+        if (!ok) {
+          rollback(saved);
+          if (!is_vec && (!strict_01 || phi_is_bool) && register_leaf(cur)) {
+            saw_cycle = saved_saw_cycle;
+            ok = true;
+          }
+        }
+      } else if (!is_vec && (!strict_01 || phi_is_bool)) {
+        ok = register_leaf(cur);
+      }
     } else if (!is_vec &&
-               (llvm::isa<llvm::PHINode>(cur) || llvm::isa<llvm::Argument>(cur) || llvm::isa<llvm::LoadInst>(cur) ||
-                llvm::isa<llvm::CallBase>(cur)) &&
+               (llvm::isa<llvm::Argument>(cur) || llvm::isa<llvm::LoadInst>(cur) || llvm::isa<llvm::CallBase>(cur)) &&
                is_proven_01(cur)) {
       ok = register_leaf(cur);
     } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(cur)) {
       if (!is_vec) {
         if (ic->getOperand(0)->getType()->isIntegerTy()) {
-          size_t saved_leaves = plan.leaves.size();
-          size_t saved_leaf_nodes = leaf_nodes.size();
-          size_t saved_topo = plan.topo.size();
+          SaveState saved = save();
+          bool saved_saw_cycle = saw_cycle;
           if (collect(ic->getOperand(0)) && collect(ic->getOperand(1))) {
             ok = true;
           } else {
-            rollback(saved_topo, saved_leaves, saved_leaf_nodes);
-            ok = register_leaf(cur);
+            rollback(saved);
+            if (register_leaf(cur)) {
+              saw_cycle = saved_saw_cycle;
+              ok = true;
+            }
           }
         } else {
           ok = register_leaf(cur);
@@ -357,42 +547,42 @@ BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_0
       if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Mul ||
           opc == llvm::Instruction::And || opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor ||
           opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr || opc == llvm::Instruction::AShr) {
-        size_t saved_leaves = plan.leaves.size();
-        size_t saved_leaf_nodes = leaf_nodes.size();
-        size_t saved_topo = plan.topo.size();
+        SaveState saved = save();
+        bool saved_saw_cycle = saw_cycle;
         if (collect(bo->getOperand(0)) && collect(bo->getOperand(1))) {
           ok = true;
         } else {
-          rollback(saved_topo, saved_leaves, saved_leaf_nodes);
-          if (!is_vec && is_proven_01(cur)) {
-            ok = register_leaf(cur);
+          rollback(saved);
+          if (!is_vec && is_proven_01(cur) && register_leaf(cur)) {
+            saw_cycle = saved_saw_cycle;
+            ok = true;
           }
         }
       }
     } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
-      size_t saved_leaves = plan.leaves.size();
-      size_t saved_leaf_nodes = leaf_nodes.size();
-      size_t saved_topo = plan.topo.size();
+      SaveState saved = save();
+      bool saved_saw_cycle = saw_cycle;
       if (collect(sel->getCondition()) && collect(sel->getTrueValue()) && collect(sel->getFalseValue())) {
         ok = true;
       } else {
-        rollback(saved_topo, saved_leaves, saved_leaf_nodes);
-        if (!is_vec && is_proven_01(cur)) {
-          ok = register_leaf(cur);
+        rollback(saved);
+        if (!is_vec && is_proven_01(cur) && register_leaf(cur)) {
+          saw_cycle = saved_saw_cycle;
+          ok = true;
         }
       }
     } else if (auto* ci_cast = llvm::dyn_cast<llvm::CastInst>(cur)) {
       auto opc = ci_cast->getOpcode();
       if (opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt || opc == llvm::Instruction::Trunc) {
-        size_t saved_leaves = plan.leaves.size();
-        size_t saved_leaf_nodes = leaf_nodes.size();
-        size_t saved_topo = plan.topo.size();
+        SaveState saved = save();
+        bool saved_saw_cycle = saw_cycle;
         if (collect(ci_cast->getOperand(0))) {
           ok = true;
         } else {
-          rollback(saved_topo, saved_leaves, saved_leaf_nodes);
-          if (!is_vec && is_proven_01(cur)) {
-            ok = register_leaf(cur);
+          rollback(saved);
+          if (!is_vec && is_proven_01(cur) && register_leaf(cur)) {
+            saw_cycle = saved_saw_cycle;
+            ok = true;
           }
         }
       }
@@ -431,8 +621,19 @@ BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_0
   return plan;
 }
 
-void eval_cone_assignment(const BooleanConePlan& plan, uint32_t mask,
+void eval_cone_assignment(const BooleanConePlan& plan, uint64_t assign_idx, std::vector<uint32_t>& phi_choices,
                           std::unordered_map<const llvm::Value*, EvalVal>& env, bool* saw_overshift = nullptr) {
+  const uint32_t k = static_cast<uint32_t>(plan.leaves.size());
+  uint64_t rem = assign_idx;
+  const uint32_t leaf_mask = (k == 0) ? 0u : static_cast<uint32_t>(rem & ((uint64_t{1} << k) - 1));
+  rem >>= k;
+  phi_choices.resize(plan.phi_blocks.size());
+  for (size_t p = 0; p < plan.phi_blocks.size(); ++p) {
+    const uint64_t m = plan.phi_blocks[p].preds.size();
+    phi_choices[p] = static_cast<uint32_t>(rem % m);
+    rem /= m;
+  }
+
   env.clear();
   for (const llvm::Value* cur : plan.topo) {
     bool is_vec = false;
@@ -443,8 +644,12 @@ void eval_cone_assignment(const BooleanConePlan& plan, uint32_t mask,
     ev.elem_bits = bw;
 
     if (auto lit = plan.leaf_bit.find(cur); lit != plan.leaf_bit.end()) {
-      uint64_t bit = (mask >> lit->second) & 1u;
+      uint64_t bit = (leaf_mask >> lit->second) & 1u;
       ev.lane0 = llvm::APInt(bw, bit);
+    } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(cur)) {
+      const PhiNodeInfo& pinfo = plan.phi_nodes.at(phi);
+      uint32_t cidx = (pinfo.block_choice_idx == kNoPhiBlockChoice) ? 0u : phi_choices[pinfo.block_choice_idx];
+      ev = env.at(pinfo.incoming[cidx]);
     } else if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
       ev.lane0 = ci->getValue();
     } else if (llvm::isa<llvm::ConstantAggregateZero>(cur)) {
@@ -567,14 +772,15 @@ FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_
     }
   }
 
-  const uint32_t num_assignments = 1u << plan.leaves.size();
-  out.values.reserve(num_assignments);
+  const uint64_t num_assignments = plan.total_assignments;
+  out.values.reserve(static_cast<size_t>(num_assignments));
+  std::vector<uint32_t> phi_choices;
   std::unordered_map<const llvm::Value*, EvalVal> env;
   env.reserve(plan.topo.size() * 2);
   bool saw_overshift = false;
 
-  for (uint32_t mask = 0; mask < num_assignments; ++mask) {
-    eval_cone_assignment(plan, mask, env, reject_undef_poison_freeze ? &saw_overshift : nullptr);
+  for (uint64_t idx = 0; idx < num_assignments; ++idx) {
+    eval_cone_assignment(plan, idx, phi_choices, env, reject_undef_poison_freeze ? &saw_overshift : nullptr);
     if (saw_overshift) {
       out.values.clear();
       return out;
@@ -634,13 +840,14 @@ BooleanConeImplications analyze_boolean_cone_implications(
     rb.values.resize(scalar_nodes.size());
   }
 
-  const uint32_t num_assignments = 1u << plan.leaves.size();
+  const uint64_t num_assignments = plan.total_assignments;
+  std::vector<uint32_t> phi_choices;
   std::unordered_map<const llvm::Value*, EvalVal> env;
   env.reserve(plan.topo.size() * 2);
   bool saw_overshift = false;
 
-  for (uint32_t mask = 0; mask < num_assignments; ++mask) {
-    eval_cone_assignment(plan, mask, env, &saw_overshift);
+  for (uint64_t idx = 0; idx < num_assignments; ++idx) {
+    eval_cone_assignment(plan, idx, phi_choices, env, &saw_overshift);
     if (saw_overshift) {
       return out;
     }

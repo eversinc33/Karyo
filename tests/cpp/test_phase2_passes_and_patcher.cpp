@@ -1715,3 +1715,90 @@ entry:
       bad, 2, [](const llvm::APInt& v) -> int32_t { return v.getZExtValue() == 10 ? 0 : 1; });
   EXPECT_FALSE(bad_impl.is_proven());
 }
+
+TEST(Phase2PassesTest, BooleanConeLockstepSameBlockPhisAndCycleFailClosed) {
+  const char* ir = R"(
+define i64 @lockstep_phi_cone(i1 %branch_cond, i1 %a_cond, i1 %loop_cond) {
+entry:
+  br i1 %branch_cond, label %pred_a, label %pred_b
+
+pred_a:
+  br label %merge
+
+pred_b:
+  br label %merge
+
+merge:
+  ; Same-block PHIs with deliberately reversed predecessor order across PHIs:
+  ;   pred_a: sel(%a_cond, 100, 200) + 1000 => {1100, 1200}
+  ;   pred_b: sel(false, 9999, 0)    + 3000 => {3000}
+  ; Cross-edge phantom (pred_b with %p_cond=true -> 12999, or pred_a+3000 -> 3100/3200) must NOT appear.
+  %p_cond = phi i1  [ %a_cond, %pred_a ], [ false, %pred_b ]
+  %p_t    = phi i64 [ 9999, %pred_b ],    [ 100, %pred_a ]
+  %p_f    = phi i64 [ 200, %pred_a ],     [ 0, %pred_b ]
+  %p_base = phi i64 [ 3000, %pred_b ],    [ 1000, %pred_a ]
+  %sel    = select i1 %p_cond, i64 %p_t, i64 %p_f
+  %root   = add i64 %sel, %p_base
+  br label %loop
+
+loop:
+  %cyc = phi i64 [ 10, %merge ], [ %cyc_next, %loop ]
+  %cyc_next = add i64 %cyc, 1
+  br i1 %loop_cond, label %loop, label %exit
+
+exit:
+  ret i64 %root
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  llvm::Function* F = mod->module().getFunction("lockstep_phi_cone");
+  ASSERT_NE(F, nullptr);
+  auto find_val = [&](const char* name) -> llvm::Value* {
+    for (auto& BB : *F) {
+      for (auto& I : BB) {
+        if (I.getName() == name) return &I;
+      }
+    }
+    return nullptr;
+  };
+
+  llvm::Value* root = find_val("root");
+  llvm::Value* p_cond = find_val("p_cond");
+  llvm::Value* p_base = find_val("p_base");
+  llvm::Value* cyc = find_val("cyc");
+  ASSERT_TRUE(root && p_cond && p_base && cyc);
+
+  auto cone = karyo::eval_boolean_cone(root, /*strict_01=*/true, /*max_leaves=*/14, /*max_targets=*/16,
+                                       /*reject_undef_poison_freeze=*/true);
+  ASSERT_TRUE(cone.is_proven());
+  ASSERT_EQ(cone.values.size(), 3u);
+  EXPECT_EQ(cone.values[0].getZExtValue(), 1100u);
+  EXPECT_EQ(cone.values[1].getZExtValue(), 1200u);
+  EXPECT_EQ(cone.values[2].getZExtValue(), 3000u);
+
+  // Bucket 0 -> 1100, Bucket 1 -> 1200, Bucket 2 (default) -> everything else (must imply root=3000, p_cond=0,
+  // p_base=3000).
+  auto impl = karyo::analyze_boolean_cone_implications(root, 3, [](const llvm::APInt& v) -> int32_t {
+    uint64_t x = v.getZExtValue();
+    if (x == 1100) return 0;
+    if (x == 1200) return 1;
+    return 2;
+  });
+  ASSERT_TRUE(impl.is_proven());
+  auto find_const = [](const karyo::BooleanConeBucket& b, const llvm::Value* v) -> std::optional<uint64_t> {
+    for (const auto& [val, ap] : b.implied_consts) {
+      if (val == v) return ap.getZExtValue();
+    }
+    return std::nullopt;
+  };
+  ASSERT_TRUE(impl.buckets[2].reachable);
+  EXPECT_EQ(find_const(impl.buckets[2], root), 3000u);
+  EXPECT_EQ(find_const(impl.buckets[2], p_cond), 0u);
+  EXPECT_EQ(find_const(impl.buckets[2], p_base), 3000u);
+
+  // Cyclic non-boolean PHI must fail closed with CycleAssumed.
+  auto cyc_cone = karyo::eval_boolean_cone(cyc, /*strict_01=*/true);
+  EXPECT_FALSE(cyc_cone.is_proven());
+  EXPECT_EQ(cyc_cone.certainty, karyo::DomainCertainty::CycleAssumed);
+}

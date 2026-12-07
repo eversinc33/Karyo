@@ -70,8 +70,8 @@ bool has_undef_poison_or_freeze(const llvm::Value* root);
 /// `Proven` only when completely acyclic and proven, and `NotProven` otherwise.
 DomainCertainty is_provably_boolean(const llvm::Value* v);
 
-/// Exact lockstep boolean-domain cone evaluator over `{0, 1}` leaves (scalar & `<2 x iN>`),
-/// supporting integer bitwidths up to 128 bits via `llvm::APInt`.
+/// Exact lockstep boolean-domain cone evaluator over `{0, 1}` leaves (scalar & `<2 x iN>`) and
+/// lockstep same-block `PHINode`s, supporting integer bitwidths up to 128 bits via `llvm::APInt`.
 FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01 = true, uint32_t max_leaves = 14,
                                 uint32_t max_targets = 0, bool reject_undef_poison_freeze = false);
 
