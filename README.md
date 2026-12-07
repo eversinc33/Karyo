@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.png" alt="KARYO Logo" style="width: 400px">
+  <img src="docs/logo.png" alt="KARYO Logo" style="width: 300px">
   <h1 align="center">Karyo</h1>
   <p align="center">Agent-first binary lifter and deobfuscation/devirtualization framework</p>
 </p>
