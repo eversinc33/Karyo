@@ -1,6 +1,9 @@
 #include <karyo/llvm_passes.hpp>
 
+#include <llvm/ADT/SCCIterator.h>
 #include <llvm/Analysis/PostDominators.h>
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -63,6 +66,10 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
         } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
           if (seen.insert(bc).second) work.push_back(bc);
         } else if (auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastInst>(usr)) {
+          if (asc->getSrcAddressSpace() != asc->getDestAddressSpace()) {
+            escapes = true;
+            break;
+          }
           if (seen.insert(asc).second) work.push_back(asc);
         } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(usr)) {
           if (u.getOperandNo() == 0) {
@@ -115,7 +122,7 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
   // Ensure any PHI/Select merging a non-escaping alloca pointer with an external/escaping
   // pointer conservatively promotes those allocas back to escaping.
   auto is_known_unescaped_ptr = [&](llvm::Value* v) -> bool {
-    if (llvm::isa<llvm::ConstantPointerNull>(v) || llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v)) {
+    if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v)) {
       return true;
     }
     auto it = val_allocas.find(v);
@@ -212,6 +219,15 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
     return true;
   };
 
+  for (auto scc_it = llvm::scc_begin(&F); !scc_it.isAtEnd(); ++scc_it) {
+    const std::vector<llvm::BasicBlock*>& scc = *scc_it;
+    if (scc.size() > 1 || scc_it.hasCycle()) {
+      for (llvm::BasicBlock* scc_bb : scc) {
+        mark_live(scc_bb->getTerminator());
+      }
+    }
+  }
+
   for (llvm::BasicBlock& BB : F) {
     if (!PDT.getNode(&BB)) {
       // Conservatively preserve blocks that may not reach any exit (potential infinite loops).
@@ -219,14 +235,18 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
     }
     for (llvm::Instruction& I : BB) {
       if (llvm::isa<llvm::ReturnInst>(&I) || llvm::isa<llvm::ResumeInst>(&I) || llvm::isa<llvm::UnreachableInst>(&I) ||
-          llvm::isa<llvm::IndirectBrInst>(&I) || llvm::isa<llvm::InvokeInst>(&I)) {
+          llvm::isa<llvm::IndirectBrInst>(&I) || llvm::isa<llvm::InvokeInst>(&I) || llvm::isa<llvm::CallBrInst>(&I) ||
+          llvm::isa<llvm::CatchSwitchInst>(&I) || llvm::isa<llvm::CatchReturnInst>(&I) ||
+          llvm::isa<llvm::CleanupReturnInst>(&I) || llvm::isa<llvm::VAArgInst>(&I) ||
+          llvm::isa<llvm::AtomicRMWInst>(&I) || llvm::isa<llvm::AtomicCmpXchgInst>(&I) ||
+          llvm::isa<llvm::FenceInst>(&I)) {
         mark_live(&I);
       } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
         if (st->isVolatile() || st->isAtomic() || !is_unescaped_only(st)) {
           mark_live(st);
         }
       } else if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-        if (ld->isVolatile() || ld->isAtomic()) {
+        if (ld->isVolatile() || ld->isAtomic() || !is_unescaped_only(ld)) {
           mark_live(ld);
         }
       } else if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
@@ -234,8 +254,13 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
         if (auto* ms = llvm::dyn_cast<llvm::MemSetInst>(cb); ms && !ms->isVolatile() && is_unescaped_only(ms)) {
           continue;
         }
-        if (!cb->doesNotAccessMemory()) {
+        if (!cb->doesNotAccessMemory() || !cb->willReturn() || !cb->doesNotThrow()) {
           mark_live(cb);
+        }
+      } else if (!llvm::isa<llvm::PHINode>(&I) && !llvm::isa<llvm::AllocaInst>(&I) &&
+                 !llvm::isa<llvm::BranchInst>(&I) && !llvm::isa<llvm::SwitchInst>(&I)) {
+        if (!llvm::isSafeToSpeculativelyExecute(&I)) {
+          mark_live(&I);
         }
       }
     }
@@ -282,7 +307,8 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
     }
   }
 
-  // 4. Eliminate every unescaped alloca never reached by any live root.
+  // 4. Eliminate every unescaped alloca never reached by any live root, verifying that
+  //    the transitive forward user closure of its loads contains no live/side-effecting users.
   std::unordered_set<llvm::AllocaInst*> dead_allocas;
   for (llvm::AllocaInst* a : unescaped) {
     if (!live_allocas.contains(a)) {
@@ -291,49 +317,145 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
   }
   if (dead_allocas.empty()) return 0;
 
-  uint32_t changes = 0;
-  std::vector<llvm::Instruction*> to_erase;
-  for (llvm::BasicBlock& BB : F) {
-    for (llvm::Instruction& I : BB) {
-      auto it = access_allocas.find(&I);
-      if (it == access_allocas.end() || it->second.empty()) continue;
-      bool all_dead = true;
-      for (llvm::AllocaInst* a : it->second) {
-        if (!dead_allocas.contains(a)) {
-          all_dead = false;
-          break;
+  auto is_all_dead_access = [&](llvm::Instruction* acc) -> bool {
+    auto it = access_allocas.find(acc);
+    if (it == access_allocas.end() || it->second.empty()) return false;
+    for (llvm::AllocaInst* a : it->second) {
+      if (!dead_allocas.contains(a)) return false;
+    }
+    return true;
+  };
+
+  bool changed_dead = true;
+  while (changed_dead && !dead_allocas.empty()) {
+    changed_dead = false;
+    std::vector<llvm::AllocaInst*> spare;
+    for (llvm::AllocaInst* a : dead_allocas) {
+      std::deque<llvm::Instruction*> fq;
+      std::unordered_set<llvm::Instruction*> fseen;
+      for (llvm::BasicBlock& BB : F) {
+        for (llvm::Instruction& I : BB) {
+          if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+            auto it = access_allocas.find(ld);
+            if (it != access_allocas.end() && it->second.contains(a)) {
+              if (fseen.insert(ld).second) fq.push_back(ld);
+            }
+          }
         }
       }
-      if (!all_dead) continue;
-      if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-        if (!ld->use_empty()) {
-          ld->replaceAllUsesWith(llvm::Constant::getNullValue(ld->getType()));
+      bool unsafe = false;
+      while (!fq.empty() && !unsafe) {
+        llvm::Instruction* cur = fq.front();
+        fq.pop_front();
+        if (live_insts.contains(cur)) {
+          unsafe = true;
+          break;
         }
-        to_erase.push_back(ld);
+        if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(cur)) {
+          if (!is_all_dead_access(ld)) {
+            unsafe = true;
+            break;
+          }
+        } else if (cur->mayHaveSideEffects() || cur->isTerminator() ||
+                   (!llvm::isa<llvm::PHINode>(cur) && !llvm::isSafeToSpeculativelyExecute(cur))) {
+          unsafe = true;
+          break;
+        }
+        for (llvm::User* u : cur->users()) {
+          auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
+          if (!ui) {
+            unsafe = true;
+            break;
+          }
+          if (fseen.insert(ui).second) {
+            fq.push_back(ui);
+          }
+        }
+      }
+      if (unsafe) {
+        spare.push_back(a);
+      }
+    }
+    for (llvm::AllocaInst* a : spare) {
+      dead_allocas.erase(a);
+      changed_dead = true;
+    }
+  }
+  if (dead_allocas.empty()) return 0;
+
+  uint32_t changes = 0;
+  std::unordered_set<llvm::Instruction*> dead_closure;
+  std::deque<llvm::Instruction*> cq;
+  std::vector<llvm::Instruction*> to_erase_mem;
+  for (llvm::BasicBlock& BB : F) {
+    for (llvm::Instruction& I : BB) {
+      if (!is_all_dead_access(&I)) continue;
+      if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        if (dead_closure.insert(ld).second) cq.push_back(ld);
       } else if (llvm::isa<llvm::StoreInst>(&I) || llvm::isa<llvm::MemSetInst>(&I) || is_lifetime_intrinsic(&I)) {
-        to_erase.push_back(&I);
+        to_erase_mem.push_back(&I);
+      }
+    }
+  }
+  while (!cq.empty()) {
+    llvm::Instruction* cur = cq.front();
+    cq.pop_front();
+    for (llvm::User* u : cur->users()) {
+      if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u)) {
+        if (dead_closure.insert(ui).second) {
+          cq.push_back(ui);
+        }
       }
     }
   }
 
-  for (llvm::Instruction* dead : to_erase) {
+  while (!dead_closure.empty()) {
+    std::vector<llvm::Instruction*> ready;
+    for (llvm::Instruction* inst : dead_closure) {
+      if (inst->use_empty()) {
+        ready.push_back(inst);
+      }
+    }
+    if (ready.empty()) {
+      for (llvm::Instruction* inst : dead_closure) {
+        if (!inst->getType()->isVoidTy()) {
+          inst->replaceAllUsesWith(llvm::PoisonValue::get(inst->getType()));
+        }
+      }
+      ready.assign(dead_closure.begin(), dead_closure.end());
+    }
+    for (llvm::Instruction* inst : ready) {
+      dead_closure.erase(inst);
+      inst->eraseFromParent();
+      ++changes;
+    }
+  }
+
+  for (llvm::Instruction* dead : to_erase_mem) {
     dead->eraseFromParent();
     ++changes;
   }
 
-  // Sweep now-dead pointer GEPs/casts/PHIs/selects and dead allocas iteratively.
+  // Sweep now-dead pointer GEPs/casts/PHIs/selects (including dead pointer PHI cycles) and dead allocas.
+  auto is_dead_ptr_val = [&](llvm::Instruction* inst) -> bool {
+    auto it = val_allocas.find(inst);
+    if (it == val_allocas.end() || it->second.empty()) return false;
+    for (llvm::AllocaInst* a : it->second) {
+      if (!dead_allocas.contains(a)) return false;
+    }
+    return llvm::isa<llvm::GetElementPtrInst>(inst) || llvm::isa<llvm::BitCastInst>(inst) ||
+           llvm::isa<llvm::AddrSpaceCastInst>(inst) || llvm::isa<llvm::SelectInst>(inst) ||
+           llvm::isa<llvm::PHINode>(inst);
+  };
+
   bool swept = true;
   while (swept) {
     swept = false;
     std::vector<llvm::Instruction*> dead_ptrs;
     for (llvm::BasicBlock& BB : F) {
       for (llvm::Instruction& I : BB) {
-        if (!I.use_empty()) continue;
-        if (llvm::isa<llvm::GetElementPtrInst>(&I) || llvm::isa<llvm::BitCastInst>(&I) ||
-            llvm::isa<llvm::AddrSpaceCastInst>(&I) || llvm::isa<llvm::SelectInst>(&I) || llvm::isa<llvm::PHINode>(&I)) {
-          if (val_allocas.contains(&I)) {
-            dead_ptrs.push_back(&I);
-          }
+        if (I.use_empty() && is_dead_ptr_val(&I)) {
+          dead_ptrs.push_back(&I);
         }
       }
     }
@@ -342,6 +464,34 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
       swept = true;
       ++changes;
     }
+  }
+
+  std::vector<llvm::Instruction*> cyc_dead_ptrs;
+  for (llvm::BasicBlock& BB : F) {
+    for (llvm::Instruction& I : BB) {
+      if (is_dead_ptr_val(&I)) {
+        bool only_dead_ptr_users = true;
+        for (llvm::User* u : I.users()) {
+          auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
+          if (!ui || !is_dead_ptr_val(ui)) {
+            only_dead_ptr_users = false;
+            break;
+          }
+        }
+        if (only_dead_ptr_users) {
+          cyc_dead_ptrs.push_back(&I);
+        }
+      }
+    }
+  }
+  for (llvm::Instruction* dp : cyc_dead_ptrs) {
+    if (!dp->getType()->isVoidTy()) {
+      dp->replaceAllUsesWith(llvm::PoisonValue::get(dp->getType()));
+    }
+  }
+  for (llvm::Instruction* dp : cyc_dead_ptrs) {
+    dp->eraseFromParent();
+    ++changes;
   }
 
   for (llvm::AllocaInst* a : dead_allocas) {

@@ -276,9 +276,9 @@ uint32_t propagate_dominating_bools(llvm::Function& F, llvm::DominatorTree& DT, 
   uint32_t changes = 0;
 
   auto propagate_bit0_on_edge = [&](llvm::Value* x, bool val, const llvm::BasicBlockEdge& edge) {
-    if (!edge.isSingleEdge() || !x || !x->getType()->isIntegerTy()) return;
+    if (!edge.isSingleEdge() || !x || llvm::isa<llvm::Constant>(x) || !x->getType()->isIntegerTy()) return;
     auto replace_01 = [&](llvm::Value* v01, bool v) {
-      if (!v01 || !v01->getType()->isIntegerTy()) return;
+      if (!v01 || llvm::isa<llvm::Constant>(v01) || !v01->getType()->isIntegerTy()) return;
       llvm::Constant* c = llvm::ConstantInt::get(v01->getType(), v ? 1 : 0);
       changes += llvm::replaceDominatedUsesWith(v01, c, DT, edge);
     };
@@ -298,7 +298,9 @@ uint32_t propagate_dominating_bools(llvm::Function& F, llvm::DominatorTree& DT, 
   };
 
   auto propagate_selects_on_edge = [&](llvm::Value* bcond, bool bval, const llvm::BasicBlockEdge& edge) {
-    if (!edge.isSingleEdge() || !bcond || !bcond->getType()->isIntegerTy(1)) return;
+    if (!edge.isSingleEdge() || !bcond || llvm::isa<llvm::Constant>(bcond) || !bcond->getType()->isIntegerTy(1)) {
+      return;
+    }
     llvm::SmallVector<llvm::User*, 8> b_users(bcond->users().begin(), bcond->users().end());
     for (llvm::User* u : b_users) {
       if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(u); sel && sel->getCondition() == bcond) {
@@ -317,7 +319,7 @@ uint32_t propagate_dominating_bools(llvm::Function& F, llvm::DominatorTree& DT, 
   };
 
   auto propagate_bool_on_edge = [&](llvm::Value* cond, bool is_true, const llvm::BasicBlockEdge& edge) {
-    if (!edge.isSingleEdge()) return;
+    if (!edge.isSingleEdge() || !cond || llvm::isa<llvm::Constant>(cond)) return;
     propagate_bit0_on_edge(cond, is_true, edge);
     propagate_selects_on_edge(cond, is_true, edge);
     if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(cond)) {
@@ -667,6 +669,7 @@ uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::D
     return *slot;
   };
 
+  llvm::SmallVector<llvm::SelectInst*, 16> dead_sels;
   std::function<void(const llvm::DomTreeNode*)> dfs = [&](const llvm::DomTreeNode* node) {
     llvm::BasicBlock* BB = node->getBlock();
     llvm::SmallVector<UndoEntry, 16> undo;
@@ -714,7 +717,6 @@ uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::D
 
     if (!env.empty()) {
       llvm::DenseMap<llvm::Value*, llvm::Value*> bb_cache;
-      llvm::SmallVector<llvm::SelectInst*, 8> dead_sels;
       for (llvm::Instruction& I : *BB) {
         if (llvm::isa<llvm::PHINode>(&I)) continue;
         auto* sw_inst = llvm::dyn_cast<llvm::SwitchInst>(&I);
@@ -744,13 +746,12 @@ uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::D
         if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&I)) {
           if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(sel->getCondition())) {
             sel->replaceAllUsesWith(ci->isOne() ? sel->getTrueValue() : sel->getFalseValue());
-            dead_sels.push_back(sel);
+            if (std::find(dead_sels.begin(), dead_sels.end(), sel) == dead_sels.end()) {
+              dead_sels.push_back(sel);
+            }
             ++changes;
           }
         }
-      }
-      for (llvm::SelectInst* sel : dead_sels) {
-        sel->eraseFromParent();
       }
     }
 
@@ -768,6 +769,11 @@ uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::D
   };
 
   dfs(DT.getRootNode());
+  for (llvm::SelectInst* sel : dead_sels) {
+    if (sel->use_empty()) {
+      sel->eraseFromParent();
+    }
+  }
   return changes;
 }
 
@@ -893,7 +899,7 @@ uint32_t thread_correlated_diamonds(llvm::Function& F, llvm::LLVMContext& ctx) {
     llvm::SmallVector<llvm::BasicBlock*, 4> false_preds;
 
     for (auto& BB : F) {
-      if (&BB == &F.getEntryBlock() || !DT.isReachableFromEntry(&BB)) continue;
+      if (&BB == &F.getEntryBlock() || !DT.isReachableFromEntry(&BB) || BB.hasAddressTaken()) continue;
       auto* br = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
       if (!br || !br->isConditional()) continue;
       llvm::BasicBlock* t_dst = br->getSuccessor(0);
@@ -906,6 +912,12 @@ uint32_t thread_correlated_diamonds(llvm::Function& F, llvm::LLVMContext& ctx) {
         if (llvm::isa<llvm::AllocaInst>(&I) || I.isEHPad() || llvm::isa<llvm::CallBrInst>(&I)) {
           disqual = true;
           break;
+        }
+        if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+          if (cb->cannotDuplicate() || cb->isConvergent()) {
+            disqual = true;
+            break;
+          }
         }
         if (++inst_cnt > kMaxBlockInsts) {
           disqual = true;

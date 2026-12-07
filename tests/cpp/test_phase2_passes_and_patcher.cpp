@@ -2,6 +2,7 @@
 #include <Zydis/Zydis.h>
 #include <karyo/disasm.hpp>
 #include <karyo/finite_domain.hpp>
+#include <karyo/func_summary.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/overlay.hpp>
@@ -13,6 +14,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <vector>
@@ -1801,4 +1803,691 @@ exit:
   auto cyc_cone = karyo::eval_boolean_cone(cyc, /*strict_01=*/true);
   EXPECT_FALSE(cyc_cone.is_proven());
   EXPECT_EQ(cyc_cone.certainty, karyo::DomainCertainty::CycleAssumed);
+}
+
+TEST(Phase2PassesTest, Phase1Soundness_DeadAllocaPreservesLoopTermination) {
+  const char* ir = R"(
+define i32 @loop_term(ptr addrspace(1) %g) {
+entry:
+  %i = alloca i32, align 4
+  store i32 0, ptr %i, align 4
+  br label %loop
+loop:
+  %v = load i32, ptr %i, align 4
+  %n = add i32 %v, 1
+  store i32 %n, ptr %i, align 4
+  %cmp = icmp ult i32 %v, 10
+  br i1 %cmp, label %loop, label %exit
+exit:
+  store i32 1, ptr addrspace(1) %g, align 4
+  ret i32 42
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+
+  karyo::passes::eliminate_dead_allocas(mod->module());
+  std::string err;
+  ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+
+  llvm::Function* F = mod->module().getFunction("loop_term");
+  ASSERT_NE(F, nullptr);
+
+  llvm::AllocaInst* ai = nullptr;
+  llvm::LoadInst* li = nullptr;
+  llvm::StoreInst* st_loop = nullptr;
+  llvm::ICmpInst* cmp = nullptr;
+  for (auto& BB : *F) {
+    for (auto& I : BB) {
+      if (auto* a = llvm::dyn_cast<llvm::AllocaInst>(&I)) ai = a;
+      if (BB.getName() == "loop") {
+        if (auto* l = llvm::dyn_cast<llvm::LoadInst>(&I)) li = l;
+        if (auto* s = llvm::dyn_cast<llvm::StoreInst>(&I)) st_loop = s;
+        if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(&I)) cmp = ic;
+      }
+    }
+  }
+  ASSERT_NE(ai, nullptr) << mod->to_ir_string();
+  ASSERT_NE(li, nullptr) << mod->to_ir_string();
+  ASSERT_NE(st_loop, nullptr) << mod->to_ir_string();
+  ASSERT_NE(cmp, nullptr) << mod->to_ir_string();
+  EXPECT_EQ(li->getPointerOperand(), ai);
+  EXPECT_EQ(st_loop->getPointerOperand(), ai);
+  EXPECT_EQ(cmp->getOperand(0), li) << mod->to_ir_string();
+}
+
+TEST(Phase2PassesTest, Phase1Soundness_DeadAllocaPreservesAtomicRMWAndTrappingUsers) {
+  {
+    const char* ir = R"(
+define void @atomicrmw_user(ptr addrspace(1) %g, i64 %x) {
+entry:
+  %a = alloca i64, align 8
+  store i64 %x, ptr %a, align 8
+  %v = load i64, ptr %a, align 8
+  %old = atomicrmw add ptr addrspace(1) %g, i64 %v seq_cst, align 8
+  ret void
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    karyo::passes::eliminate_dead_allocas(mod->module());
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+
+    llvm::Function* F = mod->module().getFunction("atomicrmw_user");
+    ASSERT_NE(F, nullptr);
+    llvm::AllocaInst* ai = nullptr;
+    llvm::AtomicRMWInst* armw = nullptr;
+    for (auto& BB : *F) {
+      for (auto& I : BB) {
+        if (auto* a = llvm::dyn_cast<llvm::AllocaInst>(&I)) ai = a;
+        if (auto* r = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) armw = r;
+      }
+    }
+    ASSERT_NE(ai, nullptr) << mod->to_ir_string();
+    ASSERT_NE(armw, nullptr) << mod->to_ir_string();
+    auto* ld = llvm::dyn_cast<llvm::LoadInst>(armw->getValOperand());
+    ASSERT_NE(ld, nullptr) << mod->to_ir_string();
+    EXPECT_EQ(ld->getPointerOperand(), ai);
+  }
+
+  {
+    const char* ir = R"(
+define i32 @udiv_trap(i32 %x) {
+entry:
+  %d = alloca i32, align 4
+  store i32 1, ptr %d, align 4
+  %v = load i32, ptr %d, align 4
+  %q = udiv i32 %x, %v
+  ret i32 7
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    karyo::passes::eliminate_dead_allocas(mod->module());
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+
+    llvm::Function* F = mod->module().getFunction("udiv_trap");
+    ASSERT_NE(F, nullptr);
+    for (auto& BB : *F) {
+      for (auto& I : BB) {
+        if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I); bo && bo->getOpcode() == llvm::Instruction::UDiv) {
+          auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+          EXPECT_FALSE(ci && ci->isZero()) << mod->to_ir_string();
+        }
+      }
+    }
+  }
+
+  {
+    const char* ir = R"(
+define void @select_null_store(i1 %c) {
+entry:
+  %a = alloca i64, align 8
+  %p = select i1 %c, ptr %a, ptr null
+  store i64 99, ptr %p, align 8
+  ret void
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    karyo::passes::eliminate_dead_allocas(mod->module());
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+
+    llvm::Function* F = mod->module().getFunction("select_null_store");
+    ASSERT_NE(F, nullptr);
+    bool has_store = false;
+    for (auto& BB : *F) {
+      for (auto& I : BB) {
+        if (llvm::isa<llvm::StoreInst>(&I)) has_store = true;
+      }
+    }
+    EXPECT_TRUE(has_store) << mod->to_ir_string();
+  }
+}
+
+TEST(Phase2PassesTest, Phase1Soundness_FiniteDomainLoopShiftRegisterPhiNotConflated) {
+  {
+    const char* ir = R"(
+define i32 @shift_reg_phi(i1 %cond) {
+entry:
+  br label %BB
+BB:
+  %phi2 = phi i32 [ 10, %entry ], [ 20, %back ]
+  %prev = phi i32 [ 99, %entry ], [ %phi2, %back ]
+  br i1 %cond, label %back, label %exit
+back:
+  br label %BB
+exit:
+  ret i32 %prev
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    llvm::Function* F = mod->module().getFunction("shift_reg_phi");
+    ASSERT_NE(F, nullptr);
+    llvm::Value* prev = nullptr;
+    for (auto& BB : *F) {
+      for (auto& I : BB) {
+        if (I.getName() == "prev") prev = &I;
+      }
+    }
+    ASSERT_NE(prev, nullptr);
+
+    auto has_val = [](const karyo::FiniteTargets& ft, uint64_t x) {
+      for (const auto& ap : ft.values) {
+        if (ap.getZExtValue() == x) return true;
+      }
+      return false;
+    };
+
+    auto cone = karyo::eval_boolean_cone(prev);
+    if (cone.is_proven()) {
+      EXPECT_TRUE(has_val(cone, 10));
+      EXPECT_TRUE(has_val(cone, 20));
+      EXPECT_TRUE(has_val(cone, 99));
+    }
+
+    auto ft = karyo::collect_finite_targets(prev);
+    if (ft.is_proven()) {
+      EXPECT_TRUE(has_val(ft, 10));
+      EXPECT_TRUE(has_val(ft, 20));
+      EXPECT_TRUE(has_val(ft, 99));
+    }
+  }
+
+  {
+    const char* ir = R"(
+define i32 @loop_var_leaf(i32 %arg, i1 %loop_cond) {
+entry:
+  br label %BB
+BB:
+  %prev_b = phi i1 [ false, %entry ], [ %b, %back ]
+  %dummy = phi i32 [ 0, %entry ], [ 1, %back ]
+  %b = icmp eq i32 %arg, 0
+  %x = xor i1 %b, %prev_b
+  %z = zext i1 %x to i32
+  %root = add i32 %z, %dummy
+  br i1 %loop_cond, label %back, label %exit
+back:
+  br label %BB
+exit:
+  ret i32 %root
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    llvm::Function* F = mod->module().getFunction("loop_var_leaf");
+    ASSERT_NE(F, nullptr);
+    llvm::Value* root = nullptr;
+    for (auto& BB : *F) {
+      for (auto& I : BB) {
+        if (I.getName() == "root") root = &I;
+      }
+    }
+    ASSERT_NE(root, nullptr);
+
+    auto cone = karyo::eval_boolean_cone(root);
+    if (cone.is_proven()) {
+      bool has_2 = false;
+      for (const auto& ap : cone.values) {
+        if (ap.getZExtValue() == 2) has_2 = true;
+      }
+      EXPECT_TRUE(has_2);
+    }
+  }
+}
+
+TEST(Phase2PassesTest, Phase1Soundness_FiniteDomainRejectsUndefPoisonBehindLeavesAndVectorLanes) {
+  {
+    const char* ir = R"(
+define i32 @poison_behind_leaf() {
+entry:
+  %c = icmp eq i32 poison, 0
+  %s = select i1 %c, i32 1, i32 2
+  ret i32 %s
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    llvm::Function* F = mod->module().getFunction("poison_behind_leaf");
+    ASSERT_NE(F, nullptr);
+    llvm::Value* s = nullptr;
+    for (auto& BB : *F) {
+      for (auto& I : BB) {
+        if (I.getName() == "s") s = &I;
+      }
+    }
+    ASSERT_NE(s, nullptr);
+
+    auto cone = karyo::eval_boolean_cone(s, /*strict_01=*/true, /*max_leaves=*/14, /*max_targets=*/0,
+                                         /*reject_undef_poison_freeze=*/true);
+    EXPECT_FALSE(cone.is_proven());
+
+    karyo::FiniteDomainOptions opts;
+    opts.reject_undef_poison_freeze = true;
+    auto ft = karyo::collect_finite_targets(s, opts);
+    EXPECT_FALSE(ft.is_proven());
+  }
+
+  {
+    const char* ir = R"(
+define i32 @undef_vec_lane() {
+entry:
+  %v = insertelement <2 x i32> undef, i32 1, i32 0
+  %x = extractelement <2 x i32> %v, i32 1
+  ret i32 %x
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    llvm::Function* F = mod->module().getFunction("undef_vec_lane");
+    ASSERT_NE(F, nullptr);
+    llvm::Value* x = nullptr;
+    for (auto& BB : *F) {
+      for (auto& I : BB) {
+        if (I.getName() == "x") x = &I;
+      }
+    }
+    ASSERT_NE(x, nullptr);
+
+    auto cone = karyo::eval_boolean_cone(x, /*strict_01=*/true, /*max_leaves=*/14, /*max_targets=*/0,
+                                         /*reject_undef_poison_freeze=*/true);
+    EXPECT_FALSE(cone.is_proven());
+  }
+
+  {
+    const char* ir = R"(
+define ptr @ce_inttoptr_width(i1 %c) {
+entry:
+  %s = select i1 %c, ptr inttoptr (i8 255 to ptr), ptr inttoptr (i64 2 to ptr)
+  ret ptr %s
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    llvm::Function* F = mod->module().getFunction("ce_inttoptr_width");
+    ASSERT_NE(F, nullptr);
+    llvm::Value* s = nullptr;
+    for (auto& BB : *F) {
+      for (auto& I : BB) {
+        if (I.getName() == "s") s = &I;
+      }
+    }
+    ASSERT_NE(s, nullptr);
+
+    auto ft = karyo::collect_finite_targets(s);
+    if (ft.is_proven()) {
+      for (const auto& ap : ft.values) {
+        EXPECT_EQ(ap.getBitWidth(), 64u);
+      }
+    }
+  }
+}
+
+TEST(Phase2PassesTest, Phase1Soundness_BranchCondPropNoUafAndRespectsBlockAddressAndNoDuplicate) {
+  {
+    const char* ir = R"(
+define i1 @bcp_uaf(i32 %arg) {
+entry:
+  %c2 = icmp eq i32 %arg, 0
+  br label %pred
+pred:
+  %p = phi i1 [ false, %entry ], [ %sel, %loop_body ]
+  %dummy = phi i32 [ 0, %entry ], [ 1, %loop_body ]
+  %db = trunc i32 %dummy to i1
+  %p2 = and i1 %p, %db
+  %cond = or i1 %p2, %c2
+  br i1 %cond, label %loop_body, label %exit
+loop_body:
+  %sel = select i1 %c2, i1 true, i1 false
+  br label %pred
+exit:
+  ret i1 %c2
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    karyo::passes::propagate_branch_conditions(mod->module());
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+  }
+
+  {
+    const char* ir = R"(
+define i32 @bcp_blockaddr(i1 %c, i1 %k) {
+entry:
+  br i1 %c, label %t_branch, label %f
+t_branch:
+  br i1 %k, label %t, label %ind_bb
+t:
+  br label %M
+ind_bb:
+  indirectbr ptr blockaddress(@bcp_blockaddr, %M), [ label %M, label %f2 ]
+f:
+  br label %M
+M:
+  br i1 %c, label %t2, label %f2
+t2:
+  ret i32 1
+f2:
+  ret i32 2
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    karyo::passes::propagate_branch_conditions(mod->module());
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+
+    llvm::Function* F = mod->module().getFunction("bcp_blockaddr");
+    ASSERT_NE(F, nullptr);
+    llvm::BasicBlock* m_bb = nullptr;
+    llvm::IndirectBrInst* ind = nullptr;
+    for (auto& BB : *F) {
+      if (BB.getName() == "M") m_bb = &BB;
+      if (auto* ibr = llvm::dyn_cast<llvm::IndirectBrInst>(BB.getTerminator())) ind = ibr;
+    }
+    ASSERT_NE(m_bb, nullptr) << mod->to_ir_string();
+    EXPECT_TRUE(m_bb->hasAddressTaken()) << mod->to_ir_string();
+    ASSERT_NE(ind, nullptr) << mod->to_ir_string();
+    bool has_m_succ = false;
+    for (unsigned i = 0; i < ind->getNumDestinations(); ++i) {
+      if (ind->getDestination(i) == m_bb) has_m_succ = true;
+    }
+    EXPECT_TRUE(has_m_succ) << mod->to_ir_string();
+  }
+
+  {
+    const char* ir = R"(
+declare void @nodup() #0
+attributes #0 = { noduplicate }
+
+define i32 @bcp_nodup(i1 %c) {
+entry:
+  br i1 %c, label %t, label %f
+t:
+  br label %M
+f:
+  br label %M
+M:
+  call void @nodup()
+  br i1 %c, label %t2, label %f2
+t2:
+  ret i32 1
+f2:
+  ret i32 2
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    karyo::passes::propagate_branch_conditions(mod->module());
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+
+    llvm::Function* F = mod->module().getFunction("bcp_nodup");
+    ASSERT_NE(F, nullptr);
+    uint32_t nodup_calls = 0;
+    for (auto& BB : *F) {
+      for (auto& I : BB) {
+        if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
+          if (ci->getCalledFunction() && ci->getCalledFunction()->getName() == "nodup") {
+            ++nodup_calls;
+          }
+        }
+      }
+    }
+    EXPECT_EQ(nodup_calls, 1u) << mod->to_ir_string();
+  }
+}
+
+TEST(Phase2PassesTest, Phase1Soundness_PathSpecializeAllocaMidBBAndNoLoadHoistAndNoPhiEraseCrash) {
+  {
+    const char* ir = R"(
+define i64 @ps_alloca_mid_bb(i1 %c0, i1 %c1, i64 %arg) {
+entry:
+  %slot = alloca i64, align 8
+  br i1 %c0, label %pred_group, label %other
+pred_group:
+  br i1 %c1, label %pred1, label %pred2
+pred1:
+  store i64 1, ptr %slot, align 8
+  br label %mid_bb
+pred2:
+  store i64 1, ptr %slot, align 8
+  br label %mid_bb
+mid_bb:
+  %sub_phi = phi i64 [ 0, %pred1 ], [ 0, %pred2 ]
+  store i64 2, ptr %slot, align 8
+  br label %disp_bb
+other:
+  store i64 99, ptr %slot, align 8
+  br label %disp_bb
+disp_bb:
+  %state_phi = phi i64 [ %sub_phi, %mid_bb ], [ %arg, %other ]
+  %lv = load i64, ptr %slot, align 8
+  %z = and i64 %state_phi, 0
+  %key = add i64 %lv, %z
+  switch i64 %key, label %ret_phi [
+    i64 1, label %wrong
+  ]
+wrong:
+  ret i64 111
+ret_phi:
+  %r = phi i64 [ 42, %disp_bb ]
+  ret i64 %r
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    uint32_t bypassed = karyo::passes::specialize_paths(mod->module(), karyo::Arch::X86_64);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    std::string out_ir = mod->to_ir_string();
+    EXPECT_EQ(bypassed, 0u) << out_ir;
+    EXPECT_EQ(out_ir.find(".spec.merge"), std::string::npos) << out_ir;
+  }
+
+  {
+    const char* ir = R"(
+define i64 @ps_no_load_hoist(i1 %c, ptr addrspace(1) %g) {
+entry:
+  br i1 %c, label %pred1, label %pred2
+pred1:
+  br label %disp_bb
+pred2:
+  br label %disp_bb
+disp_bb:
+  %state_phi = phi i64 [ 1, %pred1 ], [ 2, %pred2 ]
+  %v = load i64, ptr addrspace(1) %g, align 8
+  switch i64 %state_phi, label %exit1 [
+    i64 1, label %mid_store
+    i64 2, label %exit2
+  ]
+mid_store:
+  store i64 99, ptr addrspace(1) %g, align 8
+  br label %exit1
+exit1:
+  ret i64 %v
+exit2:
+  ret i64 0
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    karyo::passes::specialize_paths(mod->module(), karyo::Arch::X86_64);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+
+    llvm::Function* F = mod->module().getFunction("ps_no_load_hoist");
+    ASSERT_NE(F, nullptr);
+    for (auto& BB : *F) {
+      bool seen_store_99 = false;
+      for (auto& I : BB) {
+        if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(st->getValueOperand()); ci && ci->equalsInt(99)) {
+            seen_store_99 = true;
+          }
+        }
+        if (seen_store_99) {
+          EXPECT_FALSE(llvm::isa<llvm::LoadInst>(&I)) << mod->to_ir_string();
+          if (auto* ri = llvm::dyn_cast<llvm::ReturnInst>(&I)) {
+            auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(ri->getReturnValue());
+            EXPECT_FALSE(ci && ci->equalsInt(99)) << mod->to_ir_string();
+          }
+        }
+      }
+      if (BB.getName() == "exit1") {
+        for (auto& I : BB) {
+          EXPECT_FALSE(llvm::isa<llvm::LoadInst>(&I)) << mod->to_ir_string();
+        }
+      }
+    }
+  }
+
+  {
+    const char* ir = R"(
+define i64 @ps_overshift(i1 %c, i1 %c2, i64 %x) {
+entry:
+  br i1 %c, label %pred1, label %pred2
+pred1:
+  %s = select i1 %c2, i64 1, i64 2
+  %sh = shl i64 %s, 64
+  br label %disp_bb
+pred2:
+  br label %disp_bb
+disp_bb:
+  %state_phi = phi i64 [ %sh, %pred1 ], [ %x, %pred2 ]
+  switch i64 %state_phi, label %def [
+    i64 0, label %case0
+  ]
+case0:
+  ret i64 100
+def:
+  ret i64 200
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    uint32_t bypassed = karyo::passes::specialize_paths(mod->module(), karyo::Arch::X86_64);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    EXPECT_EQ(bypassed, 0u) << mod->to_ir_string();
+  }
+
+  {
+    const char* ir = R"(
+define i64 @ps_opt_sub_phi_all_resolvable(i32 %sel, i64 %arg) {
+entry:
+  switch i32 %sel, label %other [
+    i32 1, label %sub1
+    i32 2, label %sub2
+  ]
+sub1:
+  br label %merge
+sub2:
+  br label %merge
+merge:
+  %sub_phi = phi i64 [ 1, %sub1 ], [ 2, %sub2 ]
+  br label %disp
+other:
+  br label %disp
+disp:
+  %state = phi i64 [ %sub_phi, %merge ], [ %arg, %other ]
+  switch i64 %state, label %def [
+    i64 1, label %t1
+    i64 2, label %t2
+  ]
+t1:
+  ret i64 10
+t2:
+  ret i64 20
+def:
+  ret i64 30
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    karyo::passes::specialize_paths(mod->module(), karyo::Arch::X86_64);
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+  }
+}
+
+TEST(Phase2PassesTest, Phase1Soundness_FuncSummarySoundness) {
+  karyo::Disassembler dis32(karyo::Arch::X86);
+
+  auto contains_reg = [](const std::vector<std::string>& regs, const char* name) {
+    return std::find(regs.begin(), regs.end(), name) != regs.end();
+  };
+
+  // 1. Mutable .data indirect tail-jump `jmp dword ptr [0x403000]` -> `mov eax, 7; ret 8`:
+  //    must NOT trust mutable indirect jump target for stdcall_pop_bytes.
+  {
+    const std::vector<uint8_t> text_entry = {
+        0xFF, 0x25, 0x00, 0x30, 0x40, 0x00,  // jmp dword ptr [0x00403000]
+    };
+    const std::vector<uint8_t> text_target = {
+        0xB8, 0x07, 0x00, 0x00, 0x00,  // mov eax, 7
+        0xC2, 0x08, 0x00,              // ret 8
+    };
+    const std::vector<uint8_t> data_ptr = {
+        0x00, 0x20, 0x40, 0x00,  // 0x00402000
+    };
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, text_entry, karyo::MemoryMutability::Constant, ".text");
+    ov.add_region(0x00402000ULL, text_target, karyo::MemoryMutability::Constant, ".text");
+    ov.add_region(0x00403000ULL, data_ptr, karyo::MemoryMutability::Mutable, ".data");
+
+    auto sum = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(sum.analyzed);
+    EXPECT_EQ(sum.stdcall_pop_bytes, 0u);
+  }
+
+  // 2. `push eax; pop eax; mov eax, 99; ret`: EAX is clobbered after pop, must NOT be in regs_preserved.
+  {
+    const std::vector<uint8_t> code = {
+        0x50,                          // push eax
+        0x58,                          // pop eax
+        0xB8, 0x63, 0x00, 0x00, 0x00,  // mov eax, 99
+        0xC3,                          // ret
+    };
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, code, karyo::MemoryMutability::Constant, ".text");
+
+    auto sum = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(sum.analyzed);
+    EXPECT_FALSE(contains_reg(sum.regs_preserved, "EAX"));
+  }
+
+  // 3. `mov ebp, ecx; mov [ebp + 0], eax; ret`: EBP was overwritten, so store via EBP writes global memory.
+  {
+    const std::vector<uint8_t> code = {
+        0x89, 0xCD,        // mov ebp, ecx
+        0x89, 0x45, 0x00,  // mov [ebp + 0], eax
+        0xC3,              // ret
+    };
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, code, karyo::MemoryMutability::Constant, ".text");
+
+    auto sum = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(sum.analyzed);
+    EXPECT_TRUE(sum.writes_global_memory);
+  }
+
+  // 4. `cdq; ret`: `cdq` implicitly writes EDX, so EDX must NOT be in regs_preserved.
+  {
+    const std::vector<uint8_t> code = {
+        0x99,  // cdq
+        0xC3,  // ret
+    };
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, code, karyo::MemoryMutability::Constant, ".text");
+
+    auto sum = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(sum.analyzed);
+    EXPECT_FALSE(contains_reg(sum.regs_preserved, "EDX"));
+  }
 }

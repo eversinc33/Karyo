@@ -64,8 +64,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
   llvm::ModulePassManager cleanup_mpm;
-  if (auto err =
-          PB.parsePassPipeline(cleanup_mpm, "function(mem2reg,simplifycfg,instcombine<no-verify-fixpoint>,adce)")) {
+  if (auto err = PB.parsePassPipeline(cleanup_mpm, "function(mem2reg,simplifycfg,instcombine,adce)")) {
     llvm::consumeError(std::move(err));
   }
 
@@ -104,10 +103,13 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       case llvm::Instruction::Xor:
         return a ^ b;
       case llvm::Instruction::Shl:
+        if (b.uge(a.getBitWidth())) return std::nullopt;
         return a.shl(b);
       case llvm::Instruction::LShr:
+        if (b.uge(a.getBitWidth())) return std::nullopt;
         return a.lshr(b);
       case llvm::Instruction::AShr:
+        if (b.uge(a.getBitWidth())) return std::nullopt;
         return a.ashr(b);
       default:
         return std::nullopt;
@@ -157,12 +159,22 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
 
       auto scan_stores = [&](llvm::BasicBlock* b) {
         for (auto& pi : *b) {
-          if (llvm::isa<llvm::CallBase>(&pi)) {
+          if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&pi)) {
+            if (cb->mayWriteToMemory() || cb->mayHaveSideEffects()) {
+              alloca_env.clear();
+            }
+          } else if (llvm::isa<llvm::AtomicRMWInst>(&pi) || llvm::isa<llvm::AtomicCmpXchgInst>(&pi)) {
             alloca_env.clear();
           } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&pi)) {
-            if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(si->getPointerOperand())) {
-              if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(si->getValueOperand())) {
-                alloca_env[ai] = ci->getValue();
+            if (si->getPointerAddressSpace() == kTargetAS) {
+              alloca_env.clear();
+            } else if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(si->getPointerOperand())) {
+              if (!si->isVolatile() && !si->isAtomic()) {
+                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(si->getValueOperand())) {
+                  alloca_env[ai] = ci->getValue();
+                } else {
+                  alloca_env.erase(ai);
+                }
               } else {
                 alloca_env.erase(ai);
               }
@@ -181,6 +193,9 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
         scan_stores(sp);
       }
       scan_stores(pred_bb);
+      if (mid_bb != nullptr) {
+        scan_stores(mid_bb);
+      }
     }
 
     auto get_val = [&](llvm::Value* v) -> std::optional<llvm::APInt> {
@@ -205,7 +220,8 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
         bool pure_dispatch = true;
         for (auto& I : *cur) {
           if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-            if (li->getPointerAddressSpace() == kLocalAS && llvm::isa<llvm::AllocaInst>(li->getPointerOperand())) {
+            if (li->getPointerAddressSpace() == kLocalAS && !li->isVolatile() && !li->isAtomic() &&
+                llvm::isa<llvm::AllocaInst>(li->getPointerOperand())) {
               continue;
             }
             if (li->getPointerAddressSpace() == kTargetAS && overlay != nullptr && !li->isVolatile() &&
@@ -224,7 +240,8 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
             break;
           }
           if (llvm::isa<llvm::PHINode>(&I) || llvm::isa<llvm::StoreInst>(&I) || llvm::isa<llvm::CallBase>(&I) ||
-              llvm::isa<llvm::ReturnInst>(&I)) {
+              llvm::isa<llvm::ReturnInst>(&I) || llvm::isa<llvm::AtomicRMWInst>(&I) ||
+              llvm::isa<llvm::AtomicCmpXchgInst>(&I)) {
             pure_dispatch = false;
             break;
           }
@@ -238,7 +255,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       for (auto& I : *cur) {
         if (llvm::isa<llvm::PHINode>(&I) || I.isTerminator()) continue;
         if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-          if (li->getPointerAddressSpace() == kLocalAS) {
+          if (li->getPointerAddressSpace() == kLocalAS && !li->isVolatile() && !li->isAtomic()) {
             if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(li->getPointerOperand())) {
               if (auto it = alloca_env.find(ai); it != alloca_env.end()) {
                 if (li->getType()->isIntegerTy() && li->getType()->getIntegerBitWidth() == it->second.getBitWidth()) {
@@ -455,13 +472,16 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           res = lval * rval;
           break;
         case llvm::Instruction::Shl:
-          res = lval.shl(rval.getZExtValue());
+          if (rval.uge(bits)) return nullptr;
+          res = lval.shl(rval);
           break;
         case llvm::Instruction::LShr:
-          res = lval.lshr(rval.getZExtValue());
+          if (rval.uge(bits)) return nullptr;
+          res = lval.lshr(rval);
           break;
         case llvm::Instruction::AShr:
-          res = lval.ashr(rval.getZExtValue());
+          if (rval.uge(bits)) return nullptr;
+          res = lval.ashr(rval);
           break;
         default:
           return nullptr;
@@ -484,7 +504,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
   std::function<std::shared_ptr<ExprNode>(llvm::Value*, uint32_t, uint32_t&, llvm::BasicBlock*)> eval_inc_expr =
       [&](llvm::Value* v, uint32_t depth, uint32_t& leaf_count,
           llvm::BasicBlock* cur_disp_bb) -> std::shared_ptr<ExprNode> {
-    if (depth > 6 || leaf_count >= 8) return nullptr;
+    if (!v || !v->getType()->isIntegerTy() || depth > 6 || leaf_count >= 8) return nullptr;
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
       leaf_count++;
       if (leaf_count > 8) return nullptr;
@@ -501,6 +521,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       }
     }
     if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+      if (!sel->getCondition()->getType()->isIntegerTy(1)) return nullptr;
       if (llvm::isa<llvm::PHINode>(sel->getCondition())) return nullptr;
       if (auto* ci_inst = llvm::dyn_cast<llvm::Instruction>(sel->getCondition())) {
         if (ci_inst->getParent() == cur_disp_bb) return nullptr;
@@ -512,6 +533,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       }
     }
     if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v)) {
+      if (!ze->getOperand(0)->getType()->isIntegerTy()) return nullptr;
       if (auto sub = eval_inc_expr(ze->getOperand(0), depth + 1, leaf_count, cur_disp_bb)) {
         unsigned dst_bits = ze->getType()->getIntegerBitWidth();
         std::function<std::shared_ptr<ExprNode>(const std::shared_ptr<ExprNode>&)> trans =
@@ -527,6 +549,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       }
     }
     if (auto* se = llvm::dyn_cast<llvm::SExtInst>(v)) {
+      if (!se->getOperand(0)->getType()->isIntegerTy()) return nullptr;
       if (auto sub = eval_inc_expr(se->getOperand(0), depth + 1, leaf_count, cur_disp_bb)) {
         unsigned dst_bits = se->getType()->getIntegerBitWidth();
         std::function<std::shared_ptr<ExprNode>(const std::shared_ptr<ExprNode>&)> trans =
@@ -542,6 +565,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       }
     }
     if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
+      if (!tr->getOperand(0)->getType()->isIntegerTy()) return nullptr;
       if (auto sub = eval_inc_expr(tr->getOperand(0), depth + 1, leaf_count, cur_disp_bb)) {
         unsigned dst_bits = tr->getType()->getIntegerBitWidth();
         std::function<std::shared_ptr<ExprNode>(const std::shared_ptr<ExprNode>&)> trans =
@@ -628,6 +652,39 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       llvm::BasicBlock* opt_merge_pred = nullptr;
       llvm::PHINode* opt_sub_phi = nullptr;
 
+      auto has_unclonable_external_use = [](llvm::BasicBlock* dbb) -> bool {
+        std::unordered_set<llvm::Instruction*> visited;
+        for (auto& I : *dbb) {
+          if (llvm::isa<llvm::PHINode>(&I) || I.isTerminator()) continue;
+          bool used_outside = false;
+          for (llvm::User* u : I.users()) {
+            if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && ui->getParent() != dbb) {
+              used_outside = true;
+              break;
+            }
+          }
+          if (!used_outside) continue;
+          std::queue<llvm::Instruction*> q;
+          q.push(&I);
+          while (!q.empty()) {
+            llvm::Instruction* cur_i = q.front();
+            q.pop();
+            if (!visited.insert(cur_i).second) continue;
+            if (cur_i->mayReadOrWriteMemory() || cur_i->mayHaveSideEffects()) {
+              return true;
+            }
+            for (llvm::Value* op : cur_i->operands()) {
+              if (auto* op_i = llvm::dyn_cast<llvm::Instruction>(op)) {
+                if (op_i->getParent() == dbb && !llvm::isa<llvm::PHINode>(op_i)) {
+                  q.push(op_i);
+                }
+              }
+            }
+          }
+        }
+        return false;
+      };
+
       for (auto& BB : F) {
         if (!opts.target_blocks.empty()) {
           bool match_tb = false;
@@ -639,6 +696,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           }
           if (!match_tb) continue;
         }
+        if (has_unclonable_external_use(&BB)) continue;
 
         for (auto& phi : BB.phis()) {
           if (!phi.getType()->isIntegerTy() || phi.getNumIncomingValues() < 2) continue;
@@ -786,7 +844,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
         for (auto& [spred, sinc] : resolvable_edges) {
           opt_sub_phi->removeIncomingValue(spred, false);
         }
-        if (opt_sub_phi->getNumIncomingValues() == 0) {
+        if (opt_sub_phi->getNumIncomingValues() == 0 && opt_sub_phi->use_empty()) {
           opt_sub_phi->eraseFromParent();
         }
 
@@ -825,8 +883,11 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           all_phis.push_back(&phi);
         }
       }
+      std::unordered_set<llvm::AllocaInst*> demoted_allocas;
       for (auto* p : all_phis) {
-        llvm::DemotePHIToStack(p);
+        if (llvm::AllocaInst* ai = llvm::DemotePHIToStack(p)) {
+          demoted_allocas.insert(ai);
+        }
       }
 
       {
@@ -859,6 +920,15 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           std::unordered_map<llvm::Value*, llvm::Value*> vmap;
           for (auto& I : *found_disp) {
             if (!needed.contains(&I)) continue;
+            bool is_demoted_reload = false;
+            if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+              if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(li->getPointerOperand())) {
+                is_demoted_reload = demoted_allocas.contains(ai);
+              }
+            }
+            if (!is_demoted_reload && (I.mayReadOrWriteMemory() || I.mayHaveSideEffects())) {
+              continue;
+            }
             llvm::Instruction* cloned = I.clone();
             for (unsigned op_idx = 0; op_idx < cloned->getNumOperands(); ++op_idx) {
               if (auto it = vmap.find(cloned->getOperand(op_idx)); it != vmap.end()) {
