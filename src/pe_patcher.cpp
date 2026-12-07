@@ -122,9 +122,20 @@ bool should_keep_coff_section(llvm::StringRef name, uint32_t characteristics) {
 }
 
 std::optional<VA> parse_karyo_va_symbol(llvm::StringRef sym_name) {
-  // Strip optional leading '_' (32-bit x86 COFF mangling)
-  if (sym_name.starts_with("_") && !sym_name.starts_with("__karyo_")) {
+  // Strip optional leading '_' (cdecl/stdcall) or '@' (fastcall) x86 COFF decoration.
+  if (sym_name.starts_with("@")) {  // KARYO-ALLOW: COFF x86 fastcall symbol decoration
     sym_name = sym_name.drop_front(1);
+  } else if (sym_name.starts_with("___karyo_")) {  // KARYO-ALLOW: COFF x86 cdecl/stdcall symbol decoration
+    sym_name = sym_name.drop_front(1);
+  } else if (sym_name.starts_with("_") && !sym_name.starts_with("__karyo_")) {  // KARYO-ALLOW: COFF symbol decoration
+    sym_name = sym_name.drop_front(1);
+  }
+  // Strip optional trailing '@<bytes>' x86 stdcall/fastcall stack-cleanup suffix.
+  if (size_t at = sym_name.rfind('@'); at != llvm::StringRef::npos && at > 0) {
+    uint64_t stack_bytes = 0;
+    if (!sym_name.drop_front(at + 1).getAsInteger(10, stack_bytes)) {
+      sym_name = sym_name.take_front(at);
+    }
   }
   if (sym_name.starts_with("__karyo_va_")) {
     llvm::StringRef hex_part = sym_name.drop_front(std::strlen("__karyo_va_"));

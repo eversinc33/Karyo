@@ -195,8 +195,67 @@ bool linear_forms_equal(const LinearForm& a, const LinearForm& b) {
   return true;
 }
 
+// Returns true if integer `a` and `b` are provably of opposite parity (LSB differs by 1),
+// so their product `a * b` is always even (`(a * b) & 1 == 0`).
+bool have_opposite_lsb(llvm::Value* a, llvm::Value* b) {
+  auto decompose_lsb = [](llvm::Value* v, llvm::Value*& base, bool& flip) {
+    base = v;
+    flip = false;
+    for (int depth = 0; depth < 4; ++depth) {
+      llvm::Value* inner = nullptr;
+      const llvm::APInt* c = nullptr;
+      if (match(base, m_c_Xor(m_Value(inner), m_APInt(c)))) {
+        if (c->getLoBits(1).isOne()) flip = !flip;
+        base = inner;
+      } else if (match(base, m_c_Add(m_Value(inner), m_APInt(c)))) {
+        if (c->getLoBits(1).isOne()) flip = !flip;
+        base = inner;
+      } else if (match(base, m_Sub(m_Value(inner), m_APInt(c)))) {
+        if (c->getLoBits(1).isOne()) flip = !flip;
+        base = inner;
+      } else if (match(base, m_Sub(m_APInt(c), m_Value(inner)))) {
+        if (c->getLoBits(1).isOne()) flip = !flip;
+        base = inner;
+      } else {
+        break;
+      }
+    }
+  };
+  llvm::Value *ba = nullptr, *bb = nullptr;
+  bool fa = false, fb = false;
+  decompose_lsb(a, ba, fa);
+  decompose_lsb(b, bb, fb);
+  return ba == bb && fa != fb;
+}
+
+bool is_even_consecutive_product(llvm::Value* v) {
+  for (int depth = 0; depth < 4 && v; ++depth) {
+    if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
+      if (ci->getOpcode() == llvm::Instruction::Trunc || ci->getOpcode() == llvm::Instruction::ZExt ||
+          ci->getOpcode() == llvm::Instruction::SExt) {
+        v = ci->getOperand(0);
+        continue;
+      }
+    }
+    break;
+  }
+  llvm::Value *a = nullptr, *b = nullptr;
+  return match(v, m_Mul(m_Value(a), m_Value(b))) && have_opposite_lsb(a, b);
+}
+
 // Associative add/sub/xor/or/and MBA peepholes + odd-affine modular inverse.
 llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, llvm::IRBuilder<>& B) {
+  // Consecutive-product parity opaque predicates: ((~x) * x) & 1 == 0, (x * (x +/- 1)) & 1 == 0.
+  {
+    llvm::Value* v = nullptr;
+    if (match(I, m_c_And(m_Value(v), m_SpecificInt(1))) && is_even_consecutive_product(v)) {
+      return llvm::ConstantInt::get(I->getType(), 0);
+    }
+    if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(I);
+        tr && tr->getType()->isIntegerTy(1) && is_even_consecutive_product(tr->getOperand(0))) {
+      return B.getFalse();
+    }
+  }
   // Associative add-tree MBA: (x ^ y) + 2*(x & y) -> x + y, (x | y) + (x & y) -> x + y.
   if (llvm::isa<llvm::BinaryOperator>(I) && I->getOpcode() == llvm::Instruction::Add) {
     std::vector<llvm::Value*> terms;

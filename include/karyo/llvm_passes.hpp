@@ -30,6 +30,9 @@ inline uint32_t promote_vm_context(llvm::Module& mod, Arch arch, VA ctx_base_va,
 /// Sound escape-aware intra-block byte-granular store-to-load forwarding for non-escaping allocas.
 uint32_t forward_alloca_loads(llvm::Module& mod);
 
+/// Sound backward-reachability pass eliminating unescaped allocas in closed dead cycles.
+uint32_t eliminate_dead_allocas(llvm::Module& mod);
+
 /// Rewrites surviving synthetic concolic stack VAs (recorded in `!karyo.local_frame`)
 /// and frame-derived `addrspace(1)` accesses onto a local `addrspace(0)` stack frame alloca.
 uint32_t localize_stack_frame(llvm::Module& mod, Arch arch);
@@ -182,6 +185,15 @@ struct ForwardAllocaLoadsPass : llvm::PassInfoMixin<ForwardAllocaLoadsPass> {
   }
 };
 
+struct DeadAllocaPass : llvm::PassInfoMixin<DeadAllocaPass> {
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::eliminate_dead_allocas(mod) == 0) return llvm::PreservedAnalyses::all();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
 struct LocalizeStackFramePass : llvm::PassInfoMixin<LocalizeStackFramePass> {
   Arch arch = Arch::X86_64;
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
@@ -198,7 +210,7 @@ inline bool is_karyo_pass_name(llvm::StringRef name) {
          name == "path_specialize" || name == "mba_simplify" || name == "branch_cond_prop" ||
          name == "finite_set_prop" || name == "cobra_mba" || name == "cobra-simplify" || name == "z3_opaque_pred" ||
          name == "z3_indirect_br" || name == "cleanup_split_phis" || name == "forward_alloca_loads" ||
-         name == "localize_stack_frame";
+         name == "dead_alloca" || name == "localize_stack_frame";
 }
 
 /// Register all Karyo `PassInfoMixin` passes on an LLVM `PassBuilder` so they compose natively
@@ -254,6 +266,10 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, LiftedModule& lm, const
     }
     if (name == "forward_alloca_loads") {
       mpm.addPass(ForwardAllocaLoadsPass{});
+      return true;
+    }
+    if (name == "dead_alloca") {
+      mpm.addPass(DeadAllocaPass{});
       return true;
     }
     if (name == "localize_stack_frame") {

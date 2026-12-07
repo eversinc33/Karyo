@@ -82,6 +82,7 @@ add_library(karyo_core STATIC
   src/passes/path_specialize.cpp
   src/passes/mba_simplify.cpp
   src/passes/branch_cond_prop.cpp
+  src/passes/dead_alloca.cpp
   src/passes/finite_set_prop.cpp
   src/finite_domain.cpp
   src/ir_verbs.cpp

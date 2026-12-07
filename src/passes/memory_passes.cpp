@@ -124,6 +124,7 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
 
     std::unordered_map<llvm::Value*, std::optional<int64_t>> memo;
     std::unordered_set<llvm::Value*> visiting;
+    uint64_t required_stack_align = 0;
 
     std::function<std::optional<int64_t>(llvm::Value*)> resolve_off = [&](llvm::Value* val) -> std::optional<int64_t> {
       if (auto it = memo.find(val); it != memo.end()) return it->second;
@@ -148,6 +149,21 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
           if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
             if (auto lhs = resolve_off(bo->getOperand(0))) res = *lhs - ci->getSExtValue();
           }
+        } else if (bo->getOpcode() == llvm::Instruction::And) {
+          auto try_align = [&](llvm::Value* base_v, llvm::Value* mask_v) {
+            auto* ci = llvm::dyn_cast<llvm::ConstantInt>(mask_v);
+            if (!ci || ci->getBitWidth() > 64) return;
+            int64_t mask = ci->getSExtValue();
+            if (mask >= 0) return;
+            uint64_t align = static_cast<uint64_t>(-mask);
+            if (align < 8 || align > 64 || (align & (align - 1)) != 0) return;
+            if (auto lhs = resolve_off(base_v)) {
+              required_stack_align = std::max(required_stack_align, align);
+              res = (*lhs) & mask;
+            }
+          };
+          try_align(bo->getOperand(0), bo->getOperand(1));
+          if (!res) try_align(bo->getOperand(1), bo->getOperand(0));
         }
       } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(val)) {
         std::optional<int64_t> common;
@@ -471,6 +487,9 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
     }
     for (auto* inst : cross_erase) {
       inst->eraseFromParent();
+    }
+    if (required_stack_align > stack_alloca->getAlign().value()) {
+      stack_alloca->setAlignment(llvm::Align(required_stack_align));
     }
   }
   return promoted;

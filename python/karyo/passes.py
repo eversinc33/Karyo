@@ -37,6 +37,7 @@ Z3OpaquePred = PassSpec("z3_opaque_pred")
 Z3IndirectBr = PassSpec("z3_indirect_br")
 CleanupSplitPhis = PassSpec("cleanup_split_phis")
 ForwardAllocaLoads = PassSpec("forward_alloca_loads")
+DeadAlloca = PassSpec("dead_alloca")
 LocalizeStackFrame = PassSpec("localize_stack_frame")
 
 # Common LLVM passes

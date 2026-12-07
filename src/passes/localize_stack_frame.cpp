@@ -133,12 +133,14 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
   uint32_t changes = 0;
 
   if (!frame_alloca) {
-    // Reuse a live stack arena alloca whenever it covers all surviving synthetic stack VAs
-    // so stack accesses are never split across two distinct allocas.
+    // Reuse a live stack arena alloca whenever one exists so stack accesses are never split
+    // across two distinct allocas (if surviving stack VAs lie outside [frame_lo, frame_hi),
+    // the grow block below expands the reused alloca cleanly in place).
     if (alloca_name.empty() && frame_hi > frame_lo) {
-      llvm::AllocaInst* live_stk = find_entry_alloca("karyo_cstack");
+      llvm::AllocaInst* live_stk = find_entry_alloca("karyo_cstack_frame");
+      if (!live_stk) live_stk = find_entry_alloca("karyo_cstack");
       if (!live_stk) live_stk = find_entry_alloca("stack");
-      if (live_stk && *live_stack_vas.begin() >= frame_lo && *live_stack_vas.rbegin() < frame_hi) {
+      if (live_stk) {
         frame_alloca = live_stk;
         alloca_name = frame_alloca->getName().str();
         update_md(frame_lo, frame_hi, alloca_name);
@@ -156,14 +158,20 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
       update_md(frame_lo, frame_hi, alloca_name);
       ++changes;
     }
-  } else if (!live_stack_vas.empty() && (*live_stack_vas.begin() < frame_lo || *live_stack_vas.rbegin() >= frame_hi)) {
+  }
+  if (!live_stack_vas.empty() && (*live_stack_vas.begin() < frame_lo || *live_stack_vas.rbegin() >= frame_hi)) {
     // Grow an existing local frame alloca cleanly if post-optimization unfolded a wider stack offset.
     VA new_lo = std::min<VA>(frame_lo, (*live_stack_vas.begin()) & ~0xFULL);
     VA min_hi = ((*live_stack_vas.rbegin()) + 64ULL + 0xFULL) & ~0xFULL;
     VA new_hi = std::max<VA>({frame_hi, stack_top, min_hi});
+    bool had_zero_memset = false;
     std::vector<llvm::Instruction*> dead_lifetimes;
     for (llvm::User* u : frame_alloca->users()) {
-      if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(u)) {
+      if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(u)) {
+        if (auto* vc = llvm::dyn_cast<llvm::ConstantInt>(msi->getValue()); vc && vc->isZero()) {
+          had_zero_memset = true;
+        }
+      } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(u)) {
         auto id = ii->getIntrinsicID();
         if (id == llvm::Intrinsic::lifetime_start || id == llvm::Intrinsic::lifetime_end) {
           dead_lifetimes.push_back(ii);
@@ -180,6 +188,10 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
         (new_lo < frame_lo) ? eb.CreateInBoundsGEP(i8_ty, new_alloca, llvm::ConstantInt::get(i64_ty, frame_lo - new_lo))
                             : static_cast<llvm::Value*>(new_alloca);
     frame_alloca->replaceAllUsesWith(shifted);
+    if (had_zero_memset && new_lo < frame_lo) {
+      llvm::IRBuilder<> zb(&fn->getEntryBlock(), fn->getEntryBlock().getFirstNonPHIOrDbgOrAlloca());
+      zb.CreateMemSet(new_alloca, llvm::ConstantInt::get(i8_ty, 0), frame_lo - new_lo, llvm::Align(16));
+    }
     new_alloca->takeName(frame_alloca);
     frame_alloca->eraseFromParent();
     frame_alloca = new_alloca;
@@ -385,6 +397,34 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
   }
   for (llvm::Instruction* dead : as_erase) {
     dead->eraseFromParent();
+  }
+
+  // Once `frame_alloca` has escaped via `frame_base_inst` (e.g. passed as a localized pointer
+  // argument to external calls), LLVM alias analysis already models external call writes to
+  // `frame_alloca`, so pre-localization `@karyo.intrinsic.clobber_range` barriers on it are
+  // redundant and can be dropped cleanly.
+  if (frame_alloca && frame_base_inst && !frame_base_inst->use_empty()) {
+    if (auto* clob_fn = mod.getFunction("karyo.intrinsic.clobber_range")) {
+      std::vector<llvm::CallInst*> dead_clobbers;
+      for (llvm::User* u : clob_fn->users()) {
+        auto* ci = llvm::dyn_cast<llvm::CallInst>(u);
+        if (!ci || ci->getFunction() != fn || ci->arg_size() < 1) continue;
+        llvm::Value* base = ci->getArgOperand(0)->stripPointerCasts();
+        while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+          base = gep->getPointerOperand()->stripPointerCasts();
+        }
+        if (base == frame_alloca) {
+          dead_clobbers.push_back(ci);
+        }
+      }
+      for (llvm::CallInst* ci : dead_clobbers) {
+        ci->eraseFromParent();
+        ++changes;
+      }
+      if (clob_fn->use_empty()) {
+        clob_fn->eraseFromParent();
+      }
+    }
   }
   return changes;
 }
