@@ -8,6 +8,7 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Function.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
@@ -98,6 +99,59 @@ inline llvm::ConstantRange compute_value_range64(llvm::Value* v, const llvm::Dat
     r = (arch == Arch::X86) ? r.signExtend(64) : r.zeroExtend(64);
   }
   return r;
+}
+
+inline std::optional<VA> extract_const_inttoptr_va(const llvm::Value* v) {
+  if (const auto* ce = llvm::dyn_cast_or_null<llvm::ConstantExpr>(v);
+      ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
+    if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0));
+        ci && ci->getValue().getActiveBits() <= 64) {
+      return ci->getZExtValue();
+    }
+  }
+  return std::nullopt;
+}
+
+inline llvm::Value* unwrap_target_int_offset(llvm::Value* ptr_op, const llvm::DataLayout& dl, int64_t& extra_const) {
+  extra_const = 0;
+  while (auto* gep = llvm::dyn_cast_or_null<llvm::GEPOperator>(ptr_op)) {
+    llvm::APInt ap(64, 0);
+    if (!gep->accumulateConstantOffset(dl, ap)) return nullptr;
+    extra_const += ap.getSExtValue();
+    ptr_op = gep->getPointerOperand();
+  }
+  if (auto* itp = llvm::dyn_cast_or_null<llvm::IntToPtrInst>(ptr_op)) return itp->getOperand(0);
+  if (auto* ce = llvm::dyn_cast_or_null<llvm::ConstantExpr>(ptr_op)) {
+    if (ce->getOpcode() == llvm::Instruction::IntToPtr) return ce->getOperand(0);
+  }
+  return nullptr;
+}
+
+inline llvm::Value* get_mem_ptr_if_as(llvm::Instruction* inst, unsigned addrspace, bool skip_volatile_atomic = false) {
+  if (auto* ld = llvm::dyn_cast_or_null<llvm::LoadInst>(inst)) {
+    if (ld->getPointerAddressSpace() != addrspace) return nullptr;
+    if (skip_volatile_atomic && (ld->isVolatile() || ld->isAtomic())) return nullptr;
+    return ld->getPointerOperand();
+  }
+  if (auto* st = llvm::dyn_cast_or_null<llvm::StoreInst>(inst)) {
+    if (st->getPointerAddressSpace() != addrspace) return nullptr;
+    if (skip_volatile_atomic && (st->isVolatile() || st->isAtomic())) return nullptr;
+    return st->getPointerOperand();
+  }
+  return nullptr;
+}
+
+inline bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, llvm::IRBuilder<>& B) {
+  if (auto* ld = llvm::dyn_cast_or_null<llvm::LoadInst>(mem_inst)) {
+    auto* nld = B.CreateAlignedLoad(ld->getType(), new_ptr, ld->getAlign(), ld->isVolatile());
+    ld->replaceAllUsesWith(nld);
+    return true;
+  }
+  if (auto* st = llvm::dyn_cast_or_null<llvm::StoreInst>(mem_inst)) {
+    B.CreateAlignedStore(st->getValueOperand(), new_ptr, st->getAlign(), st->isVolatile());
+    return true;
+  }
+  return false;
 }
 
 inline std::optional<VA> extract_const_target_va(const llvm::Value* ptr_val, Arch arch = Arch::X86_64) {

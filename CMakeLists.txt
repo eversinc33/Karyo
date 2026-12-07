@@ -77,6 +77,7 @@ add_library(karyo_core STATIC
   src/llvm_lifter.cpp
   src/llvm_passes.cpp
   src/passes/memory_passes.cpp
+  src/passes/localize_stack_frame.cpp
   src/passes/reg_phi_passes.cpp
   src/passes/path_specialize.cpp
   src/passes/mba_simplify.cpp

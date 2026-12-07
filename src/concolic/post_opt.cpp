@@ -1,5 +1,7 @@
 #include "post_opt.hpp"
 
+#include "../passes/pass_utils.hpp"
+
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
@@ -470,12 +472,7 @@ void ConcolicPostOptimizer::attach_induction_loops_to_subbuffers(const std::vect
 
   for (auto& BB : *fn_) {
     for (auto& I : BB) {
-      llvm::Value* ptr_op = nullptr;
-      if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-        if (ld->getPointerAddressSpace() == kTargetAS) ptr_op = ld->getPointerOperand();
-      } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-        if (st->getPointerAddressSpace() == kTargetAS) ptr_op = st->getPointerOperand();
-      }
+      llvm::Value* ptr_op = passes::get_mem_ptr_if_as(&I, kTargetAS);
       if (!ptr_op) continue;
       auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr_op);
       if (!itp) continue;
@@ -546,13 +543,8 @@ void ConcolicPostOptimizer::attach_induction_loops_to_subbuffers(const std::vect
     if (!sub_ai) continue;
     llvm::IRBuilder<> B(acc.mem_inst);
     llvm::Value* gep = B.CreateGEP(i8_ty, sub_ai, rel_phis.at(acc.phi));
-    if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(acc.mem_inst)) {
-      auto* nld = B.CreateAlignedLoad(ld->getType(), gep, ld->getAlign());
-      ld->replaceAllUsesWith(nld);
-      ld->eraseFromParent();
-    } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(acc.mem_inst)) {
-      B.CreateAlignedStore(st->getValueOperand(), gep, st->getAlign());
-      st->eraseFromParent();
+    if (passes::clone_mem_inst_with_ptr(acc.mem_inst, gep, B)) {
+      acc.mem_inst->eraseFromParent();
     }
   }
 }
@@ -813,32 +805,19 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
   std::vector<llvm::Instruction*> mem_insts;
   for (auto& BB : *fn_) {
     for (auto& I : BB) {
-      if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-        if (ld->getPointerAddressSpace() == kTargetAS) mem_insts.push_back(ld);
-      } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-        if (st->getPointerAddressSpace() == kTargetAS) mem_insts.push_back(st);
-      }
+      if (passes::get_mem_ptr_if_as(&I, kTargetAS)) mem_insts.push_back(&I);
     }
   }
 
   std::vector<llvm::Instruction*> remaining_mem;
   for (llvm::Instruction* mi : mem_insts) {
-    llvm::Value* ptr_op = llvm::isa<llvm::LoadInst>(mi) ? llvm::cast<llvm::LoadInst>(mi)->getPointerOperand()
-                                                        : llvm::cast<llvm::StoreInst>(mi)->getPointerOperand();
+    llvm::Value* ptr_op = passes::get_mem_ptr_if_as(mi, kTargetAS);
     int64_t extra_const_off = 0;
-    if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr_op)) {
-      llvm::APInt ap(64, 0);
-      if (gep->accumulateConstantOffset(dl, ap)) {
-        extra_const_off = ap.getSExtValue();
-        ptr_op = gep->getPointerOperand();
-      }
-    }
-    auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr_op);
-    if (!itp) {
+    llvm::Value* addr = passes::unwrap_target_int_offset(ptr_op, dl, extra_const_off);
+    if (!addr) {
       remaining_mem.push_back(mi);
       continue;
     }
-    llvm::Value* addr = itp->getOperand(0);
     bool matched = false;
     for (size_t ti = 0; ti < targets.size(); ++ti) {
       llvm::DenseSet<llvm::PHINode*> active_phis;
@@ -852,13 +831,8 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
           rel_off = B.CreateAdd(rel_off, llvm::ConstantInt::get(i64_ty, extra_const_off));
         }
         llvm::Value* gep = B.CreateGEP(i8_ty, targets[ti].ai, rel_off);
-        if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(mi)) {
-          auto* nld = B.CreateAlignedLoad(ld->getType(), gep, ld->getAlign());
-          ld->replaceAllUsesWith(nld);
-          ld->eraseFromParent();
-        } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(mi)) {
-          B.CreateAlignedStore(st->getValueOperand(), gep, st->getAlign());
-          st->eraseFromParent();
+        if (passes::clone_mem_inst_with_ptr(mi, gep, B)) {
+          mi->eraseFromParent();
         }
         if (!targets[ti].is_subbuf && targets[ti].arena_idx == ctx_.stack_alloca_idx) {
           stk_dyn_used = true;
