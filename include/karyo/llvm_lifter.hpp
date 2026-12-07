@@ -130,6 +130,19 @@ class LiftedModule {
   bool dominates(const std::string& bb_a, const std::string& bb_b) const;
   bool fold_icmp(uint32_t bb_index, uint32_t inst_index, bool value);
   uint32_t fold_icmps(const std::vector<std::tuple<uint32_t, uint32_t, bool>>& folds);
+
+  struct ICmpRewrite {
+    uint32_t target_bb = 0;
+    uint32_t target_inst = 0;
+    std::string pred;  // "eq","ne","ult","ule","ugt","uge","slt","sle","sgt","sge"
+    std::string lhs_arg_name;
+    uint32_t lhs_bb = 0;
+    uint32_t lhs_inst = 0;
+    uint64_t rhs_const = 0;
+  };
+  /// Batch-replace `i1`-typed instructions with `icmp <pred> <lhs>, <rhs_const>`, verifying dominance and IR once.
+  uint32_t replace_with_icmps(const std::vector<ICmpRewrite>& rewrites);
+
   bool fold_branch(uint32_t bb_index, uint32_t inst_index, bool take_true);
   bool prune_switch_default(uint32_t bb_index, uint32_t inst_index,
                             std::optional<uint64_t> fallback_case_val = std::nullopt);

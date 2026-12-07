@@ -1045,8 +1045,53 @@ entry:
     assert len(obj) > 0
 
 
+def test_replace_with_icmps_batch_inst_and_arg_and_dominance_guard():
+    """replace_with_icmps rewrites i1 instructions using inst/arg LHS and rejects non-dominating LHS."""
+    ir_text = """
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
 
+define i64 @replace_icmps_test(i64 %arg0, i64 %arg1) {
+entry:
+  %h0 = xor i64 %arg0, 12345
+  %c_arg_a = icmp eq i64 %h0, 12345
+  %c_arg_b = icmp eq i64 %arg0, 0
+  %comb_arg = and i1 %c_arg_a, %c_arg_b
 
+  %sum = add i64 %arg0, %arg1
+  %h1 = xor i64 %sum, 54321
+  %c_inst_a = icmp ne i64 %h1, 54328
+  %c_inst_b = icmp ne i64 %sum, 9
+  %comb_inst = or i1 %c_inst_a, %c_inst_b
 
+  %r0 = select i1 %comb_arg, i64 11, i64 22
+  %r1 = select i1 %comb_inst, i64 %r0, i64 33
+  ret i64 %r1
+}
+"""
+    ir_orig = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    ir = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+
+    comb_arg = ir.def_of("%comb_arg")
+    comb_inst = ir.def_of("%comb_inst")
+    sum_ins = ir.def_of("%sum")
+    c_arg_b = ir.def_of("%c_arg_b")
+    assert comb_arg and comb_inst and sum_ins and c_arg_b
+    arg0_val = c_arg_b.operands[0]
+    assert arg0_val.is_arg
+
+    # Dominance guard: `%sum` is defined AFTER `%comb_arg` in entry block -> must reject atomically.
+    with pytest.raises((ValueError, RuntimeError), match="dominate"):
+        ir.replace_with_icmps([(comb_arg, "eq", sum_ins, 0)])
+
+    # Valid batch rewrite: `%comb_arg` -> `%arg0 == 0`, `%comb_inst` -> `%sum != 9`.
+    n = ir.replace_with_icmps([(comb_arg, "eq", arg0_val, 0), (comb_inst, "ne", sum_ins, 9)])
+    assert n == 2
+    ir.run_passes("function(dce,adce)")
+    ok, err = ir.verify()
+    assert ok, err
+    assert "xor i64" not in ir.text
+    eq = karyo.z3.verify_equiv(ir_orig, ir)
+    assert eq.equivalent, f"replace_with_icmps broke Z3 equivalence:\n{ir.text}"
 
 

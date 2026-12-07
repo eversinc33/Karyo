@@ -988,6 +988,46 @@ PyObject* py_module_fold_icmps(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
+PyObject* py_module_replace_with_icmps(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  PyObject* rewrites_obj = nullptr;
+  if (!PyArg_ParseTuple(args, "OO", &cap, &rewrites_obj)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  PyObject* seq = PySequence_Fast(rewrites_obj, "rewrites must be a sequence");
+  if (!seq) return nullptr;
+  Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+  std::vector<karyo::LiftedModule::ICmpRewrite> rewrites;
+  rewrites.reserve(static_cast<size_t>(n));
+  for (Py_ssize_t i = 0; i < n; ++i) {
+    PyObject* item = PySequence_Fast_GET_ITEM(seq, i);
+    unsigned long t_bb = 0;
+    unsigned long t_inst = 0;
+    const char* pred = nullptr;
+    const char* lhs_arg = nullptr;
+    unsigned long lhs_bb = 0;
+    unsigned long lhs_inst = 0;
+    unsigned long long rhs_const = 0;
+    if (!PyArg_ParseTuple(item, "kksskkK", &t_bb, &t_inst, &pred, &lhs_arg, &lhs_bb, &lhs_inst, &rhs_const)) {
+      Py_DECREF(seq);
+      return nullptr;
+    }
+    karyo::LiftedModule::ICmpRewrite rw;
+    rw.target_bb = static_cast<uint32_t>(t_bb);
+    rw.target_inst = static_cast<uint32_t>(t_inst);
+    rw.pred = pred ? pred : "";
+    rw.lhs_arg_name = lhs_arg ? lhs_arg : "";
+    rw.lhs_bb = static_cast<uint32_t>(lhs_bb);
+    rw.lhs_inst = static_cast<uint32_t>(lhs_inst);
+    rw.rhs_const = static_cast<uint64_t>(rhs_const);
+    rewrites.push_back(std::move(rw));
+  }
+  Py_DECREF(seq);
+  KARYO_PY_TRY
+  return PyLong_FromUnsignedLong(m->replace_with_icmps(rewrites));
+  KARYO_PY_CATCH
+}
+
 PyObject* py_module_fold_branch(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
   unsigned long bb_idx = 0;
@@ -3082,6 +3122,8 @@ NB_MODULE(_karyo_native, m) {
   bind_varargs("module_fold_icmp", py_module_fold_icmp, "Fold an icmp instruction to a constant boolean and erase it.");
   bind_varargs("module_fold_icmps", py_module_fold_icmps,
                "Batch-fold icmp instructions to constant booleans and verify IR once.");
+  bind_varargs("module_replace_with_icmps", py_module_replace_with_icmps,
+               "Batch-replace i1 instructions with icmp <pred> <lhs>, <rhs_const> and verify IR once.");
   bind_varargs("module_fold_branch", py_module_fold_branch,
                "Fold a conditional branch to an unconditional branch with PHI cleanup.");
   bind_varargs("module_prune_switch_default", py_module_prune_switch_default,
