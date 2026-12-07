@@ -1178,4 +1178,111 @@ join:
     assert eq.equivalent, f"Cross-block forward_alloca_loads broke Z3 equivalence:\n{fmod.text}"
 
 
+def test_eval_boolean_cone_correlates_icmp_over_boolean_cone():
+    """eval_boolean_cone correlates icmp over 0/1 subexpressions instead of treating them as independent leaves."""
+    ir_text = """
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
+
+define i64 @correlated_icmp_cone(i64 %x, i64 %y) {
+entry:
+  %c0 = icmp eq i64 %x, 0
+  %bit = and i64 %y, 1
+  %b01 = select i1 %c0, i64 %bit, i64 0
+  %b01_nz = icmp ne i64 %b01, 0
+  %b01_z = icmp eq i64 %b01, 0
+  %t0 = mul i64 %b01, 150
+  %t1 = select i1 %b01_nz, i64 50, i64 0
+  %t2 = select i1 %b01_z, i64 100, i64 0
+  %s0 = add i64 %t0, %t1
+  %res = add i64 %s0, %t2
+  ret i64 %res
+}
+"""
+    ir = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    res_ins = ir.def_of("%res")
+    assert res_ins is not None
+    vals = ir.eval_boolean_cone(res_ins, strict_01=True, max_leaves=14)
+    assert vals == [100, 200], f"Expected only correlated values [100, 200], got {vals}"
+
+
+def test_branch_cond_prop_boolean_cone_switch_implication_and_diamond_threading():
+    """branch_cond_prop specializes dominated switch arms via exact boolean-cone implications and threads correlated diamonds."""
+    ir_text = """
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
+
+define i64 @switch_cone_and_diamond(i64 %a, i64 %b, i64 %x) {
+entry:
+  %ca = icmp eq i64 %a, 7
+  %cb = icmp eq i64 %b, 0
+  %za = zext i1 %ca to i64
+  %zb = zext i1 %cb to i64
+  %ab = and i64 %za, %zb
+  ; Reassociated switch key: ca=0 -> 10, ca=1&cb=0 -> 20, ca=1&cb=1 -> 30
+  %m0 = mul i64 %za, 10
+  %m1 = mul i64 %ab, 10
+  %s0 = add i64 %m0, 10
+  %key = add i64 %s0, %m1
+  ; Downstream expression sharing the same leaves (%za, %zb, %ab)
+  %down = add i64 %m0, %x
+  %down2 = add i64 %down, %m1
+  switch i64 %key, label %def_bb [
+    i64 10, label %arm10
+    i64 20, label %arm20
+    i64 30, label %arm30
+  ]
+
+arm10:
+  ; Here ca=0 => %m0=0, %m1=0 => %down2 == %x
+  ret i64 %down2
+
+arm20:
+  ; Here ca=1 (so %a == 7), cb=0 => %m0=10, %m1=0 => %down2 == %x + 10
+  %eq_a = add i64 %a, %down2
+  ret i64 %eq_a
+
+arm30:
+  ; Correlated diamond on %x == 0
+  %cx = icmp eq i64 %x, 0
+  br i1 %cx, label %d_true, label %d_false
+
+d_true:
+  br label %d_join
+
+d_false:
+  br label %d_join
+
+d_join:
+  %tag = phi i64 [ 1, %d_true ], [ 0, %d_false ]
+  %is1 = icmp eq i64 %tag, 1
+  br i1 %is1, label %ret_t, label %ret_f
+
+ret_t:
+  %v30 = add i64 %down2, %x
+  ret i64 %v30
+
+ret_f:
+  ret i64 %down2
+
+def_bb:
+  ret i64 999
+}
+"""
+    orig = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    opt = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    opt.run_passes("branch_cond_prop,function(instcombine<no-verify-fixpoint>,dce,simplifycfg)")
+    ok, err = opt.verify()
+    assert ok, err
+    txt = opt.text
+    # arm10 should return %x directly without %m0/%m1; arm20 specializes %a -> 7 and %m0 -> 10
+    assert "ret i64 %x" in txt, f"Expected arm10 specialized to ret i64 %x:\n{txt}"
+    assert "add i64 %x, 17" in txt, f"Expected arm20 specialized to %x + 17 (7 + 10):\n{txt}"
+    # Correlated diamond %d_join should be threaded away
+    assert "d_join:" not in txt, f"Expected correlated diamond threaded:\n{txt}"
+    eq = karyo.z3.verify_equiv(orig, opt)
+    assert eq.equivalent, f"branch_cond_prop broke Z3 equivalence:\n{txt}"
+
+
+
 

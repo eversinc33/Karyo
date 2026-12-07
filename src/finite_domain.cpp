@@ -87,7 +87,7 @@ bool is_supported_cone_type(llvm::Type* ty, bool& is_vec, unsigned& elem_bits) {
   return false;
 }
 
-llvm::APInt eval_apint_binop(unsigned opc, const llvm::APInt& a, const llvm::APInt& b) {
+llvm::APInt eval_apint_binop(unsigned opc, const llvm::APInt& a, const llvm::APInt& b, bool* saw_overshift = nullptr) {
   unsigned bw = a.getBitWidth();
   switch (opc) {
     case llvm::Instruction::Add:
@@ -103,11 +103,23 @@ llvm::APInt eval_apint_binop(unsigned opc, const llvm::APInt& a, const llvm::API
     case llvm::Instruction::Xor:
       return a ^ b;
     case llvm::Instruction::Shl:
-      return b.uge(bw) ? llvm::APInt(bw, 0) : a.shl(b);
+      if (b.uge(bw)) {
+        if (saw_overshift) *saw_overshift = true;
+        return llvm::APInt(bw, 0);
+      }
+      return a.shl(b);
     case llvm::Instruction::LShr:
-      return b.uge(bw) ? llvm::APInt(bw, 0) : a.lshr(b);
+      if (b.uge(bw)) {
+        if (saw_overshift) *saw_overshift = true;
+        return llvm::APInt(bw, 0);
+      }
+      return a.lshr(b);
     case llvm::Instruction::AShr:
-      return b.uge(bw) ? (a.isNegative() ? llvm::APInt::getAllOnes(bw) : llvm::APInt(bw, 0)) : a.ashr(b);
+      if (b.uge(bw)) {
+        if (saw_overshift) *saw_overshift = true;
+        return a.isNegative() ? llvm::APInt::getAllOnes(bw) : llvm::APInt(bw, 0);
+      }
+      return a.ashr(b);
     default:
       return llvm::APInt(bw, 0);
   }
@@ -125,6 +137,10 @@ class BooleanClassifier {
     if (!v) return DomainCertainty::NotProven;
     if (auto it = memo_.find(v); it != memo_.end()) return it->second;
 
+    if (llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::FreezeInst>(v)) {
+      memo_[v] = DomainCertainty::NotProven;
+      return DomainCertainty::NotProven;
+    }
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
       DomainCertainty res = (ci->isZero() || ci->isOne()) ? DomainCertainty::Proven : DomainCertainty::NotProven;
       memo_[v] = res;
@@ -204,6 +220,300 @@ class BooleanClassifier {
   std::unordered_set<const llvm::Value*> visiting_;
 };
 
+struct EvalVal {
+  bool is_vec = false;
+  unsigned elem_bits = 64;
+  llvm::APInt lane0{64, 0};
+  llvm::APInt lane1{64, 0};
+};
+
+struct BooleanConePlan {
+  DomainCertainty certainty = DomainCertainty::NotProven;
+  std::vector<const llvm::Value*> topo;
+  std::unordered_map<const llvm::Value*, uint32_t> leaf_bit;
+  std::vector<const llvm::Value*> leaves;
+
+  bool is_proven() const { return certainty == DomainCertainty::Proven; }
+};
+
+BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_01, uint32_t max_leaves) {
+  BooleanConePlan plan;
+  if (!root || !root->getType()->isIntegerTy()) return plan;
+  unsigned root_bw = root->getType()->getIntegerBitWidth();
+  if (root_bw == 0 || root_bw > kMaxEvalBits) return plan;
+  max_leaves = std::min<uint32_t>(max_leaves, 14u);
+
+  BooleanClassifier bool_classifier;
+  bool saw_cycle = false;
+
+  auto is_proven_01 = [&](const llvm::Value* v) -> bool {
+    DomainCertainty c = bool_classifier.classify(v);
+    if (c == DomainCertainty::CycleAssumed) {
+      saw_cycle = true;
+    }
+    return c == DomainCertainty::Proven;
+  };
+
+  std::unordered_set<const llvm::Value*> visited;
+  std::unordered_set<const llvm::Value*> active;
+  std::unordered_map<const llvm::Value*, uint32_t> key_to_bit;
+  std::vector<const llvm::Value*> leaf_nodes;
+
+  auto canonical_bool_key = [](const llvm::Value* v) -> const llvm::Value* {
+    while (v) {
+      if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v)) {
+        v = ze->getOperand(0);
+        continue;
+      }
+      if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
+        v = tr->getOperand(0);
+        continue;
+      }
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::And) {
+        if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); c1 && c1->isOne()) {
+          v = bo->getOperand(0);
+          continue;
+        }
+        if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0)); c0 && c0->isOne()) {
+          v = bo->getOperand(1);
+          continue;
+        }
+      }
+      break;
+    }
+    return v;
+  };
+
+  auto register_leaf = [&](const llvm::Value* v) -> bool {
+    if (plan.leaf_bit.contains(v)) return true;
+    const llvm::Value* key = canonical_bool_key(v);
+    if (auto kit = key_to_bit.find(key); kit != key_to_bit.end()) {
+      plan.leaf_bit[v] = kit->second;
+      leaf_nodes.push_back(v);
+      return true;
+    }
+    if (plan.leaves.size() >= max_leaves) return false;
+    uint32_t bit = static_cast<uint32_t>(plan.leaves.size());
+    key_to_bit[key] = bit;
+    plan.leaves.push_back(key);
+    plan.leaf_bit[v] = bit;
+    leaf_nodes.push_back(v);
+    return true;
+  };
+
+  auto rollback = [&](size_t saved_topo, size_t saved_leaves, size_t saved_leaf_nodes) {
+    for (size_t i = saved_topo; i < plan.topo.size(); ++i) {
+      visited.erase(plan.topo[i]);
+    }
+    plan.topo.resize(saved_topo);
+    for (size_t i = saved_leaf_nodes; i < leaf_nodes.size(); ++i) {
+      plan.leaf_bit.erase(leaf_nodes[i]);
+    }
+    leaf_nodes.resize(saved_leaf_nodes);
+    for (size_t i = saved_leaves; i < plan.leaves.size(); ++i) {
+      key_to_bit.erase(plan.leaves[i]);
+    }
+    plan.leaves.resize(saved_leaves);
+  };
+
+  std::function<bool(const llvm::Value*)> collect = [&](const llvm::Value* cur) -> bool {
+    if (!cur) return false;
+    bool is_vec = false;
+    unsigned elem_bits = 0;
+    if (!is_supported_cone_type(cur->getType(), is_vec, elem_bits)) return false;
+    if (visited.contains(cur)) return true;
+    if (!active.insert(cur).second) {
+      saw_cycle = true;
+      return false;
+    }
+
+    bool ok = false;
+    if (llvm::isa<llvm::ConstantInt>(cur) || llvm::isa<llvm::ConstantDataVector>(cur) ||
+        llvm::isa<llvm::ConstantVector>(cur) || llvm::isa<llvm::ConstantAggregateZero>(cur)) {
+      ok = true;
+    } else if (!is_vec &&
+               (llvm::isa<llvm::PHINode>(cur) || llvm::isa<llvm::Argument>(cur) || llvm::isa<llvm::LoadInst>(cur) ||
+                llvm::isa<llvm::CallBase>(cur)) &&
+               is_proven_01(cur)) {
+      ok = register_leaf(cur);
+    } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(cur)) {
+      if (!is_vec) {
+        if (ic->getOperand(0)->getType()->isIntegerTy()) {
+          size_t saved_leaves = plan.leaves.size();
+          size_t saved_leaf_nodes = leaf_nodes.size();
+          size_t saved_topo = plan.topo.size();
+          if (collect(ic->getOperand(0)) && collect(ic->getOperand(1))) {
+            ok = true;
+          } else {
+            rollback(saved_topo, saved_leaves, saved_leaf_nodes);
+            ok = register_leaf(cur);
+          }
+        } else {
+          ok = register_leaf(cur);
+        }
+      }
+    } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
+      auto opc = bo->getOpcode();
+      if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Mul ||
+          opc == llvm::Instruction::And || opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor ||
+          opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr || opc == llvm::Instruction::AShr) {
+        size_t saved_leaves = plan.leaves.size();
+        size_t saved_leaf_nodes = leaf_nodes.size();
+        size_t saved_topo = plan.topo.size();
+        if (collect(bo->getOperand(0)) && collect(bo->getOperand(1))) {
+          ok = true;
+        } else {
+          rollback(saved_topo, saved_leaves, saved_leaf_nodes);
+          if (!is_vec && is_proven_01(cur)) {
+            ok = register_leaf(cur);
+          }
+        }
+      }
+    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+      size_t saved_leaves = plan.leaves.size();
+      size_t saved_leaf_nodes = leaf_nodes.size();
+      size_t saved_topo = plan.topo.size();
+      if (collect(sel->getCondition()) && collect(sel->getTrueValue()) && collect(sel->getFalseValue())) {
+        ok = true;
+      } else {
+        rollback(saved_topo, saved_leaves, saved_leaf_nodes);
+        if (!is_vec && is_proven_01(cur)) {
+          ok = register_leaf(cur);
+        }
+      }
+    } else if (auto* ci_cast = llvm::dyn_cast<llvm::CastInst>(cur)) {
+      auto opc = ci_cast->getOpcode();
+      if (opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt || opc == llvm::Instruction::Trunc) {
+        size_t saved_leaves = plan.leaves.size();
+        size_t saved_leaf_nodes = leaf_nodes.size();
+        size_t saved_topo = plan.topo.size();
+        if (collect(ci_cast->getOperand(0))) {
+          ok = true;
+        } else {
+          rollback(saved_topo, saved_leaves, saved_leaf_nodes);
+          if (!is_vec && is_proven_01(cur)) {
+            ok = register_leaf(cur);
+          }
+        }
+      }
+    } else if (auto* ee = llvm::dyn_cast<llvm::ExtractElementInst>(cur)) {
+      if (auto* idx_c = llvm::dyn_cast<llvm::ConstantInt>(ee->getIndexOperand()); idx_c && idx_c->getValue().ult(2)) {
+        ok = collect(ee->getVectorOperand());
+      }
+    } else if (auto* ie = llvm::dyn_cast<llvm::InsertElementInst>(cur)) {
+      if (auto* idx_c = llvm::dyn_cast<llvm::ConstantInt>(ie->getOperand(2)); idx_c && idx_c->getValue().ult(2)) {
+        bool v_ok = llvm::isa<llvm::PoisonValue>(ie->getOperand(0)) || llvm::isa<llvm::UndefValue>(ie->getOperand(0)) ||
+                    collect(ie->getOperand(0));
+        ok = v_ok && collect(ie->getOperand(1));
+      }
+    } else if (auto* sv = llvm::dyn_cast<llvm::ShuffleVectorInst>(cur)) {
+      bool v0_ok = llvm::isa<llvm::PoisonValue>(sv->getOperand(0)) || llvm::isa<llvm::UndefValue>(sv->getOperand(0)) ||
+                   collect(sv->getOperand(0));
+      bool v1_ok = llvm::isa<llvm::PoisonValue>(sv->getOperand(1)) || llvm::isa<llvm::UndefValue>(sv->getOperand(1)) ||
+                   collect(sv->getOperand(1));
+      ok = v0_ok && v1_ok;
+    } else if (!is_vec && (!strict_01 || is_proven_01(cur))) {
+      ok = register_leaf(cur);
+    }
+
+    active.erase(cur);
+    if (!ok) return false;
+    visited.insert(cur);
+    plan.topo.push_back(cur);
+    return true;
+  };
+
+  if (!collect(root)) {
+    plan.certainty = saw_cycle ? DomainCertainty::CycleAssumed : DomainCertainty::NotProven;
+    return plan;
+  }
+  plan.certainty = DomainCertainty::Proven;
+  return plan;
+}
+
+void eval_cone_assignment(const BooleanConePlan& plan, uint32_t mask,
+                          std::unordered_map<const llvm::Value*, EvalVal>& env, bool* saw_overshift = nullptr) {
+  env.clear();
+  for (const llvm::Value* cur : plan.topo) {
+    bool is_vec = false;
+    unsigned bw = 0;
+    is_supported_cone_type(cur->getType(), is_vec, bw);
+    EvalVal ev;
+    ev.is_vec = is_vec;
+    ev.elem_bits = bw;
+
+    if (auto lit = plan.leaf_bit.find(cur); lit != plan.leaf_bit.end()) {
+      uint64_t bit = (mask >> lit->second) & 1u;
+      ev.lane0 = llvm::APInt(bw, bit);
+    } else if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
+      ev.lane0 = ci->getValue();
+    } else if (llvm::isa<llvm::ConstantAggregateZero>(cur)) {
+      ev.lane0 = llvm::APInt(bw, 0);
+      ev.lane1 = llvm::APInt(bw, 0);
+    } else if (auto* cdv = llvm::dyn_cast<llvm::ConstantDataVector>(cur)) {
+      ev.lane0 = cdv->getElementAsAPInt(0);
+      ev.lane1 = cdv->getElementAsAPInt(1);
+    } else if (auto* cv = llvm::dyn_cast<llvm::ConstantVector>(cur)) {
+      auto get_c = [&](unsigned i) {
+        if (auto* e = llvm::dyn_cast<llvm::ConstantInt>(cv->getOperand(i))) return e->getValue();
+        return llvm::APInt(bw, 0);
+      };
+      ev.lane0 = get_c(0);
+      ev.lane1 = get_c(1);
+    } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
+      const EvalVal& a = env.at(bo->getOperand(0));
+      const EvalVal& b = env.at(bo->getOperand(1));
+      ev.lane0 = eval_apint_binop(bo->getOpcode(), a.lane0, b.lane0, saw_overshift);
+      if (is_vec) ev.lane1 = eval_apint_binop(bo->getOpcode(), a.lane1, b.lane1, saw_overshift);
+    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+      const EvalVal& c = env.at(sel->getCondition());
+      const EvalVal& t = env.at(sel->getTrueValue());
+      const EvalVal& f = env.at(sel->getFalseValue());
+      ev.lane0 = !c.lane0.isZero() ? t.lane0 : f.lane0;
+      if (is_vec) {
+        bool c1 = c.is_vec ? !c.lane1.isZero() : !c.lane0.isZero();
+        ev.lane1 = c1 ? t.lane1 : f.lane1;
+      }
+    } else if (auto* ci_cast = llvm::dyn_cast<llvm::CastInst>(cur)) {
+      const EvalVal& src = env.at(ci_cast->getOperand(0));
+      ev.lane0 = eval_apint_cast(ci_cast->getOpcode(), src.lane0, bw);
+      if (is_vec) ev.lane1 = eval_apint_cast(ci_cast->getOpcode(), src.lane1, bw);
+    } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(cur)) {
+      const EvalVal& a = env.at(ic->getOperand(0));
+      const EvalVal& b = env.at(ic->getOperand(1));
+      bool cmp = llvm::ICmpInst::compare(a.lane0, b.lane0, ic->getPredicate());
+      ev.lane0 = llvm::APInt(1, cmp ? 1u : 0u);
+    } else if (auto* ee = llvm::dyn_cast<llvm::ExtractElementInst>(cur)) {
+      const EvalVal& vec = env.at(ee->getVectorOperand());
+      bool is_lane0 = llvm::cast<llvm::ConstantInt>(ee->getIndexOperand())->getValue().isZero();
+      ev.lane0 = is_lane0 ? vec.lane0 : vec.lane1;
+    } else if (auto* ie = llvm::dyn_cast<llvm::InsertElementInst>(cur)) {
+      if (auto it = env.find(ie->getOperand(0)); it != env.end()) {
+        ev.lane0 = it->second.lane0;
+        ev.lane1 = it->second.lane1;
+      } else {
+        ev.lane0 = llvm::APInt(bw, 0);
+        ev.lane1 = llvm::APInt(bw, 0);
+      }
+      const EvalVal& elem = env.at(ie->getOperand(1));
+      bool is_lane0 = llvm::cast<llvm::ConstantInt>(ie->getOperand(2))->getValue().isZero();
+      if (is_lane0) ev.lane0 = elem.lane0;
+      else ev.lane1 = elem.lane0;
+    } else if (auto* sv = llvm::dyn_cast<llvm::ShuffleVectorInst>(cur)) {
+      auto read_lane = [&](int idx) -> llvm::APInt {
+        if (idx < 0) return llvm::APInt(bw, 0);
+        const llvm::Value* src_v = (idx < 2) ? sv->getOperand(0) : sv->getOperand(1);
+        auto it = env.find(src_v);
+        if (it == env.end()) return llvm::APInt(bw, 0);
+        return ((idx & 1) == 0) ? it->second.lane0 : it->second.lane1;
+      };
+      ev.lane0 = read_lane(sv->getMaskValue(0));
+      ev.lane1 = read_lane(sv->getMaskValue(1));
+    }
+    env[cur] = std::move(ev);
+  }
+}
+
 }  // namespace
 
 bool has_undef_poison_or_freeze(const llvm::Value* root) {
@@ -241,275 +551,33 @@ DomainCertainty is_provably_boolean(const llvm::Value* v) {
   return classifier.classify(v);
 }
 
-FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_t max_leaves, uint32_t max_targets) {
+FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_t max_leaves, uint32_t max_targets,
+                                bool reject_undef_poison_freeze) {
   FiniteTargets out;
-  if (!root || !root->getType()->isIntegerTy()) {
+  BooleanConePlan plan = collect_boolean_cone_plan(root, strict_01, max_leaves);
+  if (!plan.is_proven()) {
+    out.certainty = plan.certainty;
     return out;
   }
-  unsigned root_bw = root->getType()->getIntegerBitWidth();
-  if (root_bw == 0 || root_bw > kMaxEvalBits) {
-    return out;
-  }
-  max_leaves = std::min<uint32_t>(max_leaves, 14u);
-
-  BooleanClassifier bool_classifier;
-  bool saw_cycle = false;
-
-  auto is_proven_01 = [&](const llvm::Value* v) -> bool {
-    DomainCertainty c = bool_classifier.classify(v);
-    if (c == DomainCertainty::CycleAssumed) {
-      saw_cycle = true;
-    }
-    return c == DomainCertainty::Proven;
-  };
-
-  struct EvalVal {
-    bool is_vec = false;
-    unsigned elem_bits = 64;
-    llvm::APInt lane0{64, 0};
-    llvm::APInt lane1{64, 0};
-  };
-
-  std::vector<const llvm::Value*> topo;
-  std::unordered_set<const llvm::Value*> visited;
-  std::unordered_set<const llvm::Value*> active;
-  std::unordered_map<const llvm::Value*, uint32_t> key_to_bit;
-  std::unordered_map<const llvm::Value*, uint32_t> leaf_bit;
-  std::vector<const llvm::Value*> leaves;
-  std::vector<const llvm::Value*> leaf_nodes;
-
-  auto canonical_bool_key = [](const llvm::Value* v) -> const llvm::Value* {
-    while (v) {
-      if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v)) {
-        v = ze->getOperand(0);
-        continue;
+  if (reject_undef_poison_freeze) {
+    for (const llvm::Value* cur : plan.topo) {
+      if (llvm::isa<llvm::UndefValue>(cur) || llvm::isa<llvm::PoisonValue>(cur) || llvm::isa<llvm::FreezeInst>(cur)) {
+        return out;
       }
-      if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
-        v = tr->getOperand(0);
-        continue;
-      }
-      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::And) {
-        if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); c1 && c1->isOne()) {
-          v = bo->getOperand(0);
-          continue;
-        }
-        if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0)); c0 && c0->isOne()) {
-          v = bo->getOperand(1);
-          continue;
-        }
-      }
-      break;
     }
-    return v;
-  };
-
-  auto register_leaf = [&](const llvm::Value* v) -> bool {
-    if (leaf_bit.contains(v)) return true;
-    const llvm::Value* key = canonical_bool_key(v);
-    if (auto kit = key_to_bit.find(key); kit != key_to_bit.end()) {
-      leaf_bit[v] = kit->second;
-      leaf_nodes.push_back(v);
-      return true;
-    }
-    if (leaves.size() >= max_leaves) return false;
-    uint32_t bit = static_cast<uint32_t>(leaves.size());
-    key_to_bit[key] = bit;
-    leaves.push_back(key);
-    leaf_bit[v] = bit;
-    leaf_nodes.push_back(v);
-    return true;
-  };
-
-  auto rollback = [&](size_t saved_topo, size_t saved_leaves, size_t saved_leaf_nodes) {
-    for (size_t i = saved_topo; i < topo.size(); ++i) {
-      visited.erase(topo[i]);
-    }
-    topo.resize(saved_topo);
-    for (size_t i = saved_leaf_nodes; i < leaf_nodes.size(); ++i) {
-      leaf_bit.erase(leaf_nodes[i]);
-    }
-    leaf_nodes.resize(saved_leaf_nodes);
-    for (size_t i = saved_leaves; i < leaves.size(); ++i) {
-      key_to_bit.erase(leaves[i]);
-    }
-    leaves.resize(saved_leaves);
-  };
-
-  std::function<bool(const llvm::Value*)> collect = [&](const llvm::Value* cur) -> bool {
-    if (!cur) return false;
-    bool is_vec = false;
-    unsigned elem_bits = 0;
-    if (!is_supported_cone_type(cur->getType(), is_vec, elem_bits)) return false;
-    if (visited.contains(cur)) return true;
-    if (!active.insert(cur).second) {
-      saw_cycle = true;
-      return false;
-    }
-
-    bool ok = false;
-    if (llvm::isa<llvm::ConstantInt>(cur) || llvm::isa<llvm::ConstantDataVector>(cur) ||
-        llvm::isa<llvm::ConstantVector>(cur) || llvm::isa<llvm::ConstantAggregateZero>(cur)) {
-      ok = true;
-    } else if (!is_vec &&
-               (llvm::isa<llvm::ICmpInst>(cur) || llvm::isa<llvm::PHINode>(cur) || llvm::isa<llvm::Argument>(cur) ||
-                llvm::isa<llvm::LoadInst>(cur) || llvm::isa<llvm::CallBase>(cur)) &&
-               is_proven_01(cur)) {
-      ok = register_leaf(cur);
-    } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
-      auto opc = bo->getOpcode();
-      if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Mul ||
-          opc == llvm::Instruction::And || opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor ||
-          opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr || opc == llvm::Instruction::AShr) {
-        size_t saved_leaves = leaves.size();
-        size_t saved_leaf_nodes = leaf_nodes.size();
-        size_t saved_topo = topo.size();
-        if (collect(bo->getOperand(0)) && collect(bo->getOperand(1))) {
-          ok = true;
-        } else {
-          rollback(saved_topo, saved_leaves, saved_leaf_nodes);
-          if (!is_vec && is_proven_01(cur)) {
-            ok = register_leaf(cur);
-          }
-        }
-      }
-    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
-      size_t saved_leaves = leaves.size();
-      size_t saved_leaf_nodes = leaf_nodes.size();
-      size_t saved_topo = topo.size();
-      if (collect(sel->getCondition()) && collect(sel->getTrueValue()) && collect(sel->getFalseValue())) {
-        ok = true;
-      } else {
-        rollback(saved_topo, saved_leaves, saved_leaf_nodes);
-        if (!is_vec && is_proven_01(cur)) {
-          ok = register_leaf(cur);
-        }
-      }
-    } else if (auto* ci_cast = llvm::dyn_cast<llvm::CastInst>(cur)) {
-      auto opc = ci_cast->getOpcode();
-      if (opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt || opc == llvm::Instruction::Trunc) {
-        size_t saved_leaves = leaves.size();
-        size_t saved_leaf_nodes = leaf_nodes.size();
-        size_t saved_topo = topo.size();
-        if (collect(ci_cast->getOperand(0))) {
-          ok = true;
-        } else {
-          rollback(saved_topo, saved_leaves, saved_leaf_nodes);
-          if (!is_vec && is_proven_01(cur)) {
-            ok = register_leaf(cur);
-          }
-        }
-      }
-    } else if (auto* ee = llvm::dyn_cast<llvm::ExtractElementInst>(cur)) {
-      if (auto* idx_c = llvm::dyn_cast<llvm::ConstantInt>(ee->getIndexOperand()); idx_c && idx_c->getValue().ult(2)) {
-        ok = collect(ee->getVectorOperand());
-      }
-    } else if (auto* ie = llvm::dyn_cast<llvm::InsertElementInst>(cur)) {
-      if (auto* idx_c = llvm::dyn_cast<llvm::ConstantInt>(ie->getOperand(2)); idx_c && idx_c->getValue().ult(2)) {
-        bool v_ok = llvm::isa<llvm::PoisonValue>(ie->getOperand(0)) || llvm::isa<llvm::UndefValue>(ie->getOperand(0)) ||
-                    collect(ie->getOperand(0));
-        ok = v_ok && collect(ie->getOperand(1));
-      }
-    } else if (auto* sv = llvm::dyn_cast<llvm::ShuffleVectorInst>(cur)) {
-      bool v0_ok = llvm::isa<llvm::PoisonValue>(sv->getOperand(0)) || llvm::isa<llvm::UndefValue>(sv->getOperand(0)) ||
-                   collect(sv->getOperand(0));
-      bool v1_ok = llvm::isa<llvm::PoisonValue>(sv->getOperand(1)) || llvm::isa<llvm::UndefValue>(sv->getOperand(1)) ||
-                   collect(sv->getOperand(1));
-      ok = v0_ok && v1_ok;
-    } else if (!is_vec && (!strict_01 || is_proven_01(cur))) {
-      ok = register_leaf(cur);
-    }
-
-    active.erase(cur);
-    if (!ok) return false;
-    visited.insert(cur);
-    topo.push_back(cur);
-    return true;
-  };
-
-  if (!collect(root)) {
-    out.certainty = saw_cycle ? DomainCertainty::CycleAssumed : DomainCertainty::NotProven;
-    return out;
   }
 
-  const uint32_t num_assignments = 1u << leaves.size();
+  const uint32_t num_assignments = 1u << plan.leaves.size();
   out.values.reserve(num_assignments);
   std::unordered_map<const llvm::Value*, EvalVal> env;
-  env.reserve(topo.size() * 2);
+  env.reserve(plan.topo.size() * 2);
+  bool saw_overshift = false;
 
   for (uint32_t mask = 0; mask < num_assignments; ++mask) {
-    env.clear();
-    for (const llvm::Value* cur : topo) {
-      bool is_vec = false;
-      unsigned bw = 0;
-      is_supported_cone_type(cur->getType(), is_vec, bw);
-      EvalVal ev;
-      ev.is_vec = is_vec;
-      ev.elem_bits = bw;
-
-      if (auto lit = leaf_bit.find(cur); lit != leaf_bit.end()) {
-        uint64_t bit = (mask >> lit->second) & 1u;
-        ev.lane0 = llvm::APInt(bw, bit);
-      } else if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
-        ev.lane0 = ci->getValue();
-      } else if (llvm::isa<llvm::ConstantAggregateZero>(cur)) {
-        ev.lane0 = llvm::APInt(bw, 0);
-        ev.lane1 = llvm::APInt(bw, 0);
-      } else if (auto* cdv = llvm::dyn_cast<llvm::ConstantDataVector>(cur)) {
-        ev.lane0 = cdv->getElementAsAPInt(0);
-        ev.lane1 = cdv->getElementAsAPInt(1);
-      } else if (auto* cv = llvm::dyn_cast<llvm::ConstantVector>(cur)) {
-        auto get_c = [&](unsigned i) {
-          if (auto* e = llvm::dyn_cast<llvm::ConstantInt>(cv->getOperand(i))) return e->getValue();
-          return llvm::APInt(bw, 0);
-        };
-        ev.lane0 = get_c(0);
-        ev.lane1 = get_c(1);
-      } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
-        const EvalVal& a = env.at(bo->getOperand(0));
-        const EvalVal& b = env.at(bo->getOperand(1));
-        ev.lane0 = eval_apint_binop(bo->getOpcode(), a.lane0, b.lane0);
-        if (is_vec) ev.lane1 = eval_apint_binop(bo->getOpcode(), a.lane1, b.lane1);
-      } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
-        const EvalVal& c = env.at(sel->getCondition());
-        const EvalVal& t = env.at(sel->getTrueValue());
-        const EvalVal& f = env.at(sel->getFalseValue());
-        ev.lane0 = !c.lane0.isZero() ? t.lane0 : f.lane0;
-        if (is_vec) {
-          bool c1 = c.is_vec ? !c.lane1.isZero() : !c.lane0.isZero();
-          ev.lane1 = c1 ? t.lane1 : f.lane1;
-        }
-      } else if (auto* ci_cast = llvm::dyn_cast<llvm::CastInst>(cur)) {
-        const EvalVal& src = env.at(ci_cast->getOperand(0));
-        ev.lane0 = eval_apint_cast(ci_cast->getOpcode(), src.lane0, bw);
-        if (is_vec) ev.lane1 = eval_apint_cast(ci_cast->getOpcode(), src.lane1, bw);
-      } else if (auto* ee = llvm::dyn_cast<llvm::ExtractElementInst>(cur)) {
-        const EvalVal& vec = env.at(ee->getVectorOperand());
-        bool is_lane0 = llvm::cast<llvm::ConstantInt>(ee->getIndexOperand())->getValue().isZero();
-        ev.lane0 = is_lane0 ? vec.lane0 : vec.lane1;
-      } else if (auto* ie = llvm::dyn_cast<llvm::InsertElementInst>(cur)) {
-        if (auto it = env.find(ie->getOperand(0)); it != env.end()) {
-          ev.lane0 = it->second.lane0;
-          ev.lane1 = it->second.lane1;
-        } else {
-          ev.lane0 = llvm::APInt(bw, 0);
-          ev.lane1 = llvm::APInt(bw, 0);
-        }
-        const EvalVal& elem = env.at(ie->getOperand(1));
-        bool is_lane0 = llvm::cast<llvm::ConstantInt>(ie->getOperand(2))->getValue().isZero();
-        if (is_lane0) ev.lane0 = elem.lane0;
-        else ev.lane1 = elem.lane0;
-      } else if (auto* sv = llvm::dyn_cast<llvm::ShuffleVectorInst>(cur)) {
-        auto read_lane = [&](int idx) -> llvm::APInt {
-          if (idx < 0) return llvm::APInt(bw, 0);
-          const llvm::Value* src_v = (idx < 2) ? sv->getOperand(0) : sv->getOperand(1);
-          auto it = env.find(src_v);
-          if (it == env.end()) return llvm::APInt(bw, 0);
-          return ((idx & 1) == 0) ? it->second.lane0 : it->second.lane1;
-        };
-        ev.lane0 = read_lane(sv->getMaskValue(0));
-        ev.lane1 = read_lane(sv->getMaskValue(1));
-      }
-      env[cur] = std::move(ev);
+    eval_cone_assignment(plan, mask, env, reject_undef_poison_freeze ? &saw_overshift : nullptr);
+    if (saw_overshift) {
+      out.values.clear();
+      return out;
     }
     out.values.push_back(env.at(root).lane0);
   }
@@ -526,22 +594,106 @@ FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_
   return out;
 }
 
-FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomainOptions& opts) {
-  FiniteTargets out;
-  if (!root) return out;
-  if (opts.reject_undef_poison_freeze && has_undef_poison_or_freeze(root)) {
+BooleanConeImplications analyze_boolean_cone_implications(
+    const llvm::Value* root, uint32_t num_buckets, const std::function<int32_t(const llvm::APInt&)>& classify_output,
+    uint32_t max_leaves) {
+  BooleanConeImplications out;
+  if (!root || num_buckets == 0 || !classify_output || !root->getType()->isIntegerTy()) {
+    return out;
+  }
+  max_leaves = std::min<uint32_t>(max_leaves, 12u);
+
+  BooleanConePlan plan = collect_boolean_cone_plan(root, /*strict_01=*/true, max_leaves);
+  if (!plan.is_proven()) {
+    out.certainty = plan.certainty;
     return out;
   }
 
+  for (const llvm::Value* cur : plan.topo) {
+    if (llvm::isa<llvm::UndefValue>(cur) || llvm::isa<llvm::PoisonValue>(cur) || llvm::isa<llvm::FreezeInst>(cur)) {
+      return out;
+    }
+  }
+
+  std::vector<const llvm::Value*> scalar_nodes;
+  scalar_nodes.reserve(plan.topo.size());
+  for (const llvm::Value* cur : plan.topo) {
+    if (!llvm::isa<llvm::Constant>(cur) && cur->getType()->isIntegerTy()) {
+      scalar_nodes.push_back(cur);
+    }
+  }
+
+  struct RunningBucket {
+    bool any_sat = false;
+    std::vector<uint8_t> invariant;
+    std::vector<llvm::APInt> values;
+  };
+  std::vector<RunningBucket> running(num_buckets);
+  for (auto& rb : running) {
+    rb.invariant.assign(scalar_nodes.size(), 0);
+    rb.values.resize(scalar_nodes.size());
+  }
+
+  const uint32_t num_assignments = 1u << plan.leaves.size();
+  std::unordered_map<const llvm::Value*, EvalVal> env;
+  env.reserve(plan.topo.size() * 2);
+  bool saw_overshift = false;
+
+  for (uint32_t mask = 0; mask < num_assignments; ++mask) {
+    eval_cone_assignment(plan, mask, env, &saw_overshift);
+    if (saw_overshift) {
+      return out;
+    }
+    int32_t bidx = classify_output(env.at(root).lane0);
+    if (bidx < 0 || static_cast<uint32_t>(bidx) >= num_buckets) continue;
+    RunningBucket& rb = running[static_cast<uint32_t>(bidx)];
+    if (!rb.any_sat) {
+      rb.any_sat = true;
+      for (size_t j = 0; j < scalar_nodes.size(); ++j) {
+        rb.invariant[j] = 1;
+        rb.values[j] = env.at(scalar_nodes[j]).lane0;
+      }
+    } else {
+      for (size_t j = 0; j < scalar_nodes.size(); ++j) {
+        if (rb.invariant[j] && rb.values[j] != env.at(scalar_nodes[j]).lane0) {
+          rb.invariant[j] = 0;
+        }
+      }
+    }
+  }
+
+  out.buckets.resize(num_buckets);
+  for (uint32_t b = 0; b < num_buckets; ++b) {
+    out.buckets[b].reachable = running[b].any_sat;
+    if (!running[b].any_sat) continue;
+    for (size_t j = 0; j < scalar_nodes.size(); ++j) {
+      if (running[b].invariant[j]) {
+        out.buckets[b].implied_consts.emplace_back(scalar_nodes[j], std::move(running[b].values[j]));
+      }
+    }
+  }
+  out.certainty = DomainCertainty::Proven;
+  return out;
+}
+
+FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomainOptions& opts) {
+  FiniteTargets out;
+  if (!root) return out;
+
   bool saw_cycle = false;
   if (root->getType()->isIntegerTy()) {
-    FiniteTargets cone = eval_boolean_cone(root, opts.strict_01, opts.max_leaves, opts.max_targets);
+    FiniteTargets cone =
+        eval_boolean_cone(root, opts.strict_01, opts.max_leaves, opts.max_targets, opts.reject_undef_poison_freeze);
     if (cone.certainty == DomainCertainty::Proven) {
       return cone;
     }
     if (cone.certainty == DomainCertainty::CycleAssumed) {
       saw_cycle = true;
     }
+  }
+
+  if (opts.reject_undef_poison_freeze && has_undef_poison_or_freeze(root)) {
+    return out;
   }
 
   if (!opts.allow_structural_fallback) {

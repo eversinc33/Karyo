@@ -73,7 +73,36 @@ DomainCertainty is_provably_boolean(const llvm::Value* v);
 /// Exact lockstep boolean-domain cone evaluator over `{0, 1}` leaves (scalar & `<2 x iN>`),
 /// supporting integer bitwidths up to 128 bits via `llvm::APInt`.
 FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01 = true, uint32_t max_leaves = 14,
-                                uint32_t max_targets = 0);
+                                uint32_t max_targets = 0, bool reject_undef_poison_freeze = false);
+
+/// Per-bucket exact implications produced by `analyze_boolean_cone_implications`.
+struct BooleanConeBucket {
+  /// True iff at least one 0/1 leaf assignment evaluated into this bucket.
+  bool reachable = false;
+  /// Every non-constant scalar integer `Value*` in the cone whose evaluated value was
+  /// identical across every assignment landing in this bucket.
+  std::vector<std::pair<const llvm::Value*, llvm::APInt>> implied_consts;
+};
+
+/// Result of partitioning a 0/1-leaf boolean cone's output space into equivalence buckets.
+struct BooleanConeImplications {
+  DomainCertainty certainty = DomainCertainty::NotProven;
+  std::vector<BooleanConeBucket> buckets;
+
+  bool is_proven() const { return certainty == DomainCertainty::Proven; }
+};
+
+/// Exact finite-boolean implication analysis over a strict `{0, 1}`-leaf cone rooted at `root`.
+/// Evaluates `root` over all `2^k` (`k <= max_leaves`, clamped to 12) assignments and maps each
+/// output into a bucket index `[0, num_buckets)` via `classify_output` (indices outside
+/// `[0, num_buckets)` are ignored). For each bucket, records reachability and every non-constant
+/// scalar node in the cone that is invariant across all satisfying assignments.
+///
+/// Fails closed (`NotProven` / `CycleAssumed`) if `root` contains `undef`/`poison`/`freeze`,
+/// depends on non-boolean leaves, touches a cycle, or triggers an out-of-range shift.
+BooleanConeImplications analyze_boolean_cone_implications(
+    const llvm::Value* root, uint32_t num_buckets, const std::function<int32_t(const llvm::APInt&)>& classify_output,
+    uint32_t max_leaves = 12);
 
 /// Unified static finite-target evaluator combining:
 /// 1. Optional `undef`/`poison`/`freeze` rejection,

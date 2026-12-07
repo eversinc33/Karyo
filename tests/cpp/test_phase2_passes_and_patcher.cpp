@@ -1621,3 +1621,97 @@ TEST(Phase2PatcherTest, OverlappingGeneratedPdataRangesRejected) {
 
   EXPECT_THROW(karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {spec}), std::runtime_error);
 }
+
+TEST(Phase2PassesTest, BooleanConeImplicationsExactBucketsAndFailClosed) {
+  const char* ir = R"(
+define i64 @cone_impl(i64 %a, i64 %b, i64 %c) {
+entry:
+  %ca = icmp eq i64 %a, 0
+  %cb = icmp eq i64 %b, 0
+  %cc = icmp eq i64 %c, 0
+  %za = zext i1 %ca to i64
+  %zb = zext i1 %cb to i64
+  %zc = zext i1 %cc to i64
+  ; Reassociated multi-way encoding:
+  ;   ca=0 -> 100
+  ;   ca=1, cb=0 -> 200
+  ;   ca=1, cb=1, cc=0 -> 300
+  ;   ca=1, cb=1, cc=1 -> 400
+  %ab = and i64 %za, %zb
+  %abc = and i64 %ab, %zc
+  %t0 = mul i64 %za, 100
+  %t1 = mul i64 %ab, 100
+  %t2 = mul i64 %abc, 100
+  %s0 = add i64 %t0, 100
+  %s1 = add i64 %s0, %t1
+  %root = add i64 %s1, %t2
+
+  ; Freeze leaf must fail closed.
+  %fr = freeze i1 %ca
+  %zf = zext i1 %fr to i64
+  %bad = add i64 %zf, 10
+  ret i64 %root
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  llvm::Function* F = mod->module().getFunction("cone_impl");
+  ASSERT_NE(F, nullptr);
+  auto find_val = [&](const char* name) -> llvm::Value* {
+    for (auto& BB : *F) {
+      for (auto& I : BB) {
+        if (I.getName() == name) return &I;
+      }
+    }
+    return nullptr;
+  };
+
+  llvm::Value* root = find_val("root");
+  llvm::Value* ca = find_val("ca");
+  llvm::Value* cb = find_val("cb");
+  llvm::Value* cc = find_val("cc");
+  llvm::Value* ab = find_val("ab");
+  llvm::Value* bad = find_val("bad");
+  ASSERT_TRUE(root && ca && cb && cc && ab && bad);
+
+  // Buckets: 0 -> 100, 1 -> 200, 2 -> {300, 400} (multi-case), 3 -> default (unreachable)
+  auto impl = karyo::analyze_boolean_cone_implications(root, 4, [](const llvm::APInt& v) -> int32_t {
+    uint64_t x = v.getZExtValue();
+    if (x == 100) return 0;
+    if (x == 200) return 1;
+    if (x == 300 || x == 400) return 2;
+    return 3;
+  });
+  ASSERT_TRUE(impl.is_proven());
+  ASSERT_EQ(impl.buckets.size(), 4u);
+  EXPECT_TRUE(impl.buckets[0].reachable);
+  EXPECT_TRUE(impl.buckets[1].reachable);
+  EXPECT_TRUE(impl.buckets[2].reachable);
+  EXPECT_FALSE(impl.buckets[3].reachable);
+
+  auto find_const = [](const karyo::BooleanConeBucket& b, const llvm::Value* v) -> std::optional<uint64_t> {
+    for (const auto& [val, ap] : b.implied_consts) {
+      if (val == v) return ap.getZExtValue();
+    }
+    return std::nullopt;
+  };
+  // Bucket 0 (100): ca=0, ab=0; cb/cc unconstrained.
+  EXPECT_EQ(find_const(impl.buckets[0], ca), 0u);
+  EXPECT_EQ(find_const(impl.buckets[0], ab), 0u);
+  EXPECT_FALSE(find_const(impl.buckets[0], cb).has_value());
+  // Bucket 1 (200): ca=1, cb=0, ab=0; cc unconstrained.
+  EXPECT_EQ(find_const(impl.buckets[1], ca), 1u);
+  EXPECT_EQ(find_const(impl.buckets[1], cb), 0u);
+  EXPECT_EQ(find_const(impl.buckets[1], ab), 0u);
+  EXPECT_FALSE(find_const(impl.buckets[1], cc).has_value());
+  // Bucket 2 (300 or 400): ca=1, cb=1, ab=1; cc varies (0 or 1) so must NOT be claimed invariant.
+  EXPECT_EQ(find_const(impl.buckets[2], ca), 1u);
+  EXPECT_EQ(find_const(impl.buckets[2], cb), 1u);
+  EXPECT_EQ(find_const(impl.buckets[2], ab), 1u);
+  EXPECT_FALSE(find_const(impl.buckets[2], cc).has_value());
+
+  // Freeze leaf must fail closed.
+  auto bad_impl = karyo::analyze_boolean_cone_implications(
+      bad, 2, [](const llvm::APInt& v) -> int32_t { return v.getZExtValue() == 10 ? 0 : 1; });
+  EXPECT_FALSE(bad_impl.is_proven());
+}
