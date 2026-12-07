@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <queue>
 #include <set>
 #include <unordered_map>
@@ -122,32 +123,79 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
     }
     if (!stack_alloca || stack_size == 0) continue;
 
-    std::unordered_map<llvm::Value*, std::optional<int64_t>> memo;
+    struct OffInfo {
+      int64_t off = 0;
+      uint64_t align_req = 0;
+    };
+    std::unordered_map<llvm::Value*, std::optional<OffInfo>> memo;
     std::unordered_set<llvm::Value*> visiting;
     uint64_t required_stack_align = 0;
 
-    std::function<std::optional<int64_t>(llvm::Value*)> resolve_off = [&](llvm::Value* val) -> std::optional<int64_t> {
+    auto and_used_in_nonmem_check = [&](llvm::BinaryOperator* and_inst) -> bool {
+      std::vector<llvm::Instruction*> work{and_inst};
+      std::unordered_set<llvm::Instruction*> seen{and_inst};
+      while (!work.empty()) {
+        llvm::Instruction* cur = work.back();
+        work.pop_back();
+        for (llvm::User* u : cur->users()) {
+          if (llvm::isa<llvm::ICmpInst>(u)) return true;
+          if (auto* ubo = llvm::dyn_cast<llvm::BinaryOperator>(u)) {
+            auto opc = ubo->getOpcode();
+            if (opc == llvm::Instruction::Sub) {
+              if (!(ubo->getOperand(0) == cur && llvm::isa<llvm::ConstantInt>(ubo->getOperand(1)))) {
+                return true;
+              }
+              if (seen.insert(ubo).second) work.push_back(ubo);
+            } else if (opc == llvm::Instruction::Add) {
+              if ((ubo->getOperand(0) == cur && llvm::isa<llvm::ConstantInt>(ubo->getOperand(1))) ||
+                  (ubo->getOperand(1) == cur && llvm::isa<llvm::ConstantInt>(ubo->getOperand(0)))) {
+                if (seen.insert(ubo).second) work.push_back(ubo);
+              }
+            }
+          }
+        }
+      }
+      return false;
+    };
+
+    std::function<std::optional<OffInfo>(llvm::Value*)> resolve_off = [&](llvm::Value* val) -> std::optional<OffInfo> {
       if (auto it = memo.find(val); it != memo.end()) return it->second;
       if (!visiting.insert(val).second) return std::nullopt;
 
-      std::optional<int64_t> res;
+      std::optional<OffInfo> res;
       if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(val)) {
         llvm::Value* ptr = pti->getPointerOperand();
-        llvm::APInt ap_off(64, 0);
+        llvm::APInt ap_off = gep_offset_apint(dl, ptr);
         llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, ap_off, true);
         if (base == stack_alloca) {
-          res = ap_off.getSExtValue();
+          res = OffInfo{ap_off.getSExtValue(), 0};
         }
       } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(val)) {
         if (bo->getOpcode() == llvm::Instruction::Add) {
-          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
-            if (auto lhs = resolve_off(bo->getOperand(0))) res = *lhs + ci->getSExtValue();
-          } else if (auto* ci0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) {
-            if (auto rhs = resolve_off(bo->getOperand(1))) res = *rhs + ci0->getSExtValue();
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); ci && ci->getBitWidth() <= 64) {
+            if (auto lhs = resolve_off(bo->getOperand(0))) {
+              int64_t sum = 0;
+              if (!__builtin_add_overflow(lhs->off, ci->getSExtValue(), &sum)) {
+                res = OffInfo{sum, lhs->align_req};
+              }
+            }
+          } else if (auto* ci0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
+                     ci0 && ci0->getBitWidth() <= 64) {
+            if (auto rhs = resolve_off(bo->getOperand(1))) {
+              int64_t sum = 0;
+              if (!__builtin_add_overflow(rhs->off, ci0->getSExtValue(), &sum)) {
+                res = OffInfo{sum, rhs->align_req};
+              }
+            }
           }
         } else if (bo->getOpcode() == llvm::Instruction::Sub) {
-          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
-            if (auto lhs = resolve_off(bo->getOperand(0))) res = *lhs - ci->getSExtValue();
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); ci && ci->getBitWidth() <= 64) {
+            if (auto lhs = resolve_off(bo->getOperand(0))) {
+              int64_t diff = 0;
+              if (!__builtin_sub_overflow(lhs->off, ci->getSExtValue(), &diff)) {
+                res = OffInfo{diff, lhs->align_req};
+              }
+            }
           }
         } else if (bo->getOpcode() == llvm::Instruction::And) {
           auto try_align = [&](llvm::Value* base_v, llvm::Value* mask_v) {
@@ -155,18 +203,19 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
             if (!ci || ci->getBitWidth() > 64) return;
             int64_t mask = ci->getSExtValue();
             if (mask >= 0) return;
-            uint64_t align = static_cast<uint64_t>(-mask);
+            uint64_t align = 0ULL - static_cast<uint64_t>(mask);
             if (align < 8 || align > 64 || (align & (align - 1)) != 0) return;
+            if (and_used_in_nonmem_check(bo)) return;
             if (auto lhs = resolve_off(base_v)) {
-              required_stack_align = std::max(required_stack_align, align);
-              res = (*lhs) & mask;
+              int64_t aligned_off = static_cast<int64_t>(static_cast<uint64_t>(lhs->off) & static_cast<uint64_t>(mask));
+              res = OffInfo{aligned_off, std::max(lhs->align_req, align)};
             }
           };
           try_align(bo->getOperand(0), bo->getOperand(1));
           if (!res) try_align(bo->getOperand(1), bo->getOperand(0));
         }
       } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(val)) {
-        std::optional<int64_t> common;
+        std::optional<OffInfo> common;
         bool ok = phi->getNumIncomingValues() > 0;
         for (unsigned i = 0; i < phi->getNumIncomingValues() && ok; ++i) {
           llvm::Value* inc = phi->getIncomingValue(i);
@@ -176,8 +225,10 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
             ok = false;
           } else if (!common) {
             common = *sub;
-          } else if (*common != *sub) {
+          } else if (common->off != sub->off) {
             ok = false;
+          } else {
+            common->align_req = std::max(common->align_req, sub->align_req);
           }
         }
         if (ok && common) res = common;
@@ -188,24 +239,100 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
       return res;
     };
 
-    auto extract_stack_ptr_off = [&](llvm::Value* ptr_op) -> std::optional<int64_t> {
+    auto extract_stack_ptr_off = [&](llvm::Value* ptr_op) -> std::optional<OffInfo> {
       int64_t extra = 0;
       while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ptr_op)) {
-        llvm::APInt ap(64, 0);
+        llvm::APInt ap = gep_offset_apint(dl, gep);
         if (!gep->accumulateConstantOffset(dl, ap)) return std::nullopt;
-        extra += ap.getSExtValue();
+        if (__builtin_add_overflow(extra, ap.getSExtValue(), &extra)) return std::nullopt;
         ptr_op = gep->getPointerOperand();
       }
       if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr_op)) {
-        if (auto base_off = resolve_off(itp->getOperand(0))) {
-          return *base_off + extra;
+        if (auto base_info = resolve_off(itp->getOperand(0))) {
+          int64_t total = 0;
+          if (__builtin_add_overflow(base_info->off, extra, &total)) return std::nullopt;
+          return OffInfo{total, base_info->align_req};
         }
       }
       return std::nullopt;
     };
 
     constexpr int64_t kEntryStackOff = 61440;
-    const int64_t ptr_bytes = (arch == Arch::X86_64) ? 8 : 4;
+
+    // Determine the minimum unaligned stack offset so aligned-frame accesses are only promoted
+    // when their worst-case alignment range cannot overlap any unaligned slot or caller frame.
+    int64_t min_unaligned_off = kEntryStackOff;
+    for (auto& BB : F) {
+      for (auto& I : BB) {
+        llvm::Value* ptr_op = get_mem_ptr_if_as(&I, kTargetAS, /*skip_volatile_atomic=*/true);
+        if (!ptr_op) continue;
+        if (auto info = extract_stack_ptr_off(ptr_op)) {
+          if (info->align_req == 0 && info->off >= 0) {
+            min_unaligned_off = std::min(min_unaligned_off, info->off);
+          }
+        } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr_op)) {
+          if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(itp->getOperand(0));
+              bo && bo->getOpcode() == llvm::Instruction::Add) {
+            for (unsigned side = 0; side < 2; ++side) {
+              if (auto o = resolve_off(bo->getOperand(side));
+                  o && o->align_req == 0 && o->off >= 0 && o->off < kEntryStackOff) {
+                min_unaligned_off = std::min(min_unaligned_off, o->off);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    struct AlignedRange {
+      int64_t lo = 0;
+      int64_t hi = 0;
+    };
+    std::vector<AlignedRange> unsafe_aligned_ranges;
+    auto is_aligned_access_safe = [&](const OffInfo& info, uint64_t access_sz) -> bool {
+      if (info.align_req == 0) return true;
+      int64_t align_i = static_cast<int64_t>(info.align_req);
+      if (info.off < align_i || access_sz == 0 || access_sz > stack_size) return false;
+      int64_t end_off = 0;
+      if (__builtin_add_overflow(info.off, static_cast<int64_t>(access_sz), &end_off)) return false;
+      if (static_cast<uint64_t>(end_off) > stack_size) return false;
+      int64_t align_hi = 0;
+      if (__builtin_add_overflow(info.off, align_i, &align_hi)) return false;
+      return end_off < min_unaligned_off && align_hi <= min_unaligned_off;
+    };
+    for (auto& BB : F) {
+      for (auto& I : BB) {
+        uint64_t access_sz = 0;
+        llvm::Value* ptr_op = nullptr;
+        if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
+            li && li->getPointerAddressSpace() == kTargetAS && !li->isVolatile() && !li->isAtomic()) {
+          ptr_op = li->getPointerOperand();
+          access_sz = dl.getTypeStoreSize(li->getType());
+        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I);
+                   si && si->getPointerAddressSpace() == kTargetAS && !si->isVolatile() && !si->isAtomic()) {
+          ptr_op = si->getPointerOperand();
+          access_sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
+        }
+        if (!ptr_op) continue;
+        if (auto info = extract_stack_ptr_off(ptr_op); info && info->align_req > 0) {
+          if (!is_aligned_access_safe(*info, access_sz)) {
+            int64_t align_i = static_cast<int64_t>(info->align_req);
+            int64_t lo = std::max<int64_t>(0, info->off - align_i);
+            int64_t hi = info->off + align_i + static_cast<int64_t>(access_sz);
+            unsafe_aligned_ranges.push_back(AlignedRange{lo, hi});
+          }
+        }
+      }
+    }
+    auto overlaps_unsafe_aligned = [&](int64_t off, uint64_t sz) -> bool {
+      if (unsafe_aligned_ranges.empty()) return false;
+      int64_t hi = 0;
+      if (__builtin_add_overflow(off, static_cast<int64_t>(sz), &hi)) return true;
+      for (const auto& r : unsafe_aligned_ranges) {
+        if (off < r.hi && r.lo < hi) return true;
+      }
+      return false;
+    };
 
     // Pre-scan positive-offset local stores (`>= kEntryStackOff`, e.g., Win64 home/shadow space spills)
     // and compute DominatorTree so caller stack arguments are only treated as local spills when
@@ -221,10 +348,10 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
       for (auto& I : BB) {
         if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
           if (si->getPointerAddressSpace() != kTargetAS || si->isVolatile() || si->isAtomic()) continue;
-          if (auto off = extract_stack_ptr_off(si->getPointerOperand())) {
-            if (*off >= kEntryStackOff) {
+          if (auto info = extract_stack_ptr_off(si->getPointerOperand())) {
+            if (info->align_req == 0 && info->off >= kEntryStackOff) {
               uint64_t sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
-              pos_stores.push_back(PosStore{si, *off, sz});
+              pos_stores.push_back(PosStore{si, info->off, sz});
             }
           }
         }
@@ -245,19 +372,41 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
       return load_sz > 0;
     };
 
-    // Any caller-stack byte (`>= kEntryStackOff + ptr_bytes`) read by a load without a dominating
-    // local store must stay in `caller_frame_base` (`addrspace(1)`) for all overlapping loads and
-    // stores so conditional caller-stack stores are not split across `stack_alloca` and caller RAM.
+    // Any caller-stack byte (`>= kEntryStackOff`) read by a load without a dominating local
+    // store, plus the transitive closure of overlapping positive-offset stores, must stay in
+    // `caller_frame_base` (`addrspace(0)`) so overlapping accesses are never split across
+    // `stack_alloca` and caller RAM.
     std::unordered_set<int64_t> caller_frame_bytes;
     for (auto& BB : F) {
       for (auto& I : BB) {
         auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
         if (!li || li->getPointerAddressSpace() != kTargetAS) continue;
         uint64_t access_sz = dl.getTypeStoreSize(li->getType());
-        auto off = extract_stack_ptr_off(li->getPointerOperand());
-        if (off && *off >= kEntryStackOff + ptr_bytes && !has_dominating_local_store(li, *off, access_sz)) {
+        auto info = extract_stack_ptr_off(li->getPointerOperand());
+        if (info && info->align_req == 0 && info->off >= kEntryStackOff &&
+            !has_dominating_local_store(li, info->off, access_sz)) {
           for (uint64_t b = 0; b < access_sz; ++b) {
-            caller_frame_bytes.insert(*off + static_cast<int64_t>(b));
+            caller_frame_bytes.insert(info->off + static_cast<int64_t>(b));
+          }
+        }
+      }
+    }
+    bool cf_changed = true;
+    while (cf_changed) {
+      cf_changed = false;
+      for (const auto& ps : pos_stores) {
+        bool overlaps = false;
+        for (uint64_t b = 0; b < ps.sz; ++b) {
+          if (caller_frame_bytes.contains(ps.off + static_cast<int64_t>(b))) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (overlaps) {
+          for (uint64_t b = 0; b < ps.sz; ++b) {
+            if (caller_frame_bytes.insert(ps.off + static_cast<int64_t>(b)).second) {
+              cf_changed = true;
+            }
           }
         }
       }
@@ -286,7 +435,7 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
       if (full_r.isEmptySet() || full_r.isFullSet() || full_r.isWrappedSet()) return false;
       if (full_r.getUnsignedMax().ugt(stack_size - access_sz)) return false;
       if (!caller_frame_bytes.empty()) {
-        uint64_t local_limit = static_cast<uint64_t>(kEntryStackOff + ptr_bytes);
+        uint64_t local_limit = static_cast<uint64_t>(kEntryStackOff);
         if (access_sz > local_limit || full_r.getUnsignedMax().ugt(local_limit - access_sz)) return false;
       }
       return true;
@@ -299,28 +448,30 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
         if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
           if (li->getPointerAddressSpace() != kTargetAS || li->isVolatile() || li->isAtomic()) continue;
           uint64_t access_sz = dl.getTypeStoreSize(li->getType());
-          auto off = extract_stack_ptr_off(li->getPointerOperand());
-          if (!off) {
+          auto info = extract_stack_ptr_off(li->getPointerOperand());
+          if (!info) {
             // Dynamic indexed local stack load: `inttoptr(add(stack_base_off, dyn_idx))`
             if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(li->getPointerOperand())) {
               if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(itp->getOperand(0));
                   bo && bo->getOpcode() == llvm::Instruction::Add) {
-                std::optional<int64_t> base_off;
+                std::optional<OffInfo> base_info;
                 llvm::Value* dyn_idx = nullptr;
-                if (auto o0 = resolve_off(bo->getOperand(0)); o0 && *o0 >= 0 && *o0 < kEntryStackOff) {
-                  base_off = o0;
+                if (auto o0 = resolve_off(bo->getOperand(0));
+                    o0 && o0->align_req == 0 && o0->off >= 0 && o0->off < kEntryStackOff) {
+                  base_info = o0;
                   dyn_idx = bo->getOperand(1);
-                } else if (auto o1 = resolve_off(bo->getOperand(1)); o1 && *o1 >= 0 && *o1 < kEntryStackOff) {
-                  base_off = o1;
+                } else if (auto o1 = resolve_off(bo->getOperand(1));
+                           o1 && o1->align_req == 0 && o1->off >= 0 && o1->off < kEntryStackOff) {
+                  base_info = o1;
                   dyn_idx = bo->getOperand(0);
                 }
-                if (base_off && dyn_idx) {
-                  if (dyn_stack_offset_in_bounds(*base_off, dyn_idx, access_sz)) {
+                if (base_info && dyn_idx) {
+                  if (unsafe_aligned_ranges.empty() && dyn_stack_offset_in_bounds(base_info->off, dyn_idx, access_sz)) {
                     llvm::IRBuilder<> B(li);
                     auto* i64_ty = llvm::Type::getInt64Ty(ctx);
                     llvm::Value* idx64 = (arch == Arch::X86) ? B.CreateSExtOrTrunc(dyn_idx, i64_ty)
                                                              : B.CreateZExtOrTrunc(dyn_idx, i64_ty);
-                    llvm::Value* full_off = B.CreateAdd(llvm::ConstantInt::get(i64_ty, *base_off), idx64);
+                    llvm::Value* full_off = B.CreateAdd(llvm::ConstantInt::get(i64_ty, base_info->off), idx64);
                     llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, stack_alloca, full_off);
                     auto* new_li = B.CreateAlignedLoad(li->getType(), gep, li->getAlign(), false);
                     if (auto* md = li->getMetadata(ctx.getMDKindID("karyo.va"))) {
@@ -337,19 +488,23 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
             }
             continue;
           }
-          if (*off < 0) continue;
+          if (info->off < 0) continue;
+          if (!is_aligned_access_safe(*info, access_sz) || overlaps_unsafe_aligned(info->off, access_sz)) {
+            skipped_unbounded.insert(li);
+            continue;
+          }
 
           // Caller stack arguments (`[esp + 4..]` on x86, `[rsp + 0x28..]` on x64) not locally spilled:
           // bind via `ptrtoint(@llvm.addressofreturnaddress()) + rel_off` -> `ptr` (addrspace(0)) so
           // host stack accesses stay in addrspace(0) while avoiding BasicAA OOB assumptions on the
           // return-address slot.
-          if (*off >= kEntryStackOff + ptr_bytes &&
-              (!has_dominating_local_store(li, *off, access_sz) || overlaps_caller_frame(*off, access_sz))) {
+          if (info->align_req == 0 && info->off >= kEntryStackOff &&
+              (!has_dominating_local_store(li, info->off, access_sz) || overlaps_caller_frame(info->off, access_sz))) {
             llvm::IRBuilder<> B(li);
             auto* iptr_ty = (arch == Arch::X86_64) ? llvm::Type::getInt64Ty(ctx) : llvm::Type::getInt32Ty(ctx);
             llvm::Value* base_p = get_caller_frame_base();
             llvm::Value* base_int = B.CreatePtrToInt(base_p, iptr_ty, "caller_sp_int");
-            llvm::Value* arg_int = B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, *off - kEntryStackOff));
+            llvm::Value* arg_int = B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, info->off - kEntryStackOff));
             llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(ctx, 0));
             auto* new_li = B.CreateAlignedLoad(li->getType(), arg_ptr, li->getAlign(), false);
             if (auto* md = li->getMetadata(ctx.getMDKindID("karyo.va"))) {
@@ -361,11 +516,12 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
             continue;
           }
 
-          if (static_cast<uint64_t>(*off) + access_sz > stack_size) continue;
+          if (static_cast<uint64_t>(info->off) + access_sz > stack_size) continue;
 
+          if (info->align_req > 0) required_stack_align = std::max(required_stack_align, info->align_req);
           llvm::IRBuilder<> B(li);
           llvm::Value* gep =
-              B.CreateInBoundsGEP(i8_ty, stack_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), *off));
+              B.CreateInBoundsGEP(i8_ty, stack_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), info->off));
           auto* new_li = B.CreateAlignedLoad(li->getType(), gep, li->getAlign(), false);
           if (auto* md = li->getMetadata(ctx.getMDKindID("karyo.va"))) {
             new_li->setMetadata(ctx.getMDKindID("karyo.va"), md);
@@ -376,13 +532,18 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
         } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
           if (si->getPointerAddressSpace() != kTargetAS || si->isVolatile() || si->isAtomic()) continue;
           uint64_t access_sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
-          auto off = extract_stack_ptr_off(si->getPointerOperand());
-          if (off && *off >= kEntryStackOff + ptr_bytes && overlaps_caller_frame(*off, access_sz)) {
+          auto info = extract_stack_ptr_off(si->getPointerOperand());
+          if (info && (!is_aligned_access_safe(*info, access_sz) || overlaps_unsafe_aligned(info->off, access_sz))) {
+            skipped_unbounded.insert(si);
+            continue;
+          }
+          if (info && info->align_req == 0 && info->off >= kEntryStackOff &&
+              overlaps_caller_frame(info->off, access_sz)) {
             llvm::IRBuilder<> B(si);
             auto* iptr_ty = (arch == Arch::X86_64) ? llvm::Type::getInt64Ty(ctx) : llvm::Type::getInt32Ty(ctx);
             llvm::Value* base_p = get_caller_frame_base();
             llvm::Value* base_int = B.CreatePtrToInt(base_p, iptr_ty, "caller_sp_int");
-            llvm::Value* arg_int = B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, *off - kEntryStackOff));
+            llvm::Value* arg_int = B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, info->off - kEntryStackOff));
             llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(ctx, 0));
             auto* new_si = B.CreateAlignedStore(si->getValueOperand(), arg_ptr, si->getAlign(), false);
             if (auto* md = si->getMetadata(ctx.getMDKindID("karyo.va"))) {
@@ -392,10 +553,11 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
             ++promoted;
             continue;
           }
-          if (off && *off >= 0 && static_cast<uint64_t>(*off) + access_sz <= stack_size) {
+          if (info && info->off >= 0 && static_cast<uint64_t>(info->off) + access_sz <= stack_size) {
+            if (info->align_req > 0) required_stack_align = std::max(required_stack_align, info->align_req);
             llvm::IRBuilder<> B(si);
-            llvm::Value* gep =
-                B.CreateInBoundsGEP(i8_ty, stack_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), *off));
+            llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, stack_alloca,
+                                                   llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), info->off));
             auto* new_si = B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
             if (auto* md = si->getMetadata(ctx.getMDKindID("karyo.va"))) {
               new_si->setMetadata(ctx.getMDKindID("karyo.va"), md);
@@ -409,22 +571,24 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
           if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(si->getPointerOperand())) {
             if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(itp->getOperand(0));
                 bo && bo->getOpcode() == llvm::Instruction::Add) {
-              std::optional<int64_t> base_off;
+              std::optional<OffInfo> base_info;
               llvm::Value* dyn_idx = nullptr;
-              if (auto o0 = resolve_off(bo->getOperand(0)); o0 && *o0 >= 0 && *o0 < kEntryStackOff) {
-                base_off = o0;
+              if (auto o0 = resolve_off(bo->getOperand(0));
+                  o0 && o0->align_req == 0 && o0->off >= 0 && o0->off < kEntryStackOff) {
+                base_info = o0;
                 dyn_idx = bo->getOperand(1);
-              } else if (auto o1 = resolve_off(bo->getOperand(1)); o1 && *o1 >= 0 && *o1 < kEntryStackOff) {
-                base_off = o1;
+              } else if (auto o1 = resolve_off(bo->getOperand(1));
+                         o1 && o1->align_req == 0 && o1->off >= 0 && o1->off < kEntryStackOff) {
+                base_info = o1;
                 dyn_idx = bo->getOperand(0);
               }
-              if (base_off && dyn_idx) {
-                if (dyn_stack_offset_in_bounds(*base_off, dyn_idx, access_sz)) {
+              if (base_info && dyn_idx) {
+                if (unsafe_aligned_ranges.empty() && dyn_stack_offset_in_bounds(base_info->off, dyn_idx, access_sz)) {
                   llvm::IRBuilder<> B(si);
                   auto* i64_ty = llvm::Type::getInt64Ty(ctx);
                   llvm::Value* idx64 =
                       (arch == Arch::X86) ? B.CreateSExtOrTrunc(dyn_idx, i64_ty) : B.CreateZExtOrTrunc(dyn_idx, i64_ty);
-                  llvm::Value* full_off = B.CreateAdd(llvm::ConstantInt::get(i64_ty, *base_off), idx64);
+                  llvm::Value* full_off = B.CreateAdd(llvm::ConstantInt::get(i64_ty, base_info->off), idx64);
                   llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, stack_alloca, full_off);
                   auto* new_si = B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
                   if (auto* md = si->getMetadata(ctx.getMDKindID("karyo.va"))) {
@@ -445,11 +609,40 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
     for (auto* inst : to_erase)
       inst->eraseFromParent();
 
+    auto may_reach_caller_frame = [&](llvm::Value* root) -> bool {
+      std::unordered_set<llvm::Value*> seen;
+      std::vector<llvm::Value*> work{root};
+      while (!work.empty()) {
+        llvm::Value* cur = work.back();
+        work.pop_back();
+        if (!cur || !seen.insert(cur).second) continue;
+        if (auto o = resolve_off(cur)) {
+          if (o->off >= kEntryStackOff) return true;
+          continue;
+        }
+        if (auto* ci = llvm::dyn_cast<llvm::CastInst>(cur)) {
+          work.push_back(ci->getOperand(0));
+        } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
+          work.push_back(bo->getOperand(0));
+          work.push_back(bo->getOperand(1));
+        } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+          work.push_back(sel->getTrueValue());
+          work.push_back(sel->getFalseValue());
+        } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(cur)) {
+          for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+            work.push_back(phi->getIncomingValue(i));
+          }
+        }
+      }
+      return false;
+    };
+
     // Ensure any remaining dynamic `addrspace(1)` loads/stores provably derived from
     // `stack_alloca` on every arm (e.g. PHI-based `rep stosb` pointers) are rebound to
     // `addrspace(0)` without tainting mixed target-memory pointers.
     auto derives_from_stack = [&](llvm::Value* v) -> bool {
-      return must_derive_from_alloca(v, stack_alloca, nullptr, dl);
+      return unsafe_aligned_ranges.empty() && !may_reach_caller_frame(v) &&
+             must_derive_from_alloca(v, stack_alloca, nullptr, dl);
     };
     auto* ptr0_ty = llvm::PointerType::get(ctx, 0);
     std::vector<llvm::Instruction*> cross_erase;
@@ -518,7 +711,8 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
         }
       }
     }
-    if (!arena_alloca) {
+    auto get_or_create_arena_alloca = [&]() -> llvm::AllocaInst* {
+      if (arena_alloca) return arena_alloca;
       llvm::IRBuilder<> eb(&F.getEntryBlock(), F.getEntryBlock().begin());
       auto* arr_ty = llvm::ArrayType::get(i8_ty, size);
       arena_alloca = eb.CreateAlloca(arr_ty, nullptr, alloca_name);
@@ -526,14 +720,17 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
       if (zero_init) {
         eb.CreateMemSet(arena_alloca, llvm::ConstantInt::get(i8_ty, 0), size, llvm::Align(16));
       }
-    }
+      return arena_alloca;
+    };
+
+    auto mask_va = [&](uint64_t v) -> uint64_t { return (arch == Arch::X86) ? (v & 0xFFFFFFFFULL) : v; };
 
     auto match_arena_int = [&](llvm::Value* int_v, int64_t extra_const, uint64_t access_sz,
                                llvm::IRBuilder<>* B) -> llvm::Value* {
       if (!int_v || access_sz > size) return nullptr;
       if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(int_v)) {
         if (ci->getValue().getActiveBits() > 64) return nullptr;
-        uint64_t va = ci->getZExtValue() + static_cast<uint64_t>(extra_const);
+        uint64_t va = mask_va(ci->getZExtValue() + static_cast<uint64_t>(extra_const));
         if (va >= base_va && (va - base_va) <= size - access_sz) {
           return llvm::ConstantInt::get(i64_ty, va - base_va);
         }
@@ -548,7 +745,7 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
           for (unsigned side = 0; side < 2; ++side) {
             if (auto* c_base = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(side));
                 c_base && c_base->getValue().getActiveBits() <= 64) {
-              uint64_t bva = c_base->getZExtValue() + static_cast<uint64_t>(extra_const);
+              uint64_t bva = mask_va(c_base->getZExtValue() + static_cast<uint64_t>(extra_const));
               if (bva >= base_va && (bva - base_va) < size) {
                 llvm::Value* dyn_part = bo->getOperand(1 - side);
                 uint64_t base_rel = bva - base_va;
@@ -603,7 +800,7 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
       int64_t outer_extra = 0;
       llvm::Value* cur = ptr_op;
       while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
-        llvm::APInt ap(64, 0);
+        llvm::APInt ap = gep_offset_apint(dl, gep);
         if (!gep->accumulateConstantOffset(dl, ap)) return false;
         outer_extra += ap.getSExtValue();
         cur = gep->getPointerOperand();
@@ -637,7 +834,7 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
           uint64_t sz = dl.getTypeStoreSize(li->getType());
           llvm::IRBuilder<> B(li);
           if (llvm::Value* rel_off = match_arena_offset(li->getPointerOperand(), sz, B)) {
-            llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, arena_alloca, rel_off);
+            llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, get_or_create_arena_alloca(), rel_off);
             auto* new_li = B.CreateAlignedLoad(li->getType(), gep, li->getAlign(), false);
             li->replaceAllUsesWith(new_li);
             to_erase.push_back(li);
@@ -653,7 +850,7 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
           uint64_t sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
           llvm::IRBuilder<> B(si);
           if (llvm::Value* rel_off = match_arena_offset(si->getPointerOperand(), sz, B)) {
-            llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, arena_alloca, rel_off);
+            llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, get_or_create_arena_alloca(), rel_off);
             B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
             to_erase.push_back(si);
             ++promoted;
@@ -687,7 +884,7 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
         llvm::IRBuilder<> ab(arm_bb);
         llvm::Value* loaded = nullptr;
         if (llvm::Value* rel_off = match_arena_int(arm_int, arm_extra, sz, &ab)) {
-          llvm::Value* gep = ab.CreateInBoundsGEP(i8_ty, arena_alloca, rel_off);
+          llvm::Value* gep = ab.CreateInBoundsGEP(i8_ty, get_or_create_arena_alloca(), rel_off);
           loaded = ab.CreateAlignedLoad(li->getType(), gep, li->getAlign(), false);
         } else {
           llvm::Value* addr = arm_int;
@@ -729,7 +926,7 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
       auto emit_store_arm = [&](llvm::BasicBlock* arm_bb, llvm::Value* arm_int, int64_t arm_extra) {
         llvm::IRBuilder<> ab(arm_bb);
         if (llvm::Value* rel_off = match_arena_int(arm_int, arm_extra, sz, &ab)) {
-          llvm::Value* gep = ab.CreateInBoundsGEP(i8_ty, arena_alloca, rel_off);
+          llvm::Value* gep = ab.CreateInBoundsGEP(i8_ty, get_or_create_arena_alloca(), rel_off);
           ab.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
         } else {
           llvm::Value* addr = arm_int;
@@ -958,6 +1155,37 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             }
           }
         }
+        if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&inst)) {
+          llvm::AllocaInst* ai = nullptr;
+          int64_t off = 0;
+          if (resolve_ptr(rmw->getPointerOperand(), ai, off)) {
+            state[ai].clear();
+          } else if (auto* uai = find_underlying_tracked(rmw->getPointerOperand())) {
+            state[uai].clear();
+          } else {
+            for (llvm::AllocaInst* eai : currently_escaped)
+              state[eai].clear();
+          }
+          continue;
+        }
+        if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&inst)) {
+          llvm::AllocaInst* ai = nullptr;
+          int64_t off = 0;
+          if (resolve_ptr(cx->getPointerOperand(), ai, off)) {
+            state[ai].clear();
+          } else if (auto* uai = find_underlying_tracked(cx->getPointerOperand())) {
+            state[uai].clear();
+          } else {
+            for (llvm::AllocaInst* eai : currently_escaped)
+              state[eai].clear();
+          }
+          continue;
+        }
+        if (llvm::isa<llvm::FenceInst>(&inst)) {
+          for (llvm::AllocaInst* eai : currently_escaped)
+            state[eai].clear();
+          continue;
+        }
         if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
           llvm::AllocaInst* ai = nullptr;
           int64_t off = 0;
@@ -993,23 +1221,41 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           llvm::AllocaInst* ai = nullptr;
           int64_t off = 0;
           if (!resolve_ptr(msi->getRawDest(), ai, off)) {
-            if (auto* uai = find_underlying_tracked(msi->getRawDest())) state[uai].clear();
+            if (auto* uai = find_underlying_tracked(msi->getRawDest())) {
+              state[uai].clear();
+            } else {
+              for (llvm::AllocaInst* eai : currently_escaped)
+                state[eai].clear();
+            }
+            continue;
+          }
+          if (msi->isVolatile()) {
+            state[ai].clear();
             continue;
           }
           auto* cval = llvm::dyn_cast<llvm::ConstantInt>(msi->getValue());
           auto* clen = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
-          if (!cval || !clen || off < 0 || clen->getZExtValue() > 4096) {
+          if (!cval || !clen || off < 0 || clen->getValue().getActiveBits() > 64 || clen->getZExtValue() > 4096) {
+            state[ai].clear();
+            continue;
+          }
+          uint64_t len = clen->getZExtValue();
+          if (static_cast<uint64_t>(off) > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - len) {
             state[ai].clear();
             continue;
           }
           uint8_t fill = static_cast<uint8_t>(cval->getZExtValue());
-          uint64_t len = clen->getZExtValue();
           auto& bmap = state[ai];
           for (uint64_t k = 0; k < len; ++k) {
             bmap[off + static_cast<int64_t>(k)] = ByteVal{true, fill, nullptr, 0};
           }
         } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
-          if (li->isVolatile() || li->isAtomic()) continue;
+          if (li->isAtomic()) {
+            for (llvm::AllocaInst* eai : currently_escaped)
+              state[eai].clear();
+            continue;
+          }
+          if (li->isVolatile()) continue;
           unsigned w = byte_width_of(li->getType());
           if (w == 0) continue;
           unsigned bits = w * 8;

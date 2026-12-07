@@ -15,12 +15,14 @@
 #include <llvm/IR/Operator.h>
 #include <llvm/Support/KnownBits.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace karyo::passes {
@@ -89,6 +91,10 @@ inline llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm
   return merged.isEmptySet() ? llvm::ConstantRange::getFull(bw) : merged;
 }
 
+inline llvm::APInt gep_offset_apint(const llvm::DataLayout& dl, const llvm::Value* ptr) {
+  return llvm::APInt(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
+}
+
 inline llvm::ConstantRange compute_value_range64(llvm::Value* v, const llvm::DataLayout& dl, Arch arch,
                                                  unsigned depth = 8) {
   if (!v || !v->getType()->isIntegerTy()) return llvm::ConstantRange::getFull(64);
@@ -97,7 +103,7 @@ inline llvm::ConstantRange compute_value_range64(llvm::Value* v, const llvm::Dat
   llvm::ConstantRange r = compute_value_range_native(v, dl, depth);
   if (r.isEmptySet()) return llvm::ConstantRange::getFull(64);
   if (bw < 64) {
-    r = (arch == Arch::X86) ? r.signExtend(64) : r.zeroExtend(64);
+    r = (arch == Arch::X86 && bw == 32) ? r.signExtend(64) : r.zeroExtend(64);
   }
   return r;
 }
@@ -116,7 +122,7 @@ inline std::optional<VA> extract_const_inttoptr_va(const llvm::Value* v) {
 inline llvm::Value* unwrap_target_int_offset(llvm::Value* ptr_op, const llvm::DataLayout& dl, int64_t& extra_const) {
   extra_const = 0;
   while (auto* gep = llvm::dyn_cast_or_null<llvm::GEPOperator>(ptr_op)) {
-    llvm::APInt ap(64, 0);
+    llvm::APInt ap = gep_offset_apint(dl, gep);
     if (!gep->accumulateConstantOffset(dl, ap)) return nullptr;
     extra_const += ap.getSExtValue();
     ptr_op = gep->getPointerOperand();
@@ -145,11 +151,17 @@ inline llvm::Value* get_mem_ptr_if_as(llvm::Instruction* inst, unsigned addrspac
 inline bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, llvm::IRBuilder<>& B) {
   if (auto* ld = llvm::dyn_cast_or_null<llvm::LoadInst>(mem_inst)) {
     auto* nld = B.CreateAlignedLoad(ld->getType(), new_ptr, ld->getAlign(), ld->isVolatile());
+    nld->setOrdering(ld->getOrdering());
+    nld->setSyncScopeID(ld->getSyncScopeID());
+    nld->copyMetadata(*ld);
     ld->replaceAllUsesWith(nld);
     return true;
   }
   if (auto* st = llvm::dyn_cast_or_null<llvm::StoreInst>(mem_inst)) {
-    B.CreateAlignedStore(st->getValueOperand(), new_ptr, st->getAlign(), st->isVolatile());
+    auto* nst = B.CreateAlignedStore(st->getValueOperand(), new_ptr, st->getAlign(), st->isVolatile());
+    nst->setOrdering(st->getOrdering());
+    nst->setSyncScopeID(st->getSyncScopeID());
+    nst->copyMetadata(*st);
     return true;
   }
   return false;
@@ -195,12 +207,14 @@ struct TargetWriteSummary {
     uint64_t bytes;
   };
 
+  Arch arch = Arch::X86_64;
   std::vector<const llvm::Instruction*> unknown_writes;
   std::vector<ConstWrite> const_writes;
   mutable std::unordered_map<const llvm::BasicBlock*, std::unordered_set<const llvm::BasicBlock*>> pred_cache;
 
   static TargetWriteSummary collect(const llvm::Function& F, Arch arch) {
     TargetWriteSummary summary;
+    summary.arch = arch;
     const llvm::DataLayout& dl = F.getParent()->getDataLayout();
     for (const auto& BB : F) {
       for (const auto& I : BB) {
@@ -275,16 +289,46 @@ struct TargetWriteSummary {
     return strict_predecessors(l_bb).count(w_bb) > 0;
   }
 
+  bool ranges_overlap(VA a_va, uint64_t a_bytes, VA b_va, uint64_t b_bytes) const {
+    if (a_bytes == 0 || b_bytes == 0) return false;
+    if (arch == Arch::X86) {
+      constexpr uint64_t kMax32 = 0xFFFFFFFFULL;
+      a_va &= kMax32;
+      b_va &= kMax32;
+      if (a_bytes > kMax32 || b_bytes > kMax32) return true;
+      auto split32 = [](VA va, uint64_t bytes, std::pair<VA, VA> out[2]) -> int {
+        VA end = va + bytes - 1;
+        if (end <= 0xFFFFFFFFULL) {
+          out[0] = {va, end};
+          return 1;
+        }
+        out[0] = {va, 0xFFFFFFFFULL};
+        out[1] = {0ULL, end & 0xFFFFFFFFULL};
+        return 2;
+      };
+      std::pair<VA, VA> sa[2], sb[2];
+      int na = split32(a_va, a_bytes, sa);
+      int nb = split32(b_va, b_bytes, sb);
+      for (int i = 0; i < na; ++i) {
+        for (int j = 0; j < nb; ++j) {
+          if (sa[i].first <= sb[j].second && sb[j].first <= sa[i].second) return true;
+        }
+      }
+      return false;
+    }
+    VA a_end = (UINT64_MAX - a_va < a_bytes - 1) ? UINT64_MAX : (a_va + a_bytes - 1);
+    VA b_end = (UINT64_MAX - b_va < b_bytes - 1) ? UINT64_MAX : (b_va + b_bytes - 1);
+    return a_va <= b_end && b_va <= a_end;
+  }
+
   bool may_alias(const llvm::Instruction* load_inst, VA load_va, uint64_t load_bytes) const {
     if (unknown_writes.empty() && const_writes.empty()) return false;
     if (load_bytes == 0) return false;
     for (const llvm::Instruction* w : unknown_writes) {
       if (write_may_precede(w, load_inst)) return true;
     }
-    VA load_end = (UINT64_MAX - load_va < load_bytes - 1) ? UINT64_MAX : (load_va + load_bytes - 1);
     for (const auto& cw : const_writes) {
-      VA w_end = (UINT64_MAX - cw.va < cw.bytes - 1) ? UINT64_MAX : (cw.va + cw.bytes - 1);
-      if (load_va <= w_end && cw.va <= load_end && write_may_precede(cw.inst, load_inst)) {
+      if (ranges_overlap(load_va, load_bytes, cw.va, cw.bytes) && write_may_precede(cw.inst, load_inst)) {
         return true;
       }
     }
@@ -302,7 +346,7 @@ inline bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaIn
     if (!v) return false;
     if (v == base_alloca || (base_int && v == base_int)) return true;
     if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v)) {
-      llvm::APInt ap_off(64, 0);
+      llvm::APInt ap_off = gep_offset_apint(dl, pti->getPointerOperand());
       if (pti->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, ap_off, /*AllowNonInbounds=*/true) ==
           base_alloca) {
         return true;
@@ -326,7 +370,11 @@ inline bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaIn
         break;
       }
       if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
-        if (llvm::isa<llvm::LoadInst>(inst) || llvm::isa<llvm::CallBase>(inst)) continue;
+        // Loads and calls can yield arbitrary target-computed offsets (e.g. target_va - base_int).
+        if (llvm::isa<llvm::LoadInst>(inst) || llvm::isa<llvm::CallBase>(inst)) {
+          found = true;
+          break;
+        }
         for (const llvm::Value* op : inst->operands()) {
           if (llvm::isa<llvm::Instruction>(op) || llvm::isa<llvm::Operator>(op)) {
             work.push_back(op);
@@ -346,24 +394,29 @@ inline bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaIn
   std::unordered_map<const llvm::Value*, Prov> memo;
   std::unordered_set<const llvm::Value*> active;
 
-  std::function<Prov(const llvm::Value*, unsigned)> check = [&](const llvm::Value* cur, unsigned depth) -> Prov {
+  std::function<Prov(const llvm::Value*, unsigned, bool&)> check = [&](const llvm::Value* cur, unsigned depth,
+                                                                       bool& out_hit_cycle) -> Prov {
     if (!cur || depth > 24) return Prov::NonBase;
     if (is_base(cur)) return Prov::Derived;
     if (auto it = memo.find(cur); it != memo.end()) return it->second;
-    if (!active.insert(cur).second) return Prov::Cycle;
+    if (!active.insert(cur).second) {
+      out_hit_cycle = true;
+      return Prov::Cycle;
+    }
 
+    bool sub_hit_cycle = false;
     Prov res = Prov::NonBase;
     if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
-      res = check(gep->getPointerOperand(), depth + 1);
+      res = check(gep->getPointerOperand(), depth + 1, sub_hit_cycle);
     } else if (const auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(cur)) {
-      res = check(bc->getOperand(0), depth + 1);
+      res = check(bc->getOperand(0), depth + 1, sub_hit_cycle);
     } else if (const auto* fr = llvm::dyn_cast<llvm::FreezeInst>(cur)) {
-      res = check(fr->getOperand(0), depth + 1);
+      res = check(fr->getOperand(0), depth + 1, sub_hit_cycle);
     } else if (const auto* ci = llvm::dyn_cast<llvm::CastInst>(cur)) {
       auto opc = ci->getOpcode();
       if ((opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt) &&
           ci->getOperand(0)->getType()->isIntegerTy() && ci->getOperand(0)->getType()->getIntegerBitWidth() >= 32) {
-        res = check(ci->getOperand(0), depth + 1);
+        res = check(ci->getOperand(0), depth + 1, sub_hit_cycle);
       }
     } else if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
       auto opc = bo->getOpcode();
@@ -373,37 +426,43 @@ inline bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaIn
                          (opc == llvm::Instruction::Or && (llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint() ||
                                                            llvm::haveNoCommonBitsSet(op0, op1, dl)));
       if (is_add_like) {
-        Prov p0 = check(op0, depth + 1);
+        Prov p0 = check(op0, depth + 1, sub_hit_cycle);
         if (p0 != Prov::NonBase && !may_ref_base(op1)) {
           res = p0;
         } else {
-          Prov p1 = check(op1, depth + 1);
+          bool sub_hit_cycle1 = false;
+          Prov p1 = check(op1, depth + 1, sub_hit_cycle1);
           if (p1 != Prov::NonBase && !may_ref_base(op0)) {
             res = p1;
+            sub_hit_cycle = sub_hit_cycle1;
           }
         }
       } else if (opc == llvm::Instruction::Sub) {
-        Prov p0 = check(op0, depth + 1);
+        Prov p0 = check(op0, depth + 1, sub_hit_cycle);
         if (p0 != Prov::NonBase && !may_ref_base(op1)) {
           res = p0;
         }
       } else if (opc == llvm::Instruction::And) {
-        auto try_align = [&](const llvm::Value* ptr_side, const llvm::Value* mask_side) -> Prov {
+        auto try_align = [&](const llvm::Value* ptr_side, const llvm::Value* mask_side, bool& cyc) -> Prov {
           const auto* cm = llvm::dyn_cast<llvm::ConstantInt>(mask_side);
           if (!cm || cm->getBitWidth() > 64) return Prov::NonBase;
           llvm::APInt inv = ~cm->getValue();
-          if (inv.ule(0xFFF) && (inv + 1).isPowerOf2()) {
-            return check(ptr_side, depth + 1);
+          if (inv.ule(63) && (inv + 1).isPowerOf2()) {
+            return check(ptr_side, depth + 1, cyc);
           }
           return Prov::NonBase;
         };
-        res = try_align(op0, op1);
-        if (res == Prov::NonBase) res = try_align(op1, op0);
+        res = try_align(op0, op1, sub_hit_cycle);
+        if (res == Prov::NonBase) {
+          bool sub_hit_cycle1 = false;
+          res = try_align(op1, op0, sub_hit_cycle1);
+          if (res != Prov::NonBase) sub_hit_cycle = sub_hit_cycle1;
+        }
       }
     } else if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
-      Prov pt = check(sel->getTrueValue(), depth + 1);
+      Prov pt = check(sel->getTrueValue(), depth + 1, sub_hit_cycle);
       if (pt != Prov::NonBase) {
-        Prov pf = check(sel->getFalseValue(), depth + 1);
+        Prov pf = check(sel->getFalseValue(), depth + 1, sub_hit_cycle);
         if (pf != Prov::NonBase) {
           res = (pt == Prov::Derived || pf == Prov::Derived) ? Prov::Derived : Prov::Cycle;
         }
@@ -413,7 +472,7 @@ inline bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaIn
         bool any_nonbase = false;
         bool any_derived = false;
         for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
-          Prov pi = check(phi->getIncomingValue(i), depth + 1);
+          Prov pi = check(phi->getIncomingValue(i), depth + 1, sub_hit_cycle);
           if (pi == Prov::NonBase) {
             any_nonbase = true;
             break;
@@ -427,13 +486,15 @@ inline bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaIn
     }
 
     active.erase(cur);
-    if (res != Prov::Cycle || active.empty()) {
+    if (sub_hit_cycle) out_hit_cycle = true;
+    if (res == Prov::NonBase || !sub_hit_cycle || active.empty()) {
       memo[cur] = res;
     }
     return res;
   };
 
-  return check(val, 0) == Prov::Derived;
+  bool root_hit_cycle = false;
+  return check(val, 0, root_hit_cycle) == Prov::Derived;
 }
 
 }  // namespace karyo::passes
