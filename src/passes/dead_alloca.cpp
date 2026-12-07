@@ -1,3 +1,5 @@
+#include "alloca_analysis.hpp"
+
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/SCCIterator.h>
@@ -46,74 +48,32 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
   std::unordered_map<llvm::Instruction*, std::unordered_set<llvm::AllocaInst*>> access_allocas;
   std::unordered_map<llvm::AllocaInst*, std::vector<llvm::Instruction*>> alloca_writers;
 
+  const llvm::DataLayout& dl = F.getParent()->getDataLayout();
+  AllocaAnalysisOptions alloca_opts;
+  alloca_opts.require_constant_offsets = false;
+  alloca_opts.allow_clobber_range = false;
+  alloca_opts.allow_phi_select = true;
+  alloca_opts.allow_mem_transfer = false;
+  alloca_opts.check_access_in_bounds = false;
+
   for (llvm::AllocaInst* ai : candidates) {
-    bool escapes = false;
-    std::vector<llvm::Value*> work{ai};
-    std::unordered_set<llvm::Value*> seen{ai};
-    std::vector<llvm::Instruction*> local_accesses;
+    AllocaSummary summary = analyze_static_alloca(ai, dl, alloca_opts);
+    if (summary.escaped) continue;
 
-    while (!work.empty() && !escapes) {
-      llvm::Value* cur = work.back();
-      work.pop_back();
-      for (llvm::Use& u : cur->uses()) {
-        llvm::User* usr = u.getUser();
-        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
-          if (u.getOperandNo() != 0) {
-            escapes = true;
-            break;
-          }
-          if (seen.insert(gep).second) work.push_back(gep);
-        } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
-          if (seen.insert(bc).second) work.push_back(bc);
-        } else if (auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastInst>(usr)) {
-          if (asc->getSrcAddressSpace() != asc->getDestAddressSpace()) {
-            escapes = true;
-            break;
-          }
-          if (seen.insert(asc).second) work.push_back(asc);
-        } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(usr)) {
-          if (u.getOperandNo() == 0) {
-            escapes = true;
-            break;
-          }
-          if (seen.insert(sel).second) work.push_back(sel);
-        } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(usr)) {
-          if (seen.insert(phi).second) work.push_back(phi);
-        } else if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(usr)) {
-          if (ld->isVolatile() || ld->isAtomic()) {
-            escapes = true;
-            break;
-          }
-          local_accesses.push_back(ld);
-        } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(usr)) {
-          if (st->isVolatile() || st->isAtomic() || u.getOperandNo() != 1) {
-            escapes = true;
-            break;
-          }
-          local_accesses.push_back(st);
-        } else if (auto* ms = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
-          if (ms->isVolatile() || u.getOperandNo() != 0) {
-            escapes = true;
-            break;
-          }
-          local_accesses.push_back(ms);
-        } else if (auto* inst = llvm::dyn_cast<llvm::Instruction>(usr); inst && is_lifetime_intrinsic(inst)) {
-          local_accesses.push_back(inst);
-        } else {
-          escapes = true;
-          break;
-        }
-      }
+    unescaped.insert(ai);
+    for (llvm::Value* v : summary.ptr_values) {
+      val_allocas[v].insert(ai);
     }
-
-    if (!escapes) {
-      unescaped.insert(ai);
-      for (llvm::Value* v : seen) {
-        val_allocas[v].insert(ai);
+    auto record_uses = [&](const std::vector<AllocaByteUse>& uses) {
+      for (const AllocaByteUse& u : uses) {
+        access_allocas[u.inst].insert(ai);
       }
-      for (llvm::Instruction* acc : local_accesses) {
-        access_allocas[acc].insert(ai);
-      }
+    };
+    record_uses(summary.loads);
+    record_uses(summary.stores);
+    record_uses(summary.memsets);
+    for (llvm::Instruction* lt : summary.lifetimes) {
+      access_allocas[lt].insert(ai);
     }
   }
 

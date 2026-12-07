@@ -87,6 +87,8 @@ add_library(karyo_core STATIC
   src/passes/branch_cond_prop.cpp
   src/passes/dead_alloca.cpp
   src/passes/finite_set_prop.cpp
+  src/passes/scalarize_allocas.cpp
+  src/passes/ir_cleanup_passes.cpp
   src/finite_domain.cpp
   src/ir_verbs.cpp
   src/cobra_mba.cpp

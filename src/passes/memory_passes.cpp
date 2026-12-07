@@ -1,5 +1,7 @@
+#include "alloca_analysis.hpp"
 #include "pass_utils.hpp"
 
+#include <karyo/intrinsics.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/DenseMap.h>
@@ -112,7 +114,7 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
     uint64_t stack_size = 0;
     for (auto& I : F.getEntryBlock()) {
       if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
-        if (ai->getName().starts_with("karyo_stack")) {  // KARYO-ALLOW: LLVM IR alloca name prefix check
+        if (ai->getName().starts_with(intrinsics::kStackAllocaPrefix)) {
           if (auto* arr = llvm::dyn_cast<llvm::ArrayType>(ai->getAllocatedType())) {
             stack_alloca = ai;
             stack_size = arr->getNumElements();
@@ -474,8 +476,8 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
                     llvm::Value* full_off = B.CreateAdd(llvm::ConstantInt::get(i64_ty, base_info->off), idx64);
                     llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, stack_alloca, full_off);
                     auto* new_li = B.CreateAlignedLoad(li->getType(), gep, li->getAlign(), false);
-                    if (auto* md = li->getMetadata(ctx.getMDKindID("karyo.va"))) {
-                      new_li->setMetadata(ctx.getMDKindID("karyo.va"), md);
+                    if (auto* md = li->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+                      new_li->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
                     }
                     li->replaceAllUsesWith(new_li);
                     to_erase.push_back(li);
@@ -507,8 +509,8 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
             llvm::Value* arg_int = B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, info->off - kEntryStackOff));
             llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(ctx, 0));
             auto* new_li = B.CreateAlignedLoad(li->getType(), arg_ptr, li->getAlign(), false);
-            if (auto* md = li->getMetadata(ctx.getMDKindID("karyo.va"))) {
-              new_li->setMetadata(ctx.getMDKindID("karyo.va"), md);
+            if (auto* md = li->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+              new_li->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
             }
             li->replaceAllUsesWith(new_li);
             to_erase.push_back(li);
@@ -523,8 +525,8 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
           llvm::Value* gep =
               B.CreateInBoundsGEP(i8_ty, stack_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), info->off));
           auto* new_li = B.CreateAlignedLoad(li->getType(), gep, li->getAlign(), false);
-          if (auto* md = li->getMetadata(ctx.getMDKindID("karyo.va"))) {
-            new_li->setMetadata(ctx.getMDKindID("karyo.va"), md);
+          if (auto* md = li->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+            new_li->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
           }
           li->replaceAllUsesWith(new_li);
           to_erase.push_back(li);
@@ -546,8 +548,8 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
             llvm::Value* arg_int = B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, info->off - kEntryStackOff));
             llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(ctx, 0));
             auto* new_si = B.CreateAlignedStore(si->getValueOperand(), arg_ptr, si->getAlign(), false);
-            if (auto* md = si->getMetadata(ctx.getMDKindID("karyo.va"))) {
-              new_si->setMetadata(ctx.getMDKindID("karyo.va"), md);
+            if (auto* md = si->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+              new_si->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
             }
             to_erase.push_back(si);
             ++promoted;
@@ -559,8 +561,8 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
             llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, stack_alloca,
                                                    llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), info->off));
             auto* new_si = B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
-            if (auto* md = si->getMetadata(ctx.getMDKindID("karyo.va"))) {
-              new_si->setMetadata(ctx.getMDKindID("karyo.va"), md);
+            if (auto* md = si->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+              new_si->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
             }
             to_erase.push_back(si);
             ++promoted;
@@ -591,8 +593,8 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
                   llvm::Value* full_off = B.CreateAdd(llvm::ConstantInt::get(i64_ty, base_info->off), idx64);
                   llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, stack_alloca, full_off);
                   auto* new_si = B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
-                  if (auto* md = si->getMetadata(ctx.getMDKindID("karyo.va"))) {
-                    new_si->setMetadata(ctx.getMDKindID("karyo.va"), md);
+                  if (auto* md = si->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+                    new_si->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
                   }
                   to_erase.push_back(si);
                   ++promoted;
@@ -655,8 +657,8 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
             llvm::IRBuilder<> B(li);
             llvm::Value* p0 = B.CreateIntToPtr(itp->getOperand(0), ptr0_ty);
             auto* new_li = B.CreateAlignedLoad(li->getType(), p0, li->getAlign(), false);
-            if (auto* md = li->getMetadata(ctx.getMDKindID("karyo.va"))) {
-              new_li->setMetadata(ctx.getMDKindID("karyo.va"), md);
+            if (auto* md = li->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+              new_li->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
             }
             li->replaceAllUsesWith(new_li);
             cross_erase.push_back(li);
@@ -669,8 +671,8 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
             llvm::IRBuilder<> B(si);
             llvm::Value* p0 = B.CreateIntToPtr(itp->getOperand(0), ptr0_ty);
             auto* new_si = B.CreateAlignedStore(si->getValueOperand(), p0, si->getAlign(), false);
-            if (auto* md = si->getMetadata(ctx.getMDKindID("karyo.va"))) {
-              new_si->setMetadata(ctx.getMDKindID("karyo.va"), md);
+            if (auto* md = si->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+              new_si->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
             }
             cross_erase.push_back(si);
             ++promoted;
@@ -1016,8 +1018,20 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
     std::unordered_set<llvm::AllocaInst*> tracked;
     std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::Instruction*>> alloca_escapes;
     std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::BasicBlock*>> escaped_on_entry;
+    AllocaAnalysisOptions alloca_opts;
+    alloca_opts.require_constant_offsets = false;
+    alloca_opts.allow_clobber_range = false;
+    alloca_opts.allow_phi_select = false;
+    alloca_opts.allow_mem_transfer = false;
+    alloca_opts.check_access_in_bounds = false;
+
     for (llvm::Instruction& inst : fn.getEntryBlock()) {
       if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst)) {
+        AllocaSummary summary = analyze_static_alloca(ai, dl, alloca_opts);
+        if (!summary.escaped) {
+          tracked.insert(ai);
+          continue;
+        }
         auto escs = collect_escapes(ai);
         if (escs.contains(ai)) continue;  // ConstantExpr / unknown escape from entry
         tracked.insert(ai);

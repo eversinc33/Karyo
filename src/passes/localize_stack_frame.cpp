@@ -1,5 +1,6 @@
 #include "pass_utils.hpp"
 
+#include <karyo/intrinsics.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/SmallVector.h>
@@ -24,7 +25,7 @@ namespace karyo {
 namespace passes {
 
 uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
-  auto* nmd = mod.getNamedMetadata("karyo.local_frame");
+  auto* nmd = mod.getNamedMetadata(intrinsics::kMdLocalFrame);
   if (!nmd || nmd->getNumOperands() == 0) return 0;
   auto* md = nmd->getOperand(0);
   if (!md || md->getNumOperands() < 5) return 0;
@@ -472,7 +473,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
     // (1) `frame_alloca` / `frame_base_inst` escapes into a live non-nocapture, non-readonly
     //     call argument or non-local store value (so LLVM AA models external writes), AND
     // (2) an impure call precedes the `clobber_range` barrier in the same basic block.
-    if (auto* clob_fn = mod.getFunction("karyo.intrinsic.clobber_range")) {
+    if (auto* clob_fn = mod.getFunction(intrinsics::kClobberRange)) {
       auto frame_escapes = [&]() -> bool {
         std::unordered_set<const llvm::Value*> visited;
         std::vector<const llvm::Value*> work{frame_alloca};
@@ -559,7 +560,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
     nmd->addOperand(llvm::MDNode::get(ctx, {c_sb, c_st, c_lo, c_hi, s_nm}));
   }
 
-  if (auto* clob_fn = mod.getFunction("karyo.intrinsic.clobber_range"); clob_fn && clob_fn->use_empty()) {
+  if (auto* clob_fn = mod.getFunction(intrinsics::kClobberRange); clob_fn && clob_fn->use_empty()) {
     clob_fn->eraseFromParent();
   }
   return changes;

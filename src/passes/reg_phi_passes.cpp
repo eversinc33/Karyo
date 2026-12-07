@@ -9,6 +9,7 @@
 #include <llvm/IR/PatternMatch.h>
 
 #include <deque>
+#include <optional>
 #include <queue>
 #include <set>
 #include <unordered_set>
@@ -104,7 +105,7 @@ uint32_t cleanup_partial_regs(llvm::Module& mod) {
   return simplified;
 }
 
-uint32_t cleanup_split_phis(llvm::Module& mod) {
+uint32_t cleanup_split_phis(llvm::Module& mod, llvm::FunctionAnalysisManager* fam) {
   constexpr uint64_t kLow32Mask = 0xFFFFFFFFULL;
   constexpr uint64_t kHigh32Mask = 0xFFFFFFFF00000000ULL;  // KARYO-ALLOW: high 32-bit lane bitmask
   constexpr size_t kMaxClosedPhiSet = 64;
@@ -387,13 +388,19 @@ uint32_t cleanup_split_phis(llvm::Module& mod) {
   uint32_t total = 0;
   for (auto& F : mod) {
     if (F.isDeclaration()) continue;
-    llvm::DominatorTree DT(F);
+    std::optional<llvm::DominatorTree> local_dt;
+    llvm::DominatorTree* dt = nullptr;
+    if (fam) {
+      dt = &fam->getResult<llvm::DominatorTreeAnalysis>(F);
+    } else {
+      local_dt.emplace(F);
+      dt = &*local_dt;
+    }
     bool progress = true;
     unsigned iter = 0;
     while (progress && ++iter < kMaxCleanupIters) {
       progress = false;
-      DT.recalculate(F);
-      if (simplify_paired_lo_hi(F, DT) || collapse_closed_split_phis(F, DT)) {
+      if (simplify_paired_lo_hi(F, *dt) || collapse_closed_split_phis(F, *dt)) {
         ++total;
         progress = true;
       }

@@ -1,3 +1,5 @@
+#include "ir_eval.hpp"
+
 #include <karyo/finite_domain.hpp>
 #include <karyo/llvm_passes.hpp>
 
@@ -100,9 +102,8 @@ std::unique_ptr<SelTreeNode> build_select_tree(llvm::Value* v, llvm::SwitchInst*
 
 // Lower `switch` instructions whose condition is a small pure `select` tree (or `zext`/`sext`
 // of `i1`) with constant leaves into a `br i1` decision tree while preserving PHI multiplicities.
-uint32_t lower_select_tree_switches(llvm::Function& F, llvm::LLVMContext& ctx) {
+uint32_t lower_select_tree_switches(llvm::Function& F, llvm::LLVMContext& ctx, const llvm::DominatorTree& DT) {
   if (F.empty()) return 0;
-  llvm::DominatorTree DT(F);
 
   llvm::SmallVector<llvm::SwitchInst*, 8> work_sw;
   for (auto& BB : F) {
@@ -393,7 +394,7 @@ uint32_t propagate_dominating_bools(llvm::Function& F, llvm::DominatorTree& DT, 
 
 // Evaluate a pure integer/boolean SSA expression under a map of dominating equality bindings `env`.
 std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::DenseMap<llvm::Value*, llvm::APInt>& env) {
-  if (!root || !root->getType()->isIntegerTy() || root->getType()->getIntegerBitWidth() > 128) {
+  if (!root || !root->getType()->isIntegerTy() || root->getType()->getIntegerBitWidth() > passes::kMaxEvalBits) {
     return std::nullopt;
   }
   llvm::DenseMap<llvm::Value*, std::optional<llvm::APInt>> memo;
@@ -401,7 +402,9 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
   constexpr unsigned kMaxSteps = 96;
 
   std::function<std::optional<llvm::APInt>(llvm::Value*)> eval = [&](llvm::Value* v) -> std::optional<llvm::APInt> {
-    if (!v || !v->getType()->isIntegerTy() || v->getType()->getIntegerBitWidth() > 128) return std::nullopt;
+    if (!v || !v->getType()->isIntegerTy() || v->getType()->getIntegerBitWidth() > passes::kMaxEvalBits) {
+      return std::nullopt;
+    }
     if (auto it = env.find(v); it != env.end()) return it->second;
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) return ci->getValue();
     if (auto it = memo.find(v); it != memo.end()) return it->second;
@@ -413,19 +416,7 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
     } else if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
       unsigned dst_bw = ci->getType()->getIntegerBitWidth();
       if (auto src = eval(ci->getOperand(0))) {
-        switch (ci->getOpcode()) {
-          case llvm::Instruction::ZExt:
-            res = src->zext(dst_bw);
-            break;
-          case llvm::Instruction::SExt:
-            res = src->sext(dst_bw);
-            break;
-          case llvm::Instruction::Trunc:
-            res = src->trunc(dst_bw);
-            break;
-          default:
-            break;
-        }
+        res = passes::eval_cast_op(ci->getOpcode(), *src, dst_bw);
       }
     } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
       if (auto c = eval(sel->getCondition())) {
@@ -435,8 +426,8 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
       if (ic->getOperand(0)->getType()->isIntegerTy()) {
         auto lhs = eval(ic->getOperand(0));
         auto rhs = eval(ic->getOperand(1));
-        if (lhs && rhs) {
-          res = llvm::APInt(1, llvm::ICmpInst::compare(*lhs, *rhs, ic->getPredicate()) ? 1 : 0);
+        if (lhs && rhs && lhs->getBitWidth() == rhs->getBitWidth()) {
+          res = llvm::APInt(1, passes::eval_icmp_op(ic->getPredicate(), *lhs, *rhs) ? 1 : 0);
         }
       }
     } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
@@ -458,37 +449,7 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
           } else if (opc == llvm::Instruction::Or && rhs->isAllOnes()) {
             res = llvm::APInt::getAllOnes(bw);
           } else if (lhs) {
-            switch (opc) {
-              case llvm::Instruction::Add:
-                res = *lhs + *rhs;
-                break;
-              case llvm::Instruction::Sub:
-                res = *lhs - *rhs;
-                break;
-              case llvm::Instruction::Mul:
-                res = *lhs * *rhs;
-                break;
-              case llvm::Instruction::And:
-                res = *lhs & *rhs;
-                break;
-              case llvm::Instruction::Or:
-                res = *lhs | *rhs;
-                break;
-              case llvm::Instruction::Xor:
-                res = *lhs ^ *rhs;
-                break;
-              case llvm::Instruction::Shl:
-                if (rhs->ult(bw)) res = lhs->shl(*rhs);
-                break;
-              case llvm::Instruction::LShr:
-                if (rhs->ult(bw)) res = lhs->lshr(*rhs);
-                break;
-              case llvm::Instruction::AShr:
-                if (rhs->ult(bw)) res = lhs->ashr(*rhs);
-                break;
-              default:
-                break;
-            }
+            res = passes::eval_binary_op(opc, *lhs, *rhs);
           }
         }
       }
@@ -862,15 +823,13 @@ uint32_t fold_correlated_bool_ops(llvm::Function& F) {
 // Split correlated merge diamonds `br c -> (P_T, P_F) -> M -> br c -> (T2, F2)` whose body
 // exceeds LLVM JumpThreading's small duplication threshold, separating the true/false paths
 // cleanly while preserving SSA via `SSAUpdater`.
-uint32_t thread_correlated_diamonds(llvm::Function& F, llvm::LLVMContext& ctx) {
+uint32_t thread_correlated_diamonds(llvm::Function& F, llvm::LLVMContext& ctx, llvm::DominatorTree& DT) {
   if (F.empty()) return 0;
   constexpr unsigned kMaxBlockInsts = 96;
   constexpr unsigned kMaxSplitsPerRun = 64;
 
   uint32_t threaded = 0;
   for (unsigned iter = 0; iter < kMaxSplitsPerRun; ++iter) {
-    llvm::DominatorTree DT(F);
-
     auto collect_cond_branches = [&](llvm::Value* cond) {
       llvm::SmallVector<std::pair<llvm::BranchInst*, bool>, 8> out;
       auto scan_users = [&](llvm::Value* v, bool flip) {
@@ -1088,6 +1047,7 @@ uint32_t thread_correlated_diamonds(llvm::Function& F, llvm::LLVMContext& ctx) {
       last.eraseFromParent();
     }
     target_m->eraseFromParent();
+    DT.recalculate(F);
     ++threaded;
   }
   return threaded;
@@ -1097,19 +1057,37 @@ uint32_t thread_correlated_diamonds(llvm::Function& F, llvm::LLVMContext& ctx) {
 
 namespace passes {
 
-uint32_t propagate_branch_conditions(llvm::Module& mod) {
+uint32_t propagate_branch_conditions(llvm::Module& mod, llvm::FunctionAnalysisManager* fam) {
   uint32_t total = 0;
   llvm::LLVMContext& ctx = mod.getContext();
   const llvm::DataLayout& dl = mod.getDataLayout();
   for (auto& F : mod) {
     if (F.isDeclaration() || F.empty()) continue;
-    total += lower_select_tree_switches(F, ctx);
-    total += thread_correlated_diamonds(F, ctx);
-    llvm::DominatorTree DT(F);
-    total += sink_pure_to_single_pred_succ(F, DT);
-    total += propagate_dominating_bools(F, DT, dl);
-    total += specialize_under_dominating_conditions(F, DT, dl);
+    std::optional<llvm::DominatorTree> local_dt;
+    llvm::DominatorTree* dt = nullptr;
+    if (fam) {
+      dt = &fam->getResult<llvm::DominatorTreeAnalysis>(F);
+    } else {
+      local_dt.emplace(F);
+      dt = &*local_dt;
+    }
+    bool cfg_changed = false;
+    if (uint32_t lowered = lower_select_tree_switches(F, ctx, *dt); lowered > 0) {
+      total += lowered;
+      dt->recalculate(F);
+      cfg_changed = true;
+    }
+    if (uint32_t threaded = thread_correlated_diamonds(F, ctx, *dt); threaded > 0) {
+      total += threaded;
+      cfg_changed = true;
+    }
+    total += sink_pure_to_single_pred_succ(F, *dt);
+    total += propagate_dominating_bools(F, *dt, dl);
+    total += specialize_under_dominating_conditions(F, *dt, dl);
     total += fold_correlated_bool_ops(F);
+    if (fam && cfg_changed) {
+      fam->invalidate(F, llvm::PreservedAnalyses::none());
+    }
   }
   return total;
 }

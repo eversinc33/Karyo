@@ -39,6 +39,10 @@ CleanupSplitPhis = PassSpec("cleanup_split_phis")
 ForwardAllocaLoads = PassSpec("forward_alloca_loads")
 DeadAlloca = PassSpec("dead_alloca")
 LocalizeStackFrame = PassSpec("localize_stack_frame")
+ScalarizeAllocas = PassSpec("scalarize_allocas")
+PruneDeadClobberRanges = PassSpec("prune_dead_clobber_ranges")
+PruneCoveredSwitches = PassSpec("prune_covered_switches")
+CanonicalizeConstantCalls = PassSpec("canonicalize_constant_calls")
 
 # Common LLVM passes
 Mem2Reg = PassSpec("mem2reg")

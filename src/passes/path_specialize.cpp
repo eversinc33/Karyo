@@ -1,3 +1,4 @@
+#include "ir_eval.hpp"
 #include "pass_utils.hpp"
 
 #include <karyo/llvm_passes.hpp>
@@ -88,33 +89,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
     }
   }
 
-  auto eval_binop = [](unsigned opc, const llvm::APInt& a, const llvm::APInt& b) -> std::optional<llvm::APInt> {
-    switch (opc) {
-      case llvm::Instruction::Add:
-        return a + b;
-      case llvm::Instruction::Sub:
-        return a - b;
-      case llvm::Instruction::Mul:
-        return a * b;
-      case llvm::Instruction::And:
-        return a & b;
-      case llvm::Instruction::Or:
-        return a | b;
-      case llvm::Instruction::Xor:
-        return a ^ b;
-      case llvm::Instruction::Shl:
-        if (b.uge(a.getBitWidth())) return std::nullopt;
-        return a.shl(b);
-      case llvm::Instruction::LShr:
-        if (b.uge(a.getBitWidth())) return std::nullopt;
-        return a.lshr(b);
-      case llvm::Instruction::AShr:
-        if (b.uge(a.getBitWidth())) return std::nullopt;
-        return a.ashr(b);
-      default:
-        return std::nullopt;
-    }
-  };
+  // Binary/cast/icmp evaluation delegates to passes::eval_binary_op / eval_cast_op / eval_icmp_op.
 
   auto eval_dispatch = [&](llvm::BasicBlock* disp_bb, llvm::PHINode* state_phi, const llvm::APInt& state_val,
                            const TargetWriteSummary& target_writes,
@@ -288,8 +263,8 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
         } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
           auto lhs = get_val(ic->getOperand(0));
           auto rhs = get_val(ic->getOperand(1));
-          if (lhs && rhs) {
-            bool r = llvm::ICmpInst::compare(*lhs, *rhs, ic->getPredicate());
+          if (lhs && rhs && lhs->getBitWidth() == rhs->getBitWidth()) {
+            bool r = eval_icmp_op(ic->getPredicate(), *lhs, *rhs);
             env[&I] = llvm::APInt(1, r ? 1 : 0);
           } else {
             all_insts_evaluated = false;
@@ -298,7 +273,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           auto lhs = get_val(bo->getOperand(0));
           auto rhs = get_val(bo->getOperand(1));
           if (lhs && rhs) {
-            if (auto r = eval_binop(bo->getOpcode(), *lhs, *rhs)) {
+            if (auto r = eval_binary_op(bo->getOpcode(), *lhs, *rhs)) {
               env[&I] = *r;
             } else {
               all_insts_evaluated = false;
@@ -317,19 +292,31 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           }
         } else if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(&I)) {
           if (auto v = get_val(ze->getOperand(0))) {
-            env[&I] = v->zext(ze->getDestTy()->getIntegerBitWidth());
+            if (auto r = eval_cast_op(llvm::Instruction::ZExt, *v, ze->getDestTy()->getIntegerBitWidth())) {
+              env[&I] = *r;
+            } else {
+              all_insts_evaluated = false;
+            }
           } else {
             all_insts_evaluated = false;
           }
         } else if (auto* se = llvm::dyn_cast<llvm::SExtInst>(&I)) {
           if (auto v = get_val(se->getOperand(0))) {
-            env[&I] = v->sext(se->getDestTy()->getIntegerBitWidth());
+            if (auto r = eval_cast_op(llvm::Instruction::SExt, *v, se->getDestTy()->getIntegerBitWidth())) {
+              env[&I] = *r;
+            } else {
+              all_insts_evaluated = false;
+            }
           } else {
             all_insts_evaluated = false;
           }
         } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(&I)) {
           if (auto v = get_val(tr->getOperand(0))) {
-            env[&I] = v->trunc(tr->getDestTy()->getIntegerBitWidth());
+            if (auto r = eval_cast_op(llvm::Instruction::Trunc, *v, tr->getDestTy()->getIntegerBitWidth())) {
+              env[&I] = *r;
+            } else {
+              all_insts_evaluated = false;
+            }
           } else {
             all_insts_evaluated = false;
           }

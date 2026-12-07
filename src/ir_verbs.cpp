@@ -1,5 +1,7 @@
 #include <karyo/finite_domain.hpp>
+#include <karyo/intrinsics.hpp>
 #include <karyo/llvm_lifter.hpp>
+#include <karyo/llvm_passes.hpp>
 
 #include "passes/pass_utils.hpp"
 
@@ -108,7 +110,7 @@ std::vector<IRBasicBlockInfo> LiftedModule::inspect_blocks() const {
   llvm::ModuleSlotTracker mst(mod_.get());
   mst.incorporateFunction(*fn);
 
-  const unsigned karyo_va_kind = ctx_->getMDKindID("karyo.va");
+  const unsigned karyo_va_kind = ctx_->getMDKindID(intrinsics::kMdVa);
 
   // Map Instruction* -> (bb_index, inst_index) for operand def references
   std::unordered_map<const llvm::Instruction*, std::pair<uint32_t, uint32_t>> inst_pos;
@@ -389,20 +391,20 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
   B.CreateCondBr(in_bounds, fast_bb, oob_bb);
   old_br->eraseFromParent();
 
-  auto* va_md = li->getMetadata(ctx_->getMDKindID("karyo.va"));
+  auto* va_md = li->getMetadata(ctx_->getMDKindID(intrinsics::kMdVa));
 
   llvm::IRBuilder<> FB(fast_bb);
   llvm::Value* gep = FB.CreateGEP(arr_const->getType(), gv, {FB.getInt64(0), idx64});
   auto* fast_load = FB.CreateAlignedLoad(li->getType(), gep, llvm::Align(1));
   if (va_md) {
-    fast_load->setMetadata(ctx_->getMDKindID("karyo.va"), va_md);
+    fast_load->setMetadata(ctx_->getMDKindID(intrinsics::kMdVa), va_md);
   }
   FB.CreateBr(merge_bb);
 
   llvm::IRBuilder<> OB(oob_bb);
   auto* oob_load = OB.CreateAlignedLoad(li->getType(), li->getPointerOperand(), li->getAlign());
   if (va_md) {
-    oob_load->setMetadata(ctx_->getMDKindID("karyo.va"), va_md);
+    oob_load->setMetadata(ctx_->getMDKindID(intrinsics::kMdVa), va_md);
   }
   OB.CreateBr(merge_bb);
 
@@ -473,7 +475,8 @@ bool LiftedModule::replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
     auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, arch_ == Arch::X86_64 ? 64 : 32);
     target_val = B.CreatePtrToInt(ibr->getAddress(), iptr_ty);
   } else if (auto* ci = llvm::dyn_cast<llvm::CallInst>(I)) {
-    if (!ci->getCalledFunction() || ci->getCalledFunction()->getName() != "karyo.jump_indirect" || ci->arg_size() < 1) {
+    if (!ci->getCalledFunction() || ci->getCalledFunction()->getName() != intrinsics::kJumpIndirect ||
+        ci->arg_size() < 1) {
       throw std::invalid_argument("replace_indirect_br requires an indirectbr or @karyo.jump_indirect call");
     }
     target_val = ci->getArgOperand(0);
@@ -837,8 +840,8 @@ bool LiftedModule::fold_branch(uint32_t bb_index, uint32_t inst_index, bool take
   llvm::BasicBlock* dead = take_true ? bi->getSuccessor(1) : bi->getSuccessor(0);
   dead->removePredecessor(bb, /*KeepOneInputPHIs=*/true);
   auto* new_br = llvm::BranchInst::Create(live, bb);
-  if (auto* md = bi->getMetadata(ctx_->getMDKindID("karyo.va"))) {
-    new_br->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+  if (auto* md = bi->getMetadata(ctx_->getMDKindID(intrinsics::kMdVa))) {
+    new_br->setMetadata(ctx_->getMDKindID(intrinsics::kMdVa), md);
   }
   bi->eraseFromParent();
 
@@ -849,74 +852,6 @@ bool LiftedModule::fold_branch(uint32_t bb_index, uint32_t inst_index, bool take
   return true;
 }
 
-namespace {
-
-bool prune_switch_default_impl(llvm::SwitchInst* sw, const std::optional<llvm::APInt>& fallback_case_val,
-                               llvm::LLVMContext& ctx) {
-  if (!sw || sw->getNumCases() == 0) return false;
-  llvm::BasicBlock* bb = sw->getParent();
-  llvm::BasicBlock* old_def = sw->getDefaultDest();
-
-  auto chosen = sw->case_end();
-  if (fallback_case_val.has_value()) {
-    auto* cv = llvm::ConstantInt::get(ctx, *fallback_case_val);
-    auto it = sw->findCaseValue(cv);
-    if (it == sw->case_default()) {
-      throw std::invalid_argument("prune_switch_default: fallback_case_val not found in switch cases");
-    }
-    chosen = it;
-  } else {
-    chosen = sw->case_begin();
-  }
-
-  llvm::BasicBlock* new_def = chosen->getCaseSuccessor();
-  if (sw->getNumCases() == 1) {
-    // Only one explicit case remains and default is unreachable: collapse to unconditional branch.
-    // Remove one predecessor edge from old_def (which covers both old_def != new_def and old_def == new_def).
-    old_def->removePredecessor(bb, /*KeepOneInputPHIs=*/true);
-    auto* new_br = llvm::BranchInst::Create(new_def, bb);
-    if (auto* md = sw->getMetadata(ctx.getMDKindID("karyo.va"))) {
-      new_br->setMetadata(ctx.getMDKindID("karyo.va"), md);
-    }
-    sw->eraseFromParent();
-    return true;
-  }
-
-  // >= 2 cases: redirect default -> new_def and remove the chosen case arm.
-  // Net edge delta: new_def (-1 case + 1 default = 0), old_def (-1 default).
-  // If old_def == new_def, net delta is -1 on old_def.
-  old_def->removePredecessor(bb, /*KeepOneInputPHIs=*/true);
-  sw->setDefaultDest(new_def);
-  sw->removeCase(chosen);
-  return true;
-}
-
-bool is_switch_provably_covered(llvm::SwitchInst* sw, FiniteTargets* out_targets = nullptr) {
-  if (!sw || sw->getNumCases() == 0) return false;
-  auto* cond_ty = llvm::dyn_cast<llvm::IntegerType>(sw->getCondition()->getType());
-  if (!cond_ty) return false;
-
-  FiniteDomainOptions opts;
-  opts.strict_01 = true;
-  opts.max_leaves = 14;
-  opts.reject_undef_poison_freeze = true;
-  FiniteTargets vals = karyo::collect_finite_targets(sw->getCondition(), opts);
-  if (!vals.is_proven()) return false;
-
-  for (const llvm::APInt& v : vals.values) {
-    auto* cv = llvm::ConstantInt::get(cond_ty->getContext(), v);
-    if (sw->findCaseValue(cv) == sw->case_default()) {
-      return false;
-    }
-  }
-  if (out_targets) {
-    *out_targets = std::move(vals);
-  }
-  return true;
-}
-
-}  // namespace
-
 bool LiftedModule::prune_switch_default(uint32_t bb_index, uint32_t inst_index,
                                         std::optional<uint64_t> fallback_case_val) {
   llvm::Function* fn = primary_defined_function(*mod_, func_name_);
@@ -925,7 +860,7 @@ bool LiftedModule::prune_switch_default(uint32_t bb_index, uint32_t inst_index,
   if (!sw) {
     throw std::invalid_argument("prune_switch_default requires a 'switch' terminator");
   }
-  if (sw->getNumCases() == 0 || !is_switch_provably_covered(sw)) {
+  if (sw->getNumCases() == 0 || !passes::is_switch_provably_covered(sw)) {
     return false;
   }
   std::optional<llvm::APInt> fallback_ap;
@@ -933,7 +868,7 @@ bool LiftedModule::prune_switch_default(uint32_t bb_index, uint32_t inst_index,
     auto* cond_ty = llvm::cast<llvm::IntegerType>(sw->getCondition()->getType());
     fallback_ap = llvm::APInt(cond_ty->getBitWidth(), *fallback_case_val, false);
   }
-  bool ok = prune_switch_default_impl(sw, fallback_ap, *ctx_);
+  bool ok = passes::prune_switch_default(sw, fallback_ap);
   if (ok) {
     std::string err;
     if (!verify(&err)) {
@@ -944,28 +879,7 @@ bool LiftedModule::prune_switch_default(uint32_t bb_index, uint32_t inst_index,
 }
 
 uint32_t LiftedModule::prune_covered_switches() {
-  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
-  if (!fn) return 0;
-
-  std::vector<llvm::SwitchInst*> switches;
-  for (auto& BB : *fn) {
-    if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(BB.getTerminator())) {
-      if (sw->getNumCases() >= 1) {
-        switches.push_back(sw);
-      }
-    }
-  }
-
-  uint32_t pruned = 0;
-  for (llvm::SwitchInst* sw : switches) {
-    FiniteTargets vals;
-    if (!is_switch_provably_covered(sw, &vals)) continue;
-
-    if (prune_switch_default_impl(sw, vals.values[0], *ctx_)) {
-      ++pruned;
-    }
-  }
-
+  uint32_t pruned = passes::prune_covered_switches(*mod_);
   if (pruned > 0) {
     std::string err;
     if (!verify(&err)) {
@@ -976,112 +890,7 @@ uint32_t LiftedModule::prune_covered_switches() {
 }
 
 uint32_t LiftedModule::canonicalize_constant_calls(const std::vector<std::pair<VA, VA>>& va_ranges) {
-  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
-  if (!fn) return 0;
-
-  auto in_ranges = [&](VA va) {
-    if (va_ranges.empty()) return true;
-    for (const auto& [lo, hi] : va_ranges) {
-      if (va >= lo && va < hi) return true;
-    }
-    return false;
-  };
-
-  std::vector<std::pair<llvm::CallInst*, VA>> targets;
-  for (auto& BB : *fn) {
-    for (auto& I : BB) {
-      auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
-      if (!ci || ci->getCalledFunction() != nullptr) continue;
-      llvm::Value* callee = ci->getCalledOperand();
-      llvm::ConstantInt* cva = nullptr;
-      if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(callee)) {
-        if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
-          cva = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0));
-        }
-      } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(callee)) {
-        cva = llvm::dyn_cast<llvm::ConstantInt>(itp->getOperand(0));
-      }
-      if (!cva || cva->getBitWidth() > 64) continue;
-      VA va = cva->getZExtValue();
-      if (!in_ranges(va)) continue;
-      targets.emplace_back(ci, va);
-    }
-  }
-
-  if (targets.empty()) return 0;
-
-  std::unordered_map<std::string, VA> existing_syms = extern_symbols();
-  auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
-  auto* nmd = mod_->getOrInsertNamedMetadata("karyo.extern_syms");
-
-  uint32_t count = 0;
-  for (auto& [ci, va] : targets) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "sub_%llx", static_cast<unsigned long long>(va));
-    std::string sub_name(buf);
-
-    llvm::FunctionType* call_fty = ci->getFunctionType();
-    llvm::Function* callee_fn = mod_->getFunction(sub_name);
-    llvm::SmallVector<llvm::Value*, 8> call_args;
-
-    if (callee_fn) {
-      llvm::FunctionType* decl_fty = callee_fn->getFunctionType();
-      if (decl_fty->getReturnType() != call_fty->getReturnType()) continue;
-      unsigned n_decl = decl_fty->getNumParams();
-      if (ci->arg_size() < n_decl) continue;
-      if (!decl_fty->isVarArg() && ci->arg_size() > n_decl) {
-        // Trim trailing extra register args only when leading arg types match the existing declaration.
-        bool types_ok = true;
-        for (unsigned i = 0; i < n_decl; ++i) {
-          if (ci->getArgOperand(i)->getType() != decl_fty->getParamType(i)) {
-            types_ok = false;
-            break;
-          }
-        }
-        if (!types_ok) continue;
-        for (unsigned i = 0; i < n_decl; ++i)
-          call_args.push_back(ci->getArgOperand(i));
-      } else {
-        bool types_ok = true;
-        for (unsigned i = 0; i < n_decl; ++i) {
-          if (ci->getArgOperand(i)->getType() != decl_fty->getParamType(i)) {
-            types_ok = false;
-            break;
-          }
-        }
-        if (!types_ok) continue;
-        for (unsigned i = 0; i < ci->arg_size(); ++i)
-          call_args.push_back(ci->getArgOperand(i));
-      }
-    } else {
-      callee_fn = llvm::Function::Create(call_fty, llvm::GlobalValue::ExternalLinkage, sub_name, mod_.get());
-      for (unsigned i = 0; i < ci->arg_size(); ++i)
-        call_args.push_back(ci->getArgOperand(i));
-    }
-
-    llvm::IRBuilder<> B(ci);
-    llvm::CallInst* new_ci = B.CreateCall(callee_fn->getFunctionType(), callee_fn, call_args);
-    new_ci->setCallingConv(ci->getCallingConv());
-    new_ci->setTailCallKind(ci->getTailCallKind());
-    if (!ci->getType()->isVoidTy()) {
-      new_ci->takeName(ci);
-      ci->replaceAllUsesWith(new_ci);
-    }
-    llvm::Value* old_callee = ci->getCalledOperand();
-    ci->eraseFromParent();
-    if (auto* old_itp = llvm::dyn_cast<llvm::IntToPtrInst>(old_callee); old_itp && old_itp->use_empty()) {
-      old_itp->eraseFromParent();
-    }
-
-    if (!existing_syms.contains(sub_name)) {
-      llvm::Metadata* ops[2] = {llvm::MDString::get(*ctx_, sub_name),
-                                llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, va))};
-      nmd->addOperand(llvm::MDNode::get(*ctx_, ops));
-      existing_syms[sub_name] = va;
-    }
-    ++count;
-  }
-
+  uint32_t count = passes::canonicalize_constant_calls(*mod_, va_ranges);
   if (count > 0) {
     std::string err;
     if (!verify(&err)) {
@@ -1099,7 +908,9 @@ bool LiftedModule::replace_call_with_iat(uint32_t bb_index, uint32_t inst_index,
   auto* ci = llvm::dyn_cast_or_null<llvm::CallInst>(inst);
   if (!ci || !ci->getType()->isIntegerTy()) return false;
 
-  std::string sym_name = (api_name.rfind("__karyo_iat_", 0) == 0) ? api_name : ("__karyo_iat_" + api_name);
+  std::string sym_name = llvm::StringRef(api_name).starts_with(intrinsics::kSymIatPrefix)
+                             ? api_name
+                             : (intrinsics::kSymIatPrefix.str() + api_name);
   llvm::Function* iat_fn = mod_->getFunction(sym_name);
   if (!iat_fn) {
     auto* fty = llvm::FunctionType::get(ci->getType(), /*isVarArg=*/true);
@@ -1123,125 +934,7 @@ bool LiftedModule::replace_call_with_iat(uint32_t bb_index, uint32_t inst_index,
 }
 
 uint32_t LiftedModule::split_overlapping_allocas() {
-  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
-  if (!fn || fn->empty()) return 0;
-
-  llvm::Type* i8_ty = llvm::Type::getInt8Ty(*ctx_);
-  llvm::Type* i64_ty = llvm::Type::getInt64Ty(*ctx_);
-  llvm::Type* i128_ty = llvm::Type::getInt128Ty(*ctx_);
-  auto* v2i64_ty = llvm::FixedVectorType::get(i64_ty, 2);
-
-  std::vector<llvm::LoadInst*> loads_to_split;
-  std::vector<llvm::StoreInst*> stores_to_split;
-
-  for (auto& I : fn->getEntryBlock()) {
-    auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I);
-    if (!ai || ai->getAddressSpace() != 0) continue;
-
-    // Collect transitive pointer uses; bail if pointer escapes (ptrtoint, call arg, phi, select, store value).
-    bool escaped = false;
-    bool has_wide = false;
-    bool has_narrow = false;
-    std::vector<llvm::LoadInst*> ai_wide_loads;
-    std::vector<llvm::StoreInst*> ai_wide_stores;
-    llvm::SmallVector<llvm::Value*, 32> wl;
-    llvm::DenseSet<llvm::Value*> vis;
-    wl.push_back(ai);
-    vis.insert(ai);
-
-    while (!wl.empty() && !escaped) {
-      llvm::Value* ptr_v = wl.pop_back_val();
-      for (llvm::Use& u : ptr_v->uses()) {
-        llvm::User* usr = u.getUser();
-        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
-          if (vis.insert(gep).second) wl.push_back(gep);
-        } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
-          if (vis.insert(bc).second) wl.push_back(bc);
-        } else if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(usr)) {
-          if (ld->isVolatile() || ld->isAtomic()) {
-            escaped = true;
-            break;
-          }
-          llvm::Type* ty = ld->getType();
-          if (ty == i128_ty || ty == v2i64_ty) {
-            has_wide = true;
-            ai_wide_loads.push_back(ld);
-          } else if (ty->isIntegerTy() && ty->getIntegerBitWidth() <= 64) {
-            has_narrow = true;
-          }
-        } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(usr)) {
-          if (u.getOperandNo() != 1 || st->isVolatile() || st->isAtomic()) {
-            escaped = true;
-            break;
-          }
-          llvm::Type* ty = st->getValueOperand()->getType();
-          if (ty == i128_ty || ty == v2i64_ty) {
-            has_wide = true;
-            ai_wide_stores.push_back(st);
-          } else if (ty->isIntegerTy() && ty->getIntegerBitWidth() <= 64) {
-            has_narrow = true;
-          }
-        } else if (auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(usr)) {
-          if (mi->isVolatile()) {
-            escaped = true;
-            break;
-          }
-          // Non-volatile llvm.memset / llvm.memcpy on the alloca is SROA-compatible
-          continue;
-        } else {
-          escaped = true;
-          break;
-        }
-      }
-    }
-
-    if (!escaped && has_wide && has_narrow) {
-      loads_to_split.insert(loads_to_split.end(), ai_wide_loads.begin(), ai_wide_loads.end());
-      stores_to_split.insert(stores_to_split.end(), ai_wide_stores.begin(), ai_wide_stores.end());
-    }
-  }
-
-  uint32_t split_count = 0;
-  for (llvm::LoadInst* ld : loads_to_split) {
-    llvm::IRBuilder<> B(ld);
-    llvm::Value* p0 = ld->getPointerOperand();
-    llvm::Value* lo = B.CreateAlignedLoad(i64_ty, p0, llvm::Align(1));
-    llvm::Value* p1 = B.CreateInBoundsGEP(i8_ty, p0, llvm::ConstantInt::get(i64_ty, 8));
-    llvm::Value* hi = B.CreateAlignedLoad(i64_ty, p1, llvm::Align(1));
-    llvm::Value* rebuilt = nullptr;
-    if (ld->getType() == i128_ty) {
-      llvm::Value* z0 = B.CreateZExt(lo, i128_ty);
-      llvm::Value* z1 = B.CreateZExt(hi, i128_ty);
-      llvm::Value* sh = B.CreateShl(z1, llvm::ConstantInt::get(i128_ty, 64));
-      rebuilt = B.CreateOr(sh, z0);
-    } else {
-      llvm::Value* v0 = B.CreateInsertElement(llvm::PoisonValue::get(v2i64_ty), lo, uint64_t{0});
-      rebuilt = B.CreateInsertElement(v0, hi, uint64_t{1});
-    }
-    ld->replaceAllUsesWith(rebuilt);
-    ld->eraseFromParent();
-    ++split_count;
-  }
-
-  for (llvm::StoreInst* st : stores_to_split) {
-    llvm::IRBuilder<> B(st);
-    llvm::Value* val = st->getValueOperand();
-    llvm::Value* p0 = st->getPointerOperand();
-    llvm::Value *lo = nullptr, *hi = nullptr;
-    if (val->getType() == i128_ty) {
-      lo = B.CreateTrunc(val, i64_ty);
-      hi = B.CreateTrunc(B.CreateLShr(val, llvm::ConstantInt::get(i128_ty, 64)), i64_ty);
-    } else {
-      lo = B.CreateExtractElement(val, uint64_t{0});
-      hi = B.CreateExtractElement(val, uint64_t{1});
-    }
-    B.CreateAlignedStore(lo, p0, llvm::Align(1));
-    llvm::Value* p1 = B.CreateInBoundsGEP(i8_ty, p0, llvm::ConstantInt::get(i64_ty, 8));
-    B.CreateAlignedStore(hi, p1, llvm::Align(1));
-    st->eraseFromParent();
-    ++split_count;
-  }
-
+  uint32_t split_count = passes::split_overlapping_allocas(*mod_);
   if (split_count > 0) {
     std::string err;
     if (!verify(&err)) {

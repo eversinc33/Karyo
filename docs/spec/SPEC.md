@@ -104,7 +104,7 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
 
 ### 4.4 LLVM Deobfuscation Pass Helpers & Composable VM Analysis
 
-All 14 Karyo passes are implemented as standalone `karyo::passes::*` transforms operating directly on `llvm::Module&` (decoupled from `LiftedModule`) and registered as native LLVM New PassManager `PassInfoMixin` module passes (`include/karyo/llvm_passes.hpp`), supporting arbitrary composition with nested LLVM pass pipelines (e.g. `stack_promote,function(mem2reg,instcombine),mba_simplify,branch_cond_prop,finite_set_prop,default<O2>`).
+All 18 Karyo passes are implemented as standalone `karyo::passes::*` transforms operating directly on `llvm::Module&` (decoupled from `LiftedModule`) and registered as native LLVM New PassManager `PassInfoMixin` module passes (`include/karyo/llvm_passes.hpp`), supporting arbitrary composition with nested LLVM pass pipelines (e.g. `stack_promote,function(mem2reg,instcombine),mba_simplify,branch_cond_prop,finite_set_prop,default<O2>`).
 
 | Pass / Helper | Purpose |
 | :--- | :--- |
@@ -115,6 +115,10 @@ All 14 Karyo passes are implemented as standalone `karyo::passes::*` transforms 
 | **`ForwardAllocaLoadsPass`** | (`forward_alloca_loads`) Sound escape-aware intra-block byte-granular store-to-load forwarding for static allocas. |
 | **`DeadAllocaPass`** | (`dead_alloca`) Sound backward-reachability + `PostDominatorTree` control-dependence dead-alloca elimination for non-escaping static allocas caught in closed dynamic-GEP RMW cycles (e.g., dead obfuscation chaff arrays). |
 | **`LocalizeStackFramePass`** | (`localize_stack_frame`) Rewrites surviving synthetic concolic stack addresses recorded in `!karyo.local_frame` metadata (positive, negated, and `ConstantExpr::IntToPtr` loads/stores/selects) onto the existing `%karyo_cstack_frame` / local `addrspace(0)` frame alloca (growing in-place if needed) and elides redundant `@karyo.intrinsic.clobber_range` barriers on escaped frames; also applied automatically before COFF emission. |
+| **`ScalarizeAllocasPass`** | (`scalarize_allocas`) Runs `split_overlapping_allocas` (`i128`/`<2 x i64>` to `i64` pairs) followed by `scalarize_small_byte_allocas` (byte-granular `i8` alloca lowering for small non-escaping aggregate allocas). |
+| **`PruneDeadClobberRangesPass`** | (`prune_dead_clobber_ranges`) Erases `@karyo.intrinsic.clobber_range` barriers on non-escaping static allocas when no load overlaps the barrier byte range. |
+| **`PruneCoveredSwitchesPass`** | (`prune_covered_switches`) Prunes unreachable default edges from all provably covered switches in the module. |
+| **`CanonicalizeConstantCallsPass`** | (`canonicalize_constant_calls`) Rewrites constant-folded `call inttoptr (<VA> to ptr)` calls into named `@sub_<va>` calls and records them in `!karyo.extern_syms`. |
 | **`PartialRegCleanupPass`** | Simplifies x86 bitmask/shift idioms from partial register writes. |
 | **`MBAAlgebraicPass`** | Fast CFG-preserving algebraic/linear/odd-affine & consecutive-product parity (`(x * ~x) & 1`, `(x * (x ± 1)) & 1`) MBA peephole simplification (`mba_simplify`). |
 | **`BranchCondPropPass`** | Lowers `switch` on pure `select` trees of constants into `br i1` decision trees, sinks pure single-successor chains, specializes dominating branch/switch subtrees via exact `{0, 1}`-leaf boolean-cone implication (`analyze_boolean_cone_implications`) and integer edge equalities, folds correlated boolean ops, and threads correlated diamonds (`branch_cond_prop`). |

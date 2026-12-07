@@ -1,3 +1,5 @@
+#include "passes/ir_eval.hpp"
+
 #include <karyo/finite_domain.hpp>
 
 #include <llvm/IR/Constants.h>
@@ -20,7 +22,7 @@ namespace karyo {
 namespace {
 
 constexpr unsigned kTargetAS = 1;
-constexpr unsigned kMaxEvalBits = 128;
+constexpr unsigned kMaxEvalBits = passes::kMaxEvalBits;
 
 DomainCertainty combine_and(DomainCertainty a, DomainCertainty b) {
   if (a == DomainCertainty::NotProven || b == DomainCertainty::NotProven) {
@@ -92,49 +94,7 @@ bool is_supported_cone_type(llvm::Type* ty, bool& is_vec, unsigned& elem_bits) {
   return false;
 }
 
-llvm::APInt eval_apint_binop(unsigned opc, const llvm::APInt& a, const llvm::APInt& b, bool* saw_overshift = nullptr) {
-  unsigned bw = a.getBitWidth();
-  switch (opc) {
-    case llvm::Instruction::Add:
-      return a + b;
-    case llvm::Instruction::Sub:
-      return a - b;
-    case llvm::Instruction::Mul:
-      return a * b;
-    case llvm::Instruction::And:
-      return a & b;
-    case llvm::Instruction::Or:
-      return a | b;
-    case llvm::Instruction::Xor:
-      return a ^ b;
-    case llvm::Instruction::Shl:
-      if (b.uge(bw)) {
-        if (saw_overshift) *saw_overshift = true;
-        return llvm::APInt(bw, 0);
-      }
-      return a.shl(b);
-    case llvm::Instruction::LShr:
-      if (b.uge(bw)) {
-        if (saw_overshift) *saw_overshift = true;
-        return llvm::APInt(bw, 0);
-      }
-      return a.lshr(b);
-    case llvm::Instruction::AShr:
-      if (b.uge(bw)) {
-        if (saw_overshift) *saw_overshift = true;
-        return a.isNegative() ? llvm::APInt::getAllOnes(bw) : llvm::APInt(bw, 0);
-      }
-      return a.ashr(b);
-    default:
-      return llvm::APInt(bw, 0);
-  }
-}
-
-llvm::APInt eval_apint_cast(unsigned opc, const llvm::APInt& src, unsigned dst_bits) {
-  if (opc == llvm::Instruction::ZExt) return src.zext(dst_bits);
-  if (opc == llvm::Instruction::SExt) return src.sext(dst_bits);
-  return src.trunc(dst_bits);
-}
+// Binary/cast/icmp evaluation delegates to passes::eval_binary_op / eval_cast_op / eval_icmp_op.
 
 class BooleanClassifier {
  public:
@@ -758,10 +718,11 @@ void eval_cone_assignment(const BooleanConePlan& plan, uint64_t assign_idx, std:
       const EvalVal& a = env.at(bo->getOperand(0));
       const EvalVal& b = env.at(bo->getOperand(1));
       ev.lane0_undef = a.lane0_undef || b.lane0_undef;
-      ev.lane0 = eval_apint_binop(bo->getOpcode(), a.lane0, b.lane0, saw_overshift);
+      ev.lane0 = passes::eval_binary_op(bo->getOpcode(), a.lane0, b.lane0, saw_overshift).value_or(llvm::APInt(bw, 0));
       if (is_vec) {
         ev.lane1_undef = a.lane1_undef || b.lane1_undef;
-        ev.lane1 = eval_apint_binop(bo->getOpcode(), a.lane1, b.lane1, saw_overshift);
+        ev.lane1 =
+            passes::eval_binary_op(bo->getOpcode(), a.lane1, b.lane1, saw_overshift).value_or(llvm::APInt(bw, 0));
       }
     } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
       const EvalVal& c = env.at(sel->getCondition());
@@ -778,16 +739,16 @@ void eval_cone_assignment(const BooleanConePlan& plan, uint64_t assign_idx, std:
     } else if (auto* ci_cast = llvm::dyn_cast<llvm::CastInst>(cur)) {
       const EvalVal& src = env.at(ci_cast->getOperand(0));
       ev.lane0_undef = src.lane0_undef;
-      ev.lane0 = eval_apint_cast(ci_cast->getOpcode(), src.lane0, bw);
+      ev.lane0 = passes::eval_cast_op(ci_cast->getOpcode(), src.lane0, bw).value_or(llvm::APInt(bw, 0));
       if (is_vec) {
         ev.lane1_undef = src.lane1_undef;
-        ev.lane1 = eval_apint_cast(ci_cast->getOpcode(), src.lane1, bw);
+        ev.lane1 = passes::eval_cast_op(ci_cast->getOpcode(), src.lane1, bw).value_or(llvm::APInt(bw, 0));
       }
     } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(cur)) {
       const EvalVal& a = env.at(ic->getOperand(0));
       const EvalVal& b = env.at(ic->getOperand(1));
       ev.lane0_undef = a.lane0_undef || b.lane0_undef;
-      bool cmp = llvm::ICmpInst::compare(a.lane0, b.lane0, ic->getPredicate());
+      bool cmp = passes::eval_icmp_op(ic->getPredicate(), a.lane0, b.lane0);
       ev.lane0 = llvm::APInt(1, cmp ? 1u : 0u);
     } else if (auto* ee = llvm::dyn_cast<llvm::ExtractElementInst>(cur)) {
       const EvalVal& vec = env.at(ee->getVectorOperand());
@@ -1163,7 +1124,9 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
               (la.values.size() == 1 || rb.values.size() == 1) && la.values.size() * rb.values.size() <= max_targets) {
             for (const llvm::APInt& x : la.values) {
               for (const llvm::APInt& y : rb.values) {
-                res.values.push_back(eval_apint_binop(opc, x, y));
+                if (auto v = passes::eval_binary_op(opc, x, y)) {
+                  res.values.push_back(*v);
+                }
               }
             }
             res.certainty = DomainCertainty::Proven;
@@ -1183,7 +1146,9 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
           StructuralRes sub = rec(ci_cast->getOperand(0), depth + 1);
           for (const llvm::APInt& x : sub.values) {
             if (x.getBitWidth() == src_bits) {
-              res.values.push_back(eval_apint_cast(ci_cast->getOpcode(), x, dst_bits));
+              if (auto v = passes::eval_cast_op(ci_cast->getOpcode(), x, dst_bits)) {
+                res.values.push_back(*v);
+              }
             }
           }
           res.certainty = sub.certainty;
