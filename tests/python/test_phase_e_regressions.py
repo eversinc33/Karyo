@@ -1095,3 +1095,87 @@ entry:
     assert eq.equivalent, f"replace_with_icmps broke Z3 equivalence:\n{ir.text}"
 
 
+def test_localize_stack_frame_dominance_mixed_provenance_and_cross_block_forwarding():
+    """Verify localize_stack_frame hoisting/dominance, all-path alloca provenance, and cross-block byte forwarding."""
+    # 1. Pre-existing %local_frame_base after another instruction + const inttoptr to addrspace(1)
+    #    plus mixed select(cond, frame_ptr, external_va) that MUST stay addrspace(1).
+    ir_text = """
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
+
+define i64 @loc_dom_and_prov(i1 %cond, i64 %ext_va) {
+entry:
+  %karyo_local_frame = alloca [128 x i8], align 16
+  %other = add i64 %ext_va, 8
+  %local_frame_base = ptrtoint ptr %karyo_local_frame to i64
+  %s0 = add i64 %local_frame_base, 16
+  %s1 = add i64 %local_frame_base, 24
+  ; Pure frame-derived select -> must convert to addrspace(0)
+  %pure_addr = select i1 %cond, i64 %s0, i64 %s1
+  %pure_p1 = inttoptr i64 %pure_addr to ptr addrspace(1)
+  store i64 42, ptr addrspace(1) %pure_p1, align 8
+  ; Mixed frame + external pointer select -> MUST stay addrspace(1)
+  %mixed_addr = select i1 %cond, i64 %s0, i64 %other
+  %mixed_p1 = inttoptr i64 %mixed_addr to ptr addrspace(1)
+  %mv = load i64, ptr addrspace(1) %mixed_p1, align 8
+  ; Constant synthetic stack address (0x5000000fff88 = 343597449096) in addrspace(1)
+  %cv = load i64, ptr addrspace(1) inttoptr (i64 343597449096 to ptr addrspace(1)), align 8
+  %res = add i64 %mv, %cv
+  ret i64 %res
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 343597449088, i64 343597449216, i64 343597449088, i64 343597449216}
+"""
+    mod = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    n_loc = mod.localize_stack_frame()
+    assert n_loc >= 2
+    ok, err = mod.verify()
+    assert ok, f"localize_stack_frame produced invalid IR: {err}\n{mod.text}"
+    assert "store i64 42, ptr " in mod.text and "store i64 42, ptr addrspace(1)" not in mod.text, mod.text
+    assert "load i64, ptr addrspace(1) %mixed_p1" in mod.text, (
+        f"Mixed select pointer must stay addrspace(1):\n{mod.text}"
+    )
+
+    # 2. Cross-block RPO byte-granular forwarding across single-pred and diamond join.
+    fwd_ir = """
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
+
+define i64 @cross_block_fwd(i1 %cond) {
+entry:
+  %buf = alloca [16 x i8], align 8
+  store i8 113, ptr %buf, align 1
+  %p1 = getelementptr inbounds i8, ptr %buf, i64 1
+  store i32 272386560, ptr %p1, align 1
+  %p5 = getelementptr inbounds i8, ptr %buf, i64 5
+  store i16 1, ptr %p5, align 1
+  %p7 = getelementptr inbounds i8, ptr %buf, i64 7
+  store i8 0, ptr %p7, align 1
+  br i1 %cond, label %left, label %right
+
+left:
+  %v_left = load i64, ptr %buf, align 1
+  br label %join
+
+right:
+  br label %join
+
+join:
+  %v_join = load i64, ptr %buf, align 1
+  %p = phi i64 [ %v_left, %left ], [ 0, %right ]
+  %sum = add i64 %p, %v_join
+  ret i64 %sum
+}
+"""
+    fmod_orig = karyo.module_from_ir(fwd_ir, arch="x86_64", entry_va=0x140001000)
+    fmod = karyo.module_from_ir(fwd_ir, arch="x86_64", entry_va=0x140001000)
+    fmod.run_passes("forward_alloca_loads,function(instcombine,dce)")
+    ok, err = fmod.verify()
+    assert ok, err
+    assert "load i64" not in fmod.text, f"Expected both cross-block loads forwarded:\n{fmod.text}"
+    eq = karyo.z3.verify_equiv(fmod_orig, fmod)
+    assert eq.equivalent, f"Cross-block forward_alloca_loads broke Z3 equivalence:\n{fmod.text}"
+
+
+

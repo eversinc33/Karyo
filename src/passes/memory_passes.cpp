@@ -2,6 +2,10 @@
 
 #include <karyo/llvm_passes.hpp>
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/ConstantRange.h>
@@ -425,32 +429,11 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
     for (auto* inst : to_erase)
       inst->eraseFromParent();
 
-    // Ensure any remaining dynamic `addrspace(1)` loads/stores derived from `stack_alloca`
-    // (e.g. PHI-based `rep stosb` pointers) are rebound to `addrspace(0)` so `stack_alloca`
-    // is never split across `addrspace(0)` and `addrspace(1)`.
+    // Ensure any remaining dynamic `addrspace(1)` loads/stores provably derived from
+    // `stack_alloca` on every arm (e.g. PHI-based `rep stosb` pointers) are rebound to
+    // `addrspace(0)` without tainting mixed target-memory pointers.
     auto derives_from_stack = [&](llvm::Value* v) -> bool {
-      std::unordered_set<llvm::Value*> seen;
-      std::vector<llvm::Value*> work{v};
-      while (!work.empty()) {
-        llvm::Value* cur = work.back();
-        work.pop_back();
-        if (!cur || !seen.insert(cur).second) continue;
-        if (cur == stack_alloca) return true;
-        if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(cur)) {
-          llvm::APInt ap_off(64, 0);
-          if (pti->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, ap_off, true) == stack_alloca) {
-            return true;
-          }
-        } else if (auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
-          if (llvm::isa<llvm::LoadInst>(inst) || llvm::isa<llvm::CallBase>(inst)) continue;
-          for (llvm::Value* op : inst->operands()) {
-            if (llvm::isa<llvm::Instruction>(op) || llvm::isa<llvm::Operator>(op)) {
-              work.push_back(op);
-            }
-          }
-        }
-      }
-      return false;
+      return must_derive_from_alloca(v, stack_alloca, nullptr, dl);
     };
     auto* ptr0_ty = llvm::PointerType::get(ctx, 0);
     std::vector<llvm::Instruction*> cross_erase;
@@ -865,8 +848,75 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
       return (ai && tracked.contains(ai)) ? ai : nullptr;
     };
 
-    for (llvm::BasicBlock& bb : fn) {
-      std::unordered_map<llvm::AllocaInst*, std::map<int64_t, ByteVal>> state;
+    using BlockByteState = std::unordered_map<llvm::AllocaInst*, std::map<int64_t, ByteVal>>;
+    llvm::DominatorTree DT(fn);
+    llvm::DenseMap<llvm::BasicBlock*, BlockByteState> exit_states;
+    llvm::DenseSet<llvm::BasicBlock*> visited_bbs;
+
+    auto byte_val_eq = [](const ByteVal& a, const ByteVal& b) -> bool {
+      return a.is_const == b.is_const && a.cbyte == b.cbyte && a.src == b.src && a.src_byte == b.src_byte;
+    };
+
+    llvm::ReversePostOrderTraversal<llvm::Function*> rpot(&fn);
+    for (llvm::BasicBlock* bbp : rpot) {
+      llvm::BasicBlock& bb = *bbp;
+      BlockByteState state;
+      if (llvm::BasicBlock* pred = bb.getSinglePredecessor()) {
+        if (visited_bbs.contains(pred)) {
+          if (auto pit = exit_states.find(pred); pit != exit_states.end()) {
+            state = pit->second;
+          }
+        }
+      } else {
+        llvm::SmallVector<llvm::BasicBlock*, 8> preds(llvm::pred_begin(&bb), llvm::pred_end(&bb));
+        if (!preds.empty() && preds.size() <= 8) {
+          bool all_visited = true;
+          for (llvm::BasicBlock* p : preds) {
+            if (!visited_bbs.contains(p)) {
+              all_visited = false;
+              break;
+            }
+          }
+          if (all_visited) {
+            if (auto pit0 = exit_states.find(preds[0]); pit0 != exit_states.end()) {
+              for (const auto& [ai, bmap0] : pit0->second) {
+                std::map<int64_t, ByteVal> joined;
+                for (const auto& [off, bv0] : bmap0) {
+                  if (!bv0.is_const) {
+                    if (auto* si = llvm::dyn_cast<llvm::Instruction>(bv0.src); si && !DT.dominates(si, &bb)) {
+                      continue;
+                    }
+                  }
+                  bool all_match = true;
+                  for (size_t pi = 1; pi < preds.size(); ++pi) {
+                    auto pit = exit_states.find(preds[pi]);
+                    if (pit == exit_states.end()) {
+                      all_match = false;
+                      break;
+                    }
+                    auto ait = pit->second.find(ai);
+                    if (ait == pit->second.end()) {
+                      all_match = false;
+                      break;
+                    }
+                    auto bit = ait->second.find(off);
+                    if (bit == ait->second.end() || !byte_val_eq(bit->second, bv0)) {
+                      all_match = false;
+                      break;
+                    }
+                  }
+                  if (all_match) {
+                    joined.emplace(off, bv0);
+                  }
+                }
+                if (!joined.empty()) {
+                  state.emplace(ai, std::move(joined));
+                }
+              }
+            }
+          }
+        }
+      }
       std::unordered_set<llvm::AllocaInst*> currently_escaped;
       for (const auto& [ai, bset] : escaped_on_entry) {
         if (bset.contains(&bb)) currently_escaped.insert(ai);
@@ -1020,6 +1070,16 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
       }
       for (llvm::LoadInst* li : to_erase)
         li->eraseFromParent();
+      BlockByteState saved;
+      for (auto& [ai, bmap] : state) {
+        if (!bmap.empty() && bmap.size() <= 512) {
+          saved.emplace(ai, std::move(bmap));
+        }
+      }
+      if (!saved.empty()) {
+        exit_states.try_emplace(&bb, std::move(saved));
+      }
+      visited_bbs.insert(&bb);
     }
   }
   return forwarded;

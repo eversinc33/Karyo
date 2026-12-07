@@ -16,6 +16,7 @@
 #include <llvm/Support/KnownBits.h>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <queue>
 #include <unordered_map>
@@ -290,5 +291,149 @@ struct TargetWriteSummary {
     return false;
   }
 };
+
+/// Returns true only when `val` is provably derived from `base_alloca` (or its `ptrtoint`
+/// `base_int`) on every control-flow arm, without base cancellation or mixed non-base arms.
+inline bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaInst* base_alloca,
+                                    const llvm::Value* base_int, const llvm::DataLayout& dl) {
+  if (!val || !base_alloca) return false;
+
+  auto is_base = [&](const llvm::Value* v) -> bool {
+    if (!v) return false;
+    if (v == base_alloca || (base_int && v == base_int)) return true;
+    if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v)) {
+      llvm::APInt ap_off(64, 0);
+      if (pti->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, ap_off, /*AllowNonInbounds=*/true) ==
+          base_alloca) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::unordered_map<const llvm::Value*, bool> ref_memo;
+  auto may_ref_base = [&](const llvm::Value* root) -> bool {
+    if (auto it = ref_memo.find(root); it != ref_memo.end()) return it->second;
+    std::unordered_set<const llvm::Value*> seen;
+    std::vector<const llvm::Value*> work{root};
+    bool found = false;
+    while (!work.empty()) {
+      const llvm::Value* cur = work.back();
+      work.pop_back();
+      if (!cur || !seen.insert(cur).second) continue;
+      if (is_base(cur)) {
+        found = true;
+        break;
+      }
+      if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
+        if (llvm::isa<llvm::LoadInst>(inst) || llvm::isa<llvm::CallBase>(inst)) continue;
+        for (const llvm::Value* op : inst->operands()) {
+          if (llvm::isa<llvm::Instruction>(op) || llvm::isa<llvm::Operator>(op)) {
+            work.push_back(op);
+          }
+        }
+      } else if (const auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
+        for (const llvm::Value* op : ce->operands()) {
+          work.push_back(op);
+        }
+      }
+    }
+    ref_memo[root] = found;
+    return found;
+  };
+
+  enum class Prov : uint8_t { NonBase = 0, Derived = 1, Cycle = 2 };
+  std::unordered_map<const llvm::Value*, Prov> memo;
+  std::unordered_set<const llvm::Value*> active;
+
+  std::function<Prov(const llvm::Value*, unsigned)> check = [&](const llvm::Value* cur, unsigned depth) -> Prov {
+    if (!cur || depth > 24) return Prov::NonBase;
+    if (is_base(cur)) return Prov::Derived;
+    if (auto it = memo.find(cur); it != memo.end()) return it->second;
+    if (!active.insert(cur).second) return Prov::Cycle;
+
+    Prov res = Prov::NonBase;
+    if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+      res = check(gep->getPointerOperand(), depth + 1);
+    } else if (const auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(cur)) {
+      res = check(bc->getOperand(0), depth + 1);
+    } else if (const auto* fr = llvm::dyn_cast<llvm::FreezeInst>(cur)) {
+      res = check(fr->getOperand(0), depth + 1);
+    } else if (const auto* ci = llvm::dyn_cast<llvm::CastInst>(cur)) {
+      auto opc = ci->getOpcode();
+      if ((opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt) &&
+          ci->getOperand(0)->getType()->isIntegerTy() && ci->getOperand(0)->getType()->getIntegerBitWidth() >= 32) {
+        res = check(ci->getOperand(0), depth + 1);
+      }
+    } else if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
+      auto opc = bo->getOpcode();
+      const llvm::Value* op0 = bo->getOperand(0);
+      const llvm::Value* op1 = bo->getOperand(1);
+      bool is_add_like = (opc == llvm::Instruction::Add) ||
+                         (opc == llvm::Instruction::Or && (llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint() ||
+                                                           llvm::haveNoCommonBitsSet(op0, op1, dl)));
+      if (is_add_like) {
+        Prov p0 = check(op0, depth + 1);
+        if (p0 != Prov::NonBase && !may_ref_base(op1)) {
+          res = p0;
+        } else {
+          Prov p1 = check(op1, depth + 1);
+          if (p1 != Prov::NonBase && !may_ref_base(op0)) {
+            res = p1;
+          }
+        }
+      } else if (opc == llvm::Instruction::Sub) {
+        Prov p0 = check(op0, depth + 1);
+        if (p0 != Prov::NonBase && !may_ref_base(op1)) {
+          res = p0;
+        }
+      } else if (opc == llvm::Instruction::And) {
+        auto try_align = [&](const llvm::Value* ptr_side, const llvm::Value* mask_side) -> Prov {
+          const auto* cm = llvm::dyn_cast<llvm::ConstantInt>(mask_side);
+          if (!cm || cm->getBitWidth() > 64) return Prov::NonBase;
+          llvm::APInt inv = ~cm->getValue();
+          if (inv.ule(0xFFF) && (inv + 1).isPowerOf2()) {
+            return check(ptr_side, depth + 1);
+          }
+          return Prov::NonBase;
+        };
+        res = try_align(op0, op1);
+        if (res == Prov::NonBase) res = try_align(op1, op0);
+      }
+    } else if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+      Prov pt = check(sel->getTrueValue(), depth + 1);
+      if (pt != Prov::NonBase) {
+        Prov pf = check(sel->getFalseValue(), depth + 1);
+        if (pf != Prov::NonBase) {
+          res = (pt == Prov::Derived || pf == Prov::Derived) ? Prov::Derived : Prov::Cycle;
+        }
+      }
+    } else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(cur)) {
+      if (phi->getNumIncomingValues() > 0) {
+        bool any_nonbase = false;
+        bool any_derived = false;
+        for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+          Prov pi = check(phi->getIncomingValue(i), depth + 1);
+          if (pi == Prov::NonBase) {
+            any_nonbase = true;
+            break;
+          }
+          if (pi == Prov::Derived) any_derived = true;
+        }
+        if (!any_nonbase) {
+          res = any_derived ? Prov::Derived : Prov::Cycle;
+        }
+      }
+    }
+
+    active.erase(cur);
+    if (res != Prov::Cycle || active.empty()) {
+      memo[cur] = res;
+    }
+    return res;
+  };
+
+  return check(val, 0) == Prov::Derived;
+}
 
 }  // namespace karyo::passes

@@ -190,13 +190,34 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
     ++changes;
   }
 
+  llvm::BasicBlock& entry = fn->getEntryBlock();
+  auto first_non_alloca_it = entry.begin();
+  bool seen_frame_alloca = false;
+  while (first_non_alloca_it != entry.end()) {
+    if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&*first_non_alloca_it); ai && ai->isStaticAlloca()) {
+      if (ai == frame_alloca) seen_frame_alloca = true;
+      ++first_non_alloca_it;
+    } else {
+      break;
+    }
+  }
+  llvm::Instruction* anchor_pt = (first_non_alloca_it != entry.end()) ? &*first_non_alloca_it : entry.getTerminator();
+  if (frame_alloca->isStaticAlloca() && !seen_frame_alloca) {
+    frame_alloca->moveBefore(anchor_pt);
+  } else if (!frame_alloca->isStaticAlloca()) {
+    anchor_pt = frame_alloca->getNextNode();
+  }
+
   llvm::Instruction* frame_base_inst = nullptr;
   for (llvm::User* u : frame_alloca->users()) {
     if (auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(u);
-        pti && pti->getParent() == &fn->getEntryBlock() && pti->getType() == iptr_ty) {
+        pti && pti->getParent() == &entry && pti->getType() == iptr_ty) {
       frame_base_inst = pti;
       break;
     }
+  }
+  if (frame_base_inst && frame_base_inst != anchor_pt) {
+    frame_base_inst->moveBefore(anchor_pt);
   }
 
   std::unordered_set<llvm::Instruction*> generated_frame_insts;
@@ -204,7 +225,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
 
   auto get_frame_base_int = [&]() -> llvm::Value* {
     if (frame_base_inst) return frame_base_inst;
-    llvm::IRBuilder<> eb(frame_alloca->getNextNode());
+    llvm::IRBuilder<> eb(anchor_pt);
     frame_base_inst = llvm::cast<llvm::Instruction>(eb.CreatePtrToInt(frame_alloca, iptr_ty, "local_frame_base"));
     generated_frame_insts.insert(frame_base_inst);
     return frame_base_inst;
@@ -235,7 +256,6 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
   };
 
   if (!live_stack_vas.empty()) {
-    llvm::IRBuilder<> eb(frame_alloca->getNextNode());
     std::vector<llvm::Instruction*> to_erase;
     for (auto& BB : *fn) {
       for (auto& I : BB) {
@@ -289,12 +309,18 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
               }
             }
           } else if (auto v = extract_const_inttoptr_va(opv); v && live_stack_vas.contains(*v)) {
-            llvm::Value* gep =
-                eb.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, *v - frame_lo));
-            if (gep->getType() == opv->getType()) {
+            if (opv->getType() == ptr0_ty) {
+              llvm::IRBuilder<> gb(anchor_pt);
+              llvm::Value* gep =
+                  gb.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, *v - frame_lo));
+              if (auto* inst = llvm::dyn_cast<llvm::Instruction>(gep)) generated_frame_insts.insert(inst);
               I.setOperand(oi, gep);
             } else {
-              I.setOperand(oi, eb.CreateIntToPtr(get_stk_int(*v), opv->getType()));
+              llvm::Value* sv = get_stk_int(*v);
+              llvm::IRBuilder<> ib(llvm::cast<llvm::Instruction>(sv)->getNextNode());
+              llvm::Value* ptr_v = ib.CreateIntToPtr(sv, opv->getType());
+              if (auto* inst = llvm::dyn_cast<llvm::Instruction>(ptr_v)) generated_frame_insts.insert(inst);
+              I.setOperand(oi, ptr_v);
             }
             ++changes;
           }
@@ -306,26 +332,11 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
     }
   }
 
-  // Convert any `addrspace(1)` loads/stores whose pointer is derived from `frame_alloca` /
-  // `frame_base_int` (including GEP or Select wrappers) into `addrspace(0)` loads/stores.
+  // Convert any `addrspace(1)` loads/stores whose pointer is provably derived from
+  // `frame_alloca` / `frame_base_int` on every path into `addrspace(0)` loads/stores.
+  const llvm::DataLayout& dl = mod.getDataLayout();
   auto derives_from_frame = [&](llvm::Value* v) -> bool {
-    std::unordered_set<llvm::Value*> seen;
-    std::vector<llvm::Value*> work{v};
-    while (!work.empty()) {
-      llvm::Value* cur = work.back();
-      work.pop_back();
-      if (!cur || !seen.insert(cur).second) continue;
-      if (cur == frame_alloca || (frame_base_inst && cur == frame_base_inst)) return true;
-      if (auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
-        if (llvm::isa<llvm::LoadInst>(inst) || llvm::isa<llvm::CallBase>(inst)) continue;
-        for (llvm::Value* op : inst->operands()) {
-          if (llvm::isa<llvm::Instruction>(op) || llvm::isa<llvm::Operator>(op)) {
-            work.push_back(op);
-          }
-        }
-      }
-    }
-    return false;
+    return must_derive_from_alloca(v, frame_alloca, frame_base_inst, dl);
   };
   auto rewrite_as1_ptr_to_as0 = [&](llvm::Value* ptr_op, llvm::IRBuilder<>& B, auto& self, int depth) -> llvm::Value* {
     if (!ptr_op || depth > 12) return nullptr;
