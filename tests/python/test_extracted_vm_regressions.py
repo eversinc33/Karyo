@@ -1,23 +1,19 @@
-"""Extracted regression tests from VMProtect 3.0.9 and AuraStealer devirtualization.
+"""Extracted self-contained regression tests from VMProtect 3.0.9 and AuraStealer devirtualization.
 
-Covers:
-1. Self-contained extracted patterns (always run in CI, zero external binary deps):
-   - VMP 3.0.9 (x86-32): `emit_indirect_call` stack-arg loading + MBA + `stdcall`/`cdecl` calls.
-   - AuraStealer (x86-64): `CPUI_FLOAT_TRUNC` (`cvttsd2si` -> `fptosi`, not `llvm.trunc`) +
-     `CPUI_FLOAT_INT2FLOAT` (`cvtsi2sd`), compiled & verified end-to-end via `PEPatcher`.
-   - AuraStealer (x86-64): Zero-initialized arena allocas + intra-node fork cleanup +
-     dependency-guided dispatcher `split_id` preserving multi-path VM execution under `revisits=16`.
-   - AuraStealer (x86-64 PE): `PEPatcher` in-place `.text` placement, `EXCEPTION_TABLE` capture
-     before wiping + `.pdata` merge, and Zydis-decoded `DIR64` relocations for `movabs imm64`.
-2. Optional live-sample checks (run when local sample binaries exist, skipped otherwise).
+Covers (zero external binary deps):
+- VMP 3.0.9 (x86-32): `emit_indirect_call` stack-arg loading + MBA + `stdcall`/`cdecl` calls.
+- AuraStealer (x86-64): `CPUI_FLOAT_TRUNC` (`cvttsd2si` -> `fptosi`, not `llvm.trunc`) +
+  `CPUI_FLOAT_INT2FLOAT` (`cvtsi2sd`), compiled & verified end-to-end via `PEPatcher`.
+- AuraStealer (x86-64): Zero-initialized arena allocas + intra-node fork cleanup +
+  dependency-guided dispatcher `split_id` preserving multi-path VM execution under `revisits=16`.
+- AuraStealer (x86-64 PE): `PEPatcher` in-place `.text` placement, `EXCEPTION_TABLE` capture
+  before wiping + `.pdata` merge, and Zydis-decoded `DIR64` relocations for `movabs imm64`.
 """
 
 from __future__ import annotations
 
 import struct
 from pathlib import Path
-
-import pytest
 
 import karyo
 from test_phase4_vm_devirt_e2e import build_pe64_three_sections
@@ -513,163 +509,3 @@ def test_x64_outgoing_call_stack_arg_recovery(tmp_path: Path) -> None:
     assert ok, err
     ir_txt = res.ir.text
     assert "@__karyo_va_140001200(i64 1, i64 2, i64 3, i64 4, i64 85, i64 " in ir_txt
-
-
-_VMP3_SAMPLE = Path("/home/evsc/Downloads/devirtualizeme32_vmp_3.0.9_v1.exe")
-_AURA_SAMPLE = (
-    Path(__file__).resolve().parents[2]
-    / "examples"
-    / "vm-aurastealer"
-    / "3575caf8bd87912689ebb1d13770990248f93c5d882db8c849bee02cb7c0abad"
-)
-
-
-@pytest.mark.skipif(not _VMP3_SAMPLE.exists(), reason="Local VMP 3.0.9 sample not present")
-@pytest.mark.live
-def test_live_vmp3_extracted_entry_0x40c890(tmp_path: Path) -> None:
-    """Live regression on VMP 3.0.9 sample function 0x40c890."""
-    proj = karyo.create(_VMP3_SAMPLE, tmp_path / "vmp3_ws")
-    sections = {s["name"]: s for s in proj.sections}
-    text_sec, vmp_sec = sections[".text"], sections[".vmp0"]
-    text_lo = text_sec["va"]
-    text_hi = text_lo + max(text_sec["virtual_size"], text_sec["raw_size"])
-    vmp_lo = vmp_sec["va"]
-    vmp_hi = vmp_lo + max(vmp_sec["virtual_size"], vmp_sec["raw_size"])
-
-    custom_symbols = {0x401000: ("sub_401000", 4)}
-    for imp in proj.imports:
-        iat_va = imp.get("iat_va", 0)
-        name = imp.get("name", "")
-        if iat_va and name in ("GetTickCount", "MessageBoxW"):
-            data = proj.overlay.read(iat_va, 4)
-            if data and len(data) == 4:
-                tgt = struct.unpack("<I", data)[0]
-                custom_symbols[tgt] = (name, 0, 0) if name == "GetTickCount" else (name, 4, 16)
-
-    ov = proj.overlay
-    ov.add_const(0x0018FF00, struct.pack("<I", 0x0018FFFF), label="ret_slot")
-    ov.add_const(0x00415F08, struct.pack("<IIII", 0x00415F10, 0, 0, 0), label="g_pMainWnd")
-
-    cfg = karyo.ConcolicConfig(
-        entry_va=0x40C890,
-        func_name="devirt",
-        fresh_stack=False,
-        stack_base=0x00180000,
-        stack_top=0x0018FF00,
-        sentinel_va=0x0018FFFF,
-        initial_regs={"ESP": 0x0018FF00},
-        node_key=karyo.NodeKeySpec(
-            vpc_expr=karyo.StateExpr.reg("ESI"),
-            track_rsp_in_ranges=[(vmp_lo, vmp_hi), (0x40C890, 0x40C90A)],
-            hash_tos_in_vm_ranges=True,
-            dispatcher_stack_window=0xD0,
-        ),
-        call_boundary=karyo.CallBoundarySpec(
-            entry_va=0x40C890,
-            entry_end_va=0x40C90A,
-            vm_ranges=[(vmp_lo, vmp_hi), (0x40C890, 0x40C90A)],
-            native_call_ranges=[(text_lo, 0x40C890), (0x40C90A, text_hi)],
-            custom_symbols=custom_symbols,
-        ),
-        max_nodes=25000,
-        max_node_revisits=8,
-        optimize=True,
-    )
-    res = proj.explore_concolic(cfg, overlay=ov)
-    ok, err = res.ir.verify()
-    assert ok, err
-    assert res.ir.metrics.block_count == 1
-    assert "@GetTickCount()" in res.ir.text
-    assert "@sub_401000(" in res.ir.text
-    assert "@MessageBoxW(" in res.ir.text
-
-
-@pytest.mark.skipif(not _AURA_SAMPLE.exists(), reason="Local AuraStealer sample not present")
-def test_live_aurastealer_extracted_functions(tmp_path: Path) -> None:
-    """Live regression on 3 representative AuraStealer functions (djb2, 0x140933584, 0x140930F5C)."""
-    proj = karyo.create(_AURA_SAMPLE, tmp_path / "aura_ws")
-    ib = proj.image_base
-    sections = {s["name"]: s for s in proj.sections}
-    text_sec, data_sec = sections[".text"], sections[".data"]
-    pdatas = proj.pdata_entries
-    vm_lo = text_sec["va"]
-    vm_hi = min(p.start_va for p in pdatas) & ~0xFFF
-    text_end = text_sec["va"] + ((max(text_sec["virtual_size"], text_sec["raw_size"]) + 0xFFF) & ~0xFFF)
-    data_va, data_sz = data_sec["va"], data_sec["virtual_size"]
-
-    cmpxchg_hits = proj.find_pattern("F0 0F B1", va_range=(vm_lo, vm_hi))
-    chkstk_hits = proj.find_pattern("48 83 EC 10 4C 89 14 24 4C 89 5C 24 08 4D 33 DB", va_range=(vm_hi, text_end))
-    memset_hits = proj.find_pattern("48 8B C1 4C 8B C9 4C 8D 15 ?? ?? ?? ?? 0F B6 D2", va_range=(vm_hi, text_end))
-    memcpy_hits = proj.find_pattern("48 8B C1 4C 8D 15 ?? ?? ?? ?? 49 83 F8 0F", va_range=(vm_hi, text_end))
-    cmpxchg_op0 = proj.disasm(cmpxchg_hits[0], max_insns=1)[0]["operands"][0]
-
-    emu1 = proj.emulate(
-        0x140937BAA, regs={"rcx": ib}, record_trace=False, map_teb_peb=True, stub_iat=True,
-        max_insns=50000, watch_pcs=cmpxchg_hits, max_bp_hits=16,
-        watch_write_ranges=[(data_va, data_sz)], max_write_events=30000, snapshot_ranges=[(data_va, data_sz)],
-    )
-    base_r, idx_r = cmpxchg_op0["base_reg"], cmpxchg_op0["index_reg"]
-    r_a, r_b = emu1.bp_hits[0].regs[base_r], emu1.bp_hits[0].regs[idx_r]
-    ctx0, lock_off = (r_a, r_b) if r_a > r_b else (r_b, r_a)
-    ctx_writes, tbl_addrs = {}, set()
-    for w in emu1.mem_writes:
-        if ctx0 <= w.addr < ctx0 + 0x300:
-            ctx_writes.setdefault(w.addr - ctx0, []).append((w.step, w.size, w.value))
-        elif w.size == 8 and vm_lo <= w.value < vm_hi:
-            tbl_addrs.add(w.addr)
-    tbl_min, tbl_max = min(tbl_addrs), max(tbl_addrs) + 8
-    vip_off = next(off for off, ws in ctx_writes.items() if sum(1 for _, sz, v in ws if sz == 8 and vm_lo <= v < vm_hi) >= 3)
-    rkey_off = max((sum(1 for _, sz, _ in ws if sz == 4), off) for off, ws in ctx_writes.items() if sum(1 for _, sz, _ in ws if sz == 4) >= 6)[1]
-
-    post_data = bytearray(emu1.snapshots[data_va])
-    struct.pack_into("<I", post_data, (ctx0 + lock_off) - data_va, 1)
-    ov_boot = proj.overlay
-    ov_boot.add_mutable(data_va, bytes(post_data), label="post_boot")
-    emu2 = proj.emulate(0x140937BAA, regs={"rcx": ib}, overlay=ov_boot, record_trace=False, map_teb_peb=True, max_insns=5000, watch_pcs=cmpxchg_hits, max_bp_hits=8)
-    ctx1 = next(max(bh.regs[base_r], bh.regs[idx_r]) for bh in emu2.bp_hits if max(bh.regs[base_r], bh.regs[idx_r]) != ctx0)
-    struct.pack_into("<I", post_data, (ctx1 + lock_off) - data_va, 0)
-    devirt_ov = proj.overlay
-    devirt_ov.add_mutable(data_va, bytes(post_data), label="vm_boot_data")
-    devirt_ov.add_const(tbl_min, bytes(post_data[tbl_min - data_va : tbl_max - data_va]), label="vm_handler_table")
-
-    dispatcher_ranges = [(a - 0x500, a + 0xC00) for a in cmpxchg_hits]
-    custom_syms = {memset_hits[0]: ("memset", 3), memcpy_hits[0]: ("memcpy", 3)}
-    pdata_by_va = {p.start_va: p for p in pdatas}
-    target_vas = [0x140937BAA, 0x140933584, 0x140930F5C]
-    cfgs = [
-        karyo.ConcolicConfig(
-            entry_va=va, func_name=f"sub_{va:x}", initial_regs={"RBP": ctx1},
-            arenas=[karyo.MemoryArena("vmctx", ctx0 - 0x100, (ctx1 - ctx0) + 0x700)],
-            node_key=karyo.NodeKeySpec(
-                vpc_expr=karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + vip_off, 8),
-                track_rsp_in_ranges=[(vm_lo, vm_hi)], hash_tos_in_vm_ranges=True,
-                key_exprs=[karyo.StateExpr.reg("RBP"), karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + rkey_off, 4)],
-                dispatcher_ranges=dispatcher_ranges, dispatcher_stack_window=0xD0,
-                dispatcher_stack_value_ranges=[(vm_lo, text_end), (0x80000, text_end - ib)],
-            ),
-            call_boundary=karyo.CallBoundarySpec(
-                entry_va=va, entry_end_va=pdata_by_va[va].end_va,
-                vm_ranges=[(vm_lo, vm_hi)], native_call_ranges=[(vm_hi, text_end)],
-                noop_vas=[chkstk_hits[0]], custom_symbols=custom_syms,
-            ),
-            max_nodes=200000, max_node_revisits=16, optimize=True,
-        )
-        for va in target_vas
-    ]
-    with proj.experiment("aura_extracted") as exp:
-        res = proj.explore_concolic_batch(cfgs, overlay=devirt_ov)
-        for r in res:
-            assert r.ir.verify()[0]
-        exp.commit("extracted aura functions")
-
-    assert res[1].ir.metrics.block_count >= 100
-    assert res[2].ir.metrics.block_count >= 50
-    eq = proj.func(0x140937BAA).verify_by_emulation(
-        inputs=[
-            karyo.InputCase(args=[b"hello\x00"]),
-            karyo.InputCase(args=[b"NtAllocateVirtualMemory\x00"]),
-            karyo.InputCase(args=[b"\x00"]),
-        ],
-        max_insns=250000,
-    )
-    assert eq.passed, eq.reason

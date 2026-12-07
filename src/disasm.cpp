@@ -424,7 +424,7 @@ std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image,
     add_func(exp.va, nm, 0, "export");
   }
 
-  // 3. Win64 .pdata exception table (highly accurate)
+  // 3. Win64 .pdata exception table
   const auto& pdata_funcs = image.pdata_functions();
   for (const auto& pf : pdata_funcs) {
     add_func(pf.va, pf.name.empty() ? hex_name(pf.va) : pf.name, pf.size_hint, "pdata");

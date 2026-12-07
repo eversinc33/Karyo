@@ -91,6 +91,84 @@ NTOSKRNL_EXPORTS: tuple[str, ...] = tuple(
             "KeIpiGenericCall", "KeGenericCallDpc", "KeSignalCallDpcDone",
             "KeSignalCallDpcSynchronize", "SeLocateProcessImageName",
             "SeCaptureSubjectContext", "SeReleaseSubjectContext",
+            "ZwRenameKey", "ZwNotifyChangeKey", "ZwRestoreKey", "ZwSaveKey", "ZwLoadKey",
+            "ZwUnloadKey", "ZwReplaceKey", "ZwQueryMultipleValueKey", "ZwSetInformationKey",
+            "NtDeleteKey", "NtDeleteValueKey", "NtFlushKey", "NtEnumerateKey",
+            "NtEnumerateValueKey", "NtQueryKey", "NtCreateFile", "NtOpenFile", "NtReadFile",
+            "NtWriteFile", "NtQuerySystemInformation", "NtSetSystemInformation",
+            "NtQueryInformationProcess", "NtDeviceIoControlFile", "NtAllocateVirtualMemory",
+            "NtFreeVirtualMemory", "DbgPrint", "DbgPrintEx", "vDbgPrintEx",
+            "KeBugCheck", "KeBugCheckEx", "KeDelayExecutionThread", "KeWaitForSingleObject",
+            "KeWaitForMultipleObjects", "KeSetEvent", "KeResetEvent", "KeClearEvent",
+            "KeInitializeEvent", "KeInitializeMutex", "KeReleaseMutex", "KeInitializeSpinLock",
+            "KeAcquireSpinLockRaiseToDpc", "KeReleaseSpinLock", "KfAcquireSpinLock",
+            "KfReleaseSpinLock", "KeAcquireInStackQueuedSpinLock",
+            "KeReleaseInStackQueuedSpinLock", "KeAcquireGuardedMutex", "KeReleaseGuardedMutex",
+            "KeInitializeGuardedMutex", "KeStackAttachProcess", "KeUnstackDetachProcess",
+            "KeGetCurrentIrql", "KeRaiseIrql", "KeLowerIrql", "KeQuerySystemTime",
+            "KeQuerySystemTimePrecise", "KeQueryTimeIncrement", "KeQueryTickCount",
+            "KeQueryInterruptTime", "KeQueryUnbiasedInterruptTime", "KeNumberProcessors",
+            "ExAcquireFastMutex", "ExReleaseFastMutex", "ExInitializeFastMutex",
+            "ExAcquirePushLockExclusive", "ExReleasePushLockExclusive",
+            "ExAcquirePushLockShared", "ExReleasePushLockShared",
+            "ExCreateCallback", "ExNotifyCallback", "ExSystemTimeToLocalTime",
+            "ExLocalTimeToSystemTime", "ExGetCurrentProcessorCounts", "ExVerifySuite",
+            "ExIsProcessorFeaturePresent", "ExUuidCreate", "ExRaiseStatus",
+            "IoAllocateMdl", "IoFreeMdl", "IoBuildPartialMdl", "IoBuildAsynchronousFsdRequest",
+            "IoGetDeviceAttachmentBaseRef", "IoGetLowerDeviceObject",
+            "IoGetAttachedDeviceReference", "IoGetTopLevelIrp", "IoSetTopLevelIrp",
+            "IoRegisterDriverReinitialization", "IoRegisterBootDriverReinitialization",
+            "IoRegisterPlugPlayNotification", "IoUnregisterPlugPlayNotification",
+            "IoQueryDeviceDescription", "IoOpenDeviceRegistryKey", "IoGetDeviceInterfaces",
+            "IoGetDeviceProperty", "IoGetDevicePropertyData", "IoSetDevicePropertyData",
+            "IoAllocateWorkItem", "IoFreeWorkItem", "IoQueueWorkItem", "IoQueueWorkItemEx",
+            "IoCreateNotificationEvent", "IoCreateSynchronizationEvent", "IoThreadToProcess",
+            "IoGetInitialStack", "IoGetStackLimits", "IoIs32bitProcess",
+            "IoDriverObjectType", "IoDeviceObjectType", "IoFileObjectType",
+            "MmProbeAndLockPages", "MmUnlockPages", "MmMapLockedPagesSpecifyCache",
+            "MmUnmapLockedPages", "MmGetSystemAddressForMdlSafe", "MmBuildMdlForNonPagedPool",
+            "MmAllocatePagesForMdl", "MmAllocatePagesForMdlEx", "MmFreePagesFromMdl",
+            "MmLockPagableDataSection", "MmUnlockPagableImageSection", "MmPageEntireDriver",
+            "MmResetDriverPaging", "MmSecureVirtualMemory", "MmUnsecureVirtualMemory",
+            "MmIsNonPagedSystemAddressValid", "MmGetPhysicalMemoryRanges",
+            "MmGetPhysicalMemoryRangesEx", "MmGetPhysicalMemoryRangesEx2",
+            "MmQuerySystemSize", "MmSectionObjectType", "MmMapViewInSystemSpace",
+            "MmUnmapViewInSystemSpace", "PsGetCurrentProcess", "PsGetCurrentProcessId",
+            "PsGetCurrentThread", "PsGetCurrentThreadId", "PsGetProcessId",
+            "PsGetProcessInheritedFromUniqueProcessId", "PsGetProcessWow64Process",
+            "PsGetProcessExitStatus", "PsGetProcessCreateTimeQuadPart",
+            "PsGetProcessExitTime", "PsGetThreadId", "PsGetThreadProcess",
+            "PsGetThreadProcessId", "PsGetThreadTeb", "PsIsSystemThread",
+            "PsIsThreadTerminating", "PsLookupProcessThreadByCid", "PsReferencePrimaryToken",
+            "PsDereferencePrimaryToken", "PsReferenceImpersonationToken",
+            "PsDereferenceImpersonationToken", "PsGetVersion", "PsProcessType", "PsThreadType",
+            "PsSetCreateProcessNotifyRoutineEx2", "PsSetLoadImageNotifyRoutineEx",
+            "PsRemoveCreateThreadNotifyRoutine", "PsRemoveLoadImageNotifyRoutine",
+            "ObReferenceObjectByHandle", "ObReferenceObjectByHandleWithTag",
+            "ObReferenceObjectByPointer", "ObReferenceObjectByName", "ObOpenObjectByPointer",
+            "ObOpenObjectByName", "ObQueryNameString", "ObfReferenceObject",
+            "ObfDereferenceObject", "ObDereferenceObjectDeferDelete", "ObGetObjectSecurity",
+            "ObReleaseObjectSecurity", "ObGetFilterVersion", "RtlCompareMemory",
+            "RtlEqualMemory", "RtlCopyMemory", "RtlMoveMemory", "RtlZeroMemory",
+            "RtlFillMemory", "RtlHashUnicodeString", "RtlAnsiStringToUnicodeString",
+            "RtlUnicodeStringToAnsiString", "RtlFreeAnsiString", "RtlUnicodeStringToInteger",
+            "RtlIntegerToUnicodeString", "RtlInt64ToUnicodeString", "RtlStringFromGUID",
+            "RtlGUIDFromString", "RtlTimeToTimeFields", "RtlTimeFieldsToTime",
+            "RtlSecondsSince1970ToTime", "RtlTimeToSecondsSince1970", "RtlRandomEx",
+            "RtlRandom", "RtlComputeCrc32", "RtlCreateSecurityDescriptor",
+            "RtlSetDaclSecurityDescriptor", "RtlLengthSecurityDescriptor",
+            "RtlValidSecurityDescriptor", "RtlCreateAcl", "RtlAddAccessAllowedAce",
+            "RtlLengthSid", "RtlValidSid", "RtlCopySid", "RtlEqualSid", "RtlSubAuthoritySid",
+            "RtlImageNtHeader", "RtlImageDirectoryEntryToData", "RtlPcToFileHeader",
+            "RtlLookupFunctionEntry", "RtlCaptureStackBackTrace", "RtlWalkFrameChain",
+            "RtlQueryModuleInformation", "RtlFindExportedRoutineByName", "CmRegisterCallback",
+            "CmRegisterCallbackEx", "CmUnRegisterCallback", "CmGetCallbackVersion",
+            "CmSetCallbackObjectContext", "SeSinglePrivilegeCheck",
+            "SeQueryAuthenticationIdToken", "SeQueryInformationToken", "SeTokenType",
+            "SeTokenIsAdmin", "SeAccessCheck", "SeExports", "SeLockSubjectContext",
+            "SeUnlockSubjectContext", "SeReleaseSubjectContext", "SeCaptureSubjectContextEx",
+            "KdDebuggerEnabled", "KdDebuggerNotPresent", "KdDisableDebugger",
+            "AuxKlibInitialize", "AuxKlibQueryModuleInformation",
         }
     )
 )
@@ -131,17 +209,28 @@ def find_driver_entry_va(proj: karyo.Project) -> int:
     return targets[-1] if targets else ep
 
 
+_INVALID_STUB_MNEMONICS: frozenset[str] = frozenset({
+    "int3", "int", "into", "ud2", "hlt", "cli", "sti", "in", "out",
+    "insb", "insw", "insd", "outsb", "outsw", "outsd",
+    "scasb", "scasw", "scasd", "scasq", "lodsb", "lodsw", "lodsd", "lodsq",
+    "stosb", "stosw", "stosd", "stosq", "iret", "iretd", "iretq", "retf",
+})
+
+
 def classify_eac_stub(proj: karyo.Project, va: int) -> tuple[bool, bool]:
     """Return `(is_valid_eac_stub, is_vmexit_ret_stub)` for a candidate target VA."""
     insns = proj.disasm(va, max_insns=12)
     if not insns:
         return False, False
-    if insns[0]["mnemonic"] == "int3":
-        return False, False
     for i, ins in enumerate(insns):
         mn = ins["mnemonic"]
+        if mn in _INVALID_STUB_MNEMONICS:
+            return False, False
         if mn == "ret":
-            return True, True
+            # Windows x64 DriverEntry returns via bare `ret` (never `ret imm16`).
+            if ins.get("text", "ret").strip() == "ret":
+                return True, True
+            return False, False
         if mn == "jmp" and i <= 10:
             return True, False
     return False, False
@@ -165,6 +254,112 @@ def _is_hash_cmp_const(op: karyo.IRValue, image_base: int, vm_hi: int) -> bool:
     return True
 
 
+_NARROW_SPLITMIX_CACHE: dict[tuple[str, int, int, int], tuple[int, int]] = {}
+_PROBE_SPLITMIX_CACHE: dict[tuple[int, int, int], tuple[int, ...]] = {}
+
+# Standard program constants probed against SplitMix64 hash comparisons so real
+# obfuscated equality checks (`x == 0`, `x == 1`, `x == 8`, `x == 9`, NTSTATUS,
+# PE magics, small offsets/chars) are NEVER misclassified as opaque predicates.
+_SPLITMIX_PROBE_CONSTS: tuple[int, ...] = tuple(
+    dict.fromkeys(
+        list(range(0, 4096))
+        + [(MASK64 - i) for i in range(1, 257)]
+        + [0xC0000000 + i for i in range(1024)]
+        + [0x80000000 + i for i in range(256)]
+        + [0x40000000 + i for i in range(256)]
+        + [1 << b for b in range(12, 64)]
+        + [(1 << b) - 1 for b in range(12, 65)]
+        + [0x5A4D, 0x4550, 0x020B, 0x010B, 0xFFFF, 0x10000, 0x7FFFFFFF, 0xFFFFFFFF]
+    )
+)
+
+
+def _eac_splitmix(x: int, k: int) -> int:
+    k &= MASK64
+    u = (((x & MASK64) ^ k) * k) & MASK64
+    v = u ^ ((u >> 32) >> (u >> 60))
+    return (v * k) & MASK64
+
+
+def _eac_inv_splitmix(target_u64: int, k: int) -> int:
+    """Exact O(1) inverse of `_eac_splitmix(x, k) == target_u64` for odd `k`."""
+    k &= MASK64
+    kinv = pow(k, -1, 1 << 64)
+    v = ((target_u64 & MASK64) * kinv) & MASK64
+    u = v ^ ((v >> 32) >> (v >> 60))
+    return (((u * kinv) & MASK64) ^ k) & MASK64
+
+
+def _probe_splitmix_hits(k0: int, k1: int, target_u64: int, extra_consts: tuple[int, ...] = ()) -> tuple[int, ...]:
+    """Return matching constants `v` for `mix(v, k0) ^ mix(v, k1) == target_u64` (or `mix(v, k0)` if `k1 == 0`)."""
+    k0 &= MASK64
+    k1 &= MASK64
+    target_u64 &= MASK64
+    if k1 == 0:
+        sol = _eac_inv_splitmix(target_u64, k0)
+        return (sol,) if (sol in _SPLITMIX_PROBE_CONSTS or sol in extra_consts) else ()
+
+    key = (min(k0, k1), max(k0, k1), target_u64)
+    base_hits = _PROBE_SPLITMIX_CACHE.get(key)
+    if base_hits is None:
+        mask = MASK64
+        found: list[int] = []
+        for v in _SPLITMIX_PROBE_CONSTS:
+            u0 = ((v ^ k0) * k0) & mask
+            h0 = ((u0 ^ ((u0 >> 32) >> (u0 >> 60))) * k0) & mask
+            u1 = ((v ^ k1) * k1) & mask
+            h1 = ((u1 ^ ((u1 >> 32) >> (u1 >> 60))) * k1) & mask
+            if (h0 ^ h1) == target_u64:
+                found.append(v)
+        base_hits = tuple(found)
+        _PROBE_SPLITMIX_CACHE[key] = base_hits
+
+    if not extra_consts:
+        return base_hits
+    extra_hits: list[int] = list(base_hits)
+    seen = set(base_hits)
+    mask = MASK64
+    for v in extra_consts:
+        v64 = v & mask
+        if v64 in seen:
+            continue
+        u0 = ((v64 ^ k0) * k0) & mask
+        h0 = ((u0 ^ ((u0 >> 32) >> (u0 >> 60))) * k0) & mask
+        u1 = ((v64 ^ k1) * k1) & mask
+        h1 = ((u1 ^ ((u1 >> 32) >> (u1 >> 60))) * k1) & mask
+        if (h0 ^ h1) == target_u64:
+            seen.add(v64)
+            extra_hits.append(v64)
+    return tuple(extra_hits)
+
+
+def _count_narrow_splitmix_hits(dom_tag: str, dom: list[int], k0: int, k1: int, target_u64: int) -> tuple[int, int]:
+    """Return `(hit_count, domain_size)` for `mix(v, k0) ^ mix(v, k1) == target_u64` (or `mix(v, k0)` if `k1 == 0`)."""
+    cache_key = (dom_tag, min(k0, k1), max(k0, k1), target_u64) if k1 != 0 else (dom_tag, k0, 0, target_u64)
+    cached = _NARROW_SPLITMIX_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    mask = MASK64
+    hits = 0
+    if k1 == 0:
+        for v in dom:
+            u = ((v ^ k0) * k0) & mask
+            w = u ^ ((u >> 32) >> (u >> 60))
+            if ((w * k0) & mask) == target_u64:
+                hits += 1
+    else:
+        for v in dom:
+            u0 = ((v ^ k0) * k0) & mask
+            h0 = ((u0 ^ ((u0 >> 32) >> (u0 >> 60))) * k0) & mask
+            u1 = ((v ^ k1) * k1) & mask
+            h1 = ((u1 ^ ((u1 >> 32) >> (u1 >> 60))) * k1) & mask
+            if (h0 ^ h1) == target_u64:
+                hits += 1
+    res = (hits, len(dom))
+    _NARROW_SPLITMIX_CACHE[cache_key] = res
+    return res
+
+
 def fold_eac_splitmix_predicates(
     ir: karyo.LiftedIR,
     image_base: int,
@@ -174,9 +369,16 @@ def fold_eac_splitmix_predicates(
 ) -> int:
     """Fold EAC's SplitMix64 hash-collision opaque predicates via Karyo's native SSA/CFG APIs.
 
-    Soundness invariant: a `phi` is only treated as runtime-tainted when `allow_phi_taint=True`,
-    the PHI is not in a small CFG loop header, it has NO constant incoming operand (preventing
-    mis-folding deterministic loop counters), and ALL non-cycle incoming edges are runtime-tainted.
+    Soundness invariants:
+    - Never folds an obfuscated REAL program equality check (`mix(K, k0) ^ mix(K, k1) == C`
+      where a standard program constant `K` like `0, 1, 8, 9`, NTSTATUS, or a reachable
+      incoming PHI/select constant satisfies the hash equation).
+    - For narrow-domain inputs (`zext`/`sext` from `<= 16` bits or `and` with mask `<= 0xFFFF`),
+      exhaustively evaluates the exact SplitMix64 formula over every possible input value and
+      folds ONLY when provably unsatisfiable (0 solutions) or tautological (all solutions).
+    - Handles both direct `icmp eq/ne (mix(x,k0) ^ mix(x,k1)), C` and OR-XOR-packed
+      `icmp eq/ne (or (xor sm1, C1), (xor sm2, C2), ...), 0` forms, as well as the
+      32-bit-lane `or disjoint (and u, -4294967296), (xor sh, (and u, 4294967295))` lowering.
     """
     blocks = ir.blocks
     by_pos: dict[tuple[int, int], karyo.IRInstruction] = {}
@@ -184,134 +386,628 @@ def fold_eac_splitmix_predicates(
         for ins in bb.insts:
             by_pos[(ins.bb_index, ins.inst_index)] = ins
 
-    small_loop_bbs: set[str] = set()
-    for comp in ir.sccs("cfg"):
-        if 1 < len(comp) <= 4:
-            small_loop_bbs.update(comp)
-    for bb in blocks:
-        if bb.name in bb.succs:
-            small_loop_bbs.add(bb.name)
-
-    induction_phis: set[str] = set()
-    for bb in blocks:
-        if bb.name in small_loop_bbs:
-            for ins in bb.insts:
-                if ins.opcode == "phi" and ins.name:
-                    induction_phis.add(ins.name)
-
     def get_def(val: karyo.IRValue) -> karyo.IRInstruction | None:
         if val.def_bb_index is None or val.def_inst_index is None:
             return None
         return by_pos.get((val.def_bb_index, val.def_inst_index))
 
-    memo_lshr: dict[tuple[int, int], bool] = {}
+    def _match_shift_term(sh_ins: karyo.IRInstruction | None, cand_u: karyo.IRInstruction) -> bool:
+        if sh_ins is None or sh_ins.opcode != "lshr" or len(sh_ins.operands) != 2:
+            return False
+        s0, s1 = get_def(sh_ins.operands[0]), get_def(sh_ins.operands[1])
+        return bool(
+            s0 is not None and s0.opcode == "lshr" and len(s0.operands) == 2
+            and s0.operands[1].is_const and s0.operands[1].const_int == 32
+            and s1 is not None and s1.opcode == "lshr" and len(s1.operands) == 2
+            and s1.operands[1].is_const and s1.operands[1].const_int == 60
+            and get_def(s0.operands[0]) == cand_u and get_def(s1.operands[0]) == cand_u
+        )
 
-    def has_splitmix_shift(ins: karyo.IRInstruction) -> bool:
-        key = (ins.bb_index, ins.inst_index)
-        if key in memo_lshr:
-            return memo_lshr[key]
-        memo_lshr[key] = False
-        res = False
-        if ins.opcode == "lshr":
-            if len(ins.operands) >= 2 and ins.operands[1].is_const and ins.operands[1].const_int in (32, 60):
-                res = True
-            elif len(ins.operands) >= 2:
-                d0, d1 = get_def(ins.operands[0]), get_def(ins.operands[1])
-                res = bool((d0 and has_splitmix_shift(d0)) or (d1 and has_splitmix_shift(d1)))
-        elif ins.opcode in ("xor", "mul", "add", "sub", "shufflevector", "extractelement", "insertelement"):
-            for op in ins.operands:
-                d = get_def(op)
-                if d is not None and has_splitmix_shift(d):
-                    res = True
-                    break
-        memo_lshr[key] = res
-        return res
+    def _extract_u_from_v(v_ins: karyo.IRInstruction | None) -> karyo.IRInstruction | None:
+        if v_ins is None or len(v_ins.operands) != 2:
+            return None
+        if v_ins.opcode == "xor":
+            for idx in (0, 1):
+                sh_ins = get_def(v_ins.operands[idx])
+                cand_u = get_def(v_ins.operands[1 - idx])
+                if cand_u is not None and _match_shift_term(sh_ins, cand_u):
+                    return cand_u
+            return None
+        # 32-bit lane lowering: or disjoint (and u, 0xffffffff00000000), (xor sh, (and u, 0xffffffff))
+        if v_ins.opcode == "or":
+            for idx in (0, 1):
+                hi_ins = get_def(v_ins.operands[idx])
+                lo_ins = get_def(v_ins.operands[1 - idx])
+                if (
+                    hi_ins is not None and hi_ins.opcode == "and" and len(hi_ins.operands) == 2
+                    and lo_ins is not None and lo_ins.opcode == "xor" and len(lo_ins.operands) == 2
+                ):
+                    cand_u = None
+                    for hi_i in (0, 1):
+                        if hi_ins.operands[hi_i].is_const and (hi_ins.operands[hi_i].const_int & MASK64) == 0xFFFFFFFF00000000:
+                            cand_u = get_def(hi_ins.operands[1 - hi_i])
+                            break
+                    if cand_u is None:
+                        continue
+                    for lo_i in (0, 1):
+                        sh_ins = get_def(lo_ins.operands[lo_i])
+                        lo_and = get_def(lo_ins.operands[1 - lo_i])
+                        if (
+                            _match_shift_term(sh_ins, cand_u)
+                            and lo_and is not None and lo_and.opcode == "and" and len(lo_and.operands) == 2
+                            and any(op.is_const and (op.const_int & MASK64) == 0xFFFFFFFF for op in lo_and.operands)
+                            and any(get_def(op) == cand_u for op in lo_and.operands if not op.is_const)
+                        ):
+                            return cand_u
+        return None
 
-    memo_sm: dict[tuple[int, int], bool] = {}
-
-    def is_splitmix_node(ins: karyo.IRInstruction) -> bool:
-        key = (ins.bb_index, ins.inst_index)
-        if key in memo_sm:
-            return memo_sm[key]
-        memo_sm[key] = False
-        res = False
-        if ins.opcode == "mul" and ins.bitwidth == 64:
-            if any(_is_large_odd_const(op) for op in ins.operands):
-                res = any((d := get_def(op)) is not None and has_splitmix_shift(d) for op in ins.operands)
-        elif ins.opcode in ("xor", "add", "sub", "select", "freeze", "extractelement", "shufflevector"):
-            res = any((d := get_def(op)) is not None and is_splitmix_node(d) for op in ins.operands)
-        elif ins.opcode == "phi" and allow_phi_taint and ins.name not in induction_phis:
-            res = any((d := get_def(op)) is not None and is_splitmix_node(d) for op in ins.operands)
-        memo_sm[key] = res
-        return res
-
-    memo_taint: dict[tuple[int, int], bool] = {}
-
-    def is_runtime_tainted(ins: karyo.IRInstruction) -> bool:
-        key = (ins.bb_index, ins.inst_index)
-        if key in memo_taint:
-            return memo_taint[key]
-        memo_taint[key] = False
-        res = False
-        if ins.opcode in ("load", "call", "ptrtoint", "alloca"):
-            res = True
-        elif ins.opcode == "phi":
-            if not allow_phi_taint or ins.name in induction_phis:
-                return False
-            if not ins.operands or any(op.is_const for op in ins.operands):
-                return False
-            has_tainted_edge = False
-            for op in ins.operands:
-                if op.is_arg:
-                    has_tainted_edge = True
-                    continue
-                d = get_def(op)
-                if d is None:
-                    return False
-                dkey = (d.bb_index, d.inst_index)
-                if dkey in memo_taint and not memo_taint[dkey]:
-                    continue
-                if not is_runtime_tainted(d):
-                    return False
-                has_tainted_edge = True
-            res = has_tainted_edge
+    def match_splitmix_call(ins: karyo.IRInstruction | None) -> tuple[karyo.IRValue, int] | None:
+        """Match `mul(xor(u, lshr(lshr(u, 32), lshr(u, 60))), k)` where `u = mul(xor(x, k), k)`."""
+        if ins is None or ins.opcode != "mul" or ins.bitwidth != 64 or len(ins.operands) != 2:
+            return None
+        if _is_large_odd_const(ins.operands[1]):
+            k = ins.operands[1].const_int & MASK64
+            v_ins = get_def(ins.operands[0])
+        elif _is_large_odd_const(ins.operands[0]):
+            k = ins.operands[0].const_int & MASK64
+            v_ins = get_def(ins.operands[1])
         else:
-            for op in ins.operands:
-                if op.is_arg:
-                    res = True
-                    break
-                d = get_def(op)
-                if d is not None and is_runtime_tainted(d):
-                    res = True
-                    break
-        memo_taint[key] = res
-        return res
+            return None
+        u_ins = _extract_u_from_v(v_ins)
+        if u_ins is None or u_ins.opcode != "mul" or len(u_ins.operands) != 2:
+            return None
+        if u_ins.operands[1].is_const and (u_ins.operands[1].const_int & MASK64) == k:
+            xk_ins = get_def(u_ins.operands[0])
+        elif u_ins.operands[0].is_const and (u_ins.operands[0].const_int & MASK64) == k:
+            xk_ins = get_def(u_ins.operands[1])
+        else:
+            return None
+        if xk_ins is None or xk_ins.opcode != "xor" or len(xk_ins.operands) != 2:
+            return None
+        if xk_ins.operands[1].is_const and (xk_ins.operands[1].const_int & MASK64) == k:
+            return (xk_ins.operands[0], k)
+        if xk_ins.operands[0].is_const and (xk_ins.operands[0].const_int & MASK64) == k:
+            return (xk_ins.operands[1], k)
+        return None
+
+    def match_splitmix_expr(ins: karyo.IRInstruction | None) -> tuple[karyo.IRValue, int, int] | None:
+        """Match `mix(x, k0) ^ mix(x, k1)` -> `(x, k0, k1)` or `mix(x, k0)` -> `(x, k0, 0)`."""
+        if ins is None:
+            return None
+        if ins.opcode == "xor" and len(ins.operands) == 2:
+            m0 = match_splitmix_call(get_def(ins.operands[0]))
+            m1 = match_splitmix_call(get_def(ins.operands[1]))
+            if m0 is not None and m1 is not None:
+                x0, k0 = m0
+                x1, k1 = m1
+                same_x = (
+                    (x0.def_bb_index, x0.def_inst_index) == (x1.def_bb_index, x1.def_inst_index)
+                    and (x0.def_bb_index is not None or (x0.is_arg and x1.is_arg and x0.name == x1.name))
+                )
+                if same_x:
+                    return (x0, k0, k1)
+        m = match_splitmix_call(ins)
+        if m is not None:
+            return (m[0], m[1], 0)
+        return None
+
+    def collect_nearby_consts(val: karyo.IRValue, max_depth: int = 4) -> tuple[int, ...]:
+        """Collect constant operands reachable in PHI/select/repack inputs of `val`."""
+        out: list[int] = []
+        seen: set[tuple[int, int]] = set()
+
+        def walk(v: karyo.IRValue, d: int) -> None:
+            if v.is_const and v.const_int is not None:
+                out.append(v.const_int & MASK64)
+                return
+            if d <= 0:
+                return
+            ins = get_def(v)
+            if ins is None:
+                return
+            key = (ins.bb_index, ins.inst_index)
+            if key in seen:
+                return
+            seen.add(key)
+            if ins.opcode in ("phi", "select", "add", "sub", "xor", "or", "and", "mul"):
+                for op in ins.operands:
+                    walk(op, d - 1)
+
+        walk(val, max_depth)
+        return tuple(dict.fromkeys(out))
+
+    def narrow_domain_values(val: karyo.IRValue) -> tuple[str, list[int]] | None:
+        d = get_def(val)
+        if d is None:
+            return None
+        if d.opcode == "zext" and d.operands and 1 <= d.operands[0].bitwidth <= 16:
+            bw = d.operands[0].bitwidth
+            return (f"z{bw}", list(range(1 << bw)))
+        if d.opcode == "sext" and d.operands and 1 <= d.operands[0].bitwidth <= 16:
+            bw = d.operands[0].bitwidth
+            half = 1 << (bw - 1)
+            return (f"s{bw}", [((v - (1 << bw)) & MASK64) if v >= half else v for v in range(1 << bw)])
+        if d.opcode == "and" and len(d.operands) == 2:
+            for op in d.operands:
+                if op.is_const and op.const_int is not None:
+                    m = op.const_int & MASK64
+                    if m <= 0xFFFF and m.bit_count() <= 16:
+                        if (m & (m + 1)) == 0:
+                            return (f"a{m:x}", list(range(m + 1)))
+                        return (f"a{m:x}", [v for v in range(m + 1) if (v & ~m) == 0])
+        return None
+
+    def is_nonnull_stack_addr(val: karyo.IRValue) -> bool:
+        d = get_def(val)
+        if d is None:
+            return False
+        if d.opcode == "ptrtoint":
+            p = get_def(d.operands[0]) if d.operands else None
+            return p is not None and p.opcode == "alloca"
+        if d.opcode == "add" and len(d.operands) == 2:
+            for idx in (0, 1):
+                op = d.operands[idx]
+                other = d.operands[1 - idx]
+                if op.is_const and op.const_int is not None and abs(op.const_int) < 0x100000:
+                    if is_nonnull_stack_addr(other):
+                        return True
+        return False
+
+    def classify_splitmix_eq(
+        lhs: karyo.IRInstruction | None,
+        target_u64: int,
+        depth: int = 3,
+        seen: frozenset[tuple[int, int]] = frozenset(),
+    ) -> bool | None:
+        """Return `False`/`True` if `lhs == target_u64` is provably unsatisfiable/tautological, else `None`."""
+        if lhs is None:
+            return None
+        if depth > 0 and lhs.opcode in ("phi", "select"):
+            lkey = (lhs.bb_index, lhs.inst_index)
+            if lkey in seen:
+                return None
+            nseen = seen | {lkey}
+            arms = lhs.operands if lhs.opcode == "phi" else lhs.operands[1:3]
+            if arms and len(arms) <= 8:
+                all_false = True
+                all_true = True
+                saw_sm = False
+                for op in arms:
+                    if op.is_const and op.const_int is not None:
+                        eq_c = (int(op.const_int) & MASK64) == target_u64
+                        all_false = all_false and (not eq_c)
+                        all_true = all_true and eq_c
+                    else:
+                        d_arm = get_def(op)
+                        if d_arm is None:
+                            return None
+                        r_arm = classify_splitmix_eq(d_arm, target_u64, depth - 1, nseen)
+                        if r_arm is None:
+                            return None
+                        saw_sm = True
+                        all_false = all_false and (r_arm is False)
+                        all_true = all_true and (r_arm is True)
+                    if not all_false and not all_true:
+                        return None
+                if saw_sm:
+                    if all_false:
+                        return False
+                    if all_true:
+                        return True
+            return None
+        sm = match_splitmix_expr(lhs)
+        if sm is None:
+            return None
+        x_val, k0, k1 = sm
+        # 1. Exact exhaustive evaluation for narrow-domain inputs (<= 16 bits)
+        #    or finite constant-domain expressions (e.g. select-trees of constants).
+        dom_info = narrow_domain_values(x_val)
+        if dom_info is not None:
+            tag, dom = dom_info
+            hits, total = _count_narrow_splitmix_hits(tag, dom, k0, k1, target_u64)
+            if hits == 0:
+                return False
+            if hits == total:
+                return True
+            return None
+        xd = get_def(x_val)
+        if xd is not None and xd.opcode in ("select", "add", "sub", "xor", "or", "and", "mul", "zext", "sext", "trunc"):
+            cone_vals = ir.eval_boolean_cone(xd, strict_01=True, max_leaves=8)
+            if cone_vals:
+                mask = MASK64
+                hits_c = 0
+                for raw_v in cone_vals:
+                    v64 = int(raw_v) & mask
+                    h = _eac_splitmix(v64, k0) if k1 == 0 else (_eac_splitmix(v64, k0) ^ _eac_splitmix(v64, k1))
+                    if h == target_u64:
+                        hits_c += 1
+                if hits_c == 0:
+                    return False
+                if hits_c == len(cone_vals):
+                    return True
+                return None
+
+        # 2. Probe standard program constants + nearby PHI/select constants.
+        # If ANY candidate constant satisfies the equation, this is an obfuscated REAL
+        # equality check (`x == K`), NOT a bogus opaque predicate!
+        extra = collect_nearby_consts(x_val)
+        hits = _probe_splitmix_hits(k0, k1, target_u64, extra_consts=extra)
+        if hits:
+            if hits == (0,) and is_nonnull_stack_addr(x_val):
+                return False
+            return None
+
+        # 3. No standard/nearby constant solves the hash equation: genuine 64-bit bogus opaque predicate.
+        # Require `x_val` to be a non-constant runtime/PHI value (or `allow_phi_taint` when rooted in PHI).
+        if x_val.is_const:
+            return None
+        if xd is not None and xd.opcode == "phi" and not allow_phi_taint:
+            return None
+        return False
+
+    def collect_or_xor_sm_leaves(
+        ins: karyo.IRInstruction | None, depth: int = 6
+    ) -> tuple[list[tuple[karyo.IRInstruction, int]], bool]:
+        """Decompose `or(xor(sm1, C1), xor(sm2, C2), ...)` into `([(sm_i, C_i), ...], all_matched)`."""
+        if ins is None or depth <= 0:
+            return ([], False)
+        if ins.opcode == "or" and len(ins.operands) == 2:
+            l0, ok0 = collect_or_xor_sm_leaves(get_def(ins.operands[0]), depth - 1)
+            l1, ok1 = collect_or_xor_sm_leaves(get_def(ins.operands[1]), depth - 1)
+            return (l0 + l1, ok0 and ok1)
+        if ins.opcode == "xor" and len(ins.operands) == 2:
+            op0, op1 = ins.operands
+            if _is_hash_cmp_const(op1, image_base, vm_hi):
+                d = get_def(op0)
+                if d is not None and match_splitmix_expr(d) is not None:
+                    return ([(d, op1.const_int & MASK64)], True)
+            elif _is_hash_cmp_const(op0, image_base, vm_hi):
+                d = get_def(op1)
+                if d is not None and match_splitmix_expr(d) is not None:
+                    return ([(d, op0.const_int & MASK64)], True)
+        return ([], False)
 
     to_fold: list[tuple[karyo.IRInstruction, bool]] = []
     for ins in by_pos.values():
         if ins.opcode != "icmp" or len(ins.operands) != 2:
             continue
         if "icmp eq i64 " in ins.text:
-            fold_val = False
+            is_eq = True
         elif "icmp ne i64 " in ins.text:
-            fold_val = True
+            is_eq = False
+        else:
+            continue
+        op0, op1 = ins.operands
+
+        # Form A: `icmp eq/ne i64 %sm, <hash_const>`
+        if _is_hash_cmp_const(op1, image_base, vm_hi):
+            lhs = get_def(op0)
+            target_u64 = op1.const_int & MASK64
+        elif _is_hash_cmp_const(op0, image_base, vm_hi):
+            lhs = get_def(op1)
+            target_u64 = op0.const_int & MASK64
+        else:
+            # Form B: `icmp eq/ne i64 (or (xor %sm1, C1), (xor %sm2, C2), ...), 0`
+            zero_lhs = None
+            if op1.is_const and op1.const_int == 0:
+                zero_lhs = get_def(op0)
+            elif op0.is_const and op0.const_int == 0:
+                zero_lhs = get_def(op1)
+            if zero_lhs is not None:
+                leaves, _ = collect_or_xor_sm_leaves(zero_lhs)
+                if leaves and any(classify_splitmix_eq(sm_ins, c_u64) is False for sm_ins, c_u64 in leaves):
+                    to_fold.append((ins, not is_eq))
+            continue
+
+        if lhs is None:
+            continue
+        eq_res = classify_splitmix_eq(lhs, target_u64)
+        if eq_res is not None:
+            to_fold.append((ins, eq_res if is_eq else (not eq_res)))
+
+    folded = ir.fold_icmps(to_fold)
+
+    # Pass 2: Deobfuscate real 2/3-way SplitMix64 equality/inequality checks into plain `icmp eq/ne i64 %x, K`.
+    if folded > 0:
+        blocks = ir.blocks
+        by_pos = {(ins.bb_index, ins.inst_index): ins for bb in blocks for ins in bb.insts}
+
+    def val_key(v: karyo.IRValue) -> tuple[int | None, int | None, str]:
+        if v.def_bb_index is not None and v.def_inst_index is not None:
+            return (v.def_bb_index, v.def_inst_index, "")
+        if v.is_arg:
+            return (None, None, v.name)
+        return (None, None, "")
+
+    # Map each single SplitMix64 icmp (or `xor %icmp, true`) to `(is_eq, x_val, x_key, sig, hits_set)`.
+    # Also include plain `icmp eq/ne i64 %x, K` as a verified leaf so `(sm(x)==sm(K)) & (x==K)` collapses to `x==K`,
+    # and track shared-salt leaves `icmp eq/ne i64 (xor sm(x, k), %S), C` for salt-cancelling pairs.
+    sm_leaf_info: dict[tuple[int, int], tuple[bool, karyo.IRValue, tuple, tuple[int, int, int], frozenset[int]]] = {}
+    plain_cmp_pairs: set[tuple[tuple, int]] = set()
+    salted_sm_info: dict[tuple[int, int], tuple[bool, karyo.IRValue, tuple, tuple, int, int]] = {}
+    for key, ins in by_pos.items():
+        if ins.opcode != "icmp" or len(ins.operands) != 2:
+            continue
+        if "icmp eq i64 " in ins.text:
+            is_eq = True
+        elif "icmp ne i64 " in ins.text:
+            is_eq = False
         else:
             continue
         op0, op1 = ins.operands
         if _is_hash_cmp_const(op1, image_base, vm_hi):
             lhs = get_def(op0)
+            target_u64 = op1.const_int & MASK64
         elif _is_hash_cmp_const(op0, image_base, vm_hi):
             lhs = get_def(op1)
+            target_u64 = op0.const_int & MASK64
         else:
+            # Plain `icmp eq/ne i64 %x, K` (small constant)
+            if op1.is_const and op1.const_int is not None:
+                xv, kv = op0, int(op1.const_int) & MASK64
+            elif op0.is_const and op0.const_int is not None:
+                xv, kv = op1, int(op0.const_int) & MASK64
+            else:
+                continue
+            xk = val_key(xv)
+            if xk != (None, None, ""):
+                plain_cmp_pairs.add((xk, kv))
+                sm_leaf_info[key] = (is_eq, xv, xk, (0, 0, kv), frozenset((kv,)))
             continue
-        if lhs is not None and is_splitmix_node(lhs) and is_runtime_tainted(lhs):
-            to_fold.append((ins, fold_val))
+        sm = match_splitmix_expr(lhs)
+        if sm is not None:
+            x_val, k0, k1 = sm
+            xk = val_key(x_val)
+            if xk == (None, None, ""):
+                continue
+            hits = _probe_splitmix_hits(k0, k1, target_u64, extra_consts=collect_nearby_consts(x_val))
+            if hits:
+                sig = (min(k0, k1), max(k0, k1), target_u64) if k1 != 0 else (k0, 0, target_u64)
+                sm_leaf_info[key] = (is_eq, x_val, xk, sig, frozenset(hits))
+            continue
+        # Shared-salt leaf: `xor sm(x, k), %S` where `%S` is a non-constant instruction/arg
+        if lhs is not None and lhs.opcode == "xor" and len(lhs.operands) == 2:
+            for si in (0, 1):
+                mc = match_splitmix_call(get_def(lhs.operands[si]))
+                if mc is not None:
+                    xv, k0 = mc
+                    xk = val_key(xv)
+                    sk = val_key(lhs.operands[1 - si])
+                    if xk != (None, None, "") and sk != (None, None, ""):
+                        salted_sm_info[key] = (is_eq, xv, xk, sk, k0, target_u64)
+                        break
 
-    folded = 0
-    for ins, val in sorted(to_fold, key=lambda x: (x[0].bb_index, x[0].inst_index), reverse=True):
-        if ir.fold_icmp(dataclasses.replace(ins, ir_version=ir._version), val):
-            folded += 1
-    return folded
+    # Include `xor i1 %sm_icmp, true` as negated leaf for both standard and salted SplitMix64 icmps.
+    for key, ins in by_pos.items():
+        if ins.opcode == "xor" and ins.bitwidth == 1 and len(ins.operands) == 2:
+            a, b = ins.operands
+            src = None
+            if b.is_const and b.const_int == 1:
+                src = get_def(a)
+            elif a.is_const and a.const_int == 1:
+                src = get_def(b)
+            if src is not None:
+                skey = (src.bb_index, src.inst_index)
+                info = sm_leaf_info.get(skey)
+                if info is not None:
+                    is_eq, x_val, xk, sig, hits_set = info
+                    sm_leaf_info[key] = (not is_eq, x_val, xk, sig, hits_set)
+                sinfo = salted_sm_info.get(skey)
+                if sinfo is not None:
+                    is_eq, x_val, xk, sk, k0, tgt = sinfo
+                    salted_sm_info[key] = (not is_eq, x_val, xk, sk, k0, tgt)
+
+    def collect_salted_leaves(
+        ins: karyo.IRInstruction | None, want_and: bool, depth: int = 5
+    ) -> list[tuple[bool, karyo.IRValue, tuple, tuple, int, int]]:
+        if ins is None or depth <= 0:
+            return []
+        key = (ins.bb_index, ins.inst_index)
+        if key in salted_sm_info:
+            info = salted_sm_info[key]
+            return [info] if (info[0] == want_and) else []
+        if want_and:
+            if ins.opcode == "and" and ins.bitwidth == 1 and len(ins.operands) == 2:
+                return collect_salted_leaves(get_def(ins.operands[0]), True, depth - 1) + collect_salted_leaves(
+                    get_def(ins.operands[1]), True, depth - 1
+                )
+            if (
+                ins.opcode == "select" and ins.bitwidth == 1 and len(ins.operands) == 3
+                and ins.operands[2].is_const and ins.operands[2].const_int == 0
+            ):
+                return collect_salted_leaves(get_def(ins.operands[0]), True, depth - 1) + collect_salted_leaves(
+                    get_def(ins.operands[1]), True, depth - 1
+                )
+        else:
+            if ins.opcode == "or" and ins.bitwidth == 1 and len(ins.operands) == 2:
+                return collect_salted_leaves(get_def(ins.operands[0]), False, depth - 1) + collect_salted_leaves(
+                    get_def(ins.operands[1]), False, depth - 1
+                )
+            if (
+                ins.opcode == "select" and ins.bitwidth == 1 and len(ins.operands) == 3
+                and ins.operands[1].is_const and ins.operands[1].const_int == 1
+            ):
+                return collect_salted_leaves(get_def(ins.operands[0]), False, depth - 1) + collect_salted_leaves(
+                    get_def(ins.operands[2]), False, depth - 1
+                )
+        return []
+
+    def collect_bool_tree(
+        ins: karyo.IRInstruction | None, want_and: bool, depth: int = 5
+    ) -> list[tuple[bool, karyo.IRValue, tuple, tuple[int, int, int], frozenset[int]]] | None:
+        if ins is None or depth <= 0:
+            return None
+        key = (ins.bb_index, ins.inst_index)
+        if key in sm_leaf_info:
+            info = sm_leaf_info[key]
+            return [info] if (info[0] == want_and) else None
+        if want_and:
+            if ins.opcode == "and" and ins.bitwidth == 1 and len(ins.operands) == 2:
+                l0 = collect_bool_tree(get_def(ins.operands[0]), True, depth - 1)
+                l1 = collect_bool_tree(get_def(ins.operands[1]), True, depth - 1)
+                return (l0 + l1) if (l0 and l1) else None
+            # `select i1 %a, i1 %b, i1 false` == `and i1 %a, %b`
+            if (
+                ins.opcode == "select" and ins.bitwidth == 1 and len(ins.operands) == 3
+                and ins.operands[2].is_const and ins.operands[2].const_int == 0
+            ):
+                l0 = collect_bool_tree(get_def(ins.operands[0]), True, depth - 1)
+                l1 = collect_bool_tree(get_def(ins.operands[1]), True, depth - 1)
+                return (l0 + l1) if (l0 and l1) else None
+        else:
+            if ins.opcode == "or" and ins.bitwidth == 1 and len(ins.operands) == 2:
+                l0 = collect_bool_tree(get_def(ins.operands[0]), False, depth - 1)
+                l1 = collect_bool_tree(get_def(ins.operands[1]), False, depth - 1)
+                return (l0 + l1) if (l0 and l1) else None
+            # `select i1 %a, i1 true, i1 %b` == `or i1 %a, %b`
+            if (
+                ins.opcode == "select" and ins.bitwidth == 1 and len(ins.operands) == 3
+                and ins.operands[1].is_const and ins.operands[1].const_int == 1
+            ):
+                l0 = collect_bool_tree(get_def(ins.operands[0]), False, depth - 1)
+                l1 = collect_bool_tree(get_def(ins.operands[2]), False, depth - 1)
+                return (l0 + l1) if (l0 and l1) else None
+        return None
+
+    # Identify candidate i1 roots for rewriting, keeping only maximal trees.
+    candidates: dict[tuple[int, int], tuple[karyo.IRInstruction, str, karyo.IRValue, int]] = {}
+    const_i1_folds: dict[tuple[int, int], tuple[karyo.IRInstruction, int]] = {}
+    child_of_candidate: set[tuple[int, int]] = set()
+    user_map: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for ukey, ins in by_pos.items():
+        for op in ins.operands:
+            if op.def_bb_index is not None and op.def_inst_index is not None:
+                user_map.setdefault((op.def_bb_index, op.def_inst_index), []).append(ukey)
+
+    for key, ins in by_pos.items():
+        # Pattern C: OR-XOR-packed `icmp eq/ne (or (xor sm_i, C_i)...), 0`
+        if ins.opcode == "icmp" and len(ins.operands) == 2 and ("icmp eq i64 " in ins.text or "icmp ne i64 " in ins.text):
+            op0, op1 = ins.operands
+            zero_lhs = None
+            if op1.is_const and op1.const_int == 0:
+                zero_lhs = get_def(op0)
+            elif op0.is_const and op0.const_int == 0:
+                zero_lhs = get_def(op1)
+            if zero_lhs is not None:
+                leaves, all_ok = collect_or_xor_sm_leaves(zero_lhs)
+                if all_ok and len(leaves) >= 2:
+                    common: set[int] | None = None
+                    x_ref: karyo.IRValue | None = None
+                    xk_ref = None
+                    sigs: set[tuple[int, int, int]] = set()
+                    valid_pack = True
+                    for sm_ins, c_u64 in leaves:
+                        sm = match_splitmix_expr(sm_ins)
+                        if sm is None:
+                            valid_pack = False
+                            break
+                        xv, k0, k1 = sm
+                        xk = val_key(xv)
+                        if xk == (None, None, ""):
+                            valid_pack = False
+                            break
+                        if xk_ref is None:
+                            xk_ref, x_ref = xk, xv
+                        elif xk != xk_ref:
+                            valid_pack = False
+                            break
+                        hs = set(_probe_splitmix_hits(k0, k1, c_u64))
+                        common = hs if common is None else (common & hs)
+                        sigs.add((min(k0, k1), max(k0, k1), c_u64) if k1 != 0 else (k0, 0, c_u64))
+                    if valid_pack and x_ref is not None and common and len(common) == 1 and len(sigs) >= 2:
+                        k_sol = next(iter(common))
+                        pred = "eq" if "icmp eq i64 " in ins.text else "ne"
+                        candidates[key] = (ins, pred, x_ref, k_sol)
+                        continue
+            # Single-leaf SplitMix64 icmp that shares `(x_key, K)` with an existing plain `icmp eq/ne %x, K`:
+            if key in sm_leaf_info:
+                is_eq, xv, xk, sig, hs = sm_leaf_info[key]
+                if sig[0] != 0 and len(hs) == 1:
+                    k_sol = next(iter(hs))
+                    if (xk, k_sol) in plain_cmp_pairs:
+                        candidates[key] = (ins, "eq" if is_eq else "ne", xv, k_sol)
+            continue
+
+        # Patterns A & B: `and`/`or`/`select` over 2/3 SplitMix64 (or SplitMix64 + plain) icmps,
+        # plus shared-salt XOR-cancelling pairs `(sm(x,k1)^S==C1) & (sm(x,k2)^S==C2)`.
+        if ins.bitwidth != 1 or ins.opcode not in ("and", "or", "select"):
+            continue
+        matched_ab = False
+        for want_and in (True, False):
+            tree = collect_bool_tree(ins, want_and)
+            if not tree or len(tree) < 2:
+                continue
+            xk0 = tree[0][2]
+            if any(t[2] != xk0 for t in tree):
+                continue
+            sigs = {t[3] for t in tree}
+            if len(sigs) < 2 or not any(s[0] != 0 for s in sigs):
+                continue
+            common_hits = set(tree[0][4])
+            for t in tree[1:]:
+                common_hits &= t[4]
+            if len(common_hits) == 1:
+                k_sol = next(iter(common_hits))
+                candidates[key] = (ins, "eq" if want_and else "ne", tree[0][1], k_sol)
+                matched_ab = True
+                break
+        if matched_ab:
+            continue
+        # Check shared-salt XOR-cancelling pairs inside `and`/`or`/`select`
+        for want_and in (True, False):
+            sleaves = collect_salted_leaves(ins, want_and)
+            if len(sleaves) < 2:
+                continue
+            by_xs: dict[tuple[tuple, tuple], list[tuple[karyo.IRValue, int, int]]] = {}
+            for _, xv, xk, sk, k0, tgt in sleaves:
+                by_xs.setdefault((xk, sk), []).append((xv, k0, tgt))
+            for (xk, _sk), grp in by_xs.items():
+                if len(grp) < 2:
+                    continue
+                xv0, k_a, c_a = grp[0]
+                for _, k_b, c_b in grp[1:]:
+                    if k_a == k_b:
+                        continue
+                    hits_s = _probe_splitmix_hits(k_a, k_b, c_a ^ c_b, extra_consts=collect_nearby_consts(xv0))
+                    if not hits_s:
+                        # Provably contradictory conjunction (`false`) or tautological disjunction (`true`)
+                        const_i1_folds[key] = (ins, 0 if want_and else 1)
+                        break
+                    if len(hits_s) == 1 and len(sleaves) == len(grp):
+                        candidates[key] = (ins, "eq" if want_and else "ne", xv0, hits_s[0])
+                        break
+                if key in const_i1_folds or key in candidates:
+                    break
+
+    # Skip sub-trees whose users are ALL also in `candidates` or `const_i1_folds`.
+    all_rw_keys = set(candidates.keys()) | set(const_i1_folds.keys())
+    for key in list(candidates):
+        users = user_map.get(key, [])
+        if users and all(u in all_rw_keys for u in users):
+            child_of_candidate.add(key)
+
+    const_folded = 0
+    for key in sorted(const_i1_folds.keys(), reverse=True):
+        users = user_map.get(key, [])
+        if users and all(u in const_i1_folds for u in users):
+            continue
+        ins_f, cval = const_i1_folds[key]
+        if ir.replace_uses_with_const(dataclasses.replace(ins_f, ir_version=ir._version), cval, erase=False):
+            const_folded += 1
+    to_rewrite = [rw for key, rw in candidates.items() if key not in child_of_candidate and key not in const_i1_folds]
+    if to_rewrite and const_folded > 0:
+        ver = ir._version
+        to_rewrite = [
+            (
+                dataclasses.replace(t_ins, ir_version=ver),
+                pred,
+                dataclasses.replace(lhs, ir_version=ver) if isinstance(lhs, karyo.IRInstruction) else lhs,
+                k_sol,
+            )
+            for t_ins, pred, lhs, k_sol in to_rewrite
+        ]
+    rewritten = ir.replace_with_icmps(to_rewrite) if to_rewrite else 0
+    return folded + rewritten + const_folded
 
 
 def harvest_site_targets(
@@ -336,6 +1032,47 @@ def harvest_site_targets(
     image_base = proj.image_base
     max_rva = vm_hi - image_base
 
+    def eval_target_vals(op: karyo.IRValue, depth: int = 4, seen: set[tuple[int, int]] | None = None) -> list[int] | None:
+        if op.is_const and op.const_int is not None:
+            return [int(op.const_int) & MASK64]
+        if op.def_bb_index is None or op.def_inst_index is None:
+            return None
+        key = (op.def_bb_index, op.def_inst_index)
+        def_ins = by_pos.get(key)
+        if def_ins is None:
+            return None
+        cone = ir.eval_boolean_cone(def_ins, strict_01=True, max_leaves=14)
+        if cone:
+            return [int(v) & MASK64 for v in cone]
+        if depth <= 0:
+            return None
+        if seen is None:
+            seen = set()
+        if key in seen:
+            return None
+        next_seen = seen | {key}
+        if def_ins.opcode == "phi" and def_ins.operands:
+            out: list[int] = []
+            for inc in def_ins.operands:
+                sub = eval_target_vals(inc, depth - 1, next_seen)
+                if not sub:
+                    return None
+                out.extend(sub)
+            return sorted(set(out))
+        if def_ins.opcode in ("add", "sub") and len(def_ins.operands) == 2:
+            a, b = def_ins.operands
+            if b.is_const and b.const_int is not None:
+                sub = eval_target_vals(a, depth - 1, next_seen)
+                if sub:
+                    c = int(b.const_int) & MASK64
+                    return sorted({((v + c) if def_ins.opcode == "add" else (v - c)) & MASK64 for v in sub})
+            elif def_ins.opcode == "add" and a.is_const and a.const_int is not None:
+                sub = eval_target_vals(b, depth - 1, next_seen)
+                if sub:
+                    c = int(a.const_int) & MASK64
+                    return sorted({(v + c) & MASK64 for v in sub})
+        return None
+
     for ins in ji_insts:
         if len(ins.operands) < 3:
             continue
@@ -347,13 +1084,7 @@ def harvest_site_targets(
             continue
         from_va = int(from_op.const_int) & MASK64 if (from_op.is_const and from_op.const_int is not None) else 0
 
-        raw_vals: list[int] | None = None
-        if tgt_op.is_const and tgt_op.const_int is not None:
-            raw_vals = [int(tgt_op.const_int) & MASK64]
-        elif tgt_op.def_bb_index is not None and tgt_op.def_inst_index is not None:
-            def_ins = by_pos.get((tgt_op.def_bb_index, tgt_op.def_inst_index))
-            if def_ins is not None:
-                raw_vals = ir.eval_boolean_cone(def_ins, strict_01=True, max_leaves=14)
+        raw_vals = eval_target_vals(tgt_op)
         if not raw_vals:
             continue
 
@@ -381,10 +1112,20 @@ def harvest_site_targets(
     return site_targets, vmexit_hits
 
 
-def _build_synthetic_pe(dll_name: str, export_names: tuple[str, ...]) -> bytes:
+def _build_synthetic_pe(dll_name: str, export_names: tuple[str, ...]) -> tuple[bytes, int]:
     """Build a minimal PE32+ image with an ASCII-sorted Export Directory for Unicorn probing."""
     n = len(export_names)
-    pe = bytearray(0x8000)
+    funcs_rva = 0x300
+    names_rva = align(funcs_rva + n * 4, 16)
+    ords_rva = align(names_rva + n * 4, 16)
+    str_start = align(ords_rva + n * 2, 16)
+    dll_bytes = dll_name.encode("ascii") + b"\x00"
+    str_size = align(len(dll_bytes), 16) + sum(len(nm) + 1 for nm in export_names)
+    export_end = align(str_start + str_size, 0x1000)
+    stub_rva = export_end
+    pe_size = align(stub_rva + max(0x1000, n + 0x100), 0x1000)
+
+    pe = bytearray(pe_size)
     pe[0:2] = b"MZ"
     struct.pack_into("<I", pe, 0x3C, 0x80)
     pe[0x80:0x84] = b"PE\x00\x00"
@@ -394,10 +1135,9 @@ def _build_synthetic_pe(dll_name: str, export_names: tuple[str, ...]) -> bytes:
     struct.pack_into("<H", pe, 0x98, 0x20B)
     struct.pack_into("<I", pe, 0x98 + 0x38, len(pe))
     struct.pack_into("<I", pe, 0x98 + 0x6C, 16)
-    struct.pack_into("<II", pe, 0x108, 0x200, 0x6000)
+    struct.pack_into("<II", pe, 0x108, 0x200, export_end - 0x200)
 
-    funcs_rva, names_rva, ords_rva, str_off = 0x300, 0x900, 0xF00, 0x1300
-    dll_bytes = dll_name.encode("ascii") + b"\x00"
+    str_off = str_start
     struct.pack_into("<I", pe, 0x200 + 0x0C, str_off)
     pe[str_off : str_off + len(dll_bytes)] = dll_bytes
     str_off = align(str_off + len(dll_bytes), 16)
@@ -410,13 +1150,13 @@ def _build_synthetic_pe(dll_name: str, export_names: tuple[str, ...]) -> bytes:
     struct.pack_into("<I", pe, 0x200 + 0x24, ords_rva)
 
     for i, name in enumerate(export_names):
-        struct.pack_into("<I", pe, funcs_rva + i * 4, 0x2000 + i)
+        struct.pack_into("<I", pe, funcs_rva + i * 4, stub_rva + i)
         struct.pack_into("<I", pe, names_rva + i * 4, str_off)
         struct.pack_into("<H", pe, ords_rva + i * 2, i)
         nb = name.encode("ascii") + b"\x00"
         pe[str_off : str_off + len(nb)] = nb
         str_off += len(nb)
-    return bytes(pe)
+    return bytes(pe), stub_rva
 
 
 def _trace_addr_base_offset(
@@ -433,7 +1173,7 @@ def _trace_addr_base_offset(
         return (key, 0)
     if ins.opcode == "inttoptr" and ins.operands:
         return _trace_addr_base_offset(ins.operands[0], by_pos)
-    if ins.opcode == "add" and len(ins.operands) == 2:
+    if (ins.opcode == "add" or (ins.opcode == "or" and "or disjoint " in ins.text)) and len(ins.operands) == 2:
         a, b = ins.operands
         if b.is_const and b.const_int is not None:
             sub = _trace_addr_base_offset(a, by_pos)
@@ -487,7 +1227,7 @@ def resolve_eac_api_hashes(
     by_pos = {(ins.bb_index, ins.inst_index): ins for bb in blocks for ins in bb.insts}
 
     ov = proj.overlay
-    fake_pe = _build_synthetic_pe("ntoskrnl.exe", NTOSKRNL_EXPORTS)
+    fake_pe, stub_rva = _build_synthetic_pe("ntoskrnl.exe", NTOSKRNL_EXPORTS)
     fake_mod = 0x70000000
     n_exports = len(NTOSKRNL_EXPORTS)
 
@@ -544,8 +1284,8 @@ def resolve_eac_api_hashes(
                         max_insns=5_000_000,
                     )
                     rax = emu.final_regs.get("rax", 0)
-                    if emu.halted_cleanly and (fake_mod + 0x2000) <= rax < (fake_mod + 0x2000 + n_exports):
-                        emu_cache[cache_key] = NTOSKRNL_EXPORTS[rax - (fake_mod + 0x2000)]
+                    if emu.halted_cleanly and (fake_mod + stub_rva) <= rax < (fake_mod + stub_rva + n_exports):
+                        emu_cache[cache_key] = NTOSKRNL_EXPORTS[rax - (fake_mod + stub_rva)]
                     else:
                         emu_cache[cache_key] = None
                 except Exception:
@@ -582,7 +1322,12 @@ def main() -> None:
     parser.add_argument("--workspace", type=Path, default=None, help="Path to Karyo workspace directory")
     parser.add_argument("--dump-ir", type=Path, default=None, help="Optional path to write recovered .ll IR")
     parser.add_argument("--emit-obj", type=Path, default=None, help="Optional path to emit COFF .obj")
-    parser.add_argument("--out", type=Path, default=None, help="Optional path to write patched .sys PE")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=Path(__file__).resolve().parent / "devirt.sys",
+        help="Path to write patched .sys PE (default: devirt.sys next to script)",
+    )
     args = parser.parse_args()
 
     binary_path = args.binary.expanduser().resolve()
@@ -664,6 +1409,8 @@ def main() -> None:
         max_node_splits=128,
         optimize=True,
         opt_pipeline="cleanup_split_phis,function(early-cse,instcombine<no-verify-fixpoint>,adce,simplifycfg)",
+        symbolic_store_invalidates_stack=False,
+        resolve_indirect_finite_domain=False,
     )
 
     scalar_opt = (
@@ -674,20 +1421,23 @@ def main() -> None:
 
     res: karyo.ConcolicResult | None = None
     next_site_targets: dict[int, list[int]] | None = None
-    prev_sig: tuple[int, int, tuple[tuple[int, tuple[int, ...]], ...]] | None = None
+    next_dead_sites: set[int] = set()
+    prev_sig: tuple[int, int, int, tuple[tuple[int, tuple[int, ...]], ...]] | None = None
 
     with proj.experiment("eac_devirt") as exp:
         for rnd in range(max(1, args.resolve_rounds)):
             t_rnd = time.perf_counter()
+            t_exp0 = time.perf_counter()
             if res is None:
                 res = proj.explore_concolic(cfg)
             else:
                 res = proj.explore_concolic(
                     cfg,
                     resume_from=res,
-                    resume_ir=res.ir,
                     site_targets=next_site_targets,
+                    prune_dead_sites=next_dead_sites or None,
                 )
+            t_exp = time.perf_counter() - t_exp0
 
             res.ir.run_passes("function(scalarizer,instcombine<no-verify-fixpoint>,early-cse,dce)")
             res.ir.run_passes("cleanup_split_phis,partial_reg_cleanup")
@@ -703,10 +1453,32 @@ def main() -> None:
                 f1_total += f1
                 res.ir.run_passes(scalar_opt)
 
-            res.ir.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)")
+            res.ir.run_passes(
+                "forward_alloca_loads,mba_simplify,branch_cond_prop,finite_set_prop,"
+                "function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg),"
+                "forward_alloca_loads,branch_cond_prop,function(instcombine<no-verify-fixpoint>,dce,simplifycfg)"
+            )
             pruned = res.ir.prune_covered_switches()
             if pruned:
-                res.ir.run_passes("function(simplifycfg,adce,dce)")
+                res.ir.run_passes(
+                    "mba_simplify,branch_cond_prop,finite_set_prop,"
+                    + scalar_opt
+                    + ",mba_simplify,branch_cond_prop,function(instcombine<no-verify-fixpoint>,dce,simplifycfg)"
+                )
+            for _ in range(2):
+                f2 = fold_eac_splitmix_predicates(res.ir, proj.image_base, vm_hi, allow_phi_taint=True)
+                if f2 == 0:
+                    break
+                f1_total += f2
+                res.ir.run_passes(
+                    scalar_opt
+                    + ",mba_simplify,branch_cond_prop,finite_set_prop,"
+                    + "function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)"
+                )
+                pruned2 = res.ir.prune_covered_switches()
+                if pruned2:
+                    pruned += pruned2
+                    res.ir.run_passes("branch_cond_prop,function(instcombine<no-verify-fixpoint>,dce,simplifycfg)")
 
             ok, err = res.ir.verify()
             if not ok:
@@ -715,12 +1487,24 @@ def main() -> None:
 
             ir_lines = res.ir.text.splitlines()
             open_sites = len(res.jump_indirect_sites)
+            live_ir_site_ids: set[int] = set()
+            live_ir_sites = 0
+            for bb in res.ir.blocks:
+                for ins in bb.insts:
+                    if ins.is_karyo_indirect_br() and ins.callee == "karyo.jump_indirect":
+                        live_ir_sites += 1
+                        if len(ins.operands) >= 3 and ins.operands[2].is_const and ins.operands[2].const_int is not None:
+                            live_ir_site_ids.add(int(ins.operands[2].const_int))
+            dead_sites = {
+                s.site_id for s in res.jump_indirect_sites
+                if not s.is_tail_call and s.site_id not in live_ir_site_ids
+            }
             print(
-                f"[round {rnd}] {time.perf_counter() - t_rnd:.2f}s: "
-                f"nodes={res.nodes_emitted}, vstates={res.unique_vstates}, "
-                f"ext_calls={res.external_calls}, vm_exits={res.vm_exits}, "
-                f"ir_lines={len(ir_lines)}, open_sites={open_sites}, "
-                f"folded_sm={f0}+{f1_total}, pruned_sw={pruned}, "
+                f"[round {rnd}] {time.perf_counter() - t_rnd:.2f}s (explore={t_exp:.2f}s): "
+                f"nodes={res.nodes_emitted} (live={res.unique_nodes}), vstates={res.unique_vstates}, "
+                f"ext_calls={res.external_calls}, vm_exits={res.vm_exits}, fastfails={res.fastfails}, "
+                f"ir_lines={len(ir_lines)}, ir_sites={live_ir_sites}/{open_sites}, "
+                f"dead_sites={len(dead_sites)}, folded_sm={f0}+{f1_total}, pruned_sw={pruned}, "
                 f"caps=(revisit={res.revisit_cap_hits},split={res.split_cap_hits},max={res.max_nodes_hits})"
             )
             for rs in res.ret_sites:
@@ -736,7 +1520,7 @@ def main() -> None:
                 args.dump_ir.parent.mkdir(parents=True, exist_ok=True)
                 args.dump_ir.write_text(res.ir.text)
 
-            if open_sites == 0 or rnd + 1 >= args.resolve_rounds:
+            if live_ir_sites == 0 or rnd + 1 >= args.resolve_rounds:
                 break
 
             site_targets, vmexit_hits = harvest_site_targets(proj, res, text_lo, vm_hi)
@@ -766,20 +1550,30 @@ def main() -> None:
                     for sid, tgts in site_targets.items()
                 )
             )
-            cur_sig = (len(ir_lines), open_sites, from_sig)
+            cur_sig = (res.nodes_emitted, len(ir_lines), open_sites, from_sig)
             if cur_sig == prev_sig:
                 print("    Converged (plateau reached); stopping.")
                 break
             prev_sig = cur_sig
             next_site_targets = site_targets
+            next_dead_sites = dead_sites - set(site_targets.keys())
 
         assert res is not None
-        # Final O3 + SplitMix64 + native overlapping-alloca splitting + MBA + bounded CoBRA + API IAT resolution
-        res.ir.run_passes("default<O3>,function(scalarizer,instcombine<no-verify-fixpoint>,early-cse,dce,simplifycfg)")
+        # Final O3 + MBA + BranchCondProp + FiniteSetProp + SplitMix64 + overlapping-alloca splitting + CoBRA + IAT
+        res.ir.run_passes(
+            "default<O3>,mba_simplify,branch_cond_prop,finite_set_prop,"
+            "function(scalarizer,instcombine<no-verify-fixpoint>,early-cse,dce,simplifycfg)"
+        )
+        print(f"    [*] Post-O3 IR: {len(res.ir.text.splitlines())} lines, {len(res.ir.blocks)} blocks")
+        final_sm = 0
         for _ in range(3):
-            if fold_eac_splitmix_predicates(res.ir, proj.image_base, vm_hi, allow_phi_taint=True) == 0:
+            n_sm = fold_eac_splitmix_predicates(res.ir, proj.image_base, vm_hi, allow_phi_taint=True)
+            if n_sm == 0:
                 break
+            final_sm += n_sm
             res.ir.run_passes(scalar_opt)
+        if final_sm:
+            print(f"    [+] Post-O3 folded {final_sm} SplitMix64 predicate(s) -> {len(res.ir.text.splitlines())} lines")
 
         res.ir.run_passes("cleanup_split_phis,partial_reg_cleanup")
         n_split = res.ir.split_overlapping_allocas()
@@ -788,14 +1582,25 @@ def main() -> None:
             res.ir.run_passes(scalar_opt)
 
         for _ in range(2):
-            res.ir.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)")
+            res.ir.run_passes(
+                "mba_simplify,branch_cond_prop,finite_set_prop,"
+                "function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)"
+            )
         if res.ir.prune_covered_switches():
-            res.ir.run_passes("function(simplifycfg,adce,dce)")
+            res.ir.run_passes("branch_cond_prop,function(simplifycfg,adce,dce)")
 
         n_cobra = res.ir.cobra_simplify(verify_z3=True, max_vars=4, min_ast_size=5, total_timeout_ms=5000, max_exprs=200)
         if n_cobra:
             print(f"    [+] CoBRA simplified {n_cobra} MBA root(s)")
-            res.ir.run_passes("function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)")
+            res.ir.run_passes(
+                "mba_simplify,branch_cond_prop,finite_set_prop,"
+                "function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)"
+            )
+
+        n_loc = res.ir.localize_stack_frame()
+        if n_loc:
+            print(f"    [+] Localized {n_loc} post-O3 synthetic stack reference(s)")
+            res.ir.run_passes("function(instcombine<no-verify-fixpoint>,gvn,dse,adce,simplifycfg)")
 
         n_canon = res.ir.canonicalize_constant_calls([(text_lo, vm_hi)])
         if n_canon:
@@ -807,7 +1612,10 @@ def main() -> None:
             print(f"    [+] Resolved {len(resolved_api_hits)} dynamic API hash call(s) via Unicorn:")
             for ssa_name, rva, api_name in resolved_api_hits:
                 print(f"        {ssa_name} = sub_{rva:x}(...) -> ntoskrnl.exe!{api_name} (@__karyo_iat_{api_name})")
-            res.ir.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)")
+            res.ir.run_passes(
+                "mba_simplify,branch_cond_prop,localize_stack_frame,"
+                "function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)"
+            )
 
         ok, err = res.ir.verify()
         assert ok, f"Final IR verification failed: {err}"

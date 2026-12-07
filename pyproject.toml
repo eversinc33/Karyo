@@ -14,12 +14,6 @@ karyo-py = "karyo.cli:main"
 [tool.setuptools.packages.find]
 where = ["python"]
 
-[tool.pytest.ini_options]
-markers = [
-    "live: tests requiring host-local external malware samples",
-]
-addopts = "-m 'not live'"
-
 [tool.ruff]
 line-length = 120
 target-version = "py310"

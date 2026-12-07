@@ -27,3 +27,4 @@ examples/**/*.sys
 examples/**/*.exes
 examples/**/*.exe
 examples/**/*.o
+build-asan/
