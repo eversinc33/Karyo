@@ -1,10 +1,10 @@
 #include <karyo/llvm_lifter.hpp>
+#include <karyo/llvm_passes.hpp>
 #include <karyo/pcode_lowering.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 
 #include "opcodes.hh"
-#include "passes/pass_utils.hpp"
 
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -472,7 +472,7 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
 
   // Localize any surviving synthetic concolic stack addresses recorded in `!karyo.local_frame`
   // before lowering target `addrspace(1)` accesses to native COFF codegen.
-  passes::localize_stack_frame_in_module(*cloned, arch_);
+  passes::localize_stack_frame(*cloned, arch_);
 
   // Lower addrspace(1) loads/stores/inttoptr to addrspace(0) for native X86 COFF codegen.
   // Constant image-neighborhood VAs are lowered to external DSO-local `__karyo_va_<hex>` globals
@@ -1539,7 +1539,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     lm->run_passes(opts.opt_pipeline, &mem);
     rewrite_synth_iat_calls();
   } else if (opts.fold_overlay_constants) {
-    lm->fold_overlay_constants(mem);
+    passes::fold_overlay_constants(lm->module(), arch_, mem);
     rewrite_synth_iat_calls();
   }
 

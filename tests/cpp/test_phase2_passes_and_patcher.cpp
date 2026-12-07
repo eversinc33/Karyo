@@ -3,6 +3,7 @@
 #include <karyo/disasm.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/llvm_lifter.hpp>
+#include <karyo/llvm_passes.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/pe_patcher.hpp>
@@ -497,7 +498,7 @@ entry:
 )";
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod, nullptr);
-    EXPECT_EQ(mod->fold_overlay_constants(ov), 1u) << mod->to_ir_string();
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), mod->arch(), ov), 1u) << mod->to_ir_string();
     std::string err;
     EXPECT_TRUE(mod->verify(&err)) << err;
     EXPECT_EQ(mod->metrics().load_count, 1u) << mod->to_ir_string();
@@ -516,7 +517,7 @@ entry:
 )";
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod, nullptr);
-    EXPECT_EQ(mod->fold_overlay_constants(ov), 0u) << mod->to_ir_string();
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), mod->arch(), ov), 0u) << mod->to_ir_string();
     EXPECT_EQ(mod->metrics().load_count, 1u) << mod->to_ir_string();
   }
 
@@ -531,7 +532,7 @@ entry:
 )";
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod, nullptr);
-    EXPECT_EQ(mod->fold_overlay_constants(ov), 0u) << mod->to_ir_string();
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), mod->arch(), ov), 0u) << mod->to_ir_string();
     EXPECT_EQ(mod->metrics().load_count, 1u) << mod->to_ir_string();
   }
 
@@ -548,7 +549,7 @@ entry:
 )";
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod, nullptr);
-    EXPECT_EQ(mod->fold_overlay_constants(ov), 0u) << mod->to_ir_string();
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), mod->arch(), ov), 0u) << mod->to_ir_string();
     EXPECT_EQ(mod->metrics().load_count, 1u) << mod->to_ir_string();
   }
 
@@ -566,7 +567,7 @@ entry:
 )";
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod, nullptr);
-    EXPECT_EQ(mod->fold_overlay_constants(ov), 1u) << mod->to_ir_string();
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), mod->arch(), ov), 1u) << mod->to_ir_string();
     EXPECT_EQ(mod->metrics().load_count, 0u) << mod->to_ir_string();
   }
 
@@ -592,7 +593,7 @@ exit:
 )";
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod, nullptr);
-    EXPECT_EQ(mod->fold_overlay_constants(ov), 0u) << mod->to_ir_string();
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), mod->arch(), ov), 0u) << mod->to_ir_string();
     EXPECT_EQ(mod->metrics().load_count, 1u) << mod->to_ir_string();
   }
 }
@@ -635,7 +636,7 @@ t1:
 )";
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod, nullptr);
-    EXPECT_GE(mod->specialize_paths({}, &ov), 1u) << mod->to_ir_string();
+    EXPECT_GE(karyo::passes::specialize_paths(mod->module(), mod->arch(), {}, &ov), 1u) << mod->to_ir_string();
     std::string err;
     EXPECT_TRUE(mod->verify(&err)) << err;
   }
@@ -671,7 +672,7 @@ t1:
 )";
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod, nullptr);
-    EXPECT_EQ(mod->specialize_paths({}, &ov), 0u) << mod->to_ir_string();
+    EXPECT_EQ(karyo::passes::specialize_paths(mod->module(), mod->arch(), {}, &ov), 0u) << mod->to_ir_string();
     std::string err;
     EXPECT_TRUE(mod->verify(&err)) << err;
   }
@@ -708,7 +709,7 @@ t1:
 )";
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod, nullptr);
-    EXPECT_EQ(mod->specialize_paths({}, &ov), 0u) << mod->to_ir_string();
+    EXPECT_EQ(karyo::passes::specialize_paths(mod->module(), mod->arch(), {}, &ov), 0u) << mod->to_ir_string();
     std::string err;
     EXPECT_TRUE(mod->verify(&err)) << err;
   }
@@ -741,7 +742,7 @@ dead_latch:
     ASSERT_NE(mod, nullptr);
     std::string err;
     ASSERT_TRUE(mod->verify(&err)) << err;
-    EXPECT_EQ(mod->cleanup_split_phis(), 0u) << mod->to_ir_string();
+    EXPECT_EQ(karyo::passes::cleanup_split_phis(mod->module()), 0u) << mod->to_ir_string();
     EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
   }
 
@@ -772,7 +773,7 @@ exit:
     ASSERT_NE(mod, nullptr);
     std::string err;
     ASSERT_TRUE(mod->verify(&err)) << err;
-    EXPECT_GE(mod->cleanup_split_phis(), 1u) << mod->to_ir_string();
+    EXPECT_GE(karyo::passes::cleanup_split_phis(mod->module()), 1u) << mod->to_ir_string();
     EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
     EXPECT_NE(mod->to_ir_string().find("2459565876208275729"), std::string::npos) << mod->to_ir_string();
   }
@@ -816,7 +817,7 @@ exit:
     ASSERT_NE(mod, nullptr);
     std::string err;
     ASSERT_TRUE(mod->verify(&err)) << err;
-    EXPECT_GE(mod->cleanup_split_phis(), 1u) << mod->to_ir_string();
+    EXPECT_GE(karyo::passes::cleanup_split_phis(mod->module()), 1u) << mod->to_ir_string();
     EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
     EXPECT_NE(mod->to_ir_string().find("2459565876208275729"), std::string::npos) << mod->to_ir_string();
   }
@@ -1061,7 +1062,7 @@ entry:
   ASSERT_NE(mod, nullptr);
 
   // Only the 2 bounded dynamic accesses + 2 normal constant accesses = 4 accesses should promote.
-  uint32_t promoted = mod->promote_stack();
+  uint32_t promoted = karyo::passes::promote_stack(mod->module(), mod->arch());
   std::string out_ir = mod->to_ir_string();
   std::string err;
   EXPECT_TRUE(mod->verify(&err)) << err << "\n" << out_ir;
@@ -1126,7 +1127,8 @@ entry:
   auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
   ASSERT_NE(mod, nullptr);
 
-  uint32_t promoted = mod->promote_memory_arena(kArenaBase, 0x1000, "test_arena", /*zero_init=*/false);
+  uint32_t promoted = karyo::passes::promote_memory_arena(mod->module(), mod->arch(), kArenaBase, 0x1000, "test_arena",
+                                                          /*zero_init=*/false);
   std::string out_ir = mod->to_ir_string();
   std::string err;
   EXPECT_TRUE(mod->verify(&err)) << err << "\n" << out_ir;

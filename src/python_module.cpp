@@ -6,6 +6,7 @@
 
 #include <karyo/cobra_mba.hpp>
 #include <karyo/concolic_explorer.hpp>
+#include <karyo/llvm_passes.hpp>
 #include <karyo/project.hpp>
 #include <karyo/z3_engine.hpp>
 
@@ -1089,7 +1090,7 @@ PyObject* py_module_fold_overlay(PyObject*, PyObject* args) {
   auto ov = unwrap_shared<karyo::OverlayMap>(ov_cap, kOverlayCap);
   if (!m || !ov) return nullptr;
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(m->fold_overlay_constants(*ov));
+  return PyLong_FromUnsignedLong(karyo::passes::fold_overlay_constants(m->module(), m->arch(), *ov));
   KARYO_PY_CATCH
 }
 
@@ -1099,7 +1100,7 @@ PyObject* py_module_promote_stack(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(m->promote_stack());
+  return PyLong_FromUnsignedLong(karyo::passes::promote_stack(m->module(), m->arch()));
   KARYO_PY_CATCH
 }
 
@@ -1109,7 +1110,7 @@ PyObject* py_module_cleanup_partial_regs(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(m->cleanup_partial_regs());
+  return PyLong_FromUnsignedLong(karyo::passes::cleanup_partial_regs(m->module()));
   KARYO_PY_CATCH
 }
 
@@ -1119,7 +1120,7 @@ PyObject* py_module_find_dispatchers(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-  auto dispatchers = m->find_dispatchers();
+  auto dispatchers = karyo::passes::find_dispatchers(m->module());
   PyObject* list = PyList_New(static_cast<Py_ssize_t>(dispatchers.size()));
   for (size_t i = 0; i < dispatchers.size(); ++i) {
     const auto& d = dispatchers[i];
@@ -1183,7 +1184,7 @@ PyObject* py_module_specialize_paths(PyObject*, PyObject* args) {
     if (PyErr_Occurred()) return nullptr;
   }
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(m->specialize_paths(opts, ov.get()));
+  return PyLong_FromUnsignedLong(karyo::passes::specialize_paths(m->module(), m->arch(), opts, ov.get()));
   KARYO_PY_CATCH
 }
 
@@ -1193,7 +1194,7 @@ PyObject* py_module_simplify_mba(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(m->simplify_mba());
+  return PyLong_FromUnsignedLong(karyo::passes::simplify_mba(m->module()));
   KARYO_PY_CATCH
 }
 
@@ -1203,7 +1204,7 @@ PyObject* py_module_propagate_branch_conditions(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(m->propagate_branch_conditions());
+  return PyLong_FromUnsignedLong(karyo::passes::propagate_branch_conditions(m->module()));
   KARYO_PY_CATCH
 }
 
@@ -1213,7 +1214,7 @@ PyObject* py_module_propagate_finite_sets(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(m->propagate_finite_sets());
+  return PyLong_FromUnsignedLong(karyo::passes::propagate_finite_sets(m->module()));
   KARYO_PY_CATCH
 }
 
@@ -1223,7 +1224,7 @@ PyObject* py_module_localize_stack_frame(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(m->localize_stack_frame());
+  return PyLong_FromUnsignedLong(karyo::passes::localize_stack_frame(m->module(), m->arch()));
   KARYO_PY_CATCH
 }
 
@@ -1240,7 +1241,8 @@ PyObject* py_module_fold_opaque_predicates(PyObject*, PyObject* args) {
     if (!ov) return nullptr;
   }
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(m->fold_opaque_predicates(ov.get(), static_cast<uint32_t>(timeout_ms)));
+  return PyLong_FromUnsignedLong(
+      karyo::passes::fold_opaque_predicates(*m, ov.get(), static_cast<uint32_t>(timeout_ms)));
   KARYO_PY_CATCH
 }
 
@@ -1290,8 +1292,8 @@ PyObject* py_module_resolve_indirect_branches(PyObject*, PyObject* args) {
     if (!ov) return nullptr;
   }
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(
-      m->resolve_indirect_branches(ov.get(), static_cast<uint32_t>(max_targets), static_cast<uint32_t>(timeout_ms)));
+  return PyLong_FromUnsignedLong(karyo::passes::resolve_indirect_branches(
+      *m, ov.get(), static_cast<uint32_t>(max_targets), static_cast<uint32_t>(timeout_ms)));
   KARYO_PY_CATCH
 }
 
@@ -1303,7 +1305,8 @@ PyObject* py_module_promote_vm_context(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(m->promote_vm_context(ctx_va, static_cast<uint32_t>(ctx_sz)));
+  return PyLong_FromUnsignedLong(
+      karyo::passes::promote_vm_context(m->module(), m->arch(), ctx_va, static_cast<uint32_t>(ctx_sz)));
   KARYO_PY_CATCH
 }
 
@@ -1319,9 +1322,9 @@ PyObject* py_module_simplify_mba_cobra(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(
-      m->simplify_mba_cobra(verify_z3 != 0, static_cast<uint32_t>(max_vars), static_cast<uint32_t>(min_ast_size),
-                            static_cast<uint32_t>(total_timeout_ms), static_cast<uint32_t>(max_exprs)));
+  return PyLong_FromUnsignedLong(karyo::passes::simplify_mba_cobra(
+      *m, verify_z3 != 0, static_cast<uint32_t>(max_vars), static_cast<uint32_t>(min_ast_size),
+      static_cast<uint32_t>(total_timeout_ms), static_cast<uint32_t>(max_exprs)));
   KARYO_PY_CATCH
 }
 
@@ -1671,8 +1674,8 @@ PyObject* py_module_promote_memory_arena(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(
-      m->promote_memory_arena(base_va, static_cast<uint32_t>(size), name ? name : "karyo_arena", zero_init != 0));
+  return PyLong_FromUnsignedLong(karyo::passes::promote_memory_arena(
+      m->module(), m->arch(), base_va, static_cast<uint32_t>(size), name ? name : "karyo_arena", zero_init != 0));
   KARYO_PY_CATCH
 }
 
@@ -1682,7 +1685,7 @@ PyObject* py_module_cleanup_split_phis(PyObject*, PyObject* args) {
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(m->cleanup_split_phis());
+  return PyLong_FromUnsignedLong(karyo::passes::cleanup_split_phis(m->module()));
   KARYO_PY_CATCH
 }
 

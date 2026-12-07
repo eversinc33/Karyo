@@ -291,8 +291,4 @@ struct TargetWriteSummary {
   }
 };
 
-/// Rewrites surviving synthetic concolic stack VAs (recorded in `!karyo.local_frame`)
-/// and frame-derived `addrspace(1)` loads/stores onto a local `addrspace(0)` frame alloca.
-uint32_t localize_stack_frame_in_module(llvm::Module& mod, Arch arch);
-
 }  // namespace karyo::passes

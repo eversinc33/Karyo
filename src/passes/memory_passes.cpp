@@ -1,6 +1,6 @@
 #include "pass_utils.hpp"
 
-#include <karyo/llvm_lifter.hpp>
+#include <karyo/llvm_passes.hpp>
 
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
@@ -27,28 +27,23 @@
 #include <unordered_set>
 #include <vector>
 
-namespace karyo {
+namespace karyo::passes {
 
-using passes::compute_value_range64;
-using passes::extract_const_target_va;
-using passes::kLocalAS;
-using passes::kTargetAS;
-using passes::TargetWriteSummary;
-
-uint32_t LiftedModule::fold_overlay_constants(const OverlayMap& overlay) {
+uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay) {
   uint32_t folded = 0;
+  llvm::LLVMContext& ctx = mod.getContext();
   std::vector<llvm::LoadInst*> to_erase;
 
-  for (auto& F : *mod_) {
+  for (auto& F : mod) {
     if (F.isDeclaration()) continue;
-    TargetWriteSummary target_writes = TargetWriteSummary::collect(F, arch_);
+    TargetWriteSummary target_writes = TargetWriteSummary::collect(F, arch);
     for (auto& BB : F) {
       for (auto& I : BB) {
         auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
         if (!li || li->isVolatile() || li->isAtomic()) continue;
         if (li->getPointerAddressSpace() != kTargetAS) continue;
 
-        auto va = extract_const_target_va(li->getPointerOperand(), arch_);
+        auto va = extract_const_target_va(li->getPointerOperand(), arch);
         if (!va) continue;
 
         llvm::Type* lty = li->getType();
@@ -68,7 +63,7 @@ uint32_t LiftedModule::fold_overlay_constants(const OverlayMap& overlay) {
             if (!lo || !hi) continue;
             uint64_t words[2] = {*lo, *hi};
             llvm::APInt ap(128, words);
-            li->replaceAllUsesWith(llvm::ConstantInt::get(*ctx_, ap));
+            li->replaceAllUsesWith(llvm::ConstantInt::get(ctx, ap));
             to_erase.push_back(li);
             ++folded;
           }
@@ -77,7 +72,7 @@ uint32_t LiftedModule::fold_overlay_constants(const OverlayMap& overlay) {
           auto val = overlay.read_const_uint(*va, 4);
           if (!val) continue;
           llvm::APFloat apf(llvm::APFloat::IEEEsingle(), llvm::APInt(32, static_cast<uint32_t>(*val)));
-          li->replaceAllUsesWith(llvm::ConstantFP::get(*ctx_, apf));
+          li->replaceAllUsesWith(llvm::ConstantFP::get(ctx, apf));
           to_erase.push_back(li);
           ++folded;
         } else if (lty->isDoubleTy()) {
@@ -85,7 +80,7 @@ uint32_t LiftedModule::fold_overlay_constants(const OverlayMap& overlay) {
           auto val = overlay.read_const_uint(*va, 8);
           if (!val) continue;
           llvm::APFloat apf(llvm::APFloat::IEEEdouble(), llvm::APInt(64, *val));
-          li->replaceAllUsesWith(llvm::ConstantFP::get(*ctx_, apf));
+          li->replaceAllUsesWith(llvm::ConstantFP::get(ctx, apf));
           to_erase.push_back(li);
           ++folded;
         }
@@ -99,12 +94,13 @@ uint32_t LiftedModule::fold_overlay_constants(const OverlayMap& overlay) {
   return folded;
 }
 
-uint32_t LiftedModule::promote_stack() {
+uint32_t promote_stack(llvm::Module& mod, Arch arch) {
   uint32_t promoted = 0;
-  const llvm::DataLayout& dl = mod_->getDataLayout();
-  auto* i8_ty = llvm::Type::getInt8Ty(*ctx_);
+  llvm::LLVMContext& ctx = mod.getContext();
+  const llvm::DataLayout& dl = mod.getDataLayout();
+  auto* i8_ty = llvm::Type::getInt8Ty(ctx);
 
-  for (auto& F : *mod_) {
+  for (auto& F : mod) {
     if (F.isDeclaration()) continue;
 
     llvm::AllocaInst* stack_alloca = nullptr;
@@ -189,7 +185,7 @@ uint32_t LiftedModule::promote_stack() {
     };
 
     constexpr int64_t kEntryStackOff = 61440;
-    const int64_t ptr_bytes = (arch_ == Arch::X86_64) ? 8 : 4;
+    const int64_t ptr_bytes = (arch == Arch::X86_64) ? 8 : 4;
 
     // Pre-scan positive-offset local stores (`>= kEntryStackOff`, e.g., Win64 home/shadow space spills)
     // and compute DominatorTree so caller stack arguments are only treated as local spills when
@@ -257,15 +253,15 @@ uint32_t LiftedModule::promote_stack() {
     auto get_caller_frame_base = [&]() -> llvm::Value* {
       if (caller_frame_base) return caller_frame_base;
       llvm::IRBuilder<> eb(&F.getEntryBlock(), F.getEntryBlock().getFirstInsertionPt());
-      llvm::Function* fn_aora = llvm::Intrinsic::getDeclaration(mod_.get(), llvm::Intrinsic::addressofreturnaddress,
-                                                                {llvm::PointerType::get(*ctx_, 0)});
+      llvm::Function* fn_aora = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::addressofreturnaddress,
+                                                                {llvm::PointerType::get(ctx, 0)});
       caller_frame_base = eb.CreateCall(fn_aora, {}, "caller_sp_base");
       return caller_frame_base;
     };
 
     auto dyn_stack_offset_in_bounds = [&](int64_t base_off, llvm::Value* dyn_idx, uint64_t access_sz) -> bool {
       if (base_off < 0 || access_sz == 0 || access_sz > stack_size) return false;
-      llvm::ConstantRange dyn_r = compute_value_range64(dyn_idx, dl, arch_, 8);
+      llvm::ConstantRange dyn_r = compute_value_range64(dyn_idx, dl, arch, 8);
       llvm::ConstantRange full_r = dyn_r.add(llvm::ConstantRange(llvm::APInt(64, static_cast<uint64_t>(base_off))));
       if (full_r.isEmptySet() || full_r.isFullSet() || full_r.isWrappedSet()) return false;
       if (full_r.getUnsignedMax().ugt(stack_size - access_sz)) return false;
@@ -301,14 +297,14 @@ uint32_t LiftedModule::promote_stack() {
                 if (base_off && dyn_idx) {
                   if (dyn_stack_offset_in_bounds(*base_off, dyn_idx, access_sz)) {
                     llvm::IRBuilder<> B(li);
-                    auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
-                    llvm::Value* idx64 = (arch_ == Arch::X86) ? B.CreateSExtOrTrunc(dyn_idx, i64_ty)
-                                                              : B.CreateZExtOrTrunc(dyn_idx, i64_ty);
+                    auto* i64_ty = llvm::Type::getInt64Ty(ctx);
+                    llvm::Value* idx64 = (arch == Arch::X86) ? B.CreateSExtOrTrunc(dyn_idx, i64_ty)
+                                                             : B.CreateZExtOrTrunc(dyn_idx, i64_ty);
                     llvm::Value* full_off = B.CreateAdd(llvm::ConstantInt::get(i64_ty, *base_off), idx64);
                     llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, stack_alloca, full_off);
                     auto* new_li = B.CreateAlignedLoad(li->getType(), gep, li->getAlign(), false);
-                    if (auto* md = li->getMetadata(ctx_->getMDKindID("karyo.va"))) {
-                      new_li->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+                    if (auto* md = li->getMetadata(ctx.getMDKindID("karyo.va"))) {
+                      new_li->setMetadata(ctx.getMDKindID("karyo.va"), md);
                     }
                     li->replaceAllUsesWith(new_li);
                     to_erase.push_back(li);
@@ -330,14 +326,14 @@ uint32_t LiftedModule::promote_stack() {
           if (*off >= kEntryStackOff + ptr_bytes &&
               (!has_dominating_local_store(li, *off, access_sz) || overlaps_caller_frame(*off, access_sz))) {
             llvm::IRBuilder<> B(li);
-            auto* iptr_ty = (arch_ == Arch::X86_64) ? llvm::Type::getInt64Ty(*ctx_) : llvm::Type::getInt32Ty(*ctx_);
+            auto* iptr_ty = (arch == Arch::X86_64) ? llvm::Type::getInt64Ty(ctx) : llvm::Type::getInt32Ty(ctx);
             llvm::Value* base_p = get_caller_frame_base();
             llvm::Value* base_int = B.CreatePtrToInt(base_p, iptr_ty, "caller_sp_int");
             llvm::Value* arg_int = B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, *off - kEntryStackOff));
-            llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(*ctx_, 0));
+            llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(ctx, 0));
             auto* new_li = B.CreateAlignedLoad(li->getType(), arg_ptr, li->getAlign(), false);
-            if (auto* md = li->getMetadata(ctx_->getMDKindID("karyo.va"))) {
-              new_li->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+            if (auto* md = li->getMetadata(ctx.getMDKindID("karyo.va"))) {
+              new_li->setMetadata(ctx.getMDKindID("karyo.va"), md);
             }
             li->replaceAllUsesWith(new_li);
             to_erase.push_back(li);
@@ -349,10 +345,10 @@ uint32_t LiftedModule::promote_stack() {
 
           llvm::IRBuilder<> B(li);
           llvm::Value* gep =
-              B.CreateInBoundsGEP(i8_ty, stack_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(*ctx_), *off));
+              B.CreateInBoundsGEP(i8_ty, stack_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), *off));
           auto* new_li = B.CreateAlignedLoad(li->getType(), gep, li->getAlign(), false);
-          if (auto* md = li->getMetadata(ctx_->getMDKindID("karyo.va"))) {
-            new_li->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+          if (auto* md = li->getMetadata(ctx.getMDKindID("karyo.va"))) {
+            new_li->setMetadata(ctx.getMDKindID("karyo.va"), md);
           }
           li->replaceAllUsesWith(new_li);
           to_erase.push_back(li);
@@ -363,14 +359,14 @@ uint32_t LiftedModule::promote_stack() {
           auto off = extract_stack_ptr_off(si->getPointerOperand());
           if (off && *off >= kEntryStackOff + ptr_bytes && overlaps_caller_frame(*off, access_sz)) {
             llvm::IRBuilder<> B(si);
-            auto* iptr_ty = (arch_ == Arch::X86_64) ? llvm::Type::getInt64Ty(*ctx_) : llvm::Type::getInt32Ty(*ctx_);
+            auto* iptr_ty = (arch == Arch::X86_64) ? llvm::Type::getInt64Ty(ctx) : llvm::Type::getInt32Ty(ctx);
             llvm::Value* base_p = get_caller_frame_base();
             llvm::Value* base_int = B.CreatePtrToInt(base_p, iptr_ty, "caller_sp_int");
             llvm::Value* arg_int = B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, *off - kEntryStackOff));
-            llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(*ctx_, 0));
+            llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(ctx, 0));
             auto* new_si = B.CreateAlignedStore(si->getValueOperand(), arg_ptr, si->getAlign(), false);
-            if (auto* md = si->getMetadata(ctx_->getMDKindID("karyo.va"))) {
-              new_si->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+            if (auto* md = si->getMetadata(ctx.getMDKindID("karyo.va"))) {
+              new_si->setMetadata(ctx.getMDKindID("karyo.va"), md);
             }
             to_erase.push_back(si);
             ++promoted;
@@ -379,10 +375,10 @@ uint32_t LiftedModule::promote_stack() {
           if (off && *off >= 0 && static_cast<uint64_t>(*off) + access_sz <= stack_size) {
             llvm::IRBuilder<> B(si);
             llvm::Value* gep =
-                B.CreateInBoundsGEP(i8_ty, stack_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(*ctx_), *off));
+                B.CreateInBoundsGEP(i8_ty, stack_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), *off));
             auto* new_si = B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
-            if (auto* md = si->getMetadata(ctx_->getMDKindID("karyo.va"))) {
-              new_si->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+            if (auto* md = si->getMetadata(ctx.getMDKindID("karyo.va"))) {
+              new_si->setMetadata(ctx.getMDKindID("karyo.va"), md);
             }
             to_erase.push_back(si);
             ++promoted;
@@ -405,14 +401,14 @@ uint32_t LiftedModule::promote_stack() {
               if (base_off && dyn_idx) {
                 if (dyn_stack_offset_in_bounds(*base_off, dyn_idx, access_sz)) {
                   llvm::IRBuilder<> B(si);
-                  auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
-                  llvm::Value* idx64 = (arch_ == Arch::X86) ? B.CreateSExtOrTrunc(dyn_idx, i64_ty)
-                                                            : B.CreateZExtOrTrunc(dyn_idx, i64_ty);
+                  auto* i64_ty = llvm::Type::getInt64Ty(ctx);
+                  llvm::Value* idx64 =
+                      (arch == Arch::X86) ? B.CreateSExtOrTrunc(dyn_idx, i64_ty) : B.CreateZExtOrTrunc(dyn_idx, i64_ty);
                   llvm::Value* full_off = B.CreateAdd(llvm::ConstantInt::get(i64_ty, *base_off), idx64);
                   llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, stack_alloca, full_off);
                   auto* new_si = B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
-                  if (auto* md = si->getMetadata(ctx_->getMDKindID("karyo.va"))) {
-                    new_si->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+                  if (auto* md = si->getMetadata(ctx.getMDKindID("karyo.va"))) {
+                    new_si->setMetadata(ctx.getMDKindID("karyo.va"), md);
                   }
                   to_erase.push_back(si);
                   ++promoted;
@@ -456,7 +452,7 @@ uint32_t LiftedModule::promote_stack() {
       }
       return false;
     };
-    auto* ptr0_ty = llvm::PointerType::get(*ctx_, 0);
+    auto* ptr0_ty = llvm::PointerType::get(ctx, 0);
     std::vector<llvm::Instruction*> cross_erase;
     for (auto& BB : F) {
       for (auto& I : BB) {
@@ -467,8 +463,8 @@ uint32_t LiftedModule::promote_stack() {
             llvm::IRBuilder<> B(li);
             llvm::Value* p0 = B.CreateIntToPtr(itp->getOperand(0), ptr0_ty);
             auto* new_li = B.CreateAlignedLoad(li->getType(), p0, li->getAlign(), false);
-            if (auto* md = li->getMetadata(ctx_->getMDKindID("karyo.va"))) {
-              new_li->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+            if (auto* md = li->getMetadata(ctx.getMDKindID("karyo.va"))) {
+              new_li->setMetadata(ctx.getMDKindID("karyo.va"), md);
             }
             li->replaceAllUsesWith(new_li);
             cross_erase.push_back(li);
@@ -481,8 +477,8 @@ uint32_t LiftedModule::promote_stack() {
             llvm::IRBuilder<> B(si);
             llvm::Value* p0 = B.CreateIntToPtr(itp->getOperand(0), ptr0_ty);
             auto* new_si = B.CreateAlignedStore(si->getValueOperand(), p0, si->getAlign(), false);
-            if (auto* md = si->getMetadata(ctx_->getMDKindID("karyo.va"))) {
-              new_si->setMetadata(ctx_->getMDKindID("karyo.va"), md);
+            if (auto* md = si->getMetadata(ctx.getMDKindID("karyo.va"))) {
+              new_si->setMetadata(ctx.getMDKindID("karyo.va"), md);
             }
             cross_erase.push_back(si);
             ++promoted;
@@ -497,14 +493,16 @@ uint32_t LiftedModule::promote_stack() {
   return promoted;
 }
 
-uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std::string& alloca_name, bool zero_init) {
+uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t size, const std::string& alloca_name,
+                              bool zero_init) {
   if (size == 0) return 0;
   uint32_t promoted = 0;
-  const llvm::DataLayout& dl = mod_->getDataLayout();
-  auto* i8_ty = llvm::Type::getInt8Ty(*ctx_);
-  auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+  llvm::LLVMContext& ctx = mod.getContext();
+  const llvm::DataLayout& dl = mod.getDataLayout();
+  auto* i8_ty = llvm::Type::getInt8Ty(ctx);
+  auto* i64_ty = llvm::Type::getInt64Ty(ctx);
 
-  for (auto& F : *mod_) {
+  for (auto& F : mod) {
     if (F.isDeclaration()) continue;
 
     llvm::AllocaInst* arena_alloca = nullptr;
@@ -552,7 +550,7 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
               if (bva >= base_va && (bva - base_va) < size) {
                 llvm::Value* dyn_part = bo->getOperand(1 - side);
                 uint64_t base_rel = bva - base_va;
-                llvm::ConstantRange dyn_r = compute_value_range64(dyn_part, dl, arch_, 8);
+                llvm::ConstantRange dyn_r = compute_value_range64(dyn_part, dl, arch, 8);
                 llvm::ConstantRange full_r = dyn_r.add(llvm::ConstantRange(llvm::APInt(64, base_rel)));
                 // Provably in-bounds: every runtime offset + access_sz fits within [0, size].
                 if (full_r.isEmptySet() || full_r.isFullSet() || full_r.isWrappedSet() ||
@@ -561,8 +559,8 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
                 }
                 if (!B) return dyn_part;  // Dry-run probe: do not emit IR
                 if (dyn_part->getType() != i64_ty) {
-                  dyn_part = (arch_ == Arch::X86) ? B->CreateSExtOrTrunc(dyn_part, i64_ty)
-                                                  : B->CreateZExtOrTrunc(dyn_part, i64_ty);
+                  dyn_part = (arch == Arch::X86) ? B->CreateSExtOrTrunc(dyn_part, i64_ty)
+                                                 : B->CreateZExtOrTrunc(dyn_part, i64_ty);
                 }
                 return base_rel == 0 ? dyn_part : B->CreateAdd(dyn_part, llvm::ConstantInt::get(i64_ty, base_rel));
               }
@@ -677,8 +675,8 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
       if (!match_select_ptr(li->getPointerOperand(), sz, sp)) continue;
       llvm::BasicBlock* orig_bb = li->getParent();
       llvm::BasicBlock* merge_bb = orig_bb->splitBasicBlock(li, orig_bb->getName() + ".asel.merge");
-      llvm::BasicBlock* t_bb = llvm::BasicBlock::Create(*ctx_, "asel.t", &F, merge_bb);
-      llvm::BasicBlock* f_bb = llvm::BasicBlock::Create(*ctx_, "asel.f", &F, merge_bb);
+      llvm::BasicBlock* t_bb = llvm::BasicBlock::Create(ctx, "asel.t", &F, merge_bb);
+      llvm::BasicBlock* f_bb = llvm::BasicBlock::Create(ctx, "asel.f", &F, merge_bb);
       orig_bb->getTerminator()->eraseFromParent();
       llvm::IRBuilder<> ob(orig_bb);
       ob.CreateCondBr(sp.cond, t_bb, f_bb);
@@ -694,7 +692,7 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
           if (arm_extra != 0) {
             addr = ab.CreateAdd(addr, llvm::ConstantInt::get(addr->getType(), static_cast<uint64_t>(arm_extra)));
           }
-          llvm::Value* ptr = ab.CreateIntToPtr(addr, llvm::PointerType::get(*ctx_, kTargetAS));
+          llvm::Value* ptr = ab.CreateIntToPtr(addr, llvm::PointerType::get(ctx, kTargetAS));
           loaded = ab.CreateAlignedLoad(li->getType(), ptr, li->getAlign(), false);
         }
         ab.CreateBr(merge_bb);
@@ -720,8 +718,8 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
       if (!match_select_ptr(si->getPointerOperand(), sz, sp)) continue;
       llvm::BasicBlock* orig_bb = si->getParent();
       llvm::BasicBlock* merge_bb = orig_bb->splitBasicBlock(si, orig_bb->getName() + ".assel.merge");
-      llvm::BasicBlock* t_bb = llvm::BasicBlock::Create(*ctx_, "assel.t", &F, merge_bb);
-      llvm::BasicBlock* f_bb = llvm::BasicBlock::Create(*ctx_, "assel.f", &F, merge_bb);
+      llvm::BasicBlock* t_bb = llvm::BasicBlock::Create(ctx, "assel.t", &F, merge_bb);
+      llvm::BasicBlock* f_bb = llvm::BasicBlock::Create(ctx, "assel.f", &F, merge_bb);
       orig_bb->getTerminator()->eraseFromParent();
       llvm::IRBuilder<> ob(orig_bb);
       ob.CreateCondBr(sp.cond, t_bb, f_bb);
@@ -736,7 +734,7 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
           if (arm_extra != 0) {
             addr = ab.CreateAdd(addr, llvm::ConstantInt::get(addr->getType(), static_cast<uint64_t>(arm_extra)));
           }
-          llvm::Value* ptr = ab.CreateIntToPtr(addr, llvm::PointerType::get(*ctx_, kTargetAS));
+          llvm::Value* ptr = ab.CreateIntToPtr(addr, llvm::PointerType::get(ctx, kTargetAS));
           ab.CreateAlignedStore(si->getValueOperand(), ptr, si->getAlign(), false);
         }
         ab.CreateBr(merge_bb);
@@ -751,9 +749,9 @@ uint32_t LiftedModule::promote_memory_arena(VA base_va, uint32_t size, const std
   return promoted;
 }
 
-uint32_t LiftedModule::forward_alloca_loads() {
-  if (!mod_) return 0;
-  const llvm::DataLayout& dl = mod_->getDataLayout();
+uint32_t forward_alloca_loads(llvm::Module& mod) {
+  llvm::LLVMContext& ctx = mod.getContext();
+  const llvm::DataLayout& dl = mod.getDataLayout();
   if (!dl.isLittleEndian()) return 0;
 
   auto collect_escapes = [](llvm::AllocaInst* ai) -> std::unordered_set<llvm::Instruction*> {
@@ -813,7 +811,7 @@ uint32_t LiftedModule::forward_alloca_loads() {
   };
 
   uint32_t forwarded = 0;
-  for (llvm::Function& fn : *mod_) {
+  for (llvm::Function& fn : mod) {
     if (fn.isDeclaration() || fn.empty()) continue;
 
     std::unordered_set<llvm::AllocaInst*> tracked;
@@ -946,7 +944,7 @@ uint32_t LiftedModule::forward_alloca_loads() {
           unsigned w = byte_width_of(li->getType());
           if (w == 0) continue;
           unsigned bits = w * 8;
-          auto* wide_ity = llvm::Type::getIntNTy(*ctx_, bits);
+          auto* wide_ity = llvm::Type::getIntNTy(ctx, bits);
           llvm::AllocaInst* ai = nullptr;
           int64_t off = 0;
           if (!resolve_ptr(li->getPointerOperand(), ai, off) || off < 0) continue;
@@ -985,12 +983,12 @@ uint32_t LiftedModule::forward_alloca_loads() {
             llvm::Value* piece = src;
             if (piece->getType()->isVectorTy()) {
               unsigned sbits = static_cast<unsigned>(dl.getTypeSizeInBits(piece->getType()).getFixedValue());
-              piece = ir.CreateBitCast(piece, llvm::Type::getIntNTy(*ctx_, sbits));
+              piece = ir.CreateBitCast(piece, llvm::Type::getIntNTy(ctx, sbits));
             }
             if (src_start > 0) {
               piece = ir.CreateLShr(piece, llvm::ConstantInt::get(piece->getType(), src_start * 8));
             }
-            auto* run_ty = llvm::Type::getIntNTy(*ctx_, run * 8);
+            auto* run_ty = llvm::Type::getIntNTy(ctx, run * 8);
             if (piece->getType() != run_ty) {
               piece = ir.CreateTrunc(piece, run_ty);
             }
@@ -1006,9 +1004,9 @@ uint32_t LiftedModule::forward_alloca_loads() {
 
           llvm::Value* repl = nullptr;
           if (!dyn_acc) {
-            repl = llvm::ConstantInt::get(*ctx_, const_acc);
+            repl = llvm::ConstantInt::get(ctx, const_acc);
           } else if (!const_acc.isZero()) {
-            repl = ir.CreateOr(dyn_acc, llvm::ConstantInt::get(*ctx_, const_acc));
+            repl = ir.CreateOr(dyn_acc, llvm::ConstantInt::get(ctx, const_acc));
           } else {
             repl = dyn_acc;
           }
@@ -1027,4 +1025,4 @@ uint32_t LiftedModule::forward_alloca_loads() {
   return forwarded;
 }
 
-}  // namespace karyo
+}  // namespace karyo::passes

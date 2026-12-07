@@ -1,5 +1,7 @@
 #include "post_opt.hpp"
 
+#include <karyo/llvm_passes.hpp>
+
 #include "../passes/pass_utils.hpp"
 
 #include <llvm/ADT/APInt.h>
@@ -102,14 +104,14 @@ void ConcolicPostOptimizer::run_full() {
         }
         if (!exists) continue;
       }
-      ctx_.lm.promote_memory_arena(ctx_.arenas[i].base_va, static_cast<uint32_t>(ctx_.arenas[i].size), aname,
-                                   /*zero_init=*/true);
+      passes::promote_memory_arena(*mod_, ctx_.arch, ctx_.arenas[i].base_va, static_cast<uint32_t>(ctx_.arenas[i].size),
+                                   aname, /*zero_init=*/true);
     }
   };
 
   // Promote already-constant `addrspace(1)` accesses into existing arenas BEFORE anchoring
   // and Round-1 SROA so SROA never drops stores whose loads are still in `addrspace(1)`.
-  ctx_.lm.fold_overlay_constants(fold_ov);
+  passes::fold_overlay_constants(*mod_, ctx_.arch, fold_ov);
   promote_all_arenas(/*allow_create_new=*/true);
 
   // Pre-carve external-call stack buffers into small isolated sub-allocas.
@@ -180,7 +182,7 @@ void ConcolicPostOptimizer::run_full() {
   // Promote newly-constant and select-predicated `addrspace(1)` accesses into still-live arenas
   // BEFORE attaching dynamic indexed accesses, so 2-way predicated accesses become constant
   // `addrspace(0)` GEPs instead of escaping the arena via `ptrtoint` or dynamic GEPs.
-  ctx_.lm.fold_overlay_constants(fold_ov);
+  passes::fold_overlay_constants(*mod_, ctx_.arch, fold_ov);
   promote_all_arenas(/*allow_create_new=*/false);
 
   // Attach pointer-induction loops and (when enabled) dynamic arena-derived `addrspace(1)` accesses
@@ -205,11 +207,11 @@ void ConcolicPostOptimizer::run_full() {
 
   // Promote any remaining constant `addrspace(1)` accesses into still-live arenas and
   // fold Constant `OverlayMap` loads (never recreating an already-scalarized zero-init arena).
-  ctx_.lm.fold_overlay_constants(fold_ov);
+  passes::fold_overlay_constants(*mod_, ctx_.arch, fold_ov);
   promote_all_arenas(/*allow_create_new=*/false);
 
   // Round 2: SROA on `%vmctx` & `%karyo_cstack` + byte-granular forwarding + GVN + DSE + MBA.
-  ctx_.lm.forward_alloca_loads();
+  passes::forward_alloca_loads(*mod_);
   std::string r2 =
       "sroa,early-cse,gvn,partial_reg_cleanup,instcombine,mba_simplify,branch_cond_prop,finite_set_prop,"
       "simplifycfg,dse,adce,simplifycfg";
@@ -217,7 +219,7 @@ void ConcolicPostOptimizer::run_full() {
     r2 += ",cobra_mba,instcombine";
   }
   ctx_.lm.run_passes(r2, &fold_ov);
-  ctx_.lm.fold_overlay_constants(fold_ov);
+  passes::fold_overlay_constants(*mod_, ctx_.arch, fold_ov);
 
   // Remap external-call stack sync helpers & materialize compact local stack frame if needed.
   remap_ext_stack_helpers_and_frame();
@@ -230,14 +232,14 @@ void ConcolicPostOptimizer::run_full() {
           : ctx_.opts.opt_pipeline;
   ctx_.lm.run_passes(round3_pipe, &fold_ov);
   bool byte_changed = scalarize_small_byte_allocas(*fn_);
-  byte_changed |= (ctx_.lm.forward_alloca_loads() > 0);
+  byte_changed |= (passes::forward_alloca_loads(*mod_) > 0);
   if (byte_changed) {
     ctx_.lm.run_passes(round3_pipe, &fold_ov);
   }
   if (resolve_folded_constant_indirect_calls()) {
     ctx_.lm.run_passes("dce,adce,simplifycfg", &fold_ov);
   }
-  if (ctx_.lm.localize_stack_frame() > 0) {
+  if (passes::localize_stack_frame(*mod_, ctx_.arch) > 0) {
     ctx_.lm.run_passes("function(instcombine<no-verify-fixpoint>,dce,adce)", &fold_ov);
   }
   // Drop `!karyo.local_frame` from pure scalar functions that neither materialized a frame
@@ -375,7 +377,7 @@ void ConcolicPostOptimizer::remap_ext_stack_helpers_and_frame() {
          llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, cand_lo)),
          llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, cand_hi)), llvm::MDString::get(*lctx_, "")}));
   }
-  ctx_.lm.localize_stack_frame();
+  passes::localize_stack_frame(*mod_, ctx_.arch);
 
   // 3. Prune unused declarations.
   std::vector<llvm::Function*> dead_decls;

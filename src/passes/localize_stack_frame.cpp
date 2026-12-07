@@ -1,5 +1,7 @@
 #include "pass_utils.hpp"
 
+#include <karyo/llvm_passes.hpp>
+
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -21,7 +23,7 @@ namespace karyo {
 
 namespace passes {
 
-uint32_t localize_stack_frame_in_module(llvm::Module& mod, Arch arch) {
+uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
   auto* nmd = mod.getNamedMetadata("karyo.local_frame");
   if (!nmd || nmd->getNumOperands() == 0) return 0;
   auto* md = nmd->getOperand(0);
@@ -377,10 +379,5 @@ uint32_t localize_stack_frame_in_module(llvm::Module& mod, Arch arch) {
 }
 
 }  // namespace passes
-
-uint32_t LiftedModule::localize_stack_frame() {
-  if (!mod_) return 0;
-  return passes::localize_stack_frame_in_module(*mod_, arch_);
-}
 
 }  // namespace karyo

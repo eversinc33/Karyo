@@ -1,4 +1,4 @@
-#include <karyo/llvm_lifter.hpp>
+#include <karyo/llvm_passes.hpp>
 
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -14,9 +14,9 @@
 #include <unordered_set>
 #include <vector>
 
-namespace karyo {
+namespace karyo::passes {
 
-uint32_t LiftedModule::cleanup_partial_regs() {
+uint32_t cleanup_partial_regs(llvm::Module& mod) {
   using namespace llvm::PatternMatch;
   uint32_t simplified = 0;
 
@@ -28,7 +28,7 @@ uint32_t LiftedModule::cleanup_partial_regs() {
     }
   };
 
-  for (auto& F : *mod_) {
+  for (auto& F : mod) {
     if (F.isDeclaration()) continue;
     for (auto& BB : F) {
       for (auto& I : BB) {
@@ -104,7 +104,7 @@ uint32_t LiftedModule::cleanup_partial_regs() {
   return simplified;
 }
 
-uint32_t LiftedModule::cleanup_split_phis() {
+uint32_t cleanup_split_phis(llvm::Module& mod) {
   constexpr uint64_t kLow32Mask = 0xFFFFFFFFULL;
   constexpr uint64_t kHigh32Mask = 0xFFFFFFFF00000000ULL;  // KARYO-ALLOW: high 32-bit lane bitmask
   constexpr size_t kMaxClosedPhiSet = 64;
@@ -385,7 +385,7 @@ uint32_t LiftedModule::cleanup_split_phis() {
   };
 
   uint32_t total = 0;
-  for (auto& F : *mod_) {
+  for (auto& F : mod) {
     if (F.isDeclaration()) continue;
     llvm::DominatorTree DT(F);
     bool progress = true;
@@ -402,4 +402,4 @@ uint32_t LiftedModule::cleanup_split_phis() {
   return total;
 }
 
-}  // namespace karyo
+}  // namespace karyo::passes

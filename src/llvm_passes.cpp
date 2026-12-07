@@ -24,18 +24,23 @@ std::string trim(const std::string& s) {
 
 }  // namespace
 
-uint32_t LiftedModule::simplify_mba_cobra(bool verify_z3, uint32_t max_vars, uint32_t min_ast_size,
-                                          uint32_t total_timeout_ms, uint32_t max_exprs) {
-  return CoBRAEngine::simplify_module(*this, verify_z3, max_vars, min_ast_size, total_timeout_ms, max_exprs);
+namespace passes {
+
+uint32_t simplify_mba_cobra(LiftedModule& lm, bool verify_z3, uint32_t max_vars, uint32_t min_ast_size,
+                            uint32_t total_timeout_ms, uint32_t max_exprs) {
+  return CoBRAEngine::simplify_module(lm, verify_z3, max_vars, min_ast_size, total_timeout_ms, max_exprs);
 }
 
-uint32_t LiftedModule::fold_opaque_predicates(const OverlayMap* overlay, uint32_t timeout_ms) {
-  return Z3Engine::fold_opaque_predicates(*this, overlay, timeout_ms);
+uint32_t fold_opaque_predicates(LiftedModule& lm, const OverlayMap* overlay, uint32_t timeout_ms) {
+  return Z3Engine::fold_opaque_predicates(lm, overlay, timeout_ms);
 }
 
-uint32_t LiftedModule::resolve_indirect_branches(const OverlayMap* overlay, uint32_t max_targets, uint32_t timeout_ms) {
-  return Z3Engine::resolve_in_module_indirect_branches(*this, overlay, max_targets, timeout_ms);
+uint32_t resolve_indirect_branches(LiftedModule& lm, const OverlayMap* overlay, uint32_t max_targets,
+                                   uint32_t timeout_ms) {
+  return Z3Engine::resolve_in_module_indirect_branches(lm, overlay, max_targets, timeout_ms);
 }
+
+}  // namespace passes
 
 IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap* overlay) {
   if (pipeline.empty()) return metrics();

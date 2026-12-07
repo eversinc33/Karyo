@@ -1,6 +1,6 @@
 #include "pass_utils.hpp"
 
-#include <karyo/llvm_lifter.hpp>
+#include <karyo/llvm_passes.hpp>
 
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
@@ -24,16 +24,11 @@
 #include <unordered_set>
 #include <vector>
 
-namespace karyo {
+namespace karyo::passes {
 
-using passes::extract_const_target_va;
-using passes::kLocalAS;
-using passes::kTargetAS;
-using passes::TargetWriteSummary;
-
-std::vector<DispatcherInfo> LiftedModule::find_dispatchers() const {
+std::vector<DispatcherInfo> find_dispatchers(const llvm::Module& mod) {
   std::vector<DispatcherInfo> results;
-  for (const auto& F : *mod_) {
+  for (const auto& F : mod) {
     if (F.isDeclaration()) continue;
     for (const auto& BB : F) {
       for (const auto& phi : BB.phis()) {
@@ -52,8 +47,9 @@ std::vector<DispatcherInfo> LiftedModule::find_dispatchers() const {
   return results;
 }
 
-uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const OverlayMap* overlay) {
+uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOptions& opts, const OverlayMap* overlay) {
   uint32_t total_bypassed = 0;
+  llvm::LLVMContext& ctx = mod.getContext();
 
   // Hoist PassBuilder + analysis managers once so repeated specialization iterations
   // reuse the parsed cleanup pipeline instead of rebuilding LLVM pass infrastructure.
@@ -73,7 +69,7 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
     llvm::consumeError(std::move(err));
   }
 
-  for (auto& F : *mod_) {
+  for (auto& F : mod) {
     if (F.isDeclaration()) continue;
     uint32_t bb_idx = 0;
     for (auto& BB : F) {
@@ -194,8 +190,8 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
     };
 
     auto resolve_target_ptr_va = [&](llvm::Value* ptr) -> std::optional<VA> {
-      auto mask_va = [this](uint64_t v) -> VA { return (arch_ == Arch::X86) ? (v & 0xFFFFFFFFULL) : v; };
-      if (auto va = extract_const_target_va(ptr, arch_)) return va;
+      auto mask_va = [arch](uint64_t v) -> VA { return (arch == Arch::X86) ? (v & 0xFFFFFFFFULL) : v; };
+      if (auto va = extract_const_target_va(ptr, arch)) return va;
       if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr)) {
         if (auto v = get_val(itp->getOperand(0))) return mask_va(v->getZExtValue());
       }
@@ -383,7 +379,7 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
       if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(term)) {
         auto cond = get_val(sw->getCondition());
         if (!cond) return cur == disp_bb ? nullptr : cur;
-        auto* ci = llvm::ConstantInt::get(*ctx_, *cond);
+        auto* ci = llvm::ConstantInt::get(ctx, *cond);
         auto case_it = sw->findCaseValue(ci);
         llvm::BasicBlock* next = (case_it == sw->case_default()) ? sw->getDefaultDest() : case_it->getCaseSuccessor();
         if (next == disp_bb) return nullptr;
@@ -598,7 +594,7 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
     return convert(expr);
   };
 
-  for (auto& F : *mod_) {
+  for (auto& F : mod) {
     if (F.isDeclaration()) continue;
 
     bool fn_changed = true;
@@ -625,7 +621,7 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
         }
       }
 
-      const TargetWriteSummary target_writes = TargetWriteSummary::collect(F, arch_);
+      const TargetWriteSummary target_writes = TargetWriteSummary::collect(F, arch);
 
       llvm::BasicBlock* found_disp = nullptr;
       llvm::PHINode* found_phi = nullptr;
@@ -795,7 +791,11 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
         }
 
         llvm::EliminateUnreachableBlocks(F);
-        run_passes("mem2reg,simplifycfg,instcombine,adce");
+        MAM.clear();
+        FAM.clear();
+        LAM.clear();
+        CGAM.clear();
+        cleanup_mpm.run(mod, MAM);
         fn_changed = true;
         continue;
       }
@@ -902,10 +902,10 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
                 B.CreateBr(dn->leaf_target);
                 return;
               }
-              llvm::BasicBlock* t_bb = dn->true_br->leaf_target ? dn->true_br->leaf_target
-                                                                : llvm::BasicBlock::Create(*ctx_, "spec.true", &F);
+              llvm::BasicBlock* t_bb =
+                  dn->true_br->leaf_target ? dn->true_br->leaf_target : llvm::BasicBlock::Create(ctx, "spec.true", &F);
               llvm::BasicBlock* f_bb = dn->false_br->leaf_target ? dn->false_br->leaf_target
-                                                                 : llvm::BasicBlock::Create(*ctx_, "spec.false", &F);
+                                                                 : llvm::BasicBlock::Create(ctx, "spec.false", &F);
               llvm::IRBuilder<> B(cur_bb);
               B.CreateCondBr(dn->cond, t_bb, f_bb);
               if (!dn->true_br->leaf_target) emit_decision(t_bb, dn->true_br);
@@ -921,11 +921,11 @@ uint32_t LiftedModule::specialize_paths(const PathSpecializeOptions& opts, const
       FAM.clear();
       LAM.clear();
       CGAM.clear();
-      cleanup_mpm.run(*mod_, MAM);
+      cleanup_mpm.run(mod, MAM);
     }
   }
 
   return total_bypassed;
 }
 
-}  // namespace karyo
+}  // namespace karyo::passes

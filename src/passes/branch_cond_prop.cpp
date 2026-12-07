@@ -1,4 +1,4 @@
-#include <karyo/llvm_lifter.hpp>
+#include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/PostOrderIterator.h>
@@ -375,18 +375,22 @@ uint32_t propagate_dominating_bools(llvm::Function& F, llvm::DominatorTree& DT, 
 
 }  // namespace
 
-uint32_t LiftedModule::propagate_branch_conditions() {
-  if (!mod_) return 0;
+namespace passes {
+
+uint32_t propagate_branch_conditions(llvm::Module& mod) {
   uint32_t total = 0;
-  const llvm::DataLayout& dl = mod_->getDataLayout();
-  for (auto& F : *mod_) {
+  llvm::LLVMContext& ctx = mod.getContext();
+  const llvm::DataLayout& dl = mod.getDataLayout();
+  for (auto& F : mod) {
     if (F.isDeclaration() || F.empty()) continue;
-    total += lower_select_tree_switches(F, *ctx_);
+    total += lower_select_tree_switches(F, ctx);
     llvm::DominatorTree DT(F);
     total += sink_pure_to_single_pred_succ(F, DT);
     total += propagate_dominating_bools(F, DT, dl);
   }
   return total;
 }
+
+}  // namespace passes
 
 }  // namespace karyo

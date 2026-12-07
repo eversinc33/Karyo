@@ -1,4 +1,4 @@
-#include <karyo/llvm_lifter.hpp>
+#include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
@@ -294,15 +294,18 @@ uint32_t fold_finite_set_constants(llvm::Function& F) {
 
 }  // namespace
 
-uint32_t LiftedModule::propagate_finite_sets() {
-  if (!mod_) return 0;
+namespace passes {
+
+uint32_t propagate_finite_sets(llvm::Module& mod) {
   uint32_t total = 0;
-  for (auto& F : *mod_) {
+  for (auto& F : mod) {
     if (!F.isDeclaration()) {
       total += fold_finite_set_constants(F);
     }
   }
   return total;
 }
+
+}  // namespace passes
 
 }  // namespace karyo

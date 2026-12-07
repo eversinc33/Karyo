@@ -104,7 +104,7 @@ Karyo bridges the gap between static disassemblers (GUI-first, brittle under hea
 
 ### 4.4 LLVM Deobfuscation Pass Helpers & Composable VM Analysis
 
-All 13 Karyo passes are registered as native LLVM New PassManager `PassInfoMixin` module passes (`include/karyo/llvm_passes.hpp`), supporting arbitrary composition with nested LLVM pass pipelines (e.g. `stack_promote,function(mem2reg,instcombine),mba_simplify,branch_cond_prop,finite_set_prop,default<O2>`).
+All 13 Karyo passes are implemented as standalone `karyo::passes::*` transforms operating directly on `llvm::Module&` (decoupled from `LiftedModule`) and registered as native LLVM New PassManager `PassInfoMixin` module passes (`include/karyo/llvm_passes.hpp`), supporting arbitrary composition with nested LLVM pass pipelines (e.g. `stack_promote,function(mem2reg,instcombine),mba_simplify,branch_cond_prop,finite_set_prop,default<O2>`).
 
 | Pass / Helper | Purpose |
 | :--- | :--- |

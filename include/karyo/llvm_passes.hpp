@@ -5,14 +5,77 @@
 #include <llvm/IR/PassManager.h>
 #include <llvm/Passes/PassBuilder.h>
 
+#include <cstdint>
+#include <string>
+#include <vector>
+
 namespace karyo {
 
+namespace passes {
+
+/// Replaces `addrspace(1)` loads from constant addresses backed by `overlay` with `ConstantInt`s.
+uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay);
+
+/// Promotes constant-offset RSP/ESP (`karyo_stack`) accesses from `addrspace(1)` to `addrspace(0)`.
+uint32_t promote_stack(llvm::Module& mod, Arch arch);
+
+/// Promotes target-memory (`addrspace(1)`) loads/stores within `[base_va, base_va + size)` into a local alloca.
+uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t size,
+                              const std::string& alloca_name = "karyo_arena", bool zero_init = false);
+
+inline uint32_t promote_vm_context(llvm::Module& mod, Arch arch, VA ctx_base_va, uint32_t ctx_size = 256) {
+  return promote_memory_arena(mod, arch, ctx_base_va, ctx_size, "karyo_vm_ctx", /*zero_init=*/false);
+}
+
+/// Sound escape-aware intra-block byte-granular store-to-load forwarding for non-escaping allocas.
+uint32_t forward_alloca_loads(llvm::Module& mod);
+
+/// Rewrites surviving synthetic concolic stack VAs (recorded in `!karyo.local_frame`)
+/// and frame-derived `addrspace(1)` accesses onto a local `addrspace(0)` stack frame alloca.
+uint32_t localize_stack_frame(llvm::Module& mod, Arch arch);
+
+/// Simplifies redundant x86 partial-register bitmask insert/extract chains (`AL`/`AX`/`EAX`).
+uint32_t cleanup_partial_regs(llvm::Module& mod);
+
+/// Collapses split 32/64-bit masked PHIs & Selects left behind after SROA on partial-register writes.
+uint32_t cleanup_split_phis(llvm::Module& mod);
+
+/// Discovers control-flow-flattening dispatcher hubs (high fan-in state PHIs + switches).
+std::vector<DispatcherInfo> find_dispatchers(const llvm::Module& mod);
+
+/// Specializes execution paths across flattened dispatchers and restores valid SSA dominance.
+uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOptions& opts = {},
+                          const OverlayMap* overlay = nullptr);
+
+/// CFG-preserving algebraic peepholes collapsing linear, disjoint-mask, odd-affine, and select-linear MBAs.
+uint32_t simplify_mba(llvm::Module& mod);
+
+/// Lowers switches on pure select trees of constants into branch trees, sinks pure single-successor
+/// chains, and propagates dominating `{0, 1}` branch/switch conditions & correlated selects.
+uint32_t propagate_branch_conditions(llvm::Module& mod);
+
+/// Runs bounded finite-set (<= 8 constants) forward lattice propagation across PHIs, selects,
+/// casts, arithmetic, and comparisons to fold multi-constant invariants.
+uint32_t propagate_finite_sets(llvm::Module& mod);
+
+/// Runs Trail of Bits' CoBRA 36-pass MBA solver across all functions in `lm`.
+uint32_t simplify_mba_cobra(LiftedModule& lm, bool verify_z3 = true, uint32_t max_vars = 16, uint32_t min_ast_size = 3,
+                            uint32_t total_timeout_ms = 0, uint32_t max_exprs = 0);
+
+/// Folds provably constant conditional branches into unconditional jumps via Z3.
+uint32_t fold_opaque_predicates(LiftedModule& lm, const OverlayMap* overlay = nullptr, uint32_t timeout_ms = 1000);
+
+/// Converts `@karyo.jump_indirect` calls whose enumerated Z3 targets exist in `lm` into `SwitchInst`s.
+uint32_t resolve_indirect_branches(LiftedModule& lm, const OverlayMap* overlay = nullptr, uint32_t max_targets = 32,
+                                   uint32_t timeout_ms = 1500);
+
+}  // namespace passes
+
 struct OverlayFoldPass : llvm::PassInfoMixin<OverlayFoldPass> {
-  LiftedModule* lm = nullptr;
+  Arch arch = Arch::X86_64;
   const OverlayMap* overlay = nullptr;
-  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || !overlay) return llvm::PreservedAnalyses::all();
-    if (lm->fold_overlay_constants(*overlay) == 0) return llvm::PreservedAnalyses::all();
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (!overlay || passes::fold_overlay_constants(mod, arch, *overlay) == 0) return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -20,9 +83,9 @@ struct OverlayFoldPass : llvm::PassInfoMixin<OverlayFoldPass> {
 };
 
 struct StackPromotePass : llvm::PassInfoMixin<StackPromotePass> {
-  LiftedModule* lm = nullptr;
-  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || lm->promote_stack() == 0) return llvm::PreservedAnalyses::all();
+  Arch arch = Arch::X86_64;
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::promote_stack(mod, arch) == 0) return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -30,9 +93,8 @@ struct StackPromotePass : llvm::PassInfoMixin<StackPromotePass> {
 };
 
 struct PartialRegCleanupPass : llvm::PassInfoMixin<PartialRegCleanupPass> {
-  LiftedModule* lm = nullptr;
-  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || lm->cleanup_partial_regs() == 0) return llvm::PreservedAnalyses::all();
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::cleanup_partial_regs(mod) == 0) return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -40,18 +102,17 @@ struct PartialRegCleanupPass : llvm::PassInfoMixin<PartialRegCleanupPass> {
 };
 
 struct PathSpecializePass : llvm::PassInfoMixin<PathSpecializePass> {
-  LiftedModule* lm = nullptr;
+  Arch arch = Arch::X86_64;
   const OverlayMap* overlay = nullptr;
-  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || lm->specialize_paths({}, overlay) == 0) return llvm::PreservedAnalyses::all();
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::specialize_paths(mod, arch, {}, overlay) == 0) return llvm::PreservedAnalyses::all();
     return llvm::PreservedAnalyses::none();
   }
 };
 
 struct MBASimplifyPass : llvm::PassInfoMixin<MBASimplifyPass> {
-  LiftedModule* lm = nullptr;
-  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || lm->simplify_mba() == 0) return llvm::PreservedAnalyses::all();
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::simplify_mba(mod) == 0) return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -59,17 +120,15 @@ struct MBASimplifyPass : llvm::PassInfoMixin<MBASimplifyPass> {
 };
 
 struct BranchCondPropPass : llvm::PassInfoMixin<BranchCondPropPass> {
-  LiftedModule* lm = nullptr;
-  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || lm->propagate_branch_conditions() == 0) return llvm::PreservedAnalyses::all();
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::propagate_branch_conditions(mod) == 0) return llvm::PreservedAnalyses::all();
     return llvm::PreservedAnalyses::none();
   }
 };
 
 struct FiniteSetPropPass : llvm::PassInfoMixin<FiniteSetPropPass> {
-  LiftedModule* lm = nullptr;
-  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || lm->propagate_finite_sets() == 0) return llvm::PreservedAnalyses::all();
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::propagate_finite_sets(mod) == 0) return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -80,7 +139,7 @@ struct CoBRAMBAPass : llvm::PassInfoMixin<CoBRAMBAPass> {
   LiftedModule* lm = nullptr;
   bool verify_z3 = true;
   llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || lm->simplify_mba_cobra(verify_z3) == 0) return llvm::PreservedAnalyses::all();
+    if (!lm || passes::simplify_mba_cobra(*lm, verify_z3) == 0) return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -91,7 +150,7 @@ struct Z3OpaquePredPass : llvm::PassInfoMixin<Z3OpaquePredPass> {
   LiftedModule* lm = nullptr;
   const OverlayMap* overlay = nullptr;
   llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || lm->fold_opaque_predicates(overlay) == 0) return llvm::PreservedAnalyses::all();
+    if (!lm || passes::fold_opaque_predicates(*lm, overlay) == 0) return llvm::PreservedAnalyses::all();
     return llvm::PreservedAnalyses::none();
   }
 };
@@ -100,15 +159,14 @@ struct Z3IndirectBrPass : llvm::PassInfoMixin<Z3IndirectBrPass> {
   LiftedModule* lm = nullptr;
   const OverlayMap* overlay = nullptr;
   llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || lm->resolve_indirect_branches(overlay) == 0) return llvm::PreservedAnalyses::all();
+    if (!lm || passes::resolve_indirect_branches(*lm, overlay) == 0) return llvm::PreservedAnalyses::all();
     return llvm::PreservedAnalyses::none();
   }
 };
 
 struct CleanupSplitPhisPass : llvm::PassInfoMixin<CleanupSplitPhisPass> {
-  LiftedModule* lm = nullptr;
-  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || lm->cleanup_split_phis() == 0) return llvm::PreservedAnalyses::all();
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::cleanup_split_phis(mod) == 0) return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -116,9 +174,8 @@ struct CleanupSplitPhisPass : llvm::PassInfoMixin<CleanupSplitPhisPass> {
 };
 
 struct ForwardAllocaLoadsPass : llvm::PassInfoMixin<ForwardAllocaLoadsPass> {
-  LiftedModule* lm = nullptr;
-  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || lm->forward_alloca_loads() == 0) return llvm::PreservedAnalyses::all();
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::forward_alloca_loads(mod) == 0) return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -126,9 +183,9 @@ struct ForwardAllocaLoadsPass : llvm::PassInfoMixin<ForwardAllocaLoadsPass> {
 };
 
 struct LocalizeStackFramePass : llvm::PassInfoMixin<LocalizeStackFramePass> {
-  LiftedModule* lm = nullptr;
-  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || lm->localize_stack_frame() == 0) return llvm::PreservedAnalyses::all();
+  Arch arch = Arch::X86_64;
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::localize_stack_frame(mod, arch) == 0) return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -148,34 +205,35 @@ inline bool is_karyo_pass_name(llvm::StringRef name) {
 /// with standard LLVM NewPM pipelines and share cached `ModuleAnalysisManager`/`FunctionAnalysisManager`
 /// analyses.
 inline void register_karyo_passes(llvm::PassBuilder& pb, LiftedModule& lm, const OverlayMap* overlay = nullptr) {
-  pb.registerPipelineParsingCallback([&lm, overlay](llvm::StringRef name, llvm::ModulePassManager& mpm,
-                                                    llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
+  Arch arch = lm.arch();
+  pb.registerPipelineParsingCallback([&lm, arch, overlay](llvm::StringRef name, llvm::ModulePassManager& mpm,
+                                                          llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
     if (name == "overlay_fold") {
-      mpm.addPass(OverlayFoldPass{{}, &lm, overlay});
+      mpm.addPass(OverlayFoldPass{{}, arch, overlay});
       return true;
     }
     if (name == "stack_promote") {
-      mpm.addPass(StackPromotePass{{}, &lm});
+      mpm.addPass(StackPromotePass{{}, arch});
       return true;
     }
     if (name == "partial_reg_cleanup") {
-      mpm.addPass(PartialRegCleanupPass{{}, &lm});
+      mpm.addPass(PartialRegCleanupPass{});
       return true;
     }
     if (name == "path_specialize") {
-      mpm.addPass(PathSpecializePass{{}, &lm, overlay});
+      mpm.addPass(PathSpecializePass{{}, arch, overlay});
       return true;
     }
     if (name == "mba_simplify") {
-      mpm.addPass(MBASimplifyPass{{}, &lm});
+      mpm.addPass(MBASimplifyPass{});
       return true;
     }
     if (name == "branch_cond_prop") {
-      mpm.addPass(BranchCondPropPass{{}, &lm});
+      mpm.addPass(BranchCondPropPass{});
       return true;
     }
     if (name == "finite_set_prop") {
-      mpm.addPass(FiniteSetPropPass{{}, &lm});
+      mpm.addPass(FiniteSetPropPass{});
       return true;
     }
     if (name == "cobra_mba" || name == "cobra-simplify") {
@@ -191,15 +249,15 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, LiftedModule& lm, const
       return true;
     }
     if (name == "cleanup_split_phis") {
-      mpm.addPass(CleanupSplitPhisPass{{}, &lm});
+      mpm.addPass(CleanupSplitPhisPass{});
       return true;
     }
     if (name == "forward_alloca_loads") {
-      mpm.addPass(ForwardAllocaLoadsPass{{}, &lm});
+      mpm.addPass(ForwardAllocaLoadsPass{});
       return true;
     }
     if (name == "localize_stack_frame") {
-      mpm.addPass(LocalizeStackFramePass{{}, &lm});
+      mpm.addPass(LocalizeStackFramePass{{}, arch});
       return true;
     }
     return false;

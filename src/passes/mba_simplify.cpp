@@ -1,4 +1,4 @@
-#include <karyo/llvm_lifter.hpp>
+#include <karyo/llvm_passes.hpp>
 
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
@@ -595,10 +595,12 @@ llvm::Value* try_simplify_add_sub_linear(llvm::Instruction* I, const llvm::DataL
 
 }  // namespace
 
-uint32_t LiftedModule::simplify_mba() {
-  if (!mod_) return 0;
+namespace passes {
+
+uint32_t simplify_mba(llvm::Module& mod) {
   uint32_t total = 0;
-  const llvm::DataLayout& dl = mod_->getDataLayout();
+  llvm::LLVMContext& ctx = mod.getContext();
+  const llvm::DataLayout& dl = mod.getDataLayout();
 
   std::deque<llvm::Instruction*> worklist;
   std::unordered_set<llvm::Instruction*> in_wl;
@@ -619,7 +621,7 @@ uint32_t LiftedModule::simplify_mba() {
     }
   };
 
-  for (auto& F : *mod_) {
+  for (auto& F : mod) {
     if (F.isDeclaration()) continue;
     for (auto& BB : F) {
       for (auto& I : BB) {
@@ -641,7 +643,7 @@ uint32_t LiftedModule::simplify_mba() {
         sw->setCondition(x);
         for (auto& ci : sw->cases()) {
           llvm::APInt new_c = (ci.getCaseValue()->getValue() - b) * inv_a;
-          ci.setValue(llvm::ConstantInt::get(*ctx_, new_c));
+          ci.setValue(llvm::ConstantInt::get(ctx, new_c));
         }
         push_inst(sw);
         ++total;
@@ -667,5 +669,7 @@ uint32_t LiftedModule::simplify_mba() {
 
   return total;
 }
+
+}  // namespace passes
 
 }  // namespace karyo

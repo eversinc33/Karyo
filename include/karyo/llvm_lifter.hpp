@@ -100,83 +100,8 @@ class LiftedModule {
   static std::unique_ptr<LiftedModule> from_bitcode(const std::vector<uint8_t>& bc, Arch arch, VA entry_va = 0);
   static std::unique_ptr<LiftedModule> from_ir(const std::string& ir_text, Arch arch, VA entry_va = 0);
 
-  /// Runs a custom Karyo OverlayConstantFoldPass: replaces addrspace(1) loads
-  /// from constant addresses backed by `overlay` with LLVM ConstantInts.
-  /// Returns the number of loads folded.
-  uint32_t fold_overlay_constants(const OverlayMap& overlay);
-
-  /// Runs Karyo's StackPromotionPass: promotes constant-offset RSP/ESP (karyo_stack)
-  /// loads and stores from addrspace(1) into addrspace(0) inbounds GEPs so SROA/mem2reg
-  /// lift stack spills and push/pop obfuscation into pure SSA registers.
-  /// Returns the number of memory operations promoted.
-  uint32_t promote_stack();
-
-  /// Runs Karyo's PartialRegCleanupPass: simplifies redundant x86 partial-register
-  /// bitmask insert/extract chains (`AL`/`AX`/`EAX` overwrites and narrow truncations).
-  /// Returns the number of instructions simplified.
-  uint32_t cleanup_partial_regs();
-
-  /// Runs Karyo's CFFUnflattenPass: detects control-flow flattening dispatchers
-  /// (SwitchInst or cascading ICmp chains driven by state PHIs), redirects constant
-  /// and conditional (`select`) state transitions directly to target case blocks,
-  /// and restores valid SSA dominance.
-  /// Returns the number of flattened dispatcher edges bypassed.
-  std::vector<DispatcherInfo> find_dispatchers() const;
-  uint32_t specialize_paths(const PathSpecializeOptions& opts = {}, const OverlayMap* overlay = nullptr);
-
-  /// Runs Karyo's algebraic MBA simplification pass (collapses linear MBA identities
-  /// that stock LLVM InstCombine/-O2 misses, e.g. `(x^y) + 2*(x&y) -> x+y`).
-  /// Returns the number of expressions simplified.
-  /// Collapses linear, disjoint-OR/XOR, odd-affine, and masked Mixed Boolean-Arithmetic identities.
-  uint32_t simplify_mba();
-
-  /// Lowers switches on pure select trees of constants into branch trees, sinks pure
-  /// single-successor chains, and propagates dominating `{0, 1}` branch conditions & selects.
-  uint32_t propagate_branch_conditions();
-
-  /// Runs bounded finite-set (<= 8 constants) forward lattice propagation across PHIs, selects,
-  /// casts, arithmetic, and comparisons to fold multi-constant invariants.
-  uint32_t propagate_finite_sets();
-
-  /// Runs Trail of Bits' CoBRA 36-pass MBA solver across all functions in the module
-  /// (handling linear, semilinear/constant-masked, polynomial, mixed-product, and narrowed
-  /// `trunc` MBAs), optionally gated by per-expression Z3 equivalence proof.
-  uint32_t simplify_mba_cobra(bool verify_z3 = true, uint32_t max_vars = 16, uint32_t min_ast_size = 3,
-                              uint32_t total_timeout_ms = 0, uint32_t max_exprs = 0);
-
-  /// Runs Karyo's Z3-backed OpaquePredicatePass: folds provably constant conditional
-  /// branches into unconditional jumps under exact path constraints.
-  uint32_t fold_opaque_predicates(const OverlayMap* overlay = nullptr, uint32_t timeout_ms = 1000);
-
-  /// Runs Karyo's Z3-backed in-module IndirectBranchResolvePass: converts `@karyo.jump_indirect`
-  /// calls whose enumerated targets exist in this module into LLVM `SwitchInst`s.
-  uint32_t resolve_indirect_branches(const OverlayMap* overlay = nullptr, uint32_t max_targets = 32,
-                                     uint32_t timeout_ms = 1500);
-
-  /// Promotes target-memory (`addrspace(1)`) loads and stores within `[base_va, base_va + size)`
-  /// into a local `addrspace(0)` byte-array alloca named `alloca_name` so `SROA`/`mem2reg`
-  /// scalarize virtual registers, scratch pools, or custom stacks into SSA values.
-  /// When `zero_init` is true, emits an entry-block `llvm.memset` to zero; otherwise leaves
-  /// uninitialized slots symbolic/undef (or seeded from `init_overlay` if provided).
-  uint32_t promote_memory_arena(VA base_va, uint32_t size, const std::string& alloca_name = "karyo_arena",
-                                bool zero_init = false);
-
-  uint32_t promote_vm_context(VA ctx_base_va, uint32_t ctx_size = 256) {
-    return promote_memory_arena(ctx_base_va, ctx_size, "karyo_vm_ctx", /*zero_init=*/false);
-  }
-
-  /// Collapses split 32/64-bit masked PHIs & Selects left behind after SROA on x86-64 partial-register writes.
-  uint32_t cleanup_split_phis();
-
-  /// Sound intra-block byte-granular store-to-load forwarding for non-escaping allocas.
-  uint32_t forward_alloca_loads();
-
-  /// Rewrites surviving synthetic concolic stack VAs (recorded in `!karyo.local_frame`)
-  /// and frame-derived `addrspace(1)` accesses onto a local `addrspace(0)` stack frame alloca.
-  uint32_t localize_stack_frame();
-
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
-  /// Also recognizes Karyo helper pass names:
+  /// Also recognizes Karyo helper pass names registered in `include/karyo/llvm_passes.hpp`:
   ///   "overlay_fold", "stack_promote", "partial_reg_cleanup", "path_specialize",
   ///   "mba_simplify", "branch_cond_prop", "finite_set_prop", "cobra_mba",
   ///   "z3_opaque_pred", "z3_indirect_br", "cleanup_split_phis", "forward_alloca_loads",
