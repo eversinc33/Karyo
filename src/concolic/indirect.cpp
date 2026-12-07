@@ -424,6 +424,20 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
     }
     if (new_vas.empty()) continue;
 
+    auto emit_forced_case = [&](const std::string& base_nm, const NodeKey& fnk, const ConcolicState& base_st,
+                                bool is_call_x, VA tgt_va) -> llvm::BasicBlock* {
+      llvm::BasicBlock* case_bb =
+          llvm::BasicBlock::Create(*ctx_, base_nm + ".fcase_" + std::to_string(tgt_va), out_fn_);
+      node_fork_bbs_[fnk].push_back(case_bb);
+      llvm::IRBuilder<> cb(case_bb);
+      SymVal case_sv{llvm::ConstantInt::get(iptr_ty, tgt_va), llvm::APInt(ptr_bits_, tgt_va)};
+      ExecStep cs;
+      cs.dst_bb = case_bb;
+      cs.st = base_st;
+      handle_control_transfer(cs, case_sv, is_call_x, fnk, cb);
+      return case_bb;
+    };
+
     if (sit->second.parent_sw != nullptr) {
       llvm::SwitchInst* sw = sit->second.parent_sw;
       NodeKey fnk = sit->second.from_nk;
@@ -434,15 +448,7 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
         sit->second.forced_cases.insert(v);
       }
       for (VA tgt_va : new_vas) {
-        llvm::BasicBlock* case_bb =
-            llvm::BasicBlock::Create(*ctx_, base_nm + ".fcase_" + std::to_string(tgt_va), out_fn_);
-        node_fork_bbs_[fnk].push_back(case_bb);
-        llvm::IRBuilder<> cb(case_bb);
-        SymVal case_sv{llvm::ConstantInt::get(iptr_ty, tgt_va), llvm::APInt(ptr_bits_, tgt_va)};
-        ExecStep cs;
-        cs.dst_bb = case_bb;
-        cs.st = base_st;
-        handle_control_transfer(cs, case_sv, is_call_x, fnk, cb);
+        llvm::BasicBlock* case_bb = emit_forced_case(base_nm, fnk, base_st, is_call_x, tgt_va);
         sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
       }
       any_expanded = true;
@@ -456,55 +462,13 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
       jcall->eraseFromParent();
 
       std::string base_nm = bb->getName().str();
-      llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, base_nm + ".fswdef", out_fn_);
-      node_fork_bbs_[site.from_nk].push_back(def_bb);
-
-      llvm::IRBuilder<> sb(bb);
-      llvm::SwitchInst* sw = sb.CreateSwitch(target_val, def_bb, new_vas.size());
-
-      {
-        llvm::IRBuilder<> dfb(def_bb);
-        auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
-        uint64_t sid = next_site_id_++;
-        auto* jty = llvm::FunctionType::get(dfb.getVoidTy(), {iptr_ty, iptr_ty, i64_ty}, false);
-        auto jfn = mod_->getOrInsertFunction("karyo.jump_indirect", jty);
-        auto* def_jcall = dfb.CreateCall(
-            jfn, {target_val, llvm::ConstantInt::get(iptr_ty, site.from_nk.addr), llvm::ConstantInt::get(i64_ty, sid)});
-        std::string def_bname = def_bb->getName().str();
-        def_jcall->setMetadata("karyo.site", llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, def_bname)));
-        JumpIndirectSite def_site;
-        def_site.site_id = sid;
-        def_site.call = def_jcall;
-        def_site.target_expr = target_val;
-        def_site.bb = def_bb;
-        def_site.from_nk = site.from_nk;
-        def_site.st = site.st;
-        def_site.is_tail_call = false;
-        def_site.is_call_xfer = site.is_call_xfer;
-        def_site.parent_sw = sw;
-        def_site.base_bb_name = base_nm;
-        def_site.forced_cases.insert(new_vas.begin(), new_vas.end());
-        site_id_to_bname_[sid] = def_bname;
-        indirect_sites_[def_bname] = std::move(def_site);
-
-        ExecStep ds;
-        ds.dst_bb = def_bb;
-        ds.st = site.st;
-        dfb.CreateRet(load_reg_arg(ds, ret_reg_name_.c_str(), dfb));
-      }
-
+      std::vector<std::pair<VA, llvm::BasicBlock*>> cases;
+      cases.reserve(new_vas.size());
       for (VA tgt_va : new_vas) {
-        llvm::BasicBlock* case_bb =
-            llvm::BasicBlock::Create(*ctx_, base_nm + ".fcase_" + std::to_string(tgt_va), out_fn_);
-        node_fork_bbs_[site.from_nk].push_back(case_bb);
-        llvm::IRBuilder<> cb(case_bb);
-        SymVal case_sv{llvm::ConstantInt::get(iptr_ty, tgt_va), llvm::APInt(ptr_bits_, tgt_va)};
-        ExecStep cs;
-        cs.dst_bb = case_bb;
-        cs.st = site.st;
-        handle_control_transfer(cs, case_sv, site.is_call_xfer, site.from_nk, cb);
-        sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
+        cases.emplace_back(tgt_va, emit_forced_case(base_nm, site.from_nk, site.st, site.is_call_xfer, tgt_va));
       }
+      create_open_indirect_switch_from_cases(bb, target_val, site.is_call_xfer, site.from_nk, site.st, cases,
+                                             site.target_kind, site.two_vals);
       any_expanded = true;
     }
   }
@@ -673,49 +637,14 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
         cases.emplace_back(tgt_va, case_bb);
       }
 
-      llvm::IRBuilder<> sb(bb);
       if (closed_cycle) {
         // Expanding a target that actually closes a CFG back-edge creates new loop PHIs
         // even when the loop header's concolic state is already widened. Keep an open default
         // `@karyo.jump_indirect` so loop-exit targets exposed by the new PHIs are not sealed off.
-        auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
-        llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, base_nm + ".fswdef", out_fn_);
-        node_fork_bbs_[site.from_nk].push_back(def_bb);
-        llvm::SwitchInst* sw = sb.CreateSwitch(target_val, def_bb, cases.size());
-        for (const auto& [tgt_va, case_bb] : cases) {
-          sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
-        }
-
-        llvm::IRBuilder<> dfb(def_bb);
-        uint64_t sid = next_site_id_++;
-        auto* jty = llvm::FunctionType::get(llvm::Type::getVoidTy(*ctx_), {iptr_ty, iptr_ty, i64_ty}, false);
-        auto jfn = mod_->getOrInsertFunction("karyo.jump_indirect", jty);
-        auto* def_jcall = dfb.CreateCall(
-            jfn, {target_val, llvm::ConstantInt::get(iptr_ty, site.from_nk.addr), llvm::ConstantInt::get(i64_ty, sid)});
-        std::string def_bname = def_bb->getName().str();
-        def_jcall->setMetadata("karyo.site", llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, def_bname)));
-
-        JumpIndirectSite def_site;
-        def_site.site_id = sid;
-        def_site.call = def_jcall;
-        def_site.target_expr = target_val;
-        def_site.bb = def_bb;
-        def_site.from_nk = site.from_nk;
-        def_site.st = site.st;
-        def_site.is_tail_call = false;
-        def_site.is_call_xfer = site.is_call_xfer;
-        def_site.two_vals = site.two_vals;
-        def_site.parent_sw = sw;
-        def_site.base_bb_name = base_nm;
-        def_site.forced_cases.insert(tset.targets.begin(), tset.targets.end());
-        site_id_to_bname_[sid] = def_bname;
-        indirect_sites_[def_bname] = std::move(def_site);
-
-        ExecStep ds;
-        ds.dst_bb = def_bb;
-        ds.st = site.st;
-        dfb.CreateRet(load_reg_arg(ds, ret_reg_name_.c_str(), dfb));
+        create_open_indirect_switch_from_cases(bb, target_val, site.is_call_xfer, site.from_nk, site.st, cases,
+                                               site.target_kind, site.two_vals);
       } else if (cases.size() == 1) {
+        llvm::IRBuilder<> sb(bb);
         sb.CreateBr(cases[0].second);
       } else {
         llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, base_nm + ".swdef", out_fn_);
@@ -723,6 +652,7 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
         llvm::IRBuilder<> dfb(def_bb);
         dfb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
 
+        llvm::IRBuilder<> sb(bb);
         llvm::SwitchInst* sw = sb.CreateSwitch(target_val, def_bb, cases.size());
         for (const auto& [tgt_va, case_bb] : cases) {
           sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);

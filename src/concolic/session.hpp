@@ -152,6 +152,11 @@ class ExplorerSession {
   void emit_external_call(ExecStep& s, const CallEffect& eff, const NodeKey& nk, llvm::IRBuilder<>& ir);
   void emit_indirect_call(ExecStep& s, llvm::Value* target_val, int arity, const NodeKey& nk, llvm::IRBuilder<>& ir,
                           bool is_tail_sentinel = false);
+  llvm::SwitchInst* create_open_indirect_switch_from_cases(
+      llvm::BasicBlock* parent_bb, llvm::Value* target_val, bool is_call, const NodeKey& from_nk,
+      const ConcolicState& st, const std::vector<std::pair<VA, llvm::BasicBlock*>>& cases,
+      const std::string& target_kind = "symbolic",
+      std::optional<std::pair<uint64_t, uint64_t>> two_vals = std::nullopt);
   void emit_open_indirect_switch(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
                                  const std::vector<VA>& targets, llvm::IRBuilder<>& ir);
   void handle_control_transfer(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,

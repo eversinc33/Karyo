@@ -738,17 +738,66 @@ void ExplorerSession::emit_indirect_call(ExecStep& s, llvm::Value* target_val, i
   pop_and_continue_after_call(s, nk, res, 0, ir);
 }
 
+llvm::SwitchInst* ExplorerSession::create_open_indirect_switch_from_cases(
+    llvm::BasicBlock* parent_bb, llvm::Value* target_val, bool is_call, const NodeKey& from_nk, const ConcolicState& st,
+    const std::vector<std::pair<VA, llvm::BasicBlock*>>& cases, const std::string& target_kind,
+    std::optional<std::pair<uint64_t, uint64_t>> two_vals) {
+  auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+  auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+  std::string base_name = parent_bb->getName().str();
+  llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, base_name + ".fswdef", out_fn_);
+  node_fork_bbs_[from_nk].push_back(def_bb);
+
+  llvm::IRBuilder<> sb(parent_bb);
+  llvm::SwitchInst* sw = sb.CreateSwitch(target_val, def_bb, cases.size());
+  std::unordered_set<VA> seen_cases;
+  for (const auto& [tgt_va, case_bb] : cases) {
+    if (!seen_cases.insert(tgt_va).second) continue;
+    sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
+  }
+
+  llvm::IRBuilder<> dfb(def_bb);
+  uint64_t sid = next_site_id_++;
+  auto* jty = llvm::FunctionType::get(dfb.getVoidTy(), {iptr_ty, iptr_ty, i64_ty}, false);
+  auto jfn = mod_->getOrInsertFunction("karyo.jump_indirect", jty);
+  auto* jcall = dfb.CreateCall(
+      jfn, {target_val, llvm::ConstantInt::get(iptr_ty, from_nk.addr), llvm::ConstantInt::get(i64_ty, sid)});
+  std::string def_bname = def_bb->getName().str();
+  jcall->setMetadata("karyo.site", llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, def_bname)));
+
+  JumpIndirectSite def_site;
+  def_site.site_id = sid;
+  def_site.call = jcall;
+  def_site.target_expr = target_val;
+  def_site.bb = def_bb;
+  def_site.from_nk = from_nk;
+  def_site.st = st;
+  def_site.is_tail_call = false;
+  def_site.is_call_xfer = is_call;
+  def_site.target_kind = target_kind;
+  def_site.two_vals = two_vals;
+  def_site.parent_sw = sw;
+  def_site.base_bb_name = base_name;
+  def_site.forced_cases = std::move(seen_cases);
+  site_id_to_bname_[sid] = def_bname;
+  indirect_sites_[def_bname] = std::move(def_site);
+
+  ExecStep ds;
+  ds.dst_bb = def_bb;
+  ds.st = st;
+  dfb.CreateRet(load_reg_arg(ds, ret_reg_name_.c_str(), dfb));
+  return sw;
+}
+
 void ExplorerSession::emit_open_indirect_switch(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
                                                 const std::vector<VA>& targets, llvm::IRBuilder<>& ir) {
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   llvm::BasicBlock* cur_bb = ir.GetInsertBlock();
   std::string base_name = cur_bb->getName().str();
-  llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, base_name + ".fswdef", out_fn_);
-  node_fork_bbs_[nk].push_back(def_bb);
-  llvm::SwitchInst* sw = ir.CreateSwitch(target_sv.ir, def_bb, targets.size());
-  std::unordered_set<VA> seen_cases;
+  std::vector<std::pair<VA, llvm::BasicBlock*>> cases;
+  std::unordered_set<VA> seen;
   for (VA tgt_va : targets) {
-    if (!seen_cases.insert(tgt_va).second) continue;
+    if (!seen.insert(tgt_va).second) continue;
     llvm::BasicBlock* case_bb =
         llvm::BasicBlock::Create(*ctx_, base_name + ".fcase_" + std::to_string(tgt_va), out_fn_);
     node_fork_bbs_[nk].push_back(case_bb);
@@ -759,39 +808,18 @@ void ExplorerSession::emit_open_indirect_switch(ExecStep& s, const SymVal& targe
     ExecStep cs = s;
     cs.dst_bb = case_bb;
     handle_control_transfer(cs, case_sv, is_call, nk, cb);
-    sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
+    cases.emplace_back(tgt_va, case_bb);
   }
 
-  llvm::IRBuilder<> dfb(def_bb);
-  auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
-  uint64_t sid = next_site_id_++;
-  auto* jty = llvm::FunctionType::get(dfb.getVoidTy(), {iptr_ty, iptr_ty, i64_ty}, false);
-  auto jfn = mod_->getOrInsertFunction("karyo.jump_indirect", jty);
-  auto* jcall = dfb.CreateCall(
-      jfn, {target_sv.ir, llvm::ConstantInt::get(iptr_ty, nk.addr), llvm::ConstantInt::get(i64_ty, sid)});
-  std::string def_bname = def_bb->getName().str();
-  jcall->setMetadata("karyo.site", llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, def_bname)));
-  JumpIndirectSite def_site;
-  def_site.site_id = sid;
-  def_site.call = jcall;
-  def_site.target_expr = target_sv.ir;
-  def_site.bb = def_bb;
-  def_site.from_nk = nk;
-  def_site.st = s.st;
-  def_site.is_tail_call = false;
-  def_site.is_call_xfer = is_call;
+  std::string target_kind = "symbolic";
+  std::optional<std::pair<uint64_t, uint64_t>> two_vals;
   if (target_sv.twoval) {
-    def_site.target_kind = "two_val";
-    def_site.two_vals = std::make_pair(target_sv.twoval->v0, target_sv.twoval->v1);
+    target_kind = "two_val";
+    two_vals = std::make_pair(target_sv.twoval->v0, target_sv.twoval->v1);
   } else if (target_sv.partial_known_mask != 0) {
-    def_site.target_kind = "partial";
+    target_kind = "partial";
   }
-  def_site.parent_sw = sw;
-  def_site.base_bb_name = base_name;
-  def_site.forced_cases = std::move(seen_cases);
-  site_id_to_bname_[sid] = def_bname;
-  indirect_sites_[def_bname] = std::move(def_site);
-  dfb.CreateRet(load_reg_arg(s, ret_reg_name_.c_str(), dfb));
+  create_open_indirect_switch_from_cases(cur_bb, target_sv.ir, is_call, nk, s.st, cases, target_kind, two_vals);
 }
 
 void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
