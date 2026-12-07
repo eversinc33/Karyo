@@ -123,7 +123,7 @@ def test_concolic_auto_func_summary_detects_noreturn_helper(tmp_path: Path) -> N
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x140001000,
             entry_end_va=0x140001080,
-            native_call_ranges=[(0x140001100, 0x140001120)],
+            external_ranges=[(0x140001100, 0x140001120)],
         ),
     )
     res = proj.explore_concolic(cfg)

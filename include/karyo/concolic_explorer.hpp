@@ -101,6 +101,7 @@ class ConcolicStateView {
 
   virtual std::optional<uint64_t> read_reg(const std::string& name) const = 0;
   virtual std::optional<uint64_t> read_mem(VA va, uint32_t size) const = 0;
+  virtual VA pc() const { return 0; }
   std::optional<uint64_t> eval(const StateExpr& expr) const;
 };
 
@@ -124,10 +125,10 @@ struct NodeKeySpec {
   std::vector<std::pair<VA, VA>> track_rsp_in_ranges;
   bool track_rsp_always = false;
 
-  /// When true, includes `[RSP]` in `NodeKey` and `state_hash` whenever `[RSP]` points into any
-  /// mapped executable code VA or `CallBoundarySpec::vm_ranges` (disambiguates shared helper calls
-  /// and `push <reg>; ret` handler dispatch gadgets).
-  bool hash_tos_in_vm_ranges = true;
+  /// When true, includes the concrete internal call stack (or `[RSP]` when the call stack is
+  /// empty, e.g. `push <reg>; ret` handler dispatch) in `NodeKey` and `state_hash` to disambiguate
+  /// shared internal helper call sites even when helpers push locals or save registers.
+  bool hash_call_stack = true;
 
   /// Additional concrete `StateExpr` values hashed into `state_hash` when `vpc != 0` (e.g., primary
   /// rolling decryption key `[rbp + rkey_off]`).
@@ -169,6 +170,7 @@ struct ConcolicNodeKey {
   uint8_t branch_tag = 0;
   bool has_tos = false;
   VA tos = 0;
+  std::vector<VA> call_stack;
   bool has_custom_key = false;
   uint64_t custom_key = 0;
   std::vector<std::pair<VA, uint64_t>> disp_stack_vals;
@@ -184,6 +186,7 @@ struct ConcolicNodeKey {
     if (branch_tag != o.branch_tag) return branch_tag < o.branch_tag;
     if (has_tos != o.has_tos) return has_tos < o.has_tos;
     if (tos != o.tos) return tos < o.tos;
+    if (call_stack != o.call_stack) return call_stack < o.call_stack;
     if (has_custom_key != o.has_custom_key) return has_custom_key < o.has_custom_key;
     if (custom_key != o.custom_key) return custom_key < o.custom_key;
     if (disp_stack_vals != o.disp_stack_vals) return disp_stack_vals < o.disp_stack_vals;
@@ -194,11 +197,23 @@ struct ConcolicNodeKey {
   bool operator==(const ConcolicNodeKey& o) const = default;
 };
 
+/// Calling convention for 32-bit x86 external calls (`Auto` infers stdcall vs cdecl from `stdcall_pop_bytes`).
+enum class X86CallingConv : uint8_t {
+  Auto = 0,
+  Cdecl = 1,
+  StdCall = 2,
+  ThisCall = 3,
+  FastCall = 4,
+};
+
 /// Rich effect specification returned by `CallBoundarySpec::custom_call_effect_fn`.
 struct CallEffect {
   std::string symbol_name;
   int arity = 4;
   uint32_t stdcall_pop_bytes = 0;
+  X86CallingConv calling_conv = X86CallingConv::Auto;
+  /// Return value width in bits (`0` = default pointer width; `64` on x86 models an `EDX:EAX` pair).
+  uint32_t ret_bits = 0;
   bool is_noreturn = false;
   bool clobber_writable_image = false;
   std::vector<std::pair<VA, uint64_t>> clobber_ranges;
@@ -209,17 +224,23 @@ struct CallEffect {
 /// Configures VM internal code vs. external call / VMEXIT / re-entry boundaries.
 struct CallBoundarySpec {
   /// Optional `[entry_va, entry_end_va)` bounds of the function prologue being devirtualized.
-  /// Jumps/calls to `entry_va` itself (self-recursion) or to `native_call_ranges` outside
+  /// Jumps/calls to `entry_va` itself (self-recursion) or to `external_ranges` outside
   /// `(entry_va, entry_end_va)` are emitted as external calls rather than inlined.
   VA entry_va = 0;
   VA entry_end_va = 0;
 
-  /// Executable ranges belonging to the VM / function body that should be stepped & specialized.
-  /// If empty, defaults to all mapped executable sections not matched by `native_call_ranges`.
-  std::vector<std::pair<VA, VA>> vm_ranges;
+  /// Executable ranges to step through and specialize into the lifted function.
+  /// If empty, defaults to all mapped executable sections not matched by `external_ranges`.
+  /// When both `internal_ranges` and `external_ranges` match a target, the narrower (more specific) range wins.
+  std::vector<std::pair<VA, VA>> internal_ranges;
 
-  /// Executable ranges containing unvirtualized native helpers / CRT functions to emit as calls.
-  std::vector<std::pair<VA, VA>> native_call_ranges;
+  /// Executable ranges treated as opaque external call boundaries rather than inlined.
+  std::vector<std::pair<VA, VA>> external_ranges;
+
+  /// When non-zero, automatically inline tiny leaf helpers / outlined micro-gadgets (<= N
+  /// straight-line instructions ending in `ret` with no calls or indirect branches) even if
+  /// they fall outside `internal_ranges`.
+  uint32_t auto_inline_max_insns = 0;
 
   /// Helper VAs (such as MSVC `__chkstk`) treated as register-preserving stack-probe no-ops.
   std::unordered_set<VA> noop_vas;
@@ -232,6 +253,9 @@ struct CallBoundarySpec {
 
   /// Optional 32-bit x86 stdcall callee stack-pop bytes per target VA (e.g. `16` for 4-arg stdcall).
   std::unordered_map<VA, uint32_t> custom_stdcall_pops;
+
+  /// Optional per-call-site effect overrides `call_insn_va -> CallEffect` (also applied to indirect calls).
+  std::unordered_map<VA, CallEffect> site_effects;
 
   /// Optional forced control-flow overrides `block_va -> target_vas` (1 target = direct branch, >1 = switch).
   std::unordered_map<VA, std::vector<VA>> force_succ;

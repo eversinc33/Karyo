@@ -33,7 +33,7 @@ def find_vmp_and_native_ranges(
     proj: karyo.Project,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     """Identify the VMP section(s) and native executable section(s)."""
-    vm_ranges: list[tuple[int, int]] = []
+    internal_ranges: list[tuple[int, int]] = []
     native_ranges: list[tuple[int, int]] = []
 
     for sec in proj.sections:
@@ -45,11 +45,11 @@ def find_vmp_and_native_ranges(
         if name == ".text":
             native_ranges.append((lo, hi))
         else:
-            vm_ranges.append((lo, hi))
+            internal_ranges.append((lo, hi))
 
-    if not vm_ranges:
+    if not internal_ranges:
         raise RuntimeError("Could not locate a VMP executable section in the binary.")
-    return vm_ranges, native_ranges
+    return internal_ranges, native_ranges
 
 
 LOOP_PRESERVING_OPT_PIPELINE = (
@@ -68,14 +68,14 @@ def build_concolic_config(
     entry_end_va: int | None = None,
     num_args: int = 1,
     opt_pipeline: str = LOOP_PRESERVING_OPT_PIPELINE,
-    vm_ranges: list[tuple[int, int]] | None = None,
+    internal_ranges: list[tuple[int, int]] | None = None,
     native_ranges: list[tuple[int, int]] | None = None,
 ) -> karyo.ConcolicConfig:
     """Build the VMP 3.9.4 ConcolicConfig for `entry_va`."""
-    if vm_ranges is None or native_ranges is None:
+    if internal_ranges is None or native_ranges is None:
         detected_vm, detected_native = find_vmp_and_native_ranges(proj)
-        if vm_ranges is None:
-            vm_ranges = detected_vm
+        if internal_ranges is None:
+            internal_ranges = detected_vm
         if native_ranges is None:
             native_ranges = detected_native
     resolved_end_va = entry_end_va if entry_end_va is not None else entry_va + 0x62
@@ -85,15 +85,15 @@ def build_concolic_config(
         num_args=num_args,
         node_key=karyo.NodeKeySpec(
             vpc_expr=karyo.StateExpr.reg("rsi"),
-            track_rsp_in_ranges=vm_ranges,
-            hash_tos_in_vm_ranges=True,
+            track_rsp_in_ranges=internal_ranges,
+            hash_call_stack=True,
             key_exprs=tuple(karyo.StateExpr.reg(r) for r in ("r10", "rdi", "rbx")),
         ),
         call_boundary=karyo.CallBoundarySpec(
             entry_va=entry_va,
             entry_end_va=resolved_end_va,
-            vm_ranges=vm_ranges,
-            native_call_ranges=native_ranges,
+            internal_ranges=internal_ranges,
+            external_ranges=native_ranges,
         ),
         max_nodes=50000,
         optimize=True,
@@ -108,7 +108,7 @@ def devirtualize_function(
     entry_end_va: int | None = None,
     num_args: int = 1,
     opt_pipeline: str = LOOP_PRESERVING_OPT_PIPELINE,
-    vm_ranges: list[tuple[int, int]] | None = None,
+    internal_ranges: list[tuple[int, int]] | None = None,
     native_ranges: list[tuple[int, int]] | None = None,
     overlay: karyo.OverlayMap | None = None,
 ) -> karyo.ConcolicResult:
@@ -119,7 +119,7 @@ def devirtualize_function(
         entry_end_va=entry_end_va,
         num_args=num_args,
         opt_pipeline=opt_pipeline,
-        vm_ranges=vm_ranges,
+        internal_ranges=internal_ranges,
         native_ranges=native_ranges,
     )
     with proj.experiment("devirt_vmp39") as exp:
@@ -164,8 +164,8 @@ def main() -> None:
     t0 = time.perf_counter()
     print(f"[*] Creating Karyo workspace at {ws_path} for {binary_path.name}...")
     proj = karyo.create(binary_path, ws_path, discover_functions=False)
-    vm_ranges, native_ranges = find_vmp_and_native_ranges(proj)
-    print(f"    VM ranges:     {[(hex(a), hex(b)) for a, b in vm_ranges]}")
+    internal_ranges, native_ranges = find_vmp_and_native_ranges(proj)
+    print(f"    VM ranges:     {[(hex(a), hex(b)) for a, b in internal_ranges]}")
     print(f"    Native ranges: {[(hex(a), hex(b)) for a, b in native_ranges]}")
 
     entry_va = args.func

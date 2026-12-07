@@ -652,7 +652,7 @@ def test_concolic_local_frame_negative_stack_const_and_full_top_sizing(tmp_path)
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x140001000,
             entry_end_va=0x140001080,
-            native_call_ranges=[(0x140001100, 0x140001140)],
+            external_ranges=[(0x140001100, 0x140001140)],
             custom_symbols={
                 0x140001100: ("ext_id", 1),
                 0x140001110: ("ext_read", 1),

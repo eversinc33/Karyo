@@ -121,7 +121,7 @@ proj.add_function(0x401234, name="helper_fn")
 top_entries = proj.triage(10, min_cc=5, section=".text")  # or `vas=[0x401234, ...]`
 
 # 3c. Custom Python IR passes, `replace_ir`, `optimize_if_smaller`, and strict `overlay.read_bytes`
-# Note: `overlay.read(va, size)` returns `Optional[bytes]` (`None` if unmapped); use `overlay.read_bytes(va, size)` to raise `KeyError`.
+# Note: `overlay.read(va, size)` returns `Optional[bytes]` (`None` if unmapped); use `overlay.read_bytes(va, size)` or `proj.read_bytes(va, size, overlay=...)` to raise `KeyError`.
 # Note: `ir.run_passes(...)` / `ir.optimize(...)` mutate the IR and return `IRMetrics` (not `LiftedIR`).
 with proj.experiment("custom_ir_pass") as exp:
     ir = fn.lift()
@@ -223,11 +223,15 @@ with proj.experiment("concolic_devirt") as exp:
         call_boundary=karyo.CallBoundarySpec(
             entry_va=fn.va,
             entry_end_va=fn_end_va,
-            vm_ranges=[(vm_lo, vm_hi)],
-            native_call_ranges=[(vm_hi, text_end)],
+            internal_ranges=[(vm_lo, vm_hi)],   # most-specific range wins over external_ranges
+            external_ranges=[(vm_hi, text_end)],
+            auto_inline_max_insns=0,            # set e.g. 16 to auto-inline small leaf helper gadgets in external_ranges
             noop_vas=[chkstk_va],
             noreturn_vas=[],  # `int 29h` (__fastfail) is modeled as noreturn `@karyo.intrinsic.fastfail` automatically
-            # `custom_call_fn` / `custom_symbols` may return `(name, arity)` or `karyo.CallEffect(symbol_name, arity,
+            site_effects={},  # `{call_insn_va: CallEffect(...)}` for per-site indirect calls (`call reg` / `call [mem]`)
+            # `custom_call_fn(state, target_va)` (with `state.pc` for call-site VA, `target_va == 0` for indirect calls)
+            # and `custom_symbols` may return `(name, arity)` or `karyo.CallEffect(symbol_name, arity,
+            # calling_conv="cdecl"|"stdcall"|"thiscall"|"fastcall", ret_bits=0|32|64, stdcall_pop_bytes=...,
             # is_noreturn=..., clobber_writable_image=..., clobber_ranges=[...], preserved_regs=[...])`;
             # custom symbol addresses are recorded in `!karyo.extern_syms` so `patch_binary` resolves them automatically.
         ),
@@ -311,14 +315,15 @@ PYTHONPATH=build/python:python python3 -m karyo diff-test sample.karyo 0x1400010
 
 ## 4. Built-in LLVM & Karyo Passes (`karyo.passes`)
 - `passes.OverlayFold` (`"overlay_fold"`): Folds `addrspace(1)` target-memory loads from constant `OverlayMap` addresses into `ConstantInt`s.
-- `passes.StackPromote` (`"stack_promote"`): Promotes constant-offset `RSP`/`ESP` (`karyo_stack`) accesses from `addrspace(1)` to `addrspace(0)` GEPs so `SROA` + `mem2reg` lift stack spills and `push`/`pop` junk into SSA registers.
+- `passes.StackPromote` (`"stack_promote"`): Promotes constant-offset `RSP`/`ESP` (`karyo_stack`) accesses (including `and esp/rsp, -align` aligned-frame prologues) from `addrspace(1)` to `addrspace(0)` GEPs so `SROA` + `mem2reg` lift stack spills and `push`/`pop` junk into SSA registers.
 - `ir.promote_memory_arena(base_va, size, name="karyo_arena", zero_init=False)`: Promotes arbitrary `[base_va, base_va + size)` memory arenas (`%vmctx`, `%karyo_cstack`) into `addrspace(0)` allocas so `SROA` scalarizes virtual registers and stack slots.
 - `passes.CleanupSplitPhis` (`"cleanup_split_phis"` / `ir.cleanup_split_phis()`): Collapses split 32/64-bit masked PHIs & Selects after `SROA`.
 - `passes.ForwardAllocaLoads` (`"forward_alloca_loads"`): Sound escape-aware intra-block byte-granular store-to-load forwarding for static allocas (handles overlapping/misaligned stores and large allocas where LLVM GVN hits `memdep-block-scan-limit`).
-- `passes.LocalizeStackFrame` (`"localize_stack_frame"` / `ir.localize_stack_frame()`): Rewrites surviving synthetic concolic stack VAs (recorded in persistent `!karyo.local_frame` metadata, including `ptr inttoptr` constants unfolded by post-explore `O3`/MBA passes) onto the local `addrspace(0)` frame alloca (also invoked automatically before COFF emission).
+- `passes.DeadAlloca` (`"dead_alloca"`): Sound backward-reachability + `PostDominatorTree` control-dependence elimination for non-escaping static allocas stuck in closed dynamic-GEP RMW cycles (e.g., dead obfuscator chaff arrays).
+- `passes.LocalizeStackFrame` (`"localize_stack_frame"` / `ir.localize_stack_frame()`): Rewrites surviving synthetic concolic stack VAs (recorded in persistent `!karyo.local_frame` metadata, including `ptr inttoptr` constants unfolded by post-explore `O3`/MBA passes) onto the live `%karyo_cstack_frame` / local `addrspace(0)` frame alloca and drops redundant `@karyo.intrinsic.clobber_range` barriers once escaped (also invoked automatically before COFF emission).
 - `passes.PartialRegCleanup` (`"partial_reg_cleanup"`): Simplifies redundant `AL`/`AX`/`EAX` partial-register bitmasks.
 - `ir.find_dispatchers()` & `passes.PathSpecialize` (`"path_specialize"` / `ir.specialize_paths(target_blocks=..., state_phis=..., max_iters=32)`): Composable CFF inspection & path-specialization primitives. `find_dispatchers()` returns `DispatcherInfo` hubs (`block_name`, `state_phi_name`, `num_predecessors`, `resolvable_predecessors`, `switch_cases`), and `specialize_paths()` evaluates bounded arithmetic/`select` trees and clones upstream merge blocks to wire predecessors directly to target blocks while preserving SSA dominance.
-- `passes.MBASimplify` (`"mba_simplify"` / `ir.simplify_mba()`): CFG-preserving algebraic peepholes collapsing linear, disjoint-OR/XOR, odd-affine modular-inverse, boolean-lerp, same-condition `select` pair, and two's-complement masked Mixed Boolean-Arithmetic identities that stock LLVM `-O2`/`-O3` miss.
+- `passes.MBASimplify` (`"mba_simplify"` / `ir.simplify_mba()`): CFG-preserving algebraic peepholes collapsing linear, disjoint-OR/XOR, odd-affine modular-inverse, consecutive-product parity (`(x * ~x) & 1`, `(x * (x ± 1)) & 1`), boolean-lerp, same-condition `select` pair, and two's-complement masked Mixed Boolean-Arithmetic identities that stock LLVM `-O2`/`-O3` miss.
 - `passes.BranchCondProp` (`"branch_cond_prop"` / `ir.propagate_branch_conditions()`): Lowers `switch` on pure `select` trees (or `zext`/`sext` of `i1`) with constant leaves into `br i1` decision trees, sinks pure single-successor chains, and propagates dominating `{0, 1}` branch/switch conditions and correlated `select`s along single CFG edges.
 - `passes.FiniteSetProp` (`"finite_set_prop"` / `ir.propagate_finite_sets()`): CFG-preserving bounded finite-set (<= 8 constants) forward lattice propagation across PHIs, selects, casts, arithmetic, and comparisons to fold multi-constant invariants (such as loop-carried odd/even bitmasks) that single-constant SCCP drops to `Top`.
 - `passes.CoBRAMBA` (`"cobra_mba"`): Runs Trail of Bits' 36-pass **CoBRA** MBA engine across lifted LLVM IR (handling linear, semilinear/constant-masked, polynomial, mixed-product, and narrowed `trunc` MBAs) with per-expression Z3 `QF_BV` / exhaustive / full-width equivalence verification (included automatically in `DEOBF_Z3_PIPELINE`, or callable via `ir.cobra_simplify(verify_z3=True, max_vars=16, min_ast_size=3, total_timeout_ms=0, max_exprs=0)`).

@@ -188,6 +188,12 @@ inline void erase_overlapping_twoval(std::map<KeyT, std::pair<uint32_t, TwoVal>>
   erase_overlapping_range(m, start, sz);
 }
 
+struct CallFrame {
+  VA ret_va = 0;
+  VA sp_at_push = 0;
+  bool operator==(const CallFrame&) const = default;
+};
+
 struct ConcolicState {
   std::vector<uint8_t> regs;
   KnownSet reg_known;
@@ -200,6 +206,7 @@ struct ConcolicState {
   uint8_t branch_tag = 0;
   bool writable_image_invalidated = false;
   bool stack_addr_escaped = false;
+  std::vector<CallFrame> call_stack;
 };
 
 struct StateViewImpl final : public ConcolicStateView {
@@ -210,17 +217,19 @@ struct StateViewImpl final : public ConcolicStateView {
   bool writable_image_unknown = false;
   const std::vector<MemoryArenaSpec>* arenas = nullptr;
   bool symbolic_store_invalidates_writable = false;
+  VA cur_pc = 0;
 
   StateViewImpl(const ConcolicState& s, const OverlayMap& bm,
                 const std::unordered_map<std::string, std::pair<uint32_t, uint32_t>>& rl, VA tb, bool wiu = false,
-                const std::vector<MemoryArenaSpec>* ar = nullptr, bool ssiw = false)
+                const std::vector<MemoryArenaSpec>* ar = nullptr, bool ssiw = false, VA pc_va = 0)
       : st(s),
         base_mem(bm),
         reg_lookup(rl),
         teb_base(tb),
         writable_image_unknown(wiu),
         arenas(ar),
-        symbolic_store_invalidates_writable(ssiw) {}
+        symbolic_store_invalidates_writable(ssiw),
+        cur_pc(pc_va) {}
 
   bool in_arena(VA va) const {
     if (!arenas) return false;
@@ -232,6 +241,7 @@ struct StateViewImpl final : public ConcolicStateView {
 
   std::optional<uint64_t> read_reg(const std::string& name) const override;
   std::optional<uint64_t> read_mem(VA va, uint32_t size) const override;
+  VA pc() const override { return cur_pc; }
 };
 
 using NodeKey = ConcolicNodeKey;

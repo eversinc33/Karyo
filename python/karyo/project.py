@@ -88,6 +88,18 @@ class Project:
     def overlay(self) -> OverlayMap:
         return OverlayMap(_native.project_base_overlay(self._handle))
 
+    def read_bytes(
+        self,
+        va: int,
+        size: int,
+        *,
+        const_only: bool = False,
+        overlay: Optional[OverlayMap] = None,
+    ) -> bytes:
+        """Read `size` bytes at `va` from the project overlay (or `overlay`), raising KeyError if unmapped."""
+        ov = overlay if overlay is not None else self.overlay
+        return ov.read_bytes(va, size, const_only=const_only)
+
     @property
     def functions(self) -> List[Function]:
         return [Function(self, **f) for f in _native.project_functions(self._handle)]

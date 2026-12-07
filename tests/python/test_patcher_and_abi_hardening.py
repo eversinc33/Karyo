@@ -219,8 +219,8 @@ def test_multi_callsite_arity_consistency_and_x86_infer_stack_arity(tmp_path: Pa
             call_boundary=karyo.CallBoundarySpec(
                 entry_va=0x140001000,
                 entry_end_va=0x140001100,
-                vm_ranges=[(0x140001000, 0x140001150)],
-                native_call_ranges=[(0x140001200, 0x140001300)],
+                internal_ranges=[(0x140001000, 0x140001150)],
+                external_ranges=[(0x140001200, 0x140001300)],
             ),
             optimize=True,
         )
@@ -256,8 +256,8 @@ def test_multi_callsite_arity_consistency_and_x86_infer_stack_arity(tmp_path: Pa
             call_boundary=karyo.CallBoundarySpec(
                 entry_va=0x401000,
                 entry_end_va=0x401040,
-                vm_ranges=[(0x401000, 0x401100)],
-                native_call_ranges=[(0x401200, 0x401300)],
+                internal_ranges=[(0x401000, 0x401100)],
+                external_ranges=[(0x401200, 0x401300)],
             ),
             optimize=True,
         ),
@@ -298,8 +298,8 @@ def test_x64_pdata_and_xdata_unwind_opcodes_for_nonleaf_patch(tmp_path: Path) ->
                 call_boundary=karyo.CallBoundarySpec(
                     entry_va=0x140001000,
                     entry_end_va=0x140001040,
-                    vm_ranges=[(0x140001000, 0x140001040)],
-                    native_call_ranges=[(0x140001A00, 0x140001B00)],
+                    internal_ranges=[(0x140001000, 0x140001040)],
+                    external_ranges=[(0x140001A00, 0x140001B00)],
                 ),
                 optimize=True,
             )
@@ -462,8 +462,8 @@ def test_lifted_ir_external_call_targets_discovery(tmp_path: Path) -> None:
             call_boundary=karyo.CallBoundarySpec(
                 entry_va=0x140001000,
                 entry_end_va=0x140001020,
-                vm_ranges=[(0x140001000, 0x140001050)],
-                native_call_ranges=[(0x140001200, 0x140001300)],
+                internal_ranges=[(0x140001000, 0x140001050)],
+                external_ranges=[(0x140001200, 0x140001300)],
             ),
             optimize=True,
         )
@@ -1113,7 +1113,7 @@ def test_concolic_fork_on_setcc_resolves_branchless_vm_jcc(tmp_path):
             call_boundary=karyo.CallBoundarySpec(
                 entry_va=0x140001000,
                 entry_end_va=0x140001200,
-                vm_ranges=[(0x140001000, 0x140001200)],
+                internal_ranges=[(0x140001000, 0x140001200)],
             ),
             max_nodes=64,
             optimize=True,
@@ -1172,7 +1172,7 @@ def test_concolic_preserves_iat_data_loads(tmp_path):
             call_boundary=karyo.CallBoundarySpec(
                 entry_va=0x140001000,
                 entry_end_va=0x140001040,
-                vm_ranges=[(0x140001000, 0x140001040)],
+                internal_ranges=[(0x140001000, 0x140001040)],
             ),
             max_nodes=32,
             optimize=True,
@@ -1302,8 +1302,8 @@ def test_concolic_subbuffer_splitting_folds_stack_xor_string_loop(tmp_path):
             call_boundary=karyo.CallBoundarySpec(
                 entry_va=0x140001000,
                 entry_end_va=0x140001080,
-                vm_ranges=[(0x140001000, 0x140001080)],
-                native_call_ranges=[(0x140001080, 0x140001200)],
+                internal_ranges=[(0x140001000, 0x140001080)],
+                external_ranges=[(0x140001080, 0x140001200)],
                 stack_out_param_sync_bytes=16,
             ),
             max_nodes=128,
@@ -1410,7 +1410,7 @@ def test_concolic_twoval_branchless_table_load_forks_vm_jcc_loop(tmp_path: Path)
             call_boundary=karyo.CallBoundarySpec(
                 entry_va=0x140001000,
                 entry_end_va=0x140001080,
-                vm_ranges=[(0x140001000, 0x140001080)],
+                internal_ranges=[(0x140001000, 0x140001080)],
             ),
             max_nodes=256,
             optimize=True,

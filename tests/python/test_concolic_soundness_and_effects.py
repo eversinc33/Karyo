@@ -872,9 +872,9 @@ def test_external_call_pointer_clobber_invalidates_promoted_arena_ir(tmp_path: P
     assert ok, err
     ir1 = res1.ir.text
     assert "ret i64 286331153" not in ir1, f"SROA/GVN folded stale pre-call constant 0x11111111:\n{ir1}"
-    assert "karyo.intrinsic.mem_clobber_byte" in ir1, f"Expected opaque arena clobber in IR:\n{ir1}"
-    # Unread bytes in the 0x100 clobber window must be eliminated by DCE/SROA (only 8 live bytes + decl).
-    assert ir1.count("karyo.intrinsic.mem_clobber_byte") <= 16, f"Dead mem_clobber_byte calls survived:\n{ir1}"
+    assert "karyo.intrinsic.clobber_range" in ir1, f"Expected opaque arena clobber in IR:\n{ir1}"
+    # Range clobber must be emitted as a compact barrier (not a 256-byte per-byte explosion).
+    assert ir1.count("karyo.intrinsic.clobber_range") <= 4, f"Unexpected clobber_range explosion:\n{ir1}"
     out_pe1 = tmp_path / "ptr_clobber_vmctx_patched.exe"
     rep1 = proj1.patch_binary(out_pe1, [res1.ir])
     assert rep1.karyo_section_size > 0
@@ -916,7 +916,7 @@ def test_external_call_pointer_clobber_invalidates_promoted_arena_ir(tmp_path: P
     assert ok, err
     ir2 = res2.ir.text
     assert "ret i64 572662306" not in ir2, f"Indirect call folded stale pre-call constant 0x22222222:\n{ir2}"
-    assert "karyo.intrinsic.mem_clobber_byte" in ir2
+    assert "karyo.intrinsic.clobber_range" in ir2
 
     # Case 1C: External call with pointer into promoted stack arena when stack_out_param_sync_bytes=0.
     text3 = bytearray(b"\xCC" * 0x200)
@@ -1051,7 +1051,7 @@ def test_call_effect_clobber_ranges_marks_dirty_sym(tmp_path: Path) -> None:
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x140001000,
             entry_end_va=0x140001080,
-            native_call_ranges=[(0x140001200, 0x140001220)],
+            external_ranges=[(0x140001200, 0x140001220)],
             custom_call_fn=on_call_arity,
         ),
     )
@@ -1065,7 +1065,7 @@ def test_call_effect_clobber_ranges_marks_dirty_sym(tmp_path: Path) -> None:
 
 
 def _build_two_call_helper_pe64() -> bytes:
-    """PE64 with two calls to a shared helper at 0x140001100 from outside vm_ranges."""
+    """PE64 with two calls to a shared helper at 0x140001100 from outside internal_ranges."""
     text = bytearray(b"\xCC" * 0x300)
     # 0x140001000:
     #   test rcx, rcx             (48 85 C9)
@@ -1081,7 +1081,7 @@ def _build_two_call_helper_pe64() -> bytes:
     #   ret                       (C3)
     b2 = b"\xE8\xEB\x00\x00\x00\xB8\x02\x00\x00\x00\xC3"
     text[0x010 : 0x010 + len(b2)] = b2
-    # 0x140001100 (shared helper inside vm_ranges):
+    # 0x140001100 (shared helper inside internal_ranges):
     #   add eax, 10               (83 C0 0A)
     #   ret                       (C3)
     helper = b"\x83\xC0\x0A\xC3"
@@ -1089,8 +1089,8 @@ def _build_two_call_helper_pe64() -> bytes:
     return build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200)
 
 
-def test_node_key_tos_return_outside_vm_ranges_no_ret_collision(tmp_path: Path) -> None:
-    """Two calls to a shared helper from distinct return addresses outside vm_ranges must not collide."""
+def test_node_key_tos_return_outside_internal_ranges_no_ret_collision(tmp_path: Path) -> None:
+    """Two calls to a shared helper from distinct return addresses outside internal_ranges must not collide."""
     pe_path = tmp_path / "tos_outside_vm.exe"
     pe_path.write_bytes(_build_two_call_helper_pe64())
     proj = karyo.create(pe_path, tmp_path / "tos_outside_vm_ws", discover_functions=False)
@@ -1102,7 +1102,7 @@ def test_node_key_tos_return_outside_vm_ranges_no_ret_collision(tmp_path: Path) 
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x140001000,
             entry_end_va=0x140001020,
-            vm_ranges=[(0x140001100, 0x140001200)],
+            internal_ranges=[(0x140001100, 0x140001200)],
         ),
     )
     res = proj.explore_concolic(cfg)
@@ -1110,7 +1110,7 @@ def test_node_key_tos_return_outside_vm_ranges_no_ret_collision(tmp_path: Path) 
     assert ok, err
     helper_places = [pl for pl in res.places if pl.addr == 0x140001100]
     assert len(helper_places) == 2, (
-        f"Expected 2 distinct NodeKeys at helper 0x140001100 (one per return address outside vm_ranges), "
+        f"Expected 2 distinct NodeKeys at helper 0x140001100 (one per return address outside internal_ranges), "
         f"got {len(helper_places)}: {helper_places}"
     )
     assert res.merge_widens == 0, f"Expected 0 merge_widens at helper, got {res.merge_widens}"
@@ -1287,7 +1287,7 @@ def test_func_summary_writes_global_memory_invalidates_data(tmp_path: Path) -> N
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x140001000,
             entry_end_va=0x140001080,
-            native_call_ranges=[(0x140001100, 0x140001200)],
+            external_ranges=[(0x140001100, 0x140001200)],
         ),
     )
     res = proj.explore_concolic(cfg)
@@ -1310,7 +1310,7 @@ def test_func_summary_writes_global_memory_invalidates_data(tmp_path: Path) -> N
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x140001000,
             entry_end_va=0x140001080,
-            native_call_ranges=[(0x140001100, 0x140001200)],
+            external_ranges=[(0x140001100, 0x140001200)],
         ),
     )
     res_strict = proj.explore_concolic(cfg_strict)
@@ -1371,7 +1371,7 @@ def test_resume_clears_func_summary_cache_on_overlay_change(tmp_path: Path) -> N
     cb = karyo.CallBoundarySpec(
         entry_va=0x140001000,
         entry_end_va=0x1400010C0,
-        native_call_ranges=[(0x140001100, 0x140001200)],
+        external_ranges=[(0x140001100, 0x140001200)],
     )
     res1 = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, num_args=1, call_boundary=cb))
     assert len(res1.unresolved_sites) == 1
@@ -1390,7 +1390,7 @@ def test_resume_clears_func_summary_cache_on_overlay_change(tmp_path: Path) -> N
     cb2 = karyo.CallBoundarySpec(
         entry_va=0x140001000,
         entry_end_va=0x1400010C0,
-        native_call_ranges=[(0x140001100, 0x140001200)],
+        external_ranges=[(0x140001100, 0x140001200)],
         force_succ={site_va: [0x140001060]},
     )
     res2 = proj.explore_concolic(
@@ -1905,7 +1905,7 @@ def test_twoval_correlated_select_and_controls_match_unicorn(tmp_path: Path) -> 
             entry_va=code_va,
             func_name=name,
             num_args=2,
-            call_boundary=karyo.CallBoundarySpec(vm_ranges=span),
+            call_boundary=karyo.CallBoundarySpec(internal_ranges=span),
         )
         res = proj.explore_concolic(cfg)
         ok, err = res.ir.verify()
@@ -1988,7 +1988,7 @@ def test_twoval_bytewise_mem_load_spill32_and_spill64_match_unicorn(tmp_path: Pa
             entry_va=code_va,
             func_name=name,
             num_args=1,
-            call_boundary=karyo.CallBoundarySpec(vm_ranges=span),
+            call_boundary=karyo.CallBoundarySpec(internal_ranges=span),
         )
         res = proj.explore_concolic(cfg)
         ok, err = res.ir.verify()
@@ -2898,7 +2898,7 @@ def test_branch_tag_clears_across_call_and_branch_allowing_reconvergence(tmp_pat
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x140001000,
             entry_end_va=0x140001120,
-            vm_ranges=[(0x140001000, 0x140001120)],
+            internal_ranges=[(0x140001000, 0x140001120)],
             custom_symbols={0x140001180: ("sub_140001180", 1)},
         ),
     )

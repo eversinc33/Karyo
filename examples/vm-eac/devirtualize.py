@@ -1391,7 +1391,7 @@ def main() -> None:
         node_key=karyo.NodeKeySpec(
             vpc_expr=karyo.StateExpr.reg_mem("r12", 0x190, 8),
             track_rsp_in_ranges=all_exec,
-            hash_tos_in_vm_ranges=True,
+            hash_call_stack=True,
             dispatcher_ranges=all_exec,
             dispatcher_stack_window=16,
             dispatcher_stack_value_ranges=all_exec,
@@ -1400,8 +1400,8 @@ def main() -> None:
         call_boundary=karyo.CallBoundarySpec(
             entry_va=entry_va,
             entry_end_va=entry_va + 5,
-            vm_ranges=all_exec,
-            native_call_ranges=(),
+            internal_ranges=all_exec,
+            external_ranges=(),
             custom_call_fn=call_boundary_fn,
         ),
         max_nodes=350000,

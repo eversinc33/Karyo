@@ -296,7 +296,7 @@ class NodeKeySpec:
     vpc_expr: Optional[StateExpr] = None
     track_rsp_in_ranges: Sequence[tuple[int, int]] = ()
     track_rsp_always: bool = False
-    hash_tos_in_vm_ranges: bool = True
+    hash_call_stack: bool = True
     key_exprs: Sequence[StateExpr] = ()
     dispatcher_ranges: Sequence[tuple[int, int]] = ()
     dispatcher_stack_window: int = 0
@@ -315,7 +315,7 @@ class NodeKeySpec:
             "vpc_expr": self.vpc_expr.to_dict() if self.vpc_expr else None,
             "track_rsp_in_ranges": [(int(lo), int(hi)) for lo, hi in self.track_rsp_in_ranges],
             "track_rsp_always": bool(self.track_rsp_always),
-            "hash_tos_in_vm_ranges": bool(self.hash_tos_in_vm_ranges),
+            "hash_call_stack": bool(self.hash_call_stack),
             "key_exprs": [e.to_dict() for e in self.key_exprs],
             "dispatcher_ranges": [(int(lo), int(hi)) for lo, hi in self.dispatcher_ranges],
             "dispatcher_stack_window": int(self.dispatcher_stack_window),
@@ -334,6 +334,8 @@ class CallEffect:
     symbol_name: str
     arity: int = 4
     stdcall_pop_bytes: int = 0
+    calling_conv: str = "auto"
+    ret_bits: int = 0
     is_noreturn: bool = False
     clobber_writable_image: bool = False
     clobber_ranges: Sequence[tuple[int, int]] = ()
@@ -344,6 +346,8 @@ class CallEffect:
             "symbol_name": str(self.symbol_name),
             "arity": int(self.arity),
             "stdcall_pop_bytes": int(self.stdcall_pop_bytes),
+            "calling_conv": str(self.calling_conv).lower(),
+            "ret_bits": int(self.ret_bits),
             "is_noreturn": bool(self.is_noreturn),
             "clobber_writable_image": bool(self.clobber_writable_image),
             "clobber_ranges": [(int(va), int(sz)) for va, sz in self.clobber_ranges],
@@ -355,13 +359,15 @@ class CallEffect:
 class CallBoundarySpec:
     entry_va: int = 0
     entry_end_va: int = 0
-    vm_ranges: Sequence[tuple[int, int]] = ()
-    native_call_ranges: Sequence[tuple[int, int]] = ()
+    internal_ranges: Sequence[tuple[int, int]] = ()
+    external_ranges: Sequence[tuple[int, int]] = ()
+    auto_inline_max_insns: int = 0
     noop_vas: Sequence[int] = ()
     noreturn_vas: Sequence[int] = ()
     custom_symbols: Dict[int, tuple[str, int] | tuple[str, int, int] | CallEffect] = field(
         default_factory=dict
     )
+    site_effects: Dict[int, CallEffect] = field(default_factory=dict)
     force_succ: Dict[int, int | Sequence[int]] = field(default_factory=dict)
     stack_out_param_sync_bytes: int = 32
     custom_call_fn: Optional[
@@ -402,11 +408,13 @@ class CallBoundarySpec:
         return {
             "entry_va": int(self.entry_va),
             "entry_end_va": int(self.entry_end_va),
-            "vm_ranges": [(int(lo), int(hi)) for lo, hi in self.vm_ranges],
-            "native_call_ranges": [(int(lo), int(hi)) for lo, hi in self.native_call_ranges],
+            "internal_ranges": [(int(lo), int(hi)) for lo, hi in self.internal_ranges],
+            "external_ranges": [(int(lo), int(hi)) for lo, hi in self.external_ranges],
+            "auto_inline_max_insns": int(self.auto_inline_max_insns),
             "noop_vas": [int(v) for v in self.noop_vas],
             "noreturn_vas": [int(v) for v in self.noreturn_vas],
             "custom_symbols": plain_syms,
+            "site_effects": {int(k): v.to_dict() for k, v in self.site_effects.items()},
             "force_succ": {
                 int(k): (
                     int(v) if isinstance(v, int) else [int(x) for x in v]
@@ -605,6 +613,10 @@ class ConcolicResult:
 class ConcolicStateProxy:
     def __init__(self, handle: Any):
         self._handle = handle
+
+    @property
+    def pc(self) -> int:
+        return int(_native.state_view_pc(self._handle))
 
     def reg(self, name: str) -> Optional[int]:
         return _native.state_view_read_reg(self._handle, name)

@@ -205,7 +205,7 @@ def test_security_check_cookie_auto_detected_preserves_rax(tmp_path: Path) -> No
     cb = CallBoundarySpec(
         entry_va=0x140001000,
         entry_end_va=0x140001040,
-        native_call_ranges=[(0x140001100, 0x140001120)],
+        external_ranges=[(0x140001100, 0x140001120)],
     )
     cfg = ConcolicConfig(optimize=True, call_boundary=cb)
     rep = fn.explore_concolic(cfg)

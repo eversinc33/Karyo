@@ -666,13 +666,13 @@ def test_vm_tvm_driverentry_devirtualization(tmp_path: Path) -> None:
         node_key=karyo.NodeKeySpec(
             vpc_expr=karyo.StateExpr.reg_mem("rbp", 0x60, 8),
             track_rsp_in_ranges=[TVM_RANGE],
-            hash_tos_in_vm_ranges=True,
+            hash_call_stack=True,
         ),
         call_boundary=karyo.CallBoundarySpec(
             entry_va=DRIVER_ENTRY_VA,
             entry_end_va=DRIVER_ENTRY_END_VA,
-            vm_ranges=[TVM_RANGE],
-            native_call_ranges=[TEXT_RANGE],
+            internal_ranges=[TVM_RANGE],
+            external_ranges=[TEXT_RANGE],
             custom_symbols=custom_symbols,
             stack_out_param_sync_bytes=16,
         ),

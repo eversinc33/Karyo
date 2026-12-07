@@ -1011,7 +1011,7 @@ VA ExplorerSession::eval_vpc(const ConcolicState& st) const {
   if (!opts_.node_key.vpc_expr) return 0;
   StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
                      opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
-                     opts_.symbolic_store_invalidates_writable);
+                     opts_.symbolic_store_invalidates_writable, 0);
   return view.eval(*opts_.node_key.vpc_expr).value_or(0);
 }
 
@@ -1058,7 +1058,7 @@ bool ExplorerSession::states_equal(const ConcolicState& a, const ConcolicState& 
   if (a.mem_ov != b.mem_ov || a.writable_image_invalidated != b.writable_image_invalidated ||
       a.stack_addr_escaped != b.stack_addr_escaped || a.reg_stack_taint != b.reg_stack_taint ||
       a.reg_twoval != b.reg_twoval || a.mem_twoval != b.mem_twoval || a.reg_iat_slot != b.reg_iat_slot ||
-      a.mem_iat_slot != b.mem_iat_slot || a.branch_tag != b.branch_tag) {
+      a.mem_iat_slot != b.mem_iat_slot || a.branch_tag != b.branch_tag || a.call_stack != b.call_stack) {
     return false;
   }
   if (a.reg_known.size() != b.reg_known.size()) return false;
@@ -1080,7 +1080,7 @@ NodeKey ExplorerSession::make_node_key(const ConcolicState& st, VA next_addr, VA
 
   StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
                      opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
-                     opts_.symbolic_store_invalidates_writable);
+                     opts_.symbolic_store_invalidates_writable, next_addr);
   uint64_t h = kFnv1aOffset;
 
   bool in_disp = (opts_.node_key.vpc_expr && cur_vpc == 0) || in_va_ranges(next_addr, opts_.node_key.dispatcher_ranges);
@@ -1106,16 +1106,33 @@ NodeKey ExplorerSession::make_node_key(const ConcolicState& st, VA next_addr, VA
       }
     }
   } else {
-    if (opts_.node_key.hash_tos_in_vm_ranges && rsp_opt) {
-      if (auto tos = view.read_mem(*rsp_opt, ptr_bytes_)) {
-        bool is_exec_code =
-            (in_va_ranges(*tos, exec_ranges_) && overlay_.is_mapped(*tos, 1)) ||
-            (!opts_.call_boundary.vm_ranges.empty() && in_va_ranges(*tos, opts_.call_boundary.vm_ranges));
-        if (is_exec_code) {
-          nk.has_tos = true;
-          nk.tos = *tos;
-          h ^= *tos;
+    if (opts_.node_key.hash_call_stack) {
+      std::vector<VA> active_frames;
+      for (const auto& frame : st.call_stack) {
+        if (frame.sp_at_push != 0) {
+          if (rsp_opt && *rsp_opt > frame.sp_at_push) continue;
+          auto slot_val = view.read_mem(frame.sp_at_push, ptr_bytes_);
+          if (!slot_val || *slot_val != frame.ret_va) continue;
+        }
+        active_frames.push_back(frame.ret_va);
+      }
+      if (!active_frames.empty()) {
+        nk.call_stack = std::move(active_frames);
+        for (VA frame_ret : nk.call_stack) {
+          h ^= frame_ret;
           h *= kFnv1aPrime;
+        }
+      } else if (rsp_opt) {
+        if (auto tos = view.read_mem(*rsp_opt, ptr_bytes_)) {
+          bool is_exec_code =
+              (in_va_ranges(*tos, exec_ranges_) && overlay_.is_mapped(*tos, 1)) ||
+              (!opts_.call_boundary.internal_ranges.empty() && in_va_ranges(*tos, opts_.call_boundary.internal_ranges));
+          if (is_exec_code) {
+            nk.has_tos = true;
+            nk.tos = *tos;
+            h ^= *tos;
+            h *= kFnv1aPrime;
+          }
         }
       }
     }
@@ -1290,8 +1307,36 @@ void ExplorerSession::emit_unexplored_cap_leaf(const NodeKey& from_nk, VA next_a
   rep_.unresolved_sites.push_back(ConcolicUnresolvedSite{next_addr, next_vpc, reason});
 }
 
-void ExplorerSession::enqueue_target(const NodeKey& from_nk, VA next_addr, const ConcolicState& st,
+void ExplorerSession::enqueue_target(const NodeKey& from_nk, VA next_addr, const ConcolicState& st_in,
                                      llvm::IRBuilder<>& ir) {
+  ConcolicState st_pruned;
+  const ConcolicState* st_ptr = &st_in;
+  if (!st_in.call_stack.empty()) {
+    auto cur_rsp = read_reg_u64(st_in, sp_reg_name_);
+    StateViewImpl view(st_in, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
+                       opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
+                       opts_.symbolic_store_invalidates_writable, next_addr);
+    auto frame_dead = [&](const CallFrame& frame) -> bool {
+      if (frame.sp_at_push == 0) return false;
+      if (cur_rsp && *cur_rsp > frame.sp_at_push) return true;
+      auto slot_val = view.read_mem(frame.sp_at_push, ptr_bytes_);
+      return !slot_val || *slot_val != frame.ret_va;
+    };
+    bool any_dead = false;
+    for (const auto& frame : st_in.call_stack) {
+      if (frame_dead(frame)) {
+        any_dead = true;
+        break;
+      }
+    }
+    if (any_dead) {
+      st_pruned = st_in;
+      st_pruned.call_stack.erase(std::remove_if(st_pruned.call_stack.begin(), st_pruned.call_stack.end(), frame_dead),
+                                 st_pruned.call_stack.end());
+      st_ptr = &st_pruned;
+    }
+  }
+  const ConcolicState& st = *st_ptr;
   VA next_vpc = eval_vpc(st);
   if (from_nk.vpc != 0 && next_vpc == 0) {
     rep_.vip_symbolized = true;

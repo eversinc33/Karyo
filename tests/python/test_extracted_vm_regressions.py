@@ -213,8 +213,8 @@ def test_vmp3_x86_stack_arg_indirect_call_and_mba(tmp_path: Path) -> None:
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x401100,
             entry_end_va=0x401150,
-            vm_ranges=[(0x401100, 0x401200)],
-            native_call_ranges=[(0x401000, 0x401100)],
+            internal_ranges=[(0x401100, 0x401200)],
+            external_ranges=[(0x401000, 0x401100)],
             custom_symbols={
                 0x401000: ("GetTickCount", 0),
                 0x401010: ("sub_401010", 4),
@@ -367,8 +367,8 @@ def test_aurastealer_dispatcher_split_and_zero_init_arena(tmp_path: Path) -> Non
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x140001000,
             entry_end_va=0x140001040,
-            vm_ranges=[(0x140001000, 0x140001200)],
-            native_call_ranges=[(0x140001300, 0x140001400)],
+            internal_ranges=[(0x140001000, 0x140001200)],
+            external_ranges=[(0x140001300, 0x140001400)],
         ),
         max_nodes=2000,
         max_node_revisits=16,
@@ -423,8 +423,8 @@ def test_pe_patcher_inplace_pdata_merge_and_dir64_relocs(tmp_path: Path) -> None
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x140001000,
             entry_end_va=0x140001040,
-            vm_ranges=[(0x140001000, 0x140001040)],
-            native_call_ranges=[(0x140001A00, 0x140001B00)],
+            internal_ranges=[(0x140001000, 0x140001040)],
+            external_ranges=[(0x140001A00, 0x140001B00)],
         ),
         optimize=True,
     )
@@ -499,8 +499,8 @@ def test_x64_outgoing_call_stack_arg_recovery(tmp_path: Path) -> None:
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x140001000,
             entry_end_va=0x140001080,
-            vm_ranges=[(0x140001000, 0x140001100)],
-            native_call_ranges=[(0x140001200, 0x140001300)],
+            internal_ranges=[(0x140001000, 0x140001100)],
+            external_ranges=[(0x140001200, 0x140001300)],
         ),
         optimize=True,
     )

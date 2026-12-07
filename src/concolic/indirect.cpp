@@ -429,7 +429,7 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
     if (new_vas.empty()) continue;
 
     auto emit_forced_case = [&](const std::string& base_nm, const NodeKey& fnk, const ConcolicState& base_st,
-                                bool is_call_x, VA tgt_va) -> llvm::BasicBlock* {
+                                bool is_call_x, VA call_next_x, VA tgt_va) -> llvm::BasicBlock* {
       llvm::BasicBlock* case_bb =
           llvm::BasicBlock::Create(*ctx_, base_nm + ".fcase_" + std::to_string(tgt_va), out_fn_);
       node_fork_bbs_[fnk].push_back(case_bb);
@@ -437,6 +437,7 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
       SymVal case_sv{llvm::ConstantInt::get(iptr_ty, tgt_va), llvm::APInt(ptr_bits_, tgt_va)};
       ExecStep cs;
       cs.dst_bb = case_bb;
+      cs.cur_insn_next_va = call_next_x;
       cs.st = base_st;
       cs.st.branch_tag = 0;
       handle_control_transfer(cs, case_sv, is_call_x, fnk, cb);
@@ -448,12 +449,13 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
       NodeKey fnk = sit->second.from_nk;
       ConcolicState base_st = sit->second.st;
       bool is_call_x = sit->second.is_call_xfer;
+      VA call_next_x = sit->second.call_next_va;
       std::string base_nm = sit->second.base_bb_name;
       for (VA v : new_vas) {
         sit->second.forced_cases.insert(v);
       }
       for (VA tgt_va : new_vas) {
-        llvm::BasicBlock* case_bb = emit_forced_case(base_nm, fnk, base_st, is_call_x, tgt_va);
+        llvm::BasicBlock* case_bb = emit_forced_case(base_nm, fnk, base_st, is_call_x, call_next_x, tgt_va);
         sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
       }
       any_expanded = true;
@@ -470,7 +472,8 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
       std::vector<std::pair<VA, llvm::BasicBlock*>> cases;
       cases.reserve(new_vas.size());
       for (VA tgt_va : new_vas) {
-        cases.emplace_back(tgt_va, emit_forced_case(base_nm, site.from_nk, site.st, site.is_call_xfer, tgt_va));
+        cases.emplace_back(
+            tgt_va, emit_forced_case(base_nm, site.from_nk, site.st, site.is_call_xfer, site.call_next_va, tgt_va));
       }
       create_open_indirect_switch_from_cases(bb, target_val, site.is_call_xfer, site.from_nk, site.st, cases,
                                              site.target_kind, site.two_vals);
@@ -539,6 +542,7 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
         SymVal case_sv{llvm::ConstantInt::get(iptr_ty, tgt_va), llvm::APInt(ptr_bits_, tgt_va)};
         ExecStep cs;
         cs.dst_bb = target_bb;
+        cs.cur_insn_next_va = site.call_next_va;
         cs.st = std::move(case_st);
         handle_control_transfer(cs, case_sv, /*is_call=*/true, site.from_nk, cb);
       } else {

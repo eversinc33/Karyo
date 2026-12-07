@@ -173,7 +173,7 @@ def main() -> None:
             node_key=karyo.NodeKeySpec(
                 vpc_expr=karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + vip_off, 8),
                 track_rsp_in_ranges=[(vm_lo, vm_hi)],
-                hash_tos_in_vm_ranges=True,
+                hash_call_stack=True,
                 key_exprs=[
                     karyo.StateExpr.reg("RBP"),
                     karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + rkey_off, 4),
@@ -185,8 +185,8 @@ def main() -> None:
             call_boundary=karyo.CallBoundarySpec(
                 entry_va=p.start_va,
                 entry_end_va=p.end_va,
-                vm_ranges=[(vm_lo, vm_hi)],
-                native_call_ranges=[(vm_hi, text_end)],
+                internal_ranges=[(vm_lo, vm_hi)],
+                external_ranges=[(vm_hi, text_end)],
                 noop_vas=[chkstk_hits[0]],
                 custom_symbols=custom_syms,
             ),
@@ -234,7 +234,7 @@ def main() -> None:
                 node_key=karyo.NodeKeySpec(
                     vpc_expr=karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + vip_off, 8),
                     track_rsp_in_ranges=[(vm_lo, vm_hi)],
-                    hash_tos_in_vm_ranges=True,
+                    hash_call_stack=True,
                     key_exprs=[
                         karyo.StateExpr.reg("RBP"),
                         karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + rkey_off, 4),
@@ -246,8 +246,8 @@ def main() -> None:
                 call_boundary=karyo.CallBoundarySpec(
                     entry_va=va,
                     entry_end_va=va + 0x40,
-                    vm_ranges=[(vm_lo, vm_hi)],
-                    native_call_ranges=[(vm_hi, text_end)],
+                    internal_ranges=[(vm_lo, vm_hi)],
+                    external_ranges=[(vm_hi, text_end)],
                     noop_vas=[chkstk_hits[0]],
                     custom_symbols=custom_syms,
                 ),

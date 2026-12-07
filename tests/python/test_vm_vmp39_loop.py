@@ -1188,7 +1188,7 @@ def test_vmp39_devirtualizer_preserves_clean_loop(tmp_path: Path) -> None:
     res = devirt.devirtualize_function(
         proj,
         ENTRY_VA,
-        vm_ranges=[VMP_RANGE],
+        internal_ranges=[VMP_RANGE],
         native_ranges=[NATIVE_RANGE],
         overlay=ov,
     )

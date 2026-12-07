@@ -64,6 +64,8 @@ class NodeStepper {
           s.uniques.clear();
         }
         const CachedInsn& cinsn = blk_.insns[s.insn_idx];
+        s.cur_insn_va = cinsn.dis.va;
+        s.cur_insn_next_va = cinsn.dis.va + cinsn.dis.length;
         if (cinsn.special != SpecialInsnKind::None) {
           if (emit_special_insn(s, cinsn, ir)) {
             forked_or_terminated = true;
@@ -984,7 +986,7 @@ class NodeStepper {
       case ghidra::CPUI_LOAD: {
         SymVal addr = coerce_sv(read_vn(s, cinsn, op.inputs[1], ir), sess_.ptr_bits_, ir);
         if (!addr.cval && addr.twoval &&
-            (sess_.opts_.fork_on_setcc || in_va_ranges(nk_.addr, sess_.opts_.call_boundary.vm_ranges))) {
+            (sess_.opts_.fork_on_setcc || in_va_ranges(nk_.addr, sess_.opts_.call_boundary.internal_ranges))) {
           uint64_t fork_oid = addr.twoval->origin_id;
           VA va0 = addr.twoval->val_for(false);
           VA va1 = addr.twoval->val_for(true);
@@ -1714,6 +1716,19 @@ class NodeStepper {
           bool in_disp = in_va_ranges(nk_.addr, sess_.opts_.node_key.dispatcher_ranges);
           sess_.handle_control_transfer(s, target, /*is_call=*/!in_disp, nk_, ir);
         } else {
+          VA ret_tgt = target.cval->getZExtValue();
+          if (!s.st.call_stack.empty()) {
+            if (s.st.call_stack.back().ret_va == ret_tgt) {
+              s.st.call_stack.pop_back();
+            } else {
+              for (size_t i = s.st.call_stack.size(); i-- > 0;) {
+                if (s.st.call_stack[i].ret_va == ret_tgt) {
+                  s.st.call_stack.resize(i);
+                  break;
+                }
+              }
+            }
+          }
           sess_.handle_control_transfer(s, target, /*is_call=*/false, nk_, ir);
         }
         return true;

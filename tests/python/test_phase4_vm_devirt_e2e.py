@@ -487,8 +487,8 @@ def test_aurastealer_style_vm_auto_discovery_custom_key_and_vmexit_call(tmp_path
         call_boundary = karyo.CallBoundarySpec(
             entry_va=0x140001320,
             entry_end_va=0x140001330,
-            vm_ranges=[(0x140001000, 0x140001300)],
-            native_call_ranges=[(0x140001300, 0x140001320)],
+            internal_ranges=[(0x140001000, 0x140001300)],
+            external_ranges=[(0x140001300, 0x140001320)],
         )
 
         dev = fn.explore_concolic(

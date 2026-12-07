@@ -1819,6 +1819,20 @@ PyObject* py_state_view_read_mem(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
+PyObject* py_state_view_pc(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  if (!PyArg_ParseTuple(args, "O", &cap)) return nullptr;
+  auto* h = unwrap_state_view(cap);
+  if (!h) return nullptr;
+  if (!h->box || !h->box->view) {
+    PyErr_SetString(PyExc_RuntimeError, "ConcolicStateProxy expired outside callback");
+    return nullptr;
+  }
+  KARYO_PY_TRY
+  return PyLong_FromUnsignedLongLong(h->box->view->pc());
+  KARYO_PY_CATCH
+}
+
 namespace {
 bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opts) {
   if (!cfg_dict || !PyDict_Check(cfg_dict)) return true;
@@ -1921,8 +1935,7 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
     }
     if (PyObject* tr = PyDict_GetItemString(nk, "track_rsp_always"))
       opts.node_key.track_rsp_always = PyObject_IsTrue(tr);
-    if (PyObject* ht = PyDict_GetItemString(nk, "hash_tos_in_vm_ranges"))
-      opts.node_key.hash_tos_in_vm_ranges = PyObject_IsTrue(ht);
+    if (PyObject* ht = PyDict_GetItemString(nk, "hash_call_stack")) opts.node_key.hash_call_stack = PyObject_IsTrue(ht);
     if (PyObject* ke = PyDict_GetItemString(nk, "key_exprs"); ke && PySequence_Check(ke)) {
       PyObject* it = PyObject_GetIter(ke);
       PyObject* item = nullptr;
@@ -1981,11 +1994,14 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
       opts.call_boundary.entry_va = PyLong_AsUnsignedLongLong(ev);
     if (PyObject* eev = PyDict_GetItemString(cb, "entry_end_va"))
       opts.call_boundary.entry_end_va = PyLong_AsUnsignedLongLong(eev);
-    if (PyObject* vmr = PyDict_GetItemString(cb, "vm_ranges")) {
-      if (!parse_va_pairs(vmr, opts.call_boundary.vm_ranges)) return false;
+    if (PyObject* ir = PyDict_GetItemString(cb, "internal_ranges")) {
+      if (!parse_va_pairs(ir, opts.call_boundary.internal_ranges)) return false;
     }
-    if (PyObject* ncr = PyDict_GetItemString(cb, "native_call_ranges")) {
-      if (!parse_va_pairs(ncr, opts.call_boundary.native_call_ranges)) return false;
+    if (PyObject* er = PyDict_GetItemString(cb, "external_ranges")) {
+      if (!parse_va_pairs(er, opts.call_boundary.external_ranges)) return false;
+    }
+    if (PyObject* aim = PyDict_GetItemString(cb, "auto_inline_max_insns")) {
+      opts.call_boundary.auto_inline_max_insns = static_cast<uint32_t>(PyLong_AsUnsignedLong(aim));
     }
     if (PyObject* nvas = PyDict_GetItemString(cb, "noop_vas"); nvas && PySequence_Check(nvas)) {
       PyObject* it = PyObject_GetIter(nvas);
@@ -2078,6 +2094,18 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
             if (PyObject* p = PyDict_GetItemString(res, "stdcall_pop_bytes")) {
               ce.stdcall_pop_bytes = static_cast<uint32_t>(PyLong_AsUnsignedLong(p));
             }
+            if (PyObject* cc = PyDict_GetItemString(res, "calling_conv"); cc && PyUnicode_Check(cc)) {
+              std::string ccs = PyUnicode_AsUTF8(cc);
+              if (ccs == "cdecl") ce.calling_conv = karyo::X86CallingConv::Cdecl;
+              else if (ccs == "stdcall") ce.calling_conv = karyo::X86CallingConv::StdCall;
+              else if (ccs == "thiscall") ce.calling_conv = karyo::X86CallingConv::ThisCall;
+              else if (ccs == "fastcall") ce.calling_conv = karyo::X86CallingConv::FastCall;
+              else if (ccs == "auto" || ccs.empty()) ce.calling_conv = karyo::X86CallingConv::Auto;
+              else throw std::invalid_argument("Unknown CallEffect.calling_conv: " + ccs);
+            }
+            if (PyObject* rb = PyDict_GetItemString(res, "ret_bits")) {
+              ce.ret_bits = static_cast<uint32_t>(PyLong_AsUnsignedLong(rb));
+            }
             if (PyObject* nr = PyDict_GetItemString(res, "is_noreturn")) {
               ce.is_noreturn = PyObject_IsTrue(nr);
             }
@@ -2096,7 +2124,10 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
               }
               Py_XDECREF(it);
             }
-            if (!ce.symbol_name.empty()) ret = std::move(ce);
+            if (!ce.symbol_name.empty() || ce.calling_conv != karyo::X86CallingConv::Auto || ce.stdcall_pop_bytes > 0 ||
+                ce.ret_bits > 0 || ce.is_noreturn) {
+              ret = std::move(ce);
+            }
           } else if (PyTuple_Check(res) && PyTuple_Size(res) >= 2) {
             PyObject* s_obj = PyTuple_GetItem(res, 0);
             PyObject* a_obj = PyTuple_GetItem(res, 1);
@@ -2119,6 +2150,56 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
         Py_DECREF(res);
         return ret;
       };
+    }
+    if (PyObject* se = PyDict_GetItemString(cb, "site_effects"); se && PyDict_Check(se)) {
+      PyObject* k = nullptr;
+      PyObject* v = nullptr;
+      Py_ssize_t pos = 0;
+      while (PyDict_Next(se, &pos, &k, &v)) {
+        if (!v || !PyDict_Check(v)) continue;
+        karyo::VA sva = PyLong_AsUnsignedLongLong(k);
+        karyo::CallEffect ce;
+        if (PyObject* s = PyDict_GetItemString(v, "symbol_name"); s && PyUnicode_Check(s)) {
+          ce.symbol_name = PyUnicode_AsUTF8(s);
+        }
+        if (PyObject* a = PyDict_GetItemString(v, "arity")) {
+          ce.arity = static_cast<int>(PyLong_AsLong(a));
+        }
+        if (PyObject* p = PyDict_GetItemString(v, "stdcall_pop_bytes")) {
+          ce.stdcall_pop_bytes = static_cast<uint32_t>(PyLong_AsUnsignedLong(p));
+        }
+        if (PyObject* cc = PyDict_GetItemString(v, "calling_conv"); cc && PyUnicode_Check(cc)) {
+          std::string ccs = PyUnicode_AsUTF8(cc);
+          if (ccs == "cdecl") ce.calling_conv = karyo::X86CallingConv::Cdecl;
+          else if (ccs == "stdcall") ce.calling_conv = karyo::X86CallingConv::StdCall;
+          else if (ccs == "thiscall") ce.calling_conv = karyo::X86CallingConv::ThisCall;
+          else if (ccs == "fastcall") ce.calling_conv = karyo::X86CallingConv::FastCall;
+          else if (ccs == "auto" || ccs.empty()) ce.calling_conv = karyo::X86CallingConv::Auto;
+          else throw std::invalid_argument("Unknown CallEffect.calling_conv: " + ccs);
+        }
+        if (PyObject* rb = PyDict_GetItemString(v, "ret_bits")) {
+          ce.ret_bits = static_cast<uint32_t>(PyLong_AsUnsignedLong(rb));
+        }
+        if (PyObject* nr = PyDict_GetItemString(v, "is_noreturn")) {
+          ce.is_noreturn = PyObject_IsTrue(nr);
+        }
+        if (PyObject* cw = PyDict_GetItemString(v, "clobber_writable_image")) {
+          ce.clobber_writable_image = PyObject_IsTrue(cw);
+        }
+        if (PyObject* cr = PyDict_GetItemString(v, "clobber_ranges")) {
+          parse_va_pairs(cr, ce.clobber_ranges);
+        }
+        if (PyObject* pr = PyDict_GetItemString(v, "preserved_regs"); pr && PySequence_Check(pr)) {
+          PyObject* it = PyObject_GetIter(pr);
+          PyObject* item = nullptr;
+          while (it && (item = PyIter_Next(it)) != nullptr) {
+            if (PyUnicode_Check(item)) ce.preserved_regs.emplace_back(PyUnicode_AsUTF8(item));
+            Py_DECREF(item);
+          }
+          Py_XDECREF(it);
+        }
+        opts.call_boundary.site_effects[sva] = std::move(ce);
+      }
     }
   }
 
@@ -3184,6 +3265,7 @@ NB_MODULE(_karyo_native, m) {
                "Localize surviving synthetic stack addresses onto local addrspace(0) frame alloca.");
   bind_varargs("state_view_read_reg", py_state_view_read_reg, "Read register from StateView.");
   bind_varargs("state_view_read_mem", py_state_view_read_mem, "Read memory from StateView.");
+  bind_varargs("state_view_pc", py_state_view_pc, "Read current PC from StateView.");
   bind_varargs("project_explore_concolic", py_project_explore_concolic, "Run concolic exploration.");
   bind_varargs("project_explore_concolic_batch", py_project_explore_concolic_batch,
                "Run shared-cache batch concolic exploration.");

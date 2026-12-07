@@ -923,6 +923,14 @@ void join_concolic_states(ConcolicState& dst, const ConcolicState& src, const St
   if (merge_branch_tag && dst.branch_tag != src.branch_tag) {
     dst.branch_tag = 0;
   }
+  if (dst.call_stack != src.call_stack) {
+    size_t common = 0;
+    size_t lim = std::min(dst.call_stack.size(), src.call_stack.size());
+    while (common < lim && dst.call_stack[common] == src.call_stack[common]) {
+      ++common;
+    }
+    dst.call_stack.resize(common);
+  }
 }
 
 }  // namespace concolic

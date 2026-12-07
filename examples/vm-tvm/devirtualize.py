@@ -94,9 +94,9 @@ def main() -> None:
 
     tvm_lo = tvm_sec["va"]
     tvm_hi = tvm_lo + align(max(tvm_sec["virtual_size"], tvm_sec["raw_size"]))
-    vm_ranges = [(tvm_lo, tvm_hi)]
+    internal_ranges = [(tvm_lo, tvm_hi)]
 
-    native_call_ranges: list[tuple[int, int]] = []
+    external_ranges: list[tuple[int, int]] = []
     text_range: tuple[int, int] | None = None
     for s in proj.sections:
         if s["name"] == tvm_sec["name"]:
@@ -104,7 +104,7 @@ def main() -> None:
         if "x" in s.get("perm", ""):
             lo = s["va"]
             hi = lo + align(max(s["virtual_size"], s["raw_size"]))
-            native_call_ranges.append((lo, hi))
+            external_ranges.append((lo, hi))
             if s["name"] == ".text":
                 text_range = (lo, hi)
 
@@ -115,14 +115,14 @@ def main() -> None:
             num_args=num_args,
             node_key=karyo.NodeKeySpec(
                 vpc_expr=karyo.StateExpr.reg_mem("rbp", 0x60, 8),
-                track_rsp_in_ranges=vm_ranges,
-                hash_tos_in_vm_ranges=True,
+                track_rsp_in_ranges=internal_ranges,
+                hash_call_stack=True,
             ),
             call_boundary=karyo.CallBoundarySpec(
                 entry_va=va,
                 entry_end_va=end_va if end_va is not None else pdata_end_for(proj, va),
-                vm_ranges=vm_ranges,
-                native_call_ranges=native_call_ranges,
+                internal_ranges=internal_ranges,
+                external_ranges=external_ranges,
                 stack_out_param_sync_bytes=16,
             ),
             max_nodes=50000,

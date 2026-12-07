@@ -128,11 +128,14 @@ void ExplorerSession::emit_arena_clobber_stores(int aidx, VA lo, VA hi, llvm::IR
   if (aidx < 0 || lo >= hi) return;
   llvm::AllocaInst* ai = live_arena_alloca(static_cast<size_t>(aidx));
   if (!ai) return;
-  auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
-  auto* fn_ty = llvm::FunctionType::get(ir.getInt8Ty(), {iptr_ty}, false);
-  auto rd_fn = mod_->getOrInsertFunction("karyo.intrinsic.mem_clobber_byte", fn_ty);
-  if (auto* fdecl = llvm::dyn_cast<llvm::Function>(rd_fn.getCallee())) {
-    fdecl->setOnlyReadsMemory();
+  llvm::Type* ptr0_ty = llvm::PointerType::get(*ctx_, 0);
+  llvm::Type* params[2] = {ptr0_ty, ir.getInt64Ty()};
+  auto* fn_ty = llvm::FunctionType::get(ir.getVoidTy(), params, false);
+  auto clob_fn = mod_->getOrInsertFunction("karyo.intrinsic.clobber_range", fn_ty);
+  if (auto* fdecl = llvm::dyn_cast<llvm::Function>(clob_fn.getCallee())) {
+    fdecl->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Mod));
+    fdecl->addParamAttr(0, llvm::Attribute::WriteOnly);
+    fdecl->addParamAttr(0, llvm::Attribute::NoCapture);
     fdecl->setDoesNotThrow();
     fdecl->setWillReturn();
   }
@@ -140,20 +143,32 @@ void ExplorerSession::emit_arena_clobber_stores(int aidx, VA lo, VA hi, llvm::IR
   VA arena_end = arena_base + arenas_[aidx].size;
   VA start_va = std::max<VA>(lo, arena_base);
   VA end_va = std::min<VA>(hi, arena_end);
-  for (VA p = start_va; p < end_va; ++p) {
-    if (skip_slots && !skip_slots->empty()) {
-      bool covered = false;
-      for (VA sva : *skip_slots) {
-        if (p >= sva && p < sva + ptr_bytes_) {
-          covered = true;
-          break;
-        }
-      }
-      if (covered) continue;
+  if (start_va >= end_va) return;
+
+  // Build maximal contiguous sub-spans of [start_va, end_va) excluding any synced stack slots.
+  std::vector<std::pair<VA, VA>> skips;
+  if (skip_slots && !skip_slots->empty()) {
+    skips.reserve(skip_slots->size());
+    for (VA sva : *skip_slots) {
+      VA slo = std::max<VA>(sva, start_va);
+      VA shi = std::min<VA>(sva + ptr_bytes_, end_va);
+      if (slo < shi) skips.emplace_back(slo, shi);
     }
-    auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), ai, ir.getInt64(p - arena_base));
-    ir.CreateStore(ir.CreateCall(rd_fn, {llvm::ConstantInt::get(iptr_ty, p)}), gep);
+    std::sort(skips.begin(), skips.end());
   }
+
+  auto emit_span = [&](VA slo, VA shi) {
+    if (slo >= shi) return;
+    auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), ai, ir.getInt64(slo - arena_base));
+    ir.CreateCall(clob_fn, {gep, ir.getInt64(shi - slo)});
+  };
+
+  VA cur = start_va;
+  for (const auto& [slo, shi] : skips) {
+    if (slo > cur) emit_span(cur, slo);
+    if (shi > cur) cur = shi;
+  }
+  if (cur < end_va) emit_span(cur, end_va);
 }
 
 // An external call can write through any pointer argument. Mark the reachable data as
@@ -393,8 +408,33 @@ void ExplorerSession::populate_iat_call_effect(const IATImportBinding& binding, 
   }
 }
 
+bool ExplorerSession::is_auto_inline_leaf(VA target) {
+  uint32_t max_n = opts_.call_boundary.auto_inline_max_insns;
+  if (max_n == 0 || !overlay_.is_mapped(target, 1)) return false;
+  if (auto it = leaf_inline_cache_.find(target); it != leaf_inline_cache_.end()) {
+    return it->second;
+  }
+  bool ok = false;
+  VA cur = target;
+  for (uint32_t i = 0; i < max_n; ++i) {
+    auto ins = disasm_.decode_one(overlay_, cur);
+    if (!ins || ins->length == 0) break;
+    if (ins->is_ret) {
+      ok = true;
+      break;
+    }
+    if (ins->is_call || ins->is_branch || ins->is_indirect || ins->mnemonic == "syscall" ||
+        ins->mnemonic == "sysenter" || ins->mnemonic == "int" || ins->mnemonic == "int3" || ins->mnemonic == "ud2") {
+      break;
+    }
+    cur += ins->length;
+  }
+  leaf_inline_cache_.emplace(target, ok);
+  return ok;
+}
+
 ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState& st, bool has_target, VA target,
-                                                             bool is_call_or_jmp_out, CallEffect& out_eff) {
+                                                             bool is_call_or_jmp_out, CallEffect& out_eff, VA site_pc) {
   out_eff = CallEffect{};
   out_eff.arity = (arch_ == Arch::X86_64) ? 4 : 2;
 
@@ -408,7 +448,17 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
 
   StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
                      opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
-                     opts_.symbolic_store_invalidates_writable);
+                     opts_.symbolic_store_invalidates_writable, site_pc);
+  if (site_pc != 0) {
+    if (auto sit = opts_.call_boundary.site_effects.find(site_pc); sit != opts_.call_boundary.site_effects.end()) {
+      out_eff = sit->second;
+      if (arch_ == Arch::X86 && out_eff.stdcall_pop_bytes == 0 && out_eff.calling_conv == X86CallingConv::Auto) {
+        out_eff.stdcall_pop_bytes = win32_stdcall_pop_bytes(out_eff.symbol_name);
+      }
+      if (!out_eff.symbol_name.empty()) auto_bound_syms_[out_eff.symbol_name] = target;
+      return TargetKind::ExternalCall;
+    }
+  }
   if (opts_.call_boundary.custom_call_effect_fn) {
     if (auto ce = opts_.call_boundary.custom_call_effect_fn(view, target)) {
       out_eff = std::move(*ce);
@@ -494,7 +544,33 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
     }
   };
 
-  if (in_va_ranges(target, opts_.call_boundary.native_call_ranges) && !in_entry_body) {
+  auto min_matching_span = [](VA va, const std::vector<std::pair<VA, VA>>& ranges) -> std::optional<uint64_t> {
+    std::optional<uint64_t> best;
+    for (const auto& [lo, hi] : ranges) {
+      if (va >= lo && va < hi) {
+        uint64_t span = hi - lo;
+        if (!best || span < *best) best = span;
+      }
+    }
+    return best;
+  };
+
+  auto ext_span = min_matching_span(target, opts_.call_boundary.external_ranges);
+  auto int_span = min_matching_span(target, opts_.call_boundary.internal_ranges);
+
+  // Most-specific matching range wins: a narrower explicit `internal_ranges` helper overrides
+  // a broader `external_ranges` (e.g. whole `.text`), while a narrower `external_ranges` hole
+  // overrides a broader `internal_ranges` (ties favor `external_ranges`).
+  bool explicit_internal = in_entry_body || (int_span && (!ext_span || *int_span < *ext_span));
+  bool explicit_external = !in_entry_body && ext_span && (!int_span || *ext_span <= *int_span);
+
+  if (explicit_internal && overlay_.is_mapped(target, 1)) {
+    return TargetKind::InternalCode;
+  }
+  if (explicit_external) {
+    if (opts_.call_boundary.auto_inline_max_insns > 0 && is_auto_inline_leaf(target)) {
+      return TargetKind::InternalCode;
+    }
     std::ostringstream ss;
     ss << "__karyo_va_" << std::hex << target;
     out_eff.symbol_name = ss.str();
@@ -503,14 +579,11 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
     return TargetKind::ExternalCall;
   }
 
-  bool in_vm = opts_.call_boundary.vm_ranges.empty()
-                   ? in_va_ranges(target, exec_ranges_)
-                   : (in_va_ranges(target, opts_.call_boundary.vm_ranges) || in_entry_body);
-  if (in_vm && overlay_.is_mapped(target, 1)) {
-    return TargetKind::InternalCode;
-  }
   if (in_va_ranges(target, exec_ranges_) && overlay_.is_mapped(target, 1)) {
-    if (!opts_.call_boundary.vm_ranges.empty()) {
+    if (!opts_.call_boundary.internal_ranges.empty()) {
+      if (opts_.call_boundary.auto_inline_max_insns > 0 && is_auto_inline_leaf(target)) {
+        return TargetKind::InternalCode;
+      }
       std::ostringstream ss;
       ss << "__karyo_va_" << std::hex << target;
       out_eff.symbol_name = ss.str();
@@ -524,7 +597,7 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
 }
 
 void ExplorerSession::pop_and_continue_after_call(ExecStep& s, const NodeKey& nk, llvm::Value* call_res,
-                                                  uint32_t extra_pop, llvm::IRBuilder<>& ir) {
+                                                  uint32_t extra_pop, llvm::IRBuilder<>& ir, bool is_call) {
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   auto sp_opt = read_reg_u64(s.st, sp_reg_name_);
   llvm::APInt ret_ap;
@@ -543,6 +616,22 @@ void ExplorerSession::pop_and_continue_after_call(ExecStep& s, const NodeKey& nk
     } else {
       enqueue_target(nk, ret_addr, s.st, ir);
     }
+  } else if (is_call && s.cur_insn_next_va != 0) {
+    // Syntactic `call` whose `[SP]` return address was lost due to symbolic/widened SP:
+    // advance SP by `ptr_bytes_ + extra_pop` and resume at the fallthrough VA instead of truncating with `ret`.
+    auto [sp_off, sp_sz] = reg_by_name_.at(sp_reg_name_);
+    llvm::Value* sp_val = load_reg_arg(s, sp_reg_name_.c_str(), ir);
+    llvm::Value* new_sp_ir = ir.CreateAdd(sp_val, llvm::ConstantInt::get(iptr_ty, ptr_bytes_ + extra_pop));
+    if (sp_opt) {
+      uint64_t new_sp = *sp_opt + ptr_bytes_ + extra_pop;
+      store_le_apint(s.st.regs.data() + sp_off, llvm::APInt(sp_sz * 8, new_sp), sp_sz);
+      s.st.reg_known.mark(sp_off, sp_sz, true);
+    } else {
+      s.st.reg_known.mark(sp_off, sp_sz, false);
+    }
+    invalidate_reg_cache(s, sp_off, sp_sz);
+    ir.CreateStore(new_sp_ir, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(sp_off)));
+    enqueue_target(nk, s.cur_insn_next_va, s.st, ir);
   } else {
     ++rep_.vm_exits;
     ir.CreateRet(call_res);
@@ -572,34 +661,82 @@ int ExplorerSession::infer_stack_arity(const ConcolicState& st, VA sp_at_call, i
   return arity;
 }
 
-void ExplorerSession::emit_external_call(ExecStep& s, const CallEffect& eff, const NodeKey& nk, llvm::IRBuilder<>& ir) {
+void ExplorerSession::emit_external_call(ExecStep& s, const CallEffect& eff, const NodeKey& nk, llvm::IRBuilder<>& ir,
+                                         bool is_call) {
   ++rep_.external_calls;
   const std::string& sym_name = eff.symbol_name;
   int arity = eff.arity;
   uint32_t stdcall_pop = eff.stdcall_pop_bytes;
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+  const bool ret_i64_pair = (arch_ == Arch::X86 && eff.ret_bits == 64);
+  llvm::Type* ret_ty =
+      ret_i64_pair ? static_cast<llvm::Type*>(llvm::Type::getInt64Ty(*ctx_)) : static_cast<llvm::Type*>(iptr_ty);
   VA sp_at_call = read_reg_u64(s.st, sp_reg_name_).value_or(0);
+
+  // Determine x86 register argument count & LLVM calling convention.
+  int x86_reg_arg_count = 0;
+  llvm::CallingConv::ID x86_cc = llvm::CallingConv::C;
+  if (arch_ == Arch::X86) {
+    switch (eff.calling_conv) {
+      case X86CallingConv::Cdecl:
+        x86_cc = llvm::CallingConv::C;
+        stdcall_pop = 0;
+        break;
+      case X86CallingConv::StdCall:
+        x86_cc = llvm::CallingConv::X86_StdCall;
+        break;
+      case X86CallingConv::ThisCall:
+        x86_cc = llvm::CallingConv::X86_ThisCall;
+        x86_reg_arg_count = 1;
+        break;
+      case X86CallingConv::FastCall:
+        x86_cc = llvm::CallingConv::X86_FastCall;
+        x86_reg_arg_count = 2;
+        break;
+      case X86CallingConv::Auto:
+      default:
+        break;
+    }
+  }
 
   if (auto* existing = mod_->getFunction(sym_name)) {
     arity = static_cast<int>(existing->arg_size());
+    ret_ty = existing->getReturnType();
+    if (arch_ == Arch::X86 && eff.calling_conv == X86CallingConv::Auto) {
+      x86_cc = existing->getCallingConv();
+      if (x86_cc == llvm::CallingConv::X86_ThisCall) x86_reg_arg_count = 1;
+      if (x86_cc == llvm::CallingConv::X86_FastCall) x86_reg_arg_count = 2;
+    }
   } else if (arity < 0) {
     if (arch_ == Arch::X86 && stdcall_pop > 0 && (stdcall_pop % 4u) == 0 && stdcall_pop <= 48u) {
-      arity = static_cast<int>(stdcall_pop / 4u);
+      arity = static_cast<int>(stdcall_pop / 4u) + x86_reg_arg_count;
     } else {
-      arity = infer_stack_arity(s.st, sp_at_call, arch_ == Arch::X86_64 ? 4 : 0);
+      arity = infer_stack_arity(s.st, sp_at_call, arch_ == Arch::X86_64 ? 4 : 0) + x86_reg_arg_count;
     }
   } else if (arity > 12) {
     arity = 4;
   }
 
+  const int x86_stack_args = (arch_ == Arch::X86) ? std::max(0, arity - x86_reg_arg_count) : 0;
+  if (arch_ == Arch::X86) {
+    if (eff.calling_conv == X86CallingConv::Auto) {
+      if (stdcall_pop > 0 && static_cast<uint32_t>(x86_stack_args) * 4u == stdcall_pop) {
+        x86_cc = llvm::CallingConv::X86_StdCall;
+      }
+    } else if (eff.calling_conv == X86CallingConv::StdCall || eff.calling_conv == X86CallingConv::ThisCall ||
+               eff.calling_conv == X86CallingConv::FastCall) {
+      if (stdcall_pop == 0 && x86_stack_args > 0) {
+        stdcall_pop = static_cast<uint32_t>(x86_stack_args) * 4u;
+      }
+    }
+  }
+
   std::vector<llvm::Type*> arg_tys(static_cast<size_t>(arity), iptr_ty);
-  auto* ext_ty = llvm::FunctionType::get(iptr_ty, arg_tys, false);
+  auto* ext_ty = llvm::FunctionType::get(ret_ty, arg_tys, false);
   auto ext_fn = mod_->getOrInsertFunction(sym_name, ext_ty);
-  const bool use_x86_stdcall =
-      (arch_ == Arch::X86 && stdcall_pop > 0 && static_cast<uint32_t>(arity) * 4u == stdcall_pop);
-  if (use_x86_stdcall) {
+  if (arch_ == Arch::X86 && x86_cc != llvm::CallingConv::C) {
     if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee())) {
-      fdecl->setCallingConv(llvm::CallingConv::X86_StdCall);
+      fdecl->setCallingConv(x86_cc);
     }
   }
 
@@ -608,6 +745,7 @@ void ExplorerSession::emit_external_call(ExecStep& s, const CallEffect& eff, con
   std::vector<VA> stack_ptr_args;
 
   static const char* kWin64Regs[4] = {"RCX", "RDX", "R8", "R9"};
+  static const char* kX86RegArgs[2] = {"ECX", "EDX"};
   for (int a = 0; a < arity; ++a) {
     if (arch_ == Arch::X86_64 && a < 4) {
       call_args.push_back(load_reg_arg(s, kWin64Regs[a], ir));
@@ -617,9 +755,17 @@ void ExplorerSession::emit_external_call(ExecStep& s, const CallEffect& eff, con
           stack_ptr_args.push_back(*cv);
         }
       }
+    } else if (arch_ == Arch::X86 && a < x86_reg_arg_count) {
+      call_args.push_back(load_reg_arg(s, kX86RegArgs[a], ir));
+      if (auto cv = read_reg_u64(s.st, kX86RegArgs[a])) {
+        ptr_args.push_back(*cv);
+        if (*cv >= opts_.stack_base && *cv >= sp_at_call && *cv < opts_.stack_top) {
+          stack_ptr_args.push_back(*cv);
+        }
+      }
     } else {
       uint64_t slot_off = (arch_ == Arch::X86_64) ? (0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL)
-                                                  : (0x04ULL + static_cast<uint64_t>(a) * 4ULL);
+                                                  : (0x04ULL + static_cast<uint64_t>(a - x86_reg_arg_count) * 4ULL);
       call_args.push_back(load_stack_arg(s, sp_at_call, slot_off, ptr_args, &stack_ptr_args, ir));
     }
   }
@@ -628,11 +774,11 @@ void ExplorerSession::emit_external_call(ExecStep& s, const CallEffect& eff, con
   flush_stack_sync_slots(s.st, sync_slots, ir);
 
   llvm::CallInst* res = ir.CreateCall(ext_fn, call_args);
-  if (use_x86_stdcall) {
-    res->setCallingConv(llvm::CallingConv::X86_StdCall);
+  if (arch_ == Arch::X86 && x86_cc != llvm::CallingConv::C) {
+    res->setCallingConv(x86_cc);
   } else if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee());
-             fdecl && fdecl->getCallingConv() == llvm::CallingConv::X86_StdCall) {
-    res->setCallingConv(llvm::CallingConv::X86_StdCall);
+             fdecl && fdecl->getCallingConv() != llvm::CallingConv::C) {
+    res->setCallingConv(fdecl->getCallingConv());
   }
   if (eff.is_noreturn) {
     if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee())) {
@@ -669,36 +815,86 @@ void ExplorerSession::emit_external_call(ExecStep& s, const CallEffect& eff, con
   clobber_volatile_regs(s, eff.preserved_regs, ir);
 
   auto [ret_off, ret_sz] = reg_by_name_.at(ret_reg_name_);
-  ir.CreateStore(res, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(ret_off)));
-  s.reg_ssa_cache[ret_off] = {ret_sz, res};
+  llvm::Value* ret_lo = res;
+  if (arch_ == Arch::X86 && res->getType()->isIntegerTy(64)) {
+    ret_lo = ir.CreateTrunc(res, iptr_ty);
+    llvm::Value* ret_hi = ir.CreateTrunc(ir.CreateLShr(res, ir.getInt64(32)), iptr_ty);
+    auto [edx_off, edx_sz] = reg_by_name_.at("EDX");
+    ir.CreateStore(ret_hi, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(edx_off)));
+    s.reg_ssa_cache[edx_off] = {edx_sz, ret_hi};
+  }
+  ir.CreateStore(ret_lo, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(ret_off)));
+  s.reg_ssa_cache[ret_off] = {ret_sz, ret_lo};
 
   reload_stack_sync_slots(s.st, sync_slots, ir);
   s.st.branch_tag = 0;
-  pop_and_continue_after_call(s, nk, res, stdcall_pop, ir);
+  pop_and_continue_after_call(s, nk, ret_lo, stdcall_pop, ir, is_call);
 }
 
 void ExplorerSession::emit_indirect_call(ExecStep& s, llvm::Value* target_val, int arity, const NodeKey& nk,
-                                         llvm::IRBuilder<>& ir, bool is_tail_sentinel) {
+                                         llvm::IRBuilder<>& ir, bool is_tail_sentinel, const CallEffect* eff_override,
+                                         bool is_call) {
   ConcolicState pre_call_st = s.st;
   ++rep_.external_calls;
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+  const bool ret_i64_pair = (arch_ == Arch::X86 && eff_override && eff_override->ret_bits == 64);
+  llvm::Type* ret_ty =
+      ret_i64_pair ? static_cast<llvm::Type*>(llvm::Type::getInt64Ty(*ctx_)) : static_cast<llvm::Type*>(iptr_ty);
   VA sp_at_call = read_reg_u64(s.st, sp_reg_name_).value_or(0);
-  if (arch_ == Arch::X86_64) {
+
+  int x86_reg_arg_count = 0;
+  llvm::CallingConv::ID x86_cc = llvm::CallingConv::C;
+  uint32_t extra_pop = eff_override ? eff_override->stdcall_pop_bytes : 0;
+  if (eff_override && eff_override->arity >= 0) {
+    arity = eff_override->arity;
+  } else if (arch_ == Arch::X86_64) {
     arity = infer_stack_arity(s.st, sp_at_call, arity);
   } else {
     arity = std::max(0, arity);
+  }
+  if (arch_ == Arch::X86 && eff_override) {
+    switch (eff_override->calling_conv) {
+      case X86CallingConv::Cdecl:
+        x86_cc = llvm::CallingConv::C;
+        extra_pop = 0;
+        break;
+      case X86CallingConv::StdCall:
+        x86_cc = llvm::CallingConv::X86_StdCall;
+        if (extra_pop == 0 && arity > 0) extra_pop = static_cast<uint32_t>(arity) * 4u;
+        break;
+      case X86CallingConv::ThisCall:
+        x86_cc = llvm::CallingConv::X86_ThisCall;
+        x86_reg_arg_count = 1;
+        if (extra_pop == 0 && arity > 1) extra_pop = static_cast<uint32_t>(arity - 1) * 4u;
+        break;
+      case X86CallingConv::FastCall:
+        x86_cc = llvm::CallingConv::X86_FastCall;
+        x86_reg_arg_count = 2;
+        if (extra_pop == 0 && arity > 2) extra_pop = static_cast<uint32_t>(arity - 2) * 4u;
+        break;
+      case X86CallingConv::Auto:
+      default:
+        if (extra_pop > 0 && static_cast<uint32_t>(arity) * 4u == extra_pop) {
+          x86_cc = llvm::CallingConv::X86_StdCall;
+        }
+        break;
+    }
   }
 
   std::vector<llvm::Value*> args;
   std::vector<VA> ptr_args;
   static const char* kWin64Regs[4] = {"RCX", "RDX", "R8", "R9"};
+  static const char* kX86RegArgs[2] = {"ECX", "EDX"};
   for (int a = 0; a < arity; ++a) {
     if (arch_ == Arch::X86_64 && a < 4) {
       args.push_back(load_reg_arg(s, kWin64Regs[a], ir));
       if (auto cv = read_reg_u64(s.st, kWin64Regs[a])) ptr_args.push_back(*cv);
+    } else if (arch_ == Arch::X86 && a < x86_reg_arg_count) {
+      args.push_back(load_reg_arg(s, kX86RegArgs[a], ir));
+      if (auto cv = read_reg_u64(s.st, kX86RegArgs[a])) ptr_args.push_back(*cv);
     } else {
       uint64_t slot_off = (arch_ == Arch::X86_64) ? (0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL)
-                                                  : (0x04ULL + static_cast<uint64_t>(a) * 4ULL);
+                                                  : (0x04ULL + static_cast<uint64_t>(a - x86_reg_arg_count) * 4ULL);
       args.push_back(load_stack_arg(s, sp_at_call, slot_off, ptr_args, /*stack_ptr_args=*/nullptr, ir));
     }
   }
@@ -707,9 +903,17 @@ void ExplorerSession::emit_indirect_call(ExecStep& s, llvm::Value* target_val, i
   flush_stack_sync_slots(s.st, sync_slots, ir);
 
   std::vector<llvm::Type*> arg_tys(static_cast<size_t>(arity), iptr_ty);
-  auto* fty = llvm::FunctionType::get(iptr_ty, arg_tys, false);
+  auto* fty = llvm::FunctionType::get(ret_ty, arg_tys, false);
   llvm::Value* fn_ptr = ir.CreateIntToPtr(target_val, llvm::PointerType::get(*ctx_, 0));
   llvm::CallInst* res = ir.CreateCall(fty, fn_ptr, args);
+  if (arch_ == Arch::X86 && x86_cc != llvm::CallingConv::C) {
+    res->setCallingConv(x86_cc);
+  }
+  if (eff_override && eff_override->is_noreturn) {
+    res->setDoesNotReturn();
+    ir.CreateUnreachable();
+    return;
+  }
   if (is_tail_sentinel) {
     llvm::BasicBlock* jbb = ir.GetInsertBlock();
     std::string bname = jbb->getName().str();
@@ -729,15 +933,23 @@ void ExplorerSession::emit_indirect_call(ExecStep& s, llvm::Value* target_val, i
 
   clobber_pointer_memory(s.st, ptr_args, ir, &sync_slots);
   s.mem_ssa_cache.clear();
-  clobber_volatile_regs(s, /*preserved_regs=*/{}, ir);
+  clobber_volatile_regs(s, eff_override ? eff_override->preserved_regs : std::vector<std::string>{}, ir);
 
   auto [ret_off, ret_sz] = reg_by_name_.at(ret_reg_name_);
-  ir.CreateStore(res, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(ret_off)));
-  s.reg_ssa_cache[ret_off] = {ret_sz, res};
+  llvm::Value* ret_lo = res;
+  if (arch_ == Arch::X86 && res->getType()->isIntegerTy(64)) {
+    ret_lo = ir.CreateTrunc(res, iptr_ty);
+    llvm::Value* ret_hi = ir.CreateTrunc(ir.CreateLShr(res, ir.getInt64(32)), iptr_ty);
+    auto [edx_off, edx_sz] = reg_by_name_.at("EDX");
+    ir.CreateStore(ret_hi, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(edx_off)));
+    s.reg_ssa_cache[edx_off] = {edx_sz, ret_hi};
+  }
+  ir.CreateStore(ret_lo, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(ret_off)));
+  s.reg_ssa_cache[ret_off] = {ret_sz, ret_lo};
 
   reload_stack_sync_slots(s.st, sync_slots, ir);
   s.st.branch_tag = 0;
-  pop_and_continue_after_call(s, nk, res, 0, ir);
+  pop_and_continue_after_call(s, nk, ret_lo, extra_pop, ir, is_call);
 }
 
 llvm::SwitchInst* ExplorerSession::create_open_indirect_switch_from_cases(
@@ -854,8 +1066,9 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
     }
   }
 
+  const VA site_pc = s.cur_insn_va ? s.cur_insn_va : nk.addr;
   CallEffect eff;
-  TargetKind kind = classify_target(s.st, has_target, target, /*is_call_or_jmp_out=*/true, eff);
+  TargetKind kind = classify_target(s.st, has_target, target, /*is_call_or_jmp_out=*/true, eff, site_pc);
 
   switch (kind) {
     case TargetKind::SentinelExit: {
@@ -866,14 +1079,18 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
     }
     case TargetKind::NoopHelper: {
       llvm::Value* rv = load_reg_arg(s, ret_reg_name_.c_str(), ir);
-      pop_and_continue_after_call(s, nk, rv, 0, ir);
+      pop_and_continue_after_call(s, nk, rv, 0, ir, is_call);
       break;
     }
     case TargetKind::ExternalCall: {
-      emit_external_call(s, eff, nk, ir);
+      emit_external_call(s, eff, nk, ir, is_call);
       break;
     }
     case TargetKind::InternalCode: {
+      if (is_call && s.cur_insn_next_va != 0 && s.st.call_stack.size() < 16) {
+        VA sp_at_push = read_reg_u64(s.st, sp_reg_name_).value_or(0);
+        s.st.call_stack.push_back(CallFrame{s.cur_insn_next_va, sp_at_push});
+      }
       enqueue_target(nk, target, s.st, ir);
       break;
     }
@@ -888,6 +1105,41 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
       bool in_disp = in_va_ranges(nk.addr, opts_.node_key.dispatcher_ranges);
       if (is_call ||
           (opts_.speculative_indirect_tail_calls && !in_disp && read_reg_u64(s.st, sp_reg_name_).has_value())) {
+        // Check per-site indirect call overrides (`site_effects` or `custom_call_effect_fn`/`custom_call_fn` with
+        // target=0).
+        std::optional<CallEffect> site_eff;
+        if (is_call) {
+          if (auto sit = opts_.call_boundary.site_effects.find(site_pc);
+              sit != opts_.call_boundary.site_effects.end()) {
+            site_eff = sit->second;
+          } else if (auto sit2 = opts_.call_boundary.site_effects.find(nk.addr);
+                     sit2 != opts_.call_boundary.site_effects.end()) {
+            site_eff = sit2->second;
+          } else if (opts_.call_boundary.custom_call_effect_fn || opts_.call_boundary.custom_call_fn) {
+            StateViewImpl view(s.st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
+                               opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
+                               opts_.symbolic_store_invalidates_writable, site_pc);
+            if (opts_.call_boundary.custom_call_effect_fn) {
+              site_eff = opts_.call_boundary.custom_call_effect_fn(view, 0);
+            } else if (opts_.call_boundary.custom_call_fn) {
+              if (auto custom = opts_.call_boundary.custom_call_fn(view, 0)) {
+                CallEffect ce;
+                ce.symbol_name = custom->first;
+                ce.arity = custom->second;
+                if (arch_ == Arch::X86) ce.stdcall_pop_bytes = win32_stdcall_pop_bytes(ce.symbol_name);
+                site_eff = std::move(ce);
+              }
+            }
+          }
+          if (site_eff && !site_eff->symbol_name.empty()) {
+            if (arch_ == Arch::X86 && site_eff->stdcall_pop_bytes == 0 &&
+                site_eff->calling_conv == X86CallingConv::Auto) {
+              site_eff->stdcall_pop_bytes = win32_stdcall_pop_bytes(site_eff->symbol_name);
+            }
+            emit_external_call(s, *site_eff, nk, ir, /*is_call=*/true);
+            break;
+          }
+        }
         // Check if `[RSP]` holds a concrete return address (either `call reg` or VMEXIT `jmp reg`
         // with pushed re-entry stub).
         auto sp_opt = read_reg_u64(s.st, sp_reg_name_);
@@ -895,7 +1147,8 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
         if (sp_opt && read_concrete_mem(*sp_opt, ptr_bytes_, s.st, tos)) {
           VA ret_va = tos.getZExtValue();
           if (ret_va == opts_.sentinel_va || (ret_va >= image_lo_ && ret_va < image_hi_)) {
-            emit_indirect_call(s, target_sv.ir, std::max<int>(4, opts_.num_args), nk, ir, ret_va == opts_.sentinel_va);
+            emit_indirect_call(s, target_sv.ir, std::max<int>(4, opts_.num_args), nk, ir, ret_va == opts_.sentinel_va,
+                               site_eff ? &*site_eff : nullptr, is_call);
             break;
           }
         }
@@ -919,6 +1172,7 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
       site.st = s.st;
       site.is_tail_call = false;
       site.is_call_xfer = is_call;
+      site.call_next_va = is_call ? s.cur_insn_next_va : 0;
       if (target_sv.twoval) {
         site.target_kind = "two_val";
         site.two_vals = std::make_pair(target_sv.twoval->v0, target_sv.twoval->v1);

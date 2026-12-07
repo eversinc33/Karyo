@@ -77,8 +77,8 @@ def main():
     vmp_lo = vmp_sec["va"]
     vmp_hi = vmp_sec["va"] + max(vmp_sec["virtual_size"], vmp_sec["raw_size"])
 
-    vm_ranges = [(vmp_lo, vmp_hi), (0x40C890, 0x40C90A)]
-    native_call_ranges = [(text_lo, 0x40C890), (0x40C90A, text_hi)]
+    internal_ranges = [(vmp_lo, vmp_hi), (0x40C890, 0x40C90A)]
+    external_ranges = [(text_lo, 0x40C890), (0x40C90A, text_hi)]
 
     print(f"[*] .text range: {hex(text_lo)} - {hex(text_hi)}")
     print(f"[*] .vmp0 range: {hex(vmp_lo)} - {hex(vmp_hi)}")
@@ -125,14 +125,14 @@ def main():
         node_key=karyo.NodeKeySpec(
             vpc_expr=karyo.StateExpr.reg("esi"),
             key_exprs=[karyo.StateExpr.reg("edi"), karyo.StateExpr.reg("ebx"), karyo.StateExpr.reg("ebp")],
-            track_rsp_in_ranges=vm_ranges,
+            track_rsp_in_ranges=internal_ranges,
             dispatcher_stack_window=0xD0,
         ),
         call_boundary=karyo.CallBoundarySpec(
             entry_va=0x40C890,
             entry_end_va=0x40C895,
-            vm_ranges=vm_ranges,
-            native_call_ranges=native_call_ranges,
+            internal_ranges=internal_ranges,
+            external_ranges=external_ranges,
             custom_symbols=custom_symbols,
             stack_out_param_sync_bytes=0,
         ),

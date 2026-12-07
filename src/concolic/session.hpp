@@ -53,6 +53,8 @@ class ExplorerSession {
   struct ExecStep {
     size_t insn_idx = 0;
     size_t op_idx = 0;
+    VA cur_insn_va = 0;
+    VA cur_insn_next_va = 0;
     uint32_t intra_forks_in_insn = 0;
     uint32_t intra_back_edges = 0;
     llvm::BasicBlock* dst_bb = nullptr;
@@ -79,6 +81,7 @@ class ExplorerSession {
     ConcolicState st;
     bool is_tail_call = false;
     bool is_call_xfer = false;
+    VA call_next_va = 0;
     std::string target_kind = "symbolic";
     std::optional<std::pair<VA, VA>> two_vals;
     llvm::SwitchInst* parent_sw = nullptr;
@@ -149,13 +152,15 @@ class ExplorerSession {
   const IATImportBinding* resolve_iat_load_target(const llvm::Value* v) const;
   void populate_iat_call_effect(const IATImportBinding& binding, CallEffect& out_eff) const;
   TargetKind classify_target(const ConcolicState& st, bool has_target, VA target, bool is_call_or_jmp_out,
-                             CallEffect& out_eff);
+                             CallEffect& out_eff, VA site_pc = 0);
+  bool is_auto_inline_leaf(VA target);
   void pop_and_continue_after_call(ExecStep& s, const NodeKey& nk, llvm::Value* call_res, uint32_t extra_pop,
-                                   llvm::IRBuilder<>& ir);
+                                   llvm::IRBuilder<>& ir, bool is_call = false);
   int infer_stack_arity(const ConcolicState& st, VA sp_at_call, int min_arity) const;
-  void emit_external_call(ExecStep& s, const CallEffect& eff, const NodeKey& nk, llvm::IRBuilder<>& ir);
+  void emit_external_call(ExecStep& s, const CallEffect& eff, const NodeKey& nk, llvm::IRBuilder<>& ir,
+                          bool is_call = false);
   void emit_indirect_call(ExecStep& s, llvm::Value* target_val, int arity, const NodeKey& nk, llvm::IRBuilder<>& ir,
-                          bool is_tail_sentinel = false);
+                          bool is_tail_sentinel = false, const CallEffect* eff_override = nullptr, bool is_call = true);
   llvm::SwitchInst* create_open_indirect_switch_from_cases(
       llvm::BasicBlock* parent_bb, llvm::Value* target_val, bool is_call, const NodeKey& from_nk,
       const ConcolicState& st, const std::vector<std::pair<VA, llvm::BasicBlock*>>& cases,
@@ -233,6 +238,7 @@ class ExplorerSession {
   std::unordered_set<std::string> opt_resolved_sentinel_sites_;
   std::vector<ConcolicUnresolvedSite> opt_unresolved_sites_;
   std::unordered_map<VA, FunctionSummary> summary_cache_;
+  std::unordered_map<VA, bool> leaf_inline_cache_;
   std::unordered_map<std::string, VA> auto_bound_syms_;
   ConcolicReport rep_;
 };
