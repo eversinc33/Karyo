@@ -1,6 +1,8 @@
 #include <karyo/finite_domain.hpp>
 #include <karyo/llvm_lifter.hpp>
 
+#include "passes/pass_utils.hpp"
+
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/CFG.h>
@@ -331,6 +333,9 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
   if (!idx_val) {
     throw std::invalid_argument("fold_table_load: load pointer does not match indexed access to base_va");
   }
+  if (!idx_val->getType()->isIntegerTy() || idx_val->getType()->getIntegerBitWidth() > 64) {
+    throw std::invalid_argument("fold_table_load: index must be an integer of bitwidth <= 64");
+  }
 
   size_t byte_len = static_cast<size_t>(hi - lo);
   if (byte_len < bits / 8) {
@@ -338,6 +343,10 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
   }
   if (require_const && !overlay.is_constant(base_va + lo, byte_len)) {
     throw std::invalid_argument("fold_table_load: table range is not constant in overlay");
+  }
+  auto summary = passes::TargetWriteSummary::collect(*fn, arch_);
+  if (summary.may_alias(li, base_va + lo, static_cast<uint64_t>(byte_len))) {
+    return false;
   }
   auto raw = overlay.read(base_va + lo, byte_len);
   if (!raw || raw->size() < byte_len) {
@@ -559,7 +568,7 @@ bool LiftedModule::replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
       old_succs.insert(orig_term->getSuccessor(s));
     }
     for (llvm::BasicBlock* os : old_succs) {
-      os->removePredecessor(bb);
+      os->removePredecessor(bb, /*KeepOneInputPHIs=*/true);
     }
   }
 
@@ -812,132 +821,6 @@ uint32_t LiftedModule::fold_icmps(const std::vector<std::tuple<uint32_t, uint32_
   std::string err;
   if (!verify(&err)) {
     throw std::runtime_error("IR verification failed after fold_icmps: " + err);
-  }
-  return static_cast<uint32_t>(resolved.size());
-}
-
-uint32_t LiftedModule::replace_with_icmps(const std::vector<ICmpRewrite>& rewrites) {
-  if (rewrites.empty()) return 0;
-  llvm::Function* fn = primary_defined_function(*mod_, func_name_);
-  if (!fn) throw std::invalid_argument("Module has no defined function");
-
-  auto parse_pred = [](const std::string& p) -> llvm::CmpInst::Predicate {
-    if (p == "eq") return llvm::CmpInst::ICMP_EQ;
-    if (p == "ne") return llvm::CmpInst::ICMP_NE;
-    if (p == "ult") return llvm::CmpInst::ICMP_ULT;
-    if (p == "ule") return llvm::CmpInst::ICMP_ULE;
-    if (p == "ugt") return llvm::CmpInst::ICMP_UGT;
-    if (p == "uge") return llvm::CmpInst::ICMP_UGE;
-    if (p == "slt") return llvm::CmpInst::ICMP_SLT;
-    if (p == "sle") return llvm::CmpInst::ICMP_SLE;
-    if (p == "sgt") return llvm::CmpInst::ICMP_SGT;
-    if (p == "sge") return llvm::CmpInst::ICMP_SGE;
-    throw std::invalid_argument("replace_with_icmps: unsupported icmp predicate: " + p);
-  };
-
-  std::vector<llvm::BasicBlock*> bbs;
-  bbs.reserve(fn->size());
-  for (auto& BB : *fn) {
-    bbs.push_back(&BB);
-  }
-
-  std::vector<std::vector<llvm::Instruction*>> bb_insts(bbs.size());
-  for (size_t bi = 0; bi < bbs.size(); ++bi) {
-    for (auto& I : *bbs[bi]) {
-      bb_insts[bi].push_back(&I);
-    }
-  }
-
-  llvm::ModuleSlotTracker mst(mod_.get(), /*ShouldInitializeAllMetadata=*/false);
-  mst.incorporateFunction(*fn);
-  std::unordered_map<std::string, llvm::Argument*> arg_by_name;
-  for (auto& arg : fn->args()) {
-    std::string disp = value_display_name(&arg, mst);
-    arg_by_name[disp] = &arg;
-    if (!disp.empty() && disp[0] == '%') {
-      arg_by_name[disp.substr(1)] = &arg;
-    }
-  }
-
-  llvm::DominatorTree DT(*fn);
-
-  struct ResolvedRewrite {
-    llvm::Instruction* target = nullptr;
-    llvm::CmpInst::Predicate pred = llvm::CmpInst::ICMP_EQ;
-    llvm::Value* lhs = nullptr;
-    uint64_t rhs_const = 0;
-  };
-  std::vector<ResolvedRewrite> resolved;
-  resolved.reserve(rewrites.size());
-  std::unordered_set<llvm::Instruction*> seen_targets;
-
-  for (const auto& rw : rewrites) {
-    if (rw.target_bb >= bb_insts.size()) {
-      throw std::out_of_range("replace_with_icmps: target bb_index out of range");
-    }
-    if (rw.target_inst >= bb_insts[rw.target_bb].size()) {
-      throw std::out_of_range("replace_with_icmps: target inst_index out of range");
-    }
-    llvm::Instruction* target = bb_insts[rw.target_bb][rw.target_inst];
-    if (!seen_targets.insert(target).second) {
-      throw std::invalid_argument("replace_with_icmps: duplicate target instruction in batch");
-    }
-    if (!target->getType()->isIntegerTy(1) || target->isTerminator()) {
-      throw std::invalid_argument("replace_with_icmps: target must be a non-terminator i1 instruction");
-    }
-
-    llvm::CmpInst::Predicate pred = parse_pred(rw.pred);
-    llvm::Value* lhs = nullptr;
-    if (!rw.lhs_arg_name.empty()) {
-      auto it = arg_by_name.find(rw.lhs_arg_name);
-      if (it == arg_by_name.end()) {
-        throw std::invalid_argument("replace_with_icmps: unknown argument LHS: " + rw.lhs_arg_name);
-      }
-      lhs = it->second;
-    } else {
-      if (rw.lhs_bb >= bb_insts.size() || rw.lhs_inst >= bb_insts[rw.lhs_bb].size()) {
-        throw std::out_of_range("replace_with_icmps: lhs instruction index out of range");
-      }
-      lhs = bb_insts[rw.lhs_bb][rw.lhs_inst];
-    }
-
-    if (!lhs->getType()->isIntegerTy() || lhs->getType()->getIntegerBitWidth() > 64) {
-      throw std::invalid_argument("replace_with_icmps: lhs must be a scalar integer of width <= 64");
-    }
-    if (auto* lhs_i = llvm::dyn_cast<llvm::Instruction>(lhs)) {
-      llvm::Instruction* ins_pt =
-          llvm::isa<llvm::PHINode>(target) ? &*target->getParent()->getFirstInsertionPt() : target;
-      if (lhs_i == target || !DT.dominates(lhs_i, ins_pt)) {
-        throw std::invalid_argument("replace_with_icmps: lhs does not dominate target instruction");
-      }
-    }
-
-    resolved.push_back({target, pred, lhs, rw.rhs_const});
-  }
-
-  for (const auto& r : resolved) {
-    if (auto* lhs_i = llvm::dyn_cast<llvm::Instruction>(r.lhs); lhs_i && seen_targets.contains(lhs_i)) {
-      throw std::invalid_argument("replace_with_icmps: target cannot also be an lhs in the same batch");
-    }
-  }
-
-  for (const auto& r : resolved) {
-    llvm::Instruction* ins_pt =
-        llvm::isa<llvm::PHINode>(r.target) ? &*r.target->getParent()->getFirstInsertionPt() : r.target;
-    llvm::IRBuilder<> B(ins_pt);
-    llvm::Value* rhs = llvm::ConstantInt::get(r.lhs->getType(), r.rhs_const, /*isSigned=*/false);
-    llvm::Value* cmp = B.CreateICmp(r.pred, r.lhs, rhs);
-    r.target->replaceAllUsesWith(cmp);
-  }
-  for (const auto& r : resolved) {
-    if (r.target->use_empty() && !r.target->mayHaveSideEffects()) {
-      r.target->eraseFromParent();
-    }
-  }
-
-  std::string err;
-  if (!verify(&err)) {
-    throw std::runtime_error("IR verification failed after replace_with_icmps: " + err);
   }
   return static_cast<uint32_t>(resolved.size());
 }

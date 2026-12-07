@@ -18,7 +18,6 @@ from .types import (
     IRBasicBlock,
     IRInstruction,
     IRMetrics,
-    IRValue,
 )
 
 
@@ -398,50 +397,6 @@ class LiftedIR:
             self._check_fresh(inst)
             raw.append((int(inst.bb_index), int(inst.inst_index), bool(value)))
         count = int(_native.module_fold_icmps(self._handle, raw))
-        if count > 0:
-            self._sync_workspace()
-        return count
-
-    def replace_with_icmps(
-        self,
-        rewrites: Sequence[tuple[IRInstruction, str, Union[IRValue, IRInstruction], int]],
-    ) -> int:
-        """Batch-replace `i1` instructions with `icmp <pred> <lhs>, <rhs_const>`, verifying IR once."""
-        if not rewrites:
-            return 0
-        raw: list[tuple[int, int, str, str, int, int, int]] = []
-        for target, pred, lhs, rhs_const in rewrites:
-            self._check_fresh(target)
-            if isinstance(lhs, IRInstruction):
-                self._check_fresh(lhs)
-                lhs_arg = ""
-                lhs_bb = int(lhs.bb_index)
-                lhs_inst = int(lhs.inst_index)
-            elif isinstance(lhs, IRValue):
-                if lhs.is_arg:
-                    lhs_arg = str(lhs.name)
-                    lhs_bb = 0
-                    lhs_inst = 0
-                elif lhs.def_bb_index is not None and lhs.def_inst_index is not None:
-                    lhs_arg = ""
-                    lhs_bb = int(lhs.def_bb_index)
-                    lhs_inst = int(lhs.def_inst_index)
-                else:
-                    raise ValueError(f"replace_with_icmps requires an instruction or argument LHS, got {lhs!r}")
-            else:
-                raise TypeError(f"replace_with_icmps LHS must be IRValue or IRInstruction, got {type(lhs)!r}")
-            raw.append(
-                (
-                    int(target.bb_index),
-                    int(target.inst_index),
-                    str(pred),
-                    lhs_arg,
-                    lhs_bb,
-                    lhs_inst,
-                    int(rhs_const) & 0xFFFFFFFFFFFFFFFF,
-                )
-            )
-        count = int(_native.module_replace_with_icmps(self._handle, raw))
         if count > 0:
             self._sync_workspace()
         return count

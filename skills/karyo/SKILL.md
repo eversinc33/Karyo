@@ -144,7 +144,7 @@ with proj.experiment("structured_ir_fold") as exp:
                 #   ir.eval_boolean_cone(ins, strict_01=True)
                 #   ir.fold_load_const(ins, 0x41)
                 #   ir.fold_table_load(ins, base_va=0x477C94, lo=0, hi=16, overlay=proj.overlay)
-                #   ir.fold_icmp(icmp_ins, True) / ir.fold_icmps([(icmp1, False), (icmp2, True)]) / ir.replace_with_icmps([(i1_ins, "eq", lhs, 0)]) / ir.fold_branch(br_ins, True)
+                #   ir.fold_icmp(icmp_ins, True) / ir.fold_icmps([(icmp1, False), (icmp2, True)]) / ir.fold_branch(br_ins, True)
                 #   ir.prune_switch_default(sw_ins) / ir.prune_covered_switches()
                 #   ir.canonicalize_constant_calls([(text_lo, vm_hi)]) / ir.replace_call_with_iat(call_ins, "ZwOpenKey")
                 #   ir.split_overlapping_allocas()

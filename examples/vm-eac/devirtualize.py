@@ -707,7 +707,7 @@ def fold_eac_splitmix_predicates(
 
     folded = ir.fold_icmps(to_fold)
 
-    # Pass 2: Deobfuscate real 2/3-way SplitMix64 equality/inequality checks into plain `icmp eq/ne i64 %x, K`.
+    # Pass 2: Fold provably contradictory/tautological shared-salt SplitMix64 conjunctions/disjunctions.
     if folded > 0:
         blocks = ir.blocks
         by_pos = {(ins.bb_index, ins.inst_index): ins for bb in blocks for ins in bb.insts}
@@ -719,11 +719,7 @@ def fold_eac_splitmix_predicates(
             return (None, None, v.name)
         return (None, None, "")
 
-    # Map each single SplitMix64 icmp (or `xor %icmp, true`) to `(is_eq, x_val, x_key, sig, hits_set)`.
-    # Also include plain `icmp eq/ne i64 %x, K` as a verified leaf so `(sm(x)==sm(K)) & (x==K)` collapses to `x==K`,
-    # and track shared-salt leaves `icmp eq/ne i64 (xor sm(x, k), %S), C` for salt-cancelling pairs.
-    sm_leaf_info: dict[tuple[int, int], tuple[bool, karyo.IRValue, tuple, tuple[int, int, int], frozenset[int]]] = {}
-    plain_cmp_pairs: set[tuple[tuple, int]] = set()
+    # Track shared-salt leaves `icmp eq/ne i64 (xor sm(x, k), %S), C` for salt-cancelling pairs.
     salted_sm_info: dict[tuple[int, int], tuple[bool, karyo.IRValue, tuple, tuple, int, int]] = {}
     for key, ins in by_pos.items():
         if ins.opcode != "icmp" or len(ins.operands) != 2:
@@ -742,28 +738,6 @@ def fold_eac_splitmix_predicates(
             lhs = get_def(op1)
             target_u64 = op0.const_int & MASK64
         else:
-            # Plain `icmp eq/ne i64 %x, K` (small constant)
-            if op1.is_const and op1.const_int is not None:
-                xv, kv = op0, int(op1.const_int) & MASK64
-            elif op0.is_const and op0.const_int is not None:
-                xv, kv = op1, int(op0.const_int) & MASK64
-            else:
-                continue
-            xk = val_key(xv)
-            if xk != (None, None, ""):
-                plain_cmp_pairs.add((xk, kv))
-                sm_leaf_info[key] = (is_eq, xv, xk, (0, 0, kv), frozenset((kv,)))
-            continue
-        sm = match_splitmix_expr(lhs)
-        if sm is not None:
-            x_val, k0, k1 = sm
-            xk = val_key(x_val)
-            if xk == (None, None, ""):
-                continue
-            hits = _probe_splitmix_hits(k0, k1, target_u64, extra_consts=collect_nearby_consts(x_val))
-            if hits:
-                sig = (min(k0, k1), max(k0, k1), target_u64) if k1 != 0 else (k0, 0, target_u64)
-                sm_leaf_info[key] = (is_eq, x_val, xk, sig, frozenset(hits))
             continue
         # Shared-salt leaf: `xor sm(x, k), %S` where `%S` is a non-constant instruction/arg
         if lhs is not None and lhs.opcode == "xor" and len(lhs.operands) == 2:
@@ -777,7 +751,7 @@ def fold_eac_splitmix_predicates(
                         salted_sm_info[key] = (is_eq, xv, xk, sk, k0, target_u64)
                         break
 
-    # Include `xor i1 %sm_icmp, true` as negated leaf for both standard and salted SplitMix64 icmps.
+    # Include `xor i1 %sm_icmp, true` as negated leaf for salted SplitMix64 icmps.
     for key, ins in by_pos.items():
         if ins.opcode == "xor" and ins.bitwidth == 1 and len(ins.operands) == 2:
             a, b = ins.operands
@@ -788,10 +762,6 @@ def fold_eac_splitmix_predicates(
                 src = get_def(b)
             if src is not None:
                 skey = (src.bb_index, src.inst_index)
-                info = sm_leaf_info.get(skey)
-                if info is not None:
-                    is_eq, x_val, xk, sig, hits_set = info
-                    sm_leaf_info[key] = (not is_eq, x_val, xk, sig, hits_set)
                 sinfo = salted_sm_info.get(skey)
                 if sinfo is not None:
                     is_eq, x_val, xk, sk, k0, tgt = sinfo
@@ -832,47 +802,7 @@ def fold_eac_splitmix_predicates(
                 )
         return []
 
-    def collect_bool_tree(
-        ins: karyo.IRInstruction | None, want_and: bool, depth: int = 5
-    ) -> list[tuple[bool, karyo.IRValue, tuple, tuple[int, int, int], frozenset[int]]] | None:
-        if ins is None or depth <= 0:
-            return None
-        key = (ins.bb_index, ins.inst_index)
-        if key in sm_leaf_info:
-            info = sm_leaf_info[key]
-            return [info] if (info[0] == want_and) else None
-        if want_and:
-            if ins.opcode == "and" and ins.bitwidth == 1 and len(ins.operands) == 2:
-                l0 = collect_bool_tree(get_def(ins.operands[0]), True, depth - 1)
-                l1 = collect_bool_tree(get_def(ins.operands[1]), True, depth - 1)
-                return (l0 + l1) if (l0 and l1) else None
-            # `select i1 %a, i1 %b, i1 false` == `and i1 %a, %b`
-            if (
-                ins.opcode == "select" and ins.bitwidth == 1 and len(ins.operands) == 3
-                and ins.operands[2].is_const and ins.operands[2].const_int == 0
-            ):
-                l0 = collect_bool_tree(get_def(ins.operands[0]), True, depth - 1)
-                l1 = collect_bool_tree(get_def(ins.operands[1]), True, depth - 1)
-                return (l0 + l1) if (l0 and l1) else None
-        else:
-            if ins.opcode == "or" and ins.bitwidth == 1 and len(ins.operands) == 2:
-                l0 = collect_bool_tree(get_def(ins.operands[0]), False, depth - 1)
-                l1 = collect_bool_tree(get_def(ins.operands[1]), False, depth - 1)
-                return (l0 + l1) if (l0 and l1) else None
-            # `select i1 %a, i1 true, i1 %b` == `or i1 %a, %b`
-            if (
-                ins.opcode == "select" and ins.bitwidth == 1 and len(ins.operands) == 3
-                and ins.operands[1].is_const and ins.operands[1].const_int == 1
-            ):
-                l0 = collect_bool_tree(get_def(ins.operands[0]), False, depth - 1)
-                l1 = collect_bool_tree(get_def(ins.operands[2]), False, depth - 1)
-                return (l0 + l1) if (l0 and l1) else None
-        return None
-
-    # Identify candidate i1 roots for rewriting, keeping only maximal trees.
-    candidates: dict[tuple[int, int], tuple[karyo.IRInstruction, str, karyo.IRValue, int]] = {}
     const_i1_folds: dict[tuple[int, int], tuple[karyo.IRInstruction, int]] = {}
-    child_of_candidate: set[tuple[int, int]] = set()
     user_map: dict[tuple[int, int], list[tuple[int, int]]] = {}
     for ukey, ins in by_pos.items():
         for op in ins.operands:
@@ -880,78 +810,7 @@ def fold_eac_splitmix_predicates(
                 user_map.setdefault((op.def_bb_index, op.def_inst_index), []).append(ukey)
 
     for key, ins in by_pos.items():
-        # Pattern C: OR-XOR-packed `icmp eq/ne (or (xor sm_i, C_i)...), 0`
-        if ins.opcode == "icmp" and len(ins.operands) == 2 and ("icmp eq i64 " in ins.text or "icmp ne i64 " in ins.text):
-            op0, op1 = ins.operands
-            zero_lhs = None
-            if op1.is_const and op1.const_int == 0:
-                zero_lhs = get_def(op0)
-            elif op0.is_const and op0.const_int == 0:
-                zero_lhs = get_def(op1)
-            if zero_lhs is not None:
-                leaves, all_ok = collect_or_xor_sm_leaves(zero_lhs)
-                if all_ok and len(leaves) >= 2:
-                    common: set[int] | None = None
-                    x_ref: karyo.IRValue | None = None
-                    xk_ref = None
-                    sigs: set[tuple[int, int, int]] = set()
-                    valid_pack = True
-                    for sm_ins, c_u64 in leaves:
-                        sm = match_splitmix_expr(sm_ins)
-                        if sm is None:
-                            valid_pack = False
-                            break
-                        xv, k0, k1 = sm
-                        xk = val_key(xv)
-                        if xk == (None, None, ""):
-                            valid_pack = False
-                            break
-                        if xk_ref is None:
-                            xk_ref, x_ref = xk, xv
-                        elif xk != xk_ref:
-                            valid_pack = False
-                            break
-                        hs = set(_probe_splitmix_hits(k0, k1, c_u64))
-                        common = hs if common is None else (common & hs)
-                        sigs.add((min(k0, k1), max(k0, k1), c_u64) if k1 != 0 else (k0, 0, c_u64))
-                    if valid_pack and x_ref is not None and common and len(common) == 1 and len(sigs) >= 2:
-                        k_sol = next(iter(common))
-                        pred = "eq" if "icmp eq i64 " in ins.text else "ne"
-                        candidates[key] = (ins, pred, x_ref, k_sol)
-                        continue
-            # Single-leaf SplitMix64 icmp that shares `(x_key, K)` with an existing plain `icmp eq/ne %x, K`:
-            if key in sm_leaf_info:
-                is_eq, xv, xk, sig, hs = sm_leaf_info[key]
-                if sig[0] != 0 and len(hs) == 1:
-                    k_sol = next(iter(hs))
-                    if (xk, k_sol) in plain_cmp_pairs:
-                        candidates[key] = (ins, "eq" if is_eq else "ne", xv, k_sol)
-            continue
-
-        # Patterns A & B: `and`/`or`/`select` over 2/3 SplitMix64 (or SplitMix64 + plain) icmps,
-        # plus shared-salt XOR-cancelling pairs `(sm(x,k1)^S==C1) & (sm(x,k2)^S==C2)`.
         if ins.bitwidth != 1 or ins.opcode not in ("and", "or", "select"):
-            continue
-        matched_ab = False
-        for want_and in (True, False):
-            tree = collect_bool_tree(ins, want_and)
-            if not tree or len(tree) < 2:
-                continue
-            xk0 = tree[0][2]
-            if any(t[2] != xk0 for t in tree):
-                continue
-            sigs = {t[3] for t in tree}
-            if len(sigs) < 2 or not any(s[0] != 0 for s in sigs):
-                continue
-            common_hits = set(tree[0][4])
-            for t in tree[1:]:
-                common_hits &= t[4]
-            if len(common_hits) == 1:
-                k_sol = next(iter(common_hits))
-                candidates[key] = (ins, "eq" if want_and else "ne", tree[0][1], k_sol)
-                matched_ab = True
-                break
-        if matched_ab:
             continue
         # Check shared-salt XOR-cancelling pairs inside `and`/`or`/`select`
         for want_and in (True, False):
@@ -973,18 +832,8 @@ def fold_eac_splitmix_predicates(
                         # Provably contradictory conjunction (`false`) or tautological disjunction (`true`)
                         const_i1_folds[key] = (ins, 0 if want_and else 1)
                         break
-                    if len(hits_s) == 1 and len(sleaves) == len(grp):
-                        candidates[key] = (ins, "eq" if want_and else "ne", xv0, hits_s[0])
-                        break
-                if key in const_i1_folds or key in candidates:
+                if key in const_i1_folds:
                     break
-
-    # Skip sub-trees whose users are ALL also in `candidates` or `const_i1_folds`.
-    all_rw_keys = set(candidates.keys()) | set(const_i1_folds.keys())
-    for key in list(candidates):
-        users = user_map.get(key, [])
-        if users and all(u in all_rw_keys for u in users):
-            child_of_candidate.add(key)
 
     const_folded = 0
     for key in sorted(const_i1_folds.keys(), reverse=True):
@@ -994,20 +843,7 @@ def fold_eac_splitmix_predicates(
         ins_f, cval = const_i1_folds[key]
         if ir.replace_uses_with_const(dataclasses.replace(ins_f, ir_version=ir._version), cval, erase=False):
             const_folded += 1
-    to_rewrite = [rw for key, rw in candidates.items() if key not in child_of_candidate and key not in const_i1_folds]
-    if to_rewrite and const_folded > 0:
-        ver = ir._version
-        to_rewrite = [
-            (
-                dataclasses.replace(t_ins, ir_version=ver),
-                pred,
-                dataclasses.replace(lhs, ir_version=ver) if isinstance(lhs, karyo.IRInstruction) else lhs,
-                k_sol,
-            )
-            for t_ins, pred, lhs, k_sol in to_rewrite
-        ]
-    rewritten = ir.replace_with_icmps(to_rewrite) if to_rewrite else 0
-    return folded + rewritten + const_folded
+    return folded + const_folded
 
 
 def harvest_site_targets(

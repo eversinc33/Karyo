@@ -167,9 +167,6 @@ def module_fold_icmp(*args) -> object:
 def module_fold_icmps(*args) -> object:
     """Batch-fold icmp instructions to constant booleans and verify IR once."""
 
-def module_replace_with_icmps(*args) -> object:
-    """Batch-replace i1 instructions with icmp <pred> <lhs>, <rhs_const> and verify IR once."""
-
 def module_fold_branch(*args) -> object:
     """Fold a conditional branch to an unconditional branch with PHI cleanup."""
 
