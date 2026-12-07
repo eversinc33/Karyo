@@ -83,3 +83,113 @@ def test_fix_commit_requires_root_cause_line(tmp_path: Path) -> None:
         "Root cause: CallEffect; local patch avoided: special-casing this call in emit_node()\n"
     )
     assert _check(repo, "message", str(msg)).returncode == 0
+
+
+def test_no_verify_fixpoint_is_rejected_and_annotated_allowed(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _stage(
+        repo,
+        "src/llvm_passes.cpp",
+        '  const char* pipe = "instcombine<no-verify-fixpoint>";\n',
+    )
+    result = _check(repo, "diff")
+    assert result.returncode == 1
+    assert "instcombine<no-verify-fixpoint> banned; use max-iterations=4" in result.stderr
+    assert "instcombine<max-iterations=4>" in result.stderr
+
+    _stage(
+        repo,
+        "src/llvm_passes.cpp",
+        '  const char* pipe = "instcombine<no-verify-fixpoint>";  // KARYO-ALLOW: test\n',
+    )
+    assert _check(repo, "diff").returncode == 0
+
+
+def test_gep_apint64_near_accumulate_constant_offset(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _stage(
+        repo,
+        "src/passes/gep_helper.cpp",
+        "  auto off = llvm::APInt(64, 0);\n"
+        "  if (gep->accumulateConstantOffset(DL, off)) {}\n",
+    )
+    result = _check(repo, "diff")
+    assert result.returncode == 1
+    assert "hardcoded 64-bit APInt for GEP offset; use DataLayout::getIndexSizeInBits" in result.stderr
+    assert "DataLayout::getIndexSizeInBits" in result.stderr
+
+    _stage(
+        repo,
+        "src/passes/gep_helper.cpp",
+        "  auto off = llvm::APInt(64, 0);  // KARYO-ALLOW: 64-bit host offset\n"
+        "  if (gep->accumulateConstantOffset(DL, off)) {}\n",
+    )
+    assert _check(repo, "diff").returncode == 0
+
+    _stage(
+        repo,
+        "src/passes/gep_helper.cpp",
+        "  auto off = llvm::APInt(64, 0);\n"
+        "  int a = 1;\n"
+        "  int b = 2;\n"
+        "  if (gep->accumulateConstantOffset(DL, off)) {}\n",
+    )
+    assert _check(repo, "diff").returncode == 0
+
+
+def test_raw_intrinsic_literal_rejected_outside_intrinsics(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _stage(
+        repo,
+        "src/llvm_lifter.cpp",
+        '  auto* fn = M.getFunction("karyo.intrinsic.rdtsc");\n',
+    )
+    result = _check(repo, "diff")
+    assert result.returncode == 1
+    assert "raw Karyo intrinsic/symbol literal outside intrinsics.{hpp,cpp}" in result.stderr
+    assert "intrinsics.hpp" in result.stderr
+
+    _stage(
+        repo,
+        "src/llvm_lifter.cpp",
+        '  auto* fn = M.getFunction("karyo.intrinsic.rdtsc");  // KARYO-ALLOW: temp\n',
+    )
+    assert _check(repo, "diff").returncode == 0
+
+    _stage(
+        repo,
+        "include/karyo/intrinsics.hpp",
+        '  inline constexpr const char* kRdtsc = "karyo.intrinsic.rdtsc";\n'
+        '  inline constexpr const char* kIatPrefix = "__karyo_iat_";\n',
+    )
+    assert _check(repo, "diff").returncode == 0
+
+
+def test_byte_cond_pattern_and_passes_coverage(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _stage(
+        repo,
+        "src/passes/peephole.cpp",
+        "  if (bytes[0] == 0x48 && bytes[1] == 0x8B) { return true; }\n",
+    )
+    result = _check(repo, "diff")
+    assert result.returncode == 1
+    assert "raw byte-by-byte conditional recognizer; use Zydis" in result.stderr
+    assert "Zydis" in result.stderr
+
+    _stage(
+        repo,
+        "src/passes/peephole.cpp",
+        "  if (bytes[0] == 0x48 && bytes[1] == 0x8B) { return true; }  // KARYO-ALLOW: sig\n",
+    )
+    assert _check(repo, "diff").returncode == 0
+
+    _stage(
+        repo,
+        "src/passes/peephole.cpp",
+        '  return text.find("rsp, rax") != std::string::npos;\n',
+    )
+    result2 = _check(repo, "diff")
+    assert result2.returncode == 1
+    assert "disassembly text match" in result2.stderr
+

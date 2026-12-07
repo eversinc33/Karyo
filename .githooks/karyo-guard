@@ -9,6 +9,7 @@ Both checks are about steering fixes to the layer that owns a concept instead of
 adding another special case in the middle of the lifting/concolic/Z3 core.
 """
 
+from collections import defaultdict, deque
 import re
 import subprocess
 import sys
@@ -17,14 +18,26 @@ ALLOW_MARKER = "KARYO-ALLOW:"
 
 CORE_PATH = re.compile(r"(?:src(?:/[^/]+)*|include/karyo)/[^/]+\.(?:cpp|hpp|h|cc)$")
 LIFTER_PATH = re.compile(
-    r"(?:src/concolic/[^/]+|(?:llvm_lifter|llvm_passes|concolic_explorer|z3_engine|pe_patcher|disasm|emulator|project|ir_verbs|pcode_lowering))\.(cpp|hpp)$"
+    r"(?:src/(?:concolic|passes)/[^/]+|(?:llvm_lifter|llvm_passes|concolic_explorer|z3_engine|z3_ir_eval|pe_patcher|disasm|emulator|project|ir_verbs|pcode_lowering|func_summary|sleigh_engine|cobra_mba|finite_domain))\.(cpp|hpp)$"
 )
-DECLARATIVE_PATH = re.compile(r"(win32_abi_db|x86_semantics|x86_reg_layout|overlay)\.(cpp|hpp)$")
+DECLARATIVE_PATH = re.compile(
+    r"(win32_abi_db|x86_semantics|x86_reg_layout|overlay|pe_runtime_stubs)\.(cpp|hpp)$"
+)
+INTRINSICS_PATH = re.compile(r"intrinsics\.(cpp|hpp)$")
 
 MAGIC_VA = re.compile(r"0x[0-9a-fA-F]{7,16}(?![0-9a-fA-F])")
 BENIGN_HEX = re.compile(r"0x(?:[fF]{4,}|0+|9e3779b97f4a7c15|517cc1b727220a95)(?![0-9a-fA-F])")
 BYTE_PATTERN = re.compile(r"(?:0x[0-9a-fA-F]{2}\s*,\s*){2,}0x[0-9a-fA-F]{2}")
+BYTE_COND_PATTERN = re.compile(
+    r"\[\s*\d+\s*\]\s*==\s*0x[0-9a-fA-F]{2}\b.*&&.*\[\s*\d+\s*\]\s*==\s*0x[0-9a-fA-F]{2}\b"
+)
 DISASM_TEXT_MATCH = re.compile(r'\.(?:find|contains|starts_with)\s*\(\s*"')
+NO_VERIFY_FIXPOINT = re.compile(r"no-verify-fixpoint")
+GEP_APINT_64 = re.compile(r"\bAPInt\s*\(\s*64\b")
+ACCUM_CONST_OFF = re.compile(r"\baccumulateConstantOffset\b")
+RAW_INTRINSIC_LITERAL = re.compile(
+    r'"(?:karyo\.(?:intrinsic\.|x86\.|jump_indirect|va|extern_syms|local_frame)|__karyo_(?:va|iat)_)'
+)
 
 FIX_SUBJECT = re.compile(r"^\s*fix(?:\([^)]*\))?\s*:", re.IGNORECASE)
 ROOT_CAUSE_LINE = re.compile(r"^Root cause: [^\s;].*; local patch avoided: \S.*$", re.MULTILINE)
@@ -33,13 +46,16 @@ DIFF_GUIDANCE = """
 Commit rejected: a new ad-hoc recognizer was added to the core.
 
 Fix the concept in the declarative layer that owns it instead of adding a custom branch to
-llvm_lifter.cpp / src/concolic/*.cpp / z3_engine.cpp / pe_patcher.cpp:
+llvm_lifter.cpp / src/concolic/*.cpp / src/passes/*.cpp / z3_engine.cpp / pe_patcher.cpp:
   - ABI/call behavior   -> CallBoundarySpec / CallEffect / win32_abi_db.hpp
   - exploration state   -> NodeKeySpec / StateExpr / MemoryArena
   - memory assumptions  -> OverlayMap
   - register/flag layout-> x86_reg_layout.hpp
   - P-Code semantics    -> pcode_lowering / x86_semantics
-  - instruction recog.  -> the shared recognizer/table for that concept
+  - instruction recog.  -> Zydis or the shared recognizer/table for that concept
+  - Karyo intrinsics    -> intrinsics.hpp constants/helpers instead of raw string literals
+  - GEP offset bitwidth -> DataLayout::getIndexSizeInBits instead of hardcoded APInt(64, ...)
+  - LLVM InstCombine    -> instcombine<max-iterations=4> instead of no-verify-fixpoint
 
 If a hard-coded constant or byte pattern is genuinely unavoidable, keep it in a
 named constant in the owning layer and annotate the line:
@@ -76,6 +92,7 @@ def staged_added_lines():
 
 def check_diff():
     problems = []
+    gep_windows = defaultdict(lambda: deque(maxlen=3))
     for path, line in staged_added_lines():
         if not CORE_PATH.search(path) or DECLARATIVE_PATH.search(path):
             continue
@@ -85,9 +102,37 @@ def check_diff():
             if not BENIGN_HEX.fullmatch(hex_lit):
                 problems.append((path, "magic VA / hex constant", line))
                 break
+        if NO_VERIFY_FIXPOINT.search(line):
+            problems.append(
+                (path, "instcombine<no-verify-fixpoint> banned; use max-iterations=4", line)
+            )
+        if not INTRINSICS_PATH.search(path) and RAW_INTRINSIC_LITERAL.search(line):
+            problems.append(
+                (path, "raw Karyo intrinsic/symbol literal outside intrinsics.{hpp,cpp}", line)
+            )
+
+        win = gep_windows[path]
+        win.append(line)
+        has_apint_now = bool(GEP_APINT_64.search(line))
+        has_accum_now = bool(ACCUM_CONST_OFF.search(line))
+        if (has_apint_now and any(ACCUM_CONST_OFF.search(w) for w in win)) or (
+            has_accum_now and any(GEP_APINT_64.search(w) for w in win)
+        ):
+            problems.append(
+                (
+                    path,
+                    "hardcoded 64-bit APInt for GEP offset; use DataLayout::getIndexSizeInBits",
+                    line,
+                )
+            )
+
         if LIFTER_PATH.search(path):
             if BYTE_PATTERN.search(line):
                 problems.append((path, "raw byte-pattern recognizer", line))
+            if BYTE_COND_PATTERN.search(line):
+                problems.append(
+                    (path, "raw byte-by-byte conditional recognizer; use Zydis", line)
+                )
             if DISASM_TEXT_MATCH.search(line):
                 problems.append((path, "disassembly text match", line))
 
