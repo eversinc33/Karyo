@@ -1463,6 +1463,28 @@ class Z3Translator {
   uint64_t next_undef_id_ = 0;
 };
 
+z3::solver make_equiv_solver(z3::context& ctx, uint32_t timeout_ms) {
+  z3::tactic simp(ctx, "simplify");
+  z3::tactic skip(ctx, "skip");
+
+  z3::params blast_p(ctx);
+  blast_p.set("max_inflation", 4U);
+  blast_p.set("max_steps", 10000U);
+  z3::tactic blast_ite = z3::with(z3::tactic(ctx, "blast-term-ite"), blast_p) | skip;
+
+  z3::params ctx_p(ctx);
+  ctx_p.set("max_steps", 10000U);
+  z3::tactic ctx_simp = z3::with(z3::tactic(ctx, "ctx-simplify"), ctx_p) | skip;
+
+  z3::tactic base(ctx, "default");
+  z3::tactic pipeline = simp & blast_ite & simp & ctx_simp & base;
+  z3::solver solver = pipeline.mk_solver();
+  z3::params p(ctx);
+  p.set("timeout", timeout_ms);
+  solver.set(p);
+  return solver;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -1666,10 +1688,7 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
       return result;
     }
 
-    z3::solver solver(ctx);
-    z3::params p(ctx);
-    p.set("timeout", opts.timeout_ms);
-    solver.set(p);
+    z3::solver solver = make_equiv_solver(ctx, opts.timeout_ms);
     translator.add_ram_init_constraints(solver);
 
     if (!sa.truncated.is_false() || !sb.truncated.is_false()) {
@@ -1705,12 +1724,18 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
     if (bwa < bwb) ret_a = z3::zext(ret_a, bwb - bwa);
     if (bwb < bwa) ret_b = z3::zext(ret_b, bwa - bwb);
 
-    z3::expr diff_cond =
-        (sa.returned != sb.returned) || (sa.returned && ((ret_a != ret_b) || (sa.ram_mem != sb.ram_mem)));
+    z3::expr diff_body = (ret_a != ret_b);
+    if (!z3::eq(sa.ram_mem, sb.ram_mem)) {
+      diff_body = diff_body || (sa.ram_mem != sb.ram_mem);
+    }
+    z3::expr diff_cond = (sa.returned != sb.returned) || (sa.returned && diff_body);
     if (raw_abi) {
       for (const auto& [slot_idx, expr_a] : sa.state_out) {
         if (sb.state_out.contains(slot_idx)) {
-          diff_cond = diff_cond || (sa.returned && (expr_a != sb.state_out.at(slot_idx)));
+          const z3::expr& expr_b = sb.state_out.at(slot_idx);
+          if (!z3::eq(expr_a, expr_b)) {
+            diff_cond = diff_cond || (sa.returned && (expr_a != expr_b));
+          }
         }
       }
     }
