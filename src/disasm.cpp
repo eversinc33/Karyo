@@ -56,6 +56,15 @@ bool is_bitwise_or_mba_mnemonic(ZydisMnemonic m) {
   }
 }
 
+std::string zydis_reg_lower(ZydisRegister r) {
+  if (r == ZYDIS_REGISTER_NONE) return "";
+  const char* s = ZydisRegisterGetString(r);
+  if (!s) return "";
+  std::string out(s);
+  std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) { return std::tolower(c); });
+  return out;
+}
+
 }  // namespace
 
 std::optional<InstructionInfo> Disassembler::decode_one(const OverlayMap& mem, VA va) const {
@@ -140,15 +149,6 @@ std::optional<InstructionInfo> Disassembler::decode_one(const OverlayMap& mem, V
   }
 
   // Populate structured operands
-  auto zreg_str = [](ZydisRegister r) -> std::string {
-    if (r == ZYDIS_REGISTER_NONE) return "";
-    const char* s = ZydisRegisterGetString(r);
-    if (!s) return "";
-    std::string out(s);
-    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) { return std::tolower(c); });
-    return out;
-  };
-
   info.operands.reserve(zinsn.operand_count_visible);
   for (int i = 0; i < zinsn.operand_count_visible; ++i) {
     const auto& op = zops[i];
@@ -166,13 +166,13 @@ std::optional<InstructionInfo> Disassembler::decode_one(const OverlayMap& mem, V
     switch (op.type) {
       case ZYDIS_OPERAND_TYPE_REGISTER:
         oi.type = "reg";
-        oi.reg = zreg_str(op.reg.value);
+        oi.reg = zydis_reg_lower(op.reg.value);
         break;
       case ZYDIS_OPERAND_TYPE_MEMORY:
         oi.type = "mem";
-        oi.segment = zreg_str(op.mem.segment);
-        oi.base_reg = zreg_str(op.mem.base);
-        oi.index_reg = zreg_str(op.mem.index);
+        oi.segment = zydis_reg_lower(op.mem.segment);
+        oi.base_reg = zydis_reg_lower(op.mem.base);
+        oi.index_reg = zydis_reg_lower(op.mem.index);
         oi.scale = op.mem.scale;
         oi.disp = op.mem.disp.has_displacement ? static_cast<int64_t>(op.mem.disp.value) : 0;
         break;
@@ -201,6 +201,24 @@ std::optional<InstructionInfo> Disassembler::decode_one(const OverlayMap& mem, V
 
   info.raw_bytes.assign(buf, buf + zinsn.length);
   return info;
+}
+
+std::vector<std::string> Disassembler::implicit_written_regs(const uint8_t* raw_bytes, size_t len) const {
+  std::vector<std::string> out;
+  if (!raw_bytes || len == 0) return out;
+  ZydisDecodedInstruction zinsn;
+  ZydisDecodedOperand zops[ZYDIS_MAX_OPERAND_COUNT];
+  if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&impl_->decoder, raw_bytes, len, &zinsn, zops))) {
+    return out;
+  }
+  for (int i = zinsn.operand_count_visible; i < zinsn.operand_count; ++i) {
+    const auto& op = zops[i];
+    if (op.type == ZYDIS_OPERAND_TYPE_REGISTER && (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0) {
+      std::string r = zydis_reg_lower(op.reg.value);
+      if (!r.empty()) out.push_back(std::move(r));
+    }
+  }
+  return out;
 }
 
 std::vector<InstructionInfo> Disassembler::disassemble_range(const OverlayMap& mem, VA va, size_t max_insns) const {
@@ -384,7 +402,8 @@ CFG Disassembler::build_cfg(const OverlayMap& mem, VA entry_va,
   }
 
   cfg.reachable_leaders = static_cast<uint32_t>(leaders.size());
-  cfg.truncated = dropped_blocks || (insn_map.size() >= kMaxInsnsPerFunc) || !cfg.unresolved_indirect_blocks.empty();
+  cfg.budget_truncated = dropped_blocks || (insn_map.size() >= kMaxInsnsPerFunc);
+  cfg.truncated = cfg.budget_truncated || !cfg.unresolved_indirect_blocks.empty();
   return cfg;
 }
 

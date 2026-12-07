@@ -233,12 +233,14 @@ void ConcolicPostOptimizer::run_full() {
       if (!ci || ci->getFunction() != fn_ || ci->arg_size() < 2) continue;
       auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1));
       if (!len_ci || len_ci->getBitWidth() > 64) continue;
-      llvm::APInt clob_ap(64, 0);
+      llvm::APInt clob_ap(dl.getIndexTypeSizeInBits(ci->getArgOperand(0)->getType()), 0);
       llvm::Value* base = ci->getArgOperand(0)->stripAndAccumulateConstantOffsets(dl, clob_ap, true);
       auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
       if (!ai || !ai->isStaticAlloca() || clob_ap.getSExtValue() < 0) continue;
       uint64_t c_lo = static_cast<uint64_t>(clob_ap.getSExtValue());
-      by_alloca[ai].push_back({ci, c_lo, c_lo + len_ci->getZExtValue()});
+      uint64_t c_len = len_ci->getZExtValue();
+      if (c_len > UINT64_MAX - c_lo) continue;
+      by_alloca[ai].push_back({ci, c_lo, c_lo + c_len});
     }
 
     for (auto& [ai, clobs] : by_alloca) {
@@ -252,7 +254,7 @@ void ConcolicPostOptimizer::run_full() {
         for (llvm::Use& u : cur->uses()) {
           llvm::User* usr = u.getUser();
           if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
-            llvm::APInt gap(64, 0);
+            llvm::APInt gap(dl.getIndexTypeSizeInBits(gep->getType()), 0);
             if (!gep->accumulateConstantOffset(dl, gap)) {
               non_escaping = false;
               break;
@@ -261,7 +263,7 @@ void ConcolicPostOptimizer::run_full() {
           } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
             if (seen.insert(bc).second) work.push_back(bc);
           } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
-            llvm::APInt lap(64, 0);
+            llvm::APInt lap(dl.getIndexTypeSizeInBits(cur->getType()), 0);
             llvm::Value* lb = cur->stripAndAccumulateConstantOffsets(dl, lap, true);
             if (lb != ai || lap.getSExtValue() < 0) {
               non_escaping = false;
@@ -354,7 +356,7 @@ void ConcolicPostOptimizer::run_full() {
     ctx_.lm.run_passes("dce,adce,simplifycfg", &fold_ov);
   }
   if (passes::localize_stack_frame(*mod_, ctx_.arch) > 0) {
-    ctx_.lm.run_passes("function(instcombine<no-verify-fixpoint>,dce,adce)", &fold_ov);
+    ctx_.lm.run_passes("function(instcombine,dce,adce)", &fold_ov);
   }
   // Drop `!karyo.local_frame` from pure scalar functions that neither materialized a frame
   // alloca nor retain any memory/pointer/call instructions that could expose stack VAs later.
@@ -551,7 +553,7 @@ std::vector<ConcolicPostOptimizer::SubBuffer> ConcolicPostOptimizer::precarve_ex
     std::vector<llvm::GetElementPtrInst*> geps_to_move;
     for (llvm::User* u : stk_alloca->users()) {
       if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(u)) {
-        llvm::APInt ap(64, 0);
+        llvm::APInt ap(dl.getIndexTypeSizeInBits(gep->getType()), 0);
         if (gep->accumulateConstantOffset(dl, ap)) {
           int64_t off = ap.getSExtValue();
           if (off >= static_cast<int64_t>(rel_lo) && off < static_cast<int64_t>(rel_hi)) {
@@ -561,7 +563,7 @@ std::vector<ConcolicPostOptimizer::SubBuffer> ConcolicPostOptimizer::precarve_ex
       }
     }
     for (llvm::GetElementPtrInst* gep : geps_to_move) {
-      llvm::APInt ap(64, 0);
+      llvm::APInt ap(dl.getIndexTypeSizeInBits(gep->getType()), 0);
       gep->accumulateConstantOffset(dl, ap);
       uint64_t new_off = static_cast<uint64_t>(ap.getSExtValue()) - rel_lo;
       llvm::IRBuilder<> gb(gep);
@@ -712,10 +714,10 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
     return false;
   };
 
-  auto is_plausible_offset = [](llvm::Value* v, auto& self, int depth) -> bool {
+  auto is_plausible_offset = [](llvm::Value* v, auto& self, int depth, bool allow_raw_arg) -> bool {
     if (depth > 8) return false;
     if (llvm::isa<llvm::Argument>(v)) {
-      return v->getType()->isIntegerTy();
+      return allow_raw_arg && v->getType()->isIntegerTy();
     }
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
       if (ci->getBitWidth() > 64) return false;
@@ -754,25 +756,28 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
       }
       if (opc == llvm::Instruction::Shl) {
         if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
-          return sh->getBitWidth() <= 64 && sh->getZExtValue() <= 4 && self(bo->getOperand(0), self, depth + 1);
+          return sh->getBitWidth() <= 64 && sh->getZExtValue() <= 4 &&
+                 self(bo->getOperand(0), self, depth + 1, allow_raw_arg);
         }
         return false;
       }
       if (opc == llvm::Instruction::Mul) {
         if (auto* mc = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
           int64_t mv = mc->getSExtValue();
-          return mv >= -16 && mv <= 16 && self(bo->getOperand(0), self, depth + 1);
+          return mv >= -16 && mv <= 16 && self(bo->getOperand(0), self, depth + 1, allow_raw_arg);
         }
         return false;
       }
       if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Xor ||
           opc == llvm::Instruction::Or) {
-        return self(bo->getOperand(0), self, depth + 1) && self(bo->getOperand(1), self, depth + 1);
+        return self(bo->getOperand(0), self, depth + 1, allow_raw_arg) &&
+               self(bo->getOperand(1), self, depth + 1, allow_raw_arg);
       }
       return false;
     }
     if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
-      return self(sel->getTrueValue(), self, depth + 1) && self(sel->getFalseValue(), self, depth + 1);
+      return self(sel->getTrueValue(), self, depth + 1, allow_raw_arg) &&
+             self(sel->getFalseValue(), self, depth + 1, allow_raw_arg);
     }
     return false;
   };
@@ -881,7 +886,7 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
     return res;
   };
 
-  auto is_neg_biased_base = [&](llvm::Value* base_v, llvm::Value* off_v, VA lo, VA hi) -> bool {
+  auto is_neg_biased_base = [&](llvm::Value* base_v, llvm::Value* off_v, VA lo, VA hi, bool allow_raw_arg) -> bool {
     auto* ci = llvm::dyn_cast<llvm::ConstantInt>(base_v);
     if (!ci || ci->getBitWidth() > 64) return false;
     VA va = ci->getZExtValue();
@@ -892,19 +897,19 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
       if (va >= t.lo && va < t.hi) return false;
     }
     if (contains_va_in_range(off_v, lo, hi, contains_va_in_range, 0)) return false;
-    if (!is_plausible_offset(off_v, is_plausible_offset, 0)) return false;
+    if (!is_plausible_offset(off_v, is_plausible_offset, 0, allow_raw_arg)) return false;
     llvm::DenseSet<llvm::Value*> visiting;
     auto [dmin, dmax] = unsigned_range(off_v, visiting, unsigned_range, 0);
     unsigned bw = ci->getBitWidth();
     uint64_t full_max = (bw == 64) ? UINT64_MAX : ((1ULL << bw) - 1ULL);
     if (dmin < bias) return false;
     if (va > full_max - dmax) return false;
-    if (va + dmin >= hi) return false;
+    if (va + dmax >= hi) return false;
     return true;
   };
 
-  auto can_derive = [&](llvm::Value* v, VA lo, VA hi, llvm::DenseSet<llvm::PHINode*>& active_phis, bool& has_base,
-                        VA& min_base_va, auto& self, int depth) -> bool {
+  auto can_derive = [&](llvm::Value* v, VA lo, VA hi, bool allow_raw_arg, llvm::DenseSet<llvm::PHINode*>& active_phis,
+                        bool& has_base, VA& min_base_va, auto& self, int depth) -> bool {
     if (depth > 16) return false;
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
       if (ci->getBitWidth() <= 64) {
@@ -923,7 +928,8 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
       active_phis.insert(phi);
       bool ok = true;
       for (unsigned pi = 0; pi < phi->getNumIncomingValues(); ++pi) {
-        if (!self(phi->getIncomingValue(pi), lo, hi, active_phis, has_base, min_base_va, self, depth + 1)) {
+        if (!self(phi->getIncomingValue(pi), lo, hi, allow_raw_arg, active_phis, has_base, min_base_va, self,
+                  depth + 1)) {
           ok = false;
           break;
         }
@@ -938,17 +944,32 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
       if (is_add_like) {
         llvm::Value* op0 = bo->getOperand(0);
         llvm::Value* op1 = bo->getOperand(1);
+        auto in_range_bounded = [&](llvm::Value* base_v, llvm::Value* off_v) -> bool {
+          if (auto* bci = llvm::dyn_cast<llvm::ConstantInt>(base_v); bci && bci->getBitWidth() <= 64) {
+            unsigned bbw = bci->getBitWidth();
+            uint64_t fmax = (bbw == 64) ? UINT64_MAX : ((1ULL << bbw) - 1ULL);
+            llvm::DenseSet<llvm::Value*> visiting;
+            auto [dmin, dmax] = unsigned_range(off_v, visiting, unsigned_range, 0);
+            (void)dmin;
+            if (dmax < fmax) {
+              VA bva = bci->getZExtValue();
+              if (bva > fmax - dmax || bva + dmax >= hi) return false;
+            }
+          }
+          return true;
+        };
         if (!contains_va_in_range(op1, lo, hi, contains_va_in_range, 0) &&
-            is_plausible_offset(op1, is_plausible_offset, 0) &&
-            self(op0, lo, hi, active_phis, has_base, min_base_va, self, depth + 1)) {
+            is_plausible_offset(op1, is_plausible_offset, 0, allow_raw_arg) && in_range_bounded(op0, op1) &&
+            self(op0, lo, hi, allow_raw_arg, active_phis, has_base, min_base_va, self, depth + 1)) {
           return true;
         }
         if (!contains_va_in_range(op0, lo, hi, contains_va_in_range, 0) &&
-            is_plausible_offset(op0, is_plausible_offset, 0) &&
-            self(op1, lo, hi, active_phis, has_base, min_base_va, self, depth + 1)) {
+            is_plausible_offset(op0, is_plausible_offset, 0, allow_raw_arg) && in_range_bounded(op1, op0) &&
+            self(op1, lo, hi, allow_raw_arg, active_phis, has_base, min_base_va, self, depth + 1)) {
           return true;
         }
-        if (is_neg_biased_base(op0, op1, lo, hi) || is_neg_biased_base(op1, op0, lo, hi)) {
+        if (is_neg_biased_base(op0, op1, lo, hi, allow_raw_arg) ||
+            is_neg_biased_base(op1, op0, lo, hi, allow_raw_arg)) {
           has_base = true;
           min_base_va = std::min(min_base_va, lo);
           return true;
@@ -959,8 +980,8 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
         llvm::Value* op0 = bo->getOperand(0);
         llvm::Value* op1 = bo->getOperand(1);
         if (!contains_va_in_range(op1, lo, hi, contains_va_in_range, 0) &&
-            is_plausible_offset(op1, is_plausible_offset, 0) &&
-            self(op0, lo, hi, active_phis, has_base, min_base_va, self, depth + 1)) {
+            is_plausible_offset(op1, is_plausible_offset, 0, allow_raw_arg) &&
+            self(op0, lo, hi, allow_raw_arg, active_phis, has_base, min_base_va, self, depth + 1)) {
           return true;
         }
         return false;
@@ -968,21 +989,22 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
       return false;
     }
     if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
-      return self(sel->getTrueValue(), lo, hi, active_phis, has_base, min_base_va, self, depth + 1) &&
-             self(sel->getFalseValue(), lo, hi, active_phis, has_base, min_base_va, self, depth + 1);
+      return self(sel->getTrueValue(), lo, hi, allow_raw_arg, active_phis, has_base, min_base_va, self, depth + 1) &&
+             self(sel->getFalseValue(), lo, hi, allow_raw_arg, active_phis, has_base, min_base_va, self, depth + 1);
     }
     if (auto* cast_i = llvm::dyn_cast<llvm::CastInst>(v)) {
       auto opc = cast_i->getOpcode();
       if ((opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt) &&
           cast_i->getOperand(0)->getType()->getIntegerBitWidth() >= 32) {
-        return self(cast_i->getOperand(0), lo, hi, active_phis, has_base, min_base_va, self, depth + 1);
+        return self(cast_i->getOperand(0), lo, hi, allow_raw_arg, active_phis, has_base, min_base_va, self, depth + 1);
       }
     }
     return false;
   };
 
-  auto widen_step = [&](llvm::IRBuilder<>& sb, llvm::Value* step) -> llvm::Value* {
+  auto widen_step = [&](llvm::IRBuilder<>& sb, llvm::Value* step, bool unsigned_bounded = false) -> llvm::Value* {
     if (step->getType() == i64_ty) return step;
+    if (unsigned_bounded) return sb.CreateZExtOrTrunc(step, i64_ty);
     return (ctx_.arch == Arch::X86) ? sb.CreateSExtOrTrunc(step, i64_ty) : sb.CreateZExtOrTrunc(step, i64_ty);
   };
 
@@ -1019,10 +1041,14 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
         llvm::DenseSet<llvm::PHINode*> ap;
         bool hb = false;
         VA mb = hi;
-        if ((!contains_va_in_range(op1, lo, hi, contains_va_in_range, 0) &&
-             can_derive(op0, lo, hi, ap, hb, mb, can_derive, 0)) ||
-            is_neg_biased_base(op0, op1, lo, hi)) {
+        const bool is_stack_arena = (!targets[tidx].is_subbuf && targets[tidx].arena_idx == ctx_.stack_alloca_idx);
+        if (!contains_va_in_range(op1, lo, hi, contains_va_in_range, 0) &&
+            can_derive(op0, lo, hi, is_stack_arena, ap, hb, mb, can_derive, 0)) {
           res = sb.CreateAdd(self(tidx, op0, self), widen_step(sb, op1));
+        } else if (is_neg_biased_base(op0, op1, lo, hi, is_stack_arena)) {
+          res = sb.CreateAdd(self(tidx, op0, self), widen_step(sb, op1, /*unsigned_bounded=*/true));
+        } else if (is_neg_biased_base(op1, op0, lo, hi, is_stack_arena)) {
+          res = sb.CreateAdd(self(tidx, op1, self), widen_step(sb, op0, /*unsigned_bounded=*/true));
         } else {
           res = sb.CreateAdd(self(tidx, op1, self), widen_step(sb, op0));
         }
@@ -1071,7 +1097,9 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
       llvm::DenseSet<llvm::PHINode*> active_phis;
       bool has_base = false;
       VA min_base_va = targets[ti].hi;
-      if (can_derive(addr, targets[ti].lo, targets[ti].hi, active_phis, has_base, min_base_va, can_derive, 0) &&
+      const bool is_stack_arena = (!targets[ti].is_subbuf && targets[ti].arena_idx == ctx_.stack_alloca_idx);
+      if (can_derive(addr, targets[ti].lo, targets[ti].hi, is_stack_arena, active_phis, has_base, min_base_va,
+                     can_derive, 0) &&
           has_base) {
         llvm::Value* rel_off = build_offset(ti, addr, build_offset);
         llvm::IRBuilder<> B(mi);
@@ -1182,13 +1210,19 @@ void ConcolicPostOptimizer::compact_dynamic_stack_arena(uint64_t min_dyn_off) {
       if (msi->getRawDest() != stk_alloca) return;
       memsets.push_back(msi);
     } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(u)) {
-      llvm::APInt ap(64, 0);
+      llvm::APInt ap(dl.getIndexTypeSizeInBits(gep->getType()), 0);
       if (gep->accumulateConstantOffset(dl, ap)) {
         int64_t off = ap.getSExtValue();
         if (off < 0) return;
         min_off = std::min<uint64_t>(min_off, static_cast<uint64_t>(off));
       } else if (gep->getNumIndices() != 1 || !gep->getSourceElementType()->isIntegerTy(8)) {
         return;
+      } else {
+        llvm::ConstantRange r = passes::compute_value_range_native(gep->getOperand(1), dl, 8);
+        if (r.isEmptySet() || r.isFullSet() || r.getSignedMin().isNegative() || r.getUnsignedMax().ugt(stk_size)) {
+          return;
+        }
+        min_off = std::min<uint64_t>(min_off, r.getUnsignedMin().getZExtValue());
       }
       geps.push_back(gep);
     } else if (auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(u)) {
@@ -1210,7 +1244,7 @@ void ConcolicPostOptimizer::compact_dynamic_stack_arena(uint64_t min_dyn_off) {
   eb.CreateMemSet(new_ai, llvm::ConstantInt::get(i8_ty, 0), compact_sz, llvm::Align(16));
 
   for (llvm::GetElementPtrInst* gep : geps) {
-    llvm::APInt ap(64, 0);
+    llvm::APInt ap(dl.getIndexTypeSizeInBits(gep->getType()), 0);
     if (gep->accumulateConstantOffset(dl, ap)) {
       uint64_t new_off = static_cast<uint64_t>(ap.getSExtValue()) - compact_lo_off;
       llvm::IRBuilder<> gb(gep);
@@ -1332,7 +1366,8 @@ bool ConcolicPostOptimizer::scalarize_small_byte_allocas(llvm::Function& fn) {
           llvm::Value* base = cur->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
           int64_t soff = off.getSExtValue();
           if (msi->isVolatile() || msi->getRawDest() != cur || !len_ci || base != ai || soff < 0 ||
-              static_cast<uint64_t>(soff) + len_ci->getZExtValue() > alloc_bytes) {
+              static_cast<uint64_t>(soff) > alloc_bytes ||
+              len_ci->getZExtValue() > alloc_bytes - static_cast<uint64_t>(soff)) {
             ok = false;
             break;
           }
@@ -1352,7 +1387,6 @@ bool ConcolicPostOptimizer::scalarize_small_byte_allocas(llvm::Function& fn) {
       }
     }
     if (ok && (!plan.loads.empty() || !plan.stores.empty() || !plan.memsets.empty()) &&
-        !ai->getName().starts_with("karyo_regs") &&  // KARYO-ALLOW: LLVM IR alloca name prefix check
         plan.loads.size() + plan.stores.size() <= 128) {
       plans.push_back(std::move(plan));
     }
@@ -1470,7 +1504,8 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
         }
         continue;
       }
-      if (call->getCalledFunction() != nullptr || call->getType() != iptr_ty) continue;
+      if (call->getCalledFunction() != nullptr) continue;
+      if (call->getType() != iptr_ty && !(ctx_.arch == Arch::X86 && call->getType()->isIntegerTy(64))) continue;
       llvm::Value* callee = call->getCalledOperand();
       if (!callee || llvm::Operator::getOpcode(callee) != llvm::Instruction::IntToPtr) continue;
       auto* ci = llvm::dyn_cast<llvm::ConstantInt>(llvm::cast<llvm::Operator>(callee)->getOperand(0));
@@ -1481,9 +1516,15 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       if (!opt_eff || opt_eff->symbol_name.empty()) continue;
       const CallEffect& eff = *opt_eff;
 
+      llvm::Type* ret_ty = (ctx_.arch == Arch::X86 && eff.ret_bits == 64)
+                               ? static_cast<llvm::Type*>(llvm::Type::getInt64Ty(*lctx_))
+                               : static_cast<llvm::Type*>(iptr_ty);
+      if (call->getType() != ret_ty) continue;
+
       int arity = eff.arity;
-      if (auto* existing = mod_->getFunction(eff.symbol_name)) {
-        if (existing->getReturnType() != iptr_ty || existing->isVarArg()) continue;
+      llvm::Function* existing = mod_->getFunction(eff.symbol_name);
+      if (existing) {
+        if (existing->getReturnType() != ret_ty || existing->isVarArg()) continue;
         bool sig_ok = true;
         for (const llvm::Argument& arg : existing->args()) {
           if (arg.getType() != iptr_ty) {
@@ -1496,31 +1537,73 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       } else if (arity < 0) {
         arity = static_cast<int>(call->arg_size());
       }
-      arity = std::clamp(arity, 0, 12);
+      if (arity < 0 || arity > 12 || static_cast<unsigned>(arity) > call->arg_size()) continue;
+
+      llvm::CallingConv::ID x86_cc = call->getCallingConv();
+      if (ctx_.arch == Arch::X86) {
+        if (existing && !existing->use_empty()) {
+          x86_cc = existing->getCallingConv();
+        } else {
+          switch (eff.calling_conv) {
+            case X86CallingConv::Cdecl:
+              x86_cc = llvm::CallingConv::C;
+              break;
+            case X86CallingConv::StdCall:
+              x86_cc = llvm::CallingConv::X86_StdCall;
+              break;
+            case X86CallingConv::ThisCall:
+              x86_cc = llvm::CallingConv::X86_ThisCall;
+              break;
+            case X86CallingConv::FastCall:
+              x86_cc = llvm::CallingConv::X86_FastCall;
+              break;
+            case X86CallingConv::Auto:
+            default: {
+              int reg_cnt = (x86_cc == llvm::CallingConv::X86_ThisCall)   ? 1
+                            : (x86_cc == llvm::CallingConv::X86_FastCall) ? 2
+                                                                          : 0;
+              int stk_args = std::max(0, arity - reg_cnt);
+              if (eff.stdcall_pop_bytes > 0 && static_cast<uint32_t>(stk_args) * 4u == eff.stdcall_pop_bytes &&
+                  x86_cc == llvm::CallingConv::C) {
+                x86_cc = llvm::CallingConv::X86_StdCall;
+              }
+              break;
+            }
+          }
+        }
+      }
 
       bool args_ok = true;
       std::vector<llvm::Value*> call_args;
       call_args.reserve(static_cast<size_t>(arity));
       for (int a = 0; a < arity; ++a) {
-        if (static_cast<unsigned>(a) < call->arg_size()) {
-          llvm::Value* av = call->getArgOperand(static_cast<unsigned>(a));
-          if (av->getType() != iptr_ty) {
-            args_ok = false;
-            break;
-          }
-          call_args.push_back(av);
-        } else {
-          call_args.push_back(llvm::ConstantInt::get(iptr_ty, 0));
+        llvm::Value* av = call->getArgOperand(static_cast<unsigned>(a));
+        if (av->getType() != iptr_ty) {
+          args_ok = false;
+          break;
         }
+        call_args.push_back(av);
       }
       if (!args_ok) continue;
 
       std::vector<llvm::Type*> arg_tys(static_cast<size_t>(arity), iptr_ty);
-      auto* ext_ty = llvm::FunctionType::get(iptr_ty, arg_tys, false);
+      auto* ext_ty = llvm::FunctionType::get(ret_ty, arg_tys, false);
       auto ext_fn = mod_->getOrInsertFunction(eff.symbol_name, ext_ty);
+      if (ctx_.arch == Arch::X86 && x86_cc != llvm::CallingConv::C) {
+        if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee());
+            fdecl && (!existing || existing->use_empty())) {
+          fdecl->setCallingConv(x86_cc);
+        }
+      }
 
       llvm::IRBuilder<> B(call);
       llvm::CallInst* repl = B.CreateCall(ext_fn, call_args);
+      if (ctx_.arch == Arch::X86 && x86_cc != llvm::CallingConv::C) {
+        repl->setCallingConv(x86_cc);
+      } else if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee());
+                 fdecl && fdecl->getCallingConv() != llvm::CallingConv::C) {
+        repl->setCallingConv(fdecl->getCallingConv());
+      }
       if (eff.is_noreturn) {
         if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee())) {
           fdecl->setDoesNotReturn();

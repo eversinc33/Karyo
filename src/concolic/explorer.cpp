@@ -144,6 +144,26 @@ ConcolicReport ExplorerSession::run(std::shared_ptr<ConcolicSession> self_sess) 
     auto* ai = eb.CreateAlloca(aty, nullptr, aname);
     ai->setAlignment(llvm::Align(16));
     eb.CreateMemSet(ai, eb.getInt8(0), arenas_[i].size, llvm::Align(16));
+    if (aname != "karyo_cstack" && aname != "stack") {
+      VA a_lo = arenas_[i].base_va;
+      VA a_hi = a_lo + arenas_[i].size;
+      std::map<VA, uint8_t> init_bytes;
+      for (const auto& reg : overlay_.regions()) {
+        if (reg.data.empty()) continue;
+        VA r_lo = reg.va;
+        VA r_hi = reg.va + reg.data.size();
+        VA o_lo = std::max(a_lo, r_lo);
+        VA o_hi = std::min(a_hi, r_hi);
+        for (VA va = o_lo; va < o_hi; ++va) {
+          init_bytes[va] = reg.data[static_cast<size_t>(va - r_lo)];
+        }
+      }
+      for (const auto& [va, byte_v] : init_bytes) {
+        if (byte_v == 0) continue;
+        auto* gep = eb.CreateInBoundsGEP(i8_ty, ai, eb.getInt64(va - a_lo));
+        eb.CreateStore(eb.getInt8(byte_v), gep);
+      }
+    }
     arena_allocas_[i] = ai;
     if (aname == "karyo_cstack" || aname == "stack") {
       stack_alloca_idx_ = static_cast<int>(i);
@@ -276,6 +296,18 @@ void ExplorerSession::prune_unreachable_nodes() {
     node_cf_deps_.erase(nk);
     node_entry_state_.erase(nk);
     node_revisits_.erase(nk);
+    expanded_node_targets_.erase(nk);
+  }
+  if (!dead_nodes.empty()) {
+    std::set<NodeKey> dead_nk_set(dead_nodes.begin(), dead_nodes.end());
+    for (auto it = indirect_sites_.begin(); it != indirect_sites_.end();) {
+      if (dead_nk_set.contains(it->second.from_nk)) {
+        site_id_to_bname_.erase(it->second.site_id);
+        it = indirect_sites_.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
 
   for (auto& [_, fvec] : node_fork_bbs_) {
@@ -932,10 +964,21 @@ bool ExplorerSession::may_alias_local_stack(llvm::Value* addr_ir, const Concolic
                                          mod_->getDataLayout());
 }
 
+bool ExplorerSession::may_alias_local_stack(llvm::Value* addr_ir, const ExecStep& s) const {
+  if (!opts_.fresh_stack) return false;
+  if (s.block_stack_taint != s.st.reg_stack_taint) {
+    ConcolicState tmp = s.st;
+    tmp.reg_stack_taint = s.block_stack_taint;
+    return concolic::may_alias_local_stack(addr_ir, tmp, opts_.stack_base, stack_arena_end_, out_regs_,
+                                           mod_->getDataLayout());
+  }
+  return concolic::may_alias_local_stack(addr_ir, s.st, opts_.stack_base, stack_arena_end_, out_regs_,
+                                         mod_->getDataLayout());
+}
+
 void ExplorerSession::invalidate_non_arena_mem_ov(ConcolicState& st, bool invalidate_stack) const {
   st.mem_ov.invalidate_if([&](VA va) {
     if (opts_.fresh_stack && va >= opts_.stack_base && va < stack_arena_end_ + 0x200ULL) {
-      if (invalidate_stack && va < opts_.stack_top) return true;
       return false;
     }
     if (find_arena_index(va, 1) >= 0) return false;
@@ -943,6 +986,15 @@ void ExplorerSession::invalidate_non_arena_mem_ov(ConcolicState& st, bool invali
     if (overlay_.read_byte(va, &mut) && mut == MemoryMutability::Constant) return false;
     return true;
   });
+  if (invalidate_stack && opts_.fresh_stack) {
+    if (opts_.stack_base < opts_.stack_top) {
+      st.mem_ov.invalidate_range(opts_.stack_base, opts_.stack_top, SymMemOverlay::kDirtySym, /*mark_absent=*/false);
+    }
+    const VA home_lo = opts_.stack_top + ptr_bytes_;
+    if (home_lo < stack_arena_end_) {
+      st.mem_ov.invalidate_range(home_lo, stack_arena_end_, SymMemOverlay::kDirtySym, /*mark_absent=*/false);
+    }
+  }
 }
 
 bool ExplorerSession::read_concrete_mem(VA va, uint32_t size, const ConcolicState& st, llvm::APInt& out) const {

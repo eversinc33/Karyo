@@ -41,7 +41,7 @@ void run_fast_clone_opt(llvm::Module& m) {
   pb.crossRegisterProxies(lam, fam, cgam, mam);
   llvm::ModulePassManager mpm;
   constexpr const char* kFastClonePasses =
-      "function(simplifycfg,sroa,early-cse,instcombine<no-verify-fixpoint>,sccp,gvn,"
+      "function(simplifycfg,sroa,early-cse,instcombine,sccp,gvn,"
       "correlated-propagation,simplifycfg)";
   if (auto err = pb.parsePassPipeline(mpm, kFastClonePasses)) {
     llvm::consumeError(std::move(err));
@@ -75,8 +75,10 @@ void anchor_dynamic_store_arenas_in_clone(llvm::Module& cloned, llvm::Function& 
         if (!ci || ci->getBitWidth() != ptr_bits) continue;
         VA va = ci->getZExtValue();
         for (size_t i = 0; i < arenas.size(); ++i) {
-          if (!anchor_arena[i] && arenas[i].size > 0 && va >= arenas[i].base_va &&
-              va < arenas[i].base_va + arenas[i].size) {
+          VA lo = arenas[i].base_va;
+          VA hi = lo + arenas[i].size;
+          VA neg_lo = (lo > 0x1000ULL) ? (lo - 0x1000ULL) : 0ULL;
+          if (!anchor_arena[i] && arenas[i].size > 0 && va >= neg_lo && va < hi) {
             anchor_arena[i] = true;
           }
         }
@@ -104,7 +106,9 @@ void anchor_dynamic_store_arenas_in_clone(llvm::Module& cloned, llvm::Function& 
 }
 
 bool collect_exec_finite_targets(llvm::Value* target_expr, const OverlayMap& overlay,
-                                 const std::vector<std::pair<VA, VA>>& exec_ranges, std::vector<VA>& out_vas) {
+                                 const std::vector<std::pair<VA, VA>>& exec_ranges, VA sentinel_va,
+                                 const std::unordered_map<VA, IATImportBinding>& synth_imports,
+                                 std::vector<VA>& out_vas) {
   FiniteDomainOptions fd_opts;
   fd_opts.strict_01 = true;
   fd_opts.max_leaves = 14;
@@ -120,11 +124,15 @@ bool collect_exec_finite_targets(llvm::Value* target_expr, const OverlayMap& ove
     raw.push_back(static_cast<VA>(ap.getZExtValue()));
   }
   for (VA va : raw) {
-    if (in_va_ranges(va, exec_ranges) && overlay.is_mapped(va, 1)) {
-      out_vas.push_back(va);
+    bool valid = (va == sentinel_va) || synth_imports.contains(va) ||
+                 (in_va_ranges(va, exec_ranges) && overlay.is_mapped(va, 1));
+    if (!valid) {
+      out_vas.clear();
+      return false;
     }
+    out_vas.push_back(va);
   }
-  return true;
+  return !out_vas.empty();
 }
 
 bool is_ret_like_tail(const llvm::CallInst* call) {
@@ -182,18 +190,27 @@ void ExplorerSession::recover_constant_rsp_for_sites(const std::unordered_set<st
   auto* probe_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(cloned->getContext()), {ciptr_ty}, false);
   auto probe_fn = cloned->getOrInsertFunction("__karyo_rsp_probe", probe_ty);
   for (auto& cbb : *cfn) {
-    std::string bname = cbb.getName().str();
-    if (!probe_sites.contains(bname)) continue;
-    llvm::IRBuilder<> pb(cbb.getTerminator());
-    auto* gep = pb.CreateInBoundsGEP(pb.getInt8Ty(), cregs, pb.getInt64(rsp_coff));
-    auto* ld = pb.CreateLoad(ciptr_ty, gep);
-    auto* pcall = pb.CreateCall(probe_fn, {ld});
-    pcall->setMetadata("karyo.rsp_site",
-                       llvm::MDNode::get(cloned->getContext(), llvm::MDString::get(cloned->getContext(), bname)));
+    for (auto& I : cbb) {
+      auto* call = llvm::dyn_cast<llvm::CallInst>(&I);
+      if (!call) continue;
+      auto* md = call->getMetadata("karyo.site");
+      if (!md || md->getNumOperands() < 1) continue;
+      auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0));
+      if (!mds) continue;
+      std::string bname = mds->getString().str();
+      if (!probe_sites.contains(bname)) continue;
+      llvm::IRBuilder<> pb(call);
+      auto* gep = pb.CreateInBoundsGEP(pb.getInt8Ty(), cregs, pb.getInt64(rsp_coff));
+      auto* ld = pb.CreateLoad(ciptr_ty, gep);
+      auto* pcall = pb.CreateCall(probe_fn, {ld});
+      pcall->setMetadata("karyo.rsp_site",
+                         llvm::MDNode::get(cloned->getContext(), llvm::MDString::get(cloned->getContext(), bname)));
+    }
   }
 
   run_fast_clone_opt(*cloned);
 
+  std::unordered_map<std::string, std::pair<bool, std::optional<uint64_t>>> probed;
   for (auto& cbb : *cfn) {
     for (auto& I : cbb) {
       auto* call = llvm::dyn_cast<llvm::CallInst>(&I);
@@ -203,13 +220,36 @@ void ExplorerSession::recover_constant_rsp_for_sites(const std::unordered_set<st
       auto* md = call->getMetadata("karyo.rsp_site");
       if (!md || md->getNumOperands() < 1) continue;
       auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0));
+      if (!mds) continue;
+      auto& entry = probed[mds->getString().str()];
+      if (!entry.second.has_value() && !entry.first) entry.first = true;
+      if (!entry.first) continue;
       auto* ci = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
-      if (!mds || !ci) continue;
-      auto sit = indirect_sites_.find(mds->getString().str());
-      if (sit == indirect_sites_.end()) continue;
-      llvm::APInt rsp_ap(rsp_sz * 8, ci->getZExtValue());
-      store_le_apint(sit->second.st.regs.data() + rsp_coff, rsp_ap, rsp_sz);
-      sit->second.st.reg_known.mark(rsp_coff, rsp_sz, true);
+      if (!ci) {
+        entry.first = false;
+        entry.second.reset();
+        continue;
+      }
+      uint64_t val = ci->getZExtValue();
+      if (!entry.second.has_value()) {
+        entry.second = val;
+      } else if (*entry.second != val) {
+        entry.first = false;
+        entry.second.reset();
+      }
+    }
+  }
+  for (const auto& [bname, pr] : probed) {
+    if (!pr.first || !pr.second.has_value()) continue;
+    auto sit = indirect_sites_.find(bname);
+    if (sit == indirect_sites_.end()) continue;
+    uint64_t val = *pr.second;
+    llvm::APInt rsp_ap(rsp_sz * 8, val);
+    store_le_apint(sit->second.st.regs.data() + rsp_coff, rsp_ap, rsp_sz);
+    sit->second.st.reg_known.mark(rsp_coff, rsp_sz, true);
+    erase_overlapping_twoval(sit->second.st.reg_twoval, rsp_coff, rsp_sz);
+    if (opts_.fresh_stack) {
+      sit->second.st.reg_stack_taint.mark(rsp_coff, rsp_sz, is_local_stack_va(val));
     }
   }
 }
@@ -218,6 +258,7 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
                                        std::shared_ptr<ConcolicSession> self_sess) {
   overlay_ = std::move(new_overlay);
   summary_cache_.clear();
+  leaf_inline_cache_.clear();
   opts_.call_boundary = new_opts.call_boundary;
   opts_.node_key = new_opts.node_key;
   opts_.max_nodes = new_opts.max_nodes;
@@ -375,7 +416,8 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
           if (matched_bnames.empty()) continue;
 
           std::vector<VA> exec_tgts;
-          bool finite_ok = collect_exec_finite_targets(target_expr, overlay_, exec_ranges_, exec_tgts);
+          bool finite_ok = collect_exec_finite_targets(target_expr, overlay_, exec_ranges_, opts_.sentinel_va,
+                                                       synth_imports_, exec_tgts);
           for (const std::string& bn : matched_bnames) {
             auto& entry = per_site[bn];
             if (entry.second.empty() && !entry.first) entry.first = true;
@@ -408,7 +450,8 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
   recover_constant_rsp_for_sites(pending_rsp_sites);
 
   bool any_expanded = false;
-  if (!direct_tsets.empty() && expand_target_sets(direct_tsets)) {
+  std::vector<PendingCycleSwitch> pending_cycles;
+  if (!direct_tsets.empty() && expand_target_sets(direct_tsets, &pending_cycles)) {
     any_expanded = true;
   }
 
@@ -461,6 +504,7 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
       any_expanded = true;
     } else {
       JumpIndirectSite site = std::move(sit->second);
+      site_id_to_bname_.erase(site.site_id);
       indirect_sites_.erase(sit);
       llvm::BasicBlock* bb = site.bb;
       llvm::CallInst* jcall = site.call;
@@ -476,20 +520,102 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
             tgt_va, emit_forced_case(base_nm, site.from_nk, site.st, site.is_call_xfer, site.call_next_va, tgt_va));
       }
       create_open_indirect_switch_from_cases(bb, target_val, site.is_call_xfer, site.from_nk, site.st, cases,
-                                             site.target_kind, site.two_vals);
+                                             site.target_kind, site.two_vals, site.call_next_va);
       any_expanded = true;
     }
   }
 
-  if (!resume_tsets.empty() && expand_target_sets(resume_tsets)) {
+  if (!resume_tsets.empty() && expand_target_sets(resume_tsets, &pending_cycles)) {
     any_expanded = true;
   }
 
+  if (!pending_cycles.empty()) {
+    drain_worklist_only();
+    finalize_pending_cycle_switches(pending_cycles);
+  }
   drain_worklist_and_resolve_indirect(/*allow_resolution=*/any_expanded);
   return build_report(std::move(self_sess));
 }
 
-bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& tsets) {
+void ExplorerSession::finalize_pending_cycle_switches(const std::vector<PendingCycleSwitch>& pending_cycles) {
+  auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+  for (const auto& pcs : pending_cycles) {
+    auto sit = indirect_sites_.find(pcs.def_bname);
+    if (sit == indirect_sites_.end()) continue;
+    llvm::BasicBlock* def_bb = sit->second.bb;
+    llvm::Value* orig_def_v = pcs.def_bb;
+    if (!orig_def_v || orig_def_v != def_bb) {
+      continue;
+    }
+    llvm::DenseSet<const llvm::BasicBlock*> live_ancestors;
+    for (const llvm::WeakVH& avh : pcs.ancestors) {
+      if (auto* abb = llvm::dyn_cast_or_null<llvm::BasicBlock>(static_cast<llvm::Value*>(avh))) {
+        live_ancestors.insert(abb);
+      }
+    }
+    bool closes_cycle = false;
+    if (!live_ancestors.empty() && !pcs.case_bbs.empty()) {
+      llvm::DenseSet<const llvm::BasicBlock*> vis;
+      std::deque<const llvm::BasicBlock*> q;
+      for (const llvm::WeakVH& cvh : pcs.case_bbs) {
+        if (auto* cbb = llvm::dyn_cast_or_null<llvm::BasicBlock>(static_cast<llvm::Value*>(cvh))) {
+          if (vis.insert(cbb).second) q.push_back(cbb);
+        }
+      }
+      while (!q.empty() && !closes_cycle) {
+        const llvm::BasicBlock* cur = q.front();
+        q.pop_front();
+        if (!cur->getTerminator()) continue;
+        for (const llvm::BasicBlock* succ : llvm::successors(cur)) {
+          if (succ == def_bb) continue;
+          if (live_ancestors.contains(succ)) {
+            closes_cycle = true;
+            break;
+          }
+          if (vis.insert(succ).second) q.push_back(succ);
+        }
+      }
+    }
+    if (closes_cycle) continue;
+
+    llvm::SwitchInst* sw = sit->second.parent_sw;
+    NodeKey fnk = sit->second.from_nk;
+    site_id_to_bname_.erase(sit->second.site_id);
+    indirect_sites_.erase(sit);
+
+    if (!pcs.was_existing_sw && sw && sw->getNumCases() == 1) {
+      llvm::BasicBlock* parent_bb = sw->getParent();
+      llvm::BasicBlock* only_case = sw->case_begin()->getCaseSuccessor();
+      sw->eraseFromParent();
+      llvm::IRBuilder<> pb(parent_bb);
+      pb.CreateBr(only_case);
+      if (auto fit = node_fork_bbs_.find(fnk); fit != node_fork_bbs_.end()) {
+        fit->second.erase(std::remove(fit->second.begin(), fit->second.end(), def_bb), fit->second.end());
+      }
+      while (!def_bb->empty()) {
+        llvm::Instruction* last = &def_bb->back();
+        if (!last->getType()->isVoidTy()) {
+          last->replaceAllUsesWith(llvm::PoisonValue::get(last->getType()));
+        }
+        last->eraseFromParent();
+      }
+      def_bb->eraseFromParent();
+    } else {
+      while (!def_bb->empty()) {
+        llvm::Instruction* last = &def_bb->back();
+        if (!last->getType()->isVoidTy()) {
+          last->replaceAllUsesWith(llvm::PoisonValue::get(last->getType()));
+        }
+        last->eraseFromParent();
+      }
+      llvm::IRBuilder<> dfb(def_bb);
+      dfb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
+    }
+  }
+}
+
+bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& tsets,
+                                         std::vector<PendingCycleSwitch>* pending_cycles) {
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   bool expanded = false;
   for (const auto& tset : tsets) {
@@ -497,9 +623,11 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
     auto sit = indirect_sites_.find(tset.block_name);
     if (sit == indirect_sites_.end()) continue;
     if (!sit->second.is_call_xfer) {
-      bool all_exec = std::all_of(tset.targets.begin(), tset.targets.end(),
-                                  [&](VA va) { return in_va_ranges(va, exec_ranges_) && overlay_.is_mapped(va, 1); });
-      if (!all_exec) continue;
+      bool all_valid = std::all_of(tset.targets.begin(), tset.targets.end(), [&](VA va) {
+        return va == opts_.sentinel_va || synth_imports_.contains(va) ||
+               (in_va_ranges(va, exec_ranges_) && overlay_.is_mapped(va, 1));
+      });
+      if (!all_valid) continue;
     }
 
     if (sit->second.is_tail_call) {
@@ -514,6 +642,7 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
     }
 
     JumpIndirectSite site = std::move(sit->second);
+    site_id_to_bname_.erase(site.site_id);
     indirect_sites_.erase(sit);
     {
       auto& saved = expanded_node_targets_[site.from_nk];
@@ -538,16 +667,12 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
     auto emit_case_transfer = [&](llvm::BasicBlock* target_bb, VA tgt_va, llvm::IRBuilder<>& cb) {
       ConcolicState case_st = site.st;
       case_st.branch_tag = 0;
-      if (site.is_call_xfer) {
-        SymVal case_sv{llvm::ConstantInt::get(iptr_ty, tgt_va), llvm::APInt(ptr_bits_, tgt_va)};
-        ExecStep cs;
-        cs.dst_bb = target_bb;
-        cs.cur_insn_next_va = site.call_next_va;
-        cs.st = std::move(case_st);
-        handle_control_transfer(cs, case_sv, /*is_call=*/true, site.from_nk, cb);
-      } else {
-        enqueue_target(site.from_nk, tgt_va, case_st, cb);
-      }
+      SymVal case_sv{llvm::ConstantInt::get(iptr_ty, tgt_va), llvm::APInt(ptr_bits_, tgt_va)};
+      ExecStep cs;
+      cs.dst_bb = target_bb;
+      cs.cur_insn_next_va = site.is_call_xfer ? site.call_next_va : 0;
+      cs.st = std::move(case_st);
+      handle_control_transfer(cs, case_sv, /*is_call=*/site.is_call_xfer, site.from_nk, cb);
     };
 
     auto collect_ancestors = [&](const llvm::BasicBlock* start) {
@@ -581,6 +706,7 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
         if (!site.forced_cases.contains(tgt_va)) newly_added.push_back(tgt_va);
       }
       bool closed_cycle = false;
+      std::vector<llvm::BasicBlock*> added_bbs;
       for (VA tgt_va : newly_added) {
         site.forced_cases.insert(tgt_va);
         std::string cname =
@@ -590,11 +716,27 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
         llvm::IRBuilder<> cb(case_bb);
         emit_case_transfer(case_bb, tgt_va, cb);
         if (case_closes_cycle(case_bb)) closed_cycle = true;
+        added_bbs.push_back(case_bb);
         site.parent_sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
       }
+      if (pending_cycles && check_cycle) {
+        site_id_to_bname_[site.site_id] = tset.block_name;
+        indirect_sites_[tset.block_name] = std::move(site);
+        std::vector<llvm::WeakVH> case_vhs;
+        case_vhs.reserve(added_bbs.size());
+        for (llvm::BasicBlock* cbb : added_bbs)
+          case_vhs.emplace_back(cbb);
+        std::vector<llvm::WeakVH> anc_vhs;
+        anc_vhs.reserve(ancestors.size());
+        for (const llvm::BasicBlock* abb : ancestors)
+          anc_vhs.emplace_back(const_cast<llvm::BasicBlock*>(abb));
+        pending_cycles->push_back(
+            {tset.block_name, llvm::WeakVH(bb), std::move(case_vhs), std::move(anc_vhs), /*was_existing_sw=*/true});
+        expanded = true;
+        continue;
+      }
       if (closed_cycle) {
-        // Adding a new loop back-edge introduces new loop PHIs that can expose additional
-        // targets on subsequent iterations; keep `.fswdef` open until a forward/fixed round.
+        site_id_to_bname_[site.site_id] = tset.block_name;
         indirect_sites_[tset.block_name] = std::move(site);
         expanded = true;
         continue;
@@ -636,6 +778,7 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
     } else {
       std::string base_nm = bb->getName().str();
       std::vector<std::pair<VA, llvm::BasicBlock*>> cases;
+      std::vector<llvm::BasicBlock*> added_bbs;
       cases.reserve(tset.targets.size());
       bool closed_cycle = false;
       for (VA tgt_va : tset.targets) {
@@ -645,15 +788,29 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
         llvm::IRBuilder<> cb(case_bb);
         emit_case_transfer(case_bb, tgt_va, cb);
         if (case_closes_cycle(case_bb)) closed_cycle = true;
+        added_bbs.push_back(case_bb);
         cases.emplace_back(tgt_va, case_bb);
       }
 
-      if (closed_cycle) {
-        // Expanding a target that actually closes a CFG back-edge creates new loop PHIs
-        // even when the loop header's concolic state is already widened. Keep an open default
-        // `@karyo.jump_indirect` so loop-exit targets exposed by the new PHIs are not sealed off.
+      if (pending_cycles && check_cycle) {
+        llvm::SwitchInst* sw =
+            create_open_indirect_switch_from_cases(bb, target_val, site.is_call_xfer, site.from_nk, site.st, cases,
+                                                   site.target_kind, site.two_vals, site.call_next_va);
+        llvm::BasicBlock* def_dest = sw->getDefaultDest();
+        std::string def_bname = def_dest->getName().str();
+        std::vector<llvm::WeakVH> case_vhs;
+        case_vhs.reserve(added_bbs.size());
+        for (llvm::BasicBlock* cbb : added_bbs)
+          case_vhs.emplace_back(cbb);
+        std::vector<llvm::WeakVH> anc_vhs;
+        anc_vhs.reserve(ancestors.size());
+        for (const llvm::BasicBlock* abb : ancestors)
+          anc_vhs.emplace_back(const_cast<llvm::BasicBlock*>(abb));
+        pending_cycles->push_back({std::move(def_bname), llvm::WeakVH(def_dest), std::move(case_vhs),
+                                   std::move(anc_vhs), /*was_existing_sw=*/false});
+      } else if (closed_cycle) {
         create_open_indirect_switch_from_cases(bb, target_val, site.is_call_xfer, site.from_nk, site.st, cases,
-                                               site.target_kind, site.two_vals);
+                                               site.target_kind, site.two_vals, site.call_next_va);
       } else if (cases.size() == 1) {
         llvm::IRBuilder<> sb(bb);
         sb.CreateBr(cases[0].second);
@@ -716,7 +873,8 @@ std::vector<IndirectTargetSet> ExplorerSession::resolve_indirect_sites_finite_do
         if (entry.second.empty() && !entry.first) entry.first = true;
         if (!entry.first) continue;
         std::vector<VA> exec_tgts;
-        if (collect_exec_finite_targets(target_expr, overlay_, exec_ranges_, exec_tgts)) {
+        if (collect_exec_finite_targets(target_expr, overlay_, exec_ranges_, opts_.sentinel_va, synth_imports_,
+                                        exec_tgts)) {
           entry.second.insert(entry.second.end(), exec_tgts.begin(), exec_tgts.end());
         } else {
           entry.first = false;
@@ -762,8 +920,10 @@ void ExplorerSession::drain_worklist_and_resolve_indirect(bool allow_resolution)
           Z3Engine::enumerate_indirect_targets(*raw_lm_, &overlay_, /*max_targets=*/32, opts_.z3_indirect_timeout_ms);
     }
 
-    if (!expand_target_sets(tsets)) break;
+    std::vector<PendingCycleSwitch> round_cycles;
+    if (!expand_target_sets(tsets, &round_cycles)) break;
     drain_worklist_only();
+    finalize_pending_cycle_switches(round_cycles);
   }
 }
 

@@ -8,6 +8,7 @@
 #include <karyo/z3_engine.hpp>
 
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
@@ -59,6 +60,7 @@ class ExplorerSession {
     uint32_t intra_back_edges = 0;
     llvm::BasicBlock* dst_bb = nullptr;
     ConcolicState st;
+    KnownSet block_stack_taint;
     std::unordered_map<uint64_t, SymVal> uniques;
     llvm::DenseMap<uint32_t, std::pair<uint32_t, llvm::Value*>> reg_ssa_cache;
     llvm::DenseMap<VA, std::pair<uint32_t, llvm::Value*>> mem_ssa_cache;
@@ -98,8 +100,17 @@ class ExplorerSession {
   ConcolicReport build_report(std::shared_ptr<ConcolicSession> self_sess);
 
   // --- Indirect-target resolution & incremental resumption (indirect.cpp) ---
+  struct PendingCycleSwitch {
+    std::string def_bname;
+    llvm::WeakVH def_bb;
+    std::vector<llvm::WeakVH> case_bbs;
+    std::vector<llvm::WeakVH> ancestors;
+    bool was_existing_sw = false;
+  };
   void recover_constant_rsp_for_sites(const std::unordered_set<std::string>& candidate_sites);
-  bool expand_target_sets(const std::vector<IndirectTargetSet>& tsets);
+  bool expand_target_sets(const std::vector<IndirectTargetSet>& tsets,
+                          std::vector<PendingCycleSwitch>* pending_cycles = nullptr);
+  void finalize_pending_cycle_switches(const std::vector<PendingCycleSwitch>& pending_cycles);
   std::vector<IndirectTargetSet> resolve_indirect_sites_finite_domain();
   void drain_worklist_and_resolve_indirect(bool allow_resolution);
 
@@ -113,6 +124,7 @@ class ExplorerSession {
   void invalidate_writable_image(ConcolicState& st) const;
   bool is_local_stack_va(VA va) const { return opts_.fresh_stack && va >= opts_.stack_base && va < stack_arena_end_; }
   bool may_alias_local_stack(llvm::Value* addr_ir, const ConcolicState& st) const;
+  bool may_alias_local_stack(llvm::Value* addr_ir, const ExecStep& s) const;
   void invalidate_non_arena_mem_ov(ConcolicState& st, bool invalidate_stack = false) const;
   bool read_concrete_mem(VA va, uint32_t size, const ConcolicState& st, llvm::APInt& out) const;
   void read_partial_concrete_mem(VA va, uint32_t size, const ConcolicState& st, uint16_t& out_mask,
@@ -140,6 +152,8 @@ class ExplorerSession {
   llvm::Value* load_stack_arg(const ExecStep& s, VA sp_at_call, uint64_t slot_off, std::vector<VA>& ptr_args,
                               std::vector<VA>* stack_ptr_args, llvm::IRBuilder<>& ir);
   void clobber_volatile_regs(ExecStep& s, const std::vector<std::string>& preserved_regs, llvm::IRBuilder<>& ir);
+  void apply_call_effect_clobbers(ExecStep& s, const CallEffect& ce, llvm::IRBuilder<>& ir);
+  llvm::Value* record_call_return_regs(ExecStep& s, llvm::Value* res, llvm::IRBuilder<>& ir);
   void emit_arena_clobber_stores(int aidx, VA lo, VA hi, llvm::IRBuilder<>& ir,
                                  const std::vector<VA>* skip_slots = nullptr);
   void clobber_pointer_memory(ConcolicState& st, const std::vector<VA>& args, llvm::IRBuilder<>& ir,
@@ -164,8 +178,8 @@ class ExplorerSession {
   llvm::SwitchInst* create_open_indirect_switch_from_cases(
       llvm::BasicBlock* parent_bb, llvm::Value* target_val, bool is_call, const NodeKey& from_nk,
       const ConcolicState& st, const std::vector<std::pair<VA, llvm::BasicBlock*>>& cases,
-      const std::string& target_kind = "symbolic",
-      std::optional<std::pair<uint64_t, uint64_t>> two_vals = std::nullopt);
+      const std::string& target_kind = "symbolic", std::optional<std::pair<uint64_t, uint64_t>> two_vals = std::nullopt,
+      VA call_next_va = 0);
   void emit_open_indirect_switch(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
                                  const std::vector<VA>& targets, llvm::IRBuilder<>& ir);
   void handle_control_transfer(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,

@@ -48,6 +48,7 @@ class NodeStepper {
       s0.op_idx = 0;
       s0.dst_bb = dst_bb;
       s0.st = sess_.node_entry_state_[nk_];
+      s0.block_stack_taint = s0.st.reg_stack_taint;
       stack.push_back(std::move(s0));
     }
 
@@ -264,9 +265,9 @@ class NodeStepper {
         val_is_stk = (sz == sess_.ptr_bytes_ && val_sv.cval->getBitWidth() <= 64 &&
                       sess_.is_local_stack_va(val_sv.cval->getZExtValue()));
       } else if (sz >= sess_.ptr_bytes_) {
-        val_is_stk = sess_.may_alias_local_stack(val_sv.ir, s.st);
+        val_is_stk = sess_.may_alias_local_stack(val_sv.ir, s);
       }
-      if (val_is_stk && (!addr_sv.cval || !val_sv.cval)) {
+      if (val_is_stk && (!addr_sv.cval || !sess_.is_local_stack_va(addr_sv.cval->getZExtValue()))) {
         s.st.stack_addr_escaped = true;
       }
     }
@@ -328,19 +329,27 @@ class NodeStepper {
       s.st.mem_iat_slot.clear();
       s.mem_ssa_cache.clear();
       if (sess_.opts_.fresh_stack && sess_.opts_.symbolic_store_invalidates_stack) {
+        const ConcolicState* taint_st = &s.st;
+        ConcolicState tmp_st;
+        if (s.block_stack_taint != s.st.reg_stack_taint) {
+          tmp_st = s.st;
+          tmp_st.reg_stack_taint = s.block_stack_taint;
+          taint_st = &tmp_st;
+        }
         StackStoreTarget stk_tgt =
-            analyze_stack_store_target(addr_sv, sz, s.st, sess_.opts_.stack_base, sess_.opts_.stack_top,
+            analyze_stack_store_target(addr_sv, sz, *taint_st, sess_.opts_.stack_base, sess_.opts_.stack_top,
                                        sess_.stack_arena_end_, sess_.out_regs_, sess_.mod_->getDataLayout());
         if (stk_tgt.kind == StackStoreTargetKind::ExactSet) {
           sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/false);
           for (VA sva : stk_tgt.exact_vas) {
             VA lo = std::max(sva, sess_.opts_.stack_base);
-            VA hi = std::min(sva + sz, sess_.opts_.stack_top);
-            if (lo < hi) s.st.mem_ov.invalidate_range(lo, hi);
+            VA hi = std::min(sva + sz, sess_.stack_arena_end_);
+            if (lo < hi) s.st.mem_ov.invalidate_range(lo, hi, SymMemOverlay::kDirtySym, /*mark_absent=*/true);
           }
         } else if (stk_tgt.kind == StackStoreTargetKind::Range) {
           sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/false);
-          s.st.mem_ov.invalidate_range(stk_tgt.range_lo, stk_tgt.range_hi);
+          s.st.mem_ov.invalidate_range(stk_tgt.range_lo, stk_tgt.range_hi, SymMemOverlay::kDirtySym,
+                                       /*mark_absent=*/true);
         } else {
           sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/stk_tgt.kind == StackStoreTargetKind::Unbounded);
         }
@@ -458,9 +467,13 @@ class NodeStepper {
           store_le_apint(s.st.regs.data() + coff, *sv.cval, vn.size);
           s.st.reg_known.mark(coff, vn.size, true);
           if (sess_.opts_.fresh_stack) {
+            if (s.st.reg_stack_taint.any(coff, vn.size)) {
+              s.block_stack_taint.mark(coff, vn.size, true);
+            }
             bool is_stk = (vn.size == sess_.ptr_bytes_ && sv.cval->getBitWidth() <= 64 &&
                            sess_.is_local_stack_va(sv.cval->getZExtValue()));
             s.st.reg_stack_taint.mark(coff, vn.size, is_stk);
+            if (is_stk) s.block_stack_taint.mark(coff, vn.size, true);
           }
         } else {
           for (uint32_t b = 0; b < vn.size; ++b) {
@@ -472,8 +485,12 @@ class NodeStepper {
             }
           }
           if (sess_.opts_.fresh_stack) {
-            bool is_stk = (vn.size >= sess_.ptr_bytes_) && sess_.may_alias_local_stack(sv.ir, s.st);
+            if (s.st.reg_stack_taint.any(coff, vn.size)) {
+              s.block_stack_taint.mark(coff, vn.size, true);
+            }
+            bool is_stk = (vn.size >= sess_.ptr_bytes_) && sess_.may_alias_local_stack(sv.ir, s);
             s.st.reg_stack_taint.mark(coff, vn.size, is_stk);
+            if (is_stk) s.block_stack_taint.mark(coff, vn.size, true);
           }
           if (sv.twoval && vn.size <= 8) {
             s.st.reg_twoval[coff] = {vn.size, *sv.twoval};
@@ -675,56 +692,74 @@ class NodeStepper {
       s.mem_ssa_cache.clear();
       s.st.mem_twoval.clear();
       s.st.mem_iat_slot.clear();
-      sess_.invalidate_writable_image(s.st);
-      const uint64_t clobber_site_id = sess_.next_clobber_site_id_++;
+      bool writes_mem = false;
       for (const auto& opnd : cinsn.dis.operands) {
-        if (opnd.type == "reg" && (opnd.access == "write" || opnd.access == "readwrite")) {
-          std::string rname = to_upper_ascii(opnd.reg);
-          if (rname == "RFLAGS" || rname == "EFLAGS" || rname == "FLAGS") {
-            for (const char* fl : kX86CoreStatusFlags) {
-              auto fit = sess_.reg_by_name_.find(fl);
-              if (fit == sess_.reg_by_name_.end()) continue;
-              auto [foff, fsz] = fit->second;
-              erase_overlapping_twoval(s.st.reg_twoval, foff, fsz);
-              s.st.reg_known.mark(foff, fsz, false);
-              sess_.invalidate_reg_cache(s, foff, fsz);
-              llvm::Value* fval = sess_.emit_clobber_reg_value(foff, fsz, clobber_site_id, ir);
-              s.reg_ssa_cache[foff] = {fsz, fval};
-              ir.CreateStore(fval, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(foff)));
-            }
-            continue;
+        if (opnd.type == "mem" && (opnd.access == "write" || opnd.access == "readwrite")) {
+          writes_mem = true;
+          break;
+        }
+      }
+      sess_.invalidate_writable_image(s.st);
+      if (writes_mem) {
+        sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/true);
+      }
+      const uint64_t clobber_site_id = sess_.next_clobber_site_id_++;
+      auto clobber_sys_reg = [&](const std::string& raw_reg) {
+        std::string rname = to_upper_ascii(raw_reg);
+        if (rname == "RFLAGS" || rname == "EFLAGS" || rname == "FLAGS") {
+          for (const char* fl : kX86CoreStatusFlags) {
+            auto fit = sess_.reg_by_name_.find(fl);
+            if (fit == sess_.reg_by_name_.end()) continue;
+            auto [foff, fsz] = fit->second;
+            erase_overlapping_twoval(s.st.reg_twoval, foff, fsz);
+            s.st.reg_known.mark(foff, fsz, false);
+            sess_.invalidate_reg_cache(s, foff, fsz);
+            llvm::Value* fval = sess_.emit_clobber_reg_value(foff, fsz, clobber_site_id, ir);
+            s.reg_ssa_cache[foff] = {fsz, fval};
+            ir.CreateStore(fval, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(foff)));
           }
-          auto rit = sess_.reg_by_name_.find(rname);
-          if (rit != sess_.reg_by_name_.end()) {
-            auto [off, sz] = rit->second;
-            if (sess_.arch_ == Arch::X86_64 && sz == 4 && sess_.gpr64_compact_offs_.contains(off)) {
-              erase_overlapping_twoval(s.st.reg_twoval, off, 8);
-              erase_overlapping_range(s.st.reg_iat_slot, off, 8);
-              s.st.reg_known.mark(off, 8, false);
-              sess_.invalidate_reg_cache(s, off, 8);
-              llvm::Value* lo32 = sess_.emit_clobber_reg_value(off, 4, sess_.next_clobber_site_id_++, ir);
-              llvm::Value* ext64 = ir.CreateZExt(lo32, ir.getInt64Ty());
-              s.reg_ssa_cache[off] = {8, ext64};
-              ir.CreateStore(ext64, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off)));
-            } else {
-              erase_overlapping_twoval(s.st.reg_twoval, off, sz);
-              erase_overlapping_range(s.st.reg_iat_slot, off, sz);
-              s.st.reg_known.mark(off, sz, false);
-              sess_.invalidate_reg_cache(s, off, sz);
-              if (sz > 0 && sz <= 16) {
-                llvm::Value* val = sess_.emit_clobber_reg_value(off, sz, sess_.next_clobber_site_id_++, ir);
-                s.reg_ssa_cache[off] = {sz, val};
-                ir.CreateStore(val, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off)));
-              } else if (sz > 16) {
-                for (uint32_t c = 0; c < sz; c += 16) {
-                  uint32_t chunk = std::min<uint32_t>(16, sz - c);
-                  llvm::Value* val = sess_.emit_clobber_reg_value(off + c, chunk, sess_.next_clobber_site_id_++, ir);
-                  ir.CreateStore(val, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off + c)));
-                }
-              }
+          return;
+        }
+        auto rit = sess_.reg_by_name_.find(rname);
+        if (rit == sess_.reg_by_name_.end()) return;
+        auto [off, sz] = rit->second;
+        if (sess_.arch_ == Arch::X86_64 && sz == 4 && sess_.gpr64_compact_offs_.contains(off)) {
+          erase_overlapping_twoval(s.st.reg_twoval, off, 8);
+          erase_overlapping_range(s.st.reg_iat_slot, off, 8);
+          s.st.reg_known.mark(off, 8, false);
+          if (sess_.opts_.fresh_stack) s.st.reg_stack_taint.mark(off, 8, false);
+          sess_.invalidate_reg_cache(s, off, 8);
+          llvm::Value* lo32 = sess_.emit_clobber_reg_value(off, 4, sess_.next_clobber_site_id_++, ir);
+          llvm::Value* ext64 = ir.CreateZExt(lo32, ir.getInt64Ty());
+          s.reg_ssa_cache[off] = {8, ext64};
+          ir.CreateStore(ext64, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off)));
+        } else {
+          erase_overlapping_twoval(s.st.reg_twoval, off, sz);
+          erase_overlapping_range(s.st.reg_iat_slot, off, sz);
+          s.st.reg_known.mark(off, sz, false);
+          if (sess_.opts_.fresh_stack) s.st.reg_stack_taint.mark(off, sz, false);
+          sess_.invalidate_reg_cache(s, off, sz);
+          if (sz > 0 && sz <= 16) {
+            llvm::Value* val = sess_.emit_clobber_reg_value(off, sz, sess_.next_clobber_site_id_++, ir);
+            s.reg_ssa_cache[off] = {sz, val};
+            ir.CreateStore(val, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off)));
+          } else if (sz > 16) {
+            for (uint32_t c = 0; c < sz; c += 16) {
+              uint32_t chunk = std::min<uint32_t>(16, sz - c);
+              llvm::Value* val = sess_.emit_clobber_reg_value(off + c, chunk, sess_.next_clobber_site_id_++, ir);
+              ir.CreateStore(val, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off + c)));
             }
           }
         }
+      };
+      for (const auto& opnd : cinsn.dis.operands) {
+        if (opnd.type == "reg" && (opnd.access == "write" || opnd.access == "readwrite")) {
+          clobber_sys_reg(opnd.reg);
+        }
+      }
+      for (const std::string& imp_reg :
+           sess_.disasm_.implicit_written_regs(cinsn.dis.raw_bytes.data(), cinsn.dis.raw_bytes.size())) {
+        clobber_sys_reg(imp_reg);
       }
     }
     return false;
@@ -1713,8 +1748,7 @@ class NodeStepper {
           ++sess_.rep_.vm_exits;
           ir.CreateRet(sess_.load_reg_arg(s, sess_.ret_reg_name_.c_str(), ir));
         } else if (!target.cval) {
-          bool in_disp = in_va_ranges(nk_.addr, sess_.opts_.node_key.dispatcher_ranges);
-          sess_.handle_control_transfer(s, target, /*is_call=*/!in_disp, nk_, ir);
+          sess_.handle_control_transfer(s, target, /*is_call=*/false, nk_, ir);
         } else {
           VA ret_tgt = target.cval->getZExtValue();
           if (!s.st.call_stack.empty()) {
@@ -1874,7 +1908,10 @@ void ExplorerSession::emit_node(const NodeKey& nk) {
 
   // Clear previous instructions on `dst_bb` first so its terminator drops any references to
   // intra-node fork blocks before those fork blocks are erased from the function.
-  indirect_sites_.erase(dst_bb->getName().str());
+  if (auto sit = indirect_sites_.find(dst_bb->getName().str()); sit != indirect_sites_.end()) {
+    site_id_to_bname_.erase(sit->second.site_id);
+    indirect_sites_.erase(sit);
+  }
   while (!dst_bb->empty()) {
     auto& inst = dst_bb->back();
     if (!inst.getType()->isVoidTy()) {
@@ -1885,7 +1922,10 @@ void ExplorerSession::emit_node(const NodeKey& nk) {
 
   if (auto fit = node_fork_bbs_.find(nk); fit != node_fork_bbs_.end()) {
     for (llvm::BasicBlock* fbb : fit->second) {
-      indirect_sites_.erase(fbb->getName().str());
+      if (auto sit = indirect_sites_.find(fbb->getName().str()); sit != indirect_sites_.end()) {
+        site_id_to_bname_.erase(sit->second.site_id);
+        indirect_sites_.erase(sit);
+      }
       while (!fbb->empty()) {
         auto& inst = fbb->back();
         if (!inst.getType()->isVoidTy()) {

@@ -596,6 +596,9 @@ def test_summarize_function_follows_tail_jmp_for_stdcall_pop(tmp_path: Path) -> 
     pe.write_bytes(_build_pe32_with_reloc(bytes(text), bytes(data)))
     proj = karyo.create(pe, tmp_path / "ws")
 
+    ov = proj.overlay.clone()
+    assert ov.mark_const(0x403000, 4)
+
     cfg = ConcolicConfig(
         entry_va=0x401000,
         func_name="caller_fn",
@@ -606,7 +609,7 @@ def test_summarize_function_follows_tail_jmp_for_stdcall_pop(tmp_path: Path) -> 
             external_ranges=[(0x401500, 0x401560)],
         ),
     )
-    res = proj.explore_concolic(cfg)
+    res = proj.explore_concolic(cfg, overlay=ov)
     ir_txt = res.ir.text
     assert "x86_stdcallcc" in ir_txt, f"Tail-jump stdcall thunk did not emit x86_stdcallcc:\n{ir_txt}"
     assert "ret i32 0" in ir_txt, f"Caller stack delta (esp - ebp) did not fold to 0 after stdcall ret 8:\n{ir_txt}"

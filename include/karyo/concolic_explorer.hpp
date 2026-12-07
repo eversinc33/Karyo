@@ -53,11 +53,11 @@ class SymMemOverlay {
                   bool src_writable_inv = false, bool global_writable_unk = false,
                   const std::vector<MemoryArenaSpec>* arenas = nullptr);
 
-  /// Marks any concrete byte (`0..255`) at `va` matching `pred(va)` as `kCleanSym`.
-  void invalidate_if(const std::function<bool(VA)>& pred);
+  /// Marks matching bytes (`>= 0`, and `kAbsent` when `mark_absent` is true) as `sym_kind`.
+  void invalidate_if(const std::function<bool(VA)>& pred, int16_t sym_kind = kCleanSym, bool mark_absent = false);
 
-  /// Marks any concrete byte (`0..255`) in `[lo, hi)` as `kCleanSym`.
-  void invalidate_range(VA lo, VA hi);
+  /// Marks bytes in `[lo, hi)` (`>= 0`, and `kAbsent` when `mark_absent` is true) as `sym_kind`.
+  void invalidate_range(VA lo, VA hi, int16_t sym_kind = kCleanSym, bool mark_absent = false);
 
  private:
   std::map<uint64_t, PagePtr> pages_;

@@ -127,6 +127,7 @@ struct CFG {
   std::map<VA, BasicBlock> blocks;
   std::vector<VA> unresolved_indirect_blocks;
   bool truncated = false;
+  bool budget_truncated = false;
   uint32_t reachable_leaders = 0;
 };
 
