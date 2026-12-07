@@ -74,6 +74,7 @@ add_library(karyo_core STATIC
   src/sleigh_engine.cpp
   src/x86_semantics.cpp
   src/pcode_lowering.cpp
+  src/intrinsics.cpp
   src/llvm_lifter.cpp
   src/llvm_passes.cpp
   src/passes/memory_passes.cpp

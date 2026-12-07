@@ -1,3 +1,4 @@
+#include <karyo/intrinsics.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/pcode_lowering.hpp>
@@ -98,11 +99,11 @@ void LiftedModule::set_image_bounds(VA image_base, VA image_end) {
   image_base_ = image_base;
   image_end_ = image_end;
   if (!mod_ || image_end_ <= image_base_) return;
-  if (auto* old = mod_->getNamedMetadata("karyo.image_bounds")) {
+  if (auto* old = mod_->getNamedMetadata(intrinsics::kMdImageBounds)) {
     mod_->eraseNamedMetadata(old);
   }
   auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
-  auto* nmd = mod_->getOrInsertNamedMetadata("karyo.image_bounds");
+  auto* nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdImageBounds);
   nmd->addOperand(
       llvm::MDNode::get(*ctx_, {llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, image_base_)),
                                 llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, image_end_))}));
@@ -110,7 +111,7 @@ void LiftedModule::set_image_bounds(VA image_base, VA image_end) {
 
 namespace {
 void restore_image_bounds_from_metadata(const llvm::Module& mod, VA& image_base, VA& image_end) {
-  auto* nmd = mod.getNamedMetadata("karyo.image_bounds");
+  auto* nmd = mod.getNamedMetadata(intrinsics::kMdImageBounds);
   if (!nmd || nmd->getNumOperands() == 0) return;
   auto* node = nmd->getOperand(0);
   if (!node || node->getNumOperands() < 2) return;
@@ -205,7 +206,7 @@ IRMetrics LiftedModule::metrics() const {
           if (auto* callee = ci->getCalledFunction()) {
             if (callee->getName().starts_with("karyo.")) {
               ++m.intrinsic_count;
-              if (callee->getName() == "karyo.jump_indirect") {
+              if (callee->getName() == intrinsics::kJumpIndirect) {
                 ++m.indirect_br_count;
               }
             }
@@ -423,7 +424,7 @@ bool LiftedModule::verify_no_leaked_poison(std::string* error_out) const {
 std::unordered_map<std::string, VA> LiftedModule::extern_symbols() const {
   std::unordered_map<std::string, VA> out;
   if (!mod_) return out;
-  if (auto* nmd = mod_->getNamedMetadata("karyo.extern_syms")) {
+  if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdExternSyms)) {
     for (unsigned i = 0; i < nmd->getNumOperands(); ++i) {
       const llvm::MDNode* node = nmd->getOperand(i);
       if (!node || node->getNumOperands() < 2) continue;
@@ -439,13 +440,10 @@ std::unordered_map<std::string, VA> LiftedModule::extern_symbols() const {
 }
 
 std::vector<uint8_t> LiftedModule::emit_coff_object() const {
-  // Refuse to compile incomplete IR containing live unexplored/indirect-jump/clobber-reg intrinsics.
-  static constexpr llvm::StringLiteral kClobberRegPrefix("karyo.intrinsic.clobber_reg");
+  // Refuse to compile incomplete IR containing live intrinsics forbidden in COFF codegen.
   for (const llvm::Function& F : *mod_) {
     llvm::StringRef fname = F.getName();
-    const bool is_forbidden = fname == "karyo.intrinsic.unexplored" || fname == "karyo.jump_indirect" ||
-                              fname == "karyo.intrinsic.entry_reg" || fname.starts_with(kClobberRegPrefix);
-    if (!is_forbidden) continue;
+    if (!intrinsics::is_forbidden_in_coff(fname)) continue;
     size_t live_calls = 0;
     for (const llvm::User* U : F.users()) {
       if (llvm::isa<llvm::CallBase>(U)) {
@@ -486,11 +484,17 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
   // before lowering target `addrspace(1)` accesses to native COFF codegen.
   passes::localize_stack_frame(*cloned, arch_);
 
-  // Drop surviving memory-barrier `@karyo.intrinsic.clobber_range` calls on the codegen clone
+  // Drop surviving memory-barrier intrinsics on the codegen clone
   // so COFF output never emits external calls to a runtime stub.
-  if (llvm::Function* clob_range_fn = cloned->getFunction("karyo.intrinsic.clobber_range")) {
+  llvm::SmallVector<llvm::Function*, 4> strip_fns;
+  for (llvm::Function& F : *cloned) {
+    if (intrinsics::coff_policy(intrinsics::classify(F.getName())) == intrinsics::CoffPolicy::StripAtCodegen) {
+      strip_fns.push_back(&F);
+    }
+  }
+  for (llvm::Function* strip_fn : strip_fns) {
     llvm::SmallVector<llvm::Instruction*, 16> to_erase;
-    for (llvm::User* U : clob_range_fn->users()) {
+    for (llvm::User* U : strip_fn->users()) {
       if (auto* cb = llvm::dyn_cast<llvm::CallBase>(U)) {
         if (cb->getType()->isVoidTy()) {
           to_erase.push_back(cb);
@@ -500,10 +504,13 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
     for (llvm::Instruction* inst : to_erase) {
       inst->eraseFromParent();
     }
-    if (clob_range_fn->use_empty()) {
-      clob_range_fn->eraseFromParent();
+    if (strip_fn->use_empty()) {
+      strip_fn->eraseFromParent();
     }
   }
+
+  // Lower division/remainder fault intrinsics into native trap blocks before addrspace legalization.
+  intrinsics::lower_div_faults_to_traps(*cloned);
 
   // Lower addrspace(1) loads/stores/inttoptr to addrspace(0) for native X86 COFF codegen.
   // Constant image-neighborhood VAs are lowered to external DSO-local `__karyo_va_<hex>` globals
@@ -530,7 +537,7 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
       if (va < 0x10000ULL || diff >= kFallbackRadius) return nullptr;
     }
     std::ostringstream ss;
-    ss << "__karyo_va_" << std::hex << va;
+    ss << intrinsics::kSymVaPrefix.data() << std::hex << va;
     std::string sym = ss.str();
     if (auto* existing = cloned->getNamedValue(sym)) {
       return existing;
@@ -576,34 +583,37 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
           }
         } else if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
           if (auto* cf = ci->getCalledFunction()) {
-            if (cf->getName() == "karyo.x86.cpuid") {
-              llvm::IRBuilder<> B(ci);
-              auto* ia = llvm::InlineAsm::get(cf->getFunctionType(), "cpuid",
-                                              "={ax},={bx},={cx},={dx},{ax},{cx},~{dirflag},~{fpsr},~{flags}",
-                                              /*hasSideEffects=*/false);
-              llvm::Value* res = B.CreateCall(ia, {ci->getArgOperand(0), ci->getArgOperand(1)});
-              ci->replaceAllUsesWith(res);
-              to_erase.push_back(ci);
-            } else if (cf->getName() == "karyo.x86.rdtsc") {
-              llvm::IRBuilder<> B(ci);
-              auto* i32_ty = B.getInt32Ty();
-              auto* st_ty = llvm::StructType::get(c, {i32_ty, i32_ty});
-              auto* fn_ty = llvm::FunctionType::get(st_ty, {}, false);
-              auto* ia = llvm::InlineAsm::get(fn_ty, "rdtsc", "={ax},={dx},~{dirflag},~{fpsr},~{flags}",
-                                              /*hasSideEffects=*/true);
-              llvm::Value* pair = B.CreateCall(ia, {});
-              llvm::Value* lo = B.CreateZExt(B.CreateExtractValue(pair, 0), B.getInt64Ty());
-              llvm::Value* hi = B.CreateShl(B.CreateZExt(B.CreateExtractValue(pair, 1), B.getInt64Ty()), 32);
-              ci->replaceAllUsesWith(B.CreateOr(hi, lo));
-              to_erase.push_back(ci);
-            } else if (cf->getName() == "karyo.x86.rdtscp") {
-              llvm::IRBuilder<> B(ci);
-              auto* ia =
-                  llvm::InlineAsm::get(cf->getFunctionType(), "rdtscp", "={ax},={dx},={cx},~{dirflag},~{fpsr},~{flags}",
-                                       /*hasSideEffects=*/true);
-              llvm::Value* res = B.CreateCall(ia, {});
-              ci->replaceAllUsesWith(res);
-              to_erase.push_back(ci);
+            const intrinsics::Kind ikind = intrinsics::classify(cf->getName());
+            if (intrinsics::coff_policy(ikind) == intrinsics::CoffPolicy::LowerToInlineAsm) {
+              if (ikind == intrinsics::Kind::X86Cpuid) {
+                llvm::IRBuilder<> B(ci);
+                auto* ia = llvm::InlineAsm::get(cf->getFunctionType(), "cpuid",
+                                                "={ax},={bx},={cx},={dx},{ax},{cx},~{dirflag},~{fpsr},~{flags}",
+                                                /*hasSideEffects=*/false);
+                llvm::Value* res = B.CreateCall(ia, {ci->getArgOperand(0), ci->getArgOperand(1)});
+                ci->replaceAllUsesWith(res);
+                to_erase.push_back(ci);
+              } else if (ikind == intrinsics::Kind::X86Rdtsc) {
+                llvm::IRBuilder<> B(ci);
+                auto* i32_ty = B.getInt32Ty();
+                auto* st_ty = llvm::StructType::get(c, {i32_ty, i32_ty});
+                auto* fn_ty = llvm::FunctionType::get(st_ty, {}, false);
+                auto* ia = llvm::InlineAsm::get(fn_ty, "rdtsc", "={ax},={dx},~{dirflag},~{fpsr},~{flags}",
+                                                /*hasSideEffects=*/true);
+                llvm::Value* pair = B.CreateCall(ia, {});
+                llvm::Value* lo = B.CreateZExt(B.CreateExtractValue(pair, 0), B.getInt64Ty());
+                llvm::Value* hi = B.CreateShl(B.CreateZExt(B.CreateExtractValue(pair, 1), B.getInt64Ty()), 32);
+                ci->replaceAllUsesWith(B.CreateOr(hi, lo));
+                to_erase.push_back(ci);
+              } else if (ikind == intrinsics::Kind::X86Rdtscp) {
+                llvm::IRBuilder<> B(ci);
+                auto* ia = llvm::InlineAsm::get(cf->getFunctionType(), "rdtscp",
+                                                "={ax},={dx},={cx},~{dirflag},~{fpsr},~{flags}",
+                                                /*hasSideEffects=*/true);
+                llvm::Value* res = B.CreateCall(ia, {});
+                ci->replaceAllUsesWith(res);
+                to_erase.push_back(ci);
+              }
             }
           }
         }
@@ -725,7 +735,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
       fn->getArg(1)->setName("edx");
     }
   } else {
-    fn->addFnAttr("karyo.raw_state_abi");
+    fn->addFnAttr(intrinsics::kAttrRawStateAbi);
     fn->getArg(0)->setName("state");
   }
 
@@ -786,7 +796,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
   constexpr uint64_t kStackBufSize = 65536;
   constexpr uint64_t kStackInitOff = 61440;
   auto* stack_arr_ty = llvm::ArrayType::get(i8_ty, kStackBufSize);
-  auto* stack_alloca = builder.CreateAlloca(stack_arr_ty, nullptr, "karyo_stack");
+  auto* stack_alloca = builder.CreateAlloca(stack_arr_ty, nullptr, intrinsics::kStackAllocaPrefix);
   auto* stack_top_ptr = builder.CreateInBoundsGEP(
       stack_arr_ty, stack_alloca, {llvm::ConstantInt::get(iptr_ty, 0), llvm::ConstantInt::get(iptr_ty, kStackInitOff)});
   auto* stack_top_int = builder.CreatePtrToInt(stack_top_ptr, iptr_ty);
@@ -899,15 +909,14 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     return mod.getOrInsertFunction(sym, cty);
   };
   auto get_indirect_call_helper = [&]() -> llvm::FunctionCallee {
-    auto* cty = llvm::FunctionType::get(iptr_ty, {iptr_ty, iptr_ty, iptr_ty, iptr_ty, iptr_ty}, false);
-    return mod.getOrInsertFunction("karyo.call_indirect", cty);
+    return intrinsics::get_or_insert_call_indirect(mod, ptr_bits);
   };
   auto get_indirect_jmp_helper = [&]() -> llvm::FunctionCallee {
     auto* jty = llvm::FunctionType::get(void_ty, {iptr_ty, iptr_ty}, false);
-    return mod.getOrInsertFunction("karyo.jump_indirect", jty);
+    return mod.getOrInsertFunction(intrinsics::kJumpIndirect, jty);
   };
 
-  const unsigned karyo_va_kind = ctx.getMDKindID("karyo.va");
+  const unsigned karyo_va_kind = ctx.getMDKindID(intrinsics::kMdVa);
   auto make_va_md = [&](VA va) -> llvm::MDNode* {
     return llvm::MDNode::get(ctx, {llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, va))});
   };
@@ -1081,7 +1090,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
           auto* i32_ty = builder.getInt32Ty();
           auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty, i32_ty});
           auto* cty = llvm::FunctionType::get(ret_ty, {i32_ty, i32_ty}, false);
-          auto cpuid_fn = mod.getOrInsertFunction("karyo.x86.cpuid", cty);
+          auto cpuid_fn = mod.getOrInsertFunction(intrinsics::kX86Cpuid, cty);
           auto load32 = [&](const char* r64, const char* r32) -> llvm::Value* {
             const char* rn = (arch_ == Arch::X86_64) ? r64 : r32;
             if (!reg_by_name.contains(rn)) return builder.getInt32(0);
@@ -1110,7 +1119,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
           };
           if (mnem == "rdtsc") {
             auto* cty = llvm::FunctionType::get(i64_ty, {}, false);
-            auto tsc_fn = mod.getOrInsertFunction("karyo.x86.rdtsc", cty);
+            auto tsc_fn = mod.getOrInsertFunction(intrinsics::kX86Rdtsc, cty);
             llvm::Value* tsc = builder.CreateCall(tsc_fn, {});
             store_res32("RAX", "EAX", builder.CreateTrunc(tsc, builder.getInt32Ty()));
             store_res32("RDX", "EDX", builder.CreateTrunc(builder.CreateLShr(tsc, 32), builder.getInt32Ty()));
@@ -1118,7 +1127,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
             auto* i32_ty = builder.getInt32Ty();
             auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty});
             auto* cty = llvm::FunctionType::get(ret_ty, {}, false);
-            auto tscp_fn = mod.getOrInsertFunction("karyo.x86.rdtscp", cty);
+            auto tscp_fn = mod.getOrInsertFunction(intrinsics::kX86Rdtscp, cty);
             llvm::Value* res = builder.CreateCall(tscp_fn, {});
             store_res32("RAX", "EAX", builder.CreateExtractValue(res, 0));
             store_res32("RDX", "EDX", builder.CreateExtractValue(res, 1));
@@ -1304,7 +1313,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
             }
             if (!is_explicit_noop && !is_stack_probe) {
               std::ostringstream sym;
-              sym << "__karyo_va_" << std::hex << target;
+              sym << intrinsics::kSymVaPrefix.data() << std::hex << target;
               auto load_arg = [&](const char* rname) -> llvm::Value* {
                 if (reg_by_name.contains(rname)) {
                   return coerce_int(builder.CreateLoad(llvm::Type::getIntNTy(ctx, reg_by_name[rname]->size * 8),
@@ -1423,11 +1432,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
               if (reg_by_name.contains(code_reg)) {
                 code_v = builder.CreateLoad(iptr_ty, reg_by_name[code_reg]->alloca);
               }
-              auto* fty_ff = llvm::FunctionType::get(void_ty, {iptr_ty}, false);
-              auto callee_ff = mod.getOrInsertFunction("karyo.intrinsic.fastfail", fty_ff);
-              if (auto* fn_ff = llvm::dyn_cast<llvm::Function>(callee_ff.getCallee())) {
-                fn_ff->setDoesNotReturn();
-              }
+              auto callee_ff = intrinsics::get_or_insert_fastfail(mod, ptr_bits);
               auto* call_ff = builder.CreateCall(callee_ff, {code_v});
               call_ff->setDoesNotReturn();
               builder.CreateUnreachable();
@@ -1435,7 +1440,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
               builder.SetInsertPoint(dead_cont);
               break;
             }
-            std::string uname = "karyo.intrinsic." + u_op;
+            std::string uname = intrinsics::kIntrinsicPrefix.str() + u_op;
             std::vector<llvm::Value*> args;
             std::vector<llvm::Type*> arg_tys;
             for (size_t k = 1; k < op.inputs.size(); ++k) {
@@ -1538,13 +1543,13 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
         for (auto& I : BB) {
           auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
           if (!ci || !ci->getCalledFunction()) continue;
-          if (ci->getCalledFunction()->getName() != "karyo.call_indirect" || ci->arg_size() < 5) {
+          if (ci->getCalledFunction()->getName() != intrinsics::kCallIndirect || ci->arg_size() < 5) {
             continue;
           }
           if (auto* target_ci = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(0))) {
             VA sva = target_ci->getZExtValue();
             if (auto it = opts.synth_imports.find(sva); it != opts.synth_imports.end()) {
-              to_rewrite.emplace_back(ci, "__karyo_iat_" + it->second.name);
+              to_rewrite.emplace_back(ci, intrinsics::kSymIatPrefix.str() + it->second.name);
             }
           }
         }

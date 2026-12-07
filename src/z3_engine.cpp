@@ -1,4 +1,5 @@
 #include <karyo/finite_domain.hpp>
+#include <karyo/intrinsics.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
@@ -147,7 +148,7 @@ bool is_raw_state_func(const llvm::Function& F, Arch arch) {
   if (arg0->getType()->getPointerAddressSpace() != 0) return false;
   const uint32_t ptr_bits = arch_ptr_size(arch) * 8;
   if (!F.getReturnType()->isIntegerTy(ptr_bits) && !F.getReturnType()->isVoidTy()) return false;
-  if (F.hasFnAttribute("karyo.raw_state_abi")) return true;
+  if (F.hasFnAttribute(intrinsics::kAttrRawStateAbi)) return true;
   llvm::StringRef aname = arg0->getName();
   return aname == "state" || aname == "regs";
 }
@@ -685,9 +686,9 @@ bool may_alias_target_write(const llvm::Function& F, VA load_va, uint64_t load_b
       if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
         if (cb->doesNotAccessMemory() || cb->onlyReadsMemory()) continue;
         if (const auto* callee = cb->getCalledFunction()) {
-          llvm::StringRef cname = callee->getName();
-          if (cname == "karyo.jump_indirect" || cname.starts_with("karyo.intrinsic.entry_reg") ||
-              cname.starts_with("karyo.intrinsic.clobber_reg")) {
+          const intrinsics::Z3Policy ipol = intrinsics::z3_policy(intrinsics::classify(callee->getName()));
+          if (ipol == intrinsics::Z3Policy::IndirectJump || ipol == intrinsics::Z3Policy::PureEntryUF ||
+              ipol == intrinsics::Z3Policy::FreshPerInvocation || ipol == intrinsics::Z3Policy::PureIntrinsic) {
             continue;
           }
         }
@@ -1339,7 +1340,10 @@ class Z3Translator {
 
             if (const auto* callee = call->getCalledFunction()) {
               llvm::StringRef cname = callee->getName();
-              if (cname == "karyo.jump_indirect" && call->arg_size() >= 1) {
+              const intrinsics::Kind ikind = intrinsics::classify(cname);
+              const intrinsics::Z3Policy ipol = intrinsics::z3_policy(ikind);
+
+              if (ipol == intrinsics::Z3Policy::IndirectJump && call->arg_size() >= 1) {
                 z3::expr target_bv = eval_value(st, call->getArgOperand(0));
                 VA insn_va = 0;
                 if (call->arg_size() >= 2) {
@@ -1353,9 +1357,7 @@ class Z3Translator {
                 continue;
               }
 
-              static constexpr llvm::StringLiteral kClobberRegPrefix("karyo.intrinsic.clobber_reg");
-              static constexpr llvm::StringLiteral kEntryRegPrefix("karyo.intrinsic.entry_reg");
-              if (cname.starts_with(kClobberRegPrefix)) {
+              if (ipol == intrinsics::Z3Policy::FreshPerInvocation) {
                 if (call->getType()->isIntegerTy()) {
                   unsigned rbw = call->getType()->getIntegerBitWidth();
                   std::string nm = "clobber_reg_" + std::to_string(next_undef_id_++);
@@ -1370,10 +1372,25 @@ class Z3Translator {
                 continue;
               }
 
-              const bool is_entry_reg = cname.starts_with(kEntryRegPrefix);
-              const bool is_pure_external_uf =
-                  is_entry_reg || (callee->isDeclaration() && callee->doesNotAccessMemory() && !call->doesNotReturn() &&
-                                   !callee->doesNotReturn() && !call->getType()->isVoidTy());
+              if (ipol == intrinsics::Z3Policy::InvalidateMemory) {
+                mark_unsound("Memory clobber_range: " + cname.str());
+                st.ram_mem = ctx_.constant(("ram_postcall_" + std::to_string(next_undef_id_++)).c_str(),
+                                           ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+                st.local_mem = ctx_.constant(("local_postcall_" + std::to_string(next_undef_id_++)).c_str(),
+                                             ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+                if (!call->getType()->isVoidTy()) {
+                  st.env.insert_or_assign(&I, fresh_unsound_bv("clobber_range_ret", call->getType(),
+                                                               "Non-void clobber_range in Z3Translator"));
+                }
+                continue;
+              }
+
+              const bool is_pure_intrinsic_uf =
+                  (ipol == intrinsics::Z3Policy::PureEntryUF || ipol == intrinsics::Z3Policy::PureIntrinsic);
+              const bool is_generic_pure_external_uf =
+                  (ipol == intrinsics::Z3Policy::None && callee->isDeclaration() && callee->doesNotAccessMemory() &&
+                   !call->doesNotReturn() && !callee->doesNotReturn() && !call->getType()->isVoidTy());
+              const bool is_pure_external_uf = is_pure_intrinsic_uf || is_generic_pure_external_uf;
               if (!is_pure_external_uf) {
                 if (!callee->isDeclaration()) {
                   mark_unsound("Call to defined helper function not inlined: " + cname.str());
@@ -2361,7 +2378,7 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
   for (const auto& BB : F) {
     for (const auto& I : BB) {
       auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
-      if (!ci || !ci->getCalledFunction() || ci->getCalledFunction()->getName() != "karyo.jump_indirect" ||
+      if (!ci || !ci->getCalledFunction() || ci->getCalledFunction()->getName() != intrinsics::kJumpIndirect ||
           ci->arg_size() < 1) {
         continue;
       }
