@@ -1,5 +1,6 @@
 #include "post_opt.hpp"
 
+#include <karyo/intrinsics.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include "../passes/pass_utils.hpp"
@@ -7,7 +8,6 @@
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
-#include <llvm/ADT/MapVector.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
@@ -118,7 +118,7 @@ void ConcolicPostOptimizer::run_full() {
   // Pre-carve external-call stack buffers into small isolated sub-allocas.
   auto sub_bufs = precarve_ext_stack_subbuffers();
   auto* keep_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(*lctx_), {llvm::PointerType::get(*lctx_, 0)}, false);
-  auto keep_fn = mod_->getOrInsertFunction("__karyo_keep_subbuf", keep_ty);
+  auto keep_fn = mod_->getOrInsertFunction(intrinsics::kSymKeepSubbuf, keep_ty);
   std::vector<llvm::WeakVH> keep_calls;
 
   // Determine precisely which arenas actually need Round-1 anchoring: only when dynamic
@@ -126,43 +126,7 @@ void ConcolicPostOptimizer::run_full() {
   // `lea rdi, [rsp]` before `rep stosb` or indexed stack buffer arithmetic).
   std::vector<bool> anchor_arena(ctx_.arenas.size(), false);
   if (ctx_.opts.attach_dynamic_arena_accesses && !ctx_.arenas.empty()) {
-    bool has_dyn_as1 = false;
-    for (auto& BB : *fn_) {
-      for (auto& I : BB) {
-        if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-          if (ld->getPointerAddressSpace() == kTargetAS && !llvm::isa<llvm::Constant>(ld->getPointerOperand())) {
-            has_dyn_as1 = true;
-            break;
-          }
-        } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-          if (st->getPointerAddressSpace() == kTargetAS && !llvm::isa<llvm::Constant>(st->getPointerOperand())) {
-            has_dyn_as1 = true;
-            break;
-          }
-        }
-      }
-      if (has_dyn_as1) break;
-    }
-    if (has_dyn_as1) {
-      for (auto& BB : *fn_) {
-        for (auto& I : BB) {
-          for (llvm::Value* op : I.operands()) {
-            auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op);
-            if (!ci || ci->getBitWidth() != ptr_bits_) continue;
-            VA va = ci->getZExtValue();
-            for (size_t i = 0; i < ctx_.arenas.size(); ++i) {
-              if (anchor_arena[i] || ctx_.arenas[i].size == 0) continue;
-              VA lo = ctx_.arenas[i].base_va;
-              VA hi = lo + ctx_.arenas[i].size;
-              VA neg_lo = (lo > 0x1000ULL) ? (lo - 0x1000ULL) : 0ULL;
-              if (va >= neg_lo && va < hi) {
-                anchor_arena[i] = true;
-              }
-            }
-          }
-        }
-      }
-    }
+    anchor_arena = find_arenas_needing_anchor(*fn_, ctx_.arenas, ptr_bits_, /*stores_only=*/false);
   }
 
   for (const auto& sb : sub_bufs) {
@@ -202,7 +166,7 @@ void ConcolicPostOptimizer::run_full() {
       kc->eraseFromParent();
     }
   }
-  if (auto* kf = mod_->getFunction("__karyo_keep_subbuf"); kf && kf->use_empty()) {
+  if (auto* kf = mod_->getFunction(intrinsics::kSymKeepSubbuf); kf && kf->use_empty()) {
     kf->eraseFromParent();
   }
   if (stk_dyn_used) {
@@ -214,115 +178,11 @@ void ConcolicPostOptimizer::run_full() {
   passes::fold_overlay_constants(*mod_, ctx_.arch, fold_ov);
   promote_all_arenas(/*allow_create_new=*/false);
 
-  // Prune any `@karyo.intrinsic.clobber_range(ptr %gep, i64 %len)` whose target byte range
-  // `[off, off + len)` inside a non-escaping static alloca has zero overlapping loads; otherwise
-  // the dead call use would prevent Round-2 SROA from scalarizing the entire stack/arena alloca.
-  auto prune_dead_clobber_ranges = [&]() {
-    const llvm::DataLayout& dl = mod_->getDataLayout();
-    auto* clob_fn = mod_->getFunction("karyo.intrinsic.clobber_range");
-    if (!clob_fn || clob_fn->use_empty()) return;
-
-    struct ClobInfo {
-      llvm::CallInst* call = nullptr;
-      uint64_t lo = 0;
-      uint64_t hi = 0;
-    };
-    llvm::MapVector<llvm::AllocaInst*, std::vector<ClobInfo>> by_alloca;
-    for (llvm::User* u : clob_fn->users()) {
-      auto* ci = llvm::dyn_cast<llvm::CallInst>(u);
-      if (!ci || ci->getFunction() != fn_ || ci->arg_size() < 2) continue;
-      auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1));
-      if (!len_ci || len_ci->getBitWidth() > 64) continue;
-      llvm::APInt clob_ap(dl.getIndexTypeSizeInBits(ci->getArgOperand(0)->getType()), 0);
-      llvm::Value* base = ci->getArgOperand(0)->stripAndAccumulateConstantOffsets(dl, clob_ap, true);
-      auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
-      if (!ai || !ai->isStaticAlloca() || clob_ap.getSExtValue() < 0) continue;
-      uint64_t c_lo = static_cast<uint64_t>(clob_ap.getSExtValue());
-      uint64_t c_len = len_ci->getZExtValue();
-      if (c_len > UINT64_MAX - c_lo) continue;
-      by_alloca[ai].push_back({ci, c_lo, c_lo + c_len});
-    }
-
-    for (auto& [ai, clobs] : by_alloca) {
-      bool non_escaping = true;
-      std::vector<std::pair<uint64_t, uint64_t>> load_ranges;
-      std::vector<llvm::Value*> work{ai};
-      llvm::DenseSet<llvm::Value*> seen{ai};
-      while (!work.empty() && non_escaping) {
-        llvm::Value* cur = work.back();
-        work.pop_back();
-        for (llvm::Use& u : cur->uses()) {
-          llvm::User* usr = u.getUser();
-          if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
-            llvm::APInt gap(dl.getIndexTypeSizeInBits(gep->getType()), 0);
-            if (!gep->accumulateConstantOffset(dl, gap)) {
-              non_escaping = false;
-              break;
-            }
-            if (seen.insert(gep).second) work.push_back(gep);
-          } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
-            if (seen.insert(bc).second) work.push_back(bc);
-          } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
-            llvm::APInt lap(dl.getIndexTypeSizeInBits(cur->getType()), 0);
-            llvm::Value* lb = cur->stripAndAccumulateConstantOffsets(dl, lap, true);
-            if (lb != ai || lap.getSExtValue() < 0) {
-              non_escaping = false;
-              break;
-            }
-            uint64_t l_lo = static_cast<uint64_t>(lap.getSExtValue());
-            uint64_t l_hi = l_lo + dl.getTypeStoreSize(li->getType()).getFixedValue();
-            load_ranges.emplace_back(l_lo, l_hi);
-          } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
-            if (si->getValueOperand() == cur) {
-              non_escaping = false;
-              break;
-            }
-          } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
-            if (msi->getRawDest() != cur) {
-              non_escaping = false;
-              break;
-            }
-          } else if (auto* call = llvm::dyn_cast<llvm::CallInst>(usr)) {
-            auto* cal_f = call->getCalledFunction();
-            if (cal_f && (cal_f->getName() == "karyo.intrinsic.clobber_range" ||
-                          cal_f->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
-                          cal_f->getIntrinsicID() == llvm::Intrinsic::lifetime_end)) {
-              continue;
-            }
-            non_escaping = false;
-            break;
-          } else {
-            non_escaping = false;
-            break;
-          }
-        }
-      }
-      if (!non_escaping) continue;
-
-      for (const auto& cl : clobs) {
-        bool has_load = false;
-        for (const auto& [l_lo, l_hi] : load_ranges) {
-          if (l_lo < cl.hi && cl.lo < l_hi) {
-            has_load = true;
-            break;
-          }
-        }
-        if (!has_load) {
-          cl.call->eraseFromParent();
-        }
-      }
-    }
-
-    if (clob_fn->use_empty()) {
-      clob_fn->eraseFromParent();
-    }
-  };
-
   // Once Round-1 anchors are gone, eliminate dead stores and dead loads on unescaped arenas
   // so dead `@karyo.intrinsic.clobber_range` calls can be pruned before Round-2 SROA.
-  if (auto* cf = mod_->getFunction("karyo.intrinsic.clobber_range"); cf && !cf->use_empty()) {
+  if (auto* cf = mod_->getFunction(intrinsics::kClobberRange); cf && !cf->use_empty()) {
     ctx_.lm.run_passes("function(dse,adce)", &fold_ov);
-    prune_dead_clobber_ranges();
+    passes::prune_dead_clobber_ranges(*mod_);
   }
 
   // Round 2: SROA on `%vmctx` & `%karyo_cstack` + byte-granular forwarding + GVN + DSE + MBA.
@@ -334,7 +194,7 @@ void ConcolicPostOptimizer::run_full() {
     r2 += ",cobra_mba,instcombine";
   }
   ctx_.lm.run_passes(r2, &fold_ov);
-  prune_dead_clobber_ranges();
+  passes::prune_dead_clobber_ranges(*mod_);
   passes::fold_overlay_constants(*mod_, ctx_.arch, fold_ov);
 
   // Remap external-call stack sync helpers & materialize compact local stack frame if needed.
@@ -347,7 +207,7 @@ void ConcolicPostOptimizer::run_full() {
           ? "cleanup_split_phis,default<O3>,mba_simplify,branch_cond_prop,finite_set_prop,adce"
           : ctx_.opts.opt_pipeline;
   ctx_.lm.run_passes(round3_pipe, &fold_ov);
-  bool byte_changed = scalarize_small_byte_allocas(*fn_);
+  bool byte_changed = (passes::scalarize_small_byte_allocas(*mod_) > 0);
   byte_changed |= (passes::forward_alloca_loads(*mod_) > 0);
   if (byte_changed) {
     ctx_.lm.run_passes(round3_pipe, &fold_ov);
@@ -360,7 +220,7 @@ void ConcolicPostOptimizer::run_full() {
   }
   // Drop `!karyo.local_frame` from pure scalar functions that neither materialized a frame
   // alloca nor retain any memory/pointer/call instructions that could expose stack VAs later.
-  if (auto* nmd = mod_->getNamedMetadata("karyo.local_frame"); nmd && nmd->getNumOperands() > 0) {
+  if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdLocalFrame); nmd && nmd->getNumOperands() > 0) {
     bool keep_md = false;
     if (auto* md = nmd->getOperand(0); md && md->getNumOperands() >= 5) {
       if (auto* nm = llvm::dyn_cast_or_null<llvm::MDString>(md->getOperand(4).get()); nm && !nm->getString().empty()) {
@@ -445,7 +305,7 @@ void ConcolicPostOptimizer::remap_ext_stack_helpers_and_frame() {
       if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
         if (auto* cf = ci->getCalledFunction()) {
           llvm::StringRef nm = cf->getName();
-          if (nm == "__karyo_ext_stack_read" || nm == "__karyo_ext_stack_write") {
+          if (nm == intrinsics::kSymExtStackRead || nm == intrinsics::kSymExtStackWrite) {
             helper_calls.push_back(ci);
           }
         }
@@ -455,7 +315,7 @@ void ConcolicPostOptimizer::remap_ext_stack_helpers_and_frame() {
   for (auto* ci : helper_calls) {
     llvm::IRBuilder<> B(ci);
     // Keep these accesses volatile so mem2reg/DSE never folds stale pre-call values across calls.
-    if (ci->getCalledFunction()->getName() == "__karyo_ext_stack_read") {
+    if (ci->getCalledFunction()->getName() == intrinsics::kSymExtStackRead) {
       llvm::Value* p = B.CreateIntToPtr(ci->getArgOperand(0), target_ptr_ty);
       llvm::LoadInst* ld = B.CreateLoad(iptr_ty, p);
       ld->setVolatile(true);
@@ -467,17 +327,17 @@ void ConcolicPostOptimizer::remap_ext_stack_helpers_and_frame() {
     }
     ci->eraseFromParent();
   }
-  if (auto* rd = mod_->getFunction("__karyo_ext_stack_read"); rd && rd->use_empty()) {
+  if (auto* rd = mod_->getFunction(intrinsics::kSymExtStackRead); rd && rd->use_empty()) {
     rd->eraseFromParent();
   }
-  if (auto* wr = mod_->getFunction("__karyo_ext_stack_write"); wr && wr->use_empty()) {
+  if (auto* wr = mod_->getFunction(intrinsics::kSymExtStackWrite); wr && wr->use_empty()) {
     wr->eraseFromParent();
   }
 
   // 2. Record `!karyo.local_frame` metadata so synthetic stack VAs `[stack_base, stack_top)`
   // can be localized onto a real `addrspace(0)` frame alloca both here and after any later passes.
   if (ctx_.opts.fresh_stack && ctx_.opts.stack_base < ctx_.opts.stack_top &&
-      !mod_->getNamedMetadata("karyo.local_frame")) {
+      !mod_->getNamedMetadata(intrinsics::kMdLocalFrame)) {
     VA cand_lo = 0;
     VA cand_hi = 0;
     if (ctx_.stack_alloca_idx >= 0 && live_arena_alloca(static_cast<size_t>(ctx_.stack_alloca_idx))) {
@@ -485,7 +345,7 @@ void ConcolicPostOptimizer::remap_ext_stack_helpers_and_frame() {
       cand_hi = cand_lo + ctx_.arenas[ctx_.stack_alloca_idx].size;
     }
     auto* i64_ty = llvm::Type::getInt64Ty(*lctx_);
-    auto* nmd = mod_->getOrInsertNamedMetadata("karyo.local_frame");
+    auto* nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdLocalFrame);
     nmd->addOperand(llvm::MDNode::get(
         *lctx_,
         {llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, ctx_.opts.stack_base)),
@@ -519,7 +379,7 @@ std::vector<ConcolicPostOptimizer::SubBuffer> ConcolicPostOptimizer::precarve_ex
   for (auto& BB : *fn_) {
     for (auto& I : BB) {
       if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
-        if (auto* cf = ci->getCalledFunction(); cf && cf->getName() == "__karyo_ext_stack_write") {
+        if (auto* cf = ci->getCalledFunction(); cf && cf->getName() == intrinsics::kSymExtStackWrite) {
           if (auto* cva = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(0))) {
             VA v = cva->getZExtValue();
             if (v >= stk_base && v + ptr_bytes_ <= stk_end) sync_vas.insert(v);
@@ -782,110 +642,6 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
     return false;
   };
 
-  auto unsigned_range = [](llvm::Value* v, llvm::DenseSet<llvm::Value*>& visiting, auto& self,
-                           int depth) -> std::pair<uint64_t, uint64_t> {
-    if (!v || !v->getType()->isIntegerTy()) return {0, UINT64_MAX};
-    unsigned bw = v->getType()->getIntegerBitWidth();
-    if (bw == 0 || bw > 64) return {0, UINT64_MAX};
-    const uint64_t full_max = (bw == 64) ? UINT64_MAX : ((1ULL << bw) - 1ULL);
-    if (depth > 12) return {0, full_max};
-    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-      uint64_t val = ci->getZExtValue();
-      return {val, val};
-    }
-    if (!visiting.insert(v).second) return {0, full_max};
-    std::pair<uint64_t, uint64_t> res = {0, full_max};
-    if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
-      if (ci->getOpcode() == llvm::Instruction::ZExt && ci->getOperand(0)->getType()->getIntegerBitWidth() <= 64) {
-        res = self(ci->getOperand(0), visiting, self, depth + 1);
-      }
-    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
-      auto [tmin, tmax] = self(sel->getTrueValue(), visiting, self, depth + 1);
-      auto [fmin, fmax] = self(sel->getFalseValue(), visiting, self, depth + 1);
-      res = {std::min(tmin, fmin), std::max(tmax, fmax)};
-    } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
-      if (phi->getNumIncomingValues() > 0) {
-        uint64_t pmin = full_max;
-        uint64_t pmax = 0;
-        for (unsigned pi = 0; pi < phi->getNumIncomingValues(); ++pi) {
-          auto [imin, imax] = self(phi->getIncomingValue(pi), visiting, self, depth + 1);
-          pmin = std::min(pmin, imin);
-          pmax = std::max(pmax, imax);
-        }
-        res = {pmin, pmax};
-      }
-    } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
-      auto opc = bo->getOpcode();
-      if (opc == llvm::Instruction::And) {
-        auto [amin, amax] = self(bo->getOperand(0), visiting, self, depth + 1);
-        auto [bmin, bmax] = self(bo->getOperand(1), visiting, self, depth + 1);
-        (void)amin;
-        (void)bmin;
-        res = {0, std::min(amax, bmax)};
-      } else if (opc == llvm::Instruction::Or) {
-        auto [amin, amax] = self(bo->getOperand(0), visiting, self, depth + 1);
-        auto [bmin, bmax] = self(bo->getOperand(1), visiting, self, depth + 1);
-        uint64_t omax = (amax <= full_max - bmax) ? (amax + bmax) : full_max;
-        res = {std::max(amin, bmin), std::min(full_max, omax)};
-      } else if (opc == llvm::Instruction::LShr) {
-        if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
-          uint64_t s = sh->getZExtValue();
-          if (s < bw) {
-            auto [amin, amax] = self(bo->getOperand(0), visiting, self, depth + 1);
-            res = {amin >> s, amax >> s};
-          }
-        }
-      } else if (opc == llvm::Instruction::URem) {
-        if (auto* dv = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
-          uint64_t d = dv->getZExtValue();
-          if (d > 0) res = {0, d - 1};
-        }
-      } else if (opc == llvm::Instruction::Add) {
-        auto [amin, amax] = self(bo->getOperand(0), visiting, self, depth + 1);
-        auto [bmin, bmax] = self(bo->getOperand(1), visiting, self, depth + 1);
-        if (amax <= full_max - bmax) {
-          res = {amin + bmin, amax + bmax};
-        } else if (bo->hasNoUnsignedWrap() && amin <= full_max - bmin) {
-          res = {amin + bmin, full_max};
-        }
-      } else if (opc == llvm::Instruction::Sub) {
-        auto [amin, amax] = self(bo->getOperand(0), visiting, self, depth + 1);
-        auto [bmin, bmax] = self(bo->getOperand(1), visiting, self, depth + 1);
-        if (amin >= bmax) {
-          res = {amin - bmax, amax - bmin};
-        }
-      } else if (opc == llvm::Instruction::Shl) {
-        if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
-          uint64_t s = sh->getZExtValue();
-          if (s < bw) {
-            auto [amin, amax] = self(bo->getOperand(0), visiting, self, depth + 1);
-            if (amax <= (full_max >> s)) {
-              res = {amin << s, amax << s};
-            } else if (bo->hasNoUnsignedWrap() && amin <= (full_max >> s)) {
-              res = {amin << s, full_max};
-            }
-          }
-        }
-      } else if (opc == llvm::Instruction::Mul) {
-        if (auto* mc = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
-          uint64_t m = mc->getZExtValue();
-          if (m == 0) {
-            res = {0, 0};
-          } else {
-            auto [amin, amax] = self(bo->getOperand(0), visiting, self, depth + 1);
-            if (amax <= full_max / m) {
-              res = {amin * m, amax * m};
-            } else if (bo->hasNoUnsignedWrap() && amin <= full_max / m) {
-              res = {amin * m, full_max};
-            }
-          }
-        }
-      }
-    }
-    visiting.erase(v);
-    return res;
-  };
-
   auto is_neg_biased_base = [&](llvm::Value* base_v, llvm::Value* off_v, VA lo, VA hi, bool allow_raw_arg) -> bool {
     auto* ci = llvm::dyn_cast<llvm::ConstantInt>(base_v);
     if (!ci || ci->getBitWidth() > 64) return false;
@@ -898,10 +654,14 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
     }
     if (contains_va_in_range(off_v, lo, hi, contains_va_in_range, 0)) return false;
     if (!is_plausible_offset(off_v, is_plausible_offset, 0, allow_raw_arg)) return false;
-    llvm::DenseSet<llvm::Value*> visiting;
-    auto [dmin, dmax] = unsigned_range(off_v, visiting, unsigned_range, 0);
     unsigned bw = ci->getBitWidth();
     uint64_t full_max = (bw == 64) ? UINT64_MAX : ((1ULL << bw) - 1ULL);
+    uint64_t dmin = 0;
+    uint64_t dmax = full_max;
+    if (!passes::try_compute_unsigned_bounds(off_v, dl, dmin, dmax, 12)) {
+      dmin = 0;
+      dmax = full_max;
+    }
     if (dmin < bias) return false;
     if (va > full_max - dmax) return false;
     if (va + dmax >= hi) return false;
@@ -948,10 +708,9 @@ std::pair<bool, uint64_t> ConcolicPostOptimizer::attach_dynamic_accesses_to_aren
           if (auto* bci = llvm::dyn_cast<llvm::ConstantInt>(base_v); bci && bci->getBitWidth() <= 64) {
             unsigned bbw = bci->getBitWidth();
             uint64_t fmax = (bbw == 64) ? UINT64_MAX : ((1ULL << bbw) - 1ULL);
-            llvm::DenseSet<llvm::Value*> visiting;
-            auto [dmin, dmax] = unsigned_range(off_v, visiting, unsigned_range, 0);
-            (void)dmin;
-            if (dmax < fmax) {
+            uint64_t dmin = 0;
+            uint64_t dmax = fmax;
+            if (passes::try_compute_unsigned_bounds(off_v, dl, dmin, dmax, 12) && dmax < fmax) {
               VA bva = bci->getZExtValue();
               if (bva > fmax - dmax || bva + dmax >= hi) return false;
             }
@@ -1274,207 +1033,6 @@ void ConcolicPostOptimizer::compact_dynamic_stack_arena(uint64_t min_dyn_off) {
   ctx_.arenas[ctx_.stack_alloca_idx].size = compact_sz;
 }
 
-bool ConcolicPostOptimizer::scalarize_small_byte_allocas(llvm::Function& fn) {
-  if (fn.empty()) return false;
-  const llvm::DataLayout& dl = fn.getParent()->getDataLayout();
-  if (!dl.isLittleEndian()) return false;
-
-  auto is_int_or_intvec = [](llvm::Type* ty, uint32_t& out_bytes) -> bool {
-    if (auto* it = llvm::dyn_cast<llvm::IntegerType>(ty)) {
-      if (it->getBitWidth() >= 8 && (it->getBitWidth() % 8) == 0) {
-        out_bytes = it->getBitWidth() / 8;
-        return true;
-      }
-    } else if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(ty)) {
-      if (auto* et = llvm::dyn_cast<llvm::IntegerType>(vt->getElementType())) {
-        if (et->getBitWidth() >= 8 && (et->getBitWidth() % 8) == 0) {
-          out_bytes = (et->getBitWidth() * vt->getNumElements()) / 8;
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-
-  struct AllocaPlan {
-    llvm::AllocaInst* ai = nullptr;
-    uint64_t bytes = 0;
-    std::vector<std::pair<llvm::LoadInst*, uint64_t>> loads;
-    std::vector<std::pair<llvm::StoreInst*, uint64_t>> stores;
-    std::vector<std::pair<llvm::MemSetInst*, uint64_t>> memsets;
-    std::vector<llvm::Instruction*> lifetimes;
-    std::vector<llvm::Instruction*> ptr_ops;
-  };
-
-  std::vector<AllocaPlan> plans;
-  for (llvm::Instruction& inst : fn.getEntryBlock()) {
-    auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst);
-    if (!ai || !ai->isStaticAlloca() || !ai->getAllocatedType()->isAggregateType()) continue;
-    auto asz = dl.getTypeAllocSize(ai->getAllocatedType());
-    if (asz.isScalable()) continue;
-    uint64_t alloc_bytes = asz.getFixedValue();
-    if (alloc_bytes == 0 || alloc_bytes > 128) continue;
-
-    AllocaPlan plan;
-    plan.ai = ai;
-    plan.bytes = alloc_bytes;
-    bool ok = true;
-
-    std::vector<llvm::Value*> work{ai};
-    std::unordered_set<llvm::Value*> seen{ai};
-    while (!work.empty() && ok) {
-      llvm::Value* cur = work.back();
-      work.pop_back();
-      for (llvm::Use& u : cur->uses()) {
-        llvm::User* usr = u.getUser();
-        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
-          if (seen.insert(gep).second) {
-            work.push_back(gep);
-            plan.ptr_ops.push_back(gep);
-          }
-        } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
-          if (seen.insert(bc).second) {
-            work.push_back(bc);
-            plan.ptr_ops.push_back(bc);
-          }
-        } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
-          uint32_t sz = 0;
-          llvm::APInt off(dl.getIndexTypeSizeInBits(cur->getType()), 0);
-          llvm::Value* base = cur->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
-          int64_t soff = off.getSExtValue();
-          if (li->isVolatile() || li->getPointerOperand() != cur || base != ai ||
-              !is_int_or_intvec(li->getType(), sz) || soff < 0 || static_cast<uint64_t>(soff) + sz > alloc_bytes) {
-            ok = false;
-            break;
-          }
-          plan.loads.emplace_back(li, static_cast<uint64_t>(soff));
-        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
-          uint32_t sz = 0;
-          llvm::APInt off(dl.getIndexTypeSizeInBits(cur->getType()), 0);
-          llvm::Value* base = cur->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
-          int64_t soff = off.getSExtValue();
-          if (si->isVolatile() || si->getPointerOperand() != cur || si->getValueOperand() == cur || base != ai ||
-              !is_int_or_intvec(si->getValueOperand()->getType(), sz) || soff < 0 ||
-              static_cast<uint64_t>(soff) + sz > alloc_bytes) {
-            ok = false;
-            break;
-          }
-          plan.stores.emplace_back(si, static_cast<uint64_t>(soff));
-        } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
-          auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
-          llvm::APInt off(dl.getIndexTypeSizeInBits(cur->getType()), 0);
-          llvm::Value* base = cur->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
-          int64_t soff = off.getSExtValue();
-          if (msi->isVolatile() || msi->getRawDest() != cur || !len_ci || base != ai || soff < 0 ||
-              static_cast<uint64_t>(soff) > alloc_bytes ||
-              len_ci->getZExtValue() > alloc_bytes - static_cast<uint64_t>(soff)) {
-            ok = false;
-            break;
-          }
-          plan.memsets.emplace_back(msi, static_cast<uint64_t>(soff));
-        } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(usr)) {
-          auto id = ii->getIntrinsicID();
-          if (id == llvm::Intrinsic::lifetime_start || id == llvm::Intrinsic::lifetime_end) {
-            plan.lifetimes.push_back(ii);
-          } else {
-            ok = false;
-            break;
-          }
-        } else {
-          ok = false;
-          break;
-        }
-      }
-    }
-    if (ok && (!plan.loads.empty() || !plan.stores.empty() || !plan.memsets.empty()) &&
-        plan.loads.size() + plan.stores.size() <= 128) {
-      plans.push_back(std::move(plan));
-    }
-  }
-
-  if (plans.empty()) return false;
-
-  for (auto& plan : plans) {
-    llvm::IRBuilder<> eb(plan.ai);
-    auto* i8_ty = eb.getInt8Ty();
-    std::vector<llvm::AllocaInst*> byte_ais(plan.bytes);
-    for (uint64_t b = 0; b < plan.bytes; ++b) {
-      byte_ais[b] = eb.CreateAlloca(i8_ty, nullptr);
-    }
-
-    for (auto [msi, off] : plan.memsets) {
-      llvm::IRBuilder<> B(msi);
-      uint64_t len = llvm::cast<llvm::ConstantInt>(msi->getLength())->getZExtValue();
-      llvm::Value* v8 = msi->getValue();
-      for (uint64_t b = 0; b < len; ++b) {
-        B.CreateStore(v8, byte_ais[off + b]);
-      }
-      msi->eraseFromParent();
-    }
-
-    for (auto [si, off] : plan.stores) {
-      llvm::IRBuilder<> B(si);
-      llvm::Value* val = si->getValueOperand();
-      uint32_t sz = 0;
-      is_int_or_intvec(val->getType(), sz);
-      if (val->getType()->isVectorTy()) {
-        val = B.CreateBitCast(val, B.getIntNTy(sz * 8));
-      }
-      for (uint32_t b = 0; b < sz; ++b) {
-        llvm::Value* bv = val;
-        if (sz > 1) {
-          if (b > 0) bv = B.CreateLShr(bv, b * 8);
-          bv = B.CreateTrunc(bv, i8_ty);
-        }
-        B.CreateStore(bv, byte_ais[off + b]);
-      }
-      si->eraseFromParent();
-    }
-
-    for (auto [li, off] : plan.loads) {
-      llvm::IRBuilder<> B(li);
-      uint32_t sz = 0;
-      is_int_or_intvec(li->getType(), sz);
-      auto* wide_ty = B.getIntNTy(sz * 8);
-      llvm::Value* acc = nullptr;
-      for (uint32_t b = 0; b < sz; ++b) {
-        llvm::Value* lb = B.CreateLoad(i8_ty, byte_ais[off + b]);
-        if (sz == 1) {
-          acc = lb;
-        } else {
-          llvm::Value* ext = B.CreateZExt(lb, wide_ty);
-          if (b > 0) ext = B.CreateShl(ext, b * 8);
-          acc = acc ? B.CreateOr(acc, ext) : ext;
-        }
-      }
-      if (li->getType()->isVectorTy()) {
-        acc = B.CreateBitCast(acc, li->getType());
-      }
-      li->replaceAllUsesWith(acc);
-      li->eraseFromParent();
-    }
-
-    for (llvm::Instruction* ii : plan.lifetimes) {
-      ii->eraseFromParent();
-    }
-    bool progress = true;
-    while (progress) {
-      progress = false;
-      for (auto it = plan.ptr_ops.rbegin(); it != plan.ptr_ops.rend(); ++it) {
-        if (*it && (*it)->use_empty()) {
-          (*it)->eraseFromParent();
-          *it = nullptr;
-          progress = true;
-        }
-      }
-    }
-    if (plan.ai->use_empty()) {
-      plan.ai->eraseFromParent();
-    }
-  }
-  return true;
-}
-
 bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
   if (!fn_ || fn_->empty()) return false;
   auto* iptr_ty = llvm::Type::getIntNTy(*lctx_, ptr_bits_);
@@ -1490,11 +1048,11 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
     for (llvm::Instruction& inst : bb) {
       auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
       if (!call) continue;
-      if (call->getCalledFunction() && call->getCalledFunction()->getName() == "karyo.jump_indirect" &&
+      if (call->getCalledFunction() && call->getCalledFunction()->getName() == intrinsics::kJumpIndirect &&
           call->arg_size() >= 1) {
         if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
             ci && ci->getBitWidth() <= 64 && (ci->getZExtValue() & ptr_mask) == sentinel_masked) {
-          if (auto* md = call->getMetadata("karyo.site"); md && md->getNumOperands() >= 1) {
+          if (auto* md = call->getMetadata(intrinsics::kMdSite); md && md->getNumOperands() >= 1) {
             if (auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0))) {
               candidate_sentinel_sites.insert(mds->getString().str());
             }
@@ -1516,9 +1074,7 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       if (!opt_eff || opt_eff->symbol_name.empty()) continue;
       const CallEffect& eff = *opt_eff;
 
-      llvm::Type* ret_ty = (ctx_.arch == Arch::X86 && eff.ret_bits == 64)
-                               ? static_cast<llvm::Type*>(llvm::Type::getInt64Ty(*lctx_))
-                               : static_cast<llvm::Type*>(iptr_ty);
+      llvm::Type* ret_ty = resolve_call_ret_ty(ctx_.arch, eff.ret_bits, *lctx_, iptr_ty);
       if (call->getType() != ret_ty) continue;
 
       int arity = eff.arity;
@@ -1544,32 +1100,10 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
         if (existing && !existing->use_empty()) {
           x86_cc = existing->getCallingConv();
         } else {
-          switch (eff.calling_conv) {
-            case X86CallingConv::Cdecl:
-              x86_cc = llvm::CallingConv::C;
-              break;
-            case X86CallingConv::StdCall:
-              x86_cc = llvm::CallingConv::X86_StdCall;
-              break;
-            case X86CallingConv::ThisCall:
-              x86_cc = llvm::CallingConv::X86_ThisCall;
-              break;
-            case X86CallingConv::FastCall:
-              x86_cc = llvm::CallingConv::X86_FastCall;
-              break;
-            case X86CallingConv::Auto:
-            default: {
-              int reg_cnt = (x86_cc == llvm::CallingConv::X86_ThisCall)   ? 1
-                            : (x86_cc == llvm::CallingConv::X86_FastCall) ? 2
-                                                                          : 0;
-              int stk_args = std::max(0, arity - reg_cnt);
-              if (eff.stdcall_pop_bytes > 0 && static_cast<uint32_t>(stk_args) * 4u == eff.stdcall_pop_bytes &&
-                  x86_cc == llvm::CallingConv::C) {
-                x86_cc = llvm::CallingConv::X86_StdCall;
-              }
-              break;
-            }
-          }
+          uint32_t tmp_pop = eff.stdcall_pop_bytes;
+          int reg_cnt = 0;
+          map_x86_calling_conv(eff.calling_conv, x86_cc, tmp_pop, x86_cc, reg_cnt);
+          finalize_x86_calling_conv(eff.calling_conv, arity, /*allow_synth_pop=*/false, tmp_pop, x86_cc, reg_cnt);
         }
       }
 
@@ -1627,10 +1161,10 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
     for (llvm::BasicBlock& bb : *fn_) {
       for (llvm::Instruction& inst : bb) {
         auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
-        if (!call || !call->getCalledFunction() || call->getCalledFunction()->getName() != "karyo.jump_indirect") {
+        if (!call || !call->getCalledFunction() || call->getCalledFunction()->getName() != intrinsics::kJumpIndirect) {
           continue;
         }
-        if (auto* md = call->getMetadata("karyo.site"); md && md->getNumOperands() >= 1) {
+        if (auto* md = call->getMetadata(intrinsics::kMdSite); md && md->getNumOperands() >= 1) {
           if (auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0))) {
             candidate_sentinel_sites.erase(mds->getString().str());
           }
@@ -1639,14 +1173,14 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
     }
     ctx_.resolved_sentinel_sites.insert(candidate_sentinel_sites.begin(), candidate_sentinel_sites.end());
   }
-  if (auto* jfn = mod_->getFunction("karyo.jump_indirect"); jfn && jfn->use_empty()) {
+  if (auto* jfn = mod_->getFunction(intrinsics::kJumpIndirect); jfn && jfn->use_empty()) {
     jfn->eraseFromParent();
   }
   for (llvm::Instruction* p : maybe_dead_ptrs) {
     if (p && p->use_empty()) p->eraseFromParent();
   }
   if (!ctx_.auto_bound_syms.empty()) {
-    auto* nmd = mod_->getOrInsertNamedMetadata("karyo.extern_syms");
+    auto* nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdExternSyms);
     nmd->clearOperands();
     auto* i64_ty = llvm::Type::getInt64Ty(*lctx_);
     for (const auto& [sym, va] : ctx_.auto_bound_syms) {

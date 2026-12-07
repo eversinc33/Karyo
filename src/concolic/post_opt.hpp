@@ -51,10 +51,6 @@ class ConcolicPostOptimizer {
   /// remapping, and Round-3 (`O3` or `opts.opt_pipeline`) optimization pipeline.
   void run_full();
 
-  /// Byte-granular scalarization for small (<= 128 B) non-escaping aggregate allocas with
-  /// misaligned/overlapping constant-offset accesses.
-  static bool scalarize_small_byte_allocas(llvm::Function& fn);
-
  private:
   struct SubBuffer {
     int parent_aidx = -1;

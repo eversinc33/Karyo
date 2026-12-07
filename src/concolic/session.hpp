@@ -171,6 +171,16 @@ class ExplorerSession {
   void pop_and_continue_after_call(ExecStep& s, const NodeKey& nk, llvm::Value* call_res, uint32_t extra_pop,
                                    llvm::IRBuilder<>& ir, bool is_call = false);
   int infer_stack_arity(const ConcolicState& st, VA sp_at_call, int min_arity) const;
+  struct MarshaledCallArgs {
+    std::vector<llvm::Value*> ir_args;
+    std::vector<VA> ptr_args;
+    std::vector<VA> sync_slots;
+  };
+  ResolvedCallPlan build_external_call_plan(const CallEffect& eff, llvm::Function* existing, const ConcolicState& st,
+                                            VA sp_at_call) const;
+  ResolvedCallPlan build_indirect_call_plan(int arity, const CallEffect* eff_override, const ConcolicState& st,
+                                            VA sp_at_call) const;
+  MarshaledCallArgs marshal_call_args(ExecStep& s, const ResolvedCallPlan& plan, VA sp_at_call, llvm::IRBuilder<>& ir);
   void emit_external_call(ExecStep& s, const CallEffect& eff, const NodeKey& nk, llvm::IRBuilder<>& ir,
                           bool is_call = false);
   void emit_indirect_call(ExecStep& s, llvm::Value* target_val, int arity, const NodeKey& nk, llvm::IRBuilder<>& ir,

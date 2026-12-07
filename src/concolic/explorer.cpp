@@ -2,6 +2,7 @@
 #include "session.hpp"
 
 #include <karyo/emulator.hpp>
+#include <karyo/intrinsics.hpp>
 #include <karyo/pcode_lowering.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
@@ -61,16 +62,7 @@ llvm::AllocaInst* ExplorerSession::live_arena_alloca(size_t idx) const {
 
 llvm::Value* ExplorerSession::emit_clobber_reg_value(uint32_t reg_off, uint32_t sz, uint64_t clobber_site_id,
                                                      llvm::IRBuilder<>& ir) {
-  unsigned bits = sz * 8;
-  auto* clob_ty = llvm::Type::getIntNTy(*ctx_, bits);
-  std::string fn_name = "karyo.intrinsic.clobber_reg.i" + std::to_string(bits);
-  auto* fn_ty = llvm::FunctionType::get(clob_ty, {ir.getInt32Ty(), ir.getInt64Ty()}, false);
-  auto fn_cal = mod_->getOrInsertFunction(fn_name, fn_ty);
-  if (auto* fdecl = llvm::dyn_cast<llvm::Function>(fn_cal.getCallee())) {
-    fdecl->setDoesNotAccessMemory();
-    fdecl->setDoesNotThrow();
-    fdecl->setWillReturn();
-  }
+  auto fn_cal = intrinsics::get_or_insert_clobber_reg(*mod_, sz * 8);
   return ir.CreateCall(fn_cal, {ir.getInt32(reg_off), ir.getInt64(clobber_site_id)});
 }
 
@@ -227,7 +219,7 @@ void ExplorerSession::drain_worklist_only() {
   if (worklist_.empty()) {
     prune_unreachable_nodes();
   }
-  if (auto* unexp = mod_->getFunction("karyo.intrinsic.unexplored"); unexp && unexp->use_empty()) {
+  if (auto* unexp = mod_->getFunction(intrinsics::kUnexplored); unexp && unexp->use_empty()) {
     unexp->eraseFromParent();
   }
 }
@@ -334,7 +326,7 @@ void ExplorerSession::prune_unreachable_nodes() {
   for (llvm::BasicBlock* dbb : dead_bbs) {
     dbb->eraseFromParent();
   }
-  if (auto* jfn = mod_->getFunction("karyo.jump_indirect"); jfn && jfn->use_empty()) {
+  if (auto* jfn = mod_->getFunction(intrinsics::kJumpIndirect); jfn && jfn->use_empty()) {
     jfn->eraseFromParent();
   }
 }
@@ -468,7 +460,7 @@ void ExplorerSession::prune_dead_sites_and_peel(const std::unordered_set<uint64_
 
 ConcolicReport ExplorerSession::build_report(std::shared_ptr<ConcolicSession> self_sess) {
   if (!auto_bound_syms_.empty()) {
-    auto* nmd = mod_->getOrInsertNamedMetadata("karyo.extern_syms");
+    auto* nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdExternSyms);
     nmd->clearOperands();
     auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
     for (const auto& [sym, va] : auto_bound_syms_) {
@@ -838,13 +830,7 @@ ConcolicState ExplorerSession::build_initial_state(llvm::IRBuilder<>& eb) {
     auto [off, sz] = it->second;
     st.reg_known.mark(off, sz, false);
     auto* rty = llvm::Type::getIntNTy(*ctx_, sz * 8);
-    auto* fn_ty = llvm::FunctionType::get(iptr_ty, {eb.getInt32Ty()}, false);
-    auto fn_cal = mod_->getOrInsertFunction("karyo.intrinsic.entry_reg", fn_ty);
-    if (auto* fdecl = llvm::dyn_cast<llvm::Function>(fn_cal.getCallee())) {
-      fdecl->setDoesNotAccessMemory();
-      fdecl->setDoesNotThrow();
-      fdecl->setWillReturn();
-    }
+    auto fn_cal = intrinsics::get_or_insert_entry_reg(*mod_, ptr_bits_);
     llvm::Value* ev = eb.CreateCall(fn_cal, {eb.getInt32(reg_id)});
     if (sz > ptr_bytes_) {
       ev = eb.CreateZExt(ev, rty);
@@ -1338,12 +1324,7 @@ int ExplorerSession::find_arena_index(VA va, uint32_t sz) const {
 
 void ExplorerSession::emit_unexplored_terminator(VA target_addr, llvm::IRBuilder<>& ir) {
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
-  auto* uty = llvm::FunctionType::get(ir.getVoidTy(), {iptr_ty}, false);
-  auto ufn = mod_->getOrInsertFunction("karyo.intrinsic.unexplored", uty);
-  if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ufn.getCallee())) {
-    fdecl->setDoesNotReturn();
-    fdecl->setDoesNotThrow();
-  }
+  auto ufn = intrinsics::get_or_insert_unexplored(*mod_, ptr_bits_);
   auto* ucall = ir.CreateCall(ufn, {llvm::ConstantInt::get(iptr_ty, target_addr)});
   ucall->setDoesNotReturn();
   ir.CreateUnreachable();

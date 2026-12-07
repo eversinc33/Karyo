@@ -1,8 +1,13 @@
 #include "state.hpp"
 
+#include "../passes/pass_utils.hpp"
+
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Operator.h>
 
 #include <algorithm>
@@ -549,109 +554,8 @@ namespace {
 constexpr uint64_t kMaxBoundedOffset = 0x10000ULL;
 
 // Computes sound unsigned [lo, hi] bounds for small non-negative index/offset expressions.
-bool try_compute_small_unsigned_bounds(const llvm::Value* v, uint64_t& out_lo, uint64_t& out_hi, int depth) {
-  if (!v || depth > 8 || !v->getType()->isIntegerTy()) return false;
-  unsigned bw = v->getType()->getIntegerBitWidth();
-  if (bw == 0 || bw > 64) return false;
-  const uint64_t bw_max = (bw == 64) ? UINT64_MAX : ((1ULL << bw) - 1ULL);
-  const uint64_t cap = std::min(kMaxBoundedOffset, bw_max);
-  if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-    uint64_t val = ci->getZExtValue();
-    if (val > cap) return false;
-    out_lo = val;
-    out_hi = val;
-    return true;
-  }
-  if (auto* zext = llvm::dyn_cast<llvm::ZExtInst>(v)) {
-    unsigned src_bits = zext->getOperand(0)->getType()->getIntegerBitWidth();
-    uint64_t slo = 0, shi = 0;
-    if (try_compute_small_unsigned_bounds(zext->getOperand(0), slo, shi, depth + 1) && shi <= cap) {
-      out_lo = slo;
-      out_hi = shi;
-      return true;
-    }
-    if (src_bits <= 16) {
-      uint64_t max_src = (1ULL << src_bits) - 1ULL;
-      if (max_src <= cap) {
-        out_lo = 0;
-        out_hi = max_src;
-        return true;
-      }
-    }
-    return false;
-  }
-  if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
-    auto opc = bo->getOpcode();
-    if (opc == llvm::Instruction::And) {
-      if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); c1 && c1->getZExtValue() <= cap) {
-        out_lo = 0;
-        out_hi = c1->getZExtValue();
-        return true;
-      }
-      if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0)); c0 && c0->getZExtValue() <= cap) {
-        out_lo = 0;
-        out_hi = c0->getZExtValue();
-        return true;
-      }
-      return false;
-    }
-    if (opc == llvm::Instruction::Shl) {
-      if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-          sh && sh->getZExtValue() < bw && sh->getZExtValue() <= 8) {
-        uint64_t shift = sh->getZExtValue();
-        uint64_t alo = 0, ahi = 0;
-        if (try_compute_small_unsigned_bounds(bo->getOperand(0), alo, ahi, depth + 1) && ahi <= (cap >> shift)) {
-          out_lo = alo << shift;
-          out_hi = ahi << shift;
-          return true;
-        }
-      }
-      return false;
-    }
-    if (opc == llvm::Instruction::Mul) {
-      auto try_mul_const = [&](const llvm::Value* x, const llvm::ConstantInt* c) {
-        if (!c) return false;
-        uint64_t cv = c->getZExtValue();
-        if (cv == 0) {
-          out_lo = 0;
-          out_hi = 0;
-          return true;
-        }
-        if (cv > 64 || cv > cap) return false;
-        uint64_t xlo = 0, xhi = 0;
-        if (try_compute_small_unsigned_bounds(x, xlo, xhi, depth + 1) && xhi <= cap / cv) {
-          out_lo = xlo * cv;
-          out_hi = xhi * cv;
-          return true;
-        }
-        return false;
-      };
-      if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) return try_mul_const(bo->getOperand(0), c1);
-      if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) return try_mul_const(bo->getOperand(1), c0);
-      return false;
-    }
-    if (opc == llvm::Instruction::Add) {
-      uint64_t alo = 0, ahi = 0, blo = 0, bhi = 0;
-      if (try_compute_small_unsigned_bounds(bo->getOperand(0), alo, ahi, depth + 1) &&
-          try_compute_small_unsigned_bounds(bo->getOperand(1), blo, bhi, depth + 1) && ahi <= cap - bhi) {
-        out_lo = alo + blo;
-        out_hi = ahi + bhi;
-        return true;
-      }
-      return false;
-    }
-    return false;
-  }
-  if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
-    uint64_t tlo = 0, thi = 0, flo = 0, fhi = 0;
-    if (try_compute_small_unsigned_bounds(sel->getTrueValue(), tlo, thi, depth + 1) &&
-        try_compute_small_unsigned_bounds(sel->getFalseValue(), flo, fhi, depth + 1)) {
-      out_lo = std::min(tlo, flo);
-      out_hi = std::max(thi, fhi);
-      return true;
-    }
-  }
-  return false;
+bool try_compute_small_unsigned_bounds(llvm::Value* v, const llvm::DataLayout& dl, uint64_t& out_lo, uint64_t& out_hi) {
+  return passes::try_compute_unsigned_bounds(v, dl, out_lo, out_hi, 8) && out_hi <= kMaxBoundedOffset;
 }
 
 // Soundly narrows a stack-aliasing address expression to a byte interval [out_lo, out_hi)
@@ -741,7 +645,7 @@ bool try_narrow_stack_addr(llvm::Value* v, uint32_t store_size, const ConcolicSt
           return false;
         }
         uint64_t olo = 0, ohi = 0;
-        if (!try_compute_small_unsigned_bounds(off_v, olo, ohi, 0)) return false;
+        if (!try_compute_small_unsigned_bounds(off_v, dl, olo, ohi)) return false;
         if (bhi > bw_max - ohi) return false;
         out_lo = blo + olo;
         out_hi = bhi + ohi;
@@ -762,7 +666,7 @@ bool try_narrow_stack_addr(llvm::Value* v, uint32_t store_size, const ConcolicSt
         return false;
       }
       uint64_t olo = 0, ohi = 0;
-      if (!try_compute_small_unsigned_bounds(off_v, olo, ohi, 0)) return false;
+      if (!try_compute_small_unsigned_bounds(off_v, dl, olo, ohi)) return false;
       if (blo < ohi) return false;
       out_lo = blo - ohi;
       out_hi = bhi - olo;
@@ -983,6 +887,106 @@ void join_concolic_states(ConcolicState& dst, const ConcolicState& src, const St
       ++common;
     }
     dst.call_stack.resize(common);
+  }
+}
+
+std::vector<bool> find_arenas_needing_anchor(const llvm::Function& fn, const std::vector<MemoryArenaSpec>& arenas,
+                                             uint32_t ptr_bits, bool stores_only) {
+  std::vector<bool> anchor_arena(arenas.size(), false);
+  if (arenas.empty()) return anchor_arena;
+
+  bool has_dyn_as1 = false;
+  for (const llvm::BasicBlock& bb : fn) {
+    for (const llvm::Instruction& inst : bb) {
+      if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (st->getPointerAddressSpace() == kTargetAS && !llvm::isa<llvm::Constant>(st->getPointerOperand())) {
+          has_dyn_as1 = true;
+          break;
+        }
+      } else if (!stores_only) {
+        if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          if (ld->getPointerAddressSpace() == kTargetAS && !llvm::isa<llvm::Constant>(ld->getPointerOperand())) {
+            has_dyn_as1 = true;
+            break;
+          }
+        }
+      }
+    }
+    if (has_dyn_as1) break;
+  }
+  if (!has_dyn_as1) return anchor_arena;
+
+  for (const llvm::BasicBlock& bb : fn) {
+    for (const llvm::Instruction& inst : bb) {
+      for (const llvm::Value* op : inst.operands()) {
+        const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op);
+        if (!ci || ci->getBitWidth() != ptr_bits) continue;
+        VA va = ci->getZExtValue();
+        for (size_t i = 0; i < arenas.size(); ++i) {
+          if (anchor_arena[i] || arenas[i].size == 0) continue;
+          VA lo = arenas[i].base_va;
+          VA hi = lo + arenas[i].size;
+          VA neg_lo = (lo > 0x1000ULL) ? (lo - 0x1000ULL) : 0ULL;
+          if (va >= neg_lo && va < hi) {
+            anchor_arena[i] = true;
+          }
+        }
+      }
+    }
+  }
+  return anchor_arena;
+}
+
+llvm::Type* resolve_call_ret_ty(Arch arch, uint32_t ret_bits, llvm::LLVMContext& ctx, llvm::Type* iptr_ty) {
+  return (arch == Arch::X86 && ret_bits == 64) ? static_cast<llvm::Type*>(llvm::Type::getInt64Ty(ctx)) : iptr_ty;
+}
+
+int x86_cc_reg_arg_count(llvm::CallingConv::ID cc) {
+  if (cc == llvm::CallingConv::X86_ThisCall) return 1;
+  if (cc == llvm::CallingConv::X86_FastCall) return 2;
+  return 0;
+}
+
+void map_x86_calling_conv(X86CallingConv eff_cc, llvm::CallingConv::ID auto_fallback_cc, uint32_t& io_stdcall_pop,
+                          llvm::CallingConv::ID& out_cc, int& out_reg_arg_count) {
+  switch (eff_cc) {
+    case X86CallingConv::Cdecl:
+      out_cc = llvm::CallingConv::C;
+      out_reg_arg_count = 0;
+      io_stdcall_pop = 0;
+      break;
+    case X86CallingConv::StdCall:
+      out_cc = llvm::CallingConv::X86_StdCall;
+      out_reg_arg_count = 0;
+      break;
+    case X86CallingConv::ThisCall:
+      out_cc = llvm::CallingConv::X86_ThisCall;
+      out_reg_arg_count = 1;
+      break;
+    case X86CallingConv::FastCall:
+      out_cc = llvm::CallingConv::X86_FastCall;
+      out_reg_arg_count = 2;
+      break;
+    case X86CallingConv::Auto:
+    default:
+      out_cc = auto_fallback_cc;
+      out_reg_arg_count = x86_cc_reg_arg_count(auto_fallback_cc);
+      break;
+  }
+}
+
+void finalize_x86_calling_conv(X86CallingConv eff_cc, int arity, bool allow_synth_pop, uint32_t& io_stdcall_pop,
+                               llvm::CallingConv::ID& io_cc, int x86_reg_arg_count) {
+  const int x86_stack_args = std::max(0, arity - x86_reg_arg_count);
+  if (io_cc == llvm::CallingConv::X86_StdCall || io_cc == llvm::CallingConv::X86_ThisCall ||
+      io_cc == llvm::CallingConv::X86_FastCall) {
+    if (allow_synth_pop && io_stdcall_pop == 0 && x86_stack_args > 0) {
+      io_stdcall_pop = static_cast<uint32_t>(x86_stack_args) * 4u;
+    }
+  } else if (eff_cc == X86CallingConv::Auto) {
+    if (io_stdcall_pop > 0 && static_cast<uint32_t>(x86_stack_args) * 4u == io_stdcall_pop) {
+      io_cc = llvm::CallingConv::X86_StdCall;
+    }
   }
 }
 

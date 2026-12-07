@@ -4,6 +4,7 @@
 
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/IR/CallingConv.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Value.h>
 
@@ -18,6 +19,9 @@
 
 namespace llvm {
 class AllocaInst;
+class Function;
+class LLVMContext;
+class Type;
 }  // namespace llvm
 
 namespace karyo::concolic {
@@ -323,5 +327,33 @@ struct StateJoinContext {
 /// correlated `TwoVal` entries, IAT slot provenance, stack-pointer taint, and invalidation flags.
 void join_concolic_states(ConcolicState& dst, const ConcolicState& src, const StateJoinContext& jctx,
                           bool merge_branch_tag = false);
+
+/// Returns a per-arena mask indicating which arenas need Round-1 anchoring because
+/// `fn` contains dynamic `addrspace(1)` accesses (stores only when `stores_only` is true)
+/// alongside constant integer operands near `[arena.base_va - 0x1000, arena.base_va + arena.size)`.
+std::vector<bool> find_arenas_needing_anchor(const llvm::Function& fn, const std::vector<MemoryArenaSpec>& arenas,
+                                             uint32_t ptr_bits, bool stores_only);
+
+struct ResolvedCallPlan {
+  llvm::Type* ret_ty = nullptr;
+  int arity = 0;
+  int x86_reg_arg_count = 0;
+  llvm::CallingConv::ID cc = llvm::CallingConv::C;
+  uint32_t stdcall_pop = 0;
+};
+
+/// Returns the LLVM return type for a call boundary (`i64` for 64-bit returns on x86).
+llvm::Type* resolve_call_ret_ty(Arch arch, uint32_t ret_bits, llvm::LLVMContext& ctx, llvm::Type* iptr_ty);
+
+/// Returns the number of register arguments (`ECX`/`EDX`) for an x86 LLVM calling convention.
+int x86_cc_reg_arg_count(llvm::CallingConv::ID cc);
+
+/// Maps an `X86CallingConv` hint to its initial LLVM calling convention and register-arg count.
+void map_x86_calling_conv(X86CallingConv eff_cc, llvm::CallingConv::ID auto_fallback_cc, uint32_t& io_stdcall_pop,
+                          llvm::CallingConv::ID& out_cc, int& out_reg_arg_count);
+
+/// Finalizes x86 `stdcall` stack cleanup bytes or `Auto` -> `X86_StdCall` promotion for a known `arity`.
+void finalize_x86_calling_conv(X86CallingConv eff_cc, int arity, bool allow_synth_pop, uint32_t& io_stdcall_pop,
+                               llvm::CallingConv::ID& io_cc, int x86_reg_arg_count);
 
 }  // namespace karyo::concolic

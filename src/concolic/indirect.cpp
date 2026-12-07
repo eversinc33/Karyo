@@ -2,6 +2,8 @@
 #include "session.hpp"
 
 #include <karyo/finite_domain.hpp>
+#include <karyo/intrinsics.hpp>
+#include <karyo/llvm_passes.hpp>
 #include <karyo/z3_engine.hpp>
 
 #include <llvm/Analysis/CGSCCPassManager.h>
@@ -53,42 +55,14 @@ void run_fast_clone_opt(llvm::Module& m) {
 
 void anchor_dynamic_store_arenas_in_clone(llvm::Module& cloned, llvm::Function& cfn,
                                           const std::vector<MemoryArenaSpec>& arenas, uint32_t ptr_bits) {
-  if (arenas.empty()) return;
-  bool has_dyn_as1_store = false;
-  for (llvm::BasicBlock& cbb : cfn) {
-    for (llvm::Instruction& inst : cbb) {
-      if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst);
-          st && st->getPointerAddressSpace() == kTargetAS && !llvm::isa<llvm::Constant>(st->getPointerOperand())) {
-        has_dyn_as1_store = true;
-        break;
-      }
-    }
-    if (has_dyn_as1_store) break;
-  }
-  if (!has_dyn_as1_store) return;
-
-  std::vector<bool> anchor_arena(arenas.size(), false);
-  for (llvm::BasicBlock& cbb : cfn) {
-    for (llvm::Instruction& inst : cbb) {
-      for (llvm::Value* op : inst.operands()) {
-        auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op);
-        if (!ci || ci->getBitWidth() != ptr_bits) continue;
-        VA va = ci->getZExtValue();
-        for (size_t i = 0; i < arenas.size(); ++i) {
-          VA lo = arenas[i].base_va;
-          VA hi = lo + arenas[i].size;
-          VA neg_lo = (lo > 0x1000ULL) ? (lo - 0x1000ULL) : 0ULL;
-          if (!anchor_arena[i] && arenas[i].size > 0 && va >= neg_lo && va < hi) {
-            anchor_arena[i] = true;
-          }
-        }
-      }
-    }
+  std::vector<bool> anchor_arena = find_arenas_needing_anchor(cfn, arenas, ptr_bits, /*stores_only=*/true);
+  if (std::none_of(anchor_arena.begin(), anchor_arena.end(), [](bool v) { return v; })) {
+    return;
   }
 
   auto* keep_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(cloned.getContext()),
                                           {llvm::PointerType::get(cloned.getContext(), 0)}, false);
-  auto keep_fn = cloned.getOrInsertFunction("__karyo_keep_clone_arena", keep_ty);
+  auto keep_fn = cloned.getOrInsertFunction(intrinsics::kSymKeepCloneArena, keep_ty);
   for (llvm::Instruction& inst : cfn.getEntryBlock()) {
     auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst);
     if (!ai) continue;
@@ -188,12 +162,12 @@ void ExplorerSession::recover_constant_rsp_for_sites(const std::unordered_set<st
 
   auto* ciptr_ty = llvm::Type::getIntNTy(cloned->getContext(), ptr_bits_);
   auto* probe_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(cloned->getContext()), {ciptr_ty}, false);
-  auto probe_fn = cloned->getOrInsertFunction("__karyo_rsp_probe", probe_ty);
+  auto probe_fn = cloned->getOrInsertFunction(intrinsics::kSymRspProbe, probe_ty);
   for (auto& cbb : *cfn) {
     for (auto& I : cbb) {
       auto* call = llvm::dyn_cast<llvm::CallInst>(&I);
       if (!call) continue;
-      auto* md = call->getMetadata("karyo.site");
+      auto* md = call->getMetadata(intrinsics::kMdSite);
       if (!md || md->getNumOperands() < 1) continue;
       auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0));
       if (!mds) continue;
@@ -203,7 +177,7 @@ void ExplorerSession::recover_constant_rsp_for_sites(const std::unordered_set<st
       auto* gep = pb.CreateInBoundsGEP(pb.getInt8Ty(), cregs, pb.getInt64(rsp_coff));
       auto* ld = pb.CreateLoad(ciptr_ty, gep);
       auto* pcall = pb.CreateCall(probe_fn, {ld});
-      pcall->setMetadata("karyo.rsp_site",
+      pcall->setMetadata(intrinsics::kMdRspSite,
                          llvm::MDNode::get(cloned->getContext(), llvm::MDString::get(cloned->getContext(), bname)));
     }
   }
@@ -214,10 +188,10 @@ void ExplorerSession::recover_constant_rsp_for_sites(const std::unordered_set<st
   for (auto& cbb : *cfn) {
     for (auto& I : cbb) {
       auto* call = llvm::dyn_cast<llvm::CallInst>(&I);
-      if (!call || !call->getCalledFunction() || call->getCalledFunction()->getName() != "__karyo_rsp_probe") {
+      if (!call || !call->getCalledFunction() || call->getCalledFunction()->getName() != intrinsics::kSymRspProbe) {
         continue;
       }
-      auto* md = call->getMetadata("karyo.rsp_site");
+      auto* md = call->getMetadata(intrinsics::kMdRspSite);
       if (!md || md->getNumOperands() < 1) continue;
       auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0));
       if (!mds) continue;
@@ -354,7 +328,7 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
           uint64_t ji_site_id = 0;
           bool is_ind_tail = false;
 
-          if (call->getCalledFunction() && call->getCalledFunction()->getName() == "karyo.jump_indirect") {
+          if (call->getCalledFunction() && call->getCalledFunction()->getName() == intrinsics::kJumpIndirect) {
             is_ji = true;
             target_expr = call->getArgOperand(0);
             if (call->arg_size() >= 2) {
@@ -387,7 +361,7 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
             }
           }
           if (matched_bnames.empty()) {
-            if (auto* md = call->getMetadata("karyo.site"); md && md->getNumOperands() >= 1) {
+            if (auto* md = call->getMetadata(intrinsics::kMdSite); md && md->getNumOperands() >= 1) {
               if (auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0))) {
                 std::string bn = mds->getString().str();
                 if (auto sit = indirect_sites_.find(bn);
@@ -841,7 +815,7 @@ std::vector<IndirectTargetSet> ExplorerSession::resolve_indirect_sites_finite_do
     }
 
     run_fast_clone_opt(*cloned);
-    if (out_fn_->size() <= 512 && ConcolicPostOptimizer::scalarize_small_byte_allocas(*cfn)) {
+    if (out_fn_->size() <= 512 && passes::scalarize_small_byte_allocas(*cloned) > 0) {
       run_fast_clone_opt(*cloned);
     }
 
@@ -850,7 +824,7 @@ std::vector<IndirectTargetSet> ExplorerSession::resolve_indirect_sites_finite_do
       for (llvm::Instruction& inst : cbb) {
         auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
         if (!call) continue;
-        auto* md = call->getMetadata("karyo.site");
+        auto* md = call->getMetadata(intrinsics::kMdSite);
         if (!md || md->getNumOperands() < 1) continue;
         auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0));
         if (!mds) continue;
@@ -859,7 +833,7 @@ std::vector<IndirectTargetSet> ExplorerSession::resolve_indirect_sites_finite_do
         if (sit_it == indirect_sites_.end()) continue;
 
         llvm::Value* target_expr = nullptr;
-        if (call->getCalledFunction() && call->getCalledFunction()->getName() == "karyo.jump_indirect") {
+        if (call->getCalledFunction() && call->getCalledFunction()->getName() == intrinsics::kJumpIndirect) {
           target_expr = call->getArgOperand(0);
         } else if (sit_it->second.is_tail_call && !call->getCalledFunction()) {
           llvm::Value* callee = call->getCalledOperand();
@@ -914,7 +888,7 @@ void ExplorerSession::drain_worklist_and_resolve_indirect(bool allow_resolution)
     }
 
     // Explicit opt-in Z3 SMT indirect-target enumeration when finite-domain expansion made no progress.
-    if (tsets.empty() && opts_.resolve_indirect_z3 && mod_->getFunction("karyo.jump_indirect") != nullptr &&
+    if (tsets.empty() && opts_.resolve_indirect_z3 && mod_->getFunction(intrinsics::kJumpIndirect) != nullptr &&
         out_fn_->size() <= opts_.z3_indirect_max_blocks) {
       tsets =
           Z3Engine::enumerate_indirect_targets(*raw_lm_, &overlay_, /*max_targets=*/32, opts_.z3_indirect_timeout_ms);

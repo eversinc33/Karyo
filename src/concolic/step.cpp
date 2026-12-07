@@ -1,5 +1,6 @@
 #include "session.hpp"
 
+#include <karyo/intrinsics.hpp>
 #include <karyo/pcode_lowering.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
@@ -614,12 +615,7 @@ class NodeStepper {
   void emit_fastfail(ExecStep& s, llvm::IRBuilder<>& ir) {
     ++sess_.rep_.fastfails;
     llvm::Value* code_v = sess_.load_reg_arg(s, sess_.arch_ == Arch::X86_64 ? "RCX" : "ECX", ir);
-    auto* ff_ty = llvm::FunctionType::get(ir.getVoidTy(), {iptr_ty_}, false);
-    auto ff_fn = sess_.mod_->getOrInsertFunction("karyo.intrinsic.fastfail", ff_ty);
-    if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ff_fn.getCallee())) {
-      fdecl->setDoesNotReturn();
-      fdecl->setDoesNotThrow();
-    }
+    auto ff_fn = intrinsics::get_or_insert_fastfail(*sess_.mod_, sess_.ptr_bits_);
     auto* ff_call = ir.CreateCall(ff_fn, {code_v});
     ff_call->setDoesNotReturn();
     ir.CreateUnreachable();
@@ -649,7 +645,7 @@ class NodeStepper {
       auto* i32_ty = ir.getInt32Ty();
       auto* ret_ty = llvm::StructType::get(*sess_.ctx_, {i32_ty, i32_ty, i32_ty, i32_ty});
       auto* fn_ty = llvm::FunctionType::get(ret_ty, {i32_ty, i32_ty}, false);
-      auto cpuid_fn = sess_.mod_->getOrInsertFunction("karyo.x86.cpuid", fn_ty);
+      auto cpuid_fn = sess_.mod_->getOrInsertFunction(intrinsics::kX86Cpuid, fn_ty);
       auto load_low32 = [&](const char* rname) -> llvm::Value* {
         auto [off, _] = sess_.reg_by_name_.at(rname);
         if (s.st.reg_known.known(off, 4)) {
@@ -668,7 +664,7 @@ class NodeStepper {
     if (cinsn.special == SpecialInsnKind::Rdtsc || cinsn.special == SpecialInsnKind::Rdtscp) {
       if (cinsn.special == SpecialInsnKind::Rdtsc) {
         auto* fn_ty = llvm::FunctionType::get(ir.getInt64Ty(), {}, false);
-        auto tsc_fn = sess_.mod_->getOrInsertFunction("karyo.x86.rdtsc", fn_ty);
+        auto tsc_fn = sess_.mod_->getOrInsertFunction(intrinsics::kX86Rdtsc, fn_ty);
         llvm::Value* tsc = ir.CreateCall(tsc_fn, {});
         store_zext32(sess_.arch_ == Arch::X86_64 ? "RAX" : "EAX", ir.CreateTrunc(tsc, ir.getInt32Ty()));
         store_zext32(sess_.arch_ == Arch::X86_64 ? "RDX" : "EDX",
@@ -677,7 +673,7 @@ class NodeStepper {
         auto* i32_ty = ir.getInt32Ty();
         auto* ret_ty = llvm::StructType::get(*sess_.ctx_, {i32_ty, i32_ty, i32_ty});
         auto* fn_ty = llvm::FunctionType::get(ret_ty, {}, false);
-        auto tscp_fn = sess_.mod_->getOrInsertFunction("karyo.x86.rdtscp", fn_ty);
+        auto tscp_fn = sess_.mod_->getOrInsertFunction(intrinsics::kX86Rdtscp, fn_ty);
         llvm::Value* res = ir.CreateCall(tscp_fn, {});
         store_zext32(sess_.arch_ == Arch::X86_64 ? "RAX" : "EAX", ir.CreateExtractValue(res, 0));
         store_zext32(sess_.arch_ == Arch::X86_64 ? "RDX" : "EDX", ir.CreateExtractValue(res, 1));
@@ -687,7 +683,7 @@ class NodeStepper {
     }
     if (cinsn.special == SpecialInsnKind::SysInsn) {
       auto* fn_ty = llvm::FunctionType::get(iptr_ty_, {iptr_ty_}, false);
-      auto sys_fn = sess_.mod_->getOrInsertFunction("karyo.x86.sys_insn", fn_ty);
+      auto sys_fn = sess_.mod_->getOrInsertFunction(intrinsics::kX86SysInsn, fn_ty);
       ir.CreateCall(sys_fn, {llvm::ConstantInt::get(iptr_ty_, cinsn.dis.va)});
       s.mem_ssa_cache.clear();
       s.st.mem_twoval.clear();
@@ -1787,7 +1783,7 @@ class NodeStepper {
           args.push_back(v.ir);
           arg_tys.push_back(v.ir->getType());
         }
-        std::string intr_name = "karyo.intrinsic." + uname;
+        std::string intr_name = std::string(intrinsics::kIntrinsicPrefix) + uname;
         llvm::Type* rty =
             op.output.has_value() ? llvm::Type::getIntNTy(*sess_.ctx_, op.output->size * 8) : ir.getVoidTy();
         auto* cty = llvm::FunctionType::get(rty, arg_tys, false);
