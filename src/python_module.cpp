@@ -2152,6 +2152,22 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
       }
     }
   }
+  if (PyObject* pds = PyDict_GetItemString(cfg_dict, "prune_dead_sites"); pds && pds != Py_None) {
+    PyObject* it = PyObject_GetIter(pds);
+    if (!it) return false;
+    PyObject* item = nullptr;
+    while ((item = PyIter_Next(it)) != nullptr) {
+      uint64_t sid = PyLong_AsUnsignedLongLong(item);
+      Py_DECREF(item);
+      if (PyErr_Occurred()) {
+        Py_DECREF(it);
+        return false;
+      }
+      opts.prune_dead_sites.insert(sid);
+    }
+    Py_DECREF(it);
+    if (PyErr_Occurred()) return false;
+  }
   return !PyErr_Occurred();
 }
 

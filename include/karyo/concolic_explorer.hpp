@@ -355,6 +355,11 @@ struct ConcolicOptions {
   /// 1 target -> direct branch; >=2 targets -> closed SwitchInst scoped strictly to that site.
   std::unordered_map<uint64_t, std::vector<VA>> site_targets;
   std::unordered_map<std::string, std::vector<VA>> site_targets_by_name;
+
+  /// Open `site_id`s proven unreachable in a cleaned IR (e.g. via opaque-predicate folding or
+  /// covered-switch pruning) to remove from the live session along with dead-only predecessor
+  /// branches before continuing exploration.
+  std::unordered_set<uint64_t> prune_dead_sites;
 };
 
 struct ConcolicNodeInfo {

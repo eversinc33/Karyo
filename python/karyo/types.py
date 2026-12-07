@@ -460,6 +460,7 @@ class ConcolicConfig:
     attach_dynamic_arena_accesses: bool = True
     resume_from: Optional["ConcolicResult"] = None
     site_targets: Dict[Union[int, str], Sequence[int]] = field(default_factory=dict)
+    prune_dead_sites: Sequence[int] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         if self.symbolic_non_arg_regs is not None:
@@ -528,6 +529,7 @@ class ConcolicConfig:
                 else None
             ),
             "site_targets": {k: [int(x) for x in v] for k, v in self.site_targets.items()},
+            "prune_dead_sites": [int(x) for x in self.prune_dead_sites],
         }
 
 

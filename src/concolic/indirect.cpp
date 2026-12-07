@@ -245,6 +245,10 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   std::unordered_set<std::string> pending_rsp_sites;
 
+  if (!new_opts.prune_dead_sites.empty()) {
+    prune_dead_sites_and_peel(new_opts.prune_dead_sites, new_opts.site_targets, new_opts.site_targets_by_name);
+  }
+
   // Plan 0: Direct per-site target injection (`site_targets` / `site_targets_by_name`).
   std::vector<IndirectTargetSet> direct_tsets;
   if (!new_opts.site_targets.empty() || !new_opts.site_targets_by_name.empty()) {

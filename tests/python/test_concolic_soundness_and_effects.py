@@ -2794,3 +2794,57 @@ def test_widened_ancestor_reuses_orphaned_expanded_successor(tmp_path: Path) -> 
     assert diff.passed, f"Unicorn mismatch: {diff.results}\n{res1.ir.text}"
     assert [r.expected_ret for r in diff.results] == [4, 4]
 
+
+def test_concolic_resume_prune_dead_sites_peels_branch_and_respects_site_targets(tmp_path: Path) -> None:
+    """`prune_dead_sites` seals dead indirect sites, peels dead predecessor branches/nodes,
+    and skips any site_id also present in `site_targets`."""
+    buf = bytearray(b"\xCC" * 0x300)
+    # 0x140001000:
+    #   test rcx, rcx       ; 48 85 C9
+    #   jz   0x140001080    ; 0F 84 77 00 00 00 (0x1009 + 0x77 = 0x1080)
+    #   jmp  0x140001040    ; E9 32 00 00 00    (0x100E + 0x32 = 0x1040)
+    buf[0x00:0x0E] = b"\x48\x85\xC9\x0F\x84\x77\x00\x00\x00\xE9\x32\x00\x00\x00"
+    # 0x140001040 (dead arm):
+    #   mov rax, rdx        ; 48 89 D0
+    #   jmp rax             ; FF E0  -> indirect site (dead)
+    buf[0x40:0x45] = b"\x48\x89\xD0\xFF\xE0"
+    # 0x140001080 (live arm):
+    #   mov rax, r8         ; 4C 89 C0
+    #   jmp rax             ; FF E0  -> indirect site (live)
+    buf[0x80:0x85] = b"\x4C\x89\xC0\xFF\xE0"
+    # 0x140001100 (live target):
+    #   mov eax, 0x1337     ; B8 37 13 00 00
+    #   ret                 ; C3
+    buf[0x100:0x106] = b"\xB8\x37\x13\x00\x00\xC3"
+
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, bytes(buf), tmp_path / "prune_dead_ws")
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        num_args=3,
+        speculative_indirect_tail_calls=False,
+        resolve_indirect_finite_domain=False,
+    )
+    res1 = proj.explore_concolic(cfg)
+    assert res1.ir.verify()[0]
+    by_va = {s.from_va: s.site_id for s in res1.jump_indirect_sites}
+    assert 0x140001040 in by_va and 0x140001080 in by_va, res1.jump_indirect_sites
+    dead_sid = by_va[0x140001040]
+    live_sid = by_va[0x140001080]
+    assert res1.unique_nodes == 3
+
+    # Pass BOTH dead_sid and live_sid in prune_dead_sites while targeting live_sid in site_targets:
+    # dead_sid must be pruned and peeled, while live_sid must be expanded (site_targets wins).
+    res2 = proj.explore_concolic(
+        cfg,
+        resume_from=res1,
+        site_targets={live_sid: [0x140001100]},
+        prune_dead_sites=[dead_sid, live_sid],
+    )
+    ok, err = res2.ir.verify()
+    assert ok, err
+    assert res2.jump_indirect_sites == (), f"Expected dead site pruned and live site expanded: {res2.jump_indirect_sites}"
+    assert res2.vm_exits == 1
+    assert not any(p.addr == 0x140001040 for p in res2.places), f"Dead node 0x140001040 survived: {res2.places}"
+    assert "ret i64 4919" in res2.ir.text, res2.ir.text
+
+

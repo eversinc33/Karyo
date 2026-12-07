@@ -88,6 +88,10 @@ class ExplorerSession {
 
   // --- Driver, worklist & report building (explorer.cpp) ---
   void drain_worklist_only();
+  void prune_unreachable_nodes();
+  void prune_dead_sites_and_peel(const std::unordered_set<uint64_t>& dead_sids,
+                                 const std::unordered_map<uint64_t, std::vector<VA>>& skip_targets,
+                                 const std::unordered_map<std::string, std::vector<VA>>& skip_names);
   ConcolicReport build_report(std::shared_ptr<ConcolicSession> self_sess);
 
   // --- Indirect-target resolution & incremental resumption (indirect.cpp) ---

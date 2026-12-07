@@ -236,9 +236,9 @@ with proj.experiment("concolic_devirt") as exp:
     # Inspect structured exploration diagnostics if exploration stops early:
     #   dev.places, dev.edges, dev.unresolved_sites, dev.jump_indirect_sites (`target_kind`, `two_vals`, `target_expr_preview`),
     #   dev.ret_sites, dev.resolved_indirect, dev.first_vip_lost_va, dev.first_rsp_lost_va, dev.fastfails
-    # Incrementally resume exploration without re-exploring prefix nodes (by `resume_ir` or per-site `site_targets`):
+    # Incrementally resume exploration without re-exploring prefix nodes (by `resume_ir` or per-site `site_targets`, optionally pruning dead opaque-predicate sites via `prune_dead_sites`):
     #   dev = fn.explore_concolic(config=cfg, overlay=ov, resume_from=dev, resume_ir=cleaned_ir)
-    #   dev = proj.explore_concolic(cfg, overlay=ov, resume_from=dev, site_targets={site.site_id: [0x140001010]})
+    #   dev = proj.explore_concolic(cfg, overlay=ov, resume_from=dev, site_targets={site.site_id: [0x140001010]}, prune_dead_sites=dead_sids)
     # Or across N functions sharing the decoded SLEIGH P-Code cache:
     # batch_results = proj.explore_concolic_batch(configs_list, overlay=ov)
     ok, err = dev.ir.verify()

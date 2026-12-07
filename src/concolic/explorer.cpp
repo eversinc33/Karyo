@@ -204,9 +204,234 @@ void ExplorerSession::drain_worklist_only() {
       emit_unexplored_terminator(bb_va, tb);
     }
   }
+  if (worklist_.empty()) {
+    prune_unreachable_nodes();
+  }
   if (auto* unexp = mod_->getFunction("karyo.intrinsic.unexplored"); unexp && unexp->use_empty()) {
     unexp->eraseFromParent();
   }
+}
+
+void ExplorerSession::prune_unreachable_nodes() {
+  if (!out_fn_ || !entry_bb_) return;
+
+  llvm::DenseSet<llvm::BasicBlock*> reachable_bbs;
+  std::deque<llvm::BasicBlock*> bq;
+  reachable_bbs.insert(entry_bb_);
+  bq.push_back(entry_bb_);
+  while (!bq.empty()) {
+    llvm::BasicBlock* cur = bq.front();
+    bq.pop_front();
+    for (llvm::BasicBlock* succ : llvm::successors(cur)) {
+      if (reachable_bbs.insert(succ).second) {
+        bq.push_back(succ);
+      }
+    }
+  }
+
+  std::vector<NodeKey> dead_nodes;
+  for (const auto& [nk, bb] : node_bb_) {
+    if (!reachable_bbs.contains(bb)) {
+      dead_nodes.push_back(nk);
+    }
+  }
+
+  std::vector<llvm::BasicBlock*> dead_bbs;
+  llvm::DenseSet<llvm::BasicBlock*> dead_bb_set;
+  for (llvm::BasicBlock& bb : *out_fn_) {
+    if (!reachable_bbs.contains(&bb)) {
+      dead_bbs.push_back(&bb);
+      dead_bb_set.insert(&bb);
+    }
+  }
+  if (dead_nodes.empty() && dead_bbs.empty()) return;
+
+  for (llvm::BasicBlock* dbb : dead_bbs) {
+    std::string bn = dbb->getName().str();
+    if (auto sit = indirect_sites_.find(bn); sit != indirect_sites_.end()) {
+      site_id_to_bname_.erase(sit->second.site_id);
+      indirect_sites_.erase(sit);
+    }
+  }
+
+  for (const NodeKey& nk : dead_nodes) {
+    if (auto oit = outgoing_edges_.find(nk); oit != outgoing_edges_.end()) {
+      for (const NodeKey& succ : oit->second) {
+        if (auto iit = incoming_edges_.find(succ); iit != incoming_edges_.end()) {
+          iit->second.erase(nk);
+        }
+      }
+      outgoing_edges_.erase(oit);
+    }
+    if (auto iit = incoming_edges_.find(nk); iit != incoming_edges_.end()) {
+      for (const auto& [pred, _] : iit->second) {
+        if (auto oit = outgoing_edges_.find(pred); oit != outgoing_edges_.end()) {
+          oit->second.erase(nk);
+        }
+      }
+      incoming_edges_.erase(iit);
+    }
+    node_bb_.erase(nk);
+    node_fork_bbs_.erase(nk);
+    node_cf_deps_.erase(nk);
+    node_entry_state_.erase(nk);
+    node_revisits_.erase(nk);
+  }
+
+  for (auto& [_, fvec] : node_fork_bbs_) {
+    fvec.erase(std::remove_if(fvec.begin(), fvec.end(), [&](llvm::BasicBlock* bb) { return dead_bb_set.contains(bb); }),
+               fvec.end());
+  }
+
+  for (llvm::BasicBlock* dbb : dead_bbs) {
+    for (llvm::BasicBlock* succ : llvm::successors(dbb)) {
+      if (reachable_bbs.contains(succ)) {
+        succ->removePredecessor(dbb);
+      }
+    }
+  }
+  for (llvm::BasicBlock* dbb : dead_bbs) {
+    while (!dbb->empty()) {
+      llvm::Instruction& inst = dbb->back();
+      if (!inst.getType()->isVoidTy()) {
+        inst.replaceAllUsesWith(llvm::PoisonValue::get(inst.getType()));
+      }
+      inst.eraseFromParent();
+    }
+  }
+  for (llvm::BasicBlock* dbb : dead_bbs) {
+    dbb->eraseFromParent();
+  }
+  if (auto* jfn = mod_->getFunction("karyo.jump_indirect"); jfn && jfn->use_empty()) {
+    jfn->eraseFromParent();
+  }
+}
+
+void ExplorerSession::prune_dead_sites_and_peel(const std::unordered_set<uint64_t>& dead_sids,
+                                                const std::unordered_map<uint64_t, std::vector<VA>>& skip_targets,
+                                                const std::unordered_map<std::string, std::vector<VA>>& skip_names) {
+  if (dead_sids.empty() || !out_fn_ || !entry_bb_) return;
+
+  llvm::DenseSet<llvm::BasicBlock*> dead_set;
+  std::deque<llvm::BasicBlock*> work;
+
+  auto seal_block_unreachable = [&](llvm::BasicBlock* bb) {
+    if (llvm::Instruction* term = bb->getTerminator()) {
+      llvm::SmallVector<llvm::BasicBlock*, 4> succs(llvm::successors(bb));
+      for (llvm::BasicBlock* s : succs) {
+        s->removePredecessor(bb);
+      }
+      term->eraseFromParent();
+    }
+    new llvm::UnreachableInst(*ctx_, bb);
+  };
+
+  for (uint64_t sid : dead_sids) {
+    if (skip_targets.contains(sid)) continue;
+    auto bn_it = site_id_to_bname_.find(sid);
+    if (bn_it == site_id_to_bname_.end()) continue;
+    std::string bname = bn_it->second;
+    if (skip_names.contains(bname)) continue;
+    auto sit = indirect_sites_.find(bname);
+    if (sit == indirect_sites_.end()) {
+      site_id_to_bname_.erase(bn_it);
+      continue;
+    }
+    llvm::BasicBlock* bb = sit->second.bb;
+    llvm::CallInst* call = sit->second.call;
+    bool is_tail = sit->second.is_tail_call;
+    site_id_to_bname_.erase(bn_it);
+    indirect_sites_.erase(sit);
+    if (is_tail) {
+      if (rep_.external_calls > 0) --rep_.external_calls;
+      if (rep_.vm_exits > 0) --rep_.vm_exits;
+    }
+    if (!bb || bb == entry_bb_) continue;
+
+    seal_block_unreachable(bb);
+    if (call && call->getParent() == bb) {
+      if (!call->getType()->isVoidTy()) {
+        call->replaceAllUsesWith(llvm::PoisonValue::get(call->getType()));
+      }
+      call->eraseFromParent();
+    }
+    if (dead_set.insert(bb).second) {
+      work.push_back(bb);
+    }
+  }
+  if (dead_set.empty()) return;
+
+  // Iteratively peel predecessor branches/switches whose outgoing targets are proven dead.
+  while (!work.empty()) {
+    llvm::BasicBlock* dbb = work.front();
+    work.pop_front();
+    llvm::SmallVector<llvm::BasicBlock*, 8> preds;
+    llvm::DenseSet<llvm::BasicBlock*> seen_p;
+    for (llvm::BasicBlock* p : llvm::predecessors(dbb)) {
+      if (p && p != dbb && !dead_set.contains(p) && seen_p.insert(p).second) {
+        preds.push_back(p);
+      }
+    }
+    for (llvm::BasicBlock* p : preds) {
+      llvm::Instruction* term = p->getTerminator();
+      if (!term) continue;
+      if (auto* br = llvm::dyn_cast<llvm::BranchInst>(term)) {
+        if (br->isUnconditional()) {
+          if (dead_set.contains(br->getSuccessor(0)) && p != entry_bb_) {
+            seal_block_unreachable(p);
+            if (dead_set.insert(p).second) work.push_back(p);
+          }
+        } else {
+          llvm::BasicBlock* t_bb = br->getSuccessor(0);
+          llvm::BasicBlock* f_bb = br->getSuccessor(1);
+          bool t_dead = dead_set.contains(t_bb);
+          bool f_dead = dead_set.contains(f_bb);
+          if (t_dead && f_dead) {
+            if (p != entry_bb_) {
+              seal_block_unreachable(p);
+              if (dead_set.insert(p).second) work.push_back(p);
+            }
+          } else if (t_dead) {
+            t_bb->removePredecessor(p);
+            br->eraseFromParent();
+            llvm::BranchInst::Create(f_bb, p);
+          } else if (f_dead) {
+            f_bb->removePredecessor(p);
+            br->eraseFromParent();
+            llvm::BranchInst::Create(t_bb, p);
+          }
+        }
+      } else if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(term)) {
+        llvm::SmallVector<llvm::ConstantInt*, 8> dead_cases;
+        for (const auto& ci : sw->cases()) {
+          if (dead_set.contains(ci.getCaseSuccessor())) {
+            dead_cases.push_back(ci.getCaseValue());
+          }
+        }
+        for (llvm::ConstantInt* cv : dead_cases) {
+          auto cit = sw->findCaseValue(cv);
+          if (cit != sw->case_default()) {
+            cit->getCaseSuccessor()->removePredecessor(p);
+            sw->removeCase(cit);
+          }
+        }
+        bool def_dead = dead_set.contains(sw->getDefaultDest());
+        if (def_dead && sw->getNumCases() == 0) {
+          if (p != entry_bb_) {
+            seal_block_unreachable(p);
+            if (dead_set.insert(p).second) work.push_back(p);
+          }
+        } else if (def_dead && sw->getNumCases() == 1) {
+          llvm::BasicBlock* live_dst = sw->case_begin()->getCaseSuccessor();
+          sw->getDefaultDest()->removePredecessor(p);
+          sw->eraseFromParent();
+          llvm::BranchInst::Create(live_dst, p);
+        }
+      }
+    }
+  }
+
+  prune_unreachable_nodes();
 }
 
 ConcolicReport ExplorerSession::build_report(std::shared_ptr<ConcolicSession> self_sess) {

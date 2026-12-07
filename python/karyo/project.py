@@ -420,6 +420,7 @@ class Project:
         resume_from: Optional[ConcolicResult] = None,
         resume_ir: Optional[LiftedIR] = None,
         site_targets: Optional[Dict[Any, Sequence[int]]] = None,
+        prune_dead_sites: Optional[Iterable[int]] = None,
     ) -> ConcolicResult:
         ov_handle = overlay._handle if overlay is not None else None
         cfg_dict = config.to_dict()
@@ -428,6 +429,10 @@ class Project:
             for k, v in site_targets.items():
                 merged[k] = [int(x) for x in v]
             cfg_dict["site_targets"] = merged
+        if prune_dead_sites is not None:
+            merged_dead = list(cfg_dict.get("prune_dead_sites", ()))
+            merged_dead.extend(int(x) for x in prune_dead_sites)
+            cfg_dict["prune_dead_sites"] = merged_dead
         eff_resume = resume_from if resume_from is not None else config.resume_from
         if eff_resume is not None:
             if eff_resume._session is None:
