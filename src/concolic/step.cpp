@@ -329,7 +329,7 @@ class NodeStepper {
       s.st.mem_twoval.clear();
       s.st.mem_iat_slot.clear();
       s.mem_ssa_cache.clear();
-      if (sess_.opts_.fresh_stack && sess_.opts_.symbolic_store_invalidates_stack) {
+      if (sess_.opts_.fresh_stack && sess_.opts_.memory.symbolic_store_invalidates_stack) {
         const ConcolicState* taint_st = &s.st;
         ConcolicState tmp_st;
         if (s.block_stack_taint != s.st.reg_stack_taint) {
@@ -357,7 +357,7 @@ class NodeStepper {
       } else {
         sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/false);
       }
-      if (sess_.opts_.symbolic_store_invalidates_writable) {
+      if (sess_.opts_.memory.symbolic_store_invalidates_writable) {
         sess_.invalidate_writable_image(s.st);
       }
     }
@@ -1946,7 +1946,7 @@ void ExplorerSession::emit_node(const NodeKey& nk) {
 
   const bool track_cf_deps = blk.has_indirect_transfer || (opts_.node_key.vpc_expr && nk.vpc == 0) ||
                              in_va_ranges(nk.addr, opts_.node_key.dispatcher_ranges) ||
-                             (opts_.max_node_revisits > 0 && opts_.max_concrete_loop_iters > 0);
+                             (opts_.budgets.max_node_revisits > 0 && opts_.budgets.max_concrete_loop_iters > 0);
   ConcreteDeps* cf_deps = track_cf_deps ? &node_cf_deps_[nk] : nullptr;
   if (cf_deps) {
     cf_deps->regs.clear();

@@ -206,7 +206,8 @@ enum class X86CallingConv : uint8_t {
   FastCall = 4,
 };
 
-/// Rich effect specification returned by `CallBoundarySpec::custom_call_effect_fn`.
+/// Rich effect specification returned by `CallBoundarySpec::custom_call_effect_fn` or registered in
+/// `CallBoundarySpec::callee_effects` / `site_effects`.
 struct CallEffect {
   std::string symbol_name;
   int arity = 4;
@@ -221,12 +222,18 @@ struct CallEffect {
   std::vector<std::string> preserved_regs;
 };
 
+/// Post-exploration IR optimization level.
+enum class ConcolicOptLevel : uint8_t {
+  None = 0,
+  RegsOnly = 1,
+  Full = 2,
+};
+
 /// Configures VM internal code vs. external call / VMEXIT / re-entry boundaries.
 struct CallBoundarySpec {
-  /// Optional `[entry_va, entry_end_va)` bounds of the function prologue being devirtualized.
-  /// Jumps/calls to `entry_va` itself (self-recursion) or to `external_ranges` outside
-  /// `(entry_va, entry_end_va)` are emitted as external calls rather than inlined.
-  VA entry_va = 0;
+  /// Optional end VA of the function prologue being devirtualized.
+  /// Jumps/calls to `ConcolicOptions::entry_va` itself (self-recursion) or to `external_ranges`
+  /// outside `(entry_va, entry_end_va)` are emitted as external calls rather than inlined.
   VA entry_end_va = 0;
 
   /// Executable ranges to step through and specialize into the lifted function.
@@ -248,11 +255,8 @@ struct CallBoundarySpec {
   /// Callee VAs that never return (e.g. `KeBugCheckEx`, `__report_gsfailure`, `ExitProcess`).
   std::unordered_set<VA> noreturn_vas;
 
-  /// Explicit callee overrides `target_va -> (symbol_name, arity)`.
-  std::unordered_map<VA, std::pair<std::string, int>> custom_symbols;
-
-  /// Optional 32-bit x86 stdcall callee stack-pop bytes per target VA (e.g. `16` for 4-arg stdcall).
-  std::unordered_map<VA, uint32_t> custom_stdcall_pops;
+  /// Explicit callee overrides `target_va -> CallEffect`.
+  std::unordered_map<VA, CallEffect> callee_effects;
 
   /// Optional per-call-site effect overrides `call_insn_va -> CallEffect` (also applied to indirect calls).
   std::unordered_map<VA, CallEffect> site_effects;
@@ -263,11 +267,72 @@ struct CallBoundarySpec {
   /// Number of bytes (`N` pointer slots) flushed/reloaded around concrete stack out-parameter pointers.
   uint64_t stack_out_param_sync_bytes = 32;
 
-  /// Optional custom callback `(state, target_va) -> optional<(symbol_name, arity)>`.
-  std::function<std::optional<std::pair<std::string, int>>(const ConcolicStateView&, VA)> custom_call_fn;
+  /// Automatically classify MSVC `__security_check_cookie` targets matching the PE Load Config cookie as no-op helpers.
+  bool auto_noop_security_cookie = true;
+
+  /// Speculatively emit indirect tail-calls for non-`call` indirect transfers outside `dispatcher_ranges`
+  /// when `[RSP]` holds `sentinel_va` or an in-image return address.
+  bool speculative_indirect_tail_calls = true;
 
   /// Optional rich custom callback `(state, target_va) -> optional<CallEffect>`.
   std::function<std::optional<CallEffect>(const ConcolicStateView&, VA)> custom_call_effect_fn;
+};
+
+/// Configures memory aliasing, writable-section handling, and promotable arena regions.
+struct ConcolicMemorySpec {
+  /// When true, non-constant `Mutable` image sections (`.data`/`.bss`) are treated as unknown unless
+  /// written during exploration or explicitly marked `Constant` in the `OverlayMap`.
+  bool writable_image_unknown = false;
+  /// When true, stores through non-concrete addresses also mark base `OverlayMap` `Mutable`
+  /// image sections unknown (path-local `mem_ov` stores outside stack/arenas are always invalidated).
+  bool symbolic_store_invalidates_writable = false;
+  /// When true (default), symbolic stores that may alias the local stack invalidate concrete
+  /// stack overlay bytes (narrowed to exact two-valued targets or provable byte ranges when possible).
+  /// Set false to preserve concrete stack overlay bytes across obfuscated/predicated symbolic stores.
+  bool symbolic_store_invalidates_stack = true;
+  /// Additional promotable memory arenas (e.g., `MemoryArenaSpec{"vmctx", ctx_va - 0x100, 0x700}`).
+  /// The synthetic frame `[stack_base, stack_top + shadow)` is automatically promoted as `"karyo_cstack"`.
+  std::vector<MemoryArenaSpec> arenas;
+};
+
+/// Configures exploration node, revisit, and loop-split budgets.
+struct ConcolicBudgetSpec {
+  uint32_t max_nodes = 25000;
+  uint32_t max_node_revisits = 16;
+  uint32_t max_node_splits = 64;
+  /// Separate split budget for loops whose incoming state has no symbolic registers/memory
+  /// (e.g., 500–2,000 iteration VM handler-table relocation loops).
+  uint32_t max_concrete_loop_iters = 2048;
+};
+
+/// Configures indirect-target enumeration and RSP recovery.
+struct ConcolicIndirectSpec {
+  /// Run fast static clone + `FiniteDomain` indirect-target expansion rounds after the worklist drains.
+  bool finite_domain = true;
+  /// Maximum internal indirect-target resolution rounds per `explore()` / `resume()` call (0 disables).
+  uint32_t max_rounds = 128;
+  /// Explicit opt-in for Z3 SMT indirect-target enumeration (`Z3Engine::enumerate_indirect_targets`)
+  /// when static finite-domain expansion makes no progress and CFG size <= `z3_max_blocks`.
+  bool use_z3 = false;
+  uint32_t z3_timeout_ms = 1500;
+  uint32_t z3_max_blocks = 128;
+  /// Probe pending indirect sites with unknown `RSP` via a fast cloned optimization pass during `resume()`.
+  bool recover_rsp_on_resume = true;
+};
+
+/// Configures post-exploration IR lowering, arena attachment, and LLVM optimization passes.
+struct ConcolicPostOptSpec {
+  /// Optimization level: `Full` (default), `RegsOnly` (promote `%karyo_regs` to readable SSA
+  /// without algebraic/O3 passes), or `None` (raw lifted IR).
+  ConcolicOptLevel level = ConcolicOptLevel::Full;
+  /// Optional custom Round-3 pass pipeline (empty = default
+  /// `cleanup_split_phis,default<O3>,mba_simplify,branch_cond_prop,finite_set_prop,adce`).
+  std::string pipeline;
+  /// Runs Trail of Bits CoBRA MBA simplification during Round 2 optimization.
+  bool run_cobra_mba = false;
+  /// Anchor arena allocas across Round-1 SROA and re-home dynamic arena-derived `addrspace(1)`
+  /// accesses (e.g. `rep stosb` or indexed stack buffers) onto their arena allocas.
+  bool attach_dynamic_arena_accesses = true;
 };
 
 struct ConcolicOptions {
@@ -305,85 +370,26 @@ struct ConcolicOptions {
   bool symbolic_non_arg_regs = true;
   uint32_t num_args = 4;
   bool symbolic_caller_stack_args = true;
-
-  /// When true, non-constant `Mutable` image sections (`.data`/`.bss`) are treated as unknown unless
-  /// written during exploration or explicitly marked `Constant` in the `OverlayMap`.
-  bool writable_image_unknown = false;
-  /// When true, stores through non-concrete addresses also mark base `OverlayMap` `Mutable`
-  /// image sections unknown (path-local `mem_ov` stores outside stack/arenas are always invalidated).
-  bool symbolic_store_invalidates_writable = false;
-  /// When true (default), symbolic stores that may alias the local stack invalidate concrete
-  /// stack overlay bytes (narrowed to exact two-valued targets or provable byte ranges when possible).
-  /// Set false to preserve concrete stack overlay bytes across obfuscated/predicated symbolic stores.
-  bool symbolic_store_invalidates_stack = true;
-
-  /// Additional promotable memory arenas (e.g., `MemoryArenaSpec{"vmctx", ctx_va - 0x100, 0x700}`).
-  /// The synthetic frame `[stack_base, stack_top + shadow)` is automatically promoted as `"karyo_cstack"`.
-  std::vector<MemoryArenaSpec> arenas;
-
-  NodeKeySpec node_key;
-  CallBoundarySpec call_boundary;
-
-  uint32_t max_nodes = 25000;
-  uint32_t max_node_revisits = 16;
-  uint32_t max_node_splits = 64;
-  /// Separate split budget for loops whose incoming state has no symbolic registers/memory
-  /// (e.g., 500–2,000 iteration VM handler-table relocation loops).
-  uint32_t max_concrete_loop_iters = 2048;
-
-  /// Runs the 3-round SROA + Arena/Overlay Promotion + CleanupSplit64Phis + O3 pipeline.
-  bool optimize = true;
-  /// Optimization level: `"full"` (default when `optimize=True`), `"regs_only"` (promote `%karyo_regs`
-  /// to readable SSA without algebraic/O3 passes), or `"none"` (raw lifted IR).
-  std::string opt_level = "full";
-  /// Optional custom Round-3 pass pipeline (empty = default
-  /// `cleanup_split_phis,default<O3>,mba_simplify,branch_cond_prop,finite_set_prop,adce`).
-  /// Useful for faster intermediate discovery rounds (e.g.
-  /// `cleanup_split_phis,function(early-cse,instcombine,adce,simplifycfg)`).
-  std::string opt_pipeline;
-  /// Runs Trail of Bits CoBRA MBA simplification during Round 2 optimization.
-  bool run_cobra_mba = false;
   /// Forks concolic execution on symbolic x86 `SETcc` instructions, concretizing the
   /// destination byte to `1`/`0` in each arm and tagging `NodeKey` with branch polarity
   /// so branchless VM conditional branches (e.g. Tencent VM `.tvm0`) stay concrete.
   bool fork_on_setcc = false;
 
-  /// Run fast static clone + `FiniteDomain` indirect-target expansion rounds after the worklist drains.
-  bool resolve_indirect_finite_domain = true;
-  /// Maximum internal indirect-target resolution rounds per `explore()` / `resume()` call (0 disables).
-  uint32_t max_indirect_resolve_rounds = 128;
-  /// Explicit opt-in for Z3 SMT indirect-target enumeration (`Z3Engine::enumerate_indirect_targets`)
-  /// when static finite-domain expansion makes no progress and CFG size <= `z3_indirect_max_blocks`.
-  bool resolve_indirect_z3 = false;
-  uint32_t z3_indirect_timeout_ms = 1500;
-  uint32_t z3_indirect_max_blocks = 128;
-  /// Probe pending indirect sites with unknown `RSP` via a fast cloned optimization pass during `resume()`.
-  bool recover_rsp_on_resume = true;
-  /// Automatically classify MSVC `__security_check_cookie` targets matching the PE Load Config cookie as no-op helpers.
-  bool auto_noop_security_cookie = true;
-  /// Speculatively emit indirect tail-calls for non-`call` indirect transfers outside `dispatcher_ranges`
-  /// when `[RSP]` holds `sentinel_va` or an in-image return address.
-  bool speculative_indirect_tail_calls = true;
+  ConcolicMemorySpec memory;
+  NodeKeySpec node_key;
+  CallBoundarySpec call_boundary;
+  ConcolicBudgetSpec budgets;
+  ConcolicIndirectSpec indirect;
+  ConcolicPostOptSpec post_opt;
+};
 
-  /// Anchor arena allocas across Round-1 SROA and re-home dynamic arena-derived `addrspace(1)`
-  /// accesses (e.g. `rep stosb` or indexed stack buffers) onto their arena allocas.
-  bool attach_dynamic_arena_accesses = true;
-
-  /// Optional live session from a previous `ConcolicReport` for incremental resumption
-  /// (`resume_from` in Python), plus an optional cleaned-up `LiftedModule` from which
-  /// newly-folded indirect jump/call/RSP constants are harvested before continuing.
-  std::shared_ptr<ConcolicSession> resume_session;
+/// Options for incremental resumption of a live `ConcolicSession`.
+struct ConcolicResumeOptions {
   std::shared_ptr<const LiftedModule> resume_module;
-
-  /// Direct per-site indirect target injection (keyed by `site_id` or `block_name`).
-  /// 1 target -> direct branch; >=2 targets -> closed SwitchInst scoped strictly to that site.
   std::unordered_map<uint64_t, std::vector<VA>> site_targets;
   std::unordered_map<std::string, std::vector<VA>> site_targets_by_name;
-
-  /// Open `site_id`s proven unreachable in a cleaned IR (e.g. via opaque-predicate folding or
-  /// covered-switch pruning) to remove from the live session along with dead-only predecessor
-  /// branches before continuing exploration.
   std::unordered_set<uint64_t> prune_dead_sites;
+  std::optional<ConcolicOptions> updated_options;
 };
 
 struct ConcolicNodeInfo {
@@ -459,6 +465,8 @@ class ConcolicExplorer {
   ~ConcolicExplorer();
 
   ConcolicReport explore(const OverlayMap& overlay, const ConcolicOptions& opts);
+  ConcolicReport resume(const OverlayMap& overlay, std::shared_ptr<ConcolicSession> session,
+                        const ConcolicResumeOptions& resume_opts);
 
   /// Explores a batch of functions sharing the decoded SLEIGH P-Code block cache across all runs
   /// so VM dispatchers and handlers are decoded/normalized at most once.

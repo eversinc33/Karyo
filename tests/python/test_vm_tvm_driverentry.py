@@ -646,11 +646,11 @@ def test_vm_tvm_driverentry_devirtualization(tmp_path: Path) -> None:
         ov.add_const(va, chunk)
 
     # Wire the three kernel IAT slots to synthetic stubs with exact arities.
-    custom_symbols: dict[int, tuple[str, int]] = {}
+    callee_effects: dict[int, tuple[str, int]] = {}
     for iat_va, (stub_va, name, arity) in _IAT_STUBS.items():
         ov.add_const(iat_va, struct.pack("<Q", stub_va), label=f"iat_{name}")
         ov.add_const(stub_va, b"\xC3", label=f"stub_{name}")
-        custom_symbols[stub_va] = (name, arity)
+        callee_effects[stub_va] = (name, arity)
 
     # Verify the extracted UTF-16LE device name string in the overlay.
     expected_utf16 = "\\Device\\ACE-GAME\x00".encode("utf-16le")
@@ -669,16 +669,14 @@ def test_vm_tvm_driverentry_devirtualization(tmp_path: Path) -> None:
             hash_call_stack=True,
         ),
         call_boundary=karyo.CallBoundarySpec(
-            entry_va=DRIVER_ENTRY_VA,
             entry_end_va=DRIVER_ENTRY_END_VA,
             internal_ranges=[TVM_RANGE],
             external_ranges=[TEXT_RANGE],
-            custom_symbols=custom_symbols,
+            callee_effects=callee_effects,
             stack_out_param_sync_bytes=16,
         ),
         max_nodes=50000,
         max_node_revisits=16,
-        optimize=True,
         run_cobra_mba=True,
         fork_on_setcc=True,
     )

@@ -733,6 +733,16 @@ PyObject* py_module_inspect_blocks(PyObject*, PyObject* args) {
       } else {
         PyDict_SetItemString(id, "callee", Py_None);
       }
+      if (ins.predicate.has_value()) {
+        dict_set_steal(id, "predicate", PyUnicode_FromString(ins.predicate->c_str()));
+      } else {
+        PyDict_SetItemString(id, "predicate", Py_None);
+      }
+      PyObject* flags = PyList_New(static_cast<Py_ssize_t>(ins.flags.size()));
+      for (size_t fi = 0; fi < ins.flags.size(); ++fi) {
+        PyList_SET_ITEM(flags, static_cast<Py_ssize_t>(fi), PyUnicode_FromString(ins.flags[fi].c_str()));
+      }
+      dict_set_steal(id, "flags", flags);
       dict_set_u64(id, "num_uses", ins.num_uses);
       dict_set_str(id, "text", ins.text);
 
@@ -751,6 +761,18 @@ PyObject* py_module_inspect_blocks(PyObject*, PyObject* args) {
         dict_set_bool(od, "is_const", op.is_const);
         if (op.const_int.has_value()) {
           dict_set_u64(od, "const_int", *op.const_int);
+        } else if (op.const_int_hex.has_value()) {
+          PyObject* pv = PyLong_FromString(op.const_int_hex->c_str(), nullptr, 16);
+          if (!pv) {
+            Py_DECREF(od);
+            Py_DECREF(olist);
+            Py_DECREF(id);
+            Py_DECREF(ilist);
+            Py_DECREF(bd);
+            Py_DECREF(blist);
+            return nullptr;
+          }
+          dict_set_steal(od, "const_int", pv);
         } else {
           PyDict_SetItemString(od, "const_int", Py_None);
         }
@@ -960,31 +982,233 @@ PyObject* py_module_fold_icmp(PyObject*, PyObject* args) {
   KARYO_PY_CATCH
 }
 
-PyObject* py_module_fold_icmps(PyObject*, PyObject* args) {
+namespace {
+bool parse_ir_transaction_op(PyObject* d, karyo::IRTransactionOp& op) {
+  if (!d || !PyDict_Check(d)) {
+    PyErr_SetString(PyExc_TypeError, "Each transaction op must be a dict");
+    return false;
+  }
+  PyObject* kind_obj = PyDict_GetItemString(d, "kind");
+  if (!kind_obj || !PyUnicode_Check(kind_obj)) {
+    PyErr_SetString(PyExc_TypeError, "IRTransaction op requires string 'kind'");
+    return false;
+  }
+  const char* kind_s = PyUnicode_AsUTF8(kind_obj);
+  if (!kind_s) return false;
+  std::string kind(kind_s);
+
+  PyObject* bb_obj = PyDict_GetItemString(d, "bb_index");
+  PyObject* inst_obj = PyDict_GetItemString(d, "inst_index");
+  if (!bb_obj || !PyLong_Check(bb_obj) || !inst_obj || !PyLong_Check(inst_obj)) {
+    PyErr_SetString(PyExc_TypeError, "IRTransaction op requires integer 'bb_index' and 'inst_index'");
+    return false;
+  }
+  unsigned long bb_idx = PyLong_AsUnsignedLong(bb_obj);
+  if (PyErr_Occurred()) return false;
+  unsigned long inst_idx = PyLong_AsUnsignedLong(inst_obj);
+  if (PyErr_Occurred()) return false;
+  op.bb_index = static_cast<uint32_t>(bb_idx);
+  op.inst_index = static_cast<uint32_t>(inst_idx);
+
+  auto parse_req_str = [&](const char* key, std::string& out) -> bool {
+    PyObject* v = PyDict_GetItemString(d, key);
+    if (!v || !PyUnicode_Check(v)) {
+      PyErr_Format(PyExc_TypeError, "IRTransaction op '%s' requires string '%s'", kind_s, key);
+      return false;
+    }
+    const char* s = PyUnicode_AsUTF8(v);
+    if (!s) return false;
+    out = s;
+    return true;
+  };
+  auto parse_req_bool = [&](const char* key, bool& out) -> bool {
+    PyObject* v = PyDict_GetItemString(d, key);
+    if (!v) {
+      PyErr_Format(PyExc_ValueError, "IRTransaction op '%s' requires bool '%s'", kind_s, key);
+      return false;
+    }
+    int b = PyObject_IsTrue(v);
+    if (b < 0) return false;
+    out = (b != 0);
+    return true;
+  };
+  auto parse_opt_erase = [&]() -> bool {
+    PyObject* v = PyDict_GetItemString(d, "erase");
+    if (!v || v == Py_None) {
+      op.erase_if_unused = true;
+      return true;
+    }
+    int b = PyObject_IsTrue(v);
+    if (b < 0) return false;
+    op.erase_if_unused = (b != 0);
+    return true;
+  };
+
+  if (kind == "replace_const") {
+    op.kind = karyo::IRTransactionOpKind::ReplaceConst;
+    PyObject* val_obj = PyDict_GetItemString(d, "value");
+    if (!val_obj || !PyLong_Check(val_obj)) {
+      PyErr_SetString(PyExc_TypeError, "IRTransaction op 'replace_const' requires integer 'value'");
+      return false;
+    }
+    unsigned long long val = PyLong_AsUnsignedLongLong(val_obj);
+    if (PyErr_Occurred()) return false;
+    op.const_value = static_cast<uint64_t>(val);
+    return parse_opt_erase();
+  }
+  if (kind == "fold_icmp") {
+    op.kind = karyo::IRTransactionOpKind::FoldICmp;
+    return parse_req_bool("value", op.bool_value);
+  }
+  if (kind == "replace_symbol_addr") {
+    op.kind = karyo::IRTransactionOpKind::ReplaceSymbolAddr;
+    return parse_req_str("symbol_name", op.str_arg1) && parse_opt_erase();
+  }
+  if (kind == "fold_branch") {
+    op.kind = karyo::IRTransactionOpKind::FoldBranch;
+    return parse_req_bool("take_true", op.bool_value);
+  }
+  if (kind == "redirect_branch") {
+    op.kind = karyo::IRTransactionOpKind::RedirectBranch;
+    return parse_req_str("old_succ", op.str_arg1) && parse_req_str("new_succ", op.str_arg2);
+  }
+  if (kind == "replace_indirect_br") {
+    op.kind = karyo::IRTransactionOpKind::ReplaceIndirectBr;
+    PyObject* cases_obj = PyDict_GetItemString(d, "cases");
+    if (!cases_obj) {
+      PyErr_SetString(PyExc_ValueError, "IRTransaction op 'replace_indirect_br' requires 'cases'");
+      return false;
+    }
+    if (PyDict_Check(cases_obj)) {
+      PyObject* k = nullptr;
+      PyObject* v = nullptr;
+      Py_ssize_t pos = 0;
+      while (PyDict_Next(cases_obj, &pos, &k, &v)) {
+        if (!PyLong_Check(k) || !PyUnicode_Check(v)) {
+          PyErr_SetString(PyExc_TypeError, "'cases' dict entries must be int -> str");
+          return false;
+        }
+        unsigned long long cv = PyLong_AsUnsignedLongLong(k);
+        if (PyErr_Occurred()) return false;
+        const char* bn = PyUnicode_AsUTF8(v);
+        if (!bn) return false;
+        op.switch_cases.emplace_back(static_cast<uint64_t>(cv), bn);
+      }
+    } else {
+      PyObject* cseq = PySequence_Fast(cases_obj, "'cases' must be a dict or sequence of (int, str)");
+      if (!cseq) return false;
+      Py_ssize_t cn = PySequence_Fast_GET_SIZE(cseq);
+      op.switch_cases.reserve(static_cast<size_t>(cn));
+      for (Py_ssize_t i = 0; i < cn; ++i) {
+        PyObject* pair = PySequence_Fast_GET_ITEM(cseq, i);
+        PyObject* pseq = PySequence_Fast(pair, "Each case must be a (int, str) pair");
+        if (!pseq) {
+          Py_DECREF(cseq);
+          return false;
+        }
+        if (PySequence_Fast_GET_SIZE(pseq) != 2) {
+          Py_DECREF(pseq);
+          Py_DECREF(cseq);
+          PyErr_SetString(PyExc_ValueError, "Each case must be a (int, str) pair");
+          return false;
+        }
+        PyObject* k = PySequence_Fast_GET_ITEM(pseq, 0);
+        PyObject* v = PySequence_Fast_GET_ITEM(pseq, 1);
+        if (!PyLong_Check(k) || !PyUnicode_Check(v)) {
+          Py_DECREF(pseq);
+          Py_DECREF(cseq);
+          PyErr_SetString(PyExc_TypeError, "Each case must be (int, str)");
+          return false;
+        }
+        unsigned long long cv = PyLong_AsUnsignedLongLong(k);
+        if (PyErr_Occurred()) {
+          Py_DECREF(pseq);
+          Py_DECREF(cseq);
+          return false;
+        }
+        const char* bn = PyUnicode_AsUTF8(v);
+        if (!bn) {
+          Py_DECREF(pseq);
+          Py_DECREF(cseq);
+          return false;
+        }
+        op.switch_cases.emplace_back(static_cast<uint64_t>(cv), bn);
+        Py_DECREF(pseq);
+      }
+      Py_DECREF(cseq);
+    }
+    if (PyObject* db = PyDict_GetItemString(d, "default_block"); db && db != Py_None) {
+      if (!PyUnicode_Check(db)) {
+        PyErr_SetString(PyExc_TypeError, "'default_block' must be a string");
+        return false;
+      }
+      const char* dbs = PyUnicode_AsUTF8(db);
+      if (!dbs) return false;
+      op.str_arg1 = dbs;
+    }
+    return true;
+  }
+  if (kind == "prune_switch_default") {
+    op.kind = karyo::IRTransactionOpKind::PruneSwitchDefault;
+    if (PyObject* fb = PyDict_GetItemString(d, "fallback_case_val"); fb && fb != Py_None) {
+      if (!PyLong_Check(fb)) {
+        PyErr_SetString(PyExc_TypeError, "'fallback_case_val' must be an int or None");
+        return false;
+      }
+      unsigned long long v = PyLong_AsUnsignedLongLong(fb);
+      if (PyErr_Occurred()) return false;
+      op.fallback_case_val = static_cast<uint64_t>(v);
+    }
+    return true;
+  }
+  if (kind == "erase_if_dead") {
+    op.kind = karyo::IRTransactionOpKind::EraseIfDead;
+    return true;
+  }
+
+  PyErr_Format(PyExc_ValueError, "Unknown IRTransaction op kind: %s", kind_s);
+  return false;
+}
+}  // namespace
+
+PyObject* py_module_apply_transaction(PyObject*, PyObject* args) {
   PyObject* cap = nullptr;
-  PyObject* folds_obj = nullptr;
-  if (!PyArg_ParseTuple(args, "OO", &cap, &folds_obj)) return nullptr;
+  PyObject* ops_seq = nullptr;
+  if (!PyArg_ParseTuple(args, "OO", &cap, &ops_seq)) return nullptr;
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
-  PyObject* seq = PySequence_Fast(folds_obj, "folds must be a sequence of (bb_index, inst_index, value) tuples");
+  PyObject* seq = PySequence_Fast(ops_seq, "ops must be a sequence of transaction op dicts");
   if (!seq) return nullptr;
-  std::vector<std::tuple<uint32_t, uint32_t, bool>> folds;
   Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
-  folds.reserve(static_cast<size_t>(n));
+  std::vector<karyo::IRTransactionOp> ops;
+  ops.reserve(static_cast<size_t>(n));
   for (Py_ssize_t i = 0; i < n; ++i) {
-    PyObject* item = PySequence_Fast_GET_ITEM(seq, i);
-    unsigned long bb_idx = 0;
-    unsigned long inst_idx = 0;
-    int value = 0;
-    if (!PyArg_ParseTuple(item, "kkp", &bb_idx, &inst_idx, &value)) {
+    karyo::IRTransactionOp op;
+    if (!parse_ir_transaction_op(PySequence_Fast_GET_ITEM(seq, i), op)) {
       Py_DECREF(seq);
       return nullptr;
     }
-    folds.emplace_back(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx), value != 0);
+    ops.push_back(std::move(op));
   }
   Py_DECREF(seq);
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(m->fold_icmps(folds));
+  return PyLong_FromUnsignedLong(m->apply_transaction(ops));
+  KARYO_PY_CATCH
+}
+
+PyObject* py_module_replace_symbol_addr(PyObject*, PyObject* args) {
+  PyObject* cap = nullptr;
+  unsigned long bb_idx = 0;
+  unsigned long inst_idx = 0;
+  const char* symbol_name = nullptr;
+  int erase = 1;
+  if (!PyArg_ParseTuple(args, "Okks|p", &cap, &bb_idx, &inst_idx, &symbol_name, &erase)) return nullptr;
+  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
+  if (!m) return nullptr;
+  KARYO_PY_TRY
+  bool ok = m->replace_symbol_addr(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx),
+                                   symbol_name ? symbol_name : "", erase != 0);
+  return PyBool_FromLong(ok ? 1 : 0);
   KARYO_PY_CATCH
 }
 
@@ -1056,19 +1280,6 @@ PyObject* py_module_canonicalize_constant_calls(PyObject*, PyObject* args) {
   }
   KARYO_PY_TRY
   return PyLong_FromUnsignedLong(m->canonicalize_constant_calls(ranges));
-  KARYO_PY_CATCH
-}
-
-PyObject* py_module_replace_call_with_iat(PyObject*, PyObject* args) {
-  PyObject* cap = nullptr;
-  unsigned long bb_idx = 0, inst_idx = 0;
-  const char* api_name = nullptr;
-  if (!PyArg_ParseTuple(args, "Okks", &cap, &bb_idx, &inst_idx, &api_name)) return nullptr;
-  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
-  if (!m) return nullptr;
-  KARYO_PY_TRY
-  return PyBool_FromLong(
-      m->replace_call_with_iat(static_cast<uint32_t>(bb_idx), static_cast<uint32_t>(inst_idx), api_name) ? 1 : 0);
   KARYO_PY_CATCH
 }
 
@@ -1294,19 +1505,6 @@ PyObject* py_module_resolve_indirect_branches(PyObject*, PyObject* args) {
   KARYO_PY_TRY
   return PyLong_FromUnsignedLong(karyo::passes::resolve_indirect_branches(
       *m, ov.get(), static_cast<uint32_t>(max_targets), static_cast<uint32_t>(timeout_ms)));
-  KARYO_PY_CATCH
-}
-
-PyObject* py_module_promote_vm_context(PyObject*, PyObject* args) {
-  PyObject* cap = nullptr;
-  unsigned long long ctx_va = 0;
-  unsigned long ctx_sz = 256;
-  if (!PyArg_ParseTuple(args, "OK|k", &cap, &ctx_va, &ctx_sz)) return nullptr;
-  auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
-  if (!m) return nullptr;
-  KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(
-      karyo::passes::promote_vm_context(m->module(), m->arch(), ctx_va, static_cast<uint32_t>(ctx_sz)));
   KARYO_PY_CATCH
 }
 
@@ -1794,6 +1992,92 @@ PyObject* py_state_view_pc(PyObject*, PyObject* args) {
 }
 
 namespace {
+bool parse_call_effect_dict(PyObject* d, karyo::CallEffect& ce) {
+  if (!d || !PyDict_Check(d)) {
+    PyErr_SetString(PyExc_TypeError, "Expected dict for CallEffect");
+    return false;
+  }
+  if (PyObject* s = PyDict_GetItemString(d, "symbol_name"); s && PyUnicode_Check(s)) {
+    const char* str = PyUnicode_AsUTF8(s);
+    if (!str) return false;
+    ce.symbol_name = str;
+  }
+  if (PyObject* a = PyDict_GetItemString(d, "arity"); a && a != Py_None) {
+    ce.arity = static_cast<int>(PyLong_AsLong(a));
+    if (PyErr_Occurred()) return false;
+  }
+  if (PyObject* p = PyDict_GetItemString(d, "stdcall_pop_bytes"); p && p != Py_None) {
+    ce.stdcall_pop_bytes = static_cast<uint32_t>(PyLong_AsUnsignedLong(p));
+    if (PyErr_Occurred()) return false;
+  }
+  if (PyObject* cc = PyDict_GetItemString(d, "calling_conv"); cc && cc != Py_None) {
+    if (!PyUnicode_Check(cc)) {
+      PyErr_SetString(PyExc_TypeError, "CallEffect.calling_conv must be a string");
+      return false;
+    }
+    const char* ccs_ptr = PyUnicode_AsUTF8(cc);
+    if (!ccs_ptr) return false;
+    std::string ccs(ccs_ptr);
+    if (ccs == "cdecl") ce.calling_conv = karyo::X86CallingConv::Cdecl;
+    else if (ccs == "stdcall") ce.calling_conv = karyo::X86CallingConv::StdCall;
+    else if (ccs == "thiscall") ce.calling_conv = karyo::X86CallingConv::ThisCall;
+    else if (ccs == "fastcall") ce.calling_conv = karyo::X86CallingConv::FastCall;
+    else if (ccs == "auto" || ccs.empty()) ce.calling_conv = karyo::X86CallingConv::Auto;
+    else {
+      PyErr_Format(PyExc_ValueError, "Unknown CallEffect.calling_conv: %s", ccs.c_str());
+      return false;
+    }
+  }
+  if (PyObject* rb = PyDict_GetItemString(d, "ret_bits"); rb && rb != Py_None) {
+    ce.ret_bits = static_cast<uint32_t>(PyLong_AsUnsignedLong(rb));
+    if (PyErr_Occurred()) return false;
+  }
+  if (PyObject* nr = PyDict_GetItemString(d, "is_noreturn"); nr && nr != Py_None) {
+    int b = PyObject_IsTrue(nr);
+    if (b < 0) return false;
+    ce.is_noreturn = (b != 0);
+  }
+  if (PyObject* cw = PyDict_GetItemString(d, "clobber_writable_image"); cw && cw != Py_None) {
+    int b = PyObject_IsTrue(cw);
+    if (b < 0) return false;
+    ce.clobber_writable_image = (b != 0);
+  }
+  if (PyObject* cr = PyDict_GetItemString(d, "clobber_ranges")) {
+    if (!parse_va_pairs(cr, ce.clobber_ranges)) return false;
+  }
+  if (PyObject* pr = PyDict_GetItemString(d, "preserved_regs"); pr && pr != Py_None) {
+    PyObject* it = PyObject_GetIter(pr);
+    if (!it) return false;
+    PyObject* item = nullptr;
+    while ((item = PyIter_Next(it)) != nullptr) {
+      if (PyUnicode_Check(item)) {
+        const char* rs = PyUnicode_AsUTF8(item);
+        if (rs) ce.preserved_regs.emplace_back(rs);
+      }
+      Py_DECREF(item);
+    }
+    Py_DECREF(it);
+    if (PyErr_Occurred()) return false;
+  }
+  return !PyErr_Occurred();
+}
+
+bool parse_call_effect_map(PyObject* map_obj, std::unordered_map<karyo::VA, karyo::CallEffect>& out) {
+  if (!map_obj || !PyDict_Check(map_obj)) return true;
+  PyObject* k = nullptr;
+  PyObject* v = nullptr;
+  Py_ssize_t pos = 0;
+  while (PyDict_Next(map_obj, &pos, &k, &v)) {
+    if (!v || !PyDict_Check(v)) continue;
+    karyo::VA sva = PyLong_AsUnsignedLongLong(k);
+    if (PyErr_Occurred()) return false;
+    karyo::CallEffect ce;
+    if (!parse_call_effect_dict(v, ce)) return false;
+    out[sva] = std::move(ce);
+  }
+  return true;
+}
+
 bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opts) {
   if (!cfg_dict || !PyDict_Check(cfg_dict)) return true;
   if (PyObject* ev = PyDict_GetItemString(cfg_dict, "entry_va")) opts.entry_va = PyLong_AsUnsignedLongLong(ev);
@@ -1811,54 +2095,55 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
   if (PyObject* sc = PyDict_GetItemString(cfg_dict, "symbolic_caller_stack_args"))
     opts.symbolic_caller_stack_args = PyObject_IsTrue(sc);
   if (PyObject* wiu = PyDict_GetItemString(cfg_dict, "writable_image_unknown"))
-    opts.writable_image_unknown = PyObject_IsTrue(wiu);
+    opts.memory.writable_image_unknown = PyObject_IsTrue(wiu);
   if (PyObject* ssiw = PyDict_GetItemString(cfg_dict, "symbolic_store_invalidates_writable"))
-    opts.symbolic_store_invalidates_writable = PyObject_IsTrue(ssiw);
+    opts.memory.symbolic_store_invalidates_writable = PyObject_IsTrue(ssiw);
   if (PyObject* ssis = PyDict_GetItemString(cfg_dict, "symbolic_store_invalidates_stack"))
-    opts.symbolic_store_invalidates_stack = PyObject_IsTrue(ssis);
+    opts.memory.symbolic_store_invalidates_stack = PyObject_IsTrue(ssis);
   if (PyObject* mn = PyDict_GetItemString(cfg_dict, "max_nodes"))
-    opts.max_nodes = static_cast<uint32_t>(PyLong_AsUnsignedLong(mn));
+    opts.budgets.max_nodes = static_cast<uint32_t>(PyLong_AsUnsignedLong(mn));
   if (PyObject* mr = PyDict_GetItemString(cfg_dict, "max_node_revisits"))
-    opts.max_node_revisits = static_cast<uint32_t>(PyLong_AsUnsignedLong(mr));
+    opts.budgets.max_node_revisits = static_cast<uint32_t>(PyLong_AsUnsignedLong(mr));
   if (PyObject* mns = PyDict_GetItemString(cfg_dict, "max_node_splits"))
-    opts.max_node_splits = static_cast<uint32_t>(PyLong_AsUnsignedLong(mns));
+    opts.budgets.max_node_splits = static_cast<uint32_t>(PyLong_AsUnsignedLong(mns));
   if (PyObject* mcli = PyDict_GetItemString(cfg_dict, "max_concrete_loop_iters"))
-    opts.max_concrete_loop_iters = static_cast<uint32_t>(PyLong_AsUnsignedLong(mcli));
-  if (PyObject* opt = PyDict_GetItemString(cfg_dict, "optimize")) opts.optimize = PyObject_IsTrue(opt);
-  if (PyObject* ol = PyDict_GetItemString(cfg_dict, "opt_level"); ol && PyUnicode_Check(ol)) {
-    opts.opt_level = PyUnicode_AsUTF8(ol);
+    opts.budgets.max_concrete_loop_iters = static_cast<uint32_t>(PyLong_AsUnsignedLong(mcli));
+  if (PyObject* ol = PyDict_GetItemString(cfg_dict, "opt_level"); ol && ol != Py_None) {
+    if (!PyUnicode_Check(ol)) {
+      PyErr_SetString(PyExc_TypeError, "opt_level must be a string ('full', 'regs_only', or 'none')");
+      return false;
+    }
+    const char* ols_ptr = PyUnicode_AsUTF8(ol);
+    if (!ols_ptr) return false;
+    std::string ols(ols_ptr);
+    if (ols == "full") opts.post_opt.level = karyo::ConcolicOptLevel::Full;
+    else if (ols == "regs_only") opts.post_opt.level = karyo::ConcolicOptLevel::RegsOnly;
+    else if (ols == "none") opts.post_opt.level = karyo::ConcolicOptLevel::None;
+    else {
+      PyErr_Format(PyExc_ValueError, "Unknown opt_level: %s", ols.c_str());
+      return false;
+    }
   }
   if (PyObject* op = PyDict_GetItemString(cfg_dict, "opt_pipeline"); op && PyUnicode_Check(op)) {
-    opts.opt_pipeline = PyUnicode_AsUTF8(op);
+    opts.post_opt.pipeline = PyUnicode_AsUTF8(op);
   }
-  if (PyObject* cmba = PyDict_GetItemString(cfg_dict, "run_cobra_mba")) opts.run_cobra_mba = PyObject_IsTrue(cmba);
+  if (PyObject* cmba = PyDict_GetItemString(cfg_dict, "run_cobra_mba"))
+    opts.post_opt.run_cobra_mba = PyObject_IsTrue(cmba);
+  if (PyObject* adaa = PyDict_GetItemString(cfg_dict, "attach_dynamic_arena_accesses"))
+    opts.post_opt.attach_dynamic_arena_accesses = PyObject_IsTrue(adaa);
   if (PyObject* fscc = PyDict_GetItemString(cfg_dict, "fork_on_setcc")) opts.fork_on_setcc = PyObject_IsTrue(fscc);
   if (PyObject* rifd = PyDict_GetItemString(cfg_dict, "resolve_indirect_finite_domain"))
-    opts.resolve_indirect_finite_domain = PyObject_IsTrue(rifd);
+    opts.indirect.finite_domain = PyObject_IsTrue(rifd);
   if (PyObject* mirr = PyDict_GetItemString(cfg_dict, "max_indirect_resolve_rounds"))
-    opts.max_indirect_resolve_rounds = static_cast<uint32_t>(PyLong_AsUnsignedLong(mirr));
+    opts.indirect.max_rounds = static_cast<uint32_t>(PyLong_AsUnsignedLong(mirr));
   if (PyObject* riz3 = PyDict_GetItemString(cfg_dict, "resolve_indirect_z3"))
-    opts.resolve_indirect_z3 = PyObject_IsTrue(riz3);
+    opts.indirect.use_z3 = PyObject_IsTrue(riz3);
   if (PyObject* z3t = PyDict_GetItemString(cfg_dict, "z3_indirect_timeout_ms"))
-    opts.z3_indirect_timeout_ms = static_cast<uint32_t>(PyLong_AsUnsignedLong(z3t));
+    opts.indirect.z3_timeout_ms = static_cast<uint32_t>(PyLong_AsUnsignedLong(z3t));
   if (PyObject* z3b = PyDict_GetItemString(cfg_dict, "z3_indirect_max_blocks"))
-    opts.z3_indirect_max_blocks = static_cast<uint32_t>(PyLong_AsUnsignedLong(z3b));
+    opts.indirect.z3_max_blocks = static_cast<uint32_t>(PyLong_AsUnsignedLong(z3b));
   if (PyObject* rror = PyDict_GetItemString(cfg_dict, "recover_rsp_on_resume"))
-    opts.recover_rsp_on_resume = PyObject_IsTrue(rror);
-  if (PyObject* ansc = PyDict_GetItemString(cfg_dict, "auto_noop_security_cookie"))
-    opts.auto_noop_security_cookie = PyObject_IsTrue(ansc);
-  if (PyObject* sitc = PyDict_GetItemString(cfg_dict, "speculative_indirect_tail_calls"))
-    opts.speculative_indirect_tail_calls = PyObject_IsTrue(sitc);
-  if (PyObject* adaa = PyDict_GetItemString(cfg_dict, "attach_dynamic_arena_accesses"))
-    opts.attach_dynamic_arena_accesses = PyObject_IsTrue(adaa);
-  if (PyObject* rs = PyDict_GetItemString(cfg_dict, "resume_session"); rs && rs != Py_None) {
-    opts.resume_session = unwrap_shared<karyo::ConcolicSession>(rs, kConcolicSessionCap);
-    if (!opts.resume_session) return false;
-  }
-  if (PyObject* rm = PyDict_GetItemString(cfg_dict, "resume_module"); rm && rm != Py_None) {
-    opts.resume_module = unwrap_shared<karyo::LiftedModule>(rm, kModuleCap);
-    if (!opts.resume_module) return false;
-  }
+    opts.indirect.recover_rsp_on_resume = PyObject_IsTrue(rror);
 
   if (PyObject* ir = PyDict_GetItemString(cfg_dict, "initial_regs"); ir && PyDict_Check(ir)) {
     if (!parse_reg_dict(ir, opts.initial_regs)) return false;
@@ -1881,7 +2166,7 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
         if (PyObject* n = PyDict_GetItemString(item, "name"); n && PyUnicode_Check(n)) am.name = PyUnicode_AsUTF8(n);
         if (PyObject* b = PyDict_GetItemString(item, "base_va")) am.base_va = PyLong_AsUnsignedLongLong(b);
         if (PyObject* s = PyDict_GetItemString(item, "size")) am.size = PyLong_AsUnsignedLongLong(s);
-        opts.arenas.push_back(am);
+        opts.memory.arenas.push_back(am);
       }
       Py_DECREF(item);
     }
@@ -1950,8 +2235,6 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
   }
 
   if (PyObject* cb = PyDict_GetItemString(cfg_dict, "call_boundary"); cb && PyDict_Check(cb)) {
-    if (PyObject* ev = PyDict_GetItemString(cb, "entry_va"))
-      opts.call_boundary.entry_va = PyLong_AsUnsignedLongLong(ev);
     if (PyObject* eev = PyDict_GetItemString(cb, "entry_end_va"))
       opts.call_boundary.entry_end_va = PyLong_AsUnsignedLongLong(eev);
     if (PyObject* ir = PyDict_GetItemString(cb, "internal_ranges")) {
@@ -1981,22 +2264,11 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
       }
       Py_XDECREF(it);
     }
-    if (PyObject* csym = PyDict_GetItemString(cb, "custom_symbols"); csym && PyDict_Check(csym)) {
-      PyObject *k, *v;
-      Py_ssize_t pos = 0;
-      while (PyDict_Next(csym, &pos, &k, &v)) {
-        karyo::VA cva = PyLong_AsUnsignedLongLong(k);
-        const char* sym = nullptr;
-        int arity = 4;
-        unsigned int pop_bytes = 0;
-        if (PyTuple_Check(v) && PyTuple_Size(v) == 3) {
-          if (!PyArg_ParseTuple(v, "siI", &sym, &arity, &pop_bytes)) return false;
-          opts.call_boundary.custom_stdcall_pops[cva] = pop_bytes;
-        } else {
-          if (!PyArg_ParseTuple(v, "si", &sym, &arity)) return false;
-        }
-        opts.call_boundary.custom_symbols[cva] = {sym, arity};
-      }
+    if (PyObject* cee = PyDict_GetItemString(cb, "callee_effects")) {
+      if (!parse_call_effect_map(cee, opts.call_boundary.callee_effects)) return false;
+    }
+    if (PyObject* se = PyDict_GetItemString(cb, "site_effects")) {
+      if (!parse_call_effect_map(se, opts.call_boundary.site_effects)) return false;
     }
     if (PyObject* fs = PyDict_GetItemString(cb, "force_succ"); fs && PyDict_Check(fs)) {
       PyObject *k, *v;
@@ -2021,6 +2293,11 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
     }
     if (PyObject* sop = PyDict_GetItemString(cb, "stack_out_param_sync_bytes"))
       opts.call_boundary.stack_out_param_sync_bytes = PyLong_AsUnsignedLongLong(sop);
+    if (PyObject* ansc = PyDict_GetItemString(cb, "auto_noop_security_cookie"))
+      opts.call_boundary.auto_noop_security_cookie = PyObject_IsTrue(ansc);
+    if (PyObject* sitc = PyDict_GetItemString(cb, "speculative_indirect_tail_calls"))
+      opts.call_boundary.speculative_indirect_tail_calls = PyObject_IsTrue(sitc);
+
     PyObject* cc = PyDict_GetItemString(cb, "custom_call_fn");
     if (cc && cc != Py_None && PyCallable_Check(cc)) {
       auto holder = make_gil_py_holder(cc);
@@ -2045,47 +2322,14 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
         if (res != Py_None) {
           if (PyDict_Check(res)) {
             karyo::CallEffect ce;
-            if (PyObject* s = PyDict_GetItemString(res, "symbol_name"); s && PyUnicode_Check(s)) {
-              ce.symbol_name = PyUnicode_AsUTF8(s);
-            }
-            if (PyObject* a = PyDict_GetItemString(res, "arity")) {
-              ce.arity = static_cast<int>(PyLong_AsLong(a));
-            }
-            if (PyObject* p = PyDict_GetItemString(res, "stdcall_pop_bytes")) {
-              ce.stdcall_pop_bytes = static_cast<uint32_t>(PyLong_AsUnsignedLong(p));
-            }
-            if (PyObject* cc = PyDict_GetItemString(res, "calling_conv"); cc && PyUnicode_Check(cc)) {
-              std::string ccs = PyUnicode_AsUTF8(cc);
-              if (ccs == "cdecl") ce.calling_conv = karyo::X86CallingConv::Cdecl;
-              else if (ccs == "stdcall") ce.calling_conv = karyo::X86CallingConv::StdCall;
-              else if (ccs == "thiscall") ce.calling_conv = karyo::X86CallingConv::ThisCall;
-              else if (ccs == "fastcall") ce.calling_conv = karyo::X86CallingConv::FastCall;
-              else if (ccs == "auto" || ccs.empty()) ce.calling_conv = karyo::X86CallingConv::Auto;
-              else throw std::invalid_argument("Unknown CallEffect.calling_conv: " + ccs);
-            }
-            if (PyObject* rb = PyDict_GetItemString(res, "ret_bits")) {
-              ce.ret_bits = static_cast<uint32_t>(PyLong_AsUnsignedLong(rb));
-            }
-            if (PyObject* nr = PyDict_GetItemString(res, "is_noreturn")) {
-              ce.is_noreturn = PyObject_IsTrue(nr);
-            }
-            if (PyObject* cw = PyDict_GetItemString(res, "clobber_writable_image")) {
-              ce.clobber_writable_image = PyObject_IsTrue(cw);
-            }
-            if (PyObject* cr = PyDict_GetItemString(res, "clobber_ranges")) {
-              parse_va_pairs(cr, ce.clobber_ranges);
-            }
-            if (PyObject* pr = PyDict_GetItemString(res, "preserved_regs"); pr && PySequence_Check(pr)) {
-              PyObject* it = PyObject_GetIter(pr);
-              PyObject* item = nullptr;
-              while (it && (item = PyIter_Next(it)) != nullptr) {
-                if (PyUnicode_Check(item)) ce.preserved_regs.emplace_back(PyUnicode_AsUTF8(item));
-                Py_DECREF(item);
-              }
-              Py_XDECREF(it);
+            if (!parse_call_effect_dict(res, ce)) {
+              PyErr_Print();
+              Py_DECREF(res);
+              throw std::runtime_error("Python exception parsing CallBoundarySpec.custom_call_fn result");
             }
             if (!ce.symbol_name.empty() || ce.calling_conv != karyo::X86CallingConv::Auto || ce.stdcall_pop_bytes > 0 ||
-                ce.ret_bits > 0 || ce.is_noreturn) {
+                ce.ret_bits > 0 || ce.is_noreturn || ce.clobber_writable_image || !ce.clobber_ranges.empty() ||
+                !ce.preserved_regs.empty()) {
               ret = std::move(ce);
             }
           } else if (PyTuple_Check(res) && PyTuple_Size(res) >= 2) {
@@ -2111,108 +2355,11 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
         return ret;
       };
     }
-    if (PyObject* se = PyDict_GetItemString(cb, "site_effects"); se && PyDict_Check(se)) {
-      PyObject* k = nullptr;
-      PyObject* v = nullptr;
-      Py_ssize_t pos = 0;
-      while (PyDict_Next(se, &pos, &k, &v)) {
-        if (!v || !PyDict_Check(v)) continue;
-        karyo::VA sva = PyLong_AsUnsignedLongLong(k);
-        karyo::CallEffect ce;
-        if (PyObject* s = PyDict_GetItemString(v, "symbol_name"); s && PyUnicode_Check(s)) {
-          ce.symbol_name = PyUnicode_AsUTF8(s);
-        }
-        if (PyObject* a = PyDict_GetItemString(v, "arity")) {
-          ce.arity = static_cast<int>(PyLong_AsLong(a));
-        }
-        if (PyObject* p = PyDict_GetItemString(v, "stdcall_pop_bytes")) {
-          ce.stdcall_pop_bytes = static_cast<uint32_t>(PyLong_AsUnsignedLong(p));
-        }
-        if (PyObject* cc = PyDict_GetItemString(v, "calling_conv"); cc && PyUnicode_Check(cc)) {
-          std::string ccs = PyUnicode_AsUTF8(cc);
-          if (ccs == "cdecl") ce.calling_conv = karyo::X86CallingConv::Cdecl;
-          else if (ccs == "stdcall") ce.calling_conv = karyo::X86CallingConv::StdCall;
-          else if (ccs == "thiscall") ce.calling_conv = karyo::X86CallingConv::ThisCall;
-          else if (ccs == "fastcall") ce.calling_conv = karyo::X86CallingConv::FastCall;
-          else if (ccs == "auto" || ccs.empty()) ce.calling_conv = karyo::X86CallingConv::Auto;
-          else throw std::invalid_argument("Unknown CallEffect.calling_conv: " + ccs);
-        }
-        if (PyObject* rb = PyDict_GetItemString(v, "ret_bits")) {
-          ce.ret_bits = static_cast<uint32_t>(PyLong_AsUnsignedLong(rb));
-        }
-        if (PyObject* nr = PyDict_GetItemString(v, "is_noreturn")) {
-          ce.is_noreturn = PyObject_IsTrue(nr);
-        }
-        if (PyObject* cw = PyDict_GetItemString(v, "clobber_writable_image")) {
-          ce.clobber_writable_image = PyObject_IsTrue(cw);
-        }
-        if (PyObject* cr = PyDict_GetItemString(v, "clobber_ranges")) {
-          parse_va_pairs(cr, ce.clobber_ranges);
-        }
-        if (PyObject* pr = PyDict_GetItemString(v, "preserved_regs"); pr && PySequence_Check(pr)) {
-          PyObject* it = PyObject_GetIter(pr);
-          PyObject* item = nullptr;
-          while (it && (item = PyIter_Next(it)) != nullptr) {
-            if (PyUnicode_Check(item)) ce.preserved_regs.emplace_back(PyUnicode_AsUTF8(item));
-            Py_DECREF(item);
-          }
-          Py_XDECREF(it);
-        }
-        opts.call_boundary.site_effects[sva] = std::move(ce);
-      }
-    }
-  }
-
-  // `site_targets`: dict mapping int site_id or str block_name -> list[int]
-  if (PyObject* st = PyDict_GetItemString(cfg_dict, "site_targets"); st && PyDict_Check(st)) {
-    PyObject* k = nullptr;
-    PyObject* v = nullptr;
-    Py_ssize_t pos = 0;
-    while (PyDict_Next(st, &pos, &k, &v)) {
-      if (!PySequence_Check(v)) continue;
-      std::vector<karyo::VA> tgts;
-      PyObject* it = PyObject_GetIter(v);
-      PyObject* item = nullptr;
-      while (it && (item = PyIter_Next(it)) != nullptr) {
-        tgts.push_back(PyLong_AsUnsignedLongLong(item));
-        Py_DECREF(item);
-      }
-      Py_XDECREF(it);
-      if (PyErr_Occurred()) return false;
-      if (PyLong_Check(k)) {
-        uint64_t sid = PyLong_AsUnsignedLongLong(k);
-        if (PyErr_Occurred()) return false;
-        opts.site_targets[sid] = std::move(tgts);
-      } else if (PyUnicode_Check(k)) {
-        const char* ks = PyUnicode_AsUTF8(k);
-        if (!ks) return false;
-        opts.site_targets_by_name[ks] = std::move(tgts);
-      } else {
-        PyErr_SetString(PyExc_TypeError, "site_targets keys must be int (site_id) or str (block_name)");
-        return false;
-      }
-    }
-  }
-  if (PyObject* pds = PyDict_GetItemString(cfg_dict, "prune_dead_sites"); pds && pds != Py_None) {
-    PyObject* it = PyObject_GetIter(pds);
-    if (!it) return false;
-    PyObject* item = nullptr;
-    while ((item = PyIter_Next(it)) != nullptr) {
-      uint64_t sid = PyLong_AsUnsignedLongLong(item);
-      Py_DECREF(item);
-      if (PyErr_Occurred()) {
-        Py_DECREF(it);
-        return false;
-      }
-      opts.prune_dead_sites.insert(sid);
-    }
-    Py_DECREF(it);
-    if (PyErr_Occurred()) return false;
   }
   return !PyErr_Occurred();
 }
 
-PyObject* concolic_report_to_pydict(karyo::ConcolicReport&& rep) {
+PyObject* concolic_report_to_pydict(karyo::ConcolicReport& rep) {
   PyObject* mod_cap = wrap_shared(std::shared_ptr<karyo::LiftedModule>(std::move(rep.module)), kModuleCap);
   PyObject* places_list = PyList_New(static_cast<Py_ssize_t>(rep.places.size()));
   for (size_t i = 0; i < rep.places.size(); ++i) {
@@ -2320,7 +2467,104 @@ PyObject* py_project_explore_concolic(PyObject*, PyObject* args) {
 
   KARYO_PY_TRY
   auto rep = proj->explore_concolic(opts, ov.get());
-  return concolic_report_to_pydict(std::move(rep));
+  return concolic_report_to_pydict(rep);
+  KARYO_PY_CATCH
+}
+
+PyObject* py_project_resume_concolic(PyObject*, PyObject* args) {
+  PyObject* proj_cap = nullptr;
+  PyObject* sess_cap = nullptr;
+  PyObject* resume_dict = nullptr;
+  PyObject* ov_cap = Py_None;
+  if (!PyArg_ParseTuple(args, "OOOO", &proj_cap, &sess_cap, &resume_dict, &ov_cap)) return nullptr;
+  auto proj = unwrap_shared<karyo::Project>(proj_cap, kProjectCap);
+  if (!proj) return nullptr;
+  auto sess = unwrap_shared<karyo::ConcolicSession>(sess_cap, kConcolicSessionCap);
+  if (!sess) return nullptr;
+  std::shared_ptr<karyo::OverlayMap> ov;
+  if (ov_cap != Py_None) {
+    ov = unwrap_shared<karyo::OverlayMap>(ov_cap, kOverlayCap);
+    if (!ov) return nullptr;
+  }
+
+  karyo::ConcolicResumeOptions resume_opts;
+  if (resume_dict && resume_dict != Py_None) {
+    if (!PyDict_Check(resume_dict)) {
+      PyErr_SetString(PyExc_TypeError, "resume_opts must be a dict");
+      return nullptr;
+    }
+    if (PyObject* rm = PyDict_GetItemString(resume_dict, "resume_module"); rm && rm != Py_None) {
+      resume_opts.resume_module = unwrap_shared<karyo::LiftedModule>(rm, kModuleCap);
+      if (!resume_opts.resume_module) return nullptr;
+    }
+    if (PyObject* st = PyDict_GetItemString(resume_dict, "site_targets"); st && st != Py_None) {
+      if (!PyDict_Check(st)) {
+        PyErr_SetString(PyExc_TypeError, "site_targets must be a dict");
+        return nullptr;
+      }
+      PyObject* k = nullptr;
+      PyObject* v = nullptr;
+      Py_ssize_t pos = 0;
+      while (PyDict_Next(st, &pos, &k, &v)) {
+        if (!PySequence_Check(v)) continue;
+        std::vector<karyo::VA> tgts;
+        PyObject* it = PyObject_GetIter(v);
+        PyObject* item = nullptr;
+        while (it && (item = PyIter_Next(it)) != nullptr) {
+          tgts.push_back(PyLong_AsUnsignedLongLong(item));
+          Py_DECREF(item);
+        }
+        Py_XDECREF(it);
+        if (PyErr_Occurred()) return nullptr;
+        if (PyLong_Check(k)) {
+          uint64_t sid = PyLong_AsUnsignedLongLong(k);
+          if (PyErr_Occurred()) return nullptr;
+          resume_opts.site_targets[sid] = std::move(tgts);
+        } else if (PyUnicode_Check(k)) {
+          const char* ks = PyUnicode_AsUTF8(k);
+          if (!ks) return nullptr;
+          resume_opts.site_targets_by_name[ks] = std::move(tgts);
+        } else {
+          PyErr_SetString(PyExc_TypeError, "site_targets keys must be int (site_id) or str (block_name)");
+          return nullptr;
+        }
+      }
+    }
+    if (PyObject* pds = PyDict_GetItemString(resume_dict, "prune_dead_sites"); pds && pds != Py_None) {
+      PyObject* it = PyObject_GetIter(pds);
+      if (!it) return nullptr;
+      PyObject* item = nullptr;
+      while ((item = PyIter_Next(it)) != nullptr) {
+        uint64_t sid = PyLong_AsUnsignedLongLong(item);
+        Py_DECREF(item);
+        if (PyErr_Occurred()) {
+          Py_DECREF(it);
+          return nullptr;
+        }
+        resume_opts.prune_dead_sites.insert(sid);
+      }
+      Py_DECREF(it);
+      if (PyErr_Occurred()) return nullptr;
+    }
+    if (PyObject* cfg_d = PyDict_GetItemString(resume_dict, "config"); cfg_d && cfg_d != Py_None) {
+      if (!PyDict_Check(cfg_d)) {
+        PyErr_SetString(PyExc_TypeError, "resume config must be a dict");
+        return nullptr;
+      }
+      karyo::ConcolicOptions opts_copy;
+      opts_copy.normalize_for_arch(proj->image().arch());
+      if (!parse_concolic_options_dict(cfg_d, opts_copy)) return nullptr;
+      resume_opts.updated_options = std::move(opts_copy);
+    }
+  }
+
+  KARYO_PY_TRY
+  karyo::ConcolicReport rep;
+  {
+    nb::gil_scoped_release release;
+    rep = proj->resume_concolic(sess, resume_opts, ov.get());
+  }
+  return concolic_report_to_pydict(rep);
   KARYO_PY_CATCH
 }
 
@@ -2362,7 +2606,7 @@ PyObject* py_project_explore_concolic_batch(PyObject*, PyObject* args) {
   }
   PyObject* list = PyList_New(static_cast<Py_ssize_t>(reps.size()));
   for (size_t i = 0; i < reps.size(); ++i) {
-    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), concolic_report_to_pydict(std::move(reps[i])));
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), concolic_report_to_pydict(reps[i]));
   }
   return list;
   KARYO_PY_CATCH
@@ -3177,8 +3421,10 @@ NB_MODULE(_karyo_native, m) {
                "Evaluate bounded {0, 1} boolean-domain cone over an IR instruction.");
   bind_varargs("module_dominates", py_module_dominates, "Return True if basic block bb_a dominates basic block bb_b.");
   bind_varargs("module_fold_icmp", py_module_fold_icmp, "Fold an icmp instruction to a constant boolean and erase it.");
-  bind_varargs("module_fold_icmps", py_module_fold_icmps,
-               "Batch-fold icmp instructions to constant booleans and verify IR once.");
+  bind_varargs("module_apply_transaction", py_module_apply_transaction,
+               "Apply a batch of IR mutation ops atomically with one verify.");
+  bind_varargs("module_replace_symbol_addr", py_module_replace_symbol_addr,
+               "Replace uses of an integer instruction with ptrtoint @<symbol_name>.");
   bind_varargs("module_fold_branch", py_module_fold_branch,
                "Fold a conditional branch to an unconditional branch with PHI cleanup.");
   bind_varargs("module_prune_switch_default", py_module_prune_switch_default,
@@ -3187,8 +3433,6 @@ NB_MODULE(_karyo_native, m) {
                "Prune unreachable switch default edges whose boolean-domain cone is covered by cases.");
   bind_varargs("module_canonicalize_constant_calls", py_module_canonicalize_constant_calls,
                "Rewrite constant-folded inttoptr calls into named @sub_<va> calls and !karyo.extern_syms.");
-  bind_varargs("module_replace_call_with_iat", py_module_replace_call_with_iat,
-               "Replace a dynamic API-lookup CallInst with ptrtoint @__karyo_iat_<api_name>.");
   bind_varargs("module_split_overlapping_allocas", py_module_split_overlapping_allocas,
                "Split overlapping i128/<2 x i64> loads and stores on non-escaping stack allocas into i64 pairs.");
   bind_varargs("module_fold_overlay", py_module_fold_overlay, "Fold constant OverlayMap loads.");
@@ -3215,8 +3459,6 @@ NB_MODULE(_karyo_native, m) {
                "Enumerate indirect jump targets via Z3.");
   bind_varargs("module_resolve_indirect_branches", py_module_resolve_indirect_branches,
                "Convert resolved in-module indirect jumps into LLVM SwitchInst.");
-  bind_varargs("module_promote_vm_context", py_module_promote_vm_context,
-               "Promote target-memory VM context region into local SSA-promotable alloca.");
   bind_varargs("module_promote_memory_arena", py_module_promote_memory_arena, "Promote memory arena to alloca.");
   bind_varargs("module_cleanup_split_phis", py_module_cleanup_split_phis, "Cleanup split PHIs.");
   bind_varargs("module_localize_stack_frame", py_module_localize_stack_frame,
@@ -3225,6 +3467,7 @@ NB_MODULE(_karyo_native, m) {
   bind_varargs("state_view_read_mem", py_state_view_read_mem, "Read memory from StateView.");
   bind_varargs("state_view_pc", py_state_view_pc, "Read current PC from StateView.");
   bind_varargs("project_explore_concolic", py_project_explore_concolic, "Run concolic exploration.");
+  bind_varargs("project_resume_concolic", py_project_resume_concolic, "Resume live concolic exploration.");
   bind_varargs("project_explore_concolic_batch", py_project_explore_concolic_batch,
                "Run shared-cache batch concolic exploration.");
   bind_varargs("z3_verify_equiv", py_z3_verify_equiv,

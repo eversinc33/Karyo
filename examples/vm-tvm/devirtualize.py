@@ -119,7 +119,6 @@ def main() -> None:
                 hash_call_stack=True,
             ),
             call_boundary=karyo.CallBoundarySpec(
-                entry_va=va,
                 entry_end_va=end_va if end_va is not None else pdata_end_for(proj, va),
                 internal_ranges=internal_ranges,
                 external_ranges=external_ranges,
@@ -127,7 +126,6 @@ def main() -> None:
             ),
             max_nodes=50000,
             max_node_revisits=16,
-            optimize=True,
             run_cobra_mba=not args.no_cobra,
             fork_on_setcc=True,
         )

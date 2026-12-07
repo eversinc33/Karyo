@@ -13,6 +13,7 @@ from .types import (
     ConcolicPlace,
     ConcolicRetSite,
     ConcolicResult,
+    ConcolicSession,
     ConcolicUnresolvedSite,
     DifferentialTestResult,
     EmulationResult,
@@ -390,12 +391,24 @@ class Project:
         raw["bp_hits"] = [BreakpointHit(**bh) for bh in raw.get("bp_hits", [])]
         return EmulationResult(**raw)
 
-    @staticmethod
-    def _build_concolic_result(mod: LiftedIR, raw: Dict[str, Any]) -> ConcolicResult:
+    def _build_concolic_result(
+        self,
+        ir: LiftedIR,
+        raw: Dict[str, Any],
+        *,
+        config: ConcolicConfig,
+        va: int,
+    ) -> ConcolicResult:
         vip_lost = int(raw.get("first_vip_lost_va", 0))
         rsp_lost = int(raw.get("first_rsp_lost_va", 0))
+        raw_sess = raw.get("session")
+        session = (
+            ConcolicSession(raw_sess, project=self, config=config, va=va, default_ir=ir)
+            if raw_sess is not None
+            else None
+        )
         return ConcolicResult(
-            ir=mod,
+            ir=ir,
             nodes_emitted=int(raw["nodes_emitted"]),
             unique_vstates=int(raw["unique_vstates"]),
             external_calls=int(raw["external_calls"]),
@@ -421,7 +434,7 @@ class Project:
             resolved_indirect={
                 int(k): [int(x) for x in v] for k, v in raw.get("resolved_indirect", {}).items()
             },
-            _session=raw.get("session"),
+            session=session,
         )
 
     def explore_concolic(
@@ -429,39 +442,38 @@ class Project:
         config: ConcolicConfig,
         *,
         overlay: Optional[OverlayMap] = None,
-        resume_from: Optional[ConcolicResult] = None,
-        resume_ir: Optional[LiftedIR] = None,
-        site_targets: Optional[Dict[Any, Sequence[int]]] = None,
-        prune_dead_sites: Optional[Iterable[int]] = None,
     ) -> ConcolicResult:
         ov_handle = overlay._handle if overlay is not None else None
         cfg_dict = config.to_dict()
-        if site_targets is not None:
-            merged = dict(cfg_dict.get("site_targets", {}))
-            for k, v in site_targets.items():
-                merged[k] = [int(x) for x in v]
-            cfg_dict["site_targets"] = merged
-        if prune_dead_sites is not None:
-            merged_dead = list(cfg_dict.get("prune_dead_sites", ()))
-            merged_dead.extend(int(x) for x in prune_dead_sites)
-            cfg_dict["prune_dead_sites"] = merged_dead
-        eff_resume = resume_from if resume_from is not None else config.resume_from
-        if eff_resume is not None:
-            if eff_resume._session is None:
-                raise ValueError("resume_from ConcolicResult does not carry an active ConcolicSession")
-            cfg_dict["resume_session"] = eff_resume._session
-            eff_ir = resume_ir if resume_ir is not None else eff_resume.ir
-            cfg_dict["resume_module"] = eff_ir._handle if eff_ir is not None else None
-        elif resume_ir is not None:
-            cfg_dict["resume_module"] = resume_ir._handle
         raw = _native.project_explore_concolic(self._handle, cfg_dict, ov_handle)
-        va = config.entry_va or (
-            eff_resume.ir._va
-            if (eff_resume is not None and eff_resume.ir is not None and eff_resume.ir._va)
-            else 0
+        va = config.entry_va
+        mod = LiftedIR(raw["module"], project=self, va=va)
+        return self._build_concolic_result(mod, raw, config=config, va=va)
+
+    def _resume_concolic(
+        self,
+        session_handle: Any,
+        *,
+        config: ConcolicConfig,
+        va: int,
+        resume_ir: Optional[LiftedIR] = None,
+        site_targets: Optional[Dict[Any, Sequence[int]]] = None,
+        prune_dead_sites: Optional[Iterable[int]] = None,
+        overlay: Optional[OverlayMap] = None,
+    ) -> ConcolicResult:
+        ov_handle = overlay._handle if overlay is not None else None
+        resume_dict: Dict[str, Any] = {"config": config.to_dict()}
+        if resume_ir is not None:
+            resume_dict["resume_module"] = resume_ir._handle
+        if site_targets is not None:
+            resume_dict["site_targets"] = {k: [int(x) for x in v] for k, v in site_targets.items()}
+        if prune_dead_sites is not None:
+            resume_dict["prune_dead_sites"] = [int(x) for x in prune_dead_sites]
+        raw = _native.project_resume_concolic(
+            self._handle, session_handle, resume_dict, ov_handle
         )
         mod = LiftedIR(raw["module"], project=self, va=va)
-        return self._build_concolic_result(mod, raw)
+        return self._build_concolic_result(mod, raw, config=config, va=va)
 
     def explore_concolic_batch(
         self,
@@ -474,13 +486,9 @@ class Project:
         raw_list = _native.project_explore_concolic_batch(self._handle, cfg_dicts, ov_handle)
         out: List[ConcolicResult] = []
         for c, raw in zip(configs, raw_list):
-            eff_va = c.entry_va or (
-                c.resume_from.ir._va
-                if (c.resume_from is not None and c.resume_from.ir is not None and c.resume_from.ir._va)
-                else 0
-            )
+            eff_va = c.entry_va
             mod = LiftedIR(raw["module"], project=self, va=eff_va)
-            out.append(self._build_concolic_result(mod, raw))
+            out.append(self._build_concolic_result(mod, raw, config=c, va=eff_va))
         return out
 
     def patch_binary(

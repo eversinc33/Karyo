@@ -47,7 +47,7 @@ class ExplorerSession {
   }
 
   ConcolicReport run(std::shared_ptr<ConcolicSession> self_sess = nullptr);
-  ConcolicReport resume(OverlayMap new_overlay, const ConcolicOptions& new_opts,
+  ConcolicReport resume(const OverlayMap& overlay, const ConcolicResumeOptions& resume_opts,
                         std::shared_ptr<ConcolicSession> self_sess);
 
  private:

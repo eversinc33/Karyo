@@ -57,7 +57,7 @@ def test_twoval_propagates_across_spilled_copies_and_nand(tmp_path: Path) -> Non
     proj = karyo.create(pe_path, tmp_path / "ws")
     fn = proj.func(proj.entry_point)
     with proj.experiment("twoval_nand") as exp:
-        rep = fn.explore_concolic(optimize=True, fork_on_setcc=True)
+        rep = fn.explore_concolic(fork_on_setcc=True)
         assert len(rep.unresolved_sites) == 0, f"Unexpected unresolved sites: {rep.unresolved_sites}"
         assert rep.vm_exits == 2
         assert "karyo.jump_indirect" not in rep.ir.text
@@ -93,7 +93,7 @@ def test_symbolic_bsf_bsr_tzcnt_lower_branchless_and_match_unicorn(tmp_path: Pat
         proj = karyo.create(pe_path, sub / "ws")
         fn = proj.func(proj.entry_point)
         with proj.experiment(name) as exp:
-            rep = fn.explore_concolic(optimize=True)
+            rep = fn.explore_concolic()
             assert len(rep.unresolved_sites) == 0, f"{name}: {rep.unresolved_sites}"
             assert rep.vm_exits == 1, f"{name}: exits={rep.vm_exits}"
             assert "karyo.intrinsic.unexplored" not in rep.ir.text, f"{name}:\n{rep.ir.text}"
@@ -127,7 +127,7 @@ def test_stack_array_split_across_block_boundary_preserves_stores(tmp_path: Path
     proj = karyo.create(pe_path, tmp_path / "ws")
     fn = proj.func(proj.entry_point)
     with proj.experiment("stack_split") as exp:
-        rep = fn.explore_concolic(optimize=True)
+        rep = fn.explore_concolic()
         assert len(rep.unresolved_sites) == 0, f"Unexpected unresolved sites: {rep.unresolved_sites}"
         assert "addrspace(1)" not in rep.ir.text, f"Unpromoted stack access:\n{rep.ir.text}"
 
@@ -203,11 +203,10 @@ def test_security_check_cookie_auto_detected_preserves_rax(tmp_path: Path) -> No
 
     fn = proj.func(proj.entry_point)
     cb = CallBoundarySpec(
-        entry_va=0x140001000,
         entry_end_va=0x140001040,
         external_ranges=[(0x140001100, 0x140001120)],
     )
-    cfg = ConcolicConfig(optimize=True, call_boundary=cb)
+    cfg = ConcolicConfig(call_boundary=cb)
     rep = fn.explore_concolic(cfg)
 
     assert len(rep.unresolved_sites) == 0, f"Unexpected unresolved sites: {rep.unresolved_sites}"
@@ -216,7 +215,12 @@ def test_security_check_cookie_auto_detected_preserves_rax(tmp_path: Path) -> No
     assert "add i64" in rep.ir.text, f"Expected rax = rcx + rdx to survive:\n{rep.ir.text}"
 
     # Explicit opt-out: `auto_noop_security_cookie=False` keeps it as an external call.
-    cfg_no_auto = ConcolicConfig(optimize=True, auto_noop_security_cookie=False, call_boundary=cb)
+    cb_no_auto = CallBoundarySpec(
+        entry_end_va=0x140001040,
+        external_ranges=[(0x140001100, 0x140001120)],
+        auto_noop_security_cookie=False,
+    )
+    cfg_no_auto = ConcolicConfig(call_boundary=cb_no_auto)
     rep_no_auto = fn.explore_concolic(cfg_no_auto)
     assert "__karyo_va_140001100" in rep_no_auto.ir.text, (
         f"auto_noop_security_cookie=False should not swallow cookie call:\n{rep_no_auto.ir.text}"
@@ -224,14 +228,19 @@ def test_security_check_cookie_auto_detected_preserves_rax(tmp_path: Path) -> No
 
     # Even with a generic custom_call_fn (e.g. .pdata-based classifier), auto_noop_security_cookie=True
     # still recognizes __security_check_cookie as NoopHelper while False delegates to custom_call_fn.
+    def on_call(_st: karyo.ConcolicStateProxy, va: int):
+        return (f"sub_{va:x}", 4) if va == 0x140001100 else None
+
     cb_custom = CallBoundarySpec(
-        entry_va=0x140001000,
         entry_end_va=0x140001040,
-        custom_call_fn=lambda _st, va: (f"sub_{va:x}", 4) if va == 0x140001100 else None,
+        custom_call_fn=on_call,
     )
-    rep_custom_auto = fn.explore_concolic(ConcolicConfig(optimize=True, call_boundary=cb_custom))
+    rep_custom_auto = fn.explore_concolic(ConcolicConfig(call_boundary=cb_custom))
     assert "sub_140001100" not in rep_custom_auto.ir.text and "add i64" in rep_custom_auto.ir.text
-    rep_custom_off = fn.explore_concolic(
-        ConcolicConfig(optimize=True, auto_noop_security_cookie=False, call_boundary=cb_custom)
+    cb_custom_off = CallBoundarySpec(
+        entry_end_va=0x140001040,
+        auto_noop_security_cookie=False,
+        custom_call_fn=on_call,
     )
+    rep_custom_off = fn.explore_concolic(ConcolicConfig(call_boundary=cb_custom_off))
     assert "sub_140001100" in rep_custom_off.ir.text

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re as _re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 if TYPE_CHECKING:
     from .project import Project
@@ -18,7 +18,301 @@ from .types import (
     IRBasicBlock,
     IRInstruction,
     IRMetrics,
+    IRValue,
 )
+
+
+class IRGraph:
+    """Pre-indexed immutable SSA def-use and CFG snapshot of a `LiftedIR`."""
+
+    def __init__(self, blocks: Sequence[IRBasicBlock], ir_version: int = 0):
+        self.ir_version = ir_version
+        self.blocks: Tuple[IRBasicBlock, ...] = tuple(blocks)
+        self._blocks_by_name: Dict[str, IRBasicBlock] = {}
+        self._inst_by_pos: Dict[tuple[int, int], IRInstruction] = {}
+        self._def_by_name: Dict[str, IRInstruction] = {}
+        self._users_by_pos: Dict[tuple[int, int], List[IRInstruction]] = {}
+        self._users_by_name: Dict[str, List[IRInstruction]] = {}
+        all_insts: List[IRInstruction] = []
+
+        for bb in self.blocks:
+            self._blocks_by_name[bb.name] = bb
+            for ins in bb.insts:
+                all_insts.append(ins)
+                self._inst_by_pos[(ins.bb_index, ins.inst_index)] = ins
+                if ins.name:
+                    self._def_by_name[ins.name] = ins
+                seen_pos: set[tuple[int, int]] = set()
+                seen_names: set[str] = set()
+                for op in ins.operands:
+                    if op.def_bb_index is not None and op.def_inst_index is not None:
+                        dpos = (op.def_bb_index, op.def_inst_index)
+                        if dpos not in seen_pos:
+                            seen_pos.add(dpos)
+                            self._users_by_pos.setdefault(dpos, []).append(ins)
+                    if op.name and op.name not in seen_names:
+                        seen_names.add(op.name)
+                        self._users_by_name.setdefault(op.name, []).append(ins)
+
+        self._all_insts: Tuple[IRInstruction, ...] = tuple(all_insts)
+
+    @staticmethod
+    def _norm_ssa_name(ssa_name: str) -> str:
+        return ssa_name if ssa_name.startswith("%") else f"%{ssa_name}"
+
+    def block(self, name: str) -> Optional[IRBasicBlock]:
+        """Look up a basic block by name in O(1)."""
+        return self._blocks_by_name.get(name)
+
+    def inst_at(self, bb_index: int, inst_index: int) -> Optional[IRInstruction]:
+        """Look up an instruction by `(bb_index, inst_index)` in O(1)."""
+        return self._inst_by_pos.get((bb_index, inst_index))
+
+    def preds(self, bb_name: str) -> Tuple[str, ...]:
+        """Return predecessor block names for `bb_name`."""
+        bb = self._blocks_by_name.get(bb_name)
+        return bb.preds if bb is not None else ()
+
+    def succs(self, bb_name: str) -> Tuple[str, ...]:
+        """Return successor block names for `bb_name`."""
+        bb = self._blocks_by_name.get(bb_name)
+        return bb.succs if bb is not None else ()
+
+    def instructions(self) -> Tuple[IRInstruction, ...]:
+        """Return all instructions in basic-block order."""
+        return self._all_insts
+
+    def def_of(self, val_or_name: Union[IRValue, str]) -> Optional[IRInstruction]:
+        """Look up the defining `IRInstruction` for an `IRValue` or SSA name."""
+        if isinstance(val_or_name, IRValue):
+            if val_or_name.def_bb_index is not None and val_or_name.def_inst_index is not None:
+                found = self._inst_by_pos.get(
+                    (val_or_name.def_bb_index, val_or_name.def_inst_index)
+                )
+                if found is not None:
+                    return found
+            if val_or_name.name:
+                return self._def_by_name.get(self._norm_ssa_name(val_or_name.name))
+            return None
+        return self._def_by_name.get(self._norm_ssa_name(val_or_name))
+
+    def users_of(
+        self, target: Union[IRInstruction, IRValue, str]
+    ) -> Tuple[IRInstruction, ...]:
+        """Return all `IRInstruction`s referencing `target`."""
+        if isinstance(target, IRInstruction):
+            return tuple(self._users_by_pos.get((target.bb_index, target.inst_index), ()))
+        if isinstance(target, IRValue):
+            if target.def_bb_index is not None and target.def_inst_index is not None:
+                return tuple(
+                    self._users_by_pos.get((target.def_bb_index, target.def_inst_index), ())
+                )
+            if target.name:
+                return tuple(self._users_by_name.get(self._norm_ssa_name(target.name), ()))
+            return ()
+        return tuple(self._users_by_name.get(self._norm_ssa_name(target), ()))
+
+    def sccs(self, graph: str = "cfg") -> List[set[str]]:
+        """Compute Tarjan strongly connected components over `'cfg'` (blocks) or `'ssa'` (def-use)."""
+        adj: Dict[str, List[str]] = {}
+        if graph == "cfg":
+            for bb in self.blocks:
+                adj[bb.name] = list(bb.succs)
+        elif graph == "ssa":
+            defined: set[str] = set()
+            for ins in self._all_insts:
+                if ins.name:
+                    defined.add(ins.name)
+                    adj.setdefault(ins.name, [])
+            for ins in self._all_insts:
+                if not ins.name:
+                    continue
+                for op in ins.operands:
+                    if op.name in defined:
+                        adj[op.name].append(ins.name)
+        else:
+            raise ValueError(f"sccs() graph must be 'cfg' or 'ssa', got {graph!r}")
+
+        index_counter = 0
+        indices: Dict[str, int] = {}
+        lowlink: Dict[str, int] = {}
+        stack: List[str] = []
+        on_stack: set[str] = set()
+        result: List[set[str]] = []
+
+        # Iterative Tarjan to avoid Python recursion limits on large IR graphs
+        for start in adj:
+            if start in indices:
+                continue
+            call_stack: List[tuple[str, int]] = [(start, 0)]
+            indices[start] = lowlink[start] = index_counter
+            index_counter += 1
+            stack.append(start)
+            on_stack.add(start)
+
+            while call_stack:
+                v, ni = call_stack[-1]
+                neighbors = adj.get(v, [])
+                if ni < len(neighbors):
+                    call_stack[-1] = (v, ni + 1)
+                    w = neighbors[ni]
+                    if w not in adj:
+                        continue
+                    if w not in indices:
+                        indices[w] = lowlink[w] = index_counter
+                        index_counter += 1
+                        stack.append(w)
+                        on_stack.add(w)
+                        call_stack.append((w, 0))
+                    elif w in on_stack:
+                        if indices[w] < lowlink[v]:
+                            lowlink[v] = indices[w]
+                else:
+                    call_stack.pop()
+                    if call_stack:
+                        parent = call_stack[-1][0]
+                        if lowlink[v] < lowlink[parent]:
+                            lowlink[parent] = lowlink[v]
+                    if lowlink[v] == indices[v]:
+                        comp: set[str] = set()
+                        while True:
+                            w = stack.pop()
+                            on_stack.discard(w)
+                            comp.add(w)
+                            if w == v:
+                                break
+                        result.append(comp)
+        return result
+
+
+class IRTransaction:
+    """Transactional batch builder for mutating a `LiftedIR` with single-verify commit."""
+
+    def __init__(self, ir: "LiftedIR"):
+        self._ir = ir
+        self._ops: List[Dict[str, Any]] = []
+        self._closed = False
+        self.applied: int = 0
+
+    def __enter__(self) -> "IRTransaction":
+        if self._closed:
+            raise RuntimeError("IRTransaction already closed")
+        return self
+
+    def _queue(self, op_dict: Dict[str, Any]) -> None:
+        if self._closed:
+            raise RuntimeError("IRTransaction already closed")
+        self._ops.append(op_dict)
+
+    def replace_const(self, inst: IRInstruction, value: int, *, erase: bool = True) -> None:
+        if value is None or isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"replace_const requires an integer value, got {value!r}")
+        self._ir._check_fresh(inst)
+        self._queue(
+            {
+                "kind": "replace_const",
+                "bb_index": int(inst.bb_index),
+                "inst_index": int(inst.inst_index),
+                "value": int(value),
+                "erase": bool(erase),
+            }
+        )
+
+    def fold_icmp(self, inst: IRInstruction, value: bool) -> None:
+        self._ir._check_fresh(inst)
+        self._queue(
+            {
+                "kind": "fold_icmp",
+                "bb_index": int(inst.bb_index),
+                "inst_index": int(inst.inst_index),
+                "value": bool(value),
+            }
+        )
+
+    def replace_symbol_addr(
+        self, inst: IRInstruction, symbol_name: str, *, erase: bool = True
+    ) -> None:
+        if not str(symbol_name).lstrip("@"):
+            raise ValueError("replace_symbol_addr requires a non-empty symbol_name")
+        self._ir._check_fresh(inst)
+        self._queue(
+            {
+                "kind": "replace_symbol_addr",
+                "bb_index": int(inst.bb_index),
+                "inst_index": int(inst.inst_index),
+                "symbol_name": str(symbol_name),
+                "erase": bool(erase),
+            }
+        )
+
+    def fold_branch(self, term: IRInstruction, take_true: bool) -> None:
+        self._ir._check_fresh(term)
+        self._queue(
+            {
+                "kind": "fold_branch",
+                "bb_index": int(term.bb_index),
+                "inst_index": int(term.inst_index),
+                "take_true": bool(take_true),
+            }
+        )
+
+    def redirect_branch(self, term: IRInstruction, old_succ: str, new_succ: str) -> None:
+        self._ir._check_fresh(term)
+        self._queue(
+            {
+                "kind": "redirect_branch",
+                "bb_index": int(term.bb_index),
+                "inst_index": int(term.inst_index),
+                "old_succ": str(old_succ),
+                "new_succ": str(new_succ),
+            }
+        )
+
+    def replace_indirect_br(
+        self, inst: IRInstruction, cases: Dict[int, str], default_block: str = ""
+    ) -> None:
+        self._ir._check_fresh(inst)
+        self._queue(
+            {
+                "kind": "replace_indirect_br",
+                "bb_index": int(inst.bb_index),
+                "inst_index": int(inst.inst_index),
+                "cases": {int(k): str(v) for k, v in cases.items()},
+                "default_block": str(default_block),
+            }
+        )
+
+    def prune_switch_default(
+        self, sw_inst: IRInstruction, fallback_case_val: Optional[int] = None
+    ) -> None:
+        self._ir._check_fresh(sw_inst)
+        self._queue(
+            {
+                "kind": "prune_switch_default",
+                "bb_index": int(sw_inst.bb_index),
+                "inst_index": int(sw_inst.inst_index),
+                "fallback_case_val": (
+                    int(fallback_case_val) if fallback_case_val is not None else None
+                ),
+            }
+        )
+
+    def erase_if_dead(self, inst: IRInstruction) -> None:
+        self._ir._check_fresh(inst)
+        self._queue(
+            {
+                "kind": "erase_if_dead",
+                "bb_index": int(inst.bb_index),
+                "inst_index": int(inst.inst_index),
+            }
+        )
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self._closed = True
+        if exc_type is None and self._ops:
+            self.applied = int(_native.module_apply_transaction(self._ir._handle, self._ops))
+            if self.applied > 0:
+                self._ir._sync_workspace()
 
 
 
@@ -30,6 +324,7 @@ class LiftedIR:
         self._project = project
         self._va = va
         self._version = 0
+        self._cached_graph: Optional[IRGraph] = None
 
     @classmethod
     def from_bitcode(
@@ -108,7 +403,17 @@ class LiftedIR:
 
     def instructions(self) -> List[IRInstruction]:
         """Flat list of all instructions across `self.blocks`."""
-        return [ins for bb in self.blocks for ins in bb.insts]
+        return list(self.graph().instructions())
+
+    def graph(self) -> IRGraph:
+        """Return a cached, pre-indexed `IRGraph` snapshot for the current IR version."""
+        if self._cached_graph is None or self._cached_graph.ir_version != self._version:
+            self._cached_graph = IRGraph(self.blocks, ir_version=self._version)
+        return self._cached_graph
+
+    def edit(self) -> IRTransaction:
+        """Open a transactional `IRTransaction` context manager for batched IR mutations."""
+        return IRTransaction(self)
 
     def _check_fresh(self, inst: IRInstruction) -> None:
         if inst.ir_version is not None and inst.ir_version != self._version:
@@ -120,12 +425,11 @@ class LiftedIR:
     def count_foldable(self, overlay: Optional[OverlayMap] = None) -> Dict[str, int]:
         """Diagnostic: count addrspace(1) loads eligible for scalar vs indexed-table folding."""
         ov = overlay if overlay is not None else (self._project.overlay if self._project else None)
-        insts = self.instructions()
-        by_pos = {(i.bb_index, i.inst_index): i for i in insts}
+        g = self.graph()
         const_loads = 0
         indexed_table_loads = 0
         total_as1 = 0
-        for ins in insts:
+        for ins in g.instructions():
             if ins.opcode != "load" or ins.addrspace != 1 or ins.bitwidth not in (8, 16, 32, 64):
                 continue
             total_as1 += 1
@@ -137,7 +441,7 @@ class LiftedIR:
                     const_loads += 1
                 continue
             if ptr.def_bb_index is not None and ptr.def_inst_index is not None:
-                pdef = by_pos.get((ptr.def_bb_index, ptr.def_inst_index))
+                pdef = g.inst_at(ptr.def_bb_index, ptr.def_inst_index)
                 if pdef is None:
                     continue
                 if pdef.opcode == "inttoptr" and pdef.operands:
@@ -146,7 +450,7 @@ class LiftedIR:
                         if ov is None or ov.is_constant(op0.const_int, ins.bitwidth // 8):
                             const_loads += 1
                     elif op0.def_bb_index is not None and op0.def_inst_index is not None:
-                        adef = by_pos.get((op0.def_bb_index, op0.def_inst_index))
+                        adef = g.inst_at(op0.def_bb_index, op0.def_inst_index)
                         if adef and adef.opcode == "add":
                             if any(o.is_const and o.const_int is not None for o in adef.operands):
                                 indexed_table_loads += 1
@@ -164,7 +468,7 @@ class LiftedIR:
         """Diagnostic: count indirect branch sites eligible for `replace_indirect_br`."""
         ibr = 0
         kji = 0
-        for ins in self.instructions():
+        for ins in self.graph().instructions():
             if ins.opcode == "indirectbr":
                 ibr += 1
             elif ins.opcode == "call" and ins.callee == "karyo.jump_indirect":
@@ -282,22 +586,13 @@ class LiftedIR:
             self._sync_workspace()
         return ok
 
-    def def_of(self, ssa_name: str) -> Optional[IRInstruction]:
-        """Look up the defining `IRInstruction` for an SSA value name (with or without leading `%`)."""
-        norm = ssa_name if ssa_name.startswith("%") else f"%{ssa_name}"
-        for ins in self.instructions():
-            if ins.name == norm:
-                return ins
-        return None
+    def def_of(self, ssa_name: Union[IRValue, str]) -> Optional[IRInstruction]:
+        """Look up the defining `IRInstruction` for an `IRValue` or SSA value name."""
+        return self.graph().def_of(ssa_name)
 
-    def users_of(self, ssa_name: str) -> List[IRInstruction]:
-        """Return all `IRInstruction`s whose operands reference `ssa_name`."""
-        norm = ssa_name if ssa_name.startswith("%") else f"%{ssa_name}"
-        out: List[IRInstruction] = []
-        for ins in self.instructions():
-            if any(op.name == norm for op in ins.operands):
-                out.append(ins)
-        return out
+    def users_of(self, target: Union[IRInstruction, IRValue, str]) -> List[IRInstruction]:
+        """Return all `IRInstruction`s whose operands reference `target`."""
+        return list(self.graph().users_of(target))
 
     def dominates(self, bb_a: str, bb_b: str) -> bool:
         """Return True iff basic block `bb_a` dominates `bb_b` (LLVM DominatorTree)."""
@@ -305,76 +600,7 @@ class LiftedIR:
 
     def sccs(self, graph: str = "cfg") -> List[set[str]]:
         """Compute Tarjan strongly connected components over `'cfg'` (blocks) or `'ssa'` (def-use)."""
-        adj: Dict[str, List[str]] = {}
-        if graph == "cfg":
-            for bb in self.blocks:
-                adj[bb.name] = list(bb.succs)
-        elif graph == "ssa":
-            insts = self.instructions()
-            defined: set[str] = set()
-            for ins in insts:
-                if ins.name:
-                    defined.add(ins.name)
-                    adj.setdefault(ins.name, [])
-            for ins in insts:
-                if not ins.name:
-                    continue
-                for op in ins.operands:
-                    if op.name in defined:
-                        adj[op.name].append(ins.name)
-        else:
-            raise ValueError(f"sccs() graph must be 'cfg' or 'ssa', got {graph!r}")
-
-        index_counter = 0
-        indices: Dict[str, int] = {}
-        lowlink: Dict[str, int] = {}
-        stack: List[str] = []
-        on_stack: set[str] = set()
-        result: List[set[str]] = []
-
-        # Iterative Tarjan to avoid Python recursion limits on large IR graphs
-        for start in adj:
-            if start in indices:
-                continue
-            call_stack: List[tuple[str, int]] = [(start, 0)]
-            indices[start] = lowlink[start] = index_counter
-            index_counter += 1
-            stack.append(start)
-            on_stack.add(start)
-
-            while call_stack:
-                v, ni = call_stack[-1]
-                neighbors = adj.get(v, [])
-                if ni < len(neighbors):
-                    call_stack[-1] = (v, ni + 1)
-                    w = neighbors[ni]
-                    if w not in adj:
-                        continue
-                    if w not in indices:
-                        indices[w] = lowlink[w] = index_counter
-                        index_counter += 1
-                        stack.append(w)
-                        on_stack.add(w)
-                        call_stack.append((w, 0))
-                    elif w in on_stack:
-                        if indices[w] < lowlink[v]:
-                            lowlink[v] = indices[w]
-                else:
-                    call_stack.pop()
-                    if call_stack:
-                        parent = call_stack[-1][0]
-                        if lowlink[v] < lowlink[parent]:
-                            lowlink[parent] = lowlink[v]
-                    if lowlink[v] == indices[v]:
-                        comp: set[str] = set()
-                        while True:
-                            w = stack.pop()
-                            on_stack.discard(w)
-                            comp.add(w)
-                            if w == v:
-                                break
-                        result.append(comp)
-        return result
+        return self.graph().sccs(graph)
 
     def fold_icmp(self, inst: IRInstruction, value: bool) -> bool:
         """Replace an `icmp` instruction with constant `true`/`false` and verify IR."""
@@ -387,19 +613,6 @@ class LiftedIR:
         if ok:
             self._sync_workspace()
         return ok
-
-    def fold_icmps(self, folds: Sequence[tuple[IRInstruction, bool]]) -> int:
-        """Batch-replace multiple `icmp` instructions with constant booleans, verifying IR once."""
-        if not folds:
-            return 0
-        raw: list[tuple[int, int, bool]] = []
-        for inst, value in folds:
-            self._check_fresh(inst)
-            raw.append((int(inst.bb_index), int(inst.inst_index), bool(value)))
-        count = int(_native.module_fold_icmps(self._handle, raw))
-        if count > 0:
-            self._sync_workspace()
-        return count
 
     def fold_branch(self, term: IRInstruction, take_true: bool) -> bool:
         """Rewrite conditional `br` into unconditional `br`, updating dead-successor PHIs."""
@@ -448,12 +661,20 @@ class LiftedIR:
             self._sync_workspace()
         return count
 
-    def replace_call_with_iat(self, inst: IRInstruction, api_name: str) -> bool:
-        """Replace a dynamic API-lookup `CallInst` with `ptrtoint ptr @__karyo_iat_<api_name> to iN`."""
+    def replace_symbol_addr(
+        self, inst: IRInstruction, symbol_name: str, *, erase: bool = True
+    ) -> bool:
+        """Replace an integer instruction with `ptrtoint ptr @<symbol_name> to iN`."""
+        if not str(symbol_name).lstrip("@"):
+            raise ValueError("replace_symbol_addr requires a non-empty symbol_name")
         self._check_fresh(inst)
         ok = bool(
-            _native.module_replace_call_with_iat(
-                self._handle, int(inst.bb_index), int(inst.inst_index), str(api_name)
+            _native.module_replace_symbol_addr(
+                self._handle,
+                int(inst.bb_index),
+                int(inst.inst_index),
+                str(symbol_name),
+                bool(erase),
             )
         )
         if ok:
@@ -660,8 +881,6 @@ class LiftedIR:
             return IRMetrics.from_dict(raw)
         return self.metrics
 
-    optimize = run_passes
-
     def optimize_if_smaller(
         self,
         pipeline: Union[str, Iterable[Union[str, PassSpec, CustomPass]]],
@@ -686,6 +905,7 @@ class LiftedIR:
 
     def _sync_workspace(self) -> None:
         self._version += 1
+        self._cached_graph = None
         if self._project is not None and self._va != 0:
             _native.ws_save_ir(self._project._handle, self._va, self._handle)
 

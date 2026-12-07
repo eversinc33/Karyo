@@ -164,8 +164,11 @@ def module_dominates(*args) -> object:
 def module_fold_icmp(*args) -> object:
     """Fold an icmp instruction to a constant boolean and erase it."""
 
-def module_fold_icmps(*args) -> object:
-    """Batch-fold icmp instructions to constant booleans and verify IR once."""
+def module_apply_transaction(*args) -> object:
+    """Apply a batch of IR mutation ops atomically with one verify."""
+
+def module_replace_symbol_addr(*args) -> object:
+    """Replace uses of an integer instruction with ptrtoint @<symbol_name>."""
 
 def module_fold_branch(*args) -> object:
     """Fold a conditional branch to an unconditional branch with PHI cleanup."""
@@ -183,11 +186,6 @@ def module_prune_covered_switches(*args) -> object:
 def module_canonicalize_constant_calls(*args) -> object:
     """
     Rewrite constant-folded inttoptr calls into named @sub_<va> calls and !karyo.extern_syms.
-    """
-
-def module_replace_call_with_iat(*args) -> object:
-    """
-    Replace a dynamic API-lookup CallInst with ptrtoint @__karyo_iat_<api_name>.
     """
 
 def module_split_overlapping_allocas(*args) -> object:
@@ -238,11 +236,6 @@ def module_enumerate_indirect_targets(*args) -> object:
 def module_resolve_indirect_branches(*args) -> object:
     """Convert resolved in-module indirect jumps into LLVM SwitchInst."""
 
-def module_promote_vm_context(*args) -> object:
-    """
-    Promote target-memory VM context region into local SSA-promotable alloca.
-    """
-
 def module_promote_memory_arena(*args) -> object:
     """Promote memory arena to alloca."""
 
@@ -263,6 +256,9 @@ def state_view_read_mem(*args) -> object:
 
 def project_explore_concolic(*args) -> object:
     """Run concolic exploration."""
+
+def project_resume_concolic(*args) -> object:
+    """Resume live concolic exploration."""
 
 def project_explore_concolic_batch(*args) -> object:
     """Run shared-cache batch concolic exploration."""

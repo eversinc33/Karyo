@@ -1306,8 +1306,8 @@ TEST(SleighLLVMTest, FuzzCrashX64ConcolicRepStosbDataMemParity) {
   karyo::ConcolicOptions copts;
   copts.entry_va = kEntryVa;
   copts.func_name = "fuzz_fn";
-  copts.optimize = true;
-  copts.max_nodes = 256;
+  copts.post_opt.level = karyo::ConcolicOptLevel::Full;
+  copts.budgets.max_nodes = 256;
   copts.num_args = 4;
   copts.symbolic_regs = {"RCX", "RDX", "R8", "R9"};
 
@@ -1402,8 +1402,8 @@ TEST(SleighLLVMTest, ConcolicDynamicStackStoreNoCrossSpaceAliasing) {
   karyo::ConcolicOptions copts;
   copts.entry_va = kEntryVa;
   copts.func_name = "dyn_stk_fn";
-  copts.optimize = true;
-  copts.max_nodes = 128;
+  copts.post_opt.level = karyo::ConcolicOptLevel::Full;
+  copts.budgets.max_nodes = 128;
   copts.num_args = 4;
   copts.symbolic_regs = {"RCX", "RDX", "R8", "R9"};
 

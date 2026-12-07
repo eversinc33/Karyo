@@ -152,7 +152,6 @@ def test_pe32_highlow_relocs_and_single_merged_reloc_section(tmp_path: Path) -> 
         initial_regs={"ESP": 0x18FF00},
         symbolic_regs=["ECX"],
         num_args=1,
-        optimize=True,
     )
     ov = proj.overlay
     ov.add_const(0x18FF00, struct.pack("<I", 0x18FFFF), label="ret")
@@ -217,12 +216,10 @@ def test_multi_callsite_arity_consistency_and_x86_infer_stack_arity(tmp_path: Pa
             func_name="sub_140001000",
             num_args=1,
             call_boundary=karyo.CallBoundarySpec(
-                entry_va=0x140001000,
                 entry_end_va=0x140001100,
                 internal_ranges=[(0x140001000, 0x140001150)],
                 external_ranges=[(0x140001200, 0x140001300)],
             ),
-            optimize=True,
         )
     )
     ok, err = r64.ir.verify()
@@ -254,12 +251,10 @@ def test_multi_callsite_arity_consistency_and_x86_infer_stack_arity(tmp_path: Pa
             sentinel_va=0x18FFFF,
             initial_regs={"ESP": 0x18FF00},
             call_boundary=karyo.CallBoundarySpec(
-                entry_va=0x401000,
                 entry_end_va=0x401040,
                 internal_ranges=[(0x401000, 0x401100)],
                 external_ranges=[(0x401200, 0x401300)],
             ),
-            optimize=True,
         ),
         overlay=ov32,
     )
@@ -296,13 +291,11 @@ def test_x64_pdata_and_xdata_unwind_opcodes_for_nonleaf_patch(tmp_path: Path) ->
                 func_name="sub_140001000",
                 num_args=1,
                 call_boundary=karyo.CallBoundarySpec(
-                    entry_va=0x140001000,
                     entry_end_va=0x140001040,
                     internal_ranges=[(0x140001000, 0x140001040)],
                     external_ranges=[(0x140001A00, 0x140001B00)],
-                    custom_symbols={0x140001A00: ("__karyo_va_140001a00", 0)},
+                    callee_effects={0x140001A00: ("__karyo_va_140001a00", 0)},
                 ),
-                optimize=True,
             )
         )
         assert r.ir.verify()[0]
@@ -339,7 +332,6 @@ def test_x64_xmm0_fp_arg_binding(tmp_path: Path) -> None:
             func_name="sub_140001000",
             symbolic_regs=["XMM0"],
             num_args=1,
-            optimize=True,
         )
     )
     assert res.ir.verify()[0]
@@ -377,7 +369,6 @@ def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> No
             entry_va=0x140001000,
             func_name="sub_140001000",
             num_args=1,
-            optimize=True,
         ),
         overlay=ov,
     )
@@ -389,7 +380,6 @@ def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> No
             entry_va=0x140001000,
             func_name="sub_140001000",
             num_args=1,
-            optimize=True,
             resolve_indirect_z3=True,
         ),
         overlay=ov,
@@ -405,7 +395,6 @@ def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> No
                 entry_va=0x140001000,
                 func_name="sub_140001000",
                 num_args=1,
-                optimize=True,
                 resolve_indirect_z3=True,
             ),
             overlay=ov,
@@ -436,10 +425,10 @@ def test_concolic_z3_verify_equiv_raw_vs_optimized(tmp_path: Path) -> None:
     proj = karyo.create(exe, tmp_path / "ws")
 
     raw_res = proj.explore_concolic(
-        karyo.ConcolicConfig(entry_va=0x140001000, func_name="sub_140001000", num_args=2, optimize=False)
+        karyo.ConcolicConfig(entry_va=0x140001000, func_name="sub_140001000", num_args=2, opt_level="none")
     )
     opt_res = proj.explore_concolic(
-        karyo.ConcolicConfig(entry_va=0x140001000, func_name="sub_140001000", num_args=2, optimize=True)
+        karyo.ConcolicConfig(entry_va=0x140001000, func_name="sub_140001000", num_args=2)
     )
     assert raw_res.ir.verify()[0] and opt_res.ir.verify()[0]
     proof = karyo.z3.verify_equiv(raw_res.ir, opt_res.ir)
@@ -461,12 +450,10 @@ def test_lifted_ir_external_call_targets_discovery(tmp_path: Path) -> None:
             func_name="sub_140001000",
             num_args=1,
             call_boundary=karyo.CallBoundarySpec(
-                entry_va=0x140001000,
                 entry_end_va=0x140001020,
                 internal_ranges=[(0x140001000, 0x140001050)],
                 external_ranges=[(0x140001200, 0x140001300)],
             ),
-            optimize=True,
         )
     )
     assert res.ir.external_call_targets == [0x140001200]
@@ -1112,12 +1099,10 @@ def test_concolic_fork_on_setcc_resolves_branchless_vm_jcc(tmp_path):
             func_name="branchless_jcc",
             num_args=1,
             call_boundary=karyo.CallBoundarySpec(
-                entry_va=0x140001000,
                 entry_end_va=0x140001200,
                 internal_ranges=[(0x140001000, 0x140001200)],
             ),
             max_nodes=64,
-            optimize=True,
             fork_on_setcc=True,
         )
         res = proj.explore_concolic(cfg)
@@ -1171,12 +1156,10 @@ def test_concolic_preserves_iat_data_loads(tmp_path):
             func_name="cmp_iat_ptr",
             num_args=1,
             call_boundary=karyo.CallBoundarySpec(
-                entry_va=0x140001000,
                 entry_end_va=0x140001040,
                 internal_ranges=[(0x140001000, 0x140001040)],
             ),
             max_nodes=32,
-            optimize=True,
         )
         res = proj.explore_concolic(cfg)
         assert res.ir.verify()[0]
@@ -1301,14 +1284,12 @@ def test_concolic_subbuffer_splitting_folds_stack_xor_string_loop(tmp_path):
             func_name="decrypt_stack_str",
             num_args=1,
             call_boundary=karyo.CallBoundarySpec(
-                entry_va=0x140001000,
                 entry_end_va=0x140001080,
                 internal_ranges=[(0x140001000, 0x140001080)],
                 external_ranges=[(0x140001080, 0x140001200)],
                 stack_out_param_sync_bytes=16,
             ),
             max_nodes=128,
-            optimize=True,
         )
         res = proj.explore_concolic(cfg)
         assert res.ir.verify()[0]
@@ -1349,7 +1330,6 @@ def test_concolic_x64_32bit_xchg_zero_extends_and_absorbing_folds(tmp_path: Path
             func_name="xchg_zext_absorb",
             num_args=1,
             max_nodes=64,
-            optimize=True,
         )
     )
     assert res.ir.verify()[0]
@@ -1409,12 +1389,10 @@ def test_concolic_twoval_branchless_table_load_forks_vm_jcc_loop(tmp_path: Path)
             func_name="twoval_loop",
             num_args=1,
             call_boundary=karyo.CallBoundarySpec(
-                entry_va=0x140001000,
                 entry_end_va=0x140001080,
                 internal_ranges=[(0x140001000, 0x140001080)],
             ),
             max_nodes=256,
-            optimize=True,
         )
     )
     assert res.ir.verify()[0]
@@ -1465,7 +1443,6 @@ def test_concolic_overlapping_misaligned_alloca_store_to_load_forwarding(tmp_pat
             func_name="misaligned_fwd",
             num_args=1,
             max_nodes=64,
-            optimize=True,
         )
     )
     assert res.ir.verify()[0]

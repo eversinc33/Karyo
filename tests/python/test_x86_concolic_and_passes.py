@@ -65,7 +65,7 @@ def test_localize_stack_frame_reuses_compacted_cstack_frame(tmp_path: Path) -> N
         attach_dynamic_arena_accesses=True,
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x401000, 0x401080)],
-            custom_symbols={0x401100: CallEffect(symbol_name="ext_fill", arity=1)},
+            callee_effects={0x401100: CallEffect(symbol_name="ext_fill", arity=1)},
         ),
     )
     res = proj.explore_concolic(cfg)
@@ -113,7 +113,7 @@ def test_stack_out_param_clobber_lowered_without_byte_explosion(tmp_path: Path) 
         func_name="clobber_test",
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x401000, 0x401080)],
-            custom_symbols={0x401100: CallEffect(symbol_name="ext_fill", arity=1)},
+            callee_effects={0x401100: CallEffect(symbol_name="ext_fill", arity=1)},
         ),
     )
     res = proj.explore_concolic(cfg)
@@ -145,7 +145,6 @@ def test_pe_patcher_resolves_x86_stdcall_and_fastcall_karyo_va_symbols(tmp_path:
         entry_va=0x401000,
         func_name="caller_fn",
         call_boundary=CallBoundarySpec(
-            entry_va=0x401000,
             entry_end_va=0x401040,
             internal_ranges=[(0x401000, 0x401040)],
             external_ranges=[(0x401100, 0x401200)],
@@ -205,10 +204,9 @@ def test_x86_thiscall_fastcall_and_64bit_return_call_effects(tmp_path: Path) -> 
         func_name="cc_test",
         symbolic_caller_stack_args=2,
         call_boundary=CallBoundarySpec(
-            entry_va=0x401000,
             entry_end_va=0x401080,
             internal_ranges=[(0x401000, 0x401080)],
-            custom_symbols={
+            callee_effects={
                 0x401100: CallEffect(symbol_name="thiscall_fn", arity=2, calling_conv="thiscall"),
                 0x401120: CallEffect(symbol_name="fastcall_i64_fn", arity=3, calling_conv="fastcall", ret_bits=64),
             },
@@ -261,10 +259,9 @@ def test_indirect_call_site_effects_and_state_pc(tmp_path: Path) -> None:
         func_name="dyn_api_site",
         symbolic_caller_stack_args=1,
         call_boundary=CallBoundarySpec(
-            entry_va=0x401000,
             entry_end_va=0x401080,
             internal_ranges=[(0x401000, 0x401080)],
-            custom_symbols={0x401100: CallEffect(symbol_name="resolve_api", arity=0)},
+            callee_effects={0x401100: CallEffect(symbol_name="resolve_api", arity=0)},
             site_effects={ind_call_va: CallEffect(symbol_name="MyStdcallApi", arity=4, calling_conv="stdcall")},
         ),
     )
@@ -288,10 +285,9 @@ def test_indirect_call_site_effects_and_state_pc(tmp_path: Path) -> None:
         func_name="dyn_api_hook",
         symbolic_caller_stack_args=1,
         call_boundary=CallBoundarySpec(
-            entry_va=0x401000,
             entry_end_va=0x401080,
             internal_ranges=[(0x401000, 0x401080)],
-            custom_symbols={0x401100: CallEffect(symbol_name="resolve_api", arity=0)},
+            callee_effects={0x401100: CallEffect(symbol_name="resolve_api", arity=0)},
             custom_call_fn=on_call,
         ),
     )
@@ -330,7 +326,6 @@ def test_call_stack_keying_avoids_false_loop_in_stack_pushing_helper(tmp_path: P
         symbolic_caller_stack_args=1,
         max_node_splits=1,
         call_boundary=CallBoundarySpec(
-            entry_va=0x401000,
             entry_end_va=0x401060,
             internal_ranges=[(0x401000, 0x401060), (0x401100, 0x401140)],
         ),
@@ -382,7 +377,6 @@ def test_internal_ranges_precedence_and_auto_inline_outlined_gadgets(tmp_path: P
         func_name="narrow_internal_ranges",
         symbolic_caller_stack_args=1,
         call_boundary=CallBoundarySpec(
-            entry_va=0x401000,
             entry_end_va=0x401040,
             internal_ranges=[(0x401000, 0x401040), (0x401100, 0x401120), (0x401140, 0x401160)],
             external_ranges=[(0x401000, 0x401800)],
@@ -398,7 +392,6 @@ def test_internal_ranges_precedence_and_auto_inline_outlined_gadgets(tmp_path: P
         func_name="auto_inline_leaf",
         symbolic_caller_stack_args=1,
         call_boundary=CallBoundarySpec(
-            entry_va=0x401000,
             entry_end_va=0x401040,
             internal_ranges=[(0x401000, 0x401040)],
             auto_inline_max_insns=8,
@@ -449,10 +442,9 @@ def test_resolved_external_indirect_call_resumes_when_esp_widened(tmp_path: Path
         max_node_splits=0,
         resolve_indirect_z3=True,
         call_boundary=CallBoundarySpec(
-            entry_va=0x401000,
             entry_end_va=0x401080,
             internal_ranges=[(0x401000, 0x401080)],
-            custom_symbols={
+            callee_effects={
                 0x401200: CallEffect(symbol_name="first_ext", arity=0),
                 0x401220: CallEffect(symbol_name="after_ind_call", arity=0),
             },
@@ -503,8 +495,7 @@ def test_mba_simplify_folds_parity_opaque_predicates_without_z3(tmp_path: Path) 
         entry_va=0x401000,
         func_name="parity_fn",
         symbolic_caller_stack_args=1,
-        writable_image_unknown=True,
-        optimize=True,
+        writable_image="unknown",
         opt_pipeline="mba_simplify,instcombine,simplifycfg,dce",
         call_boundary=CallBoundarySpec(internal_ranges=[(0x401000, 0x401080)]),
     )
@@ -602,7 +593,6 @@ def test_summarize_function_follows_tail_jmp_for_stdcall_pop(tmp_path: Path) -> 
     cfg = ConcolicConfig(
         entry_va=0x401000,
         func_name="caller_fn",
-        optimize=True,
         opt_pipeline="default<O2>",
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x401000, 0x401040)],
@@ -660,7 +650,6 @@ def test_attach_dynamic_arena_handles_negative_base_bias(tmp_path: Path) -> None
         symbolic_caller_stack_args=1,
         arenas=[karyo.MemoryArena("shifted_buf", 0x403030, 0x40)],
         attach_dynamic_arena_accesses=True,
-        optimize=True,
         opt_pipeline="default<O2>",
         call_boundary=CallBoundarySpec(internal_ranges=[(0x401000, 0x401060)]),
     )

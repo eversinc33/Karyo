@@ -3,6 +3,9 @@
 #include <karyo/llvm_lifter.hpp>
 
 #include <llvm/ADT/APInt.h>
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/StringRef.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/Passes/PassBuilder.h>
 
@@ -31,10 +34,6 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch);
 /// Promotes target-memory (`addrspace(1)`) loads/stores within `[base_va, base_va + size)` into a local alloca.
 uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t size,
                               const std::string& alloca_name = "karyo_arena", bool zero_init = false);
-
-inline uint32_t promote_vm_context(llvm::Module& mod, Arch arch, VA ctx_base_va, uint32_t ctx_size = 256) {
-  return promote_memory_arena(mod, arch, ctx_base_va, ctx_size, "karyo_vm_ctx", /*zero_init=*/false);
-}
 
 /// Sound escape-aware intra-block byte-granular store-to-load forwarding for non-escaping allocas.
 uint32_t forward_alloca_loads(llvm::Module& mod);
@@ -145,8 +144,13 @@ struct PartialRegCleanupPass : llvm::PassInfoMixin<PartialRegCleanupPass> {
 struct PathSpecializePass : llvm::PassInfoMixin<PathSpecializePass> {
   Arch arch = Arch::X86_64;
   const OverlayMap* overlay = nullptr;
+  uint32_t max_hops = 24;
+  uint32_t max_iters = 64;
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
-    if (passes::specialize_paths(mod, arch, {}, overlay) == 0) return llvm::PreservedAnalyses::all();
+    PathSpecializeOptions opts;
+    opts.max_hops = max_hops;
+    opts.max_iters = max_iters;
+    if (passes::specialize_paths(mod, arch, opts, overlay) == 0) return llvm::PreservedAnalyses::all();
     return llvm::PreservedAnalyses::none();
   }
 };
@@ -180,8 +184,13 @@ struct FiniteSetPropPass : llvm::PassInfoMixin<FiniteSetPropPass> {
 struct CoBRAMBAPass : llvm::PassInfoMixin<CoBRAMBAPass> {
   LiftedModule* lm = nullptr;
   bool verify_z3 = true;
+  uint32_t max_vars = 16;
+  uint32_t min_ast_size = 3;
+  uint32_t total_timeout_ms = 0;
+  uint32_t max_exprs = 0;
   llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || passes::simplify_mba_cobra(*lm, verify_z3) == 0) return llvm::PreservedAnalyses::all();
+    if (!lm || passes::simplify_mba_cobra(*lm, verify_z3, max_vars, min_ast_size, total_timeout_ms, max_exprs) == 0)
+      return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -191,8 +200,9 @@ struct CoBRAMBAPass : llvm::PassInfoMixin<CoBRAMBAPass> {
 struct Z3OpaquePredPass : llvm::PassInfoMixin<Z3OpaquePredPass> {
   LiftedModule* lm = nullptr;
   const OverlayMap* overlay = nullptr;
+  uint32_t timeout_ms = 1000;
   llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || passes::fold_opaque_predicates(*lm, overlay) == 0) return llvm::PreservedAnalyses::all();
+    if (!lm || passes::fold_opaque_predicates(*lm, overlay, timeout_ms) == 0) return llvm::PreservedAnalyses::all();
     return llvm::PreservedAnalyses::none();
   }
 };
@@ -200,8 +210,11 @@ struct Z3OpaquePredPass : llvm::PassInfoMixin<Z3OpaquePredPass> {
 struct Z3IndirectBrPass : llvm::PassInfoMixin<Z3IndirectBrPass> {
   LiftedModule* lm = nullptr;
   const OverlayMap* overlay = nullptr;
+  uint32_t max_targets = 32;
+  uint32_t timeout_ms = 1500;
   llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || passes::resolve_indirect_branches(*lm, overlay) == 0) return llvm::PreservedAnalyses::all();
+    if (!lm || passes::resolve_indirect_branches(*lm, overlay, max_targets, timeout_ms) == 0)
+      return llvm::PreservedAnalyses::all();
     return llvm::PreservedAnalyses::none();
   }
 };
@@ -280,15 +293,45 @@ struct CanonicalizeConstantCallsPass : llvm::PassInfoMixin<CanonicalizeConstantC
   }
 };
 
+namespace detail {
+
+inline bool parse_pass_params(llvm::StringRef name, llvm::StringRef& base_out,
+                              llvm::SmallVectorImpl<std::pair<llvm::StringRef, llvm::StringRef>>& kv_out) {
+  kv_out.clear();
+  size_t lt = name.find('<');
+  if (lt == llvm::StringRef::npos) {
+    if (name.contains('>')) return false;
+    base_out = name;
+    return true;
+  }
+  if (!name.ends_with(">")) return false;
+  base_out = name.slice(0, lt);
+  llvm::StringRef body = name.slice(lt + 1, name.size() - 1);
+  if (body.empty() || body.ends_with(";") || body.contains('<') || body.contains('>')) return false;
+  while (!body.empty()) {
+    auto [item, rest] = body.split(';');
+    body = rest;
+    size_t eq = item.find('=');
+    if (eq == llvm::StringRef::npos) return false;
+    llvm::StringRef k = item.slice(0, eq);
+    llvm::StringRef v = item.slice(eq + 1, item.size());
+    if (k.empty() || v.empty() || v.contains('=')) return false;
+    kv_out.emplace_back(k, v);
+  }
+  return true;
+}
+
+}  // namespace detail
+
 /// Returns true if `name` is a registered Karyo module-level `PassInfoMixin` pass name.
 inline bool is_karyo_pass_name(llvm::StringRef name) {
-  return name == "overlay_fold" || name == "stack_promote" || name == "partial_reg_cleanup" ||
-         name == "path_specialize" || name == "mba_simplify" || name == "branch_cond_prop" ||
-         name == "finite_set_prop" || name == "cobra_mba" || name == "cobra-simplify" || name == "z3_opaque_pred" ||
-         name == "z3_indirect_br" || name == "cleanup_split_phis" || name == "forward_alloca_loads" ||
-         name == "dead_alloca" || name == "localize_stack_frame" || name == "scalarize_allocas" ||
-         name == "prune_dead_clobber_ranges" || name == "prune_covered_switches" ||
-         name == "canonicalize_constant_calls";
+  llvm::StringRef base = name.split('<').first;
+  return base == "overlay_fold" || base == "stack_promote" || base == "partial_reg_cleanup" ||
+         base == "path_specialize" || base == "mba_simplify" || base == "branch_cond_prop" ||
+         base == "finite_set_prop" || base == "cobra_mba" || base == "z3_opaque_pred" || base == "z3_indirect_br" ||
+         base == "cleanup_split_phis" || base == "forward_alloca_loads" || base == "dead_alloca" ||
+         base == "localize_stack_frame" || base == "scalarize_allocas" || base == "prune_dead_clobber_ranges" ||
+         base == "prune_covered_switches" || base == "canonicalize_constant_calls";
 }
 
 /// Register all Karyo `PassInfoMixin` passes on an LLVM `PassBuilder` so they compose natively
@@ -298,75 +341,152 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, LiftedModule& lm, const
   Arch arch = lm.arch();
   pb.registerPipelineParsingCallback([&lm, arch, overlay](llvm::StringRef name, llvm::ModulePassManager& mpm,
                                                           llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
-    if (name == "overlay_fold") {
+    llvm::StringRef base;
+    llvm::SmallVector<std::pair<llvm::StringRef, llvm::StringRef>, 8> params;
+    if (!detail::parse_pass_params(name, base, params)) {
+      return false;
+    }
+
+    if (base == "overlay_fold") {
+      if (!params.empty()) return false;
       mpm.addPass(OverlayFoldPass{{}, arch, overlay});
       return true;
     }
-    if (name == "stack_promote") {
+    if (base == "stack_promote") {
+      if (!params.empty()) return false;
       mpm.addPass(StackPromotePass{{}, arch});
       return true;
     }
-    if (name == "partial_reg_cleanup") {
+    if (base == "partial_reg_cleanup") {
+      if (!params.empty()) return false;
       mpm.addPass(PartialRegCleanupPass{});
       return true;
     }
-    if (name == "path_specialize") {
-      mpm.addPass(PathSpecializePass{{}, arch, overlay});
+    if (base == "path_specialize") {
+      PathSpecializePass pass{{}, arch, overlay};
+      for (const auto& [k, v] : params) {
+        if (k == "max_hops") {
+          if (v.getAsInteger(10, pass.max_hops)) return false;
+        } else if (k == "max_iters") {
+          if (v.getAsInteger(10, pass.max_iters)) return false;
+        } else {
+          return false;
+        }
+      }
+      mpm.addPass(std::move(pass));
       return true;
     }
-    if (name == "mba_simplify") {
+    if (base == "mba_simplify") {
+      if (!params.empty()) return false;
       mpm.addPass(MBASimplifyPass{});
       return true;
     }
-    if (name == "branch_cond_prop") {
+    if (base == "branch_cond_prop") {
+      if (!params.empty()) return false;
       mpm.addPass(BranchCondPropPass{});
       return true;
     }
-    if (name == "finite_set_prop") {
+    if (base == "finite_set_prop") {
+      if (!params.empty()) return false;
       mpm.addPass(FiniteSetPropPass{});
       return true;
     }
-    if (name == "cobra_mba" || name == "cobra-simplify") {
-      mpm.addPass(CoBRAMBAPass{{}, &lm, /*verify_z3=*/true});
+    if (base == "cobra_mba") {
+      CoBRAMBAPass pass{{}, &lm};
+      for (const auto& [k, v] : params) {
+        if (k == "verify_z3") {
+          if (v == "1") {
+            pass.verify_z3 = true;
+          } else if (v == "0") {
+            pass.verify_z3 = false;
+          } else {
+            return false;
+          }
+        } else if (k == "max_vars") {
+          if (v.getAsInteger(10, pass.max_vars)) return false;
+        } else if (k == "min_ast_size") {
+          if (v.getAsInteger(10, pass.min_ast_size)) return false;
+        } else if (k == "total_timeout_ms") {
+          if (v.getAsInteger(10, pass.total_timeout_ms)) return false;
+        } else if (k == "max_exprs") {
+          if (v.getAsInteger(10, pass.max_exprs)) return false;
+        } else {
+          return false;
+        }
+      }
+      mpm.addPass(std::move(pass));
       return true;
     }
-    if (name == "z3_opaque_pred") {
-      mpm.addPass(Z3OpaquePredPass{{}, &lm, overlay});
+    if (base == "z3_opaque_pred") {
+      Z3OpaquePredPass pass{{}, &lm, overlay};
+      for (const auto& [k, v] : params) {
+        if (k == "timeout_ms") {
+          if (v.getAsInteger(10, pass.timeout_ms)) return false;
+        } else {
+          return false;
+        }
+      }
+      mpm.addPass(std::move(pass));
       return true;
     }
-    if (name == "z3_indirect_br") {
-      mpm.addPass(Z3IndirectBrPass{{}, &lm, overlay});
+    if (base == "z3_indirect_br") {
+      Z3IndirectBrPass pass{{}, &lm, overlay};
+      for (const auto& [k, v] : params) {
+        if (k == "max_targets") {
+          if (v.getAsInteger(10, pass.max_targets)) return false;
+        } else if (k == "timeout_ms") {
+          if (v.getAsInteger(10, pass.timeout_ms)) return false;
+        } else {
+          return false;
+        }
+      }
+      mpm.addPass(std::move(pass));
       return true;
     }
-    if (name == "cleanup_split_phis") {
+    if (base == "cleanup_split_phis") {
+      if (!params.empty()) return false;
       mpm.addPass(CleanupSplitPhisPass{});
       return true;
     }
-    if (name == "forward_alloca_loads") {
+    if (base == "forward_alloca_loads") {
+      if (!params.empty()) return false;
       mpm.addPass(ForwardAllocaLoadsPass{});
       return true;
     }
-    if (name == "dead_alloca") {
+    if (base == "dead_alloca") {
+      if (!params.empty()) return false;
       mpm.addPass(DeadAllocaPass{});
       return true;
     }
-    if (name == "localize_stack_frame") {
+    if (base == "localize_stack_frame") {
+      if (!params.empty()) return false;
       mpm.addPass(LocalizeStackFramePass{{}, arch});
       return true;
     }
-    if (name == "scalarize_allocas") {
-      mpm.addPass(ScalarizeAllocasPass{});
+    if (base == "scalarize_allocas") {
+      ScalarizeAllocasPass pass{};
+      for (const auto& [k, v] : params) {
+        if (k == "max_bytes") {
+          if (v.getAsInteger(10, pass.max_bytes)) return false;
+        } else {
+          return false;
+        }
+      }
+      mpm.addPass(std::move(pass));
       return true;
     }
-    if (name == "prune_dead_clobber_ranges") {
+    if (base == "prune_dead_clobber_ranges") {
+      if (!params.empty()) return false;
       mpm.addPass(PruneDeadClobberRangesPass{});
       return true;
     }
-    if (name == "prune_covered_switches") {
+    if (base == "prune_covered_switches") {
+      if (!params.empty()) return false;
       mpm.addPass(PruneCoveredSwitchesPass{});
       return true;
     }
-    if (name == "canonicalize_constant_calls") {
+    if (base == "canonicalize_constant_calls") {
+      if (!params.empty()) return false;
       mpm.addPass(CanonicalizeConstantCallsPass{});
       return true;
     }

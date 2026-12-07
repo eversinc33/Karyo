@@ -54,8 +54,8 @@ def find_vmp_and_native_ranges(
 
 LOOP_PRESERVING_OPT_PIPELINE = (
     "cleanup_split_phis,"
-    "function(sroa,early-cse,gvn,instcombine<no-verify-fixpoint>,loop-simplify,lcssa,indvars,"
-    "instcombine<no-verify-fixpoint>,correlated-propagation,gvn,instcombine<no-verify-fixpoint>,"
+    "function(sroa,early-cse,gvn,instcombine<max-iterations=4>,loop-simplify,lcssa,indvars,"
+    "instcombine<max-iterations=4>,correlated-propagation,gvn,instcombine<max-iterations=4>,"
     "simplifycfg,dse,adce),"
     "mba_simplify,inferattrs,function-attrs,adce"
 )
@@ -90,13 +90,11 @@ def build_concolic_config(
             key_exprs=tuple(karyo.StateExpr.reg(r) for r in ("r10", "rdi", "rbx")),
         ),
         call_boundary=karyo.CallBoundarySpec(
-            entry_va=entry_va,
             entry_end_va=resolved_end_va,
             internal_ranges=internal_ranges,
             external_ranges=native_ranges,
         ),
         max_nodes=50000,
-        optimize=True,
         opt_pipeline=opt_pipeline,
     )
 

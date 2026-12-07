@@ -5,23 +5,23 @@ Pipeline:
   1. Fast single-target workspace creation (`karyo.create(..., discover_functions=False)`),
      auto-discovering `.text`, EAC's VM section(s), and `DriverEntry` from `GsDriverEntry`.
   2. VPC-sensitive concolic exploration with fast discovery-round optimization
-     (`ConcolicConfig.opt_pipeline`) and site-scoped resumption (`resume_from` + `resume_ir` +
-     `site_targets`), using `r12`-anchored VM context keys (`[r12 + 0x190]`, `[r12 + 0x198/0x199]`).
+     (`ConcolicConfig.opt_pipeline`) and site-scoped resumption (`res.resume(...)` with
+     `site_targets` / `prune_dead_sites`), using `r12`-anchored VM context keys
+     (`[r12 + 0x190]`, `[r12 + 0x198/0x199]`).
   3. Native structured IR cleanup (zero regex IR rewriting):
-       - Sound SplitMix64 hash-collision opaque predicate folding (`ir.blocks`, `ir.sccs("cfg")`, `ir.fold_icmp`)
+       - Sound SplitMix64 hash-collision opaque predicate folding (`ir.blocks`, `ins.predicate`, `ir.edit()`, `tx.fold_icmp`, `tx.replace_const`)
        - Covered switch default pruning (`ir.prune_covered_switches`)
        - Boolean-cone target harvesting (`ir.eval_boolean_cone(..., strict_01=True)`)
        - Overlapping `i128` / `<2 x i64>` alloca splitting (`ir.split_overlapping_allocas`)
        - Constant-folded indirect call canonicalization (`ir.canonicalize_constant_calls`)
        - Bounded CoBRA MBA simplification (`ir.cobra_simplify(..., total_timeout_ms=5000, max_exprs=200)`)
   4. Generic Unicorn API-hash resolution (`proj.emulate(..., input_case=...)` against a synthetic
-     `ntoskrnl.exe` PE32+ export table) with native `ir.replace_call_with_iat(...)` and real PE IAT
-     import emission via `proj.patch_binary(..., add_imports=...)`.
+     `ntoskrnl.exe` PE32+ export table) with native `ir.edit()` + `tx.replace_symbol_addr(ins, "__karyo_iat_<api>")`
+     and real PE IAT import emission via `proj.patch_binary(..., add_imports=...)`.
 """
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import re
 import shutil
 import struct
@@ -669,14 +669,14 @@ def fold_eac_splitmix_predicates(
 
     to_fold: list[tuple[karyo.IRInstruction, bool]] = []
     for ins in by_pos.values():
-        if ins.opcode != "icmp" or len(ins.operands) != 2:
+        if (
+            ins.opcode != "icmp"
+            or ins.predicate not in ("eq", "ne")
+            or len(ins.operands) != 2
+            or ins.operands[0].bitwidth != 64
+        ):
             continue
-        if "icmp eq i64 " in ins.text:
-            is_eq = True
-        elif "icmp ne i64 " in ins.text:
-            is_eq = False
-        else:
-            continue
+        is_eq = ins.predicate == "eq"
         op0, op1 = ins.operands
 
         # Form A: `icmp eq/ne i64 %sm, <hash_const>`
@@ -705,7 +705,10 @@ def fold_eac_splitmix_predicates(
         if eq_res is not None:
             to_fold.append((ins, eq_res if is_eq else (not eq_res)))
 
-    folded = ir.fold_icmps(to_fold)
+    with ir.edit() as tx:
+        for ins, val in to_fold:
+            tx.fold_icmp(ins, val)
+    folded = tx.applied
 
     # Pass 2: Fold provably contradictory/tautological shared-salt SplitMix64 conjunctions/disjunctions.
     if folded > 0:
@@ -722,14 +725,14 @@ def fold_eac_splitmix_predicates(
     # Track shared-salt leaves `icmp eq/ne i64 (xor sm(x, k), %S), C` for salt-cancelling pairs.
     salted_sm_info: dict[tuple[int, int], tuple[bool, karyo.IRValue, tuple, tuple, int, int]] = {}
     for key, ins in by_pos.items():
-        if ins.opcode != "icmp" or len(ins.operands) != 2:
+        if (
+            ins.opcode != "icmp"
+            or ins.predicate not in ("eq", "ne")
+            or len(ins.operands) != 2
+            or ins.operands[0].bitwidth != 64
+        ):
             continue
-        if "icmp eq i64 " in ins.text:
-            is_eq = True
-        elif "icmp ne i64 " in ins.text:
-            is_eq = False
-        else:
-            continue
+        is_eq = ins.predicate == "eq"
         op0, op1 = ins.operands
         if _is_hash_cmp_const(op1, image_base, vm_hi):
             lhs = get_def(op0)
@@ -835,14 +838,14 @@ def fold_eac_splitmix_predicates(
                 if key in const_i1_folds:
                     break
 
-    const_folded = 0
-    for key in sorted(const_i1_folds.keys(), reverse=True):
-        users = user_map.get(key, [])
-        if users and all(u in const_i1_folds for u in users):
-            continue
-        ins_f, cval = const_i1_folds[key]
-        if ir.replace_uses_with_const(dataclasses.replace(ins_f, ir_version=ir._version), cval, erase=False):
-            const_folded += 1
+    with ir.edit() as tx:
+        for key in sorted(const_i1_folds.keys(), reverse=True):
+            users = user_map.get(key, [])
+            if users and all(u in const_i1_folds for u in users):
+                continue
+            ins_f, cval = const_i1_folds[key]
+            tx.replace_const(ins_f, cval, erase=False)
+    const_folded = tx.applied
     return folded + const_folded
 
 
@@ -1135,9 +1138,10 @@ def resolve_eac_api_hashes(
     if not replacements:
         return []
 
-    for ins, api_name in sorted(replacements, key=lambda x: (x[0].bb_index, x[0].inst_index), reverse=True):
-        ir.replace_call_with_iat(dataclasses.replace(ins, ir_version=ir._version), api_name)
-    ir.run_passes("function(instcombine<no-verify-fixpoint>,dce)")
+    with ir.edit() as tx:
+        for ins, api_name in replacements:
+            tx.replace_symbol_addr(ins, f"__karyo_iat_{api_name}")
+    ir.run_passes("function(instcombine<max-iterations=4>,dce)")
     return resolved_hits
 
 
@@ -1234,7 +1238,6 @@ def main() -> None:
             custom_key_fn=custom_key_fn,
         ),
         call_boundary=karyo.CallBoundarySpec(
-            entry_va=entry_va,
             entry_end_va=entry_va + 5,
             internal_ranges=all_exec,
             external_ranges=(),
@@ -1243,8 +1246,7 @@ def main() -> None:
         max_nodes=350000,
         max_node_revisits=64,
         max_node_splits=128,
-        optimize=True,
-        opt_pipeline="cleanup_split_phis,function(early-cse,instcombine<no-verify-fixpoint>,adce,simplifycfg)",
+        opt_pipeline="cleanup_split_phis,function(early-cse,instcombine<max-iterations=4>,adce,simplifycfg)",
         symbolic_store_invalidates_stack=False,
         resolve_indirect_finite_domain=False,
     )
@@ -1252,7 +1254,7 @@ def main() -> None:
     scalar_opt = (
         "function(simplifycfg),forward_alloca_loads,"
         "function(scalarizer,sroa,early-cse,sccp,gvn,correlated-propagation,"
-        "jump-threading,instcombine<no-verify-fixpoint>,dse,adce,simplifycfg)"
+        "jump-threading,instcombine<max-iterations=4>,dse,adce,simplifycfg)"
     )
 
     res: karyo.ConcolicResult | None = None
@@ -1267,15 +1269,13 @@ def main() -> None:
             if res is None:
                 res = proj.explore_concolic(cfg)
             else:
-                res = proj.explore_concolic(
-                    cfg,
-                    resume_from=res,
+                res = res.resume(
                     site_targets=next_site_targets,
                     prune_dead_sites=next_dead_sites or None,
                 )
             t_exp = time.perf_counter() - t_exp0
 
-            res.ir.run_passes("function(scalarizer,instcombine<no-verify-fixpoint>,early-cse,dce)")
+            res.ir.run_passes("function(scalarizer,instcombine<max-iterations=4>,early-cse,dce)")
             res.ir.run_passes("cleanup_split_phis,partial_reg_cleanup")
 
             f0 = fold_eac_splitmix_predicates(res.ir, proj.image_base, vm_hi, allow_phi_taint=False)
@@ -1291,15 +1291,15 @@ def main() -> None:
 
             res.ir.run_passes(
                 "forward_alloca_loads,mba_simplify,branch_cond_prop,finite_set_prop,"
-                "function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg),"
-                "forward_alloca_loads,branch_cond_prop,function(instcombine<no-verify-fixpoint>,dce,simplifycfg)"
+                "function(instcombine<max-iterations=4>,gvn,sccp,dse,adce,simplifycfg),"
+                "forward_alloca_loads,branch_cond_prop,function(instcombine<max-iterations=4>,dce,simplifycfg)"
             )
             pruned = res.ir.prune_covered_switches()
             if pruned:
                 res.ir.run_passes(
                     "mba_simplify,branch_cond_prop,finite_set_prop,"
                     + scalar_opt
-                    + ",mba_simplify,branch_cond_prop,function(instcombine<no-verify-fixpoint>,dce,simplifycfg)"
+                    + ",mba_simplify,branch_cond_prop,function(instcombine<max-iterations=4>,dce,simplifycfg)"
                 )
             for _ in range(2):
                 f2 = fold_eac_splitmix_predicates(res.ir, proj.image_base, vm_hi, allow_phi_taint=True)
@@ -1309,12 +1309,12 @@ def main() -> None:
                 res.ir.run_passes(
                     scalar_opt
                     + ",mba_simplify,branch_cond_prop,finite_set_prop,"
-                    + "function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)"
+                    + "function(instcombine<max-iterations=4>,gvn,sccp,dse,adce,simplifycfg)"
                 )
                 pruned2 = res.ir.prune_covered_switches()
                 if pruned2:
                     pruned += pruned2
-                    res.ir.run_passes("branch_cond_prop,function(instcombine<no-verify-fixpoint>,dce,simplifycfg)")
+                    res.ir.run_passes("branch_cond_prop,function(instcombine<max-iterations=4>,dce,simplifycfg)")
 
             ok, err = res.ir.verify()
             if not ok:
@@ -1398,7 +1398,7 @@ def main() -> None:
         # Final O3 + MBA + BranchCondProp + FiniteSetProp + SplitMix64 + overlapping-alloca splitting + CoBRA + IAT
         res.ir.run_passes(
             "default<O3>,mba_simplify,branch_cond_prop,finite_set_prop,"
-            "function(scalarizer,instcombine<no-verify-fixpoint>,early-cse,dce,simplifycfg)"
+            "function(scalarizer,instcombine<max-iterations=4>,early-cse,dce,simplifycfg)"
         )
         print(f"    [*] Post-O3 IR: {len(res.ir.text.splitlines())} lines, {len(res.ir.blocks)} blocks")
         final_sm = 0
@@ -1420,7 +1420,7 @@ def main() -> None:
         for _ in range(2):
             res.ir.run_passes(
                 "mba_simplify,branch_cond_prop,finite_set_prop,"
-                "function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)"
+                "function(instcombine<max-iterations=4>,gvn,sccp,dse,adce,simplifycfg)"
             )
         if res.ir.prune_covered_switches():
             res.ir.run_passes("branch_cond_prop,function(simplifycfg,adce,dce)")
@@ -1430,13 +1430,13 @@ def main() -> None:
             print(f"    [+] CoBRA simplified {n_cobra} MBA root(s)")
             res.ir.run_passes(
                 "mba_simplify,branch_cond_prop,finite_set_prop,"
-                "function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)"
+                "function(instcombine<max-iterations=4>,gvn,sccp,dse,adce,simplifycfg)"
             )
 
         n_loc = res.ir.localize_stack_frame()
         if n_loc:
             print(f"    [+] Localized {n_loc} post-O3 synthetic stack reference(s)")
-            res.ir.run_passes("function(instcombine<no-verify-fixpoint>,gvn,dse,adce,simplifycfg)")
+            res.ir.run_passes("function(instcombine<max-iterations=4>,gvn,dse,adce,simplifycfg)")
 
         n_canon = res.ir.canonicalize_constant_calls([(text_lo, vm_hi)])
         if n_canon:
@@ -1450,7 +1450,7 @@ def main() -> None:
                 print(f"        {ssa_name} = sub_{rva:x}(...) -> ntoskrnl.exe!{api_name} (@__karyo_iat_{api_name})")
             res.ir.run_passes(
                 "mba_simplify,branch_cond_prop,localize_stack_frame,"
-                "function(instcombine<no-verify-fixpoint>,gvn,sccp,dse,adce,simplifycfg)"
+                "function(instcombine<max-iterations=4>,gvn,sccp,dse,adce,simplifycfg)"
             )
 
         ok, err = res.ir.verify()

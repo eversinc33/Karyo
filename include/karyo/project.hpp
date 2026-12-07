@@ -89,6 +89,10 @@ class Project {
   /// Runs VPC-sensitive concolic CFG exploration & specialization starting at `opts.entry_va`.
   ConcolicReport explore_concolic(const ConcolicOptions& opts, const OverlayMap* overlay = nullptr);
 
+  /// Resumes a live `ConcolicSession` with optional cleaned IR / per-site targets.
+  ConcolicReport resume_concolic(std::shared_ptr<ConcolicSession> session, const ConcolicResumeOptions& resume_opts,
+                                 const OverlayMap* overlay = nullptr);
+
   /// Explores a batch of functions sharing the decoded SLEIGH P-Code block cache across all items.
   std::vector<ConcolicReport> explore_concolic_batch(const std::vector<ConcolicOptions>& batch_opts,
                                                      const OverlayMap* overlay = nullptr);

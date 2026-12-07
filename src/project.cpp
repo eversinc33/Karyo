@@ -289,6 +289,24 @@ ConcolicReport Project::explore_concolic(const ConcolicOptions& opts, const Over
   return rep;
 }
 
+ConcolicReport Project::resume_concolic(std::shared_ptr<ConcolicSession> session,
+                                        const ConcolicResumeOptions& resume_opts, const OverlayMap* overlay) {
+  std::lock_guard<std::recursive_mutex> lk(mutex_);
+  const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
+  auto rep = concolic_explorer_->resume(mem, std::move(session), resume_opts);
+  VA save_va = rep.module ? rep.module->entry_va() : 0;
+  if (save_va == 0 && resume_opts.updated_options) {
+    save_va = resume_opts.updated_options->entry_va;
+  }
+  if (rep.module && save_va != 0) {
+    workspace_->save_function_ir(save_va, rep.module->to_bitcode(), rep.module->metrics());
+    if (overlay != nullptr) {
+      workspace_->save_function_overlay(save_va, *overlay);
+    }
+  }
+  return rep;
+}
+
 std::vector<ConcolicReport> Project::explore_concolic_batch(const std::vector<ConcolicOptions>& batch_opts,
                                                             const OverlayMap* overlay) {
   std::lock_guard<std::recursive_mutex> lk(mutex_);

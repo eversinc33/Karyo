@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import struct
 from pathlib import Path
 
@@ -23,7 +24,7 @@ def test_proposal_1_site_id_and_direct_site_targets_resume(tmp_path: Path) -> No
         symbolic_regs=["RCX"],
         node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001010)]),
         max_nodes=32,
-        optimize=False,
+        opt_level="none",
     )
     res1 = proj.explore_concolic(cfg)
     assert len(res1.jump_indirect_sites) == 1
@@ -39,9 +40,8 @@ def test_proposal_1_site_id_and_direct_site_targets_resume(tmp_path: Path) -> No
         symbolic_regs=["RCX"],
         node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001010)]),
         max_nodes=32,
-        optimize=True,
     )
-    res2 = proj.explore_concolic(cfg2, resume_from=res1, site_targets={site.site_id: [0x140001010]})
+    res2 = res1.resume(config=cfg2, site_targets={site.site_id: [0x140001010]})
     assert len(res2.jump_indirect_sites) == 0
     assert ".fswdef" not in res2.ir.text
     assert "ret i64 99" in res2.ir.text
@@ -100,7 +100,7 @@ def test_proposal_4_ret_sites_balanced_and_imbalanced(tmp_path: Path) -> None:
     code_bad = b"\x48\x83\xEC\x18\x48\x89\x0C\x24\xC3"
     proj_bad = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code_bad, tmp_path / "ret_bad")
     res_bad = proj_bad.explore_concolic(
-        karyo.ConcolicConfig(entry_va=0x140001000, symbolic_regs=["RCX"], max_nodes=16, optimize=False)
+        karyo.ConcolicConfig(entry_va=0x140001000, symbolic_regs=["RCX"], max_nodes=16, opt_level="none")
     )
     assert len(res_bad.ret_sites) == 1
     rs2 = res_bad.ret_sites[0]
@@ -180,7 +180,7 @@ exit:
 
 
 def test_function_explore_concolic_resume_from_does_not_crash_deepcopy(tmp_path: Path) -> None:
-    """Function.explore_concolic(ConcolicConfig(resume_from=...)) must not deepcopy PyCapsules."""
+    """Function.explore_concolic(cfg1) + copy.deepcopy(cfg1) + res1.resume(...) must not crash on PyCapsules."""
     code = bytearray(0x20)
     code[0x00:0x02] = b"\xFF\xE1"
     code[0x10:0x16] = b"\xB8\x2A\x00\x00\x00\xC3"
@@ -191,9 +191,11 @@ def test_function_explore_concolic_resume_from_does_not_crash_deepcopy(tmp_path:
         symbolic_regs=["RCX"],
         node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001010)]),
         max_nodes=32,
-        optimize=False,
+        opt_level="none",
     )
     res1 = fn.explore_concolic(cfg1)
+    cfg1_copy = copy.deepcopy(cfg1)
+    assert cfg1_copy.entry_va == 0x140001000
     assert len(res1.jump_indirect_sites) == 1
     sid = res1.jump_indirect_sites[0].site_id
 
@@ -202,10 +204,7 @@ def test_function_explore_concolic_resume_from_does_not_crash_deepcopy(tmp_path:
         symbolic_regs=["RCX"],
         node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001010)]),
         max_nodes=32,
-        optimize=True,
-        resume_from=res1,
-        site_targets={sid: [0x140001010]},
     )
-    res2 = fn.explore_concolic(cfg2)
+    res2 = res1.resume(config=cfg2, site_targets={sid: [0x140001010]})
     assert "ret i64 42" in res2.ir.text
 

@@ -211,11 +211,10 @@ def test_vmp3_x86_stack_arg_indirect_call_and_mba(tmp_path: Path) -> None:
         sentinel_va=0x0018FFFF,
         initial_regs={"ESP": 0x0018FF00},
         call_boundary=karyo.CallBoundarySpec(
-            entry_va=0x401100,
             entry_end_va=0x401150,
             internal_ranges=[(0x401100, 0x401200)],
             external_ranges=[(0x401000, 0x401100)],
-            custom_symbols={
+            callee_effects={
                 0x401000: ("GetTickCount", 0),
                 0x401010: ("sub_401010", 4),
                 0x401020: ("MessageBoxW", 4),
@@ -223,7 +222,6 @@ def test_vmp3_x86_stack_arg_indirect_call_and_mba(tmp_path: Path) -> None:
         ),
         max_nodes=1000,
         max_node_revisits=4,
-        optimize=True,
     )
     res = proj.explore_concolic(cfg, overlay=ov)
     ok, err = res.ir.verify()
@@ -253,7 +251,6 @@ def test_aurastealer_float_trunc_and_int2float_pe_patch(tmp_path: Path) -> None:
         func_name="sub_140001000",
         num_args=1,
         max_nodes=64,
-        optimize=True,
     )
     with proj.experiment("fp_trunc") as exp:
         res = proj.explore_concolic(cfg)
@@ -365,14 +362,12 @@ def test_aurastealer_dispatcher_split_and_zero_init_arena(tmp_path: Path) -> Non
             dispatcher_ranges=[(0x140001040, 0x140001060)],
         ),
         call_boundary=karyo.CallBoundarySpec(
-            entry_va=0x140001000,
             entry_end_va=0x140001040,
             internal_ranges=[(0x140001000, 0x140001200)],
             external_ranges=[(0x140001300, 0x140001400)],
         ),
         max_nodes=2000,
         max_node_revisits=16,
-        optimize=True,
     )
     res = proj.explore_concolic(cfg, overlay=ov)
     ok, err = res.ir.verify()
@@ -421,13 +416,11 @@ def test_pe_patcher_inplace_pdata_merge_and_dir64_relocs(tmp_path: Path) -> None
         func_name="sub_140001000",
         num_args=1,
         call_boundary=karyo.CallBoundarySpec(
-            entry_va=0x140001000,
             entry_end_va=0x140001040,
             internal_ranges=[(0x140001000, 0x140001040)],
             external_ranges=[(0x140001A00, 0x140001B00)],
-            custom_symbols={0x140001A00: ("__karyo_va_140001a00", 0)},
+            callee_effects={0x140001A00: ("__karyo_va_140001a00", 0)},
         ),
-        optimize=True,
     )
     with proj.experiment("patch") as exp:
         res = proj.explore_concolic(cfg)
@@ -498,12 +491,10 @@ def test_x64_outgoing_call_stack_arg_recovery(tmp_path: Path) -> None:
         func_name="sub_140001000",
         num_args=1,
         call_boundary=karyo.CallBoundarySpec(
-            entry_va=0x140001000,
             entry_end_va=0x140001080,
             internal_ranges=[(0x140001000, 0x140001100)],
             external_ranges=[(0x140001200, 0x140001300)],
         ),
-        optimize=True,
     )
     res = proj.explore_concolic(cfg)
     ok, err = res.ir.verify()

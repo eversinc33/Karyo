@@ -130,7 +130,7 @@ bool is_ret_like_tail(const llvm::CallInst* call) {
 }  // namespace
 
 void ExplorerSession::recover_constant_rsp_for_sites(const std::unordered_set<std::string>& candidate_sites) {
-  if (!opts_.recover_rsp_on_resume || candidate_sites.empty() || out_fn_->size() > 8192) return;
+  if (!opts_.indirect.recover_rsp_on_resume || candidate_sites.empty() || out_fn_->size() > 8192) return;
   auto rsp_it = reg_by_name_.find(sp_reg_name_);
   if (rsp_it == reg_by_name_.end()) return;
   auto [rsp_coff, rsp_sz] = rsp_it->second;
@@ -156,7 +156,7 @@ void ExplorerSession::recover_constant_rsp_for_sites(const std::unordered_set<st
   }
   if (!cregs) return;
 
-  if (opts_.symbolic_store_invalidates_stack) {
+  if (opts_.memory.symbolic_store_invalidates_stack) {
     anchor_dynamic_store_arenas_in_clone(*cloned, *cfn, arenas_, ptr_bits_);
   }
 
@@ -228,45 +228,34 @@ void ExplorerSession::recover_constant_rsp_for_sites(const std::unordered_set<st
   }
 }
 
-ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOptions& new_opts,
+ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const ConcolicResumeOptions& resume_opts,
                                        std::shared_ptr<ConcolicSession> self_sess) {
-  overlay_ = std::move(new_overlay);
+  overlay_ = overlay;
   summary_cache_.clear();
   leaf_inline_cache_.clear();
-  opts_.call_boundary = new_opts.call_boundary;
-  opts_.node_key = new_opts.node_key;
-  opts_.max_nodes = new_opts.max_nodes;
-  opts_.max_node_revisits = new_opts.max_node_revisits;
-  opts_.max_node_splits = new_opts.max_node_splits;
-  opts_.max_concrete_loop_iters = new_opts.max_concrete_loop_iters;
-  opts_.optimize = new_opts.optimize;
-  opts_.opt_level = new_opts.opt_level;
-  opts_.opt_pipeline = new_opts.opt_pipeline;
-  opts_.run_cobra_mba = new_opts.run_cobra_mba;
-  opts_.fork_on_setcc = new_opts.fork_on_setcc;
-  opts_.writable_image_unknown = new_opts.writable_image_unknown;
-  opts_.symbolic_store_invalidates_writable = new_opts.symbolic_store_invalidates_writable;
-  opts_.symbolic_store_invalidates_stack = new_opts.symbolic_store_invalidates_stack;
-  opts_.resolve_indirect_finite_domain = new_opts.resolve_indirect_finite_domain;
-  opts_.max_indirect_resolve_rounds = new_opts.max_indirect_resolve_rounds;
-  opts_.resolve_indirect_z3 = new_opts.resolve_indirect_z3;
-  opts_.z3_indirect_timeout_ms = new_opts.z3_indirect_timeout_ms;
-  opts_.z3_indirect_max_blocks = new_opts.z3_indirect_max_blocks;
-  opts_.recover_rsp_on_resume = new_opts.recover_rsp_on_resume;
-  opts_.auto_noop_security_cookie = new_opts.auto_noop_security_cookie;
-  opts_.speculative_indirect_tail_calls = new_opts.speculative_indirect_tail_calls;
-  opts_.attach_dynamic_arena_accesses = new_opts.attach_dynamic_arena_accesses;
+  if (resume_opts.updated_options) {
+    const ConcolicOptions& u = *resume_opts.updated_options;
+    opts_.call_boundary = u.call_boundary;
+    opts_.node_key = u.node_key;
+    opts_.budgets = u.budgets;
+    opts_.post_opt = u.post_opt;
+    opts_.fork_on_setcc = u.fork_on_setcc;
+    opts_.memory.writable_image_unknown = u.memory.writable_image_unknown;
+    opts_.memory.symbolic_store_invalidates_writable = u.memory.symbolic_store_invalidates_writable;
+    opts_.memory.symbolic_store_invalidates_stack = u.memory.symbolic_store_invalidates_stack;
+    opts_.indirect = u.indirect;
+  }
 
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   std::unordered_set<std::string> pending_rsp_sites;
 
-  if (!new_opts.prune_dead_sites.empty()) {
-    prune_dead_sites_and_peel(new_opts.prune_dead_sites, new_opts.site_targets, new_opts.site_targets_by_name);
+  if (!resume_opts.prune_dead_sites.empty()) {
+    prune_dead_sites_and_peel(resume_opts.prune_dead_sites, resume_opts.site_targets, resume_opts.site_targets_by_name);
   }
 
   // Plan 0: Direct per-site target injection (`site_targets` / `site_targets_by_name`).
   std::vector<IndirectTargetSet> direct_tsets;
-  if (!new_opts.site_targets.empty() || !new_opts.site_targets_by_name.empty()) {
+  if (!resume_opts.site_targets.empty() || !resume_opts.site_targets_by_name.empty()) {
     std::map<std::string, std::vector<VA>> merged_by_bn;
     std::map<std::string, std::unordered_set<VA>> seen_by_bn;
     auto merge_site = [&](const std::string& bn, const std::vector<VA>& vas) {
@@ -277,12 +266,12 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
         if (seen.insert(v).second) dst.push_back(v);
       }
     };
-    for (const auto& [sid, vas] : new_opts.site_targets) {
+    for (const auto& [sid, vas] : resume_opts.site_targets) {
       if (auto it = site_id_to_bname_.find(sid); it != site_id_to_bname_.end()) {
         merge_site(it->second, vas);
       }
     }
-    for (const auto& [bn, vas] : new_opts.site_targets_by_name) {
+    for (const auto& [bn, vas] : resume_opts.site_targets_by_name) {
       merge_site(bn, vas);
     }
     for (auto& [bn, vas] : merged_by_bn) {
@@ -311,9 +300,9 @@ ConcolicReport ExplorerSession::resume(OverlayMap new_overlay, const ConcolicOpt
     }
   }
 
-  // Plan 2: Harvest finite indirect jump & indirect call+ret targets folded in `new_opts.resume_module`.
+  // Plan 2: Harvest finite indirect jump & indirect call+ret targets folded in `resume_opts.resume_module`.
   std::vector<IndirectTargetSet> resume_tsets;
-  if (const LiftedModule* cleaned = new_opts.resume_module.get()) {
+  if (const LiftedModule* cleaned = resume_opts.resume_module.get()) {
     std::unordered_map<std::string, std::pair<bool, std::vector<VA>>> per_site;
     for (const llvm::Function& cfn : cleaned->module()) {
       if (cfn.isDeclaration()) continue;
@@ -810,7 +799,7 @@ std::vector<IndirectTargetSet> ExplorerSession::resolve_indirect_sites_finite_do
   std::vector<IndirectTargetSet> tsets;
   auto cloned = llvm::CloneModule(*mod_);
   if (auto* cfn = cloned->getFunction(out_fn_->getName())) {
-    if (opts_.symbolic_store_invalidates_stack) {
+    if (opts_.memory.symbolic_store_invalidates_stack) {
       anchor_dynamic_store_arenas_in_clone(*cloned, *cfn, arenas_, ptr_bits_);
     }
 
@@ -872,26 +861,26 @@ std::vector<IndirectTargetSet> ExplorerSession::resolve_indirect_sites_finite_do
 
 void ExplorerSession::drain_worklist_and_resolve_indirect(bool allow_resolution) {
   drain_worklist_only();
-  if (!allow_resolution || opts_.max_indirect_resolve_rounds == 0 ||
-      (!opts_.resolve_indirect_finite_domain && !opts_.resolve_indirect_z3)) {
+  if (!allow_resolution || opts_.indirect.max_rounds == 0 ||
+      (!opts_.indirect.finite_domain && !opts_.indirect.use_z3)) {
     return;
   }
 
-  for (uint32_t round = 0; round < opts_.max_indirect_resolve_rounds; ++round) {
-    if (indirect_sites_.empty() || out_fn_->size() > 16384 || rep_.nodes_emitted >= opts_.max_nodes) {
+  for (uint32_t round = 0; round < opts_.indirect.max_rounds; ++round) {
+    if (indirect_sites_.empty() || out_fn_->size() > 16384 || rep_.nodes_emitted >= opts_.budgets.max_nodes) {
       break;
     }
 
     std::vector<IndirectTargetSet> tsets;
-    if (opts_.resolve_indirect_finite_domain) {
+    if (opts_.indirect.finite_domain) {
       tsets = resolve_indirect_sites_finite_domain();
     }
 
     // Explicit opt-in Z3 SMT indirect-target enumeration when finite-domain expansion made no progress.
-    if (tsets.empty() && opts_.resolve_indirect_z3 && mod_->getFunction(intrinsics::kJumpIndirect) != nullptr &&
-        out_fn_->size() <= opts_.z3_indirect_max_blocks) {
+    if (tsets.empty() && opts_.indirect.use_z3 && mod_->getFunction(intrinsics::kJumpIndirect) != nullptr &&
+        out_fn_->size() <= opts_.indirect.z3_max_blocks) {
       tsets =
-          Z3Engine::enumerate_indirect_targets(*raw_lm_, &overlay_, /*max_targets=*/32, opts_.z3_indirect_timeout_ms);
+          Z3Engine::enumerate_indirect_targets(*raw_lm_, &overlay_, /*max_targets=*/32, opts_.indirect.z3_timeout_ms);
     }
 
     std::vector<PendingCycleSwitch> round_cycles;

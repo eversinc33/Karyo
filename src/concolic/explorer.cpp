@@ -48,8 +48,6 @@ ExplorerSession::ExplorerSession(const PEImage& image, Disassembler& disasm, Sle
       ptr_bits_(arch_ptr_size(image.arch()) * 8),
       block_cache_(&shared_block_cache) {
   opts_.normalize_for_arch(arch_);
-  opts_.resume_session.reset();
-  opts_.resume_module.reset();
   init_registers();
   init_iat_and_bounds();
 }
@@ -112,7 +110,7 @@ ConcolicReport ExplorerSession::run(std::shared_ptr<ConcolicSession> self_sess) 
   eb.CreateMemSet(out_regs_, eb.getInt8(0), reg_buf_size_, llvm::Align(16));
 
   // Setup promotable memory arenas (user-defined + synthetic concolic stack)
-  arenas_ = opts_.arenas;
+  arenas_ = opts_.memory.arenas;
   stack_arena_end_ = opts_.stack_top + (arch_ == Arch::X86_64 ? 0x28ULL : 0x04ULL);
   if (opts_.fresh_stack && opts_.stack_base < stack_arena_end_) {
     bool has_stack = false;
@@ -183,14 +181,14 @@ ConcolicReport ExplorerSession::run(std::shared_ptr<ConcolicSession> self_sess) 
 
 void ExplorerSession::drain_worklist_only() {
   max_nodes_unresolved_.clear();
-  while (!worklist_.empty() && rep_.nodes_emitted < opts_.max_nodes) {
+  while (!worklist_.empty() && rep_.nodes_emitted < opts_.budgets.max_nodes) {
     NodeKey nk = worklist_.front();
     worklist_.pop_front();
     in_queue_.erase(nk);
     if (nk.vpc != 0) seen_vpcs_.insert(nk.vpc);
     emit_node(nk);
   }
-  if (!worklist_.empty() && rep_.nodes_emitted >= opts_.max_nodes) {
+  if (!worklist_.empty() && rep_.nodes_emitted >= opts_.budgets.max_nodes) {
     ++rep_.max_nodes_hits;
     for (const NodeKey& nk : worklist_) {
       max_nodes_unresolved_.push_back(ConcolicUnresolvedSite{nk.addr, nk.vpc, "max_nodes_cap"});
@@ -473,9 +471,7 @@ ConcolicReport ExplorerSession::build_report(std::shared_ptr<ConcolicSession> se
   auto out_lm = LiftedModule::from_bitcode(raw_lm_->to_bitcode(), arch_, opts_.entry_va);
   opt_resolved_sentinel_sites_.clear();
   opt_unresolved_sites_.clear();
-  const bool do_regs_only = (opts_.opt_level == "regs_only");
-  const bool do_full_opt = opts_.optimize && opts_.opt_level != "none" && !do_regs_only;
-  if (do_full_opt || do_regs_only) {
+  if (opts_.post_opt.level != ConcolicOptLevel::None) {
     ConcolicState empty_st;
     empty_st.regs.assign(reg_buf_size_, 0);
     empty_st.reg_known = KnownSet(reg_buf_size_);
@@ -499,10 +495,15 @@ ConcolicReport ExplorerSession::build_report(std::shared_ptr<ConcolicSession> se
         opt_unresolved_sites_,
     };
     ConcolicPostOptimizer optimizer(std::move(pctx));
-    if (do_regs_only) {
-      optimizer.run_regs_only();
-    } else {
-      optimizer.run_full();
+    switch (opts_.post_opt.level) {
+      case ConcolicOptLevel::RegsOnly:
+        optimizer.run_regs_only();
+        break;
+      case ConcolicOptLevel::Full:
+        optimizer.run_full();
+        break;
+      case ConcolicOptLevel::None:
+        break;
     }
   }
 
@@ -557,7 +558,6 @@ ConcolicReport ExplorerSession::build_report(std::shared_ptr<ConcolicSession> se
   // Release Python callback closures held in `opts_` so ConcolicSession never creates a
   // reference cycle with caller-owned ConcolicResult/Project objects (`resume()` supplies fresh callbacks).
   opts_.node_key.custom_key_fn = {};
-  opts_.call_boundary.custom_call_fn = {};
   opts_.call_boundary.custom_call_effect_fn = {};
   std::sort(out.jump_indirect_sites.begin(), out.jump_indirect_sites.end(),
             [](const JumpIndirectSiteInfo& a, const JumpIndirectSiteInfo& b) { return a.site_id < b.site_id; });
@@ -910,7 +910,8 @@ std::optional<uint64_t> ExplorerSession::read_reg_u64(const ConcolicState& st, c
 }
 
 bool ExplorerSession::is_writable_unknown(const ConcolicState& st) const {
-  return opts_.writable_image_unknown || (opts_.symbolic_store_invalidates_writable && st.writable_image_invalidated);
+  return opts_.memory.writable_image_unknown ||
+         (opts_.memory.symbolic_store_invalidates_writable && st.writable_image_invalidated);
 }
 
 void ExplorerSession::invalidate_writable_image(ConcolicState& st) const {
@@ -1002,8 +1003,8 @@ bool ExplorerSession::read_concrete_mem(VA va, uint32_t size, const ConcolicStat
       auto mb = overlay_.read_byte(bva, &mut);
       if (!mb || mut == MemoryMutability::Volatile) return false;
       if (mut == MemoryMutability::Mutable &&
-          (opts_.writable_image_unknown || (opts_.symbolic_store_invalidates_writable &&
-                                            st.writable_image_invalidated && find_arena_index(bva, 1) < 0))) {
+          (opts_.memory.writable_image_unknown || (opts_.memory.symbolic_store_invalidates_writable &&
+                                                   st.writable_image_invalidated && find_arena_index(bva, 1) < 0))) {
         return false;
       }
       b = *mb;
@@ -1035,8 +1036,8 @@ void ExplorerSession::read_partial_concrete_mem(VA va, uint32_t size, const Conc
       auto mb = overlay_.read_byte(bva, &mut);
       if (!mb || mut == MemoryMutability::Volatile) continue;
       if (mut == MemoryMutability::Mutable &&
-          (opts_.writable_image_unknown || (opts_.symbolic_store_invalidates_writable &&
-                                            st.writable_image_invalidated && find_arena_index(bva, 1) < 0))) {
+          (opts_.memory.writable_image_unknown || (opts_.memory.symbolic_store_invalidates_writable &&
+                                                   st.writable_image_invalidated && find_arena_index(bva, 1) < 0))) {
         continue;
       }
       out_mask |= static_cast<uint16_t>(1u << i);
@@ -1047,9 +1048,9 @@ void ExplorerSession::read_partial_concrete_mem(VA va, uint32_t size, const Conc
 
 VA ExplorerSession::eval_vpc(const ConcolicState& st) const {
   if (!opts_.node_key.vpc_expr) return 0;
-  StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
-                     opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
-                     opts_.symbolic_store_invalidates_writable, 0);
+  StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, opts_.memory.writable_image_unknown,
+                     opts_.memory.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
+                     opts_.memory.symbolic_store_invalidates_writable, 0);
   return view.eval(*opts_.node_key.vpc_expr).value_or(0);
 }
 
@@ -1116,9 +1117,9 @@ NodeKey ExplorerSession::make_node_key(const ConcolicState& st, VA next_addr, VA
   nk.rsp = rsp_key;
   nk.split_id = split_id;
 
-  StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
-                     opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
-                     opts_.symbolic_store_invalidates_writable, next_addr);
+  StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, opts_.memory.writable_image_unknown,
+                     opts_.memory.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
+                     opts_.memory.symbolic_store_invalidates_writable, next_addr);
   uint64_t h = kFnv1aOffset;
 
   bool in_disp = (opts_.node_key.vpc_expr && cur_vpc == 0) || in_va_ranges(next_addr, opts_.node_key.dispatcher_ranges);
@@ -1143,45 +1144,44 @@ NodeKey ExplorerSession::make_node_key(const ConcolicState& st, VA next_addr, VA
         }
       }
     }
-  } else {
-    if (opts_.node_key.hash_call_stack) {
-      std::vector<VA> active_frames;
-      for (const auto& frame : st.call_stack) {
-        if (frame.sp_at_push != 0) {
-          if (rsp_opt && *rsp_opt > frame.sp_at_push) continue;
-          auto slot_val = view.read_mem(frame.sp_at_push, ptr_bytes_);
-          if (!slot_val || *slot_val != frame.ret_va) continue;
-        }
-        active_frames.push_back(frame.ret_va);
+  }
+  if (opts_.node_key.hash_call_stack) {
+    std::vector<VA> active_frames;
+    for (const auto& frame : st.call_stack) {
+      if (frame.sp_at_push != 0) {
+        if (rsp_opt && *rsp_opt > frame.sp_at_push) continue;
+        auto slot_val = view.read_mem(frame.sp_at_push, ptr_bytes_);
+        if (!slot_val || *slot_val != frame.ret_va) continue;
       }
-      if (!active_frames.empty()) {
-        nk.call_stack = std::move(active_frames);
-        for (VA frame_ret : nk.call_stack) {
-          h ^= frame_ret;
+      active_frames.push_back(frame.ret_va);
+    }
+    if (!active_frames.empty()) {
+      nk.call_stack = std::move(active_frames);
+      for (VA frame_ret : nk.call_stack) {
+        h ^= frame_ret;
+        h *= kFnv1aPrime;
+      }
+    } else if (rsp_opt && nk.disp_stack_vals.empty()) {
+      if (auto tos = view.read_mem(*rsp_opt, ptr_bytes_)) {
+        bool is_exec_code =
+            (in_va_ranges(*tos, exec_ranges_) && overlay_.is_mapped(*tos, 1)) ||
+            (!opts_.call_boundary.internal_ranges.empty() && in_va_ranges(*tos, opts_.call_boundary.internal_ranges));
+        if (is_exec_code) {
+          nk.has_tos = true;
+          nk.tos = *tos;
+          h ^= *tos;
           h *= kFnv1aPrime;
-        }
-      } else if (rsp_opt) {
-        if (auto tos = view.read_mem(*rsp_opt, ptr_bytes_)) {
-          bool is_exec_code =
-              (in_va_ranges(*tos, exec_ranges_) && overlay_.is_mapped(*tos, 1)) ||
-              (!opts_.call_boundary.internal_ranges.empty() && in_va_ranges(*tos, opts_.call_boundary.internal_ranges));
-          if (is_exec_code) {
-            nk.has_tos = true;
-            nk.tos = *tos;
-            h ^= *tos;
-            h *= kFnv1aPrime;
-          }
         }
       }
     }
-    for (uint32_t idx = 0; idx < opts_.node_key.key_exprs.size(); ++idx) {
-      const auto& ke = opts_.node_key.key_exprs[idx];
-      if (!ke) continue;
-      if (auto kv = view.eval(*ke)) {
-        nk.key_expr_vals.emplace_back(idx, *kv);
-        h ^= *kv;
-        h *= kFnv1aPrime;
-      }
+  }
+  for (uint32_t idx = 0; idx < opts_.node_key.key_exprs.size(); ++idx) {
+    const auto& ke = opts_.node_key.key_exprs[idx];
+    if (!ke) continue;
+    if (auto kv = view.eval(*ke)) {
+      nk.key_expr_vals.emplace_back(idx, *kv);
+      h ^= *kv;
+      h *= kFnv1aPrime;
     }
   }
 
@@ -1346,9 +1346,9 @@ void ExplorerSession::enqueue_target(const NodeKey& from_nk, VA next_addr, const
   const ConcolicState* st_ptr = &st_in;
   if (!st_in.call_stack.empty()) {
     auto cur_rsp = read_reg_u64(st_in, sp_reg_name_);
-    StateViewImpl view(st_in, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
-                       opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
-                       opts_.symbolic_store_invalidates_writable, next_addr);
+    StateViewImpl view(st_in, overlay_, reg_by_name_, opts_.teb_base, opts_.memory.writable_image_unknown,
+                       opts_.memory.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
+                       opts_.memory.symbolic_store_invalidates_writable, next_addr);
     auto frame_dead = [&](const CallFrame& frame) -> bool {
       if (frame.sp_at_push == 0) return false;
       if (cur_rsp && *cur_rsp > frame.sp_at_push) return true;
@@ -1394,10 +1394,10 @@ void ExplorerSession::enqueue_target(const NodeKey& from_nk, VA next_addr, const
       return false;
     }
     if (!in_disp_node) {
-      StateViewImpl pv(prev, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown, &arenas_,
-                       opts_.symbolic_store_invalidates_writable);
-      StateViewImpl mv(cand_merged, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown, &arenas_,
-                       opts_.symbolic_store_invalidates_writable);
+      StateViewImpl pv(prev, overlay_, reg_by_name_, opts_.teb_base, opts_.memory.writable_image_unknown, &arenas_,
+                       opts_.memory.symbolic_store_invalidates_writable);
+      StateViewImpl mv(cand_merged, overlay_, reg_by_name_, opts_.teb_base, opts_.memory.writable_image_unknown,
+                       &arenas_, opts_.memory.symbolic_store_invalidates_writable);
       for (const auto& ke : opts_.node_key.key_exprs) {
         if (!ke) continue;
         if (pv.eval(*ke).has_value() && !mv.eval(*ke).has_value()) return false;
@@ -1433,7 +1433,7 @@ void ExplorerSession::enqueue_target(const NodeKey& from_nk, VA next_addr, const
   }
 
   auto is_concrete_loop_reentry = [&]() -> bool {
-    if (!is_concrete_loop || opts_.max_concrete_loop_iters == 0) return false;
+    if (!is_concrete_loop || opts_.budgets.max_concrete_loop_iters == 0) return false;
     if (!node_bb_.contains(base_tk)) return false;
     if (from_nk.addr == next_addr || from_nk.split_id > 0) return true;
     // Bounded reachability from `base_tk` to `from_nk` detects multi-block concrete loop
@@ -1459,14 +1459,14 @@ void ExplorerSession::enqueue_target(const NodeKey& from_nk, VA next_addr, const
   const bool track_block_deps = in_disp_node || get_or_lift_block(next_addr).has_indirect_transfer;
   const bool allow_split = track_block_deps || is_concrete_loop_reentry();
   bool split_capped = false;
-  if (opts_.max_node_revisits > 0 && allow_split) {
+  if (opts_.budgets.max_node_revisits > 0 && allow_split) {
     auto agrees_on_deps = [&](const NodeKey& cand) -> bool {
       const ConcolicState& prev = node_entry_state_.at(cand);
       if (in_disp_node && !opts_.node_key.key_exprs.empty()) {
-        StateViewImpl pv(prev, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown, &arenas_,
-                         opts_.symbolic_store_invalidates_writable);
-        StateViewImpl sv(st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown, &arenas_,
-                         opts_.symbolic_store_invalidates_writable);
+        StateViewImpl pv(prev, overlay_, reg_by_name_, opts_.teb_base, opts_.memory.writable_image_unknown, &arenas_,
+                         opts_.memory.symbolic_store_invalidates_writable);
+        StateViewImpl sv(st, overlay_, reg_by_name_, opts_.teb_base, opts_.memory.writable_image_unknown, &arenas_,
+                         opts_.memory.symbolic_store_invalidates_writable);
         for (const auto& ke : opts_.node_key.key_exprs) {
           if (!ke) continue;
           auto pkv = pv.eval(*ke);
@@ -1496,8 +1496,9 @@ void ExplorerSession::enqueue_target(const NodeKey& from_nk, VA next_addr, const
       return true;
     };
 
-    const uint32_t max_splits =
-        is_concrete_loop ? std::max(opts_.max_node_splits, opts_.max_concrete_loop_iters) : opts_.max_node_splits;
+    const uint32_t max_splits = is_concrete_loop
+                                    ? std::max(opts_.budgets.max_node_splits, opts_.budgets.max_concrete_loop_iters)
+                                    : opts_.budgets.max_node_splits;
     auto is_orphaned_own_succ = [&](const NodeKey& cand) -> bool {
       if (!reemit_prev_outgoing_ || !reemit_prev_outgoing_->contains(cand)) return false;
       auto eit = incoming_edges_.find(cand);
@@ -1524,8 +1525,8 @@ void ExplorerSession::enqueue_target(const NodeKey& from_nk, VA next_addr, const
       arenas_,
       opts_.teb_base,
       opts_.fresh_stack,
-      opts_.writable_image_unknown,
-      opts_.symbolic_store_invalidates_writable,
+      opts_.memory.writable_image_unknown,
+      opts_.memory.symbolic_store_invalidates_writable,
   };
 
   if (split_capped && !node_bb_.contains(tk)) {
@@ -1590,7 +1591,7 @@ void ExplorerSession::enqueue_target(const NodeKey& from_nk, VA next_addr, const
         emit_unexplored_cap_leaf(from_nk, next_addr, next_vpc, "key_widened", ir);
         return;
       }
-      if (node_revisits_[tk] < opts_.max_node_revisits) {
+      if (node_revisits_[tk] < opts_.budgets.max_node_revisits) {
         prev = std::move(merged);
         ++node_revisits_[tk];
         ++rep_.merge_widens;
@@ -1666,34 +1667,37 @@ size_t ConcolicExplorer::cached_block_count() const {
 }
 
 ConcolicReport ConcolicExplorer::explore(const OverlayMap& overlay, const ConcolicOptions& opts) {
-  impl_->sync_overlay(overlay);
-  if (opts.resume_session) {
-    if (opts.resume_session->consumed.exchange(true) || !opts.resume_session->impl) {
-      throw std::invalid_argument(
-          "ConcolicExplorer::explore: resume_from session was already consumed by a prior resume call");
-    }
-    VA prev_va = opts.resume_session->impl->entry_va();
-    if (opts.entry_va != 0 && opts.entry_va != prev_va) {
-      opts.resume_session->consumed.store(false);
-      throw std::invalid_argument("ConcolicExplorer::explore: entry_va does not match resumed session entry_va");
-    }
-    auto next_sess = std::make_shared<ConcolicSession>();
-    next_sess->impl = std::move(opts.resume_session->impl);
-    next_sess->impl->rebind_host(sleigh_, impl_->block_cache);
-    return next_sess->impl->resume(overlay, opts, next_sess);
-  }
   if (opts.entry_va == 0) {
     throw std::invalid_argument("ConcolicExplorer::explore requires a non-zero entry_va");
   }
+  impl_->sync_overlay(overlay);
   auto sess = std::make_shared<ConcolicSession>();
   sess->impl = std::make_unique<concolic::ExplorerSession>(image_, disasm_, sleigh_, overlay, opts, impl_->block_cache);
   return sess->impl->run(sess);
 }
 
+ConcolicReport ConcolicExplorer::resume(const OverlayMap& overlay, std::shared_ptr<ConcolicSession> session,
+                                        const ConcolicResumeOptions& resume_opts) {
+  if (!session || session->consumed.exchange(true) || !session->impl) {
+    throw std::invalid_argument(
+        "ConcolicExplorer::resume: session is null or was already consumed by a prior resume call");
+  }
+  if (resume_opts.updated_options && resume_opts.updated_options->entry_va != 0 &&
+      resume_opts.updated_options->entry_va != session->impl->entry_va()) {
+    session->consumed.store(false);
+    throw std::invalid_argument("ConcolicExplorer::resume: updated_options.entry_va does not match session entry_va");
+  }
+  impl_->sync_overlay(overlay);
+  auto next_sess = std::make_shared<ConcolicSession>();
+  next_sess->impl = std::move(session->impl);
+  next_sess->impl->rebind_host(sleigh_, impl_->block_cache);
+  return next_sess->impl->resume(overlay, resume_opts, next_sess);
+}
+
 std::vector<ConcolicReport> ConcolicExplorer::explore_batch(const OverlayMap& overlay,
                                                             const std::vector<ConcolicOptions>& batch_opts) {
   for (const auto& opts : batch_opts) {
-    if (opts.entry_va == 0 && !opts.resume_session) {
+    if (opts.entry_va == 0) {
       throw std::invalid_argument("ConcolicExplorer::explore_batch requires non-zero entry_va");
     }
   }
@@ -1728,20 +1732,10 @@ std::vector<ConcolicReport> ConcolicExplorer::explore_batch(const OverlayMap& ov
         while (true) {
           size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
           if (idx >= n) break;
-          if (batch_opts[idx].resume_session) {
-            if (batch_opts[idx].resume_session->consumed.exchange(true) || !batch_opts[idx].resume_session->impl) {
-              throw std::invalid_argument("ConcolicExplorer::explore_batch: resume_from session was already consumed");
-            }
-            auto next_sess = std::make_shared<ConcolicSession>();
-            next_sess->impl = std::move(batch_opts[idx].resume_session->impl);
-            next_sess->impl->rebind_host(worker_sleigh, wcache);
-            out[idx] = next_sess->impl->resume(overlay, batch_opts[idx], next_sess);
-          } else {
-            auto sess = std::make_shared<ConcolicSession>();
-            sess->impl = std::make_unique<concolic::ExplorerSession>(image_, disasm_, worker_sleigh, overlay,
-                                                                     batch_opts[idx], wcache);
-            out[idx] = sess->impl->run(sess);
-          }
+          auto sess = std::make_shared<ConcolicSession>();
+          sess->impl = std::make_unique<concolic::ExplorerSession>(image_, disasm_, worker_sleigh, overlay,
+                                                                   batch_opts[idx], wcache);
+          out[idx] = sess->impl->run(sess);
         }
       } catch (...) {
         std::lock_guard<std::mutex> lk(err_mu);

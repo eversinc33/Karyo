@@ -183,16 +183,14 @@ def main() -> None:
                 dispatcher_stack_value_ranges=[(vm_lo, text_end), (0x80000, text_end - ib)],
             ),
             call_boundary=karyo.CallBoundarySpec(
-                entry_va=p.start_va,
                 entry_end_va=p.end_va,
                 internal_ranges=[(vm_lo, vm_hi)],
                 external_ranges=[(vm_hi, text_end)],
                 noop_vas=[chkstk_hits[0]],
-                custom_symbols=custom_syms,
+                callee_effects=custom_syms,
             ),
             max_nodes=200000,
             max_node_revisits=16,
-            optimize=True,
         )
         for p in vm_protected_pdatas
     ]
@@ -244,16 +242,14 @@ def main() -> None:
                     dispatcher_stack_value_ranges=[(vm_lo, text_end), (0x80000, text_end - ib)],
                 ),
                 call_boundary=karyo.CallBoundarySpec(
-                    entry_va=va,
                     entry_end_va=va + 0x40,
                     internal_ranges=[(vm_lo, vm_hi)],
                     external_ranges=[(vm_hi, text_end)],
                     noop_vas=[chkstk_hits[0]],
-                    custom_symbols=custom_syms,
+                    callee_effects=custom_syms,
                 ),
                 max_nodes=200000,
                 max_node_revisits=16,
-                optimize=True,
             )
             for va in extra_helper_vas
         ]

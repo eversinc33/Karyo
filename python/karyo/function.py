@@ -260,8 +260,6 @@ class Function:
         vpc_expr: Optional[StateExpr] = None,
         arenas: Sequence[MemoryArena] = (),
         overlay: Optional[OverlayMap] = None,
-        resume_from: Optional[ConcolicResult] = None,
-        resume_ir: Optional[LiftedIR] = None,
         **kwargs,
     ) -> ConcolicResult:
         if config is not None:
@@ -282,8 +280,6 @@ class Function:
             if not hasattr(cfg, k):
                 raise TypeError(f"explore_concolic() got an unexpected keyword argument {k!r}")
             setattr(cfg, k, v)
-        return self._project.explore_concolic(
-            cfg, overlay=overlay, resume_from=resume_from, resume_ir=resume_ir
-        )
+        return self._project.explore_concolic(cfg, overlay=overlay)
 
 

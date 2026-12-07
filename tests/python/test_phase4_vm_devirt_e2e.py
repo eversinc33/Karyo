@@ -485,7 +485,6 @@ def test_aurastealer_style_vm_auto_discovery_custom_key_and_vmexit_call(tmp_path
             custom_key_fn=custom_key_fn,
         )
         call_boundary = karyo.CallBoundarySpec(
-            entry_va=0x140001320,
             entry_end_va=0x140001330,
             internal_ranges=[(0x140001000, 0x140001300)],
             external_ranges=[(0x140001300, 0x140001320)],
@@ -497,7 +496,6 @@ def test_aurastealer_style_vm_auto_discovery_custom_key_and_vmexit_call(tmp_path
                 arenas=[karyo.MemoryArena("vmctx", 0x140003000, 0x80)],
                 node_key=node_key,
                 call_boundary=call_boundary,
-                optimize=True,
             ),
             overlay=ov,
         )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Iterable, Sequence, Union
+from typing import Any, Callable, Iterable, Sequence, Tuple, Union
 
 
 @dataclass(frozen=True)
@@ -11,9 +11,24 @@ class PassSpec:
     """Descriptor for an LLVM or Karyo helper pass."""
 
     name: str
+    params: Tuple[Tuple[str, Any], ...] = ()
+
+    def with_params(self, **kwargs: Any) -> PassSpec:
+        merged = dict(self.params)
+        merged.update(kwargs)
+        return PassSpec(self.name, tuple(merged.items()))
+
+    def __call__(self, **kwargs: Any) -> PassSpec:
+        return self.with_params(**kwargs)
 
     def to_pipeline_token(self) -> str:
-        return self.name
+        if not self.params:
+            return self.name
+        parts = []
+        for k, v in self.params:
+            val_str = ("1" if v else "0") if isinstance(v, bool) else str(v)
+            parts.append(f"{k}={val_str}")
+        return f"{self.name}<{';'.join(parts)}>"
 
 
 @dataclass(frozen=True)

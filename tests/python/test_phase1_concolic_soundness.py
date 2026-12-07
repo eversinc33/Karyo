@@ -36,7 +36,7 @@ def test_symbolic_ret_does_not_treat_as_call_or_resume_past_ret(tmp_path: Path) 
     cfg = ConcolicConfig(
         entry_va=0x140001000,
         num_args=1,
-        speculative_indirect_tail_calls=False,
+        call_boundary=CallBoundarySpec(speculative_indirect_tail_calls=False),
     )
     res = proj.explore_concolic(cfg)
     assert res.ir.verify()[0]
@@ -49,15 +49,14 @@ def test_symbolic_ret_does_not_treat_as_call_or_resume_past_ret(tmp_path: Path) 
     cfg_res = ConcolicConfig(
         entry_va=0x140001000,
         num_args=1,
-        speculative_indirect_tail_calls=False,
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x140001000, 0x140001020)],
             external_ranges=[(0x140001100, 0x140001200)],
-            custom_symbols={0x140001100: CallEffect(symbol_name="ext_ret_tgt", arity=0)},
+            callee_effects={0x140001100: CallEffect(symbol_name="ext_ret_tgt", arity=0)},
+            speculative_indirect_tail_calls=False,
         ),
-        site_targets={site.site_id: [0x140001100]},
     )
-    res2 = proj.explore_concolic(cfg_res, resume_from=res)
+    res2 = res.resume(config=cfg_res, site_targets={site.site_id: [0x140001100]})
     ok, err = res2.ir.verify()
     assert ok, err
     assert "@ext_ret_tgt" in res2.ir.text
@@ -88,7 +87,7 @@ cfg = karyo.ConcolicConfig(entry_va=0x140001000, num_args=1)
 res = proj.explore_concolic(cfg)
 assert len(res.jump_indirect_sites) == 1, res.jump_indirect_sites
 sid = res.jump_indirect_sites[0].site_id
-res2 = proj.explore_concolic(cfg, resume_from=res, site_targets={{sid: [0xDEADBEEF]}})
+res2 = res.resume(site_targets={{sid: [0xDEADBEEF]}})
 ok, err = res2.ir.verify()
 assert ok, err
 """
@@ -143,7 +142,7 @@ def test_open_indirect_call_switch_preserves_call_next_va(tmp_path: Path) -> Non
     cb_spec = CallBoundarySpec(
         internal_ranges=[(0x140001000, 0x140001040)],
         external_ranges=[(0x140001100, 0x140001200)],
-        custom_symbols={
+        callee_effects={
             0x140001100: CallEffect(symbol_name="ext_halt", arity=0, is_noreturn=True),
             0x140001140: CallEffect(symbol_name="ext_resume", arity=0),
         },
@@ -168,11 +167,10 @@ def test_open_indirect_call_switch_preserves_call_next_va(tmp_path: Path) -> Non
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x140001000, 0x140001040)],
             external_ranges=[(0x140001100, 0x140001200)],
-            custom_symbols=cb_spec.custom_symbols,
+            callee_effects=cb_spec.callee_effects,
         ),
-        site_targets={def_site.site_id: [0x140001140]},
     )
-    res2 = proj.explore_concolic(cfg2, resume_from=res1)
+    res2 = res1.resume(config=cfg2, site_targets={def_site.site_id: [0x140001140]})
     ok, err = res2.ir.verify()
     assert ok, err
     assert "@ext_resume" in res2.ir.text
@@ -302,7 +300,7 @@ def test_x86_second_auto_call_and_folded_indirect_call_preserve_stdcall(tmp_path
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x401000, 0x401040)],
             external_ranges=[(0x401100, 0x401200)],
-            custom_symbols={
+            callee_effects={
                 0x401100: CallEffect(symbol_name="ext_std2", arity=2, calling_conv="stdcall", stdcall_pop_bytes=8)
             },
             site_effects={
@@ -346,7 +344,7 @@ def test_x86_second_auto_call_and_folded_indirect_call_preserve_stdcall(tmp_path
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x401000, 0x401040)],
             external_ranges=[(0x401100, 0x401200)],
-            custom_symbols={
+            callee_effects={
                 0x401100: CallEffect(symbol_name="ext_folded_std", arity=2, calling_conv="stdcall", stdcall_pop_bytes=8)
             },
         ),
@@ -379,7 +377,7 @@ def test_x86_second_auto_call_and_folded_indirect_call_preserve_stdcall(tmp_path
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x401000, 0x401040)],
             external_ranges=[(0x401100, 0x401200)],
-            custom_symbols={
+            callee_effects={
                 0x401100: CallEffect(symbol_name="ext_i64", arity=0, ret_bits=64, preserved_regs=["EDX"])
             },
         ),
@@ -422,7 +420,7 @@ def test_finite_targets_keeps_sentinel_exit_and_expand_classifies_external(tmp_p
             entry_va=0x140001000,
             num_args=1,
             resolve_indirect_finite_domain=True,
-            speculative_indirect_tail_calls=False,
+            call_boundary=CallBoundarySpec(speculative_indirect_tail_calls=False),
         )
     )
     ok_a, err_a = res_a.ir.verify()
@@ -443,7 +441,7 @@ def test_finite_targets_keeps_sentinel_exit_and_expand_classifies_external(tmp_p
     cfg_b0 = ConcolicConfig(
         entry_va=0x140001000,
         num_args=1,
-        speculative_indirect_tail_calls=False,
+        call_boundary=CallBoundarySpec(speculative_indirect_tail_calls=False),
     )
     res_b0 = proj_b.explore_concolic(cfg_b0)
     assert len(res_b0.jump_indirect_sites) == 1
@@ -452,15 +450,14 @@ def test_finite_targets_keeps_sentinel_exit_and_expand_classifies_external(tmp_p
     cfg_b1 = ConcolicConfig(
         entry_va=0x140001000,
         num_args=1,
-        speculative_indirect_tail_calls=False,
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x140001000, 0x140001020)],
             external_ranges=[(0x140001100, 0x140001200)],
-            custom_symbols={0x140001100: CallEffect(symbol_name="ext_jmp_tgt", arity=1)},
+            callee_effects={0x140001100: CallEffect(symbol_name="ext_jmp_tgt", arity=1)},
+            speculative_indirect_tail_calls=False,
         ),
-        site_targets={sid_b: [0x140001100]},
     )
-    res_b1 = proj_b.explore_concolic(cfg_b1, resume_from=res_b0)
+    res_b1 = res_b0.resume(config=cfg_b1, site_targets={sid_b: [0x140001100]})
     ok_b, err_b = res_b1.ir.verify()
     assert ok_b, err_b
     assert res_b1.external_calls >= 1, res_b1.ir.text
@@ -502,7 +499,6 @@ def test_multi_hop_cycle_keeps_fswdef_open_and_dynamic_stack_store_dirty(tmp_pat
         entry_va=0x140001000,
         num_args=1,
         symbolic_regs=["RCX"],
-        optimize=True,
         resolve_indirect_finite_domain=False,
         node_key=NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001100)]),
     )
@@ -510,7 +506,7 @@ def test_multi_hop_cycle_keeps_fswdef_open_and_dynamic_stack_store_dirty(tmp_pat
     assert len(r0.jump_indirect_sites) == 1
     s0 = r0.jump_indirect_sites[0]
 
-    r1 = proj_a.explore_concolic(cfg_a, resume_from=r0, resume_ir=r0.ir, site_targets={s0.site_id: [0x140001080]})
+    r1 = r0.resume(resume_ir=r0.ir, site_targets={s0.site_id: [0x140001080]})
     assert r1.merge_widens == r0.merge_widens, f"Expected zero re-widening on 2-hop backedge: r0={r0}, r1={r1}"
     assert len(r1.jump_indirect_sites) == 1, (
         f"2-hop cycle (body1 -> body2 -> loop_hdr) prematurely sealed exit switch:\n{r1.ir.text}"
@@ -526,7 +522,7 @@ def test_multi_hop_cycle_keeps_fswdef_open_and_dynamic_stack_store_dirty(tmp_pat
     )
     assert 0x1400010C0 in exit_targets, f"Expected loop exit 0x1400010C0, got {exit_targets}\n{r1.ir.text}"
 
-    r2 = proj_a.explore_concolic(cfg_a, resume_from=r1, resume_ir=r1.ir, site_targets={s1.site_id: exit_targets})
+    r2 = r1.resume(resume_ir=r1.ir, site_targets={s1.site_id: exit_targets})
     assert len(r2.jump_indirect_sites) == 0
     assert r2.vm_exits >= 1
 
@@ -569,11 +565,11 @@ def test_multi_hop_cycle_keeps_fswdef_open_and_dynamic_stack_store_dirty(tmp_pat
         stack_base=stack_base,
         stack_top=stack_top,
         num_args=1,
-        optimize=False,
+        opt_level="none",
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x401000, 0x401040)],
             external_ranges=[(0x401100, 0x401200)],
-            custom_symbols={0x401100: CallEffect(symbol_name="ext_use_buf", arity=1)},
+            callee_effects={0x401100: CallEffect(symbol_name="ext_use_buf", arity=1)},
         ),
     )
     res_b = proj_b.explore_concolic(cfg_b)
@@ -612,7 +608,6 @@ def test_post_opt_neg_bias_rejects_oob_dmax_and_compact_stack_large_neg_offset(t
         symbolic_caller_stack_args=True,
         arenas=[karyo.MemoryArena("small_buf", 0x403030, 0x40)],
         attach_dynamic_arena_accesses=True,
-        optimize=True,
         opt_pipeline="default<O2>",
         call_boundary=CallBoundarySpec(internal_ranges=[(0x401000, 0x401040)]),
     )
@@ -661,7 +656,6 @@ def test_post_opt_neg_bias_rejects_oob_dmax_and_compact_stack_large_neg_offset(t
         num_args=1,
         symbolic_caller_stack_args=True,
         attach_dynamic_arena_accesses=True,
-        optimize=True,
         opt_pipeline="default<O2>",
         call_boundary=CallBoundarySpec(internal_ranges=[(0x401000, 0x401060)]),
     )

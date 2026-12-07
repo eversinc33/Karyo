@@ -288,7 +288,7 @@ def test_native_llvm_newpm_nested_pipeline(tmp_path: Path) -> None:
     code = bytes([0x48, 0x8D, 0x41, 0x05, 0xC3])  # lea rax, [rcx+5]; ret
     proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code, tmp_path / "newpm_ws")
     fn = proj.func(0x140001000)
-    ir = fn.lift(opt_pipeline="module(stack_promote,function(mem2reg,instcombine<no-verify-fixpoint>,dce),mba_simplify)")
+    ir = fn.lift(opt_pipeline="module(stack_promote,function(mem2reg,instcombine<max-iterations=4>,dce),mba_simplify)")
     ok, err = ir.verify()
     assert ok, err
     assert "add i64 %rcx, 5" in ir.text

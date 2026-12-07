@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 if TYPE_CHECKING:
     from .ir import LiftedIR
     from .overlay import OverlayMap
+    from .project import Project
 
 from ._native_loader import _native
 
@@ -357,19 +358,20 @@ class CallEffect:
 
 @dataclass
 class CallBoundarySpec:
-    entry_va: int = 0
     entry_end_va: int = 0
     internal_ranges: Sequence[tuple[int, int]] = ()
     external_ranges: Sequence[tuple[int, int]] = ()
     auto_inline_max_insns: int = 0
     noop_vas: Sequence[int] = ()
     noreturn_vas: Sequence[int] = ()
-    custom_symbols: Dict[int, tuple[str, int] | tuple[str, int, int] | CallEffect] = field(
+    callee_effects: Dict[int, Union[CallEffect, tuple[str, int], tuple[str, int, int]]] = field(
         default_factory=dict
     )
     site_effects: Dict[int, CallEffect] = field(default_factory=dict)
     force_succ: Dict[int, int | Sequence[int]] = field(default_factory=dict)
     stack_out_param_sync_bytes: int = 32
+    auto_noop_security_cookie: bool = True
+    speculative_indirect_tail_calls: bool = True
     custom_call_fn: Optional[
         Callable[
             [ConcolicStateProxy, int],
@@ -378,27 +380,24 @@ class CallBoundarySpec:
     ] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        effect_by_va: Dict[int, Dict[str, Any]] = {}
-        plain_syms: Dict[int, tuple[str, int] | tuple[str, int, int]] = {}
-        for k, v in self.custom_symbols.items():
+        callee_effects_dict: Dict[int, Dict[str, Any]] = {}
+        for k, v in self.callee_effects.items():
             if isinstance(v, CallEffect):
-                effect_by_va[int(k)] = v.to_dict()
+                eff_dict = v.to_dict()
             elif len(v) >= 3:
-                plain_syms[int(k)] = (str(v[0]), int(v[1]), int(v[2]))
+                eff_dict = CallEffect(
+                    symbol_name=str(v[0]), arity=int(v[1]), stdcall_pop_bytes=int(v[2])
+                ).to_dict()
             else:
-                plain_syms[int(k)] = (str(v[0]), int(v[1]))
+                eff_dict = CallEffect(symbol_name=str(v[0]), arity=int(v[1])).to_dict()
+            callee_effects_dict[int(k)] = eff_dict
 
         wrapped_call_fn = None
-        if self.custom_call_fn is not None or effect_by_va:
+        if self.custom_call_fn is not None:
             fn = self.custom_call_fn
 
             def _wrap_call(cap: Any, target_va: int) -> Any:
-                tva = int(target_va)
-                if tva in effect_by_va:
-                    return effect_by_va[tva]
-                if fn is None:
-                    return None
-                res = fn(ConcolicStateProxy(cap), tva)
+                res = fn(ConcolicStateProxy(cap), int(target_va))
                 if isinstance(res, CallEffect):
                     return res.to_dict()
                 return res
@@ -406,14 +405,13 @@ class CallBoundarySpec:
             wrapped_call_fn = _wrap_call
 
         return {
-            "entry_va": int(self.entry_va),
             "entry_end_va": int(self.entry_end_va),
             "internal_ranges": [(int(lo), int(hi)) for lo, hi in self.internal_ranges],
             "external_ranges": [(int(lo), int(hi)) for lo, hi in self.external_ranges],
             "auto_inline_max_insns": int(self.auto_inline_max_insns),
             "noop_vas": [int(v) for v in self.noop_vas],
             "noreturn_vas": [int(v) for v in self.noreturn_vas],
-            "custom_symbols": plain_syms,
+            "callee_effects": callee_effects_dict,
             "site_effects": {int(k): v.to_dict() for k, v in self.site_effects.items()},
             "force_succ": {
                 int(k): (
@@ -422,6 +420,8 @@ class CallBoundarySpec:
                 for k, v in self.force_succ.items()
             },
             "stack_out_param_sync_bytes": int(self.stack_out_param_sync_bytes),
+            "auto_noop_security_cookie": bool(self.auto_noop_security_cookie),
+            "speculative_indirect_tail_calls": bool(self.speculative_indirect_tail_calls),
             "custom_call_fn": wrapped_call_fn,
         }
 
@@ -438,11 +438,9 @@ class ConcolicConfig:
     initial_regs: Dict[str, int] = field(default_factory=dict)
     symbolic_regs: Sequence[str] = ()
     initial_reg_policy: str = "symbolic"  # "symbolic" | "zero"
-    symbolic_non_arg_regs: Optional[bool] = None
     num_args: int = 4
     symbolic_caller_stack_args: bool = True
     writable_image: str = "file"  # "file" | "unknown"
-    writable_image_unknown: Optional[bool] = None
     symbolic_store_invalidates_writable: bool = False
     symbolic_store_invalidates_stack: bool = True
     arenas: Sequence[MemoryArena] = ()
@@ -452,7 +450,6 @@ class ConcolicConfig:
     max_node_revisits: int = 16
     max_node_splits: int = 64
     max_concrete_loop_iters: int = 2048
-    optimize: bool = True
     opt_level: str = "full"  # "full" | "regs_only" | "none"
     opt_pipeline: str = ""
     run_cobra_mba: bool = False
@@ -463,17 +460,10 @@ class ConcolicConfig:
     z3_indirect_timeout_ms: int = 1500
     z3_indirect_max_blocks: int = 128
     recover_rsp_on_resume: bool = True
-    auto_noop_security_cookie: bool = True
-    speculative_indirect_tail_calls: bool = True
     attach_dynamic_arena_accesses: bool = True
-    resume_from: Optional["ConcolicResult"] = None
-    site_targets: Dict[Union[int, str], Sequence[int]] = field(default_factory=dict)
-    prune_dead_sites: Sequence[int] = ()
 
     def to_dict(self) -> Dict[str, Any]:
-        if self.symbolic_non_arg_regs is not None:
-            sym_non_arg = bool(self.symbolic_non_arg_regs)
-        elif self.initial_reg_policy == "symbolic":
+        if self.initial_reg_policy == "symbolic":
             sym_non_arg = True
         elif self.initial_reg_policy == "zero":
             sym_non_arg = False
@@ -482,15 +472,18 @@ class ConcolicConfig:
                 f"ConcolicConfig.initial_reg_policy must be 'symbolic' or 'zero', got {self.initial_reg_policy!r}"
             )
 
-        if self.writable_image_unknown is not None:
-            wr_unk = bool(self.writable_image_unknown)
-        elif self.writable_image == "unknown":
+        if self.writable_image == "unknown":
             wr_unk = True
         elif self.writable_image == "file":
             wr_unk = False
         else:
             raise ValueError(
                 f"ConcolicConfig.writable_image must be 'file' or 'unknown', got {self.writable_image!r}"
+            )
+
+        if self.opt_level not in ("full", "regs_only", "none"):
+            raise ValueError(
+                f"ConcolicConfig.opt_level must be 'full', 'regs_only', or 'none', got {self.opt_level!r}"
             )
 
         return {
@@ -516,7 +509,6 @@ class ConcolicConfig:
             "max_node_revisits": self.max_node_revisits,
             "max_node_splits": self.max_node_splits,
             "max_concrete_loop_iters": self.max_concrete_loop_iters,
-            "optimize": self.optimize,
             "opt_level": self.opt_level,
             "opt_pipeline": self.opt_pipeline,
             "run_cobra_mba": self.run_cobra_mba,
@@ -527,17 +519,7 @@ class ConcolicConfig:
             "z3_indirect_timeout_ms": int(self.z3_indirect_timeout_ms),
             "z3_indirect_max_blocks": int(self.z3_indirect_max_blocks),
             "recover_rsp_on_resume": bool(self.recover_rsp_on_resume),
-            "auto_noop_security_cookie": bool(self.auto_noop_security_cookie),
-            "speculative_indirect_tail_calls": bool(self.speculative_indirect_tail_calls),
             "attach_dynamic_arena_accesses": bool(self.attach_dynamic_arena_accesses),
-            "resume_session": self.resume_from._session if self.resume_from is not None else None,
-            "resume_module": (
-                self.resume_from.ir._handle
-                if (self.resume_from is not None and self.resume_from.ir is not None)
-                else None
-            ),
-            "site_targets": {k: [int(x) for x in v] for k, v in self.site_targets.items()},
-            "prune_dead_sites": [int(x) for x in self.prune_dead_sites],
         }
 
 
@@ -585,6 +567,55 @@ class ConcolicRetSite:
     target_expr_preview: str
 
 
+class ConcolicSession:
+    """Live incremental concolic exploration session handle supporting single-shot `resume()`."""
+
+    def __init__(
+        self,
+        handle: Any,
+        *,
+        project: "Project",
+        config: ConcolicConfig,
+        va: int,
+        default_ir: Optional["LiftedIR"] = None,
+    ):
+        self._handle = handle
+        self._project = project
+        self._config = config
+        self._va = va
+        self._default_ir = default_ir
+        self._consumed = False
+
+    @property
+    def consumed(self) -> bool:
+        return self._consumed
+
+    def resume(
+        self,
+        *,
+        config: Optional[ConcolicConfig] = None,
+        resume_ir: Optional["LiftedIR"] = None,
+        site_targets: Optional[Dict[Union[int, str], Sequence[int]]] = None,
+        prune_dead_sites: Optional[Iterable[int]] = None,
+        overlay: Optional["OverlayMap"] = None,
+    ) -> "ConcolicResult":
+        if self._consumed:
+            raise ValueError("ConcolicSession has already been consumed by a prior resume()")
+        eff_cfg = config if config is not None else self._config
+        eff_ir = resume_ir if resume_ir is not None else self._default_ir
+        res = self._project._resume_concolic(
+            self._handle,
+            config=eff_cfg,
+            va=eff_cfg.entry_va or self._va,
+            resume_ir=eff_ir,
+            site_targets=site_targets,
+            prune_dead_sites=prune_dead_sites,
+            overlay=overlay,
+        )
+        self._consumed = True
+        return res
+
+
 @dataclass(frozen=True)
 class ConcolicResult:
     ir: LiftedIR
@@ -607,7 +638,26 @@ class ConcolicResult:
     jump_indirect_sites: Tuple[JumpIndirectSiteInfo, ...] = ()
     ret_sites: Tuple[ConcolicRetSite, ...] = ()
     resolved_indirect: Dict[int, List[int]] = field(default_factory=dict)
-    _session: Any = field(default=None, repr=False, compare=False)
+    session: Optional[ConcolicSession] = field(default=None, repr=False, compare=False)
+
+    def resume(
+        self,
+        *,
+        config: Optional[ConcolicConfig] = None,
+        resume_ir: Optional["LiftedIR"] = None,
+        site_targets: Optional[Dict[Union[int, str], Sequence[int]]] = None,
+        prune_dead_sites: Optional[Iterable[int]] = None,
+        overlay: Optional["OverlayMap"] = None,
+    ) -> "ConcolicResult":
+        if self.session is None:
+            raise ValueError("ConcolicResult does not carry an active ConcolicSession")
+        return self.session.resume(
+            config=config,
+            resume_ir=resume_ir,
+            site_targets=site_targets,
+            prune_dead_sites=prune_dead_sites,
+            overlay=overlay,
+        )
 
 
 class ConcolicStateProxy:
@@ -825,6 +875,8 @@ class IRInstruction:
     text: str
     operands: Tuple[IRValue, ...]
     ir_version: Optional[int] = None
+    predicate: Optional[str] = None
+    flags: Tuple[str, ...] = ()
 
     def is_karyo_indirect_br(self) -> bool:
         """True if this instruction is an `indirectbr` or a `@karyo.jump_indirect` call."""
@@ -849,6 +901,8 @@ class IRInstruction:
             text=str(d.get("text", "")),
             operands=tuple(IRValue.from_dict(op) for op in d.get("operands", [])),
             ir_version=ir_version,
+            predicate=str(d["predicate"]) if d.get("predicate") is not None else None,
+            flags=tuple(str(f) for f in d.get("flags", ())),
         )
 
 

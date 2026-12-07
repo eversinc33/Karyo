@@ -125,7 +125,7 @@ void ConcolicPostOptimizer::run_full() {
   // `addrspace(1)` accesses exist AND an arena address constant survives in the IR (e.g.
   // `lea rdi, [rsp]` before `rep stosb` or indexed stack buffer arithmetic).
   std::vector<bool> anchor_arena(ctx_.arenas.size(), false);
-  if (ctx_.opts.attach_dynamic_arena_accesses && !ctx_.arenas.empty()) {
+  if (ctx_.opts.post_opt.attach_dynamic_arena_accesses && !ctx_.arenas.empty()) {
     anchor_arena = find_arenas_needing_anchor(*fn_, ctx_.arenas, ptr_bits_, /*stores_only=*/false);
   }
 
@@ -158,7 +158,7 @@ void ConcolicPostOptimizer::run_full() {
   attach_induction_loops_to_subbuffers(sub_bufs);
   bool stk_dyn_used = false;
   uint64_t stk_min_dyn_off = UINT64_MAX;
-  if (ctx_.opts.attach_dynamic_arena_accesses) {
+  if (ctx_.opts.post_opt.attach_dynamic_arena_accesses) {
     std::tie(stk_dyn_used, stk_min_dyn_off) = attach_dynamic_accesses_to_arenas(sub_bufs);
   }
   for (const llvm::WeakVH& vh : keep_calls) {
@@ -190,7 +190,7 @@ void ConcolicPostOptimizer::run_full() {
   std::string r2 =
       "sroa,early-cse,gvn,partial_reg_cleanup,instcombine,mba_simplify,branch_cond_prop,finite_set_prop,"
       "simplifycfg,dse,adce,simplifycfg";
-  if (ctx_.opts.run_cobra_mba) {
+  if (ctx_.opts.post_opt.run_cobra_mba) {
     r2 += ",cobra_mba,instcombine";
   }
   ctx_.lm.run_passes(r2, &fold_ov);
@@ -200,12 +200,12 @@ void ConcolicPostOptimizer::run_full() {
   // Remap external-call stack sync helpers & materialize compact local stack frame if needed.
   remap_ext_stack_helpers_and_frame();
 
-  // Round 3: Collapse split 32/64-bit PHIs + full LLVM O3 (or custom `opt_pipeline`) +
+  // Round 3: Collapse split 32/64-bit PHIs + full LLVM O3 (or custom `post_opt.pipeline`) +
   // byte-granular scalarization/forwarding for any misaligned overlapping non-escaping allocas.
   const std::string round3_pipe =
-      ctx_.opts.opt_pipeline.empty()
+      ctx_.opts.post_opt.pipeline.empty()
           ? "cleanup_split_phis,default<O3>,mba_simplify,branch_cond_prop,finite_set_prop,adce"
-          : ctx_.opts.opt_pipeline;
+          : ctx_.opts.post_opt.pipeline;
   ctx_.lm.run_passes(round3_pipe, &fold_ov);
   bool byte_changed = (passes::scalarize_small_byte_allocas(*mod_) > 0);
   byte_changed |= (passes::forward_alloca_loads(*mod_) > 0);

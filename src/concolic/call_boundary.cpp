@@ -426,7 +426,7 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
   if (!has_target) return TargetKind::IndirectCall;
   if (target == opts_.sentinel_va) return TargetKind::SentinelExit;
   if (opts_.call_boundary.noop_vas.contains(target)) return TargetKind::NoopHelper;
-  VA entry_lo = opts_.call_boundary.entry_va ? opts_.call_boundary.entry_va : opts_.entry_va;
+  VA entry_lo = opts_.entry_va;
 
   auto fill_fallback_symbol = [&](CallEffect& eff) {
     if (!eff.symbol_name.empty()) return;
@@ -439,9 +439,9 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
     eff.symbol_name = ss.str();
   };
 
-  StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
-                     opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
-                     opts_.symbolic_store_invalidates_writable, site_pc);
+  StateViewImpl view(st, overlay_, reg_by_name_, opts_.teb_base, opts_.memory.writable_image_unknown,
+                     opts_.memory.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
+                     opts_.memory.symbolic_store_invalidates_writable, site_pc);
   if (site_pc != 0) {
     if (auto sit = opts_.call_boundary.site_effects.find(site_pc); sit != opts_.call_boundary.site_effects.end()) {
       out_eff = sit->second;
@@ -454,24 +454,19 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
       return TargetKind::ExternalCall;
     }
   }
-  if (auto cit = opts_.call_boundary.custom_symbols.find(target); cit != opts_.call_boundary.custom_symbols.end()) {
-    out_eff.symbol_name = cit->second.first;
-    out_eff.arity = cit->second.second;
-    if (arch_ == Arch::X86) {
-      if (auto pit = opts_.call_boundary.custom_stdcall_pops.find(target);
-          pit != opts_.call_boundary.custom_stdcall_pops.end()) {
-        out_eff.stdcall_pop_bytes = pit->second;
-      } else {
-        out_eff.stdcall_pop_bytes = win32_stdcall_pop_bytes(out_eff.symbol_name);
-      }
+  if (auto cit = opts_.call_boundary.callee_effects.find(target); cit != opts_.call_boundary.callee_effects.end()) {
+    out_eff = cit->second;
+    fill_fallback_symbol(out_eff);
+    if (arch_ == Arch::X86 && out_eff.stdcall_pop_bytes == 0 && out_eff.calling_conv == X86CallingConv::Auto) {
+      out_eff.stdcall_pop_bytes = win32_stdcall_pop_bytes(out_eff.symbol_name);
     }
     if (opts_.call_boundary.noreturn_vas.contains(target)) out_eff.is_noreturn = true;
-    if (!out_eff.symbol_name.empty()) auto_bound_syms_[out_eff.symbol_name] = target;
+    auto_bound_syms_[out_eff.symbol_name] = target;
     return TargetKind::ExternalCall;
   }
 
-  if (opts_.auto_noop_security_cookie && target != entry_lo && !opts_.call_boundary.noreturn_vas.contains(target) &&
-      is_security_check_cookie(target)) {
+  if (opts_.call_boundary.auto_noop_security_cookie && target != entry_lo &&
+      !opts_.call_boundary.noreturn_vas.contains(target) && is_security_check_cookie(target)) {
     return TargetKind::NoopHelper;
   }
 
@@ -482,17 +477,6 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
       if (arch_ == Arch::X86 && out_eff.stdcall_pop_bytes == 0) {
         out_eff.stdcall_pop_bytes = win32_stdcall_pop_bytes(out_eff.symbol_name);
       }
-      if (opts_.call_boundary.noreturn_vas.contains(target)) out_eff.is_noreturn = true;
-      auto_bound_syms_[out_eff.symbol_name] = target;
-      return TargetKind::ExternalCall;
-    }
-  }
-  if (opts_.call_boundary.custom_call_fn) {
-    if (auto custom = opts_.call_boundary.custom_call_fn(view, target)) {
-      out_eff.symbol_name = custom->first;
-      out_eff.arity = custom->second;
-      fill_fallback_symbol(out_eff);
-      if (arch_ == Arch::X86) out_eff.stdcall_pop_bytes = win32_stdcall_pop_bytes(out_eff.symbol_name);
       if (opts_.call_boundary.noreturn_vas.contains(target)) out_eff.is_noreturn = true;
       auto_bound_syms_[out_eff.symbol_name] = target;
       return TargetKind::ExternalCall;
@@ -1101,10 +1085,9 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
         }
       }
       bool in_disp = in_va_ranges(nk.addr, opts_.node_key.dispatcher_ranges);
-      if (is_call ||
-          (opts_.speculative_indirect_tail_calls && !in_disp && read_reg_u64(s.st, sp_reg_name_).has_value())) {
-        // Check per-site indirect call overrides (`site_effects` or `custom_call_effect_fn`/`custom_call_fn` with
-        // target=0).
+      if (is_call || (opts_.call_boundary.speculative_indirect_tail_calls && !in_disp &&
+                      read_reg_u64(s.st, sp_reg_name_).has_value())) {
+        // Check per-site indirect call overrides (`site_effects` or `custom_call_effect_fn` with target=0).
         std::optional<CallEffect> site_eff;
         if (is_call) {
           if (auto sit = opts_.call_boundary.site_effects.find(site_pc);
@@ -1113,21 +1096,11 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
           } else if (auto sit2 = opts_.call_boundary.site_effects.find(nk.addr);
                      sit2 != opts_.call_boundary.site_effects.end()) {
             site_eff = sit2->second;
-          } else if (opts_.call_boundary.custom_call_effect_fn || opts_.call_boundary.custom_call_fn) {
-            StateViewImpl view(s.st, overlay_, reg_by_name_, opts_.teb_base, opts_.writable_image_unknown,
-                               opts_.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
-                               opts_.symbolic_store_invalidates_writable, site_pc);
-            if (opts_.call_boundary.custom_call_effect_fn) {
-              site_eff = opts_.call_boundary.custom_call_effect_fn(view, 0);
-            } else if (opts_.call_boundary.custom_call_fn) {
-              if (auto custom = opts_.call_boundary.custom_call_fn(view, 0)) {
-                CallEffect ce;
-                ce.symbol_name = custom->first;
-                ce.arity = custom->second;
-                if (arch_ == Arch::X86) ce.stdcall_pop_bytes = win32_stdcall_pop_bytes(ce.symbol_name);
-                site_eff = std::move(ce);
-              }
-            }
+          } else if (opts_.call_boundary.custom_call_effect_fn) {
+            StateViewImpl view(s.st, overlay_, reg_by_name_, opts_.teb_base, opts_.memory.writable_image_unknown,
+                               opts_.memory.symbolic_store_invalidates_writable ? &arenas_ : nullptr,
+                               opts_.memory.symbolic_store_invalidates_writable, site_pc);
+            site_eff = opts_.call_boundary.custom_call_effect_fn(view, 0);
           }
           if (site_eff && !site_eff->symbol_name.empty()) {
             if (arch_ == Arch::X86 && site_eff->stdcall_pop_bytes == 0 &&

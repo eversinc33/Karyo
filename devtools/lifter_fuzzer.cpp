@@ -1672,8 +1672,8 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
       ConcolicOptions copts;
       copts.entry_va = entry_va;
       copts.func_name = "fuzz_fn";
-      copts.optimize = true;
-      copts.max_nodes = 256;
+      copts.post_opt.level = ConcolicOptLevel::Full;
+      copts.budgets.max_nodes = 256;
       if (arch == Arch::X86_64) {
         copts.num_args = 4;
         copts.symbolic_regs = {"RCX", "RDX", "R8", "R9"};

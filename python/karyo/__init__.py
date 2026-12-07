@@ -2,7 +2,7 @@
 
 from .experiment import Experiment
 from .function import Function
-from .ir import LiftedIR
+from .ir import IRGraph, IRTransaction, LiftedIR
 from .overlay import OverlayMap
 from .project import (
     Project,
@@ -23,6 +23,7 @@ from .types import (
     ConcolicPlace,
     ConcolicRetSite,
     ConcolicResult,
+    ConcolicSession,
     ConcolicStateProxy,
     ConcolicUnresolvedSite,
     DifferentialTestResult,
@@ -61,6 +62,7 @@ __all__ = [
     "ConcolicPlace",
     "ConcolicRetSite",
     "ConcolicResult",
+    "ConcolicSession",
     "ConcolicStateProxy",
     "ConcolicUnresolvedSite",
     "DifferentialTestResult",
@@ -73,8 +75,10 @@ __all__ = [
     "IndirectResolveResult",
     "InputCase",
     "IRBasicBlock",
+    "IRGraph",
     "IRInstruction",
     "IRMetrics",
+    "IRTransaction",
     "IRValue",
     "JumpIndirectSiteInfo",
     "LiftedIR",

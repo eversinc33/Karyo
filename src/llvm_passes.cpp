@@ -80,7 +80,6 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
 
     auto is_module_level = [&](const std::string& tok) -> bool {
       if (is_karyo_pass_name(tok)) return true;
-      if (tok.starts_with("default<")) return true;  // KARYO-ALLOW: LLVM pipeline prefix
       llvm::FunctionPassManager probe_fpm;
       if (auto err = PB.parsePassPipeline(probe_fpm, tok)) {
         llvm::consumeError(std::move(err));

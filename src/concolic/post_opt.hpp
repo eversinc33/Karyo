@@ -39,7 +39,7 @@ struct PostOptContext {
   std::vector<ConcolicUnresolvedSite>& unresolved_sites;
 };
 
-/// Standalone post-exploration IR lowering & optimization pipeline (`regs_only` and 3-round `full`).
+/// Standalone post-exploration IR lowering & optimization pipeline (`RegsOnly` and 3-round `Full`).
 class ConcolicPostOptimizer {
  public:
   explicit ConcolicPostOptimizer(PostOptContext ctx);
@@ -48,7 +48,7 @@ class ConcolicPostOptimizer {
   void run_regs_only();
 
   /// Runs the full 3-round SROA, arena/sub-buffer attachment, overlay folding, stack frame
-  /// remapping, and Round-3 (`O3` or `opts.opt_pipeline`) optimization pipeline.
+  /// remapping, and Round-3 (`O3` or `opts.post_opt.pipeline`) optimization pipeline.
   void run_full();
 
  private:

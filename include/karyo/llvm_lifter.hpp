@@ -4,11 +4,14 @@
 #include <karyo/sleigh_engine.hpp>
 #include <karyo/types.hpp>
 
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace llvm {
@@ -42,6 +45,7 @@ struct IRValueInfo {
   std::optional<uint32_t> addrspace;
   bool is_const = false;
   std::optional<uint64_t> const_int;
+  std::optional<std::string> const_int_hex;
   bool is_arg = false;
   bool is_inst = false;
   std::optional<uint32_t> def_bb_index;
@@ -59,6 +63,8 @@ struct IRInstructionInfo {
   std::optional<uint32_t> addrspace;
   std::optional<VA> va;
   std::optional<std::string> callee;
+  std::optional<std::string> predicate;
+  std::vector<std::string> flags;
   uint32_t num_uses = 0;
   std::string text;
   std::vector<IRValueInfo> operands;
@@ -71,6 +77,30 @@ struct IRBasicBlockInfo {
   std::vector<std::string> preds;
   std::vector<std::string> succs;
   std::vector<IRInstructionInfo> insts;
+};
+
+enum class IRTransactionOpKind : uint8_t {
+  ReplaceConst = 0,
+  FoldICmp = 1,
+  ReplaceSymbolAddr = 2,
+  FoldBranch = 3,
+  RedirectBranch = 4,
+  ReplaceIndirectBr = 5,
+  PruneSwitchDefault = 6,
+  EraseIfDead = 7,
+};
+
+struct IRTransactionOp {
+  IRTransactionOpKind kind = IRTransactionOpKind::ReplaceConst;
+  uint32_t bb_index = 0;
+  uint32_t inst_index = 0;
+  uint64_t const_value = 0;
+  bool bool_value = false;
+  bool erase_if_unused = true;
+  std::string str_arg1;  // symbol_name | old_succ | default_block
+  std::string str_arg2;  // new_succ
+  std::vector<std::pair<uint64_t, std::string>> switch_cases;
+  std::optional<uint64_t> fallback_case_val;
 };
 
 /// Owns a lifted LLVM Module and its LLVMContext.
@@ -101,11 +131,16 @@ class LiftedModule {
   static std::unique_ptr<LiftedModule> from_ir(const std::string& ir_text, Arch arch, VA entry_va = 0);
 
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
-  /// Also recognizes Karyo helper pass names registered in `include/karyo/llvm_passes.hpp`:
-  ///   "overlay_fold", "stack_promote", "partial_reg_cleanup", "path_specialize",
-  ///   "mba_simplify", "branch_cond_prop", "finite_set_prop", "cobra_mba",
-  ///   "z3_opaque_pred", "z3_indirect_br", "cleanup_split_phis", "forward_alloca_loads",
-  ///   "localize_stack_frame", "dead_alloca".
+  /// Also recognizes the 18 Karyo helper passes registered in `include/karyo/llvm_passes.hpp`
+  /// (with optional `<key=val;...>` parameters on supported passes):
+  ///   "overlay_fold", "stack_promote", "partial_reg_cleanup",
+  ///   "path_specialize<max_hops=N;max_iters=N>", "mba_simplify", "branch_cond_prop",
+  ///   "finite_set_prop",
+  ///   "cobra_mba<verify_z3=0|1;max_vars=N;min_ast_size=N;total_timeout_ms=N;max_exprs=N>",
+  ///   "z3_opaque_pred<timeout_ms=N>", "z3_indirect_br<max_targets=N;timeout_ms=N>",
+  ///   "cleanup_split_phis", "forward_alloca_loads", "dead_alloca", "localize_stack_frame",
+  ///   "scalarize_allocas<max_bytes=N>", "prune_dead_clobber_ranges",
+  ///   "prune_covered_switches", "canonicalize_constant_calls".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
 
   IRMetrics metrics() const;
@@ -117,10 +152,13 @@ class LiftedModule {
   std::vector<IRBasicBlockInfo> inspect_blocks() const;
 
   /// Closed invariant-preserving IR mutation verbs (each validates types/SSA and runs verify()):
+  uint32_t apply_transaction(const std::vector<IRTransactionOp>& ops);
   bool fold_load_const(uint32_t bb_index, uint32_t inst_index, uint64_t value);
   bool fold_table_load(uint32_t bb_index, uint32_t inst_index, VA base_va, uint64_t lo, uint64_t hi,
                        const OverlayMap& overlay, bool require_const = false);
   bool replace_uses_with_const(uint32_t bb_index, uint32_t inst_index, uint64_t value, bool erase_if_unused = true);
+  bool replace_symbol_addr(uint32_t bb_index, uint32_t inst_index, const std::string& symbol_name,
+                           bool erase_if_unused = true);
   bool erase_if_dead(uint32_t bb_index, uint32_t inst_index);
   bool replace_indirect_br(uint32_t bb_index, uint32_t inst_index,
                            const std::vector<std::pair<uint64_t, std::string>>& cases,
@@ -129,7 +167,6 @@ class LiftedModule {
                        const std::string& new_succ);
   bool dominates(const std::string& bb_a, const std::string& bb_b) const;
   bool fold_icmp(uint32_t bb_index, uint32_t inst_index, bool value);
-  uint32_t fold_icmps(const std::vector<std::tuple<uint32_t, uint32_t, bool>>& folds);
 
   bool fold_branch(uint32_t bb_index, uint32_t inst_index, bool take_true);
   bool prune_switch_default(uint32_t bb_index, uint32_t inst_index,
@@ -139,9 +176,6 @@ class LiftedModule {
   /// Rewrite constant-folded `call inttoptr (i64 <VA> to ptr)(...)` calls into named `@sub_<va>` calls
   /// and record their VAs in `!karyo.extern_syms`. If `va_ranges` is non-empty, restricts to those ranges.
   uint32_t canonicalize_constant_calls(const std::vector<std::pair<VA, VA>>& va_ranges = {});
-
-  /// Replace a dynamic API-lookup `CallInst` with `ptrtoint ptr @__karyo_iat_<api_name> to iN`.
-  bool replace_call_with_iat(uint32_t bb_index, uint32_t inst_index, const std::string& api_name);
 
   /// Split overlapping `i128` / `<2 x i64>` loads & stores on non-escaping `addrspace(0)` allocas into `i64` pairs.
   uint32_t split_overlapping_allocas();

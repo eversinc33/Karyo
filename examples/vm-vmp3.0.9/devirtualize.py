@@ -20,7 +20,7 @@ def main():
     parser.add_argument(
         "--binary",
         type=Path,
-        default=Path("/home/evsc/Downloads/devirtualizeme32_vmp_3.0.9_v1.exe"),
+        required=True,
         help="Path to target VMProtect 3.0.9 PE binary",
     )
     parser.add_argument(
@@ -84,7 +84,7 @@ def main():
     print(f"[*] .vmp0 range: {hex(vmp_lo)} - {hex(vmp_hi)}")
 
     # 3. Resolve IAT synthetic target VAs dynamically
-    custom_symbols = {}
+    callee_effects = {}
     for imp in proj.imports:
         iat_va = imp.get("iat_va", 0)
         func_name = imp.get("name", "")
@@ -94,13 +94,13 @@ def main():
             if data and len(data) == 4:
                 target_va = struct.unpack("<I", data)[0]
                 if func_name == "GetTickCount":
-                    custom_symbols[target_va] = ("GetTickCount", 0, 0)
+                    callee_effects[target_va] = ("GetTickCount", 0, 0)
                 elif func_name == "MessageBoxW":
-                    custom_symbols[target_va] = ("MessageBoxW", 4, 16)
+                    callee_effects[target_va] = ("MessageBoxW", 4, 16)
 
     # Add sub_401000 swprintf_s wrapper
-    custom_symbols[0x401000] = ("sub_401000", 4)
-    print(f"[*] Resolved custom symbols for call boundary: {list(custom_symbols.values())}")
+    callee_effects[0x401000] = ("sub_401000", 4)
+    print(f"[*] Resolved callee effects for call boundary: {list(callee_effects.values())}")
 
     # 4. Prepare overlay
     ov = proj.overlay
@@ -129,16 +129,14 @@ def main():
             dispatcher_stack_window=0xD0,
         ),
         call_boundary=karyo.CallBoundarySpec(
-            entry_va=0x40C890,
             entry_end_va=0x40C895,
             internal_ranges=internal_ranges,
             external_ranges=external_ranges,
-            custom_symbols=custom_symbols,
+            callee_effects=callee_effects,
             stack_out_param_sync_bytes=0,
         ),
         max_nodes=25000,
         max_node_revisits=16,
-        optimize=True,
         run_cobra_mba=False,
     )
 

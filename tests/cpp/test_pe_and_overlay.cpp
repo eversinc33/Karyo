@@ -457,7 +457,7 @@ TEST(PEImageTest, EmulateAndConcolicReadOwnPEHeaders) {
   karyo::ConcolicOptions copts;
   copts.entry_va = entry_va;
   copts.num_args = 0;
-  copts.optimize = true;
+  copts.post_opt.level = karyo::ConcolicOptLevel::Full;
   auto crep = proj->explore_concolic(copts);
   ASSERT_NE(crep.module, nullptr);
   const std::string ir = crep.module->to_ir_string();

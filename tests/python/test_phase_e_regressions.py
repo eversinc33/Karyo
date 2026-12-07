@@ -180,17 +180,23 @@ def test_fold_icmps_batch_atomic_and_stale_guard():
 
     # Conflicting values on same icmp fails atomically without mutating IR.
     with pytest.raises(RuntimeError):
-        ir.fold_icmps([(c1, False), (c1, True)])
+        with ir.edit() as tx:
+            tx.fold_icmp(c1, False)
+            tx.fold_icmp(c1, True)
     assert "%c1 = icmp eq" in ir.text
 
     # Non-icmp instruction fails atomically without mutating IR.
     with pytest.raises(RuntimeError):
-        ir.fold_icmps([(c1, False), (s1, True)])
+        with ir.edit() as tx:
+            tx.fold_icmp(c1, False)
+            tx.fold_icmp(s1, True)
     assert "%c1 = icmp eq" in ir.text
 
     # Batch fold replaces both in one verified pass.
-    n = ir.fold_icmps([(c1, False), (c2, True)])
-    assert n == 2
+    with ir.edit() as tx:
+        for ins, val in [(c1, False), (c2, True)]:
+            tx.fold_icmp(ins, val)
+    assert tx.applied == 2
     ok, err = ir.verify()
     assert ok, err
     assert "icmp" not in ir.text
@@ -199,7 +205,8 @@ def test_fold_icmps_batch_atomic_and_stale_guard():
 
     # Stale handle rejected after mutation.
     with pytest.raises(RuntimeError):
-        ir.fold_icmps([(c1, False)])
+        with ir.edit() as tx:
+            tx.fold_icmp(c1, False)
 
 
 def test_prune_switch_default_preserves_phi_multiplicity():
@@ -413,11 +420,11 @@ entry:
     assert ir.canonicalize_constant_calls() == 1
     assert "@sub_140002000(" in ir.text
 
-    # 3. replace_call_with_iat replaces @sub_140002000 with ptrtoint @__karyo_iat_ZwOpenKey
+    # 3. replace_symbol_addr replaces @sub_140002000 with ptrtoint @__karyo_iat_ZwOpenKey
     target_call = next(
         ins for bb in ir.blocks for ins in bb.insts if ins.opcode == "call" and ins.callee == "sub_140002000"
     )
-    assert ir.replace_call_with_iat(target_call, "ZwOpenKey")
+    assert ir.replace_symbol_addr(target_call, "__karyo_iat_ZwOpenKey")
     assert "@__karyo_iat_ZwOpenKey" in ir.text
     assert "ptrtoint" in ir.text
 
@@ -435,8 +442,7 @@ def test_concolic_custom_opt_pipeline(tmp_path):
     cfg = karyo.ConcolicConfig(
         entry_va=0x140001000,
         num_args=2,
-        optimize=True,
-        opt_pipeline="cleanup_split_phis,function(early-cse,instcombine<no-verify-fixpoint>,adce,simplifycfg)",
+        opt_pipeline="cleanup_split_phis,function(early-cse,instcombine<max-iterations=4>,adce,simplifycfg)",
     )
     res = proj.explore_concolic(cfg)
     ok, err = res.ir.verify()
@@ -574,7 +580,7 @@ entry:
 """
     ir_orig = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
     ir_opt = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
-    ir_opt.run_passes("mba_simplify,function(instcombine<no-verify-fixpoint>,dce,adce)")
+    ir_opt.run_passes("mba_simplify,function(instcombine<max-iterations=4>,dce,adce)")
     ok, err = ir_opt.verify()
     assert ok, err
 
@@ -648,12 +654,10 @@ def test_concolic_local_frame_negative_stack_const_and_full_top_sizing(tmp_path)
         entry_va=0x140001000,
         func_name="neg_stack_fn",
         num_args=2,
-        optimize=True,
         call_boundary=karyo.CallBoundarySpec(
-            entry_va=0x140001000,
             entry_end_va=0x140001080,
             external_ranges=[(0x140001100, 0x140001140)],
-            custom_symbols={
+            callee_effects={
                 0x140001100: ("ext_id", 1),
                 0x140001110: ("ext_read", 1),
             },
@@ -729,7 +733,7 @@ dead:
     ir_orig = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
     ir_opt = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
     ir_opt.run_passes(
-        "mba_simplify,branch_cond_prop,function(instcombine<no-verify-fixpoint>,simplifycfg,gvn,correlated-propagation,instcombine<no-verify-fixpoint>,simplifycfg,dce)"
+        "mba_simplify,branch_cond_prop,function(instcombine<max-iterations=4>,simplifycfg,gvn,correlated-propagation,instcombine<max-iterations=4>,simplifycfg,dce)"
     )
     ok, err = ir_opt.verify()
     assert ok, err
@@ -772,7 +776,7 @@ exit:
 }
 """
     mod_odd = karyo.module_from_ir(ir_odd, arch="x86_64", entry_va=0x140001000)
-    mod_odd.run_passes("finite_set_prop,function(instcombine<no-verify-fixpoint>,dce,adce,simplifycfg)")
+    mod_odd.run_passes("finite_set_prop,function(instcombine<max-iterations=4>,dce,adce,simplifycfg)")
     ok, err = mod_odd.verify()
     assert ok, err
     assert "ret i64 1" in mod_odd.text, f"Expected loop-carried odd invariant to fold ret to 1:\n{mod_odd.text}"
@@ -781,7 +785,7 @@ exit:
     # Negative soundness case: if the alternate constant is EVEN (-7830945847490261642), bit 0 is NOT invariant!
     ir_even = ir_odd.replace("-7830945847490261643", "-7830945847490261642")
     mod_even = karyo.module_from_ir(ir_even, arch="x86_64", entry_va=0x140001000)
-    mod_even.run_passes("finite_set_prop,function(instcombine<no-verify-fixpoint>,dce,adce,simplifycfg)")
+    mod_even.run_passes("finite_set_prop,function(instcombine<max-iterations=4>,dce,adce,simplifycfg)")
     ok, err = mod_even.verify()
     assert ok, err
     assert "ret i64 1" not in mod_even.text, f"Soundness violation: folded non-invariant bit 0:\n{mod_even.text}"
@@ -834,7 +838,7 @@ common.ret:
 """
     mod_orig = karyo.module_from_ir(ir_acyclic, arch="x86_64", entry_va=0x140001000)
     mod_opt = karyo.module_from_ir(ir_acyclic, arch="x86_64", entry_va=0x140001000)
-    mod_opt.run_passes("branch_cond_prop,function(instcombine<no-verify-fixpoint>,dce,simplifycfg)")
+    mod_opt.run_passes("branch_cond_prop,function(instcombine<max-iterations=4>,dce,simplifycfg)")
     ok, err = mod_opt.verify()
     assert ok, err
     assert "switch i64" not in mod_opt.text, f"Expected switch on select tree lowered to branches:\n{mod_opt.text}"
@@ -884,7 +888,7 @@ dead_def:
 }
 """
     mod_loop = karyo.module_from_ir(ir_loop, arch="x86_64", entry_va=0x140001000)
-    mod_loop.run_passes("branch_cond_prop,function(instcombine<no-verify-fixpoint>,dce,simplifycfg)")
+    mod_loop.run_passes("branch_cond_prop,function(instcombine<max-iterations=4>,dce,simplifycfg)")
     ok, err = mod_loop.verify()
     assert ok, err
     assert "switch i64" not in mod_loop.text, f"Expected self-loop select switch lowered:\n{mod_loop.text}"
@@ -955,7 +959,6 @@ def test_site_targets_closing_loop_backedge_stays_open_for_exit(tmp_path):
         func_name="cycle_loop_fn",
         num_args=1,
         symbolic_regs=["RCX"],
-        optimize=True,
         resolve_indirect_finite_domain=False,
         node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001100)]),
     )
@@ -968,7 +971,7 @@ def test_site_targets_closing_loop_backedge_stays_open_for_exit(tmp_path):
     # Round 1: inject single cycle-closing backedge [0x140001040].
     # Because loop header already had fully widened symbolic state in ConcolicState, it does NOT widen or re-emit,
     # yet closing the backedge MUST keep .fswdef open so the newly-exposed loop exit is discoverable!
-    r1 = proj.explore_concolic(cfg, resume_from=r0, resume_ir=r0.ir, site_targets={s0.site_id: [0x140001040]})
+    r1 = r0.resume(resume_ir=r0.ir, site_targets={s0.site_id: [0x140001040]})
     assert r1.merge_widens == r0.merge_widens, f"Expected zero re-widening on backedge merge: r0={r0}, r1={r1}"
     assert r1.nodes_emitted == r0.nodes_emitted, f"Expected zero re-emission on backedge merge: r0={r0}, r1={r1}"
     assert len(r1.jump_indirect_sites) == 1, f"Closing loop backedge prematurely sealed exit:\n{r1.ir.text}"
@@ -985,7 +988,7 @@ def test_site_targets_closing_loop_backedge_stays_open_for_exit(tmp_path):
     assert 0x140001080 in exit_targets, f"Expected loop exit 0x140001080, got {exit_targets}\n{r1.ir.text}"
 
     # Round 2: resume with discovered exit -> forward exit closes .fswdef cleanly and matches Unicorn!
-    r2 = proj.explore_concolic(cfg, resume_from=r1, resume_ir=r1.ir, site_targets={s1.site_id: exit_targets})
+    r2 = r1.resume(resume_ir=r1.ir, site_targets={s1.site_id: exit_targets})
     assert len(r2.jump_indirect_sites) == 0, f"Expected all sites closed:\n{r2.ir.text}"
     assert r2.vm_exits >= 1
     diff = fn.verify_by_emulation(
@@ -1029,7 +1032,7 @@ entry:
 
     n = rt.localize_stack_frame()
     assert n > 0
-    rt.run_passes("function(instcombine<no-verify-fixpoint>,dce,adce)")
+    rt.run_passes("function(instcombine<max-iterations=4>,dce,adce)")
     ok, err = rt.verify()
     assert ok, err
 
@@ -1220,7 +1223,7 @@ def_bb:
 """
     orig = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
     opt = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
-    opt.run_passes("branch_cond_prop,function(instcombine<no-verify-fixpoint>,dce,simplifycfg)")
+    opt.run_passes("branch_cond_prop,function(instcombine<max-iterations=4>,dce,simplifycfg)")
     ok, err = opt.verify()
     assert ok, err
     txt = opt.text
