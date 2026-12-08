@@ -60,7 +60,7 @@ llvm::AllocaInst* ConcolicPostOptimizer::live_arena_alloca(size_t idx) const {
 void ConcolicPostOptimizer::run_regs_only() {
   if (!fn_ || fn_->empty()) return;
   auto* keep_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(*lctx_), {llvm::PointerType::get(*lctx_, 0)}, false);
-  auto keep_fn = mod_->getOrInsertFunction("__karyo_keep_arena", keep_ty);
+  auto keep_fn = mod_->getOrInsertFunction(intrinsics::kSymKeepArena, keep_ty);
   std::vector<llvm::WeakVH> anchors;
   for (size_t i = 0; i < arena_allocas_.size(); ++i) {
     if (auto* ai = live_arena_alloca(i)) {
@@ -74,7 +74,7 @@ void ConcolicPostOptimizer::run_regs_only() {
       kc->eraseFromParent();
     }
   }
-  if (auto* kf = mod_->getFunction("__karyo_keep_arena"); kf && kf->use_empty()) {
+  if (auto* kf = mod_->getFunction(intrinsics::kSymKeepArena); kf && kf->use_empty()) {
     kf->eraseFromParent();
   }
 }

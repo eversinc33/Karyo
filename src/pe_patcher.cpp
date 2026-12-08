@@ -906,7 +906,7 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       llvm::StringRef unmangled_ref(unmangled);
       if (unmangled_ref.starts_with(intrinsics::kIntrinsicPrefix) ||
           unmangled_ref.starts_with(intrinsics::kX86Prefix)) {
-        return karyo_va + stubs.intr_noop;
+        throw std::runtime_error("PEPatcher: refusing to patch unlowered Karyo intrinsic `" + unmangled + "`");
       }
       if (auto it = lay.local_sym_offsets.find(sname); it != lay.local_sym_offsets.end()) {
         return karyo_va + it->second;

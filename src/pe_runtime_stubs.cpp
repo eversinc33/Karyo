@@ -86,9 +86,6 @@ RuntimeStubOffsets emit_runtime_stubs(std::vector<uint8_t>& buf, Arch arch, bool
                            0xCD, 0x29});            // int 0x29
   }
 
-  out.intr_noop = prepare_stub_slot(buf, 8);
-  buf.insert(buf.end(), {0x31, 0xC0, 0xC3});  // xor eax, eax; ret
-
   out.call_indirect = prepare_stub_slot(buf, 8);
   if (arch == Arch::X86_64) {
     // Win64 `@karyo.call_indirect(target, rcx, rdx, r8, r9)`: shift args and `jmp rax`

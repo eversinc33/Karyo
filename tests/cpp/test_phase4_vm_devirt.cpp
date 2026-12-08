@@ -412,11 +412,11 @@ attributes #0 = { noreturn nounwind }
   // 2. Verify PEPatcher::patch_pe_to_memory() independently rejects a COFF object referencing
   //    `karyo.intrinsic.unexplored` (defense-in-depth even if a pre-compiled .obj is passed in).
   const std::string placeholder_ir = R"(
-declare void @karyo.intrinsic.aaaaaaaaaa(i64) #0
+declare void @placeholder_intr_op_aaaaaa(i64) #0
 
 define i64 @sub_140001000(i64 %rcx) {
 entry:
-  call void @karyo.intrinsic.aaaaaaaaaa(i64 5368713232) #0
+  call void @placeholder_intr_op_aaaaaa(i64 5368713232) #0
   unreachable
 }
 
@@ -427,7 +427,7 @@ attributes #0 = { noreturn nounwind }
   std::vector<uint8_t> coff_obj = ph_mod->emit_coff_object();
   ASSERT_FALSE(coff_obj.empty());
 
-  const std::string needle = "karyo.intrinsic.aaaaaaaaaa";
+  const std::string needle = "placeholder_intr_op_aaaaaa";
   const std::string target_sym = "karyo.intrinsic.unexplored";
   ASSERT_EQ(needle.size(), target_sym.size());
   auto it = std::search(coff_obj.begin(), coff_obj.end(), needle.begin(), needle.end());

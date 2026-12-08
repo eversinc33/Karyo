@@ -1,5 +1,6 @@
 #pragma once
 
+#include <karyo/intrinsics.hpp>
 #include <karyo/llvm_lifter.hpp>
 
 #include <llvm/Analysis/ValueTracking.h>
@@ -318,7 +319,7 @@ struct TargetWriteSummary {
           continue;
         }
         if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
-          if (cb->doesNotAccessMemory() || cb->onlyReadsMemory()) continue;
+          if (cb->doesNotAccessMemory() || cb->onlyReadsMemory() || cb->onlyAccessesInaccessibleMemory()) continue;
           if (const auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(cb)) {
             if (mi->getDestAddressSpace() != kTargetAS) continue;
             summary.unknown_writes.push_back(&I);
@@ -328,7 +329,7 @@ struct TargetWriteSummary {
             if (ii->isLifetimeStartOrEnd()) continue;
           }
           if (const auto* callee = cb->getCalledFunction()) {
-            if (callee->getName() == "karyo.jump_indirect") continue;
+            if (callee->getName() == intrinsics::kJumpIndirect) continue;
           }
           summary.unknown_writes.push_back(&I);
         }

@@ -491,3 +491,20 @@ def test_concolic_session_lifecycle_and_callback_preservation(tmp_path: Path) ->
         res1.resume(site_targets={sid: [0x140001040]})
     with pytest.raises(ValueError, match="consumed"):
         res1.session.resume(site_targets={sid: [0x140001040]})
+
+
+def test_lifted_ir_verbs_do_not_bump_version_on_false() -> None:
+    ir_text = """
+define i64 @sub_140001000(ptr addrspace(1) %p) {
+entry:
+  %v = load volatile i64, ptr addrspace(1) %p
+  ret i64 %v
+}
+"""
+    ir = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    g0 = ir.graph()
+    ld = next(i for i in g0.instructions() if i.opcode == "load")
+    v0 = ir._version
+    assert ir.fold_load_const(ld, 42) is False
+    assert ir._version == v0
+    assert ir.graph() is g0

@@ -3,6 +3,7 @@
 #include <karyo/disasm.hpp>
 #include <karyo/emulator.hpp>
 #include <karyo/func_summary.hpp>
+#include <karyo/intrinsics.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pcode_lowering.hpp>
@@ -18,9 +19,11 @@
 #include <cstring>
 #include <thread>
 
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <opcodes.hh>
 
 TEST(SleighLLVMTest, MBACollapsesToSingleAddAndEmitsCoff) {
@@ -446,35 +449,48 @@ TEST(SleighLLVMTest, PCodeLoweringDivZeroAndSdivOverflowAvoidUBAndDoNotFoldToNum
   llvm::Value* int_min = llvm::ConstantInt::get(i32_ty, 0x80000000u);
   llvm::Value* neg_one = llvm::ConstantInt::get(i32_ty, 0xFFFFFFFFu);
 
-  llvm::Value* udiv0 =
-      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_DIV), {num, zero}, 4);
-  llvm::Value* urem0 =
-      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_REM), {num, zero}, 4);
-  llvm::Value* sdiv_ovf =
-      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_SDIV), {int_min, neg_one}, 4);
-  llvm::Value* srem_ovf =
-      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_SREM), {int_min, neg_one}, 4);
-
-  ASSERT_NE(udiv0, nullptr);
-  ASSERT_NE(urem0, nullptr);
-  ASSERT_NE(sdiv_ovf, nullptr);
-  ASSERT_NE(srem_ovf, nullptr);
-
-  auto expect_fault_call = [](llvm::Value* v, llvm::Value* forbidden_num) {
+  auto expect_fault_trap = [&](llvm::Value* v, llvm::Value* forbidden_num, const llvm::Instruction* anchor) {
     EXPECT_NE(v, forbidden_num) << "Faulting division must not fold to numerator";
     EXPECT_FALSE(llvm::isa<llvm::PoisonValue>(v)) << "Faulting division must not produce LLVM poison UB";
     EXPECT_FALSE(llvm::isa<llvm::UndefValue>(v)) << "Faulting division must not produce LLVM undef";
-    auto* ci = llvm::dyn_cast<llvm::CallInst>(v);
-    ASSERT_NE(ci, nullptr) << "Expected opaque div_fault intrinsic call";
-    ASSERT_NE(ci->getCalledFunction(), nullptr);
-    EXPECT_TRUE(ci->getCalledFunction()->getName().starts_with("karyo.intrinsic.div_fault"))
-        << "Unexpected callee: " << ci->getCalledFunction()->getName().str();
+    const llvm::BasicBlock* cur_bb = builder.GetInsertBlock();
+    EXPECT_TRUE(llvm::pred_empty(cur_bb)) << "Constant faulting divisor must leave continuation block unreachable";
+    ASSERT_NE(cur_bb->getPrevNode(), nullptr);
+    const llvm::BasicBlock* trap_bb = anchor ? anchor->getParent() : cur_bb->getPrevNode();
+    EXPECT_TRUE(llvm::isa<llvm::UnreachableInst>(trap_bb->getTerminator()));
+    bool has_trap = false;
+    for (const auto& inst : *trap_bb) {
+      if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(&inst); ii && ii->getIntrinsicID() == llvm::Intrinsic::trap) {
+        has_trap = true;
+      }
+    }
+    EXPECT_TRUE(has_trap) << "Expected @llvm.trap() call in faulting block";
   };
 
-  expect_fault_call(udiv0, num);
-  expect_fault_call(urem0, num);
-  expect_fault_call(sdiv_ovf, int_min);
-  expect_fault_call(srem_ovf, int_min);
+  builder.SetInsertPoint(bb);
+  llvm::BasicBlock* entry_anchor = bb;
+  llvm::Value* udiv0 =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_DIV), {num, zero}, 4);
+  ASSERT_NE(udiv0, nullptr);
+  expect_fault_trap(udiv0, num, entry_anchor->getTerminator());
+
+  llvm::BasicBlock* urem_entry = builder.GetInsertBlock();
+  llvm::Value* urem0 =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_REM), {num, zero}, 4);
+  ASSERT_NE(urem0, nullptr);
+  expect_fault_trap(urem0, num, urem_entry->getTerminator());
+
+  llvm::BasicBlock* sdiv_entry = builder.GetInsertBlock();
+  llvm::Value* sdiv_ovf =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_SDIV), {int_min, neg_one}, 4);
+  ASSERT_NE(sdiv_ovf, nullptr);
+  expect_fault_trap(sdiv_ovf, int_min, sdiv_entry->getTerminator());
+
+  llvm::BasicBlock* srem_entry = builder.GetInsertBlock();
+  llvm::Value* srem_ovf =
+      karyo::lower_pure_pcode_op(builder, mod, static_cast<uint32_t>(ghidra::CPUI_INT_SREM), {int_min, neg_one}, 4);
+  ASSERT_NE(srem_ovf, nullptr);
+  expect_fault_trap(srem_ovf, int_min, srem_entry->getTerminator());
 
   llvm::Value* sum = builder.CreateAdd(builder.CreateAdd(udiv0, urem0), builder.CreateAdd(sdiv_ovf, srem_ovf));
   builder.CreateRet(sum);
@@ -741,18 +757,25 @@ TEST(SleighLLVMTest, PCodeLoweringSymbolicDivAndRemGuardDefinednessAndAgreeWithC
 
   auto expect_guarded_div = [](llvm::Value* v, unsigned expected_opc) {
     ASSERT_NE(v, nullptr);
-    auto* outer_sel = llvm::dyn_cast<llvm::SelectInst>(v);
-    ASSERT_NE(outer_sel, nullptr) << "Symbolic div/rem must be guarded by select(defined, res, div_fault)";
-    auto* div_op = llvm::dyn_cast<llvm::BinaryOperator>(outer_sel->getTrueValue());
-    ASSERT_NE(div_op, nullptr) << "True arm of guarded div/rem must be the div/rem instruction";
+    auto* div_op = llvm::dyn_cast<llvm::BinaryOperator>(v);
+    ASSERT_NE(div_op, nullptr) << "Symbolic div/rem must emit a direct div/rem inside %div_ok";
     EXPECT_EQ(div_op->getOpcode(), expected_opc);
-    auto* safe_divisor = llvm::dyn_cast<llvm::SelectInst>(div_op->getOperand(1));
-    ASSERT_NE(safe_divisor, nullptr) << "Divisor of symbolic div/rem must be guarded with safe select(defined, b, 1)";
-    auto* fault_call = llvm::dyn_cast<llvm::CallInst>(outer_sel->getFalseValue());
-    ASSERT_NE(fault_call, nullptr) << "False arm of guarded div/rem must be div_fault intrinsic call";
-    ASSERT_NE(fault_call->getCalledFunction(), nullptr);
-    EXPECT_TRUE(fault_call->getCalledFunction()->getName().starts_with("karyo.intrinsic.div_fault"))
-        << "Unexpected callee: " << fault_call->getCalledFunction()->getName().str();
+    const llvm::BasicBlock* ok_bb = div_op->getParent();
+    const llvm::BasicBlock* pred_bb = ok_bb->getSinglePredecessor();
+    ASSERT_NE(pred_bb, nullptr) << "%div_ok must have a single predecessor branching on definedness";
+    auto* br = llvm::dyn_cast<llvm::BranchInst>(pred_bb->getTerminator());
+    ASSERT_NE(br, nullptr);
+    ASSERT_TRUE(br->isConditional());
+    EXPECT_EQ(br->getSuccessor(0), ok_bb);
+    const llvm::BasicBlock* trap_bb = br->getSuccessor(1);
+    EXPECT_TRUE(llvm::isa<llvm::UnreachableInst>(trap_bb->getTerminator()));
+    bool has_trap = false;
+    for (const auto& inst : *trap_bb) {
+      if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(&inst); ii && ii->getIntrinsicID() == llvm::Intrinsic::trap) {
+        has_trap = true;
+      }
+    }
+    EXPECT_TRUE(has_trap) << "Expected @llvm.trap() call inside %div_trap";
   };
 
   expect_guarded_div(udiv_sym, llvm::Instruction::UDiv);
@@ -761,10 +784,11 @@ TEST(SleighLLVMTest, PCodeLoweringSymbolicDivAndRemGuardDefinednessAndAgreeWithC
   expect_guarded_div(srem_sym, llvm::Instruction::SRem);
   expect_guarded_div(sdiv_neg1, llvm::Instruction::SDiv);
 
-  // Known safe constant divisor (3) emits a direct UDiv without div_fault overhead.
+  // Known safe constant divisor (3) emits a direct UDiv without branch/trap overhead.
   auto* direct_udiv = llvm::dyn_cast<llvm::BinaryOperator>(udiv_const3);
   ASSERT_NE(direct_udiv, nullptr);
   EXPECT_EQ(direct_udiv->getOpcode(), llvm::Instruction::UDiv);
+  EXPECT_EQ(direct_udiv->getParent(), sdiv_neg1 ? llvm::cast<llvm::Instruction>(sdiv_neg1)->getParent() : nullptr);
 
   llvm::Value* acc = builder.CreateAdd(builder.CreateAdd(udiv_sym, urem_sym), builder.CreateAdd(sdiv_sym, srem_sym));
   acc = builder.CreateAdd(acc, builder.CreateAdd(sdiv_neg1, udiv_const3));
@@ -2137,4 +2161,286 @@ TEST(SleighLLVMTest, X86SetccDeclarativeTableAndFlagCorrelation) {
   expect_flags("setg", false, {});
   expect_flags("setl", true, {});
   expect_flags("setge", false, {});
+}
+
+TEST(SleighLLVMTest, DivUnderO2LoopAndCSEDoesNotEmitUnconditionalTrap) {
+  // 1. Loop with loop-invariant symbolic division (`a / b`): under `default<O2>`, LICM must NOT
+  //    cause COFF lowering to emit an unconditional trap.
+  const std::vector<uint8_t> loop_code = {
+      0x41, 0x89, 0xCA,  // mov r10d, ecx  (a)
+      0x41, 0x89, 0xD3,  // mov r11d, edx  (b)
+      0x45, 0x31, 0xC9,  // xor r9d, r9d   (sum = 0)
+      0x45, 0x85, 0xC0,  // test r8d, r8d
+      0x74, 0x10,        // jz done (+16)
+      // loop (offset 14):
+      0x44, 0x89, 0xD0,  // mov eax, r10d
+      0x31, 0xD2,        // xor edx, edx
+      0x41, 0xF7, 0xF3,  // div r11d
+      0x41, 0x01, 0xC1,  // add r9d, eax
+      0x41, 0xFF, 0xC8,  // dec r8d
+      0x75, 0xF0,        // jnz loop (-16 -> offset 14)
+      // done (offset 30):
+      0x44, 0x89, 0xC8,  // mov eax, r9d
+      0xC3               // ret
+  };
+  constexpr karyo::VA kEntryVa = 0x140001000ULL;
+  const auto orig_pe = build_regression_pe64(loop_code);
+  auto orig_img = karyo::PEImage::load_bytes(orig_pe, "div_o2_loop_orig.exe");
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  auto cfg = dis.build_cfg(orig_img->base_overlay(), kEntryVa);
+  karyo::LiftOptions lopts;
+  lopts.opt_pipeline = "default<O2>";
+  auto mod = lifter.lift_cfg(cfg, orig_img->base_overlay(), "div_loop", lopts);
+  std::string verr;
+  ASSERT_TRUE(mod->verify(&verr)) << verr;
+
+  karyo::FunctionPatchSpec spec;
+  spec.original_va = kEntryVa;
+  spec.symbol_name = "div_loop";
+  spec.coff_object = mod->emit_coff_object();
+  auto [rep, patched_pe] = karyo::PEPatcher::patch_pe_to_memory(orig_pe, {spec});
+  auto patched_img = karyo::PEImage::load_bytes(patched_pe, "div_o2_loop_patched.exe");
+
+  karyo::MicroEmulator emu(karyo::Arch::X86_64);
+  karyo::EmulationOptions eopts;
+  eopts.initial_regs = {{"RCX", 20}, {"RDX", 5}, {"R8", 3}};
+  auto r_ok = emu.emulate(*patched_img, kEntryVa, nullptr, eopts);
+  ASSERT_TRUE(r_ok.halted_cleanly) << "Valid division trapped under default<O2>: " << r_ok.error << "\n"
+                                   << mod->to_ir_string();
+  EXPECT_EQ(r_ok.final_regs.at("rax") & 0xFFFFFFFFULL, 12ULL);
+
+  karyo::EmulationOptions eopts_zero;
+  eopts_zero.initial_regs = {{"RCX", 20}, {"RDX", 0}, {"R8", 1}};
+  auto r_zero = emu.emulate(*patched_img, kEntryVa, nullptr, eopts_zero);
+  EXPECT_FALSE(r_zero.halted_cleanly) << "Division by zero must still trap";
+
+  // 2. Conditional division inside a loop (`if (i & 1) acc += a / b`) where LICM hoists
+  //    speculative `div_fault(a, b)` into `entry` while leaving `select` inside the loop body:
+  //    must NEVER compile to an unconditional trap in `entry`.
+  auto lm = std::make_unique<karyo::LiftedModule>(karyo::Arch::X86_64, "div_licm", kEntryVa);
+  auto& ctx = lm->context();
+  auto* i64_ty = llvm::Type::getInt64Ty(ctx);
+  auto* fn = llvm::Function::Create(llvm::FunctionType::get(i64_ty, {i64_ty, i64_ty, i64_ty}, false),
+                                    llvm::Function::ExternalLinkage, "div_licm", lm->module());
+  auto* entry_bb = llvm::BasicBlock::Create(ctx, "entry", fn);
+  auto* loop_bb = llvm::BasicBlock::Create(ctx, "loop", fn);
+  auto* then_bb = llvm::BasicBlock::Create(ctx, "then", fn);
+  auto* latch_bb = llvm::BasicBlock::Create(ctx, "latch", fn);
+  auto* exit_bb = llvm::BasicBlock::Create(ctx, "exit", fn);
+
+  llvm::IRBuilder<> eb(entry_bb);
+  llvm::Value* guard_slot = eb.CreateAlloca(i64_ty);
+  eb.CreateStore(eb.getInt64(0), guard_slot);
+  eb.CreateBr(loop_bb);
+
+  llvm::IRBuilder<> lpb(loop_bb);
+  auto* idx_phi = lpb.CreatePHI(i64_ty, 2);
+  auto* acc_phi = lpb.CreatePHI(i64_ty, 2);
+  idx_phi->addIncoming(lpb.getInt64(0), entry_bb);
+  acc_phi->addIncoming(lpb.getInt64(0), entry_bb);
+  llvm::Value* is_odd = lpb.CreateICmpNE(lpb.CreateAnd(idx_phi, lpb.getInt64(1)), lpb.getInt64(0));
+  lpb.CreateCondBr(is_odd, then_bb, latch_bb);
+
+  llvm::IRBuilder<> tb(then_bb);
+  (void)tb.CreateLoad(i64_ty, guard_slot, /*isVolatile=*/true);
+  llvm::Value* q = karyo::lower_pure_pcode_op(tb, lm->module(), static_cast<uint32_t>(ghidra::CPUI_INT_DIV),
+                                              {fn->getArg(0), fn->getArg(1)}, 8);
+  llvm::Value* next_acc_then = tb.CreateAdd(acc_phi, q);
+  llvm::BasicBlock* then_cont_bb = tb.GetInsertBlock();
+  tb.CreateBr(latch_bb);
+
+  llvm::IRBuilder<> lcb(latch_bb);
+  auto* next_acc = lcb.CreatePHI(i64_ty, 2);
+  next_acc->addIncoming(acc_phi, loop_bb);
+  next_acc->addIncoming(next_acc_then, then_cont_bb);
+  llvm::Value* next_idx = lcb.CreateAdd(idx_phi, lcb.getInt64(1));
+  idx_phi->addIncoming(next_idx, latch_bb);
+  acc_phi->addIncoming(next_acc, latch_bb);
+  lcb.CreateCondBr(lcb.CreateICmpULT(next_idx, fn->getArg(2)), loop_bb, exit_bb);
+
+  llvm::IRBuilder<> exb(exit_bb);
+  exb.CreateRet(next_acc);
+
+  ASSERT_TRUE(lm->verify(&verr)) << verr;
+  lm->run_passes("default<O2>");
+  karyo::FunctionPatchSpec cse_spec;
+  cse_spec.original_va = kEntryVa;
+  cse_spec.symbol_name = "div_licm";
+  cse_spec.coff_object = lm->emit_coff_object();
+  auto [cse_rep, cse_pe] = karyo::PEPatcher::patch_pe_to_memory(orig_pe, {cse_spec});
+  auto cse_img = karyo::PEImage::load_bytes(cse_pe, "div_licm.exe");
+  karyo::EmulationOptions cse_opts;
+  cse_opts.initial_regs = {{"RCX", 42}, {"RDX", 7}, {"R8", 4}};
+  auto cse_ok = emu.emulate(*cse_img, kEntryVa, nullptr, cse_opts);
+  ASSERT_TRUE(cse_ok.halted_cleanly) << "LICM-hoisted division trapped on valid inputs: " << cse_ok.error << "\n"
+                                     << lm->to_ir_string();
+  EXPECT_EQ(cse_ok.final_regs.at("rax"), 12ULL);
+
+  // When R8 == 0, the loop executes 0 iterations (then_bb is never entered), so even RDX == 0 must not trap!
+  karyo::EmulationOptions skip_opts;
+  skip_opts.initial_regs = {{"RCX", 42}, {"RDX", 0}, {"R8", 0}};
+  auto skip_ok = emu.emulate(*cse_img, kEntryVa, nullptr, skip_opts);
+  ASSERT_TRUE(skip_ok.halted_cleanly) << "Zero-trip loop trapped eagerly on unused div_fault:\n" << lm->to_ir_string();
+  EXPECT_EQ(skip_ok.final_regs.at("rax"), 0ULL);
+
+  // When R8 == 4 and RDX == 0, iteration 1 enters then_bb and MUST trap on division by zero.
+  karyo::EmulationOptions trap_opts;
+  trap_opts.initial_regs = {{"RCX", 42}, {"RDX", 0}, {"R8", 4}};
+  auto trap_res = emu.emulate(*cse_img, kEntryVa, nullptr, trap_opts);
+  EXPECT_FALSE(trap_res.halted_cleanly) << "Conditional div-by-zero did not trap:\n" << lm->to_ir_string();
+
+  // 3. InstCombine's foldOpIntoSelect pushes `add(select(def, 0, div_fault(0, b)), 1)` into
+  //    `select(def, 1, add(div_fault(0, b), 1))`, breaking matching_select so lower_div_faults_to_traps
+  //    emits an unconditional trap even for valid non-zero divisors under `default<O2>`.
+  const std::vector<uint8_t> inc_div_code = {
+      0x31, 0xC0,  // xor eax, eax
+      0x31, 0xD2,  // xor edx, edx
+      0xF7, 0xF1,  // div ecx
+      0xFF, 0xC0,  // inc eax
+      0xC3         // ret
+  };
+  const auto inc_pe = build_regression_pe64(inc_div_code);
+  auto inc_img = karyo::PEImage::load_bytes(inc_pe, "inc_div_orig.exe");
+  auto inc_cfg = dis.build_cfg(inc_img->base_overlay(), kEntryVa);
+  auto inc_mod = lifter.lift_cfg(inc_cfg, inc_img->base_overlay(), "inc_div", lopts);
+  ASSERT_TRUE(inc_mod->verify(&verr)) << verr;
+  karyo::FunctionPatchSpec inc_spec;
+  inc_spec.original_va = kEntryVa;
+  inc_spec.symbol_name = "inc_div";
+  inc_spec.coff_object = inc_mod->emit_coff_object();
+  auto [inc_rep, inc_patched_pe] = karyo::PEPatcher::patch_pe_to_memory(inc_pe, {inc_spec});
+  auto inc_patched_img = karyo::PEImage::load_bytes(inc_patched_pe, "inc_div_patched.exe");
+
+  karyo::EmulationOptions inc_ok_opts;
+  inc_ok_opts.initial_regs = {{"RCX", 5}};
+  auto inc_ok = emu.emulate(*inc_patched_img, kEntryVa, nullptr, inc_ok_opts);
+  ASSERT_TRUE(inc_ok.halted_cleanly) << "Valid divisor RCX=5 trapped unconditionally under default<O2>: "
+                                     << inc_ok.error << "\n"
+                                     << inc_mod->to_ir_string();
+  EXPECT_EQ(inc_ok.final_regs.at("rax") & 0xFFFFFFFFULL, 1ULL);
+
+  karyo::EmulationOptions inc_zero_opts;
+  inc_zero_opts.initial_regs = {{"RCX", 0}};
+  auto inc_zero = emu.emulate(*inc_patched_img, kEntryVa, nullptr, inc_zero_opts);
+  EXPECT_FALSE(inc_zero.halted_cleanly) << "Zero divisor RCX=0 must still trap";
+}
+
+TEST(SleighLLVMTest, ClobberRegNotHoistedOutOfLoopByO2) {
+  const std::string ir = R"(
+declare void @ext_tick()
+declare i64 @karyo.intrinsic.clobber_reg.i64(i32, i64)
+
+define i64 @loop_clobber(i64 %n) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %acc_next, %loop ]
+  call void @ext_tick()
+  %c = call i64 @karyo.intrinsic.clobber_reg.i64(i32 0, i64 1)
+  %dead = call i64 @karyo.intrinsic.clobber_reg.i64(i32 8, i64 2)
+  %acc_next = xor i64 %acc, %c
+  %next = add i64 %i, 1
+  %cond = icmp ult i64 %next, %n
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  ret i64 %acc_next
+}
+)";
+  // Build through karyo::intrinsics so the canonical declaration attributes are applied.
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  auto* old_fn = mod->module().getFunction("karyo.intrinsic.clobber_reg.i64");
+  ASSERT_NE(old_fn, nullptr);
+  old_fn->setName("old_clob");
+  auto canon = karyo::intrinsics::get_or_insert_clobber_reg(mod->module(), 64);
+  for (llvm::User* u : llvm::make_early_inc_range(old_fn->users())) {
+    if (auto* ci = llvm::dyn_cast<llvm::CallInst>(u)) {
+      ci->setCalledFunction(canon);
+    }
+  }
+  old_fn->eraseFromParent();
+
+  mod->run_passes("default<O2>");
+  auto* fn = mod->module().getFunction("loop_clobber");
+  ASSERT_NE(fn, nullptr);
+  auto* entry_bb = &fn->getEntryBlock();
+  for (auto& I : *entry_bb) {
+    if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
+      if (ci->getCalledFunction() && ci->getCalledFunction()->getName().starts_with("karyo.intrinsic.clobber_reg")) {
+        FAIL() << "clobber_reg was hoisted into entry block by default<O2>:\n" << mod->to_ir_string();
+      }
+    }
+  }
+  uint32_t remaining = 0;
+  for (auto& bb : *fn) {
+    for (auto& I : bb) {
+      if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
+        if (ci->getCalledFunction() && ci->getCalledFunction()->getName().starts_with("karyo.intrinsic.clobber_reg")) {
+          ++remaining;
+        }
+      }
+    }
+  }
+  EXPECT_EQ(remaining, 1u) << "Expected live clobber kept in loop and dead clobber DCE'd:\n" << mod->to_ir_string();
+}
+
+TEST(SleighLLVMTest, UnloweredUseropRejectedByCoffAndPatcher) {
+  // `rdmsr` (`0F 32`) lowers via SLEIGH CPUI_CALLOTHER userop; must be rejected fail-closed at COFF & PEPatcher.
+  const std::vector<uint8_t> rdmsr_code = {
+      0x0F, 0x32,  // rdmsr
+      0xC3,        // ret
+  };
+  constexpr karyo::VA kEntryVa = 0x140001000ULL;
+  const auto pe_bytes = build_regression_pe64(rdmsr_code);
+  auto img = karyo::PEImage::load_bytes(pe_bytes, "rdmsr.exe");
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  auto cfg = dis.build_cfg(img->base_overlay(), kEntryVa);
+  auto mod = lifter.lift_cfg(cfg, img->base_overlay(), "sub_rdmsr");
+  ASSERT_NE(mod, nullptr);
+  EXPECT_THROW((void)mod->emit_coff_object(), std::runtime_error)
+      << "emit_coff_object must reject unlowered SLEIGH userop:\n"
+      << mod->to_ir_string();
+
+  const std::string raw_ir = R"(
+declare i64 @karyo.intrinsic.rdmsr()
+define i64 @sub_140001000() {
+entry:
+  %v = call i64 @karyo.intrinsic.rdmsr()
+  ret i64 %v
+}
+)";
+  auto raw_mod = karyo::LiftedModule::from_ir(raw_ir, karyo::Arch::X86_64, kEntryVa);
+  ASSERT_NE(raw_mod, nullptr);
+  EXPECT_THROW((void)raw_mod->emit_coff_object(), std::runtime_error)
+      << "emit_coff_object must fail closed on unknown karyo.intrinsic.* declarations";
+
+  // Also verify PEPatcher independently rejects unlowered karyo.intrinsic.* symbols in COFF
+  // (synthesize an unlowered symbol in COFF bytes to test PEPatcher isolation cleanly).
+  const std::string ext_ir = R"(
+declare i64 @placeholder_intr_op()
+define i64 @sub_140001000() {
+entry:
+  %v = call i64 @placeholder_intr_op()
+  ret i64 %v
+}
+)";
+  auto ext_mod = karyo::LiftedModule::from_ir(ext_ir, karyo::Arch::X86_64, kEntryVa);
+  ASSERT_NE(ext_mod, nullptr);
+  karyo::FunctionPatchSpec spec;
+  spec.original_va = kEntryVa;
+  spec.symbol_name = "sub_140001000";
+  spec.coff_object = ext_mod->emit_coff_object();
+  const std::string needle = "placeholder_intr_op";
+  const std::string repl = "karyo.intrinsic.foo";
+  static_assert(19 == 19);
+  auto it = std::search(spec.coff_object.begin(), spec.coff_object.end(), needle.begin(), needle.end());
+  ASSERT_NE(it, spec.coff_object.end()) << "Expected placeholder symbol in COFF bytes";
+  std::copy(repl.begin(), repl.end(), it);
+  EXPECT_THROW((void)karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {spec}), std::runtime_error)
+      << "PEPatcher must fail closed on unlowered karyo.intrinsic.* symbols instead of linking intr_noop";
 }

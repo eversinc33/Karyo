@@ -1,5 +1,6 @@
 #pragma once
 
+#include <karyo/intrinsics.hpp>
 #include "pass_utils.hpp"
 
 #include <llvm/ADT/DenseSet.h>
@@ -222,7 +223,7 @@ inline AllocaSummary analyze_static_alloca(llvm::AllocaInst* ai, const llvm::Dat
         }
       } else if (auto* call = llvm::dyn_cast<llvm::CallInst>(usr)) {
         llvm::Function* cal_f = call->getCalledFunction();
-        if (opts.allow_clobber_range && cal_f && cal_f->getName() == "karyo.intrinsic.clobber_range" &&
+        if (opts.allow_clobber_range && cal_f && cal_f->getName() == intrinsics::kClobberRange &&
             call->arg_size() >= 2 && call->getArgOperand(0) == cur && u.getOperandNo() == 0) {
           auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
           if (len_ci && len_ci->getValue().getActiveBits() <= 64) {

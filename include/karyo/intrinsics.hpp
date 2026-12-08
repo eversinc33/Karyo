@@ -1,5 +1,6 @@
 #pragma once
 
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/IR/DerivedTypes.h>
 
@@ -17,7 +18,6 @@ enum class Kind {
   EntryReg,
   ClobberReg,
   ClobberRange,
-  DivFault,
   FastFail,
   Swi,
   JumpIndirect,
@@ -35,7 +35,6 @@ enum class CoffPolicy {
   Reject,
   StripAtCodegen,
   LowerToInlineAsm,
-  LowerToTrap,
   LinkRuntimeStub,
 };
 
@@ -46,23 +45,13 @@ enum class Z3Policy {
   PureEntryUF,
   FreshPerInvocation,
   InvalidateMemory,
-  PureIntrinsic,
   UnsoundSideEffect,
-};
-
-/// Faulting division/remainder operation represented by a `DivFault` intrinsic.
-enum class DivFaultOp {
-  UDiv,
-  URem,
-  SDiv,
-  SRem,
 };
 
 inline constexpr llvm::StringLiteral kUnexplored("karyo.intrinsic.unexplored");
 inline constexpr llvm::StringLiteral kEntryReg("karyo.intrinsic.entry_reg");
 inline constexpr llvm::StringLiteral kClobberRegPrefix("karyo.intrinsic.clobber_reg");
 inline constexpr llvm::StringLiteral kClobberRange("karyo.intrinsic.clobber_range");
-inline constexpr llvm::StringLiteral kDivFaultPrefix("karyo.intrinsic.div_fault");
 inline constexpr llvm::StringLiteral kFastFail("karyo.intrinsic.fastfail");
 inline constexpr llvm::StringLiteral kSwi("karyo.intrinsic.swi");
 
@@ -75,6 +64,7 @@ inline constexpr llvm::StringLiteral kX86Rdtscp("karyo.x86.rdtscp");
 inline constexpr llvm::StringLiteral kX86SysInsn("karyo.x86.sys_insn");
 inline constexpr llvm::StringLiteral kX86UseropPrefix("karyo.x86.userop.");
 
+inline constexpr llvm::StringLiteral kKaryoPrefix("karyo.");
 inline constexpr llvm::StringLiteral kIntrinsicPrefix("karyo.intrinsic.");
 inline constexpr llvm::StringLiteral kX86Prefix("karyo.x86.");
 
@@ -83,6 +73,7 @@ inline constexpr llvm::StringLiteral kSymIatPrefix("__karyo_iat_");
 inline constexpr llvm::StringLiteral kSymExtStackWrite("__karyo_ext_stack_write");
 inline constexpr llvm::StringLiteral kSymExtStackRead("__karyo_ext_stack_read");
 inline constexpr llvm::StringLiteral kSymKeepSubbuf("__karyo_keep_subbuf");
+inline constexpr llvm::StringLiteral kSymKeepArena("__karyo_keep_arena");
 inline constexpr llvm::StringLiteral kSymKeepCloneArena("__karyo_keep_clone_arena");
 inline constexpr llvm::StringLiteral kSymRspProbe("__karyo_rsp_probe");
 inline constexpr llvm::StringLiteral kStackAllocaPrefix("karyo_stack");
@@ -106,9 +97,6 @@ Z3Policy z3_policy(Kind k);
 
 /// Returns true iff live calls to `name` must be rejected before COFF codegen.
 bool is_forbidden_in_coff(llvm::StringRef name);
-
-/// Gets or inserts `@karyo.intrinsic.div_fault.<op>.i<bits>` with pure, non-throwing attributes.
-llvm::FunctionCallee get_or_insert_div_fault(llvm::Module& mod, llvm::Type* out_ty, DivFaultOp op);
 
 /// Gets or inserts `@karyo.intrinsic.clobber_reg.i<bits>` with `(i32, i64) -> i<bits>`.
 llvm::FunctionCallee get_or_insert_clobber_reg(llvm::Module& mod, unsigned bits);
@@ -135,8 +123,8 @@ llvm::FunctionCallee get_or_insert_fastfail(llvm::Module& mod, unsigned ptr_bits
 /// Gets or inserts `@karyo.intrinsic.swi` with `(i<ptr_bits>) -> void`.
 llvm::FunctionCallee get_or_insert_swi(llvm::Module& mod, unsigned ptr_bits);
 
-/// Lowers all `@karyo.intrinsic.div_fault.*` calls in `mod` into conditional or unconditional
-/// `@llvm.trap()` blocks and removes dead `div_fault` declarations. Returns true if `mod` changed.
-bool lower_div_faults_to_traps(llvm::Module& mod);
+/// Gets or inserts `@karyo.x86.userop.<userop_name>` (disambiguated by signature if needed).
+llvm::FunctionCallee get_or_insert_x86_userop(llvm::Module& mod, llvm::StringRef userop_name, llvm::Type* ret_ty,
+                                              llvm::ArrayRef<llvm::Type*> arg_tys);
 
 }  // namespace karyo::intrinsics

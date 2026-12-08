@@ -204,7 +204,7 @@ IRMetrics LiftedModule::metrics() const {
         if (llvm::isa<llvm::IndirectBrInst>(&I)) ++m.indirect_br_count;
         if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
           if (auto* callee = ci->getCalledFunction()) {
-            if (callee->getName().starts_with("karyo.")) {
+            if (callee->getName().starts_with(intrinsics::kKaryoPrefix)) {
               ++m.intrinsic_count;
               if (callee->getName() == intrinsics::kJumpIndirect) {
                 ++m.indirect_br_count;
@@ -508,9 +508,6 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
       strip_fn->eraseFromParent();
     }
   }
-
-  // Lower division/remainder fault intrinsics into native trap blocks before addrspace legalization.
-  intrinsics::lower_div_faults_to_traps(*cloned);
 
   // Lower addrspace(1) loads/stores/inttoptr to addrspace(0) for native X86 COFF codegen.
   // Constant image-neighborhood VAs are lowered to external DSO-local `__karyo_va_<hex>` globals
@@ -1051,11 +1048,13 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
       llvm::MDNode* insn_va_md = make_va_md(pinsn.va);
       llvm::BasicBlock* start_bb = builder.GetInsertBlock();
       std::map<size_t, llvm::BasicBlock*> intra_bbs;
+      llvm::SmallVector<llvm::BasicBlock*, 4> created_bbs;
       llvm::BasicBlock* next_insn_bb = nullptr;
       struct InsnVaTagger {
         llvm::BasicBlock* start_bb;
         llvm::IRBuilder<>& builder;
         std::map<size_t, llvm::BasicBlock*>& intra_bbs;
+        llvm::SmallVector<llvm::BasicBlock*, 4>& created_bbs;
         llvm::BasicBlock*& next_insn_bb;
         llvm::MDNode* md;
         std::function<void(llvm::BasicBlock*, llvm::MDNode*)> tag_fn;
@@ -1065,9 +1064,12 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
           for (auto& [_, ibb] : intra_bbs) {
             tag_fn(ibb, md);
           }
+          for (llvm::BasicBlock* cbb : created_bbs) {
+            tag_fn(cbb, md);
+          }
           tag_fn(next_insn_bb, md);
         }
-      } va_tagger{start_bb, builder, intra_bbs, next_insn_bb, insn_va_md, tag_untagged_block};
+      } va_tagger{start_bb, builder, intra_bbs, created_bbs, next_insn_bb, insn_va_md, tag_untagged_block};
 
       if (i_idx < bb.instructions.size()) {
         const std::string& mnem = bb.instructions[i_idx].mnemonic;
@@ -1440,7 +1442,6 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
               builder.SetInsertPoint(dead_cont);
               break;
             }
-            std::string uname = intrinsics::kIntrinsicPrefix.str() + u_op;
             std::vector<llvm::Value*> args;
             std::vector<llvm::Type*> arg_tys;
             for (size_t k = 1; k < op.inputs.size(); ++k) {
@@ -1449,14 +1450,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
               arg_tys.push_back(v->getType());
             }
             llvm::Type* rty = op.output.has_value() ? llvm::Type::getIntNTy(ctx, op.output->size * 8) : void_ty;
-            auto* cty = llvm::FunctionType::get(rty, arg_tys, false);
-            if (auto* existing = mod.getFunction(uname); existing && existing->getFunctionType() != cty) {
-              uname += ".r" + std::to_string(rty->isVoidTy() ? 0u : rty->getIntegerBitWidth());
-              for (auto* at : arg_tys) {
-                uname += "_a" + std::to_string(at->isIntegerTy() ? at->getIntegerBitWidth() : 0u);
-              }
-            }
-            auto callee = mod.getOrInsertFunction(uname, cty);
+            auto callee = intrinsics::get_or_insert_x86_userop(mod, u_op, rty, arg_tys);
             llvm::Value* call_res = builder.CreateCall(callee, args);
             if (op.output.has_value()) {
               write_varnode(*op.output, call_res);
@@ -1479,8 +1473,8 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
                   aux_bytes = op.inputs[1].size;
                 }
               }
-              if (llvm::Value* lowered =
-                      lower_pure_pcode_op(builder, mod, op.opcode, pure_ins, op.output->size, aux_bytes)) {
+              if (llvm::Value* lowered = lower_pure_pcode_op(builder, mod, op.opcode, pure_ins, op.output->size,
+                                                             aux_bytes, &created_bbs)) {
                 write_varnode(*op.output, lowered);
                 break;
               }

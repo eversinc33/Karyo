@@ -1,6 +1,7 @@
 #include "alloca_analysis.hpp"
 
 #include <karyo/finite_domain.hpp>
+#include <karyo/intrinsics.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/DenseSet.h>
@@ -23,7 +24,7 @@
 namespace karyo::passes {
 
 uint32_t prune_dead_clobber_ranges(llvm::Module& mod) {
-  llvm::Function* clob_fn = mod.getFunction("karyo.intrinsic.clobber_range");
+  llvm::Function* clob_fn = mod.getFunction(intrinsics::kClobberRange);
   if (!clob_fn || clob_fn->use_empty()) return 0;
 
   const llvm::DataLayout& dl = mod.getDataLayout();
@@ -136,8 +137,8 @@ bool prune_switch_default(llvm::SwitchInst* sw, std::optional<llvm::APInt> fallb
   if (sw->getNumCases() == 1) {
     old_def->removePredecessor(bb, /*KeepOneInputPHIs=*/true);
     auto* new_br = llvm::BranchInst::Create(new_def, bb);
-    if (auto* md = sw->getMetadata(ctx.getMDKindID("karyo.va"))) {
-      new_br->setMetadata(ctx.getMDKindID("karyo.va"), md);
+    if (auto* md = sw->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+      new_br->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
     }
     sw->eraseFromParent();
     return true;
@@ -209,7 +210,7 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
   if (targets.empty()) return 0;
 
   std::unordered_map<std::string, VA> existing_syms;
-  if (auto* nmd = mod.getNamedMetadata("karyo.extern_syms")) {
+  if (auto* nmd = mod.getNamedMetadata(intrinsics::kMdExternSyms)) {
     for (unsigned i = 0; i < nmd->getNumOperands(); ++i) {
       const llvm::MDNode* node = nmd->getOperand(i);
       if (!node || node->getNumOperands() < 2) continue;
@@ -224,7 +225,7 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
 
   llvm::LLVMContext& ctx = mod.getContext();
   auto* i64_ty = llvm::Type::getInt64Ty(ctx);
-  auto* nmd = mod.getOrInsertNamedMetadata("karyo.extern_syms");
+  auto* nmd = mod.getOrInsertNamedMetadata(intrinsics::kMdExternSyms);
 
   uint32_t count = 0;
   for (auto& [ci, va] : targets) {

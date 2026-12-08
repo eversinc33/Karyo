@@ -188,6 +188,7 @@ std::vector<std::string> state_reg_names(Arch arch) {
 
 struct ConcreteRunResult {
   bool ok = false;
+  bool trapped = false;
   uint64_t ret_val = 0;
   std::map<uint64_t, uint64_t> state_out;
   std::unordered_map<uint64_t, uint8_t> target_writes;
@@ -544,6 +545,11 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       }
 
       if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(&I)) {
+        if (intr->getIntrinsicID() == llvm::Intrinsic::trap) {
+          res.trapped = true;
+          res.ok = true;
+          return res;
+        }
         if (intr->getType()->isStructTy()) {
           // Handled when ExtractValueInst inspects this IntrinsicInst
           continue;
@@ -684,11 +690,11 @@ bool may_alias_target_write(const llvm::Function& F, VA load_va, uint64_t load_b
         continue;
       }
       if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
-        if (cb->doesNotAccessMemory() || cb->onlyReadsMemory()) continue;
+        if (cb->doesNotAccessMemory() || cb->onlyReadsMemory() || cb->onlyAccessesInaccessibleMemory()) continue;
         if (const auto* callee = cb->getCalledFunction()) {
           const intrinsics::Z3Policy ipol = intrinsics::z3_policy(intrinsics::classify(callee->getName()));
           if (ipol == intrinsics::Z3Policy::IndirectJump || ipol == intrinsics::Z3Policy::PureEntryUF ||
-              ipol == intrinsics::Z3Policy::FreshPerInvocation || ipol == intrinsics::Z3Policy::PureIntrinsic) {
+              ipol == intrinsics::Z3Policy::FreshPerInvocation) {
             continue;
           }
         }
@@ -707,6 +713,7 @@ struct SymFunctionResult {
   z3::expr ret_expr;
   z3::expr ram_mem;
   z3::expr returned;
+  z3::expr trapped;
   z3::expr truncated;
   z3::expr ub_triggered;
   bool sound = true;
@@ -726,6 +733,7 @@ struct SymFunctionResult {
       : ret_expr(c),
         ram_mem(c),
         returned(c.bool_val(false)),
+        trapped(c.bool_val(false)),
         truncated(c.bool_val(false)),
         ub_triggered(c.bool_val(false)) {}
 };
@@ -1291,6 +1299,10 @@ class Z3Translator {
 
           if (auto* call = llvm::dyn_cast<llvm::CallBase>(&I)) {
             if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(&I)) {
+              if (intr->getIntrinsicID() == llvm::Intrinsic::trap) {
+                out.trapped = (out.trapped || st.reach).simplify();
+                break;
+              }
               if (intr->getType()->isStructTy()) continue;
               if (intr->getIntrinsicID() == llvm::Intrinsic::memset) {
                 if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(intr); msi && msi->isVolatile()) {
@@ -1385,8 +1397,7 @@ class Z3Translator {
                 continue;
               }
 
-              const bool is_pure_intrinsic_uf =
-                  (ipol == intrinsics::Z3Policy::PureEntryUF || ipol == intrinsics::Z3Policy::PureIntrinsic);
+              const bool is_pure_intrinsic_uf = (ipol == intrinsics::Z3Policy::PureEntryUF);
               const bool is_generic_pure_external_uf =
                   (ipol == intrinsics::Z3Policy::None && callee->isDeclaration() && callee->doesNotAccessMemory() &&
                    !call->doesNotReturn() && !callee->doesNotReturn() && !call->getType()->isVoidTy());
@@ -1711,42 +1722,45 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
         break;
       }
 
-      bool mismatch = (ra.ret_val != rb.ret_val) || (ra.state_out != rb.state_out);
-      if (!mismatch && ra.target_writes != rb.target_writes) {
-        bool inconclusive = false;
-        auto check_addr = [&](uint64_t addr) {
-          std::optional<uint8_t> ba;
-          if (auto it = ra.target_writes.find(addr); it != ra.target_writes.end()) {
-            ba = it->second;
-          } else if (opts.overlay) {
-            ba = opts.overlay->read_byte(addr);
-          }
-          std::optional<uint8_t> bb;
-          if (auto it = rb.target_writes.find(addr); it != rb.target_writes.end()) {
-            bb = it->second;
-          } else if (opts.overlay) {
-            bb = opts.overlay->read_byte(addr);
-          }
-          if (!ba || !bb) {
-            inconclusive = true;
-          } else if (*ba != *bb) {
-            mismatch = true;
-          }
-        };
-        for (const auto& [addr, _] : ra.target_writes) {
-          check_addr(addr);
-          if (mismatch || inconclusive) break;
-        }
-        if (!mismatch && !inconclusive) {
-          for (const auto& [addr, _] : rb.target_writes) {
-            if (ra.target_writes.contains(addr)) continue;
+      bool mismatch = (ra.trapped != rb.trapped);
+      if (!mismatch && !ra.trapped) {
+        mismatch = (ra.ret_val != rb.ret_val) || (ra.state_out != rb.state_out);
+        if (!mismatch && ra.target_writes != rb.target_writes) {
+          bool inconclusive = false;
+          auto check_addr = [&](uint64_t addr) {
+            std::optional<uint8_t> ba;
+            if (auto it = ra.target_writes.find(addr); it != ra.target_writes.end()) {
+              ba = it->second;
+            } else if (opts.overlay) {
+              ba = opts.overlay->read_byte(addr);
+            }
+            std::optional<uint8_t> bb;
+            if (auto it = rb.target_writes.find(addr); it != rb.target_writes.end()) {
+              bb = it->second;
+            } else if (opts.overlay) {
+              bb = opts.overlay->read_byte(addr);
+            }
+            if (!ba || !bb) {
+              inconclusive = true;
+            } else if (*ba != *bb) {
+              mismatch = true;
+            }
+          };
+          for (const auto& [addr, _] : ra.target_writes) {
             check_addr(addr);
             if (mismatch || inconclusive) break;
           }
-        }
-        if (inconclusive && !mismatch) {
-          all_concrete_ran = false;
-          break;
+          if (!mismatch && !inconclusive) {
+            for (const auto& [addr, _] : rb.target_writes) {
+              if (ra.target_writes.contains(addr)) continue;
+              check_addr(addr);
+              if (mismatch || inconclusive) break;
+            }
+          }
+          if (inconclusive && !mismatch) {
+            all_concrete_ran = false;
+            break;
+          }
         }
       }
       if (mismatch) {
@@ -1818,7 +1832,7 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
     if (!z3::eq(sa.ram_mem, sb.ram_mem)) {
       diff_body = diff_body || (sa.ram_mem != sb.ram_mem);
     }
-    z3::expr diff_cond = (sa.returned != sb.returned) || (sa.returned && diff_body);
+    z3::expr diff_cond = (sa.trapped != sb.trapped) || (sa.returned != sb.returned) || (sa.returned && diff_body);
     if (raw_abi) {
       for (const auto& [slot_idx, expr_a] : sa.state_out) {
         if (sb.state_out.contains(slot_idx)) {

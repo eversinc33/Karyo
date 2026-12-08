@@ -485,7 +485,8 @@ class LiftedIR:
                 self._handle, int(inst.bb_index), int(inst.inst_index), int(value)
             )
         )
-        self._sync_workspace()
+        if ok:
+            self._sync_workspace()
         return ok
 
     def fold_table_load(
@@ -515,7 +516,8 @@ class LiftedIR:
                 bool(require_const),
             )
         )
-        self._sync_workspace()
+        if ok:
+            self._sync_workspace()
         return ok
 
     def replace_uses_with_const(
@@ -534,7 +536,8 @@ class LiftedIR:
                 bool(erase),
             )
         )
-        self._sync_workspace()
+        if ok:
+            self._sync_workspace()
         return ok
 
     def erase_if_dead(self, inst: IRInstruction) -> bool:
@@ -567,7 +570,8 @@ class LiftedIR:
                 str(default_block),
             )
         )
-        self._sync_workspace()
+        if ok:
+            self._sync_workspace()
         return ok
 
     def redirect_branch(self, inst: IRInstruction, old_succ: str, new_succ: str) -> bool:
@@ -708,17 +712,20 @@ class LiftedIR:
 
     def fold_overlay(self, overlay: OverlayMap) -> int:
         count = int(_native.module_fold_overlay(self._handle, overlay._handle))
-        self._sync_workspace()
+        if count > 0:
+            self._sync_workspace()
         return count
 
     def promote_stack(self) -> int:
         count = int(_native.module_promote_stack(self._handle))
-        self._sync_workspace()
+        if count > 0:
+            self._sync_workspace()
         return count
 
     def cleanup_partial_regs(self) -> int:
         count = int(_native.module_cleanup_partial_regs(self._handle))
-        self._sync_workspace()
+        if count > 0:
+            self._sync_workspace()
         return count
 
     def find_dispatchers(self) -> List[DispatcherInfo]:
@@ -755,22 +762,26 @@ class LiftedIR:
                 ov_handle,
             )
         )
-        self._sync_workspace()
+        if count > 0:
+            self._sync_workspace()
         return count
 
     def simplify_mba(self) -> int:
         count = int(_native.module_simplify_mba(self._handle))
-        self._sync_workspace()
+        if count > 0:
+            self._sync_workspace()
         return count
 
     def propagate_branch_conditions(self) -> int:
         count = int(_native.module_propagate_branch_conditions(self._handle))
-        self._sync_workspace()
+        if count > 0:
+            self._sync_workspace()
         return count
 
     def propagate_finite_sets(self) -> int:
         count = int(_native.module_propagate_finite_sets(self._handle))
-        self._sync_workspace()
+        if count > 0:
+            self._sync_workspace()
         return count
 
     def cobra_simplify(
@@ -788,7 +799,8 @@ class LiftedIR:
                 self._handle, bool(verify_z3), max_vars, min_ast_size, total_timeout_ms, max_exprs
             )
         )
-        self._sync_workspace()
+        if count > 0:
+            self._sync_workspace()
         return count
 
     def fold_opaque_predicates(
@@ -798,7 +810,8 @@ class LiftedIR:
     ) -> int:
         ov_handle = overlay._handle if overlay is not None else None
         count = int(_native.module_fold_opaque_predicates(self._handle, ov_handle, timeout_ms))
-        self._sync_workspace()
+        if count > 0:
+            self._sync_workspace()
         return count
 
     def enumerate_indirect_targets(
@@ -824,22 +837,26 @@ class LiftedIR:
                 self._handle, ov_handle, max_targets, timeout_ms
             )
         )
-        self._sync_workspace()
+        if count > 0:
+            self._sync_workspace()
         return count
 
     def promote_memory_arena(self, base_va: int, size: int, name: str = "karyo_arena", zero_init: bool = False) -> int:
         count = int(_native.module_promote_memory_arena(self._handle, base_va, size, name, zero_init))
-        self._sync_workspace()
+        if count > 0:
+            self._sync_workspace()
         return count
 
     def cleanup_split_phis(self) -> int:
         count = int(_native.module_cleanup_split_phis(self._handle))
-        self._sync_workspace()
+        if count > 0:
+            self._sync_workspace()
         return count
 
     def localize_stack_frame(self) -> int:
         count = int(_native.module_localize_stack_frame(self._handle))
-        self._sync_workspace()
+        if count > 0:
+            self._sync_workspace()
         return count
 
     def run_passes(

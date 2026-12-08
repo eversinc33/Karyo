@@ -11,6 +11,7 @@
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/InstructionSimplify.h>
 #include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
@@ -1113,7 +1114,9 @@ class NodeStepper {
             return false;
           }
         }
-        llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+        bool terminated = false;
+        llvm::Value* res = lower_pure_pcode(s, ir, op.opcode, {a.ir, b.ir}, op.output->size, 0, &terminated);
+        if (terminated) return true;
         write_vn(s, *op.output, SymVal{res, std::nullopt}, ir);
         return false;
       }
@@ -1783,17 +1786,9 @@ class NodeStepper {
           args.push_back(v.ir);
           arg_tys.push_back(v.ir->getType());
         }
-        std::string intr_name = std::string(intrinsics::kIntrinsicPrefix) + uname;
         llvm::Type* rty =
             op.output.has_value() ? llvm::Type::getIntNTy(*sess_.ctx_, op.output->size * 8) : ir.getVoidTy();
-        auto* cty = llvm::FunctionType::get(rty, arg_tys, false);
-        if (auto* existing = sess_.mod_->getFunction(intr_name); existing && existing->getFunctionType() != cty) {
-          intr_name += ".r" + std::to_string(rty->isVoidTy() ? 0u : rty->getIntegerBitWidth());
-          for (auto* at : arg_tys) {
-            intr_name += "_a" + std::to_string(at->isIntegerTy() ? at->getIntegerBitWidth() : 0u);
-          }
-        }
-        auto callee = sess_.mod_->getOrInsertFunction(intr_name, cty);
+        auto callee = intrinsics::get_or_insert_x86_userop(*sess_.mod_, uname, rty, arg_tys);
         llvm::Value* cres = ir.CreateCall(callee, args);
         if (op.output.has_value()) {
           write_vn(s, *op.output, SymVal{cres, std::nullopt}, ir);
@@ -1876,6 +1871,27 @@ class NodeStepper {
     stack.push_back(std::move(ff));
     stack.push_back(std::move(ft));
     return true;
+  }
+
+  llvm::Value* lower_pure_pcode(ExecStep& s, llvm::IRBuilder<>& ir, uint32_t opcode,
+                                llvm::ArrayRef<llvm::Value*> inputs, uint32_t out_bytes, uint64_t aux_bytes = 0,
+                                bool* terminated = nullptr) {
+    llvm::SmallVector<llvm::BasicBlock*, 4> new_bbs;
+    llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, opcode, inputs, out_bytes, aux_bytes, &new_bbs);
+    llvm::BasicBlock* cur_bb = ir.GetInsertBlock();
+    const bool dead_after_trap = !new_bbs.empty() && llvm::pred_empty(cur_bb);
+    for (llvm::BasicBlock* bb : new_bbs) {
+      if (dead_after_trap && bb == cur_bb) continue;
+      sess_.node_fork_bbs_[nk_].push_back(bb);
+    }
+    if (dead_after_trap) {
+      cur_bb->eraseFromParent();
+      if (terminated) *terminated = true;
+      return nullptr;
+    }
+    s.dst_bb = cur_bb;
+    if (terminated) *terminated = false;
+    return res;
   }
 
   ExplorerSession& sess_;

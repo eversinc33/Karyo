@@ -16,39 +16,11 @@
 
 namespace karyo::intrinsics {
 
-namespace {
-
-llvm::StringLiteral div_fault_op_name(DivFaultOp op) {
-  switch (op) {
-    case DivFaultOp::UDiv:
-      return "udiv";
-    case DivFaultOp::URem:
-      return "urem";
-    case DivFaultOp::SDiv:
-      return "sdiv";
-    case DivFaultOp::SRem:
-      return "srem";
-  }
-  return "udiv";
-}
-
-llvm::BasicBlock* create_div_trap_block(llvm::Module& mod, llvm::Function* fn, llvm::BasicBlock* insert_before) {
-  auto* trap_bb = llvm::BasicBlock::Create(mod.getContext(), "div_trap", fn, insert_before);
-  llvm::IRBuilder<> tb(trap_bb);
-  llvm::Function* trap_fn = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::trap);
-  tb.CreateCall(trap_fn);
-  tb.CreateUnreachable();
-  return trap_bb;
-}
-
-}  // namespace
-
 Kind classify(llvm::StringRef name) {
   if (name == kUnexplored) return Kind::Unexplored;
   if (name.starts_with(kEntryReg)) return Kind::EntryReg;
   if (name.starts_with(kClobberRegPrefix)) return Kind::ClobberReg;
   if (name == kClobberRange) return Kind::ClobberRange;
-  if (name.starts_with(kDivFaultPrefix)) return Kind::DivFault;
   if (name == kFastFail) return Kind::FastFail;
   if (name == kSwi || name.starts_with("karyo.intrinsic.swi.")) return Kind::Swi;
   if (name == kJumpIndirect) return Kind::JumpIndirect;
@@ -78,8 +50,6 @@ CoffPolicy coff_policy(Kind k) {
     case Kind::X86Rdtsc:
     case Kind::X86Rdtscp:
       return CoffPolicy::LowerToInlineAsm;
-    case Kind::DivFault:
-      return CoffPolicy::LowerToTrap;
     case Kind::CallIndirect:
     case Kind::FastFail:
     case Kind::Swi:
@@ -100,8 +70,6 @@ Z3Policy z3_policy(Kind k) {
       return Z3Policy::FreshPerInvocation;
     case Kind::ClobberRange:
       return Z3Policy::InvalidateMemory;
-    case Kind::DivFault:
-      return Z3Policy::PureIntrinsic;
     case Kind::Unexplored:
     case Kind::FastFail:
     case Kind::Swi:
@@ -117,22 +85,9 @@ Z3Policy z3_policy(Kind k) {
 }
 
 bool is_forbidden_in_coff(llvm::StringRef name) {
-  return coff_policy(classify(name)) == CoffPolicy::Reject;
-}
-
-llvm::FunctionCallee get_or_insert_div_fault(llvm::Module& mod, llvm::Type* out_ty, DivFaultOp op) {
-  assert(out_ty != nullptr && out_ty->isIntegerTy() && "div_fault requires an integer output type");
-  unsigned bits = out_ty->getIntegerBitWidth();
-  std::string fn_name =
-      std::string(kDivFaultPrefix) + "." + std::string(div_fault_op_name(op)) + ".i" + std::to_string(bits);
-  auto* fn_ty = llvm::FunctionType::get(out_ty, {out_ty, out_ty}, false);
-  auto fn_cal = mod.getOrInsertFunction(fn_name, fn_ty);
-  if (auto* fdecl = llvm::dyn_cast<llvm::Function>(fn_cal.getCallee())) {
-    fdecl->setDoesNotAccessMemory();
-    fdecl->setDoesNotThrow();
-    fdecl->setWillReturn();
-  }
-  return fn_cal;
+  const Kind k = classify(name);
+  if (coff_policy(k) == CoffPolicy::Reject) return true;
+  return k == Kind::None && (name.starts_with(kIntrinsicPrefix) || name.starts_with(kX86Prefix));
 }
 
 llvm::FunctionCallee get_or_insert_clobber_reg(llvm::Module& mod, unsigned bits) {
@@ -142,7 +97,9 @@ llvm::FunctionCallee get_or_insert_clobber_reg(llvm::Module& mod, unsigned bits)
   std::string fn_name = std::string(kClobberRegPrefix) + ".i" + std::to_string(bits);
   auto fn_cal = mod.getOrInsertFunction(fn_name, fn_ty);
   if (auto* fdecl = llvm::dyn_cast<llvm::Function>(fn_cal.getCallee())) {
-    fdecl->setDoesNotAccessMemory();
+    // Model clobber_reg as reading inaccessible state so DCE can remove unused clobbers
+    // while LICM/GVN cannot hoist or CSE live clobbers past calls that may modify state.
+    fdecl->setMemoryEffects(llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::Ref));
     fdecl->setDoesNotThrow();
     fdecl->setWillReturn();
   }
@@ -223,90 +180,17 @@ llvm::FunctionCallee get_or_insert_swi(llvm::Module& mod, unsigned ptr_bits) {
   return mod.getOrInsertFunction(kSwi, fn_ty);
 }
 
-bool lower_div_faults_to_traps(llvm::Module& mod) {
-  llvm::SmallVector<llvm::CallInst*, 16> calls;
-  for (llvm::Function& fn : mod) {
-    if (classify(fn.getName()) != Kind::DivFault) continue;
-    for (llvm::User* user : fn.users()) {
-      if (auto* ci = llvm::dyn_cast<llvm::CallInst>(user)) {
-        calls.push_back(ci);
-      }
+llvm::FunctionCallee get_or_insert_x86_userop(llvm::Module& mod, llvm::StringRef userop_name, llvm::Type* ret_ty,
+                                              llvm::ArrayRef<llvm::Type*> arg_tys) {
+  std::string fn_name = kX86UseropPrefix.str() + userop_name.str();
+  auto* fn_ty = llvm::FunctionType::get(ret_ty, arg_tys, false);
+  if (auto* existing = mod.getFunction(fn_name); existing && existing->getFunctionType() != fn_ty) {
+    fn_name += ".r" + std::to_string(ret_ty->isVoidTy() ? 0u : ret_ty->getIntegerBitWidth());
+    for (llvm::Type* at : arg_tys) {
+      fn_name += "_a" + std::to_string(at->isIntegerTy() ? at->getIntegerBitWidth() : 0u);
     }
   }
-
-  bool changed = false;
-  for (llvm::CallInst* fault_call : calls) {
-    llvm::SelectInst* matching_select = nullptr;
-    llvm::Value* ok_val = nullptr;
-    bool fault_on_true = false;
-    if (fault_call->hasOneUse()) {
-      if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(*fault_call->user_begin())) {
-        if (sel->getParent() == fault_call->getParent() && sel->getCondition()->getType()->isIntegerTy(1)) {
-          if (sel->getFalseValue() == fault_call && sel->getTrueValue() != fault_call) {
-            matching_select = sel;
-            ok_val = sel->getTrueValue();
-            fault_on_true = false;
-          } else if (sel->getTrueValue() == fault_call && sel->getFalseValue() != fault_call) {
-            matching_select = sel;
-            ok_val = sel->getFalseValue();
-            fault_on_true = true;
-          }
-        }
-      }
-    }
-
-    if (matching_select != nullptr) {
-      llvm::BasicBlock* orig_bb = matching_select->getParent();
-      llvm::Function* fn = orig_bb->getParent();
-      llvm::BasicBlock* ok_bb = orig_bb->splitBasicBlock(matching_select, "div_ok");
-      llvm::BasicBlock* trap_bb = create_div_trap_block(mod, fn, ok_bb);
-
-      llvm::Instruction* old_term = orig_bb->getTerminator();
-      llvm::IRBuilder<> br_b(old_term);
-      if (fault_on_true) {
-        br_b.CreateCondBr(matching_select->getCondition(), trap_bb, ok_bb);
-      } else {
-        br_b.CreateCondBr(matching_select->getCondition(), ok_bb, trap_bb);
-      }
-      old_term->eraseFromParent();
-
-      matching_select->replaceAllUsesWith(ok_val);
-      matching_select->eraseFromParent();
-      fault_call->eraseFromParent();
-      changed = true;
-      continue;
-    }
-
-    llvm::BasicBlock* orig_bb = fault_call->getParent();
-    llvm::Function* fn = orig_bb->getParent();
-    llvm::BasicBlock* cont_bb = orig_bb->splitBasicBlock(fault_call, "div_cont");
-    llvm::BasicBlock* trap_bb = create_div_trap_block(mod, fn, cont_bb);
-
-    cont_bb->removePredecessor(orig_bb);
-    llvm::Instruction* old_term = orig_bb->getTerminator();
-    llvm::IRBuilder<> br_b(old_term);
-    br_b.CreateBr(trap_bb);
-    old_term->eraseFromParent();
-
-    if (!fault_call->getType()->isVoidTy() && !fault_call->use_empty()) {
-      fault_call->replaceAllUsesWith(llvm::PoisonValue::get(fault_call->getType()));
-    }
-    fault_call->eraseFromParent();
-    changed = true;
-  }
-
-  llvm::SmallVector<llvm::Function*, 8> dead_decls;
-  for (llvm::Function& fn : mod) {
-    if (classify(fn.getName()) == Kind::DivFault && fn.isDeclaration() && fn.use_empty()) {
-      dead_decls.push_back(&fn);
-    }
-  }
-  for (llvm::Function* fn : dead_decls) {
-    fn->eraseFromParent();
-    changed = true;
-  }
-
-  return changed;
+  return mod.getOrInsertFunction(fn_name, fn_ty);
 }
 
 }  // namespace karyo::intrinsics

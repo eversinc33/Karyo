@@ -3,6 +3,8 @@
 #include <karyo/sleigh_engine.hpp>
 
 #include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Value.h>
@@ -41,9 +43,14 @@ void eliminate_dead_pcode_ops(PCodeBlock& block, const std::unordered_set<uint64
 /// For `CPUI_SUBPIECE`, pass `inputs = {in0}` and `aux_bytes = low_byte_offset`.
 /// For `CPUI_PIECE`, pass `inputs = {hi, lo}` and `aux_bytes = lo_size_bytes`.
 ///
+/// For division/remainder with a symbolic or faulting divisor, inserts explicit `@llvm.trap()`
+/// control-flow blocks into the enclosing function and advances `builder` to the live continuation
+/// block; any newly created `BasicBlock`s are appended to `created_bbs` when provided.
+///
 /// Returns `nullptr` if the opcode or operand width is not handled as a pure op (e.g., 80-bit
 /// x87 float fallback or memory/control-flow ops).
 llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, uint32_t opcode,
-                                 llvm::ArrayRef<llvm::Value*> inputs, uint32_t out_bytes, uint64_t aux_bytes = 0);
+                                 llvm::ArrayRef<llvm::Value*> inputs, uint32_t out_bytes, uint64_t aux_bytes = 0,
+                                 llvm::SmallVectorImpl<llvm::BasicBlock*>* created_bbs = nullptr);
 
 }  // namespace karyo
