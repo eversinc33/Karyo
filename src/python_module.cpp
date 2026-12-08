@@ -1784,6 +1784,25 @@ bool parse_emulation_input_case(PyObject* item, karyo::EmulationInputCase& ic) {
   if (PyObject* cm_seq = PyDict_GetItemString(item, "compare_mem")) {
     if (!parse_snap_ranges(cm_seq, ic.compare_mem)) return false;
   }
+  if (PyObject* cr_seq = PyDict_GetItemString(item, "compare_regs"); cr_seq && cr_seq != Py_None) {
+    if (!PySequence_Check(cr_seq) || PyUnicode_Check(cr_seq) || PyBytes_Check(cr_seq)) {
+      PyErr_SetString(PyExc_TypeError, "compare_regs must be a sequence of str");
+      return false;
+    }
+    Py_ssize_t n = PySequence_Size(cr_seq);
+    if (n < 0) return false;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+      PyObject* s = PySequence_GetItem(cr_seq, i);
+      const char* name = s && PyUnicode_Check(s) ? PyUnicode_AsUTF8(s) : nullptr;
+      if (!name) {
+        Py_XDECREF(s);
+        PyErr_SetString(PyExc_TypeError, "compare_regs entries must be strings");
+        return false;
+      }
+      ic.compare_regs.push_back(name);
+      Py_DECREF(s);
+    }
+  }
   return true;
 }
 }  // namespace

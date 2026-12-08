@@ -288,8 +288,8 @@ with proj.experiment("concolic_devirt") as exp:
    - Workspace snapshots live in `<workspace>.karyo/objects/*.zst` (zstd-compressed LLVM bitcode). When debugging a custom pass on round $N$, test it directly in `<1s` against the saved `.zst` bitcode (`karyo.module_from_bitcode` or `llvm-dis-19` / `opt-19 -passes=verify`) instead of re-running rounds $0 \dots N-1$.
 
 ```python
-# 4. Verify via relocated-PE emulation (works on both PE-backed and `from_raw_code` projects; accepts optional `overlay=ov`) and patch with dead-VM code wiping (`(va, size)`)
-emu_eq = fn.verify_by_emulation(inputs=[karyo.InputCase(args=[b"hello\x00"])], overlay=ov, max_insns=250000)
+# 4. Verify via relocated-PE emulation (checks `rax`/`eax`, `rsp`/`esp`, callee-saved regs/DF, auto-marshaled buffer payloads, `compare_regs`, and `compare_mem`; works on both PE-backed and `from_raw_code` projects)
+emu_eq = fn.verify_by_emulation(inputs=[karyo.InputCase(args=[b"hello\x00"], compare_regs=["edx"])], overlay=ov, max_insns=250000)
 assert emu_eq.passed, emu_eq.to_dict()
 
 proj.patch_binary("sample_devirt.exe", [fn], wipe_ranges=[(vm_lo, vm_hi - vm_lo)])

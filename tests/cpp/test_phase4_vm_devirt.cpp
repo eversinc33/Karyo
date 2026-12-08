@@ -84,6 +84,8 @@ std::vector<uint8_t> assemble_stack_vm() {
   };
 
   // Entry @ 0x140001000:
+  emit({0x56});                                                        // push rsi
+  emit({0x41, 0x54});                                                  // push r12
   emit({0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00});                    // sub rsp, 0x100
   emit({0x49, 0x89, 0xE4});                                            // mov r12, rsp
   emit({0x48, 0xBE, 0x00, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00});  // movabs rsi, 0x140002000
@@ -160,10 +162,12 @@ std::vector<uint8_t> assemble_stack_vm() {
   size_t jb6;
   emit_jmp32(jb6);
 
-  // HALT: pop result into RAX, restore RSP, ret
+  // HALT: pop result into RAX, restore RSP, callee-saved regs, ret
   size_t off_halt = buf.size();
   emit({0x49, 0x8B, 0x44, 0x24, 0xF8});              // mov rax, [r12 - 8]
   emit({0x48, 0x81, 0xC4, 0x00, 0x01, 0x00, 0x00});  // add rsp, 0x100
+  emit({0x41, 0x5C});                                // pop r12
+  emit({0x5E});                                      // pop rsi
   emit({0xC3});                                      // ret
 
   patch_rel32(p_op1, off_op1);
@@ -306,7 +310,7 @@ TEST(Phase6DevirtPrimitivesTest, ShowDisassemblyFindBytesAndEmulatorWatchpoints)
   // 2. find_bytes test: mov r12, rsp -> {0x49, 0x89, 0xE4}
   auto hits = proj->find_bytes({0x49, 0x89, 0xE4});
   ASSERT_GE(hits.size(), 1u);
-  EXPECT_EQ(hits[0], 0x140001007ULL);
+  EXPECT_EQ(hits[0], 0x14000100AULL);
 
   // 3. MicroEmulator TEB/PEB & watch_write_ranges test
   // mov rax, gs:[0x60]; mov rax, [rax + 0x10]; movabs rcx, 0x140003000; mov [rcx], rax; ret

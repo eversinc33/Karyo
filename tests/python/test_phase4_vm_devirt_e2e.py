@@ -82,6 +82,7 @@ def build_reg_table_vm_with_branch() -> tuple[bytes, bytes]:
         rel = target_off - (len(text) + 5)
         return b"\xE9" + struct.pack("<i", rel)
 
+    text += b"\x56\x41\x56\x41\x57"                        # push rsi; push r14; push r15
     text += b"\x49\xBE" + struct.pack("<Q", 0x140003000)  # movabs r14, 0x140003000 (&VMContext)
     text += b"\x49\x89\x0E"                               # mov [r14], rcx
     text += b"\x49\x89\x56\x08"                           # mov [r14 + 8], rdx
@@ -134,6 +135,7 @@ def build_reg_table_vm_with_branch() -> tuple[bytes, bytes]:
 
     off_h4 = len(text)
     text += b"\x49\x8B\x06"
+    text += b"\x41\x5F\x41\x5E\x5E"
     text += b"\xC3"
 
     base_text = 0x140001000
@@ -230,6 +232,7 @@ def test_encrypted_unpacking_bytecode_vm_devirtualization(tmp_path: Path) -> Non
     text += b"\x7C" + struct.pack("<b", rel_loop)
 
     vm_entry_va = 0x140001000 + len(text)
+    text += b"\x56\x41\x54"
     text += b"\x48\x81\xEC\x00\x01\x00\x00"
     text += b"\x49\x89\xE4"
     text += b"\x48\xBE" + struct.pack("<Q", 0x140003100)
@@ -261,7 +264,7 @@ def test_encrypted_unpacking_bytecode_vm_devirtualization(tmp_path: Path) -> Non
     off3 = len(text); text += b"\x48\x8B\x06\x48\x83\xC6\x08\x49\x89\x04\x24\x49\x83\xC4\x08"; emit_jmp32(off_disp)
     off4 = len(text); text += b"\x49\x83\xEC\x08\x49\x89\x04\x24\x49\x01\x44\x24\xF8"; emit_jmp32(off_disp)
     off5 = len(text); text += b"\x49\x83\xEC\x08\x49\x89\x04\x24\x49\x31\x44\x24\xF8"; emit_jmp32(off_disp)
-    offh = len(text); text += b"\x49\x8B\x44\x24\xF8\x48\x81\xC4\x00\x01\x00\x00\xC3"
+    offh = len(text); text += b"\x49\x8B\x44\x24\xF8\x48\x81\xC4\x00\x01\x00\x00\x41\x5C\x5E\xC3"
 
     for pos, dst in [(p1, off1), (p2, off2), (p3, off3), (p4, off4), (p5, off5), (ph, offh)]:
         struct.pack_into("<i", text, pos, dst - (pos + 4))
@@ -337,6 +340,7 @@ def test_aurastealer_style_vm_auto_discovery_custom_key_and_vmexit_call(tmp_path
     # VMENTER @ 0x140001000: pop rax (bytecode RVA); pop r11 (caller ret RIP); save r11 & args
     vm += b"\x58"                                              # pop rax (rva)
     vm += b"\x41\x5B"                                          # pop r11 (caller ret addr)
+    vm += b"\x55\x56\x57"                                      # push rbp; push rsi; push rdi
     vm += b"\x48\xBD" + struct.pack("<Q", 0x140003000)         # movabs rbp, 0x140003000
     vm += b"\x4C\x89\x5D\x18"                                  # mov [rbp+0x18], r11
     vm += b"\x48\x89\x4D\x00"                                  # mov [rbp+0x00], rcx
@@ -389,14 +393,14 @@ def test_aurastealer_style_vm_auto_discovery_custom_key_and_vmexit_call(tmp_path
     vm += b"\x48\x8B\x06"                                      # mov rax, [rsi] (callee VA)
     vm += b"\x48\x83\xC6\x08\x48\x89\x75\x20"                  # add rsi, 8; mov [rbp+0x20], rsi
     vm += b"\x48\x8B\x4D\x00"                                  # mov rcx, [rbp+0x00]
-    vm += b"\x48\x83\xEC\x20"                                  # sub rsp, 0x20 (Win64 shadow space)
+    vm += b"\x48\x83\xEC\x38"                                  # sub rsp, 0x38 (align 16B + Win64 shadow space)
     vm += b"\x41\x53"                                          # push r11 (re-entry return address)
     vm += b"\xFF\xE0"                                          # jmp rax (VMEXIT external jump-call!)
 
     # Re-entry stub after external call returns:
     off_reentry = len(vm)
     struct.pack_into("<Q", vm, off_reentry_patch_mov + 2, 0x140001000 + off_reentry)
-    vm += b"\x48\x83\xC4\x20"                                  # add rsp, 0x20
+    vm += b"\x48\x83\xC4\x38"                                  # add rsp, 0x38
     vm += b"\x48\xBD" + struct.pack("<Q", 0x140003000)         # movabs rbp, 0x140003000
     vm += b"\x48\x89\x45\x00"                                  # mov [rbp+0x00], rax (store return val)
     jmp_disp()
@@ -410,10 +414,12 @@ def test_aurastealer_style_vm_auto_discovery_custom_key_and_vmexit_call(tmp_path
     off_h2 = len(vm)
     jmp_disp()
 
-    # Handler 3 (VMEXIT_RET): rax = [rbp+0x00]; push [rbp+0x18]; ret
+    # Handler 3 (VMEXIT_RET): rax = [rbp+0x00]; restore rdi/rsi/rbp; push [rbp+0x18]; ret
     off_h3 = len(vm)
     vm += b"\x48\x8B\x45\x00"                                  # mov rax, [rbp+0x00]
-    vm += b"\xFF\x75\x18"                                      # push qword ptr [rbp+0x18]
+    vm += b"\x4C\x8B\x5D\x18"                                  # mov r11, [rbp+0x18]
+    vm += b"\x5F\x5E\x5D"                                      # pop rdi; pop rsi; pop rbp
+    vm += b"\x41\x53"                                          # push r11
     vm += b"\xC3"                                              # ret
 
     assert len(vm) <= 0x300

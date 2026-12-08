@@ -635,22 +635,22 @@ def test_post_opt_neg_bias_rejects_oob_dmax_and_compact_stack_large_neg_offset(t
     #   sub esp, 0x500             ; 81 EC 00 05 00 00
     #   mov byte [esp+0x101], 0xAA ; C6 84 24 01 01 00 00 AA
     #   mov byte [esp+0x400], 0x11 ; C6 84 24 00 04 00 00 11
-    #   lea esi, [esp+0x400]       ; 8D B4 24 00 04 00 00
+    #   lea edx, [esp+0x400]       ; 8D 94 24 00 04 00 00
     #   mov ecx, [esp+0x504]       ; 8B 8C 24 04 05 00 00
     #   and ecx, 0x2FF             ; 81 E1 FF 02 00 00
-    #   sub esi, ecx               ; 29 CE
-    #   movzx eax, byte ptr [esi]  ; 0F B6 06
+    #   sub edx, ecx               ; 29 CA
+    #   movzx eax, byte ptr [edx]  ; 0F B6 02
     #   add esp, 0x500             ; 81 C4 00 05 00 00
     #   ret                        ; C3
     entry_b = (
         b"\x81\xEC\x00\x05\x00\x00"
         b"\xC6\x84\x24" + struct.pack("<I", 0x101) + b"\xAA"
         b"\xC6\x84\x24" + struct.pack("<I", 0x400) + b"\x11"
-        b"\x8D\xB4\x24" + struct.pack("<I", 0x400)
+        b"\x8D\x94\x24" + struct.pack("<I", 0x400)
         + b"\x8B\x8C\x24" + struct.pack("<I", 0x504)
         + b"\x81\xE1\xFF\x02\x00\x00"
-        b"\x29\xCE"
-        b"\x0F\xB6\x06"
+        b"\x29\xCA"
+        b"\x0F\xB6\x02"
         b"\x81\xC4\x00\x05\x00\x00\xC3"
     )
     text_b[0 : len(entry_b)] = entry_b

@@ -39,6 +39,8 @@ constexpr int KARYO_UC_HOOK_BLOCK = 8;
 constexpr int KARYO_UC_HOOK_MEM_WRITE = 2048;
 
 // Unicorn 2.1 x86 register IDs (verified from system unicorn/x86_const.py)
+constexpr int KARYO_UC_REG_CS = 11;
+constexpr int KARYO_UC_REG_DS = 17;
 constexpr int KARYO_UC_REG_EAX = 19;
 constexpr int KARYO_UC_REG_EBP = 20;
 constexpr int KARYO_UC_REG_EBX = 21;
@@ -47,10 +49,24 @@ constexpr int KARYO_UC_REG_EDI = 23;
 constexpr int KARYO_UC_REG_EDX = 24;
 constexpr int KARYO_UC_REG_EFLAGS = 25;
 constexpr int KARYO_UC_REG_EIP = 26;
+constexpr int KARYO_UC_REG_ES = 28;
 constexpr int KARYO_UC_REG_ESI = 29;
 constexpr int KARYO_UC_REG_ESP = 30;
+constexpr int KARYO_UC_REG_FS = 32;
+constexpr int KARYO_UC_REG_GS = 33;
+constexpr int KARYO_UC_REG_SS = 49;
+constexpr int KARYO_UC_REG_XMM0 = 122;
+constexpr int KARYO_UC_REG_XMM6 = 128;
+constexpr int KARYO_UC_REG_GDTR = 243;
 constexpr int KARYO_UC_REG_FS_BASE = 250;
 constexpr int KARYO_UC_REG_GS_BASE = 251;
+
+struct karyo_uc_x86_mmr {
+  uint16_t selector;
+  uint64_t base;
+  uint32_t limit;
+  uint32_t flags;
+};
 
 constexpr int KARYO_UC_REG_RAX = 35;
 constexpr int KARYO_UC_REG_RBP = 36;
@@ -155,6 +171,15 @@ std::map<std::string, uint64_t> read_all_gprs(uc_engine* uc, Arch arch, const st
       regs["fs_base"] = fs_b;
     }
   }
+  const int max_xmm = (arch == Arch::X86_64) ? 16 : 8;
+  for (int i = 0; i < max_xmm; ++i) {
+    uint64_t xmm[2] = {0, 0};
+    if (uc_reg_read(uc, KARYO_UC_REG_XMM0 + i, xmm) == KARYO_UC_ERR_OK) {
+      std::string base = "xmm" + std::to_string(i);
+      regs[base] = xmm[0];
+      regs[base + "_hi"] = xmm[1];
+    }
+  }
   return regs;
 }
 
@@ -171,6 +196,7 @@ struct TraceHookCtx {
   uint64_t count = 0;
   bool record = true;
   bool stopped_cleanly = false;
+  bool stopped_at_noreturn = false;
   bool trace_truncated = false;
   Arch arch = Arch::X86_64;
   const std::vector<RegMapEntry>* rtable = nullptr;
@@ -331,6 +357,13 @@ void code_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_dat
   }
 }
 
+void noreturn_stop_hook_cb(uc_engine* uc, uint64_t /*address*/, uint32_t /*size*/, void* user_data) {
+  auto* ctx = static_cast<TraceHookCtx*>(user_data);
+  ctx->stopped_cleanly = true;
+  ctx->stopped_at_noreturn = true;
+  if (uc) uc_emu_stop(uc);
+}
+
 constexpr VA kDefaultStackBase = 0x7FF00000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
 constexpr size_t kDefaultStackSize = 0x80000;
 constexpr VA kRetSentinelVa = 0x7FE00000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
@@ -338,11 +371,207 @@ constexpr VA kTebBase64 = 0x7FFDF0000000ULL;  // KARYO-ALLOW: MicroEmulator synt
 constexpr VA kPebBase64 = 0x7FFD80000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
 constexpr VA kTebBase32 = 0x7FFDF000ULL;      // KARYO-ALLOW: MicroEmulator synthetic memory layout
 constexpr VA kPebBase32 = 0x7FFD8000ULL;      // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kGdtBase32 = 0x7FFC0000ULL;      // KARYO-ALLOW: MicroEmulator 32-bit GDT page
 constexpr size_t kTebPebSize = 0x2000;
 constexpr VA kDefaultScratchBase = 0x60000000ULL;   // KARYO-ALLOW: MicroEmulator synthetic memory layout
 constexpr VA kFallbackScratchBase = 0x10000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
 constexpr VA kX86UserLimitVa = 0xFFF00000ULL;       // KARYO-ALLOW: MicroEmulator synthetic memory layout
 constexpr VA kX64UserLimitVa = 0x7FFFFFFFFFFFULL;   // KARYO-ALLOW: MicroEmulator synthetic memory layout
+
+std::array<uint8_t, 8> encode_x86_gdt_desc(uint32_t base, uint32_t limit, uint8_t access, uint8_t flags) {
+  return {
+      static_cast<uint8_t>(limit & 0xFFU),
+      static_cast<uint8_t>((limit >> 8) & 0xFFU),
+      static_cast<uint8_t>(base & 0xFFU),
+      static_cast<uint8_t>((base >> 8) & 0xFFU),
+      static_cast<uint8_t>((base >> 16) & 0xFFU),
+      access,
+      static_cast<uint8_t>(((flags & 0x0FU) << 4) | ((limit >> 16) & 0x0FU)),
+      static_cast<uint8_t>((base >> 24) & 0xFFU),
+  };
+}
+
+bool has_reg_case_insensitive(const std::map<std::string, uint64_t>& regs, std::string_view needle) {
+  for (const auto& [k, _] : regs) {
+    if (detail::ascii_iequals(k, needle)) return true;
+  }
+  return false;
+}
+
+std::optional<uint64_t> lookup_reg_ci(const std::map<std::string, uint64_t>& regs, std::string_view needle) {
+  for (const auto& [k, v] : regs) {
+    if (detail::ascii_iequals(k, needle)) return v;
+  }
+  return std::nullopt;
+}
+
+void seed_callee_saved_canaries(Arch arch, EmulationOptions& opts) {
+  auto set_if_absent = [&](const char* name, uint64_t val) {
+    if (!has_reg_case_insensitive(opts.initial_regs, name)) {
+      opts.initial_regs[name] = val;
+    }
+  };
+  if (arch == Arch::X86_64) {
+    // KARYO-ALLOW: Non-zero ABI callee-saved canaries detect clobbers to 0.
+    static constexpr std::pair<const char*, uint64_t> kX64Canaries[] = {
+        {"rbx", 0x1111222233334444ULL},  // KARYO-ALLOW: ABI canary
+        {"rbp", 0x2222333344445555ULL},  // KARYO-ALLOW: ABI canary
+        {"rsi", 0x3333444455556666ULL},  // KARYO-ALLOW: ABI canary
+        {"rdi", 0x4444555566667777ULL},  // KARYO-ALLOW: ABI canary
+        {"r12", 0x5555666677778888ULL},  // KARYO-ALLOW: ABI canary
+        {"r13", 0x6666777788889999ULL},  // KARYO-ALLOW: ABI canary
+        {"r14", 0x777788889999AAAAULL},  // KARYO-ALLOW: ABI canary
+        {"r15", 0x88889999AAAABBBBULL},  // KARYO-ALLOW: ABI canary
+    };
+    for (const auto& [name, val] : kX64Canaries) {
+      set_if_absent(name, val);
+    }
+    for (int i = 6; i <= 15; ++i) {
+      std::string lo_name = "xmm" + std::to_string(i);
+      std::string hi_name = lo_name + "_hi";
+      uint64_t lo_val = 0x1020304050607000ULL + static_cast<uint64_t>(i);  // KARYO-ALLOW: ABI canary
+      uint64_t hi_val = 0xA0B0C0D0E0F01000ULL + static_cast<uint64_t>(i);  // KARYO-ALLOW: ABI canary
+      set_if_absent(lo_name.c_str(), lo_val);
+      set_if_absent(hi_name.c_str(), hi_val);
+    }
+  } else {
+    static constexpr std::pair<const char*, uint64_t> kX86Canaries[] = {
+        {"ebx", 0x11223344ULL},  // KARYO-ALLOW: ABI canary
+        {"ebp", 0x22334455ULL},  // KARYO-ALLOW: ABI canary
+        {"esi", 0x33445566ULL},  // KARYO-ALLOW: ABI canary
+        {"edi", 0x44556677ULL},  // KARYO-ALLOW: ABI canary
+    };
+    for (const auto& [name, val] : kX86Canaries) {
+      set_if_absent(name, val);
+    }
+  }
+}
+
+bool compare_emulation_outputs(Arch arch, const EmulationResult& ra, const EmulationResult& rb,
+                               bool compare_primary_ret, const std::vector<std::string>& compare_regs,
+                               const std::vector<std::pair<VA, size_t>>& compare_mem, const std::string& label_prefix,
+                               VectorDiffResult& vr) {
+  if (!ra.halted_cleanly || !rb.halted_cleanly) {
+    if (ra.hit_insn_limit || rb.hit_insn_limit) {
+      vr.status = "budget_exceeded";
+    } else if (!ra.halted_cleanly && !rb.halted_cleanly) {
+      vr.status = "both_faulted";
+    } else {
+      vr.status = "one_faulted";
+    }
+    vr.reason = label_prefix + "emulation error: A='" + ra.error + "' B='" + rb.error + "'";
+    return false;
+  }
+
+  if (ra.halted_at_noreturn || rb.halted_at_noreturn) {
+    if (!ra.halted_at_noreturn || !rb.halted_at_noreturn || ra.final_pc != rb.final_pc) {
+      vr.status = "ret_mismatch";
+      vr.reason = label_prefix + "Mismatch on noreturn API termination";
+      return false;
+    }
+  } else {
+    if (compare_primary_ret && vr.expected_ret != vr.actual_ret) {
+      vr.status = "ret_mismatch";
+      vr.reason = label_prefix + "Return value mismatch";
+      return false;
+    }
+
+    for (const auto& reg_spec : compare_regs) {
+      std::string low = to_lower_str(reg_spec);
+      if (low == "xmm0_32") {
+        auto va = lookup_reg_ci(ra.final_regs, "xmm0");
+        auto vb = lookup_reg_ci(rb.final_regs, "xmm0");
+        if (!va || !vb || (static_cast<uint32_t>(*va) != static_cast<uint32_t>(*vb))) {
+          vr.status = "ret_mismatch";
+          vr.reason = label_prefix + "Register xmm0_32 mismatch";
+          return false;
+        }
+      } else if (low == "xmm0_128") {
+        auto va_lo = lookup_reg_ci(ra.final_regs, "xmm0");
+        auto vb_lo = lookup_reg_ci(rb.final_regs, "xmm0");
+        auto va_hi = lookup_reg_ci(ra.final_regs, "xmm0_hi");
+        auto vb_hi = lookup_reg_ci(rb.final_regs, "xmm0_hi");
+        if (!va_lo || !vb_lo || !va_hi || !vb_hi || *va_lo != *vb_lo || *va_hi != *vb_hi) {
+          vr.status = "ret_mismatch";
+          vr.reason = label_prefix + "Register xmm0_128 mismatch";
+          return false;
+        }
+      } else {
+        auto va = lookup_reg_ci(ra.final_regs, low);
+        auto vb = lookup_reg_ci(rb.final_regs, low);
+        if (!va || !vb || *va != *vb) {
+          vr.status = "ret_mismatch";
+          vr.reason = label_prefix + "Register '" + reg_spec + "' mismatch";
+          return false;
+        }
+      }
+    }
+
+    const char* sp_reg = (arch == Arch::X86_64) ? "rsp" : "esp";
+    if (lookup_reg_ci(ra.final_regs, sp_reg) != lookup_reg_ci(rb.final_regs, sp_reg)) {
+      vr.status = "abi_mismatch";
+      vr.reason = label_prefix + std::string("Stack pointer (") + sp_reg + ") mismatch";
+      return false;
+    }
+
+    if (arch == Arch::X86_64) {
+      static constexpr const char* kX64CalleeSaved[] = {"rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"};
+      for (const char* cs : kX64CalleeSaved) {
+        if (lookup_reg_ci(ra.final_regs, cs) != lookup_reg_ci(rb.final_regs, cs)) {
+          vr.status = "abi_mismatch";
+          vr.reason = label_prefix + "Callee-saved register '" + cs + "' mismatch";
+          return false;
+        }
+      }
+      for (int i = 6; i <= 15; ++i) {
+        std::string lo_name = "xmm" + std::to_string(i);
+        std::string hi_name = lo_name + "_hi";
+        if (lookup_reg_ci(ra.final_regs, lo_name) != lookup_reg_ci(rb.final_regs, lo_name) ||
+            lookup_reg_ci(ra.final_regs, hi_name) != lookup_reg_ci(rb.final_regs, hi_name)) {
+          vr.status = "abi_mismatch";
+          vr.reason = label_prefix + "Callee-saved register '" + lo_name + "' mismatch";
+          return false;
+        }
+      }
+    } else {
+      static constexpr const char* kX86CalleeSaved[] = {"ebx", "ebp", "esi", "edi"};
+      for (const char* cs : kX86CalleeSaved) {
+        if (lookup_reg_ci(ra.final_regs, cs) != lookup_reg_ci(rb.final_regs, cs)) {
+          vr.status = "abi_mismatch";
+          vr.reason = label_prefix + "Callee-saved register '" + cs + "' mismatch";
+          return false;
+        }
+      }
+    }
+
+    constexpr uint64_t kDfMask = 0x400ULL;
+    uint64_t df_a = lookup_reg_ci(ra.final_regs, "eflags").value_or(0) & kDfMask;
+    uint64_t df_b = lookup_reg_ci(rb.final_regs, "eflags").value_or(0) & kDfMask;
+    if (df_a != df_b) {
+      vr.status = "abi_mismatch";
+      vr.reason = label_prefix + "Direction Flag (DF) mismatch";
+      return false;
+    }
+  }
+
+  for (const auto& [cmp_va, cmp_sz] : compare_mem) {
+    if (cmp_sz == 0) continue;
+    auto ita = ra.snapshots.find(cmp_va);
+    auto itb = rb.snapshots.find(cmp_va);
+    if (ita == ra.snapshots.end() || itb == rb.snapshots.end() || ita->second.size() != cmp_sz ||
+        itb->second.size() != cmp_sz || ita->second != itb->second) {
+      std::ostringstream hs;
+      hs << std::hex << cmp_va;
+      vr.status = "mem_mismatch";
+      vr.reason = label_prefix + "Memory/global mismatch at VA 0x" + hs.str();
+      return false;
+    }
+  }
+
+  vr.status = "match";
+  vr.reason = "matched";
+  return true;
+}
 
 }  // namespace
 
@@ -472,6 +701,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     } else {
       queue_map(kTebBase32, kTebPebSize);
       queue_map(kPebBase32, kTebPebSize);
+      queue_map(kGdtBase32, 0x1000);
     }
   }
   if (opts.stub_iat && !image.imports().empty()) {
@@ -524,9 +754,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   // Write synthetic TEB & PEB FIRST so explicit overlay regions override cleanly if desired
   if (opts.map_teb_peb) {
     if (arch_ == Arch::X86_64) {
-      constexpr uint64_t kTebBase64 = 0x7FFDF0000000ULL;
-      constexpr uint64_t kPebBase64 = 0x7FFD80000000ULL;
-      std::vector<uint8_t> teb(0x2000, 0);
+      std::vector<uint8_t> teb(kTebPebSize, 0);
       uint64_t stack_limit = stack_base;
       uint64_t stack_top = stack_base + stack_size;
       std::memcpy(teb.data() + 0x08, &stack_top, 8);
@@ -536,7 +764,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       uint64_t peb_addr = kPebBase64;
       std::memcpy(teb.data() + 0x60, &peb_addr, 8);
 
-      std::vector<uint8_t> peb(0x2000, 0);
+      std::vector<uint8_t> peb(kTebPebSize, 0);
       uint64_t img_base = image.image_base();
       std::memcpy(peb.data() + 0x10, &img_base, 8);
 
@@ -544,24 +772,47 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       if (!check_uc(uc_mem_write(guard.uc, kPebBase64, peb.data(), peb.size()), "uc_mem_write(PEB)")) return res;
       if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_GS_BASE, &kTebBase64), "uc_reg_write(GS_BASE)")) return res;
     } else {
-      constexpr uint64_t kTebBase32 = 0x7FFDF000ULL;
-      constexpr uint64_t kPebBase32 = 0x7FFD8000ULL;
-      std::vector<uint8_t> teb(0x2000, 0);
+      std::vector<uint8_t> teb(kTebPebSize, 0);
+      uint32_t seh_end = std::numeric_limits<uint32_t>::max();
       uint32_t stack_top = static_cast<uint32_t>(stack_base + stack_size);
       uint32_t stack_limit = static_cast<uint32_t>(stack_base);
       uint32_t teb_self = static_cast<uint32_t>(kTebBase32);
       uint32_t peb_addr = static_cast<uint32_t>(kPebBase32);
+      std::memcpy(teb.data() + 0x00, &seh_end, 4);
       std::memcpy(teb.data() + 0x04, &stack_top, 4);
       std::memcpy(teb.data() + 0x08, &stack_limit, 4);
       std::memcpy(teb.data() + 0x18, &teb_self, 4);
       std::memcpy(teb.data() + 0x30, &peb_addr, 4);
 
-      std::vector<uint8_t> peb(0x2000, 0);
+      std::vector<uint8_t> peb(kTebPebSize, 0);
       uint32_t img_base = static_cast<uint32_t>(image.image_base());
       std::memcpy(peb.data() + 0x08, &img_base, 4);
 
       if (!check_uc(uc_mem_write(guard.uc, kTebBase32, teb.data(), teb.size()), "uc_mem_write(TEB)")) return res;
       if (!check_uc(uc_mem_write(guard.uc, kPebBase32, peb.data(), peb.size()), "uc_mem_write(PEB)")) return res;
+
+      // Populate a minimal 32-bit GDT with flat CS (0x08), DS/ES/SS (0x10), and FS (0x38) -> TEB.
+      std::vector<uint8_t> gdt(64, 0);
+      auto cs_desc = encode_x86_gdt_desc(0, 0xFFFFFU, 0x9A, 0xC);
+      auto ds_desc = encode_x86_gdt_desc(0, 0xFFFFFU, 0x92, 0xC);
+      auto fs_desc =
+          encode_x86_gdt_desc(static_cast<uint32_t>(kTebBase32), static_cast<uint32_t>(kTebPebSize - 1), 0x92, 0x4);
+      std::memcpy(gdt.data() + 1 * 8, cs_desc.data(), 8);
+      std::memcpy(gdt.data() + 2 * 8, ds_desc.data(), 8);
+      std::memcpy(gdt.data() + 7 * 8, fs_desc.data(), 8);
+      if (!check_uc(uc_mem_write(guard.uc, kGdtBase32, gdt.data(), gdt.size()), "uc_mem_write(GDT)")) return res;
+
+      karyo_uc_x86_mmr gdtr{0, kGdtBase32, 63, 0};
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_GDTR, &gdtr), "uc_reg_write(GDTR)")) return res;
+      uint16_t sel_cs = 0x08;
+      uint16_t sel_ds = 0x10;
+      uint16_t sel_fs = 0x38;
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_CS, &sel_cs), "uc_reg_write(CS)")) return res;
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_DS, &sel_ds), "uc_reg_write(DS)")) return res;
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_ES, &sel_ds), "uc_reg_write(ES)")) return res;
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_SS, &sel_ds), "uc_reg_write(SS)")) return res;
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_FS, &sel_fs), "uc_reg_write(FS)")) return res;
+
       uint64_t fs_b = kTebBase32;
       uc_err fs_err = uc_reg_write(guard.uc, KARYO_UC_REG_FS_BASE, &fs_b);
       if (fs_err != KARYO_UC_ERR_OK && fs_err != KARYO_UC_ERR_ARG) {
@@ -582,10 +833,21 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     return res;
   }
 
-  // Optional deterministic stubs for imported Win32 IAT functions (`xor eax, eax; ret [N]`)
+  // Optional deterministic stubs for imported Win32 IAT functions (`xor eax, eax; ret [N]`),
+  // halting cleanly when control reaches a known `noreturn` API stub.
+  std::vector<VA> noreturn_stub_vas;
   if (opts.stub_iat && !image.imports().empty()) {
     for (size_t idx = 0; idx < image.imports().size(); ++idx) {
       VA stub_va = PEImage::kSyntheticImportBase + idx * PEImage::kSyntheticImportStride;
+      auto api_info = lookup_win32_api(image.imports()[idx].name);
+      if (api_info && api_info->is_noreturn) {
+        uint8_t stub_code[1] = {0x90};
+        if (!check_uc(uc_mem_write(guard.uc, stub_va, stub_code, sizeof(stub_code)), "uc_mem_write(iat_stub)")) {
+          return res;
+        }
+        noreturn_stub_vas.push_back(stub_va);
+        continue;
+      }
       uint16_t pop_n =
           (arch_ == Arch::X86) ? static_cast<uint16_t>(win32_stdcall_pop_bytes(image.imports()[idx].name)) : 0;
       if (pop_n > 0) {
@@ -634,10 +896,34 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     }
   }
 
-  // Apply caller-provided initial register values
+  // Apply caller-provided initial register values (GPRs + XMM0..XMM15 + EFLAGS)
   auto rtable = reg_table(arch_);
+  std::array<std::array<uint64_t, 2>, 16> xmm_init{};
+  std::array<bool, 16> xmm_active{};
   for (const auto& [rname, rval] : opts.initial_regs) {
     std::string low = to_lower_str(rname);
+    if (low == "eflags") {
+      if (arch_ == Arch::X86_64) {
+        uint64_t v64 = rval;
+        if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_EFLAGS, &v64), "uc_reg_write(EFLAGS)")) return res;
+      } else {
+        uint32_t v32 = static_cast<uint32_t>(rval);
+        if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_EFLAGS, &v32), "uc_reg_write(EFLAGS)")) return res;
+      }
+      continue;
+    }
+    if (low.rfind("xmm", 0) == 0 && low.size() >= 4) {
+      bool is_hi = (low.size() > 3 && low.compare(low.size() - 3, 3, "_hi") == 0);
+      std::string idx_str = is_hi ? low.substr(3, low.size() - 6) : low.substr(3);
+      if (!idx_str.empty() && idx_str.size() <= 2 && std::all_of(idx_str.begin(), idx_str.end(), ::isdigit)) {
+        int idx = std::stoi(idx_str);
+        if (idx >= 0 && idx < 16) {
+          xmm_init[idx][is_hi ? 1 : 0] = rval;
+          xmm_active[idx] = true;
+          continue;
+        }
+      }
+    }
     for (const auto& re : rtable) {
       if (low == re.name) {
         if (arch_ == Arch::X86_64) {
@@ -651,10 +937,32 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       }
     }
   }
+  for (int xi = 0; xi < 16; ++xi) {
+    if (xmm_active[xi]) {
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_XMM0 + xi, xmm_init[xi].data()), "uc_reg_write(XMM)")) {
+        return res;
+      }
+    }
+  }
 
   TraceHookCtx hook_ctx{
-      0, opts.record_trace, false,    false, arch_, &rtable, &res.executed_pcs, 0, &opts, &res.mem_writes, &res.bp_hits,
-      0, ret_sentinel,      guard.uc, {},    {},
+      0,
+      opts.record_trace,
+      false,
+      false,
+      false,
+      arch_,
+      &rtable,
+      &res.executed_pcs,
+      0,
+      &opts,
+      &res.mem_writes,
+      &res.bp_hits,
+      0,
+      ret_sentinel,
+      guard.uc,
+      {},
+      {},
   };
 
   ZydisDecoderInit(&hook_ctx.zydis_dec,
@@ -722,6 +1030,15 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     }
   }
 
+  for (VA nr_va : noreturn_stub_vas) {
+    uc_hook hh_nr = 0;
+    if (!check_uc(uc_hook_add(guard.uc, &hh_nr, KARYO_UC_HOOK_CODE, reinterpret_cast<void*>(&noreturn_stop_hook_cb),
+                              &hook_ctx, nr_va, nr_va),
+                  "uc_hook_add(noreturn_iat)")) {
+      return res;
+    }
+  }
+
   if (opts.max_insns == 0) {
     if (arch_ == Arch::X86_64) {
       uint64_t pc64 = start_va;
@@ -743,6 +1060,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   err = uc_emu_start(guard.uc, start_va, until_va, 0, opts.max_insns);
   res.insns_executed = hook_ctx.count;
   res.trace_truncated = hook_ctx.trace_truncated;
+  res.halted_at_noreturn = hook_ctx.stopped_at_noreturn;
   res.final_regs = read_all_gprs(guard.uc, arch_, rtable);
   res.final_pc = res.final_regs[arch_ == Arch::X86_64 ? "rip" : "eip"];
   if (err == KARYO_UC_ERR_OK) {
@@ -827,27 +1145,25 @@ DifferentialTestResult MicroEmulator::differential_test(const PEImage& image_a, 
       opts.initial_regs[arg_regs[k]] = val;
     }
     if (i == 1 && arg_regs.size() >= 2) opts.initial_regs[arg_regs[1]] = 0;
+    seed_callee_saved_canaries(arch, opts);
 
     auto ra = emu.emulate(image_a, va_a, base_overlay_a, opts);
     auto rb = emu.emulate(image_b, va_b, base_overlay_b, opts);
-
-    if (!ra.halted_cleanly || !rb.halted_cleanly) {
-      out.failing_input = opts.initial_regs;
-      out.reason = "Emulation error: A='" + ra.error + "' B='" + rb.error + "'";
-      return out;
-    }
 
     out.total_insns_a += ra.insns_executed;
     out.total_insns_b += rb.insns_executed;
     ++out.vectors_tested;
 
-    uint64_t ret_a = ra.final_regs[ret_reg];
-    uint64_t ret_b = rb.final_regs[ret_reg];
-    if (ret_a != ret_b) {
+    uint64_t ret_a = ra.final_regs.contains(ret_reg) ? ra.final_regs[ret_reg] : 0;
+    uint64_t ret_b = rb.final_regs.contains(ret_reg) ? rb.final_regs[ret_reg] : 0;
+    VectorDiffResult vr;
+    vr.expected_ret = ret_a;
+    vr.actual_ret = ret_b;
+    if (!compare_emulation_outputs(arch, ra, rb, true, {}, {}, "", vr)) {
       out.failing_input = opts.initial_regs;
       out.expected_ret = ret_a;
       out.actual_ret = ret_b;
-      out.reason = "Return value mismatch during Unicorn differential test";
+      out.reason = vr.reason;
       return out;
     }
   }
@@ -858,7 +1174,8 @@ DifferentialTestResult MicroEmulator::differential_test(const PEImage& image_a, 
 }
 
 void MicroEmulator::marshal_input_case(Arch arch, const EmulationInputCase& ic, EmulationOptions& opts, OverlayMap& ov,
-                                       OverlayMap* mirror_ov, const PEImage* image_a, const PEImage* image_b) {
+                                       OverlayMap* mirror_ov, const PEImage* image_a, const PEImage* image_b,
+                                       std::vector<std::pair<VA, size_t>>* out_arg_buffers) {
   static constexpr std::array<const char*, 4> kWin64ArgRegs = {"rcx", "rdx", "r8", "r9"};
 
   uint64_t total_scratch = 0;
@@ -920,6 +1237,7 @@ void MicroEmulator::marshal_input_case(Arch arch, const EmulationInputCase& ic, 
       } else {
         add_occupied(kTebBase32, kTebPebSize);
         add_occupied(kPebBase32, kTebPebSize);
+        add_occupied(kGdtBase32, 0x1000);
       }
     }
     std::sort(occupied.begin(), occupied.end());
@@ -952,13 +1270,6 @@ void MicroEmulator::marshal_input_case(Arch arch, const EmulationInputCase& ic, 
     }
   }
 
-  auto has_reg_case_insensitive = [](const std::map<std::string, uint64_t>& regs, std::string_view needle) {
-    for (const auto& [k, _] : regs) {
-      if (detail::ascii_iequals(k, needle)) return true;
-    }
-    return false;
-  };
-
   std::map<std::string, uint64_t> caller_regs = std::move(opts.initial_regs);
   std::vector<uint64_t> caller_stack = std::move(opts.stack_args);
   opts.initial_regs.clear();
@@ -973,6 +1284,10 @@ void MicroEmulator::marshal_input_case(Arch arch, const EmulationInputCase& ic, 
       ov.add_region(arg_val, padded, MemoryMutability::Mutable, "emu_arg_buf");
       if (mirror_ov) {
         mirror_ov->add_region(arg_val, padded, MemoryMutability::Mutable, "emu_arg_buf");
+      }
+      if (out_arg_buffers) {
+        out_arg_buffers->emplace_back(arg_val, padded.size());
+        opts.snapshot_ranges.emplace_back(arg_val, padded.size());
       }
       next_scratch_va = (next_scratch_va + padded.size() + 0xFFULL) & ~0xFFULL;
     }
@@ -1040,7 +1355,9 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
     opts.count_insns = true;
     opts.stub_iat = stub_iat;
     opts.max_insns = max_insns;
-    marshal_input_case(arch, ic, opts, ova, &ovb, &image_a, &image_b);
+    std::vector<std::pair<VA, size_t>> arg_buffers;
+    marshal_input_case(arch, ic, opts, ova, &ovb, &image_a, &image_b, &arg_buffers);
+    seed_callee_saved_canaries(arch, opts);
 
     auto ra = emu.emulate(image_a, va_a, &ova, opts);
     auto rb = emu.emulate(image_b, va_b, &ovb, opts);
@@ -1061,56 +1378,18 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
     out.total_insns_b += rb.insns_executed;
     ++out.vectors_tested;
 
-    auto record_first_failure = [&](const std::string& msg) {
+    std::vector<std::pair<VA, size_t>> all_cmp_mem = ic.compare_mem;
+    all_cmp_mem.insert(all_cmp_mem.end(), arg_buffers.begin(), arg_buffers.end());
+
+    const std::string prefix = "Case #" + std::to_string(ci) + " ";
+    if (!compare_emulation_outputs(arch, ra, rb, ic.compare_primary_ret, ic.compare_regs, all_cmp_mem, prefix, vr)) {
       if (out.reason.empty()) {
         out.failing_input = opts.initial_regs;
         out.failing_input["case_index"] = ci;
         out.expected_ret = ret_a;
         out.actual_ret = ret_b;
-        out.reason = msg;
+        out.reason = vr.reason;
       }
-    };
-
-    if (!ra.halted_cleanly || !rb.halted_cleanly) {
-      if (ra.hit_insn_limit || rb.hit_insn_limit) {
-        vr.status = "budget_exceeded";
-      } else if (!ra.halted_cleanly && !rb.halted_cleanly) {
-        vr.status = "both_faulted";
-      } else {
-        vr.status = "one_faulted";
-      }
-      vr.reason = "Case #" + std::to_string(ci) + " emulation error: A='" + ra.error + "' B='" + rb.error + "'";
-      record_first_failure(vr.reason);
-      out.results.push_back(std::move(vr));
-      continue;
-    }
-
-    if (ret_a != ret_b) {
-      vr.status = "ret_mismatch";
-      vr.reason = "Return value mismatch on InputCase #" + std::to_string(ci);
-      record_first_failure(vr.reason);
-      out.results.push_back(std::move(vr));
-      continue;
-    }
-
-    bool mem_ok = true;
-    for (const auto& [cmp_va, cmp_sz] : ic.compare_mem) {
-      auto ita = ra.snapshots.find(cmp_va);
-      auto itb = rb.snapshots.find(cmp_va);
-      if (ita == ra.snapshots.end() || itb == rb.snapshots.end() || ita->second.size() != cmp_sz ||
-          itb->second.size() != cmp_sz || ita->second != itb->second) {
-        std::ostringstream hs;
-        hs << std::hex << cmp_va;
-        vr.status = "mem_mismatch";
-        vr.reason = "Memory/global mismatch at VA 0x" + hs.str() + " on InputCase #" + std::to_string(ci);
-        record_first_failure(vr.reason);
-        mem_ok = false;
-        break;
-      }
-    }
-    if (mem_ok) {
-      vr.status = "match";
-      vr.reason = "matched";
     }
     out.results.push_back(std::move(vr));
   }
@@ -1121,18 +1400,5 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
   }
   return out;
 }
-
-constexpr VA kDefaultStackBase = 0x7FF00000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr size_t kDefaultStackSize = 0x80000;
-constexpr VA kRetSentinelVa = 0x7FE00000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr VA kTebBase64 = 0x7FFDF0000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr VA kPebBase64 = 0x7FFD80000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr VA kTebBase32 = 0x7FFDF000ULL;      // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr VA kPebBase32 = 0x7FFD8000ULL;      // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr size_t kTebPebSize = 0x2000;
-constexpr VA kDefaultScratchBase = 0x60000000ULL;   // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr VA kFallbackScratchBase = 0x10000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr VA kX86UserLimitVa = 0xFFF00000ULL;       // KARYO-ALLOW: MicroEmulator synthetic memory layout
-constexpr VA kX64UserLimitVa = 0x7FFFFFFFFFFFULL;   // KARYO-ALLOW: MicroEmulator synthetic memory layout
 
 }  // namespace karyo

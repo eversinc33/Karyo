@@ -88,6 +88,9 @@ class InputCase:
     - `mem`: Explicit `{va: bytes}` memory writes applied before running both functions.
     - `compare_mem`: Optional `[(va, size), ...]` ranges (globals or output buffers) verified
       for byte-for-byte equality after execution.
+    - `compare_regs`: Optional extra register names (e.g. `["edx"]`, `["xmm0"]`,
+      `["xmm0_32"]`, `["xmm0_128"]`) verified alongside `rax`/`eax`, `rsp`/`esp`,
+      callee-saved registers, Direction Flag (`DF`), and auto-marshaled buffer payloads.
     """
 
     args: Sequence[Union[int, bytes, bytearray, str]] = field(default_factory=list)
@@ -95,6 +98,7 @@ class InputCase:
     stack_args: Sequence[int] = field(default_factory=list)
     mem: Dict[int, bytes] = field(default_factory=dict)
     compare_mem: Sequence[tuple[int, int]] = field(default_factory=list)
+    compare_regs: Sequence[str] = field(default_factory=list)
 
     def to_native_dict(self) -> Dict[str, Any]:
         norm_args: List[Union[int, bytes]] = []
@@ -111,6 +115,7 @@ class InputCase:
             "stack_args": [int(x) for x in self.stack_args],
             "mem": {int(k): bytes(v) for k, v in self.mem.items()},
             "compare_mem": [(int(va), int(sz)) for va, sz in self.compare_mem],
+            "compare_regs": [str(r) for r in self.compare_regs],
         }
 
 

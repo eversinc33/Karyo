@@ -615,3 +615,213 @@ TEST(PEImageTest, VerifyByEmulationDynamicScratchAvoidsCollisionWithBaseAndMem) 
   ASSERT_EQ(diff.results.size(), 1u);
   EXPECT_EQ(diff.results[0].expected_ret, 0x51ULL);
 }
+
+TEST(PEImageTest, Phase2Soundness_VerifyByEmulationDetectsStdcallVsCdeclEspMismatch) {
+  // x86 stdcall (ret 8) vs cdecl (ret), both returning eax = 42.
+  const std::vector<uint8_t> stdcall_code = {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC2, 0x08, 0x00};
+  const std::vector<uint8_t> cdecl_code = {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
+  auto pe_a = karyo::PEImage::load_bytes(build_minimal_pe32(stdcall_code), "std8.exe");
+  auto pe_b = karyo::PEImage::load_bytes(build_minimal_pe32(cdecl_code), "cdecl.exe");
+  ASSERT_NE(pe_a, nullptr);
+  ASSERT_NE(pe_b, nullptr);
+
+  karyo::EmulationInputCase ic;
+  ic.stack_args = {1, 2};
+  auto diff =
+      karyo::MicroEmulator::verify_by_emulation(*pe_a, 0x00401000ULL, *pe_b, 0x00401000ULL, {ic}, nullptr, nullptr);
+  EXPECT_FALSE(diff.passed);
+  ASSERT_EQ(diff.results.size(), 1u);
+  EXPECT_EQ(diff.results[0].status, "abi_mismatch");
+}
+
+TEST(PEImageTest, Phase2Soundness_VerifyByEmulationDetectsCalleeSavedClobberAndDirectionFlag) {
+  const std::vector<uint8_t> rdata(8, 0);
+  // Good: mov eax, ecx; ret
+  const std::vector<uint8_t> good_code = {0x89, 0xC8, 0xC3};
+  // Bad 1: xor ebx, ebx; mov eax, ecx; ret (clobbers callee-saved RBX to 0)
+  const std::vector<uint8_t> clob_rbx = {0x31, 0xDB, 0x89, 0xC8, 0xC3};
+  // Bad 2: std; mov eax, ecx; ret (leaves Direction Flag DF=1)
+  const std::vector<uint8_t> dirty_df = {0xFD, 0x89, 0xC8, 0xC3};
+
+  auto pe_good = karyo::PEImage::load_bytes(build_minimal_pe64(good_code, rdata), "good64.exe");
+  auto pe_rbx = karyo::PEImage::load_bytes(build_minimal_pe64(clob_rbx, rdata), "rbx64.exe");
+  auto pe_df = karyo::PEImage::load_bytes(build_minimal_pe64(dirty_df, rdata), "df64.exe");
+  ASSERT_NE(pe_good, nullptr);
+  ASSERT_NE(pe_rbx, nullptr);
+  ASSERT_NE(pe_df, nullptr);
+
+  karyo::EmulationInputCase ic;
+  ic.args = {karyo::EmulationArg::from_scalar(7)};
+
+  auto diff_rbx = karyo::MicroEmulator::verify_by_emulation(*pe_good, 0x140001000ULL, *pe_rbx, 0x140001000ULL, {ic},
+                                                            nullptr, nullptr);
+  EXPECT_FALSE(diff_rbx.passed);
+  ASSERT_EQ(diff_rbx.results.size(), 1u);
+  EXPECT_EQ(diff_rbx.results[0].status, "abi_mismatch");
+
+  auto diff_df = karyo::MicroEmulator::verify_by_emulation(*pe_good, 0x140001000ULL, *pe_df, 0x140001000ULL, {ic},
+                                                           nullptr, nullptr);
+  EXPECT_FALSE(diff_df.passed);
+  ASSERT_EQ(diff_df.results.size(), 1u);
+  EXPECT_EQ(diff_df.results[0].status, "abi_mismatch");
+}
+
+TEST(PEImageTest, Phase2Soundness_VerifyByEmulationDetectsEdxXmm0AndAutoBufferMutation) {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / "karyo_phase2_emu_diff_test";
+  fs::remove_all(tmp_dir);
+  fs::create_directories(tmp_dir);
+
+  // (a) x86 i64 return: original returns eax=1, edx=2; candidate IR returns i64 ((3<<32)|1) (eax=1, edx=3).
+  {
+    const std::vector<uint8_t> code32 = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,  // mov eax, 1
+        0xBA, 0x02, 0x00, 0x00, 0x00,  // mov edx, 2
+        0xC3                           // ret
+    };
+    const fs::path exe32 = tmp_dir / "ret64_32.exe";
+    {
+      std::ofstream ofs(exe32, std::ios::binary);
+      auto bytes32 = build_minimal_pe32(code32);
+      ofs.write(reinterpret_cast<const char*>(bytes32.data()), static_cast<std::streamsize>(bytes32.size()));
+    }
+    auto proj = karyo::Project::create(exe32.string(), (tmp_dir / "ws32").string(), false);
+    ASSERT_NE(proj, nullptr);
+
+    auto cand = karyo::LiftedModule::from_ir(R"(
+define i64 @sub_401000() {
+entry:
+  ret i64 12884901889
+}
+)",
+                                             karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(cand, nullptr);
+    cand->set_image_bounds(proj->image().image_base(), proj->image().image_end());
+
+    karyo::EmulationInputCase ic;
+    auto diff = proj->verify_by_emulation(0x00401000ULL, {ic}, cand.get());
+    EXPECT_FALSE(diff.passed);
+    ASSERT_EQ(diff.results.size(), 1u);
+    EXPECT_EQ(diff.results[0].status, "ret_mismatch");
+  }
+
+  // (b) x64 FP return: original returns xmm0 = 1.0 (0x3FF0000000000000); candidate returns 2.0.
+  {
+    const std::vector<uint8_t> code64 = {
+        0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x3F,  // movabs rax, 0x3FF0000000000000 (1.0)
+        0x66, 0x48, 0x0F, 0x6E, 0xC0,                                // movq xmm0, rax
+        0x31, 0xC0,                                                  // xor eax, eax
+        0xC3                                                         // ret
+    };
+    const fs::path exe64 = tmp_dir / "ret_xmm0_64.exe";
+    {
+      std::ofstream ofs(exe64, std::ios::binary);
+      auto bytes64 = build_minimal_pe64(code64, std::vector<uint8_t>(8, 0));
+      ofs.write(reinterpret_cast<const char*>(bytes64.data()), static_cast<std::streamsize>(bytes64.size()));
+    }
+    auto proj = karyo::Project::create(exe64.string(), (tmp_dir / "ws64").string(), false);
+    ASSERT_NE(proj, nullptr);
+
+    auto cand = karyo::LiftedModule::from_ir(R"(
+define double @sub_140001000() {
+entry:
+  ret double 2.0
+}
+)",
+                                             karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(cand, nullptr);
+    cand->set_image_bounds(proj->image().image_base(), proj->image().image_end());
+
+    karyo::EmulationInputCase ic;
+    auto diff = proj->verify_by_emulation(0x140001000ULL, {ic}, cand.get());
+    EXPECT_FALSE(diff.passed);
+    ASSERT_EQ(diff.results.size(), 1u);
+    EXPECT_EQ(diff.results[0].status, "ret_mismatch");
+  }
+
+  // (c) Auto-marshaled byte-buffer argument mutated differently in place without explicit `compare_mem`.
+  {
+    const std::vector<uint8_t> rdata(8, 0);
+    // mov byte ptr [rcx], 0x41; xor eax, eax; ret
+    const std::vector<uint8_t> buf_a = {0xC6, 0x01, 0x41, 0x31, 0xC0, 0xC3};
+    // mov byte ptr [rcx], 0x42; xor eax, eax; ret
+    const std::vector<uint8_t> buf_b = {0xC6, 0x01, 0x42, 0x31, 0xC0, 0xC3};
+    auto pe_a = karyo::PEImage::load_bytes(build_minimal_pe64(buf_a, rdata), "bufa.exe");
+    auto pe_b = karyo::PEImage::load_bytes(build_minimal_pe64(buf_b, rdata), "bufb.exe");
+    ASSERT_NE(pe_a, nullptr);
+    ASSERT_NE(pe_b, nullptr);
+
+    karyo::EmulationInputCase ic;
+    ic.args = {karyo::EmulationArg::from_bytes({'a', 'b', 'c', 'd'})};
+    auto diff =
+        karyo::MicroEmulator::verify_by_emulation(*pe_a, 0x140001000ULL, *pe_b, 0x140001000ULL, {ic}, nullptr, nullptr);
+    EXPECT_FALSE(diff.passed);
+    ASSERT_EQ(diff.results.size(), 1u);
+    EXPECT_EQ(diff.results[0].status, "mem_mismatch");
+  }
+
+  fs::remove_all(tmp_dir);
+}
+
+TEST(PEImageTest, Phase2Soundness_EmulateX86ReadsFsSegmentTebAndPeb) {
+  // x86-32: mov eax, fs:[0x18]; mov edx, fs:[0x30]; mov ecx, fs:[0x00]; ret
+  const std::vector<uint8_t> code32 = {
+      0x64, 0xA1, 0x18, 0x00, 0x00, 0x00,        // mov eax, fs:[0x18] (TebSelf -> 0x7FFDF000)
+      0x64, 0x8B, 0x15, 0x30, 0x00, 0x00, 0x00,  // mov edx, fs:[0x30] (PEB -> 0x7FFD8000)
+      0x64, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00,  // mov ecx, fs:[0x00] (SEH -> 0xFFFFFFFF)
+      0xC3                                       // ret
+  };
+  auto img = karyo::PEImage::load_bytes(build_minimal_pe32(code32), "fs_teb32.exe");
+  ASSERT_NE(img, nullptr);
+
+  karyo::MicroEmulator emu(karyo::Arch::X86);
+  karyo::EmulationOptions opts;
+  opts.map_teb_peb = true;
+  auto res = emu.emulate(*img, 0x00401000ULL, nullptr, opts);
+  ASSERT_TRUE(res.halted_cleanly) << res.error;
+  EXPECT_EQ(res.final_regs["eax"], 0x7FFDF000ULL);
+  EXPECT_EQ(res.final_regs["edx"], 0x7FFD8000ULL);
+  EXPECT_EQ(res.final_regs["ecx"], 0xFFFFFFFFULL);
+}
+
+TEST(PEImageTest, Phase2Soundness_StubIatHaltsCleanlyOnNoreturnApi) {
+  std::vector<uint8_t> placeholder(16, 0x90);
+  std::vector<uint8_t> rdata(8, 0);
+  auto base_pe = build_minimal_pe64(placeholder, rdata);
+
+  karyo::PatchExtras add_extras;
+  add_extras.add_imports["KERNEL32.dll"] = {"ExitProcess"};
+  auto [rep1, pe_with_imp] = karyo::PEPatcher::patch_pe_to_memory(base_pe, {}, {}, {}, add_extras);
+  ASSERT_TRUE(rep1.import_iat_vas.contains("ExitProcess"));
+
+  const karyo::VA entry_va = 0x140001000ULL;
+  const karyo::VA ep_iat_va = rep1.import_iat_vas.at("ExitProcess");
+  const int32_t disp32 = static_cast<int32_t>(static_cast<int64_t>(ep_iat_va) - static_cast<int64_t>(entry_va + 6));
+  // call qword ptr [__imp_ExitProcess]; ud2
+  const std::vector<uint8_t> code = {
+      0xFF,
+      0x15,
+      static_cast<uint8_t>(disp32 & 0xFF),
+      static_cast<uint8_t>((disp32 >> 8) & 0xFF),
+      static_cast<uint8_t>((disp32 >> 16) & 0xFF),
+      static_cast<uint8_t>((disp32 >> 24) & 0xFF),
+      0x0F,
+      0x0B,  // ud2 (must never execute!)
+  };
+
+  karyo::PatchExtras patch_extras;
+  patch_extras.raw_patches.emplace_back(entry_va, code);
+  auto [rep2, final_pe] = karyo::PEPatcher::patch_pe_to_memory(pe_with_imp, {}, {}, {}, patch_extras);
+  (void)rep2;
+
+  auto img = karyo::PEImage::load_bytes(final_pe, "exitproc.exe");
+  ASSERT_NE(img, nullptr);
+
+  karyo::MicroEmulator emu(karyo::Arch::X86_64);
+  karyo::EmulationOptions opts;
+  opts.stub_iat = true;
+  opts.initial_regs["rcx"] = 0;
+  auto res = emu.emulate(*img, entry_va, nullptr, opts);
+  EXPECT_TRUE(res.halted_cleanly) << res.error;
+  EXPECT_EQ(res.final_pc, karyo::PEImage::kSyntheticImportBase);
+}

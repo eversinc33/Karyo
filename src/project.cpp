@@ -1,6 +1,12 @@
 #include <karyo/project.hpp>
 
 #include <karyo/iat_binding.hpp>
+#include <karyo/intrinsics.hpp>
+#include <karyo/x86_reg_layout.hpp>
+
+#include <llvm/IR/Function.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Type.h>
 
 #include <algorithm>
 #include <sstream>
@@ -430,7 +436,63 @@ DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<Emu
     }
   }
 
-  return MicroEmulator::verify_by_emulation(*image_, va, *patched_img, va, cases, ov_a ? &*ov_a : nullptr,
+  std::vector<EmulationInputCase> effective_cases = cases;
+  if (!effective_cases.empty()) {
+    std::unique_ptr<LiftedModule> insp_owned;
+    const LiftedModule* insp_mod = candidate_mod;
+    if (!insp_mod && workspace_) {
+      if (auto bc = workspace_->load_function_ir(va)) {
+        insp_owned = LiftedModule::from_bitcode(*bc, image_->arch(), va);
+        insp_mod = insp_owned.get();
+      }
+    }
+    if (insp_mod) {
+      std::string fname = insp_mod->func_name();
+      const llvm::Function* fn = insp_mod->module().getFunction(fname);
+      if (!fn) {
+        for (const auto& f : insp_mod->module()) {
+          if (!f.isDeclaration()) {
+            fn = &f;
+            break;
+          }
+        }
+      }
+      if (fn && !use_raw_state_shim && !fn->hasFnAttribute(intrinsics::kAttrRawStateAbi)) {
+        const llvm::Type* rty = fn->getReturnType();
+        std::vector<std::string> auto_regs;
+        bool cmp_primary = !rty->isVoidTy();
+        if (image_->arch() == Arch::X86 && rty->isIntegerTy(64)) {
+          auto_regs.emplace_back("edx");
+        } else if (image_->arch() == Arch::X86_64 && rty->isFloatTy()) {
+          auto_regs.emplace_back("xmm0_32");
+          cmp_primary = false;
+        } else if (image_->arch() == Arch::X86_64 && rty->isDoubleTy()) {
+          auto_regs.emplace_back("xmm0");
+          cmp_primary = false;
+        } else if (image_->arch() == Arch::X86 && (rty->isFloatTy() || rty->isDoubleTy())) {
+          cmp_primary = false;
+        } else if (rty->isVectorTy()) {
+          auto_regs.emplace_back("xmm0_128");
+          cmp_primary = false;
+        }
+        for (auto& ec : effective_cases) {
+          if (!cmp_primary) ec.compare_primary_ret = false;
+          for (const auto& ar : auto_regs) {
+            bool has = false;
+            for (const auto& existing : ec.compare_regs) {
+              if (detail::ascii_iequals(existing, ar)) {
+                has = true;
+                break;
+              }
+            }
+            if (!has) ec.compare_regs.push_back(ar);
+          }
+        }
+      }
+    }
+  }
+
+  return MicroEmulator::verify_by_emulation(*image_, va, *patched_img, va, effective_cases, ov_a ? &*ov_a : nullptr,
                                             ov_b ? &*ov_b : nullptr, stub_iat, max_insns);
 }
 

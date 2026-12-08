@@ -80,11 +80,16 @@ struct EmulationInputCase {
   std::map<VA, std::vector<uint8_t>> mem;
   /// Optional `[va, size]` memory ranges (globals or output buffers) verified for byte equality.
   std::vector<std::pair<VA, size_t>> compare_mem;
+  /// Optional extra registers (e.g. `"edx"`, `"xmm0"`, `"xmm0_32"`, `"xmm0_hi"`) compared across A/B.
+  std::vector<std::string> compare_regs;
+  /// Compare primary return register (`rax`/`eax`); disabled automatically for void/XMM returns.
+  bool compare_primary_ret = true;
 };
 
 struct EmulationResult {
   bool halted_cleanly = false;
   bool hit_insn_limit = false;
+  bool halted_at_noreturn = false;
   uint64_t insns_executed = 0;
   VA final_pc = 0;
   std::map<std::string, uint64_t> final_regs;
@@ -106,7 +111,8 @@ struct EmulationResult {
 
 struct VectorDiffResult {
   uint32_t index = 0;
-  /// Status: "match" | "ret_mismatch" | "mem_mismatch" | "both_faulted" | "one_faulted" | "budget_exceeded".
+  /// Status: "match" | "ret_mismatch" | "abi_mismatch" | "mem_mismatch" | "both_faulted" | "one_faulted" |
+  /// "budget_exceeded".
   std::string status;
   uint64_t expected_ret = 0;
   uint64_t actual_ret = 0;
@@ -159,7 +165,8 @@ class MicroEmulator {
   /// allocating buffer arguments at a dynamic conflict-free page-aligned scratch base.
   static void marshal_input_case(Arch arch, const EmulationInputCase& ic, EmulationOptions& opts, OverlayMap& ov,
                                  OverlayMap* mirror_ov = nullptr, const PEImage* image_a = nullptr,
-                                 const PEImage* image_b = nullptr);
+                                 const PEImage* image_b = nullptr,
+                                 std::vector<std::pair<VA, size_t>>* out_arg_buffers = nullptr);
 
  private:
   Arch arch_;

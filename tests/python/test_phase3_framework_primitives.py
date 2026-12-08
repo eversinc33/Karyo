@@ -624,3 +624,54 @@ def test_lifted_ir_apply_pass_preserves_image_bounds_and_arch(tmp_path: Path) ->
     ir.apply_pass(stripped)
     assert ir.image_bounds == bounds_before
     assert "i386-pc-windows-msvc" in ir.text
+
+
+def test_input_case_compare_regs_and_auto_buffer_comparison(tmp_path: Path) -> None:
+    """InputCase.compare_regs checks secondary registers (edx) and mutable byte buffers."""
+    pe32 = _build_pe32_three_sections(
+        b"\x8B\x44\x24\x04\xC6\x00\x41\xB8\x01\x00\x00\x00\xBA\x02\x00\x00\x00\xC3"
+    )
+    exe = tmp_path / "buf_and_edx.exe"
+    exe.write_bytes(pe32)
+    proj = karyo.create(exe, tmp_path / "ws", discover_functions=False)
+    fn = proj.func(0x00401000)
+
+    # Candidate returns matching eax=1 but mismatches on edx=9.
+    cand_edx_bad = LiftedIR.from_ir(
+        'define i32 @sub_401000(ptr %p) {\nentry:\n  store i8 65, ptr %p\n  ret i32 1\n}\n',
+        arch="x86",
+        entry_va=0x00401000,
+    )
+    diff_edx = fn.verify_by_emulation(
+        inputs=[karyo.InputCase(args=[b"abcd"], compare_regs=["edx"])],
+        candidate=cand_edx_bad,
+    )
+    assert not diff_edx.passed
+    assert diff_edx.results[0].status == "ret_mismatch"
+
+    # Candidate matches eax=1 & edx=2, but writes 0x42 ('B') instead of 0x41 ('A') to arg buffer.
+    cand_buf_bad = LiftedIR.from_ir(
+        'define i64 @sub_401000(ptr %p) {\nentry:\n  store i8 66, ptr %p\n  ret i64 8589934593\n}\n',
+        arch="x86",
+        entry_va=0x00401000,
+    )
+    diff_buf = fn.verify_by_emulation(
+        inputs=[karyo.InputCase(args=[b"abcd"])],
+        candidate=cand_buf_bad,
+    )
+    assert not diff_buf.passed
+    assert diff_buf.results[0].status == "mem_mismatch"
+
+    # Exact match: eax=1, edx=2 (i64 8589934593), and *p == 'A' (65).
+    cand_ok = LiftedIR.from_ir(
+        'define i64 @sub_401000(ptr %p) {\nentry:\n  store i8 65, ptr %p\n  ret i64 8589934593\n}\n',
+        arch="x86",
+        entry_va=0x00401000,
+    )
+    diff_ok = fn.verify_by_emulation(
+        inputs=[karyo.InputCase(args=[b"abcd"])],
+        candidate=cand_ok,
+    )
+    assert diff_ok.passed
+    assert diff_ok.results[0].status == "match"
+
