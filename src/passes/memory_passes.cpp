@@ -27,6 +27,7 @@
 #include <llvm/Support/KnownBits.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -267,12 +268,36 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
 
     constexpr int64_t kEntryStackOff = 61440;
 
+    auto get_promotable_mem_access = [&](llvm::Instruction& I, uint64_t* access_sz_out = nullptr) -> llvm::Value* {
+      if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
+          li && li->getPointerAddressSpace() == kTargetAS && !li->isVolatile() && !li->isAtomic()) {
+        if (access_sz_out) *access_sz_out = dl.getTypeStoreSize(li->getType());
+        return li->getPointerOperand();
+      }
+      if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I);
+          si && si->getPointerAddressSpace() == kTargetAS && !si->isVolatile() && !si->isAtomic()) {
+        if (access_sz_out) *access_sz_out = dl.getTypeStoreSize(si->getValueOperand()->getType());
+        return si->getPointerOperand();
+      }
+      if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I);
+          rmw && rmw->getPointerAddressSpace() == kTargetAS && !rmw->isVolatile()) {
+        if (access_sz_out) *access_sz_out = dl.getTypeStoreSize(rmw->getValOperand()->getType());
+        return rmw->getPointerOperand();
+      }
+      if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I);
+          cx && cx->getPointerAddressSpace() == kTargetAS && !cx->isVolatile()) {
+        if (access_sz_out) *access_sz_out = dl.getTypeStoreSize(cx->getNewValOperand()->getType());
+        return cx->getPointerOperand();
+      }
+      return nullptr;
+    };
+
     // Determine the minimum unaligned stack offset so aligned-frame accesses are only promoted
     // when their worst-case alignment range cannot overlap any unaligned slot or caller frame.
     int64_t min_unaligned_off = kEntryStackOff;
     for (auto& BB : F) {
       for (auto& I : BB) {
-        llvm::Value* ptr_op = ir::get_mem_ptr_if_as(&I, kTargetAS, /*skip_volatile_atomic=*/true);
+        llvm::Value* ptr_op = get_promotable_mem_access(I);
         if (!ptr_op) continue;
         if (auto info = extract_stack_ptr_off(ptr_op)) {
           if (info->align_req == 0 && info->off >= 0) {
@@ -312,16 +337,7 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
     for (auto& BB : F) {
       for (auto& I : BB) {
         uint64_t access_sz = 0;
-        llvm::Value* ptr_op = nullptr;
-        if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
-            li && li->getPointerAddressSpace() == kTargetAS && !li->isVolatile() && !li->isAtomic()) {
-          ptr_op = li->getPointerOperand();
-          access_sz = dl.getTypeStoreSize(li->getType());
-        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I);
-                   si && si->getPointerAddressSpace() == kTargetAS && !si->isVolatile() && !si->isAtomic()) {
-          ptr_op = si->getPointerOperand();
-          access_sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
-        }
+        llvm::Value* ptr_op = get_promotable_mem_access(I, &access_sz);
         if (!ptr_op) continue;
         if (auto info = extract_stack_ptr_off(ptr_op); info && info->align_req > 0) {
           if (!is_aligned_access_safe(*info, access_sz)) {
@@ -348,30 +364,44 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
     // dominating stores cover the full loaded byte range.
     llvm::DominatorTree DT(F);
     struct PosStore {
-      llvm::StoreInst* si;
+      llvm::Instruction* si;
       int64_t off;
       uint64_t sz;
     };
     std::vector<PosStore> pos_stores;
     for (auto& BB : F) {
       for (auto& I : BB) {
-        if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-          if (si->getPointerAddressSpace() != kTargetAS || si->isVolatile() || si->isAtomic()) continue;
-          if (auto info = extract_stack_ptr_off(si->getPointerOperand())) {
+        llvm::Value* ptr_op = nullptr;
+        uint64_t sz = 0;
+        if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I);
+            si && si->getPointerAddressSpace() == kTargetAS && !si->isVolatile() && !si->isAtomic()) {
+          ptr_op = si->getPointerOperand();
+          sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
+        } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I);
+                   rmw && rmw->getPointerAddressSpace() == kTargetAS && !rmw->isVolatile()) {
+          ptr_op = rmw->getPointerOperand();
+          sz = dl.getTypeStoreSize(rmw->getValOperand()->getType());
+        } else if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I);
+                   cx && cx->getPointerAddressSpace() == kTargetAS && !cx->isVolatile()) {
+          ptr_op = cx->getPointerOperand();
+          sz = dl.getTypeStoreSize(cx->getNewValOperand()->getType());
+        }
+        if (ptr_op) {
+          if (auto info = extract_stack_ptr_off(ptr_op)) {
             if (info->align_req == 0 && info->off >= kEntryStackOff) {
-              uint64_t sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
-              pos_stores.push_back(PosStore{si, info->off, sz});
+              pos_stores.push_back(PosStore{&I, info->off, sz});
             }
           }
         }
       }
     }
-    auto has_dominating_local_store = [&](llvm::LoadInst* li, int64_t load_off, uint64_t load_sz) -> bool {
+    auto has_dominating_local_store = [&](llvm::Instruction* user, int64_t load_off, uint64_t load_sz) -> bool {
       for (uint64_t b = 0; b < load_sz; ++b) {
         int64_t byte_off = load_off + static_cast<int64_t>(b);
         bool covered = false;
         for (const auto& ps : pos_stores) {
-          if (byte_off >= ps.off && byte_off < ps.off + static_cast<int64_t>(ps.sz) && DT.dominates(ps.si, li)) {
+          if (ps.si != user && byte_off >= ps.off && byte_off < ps.off + static_cast<int64_t>(ps.sz) &&
+              DT.dominates(ps.si, user)) {
             covered = true;
             break;
           }
@@ -402,12 +432,24 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
     }
     for (auto& BB : F) {
       for (auto& I : BB) {
-        auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
-        if (!li || li->getPointerAddressSpace() != kTargetAS) continue;
-        uint64_t access_sz = dl.getTypeStoreSize(li->getType());
-        auto info = extract_stack_ptr_off(li->getPointerOperand());
+        llvm::Value* ptr_op = nullptr;
+        uint64_t access_sz = 0;
+        if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I); li && li->getPointerAddressSpace() == kTargetAS) {
+          ptr_op = li->getPointerOperand();
+          access_sz = dl.getTypeStoreSize(li->getType());
+        } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I);
+                   rmw && rmw->getPointerAddressSpace() == kTargetAS && !rmw->isVolatile()) {
+          ptr_op = rmw->getPointerOperand();
+          access_sz = dl.getTypeStoreSize(rmw->getValOperand()->getType());
+        } else if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I);
+                   cx && cx->getPointerAddressSpace() == kTargetAS && !cx->isVolatile()) {
+          ptr_op = cx->getPointerOperand();
+          access_sz = dl.getTypeStoreSize(cx->getNewValOperand()->getType());
+        }
+        if (!ptr_op) continue;
+        auto info = extract_stack_ptr_off(ptr_op);
         if (info && info->align_req == 0 && info->off >= kEntryStackOff &&
-            (!is_callee_shadow_space(info->off, access_sz) || !has_dominating_local_store(li, info->off, access_sz))) {
+            (!is_callee_shadow_space(info->off, access_sz) || !has_dominating_local_store(&I, info->off, access_sz))) {
           for (uint64_t b = 0; b < access_sz; ++b) {
             caller_frame_bytes.insert(info->off + static_cast<int64_t>(b));
           }
@@ -471,6 +513,35 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
 
     std::vector<llvm::Instruction*> to_erase;
     std::unordered_set<llvm::Instruction*> skipped_unbounded;
+    auto proven_off_align = [](uint64_t off, uint64_t max_align) -> llvm::Align {
+      const uint64_t cap = std::bit_floor(std::max<uint64_t>(1, max_align));
+      if (off == 0) return llvm::Align(cap);
+      const uint64_t low_bit = uint64_t{1} << std::countr_zero(off);
+      return llvm::Align(std::min<uint64_t>(cap, low_bit));
+    };
+    auto resolve_atomic_dst = [&](llvm::IRBuilder<>& B, llvm::Instruction* inst, llvm::Value* ptr_op,
+                                  uint64_t access_sz, llvm::Align& out_align) -> llvm::Value* {
+      auto info = extract_stack_ptr_off(ptr_op);
+      if (!info) return nullptr;
+      if (access_sz == 0 || info->off < 0 || !is_aligned_access_safe(*info, access_sz) ||
+          overlaps_unsafe_aligned(info->off, access_sz)) {
+        skipped_unbounded.insert(inst);
+        return nullptr;
+      }
+      if (info->align_req == 0 && info->off >= kEntryStackOff &&
+          (!is_callee_shadow_space(info->off, access_sz) || !has_dominating_local_store(inst, info->off, access_sz) ||
+           overlaps_caller_frame(info->off, access_sz))) {
+        const uint64_t rel = static_cast<uint64_t>(info->off - kEntryStackOff);
+        out_align = proven_off_align(rel, std::min<uint64_t>(access_sz, arch_ptr_size(arch)));
+        return emit_caller_stack_slot_ptr(B, mod, arch, rel, get_caller_frame_base());
+      }
+      if (info->off >= 0 && static_cast<uint64_t>(info->off) + access_sz <= stack_size) {
+        out_align = proven_off_align(static_cast<uint64_t>(info->off), access_sz);
+        required_stack_align = std::max(required_stack_align, std::max<uint64_t>(info->align_req, out_align.value()));
+        return B.CreateInBoundsGEP(i8_ty, stack_alloca, llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), info->off));
+      }
+      return nullptr;
+    };
     for (auto& BB : F) {
       for (auto& I : BB) {
         if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
@@ -635,6 +706,37 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
               }
             }
           }
+        } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+          if (rmw->getPointerAddressSpace() != kTargetAS || rmw->isVolatile()) continue;
+          llvm::IRBuilder<> B(rmw);
+          const uint64_t access_sz = dl.getTypeStoreSize(rmw->getValOperand()->getType());
+          llvm::Align eff_align(1);
+          if (llvm::Value* dst_ptr = resolve_atomic_dst(B, rmw, rmw->getPointerOperand(), access_sz, eff_align)) {
+            auto* new_rmw = B.CreateAtomicRMW(rmw->getOperation(), dst_ptr, rmw->getValOperand(), eff_align,
+                                              rmw->getOrdering(), rmw->getSyncScopeID());
+            if (auto* md = rmw->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+              new_rmw->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
+            }
+            rmw->replaceAllUsesWith(new_rmw);
+            to_erase.push_back(rmw);
+            ++promoted;
+          }
+        } else if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+          if (cx->getPointerAddressSpace() != kTargetAS || cx->isVolatile()) continue;
+          llvm::IRBuilder<> B(cx);
+          const uint64_t access_sz = dl.getTypeStoreSize(cx->getNewValOperand()->getType());
+          llvm::Align eff_align(1);
+          if (llvm::Value* dst_ptr = resolve_atomic_dst(B, cx, cx->getPointerOperand(), access_sz, eff_align)) {
+            auto* new_cx =
+                B.CreateAtomicCmpXchg(dst_ptr, cx->getCompareOperand(), cx->getNewValOperand(), eff_align,
+                                      cx->getSuccessOrdering(), cx->getFailureOrdering(), cx->getSyncScopeID());
+            if (auto* md = cx->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+              new_cx->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
+            }
+            cx->replaceAllUsesWith(new_cx);
+            to_erase.push_back(cx);
+            ++promoted;
+          }
         }
       }
     }
@@ -786,6 +888,43 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
               new_si->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
             }
             cross_erase.push_back(si);
+            ++promoted;
+          }
+        } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I);
+                   rmw && rmw->getPointerAddressSpace() == kTargetAS) {
+          if (rmw->isVolatile() || skipped_unbounded.contains(rmw)) continue;
+          uint64_t access_sz = dl.getTypeStoreSize(rmw->getValOperand()->getType());
+          if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(rmw->getPointerOperand());
+              itp && derives_from_stack(itp->getOperand(0), access_sz)) {
+            llvm::IRBuilder<> B(rmw);
+            llvm::Value* p0 = B.CreateIntToPtr(itp->getOperand(0), ptr0_ty);
+            required_stack_align = std::max(required_stack_align, rmw->getAlign().value());
+            auto* new_rmw = B.CreateAtomicRMW(rmw->getOperation(), p0, rmw->getValOperand(), rmw->getAlign(),
+                                              rmw->getOrdering(), rmw->getSyncScopeID());
+            if (auto* md = rmw->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+              new_rmw->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
+            }
+            rmw->replaceAllUsesWith(new_rmw);
+            cross_erase.push_back(rmw);
+            ++promoted;
+          }
+        } else if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I);
+                   cx && cx->getPointerAddressSpace() == kTargetAS) {
+          if (cx->isVolatile() || skipped_unbounded.contains(cx)) continue;
+          uint64_t access_sz = dl.getTypeStoreSize(cx->getNewValOperand()->getType());
+          if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cx->getPointerOperand());
+              itp && derives_from_stack(itp->getOperand(0), access_sz)) {
+            llvm::IRBuilder<> B(cx);
+            llvm::Value* p0 = B.CreateIntToPtr(itp->getOperand(0), ptr0_ty);
+            required_stack_align = std::max(required_stack_align, cx->getAlign().value());
+            auto* new_cx =
+                B.CreateAtomicCmpXchg(p0, cx->getCompareOperand(), cx->getNewValOperand(), cx->getAlign(),
+                                      cx->getSuccessOrdering(), cx->getFailureOrdering(), cx->getSyncScopeID());
+            if (auto* md = cx->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
+              new_cx->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
+            }
+            cx->replaceAllUsesWith(new_cx);
+            cross_erase.push_back(cx);
             ++promoted;
           }
         }

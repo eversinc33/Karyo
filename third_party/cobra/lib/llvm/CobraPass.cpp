@@ -45,7 +45,7 @@ uint32_t RunCobraOnFunction(llvm::Function &f, uint32_t max_vars, uint32_t min_a
     if (max_exprs > 0 && processed_exprs >= max_exprs) {
       break;
     }
-    uint32_t check_timeout_ms = 1500;
+    uint32_t check_timeout_ms = 5000;
     if (total_timeout_ms > 0) {
       auto elapsed =
           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count();
@@ -53,7 +53,7 @@ uint32_t RunCobraOnFunction(llvm::Function &f, uint32_t max_vars, uint32_t min_a
         break;
       }
       const int64_t rem = static_cast<int64_t>(total_timeout_ms) - elapsed;
-      check_timeout_ms = static_cast<uint32_t>(std::min<int64_t>(1500, std::max<int64_t>(1, rem)));
+      check_timeout_ms = static_cast<uint32_t>(std::min<int64_t>(5000, std::max<int64_t>(1, rem)));
     }
     if (cand.expr == nullptr) {
       continue;

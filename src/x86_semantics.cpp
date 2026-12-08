@@ -31,43 +31,57 @@ llvm::APInt eval_pcode_ashr(const llvm::APInt& lhs, const llvm::APInt& rhs) {
 llvm::Value* emit_pcode_shl(llvm::IRBuilder<>& builder, llvm::Value* lhs, llvm::Value* rhs) {
   auto* ty = lhs->getType();
   const unsigned bw = ty->getIntegerBitWidth();
+  const unsigned rhs_bw = rhs->getType()->getIntegerBitWidth();
   auto* zero = llvm::ConstantInt::get(ty, 0);
   if (auto* cr = llvm::dyn_cast<llvm::ConstantInt>(rhs)) {
     if (!is_shift_count_defined(cr->getValue(), bw)) return zero;
     if (cr->isZero()) return lhs;
-    return builder.CreateShl(lhs, cr);
+    return builder.CreateShl(lhs, llvm::ConstantInt::get(ty, cr->getValue().getZExtValue()));
   }
-  auto* in_range = builder.CreateICmpULT(rhs, llvm::ConstantInt::get(ty, bw));
-  auto* safe_rhs = builder.CreateSelect(in_range, rhs, zero);
+  const unsigned cmp_bw = std::max(bw, rhs_bw);
+  auto* cmp_ty = llvm::Type::getIntNTy(builder.getContext(), cmp_bw);
+  llvm::Value* rhs_cmp = (rhs_bw == cmp_bw) ? rhs : builder.CreateZExt(rhs, cmp_ty);
+  llvm::Value* in_range = builder.CreateICmpULT(rhs_cmp, llvm::ConstantInt::get(cmp_ty, bw));
+  llvm::Value* rhs_lhs = (rhs_bw == bw) ? rhs : builder.CreateZExtOrTrunc(rhs, ty);
+  llvm::Value* safe_rhs = builder.CreateSelect(in_range, rhs_lhs, zero);
   return builder.CreateSelect(in_range, builder.CreateShl(lhs, safe_rhs), zero);
 }
 
 llvm::Value* emit_pcode_lshr(llvm::IRBuilder<>& builder, llvm::Value* lhs, llvm::Value* rhs) {
   auto* ty = lhs->getType();
   const unsigned bw = ty->getIntegerBitWidth();
+  const unsigned rhs_bw = rhs->getType()->getIntegerBitWidth();
   auto* zero = llvm::ConstantInt::get(ty, 0);
   if (auto* cr = llvm::dyn_cast<llvm::ConstantInt>(rhs)) {
     if (!is_shift_count_defined(cr->getValue(), bw)) return zero;
     if (cr->isZero()) return lhs;
-    return builder.CreateLShr(lhs, cr);
+    return builder.CreateLShr(lhs, llvm::ConstantInt::get(ty, cr->getValue().getZExtValue()));
   }
-  auto* in_range = builder.CreateICmpULT(rhs, llvm::ConstantInt::get(ty, bw));
-  auto* safe_rhs = builder.CreateSelect(in_range, rhs, zero);
+  const unsigned cmp_bw = std::max(bw, rhs_bw);
+  auto* cmp_ty = llvm::Type::getIntNTy(builder.getContext(), cmp_bw);
+  llvm::Value* rhs_cmp = (rhs_bw == cmp_bw) ? rhs : builder.CreateZExt(rhs, cmp_ty);
+  llvm::Value* in_range = builder.CreateICmpULT(rhs_cmp, llvm::ConstantInt::get(cmp_ty, bw));
+  llvm::Value* rhs_lhs = (rhs_bw == bw) ? rhs : builder.CreateZExtOrTrunc(rhs, ty);
+  llvm::Value* safe_rhs = builder.CreateSelect(in_range, rhs_lhs, zero);
   return builder.CreateSelect(in_range, builder.CreateLShr(lhs, safe_rhs), zero);
 }
 
 llvm::Value* emit_pcode_ashr(llvm::IRBuilder<>& builder, llvm::Value* lhs, llvm::Value* rhs) {
   auto* ty = lhs->getType();
   const unsigned bw = ty->getIntegerBitWidth();
+  const unsigned rhs_bw = rhs->getType()->getIntegerBitWidth();
+  llvm::Value* sign_fill = (bw > 1u) ? builder.CreateAShr(lhs, llvm::ConstantInt::get(ty, bw - 1u)) : lhs;
   if (auto* cr = llvm::dyn_cast<llvm::ConstantInt>(rhs)) {
-    unsigned clamped = clamped_ashr_count(cr->getValue().getLimitedValue(bw), bw);
-    if (clamped == 0u) return lhs;
-    return builder.CreateAShr(lhs, llvm::ConstantInt::get(ty, clamped));
+    if (!is_shift_count_defined(cr->getValue(), bw)) return sign_fill;
+    if (cr->isZero()) return lhs;
+    return builder.CreateAShr(lhs, llvm::ConstantInt::get(ty, cr->getValue().getZExtValue()));
   }
-  auto* zero = llvm::ConstantInt::get(ty, 0);
-  auto* in_range = builder.CreateICmpULT(rhs, llvm::ConstantInt::get(ty, bw));
-  auto* safe_rhs = builder.CreateSelect(in_range, rhs, zero);
-  auto* sign_fill = (bw > 1u) ? builder.CreateAShr(lhs, llvm::ConstantInt::get(ty, bw - 1u)) : lhs;
+  const unsigned cmp_bw = std::max(bw, rhs_bw);
+  auto* cmp_ty = llvm::Type::getIntNTy(builder.getContext(), cmp_bw);
+  llvm::Value* rhs_cmp = (rhs_bw == cmp_bw) ? rhs : builder.CreateZExt(rhs, cmp_ty);
+  llvm::Value* in_range = builder.CreateICmpULT(rhs_cmp, llvm::ConstantInt::get(cmp_ty, bw));
+  llvm::Value* rhs_lhs = (rhs_bw == bw) ? rhs : builder.CreateZExtOrTrunc(rhs, ty);
+  llvm::Value* safe_rhs = builder.CreateSelect(in_range, rhs_lhs, llvm::ConstantInt::get(ty, 0));
   return builder.CreateSelect(in_range, builder.CreateAShr(lhs, safe_rhs), sign_fill);
 }
 

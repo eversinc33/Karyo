@@ -304,6 +304,12 @@ void ConcolicPostOptimizer::remap_ext_stack_helpers_and_frame() {
         } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I);
                    st && !st->isVolatile() && st->getPointerAddressSpace() == kTargetAS) {
           ptr = st->getPointerOperand();
+        } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I);
+                   rmw && !rmw->isVolatile() && rmw->getPointerAddressSpace() == kTargetAS) {
+          ptr = rmw->getPointerOperand();
+        } else if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I);
+                   cx && !cx->isVolatile() && cx->getPointerAddressSpace() == kTargetAS) {
+          ptr = cx->getPointerOperand();
         }
         if (ptr && references_synth_stack(ptr, references_synth_stack, 0)) {
           result_.unresolved_sites.push_back(

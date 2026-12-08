@@ -13,13 +13,14 @@
 TEST(Phase5CoBRAMBATest, SimplifiesLinearSemilinearAndMixedProductExpressionsWithZ3Proof) {
   // 1. Scaled 3-variable Boolean MBA (16-bit)
   auto r1 = karyo::CoBRAEngine::simplify_expression("((a^b)|(a^c)) + 65469 * ~((a&(b&c))) + 65470 * (a&(b&c))", 16,
-                                                    /*verify_z3=*/true);
+                                                    /*verify_z3=*/true, /*max_vars=*/16, /*z3_timeout_ms=*/5000);
   ASSERT_TRUE(r1.simplified) << r1.reason;
   EXPECT_TRUE(r1.verified);
   EXPECT_TRUE(r1.z3_proven);
 
   // 2. Semilinear constant-masked MBA (16-bit): (x & 0xFF) + (x & 0xFF00) == x
-  auto r2 = karyo::CoBRAEngine::simplify_expression("(x & 0xFF) + (x & 0xFF00)", 16, true);
+  auto r2 = karyo::CoBRAEngine::simplify_expression("(x & 0xFF) + (x & 0xFF00)", 16, true, /*max_vars=*/16,
+                                                    /*z3_timeout_ms=*/5000);
   ASSERT_TRUE(r2.simplified) << r2.reason;
   EXPECT_TRUE(r2.z3_proven);
   EXPECT_EQ(r2.output_expr, "x");
@@ -27,14 +28,16 @@ TEST(Phase5CoBRAMBATest, SimplifiesLinearSemilinearAndMixedProductExpressionsWit
   // 3. Real-world Remus Stealer (`0x140008EA0`) mixed-product MBA (16-bit):
   //    ((x | 0x5C90)*(x & 0x5C90)) + (((x & 0x5C90) ^ 0x5C90)*(x & 0xA36F)) == 23696 * x
   auto r3 = karyo::CoBRAEngine::simplify_expression(
-      "((x | 23696) * (x & 23696)) + (((x & 23696) ^ 23696) * (x & 41839))", 16, true);
+      "((x | 23696) * (x & 23696)) + (((x & 23696) ^ 23696) * (x & 41839))", 16, true, /*max_vars=*/16,
+      /*z3_timeout_ms=*/5000);
   ASSERT_TRUE(r3.simplified) << r3.reason;
   EXPECT_TRUE(r3.z3_proven);
   EXPECT_NE(r3.output_expr.find("23696"), std::string::npos) << r3.output_expr;
   EXPECT_EQ(r3.output_expr.find("41839"), std::string::npos) << r3.output_expr;
 
   // 4a. 2-variable mixed-product multiplication MBA `((x|y)*(x&y)) + (((x&y)^y)*(x&~y)) == x * y`
-  auto r4_mul = karyo::CoBRAEngine::simplify_expression("((x | y) * (x & y)) + (((x & y) ^ y) * (x & ~y))", 8, true);
+  auto r4_mul = karyo::CoBRAEngine::simplify_expression("((x | y) * (x & y)) + (((x & y) ^ y) * (x & ~y))", 8, true,
+                                                        /*max_vars=*/16, /*z3_timeout_ms=*/5000);
   ASSERT_TRUE(r4_mul.simplified) << r4_mul.reason;
   EXPECT_TRUE(r4_mul.verified);
   EXPECT_TRUE(r4_mul.z3_proven);

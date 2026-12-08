@@ -19,7 +19,6 @@ enum class Kind {
   ClobberReg,
   ClobberRange,
   FastFail,
-  Swi,
   JumpIndirect,
   CallIndirect,
   X86Cpuid,
@@ -53,7 +52,6 @@ inline constexpr llvm::StringLiteral kEntryReg("karyo.intrinsic.entry_reg");
 inline constexpr llvm::StringLiteral kClobberRegPrefix("karyo.intrinsic.clobber_reg");
 inline constexpr llvm::StringLiteral kClobberRange("karyo.intrinsic.clobber_range");
 inline constexpr llvm::StringLiteral kFastFail("karyo.intrinsic.fastfail");
-inline constexpr llvm::StringLiteral kSwi("karyo.intrinsic.swi");
 
 inline constexpr llvm::StringLiteral kJumpIndirect("karyo.jump_indirect");
 inline constexpr llvm::StringLiteral kCallIndirect("karyo.call_indirect");
@@ -118,8 +116,17 @@ llvm::FunctionCallee get_or_insert_call_indirect(llvm::Module& mod, unsigned ptr
 /// Gets or inserts `@karyo.intrinsic.fastfail` with `(i<ptr_bits>) -> void` (`noreturn`).
 llvm::FunctionCallee get_or_insert_fastfail(llvm::Module& mod, unsigned ptr_bits);
 
-/// Gets or inserts `@karyo.intrinsic.swi` with `(i<ptr_bits>) -> void`.
-llvm::FunctionCallee get_or_insert_swi(llvm::Module& mod, unsigned ptr_bits);
+/// Gets or inserts `@karyo.x86.cpuid` with `(i32, i32) -> { i32, i32, i32, i32 }`.
+llvm::FunctionCallee get_or_insert_x86_cpuid(llvm::Module& mod);
+
+/// Gets or inserts `@karyo.x86.rdtsc` with `() -> i64`.
+llvm::FunctionCallee get_or_insert_x86_rdtsc(llvm::Module& mod);
+
+/// Gets or inserts `@karyo.x86.rdtscp` with `() -> { i32, i32, i32 }`.
+llvm::FunctionCallee get_or_insert_x86_rdtscp(llvm::Module& mod);
+
+/// Gets or inserts `@karyo.x86.sys_insn` with `(i<ptr_bits>) -> i<ptr_bits>`.
+llvm::FunctionCallee get_or_insert_x86_sys_insn(llvm::Module& mod, unsigned ptr_bits);
 
 /// Gets or inserts `@karyo.x86.userop.<userop_name>` (disambiguated by signature if needed).
 llvm::FunctionCallee get_or_insert_x86_userop(llvm::Module& mod, llvm::StringRef userop_name, llvm::Type* ret_ty,

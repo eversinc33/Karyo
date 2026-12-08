@@ -1,6 +1,7 @@
 #pragma once
 
 #include <karyo/disasm.hpp>
+#include <karyo/pcode_normalize.hpp>
 #include <karyo/sleigh_engine.hpp>
 
 #include <llvm/ADT/ArrayRef.h>
@@ -8,6 +9,7 @@
 #include <llvm/ADT/StringRef.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Value.h>
 
@@ -27,12 +29,16 @@ enum class SpecialInsnKind : uint8_t {
   SysInsn = 5,
   FastFail = 6,
   ShadowStackNoop = 7,
+  Mfence = 8,
+  Lfence = 9,
+  Sfence = 10,
 };
 
 /// Classify special x86 instructions handled at instruction granularity rather than generic P-Code.
 SpecialInsnKind classify_special_insn(const InstructionInfo& di);
 
 bool is_benign_pcode_userop(llvm::StringRef userop_name);
+bool try_lower_pcode_fence_userop(llvm::IRBuilder<>& builder, llvm::StringRef userop_name);
 bool is_fastfail_pcode_userop(llvm::StringRef userop_name, const PCodeOp& op);
 
 llvm::Value* emit_x86_cpuid_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, llvm::Value* eax_in,
@@ -41,6 +47,7 @@ llvm::Value* emit_x86_rdtsc_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& 
 llvm::Value* emit_x86_rdtscp_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod);
 llvm::Value* emit_x86_sys_insn_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, Arch arch, VA insn_va);
 void emit_fastfail_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, Arch arch, llvm::Value* code_val);
+void emit_trap_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod);
 
 /// Computes an `addrspace(0)` pointer to a caller stack slot at byte offset `rel_from_entry_sp`
 /// above `@llvm.addressofreturnaddress()`.
@@ -56,10 +63,6 @@ struct VarnodeByteSlot {
 
 /// Merges overlapping `[offset, offset + size)` varnode intervals into sorted disjoint slots.
 std::vector<VarnodeByteSlot> merge_varnode_byte_intervals(std::vector<VarnodeByteSlot> raw);
-
-/// Sign-extend a `VarnodeSpace::Const` relative P-Code branch offset (which SLEIGH may encode as
-/// 4 bytes on x86/x86-64) to a signed 64-bit P-Code op index delta.
-int64_t sext_pcode_rel(const PCodeVarnode& vn);
 
 /// Coerce an integer LLVM value to `target_bits` via ZExt or Trunc (no-op if already matching).
 llvm::Value* coerce_pcode_int(llvm::IRBuilder<>& builder, llvm::Value* val, unsigned target_bits);
@@ -94,5 +97,39 @@ void eliminate_dead_pcode_ops(PCodeBlock& block, const std::unordered_set<uint64
 llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, uint32_t opcode,
                                  llvm::ArrayRef<llvm::Value*> inputs, uint32_t out_bytes, uint64_t aux_bytes = 0,
                                  llvm::SmallVectorImpl<llvm::BasicBlock*>* created_bbs = nullptr);
+
+enum class LockedAtomicKind : uint8_t {
+  None = 0,
+  Rmw = 1,
+  CmpXchg = 2,
+};
+
+struct LockedAtomicPlan {
+  LockedAtomicKind kind = LockedAtomicKind::None;
+  llvm::AtomicRMWInst::BinOp rmw_op = llvm::AtomicRMWInst::Xchg;
+  uint32_t width_bytes = 0;
+  size_t first_load_idx = 0;
+  size_t store_idx = 0;
+  llvm::SmallVector<size_t, 4> pre_store_loads;
+  llvm::SmallVector<size_t, 4> post_store_loads;
+  PCodeVarnode rmw_rhs{};
+  PCodeVarnode cmp_expected{};
+  PCodeVarnode cmp_desired{};
+
+  bool has_pre_store_load(size_t idx) const {
+    return std::find(pre_store_loads.begin(), pre_store_loads.end(), idx) != pre_store_loads.end();
+  }
+  bool has_post_store_load(size_t idx) const {
+    return std::find(post_store_loads.begin(), post_store_loads.end(), idx) != post_store_loads.end();
+  }
+};
+
+/// Recognizes SLEIGH `LOCK ... UNLOCK` atomic RMW (`add`/`sub`/`and`/`or`/`xor`/`xadd`/`xchg`)
+/// and `cmpxchg` sequences within a single P-Code instruction.
+LockedAtomicPlan analyze_locked_atomic(const PCodeInsn& pinsn, const SleighEngine& sleigh);
+
+/// Computes the new memory value produced by an atomic RMW operation (`old_val op rhs_val`).
+llvm::Value* compute_atomic_rmw_new_val(llvm::IRBuilder<>& builder, llvm::AtomicRMWInst::BinOp op, llvm::Value* old_val,
+                                        llvm::Value* rhs_val);
 
 }  // namespace karyo

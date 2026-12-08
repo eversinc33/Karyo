@@ -1074,8 +1074,6 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
           return karyo_va + stubs.call_indirect;
         case intrinsics::Kind::FastFail:
           return karyo_va + stubs.fastfail;
-        case intrinsics::Kind::Swi:
-          return karyo_va + stubs.swi;
         default:
           break;
       }

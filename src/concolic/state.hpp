@@ -285,6 +285,7 @@ struct CachedInsn {
   SpecialInsnKind special = SpecialInsnKind::None;
   bool is_setcc = false;
   PCodeInsn pcode;
+  LockedAtomicPlan atomic_plan;
 };
 
 struct CachedBlock {

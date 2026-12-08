@@ -79,6 +79,7 @@ add_library(karyo_base STATIC
   src/disasm.cpp
   src/func_summary.cpp
   src/sleigh_engine.cpp
+  src/pcode_normalize.cpp
   src/x86_semantics.cpp
   src/pcode_lowering.cpp
   src/intrinsics.cpp

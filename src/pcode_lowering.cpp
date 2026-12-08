@@ -2,6 +2,7 @@
 #include <karyo/pcode_lowering.hpp>
 #include <karyo/x86_semantics.hpp>
 
+#include <llvm/ADT/APFloat.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Intrinsics.h>
@@ -23,16 +24,33 @@ SpecialInsnKind classify_special_insn(const InstructionInfo& di) {
   if (di.mnemonic == "cpuid") return SpecialInsnKind::Cpuid;
   if (di.mnemonic == "rdtsc") return SpecialInsnKind::Rdtsc;
   if (di.mnemonic == "rdtscp") return SpecialInsnKind::Rdtscp;
-  if (di.mnemonic == "endbr64" || di.mnemonic == "endbr32" || di.mnemonic == "incsspq" || di.mnemonic == "incsspd" ||
-      di.mnemonic == "rdsspq" || di.mnemonic == "rdsspd") {
+  if (di.mnemonic == "mfence") return SpecialInsnKind::Mfence;
+  if (di.mnemonic == "lfence") return SpecialInsnKind::Lfence;
+  if (di.mnemonic == "sfence") return SpecialInsnKind::Sfence;
+  if (di.mnemonic == "endbr64" || di.mnemonic == "endbr32" || di.mnemonic == "incsspq" || di.mnemonic == "incsspd") {
     return SpecialInsnKind::ShadowStackNoop;
   }
   return SpecialInsnKind::None;
 }
 
 bool is_benign_pcode_userop(llvm::StringRef userop_name) {
-  return userop_name == "LOCK" || userop_name == "UNLOCK" || userop_name == "MFENCE" || userop_name == "SFENCE" ||
-         userop_name == "LFENCE" || userop_name == "PAUSE";
+  return userop_name == "PAUSE";
+}
+
+bool try_lower_pcode_fence_userop(llvm::IRBuilder<>& builder, llvm::StringRef userop_name) {
+  if (userop_name == "MFENCE") {
+    builder.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
+    return true;
+  }
+  if (userop_name == "LFENCE") {
+    builder.CreateFence(llvm::AtomicOrdering::Acquire);
+    return true;
+  }
+  if (userop_name == "SFENCE") {
+    builder.CreateFence(llvm::AtomicOrdering::Release);
+    return true;
+  }
+  return false;
 }
 
 bool is_fastfail_pcode_userop(llvm::StringRef userop_name, const PCodeOp& op) {
@@ -42,34 +60,23 @@ bool is_fastfail_pcode_userop(llvm::StringRef userop_name, const PCodeOp& op) {
 
 llvm::Value* emit_x86_cpuid_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, llvm::Value* eax_in,
                                       llvm::Value* ecx_in) {
-  llvm::LLVMContext& ctx = builder.getContext();
-  llvm::Type* i32_ty = builder.getInt32Ty();
-  auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty, i32_ty});
-  auto* fn_ty = llvm::FunctionType::get(ret_ty, {i32_ty, i32_ty}, false);
-  auto cpuid_fn = mod.getOrInsertFunction(intrinsics::kX86Cpuid, fn_ty);
+  auto cpuid_fn = intrinsics::get_or_insert_x86_cpuid(mod);
   return builder.CreateCall(cpuid_fn, {coerce_pcode_int(builder, eax_in, 32), coerce_pcode_int(builder, ecx_in, 32)});
 }
 
 llvm::Value* emit_x86_rdtsc_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod) {
-  auto* fn_ty = llvm::FunctionType::get(builder.getInt64Ty(), {}, false);
-  auto tsc_fn = mod.getOrInsertFunction(intrinsics::kX86Rdtsc, fn_ty);
-  return builder.CreateCall(tsc_fn, {});
+  return builder.CreateCall(intrinsics::get_or_insert_x86_rdtsc(mod), {});
 }
 
 llvm::Value* emit_x86_rdtscp_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod) {
-  llvm::LLVMContext& ctx = builder.getContext();
-  llvm::Type* i32_ty = builder.getInt32Ty();
-  auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty});
-  auto* fn_ty = llvm::FunctionType::get(ret_ty, {}, false);
-  auto tscp_fn = mod.getOrInsertFunction(intrinsics::kX86Rdtscp, fn_ty);
-  return builder.CreateCall(tscp_fn, {});
+  return builder.CreateCall(intrinsics::get_or_insert_x86_rdtscp(mod), {});
 }
 
 llvm::Value* emit_x86_sys_insn_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, Arch arch, VA insn_va) {
-  llvm::Type* iptr_ty = llvm::Type::getIntNTy(builder.getContext(), arch_ptr_size(arch) * 8);
-  auto* fn_ty = llvm::FunctionType::get(iptr_ty, {iptr_ty}, false);
-  auto sys_fn = mod.getOrInsertFunction(intrinsics::kX86SysInsn, fn_ty);
-  return builder.CreateCall(sys_fn, {llvm::ConstantInt::get(iptr_ty, insn_va)});
+  const uint32_t ptr_bits = arch_ptr_size(arch) * 8;
+  llvm::Type* iptr_ty = llvm::Type::getIntNTy(builder.getContext(), ptr_bits);
+  return builder.CreateCall(intrinsics::get_or_insert_x86_sys_insn(mod, ptr_bits),
+                            {llvm::ConstantInt::get(iptr_ty, insn_va)});
 }
 
 void emit_fastfail_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, Arch arch, llvm::Value* code_val) {
@@ -78,6 +85,12 @@ void emit_fastfail_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, Arch
   auto ff_fn = intrinsics::get_or_insert_fastfail(mod, ptr_bits);
   auto* ff_call = builder.CreateCall(ff_fn, {cv});
   ff_call->setDoesNotReturn();
+  builder.CreateUnreachable();
+}
+
+void emit_trap_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod) {
+  llvm::Function* trap_fn = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::trap);
+  builder.CreateCall(trap_fn);
   builder.CreateUnreachable();
 }
 
@@ -117,13 +130,6 @@ std::vector<VarnodeByteSlot> merge_varnode_byte_intervals(std::vector<VarnodeByt
     }
   }
   return out;
-}
-
-int64_t sext_pcode_rel(const PCodeVarnode& vn) {
-  if (vn.size > 0 && vn.size < 8) {
-    return llvm::SignExtend64(vn.offset, vn.size * 8);
-  }
-  return static_cast<int64_t>(vn.offset);
 }
 
 llvm::Value* coerce_pcode_int(llvm::IRBuilder<>& builder, llvm::Value* val, unsigned target_bits) {
@@ -291,19 +297,22 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
     case ghidra::CPUI_INT_LEFT:
       if (inputs.size() < 2) return nullptr;
       {
-        auto [a, b] = bin_operands();
+        llvm::Value* a = coerce_pcode_int(builder, inputs[0], out_bits);
+        llvm::Value* b = inputs[1];
         return emit_pcode_shl(builder, a, b);
       }
     case ghidra::CPUI_INT_RIGHT:
       if (inputs.size() < 2) return nullptr;
       {
-        auto [a, b] = bin_operands();
+        llvm::Value* a = coerce_pcode_int(builder, inputs[0], out_bits);
+        llvm::Value* b = inputs[1];
         return emit_pcode_lshr(builder, a, b);
       }
     case ghidra::CPUI_INT_SRIGHT:
       if (inputs.size() < 2) return nullptr;
       {
-        auto [a, b] = bin_operands();
+        llvm::Value* a = coerce_pcode_int(builder, inputs[0], out_bits);
+        llvm::Value* b = inputs[1];
         return emit_pcode_ashr(builder, a, b);
       }
 
@@ -408,7 +417,20 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
       uint32_t in_bytes = inputs[0]->getType()->getIntegerBitWidth() / 8;
       llvm::Value* sf = int_bits_to_fp(builder, inputs[0], in_bytes);
       if (!sf) return nullptr;
-      return builder.CreateFPToSI(sf, out_ty);
+      const llvm::APInt min_i = llvm::APInt::getSignedMinValue(out_bits);
+      llvm::APFloat min_f(sf->getType()->getFltSemantics());
+      min_f.convertFromAPInt(min_i, /*IsSigned=*/true, llvm::APFloat::rmNearestTiesToEven);
+      llvm::APFloat max_excl_f = min_f;
+      max_excl_f.changeSign();
+      if (!min_f.isFinite() || !max_excl_f.isFinite()) {
+        return builder.CreateFPToSI(sf, out_ty);
+      }
+      llvm::Value* gt_min = builder.CreateFCmpOGT(sf, llvm::ConstantFP::get(sf->getType(), min_f));
+      llvm::Value* lt_max = builder.CreateFCmpOLT(sf, llvm::ConstantFP::get(sf->getType(), max_excl_f));
+      llvm::Value* in_range = builder.CreateAnd(gt_min, lt_max);
+      llvm::Value* safe_sf = builder.CreateSelect(in_range, sf, llvm::ConstantFP::get(sf->getType(), 0.0));
+      llvm::Value* int_min_c = llvm::ConstantInt::get(out_ty, min_i);
+      return builder.CreateSelect(in_range, builder.CreateFPToSI(safe_sf, out_ty), int_min_c);
     }
     case ghidra::CPUI_FLOAT_CEIL:
     case ghidra::CPUI_FLOAT_FLOOR:
@@ -416,16 +438,54 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
       llvm::Type* fty = ieee_fp_type(ctx, out_bytes);
       llvm::Value* fv = int_bits_to_fp(builder, inputs[0], out_bytes);
       if (!fty || !fv) return nullptr;
-      if (opc == ghidra::CPUI_FLOAT_ROUND && out_bytes == 10) {
+      if (out_bytes == 10) {
         auto* asm_ty = llvm::FunctionType::get(fty, {fty}, false);
         auto* frndint_asm = llvm::InlineAsm::get(asm_ty, "frndint", "={st},0", /*hasSideEffects=*/false);
-        return builder.CreateBitCast(builder.CreateCall(frndint_asm, {fv}), out_ty);
+        llvm::Value* nearest = builder.CreateCall(frndint_asm, {fv});
+        if (opc == ghidra::CPUI_FLOAT_FLOOR) {
+          llvm::Value* is_gt = builder.CreateFCmpOGT(nearest, fv);
+          nearest = builder.CreateSelect(is_gt, builder.CreateFSub(nearest, llvm::ConstantFP::get(fty, 1.0)), nearest);
+        } else if (opc == ghidra::CPUI_FLOAT_CEIL) {
+          llvm::Value* is_lt = builder.CreateFCmpOLT(nearest, fv);
+          nearest = builder.CreateSelect(is_lt, builder.CreateFAdd(nearest, llvm::ConstantFP::get(fty, 1.0)), nearest);
+        }
+        return builder.CreateBitCast(nearest, out_ty);
       }
-      llvm::Intrinsic::ID iid = llvm::Intrinsic::nearbyint;
-      if (opc == ghidra::CPUI_FLOAT_CEIL) iid = llvm::Intrinsic::ceil;
-      else if (opc == ghidra::CPUI_FLOAT_FLOOR) iid = llvm::Intrinsic::floor;
-      llvm::Function* fn = llvm::Intrinsic::getDeclaration(&mod, iid, {fty});
-      return builder.CreateBitCast(builder.CreateCall(fn, {fv}), out_ty);
+      if (out_bytes != 4 && out_bytes != 8) return nullptr;
+      const uint64_t sign_mask = uint64_t{1} << (out_bits - 1);
+      const uint64_t mag_mask = sign_mask - 1ULL;
+      llvm::Value* bits = coerce_pcode_int(builder, inputs[0], out_bits);
+      llvm::Value* sign_c = llvm::ConstantInt::get(out_ty, sign_mask);
+      llvm::Value* mag_c = llvm::ConstantInt::get(out_ty, mag_mask);
+      llvm::Value* sign = builder.CreateAnd(bits, sign_c);
+      llvm::Value* abs_bits = builder.CreateAnd(bits, mag_c);
+      llvm::Value* abs_f = builder.CreateBitCast(abs_bits, fty);
+      llvm::Constant* two_p_f =
+          (out_bytes == 4) ? llvm::ConstantFP::get(fty, 8388608.0f) : llvm::ConstantFP::get(fty, 4503599627370496.0);
+      llvm::Value* two_p_bits = builder.CreateBitCast(two_p_f, out_ty);
+      llvm::Value* needs_round = builder.CreateFCmpOLT(abs_f, two_p_f);
+      llvm::Value* signed_two_p = builder.CreateBitCast(builder.CreateOr(two_p_bits, sign), fty);
+      llvm::Value* nearest_raw = builder.CreateFSub(builder.CreateFAdd(fv, signed_two_p), signed_two_p);
+      auto copysign_bits = [&](llvm::Value* v_fp) -> llvm::Value* {
+        llvm::Value* v_bits = builder.CreateAnd(builder.CreateBitCast(v_fp, out_ty), mag_c);
+        return builder.CreateBitCast(builder.CreateOr(v_bits, sign), fty);
+      };
+      llvm::Value* nearest = copysign_bits(nearest_raw);
+      llvm::Value* res_f = nearest;
+      if (opc == ghidra::CPUI_FLOAT_FLOOR) {
+        llvm::Value* is_gt = builder.CreateFCmpOGT(nearest, fv);
+        llvm::Value* fl =
+            builder.CreateSelect(is_gt, builder.CreateFSub(nearest, llvm::ConstantFP::get(fty, 1.0)), nearest);
+        res_f = builder.CreateSelect(needs_round, fl, fv);
+      } else if (opc == ghidra::CPUI_FLOAT_CEIL) {
+        llvm::Value* is_lt = builder.CreateFCmpOLT(nearest, fv);
+        llvm::Value* cl = builder.CreateSelect(
+            is_lt, copysign_bits(builder.CreateFAdd(nearest, llvm::ConstantFP::get(fty, 1.0))), nearest);
+        res_f = builder.CreateSelect(needs_round, cl, fv);
+      } else {
+        res_f = builder.CreateSelect(needs_round, nearest, fv);
+      }
+      return builder.CreateBitCast(res_f, out_ty);
     }
     case ghidra::CPUI_FLOAT_NEG:
     case ghidra::CPUI_FLOAT_ABS:
@@ -568,11 +628,26 @@ void eliminate_dead_pcode_ops(std::vector<PCodeInsn*>& insns, const std::unorder
     bool dead = false;
     if (!insn_has_intra_cf[cur_insn] && is_pure_op(op.opcode) && op.output.has_value()) {
       const auto& out = *op.output;
-      if (out.space == VarnodeSpace::Register && flag_offsets.contains(out.offset)) {
-        if (!live_flags.contains(out.offset)) {
-          dead = true;
-        } else {
-          live_flags.erase(out.offset);
+      if (out.space == VarnodeSpace::Register && out.size > 0) {
+        bool all_flag_bytes = true;
+        bool any_live_flag = false;
+        for (uint32_t b = 0; b < out.size; ++b) {
+          if (!flag_offsets.contains(out.offset + b)) {
+            all_flag_bytes = false;
+            break;
+          }
+          if (live_flags.contains(out.offset + b)) {
+            any_live_flag = true;
+          }
+        }
+        if (all_flag_bytes) {
+          if (!any_live_flag) {
+            dead = true;
+          } else {
+            for (uint32_t b = 0; b < out.size; ++b) {
+              live_flags.erase(out.offset + b);
+            }
+          }
         }
       } else if (out.space == VarnodeSpace::Unique) {
         bool any_live = false;
@@ -598,8 +673,12 @@ void eliminate_dead_pcode_ops(std::vector<PCodeInsn*>& insns, const std::unorder
     }
 
     for (const auto& in : op.inputs) {
-      if (in.space == VarnodeSpace::Register && flag_offsets.contains(in.offset)) {
-        live_flags.insert(in.offset);
+      if (in.space == VarnodeSpace::Register) {
+        for (uint32_t b = 0; b < in.size; ++b) {
+          if (flag_offsets.contains(in.offset + b)) {
+            live_flags.insert(in.offset + b);
+          }
+        }
       } else if (in.space == VarnodeSpace::Unique) {
         for (uint32_t b = 0; b < in.size; ++b) {
           live_unique_bytes.insert(in.offset + b);
@@ -662,6 +741,254 @@ void eliminate_dead_pcode_ops(PCodeBlock& block, const std::unordered_set<uint64
     ptrs.push_back(&insn);
   }
   eliminate_dead_pcode_ops(ptrs, flag_offsets, flags_live_at_exit);
+}
+
+LockedAtomicPlan analyze_locked_atomic(const PCodeInsn& pinsn, const SleighEngine& sleigh) {
+  LockedAtomicPlan plan;
+  bool has_lock = false;
+  bool has_unlock = false;
+  bool has_branch = false;
+  std::vector<size_t> loads;
+  std::vector<size_t> stores;
+  const auto& ops = pinsn.ops;
+  for (size_t k = 0; k < ops.size(); ++k) {
+    const auto kopc = static_cast<ghidra::OpCode>(ops[k].opcode);
+    if (kopc == ghidra::CPUI_CALLOTHER && !ops[k].inputs.empty()) {
+      const std::string unm = sleigh.userop_name(static_cast<uint32_t>(ops[k].inputs[0].offset));
+      if (unm == "LOCK") has_lock = true;
+      else if (unm == "UNLOCK") has_unlock = true;
+    } else if (kopc == ghidra::CPUI_BRANCH || kopc == ghidra::CPUI_CBRANCH) {
+      has_branch = true;
+    } else if (kopc == ghidra::CPUI_LOAD) {
+      loads.push_back(k);
+    } else if (kopc == ghidra::CPUI_STORE) {
+      stores.push_back(k);
+    }
+  }
+  if (!has_lock || !has_unlock || stores.size() != 1 || loads.empty()) return plan;
+
+  const size_t st_idx = stores[0];
+  const auto& st_op = ops[st_idx];
+  if (st_op.inputs.size() < 3) return plan;
+  const uint32_t sz = st_op.inputs[2].size;
+  if (sz != 1 && sz != 2 && sz != 4 && sz != 8) return plan;
+  for (size_t ld_idx : loads) {
+    if (ops[ld_idx].inputs.size() < 2 || !ops[ld_idx].output || ops[ld_idx].output->size != sz) return plan;
+  }
+
+  auto latest_def = [&](size_t before_idx, const PCodeVarnode& vn) -> int {
+    if (vn.space != VarnodeSpace::Unique) return -1;
+    for (size_t k = before_idx; k > 0; --k) {
+      if (ops[k - 1].output && *ops[k - 1].output == vn) return static_cast<int>(k - 1);
+    }
+    return -1;
+  };
+  struct ResolvedCopy {
+    int def_idx = -1;
+    PCodeVarnode root{};
+    size_t read_idx = 0;
+  };
+  auto resolve_copies = [&](size_t before_idx, PCodeVarnode vn) -> ResolvedCopy {
+    int def_idx = -1;
+    size_t read_idx = before_idx;
+    for (int depth = 0; depth < 8; ++depth) {
+      def_idx = latest_def(read_idx, vn);
+      if (def_idx < 0) break;
+      if (ops[def_idx].opcode == ghidra::CPUI_COPY && ops[def_idx].inputs.size() == 1) {
+        read_idx = static_cast<size_t>(def_idx);
+        vn = ops[def_idx].inputs[0];
+        continue;
+      }
+      break;
+    }
+    return {def_idx, vn, read_idx};
+  };
+  auto varnode_written_between = [&](size_t lo, size_t hi, const PCodeVarnode& vn) -> bool {
+    if (vn.space == VarnodeSpace::Const) return false;
+    for (size_t k = lo; k < hi; ++k) {
+      if (ops[k].output && ops[k].output->space == vn.space && ops[k].output->offset < vn.offset + vn.size &&
+          vn.offset < ops[k].output->offset + ops[k].output->size) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto reg_written_between = [&](size_t lo, size_t hi, const PCodeVarnode& reg) -> bool {
+    if (reg.space != VarnodeSpace::Register) return false;
+    return varnode_written_between(lo, hi, reg);
+  };
+  auto same_addr = [&](size_t ld_idx) -> bool {
+    const PCodeVarnode& ld_a = ops[ld_idx].inputs[1];
+    const PCodeVarnode& st_a = st_op.inputs[1];
+    const size_t lo = std::min(ld_idx, st_idx);
+    const size_t hi = std::max(ld_idx, st_idx);
+    if (ld_a == st_a && !varnode_written_between(lo, hi, ld_a)) {
+      return true;
+    }
+    const ResolvedCopy ld_rc = resolve_copies(ld_idx, ld_a);
+    const ResolvedCopy st_rc = resolve_copies(st_idx, st_a);
+    if (ld_rc.def_idx >= 0 && ld_rc.def_idx == st_rc.def_idx) {
+      return true;
+    }
+    if (ld_rc.def_idx < 0 && st_rc.def_idx < 0 && ld_rc.root == st_rc.root &&
+        !varnode_written_between(std::min(ld_rc.read_idx, st_rc.read_idx), std::max(ld_rc.read_idx, st_rc.read_idx),
+                                 ld_rc.root)) {
+      return true;
+    }
+    return false;
+  };
+  for (size_t ld_idx : loads) {
+    if (!same_addr(ld_idx)) return plan;
+  }
+
+  if (!has_branch) {
+    for (size_t ld_idx : loads) {
+      if (ld_idx < st_idx) plan.pre_store_loads.push_back(ld_idx);
+      else plan.post_store_loads.push_back(ld_idx);
+    }
+    if (plan.pre_store_loads.empty()) return plan;
+    plan.first_load_idx = loads.front();
+    plan.store_idx = st_idx;
+    plan.width_bytes = sz;
+
+    auto is_pre_load = [&](size_t before_idx, const PCodeVarnode& vn) -> bool {
+      const ResolvedCopy rc = resolve_copies(before_idx, vn);
+      return rc.def_idx >= 0 && plan.has_pre_store_load(static_cast<size_t>(rc.def_idx));
+    };
+    auto is_early_rhs = [&](size_t before_idx, const PCodeVarnode& vn, PCodeVarnode& out_rhs) -> bool {
+      const ResolvedCopy rc = resolve_copies(before_idx, vn);
+      if (rc.def_idx < 0) {
+        if (rc.root.space == VarnodeSpace::Const ||
+            (rc.root.space == VarnodeSpace::Register &&
+             !reg_written_between(std::min(plan.first_load_idx, rc.read_idx),
+                                  std::max(plan.first_load_idx, rc.read_idx), rc.root))) {
+          out_rhs = rc.root;
+          return true;
+        }
+        return false;
+      }
+      if (static_cast<size_t>(rc.def_idx) < plan.first_load_idx &&
+          !plan.has_pre_store_load(static_cast<size_t>(rc.def_idx)) &&
+          !varnode_written_between(static_cast<size_t>(rc.def_idx) + 1, std::max(rc.read_idx, plan.first_load_idx),
+                                   rc.root)) {
+        out_rhs = rc.root;
+        return true;
+      }
+      return false;
+    };
+
+    const ResolvedCopy val_rc = resolve_copies(st_idx, st_op.inputs[2]);
+    if (val_rc.def_idx < 0) {
+      PCodeVarnode rhs_vn;
+      if (is_early_rhs(st_idx, st_op.inputs[2], rhs_vn)) {
+        plan.kind = LockedAtomicKind::Rmw;
+        plan.rmw_op = llvm::AtomicRMWInst::Xchg;
+        plan.rmw_rhs = rhs_vn;
+        return plan;
+      }
+      return {};
+    }
+
+    const auto& dop = ops[static_cast<size_t>(val_rc.def_idx)];
+    const auto dopc = static_cast<ghidra::OpCode>(dop.opcode);
+    if (dop.inputs.size() >= 2) {
+      auto match_op = [&](llvm::AtomicRMWInst::BinOp bop, bool commutative) -> bool {
+        PCodeVarnode rhs_vn;
+        if (is_pre_load(static_cast<size_t>(val_rc.def_idx), dop.inputs[0]) &&
+            is_early_rhs(static_cast<size_t>(val_rc.def_idx), dop.inputs[1], rhs_vn)) {
+          plan.kind = LockedAtomicKind::Rmw;
+          plan.rmw_op = bop;
+          plan.rmw_rhs = rhs_vn;
+          return true;
+        }
+        if (commutative && is_pre_load(static_cast<size_t>(val_rc.def_idx), dop.inputs[1]) &&
+            is_early_rhs(static_cast<size_t>(val_rc.def_idx), dop.inputs[0], rhs_vn)) {
+          plan.kind = LockedAtomicKind::Rmw;
+          plan.rmw_op = bop;
+          plan.rmw_rhs = rhs_vn;
+          return true;
+        }
+        return false;
+      };
+      switch (dopc) {
+        case ghidra::CPUI_INT_ADD:
+          if (match_op(llvm::AtomicRMWInst::Add, true)) return plan;
+          break;
+        case ghidra::CPUI_INT_SUB:
+          if (match_op(llvm::AtomicRMWInst::Sub, false)) return plan;
+          break;
+        case ghidra::CPUI_INT_AND:
+          if (match_op(llvm::AtomicRMWInst::And, true)) return plan;
+          break;
+        case ghidra::CPUI_INT_OR:
+          if (match_op(llvm::AtomicRMWInst::Or, true)) return plan;
+          break;
+        case ghidra::CPUI_INT_XOR:
+          if (match_op(llvm::AtomicRMWInst::Xor, true)) return plan;
+          break;
+        default:
+          break;
+      }
+    }
+    return {};
+  }
+
+  // Pattern B: LOCK CMPXCHG (single LOAD before CBRANCH comparing expected reg, single STORE inside arm).
+  if (loads.size() == 1 && loads[0] < st_idx) {
+    const size_t ld_idx = loads[0];
+    bool found_cmp = false;
+    bool found_cbranch = false;
+    PCodeVarnode expected_vn;
+    for (size_t k = ld_idx + 1; k < st_idx; ++k) {
+      const auto kopc = static_cast<ghidra::OpCode>(ops[k].opcode);
+      if ((kopc == ghidra::CPUI_INT_SUB || kopc == ghidra::CPUI_INT_EQUAL) && ops[k].inputs.size() == 2) {
+        const ResolvedCopy rc0 = resolve_copies(k, ops[k].inputs[0]);
+        const ResolvedCopy rc1 = resolve_copies(k, ops[k].inputs[1]);
+        if (rc1.def_idx == static_cast<int>(ld_idx) && rc0.root.space == VarnodeSpace::Register &&
+            rc0.root.size == sz && !reg_written_between(ld_idx, k, rc0.root)) {
+          found_cmp = true;
+          expected_vn = rc0.root;
+        } else if (rc0.def_idx == static_cast<int>(ld_idx) && rc1.root.space == VarnodeSpace::Register &&
+                   rc1.root.size == sz && !reg_written_between(ld_idx, k, rc1.root)) {
+          found_cmp = true;
+          expected_vn = rc1.root;
+        }
+      } else if (kopc == ghidra::CPUI_CBRANCH) {
+        found_cbranch = true;
+      }
+    }
+    const ResolvedCopy des_rc = resolve_copies(st_idx, st_op.inputs[2]);
+    if (found_cmp && found_cbranch && des_rc.def_idx < 0 &&
+        (des_rc.root.space == VarnodeSpace::Const ||
+         (des_rc.root.space == VarnodeSpace::Register && !reg_written_between(ld_idx, st_idx, des_rc.root)))) {
+      plan.kind = LockedAtomicKind::CmpXchg;
+      plan.width_bytes = sz;
+      plan.first_load_idx = ld_idx;
+      plan.store_idx = st_idx;
+      plan.cmp_expected = expected_vn;
+      plan.cmp_desired = des_rc.root;
+      return plan;
+    }
+  }
+  return {};
+}
+
+llvm::Value* compute_atomic_rmw_new_val(llvm::IRBuilder<>& builder, llvm::AtomicRMWInst::BinOp op, llvm::Value* old_val,
+                                        llvm::Value* rhs_val) {
+  switch (op) {
+    case llvm::AtomicRMWInst::Add:
+      return builder.CreateAdd(old_val, rhs_val);
+    case llvm::AtomicRMWInst::Sub:
+      return builder.CreateSub(old_val, rhs_val);
+    case llvm::AtomicRMWInst::And:
+      return builder.CreateAnd(old_val, rhs_val);
+    case llvm::AtomicRMWInst::Or:
+      return builder.CreateOr(old_val, rhs_val);
+    case llvm::AtomicRMWInst::Xor:
+      return builder.CreateXor(old_val, rhs_val);
+    default:
+      return rhs_val;
+  }
 }
 
 }  // namespace karyo

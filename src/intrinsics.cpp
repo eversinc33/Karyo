@@ -22,7 +22,6 @@ Kind classify(llvm::StringRef name) {
   if (name.starts_with(kClobberRegPrefix)) return Kind::ClobberReg;
   if (name == kClobberRange) return Kind::ClobberRange;
   if (name == kFastFail) return Kind::FastFail;
-  if (name == kSwi || name.starts_with("karyo.intrinsic.swi.")) return Kind::Swi;
   if (name == kJumpIndirect) return Kind::JumpIndirect;
   if (name == kCallIndirect) return Kind::CallIndirect;
   if (name == kX86Cpuid) return Kind::X86Cpuid;
@@ -52,7 +51,6 @@ CoffPolicy coff_policy(Kind k) {
       return CoffPolicy::LowerToInlineAsm;
     case Kind::CallIndirect:
     case Kind::FastFail:
-    case Kind::Swi:
       return CoffPolicy::LinkRuntimeStub;
   }
   return CoffPolicy::None;
@@ -72,7 +70,6 @@ Z3Policy z3_policy(Kind k) {
       return Z3Policy::InvalidateMemory;
     case Kind::Unexplored:
     case Kind::FastFail:
-    case Kind::Swi:
     case Kind::X86Cpuid:
     case Kind::X86Rdtsc:
     case Kind::X86Rdtscp:
@@ -173,11 +170,31 @@ llvm::FunctionCallee get_or_insert_fastfail(llvm::Module& mod, unsigned ptr_bits
   return fn_cal;
 }
 
-llvm::FunctionCallee get_or_insert_swi(llvm::Module& mod, unsigned ptr_bits) {
+llvm::FunctionCallee get_or_insert_x86_cpuid(llvm::Module& mod) {
   llvm::LLVMContext& ctx = mod.getContext();
-  auto* iptr_ty = llvm::Type::getIntNTy(ctx, ptr_bits);
-  auto* fn_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), {iptr_ty}, false);
-  return mod.getOrInsertFunction(kSwi, fn_ty);
+  llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx);
+  auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty, i32_ty});
+  auto* fn_ty = llvm::FunctionType::get(ret_ty, {i32_ty, i32_ty}, false);
+  return mod.getOrInsertFunction(kX86Cpuid, fn_ty);
+}
+
+llvm::FunctionCallee get_or_insert_x86_rdtsc(llvm::Module& mod) {
+  auto* fn_ty = llvm::FunctionType::get(llvm::Type::getInt64Ty(mod.getContext()), {}, false);
+  return mod.getOrInsertFunction(kX86Rdtsc, fn_ty);
+}
+
+llvm::FunctionCallee get_or_insert_x86_rdtscp(llvm::Module& mod) {
+  llvm::LLVMContext& ctx = mod.getContext();
+  llvm::Type* i32_ty = llvm::Type::getInt32Ty(ctx);
+  auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty});
+  auto* fn_ty = llvm::FunctionType::get(ret_ty, {}, false);
+  return mod.getOrInsertFunction(kX86Rdtscp, fn_ty);
+}
+
+llvm::FunctionCallee get_or_insert_x86_sys_insn(llvm::Module& mod, unsigned ptr_bits) {
+  llvm::Type* iptr_ty = llvm::Type::getIntNTy(mod.getContext(), ptr_bits);
+  auto* fn_ty = llvm::FunctionType::get(iptr_ty, {iptr_ty}, false);
+  return mod.getOrInsertFunction(kX86SysInsn, fn_ty);
 }
 
 llvm::FunctionCallee get_or_insert_x86_userop(llvm::Module& mod, llvm::StringRef userop_name, llvm::Type* ret_ty,

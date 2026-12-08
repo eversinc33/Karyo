@@ -1357,7 +1357,8 @@ const CachedBlock& ExplorerSession::get_or_lift_block(VA start_va) {
       cb.insns.push_back(std::move(ci));
       break;
     }
-    if (ci.special == SpecialInsnKind::ShadowStackNoop) {
+    if (ci.special == SpecialInsnKind::ShadowStackNoop || ci.special == SpecialInsnKind::Mfence ||
+        ci.special == SpecialInsnKind::Lfence || ci.special == SpecialInsnKind::Sfence) {
       ci.pcode.va = cur;
       ci.pcode.length = di->length;
     } else if (ci.special == SpecialInsnKind::None) {
@@ -1393,18 +1394,29 @@ const CachedBlock& ExplorerSession::get_or_lift_block(VA start_va) {
     for (auto& ci : cb.insns) {
       if (ci.special == SpecialInsnKind::None) {
         pcode_insns.push_back(&ci.pcode);
-      }
-    }
-    eliminate_dead_pcode_ops(pcode_insns, flag_sleigh_offsets_, /*flags_live_at_exit=*/true);
-    for (const auto& ci : cb.insns) {
-      for (const auto& op : ci.pcode.ops) {
-        auto opc = static_cast<ghidra::OpCode>(op.opcode);
-        if (opc == ghidra::CPUI_BRANCHIND || opc == ghidra::CPUI_RETURN) {
-          cb.has_indirect_transfer = true;
-          break;
+      } else if (ci.special != SpecialInsnKind::ShadowStackNoop) {
+        if (!pcode_insns.empty()) {
+          eliminate_dead_pcode_ops(pcode_insns, flag_sleigh_offsets_, /*flags_live_at_exit=*/true);
+          pcode_insns.clear();
         }
       }
-      if (cb.has_indirect_transfer) break;
+    }
+    if (!pcode_insns.empty()) {
+      eliminate_dead_pcode_ops(pcode_insns, flag_sleigh_offsets_, /*flags_live_at_exit=*/true);
+    }
+    for (auto& ci : cb.insns) {
+      if (ci.special == SpecialInsnKind::None) {
+        ci.atomic_plan = analyze_locked_atomic(ci.pcode, *sleigh_);
+      }
+      if (!cb.has_indirect_transfer) {
+        for (const auto& op : ci.pcode.ops) {
+          auto opc = static_cast<ghidra::OpCode>(op.opcode);
+          if (opc == ghidra::CPUI_BRANCHIND || opc == ghidra::CPUI_RETURN) {
+            cb.has_indirect_transfer = true;
+            break;
+          }
+        }
+      }
     }
     cb.valid = true;
   }

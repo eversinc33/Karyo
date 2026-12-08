@@ -69,6 +69,9 @@ class ExplorerSession {
     std::vector<UniqueSlice> uniques;
     llvm::DenseMap<uint32_t, std::pair<uint32_t, llvm::Value*>> reg_ssa_cache;
     llvm::DenseMap<VA, std::pair<uint32_t, llvm::Value*>> mem_ssa_cache;
+    bool atomic_active = false;
+    llvm::Value* atomic_old_val = nullptr;
+    llvm::Value* atomic_new_val = nullptr;
   };
 
   enum class TargetKind {

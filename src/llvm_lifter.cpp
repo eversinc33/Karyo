@@ -7,6 +7,8 @@
 
 #include "opcodes.hh"
 
+#include <llvm/ADT/DenseSet.h>
+
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
@@ -1246,9 +1248,9 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     return intrinsics::get_or_insert_call_indirect(mod, ptr_bits);
   };
   auto get_indirect_jmp_helper = [&]() -> llvm::FunctionCallee {
-    auto* jty = llvm::FunctionType::get(void_ty, {iptr_ty, iptr_ty}, false);
-    return mod.getOrInsertFunction(intrinsics::kJumpIndirect, jty);
+    return intrinsics::get_or_insert_jump_indirect(mod, ptr_bits);
   };
+  uint64_t next_ind_site_id = 0;
 
   const unsigned karyo_va_kind = ctx.getMDKindID(intrinsics::kMdVa);
   auto make_va_md = [&](VA va) -> llvm::MDNode* {
@@ -1529,6 +1531,31 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
         if (skind == SpecialInsnKind::ShadowStackNoop) {
           continue;
         }
+        if (skind == SpecialInsnKind::Mfence) {
+          builder.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
+          continue;
+        }
+        if (skind == SpecialInsnKind::Lfence) {
+          builder.CreateFence(llvm::AtomicOrdering::Acquire);
+          continue;
+        }
+        if (skind == SpecialInsnKind::Sfence) {
+          builder.CreateFence(llvm::AtomicOrdering::Release);
+          continue;
+        }
+        if (skind == SpecialInsnKind::Trap) {
+          emit_trap_intrinsic(builder, mod);
+          break;
+        }
+        if (skind == SpecialInsnKind::FastFail) {
+          const char* code_reg = (arch_ == Arch::X86_64) ? "RCX" : "ECX";
+          llvm::Value* code_v = llvm::ConstantInt::get(iptr_ty, 0);
+          if (reg_by_name.contains(code_reg)) {
+            code_v = builder.CreateLoad(iptr_ty, reg_by_name[code_reg]->alloca);
+          }
+          emit_fastfail_intrinsic(builder, mod, arch_, code_v);
+          break;
+        }
         auto load32_reg = [&](const char* r64, const char* r32) -> llvm::Value* {
           const char* rn = (arch_ == Arch::X86_64) ? r64 : r32;
           if (!reg_by_name.contains(rn)) return builder.getInt32(0);
@@ -1603,6 +1630,10 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
         return next_insn_bb;
       };
 
+      const LockedAtomicPlan atomic_plan = analyze_locked_atomic(pinsn, sleigh_);
+      llvm::Value* atomic_old_val = nullptr;
+      llvm::Value* atomic_new_val = nullptr;
+
       for (size_t op_i = 0; op_i < pinsn.ops.size(); ++op_i) {
         if (auto it = intra_bbs.find(op_i); it != intra_bbs.end()) {
           if (builder.GetInsertBlock()->getTerminator() == nullptr) {
@@ -1622,18 +1653,51 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
             break;
 
           case ghidra::CPUI_LOAD: {
+            if (atomic_plan.kind == LockedAtomicKind::Rmw) {
+              if (atomic_plan.has_post_store_load(op_i) && atomic_new_val != nullptr) {
+                write_varnode(*op.output, atomic_new_val);
+                break;
+              }
+              if (atomic_plan.has_pre_store_load(op_i) && atomic_old_val != nullptr) {
+                write_varnode(*op.output, atomic_old_val);
+                break;
+              }
+            }
             // inputs[0] = space id const, inputs[1] = address
             SegVal addr_sv = read_varnode(op.inputs[1]);
             llvm::Value* ptr = (addr_sv.seg_as != 0)
                                    ? builder.CreateIntToPtr(coerce_int(addr_sv.seg_off, ptr_bits),
                                                             llvm::PointerType::get(ctx, addr_sv.seg_as))
                                    : builder.CreateIntToPtr(coerce_int(addr_sv.val, ptr_bits), target_ptr_ty);
+            if (atomic_plan.kind == LockedAtomicKind::Rmw && op_i == atomic_plan.first_load_idx) {
+              llvm::Value* rhs_v = coerce_int(read_varnode(atomic_plan.rmw_rhs).val, atomic_plan.width_bytes * 8);
+              atomic_old_val =
+                  builder.CreateAtomicRMW(atomic_plan.rmw_op, ptr, rhs_v, llvm::Align(atomic_plan.width_bytes),
+                                          llvm::AtomicOrdering::SequentiallyConsistent);
+              atomic_new_val = compute_atomic_rmw_new_val(builder, atomic_plan.rmw_op, atomic_old_val, rhs_v);
+              write_varnode(*op.output, atomic_old_val);
+              break;
+            }
+            if (atomic_plan.kind == LockedAtomicKind::CmpXchg && op_i == atomic_plan.first_load_idx) {
+              const unsigned abits = atomic_plan.width_bytes * 8;
+              llvm::Value* exp_v = coerce_int(read_varnode(atomic_plan.cmp_expected).val, abits);
+              llvm::Value* des_v = coerce_int(read_varnode(atomic_plan.cmp_desired).val, abits);
+              llvm::AtomicCmpXchgInst* cx = builder.CreateAtomicCmpXchg(
+                  ptr, exp_v, des_v, llvm::Align(atomic_plan.width_bytes), llvm::AtomicOrdering::SequentiallyConsistent,
+                  llvm::AtomicOrdering::SequentiallyConsistent);
+              atomic_old_val = builder.CreateExtractValue(cx, 0);
+              write_varnode(*op.output, atomic_old_val);
+              break;
+            }
             auto* ty = llvm::Type::getIntNTy(ctx, op.output->size * 8);
             write_varnode(*op.output, builder.CreateAlignedLoad(ty, ptr, llvm::Align(1)));
             break;
           }
 
           case ghidra::CPUI_STORE: {
+            if (atomic_plan.kind != LockedAtomicKind::None && op_i == atomic_plan.store_idx) {
+              break;
+            }
             // inputs[0] = space id const, inputs[1] = address, inputs[2] = value
             SegVal addr_sv = read_varnode(op.inputs[1]);
             llvm::Value* ptr = (addr_sv.seg_as != 0)
@@ -1709,7 +1773,8 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
               if (opts.emit_indirect_fallback_intrinsic) {
                 default_bb = llvm::BasicBlock::Create(ctx, "ind_fallback", fn);
                 llvm::IRBuilder<> fb(default_bb);
-                fb.CreateCall(get_indirect_jmp_helper(), {target, llvm::ConstantInt::get(iptr_ty, pinsn.va)});
+                fb.CreateCall(get_indirect_jmp_helper(), {target, llvm::ConstantInt::get(iptr_ty, pinsn.va),
+                                                          llvm::ConstantInt::get(i64_ty, next_ind_site_id++)});
                 fb.CreateBr(exit_bb);
               }
               auto* sw = builder.CreateSwitch(target, default_bb, static_cast<unsigned>(bb.successors.size()));
@@ -1719,7 +1784,8 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
                 }
               }
             } else {
-              builder.CreateCall(get_indirect_jmp_helper(), {target, llvm::ConstantInt::get(iptr_ty, pinsn.va)});
+              builder.CreateCall(get_indirect_jmp_helper(), {target, llvm::ConstantInt::get(iptr_ty, pinsn.va),
+                                                             llvm::ConstantInt::get(i64_ty, next_ind_site_id++)});
               builder.CreateBr(exit_bb);
             }
             break;
@@ -1885,6 +1951,12 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
             if (is_benign_pcode_userop(u_op)) {
               break;
             }
+            if (try_lower_pcode_fence_userop(builder, u_op)) {
+              break;
+            }
+            if ((u_op == "LOCK" || u_op == "UNLOCK") && atomic_plan.kind != LockedAtomicKind::None) {
+              break;
+            }
             if (is_fastfail_pcode_userop(u_op, op)) {
               const char* code_reg = (arch_ == Arch::X86_64) ? "RCX" : "ECX";
               llvm::Value* code_v = llvm::ConstantInt::get(iptr_ty, 0);
@@ -1892,8 +1964,6 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
                 code_v = builder.CreateLoad(iptr_ty, reg_by_name[code_reg]->alloca);
               }
               emit_fastfail_intrinsic(builder, mod, arch_, code_v);
-              auto* dead_cont = llvm::BasicBlock::Create(ctx, "after_fastfail", fn);
-              builder.SetInsertPoint(dead_cont);
               break;
             }
             std::vector<llvm::Value*> args;
@@ -1930,8 +2000,18 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
                   aux_bytes = op.inputs[1].size;
                 }
               }
+              llvm::BasicBlock* before_bb = builder.GetInsertBlock();
+              const size_t prev_created_sz = created_bbs.size();
               if (llvm::Value* lowered = lower_pure_pcode_op(builder, mod, op.opcode, pure_ins, op.output->size,
                                                              aux_bytes, &created_bbs)) {
+                if (created_bbs.size() > prev_created_sz && builder.GetInsertBlock() != before_bb &&
+                    llvm::pred_empty(builder.GetInsertBlock())) {
+                  llvm::BasicBlock* dead_cont = builder.GetInsertBlock();
+                  created_bbs.erase(std::remove(created_bbs.begin(), created_bbs.end(), dead_cont), created_bbs.end());
+                  dead_cont->eraseFromParent();
+                  builder.SetInsertPoint(before_bb);
+                  break;
+                }
                 unsigned out_seg_as = 0;
                 llvm::Value* out_seg_off = nullptr;
                 if (opc == ghidra::CPUI_INT_ADD && pure_svs.size() >= 2) {
@@ -1984,6 +2064,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
         }
         builder.SetInsertPoint(next_insn_bb);
       }
+      if (builder.GetInsertBlock()->getTerminator() != nullptr) break;
     }
 
     // Ensure basic block has a valid LLVM terminator

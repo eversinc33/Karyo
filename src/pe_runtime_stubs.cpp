@@ -74,10 +74,6 @@ RuntimeStubOffsets emit_runtime_stubs(std::vector<uint8_t>& buf, Arch arch, bool
                           });
   }
 
-  out.swi = prepare_stub_slot(buf, 8);
-  buf.push_back(0xCC);  // int3
-  buf.push_back(0xC3);  // ret
-
   out.fastfail = prepare_stub_slot(buf, 8);
   if (arch == Arch::X86_64) {
     buf.insert(buf.end(), {0xCD, 0x29});  // int 0x29 (RCX already holds code)

@@ -65,6 +65,9 @@ class NodeStepper {
           s.intra_forks_in_insn = 0;
           s.intra_back_edges = 0;
           s.uniques.clear();
+          s.atomic_active = false;
+          s.atomic_old_val = nullptr;
+          s.atomic_new_val = nullptr;
         }
         const CachedInsn& cinsn = blk_.insns[s.insn_idx];
         s.cur_insn_va = cinsn.dis.va;
@@ -266,46 +269,125 @@ class NodeStepper {
     return SymVal{ir.CreateLoad(ty, ptr), std::nullopt, std::nullopt, pmask, pbytes};
   }
 
-  void mem_store(ExecStep& s, const SymVal& addr_sv, const SymVal& val_sv, uint32_t sz, llvm::IRBuilder<>& ir) {
-    if (sess_.opts_.fresh_stack && !s.st.stack_addr_escaped) {
-      bool val_is_stk = false;
-      if (val_sv.cval) {
-        val_is_stk = (sz == sess_.ptr_bytes_ && val_sv.is_stack_ptr && val_sv.cval->getBitWidth() <= 64 &&
-                      sess_.is_local_stack_va(val_sv.cval->getZExtValue()));
-      } else if (sz >= sess_.ptr_bytes_) {
-        val_is_stk = sess_.may_alias_local_stack(val_sv.ir, s);
+  void check_stack_ptr_escape(ExecStep& s, const SymVal& addr_sv, const SymVal& val_sv, uint32_t sz) {
+    if (!sess_.opts_.fresh_stack || s.st.stack_addr_escaped) return;
+    bool val_is_stk = false;
+    if (val_sv.cval) {
+      val_is_stk = (sz == sess_.ptr_bytes_ && val_sv.is_stack_ptr && val_sv.cval->getBitWidth() <= 64 &&
+                    sess_.is_local_stack_va(val_sv.cval->getZExtValue()));
+    } else if (sz >= sess_.ptr_bytes_) {
+      val_is_stk = sess_.may_alias_local_stack(val_sv.ir, s);
+    }
+    if (val_is_stk) {
+      if (!addr_sv.cval || !sess_.is_local_stack_va(addr_sv.cval->getZExtValue())) {
+        s.st.stack_addr_escaped = true;
+      } else if (!val_sv.cval) {
+        s.st.sym_stack_ptr_spilled = true;
       }
-      if (val_is_stk) {
-        if (!addr_sv.cval || !sess_.is_local_stack_va(addr_sv.cval->getZExtValue())) {
-          s.st.stack_addr_escaped = true;
-        } else if (!val_sv.cval) {
+    }
+  }
+
+  void invalidate_concrete_store_shadow(ExecStep& s, VA va, uint32_t sz, bool mark_dirty_ov) {
+    erase_overlapping_twoval(s.st.mem_twoval, va, sz);
+    erase_overlapping_range(s.st.mem_iat_slot, va, sz);
+    if (sess_.opts_.fresh_stack && !s.st.mem_stack_ptr.empty()) {
+      auto it = s.st.mem_stack_ptr.lower_bound(va);
+      if (it != s.st.mem_stack_ptr.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second.first > va) it = prev;
+      }
+      const VA w_end = va + sz;
+      for (; it != s.st.mem_stack_ptr.end() && it->first < w_end; ++it) {
+        const VA e_lo = it->first;
+        const VA e_hi = e_lo + it->second.first;
+        if (va > e_lo || w_end < e_hi) {
           s.st.sym_stack_ptr_spilled = true;
+          break;
         }
       }
     }
+    erase_overlapping_range(s.st.mem_stack_ptr, va, sz);
+    sess_.invalidate_mem_cache(s, va, sz);
+    if (mark_dirty_ov) {
+      s.st.mem_ov.invalidate_range(va, va + sz, SymMemOverlay::kDirtySym, /*mark_absent=*/false);
+    }
+  }
+
+  void invalidate_symbolic_store_mem(ExecStep& s, const SymVal& addr_sv, uint32_t sz) {
+    s.st.mem_twoval.clear();
+    s.st.mem_iat_slot.clear();
+    s.mem_ssa_cache.clear();
+    if (sess_.opts_.fresh_stack && sess_.opts_.memory.symbolic_store_invalidates_stack) {
+      const ConcolicState* taint_st = &s.st;
+      ConcolicState tmp_st;
+      if (s.block_stack_taint != s.st.reg_stack_taint) {
+        tmp_st = s.st;
+        tmp_st.reg_stack_taint = s.block_stack_taint;
+        taint_st = &tmp_st;
+      }
+      const llvm::AllocaInst* stk_alloca = sess_.stack_alloca_idx_ >= 0
+                                               ? sess_.live_arena_alloca(static_cast<size_t>(sess_.stack_alloca_idx_))
+                                               : nullptr;
+      StackStoreTarget stk_tgt =
+          analyze_stack_store_target(addr_sv, sz, *taint_st, sess_.opts_.stack_base, sess_.opts_.stack_top,
+                                     sess_.stack_arena_end_, sess_.out_regs_, sess_.mod_->getDataLayout(), stk_alloca);
+      auto erase_stack_ptr_win = [&](VA lo, VA hi) { erase_stack_ptr_window(s.st, lo, hi); };
+      if (stk_tgt.kind == StackStoreTargetKind::ExactSet) {
+        sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/false);
+        for (VA sva : stk_tgt.exact_vas) {
+          VA lo = std::max(sva, sess_.opts_.stack_base);
+          VA hi = std::min(sva + sz, sess_.stack_arena_end_);
+          if (lo < hi) {
+            s.st.mem_ov.invalidate_range(lo, hi, SymMemOverlay::kDirtySym, /*mark_absent=*/true);
+            erase_stack_ptr_win(lo, hi);
+          }
+        }
+      } else if (stk_tgt.kind == StackStoreTargetKind::Range) {
+        sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/false);
+        s.st.mem_ov.invalidate_range(stk_tgt.range_lo, stk_tgt.range_hi, SymMemOverlay::kDirtySym,
+                                     /*mark_absent=*/true);
+        erase_stack_ptr_win(stk_tgt.range_lo, stk_tgt.range_hi);
+      } else {
+        sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/stk_tgt.kind == StackStoreTargetKind::Unbounded);
+      }
+    } else {
+      sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/false);
+    }
+    if (sess_.opts_.memory.symbolic_store_invalidates_writable) {
+      sess_.invalidate_writable_image(s.st);
+    }
+  }
+
+  llvm::Value* resolve_mem_ptr(const SymVal& addr_sv, uint32_t sz, llvm::IRBuilder<>& ir) {
+    if (addr_sv.cval) {
+      VA va = addr_sv.cval->getZExtValue();
+      if (sess_.opts_.teb_base != 0 && va >= sess_.opts_.teb_base && va + sz <= sess_.opts_.teb_base + 0x2000) {
+        unsigned seg_as = (sess_.arch_ == Arch::X86_64) ? kX64GsAS : kX86FsAS;
+        return ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty_, va - sess_.opts_.teb_base),
+                                 llvm::PointerType::get(*sess_.ctx_, seg_as));
+      }
+      if (sess_.opts_.fresh_stack) {
+        VA caller_lo = sess_.opts_.stack_top + ((sess_.arch_ == Arch::X86_64) ? 0x28ULL : 0x04ULL);
+        VA caller_hi = sess_.opts_.stack_top + 0x200ULL;
+        if (va >= caller_lo && va + sz <= caller_hi) {
+          return emit_caller_stack_slot_ptr(ir, *sess_.mod_, sess_.arch_, va - sess_.opts_.stack_top);
+        }
+      }
+      int aidx = sess_.find_arena_index(va, sz);
+      if (aidx >= 0) {
+        uint64_t rel = va - sess_.arenas_[aidx].base_va;
+        return ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.arena_allocas_[aidx], ir.getInt64(rel));
+      }
+    }
+    return ir.CreateIntToPtr(materialize_ir(addr_sv, ir), llvm::PointerType::get(*sess_.ctx_, kTargetAS));
+  }
+
+  void mem_store(ExecStep& s, const SymVal& addr_sv, const SymVal& val_sv, uint32_t sz, llvm::IRBuilder<>& ir) {
+    check_stack_ptr_escape(s, addr_sv, val_sv, sz);
     llvm::Value* store_val_ir = materialize_ir(val_sv, ir);
     if (addr_sv.cval) {
       VA va = addr_sv.cval->getZExtValue();
-      erase_overlapping_twoval(s.st.mem_twoval, va, sz);
-      erase_overlapping_range(s.st.mem_iat_slot, va, sz);
-      if (sess_.opts_.fresh_stack && !s.st.mem_stack_ptr.empty()) {
-        auto it = s.st.mem_stack_ptr.lower_bound(va);
-        if (it != s.st.mem_stack_ptr.begin()) {
-          auto prev = std::prev(it);
-          if (prev->first + prev->second.first > va) it = prev;
-        }
-        const VA w_end = va + sz;
-        for (; it != s.st.mem_stack_ptr.end() && it->first < w_end; ++it) {
-          const VA e_lo = it->first;
-          const VA e_hi = e_lo + it->second.first;
-          if (va > e_lo || w_end < e_hi) {
-            s.st.sym_stack_ptr_spilled = true;
-            break;
-          }
-        }
-      }
-      erase_overlapping_range(s.st.mem_stack_ptr, va, sz);
-      sess_.invalidate_mem_cache(s, va, sz);
+      invalidate_concrete_store_shadow(s, va, sz, /*mark_dirty_ov=*/false);
       if (val_sv.cval) {
         for (uint32_t b = 0; b < sz; ++b) {
           uint8_t byte_v = static_cast<uint8_t>(val_sv.cval->lshr(b * 8).trunc(8).getZExtValue());
@@ -332,71 +414,24 @@ class NodeStepper {
         }
       }
       if (sess_.opts_.teb_base != 0 && va >= sess_.opts_.teb_base && va + sz <= sess_.opts_.teb_base + 0x2000) {
-        unsigned seg_as = (sess_.arch_ == Arch::X86_64) ? kX64GsAS : kX86FsAS;
-        auto* seg_ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty_, va - sess_.opts_.teb_base),
-                                          llvm::PointerType::get(*sess_.ctx_, seg_as));
-        ir.CreateAlignedStore(store_val_ir, seg_ptr, llvm::Align(1));
+        ir.CreateAlignedStore(store_val_ir, resolve_mem_ptr(addr_sv, sz, ir), llvm::Align(1));
         return;
       }
       if (sess_.opts_.fresh_stack) {
         VA caller_lo = sess_.opts_.stack_top + ((sess_.arch_ == Arch::X86_64) ? 0x28ULL : 0x04ULL);
         VA caller_hi = sess_.opts_.stack_top + 0x200ULL;
         if (va >= caller_lo && va + sz <= caller_hi) {
-          llvm::Value* arg_ptr = emit_caller_stack_slot_ptr(ir, *sess_.mod_, sess_.arch_, va - sess_.opts_.stack_top);
-          ir.CreateAlignedStore(store_val_ir, arg_ptr, llvm::Align(1));
+          ir.CreateAlignedStore(store_val_ir, resolve_mem_ptr(addr_sv, sz, ir), llvm::Align(1));
           return;
         }
       }
       int aidx = sess_.find_arena_index(va, sz);
       if (aidx >= 0) {
-        uint64_t rel = va - sess_.arenas_[aidx].base_va;
-        auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.arena_allocas_[aidx], ir.getInt64(rel));
-        ir.CreateStore(store_val_ir, gep);
+        ir.CreateStore(store_val_ir, resolve_mem_ptr(addr_sv, sz, ir));
         return;
       }
     } else {
-      s.st.mem_twoval.clear();
-      s.st.mem_iat_slot.clear();
-      s.mem_ssa_cache.clear();
-      if (sess_.opts_.fresh_stack && sess_.opts_.memory.symbolic_store_invalidates_stack) {
-        const ConcolicState* taint_st = &s.st;
-        ConcolicState tmp_st;
-        if (s.block_stack_taint != s.st.reg_stack_taint) {
-          tmp_st = s.st;
-          tmp_st.reg_stack_taint = s.block_stack_taint;
-          taint_st = &tmp_st;
-        }
-        const llvm::AllocaInst* stk_alloca = sess_.stack_alloca_idx_ >= 0
-                                                 ? sess_.live_arena_alloca(static_cast<size_t>(sess_.stack_alloca_idx_))
-                                                 : nullptr;
-        StackStoreTarget stk_tgt = analyze_stack_store_target(addr_sv, sz, *taint_st, sess_.opts_.stack_base,
-                                                              sess_.opts_.stack_top, sess_.stack_arena_end_,
-                                                              sess_.out_regs_, sess_.mod_->getDataLayout(), stk_alloca);
-        auto erase_stack_ptr_win = [&](VA lo, VA hi) { erase_stack_ptr_window(s.st, lo, hi); };
-        if (stk_tgt.kind == StackStoreTargetKind::ExactSet) {
-          sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/false);
-          for (VA sva : stk_tgt.exact_vas) {
-            VA lo = std::max(sva, sess_.opts_.stack_base);
-            VA hi = std::min(sva + sz, sess_.stack_arena_end_);
-            if (lo < hi) {
-              s.st.mem_ov.invalidate_range(lo, hi, SymMemOverlay::kDirtySym, /*mark_absent=*/true);
-              erase_stack_ptr_win(lo, hi);
-            }
-          }
-        } else if (stk_tgt.kind == StackStoreTargetKind::Range) {
-          sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/false);
-          s.st.mem_ov.invalidate_range(stk_tgt.range_lo, stk_tgt.range_hi, SymMemOverlay::kDirtySym,
-                                       /*mark_absent=*/true);
-          erase_stack_ptr_win(stk_tgt.range_lo, stk_tgt.range_hi);
-        } else {
-          sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/stk_tgt.kind == StackStoreTargetKind::Unbounded);
-        }
-      } else {
-        sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/false);
-      }
-      if (sess_.opts_.memory.symbolic_store_invalidates_writable) {
-        sess_.invalidate_writable_image(s.st);
-      }
+      invalidate_symbolic_store_mem(s, addr_sv, sz);
     }
     llvm::Value* ptr = ir.CreateIntToPtr(materialize_ir(addr_sv, ir), llvm::PointerType::get(*sess_.ctx_, kTargetAS));
     ir.CreateStore(store_val_ir, ptr);
@@ -954,7 +989,7 @@ class NodeStepper {
   // Returns true if the special instruction terminates the current execution path.
   bool emit_special_insn(ExecStep& s, const CachedInsn& cinsn, llvm::IRBuilder<>& ir) {
     if (cinsn.special == SpecialInsnKind::Trap) {
-      ir.CreateRet(llvm::ConstantInt::get(iptr_ty_, 0));
+      emit_trap_intrinsic(ir, *sess_.mod_);
       return true;
     }
     if (cinsn.special == SpecialInsnKind::FastFail) {
@@ -962,6 +997,18 @@ class NodeStepper {
       return true;
     }
     if (cinsn.special == SpecialInsnKind::ShadowStackNoop) {
+      return false;
+    }
+    if (cinsn.special == SpecialInsnKind::Mfence) {
+      ir.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
+      return false;
+    }
+    if (cinsn.special == SpecialInsnKind::Lfence) {
+      ir.CreateFence(llvm::AtomicOrdering::Acquire);
+      return false;
+    }
+    if (cinsn.special == SpecialInsnKind::Sfence) {
+      ir.CreateFence(llvm::AtomicOrdering::Release);
       return false;
     }
     auto store_zext32 = [&](const char* rname, llvm::Value* v32) {
@@ -1307,7 +1354,58 @@ class NodeStepper {
         return false;
 
       case ghidra::CPUI_LOAD: {
+        const LockedAtomicPlan& plan = cinsn.atomic_plan;
+        if (s.atomic_active && plan.kind == LockedAtomicKind::Rmw) {
+          if (plan.has_post_store_load(s.op_idx) && s.atomic_new_val) {
+            write_vn(s, *op.output, SymVal{s.atomic_new_val, std::nullopt}, ir);
+            return false;
+          }
+          if (plan.has_pre_store_load(s.op_idx) && s.atomic_old_val) {
+            write_vn(s, *op.output, SymVal{s.atomic_old_val, std::nullopt}, ir);
+            return false;
+          }
+        }
         SymVal addr = coerce_sv(read_vn(s, cinsn, op.inputs[1], ir), sess_.ptr_bits_, ir);
+        if (plan.kind != LockedAtomicKind::None && s.op_idx == plan.first_load_idx) {
+          const bool is_private_local_stack = addr.cval && sess_.is_local_stack_va(addr.cval->getZExtValue()) &&
+                                              addr.cval->getZExtValue() + plan.width_bytes <= sess_.stack_arena_end_ &&
+                                              !s.st.stack_addr_escaped;
+          if (!is_private_local_stack) {
+            const uint32_t abytes = plan.width_bytes;
+            const unsigned abits = abytes * 8;
+            llvm::Value* ptr = resolve_mem_ptr(addr, abytes, ir);
+            auto invalidate_atomic_mem = [&]() {
+              if (addr.cval) {
+                invalidate_concrete_store_shadow(s, addr.cval->getZExtValue(), abytes, /*mark_dirty_ov=*/true);
+              } else {
+                invalidate_symbolic_store_mem(s, addr, abytes);
+              }
+            };
+            if (plan.kind == LockedAtomicKind::Rmw) {
+              SymVal rhs_sv = coerce_sv(read_vn(s, cinsn, plan.rmw_rhs, ir), abits, ir);
+              check_stack_ptr_escape(s, addr, rhs_sv, abytes);
+              invalidate_atomic_mem();
+              llvm::Value* rhs_ir = materialize_ir(rhs_sv, ir);
+              s.atomic_old_val = ir.CreateAtomicRMW(plan.rmw_op, ptr, rhs_ir, llvm::Align(abytes),
+                                                    llvm::AtomicOrdering::SequentiallyConsistent);
+              s.atomic_new_val = compute_atomic_rmw_new_val(ir, plan.rmw_op, s.atomic_old_val, rhs_ir);
+              s.atomic_active = true;
+              write_vn(s, *op.output, SymVal{s.atomic_old_val, std::nullopt}, ir);
+              return false;
+            }
+            SymVal exp_sv = coerce_sv(read_vn(s, cinsn, plan.cmp_expected, ir), abits, ir);
+            SymVal des_sv = coerce_sv(read_vn(s, cinsn, plan.cmp_desired, ir), abits, ir);
+            check_stack_ptr_escape(s, addr, des_sv, abytes);
+            invalidate_atomic_mem();
+            llvm::AtomicCmpXchgInst* cx = ir.CreateAtomicCmpXchg(
+                ptr, materialize_ir(exp_sv, ir), materialize_ir(des_sv, ir), llvm::Align(abytes),
+                llvm::AtomicOrdering::SequentiallyConsistent, llvm::AtomicOrdering::SequentiallyConsistent);
+            s.atomic_old_val = ir.CreateExtractValue(cx, 0);
+            s.atomic_active = true;
+            write_vn(s, *op.output, SymVal{s.atomic_old_val, std::nullopt}, ir);
+            return false;
+          }
+        }
         if (!addr.cval && addr.twoval &&
             (sess_.opts_.fork_policy.fork_two_val_loads ||
              in_va_ranges(nk_.addr, sess_.opts_.call_boundary.internal_ranges))) {
@@ -1374,6 +1472,9 @@ class NodeStepper {
       }
 
       case ghidra::CPUI_STORE: {
+        if (s.atomic_active && s.op_idx == cinsn.atomic_plan.store_idx) {
+          return false;
+        }
         SymVal addr = coerce_sv(read_vn(s, cinsn, op.inputs[1], ir), sess_.ptr_bits_, ir);
         SymVal val = read_vn(s, cinsn, op.inputs[2], ir);
         mem_store(s, addr, val, op.inputs[2].size, ir);
@@ -1431,7 +1532,8 @@ class NodeStepper {
       case ghidra::CPUI_INT_SRIGHT: {
         SymVal a = read_vn(s, cinsn, op.inputs[0], ir);
         unsigned bw = a.ir->getType()->getIntegerBitWidth();
-        SymVal b = coerce_sv(read_rhs(a), bw, ir);
+        SymVal b = read_rhs(a);
+        const unsigned b_bw = b.ir->getType()->getIntegerBitWidth();
         auto eval_shift = [&](const llvm::APInt& lhs, const llvm::APInt& rhs) {
           if (opc == ghidra::CPUI_INT_LEFT) return eval_pcode_shl(lhs, rhs);
           if (opc == ghidra::CPUI_INT_RIGHT) return eval_pcode_lshr(lhs, rhs);
@@ -1468,10 +1570,10 @@ class NodeStepper {
           }
         } else {
           std::optional<TwoVal> tv;
-          if (bw <= 64) {
+          if (bw <= 64 && b_bw <= 64) {
             if (a.cval && b.twoval) {
-              llvm::APInt r0 = eval_shift(*a.cval, llvm::APInt(bw, b.twoval->val_for(false)));
-              llvm::APInt r1 = eval_shift(*a.cval, llvm::APInt(bw, b.twoval->val_for(true)));
+              llvm::APInt r0 = eval_shift(*a.cval, llvm::APInt(b_bw, b.twoval->val_for(false)));
+              llvm::APInt r1 = eval_shift(*a.cval, llvm::APInt(b_bw, b.twoval->val_for(true)));
               if (r0 == r1) {
                 write_vn(s, *op.output, SymVal{llvm::ConstantInt::get(*sess_.ctx_, r0), r0}, ir);
                 return false;
@@ -1479,9 +1581,9 @@ class NodeStepper {
               tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw, b.twoval->origin_id);
             } else if (a.twoval && b.twoval && a.twoval->origin_id != 0 && a.twoval->origin_id == b.twoval->origin_id) {
               llvm::APInt r0 =
-                  eval_shift(llvm::APInt(bw, a.twoval->val_for(false)), llvm::APInt(bw, b.twoval->val_for(false)));
+                  eval_shift(llvm::APInt(bw, a.twoval->val_for(false)), llvm::APInt(b_bw, b.twoval->val_for(false)));
               llvm::APInt r1 =
-                  eval_shift(llvm::APInt(bw, a.twoval->val_for(true)), llvm::APInt(bw, b.twoval->val_for(true)));
+                  eval_shift(llvm::APInt(bw, a.twoval->val_for(true)), llvm::APInt(b_bw, b.twoval->val_for(true)));
               if (r0 == r1) {
                 write_vn(s, *op.output, SymVal{llvm::ConstantInt::get(*sess_.ctx_, r0), r0}, ir);
                 return false;
@@ -2096,6 +2198,12 @@ class NodeStepper {
         uint32_t uidx = !op.inputs.empty() ? static_cast<uint32_t>(op.inputs[0].offset) : 0;
         std::string uname = sess_.sleigh_->userop_name(uidx);
         if (is_benign_pcode_userop(uname)) {
+          return false;
+        }
+        if (try_lower_pcode_fence_userop(ir, uname)) {
+          return false;
+        }
+        if ((uname == "LOCK" || uname == "UNLOCK") && cinsn.atomic_plan.kind != LockedAtomicKind::None) {
           return false;
         }
         if (is_fastfail_pcode_userop(uname, op)) {

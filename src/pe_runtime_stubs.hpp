@@ -11,7 +11,6 @@ namespace karyo::pe_stubs {
 struct RuntimeStubOffsets {
   size_t chkstk = 0;
   size_t fastfail = 0;
-  size_t swi = 0;
   size_t call_indirect = 0;
   size_t memcpy_fn = 0;
   size_t memset_fn = 0;
