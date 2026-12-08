@@ -18,10 +18,12 @@ if command -v clang-format >/dev/null 2>&1 && [ -f .clang-format ]; then
     fi
 fi
 
-# Karyo architecture guard: reject new ad-hoc recognizers in the core.
+# Karyo architecture guard: reject new ad-hoc recognizers and layering violations.
 HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(git rev-parse --show-toplevel)"
 if [ -x "$HOOK_DIR/karyo-guard" ]; then
     "$HOOK_DIR/karyo-guard" diff
+    "$HOOK_DIR/karyo-guard" check-tree "$REPO_ROOT"
 fi
 
 exit 0

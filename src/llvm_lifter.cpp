@@ -123,16 +123,6 @@ void restore_image_bounds_from_metadata(const llvm::Module& mod, VA& image_base,
 }
 }  // namespace
 
-llvm::LLVMContext& LiftedModule::context() {
-  return *ctx_;
-}
-llvm::Module& LiftedModule::module() {
-  return *mod_;
-}
-const llvm::Module& LiftedModule::module() const {
-  return *mod_;
-}
-
 std::string LiftedModule::to_ir_string() const {
   std::string out;
   llvm::raw_string_ostream rso(out);

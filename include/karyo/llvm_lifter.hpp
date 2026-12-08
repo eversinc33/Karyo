@@ -121,9 +121,9 @@ class LiftedModule {
   void set_image_bounds(VA image_base, VA image_end);
   const std::string& func_name() const { return func_name_; }
 
-  llvm::LLVMContext& context();
-  llvm::Module& module();
-  const llvm::Module& module() const;
+  llvm::LLVMContext& context() { return *ctx_; }
+  llvm::Module& module() { return *mod_; }
+  const llvm::Module& module() const { return *mod_; }
 
   std::string to_ir_string() const;
   std::vector<uint8_t> to_bitcode() const;

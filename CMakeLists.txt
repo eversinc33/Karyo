@@ -60,23 +60,72 @@ add_subdirectory(third_party/sleigh)
 add_subdirectory(third_party/cobra)
 
 # ---------------------------------------------------------------------------
-# Core library: karyo_core
+# Core libraries: strict acyclic DAG aggregated by karyo_core
 # ---------------------------------------------------------------------------
-add_library(karyo_core STATIC
+function(karyo_configure_lib target)
+  target_compile_options(${target} PRIVATE
+    -Wall -Wextra -Wno-unused-parameter
+    ${KARYO_SANITIZER_COMPILE_FLAGS}
+  )
+  target_link_options(${target} PUBLIC ${KARYO_SANITIZER_LINK_FLAGS})
+endfunction()
+
+add_library(karyo_base STATIC
   src/overlay.cpp
   src/pe_image.cpp
-  src/pe_runtime_stubs.cpp
-  src/pe_patcher.cpp
-  src/iat_binding.cpp
   src/coff_symbols.cpp
+  src/win32_abi_db.cpp
+  src/iat_binding.cpp
   src/disasm.cpp
   src/func_summary.cpp
-  src/win32_abi_db.cpp
-  src/emulator.cpp
   src/sleigh_engine.cpp
   src/x86_semantics.cpp
   src/pcode_lowering.cpp
   src/intrinsics.cpp
+)
+target_include_directories(karyo_base
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${LLVM_INCLUDE_DIRS}
+)
+target_compile_definitions(karyo_base
+  PUBLIC
+    KARYO_SLEIGH_SPEC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/third_party/sleigh/specs"
+)
+target_link_libraries(karyo_base
+  PUBLIC
+    karyo_sleigh
+    LIEF::LIEF
+    Zydis::Zydis
+    ${KARYO_LLVM_LIBS}
+)
+karyo_configure_lib(karyo_base)
+
+add_library(karyo_ir_analysis STATIC
+  src/finite_domain.cpp
+)
+target_link_libraries(karyo_ir_analysis
+  PUBLIC
+    karyo_base
+)
+karyo_configure_lib(karyo_ir_analysis)
+
+add_library(karyo_z3 STATIC
+  src/z3_ir_eval.cpp
+  src/z3/concrete_eval.cpp
+  src/z3/translator.cpp
+  src/z3/verify_equiv.cpp
+  src/z3/opaque_predicates.cpp
+  src/z3/indirect_branches.cpp
+)
+target_link_libraries(karyo_z3
+  PUBLIC
+    karyo_ir_analysis
+    PkgConfig::Z3
+)
+karyo_configure_lib(karyo_z3)
+
+add_library(karyo_passes STATIC
   src/llvm_lifter.cpp
   src/llvm_passes.cpp
   src/passes/memory_passes.cpp
@@ -90,58 +139,87 @@ add_library(karyo_core STATIC
   src/passes/scalarize_allocas.cpp
   src/passes/ir_cleanup_passes.cpp
   src/passes/indirect_branch_pass.cpp
-  src/finite_domain.cpp
   src/ir_verbs.cpp
   src/cobra_mba.cpp
-  src/z3_ir_eval.cpp
-  src/z3/concrete_eval.cpp
-  src/z3/translator.cpp
-  src/z3/verify_equiv.cpp
-  src/z3/opaque_predicates.cpp
-  src/z3/indirect_branches.cpp
+)
+set_source_files_properties(src/cobra_mba.cpp PROPERTIES
+  COMPILE_OPTIONS "-std=c++23;-Wno-missing-field-initializers"
+)
+target_link_libraries(karyo_passes
+  PUBLIC
+    karyo_z3
+    karyo_ir_analysis
+    karyo_base
+    karyo_cobra
+)
+karyo_configure_lib(karyo_passes)
+
+add_library(karyo_emulator STATIC
+  src/emulator.cpp
+)
+target_link_libraries(karyo_emulator
+  PUBLIC
+    karyo_base
+    ${UNICORN_LIBRARY}
+)
+karyo_configure_lib(karyo_emulator)
+
+add_library(karyo_patcher STATIC
+  src/pe_runtime_stubs.cpp
+  src/pe_patcher.cpp
+)
+target_link_libraries(karyo_patcher
+  PUBLIC
+    karyo_base
+)
+karyo_configure_lib(karyo_patcher)
+
+add_library(karyo_workspace STATIC
+  src/workspace.cpp
+)
+target_link_libraries(karyo_workspace
+  PUBLIC
+    karyo_base
+    SQLite::SQLite3
+    PkgConfig::ZSTD
+)
+karyo_configure_lib(karyo_workspace)
+
+add_library(karyo_concolic STATIC
   src/concolic/state.cpp
   src/concolic/post_opt.cpp
   src/concolic/indirect.cpp
   src/concolic/call_boundary.cpp
   src/concolic/step.cpp
   src/concolic/explorer.cpp
-  src/workspace.cpp
+)
+target_link_libraries(karyo_concolic
+  PUBLIC
+    karyo_passes
+    karyo_z3
+    karyo_ir_analysis
+    karyo_emulator
+    karyo_base
+)
+karyo_configure_lib(karyo_concolic)
+
+add_library(karyo_project STATIC
   src/project.cpp
 )
-
-set_source_files_properties(src/cobra_mba.cpp PROPERTIES
-  COMPILE_OPTIONS "-std=c++23;-Wno-missing-field-initializers"
-)
-
-target_include_directories(karyo_core
+target_link_libraries(karyo_project
   PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${LLVM_INCLUDE_DIRS}
+    karyo_concolic
+    karyo_patcher
+    karyo_emulator
+    karyo_workspace
+    karyo_passes
+    karyo_z3
+    karyo_base
 )
+karyo_configure_lib(karyo_project)
 
-target_compile_definitions(karyo_core
-  PUBLIC
-    KARYO_SLEIGH_SPEC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/third_party/sleigh/specs"
-)
-
-target_link_libraries(karyo_core
-  PUBLIC
-    karyo_sleigh
-    karyo_cobra
-    LIEF::LIEF
-    Zydis::Zydis
-    SQLite::SQLite3
-    PkgConfig::ZSTD
-    PkgConfig::Z3
-    ${UNICORN_LIBRARY}
-    ${KARYO_LLVM_LIBS}
-)
-
-target_compile_options(karyo_core PRIVATE
-  -Wall -Wextra -Wno-unused-parameter
-  ${KARYO_SANITIZER_COMPILE_FLAGS}
-)
-target_link_options(karyo_core PUBLIC ${KARYO_SANITIZER_LINK_FLAGS})
+add_library(karyo_core INTERFACE)
+target_link_libraries(karyo_core INTERFACE karyo_project)
 
 # ---------------------------------------------------------------------------
 # Native CLI: karyo-cli

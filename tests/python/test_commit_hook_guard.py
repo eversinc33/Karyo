@@ -193,3 +193,289 @@ def test_byte_cond_pattern_and_passes_coverage(tmp_path: Path) -> None:
     assert result2.returncode == 1
     assert "disassembly text match" in result2.stderr
 
+
+def test_duplicate_ir_evaluator_switch_rejected(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _stage(
+        repo,
+        "src/passes/foo.cpp",
+        "  switch (opc) {\n"
+        "    case llvm::Instruction::SDiv: return a;  // KARYO-ALLOW: attempt bypass\n"
+        "  }\n",
+    )
+    result = _check(repo, "diff")
+    assert result.returncode == 1
+    assert "duplicate LLVM IR op evaluator switch" in result.stderr
+
+    repo2 = _repo(tmp_path / "r2")
+    _stage(
+        repo2,
+        "src/z3/opaque_predicates.cpp",
+        "  switch (opc) {\n"
+        "    case llvm::Instruction::Shl: return a;\n"
+        "  }\n",
+    )
+    assert _check(repo2, "diff").returncode == 1
+
+    repo3 = _repo(tmp_path / "r3")
+    _stage(
+        repo3,
+        "src/ir_semantics.cpp",
+        "  switch (opc) {\n"
+        "    case llvm::Instruction::SDiv: return a;\n"
+        "  }\n",
+    )
+    assert _check(repo3, "diff").returncode == 0
+
+    repo4 = _repo(tmp_path / "r4")
+    _stage(
+        repo4,
+        "src/z3_ir_eval.cpp",
+        "  switch (opc) {\n"
+        "    case llvm::Instruction::LShr: return a;\n"
+        "  }\n",
+    )
+    assert _check(repo4, "diff").returncode == 0
+
+
+def test_cross_layer_passes_include_rejected(tmp_path: Path) -> None:
+    for idx, rel in enumerate([
+        "src/z3/translator.cpp",
+        "src/concolic/state.cpp",
+        "src/finite_domain.cpp",
+    ]):
+        repo = _repo(tmp_path / f"r{idx}")
+        inc = '"passes/ir_eval.hpp"' if rel == "src/finite_domain.cpp" else '"../passes/pass_utils.hpp"'
+        _stage(repo, rel, f"#include {inc}  // KARYO-ALLOW: attempt bypass\n")
+        res = _check(repo, "diff")
+        assert res.returncode == 1
+        assert "forbidden cross-layer include" in res.stderr
+
+
+def test_upward_include_in_ir_analysis_rejected(tmp_path: Path) -> None:
+    for idx, (rel, inc) in enumerate([
+        ("src/ir_semantics.cpp", "<karyo/z3_engine.hpp>"),
+        ("src/finite_domain.cpp", "<karyo/llvm_passes.hpp>"),
+    ]):
+        repo = _repo(tmp_path / f"r{idx}")
+        _stage(repo, rel, f"#include {inc}\n")
+        res = _check(repo, "diff")
+        assert res.returncode == 1
+        assert "forbidden upward include" in res.stderr
+
+
+def test_mutating_z3_engine_signature_rejected(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _stage(
+        repo,
+        "include/karyo/z3_engine.hpp",
+        "  static uint32_t fold_opaque_predicates(llvm::Module& mod, Arch arch);\n",
+    )
+    res = _check(repo, "diff")
+    assert res.returncode == 1
+    assert "Z3Engine must remain read-only" in res.stderr
+
+    repo2 = _repo(tmp_path / "r2")
+    _stage(
+        repo2,
+        "include/karyo/z3_engine.hpp",
+        "  static uint32_t find_opaque_predicates(const llvm::Module& mod, Arch arch);\n",
+    )
+    assert _check(repo2, "diff").returncode == 0
+
+
+def test_block_and_func_name_scraping_rejected(tmp_path: Path) -> None:
+    for idx, pat in enumerate([
+        'if (nm.starts_with("bb_")) {}  // KARYO-ALLOW: bypass\n',
+        'if (fn.starts_with("sub_")) {}\n',
+    ]):
+        repo = _repo(tmp_path / f"r{idx}")
+        _stage(repo, "src/passes/indirect_branch_pass.cpp", pat)
+        res = _check(repo, "diff")
+        assert res.returncode == 1
+        assert "block/function name scraping" in res.stderr
+
+
+def test_undef_phi_fabrication_in_cfg_rewriter_rejected(tmp_path: Path) -> None:
+    for idx, rel in enumerate(["src/ir_verbs.cpp", "src/passes/indirect_branch_pass.cpp"]):
+        repo = _repo(tmp_path / f"r{idx}")
+        _stage(repo, rel, "  phi.addIncoming(llvm::UndefValue::get(phi.getType()), bb);\n")
+        res = _check(repo, "diff")
+        assert res.returncode == 1
+        assert "silent UndefValue fabrication" in res.stderr
+
+
+def test_parse_pass_pipeline_bare_instcombine_rejected(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _stage(
+        repo,
+        "src/concolic/indirect.cpp",
+        '  if (auto err = PB.parsePassPipeline(MPM, "sroa,instcombine,dce")) {}\n',
+    )
+    res = _check(repo, "diff")
+    assert res.returncode == 1
+    assert "bare instcombine" in res.stderr
+
+    repo2 = _repo(tmp_path / "r2")
+    _stage(
+        repo2,
+        "src/concolic/indirect.cpp",
+        '  if (auto err = PB.parsePassPipeline(MPM, "sroa,instcombine<max-iterations=4>,dce")) {}\n',
+    )
+    assert _check(repo2, "diff").returncode == 0
+
+
+def test_karyo_allow_ratchet_and_cmake_dag_check_tree(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "src" / "foo.cpp").write_text("int x = 1;  // KARYO-ALLOW: unbaselined\n")
+    res = _check(repo, "check-tree", str(repo))
+    assert res.returncode == 1
+    assert "exceeds ratchet baseline" in res.stderr
+
+    repo2 = _repo(tmp_path / "r2")
+    (repo2 / "CMakeLists.txt").write_text(
+        "add_library(karyo_z3 STATIC src/z3/a.cpp)\n"
+        "target_link_libraries(karyo_z3 PUBLIC karyo_ir_analysis karyo_passes)\n"
+    )
+    res2 = _check(repo2, "check-tree", str(repo2))
+    assert res2.returncode == 1
+    assert "karyo_z3 must not link higher-layer target karyo_passes" in res2.stderr
+
+
+def test_live_repo_passes_karyo_guard_check_tree() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    res = _check(repo_root, "check-tree", str(repo_root))
+    assert res.returncode == 0, res.stderr
+
+
+def test_mutating_z3_engine_signature_mixed_and_pointer_rejected(tmp_path: Path) -> None:
+    bad_sigs = [
+        "  static void f(const llvm::Module& a, llvm::Module& b);\n",
+        "  static void f(llvm::Module* m);  // KARYO-ALLOW: bypass\n",
+        "  static void f(LiftedModule& m);\n",
+    ]
+    for idx, sig in enumerate(bad_sigs):
+        repo = _repo(tmp_path / f"bad{idx}")
+        _stage(repo, "include/karyo/z3_engine.hpp", sig)
+        res = _check(repo, "diff")
+        assert res.returncode == 1, sig
+        assert "Z3Engine must remain read-only" in res.stderr
+
+    good_sigs = [
+        "  static void f(const llvm::Module& a, const llvm::Module* b);\n",
+        "  static void f(\n    const\n    llvm::Module& a);\n",
+    ]
+    for idx, sig in enumerate(good_sigs):
+        repo = _repo(tmp_path / f"good{idx}")
+        _stage(repo, "include/karyo/z3_engine.hpp", sig)
+        res = _check(repo, "diff")
+        assert res.returncode == 0, res.stderr
+
+
+def test_parse_pass_pipeline_error_string_not_false_positive(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _stage(
+        repo,
+        "src/concolic/indirect.cpp",
+        '  if (auto err = PB.parsePassPipeline(MPM, "instcombine<max-iterations=4>")) {\n'
+        '    throw std::runtime_error("failed to run instcombine");\n'
+        "  }\n",
+    )
+    res = _check(repo, "diff")
+    assert res.returncode == 0, res.stderr
+
+    repo2 = _repo(tmp_path / "r2")
+    _stage(
+        repo2,
+        "src/concolic/indirect.cpp",
+        '  const char* kFastClonePasses = "sroa,instcombine,dce";  // KARYO-ALLOW: bypass\n',
+    )
+    res2 = _check(repo2, "diff")
+    assert res2.returncode == 1
+    assert "bare instcombine" in res2.stderr
+
+
+def test_cmake_dag_genex_transitive_leaf_and_cycle_rejected(tmp_path: Path) -> None:
+    bad_cmakes = [
+        (
+            "genex",
+            "target_link_libraries(karyo_z3 PUBLIC karyo_ir_analysis $<LINK_ONLY:karyo_passes>)\n",
+            "karyo_z3 must not link higher-layer target karyo_passes",
+        ),
+        (
+            "transitive",
+            "target_link_libraries(karyo_z3 PUBLIC karyo_helper)\n"
+            "target_link_libraries(karyo_helper PUBLIC karyo_passes)\n",
+            "karyo_z3 must not link higher-layer target karyo_passes",
+        ),
+        (
+            "leaf",
+            "target_link_libraries(karyo_emulator PUBLIC karyo_base karyo_passes)\n",
+            "karyo_emulator must not link higher-layer target karyo_passes",
+        ),
+        (
+            "cycle",
+            "target_link_libraries(karyo_a PUBLIC karyo_b)\n"
+            "target_link_libraries(karyo_b PUBLIC karyo_a)\n",
+            "target link cycle detected: karyo_a -> karyo_b -> karyo_a",
+        ),
+    ]
+    for name, content, expected_msg in bad_cmakes:
+        repo = _repo(tmp_path / name)
+        (repo / "CMakeLists.txt").write_text(content)
+        res = _check(repo, "check-tree", str(repo))
+        assert res.returncode == 1, name
+        assert expected_msg in res.stderr
+
+
+def test_live_repo_archives_have_zero_upward_symbol_deps() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    try:
+        import _karyo_native  # type: ignore
+
+        build_dir = Path(_karyo_native.__file__).resolve().parents[1]
+    except Exception:
+        build_dir = repo_root / "build"
+
+    allowed_deps = {
+        "karyo_base": set(),
+        "karyo_ir_analysis": {"karyo_base"},
+        "karyo_z3": {"karyo_ir_analysis", "karyo_base"},
+        "karyo_emulator": {"karyo_base"},
+        "karyo_patcher": {"karyo_base"},
+        "karyo_workspace": {"karyo_base"},
+        "karyo_passes": {"karyo_z3", "karyo_ir_analysis", "karyo_base"},
+        "karyo_concolic": {"karyo_passes", "karyo_z3", "karyo_ir_analysis", "karyo_emulator", "karyo_base"},
+        "karyo_project": {
+            "karyo_concolic",
+            "karyo_patcher",
+            "karyo_emulator",
+            "karyo_workspace",
+            "karyo_passes",
+            "karyo_z3",
+            "karyo_ir_analysis",
+            "karyo_base",
+        },
+    }
+
+    defined: dict[str, set[str]] = {}
+    undef: dict[str, set[str]] = {}
+    for lib in allowed_deps:
+        archive = build_dir / f"lib{lib}.a"
+        assert archive.is_file(), f"Missing archive {archive}"
+        out_def = subprocess.check_output(["nm", "-g", "--defined-only", str(archive)], text=True)
+        defined[lib] = {ln.split()[-1] for ln in out_def.splitlines() if " " in ln}
+        out_und = subprocess.check_output(["nm", "-u", str(archive)], text=True)
+        undef[lib] = {ln.split()[-1] for ln in out_und.splitlines() if "karyo" in ln}
+
+    violations: list[str] = []
+    for lib, allowed in allowed_deps.items():
+        for sym in sorted(undef[lib]):
+            owners = [cand for cand, syms in defined.items() if sym in syms]
+            if not owners:
+                continue
+            if not any(owner in allowed or owner == lib for owner in owners):
+                violations.append(f"{lib} references {sym} defined in {owners}")
+
+    assert not violations, "Cross-layer symbol leaks:\n" + "\n".join(violations)
+
