@@ -2444,3 +2444,305 @@ entry:
   EXPECT_THROW((void)karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {spec}), std::runtime_error)
       << "PEPatcher must fail closed on unlowered karyo.intrinsic.* symbols instead of linking intr_noop";
 }
+
+TEST(SleighLLVMTest, LifterClobbersCallerSavedRegsAcrossCalls) {
+  // x64: mov ecx, 0x1234; call 0x140002000; mov eax, ecx; ret
+  const std::vector<uint8_t> x64_read_clobbered = {
+      0xB9, 0x34, 0x12, 0x00, 0x00,  // mov ecx, 0x1234
+      0xE8, 0xF6, 0x0F, 0x00, 0x00,  // call 0x140002000
+      0x89, 0xC8,                    // mov eax, ecx
+      0xC3,                          // ret
+  };
+  karyo::OverlayMap ov64;
+  ov64.add_region(0x140001000ULL, x64_read_clobbered, karyo::MemoryMutability::Constant, ".text");
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter64(karyo::Arch::X86_64);
+  karyo::LiftOptions opts64;
+  opts64.opt_pipeline = "default<O2>";
+  auto lm64 = lifter64.lift_cfg(dis64.build_cfg(ov64, 0x140001000ULL), ov64, "caller_clobber_x64", opts64);
+  ASSERT_NE(lm64, nullptr);
+  std::string ir64 = lm64->to_ir_string();
+  EXPECT_EQ(ir64.find("ret i64 4660"), std::string::npos) << "LLVMLifter failed to clobber volatile RCX across call:\n"
+                                                          << ir64;
+
+  // Well-formed x64 caller ignoring RCX post-call must still emit COFF cleanly.
+  const std::vector<uint8_t> x64_clean = {
+      0xB9, 0x34, 0x12, 0x00, 0x00,  // mov ecx, 0x1234
+      0xE8, 0xF6, 0x0F, 0x00, 0x00,  // call 0x140002000
+      0xB8, 0x2A, 0x00, 0x00, 0x00,  // mov eax, 42
+      0xC3,                          // ret
+  };
+  karyo::OverlayMap ov64_ok;
+  ov64_ok.add_region(0x140001000ULL, x64_clean, karyo::MemoryMutability::Constant, ".text");
+  auto lm64_ok = lifter64.lift_cfg(dis64.build_cfg(ov64_ok, 0x140001000ULL), ov64_ok, "caller_ok_x64", opts64);
+  ASSERT_NE(lm64_ok, nullptr);
+  EXPECT_FALSE(lm64_ok->emit_coff_object().empty());
+
+  // x86: mov ecx, 0x1234; call 0x00402000; mov eax, ecx; ret
+  const std::vector<uint8_t> x86_read_clobbered = {
+      0xB9, 0x34, 0x12, 0x00, 0x00,  // mov ecx, 0x1234
+      0xE8, 0xF6, 0x0F, 0x00, 0x00,  // call 0x00402000
+      0x89, 0xC8,                    // mov eax, ecx
+      0xC3,                          // ret
+  };
+  karyo::OverlayMap ov32;
+  ov32.add_region(0x00401000ULL, x86_read_clobbered, karyo::MemoryMutability::Constant, ".text");
+  karyo::Disassembler dis32(karyo::Arch::X86);
+  karyo::LLVMLifter lifter32(karyo::Arch::X86);
+  karyo::LiftOptions opts32;
+  opts32.opt_pipeline = "default<O2>";
+  auto lm32 = lifter32.lift_cfg(dis32.build_cfg(ov32, 0x00401000ULL), ov32, "caller_clobber_x86", opts32);
+  ASSERT_NE(lm32, nullptr);
+  std::string ir32 = lm32->to_ir_string();
+  EXPECT_EQ(ir32.find("ret i32 4660"), std::string::npos) << "LLVMLifter failed to clobber volatile ECX across call:\n"
+                                                          << ir32;
+}
+
+TEST(SleighLLVMTest, LifterLowersGsAndFsSegmentAccessesToAddressSpaces) {
+  // x64: mov rax, gs:[0x60]; ret
+  const std::vector<uint8_t> gs_code = {0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00, 0xC3};
+  karyo::OverlayMap ov64;
+  ov64.add_region(0x140001000ULL, gs_code, karyo::MemoryMutability::Constant, ".text");
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter64(karyo::Arch::X86_64);
+  auto lm64 = lifter64.lift_cfg(dis64.build_cfg(ov64, 0x140001000ULL), ov64, "gs_read_fn");
+  ASSERT_NE(lm64, nullptr);
+  std::string ir64 = lm64->to_ir_string();
+  EXPECT_NE(ir64.find("addrspace(256)"), std::string::npos) << "Expected gs: access in addrspace(256):\n" << ir64;
+  EXPECT_EQ(ir64.find("addrspace(1)"), std::string::npos) << "Must not dereference flat addrspace(1) for gs:[0x60]:\n"
+                                                          << ir64;
+  EXPECT_FALSE(lm64->emit_coff_object().empty());
+
+  // x86: mov eax, fs:[0x30]; ret
+  const std::vector<uint8_t> fs_code = {0x64, 0xA1, 0x30, 0x00, 0x00, 0x00, 0xC3};
+  karyo::OverlayMap ov32;
+  ov32.add_region(0x00401000ULL, fs_code, karyo::MemoryMutability::Constant, ".text");
+  karyo::Disassembler dis32(karyo::Arch::X86);
+  karyo::LLVMLifter lifter32(karyo::Arch::X86);
+  auto lm32 = lifter32.lift_cfg(dis32.build_cfg(ov32, 0x00401000ULL), ov32, "fs_read_fn");
+  ASSERT_NE(lm32, nullptr);
+  std::string ir32 = lm32->to_ir_string();
+  EXPECT_NE(ir32.find("addrspace(257)"), std::string::npos) << "Expected fs: access in addrspace(257):\n" << ir32;
+  EXPECT_EQ(ir32.find("addrspace(1)"), std::string::npos) << "Must not dereference flat addrspace(1) for fs:[0x30]:\n"
+                                                          << ir32;
+  EXPECT_FALSE(lm32->emit_coff_object().empty());
+}
+
+TEST(SleighLLVMTest, LifterSelfLoopCondBranchPreservesFallthroughEdge) {
+  // 0x140001000: test ecx, ecx  (85 C9)
+  // 0x140001002: je 0x140001002 (74 FE)
+  // 0x140001004: mov eax, 42    (B8 2A 00 00 00)
+  // 0x140001009: ret            (C3)
+  const std::vector<uint8_t> self_loop = {0x85, 0xC9, 0x74, 0xFE, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
+  karyo::OverlayMap ov;
+  ov.add_region(0x140001000ULL, self_loop, karyo::MemoryMutability::Constant, ".text");
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  karyo::LiftOptions opts;
+  opts.opt_pipeline = "default<O2>";
+  auto lm = lifter.lift_cfg(dis.build_cfg(ov, 0x140001000ULL), ov, "self_loop_fn", opts);
+  ASSERT_NE(lm, nullptr);
+  std::string ir = lm->to_ir_string();
+  EXPECT_NE(ir.find("ret i64 42"), std::string::npos) << "74 FE self-loop clobbered its fallthrough edge:\n" << ir;
+}
+
+TEST(SleighLLVMTest, LifterModelStackProbesCrossBlockAndRequiresProbeSize) {
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  karyo::LiftOptions opts;
+  opts.model_stack_probes = true;
+  opts.opt_pipeline = "default<O2>";
+
+  // Cross-block __chkstk: sub rsp, rax is in its own CFG block because jz targets it.
+  // 0x00: mov eax, 0x1000   (B8 00 10 00 00)
+  // 0x05: test ecx, ecx     (85 C9)
+  // 0x07: jz 0x15           (74 0C)
+  // 0x09: mov eax, 0x2000   (B8 00 20 00 00)
+  // 0x0E: call 0x140002000  (E8 ED 0F 00 00)
+  // 0x15: sub rsp, rax      (48 29 C4)  [Wait: 0x0E + 5 = 0x13! Adjust jz disp to 0x0A -> 0x09+0x0A=0x13]
+  const std::vector<uint8_t> cross_chkstk = {
+      0xB8, 0x00, 0x10, 0x00, 0x00,  // mov eax, 0x1000
+      0x85, 0xC9,                    // test ecx, ecx
+      0x74, 0x0A,                    // jz +0x0A -> 0x13
+      0xB8, 0x00, 0x20, 0x00, 0x00,  // mov eax, 0x2000
+      0xE8, 0xE8, 0x0F, 0x00, 0x00,  // call 0x140002000 (0x13 + 0x0FE8 = 0x1000 -> +0x140001000 = 0x140002000)
+      0x48, 0x29, 0xC4,              // sub rsp, rax (@ 0x13)
+      0x48, 0x01, 0xC4,              // add rsp, rax
+      0xC3,                          // ret
+  };
+  karyo::OverlayMap ov1;
+  ov1.add_region(0x140001000ULL, cross_chkstk, karyo::MemoryMutability::Constant, ".text");
+  auto lm1 = lifter.lift_cfg(dis.build_cfg(ov1, 0x140001000ULL), ov1, "cross_chkstk", opts);
+  ASSERT_NE(lm1, nullptr);
+  std::string ir1 = lm1->to_ir_string();
+  EXPECT_EQ(ir1.find("__karyo_va_140002000"), std::string::npos) << ir1;
+
+  // Negative case: call without constant >= 0x1000 stack-probe size setup before it MUST NOT be stripped.
+  const std::vector<uint8_t> no_probe_size = {
+      0x48, 0x89, 0xD1,                          // mov rcx, rdx
+      0xE8, 0xF8, 0x0F, 0x00, 0x00,              // call 0x140002000
+      0x48, 0x29, 0xC4,                          // sub rsp, rax
+      0x48, 0x81, 0xC4, 0x00, 0x20, 0x00, 0x00,  // add rsp, 0x2000
+      0xC3,                                      // ret
+  };
+  karyo::OverlayMap ov2;
+  ov2.add_region(0x140001000ULL, no_probe_size, karyo::MemoryMutability::Constant, ".text");
+  auto lm2 = lifter.lift_cfg(dis.build_cfg(ov2, 0x140001000ULL), ov2, "not_chkstk", opts);
+  ASSERT_NE(lm2, nullptr);
+  std::string ir2 = lm2->to_ir_string();
+  EXPECT_NE(ir2.find("__karyo_va_140002000"), std::string::npos)
+      << "Call without probe size setup was mistakenly elided as __chkstk:\n"
+      << ir2;
+}
+
+TEST(SleighLLVMTest, LifterAliasesOverlappingExtraRegAndUniqueVarnodes) {
+  constexpr karyo::VA kEntryVa = 0x140001000ULL;
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  auto rax_vn = lifter.sleigh().register_varnode("RAX");
+  auto rip_vn = lifter.sleigh().register_varnode("RIP");
+  ASSERT_TRUE(rax_vn.has_value());
+  ASSERT_TRUE(rip_vn.has_value());
+
+  karyo::CFG cfg;
+  cfg.entry_va = kEntryVa;
+  karyo::BasicBlock bb;
+  bb.start_va = kEntryVa;
+  bb.end_va = kEntryVa + 1;
+  bb.is_return_block = true;
+  cfg.blocks[kEntryVa] = bb;
+
+  // Non-canonical register offset 0x280: write 8 bytes, read high 4 bytes at 0x284, write Unique 8 bytes, read high 4
+  // bytes.
+  const karyo::PCodeVarnode extra8{karyo::VarnodeSpace::Register, 0x280, 8, "EXTRA8"};
+  const karyo::PCodeVarnode extra4{karyo::VarnodeSpace::Register, 0x284, 4, "EXTRA4"};
+  const karyo::PCodeVarnode uniq8{karyo::VarnodeSpace::Unique, 0x1000, 8, ""};
+  const karyo::PCodeVarnode uniq4{karyo::VarnodeSpace::Unique, 0x1004, 4, ""};
+  const karyo::PCodeVarnode eax_vn{rax_vn->space, rax_vn->offset, 4, "EAX"};
+
+  karyo::PCodeInsn insn;
+  insn.va = kEntryVa;
+  insn.length = 1;
+  insn.ops = {
+      karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY),
+                     extra8,
+                     {karyo::PCodeVarnode{karyo::VarnodeSpace::Const, 0x1122334455667788ULL, 8,
+                                          ""}}},  // KARYO-ALLOW: test pattern
+      karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY),
+                     uniq8,
+                     {karyo::PCodeVarnode{karyo::VarnodeSpace::Const, 0x0102030400000000ULL, 8,
+                                          ""}}},  // KARYO-ALLOW: test pattern
+      karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_INT_ADD), eax_vn, {extra4, uniq4}},
+      karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_RETURN), std::nullopt, {*rip_vn}},
+  };
+
+  std::map<karyo::VA, karyo::PCodeBlock> pblocks;
+  pblocks[kEntryVa].start_va = kEntryVa;
+  pblocks[kEntryVa].insns.push_back(std::move(insn));
+
+  karyo::OverlayMap ov;
+  karyo::LiftOptions opts;
+  opts.eliminate_dead_flags = false;
+  opts.opt_pipeline = "default<O2>";
+  auto lm = lifter.lift_pcode_cfg(cfg, pblocks, ov, "overlap_extra_unique", opts);
+  ASSERT_NE(lm, nullptr);
+  std::string ir = lm->to_ir_string();
+  // 0x11223344 + 0x01020304 = 0x12243648 = 304363080
+  EXPECT_NE(ir.find("ret i64 304363080"), std::string::npos)
+      << "Overlapping non-canonical register or Unique slices did not alias:\n"
+      << ir;
+}
+
+TEST(SleighLLVMTest, ConcolicCmovccAtEndOfCachedBlockPreservesFalseArm) {
+  // Construct a block exceeding 256 instructions so `cmove rax, rdx` sits at index 255 (`has_more_insns == false`):
+  //   0..253: nop (0x90)
+  //   254:    test ecx, ecx (85 C9)
+  //   255:    cmove rax, rdx (48 0F 44 C2)
+  //   256:    ret (C3)
+  std::vector<uint8_t> code(254, 0x90);
+  code.insert(code.end(), {0x85, 0xC9});              // test ecx, ecx
+  code.insert(code.end(), {0x48, 0x0F, 0x44, 0xC2});  // cmove rax, rdx
+  code.push_back(0xC3);                               // ret
+
+  const auto pe_bytes = build_regression_pe64(code);
+  auto img = karyo::PEImage::load_bytes(pe_bytes, "cmov_end_block.exe");
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::OverlayMap ov = img->base_overlay();
+
+  karyo::SleighEngine sleigh(karyo::Arch::X86_64);
+  karyo::ConcolicExplorer explorer(*img, dis, sleigh);
+  karyo::ConcolicOptions copts;
+  copts.entry_va = 0x140001000ULL;
+  copts.func_name = "cmov_end_block";
+  copts.initial_regs = {{"RAX", 100}};
+  copts.symbolic_regs = {"RCX", "RDX"};
+  copts.num_args = 2;
+  auto rep = explorer.explore(ov, copts);
+  ASSERT_NE(rep.module, nullptr);
+
+  auto expected = karyo::LiftedModule::from_ir(R"(
+define i64 @expected(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+  %c32 = trunc i64 %rcx to i32
+  %z = icmp eq i32 %c32, 0
+  %res = select i1 %z, i64 %rdx, i64 100
+  ret i64 %res
+}
+)",
+                                               karyo::Arch::X86_64);
+  ASSERT_NE(expected, nullptr);
+  auto eq = karyo::Z3Engine::verify_equiv(*rep.module, *expected);
+  EXPECT_TRUE(eq.equivalent) << eq.reason << "\n" << rep.module->to_ir_string();
+}
+
+TEST(SleighLLVMTest, ConcolicCallotherInvalidatesVolatileStateAndWritableMem) {
+  // mov eax, 1; mov ecx, 77; mov dword ptr [rsp], 55; mov rdx, 0x140003000; mov dword ptr [rdx], 42;
+  // syscall (0F 05, CALLOTHER clobbering RCX/R11/flags/mem/stack);
+  // mov eax, [rdx]; add eax, [rsp]; add eax, ecx; ret
+  const std::vector<uint8_t> code = {
+      0xB8, 0x01, 0x00, 0x00, 0x00,                                // mov eax, 1
+      0xB9, 0x4D, 0x00, 0x00, 0x00,                                // mov ecx, 77
+      0xC7, 0x04, 0x24, 0x37, 0x00, 0x00, 0x00,                    // mov dword ptr [rsp], 55
+      0x48, 0xBA, 0x00, 0x30, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,  // mov rdx, 0x140003000
+      0xC7, 0x02, 0x2A, 0x00, 0x00, 0x00,                          // mov dword ptr [rdx], 42
+      0x0F, 0x05,                                                  // syscall
+      0x8B, 0x02,                                                  // mov eax, [rdx]
+      0x03, 0x04, 0x24,                                            // add eax, [rsp]
+      0x01, 0xC8,                                                  // add eax, ecx
+      0xC3,                                                        // ret
+  };
+  const auto pe_bytes = build_regression_pe64(code);
+  auto img = karyo::PEImage::load_bytes(pe_bytes, "callother_inv.exe");
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::OverlayMap ov = img->base_overlay();
+
+  karyo::SleighEngine sleigh(karyo::Arch::X86_64);
+  karyo::ConcolicExplorer explorer(*img, dis, sleigh);
+  karyo::ConcolicOptions copts;
+  copts.entry_va = 0x140001000ULL;
+  copts.func_name = "callother_inv";
+  auto rep = explorer.explore(ov, copts);
+  ASSERT_NE(rep.module, nullptr);
+  std::string ir = rep.module->to_ir_string();
+  EXPECT_EQ(ir.find("ret i64 174"), std::string::npos)
+      << "ConcolicExplorer kept stale concrete ECX/[0x140003000]/[rsp] across CPUI_CALLOTHER:\n"
+      << ir;
+  EXPECT_NE(ir.find("load i32, ptr"), std::string::npos)
+      << "Expected live loads after stack/writable-mem invalidation across syscall:\n"
+      << ir;
+}
+
+TEST(SleighLLVMTest, MergeVarnodeByteIntervalsUnifiesOverlaps) {
+  std::vector<karyo::VarnodeByteSlot> raw = {
+      {0x284, 4, "hi"},   {0x280, 8, "full"},   {0x290, 4, "adj"},    {0x300, 2, "lo2"},
+      {0x301, 4, "mid4"}, {0x400, 40, "wide1"}, {0x420, 40, "wide2"},
+  };
+  auto merged = karyo::merge_varnode_byte_intervals(std::move(raw));
+  ASSERT_EQ(merged.size(), 4u);
+  EXPECT_EQ(merged[0].offset, 0x280u);
+  EXPECT_EQ(merged[0].size, 8u);
+  EXPECT_EQ(merged[1].offset, 0x290u);
+  EXPECT_EQ(merged[1].size, 4u);
+  EXPECT_EQ(merged[2].offset, 0x300u);
+  EXPECT_EQ(merged[2].size, 5u);
+  EXPECT_EQ(merged[3].offset, 0x400u);
+  EXPECT_EQ(merged[3].size, 72u);
+}

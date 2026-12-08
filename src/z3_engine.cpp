@@ -38,8 +38,6 @@ namespace karyo {
 
 namespace {
 
-constexpr unsigned kTargetAS = 1;
-
 const llvm::Function* find_primary_entry_func(const llvm::Module& mod) {
   std::vector<const llvm::Function*> defs;
   for (const auto& F : mod) {

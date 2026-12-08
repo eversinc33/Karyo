@@ -1,6 +1,7 @@
 #pragma once
 
 #include <karyo/concolic_explorer.hpp>
+#include <karyo/pcode_lowering.hpp>
 
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/SmallVector.h>
@@ -25,10 +26,6 @@ class Type;
 }  // namespace llvm
 
 namespace karyo::concolic {
-
-inline constexpr unsigned kTargetAS = 1;
-inline constexpr unsigned kX64GsAS = 256;
-inline constexpr unsigned kX86FsAS = 257;
 
 inline constexpr uint64_t kFnv1aOffset = 14695981039346656037ULL;
 inline constexpr uint64_t kFnv1aPrime = 1099511628211ULL;
@@ -254,16 +251,6 @@ struct ConcreteDeps {
   std::vector<std::pair<uint32_t, uint32_t>> regs;
   std::vector<std::pair<VA, uint32_t>> mems;
   bool had_symbolic_branch = false;
-};
-
-enum class SpecialInsnKind : uint8_t {
-  None = 0,
-  Cpuid = 1,
-  Rdtsc = 2,
-  Rdtscp = 3,
-  Trap = 4,
-  SysInsn = 5,
-  FastFail = 6,
 };
 
 struct CachedInsn {

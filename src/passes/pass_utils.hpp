@@ -29,8 +29,7 @@
 
 namespace karyo::passes {
 
-inline constexpr unsigned kLocalAS = 0;   // Promotable registers, stack allocas, VM context
-inline constexpr unsigned kTargetAS = 1;  // Target PE virtual memory (RAM / overlays)
+inline constexpr unsigned kLocalAS = 0;  // Promotable registers, stack allocas, VM context
 
 inline llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataLayout& dl, unsigned depth,
                                                       llvm::DenseSet<const llvm::Value*>* visiting = nullptr) {

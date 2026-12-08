@@ -21,7 +21,6 @@ namespace karyo {
 
 namespace {
 
-constexpr unsigned kTargetAS = 1;
 constexpr unsigned kMaxEvalBits = passes::kMaxEvalBits;
 
 DomainCertainty combine_and(DomainCertainty a, DomainCertainty b) {

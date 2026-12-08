@@ -50,8 +50,7 @@ namespace karyo {
 
 namespace {
 
-constexpr unsigned kLocalAS = 0;   // Promotable registers, stack allocas, VM context
-constexpr unsigned kTargetAS = 1;  // Target PE virtual memory (RAM / overlays)
+constexpr unsigned kLocalAS = 0;  // Promotable registers, stack allocas, VM context
 
 void init_llvm_x86_once() {
   static std::once_flag flag;
@@ -657,18 +656,6 @@ struct CanonicalReg {
   llvm::AllocaInst* alloca = nullptr;
 };
 
-struct RegKey {
-  uint64_t offset;
-  uint32_t size;
-  bool operator==(const RegKey& o) const { return offset == o.offset && size == o.size; }
-};
-
-struct RegKeyHash {
-  size_t operator()(const RegKey& k) const {
-    return std::hash<uint64_t>{}(k.offset) ^ (std::hash<uint32_t>{}(k.size) << 1);
-  }
-};
-
 }  // namespace
 
 LLVMLifter::LLVMLifter(Arch arch, const std::string& spec_dir) : arch_(arch), sleigh_(arch, spec_dir) {}
@@ -778,7 +765,58 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     }
   }
 
-  // Entry block: create clean local allocas for architectural registers
+  const std::optional<PCodeVarnode> gs_off_vn = sleigh_.register_varnode("GS_OFFSET");
+  const std::optional<PCodeVarnode> fs_off_vn = sleigh_.register_varnode("FS_OFFSET");
+  auto seg_as_for_reg = [&](uint64_t off, uint32_t sz) -> unsigned {
+    if (gs_off_vn && off == gs_off_vn->offset && sz == gs_off_vn->size) return kX64GsAS;
+    if (fs_off_vn && off == fs_off_vn->offset && sz == fs_off_vn->size) return kX86FsAS;
+    return 0;
+  };
+
+  // Materialize P-Code blocks up front so overlapping non-canonical Register slots merge cleanly.
+  std::map<VA, PCodeBlock> mat_pblocks;
+  for (const auto& [bb_va, bb] : cfg.blocks) {
+    auto pbit = pcode_blocks.find(bb_va);
+    PCodeBlock pb = (pbit != pcode_blocks.end()) ? pbit->second : sleigh_.lift_block(mem, bb);
+    if (opts.eliminate_dead_flags) {
+      eliminate_dead_pcode_ops(pb, flag_offsets, /*flags_live_at_exit=*/!bb.is_return_block);
+    }
+    mat_pblocks.emplace(bb_va, std::move(pb));
+  }
+
+  auto find_parent_reg = [&](uint64_t offset, uint32_t size) -> CanonicalReg* {
+    for (auto& cr : canonical_regs) {
+      if (offset >= cr.offset && (offset + size) <= (cr.offset + cr.size)) {
+        return &cr;
+      }
+    }
+    return nullptr;
+  };
+
+  {
+    std::vector<VarnodeByteSlot> extra_raw;
+    auto collect_extra = [&](const PCodeVarnode& vn) {
+      if (vn.space != VarnodeSpace::Register || vn.size == 0) return;
+      if (seg_as_for_reg(vn.offset, vn.size) != 0) return;
+      if (find_parent_reg(vn.offset, vn.size) != nullptr) return;
+      extra_raw.push_back({vn.offset, vn.size, vn.reg_name});
+    };
+    for (const auto& [_, pb] : mat_pblocks) {
+      for (const auto& pi : pb.insns) {
+        for (const auto& op : pi.ops) {
+          if (op.output) collect_extra(*op.output);
+          for (const auto& inp : op.inputs)
+            collect_extra(inp);
+        }
+      }
+    }
+    for (const auto& slot : merge_varnode_byte_intervals(std::move(extra_raw))) {
+      std::string nm = slot.hint.empty() ? ("reg_" + std::to_string(slot.offset)) : slot.hint;
+      canonical_regs.push_back(CanonicalReg{std::move(nm), slot.offset, slot.size, nullptr});
+    }
+  }
+
+  // Entry block: create clean local allocas for all architectural and merged register slots
   auto* entry_bb = llvm::BasicBlock::Create(ctx, "entry", fn);
   builder.SetInsertPoint(entry_bb);
 
@@ -805,31 +843,6 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
 
   // Ordered GPR table for raw_state_abi marshaling (matches PEPatcher ABI shim layout)
   const auto state_gpr_order = karyo::state_gpr_order(arch_);
-
-  // Dynamic fallback allocas for any exotic register offset not in canonical_regs
-  std::unordered_map<RegKey, llvm::AllocaInst*, RegKeyHash> extra_reg_allocas;
-
-  auto find_parent_reg = [&](uint64_t offset, uint32_t size) -> CanonicalReg* {
-    for (auto& cr : canonical_regs) {
-      if (offset >= cr.offset && (offset + size) <= (cr.offset + cr.size)) {
-        return &cr;
-      }
-    }
-    return nullptr;
-  };
-
-  auto get_or_create_extra_reg = [&](uint64_t offset, uint32_t size, const std::string& hint) -> llvm::AllocaInst* {
-    RegKey k{offset, size};
-    auto it = extra_reg_allocas.find(k);
-    if (it != extra_reg_allocas.end()) return it->second;
-    llvm::IRBuilder<> eb(entry_bb, entry_bb->begin());
-    auto* ty = llvm::Type::getIntNTy(ctx, size * 8);
-    std::string nm = hint.empty() ? ("reg_" + std::to_string(offset)) : hint;
-    auto* a = eb.CreateAlloca(ty, nullptr, nm);
-    eb.CreateStore(llvm::ConstantInt::get(ty, 0), a);
-    extra_reg_allocas[k] = a;
-    return a;
-  };
 
   // Seed ABI arguments & RSP/ESP
   if (arch_ == Arch::X86_64) {
@@ -926,29 +939,67 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     }
   };
 
+  uint64_t next_clobber_site = 1;
+  auto clobber_volatile_after_call = [&]() {
+    const uint64_t site_id = next_clobber_site++;
+    const char* ret_r = ret_reg_name(arch_);
+    auto clobber_reg = [&](const char* rname) {
+      if (!reg_by_name.contains(rname)) return;
+      CanonicalReg* cr = reg_by_name[rname];
+      auto clob_fn = intrinsics::get_or_insert_clobber_reg(mod, cr->size * 8);
+      llvm::Value* v =
+          builder.CreateCall(clob_fn, {llvm::ConstantInt::get(builder.getInt32Ty(), static_cast<uint32_t>(cr->offset)),
+                                       llvm::ConstantInt::get(i64_ty, site_id)});
+      builder.CreateStore(v, cr->alloca);
+    };
+    for (const char* vr : volatile_gprs(arch_)) {
+      if (std::string_view(vr) == ret_r) continue;
+      clobber_reg(vr);
+    }
+    for (const char* fl : kX86CoreStatusFlags) {
+      clobber_reg(fl);
+    }
+  };
+
   // Lift each CFG basic block
   for (const auto& [bb_va, bb] : cfg.blocks) {
-    auto pbit = pcode_blocks.find(bb_va);
-    PCodeBlock pblock = (pbit != pcode_blocks.end()) ? pbit->second : sleigh_.lift_block(mem, bb);
-    if (opts.eliminate_dead_flags) {
-      eliminate_dead_pcode_ops(pblock, flag_offsets, /*flags_live_at_exit=*/!bb.is_return_block);
-    }
+    const PCodeBlock& pblock = mat_pblocks.at(bb_va);
 
     llvm::BasicBlock* cur_bb = va_to_bb[bb_va];
     builder.SetInsertPoint(cur_bb);
 
-    // Unique temporary storage scoped per machine instruction
-    std::unordered_map<uint64_t, llvm::AllocaInst*> unique_allocas;
-    auto get_unique_alloca = [&](uint64_t offset, uint32_t size) -> llvm::AllocaInst* {
-      uint64_t key = (offset << 8) | (size & 0xFF);
-      auto it = unique_allocas.find(key);
-      if (it != unique_allocas.end()) return it->second;
+    // Unified merged Unique temporary storage scoped per block
+    struct UniqueSlot {
+      uint64_t offset = 0;
+      uint32_t size = 0;
+      llvm::AllocaInst* alloca = nullptr;
+    };
+    std::vector<UniqueSlot> unique_slots;
+    {
+      std::vector<VarnodeByteSlot> u_raw;
+      auto collect_u = [&](const PCodeVarnode& vn) {
+        if (vn.space == VarnodeSpace::Unique && vn.size > 0) u_raw.push_back({vn.offset, vn.size, {}});
+      };
+      for (const auto& pi : pblock.insns) {
+        for (const auto& op : pi.ops) {
+          if (op.output) collect_u(*op.output);
+          for (const auto& inp : op.inputs)
+            collect_u(inp);
+        }
+      }
       llvm::IRBuilder<> eb(entry_bb, entry_bb->begin());
-      auto* ty = llvm::Type::getIntNTy(ctx, size * 8);
-      auto* a = eb.CreateAlloca(ty, nullptr, "u");
-      eb.CreateStore(llvm::ConstantInt::get(ty, 0), a);
-      unique_allocas[key] = a;
-      return a;
+      for (const auto& s : merge_varnode_byte_intervals(std::move(u_raw))) {
+        auto* ty = llvm::Type::getIntNTy(ctx, s.size * 8);
+        auto* a = eb.CreateAlloca(ty, nullptr, "u");
+        eb.CreateStore(llvm::ConstantInt::get(ty, 0), a);
+        unique_slots.push_back({s.offset, s.size, a});
+      }
+    }
+    auto find_unique_slot = [&](uint64_t off, uint32_t sz) -> const UniqueSlot* {
+      for (const auto& us : unique_slots) {
+        if (off >= us.offset && (off + sz) <= (us.offset + us.size)) return &us;
+      }
+      return nullptr;
     };
 
     auto coerce_int = [&](llvm::Value* v, unsigned bits) -> llvm::Value* {
@@ -962,72 +1013,111 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
       return builder.CreateBitCast(v, target_ty);
     };
 
-    auto read_varnode = [&](const PCodeVarnode& vn) -> llvm::Value* {
+    auto read_slot_slice = [&](uint64_t slot_off, uint32_t slot_sz, llvm::AllocaInst* alloca, uint64_t vn_off,
+                               uint32_t vn_sz) -> llvm::Value* {
+      auto* pty = llvm::Type::getIntNTy(ctx, slot_sz * 8);
+      llvm::Value* pval = builder.CreateLoad(pty, alloca);
+      uint64_t byte_off = vn_off - slot_off;
+      if (byte_off > 0) {
+        pval = builder.CreateLShr(pval, llvm::ConstantInt::get(pty, byte_off * 8));
+      }
+      return coerce_int(pval, vn_sz * 8);
+    };
+
+    auto write_slot_slice = [&](uint64_t slot_off, uint32_t slot_sz, llvm::AllocaInst* alloca, bool is_gpr64,
+                                uint64_t vn_off, uint32_t vn_sz, llvm::Value* val) {
+      const uint32_t byte_off = static_cast<uint32_t>(vn_off - slot_off);
+      const SubRegWritePlan plan = plan_subreg_write(arch_, is_gpr64, slot_sz, byte_off, vn_sz);
+      if (plan.policy == SubRegWritePolicy::FullReplace) {
+        builder.CreateStore(val, alloca);
+      } else if (plan.policy == SubRegWritePolicy::ZeroExtendFull) {
+        auto* pty = llvm::Type::getIntNTy(ctx, slot_sz * 8);
+        builder.CreateStore(builder.CreateZExt(val, pty), alloca);
+      } else {
+        auto* pty = llvm::Type::getIntNTy(ctx, slot_sz * 8);
+        llvm::APInt mask = subreg_write_bit_mask(slot_sz * 8, plan.bit_shift, plan.bit_width);
+        llvm::Value* old_v = builder.CreateLoad(pty, alloca);
+        llvm::Value* cleared = builder.CreateAnd(old_v, llvm::ConstantInt::get(pty, ~mask));
+        llvm::Value* ext = builder.CreateZExt(val, pty);
+        if (plan.bit_shift > 0) {
+          ext = builder.CreateShl(ext, llvm::ConstantInt::get(pty, plan.bit_shift));
+        }
+        builder.CreateStore(builder.CreateOr(cleared, ext), alloca);
+      }
+    };
+
+    struct SegVal {
+      llvm::Value* val = nullptr;
+      unsigned seg_as = 0;
+      llvm::Value* seg_off = nullptr;
+    };
+    struct UniqueSegTag {
+      uint64_t offset = 0;
+      uint32_t size = 0;
+      unsigned seg_as = 0;
+      llvm::Value* seg_off = nullptr;
+    };
+    std::vector<UniqueSegTag> unique_segs;
+
+    auto read_varnode = [&](const PCodeVarnode& vn) -> SegVal {
       unsigned bits = vn.size * 8;
       auto* ty = llvm::Type::getIntNTy(ctx, bits);
       switch (vn.space) {
         case VarnodeSpace::Const:
-          return llvm::ConstantInt::get(ty, vn.offset, false);
+          return {llvm::ConstantInt::get(ty, vn.offset, false), 0, nullptr};
         case VarnodeSpace::Unique: {
-          auto* a = get_unique_alloca(vn.offset, vn.size);
-          return builder.CreateLoad(ty, a);
+          llvm::Value* v = llvm::ConstantInt::get(ty, 0);
+          if (const auto* us = find_unique_slot(vn.offset, vn.size)) {
+            v = read_slot_slice(us->offset, us->size, us->alloca, vn.offset, vn.size);
+          }
+          for (const auto& ts : unique_segs) {
+            if (ts.offset == vn.offset && ts.size == vn.size) {
+              return {v, ts.seg_as, ts.seg_off};
+            }
+          }
+          return {v, 0, nullptr};
         }
         case VarnodeSpace::Register: {
-          if (auto* parent = find_parent_reg(vn.offset, vn.size)) {
-            auto* pty = llvm::Type::getIntNTy(ctx, parent->size * 8);
-            llvm::Value* pval = builder.CreateLoad(pty, parent->alloca);
-            uint64_t byte_off = vn.offset - parent->offset;
-            if (byte_off > 0) {
-              pval = builder.CreateLShr(pval, llvm::ConstantInt::get(pty, byte_off * 8));
-            }
-            return coerce_int(pval, bits);
+          if (unsigned sas = seg_as_for_reg(vn.offset, vn.size); sas != 0) {
+            return {llvm::ConstantInt::get(ty, 0), sas, llvm::ConstantInt::get(iptr_ty, 0)};
           }
-          auto* a = get_or_create_extra_reg(vn.offset, vn.size, vn.reg_name);
-          return builder.CreateLoad(ty, a);
+          if (auto* parent = find_parent_reg(vn.offset, vn.size)) {
+            return {read_slot_slice(parent->offset, parent->size, parent->alloca, vn.offset, vn.size), 0, nullptr};
+          }
+          return {llvm::ConstantInt::get(ty, 0), 0, nullptr};
         }
         case VarnodeSpace::Ram: {
           auto* ptr = builder.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, vn.offset), target_ptr_ty);
-          return builder.CreateLoad(ty, ptr);
+          return {builder.CreateLoad(ty, ptr), 0, nullptr};
         }
         default:
-          return llvm::ConstantInt::get(ty, 0);
+          return {llvm::ConstantInt::get(ty, 0), 0, nullptr};
       }
     };
 
-    auto write_varnode = [&](const PCodeVarnode& vn, llvm::Value* val) {
+    auto write_varnode_sv = [&](const PCodeVarnode& vn, const SegVal& raw_sv) {
       unsigned bits = vn.size * 8;
-      val = coerce_int(val, bits);
+      llvm::Value* val = coerce_int(raw_sv.val, bits);
       switch (vn.space) {
         case VarnodeSpace::Unique: {
-          auto* a = get_unique_alloca(vn.offset, vn.size);
-          builder.CreateStore(val, a);
+          if (const auto* us = find_unique_slot(vn.offset, vn.size)) {
+            write_slot_slice(us->offset, us->size, us->alloca, false, vn.offset, vn.size, val);
+          }
+          unique_segs.erase(std::remove_if(unique_segs.begin(), unique_segs.end(),
+                                           [&](const UniqueSegTag& t) {
+                                             return t.offset < vn.offset + vn.size && t.offset + t.size > vn.offset;
+                                           }),
+                            unique_segs.end());
+          if (raw_sv.seg_as != 0) {
+            unique_segs.push_back({vn.offset, vn.size, raw_sv.seg_as, raw_sv.seg_off});
+          }
           break;
         }
         case VarnodeSpace::Register: {
           if (auto* parent = find_parent_reg(vn.offset, vn.size)) {
             const bool parent_is_gpr = (arch_ == Arch::X86_64) && is_x64_gpr_offset(parent->offset);
-            const uint32_t byte_off = static_cast<uint32_t>(vn.offset - parent->offset);
-            const SubRegWritePlan plan = plan_subreg_write(arch_, parent_is_gpr, parent->size, byte_off, vn.size);
-            if (plan.policy == SubRegWritePolicy::FullReplace) {
-              builder.CreateStore(val, parent->alloca);
-            } else if (plan.policy == SubRegWritePolicy::ZeroExtendFull) {
-              auto* pty = llvm::Type::getIntNTy(ctx, parent->size * 8);
-              builder.CreateStore(builder.CreateZExt(val, pty), parent->alloca);
-            } else {
-              auto* pty = llvm::Type::getIntNTy(ctx, parent->size * 8);
-              llvm::APInt mask = subreg_write_bit_mask(parent->size * 8, plan.bit_shift, plan.bit_width);
-              llvm::Value* old_v = builder.CreateLoad(pty, parent->alloca);
-              llvm::Value* cleared = builder.CreateAnd(old_v, llvm::ConstantInt::get(pty, ~mask));
-              llvm::Value* ext = builder.CreateZExt(val, pty);
-              if (plan.bit_shift > 0) {
-                ext = builder.CreateShl(ext, llvm::ConstantInt::get(pty, plan.bit_shift));
-              }
-              builder.CreateStore(builder.CreateOr(cleared, ext), parent->alloca);
-            }
-            return;
+            write_slot_slice(parent->offset, parent->size, parent->alloca, parent_is_gpr, vn.offset, vn.size, val);
           }
-          auto* a = get_or_create_extra_reg(vn.offset, vn.size, vn.reg_name);
-          builder.CreateStore(val, a);
           break;
         }
         case VarnodeSpace::Ram: {
@@ -1038,6 +1128,9 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
         default:
           break;
       }
+    };
+    auto write_varnode = [&](const PCodeVarnode& vn, llvm::Value* val) {
+      write_varnode_sv(vn, SegVal{val, 0, nullptr});
     };
 
     // Emit P-Code instructions for this basic block
@@ -1071,70 +1164,44 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
         }
       } va_tagger{start_bb, builder, intra_bbs, created_bbs, next_insn_bb, insn_va_md, tag_untagged_block};
 
+      unique_segs.clear();
+
       if (i_idx < bb.instructions.size()) {
-        const std::string& mnem = bb.instructions[i_idx].mnemonic;
-        if (mnem == "endbr64" || mnem == "endbr32" || mnem == "incsspq" || mnem == "incsspd") {
+        const SpecialInsnKind skind = classify_special_insn(bb.instructions[i_idx]);
+        if (skind == SpecialInsnKind::ShadowStackNoop) {
           continue;
         }
-        if (mnem == "rdsspq" || mnem == "rdsspd") {
-          const auto& ops = bb.instructions[i_idx].operands;
-          if (!ops.empty() && ops[0].type == "reg" && !ops[0].reg.empty()) {
-            std::string rn = ops[0].reg;
-            std::transform(rn.begin(), rn.end(), rn.begin(), ::toupper);
-            if (reg_by_name.contains(rn)) {
-              auto* rty = llvm::Type::getIntNTy(ctx, reg_by_name[rn]->size * 8);
-              builder.CreateStore(llvm::ConstantInt::get(rty, 0), reg_by_name[rn]->alloca);
-            }
-          }
-          continue;
-        }
-        if (mnem == "cpuid") {
-          auto* i32_ty = builder.getInt32Ty();
-          auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty, i32_ty});
-          auto* cty = llvm::FunctionType::get(ret_ty, {i32_ty, i32_ty}, false);
-          auto cpuid_fn = mod.getOrInsertFunction(intrinsics::kX86Cpuid, cty);
-          auto load32 = [&](const char* r64, const char* r32) -> llvm::Value* {
-            const char* rn = (arch_ == Arch::X86_64) ? r64 : r32;
-            if (!reg_by_name.contains(rn)) return builder.getInt32(0);
-            return coerce_int(
-                builder.CreateLoad(llvm::Type::getIntNTy(ctx, reg_by_name[rn]->size * 8), reg_by_name[rn]->alloca), 32);
-          };
-          auto store_res32 = [&](const char* r64, const char* r32, llvm::Value* v32) {
-            const char* rn = (arch_ == Arch::X86_64) ? r64 : r32;
-            if (!reg_by_name.contains(rn)) return;
-            llvm::Value* ext = (arch_ == Arch::X86_64) ? builder.CreateZExt(v32, i64_ty) : v32;
-            builder.CreateStore(ext, reg_by_name[rn]->alloca);
-          };
-          llvm::Value* res = builder.CreateCall(cpuid_fn, {load32("RAX", "EAX"), load32("RCX", "ECX")});
+        auto load32_reg = [&](const char* r64, const char* r32) -> llvm::Value* {
+          const char* rn = (arch_ == Arch::X86_64) ? r64 : r32;
+          if (!reg_by_name.contains(rn)) return builder.getInt32(0);
+          return coerce_int(
+              builder.CreateLoad(llvm::Type::getIntNTy(ctx, reg_by_name[rn]->size * 8), reg_by_name[rn]->alloca), 32);
+        };
+        auto store_res32 = [&](const char* r64, const char* r32, llvm::Value* v32) {
+          const char* rn = (arch_ == Arch::X86_64) ? r64 : r32;
+          if (!reg_by_name.contains(rn)) return;
+          llvm::Value* ext = (arch_ == Arch::X86_64) ? builder.CreateZExt(v32, i64_ty) : v32;
+          builder.CreateStore(ext, reg_by_name[rn]->alloca);
+        };
+        if (skind == SpecialInsnKind::Cpuid) {
+          llvm::Value* res = emit_x86_cpuid_intrinsic(builder, mod, load32_reg("RAX", "EAX"), load32_reg("RCX", "ECX"));
           store_res32("RAX", "EAX", builder.CreateExtractValue(res, 0));
           store_res32("RBX", "EBX", builder.CreateExtractValue(res, 1));
           store_res32("RCX", "ECX", builder.CreateExtractValue(res, 2));
           store_res32("RDX", "EDX", builder.CreateExtractValue(res, 3));
           continue;
         }
-        if (mnem == "rdtsc" || mnem == "rdtscp") {
-          auto store_res32 = [&](const char* r64, const char* r32, llvm::Value* v32) {
-            const char* rn = (arch_ == Arch::X86_64) ? r64 : r32;
-            if (!reg_by_name.contains(rn)) return;
-            llvm::Value* ext = (arch_ == Arch::X86_64) ? builder.CreateZExt(v32, i64_ty) : v32;
-            builder.CreateStore(ext, reg_by_name[rn]->alloca);
-          };
-          if (mnem == "rdtsc") {
-            auto* cty = llvm::FunctionType::get(i64_ty, {}, false);
-            auto tsc_fn = mod.getOrInsertFunction(intrinsics::kX86Rdtsc, cty);
-            llvm::Value* tsc = builder.CreateCall(tsc_fn, {});
-            store_res32("RAX", "EAX", builder.CreateTrunc(tsc, builder.getInt32Ty()));
-            store_res32("RDX", "EDX", builder.CreateTrunc(builder.CreateLShr(tsc, 32), builder.getInt32Ty()));
-          } else {
-            auto* i32_ty = builder.getInt32Ty();
-            auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty});
-            auto* cty = llvm::FunctionType::get(ret_ty, {}, false);
-            auto tscp_fn = mod.getOrInsertFunction(intrinsics::kX86Rdtscp, cty);
-            llvm::Value* res = builder.CreateCall(tscp_fn, {});
-            store_res32("RAX", "EAX", builder.CreateExtractValue(res, 0));
-            store_res32("RDX", "EDX", builder.CreateExtractValue(res, 1));
-            store_res32("RCX", "ECX", builder.CreateExtractValue(res, 2));
-          }
+        if (skind == SpecialInsnKind::Rdtsc) {
+          llvm::Value* tsc = emit_x86_rdtsc_intrinsic(builder, mod);
+          store_res32("RAX", "EAX", builder.CreateTrunc(tsc, builder.getInt32Ty()));
+          store_res32("RDX", "EDX", builder.CreateTrunc(builder.CreateLShr(tsc, 32), builder.getInt32Ty()));
+          continue;
+        }
+        if (skind == SpecialInsnKind::Rdtscp) {
+          llvm::Value* res = emit_x86_rdtscp_intrinsic(builder, mod);
+          store_res32("RAX", "EAX", builder.CreateExtractValue(res, 0));
+          store_res32("RDX", "EDX", builder.CreateExtractValue(res, 1));
+          store_res32("RCX", "ECX", builder.CreateExtractValue(res, 2));
           continue;
         }
       }
@@ -1193,13 +1260,16 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
 
         switch (opc) {
           case ghidra::CPUI_COPY:
-            write_varnode(*op.output, read_varnode(op.inputs[0]));
+            write_varnode_sv(*op.output, read_varnode(op.inputs[0]));
             break;
 
           case ghidra::CPUI_LOAD: {
             // inputs[0] = space id const, inputs[1] = address
-            llvm::Value* addr = coerce_int(read_varnode(op.inputs[1]), ptr_bits);
-            llvm::Value* ptr = builder.CreateIntToPtr(addr, target_ptr_ty);
+            SegVal addr_sv = read_varnode(op.inputs[1]);
+            llvm::Value* ptr = (addr_sv.seg_as != 0)
+                                   ? builder.CreateIntToPtr(coerce_int(addr_sv.seg_off, ptr_bits),
+                                                            llvm::PointerType::get(ctx, addr_sv.seg_as))
+                                   : builder.CreateIntToPtr(coerce_int(addr_sv.val, ptr_bits), target_ptr_ty);
             auto* ty = llvm::Type::getIntNTy(ctx, op.output->size * 8);
             write_varnode(*op.output, builder.CreateAlignedLoad(ty, ptr, llvm::Align(1)));
             break;
@@ -1207,9 +1277,12 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
 
           case ghidra::CPUI_STORE: {
             // inputs[0] = space id const, inputs[1] = address, inputs[2] = value
-            llvm::Value* addr = coerce_int(read_varnode(op.inputs[1]), ptr_bits);
-            llvm::Value* ptr = builder.CreateIntToPtr(addr, target_ptr_ty);
-            llvm::Value* val = read_varnode(op.inputs[2]);
+            SegVal addr_sv = read_varnode(op.inputs[1]);
+            llvm::Value* ptr = (addr_sv.seg_as != 0)
+                                   ? builder.CreateIntToPtr(coerce_int(addr_sv.seg_off, ptr_bits),
+                                                            llvm::PointerType::get(ctx, addr_sv.seg_as))
+                                   : builder.CreateIntToPtr(coerce_int(addr_sv.val, ptr_bits), target_ptr_ty);
+            llvm::Value* val = read_varnode(op.inputs[2]).val;
             builder.CreateAlignedStore(val, ptr, llvm::Align(1));
             break;
           }
@@ -1237,7 +1310,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
           }
 
           case ghidra::CPUI_CBRANCH: {
-            llvm::Value* cond_raw = read_varnode(op.inputs[1]);
+            llvm::Value* cond_raw = read_varnode(op.inputs[1]).val;
             llvm::Value* cond = builder.CreateICmpNE(cond_raw, llvm::ConstantInt::get(cond_raw->getType(), 0));
             if (op.inputs[0].space == VarnodeSpace::Const) {
               int64_t tidx = static_cast<int64_t>(op_i) + sext_pcode_rel(op.inputs[0]);
@@ -1249,9 +1322,14 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
             } else {
               VA target = op.inputs[0].offset;
               if (target == pinsn.va && insn_start_bb != nullptr) {
-                llvm::BasicBlock* fall_bb = llvm::BasicBlock::Create(ctx, "rep_cont", fn);
-                builder.CreateCondBr(cond, insn_start_bb, fall_bb);
-                builder.SetInsertPoint(fall_bb);
+                if (i_idx + 1 == pblock.insns.size() && op_i + 1 == pinsn.ops.size()) {
+                  llvm::BasicBlock* false_bb = va_to_bb.contains(insn_next_va) ? va_to_bb[insn_next_va] : exit_bb;
+                  builder.CreateCondBr(cond, insn_start_bb, false_bb);
+                } else {
+                  llvm::BasicBlock* fall_bb = llvm::BasicBlock::Create(ctx, "rep_cont", fn);
+                  builder.CreateCondBr(cond, insn_start_bb, fall_bb);
+                  builder.SetInsertPoint(fall_bb);
+                }
               } else if (target == insn_next_va) {
                 // Intra-block conditional skip to `inst_next` (e.g. CMOVcc, string prefixes — even at end of BB)
                 llvm::BasicBlock* fall_bb = llvm::BasicBlock::Create(ctx, "cmov_body", fn);
@@ -1267,7 +1345,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
           }
 
           case ghidra::CPUI_BRANCHIND: {
-            llvm::Value* target = coerce_int(read_varnode(op.inputs[0]), ptr_bits);
+            llvm::Value* target = coerce_int(read_varnode(op.inputs[0]).val, ptr_bits);
             if (!bb.has_indirect_branch && !bb.successors.empty()) {
               llvm::BasicBlock* default_bb = exit_bb;
               if (opts.emit_indirect_fallback_intrinsic) {
@@ -1294,24 +1372,41 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
             const bool is_explicit_noop =
                 std::find(opts.noop_vas.begin(), opts.noop_vas.end(), target) != opts.noop_vas.end();
             bool is_stack_probe = false;
-            if (opts.model_stack_probes && i_idx + 1 < bb.instructions.size()) {
-              const auto& next_insn = bb.instructions[i_idx + 1];
-              auto eq_ci = [](std::string_view a, std::string_view b) {
-                if (a.size() != b.size()) return false;
-                for (size_t k = 0; k < a.size(); ++k) {
-                  if (std::tolower(static_cast<unsigned char>(a[k])) !=
-                      std::tolower(static_cast<unsigned char>(b[k]))) {
-                    return false;
+            if (opts.model_stack_probes) {
+              const InstructionInfo* next_insn_ptr = nullptr;
+              if (i_idx + 1 < bb.instructions.size()) {
+                next_insn_ptr = &bb.instructions[i_idx + 1];
+              } else if (auto nb_it = cfg.blocks.find(insn_next_va);
+                         nb_it != cfg.blocks.end() && !nb_it->second.instructions.empty()) {
+                next_insn_ptr = &nb_it->second.instructions.front();
+              }
+              const bool next_is_sub_sp_ret =
+                  next_insn_ptr != nullptr && next_insn_ptr->mnemonic == "sub" && next_insn_ptr->operands.size() >= 2 &&
+                  next_insn_ptr->operands[0].type == "reg" && next_insn_ptr->operands[1].type == "reg" &&
+                  detail::ascii_iequals(next_insn_ptr->operands[0].reg, sp_reg_name(arch_)) &&
+                  detail::ascii_iequals(next_insn_ptr->operands[1].reg, ret_reg_name(arch_));
+              bool has_probe_size_setup = false;
+              size_t prev = std::min(i_idx, bb.instructions.size());
+              while (prev-- > 0) {
+                const auto& pi = bb.instructions[prev];
+                if (pi.is_call || pi.is_branch) break;
+                if ((pi.mnemonic == "mov" || pi.mnemonic == "movabs") && pi.operands.size() >= 2 &&
+                    pi.operands[0].type == "reg" && pi.operands[1].type == "imm" &&
+                    canonical_gpr(pi.operands[0].reg, arch_) == ret_reg_name(arch_)) {
+                  has_probe_size_setup = (pi.operands[1].imm >= 0x1000ULL);
+                  break;
+                }
+                bool writes_ret = false;
+                for (const auto& opnd : pi.operands) {
+                  if (opnd.type == "reg" && (opnd.access == "write" || opnd.access == "readwrite") &&
+                      canonical_gpr(opnd.reg, arch_) == ret_reg_name(arch_)) {
+                    writes_ret = true;
+                    break;
                   }
                 }
-                return true;
-              };
-              if (next_insn.mnemonic == "sub" && next_insn.operands.size() >= 2 &&
-                  next_insn.operands[0].type == "reg" && next_insn.operands[1].type == "reg" &&
-                  eq_ci(next_insn.operands[0].reg, sp_reg_name(arch_)) &&
-                  eq_ci(next_insn.operands[1].reg, ret_reg_name(arch_))) {
-                is_stack_probe = true;
+                if (writes_ret) break;
               }
+              is_stack_probe = next_is_sub_sp_ret && has_probe_size_setup;
             }
             if (!is_explicit_noop && !is_stack_probe) {
               std::ostringstream sym;
@@ -1333,6 +1428,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
               if (reg_by_name.contains(ret_r)) {
                 builder.CreateStore(rv, reg_by_name[ret_r]->alloca);
               }
+              clobber_volatile_after_call();
             }
             // SLEIGH's x86 `CALL` pushed the return address onto RSP/ESP before `CPUI_CALL`;
             // simulate the callee's `RET` popping the return address so RSP/ESP stays balanced!
@@ -1346,7 +1442,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
           }
 
           case ghidra::CPUI_CALLIND: {
-            llvm::Value* target = coerce_int(read_varnode(op.inputs[0]), ptr_bits);
+            llvm::Value* target = coerce_int(read_varnode(op.inputs[0]).val, ptr_bits);
             auto load_arg = [&](const char* rname) -> llvm::Value* {
               if (reg_by_name.contains(rname)) {
                 return coerce_int(builder.CreateLoad(llvm::Type::getIntNTy(ctx, reg_by_name[rname]->size * 8),
@@ -1364,6 +1460,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
             if (reg_by_name.contains(ret_r)) {
               builder.CreateStore(rv, reg_by_name[ret_r]->alloca);
             }
+            clobber_volatile_after_call();
             // Pop return address pushed by SLEIGH's `CALLIND` (+ any known 32-bit Win32 stdcall args)
             uint32_t pop_bytes = ptr_bits / 8;
             if (arch_ == Arch::X86 && !opts.iat_imports.empty()) {
@@ -1427,17 +1524,16 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
           case ghidra::CPUI_CALLOTHER: {
             uint32_t u_idx = !op.inputs.empty() ? static_cast<uint32_t>(op.inputs[0].offset) : 0;
             std::string u_op = sleigh_.userop_name(u_idx);
-            if (u_op == "swi" && op.inputs.size() >= 2 && op.inputs[1].space == VarnodeSpace::Const &&
-                op.inputs[1].offset == 0x29) {
+            if (is_benign_pcode_userop(u_op)) {
+              break;
+            }
+            if (is_fastfail_pcode_userop(u_op, op)) {
               const char* code_reg = (arch_ == Arch::X86_64) ? "RCX" : "ECX";
               llvm::Value* code_v = llvm::ConstantInt::get(iptr_ty, 0);
               if (reg_by_name.contains(code_reg)) {
                 code_v = builder.CreateLoad(iptr_ty, reg_by_name[code_reg]->alloca);
               }
-              auto callee_ff = intrinsics::get_or_insert_fastfail(mod, ptr_bits);
-              auto* call_ff = builder.CreateCall(callee_ff, {code_v});
-              call_ff->setDoesNotReturn();
-              builder.CreateUnreachable();
+              emit_fastfail_intrinsic(builder, mod, arch_, code_v);
               auto* dead_cont = llvm::BasicBlock::Create(ctx, "after_fastfail", fn);
               builder.SetInsertPoint(dead_cont);
               break;
@@ -1445,7 +1541,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
             std::vector<llvm::Value*> args;
             std::vector<llvm::Type*> arg_tys;
             for (size_t k = 1; k < op.inputs.size(); ++k) {
-              llvm::Value* v = read_varnode(op.inputs[k]);
+              llvm::Value* v = read_varnode(op.inputs[k]).val;
               args.push_back(v);
               arg_tys.push_back(v->getType());
             }
@@ -1460,14 +1556,17 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
 
           default: {
             if (op.output.has_value() && !op.inputs.empty()) {
+              llvm::SmallVector<SegVal, 4> pure_svs;
               llvm::SmallVector<llvm::Value*, 4> pure_ins;
               uint64_t aux_bytes = 0;
               if (opc == ghidra::CPUI_SUBPIECE && op.inputs.size() >= 2) {
-                pure_ins.push_back(read_varnode(op.inputs[0]));
+                pure_svs.push_back(read_varnode(op.inputs[0]));
+                pure_ins.push_back(pure_svs.back().val);
                 aux_bytes = op.inputs[1].offset;
               } else {
                 for (const auto& inp : op.inputs) {
-                  pure_ins.push_back(read_varnode(inp));
+                  pure_svs.push_back(read_varnode(inp));
+                  pure_ins.push_back(pure_svs.back().val);
                 }
                 if (opc == ghidra::CPUI_PIECE && op.inputs.size() >= 2) {
                   aux_bytes = op.inputs[1].size;
@@ -1475,7 +1574,32 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
               }
               if (llvm::Value* lowered = lower_pure_pcode_op(builder, mod, op.opcode, pure_ins, op.output->size,
                                                              aux_bytes, &created_bbs)) {
-                write_varnode(*op.output, lowered);
+                unsigned out_seg_as = 0;
+                llvm::Value* out_seg_off = nullptr;
+                if (opc == ghidra::CPUI_INT_ADD && pure_svs.size() >= 2) {
+                  if (pure_svs[0].seg_as != 0 && pure_svs[1].seg_as == 0) {
+                    out_seg_as = pure_svs[0].seg_as;
+                    out_seg_off = builder.CreateAdd(coerce_int(pure_svs[0].seg_off, ptr_bits),
+                                                    coerce_int(pure_svs[1].val, ptr_bits));
+                  } else if (pure_svs[1].seg_as != 0 && pure_svs[0].seg_as == 0) {
+                    out_seg_as = pure_svs[1].seg_as;
+                    out_seg_off = builder.CreateAdd(coerce_int(pure_svs[1].seg_off, ptr_bits),
+                                                    coerce_int(pure_svs[0].val, ptr_bits));
+                  }
+                } else if (opc == ghidra::CPUI_INT_SUB && pure_svs.size() >= 2 && pure_svs[0].seg_as != 0 &&
+                           pure_svs[1].seg_as == 0) {
+                  out_seg_as = pure_svs[0].seg_as;
+                  out_seg_off = builder.CreateSub(coerce_int(pure_svs[0].seg_off, ptr_bits),
+                                                  coerce_int(pure_svs[1].val, ptr_bits));
+                } else if (opc == ghidra::CPUI_PTRADD && pure_svs.size() >= 3 && pure_svs[0].seg_as != 0 &&
+                           pure_svs[1].seg_as == 0) {
+                  out_seg_as = pure_svs[0].seg_as;
+                  llvm::Value* idx = coerce_int(pure_svs[1].val, ptr_bits);
+                  llvm::Value* elem_sz = coerce_int(pure_svs[2].val, ptr_bits);
+                  out_seg_off =
+                      builder.CreateAdd(coerce_int(pure_svs[0].seg_off, ptr_bits), builder.CreateMul(idx, elem_sz));
+                }
+                write_varnode_sv(*op.output, SegVal{lowered, out_seg_as, out_seg_off});
                 break;
               }
             }
@@ -1507,7 +1631,10 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     // Ensure basic block has a valid LLVM terminator
     if (builder.GetInsertBlock()->getTerminator() == nullptr) {
       llvm::Instruction* term = nullptr;
-      if (!bb.successors.empty() && va_to_bb.contains(bb.successors[0])) {
+      VA fall_va = pblock.insns.empty() ? bb_va : (pblock.insns.back().va + pblock.insns.back().length);
+      if (!pblock.insns.empty() && va_to_bb.contains(fall_va)) {
+        term = builder.CreateBr(va_to_bb[fall_va]);
+      } else if (!bb.successors.empty() && va_to_bb.contains(bb.successors[0])) {
         term = builder.CreateBr(va_to_bb[bb.successors[0]]);
       } else {
         term = builder.CreateBr(exit_bb);

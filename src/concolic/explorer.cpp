@@ -1240,28 +1240,15 @@ const CachedBlock& ExplorerSession::get_or_lift_block(VA start_va) {
 
     CachedInsn ci;
     ci.dis = *di;
-    if (di->mnemonic == "int3" || di->mnemonic == "ud2" || di->mnemonic == "hlt") {
-      ci.special = SpecialInsnKind::Trap;
+    ci.special = classify_special_insn(*di);
+    if (ci.special == SpecialInsnKind::Trap || ci.special == SpecialInsnKind::FastFail) {
       cb.insns.push_back(std::move(ci));
       break;
     }
-    if (di->mnemonic == "int" && di->operands.size() == 1 && di->operands[0].type == "imm" &&
-        di->operands[0].imm == 0x29) {
-      ci.special = SpecialInsnKind::FastFail;
-      cb.insns.push_back(std::move(ci));
-      break;
-    }
-    if (di->mnemonic == "cpuid") {
-      ci.special = SpecialInsnKind::Cpuid;
-    } else if (di->mnemonic == "rdtsc") {
-      ci.special = SpecialInsnKind::Rdtsc;
-    } else if (di->mnemonic == "rdtscp") {
-      ci.special = SpecialInsnKind::Rdtscp;
-    } else if (di->mnemonic == "endbr64" || di->mnemonic == "endbr32" || di->mnemonic == "incsspq" ||
-               di->mnemonic == "incsspd" || di->mnemonic == "rdsspq" || di->mnemonic == "rdsspd") {
+    if (ci.special == SpecialInsnKind::ShadowStackNoop) {
       ci.pcode.va = cur;
       ci.pcode.length = di->length;
-    } else {
+    } else if (ci.special == SpecialInsnKind::None) {
       if (di->operands.size() == 1 && is_x86_setcc_mnemonic(di->mnemonic)) {
         ci.is_setcc = true;
       }

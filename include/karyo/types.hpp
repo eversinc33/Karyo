@@ -20,6 +20,10 @@ inline const char* arch_name(Arch a) {
   return a == Arch::X86_64 ? "x86_64" : "x86";
 }
 
+inline constexpr unsigned kTargetAS = 1;  // Target PE virtual memory (RAM / overlays)
+inline constexpr unsigned kX64GsAS = 256;
+inline constexpr unsigned kX86FsAS = 257;
+
 inline uint32_t arch_ptr_size(Arch a) {
   return a == Arch::X86_64 ? 8 : 4;
 }

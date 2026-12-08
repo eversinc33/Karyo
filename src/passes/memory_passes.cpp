@@ -3,6 +3,7 @@
 
 #include <karyo/intrinsics.hpp>
 #include <karyo/llvm_passes.hpp>
+#include <karyo/pcode_lowering.hpp>
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
@@ -503,11 +504,8 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
           if (info->align_req == 0 && info->off >= kEntryStackOff &&
               (!has_dominating_local_store(li, info->off, access_sz) || overlaps_caller_frame(info->off, access_sz))) {
             llvm::IRBuilder<> B(li);
-            auto* iptr_ty = (arch == Arch::X86_64) ? llvm::Type::getInt64Ty(ctx) : llvm::Type::getInt32Ty(ctx);
-            llvm::Value* base_p = get_caller_frame_base();
-            llvm::Value* base_int = B.CreatePtrToInt(base_p, iptr_ty, "caller_sp_int");
-            llvm::Value* arg_int = B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, info->off - kEntryStackOff));
-            llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(ctx, 0));
+            llvm::Value* arg_ptr = emit_caller_stack_slot_ptr(
+                B, mod, arch, static_cast<uint64_t>(info->off - kEntryStackOff), get_caller_frame_base());
             auto* new_li = B.CreateAlignedLoad(li->getType(), arg_ptr, li->getAlign(), false);
             if (auto* md = li->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
               new_li->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
@@ -542,11 +540,8 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
           if (info && info->align_req == 0 && info->off >= kEntryStackOff &&
               overlaps_caller_frame(info->off, access_sz)) {
             llvm::IRBuilder<> B(si);
-            auto* iptr_ty = (arch == Arch::X86_64) ? llvm::Type::getInt64Ty(ctx) : llvm::Type::getInt32Ty(ctx);
-            llvm::Value* base_p = get_caller_frame_base();
-            llvm::Value* base_int = B.CreatePtrToInt(base_p, iptr_ty, "caller_sp_int");
-            llvm::Value* arg_int = B.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty, info->off - kEntryStackOff));
-            llvm::Value* arg_ptr = B.CreateIntToPtr(arg_int, llvm::PointerType::get(ctx, 0));
+            llvm::Value* arg_ptr = emit_caller_stack_slot_ptr(
+                B, mod, arch, static_cast<uint64_t>(info->off - kEntryStackOff), get_caller_frame_base());
             auto* new_si = B.CreateAlignedStore(si->getValueOperand(), arg_ptr, si->getAlign(), false);
             if (auto* md = si->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
               new_si->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);

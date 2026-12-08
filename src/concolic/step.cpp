@@ -231,12 +231,7 @@ class NodeStepper {
       VA caller_lo = sess_.opts_.stack_top + (sess_.arch_ == Arch::X86_64 ? 0x28ULL : 0x04ULL);
       VA caller_hi = sess_.opts_.stack_top + 0x200ULL;
       if (sess_.opts_.fresh_stack && va >= caller_lo && va + sz <= caller_hi) {
-        llvm::Function* fn_aora = llvm::Intrinsic::getDeclaration(sess_.mod_, llvm::Intrinsic::addressofreturnaddress,
-                                                                  {llvm::PointerType::get(*sess_.ctx_, 0)});
-        llvm::Value* base_p = ir.CreateCall(fn_aora, {});
-        llvm::Value* base_i = ir.CreatePtrToInt(base_p, iptr_ty_);
-        llvm::Value* arg_i = ir.CreateAdd(base_i, llvm::ConstantInt::get(iptr_ty_, va - sess_.opts_.stack_top));
-        llvm::Value* arg_p = ir.CreateIntToPtr(arg_i, llvm::PointerType::get(*sess_.ctx_, 0));
+        llvm::Value* arg_p = emit_caller_stack_slot_ptr(ir, *sess_.mod_, sess_.arch_, va - sess_.opts_.stack_top);
         return SymVal{ir.CreateLoad(ty, arg_p), std::nullopt, recon_tv, pmask, pbytes, iat_slot};
       }
       // TEB segment load (`gs:[off]` on x64, `fs:[off]` on x86)
@@ -310,11 +305,7 @@ class NodeStepper {
         VA caller_lo = sess_.opts_.stack_top + ((sess_.arch_ == Arch::X86_64) ? 0x28ULL : 0x04ULL);
         VA caller_hi = sess_.opts_.stack_top + 0x200ULL;
         if (va >= caller_lo && va + sz <= caller_hi) {
-          llvm::Function* fn_aora = llvm::Intrinsic::getDeclaration(sess_.mod_, llvm::Intrinsic::addressofreturnaddress,
-                                                                    {llvm::PointerType::get(*sess_.ctx_, 0)});
-          llvm::Value* sp_base = ir.CreatePtrToInt(ir.CreateCall(fn_aora, {}), iptr_ty_);
-          llvm::Value* arg_addr = ir.CreateAdd(sp_base, llvm::ConstantInt::get(iptr_ty_, va - sess_.opts_.stack_top));
-          llvm::Value* arg_ptr = ir.CreateIntToPtr(arg_addr, llvm::PointerType::get(*sess_.ctx_, 0));
+          llvm::Value* arg_ptr = emit_caller_stack_slot_ptr(ir, *sess_.mod_, sess_.arch_, va - sess_.opts_.stack_top);
           ir.CreateAlignedStore(val_sv.ir, arg_ptr, llvm::Align(1));
           return;
         }
@@ -366,6 +357,200 @@ class NodeStepper {
     ir.CreateStore(val_sv.ir, ptr);
   }
 
+  SymVal slice_symval(const SymVal& src, uint64_t byte_off, uint32_t dst_bytes, llvm::IRBuilder<>& ir) {
+    const unsigned dst_bits = dst_bytes * 8;
+    if (src.cval) {
+      llvm::APInt sub = src.cval->lshr(byte_off * 8).trunc(dst_bits);
+      return SymVal{llvm::ConstantInt::get(*sess_.ctx_, sub), sub};
+    }
+    uint16_t pmask = 0;
+    std::array<uint8_t, 16> pbytes{};
+    if (dst_bytes <= 16) {
+      for (uint32_t b = 0; b < dst_bytes; ++b) {
+        const uint64_t sb = byte_off + b;
+        if (sb < 16 && ((src.partial_known_mask >> sb) & 1u)) {
+          pmask |= static_cast<uint16_t>(1u << b);
+          pbytes[b] = src.partial_bytes[sb];
+        }
+      }
+      const uint16_t full_mask = (dst_bytes == 16) ? 0xFFFFu : static_cast<uint16_t>((1u << dst_bytes) - 1u);
+      if (dst_bytes > 0 && pmask == full_mask) {
+        llvm::APInt sub = load_le_apint(pbytes.data(), dst_bytes);
+        return SymVal{llvm::ConstantInt::get(*sess_.ctx_, sub), sub};
+      }
+    }
+    const unsigned need_bits = static_cast<unsigned>((byte_off + dst_bytes) * 8);
+    llvm::Value* v = coerce_pcode_int(ir, src.ir, std::max(src.ir->getType()->getIntegerBitWidth(), need_bits));
+    if (byte_off > 0) v = ir.CreateLShr(v, byte_off * 8);
+    v = coerce_pcode_int(ir, v, dst_bits);
+    return SymVal{v, std::nullopt, std::nullopt, pmask, pbytes};
+  }
+
+  SymVal read_unique_slice(ExecStep& s, uint64_t off, uint32_t sz, llvm::IRBuilder<>& ir) {
+    const unsigned bits = sz * 8;
+    if (sz == 0) {
+      llvm::APInt z(1, 0);
+      return SymVal{llvm::ConstantInt::get(*sess_.ctx_, z), z};
+    }
+    for (const auto& u : s.uniques) {
+      if (u.offset == off && u.size == sz) return coerce_sv(u.val, bits, ir);
+      if (u.offset <= off && off + sz <= u.offset + u.size) {
+        return slice_symval(u.val, off - u.offset, sz, ir);
+      }
+    }
+    const uint64_t r_hi = off + sz;
+    std::vector<const ExecStep::UniqueSlice*> hits;
+    for (const auto& u : s.uniques) {
+      if (u.offset < r_hi && u.offset + u.size > off) hits.push_back(&u);
+    }
+    if (hits.empty()) {
+      llvm::Value* opaque =
+          sess_.emit_clobber_reg_value(static_cast<uint32_t>(off), sz, sess_.next_clobber_site_id_++, ir);
+      return SymVal{opaque, std::nullopt};
+    }
+    llvm::Value* acc = nullptr;
+    bool all_const = true;
+    llvm::APInt const_acc(bits, 0);
+    uint16_t pmask = 0;
+    std::array<uint8_t, 16> pbytes{};
+    uint32_t cur_b = 0;
+    while (cur_b < sz) {
+      const uint64_t cur_off = off + cur_b;
+      const ExecStep::UniqueSlice* cover = nullptr;
+      for (const auto* u : hits) {
+        if (u->offset <= cur_off && cur_off < u->offset + u->size) {
+          cover = u;
+          break;
+        }
+      }
+      uint32_t chunk = 1;
+      SymVal piece;
+      if (cover) {
+        const uint64_t avail = (cover->offset + cover->size) - cur_off;
+        chunk = static_cast<uint32_t>(std::min<uint64_t>(avail, sz - cur_b));
+        piece = slice_symval(cover->val, cur_off - cover->offset, chunk, ir);
+      } else {
+        while (cur_b + chunk < sz) {
+          const uint64_t next_off = off + cur_b + chunk;
+          bool next_covered = false;
+          for (const auto* u : hits) {
+            if (u->offset <= next_off && next_off < u->offset + u->size) {
+              next_covered = true;
+              break;
+            }
+          }
+          if (next_covered) break;
+          ++chunk;
+        }
+        llvm::Value* opaque =
+            sess_.emit_clobber_reg_value(static_cast<uint32_t>(cur_off), chunk, sess_.next_clobber_site_id_++, ir);
+        piece = SymVal{opaque, std::nullopt};
+      }
+      if (piece.cval) {
+        if (all_const) const_acc |= piece.cval->zext(bits).shl(cur_b * 8);
+        for (uint32_t kb = 0; kb < chunk; ++kb) {
+          if (cur_b + kb < 16) {
+            pmask |= static_cast<uint16_t>(1u << (cur_b + kb));
+            pbytes[cur_b + kb] = static_cast<uint8_t>(piece.cval->lshr(kb * 8).trunc(8).getZExtValue());
+          }
+        }
+      } else {
+        all_const = false;
+        for (uint32_t kb = 0; kb < chunk && kb < 16 && cur_b + kb < 16; ++kb) {
+          if ((piece.partial_known_mask >> kb) & 1u) {
+            pmask |= static_cast<uint16_t>(1u << (cur_b + kb));
+            pbytes[cur_b + kb] = piece.partial_bytes[kb];
+          }
+        }
+      }
+      llvm::Value* ext = coerce_pcode_int(ir, piece.ir, bits);
+      if (cur_b > 0) ext = ir.CreateShl(ext, cur_b * 8);
+      acc = acc ? ir.CreateOr(acc, ext) : ext;
+      cur_b += chunk;
+    }
+    if (all_const) {
+      return SymVal{llvm::ConstantInt::get(*sess_.ctx_, const_acc), const_acc};
+    }
+    return SymVal{acc, std::nullopt, std::nullopt, pmask, pbytes};
+  }
+
+  void write_unique_slice(ExecStep& s, uint64_t off, uint32_t sz, const SymVal& sv, llvm::IRBuilder<>& ir) {
+    if (sz == 0) return;
+    const uint64_t w_hi = off + sz;
+    for (auto& u : s.uniques) {
+      if (u.offset <= off && w_hi <= u.offset + u.size) {
+        if (u.offset == off && u.size == sz) {
+          u.val = sv;
+          return;
+        }
+        const uint32_t rel = static_cast<uint32_t>(off - u.offset);
+        const unsigned u_bits = u.size * 8;
+        const unsigned shift_bits = rel * 8;
+        if (u.val.cval && sv.cval) {
+          llvm::APInt mask = llvm::APInt::getBitsSet(u_bits, shift_bits, shift_bits + sz * 8);
+          llvm::APInt updated = (*u.val.cval & ~mask) | sv.cval->zext(u_bits).shl(shift_bits);
+          u.val = SymVal{llvm::ConstantInt::get(*sess_.ctx_, updated), updated};
+          return;
+        }
+        llvm::APInt clear_mask = ~llvm::APInt::getBitsSet(u_bits, shift_bits, shift_bits + sz * 8);
+        llvm::Value* cleared =
+            ir.CreateAnd(coerce_pcode_int(ir, u.val.ir, u_bits), llvm::ConstantInt::get(*sess_.ctx_, clear_mask));
+        llvm::Value* ins = coerce_pcode_int(ir, sv.ir, u_bits);
+        if (shift_bits > 0) ins = ir.CreateShl(ins, shift_bits);
+        llvm::Value* merged = ir.CreateOr(cleared, ins);
+        uint16_t pmask = 0;
+        std::array<uint8_t, 16> pbytes{};
+        if (u.size <= 16) {
+          for (uint32_t b = 0; b < u.size; ++b) {
+            if (b >= rel && b < rel + sz) {
+              const uint32_t sb = b - rel;
+              if (sv.cval) {
+                pmask |= static_cast<uint16_t>(1u << b);
+                pbytes[b] = static_cast<uint8_t>(sv.cval->lshr(sb * 8).trunc(8).getZExtValue());
+              } else if (sb < 16 && ((sv.partial_known_mask >> sb) & 1u)) {
+                pmask |= static_cast<uint16_t>(1u << b);
+                pbytes[b] = sv.partial_bytes[sb];
+              }
+            } else if (u.val.cval) {
+              pmask |= static_cast<uint16_t>(1u << b);
+              pbytes[b] = static_cast<uint8_t>(u.val.cval->lshr(b * 8).trunc(8).getZExtValue());
+            } else if ((u.val.partial_known_mask >> b) & 1u) {
+              pmask |= static_cast<uint16_t>(1u << b);
+              pbytes[b] = u.val.partial_bytes[b];
+            }
+          }
+          const uint16_t full_mask = (u.size == 16) ? 0xFFFFu : static_cast<uint16_t>((1u << u.size) - 1u);
+          if (pmask == full_mask) {
+            llvm::APInt c = load_le_apint(pbytes.data(), u.size);
+            u.val = SymVal{llvm::ConstantInt::get(*sess_.ctx_, c), c};
+            return;
+          }
+        }
+        u.val = SymVal{merged, std::nullopt, std::nullopt, pmask, pbytes};
+        return;
+      }
+    }
+    std::vector<ExecStep::UniqueSlice> next_uniques;
+    next_uniques.reserve(s.uniques.size() + 2);
+    for (auto& u : s.uniques) {
+      const uint64_t u_hi = u.offset + u.size;
+      if (u_hi <= off || u.offset >= w_hi) {
+        next_uniques.push_back(std::move(u));
+        continue;
+      }
+      if (u.offset < off) {
+        uint32_t pre_sz = static_cast<uint32_t>(off - u.offset);
+        next_uniques.push_back({u.offset, pre_sz, slice_symval(u.val, 0, pre_sz, ir)});
+      }
+      if (u_hi > w_hi) {
+        uint32_t post_sz = static_cast<uint32_t>(u_hi - w_hi);
+        next_uniques.push_back({w_hi, post_sz, slice_symval(u.val, w_hi - u.offset, post_sz, ir)});
+      }
+    }
+    next_uniques.push_back({off, sz, sv});
+    s.uniques = std::move(next_uniques);
+  }
+
   SymVal read_vn(ExecStep& s, const CachedInsn& cinsn, const PCodeVarnode& vn, llvm::IRBuilder<>& ir) {
     unsigned bits = vn.size * 8;
     auto* ty = llvm::Type::getIntNTy(*sess_.ctx_, bits);
@@ -375,12 +560,7 @@ class NodeStepper {
         return SymVal{llvm::ConstantInt::get(*sess_.ctx_, c), c};
       }
       case VarnodeSpace::Unique: {
-        uint64_t key = (vn.offset << 8) | (vn.size & 0xFF);
-        auto it = s.uniques.find(key);
-        if (it != s.uniques.end()) return coerce_sv(it->second, bits, ir);
-        llvm::Value* opaque =
-            sess_.emit_clobber_reg_value(static_cast<uint32_t>(vn.offset), vn.size, sess_.next_clobber_site_id_++, ir);
-        return SymVal{opaque, std::nullopt};
+        return read_unique_slice(s, vn.offset, vn.size, ir);
       }
       case VarnodeSpace::Register: {
         uint32_t coff = sess_.resolve_reg_compact_off(vn.offset, vn.size);
@@ -457,8 +637,7 @@ class NodeStepper {
     SymVal sv = coerce_sv(raw_sv, vn.size * 8, ir);
     switch (vn.space) {
       case VarnodeSpace::Unique: {
-        uint64_t key = (vn.offset << 8) | (vn.size & 0xFF);
-        s.uniques[key] = sv;
+        write_unique_slice(s, vn.offset, vn.size, sv, ir);
         break;
       }
       case VarnodeSpace::Register: {
@@ -551,8 +730,8 @@ class NodeStepper {
     for (auto& [va, ent] : step.st.mem_twoval) {
       if (ent.second.origin_id == oid) ent.second = ent.second.strip_origin();
     }
-    for (auto& [ukey, sv] : step.uniques) {
-      if (sv.twoval && sv.twoval->origin_id == oid) sv.twoval = sv.twoval->strip_origin();
+    for (auto& u : step.uniques) {
+      if (u.val.twoval && u.val.twoval->origin_id == oid) u.val.twoval = u.val.twoval->strip_origin();
     }
     return oid;
   }
@@ -604,11 +783,11 @@ class NodeStepper {
       sess_.invalidate_mem_cache(fs, va, sz);
     }
 
-    for (auto& [ukey, sv] : fs.uniques) {
-      if (!sv.cval && sv.twoval && sv.twoval->origin_id == oid) {
-        unsigned bw = sv.ir->getType()->getIntegerBitWidth();
-        llvm::APInt cv(bw, sv.twoval->val_for(outcome));
-        sv = SymVal{llvm::ConstantInt::get(*sess_.ctx_, cv), cv};
+    for (auto& u : fs.uniques) {
+      if (!u.val.cval && u.val.twoval && u.val.twoval->origin_id == oid) {
+        unsigned bw = u.val.ir->getType()->getIntegerBitWidth();
+        llvm::APInt cv(bw, u.val.twoval->val_for(outcome));
+        u.val = SymVal{llvm::ConstantInt::get(*sess_.ctx_, cv), cv};
       }
     }
   }
@@ -616,10 +795,83 @@ class NodeStepper {
   void emit_fastfail(ExecStep& s, llvm::IRBuilder<>& ir) {
     ++sess_.rep_.fastfails;
     llvm::Value* code_v = sess_.load_reg_arg(s, sess_.arch_ == Arch::X86_64 ? "RCX" : "ECX", ir);
-    auto ff_fn = intrinsics::get_or_insert_fastfail(*sess_.mod_, sess_.ptr_bits_);
-    auto* ff_call = ir.CreateCall(ff_fn, {code_v});
-    ff_call->setDoesNotReturn();
-    ir.CreateUnreachable();
+    emit_fastfail_intrinsic(ir, *sess_.mod_, sess_.arch_, code_v);
+  }
+
+  void invalidate_opaque_insn_side_effects(ExecStep& s, const CachedInsn& cinsn, bool always_invalidate_mem,
+                                           llvm::IRBuilder<>& ir) {
+    s.mem_ssa_cache.clear();
+    s.st.mem_twoval.clear();
+    s.st.mem_iat_slot.clear();
+    bool writes_mem = false;
+    for (const auto& opnd : cinsn.dis.operands) {
+      if (opnd.type == "mem" && (opnd.access == "write" || opnd.access == "readwrite")) {
+        writes_mem = true;
+        break;
+      }
+    }
+    if (writes_mem || always_invalidate_mem) {
+      sess_.invalidate_writable_image(s.st);
+      sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/true);
+    }
+    const uint64_t clobber_site_id = sess_.next_clobber_site_id_++;
+    auto clobber_sys_reg = [&](const std::string& raw_reg) {
+      std::string rname = to_upper_ascii(raw_reg);
+      if (rname == "RFLAGS" || rname == "EFLAGS" || rname == "FLAGS") {
+        for (const char* fl : kX86CoreStatusFlags) {
+          auto fit = sess_.reg_by_name_.find(fl);
+          if (fit == sess_.reg_by_name_.end()) continue;
+          auto [foff, fsz] = fit->second;
+          erase_overlapping_twoval(s.st.reg_twoval, foff, fsz);
+          s.st.reg_known.mark(foff, fsz, false);
+          sess_.invalidate_reg_cache(s, foff, fsz);
+          llvm::Value* fval = sess_.emit_clobber_reg_value(foff, fsz, clobber_site_id, ir);
+          s.reg_ssa_cache[foff] = {fsz, fval};
+          ir.CreateStore(fval, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(foff)));
+        }
+        return;
+      }
+      auto rit = sess_.reg_by_name_.find(rname);
+      if (rit == sess_.reg_by_name_.end()) return;
+      auto [off, sz] = rit->second;
+      if (sess_.arch_ == Arch::X86_64 && sz == 4 && sess_.gpr64_compact_offs_.contains(off)) {
+        erase_overlapping_twoval(s.st.reg_twoval, off, 8);
+        erase_overlapping_range(s.st.reg_iat_slot, off, 8);
+        s.st.reg_known.mark(off, 8, false);
+        if (sess_.opts_.fresh_stack) s.st.reg_stack_taint.mark(off, 8, false);
+        sess_.invalidate_reg_cache(s, off, 8);
+        llvm::Value* lo32 = sess_.emit_clobber_reg_value(off, 4, sess_.next_clobber_site_id_++, ir);
+        llvm::Value* ext64 = ir.CreateZExt(lo32, ir.getInt64Ty());
+        s.reg_ssa_cache[off] = {8, ext64};
+        ir.CreateStore(ext64, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off)));
+      } else {
+        erase_overlapping_twoval(s.st.reg_twoval, off, sz);
+        erase_overlapping_range(s.st.reg_iat_slot, off, sz);
+        s.st.reg_known.mark(off, sz, false);
+        if (sess_.opts_.fresh_stack) s.st.reg_stack_taint.mark(off, sz, false);
+        sess_.invalidate_reg_cache(s, off, sz);
+        if (sz > 0 && sz <= 16) {
+          llvm::Value* val = sess_.emit_clobber_reg_value(off, sz, sess_.next_clobber_site_id_++, ir);
+          s.reg_ssa_cache[off] = {sz, val};
+          ir.CreateStore(val, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off)));
+        } else if (sz > 16) {
+          for (uint32_t c = 0; c < sz; c += 16) {
+            uint32_t chunk = std::min<uint32_t>(16, sz - c);
+            llvm::Value* val = sess_.emit_clobber_reg_value(off + c, chunk, sess_.next_clobber_site_id_++, ir);
+            ir.CreateStore(val, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off + c)));
+          }
+        }
+      }
+    };
+    for (const auto& opnd : cinsn.dis.operands) {
+      if (opnd.type == "reg" && (opnd.access == "write" || opnd.access == "readwrite")) {
+        clobber_sys_reg(opnd.reg);
+      }
+    }
+    for (const std::string& imp_reg :
+         sess_.disasm_.implicit_written_regs(cinsn.dis.raw_bytes.data(), cinsn.dis.raw_bytes.size())) {
+      clobber_sys_reg(imp_reg);
+    }
   }
 
   // Returns true if the special instruction terminates the current execution path.
@@ -632,6 +884,9 @@ class NodeStepper {
       emit_fastfail(s, ir);
       return true;
     }
+    if (cinsn.special == SpecialInsnKind::ShadowStackNoop) {
+      return false;
+    }
     auto store_zext32 = [&](const char* rname, llvm::Value* v32) {
       auto [off, sz] = sess_.reg_by_name_.at(rname);
       erase_overlapping_twoval(s.st.reg_twoval, off, sz);
@@ -643,19 +898,16 @@ class NodeStepper {
       ir.CreateStore(ext, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off)));
     };
     if (cinsn.special == SpecialInsnKind::Cpuid) {
-      auto* i32_ty = ir.getInt32Ty();
-      auto* ret_ty = llvm::StructType::get(*sess_.ctx_, {i32_ty, i32_ty, i32_ty, i32_ty});
-      auto* fn_ty = llvm::FunctionType::get(ret_ty, {i32_ty, i32_ty}, false);
-      auto cpuid_fn = sess_.mod_->getOrInsertFunction(intrinsics::kX86Cpuid, fn_ty);
       auto load_low32 = [&](const char* rname) -> llvm::Value* {
         auto [off, _] = sess_.reg_by_name_.at(rname);
         if (s.st.reg_known.known(off, 4)) {
           return llvm::ConstantInt::get(*sess_.ctx_, load_le_apint(s.st.regs.data() + off, 4));
         }
-        return ir.CreateLoad(i32_ty, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off)));
+        return ir.CreateLoad(ir.getInt32Ty(), ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off)));
       };
-      llvm::Value* res = ir.CreateCall(cpuid_fn, {load_low32(sess_.arch_ == Arch::X86_64 ? "RAX" : "EAX"),
-                                                  load_low32(sess_.arch_ == Arch::X86_64 ? "RCX" : "ECX")});
+      llvm::Value* res =
+          emit_x86_cpuid_intrinsic(ir, *sess_.mod_, load_low32(sess_.arch_ == Arch::X86_64 ? "RAX" : "EAX"),
+                                   load_low32(sess_.arch_ == Arch::X86_64 ? "RCX" : "ECX"));
       store_zext32(sess_.arch_ == Arch::X86_64 ? "RAX" : "EAX", ir.CreateExtractValue(res, 0));
       store_zext32(sess_.arch_ == Arch::X86_64 ? "RBX" : "EBX", ir.CreateExtractValue(res, 1));
       store_zext32(sess_.arch_ == Arch::X86_64 ? "RCX" : "ECX", ir.CreateExtractValue(res, 2));
@@ -664,18 +916,12 @@ class NodeStepper {
     }
     if (cinsn.special == SpecialInsnKind::Rdtsc || cinsn.special == SpecialInsnKind::Rdtscp) {
       if (cinsn.special == SpecialInsnKind::Rdtsc) {
-        auto* fn_ty = llvm::FunctionType::get(ir.getInt64Ty(), {}, false);
-        auto tsc_fn = sess_.mod_->getOrInsertFunction(intrinsics::kX86Rdtsc, fn_ty);
-        llvm::Value* tsc = ir.CreateCall(tsc_fn, {});
+        llvm::Value* tsc = emit_x86_rdtsc_intrinsic(ir, *sess_.mod_);
         store_zext32(sess_.arch_ == Arch::X86_64 ? "RAX" : "EAX", ir.CreateTrunc(tsc, ir.getInt32Ty()));
         store_zext32(sess_.arch_ == Arch::X86_64 ? "RDX" : "EDX",
                      ir.CreateTrunc(ir.CreateLShr(tsc, 32), ir.getInt32Ty()));
       } else {
-        auto* i32_ty = ir.getInt32Ty();
-        auto* ret_ty = llvm::StructType::get(*sess_.ctx_, {i32_ty, i32_ty, i32_ty});
-        auto* fn_ty = llvm::FunctionType::get(ret_ty, {}, false);
-        auto tscp_fn = sess_.mod_->getOrInsertFunction(intrinsics::kX86Rdtscp, fn_ty);
-        llvm::Value* res = ir.CreateCall(tscp_fn, {});
+        llvm::Value* res = emit_x86_rdtscp_intrinsic(ir, *sess_.mod_);
         store_zext32(sess_.arch_ == Arch::X86_64 ? "RAX" : "EAX", ir.CreateExtractValue(res, 0));
         store_zext32(sess_.arch_ == Arch::X86_64 ? "RDX" : "EDX", ir.CreateExtractValue(res, 1));
         store_zext32(sess_.arch_ == Arch::X86_64 ? "RCX" : "ECX", ir.CreateExtractValue(res, 2));
@@ -683,81 +929,8 @@ class NodeStepper {
       return false;
     }
     if (cinsn.special == SpecialInsnKind::SysInsn) {
-      auto* fn_ty = llvm::FunctionType::get(iptr_ty_, {iptr_ty_}, false);
-      auto sys_fn = sess_.mod_->getOrInsertFunction(intrinsics::kX86SysInsn, fn_ty);
-      ir.CreateCall(sys_fn, {llvm::ConstantInt::get(iptr_ty_, cinsn.dis.va)});
-      s.mem_ssa_cache.clear();
-      s.st.mem_twoval.clear();
-      s.st.mem_iat_slot.clear();
-      bool writes_mem = false;
-      for (const auto& opnd : cinsn.dis.operands) {
-        if (opnd.type == "mem" && (opnd.access == "write" || opnd.access == "readwrite")) {
-          writes_mem = true;
-          break;
-        }
-      }
-      sess_.invalidate_writable_image(s.st);
-      if (writes_mem) {
-        sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/true);
-      }
-      const uint64_t clobber_site_id = sess_.next_clobber_site_id_++;
-      auto clobber_sys_reg = [&](const std::string& raw_reg) {
-        std::string rname = to_upper_ascii(raw_reg);
-        if (rname == "RFLAGS" || rname == "EFLAGS" || rname == "FLAGS") {
-          for (const char* fl : kX86CoreStatusFlags) {
-            auto fit = sess_.reg_by_name_.find(fl);
-            if (fit == sess_.reg_by_name_.end()) continue;
-            auto [foff, fsz] = fit->second;
-            erase_overlapping_twoval(s.st.reg_twoval, foff, fsz);
-            s.st.reg_known.mark(foff, fsz, false);
-            sess_.invalidate_reg_cache(s, foff, fsz);
-            llvm::Value* fval = sess_.emit_clobber_reg_value(foff, fsz, clobber_site_id, ir);
-            s.reg_ssa_cache[foff] = {fsz, fval};
-            ir.CreateStore(fval, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(foff)));
-          }
-          return;
-        }
-        auto rit = sess_.reg_by_name_.find(rname);
-        if (rit == sess_.reg_by_name_.end()) return;
-        auto [off, sz] = rit->second;
-        if (sess_.arch_ == Arch::X86_64 && sz == 4 && sess_.gpr64_compact_offs_.contains(off)) {
-          erase_overlapping_twoval(s.st.reg_twoval, off, 8);
-          erase_overlapping_range(s.st.reg_iat_slot, off, 8);
-          s.st.reg_known.mark(off, 8, false);
-          if (sess_.opts_.fresh_stack) s.st.reg_stack_taint.mark(off, 8, false);
-          sess_.invalidate_reg_cache(s, off, 8);
-          llvm::Value* lo32 = sess_.emit_clobber_reg_value(off, 4, sess_.next_clobber_site_id_++, ir);
-          llvm::Value* ext64 = ir.CreateZExt(lo32, ir.getInt64Ty());
-          s.reg_ssa_cache[off] = {8, ext64};
-          ir.CreateStore(ext64, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off)));
-        } else {
-          erase_overlapping_twoval(s.st.reg_twoval, off, sz);
-          erase_overlapping_range(s.st.reg_iat_slot, off, sz);
-          s.st.reg_known.mark(off, sz, false);
-          if (sess_.opts_.fresh_stack) s.st.reg_stack_taint.mark(off, sz, false);
-          sess_.invalidate_reg_cache(s, off, sz);
-          if (sz > 0 && sz <= 16) {
-            llvm::Value* val = sess_.emit_clobber_reg_value(off, sz, sess_.next_clobber_site_id_++, ir);
-            s.reg_ssa_cache[off] = {sz, val};
-            ir.CreateStore(val, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off)));
-          } else if (sz > 16) {
-            for (uint32_t c = 0; c < sz; c += 16) {
-              uint32_t chunk = std::min<uint32_t>(16, sz - c);
-              llvm::Value* val = sess_.emit_clobber_reg_value(off + c, chunk, sess_.next_clobber_site_id_++, ir);
-              ir.CreateStore(val, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off + c)));
-            }
-          }
-        }
-      };
-      for (const auto& opnd : cinsn.dis.operands) {
-        if (opnd.type == "reg" && (opnd.access == "write" || opnd.access == "readwrite")) {
-          clobber_sys_reg(opnd.reg);
-        }
-      }
-      for (const std::string& imp_reg :
-           sess_.disasm_.implicit_written_regs(cinsn.dis.raw_bytes.data(), cinsn.dis.raw_bytes.size())) {
-        clobber_sys_reg(imp_reg);
-      }
+      emit_x86_sys_insn_intrinsic(ir, *sess_.mod_, sess_.arch_, cinsn.dis.va);
+      invalidate_opaque_insn_side_effects(s, cinsn, /*always_invalidate_mem=*/true, ir);
     }
     return false;
   }
@@ -1531,7 +1704,7 @@ class NodeStepper {
           }
         }
         VA target = op.inputs[0].offset;
-        if (target == insn_next_va && has_more_insns) {
+        if (target == insn_next_va && (has_more_insns || s.op_idx + 1 < ops.size())) {
           s.op_idx = ops.size();
           return false;
         }
@@ -1561,7 +1734,7 @@ class NodeStepper {
             return false;
           }
           VA target = op.inputs[0].offset;
-          if (target == insn_next_va && has_more_insns) {
+          if (target == insn_next_va && (has_more_insns || s.op_idx + 1 < ops.size())) {
             s.op_idx = ops.size();
             return false;
           }
@@ -1616,8 +1789,8 @@ class NodeStepper {
           }
         } else {
           VA target = op.inputs[0].offset;
-          if (target == insn_next_va && has_more_insns) {
-            // Intra-block conditional skip to next instruction (`CMOVcc`).
+          if (target == insn_next_va && (has_more_insns || s.op_idx + 1 < ops.size())) {
+            // Intra-block conditional skip to next instruction (`CMOVcc` even at end of cached block).
             ExecStep ft = s;
             ft.dst_bb = t_bb;
             ft.reg_ssa_cache.clear();
@@ -1770,12 +1943,10 @@ class NodeStepper {
       case ghidra::CPUI_CALLOTHER: {
         uint32_t uidx = !op.inputs.empty() ? static_cast<uint32_t>(op.inputs[0].offset) : 0;
         std::string uname = sess_.sleigh_->userop_name(uidx);
-        if (uname == "LOCK" || uname == "UNLOCK" || uname == "MFENCE" || uname == "SFENCE" || uname == "LFENCE" ||
-            uname == "PAUSE") {
+        if (is_benign_pcode_userop(uname)) {
           return false;
         }
-        if (uname == "swi" && op.inputs.size() >= 2 && op.inputs[1].space == VarnodeSpace::Const &&
-            op.inputs[1].offset == 0x29) {
+        if (is_fastfail_pcode_userop(uname, op)) {
           emit_fastfail(s, ir);
           return true;
         }
@@ -1790,6 +1961,7 @@ class NodeStepper {
             op.output.has_value() ? llvm::Type::getIntNTy(*sess_.ctx_, op.output->size * 8) : ir.getVoidTy();
         auto callee = intrinsics::get_or_insert_x86_userop(*sess_.mod_, uname, rty, arg_tys);
         llvm::Value* cres = ir.CreateCall(callee, args);
+        invalidate_opaque_insn_side_effects(s, cinsn, /*always_invalidate_mem=*/!op.output.has_value(), ir);
         if (op.output.has_value()) {
           write_vn(s, *op.output, SymVal{cres, std::nullopt}, ir);
         }

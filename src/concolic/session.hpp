@@ -61,7 +61,12 @@ class ExplorerSession {
     llvm::BasicBlock* dst_bb = nullptr;
     ConcolicState st;
     KnownSet block_stack_taint;
-    std::unordered_map<uint64_t, SymVal> uniques;
+    struct UniqueSlice {
+      uint64_t offset = 0;
+      uint32_t size = 0;
+      SymVal val;
+    };
+    std::vector<UniqueSlice> uniques;
     llvm::DenseMap<uint32_t, std::pair<uint32_t, llvm::Value*>> reg_ssa_cache;
     llvm::DenseMap<VA, std::pair<uint32_t, llvm::Value*>> mem_ssa_cache;
   };

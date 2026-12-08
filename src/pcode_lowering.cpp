@@ -9,7 +9,115 @@
 
 #include <opcodes.hh>
 
+#include <algorithm>
+
 namespace karyo {
+
+SpecialInsnKind classify_special_insn(const InstructionInfo& di) {
+  if (di.mnemonic == "int3" || di.mnemonic == "ud2" || di.mnemonic == "hlt") {
+    return SpecialInsnKind::Trap;
+  }
+  if (di.mnemonic == "int" && di.operands.size() == 1 && di.operands[0].type == "imm" && di.operands[0].imm == 0x29) {
+    return SpecialInsnKind::FastFail;
+  }
+  if (di.mnemonic == "cpuid") return SpecialInsnKind::Cpuid;
+  if (di.mnemonic == "rdtsc") return SpecialInsnKind::Rdtsc;
+  if (di.mnemonic == "rdtscp") return SpecialInsnKind::Rdtscp;
+  if (di.mnemonic == "endbr64" || di.mnemonic == "endbr32" || di.mnemonic == "incsspq" || di.mnemonic == "incsspd" ||
+      di.mnemonic == "rdsspq" || di.mnemonic == "rdsspd") {
+    return SpecialInsnKind::ShadowStackNoop;
+  }
+  return SpecialInsnKind::None;
+}
+
+bool is_benign_pcode_userop(llvm::StringRef userop_name) {
+  return userop_name == "LOCK" || userop_name == "UNLOCK" || userop_name == "MFENCE" || userop_name == "SFENCE" ||
+         userop_name == "LFENCE" || userop_name == "PAUSE";
+}
+
+bool is_fastfail_pcode_userop(llvm::StringRef userop_name, const PCodeOp& op) {
+  return userop_name == "swi" && op.inputs.size() >= 2 && op.inputs[1].space == VarnodeSpace::Const &&
+         op.inputs[1].offset == 0x29;
+}
+
+llvm::Value* emit_x86_cpuid_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, llvm::Value* eax_in,
+                                      llvm::Value* ecx_in) {
+  llvm::LLVMContext& ctx = builder.getContext();
+  llvm::Type* i32_ty = builder.getInt32Ty();
+  auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty, i32_ty});
+  auto* fn_ty = llvm::FunctionType::get(ret_ty, {i32_ty, i32_ty}, false);
+  auto cpuid_fn = mod.getOrInsertFunction(intrinsics::kX86Cpuid, fn_ty);
+  return builder.CreateCall(cpuid_fn, {coerce_pcode_int(builder, eax_in, 32), coerce_pcode_int(builder, ecx_in, 32)});
+}
+
+llvm::Value* emit_x86_rdtsc_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod) {
+  auto* fn_ty = llvm::FunctionType::get(builder.getInt64Ty(), {}, false);
+  auto tsc_fn = mod.getOrInsertFunction(intrinsics::kX86Rdtsc, fn_ty);
+  return builder.CreateCall(tsc_fn, {});
+}
+
+llvm::Value* emit_x86_rdtscp_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod) {
+  llvm::LLVMContext& ctx = builder.getContext();
+  llvm::Type* i32_ty = builder.getInt32Ty();
+  auto* ret_ty = llvm::StructType::get(ctx, {i32_ty, i32_ty, i32_ty});
+  auto* fn_ty = llvm::FunctionType::get(ret_ty, {}, false);
+  auto tscp_fn = mod.getOrInsertFunction(intrinsics::kX86Rdtscp, fn_ty);
+  return builder.CreateCall(tscp_fn, {});
+}
+
+llvm::Value* emit_x86_sys_insn_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, Arch arch, VA insn_va) {
+  llvm::Type* iptr_ty = llvm::Type::getIntNTy(builder.getContext(), arch_ptr_size(arch) * 8);
+  auto* fn_ty = llvm::FunctionType::get(iptr_ty, {iptr_ty}, false);
+  auto sys_fn = mod.getOrInsertFunction(intrinsics::kX86SysInsn, fn_ty);
+  return builder.CreateCall(sys_fn, {llvm::ConstantInt::get(iptr_ty, insn_va)});
+}
+
+void emit_fastfail_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, Arch arch, llvm::Value* code_val) {
+  const uint32_t ptr_bits = arch_ptr_size(arch) * 8;
+  llvm::Value* cv = coerce_pcode_int(builder, code_val, ptr_bits);
+  auto ff_fn = intrinsics::get_or_insert_fastfail(mod, ptr_bits);
+  auto* ff_call = builder.CreateCall(ff_fn, {cv});
+  ff_call->setDoesNotReturn();
+  builder.CreateUnreachable();
+}
+
+llvm::Value* emit_caller_stack_slot_ptr(llvm::IRBuilder<>& builder, llvm::Module& mod, Arch arch,
+                                        uint64_t rel_from_entry_sp, llvm::Value* cached_aora_base) {
+  llvm::LLVMContext& ctx = builder.getContext();
+  llvm::Type* ptr0_ty = llvm::PointerType::get(ctx, 0);
+  llvm::Type* iptr_ty = llvm::Type::getIntNTy(ctx, arch_ptr_size(arch) * 8);
+  llvm::Value* base_p = cached_aora_base;
+  if (!base_p) {
+    llvm::Function* fn_aora = llvm::Intrinsic::getDeclaration(&mod, llvm::Intrinsic::addressofreturnaddress, {ptr0_ty});
+    base_p = builder.CreateCall(fn_aora, {});
+  }
+  llvm::Value* base_i = builder.CreatePtrToInt(base_p, iptr_ty);
+  llvm::Value* arg_i = builder.CreateAdd(base_i, llvm::ConstantInt::get(iptr_ty, rel_from_entry_sp));
+  return builder.CreateIntToPtr(arg_i, ptr0_ty);
+}
+
+std::vector<VarnodeByteSlot> merge_varnode_byte_intervals(std::vector<VarnodeByteSlot> raw) {
+  raw.erase(std::remove_if(raw.begin(), raw.end(), [](const VarnodeByteSlot& s) { return s.size == 0; }), raw.end());
+  if (raw.empty()) return {};
+  std::sort(raw.begin(), raw.end(), [](const VarnodeByteSlot& a, const VarnodeByteSlot& b) {
+    if (a.offset != b.offset) return a.offset < b.offset;
+    return a.size > b.size;
+  });
+  std::vector<VarnodeByteSlot> out;
+  out.push_back(std::move(raw[0]));
+  for (size_t i = 1; i < raw.size(); ++i) {
+    VarnodeByteSlot& cur = out.back();
+    const uint64_t cur_end = cur.offset + cur.size;
+    const uint64_t nxt_end = raw[i].offset + raw[i].size;
+    if (raw[i].offset < cur_end) {
+      cur.size = static_cast<uint32_t>(std::max(cur_end, nxt_end) - cur.offset);
+      if (cur.hint.empty()) cur.hint = std::move(raw[i].hint);
+    } else {
+      out.push_back(std::move(raw[i]));
+    }
+  }
+  return out;
+}
 
 int64_t sext_pcode_rel(const PCodeVarnode& vn) {
   if (vn.size > 0 && vn.size < 8) {

@@ -1,19 +1,61 @@
 #pragma once
 
+#include <karyo/disasm.hpp>
 #include <karyo/sleigh_engine.hpp>
 
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/StringRef.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Value.h>
 
 #include <cstdint>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
 namespace karyo {
+
+enum class SpecialInsnKind : uint8_t {
+  None = 0,
+  Cpuid = 1,
+  Rdtsc = 2,
+  Rdtscp = 3,
+  Trap = 4,
+  SysInsn = 5,
+  FastFail = 6,
+  ShadowStackNoop = 7,
+};
+
+/// Classify special x86 instructions handled at instruction granularity rather than generic P-Code.
+SpecialInsnKind classify_special_insn(const InstructionInfo& di);
+
+bool is_benign_pcode_userop(llvm::StringRef userop_name);
+bool is_fastfail_pcode_userop(llvm::StringRef userop_name, const PCodeOp& op);
+
+llvm::Value* emit_x86_cpuid_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, llvm::Value* eax_in,
+                                      llvm::Value* ecx_in);
+llvm::Value* emit_x86_rdtsc_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod);
+llvm::Value* emit_x86_rdtscp_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod);
+llvm::Value* emit_x86_sys_insn_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, Arch arch, VA insn_va);
+void emit_fastfail_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, Arch arch, llvm::Value* code_val);
+
+/// Computes an `addrspace(0)` pointer to a caller stack slot at byte offset `rel_from_entry_sp`
+/// above `@llvm.addressofreturnaddress()`.
+llvm::Value* emit_caller_stack_slot_ptr(llvm::IRBuilder<>& builder, llvm::Module& mod, Arch arch,
+                                        uint64_t rel_from_entry_sp, llvm::Value* cached_aora_base = nullptr);
+
+/// Contiguous byte-interval slot merged from potentially overlapping `(offset, size)` varnode accesses.
+struct VarnodeByteSlot {
+  uint64_t offset = 0;
+  uint32_t size = 0;
+  std::string hint;
+};
+
+/// Merges overlapping `[offset, offset + size)` varnode intervals into sorted disjoint slots.
+std::vector<VarnodeByteSlot> merge_varnode_byte_intervals(std::vector<VarnodeByteSlot> raw);
 
 /// Sign-extend a `VarnodeSpace::Const` relative P-Code branch offset (which SLEIGH may encode as
 /// 4 bytes on x86/x86-64) to a signed 64-bit P-Code op index delta.
