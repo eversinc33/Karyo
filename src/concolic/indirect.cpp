@@ -320,6 +320,7 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
 
   // Plan 0: Direct per-site target injection (`site_targets` / `site_targets_by_name`).
   std::vector<IndirectTargetSet> direct_tsets;
+  std::unordered_set<std::string> plan0_bnames;
   if (!resume_opts.site_targets.empty() || !resume_opts.site_targets_by_name.empty()) {
     std::map<std::string, std::vector<VA>> merged_by_bn;
     std::map<std::string, std::unordered_set<VA>> seen_by_bn;
@@ -342,30 +343,36 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
     for (auto& [bn, vas] : merged_by_bn) {
       if (vas.empty()) continue;
       pending_rsp_sites.insert(bn);
+      plan0_bnames.insert(bn);
       IndirectTargetSet ts;
       ts.block_name = bn;
-      ts.insn_va = indirect_sites_[bn].from_nk.addr;
+      ts.insn_va = indirect_sites_[bn].insn_va;
       ts.targets = std::move(vas);
       ts.complete = true;
       direct_tsets.push_back(std::move(ts));
     }
   }
 
-  // Plan 1: Identify open `indirect_sites_` matched by updated `force_succ` entries.
+  // Plan 1: Identify open `indirect_sites_` matched by updated `force_succ[insn_va]` entries.
   std::vector<std::string> force_keys;
+  std::unordered_set<std::string> plan1_bnames;
   for (const auto& [bname, site] : indirect_sites_) {
-    if (site.is_tail_call) continue;
-    auto fit = opts_.call_boundary.force_succ.find(site.from_nk.addr);
+    if (site.is_tail_call() || plan0_bnames.contains(bname)) continue;
+    auto fit = opts_.call_boundary.force_succ.find(site.insn_va);
     if (fit == opts_.call_boundary.force_succ.end() || fit->second.empty()) continue;
     bool has_new =
         std::any_of(fit->second.begin(), fit->second.end(), [&](VA va) { return !site.forced_cases.contains(va); });
     if (has_new) {
       force_keys.push_back(bname);
+      plan1_bnames.insert(bname);
       pending_rsp_sites.insert(bname);
     }
   }
 
   // Plan 2: Harvest finite indirect jump & indirect call+ret targets folded in `resume_opts.resume_module`.
+  auto is_already_planned = [&](const std::string& bn) {
+    return plan0_bnames.contains(bn) || plan1_bnames.contains(bn);
+  };
   std::vector<IndirectTargetSet> resume_tsets;
   if (const LiftedModule* cleaned = resume_opts.resume_module.get()) {
     std::unordered_map<std::string, std::pair<bool, std::vector<VA>>> per_site;
@@ -378,7 +385,7 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
 
           llvm::Value* target_expr = nullptr;
           bool is_ji = false;
-          VA ji_from_va = 0;
+          VA ji_insn_va = 0;
           uint64_t ji_site_id = 0;
           bool is_ind_tail = false;
 
@@ -387,7 +394,7 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
             target_expr = call->getArgOperand(0);
             if (call->arg_size() >= 2) {
               if (auto* cva = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1))) {
-                ji_from_va = cva->getZExtValue();
+                ji_insn_va = cva->getZExtValue();
               }
             }
             if (call->arg_size() >= 3) {
@@ -408,8 +415,7 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
           // Prefer metadata-proof explicit `site_id` operand first.
           if (ji_site_id != 0) {
             if (auto id_it = site_id_to_bname_.find(ji_site_id); id_it != site_id_to_bname_.end()) {
-              if (auto sit = indirect_sites_.find(id_it->second);
-                  sit != indirect_sites_.end() && !opts_.call_boundary.force_succ.contains(sit->second.from_nk.addr)) {
+              if (indirect_sites_.contains(id_it->second) && !is_already_planned(id_it->second)) {
                 matched_bnames.push_back(id_it->second);
               }
             }
@@ -418,9 +424,7 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
             if (auto* md = call->getMetadata(intrinsics::kMdSite); md && md->getNumOperands() >= 1) {
               if (auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0))) {
                 std::string bn = mds->getString().str();
-                if (auto sit = indirect_sites_.find(bn);
-                    sit != indirect_sites_.end() &&
-                    !opts_.call_boundary.force_succ.contains(sit->second.from_nk.addr)) {
+                if (indirect_sites_.contains(bn) && !is_already_planned(bn)) {
                   matched_bnames.push_back(bn);
                 }
               }
@@ -428,15 +432,14 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
           }
           if (matched_bnames.empty()) {
             size_t tail_site_count = 0;
-            for (const auto& [_, s] : indirect_sites_) {
-              if (s.is_tail_call && !opts_.call_boundary.force_succ.contains(s.from_nk.addr)) ++tail_site_count;
+            for (const auto& [bn, s] : indirect_sites_) {
+              if (s.is_tail_call() && !is_already_planned(bn)) ++tail_site_count;
             }
             for (const auto& [bn, s] : indirect_sites_) {
-              if (opts_.call_boundary.force_succ.contains(s.from_nk.addr)) continue;
-              if (is_ji && !s.is_tail_call && s.parent_sw == nullptr && ji_from_va != 0 &&
-                  s.from_nk.addr == ji_from_va) {
+              if (is_already_planned(bn)) continue;
+              if (is_ji && !s.is_tail_call() && s.parent_sw == nullptr && ji_insn_va != 0 && s.insn_va == ji_insn_va) {
                 matched_bnames.push_back(bn);
-              } else if (is_ind_tail && s.is_tail_call && tail_site_count == 1) {
+              } else if (is_ind_tail && s.is_tail_call() && tail_site_count == 1) {
                 matched_bnames.push_back(bn);
               }
             }
@@ -468,6 +471,7 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
       pending_rsp_sites.insert(bn);
       IndirectTargetSet its;
       its.block_name = bn;
+      its.insn_va = indirect_sites_[bn].insn_va;
       its.targets = std::move(pr.second);
       its.complete = true;
       resume_tsets.push_back(std::move(its));
@@ -486,8 +490,8 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
   // Apply `force_succ` expansions (preserving open SwitchInst default fallback).
   for (const auto& bname : force_keys) {
     auto sit = indirect_sites_.find(bname);
-    if (sit == indirect_sites_.end() || sit->second.is_tail_call) continue;
-    auto fit = opts_.call_boundary.force_succ.find(sit->second.from_nk.addr);
+    if (sit == indirect_sites_.end() || sit->second.is_tail_call()) continue;
+    auto fit = opts_.call_boundary.force_succ.find(sit->second.insn_va);
     if (fit == opts_.call_boundary.force_succ.end() || fit->second.empty()) continue;
 
     std::vector<VA> new_vas;
@@ -499,8 +503,9 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
     }
     if (new_vas.empty()) continue;
 
-    auto emit_forced_case = [&](const std::string& base_nm, const NodeKey& fnk, const ConcolicState& base_st,
-                                bool is_call_x, VA call_next_x, VA tgt_va) -> llvm::BasicBlock* {
+    auto emit_forced_case = [&](const std::string& base_nm, const NodeKey& fnk, VA insn_va_x,
+                                const ConcolicState& base_st, IndirectXferKind xfer_kind_x, VA call_next_x,
+                                const std::optional<RetSiteMeta>& ret_meta_x, VA tgt_va) -> llvm::BasicBlock* {
       llvm::BasicBlock* case_bb =
           llvm::BasicBlock::Create(*ctx_, base_nm + ".fcase_" + std::to_string(tgt_va), out_fn_);
       node_fork_bbs_[fnk].push_back(case_bb);
@@ -508,25 +513,29 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
       SymVal case_sv{llvm::ConstantInt::get(iptr_ty, tgt_va), llvm::APInt(ptr_bits_, tgt_va)};
       ExecStep cs;
       cs.dst_bb = case_bb;
+      cs.cur_insn_va = insn_va_x;
       cs.cur_insn_next_va = call_next_x;
       cs.st = base_st;
       cs.st.branch_tag = 0;
-      handle_control_transfer(cs, case_sv, is_call_x, fnk, cb);
+      handle_control_transfer(cs, case_sv, xfer_kind_x, fnk, cb, ret_meta_x);
       return case_bb;
     };
 
     if (sit->second.parent_sw != nullptr) {
       llvm::SwitchInst* sw = sit->second.parent_sw;
       NodeKey fnk = sit->second.from_nk;
+      VA insn_va_x = sit->second.insn_va;
       ConcolicState base_st = sit->second.st;
-      bool is_call_x = sit->second.is_call_xfer;
+      IndirectXferKind xfer_kind_x = sit->second.xfer_kind;
       VA call_next_x = sit->second.call_next_va;
+      std::optional<RetSiteMeta> ret_meta_x = sit->second.ret_meta;
       std::string base_nm = sit->second.base_bb_name;
       for (VA v : new_vas) {
         sit->second.forced_cases.insert(v);
       }
       for (VA tgt_va : new_vas) {
-        llvm::BasicBlock* case_bb = emit_forced_case(base_nm, fnk, base_st, is_call_x, call_next_x, tgt_va);
+        llvm::BasicBlock* case_bb =
+            emit_forced_case(base_nm, fnk, insn_va_x, base_st, xfer_kind_x, call_next_x, ret_meta_x, tgt_va);
         sw->addCase(llvm::ConstantInt::get(iptr_ty, tgt_va), case_bb);
       }
       any_expanded = true;
@@ -534,21 +543,21 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
       JumpIndirectSite site = std::move(sit->second);
       site_id_to_bname_.erase(site.site_id);
       indirect_sites_.erase(sit);
+      erase_ret_sites_for_site_bname(bname);
       llvm::BasicBlock* bb = site.bb;
       llvm::CallInst* jcall = site.call;
       llvm::Value* target_val = site.target_expr ? site.target_expr : jcall->getArgOperand(0);
-      if (auto* term = bb->getTerminator()) term->eraseFromParent();
-      jcall->eraseFromParent();
+      erase_from_inst_to_block_end(bb, jcall);
 
       std::string base_nm = bb->getName().str();
       std::vector<std::pair<VA, llvm::BasicBlock*>> cases;
       cases.reserve(new_vas.size());
       for (VA tgt_va : new_vas) {
-        cases.emplace_back(
-            tgt_va, emit_forced_case(base_nm, site.from_nk, site.st, site.is_call_xfer, site.call_next_va, tgt_va));
+        cases.emplace_back(tgt_va, emit_forced_case(base_nm, site.from_nk, site.insn_va, site.st, site.xfer_kind,
+                                                    site.call_next_va, site.ret_meta, tgt_va));
       }
-      create_open_indirect_switch_from_cases(bb, target_val, site.is_call_xfer, site.from_nk, site.st, cases,
-                                             site.target_kind, site.two_vals, site.call_next_va);
+      create_open_indirect_switch_from_cases(bb, target_val, site.insn_va, site.xfer_kind, site.from_nk, site.st, cases,
+                                             site.target_kind, site.two_vals, site.call_next_va, site.ret_meta);
       any_expanded = true;
     }
   }
@@ -566,7 +575,6 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
 }
 
 void ExplorerSession::finalize_pending_cycle_switches(const std::vector<PendingCycleSwitch>& pending_cycles) {
-  auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   for (const auto& pcs : pending_cycles) {
     auto sit = indirect_sites_.find(pcs.def_bname);
     if (sit == indirect_sites_.end()) continue;
@@ -610,6 +618,7 @@ void ExplorerSession::finalize_pending_cycle_switches(const std::vector<PendingC
     NodeKey fnk = sit->second.from_nk;
     site_id_to_bname_.erase(sit->second.site_id);
     indirect_sites_.erase(sit);
+    erase_ret_sites_for_site_bname(pcs.def_bname);
 
     if (!pcs.was_existing_sw && sw && sw->getNumCases() == 1) {
       llvm::BasicBlock* parent_bb = sw->getParent();
@@ -620,24 +629,16 @@ void ExplorerSession::finalize_pending_cycle_switches(const std::vector<PendingC
       if (auto fit = node_fork_bbs_.find(fnk); fit != node_fork_bbs_.end()) {
         fit->second.erase(std::remove(fit->second.begin(), fit->second.end(), def_bb), fit->second.end());
       }
-      while (!def_bb->empty()) {
-        llvm::Instruction* last = &def_bb->back();
-        if (!last->getType()->isVoidTy()) {
-          last->replaceAllUsesWith(llvm::PoisonValue::get(last->getType()));
-        }
-        last->eraseFromParent();
+      if (!def_bb->empty()) {
+        erase_from_inst_to_block_end(def_bb, &def_bb->front());
       }
       def_bb->eraseFromParent();
     } else {
-      while (!def_bb->empty()) {
-        llvm::Instruction* last = &def_bb->back();
-        if (!last->getType()->isVoidTy()) {
-          last->replaceAllUsesWith(llvm::PoisonValue::get(last->getType()));
-        }
-        last->eraseFromParent();
+      if (!def_bb->empty()) {
+        erase_from_inst_to_block_end(def_bb, &def_bb->front());
       }
       llvm::IRBuilder<> dfb(def_bb);
-      dfb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
+      emit_trap_terminator(dfb);
     }
   }
 }
@@ -650,7 +651,7 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
     if (!tset.complete || tset.targets.empty()) continue;
     auto sit = indirect_sites_.find(tset.block_name);
     if (sit == indirect_sites_.end()) continue;
-    if (!sit->second.is_call_xfer) {
+    if (!sit->second.is_call_xfer()) {
       bool all_valid = std::all_of(tset.targets.begin(), tset.targets.end(), [&](VA va) {
         return va == opts_.sentinel_va || synth_imports_.contains(va) ||
                (in_va_ranges(va, exec_ranges_) && overlay_.is_mapped(va, 1));
@@ -658,7 +659,7 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
       if (!all_valid) continue;
     }
 
-    if (sit->second.is_tail_call) {
+    if (sit->second.is_tail_call()) {
       // Only convert a speculative tail-call into internal CFG edges when every target classifies
       // as InternalCode (e.g. VM1 -> VM2 transition via `popfq; ret`).
       bool all_internal = std::all_of(tset.targets.begin(), tset.targets.end(), [&](VA va) {
@@ -680,8 +681,8 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
         }
       }
     }
-    if (!site.is_tail_call && site.from_nk.addr != 0) {
-      auto& dst_vec = rep_.resolved_indirect[site.from_nk.addr];
+    if (!site.is_tail_call() && site.insn_va != 0) {
+      auto& dst_vec = rep_.resolved_indirect[site.insn_va];
       for (VA tva : tset.targets) {
         if (std::find(dst_vec.begin(), dst_vec.end(), tva) == dst_vec.end()) {
           dst_vec.push_back(tva);
@@ -691,6 +692,8 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
     llvm::BasicBlock* bb = site.bb;
     llvm::CallInst* jcall = site.call;
     llvm::Value* target_val = site.target_expr ? site.target_expr : jcall->getArgOperand(0);
+    const IndirectXferKind eff_kind =
+        site.is_tail_call() ? (site.ret_meta ? IndirectXferKind::Ret : IndirectXferKind::Jmp) : site.xfer_kind;
 
     auto emit_case_transfer = [&](llvm::BasicBlock* target_bb, VA tgt_va, llvm::IRBuilder<>& cb) {
       ConcolicState case_st = site.st;
@@ -698,9 +701,10 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
       SymVal case_sv{llvm::ConstantInt::get(iptr_ty, tgt_va), llvm::APInt(ptr_bits_, tgt_va)};
       ExecStep cs;
       cs.dst_bb = target_bb;
-      cs.cur_insn_next_va = site.is_call_xfer ? site.call_next_va : 0;
+      cs.cur_insn_va = site.insn_va;
+      cs.cur_insn_next_va = site.is_call_xfer() ? site.call_next_va : 0;
       cs.st = std::move(case_st);
-      handle_control_transfer(cs, case_sv, /*is_call=*/site.is_call_xfer, site.from_nk, cb);
+      handle_control_transfer(cs, case_sv, eff_kind, site.from_nk, cb, site.ret_meta);
     };
 
     auto collect_ancestors = [&](const llvm::BasicBlock* start) {
@@ -717,7 +721,7 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
       }
       return anc;
     };
-    const bool check_cycle = !site.is_call_xfer && !llvm::isa<llvm::ConstantInt>(target_val);
+    const bool check_cycle = !site.is_call_xfer() && !llvm::isa<llvm::ConstantInt>(target_val);
     const llvm::DenseSet<const llvm::BasicBlock*> ancestors =
         check_cycle ? collect_ancestors(bb) : llvm::DenseSet<const llvm::BasicBlock*>{};
     auto case_closes_cycle = [&](const llvm::BasicBlock* case_bb) -> bool {
@@ -770,35 +774,21 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
         continue;
       }
       // Closing an open SwitchInst default block once no new CFG cycle is introduced.
-      while (!bb->empty()) {
-        llvm::Instruction* last = &bb->back();
-        if (!last->getType()->isVoidTy()) {
-          last->replaceAllUsesWith(llvm::PoisonValue::get(last->getType()));
-        }
-        last->eraseFromParent();
+      erase_ret_sites_for_site_bname(tset.block_name);
+      if (!bb->empty()) {
+        erase_from_inst_to_block_end(bb, &bb->front());
       }
       llvm::IRBuilder<> dfb(bb);
-      dfb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
+      emit_trap_terminator(dfb);
       expanded = true;
       continue;
     }
 
-    if (site.is_tail_call) {
-      if (rep_.external_calls > 0) --rep_.external_calls;
-      if (rep_.vm_exits > 0) --rep_.vm_exits;
-      while (!bb->empty()) {
-        llvm::Instruction* last = &bb->back();
-        bool done = (last == jcall);
-        if (!last->getType()->isVoidTy()) {
-          last->replaceAllUsesWith(llvm::PoisonValue::get(last->getType()));
-        }
-        last->eraseFromParent();
-        if (done) break;
-      }
-    } else {
-      if (auto* term = bb->getTerminator()) term->eraseFromParent();
-      jcall->eraseFromParent();
+    if (site.is_tail_call() && rep_.external_calls > 0) {
+      --rep_.external_calls;
     }
+    erase_ret_sites_for_site_bname(tset.block_name);
+    erase_from_inst_to_block_end(bb, jcall);
 
     if (tset.targets.size() == 1 && !check_cycle) {
       llvm::IRBuilder<> sb(bb);
@@ -822,8 +812,8 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
 
       if (pending_cycles && check_cycle) {
         llvm::SwitchInst* sw =
-            create_open_indirect_switch_from_cases(bb, target_val, site.is_call_xfer, site.from_nk, site.st, cases,
-                                                   site.target_kind, site.two_vals, site.call_next_va);
+            create_open_indirect_switch_from_cases(bb, target_val, site.insn_va, eff_kind, site.from_nk, site.st, cases,
+                                                   site.target_kind, site.two_vals, site.call_next_va, site.ret_meta);
         llvm::BasicBlock* def_dest = sw->getDefaultDest();
         std::string def_bname = def_dest->getName().str();
         std::vector<llvm::WeakVH> case_vhs;
@@ -837,8 +827,8 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
         pending_cycles->push_back({std::move(def_bname), llvm::WeakVH(def_dest), std::move(case_vhs),
                                    std::move(anc_vhs), /*was_existing_sw=*/false});
       } else if (closed_cycle) {
-        create_open_indirect_switch_from_cases(bb, target_val, site.is_call_xfer, site.from_nk, site.st, cases,
-                                               site.target_kind, site.two_vals, site.call_next_va);
+        create_open_indirect_switch_from_cases(bb, target_val, site.insn_va, eff_kind, site.from_nk, site.st, cases,
+                                               site.target_kind, site.two_vals, site.call_next_va, site.ret_meta);
       } else if (cases.size() == 1) {
         llvm::IRBuilder<> sb(bb);
         sb.CreateBr(cases[0].second);
@@ -846,7 +836,7 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
         llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, base_nm + ".swdef", out_fn_);
         node_fork_bbs_[site.from_nk].push_back(def_bb);
         llvm::IRBuilder<> dfb(def_bb);
-        dfb.CreateRet(llvm::ConstantInt::get(iptr_ty, 0));
+        emit_trap_terminator(dfb);
 
         llvm::IRBuilder<> sb(bb);
         llvm::SwitchInst* sw = sb.CreateSwitch(target_val, def_bb, cases.size());
@@ -889,7 +879,7 @@ std::vector<IndirectTargetSet> ExplorerSession::resolve_indirect_sites_finite_do
         llvm::Value* target_expr = nullptr;
         if (call->getCalledFunction() && call->getCalledFunction()->getName() == intrinsics::kJumpIndirect) {
           target_expr = call->getArgOperand(0);
-        } else if (sit_it->second.is_tail_call && !call->getCalledFunction()) {
+        } else if (sit_it->second.is_tail_call() && !call->getCalledFunction()) {
           llvm::Value* callee = call->getCalledOperand();
           if (llvm::Operator::getOpcode(callee) == llvm::Instruction::IntToPtr) {
             target_expr = llvm::cast<llvm::Operator>(callee)->getOperand(0);

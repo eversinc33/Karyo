@@ -14,6 +14,7 @@
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
 
@@ -470,41 +471,12 @@ void ExplorerSession::pop_and_continue_after_call(ExecStep& s, const NodeKey& nk
                                                   uint32_t extra_pop, llvm::IRBuilder<>& ir, bool is_call) {
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   auto sp_opt = read_reg_u64(s.st, sp_reg_name_);
-  llvm::APInt ret_ap;
-  if (sp_opt && read_concrete_mem(*sp_opt, ptr_bytes_, s.st, ret_ap)) {
-    VA ret_addr = ret_ap.getZExtValue();
-    uint64_t new_sp = *sp_opt + ptr_bytes_ + extra_pop;
+  auto advance_sp = [&](bool use_ir_add_when_sym) {
     auto [sp_off, sp_sz] = reg_by_name_.at(sp_reg_name_);
     const bool was_stk = opts_.fresh_stack && has_exact_stack_ptr(s.st.reg_stack_ptr, sp_off, sp_sz);
-    store_le_apint(s.st.regs.data() + sp_off, llvm::APInt(sp_sz * 8, new_sp), sp_sz);
-    s.st.reg_known.mark(sp_off, sp_sz, true);
+    llvm::Value* sp_val = use_ir_add_when_sym ? load_reg_arg(s, sp_reg_name_.c_str(), ir) : nullptr;
     erase_overlapping_range(s.st.reg_stack_ptr, sp_off, sp_sz);
-    const bool new_is_stk = was_stk && is_local_stack_va(new_sp);
-    if (new_is_stk) {
-      s.st.reg_stack_ptr[sp_off] = {sp_sz, 1};
-    }
-    if (opts_.fresh_stack) {
-      s.st.reg_stack_taint.mark(sp_off, sp_sz, new_is_stk);
-      if (new_is_stk) s.block_stack_taint.mark(sp_off, sp_sz, true);
-    }
-    invalidate_reg_cache(s, sp_off, sp_sz);
-    llvm::Value* sp_ir = new_is_stk ? emit_stack_va_ir(new_sp, sp_sz * 8, ir) : llvm::ConstantInt::get(iptr_ty, new_sp);
-    s.reg_ssa_cache[sp_off] = {sp_sz, sp_ir};
-    ir.CreateStore(sp_ir, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(sp_off)));
-    if (ret_addr == opts_.sentinel_va) {
-      ++rep_.vm_exits;
-      ir.CreateRet(call_res);
-    } else {
-      enqueue_target(nk, ret_addr, s.st, ir);
-    }
-  } else if (is_call && s.cur_insn_next_va != 0) {
-    // Syntactic `call` whose `[SP]` return address was lost due to symbolic/widened SP:
-    // advance SP by `ptr_bytes_ + extra_pop` and resume at the fallthrough VA instead of truncating with `ret`.
-    auto [sp_off, sp_sz] = reg_by_name_.at(sp_reg_name_);
-    const bool was_stk = opts_.fresh_stack && has_exact_stack_ptr(s.st.reg_stack_ptr, sp_off, sp_sz);
-    llvm::Value* sp_val = load_reg_arg(s, sp_reg_name_.c_str(), ir);
-    llvm::Value* new_sp_ir = ir.CreateAdd(sp_val, llvm::ConstantInt::get(iptr_ty, ptr_bytes_ + extra_pop));
-    erase_overlapping_range(s.st.reg_stack_ptr, sp_off, sp_sz);
+    llvm::Value* sp_ir = nullptr;
     if (sp_opt) {
       uint64_t new_sp = *sp_opt + ptr_bytes_ + extra_pop;
       store_le_apint(s.st.regs.data() + sp_off, llvm::APInt(sp_sz * 8, new_sp), sp_sz);
@@ -517,15 +489,92 @@ void ExplorerSession::pop_and_continue_after_call(ExecStep& s, const NodeKey& nk
         s.st.reg_stack_taint.mark(sp_off, sp_sz, new_is_stk);
         if (new_is_stk) s.block_stack_taint.mark(sp_off, sp_sz, true);
       }
+      sp_ir = new_is_stk ? emit_stack_va_ir(new_sp, sp_sz * 8, ir) : llvm::ConstantInt::get(iptr_ty, new_sp);
+      s.reg_ssa_cache[sp_off] = {sp_sz, sp_ir};
     } else {
       s.st.reg_known.mark(sp_off, sp_sz, false);
+      sp_ir = ir.CreateAdd(sp_val, llvm::ConstantInt::get(iptr_ty, ptr_bytes_ + extra_pop));
+      s.reg_ssa_cache[sp_off] = {sp_sz, sp_ir};
     }
     invalidate_reg_cache(s, sp_off, sp_sz);
-    ir.CreateStore(new_sp_ir, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(sp_off)));
+    s.reg_ssa_cache[sp_off] = {sp_sz, sp_ir};
+    ir.CreateStore(sp_ir, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(sp_off)));
+  };
+
+  llvm::APInt ret_ap;
+  if (sp_opt && read_concrete_mem(*sp_opt, ptr_bytes_, s.st, ret_ap)) {
+    VA ret_addr = ret_ap.getZExtValue();
+    advance_sp(false);
+    if (ret_addr == opts_.sentinel_va) {
+      const VA site_pc = s.cur_insn_va ? s.cur_insn_va : nk.addr;
+      llvm::BasicBlock* cur_bb = ir.GetInsertBlock();
+      std::string cur_bname = cur_bb ? cur_bb->getName().str() : std::string();
+      std::string site_bname = indirect_sites_.contains(cur_bname) ? std::move(cur_bname) : std::string();
+      RetSiteMeta meta;
+      meta.rsp_at_ret = *sp_opt;
+      if (opts_.fresh_stack) {
+        meta.stack_top_delta = static_cast<int64_t>((*sp_opt + extra_pop) - opts_.stack_top);
+      }
+      record_live_ret_site(nk, cur_bb, std::move(site_bname), site_pc, meta, "vm_exit_sentinel", opts_.sentinel_va);
+      ir.CreateRet(call_res);
+    } else {
+      enqueue_target(nk, ret_addr, s.st, ir);
+    }
+  } else if (is_call && s.cur_insn_next_va != 0) {
+    // Syntactic `call` whose `[SP]` return address was lost due to symbolic/widened SP:
+    // advance SP by `ptr_bytes_ + extra_pop` and resume at the fallthrough VA instead of truncating with `ret`.
+    advance_sp(true);
     enqueue_target(nk, s.cur_insn_next_va, s.st, ir);
   } else {
-    ++rep_.vm_exits;
-    ir.CreateRet(call_res);
+    // Fail closed when `[SP]` is unknown on a non-call tail transfer (or missing call fallthrough):
+    // load the symbolic return target from `[SP]` before advancing SP and emit `@karyo.jump_indirect`.
+    llvm::Value* ret_addr_ir = nullptr;
+    if (sp_opt) {
+      if (int aidx = find_arena_index(*sp_opt, ptr_bytes_); aidx >= 0) {
+        uint64_t rel = *sp_opt - arenas_[aidx].base_va;
+        auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[aidx], ir.getInt64(rel));
+        ret_addr_ir = ir.CreateAlignedLoad(iptr_ty, gep, llvm::Align(1));
+      } else {
+        VA caller_lo = opts_.stack_top + (arch_ == Arch::X86_64 ? 0x28ULL : 0x04ULL);
+        VA caller_hi = opts_.stack_top + 0x200ULL;
+        if (opts_.fresh_stack && *sp_opt >= caller_lo && *sp_opt + ptr_bytes_ <= caller_hi) {
+          llvm::Value* arg_p = emit_caller_stack_slot_ptr(ir, *mod_, arch_, *sp_opt - opts_.stack_top);
+          ret_addr_ir = ir.CreateAlignedLoad(iptr_ty, arg_p, llvm::Align(1));
+        } else {
+          auto* rptr =
+              ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, *sp_opt), llvm::PointerType::get(*ctx_, kTargetAS));
+          ret_addr_ir = ir.CreateAlignedLoad(iptr_ty, rptr, llvm::Align(1));
+        }
+      }
+    } else {
+      llvm::Value* dyn_sp = load_reg_arg(s, sp_reg_name_.c_str(), ir);
+      auto* rptr = ir.CreateIntToPtr(dyn_sp, llvm::PointerType::get(*ctx_, kTargetAS));
+      ret_addr_ir = ir.CreateAlignedLoad(iptr_ty, rptr, llvm::Align(1));
+    }
+    advance_sp(true);
+
+    llvm::BasicBlock* cur_bb = ir.GetInsertBlock();
+    std::string bname = cur_bb->getName().str();
+    if (indirect_sites_.contains(bname)) {
+      llvm::BasicBlock* tail_bb = llvm::BasicBlock::Create(*ctx_, bname + ".tail_ret", out_fn_);
+      node_fork_bbs_[nk].push_back(tail_bb);
+      ir.CreateBr(tail_bb);
+      cur_bb = tail_bb;
+      ir.SetInsertPoint(cur_bb);
+    }
+    const VA site_pc = s.cur_insn_va ? s.cur_insn_va : nk.addr;
+    RetSiteMeta rmeta;
+    if (sp_opt) {
+      rmeta.rsp_at_ret = *sp_opt;
+      if (opts_.fresh_stack) {
+        rmeta.stack_top_delta = static_cast<int64_t>((*sp_opt + extra_pop) - opts_.stack_top);
+      }
+    }
+    std::string site_bname =
+        emit_open_jump_indirect_site(cur_bb, ret_addr_ir, site_pc, IndirectXferKind::Ret, nk, s.st, "symbolic",
+                                     std::nullopt, /*call_next_va=*/0, rmeta, nullptr, "", {}, ir);
+    record_live_ret_site(nk, cur_bb, site_bname, site_pc, rmeta, "symbolic_indirect", std::nullopt,
+                         format_expr_preview(ret_addr_ir));
   }
 }
 
@@ -803,7 +852,7 @@ llvm::Value* ExplorerSession::record_call_return_regs(ExecStep& s, llvm::Value* 
 
 void ExplorerSession::emit_indirect_call(ExecStep& s, llvm::Value* target_val, int arity, const NodeKey& nk,
                                          llvm::IRBuilder<>& ir, bool is_tail_sentinel, const CallEffect* eff_override,
-                                         bool is_call) {
+                                         bool is_call, const std::optional<RetSiteMeta>& ret_meta) {
   ConcolicState pre_call_st = s.st;
   ++rep_.external_calls;
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
@@ -842,8 +891,10 @@ void ExplorerSession::emit_indirect_call(ExecStep& s, llvm::Value* target_val, i
     tsite.target_expr = target_val;
     tsite.bb = jbb;
     tsite.from_nk = nk;
+    tsite.insn_va = s.cur_insn_va ? s.cur_insn_va : nk.addr;
     tsite.st = std::move(pre_call_st);
-    tsite.is_tail_call = true;
+    tsite.xfer_kind = IndirectXferKind::TailCall;
+    tsite.ret_meta = ret_meta;
     indirect_sites_[bname] = std::move(tsite);
   }
 
@@ -860,12 +911,104 @@ void ExplorerSession::emit_indirect_call(ExecStep& s, llvm::Value* target_val, i
   pop_and_continue_after_call(s, nk, ret_lo, plan.stdcall_pop, ir, is_call);
 }
 
-llvm::SwitchInst* ExplorerSession::create_open_indirect_switch_from_cases(
-    llvm::BasicBlock* parent_bb, llvm::Value* target_val, bool is_call, const NodeKey& from_nk, const ConcolicState& st,
-    const std::vector<std::pair<VA, llvm::BasicBlock*>>& cases, const std::string& target_kind,
-    std::optional<std::pair<uint64_t, uint64_t>> two_vals, VA call_next_va) {
+std::string ExplorerSession::format_expr_preview(const llvm::Value* v) {
+  if (!v) return {};
+  std::string prev;
+  llvm::raw_string_ostream rso(prev);
+  v->print(rso);
+  rso.flush();
+  while (!prev.empty() && prev.front() == ' ') {
+    prev.erase(prev.begin());
+  }
+  if (prev.size() > 160) prev.resize(160);
+  return prev;
+}
+
+void ExplorerSession::emit_trap_terminator(llvm::IRBuilder<>& ir) {
+  llvm::Function* trap_fn = llvm::Intrinsic::getDeclaration(mod_, llvm::Intrinsic::trap);
+  ir.CreateCall(trap_fn);
+  ir.CreateUnreachable();
+}
+
+void ExplorerSession::erase_from_inst_to_block_end(llvm::BasicBlock* bb, llvm::Instruction* first) {
+  if (!bb || !first || first->getParent() != bb) return;
+  if (bb->getTerminator()) {
+    llvm::SmallVector<llvm::BasicBlock*, 4> succs(llvm::successors(bb));
+    for (llvm::BasicBlock* s : succs) {
+      s->removePredecessor(bb);
+    }
+  }
+  while (!bb->empty()) {
+    llvm::Instruction* last = &bb->back();
+    bool done = (last == first);
+    if (!last->getType()->isVoidTy()) {
+      last->replaceAllUsesWith(llvm::PoisonValue::get(last->getType()));
+    }
+    last->eraseFromParent();
+    if (done) break;
+  }
+}
+
+void ExplorerSession::record_live_ret_site(const NodeKey& from_nk, llvm::BasicBlock* bb, std::string site_bname,
+                                           VA ret_va, const RetSiteMeta& meta, std::string outcome,
+                                           std::optional<VA> target_va, std::string expr_preview) {
+  live_ret_sites_.push_back(LiveRetSiteRecord{from_nk, llvm::WeakVH(bb), std::move(site_bname), ret_va, meta.rsp_at_ret,
+                                              meta.stack_top_delta, std::move(outcome), target_va,
+                                              std::move(expr_preview)});
+}
+
+void ExplorerSession::erase_ret_sites_for_site_bname(const std::string& bname) {
+  if (bname.empty()) return;
+  live_ret_sites_.erase(std::remove_if(live_ret_sites_.begin(), live_ret_sites_.end(),
+                                       [&](const LiveRetSiteRecord& rec) { return rec.site_bname == bname; }),
+                        live_ret_sites_.end());
+}
+
+std::string ExplorerSession::emit_open_jump_indirect_site(llvm::BasicBlock* bb, llvm::Value* target_val, VA site_pc,
+                                                          IndirectXferKind xfer_kind, const NodeKey& from_nk,
+                                                          const ConcolicState& st, const std::string& target_kind,
+                                                          std::optional<std::pair<VA, VA>> two_vals, VA call_next_va,
+                                                          const std::optional<RetSiteMeta>& ret_meta,
+                                                          llvm::SwitchInst* parent_sw, std::string base_bb_name,
+                                                          std::unordered_set<VA> forced_cases, llvm::IRBuilder<>& ir) {
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+  uint64_t sid = next_site_id_++;
+  auto jfn = intrinsics::get_or_insert_jump_indirect(*mod_, ptr_bits_);
+  auto* jcall =
+      ir.CreateCall(jfn, {target_val, llvm::ConstantInt::get(iptr_ty, site_pc), llvm::ConstantInt::get(i64_ty, sid)});
+  std::string bname = bb->getName().str();
+  jcall->setMetadata(intrinsics::kMdSite, llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, bname)));
+  site_id_to_bname_[sid] = bname;
+
+  JumpIndirectSite site;
+  site.site_id = sid;
+  site.call = jcall;
+  site.target_expr = target_val;
+  site.bb = bb;
+  site.from_nk = from_nk;
+  site.insn_va = site_pc;
+  site.st = st;
+  site.xfer_kind = xfer_kind;
+  site.call_next_va = (xfer_kind == IndirectXferKind::Call) ? call_next_va : 0;
+  site.ret_meta = ret_meta;
+  site.target_kind = target_kind.empty() ? "symbolic" : target_kind;
+  site.two_vals = two_vals;
+  site.parent_sw = parent_sw;
+  site.base_bb_name = std::move(base_bb_name);
+  site.forced_cases = std::move(forced_cases);
+  indirect_sites_[bname] = std::move(site);
+
+  emit_trap_terminator(ir);
+  return bname;
+}
+
+llvm::SwitchInst* ExplorerSession::create_open_indirect_switch_from_cases(
+    llvm::BasicBlock* parent_bb, llvm::Value* target_val, VA site_pc, IndirectXferKind xfer_kind,
+    const NodeKey& from_nk, const ConcolicState& st, const std::vector<std::pair<VA, llvm::BasicBlock*>>& cases,
+    const std::string& target_kind, std::optional<std::pair<uint64_t, uint64_t>> two_vals, VA call_next_va,
+    const std::optional<RetSiteMeta>& ret_meta) {
+  auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   std::string base_name = parent_bb->getName().str();
   llvm::BasicBlock* def_bb = llvm::BasicBlock::Create(*ctx_, base_name + ".fswdef", out_fn_);
   node_fork_bbs_[from_nk].push_back(def_bb);
@@ -879,40 +1022,19 @@ llvm::SwitchInst* ExplorerSession::create_open_indirect_switch_from_cases(
   }
 
   llvm::IRBuilder<> dfb(def_bb);
-  uint64_t sid = next_site_id_++;
-  auto jfn = intrinsics::get_or_insert_jump_indirect(*mod_, ptr_bits_);
-  auto* jcall = dfb.CreateCall(
-      jfn, {target_val, llvm::ConstantInt::get(iptr_ty, from_nk.addr), llvm::ConstantInt::get(i64_ty, sid)});
-  std::string def_bname = def_bb->getName().str();
-  jcall->setMetadata(intrinsics::kMdSite, llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, def_bname)));
-
-  JumpIndirectSite def_site;
-  def_site.site_id = sid;
-  def_site.call = jcall;
-  def_site.target_expr = target_val;
-  def_site.bb = def_bb;
-  def_site.from_nk = from_nk;
-  def_site.st = st;
-  def_site.is_tail_call = false;
-  def_site.is_call_xfer = is_call;
-  def_site.call_next_va = is_call ? call_next_va : 0;
-  def_site.target_kind = target_kind;
-  def_site.two_vals = two_vals;
-  def_site.parent_sw = sw;
-  def_site.base_bb_name = base_name;
-  def_site.forced_cases = std::move(seen_cases);
-  site_id_to_bname_[sid] = def_bname;
-  indirect_sites_[def_bname] = std::move(def_site);
-
-  ExecStep ds;
-  ds.dst_bb = def_bb;
-  ds.st = st;
-  dfb.CreateRet(load_reg_arg(ds, ret_reg_name_.c_str(), dfb));
+  std::string def_bname =
+      emit_open_jump_indirect_site(def_bb, target_val, site_pc, xfer_kind, from_nk, st, target_kind, two_vals,
+                                   call_next_va, ret_meta, sw, base_name, std::move(seen_cases), dfb);
+  if (xfer_kind == IndirectXferKind::Ret && ret_meta) {
+    record_live_ret_site(from_nk, def_bb, def_bname, site_pc, *ret_meta, "symbolic_indirect", std::nullopt,
+                         format_expr_preview(target_val));
+  }
   return sw;
 }
 
-void ExplorerSession::emit_open_indirect_switch(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
-                                                const std::vector<VA>& targets, llvm::IRBuilder<>& ir) {
+void ExplorerSession::emit_open_indirect_switch(ExecStep& s, const SymVal& target_sv, IndirectXferKind xfer_kind,
+                                                const NodeKey& nk, const std::vector<VA>& targets,
+                                                llvm::IRBuilder<>& ir, const std::optional<RetSiteMeta>& ret_meta) {
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   llvm::BasicBlock* cur_bb = ir.GetInsertBlock();
   std::string base_name = cur_bb->getName().str();
@@ -930,7 +1052,7 @@ void ExplorerSession::emit_open_indirect_switch(ExecStep& s, const SymVal& targe
     ExecStep cs = s;
     cs.dst_bb = case_bb;
     cs.st.branch_tag = 0;
-    handle_control_transfer(cs, case_sv, is_call, nk, cb);
+    handle_control_transfer(cs, case_sv, xfer_kind, nk, cb, ret_meta);
     cases.emplace_back(tgt_va, case_bb);
   }
 
@@ -942,13 +1064,14 @@ void ExplorerSession::emit_open_indirect_switch(ExecStep& s, const SymVal& targe
   } else if (target_sv.partial_known_mask != 0) {
     target_kind = "partial";
   }
-  create_open_indirect_switch_from_cases(cur_bb, target_sv.ir, is_call, nk, s.st, cases, target_kind, two_vals,
-                                         s.cur_insn_next_va);
+  const VA site_pc = s.cur_insn_va ? s.cur_insn_va : nk.addr;
+  create_open_indirect_switch_from_cases(cur_bb, target_sv.ir, site_pc, xfer_kind, nk, s.st, cases, target_kind,
+                                         two_vals, s.cur_insn_next_va, ret_meta);
 }
 
-void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
-                                              llvm::IRBuilder<>& ir) {
-  auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_sv, IndirectXferKind xfer_kind,
+                                              const NodeKey& nk, llvm::IRBuilder<>& ir,
+                                              const std::optional<RetSiteMeta>& ret_meta) {
   VA target = target_sv.cval ? target_sv.cval->getZExtValue() : 0;
   bool has_target = target_sv.cval.has_value();
 
@@ -974,31 +1097,61 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
     }
   }
 
+  const VA site_pc = s.cur_insn_va ? s.cur_insn_va : nk.addr;
+  const bool is_call = (xfer_kind == IndirectXferKind::Call);
+  const bool is_ret = (xfer_kind == IndirectXferKind::Ret);
+
   if (!has_target) {
-    if (auto fit = opts_.call_boundary.force_succ.find(nk.addr);
+    if (auto fit = opts_.call_boundary.force_succ.find(site_pc);
         fit != opts_.call_boundary.force_succ.end() && !fit->second.empty()) {
-      emit_open_indirect_switch(s, target_sv, is_call, nk, fit->second, ir);
+      emit_open_indirect_switch(s, target_sv, xfer_kind, nk, fit->second, ir, ret_meta);
       return;
     }
   }
 
-  const VA site_pc = s.cur_insn_va ? s.cur_insn_va : nk.addr;
+  if (is_ret && has_target && target != opts_.sentinel_va && !s.st.call_stack.empty()) {
+    if (s.st.call_stack.back().ret_va == target) {
+      s.st.call_stack.pop_back();
+    } else {
+      for (size_t i = s.st.call_stack.size(); i-- > 0;) {
+        if (s.st.call_stack[i].ret_va == target) {
+          s.st.call_stack.resize(i);
+          break;
+        }
+      }
+    }
+  }
+
   CallEffect eff;
   TargetKind kind = classify_target(s.st, has_target, target, /*is_call_or_jmp_out=*/true, eff, site_pc);
 
   switch (kind) {
     case TargetKind::SentinelExit: {
-      ++rep_.vm_exits;
+      RetSiteMeta meta;
+      if (ret_meta) {
+        meta = *ret_meta;
+      } else if (auto sp_cur = read_reg_u64(s.st, sp_reg_name_)) {
+        meta.rsp_at_ret = *sp_cur;
+      }
+      record_live_ret_site(nk, ir.GetInsertBlock(), "", site_pc, meta, "vm_exit_sentinel", opts_.sentinel_va);
       llvm::Value* rv = load_reg_arg(s, ret_reg_name_.c_str(), ir);
       ir.CreateRet(rv);
       break;
     }
     case TargetKind::NoopHelper: {
+      if (is_ret && ret_meta && has_target) {
+        record_live_ret_site(nk, ir.GetInsertBlock(), "", site_pc, *ret_meta,
+                             overlay_.is_mapped(target, 1) ? "internal_ret" : "unmapped", target);
+      }
       llvm::Value* rv = load_reg_arg(s, ret_reg_name_.c_str(), ir);
       pop_and_continue_after_call(s, nk, rv, 0, ir, is_call);
       break;
     }
     case TargetKind::ExternalCall: {
+      if (is_ret && ret_meta && has_target) {
+        record_live_ret_site(nk, ir.GetInsertBlock(), "", site_pc, *ret_meta,
+                             overlay_.is_mapped(target, 1) ? "internal_ret" : "unmapped", target);
+      }
       emit_external_call(s, eff, nk, ir, is_call);
       if (resolved_iat_load && resolved_iat_load->use_empty()) {
         auto* ptr_op = llvm::dyn_cast<llvm::Instruction>(resolved_iat_load->getPointerOperand());
@@ -1008,6 +1161,10 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
       break;
     }
     case TargetKind::InternalCode: {
+      if (is_ret && ret_meta && has_target) {
+        record_live_ret_site(nk, ir.GetInsertBlock(), "", site_pc, *ret_meta,
+                             overlay_.is_mapped(target, 1) ? "internal_ret" : "unmapped", target);
+      }
       if (is_call && s.cur_insn_next_va != 0 && s.st.call_stack.size() < 16) {
         if (auto sp_at_push = read_reg_u64(s.st, sp_reg_name_); sp_at_push && *sp_at_push != 0) {
           s.st.call_stack.push_back(CallFrame{s.cur_insn_next_va, *sp_at_push});
@@ -1022,11 +1179,12 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
       // so the CFG stays intact while any newly-exposed targets remain open on default.
       if (!has_target) {
         if (auto eit = expanded_node_targets_.find(nk); eit != expanded_node_targets_.end() && !eit->second.empty()) {
-          emit_open_indirect_switch(s, target_sv, is_call, nk, eit->second, ir);
+          emit_open_indirect_switch(s, target_sv, xfer_kind, nk, eit->second, ir, ret_meta);
           break;
         }
       }
-      bool in_disp = in_va_ranges(nk.addr, opts_.node_key.dispatcher_ranges);
+      bool in_disp = in_va_ranges(site_pc, opts_.node_key.dispatcher_ranges) ||
+                     in_va_ranges(nk.addr, opts_.node_key.dispatcher_ranges);
       if (is_call || (opts_.call_boundary.speculative_indirect_tail_calls && !in_disp &&
                       read_reg_u64(s.st, sp_reg_name_).has_value())) {
         // Check per-site indirect call overrides (`site_effects` or `custom_call_effect_fn` with target=0).
@@ -1062,38 +1220,30 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
           if (ret_va == opts_.sentinel_va || (ret_va >= image_lo_ && ret_va < image_hi_)) {
             int ind_arity = (arch_ == Arch::X86) ? (site_eff ? site_eff->arity : -1) : std::max<int>(4, opts_.num_args);
             emit_indirect_call(s, target_sv.ir, ind_arity, nk, ir, ret_va == opts_.sentinel_va,
-                               site_eff ? &*site_eff : nullptr, is_call);
+                               site_eff ? &*site_eff : nullptr, is_call, ret_meta);
             break;
           }
         }
       }
-      auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
-      uint64_t sid = next_site_id_++;
-      auto jfn = intrinsics::get_or_insert_jump_indirect(*mod_, ptr_bits_);
-      auto* jcall = ir.CreateCall(
-          jfn, {target_sv.ir, llvm::ConstantInt::get(iptr_ty, nk.addr), llvm::ConstantInt::get(i64_ty, sid)});
-      llvm::BasicBlock* jbb = ir.GetInsertBlock();
-      std::string bname = jbb->getName().str();
-      jcall->setMetadata(intrinsics::kMdSite, llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, bname)));
-      site_id_to_bname_[sid] = bname;
-      JumpIndirectSite site;
-      site.site_id = sid;
-      site.call = jcall;
-      site.target_expr = target_sv.ir;
-      site.bb = jbb;
-      site.from_nk = nk;
-      site.st = s.st;
-      site.is_tail_call = false;
-      site.is_call_xfer = is_call;
-      site.call_next_va = is_call ? s.cur_insn_next_va : 0;
+      std::string target_kind = "symbolic";
+      std::optional<std::pair<VA, VA>> two_vals;
       if (target_sv.twoval) {
-        site.target_kind = "two_val";
-        site.two_vals = std::make_pair(target_sv.twoval->v0, target_sv.twoval->v1);
+        target_kind = "two_val";
+        two_vals = std::make_pair(target_sv.twoval->v0, target_sv.twoval->v1);
       } else if (target_sv.partial_known_mask != 0) {
-        site.target_kind = "partial";
+        target_kind = "partial";
       }
-      indirect_sites_[bname] = std::move(site);
-      ir.CreateRet(load_reg_arg(s, ret_reg_name_.c_str(), ir));
+      llvm::BasicBlock* jbb = ir.GetInsertBlock();
+      std::string bname = emit_open_jump_indirect_site(jbb, target_sv.ir, site_pc, xfer_kind, nk, s.st, target_kind,
+                                                       two_vals, s.cur_insn_next_va, ret_meta, nullptr, "", {}, ir);
+      if (is_ret && ret_meta) {
+        if (has_target) {
+          record_live_ret_site(nk, jbb, bname, site_pc, *ret_meta, "unmapped", target);
+        } else {
+          record_live_ret_site(nk, jbb, bname, site_pc, *ret_meta, "symbolic_indirect", std::nullopt,
+                               format_expr_preview(target_sv.ir));
+        }
+      }
       break;
     }
   }

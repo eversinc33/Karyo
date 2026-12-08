@@ -25,6 +25,7 @@ namespace karyo::concolic {
 struct PostOptResult {
   std::unordered_map<std::string, VA> auto_bound_syms;
   std::unordered_set<std::string> resolved_sentinel_sites;
+  std::unordered_set<std::string> partial_sentinel_sites;
   std::vector<ConcolicUnresolvedSite> unresolved_sites;
 };
 
@@ -41,6 +42,7 @@ struct PostOptContext {
   int stack_alloca_idx = -1;
   const std::unordered_map<VA, IATImportBinding>& iat_imports;
   const std::unordered_map<VA, IATImportBinding>& synth_imports;
+  uint32_t ret_reg_coff = 0;
   std::function<std::optional<CallEffect>(VA)> classify_external_target;
   const std::unordered_map<std::string, VA>& existing_bound_syms;
 };

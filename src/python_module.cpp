@@ -2597,14 +2597,13 @@ PyObject* concolic_report_to_pydict(karyo::ConcolicReport& rep) {
                                   : Py_NewRef(Py_None);
     PyList_SET_ITEM(
         jis_list, static_cast<Py_ssize_t>(i),
-        Py_BuildValue("{s:K,s:s,s:K,s:K,s:K,s:K,s:O,s:O,s:s,s:s,s:N,s:s}", "site_id",
-                      static_cast<unsigned long long>(s.site_id), "block_name", s.block_name.c_str(), "from_va",
-                      static_cast<unsigned long long>(s.from_va), "vpc", static_cast<unsigned long long>(s.vpc), "rsp",
-                      static_cast<unsigned long long>(s.rsp), "state_hash",
-                      static_cast<unsigned long long>(s.state_hash), "is_call_xfer",
-                      s.is_call_xfer ? Py_True : Py_False, "is_tail_call", s.is_tail_call ? Py_True : Py_False,
-                      "target_ssa_name", s.target_ssa_name.c_str(), "target_kind", s.target_kind.c_str(), "two_vals",
-                      tv_obj, "target_expr_preview", s.target_expr_preview.c_str()));
+        Py_BuildValue(
+            "{s:K,s:s,s:K,s:K,s:K,s:K,s:K,s:s,s:s,s:s,s:N,s:s}", "site_id", static_cast<unsigned long long>(s.site_id),
+            "block_name", s.block_name.c_str(), "insn_va", static_cast<unsigned long long>(s.insn_va), "block_va",
+            static_cast<unsigned long long>(s.block_va), "vpc", static_cast<unsigned long long>(s.vpc), "rsp",
+            static_cast<unsigned long long>(s.rsp), "state_hash", static_cast<unsigned long long>(s.state_hash),
+            "xfer_kind", s.xfer_kind.c_str(), "target_ssa_name", s.target_ssa_name.c_str(), "target_kind",
+            s.target_kind.c_str(), "two_vals", tv_obj, "target_expr_preview", s.target_expr_preview.c_str()));
   }
   PyObject* ret_list = PyList_New(static_cast<Py_ssize_t>(rep.ret_sites.size()));
   for (size_t i = 0; i < rep.ret_sites.size(); ++i) {

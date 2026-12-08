@@ -2697,10 +2697,11 @@ define i64 @expected(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
 }
 
 TEST(SleighLLVMTest, ConcolicCallotherInvalidatesVolatileStateAndWritableMem) {
-  // mov eax, 1; mov ecx, 77; mov dword ptr [rsp], 55; mov rdx, 0x140003000; mov dword ptr [rdx], 42;
+  // sub rsp, 8; mov eax, 1; mov ecx, 77; mov dword ptr [rsp], 55; mov rdx, 0x140003000; mov dword ptr [rdx], 42;
   // syscall (0F 05, CALLOTHER clobbering RCX/R11/flags/mem/stack);
-  // mov eax, [rdx]; add eax, [rsp]; add eax, ecx; ret
+  // mov eax, [rdx]; add eax, [rsp]; add eax, ecx; add rsp, 8; ret
   const std::vector<uint8_t> code = {
+      0x48, 0x83, 0xEC, 0x08,                                      // sub rsp, 8
       0xB8, 0x01, 0x00, 0x00, 0x00,                                // mov eax, 1
       0xB9, 0x4D, 0x00, 0x00, 0x00,                                // mov ecx, 77
       0xC7, 0x04, 0x24, 0x37, 0x00, 0x00, 0x00,                    // mov dword ptr [rsp], 55
@@ -2710,6 +2711,7 @@ TEST(SleighLLVMTest, ConcolicCallotherInvalidatesVolatileStateAndWritableMem) {
       0x8B, 0x02,                                                  // mov eax, [rdx]
       0x03, 0x04, 0x24,                                            // add eax, [rsp]
       0x01, 0xC8,                                                  // add eax, ecx
+      0x48, 0x83, 0xC4, 0x08,                                      // add rsp, 8
       0xC3,                                                        // ret
   };
   const auto pe_bytes = build_regression_pe64(code);
@@ -2724,6 +2726,7 @@ TEST(SleighLLVMTest, ConcolicCallotherInvalidatesVolatileStateAndWritableMem) {
   copts.func_name = "callother_inv";
   auto rep = explorer.explore(ov, copts);
   ASSERT_NE(rep.module, nullptr);
+  EXPECT_EQ(rep.vm_exits, 1u);
   std::string ir = rep.module->to_ir_string();
   EXPECT_EQ(ir.find("ret i64 174"), std::string::npos)
       << "ConcolicExplorer kept stale concrete ECX/[0x140003000]/[rsp] across CPUI_CALLOTHER:\n"

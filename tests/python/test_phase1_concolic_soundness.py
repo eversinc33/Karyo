@@ -25,7 +25,7 @@ from test_phase4_vm_devirt_e2e import build_pe64_three_sections
 
 
 def test_symbolic_ret_does_not_treat_as_call_or_resume_past_ret(tmp_path: Path) -> None:
-    """Symbolic `ret` outside dispatcher_ranges must set `is_call_xfer=False` and never resume past `ret`."""
+    """Symbolic `ret` outside dispatcher_ranges must set `xfer_kind='ret'` and never resume past `ret`."""
     text = bytearray(b"\xCC" * 0x200)
     # 0x140001000:
     #   mov qword ptr [rsp], rcx ; 48 89 0C 24 (replaces sentinel with symbolic rcx)
@@ -50,8 +50,10 @@ def test_symbolic_ret_does_not_treat_as_call_or_resume_past_ret(tmp_path: Path) 
     assert res.ir.verify()[0]
     assert len(res.jump_indirect_sites) == 1
     site = res.jump_indirect_sites[0]
-    assert site.is_call_xfer is False, (
-        f"Symbolic `ret` was misclassified as call transfer (is_call_xfer=True): {site}"
+    assert site.insn_va == 0x140001004
+    assert site.block_va == 0x140001000
+    assert site.xfer_kind == "ret", (
+        f"Symbolic `ret` was misclassified (expected xfer_kind='ret'): {site}"
     )
 
     cfg_res = ConcolicConfig(
@@ -67,6 +69,9 @@ def test_symbolic_ret_does_not_treat_as_call_or_resume_past_ret(tmp_path: Path) 
     res2 = res.resume(config=cfg_res, site_targets={site.site_id: [0x140001100]})
     ok, err = res2.ir.verify()
     assert ok, err
+    assert res2.vm_exits == 0
+    assert len(res2.jump_indirect_sites) == 1
+    assert res2.jump_indirect_sites[0].xfer_kind == "ret"
     assert "@ext_ret_tgt" in res2.ir.text
     assert "4660" not in res2.ir.text, f"Execution resumed past `ret` into dead `mov eax, 0x1234`:\n{res2.ir.text}"
 
@@ -116,18 +121,23 @@ def test_open_indirect_call_switch_preserves_call_next_va(tmp_path: Path) -> Non
     """Open indirect-call `.fswdef` switch must preserve `call_next_va` when resumed under widened RSP."""
     text = bytearray(b"\xCC" * 0x200)
     # 0x140001000: diamond merge with track_rsp_always=False so RSP widens before `call rax`:
-    #   test rcx, rcx        ; 48 85 C9       (3B -> 0x140001003)
-    #   jz 0x14000100B       ; 74 06          (2B -> 0x140001005)
-    #   sub rsp, 0x20        ; 48 83 EC 20    (4B -> 0x140001009)
-    #   jmp 0x14000100F      ; EB 04          (2B -> 0x14000100B)
-    # 0x14000100B:
-    #   sub rsp, 0x30        ; 48 83 EC 30    (4B -> 0x14000100F)
-    # 0x14000100F (merge with widened RSP):
-    #   call rax             ; FF D0          (call_va = 0x14000100F, call_next_va = 0x140001011)
+    #   push rbp             ; 55             (1B -> 0x140001001)
+    #   mov rbp, rsp         ; 48 89 E5       (3B -> 0x140001004)
+    #   test rcx, rcx        ; 48 85 C9       (3B -> 0x140001007)
+    #   jz 0x14000100F       ; 74 06          (2B -> 0x140001009)
+    #   sub rsp, 0x20        ; 48 83 EC 20    (4B -> 0x14000100D)
+    #   jmp 0x140001013      ; EB 04          (2B -> 0x14000100F)
+    # 0x14000100F:
+    #   sub rsp, 0x30        ; 48 83 EC 30    (4B -> 0x140001013)
+    # 0x140001013 (merge with widened RSP):
+    #   call rax             ; FF D0          (call_va = 0x140001013, call_next_va = 0x140001015)
     #   add rax, 7           ; 48 83 C0 07
-    #   add rsp, 0x20        ; 48 83 C4 20
+    #   mov rsp, rbp         ; 48 89 EC
+    #   pop rbp              ; 5D
     #   ret                  ; C3
     entry = (
+        b"\x55"
+        b"\x48\x89\xE5"
         b"\x48\x85\xC9"
         b"\x74\x06"
         b"\x48\x83\xEC\x20"
@@ -135,11 +145,12 @@ def test_open_indirect_call_switch_preserves_call_next_va(tmp_path: Path) -> Non
         b"\x48\x83\xEC\x30"
         b"\xFF\xD0"
         b"\x48\x83\xC0\x07"
-        b"\x48\x83\xC4\x20"
+        b"\x48\x89\xEC"
+        b"\x5D"
         b"\xC3"
     )
     text[0 : len(entry)] = entry
-    call_va = 0x14000100F
+    call_va = 0x140001013
     text[0x100:0x103] = b"\x31\xC0\xC3"
     text[0x140:0x143] = b"\x31\xC0\xC3"
 
@@ -164,9 +175,11 @@ def test_open_indirect_call_switch_preserves_call_next_va(tmp_path: Path) -> Non
     )
     res1 = proj.explore_concolic(cfg1)
     assert res1.ir.verify()[0]
+    assert res1.vm_exits == 0
     def_site = next((s for s in res1.jump_indirect_sites if s.block_name.endswith(".fswdef")), None)
     assert def_site is not None, f"Expected .fswdef site in {res1.jump_indirect_sites}"
-    assert def_site.is_call_xfer is True
+    assert def_site.insn_va == call_va
+    assert def_site.xfer_kind == "call"
 
     cfg2 = ConcolicConfig(
         entry_va=0x140001000,
@@ -181,6 +194,7 @@ def test_open_indirect_call_switch_preserves_call_next_va(tmp_path: Path) -> Non
     res2 = res1.resume(config=cfg2, site_targets={def_site.site_id: [0x140001140]})
     ok, err = res2.ir.verify()
     assert ok, err
+    assert res2.vm_exits == 1
     assert "@ext_resume" in res2.ir.text
     add_7_present = any(
         ins.opcode == "add" and any(op.is_const and op.const_int == 7 for op in ins.operands)
@@ -927,7 +941,7 @@ def test_concolic_sound_defaults_speculative_tail_call_cookie_and_external_range
     assert ok_a, err_a
     assert res_a.external_calls == 0, res_a.ir.text
     assert len(res_a.jump_indirect_sites) == 1
-    assert res_a.jump_indirect_sites[0].is_tail_call is False
+    assert res_a.jump_indirect_sites[0].xfer_kind == "jmp"
 
     # (b) Explicit external_ranges within entry_va + 0x400 must be honored when entry_end_va == 0.
     #   0x140001000: call 0x140001040; ret

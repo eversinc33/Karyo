@@ -118,6 +118,50 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
   promote_all_arenas(/*allow_create_new=*/true);
 
+  // Anchor the return-register value right before each `@karyo.jump_indirect` so SROA/DSE
+  // preserve `%rax`/`%eax` across open sites in case post-opt folds the target to `sentinel_va`.
+  if (mod_->getFunction(intrinsics::kJumpIndirect) != nullptr) {
+    llvm::AllocaInst* regs_alloca = nullptr;
+    for (llvm::Instruction& I : fn_->getEntryBlock()) {
+      if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I); ai && ai->getName() == "karyo_regs") {
+        regs_alloca = ai;
+        break;
+      }
+    }
+    if (regs_alloca) {
+      auto* i8_ty = llvm::Type::getInt8Ty(*lctx_);
+      auto* i64_ty = llvm::Type::getInt64Ty(*lctx_);
+      llvm::Type* rty = fn_->getReturnType();
+      auto* kret_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(*lctx_), {i64_ty, rty}, false);
+      auto kret_fn = mod_->getOrInsertFunction(intrinsics::kSymKeepRet, kret_ty);
+      if (auto* kf = llvm::dyn_cast<llvm::Function>(kret_fn.getCallee())) {
+        kf->setMemoryEffects(llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+        kf->setDoesNotThrow();
+        kf->setWillReturn();
+      }
+      for (llvm::BasicBlock& BB : *fn_) {
+        for (llvm::Instruction& I : BB) {
+          auto* call = llvm::dyn_cast<llvm::CallInst>(&I);
+          if (!call || !call->getCalledFunction() ||
+              call->getCalledFunction()->getName() != intrinsics::kJumpIndirect) {
+            continue;
+          }
+          uint64_t sid = 0;
+          if (call->arg_size() >= 3) {
+            if (auto* sci = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(2));
+                sci && sci->getBitWidth() <= 64) {
+              sid = sci->getZExtValue();
+            }
+          }
+          llvm::IRBuilder<> kb(call);
+          auto* rgep = kb.CreateInBoundsGEP(i8_ty, regs_alloca, kb.getInt64(ctx_.ret_reg_coff));
+          auto* rv = kb.CreateAlignedLoad(rty, rgep, llvm::Align(1));
+          kb.CreateCall(kret_fn, {kb.getInt64(sid), rv});
+        }
+      }
+    }
+  }
+
   bool has_as1_mem = false;
   for (const auto& BB : *fn_) {
     for (const auto& I : BB) {
@@ -229,7 +273,23 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   if (byte_changed) {
     ctx_.lm.run_passes(round3_pipe, &ctx_.overlay);
   }
-  if (resolve_folded_constant_indirect_calls()) {
+  bool post_clean = resolve_folded_constant_indirect_calls();
+  if (llvm::Function* kret_fn = mod_->getFunction(intrinsics::kSymKeepRet)) {
+    std::vector<llvm::CallInst*> kret_calls;
+    for (llvm::User* u : kret_fn->users()) {
+      if (auto* ci = llvm::dyn_cast<llvm::CallInst>(u)) {
+        kret_calls.push_back(ci);
+      }
+    }
+    for (llvm::CallInst* ci : kret_calls) {
+      ci->eraseFromParent();
+      post_clean = true;
+    }
+    if (kret_fn->use_empty()) {
+      kret_fn->eraseFromParent();
+    }
+  }
+  if (post_clean) {
     ctx_.lm.run_passes("dce,adce,simplifycfg", &ctx_.overlay);
   }
   if (passes::localize_stack_frame(*mod_, ctx_.arch) > 0) {
@@ -1240,12 +1300,53 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
   if (!fn_ || fn_->empty()) return false;
   auto* iptr_ty = llvm::Type::getIntNTy(*lctx_, ptr_bits_);
 
+  struct FoldedSentinelSite {
+    llvm::BasicBlock* bb = nullptr;
+    llvm::CallInst* ji_call = nullptr;
+    llvm::WeakVH keep_ret;
+    llvm::Value* ret_val = nullptr;
+    std::string site_bname;
+  };
   std::vector<llvm::CallInst*> to_erase;
+  std::vector<FoldedSentinelSite> folded_sentinels;
   std::vector<llvm::WeakVH> maybe_dead_ptrs;
   std::unordered_set<std::string> candidate_sentinel_sites;
   const VA ptr_mask = (ptr_bits_ == 64) ? ~0ULL : static_cast<VA>(~uint32_t{0});
   const VA sentinel_masked = ctx_.opts.sentinel_va & ptr_mask;
   bool changed = false;
+
+  auto find_keep_ret_for = [&](llvm::CallInst* ji_call) -> llvm::CallInst* {
+    std::optional<uint64_t> want_sid;
+    if (ji_call->arg_size() >= 3) {
+      if (auto* sci = llvm::dyn_cast<llvm::ConstantInt>(ji_call->getArgOperand(2)); sci && sci->getBitWidth() <= 64) {
+        want_sid = sci->getZExtValue();
+      }
+    }
+    auto scan_block = [&](llvm::BasicBlock* cur_bb, llvm::Instruction* before_inst) -> llvm::CallInst* {
+      auto it = before_inst ? before_inst->getIterator() : cur_bb->end();
+      while (it != cur_bb->begin()) {
+        --it;
+        auto* ci = llvm::dyn_cast<llvm::CallInst>(&*it);
+        if (!ci || !ci->getCalledFunction() || ci->getCalledFunction()->getName() != intrinsics::kSymKeepRet ||
+            ci->arg_size() < 2) {
+          continue;
+        }
+        if (!want_sid.has_value()) return ci;
+        if (auto* sci = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(0));
+            sci && sci->getBitWidth() <= 64 && sci->getZExtValue() == *want_sid) {
+          return ci;
+        }
+      }
+      return nullptr;
+    };
+    if (auto* hit = scan_block(ji_call->getParent(), ji_call)) return hit;
+    llvm::BasicBlock* pred = ji_call->getParent()->getUniquePredecessor();
+    for (int hop = 0; hop < 4 && pred; ++hop) {
+      if (auto* hit = scan_block(pred, nullptr)) return hit;
+      pred = pred->getUniquePredecessor();
+    }
+    return nullptr;
+  };
 
   const ir::TargetWriteSummary target_writes = ir::TargetWriteSummary::collect(*fn_, ctx_.arch);
   for (llvm::BasicBlock& bb : *fn_) {
@@ -1256,13 +1357,18 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
           call->arg_size() >= 1) {
         if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
             ci && ci->getBitWidth() <= 64 && (ci->getZExtValue() & ptr_mask) == sentinel_masked) {
-          if (auto* md = call->getMetadata(intrinsics::kMdSite); md && md->getNumOperands() >= 1) {
-            if (auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0))) {
-              candidate_sentinel_sites.insert(mds->getString().str());
+          llvm::CallInst* keep_ret = find_keep_ret_for(call);
+          if (keep_ret && keep_ret->getArgOperand(1)->getType() == fn_->getReturnType()) {
+            std::string bname;
+            if (auto* md = call->getMetadata(intrinsics::kMdSite); md && md->getNumOperands() >= 1) {
+              if (auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0))) {
+                bname = mds->getString().str();
+              }
             }
+            folded_sentinels.push_back(
+                FoldedSentinelSite{&bb, call, llvm::WeakVH(keep_ret), keep_ret->getArgOperand(1), std::move(bname)});
+            changed = true;
           }
-          to_erase.push_back(call);
-          changed = true;
         }
         continue;
       }
@@ -1394,7 +1500,34 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
   for (llvm::CallInst* c : to_erase) {
     c->eraseFromParent();
   }
+  for (const FoldedSentinelSite& fs : folded_sentinels) {
+    if (!fs.bb || !fs.ji_call || fs.ji_call->getParent() != fs.bb) continue;
+    if (fs.bb->getTerminator()) {
+      llvm::SmallVector<llvm::BasicBlock*, 4> succs(llvm::successors(fs.bb));
+      for (llvm::BasicBlock* s : succs) {
+        s->removePredecessor(fs.bb);
+      }
+    }
+    while (!fs.bb->empty()) {
+      llvm::Instruction* last = &fs.bb->back();
+      bool done = (last == fs.ji_call);
+      if (!last->getType()->isVoidTy()) {
+        last->replaceAllUsesWith(llvm::PoisonValue::get(last->getType()));
+      }
+      last->eraseFromParent();
+      if (done) break;
+    }
+    llvm::IRBuilder<> rb(fs.bb);
+    rb.CreateRet(fs.ret_val);
+    if (auto* kr = llvm::dyn_cast_or_null<llvm::CallInst>(fs.keep_ret); kr && kr->getParent()) {
+      kr->eraseFromParent();
+    }
+    if (!fs.site_bname.empty()) {
+      candidate_sentinel_sites.insert(fs.site_bname);
+    }
+  }
   if (!candidate_sentinel_sites.empty()) {
+    std::unordered_set<std::string> surviving_sites;
     for (llvm::BasicBlock& bb : *fn_) {
       for (llvm::Instruction& inst : bb) {
         auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
@@ -1403,12 +1536,18 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
         }
         if (auto* md = call->getMetadata(intrinsics::kMdSite); md && md->getNumOperands() >= 1) {
           if (auto* mds = llvm::dyn_cast<llvm::MDString>(md->getOperand(0))) {
-            candidate_sentinel_sites.erase(mds->getString().str());
+            surviving_sites.insert(mds->getString().str());
           }
         }
       }
     }
-    result_.resolved_sentinel_sites.insert(candidate_sentinel_sites.begin(), candidate_sentinel_sites.end());
+    for (const std::string& bn : candidate_sentinel_sites) {
+      if (surviving_sites.contains(bn)) {
+        result_.partial_sentinel_sites.insert(bn);
+      } else {
+        result_.resolved_sentinel_sites.insert(bn);
+      }
+    }
   }
   if (auto* jfn = mod_->getFunction(intrinsics::kJumpIndirect); jfn && jfn->use_empty()) {
     jfn->eraseFromParent();

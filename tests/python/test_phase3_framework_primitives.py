@@ -383,8 +383,8 @@ def test_call_boundary_callee_effects_and_toggles(tmp_path: Path) -> None:
             call_boundary=CallBoundarySpec(speculative_indirect_tail_calls=False),
         )
     )
-    assert r_spec.jump_indirect_sites[0].is_tail_call is True
-    assert r_nospec.jump_indirect_sites[0].is_tail_call is False
+    assert r_spec.jump_indirect_sites[0].xfer_kind == "tail_call"
+    assert r_nospec.jump_indirect_sites[0].xfer_kind == "jmp"
 
 
 def test_orthogonal_node_key_dispatcher_ranges_and_key_exprs(tmp_path: Path) -> None:

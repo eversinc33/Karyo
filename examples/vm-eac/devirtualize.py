@@ -1337,7 +1337,7 @@ def main() -> None:
                             live_ir_site_ids.add(int(ins.operands[2].const_int))
             dead_sites = {
                 s.site_id for s in res.jump_indirect_sites
-                if not s.is_tail_call and s.site_id not in live_ir_site_ids
+                if s.xfer_kind != "tail_call" and s.site_id not in live_ir_site_ids
             }
             print(
                 f"[round {rnd}] {time.perf_counter() - t_rnd:.2f}s (explore={t_exp:.2f}s): "
@@ -1368,7 +1368,7 @@ def main() -> None:
                 print(f"    [!] site {sid} ({from_va:#x}) -> VMEXIT ret stub(s): {[hex(v) for v in ret_stubs]}")
             for sid, tgts in sorted(site_targets.items()):
                 sinfo = next((s for s in res.jump_indirect_sites if s.site_id == sid), None)
-                from_s = f"{sinfo.from_va:#x}" if sinfo else "?"
+                from_s = f"{sinfo.insn_va:#x}" if sinfo else "?"
                 print(f"    [+] site {sid} ({from_s}) -> {[hex(v) for v in tgts]}")
 
             if not site_targets:
@@ -1376,7 +1376,7 @@ def main() -> None:
                 for s in res.jump_indirect_sites[:10]:
                     tv_s = f" two_vals={tuple(hex(v) for v in s.two_vals)}" if s.two_vals else ""
                     print(
-                        f"    [open] site={s.site_id} from={s.from_va:#x} kind={s.target_kind}{tv_s} "
+                        f"    [open] site={s.site_id} from={s.insn_va:#x} kind={s.target_kind}{tv_s} "
                         f"expr={s.target_expr_preview[:90]}"
                     )
                 break
@@ -1384,7 +1384,7 @@ def main() -> None:
             from_sig = tuple(
                 sorted(
                     (
-                        next((s.from_va for s in res.jump_indirect_sites if s.site_id == sid), 0),
+                        next((s.insn_va for s in res.jump_indirect_sites if s.site_id == sid), 0),
                         tuple(tgts),
                     )
                     for sid, tgts in site_targets.items()

@@ -572,3 +572,135 @@ TEST(ConcolicExplorer, ResumeWithoutUpdatedOptionsPreservesCallbacks) {
   EXPECT_GT(call_cb_calls, 0);
   EXPECT_NE(rep2.module->to_ir_string().find("@preserved_resume_cb"), std::string::npos) << rep2.module->to_ir_string();
 }
+
+TEST(ConcolicExplorer, VmExitAndIndirectSiteSingleSourceOfTruth) {
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh(karyo::Arch::X86_64);
+
+  // 1. Mid-block jmp rcx at 0x140001005 (block_va = 0x140001000):
+  //    force_succ must match insn_va (0x140001005), NOT block_va (0x140001000).
+  {
+    std::vector<uint8_t> text(0x100, 0xCC);
+    // mov eax, 11; jmp rcx
+    const std::vector<uint8_t> code = {0xB8, 0x0B, 0x00, 0x00, 0x00, 0xFF, 0xE1};
+    std::copy(code.begin(), code.end(), text.begin());
+    auto pe_bytes = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe_bytes, "midblock_jmp.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer explorer(*img, dis, sleigh);
+
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "midblock_jmp";
+    opts.num_args = 1;
+    opts.call_boundary.speculative_indirect_tail_calls = false;
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+
+    auto rep_open = explorer.explore(ov, opts);
+    ASSERT_NE(rep_open.module, nullptr);
+    EXPECT_EQ(rep_open.vm_exits, 0u);
+    EXPECT_TRUE(rep_open.ret_sites.empty());
+    ASSERT_EQ(rep_open.jump_indirect_sites.size(), 1u);
+    EXPECT_EQ(rep_open.jump_indirect_sites[0].insn_va, 0x140001005ULL);
+    EXPECT_EQ(rep_open.jump_indirect_sites[0].block_va, 0x140001000ULL);
+    EXPECT_EQ(rep_open.jump_indirect_sites[0].xfer_kind, "jmp");
+    EXPECT_NE(rep_open.module->to_ir_string().find("i64 5368713221,"), std::string::npos);
+
+    // Block-start VA in force_succ must NOT match the mid-block jmp at 0x140001005.
+    karyo::ConcolicOptions opts_wrong = opts;
+    opts_wrong.call_boundary.force_succ[0x140001000ULL] = {opts.sentinel_va};
+    auto rep_wrong = explorer.explore(ov, opts_wrong);
+    EXPECT_EQ(rep_wrong.vm_exits, 0u);
+
+    // Exact insn_va in force_succ matches and flips vm_exits cleanly to 1.
+    karyo::ConcolicOptions opts_ok = opts;
+    opts_ok.call_boundary.force_succ[0x140001005ULL] = {opts.sentinel_va};
+    auto rep_forced = explorer.explore(ov, opts_ok);
+    ASSERT_NE(rep_forced.module, nullptr);
+    EXPECT_EQ(rep_forced.vm_exits, 1u);
+    ASSERT_EQ(rep_forced.ret_sites.size(), 1u);
+    EXPECT_EQ(rep_forced.ret_sites[0].ret_va, 0x140001005ULL);
+  }
+
+  // 2. Symbolic [RSP] on mid-block ret (mov rsp, rcx; ret) must fail closed (no fake vm_exits),
+  //    and resume(site_targets={sid: [sentinel_va]}) promotes it to a real vm_exit.
+  {
+    std::vector<uint8_t> text(0x100, 0xCC);
+    // 0x140001000: mov eax, 21 (5B); mov rsp, rcx (3B); ret (1B @ 0x140001008)
+    const std::vector<uint8_t> code = {0xB8, 0x15, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCC, 0xC3};
+    std::copy(code.begin(), code.end(), text.begin());
+    auto pe_bytes = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe_bytes, "sym_rsp_ret.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer explorer(*img, dis, sleigh);
+
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "sym_rsp_ret";
+    opts.num_args = 1;
+    auto rep1 = explorer.explore(ov, opts);
+    ASSERT_NE(rep1.module, nullptr);
+    EXPECT_EQ(rep1.vm_exits, 0u);
+    ASSERT_EQ(rep1.ret_sites.size(), 1u);
+    EXPECT_EQ(rep1.ret_sites[0].outcome, "symbolic_indirect");
+    EXPECT_EQ(rep1.ret_sites[0].ret_va, 0x140001008ULL);
+    EXPECT_FALSE(rep1.ret_sites[0].target_va.has_value());
+    ASSERT_EQ(rep1.jump_indirect_sites.size(), 1u);
+    const auto& site = rep1.jump_indirect_sites[0];
+    EXPECT_EQ(site.insn_va, 0x140001008ULL);
+    EXPECT_EQ(site.block_va, 0x140001000ULL);
+    EXPECT_EQ(site.xfer_kind, "ret");
+
+    karyo::ConcolicResumeOptions ropts;
+    ropts.site_targets[site.site_id] = {opts.sentinel_va};
+    auto rep2 = explorer.resume(ov, rep1.session, ropts);
+    ASSERT_NE(rep2.module, nullptr);
+    EXPECT_EQ(rep2.vm_exits, 1u);
+    EXPECT_TRUE(rep2.jump_indirect_sites.empty());
+    ASSERT_EQ(rep2.ret_sites.size(), 1u);
+    EXPECT_EQ(rep2.ret_sites[0].outcome, "vm_exit_sentinel");
+    EXPECT_EQ(rep2.ret_sites[0].ret_va, 0x140001008ULL);
+    EXPECT_EQ(rep2.ret_sites[0].target_va, opts.sentinel_va);
+    EXPECT_NE(rep2.module->to_ir_string().find("ret i64 21"), std::string::npos);
+  }
+
+  // 3. Post-opt folded sentinel_va reconciles vm_exits, ret_sites, and jump_indirect_sites
+  //    without leaking __karyo_keep_ret intrinsics.
+  {
+    std::vector<uint8_t> text(0x100, 0xCC);
+    // 0x140001000:
+    //   and ecx, 1            ; 83 E1 01 (3B)
+    //   and ecx, 2            ; 83 E1 02 (3B)  -> ((rcx & 1) & 2) == 0, folded by O2
+    //   test ecx, ecx         ; 85 C9    (2B)
+    //   jz +4                 ; 74 04    (2B)
+    //   mov [rsp], rdx        ; 48 89 14 24 (4B)
+    //   mov eax, 42           ; B8 2A 00 00 00 (5B)
+    //   ret                   ; C3       (1B @ 0x140001013)
+    const std::vector<uint8_t> code = {
+        0x83, 0xE1, 0x01, 0x83, 0xE1, 0x02, 0x85, 0xC9, 0x74, 0x04,
+        0x48, 0x89, 0x14, 0x24, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3,
+    };
+    std::copy(code.begin(), code.end(), text.begin());
+    auto pe_bytes = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe_bytes, "postopt_sentinel.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer explorer(*img, dis, sleigh);
+
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "postopt_sentinel";
+    opts.num_args = 2;
+    opts.node_key.track_rsp_always = false;
+    opts.post_opt.level = karyo::ConcolicOptLevel::Full;
+
+    auto rep = explorer.explore(ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_EQ(ir.find("__karyo_keep_ret"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("karyo.jump_indirect"), std::string::npos) << ir;
+    EXPECT_EQ(rep.vm_exits, 1u);
+    EXPECT_TRUE(rep.jump_indirect_sites.empty());
+    ASSERT_EQ(rep.ret_sites.size(), 1u);
+    EXPECT_NE(ir.find("ret i64 42"), std::string::npos) << ir;
+  }
+}

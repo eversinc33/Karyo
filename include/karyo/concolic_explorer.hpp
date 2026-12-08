@@ -261,7 +261,9 @@ struct CallBoundarySpec {
   /// Optional per-call-site effect overrides `call_insn_va -> CallEffect` (also applied to indirect calls).
   std::unordered_map<VA, CallEffect> site_effects;
 
-  /// Optional forced control-flow overrides `block_va -> target_vas` (1 target = direct branch, >1 = switch).
+  /// Optional forced control-flow overrides `insn_va -> target_vas` (keyed by exact terminating
+  /// transfer instruction VA matching `JumpIndirectSiteInfo::insn_va` and operand 1 of `@karyo.jump_indirect`;
+  /// 1 target = open switch with 1 case, >1 = multi-case open switch).
   std::unordered_map<VA, std::vector<VA>> force_succ;
 
   /// Minimum clobber window (bytes) applied around concrete stack pointer arguments across external calls.
@@ -416,16 +418,16 @@ struct ConcolicUnresolvedSite {
   std::string kind;
 };
 
-/// Structured open indirect jump/tail-call site metadata.
+/// Structured open indirect jump/call/ret/tail-call site metadata.
 struct JumpIndirectSiteInfo {
   uint64_t site_id = 0;
   std::string block_name;
-  VA from_va = 0;
+  VA insn_va = 0;
+  VA block_va = 0;
   VA vpc = 0;
   uint64_t rsp = 0;
   uint64_t state_hash = 0;
-  bool is_call_xfer = false;
-  bool is_tail_call = false;
+  std::string xfer_kind = "jmp";  // "jmp" | "call" | "ret" | "tail_call"
   std::string target_ssa_name;
   std::string target_kind = "symbolic";  // "symbolic" | "two_val" | "partial"
   std::optional<std::pair<VA, VA>> two_vals;
@@ -449,6 +451,7 @@ struct ConcolicReport {
   uint32_t unique_nodes = 0;
   uint32_t unique_vstates = 0;
   uint32_t external_calls = 0;
+  /// Number of live resolved exit paths to `sentinel_va` (direct, `force_succ`, `resume`, or post-opt folded).
   uint32_t vm_exits = 0;
   uint32_t merge_widens = 0;
   uint32_t fastfails = 0;

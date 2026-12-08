@@ -70,6 +70,7 @@ inline constexpr llvm::StringLiteral kSymVaPrefix("__karyo_va_");
 inline constexpr llvm::StringLiteral kSymIatPrefix("__karyo_iat_");
 inline constexpr llvm::StringLiteral kSymKeepArena("__karyo_keep_arena");
 inline constexpr llvm::StringLiteral kSymKeepCloneArena("__karyo_keep_clone_arena");
+inline constexpr llvm::StringLiteral kSymKeepRet("__karyo_keep_ret");
 inline constexpr llvm::StringLiteral kSymRspProbe("__karyo_rsp_probe");
 inline constexpr llvm::StringLiteral kStackAllocaPrefix("karyo_stack");
 

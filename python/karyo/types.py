@@ -601,12 +601,12 @@ class ConcolicUnresolvedSite:
 class JumpIndirectSiteInfo:
     site_id: int
     block_name: str
-    from_va: int
+    insn_va: int
+    block_va: int
     vpc: int
     rsp: int
     state_hash: int
-    is_call_xfer: bool
-    is_tail_call: bool
+    xfer_kind: str  # "jmp" | "call" | "ret" | "tail_call"
     target_ssa_name: str
     target_kind: str = "symbolic"
     two_vals: Optional[tuple[int, int]] = None

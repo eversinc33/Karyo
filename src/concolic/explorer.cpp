@@ -349,8 +349,8 @@ void ExplorerSession::prune_unreachable_nodes() {
     node_revisits_.erase(nk);
     expanded_node_targets_.erase(nk);
   }
+  std::set<NodeKey> dead_nk_set(dead_nodes.begin(), dead_nodes.end());
   if (!dead_nodes.empty()) {
-    std::set<NodeKey> dead_nk_set(dead_nodes.begin(), dead_nodes.end());
     for (auto it = indirect_sites_.begin(); it != indirect_sites_.end();) {
       if (dead_nk_set.contains(it->second.from_nk)) {
         site_id_to_bname_.erase(it->second.site_id);
@@ -360,6 +360,13 @@ void ExplorerSession::prune_unreachable_nodes() {
       }
     }
   }
+  live_ret_sites_.erase(
+      std::remove_if(live_ret_sites_.begin(), live_ret_sites_.end(),
+                     [&](const LiveRetSiteRecord& rec) {
+                       auto* rbb = llvm::dyn_cast_or_null<llvm::BasicBlock>(static_cast<llvm::Value*>(rec.bb));
+                       return !rbb || dead_bb_set.contains(rbb) || dead_nk_set.contains(rec.from_nk);
+                     }),
+      live_ret_sites_.end());
 
   for (auto& [_, fvec] : node_fork_bbs_) {
     fvec.erase(std::remove_if(fvec.begin(), fvec.end(), [&](llvm::BasicBlock* bb) { return dead_bb_set.contains(bb); }),
@@ -422,12 +429,12 @@ void ExplorerSession::prune_dead_sites_and_peel(const std::unordered_set<uint64_
     }
     llvm::BasicBlock* bb = sit->second.bb;
     llvm::CallInst* call = sit->second.call;
-    bool is_tail = sit->second.is_tail_call;
+    bool is_tail = sit->second.is_tail_call();
     site_id_to_bname_.erase(bn_it);
     indirect_sites_.erase(sit);
-    if (is_tail) {
-      if (rep_.external_calls > 0) --rep_.external_calls;
-      if (rep_.vm_exits > 0) --rep_.vm_exits;
+    erase_ret_sites_for_site_bname(bname);
+    if (is_tail && rep_.external_calls > 0) {
+      --rep_.external_calls;
     }
     if (!bb || bb == entry_bb_) continue;
 
@@ -530,11 +537,150 @@ ConcolicReport ExplorerSession::build_report(std::shared_ptr<ConcolicSession> se
   }
 
   auto out_lm = LiftedModule::from_bitcode(raw_lm_->to_bitcode(), arch_, opts_.entry_va);
-  if (arch_ == Arch::X86 && opts_.fresh_stack && rep_.vm_exits > 0) {
+  opt_resolved_sentinel_sites_.clear();
+  opt_partial_sentinel_sites_.clear();
+  opt_unresolved_sites_.clear();
+  if (opts_.post_opt.level != ConcolicOptLevel::None) {
+    ConcolicState empty_st;
+    empty_st.regs.assign(reg_buf_size_, 0);
+    empty_st.reg_known = KnownSet(reg_buf_size_);
+    PostOptContext pctx{
+        *out_lm,
+        fname_,
+        arch_,
+        overlay_,
+        opts_,
+        arenas_,
+        stack_alloca_idx_,
+        iat_imports_,
+        synth_imports_,
+        reg_by_name_.at(ret_reg_name_).first,
+        [&](VA target) -> std::optional<CallEffect> {
+          CallEffect eff;
+          TargetKind kind = classify_target(empty_st, /*has_target=*/true, target, /*is_call_or_jmp_out=*/true, eff,
+                                            /*site_pc=*/0, /*record_auto_bound=*/false);
+          if (kind != TargetKind::ExternalCall || eff.symbol_name.empty()) return std::nullopt;
+          return eff;
+        },
+        auto_bound_syms_,
+    };
+    ConcolicPostOptimizer optimizer(std::move(pctx));
+    PostOptResult opt_res;
+    switch (opts_.post_opt.level) {
+      case ConcolicOptLevel::RegsOnly:
+        opt_res = optimizer.run_regs_only();
+        break;
+      case ConcolicOptLevel::Full:
+        opt_res = optimizer.run_full();
+        break;
+      case ConcolicOptLevel::None:
+        break;
+    }
+    for (const auto& [sym, va] : opt_res.auto_bound_syms) {
+      auto_bound_syms_[sym] = va;
+    }
+    opt_resolved_sentinel_sites_.insert(opt_res.resolved_sentinel_sites.begin(), opt_res.resolved_sentinel_sites.end());
+    opt_partial_sentinel_sites_.insert(opt_res.partial_sentinel_sites.begin(), opt_res.partial_sentinel_sites.end());
+    opt_unresolved_sites_.insert(opt_unresolved_sites_.end(), opt_res.unresolved_sites.begin(),
+                                 opt_res.unresolved_sites.end());
+  }
+
+  llvm::DenseSet<const llvm::BasicBlock*> reachable_bbs;
+  if (out_fn_ && entry_bb_) {
+    std::deque<const llvm::BasicBlock*> bq;
+    reachable_bbs.insert(entry_bb_);
+    bq.push_back(entry_bb_);
+    while (!bq.empty()) {
+      const llvm::BasicBlock* cur = bq.front();
+      bq.pop_front();
+      for (const llvm::BasicBlock* succ : llvm::successors(cur)) {
+        if (reachable_bbs.insert(succ).second) bq.push_back(succ);
+      }
+    }
+  }
+
+  ConcolicReport out;
+  out.nodes_emitted = rep_.nodes_emitted;
+  out.unique_nodes = static_cast<uint32_t>(node_bb_.size());
+  out.unique_vstates = static_cast<uint32_t>(seen_vpcs_.size());
+  out.external_calls = rep_.external_calls;
+  out.merge_widens = rep_.merge_widens;
+  out.fastfails = rep_.fastfails;
+  out.split_cap_hits = rep_.split_cap_hits;
+  out.revisit_cap_hits = rep_.revisit_cap_hits;
+  out.max_nodes_hits = rep_.max_nodes_hits;
+  out.vip_symbolized = rep_.vip_symbolized;
+  out.first_vip_lost_va = rep_.first_vip_lost_va;
+  out.first_rsp_lost_va = rep_.first_rsp_lost_va;
+  out.resolved_indirect = rep_.resolved_indirect;
+  out.unresolved_sites = rep_.unresolved_sites;
+  out.unresolved_sites.insert(out.unresolved_sites.end(), max_nodes_unresolved_.begin(), max_nodes_unresolved_.end());
+  out.unresolved_sites.insert(out.unresolved_sites.end(), opt_unresolved_sites_.begin(), opt_unresolved_sites_.end());
+
+  uint32_t live_exits = 0;
+  for (const llvm::BasicBlock* rbb : reachable_bbs) {
+    if (llvm::dyn_cast_or_null<llvm::ReturnInst>(rbb->getTerminator())) {
+      ++live_exits;
+    }
+  }
+  for (const auto& [bname, site] : indirect_sites_) {
+    if (!site.bb || !reachable_bbs.contains(site.bb)) continue;
+    const bool fully_opt_sentinel = !site.is_tail_call() && opt_resolved_sentinel_sites_.contains(bname);
+    const bool partially_opt_sentinel = !site.is_tail_call() && opt_partial_sentinel_sites_.contains(bname);
+    if (fully_opt_sentinel || partially_opt_sentinel) {
+      ++live_exits;
+    }
+    if (fully_opt_sentinel) continue;
+    out.unresolved_sites.push_back(ConcolicUnresolvedSite{site.from_nk.addr, site.from_nk.vpc,
+                                                          site.is_tail_call() ? "call_indirect" : "jump_indirect"});
+    std::string ssa_nm;
+    if (site.target_expr) {
+      llvm::raw_string_ostream rso(ssa_nm);
+      site.target_expr->printAsOperand(rso, /*PrintType=*/false);
+      rso.flush();
+    }
+    out.jump_indirect_sites.push_back(
+        JumpIndirectSiteInfo{site.site_id, bname, site.insn_va, site.from_nk.addr, site.from_nk.vpc, site.from_nk.rsp,
+                             site.from_nk.state_hash, xfer_kind_str(site.xfer_kind), std::move(ssa_nm),
+                             site.target_kind, site.two_vals, format_expr_preview(site.target_expr)});
+  }
+  out.vm_exits = live_exits;
+  std::sort(out.jump_indirect_sites.begin(), out.jump_indirect_sites.end(),
+            [](const JumpIndirectSiteInfo& a, const JumpIndirectSiteInfo& b) { return a.site_id < b.site_id; });
+
+  std::unordered_set<std::string> opt_sentinel_ret_recorded;
+  for (const LiveRetSiteRecord& rec : live_ret_sites_) {
+    auto* rbb = llvm::dyn_cast_or_null<llvm::BasicBlock>(static_cast<llvm::Value*>(rec.bb));
+    if (!rbb || !reachable_bbs.contains(rbb)) continue;
+    if (!rec.site_bname.empty() && opt_resolved_sentinel_sites_.contains(rec.site_bname)) {
+      opt_sentinel_ret_recorded.insert(rec.site_bname);
+      out.ret_sites.push_back(ConcolicRetSite{rec.ret_va, rec.from_nk.vpc, rec.rsp_at_ret, rec.stack_top_delta,
+                                              "vm_exit_sentinel", opts_.sentinel_va, ""});
+      continue;
+    }
+    if (!rec.site_bname.empty() && opt_partial_sentinel_sites_.contains(rec.site_bname)) {
+      opt_sentinel_ret_recorded.insert(rec.site_bname);
+      out.ret_sites.push_back(ConcolicRetSite{rec.ret_va, rec.from_nk.vpc, rec.rsp_at_ret, rec.stack_top_delta,
+                                              "vm_exit_sentinel", opts_.sentinel_va, ""});
+    }
+    out.ret_sites.push_back(ConcolicRetSite{rec.ret_va, rec.from_nk.vpc, rec.rsp_at_ret, rec.stack_top_delta,
+                                            rec.outcome, rec.target_va, rec.target_expr_preview});
+  }
+  for (const auto& [bname, site] : indirect_sites_) {
+    if (!site.bb || !reachable_bbs.contains(site.bb) || site.is_tail_call()) continue;
+    if ((opt_resolved_sentinel_sites_.contains(bname) || opt_partial_sentinel_sites_.contains(bname)) &&
+        !opt_sentinel_ret_recorded.contains(bname)) {
+      out.ret_sites.push_back(ConcolicRetSite{site.insn_va, site.from_nk.vpc,
+                                              site.from_nk.rsp ? std::optional<VA>(site.from_nk.rsp) : std::nullopt,
+                                              std::nullopt, "vm_exit_sentinel", opts_.sentinel_va, ""});
+    }
+  }
+
+  if (arch_ == Arch::X86 && opts_.fresh_stack && out.vm_exits > 0) {
     std::optional<uint32_t> consistent_pop;
     bool pop_ok = true;
     uint32_t exit_count = 0;
-    for (const auto& rs : rep_.ret_sites) {
+    for (const auto& rs : out.ret_sites) {
       if (rs.outcome != "vm_exit_sentinel") continue;
       ++exit_count;
       if (!rs.stack_top_delta || *rs.stack_top_delta <= 0 || (*rs.stack_top_delta % 4) != 0 ||
@@ -550,7 +696,7 @@ ConcolicReport ExplorerSession::build_report(std::shared_ptr<ConcolicSession> se
         break;
       }
     }
-    if (pop_ok && consistent_pop && exit_count > 0 && exit_count == rep_.vm_exits) {
+    if (pop_ok && consistent_pop && exit_count > 0 && exit_count == out.vm_exits) {
       llvm::Module& om = out_lm->module();
       if (llvm::Function* old_fn = om.getFunction(fname_); old_fn && !old_fn->isDeclaration() && old_fn->use_empty()) {
         const size_t orig_args = old_fn->arg_size();
@@ -580,102 +726,7 @@ ConcolicReport ExplorerSession::build_report(std::shared_ptr<ConcolicSession> se
       }
     }
   }
-  opt_resolved_sentinel_sites_.clear();
-  opt_unresolved_sites_.clear();
-  if (opts_.post_opt.level != ConcolicOptLevel::None) {
-    ConcolicState empty_st;
-    empty_st.regs.assign(reg_buf_size_, 0);
-    empty_st.reg_known = KnownSet(reg_buf_size_);
-    PostOptContext pctx{
-        *out_lm,
-        fname_,
-        arch_,
-        overlay_,
-        opts_,
-        arenas_,
-        stack_alloca_idx_,
-        iat_imports_,
-        synth_imports_,
-        [&](VA target) -> std::optional<CallEffect> {
-          CallEffect eff;
-          TargetKind kind = classify_target(empty_st, /*has_target=*/true, target, /*is_call_or_jmp_out=*/true, eff,
-                                            /*site_pc=*/0, /*record_auto_bound=*/false);
-          if (kind != TargetKind::ExternalCall || eff.symbol_name.empty()) return std::nullopt;
-          return eff;
-        },
-        auto_bound_syms_,
-    };
-    ConcolicPostOptimizer optimizer(std::move(pctx));
-    PostOptResult opt_res;
-    switch (opts_.post_opt.level) {
-      case ConcolicOptLevel::RegsOnly:
-        opt_res = optimizer.run_regs_only();
-        break;
-      case ConcolicOptLevel::Full:
-        opt_res = optimizer.run_full();
-        break;
-      case ConcolicOptLevel::None:
-        break;
-    }
-    for (const auto& [sym, va] : opt_res.auto_bound_syms) {
-      auto_bound_syms_[sym] = va;
-    }
-    opt_resolved_sentinel_sites_.insert(opt_res.resolved_sentinel_sites.begin(), opt_res.resolved_sentinel_sites.end());
-    opt_unresolved_sites_.insert(opt_unresolved_sites_.end(), opt_res.unresolved_sites.begin(),
-                                 opt_res.unresolved_sites.end());
-  }
-
-  ConcolicReport out;
   out.module = std::move(out_lm);
-  out.nodes_emitted = rep_.nodes_emitted;
-  out.unique_nodes = static_cast<uint32_t>(node_bb_.size());
-  out.unique_vstates = static_cast<uint32_t>(seen_vpcs_.size());
-  out.external_calls = rep_.external_calls;
-  out.vm_exits = rep_.vm_exits;
-  out.merge_widens = rep_.merge_widens;
-  out.fastfails = rep_.fastfails;
-  out.split_cap_hits = rep_.split_cap_hits;
-  out.revisit_cap_hits = rep_.revisit_cap_hits;
-  out.max_nodes_hits = rep_.max_nodes_hits;
-  out.vip_symbolized = rep_.vip_symbolized;
-  out.first_vip_lost_va = rep_.first_vip_lost_va;
-  out.first_rsp_lost_va = rep_.first_rsp_lost_va;
-  out.resolved_indirect = rep_.resolved_indirect;
-  out.unresolved_sites = rep_.unresolved_sites;
-  out.unresolved_sites.insert(out.unresolved_sites.end(), max_nodes_unresolved_.begin(), max_nodes_unresolved_.end());
-  out.unresolved_sites.insert(out.unresolved_sites.end(), opt_unresolved_sites_.begin(), opt_unresolved_sites_.end());
-  for (const auto& [bname, site] : indirect_sites_) {
-    if (!site.is_tail_call && opt_resolved_sentinel_sites_.contains(bname)) {
-      ++out.vm_exits;
-      continue;
-    }
-    out.unresolved_sites.push_back(ConcolicUnresolvedSite{site.from_nk.addr, site.from_nk.vpc,
-                                                          site.is_tail_call ? "call_indirect" : "jump_indirect"});
-    std::string ssa_nm;
-    std::string expr_prev;
-    if (site.target_expr) {
-      {
-        llvm::raw_string_ostream rso(ssa_nm);
-        site.target_expr->printAsOperand(rso, /*PrintType=*/false);
-        rso.flush();
-      }
-      {
-        llvm::raw_string_ostream rso(expr_prev);
-        site.target_expr->print(rso);
-        rso.flush();
-        while (!expr_prev.empty() && expr_prev.front() == ' ')
-          expr_prev.erase(expr_prev.begin());
-        if (expr_prev.size() > 160) expr_prev.resize(160);
-      }
-    }
-    out.jump_indirect_sites.push_back(JumpIndirectSiteInfo{site.site_id, bname, site.from_nk.addr, site.from_nk.vpc,
-                                                           site.from_nk.rsp, site.from_nk.state_hash, site.is_call_xfer,
-                                                           site.is_tail_call, std::move(ssa_nm), site.target_kind,
-                                                           site.two_vals, std::move(expr_prev)});
-  }
-  std::sort(out.jump_indirect_sites.begin(), out.jump_indirect_sites.end(),
-            [](const JumpIndirectSiteInfo& a, const JumpIndirectSiteInfo& b) { return a.site_id < b.site_id; });
-  out.ret_sites = rep_.ret_sites;
 
   std::map<NodeKey, uint32_t> nk_to_idx;
   out.places.reserve(node_bb_.size());

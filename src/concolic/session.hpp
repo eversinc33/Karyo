@@ -82,16 +82,58 @@ class ExplorerSession {
     IndirectCall,
   };
 
+  enum class IndirectXferKind : uint8_t {
+    Jmp = 0,
+    Call = 1,
+    Ret = 2,
+    TailCall = 3,
+  };
+
+  static const char* xfer_kind_str(IndirectXferKind k) {
+    switch (k) {
+      case IndirectXferKind::Jmp:
+        return "jmp";
+      case IndirectXferKind::Call:
+        return "call";
+      case IndirectXferKind::Ret:
+        return "ret";
+      case IndirectXferKind::TailCall:
+        return "tail_call";
+    }
+    return "jmp";
+  }
+
+  struct RetSiteMeta {
+    std::optional<uint64_t> rsp_at_ret;
+    std::optional<int64_t> stack_top_delta;
+  };
+
+  struct LiveRetSiteRecord {
+    NodeKey from_nk;
+    llvm::WeakVH bb;
+    std::string site_bname;
+    VA ret_va = 0;
+    std::optional<uint64_t> rsp_at_ret;
+    std::optional<int64_t> stack_top_delta;
+    std::string outcome;
+    std::optional<VA> target_va;
+    std::string target_expr_preview;
+  };
+
   struct JumpIndirectSite {
     uint64_t site_id = 0;
     llvm::CallInst* call = nullptr;
     llvm::Value* target_expr = nullptr;
     llvm::BasicBlock* bb = nullptr;
     NodeKey from_nk;
+    VA insn_va = 0;
     ConcolicState st;
-    bool is_tail_call = false;
-    bool is_call_xfer = false;
+    IndirectXferKind xfer_kind = IndirectXferKind::Jmp;
+    bool is_call_xfer() const { return xfer_kind == IndirectXferKind::Call; }
+    bool is_tail_call() const { return xfer_kind == IndirectXferKind::TailCall; }
+    bool is_ret_xfer() const { return xfer_kind == IndirectXferKind::Ret; }
     VA call_next_va = 0;
+    std::optional<RetSiteMeta> ret_meta;
     std::string target_kind = "symbolic";
     std::optional<std::pair<VA, VA>> two_vals;
     llvm::SwitchInst* parent_sw = nullptr;
@@ -151,7 +193,20 @@ class ExplorerSession {
   llvm::Value* get_stack_base_int();
   llvm::Value* emit_stack_va_ir(VA stack_va, unsigned bits, llvm::IRBuilder<>& ir);
   llvm::Value* emit_clobber_reg_value(uint32_t reg_off, uint32_t sz, uint64_t clobber_site_id, llvm::IRBuilder<>& ir);
+  static std::string format_expr_preview(const llvm::Value* v);
   void emit_unexplored_terminator(VA target_addr, llvm::IRBuilder<>& ir);
+  void emit_trap_terminator(llvm::IRBuilder<>& ir);
+  void erase_from_inst_to_block_end(llvm::BasicBlock* bb, llvm::Instruction* first);
+  void record_live_ret_site(const NodeKey& from_nk, llvm::BasicBlock* bb, std::string site_bname, VA ret_va,
+                            const RetSiteMeta& meta, std::string outcome, std::optional<VA> target_va,
+                            std::string expr_preview = "");
+  void erase_ret_sites_for_site_bname(const std::string& bname);
+  std::string emit_open_jump_indirect_site(llvm::BasicBlock* bb, llvm::Value* target_val, VA site_pc,
+                                           IndirectXferKind xfer_kind, const NodeKey& from_nk, const ConcolicState& st,
+                                           const std::string& target_kind, std::optional<std::pair<VA, VA>> two_vals,
+                                           VA call_next_va, const std::optional<RetSiteMeta>& ret_meta,
+                                           llvm::SwitchInst* parent_sw, std::string base_bb_name,
+                                           std::unordered_set<VA> forced_cases, llvm::IRBuilder<>& ir);
   void emit_unexplored_cap_leaf(const NodeKey& from_nk, VA next_addr, VA next_vpc, const char* reason,
                                 llvm::IRBuilder<>& ir);
   void enqueue_target(const NodeKey& from_nk, VA next_addr, const ConcolicState& st, llvm::IRBuilder<>& ir);
@@ -191,16 +246,18 @@ class ExplorerSession {
   void emit_external_call(ExecStep& s, const CallEffect& eff, const NodeKey& nk, llvm::IRBuilder<>& ir,
                           bool is_call = false);
   void emit_indirect_call(ExecStep& s, llvm::Value* target_val, int arity, const NodeKey& nk, llvm::IRBuilder<>& ir,
-                          bool is_tail_sentinel = false, const CallEffect* eff_override = nullptr, bool is_call = true);
+                          bool is_tail_sentinel = false, const CallEffect* eff_override = nullptr, bool is_call = true,
+                          const std::optional<RetSiteMeta>& ret_meta = std::nullopt);
   llvm::SwitchInst* create_open_indirect_switch_from_cases(
-      llvm::BasicBlock* parent_bb, llvm::Value* target_val, bool is_call, const NodeKey& from_nk,
-      const ConcolicState& st, const std::vector<std::pair<VA, llvm::BasicBlock*>>& cases,
+      llvm::BasicBlock* parent_bb, llvm::Value* target_val, VA site_pc, IndirectXferKind xfer_kind,
+      const NodeKey& from_nk, const ConcolicState& st, const std::vector<std::pair<VA, llvm::BasicBlock*>>& cases,
       const std::string& target_kind = "symbolic", std::optional<std::pair<uint64_t, uint64_t>> two_vals = std::nullopt,
-      VA call_next_va = 0);
-  void emit_open_indirect_switch(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
-                                 const std::vector<VA>& targets, llvm::IRBuilder<>& ir);
-  void handle_control_transfer(ExecStep& s, const SymVal& target_sv, bool is_call, const NodeKey& nk,
-                               llvm::IRBuilder<>& ir);
+      VA call_next_va = 0, const std::optional<RetSiteMeta>& ret_meta = std::nullopt);
+  void emit_open_indirect_switch(ExecStep& s, const SymVal& target_sv, IndirectXferKind xfer_kind, const NodeKey& nk,
+                                 const std::vector<VA>& targets, llvm::IRBuilder<>& ir,
+                                 const std::optional<RetSiteMeta>& ret_meta = std::nullopt);
+  void handle_control_transfer(ExecStep& s, const SymVal& target_sv, IndirectXferKind xfer_kind, const NodeKey& nk,
+                               llvm::IRBuilder<>& ir, const std::optional<RetSiteMeta>& ret_meta = std::nullopt);
 
   // --- P-Code symbolic block stepping (step.cpp) ---
   friend class NodeStepper;
@@ -266,8 +323,10 @@ class ExplorerSession {
   uint64_t next_twoval_origin_id_ = 1;
   std::unordered_map<uint64_t, std::string> site_id_to_bname_;
   std::unordered_map<std::string, JumpIndirectSite> indirect_sites_;
+  std::vector<LiveRetSiteRecord> live_ret_sites_;
   std::map<NodeKey, std::vector<VA>> expanded_node_targets_;
   std::unordered_set<std::string> opt_resolved_sentinel_sites_;
+  std::unordered_set<std::string> opt_partial_sentinel_sites_;
   std::vector<ConcolicUnresolvedSite> opt_unresolved_sites_;
   std::unordered_map<VA, FunctionSummary> summary_cache_;
   std::unordered_map<VA, bool> leaf_inline_cache_;

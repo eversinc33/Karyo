@@ -231,8 +231,13 @@ def test_concolic_resume_from_incremental_force_succ(tmp_path: Path) -> None:
     assert res1.vm_exits == 0
     assert any(u.block_va == 0x140001000 and u.kind == "jump_indirect" for u in res1.unresolved_sites)
 
+    assert len(res1.jump_indirect_sites) == 1
+    assert res1.jump_indirect_sites[0].insn_va == 0x140001003
+    assert res1.jump_indirect_sites[0].block_va == 0x140001000
+    assert res1.jump_indirect_sites[0].xfer_kind == "jmp"
+
     # Round 2: force first case 0x140001100 -> only 1 additional node emitted!
-    cfg.call_boundary.force_succ[0x140001000] = [0x140001100]
+    cfg.call_boundary.force_succ[0x140001003] = [0x140001100]
     res2 = res1.resume(config=cfg)
     ok, err = res2.ir.verify()
     assert ok, err
@@ -247,7 +252,7 @@ def test_concolic_resume_from_incremental_force_succ(tmp_path: Path) -> None:
         res1.resume(config=cfg)
 
     # Round 3: append second case 0x140001200 -> SwitchInst expanded in-place, only 1 new node emitted!
-    cfg.call_boundary.force_succ[0x140001000] = [0x140001100, 0x140001200]
+    cfg.call_boundary.force_succ[0x140001003] = [0x140001100, 0x140001200]
     res3 = res2.resume(config=cfg)
     ok, err = res3.ir.verify()
     assert ok, err
@@ -1384,7 +1389,7 @@ def test_resume_clears_func_summary_cache_on_overlay_change(tmp_path: Path) -> N
     ov2 = proj.overlay.clone()
     ov2.add_const(0x140001100, patched_callee, label="patched_callee_global_write")
 
-    site_va = res1.unresolved_sites[0].block_va
+    site_va = res1.jump_indirect_sites[0].insn_va
     cb2 = karyo.CallBoundarySpec(
         entry_end_va=0x1400010C0,
         external_ranges=[(0x140001100, 0x140001200)],
@@ -2652,7 +2657,7 @@ def test_explicit_stack_invalidation_and_indirect_resolution_flags(tmp_path: Pat
     assert res_spec.ir.verify()[0]
     assert res_spec.external_calls == 1
     assert len(res_spec.jump_indirect_sites) == 1
-    assert res_spec.jump_indirect_sites[0].is_tail_call is True
+    assert res_spec.jump_indirect_sites[0].xfer_kind == "tail_call"
 
     res_nospec = proj3.explore_concolic(
         karyo.ConcolicConfig(
@@ -2664,7 +2669,7 @@ def test_explicit_stack_invalidation_and_indirect_resolution_flags(tmp_path: Pat
     assert res_nospec.ir.verify()[0]
     assert res_nospec.external_calls == 0
     assert len(res_nospec.jump_indirect_sites) == 1
-    assert res_nospec.jump_indirect_sites[0].is_tail_call is False
+    assert res_nospec.jump_indirect_sites[0].xfer_kind == "jmp"
 
     res_resumed = res_nospec.resume(
         config=karyo.ConcolicConfig(
@@ -2919,8 +2924,10 @@ def test_concolic_resume_prune_dead_sites_peels_branch_and_respects_site_targets
     )
     res1 = proj.explore_concolic(cfg)
     assert res1.ir.verify()[0]
-    by_va = {s.from_va: s.site_id for s in res1.jump_indirect_sites}
+    by_va = {s.block_va: s.site_id for s in res1.jump_indirect_sites}
+    by_insn = {s.insn_va: s.site_id for s in res1.jump_indirect_sites}
     assert 0x140001040 in by_va and 0x140001080 in by_va, res1.jump_indirect_sites
+    assert 0x140001043 in by_insn and 0x140001083 in by_insn, res1.jump_indirect_sites
     dead_sid = by_va[0x140001040]
     live_sid = by_va[0x140001080]
     assert res1.unique_nodes == 4

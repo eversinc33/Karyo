@@ -387,7 +387,14 @@ def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> No
     )
     assert res.ir.verify()[0]
     assert "karyo.jump_indirect" not in res.ir.text
-    assert "switch i64" in res.ir.text or "select " in res.ir.text
+    assert res.vm_exits == 4
+    assert len(res.resolved_indirect.get(0x140001011, [])) == 4
+    assert (
+        "switch i64" in res.ir.text
+        or "select " in res.ir.text
+        or "switch.lookup" in res.ir.text
+        or "mul i64" in res.ir.text
+    )
 
     patched = tmp_path / "z3_switch.patched.exe"
     with proj.experiment("sw") as exp:

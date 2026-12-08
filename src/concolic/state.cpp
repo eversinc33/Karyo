@@ -414,6 +414,7 @@ void ConcolicOptions::normalize_for_arch(Arch arch) {
   if (stack_base == kDefaultStackBase64) stack_base = kDefaultStackBase32;
   if (stack_top == kDefaultStackTop64) stack_top = kDefaultStackTop32;
   if (sentinel_va == kDefaultSentinelVa64) sentinel_va = kDefaultSentinelVa32;
+  sentinel_va &= 0xFFFFFFFFULL;
   if (teb_base == kDefaultTebBase64) teb_base = kDefaultTebBase32;
 }
 

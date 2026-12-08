@@ -1957,7 +1957,7 @@ class NodeStepper {
         }
         llvm::APInt tap(sess_.ptr_bits_, target);
         sess_.handle_control_transfer(s, SymVal{llvm::ConstantInt::get(*sess_.ctx_, tap), tap},
-                                      /*is_call=*/false, nk_, ir);
+                                      ExplorerSession::IndirectXferKind::Jmp, nk_, ir);
         return true;
       }
 
@@ -1987,7 +1987,7 @@ class NodeStepper {
           }
           llvm::APInt tap(sess_.ptr_bits_, target);
           sess_.handle_control_transfer(s, SymVal{llvm::ConstantInt::get(*sess_.ctx_, tap), tap},
-                                        /*is_call=*/false, nk_, ir);
+                                        ExplorerSession::IndirectXferKind::Jmp, nk_, ir);
           return true;
         }
 
@@ -2059,7 +2059,7 @@ class NodeStepper {
             ft.reg_ssa_cache.clear();
             ft.st.branch_tag = 0;
             sess_.handle_control_transfer(ft, SymVal{llvm::ConstantInt::get(*sess_.ctx_, tap), tap},
-                                          /*is_call=*/false, nk_, irt);
+                                          ExplorerSession::IndirectXferKind::Jmp, nk_, irt);
 
             llvm::IRBuilder<> irf(f_bb);
             llvm::APInt fap(sess_.ptr_bits_, insn_next_va);
@@ -2068,7 +2068,7 @@ class NodeStepper {
             ff.reg_ssa_cache.clear();
             ff.st.branch_tag = 0;
             sess_.handle_control_transfer(ff, SymVal{llvm::ConstantInt::get(*sess_.ctx_, fap), fap},
-                                          /*is_call=*/false, nk_, irf);
+                                          ExplorerSession::IndirectXferKind::Jmp, nk_, irf);
           }
         }
         return true;
@@ -2095,7 +2095,7 @@ class NodeStepper {
           ft.st.branch_tag = 0;
           pin_twoval_origin(ft, t_bb, fork_oid, /*outcome=*/true);
           sess_.handle_control_transfer(ft, SymVal{llvm::ConstantInt::get(*sess_.ctx_, tap), tap},
-                                        /*is_call=*/false, nk_, irt);
+                                        ExplorerSession::IndirectXferKind::Jmp, nk_, irt);
 
           llvm::IRBuilder<> irf(f_bb);
           llvm::APInt fap(sess_.ptr_bits_, va0);
@@ -2105,85 +2105,37 @@ class NodeStepper {
           ff.st.branch_tag = 0;
           pin_twoval_origin(ff, f_bb, fork_oid, /*outcome=*/false);
           sess_.handle_control_transfer(ff, SymVal{llvm::ConstantInt::get(*sess_.ctx_, fap), fap},
-                                        /*is_call=*/false, nk_, irf);
+                                        ExplorerSession::IndirectXferKind::Jmp, nk_, irf);
           return true;
         }
-        sess_.handle_control_transfer(s, target, /*is_call=*/false, nk_, ir);
+        sess_.handle_control_transfer(s, target, ExplorerSession::IndirectXferKind::Jmp, nk_, ir);
         return true;
       }
 
       case ghidra::CPUI_CALL: {
         llvm::APInt tap(sess_.ptr_bits_, op.inputs[0].offset);
         sess_.handle_control_transfer(s, SymVal{llvm::ConstantInt::get(*sess_.ctx_, tap), tap},
-                                      /*is_call=*/true, nk_, ir);
+                                      ExplorerSession::IndirectXferKind::Call, nk_, ir);
         return true;
       }
 
       case ghidra::CPUI_CALLIND: {
         SymVal target = coerce_sv(read_vn(s, cinsn, op.inputs[0], ir), sess_.ptr_bits_, ir);
-        sess_.handle_control_transfer(s, target, /*is_call=*/true, nk_, ir);
+        sess_.handle_control_transfer(s, target, ExplorerSession::IndirectXferKind::Call, nk_, ir);
         return true;
       }
 
       case ghidra::CPUI_RETURN: {
         SymVal target = coerce_sv(read_vn(s, cinsn, op.inputs[0], ir), sess_.ptr_bits_, ir);
-
-        ConcolicRetSite rs;
-        rs.ret_va = cinsn.dis.va;
-        rs.from_vpc = nk_.vpc;
+        ExplorerSession::RetSiteMeta rmeta;
         if (auto sp_after = sess_.read_reg_u64(s.st, sess_.sp_reg_name_)) {
           uint64_t sp_before = *sp_after - sess_.ptr_bytes_;
-          rs.rsp_at_ret = sp_before;
+          rmeta.rsp_at_ret = sp_before;
           if (sess_.opts_.fresh_stack) {
-            rs.stack_top_delta = static_cast<int64_t>(sp_before - sess_.opts_.stack_top);
+            rmeta.stack_top_delta = static_cast<int64_t>(sp_before - sess_.opts_.stack_top);
           }
         }
-        if (target.cval) {
-          VA tva = target.cval->getZExtValue();
-          rs.target_va = tva;
-          if (tva == sess_.opts_.sentinel_va) {
-            rs.outcome = "vm_exit_sentinel";
-          } else if (sess_.overlay_.is_mapped(tva, 1)) {
-            rs.outcome = "internal_ret";
-          } else {
-            rs.outcome = "unmapped";
-          }
-        } else {
-          rs.outcome = "symbolic_indirect";
-          if (target.ir) {
-            std::string prev;
-            llvm::raw_string_ostream rso(prev);
-            target.ir->print(rso);
-            rso.flush();
-            while (!prev.empty() && prev.front() == ' ')
-              prev.erase(prev.begin());
-            if (prev.size() > 160) prev.resize(160);
-            rs.target_expr_preview = std::move(prev);
-          }
-        }
-        sess_.rep_.ret_sites.push_back(std::move(rs));
-
-        if (target.cval && target.cval->getZExtValue() == sess_.opts_.sentinel_va) {
-          ++sess_.rep_.vm_exits;
-          ir.CreateRet(sess_.load_reg_arg(s, sess_.ret_reg_name_.c_str(), ir));
-        } else if (!target.cval) {
-          sess_.handle_control_transfer(s, target, /*is_call=*/false, nk_, ir);
-        } else {
-          VA ret_tgt = target.cval->getZExtValue();
-          if (!s.st.call_stack.empty()) {
-            if (s.st.call_stack.back().ret_va == ret_tgt) {
-              s.st.call_stack.pop_back();
-            } else {
-              for (size_t i = s.st.call_stack.size(); i-- > 0;) {
-                if (s.st.call_stack[i].ret_va == ret_tgt) {
-                  s.st.call_stack.resize(i);
-                  break;
-                }
-              }
-            }
-          }
-          sess_.handle_control_transfer(s, target, /*is_call=*/false, nk_, ir);
-        }
+        sess_.handle_control_transfer(s, target, ExplorerSession::IndirectXferKind::Ret, nk_, ir, rmeta);
         return true;
       }
 
@@ -2347,6 +2299,10 @@ void ExplorerSession::emit_node(const NodeKey& nk) {
   } reemit_guard{reemit_prev_outgoing_, reemit_prev_outgoing_};
   reemit_prev_outgoing_ = &prev_outgoing;
 
+  live_ret_sites_.erase(std::remove_if(live_ret_sites_.begin(), live_ret_sites_.end(),
+                                       [&](const LiveRetSiteRecord& rec) { return rec.from_nk == nk; }),
+                        live_ret_sites_.end());
+
   // Clear previous instructions on `dst_bb` first so its terminator drops any references to
   // intra-node fork blocks before those fork blocks are erased from the function.
   if (auto sit = indirect_sites_.find(dst_bb->getName().str()); sit != indirect_sites_.end()) {
@@ -2382,10 +2338,10 @@ void ExplorerSession::emit_node(const NodeKey& nk) {
   }
 
   const CachedBlock& blk = get_or_lift_block(nk.addr);
-  auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   if (!blk.valid || blk.insns.empty()) {
     llvm::IRBuilder<> ir(dst_bb);
-    ir.CreateRet(llvm::ConstantInt::get(iptr_ty, static_cast<uint64_t>(-1)));
+    emit_unexplored_terminator(nk.addr, ir);
+    rep_.unresolved_sites.push_back(ConcolicUnresolvedSite{nk.addr, nk.vpc, "invalid_block"});
     return;
   }
 
