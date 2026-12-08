@@ -8,7 +8,7 @@ Markdown documentation lives under `docs/`:
 
 Agent config & usage guides stay in their standard discovery locations:
 - [AGENTS.md](AGENTS.md) — Repository rules and invariants.
-- [skills/karyo/SKILL.md](skills/karyo/SKILL.md) — Agent-facing usage skill for the Karyo OOP Python API and CLI (keep in sync whenever public API changes, enforced by git commit hook).
+- [skills/karyo/SKILL.md](skills/karyo/SKILL.md) — Agent-facing usage skill for the Karyo OOP Python API (keep in sync whenever public API changes, enforced by git commit hook).
 
 ## Development Workflow Rules
 1. **Check the spec first:** Every new subsystem or public API must align with `docs/spec/SPEC.md`. If design realities force a change, update `docs/spec/SPEC.md` in the same commit.

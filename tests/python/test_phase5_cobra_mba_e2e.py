@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-import json
 import struct
 from pathlib import Path
 
 import karyo
 from karyo import InputCase, passes
-from karyo.cli import main as cli_main
 from test_phase4_vm_devirt_e2e import build_pe64_three_sections
 
 
-def test_cobra_standalone_expression_api_and_cli_tool_call(capsys) -> None:
+def test_cobra_standalone_expression_api() -> None:
     # 1. Direct Python API on Remus Stealer's 16-bit mixed-product MBA
     res = karyo.cobra_simplify(
         "((x | 23696) * (x & 23696)) + (((x & 23696) ^ 23696) * (x & 41839))",
@@ -24,26 +22,16 @@ def test_cobra_standalone_expression_api_and_cli_tool_call(capsys) -> None:
     assert "23696" in res.output_expr
     assert "41839" not in res.output_expr
 
-    # 2. CLI `karyo cobra-simplify --expr ...` JSON tool call
-    rc = cli_main(
-        [
-            "cobra-simplify",
-            "--expr",
-            "((a^b)&c) | ((a&b)^c)",
-            "--bitwidth",
-            "32",
-        ]
-    )
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["simplified"] is True
-    assert payload["verified"] is True
-    assert payload["z3_proven"] is True
-    assert payload["spot_checked"] is True
-    assert set(payload["active_variables"]) == {"a", "b", "c"}
+    # 2. Standalone 32-bit multi-variable MBA expression
+    res2 = karyo.cobra_simplify("((a^b)&c) | ((a&b)^c)", bitwidth=32, verify_z3=True)
+    assert res2.simplified is True
+    assert res2.verified is True
+    assert res2.z3_proven is True
+    assert res2.spot_checked is True
+    assert set(res2.active_variables) == {"a", "b", "c"}
 
 
-def test_cobra_expression_fail_closed_on_z3_timeout_and_spot_check_flag(capsys) -> None:
+def test_cobra_expression_fail_closed_on_z3_timeout_and_spot_check_flag() -> None:
     # 1. Provable linear MBA: spot_checked, z3_proven, verified, simplified are all True
     provable = karyo.cobra_simplify("(x ^ y) + 2 * (x & y)", bitwidth=64, verify_z3=True)
     assert provable.simplified is True
@@ -73,23 +61,14 @@ def test_cobra_expression_fail_closed_on_z3_timeout_and_spot_check_flag(capsys) 
     assert timed_out.verified is False
     assert timed_out.simplified is False
 
-    # 4. CLI on the same timed-out expression must also fail closed with exit code 2
-    rc = cli_main(["cobra-simplify", f"--expr={quad_mixed}", "--bitwidth", "64"])
-    assert rc == 2
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["spot_checked"] is True
-    assert payload["z3_proven"] is False
-    assert payload["verified"] is False
-    assert payload["simplified"] is False
-
 
 def test_remus_style_mixed_product_mba_wstring_decryptor_deobf_and_verify(
-    tmp_path: Path, capsys
+    tmp_path: Path,
 ) -> None:
     """End-to-end test reproducing Remus Stealer's `0x140008EA0` mixed-product MBA wide-string
     decryption loop (`(uint16_t)(((i|0x5C90)*(i&0x5C90) + ((i&0x5C90)^0x5C90)*(i&0xA36F)) ^ enc[i-1])`),
     simplifying it via `passes.CoBRAMBA`, proving equivalence with Z3 & relocated-PE `verify_by_emulation`,
-    and exercising `karyo cobra-simplify --workspace ... --va ...`.
+    and exercising `ir.cobra_simplify(verify_z3=True)` directly.
     """
     plaintext = "\\BaseNamedObjects\\\x00"
     enc_words = []
@@ -191,16 +170,19 @@ def test_remus_style_mixed_product_mba_wstring_decryptor_deobf_and_verify(
     )
     assert emu.snapshots[0x60020000].decode("utf-16le") == plaintext
 
-    # 2. Test CLI `karyo cobra-simplify --workspace ... --va ...` on a fresh workspace
-    ws_cli = tmp_path / "remus_cli.karyo"
-    karyo.create(exe_path, ws_cli)
-    capsys.readouterr()
-    # Dynamic-length loop yields Z3 `unknown`, so default fail-closed gate rejects without `--allow-unknown`
-    rc_closed = cli_main(["cobra-simplify", "--workspace", str(ws_cli), "--va", "0x140001000"])
-    assert rc_closed == 2
-    capsys.readouterr()
-    rc = cli_main(["cobra-simplify", "--workspace", str(ws_cli), "--va", "0x140001000", "--allow-unknown"])
-    assert rc == 0
-    cli_out = json.loads(capsys.readouterr().out)
-    assert cli_out["simplified_roots"] >= 1
-    assert cli_out["after"]["insn_count"] < cli_out["before"]["insn_count"]
+    # 2. Test direct `ir.cobra_simplify(verify_z3=True)` workflow on a fresh workspace
+    ws_api = tmp_path / "remus_api.karyo"
+    api_proj = karyo.create(exe_path, ws_api)
+    api_fn = api_proj.func(0x140001000)
+    with api_proj.experiment("cobra_direct") as exp:
+        base_ir = api_fn.lift(opt_pipeline=passes.CLEAN_LIFT_PIPELINE)
+        before_insns = base_ir.metrics.insn_count
+        work_ir = karyo.module_from_bitcode(base_ir.bitcode, arch=api_proj.arch, entry_va=api_fn.va)
+        roots = work_ir.cobra_simplify(verify_z3=True)
+        work_ir.run_passes("instcombine<max-iterations=4>,simplifycfg,dce")
+        proof = karyo.z3.verify_equiv(base_ir, work_ir, overlay=api_fn.overlay)
+        assert proof.status != "counterexample_found"
+        assert roots >= 1
+        assert work_ir.metrics.insn_count < before_insns
+        api_fn.replace_ir(work_ir)
+        exp.commit("CoBRA simplified via direct API")

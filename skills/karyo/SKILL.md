@@ -1,6 +1,6 @@
 ---
 name: karyo
-description: Headless Windows PE (x86/x86-64) reverse engineering and deobfuscation using the Karyo OOP Python API and CLI. Use when analyzing, triaging, lifting to LLVM IR, folding constant overlays, experimenting with deobfuscation passes, compiling Windows COFF object files, and performing composable VM analysis and concolic devirtualization.
+description: Headless Windows PE (x86/x86-64) reverse engineering and deobfuscation using the Karyo OOP Python API. Use when analyzing, triaging, lifting to LLVM IR, folding constant overlays, experimenting with deobfuscation passes, compiling Windows COFF object files, and performing composable VM analysis and concolic devirtualization.
 ---
 
 # Karyo Agent Playbook
@@ -24,20 +24,13 @@ Prefer running Karyo inside Docker so LLVM 19, LIEF, Zydis, Unicorn, Z3, and SLE
    ```
 2. **Always bind-mount your host case directory to `/work`** and pass `--user "$(id -u):$(id -g)"` so `target.karyo/` (the SQLite DB + content-addressed objects), scripts, and patched PEs persist on the host across ephemeral `docker run --rm` calls:
    ```bash
-   # CLI commands (`karyo` and `karyo-cli` are on PATH; PYTHONPATH is preconfigured)
-   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
-     karyo init /work/sample.exe /work/sample.karyo
-
-   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
-     karyo triage /work/sample.karyo --limit 10
-
    # Python scripts (write your script to the mounted host directory and execute it)
    docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
      python3 /work/solve.py
 
-   # Quick inline Python snippet (re-opens the persisted /work/sample.karyo DB)
+   # Quick inline Python snippet (create or re-open the persisted /work/sample.karyo DB)
    docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
-     python3 -c 'import karyo; p = karyo.open("/work/sample.karyo"); print(p.triage(5))'
+     python3 -c 'import karyo; p = karyo.create("/work/sample.exe", "/work/sample.karyo"); print(p.triage(5))'
    ```
    > **Tip for agents:** Keep one persistent `/work/<sample>.karyo` directory across turns. Subsequent `docker run --rm` calls simply `karyo.open("/work/<sample>.karyo")` to resume experiments, overlays, and lifted IR without re-initializing or re-lifting.
 
@@ -323,27 +316,7 @@ with proj.experiment("custom_abi_fn") as exp:
 proj.patch_binary("sample_deobf.exe", functions=[fn_custom], use_raw_state_shim=True)
 ```
 
-## 3. CLI Quick Reference
-
-Both `python3 -m karyo` and native `karyo-cli` share the same JSON output schema and core flags (`--limit`, `--passes`, `--count`, `--raw-shim`).
-
-```bash
-PYTHONPATH=build/python:python python3 -m karyo init sample.exe sample.karyo
-PYTHONPATH=build/python:python python3 -m karyo triage sample.karyo --limit 10
-PYTHONPATH=build/python:python python3 -m karyo disasm sample.karyo 0x140001000 --count 32
-PYTHONPATH=build/python:python python3 -m karyo cfg sample.karyo 0x140001000
-PYTHONPATH=build/python:python python3 -m karyo lift sample.karyo 0x140001000 --passes mem2reg,stack_promote,sroa,path_specialize,mba_simplify,default\<O2\>
-PYTHONPATH=build/python:python python3 -m karyo compile sample.karyo 0x140001000 out.obj
-PYTHONPATH=build/python:python python3 -m karyo patch sample.karyo sample_clean.exe 0x140001000  # add --raw-shim for raw-state ABI functions
-PYTHONPATH=build/python:python python3 -m karyo verify-equiv sample.karyo 0x140001000 HEAD~1 HEAD
-PYTHONPATH=build/python:python python3 -m karyo resolve-cfg sample.karyo 0x140001000
-PYTHONPATH=build/python:python python3 -m karyo verify-emu sample.karyo 0x140001000 --arg-str RtlAllocateHeap --arg-str CreateFileW
-PYTHONPATH=build/python:python python3 -m karyo cobra-simplify --expr "((x|23696)*(x&23696)) + (((x&23696)^23696)*(x&41839))" --bitwidth 16
-PYTHONPATH=build/python:python python3 -m karyo cobra-simplify --workspace sample.karyo --va 0x140008EA0
-PYTHONPATH=build/python:python python3 -m karyo diff-test sample.karyo 0x140001000 sample_clean.exe
-```
-
-## 4. Built-in LLVM & Karyo Passes (`karyo.passes`)
+## 3. Built-in LLVM & Karyo Passes (`karyo.passes`)
 - `passes.OverlayFold` (`"overlay_fold"`): Folds `addrspace(1)` target-memory loads from constant `OverlayMap` addresses into `ConstantInt`s.
 - `passes.StackPromote` (`"stack_promote"`): Promotes constant-offset `RSP`/`ESP` (`karyo_stack`) accesses (including `and esp/rsp, -align` aligned-frame prologues) from `addrspace(1)` to `addrspace(0)` GEPs so `SROA` + `mem2reg` lift stack spills and `push`/`pop` junk into SSA registers.
 - `ir.promote_memory_arena(base_va, size, name="karyo_arena", zero_init=False, assume_isolated=False)`: Promotes arbitrary `[base_va, base_va + size)` memory arenas (`%vmctx`, `%karyo_cstack`) into `addrspace(0)` allocas so `SROA` scalarizes virtual registers and stack slots; fails closed on unpromoted aliasing `addrspace(1)` accesses unless `assume_isolated=True` (legacy `promote_vm_context` removed).

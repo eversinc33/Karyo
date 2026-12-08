@@ -50,7 +50,7 @@ def test_annotated_text_find_is_allowed(tmp_path: Path) -> None:
 
 def test_text_match_outside_core_is_allowed(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _stage(repo, "src/cli_main.cpp", '  return text.find("rsp, rax") != std::string::npos;\n')
+    _stage(repo, "src/workspace.cpp", '  return text.find("rsp, rax") != std::string::npos;\n')
     assert _check(repo, "diff").returncode == 0
 
 

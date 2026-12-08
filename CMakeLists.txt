@@ -228,13 +228,6 @@ add_library(karyo_core INTERFACE)
 target_link_libraries(karyo_core INTERFACE karyo_project)
 
 # ---------------------------------------------------------------------------
-# Native CLI: karyo-cli
-# ---------------------------------------------------------------------------
-add_executable(karyo-cli src/cli_main.cpp)
-target_compile_options(karyo-cli PRIVATE ${KARYO_SANITIZER_COMPILE_FLAGS})
-target_link_libraries(karyo-cli PRIVATE karyo_core)
-
-# ---------------------------------------------------------------------------
 # Developer tools (devtools/)
 # ---------------------------------------------------------------------------
 option(KARYO_BUILD_DEVTOOLS "Build developer fuzzing and analysis tools" ON)

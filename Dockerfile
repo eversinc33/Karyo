@@ -56,16 +56,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-unicorn \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /opt/karyo/build/karyo-cli /usr/local/bin/karyo-cli
 COPY --from=builder /opt/karyo/build/python /opt/karyo/build/python
 COPY --from=builder /opt/karyo/python /opt/karyo/python
 COPY --from=builder /opt/karyo/third_party/sleigh/specs /opt/karyo/third_party/sleigh/specs
 COPY --from=builder /opt/karyo/examples /opt/karyo/examples
 COPY --from=builder /opt/karyo/tests/python /opt/karyo/tests/python
 COPY --from=builder /opt/karyo/pyproject.toml /opt/karyo/pyproject.toml
-
-RUN printf '#!/bin/sh\nexec python3 -m karyo "$@"\n' > /usr/local/bin/karyo \
-    && chmod 0755 /usr/local/bin/karyo
 
 ENV PYTHONPATH="/opt/karyo/build/python:/opt/karyo/python"
 ENV PATH="/usr/local/bin:${PATH}"
@@ -74,4 +70,4 @@ ENV PATH="/usr/local/bin:${PATH}"
 # and transactional *.karyo SQLite workspaces persist across ephemeral runs.
 WORKDIR /work
 
-CMD ["python3", "-m", "karyo", "--help"]
+CMD ["python3"]

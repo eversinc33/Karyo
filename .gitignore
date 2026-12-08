@@ -28,3 +28,4 @@ examples/**/*.exes
 examples/**/*.exe
 examples/**/*.o
 build-asan/
+work/

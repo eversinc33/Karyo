@@ -1,12 +1,9 @@
 """Phase 3 E2E tests: Z3 equivalence proof gate in Experiments, OpaquePredicatePass,
-interleaved indirect-jump CFG recovery, PE patching of recovered switch tables, and CLI."""
+interleaved indirect-jump CFG recovery, and PE patching of recovered switch tables."""
 
 from __future__ import annotations
 
-import json
 import struct
-import subprocess
-import sys
 from pathlib import Path
 
 import unicorn.x86_const as x86
@@ -16,10 +13,10 @@ from karyo import passes
 from test_phase2_patching_e2e import build_pe64, emulate_pe64_call
 
 
-def test_experiment_z3_proof_gate_and_cli_verify_equiv(tmp_path: Path) -> None:
+def test_experiment_z3_proof_gate_and_verify_equiv(tmp_path: Path) -> None:
     """Combines OLLVM number-theoretic opaque predicate `((rcx * (rcx + 1)) & 1) != 0`
-    with linear MBA `(rcx ^ rdx) + 2*(rcx & rdx)`, proves bit-exact equivalence via Z3,
-    verifies CLI `verify-equiv`, patches PE, and executes under Unicorn."""
+    with linear MBA `(rcx ^ rdx) + 2*(rcx & rdx)`, proves bit-exact equivalence via Z3
+    across saved commits, patches PE, and executes under Unicorn."""
     # 0x140001000:
     #   lea rax, [rcx + 1]        (48 8d 41 01)
     #   imul rax, rcx             (48 0f af c1)
@@ -78,16 +75,13 @@ def test_experiment_z3_proof_gate_and_cli_verify_equiv(tmp_path: Path) -> None:
         assert proof.fuzz_passed is True
         clean_commit = exp.commit(f"Verified deobfuscation ({proof.status})")
 
-    # Verify CLI `verify-equiv` between baseline commit and clean commit
-    cli_res = subprocess.run(
-        [sys.executable, "-m", "karyo", "verify-equiv", str(ws_dir), "0x140001000", base_commit, clean_commit],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    cli_proof = json.loads(cli_res.stdout)
-    assert cli_proof["equivalent"] is True
-    assert cli_proof["status"] == "z3_proven"
+    # Verify Z3 equivalence between baseline commit and clean commit via Python API
+    ir_base = fn.load_ir(base_commit)
+    ir_clean = fn.load_ir(clean_commit)
+    assert ir_base is not None and ir_clean is not None
+    api_proof = karyo.z3.verify_equiv(ir_base, ir_clean, overlay=fn.overlay)
+    assert api_proof.equivalent is True
+    assert api_proof.status == "z3_proven"
 
     # Patch PE and verify Unicorn execution
     proj.patch_binary(patched_exe, [fn])

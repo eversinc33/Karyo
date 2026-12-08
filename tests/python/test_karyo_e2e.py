@@ -1,12 +1,11 @@
-"""End-to-end tests for Karyo OOP Python API, experiments, LLVM lifting, COFF emission, and CLI."""
+"""End-to-end tests for Karyo OOP Python API, experiments, LLVM lifting, and COFF emission."""
 
 from __future__ import annotations
 
-import json
 import struct
-import subprocess
-import sys
 from pathlib import Path
+
+import pytest
 
 import karyo
 from karyo import passes
@@ -152,137 +151,6 @@ def test_oop_deobfuscation_experiments_and_coff(tmp_path: Path) -> None:
     assert struct.unpack_from("<H", coff, 0)[0] == 0x8664  # IMAGE_FILE_MACHINE_AMD64
 
 
-def test_python_cli_json(tmp_path: Path) -> None:
-    code = bytes([0x48, 0x8D, 0x41, 0x01, 0xC3])  # lea rax, [rcx+1]; ret
-    pe_path = tmp_path / "tiny.exe"
-    pe_path.write_bytes(build_synthetic_pe64(code, b"\x00" * 16))
-    ws_dir = tmp_path / "tiny.karyo"
-
-    res = subprocess.run(
-        [sys.executable, "-m", "karyo", "init", str(pe_path), str(ws_dir)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    info = json.loads(res.stdout)
-    assert info["arch"] == "x86_64"
-    assert info["functions"] == 1
-
-    res_triage = subprocess.run(
-        [sys.executable, "-m", "karyo", "triage", str(ws_dir)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    rows = json.loads(res_triage.stdout)
-    assert len(rows) == 1
-    assert rows[0]["va"] == "0x140001000"
-
-
-def test_cpp_and_python_cli_schema_parity(tmp_path: Path) -> None:
-    """Verify karyo-cli (C++) and python -m karyo emit identical JSON keys across commands."""
-    cli_bin = Path(__file__).resolve().parents[2] / "build" / "karyo-cli"
-    assert cli_bin.exists(), f"Missing {cli_bin}"
-
-    code = bytes([0x48, 0x8D, 0x41, 0x01, 0xC3])  # lea rax, [rcx+1]; ret
-    pe_path = tmp_path / "parity.exe"
-    pe_path.write_bytes(build_synthetic_pe64(code, b"\x00" * 16))
-    ws_py = tmp_path / "py.karyo"
-    ws_cpp = tmp_path / "cpp.karyo"
-
-    py_init = json.loads(
-        subprocess.run(
-            [sys.executable, "-m", "karyo", "init", str(pe_path), str(ws_py)],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    )
-    cpp_init = json.loads(
-        subprocess.run(
-            [str(cli_bin), "init", str(pe_path), str(ws_cpp)],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    )
-    assert set(py_init.keys()) == set(cpp_init.keys())
-
-    py_triage = json.loads(
-        subprocess.run(
-            [sys.executable, "-m", "karyo", "triage", str(ws_py), "--limit", "5"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    )
-    cpp_triage = json.loads(
-        subprocess.run(
-            [str(cli_bin), "triage", str(ws_cpp), "--limit", "5"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    )
-    assert set(py_triage[0].keys()) == set(cpp_triage[0].keys())
-
-    py_cfg = json.loads(
-        subprocess.run(
-            [sys.executable, "-m", "karyo", "cfg", str(ws_py), "0x140001000"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    )
-    cpp_cfg = json.loads(
-        subprocess.run(
-            [str(cli_bin), "cfg", str(ws_cpp), "0x140001000"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    )
-    assert set(py_cfg.keys()) == set(cpp_cfg.keys())
-    assert set(py_cfg["blocks"][0].keys()) == set(cpp_cfg["blocks"][0].keys())
-
-    py_comp = json.loads(
-        subprocess.run(
-            [sys.executable, "-m", "karyo", "compile", str(ws_py), "0x140001000", str(tmp_path / "py.obj")],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    )
-    cpp_comp = json.loads(
-        subprocess.run(
-            [str(cli_bin), "compile", str(ws_cpp), "0x140001000", str(tmp_path / "cpp.obj")],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    )
-    assert set(py_comp.keys()) == set(cpp_comp.keys())
-
-    py_patch = json.loads(
-        subprocess.run(
-            [sys.executable, "-m", "karyo", "patch", str(ws_py), str(tmp_path / "py.exe"), "0x140001000"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    )
-    cpp_patch = json.loads(
-        subprocess.run(
-            [str(cli_bin), "patch", str(ws_cpp), str(tmp_path / "cpp.exe"), "0x140001000"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    )
-    assert set(py_patch.keys()) == set(cpp_patch.keys())
-    assert set(py_patch["functions"][0].keys()) == set(cpp_patch["functions"][0].keys())
-
-
 def test_native_llvm_newpm_nested_pipeline(tmp_path: Path) -> None:
     """Karyo PassInfoMixin passes compose inside explicit LLVM NewPM module/function syntax."""
     code = bytes([0x48, 0x8D, 0x41, 0x05, 0xC3])  # lea rax, [rcx+5]; ret
@@ -294,11 +162,8 @@ def test_native_llvm_newpm_nested_pipeline(tmp_path: Path) -> None:
     assert "add i64 %rcx, 5" in ir.text
 
 
-def test_native_cli_patch_raw_shim(tmp_path: Path) -> None:
-    """Verify native karyo-cli `patch --raw-shim` wraps raw-state IR with GPR-preserving ABI shim."""
-    cli_bin = Path(__file__).resolve().parents[2] / "build" / "karyo-cli"
-    assert cli_bin.exists(), f"Missing {cli_bin}"
-
+def test_patch_raw_shim(tmp_path: Path) -> None:
+    """Verify `patch_binary(..., use_raw_state_shim=True)` wraps raw-state IR with GPR-preserving ABI shim."""
     code = bytes([0x48, 0x8D, 0x41, 0x05, 0xC3])  # lea rax, [rcx+5]; ret
     pe_path = tmp_path / "raw_shim.exe"
     pe_path.write_bytes(build_synthetic_pe64(code, b"\x00" * 16))
@@ -311,22 +176,12 @@ def test_native_cli_patch_raw_shim(tmp_path: Path) -> None:
         assert "karyo.raw_state_abi" in raw_ir.text
         exp.commit("raw_abi")
 
-    # Without --raw-shim, Project::patch_binary fails closed on raw_state_abi IR.
-    proc_no_shim = subprocess.run(
-        [str(cli_bin), "patch", str(ws_path), str(tmp_path / "no_shim.exe"), "0x140001000"],
-        capture_output=True,
-        text=True,
-    )
-    assert proc_no_shim.returncode != 0
+    # Without use_raw_state_shim=True, Project::patch_binary fails closed on raw_state_abi IR.
+    with pytest.raises(RuntimeError):
+        proj.patch_binary(tmp_path / "no_shim.exe", [0x140001000])
 
-    proc = subprocess.run(
-        [str(cli_bin), "patch", str(ws_path), str(out_exe), "--raw-shim", "0x140001000"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    payload = json.loads(proc.stdout)
-    assert len(payload["functions"]) == 1
+    rep = proj.patch_binary(out_exe, [0x140001000], use_raw_state_shim=True)
+    assert len(rep.functions) == 1
     assert out_exe.exists()
 
     patched_proj = karyo.create(out_exe, tmp_path / "patched_ws", discover_functions=False)
