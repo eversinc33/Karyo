@@ -117,6 +117,7 @@ ConcolicReport ExplorerSession::run(std::shared_ptr<ConcolicSession> self_sess) 
   }
   out_fn_ = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, fname_, *mod_);
   out_fn_->addFnAttr("no-stack-arg-probe");
+  out_fn_->addFnAttr(intrinsics::kAttrEntryFunc);
   if (arch_ == Arch::X86_64) {
     out_fn_->getArg(0)->setName("rcx");
     out_fn_->getArg(1)->setName("rdx");

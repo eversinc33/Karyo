@@ -140,6 +140,7 @@ add_library(karyo_passes STATIC
   src/passes/scalarize_allocas.cpp
   src/passes/ir_cleanup_passes.cpp
   src/passes/indirect_branch_pass.cpp
+  src/passes/opaque_predicate_pass.cpp
   src/passes/cfg_rewrite.cpp
   src/ir_verbs.cpp
   src/cobra_mba.cpp

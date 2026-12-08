@@ -260,7 +260,7 @@ f:
 )",
                                                     karyo::Arch::X86_64);
   ASSERT_NE(mod_undef_cmp, nullptr);
-  uint32_t folded_undef = karyo::Z3Engine::fold_opaque_predicates(mod_undef_cmp->module(), mod_undef_cmp->arch());
+  uint32_t folded_undef = karyo::passes::fold_opaque_predicates(mod_undef_cmp->module(), mod_undef_cmp->arch());
   EXPECT_EQ(folded_undef, 0u) << mod_undef_cmp->to_ir_string();
 
   // Branch depending on `poison` must NOT fold even if bitvector algebra would collapse it.
@@ -278,7 +278,7 @@ f:
 )",
                                                      karyo::Arch::X86_64);
   ASSERT_NE(mod_poison_cmp, nullptr);
-  uint32_t folded_poison = karyo::Z3Engine::fold_opaque_predicates(mod_poison_cmp->module(), mod_poison_cmp->arch());
+  uint32_t folded_poison = karyo::passes::fold_opaque_predicates(mod_poison_cmp->module(), mod_poison_cmp->arch());
   EXPECT_EQ(folded_poison, 0u) << mod_poison_cmp->to_ir_string();
 }
 
@@ -591,7 +591,7 @@ TEST(Phase3Z3Test, FoldOpaquePredicatesRejectsUBDivRemAndOversizedShifts) {
   auto check_no_fold = [](const char* ir) {
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr) << ir;
-    uint32_t folded = karyo::Z3Engine::fold_opaque_predicates(mod->module(), mod->arch());
+    uint32_t folded = karyo::passes::fold_opaque_predicates(mod->module(), mod->arch());
     EXPECT_EQ(folded, 0u) << mod->to_ir_string();
   };
 
@@ -703,7 +703,7 @@ zero_bb:
 )",
                                                   karyo::Arch::X86_64);
   ASSERT_NE(mod_guarded, nullptr);
-  uint32_t folded_guarded = karyo::Z3Engine::fold_opaque_predicates(mod_guarded->module(), mod_guarded->arch());
+  uint32_t folded_guarded = karyo::passes::fold_opaque_predicates(mod_guarded->module(), mod_guarded->arch());
   EXPECT_EQ(folded_guarded, 1u) << mod_guarded->to_ir_string();
 }
 
@@ -923,7 +923,7 @@ f:
 )",
                                                 karyo::Arch::X86_64);
   ASSERT_NE(mod_store, nullptr);
-  EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(mod_store->module(), mod_store->arch(), &ov), 0u)
+  EXPECT_EQ(karyo::passes::fold_opaque_predicates(mod_store->module(), mod_store->arch(), &ov), 0u)
       << mod_store->to_ir_string();
 
   // Symbolic store before load: must NOT fold to initial constant.
@@ -943,7 +943,7 @@ f:
 )",
                                                     karyo::Arch::X86_64);
   ASSERT_NE(mod_sym_store, nullptr);
-  EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(mod_sym_store->module(), mod_sym_store->arch(), &ov), 0u)
+  EXPECT_EQ(karyo::passes::fold_opaque_predicates(mod_sym_store->module(), mod_sym_store->arch(), &ov), 0u)
       << mod_sym_store->to_ir_string();
 
   // Volatile load from Constant overlay: must NOT fold.
@@ -961,7 +961,7 @@ f:
 )",
                                                    karyo::Arch::X86_64);
   ASSERT_NE(mod_volatile, nullptr);
-  EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(mod_volatile->module(), mod_volatile->arch(), &ov), 0u)
+  EXPECT_EQ(karyo::passes::fold_opaque_predicates(mod_volatile->module(), mod_volatile->arch(), &ov), 0u)
       << mod_volatile->to_ir_string();
 
   // Positive control: unmodified non-volatile load from Constant overlay MUST still fold.
@@ -979,7 +979,7 @@ f:
 )",
                                                 karyo::Arch::X86_64);
   ASSERT_NE(mod_clean, nullptr);
-  EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(mod_clean->module(), mod_clean->arch(), &ov), 1u)
+  EXPECT_EQ(karyo::passes::fold_opaque_predicates(mod_clean->module(), mod_clean->arch(), &ov), 1u)
       << mod_clean->to_ir_string();
 }
 
@@ -1214,7 +1214,7 @@ TEST(Phase3Z3Test, FoldOpaquePredicatesDoesNotFoldFPOrVectorOps) {
   auto check_no_fold = [](const char* ir) {
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr) << ir;
-    uint32_t folded = karyo::Z3Engine::fold_opaque_predicates(mod->module(), mod->arch());
+    uint32_t folded = karyo::passes::fold_opaque_predicates(mod->module(), mod->arch());
     EXPECT_EQ(folded, 0u) << mod->to_ir_string();
   };
 
@@ -1982,13 +1982,11 @@ exit:
 )";
   {
     auto m0 = make_mod(const_loop_ir);
-    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(m0->module(), m0->arch(), nullptr, 1000, /*max_loop_iters=*/0),
-              0u)
+    EXPECT_EQ(karyo::passes::fold_opaque_predicates(m0->module(), m0->arch(), nullptr, 1000, /*max_loop_iters=*/0), 0u)
         << m0->to_ir_string();
 
     auto m1 = make_mod(const_loop_ir);
-    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(m1->module(), m1->arch(), nullptr, 1000, /*max_loop_iters=*/1),
-              1u)
+    EXPECT_EQ(karyo::passes::fold_opaque_predicates(m1->module(), m1->arch(), nullptr, 1000, /*max_loop_iters=*/1), 1u)
         << m1->to_ir_string();
   }
 
@@ -2016,18 +2014,15 @@ exit:
 )";
   {
     auto m0 = make_mod(cyclic3_ir);
-    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(m0->module(), m0->arch(), nullptr, 1000, /*max_loop_iters=*/0),
-              0u)
+    EXPECT_EQ(karyo::passes::fold_opaque_predicates(m0->module(), m0->arch(), nullptr, 1000, /*max_loop_iters=*/0), 0u)
         << m0->to_ir_string();
 
     auto m1 = make_mod(cyclic3_ir);
-    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(m1->module(), m1->arch(), nullptr, 1000, /*max_loop_iters=*/1),
-              0u)
+    EXPECT_EQ(karyo::passes::fold_opaque_predicates(m1->module(), m1->arch(), nullptr, 1000, /*max_loop_iters=*/1), 0u)
         << m1->to_ir_string();
 
     auto m2 = make_mod(cyclic3_ir);
-    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(m2->module(), m2->arch(), nullptr, 1000, /*max_loop_iters=*/2),
-              1u)
+    EXPECT_EQ(karyo::passes::fold_opaque_predicates(m2->module(), m2->arch(), nullptr, 1000, /*max_loop_iters=*/2), 1u)
         << m2->to_ir_string();
   }
 
@@ -2052,8 +2047,7 @@ exit:
 )";
   {
     auto mu = make_mod(unbounded_ir);
-    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(mu->module(), mu->arch(), nullptr, 1000, /*max_loop_iters=*/4),
-              0u)
+    EXPECT_EQ(karyo::passes::fold_opaque_predicates(mu->module(), mu->arch(), nullptr, 1000, /*max_loop_iters=*/4), 0u)
         << mu->to_ir_string();
   }
 
@@ -2079,8 +2073,7 @@ exit:
 )";
   {
     auto md = make_mod(diamond_ir);
-    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(md->module(), md->arch(), nullptr, 1000, /*max_loop_iters=*/0),
-              1u)
+    EXPECT_EQ(karyo::passes::fold_opaque_predicates(md->module(), md->arch(), nullptr, 1000, /*max_loop_iters=*/0), 1u)
         << md->to_ir_string();
   }
 }
@@ -2511,7 +2504,7 @@ TEST(Phase3Z3Test, TranslatorAndOpaquePredicateBehavioralParityCorpus) {
     }
 
     // 2. Evaluate via fold_opaque_predicates (eval_cone)
-    uint32_t folded = karyo::Z3Engine::fold_opaque_predicates(mod_br->module(), mod_br->arch());
+    uint32_t folded = karyo::passes::fold_opaque_predicates(mod_br->module(), mod_br->arch());
     ExpectedTruth opaque_truth = ExpectedTruth::NotProvable;
     if (folded == 1u) {
       const llvm::Function* F = mod_br->module().getFunction("f");
@@ -3072,7 +3065,7 @@ f:
 )",
                                             karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr);
-    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(mod->module(), mod->arch()), 0u);
+    EXPECT_EQ(karyo::passes::fold_opaque_predicates(mod->module(), mod->arch()), 0u);
   }
 
   // Positive control: `freeze` anchors `%a` so `%f ^ %f == 0` is provably AlwaysTrue.
@@ -3093,7 +3086,7 @@ f:
 )",
                                             karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr);
-    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(mod->module(), mod->arch()), 1u);
+    EXPECT_EQ(karyo::passes::fold_opaque_predicates(mod->module(), mod->arch()), 1u);
   }
 }
 
@@ -3291,7 +3284,7 @@ done:
     ASSERT_NE(mod, nullptr);
     std::string err;
     ASSERT_TRUE(mod->verify(&err)) << err;
-    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(mod->module(), mod->arch()), 0u);
+    EXPECT_EQ(karyo::passes::fold_opaque_predicates(mod->module(), mod->arch()), 0u);
   }
 
   // 4. resolve_indirect_branches: metadata-only (!karyo.va) across arbitrary block names, scoped
@@ -3308,7 +3301,7 @@ helper_same_va:
   ret i32 99, !karyo.va !1
 }
 
-define i32 @sub_140001000(i1 %c) {
+define i32 @custom_entry(i1 %c) #0 {
 entry_a:
   %t = select i1 %c, i64 5368713264, i64 5368713280
   call void @karyo.jump_indirect(i64 %t, i64 5368713232)
@@ -3319,6 +3312,7 @@ custom_beta:
   ret i32 22, !karyo.va !2
 }
 
+attributes #0 = { "karyo.entry_func" }
 !1 = !{i64 5368713264}
 !2 = !{i64 5368713280}
 )",
@@ -3398,6 +3392,216 @@ define i32 @f(ptr %p) {
     karyo::EquivOptions opts;
     opts.timeout_ms = 5000;
     auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::Proven);
+    EXPECT_TRUE(eq.equivalent);
+  }
+}
+
+TEST(Phase3Z3Engine, ReadOnlyOpaquePredPoisonUndefAndEntryAttr) {
+  // 1. Read-only Z3Engine::find_opaque_predicates reports decisions without mutating IR.
+  {
+    auto lm = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i64 %x) #0 {
+entry:
+  %a = and i64 %x, 1
+  %b = and i64 %x, 2
+  %s = add i64 %a, %b
+  %cmp = icmp eq i64 %s, 3
+  %x0 = xor i64 %s, %x
+  %eq = icmp eq i64 %x0, %x0
+  br i1 %eq, label %t, label %e
+t:
+  %u = select i1 %cmp, i64 1, i64 2
+  ret i64 %u
+e:
+  ret i64 99
+}
+attributes #0 = { "karyo.entry_func" }
+)",
+                                           karyo::Arch::X86_64);
+    ASSERT_NE(lm, nullptr);
+    const std::string before = lm->to_ir_string();
+    auto decisions = karyo::Z3Engine::find_opaque_predicates(lm->module(), karyo::Arch::X86_64);
+    EXPECT_EQ(lm->to_ir_string(), before);
+    EXPECT_FALSE(decisions.empty());
+  }
+
+  // 2. passes::fold_opaque_predicates cleanly handles same-target diamond branch with PHI.
+  {
+    auto lm = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i64 %x) #0 {
+entry:
+  %c = icmp eq i64 %x, %x
+  br i1 %c, label %same, label %same
+same:
+  %p = phi i64 [ 1, %entry ], [ 2, %entry ]
+  ret i64 %p
+}
+attributes #0 = { "karyo.entry_func" }
+)",
+                                           karyo::Arch::X86_64);
+    ASSERT_NE(lm, nullptr);
+    const uint32_t folded = karyo::passes::fold_opaque_predicates(lm->module(), karyo::Arch::X86_64);
+    EXPECT_EQ(folded, 1u);
+    std::string err;
+    EXPECT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 3. z3_ir_eval poison flags: unconstrained poison-producing ops fail closed; guarded ops still prove.
+  {
+    const char* poison_irs[] = {
+        R"(define i32 @f(i32 %x) { %r = add nsw i32 %x, 1
+                                   ret i32 %r })",
+        R"(define i32 @f(i32 %x) { %c = trunc i32 %x to i16
+                                   %s = zext nneg i16 %c to i32
+                                   ret i32 %s })",
+        R"(define i32 @f(i32 %x, i32 %y) { %r = or disjoint i32 %x, %y
+                                           ret i32 %r })",
+        R"(define i32 @f(i32 %x) { %r = udiv exact i32 %x, 2
+                                   ret i32 %r })",
+        R"(define i16 @f(i32 %x) { %r = trunc nuw i32 %x to i16
+                                   ret i16 %r })",
+        R"(define i16 @f(i32 %x) { %r = trunc nsw i32 %x to i16
+                                   ret i16 %r })",
+    };
+    const char* clean_irs[] = {
+        R"(define i32 @f(i32 %x) { %r = add i32 %x, 1
+                                   ret i32 %r })",
+        R"(define i32 @f(i32 %x) { %c = trunc i32 %x to i16
+                                   %s = sext i16 %c to i32
+                                   ret i32 %s })",
+        R"(define i32 @f(i32 %x, i32 %y) { %r = or i32 %x, %y
+                                           ret i32 %r })",
+        R"(define i32 @f(i32 %x) { %r = lshr i32 %x, 1
+                                   ret i32 %r })",
+        R"(define i16 @f(i32 %x) { %r = trunc i32 %x to i16
+                                   ret i16 %r })",
+        R"(define i16 @f(i32 %x) { %r = trunc i32 %x to i16
+                                   ret i16 %r })",
+    };
+    for (size_t i = 0; i < 6; ++i) {
+      auto ma = karyo::LiftedModule::from_ir(poison_irs[i], karyo::Arch::X86_64);
+      auto mb = karyo::LiftedModule::from_ir(clean_irs[i], karyo::Arch::X86_64);
+      ASSERT_NE(ma, nullptr);
+      ASSERT_NE(mb, nullptr);
+      auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb);
+      EXPECT_EQ(eq.status, karyo::EquivStatus::Unknown) << "case " << i;
+      EXPECT_FALSE(eq.equivalent) << "case " << i;
+    }
+
+    auto ga = karyo::LiftedModule::from_ir(R"(
+define i32 @f(i32 %x) {
+  %m = and i32 %x, 1
+  %r = add nuw i32 %m, 1
+  ret i32 %r
+})",
+                                           karyo::Arch::X86_64);
+    auto gb = karyo::LiftedModule::from_ir(R"(
+define i32 @f(i32 %x) {
+  %m = and i32 %x, 1
+  %r = add i32 %m, 1
+  ret i32 %r
+})",
+                                           karyo::Arch::X86_64);
+    ASSERT_NE(ga, nullptr);
+    ASSERT_NE(gb, nullptr);
+    EXPECT_EQ(karyo::Z3Engine::verify_equiv(*ga, *gb).status, karyo::EquivStatus::Proven);
+
+    auto na = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i32 %x) {
+  %m = and i32 %x, 2147483647
+  %r = zext nneg i32 %m to i64
+  ret i64 %r
+})",
+                                           karyo::Arch::X86_64);
+    auto nb = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i32 %x) {
+  %m = and i32 %x, 2147483647
+  %r = zext i32 %m to i64
+  ret i64 %r
+})",
+                                           karyo::Arch::X86_64);
+    ASSERT_NE(na, nullptr);
+    ASSERT_NE(nb, nullptr);
+    EXPECT_EQ(karyo::Z3Engine::verify_equiv(*na, *nb).status, karyo::EquivStatus::Proven);
+  }
+
+  // 4. Unfrozen undef read twice fails closed (Unknown); frozen undef proves Proven.
+  {
+    auto unfrozen = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i64 %x) {
+  %a = xor i64 %x, undef
+  %b = xor i64 %a, %a
+  ret i64 %b
+})",
+                                                 karyo::Arch::X86_64);
+    auto frozen = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i64 %x) {
+  %a = xor i64 %x, undef
+  %f = freeze i64 %a
+  %b = xor i64 %f, %f
+  ret i64 %b
+})",
+                                               karyo::Arch::X86_64);
+    auto zero = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i64 %x) {
+  ret i64 0
+})",
+                                             karyo::Arch::X86_64);
+    ASSERT_NE(unfrozen, nullptr);
+    ASSERT_NE(frozen, nullptr);
+    ASSERT_NE(zero, nullptr);
+    auto u_res = karyo::Z3Engine::verify_equiv(*unfrozen, *zero);
+    EXPECT_EQ(u_res.status, karyo::EquivStatus::Unknown);
+    EXPECT_FALSE(u_res.equivalent);
+    auto f_res = karyo::Z3Engine::verify_equiv(*frozen, *zero);
+    EXPECT_EQ(f_res.status, karyo::EquivStatus::Proven);
+    EXPECT_TRUE(f_res.equivalent);
+
+    auto mem_unfrozen = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i64 %x) {
+  %slot = alloca i64
+  %a = xor i64 %x, undef
+  store i64 %a, ptr %slot
+  %l1 = load i64, ptr %slot
+  %l2 = load i64, ptr %slot
+  %b = xor i64 %l1, %l2
+  ret i64 %b
+})",
+                                                     karyo::Arch::X86_64);
+    ASSERT_NE(mem_unfrozen, nullptr);
+    auto m_res = karyo::Z3Engine::verify_equiv(*mem_unfrozen, *zero);
+    EXPECT_EQ(m_res.status, karyo::EquivStatus::Unknown);
+    EXPECT_FALSE(m_res.equivalent);
+  }
+
+  // 5. Explicit karyo.entry_func attribute selects entry function over arbitrary helper names.
+  {
+    auto ma = karyo::LiftedModule::from_ir(R"(
+define i64 @helper_a(i64 %x) {
+  ret i64 0
+}
+define i64 @custom_target(i64 %x) #0 {
+  %r = add i64 %x, 42
+  ret i64 %r
+}
+attributes #0 = { "karyo.entry_func" }
+)",
+                                           karyo::Arch::X86_64);
+    auto mb = karyo::LiftedModule::from_ir(R"(
+define i64 @helper_b(i64 %x) {
+  ret i64 999
+}
+define i64 @other_name(i64 %x) #0 {
+  %r = add i64 %x, 42
+  ret i64 %r
+}
+attributes #0 = { "karyo.entry_func" }
+)",
+                                           karyo::Arch::X86_64);
+    ASSERT_NE(ma, nullptr);
+    ASSERT_NE(mb, nullptr);
+    auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb);
     EXPECT_EQ(eq.status, karyo::EquivStatus::Proven);
     EXPECT_TRUE(eq.equivalent);
   }

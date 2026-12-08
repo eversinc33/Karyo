@@ -57,13 +57,13 @@ const llvm::Function* find_primary_entry_func(const llvm::Module& mod) {
 
   const auto& candidates = ext_defs.empty() ? defs : ext_defs;
 
-  std::vector<const llvm::Function*> sub_matches;
+  std::vector<const llvm::Function*> entry_attr_matches;
   for (const auto* F : candidates) {
-    if (F->getName().starts_with("sub_")) {  // KARYO-ALLOW: Karyo entry symbol naming convention
-      sub_matches.push_back(F);
+    if (F->hasFnAttribute(intrinsics::kAttrEntryFunc)) {
+      entry_attr_matches.push_back(F);
     }
   }
-  if (sub_matches.size() == 1) return sub_matches[0];
+  if (entry_attr_matches.size() == 1) return entry_attr_matches[0];
 
   std::unordered_set<const llvm::Function*> called;
   for (const auto* F : defs) {
@@ -90,10 +90,6 @@ const llvm::Function* find_primary_entry_func(const llvm::Module& mod) {
 
 const llvm::Function* find_main_func(const llvm::Module& mod) {
   return find_primary_entry_func(mod);
-}
-
-llvm::Function* find_main_func_mut(llvm::Module& mod) {
-  return const_cast<llvm::Function*>(find_primary_entry_func(mod));
 }
 
 std::pair<const llvm::Function*, const llvm::Function*> select_entry_pair(const llvm::Module& mod_a,

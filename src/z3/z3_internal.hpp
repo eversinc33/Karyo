@@ -29,7 +29,6 @@ inline constexpr uint64_t kDefaultConcreteRetAddr = 0x0012FF00ULL;  // KARYO-ALL
 
 const llvm::Function* find_primary_entry_func(const llvm::Module& mod);
 const llvm::Function* find_main_func(const llvm::Module& mod);
-llvm::Function* find_main_func_mut(llvm::Module& mod);
 std::pair<const llvm::Function*, const llvm::Function*> select_entry_pair(const llvm::Module& mod_a,
                                                                           const llvm::Module& mod_b,
                                                                           std::string* err_reason);

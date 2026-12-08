@@ -15,7 +15,6 @@
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
-#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
@@ -44,13 +43,14 @@ namespace karyo {
 
 using namespace z3_detail;
 
-uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint32_t timeout_ms,
-                                          uint32_t max_loop_iters) {
-  llvm::Function* F = find_main_func_mut(mod);
-  if (!F) return 0;
+std::vector<OpaqueBranchDecision> Z3Engine::find_opaque_predicates(const llvm::Module& mod, Arch arch,
+                                                                   const OverlayMap* overlay, uint32_t timeout_ms,
+                                                                   uint32_t max_loop_iters) {
+  const llvm::Function* F = find_main_func(mod);
+  if (!F) return {};
 
   try {
-    llvm::DominatorTree DT(*F);
+    llvm::DominatorTree DT(*const_cast<llvm::Function*>(F));
     const ir::TargetWriteSummary target_writes = ir::TargetWriteSummary::collect(*F, arch);
     const uint32_t ptr_bits = (arch == Arch::X86_64) ? 64 : 32;
 
@@ -358,15 +358,11 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
       return finish(get_leaf_bv(v, v_bw), /*cache=*/true);
     };
 
-    struct FoldAction {
-      llvm::BranchInst* br;
-      bool always_true;
-    };
-    std::vector<FoldAction> actions;
+    std::vector<OpaqueBranchDecision> actions;
 
-    for (auto& BB : *F) {
+    for (const auto& BB : *F) {
       if (!DT.isReachableFromEntry(&BB)) continue;
-      auto* br = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
+      const auto* br = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
       if (!br || !br->isConditional()) continue;
       if (llvm::isa<llvm::ConstantInt>(br->getCondition())) continue;
 
@@ -384,25 +380,31 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
 
       // Collect sound dominating edge conditions up the immediate-dominator tree
       z3::expr reach = ctx.bool_val(true);
-      llvm::DomTreeNode* node = DT.getNode(&BB);
+      const llvm::DomTreeNode* node = DT.getNode(&BB);
       for (int hop = 0; hop < 16 && node && node->getIDom(); ++hop) {
-        llvm::BasicBlock* dom_bb = node->getIDom()->getBlock();
-        if (auto* dbr = llvm::dyn_cast<llvm::BranchInst>(dom_bb->getTerminator())) {
+        const llvm::BasicBlock* dom_bb = node->getIDom()->getBlock();
+        if (const auto* dbr = llvm::dyn_cast<llvm::BranchInst>(dom_bb->getTerminator())) {
           if (dbr->isConditional() && dbr->getSuccessor(0) != dbr->getSuccessor(1)) {
-            if (DT.dominates(llvm::BasicBlockEdge(dom_bb, dbr->getSuccessor(0)), &BB)) {
+            bool take_true_edge = DT.dominates(llvm::BasicBlockEdge(dom_bb, dbr->getSuccessor(0)), &BB);
+            bool take_false_edge =
+                !take_true_edge && DT.dominates(llvm::BasicBlockEdge(dom_bb, dbr->getSuccessor(1)), &BB);
+            if (take_true_edge || take_false_edge) {
+              const size_t saved_inv_sz = phi_invariants.size();
+              auto saved_constrained = constrained_phis;
+              const z3::expr saved_cone_ub = cone_ub;
+              cone_ub = ctx.bool_val(false);
+              track_ub = true;
               saw_poison = false;
               z3::expr dcond = eval_cone(dbr->getCondition(), 0);
-              if (!saw_poison) {
-                reach = reach && (dcond == ctx.bv_val(1, 1));
+              track_ub = false;
+              z3::expr guard_ub = cone_ub.simplify();
+              cone_ub = saved_cone_ub;
+              if (!saw_poison && guard_ub.is_false()) {
+                reach = reach && (dcond == ctx.bv_val(take_true_edge ? 1u : 0u, 1));
               } else {
-                cone_memo.clear();
-              }
-            } else if (DT.dominates(llvm::BasicBlockEdge(dom_bb, dbr->getSuccessor(1)), &BB)) {
-              saw_poison = false;
-              z3::expr dcond = eval_cone(dbr->getCondition(), 0);
-              if (!saw_poison) {
-                reach = reach && (dcond == ctx.bv_val(0, 1));
-              } else {
+                phi_invariants.erase(phi_invariants.begin() + static_cast<std::ptrdiff_t>(saved_inv_sz),
+                                     phi_invariants.end());
+                constrained_phis = std::move(saved_constrained);
                 cone_memo.clear();
               }
             }
@@ -454,24 +456,9 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
       }
     }
 
-    uint32_t folded = 0;
-    for (const auto& act : actions) {
-      llvm::BasicBlock* parent_bb = act.br->getParent();
-      llvm::BasicBlock* live_succ = act.always_true ? act.br->getSuccessor(0) : act.br->getSuccessor(1);
-      llvm::BasicBlock* dead_succ = act.always_true ? act.br->getSuccessor(1) : act.br->getSuccessor(0);
-
-      if (live_succ != dead_succ) {
-        dead_succ->removePredecessor(parent_bb);
-      }
-      llvm::IRBuilder<> B(act.br);
-      B.CreateBr(live_succ);
-      act.br->eraseFromParent();
-      ++folded;
-    }
-
-    return folded;
+    return actions;
   } catch (const z3::exception&) {
-    return 0;
+    return {};
   }
 }
 

@@ -73,10 +73,6 @@ uint32_t simplify_mba_cobra(llvm::Module& mod, bool verify_z3, uint32_t max_vars
   return CoBRAEngine::simplify_module(mod, verify_z3, max_vars, min_ast_size, total_timeout_ms, max_exprs);
 }
 
-uint32_t fold_opaque_predicates(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint32_t timeout_ms) {
-  return Z3Engine::fold_opaque_predicates(mod, arch, overlay, timeout_ms);
-}
-
 bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, llvm::IRBuilderBase& B) {
   if (auto* ld = llvm::dyn_cast_or_null<llvm::LoadInst>(mem_inst)) {
     auto* nld = B.CreateAlignedLoad(ld->getType(), new_ptr, ld->getAlign(), ld->isVolatile());

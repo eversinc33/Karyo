@@ -1,8 +1,11 @@
+#include <cobra/llvm/CobraPass.h>
 #include <gtest/gtest.h>
 
 #include <karyo/cobra_mba.hpp>
 #include <karyo/project.hpp>
 #include <karyo/z3_engine.hpp>
+
+#include <llvm/IR/Module.h>
 
 #include <filesystem>
 #include <vector>
@@ -141,4 +144,100 @@ TEST(Phase5CoBRAMBATest, SimplifiesLiftedNativeMixedProductMBAToZ3EquivalentIR) 
   EXPECT_EQ(proof.status, karyo::EquivStatus::Proven);
 
   std::filesystem::remove_all(tmp);
+}
+
+TEST(Phase5CobraMba, OvershiftDominanceAndPhiArmVerification) {
+  // 1. Overshift `shl i8 %x, 8` must never be folded as shift-by-0.
+  {
+    auto lm = karyo::LiftedModule::from_ir(R"(
+define i8 @f(i8 %x) {
+  %a = xor i8 %x, 1
+  %s = shl i8 %x, 8
+  %b = xor i8 %a, %s
+  %r = add i8 %b, 1
+  ret i8 %r
+})",
+                                           karyo::Arch::X86_64);
+    ASSERT_NE(lm, nullptr);
+    auto* f = lm->module().getFunction("f");
+    ASSERT_NE(f, nullptr);
+    cobra::RunCobraOnFunction(*f, /*max_vars=*/16, /*min_ast_size=*/2, /*verify_z3=*/true);
+    const std::string ir = lm->to_ir_string();
+    EXPECT_EQ(ir.find("ret i8 2"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("shl i8"), std::string::npos) << ir;
+  }
+
+  // 2. Diamond PHI whose arms differ only when (x & 65535) == 0xFFFF must be rejected by Z3 PHI-arm verification.
+  {
+    const char* ir_text = R"(
+define i64 @f(i64 %x, i64 %y, i1 %c) {
+entry:
+  br i1 %c, label %arm0, label %arm1
+arm0:
+  %a0 = xor i64 %x, %y
+  %b0 = and i64 %x, %y
+  %c0 = mul i64 %b0, 2
+  %r0 = add i64 %a0, %c0
+  br label %join
+arm1:
+  %a1 = xor i64 %x, %y
+  %b1 = and i64 %x, %y
+  %c1 = mul i64 %b1, 2
+  %s1 = add i64 %a1, %c1
+  %m = and i64 %x, 65535
+  %m1 = add i64 %m, 1
+  %diff = lshr i64 %m1, 16
+  %r1 = add i64 %s1, %diff
+  br label %join
+join:
+  %p = phi i64 [ %r0, %arm0 ], [ %r1, %arm1 ]
+  %sub = sub i64 %p, %y
+  %p1 = add i64 %sub, 1
+  %out = sub i64 %p1, 1
+  ret i64 %out
+})";
+    auto orig = karyo::LiftedModule::from_ir(ir_text, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir_text, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    auto* f = opt->module().getFunction("f");
+    ASSERT_NE(f, nullptr);
+    cobra::RunCobraOnFunction(*f, /*max_vars=*/16, /*min_ast_size=*/3, /*verify_z3=*/true);
+    std::string err;
+    EXPECT_TRUE(opt->verify(&err)) << err;
+    EXPECT_EQ(opt->to_ir_string().find("ret i64 %x"), std::string::npos) << opt->to_ir_string();
+    auto eq = karyo::Z3Engine::verify_equiv(*orig, *opt);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason << "\n" << opt->to_ir_string();
+    EXPECT_TRUE(eq.equivalent);
+  }
+
+  // 3. Diamond PHI with an instruction leaf inside one arm (non-dominating root) must not produce invalid dominance.
+  {
+    const char* ir_text = R"(
+define i64 @f(i64 %x, i64 %y, i1 %c) {
+entry:
+  br i1 %c, label %arm0, label %arm1
+arm0:
+  %v0 = sdiv i64 %x, 3
+  %r0 = add i64 %v0, %y
+  br label %join
+arm1:
+  %r1 = add i64 %x, %y
+  br label %join
+join:
+  %p = phi i64 [ %r0, %arm0 ], [ %r1, %arm1 ]
+  %sub = sub i64 %p, %y
+  %p1 = add i64 %sub, 1
+  %out = sub i64 %p1, 1
+  ret i64 %out
+})";
+    auto opt = karyo::LiftedModule::from_ir(ir_text, karyo::Arch::X86_64);
+    ASSERT_NE(opt, nullptr);
+    auto* f = opt->module().getFunction("f");
+    ASSERT_NE(f, nullptr);
+    cobra::RunCobraOnFunction(*f, /*max_vars=*/16, /*min_ast_size=*/2, /*verify_z3=*/true);
+    std::string err;
+    EXPECT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    EXPECT_NE(opt->to_ir_string().find("ret i64 %"), std::string::npos);
+  }
 }

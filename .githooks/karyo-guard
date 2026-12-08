@@ -94,7 +94,6 @@ KARYO_ALLOW_BASELINE = {
     "include/karyo/concolic_explorer.hpp": 8,
     "src/emulator.cpp": 26,
     "src/passes/reg_phi_passes.cpp": 1,
-    "src/z3/concrete_eval.cpp": 1,
     "src/z3/translator.cpp": 1,
     "src/z3/verify_equiv.cpp": 11,
     "src/z3/z3_internal.hpp": 3,
@@ -452,6 +451,7 @@ def check_tree(root_arg: str | None = None) -> int:
                     failures.append(
                         f"{rel}: KARYO-ALLOW count {count} exceeds ratchet baseline {allowed}"
                     )
+                prev_code = ""
                 for lineno, ln in enumerate(lines, 1):
                     code = strip_cpp_comments(ln)
                     if rel not in EVAL_SWITCH_OWNERS and IR_EVAL_SWITCH_CASE.search(code):
@@ -470,6 +470,20 @@ def check_tree(root_arg: str | None = None) -> int:
                         failures.append(
                             f"{rel}:{lineno}: silent UndefValue fabrication in CFG/PHI rewriter; fail closed or require explicit PHI values"
                         )
+                    if rel == Z3_ENGINE_HEADER:
+                        remaining = CONST_MODULE_PARAM.sub("", code)
+                        if TRAILING_CONST.search(prev_code) and LEADING_MODULE_PARAM.match(remaining):
+                            remaining = LEADING_MODULE_PARAM.sub("", remaining, count=1)
+                        if ANY_MODULE_PARAM.search(remaining):
+                            failures.append(
+                                f"{rel}:{lineno}: Z3Engine must remain read-only; take const llvm::Module& and mutate IR in a pass"
+                            )
+                    if NAME_SCRAPING.search(code):
+                        failures.append(
+                            f"{rel}:{lineno}: block/function name scraping; use !karyo.va metadata or explicit symbol metadata"
+                        )
+                    if code.strip():
+                        prev_code = code
 
     # 2. CMake target DAG boundaries (transitive allowlist + cycle check)
     cmake_path = root / "CMakeLists.txt"

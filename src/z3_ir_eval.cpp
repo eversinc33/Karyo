@@ -5,6 +5,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/Operator.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -108,47 +109,147 @@ Z3EvalResult z3_eval_pure_instruction(const llvm::Instruction* inst, const Z3IRE
     z3::expr a = eval_ctx.eval_operand(bo->getOperand(0));
     z3::expr b = eval_ctx.eval_operand(bo->getOperand(1));
     unsigned bw = a.get_sort().bv_size();
-    switch (bo->getOpcode()) {
+    z3::expr res(ctx);
+    z3::expr defined = ctx.bool_val(true);
+    bool need_guard = false;
+    const unsigned opc = bo->getOpcode();
+    switch (opc) {
       case llvm::Instruction::Add:
-        return Z3EvalResult::make_ok(a + b);
+        res = a + b;
+        break;
       case llvm::Instruction::Sub:
-        return Z3EvalResult::make_ok(a - b);
+        res = a - b;
+        break;
       case llvm::Instruction::Mul:
-        return Z3EvalResult::make_ok(a * b);
+        res = a * b;
+        break;
       case llvm::Instruction::UDiv:
-        return Z3EvalResult::make_ok(guard_ub_op(eval_ctx, b != ctx.bv_val(0, bw), z3::udiv(a, b), bw));
+        res = z3::udiv(a, b);
+        defined = (b != ctx.bv_val(0, bw));
+        need_guard = true;
+        break;
       case llvm::Instruction::SDiv: {
         z3::expr smin = z3_bv_from_apint(ctx, llvm::APInt::getSignedMinValue(bw));
         z3::expr neg1 = z3_bv_from_apint(ctx, llvm::APInt::getAllOnes(bw));
-        z3::expr defined = (b != ctx.bv_val(0, bw)) && !(a == smin && b == neg1);
-        return Z3EvalResult::make_ok(guard_ub_op(eval_ctx, defined, a / b, bw));
+        res = a / b;
+        defined = (b != ctx.bv_val(0, bw)) && !(a == smin && b == neg1);
+        need_guard = true;
+        break;
       }
       case llvm::Instruction::URem:
-        return Z3EvalResult::make_ok(guard_ub_op(eval_ctx, b != ctx.bv_val(0, bw), z3::urem(a, b), bw));
+        res = z3::urem(a, b);
+        defined = (b != ctx.bv_val(0, bw));
+        need_guard = true;
+        break;
       case llvm::Instruction::SRem: {
         z3::expr smin = z3_bv_from_apint(ctx, llvm::APInt::getSignedMinValue(bw));
         z3::expr neg1 = z3_bv_from_apint(ctx, llvm::APInt::getAllOnes(bw));
-        z3::expr defined = (b != ctx.bv_val(0, bw)) && !(a == smin && b == neg1);
-        return Z3EvalResult::make_ok(guard_ub_op(eval_ctx, defined, z3::srem(a, b), bw));
+        res = z3::srem(a, b);
+        defined = (b != ctx.bv_val(0, bw)) && !(a == smin && b == neg1);
+        need_guard = true;
+        break;
       }
       case llvm::Instruction::Shl:
-        return Z3EvalResult::make_ok(
-            guard_ub_op(eval_ctx, z3::ult(b, z3_bv_from_apint(ctx, llvm::APInt(bw, bw))), z3::shl(a, b), bw));
+        res = z3::shl(a, b);
+        defined = z3::ult(b, z3_bv_from_apint(ctx, llvm::APInt(bw, bw)));
+        need_guard = true;
+        break;
       case llvm::Instruction::LShr:
-        return Z3EvalResult::make_ok(
-            guard_ub_op(eval_ctx, z3::ult(b, z3_bv_from_apint(ctx, llvm::APInt(bw, bw))), z3::lshr(a, b), bw));
+        res = z3::lshr(a, b);
+        defined = z3::ult(b, z3_bv_from_apint(ctx, llvm::APInt(bw, bw)));
+        need_guard = true;
+        break;
       case llvm::Instruction::AShr:
-        return Z3EvalResult::make_ok(
-            guard_ub_op(eval_ctx, z3::ult(b, z3_bv_from_apint(ctx, llvm::APInt(bw, bw))), z3::ashr(a, b), bw));
+        res = z3::ashr(a, b);
+        defined = z3::ult(b, z3_bv_from_apint(ctx, llvm::APInt(bw, bw)));
+        need_guard = true;
+        break;
       case llvm::Instruction::And:
-        return Z3EvalResult::make_ok(a & b);
+        res = a & b;
+        break;
       case llvm::Instruction::Or:
-        return Z3EvalResult::make_ok(a | b);
+        res = a | b;
+        break;
       case llvm::Instruction::Xor:
-        return Z3EvalResult::make_ok(a ^ b);
+        res = a ^ b;
+        break;
       default:
         return Z3EvalResult::make_unsupported(std::string("Unsupported BinaryOperator: ") + bo->getOpcodeName());
     }
+
+    if (const auto* ob = llvm::dyn_cast<llvm::OverflowingBinaryOperator>(bo)) {
+      if (ob->hasNoUnsignedWrap()) {
+        switch (opc) {
+          case llvm::Instruction::Add:
+            defined = defined && z3::bvadd_no_overflow(a, b, /*is_signed=*/false);
+            need_guard = true;
+            break;
+          case llvm::Instruction::Sub:
+            defined = defined && z3::bvsub_no_underflow(a, b, /*is_signed=*/false);
+            need_guard = true;
+            break;
+          case llvm::Instruction::Mul:
+            defined = defined && z3::bvmul_no_overflow(a, b, /*is_signed=*/false);
+            need_guard = true;
+            break;
+          case llvm::Instruction::Shl:
+            defined = defined && (z3::lshr(res, b) == a);
+            need_guard = true;
+            break;
+          default:
+            break;
+        }
+      }
+      if (ob->hasNoSignedWrap()) {
+        switch (opc) {
+          case llvm::Instruction::Add:
+            defined = defined && z3::bvadd_no_overflow(a, b, /*is_signed=*/true) && z3::bvadd_no_underflow(a, b);
+            need_guard = true;
+            break;
+          case llvm::Instruction::Sub:
+            defined = defined && z3::bvsub_no_overflow(a, b) && z3::bvsub_no_underflow(a, b, /*is_signed=*/true);
+            need_guard = true;
+            break;
+          case llvm::Instruction::Mul:
+            defined = defined && z3::bvmul_no_overflow(a, b, /*is_signed=*/true) && z3::bvmul_no_underflow(a, b);
+            need_guard = true;
+            break;
+          case llvm::Instruction::Shl:
+            defined = defined && (z3::ashr(res, b) == a);
+            need_guard = true;
+            break;
+          default:
+            break;
+        }
+      }
+    }
+    if (const auto* pdo = llvm::dyn_cast<llvm::PossiblyDisjointInst>(bo); pdo && pdo->isDisjoint()) {
+      defined = defined && ((a & b) == ctx.bv_val(0, bw));
+      need_guard = true;
+    }
+    if (const auto* peo = llvm::dyn_cast<llvm::PossiblyExactOperator>(bo); peo && peo->isExact()) {
+      switch (opc) {
+        case llvm::Instruction::UDiv:
+          defined = defined && (z3::urem(a, b) == ctx.bv_val(0, bw));
+          need_guard = true;
+          break;
+        case llvm::Instruction::SDiv:
+          defined = defined && (z3::srem(a, b) == ctx.bv_val(0, bw));
+          need_guard = true;
+          break;
+        case llvm::Instruction::LShr:
+        case llvm::Instruction::AShr:
+          defined = defined && (z3::shl(res, b) == a);
+          need_guard = true;
+          break;
+        default:
+          break;
+      }
+    }
+    if (need_guard) {
+      return Z3EvalResult::make_ok(guard_ub_op(eval_ctx, defined, res, bw));
+    }
+    return Z3EvalResult::make_ok(res);
   }
 
   if (auto* ci = llvm::dyn_cast<llvm::CastInst>(inst)) {
@@ -170,22 +271,39 @@ Z3EvalResult z3_eval_pure_instruction(const llvm::Instruction* inst, const Z3IRE
     z3::expr s = eval_ctx.eval_operand(ci->getOperand(0));
     unsigned sbw = s.get_sort().bv_size();
     unsigned dbw = *dst_bits_opt;
+    z3::expr res = s;
     if (opc == llvm::Instruction::Trunc && dbw < sbw) {
-      return Z3EvalResult::make_ok(s.extract(dbw - 1, 0));
+      res = s.extract(dbw - 1, 0);
+    } else if (opc == llvm::Instruction::ZExt && dbw > sbw) {
+      res = z3::zext(s, dbw - sbw);
+    } else if (opc == llvm::Instruction::SExt && dbw > sbw) {
+      res = z3::sext(s, dbw - sbw);
+    } else if (dbw < sbw) {
+      res = s.extract(dbw - 1, 0);
+    } else if (dbw > sbw) {
+      res = z3::zext(s, dbw - sbw);
     }
-    if (opc == llvm::Instruction::ZExt && dbw > sbw) {
-      return Z3EvalResult::make_ok(z3::zext(s, dbw - sbw));
+
+    z3::expr defined = ctx.bool_val(true);
+    bool need_guard = false;
+    if (const auto* nni = llvm::dyn_cast<llvm::PossiblyNonNegInst>(ci); nni && nni->hasNonNeg()) {
+      defined = defined && (s.extract(sbw - 1, sbw - 1) == ctx.bv_val(0, 1));
+      need_guard = true;
     }
-    if (opc == llvm::Instruction::SExt && dbw > sbw) {
-      return Z3EvalResult::make_ok(z3::sext(s, dbw - sbw));
+    if (const auto* trunc = llvm::dyn_cast<llvm::TruncInst>(ci); trunc && dbw < sbw) {
+      if (trunc->hasNoUnsignedWrap()) {
+        defined = defined && (z3::zext(res, sbw - dbw) == s);
+        need_guard = true;
+      }
+      if (trunc->hasNoSignedWrap()) {
+        defined = defined && (z3::sext(res, sbw - dbw) == s);
+        need_guard = true;
+      }
     }
-    if (dbw < sbw) {
-      return Z3EvalResult::make_ok(s.extract(dbw - 1, 0));
+    if (need_guard) {
+      return Z3EvalResult::make_ok(guard_ub_op(eval_ctx, defined, res, dbw));
     }
-    if (dbw > sbw) {
-      return Z3EvalResult::make_ok(z3::zext(s, dbw - sbw));
-    }
-    return Z3EvalResult::make_ok(s);
+    return Z3EvalResult::make_ok(res);
   }
 
   if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(inst)) {

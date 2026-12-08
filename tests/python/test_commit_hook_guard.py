@@ -506,6 +506,24 @@ def test_check_tree_rejects_promoted_structural_violations(tmp_path: Path) -> No
             "void g(llvm::Type* t) { (void)llvm::UndefValue::get(t); }\n",
             "silent UndefValue fabrication in CFG/PHI rewriter",
         ),
+        (
+            "mutating_z3_engine_header",
+            "include/karyo/z3_engine.hpp",
+            "namespace karyo { struct Z3Engine { static void bad(llvm::Module& m); }; }\n",
+            "Z3Engine must remain read-only",
+        ),
+        (
+            "sub_name_scraping",
+            "src/z3/foo.cpp",
+            'bool is_sub(const llvm::Function* F) { return F->getName().starts_with("sub_"); }\n',
+            "block/function name scraping",
+        ),
+        (
+            "bb_name_scraping",
+            "src/passes/foo.cpp",
+            'bool is_bb(const llvm::BasicBlock* BB) { return BB->getName().starts_with("bb_"); }\n',
+            "block/function name scraping",
+        ),
     ]
     for name, rel, body, expected_msg in cases:
         repo = _repo(tmp_path / name)

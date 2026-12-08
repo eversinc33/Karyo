@@ -416,9 +416,11 @@ std::vector<FunctionInfo> Disassembler::discover_functions(const PEImage& image,
     if (it == funcs.end()) {
       funcs.emplace(va, FunctionInfo{va, name, size_hint, source});
     } else {
-      // Prefer richer names (export / entry over sub_*)
-      if (it->second.name.rfind("sub_", 0) == 0 && name.rfind("sub_", 0) != 0) {
+      // Prefer richer names (export / entry over synthetic names)
+      auto is_named_source = [](const std::string& src) { return src == "export" || src == "entry"; };
+      if (!is_named_source(it->second.source) && is_named_source(source)) {
         it->second.name = name;
+        it->second.source = source;
       }
       if (it->second.size_hint == 0 && size_hint > 0) {
         it->second.size_hint = size_hint;

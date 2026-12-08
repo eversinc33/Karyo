@@ -1028,6 +1028,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
 
   llvm::Function* fn = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, fname, mod);
   fn->addFnAttr("no-stack-arg-probe");
+  fn->addFnAttr(intrinsics::kAttrEntryFunc);
   if (!opts.raw_state_abi) {
     if (arch_ == Arch::X86_64) {
       fn->getArg(0)->setName("rcx");

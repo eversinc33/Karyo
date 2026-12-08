@@ -82,6 +82,7 @@ inline constexpr llvm::StringLiteral kMdSite("karyo.site");
 inline constexpr llvm::StringLiteral kMdRspSite("karyo.rsp_site");
 inline constexpr llvm::StringLiteral kMdVa("karyo.va");
 inline constexpr llvm::StringLiteral kAttrRawStateAbi("karyo.raw_state_abi");
+inline constexpr llvm::StringLiteral kAttrEntryFunc("karyo.entry_func");
 
 /// Classifies an LLVM function or symbol name into its Karyo intrinsic `Kind`.
 Kind classify(llvm::StringRef name);

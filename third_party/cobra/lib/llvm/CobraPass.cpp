@@ -45,12 +45,15 @@ uint32_t RunCobraOnFunction(llvm::Function &f, uint32_t max_vars, uint32_t min_a
     if (max_exprs > 0 && processed_exprs >= max_exprs) {
       break;
     }
+    uint32_t check_timeout_ms = 1500;
     if (total_timeout_ms > 0) {
       auto elapsed =
           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count();
       if (elapsed >= static_cast<int64_t>(total_timeout_ms)) {
         break;
       }
+      const int64_t rem = static_cast<int64_t>(total_timeout_ms) - elapsed;
+      check_timeout_ms = static_cast<uint32_t>(std::min<int64_t>(1500, std::max<int64_t>(1, rem)));
     }
     if (cand.expr == nullptr) {
       continue;
@@ -91,11 +94,30 @@ uint32_t RunCobraOnFunction(llvm::Function &f, uint32_t max_vars, uint32_t min_a
 
 #ifdef COBRA_HAS_Z3
     if (verify_z3) {
+      bool phi_arms_ok = true;
+      for (const auto &group : cand.phi_arm_groups) {
+        if (group.size() < 2) {
+          continue;
+        }
+        for (size_t k = 1; k < group.size(); ++k) {
+          auto phi_z3 = Z3VerifyExprs(*group[0], *group[k], cand.var_names, cand.bitwidth, check_timeout_ms);
+          if (!phi_z3.equivalent) {
+            phi_arms_ok = false;
+            break;
+          }
+        }
+        if (!phi_arms_ok) {
+          break;
+        }
+      }
+      if (!phi_arms_ok) {
+        continue;
+      }
       auto z3_simpl = CloneExpr(*result.value().expr);
       if (!var_map.empty()) {
         RemapVarIndices(*z3_simpl, var_map);
       }
-      auto z3r = Z3VerifyExprs(*cand.expr, *z3_simpl, cand.var_names, cand.bitwidth, 1500);
+      auto z3r = Z3VerifyExprs(*cand.expr, *z3_simpl, cand.var_names, cand.bitwidth, check_timeout_ms);
       if (!z3r.equivalent) {
         // Fail closed on both counterexample and Z3 timeout when verify_z3 is enabled
         continue;

@@ -77,7 +77,7 @@ uint32_t simplify_mba_cobra(llvm::Module& mod, bool verify_z3 = true, uint32_t m
 
 /// Folds provably constant conditional branches into unconditional jumps via Z3.
 uint32_t fold_opaque_predicates(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr,
-                                uint32_t timeout_ms = 1000);
+                                uint32_t timeout_ms = 1000, uint32_t max_loop_iters = 4);
 
 /// Converts `@karyo.jump_indirect` calls whose enumerated Z3 targets exist in `mod` into `SwitchInst`s.
 uint32_t resolve_indirect_branches(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr,

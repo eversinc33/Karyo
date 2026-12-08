@@ -10,6 +10,7 @@
 #include <vector>
 
 namespace llvm {
+class BranchInst;
 class CallInst;
 class Module;
 }  // namespace llvm
@@ -60,6 +61,11 @@ struct EnumeratedIndirectSite {
   IndirectTargetSet target_set;
 };
 
+struct OpaqueBranchDecision {
+  const llvm::BranchInst* branch = nullptr;
+  bool always_true = false;
+};
+
 /// LLVM IR -> Z3 bitvector/array translator, fuzz-then-prove equivalence verifier,
 /// opaque predicate eliminator, and indirect jump target enumerator.
 class Z3Engine {
@@ -69,10 +75,11 @@ class Z3Engine {
   static EquivResult verify_equiv(const LiftedModule& mod_a, const LiftedModule& mod_b, const EquivOptions& opts = {});
 
   /// Queries Z3 on every conditional branch in `mod` under exact path reachability constraints
-  /// and replaces provably constant branches (AlwaysTrue / AlwaysFalse) with unconditional jumps.
-  /// Returns the number of opaque branches eliminated.
-  static uint32_t fold_opaque_predicates(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr,
-                                         uint32_t timeout_ms = 1000, uint32_t max_loop_iters = 4);
+  /// and returns provably constant branches (AlwaysTrue / AlwaysFalse) without mutating IR.
+  static std::vector<OpaqueBranchDecision> find_opaque_predicates(const llvm::Module& mod, Arch arch,
+                                                                  const OverlayMap* overlay = nullptr,
+                                                                  uint32_t timeout_ms = 1000,
+                                                                  uint32_t max_loop_iters = 4);
 
   /// Enumerates up to `max_targets` feasible target VAs for every `@karyo.jump_indirect`
   /// call in `mod` (keyed by `CallInst*` for downstream passes), without mutating IR.

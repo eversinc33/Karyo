@@ -8,6 +8,7 @@
 #include <karyo/z3_engine.hpp>
 #include <karyo/z3_ir_eval.hpp>
 
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
@@ -99,6 +100,8 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
   struct SymState {
     z3::expr reach;
     std::unordered_map<const llvm::Value*, z3::expr> env;
+    llvm::DenseSet<const llvm::Value*> undef_tainted;
+    llvm::DenseSet<const llvm::Value*> undef_read_once;
     z3::expr local_mem;
     z3::expr ram_mem;
 
@@ -314,12 +317,16 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
   std::vector<ReturnExit> returns;
 
   const SymState* active_st = nullptr;
+  bool cur_eval_saw_undef = false;
   Z3IREvalContext eval_ctx{
       ctx_,
       ptr_bits_,
       /*eval_operand=*/nullptr,
       /*fresh_sym=*/
       [&](const char* prefix, unsigned bw) -> z3::expr {
+        if (std::string_view(prefix) == "undef") {
+          cur_eval_saw_undef = true;
+        }
         std::string nm = std::string(prefix) + "_" + std::to_string(next_undef_id_++);
         return ctx_.bv_const(nm.c_str(), bw);
       },
@@ -339,6 +346,12 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
   };
 
   auto eval_value = [&](const SymState& st, const llvm::Value* v) -> z3::expr {
+    if (st.undef_tainted.contains(v)) {
+      cur_eval_saw_undef = true;
+      if (!const_cast<SymState&>(st).undef_read_once.insert(v).second) {
+        mark_unsound("Repeated use of unfrozen undef-derived SSA value in Z3Translator");
+      }
+    }
     if (auto it = st.env.find(v); it != st.env.end()) return it->second;
     const SymState* prev_st = active_st;
     active_st = &st;
@@ -349,15 +362,20 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
   };
   eval_ctx.eval_operand = [&](const llvm::Value* op) -> z3::expr { return eval_value(*active_st, op); };
 
-  auto merge_incoming = [&](const llvm::BasicBlock* bb, const std::vector<IncomingEdge>& edges) -> SymState {
+  auto merge_incoming = [&](const llvm::BasicBlock* bb, std::vector<IncomingEdge>& edges) -> SymState {
     if (edges.size() == 1) {
       SymState merged = edges[0].state;
       merged.reach = edges[0].edge_cond.simplify();
       for (const auto& phi : bb->phis()) {
         if (edges[0].pred) {
-          merged.env.insert_or_assign(&phi, eval_value(edges[0].state, phi.getIncomingValueForBlock(edges[0].pred)));
+          cur_eval_saw_undef = false;
+          merged.env.insert_or_assign(&phi, eval_value(merged, phi.getIncomingValueForBlock(edges[0].pred)));
+          if (cur_eval_saw_undef) {
+            merged.undef_tainted.insert(&phi);
+          }
         }
       }
+      cur_eval_saw_undef = false;
       return merged;
     }
 
@@ -379,11 +397,15 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
 
     SymState merged(ctx_, reach_or.simplify(), std::move(lmem), std::move(rmem));
 
-    // Merge all SSA values present in incoming environments
+    // Merge SSA values & undef taint across incoming environments
     std::unordered_set<const llvm::Value*> keys;
     for (const auto& e : edges) {
       for (const auto& [k, _] : e.state.env)
         keys.insert(k);
+      for (const llvm::Value* uv : e.state.undef_tainted)
+        merged.undef_tainted.insert(uv);
+      for (const llvm::Value* ur : e.state.undef_read_once)
+        merged.undef_read_once.insert(ur);
     }
     for (const llvm::Value* k : keys) {
       std::optional<z3::expr> acc;
@@ -402,18 +424,29 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
     // Evaluate PHINodes in `bb`
     for (const auto& phi : bb->phis()) {
       std::optional<z3::expr> pval;
+      bool phi_saw_undef = false;
       for (int i = static_cast<int>(edges.size()) - 1; i >= 0; --i) {
         if (!edges[i].pred) continue;
         int idx = phi.getBasicBlockIndex(edges[i].pred);
         if (idx < 0) continue;
+        cur_eval_saw_undef = false;
         z3::expr v = eval_value(edges[i].state, phi.getIncomingValue(idx));
+        phi_saw_undef = phi_saw_undef || cur_eval_saw_undef;
         if (!pval) {
           pval = v;
         } else if (!z3::eq(v, *pval)) {
           pval = z3::ite(edges[i].edge_cond, v, *pval);
         }
       }
-      if (pval) merged.env.insert_or_assign(&phi, std::move(*pval));
+      cur_eval_saw_undef = false;
+      if (pval) {
+        merged.env.insert_or_assign(&phi, std::move(*pval));
+        if (phi_saw_undef) merged.undef_tainted.insert(&phi);
+      }
+    }
+    for (const auto& e : edges) {
+      for (const llvm::Value* ur : e.state.undef_read_once)
+        merged.undef_read_once.insert(ur);
     }
     return merged;
   };
@@ -445,6 +478,18 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
 
       for (const auto& I : *bb) {
         if (llvm::isa<llvm::PHINode>(&I)) continue;
+        cur_eval_saw_undef = false;
+        struct UndefTaintGuard {
+          const llvm::Instruction& inst;
+          SymState& st;
+          bool& saw_undef;
+          ~UndefTaintGuard() {
+            if (!llvm::isa<llvm::FreezeInst>(&inst) && saw_undef && !inst.getType()->isVoidTy()) {
+              st.undef_tainted.insert(&inst);
+            }
+            saw_undef = false;
+          }
+        } undef_guard{I, st, cur_eval_saw_undef};
 
         if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
           z3::expr ptr_val = (frame_base + ctx_.bv_val(alloca_offsets.at(ai), ptr_bits_)).simplify();
@@ -611,6 +656,9 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
             }
           }
           z3::expr val_e = eval_value(st, si->getValueOperand());
+          if (cur_eval_saw_undef) {
+            mark_unsound("Storing unfrozen undef-derived value to memory in Z3Translator");
+          }
           z3::expr ptr_e = eval_value(st, si->getPointerOperand()).simplify();
           if (si->getPointerAddressSpace() == kTargetAS) {
             uint64_t store_va = 0;
