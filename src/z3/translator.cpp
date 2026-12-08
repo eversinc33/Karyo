@@ -107,14 +107,17 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
   };
 
   constexpr uint64_t kStatePtrVal = kSymStateBase;
-  uint64_t next_alloca_va = kSymAllocaBase;
-  std::unordered_map<const llvm::AllocaInst*, uint64_t> alloca_addrs;
+  const uint64_t tid = next_translation_id_++;
+  const uint64_t max_va = (ptr_bits_ == 32) ? uint64_t{0xFFFFFFFFULL} : UINT64_MAX;
+  uint64_t total_frame_size = 0;
+  uint64_t max_frame_align = 16;
+  std::unordered_map<const llvm::AllocaInst*, uint64_t> alloca_offsets;
   for (const auto& BB : F) {
     for (const auto& I : BB) {
       if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
         if (ai->getAllocatedType()->isScalableTy()) {
           mark_unsound("Scalable alloca type not supported in Z3Translator");
-          alloca_addrs[ai] = next_alloca_va;
+          alloca_offsets[ai] = total_frame_size;
           continue;
         }
         uint64_t sz = dl.getTypeAllocSize(ai->getAllocatedType());
@@ -124,38 +127,70 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
               cnt && cnt->getValue().getActiveBits() <= 64) {
             if (__builtin_mul_overflow(sz, cnt->getZExtValue(), &sz)) overflowed = true;
           } else {
-            out.sound = false;
-            out.unsound_reason = "Dynamic array alloca not supported in Z3Translator";
+            mark_unsound("Dynamic array alloca not supported in Z3Translator");
           }
         }
         uint64_t align = std::max<uint64_t>(16, ai->getAlign().value());
-        uint64_t aligned_va = 0;
-        if (!overflowed && __builtin_add_overflow(next_alloca_va, align - 1, &aligned_va)) {
+        max_frame_align = std::max(max_frame_align, align);
+        uint64_t aligned_off = 0;
+        if (!overflowed && __builtin_add_overflow(total_frame_size, align - 1, &aligned_off)) {
           overflowed = true;
         }
-        aligned_va &= ~(align - 1);
-        const uint64_t max_va = (ptr_bits_ == 32) ? uint64_t{0xFFFFFFFFULL} : UINT64_MAX;
-        if (!overflowed && aligned_va > max_va) {
+        aligned_off &= ~(align - 1);
+        alloca_offsets[ai] = overflowed ? total_frame_size : aligned_off;
+        uint64_t end_off = 0;
+        if (!overflowed && (__builtin_add_overflow(aligned_off, sz, &end_off) ||
+                            __builtin_add_overflow(end_off, uint64_t{15}, &end_off))) {
           overflowed = true;
         }
-        alloca_addrs[ai] = overflowed ? next_alloca_va : aligned_va;
-        uint64_t end_va = 0;
-        if (!overflowed && (__builtin_add_overflow(aligned_va, sz, &end_va) ||
-                            __builtin_add_overflow(end_va, uint64_t{15}, &end_va))) {
+        uint64_t min_slot_end = 0;
+        if (!overflowed && __builtin_add_overflow(aligned_off, uint64_t{16}, &min_slot_end)) {
           overflowed = true;
         }
-        uint64_t aligned_next = end_va & ~15ULL;
+        uint64_t aligned_next = std::max<uint64_t>(end_off & ~15ULL, min_slot_end);
         if (overflowed || aligned_next > max_va) {
-          out.sound = false;
-          out.unsound_reason = "Alloca address space overflow in Z3Translator";
+          mark_unsound("Alloca address space overflow in Z3Translator");
         } else {
-          next_alloca_va = aligned_next;
+          total_frame_size = aligned_next;
         }
       }
     }
   }
 
-  z3::expr local0 = ctx_.constant("local0", ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+  bool has_as0_ptr_arg = false;
+  if (!raw_abi) {
+    for (unsigned i = 0; i < F.arg_size(); ++i) {
+      const auto* ty = F.getArg(i)->getType();
+      if (ty->isPointerTy() && ty->getPointerAddressSpace() == 0) {
+        has_as0_ptr_arg = true;
+        break;
+      }
+    }
+  }
+  out.has_as0_ptr_arg = has_as0_ptr_arg;
+
+  const uint64_t frame_region_lo = uint64_t{1} << (ptr_bits_ - 1);
+  const uint64_t frame_region_size = uint64_t{1} << (ptr_bits_ - 2);
+  const uint64_t frame_region_hi = frame_region_lo + frame_region_size;
+  z3::expr frame_base = ctx_.bv_const(("frame_base_" + std::to_string(tid)).c_str(), ptr_bits_);
+  if (total_frame_size > 0) {
+    if (total_frame_size > frame_region_size) {
+      mark_unsound("Alloca frame size exceeds Z3Translator stack region");
+    } else {
+      out.frame_base = frame_base;
+      out.frame_size = total_frame_size;
+      init_constraints_.push_back(z3::uge(frame_base, ctx_.bv_val(frame_region_lo, ptr_bits_)));
+      init_constraints_.push_back(z3::ule(frame_base, ctx_.bv_val(frame_region_hi - total_frame_size, ptr_bits_)));
+      if ((max_frame_align & (max_frame_align - 1)) == 0 && max_frame_align > 1) {
+        init_constraints_.push_back((frame_base & ctx_.bv_val(max_frame_align - 1, ptr_bits_)) ==
+                                    ctx_.bv_val(0, ptr_bits_));
+      }
+    }
+  }
+
+  z3::expr local0 = has_as0_ptr_arg ? initial_caller_as0_
+                                    : ctx_.constant(("local_" + std::to_string(tid)).c_str(),
+                                                    ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
 
   auto write_array_le = [&](z3::expr arr, const z3::expr& addr, const z3::expr& val) -> z3::expr {
     unsigned bits = val.get_sort().bv_size();
@@ -190,10 +225,12 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
                                             input_regs_.at(rnames[i]));
     }
   } else {
+    std::unordered_set<std::string> used_arg_keys;
     for (unsigned i = 0; i < F.arg_size(); ++i) {
       const auto* arg = F.getArg(i);
-      std::string key = (arg_keys && i < arg_keys->size()) ? (*arg_keys)[i] : arg->getName().str();
+      std::string key = resolve_unique_arg_key(arg, i, arg_keys, used_arg_keys);
       unsigned bw = type_bw(arg->getType());
+      z3::expr arg_val(ctx_);
       if (input_regs_.contains(key)) {
         z3::expr reg_e = input_regs_.at(key);
         if (reg_e.get_sort().bv_size() != bw) {
@@ -202,11 +239,17 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
         }
         init_state.env.emplace(arg, reg_e);
         input_args_.try_emplace(key, reg_e);
+        arg_val = reg_e;
       } else {
-        std::string sym_name = (arg_keys && i < arg_keys->size()) ? (*arg_keys)[i] : ("arg_" + std::to_string(i));
+        std::string sym_name = (arg_keys && i < arg_keys->size()) ? (*arg_keys)[i] : key;
         z3::expr arg_e = ctx_.bv_const(sym_name.c_str(), bw);
         init_state.env.emplace(arg, arg_e);
         input_args_.try_emplace(sym_name, arg_e);
+        arg_val = arg_e;
+      }
+      if (total_frame_size > 0 && arg->getType()->isPointerTy() && arg->getType()->getPointerAddressSpace() == 0) {
+        constexpr uint64_t kCallerGuard = 0x10000ULL;
+        init_constraints_.push_back(z3::ult(arg_val, ctx_.bv_val(frame_region_lo - kCallerGuard, ptr_bits_)));
       }
     }
   }
@@ -383,7 +426,8 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
         if (llvm::isa<llvm::PHINode>(&I)) continue;
 
         if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
-          st.env.insert_or_assign(&I, ctx_.bv_val(alloca_addrs.at(ai), ptr_bits_));
+          z3::expr ptr_val = (frame_base + ctx_.bv_val(alloca_offsets.at(ai), ptr_bits_)).simplify();
+          st.env.insert_or_assign(&I, ptr_val);
           continue;
         }
 
@@ -581,7 +625,7 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
               out.trapped = (out.trapped || st.reach).simplify();
               break;
             }
-            if (intr->getType()->isStructTy()) continue;
+            if (is_overflow_intrinsic(intr->getIntrinsicID())) continue;
             if (intr->getIntrinsicID() == llvm::Intrinsic::memset) {
               if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(intr); msi && msi->isVolatile()) {
                 mark_unsound("Volatile llvm.memset");
@@ -678,7 +722,8 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
             const bool is_pure_intrinsic_uf = (ipol == intrinsics::Z3Policy::PureEntryUF);
             const bool is_generic_pure_external_uf =
                 (ipol == intrinsics::Z3Policy::None && callee->isDeclaration() && callee->doesNotAccessMemory() &&
-                 !call->doesNotReturn() && !callee->doesNotReturn() && !call->getType()->isVoidTy());
+                 (call->doesNotThrow() || callee->doesNotThrow()) && !call->doesNotReturn() &&
+                 !callee->doesNotReturn() && !call->getType()->isVoidTy());
             const bool is_pure_external_uf = is_pure_intrinsic_uf || is_generic_pure_external_uf;
             if (!is_pure_external_uf) {
               if (!callee->isDeclaration()) {
@@ -763,22 +808,25 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
           break;
         }
 
-        if (!llvm::isa<llvm::UnreachableInst>(&I)) {
-          active_st = &st;
-          Z3EvalResult pure_res = z3_eval_pure_instruction(&I, eval_ctx);
-          active_st = nullptr;
-          if (pure_res.ok()) {
-            st.env.insert_or_assign(&I, std::move(*pure_res.expr));
-            continue;
-          }
-          std::string reason = pure_res.reason.empty()
-                                   ? (std::string("Unsupported instruction in Z3Translator: ") + I.getOpcodeName())
-                                   : pure_res.reason;
-          if (!I.getType()->isVoidTy()) {
-            st.env.insert_or_assign(&I, fresh_unsound_bv("unsupported_inst", I.getType(), reason));
-          } else {
-            mark_unsound(reason);
-          }
+        if (llvm::isa<llvm::UnreachableInst>(&I)) {
+          out.ub_triggered = (out.ub_triggered || st.reach).simplify();
+          break;
+        }
+
+        active_st = &st;
+        Z3EvalResult pure_res = z3_eval_pure_instruction(&I, eval_ctx);
+        active_st = nullptr;
+        if (pure_res.ok()) {
+          st.env.insert_or_assign(&I, std::move(*pure_res.expr));
+          continue;
+        }
+        std::string reason = pure_res.reason.empty()
+                                 ? (std::string("Unsupported instruction in Z3Translator: ") + I.getOpcodeName())
+                                 : pure_res.reason;
+        if (!I.getType()->isVoidTy()) {
+          st.env.insert_or_assign(&I, fresh_unsound_bv("unsupported_inst", I.getType(), reason));
+        } else {
+          mark_unsound(reason);
         }
       }
     }
@@ -789,6 +837,7 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
 
   if (returns.empty()) {
     out.ret_expr = ctx_.bv_val(0, ptr_bits_);
+    out.local_mem = local0;
     out.ram_mem = initial_ram_;
     out.returned = ctx_.bool_val(false);
   } else {
@@ -803,6 +852,7 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
       any_ret = any_ret || returns[i].cond;
     }
     out.ret_expr = acc_ret.simplify();
+    out.local_mem = acc_lmem.simplify();
     out.ram_mem = acc_rmem.simplify();
     out.returned = any_ret.simplify();
     if (raw_abi) {

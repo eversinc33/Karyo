@@ -1837,7 +1837,7 @@ entry:
   //    may still share an uninterpreted function and prove equivalence.
   {
     auto mod_a = karyo::LiftedModule::from_ir(R"(
-declare i32 @ext_pure(i32) readnone
+declare i32 @ext_pure(i32) readnone nounwind
 
 define i32 @main(i32 %x) {
 entry:
@@ -1848,7 +1848,7 @@ entry:
 )",
                                               karyo::Arch::X86_64);
     auto mod_b = karyo::LiftedModule::from_ir(R"(
-declare i32 @ext_pure(i32) readnone
+declare i32 @ext_pure(i32) readnone nounwind
 
 define i32 @main(i32 %x) {
 entry:
@@ -1909,7 +1909,7 @@ entry:
   //    but Stage 2 Z3 proves equivalence via shared UF -> `fuzz_passed` MUST remain false.
   {
     auto mod_a = karyo::LiftedModule::from_ir(R"(
-declare i32 @ext_pure(i32) readnone
+declare i32 @ext_pure(i32) readnone nounwind
 
 define i32 @main(i32 %x) {
 entry:
@@ -1920,7 +1920,7 @@ entry:
 )",
                                               karyo::Arch::X86_64);
     auto mod_b = karyo::LiftedModule::from_ir(R"(
-declare i32 @ext_pure(i32) readnone
+declare i32 @ext_pure(i32) readnone nounwind
 
 define i32 @main(i32 %x) {
 entry:
@@ -2800,4 +2800,287 @@ entry:
   opts.fuzz_rounds = 16;
   auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, opts);
   EXPECT_NE(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
+}
+
+TEST(Phase3Z3Test, Phase2Soundness_DuplicateArgRegNamesNotFalseProven) {
+  auto mod_a = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i64 %rcx, i64 %y) {
+entry:
+  ret i64 %rcx
+}
+)",
+                                            karyo::Arch::X86_64);
+  auto mod_b = karyo::LiftedModule::from_ir(R"(
+define i64 @g(i64 %x, i64 %rcx) {
+entry:
+  ret i64 %rcx
+}
+)",
+                                            karyo::Arch::X86_64);
+  ASSERT_NE(mod_a, nullptr);
+  ASSERT_NE(mod_b, nullptr);
+
+  auto res_default = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  EXPECT_FALSE(res_default.equivalent) << res_default.reason;
+  EXPECT_EQ(res_default.status, karyo::EquivStatus::CounterexampleFound) << res_default.reason;
+
+  karyo::EquivOptions no_fuzz;
+  no_fuzz.fuzz_rounds = 0;
+  auto res_z3 = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, no_fuzz);
+  EXPECT_FALSE(res_z3.equivalent) << res_z3.reason;
+  EXPECT_EQ(res_z3.status, karyo::EquivStatus::CounterexampleFound) << res_z3.reason;
+}
+
+TEST(Phase3Z3Test, Phase2Soundness_Addrspace0PointerArgWritesCompared) {
+  // Negative: differing writes through addrspace(0) pointer argument must be refuted.
+  {
+    auto mod_a = karyo::LiftedModule::from_ir(R"(
+define void @f(ptr %p) {
+entry:
+  store i64 1, ptr %p
+  ret void
+}
+)",
+                                              karyo::Arch::X86_64);
+    auto mod_b = karyo::LiftedModule::from_ir(R"(
+define void @g(ptr %p) {
+entry:
+  store i64 2, ptr %p
+  ret void
+}
+)",
+                                              karyo::Arch::X86_64);
+    ASSERT_NE(mod_a, nullptr);
+    ASSERT_NE(mod_b, nullptr);
+
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
+  }
+
+  // Positive control: local alloca scratch write + load through addrspace(0) pointer arg does not false-refute.
+  {
+    auto mod_a = karyo::LiftedModule::from_ir(R"(
+define i64 @f(ptr %p, i64 %x) {
+entry:
+  %tmp = alloca i64, align 8
+  store i64 %x, ptr %tmp, align 8
+  %tv = load i64, ptr %tmp, align 8
+  %cur = load i64, ptr %p
+  %sum = add i64 %cur, %tv
+  store i64 %sum, ptr %p
+  ret i64 %sum
+}
+)",
+                                              karyo::Arch::X86_64);
+    auto mod_b = karyo::LiftedModule::from_ir(R"(
+define i64 @g(ptr %p, i64 %x) {
+entry:
+  %cur = load i64, ptr %p
+  %sum = add i64 %cur, %x
+  store i64 %sum, ptr %p
+  ret i64 %sum
+}
+)",
+                                              karyo::Arch::X86_64);
+    ASSERT_NE(mod_a, nullptr);
+    ASSERT_NE(mod_b, nullptr);
+
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_TRUE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
+  }
+}
+
+TEST(Phase3Z3Test, Phase2Soundness_AllocaAddressSymbolicNotHardcoded) {
+  auto mod_a = karyo::LiftedModule::from_ir(R"(
+define i64 @f() {
+entry:
+  %a = alloca i64, align 8
+  %p = ptrtoint ptr %a to i64
+  ret i64 %p
+}
+)",
+                                            karyo::Arch::X86_64);
+  auto mod_b = karyo::LiftedModule::from_ir(R"(
+define i64 @g() {
+entry:
+  ret i64 536870912
+}
+)",
+                                            karyo::Arch::X86_64);
+  ASSERT_NE(mod_a, nullptr);
+  ASSERT_NE(mod_b, nullptr);
+
+  auto res_default = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  EXPECT_FALSE(res_default.equivalent) << res_default.reason;
+  EXPECT_EQ(res_default.status, karyo::EquivStatus::CounterexampleFound) << res_default.reason;
+
+  karyo::EquivOptions no_fuzz;
+  no_fuzz.fuzz_rounds = 0;
+  auto res_z3 = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, no_fuzz);
+  EXPECT_FALSE(res_z3.equivalent) << res_z3.reason;
+  EXPECT_EQ(res_z3.status, karyo::EquivStatus::CounterexampleFound) << res_z3.reason;
+}
+
+TEST(Phase3Z3Test, Phase2Soundness_UninitializedAllocaNotFalseProven) {
+  auto mod_a = karyo::LiftedModule::from_ir(R"(
+define i64 @f() {
+entry:
+  %a = alloca i64, align 8
+  %v = load i64, ptr %a, align 8
+  ret i64 %v
+}
+)",
+                                            karyo::Arch::X86_64);
+  auto mod_b = karyo::LiftedModule::from_ir(R"(
+define i64 @g() {
+entry:
+  %b = alloca i64, align 8
+  %v = load i64, ptr %b, align 8
+  ret i64 %v
+}
+)",
+                                            karyo::Arch::X86_64);
+  ASSERT_NE(mod_a, nullptr);
+  ASSERT_NE(mod_b, nullptr);
+
+  auto res_default = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  EXPECT_FALSE(res_default.equivalent) << res_default.reason;
+  EXPECT_NE(res_default.status, karyo::EquivStatus::Proven) << res_default.reason;
+
+  karyo::EquivOptions no_fuzz;
+  no_fuzz.fuzz_rounds = 0;
+  auto res_z3 = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, no_fuzz);
+  EXPECT_FALSE(res_z3.equivalent) << res_z3.reason;
+  EXPECT_NE(res_z3.status, karyo::EquivStatus::Proven) << res_z3.reason;
+}
+
+TEST(Phase3Z3Test, Phase2Soundness_StructIntrinsicAndNonNounwindFailClosed) {
+  // (a) Unused struct-returning target intrinsic (e.g. rdrand) must fail closed (Unknown).
+  {
+    auto mod_a = karyo::LiftedModule::from_ir(R"(
+declare { i64, i32 } @llvm.x86.rdrand.64()
+
+define i64 @f() {
+entry:
+  %r = call { i64, i32 } @llvm.x86.rdrand.64()
+  ret i64 0
+}
+)",
+                                              karyo::Arch::X86_64);
+    auto mod_b = karyo::LiftedModule::from_ir(R"(
+define i64 @g() {
+entry:
+  ret i64 0
+}
+)",
+                                              karyo::Arch::X86_64);
+    ASSERT_NE(mod_a, nullptr);
+    ASSERT_NE(mod_b, nullptr);
+
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+  }
+
+  // (b) `readnone` declaration without `nounwind` may unwind/throw and must fail closed.
+  {
+    auto mod_a = karyo::LiftedModule::from_ir(R"(
+declare i32 @may_throw(i32) readnone
+
+define i32 @f(i32 %x) {
+entry:
+  %r = call i32 @may_throw(i32 %x)
+  %s = add i32 %r, 1
+  ret i32 %s
+}
+)",
+                                              karyo::Arch::X86_64);
+    auto mod_b = karyo::LiftedModule::from_ir(R"(
+declare i32 @may_throw(i32) readnone
+
+define i32 @g(i32 %x) {
+entry:
+  %r = call i32 @may_throw(i32 %x)
+  %s = add i32 1, %r
+  ret i32 %s
+}
+)",
+                                              karyo::Arch::X86_64);
+    ASSERT_NE(mod_a, nullptr);
+    ASSERT_NE(mod_b, nullptr);
+
+    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    EXPECT_FALSE(res.equivalent) << res.reason;
+    EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
+  }
+}
+
+TEST(Phase3Z3Test, Phase2Soundness_UnreachableWithDifferingWritesNotFalseProven) {
+  auto mod_a = karyo::LiftedModule::from_ir(R"(
+define void @f(ptr addrspace(1) %p) {
+entry:
+  store i64 1, ptr addrspace(1) %p
+  unreachable
+}
+)",
+                                            karyo::Arch::X86_64);
+  auto mod_b = karyo::LiftedModule::from_ir(R"(
+define void @g(ptr addrspace(1) %p) {
+entry:
+  store i64 2, ptr addrspace(1) %p
+  unreachable
+}
+)",
+                                            karyo::Arch::X86_64);
+  ASSERT_NE(mod_a, nullptr);
+  ASSERT_NE(mod_b, nullptr);
+
+  auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  EXPECT_FALSE(res.equivalent) << res.reason;
+  EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
+}
+
+TEST(Phase3Z3Test, Phase2Soundness_FoldOpaqueDoesNotFoldUnfrozenUndefXorSelf) {
+  // Negative: `%a = xor i64 %x, undef; %b = xor i64 %a, %a` has two independent `undef` reads.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i64 %x) {
+entry:
+  %a = xor i64 %x, undef
+  %b = xor i64 %a, %a
+  %c = icmp eq i64 %b, 0
+  br i1 %c, label %t, label %f
+t:
+  ret i64 1
+f:
+  ret i64 2
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(mod->module(), mod->arch()), 0u);
+  }
+
+  // Positive control: `freeze` anchors `%a` so `%f ^ %f == 0` is provably AlwaysTrue.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i64 %x) {
+entry:
+  %a = xor i64 %x, undef
+  %fr = freeze i64 %a
+  %b = xor i64 %fr, %fr
+  %c = icmp eq i64 %b, 0
+  br i1 %c, label %t, label %f
+t:
+  ret i64 1
+f:
+  ret i64 2
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(mod->module(), mod->arch()), 1u);
+  }
 }

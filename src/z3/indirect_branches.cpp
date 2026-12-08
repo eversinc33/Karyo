@@ -136,7 +136,7 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
       z3::params tp(ctx);
       tp.set("timeout", std::max<uint32_t>(1u, timeout_ms));
       trunc_s.set(tp);
-      translator.add_ram_init_constraints(trunc_s);
+      translator.add_init_constraints(trunc_s);
       trunc_s.add(sym.truncated);
       if (trunc_s.check() != z3::unsat) {
         sym_complete_base = false;
@@ -147,7 +147,7 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
       z3::params up(ctx);
       up.set("timeout", std::max<uint32_t>(1u, timeout_ms));
       ub_s.set(up);
-      translator.add_ram_init_constraints(ub_s);
+      translator.add_init_constraints(ub_s);
       ub_s.add(sym.ub_triggered);
       if (ub_s.check() != z3::unsat) {
         sym_complete_base = false;
@@ -168,7 +168,7 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
 
       auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
       z3::solver solver(ctx);
-      translator.add_ram_init_constraints(solver);
+      translator.add_init_constraints(solver);
       solver.add(site.reach);
       for (VA existing : tset.targets) {
         solver.add(site.target != ctx.bv_val(existing, site.target.get_sort().bv_size()));

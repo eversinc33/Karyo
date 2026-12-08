@@ -102,16 +102,20 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
   std::vector<std::string> arg_keys;
   if (!raw_abi) {
     arg_keys.reserve(fa->arg_size());
+    std::unordered_set<std::string> used_keys;
     for (unsigned i = 0; i < fa->arg_size(); ++i) {
       std::string na = fa->getArg(i)->getName().str();
       std::string nb = fb->getArg(i)->getName().str();
-      if (reg_set.contains(na) && (nb == na || !reg_set.contains(nb))) {
-        arg_keys.push_back(na);
-      } else if (reg_set.contains(nb) && !reg_set.contains(na)) {
-        arg_keys.push_back(nb);
+      std::string chosen;
+      if (reg_set.contains(na) && (nb == na || !reg_set.contains(nb)) && !used_keys.contains(na)) {
+        chosen = na;
+      } else if (reg_set.contains(nb) && !reg_set.contains(na) && !used_keys.contains(nb)) {
+        chosen = nb;
       } else {
-        arg_keys.push_back("arg_" + std::to_string(i));
+        chosen = "arg_" + std::to_string(i);
       }
+      used_keys.insert(chosen);
+      arg_keys.push_back(std::move(chosen));
     }
   }
 
@@ -248,7 +252,7 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
     }
 
     z3::solver solver = make_equiv_solver(ctx, opts.timeout_ms);
-    translator.add_ram_init_constraints(solver);
+    translator.add_init_constraints(solver);
 
     if (!sa.truncated.is_false() || !sb.truncated.is_false()) {
       solver.push();
@@ -271,7 +275,8 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
       if (ub_res != z3::unsat) {
         result.status = EquivStatus::Unknown;
         result.equivalent = false;
-        result.reason = "Undefined behavior (division/remainder/shift) is reachable; cannot prove equivalence";
+        result.reason =
+            "Undefined behavior (division/remainder/shift/unreachable) is reachable; cannot prove equivalence";
         return result;
       }
     }
@@ -286,6 +291,20 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
     z3::expr diff_body = (ret_a != ret_b);
     if (!z3::eq(sa.ram_mem, sb.ram_mem)) {
       diff_body = diff_body || (sa.ram_mem != sb.ram_mem);
+    }
+    if ((sa.has_as0_ptr_arg || sb.has_as0_ptr_arg) && !z3::eq(sa.local_mem, sb.local_mem)) {
+      z3::expr probe = ctx.bv_const("__as0_probe", ptr_bits);
+      z3::expr probe_in_caller = ctx.bool_val(true);
+      if (sa.frame_size > 0) {
+        probe_in_caller = probe_in_caller && (z3::ult(probe, sa.frame_base) ||
+                                              z3::uge(probe, sa.frame_base + ctx.bv_val(sa.frame_size, ptr_bits)));
+      }
+      if (sb.frame_size > 0) {
+        probe_in_caller = probe_in_caller && (z3::ult(probe, sb.frame_base) ||
+                                              z3::uge(probe, sb.frame_base + ctx.bv_val(sb.frame_size, ptr_bits)));
+      }
+      diff_body =
+          diff_body || (probe_in_caller && (z3::select(sa.local_mem, probe) != z3::select(sb.local_mem, probe)));
     }
     z3::expr diff_cond = (sa.trapped != sb.trapped) || (sa.returned != sb.returned) || (sa.returned && diff_body);
     if (raw_abi) {

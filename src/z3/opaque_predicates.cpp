@@ -83,6 +83,7 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
     };
 
     int cur_depth = 0;
+    bool cone_sub_undef = false;
     std::function<z3::expr(const llvm::Value*, int)> eval_cone;
     Z3IREvalContext cone_eval_ctx{
         ctx,
@@ -90,6 +91,9 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
         /*eval_operand=*/[&](const llvm::Value* op) -> z3::expr { return eval_cone(op, cur_depth + 1); },
         /*fresh_sym=*/
         [&](const char* prefix, unsigned bw) -> z3::expr {
+          if (std::string_view(prefix) == "undef") {
+            cone_sub_undef = true;
+          }
           std::string nm = std::string("op_") + prefix + "_" + std::to_string(next_sym_id++);
           return ctx.bv_const(nm.c_str(), bw);
         },
@@ -111,16 +115,28 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
     };
 
     eval_cone = [&](const llvm::Value* v, int depth) -> z3::expr {
+      const bool prev_undef = cone_sub_undef;
+      cone_sub_undef = false;
+      auto finish = [&](z3::expr result, bool cache) -> z3::expr {
+        const bool self_undef = cone_sub_undef;
+        cone_sub_undef = prev_undef || self_undef;
+        if (cache && !self_undef) {
+          cone_memo.emplace(v, result);
+        }
+        return result;
+      };
+
       if (Z3EvalResult pv = z3_eval_pure_value(v, cone_eval_ctx); pv.ok()) {
-        return *pv.expr;
+        return finish(*pv.expr, /*cache=*/false);
       }
 
-      auto mit = cone_memo.find(v);
-      if (mit != cone_memo.end()) return mit->second;
+      if (auto mit = cone_memo.find(v); mit != cone_memo.end()) {
+        return finish(mit->second, /*cache=*/false);
+      }
 
       unsigned v_bw = cone_type_bw(v->getType());
       if (depth > 48) {
-        return get_leaf_bv(v, v_bw);
+        return finish(get_leaf_bv(v, v_bw), /*cache=*/false);
       }
 
       if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
@@ -368,8 +384,7 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
             phi_invariants.push_back(disj.simplify());
           }
         }
-        cone_memo.emplace(v, leaf);
-        return leaf;
+        return finish(leaf, /*cache=*/true);
       }
 
       if (auto* li = llvm::dyn_cast<llvm::LoadInst>(v)) {
@@ -388,16 +403,13 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
               if (!target_writes.may_alias_any(load_va, load_bytes)) {
                 if (auto cval = overlay->read_const_uint(load_va, load_bytes)) {
                   z3::expr ce_val = ctx.bv_val(*cval, v_bw);
-                  cone_memo.emplace(v, ce_val);
-                  return ce_val;
+                  return finish(ce_val, /*cache=*/true);
                 }
               }
             }
           }
         }
-        z3::expr leaf = get_leaf_bv(v, v_bw);
-        cone_memo.emplace(v, leaf);
-        return leaf;
+        return finish(get_leaf_bv(v, v_bw), /*cache=*/true);
       }
 
       if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
@@ -406,14 +418,15 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
         Z3EvalResult pure_res = z3_eval_pure_instruction(inst, cone_eval_ctx);
         cur_depth = prev_depth;
         if (pure_res.ok()) {
-          cone_memo.emplace(v, *pure_res.expr);
-          return *pure_res.expr;
+          if (llvm::isa<llvm::FreezeInst>(inst)) {
+            // `freeze` anchors any incoming `undef` to one consistent symbolic value.
+            cone_sub_undef = false;
+          }
+          return finish(*pure_res.expr, /*cache=*/true);
         }
       }
 
-      z3::expr leaf = get_leaf_bv(v, v_bw);
-      cone_memo.emplace(v, leaf);
-      return leaf;
+      return finish(get_leaf_bv(v, v_bw), /*cache=*/true);
     };
 
     struct FoldAction {

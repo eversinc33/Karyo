@@ -4,6 +4,7 @@
 #include <karyo/z3_engine.hpp>
 
 #include <llvm/IR/Function.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
 #include <z3++.h>
@@ -12,6 +13,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -35,6 +37,43 @@ bool is_raw_state_func(const llvm::Function& F, Arch arch);
 bool llvm_types_compatible(const llvm::Type* ta, const llvm::Type* tb);
 std::vector<std::string> state_reg_names(Arch arch);
 
+inline std::string resolve_unique_arg_key(const llvm::Argument* arg, unsigned i,
+                                          const std::vector<std::string>* arg_keys,
+                                          std::unordered_set<std::string>& used_keys) {
+  std::string key;
+  if (arg_keys && i < arg_keys->size()) {
+    key = (*arg_keys)[i];
+  } else {
+    std::string cand = arg ? arg->getName().str() : std::string();
+    if (!cand.empty() && !used_keys.contains(cand)) {
+      key = std::move(cand);
+    } else {
+      std::string base = "arg_" + std::to_string(i);
+      key = base;
+      unsigned sfx = 0;
+      while (used_keys.contains(key)) {
+        key = base + "_" + std::to_string(sfx++);
+      }
+    }
+  }
+  used_keys.insert(key);
+  return key;
+}
+
+inline bool is_overflow_intrinsic(llvm::Intrinsic::ID id) {
+  switch (id) {
+    case llvm::Intrinsic::uadd_with_overflow:
+    case llvm::Intrinsic::sadd_with_overflow:
+    case llvm::Intrinsic::usub_with_overflow:
+    case llvm::Intrinsic::ssub_with_overflow:
+    case llvm::Intrinsic::umul_with_overflow:
+    case llvm::Intrinsic::smul_with_overflow:
+      return true;
+    default:
+      return false;
+  }
+}
+
 struct ConcreteRunResult {
   bool ok = false;
   bool trapped = false;
@@ -49,7 +88,11 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
 
 struct SymFunctionResult {
   z3::expr ret_expr;
+  z3::expr local_mem;
   z3::expr ram_mem;
+  z3::expr frame_base;
+  uint64_t frame_size = 0;
+  bool has_as0_ptr_arg = false;
   z3::expr returned;
   z3::expr trapped;
   z3::expr truncated;
@@ -69,7 +112,9 @@ struct SymFunctionResult {
 
   explicit SymFunctionResult(z3::context& c)
       : ret_expr(c),
+        local_mem(c),
         ram_mem(c),
+        frame_base(c),
         returned(c.bool_val(false)),
         trapped(c.bool_val(false)),
         truncated(c.bool_val(false)),
@@ -84,7 +129,8 @@ class Z3Translator {
         ptr_bits_(arch_ptr_size(arch) * 8),
         ptr_bytes_(arch_ptr_size(arch)),
         overlay_(overlay),
-        initial_ram_(ctx.constant("ram0", ctx.array_sort(ctx.bv_sort(ptr_bits_), ctx.bv_sort(8)))) {
+        initial_ram_(ctx.constant("ram0", ctx.array_sort(ctx.bv_sort(ptr_bits_), ctx.bv_sort(8)))),
+        initial_caller_as0_(ctx.constant("caller_as0", ctx.array_sort(ctx.bv_sort(ptr_bits_), ctx.bv_sort(8)))) {
     // Create shared symbolic inputs for standard ABI and raw_state_abi
     for (const auto& rn : state_reg_names(arch)) {
       input_regs_.emplace(rn, ctx_.bv_const(rn.c_str(), ptr_bits_));
@@ -94,9 +140,12 @@ class Z3Translator {
   const std::map<std::string, z3::expr>& input_regs() const { return input_regs_; }
   const std::map<std::string, z3::expr>& input_args() const { return input_args_; }
 
-  void add_ram_init_constraints(z3::solver& solver) const {
+  void add_init_constraints(z3::solver& solver) const {
     for (const auto& [va, byte] : seeded_ram_bytes_) {
       solver.add(z3::select(initial_ram_, ctx_.bv_val(va, ptr_bits_)) == ctx_.bv_val(byte, 8));
+    }
+    for (const auto& c : init_constraints_) {
+      solver.add(c);
     }
   }
 
@@ -112,10 +161,13 @@ class Z3Translator {
   uint32_t ptr_bytes_;
   const OverlayMap* overlay_;
   z3::expr initial_ram_;
+  z3::expr initial_caller_as0_;
+  std::vector<z3::expr> init_constraints_;
   std::map<VA, uint8_t> seeded_ram_bytes_;
   std::map<std::string, z3::expr> input_regs_;
   std::map<std::string, z3::expr> input_args_;
   uint64_t next_undef_id_ = 0;
+  uint64_t next_translation_id_ = 0;
 };
 
 z3::solver make_equiv_solver(z3::context& ctx, uint32_t timeout_ms);

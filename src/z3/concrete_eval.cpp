@@ -212,13 +212,14 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
     }
   };
 
-  auto read_le = [&](const std::unordered_map<uint64_t, uint8_t>& mem, uint64_t addr, unsigned bits) -> llvm::APInt {
+  auto read_le = [&](const std::unordered_map<uint64_t, uint8_t>& mem, uint64_t addr,
+                     unsigned bits) -> std::optional<llvm::APInt> {
     unsigned bytes = bit_width_to_byte_size(bits);
     llvm::APInt out(bytes * 8, 0);
     for (unsigned i = 0; i < bytes; ++i) {
-      uint8_t b = 0;
-      if (auto it = mem.find(addr + i); it != mem.end()) b = it->second;
-      out.insertBits(llvm::APInt(8, b), i * 8);
+      auto it = mem.find(addr + i);
+      if (it == mem.end()) return std::nullopt;
+      out.insertBits(llvm::APInt(8, it->second), i * 8);
     }
     return out.trunc(bits);
   };
@@ -232,18 +233,14 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
       write_le(local_mem, kStateBase + i * ptr_bytes, llvm::APInt(ptr_bits, v));
     }
   } else {
+    std::unordered_set<std::string> used_arg_keys;
     for (unsigned i = 0; i < F.arg_size(); ++i) {
       const auto* arg = F.getArg(i);
       if (!arg->getType()->isIntOrPtrTy()) return res;
+      if (arg->getType()->isPointerTy() && arg->getType()->getPointerAddressSpace() == 0) return res;
       unsigned bw = arg->getType()->isIntegerTy() ? arg->getType()->getIntegerBitWidth() : ptr_bits;
-      uint64_t v = 0;
-      if (arg_keys && i < arg_keys->size() && inputs.contains((*arg_keys)[i])) {
-        v = inputs.at((*arg_keys)[i]);
-      } else if (std::string aname = arg->getName().str(); !aname.empty() && inputs.contains(aname)) {
-        v = inputs.at(aname);
-      } else if (std::string fallback = "arg_" + std::to_string(i); inputs.contains(fallback)) {
-        v = inputs.at(fallback);
-      }
+      std::string key = resolve_unique_arg_key(arg, i, arg_keys, used_arg_keys);
+      uint64_t v = inputs.contains(key) ? inputs.at(key) : 0;
       env[arg] = llvm::APInt(bw, v);
     }
   }
@@ -361,7 +358,9 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
           }
           env[&I] = out.trunc(bw);
         } else {
-          env[&I] = read_le(local_mem, addr, bw);
+          auto lv = read_le(local_mem, addr, bw);
+          if (!lv) return res;
+          env[&I] = std::move(*lv);
         }
         continue;
       }
@@ -541,7 +540,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
           res.ok = true;
           return res;
         }
-        if (intr->getType()->isStructTy()) {
+        if (is_overflow_intrinsic(intr->getIntrinsicID())) {
           // Handled when ExtractValueInst inspects this IntrinsicInst
           continue;
         }
@@ -615,7 +614,9 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         if (raw_abi) {
           for (size_t i = 0; i < rnames.size(); ++i) {
             if (rnames[i] == "rsp" || rnames[i] == "esp") continue;
-            res.state_out[i] = read_le(local_mem, kStateBase + i * ptr_bytes, ptr_bits).getZExtValue();
+            auto sv = read_le(local_mem, kStateBase + i * ptr_bytes, ptr_bits);
+            if (!sv) return res;
+            res.state_out[i] = sv->getZExtValue();
           }
         }
         res.target_writes = std::move(target_writes);
