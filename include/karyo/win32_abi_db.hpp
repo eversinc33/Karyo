@@ -17,4 +17,8 @@ struct Win32ApiSig {
 /// Looks up a Win32 API signature by name (tolerates optional `__imp_`, leading `_`, and `@N` decoration).
 std::optional<Win32ApiSig> lookup_win32_api(std::string_view raw_name);
 
+/// Returns standard 32-bit Win32 callee stack-cleanup byte count for known `__stdcall`/`__fastcall`
+/// decorations or Windows API names, or 0 for `cdecl` / unknown exports.
+uint32_t win32_stdcall_pop_bytes(std::string_view api_name);
+
 }  // namespace karyo

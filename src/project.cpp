@@ -259,9 +259,16 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
   return rep;
 }
 
-EmulationResult Project::emulate_function(VA va, const OverlayMap* overlay, const EmulationOptions& opts) const {
+EmulationResult Project::emulate_function(VA va, const OverlayMap* overlay, const EmulationOptions& opts,
+                                          const EmulationInputCase* input_case) const {
   MicroEmulator emu(image_->arch());
-  return emu.emulate(*image_, va, overlay, opts);
+  if (!input_case) {
+    return emu.emulate(*image_, va, overlay, opts);
+  }
+  OverlayMap eff_ov = overlay ? overlay->clone() : image_->clone_overlay();
+  EmulationOptions eff_opts = opts;
+  MicroEmulator::marshal_input_case(image_->arch(), *input_case, eff_opts, eff_ov, nullptr, image_.get());
+  return emu.emulate(*image_, va, &eff_ov, eff_opts);
 }
 
 ConcolicReport Project::explore_concolic(const ConcolicOptions& opts, const OverlayMap* overlay) {

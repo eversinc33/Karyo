@@ -5,6 +5,7 @@
 #include <karyo/pe_image.hpp>
 #include <karyo/pe_patcher.hpp>
 #include <karyo/project.hpp>
+#include <karyo/win32_abi_db.hpp>
 
 #include <cstring>
 #include <filesystem>
@@ -564,4 +565,53 @@ TEST(PEImageTest, PEImageSha256MatchesStandardVector) {
   auto empty_img = karyo::PEImage::from_raw_code(karyo::Arch::X86_64, 0x140000000ULL, 0x140001000ULL, {}, "empty.bin");
   ASSERT_NE(empty_img, nullptr);
   EXPECT_EQ(empty_img->sha256(), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+}
+
+TEST(PEImageTest, Win32AbiDbFastcallAndLeadingUnderscoreSymbols) {
+  EXPECT_EQ(karyo::win32_stdcall_pop_bytes("@foo@4"), 0u);
+  EXPECT_EQ(karyo::win32_stdcall_pop_bytes("@foo@8"), 0u);
+  EXPECT_EQ(karyo::win32_stdcall_pop_bytes("@foo@12"), 4u);
+  EXPECT_EQ(karyo::win32_stdcall_pop_bytes("_Bar@12"), 12u);
+
+  auto s_cxx = karyo::lookup_win32_api("_CxxThrowException@8");
+  ASSERT_TRUE(s_cxx.has_value());
+  EXPECT_TRUE(s_cxx->is_noreturn);
+
+  auto s_exit = karyo::lookup_win32_api("_exit");
+  ASSERT_TRUE(s_exit.has_value());
+  EXPECT_TRUE(s_exit->is_noreturn);
+  EXPECT_EQ(s_exit->x86_stdcall_pop_bytes(), 0u);
+
+  auto s_imp_exit = karyo::lookup_win32_api("__imp__exit");
+  ASSERT_TRUE(s_imp_exit.has_value());
+  EXPECT_TRUE(s_imp_exit->is_noreturn);
+
+  auto s_ep = karyo::lookup_win32_api("__imp__ExitProcess@4");
+  ASSERT_TRUE(s_ep.has_value());
+  EXPECT_TRUE(s_ep->is_noreturn);
+  EXPECT_EQ(s_ep->x86_stdcall_pop_bytes(), 4u);
+}
+
+TEST(PEImageTest, VerifyByEmulationDynamicScratchAvoidsCollisionWithBaseAndMem) {
+  // movzx eax, byte ptr [rcx]; mov edx, 0x60000000; add eax, dword ptr [rdx]; ret
+  const std::vector<uint8_t> code = {
+      0x0F, 0xB6, 0x01,              // movzx eax, byte [rcx]
+      0xBA, 0x00, 0x00, 0x00, 0x60,  // mov edx, 0x60000000
+      0x03, 0x02,                    // add eax, [rdx]
+      0xC3                           // ret
+  };
+  const std::vector<uint8_t> rdata(8, 0);
+  const auto pe_bytes = build_minimal_pe64(code, rdata);
+  auto img = karyo::PEImage::load_bytes(pe_bytes, "scratch_collision.exe");
+  ASSERT_NE(img, nullptr);
+
+  karyo::EmulationInputCase ic;
+  ic.args = {karyo::EmulationArg::from_bytes({0x41})};
+  ic.mem[0x60000000ULL] = {0x10, 0x00, 0x00, 0x00};
+
+  auto diff =
+      karyo::MicroEmulator::verify_by_emulation(*img, 0x140001000ULL, *img, 0x140001000ULL, {ic}, nullptr, nullptr);
+  ASSERT_TRUE(diff.passed) << diff.reason;
+  ASSERT_EQ(diff.results.size(), 1u);
+  EXPECT_EQ(diff.results[0].expected_ret, 0x51ULL);
 }

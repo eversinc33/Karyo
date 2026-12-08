@@ -508,3 +508,13 @@ entry:
     assert ir.fold_load_const(ld, 42) is False
     assert ir._version == v0
     assert ir.graph() is g0
+
+
+def test_emulate_input_case_avoids_scratch_collision_with_mem_and_matches_verify(tmp_path: Path) -> None:
+    # movzx eax, byte ptr [rcx]; mov edx, 0x60000000; add eax, dword ptr [rdx]; ret
+    code = b"\x0F\xB6\x01\xBA\x00\x00\x00\x60\x03\x02\xC3"
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code, tmp_path / "scratch_py")
+    ic = karyo.InputCase(args=[b"\x41"], mem={0x60000000: b"\x10\x00\x00\x00"})
+    res = proj.emulate(0x140001000, input_case=ic)
+    assert res.halted_cleanly, res.error
+    assert res.final_regs["rax"] == 0x51

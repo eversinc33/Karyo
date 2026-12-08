@@ -131,6 +131,9 @@ const std::unordered_map<std::string_view, Win32ApiSig>& api_table() {
       {"abort", {0, false, true}},
       {"exit", {1, false, true}},
       {"_exit", {1, false, true}},
+      {"_Exit", {1, false, true}},
+      {"_CxxThrowException", {2, true, true}},
+      {"_invalid_parameter_noinfo_noreturn", {0, false, true}},
   };
   return kTable;
 }
@@ -138,12 +141,51 @@ const std::unordered_map<std::string_view, Win32ApiSig>& api_table() {
 }  // namespace
 
 std::optional<Win32ApiSig> lookup_win32_api(std::string_view raw_name) {
-  const std::string norm = demangle_coff_symbol(raw_name, Arch::X86).base_name;
   const auto& tbl = api_table();
+
+  // Check exact name modulo `__imp_`, leading `@`, and `@N` stack suffix first so leading-underscore
+  // CRT/EH APIs such as `_exit` and `_CxxThrowException` match before falling back to demangling `_`.
+  std::string_view trimmed = raw_name;
+  static constexpr std::string_view kImpPrefix("__imp_");
+  if (trimmed.starts_with(kImpPrefix)) {
+    trimmed.remove_prefix(kImpPrefix.size());
+  }
+  if (!trimmed.empty() && trimmed.front() == '@') {
+    trimmed.remove_prefix(1);
+  }
+  if (size_t at = trimmed.rfind('@'); at != std::string_view::npos && at > 0 && at + 1 < trimmed.size()) {
+    bool digits = true;
+    for (char c : trimmed.substr(at + 1)) {
+      if (c < '0' || c > '9') {
+        digits = false;
+        break;
+      }
+    }
+    if (digits) trimmed = trimmed.substr(0, at);
+  }
+  if (auto it = tbl.find(trimmed); it != tbl.end()) {
+    return it->second;
+  }
+
+  const std::string norm = demangle_coff_symbol(raw_name, Arch::X86).base_name;
   if (auto it = tbl.find(norm); it != tbl.end()) {
     return it->second;
   }
   return std::nullopt;
+}
+
+uint32_t win32_stdcall_pop_bytes(std::string_view raw_name) {
+  const DemangledCoffSymbol dem = demangle_coff_symbol(raw_name, Arch::X86);
+  if (dem.stack_bytes) {
+    if (dem.is_fastcall) {
+      return (*dem.stack_bytes > 8u) ? (*dem.stack_bytes - 8u) : 0u;
+    }
+    return *dem.stack_bytes;
+  }
+  if (auto sig = lookup_win32_api(raw_name)) {
+    return sig->x86_stdcall_pop_bytes();
+  }
+  return 0;
 }
 
 }  // namespace karyo

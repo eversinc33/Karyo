@@ -84,7 +84,8 @@ class Project {
                                                uint32_t max_iters = 4, uint32_t max_targets = 32);
 
   /// Concrete Unicorn micro-emulation of `va` for unpacking, trace capture, and snapshots.
-  EmulationResult emulate_function(VA va, const OverlayMap* overlay = nullptr, const EmulationOptions& opts = {}) const;
+  EmulationResult emulate_function(VA va, const OverlayMap* overlay = nullptr, const EmulationOptions& opts = {},
+                                   const EmulationInputCase* input_case = nullptr) const;
 
   /// Runs VPC-sensitive concolic CFG exploration & specialization starting at `opts.entry_va`.
   ConcolicReport explore_concolic(const ConcolicOptions& opts, const OverlayMap* overlay = nullptr);

@@ -319,63 +319,17 @@ class Project:
         input_case: Optional[InputCase] = None,
     ) -> EmulationResult:
         va = self._resolve_va(va_or_fn)
-        eff_overlay = overlay
-        eff_regs: Optional[Dict[str, int]] = dict(regs) if regs is not None else None
-        eff_stack_args: Optional[List[int]] = list(stack_args) if stack_args is not None else None
-        eff_snaps: Optional[List[tuple[int, int]]] = (
-            list(snapshot_ranges) if snapshot_ranges is not None else None
-        )
-        if input_case is not None:
-            ic = input_case.to_native_dict()
-            eff_overlay = (overlay if overlay is not None else self.overlay).clone()
-            staged_regs: Dict[str, int] = {}
-            staged_stack: List[int] = []
-            win64_arg_regs = ("rcx", "rdx", "r8", "r9")
-            next_scratch = 0x60000000
-            for ai, aval in enumerate(ic["args"]):
-                if isinstance(aval, (bytes, bytearray)):
-                    arg_va = next_scratch
-                    payload = bytes(aval) if aval else b"\x00"
-                    eff_overlay.add_mutable(arg_va, payload, label="emu_arg_buf")
-                    next_scratch = (next_scratch + len(payload) + 0xFF) & ~0xFF
-                    bind_val = arg_va
-                else:
-                    bind_val = int(aval)
-                if self.arch == "x86_64":
-                    if ai < 4:
-                        staged_regs[win64_arg_regs[ai]] = bind_val
-                    else:
-                        staged_stack.append(bind_val)
-                else:
-                    staged_stack.append(bind_val)
-                    if ai == 0 and "ecx" not in ic["regs"]:
-                        staged_regs["ecx"] = bind_val
-                    if ai == 1 and "edx" not in ic["regs"]:
-                        staged_regs["edx"] = bind_val
-            staged_regs.update(ic["regs"])
-            if eff_regs is not None:
-                staged_regs.update(eff_regs)
-            eff_regs = staged_regs
-            staged_stack.extend(ic["stack_args"])
-            if eff_stack_args is not None:
-                staged_stack.extend(eff_stack_args)
-            eff_stack_args = staged_stack if staged_stack else None
-            for mva, mbytes in ic["mem"].items():
-                eff_overlay.add_mutable(int(mva), bytes(mbytes), label="emu_case_mem")
-            if ic["compare_mem"]:
-                eff_snaps = list(eff_snaps or []) + list(ic["compare_mem"])
-
-        ov_handle = eff_overlay._handle if eff_overlay is not None else None
+        ov_handle = overlay._handle if overlay is not None else None
         raw = _native.project_emulate_function(
             self._handle,
             va,
             ov_handle,
-            eff_regs,
+            dict(regs) if regs is not None else None,
             stop_va,
             max_insns,
-            eff_snaps,
+            list(snapshot_ranges) if snapshot_ranges is not None else None,
             record_trace,
-            list(eff_stack_args) if eff_stack_args is not None else None,
+            list(stack_args) if stack_args is not None else None,
             stub_iat,
             1 if map_teb_peb else 0,
             stack_base_override,
@@ -386,6 +340,7 @@ class Project:
             list(watch_pcs) if watch_pcs is not None else None,
             max_bp_hits,
             1 if capture_write_regs else 0,
+            input_case.to_native_dict() if input_case is not None else None,
         )
         raw["mem_writes"] = [MemWriteEvent(**mw) for mw in raw.get("mem_writes", [])]
         raw["bp_hits"] = [BreakpointHit(**bh) for bh in raw.get("bp_hits", [])]

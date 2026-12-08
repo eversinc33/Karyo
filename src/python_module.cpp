@@ -1645,6 +1645,87 @@ bool parse_va_seq(PyObject* seq_obj, std::vector<karyo::VA>& out) {
   Py_DECREF(iter);
   return !PyErr_Occurred();
 }
+
+bool parse_emulation_input_case(PyObject* item, karyo::EmulationInputCase& ic) {
+  if (!PyDict_Check(item)) {
+    PyErr_SetString(PyExc_TypeError, "Each input case must be a dict");
+    return false;
+  }
+  if (PyObject* a_seq = PyDict_GetItemString(item, "args"); a_seq && a_seq != Py_None) {
+    PyObject* a_it = PyObject_GetIter(a_seq);
+    if (!a_it) return false;
+    PyObject* av = nullptr;
+    while ((av = PyIter_Next(a_it)) != nullptr) {
+      karyo::EmulationArg ea;
+      if (PyBytes_Check(av)) {
+        ea.is_buffer = true;
+        char* bptr = nullptr;
+        Py_ssize_t blen = 0;
+        PyBytes_AsStringAndSize(av, &bptr, &blen);
+        ea.buffer.assign(reinterpret_cast<const uint8_t*>(bptr), reinterpret_cast<const uint8_t*>(bptr) + blen);
+      } else if (PyByteArray_Check(av)) {
+        ea.is_buffer = true;
+        const char* bptr = PyByteArray_AsString(av);
+        Py_ssize_t blen = PyByteArray_Size(av);
+        ea.buffer.assign(reinterpret_cast<const uint8_t*>(bptr), reinterpret_cast<const uint8_t*>(bptr) + blen);
+      } else {
+        ea.is_buffer = false;
+        ea.scalar = PyLong_AsUnsignedLongLongMask(av);
+      }
+      Py_DECREF(av);
+      if (PyErr_Occurred()) {
+        Py_DECREF(a_it);
+        return false;
+      }
+      ic.args.push_back(std::move(ea));
+    }
+    Py_DECREF(a_it);
+    if (PyErr_Occurred()) return false;
+  }
+
+  if (PyObject* r_d = PyDict_GetItemString(item, "regs")) {
+    if (!parse_reg_dict(r_d, ic.regs)) return false;
+  }
+
+  if (PyObject* sa_seq = PyDict_GetItemString(item, "stack_args"); sa_seq && sa_seq != Py_None) {
+    PyObject* sa_it = PyObject_GetIter(sa_seq);
+    if (!sa_it) return false;
+    PyObject* sv = nullptr;
+    while ((sv = PyIter_Next(sa_it)) != nullptr) {
+      uint64_t val = PyLong_AsUnsignedLongLongMask(sv);
+      Py_DECREF(sv);
+      if (PyErr_Occurred()) {
+        Py_DECREF(sa_it);
+        return false;
+      }
+      ic.stack_args.push_back(val);
+    }
+    Py_DECREF(sa_it);
+    if (PyErr_Occurred()) return false;
+  }
+
+  if (PyObject* m_d = PyDict_GetItemString(item, "mem"); m_d && m_d != Py_None) {
+    if (!PyDict_Check(m_d)) {
+      PyErr_SetString(PyExc_TypeError, "InputCase.mem must be a dict");
+      return false;
+    }
+    PyObject *mk, *mv;
+    Py_ssize_t mpos = 0;
+    while (PyDict_Next(m_d, &mpos, &mk, &mv)) {
+      karyo::VA mva = PyLong_AsUnsignedLongLong(mk);
+      if (PyErr_Occurred()) return false;
+      Py_buffer mbuf{};
+      if (PyObject_GetBuffer(mv, &mbuf, PyBUF_SIMPLE) != 0) return false;
+      ic.mem[mva].assign(static_cast<const uint8_t*>(mbuf.buf), static_cast<const uint8_t*>(mbuf.buf) + mbuf.len);
+      PyBuffer_Release(&mbuf);
+    }
+  }
+
+  if (PyObject* cm_seq = PyDict_GetItemString(item, "compare_mem")) {
+    if (!parse_snap_ranges(cm_seq, ic.compare_mem)) return false;
+  }
+  return true;
+}
 }  // namespace
 
 PyObject* py_project_emulate_function(PyObject*, PyObject* args) {
@@ -1667,10 +1748,11 @@ PyObject* py_project_emulate_function(PyObject*, PyObject* args) {
   PyObject* watch_pcs_obj = Py_None;
   unsigned long max_bp_hits = 256;
   int capture_write_regs = 0;
-  if (!PyArg_ParseTuple(args, "OK|OOOkOpOppOOkkOOkp", &cap, &va, &ov_cap, &regs_obj, &stop_va_obj, &max_insns,
+  PyObject* input_case_obj = Py_None;
+  if (!PyArg_ParseTuple(args, "OK|OOOkOpOppOOkkOOkpO", &cap, &va, &ov_cap, &regs_obj, &stop_va_obj, &max_insns,
                         &snaps_obj, &record_trace, &stack_args_obj, &stub_iat, &map_teb_peb, &stack_base_obj,
                         &watch_ranges_obj, &max_write_events, &stop_after_indirect_jumps, &break_pcs_obj,
-                        &watch_pcs_obj, &max_bp_hits, &capture_write_regs)) {
+                        &watch_pcs_obj, &max_bp_hits, &capture_write_regs, &input_case_obj)) {
     return nullptr;
   }
   auto proj = unwrap_shared<karyo::Project>(cap, kProjectCap);
@@ -1714,9 +1796,14 @@ PyObject* py_project_emulate_function(PyObject*, PyObject* args) {
     opts.stop_va = PyLong_AsUnsignedLongLong(stop_va_obj);
     if (PyErr_Occurred()) return nullptr;
   }
+  karyo::EmulationInputCase input_case;
+  const bool has_input_case = (input_case_obj != Py_None);
+  if (has_input_case && !parse_emulation_input_case(input_case_obj, input_case)) {
+    return nullptr;
+  }
 
   KARYO_PY_TRY
-  auto res = proj->emulate_function(va, ov.get(), opts);
+  auto res = proj->emulate_function(va, ov.get(), opts, has_input_case ? &input_case : nullptr);
 
   PyObject* fregs = reg_map_to_pydict(res.final_regs);
 
@@ -2684,106 +2771,17 @@ PyObject* py_project_verify_by_emulation(PyObject*, PyObject* args) {
     if (!iter) return nullptr;
     PyObject* item = nullptr;
     while ((item = PyIter_Next(iter)) != nullptr) {
-      if (!PyDict_Check(item)) {
-        Py_DECREF(item);
+      karyo::EmulationInputCase ic;
+      bool ok = parse_emulation_input_case(item, ic);
+      Py_DECREF(item);
+      if (!ok) {
         Py_DECREF(iter);
-        PyErr_SetString(PyExc_TypeError, "Each input case must be a dict");
         return nullptr;
       }
-      karyo::EmulationInputCase ic;
-      if (PyObject* a_seq = PyDict_GetItemString(item, "args"); a_seq && a_seq != Py_None) {
-        PyObject* a_it = PyObject_GetIter(a_seq);
-        if (!a_it) {
-          Py_DECREF(item);
-          Py_DECREF(iter);
-          return nullptr;
-        }
-        PyObject* av = nullptr;
-        while ((av = PyIter_Next(a_it)) != nullptr) {
-          karyo::EmulationArg ea;
-          if (PyBytes_Check(av)) {
-            ea.is_buffer = true;
-            char* bptr = nullptr;
-            Py_ssize_t blen = 0;
-            PyBytes_AsStringAndSize(av, &bptr, &blen);
-            ea.buffer.assign(reinterpret_cast<const uint8_t*>(bptr), reinterpret_cast<const uint8_t*>(bptr) + blen);
-          } else if (PyByteArray_Check(av)) {
-            ea.is_buffer = true;
-            const char* bptr = PyByteArray_AsString(av);
-            Py_ssize_t blen = PyByteArray_Size(av);
-            ea.buffer.assign(reinterpret_cast<const uint8_t*>(bptr), reinterpret_cast<const uint8_t*>(bptr) + blen);
-          } else {
-            ea.is_buffer = false;
-            ea.scalar = PyLong_AsUnsignedLongLongMask(av);
-          }
-          Py_DECREF(av);
-          if (PyErr_Occurred()) {
-            Py_DECREF(a_it);
-            Py_DECREF(item);
-            Py_DECREF(iter);
-            return nullptr;
-          }
-          ic.args.push_back(std::move(ea));
-        }
-        Py_DECREF(a_it);
-      }
-
-      if (PyObject* r_d = PyDict_GetItemString(item, "regs")) {
-        if (!parse_reg_dict(r_d, ic.regs)) {
-          Py_DECREF(item);
-          Py_DECREF(iter);
-          return nullptr;
-        }
-      }
-
-      if (PyObject* sa_seq = PyDict_GetItemString(item, "stack_args"); sa_seq && sa_seq != Py_None) {
-        PyObject* sa_it = PyObject_GetIter(sa_seq);
-        if (!sa_it) {
-          Py_DECREF(item);
-          Py_DECREF(iter);
-          return nullptr;
-        }
-        PyObject* sv = nullptr;
-        while ((sv = PyIter_Next(sa_it)) != nullptr) {
-          ic.stack_args.push_back(PyLong_AsUnsignedLongLongMask(sv));
-          Py_DECREF(sv);
-        }
-        Py_DECREF(sa_it);
-        if (PyErr_Occurred()) {
-          Py_DECREF(item);
-          Py_DECREF(iter);
-          return nullptr;
-        }
-      }
-
-      if (PyObject* m_d = PyDict_GetItemString(item, "mem"); m_d && m_d != Py_None && PyDict_Check(m_d)) {
-        PyObject *mk, *mv;
-        Py_ssize_t mpos = 0;
-        while (PyDict_Next(m_d, &mpos, &mk, &mv)) {
-          karyo::VA mva = PyLong_AsUnsignedLongLong(mk);
-          Py_buffer mbuf{};
-          if (PyObject_GetBuffer(mv, &mbuf, PyBUF_SIMPLE) != 0) {
-            Py_DECREF(item);
-            Py_DECREF(iter);
-            return nullptr;
-          }
-          ic.mem[mva].assign(static_cast<const uint8_t*>(mbuf.buf), static_cast<const uint8_t*>(mbuf.buf) + mbuf.len);
-          PyBuffer_Release(&mbuf);
-        }
-      }
-
-      if (PyObject* cm_seq = PyDict_GetItemString(item, "compare_mem")) {
-        if (!parse_snap_ranges(cm_seq, ic.compare_mem)) {
-          Py_DECREF(item);
-          Py_DECREF(iter);
-          return nullptr;
-        }
-      }
-
       cases.push_back(std::move(ic));
-      Py_DECREF(item);
     }
     Py_DECREF(iter);
+    if (PyErr_Occurred()) return nullptr;
   }
 
   KARYO_PY_TRY

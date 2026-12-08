@@ -1,6 +1,5 @@
 #include "session.hpp"
 
-#include <karyo/emulator.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/win32_abi_db.hpp>
 #include <karyo/x86_reg_layout.hpp>

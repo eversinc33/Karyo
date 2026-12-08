@@ -2,6 +2,7 @@
 #include <karyo/disasm.hpp>
 #include <karyo/emulator.hpp>
 #include <karyo/win32_abi_db.hpp>
+#include <karyo/x86_reg_layout.hpp>
 
 #include <Zydis/Zydis.h>
 
@@ -9,6 +10,7 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <set>
 #include <sstream>
@@ -329,17 +331,20 @@ void code_hook_cb(uc_engine* uc, uint64_t address, uint32_t size, void* user_dat
   }
 }
 
-}  // namespace
+constexpr VA kDefaultStackBase = 0x7FF00000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr size_t kDefaultStackSize = 0x80000;
+constexpr VA kRetSentinelVa = 0x7FE00000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kTebBase64 = 0x7FFDF0000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kPebBase64 = 0x7FFD80000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kTebBase32 = 0x7FFDF000ULL;      // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kPebBase32 = 0x7FFD8000ULL;      // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr size_t kTebPebSize = 0x2000;
+constexpr VA kDefaultScratchBase = 0x60000000ULL;   // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kFallbackScratchBase = 0x10000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kX86UserLimitVa = 0xFFF00000ULL;       // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kX64UserLimitVa = 0x7FFFFFFFFFFFULL;   // KARYO-ALLOW: MicroEmulator synthetic memory layout
 
-uint32_t win32_stdcall_pop_bytes(const std::string& raw_name) {
-  if (auto stack_bytes = demangle_coff_symbol(raw_name, Arch::X86).stack_bytes) {
-    return *stack_bytes;
-  }
-  if (auto sig = lookup_win32_api(raw_name)) {
-    return sig->x86_stdcall_pop_bytes();
-  }
-  return 0;
-}
+}  // namespace
 
 MicroEmulator::MicroEmulator(Arch arch) : arch_(arch) {}
 MicroEmulator::~MicroEmulator() = default;
@@ -368,9 +373,9 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   // Coalesce all required page-aligned [start, end) intervals before calling uc_mem_map once per
   // contiguous range (avoids thousands of per-page uc_mem_map calls on large 10+ MB PE images),
   // while tracking per-page W^X permissions so PE sections retain their actual protection bits.
-  const uint64_t stack_base = opts.stack_base_override.value_or(0x7FF00000ULL);
-  const size_t stack_size = 0x80000;  // 512 KB
-  const uint64_t ret_sentinel = 0x7FE00000ULL;
+  const uint64_t stack_base = opts.stack_base_override.value_or(kDefaultStackBase);
+  const size_t stack_size = kDefaultStackSize;
+  const uint64_t ret_sentinel = kRetSentinelVa;
 
   struct PermInterval {
     uint64_t start = 0;
@@ -462,11 +467,11 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   queue_perm(ret_sentinel, 0x1000, KARYO_UC_PROT_READ | KARYO_UC_PROT_EXEC);
   if (opts.map_teb_peb) {
     if (arch_ == Arch::X86_64) {
-      queue_map(0x7FFDF0000000ULL, 0x2000);
-      queue_map(0x7FFD80000000ULL, 0x2000);
+      queue_map(kTebBase64, kTebPebSize);
+      queue_map(kPebBase64, kTebPebSize);
     } else {
-      queue_map(0x7FFDF000ULL, 0x2000);
-      queue_map(0x7FFD8000ULL, 0x2000);
+      queue_map(kTebBase32, kTebPebSize);
+      queue_map(kPebBase32, kTebPebSize);
     }
   }
   if (opts.stub_iat && !image.imports().empty()) {
@@ -852,6 +857,160 @@ DifferentialTestResult MicroEmulator::differential_test(const PEImage& image_a, 
   return out;
 }
 
+void MicroEmulator::marshal_input_case(Arch arch, const EmulationInputCase& ic, EmulationOptions& opts, OverlayMap& ov,
+                                       OverlayMap* mirror_ov, const PEImage* image_a, const PEImage* image_b) {
+  static constexpr std::array<const char*, 4> kWin64ArgRegs = {"rcx", "rdx", "r8", "r9"};
+
+  uint64_t total_scratch = 0;
+  for (const auto& arg : ic.args) {
+    if (!arg.is_buffer) continue;
+    const uint64_t raw_sz = std::max<size_t>(1, arg.buffer.size());
+    if (raw_sz > UINT64_MAX - 0xFFULL) {
+      throw std::overflow_error("MicroEmulator::marshal_input_case: scratch buffer size overflow");
+    }
+    const uint64_t padded_sz = (raw_sz + 0xFFULL) & ~0xFFULL;
+    if (padded_sz > UINT64_MAX - total_scratch) {
+      throw std::overflow_error("MicroEmulator::marshal_input_case: total scratch size overflow");
+    }
+    total_scratch += padded_sz;
+  }
+
+  VA next_scratch_va = kDefaultScratchBase;
+  if (total_scratch > 0) {
+    std::vector<std::pair<VA, VA>> occupied;
+    auto add_occupied = [&](VA start, uint64_t sz) {
+      const uint64_t eff_sz = std::max<uint64_t>(1, sz);
+      const VA p_lo = start & ~0xFFFULL;
+      const VA end_plus = (eff_sz > UINT64_MAX - start) ? UINT64_MAX : (start + eff_sz);
+      const VA p_hi = (end_plus > UINT64_MAX - 0xFFFULL) ? UINT64_MAX : ((end_plus + 0xFFFULL) & ~0xFFFULL);
+      if (p_hi > p_lo) occupied.emplace_back(p_lo, p_hi);
+    };
+    auto add_overlay_regions = [&](const OverlayMap& map) {
+      for (const auto& reg : map.regions()) {
+        add_occupied(reg.va, reg.data.size());
+      }
+    };
+    auto add_image_reservations = [&](const PEImage& img) {
+      for (const auto& sec : img.sections()) {
+        const uint64_t sec_sz = std::max<uint64_t>(sec.virtual_size, sec.raw_size);
+        add_occupied(sec.va, std::max<uint64_t>(1, sec_sz == 0 ? 0x1000 : sec_sz));
+      }
+      if (!img.raw_bytes().empty()) {
+        add_occupied(img.image_base(), 0x1000);
+      }
+      if (opts.stub_iat && !img.imports().empty()) {
+        const uint64_t stub_sz = img.imports().size() * PEImage::kSyntheticImportStride + 0x1000;
+        add_occupied(PEImage::kSyntheticImportBase, stub_sz);
+      }
+    };
+    add_overlay_regions(ov);
+    if (mirror_ov) add_overlay_regions(*mirror_ov);
+    if (image_a) add_image_reservations(*image_a);
+    if (image_b) add_image_reservations(*image_b);
+    for (const auto& [mva, mbytes] : ic.mem) {
+      add_occupied(mva, mbytes.size());
+    }
+    const VA stack_base = opts.stack_base_override.value_or(kDefaultStackBase);
+    add_occupied(stack_base, kDefaultStackSize);
+    add_occupied(kRetSentinelVa, 0x1000);
+    if (opts.map_teb_peb) {
+      if (arch == Arch::X86_64) {
+        add_occupied(kTebBase64, kTebPebSize);
+        add_occupied(kPebBase64, kTebPebSize);
+      } else {
+        add_occupied(kTebBase32, kTebPebSize);
+        add_occupied(kPebBase32, kTebPebSize);
+      }
+    }
+    std::sort(occupied.begin(), occupied.end());
+
+    auto find_free_base = [&](VA start_va, VA limit_va) -> std::optional<VA> {
+      VA cand = (start_va + 0xFFFULL) & ~0xFFFULL;
+      while (cand <= limit_va && total_scratch <= (limit_va - cand)) {
+        VA cand_end = cand + total_scratch;
+        bool bumped = false;
+        for (const auto& [occ_lo, occ_hi] : occupied) {
+          if (occ_hi <= cand) continue;
+          if (occ_lo >= cand_end) break;
+          if (occ_hi > limit_va || occ_hi > UINT64_MAX - 0xFFFULL) return std::nullopt;
+          cand = (occ_hi + 0xFFFULL) & ~0xFFFULL;
+          bumped = true;
+          break;
+        }
+        if (!bumped) return cand;
+      }
+      return std::nullopt;
+    };
+
+    const VA limit_va = (arch == Arch::X86) ? kX86UserLimitVa : kX64UserLimitVa;
+    if (auto found = find_free_base(kDefaultScratchBase, limit_va)) {
+      next_scratch_va = *found;
+    } else if (auto fallback = find_free_base(kFallbackScratchBase, limit_va)) {
+      next_scratch_va = *fallback;
+    } else {
+      throw std::runtime_error("MicroEmulator::marshal_input_case: unable to allocate conflict-free scratch region");
+    }
+  }
+
+  auto has_reg_case_insensitive = [](const std::map<std::string, uint64_t>& regs, std::string_view needle) {
+    for (const auto& [k, _] : regs) {
+      if (detail::ascii_iequals(k, needle)) return true;
+    }
+    return false;
+  };
+
+  std::map<std::string, uint64_t> caller_regs = std::move(opts.initial_regs);
+  std::vector<uint64_t> caller_stack = std::move(opts.stack_args);
+  opts.initial_regs.clear();
+  opts.stack_args.clear();
+
+  for (size_t ai = 0; ai < ic.args.size(); ++ai) {
+    uint64_t arg_val = ic.args[ai].scalar;
+    if (ic.args[ai].is_buffer) {
+      arg_val = next_scratch_va;
+      std::vector<uint8_t> padded = ic.args[ai].buffer;
+      if (padded.empty()) padded.push_back(0);
+      ov.add_region(arg_val, padded, MemoryMutability::Mutable, "emu_arg_buf");
+      if (mirror_ov) {
+        mirror_ov->add_region(arg_val, padded, MemoryMutability::Mutable, "emu_arg_buf");
+      }
+      next_scratch_va = (next_scratch_va + padded.size() + 0xFFULL) & ~0xFFULL;
+    }
+
+    if (arch == Arch::X86_64) {
+      if (ai < 4) {
+        opts.initial_regs[kWin64ArgRegs[ai]] = arg_val;
+      } else {
+        opts.stack_args.push_back(arg_val);
+      }
+    } else {
+      opts.stack_args.push_back(arg_val);
+      if (ai == 0 && !has_reg_case_insensitive(ic.regs, "ecx")) opts.initial_regs["ecx"] = arg_val;
+      if (ai == 1 && !has_reg_case_insensitive(ic.regs, "edx")) opts.initial_regs["edx"] = arg_val;
+    }
+  }
+
+  for (const auto& [rname, rval] : ic.regs) {
+    opts.initial_regs[rname] = rval;
+  }
+  for (const auto& [rname, rval] : caller_regs) {
+    opts.initial_regs[rname] = rval;
+  }
+  for (uint64_t sa : ic.stack_args) {
+    opts.stack_args.push_back(sa);
+  }
+  for (uint64_t sa : caller_stack) {
+    opts.stack_args.push_back(sa);
+  }
+  for (const auto& [mva, mbytes] : ic.mem) {
+    ov.add_region(mva, mbytes, MemoryMutability::Mutable, "emu_case_mem");
+    if (mirror_ov) {
+      mirror_ov->add_region(mva, mbytes, MemoryMutability::Mutable, "emu_case_mem");
+    }
+  }
+  opts.snapshot_ranges.insert(opts.snapshot_ranges.end(), ic.compare_mem.begin(), ic.compare_mem.end());
+}
+
 DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a, VA va_a, const PEImage& image_b,
                                                           VA va_b, const std::vector<EmulationInputCase>& cases,
                                                           const OverlayMap* base_overlay_a,
@@ -870,7 +1029,6 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
   const Arch arch = image_a.arch();
   MicroEmulator emu(arch);
   const char* ret_reg = (arch == Arch::X86_64) ? "rax" : "eax";
-  static const std::array<const char*, 4> kWin64ArgRegs = {"rcx", "rdx", "r8", "r9"};
 
   for (size_t ci = 0; ci < cases.size(); ++ci) {
     const auto& ic = cases[ci];
@@ -882,46 +1040,7 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
     opts.count_insns = true;
     opts.stub_iat = stub_iat;
     opts.max_insns = max_insns;
-    opts.snapshot_ranges = ic.compare_mem;
-
-    // Auto-allocate buffer arguments inside dedicated scratch arena `0x60000000+`
-    VA next_scratch_va = 0x60000000ULL;
-    for (size_t ai = 0; ai < ic.args.size(); ++ai) {
-      uint64_t arg_val = ic.args[ai].scalar;
-      if (ic.args[ai].is_buffer) {
-        arg_val = next_scratch_va;
-        std::vector<uint8_t> padded = ic.args[ai].buffer;
-        if (padded.empty()) padded.push_back(0);
-        ova.add_region(arg_val, padded, MemoryMutability::Mutable, "emu_arg_buf");
-        ovb.add_region(arg_val, padded, MemoryMutability::Mutable, "emu_arg_buf");
-        next_scratch_va = (next_scratch_va + padded.size() + 0xFFULL) & ~0xFFULL;
-      }
-
-      if (arch == Arch::X86_64) {
-        if (ai < 4) {
-          opts.initial_regs[kWin64ArgRegs[ai]] = arg_val;
-        } else {
-          opts.stack_args.push_back(arg_val);
-        }
-      } else {
-        // On 32-bit x86, bind first 2 args to BOTH cdecl stack `[esp+4 + 4*i]` AND fastcall `ecx`/`edx`
-        // when not explicitly overridden, so cdecl, stdcall, and fastcall functions all work!
-        opts.stack_args.push_back(arg_val);
-        if (ai == 0 && !ic.regs.contains("ecx")) opts.initial_regs["ecx"] = arg_val;
-        if (ai == 1 && !ic.regs.contains("edx")) opts.initial_regs["edx"] = arg_val;
-      }
-    }
-
-    for (const auto& [rname, rval] : ic.regs) {
-      opts.initial_regs[rname] = rval;
-    }
-    for (uint64_t sa : ic.stack_args) {
-      opts.stack_args.push_back(sa);
-    }
-    for (const auto& [mva, mbytes] : ic.mem) {
-      ova.add_region(mva, mbytes, MemoryMutability::Mutable, "emu_case_mem");
-      ovb.add_region(mva, mbytes, MemoryMutability::Mutable, "emu_case_mem");
-    }
+    marshal_input_case(arch, ic, opts, ova, &ovb, &image_a, &image_b);
 
     auto ra = emu.emulate(image_a, va_a, &ova, opts);
     auto rb = emu.emulate(image_b, va_b, &ovb, opts);
@@ -1002,5 +1121,18 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
   }
   return out;
 }
+
+constexpr VA kDefaultStackBase = 0x7FF00000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr size_t kDefaultStackSize = 0x80000;
+constexpr VA kRetSentinelVa = 0x7FE00000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kTebBase64 = 0x7FFDF0000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kPebBase64 = 0x7FFD80000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kTebBase32 = 0x7FFDF000ULL;      // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kPebBase32 = 0x7FFD8000ULL;      // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr size_t kTebPebSize = 0x2000;
+constexpr VA kDefaultScratchBase = 0x60000000ULL;   // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kFallbackScratchBase = 0x10000000ULL;  // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kX86UserLimitVa = 0xFFF00000ULL;       // KARYO-ALLOW: MicroEmulator synthetic memory layout
+constexpr VA kX64UserLimitVa = 0x7FFFFFFFFFFFULL;   // KARYO-ALLOW: MicroEmulator synthetic memory layout
 
 }  // namespace karyo

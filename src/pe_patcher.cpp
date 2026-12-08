@@ -1,6 +1,7 @@
 #include <karyo/coff_symbols.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/pe_patcher.hpp>
+#include <karyo/x86_reg_layout.hpp>
 
 #include "pe_runtime_stubs.hpp"
 
@@ -125,31 +126,66 @@ bool should_keep_coff_section(llvm::StringRef name, uint32_t characteristics) {
   return true;
 }
 
+ZydisRegister zydis_reg_from_name(std::string_view name) {
+  if (name == "RAX") return ZYDIS_REGISTER_RAX;
+  if (name == "RBX") return ZYDIS_REGISTER_RBX;
+  if (name == "RCX") return ZYDIS_REGISTER_RCX;
+  if (name == "RDX") return ZYDIS_REGISTER_RDX;
+  if (name == "RSI") return ZYDIS_REGISTER_RSI;
+  if (name == "RDI") return ZYDIS_REGISTER_RDI;
+  if (name == "RBP") return ZYDIS_REGISTER_RBP;
+  if (name == "RSP") return ZYDIS_REGISTER_RSP;
+  if (name == "R8") return ZYDIS_REGISTER_R8;
+  if (name == "R9") return ZYDIS_REGISTER_R9;
+  if (name == "R10") return ZYDIS_REGISTER_R10;
+  if (name == "R11") return ZYDIS_REGISTER_R11;
+  if (name == "R12") return ZYDIS_REGISTER_R12;
+  if (name == "R13") return ZYDIS_REGISTER_R13;
+  if (name == "R14") return ZYDIS_REGISTER_R14;
+  if (name == "R15") return ZYDIS_REGISTER_R15;
+  if (name == "EAX") return ZYDIS_REGISTER_EAX;
+  if (name == "EBX") return ZYDIS_REGISTER_EBX;
+  if (name == "ECX") return ZYDIS_REGISTER_ECX;
+  if (name == "EDX") return ZYDIS_REGISTER_EDX;
+  if (name == "ESI") return ZYDIS_REGISTER_ESI;
+  if (name == "EDI") return ZYDIS_REGISTER_EDI;
+  if (name == "EBP") return ZYDIS_REGISTER_EBP;
+  if (name == "ESP") return ZYDIS_REGISTER_ESP;
+  return ZYDIS_REGISTER_NONE;
+}
+
+size_t find_sp_state_slot(Arch arch) {
+  const auto order = karyo::state_gpr_order(arch);
+  const std::string_view sp_name = karyo::sp_reg_name(arch);
+  for (size_t i = 0; i < order.size(); ++i) {
+    if (order[i] == sp_name) return i;
+  }
+  throw std::logic_error("SP register missing from state_gpr_order");
+}
+
 }  // namespace
 
 std::vector<uint8_t> PEPatcher::build_raw_state_shim(Arch arch, VA shim_va, VA target_fn_va) {
   std::vector<uint8_t> code;
   code.reserve(192);
+  const auto gpr_order = karyo::state_gpr_order(arch);
+  const size_t sp_slot = find_sp_state_slot(arch);
 
   if (arch == Arch::X86_64) {
     // Frame layout (RSP % 16 == 8 on entry after caller's `call` + detour `jmp`):
     //   sub rsp, 0xA8  -> RSP % 16 == 0 before inner `call`!
     //   [rsp + 0x00 .. 0x20): 32-byte Win64 shadow space
-    //   [rsp + 0x20 .. 0xA0): State64 = 16 x i64 {RAX..R15}
-    static constexpr ZydisRegister kGprs64[16] = {
-        ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RBX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX,
-        ZYDIS_REGISTER_RSI, ZYDIS_REGISTER_RDI, ZYDIS_REGISTER_RBP, ZYDIS_REGISTER_RSP,
-        ZYDIS_REGISTER_R8,  ZYDIS_REGISTER_R9,  ZYDIS_REGISTER_R10, ZYDIS_REGISTER_R11,
-        ZYDIS_REGISTER_R12, ZYDIS_REGISTER_R13, ZYDIS_REGISTER_R14, ZYDIS_REGISTER_R15,
-    };
+    //   [rsp + 0x20 .. 0xA0): State64 = 16 x i64 ordered by state_gpr_order(X86_64)
     emit_sub_add_sp(code, arch, ZYDIS_MNEMONIC_SUB, 0xA8);
-    for (int i = 0; i < 16; ++i) {
-      if (kGprs64[i] == ZYDIS_REGISTER_RSP) continue;
-      emit_mov_sp_mem_reg(code, arch, 0x20 + i * 8, kGprs64[i], /*store_to_mem=*/true);
+    for (size_t i = 0; i < gpr_order.size(); ++i) {
+      if (i == sp_slot) continue;
+      emit_mov_sp_mem_reg(code, arch, 0x20 + static_cast<int32_t>(i * 8), zydis_reg_from_name(gpr_order[i]),
+                          /*store_to_mem=*/true);
     }
-    // Store pre-decrement caller RSP (`rsp + 0xA8`) into State64.rsp (slot 7)
+    // Store pre-decrement caller RSP (`rsp + 0xA8`) into State64's RSP slot.
     emit_lea_sp_disp(code, arch, ZYDIS_REGISTER_RAX, 0xA8);
-    emit_mov_sp_mem_reg(code, arch, 0x20 + 7 * 8, ZYDIS_REGISTER_RAX, /*store_to_mem=*/true);
+    emit_mov_sp_mem_reg(code, arch, 0x20 + static_cast<int32_t>(sp_slot * 8), ZYDIS_REGISTER_RAX,
+                        /*store_to_mem=*/true);
     emit_lea_sp_disp(code, arch, ZYDIS_REGISTER_RCX, 0x20);
 
     // Encode 5-byte `call rel32`
@@ -160,9 +196,10 @@ std::vector<uint8_t> PEPatcher::build_raw_state_shim(Arch arch, VA shim_va, VA t
     for (int b = 0; b < 4; ++b)
       code.push_back(static_cast<uint8_t>((rel_u32 >> (8 * b)) & 0xFF));
 
-    for (int i = 0; i < 16; ++i) {
-      if (kGprs64[i] == ZYDIS_REGISTER_RSP) continue;
-      emit_mov_sp_mem_reg(code, arch, 0x20 + i * 8, kGprs64[i], /*store_to_mem=*/false);
+    for (size_t i = 0; i < gpr_order.size(); ++i) {
+      if (i == sp_slot) continue;
+      emit_mov_sp_mem_reg(code, arch, 0x20 + static_cast<int32_t>(i * 8), zydis_reg_from_name(gpr_order[i]),
+                          /*store_to_mem=*/false);
     }
     emit_sub_add_sp(code, arch, ZYDIS_MNEMONIC_ADD, 0xA8);
     code.push_back(0xC3);  // ret
@@ -170,19 +207,17 @@ std::vector<uint8_t> PEPatcher::build_raw_state_shim(Arch arch, VA shim_va, VA t
     // x86-32 cdecl frame:
     //   sub esp, 0x28
     //   [esp + 0x00]: cdecl arg0 (&State32)
-    //   [esp + 0x04 .. 0x24): State32 = 8 x i32 {EAX..ESP}
-    static constexpr ZydisRegister kGprs32[8] = {
-        ZYDIS_REGISTER_EAX, ZYDIS_REGISTER_EBX, ZYDIS_REGISTER_ECX, ZYDIS_REGISTER_EDX,
-        ZYDIS_REGISTER_ESI, ZYDIS_REGISTER_EDI, ZYDIS_REGISTER_EBP, ZYDIS_REGISTER_ESP,
-    };
+    //   [esp + 0x04 .. 0x24): State32 = 8 x i32 ordered by state_gpr_order(X86)
     emit_sub_add_sp(code, arch, ZYDIS_MNEMONIC_SUB, 0x28);
-    for (int i = 0; i < 8; ++i) {
-      if (kGprs32[i] == ZYDIS_REGISTER_ESP) continue;
-      emit_mov_sp_mem_reg(code, arch, 0x04 + i * 4, kGprs32[i], /*store_to_mem=*/true);
+    for (size_t i = 0; i < gpr_order.size(); ++i) {
+      if (i == sp_slot) continue;
+      emit_mov_sp_mem_reg(code, arch, 0x04 + static_cast<int32_t>(i * 4), zydis_reg_from_name(gpr_order[i]),
+                          /*store_to_mem=*/true);
     }
-    // Store pre-decrement caller ESP (`esp + 0x28`) into State32.esp (slot 7)
+    // Store pre-decrement caller ESP (`esp + 0x28`) into State32's ESP slot.
     emit_lea_sp_disp(code, arch, ZYDIS_REGISTER_EAX, 0x28);
-    emit_mov_sp_mem_reg(code, arch, 0x04 + 7 * 4, ZYDIS_REGISTER_EAX, /*store_to_mem=*/true);
+    emit_mov_sp_mem_reg(code, arch, 0x04 + static_cast<int32_t>(sp_slot * 4), ZYDIS_REGISTER_EAX,
+                        /*store_to_mem=*/true);
     emit_lea_sp_disp(code, arch, ZYDIS_REGISTER_EAX, 0x04);
     emit_mov_sp_mem_reg(code, arch, 0x00, ZYDIS_REGISTER_EAX, /*store_to_mem=*/true);
 
@@ -193,9 +228,10 @@ std::vector<uint8_t> PEPatcher::build_raw_state_shim(Arch arch, VA shim_va, VA t
     for (int b = 0; b < 4; ++b)
       code.push_back(static_cast<uint8_t>((rel_u32 >> (8 * b)) & 0xFF));
 
-    for (int i = 0; i < 8; ++i) {
-      if (kGprs32[i] == ZYDIS_REGISTER_ESP) continue;
-      emit_mov_sp_mem_reg(code, arch, 0x04 + i * 4, kGprs32[i], /*store_to_mem=*/false);
+    for (size_t i = 0; i < gpr_order.size(); ++i) {
+      if (i == sp_slot) continue;
+      emit_mov_sp_mem_reg(code, arch, 0x04 + static_cast<int32_t>(i * 4), zydis_reg_from_name(gpr_order[i]),
+                          /*store_to_mem=*/false);
     }
     emit_sub_add_sp(code, arch, ZYDIS_MNEMONIC_ADD, 0x28);
     code.push_back(0xC3);  // ret

@@ -82,10 +82,6 @@ struct EmulationInputCase {
   std::vector<std::pair<VA, size_t>> compare_mem;
 };
 
-/// Returns standard 32-bit Win32 `__stdcall` callee stack-cleanup byte count (`N * 4`) for known
-/// Windows API names, or 0 for `cdecl` / unknown exports.
-uint32_t win32_stdcall_pop_bytes(const std::string& api_name);
-
 struct EmulationResult {
   bool halted_cleanly = false;
   bool hit_insn_limit = false;
@@ -158,6 +154,12 @@ class MicroEmulator {
                                                     const OverlayMap* base_overlay_a = nullptr,
                                                     const OverlayMap* base_overlay_b = nullptr, bool stub_iat = true,
                                                     size_t max_insns = 100000);
+
+  /// Marshals a structured `EmulationInputCase` into `opts` and `ov` (plus optional `mirror_ov`),
+  /// allocating buffer arguments at a dynamic conflict-free page-aligned scratch base.
+  static void marshal_input_case(Arch arch, const EmulationInputCase& ic, EmulationOptions& opts, OverlayMap& ov,
+                                 OverlayMap* mirror_ov = nullptr, const PEImage* image_a = nullptr,
+                                 const PEImage* image_b = nullptr);
 
  private:
   Arch arch_;
