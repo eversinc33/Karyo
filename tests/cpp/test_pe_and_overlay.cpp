@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <karyo/emulator.hpp>
 #include <karyo/iat_binding.hpp>
+#include <karyo/intrinsics.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/pe_patcher.hpp>
@@ -255,26 +256,77 @@ TEST(PEImageTest, IATBindingConsistencyAcrossProjectAndConcolic) {
   auto proj = karyo::Project::create(pe_path.string(), ws_dir.string(), false);
   ASSERT_NE(proj, nullptr);
 
-  // 1. Verify PEImage imports and synthetic IAT slot overlay entries.
+  // 1. Verify PEImage imports and synthetic IAT slot overlay entries (marked Volatile).
   const auto& imps = proj->image().imports();
   ASSERT_EQ(imps.size(), 3u);
   for (size_t i = 0; i < imps.size(); ++i) {
     const karyo::VA expected_synth = karyo::PEImage::kSyntheticImportBase + i * karyo::PEImage::kSyntheticImportStride;
-    auto slot_val = proj->image().base_overlay().read_const_uint(imps[i].iat_va, 8);
+    EXPECT_FALSE(proj->image().base_overlay().is_constant(imps[i].iat_va, 8));
+    EXPECT_FALSE(proj->image().base_overlay().read_const_uint(imps[i].iat_va, 8).has_value());
+    auto slot_val = proj->image().base_overlay().read_uint(imps[i].iat_va, 8);
     ASSERT_TRUE(slot_val.has_value());
     EXPECT_EQ(slot_val.value(), expected_synth);
-    EXPECT_TRUE(proj->image().base_overlay().is_constant(imps[i].iat_va, 8));
   }
   auto looked_up = proj->image().lookup_import(gtc_iat_va);
   ASSERT_TRUE(looked_up.has_value());
   EXPECT_EQ(looked_up->dll, "KERNEL32.dll");
   EXPECT_EQ(looked_up->name, "GetTickCount");
 
-  // 2. Verify Project::lift_function resolves the IAT call to GetTickCount.
+  // 2. Verify Project::lift_function resolves the IAT call to @__karyo_iat_GetTickCount
+  //    without leaving behind a dead load from the IAT slot.
   auto lifted = proj->lift_function(entry_va);
   ASSERT_NE(lifted, nullptr);
   const std::string lifted_ir = lifted->to_ir_string();
-  EXPECT_NE(lifted_ir.find("GetTickCount"), std::string::npos) << lifted_ir;
+  EXPECT_NE(lifted_ir.find("__karyo_iat_GetTickCount"), std::string::npos) << lifted_ir;
+  EXPECT_EQ(lifted_ir.find("load i64, ptr addrspace(1)"), std::string::npos) << lifted_ir;
+
+  // 2b. Verify a plain data load `mov rax, [__imp_GetTickCount]; ret` stays a runtime load
+  //     and does NOT fold to the synthetic stub address, while a preceding store to the same
+  //     IAT slot blocks direct IAT call rewriting.
+  {
+    const karyo::VA kTestVa = 0x140001000ULL;
+    const int32_t load_disp =
+        static_cast<int32_t>(static_cast<int64_t>(gtc_iat_va) - static_cast<int64_t>(kTestVa + 7));
+    std::vector<uint8_t> data_load_code = {
+        0x48,
+        0x8B,
+        0x05,
+        static_cast<uint8_t>(load_disp & 0xFF),
+        static_cast<uint8_t>((load_disp >> 8) & 0xFF),
+        static_cast<uint8_t>((load_disp >> 16) & 0xFF),
+        static_cast<uint8_t>((load_disp >> 24) & 0xFF),
+        0xC3,
+    };
+    karyo::OverlayMap ov_dl = proj->image().clone_overlay();
+    ov_dl.add_region(kTestVa, data_load_code, karyo::MemoryMutability::Constant, ".text");
+    karyo::LiftOptions lopts;
+    karyo::populate_iat_bindings(proj->image(), lopts);
+    auto dl_mod = proj->lifter().lift_cfg(proj->disasm().build_cfg(ov_dl, kTestVa), ov_dl, "iat_data_load", lopts);
+    const std::string dl_ir = dl_mod->to_ir_string();
+    EXPECT_NE(dl_ir.find("load i64, ptr addrspace(1)"), std::string::npos) << dl_ir;
+    EXPECT_EQ(dl_ir.find(std::to_string(karyo::PEImage::kSyntheticImportBase)), std::string::npos) << dl_ir;
+
+    // mov [rdx], rcx (3B); call [rip + disp] (6B); ret
+    const int32_t c_disp = static_cast<int32_t>(static_cast<int64_t>(gtc_iat_va) - static_cast<int64_t>(kTestVa + 9));
+    std::vector<uint8_t> clobbered_iat_code = {
+        0x48,
+        0x89,
+        0x0A,
+        0xFF,
+        0x15,
+        static_cast<uint8_t>(c_disp & 0xFF),
+        static_cast<uint8_t>((c_disp >> 8) & 0xFF),
+        static_cast<uint8_t>((c_disp >> 16) & 0xFF),
+        static_cast<uint8_t>((c_disp >> 24) & 0xFF),
+        0xC3,
+    };
+    karyo::OverlayMap ov_ci = proj->image().clone_overlay();
+    ov_ci.add_region(kTestVa, clobbered_iat_code, karyo::MemoryMutability::Constant, ".text");
+    auto ci_mod = proj->lifter().lift_cfg(proj->disasm().build_cfg(ov_ci, kTestVa), ov_ci, "iat_clobbered", lopts);
+    const std::string ci_ir = ci_mod->to_ir_string();
+    EXPECT_EQ(ci_ir.find("__karyo_iat_GetTickCount"), std::string::npos) << ci_ir;
+    EXPECT_NE(ci_ir.find(karyo::intrinsics::kCallIndirect.str()), std::string::npos) << ci_ir;
+  }
 
   // 3. Verify ConcolicExplorer resolves the same IAT call consistently to GetTickCount.
   karyo::ConcolicOptions copts;

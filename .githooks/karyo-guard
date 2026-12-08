@@ -21,7 +21,7 @@ ALLOW_MARKER = "KARYO-ALLOW:"
 
 CORE_PATH = re.compile(r"(?:src(?:/[^/]+)*|include/karyo)/[^/]+\.(?:cpp|hpp|h|cc)$")
 LIFTER_PATH = re.compile(
-    r"(?:src/(?:concolic|passes|z3)/[^/]+|(?:llvm_lifter|llvm_passes|concolic_explorer|z3_ir_eval|pe_patcher|disasm|emulator|project|ir_verbs|pcode_lowering|func_summary|sleigh_engine|cobra_mba|finite_domain))\.(cpp|hpp)$"
+    r"(?:src/(?:concolic|lifter|passes|z3)/[^/]+|(?:llvm_passes|concolic_explorer|z3_ir_eval|pe_patcher|disasm|emulator|project|ir_verbs|pcode_lowering|func_summary|sleigh_engine|cobra_mba|finite_domain))\.(cpp|hpp)$"
 )
 DECLARATIVE_PATH = re.compile(
     r"(win32_abi_db|x86_semantics|x86_reg_layout|overlay|pe_runtime_stubs)\.(cpp|hpp)$"

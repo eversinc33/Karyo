@@ -27,7 +27,7 @@ def test_text_find_workaround_is_rejected(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _stage(
         repo,
-        "src/llvm_lifter.cpp",
+        "src/lifter/llvm_lifter.cpp",
         'bool is_stack_probe(const std::string& text) {\n'
         '  return text.find("rsp, rax") != std::string::npos;\n'
         "}\n",
@@ -42,7 +42,7 @@ def test_annotated_text_find_is_allowed(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _stage(
         repo,
-        "src/llvm_lifter.cpp",
+        "src/lifter/llvm_lifter.cpp",
         '  return text.find("rsp, rax") != std::string::npos;  // KARYO-ALLOW: shared recognizer\n',
     )
     assert _check(repo, "diff").returncode == 0
@@ -141,7 +141,7 @@ def test_raw_intrinsic_literal_rejected_outside_intrinsics(tmp_path: Path) -> No
     repo = _repo(tmp_path)
     _stage(
         repo,
-        "src/llvm_lifter.cpp",
+        "src/lifter/llvm_lifter.cpp",
         '  auto* fn = M.getFunction("karyo.intrinsic.rdtsc");\n',
     )
     result = _check(repo, "diff")
@@ -151,7 +151,7 @@ def test_raw_intrinsic_literal_rejected_outside_intrinsics(tmp_path: Path) -> No
 
     _stage(
         repo,
-        "src/llvm_lifter.cpp",
+        "src/lifter/llvm_lifter.cpp",
         '  auto* fn = M.getFunction("karyo.intrinsic.rdtsc");  // KARYO-ALLOW: temp\n',
     )
     assert _check(repo, "diff").returncode == 0

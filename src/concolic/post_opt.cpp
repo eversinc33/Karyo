@@ -1,5 +1,6 @@
 #include "post_opt.hpp"
 
+#include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
@@ -88,14 +89,9 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   result_ = PostOptResult{};
   if (!fn_ || fn_->empty()) return std::move(result_);
 
-  // Build a constant-folding overlay view where PE IAT slots are Volatile so data loads
-  // from `[__imp_Foo]` are never folded into synthetic stub addresses.
-  OverlayMap fold_ov = ctx_.overlay;
-  std::vector<uint8_t> dummy_ptr(ptr_bytes_, 0);
-  for (const auto& [iat_va, _] : ctx_.iat_imports) {
-    fold_ov.add_region(iat_va, dummy_ptr, MemoryMutability::Volatile, "iat_volatile");
-  }
-
+  // PE IAT slots are marked `MemoryMutability::Volatile` in `PEImage::load_bytes`, so
+  // constant-folding passes naturally preserve data loads from `[__imp_Foo]` without
+  // mutating or cloning `ctx_.overlay`.
   auto promote_all_arenas = [&](bool allow_create_new) {
     for (size_t i = 0; i < ctx_.arenas.size(); ++i) {
       if (ctx_.arenas[i].size == 0) continue;
@@ -119,7 +115,7 @@ PostOptResult ConcolicPostOptimizer::run_full() {
 
   // Promote already-constant `addrspace(1)` accesses into existing arenas BEFORE anchoring
   // and Round-1 SROA so SROA never drops stores whose loads are still in `addrspace(1)`.
-  passes::fold_overlay_constants(*mod_, ctx_.arch, fold_ov);
+  passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
   promote_all_arenas(/*allow_create_new=*/true);
 
   bool has_as1_mem = false;
@@ -147,11 +143,12 @@ PostOptResult ConcolicPostOptimizer::run_full() {
 
   // Round 1: Collapse straight-line handler blocks + SROA on `%karyo_regs` & unanchored arenas.
   ctx_.lm.run_passes(
-      "simplifycfg,sroa,early-cse,partial_reg_cleanup,instcombine,mba_simplify,instcombine,simplifycfg,adce", &fold_ov);
+      "simplifycfg,sroa,early-cse,partial_reg_cleanup,instcombine,mba_simplify,instcombine,simplifycfg,adce",
+      &ctx_.overlay);
 
   // Promote newly-simplified constant and bounded `addrspace(1)` accesses into still-live arenas
   // BEFORE attaching provenance-based dynamic stack accesses.
-  passes::fold_overlay_constants(*mod_, ctx_.arch, fold_ov);
+  passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
   promote_all_arenas(/*allow_create_new=*/false);
 
   bool stk_dyn_used = false;
@@ -189,19 +186,19 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   }
   if (stk_dyn_used || stk_has_pti) {
     passes::forward_alloca_loads(*mod_);
-    ctx_.lm.run_passes("function(instcombine,dce,adce)", &fold_ov);
+    ctx_.lm.run_passes("function(instcombine,dce,adce)", &ctx_.overlay);
     partition_and_compact_stack_arena();
   }
 
   // Promote any remaining constant `addrspace(1)` accesses into still-live arenas and
   // fold Constant `OverlayMap` loads (never recreating an already-scalarized zero-init arena).
-  passes::fold_overlay_constants(*mod_, ctx_.arch, fold_ov);
+  passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
   promote_all_arenas(/*allow_create_new=*/false);
 
   // Once Round-1 anchors are gone, eliminate dead stores and dead loads on unescaped arenas
   // so dead `@karyo.intrinsic.clobber_range` calls can be pruned before Round-2 SROA.
   if (auto* cf = mod_->getFunction(intrinsics::kClobberRange); cf && !cf->use_empty()) {
-    ctx_.lm.run_passes("function(dse,adce)", &fold_ov);
+    ctx_.lm.run_passes("function(dse,adce)", &ctx_.overlay);
     passes::prune_dead_clobber_ranges(*mod_);
   }
 
@@ -213,9 +210,9 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   if (ctx_.opts.post_opt.run_cobra_mba) {
     r2 += ",cobra_mba,instcombine";
   }
-  ctx_.lm.run_passes(r2, &fold_ov);
+  ctx_.lm.run_passes(r2, &ctx_.overlay);
   passes::prune_dead_clobber_ranges(*mod_);
-  passes::fold_overlay_constants(*mod_, ctx_.arch, fold_ov);
+  passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
 
   // Check for surviving synthetic stack accesses, attach `!karyo.local_frame`, and localize.
   remap_ext_stack_helpers_and_frame();
@@ -226,17 +223,17 @@ PostOptResult ConcolicPostOptimizer::run_full() {
       ctx_.opts.post_opt.pipeline.empty()
           ? "cleanup_split_phis,default<O3>,mba_simplify,branch_cond_prop,finite_set_prop,adce"
           : ctx_.opts.post_opt.pipeline;
-  ctx_.lm.run_passes(round3_pipe, &fold_ov);
+  ctx_.lm.run_passes(round3_pipe, &ctx_.overlay);
   bool byte_changed = (passes::scalarize_small_byte_allocas(*mod_) > 0);
   byte_changed |= (passes::forward_alloca_loads(*mod_) > 0);
   if (byte_changed) {
-    ctx_.lm.run_passes(round3_pipe, &fold_ov);
+    ctx_.lm.run_passes(round3_pipe, &ctx_.overlay);
   }
   if (resolve_folded_constant_indirect_calls()) {
-    ctx_.lm.run_passes("dce,adce,simplifycfg", &fold_ov);
+    ctx_.lm.run_passes("dce,adce,simplifycfg", &ctx_.overlay);
   }
   if (passes::localize_stack_frame(*mod_, ctx_.arch) > 0) {
-    ctx_.lm.run_passes("function(instcombine,dce,adce)", &fold_ov);
+    ctx_.lm.run_passes("function(instcombine,dce,adce)", &ctx_.overlay);
   }
   // Drop `!karyo.local_frame` from pure scalar functions that neither materialized a frame
   // alloca nor retain any memory/pointer/call instructions that could expose stack VAs later.
@@ -1244,12 +1241,13 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
   auto* iptr_ty = llvm::Type::getIntNTy(*lctx_, ptr_bits_);
 
   std::vector<llvm::CallInst*> to_erase;
-  std::vector<llvm::Instruction*> maybe_dead_ptrs;
+  std::vector<llvm::WeakVH> maybe_dead_ptrs;
   std::unordered_set<std::string> candidate_sentinel_sites;
   const VA ptr_mask = (ptr_bits_ == 64) ? ~0ULL : static_cast<VA>(~uint32_t{0});
   const VA sentinel_masked = ctx_.opts.sentinel_va & ptr_mask;
   bool changed = false;
 
+  const ir::TargetWriteSummary target_writes = ir::TargetWriteSummary::collect(*fn_, ctx_.arch);
   for (llvm::BasicBlock& bb : *fn_) {
     for (llvm::Instruction& inst : bb) {
       auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
@@ -1272,10 +1270,21 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       if (call->getType() != iptr_ty && !(ctx_.arch == Arch::X86 && call->getType()->isIntegerTy(64))) continue;
       llvm::Value* callee = call->getCalledOperand();
       if (!callee || llvm::Operator::getOpcode(callee) != llvm::Instruction::IntToPtr) continue;
-      auto* ci = llvm::dyn_cast<llvm::ConstantInt>(llvm::cast<llvm::Operator>(callee)->getOperand(0));
-      if (!ci || ci->getBitWidth() > 64) continue;
-
-      VA target = ci->getZExtValue();
+      VA target = 0;
+      llvm::LoadInst* iat_load = nullptr;
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(llvm::cast<llvm::Operator>(callee)->getOperand(0))) {
+        if (ci->getBitWidth() > 64) continue;
+        target = ci->getZExtValue();
+      } else {
+        ResolvedIATTarget iat_res = karyo::resolve_iat_load_target(callee, mod_->getDataLayout(), ctx_.arch,
+                                                                   ctx_.iat_imports, ctx_.synth_imports);
+        if (!iat_res.binding) continue;
+        if (iat_res.load_inst && target_writes.may_alias(iat_res.load_inst, iat_res.binding->iat_va, ptr_bytes_)) {
+          continue;
+        }
+        target = iat_res.binding->synth_va;
+        iat_load = const_cast<llvm::LoadInst*>(iat_res.load_inst);
+      }
       auto opt_eff = ctx_.classify_external_target ? ctx_.classify_external_target(target) : std::nullopt;
       if (!opt_eff || opt_eff->symbol_name.empty()) continue;
       const CallEffect& eff = *opt_eff;
@@ -1367,6 +1376,12 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       if (auto* itp = llvm::dyn_cast<llvm::Instruction>(callee)) {
         maybe_dead_ptrs.push_back(itp);
       }
+      if (iat_load) {
+        maybe_dead_ptrs.push_back(iat_load);
+        if (auto* ptr_itp = llvm::dyn_cast<llvm::Instruction>(iat_load->getPointerOperand())) {
+          maybe_dead_ptrs.push_back(ptr_itp);
+        }
+      }
       if (!eff.symbol_name.starts_with(intrinsics::kSymIatPrefix) &&
           !eff.symbol_name.starts_with(intrinsics::kSymVaPrefix)) {
         result_.auto_bound_syms[eff.symbol_name] = target;
@@ -1398,8 +1413,10 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
   if (auto* jfn = mod_->getFunction(intrinsics::kJumpIndirect); jfn && jfn->use_empty()) {
     jfn->eraseFromParent();
   }
-  for (llvm::Instruction* p : maybe_dead_ptrs) {
-    if (p && p->use_empty()) p->eraseFromParent();
+  for (const llvm::WeakVH& vh : maybe_dead_ptrs) {
+    if (auto* p = llvm::dyn_cast_or_null<llvm::Instruction>(vh); p && p->use_empty()) {
+      p->eraseFromParent();
+    }
   }
   if (!ctx_.existing_bound_syms.empty() || !result_.auto_bound_syms.empty()) {
     std::unordered_map<std::string, VA> merged_syms = ctx_.existing_bound_syms;

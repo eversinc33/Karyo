@@ -159,15 +159,6 @@ ZydisRegister zydis_reg_from_name(std::string_view name) {
   return ZYDIS_REGISTER_NONE;
 }
 
-size_t find_sp_state_slot(Arch arch) {
-  const auto order = karyo::state_gpr_order(arch);
-  const std::string_view sp_name = karyo::sp_reg_name(arch);
-  for (size_t i = 0; i < order.size(); ++i) {
-    if (order[i] == sp_name) return i;
-  }
-  throw std::logic_error("SP register missing from state_gpr_order");
-}
-
 std::optional<uint8_t> win64_nonvol_reg_number(std::string_view name) {
   if (name == "RBX") return 3;
   if (name == "RBP") return 5;
@@ -199,7 +190,7 @@ ShimWithUnwind build_raw_state_shim_with_unwind(Arch arch, VA shim_va, VA target
   std::vector<uint8_t>& code = out.code;
   code.reserve(192);
   const auto gpr_order = karyo::state_gpr_order(arch);
-  const size_t sp_slot = find_sp_state_slot(arch);
+  const size_t sp_slot = karyo::sp_state_slot(arch);
 
   if (arch == Arch::X86_64) {
     // Frame layout (RSP % 16 == 8 on entry after caller's `call` + detour `jmp`):

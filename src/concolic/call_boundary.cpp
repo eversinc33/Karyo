@@ -1,5 +1,6 @@
 #include "session.hpp"
 
+#include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/win32_abi_db.hpp>
 #include <karyo/x86_reg_layout.hpp>
@@ -249,86 +250,7 @@ bool ExplorerSession::is_security_check_cookie(VA target) const {
 }
 
 const IATImportBinding* ExplorerSession::resolve_iat_load_target(const llvm::Value* v) const {
-  if (!v || (iat_imports_.empty() && synth_imports_.empty())) return nullptr;
-  auto unwrap_trivial = [](const llvm::Value* cur) -> const llvm::Value* {
-    for (int depth = 0; depth < 16 && cur; ++depth) {
-      if (auto* ci = llvm::dyn_cast<llvm::CastInst>(cur)) {
-        switch (ci->getOpcode()) {
-          case llvm::Instruction::BitCast:
-          case llvm::Instruction::IntToPtr:
-          case llvm::Instruction::PtrToInt:
-          case llvm::Instruction::ZExt:
-          case llvm::Instruction::SExt:
-          case llvm::Instruction::Trunc:
-            cur = ci->getOperand(0);
-            continue;
-          default:
-            return cur;
-        }
-      }
-      if (auto* fi = llvm::dyn_cast<llvm::FreezeInst>(cur)) {
-        cur = fi->getOperand(0);
-        continue;
-      }
-      if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
-        switch (ce->getOpcode()) {
-          case llvm::Instruction::BitCast:
-          case llvm::Instruction::IntToPtr:
-          case llvm::Instruction::PtrToInt:
-          case llvm::Instruction::ZExt:
-          case llvm::Instruction::SExt:
-          case llvm::Instruction::Trunc:
-            cur = ce->getOperand(0);
-            continue;
-          default:
-            return cur;
-        }
-      }
-      break;
-    }
-    return cur;
-  };
-
-  const llvm::Value* base = unwrap_trivial(v);
-  if (!base) return nullptr;
-  if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(base)) {
-    if (ci->getBitWidth() <= 64) {
-      if (auto it = synth_imports_.find(ci->getZExtValue()); it != synth_imports_.end()) {
-        return &it->second;
-      }
-    }
-    return nullptr;
-  }
-  auto* ld = llvm::dyn_cast<llvm::LoadInst>(base);
-  if (!ld || ld->getPointerAddressSpace() != kTargetAS) return nullptr;
-  const llvm::Value* ptr = ld->getPointerOperand();
-  for (int depth = 0; depth < 8 && ptr; ++depth) {
-    if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(ptr)) {
-      ptr = bc->getOperand(0);
-    } else if (auto* fi = llvm::dyn_cast<llvm::FreezeInst>(ptr)) {
-      ptr = fi->getOperand(0);
-    } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(ptr);
-               ce && ce->getOpcode() == llvm::Instruction::BitCast) {
-      ptr = ce->getOperand(0);
-    } else {
-      break;
-    }
-  }
-  std::optional<VA> slot_va;
-  if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(ptr); ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
-    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)); ci && ci->getBitWidth() <= 64) {
-      slot_va = ci->getZExtValue();
-    }
-  } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr)) {
-    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(itp->getOperand(0)); ci && ci->getBitWidth() <= 64) {
-      slot_va = ci->getZExtValue();
-    }
-  }
-  if (!slot_va) return nullptr;
-  if (auto it = iat_imports_.find(*slot_va); it != iat_imports_.end()) {
-    return &it->second;
-  }
-  return nullptr;
+  return karyo::resolve_iat_load_target(v, mod_->getDataLayout(), arch_, iat_imports_, synth_imports_).binding;
 }
 
 void ExplorerSession::populate_iat_call_effect(const IATImportBinding& binding, CallEffect& out_eff) const {
@@ -1030,17 +952,24 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
   VA target = target_sv.cval ? target_sv.cval->getZExtValue() : 0;
   bool has_target = target_sv.cval.has_value();
 
+  llvm::LoadInst* resolved_iat_load = nullptr;
   if (!has_target) {
     if (target_sv.iat_slot_va) {
       if (auto iit = iat_imports_.find(*target_sv.iat_slot_va); iit != iat_imports_.end()) {
         target = iit->second.synth_va;
         has_target = true;
+        auto res =
+            karyo::resolve_iat_load_target(target_sv.ir, mod_->getDataLayout(), arch_, iat_imports_, synth_imports_);
+        resolved_iat_load = const_cast<llvm::LoadInst*>(res.load_inst);
       }
     }
     if (!has_target) {
-      if (const IATImportBinding* iat = resolve_iat_load_target(target_sv.ir)) {
-        target = iat->synth_va;
+      auto res =
+          karyo::resolve_iat_load_target(target_sv.ir, mod_->getDataLayout(), arch_, iat_imports_, synth_imports_);
+      if (res.binding) {
+        target = res.binding->synth_va;
         has_target = true;
+        resolved_iat_load = const_cast<llvm::LoadInst*>(res.load_inst);
       }
     }
   }
@@ -1071,6 +1000,11 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
     }
     case TargetKind::ExternalCall: {
       emit_external_call(s, eff, nk, ir, is_call);
+      if (resolved_iat_load && resolved_iat_load->use_empty()) {
+        auto* ptr_op = llvm::dyn_cast<llvm::Instruction>(resolved_iat_load->getPointerOperand());
+        resolved_iat_load->eraseFromParent();
+        if (ptr_op && ptr_op->use_empty()) ptr_op->eraseFromParent();
+      }
       break;
     }
     case TargetKind::InternalCode: {

@@ -128,7 +128,9 @@ target_link_libraries(karyo_z3
 karyo_configure_lib(karyo_z3)
 
 add_library(karyo_passes STATIC
-  src/llvm_lifter.cpp
+  src/lifter/lifted_module.cpp
+  src/lifter/coff_codegen.cpp
+  src/lifter/llvm_lifter.cpp
   src/llvm_passes.cpp
   src/passes/memory_passes.cpp
   src/passes/localize_stack_frame.cpp

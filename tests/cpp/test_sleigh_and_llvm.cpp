@@ -3,6 +3,7 @@
 #include <karyo/disasm.hpp>
 #include <karyo/emulator.hpp>
 #include <karyo/func_summary.hpp>
+#include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/overlay.hpp>
@@ -3366,5 +3367,533 @@ TEST(SleighLLVMTest, UnifiedTrapRdsspJumpIndirectAndRelBranchWiden) {
     karyo::adjust_relative_pcode_branches_on_insert(ops, 10, 1);
     EXPECT_EQ(ops[0].inputs[0].size, 8u);
     EXPECT_EQ(karyo::sext_pcode_rel(ops[0].inputs[0]), 128);
+  }
+}
+
+TEST(SleighLLVMTest, FromIrAndFromBitcodeStampWindowsTripleAndDataLayout) {
+  for (karyo::Arch arch : {karyo::Arch::X86_64, karyo::Arch::X86}) {
+    const std::string ir_text = (arch == karyo::Arch::X86_64) ? "define i64 @f() {\nentry:\n  ret i64 42\n}\n"
+                                                              : "define i32 @f() {\nentry:\n  ret i32 42\n}\n";
+    auto from_ir_mod = karyo::LiftedModule::from_ir(ir_text, arch);
+    ASSERT_NE(from_ir_mod, nullptr);
+    const std::string expected_triple =
+        (arch == karyo::Arch::X86_64) ? "x86_64-pc-windows-msvc" : "i386-pc-windows-msvc";
+    const unsigned expected_ptr_sz = karyo::arch_ptr_size(arch);
+    EXPECT_EQ(from_ir_mod->module().getTargetTriple(), expected_triple);
+    EXPECT_FALSE(from_ir_mod->module().getDataLayoutStr().empty());
+    EXPECT_TRUE(from_ir_mod->module().getDataLayout().isLittleEndian());
+    EXPECT_EQ(from_ir_mod->module().getDataLayout().getPointerSize(0), expected_ptr_sz);
+
+    // Clear Triple and DataLayout, serialize to bitcode, and verify from_bitcode restores them cleanly.
+    from_ir_mod->module().setTargetTriple("");
+    from_ir_mod->module().setDataLayout("");
+    auto bc = from_ir_mod->to_bitcode();
+    auto from_bc_mod = karyo::LiftedModule::from_bitcode(bc, arch);
+    ASSERT_NE(from_bc_mod, nullptr);
+    EXPECT_EQ(from_bc_mod->module().getTargetTriple(), expected_triple);
+    EXPECT_FALSE(from_bc_mod->module().getDataLayoutStr().empty());
+    EXPECT_TRUE(from_bc_mod->module().getDataLayout().isLittleEndian());
+    EXPECT_EQ(from_bc_mod->module().getDataLayout().getPointerSize(0), expected_ptr_sz);
+  }
+}
+
+TEST(SleighLLVMTest, LargeStackFrameEmitsChkstkWithoutNoStackArgProbe) {
+  // Without optimization, `%karyo_stack` (`[65536 x i8]`) triggers native Windows stack probing
+  // (`__chkstk` on x64, `_chkstk` on x86) rather than suppressing it with `"no-stack-arg-probe"`.
+  {
+    const std::vector<uint8_t> code64 = {0x48, 0x89, 0xC8, 0xC3};  // mov rax, rcx; ret
+    karyo::OverlayMap ov;
+    ov.add_region(0x140001000ULL, code64, karyo::MemoryMutability::Constant, ".text");
+    karyo::Disassembler dis(karyo::Arch::X86_64);
+    karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+    karyo::LiftOptions opts;
+    opts.promote_registers = false;
+    opts.opt_pipeline = "";
+    auto lm = lifter.lift_cfg(dis.build_cfg(ov, 0x140001000ULL), ov, "large_frame_x64", opts);
+    ASSERT_NE(lm, nullptr);
+    auto* fn = lm->module().getFunction("large_frame_x64");
+    ASSERT_NE(fn, nullptr);
+    EXPECT_FALSE(fn->hasFnAttribute("no-stack-arg-probe"));
+    auto coff = lm->emit_coff_object();
+    std::string coff_str(reinterpret_cast<const char*>(coff.data()), coff.size());
+    EXPECT_NE(coff_str.find("__chkstk"), std::string::npos);
+
+    auto pe_bytes = build_regression_pe64(code64);
+    karyo::FunctionPatchSpec spec;
+    spec.original_va = 0x140001000ULL;
+    spec.symbol_name = "large_frame_x64";
+    spec.coff_object = std::move(coff);
+    auto [rep, patched_pe] = karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {spec});
+    auto pimg = karyo::PEImage::load_bytes(patched_pe, "large_frame_x64.exe");
+    karyo::MicroEmulator emu(karyo::Arch::X86_64);
+    karyo::EmulationOptions eopts;
+    eopts.initial_regs["RCX"] = 0x123456789ABCDEF0ULL;
+    auto er = emu.emulate(*pimg, 0x140001000ULL, nullptr, eopts);
+    ASSERT_TRUE(er.halted_cleanly) << er.error;
+    EXPECT_EQ(er.final_regs.at("rax"), 0x123456789ABCDEF0ULL);
+  }
+  {
+    const std::vector<uint8_t> code32 = {0x89, 0xC8, 0xC3};  // mov eax, ecx; ret
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, code32, karyo::MemoryMutability::Constant, ".text");
+    karyo::Disassembler dis(karyo::Arch::X86);
+    karyo::LLVMLifter lifter(karyo::Arch::X86);
+    karyo::LiftOptions opts;
+    opts.promote_registers = false;
+    opts.opt_pipeline = "";
+    auto lm = lifter.lift_cfg(dis.build_cfg(ov, 0x00401000ULL), ov, "large_frame_x86", opts);
+    ASSERT_NE(lm, nullptr);
+    auto* fn = lm->module().getFunction("large_frame_x86");
+    ASSERT_NE(fn, nullptr);
+    EXPECT_FALSE(fn->hasFnAttribute("no-stack-arg-probe"));
+    auto coff = lm->emit_coff_object();
+    std::string coff_str(reinterpret_cast<const char*>(coff.data()), coff.size());
+    EXPECT_NE(coff_str.find("_chkstk"), std::string::npos);
+
+    auto pe_bytes = build_regression_pe32(code32);
+    karyo::FunctionPatchSpec spec;
+    spec.original_va = 0x00401000ULL;
+    spec.symbol_name = "large_frame_x86";
+    spec.coff_object = std::move(coff);
+    auto [rep, patched_pe] = karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {spec});
+    auto pimg = karyo::PEImage::load_bytes(patched_pe, "large_frame_x86.exe");
+    karyo::MicroEmulator emu(karyo::Arch::X86);
+    karyo::EmulationOptions eopts;
+    eopts.initial_regs["ECX"] = 0x0BADF00DULL;
+    auto er = emu.emulate(*pimg, 0x00401000ULL, nullptr, eopts);
+    ASSERT_TRUE(er.halted_cleanly) << er.error;
+    EXPECT_EQ(er.final_regs.at("eax"), 0x0BADF00DULL);
+  }
+}
+
+TEST(SleighLLVMTest, RawStateAbiCallerStackArgAccessViaStateSp) {
+  // x64: mov rax, [rsp + 0x28]; ret
+  {
+    const std::vector<uint8_t> code64 = {0x48, 0x8B, 0x44, 0x24, 0x28, 0xC3};
+    const auto pe_bytes = build_regression_pe64(code64);
+    auto img = karyo::PEImage::load_bytes(pe_bytes, "raw_stk64.exe");
+    karyo::Disassembler dis(karyo::Arch::X86_64);
+    karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+    karyo::LiftOptions opts;
+    opts.raw_state_abi = true;
+    opts.opt_pipeline = "default<O2>";
+    auto lm =
+        lifter.lift_cfg(dis.build_cfg(img->base_overlay(), 0x140001000ULL), img->base_overlay(), "raw_stk64", opts);
+    ASSERT_NE(lm, nullptr);
+    const std::string ir = lm->to_ir_string();
+    EXPECT_EQ(ir.find("addressofreturnaddress"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("raw_entry_sp"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("addrspace(1)"), std::string::npos) << ir;
+
+    karyo::FunctionPatchSpec spec;
+    spec.original_va = 0x140001000ULL;
+    spec.symbol_name = "raw_stk64";
+    spec.coff_object = lm->emit_coff_object();
+    spec.use_raw_state_shim = true;
+    auto [rep, patched_pe] = karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {spec});
+    auto pimg = karyo::PEImage::load_bytes(patched_pe, "raw_stk64_patched.exe");
+    karyo::MicroEmulator emu(karyo::Arch::X86_64);
+    karyo::EmulationOptions eopts;
+    eopts.stack_args = {0x1122334455667788ULL};
+    auto er = emu.emulate(*pimg, 0x140001000ULL, nullptr, eopts);
+    ASSERT_TRUE(er.halted_cleanly) << er.error;
+    EXPECT_EQ(er.final_regs.at("rax"), 0x1122334455667788ULL);
+  }
+  // x86: mov eax, [esp + 4]; ret
+  {
+    const std::vector<uint8_t> code32 = {0x8B, 0x44, 0x24, 0x04, 0xC3};
+    const auto pe_bytes = build_regression_pe32(code32);
+    auto img = karyo::PEImage::load_bytes(pe_bytes, "raw_stk32.exe");
+    karyo::Disassembler dis(karyo::Arch::X86);
+    karyo::LLVMLifter lifter(karyo::Arch::X86);
+    karyo::LiftOptions opts;
+    opts.raw_state_abi = true;
+    opts.opt_pipeline = "default<O2>";
+    auto lm =
+        lifter.lift_cfg(dis.build_cfg(img->base_overlay(), 0x00401000ULL), img->base_overlay(), "raw_stk32", opts);
+    ASSERT_NE(lm, nullptr);
+    const std::string ir = lm->to_ir_string();
+    EXPECT_EQ(ir.find("addressofreturnaddress"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("raw_entry_sp"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("addrspace(1)"), std::string::npos) << ir;
+
+    karyo::FunctionPatchSpec spec;
+    spec.original_va = 0x00401000ULL;
+    spec.symbol_name = "raw_stk32";
+    spec.coff_object = lm->emit_coff_object();
+    spec.use_raw_state_shim = true;
+    auto [rep, patched_pe] = karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {spec});
+    auto pimg = karyo::PEImage::load_bytes(patched_pe, "raw_stk32_patched.exe");
+    karyo::MicroEmulator emu(karyo::Arch::X86);
+    karyo::EmulationOptions eopts;
+    eopts.stack_args = {0xCAFEBABEULL};
+    auto er = emu.emulate(*pimg, 0x00401000ULL, nullptr, eopts);
+    ASSERT_TRUE(er.halted_cleanly) << er.error;
+    EXPECT_EQ(er.final_regs.at("eax"), 0xCAFEBABEULL);
+  }
+}
+
+TEST(SleighLLVMTest, TruncatedCfgEmitsUnexploredAndRejectsCoff) {
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  karyo::LiftOptions opts;
+  opts.opt_pipeline = "default<O2>";
+
+  // 1. CFG truncated at max_blocks=1 on a conditional branch (`test ecx, ecx; jz +6; mov eax, 1; ret; mov eax, 2;
+  // ret`).
+  {
+    const std::vector<uint8_t> code = {
+        0x85, 0xC9,                    // test ecx, ecx
+        0x74, 0x06,                    // jz +6
+        0xB8, 0x01, 0x00, 0x00, 0x00,  // mov eax, 1
+        0xC3,                          // ret
+        0xB8, 0x02, 0x00, 0x00, 0x00,  // mov eax, 2
+        0xC3,                          // ret
+    };
+    karyo::OverlayMap ov;
+    ov.add_region(0x140001000ULL, code, karyo::MemoryMutability::Constant, ".text");
+    auto cfg = dis.build_cfg(ov, 0x140001000ULL, {}, /*max_blocks=*/1);
+    auto lm = lifter.lift_cfg(cfg, ov, "trunc_branch", opts);
+    ASSERT_NE(lm, nullptr);
+    const std::string ir = lm->to_ir_string();
+    EXPECT_NE(ir.find("@karyo.intrinsic.unexplored"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("unreachable"), std::string::npos) << ir;
+    EXPECT_THROW(lm->emit_coff_object(), std::runtime_error);
+  }
+
+  // 2. Block falling off the end without `ret` fails closed with @karyo.intrinsic.unexplored + unreachable.
+  {
+    const std::vector<uint8_t> falloff = {0xB8, 0x07, 0x00, 0x00, 0x00};  // mov eax, 7 (no terminator)
+    karyo::OverlayMap ov;
+    ov.add_region(0x140001000ULL, falloff, karyo::MemoryMutability::Constant, ".text");
+    karyo::CFG cfg;
+    cfg.entry_va = 0x140001000ULL;
+    karyo::BasicBlock bb;
+    bb.start_va = 0x140001000ULL;
+    bb.end_va = 0x140001000ULL + falloff.size();
+    cfg.blocks[bb.start_va] = bb;
+    auto lm = lifter.lift_cfg(cfg, ov, "falloff_fn", opts);
+    ASSERT_NE(lm, nullptr);
+    const std::string ir = lm->to_ir_string();
+    EXPECT_NE(ir.find("@karyo.intrinsic.unexplored"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("unreachable"), std::string::npos) << ir;
+    EXPECT_THROW(lm->emit_coff_object(), std::runtime_error);
+  }
+}
+
+TEST(SleighLLVMTest, SegValPropagationAndCallIndIatByteOverlap) {
+  // Part A: SegVal propagation through CPUI_INT_ZEXT and CPUI_SUBPIECE(aux=0) preserves GS/FS address space.
+  {
+    constexpr karyo::VA kEntryVa = 0x140001000ULL;
+    karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+    auto gs_vn = lifter.sleigh().register_varnode("GS_OFFSET");
+    auto rax_vn = lifter.sleigh().register_varnode("RAX");
+    auto rip_vn = lifter.sleigh().register_varnode("RIP");
+    ASSERT_TRUE(gs_vn.has_value());
+    ASSERT_TRUE(rax_vn.has_value());
+    ASSERT_TRUE(rip_vn.has_value());
+
+    karyo::CFG cfg;
+    cfg.entry_va = kEntryVa;
+    karyo::BasicBlock bb;
+    bb.start_va = kEntryVa;
+    bb.end_va = kEntryVa + 1;
+    bb.is_return_block = true;
+    cfg.blocks[kEntryVa] = bb;
+
+    const karyo::PCodeVarnode gs_lo{karyo::VarnodeSpace::Unique, 0x2000, 4, ""};
+    const karyo::PCodeVarnode gs_ext{karyo::VarnodeSpace::Unique, 0x2010, 8, ""};
+    const karyo::PCodeVarnode gs_ptr{karyo::VarnodeSpace::Unique, 0x2020, 8, ""};
+    const karyo::PCodeVarnode space_id{karyo::VarnodeSpace::Const, 0, 4, ""};
+    const karyo::PCodeVarnode zero4{karyo::VarnodeSpace::Const, 0, 4, ""};
+    const karyo::PCodeVarnode off60{karyo::VarnodeSpace::Const, 0x60, 8, ""};
+
+    karyo::PCodeInsn insn;
+    insn.va = kEntryVa;
+    insn.length = 1;
+    insn.ops = {
+        karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_SUBPIECE), gs_lo, {*gs_vn, zero4}},
+        karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_INT_ZEXT), gs_ext, {gs_lo}},
+        karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_INT_ADD), gs_ptr, {gs_ext, off60}},
+        karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_LOAD), *rax_vn, {space_id, gs_ptr}},
+        karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_RETURN), std::nullopt, {*rip_vn}},
+    };
+    std::map<karyo::VA, karyo::PCodeBlock> pblocks;
+    pblocks[kEntryVa].start_va = kEntryVa;
+    pblocks[kEntryVa].insns.push_back(std::move(insn));
+
+    karyo::OverlayMap ov;
+    karyo::LiftOptions opts;
+    opts.eliminate_dead_flags = false;
+    auto lm = lifter.lift_pcode_cfg(cfg, pblocks, ov, "seg_prop_fn", opts);
+    ASSERT_NE(lm, nullptr);
+    const std::string ir = lm->to_ir_string();
+    EXPECT_NE(ir.find("addrspace(256)"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("addrspace(1)"), std::string::npos) << ir;
+  }
+
+  // Part B: x86 CPUI_CALLIND IAT scanner fails closed on partial sub-register overwrites (`mov ah, 1`).
+  {
+    constexpr karyo::VA kEntryVa = 0x00401000ULL;
+    constexpr karyo::VA kIatSlot = 0x00402000ULL;
+    // mov ebx, esp; mov eax, [0x00402000]; call eax; mov eax, esp; sub eax, ebx; mov esp, ebx; ret
+    const std::vector<uint8_t> code_clean = {
+        0x89, 0xE3,                    // mov ebx, esp
+        0xA1, 0x00, 0x20, 0x40, 0x00,  // mov eax, [0x00402000]
+        0xFF, 0xD0,                    // call eax
+        0x89, 0xE0,                    // mov eax, esp
+        0x29, 0xD8,                    // sub eax, ebx
+        0x89, 0xDC,                    // mov esp, ebx
+        0xC3,                          // ret
+    };
+    // Same, with `mov ah, 1` inserted before `call eax`.
+    const std::vector<uint8_t> code_clobbered = {
+        0x89, 0xE3,                    // mov ebx, esp
+        0xA1, 0x00, 0x20, 0x40, 0x00,  // mov eax, [0x00402000]
+        0xB4, 0x01,                    // mov ah, 1
+        0xFF, 0xD0,                    // call eax
+        0x89, 0xE0,                    // mov eax, esp
+        0x29, 0xD8,                    // sub eax, ebx
+        0x89, 0xDC,                    // mov esp, ebx
+        0xC3,                          // ret
+    };
+
+    karyo::Disassembler dis32(karyo::Arch::X86);
+    karyo::LLVMLifter lifter32(karyo::Arch::X86);
+    karyo::LiftOptions lopts;
+    lopts.opt_pipeline = "default<O2>";
+    karyo::IATImportBinding sleep_imp;
+    sleep_imp.dll = "KERNEL32.dll";
+    sleep_imp.name = "Sleep";
+    sleep_imp.iat_va = kIatSlot;
+    sleep_imp.synth_va = karyo::PEImage::kSyntheticImportBase;
+    sleep_imp.stdcall_bytes = 4;
+    lopts.iat_imports[kIatSlot] = sleep_imp;
+    lopts.synth_imports[sleep_imp.synth_va] = sleep_imp;
+
+    karyo::OverlayMap ov_clean;
+    ov_clean.add_region(kEntryVa, code_clean, karyo::MemoryMutability::Constant, ".text");
+    auto lm_clean = lifter32.lift_cfg(dis32.build_cfg(ov_clean, kEntryVa), ov_clean, "callind_clean", lopts);
+    EXPECT_NE(lm_clean->to_ir_string().find("ret i32 4"), std::string::npos) << lm_clean->to_ir_string();
+
+    karyo::OverlayMap ov_clob;
+    ov_clob.add_region(kEntryVa, code_clobbered, karyo::MemoryMutability::Constant, ".text");
+    auto lm_clob = lifter32.lift_cfg(dis32.build_cfg(ov_clob, kEntryVa), ov_clob, "callind_clob", lopts);
+    EXPECT_NE(lm_clob->to_ir_string().find("ret i32 0"), std::string::npos) << lm_clob->to_ir_string();
+  }
+}
+
+TEST(SleighLLVMTest, IatTraceSafetyAndSegValScoping) {
+  // 1. P-code IAT call tracing: SP-derived stack stores (push arg) succeed, while unknown stores,
+  // direct IAT writes, and CPUID register clobbers fail closed.
+  {
+    constexpr karyo::VA kEntryVa = 0x401000ULL;
+    constexpr karyo::VA kIatSlot = 0x402000ULL;
+
+    karyo::Disassembler dis32(karyo::Arch::X86);
+    karyo::LLVMLifter lifter32(karyo::Arch::X86);
+    karyo::LiftOptions lopts;
+    karyo::IATImportBinding sleep_imp;
+    sleep_imp.dll = "kernel32.dll";
+    sleep_imp.name = "Sleep";
+    sleep_imp.iat_va = kIatSlot;
+    sleep_imp.synth_va = karyo::PEImage::kSyntheticImportBase;
+    sleep_imp.stdcall_bytes = 4;
+    lopts.iat_imports[kIatSlot] = sleep_imp;
+    lopts.synth_imports[sleep_imp.synth_va] = sleep_imp;
+
+    auto lift_delta_ir = [&](const std::vector<uint8_t>& code, const char* fn_name) {
+      karyo::OverlayMap ov;
+      ov.add_region(kEntryVa, code, karyo::MemoryMutability::Constant, ".text");
+      auto lm = lifter32.lift_cfg(dis32.build_cfg(ov, kEntryVa), ov, fn_name, lopts);
+      return lm->to_ir_string();
+    };
+
+    // push 0; mov ebx, esp; call [0x402000]; mov eax, esp; sub eax, ebx; ret
+    const std::vector<uint8_t> code_push = {
+        0x6A, 0x00,                          // push 0
+        0x89, 0xE3,                          // mov ebx, esp
+        0xFF, 0x15, 0x00, 0x20, 0x40, 0x00,  // call dword ptr [0x402000]
+        0x89, 0xE0,                          // mov eax, esp
+        0x29, 0xD8,                          // sub eax, ebx
+        0xC3,                                // ret
+    };
+    const std::string ir_push = lift_delta_ir(code_push, "iat_push_safe");
+    EXPECT_NE(ir_push.find("ret i32 4"), std::string::npos) << ir_push;
+    EXPECT_NE(ir_push.find("@__karyo_iat_Sleep"), std::string::npos) << ir_push;
+
+    // mov [edx], ecx; mov ebx, esp; call [0x402000]; mov eax, esp; sub eax, ebx; ret
+    const std::vector<uint8_t> code_alias_store = {
+        0x89, 0x0A,                          // mov [edx], ecx
+        0x89, 0xE3,                          // mov ebx, esp
+        0xFF, 0x15, 0x00, 0x20, 0x40, 0x00,  // call dword ptr [0x402000]
+        0x89, 0xE0,                          // mov eax, esp
+        0x29, 0xD8,                          // sub eax, ebx
+        0xC3,                                // ret
+    };
+    const std::string ir_alias = lift_delta_ir(code_alias_store, "iat_alias_store");
+    EXPECT_NE(ir_alias.find("ret i32 0"), std::string::npos) << ir_alias;
+    EXPECT_EQ(ir_alias.find("@__karyo_iat_Sleep"), std::string::npos) << ir_alias;
+
+    // mov [0x402000], ecx; mov ebx, esp; call [0x402000]; mov eax, esp; sub eax, ebx; ret
+    const std::vector<uint8_t> code_overwrite = {
+        0x89, 0x0D, 0x00, 0x20, 0x40, 0x00,  // mov [0x402000], ecx
+        0x89, 0xE3,                          // mov ebx, esp
+        0xFF, 0x15, 0x00, 0x20, 0x40, 0x00,  // call dword ptr [0x402000]
+        0x89, 0xE0,                          // mov eax, esp
+        0x29, 0xD8,                          // sub eax, ebx
+        0xC3,                                // ret
+    };
+    const std::string ir_overwrite = lift_delta_ir(code_overwrite, "iat_direct_overwrite");
+    EXPECT_NE(ir_overwrite.find("ret i32 0"), std::string::npos) << ir_overwrite;
+    EXPECT_EQ(ir_overwrite.find("@__karyo_iat_Sleep"), std::string::npos) << ir_overwrite;
+
+    // mov eax, [0x402000]; cpuid; mov ebx, esp; call eax; mov eax, esp; sub eax, ebx; ret
+    const std::vector<uint8_t> code_cpuid = {
+        0xA1, 0x00, 0x20, 0x40, 0x00,  // mov eax, [0x402000]
+        0x0F, 0xA2,                    // cpuid (clobbers EAX)
+        0x89, 0xE3,                    // mov ebx, esp
+        0xFF, 0xD0,                    // call eax
+        0x89, 0xE0,                    // mov eax, esp
+        0x29, 0xD8,                    // sub eax, ebx
+        0xC3,                          // ret
+    };
+    const std::string ir_cpuid = lift_delta_ir(code_cpuid, "iat_cpuid_clobber");
+    EXPECT_NE(ir_cpuid.find("ret i32 0"), std::string::npos) << ir_cpuid;
+    EXPECT_EQ(ir_cpuid.find("@__karyo_iat_Sleep"), std::string::npos) << ir_cpuid;
+  }
+
+  // 2. Shared resolve_iat_load_target rejects narrowed PtrToInt casts using DataLayout pointer size.
+  {
+    llvm::LLVMContext ctx;
+    llvm::Module mod("iat_narrow", ctx);
+    mod.setDataLayout("e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128");
+    const llvm::DataLayout& dl = mod.getDataLayout();
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx);
+    auto* i32_ty = llvm::Type::getInt32Ty(ctx);
+    auto* ptr1_ty = llvm::PointerType::get(ctx, 1);
+    auto* ptr0_ty = llvm::PointerType::get(ctx, 0);
+    auto* fn = llvm::Function::Create(llvm::FunctionType::get(i64_ty, {}, false), llvm::Function::ExternalLinkage,
+                                      "test", mod);
+    auto* entry = llvm::BasicBlock::Create(ctx, "entry", fn);
+    llvm::IRBuilder<> builder(entry);
+    constexpr karyo::VA kIatSlot = 0x140003000ULL;
+    auto* slot = builder.CreateIntToPtr(llvm::ConstantInt::get(i64_ty, kIatSlot), ptr1_ty);
+    auto* ld = builder.CreateAlignedLoad(i64_ty, slot, llvm::Align(8));
+    auto* as_ptr = builder.CreateIntToPtr(ld, ptr0_ty);
+    auto* narrow32 = builder.CreatePtrToInt(as_ptr, i32_ty);
+    auto* reext64 = builder.CreateZExt(narrow32, i64_ty);
+    builder.CreateRet(reext64);
+
+    std::unordered_map<karyo::VA, karyo::IATImportBinding> iat_imports;
+    karyo::IATImportBinding imp;
+    imp.dll = "kernel32.dll";
+    imp.name = "GetCurrentProcessId";
+    imp.iat_va = kIatSlot;
+    imp.synth_va = karyo::PEImage::kSyntheticImportBase;
+    iat_imports[kIatSlot] = imp;
+
+    EXPECT_NE(karyo::resolve_iat_load_target(ld, dl, karyo::Arch::X86_64, iat_imports, {}).binding, nullptr);
+    EXPECT_EQ(karyo::resolve_iat_load_target(narrow32, dl, karyo::Arch::X86_64, iat_imports, {}).binding, nullptr);
+    EXPECT_EQ(karyo::resolve_iat_load_target(reext64, dl, karyo::Arch::X86_64, iat_imports, {}).binding, nullptr);
+  }
+
+  // 3. SegVal wraps sub-pointer arithmetic at output width and confines unique tags to defining BB.
+  {
+    constexpr karyo::VA kEntryVa = 0x140001000ULL;
+    karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+    auto gs_vn = lifter.sleigh().register_varnode("GS_OFFSET");
+    auto rax_vn = lifter.sleigh().register_varnode("RAX");
+    auto rbx_vn = lifter.sleigh().register_varnode("RBX");
+    auto rip_vn = lifter.sleigh().register_varnode("RIP");
+    ASSERT_TRUE(gs_vn.has_value());
+    ASSERT_TRUE(rax_vn.has_value());
+    ASSERT_TRUE(rbx_vn.has_value());
+    ASSERT_TRUE(rip_vn.has_value());
+    const karyo::PCodeVarnode space_id{karyo::VarnodeSpace::Const, 0, 4, ""};
+    const karyo::PCodeVarnode zero4{karyo::VarnodeSpace::Const, 0, 4, ""};
+    const karyo::PCodeVarnode c16{karyo::VarnodeSpace::Const, 16, 4, ""};
+    const karyo::PCodeVarnode cneg16{karyo::VarnodeSpace::Const, 0xFFFFFFF0ULL, 4, ""};
+
+    // 3a: 32-bit INT_ADD wraps (16 + 0xFFFFFFF0 == 0 mod 2^32) instead of 0x100000000 in 64-bit.
+    {
+      karyo::CFG cfg;
+      cfg.entry_va = kEntryVa;
+      karyo::BasicBlock bb;
+      bb.start_va = kEntryVa;
+      bb.end_va = kEntryVa + 1;
+      bb.is_return_block = true;
+      cfg.blocks[kEntryVa] = bb;
+
+      const karyo::PCodeVarnode u_gs32{karyo::VarnodeSpace::Unique, 0x9000, 4, ""};
+      const karyo::PCodeVarnode u_step1{karyo::VarnodeSpace::Unique, 0x9010, 4, ""};
+      const karyo::PCodeVarnode u_step2{karyo::VarnodeSpace::Unique, 0x9020, 4, ""};
+      const karyo::PCodeVarnode u_val{karyo::VarnodeSpace::Unique, 0x9030, 8, ""};
+
+      karyo::PCodeInsn pi;
+      pi.va = kEntryVa;
+      pi.length = 1;
+      pi.ops = {
+          karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_SUBPIECE), u_gs32, {*gs_vn, zero4}},
+          karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_INT_ADD), u_step1, {u_gs32, c16}},
+          karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_INT_ADD), u_step2, {u_step1, cneg16}},
+          karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_LOAD), u_val, {space_id, u_step2}},
+          karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY), *rax_vn, {u_val}},
+          karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_RETURN), std::nullopt, {*rip_vn}},
+      };
+
+      std::map<karyo::VA, karyo::PCodeBlock> pblocks;
+      pblocks[kEntryVa].start_va = kEntryVa;
+      pblocks[kEntryVa].insns.push_back(std::move(pi));
+
+      karyo::OverlayMap ov;
+      karyo::LiftOptions lopts;
+      lopts.eliminate_dead_flags = false;
+      auto lm = lifter.lift_pcode_cfg(cfg, pblocks, ov, "segval_wrap32", lopts);
+      const std::string ir = lm->to_ir_string();
+      EXPECT_NE(ir.find("addrspace(256) null"), std::string::npos) << ir;
+      EXPECT_EQ(ir.find("4294967296"), std::string::npos) << ir;
+    }
+
+    // 3b: Intra-instruction CBRANCH skips unique=GS_OFFSET into target block; join load must not force addrspace(256).
+    {
+      karyo::CFG cfg;
+      cfg.entry_va = kEntryVa;
+      karyo::BasicBlock bb;
+      bb.start_va = kEntryVa;
+      bb.end_va = kEntryVa + 1;
+      bb.is_return_block = true;
+      cfg.blocks[kEntryVa] = bb;
+
+      const karyo::PCodeVarnode u_ptr{karyo::VarnodeSpace::Unique, 0x9100, 8, ""};
+      const karyo::PCodeVarnode u_val{karyo::VarnodeSpace::Unique, 0x9110, 8, ""};
+      const karyo::PCodeVarnode br_3{karyo::VarnodeSpace::Const, 3, 4, ""};
+      const karyo::PCodeVarnode br_1{karyo::VarnodeSpace::Const, 1, 4, ""};
+
+      karyo::PCodeInsn pi;
+      pi.va = kEntryVa;
+      pi.length = 1;
+      pi.ops = {
+          karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY), u_ptr, {*rbx_vn}},
+          karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_CBRANCH), std::nullopt, {br_3, *rax_vn}},
+          karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY), u_ptr, {*gs_vn}},
+          karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_BRANCH), std::nullopt, {br_1}},
+          karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_LOAD), u_val, {space_id, u_ptr}},
+          karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_COPY), *rax_vn, {u_val}},
+          karyo::PCodeOp{static_cast<uint32_t>(ghidra::CPUI_RETURN), std::nullopt, {*rip_vn}},
+      };
+
+      std::map<karyo::VA, karyo::PCodeBlock> pblocks;
+      pblocks[kEntryVa].start_va = kEntryVa;
+      pblocks[kEntryVa].insns.push_back(std::move(pi));
+
+      karyo::OverlayMap ov;
+      karyo::LiftOptions lopts;
+      lopts.eliminate_dead_flags = false;
+      auto lm = lifter.lift_pcode_cfg(cfg, pblocks, ov, "segval_bb_scope", lopts);
+      const std::string ir = lm->to_ir_string();
+      EXPECT_NE(ir.find("addrspace(1)"), std::string::npos) << ir;
+      EXPECT_EQ(ir.find("addrspace(256)"), std::string::npos) << ir;
+    }
   }
 }

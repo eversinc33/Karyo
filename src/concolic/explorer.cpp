@@ -116,7 +116,6 @@ ConcolicReport ExplorerSession::run(std::shared_ptr<ConcolicSession> self_sess) 
     fty = llvm::FunctionType::get(iptr_ty, {iptr_ty, iptr_ty}, false);
   }
   out_fn_ = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, fname_, *mod_);
-  out_fn_->addFnAttr("no-stack-arg-probe");
   out_fn_->addFnAttr(intrinsics::kAttrEntryFunc);
   if (arch_ == Arch::X86_64) {
     out_fn_->getArg(0)->setName("rcx");
@@ -596,6 +595,7 @@ ConcolicReport ExplorerSession::build_report(std::shared_ptr<ConcolicSession> se
         arenas_,
         stack_alloca_idx_,
         iat_imports_,
+        synth_imports_,
         [&](VA target) -> std::optional<CallEffect> {
           CallEffect eff;
           TargetKind kind = classify_target(empty_st, /*has_target=*/true, target, /*is_call_or_jmp_out=*/true, eff,

@@ -40,6 +40,7 @@ struct PostOptContext {
   std::vector<MemoryArenaSpec> arenas;
   int stack_alloca_idx = -1;
   const std::unordered_map<VA, IATImportBinding>& iat_imports;
+  const std::unordered_map<VA, IATImportBinding>& synth_imports;
   std::function<std::optional<CallEffect>(VA)> classify_external_target;
   const std::unordered_map<std::string, VA>& existing_bound_syms;
 };

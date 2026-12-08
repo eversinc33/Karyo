@@ -179,34 +179,27 @@ class NodeStepper {
     return SymVal{v, std::nullopt, tv, pmask, pbytes, iat_slot};
   }
 
-  SymVal mem_load(ExecStep& s, const CachedInsn& cinsn, const SymVal& addr_sv, uint32_t sz, llvm::IRBuilder<>& ir) {
+  SymVal mem_load(ExecStep& s, const SymVal& addr_sv, uint32_t sz, llvm::IRBuilder<>& ir) {
     unsigned bits = sz * 8;
     auto* ty = llvm::Type::getIntNTy(*sess_.ctx_, bits);
     uint16_t pmask = 0;
     std::array<uint8_t, 16> pbytes{};
     if (addr_sv.cval) {
       VA va = addr_sv.cval->getZExtValue();
-      // Preserve data loads from PE IAT slots (`mov rax, [__imp_Foo]`) as runtime loads
-      // rather than folding them into synthetic stub addresses; direct `call`/`jmp [__imp_Foo]`
-      // still resolves to the import.
-      bool is_iat_data_load =
-          (sz == sess_.ptr_bytes_ && sess_.iat_imports_.contains(va) && !cinsn.dis.is_call && !cinsn.dis.is_branch);
       llvm::APInt cv;
-      if (!is_iat_data_load && sess_.read_concrete_mem(va, sz, s.st, cv)) {
+      if (sess_.read_concrete_mem(va, sz, s.st, cv)) {
         record_mem_dep(va, sz);
         bool is_stk =
             sess_.opts_.fresh_stack && sz == sess_.ptr_bytes_ && has_exact_stack_ptr(s.st.mem_stack_ptr, va, sz);
         return SymVal{llvm::ConstantInt::get(*sess_.ctx_, cv), cv, std::nullopt, 0, {}, std::nullopt, is_stk};
       }
-      std::optional<VA> iat_slot;
-      if (sz == sess_.ptr_bytes_ && sess_.iat_imports_.contains(va)) {
-        iat_slot = va;
-      } else if (!is_iat_data_load && sz == sess_.ptr_bytes_) {
+      std::optional<VA> stored_iat_slot;
+      if (sz == sess_.ptr_bytes_) {
         if (auto iit = s.st.mem_iat_slot.find(va); iit != s.st.mem_iat_slot.end() && iit->second.first == sz) {
-          iat_slot = iit->second.second;
+          stored_iat_slot = iit->second.second;
         }
       }
-      if (!is_iat_data_load && sz <= 16) {
+      if (sz <= 16) {
         sess_.read_partial_concrete_mem(va, sz, s.st, pmask, pbytes);
         if (pmask != 0) {
           uint32_t b = 0;
@@ -224,7 +217,7 @@ class NodeStepper {
         }
       }
       std::optional<TwoVal> recon_tv;
-      if (!is_iat_data_load && sz <= 8) {
+      if (sz <= 8) {
         TwoValReconResult recon = reconstruct_twoval_bytes(va, sz, pmask, pbytes, s.st.mem_twoval);
         if (recon.kind == TwoValReconKind::Concrete) {
           llvm::APInt c(bits, recon.concrete);
@@ -234,13 +227,13 @@ class NodeStepper {
           recon_tv = recon.tv;
         }
       }
-      if (!is_iat_data_load) {
-        if (auto cit = s.mem_ssa_cache.find(va); cit != s.mem_ssa_cache.end() && cit->second.first >= sz) {
-          llvm::Value* cached = cit->second.second;
-          if (cached->getType() != ty) cached = ir.CreateTrunc(cached, ty);
-          return SymVal{cached, std::nullopt, recon_tv, pmask, pbytes, iat_slot};
-        }
+      if (auto cit = s.mem_ssa_cache.find(va); cit != s.mem_ssa_cache.end() && cit->second.first >= sz) {
+        llvm::Value* cached = cit->second.second;
+        if (cached->getType() != ty) cached = ir.CreateTrunc(cached, ty);
+        return SymVal{cached, std::nullopt, recon_tv, pmask, pbytes, stored_iat_slot};
       }
+      std::optional<VA> iat_slot =
+          (sz == sess_.ptr_bytes_ && sess_.iat_imports_.contains(va)) ? std::optional<VA>(va) : stored_iat_slot;
       // Caller stack argument (`[entry_rsp + 0x28..]` on x64, `[entry_esp + 4..]` on x86)
       VA caller_lo = sess_.opts_.stack_top + (sess_.arch_ == Arch::X86_64 ? 0x28ULL : 0x04ULL);
       VA caller_hi = sess_.opts_.stack_top + 0x200ULL;
@@ -708,7 +701,7 @@ class NodeStepper {
       case VarnodeSpace::Ram: {
         llvm::APInt addr_ap(sess_.ptr_bits_, vn.offset);
         SymVal asv{llvm::ConstantInt::get(*sess_.ctx_, addr_ap), addr_ap};
-        return mem_load(s, cinsn, asv, vn.size, ir);
+        return mem_load(s, asv, vn.size, ir);
       }
       default: {
         llvm::APInt z(bits, 0);
@@ -1467,7 +1460,7 @@ class NodeStepper {
             return true;
           }
         }
-        write_vn(s, *op.output, mem_load(s, cinsn, addr, op.output->size, ir), ir);
+        write_vn(s, *op.output, mem_load(s, addr, op.output->size, ir), ir);
         return false;
       }
 

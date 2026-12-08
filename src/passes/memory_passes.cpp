@@ -4,6 +4,7 @@
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/pcode_lowering.hpp>
+#include <karyo/x86_reg_layout.hpp>
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
@@ -266,7 +267,9 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
       return std::nullopt;
     };
 
-    constexpr int64_t kEntryStackOff = 61440;
+    constexpr int64_t kEntryStackOff = static_cast<int64_t>(kLiftedEntryStackOff);
+    const bool is_raw_state_abi =
+        F.hasFnAttribute(intrinsics::kAttrRawStateAbi) && F.arg_size() >= 1 && F.getArg(0)->getType()->isPointerTy();
 
     auto get_promotable_mem_access = [&](llvm::Instruction& I, uint64_t* access_sz_out = nullptr) -> llvm::Value* {
       if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
@@ -412,7 +415,7 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
     };
 
     auto is_callee_shadow_space = [&](int64_t off, uint64_t sz) -> bool {
-      if (arch != Arch::X86_64 || sz == 0) return false;
+      if (is_raw_state_abi || arch != Arch::X86_64 || sz == 0) return false;
       int64_t end_off = 0;
       if (__builtin_add_overflow(off, static_cast<int64_t>(sz), &end_off)) return false;
       return off >= kEntryStackOff + 8 && end_off <= kEntryStackOff + 0x28;
@@ -492,6 +495,25 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
       caller_frame_base = eb.CreateCall(fn_aora, {}, "caller_sp_base");
       return caller_frame_base;
     };
+    llvm::Value* raw_state_entry_sp = nullptr;
+    auto get_raw_state_entry_sp = [&]() -> llvm::Value* {
+      if (raw_state_entry_sp) return raw_state_entry_sp;
+      llvm::IRBuilder<> eb(&F.getEntryBlock(), F.getEntryBlock().getFirstInsertionPt());
+      auto* iptr_ty = llvm::Type::getIntNTy(ctx, arch_ptr_size(arch) * 8);
+      llvm::Value* slot = eb.CreateInBoundsGEP(iptr_ty, F.getArg(0),
+                                               llvm::ConstantInt::get(iptr_ty, sp_state_slot(arch)), "raw_sp_slot");
+      raw_state_entry_sp = eb.CreateLoad(iptr_ty, slot, "raw_entry_sp");
+      return raw_state_entry_sp;
+    };
+    auto emit_caller_stack_ptr = [&](llvm::IRBuilder<>& B, uint64_t rel) -> llvm::Value* {
+      if (is_raw_state_abi) {
+        auto* iptr_ty = llvm::Type::getIntNTy(ctx, arch_ptr_size(arch) * 8);
+        llvm::Value* sp = get_raw_state_entry_sp();
+        llvm::Value* addr = (rel == 0) ? sp : B.CreateAdd(sp, llvm::ConstantInt::get(iptr_ty, rel));
+        return B.CreateIntToPtr(addr, llvm::PointerType::get(ctx, kTargetAS));
+      }
+      return emit_caller_stack_slot_ptr(B, mod, arch, rel, get_caller_frame_base());
+    };
 
     auto dyn_stack_offset_in_bounds = [&](int64_t base_off, llvm::Value* dyn_idx, bool is_sub,
                                           uint64_t access_sz) -> bool {
@@ -533,7 +555,7 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
            overlaps_caller_frame(info->off, access_sz))) {
         const uint64_t rel = static_cast<uint64_t>(info->off - kEntryStackOff);
         out_align = proven_off_align(rel, std::min<uint64_t>(access_sz, arch_ptr_size(arch)));
-        return emit_caller_stack_slot_ptr(B, mod, arch, rel, get_caller_frame_base());
+        return emit_caller_stack_ptr(B, rel);
       }
       if (info->off >= 0 && static_cast<uint64_t>(info->off) + access_sz <= stack_size) {
         out_align = proven_off_align(static_cast<uint64_t>(info->off), access_sz);
@@ -606,8 +628,7 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
               (!is_callee_shadow_space(info->off, access_sz) || !has_dominating_local_store(li, info->off, access_sz) ||
                overlaps_caller_frame(info->off, access_sz))) {
             llvm::IRBuilder<> B(li);
-            llvm::Value* arg_ptr = emit_caller_stack_slot_ptr(
-                B, mod, arch, static_cast<uint64_t>(info->off - kEntryStackOff), get_caller_frame_base());
+            llvm::Value* arg_ptr = emit_caller_stack_ptr(B, static_cast<uint64_t>(info->off - kEntryStackOff));
             auto* new_li = B.CreateAlignedLoad(li->getType(), arg_ptr, li->getAlign(), false);
             if (auto* md = li->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
               new_li->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);
@@ -642,8 +663,7 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
           if (info && info->align_req == 0 && info->off >= kEntryStackOff &&
               (!is_callee_shadow_space(info->off, access_sz) || overlaps_caller_frame(info->off, access_sz))) {
             llvm::IRBuilder<> B(si);
-            llvm::Value* arg_ptr = emit_caller_stack_slot_ptr(
-                B, mod, arch, static_cast<uint64_t>(info->off - kEntryStackOff), get_caller_frame_base());
+            llvm::Value* arg_ptr = emit_caller_stack_ptr(B, static_cast<uint64_t>(info->off - kEntryStackOff));
             auto* new_si = B.CreateAlignedStore(si->getValueOperand(), arg_ptr, si->getAlign(), false);
             if (auto* md = si->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
               new_si->setMetadata(ctx.getMDKindID(intrinsics::kMdVa), md);

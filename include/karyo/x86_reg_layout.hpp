@@ -117,6 +117,27 @@ inline constexpr const char* ret_reg_name(Arch arch) {
   return (arch == Arch::X86_64) ? "RAX" : "EAX";
 }
 
+/// Local lifted stack frame buffer size and initial RSP/ESP byte offset within
+/// `%karyo_stack` shared across LLVMLifter and StackPromotionPass.
+inline constexpr uint64_t kLiftedStackBufSize = 65536;
+inline constexpr uint64_t kLiftedEntryStackOff = 61440;
+static_assert(kLiftedEntryStackOff < kLiftedStackBufSize, "Initial lifted stack offset must lie inside stack buffer");
+
+/// Index of `RSP`/`ESP` within `state_gpr_order(arch)` (raw-state ABI slot index).
+inline constexpr uint32_t sp_state_slot(Arch arch) {
+  const auto order = state_gpr_order(arch);
+  const std::string_view sp_name = sp_reg_name(arch);
+  for (uint32_t i = 0; i < order.size(); ++i) {
+    if (order[i] == sp_name) return i;
+  }
+  return 0;
+}
+
+static_assert(std::string_view(kX64StateGprOrder[sp_state_slot(Arch::X86_64)]) == "RSP",
+              "x64 SP state slot must map to RSP");
+static_assert(std::string_view(kX86StateGprOrder[sp_state_slot(Arch::X86)]) == "ESP",
+              "x86 SP state slot must map to ESP");
+
 namespace detail {
 
 inline constexpr bool ascii_iequals(std::string_view a, std::string_view b) {

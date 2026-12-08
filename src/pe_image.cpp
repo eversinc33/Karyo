@@ -108,10 +108,11 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, 
     img->base_overlay_.add_region(img->image_base_, std::move(hdr_buf), MemoryMutability::Constant, "pe:headers");
   }
 
-  // 2. Imports (IAT) — also bind synthetic loader VAs (`kSyntheticImportBase + idx*16`) into
-  //    `base_overlay_` so `call [iat]` and `mov reg, [iat]; call reg` resolve to exact imports
-  //    instead of unlinked Hint/Name RVAs on disk. Coalesce contiguous IAT slots into a single
-  //    overlay region per run to keep `regions()` compact.
+  // 2. Imports (IAT) — bind synthetic loader VAs (`kSyntheticImportBase + idx*16`) into
+  //    `base_overlay_` so `read_uint` and Unicorn emulation see valid call targets while
+  //    `MemoryMutability::Volatile` prevents static/concolic passes from constant-folding
+  //    data loads (`mov rax, [__imp_Foo]`) into synthetic stub addresses. Coalesce contiguous
+  //    IAT slots into a single overlay region per run to keep `regions()` compact.
   if (pe->has_imports()) {
     const size_t ptr_sz = (arch == Arch::X86_64) ? 8 : 4;
     std::vector<std::pair<VA, VA>> iat_entries;
@@ -150,7 +151,7 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, 
         expected_va += ptr_sz;
         ++i;
       }
-      img->base_overlay_.add_region(run_start, std::move(run_bytes), MemoryMutability::Constant, "iat:coalesced");
+      img->base_overlay_.add_region(run_start, std::move(run_bytes), MemoryMutability::Volatile, "iat:coalesced");
     }
   }
 
