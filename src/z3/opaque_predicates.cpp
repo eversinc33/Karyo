@@ -1,14 +1,15 @@
 #include "z3_internal.hpp"
-#include "../passes/pass_utils.hpp"
 
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
 #include <karyo/z3_ir_eval.hpp>
 
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
@@ -50,7 +51,7 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
 
   try {
     llvm::DominatorTree DT(*F);
-    const passes::TargetWriteSummary target_writes = passes::TargetWriteSummary::collect(*F, arch);
+    const ir::TargetWriteSummary target_writes = ir::TargetWriteSummary::collect(*F, arch);
     const uint32_t ptr_bits = (arch == Arch::X86_64) ? 64 : 32;
 
     z3::context ctx;
@@ -174,59 +175,9 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
               }
               for (const auto& a : lhs_vals) {
                 for (const auto& b : rhs_vals) {
-                  unsigned bw = a.getBitWidth();
-                  llvm::APInt r(bw, 0);
-                  switch (bo->getOpcode()) {
-                    case llvm::Instruction::Add:
-                      r = a + b;
-                      break;
-                    case llvm::Instruction::Sub:
-                      r = a - b;
-                      break;
-                    case llvm::Instruction::Mul:
-                      r = a * b;
-                      break;
-                    case llvm::Instruction::UDiv:
-                      if (b.isZero()) return false;
-                      r = a.udiv(b);
-                      break;
-                    case llvm::Instruction::SDiv:
-                      if (b.isZero() || (a.isMinSignedValue() && b.isAllOnes())) return false;
-                      r = a.sdiv(b);
-                      break;
-                    case llvm::Instruction::URem:
-                      if (b.isZero()) return false;
-                      r = a.urem(b);
-                      break;
-                    case llvm::Instruction::SRem:
-                      if (b.isZero() || (a.isMinSignedValue() && b.isAllOnes())) return false;
-                      r = a.srem(b);
-                      break;
-                    case llvm::Instruction::Shl:
-                      if (b.uge(bw)) return false;
-                      r = a.shl(b);
-                      break;
-                    case llvm::Instruction::LShr:
-                      if (b.uge(bw)) return false;
-                      r = a.lshr(b);
-                      break;
-                    case llvm::Instruction::AShr:
-                      if (b.uge(bw)) return false;
-                      r = a.ashr(b);
-                      break;
-                    case llvm::Instruction::And:
-                      r = a & b;
-                      break;
-                    case llvm::Instruction::Or:
-                      r = a | b;
-                      break;
-                    case llvm::Instruction::Xor:
-                      r = a ^ b;
-                      break;
-                    default:
-                      return false;
-                  }
-                  add_unique(out_vals, r);
+                  auto r = ir::eval_binary_inst(*bo, a, b);
+                  if (!r) return false;
+                  add_unique(out_vals, *r);
                   if (out_vals.size() > kMaxPhiConstSet) return false;
                 }
               }
@@ -242,7 +193,7 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
               }
               for (const auto& a : lhs_vals) {
                 for (const auto& b : rhs_vals) {
-                  bool cmp = llvm::ICmpInst::compare(a, b, ic->getPredicate());
+                  bool cmp = ir::eval_icmp_op(ic->getPredicate(), a, b);
                   add_unique(out_vals, llvm::APInt(1, cmp ? 1 : 0));
                 }
               }
@@ -252,6 +203,7 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
               if (!sel->getCondition()->getType()->isIntegerTy(1)) return false;
               std::vector<llvm::APInt> cond_vals;
               bool cond_known = eval_phi_step(sel->getCondition(), phi_val, cond_vals, eval_depth + 1);
+              if (!cond_known && !llvm::isGuaranteedNotToBeUndefOrPoison(sel->getCondition())) return false;
               bool take_true = !cond_known;
               bool take_false = !cond_known;
               if (cond_known) {
@@ -270,24 +222,9 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
               if (!eval_phi_step(ci->getOperand(0), phi_val, src_vals, eval_depth + 1)) return false;
               unsigned dbw = ci->getDestTy()->getIntegerBitWidth();
               for (const auto& sv : src_vals) {
-                llvm::APInt r = sv;
-                switch (ci->getOpcode()) {
-                  case llvm::Instruction::Trunc:
-                    r = sv.trunc(dbw);
-                    break;
-                  case llvm::Instruction::ZExt:
-                    r = sv.zext(dbw);
-                    break;
-                  case llvm::Instruction::SExt:
-                    r = sv.sext(dbw);
-                    break;
-                  case llvm::Instruction::BitCast:
-                    if (sv.getBitWidth() != dbw) return false;
-                    break;
-                  default:
-                    return false;
-                }
-                add_unique(out_vals, r);
+                auto r = ir::eval_cast_inst(*ci, sv, dbw);
+                if (!r) return false;
+                add_unique(out_vals, *r);
                 if (out_vals.size() > kMaxPhiConstSet) return false;
               }
               return !out_vals.empty();
@@ -390,21 +327,13 @@ uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const Ov
       if (auto* li = llvm::dyn_cast<llvm::LoadInst>(v)) {
         if (overlay && !li->isVolatile() && !li->isAtomic() && li->getType()->isIntegerTy() &&
             li->getPointerAddressSpace() == kTargetAS && (v_bw == 8 || v_bw == 16 || v_bw == 32 || v_bw == 64)) {
-          const llvm::Value* p_op = li->getPointerOperand();
-          if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p_op)) {
-            p_op = itp->getOperand(0);
-          } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(p_op)) {
-            if (ce->getOpcode() == llvm::Instruction::IntToPtr) p_op = ce->getOperand(0);
-          }
-          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(p_op)) {
-            if (ci->getBitWidth() <= 64) {
-              const VA load_va = static_cast<VA>(ci->getZExtValue());
-              const uint64_t load_bytes = v_bw / 8;
-              if (!target_writes.may_alias_any(load_va, load_bytes)) {
-                if (auto cval = overlay->read_const_uint(load_va, load_bytes)) {
-                  z3::expr ce_val = ctx.bv_val(*cval, v_bw);
-                  return finish(ce_val, /*cache=*/true);
-                }
+          if (auto load_va =
+                  ir::extract_const_target_va(li->getPointerOperand(), F->getParent()->getDataLayout(), arch)) {
+            const uint64_t load_bytes = v_bw / 8;
+            if (!target_writes.may_alias_any(*load_va, load_bytes)) {
+              if (auto cval = overlay->read_const_uint(*load_va, load_bytes)) {
+                z3::expr ce_val = ctx.bv_val(*cval, v_bw);
+                return finish(ce_val, /*cache=*/true);
               }
             }
           }

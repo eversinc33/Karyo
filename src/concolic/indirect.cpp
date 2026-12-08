@@ -3,6 +3,7 @@
 
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/z3_engine.hpp>
 
@@ -96,7 +97,8 @@ std::optional<std::pair<VA, bool>> resolve_probed_rsp(llvm::Value* v, const llvm
   }
   if (!cstack) return std::nullopt;
   if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v)) {
-    llvm::APInt ap_off(dl.getIndexTypeSizeInBits(pti->getPointerOperandType()), 0);
+    if (!ir::is_full_width_ptrtoint(pti, dl)) return std::nullopt;
+    llvm::APInt ap_off = ir::gep_offset_apint(dl, pti->getPointerOperand());
     llvm::Value* base = pti->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, ap_off, true);
     if (base == cstack) {
       return std::make_pair(stack_base + static_cast<uint64_t>(ap_off.getSExtValue()), true);

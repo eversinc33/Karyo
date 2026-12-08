@@ -46,7 +46,6 @@ RAW_INTRINSIC_LITERAL = re.compile(
 EVAL_SWITCH_OWNERS = frozenset({
     "include/karyo/ir_semantics.hpp",
     "src/ir_semantics.cpp",
-    "src/passes/ir_eval.hpp",
     "src/z3_ir_eval.cpp",
 })
 IR_EVAL_SWITCH_CASE = re.compile(
@@ -94,7 +93,6 @@ UNDEF_VALUE_GET = re.compile(r"\bUndefValue::get\s*\(")
 KARYO_ALLOW_BASELINE = {
     "include/karyo/concolic_explorer.hpp": 8,
     "src/emulator.cpp": 26,
-    "src/passes/indirect_branch_pass.cpp": 1,
     "src/passes/reg_phi_passes.cpp": 1,
     "src/z3/concrete_eval.cpp": 1,
     "src/z3/translator.cpp": 1,
@@ -447,12 +445,31 @@ def check_tree(root_arg: str | None = None) -> int:
                 fpath = Path(dirpath) / fname
                 rel = fpath.relative_to(root).as_posix()
                 text = fpath.read_text(encoding="utf-8", errors="replace")
-                count = sum(1 for ln in text.splitlines() if ALLOW_MARKER in ln)
+                lines = text.splitlines()
+                count = sum(1 for ln in lines if ALLOW_MARKER in ln)
                 allowed = KARYO_ALLOW_BASELINE.get(rel, 0)
                 if count > allowed:
                     failures.append(
                         f"{rel}: KARYO-ALLOW count {count} exceeds ratchet baseline {allowed}"
                     )
+                for lineno, ln in enumerate(lines, 1):
+                    code = strip_cpp_comments(ln)
+                    if rel not in EVAL_SWITCH_OWNERS and IR_EVAL_SWITCH_CASE.search(code):
+                        failures.append(
+                            f"{rel}:{lineno}: duplicate LLVM IR op evaluator switch; use shared ir_semantics / z3_ir_eval"
+                        )
+                    if is_cross_layer_passes_checked_path(rel) and CROSS_LAYER_PASSES_INCLUDE.search(code):
+                        failures.append(
+                            f"{rel}:{lineno}: forbidden cross-layer include from src/passes/; lift shared helpers into ir_semantics"
+                        )
+                    if rel in IR_ANALYSIS_PATHS and UPWARD_IR_ANALYSIS_INCLUDE.search(code):
+                        failures.append(
+                            f"{rel}:{lineno}: forbidden upward include in read-only IR analysis layer"
+                        )
+                    if rel in CFG_REWRITER_PATHS and UNDEF_VALUE_GET.search(code):
+                        failures.append(
+                            f"{rel}:{lineno}: silent UndefValue fabrication in CFG/PHI rewriter; fail closed or require explicit PHI values"
+                        )
 
     # 2. CMake target DAG boundaries (transitive allowlist + cycle check)
     cmake_path = root / "CMakeLists.txt"

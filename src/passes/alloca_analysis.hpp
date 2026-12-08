@@ -1,7 +1,7 @@
 #pragma once
 
 #include <karyo/intrinsics.hpp>
-#include "pass_utils.hpp"
+#include <karyo/ir_semantics.hpp>
 
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/IR/Constants.h>
@@ -64,7 +64,7 @@ inline AllocaSummary analyze_static_alloca(llvm::AllocaInst* ai, const llvm::Dat
   summary.alloc_bytes = asz->getFixedValue();
 
   auto resolve_const_off = [&](llvm::Value* ptr, uint64_t& out_off) -> bool {
-    llvm::APInt off = gep_offset_apint(dl, ptr);
+    llvm::APInt off = ir::gep_offset_apint(dl, ptr);
     llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
     if (base != ai) return false;
     if (off.getBitWidth() > 64 && !off.isSignedIntN(64)) return false;
@@ -95,7 +95,7 @@ inline AllocaSummary analyze_static_alloca(llvm::AllocaInst* ai, const llvm::Dat
           break;
         }
         if (opts.require_constant_offsets) {
-          llvm::APInt gap = gep_offset_apint(dl, gep);
+          llvm::APInt gap = ir::gep_offset_apint(dl, gep);
           if (!gep->accumulateConstantOffset(dl, gap)) {
             summary.escaped = true;
             break;
@@ -307,7 +307,7 @@ inline unsigned alloca_forwardable_store_bytes(const llvm::Type* ty, const llvm:
 /// `ptrtoint` values spilled back into `ai` and reloaded later along reachable CFG paths).
 /// If a non-instruction / ConstantExpr use escapes globally, `ai` itself is included in the set.
 inline std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(
-    llvm::AllocaInst* ai, const llvm::DataLayout& dl, CfgReachabilityCache* cfg_reach_cache = nullptr) {
+    llvm::AllocaInst* ai, const llvm::DataLayout& dl, ir::CfgReachabilityCache* cfg_reach_cache = nullptr) {
   struct ConstLoad {
     llvm::LoadInst* li = nullptr;
     int64_t lo = 0;
@@ -327,7 +327,7 @@ inline std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(
         } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
           if (scan_seen.insert(bc).second) scan_work.push_back(bc);
         } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr); li && li->getPointerOperand() == cur) {
-          llvm::APInt off(dl.getIndexTypeSizeInBits(li->getPointerOperandType()), 0);
+          llvm::APInt off = ir::gep_offset_apint(dl, li->getPointerOperand());
           llvm::Value* base = li->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, off, true);
           llvm::TypeSize lsz = dl.getTypeStoreSize(li->getType());
           if (base == ai && !lsz.isScalable() && lsz.getFixedValue() > 0) {
@@ -342,8 +342,8 @@ inline std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(
     }
   }
 
-  CfgReachabilityCache owned_cfg_reach;
-  CfgReachabilityCache& cfg_reach = cfg_reach_cache ? *cfg_reach_cache : owned_cfg_reach;
+  ir::CfgReachabilityCache owned_cfg_reach;
+  ir::CfgReachabilityCache& cfg_reach = cfg_reach_cache ? *cfg_reach_cache : owned_cfg_reach;
 
   std::unordered_set<llvm::Instruction*> escapes;
   std::vector<llvm::Value*> ptr_work{ai};

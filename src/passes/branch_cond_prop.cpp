@@ -1,6 +1,5 @@
-#include "ir_eval.hpp"
-
 #include <karyo/finite_domain.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/DenseMap.h>
@@ -265,7 +264,7 @@ uint32_t sink_pure_to_single_pred_succ(llvm::Function& F, const llvm::DominatorT
           break;
         }
       }
-      if (sink_target) {
+      if (sink_target && !sink_target->isEHPad() && sink_target->getFirstInsertionPt() != sink_target->end()) {
         I->moveBefore(*sink_target, sink_target->getFirstInsertionPt());
         ++moved;
       }
@@ -399,7 +398,7 @@ uint32_t propagate_dominating_bools(llvm::Function& F, llvm::DominatorTree& DT, 
 std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::DenseMap<llvm::Value*, llvm::APInt>& env,
                                               bool* out_may_be_poison = nullptr) {
   if (out_may_be_poison) *out_may_be_poison = false;
-  if (!root || !root->getType()->isIntegerTy() || root->getType()->getIntegerBitWidth() > passes::kMaxEvalBits) {
+  if (!root || !root->getType()->isIntegerTy() || root->getType()->getIntegerBitWidth() > ir::kMaxFiniteEvalBits) {
     return std::nullopt;
   }
   struct EvalRes {
@@ -411,7 +410,7 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
   constexpr unsigned kMaxSteps = 96;
 
   std::function<EvalRes(llvm::Value*)> eval = [&](llvm::Value* v) -> EvalRes {
-    if (!v || !v->getType()->isIntegerTy() || v->getType()->getIntegerBitWidth() > passes::kMaxEvalBits) {
+    if (!v || !v->getType()->isIntegerTy() || v->getType()->getIntegerBitWidth() > ir::kMaxFiniteEvalBits) {
       return {std::nullopt, true};
     }
     if (auto it = env.find(v); it != env.end()) return {it->second, false};
@@ -431,7 +430,7 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
       unsigned dst_bw = ci->getType()->getIntegerBitWidth();
       EvalRes src = eval(ci->getOperand(0));
       if (src.val) {
-        if (auto cv = passes::eval_cast_inst_checked(*ci, *src.val, dst_bw)) {
+        if (auto cv = ir::eval_cast_inst(*ci, *src.val, dst_bw)) {
           res = {cv, src.may_be_poison};
         }
       }
@@ -446,7 +445,7 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
         EvalRes lhs = eval(ic->getOperand(0));
         EvalRes rhs = eval(ic->getOperand(1));
         if (lhs.val && rhs.val && lhs.val->getBitWidth() == rhs.val->getBitWidth()) {
-          res = {llvm::APInt(1, passes::eval_icmp_op(ic->getPredicate(), *lhs.val, *rhs.val) ? 1 : 0),
+          res = {llvm::APInt(1, ir::eval_icmp_op(ic->getPredicate(), *lhs.val, *rhs.val) ? 1 : 0),
                  lhs.may_be_poison || rhs.may_be_poison};
         }
       }
@@ -469,7 +468,7 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
         llvm::APInt cval = (opc == llvm::Instruction::Or) ? llvm::APInt::getAllOnes(bw) : llvm::APInt::getZero(bw);
         res = {cval, rhs.may_be_poison || other_may_poison(lhs, bo->getOperand(0))};
       } else if (lhs.val && rhs.val) {
-        if (auto bv = passes::eval_binary_inst_checked(*bo, *lhs.val, *rhs.val)) {
+        if (auto bv = ir::eval_binary_inst(*bo, *lhs.val, *rhs.val)) {
           res = {bv, lhs.may_be_poison || rhs.may_be_poison};
         }
       }
@@ -573,7 +572,7 @@ llvm::Value* try_simplify_under_env(llvm::Value* root, const llvm::DenseMap<llvm
 uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::DominatorTree& DT,
                                                 const llvm::DataLayout& dl) {
   if (F.empty() || !DT.getRootNode()) return 0;
-  const llvm::DenseSet<const llvm::Value*> freeze_cone = passes::collect_freeze_cone(F);
+  const llvm::DenseSet<const llvm::Value*> freeze_cone = ir::collect_freeze_cone(F);
   uint32_t changes = 0;
   llvm::DenseMap<llvm::Value*, llvm::APInt> env;
 
@@ -813,7 +812,7 @@ uint32_t fold_correlated_bool_ops(llvm::Function& F) {
     return false;
   };
 
-  const llvm::DenseSet<const llvm::Value*> freeze_cone = passes::collect_freeze_cone(F);
+  const llvm::DenseSet<const llvm::Value*> freeze_cone = ir::collect_freeze_cone(F);
   llvm::SmallVector<llvm::Instruction*, 16> dead;
   for (auto& BB : F) {
     for (auto& I : BB) {
@@ -930,7 +929,8 @@ uint32_t thread_correlated_diamonds(llvm::Function& F, llvm::LLVMContext& ctx, l
       unsigned inst_cnt = 0;
       bool disqual = false;
       for (auto& I : BB) {
-        if (llvm::isa<llvm::AllocaInst>(&I) || I.isEHPad() || llvm::isa<llvm::CallBrInst>(&I)) {
+        if (llvm::isa<llvm::AllocaInst>(&I) || I.isEHPad() || llvm::isa<llvm::CallBrInst>(&I) ||
+            I.getType()->isTokenTy()) {
           disqual = true;
           break;
         }

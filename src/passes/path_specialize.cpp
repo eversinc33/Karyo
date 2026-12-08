@@ -1,14 +1,14 @@
-#include "ir_eval.hpp"
-#include "pass_utils.hpp"
-
+#include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -91,10 +91,10 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
     }
   };
 
-  // Binary/cast/icmp evaluation delegates to passes::eval_binary_op / eval_cast_op / eval_icmp_op.
+  // Binary/cast/icmp/overflow evaluation delegates to karyo::ir::eval_*.
 
   auto eval_dispatch = [&](llvm::BasicBlock* disp_bb, llvm::PHINode* state_phi, const llvm::APInt& state_val,
-                           const TargetWriteSummary& target_writes,
+                           const ir::TargetWriteSummary& target_writes,
                            llvm::BasicBlock* pred_bb = nullptr) -> llvm::BasicBlock* {
     std::unordered_map<llvm::Value*, llvm::APInt> env;
     std::unordered_map<llvm::AllocaInst*, llvm::APInt> alloca_env;
@@ -155,7 +155,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
               } else {
                 alloca_env.erase(ai);
               }
-            } else if (si->getPointerAddressSpace() == kLocalAS) {
+            } else if (si->getPointerAddressSpace() == ir::kLocalAS) {
               const llvm::Value* uo = llvm::getUnderlyingObject(si->getPointerOperand());
               if (auto* uai = llvm::dyn_cast_or_null<llvm::AllocaInst>(uo)) {
                 alloca_env.erase(const_cast<llvm::AllocaInst*>(uai));
@@ -182,13 +182,14 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
     };
 
     const unsigned ptr_bits = arch_ptr_size(arch) * 8;
+    const llvm::DataLayout& dl = disp_bb->getModule()->getDataLayout();
     auto resolve_target_ptr_va = [&](llvm::Value* ptr) -> std::optional<VA> {
-      auto mask_va = [ptr_bits](const llvm::APInt& ap) -> VA { return ap.zextOrTrunc(ptr_bits).getZExtValue(); };
-      if (auto va = extract_const_target_va(ptr, arch)) return va;
+      auto mask_ptr = [ptr_bits](const llvm::APInt& ap) -> VA { return ap.zextOrTrunc(ptr_bits).getZExtValue(); };
+      if (auto va = ir::extract_const_target_va(ptr, dl, arch)) return va;
       if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr)) {
-        if (auto v = get_val(itp->getOperand(0))) return mask_va(*v);
+        if (auto v = get_val(itp->getOperand(0))) return mask_ptr(*v);
       }
-      if (auto v = get_val(ptr)) return mask_va(*v);
+      if (auto v = get_val(ptr)) return mask_ptr(*v);
       return std::nullopt;
     };
 
@@ -218,7 +219,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
         bool pure_dispatch = true;
         for (auto& I : *cur) {
           if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-            if (li->getPointerAddressSpace() == kLocalAS && !li->isVolatile() && !li->isAtomic() &&
+            if (li->getPointerAddressSpace() == ir::kLocalAS && !li->isVolatile() && !li->isAtomic() &&
                 llvm::isa<llvm::AllocaInst>(li->getPointerOperand())) {
               continue;
             }
@@ -245,7 +246,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       for (auto& I : *cur) {
         if (llvm::isa<llvm::PHINode>(&I) || I.isTerminator()) continue;
         if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-          if (li->getPointerAddressSpace() == kLocalAS && !li->isVolatile() && !li->isAtomic()) {
+          if (li->getPointerAddressSpace() == ir::kLocalAS && !li->isVolatile() && !li->isAtomic()) {
             if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(li->getPointerOperand())) {
               if (auto it = alloca_env.find(ai); it != alloca_env.end()) {
                 if (li->getType()->isIntegerTy() && li->getType()->getIntegerBitWidth() == it->second.getBitWidth()) {
@@ -271,7 +272,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           auto lhs = get_val(ic->getOperand(0));
           auto rhs = get_val(ic->getOperand(1));
           if (lhs && rhs && lhs->getBitWidth() == rhs->getBitWidth()) {
-            bool r = eval_icmp_op(ic->getPredicate(), *lhs, *rhs);
+            bool r = ir::eval_icmp_op(ic->getPredicate(), *lhs, *rhs);
             env[&I] = llvm::APInt(1, r ? 1 : 0);
           } else {
             all_insts_evaluated = false;
@@ -280,7 +281,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           auto lhs = get_val(bo->getOperand(0));
           auto rhs = get_val(bo->getOperand(1));
           if (lhs && rhs) {
-            if (auto r = eval_binary_op(bo->getOpcode(), *lhs, *rhs)) {
+            if (auto r = ir::eval_binary_inst(*bo, *lhs, *rhs)) {
               env[&I] = *r;
             } else {
               all_insts_evaluated = false;
@@ -297,29 +298,12 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           } else {
             all_insts_evaluated = false;
           }
-        } else if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(&I)) {
-          if (auto v = get_val(ze->getOperand(0))) {
-            if (auto r = eval_cast_op(llvm::Instruction::ZExt, *v, ze->getDestTy()->getIntegerBitWidth())) {
-              env[&I] = *r;
-            } else {
-              all_insts_evaluated = false;
-            }
-          } else {
-            all_insts_evaluated = false;
-          }
-        } else if (auto* se = llvm::dyn_cast<llvm::SExtInst>(&I)) {
-          if (auto v = get_val(se->getOperand(0))) {
-            if (auto r = eval_cast_op(llvm::Instruction::SExt, *v, se->getDestTy()->getIntegerBitWidth())) {
-              env[&I] = *r;
-            } else {
-              all_insts_evaluated = false;
-            }
-          } else {
-            all_insts_evaluated = false;
-          }
-        } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(&I)) {
-          if (auto v = get_val(tr->getOperand(0))) {
-            if (auto r = eval_cast_op(llvm::Instruction::Trunc, *v, tr->getDestTy()->getIntegerBitWidth())) {
+        } else if (auto* ci = llvm::dyn_cast<llvm::CastInst>(&I);
+                   ci &&
+                   (llvm::isa<llvm::ZExtInst>(ci) || llvm::isa<llvm::SExtInst>(ci) || llvm::isa<llvm::TruncInst>(ci)) &&
+                   ci->getSrcTy()->isIntegerTy() && ci->getDestTy()->isIntegerTy()) {
+          if (auto v = get_val(ci->getOperand(0))) {
+            if (auto r = ir::eval_cast_inst(*ci, *v, ci->getDestTy()->getIntegerBitWidth())) {
               env[&I] = *r;
             } else {
               all_insts_evaluated = false;
@@ -329,40 +313,14 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           }
         } else if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(&I)) {
           bool ok_ev = false;
-          if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand())) {
-            if (intr->arg_size() >= 2) {
-              auto a = get_val(intr->getArgOperand(0));
-              auto b = get_val(intr->getArgOperand(1));
-              if (a && b) {
-                bool ov = false;
-                llvm::APInt res_ap(a->getBitWidth(), 0);
+          if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand());
+              intr && intr->arg_size() >= 2) {
+            auto a = get_val(intr->getArgOperand(0));
+            auto b = get_val(intr->getArgOperand(1));
+            if (a && b) {
+              if (auto r = ir::eval_overflow_extract(*ev, *a, *b)) {
+                env[&I] = *r;
                 ok_ev = true;
-                switch (intr->getIntrinsicID()) {
-                  case llvm::Intrinsic::uadd_with_overflow:
-                    res_ap = a->uadd_ov(*b, ov);
-                    break;
-                  case llvm::Intrinsic::sadd_with_overflow:
-                    res_ap = a->sadd_ov(*b, ov);
-                    break;
-                  case llvm::Intrinsic::usub_with_overflow:
-                    res_ap = a->usub_ov(*b, ov);
-                    break;
-                  case llvm::Intrinsic::ssub_with_overflow:
-                    res_ap = a->ssub_ov(*b, ov);
-                    break;
-                  case llvm::Intrinsic::umul_with_overflow:
-                    res_ap = a->umul_ov(*b, ov);
-                    break;
-                  case llvm::Intrinsic::smul_with_overflow:
-                    res_ap = a->smul_ov(*b, ov);
-                    break;
-                  default:
-                    ok_ev = false;
-                    break;
-                }
-                if (ok_ev) {
-                  env[&I] = (ev->getIndices()[0] == 0) ? res_ap : llvm::APInt(1, ov ? 1 : 0);
-                }
               }
             }
           }
@@ -431,10 +389,10 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
     std::shared_ptr<ExprNode> f_branch;
   };
 
-  std::function<std::shared_ptr<ExprNode>(unsigned, const std::shared_ptr<ExprNode>&, const std::shared_ptr<ExprNode>&,
-                                          uint32_t&)>
-      apply_binop = [&](unsigned op, const std::shared_ptr<ExprNode>& lhs, const std::shared_ptr<ExprNode>& rhs,
-                        uint32_t& leaf_count) -> std::shared_ptr<ExprNode> {
+  std::function<std::shared_ptr<ExprNode>(const llvm::BinaryOperator&, const std::shared_ptr<ExprNode>&,
+                                          const std::shared_ptr<ExprNode>&, uint32_t&)>
+      apply_binop = [&](const llvm::BinaryOperator& bo, const std::shared_ptr<ExprNode>& lhs,
+                        const std::shared_ptr<ExprNode>& rhs, uint32_t& leaf_count) -> std::shared_ptr<ExprNode> {
     if (!lhs || !rhs) return nullptr;
     if (!lhs->is_select && !rhs->is_select) {
       leaf_count++;
@@ -447,18 +405,18 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       llvm::APInt rval = rhs->val;
       if (rval.getBitWidth() < bits) rval = rval.zext(bits);
       else if (rval.getBitWidth() > bits) rval = rval.trunc(bits);
-      auto res = eval_binary_op(op, lval, rval);
+      auto res = ir::eval_binary_inst(bo, lval, rval);
       if (!res) return nullptr;
       return std::make_shared<ExprNode>(ExprNode{false, *res, nullptr, nullptr, nullptr});
     }
     if (lhs->is_select) {
-      auto tb = apply_binop(op, lhs->t_branch, rhs, leaf_count);
-      auto fb = apply_binop(op, lhs->f_branch, rhs, leaf_count);
+      auto tb = apply_binop(bo, lhs->t_branch, rhs, leaf_count);
+      auto fb = apply_binop(bo, lhs->f_branch, rhs, leaf_count);
       if (!tb || !fb) return nullptr;
       return std::make_shared<ExprNode>(ExprNode{true, llvm::APInt(1, 0), lhs->cond, tb, fb});
     } else {
-      auto tb = apply_binop(op, lhs, rhs->t_branch, leaf_count);
-      auto fb = apply_binop(op, lhs, rhs->f_branch, leaf_count);
+      auto tb = apply_binop(bo, lhs, rhs->t_branch, leaf_count);
+      auto fb = apply_binop(bo, lhs, rhs->f_branch, leaf_count);
       if (!tb || !fb) return nullptr;
       return std::make_shared<ExprNode>(ExprNode{true, llvm::APInt(1, 0), rhs->cond, tb, fb});
     }
@@ -480,7 +438,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
           op == llvm::Instruction::Shl || op == llvm::Instruction::LShr || op == llvm::Instruction::AShr) {
         auto l = eval_inc_expr(bo->getOperand(0), depth + 1, leaf_count, cur_disp_bb);
         auto r = eval_inc_expr(bo->getOperand(1), depth + 1, leaf_count, cur_disp_bb);
-        return apply_binop(op, l, r, leaf_count);
+        return apply_binop(*bo, l, r, leaf_count);
       }
     }
     if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
@@ -495,50 +453,23 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
         return std::make_shared<ExprNode>(ExprNode{true, llvm::APInt(1, 0), sel->getCondition(), tv, fv});
       }
     }
-    if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v)) {
-      if (!ze->getOperand(0)->getType()->isIntegerTy()) return nullptr;
-      if (auto sub = eval_inc_expr(ze->getOperand(0), depth + 1, leaf_count, cur_disp_bb)) {
-        unsigned dst_bits = ze->getType()->getIntegerBitWidth();
+    if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v);
+        ci && (llvm::isa<llvm::ZExtInst>(ci) || llvm::isa<llvm::SExtInst>(ci) || llvm::isa<llvm::TruncInst>(ci))) {
+      if (!ci->getOperand(0)->getType()->isIntegerTy()) return nullptr;
+      if (auto sub = eval_inc_expr(ci->getOperand(0), depth + 1, leaf_count, cur_disp_bb)) {
+        unsigned dst_bits = ci->getType()->getIntegerBitWidth();
         std::function<std::shared_ptr<ExprNode>(const std::shared_ptr<ExprNode>&)> trans =
             [&](const std::shared_ptr<ExprNode>& n) -> std::shared_ptr<ExprNode> {
           if (!n) return nullptr;
           if (!n->is_select) {
-            return std::make_shared<ExprNode>(ExprNode{false, n->val.zext(dst_bits), nullptr, nullptr, nullptr});
+            auto r = ir::eval_cast_inst(*ci, n->val, dst_bits);
+            if (!r) return nullptr;
+            return std::make_shared<ExprNode>(ExprNode{false, *r, nullptr, nullptr, nullptr});
           }
-          return std::make_shared<ExprNode>(
-              ExprNode{true, llvm::APInt(1, 0), n->cond, trans(n->t_branch), trans(n->f_branch)});
-        };
-        return trans(sub);
-      }
-    }
-    if (auto* se = llvm::dyn_cast<llvm::SExtInst>(v)) {
-      if (!se->getOperand(0)->getType()->isIntegerTy()) return nullptr;
-      if (auto sub = eval_inc_expr(se->getOperand(0), depth + 1, leaf_count, cur_disp_bb)) {
-        unsigned dst_bits = se->getType()->getIntegerBitWidth();
-        std::function<std::shared_ptr<ExprNode>(const std::shared_ptr<ExprNode>&)> trans =
-            [&](const std::shared_ptr<ExprNode>& n) -> std::shared_ptr<ExprNode> {
-          if (!n) return nullptr;
-          if (!n->is_select) {
-            return std::make_shared<ExprNode>(ExprNode{false, n->val.sext(dst_bits), nullptr, nullptr, nullptr});
-          }
-          return std::make_shared<ExprNode>(
-              ExprNode{true, llvm::APInt(1, 0), n->cond, trans(n->t_branch), trans(n->f_branch)});
-        };
-        return trans(sub);
-      }
-    }
-    if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
-      if (!tr->getOperand(0)->getType()->isIntegerTy()) return nullptr;
-      if (auto sub = eval_inc_expr(tr->getOperand(0), depth + 1, leaf_count, cur_disp_bb)) {
-        unsigned dst_bits = tr->getType()->getIntegerBitWidth();
-        std::function<std::shared_ptr<ExprNode>(const std::shared_ptr<ExprNode>&)> trans =
-            [&](const std::shared_ptr<ExprNode>& n) -> std::shared_ptr<ExprNode> {
-          if (!n) return nullptr;
-          if (!n->is_select) {
-            return std::make_shared<ExprNode>(ExprNode{false, n->val.trunc(dst_bits), nullptr, nullptr, nullptr});
-          }
-          return std::make_shared<ExprNode>(
-              ExprNode{true, llvm::APInt(1, 0), n->cond, trans(n->t_branch), trans(n->f_branch)});
+          auto tb = trans(n->t_branch);
+          auto fb = trans(n->f_branch);
+          if (!tb || !fb) return nullptr;
+          return std::make_shared<ExprNode>(ExprNode{true, llvm::APInt(1, 0), n->cond, tb, fb});
         };
         return trans(sub);
       }
@@ -554,10 +485,10 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
   };
 
   std::function<std::shared_ptr<DecisionNode>(llvm::BasicBlock*, llvm::PHINode*, llvm::Value*, llvm::BasicBlock*,
-                                              const TargetWriteSummary&)>
+                                              const ir::TargetWriteSummary&)>
       resolve_decision_tree = [&](llvm::BasicBlock* dbb, llvm::PHINode* dphi, llvm::Value* inc,
                                   llvm::BasicBlock* pred_bb,
-                                  const TargetWriteSummary& target_writes) -> std::shared_ptr<DecisionNode> {
+                                  const ir::TargetWriteSummary& target_writes) -> std::shared_ptr<DecisionNode> {
     uint32_t leaf_c = 0;
     auto expr = eval_inc_expr(inc, 0, leaf_c, dbb);
     if (!expr) return nullptr;
@@ -617,7 +548,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       return false;
     };
 
-    auto find_candidate_dispatcher = [&](const TargetWriteSummary& target_writes, bool require_uncond_pred,
+    auto find_candidate_dispatcher = [&](const ir::TargetWriteSummary& target_writes, bool require_uncond_pred,
                                          llvm::BasicBlock*& found_disp, llvm::PHINode*& found_phi,
                                          llvm::BasicBlock*& opt_merge_pred, llvm::PHINode*& opt_sub_phi) -> bool {
       found_disp = nullptr;
@@ -742,7 +673,7 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       fn_changed = false;
       iter_count++;
 
-      const TargetWriteSummary target_writes = TargetWriteSummary::collect(F, arch);
+      const ir::TargetWriteSummary target_writes = ir::TargetWriteSummary::collect(F, arch);
       if (!names_ensured && (!opts.target_blocks.empty() || !opts.state_phis.empty())) {
         ensure_names(F);
         names_ensured = true;

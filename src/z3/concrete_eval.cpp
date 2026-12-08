@@ -1,8 +1,8 @@
 #include "z3_internal.hpp"
-#include "../passes/pass_utils.hpp"
 
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
@@ -256,14 +256,17 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
     if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
       if ((ce->getOpcode() == llvm::Instruction::IntToPtr || ce->getOpcode() == llvm::Instruction::PtrToInt) &&
           !ce->getType()->isVectorTy()) {
-        return get_v(ce->getOperand(0));
+        if (auto opv = get_v(ce->getOperand(0))) {
+          unsigned dst_bw = ce->getType()->isIntegerTy() ? ce->getType()->getIntegerBitWidth() : ptr_bits;
+          return opv->zextOrTrunc(dst_bw);
+        }
       }
       if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ce)) {
         if (gep->getType()->isVectorTy()) return std::nullopt;
         auto base = get_v(gep->getPointerOperand());
-        llvm::APInt off(ptr_bits, 0);
+        llvm::APInt off = ir::gep_offset_apint(dl, gep);
         if (base && gep->accumulateConstantOffset(dl, off)) {
-          return *base + off;
+          return *base + off.sextOrTrunc(ptr_bits);
         }
       }
     }
@@ -318,9 +321,9 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         auto base = get_v(gep->getPointerOperand());
         if (!base) return res;
         llvm::APInt total = *base;
-        llvm::APInt const_off(ptr_bits, 0);
+        llvm::APInt const_off = ir::gep_offset_apint(dl, gep);
         if (gep->accumulateConstantOffset(dl, const_off)) {
-          total += const_off;
+          total += const_off.sextOrTrunc(ptr_bits);
         } else if (gep->getNumIndices() == 1) {
           auto idx = get_v(gep->getOperand(1));
           if (!idx) return res;
@@ -386,56 +389,9 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         auto a = get_v(bo->getOperand(0));
         auto b = get_v(bo->getOperand(1));
         if (!a || !b) return res;
-        switch (bo->getOpcode()) {
-          case llvm::Instruction::Add:
-            env[&I] = *a + *b;
-            break;
-          case llvm::Instruction::Sub:
-            env[&I] = *a - *b;
-            break;
-          case llvm::Instruction::Mul:
-            env[&I] = *a * *b;
-            break;
-          case llvm::Instruction::UDiv:
-            if (!is_udiv_defined(*b)) return res;
-            env[&I] = a->udiv(*b);
-            break;
-          case llvm::Instruction::SDiv:
-            if (!is_sdiv_defined(*a, *b)) return res;
-            env[&I] = a->sdiv(*b);
-            break;
-          case llvm::Instruction::URem:
-            if (!is_udiv_defined(*b)) return res;
-            env[&I] = a->urem(*b);
-            break;
-          case llvm::Instruction::SRem:
-            if (!is_sdiv_defined(*a, *b)) return res;
-            env[&I] = a->srem(*b);
-            break;
-          case llvm::Instruction::Shl:
-            if (!is_shift_count_defined(*b, a->getBitWidth())) return res;
-            env[&I] = a->shl(static_cast<unsigned>(b->getLimitedValue(a->getBitWidth())));
-            break;
-          case llvm::Instruction::LShr:
-            if (!is_shift_count_defined(*b, a->getBitWidth())) return res;
-            env[&I] = a->lshr(static_cast<unsigned>(b->getLimitedValue(a->getBitWidth())));
-            break;
-          case llvm::Instruction::AShr:
-            if (!is_shift_count_defined(*b, a->getBitWidth())) return res;
-            env[&I] = a->ashr(static_cast<unsigned>(b->getLimitedValue(a->getBitWidth())));
-            break;
-          case llvm::Instruction::And:
-            env[&I] = *a & *b;
-            break;
-          case llvm::Instruction::Or:
-            env[&I] = *a | *b;
-            break;
-          case llvm::Instruction::Xor:
-            env[&I] = *a ^ *b;
-            break;
-          default:
-            return res;
-        }
+        auto r = ir::eval_binary_inst(*bo, *a, *b, nullptr, /*max_bits=*/0);
+        if (!r) return res;
+        env[&I] = *r;
         continue;
       }
 
@@ -446,34 +402,9 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         auto src = get_v(ci->getOperand(0));
         if (!src) return res;
         unsigned dst_bw = dst_ty->isIntegerTy() ? dst_ty->getIntegerBitWidth() : ptr_bits;
-        switch (ci->getOpcode()) {
-          case llvm::Instruction::Trunc:
-            if (!src_ty->isIntegerTy() || !dst_ty->isIntegerTy()) return res;
-            env[&I] = src->trunc(dst_bw);
-            break;
-          case llvm::Instruction::ZExt:
-            if (!src_ty->isIntegerTy() || !dst_ty->isIntegerTy()) return res;
-            env[&I] = src->zext(dst_bw);
-            break;
-          case llvm::Instruction::SExt:
-            if (!src_ty->isIntegerTy() || !dst_ty->isIntegerTy()) return res;
-            env[&I] = src->sext(dst_bw);
-            break;
-          case llvm::Instruction::PtrToInt:
-            if (!src_ty->isPointerTy() || !dst_ty->isIntegerTy()) return res;
-            env[&I] = src->zextOrTrunc(dst_bw);
-            break;
-          case llvm::Instruction::IntToPtr:
-            if (!src_ty->isIntegerTy() || !dst_ty->isPointerTy()) return res;
-            env[&I] = src->zextOrTrunc(dst_bw);
-            break;
-          case llvm::Instruction::BitCast:
-            if (src->getBitWidth() != dst_bw) return res;
-            env[&I] = *src;
-            break;
-          default:
-            return res;
-        }
+        auto r = ir::eval_cast_inst(*ci, *src, dst_bw, /*max_bits=*/0);
+        if (!r) return res;
+        env[&I] = *r;
         continue;
       }
 
@@ -482,7 +413,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         auto a = get_v(ic->getOperand(0));
         auto b = get_v(ic->getOperand(1));
         if (!a || !b) return res;
-        bool cmp = llvm::ICmpInst::compare(*a, *b, ic->getPredicate());
+        bool cmp = ir::eval_icmp_op(ic->getPredicate(), *a, *b);
         env[&I] = llvm::APInt(1, cmp ? 1 : 0);
         continue;
       }
@@ -506,32 +437,9 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         auto a = get_v(call->getArgOperand(0));
         auto b = get_v(call->getArgOperand(1));
         if (!a || !b) return res;
-        unsigned idx = ev->getIndices()[0];
-        bool ovf = false;
-        llvm::APInt r(a->getBitWidth(), 0);
-        switch (call->getIntrinsicID()) {
-          case llvm::Intrinsic::uadd_with_overflow:
-            r = a->uadd_ov(*b, ovf);
-            break;
-          case llvm::Intrinsic::sadd_with_overflow:
-            r = a->sadd_ov(*b, ovf);
-            break;
-          case llvm::Intrinsic::usub_with_overflow:
-            r = a->usub_ov(*b, ovf);
-            break;
-          case llvm::Intrinsic::ssub_with_overflow:
-            r = a->ssub_ov(*b, ovf);
-            break;
-          case llvm::Intrinsic::umul_with_overflow:
-            r = a->umul_ov(*b, ovf);
-            break;
-          case llvm::Intrinsic::smul_with_overflow:
-            r = a->smul_ov(*b, ovf);
-            break;
-          default:
-            return res;
-        }
-        env[&I] = (idx == 0) ? r : llvm::APInt(1, ovf ? 1 : 0);
+        auto r = ir::eval_overflow_extract(*ev, *a, *b);
+        if (!r) return res;
+        env[&I] = *r;
         continue;
       }
 
@@ -553,31 +461,22 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         if (!intr->getType()->isIntegerTy() || !intr->getArgOperand(0)->getType()->isIntegerTy()) return res;
         auto a = get_v(intr->getArgOperand(0));
         if (!a) return res;
-        auto is_zero_poison = [&]() -> bool {
-          if (intr->arg_size() < 2) return false;
-          if (const auto* zpi = llvm::dyn_cast<llvm::ConstantInt>(intr->getArgOperand(1))) {
-            return zpi->isOne();
+        std::optional<llvm::APInt> b_val, c_val;
+        const auto iid = intr->getIntrinsicID();
+        if (iid == llvm::Intrinsic::smin || iid == llvm::Intrinsic::smax || iid == llvm::Intrinsic::umin ||
+            iid == llvm::Intrinsic::umax || iid == llvm::Intrinsic::fshl || iid == llvm::Intrinsic::fshr) {
+          if (intr->arg_size() < 2) return res;
+          b_val = get_v(intr->getArgOperand(1));
+          if (!b_val) return res;
+          if (iid == llvm::Intrinsic::fshl || iid == llvm::Intrinsic::fshr) {
+            if (intr->arg_size() < 3) return res;
+            c_val = get_v(intr->getArgOperand(2));
+            if (!c_val) return res;
           }
-          return true;
-        };
-        switch (intr->getIntrinsicID()) {
-          case llvm::Intrinsic::ctpop:
-            env[&I] = llvm::APInt(a->getBitWidth(), a->popcount());
-            break;
-          case llvm::Intrinsic::ctlz:
-            if (a->isZero() && is_zero_poison()) return res;
-            env[&I] = llvm::APInt(a->getBitWidth(), a->countl_zero());
-            break;
-          case llvm::Intrinsic::cttz:
-            if (a->isZero() && is_zero_poison()) return res;
-            env[&I] = llvm::APInt(a->getBitWidth(), a->countr_zero());
-            break;
-          case llvm::Intrinsic::bswap:
-            env[&I] = a->byteSwap();
-            break;
-          default:
-            return res;
         }
+        auto r = ir::eval_scalar_intrinsic(*intr, *a, b_val ? &*b_val : nullptr, c_val ? &*c_val : nullptr);
+        if (!r) return res;
+        env[&I] = *r;
         continue;
       }
 

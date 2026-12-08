@@ -1,9 +1,10 @@
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 
-#include "passes/pass_utils.hpp"
+#include "passes/cfg_rewrite.hpp"
 
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -69,14 +70,6 @@ llvm::Instruction* lookup_instruction(llvm::Function* fn, uint32_t bb_index, uin
   throw std::out_of_range("bb_index out of range for function");
 }
 
-llvm::BasicBlock* find_block_by_name(llvm::Function* fn, const std::string& name) {
-  if (!fn) return nullptr;
-  for (auto& BB : *fn) {
-    if (BB.getName() == name) return &BB;
-  }
-  return nullptr;
-}
-
 std::string type_to_string(const llvm::Type* ty) {
   if (!ty) return "";
   std::string s;
@@ -121,225 +114,55 @@ bool is_cfg_op(IRTransactionOpKind kind) {
 
 bool apply_replace_indirect_br(llvm::Function* fn, llvm::LLVMContext& ctx, Arch arch, llvm::Instruction* I,
                                const std::vector<std::pair<uint64_t, std::string>>& cases,
-                               const std::string& default_block, const std::function<llvm::DominatorTree&()>& get_dt) {
-  llvm::BasicBlock* bb = I->getParent();
-
-  llvm::Value* target_val = nullptr;
-  bool is_indirect_br = false;
-  if (auto* ibr = llvm::dyn_cast<llvm::IndirectBrInst>(I)) {
-    is_indirect_br = true;
-    llvm::IRBuilder<> B(ibr);
-    auto* iptr_ty = llvm::Type::getIntNTy(ctx, arch == Arch::X86_64 ? 64 : 32);
-    target_val = B.CreatePtrToInt(ibr->getAddress(), iptr_ty);
-  } else if (auto* ci = llvm::dyn_cast<llvm::CallInst>(I)) {
-    if (!ci->getCalledFunction() || ci->getCalledFunction()->getName() != intrinsics::kJumpIndirect ||
-        ci->arg_size() < 1) {
-      return false;
-    }
-    target_val = ci->getArgOperand(0);
-    if (!target_val->getType()->isIntegerTy()) {
-      return false;
-    }
-  } else {
-    return false;
-  }
-
-  auto* target_int_ty = llvm::cast<llvm::IntegerType>(target_val->getType());
-
+                               const std::string& default_block) {
+  if (!fn || !I) return false;
   std::vector<std::pair<uint64_t, llvm::BasicBlock*>> resolved_cases;
   resolved_cases.reserve(cases.size());
   for (const auto& [val, bname] : cases) {
-    llvm::BasicBlock* tbb = find_block_by_name(fn, bname);
+    llvm::BasicBlock* tbb = passes::find_block_by_display_name(*fn, bname);
     if (!tbb || tbb == &fn->getEntryBlock()) return false;
     resolved_cases.emplace_back(val, tbb);
   }
 
   llvm::BasicBlock* def_bb = nullptr;
   if (!default_block.empty()) {
-    def_bb = find_block_by_name(fn, default_block);
+    def_bb = passes::find_block_by_display_name(*fn, default_block);
     if (!def_bb || def_bb == &fn->getEntryBlock()) return false;
+  }
+
+  llvm::Value* target_val = nullptr;
+  llvm::Instruction* pti_created = nullptr;
+  if (auto* ibr = llvm::dyn_cast<llvm::IndirectBrInst>(I)) {
+    llvm::IRBuilder<> B(ibr);
+    auto* iptr_ty = llvm::Type::getIntNTy(ctx, arch == Arch::X86_64 ? 64 : 32);
+    target_val = B.CreatePtrToInt(ibr->getAddress(), iptr_ty);
+    pti_created = llvm::dyn_cast<llvm::Instruction>(target_val);
+  } else if (auto* ci = llvm::dyn_cast<llvm::CallInst>(I)) {
+    if (!ci->getCalledFunction() || ci->getCalledFunction()->getName() != intrinsics::kJumpIndirect ||
+        ci->arg_size() < 1) {
+      return false;
+    }
+    target_val = ci->getArgOperand(0);
+    if (!target_val->getType()->isIntegerTy()) return false;
   } else {
-    def_bb = llvm::BasicBlock::Create(ctx, "karyo_switch_default", fn);
-    llvm::IRBuilder<> DB(def_bb);
-    DB.CreateUnreachable();
+    return false;
   }
 
-  // Count how many switch edges will target each destination block (LLVM requires one PHI
-  // incoming entry per predecessor edge, including duplicate cases and default edge).
-  std::unordered_map<llvm::BasicBlock*, uint32_t> target_edge_counts;
-  target_edge_counts[def_bb] += 1;
-  for (const auto& [_, tbb] : resolved_cases) {
-    target_edge_counts[tbb] += 1;
-  }
-
-  // Compute dominators and preserve any existing PHI incoming values from `bb` before
-  // removing the old terminator.
-  llvm::DominatorTree& DT = get_dt();
-  llvm::Instruction* orig_term = bb->getTerminator();
-  std::unordered_map<llvm::PHINode*, llvm::Value*> saved_incoming;
-  for (const auto& [tbb, _] : target_edge_counts) {
-    for (auto& phi : tbb->phis()) {
-      int idx = phi.getBasicBlockIndex(bb);
-      if (idx >= 0) {
-        saved_incoming[&phi] = phi.getIncomingValue(static_cast<unsigned>(idx));
-      } else if (tbb == bb) {
-        saved_incoming[&phi] = &phi;
-      } else {
-        // Only reuse an incoming value if all non-undef incoming values agree and dominate `bb`;
-        // otherwise use `undef` rather than fabricating an arbitrary unrelated predecessor's value.
-        llvm::Value* unique_val = nullptr;
-        bool ambiguous = false;
-        for (unsigned k = 0; k < phi.getNumIncomingValues(); ++k) {
-          llvm::Value* iv = phi.getIncomingValue(k);
-          if (llvm::isa<llvm::UndefValue>(iv)) continue;
-          if (!unique_val) {
-            unique_val = iv;
-          } else if (unique_val != iv) {
-            ambiguous = true;
-            break;
-          }
-        }
-        bool dom_ok = unique_val && !ambiguous &&
-                      (llvm::isa<llvm::Constant>(unique_val) || llvm::isa<llvm::Argument>(unique_val) ||
-                       (orig_term && DT.dominates(unique_val, orig_term)));
-        saved_incoming[&phi] = dom_ok ? unique_val : llvm::UndefValue::get(phi.getType());
-      }
-    }
-  }
-
-  // Remove old predecessor entries from old successors before dropping old terminator
-  if (orig_term) {
-    std::set<llvm::BasicBlock*> old_succs;
-    for (unsigned s = 0; s < orig_term->getNumSuccessors(); ++s) {
-      old_succs.insert(orig_term->getSuccessor(s));
-    }
-    for (llvm::BasicBlock* os : old_succs) {
-      os->removePredecessor(bb, /*KeepOneInputPHIs=*/true);
-    }
-  }
-
-  if (is_indirect_br) {
-    I->eraseFromParent();
-  } else {
-    // Erase all instructions after the indirect jump call (up to & including terminator).
-    // Replace remaining uses (and any saved PHI incoming values) with poison before erasing
-    // so no dangling uses remain in other blocks.
-    std::vector<llvm::Instruction*> to_erase;
-    llvm::SmallPtrSet<llvm::Instruction*, 16> erase_set;
-    for (auto it = std::next(I->getIterator()); it != bb->end(); ++it) {
-      to_erase.push_back(&*it);
-      erase_set.insert(&*it);
-    }
-    for (auto& [phi, val] : saved_incoming) {
-      if (auto* vi = llvm::dyn_cast_or_null<llvm::Instruction>(val); vi && erase_set.count(vi)) {
-        val = llvm::PoisonValue::get(vi->getType());
-      }
-    }
-    for (auto it = to_erase.rbegin(); it != to_erase.rend(); ++it) {
-      llvm::Instruction* dead = *it;
-      if (!dead->use_empty()) {
-        dead->replaceAllUsesWith(llvm::PoisonValue::get(dead->getType()));
-      }
-      dead->eraseFromParent();
-    }
-    I->eraseFromParent();
-  }
-
-  llvm::IRBuilder<> B(bb);
-  auto* sw = B.CreateSwitch(target_val, def_bb, static_cast<unsigned>(resolved_cases.size()));
-  for (const auto& [val, tbb] : resolved_cases) {
-    sw->addCase(llvm::ConstantInt::get(target_int_ty, val, false), tbb);
-  }
-
-  // Repair PHINodes in every switch target block so each edge from `bb` has a valid entry
-  for (const auto& [tbb, needed] : target_edge_counts) {
-    for (auto& phi : tbb->phis()) {
-      llvm::Value* v = saved_incoming.count(&phi) ? saved_incoming[&phi] : llvm::UndefValue::get(phi.getType());
-      // Count how many entries for `bb` remain (should be 0 after removePredecessor,
-      // except if `tbb == bb` and `bb` wasn't an old successor).
-      uint32_t have = 0;
-      for (unsigned k = 0; k < phi.getNumIncomingValues(); ++k) {
-        if (phi.getIncomingBlock(k) == bb) ++have;
-      }
-      while (have < needed) {
-        phi.addIncoming(v, bb);
-        ++have;
-      }
-    }
+  if (!passes::rewrite_indirect_br_to_switch(I, target_val, resolved_cases, def_bb,
+                                             /*create_unreachable_default=*/default_block.empty(),
+                                             "karyo_switch_default")) {
+    if (pti_created) pti_created->eraseFromParent();
+    return false;
   }
   return true;
 }
 
 bool apply_redirect_branch(llvm::Function* fn, llvm::Instruction* I, const std::string& old_succ,
-                           const std::string& new_succ, const std::function<llvm::DominatorTree&()>& get_dt) {
-  if (!I->isTerminator()) return false;
-  llvm::BasicBlock* bb = I->getParent();
-  llvm::BasicBlock* old_bb = find_block_by_name(fn, old_succ);
-  llvm::BasicBlock* new_bb = find_block_by_name(fn, new_succ);
-  if (!old_bb || !new_bb || new_bb == &fn->getEntryBlock() || old_bb == new_bb) {
-    return false;
-  }
-
-  uint32_t redirected_edges = 0;
-  for (unsigned s = 0; s < I->getNumSuccessors(); ++s) {
-    if (I->getSuccessor(s) == old_bb) {
-      ++redirected_edges;
-    }
-  }
-  if (redirected_edges == 0) {
-    return false;
-  }
-
-  llvm::DominatorTree& DT = get_dt();
-  for (unsigned s = 0; s < I->getNumSuccessors(); ++s) {
-    if (I->getSuccessor(s) == old_bb) {
-      I->setSuccessor(s, new_bb);
-    }
-  }
-
-  // Fix up PHINodes in new_bb for the newly redirected edge(s) from `bb`
-  for (auto& phi : new_bb->phis()) {
-    llvm::Value* chosen = nullptr;
-    int existing = phi.getBasicBlockIndex(bb);
-    if (existing >= 0) {
-      chosen = phi.getIncomingValue(static_cast<unsigned>(existing));
-    } else if (new_bb == bb) {
-      chosen = &phi;
-    } else {
-      llvm::Value* unique_val = nullptr;
-      bool ambiguous = false;
-      for (unsigned k = 0; k < phi.getNumIncomingValues(); ++k) {
-        llvm::Value* iv = phi.getIncomingValue(k);
-        if (llvm::isa<llvm::UndefValue>(iv)) continue;
-        if (!unique_val) {
-          unique_val = iv;
-        } else if (unique_val != iv) {
-          ambiguous = true;
-          break;
-        }
-      }
-      bool dom_ok = unique_val && !ambiguous &&
-                    (llvm::isa<llvm::Constant>(unique_val) || llvm::isa<llvm::Argument>(unique_val) ||
-                     DT.dominates(unique_val, I));
-      chosen = dom_ok ? unique_val : llvm::UndefValue::get(phi.getType());
-    }
-    for (uint32_t e = 0; e < redirected_edges; ++e) {
-      phi.addIncoming(chosen, bb);
-    }
-  }
-
-  // If old_bb is no longer a successor of bb, update its PHIs
-  bool still_succ = false;
-  for (unsigned s = 0; s < I->getNumSuccessors(); ++s) {
-    if (I->getSuccessor(s) == old_bb) {
-      still_succ = true;
-      break;
-    }
-  }
-  if (!still_succ) {
-    old_bb->removePredecessor(bb);
-  }
-  return true;
+                           const std::string& new_succ) {
+  if (!fn || !I || !I->isTerminator()) return false;
+  llvm::BasicBlock* old_bb = passes::find_block_by_display_name(*fn, old_succ);
+  llvm::BasicBlock* new_bb = passes::find_block_by_display_name(*fn, new_succ);
+  return passes::redirect_terminator_edge(I, old_bb, new_bb);
 }
 
 }  // namespace
@@ -503,12 +326,12 @@ std::vector<IRBasicBlockInfo> LiftedModule::inspect_blocks() const {
 }
 
 void LiftedModule::restore_from_bitcode(const std::vector<uint8_t>& bc) {
-  mod_.reset();
-  ctx_.reset();
   auto restored = from_bitcode(bc, arch_, entry_va_);
   restored->func_name_ = func_name_;
   restored->image_base_ = image_base_;
   restored->image_end_ = image_end_;
+  mod_.reset();
+  ctx_.reset();
   *this = std::move(*restored);
 }
 
@@ -533,7 +356,7 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
   resolved_insts.reserve(ops.size());
 
   std::unordered_map<llvm::Instruction*, size_t> value_op_idx;
-  std::unordered_map<llvm::Instruction*, std::vector<size_t>> cfg_op_indices;
+  std::unordered_map<llvm::BasicBlock*, std::vector<size_t>> cfg_op_indices;
 
   for (size_t idx = 0; idx < ops.size(); ++idx) {
     const IRTransactionOp& op = ops[idx];
@@ -575,11 +398,11 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
         }
       }
     } else if (is_cfg_op(op.kind)) {
-      auto& prev_list = cfg_op_indices[I];
+      auto& prev_list = cfg_op_indices[I->getParent()];
       for (size_t prev_idx : prev_list) {
         const IRTransactionOp& prev = ops[prev_idx];
         if (prev.kind != op.kind) {
-          throw std::invalid_argument("Conflicting CFG transaction operations on the same terminator");
+          throw std::invalid_argument("Conflicting CFG transaction operations on the same basic block");
         }
         if (op.kind == IRTransactionOpKind::FoldBranch && prev.bool_value != op.bool_value) {
           throw std::invalid_argument("Conflicting FoldBranch directions on the same branch");
@@ -631,8 +454,8 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
         if (!I->isTerminator()) {
           throw std::invalid_argument("RedirectBranch requires a terminator instruction");
         }
-        llvm::BasicBlock* old_bb = find_block_by_name(fn, op.str_arg1);
-        llvm::BasicBlock* new_bb = find_block_by_name(fn, op.str_arg2);
+        llvm::BasicBlock* old_bb = passes::find_block_by_display_name(*fn, op.str_arg1);
+        llvm::BasicBlock* new_bb = passes::find_block_by_display_name(*fn, op.str_arg2);
         if (!old_bb) throw std::invalid_argument("old_succ basic block not found: " + op.str_arg1);
         if (!new_bb) throw std::invalid_argument("new_succ basic block not found: " + op.str_arg2);
         if (new_bb == &fn->getEntryBlock()) {
@@ -653,8 +476,9 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
         break;
       }
       case IRTransactionOpKind::ReplaceIndirectBr: {
+        unsigned target_bw = 0;
         if (llvm::isa<llvm::IndirectBrInst>(I)) {
-          // Valid indirectbr.
+          target_bw = (arch_ == Arch::X86_64) ? 64u : 32u;
         } else if (auto* ci = llvm::dyn_cast<llvm::CallInst>(I)) {
           if (!ci->getCalledFunction() || ci->getCalledFunction()->getName() != intrinsics::kJumpIndirect ||
               ci->arg_size() < 1) {
@@ -663,15 +487,19 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
           if (!ci->getArgOperand(0)->getType()->isIntegerTy()) {
             throw std::invalid_argument("jump_indirect target operand must be integer-typed");
           }
+          target_bw = ci->getArgOperand(0)->getType()->getIntegerBitWidth();
         } else {
           throw std::invalid_argument("replace_indirect_br requires an indirectbr or jump_indirect intrinsic call");
         }
-        std::set<uint64_t> seen_vals;
+        llvm::DenseSet<llvm::APInt> seen_vals;
         for (const auto& [val, bname] : op.switch_cases) {
-          if (!seen_vals.insert(val).second) {
+          if (target_bw < 64 && (val >> target_bw) != 0) {
+            throw std::invalid_argument("Case value out of range for target integer width in replace_indirect_br");
+          }
+          if (!seen_vals.insert(llvm::APInt(target_bw, val, false)).second) {
             throw std::invalid_argument("Duplicate case value in replace_indirect_br");
           }
-          llvm::BasicBlock* tbb = find_block_by_name(fn, bname);
+          llvm::BasicBlock* tbb = passes::find_block_by_display_name(*fn, bname);
           if (!tbb) {
             throw std::invalid_argument("Target basic block not found: " + bname);
           }
@@ -680,7 +508,7 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
           }
         }
         if (!op.str_arg1.empty()) {
-          llvm::BasicBlock* def_bb = find_block_by_name(fn, op.str_arg1);
+          llvm::BasicBlock* def_bb = passes::find_block_by_display_name(*fn, op.str_arg1);
           if (!def_bb) {
             throw std::invalid_argument("Default basic block not found: " + op.str_arg1);
           }
@@ -707,11 +535,6 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
   uint32_t applied = 0;
   std::vector<llvm::WeakVH> deferred_erase;
   llvm::DenseSet<llvm::Instruction*> value_replaced;
-  std::unique_ptr<llvm::DominatorTree> dt;
-  auto get_dt = [&]() -> llvm::DominatorTree& {
-    if (!dt) dt = std::make_unique<llvm::DominatorTree>(*fn);
-    return *dt;
-  };
 
   for (size_t idx = 0; idx < ops.size(); ++idx) {
     const IRTransactionOp& op = ops[idx];
@@ -748,14 +571,15 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
       case IRTransactionOpKind::ReplaceSymbolAddr: {
         if (!value_replaced.insert(I).second) break;
         std::string sym_name = strip_leading_at(op.str_arg1);
-        llvm::Function* sym_fn = mod_->getFunction(sym_name);
-        if (!sym_fn) {
+        llvm::GlobalValue* sym_gv = mod_->getNamedValue(sym_name);
+        if (!sym_gv) {
           auto* fty = llvm::FunctionType::get(I->getType(), /*isVarArg=*/true);
-          sym_fn = llvm::Function::Create(fty, llvm::GlobalValue::ExternalLinkage, sym_name, mod_.get());
+          auto* sym_fn = llvm::Function::Create(fty, llvm::GlobalValue::ExternalLinkage, sym_name, mod_.get());
           sym_fn->setDSOLocal(true);
+          sym_gv = sym_fn;
         }
         llvm::IRBuilder<> B(I);
-        llvm::Value* pti = B.CreatePtrToInt(sym_fn, I->getType());
+        llvm::Value* pti = B.CreatePtrToInt(sym_gv, I->getType());
         if (auto* pti_i = llvm::dyn_cast<llvm::Instruction>(pti)) {
           pti_i->takeName(I);
         }
@@ -786,20 +610,17 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
           new_br->setMetadata(ctx_->getMDKindID(intrinsics::kMdVa), md);
         }
         bi->eraseFromParent();
-        dt.reset();
         ++applied;
         break;
       }
       case IRTransactionOpKind::RedirectBranch: {
-        if (apply_redirect_branch(fn, I, op.str_arg1, op.str_arg2, get_dt)) {
-          dt.reset();
+        if (apply_redirect_branch(fn, I, op.str_arg1, op.str_arg2)) {
           ++applied;
         }
         break;
       }
       case IRTransactionOpKind::ReplaceIndirectBr: {
-        if (apply_replace_indirect_br(fn, *ctx_, arch_, I, op.switch_cases, op.str_arg1, get_dt)) {
-          dt.reset();
+        if (apply_replace_indirect_br(fn, *ctx_, arch_, I, op.switch_cases, op.str_arg1)) {
           ++applied;
         }
         break;
@@ -813,13 +634,14 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
           fallback_ap = llvm::APInt(cond_ty->getBitWidth(), *op.fallback_case_val, false);
         }
         if (passes::prune_switch_default(sw, fallback_ap)) {
-          dt.reset();
           ++applied;
         }
         break;
       }
       case IRTransactionOpKind::EraseIfDead: {
-        if (!I->isTerminator() && I->use_empty() && !I->mayHaveSideEffects()) {
+        const auto* li = llvm::dyn_cast<llvm::LoadInst>(I);
+        if (!I->isTerminator() && I->use_empty() && !I->mayHaveSideEffects() &&
+            (!li || (!li->isVolatile() && !li->isAtomic()))) {
           I->eraseFromParent();
           ++applied;
         }
@@ -925,7 +747,7 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
       }
     }
   } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr)) {
-    if (auto pva = passes::extract_const_target_va(gep->getPointerOperand(), arch_);
+    if (auto pva = ir::extract_const_target_va(gep->getPointerOperand(), mod_->getDataLayout(), arch_);
         pva && *pva == base_va && gep->getNumIndices() == 1) {
       llvm::Type* src_ty = gep->getSourceElementType();
       if (!src_ty->isSized()) {
@@ -954,7 +776,7 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
   if (require_const && !overlay.is_constant(base_va + lo, byte_len)) {
     throw std::invalid_argument("fold_table_load: table range is not constant in overlay");
   }
-  auto summary = passes::TargetWriteSummary::collect(*fn, arch_);
+  auto summary = ir::TargetWriteSummary::collect(*fn, arch_);
   if (summary.may_alias(li, base_va + lo, static_cast<uint64_t>(byte_len))) {
     return false;
   }
@@ -1105,17 +927,8 @@ std::optional<std::vector<uint64_t>> LiftedModule::eval_boolean_cone(uint32_t bb
 bool LiftedModule::dominates(const std::string& bb_a, const std::string& bb_b) const {
   llvm::Function* fn = primary_defined_function(*mod_, func_name_);
   if (!fn) return false;
-  auto resolve_bb = [&](const std::string& name) -> llvm::BasicBlock* {
-    if (auto* bb = find_block_by_name(fn, name)) return bb;
-    llvm::ModuleSlotTracker mst(mod_.get());
-    mst.incorporateFunction(*fn);
-    for (auto& BB : *fn) {
-      if (value_display_name(&BB, mst) == name) return &BB;
-    }
-    return nullptr;
-  };
-  llvm::BasicBlock* a = resolve_bb(bb_a);
-  llvm::BasicBlock* b = resolve_bb(bb_b);
+  llvm::BasicBlock* a = passes::find_block_by_display_name(*fn, bb_a);
+  llvm::BasicBlock* b = passes::find_block_by_display_name(*fn, bb_b);
   if (!a || !b) {
     throw std::invalid_argument("dominates: unknown basic block name");
   }

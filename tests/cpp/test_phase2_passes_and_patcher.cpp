@@ -4,6 +4,7 @@
 #include <karyo/emulator.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/func_summary.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/overlay.hpp>
@@ -4384,4 +4385,238 @@ bb_401000:
   ASSERT_EQ(blocks.size(), 1u);
   EXPECT_EQ(blocks[0].name, "bb_401000");
   EXPECT_FALSE(blocks[0].va.has_value());
+}
+
+TEST(Phase2PassTest, Milestone1A_IrSemanticsPoisonCfgRewriteAndPassSoundness) {
+  // 1. FiniteSetProp: Top cast with `nneg` preserves `may_be_poison` across freeze.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i64 @zext_nneg_freeze(i32 %x) {
+entry:
+  %z = zext nneg i32 %x to i64
+  %s = sub i64 %z, %z
+  %fr = freeze i64 %s
+  ret i64 %fr
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::propagate_finite_sets(mod->module()), 0u);
+    std::string ir = mod->to_ir_string();
+    EXPECT_NE(ir.find("sub i64 %z, %z"), std::string::npos);
+  }
+
+  // 2. PathSpecialize: `add nuw` wrap on incoming constants must fail closed instead of mis-specializing,
+  //    while the identical shape without `nuw` specializes cleanly.
+  {
+    const char* ir_nuw = R"(
+define i32 @disp_nuw_poison(i1 %c) {
+entry:
+  br i1 %c, label %left, label %right
+left:
+  br label %disp
+right:
+  br label %disp
+disp:
+  %st = phi i8 [ -1, %left ], [ -2, %right ]
+  %next = add nuw i8 %st, 2
+  %go = icmp eq i8 %next, 0
+  br i1 %go, label %t0, label %t1
+t0:
+  ret i32 100
+t1:
+  ret i32 200
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_nuw, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    karyo::PathSpecializeOptions opts;
+    opts.target_blocks = {"disp"};
+    EXPECT_EQ(karyo::passes::specialize_paths(mod->module(), karyo::Arch::X86_64, opts), 0u);
+    EXPECT_NE(mod->to_ir_string().find("phi i8"), std::string::npos);
+
+    const char* ir_wrap = R"(
+define i32 @disp_wrap_ok(i1 %c) {
+entry:
+  br i1 %c, label %left, label %right
+left:
+  br label %disp
+right:
+  br label %disp
+disp:
+  %st = phi i8 [ -1, %left ], [ -2, %right ]
+  %next = add i8 %st, 2
+  %go = icmp eq i8 %next, 0
+  br i1 %go, label %t0, label %t1
+t0:
+  ret i32 100
+t1:
+  ret i32 200
+}
+)";
+    auto mod_ok = karyo::LiftedModule::from_ir(ir_wrap, karyo::Arch::X86_64);
+    ASSERT_NE(mod_ok, nullptr);
+    EXPECT_GT(karyo::passes::specialize_paths(mod_ok->module(), karyo::Arch::X86_64, opts), 0u);
+  }
+
+  // 3. cfg_rewrite: fail closed on non-trivial PHI missing from_bb, and fail closed on dominance
+  //    violation in a downstream merge block outside DomTree(dest_bb).
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64)
+
+define i64 @phi_missing_pred(i1 %c, i1 %c2, i64 %t, i64 %a, i64 %b) {
+entry:
+  br i1 %c, label %left, label %alt
+left:
+  call void @karyo.jump_indirect(i64 %t)
+  br label %exit
+alt:
+  br i1 %c2, label %right, label %join
+right:
+  br label %join
+join:
+  %p = phi i64 [ %a, %right ], [ %b, %alt ]
+  br label %exit
+exit:
+  ret i64 0
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    std::string before = mod->to_ir_string();
+    EXPECT_FALSE(mod->replace_indirect_br(1, 0, {{1, "join"}}));
+    EXPECT_EQ(mod->to_ir_string(), before);
+  }
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i64 @downstream_dom_violation(i1 %c, i1 %c2, i64 %a) {
+entry:
+  br i1 %c, label %def_bb, label %other
+def_bb:
+  %d = add i64 %a, 7
+  br i1 %c2, label %mid, label %join
+mid:
+  br label %join
+other:
+  br label %exit
+join:
+  %u = add i64 %d, 1
+  br label %exit
+exit:
+  ret i64 0
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    std::string before = mod->to_ir_string();
+    // Redirecting `other -> exit` to `other -> mid` bypasses `%d` in `def_bb`, breaking dominance
+    // in `join` (which is NOT inside `DomTree(mid)` because `def_bb` also reaches `join` directly).
+    EXPECT_FALSE(mod->redirect_branch(3, 0, "exit", "mid"));
+    EXPECT_EQ(mod->to_ir_string(), before);
+  }
+
+  // 4. promote_memory_arena: chained SelectPtrSplit over load + store produces valid IR without UAF.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i64 @select_ptr_chain(i1 %c, i64 %off) {
+entry:
+  %m = and i64 %off, 7
+  %in_addr = add i64 5368713216, %m
+  %out_addr = add i64 5368778752, %m
+  %addr1 = select i1 %c, i64 %in_addr, i64 %out_addr
+  %p1 = inttoptr i64 %addr1 to ptr addrspace(1)
+  %v1 = load i64, ptr addrspace(1) %p1, align 8
+  %addr2 = select i1 %c, i64 %in_addr, i64 %out_addr
+  %p2 = inttoptr i64 %addr2 to ptr addrspace(1)
+  store i64 %v1, ptr addrspace(1) %p2, align 8
+  ret i64 %v1
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    uint32_t prom = karyo::passes::promote_memory_arena(mod->module(), karyo::Arch::X86_64, 0x140001000ULL, 64);
+    EXPECT_EQ(prom, 2u);
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err;
+  }
+
+  // 5. is_full_width_ptrtoint and must_derive_from_alloca reject truncated ptrtoint (`ptr -> i32` on x86-64).
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i64 @trunc_pti() {
+entry:
+  %a = alloca i64, align 8
+  %tr = ptrtoint ptr %a to i32
+  %ext = zext i32 %tr to i64
+  %full = ptrtoint ptr %a to i64
+  %sum = add i64 %ext, %full
+  ret i64 %sum
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    llvm::Function* F = mod->module().getFunction("trunc_pti");
+    ASSERT_NE(F, nullptr);
+    auto it = F->getEntryBlock().begin();
+    auto* ai = llvm::cast<llvm::AllocaInst>(&*it++);
+    auto* tr = &*it++;
+    auto* ext = &*it++;
+    auto* full = &*it++;
+    const llvm::DataLayout& dl = mod->module().getDataLayout();
+    EXPECT_FALSE(karyo::ir::is_full_width_ptrtoint(tr, dl));
+    EXPECT_TRUE(karyo::ir::is_full_width_ptrtoint(full, dl));
+    EXPECT_FALSE(karyo::ir::must_derive_from_alloca(tr, ai, nullptr, dl));
+    EXPECT_FALSE(karyo::ir::must_derive_from_alloca(ext, ai, nullptr, dl));
+    EXPECT_TRUE(karyo::ir::must_derive_from_alloca(full, ai, nullptr, dl));
+  }
+
+  // 6. canonicalize_constant_calls refuses to truncate arguments of a non-vararg declared callee.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+declare i32 @sub_140002000(i32)
+
+define i32 @caller(i32 %a, i32 %b) {
+entry:
+  %fn = inttoptr i64 5368717312 to ptr
+  %r = call i32 %fn(i32 %a, i32 %b)
+  ret i32 %r
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    uint32_t count = karyo::passes::canonicalize_constant_calls(mod->module(), {{0x140000000ULL, 0x140010000ULL}});
+    EXPECT_EQ(count, 0u);
+    EXPECT_NE(mod->to_ir_string().find("call i32 %fn(i32 %a, i32 %b)"), std::string::npos);
+  }
+
+  // 7. ReplaceSymbolAddr reuses an existing GlobalVariable instead of creating a conflicting Function.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+@my_global = external global i64
+
+define i64 @use_sym(i64 %x) {
+entry:
+  %dummy = add i64 %x, 1
+  ret i64 %dummy
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    karyo::IRTransactionOp op;
+    op.kind = karyo::IRTransactionOpKind::ReplaceSymbolAddr;
+    op.bb_index = 0;
+    op.inst_index = 0;
+    op.str_arg1 = "@my_global";
+    EXPECT_EQ(mod->apply_transaction({op}), 1u);
+    EXPECT_EQ(mod->module().getFunction("my_global"), nullptr);
+    EXPECT_NE(mod->module().getGlobalVariable("my_global"), nullptr);
+    EXPECT_NE(mod->to_ir_string().find("ptrtoint (ptr @my_global to i64)"), std::string::npos);
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err;
+  }
 }

@@ -1,0 +1,142 @@
+#pragma once
+
+#include <karyo/types.hpp>
+
+#include <llvm/ADT/APInt.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/IR/ConstantRange.h>
+#include <llvm/IR/DataLayout.h>
+#include <llvm/IR/InstrTypes.h>
+
+#include <cstdint>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace llvm {
+class AllocaInst;
+class BasicBlock;
+class BinaryOperator;
+class CastInst;
+class ExtractValueInst;
+class Function;
+class Instruction;
+class IntrinsicInst;
+class Value;
+}  // namespace llvm
+
+namespace karyo::ir {
+
+inline constexpr unsigned kMaxFiniteEvalBits = 128;
+inline constexpr unsigned kLocalAS = 0;
+
+/// Masks `va` to 32 bits when `arch == Arch::X86`.
+inline constexpr VA mask_va(uint64_t va, Arch arch) {
+  return (arch == Arch::X86) ? (va & 0xFFFFFFFFULL) : va;
+}
+
+/// Returns `true` iff `bo` carries poison-generating flags (`nsw`, `nuw`, `exact`, or `disjoint`)
+/// violated by `(a, b) -> res`.
+bool has_poison_flags_violated(const llvm::BinaryOperator& bo, const llvm::APInt& a, const llvm::APInt& b,
+                               const llvm::APInt& res);
+
+/// Returns `true` iff `ci` carries poison-generating cast flags (`nneg`, `nuw`, or `nsw`).
+bool has_cast_poison_flags(const llvm::CastInst& ci);
+
+/// Evaluates `BinaryOperator` on concrete operands (`max_bits == 0` disables the upper bitwidth cap),
+/// returning `std::nullopt` on UB, overshift (setting `saw_overshift`), or violated poison flags.
+std::optional<llvm::APInt> eval_binary_inst(const llvm::BinaryOperator& bo, const llvm::APInt& a, const llvm::APInt& b,
+                                            bool* saw_overshift = nullptr, unsigned max_bits = kMaxFiniteEvalBits);
+
+/// Evaluates `CastInst` (`ZExt`, `SExt`, `Trunc`, `PtrToInt`, `IntToPtr`, `BitCast`), returning
+/// `std::nullopt` on width mismatch or violated cast poison flags (`nneg`, `nuw`, `nsw`).
+std::optional<llvm::APInt> eval_cast_inst(const llvm::CastInst& ci, const llvm::APInt& src, unsigned dst_bits,
+                                          unsigned max_bits = kMaxFiniteEvalBits);
+
+/// Evaluates an integer comparison predicate on equal-width `APInt` operands.
+bool eval_icmp_op(llvm::CmpInst::Predicate pred, const llvm::APInt& a, const llvm::APInt& b);
+
+/// Evaluates `ExtractValueInst` over `{u,s}{add,sub,mul}.with.overflow` intrinsics.
+std::optional<llvm::APInt> eval_overflow_extract(const llvm::ExtractValueInst& ev, const llvm::APInt& a,
+                                                 const llvm::APInt& b);
+
+/// Evaluates scalar bit/integer LLVM intrinsics (`ctpop`, `ctlz`, `cttz`, `bswap`, `bitreverse`,
+/// `smin`, `smax`, `umin`, `umax`, `abs`, `fshl`, `fshr`), honoring poison-flag arguments.
+std::optional<llvm::APInt> eval_scalar_intrinsic(const llvm::IntrinsicInst& intr, const llvm::APInt& a,
+                                                 const llvm::APInt* b = nullptr, const llvm::APInt* c = nullptr);
+
+/// Collects all values in `F` that reach any `FreezeInst` operand via backward dataflow.
+llvm::DenseSet<const llvm::Value*> collect_freeze_cone(const llvm::Function& F);
+
+/// Returns the `!karyo.va` metadata address attached to `I`, if present.
+std::optional<VA> instruction_va(const llvm::Instruction& I);
+
+/// Returns the entry `!karyo.va` metadata address of `BB` from its first non-PHI tagged instruction.
+std::optional<VA> block_entry_va(const llvm::BasicBlock& BB);
+
+/// Creates a zero `APInt` sized to `dl.getIndexTypeSizeInBits(ptr->getType())`.
+llvm::APInt gep_offset_apint(const llvm::DataLayout& dl, const llvm::Value* ptr);
+
+/// Extracts a `ConstantExpr::IntToPtr` constant address, masked for `arch`.
+std::optional<VA> extract_const_inttoptr_va(const llvm::Value* v, Arch arch);
+
+/// Extracts a constant target address from `IntToPtr` or constant-offset `GEPOperator`, masked for `arch`.
+std::optional<VA> extract_const_target_va(const llvm::Value* ptr_val, const llvm::DataLayout& dl, Arch arch);
+
+/// Unwraps constant-offset GEPs and `IntToPtr` around `ptr_op`, failing closed on signed offset overflow.
+llvm::Value* unwrap_target_int_offset(llvm::Value* ptr_op, const llvm::DataLayout& dl, int64_t& extra_const);
+
+/// Returns the pointer operand of a `LoadInst` or `StoreInst` matching `addrspace`, or `nullptr`.
+llvm::Value* get_mem_ptr_if_as(llvm::Instruction* inst, unsigned addrspace, bool skip_volatile_atomic = false);
+
+/// Lazily computes intra-function non-empty CFG reachability between instructions.
+class CfgReachabilityCache {
+ public:
+  const llvm::DenseSet<const llvm::BasicBlock*>& non_empty_reachable_bbs(const llvm::BasicBlock* start);
+  bool can_reach_inst(const llvm::Instruction* src, const llvm::Instruction* dst);
+
+ private:
+  std::unordered_map<const llvm::BasicBlock*, llvm::DenseSet<const llvm::BasicBlock*>> cache_;
+};
+
+llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataLayout& dl, unsigned depth,
+                                               llvm::DenseSet<const llvm::Value*>* visiting = nullptr);
+
+bool try_compute_unsigned_bounds(llvm::Value* v, const llvm::DataLayout& dl, uint64_t& out_lo, uint64_t& out_hi,
+                                 unsigned depth = 8);
+
+llvm::ConstantRange compute_value_range64(llvm::Value* v, const llvm::DataLayout& dl, Arch arch, unsigned depth = 8);
+
+/// Summarizes all instructions in a function that may write to target virtual memory (`addrspace(1)`).
+struct TargetWriteSummary {
+  struct ConstWrite {
+    const llvm::Instruction* inst;
+    VA va;
+    uint64_t bytes;
+  };
+
+  Arch arch = Arch::X86_64;
+  std::vector<const llvm::Instruction*> unknown_writes;
+  std::vector<ConstWrite> const_writes;
+  mutable std::unordered_map<const llvm::BasicBlock*, std::unordered_set<const llvm::BasicBlock*>> pred_cache;
+
+  static TargetWriteSummary collect(const llvm::Function& F, Arch arch);
+  bool may_alias_any(VA load_va, uint64_t load_bytes) const;
+  const std::unordered_set<const llvm::BasicBlock*>& strict_predecessors(const llvm::BasicBlock* bb) const;
+  bool write_may_precede(const llvm::Instruction* write_inst, const llvm::Instruction* load_inst) const;
+  bool ranges_overlap(VA a_va, uint64_t a_bytes, VA b_va, uint64_t b_bytes) const;
+  bool may_alias(const llvm::Instruction* load_inst, VA load_va, uint64_t load_bytes) const;
+};
+
+/// Returns `true` iff `v` is a `PtrToIntOperator` (`PtrToIntInst` or `ConstantExpr`) whose result
+/// integer bitwidth equals `dl.getPointerSizeInBits(pointer_as)`.
+bool is_full_width_ptrtoint(const llvm::Value* v, const llvm::DataLayout& dl);
+
+/// Returns true only when `val` is provably derived from `base_alloca` (or its full-width
+/// `ptrtoint` `base_int`) on every control-flow arm, without base cancellation or mixed non-base arms.
+bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaInst* base_alloca, const llvm::Value* base_int,
+                             const llvm::DataLayout& dl);
+
+}  // namespace karyo::ir

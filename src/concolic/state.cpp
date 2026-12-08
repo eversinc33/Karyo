@@ -1,6 +1,6 @@
 #include "state.hpp"
 
-#include "../passes/pass_utils.hpp"
+#include <karyo/ir_semantics.hpp>
 
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/IR/Constants.h>
@@ -594,7 +594,7 @@ constexpr uint64_t kMaxBoundedOffset = 0x10000ULL;
 
 // Computes sound unsigned [lo, hi] bounds for small non-negative index/offset expressions.
 bool try_compute_small_unsigned_bounds(llvm::Value* v, const llvm::DataLayout& dl, uint64_t& out_lo, uint64_t& out_hi) {
-  return passes::try_compute_unsigned_bounds(v, dl, out_lo, out_hi, 8) && out_hi <= kMaxBoundedOffset;
+  return ir::try_compute_unsigned_bounds(v, dl, out_lo, out_hi, 8) && out_hi <= kMaxBoundedOffset;
 }
 
 // Soundly narrows a stack-aliasing address expression to a byte interval [out_lo, out_hi)
@@ -607,8 +607,8 @@ bool try_narrow_stack_addr(llvm::Value* v, uint32_t store_size, const ConcolicSt
   if (bw == 0 || bw > 64) return false;
   const uint64_t bw_max = (bw == 64) ? std::numeric_limits<VA>::max() : ((1ULL << bw) - 1ULL);
   if (stack_alloca) {
-    if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v)) {
-      llvm::APInt ap_off(dl.getIndexTypeSizeInBits(pti->getPointerOperandType()), 0);
+    if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v); pti && ir::is_full_width_ptrtoint(pti, dl)) {
+      llvm::APInt ap_off = ir::gep_offset_apint(dl, pti->getPointerOperand());
       llvm::Value* base = pti->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, ap_off, true);
       if (base == stack_alloca) {
         int64_t rel = ap_off.getSExtValue();

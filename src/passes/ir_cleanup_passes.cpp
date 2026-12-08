@@ -2,6 +2,7 @@
 
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/DenseSet.h>
@@ -36,7 +37,7 @@ uint32_t prune_dead_clobber_ranges(llvm::Module& mod) {
   for (llvm::User* u : clob_fn->users()) {
     auto* ci = llvm::dyn_cast<llvm::CallInst>(u);
     if (!ci || ci->arg_size() < 2) continue;
-    llvm::APInt clob_ap = gep_offset_apint(dl, ci->getArgOperand(0));
+    llvm::APInt clob_ap = ir::gep_offset_apint(dl, ci->getArgOperand(0));
     llvm::Value* base = ci->getArgOperand(0)->stripAndAccumulateConstantOffsets(dl, clob_ap, true);
     auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
     if (!ai || !ai->isStaticAlloca()) continue;
@@ -230,12 +231,6 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
     }
     return true;
   };
-  auto has_any_attr = [](const llvm::AttributeSet& s, auto kinds) -> bool {
-    for (llvm::Attribute::AttrKind k : kinds) {
-      if (s.hasAttribute(k)) return true;
-    }
-    return false;
-  };
 
   std::unordered_map<std::string, VA> existing_syms;
   if (auto* nmd = mod.getNamedMetadata(intrinsics::kMdExternSyms)) {
@@ -285,15 +280,8 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
         }
       }
       if (!types_ok) continue;
-      unsigned n_copy = (!decl_fty->isVarArg() && ci->arg_size() > n_decl) ? n_decl : ci->arg_size();
-      bool dropped_abi_attr = false;
-      for (unsigned i = n_copy; i < ci->arg_size(); ++i) {
-        if (has_any_attr(orig_attrs.getParamAttrs(i), kAbiParamAttrs)) {
-          dropped_abi_attr = true;
-          break;
-        }
-      }
-      if (dropped_abi_attr) continue;
+      if (!decl_fty->isVarArg() && ci->arg_size() != n_decl) continue;
+      unsigned n_copy = ci->arg_size();
       for (unsigned i = 0; i < n_copy; ++i) {
         call_args.push_back(ci->getArgOperand(i));
       }

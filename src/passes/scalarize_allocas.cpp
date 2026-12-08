@@ -1,6 +1,7 @@
 #include "alloca_analysis.hpp"
 
 #include <karyo/intrinsics.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/IR/Constants.h>
@@ -64,7 +65,7 @@ uint32_t split_overlapping_allocas(llvm::Module& mod) {
 
     for (llvm::Instruction& inst : fn.getEntryBlock()) {
       auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst);
-      if (!ai || ai->getAddressSpace() != kLocalAS) continue;
+      if (!ai || ai->getAddressSpace() != ir::kLocalAS) continue;
 
       AllocaSummary summary = analyze_static_alloca(ai, dl, opts);
       if (summary.escaped) continue;

@@ -1,8 +1,8 @@
 #include "z3_internal.hpp"
-#include "../passes/pass_utils.hpp"
 
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
@@ -83,8 +83,8 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
       if (bo->getOpcode() == llvm::Instruction::Add || bo->getOpcode() == llvm::Instruction::Or) {
         for (unsigned k = 0; k < 2; ++k) {
           if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(k))) {
-            if (ci->getBitWidth() <= 64) {
-              VA cand = ci->getZExtValue();
+            if (ci->getValue().getActiveBits() <= 64) {
+              VA cand = ir::mask_va(ci->getZExtValue(), arch_);
               if (overlay_->is_constant(cand, 1)) return cand;
             }
           }
@@ -459,9 +459,9 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
             continue;
           }
           z3::expr base = eval_value(st, gep->getPointerOperand());
-          llvm::APInt const_off(ptr_bits_, 0);
+          llvm::APInt const_off = ir::gep_offset_apint(dl, gep);
           if (gep->accumulateConstantOffset(dl, const_off)) {
-            st.env.insert_or_assign(&I, base + z3_bv_from_apint(ctx_, const_off));
+            st.env.insert_or_assign(&I, base + z3_bv_from_apint(ctx_, const_off.sextOrTrunc(ptr_bits_)));
           } else {
             z3::expr acc = base;
             llvm::Type* cur_ty = gep->getSourceElementType();
@@ -524,47 +524,31 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
             const bool ram_unmodified = z3::eq(st.ram_mem, initial_ram_);
             const unsigned byte_sz = bit_width_to_byte_size(bw);
 
-            // Seed initial_ram_ for Constant-overlay addresses referenced by a ConstantInt or SelectInst tree.
+            // Seed initial_ram_ for Constant-overlay addresses referenced by a Constant target ptr or SelectInst tree.
             std::function<void(const llvm::Value*, int)> seed_const_select_addrs = [&](const llvm::Value* pop,
                                                                                        int depth) {
               if (!overlay_ || depth > 8) return;
-              const llvm::Value* cur = pop;
-              if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
-                cur = itp->getOperand(0);
-              } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
-                if (ce->getOpcode() == llvm::Instruction::IntToPtr) cur = ce->getOperand(0);
-              }
-              if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
-                if (ci->getBitWidth() <= 64) {
-                  seed_const_overlay_range(static_cast<VA>(ci->getZExtValue()), byte_sz);
-                }
+              if (auto pva = ir::extract_const_target_va(pop, dl, arch_)) {
+                seed_const_overlay_range(*pva, byte_sz);
                 return;
               }
-              if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+              if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(pop)) {
                 seed_const_select_addrs(sel->getTrueValue(), depth + 1);
                 seed_const_select_addrs(sel->getFalseValue(), depth + 1);
               }
             };
 
-            // Recursive helper for ConstantInt and SelectInst-of-ConstantInt VAs when st.ram_mem is unmodified.
+            // Recursive helper for Constant target ptr and SelectInst-of-Constant VAs when st.ram_mem is unmodified.
             std::function<std::optional<z3::expr>(const llvm::Value*, int)> eval_const_select_load =
                 [&](const llvm::Value* pop, int depth) -> std::optional<z3::expr> {
               if (!overlay_ || depth > 8) return std::nullopt;
-              const llvm::Value* cur = pop;
-              if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
-                cur = itp->getOperand(0);
-              } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
-                if (ce->getOpcode() == llvm::Instruction::IntToPtr) cur = ce->getOperand(0);
-              }
-              if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
-                if (ci->getBitWidth() <= 64) {
-                  if (auto cval = overlay_->read_const_uint(ci->getZExtValue(), byte_sz)) {
-                    return ctx_.bv_val(*cval, bw);
-                  }
+              if (auto pva = ir::extract_const_target_va(pop, dl, arch_)) {
+                if (auto cval = overlay_->read_const_uint(*pva, byte_sz)) {
+                  return ctx_.bv_val(*cval, bw);
                 }
                 return std::nullopt;
               }
-              if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+              if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(pop)) {
                 auto tv = eval_const_select_load(sel->getTrueValue(), depth + 1);
                 auto fv = eval_const_select_load(sel->getFalseValue(), depth + 1);
                 if (tv && fv) {
@@ -595,13 +579,13 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
                 }
                 if (auto base_va = find_const_table_base(li->getPointerOperand())) {
                   for (int k = 0; k < 64; ++k) {
-                    VA entry_va = *base_va + static_cast<VA>(k) * byte_sz;
+                    VA entry_va = ir::mask_va(*base_va + static_cast<VA>(k) * byte_sz, arch_);
                     seed_const_overlay_range(entry_va, byte_sz);
                   }
                   if (ram_unmodified) {
                     z3::expr acc = read_array_le(st.ram_mem, ptr_e, bw);
                     for (int k = 63; k >= 0; --k) {
-                      VA entry_va = *base_va + static_cast<VA>(k) * byte_sz;
+                      VA entry_va = ir::mask_va(*base_va + static_cast<VA>(k) * byte_sz, arch_);
                       if (auto entry_val = overlay_->read_const_uint(entry_va, byte_sz)) {
                         acc = z3::ite(ptr_e == ctx_.bv_val(entry_va, ptr_bits_), ctx_.bv_val(*entry_val, bw), acc);
                       }

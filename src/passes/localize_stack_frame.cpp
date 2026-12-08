@@ -1,6 +1,5 @@
-#include "pass_utils.hpp"
-
 #include <karyo/intrinsics.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/SmallVector.h>
@@ -53,7 +52,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
   auto* iptr_ty = llvm::Type::getIntNTy(ctx, ptr_bits);
   auto* i8_ty = llvm::Type::getInt8Ty(ctx);
   auto* i64_ty = llvm::Type::getInt64Ty(ctx);
-  auto* ptr0_ty = llvm::PointerType::get(ctx, kLocalAS);
+  auto* ptr0_ty = llvm::PointerType::get(ctx, ir::kLocalAS);
 
   const VA orig_frame_lo = frame_lo;
   const VA orig_frame_hi = frame_hi;
@@ -98,15 +97,18 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
     for (auto& BB : *fn) {
       for (auto& I : BB) {
         if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-          if (auto v = extract_const_inttoptr_va(ld->getPointerOperand()); v && *v >= stack_base && *v < stack_top) {
+          if (auto v = ir::extract_const_inttoptr_va(ld->getPointerOperand(), arch);
+              v && *v >= stack_base && *v < stack_top) {
             record_va_access(*v, dl.getTypeStoreSize(ld->getType()));
           }
         } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-          if (auto v = extract_const_inttoptr_va(st->getPointerOperand()); v && *v >= stack_base && *v < stack_top) {
+          if (auto v = ir::extract_const_inttoptr_va(st->getPointerOperand(), arch);
+              v && *v >= stack_base && *v < stack_top) {
             record_va_access(*v, dl.getTypeStoreSize(st->getValueOperand()->getType()));
           }
         } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(&I)) {
-          if (auto v = extract_const_inttoptr_va(msi->getRawDest()); v && *v >= stack_base && *v < stack_top) {
+          if (auto v = ir::extract_const_inttoptr_va(msi->getRawDest(), arch);
+              v && *v >= stack_base && *v < stack_top) {
             uint64_t len = 1;
             if (auto* clen = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
                 clen && clen->getValue().getActiveBits() <= 64 && clen->getZExtValue() <= 65536) {
@@ -124,7 +126,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
             continue;
           }
           llvm::Value* opv = I.getOperand(oi);
-          if (auto v = extract_const_inttoptr_va(opv)) {
+          if (auto v = ir::extract_const_inttoptr_va(opv, arch)) {
             if (*v >= stack_base && *v < stack_top) {
               record_va_access(*v, 1);
             }
@@ -300,7 +302,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
 
     auto rewrite_operand_if_stack_va = [&](llvm::Instruction& I, unsigned oi) {
       llvm::Value* opv = I.getOperand(oi);
-      if (auto v = extract_const_inttoptr_va(opv); v && live_stack_vas.contains(*v)) {
+      if (auto v = ir::extract_const_inttoptr_va(opv, arch); v && live_stack_vas.contains(*v)) {
         if (opv->getType() == ptr0_ty) {
           llvm::IRBuilder<> gb(anchor_pt);
           llvm::Value* gep =
@@ -332,7 +334,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
             mem_ptr = st->getPointerOperand();
           }
           if (mem_ptr) {
-            if (auto v = extract_const_inttoptr_va(mem_ptr); v && live_stack_vas.contains(*v)) {
+            if (auto v = ir::extract_const_inttoptr_va(mem_ptr, arch); v && live_stack_vas.contains(*v)) {
               if (llvm::isa<llvm::StoreInst>(&I)) {
                 rewrite_operand_if_stack_va(I, 0);
               }
@@ -366,7 +368,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
     // Convert any `addrspace(1)` loads/stores whose pointer is provably derived from
     // `frame_alloca` / `frame_base_inst` on every path into `addrspace(0)` loads/stores.
     auto derives_from_frame = [&](llvm::Value* v) -> bool {
-      return must_derive_from_alloca(v, frame_alloca, frame_base_inst, dl);
+      return ir::must_derive_from_alloca(v, frame_alloca, frame_base_inst, dl);
     };
     auto rewrite_as1_ptr_to_as0 = [&](llvm::Value* ptr_op, llvm::IRBuilder<>& B, auto& self,
                                       int depth) -> llvm::Value* {
@@ -377,7 +379,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
         }
         return nullptr;
       }
-      if (auto v = extract_const_inttoptr_va(ptr_op)) {
+      if (auto v = ir::extract_const_inttoptr_va(ptr_op, arch)) {
         if (*v >= fn_frame_lo && *v < fn_frame_hi) {
           return B.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, *v - fn_frame_lo));
         }
@@ -403,7 +405,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
     std::vector<llvm::Instruction*> as_erase;
     for (auto& BB : *fn) {
       for (auto& I : BB) {
-        llvm::Value* ptr_op = get_mem_ptr_if_as(&I, kTargetAS);
+        llvm::Value* ptr_op = ir::get_mem_ptr_if_as(&I, kTargetAS);
         if (!ptr_op) continue;
         llvm::IRBuilder<> B(&I);
         if (llvm::Value* p0 = rewrite_as1_ptr_to_as0(ptr_op, B, rewrite_as1_ptr_to_as0, 0)) {

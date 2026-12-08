@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <karyo/disasm.hpp>
+#include <karyo/finite_domain.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/overlay.hpp>
@@ -1290,10 +1291,12 @@ bb_140001000:
   call void @karyo.jump_indirect(i64 %t, i64 5368713232)
   ret i32 0
 bb_140001030:
-  ret i32 11
+  ret i32 11, !karyo.va !1
 bb_140001040:
-  ret i32 22
+  ret i32 22, !karyo.va !2
 }
+!1 = !{i64 5368713264}
+!2 = !{i64 5368713280}
 )",
                                             karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr);
@@ -1336,8 +1339,9 @@ bb_140001000:
   call void @karyo.jump_indirect(i64 %t, i64 5368713232)
   ret i32 0
 bb_140001030:
-  ret i32 11
+  ret i32 11, !karyo.va !1
 }
+!1 = !{i64 5368713264}
 )",
                                             karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr);
@@ -1369,10 +1373,12 @@ bb_140001000:
 bb_fallthrough:
   ret i32 99
 bb_140001030:
-  ret i32 11
+  ret i32 11, !karyo.va !1
 bb_140001040:
-  ret i32 22
+  ret i32 22, !karyo.va !2
 }
+!1 = !{i64 5368713264}
+!2 = !{i64 5368713280}
 )",
                                             karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr);
@@ -1408,12 +1414,15 @@ bb_140001000:
   call void @karyo.jump_indirect(i64 %t, i64 5368713232)
   ret i32 0
 bb_140001030:
-  ret i32 11
+  ret i32 11, !karyo.va !1
 bb_140001040:
-  ret i32 22
+  ret i32 22, !karyo.va !2
 bb_140001050:
-  ret i32 33
+  ret i32 33, !karyo.va !3
 }
+!1 = !{i64 5368713264}
+!2 = !{i64 5368713280}
+!3 = !{i64 5368713296}
 )",
                                             karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr);
@@ -1487,10 +1496,12 @@ bb_140001000:
   call void @karyo.jump_indirect(i64 %t1, i64 5368713248)
   ret i32 0
 bb_140001030:
-  ret i32 11
+  ret i32 11, !karyo.va !1
 bb_140001040:
-  ret i32 22
+  ret i32 22, !karyo.va !2
 }
+!1 = !{i64 5368713264}
+!2 = !{i64 5368713280}
 )",
                                             karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr);
@@ -3197,6 +3208,195 @@ define i64 @f(i64 %x) {
     karyo::EquivOptions opts;
     opts.timeout_ms = 5000;
     opts.fuzz_rounds = 0;
+    auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::Proven);
+    EXPECT_TRUE(eq.equivalent);
+  }
+}
+
+TEST(Phase3Z3Test, Milestone1A_SharedIrSemanticsPoisonAndMetadataIndirectResolution) {
+  // 1. finite_domain: poison-flag check (`add nuw`) prevents false constant evaluation on overflow.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i8 @f_nuw(i1 %c) {
+entry:
+  %sel = select i1 %c, i8 -1, i8 1
+  %sum = add nuw i8 %sel, 1
+  ret i8 %sum
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    llvm::Function* F = mod->module().getFunction("f_nuw");
+    ASSERT_NE(F, nullptr);
+    llvm::Instruction* sum_inst = nullptr;
+    for (auto& I : F->getEntryBlock()) {
+      if (I.getName() == "sum") sum_inst = &I;
+    }
+    ASSERT_NE(sum_inst, nullptr);
+    auto ft = karyo::eval_boolean_cone(sum_inst);
+    EXPECT_FALSE(ft.is_proven());
+  }
+
+  // 2. collect_finite_targets fails closed when `overlay != nullptr` without `may_alias_target_write`.
+  {
+    karyo::OverlayMap ov;
+    uint64_t val = 0x140001050ULL;
+    std::vector<uint8_t> bytes(8);
+    std::memcpy(bytes.data(), &val, 8);
+    ov.add_region(0x140003000ULL, bytes, karyo::MemoryMutability::Constant, "ro");
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i64 @f_alias() {
+entry:
+  %p = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %p, align 8
+  ret i64 %v
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    llvm::Function* F = mod->module().getFunction("f_alias");
+    ASSERT_NE(F, nullptr);
+    llvm::Instruction* ld = F->getEntryBlock().getTerminator()->getPrevNode();
+    ASSERT_NE(ld, nullptr);
+    karyo::FiniteDomainOptions opts_unsafe;
+    opts_unsafe.overlay = &ov;
+    // may_alias_target_write intentionally unset -> must fail closed!
+    EXPECT_FALSE(karyo::collect_finite_targets(ld, opts_unsafe).is_proven());
+
+    karyo::FiniteDomainOptions opts_safe = opts_unsafe;
+    opts_safe.may_alias_target_write = [](karyo::VA, uint64_t) { return false; };
+    auto ok = karyo::collect_finite_targets(ld, opts_safe);
+    EXPECT_TRUE(ok.is_proven());
+    EXPECT_EQ(ok.values, (std::vector<llvm::APInt>{llvm::APInt(64, 0x140001050ULL)}));
+  }
+
+  // 3. fold_opaque_predicates fails closed when PHI step violates `add nsw`.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i32 @opaque_nsw_phi(i1 %cond) {
+entry:
+  br label %loop
+loop:
+  %p = phi i8 [ 127, %entry ], [ %next, %loop ]
+  %s = add nsw i8 %p, 1
+  %next = select i1 %cond, i8 127, i8 127
+  %chk = icmp eq i8 %s, 0
+  br i1 %chk, label %done, label %loop
+done:
+  ret i32 0
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(mod->module(), mod->arch()), 0u);
+  }
+
+  // 4. resolve_indirect_branches: metadata-only (!karyo.va) across arbitrary block names, scoped
+  //    per-Function (another function's identical !karyo.va does not collide); ignores untagged
+  //    `bb_140001030`; fails closed on duplicate !karyo.va within the same function.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @helper() {
+h_entry:
+  br label %helper_same_va
+helper_same_va:
+  ret i32 99, !karyo.va !1
+}
+
+define i32 @sub_140001000(i1 %c) {
+entry_a:
+  %t = select i1 %c, i64 5368713264, i64 5368713280
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret i32 0
+custom_alpha:
+  ret i32 11, !karyo.va !1
+custom_beta:
+  ret i32 22, !karyo.va !2
+}
+
+!1 = !{i64 5368713264}
+!2 = !{i64 5368713280}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::resolve_indirect_branches(mod->module(), mod->arch()), 1u);
+    std::string ir = mod->to_ir_string();
+    EXPECT_EQ(ir.find("call void @karyo.jump_indirect"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("label %custom_alpha"), std::string::npos);
+    EXPECT_NE(ir.find("label %custom_beta"), std::string::npos);
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err;
+  }
+  {
+    // Untagged `bb_140001030` / `bb_140001040` must NOT be matched by name scraping.
+    auto mod_untagged = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64)
+define i32 @f(i1 %c) {
+bb_140001000:
+  %t = select i1 %c, i64 5368713264, i64 5368713280
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret i32 0
+bb_140001030:
+  ret i32 1
+bb_140001040:
+  ret i32 2
+}
+)",
+                                                     karyo::Arch::X86_64);
+    ASSERT_NE(mod_untagged, nullptr);
+    EXPECT_EQ(karyo::passes::resolve_indirect_branches(mod_untagged->module(), mod_untagged->arch()), 0u);
+  }
+  {
+    // Duplicate !karyo.va on two blocks in the same function is ambiguous -> fail closed.
+    auto mod_ambig = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64)
+define i32 @f(i1 %c) {
+entry:
+  %t = select i1 %c, i64 5368713264, i64 5368713280
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret i32 0
+t1a:
+  ret i32 1, !karyo.va !1
+t1b:
+  ret i32 1, !karyo.va !1
+t2:
+  ret i32 2, !karyo.va !2
+}
+!1 = !{i64 5368713264}
+!2 = !{i64 5368713280}
+)",
+                                                  karyo::Arch::X86_64);
+    ASSERT_NE(mod_ambig, nullptr);
+    EXPECT_EQ(karyo::passes::resolve_indirect_branches(mod_ambig->module(), mod_ambig->arch()), 0u);
+  }
+
+  // 5. Z3Translator handles Arch::X86 GEPs even when IR omits target datalayout (default 64-bit index).
+  {
+    auto ma = karyo::LiftedModule::from_ir(R"(
+define i32 @f(ptr %p) {
+  %g = getelementptr i8, ptr %p, i32 4
+  %v = ptrtoint ptr %g to i32
+  ret i32 %v
+}
+)",
+                                           karyo::Arch::X86);
+    auto mb = karyo::LiftedModule::from_ir(R"(
+define i32 @f(ptr %p) {
+  %i = ptrtoint ptr %p to i32
+  %v = add i32 %i, 4
+  ret i32 %v
+}
+)",
+                                           karyo::Arch::X86);
+    ASSERT_NE(ma, nullptr);
+    ASSERT_NE(mb, nullptr);
+    karyo::EquivOptions opts;
+    opts.timeout_ms = 5000;
     auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
     EXPECT_EQ(eq.status, karyo::EquivStatus::Proven);
     EXPECT_TRUE(eq.equivalent);

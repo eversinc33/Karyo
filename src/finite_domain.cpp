@@ -1,6 +1,5 @@
-#include "passes/ir_eval.hpp"
-
 #include <karyo/finite_domain.hpp>
+#include <karyo/ir_semantics.hpp>
 
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -21,7 +20,7 @@ namespace karyo {
 
 namespace {
 
-constexpr unsigned kMaxEvalBits = passes::kMaxEvalBits;
+constexpr unsigned kMaxEvalBits = ir::kMaxFiniteEvalBits;
 
 DomainCertainty combine_and(DomainCertainty a, DomainCertainty b) {
   if (a == DomainCertainty::NotProven || b == DomainCertainty::NotProven) {
@@ -93,7 +92,7 @@ bool is_supported_cone_type(llvm::Type* ty, bool& is_vec, unsigned& elem_bits) {
   return false;
 }
 
-// Binary/cast/icmp evaluation delegates to passes::eval_binary_op / eval_cast_op / eval_icmp_op.
+// Binary/cast/icmp evaluation delegates to karyo::ir checked helpers.
 
 class BooleanClassifier {
  public:
@@ -720,12 +719,12 @@ void eval_cone_assignment(const BooleanConePlan& plan, uint64_t assign_idx, std:
       const EvalVal& a = env.at(bo->getOperand(0));
       const EvalVal& b = env.at(bo->getOperand(1));
       const bool l0_undef = a.lane0_undef || b.lane0_undef;
-      auto r0 = passes::eval_binary_op(bo->getOpcode(), a.lane0, b.lane0, l0_undef ? nullptr : saw_overshift);
+      auto r0 = ir::eval_binary_inst(*bo, a.lane0, b.lane0, l0_undef ? nullptr : saw_overshift);
       ev.lane0_undef = l0_undef || !r0.has_value();
       ev.lane0 = r0.value_or(llvm::APInt(bw, 0));
       if (is_vec) {
         const bool l1_undef = a.lane1_undef || b.lane1_undef;
-        auto r1 = passes::eval_binary_op(bo->getOpcode(), a.lane1, b.lane1, l1_undef ? nullptr : saw_overshift);
+        auto r1 = ir::eval_binary_inst(*bo, a.lane1, b.lane1, l1_undef ? nullptr : saw_overshift);
         ev.lane1_undef = l1_undef || !r1.has_value();
         ev.lane1 = r1.value_or(llvm::APInt(bw, 0));
       }
@@ -743,11 +742,11 @@ void eval_cone_assignment(const BooleanConePlan& plan, uint64_t assign_idx, std:
       }
     } else if (auto* ci_cast = llvm::dyn_cast<llvm::CastInst>(cur)) {
       const EvalVal& src = env.at(ci_cast->getOperand(0));
-      auto r0 = passes::eval_cast_op(ci_cast->getOpcode(), src.lane0, bw);
+      auto r0 = ir::eval_cast_inst(*ci_cast, src.lane0, bw);
       ev.lane0_undef = src.lane0_undef || !r0.has_value();
       ev.lane0 = r0.value_or(llvm::APInt(bw, 0));
       if (is_vec) {
-        auto r1 = passes::eval_cast_op(ci_cast->getOpcode(), src.lane1, bw);
+        auto r1 = ir::eval_cast_inst(*ci_cast, src.lane1, bw);
         ev.lane1_undef = src.lane1_undef || !r1.has_value();
         ev.lane1 = r1.value_or(llvm::APInt(bw, 0));
       }
@@ -755,7 +754,7 @@ void eval_cone_assignment(const BooleanConePlan& plan, uint64_t assign_idx, std:
       const EvalVal& a = env.at(ic->getOperand(0));
       const EvalVal& b = env.at(ic->getOperand(1));
       ev.lane0_undef = a.lane0_undef || b.lane0_undef;
-      bool cmp = passes::eval_icmp_op(ic->getPredicate(), a.lane0, b.lane0);
+      bool cmp = ir::eval_icmp_op(ic->getPredicate(), a.lane0, b.lane0);
       ev.lane0 = llvm::APInt(1, cmp ? 1u : 0u);
     } else if (auto* ee = llvm::dyn_cast<llvm::ExtractElementInst>(cur)) {
       const EvalVal& vec = env.at(ee->getVectorOperand());
@@ -1025,11 +1024,18 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
   std::unordered_set<const llvm::Value*> visiting;
   std::unordered_map<const llvm::Value*, StructuralRes> memo;
 
-  auto get_ptr_bits = [&](llvm::Type* ptr_ty) -> unsigned {
-    if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(root)) {
-      if (const llvm::Module* mod = inst->getModule()) {
-        return mod->getDataLayout().getPointerSizeInBits(ptr_ty->getPointerAddressSpace());
-      }
+  auto get_module = [&](const llvm::Value* cur) -> const llvm::Module* {
+    if (const auto* inst = llvm::dyn_cast_or_null<llvm::Instruction>(cur)) {
+      if (const llvm::Module* mod = inst->getModule()) return mod;
+    }
+    if (const auto* rinst = llvm::dyn_cast_or_null<llvm::Instruction>(root)) {
+      if (const llvm::Module* mod = rinst->getModule()) return mod;
+    }
+    return nullptr;
+  };
+  auto get_ptr_bits = [&](const llvm::Value* cur, llvm::Type* ptr_ty) -> unsigned {
+    if (const llvm::Module* mod = get_module(cur)) {
+      return mod->getDataLayout().getPointerSizeInBits(ptr_ty->getPointerAddressSpace());
     }
     return 64;
   };
@@ -1066,9 +1072,9 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
       return res;
     }
 
-    auto normalize_itp_res = [&](StructuralRes& r, llvm::Type* ptr_ty) {
+    auto normalize_itp_res = [&](StructuralRes& r, const llvm::Value* node, llvm::Type* ptr_ty) {
       if (r.certainty != DomainCertainty::Proven) return;
-      unsigned ptr_bits = get_ptr_bits(ptr_ty);
+      unsigned ptr_bits = get_ptr_bits(node, ptr_ty);
       for (llvm::APInt& ap : r.values) {
         if (ap.getBitWidth() != ptr_bits) {
           ap = ap.zextOrTrunc(ptr_bits);
@@ -1078,11 +1084,11 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
 
     if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
       res = rec(itp->getOperand(0), depth + 1);
-      normalize_itp_res(res, itp->getType());
+      normalize_itp_res(res, cur, itp->getType());
     } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
       if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
         res = rec(ce->getOperand(0), depth + 1);
-        normalize_itp_res(res, ce->getType());
+        normalize_itp_res(res, cur, ce->getType());
       } else if (ce->getOpcode() == llvm::Instruction::ZExt) {
         res = rec(ce->getOperand(0), depth + 1);
         if (res.certainty == DomainCertainty::Proven && ce->getType()->isIntegerTy()) {
@@ -1145,14 +1151,24 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
           DomainCertainty cert = combine_and(la.certainty, rb.certainty);
           if (cert == DomainCertainty::Proven && !la.values.empty() && !rb.values.empty() &&
               (la.values.size() == 1 || rb.values.size() == 1) && la.values.size() * rb.values.size() <= max_targets) {
+            bool any_invalid = false;
             for (const llvm::APInt& x : la.values) {
               for (const llvm::APInt& y : rb.values) {
-                if (auto v = passes::eval_binary_op(opc, x, y)) {
+                if (auto v = ir::eval_binary_inst(*bo, x, y)) {
                   res.values.push_back(*v);
+                } else {
+                  any_invalid = true;
+                  break;
                 }
               }
+              if (any_invalid) break;
             }
-            res.certainty = DomainCertainty::Proven;
+            if (any_invalid) {
+              res.values.clear();
+              res.certainty = DomainCertainty::NotProven;
+            } else {
+              res.certainty = DomainCertainty::Proven;
+            }
           } else {
             res.certainty =
                 (cert == DomainCertainty::CycleAssumed) ? DomainCertainty::CycleAssumed : DomainCertainty::NotProven;
@@ -1167,19 +1183,30 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
         unsigned src_bits = ci_cast->getSrcTy()->getIntegerBitWidth();
         if (dst_bits > 0 && dst_bits <= kMaxEvalBits && src_bits > 0 && src_bits <= kMaxEvalBits) {
           StructuralRes sub = rec(ci_cast->getOperand(0), depth + 1);
+          bool any_invalid = false;
           for (const llvm::APInt& x : sub.values) {
             if (x.getBitWidth() == src_bits) {
-              if (auto v = passes::eval_cast_op(ci_cast->getOpcode(), x, dst_bits)) {
+              if (auto v = ir::eval_cast_inst(*ci_cast, x, dst_bits)) {
                 res.values.push_back(*v);
+              } else {
+                any_invalid = true;
+                break;
               }
             }
           }
-          res.certainty = sub.certainty;
+          if (any_invalid) {
+            res.values.clear();
+            res.certainty = DomainCertainty::NotProven;
+          } else {
+            res.certainty = sub.certainty;
+          }
         }
       }
     } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(cur)) {
-      if (opts.overlay && !li->isVolatile() && !li->isAtomic() && li->getPointerAddressSpace() == kTargetAS &&
-          li->getType()->isIntegerTy()) {
+      const llvm::Module* mod = get_module(cur);
+      const bool endian_ok = !mod || mod->getDataLayout().isLittleEndian();
+      if (opts.overlay && endian_ok && !li->isVolatile() && !li->isAtomic() &&
+          li->getPointerAddressSpace() == kTargetAS && li->getType()->isIntegerTy()) {
         unsigned bw = li->getType()->getIntegerBitWidth();
         if (bw == 32 || bw == 64) {
           StructuralRes ptrs = rec(li->getPointerOperand(), depth + 1);
@@ -1187,7 +1214,7 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
           for (const llvm::APInt& pva_ap : ptrs.values) {
             if (pva_ap.getActiveBits() <= 64) {
               VA pva = static_cast<VA>(pva_ap.getZExtValue());
-              if (!opts.may_alias_target_write || !opts.may_alias_target_write(pva, bw / 8)) {
+              if (opts.may_alias_target_write && !opts.may_alias_target_write(pva, bw / 8)) {
                 if (auto loaded = opts.overlay->read_const_uint(pva, bw / 8)) {
                   res.values.push_back(llvm::APInt(bw, *loaded));
                   continue;

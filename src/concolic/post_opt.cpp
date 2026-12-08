@@ -1,9 +1,8 @@
 #include "post_opt.hpp"
 
 #include <karyo/intrinsics.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
-
-#include "../passes/pass_utils.hpp"
 
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
@@ -126,7 +125,7 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   bool has_as1_mem = false;
   for (const auto& BB : *fn_) {
     for (const auto& I : BB) {
-      if (passes::get_mem_ptr_if_as(const_cast<llvm::Instruction*>(&I), kTargetAS)) {
+      if (ir::get_mem_ptr_if_as(const_cast<llvm::Instruction*>(&I), kTargetAS)) {
         has_as1_mem = true;
         break;
       }
@@ -355,13 +354,14 @@ bool ConcolicPostOptimizer::attach_provenance_stack_accesses() {
   auto* i8_ty = llvm::Type::getInt8Ty(*lctx_);
   auto* i64_ty = llvm::Type::getInt64Ty(*lctx_);
   const llvm::DataLayout& dl = mod_->getDataLayout();
+  const unsigned stk_ptr_bits = dl.getPointerSizeInBits(stk_alloca->getAddressSpace());
 
   auto is_stack_root = [&](llvm::Value* v, int64_t& out_const_off) -> bool {
     out_const_off = 0;
     auto* pti = llvm::dyn_cast_or_null<llvm::PtrToIntOperator>(v);
-    if (!pti) return false;
+    if (!ir::is_full_width_ptrtoint(pti, dl)) return false;
     llvm::Value* ptr = pti->getPointerOperand();
-    llvm::APInt ap_off = passes::gep_offset_apint(dl, ptr);
+    llvm::APInt ap_off = ir::gep_offset_apint(dl, ptr);
     llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, ap_off, /*AllowNonInbounds=*/true);
     if (base != stk_alloca) return false;
     out_const_off = ap_off.getSExtValue();
@@ -377,10 +377,11 @@ bool ConcolicPostOptimizer::attach_provenance_stack_accesses() {
       llvm::Value* cur = work.back();
       work.pop_back();
       if (!cur || !seen.insert(cur).second) continue;
+      if (cur == stk_alloca) return true;
       int64_t dummy_off = 0;
       if (is_stack_root(cur, dummy_off)) return true;
       if (cur->getType()->isIntegerTy() && cur->getType()->getIntegerBitWidth() <= 64) {
-        llvm::ConstantRange r = passes::compute_value_range_native(cur, dl, 6);
+        llvm::ConstantRange r = ir::compute_value_range_native(cur, dl, 6);
         if (!r.isEmptySet() && !r.isFullSet() && !r.isWrappedSet() && !r.getSignedMin().isNegative() &&
             r.getUnsignedMax().ule(stk_sz)) {
           continue;
@@ -428,6 +429,7 @@ bool ConcolicPostOptimizer::attach_provenance_stack_accesses() {
       return true;
     }
     if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v)) {
+      if (!ir::is_full_width_ptrtoint(pti, dl)) return false;
       llvm::Value* ptr = pti->getPointerOperand();
       if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ptr);
           gep && gep->getNumIndices() == 1 && gep->getSourceElementType()->isIntegerTy(8) &&
@@ -475,7 +477,8 @@ bool ConcolicPostOptimizer::attach_provenance_stack_accesses() {
     if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
       auto opc = ci->getOpcode();
       if ((opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt) &&
-          ci->getOperand(0)->getType()->isIntegerTy() && ci->getOperand(0)->getType()->getIntegerBitWidth() >= 32) {
+          ci->getOperand(0)->getType()->isIntegerTy() &&
+          ci->getOperand(0)->getType()->getIntegerBitWidth() >= stk_ptr_bits) {
         return self(ci->getOperand(0), active_phis, has_root, self, depth + 1);
       }
     }
@@ -494,7 +497,7 @@ bool ConcolicPostOptimizer::attach_provenance_stack_accesses() {
     if (is_stack_root(v, const_off)) {
       return llvm::ConstantInt::get(i64_ty, static_cast<uint64_t>(const_off));
     }
-    if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v)) {
+    if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v); ir::is_full_width_ptrtoint(pti, dl)) {
       if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(pti->getPointerOperand());
           gep && gep->getNumIndices() == 1 && gep->getSourceElementType()->isIntegerTy(8) &&
           gep->getPointerOperand()->stripPointerCasts() == stk_alloca) {
@@ -556,15 +559,15 @@ bool ConcolicPostOptimizer::attach_provenance_stack_accesses() {
   std::vector<llvm::Instruction*> mem_insts;
   for (auto& BB : *fn_) {
     for (auto& I : BB) {
-      if (passes::get_mem_ptr_if_as(&I, kTargetAS)) mem_insts.push_back(&I);
+      if (ir::get_mem_ptr_if_as(&I, kTargetAS)) mem_insts.push_back(&I);
     }
   }
 
   bool any_attached = false;
   for (llvm::Instruction* mi : mem_insts) {
-    llvm::Value* ptr_op = passes::get_mem_ptr_if_as(mi, kTargetAS);
+    llvm::Value* ptr_op = ir::get_mem_ptr_if_as(mi, kTargetAS);
     int64_t extra_const_off = 0;
-    llvm::Value* addr = passes::unwrap_target_int_offset(ptr_op, dl, extra_const_off);
+    llvm::Value* addr = ir::unwrap_target_int_offset(ptr_op, dl, extra_const_off);
     if (!addr) continue;
     llvm::DenseSet<llvm::PHINode*> active_phis;
     bool has_root = false;
@@ -619,7 +622,7 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
       return check_bounded_range(out_r, stk_size);
     }
     if (gep->getNumIndices() == 1 && gep->getSourceElementType()->isIntegerTy(8)) {
-      llvm::ConstantRange r = passes::compute_value_range_native(gep->getOperand(1), dl, 8);
+      llvm::ConstantRange r = ir::compute_value_range_native(gep->getOperand(1), dl, 8);
       if (r.isEmptySet() || r.isFullSet()) return false;
       if (r.getBitWidth() < idx_bits) {
         r = (ctx_.arch == Arch::X86) ? r.signExtend(idx_bits) : r.zeroExtend(idx_bits);
@@ -720,6 +723,7 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
           ptr_work.push_back(PtrWorkItem{bc, cur.is_const, cur.const_off, cur.range});
         }
       } else if (auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(u)) {
+        if (!ir::is_full_width_ptrtoint(pti, dl)) return;
         llvm::ConstantRange pti_r = cur.range;
         if (pti_r.getBitWidth() != ptr_bits_) {
           pti_r = pti_r.truncate(ptr_bits_);
@@ -858,7 +862,7 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
     return r;
   };
 
-  passes::CfgReachabilityCache cfg_reach;
+  ir::CfgReachabilityCache cfg_reach;
 
   while (!int_work.empty()) {
     auto [cur_i, cur_r] = std::move(int_work.back());
@@ -877,13 +881,13 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
           unsigned bw = cur_r->getBitWidth();
           if (bo->getOpcode() == llvm::Instruction::Add) {
             llvm::Value* other = (bo->getOperand(0) == cur_i) ? bo->getOperand(1) : bo->getOperand(0);
-            llvm::ConstantRange orng = passes::compute_value_range_native(other, dl, 8);
+            llvm::ConstantRange orng = ir::compute_value_range_native(other, dl, 8);
             if (!orng.isEmptySet() && !orng.isFullSet()) {
               if (orng.getBitWidth() != bw) orng = orng.sextOrTrunc(bw);
               out_r = try_bounded_range(cur_r->add(orng));
             }
           } else if (bo->getOpcode() == llvm::Instruction::Sub && bo->getOperand(0) == cur_i) {
-            llvm::ConstantRange orng = passes::compute_value_range_native(bo->getOperand(1), dl, 8);
+            llvm::ConstantRange orng = ir::compute_value_range_native(bo->getOperand(1), dl, 8);
             if (!orng.isEmptySet() && !orng.isFullSet()) {
               if (orng.getBitWidth() != bw) orng = orng.sextOrTrunc(bw);
               out_r = try_bounded_range(cur_r->sub(orng));

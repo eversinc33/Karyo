@@ -1,8 +1,8 @@
 #include "z3_internal.hpp"
-#include "../passes/pass_utils.hpp"
 
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
@@ -61,7 +61,7 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
   }
   if (all_sites.empty()) return {};
 
-  const passes::TargetWriteSummary target_writes = passes::TargetWriteSummary::collect(F, arch);
+  const ir::TargetWriteSummary target_writes = ir::TargetWriteSummary::collect(F, arch);
   FiniteDomainOptions fd_opts;
   fd_opts.strict_01 = true;
   fd_opts.max_leaves = 14;

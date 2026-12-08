@@ -479,3 +479,41 @@ def test_live_repo_archives_have_zero_upward_symbol_deps() -> None:
 
     assert not violations, "Cross-layer symbol leaks:\n" + "\n".join(violations)
 
+
+def test_check_tree_rejects_promoted_structural_violations(tmp_path: Path) -> None:
+    cases = [
+        (
+            "dup_eval_switch",
+            "src/z3/foo.cpp",
+            "void f(unsigned opc) { switch (opc) { case llvm::Instruction::SDiv: break; } }\n",
+            "duplicate LLVM IR op evaluator switch",
+        ),
+        (
+            "cross_layer_include",
+            "src/z3/foo.cpp",
+            '#include "../passes/cfg_rewrite.hpp"\n',
+            "forbidden cross-layer include from src/passes/",
+        ),
+        (
+            "upward_ir_analysis_include",
+            "src/ir_semantics.cpp",
+            "#include <karyo/z3_engine.hpp>\n",
+            "forbidden upward include in read-only IR analysis layer",
+        ),
+        (
+            "cfg_undef_fabrication",
+            "src/passes/cfg_rewrite.cpp",
+            "void g(llvm::Type* t) { (void)llvm::UndefValue::get(t); }\n",
+            "silent UndefValue fabrication in CFG/PHI rewriter",
+        ),
+    ]
+    for name, rel, body, expected_msg in cases:
+        repo = _repo(tmp_path / name)
+        fpath = repo / rel
+        fpath.parent.mkdir(parents=True, exist_ok=True)
+        fpath.write_text(body)
+        res = _check(repo, "check-tree", str(repo))
+        assert res.returncode == 1, name
+        assert expected_msg in res.stderr
+
+

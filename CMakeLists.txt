@@ -102,6 +102,7 @@ target_link_libraries(karyo_base
 karyo_configure_lib(karyo_base)
 
 add_library(karyo_ir_analysis STATIC
+  src/ir_semantics.cpp
   src/finite_domain.cpp
 )
 target_link_libraries(karyo_ir_analysis
@@ -139,6 +140,7 @@ add_library(karyo_passes STATIC
   src/passes/scalarize_allocas.cpp
   src/passes/ir_cleanup_passes.cpp
   src/passes/indirect_branch_pass.cpp
+  src/passes/cfg_rewrite.cpp
   src/ir_verbs.cpp
   src/cobra_mba.cpp
 )

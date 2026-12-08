@@ -3,6 +3,8 @@
 #include <karyo/llvm_passes.hpp>
 #include <karyo/z3_engine.hpp>
 
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -73,6 +75,25 @@ uint32_t simplify_mba_cobra(llvm::Module& mod, bool verify_z3, uint32_t max_vars
 
 uint32_t fold_opaque_predicates(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint32_t timeout_ms) {
   return Z3Engine::fold_opaque_predicates(mod, arch, overlay, timeout_ms);
+}
+
+bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, llvm::IRBuilderBase& B) {
+  if (auto* ld = llvm::dyn_cast_or_null<llvm::LoadInst>(mem_inst)) {
+    auto* nld = B.CreateAlignedLoad(ld->getType(), new_ptr, ld->getAlign(), ld->isVolatile());
+    nld->setOrdering(ld->getOrdering());
+    nld->setSyncScopeID(ld->getSyncScopeID());
+    nld->copyMetadata(*ld);
+    ld->replaceAllUsesWith(nld);
+    return true;
+  }
+  if (auto* st = llvm::dyn_cast_or_null<llvm::StoreInst>(mem_inst)) {
+    auto* nst = B.CreateAlignedStore(st->getValueOperand(), new_ptr, st->getAlign(), st->isVolatile());
+    nst->setOrdering(st->getOrdering());
+    nst->setSyncScopeID(st->getSyncScopeID());
+    nst->copyMetadata(*st);
+    return true;
+  }
+  return false;
 }
 
 }  // namespace passes

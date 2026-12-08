@@ -16,6 +16,7 @@
 #include <vector>
 
 namespace llvm {
+class IRBuilderBase;
 class SwitchInst;
 }  // namespace llvm
 
@@ -108,8 +109,12 @@ bool prune_switch_default(llvm::SwitchInst* sw, std::optional<llvm::APInt> fallb
 uint32_t prune_covered_switches(llvm::Module& mod);
 
 /// Rewrites constant-folded `call inttoptr (<VA> to ptr)(...)` calls into named `@sub_<va>`
-/// calls and records them in `!karyo.extern_syms`.
+/// calls and records them in `!karyo.extern_syms`. If `va_ranges` is non-empty, restricts to those ranges.
 uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::pair<VA, VA>>& va_ranges = {});
+
+/// Clones a `LoadInst` or `StoreInst` targeting `new_ptr`, preserving alignment, atomicity,
+/// volatility, and metadata (and replacing uses for loads).
+bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, llvm::IRBuilderBase& B);
 
 }  // namespace passes
 
