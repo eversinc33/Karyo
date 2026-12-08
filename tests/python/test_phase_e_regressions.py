@@ -435,14 +435,16 @@ entry:
 
 
 def test_concolic_custom_opt_pipeline(tmp_path):
-    """ConcolicConfig.opt_pipeline overrides the Round-3 O3 pass pipeline cleanly."""
+    """ConcolicConfig.post_opt.pipeline overrides the Round-3 O3 pass pipeline cleanly."""
     # mov rax, rcx; add rax, rdx; ret
     code = bytes.fromhex("48 89 c8 48 01 d0 c3")
     proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code, tmp_path / "opt_pipe_ws")
     cfg = karyo.ConcolicConfig(
         entry_va=0x140001000,
         num_args=2,
-        opt_pipeline="cleanup_split_phis,function(early-cse,instcombine<max-iterations=4>,adce,simplifycfg)",
+        post_opt=karyo.ConcolicPostOptSpec(
+            pipeline="cleanup_split_phis,function(early-cse,instcombine<max-iterations=4>,adce,simplifycfg)",
+        ),
     )
     res = proj.explore_concolic(cfg)
     ok, err = res.ir.verify()
@@ -451,7 +453,7 @@ def test_concolic_custom_opt_pipeline(tmp_path):
 
 
 def test_concolic_diagnostics_regs_only_hash_regs_and_no_callback_cycle(tmp_path):
-    """Verify JumpIndirectSiteInfo diagnostics, opt_level='regs_only', hash_regs_in_ranges, and callback cleanup."""
+    """Verify JumpIndirectSiteInfo diagnostics, post_opt.level='regs_only', hash_regs_in_ranges, and callback preservation."""
     # Indirect jump to symbolic rcx: jmp rcx (FF E1)
     code = bytes.fromhex("ff e1")
     proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code, tmp_path / "diag_ws")
@@ -465,7 +467,7 @@ def test_concolic_diagnostics_regs_only_hash_regs_and_no_callback_cycle(tmp_path
     cfg = karyo.ConcolicConfig(
         entry_va=0x140001000,
         num_args=1,
-        opt_level="regs_only",
+        post_opt=karyo.ConcolicPostOptSpec(level="regs_only"),
         node_key=karyo.NodeKeySpec(
             hash_regs_in_ranges=[(0x140001000, 0x140002000)],
             custom_key_fn=key_fn,
@@ -959,7 +961,7 @@ def test_site_targets_closing_loop_backedge_stays_open_for_exit(tmp_path):
         func_name="cycle_loop_fn",
         num_args=1,
         symbolic_regs=["RCX"],
-        resolve_indirect_finite_domain=False,
+        indirect=karyo.ConcolicIndirectSpec(finite_domain=False),
         node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001100)]),
     )
 

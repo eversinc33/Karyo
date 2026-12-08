@@ -127,6 +127,17 @@ def module_from_bitcode(*args) -> object:
 def module_from_ir(*args) -> object:
     """Parse LLVM module from textual IR."""
 
+def module_from_ir_like(*args) -> object:
+    """
+    Parse textual IR preserving arch, entry_va, and image_bounds from an existing module.
+    """
+
+def module_image_bounds(*args) -> object:
+    """Return (image_base, image_end) of LLVM module."""
+
+def module_external_call_targets(*args) -> object:
+    """Return sorted unique target VAs called by module functions."""
+
 def module_metrics(*args) -> object:
     """Get IR complexity metrics."""
 

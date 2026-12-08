@@ -675,9 +675,8 @@ def test_vm_tvm_driverentry_devirtualization(tmp_path: Path) -> None:
             callee_effects=callee_effects,
             stack_out_param_sync_bytes=16,
         ),
-        max_nodes=50000,
-        max_node_revisits=16,
-        run_cobra_mba=True,
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=50000, max_node_revisits=16),
+        post_opt=karyo.ConcolicPostOptSpec(run_cobra_mba=True),
         fork_on_setcc=True,
     )
 

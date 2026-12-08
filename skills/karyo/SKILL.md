@@ -143,6 +143,7 @@ with proj.experiment("structured_ir_fold") as exp:
             # Predicates: `ins.is_karyo_indirect_br()` (matches both `indirectbr` and `@karyo.jump_indirect`)
             if ins.opcode == "load" and ins.addrspace == 1 and ins.bitwidth == 8:
                 # Safe SSA/addrspace-checked single-op verbs & graph queries (re-read `ir.blocks`/`ir.graph()` after mutating):
+                #   ir.image_bounds / ir.external_call_targets / ir.extern_symbols
                 #   ir.def_of(val) / ir.users_of(ins) / ir.dominates(a, b) / ir.sccs()
                 #   ir.eval_boolean_cone(ins, strict_01=True)
                 #   ir.fold_load_const(ins, 0x41)
@@ -208,10 +209,30 @@ with proj.experiment("concolic_devirt") as exp:
     cfg = karyo.ConcolicConfig(
         entry_va=fn.va,
         initial_reg_policy="symbolic",  # or "zero" (non-arg GPRs default to symbolic `@karyo.intrinsic.entry_reg`)
-        writable_image="file",          # or "unknown" (treats non-Constant writable image sections as symbolic)
-        max_node_splits=64,
-        max_concrete_loop_iters=2048,   # unrolls concrete init/relocation loops > 64 iterations cleanly (even outside dispatcher_ranges)
-        arenas=[karyo.MemoryArena("vmctx", ctx_va - 0x100, 0x700)],
+        memory=karyo.ConcolicMemorySpec(
+            writable_image="file",          # or "unknown" (treats non-Constant writable image sections as symbolic)
+            symbolic_store_invalidates_writable=False,
+            symbolic_store_invalidates_stack=True,  # narrows bounded/two-val stack writes; set False for VMs with predicated dummy stack stores
+            arenas=[karyo.MemoryArena("vmctx", ctx_va - 0x100, 0x700)],
+        ),
+        budgets=karyo.ConcolicBudgetSpec(
+            max_nodes=25000,
+            max_node_revisits=16,
+            max_node_splits=64,
+            max_concrete_loop_iters=2048,   # unrolls concrete init/relocation loops > 64 iterations cleanly (even outside dispatcher_ranges)
+        ),
+        indirect=karyo.ConcolicIndirectSpec(
+            finite_domain=True,             # fast static FiniteDomain indirect-target expansion
+            max_rounds=128,
+            use_z3=False,                   # opt-in Z3 SMT indirect-target enumeration (z3_timeout_ms=1500, z3_max_blocks=128)
+            recover_rsp_on_resume=True,     # fast-clone RSP recovery for pending sites on resume
+        ),
+        post_opt=karyo.ConcolicPostOptSpec(
+            level="full",                   # "full" (default) | "regs_only" (promote %karyo_regs only) | "none"
+            pipeline="",                    # customizes Round 3 LLVM pipeline when level="full"
+            run_cobra_mba=False,
+            attach_dynamic_arena_accesses=True,  # re-home dynamic arena-derived addrspace(1) accesses onto arena allocas in post-opt
+        ),
         node_key=karyo.NodeKeySpec(
             vpc_expr=karyo.StateExpr.mem(ctx_va + vip_off, 8),  # or `StateExpr.reg_mem("rbp", 0x10, 8)` / `hash_regs_in_ranges=[(vm_lo, vm_hi)]`
             track_rsp_in_ranges=[(vm_lo, vm_hi)],
@@ -219,14 +240,6 @@ with proj.experiment("concolic_devirt") as exp:
             dispatcher_ranges=[(a - 0x500, a + 0xC00) for a in cmpxchg_vas],
             dispatcher_stack_value_ranges=[(vm_lo, text_end), (0x80000, text_end - proj.image_base)],
         ),
-        # opt_level="full" (default) | "regs_only" (promote %karyo_regs only) | "none"; opt_pipeline customizes Round 3
-        # (legacy bool shims `optimize`, `symbolic_non_arg_regs`, `writable_image_unknown` are removed)
-        # Explicit exploration, call-boundary & memory policy flags (no hidden fallbacks):
-        #   resolve_indirect_finite_domain=True  (fast static FiniteDomain indirect-target expansion; max_indirect_resolve_rounds=128)
-        #   resolve_indirect_z3=False            (opt-in Z3 SMT indirect-target enumeration; z3_indirect_timeout_ms=1500, z3_indirect_max_blocks=128)
-        #   recover_rsp_on_resume=True           (fast-clone RSP recovery for pending sites on resume)
-        #   symbolic_store_invalidates_stack=True (narrows bounded/two-val stack writes; set False for VMs with predicated dummy stack stores)
-        #   attach_dynamic_arena_accesses=True   (re-home dynamic arena-derived addrspace(1) accesses onto arena allocas in post-opt)
         call_boundary=karyo.CallBoundarySpec(
             entry_end_va=fn_end_va,
             internal_ranges=[(vm_lo, vm_hi)],   # most-specific range wins over external_ranges

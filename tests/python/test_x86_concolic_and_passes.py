@@ -8,7 +8,17 @@ from pathlib import Path
 import pytest
 
 import karyo
-from karyo import CallBoundarySpec, CallEffect, ConcolicConfig, NodeKeySpec, passes
+from karyo import (
+    CallBoundarySpec,
+    CallEffect,
+    ConcolicBudgetSpec,
+    ConcolicConfig,
+    ConcolicIndirectSpec,
+    ConcolicMemorySpec,
+    ConcolicPostOptSpec,
+    NodeKeySpec,
+    passes,
+)
 from test_extracted_vm_regressions import _build_pe32_three_sections
 from test_patcher_and_abi_hardening import _build_pe32_with_reloc
 
@@ -62,7 +72,7 @@ def test_localize_stack_frame_reuses_compacted_cstack_frame(tmp_path: Path) -> N
         entry_va=0x401000,
         func_name="test_fn",
         symbolic_caller_stack_args=1,
-        attach_dynamic_arena_accesses=True,
+        post_opt=ConcolicPostOptSpec(attach_dynamic_arena_accesses=True),
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x401000, 0x401080)],
             callee_effects={0x401100: CallEffect(symbol_name="ext_fill", arity=1)},
@@ -324,7 +334,7 @@ def test_call_stack_keying_avoids_false_loop_in_stack_pushing_helper(tmp_path: P
         entry_va=0x401000,
         func_name="five_helper_calls",
         symbolic_caller_stack_args=1,
-        max_node_splits=1,
+        budgets=ConcolicBudgetSpec(max_node_splits=1),
         call_boundary=CallBoundarySpec(
             entry_end_va=0x401060,
             internal_ranges=[(0x401000, 0x401060), (0x401100, 0x401140)],
@@ -439,8 +449,8 @@ def test_resolved_external_indirect_call_resumes_when_esp_widened(tmp_path: Path
         entry_va=0x401000,
         func_name="widened_ind_call",
         symbolic_regs=["ecx"],
-        max_node_splits=0,
-        resolve_indirect_z3=True,
+        budgets=ConcolicBudgetSpec(max_node_splits=0),
+        indirect=ConcolicIndirectSpec(use_z3=True),
         call_boundary=CallBoundarySpec(
             entry_end_va=0x401080,
             internal_ranges=[(0x401000, 0x401080)],
@@ -495,8 +505,8 @@ def test_mba_simplify_folds_parity_opaque_predicates_without_z3(tmp_path: Path) 
         entry_va=0x401000,
         func_name="parity_fn",
         symbolic_caller_stack_args=1,
-        writable_image="unknown",
-        opt_pipeline="mba_simplify,instcombine,simplifycfg,dce",
+        memory=ConcolicMemorySpec(writable_image="unknown"),
+        post_opt=ConcolicPostOptSpec(pipeline="mba_simplify,instcombine,simplifycfg,dce"),
         call_boundary=CallBoundarySpec(internal_ranges=[(0x401000, 0x401080)]),
     )
     res = proj.explore_concolic(cfg)
@@ -538,8 +548,8 @@ def test_dead_alloca_pass_eliminates_closed_cycle_chaff_preserves_live(tmp_path:
         entry_va=0x401000,
         func_name="chaff_vs_live",
         symbolic_caller_stack_args=1,
-        arenas=[karyo.MemoryArena("chaff_bank", 0x403000, 0x30)],
-        attach_dynamic_arena_accesses=True,
+        memory=ConcolicMemorySpec(arenas=[karyo.MemoryArena("chaff_bank", 0x403000, 0x30)]),
+        post_opt=ConcolicPostOptSpec(attach_dynamic_arena_accesses=True),
         call_boundary=CallBoundarySpec(internal_ranges=[(0x401000, 0x401080)]),
     )
     res = proj.explore_concolic(cfg)
@@ -593,7 +603,7 @@ def test_summarize_function_follows_tail_jmp_for_stdcall_pop(tmp_path: Path) -> 
     cfg = ConcolicConfig(
         entry_va=0x401000,
         func_name="caller_fn",
-        opt_pipeline="default<O2>",
+        post_opt=ConcolicPostOptSpec(pipeline="default<O2>"),
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x401000, 0x401040)],
             external_ranges=[(0x401500, 0x401560)],
@@ -648,9 +658,11 @@ def test_attach_dynamic_arena_handles_negative_base_bias(tmp_path: Path) -> None
         entry_va=0x401000,
         func_name="neg_bias_fn",
         symbolic_caller_stack_args=1,
-        arenas=[karyo.MemoryArena("shifted_buf", 0x403030, 0x40)],
-        attach_dynamic_arena_accesses=True,
-        opt_pipeline="default<O2>",
+        memory=ConcolicMemorySpec(arenas=[karyo.MemoryArena("shifted_buf", 0x403030, 0x40)]),
+        post_opt=ConcolicPostOptSpec(
+            pipeline="default<O2>",
+            attach_dynamic_arena_accesses=True,
+        ),
         call_boundary=CallBoundarySpec(internal_ranges=[(0x401000, 0x401060)]),
     )
     res = proj.explore_concolic(cfg)

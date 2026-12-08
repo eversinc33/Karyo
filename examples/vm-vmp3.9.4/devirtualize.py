@@ -94,8 +94,8 @@ def build_concolic_config(
             internal_ranges=internal_ranges,
             external_ranges=native_ranges,
         ),
-        max_nodes=50000,
-        opt_pipeline=opt_pipeline,
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=50000),
+        post_opt=karyo.ConcolicPostOptSpec(pipeline=opt_pipeline),
     )
 
 

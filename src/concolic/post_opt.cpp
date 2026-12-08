@@ -57,8 +57,9 @@ llvm::AllocaInst* ConcolicPostOptimizer::live_arena_alloca(size_t idx) const {
   return (ai && ai->getParent()) ? ai : nullptr;
 }
 
-void ConcolicPostOptimizer::run_regs_only() {
-  if (!fn_ || fn_->empty()) return;
+PostOptResult ConcolicPostOptimizer::run_regs_only() {
+  result_ = PostOptResult{};
+  if (!fn_ || fn_->empty()) return std::move(result_);
   auto* keep_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(*lctx_), {llvm::PointerType::get(*lctx_, 0)}, false);
   auto keep_fn = mod_->getOrInsertFunction(intrinsics::kSymKeepArena, keep_ty);
   std::vector<llvm::WeakVH> anchors;
@@ -77,10 +78,12 @@ void ConcolicPostOptimizer::run_regs_only() {
   if (auto* kf = mod_->getFunction(intrinsics::kSymKeepArena); kf && kf->use_empty()) {
     kf->eraseFromParent();
   }
+  return std::move(result_);
 }
 
-void ConcolicPostOptimizer::run_full() {
-  if (!fn_ || fn_->empty()) return;
+PostOptResult ConcolicPostOptimizer::run_full() {
+  result_ = PostOptResult{};
+  if (!fn_ || fn_->empty()) return std::move(result_);
 
   // Build a constant-folding overlay view where PE IAT slots are Volatile so data loads
   // from `[__imp_Foo]` are never folded into synthetic stub addresses.
@@ -243,6 +246,7 @@ void ConcolicPostOptimizer::run_full() {
       mod_->eraseNamedMetadata(nmd);
     }
   }
+  return std::move(result_);
 }
 
 void ConcolicPostOptimizer::remap_ext_stack_helpers_and_frame() {
@@ -287,7 +291,7 @@ void ConcolicPostOptimizer::remap_ext_stack_helpers_and_frame() {
           ptr = st->getPointerOperand();
         }
         if (ptr && references_synth_stack(ptr, references_synth_stack, 0)) {
-          ctx_.unresolved_sites.push_back(
+          result_.unresolved_sites.push_back(
               ConcolicUnresolvedSite{ctx_.opts.entry_va, 0, "unpromoted_synthetic_stack_access"});
           reported_unpromoted_stack = true;
           break;
@@ -1149,6 +1153,10 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       if (auto* itp = llvm::dyn_cast<llvm::Instruction>(callee)) {
         maybe_dead_ptrs.push_back(itp);
       }
+      if (!eff.symbol_name.starts_with(intrinsics::kSymIatPrefix) &&
+          !eff.symbol_name.starts_with(intrinsics::kSymVaPrefix)) {
+        result_.auto_bound_syms[eff.symbol_name] = target;
+      }
       changed = true;
     }
   }
@@ -1171,7 +1179,7 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
         }
       }
     }
-    ctx_.resolved_sentinel_sites.insert(candidate_sentinel_sites.begin(), candidate_sentinel_sites.end());
+    result_.resolved_sentinel_sites.insert(candidate_sentinel_sites.begin(), candidate_sentinel_sites.end());
   }
   if (auto* jfn = mod_->getFunction(intrinsics::kJumpIndirect); jfn && jfn->use_empty()) {
     jfn->eraseFromParent();
@@ -1179,11 +1187,15 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
   for (llvm::Instruction* p : maybe_dead_ptrs) {
     if (p && p->use_empty()) p->eraseFromParent();
   }
-  if (!ctx_.auto_bound_syms.empty()) {
+  if (!ctx_.existing_bound_syms.empty() || !result_.auto_bound_syms.empty()) {
+    std::unordered_map<std::string, VA> merged_syms = ctx_.existing_bound_syms;
+    for (const auto& [sym, va] : result_.auto_bound_syms) {
+      merged_syms[sym] = va;
+    }
     auto* nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdExternSyms);
     nmd->clearOperands();
     auto* i64_ty = llvm::Type::getInt64Ty(*lctx_);
-    for (const auto& [sym, va] : ctx_.auto_bound_syms) {
+    for (const auto& [sym, va] : merged_syms) {
       llvm::Metadata* ops[2] = {llvm::MDString::get(*lctx_, sym),
                                 llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, va))};
       nmd->addOperand(llvm::MDNode::get(*lctx_, ops));

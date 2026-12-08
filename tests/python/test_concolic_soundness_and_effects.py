@@ -90,8 +90,7 @@ def test_concrete_loop_exceeding_64_iters_completes_without_tieback(tmp_path: Pa
     cfg = karyo.ConcolicConfig(
         entry_va=0x140001000,
         node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001100)]),
-        max_node_splits=64,
-        max_concrete_loop_iters=512,
+        budgets=karyo.ConcolicBudgetSpec(max_node_splits=64, max_concrete_loop_iters=512),
     )
     res = proj.explore_concolic(cfg)
     ok, err = res.ir.verify()
@@ -192,7 +191,7 @@ def test_call_effect_and_auto_resolved_custom_symbols_in_pe_patcher(tmp_path: Pa
 
     cfg = karyo.ConcolicConfig(
         entry_va=0x140001000,
-        arenas=[karyo.MemoryArena("vmctx", 0x140003000, 0x100)],
+        memory=karyo.ConcolicMemorySpec(arenas=[karyo.MemoryArena("vmctx", 0x140003000, 0x100)]),
         call_boundary=karyo.CallBoundarySpec(
             entry_end_va=0x140001080,
             custom_call_fn=on_call,
@@ -323,7 +322,12 @@ def test_xmm_16byte_movups_preserves_partial_concrete_slot(tmp_path: Path) -> No
 
     proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, bytes(buf), tmp_path / "xmm_partial_ws")
     # Even with optimize=False (zero Z3/clone passes), `mov rax, [rsp+0x28]` must be concrete online!
-    res_raw = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, opt_level="none"))
+    res_raw = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            post_opt=karyo.ConcolicPostOptSpec(level="none"),
+        )
+    )
     assert res_raw.vm_exits == 1
     assert res_raw.unresolved_sites == ()
     assert res_raw.nodes_emitted == 2
@@ -588,7 +592,7 @@ def test_cap_leaf_unexplored_is_noreturn_unreachable_and_rejected_by_codegen(tmp
     cfg = karyo.ConcolicConfig(
         entry_va=0x140001000,
         num_args=1,
-        max_node_revisits=0,
+        budgets=karyo.ConcolicBudgetSpec(max_node_revisits=0),
     )
     res = proj.explore_concolic(cfg)
     ok, err = res.ir.verify()
@@ -642,7 +646,11 @@ def test_max_nodes_truncation_records_all_dropped_nodes_and_seals_with_unexplore
     pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x200))
     proj = karyo.create(pe_path, tmp_path / "max_nodes_ws")
 
-    cfg_trunc = karyo.ConcolicConfig(entry_va=0x140001000, num_args=1, max_nodes=1)
+    cfg_trunc = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        num_args=1,
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=1),
+    )
     res_trunc = proj.explore_concolic(cfg_trunc)
     ok, err = res_trunc.ir.verify()
     assert ok, err
@@ -669,7 +677,7 @@ def test_max_nodes_truncation_records_all_dropped_nodes_and_seals_with_unexplore
     cfg_full = karyo.ConcolicConfig(
         entry_va=0x140001000,
         num_args=1,
-        max_nodes=16,
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=16),
     )
     res_full = res_trunc.resume(config=cfg_full)
     ok2, err2 = res_full.ir.verify()
@@ -855,7 +863,7 @@ def test_external_call_pointer_clobber_invalidates_promoted_arena_ir(tmp_path: P
 
     cfg1 = karyo.ConcolicConfig(
         entry_va=0x140001000,
-        arenas=[karyo.MemoryArena("vmctx", 0x140003000, 0x100)],
+        memory=karyo.ConcolicMemorySpec(arenas=[karyo.MemoryArena("vmctx", 0x140003000, 0x100)]),
         call_boundary=karyo.CallBoundarySpec(
             entry_end_va=0x140001080,
             custom_call_fn=on_call_1,
@@ -903,7 +911,7 @@ def test_external_call_pointer_clobber_invalidates_promoted_arena_ir(tmp_path: P
     cfg2 = karyo.ConcolicConfig(
         entry_va=0x140001000,
         num_args=1,
-        arenas=[karyo.MemoryArena("vmctx", 0x140003000, 0x100)],
+        memory=karyo.ConcolicMemorySpec(arenas=[karyo.MemoryArena("vmctx", 0x140003000, 0x100)]),
     )
     res2 = proj2.explore_concolic(cfg2)
     ok, err = res2.ir.verify()
@@ -1295,7 +1303,7 @@ def test_func_summary_writes_global_memory_invalidates_data(tmp_path: Path) -> N
     # initial bytes (0x55555555 at 0x140003048) must also be invalidated across the call.
     cfg_strict = karyo.ConcolicConfig(
         entry_va=0x140001000,
-        symbolic_store_invalidates_writable=True,
+        memory=karyo.ConcolicMemorySpec(symbolic_store_invalidates_writable=True),
         call_boundary=karyo.CallBoundarySpec(
             entry_end_va=0x140001080,
             external_ranges=[(0x140001100, 0x140001200)],
@@ -2153,7 +2161,7 @@ def test_x86_iat_load_indirect_call_and_vm_ret_transfer(tmp_path: Path) -> None:
             entry_va=fva,
             func_name=label,
             num_args=2,
-            max_nodes=64,
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=64),
         )
         res = proj.explore_concolic(cfg)
         ok, err = res.ir.verify()
@@ -2217,8 +2225,7 @@ def test_concrete_loop_outside_dispatcher_ranges_unrolls_and_resolves_table(tmp_
     # Crucially: NO dispatcher_ranges set!
     cfg = karyo.ConcolicConfig(
         entry_va=code_va,
-        max_node_splits=16,
-        max_concrete_loop_iters=512,
+        budgets=karyo.ConcolicBudgetSpec(max_node_splits=16, max_concrete_loop_iters=512),
     )
     res = proj.explore_concolic(cfg, overlay=ov)
     ok, err = res.ir.verify()
@@ -2243,7 +2250,10 @@ def test_concrete_loop_outside_dispatcher_ranges_unrolls_and_resolves_table(tmp_
     )
     proj_sym = karyo.from_raw_code("x86_64", image_base, code_va, sym_loop, tmp_path / "sym_loop_ws")
     res_sym = proj_sym.explore_concolic(
-        karyo.ConcolicConfig(entry_va=code_va, max_node_splits=16, max_concrete_loop_iters=512)
+        karyo.ConcolicConfig(
+            entry_va=code_va,
+            budgets=karyo.ConcolicBudgetSpec(max_node_splits=16, max_concrete_loop_iters=512),
+        )
     )
     ok_s, err_s = res_sym.ir.verify()
     assert ok_s, f"Symbolic loop IR verify failed: {err_s}\n{res_sym.ir.text}"
@@ -2441,7 +2451,11 @@ def test_explicit_stack_invalidation_and_indirect_resolution_flags(tmp_path: Pat
 
     # Default (sound): unbounded stack write invalidates [rsp+0x20], leaving jmp symbolic.
     res_sound = proj.explore_concolic(
-        karyo.ConcolicConfig(entry_va=0x140001000, num_args=2, symbolic_store_invalidates_stack=True)
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=2,
+            memory=karyo.ConcolicMemorySpec(symbolic_store_invalidates_stack=True),
+        )
     )
     assert res_sound.ir.verify()[0]
     assert len(res_sound.jump_indirect_sites) == 1
@@ -2451,8 +2465,8 @@ def test_explicit_stack_invalidation_and_indirect_resolution_flags(tmp_path: Pat
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=2,
-            symbolic_store_invalidates_stack=False,
-            attach_dynamic_arena_accesses=False,
+            memory=karyo.ConcolicMemorySpec(symbolic_store_invalidates_stack=False),
+            post_opt=karyo.ConcolicPostOptSpec(attach_dynamic_arena_accesses=False),
         )
     )
     assert res_preserve.ir.verify()[0]
@@ -2497,8 +2511,8 @@ def test_explicit_stack_invalidation_and_indirect_resolution_flags(tmp_path: Pat
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=2,
-            resolve_indirect_finite_domain=False,
-            opt_level="none",
+            indirect=karyo.ConcolicIndirectSpec(finite_domain=False),
+            post_opt=karyo.ConcolicPostOptSpec(level="none"),
         )
     )
     assert res_no_fd.ir.verify()[0]
@@ -2508,9 +2522,8 @@ def test_explicit_stack_invalidation_and_indirect_resolution_flags(tmp_path: Pat
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=2,
-            resolve_indirect_finite_domain=True,
-            max_indirect_resolve_rounds=0,
-            opt_level="none",
+            indirect=karyo.ConcolicIndirectSpec(finite_domain=True, max_rounds=0),
+            post_opt=karyo.ConcolicPostOptSpec(level="none"),
         )
     )
     assert res_zero_rounds.ir.verify()[0]
@@ -2520,8 +2533,7 @@ def test_explicit_stack_invalidation_and_indirect_resolution_flags(tmp_path: Pat
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=2,
-            resolve_indirect_finite_domain=True,
-            max_indirect_resolve_rounds=1,
+            indirect=karyo.ConcolicIndirectSpec(finite_domain=True, max_rounds=1),
         )
     )
     assert res_fd.ir.verify()[0]
@@ -2567,7 +2579,7 @@ def test_explicit_stack_invalidation_and_indirect_resolution_flags(tmp_path: Pat
         config=karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
-            recover_rsp_on_resume=False,
+            indirect=karyo.ConcolicIndirectSpec(recover_rsp_on_resume=False),
             call_boundary=karyo.CallBoundarySpec(speculative_indirect_tail_calls=False),
         ),
         site_targets={res_nospec.jump_indirect_sites[0].site_id: [0x140001100]},
@@ -2643,9 +2655,8 @@ def test_widened_loop_preserves_expanded_indirect_backedge(tmp_path: Path) -> No
         entry_va=0x140001000,
         func_name="widened_loop",
         num_args=1,
-        max_concrete_loop_iters=0,
-        max_node_splits=0,
-        resolve_indirect_finite_domain=False,
+        budgets=karyo.ConcolicBudgetSpec(max_concrete_loop_iters=0, max_node_splits=0),
+        indirect=karyo.ConcolicIndirectSpec(finite_domain=False),
     )
 
     def harvest_targets(ir_mod: karyo.IRModule) -> list[int]:
@@ -2762,9 +2773,8 @@ def test_widened_ancestor_reuses_orphaned_expanded_successor(tmp_path: Path) -> 
         entry_va=0x140001000,
         func_name="widened_ancestor_fn",
         num_args=1,
-        max_concrete_loop_iters=0,
-        max_node_splits=4,
-        resolve_indirect_finite_domain=False,
+        budgets=karyo.ConcolicBudgetSpec(max_concrete_loop_iters=0, max_node_splits=4),
+        indirect=karyo.ConcolicIndirectSpec(finite_domain=False),
     )
 
     res0 = proj.explore_concolic(cfg)
@@ -2813,7 +2823,7 @@ def test_concolic_resume_prune_dead_sites_peels_branch_and_respects_site_targets
     cfg = karyo.ConcolicConfig(
         entry_va=0x140001000,
         num_args=3,
-        resolve_indirect_finite_domain=False,
+        indirect=karyo.ConcolicIndirectSpec(finite_domain=False),
         call_boundary=karyo.CallBoundarySpec(speculative_indirect_tail_calls=False),
     )
     res1 = proj.explore_concolic(cfg)

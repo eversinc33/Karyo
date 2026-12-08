@@ -169,7 +169,9 @@ def main() -> None:
             initial_regs={"RBP": ctx1},
             # The VM context pool has two slots, 0x1A0 apart. The dispatcher's rbp selects the
             # live slot, so promote both and key VIP/rolling-key loads off rbp.
-            arenas=[karyo.MemoryArena("vmctx", ctx0 - 0x100, (ctx1 - ctx0) + 0x700)],
+            memory=karyo.ConcolicMemorySpec(
+                arenas=[karyo.MemoryArena("vmctx", ctx0 - 0x100, (ctx1 - ctx0) + 0x700)],
+            ),
             node_key=karyo.NodeKeySpec(
                 vpc_expr=karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + vip_off, 8),
                 track_rsp_in_ranges=[(vm_lo, vm_hi)],
@@ -189,8 +191,7 @@ def main() -> None:
                 noop_vas=[chkstk_hits[0]],
                 callee_effects=custom_syms,
             ),
-            max_nodes=200000,
-            max_node_revisits=16,
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=200000, max_node_revisits=16),
         )
         for p in vm_protected_pdatas
     ]
@@ -228,7 +229,9 @@ def main() -> None:
                 entry_va=va,
                 func_name=f"sub_{va:x}",
                 initial_regs={"RBP": ctx1},
-                arenas=[karyo.MemoryArena("vmctx", ctx0 - 0x100, (ctx1 - ctx0) + 0x700)],
+                memory=karyo.ConcolicMemorySpec(
+                    arenas=[karyo.MemoryArena("vmctx", ctx0 - 0x100, (ctx1 - ctx0) + 0x700)],
+                ),
                 node_key=karyo.NodeKeySpec(
                     vpc_expr=karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + vip_off, 8),
                     track_rsp_in_ranges=[(vm_lo, vm_hi)],
@@ -248,8 +251,7 @@ def main() -> None:
                     noop_vas=[chkstk_hits[0]],
                     callee_effects=custom_syms,
                 ),
-                max_nodes=200000,
-                max_node_revisits=16,
+                budgets=karyo.ConcolicBudgetSpec(max_nodes=200000, max_node_revisits=16),
             )
             for va in extra_helper_vas
         ]

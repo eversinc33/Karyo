@@ -23,8 +23,8 @@ def test_proposal_1_site_id_and_direct_site_targets_resume(tmp_path: Path) -> No
         entry_va=0x140001000,
         symbolic_regs=["RCX"],
         node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001010)]),
-        max_nodes=32,
-        opt_level="none",
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=32),
+        post_opt=karyo.ConcolicPostOptSpec(level="none"),
     )
     res1 = proj.explore_concolic(cfg)
     assert len(res1.jump_indirect_sites) == 1
@@ -39,7 +39,7 @@ def test_proposal_1_site_id_and_direct_site_targets_resume(tmp_path: Path) -> No
         entry_va=0x140001000,
         symbolic_regs=["RCX"],
         node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001010)]),
-        max_nodes=32,
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=32),
     )
     res2 = res1.resume(config=cfg2, site_targets={site.site_id: [0x140001010]})
     assert len(res2.jump_indirect_sites) == 0
@@ -89,7 +89,12 @@ def test_proposal_4_ret_sites_balanced_and_imbalanced(tmp_path: Path) -> None:
     # Balanced: mov eax, 7; ret
     code_ok = b"\xB8\x07\x00\x00\x00\xC3"
     proj_ok = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code_ok, tmp_path / "ret_ok")
-    res_ok = proj_ok.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, max_nodes=16))
+    res_ok = proj_ok.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=16),
+        )
+    )
     assert len(res_ok.ret_sites) == 1
     rs = res_ok.ret_sites[0]
     assert rs.ret_va == 0x140001005
@@ -100,7 +105,12 @@ def test_proposal_4_ret_sites_balanced_and_imbalanced(tmp_path: Path) -> None:
     code_bad = b"\x48\x83\xEC\x18\x48\x89\x0C\x24\xC3"
     proj_bad = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code_bad, tmp_path / "ret_bad")
     res_bad = proj_bad.explore_concolic(
-        karyo.ConcolicConfig(entry_va=0x140001000, symbolic_regs=["RCX"], max_nodes=16, opt_level="none")
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            symbolic_regs=["RCX"],
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=16),
+            post_opt=karyo.ConcolicPostOptSpec(level="none"),
+        )
     )
     assert len(res_bad.ret_sites) == 1
     rs2 = res_bad.ret_sites[0]
@@ -116,12 +126,18 @@ def test_overlay_fingerprint_hashes_byte_contents(tmp_path: Path) -> None:
 
     ov1 = proj.overlay
     ov1.add_const(0x140001000, b"\xB8\x11\x00\x00\x00\xC3", "patch")  # mov eax, 0x11; ret
-    r1 = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, max_nodes=16), overlay=ov1)
+    r1 = proj.explore_concolic(
+        karyo.ConcolicConfig(entry_va=0x140001000, budgets=karyo.ConcolicBudgetSpec(max_nodes=16)),
+        overlay=ov1,
+    )
     assert "ret i64 17" in r1.ir.text
 
     ov2 = proj.overlay
     ov2.add_const(0x140001000, b"\xB8\x22\x00\x00\x00\xC3", "patch")  # mov eax, 0x22; ret
-    r2 = proj.explore_concolic(karyo.ConcolicConfig(entry_va=0x140001000, max_nodes=16), overlay=ov2)
+    r2 = proj.explore_concolic(
+        karyo.ConcolicConfig(entry_va=0x140001000, budgets=karyo.ConcolicBudgetSpec(max_nodes=16)),
+        overlay=ov2,
+    )
     assert "ret i64 34" in r2.ir.text
 
 
@@ -150,8 +166,8 @@ def test_writable_image_unknown_merge_from_soundness(tmp_path: Path) -> None:
     cfg = karyo.ConcolicConfig(
         entry_va=0x140001000,
         symbolic_regs=["RCX"],
-        writable_image="unknown",
-        max_nodes=32,
+        memory=karyo.ConcolicMemorySpec(writable_image="unknown"),
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=32),
     )
     res = proj.explore_concolic(cfg)
     assert "ret i64 66" not in res.ir.text
@@ -190,8 +206,8 @@ def test_function_explore_concolic_resume_from_does_not_crash_deepcopy(tmp_path:
         entry_va=0x140001000,
         symbolic_regs=["RCX"],
         node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001010)]),
-        max_nodes=32,
-        opt_level="none",
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=32),
+        post_opt=karyo.ConcolicPostOptSpec(level="none"),
     )
     res1 = fn.explore_concolic(cfg1)
     cfg1_copy = copy.deepcopy(cfg1)
@@ -203,7 +219,7 @@ def test_function_explore_concolic_resume_from_does_not_crash_deepcopy(tmp_path:
         entry_va=0x140001000,
         symbolic_regs=["RCX"],
         node_key=karyo.NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001010)]),
-        max_nodes=32,
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=32),
     )
     res2 = res1.resume(config=cfg2, site_targets={sid: [0x140001010]})
     assert "ret i64 42" in res2.ir.text

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import re as _re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -350,9 +349,8 @@ class LiftedIR:
 
     def apply_pass(self, fn: Callable[[str], str]) -> "LiftedIR":
         """Apply a Python IR transform `(ir_text: str) -> str` in-place and sync workspace."""
-        arch = self._project.arch if self._project is not None else "x86_64"
         new_ir_text = fn(self.text)
-        new_handle = _native.module_from_ir(new_ir_text, arch, int(self._va))
+        new_handle = _native.module_from_ir_like(self._handle, new_ir_text)
         ok, err = _native.module_verify(new_handle)
         if not ok:
             raise ValueError(f"CustomPass produced invalid LLVM IR: {err}")
@@ -381,16 +379,15 @@ class LiftedIR:
         return {str(k): int(v) for k, v in _native.module_extern_symbols(self._handle).items()}
 
     @property
+    def image_bounds(self) -> Tuple[int, int]:
+        """Returns authoritative PE image bounds `(image_base, image_end)` recorded on this module."""
+        b, e = _native.module_image_bounds(self._handle)
+        return (int(b), int(e))
+
+    @property
     def external_call_targets(self) -> List[int]:
-        """Returns sorted unique target VAs referenced as `@__karyo_va_<hex>` or custom external symbols."""
-        txt = self.text
-        seen: set[int] = set()
-        for m in _re.finditer(r"@__karyo_va_([0-9a-fA-F]+)\b", txt):
-            seen.add(int(m.group(1), 16))
-        for sym, va in self.extern_symbols.items():
-            if f"@{sym}(" in txt or f'@"{sym}"(' in txt:
-                seen.add(int(va))
-        return sorted(seen)
+        """Returns sorted unique target VAs called via `@__karyo_va_<hex>` or custom external symbols."""
+        return [int(v) for v in _native.module_external_call_targets(self._handle)]
 
     def verify(self) -> tuple[bool, str]:
         return _native.module_verify(self._handle)

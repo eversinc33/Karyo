@@ -124,9 +124,8 @@ def main() -> None:
                 external_ranges=external_ranges,
                 stack_out_param_sync_bytes=16,
             ),
-            max_nodes=50000,
-            max_node_revisits=16,
-            run_cobra_mba=not args.no_cobra,
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=50000, max_node_revisits=16),
+            post_opt=karyo.ConcolicPostOptSpec(run_cobra_mba=not args.no_cobra),
             fork_on_setcc=True,
         )
 

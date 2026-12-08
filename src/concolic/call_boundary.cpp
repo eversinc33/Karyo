@@ -417,8 +417,17 @@ bool ExplorerSession::is_auto_inline_leaf(VA target) {
   return ok;
 }
 
+void ExplorerSession::record_auto_bound_symbol(const CallEffect& eff, VA target) {
+  if (eff.symbol_name.empty() || eff.symbol_name.starts_with(intrinsics::kSymIatPrefix) ||
+      eff.symbol_name.starts_with(intrinsics::kSymVaPrefix)) {
+    return;
+  }
+  auto_bound_syms_[eff.symbol_name] = target;
+}
+
 ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState& st, bool has_target, VA target,
-                                                             bool is_call_or_jmp_out, CallEffect& out_eff, VA site_pc) {
+                                                             bool is_call_or_jmp_out, CallEffect& out_eff, VA site_pc,
+                                                             bool record_auto_bound) {
   out_eff = CallEffect{};
   out_eff.arity = (arch_ == Arch::X86_64) ? 4 : 2;
 
@@ -449,7 +458,7 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
         out_eff.stdcall_pop_bytes = win32_stdcall_pop_bytes(out_eff.symbol_name);
       }
       if (opts_.call_boundary.noreturn_vas.contains(target)) out_eff.is_noreturn = true;
-      auto_bound_syms_[out_eff.symbol_name] = target;
+      if (record_auto_bound) record_auto_bound_symbol(out_eff, target);
       return TargetKind::ExternalCall;
     }
   }
@@ -460,7 +469,7 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
       out_eff.stdcall_pop_bytes = win32_stdcall_pop_bytes(out_eff.symbol_name);
     }
     if (opts_.call_boundary.noreturn_vas.contains(target)) out_eff.is_noreturn = true;
-    auto_bound_syms_[out_eff.symbol_name] = target;
+    if (record_auto_bound) record_auto_bound_symbol(out_eff, target);
     return TargetKind::ExternalCall;
   }
 
@@ -477,7 +486,7 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
         out_eff.stdcall_pop_bytes = win32_stdcall_pop_bytes(out_eff.symbol_name);
       }
       if (opts_.call_boundary.noreturn_vas.contains(target)) out_eff.is_noreturn = true;
-      auto_bound_syms_[out_eff.symbol_name] = target;
+      if (record_auto_bound) record_auto_bound_symbol(out_eff, target);
       return TargetKind::ExternalCall;
     }
   }

@@ -119,9 +119,11 @@ def main():
         stack_top=0x0018FF00,
         sentinel_va=0x0018FFFF,
         initial_regs={"esp": 0x0018FF00},
-        arenas=[karyo.MemoryArena("stack", 0x00180000, 0x10000)],
         num_args=0,
         symbolic_caller_stack_args=False,
+        memory=karyo.ConcolicMemorySpec(
+            arenas=[karyo.MemoryArena("stack", 0x00180000, 0x10000)],
+        ),
         node_key=karyo.NodeKeySpec(
             vpc_expr=karyo.StateExpr.reg("esi"),
             key_exprs=[karyo.StateExpr.reg("edi"), karyo.StateExpr.reg("ebx"), karyo.StateExpr.reg("ebp")],
@@ -135,9 +137,8 @@ def main():
             callee_effects=callee_effects,
             stack_out_param_sync_bytes=0,
         ),
-        max_nodes=25000,
-        max_node_revisits=16,
-        run_cobra_mba=False,
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=25000, max_node_revisits=16),
+        post_opt=karyo.ConcolicPostOptSpec(run_cobra_mba=False),
     )
 
     with proj.experiment("devirt_vmp3") as exp:

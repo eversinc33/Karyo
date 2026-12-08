@@ -493,7 +493,9 @@ def test_aurastealer_style_vm_auto_discovery_custom_key_and_vmexit_call(tmp_path
         dev = fn.explore_concolic(
             config=karyo.ConcolicConfig(
                 entry_va=0x140001320,
-                arenas=[karyo.MemoryArena("vmctx", 0x140003000, 0x80)],
+                memory=karyo.ConcolicMemorySpec(
+                    arenas=[karyo.MemoryArena("vmctx", 0x140003000, 0x80)],
+                ),
                 node_key=node_key,
                 call_boundary=call_boundary,
             ),
@@ -597,12 +599,16 @@ def test_phase6_1_fast_watchpoints_wildcard_pattern_operands_and_batch_concolic(
         cfgs = [
             karyo.ConcolicConfig(
                 entry_va=0x140001000,
-                arenas=[karyo.MemoryArena("vmctx", 0x140003000, 64)],
+                memory=karyo.ConcolicMemorySpec(
+                    arenas=[karyo.MemoryArena("vmctx", 0x140003000, 64)],
+                ),
                 node_key=karyo.NodeKeySpec(vpc_expr=karyo.StateExpr.reg("RSI")),
             ),
             karyo.ConcolicConfig(
                 entry_va=0x140001200,
-                arenas=[karyo.MemoryArena("vmctx", 0x140003000, 64)],
+                memory=karyo.ConcolicMemorySpec(
+                    arenas=[karyo.MemoryArena("vmctx", 0x140003000, 64)],
+                ),
                 node_key=karyo.NodeKeySpec(vpc_expr=karyo.StateExpr.reg("RSI")),
             ),
         ]

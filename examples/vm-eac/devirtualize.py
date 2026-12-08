@@ -5,7 +5,7 @@ Pipeline:
   1. Fast single-target workspace creation (`karyo.create(..., discover_functions=False)`),
      auto-discovering `.text`, EAC's VM section(s), and `DriverEntry` from `GsDriverEntry`.
   2. VPC-sensitive concolic exploration with fast discovery-round optimization
-     (`ConcolicConfig.opt_pipeline`) and site-scoped resumption (`res.resume(...)` with
+     (`ConcolicConfig.post_opt.pipeline`) and site-scoped resumption (`res.resume(...)` with
      `site_targets` / `prune_dead_sites`), using `r12`-anchored VM context keys
      (`[r12 + 0x190]`, `[r12 + 0x198/0x199]`).
   3. Native structured IR cleanup (zero regex IR rewriting):
@@ -1243,12 +1243,16 @@ def main() -> None:
             external_ranges=(),
             custom_call_fn=call_boundary_fn,
         ),
-        max_nodes=350000,
-        max_node_revisits=64,
-        max_node_splits=128,
-        opt_pipeline="cleanup_split_phis,function(early-cse,instcombine<max-iterations=4>,adce,simplifycfg)",
-        symbolic_store_invalidates_stack=False,
-        resolve_indirect_finite_domain=False,
+        memory=karyo.ConcolicMemorySpec(symbolic_store_invalidates_stack=False),
+        budgets=karyo.ConcolicBudgetSpec(
+            max_nodes=350000,
+            max_node_revisits=64,
+            max_node_splits=128,
+        ),
+        indirect=karyo.ConcolicIndirectSpec(finite_domain=False),
+        post_opt=karyo.ConcolicPostOptSpec(
+            pipeline="cleanup_split_phis,function(early-cse,instcombine<max-iterations=4>,adce,simplifycfg)",
+        ),
     )
 
     scalar_opt = (

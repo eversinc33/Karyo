@@ -1,0 +1,123 @@
+#pragma once
+
+#include <karyo/x86_reg_layout.hpp>
+#include <karyo/z3_engine.hpp>
+
+#include <llvm/IR/Function.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Type.h>
+#include <z3++.h>
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace llvm {
+class CallInst;
+}  // namespace llvm
+
+namespace karyo::z3_detail {
+
+inline constexpr uint64_t kSymStateBase = 0x10000000ULL;   // KARYO-ALLOW: synthetic Z3 symbolic state buffer base
+inline constexpr uint64_t kSymAllocaBase = 0x20000000ULL;  // KARYO-ALLOW: synthetic Z3 symbolic local alloca base
+inline constexpr uint64_t kSymRetAddrVal = 0x7FFF0000ULL;  // KARYO-ALLOW: synthetic Z3 return-address slot sentinel
+
+const llvm::Function* find_primary_entry_func(const llvm::Module& mod);
+const llvm::Function* find_main_func(const llvm::Module& mod);
+llvm::Function* find_main_func_mut(llvm::Module& mod);
+std::pair<const llvm::Function*, const llvm::Function*> select_entry_pair(const llvm::Module& mod_a,
+                                                                          const llvm::Module& mod_b,
+                                                                          std::string* err_reason);
+bool is_raw_state_func(const llvm::Function& F, Arch arch);
+bool llvm_types_compatible(const llvm::Type* ta, const llvm::Type* tb);
+std::vector<std::string> state_reg_names(Arch arch);
+
+struct ConcreteRunResult {
+  bool ok = false;
+  bool trapped = false;
+  uint64_t ret_val = 0;
+  std::map<uint64_t, uint64_t> state_out;
+  std::unordered_map<uint64_t, uint8_t> target_writes;
+};
+
+ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
+                                         const std::map<std::string, uint64_t>& inputs, const OverlayMap* overlay,
+                                         const std::vector<std::string>* arg_keys = nullptr, uint32_t max_steps = 2048);
+
+struct SymFunctionResult {
+  z3::expr ret_expr;
+  z3::expr ram_mem;
+  z3::expr returned;
+  z3::expr trapped;
+  z3::expr truncated;
+  z3::expr ub_triggered;
+  bool sound = true;
+  std::string unsound_reason;
+  std::map<size_t, z3::expr> state_out;
+  // Per `@karyo.jump_indirect`: (call, insn_va, block_name, reachability_bool, target_bv)
+  struct IndirectJumpSite {
+    const llvm::CallInst* call = nullptr;
+    VA insn_va = 0;
+    std::string block_name;
+    z3::expr reach;
+    z3::expr target;
+  };
+  std::vector<IndirectJumpSite> indirect_jumps;
+
+  explicit SymFunctionResult(z3::context& c)
+      : ret_expr(c),
+        ram_mem(c),
+        returned(c.bool_val(false)),
+        trapped(c.bool_val(false)),
+        truncated(c.bool_val(false)),
+        ub_triggered(c.bool_val(false)) {}
+};
+
+class Z3Translator {
+ public:
+  Z3Translator(z3::context& ctx, Arch arch, const OverlayMap* overlay)
+      : ctx_(ctx),
+        arch_(arch),
+        ptr_bits_(arch_ptr_size(arch) * 8),
+        ptr_bytes_(arch_ptr_size(arch)),
+        overlay_(overlay),
+        initial_ram_(ctx.constant("ram0", ctx.array_sort(ctx.bv_sort(ptr_bits_), ctx.bv_sort(8)))) {
+    // Create shared symbolic inputs for standard ABI and raw_state_abi
+    for (const auto& rn : state_reg_names(arch)) {
+      input_regs_.emplace(rn, ctx_.bv_const(rn.c_str(), ptr_bits_));
+    }
+  }
+
+  const std::map<std::string, z3::expr>& input_regs() const { return input_regs_; }
+  const std::map<std::string, z3::expr>& input_args() const { return input_args_; }
+
+  void add_ram_init_constraints(z3::solver& solver) const {
+    for (const auto& [va, byte] : seeded_ram_bytes_) {
+      solver.add(z3::select(initial_ram_, ctx_.bv_val(va, ptr_bits_)) == ctx_.bv_val(byte, 8));
+    }
+  }
+
+  SymFunctionResult translate(const llvm::Function& F, uint32_t max_loop_iters = 4,
+                              const std::vector<std::string>* arg_keys = nullptr);
+
+ private:
+  void seed_const_overlay_range(VA va, size_t n);
+
+  z3::context& ctx_;
+  Arch arch_;
+  uint32_t ptr_bits_;
+  uint32_t ptr_bytes_;
+  const OverlayMap* overlay_;
+  z3::expr initial_ram_;
+  std::map<VA, uint8_t> seeded_ram_bytes_;
+  std::map<std::string, z3::expr> input_regs_;
+  std::map<std::string, z3::expr> input_args_;
+  uint64_t next_undef_id_ = 0;
+};
+
+z3::solver make_equiv_solver(z3::context& ctx, uint32_t timeout_ms);
+
+}  // namespace karyo::z3_detail

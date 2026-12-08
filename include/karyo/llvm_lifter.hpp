@@ -189,6 +189,8 @@ class LiftedModule {
 
   /// Extracts any custom external symbol -> target VA bindings recorded in `!karyo.extern_syms`.
   std::unordered_map<std::string, VA> extern_symbols() const;
+  /// Returns sorted unique target VAs called directly via `@__karyo_va_<hex>` or custom external symbols.
+  std::vector<VA> external_call_targets() const;
 
  private:
   Arch arch_;

@@ -220,8 +220,7 @@ def test_vmp3_x86_stack_arg_indirect_call_and_mba(tmp_path: Path) -> None:
                 0x401020: ("MessageBoxW", 4),
             },
         ),
-        max_nodes=1000,
-        max_node_revisits=4,
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=1000, max_node_revisits=4),
     )
     res = proj.explore_concolic(cfg, overlay=ov)
     ok, err = res.ir.verify()
@@ -250,7 +249,7 @@ def test_aurastealer_float_trunc_and_int2float_pe_patch(tmp_path: Path) -> None:
         entry_va=0x140001000,
         func_name="sub_140001000",
         num_args=1,
-        max_nodes=64,
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=64),
     )
     with proj.experiment("fp_trunc") as exp:
         res = proj.explore_concolic(cfg)
@@ -356,7 +355,9 @@ def test_aurastealer_dispatcher_split_and_zero_init_arena(tmp_path: Path) -> Non
         func_name="sub_140001000",
         num_args=1,
         initial_regs={"RBP": 0x1400031A0},
-        arenas=[karyo.MemoryArena("vmctx", 0x140003000, 0x400)],
+        memory=karyo.ConcolicMemorySpec(
+            arenas=[karyo.MemoryArena("vmctx", 0x140003000, 0x400)],
+        ),
         node_key=karyo.NodeKeySpec(
             vpc_expr=karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + 0xFC, 8),
             dispatcher_ranges=[(0x140001040, 0x140001060)],
@@ -366,8 +367,7 @@ def test_aurastealer_dispatcher_split_and_zero_init_arena(tmp_path: Path) -> Non
             internal_ranges=[(0x140001000, 0x140001200)],
             external_ranges=[(0x140001300, 0x140001400)],
         ),
-        max_nodes=2000,
-        max_node_revisits=16,
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=2000, max_node_revisits=16),
     )
     res = proj.explore_concolic(cfg, overlay=ov)
     ok, err = res.ir.verify()

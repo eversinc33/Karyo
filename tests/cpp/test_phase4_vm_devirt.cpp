@@ -506,3 +506,65 @@ TEST(ConcolicExplorer, NodeKeyStructuralIdentitySurvivesHashCollision) {
   EXPECT_EQ(m[k6], 6);
   EXPECT_EQ(m[k7], 7);
 }
+
+TEST(ConcolicExplorer, ResumeWithoutUpdatedOptionsPreservesCallbacks) {
+  // 0x140001000: jmp rcx (FF E1)
+  // 0x140001040: call 0x140001100; ret (E8 BB 00 00 00 C3)
+  std::vector<uint8_t> text(0x200, 0xCC);
+  text[0x00] = 0xFF;
+  text[0x01] = 0xE1;
+  text[0x40] = 0xE8;
+  text[0x41] = 0xBB;
+  text[0x42] = 0x00;
+  text[0x43] = 0x00;
+  text[0x44] = 0x00;
+  text[0x45] = 0xC3;
+  text[0x100] = 0xC3;
+
+  auto pe_bytes = build_vm_pe64(text, {0});
+  auto img = karyo::PEImage::load_bytes(pe_bytes, "resume_cb.exe");
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh(karyo::Arch::X86_64);
+  karyo::OverlayMap ov = img->base_overlay();
+
+  int key_calls = 0;
+  int call_cb_calls = 0;
+  karyo::ConcolicOptions opts;
+  opts.entry_va = 0x140001000ULL;
+  opts.func_name = "resume_cb";
+  opts.num_args = 1;
+  opts.call_boundary.internal_ranges = {{0x140001000ULL, 0x140001080ULL}};
+  opts.call_boundary.external_ranges = {{0x140001100ULL, 0x140001200ULL}};
+  opts.call_boundary.speculative_indirect_tail_calls = false;
+  opts.node_key.custom_key_fn = [&](const karyo::ConcolicStateView&, karyo::VA, uint64_t def) {
+    ++key_calls;
+    return def;
+  };
+  opts.call_boundary.custom_call_effect_fn = [&](const karyo::ConcolicStateView&,
+                                                 karyo::VA target) -> std::optional<karyo::CallEffect> {
+    ++call_cb_calls;
+    if (target == 0x140001100ULL) {
+      karyo::CallEffect eff;
+      eff.symbol_name = "preserved_resume_cb";
+      eff.arity = 0;
+      return eff;
+    }
+    return std::nullopt;
+  };
+
+  karyo::ConcolicExplorer explorer(*img, dis, sleigh);
+  auto rep1 = explorer.explore(ov, opts);
+  ASSERT_NE(rep1.session, nullptr);
+  ASSERT_EQ(rep1.jump_indirect_sites.size(), 1u);
+  const uint64_t sid = rep1.jump_indirect_sites[0].site_id;
+  const int keys_after_explore = key_calls;
+  ASSERT_EQ(call_cb_calls, 0);
+
+  karyo::ConcolicResumeOptions ropts;
+  ropts.site_targets[sid] = {0x140001040ULL};
+  auto rep2 = explorer.resume(ov, rep1.session, ropts);
+  ASSERT_NE(rep2.module, nullptr);
+  EXPECT_GT(key_calls, keys_after_explore);
+  EXPECT_GT(call_cb_calls, 0);
+  EXPECT_NE(rep2.module->to_ir_string().find("@preserved_resume_cb"), std::string::npos) << rep2.module->to_ir_string();
+}

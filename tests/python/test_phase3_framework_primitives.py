@@ -3,7 +3,9 @@ strict ConcolicConfig validation, CallBoundarySpec, orthogonal NodeKeySpec, and 
 
 from __future__ import annotations
 
+import gc
 import struct
+import weakref
 from pathlib import Path
 
 import pytest
@@ -12,7 +14,11 @@ import karyo
 from karyo import (
     CallBoundarySpec,
     CallEffect,
+    ConcolicBudgetSpec,
     ConcolicConfig,
+    ConcolicIndirectSpec,
+    ConcolicMemorySpec,
+    ConcolicPostOptSpec,
     LiftedIR,
     NodeKeySpec,
     StateExpr,
@@ -238,13 +244,13 @@ entry:
 
 
 def test_concolic_config_strict_validation_and_opt_levels(tmp_path: Path) -> None:
-    """ConcolicConfig validates enum fields strictly and opt_level controls optimization."""
-    with pytest.raises(ValueError, match="opt_level"):
-        ConcolicConfig(opt_level="typo").to_dict()
+    """ConcolicConfig validates enum fields strictly and post_opt.level controls optimization."""
+    with pytest.raises(ValueError, match="ConcolicPostOptSpec.level"):
+        ConcolicConfig(post_opt=ConcolicPostOptSpec(level="typo")).to_dict()
     with pytest.raises(ValueError, match="initial_reg_policy"):
         ConcolicConfig(initial_reg_policy="bad").to_dict()
     with pytest.raises(ValueError, match="writable_image"):
-        ConcolicConfig(writable_image="bad").to_dict()
+        ConcolicConfig(memory=ConcolicMemorySpec(writable_image="bad")).to_dict()
 
     # MBA (rcx ^ rdx) + 2*(rcx & rdx) with a local stack spill
     code = (
@@ -261,9 +267,15 @@ def test_concolic_config_strict_validation_and_opt_levels(tmp_path: Path) -> Non
     pe_path.write_bytes(build_pe64_three_sections(code + b"\xCC" * (0x200 - len(code)), b""))
     proj = karyo.create(pe_path, tmp_path / "opt_levels_ws")
 
-    res_none = proj.explore_concolic(ConcolicConfig(entry_va=0x140001000, num_args=2, opt_level="none"))
-    res_regs = proj.explore_concolic(ConcolicConfig(entry_va=0x140001000, num_args=2, opt_level="regs_only"))
-    res_full = proj.explore_concolic(ConcolicConfig(entry_va=0x140001000, num_args=2, opt_level="full"))
+    res_none = proj.explore_concolic(
+        ConcolicConfig(entry_va=0x140001000, num_args=2, post_opt=ConcolicPostOptSpec(level="none"))
+    )
+    res_regs = proj.explore_concolic(
+        ConcolicConfig(entry_va=0x140001000, num_args=2, post_opt=ConcolicPostOptSpec(level="regs_only"))
+    )
+    res_full = proj.explore_concolic(
+        ConcolicConfig(entry_va=0x140001000, num_args=2, post_opt=ConcolicPostOptSpec(level="full"))
+    )
 
     for r in (res_none, res_regs, res_full):
         assert r.ir.verify()[0]
@@ -399,7 +411,7 @@ def test_orthogonal_node_key_dispatcher_ranges_and_key_exprs(tmp_path: Path) -> 
         ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
-            max_node_splits=0,
+            budgets=ConcolicBudgetSpec(max_node_splits=0),
             node_key=NodeKeySpec(
                 dispatcher_ranges=[(0x140001020, 0x140001040)],
                 dispatcher_stack_window=16,
@@ -412,7 +424,7 @@ def test_orthogonal_node_key_dispatcher_ranges_and_key_exprs(tmp_path: Path) -> 
         ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
-            max_node_splits=0,
+            budgets=ConcolicBudgetSpec(max_node_splits=0),
             node_key=NodeKeySpec(
                 dispatcher_ranges=[(0x140001020, 0x140001040)],
                 dispatcher_stack_window=16,
@@ -478,7 +490,9 @@ def test_concolic_session_lifecycle_and_callback_preservation(tmp_path: Path) ->
     key_count_before = len(key_calls)
     assert len(ext_calls) == 0
 
-    # Resume with config=None so original callbacks must survive automatically
+    # Drop Python config reference and trigger GC before resuming with config=None.
+    del cfg
+    gc.collect()
     res2 = res1.resume(site_targets={sid: [0x140001040]})
     assert res1.session.consumed is True
     assert res2.session is not None and res2.session.consumed is False
@@ -491,6 +505,31 @@ def test_concolic_session_lifecycle_and_callback_preservation(tmp_path: Path) ->
         res1.resume(site_targets={sid: [0x140001040]})
     with pytest.raises(ValueError, match="consumed"):
         res1.session.resume(site_targets={sid: [0x140001040]})
+
+    # Cross-language callback cycle check: an object holding both its own callback and `res` must be GC-collectable.
+    class _Holder:
+        def __init__(self) -> None:
+            self.res = None
+
+        def on_key(self, _st: karyo.ConcolicStateProxy, _next_va: int, h: int) -> int:
+            return h
+
+        def on_call(self, _st: karyo.ConcolicStateProxy, _target_va: int):
+            return None
+
+    holder = _Holder()
+    wr = weakref.ref(holder)
+    holder.res = proj.explore_concolic(
+        ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            node_key=NodeKeySpec(custom_key_fn=holder.on_key),
+            call_boundary=CallBoundarySpec(custom_call_fn=holder.on_call),
+        )
+    )
+    del holder
+    gc.collect()
+    assert wr() is None, "ConcolicSession retained an uncollectable reference cycle to Python callback!"
 
 
 def test_lifted_ir_verbs_do_not_bump_version_on_false() -> None:
@@ -518,3 +557,70 @@ def test_emulate_input_case_avoids_scratch_collision_with_mem_and_matches_verify
     res = proj.emulate(0x140001000, input_case=ic)
     assert res.halted_cleanly, res.error
     assert res.final_regs["rax"] == 0x51
+
+
+def test_concolic_config_nested_subspecs_and_no_flat_kwargs(tmp_path: Path) -> None:
+    cfg = ConcolicConfig(
+        entry_va=0x140001000,
+        memory=ConcolicMemorySpec(writable_image="unknown", symbolic_store_invalidates_writable=True),
+        budgets=ConcolicBudgetSpec(max_nodes=500, max_node_revisits=8),
+        indirect=ConcolicIndirectSpec(finite_domain=False, max_rounds=4, use_z3=True, z3_max_blocks=64),
+        post_opt=ConcolicPostOptSpec(level="regs_only", run_cobra_mba=False),
+    )
+    d = cfg.to_dict()
+    assert d["memory"]["writable_image_unknown"] is True
+    assert d["budgets"]["max_nodes"] == 500
+    assert d["indirect"]["use_z3"] is True
+    assert d["post_opt"]["level"] == "regs_only"
+
+    for bad_kw in [
+        {"max_nodes": 100},
+        {"opt_level": "none"},
+        {"writable_image": "unknown"},
+        {"arenas": []},
+        {"resolve_indirect_z3": True},
+    ]:
+        with pytest.raises(TypeError):
+            ConcolicConfig(**bad_kw)  # type: ignore[arg-type]
+
+
+def test_lifted_ir_external_call_targets_ignores_comments_and_uncalled_decls() -> None:
+    ir_text = """
+; comment mentioning @__karyo_va_140009999(i64 0)
+declare i64 @__karyo_va_140008888()
+declare i64 @__karyo_va_140002000(i64, i64, i64, i64)
+declare i64 @custom_api()
+
+define i64 @sub_140001000(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %a = call i64 @__karyo_va_140002000(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9)
+  %b = call i64 @custom_api()
+  %s = add i64 %a, %b
+  ret i64 %s
+}
+
+!karyo.extern_syms = !{!0}
+!0 = !{!"custom_api", i64 5368721408}
+"""
+    ir = karyo.module_from_ir(ir_text, arch="x86_64", entry_va=0x140001000)
+    assert ir.external_call_targets == [0x140002000, 0x140003000]
+    assert 0x140009999 not in ir.external_call_targets
+    assert 0x140008888 not in ir.external_call_targets
+
+
+def test_lifted_ir_apply_pass_preserves_image_bounds_and_arch(tmp_path: Path) -> None:
+    proj = karyo.from_raw_code("x86", 0x00400000, 0x00401000, b"\xB8\x2A\x00\x00\x00\xC3", tmp_path / "ap_x86")
+    ir = proj.func(0x00401000).lift()
+    bounds_before = ir.image_bounds
+    assert bounds_before[1] > bounds_before[0]
+    assert bounds_before[0] == 0x00400000
+
+    # Detach project handle and strip !karyo.image_bounds in custom transform; native state must persist.
+    ir._project = None
+
+    def stripped(txt: str) -> str:
+        return "\n".join(ln for ln in txt.splitlines() if "!karyo.image_bounds" not in ln)
+
+    ir.apply_pass(stripped)
+    assert ir.image_bounds == bounds_before
+    assert "i386-pc-windows-msvc" in ir.text

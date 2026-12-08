@@ -265,8 +265,12 @@ class Function:
         if config is not None:
             cfg = dataclasses.replace(
                 config,
+                memory=dataclasses.replace(config.memory),
                 node_key=dataclasses.replace(config.node_key),
                 call_boundary=dataclasses.replace(config.call_boundary),
+                budgets=dataclasses.replace(config.budgets),
+                indirect=dataclasses.replace(config.indirect),
+                post_opt=dataclasses.replace(config.post_opt),
             )
         else:
             cfg = ConcolicConfig()
@@ -275,9 +279,10 @@ class Function:
         if vpc_expr is not None:
             cfg.node_key.vpc_expr = vpc_expr
         if arenas:
-            cfg.arenas = arenas
+            cfg.memory.arenas = arenas
+        valid_fields = {f.name for f in dataclasses.fields(ConcolicConfig)}
         for k, v in kwargs.items():
-            if not hasattr(cfg, k):
+            if k not in valid_fields:
                 raise TypeError(f"explore_concolic() got an unexpected keyword argument {k!r}")
             setattr(cfg, k, v)
         return self._project.explore_concolic(cfg, overlay=overlay)

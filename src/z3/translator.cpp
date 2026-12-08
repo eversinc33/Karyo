@@ -1,0 +1,854 @@
+#include "z3_internal.hpp"
+#include "../passes/pass_utils.hpp"
+
+#include <karyo/finite_domain.hpp>
+#include <karyo/intrinsics.hpp>
+#include <karyo/x86_reg_layout.hpp>
+#include <karyo/x86_semantics.hpp>
+#include <karyo/z3_engine.hpp>
+#include <karyo/z3_ir_eval.hpp>
+
+#include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/IR/CFG.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DataLayout.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
+#include <z3++.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <optional>
+#include <queue>
+#include <random>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace karyo::z3_detail {
+
+SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_loop_iters,
+                                          const std::vector<std::string>* arg_keys) {
+  SymFunctionResult out(ctx_);
+  const llvm::DataLayout& dl = F.getParent()->getDataLayout();
+  const bool raw_abi = is_raw_state_func(F, arch_);
+  auto rnames = state_reg_names(arch_);
+
+  auto mark_unsound = [&](const std::string& reason) {
+    out.sound = false;
+    if (out.unsound_reason.empty()) out.unsound_reason = reason;
+  };
+
+  auto type_bw = [&](const llvm::Type* ty) -> unsigned {
+    if (auto bw = z3_fixed_type_bits(ty, ptr_bits_)) return *bw;
+    mark_unsound("Unsupported or scalable LLVM type in Z3Translator");
+    return ptr_bits_;
+  };
+
+  auto fresh_unsound_bv = [&](const char* prefix, const llvm::Type* ty, const std::string& reason) -> z3::expr {
+    mark_unsound(reason);
+    unsigned bw = type_bw(ty);
+    std::string nm = std::string(prefix) + "_" + std::to_string(next_undef_id_++);
+    return ctx_.bv_const(nm.c_str(), bw);
+  };
+
+  // Helper to extract a ConstantInt base VA from a target pointer expression
+  // (handles IntToPtr over Add, Or-disjoint, Sub, or GEPOperator)
+  auto find_const_table_base = [&](const llvm::Value* ptr_op) -> std::optional<VA> {
+    if (!overlay_) return std::nullopt;
+    const llvm::Value* cur = ptr_op;
+    while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+      cur = gep->getPointerOperand();
+    }
+    if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
+      cur = itp->getOperand(0);
+    } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
+      if (ce->getOpcode() == llvm::Instruction::IntToPtr) cur = ce->getOperand(0);
+    }
+    if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
+      if (bo->getOpcode() == llvm::Instruction::Add || bo->getOpcode() == llvm::Instruction::Or) {
+        for (unsigned k = 0; k < 2; ++k) {
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(k))) {
+            if (ci->getBitWidth() <= 64) {
+              VA cand = ci->getZExtValue();
+              if (overlay_->is_constant(cand, 1)) return cand;
+            }
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
+  z3::expr ram_seeded = initial_ram_;
+
+  struct SymState {
+    z3::expr reach;
+    std::unordered_map<const llvm::Value*, z3::expr> env;
+    z3::expr local_mem;
+    z3::expr ram_mem;
+
+    SymState(z3::context& c, z3::expr r, z3::expr lmem, z3::expr rmem)
+        : reach(std::move(r)), local_mem(std::move(lmem)), ram_mem(std::move(rmem)) {}
+  };
+
+  constexpr uint64_t kStatePtrVal = kSymStateBase;
+  uint64_t next_alloca_va = kSymAllocaBase;
+  std::unordered_map<const llvm::AllocaInst*, uint64_t> alloca_addrs;
+  for (const auto& BB : F) {
+    for (const auto& I : BB) {
+      if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+        if (ai->getAllocatedType()->isScalableTy()) {
+          mark_unsound("Scalable alloca type not supported in Z3Translator");
+          alloca_addrs[ai] = next_alloca_va;
+          continue;
+        }
+        uint64_t sz = dl.getTypeAllocSize(ai->getAllocatedType());
+        bool overflowed = false;
+        if (ai->isArrayAllocation()) {
+          if (auto* cnt = llvm::dyn_cast<llvm::ConstantInt>(ai->getArraySize());
+              cnt && cnt->getValue().getActiveBits() <= 64) {
+            if (__builtin_mul_overflow(sz, cnt->getZExtValue(), &sz)) overflowed = true;
+          } else {
+            out.sound = false;
+            out.unsound_reason = "Dynamic array alloca not supported in Z3Translator";
+          }
+        }
+        uint64_t align = std::max<uint64_t>(16, ai->getAlign().value());
+        uint64_t aligned_va = 0;
+        if (!overflowed && __builtin_add_overflow(next_alloca_va, align - 1, &aligned_va)) {
+          overflowed = true;
+        }
+        aligned_va &= ~(align - 1);
+        const uint64_t max_va = (ptr_bits_ == 32) ? uint64_t{0xFFFFFFFFULL} : UINT64_MAX;
+        if (!overflowed && aligned_va > max_va) {
+          overflowed = true;
+        }
+        alloca_addrs[ai] = overflowed ? next_alloca_va : aligned_va;
+        uint64_t end_va = 0;
+        if (!overflowed && (__builtin_add_overflow(aligned_va, sz, &end_va) ||
+                            __builtin_add_overflow(end_va, uint64_t{15}, &end_va))) {
+          overflowed = true;
+        }
+        uint64_t aligned_next = end_va & ~15ULL;
+        if (overflowed || aligned_next > max_va) {
+          out.sound = false;
+          out.unsound_reason = "Alloca address space overflow in Z3Translator";
+        } else {
+          next_alloca_va = aligned_next;
+        }
+      }
+    }
+  }
+
+  z3::expr local0 = ctx_.constant("local0", ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+
+  auto write_array_le = [&](z3::expr arr, const z3::expr& addr, const z3::expr& val) -> z3::expr {
+    unsigned bits = val.get_sort().bv_size();
+    unsigned bytes = bit_width_to_byte_size(bits);
+    z3::expr padded = (bytes * 8 > bits) ? z3::zext(val, bytes * 8 - bits) : val;
+    for (unsigned b = 0; b < bytes; ++b) {
+      z3::expr byte_e = padded.extract(b * 8 + 7, b * 8);
+      z3::expr off_addr = (b == 0) ? addr : (addr + ctx_.bv_val(b, ptr_bits_));
+      arr = z3::store(arr, off_addr, byte_e);
+    }
+    return arr;
+  };
+
+  auto read_array_le = [&](const z3::expr& arr, const z3::expr& addr, unsigned bits) -> z3::expr {
+    unsigned bytes = bit_width_to_byte_size(bits);
+    z3::expr acc = z3::select(arr, addr);
+    for (unsigned b = 1; b < bytes; ++b) {
+      z3::expr hi = z3::select(arr, addr + ctx_.bv_val(b, ptr_bits_));
+      acc = z3::concat(hi, acc);
+    }
+    if (acc.get_sort().bv_size() > bits) {
+      acc = acc.extract(bits - 1, 0);
+    }
+    return acc;
+  };
+
+  SymState init_state(ctx_, ctx_.bool_val(true), local0, ram_seeded);
+  if (raw_abi) {
+    init_state.env.emplace(F.getArg(0), ctx_.bv_val(kStatePtrVal, ptr_bits_));
+    for (size_t i = 0; i < rnames.size(); ++i) {
+      init_state.local_mem = write_array_le(init_state.local_mem, ctx_.bv_val(kStatePtrVal + i * ptr_bytes_, ptr_bits_),
+                                            input_regs_.at(rnames[i]));
+    }
+  } else {
+    for (unsigned i = 0; i < F.arg_size(); ++i) {
+      const auto* arg = F.getArg(i);
+      std::string key = (arg_keys && i < arg_keys->size()) ? (*arg_keys)[i] : arg->getName().str();
+      unsigned bw = type_bw(arg->getType());
+      if (input_regs_.contains(key)) {
+        z3::expr reg_e = input_regs_.at(key);
+        if (reg_e.get_sort().bv_size() != bw) {
+          reg_e = bw < reg_e.get_sort().bv_size() ? reg_e.extract(bw - 1, 0)
+                                                  : z3::zext(reg_e, bw - reg_e.get_sort().bv_size());
+        }
+        init_state.env.emplace(arg, reg_e);
+        input_args_.try_emplace(key, reg_e);
+      } else {
+        std::string sym_name = (arg_keys && i < arg_keys->size()) ? (*arg_keys)[i] : ("arg_" + std::to_string(i));
+        z3::expr arg_e = ctx_.bv_const(sym_name.c_str(), bw);
+        init_state.env.emplace(arg, arg_e);
+        input_args_.try_emplace(sym_name, arg_e);
+      }
+    }
+  }
+
+  // Compute Reverse Post-Order (RPO) and identify back-edges for bounded loop unrolling
+  llvm::ReversePostOrderTraversal<const llvm::Function*> rpot(&F);
+  std::unordered_map<const llvm::BasicBlock*, size_t> rpo_idx;
+  std::vector<const llvm::BasicBlock*> rpo_blocks;
+  for (const llvm::BasicBlock* bb : rpot) {
+    rpo_idx[bb] = rpo_blocks.size();
+    rpo_blocks.push_back(bb);
+  }
+
+  bool has_back_edge = false;
+  for (const llvm::BasicBlock* bb : rpo_blocks) {
+    for (const llvm::BasicBlock* succ : llvm::successors(bb)) {
+      if (rpo_idx.contains(succ) && rpo_idx[succ] <= rpo_idx[bb]) {
+        has_back_edge = true;
+        break;
+      }
+    }
+  }
+
+  // Incoming edge record: (pred_bb, cond, SymState)
+  struct IncomingEdge {
+    const llvm::BasicBlock* pred;
+    z3::expr edge_cond;
+    SymState state;
+  };
+
+  uint32_t passes = has_back_edge ? std::max<uint32_t>(1, max_loop_iters) : 1;
+  std::unordered_map<const llvm::BasicBlock*, std::vector<IncomingEdge>> pending_in;
+  pending_in[&F.getEntryBlock()].push_back({nullptr, ctx_.bool_val(true), std::move(init_state)});
+
+  struct ReturnExit {
+    z3::expr cond;
+    z3::expr val;
+    z3::expr local_mem;
+    z3::expr ram_mem;
+  };
+  std::vector<ReturnExit> returns;
+
+  const SymState* active_st = nullptr;
+  Z3IREvalContext eval_ctx{
+      ctx_,
+      ptr_bits_,
+      /*eval_operand=*/nullptr,
+      /*fresh_sym=*/
+      [&](const char* prefix, unsigned bw) -> z3::expr {
+        std::string nm = std::string(prefix) + "_" + std::to_string(next_undef_id_++);
+        return ctx_.bv_const(nm.c_str(), bw);
+      },
+      /*on_ub=*/
+      [&](const z3::expr& defined, const z3::expr& total_res, unsigned bw) -> z3::expr {
+        z3::expr ub_cond = (active_st->reach && !defined).simplify();
+        if (!ub_cond.is_false()) {
+          out.ub_triggered = (out.ub_triggered || ub_cond).simplify();
+        }
+        std::string nm = "ub_" + std::to_string(next_undef_id_++);
+        return z3::ite(defined, total_res, ctx_.bv_const(nm.c_str(), bw));
+      },
+      /*on_poison=*/
+      [&](const llvm::Value*, const std::string& reason) { mark_unsound(reason); },
+      /*on_unsound=*/
+      [&](const llvm::Value*, const std::string& reason) { mark_unsound(reason); },
+  };
+
+  auto eval_value = [&](const SymState& st, const llvm::Value* v) -> z3::expr {
+    if (auto it = st.env.find(v); it != st.env.end()) return it->second;
+    const SymState* prev_st = active_st;
+    active_st = &st;
+    Z3EvalResult pv = z3_eval_pure_value(v, eval_ctx);
+    active_st = prev_st;
+    if (pv.ok()) return *pv.expr;
+    return fresh_unsound_bv("unsupported_val", v->getType(), "Unsupported LLVM value/ConstantExpr in Z3Translator");
+  };
+  eval_ctx.eval_operand = [&](const llvm::Value* op) -> z3::expr { return eval_value(*active_st, op); };
+
+  auto merge_incoming = [&](const llvm::BasicBlock* bb, const std::vector<IncomingEdge>& edges) -> SymState {
+    if (edges.size() == 1) {
+      SymState merged = edges[0].state;
+      merged.reach = edges[0].edge_cond.simplify();
+      for (const auto& phi : bb->phis()) {
+        if (edges[0].pred) {
+          merged.env.insert_or_assign(&phi, eval_value(edges[0].state, phi.getIncomingValueForBlock(edges[0].pred)));
+        }
+      }
+      return merged;
+    }
+
+    z3::expr reach_or = edges[0].edge_cond;
+    for (size_t i = 1; i < edges.size(); ++i) {
+      reach_or = reach_or || edges[i].edge_cond;
+    }
+
+    z3::expr lmem = edges.back().state.local_mem;
+    z3::expr rmem = edges.back().state.ram_mem;
+    for (int i = static_cast<int>(edges.size()) - 2; i >= 0; --i) {
+      if (!z3::eq(edges[i].state.local_mem, lmem)) {
+        lmem = z3::ite(edges[i].edge_cond, edges[i].state.local_mem, lmem);
+      }
+      if (!z3::eq(edges[i].state.ram_mem, rmem)) {
+        rmem = z3::ite(edges[i].edge_cond, edges[i].state.ram_mem, rmem);
+      }
+    }
+
+    SymState merged(ctx_, reach_or.simplify(), std::move(lmem), std::move(rmem));
+
+    // Merge all SSA values present in incoming environments
+    std::unordered_set<const llvm::Value*> keys;
+    for (const auto& e : edges) {
+      for (const auto& [k, _] : e.state.env)
+        keys.insert(k);
+    }
+    for (const llvm::Value* k : keys) {
+      std::optional<z3::expr> acc;
+      for (int i = static_cast<int>(edges.size()) - 1; i >= 0; --i) {
+        auto it = edges[i].state.env.find(k);
+        if (it == edges[i].state.env.end()) continue;
+        if (!acc) {
+          acc = it->second;
+        } else if (!z3::eq(it->second, *acc)) {
+          acc = z3::ite(edges[i].edge_cond, it->second, *acc);
+        }
+      }
+      if (acc) merged.env.emplace(k, std::move(*acc));
+    }
+
+    // Evaluate PHINodes in `bb`
+    for (const auto& phi : bb->phis()) {
+      std::optional<z3::expr> pval;
+      for (int i = static_cast<int>(edges.size()) - 1; i >= 0; --i) {
+        if (!edges[i].pred) continue;
+        int idx = phi.getBasicBlockIndex(edges[i].pred);
+        if (idx < 0) continue;
+        z3::expr v = eval_value(edges[i].state, phi.getIncomingValue(idx));
+        if (!pval) {
+          pval = v;
+        } else if (!z3::eq(v, *pval)) {
+          pval = z3::ite(edges[i].edge_cond, v, *pval);
+        }
+      }
+      if (pval) merged.env.insert_or_assign(&phi, std::move(*pval));
+    }
+    return merged;
+  };
+
+  for (uint32_t iter = 0; iter < passes; ++iter) {
+    std::unordered_map<const llvm::BasicBlock*, std::vector<IncomingEdge>> next_iter_backedges;
+
+    for (const llvm::BasicBlock* bb : rpo_blocks) {
+      auto in_it = pending_in.find(bb);
+      if (in_it == pending_in.end() || in_it->second.empty()) continue;
+      std::vector<IncomingEdge> edges = std::move(in_it->second);
+      pending_in.erase(in_it);
+
+      SymState st = merge_incoming(bb, edges);
+
+      auto push_edge = [&](const llvm::BasicBlock* succ, const z3::expr& cond, const SymState& cur_st) {
+        z3::expr full_c = (cur_st.reach && cond).simplify();
+        if (full_c.is_false()) return;
+        if (rpo_idx[succ] <= rpo_idx[bb]) {
+          if (iter + 1 < passes) {
+            next_iter_backedges[succ].push_back({bb, full_c, cur_st});
+          } else {
+            out.truncated = (out.truncated || full_c).simplify();
+          }
+        } else {
+          pending_in[succ].push_back({bb, full_c, cur_st});
+        }
+      };
+
+      for (const auto& I : *bb) {
+        if (llvm::isa<llvm::PHINode>(&I)) continue;
+
+        if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+          st.env.insert_or_assign(&I, ctx_.bv_val(alloca_addrs.at(ai), ptr_bits_));
+          continue;
+        }
+
+        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+          if (gep->getType()->isVectorTy()) {
+            st.env.insert_or_assign(
+                &I, fresh_unsound_bv("unsupported_gep", gep->getType(), "Vector GEP not supported in Z3Translator"));
+            continue;
+          }
+          z3::expr base = eval_value(st, gep->getPointerOperand());
+          llvm::APInt const_off(ptr_bits_, 0);
+          if (gep->accumulateConstantOffset(dl, const_off)) {
+            st.env.insert_or_assign(&I, base + z3_bv_from_apint(ctx_, const_off));
+          } else {
+            z3::expr acc = base;
+            llvm::Type* cur_ty = gep->getSourceElementType();
+            for (unsigned op_i = 1; op_i < gep->getNumOperands(); ++op_i) {
+              z3::expr idx = eval_value(st, gep->getOperand(op_i));
+              unsigned ibw = idx.get_sort().bv_size();
+              if (ibw < ptr_bits_) idx = z3::sext(idx, ptr_bits_ - ibw);
+              if (ibw > ptr_bits_) idx = idx.extract(ptr_bits_ - 1, 0);
+              if (op_i == 1) {
+                uint64_t elem_sz = dl.getTypeAllocSize(cur_ty);
+                acc = acc + idx * ctx_.bv_val(elem_sz, ptr_bits_);
+              } else if (auto* arr_ty = llvm::dyn_cast<llvm::ArrayType>(cur_ty)) {
+                cur_ty = arr_ty->getElementType();
+                uint64_t elem_sz = dl.getTypeAllocSize(cur_ty);
+                acc = acc + idx * ctx_.bv_val(elem_sz, ptr_bits_);
+              } else if (auto* vec_ty = llvm::dyn_cast<llvm::VectorType>(cur_ty)) {
+                cur_ty = vec_ty->getElementType();
+                uint64_t elem_sz = dl.getTypeAllocSize(cur_ty);
+                acc = acc + idx * ctx_.bv_val(elem_sz, ptr_bits_);
+              } else if (auto* st_ty = llvm::dyn_cast<llvm::StructType>(cur_ty)) {
+                auto* idx_ci = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(op_i));
+                if (!idx_ci || idx_ci->getValue().getActiveBits() > 32) {
+                  mark_unsound("Invalid struct field index in dynamic GEP");
+                  acc = fresh_unsound_bv("bad_gep_struct", gep->getType(), "Invalid struct field index in dynamic GEP");
+                  break;
+                }
+                uint64_t field_idx = idx_ci->getZExtValue();
+                if (field_idx >= st_ty->getNumElements()) {
+                  mark_unsound("Out-of-bounds struct field index in dynamic GEP");
+                  acc = fresh_unsound_bv("oob_gep_struct", gep->getType(),
+                                         "Out-of-bounds struct field index in dynamic GEP");
+                  break;
+                }
+                uint64_t field_off = dl.getStructLayout(st_ty)->getElementOffset(static_cast<unsigned>(field_idx));
+                if (field_off != 0) {
+                  acc = acc + ctx_.bv_val(field_off, ptr_bits_);
+                }
+                cur_ty = st_ty->getElementType(static_cast<unsigned>(field_idx));
+              } else {
+                mark_unsound("Unsupported aggregate type in dynamic GEP");
+                acc = fresh_unsound_bv("unsupported_gep_agg", gep->getType(),
+                                       "Unsupported aggregate type in dynamic GEP");
+                break;
+              }
+            }
+            st.env.insert_or_assign(&I, acc);
+          }
+          continue;
+        }
+
+        if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+          unsigned bw = type_bw(li->getType());
+          if (li->isVolatile() || li->isAtomic()) {
+            st.env.insert_or_assign(&I, fresh_unsound_bv("volatile_load", li->getType(),
+                                                         "Volatile/atomic load not supported in Z3Translator"));
+            continue;
+          }
+          z3::expr ptr_e = eval_value(st, li->getPointerOperand()).simplify();
+          if (li->getPointerAddressSpace() == kTargetAS) {
+            const bool ram_unmodified = z3::eq(st.ram_mem, initial_ram_);
+            const unsigned byte_sz = bit_width_to_byte_size(bw);
+
+            // Seed initial_ram_ for Constant-overlay addresses referenced by a ConstantInt or SelectInst tree.
+            std::function<void(const llvm::Value*, int)> seed_const_select_addrs = [&](const llvm::Value* pop,
+                                                                                       int depth) {
+              if (!overlay_ || depth > 8) return;
+              const llvm::Value* cur = pop;
+              if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
+                cur = itp->getOperand(0);
+              } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
+                if (ce->getOpcode() == llvm::Instruction::IntToPtr) cur = ce->getOperand(0);
+              }
+              if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
+                if (ci->getBitWidth() <= 64) {
+                  seed_const_overlay_range(static_cast<VA>(ci->getZExtValue()), byte_sz);
+                }
+                return;
+              }
+              if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+                seed_const_select_addrs(sel->getTrueValue(), depth + 1);
+                seed_const_select_addrs(sel->getFalseValue(), depth + 1);
+              }
+            };
+
+            // Recursive helper for ConstantInt and SelectInst-of-ConstantInt VAs when st.ram_mem is unmodified.
+            std::function<std::optional<z3::expr>(const llvm::Value*, int)> eval_const_select_load =
+                [&](const llvm::Value* pop, int depth) -> std::optional<z3::expr> {
+              if (!overlay_ || depth > 8) return std::nullopt;
+              const llvm::Value* cur = pop;
+              if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
+                cur = itp->getOperand(0);
+              } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
+                if (ce->getOpcode() == llvm::Instruction::IntToPtr) cur = ce->getOperand(0);
+              }
+              if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
+                if (ci->getBitWidth() <= 64) {
+                  if (auto cval = overlay_->read_const_uint(ci->getZExtValue(), byte_sz)) {
+                    return ctx_.bv_val(*cval, bw);
+                  }
+                }
+                return std::nullopt;
+              }
+              if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+                auto tv = eval_const_select_load(sel->getTrueValue(), depth + 1);
+                auto fv = eval_const_select_load(sel->getFalseValue(), depth + 1);
+                if (tv && fv) {
+                  z3::expr cond_e = eval_value(st, sel->getCondition());
+                  return z3::ite(cond_e == ctx_.bv_val(1, 1), *tv, *fv).simplify();
+                }
+              }
+              return std::nullopt;
+            };
+
+            uint64_t const_va = 0;
+            if (overlay_ && (bw == 8 || bw == 16 || bw == 32 || bw == 64)) {
+              if (ptr_e.is_numeral_u64(const_va)) {
+                seed_const_overlay_range(const_va, byte_sz);
+                if (ram_unmodified) {
+                  if (auto cval = overlay_->read_const_uint(const_va, byte_sz)) {
+                    st.env.insert_or_assign(&I, ctx_.bv_val(*cval, bw));
+                    continue;
+                  }
+                }
+              } else {
+                seed_const_select_addrs(li->getPointerOperand(), 0);
+                if (ram_unmodified) {
+                  if (auto sel_val = eval_const_select_load(li->getPointerOperand(), 0)) {
+                    st.env.insert_or_assign(&I, *sel_val);
+                    continue;
+                  }
+                }
+                if (auto base_va = find_const_table_base(li->getPointerOperand())) {
+                  for (int k = 0; k < 64; ++k) {
+                    VA entry_va = *base_va + static_cast<VA>(k) * byte_sz;
+                    seed_const_overlay_range(entry_va, byte_sz);
+                  }
+                  if (ram_unmodified) {
+                    z3::expr acc = read_array_le(st.ram_mem, ptr_e, bw);
+                    for (int k = 63; k >= 0; --k) {
+                      VA entry_va = *base_va + static_cast<VA>(k) * byte_sz;
+                      if (auto entry_val = overlay_->read_const_uint(entry_va, byte_sz)) {
+                        acc = z3::ite(ptr_e == ctx_.bv_val(entry_va, ptr_bits_), ctx_.bv_val(*entry_val, bw), acc);
+                      }
+                    }
+                    st.env.insert_or_assign(&I, acc.simplify());
+                    continue;
+                  }
+                }
+              }
+            }
+            st.env.insert_or_assign(&I, read_array_le(st.ram_mem, ptr_e, bw));
+          } else {
+            st.env.insert_or_assign(&I, read_array_le(st.local_mem, ptr_e, bw));
+          }
+          continue;
+        }
+
+        if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+          if (si->isVolatile() || si->isAtomic()) {
+            out.sound = false;
+            if (out.unsound_reason.empty()) {
+              out.unsound_reason = "Volatile/atomic store not supported in Z3Translator";
+            }
+          }
+          z3::expr val_e = eval_value(st, si->getValueOperand());
+          z3::expr ptr_e = eval_value(st, si->getPointerOperand()).simplify();
+          if (si->getPointerAddressSpace() == kTargetAS) {
+            uint64_t store_va = 0;
+            if (overlay_ && ptr_e.is_numeral_u64(store_va)) {
+              seed_const_overlay_range(store_va, bit_width_to_byte_size(val_e.get_sort().bv_size()));
+            }
+            st.ram_mem = write_array_le(st.ram_mem, ptr_e, val_e);
+          } else {
+            st.local_mem = write_array_le(st.local_mem, ptr_e, val_e);
+          }
+          continue;
+        }
+
+        if (auto* call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+          if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(&I)) {
+            if (intr->getIntrinsicID() == llvm::Intrinsic::trap) {
+              out.trapped = (out.trapped || st.reach).simplify();
+              break;
+            }
+            if (intr->getType()->isStructTy()) continue;
+            if (intr->getIntrinsicID() == llvm::Intrinsic::memset) {
+              if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(intr); msi && msi->isVolatile()) {
+                mark_unsound("Volatile llvm.memset");
+                continue;
+              }
+              if (intr->arg_size() >= 3 && intr->getArgOperand(0)->getType()->getPointerAddressSpace() == 0) {
+                z3::expr dst = eval_value(st, intr->getArgOperand(0));
+                z3::expr fill = eval_value(st, intr->getArgOperand(1));
+                if (fill.get_sort().bv_size() != 8) {
+                  fill = (fill.get_sort().bv_size() > 8) ? fill.extract(7, 0)
+                                                         : z3::zext(fill, 8 - fill.get_sort().bv_size());
+                }
+                auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(intr->getArgOperand(2));
+                if (len_ci && len_ci->getValue().getActiveBits() <= 64 && len_ci->getZExtValue() <= 64) {
+                  uint64_t len = len_ci->getZExtValue();
+                  for (uint64_t b = 0; b < len; ++b) {
+                    z3::expr off_addr = (b == 0) ? dst : (dst + ctx_.bv_val(b, ptr_bits_));
+                    st.local_mem = z3::store(st.local_mem, off_addr, fill);
+                  }
+                } else {
+                  z3::expr len_e = eval_value(st, intr->getArgOperand(2));
+                  if (len_e.get_sort().bv_size() != ptr_bits_) {
+                    len_e = (len_e.get_sort().bv_size() > ptr_bits_)
+                                ? len_e.extract(ptr_bits_ - 1, 0)
+                                : z3::zext(len_e, ptr_bits_ - len_e.get_sort().bv_size());
+                  }
+                  z3::expr idx = ctx_.bv_const("__memset_idx", ptr_bits_);
+                  z3::expr in_range = z3::ult(idx - dst, len_e);
+                  st.local_mem = z3::lambda(idx, z3::ite(in_range, fill, z3::select(st.local_mem, idx)));
+                }
+                continue;
+              }
+            }
+            if (intr->getIntrinsicID() == llvm::Intrinsic::addressofreturnaddress) {
+              st.env.insert_or_assign(&I, ctx_.bv_val(uint64_t{kSymRetAddrVal}, ptr_bits_));
+              continue;
+            }
+            active_st = &st;
+            Z3EvalResult pure_intr = z3_eval_pure_instruction(intr, eval_ctx);
+            active_st = nullptr;
+            if (pure_intr.ok()) {
+              st.env.insert_or_assign(&I, std::move(*pure_intr.expr));
+              continue;
+            }
+          }
+
+          if (const auto* callee = call->getCalledFunction()) {
+            llvm::StringRef cname = callee->getName();
+            const intrinsics::Kind ikind = intrinsics::classify(cname);
+            const intrinsics::Z3Policy ipol = intrinsics::z3_policy(ikind);
+
+            if (ipol == intrinsics::Z3Policy::IndirectJump && call->arg_size() >= 1) {
+              z3::expr target_bv = eval_value(st, call->getArgOperand(0));
+              VA insn_va = 0;
+              if (call->arg_size() >= 2) {
+                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1))) {
+                  insn_va = ci->getZExtValue();
+                }
+              }
+              if (const auto* jmp_ci = llvm::dyn_cast<llvm::CallInst>(call)) {
+                out.indirect_jumps.push_back({jmp_ci, insn_va, bb->getName().str(), st.reach, target_bv});
+              }
+              continue;
+            }
+
+            if (ipol == intrinsics::Z3Policy::FreshPerInvocation) {
+              if (call->getType()->isIntegerTy()) {
+                unsigned rbw = call->getType()->getIntegerBitWidth();
+                std::string nm = "clobber_reg_" + std::to_string(next_undef_id_++);
+                st.env.insert_or_assign(&I, ctx_.bv_const(nm.c_str(), rbw));
+              } else {
+                mark_unsound("Non-integer clobber_reg return type in Z3Translator");
+                if (!call->getType()->isVoidTy()) {
+                  st.env.insert_or_assign(
+                      &I, fresh_unsound_bv("clobber_reg_bad", call->getType(), "Non-integer clobber_reg return type"));
+                }
+              }
+              continue;
+            }
+
+            if (ipol == intrinsics::Z3Policy::InvalidateMemory) {
+              mark_unsound("Memory clobber_range: " + cname.str());
+              st.ram_mem = ctx_.constant(("ram_postcall_" + std::to_string(next_undef_id_++)).c_str(),
+                                         ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+              st.local_mem = ctx_.constant(("local_postcall_" + std::to_string(next_undef_id_++)).c_str(),
+                                           ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+              if (!call->getType()->isVoidTy()) {
+                st.env.insert_or_assign(&I, fresh_unsound_bv("clobber_range_ret", call->getType(),
+                                                             "Non-void clobber_range in Z3Translator"));
+              }
+              continue;
+            }
+
+            const bool is_pure_intrinsic_uf = (ipol == intrinsics::Z3Policy::PureEntryUF);
+            const bool is_generic_pure_external_uf =
+                (ipol == intrinsics::Z3Policy::None && callee->isDeclaration() && callee->doesNotAccessMemory() &&
+                 !call->doesNotReturn() && !callee->doesNotReturn() && !call->getType()->isVoidTy());
+            const bool is_pure_external_uf = is_pure_intrinsic_uf || is_generic_pure_external_uf;
+            if (!is_pure_external_uf) {
+              if (!callee->isDeclaration()) {
+                mark_unsound("Call to defined helper function not inlined: " + cname.str());
+              } else {
+                mark_unsound("Impure external call: " + cname.str());
+              }
+              if (!callee->doesNotAccessMemory() && !callee->onlyReadsMemory()) {
+                st.ram_mem = ctx_.constant(("ram_postcall_" + std::to_string(next_undef_id_++)).c_str(),
+                                           ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+                st.local_mem = ctx_.constant(("local_postcall_" + std::to_string(next_undef_id_++)).c_str(),
+                                             ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+              }
+            }
+            if (call->getType()->isIntegerTy()) {
+              unsigned rbw = call->getType()->getIntegerBitWidth();
+              if (!is_pure_external_uf) {
+                std::string nm = "call_ret_" + std::to_string(next_undef_id_++);
+                st.env.insert_or_assign(&I, ctx_.bv_const(nm.c_str(), rbw));
+                continue;
+              }
+              z3::sort_vector domain(ctx_);
+              z3::expr_vector args(ctx_);
+              std::string uf_name = cname.str() + "__r" + std::to_string(rbw);
+              for (unsigned k = 0; k < call->arg_size(); ++k) {
+                z3::expr av = eval_value(st, call->getArgOperand(k));
+                domain.push_back(av.get_sort());
+                args.push_back(av);
+                uf_name += "_" + std::to_string(av.get_sort().bv_size());
+              }
+              z3::func_decl uf = ctx_.function(uf_name.c_str(), domain, ctx_.bv_sort(rbw));
+              st.env.insert_or_assign(&I, uf(args));
+              continue;
+            }
+            if (!call->getType()->isVoidTy()) {
+              st.env.insert_or_assign(
+                  &I, fresh_unsound_bv("unsupported_call", call->getType(),
+                                       "Unsupported non-integer call return type in Z3Translator: " + cname.str()));
+              continue;
+            }
+          } else {
+            out.sound = false;
+            out.unsound_reason = "Indirect call not supported in Z3Translator";
+            st.ram_mem = ctx_.constant(("ram_postcall_" + std::to_string(next_undef_id_++)).c_str(),
+                                       ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+            if (!call->getType()->isVoidTy()) {
+              st.env.insert_or_assign(&I, fresh_unsound_bv("unsupported_icall", call->getType(),
+                                                           "Indirect call not supported in Z3Translator"));
+            }
+          }
+          continue;
+        }
+
+        if (auto* br = llvm::dyn_cast<llvm::BranchInst>(&I)) {
+          if (br->isUnconditional()) {
+            push_edge(br->getSuccessor(0), ctx_.bool_val(true), st);
+          } else {
+            z3::expr cv = eval_value(st, br->getCondition());
+            z3::expr cb = (cv == ctx_.bv_val(1, 1)).simplify();
+            push_edge(br->getSuccessor(0), cb, st);
+            push_edge(br->getSuccessor(1), !cb, st);
+          }
+          break;
+        }
+
+        if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(&I)) {
+          z3::expr cv = eval_value(st, sw->getCondition());
+          z3::expr any_case = ctx_.bool_val(false);
+          for (const auto& cs : sw->cases()) {
+            z3::expr k = z3_bv_from_apint(ctx_, cs.getCaseValue()->getValue());
+            z3::expr m = (cv == k);
+            any_case = any_case || m;
+            push_edge(cs.getCaseSuccessor(), m, st);
+          }
+          push_edge(sw->getDefaultDest(), !any_case, st);
+          break;
+        }
+
+        if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(&I)) {
+          z3::expr rv = ret->getReturnValue() ? eval_value(st, ret->getReturnValue()) : ctx_.bv_val(0, ptr_bits_);
+          returns.push_back({st.reach, rv, st.local_mem, st.ram_mem});
+          break;
+        }
+
+        if (!llvm::isa<llvm::UnreachableInst>(&I)) {
+          active_st = &st;
+          Z3EvalResult pure_res = z3_eval_pure_instruction(&I, eval_ctx);
+          active_st = nullptr;
+          if (pure_res.ok()) {
+            st.env.insert_or_assign(&I, std::move(*pure_res.expr));
+            continue;
+          }
+          std::string reason = pure_res.reason.empty()
+                                   ? (std::string("Unsupported instruction in Z3Translator: ") + I.getOpcodeName())
+                                   : pure_res.reason;
+          if (!I.getType()->isVoidTy()) {
+            st.env.insert_or_assign(&I, fresh_unsound_bv("unsupported_inst", I.getType(), reason));
+          } else {
+            mark_unsound(reason);
+          }
+        }
+      }
+    }
+
+    pending_in = std::move(next_iter_backedges);
+    if (pending_in.empty()) break;
+  }
+
+  if (returns.empty()) {
+    out.ret_expr = ctx_.bv_val(0, ptr_bits_);
+    out.ram_mem = initial_ram_;
+    out.returned = ctx_.bool_val(false);
+  } else {
+    z3::expr acc_ret = returns.back().val;
+    z3::expr acc_lmem = returns.back().local_mem;
+    z3::expr acc_rmem = returns.back().ram_mem;
+    z3::expr any_ret = returns.back().cond;
+    for (int i = static_cast<int>(returns.size()) - 2; i >= 0; --i) {
+      acc_ret = z3::ite(returns[i].cond, returns[i].val, acc_ret);
+      acc_lmem = z3::ite(returns[i].cond, returns[i].local_mem, acc_lmem);
+      acc_rmem = z3::ite(returns[i].cond, returns[i].ram_mem, acc_rmem);
+      any_ret = any_ret || returns[i].cond;
+    }
+    out.ret_expr = acc_ret.simplify();
+    out.ram_mem = acc_rmem.simplify();
+    out.returned = any_ret.simplify();
+    if (raw_abi) {
+      for (size_t i = 0; i < rnames.size(); ++i) {
+        if (rnames[i] == "rsp" || rnames[i] == "esp") continue;
+        out.state_out.emplace(
+            i, read_array_le(acc_lmem, ctx_.bv_val(kStatePtrVal + i * ptr_bytes_, ptr_bits_), ptr_bits_).simplify());
+      }
+    }
+  }
+
+  return out;
+}
+
+void Z3Translator::seed_const_overlay_range(VA va, size_t n) {
+  if (!overlay_) return;
+  for (size_t b = 0; b < n; ++b) {
+    if (UINT64_MAX - va < b) break;
+    MemoryMutability mut = MemoryMutability::Mutable;
+    auto ob = overlay_->read_byte(va + b, &mut);
+    if (ob && mut == MemoryMutability::Constant) {
+      seeded_ram_bytes_.emplace(va + b, *ob);
+    }
+  }
+}
+
+z3::solver make_equiv_solver(z3::context& ctx, uint32_t timeout_ms) {
+  z3::tactic simp(ctx, "simplify");
+  z3::tactic skip(ctx, "skip");
+
+  z3::params blast_p(ctx);
+  blast_p.set("max_inflation", 4U);
+  blast_p.set("max_steps", 10000U);
+  z3::tactic blast_ite = z3::with(z3::tactic(ctx, "blast-term-ite"), blast_p) | skip;
+
+  z3::params ctx_p(ctx);
+  ctx_p.set("max_steps", 10000U);
+  z3::tactic ctx_simp = z3::with(z3::tactic(ctx, "ctx-simplify"), ctx_p) | skip;
+
+  z3::tactic base(ctx, "default");
+  z3::tactic pipeline = simp & blast_ite & simp & ctx_simp & base;
+  z3::solver solver = pipeline.mk_solver();
+  z3::params p(ctx);
+  p.set("timeout", timeout_ms);
+  solver.set(p);
+  return solver;
+}
+
+}  // namespace karyo::z3_detail

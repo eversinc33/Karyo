@@ -25,7 +25,7 @@ def test_concolic_state_proxy_expires_outside_callback(tmp_path: Path) -> None:
 
     cfg = karyo.ConcolicConfig(
         entry_va=0x140001000,
-        max_nodes=16,
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=16),
         node_key=karyo.NodeKeySpec(custom_key_fn=custom_key),
     )
     res = proj.explore_concolic(cfg)
@@ -51,7 +51,7 @@ def test_concolic_symbolic_rep_movsb_terminates_cleanly(tmp_path: Path) -> None:
     cfg = karyo.ConcolicConfig(
         entry_va=0x140001000,
         symbolic_regs=["RCX", "RSI", "RDI"],
-        max_nodes=32,
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=32),
     )
     res = proj.explore_concolic(cfg)
     assert res.ir is not None
@@ -84,7 +84,10 @@ def test_concolic_avx_ymm_registers_no_overflow(tmp_path: Path) -> None:
     code += b"\x66\x48\x0F\x7E\xC0\xC3"
 
     proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, bytes(code), tmp_path / "avx_ws")
-    cfg = karyo.ConcolicConfig(entry_va=0x140001000, max_nodes=16)
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        budgets=karyo.ConcolicBudgetSpec(max_nodes=16),
+    )
     res = proj.explore_concolic(cfg)
     assert res.ir is not None
     ok, err = res.ir.verify()

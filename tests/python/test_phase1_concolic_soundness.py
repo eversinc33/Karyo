@@ -10,7 +10,15 @@ import sys
 from pathlib import Path
 
 import karyo
-from karyo import CallBoundarySpec, CallEffect, ConcolicConfig, NodeKeySpec
+from karyo import (
+    CallBoundarySpec,
+    CallEffect,
+    ConcolicConfig,
+    ConcolicIndirectSpec,
+    ConcolicMemorySpec,
+    ConcolicPostOptSpec,
+    NodeKeySpec,
+)
 from test_extracted_vm_regressions import _build_pe32_three_sections
 from test_patcher_and_abi_hardening import _build_pe32_with_reloc
 from test_phase4_vm_devirt_e2e import build_pe64_three_sections
@@ -419,7 +427,7 @@ def test_finite_targets_keeps_sentinel_exit_and_expand_classifies_external(tmp_p
         ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
-            resolve_indirect_finite_domain=True,
+            indirect=ConcolicIndirectSpec(finite_domain=True),
             call_boundary=CallBoundarySpec(speculative_indirect_tail_calls=False),
         )
     )
@@ -499,7 +507,7 @@ def test_multi_hop_cycle_keeps_fswdef_open_and_dynamic_stack_store_dirty(tmp_pat
         entry_va=0x140001000,
         num_args=1,
         symbolic_regs=["RCX"],
-        resolve_indirect_finite_domain=False,
+        indirect=ConcolicIndirectSpec(finite_domain=False),
         node_key=NodeKeySpec(dispatcher_ranges=[(0x140001000, 0x140001100)]),
     )
     r0 = proj_a.explore_concolic(cfg_a)
@@ -565,7 +573,7 @@ def test_multi_hop_cycle_keeps_fswdef_open_and_dynamic_stack_store_dirty(tmp_pat
         stack_base=stack_base,
         stack_top=stack_top,
         num_args=1,
-        opt_level="none",
+        post_opt=ConcolicPostOptSpec(level="none"),
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x401000, 0x401040)],
             external_ranges=[(0x401100, 0x401200)],
@@ -606,9 +614,11 @@ def test_post_opt_neg_bias_rejects_oob_dmax_and_compact_stack_large_neg_offset(t
     cfg_a = ConcolicConfig(
         entry_va=0x401000,
         symbolic_caller_stack_args=True,
-        arenas=[karyo.MemoryArena("small_buf", 0x403030, 0x40)],
-        attach_dynamic_arena_accesses=True,
-        opt_pipeline="default<O2>",
+        memory=ConcolicMemorySpec(arenas=[karyo.MemoryArena("small_buf", 0x403030, 0x40)]),
+        post_opt=ConcolicPostOptSpec(
+            pipeline="default<O2>",
+            attach_dynamic_arena_accesses=True,
+        ),
         call_boundary=CallBoundarySpec(internal_ranges=[(0x401000, 0x401040)]),
     )
     res_a = proj_a.explore_concolic(cfg_a)
@@ -655,8 +665,10 @@ def test_post_opt_neg_bias_rejects_oob_dmax_and_compact_stack_large_neg_offset(t
         func_name="neg_off_fn",
         num_args=1,
         symbolic_caller_stack_args=True,
-        attach_dynamic_arena_accesses=True,
-        opt_pipeline="default<O2>",
+        post_opt=ConcolicPostOptSpec(
+            pipeline="default<O2>",
+            attach_dynamic_arena_accesses=True,
+        ),
         call_boundary=CallBoundarySpec(internal_ranges=[(0x401000, 0x401060)]),
     )
     res_b = proj_b.explore_concolic(cfg_b)
@@ -700,7 +712,7 @@ def test_func_summary_mutable_tail_jump_and_bogus_preserved_and_implicit_regs(tm
     res_a = proj_a.explore_concolic(
         ConcolicConfig(
             entry_va=0x401000,
-            writable_image="unknown",
+            memory=ConcolicMemorySpec(writable_image="unknown"),
             call_boundary=CallBoundarySpec(
                 internal_ranges=[(0x401000, 0x401040)],
                 external_ranges=[(0x401500, 0x401600)],

@@ -93,7 +93,11 @@ add_library(karyo_core STATIC
   src/ir_verbs.cpp
   src/cobra_mba.cpp
   src/z3_ir_eval.cpp
-  src/z3_engine.cpp
+  src/z3/concrete_eval.cpp
+  src/z3/translator.cpp
+  src/z3/verify_equiv.cpp
+  src/z3/opaque_predicates.cpp
+  src/z3/indirect_branches.cpp
   src/concolic/state.cpp
   src/concolic/post_opt.cpp
   src/concolic/indirect.cpp

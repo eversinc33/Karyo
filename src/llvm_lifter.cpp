@@ -438,6 +438,45 @@ std::unordered_map<std::string, VA> LiftedModule::extern_symbols() const {
   return out;
 }
 
+std::vector<VA> LiftedModule::external_call_targets() const {
+  std::vector<VA> targets;
+  if (!mod_) return targets;
+  const auto ext_syms = extern_symbols();
+  std::unordered_set<VA> seen;
+  for (const llvm::Function& F : *mod_) {
+    if (F.isDeclaration()) continue;
+    for (const llvm::BasicBlock& BB : F) {
+      for (const llvm::Instruction& I : BB) {
+        const auto* cb = llvm::dyn_cast<llvm::CallBase>(&I);
+        if (!cb) continue;
+        const llvm::Value* called = cb->getCalledOperand();
+        if (!called) continue;
+        const auto* callee = llvm::dyn_cast<llvm::Function>(called->stripPointerCasts());
+        if (!callee) continue;
+        llvm::StringRef raw_nm = callee->getName();
+        llvm::StringRef nm = raw_nm;
+        // Strip leading \01 mangling prefix if present
+        if (!nm.empty() && nm.front() == '\x01') nm = nm.drop_front(1);
+        if (nm.starts_with(intrinsics::kSymVaPrefix)) {
+          llvm::StringRef rest = nm.drop_front(intrinsics::kSymVaPrefix.size());
+          size_t at_pos = rest.find('@');
+          if (at_pos != llvm::StringRef::npos) rest = rest.take_front(at_pos);
+          uint64_t va = 0;
+          if (!rest.empty() && !rest.getAsInteger(16, va)) {
+            if (seen.insert(va).second) targets.push_back(va);
+          }
+        } else if (auto it = ext_syms.find(raw_nm.str()); it != ext_syms.end()) {
+          if (seen.insert(it->second).second) targets.push_back(it->second);
+        } else if (auto it2 = ext_syms.find(nm.str()); it2 != ext_syms.end()) {
+          if (seen.insert(it2->second).second) targets.push_back(it2->second);
+        }
+      }
+    }
+  }
+  std::sort(targets.begin(), targets.end());
+  return targets;
+}
+
 std::vector<uint8_t> LiftedModule::emit_coff_object() const {
   // Refuse to compile incomplete IR containing live intrinsics forbidden in COFF codegen.
   for (const llvm::Function& F : *mod_) {

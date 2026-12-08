@@ -21,7 +21,14 @@
 
 namespace karyo::concolic {
 
-/// Explicit input/output context for standalone post-exploration IR optimization.
+/// Outputs produced by standalone post-exploration IR optimization.
+struct PostOptResult {
+  std::unordered_map<std::string, VA> auto_bound_syms;
+  std::unordered_set<std::string> resolved_sentinel_sites;
+  std::vector<ConcolicUnresolvedSite> unresolved_sites;
+};
+
+/// Read-only inputs for standalone post-exploration IR optimization.
 /// Keeps `ConcolicPostOptimizer` decoupled from `ExplorerSession` so optimizing an output
 /// `LiftedModule` clone never mutates live exploration state or arenas.
 struct PostOptContext {
@@ -34,9 +41,7 @@ struct PostOptContext {
   int stack_alloca_idx = -1;
   const std::unordered_map<VA, IATImportBinding>& iat_imports;
   std::function<std::optional<CallEffect>(VA)> classify_external_target;
-  std::unordered_map<std::string, VA>& auto_bound_syms;
-  std::unordered_set<std::string>& resolved_sentinel_sites;
-  std::vector<ConcolicUnresolvedSite>& unresolved_sites;
+  const std::unordered_map<std::string, VA>& existing_bound_syms;
 };
 
 /// Standalone post-exploration IR lowering & optimization pipeline (`RegsOnly` and 3-round `Full`).
@@ -45,11 +50,11 @@ class ConcolicPostOptimizer {
   explicit ConcolicPostOptimizer(PostOptContext ctx);
 
   /// Promotes `%karyo_regs` to readable SSA while keeping arena allocas anchored.
-  void run_regs_only();
+  PostOptResult run_regs_only();
 
   /// Runs the full 3-round SROA, arena/sub-buffer attachment, overlay folding, stack frame
   /// remapping, and Round-3 (`O3` or `opts.post_opt.pipeline`) optimization pipeline.
-  void run_full();
+  PostOptResult run_full();
 
  private:
   struct SubBuffer {
@@ -79,6 +84,7 @@ class ConcolicPostOptimizer {
   llvm::Module* mod_ = nullptr;
   llvm::Function* fn_ = nullptr;
   std::vector<llvm::WeakVH> arena_allocas_;
+  PostOptResult result_;
 };
 
 }  // namespace karyo::concolic

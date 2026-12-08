@@ -380,7 +380,7 @@ def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> No
             entry_va=0x140001000,
             func_name="sub_140001000",
             num_args=1,
-            resolve_indirect_z3=True,
+            indirect=karyo.ConcolicIndirectSpec(use_z3=True),
         ),
         overlay=ov,
     )
@@ -395,7 +395,7 @@ def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> No
                 entry_va=0x140001000,
                 func_name="sub_140001000",
                 num_args=1,
-                resolve_indirect_z3=True,
+                indirect=karyo.ConcolicIndirectSpec(use_z3=True),
             ),
             overlay=ov,
         )
@@ -425,7 +425,12 @@ def test_concolic_z3_verify_equiv_raw_vs_optimized(tmp_path: Path) -> None:
     proj = karyo.create(exe, tmp_path / "ws")
 
     raw_res = proj.explore_concolic(
-        karyo.ConcolicConfig(entry_va=0x140001000, func_name="sub_140001000", num_args=2, opt_level="none")
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="sub_140001000",
+            num_args=2,
+            post_opt=karyo.ConcolicPostOptSpec(level="none"),
+        )
     )
     opt_res = proj.explore_concolic(
         karyo.ConcolicConfig(entry_va=0x140001000, func_name="sub_140001000", num_args=2)
@@ -1033,7 +1038,7 @@ def test_cet_lifting_state_expr_reg_mem_and_monolithic_pdata_split(tmp_path: Pat
         cfg = karyo.ConcolicConfig(
             entry_va=0x140001000,
             node_key=karyo.NodeKeySpec(vpc_expr=karyo.StateExpr.reg_mem("rbp", 0x10, 8)),
-            max_nodes=32,
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=32),
         )
         res = proj.func(0x140001000).explore_concolic(config=cfg)
         assert res.ir.verify()[0]
@@ -1102,7 +1107,7 @@ def test_concolic_fork_on_setcc_resolves_branchless_vm_jcc(tmp_path):
                 entry_end_va=0x140001200,
                 internal_ranges=[(0x140001000, 0x140001200)],
             ),
-            max_nodes=64,
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=64),
             fork_on_setcc=True,
         )
         res = proj.explore_concolic(cfg)
@@ -1159,7 +1164,7 @@ def test_concolic_preserves_iat_data_loads(tmp_path):
                 entry_end_va=0x140001040,
                 internal_ranges=[(0x140001000, 0x140001040)],
             ),
-            max_nodes=32,
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=32),
         )
         res = proj.explore_concolic(cfg)
         assert res.ir.verify()[0]
@@ -1289,7 +1294,7 @@ def test_concolic_subbuffer_splitting_folds_stack_xor_string_loop(tmp_path):
                 external_ranges=[(0x140001080, 0x140001200)],
                 stack_out_param_sync_bytes=16,
             ),
-            max_nodes=128,
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=128),
         )
         res = proj.explore_concolic(cfg)
         assert res.ir.verify()[0]
@@ -1329,7 +1334,7 @@ def test_concolic_x64_32bit_xchg_zero_extends_and_absorbing_folds(tmp_path: Path
             entry_va=0x140001000,
             func_name="xchg_zext_absorb",
             num_args=1,
-            max_nodes=64,
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=64),
         )
     )
     assert res.ir.verify()[0]
@@ -1392,7 +1397,7 @@ def test_concolic_twoval_branchless_table_load_forks_vm_jcc_loop(tmp_path: Path)
                 entry_end_va=0x140001080,
                 internal_ranges=[(0x140001000, 0x140001080)],
             ),
-            max_nodes=256,
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=256),
         )
     )
     assert res.ir.verify()[0]
@@ -1442,7 +1447,7 @@ def test_concolic_overlapping_misaligned_alloca_store_to_load_forwarding(tmp_pat
             entry_va=0x140001000,
             func_name="misaligned_fwd",
             num_args=1,
-            max_nodes=64,
+            budgets=karyo.ConcolicBudgetSpec(max_nodes=64),
         )
     )
     assert res.ir.verify()[0]

@@ -131,6 +131,7 @@ class ExplorerSession {
   bool may_alias_local_stack(llvm::Value* addr_ir, const ConcolicState& st) const;
   bool may_alias_local_stack(llvm::Value* addr_ir, const ExecStep& s) const;
   void invalidate_non_arena_mem_ov(ConcolicState& st, bool invalidate_stack = false) const;
+  std::optional<uint8_t> read_concrete_byte(VA bva, const ConcolicState& st) const;
   bool read_concrete_mem(VA va, uint32_t size, const ConcolicState& st, llvm::APInt& out) const;
   void read_partial_concrete_mem(VA va, uint32_t size, const ConcolicState& st, uint16_t& out_mask,
                                  std::array<uint8_t, 16>& out_bytes) const;
@@ -170,8 +171,9 @@ class ExplorerSession {
   bool is_security_check_cookie(VA target) const;
   const IATImportBinding* resolve_iat_load_target(const llvm::Value* v) const;
   void populate_iat_call_effect(const IATImportBinding& binding, CallEffect& out_eff) const;
+  void record_auto_bound_symbol(const CallEffect& eff, VA target);
   TargetKind classify_target(const ConcolicState& st, bool has_target, VA target, bool is_call_or_jmp_out,
-                             CallEffect& out_eff, VA site_pc = 0);
+                             CallEffect& out_eff, VA site_pc = 0, bool record_auto_bound = true);
   bool is_auto_inline_leaf(VA target);
   void pop_and_continue_after_call(ExecStep& s, const NodeKey& nk, llvm::Value* call_res, uint32_t extra_pop,
                                    llvm::IRBuilder<>& ir, bool is_call = false);

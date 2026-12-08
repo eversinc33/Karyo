@@ -409,7 +409,8 @@ class Project:
         self,
         session_handle: Any,
         *,
-        config: ConcolicConfig,
+        config: Optional[ConcolicConfig],
+        default_config: ConcolicConfig,
         va: int,
         resume_ir: Optional[LiftedIR] = None,
         site_targets: Optional[Dict[Any, Sequence[int]]] = None,
@@ -417,7 +418,8 @@ class Project:
         overlay: Optional[OverlayMap] = None,
     ) -> ConcolicResult:
         ov_handle = overlay._handle if overlay is not None else None
-        resume_dict: Dict[str, Any] = {"config": config.to_dict()}
+        eff_cfg = config if config is not None else default_config
+        resume_dict: Dict[str, Any] = {"config": eff_cfg.to_dict()}
         if resume_ir is not None:
             resume_dict["resume_module"] = resume_ir._handle
         if site_targets is not None:
@@ -428,7 +430,7 @@ class Project:
             self._handle, session_handle, resume_dict, ov_handle
         )
         mod = LiftedIR(raw["module"], project=self, va=va)
-        return self._build_concolic_result(mod, raw, config=config, va=va)
+        return self._build_concolic_result(mod, raw, config=default_config, va=va)
 
     def explore_concolic_batch(
         self,

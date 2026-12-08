@@ -427,6 +427,86 @@ class CallBoundarySpec:
 
 
 @dataclass
+class ConcolicMemorySpec:
+    writable_image: str = "file"  # "file" | "unknown"
+    symbolic_store_invalidates_writable: bool = False
+    symbolic_store_invalidates_stack: bool = True
+    arenas: Sequence[MemoryArena] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        if self.writable_image == "unknown":
+            wr_unk = True
+        elif self.writable_image == "file":
+            wr_unk = False
+        else:
+            raise ValueError(
+                f"ConcolicMemorySpec.writable_image must be 'file' or 'unknown', got {self.writable_image!r}"
+            )
+        return {
+            "writable_image_unknown": wr_unk,
+            "symbolic_store_invalidates_writable": bool(self.symbolic_store_invalidates_writable),
+            "symbolic_store_invalidates_stack": bool(self.symbolic_store_invalidates_stack),
+            "arenas": [{"name": a.name, "base_va": a.base_va, "size": a.size} for a in self.arenas],
+        }
+
+
+@dataclass
+class ConcolicBudgetSpec:
+    max_nodes: int = 25000
+    max_node_revisits: int = 16
+    max_node_splits: int = 64
+    max_concrete_loop_iters: int = 2048
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "max_nodes": int(self.max_nodes),
+            "max_node_revisits": int(self.max_node_revisits),
+            "max_node_splits": int(self.max_node_splits),
+            "max_concrete_loop_iters": int(self.max_concrete_loop_iters),
+        }
+
+
+@dataclass
+class ConcolicIndirectSpec:
+    finite_domain: bool = True
+    max_rounds: int = 128
+    use_z3: bool = False
+    z3_timeout_ms: int = 1500
+    z3_max_blocks: int = 128
+    recover_rsp_on_resume: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "finite_domain": bool(self.finite_domain),
+            "max_rounds": int(self.max_rounds),
+            "use_z3": bool(self.use_z3),
+            "z3_timeout_ms": int(self.z3_timeout_ms),
+            "z3_max_blocks": int(self.z3_max_blocks),
+            "recover_rsp_on_resume": bool(self.recover_rsp_on_resume),
+        }
+
+
+@dataclass
+class ConcolicPostOptSpec:
+    level: str = "full"  # "full" | "regs_only" | "none"
+    pipeline: str = ""
+    run_cobra_mba: bool = False
+    attach_dynamic_arena_accesses: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        if self.level not in ("full", "regs_only", "none"):
+            raise ValueError(
+                f"ConcolicPostOptSpec.level must be 'full', 'regs_only', or 'none', got {self.level!r}"
+            )
+        return {
+            "level": self.level,
+            "pipeline": self.pipeline,
+            "run_cobra_mba": bool(self.run_cobra_mba),
+            "attach_dynamic_arena_accesses": bool(self.attach_dynamic_arena_accesses),
+        }
+
+
+@dataclass
 class ConcolicConfig:
     entry_va: int = 0
     func_name: str = ""
@@ -440,27 +520,13 @@ class ConcolicConfig:
     initial_reg_policy: str = "symbolic"  # "symbolic" | "zero"
     num_args: int = 4
     symbolic_caller_stack_args: bool = True
-    writable_image: str = "file"  # "file" | "unknown"
-    symbolic_store_invalidates_writable: bool = False
-    symbolic_store_invalidates_stack: bool = True
-    arenas: Sequence[MemoryArena] = ()
+    fork_on_setcc: bool = False
+    memory: ConcolicMemorySpec = field(default_factory=ConcolicMemorySpec)
     node_key: NodeKeySpec = field(default_factory=NodeKeySpec)
     call_boundary: CallBoundarySpec = field(default_factory=CallBoundarySpec)
-    max_nodes: int = 25000
-    max_node_revisits: int = 16
-    max_node_splits: int = 64
-    max_concrete_loop_iters: int = 2048
-    opt_level: str = "full"  # "full" | "regs_only" | "none"
-    opt_pipeline: str = ""
-    run_cobra_mba: bool = False
-    fork_on_setcc: bool = False
-    resolve_indirect_finite_domain: bool = True
-    max_indirect_resolve_rounds: int = 128
-    resolve_indirect_z3: bool = False
-    z3_indirect_timeout_ms: int = 1500
-    z3_indirect_max_blocks: int = 128
-    recover_rsp_on_resume: bool = True
-    attach_dynamic_arena_accesses: bool = True
+    budgets: ConcolicBudgetSpec = field(default_factory=ConcolicBudgetSpec)
+    indirect: ConcolicIndirectSpec = field(default_factory=ConcolicIndirectSpec)
+    post_opt: ConcolicPostOptSpec = field(default_factory=ConcolicPostOptSpec)
 
     def to_dict(self) -> Dict[str, Any]:
         if self.initial_reg_policy == "symbolic":
@@ -470,20 +536,6 @@ class ConcolicConfig:
         else:
             raise ValueError(
                 f"ConcolicConfig.initial_reg_policy must be 'symbolic' or 'zero', got {self.initial_reg_policy!r}"
-            )
-
-        if self.writable_image == "unknown":
-            wr_unk = True
-        elif self.writable_image == "file":
-            wr_unk = False
-        else:
-            raise ValueError(
-                f"ConcolicConfig.writable_image must be 'file' or 'unknown', got {self.writable_image!r}"
-            )
-
-        if self.opt_level not in ("full", "regs_only", "none"):
-            raise ValueError(
-                f"ConcolicConfig.opt_level must be 'full', 'regs_only', or 'none', got {self.opt_level!r}"
             )
 
         return {
@@ -499,27 +551,13 @@ class ConcolicConfig:
             "symbolic_non_arg_regs": sym_non_arg,
             "num_args": self.num_args,
             "symbolic_caller_stack_args": self.symbolic_caller_stack_args,
-            "writable_image_unknown": wr_unk,
-            "symbolic_store_invalidates_writable": bool(self.symbolic_store_invalidates_writable),
-            "symbolic_store_invalidates_stack": bool(self.symbolic_store_invalidates_stack),
-            "arenas": [{"name": a.name, "base_va": a.base_va, "size": a.size} for a in self.arenas],
+            "fork_on_setcc": self.fork_on_setcc,
+            "memory": self.memory.to_dict(),
             "node_key": self.node_key.to_dict(),
             "call_boundary": self.call_boundary.to_dict(),
-            "max_nodes": self.max_nodes,
-            "max_node_revisits": self.max_node_revisits,
-            "max_node_splits": self.max_node_splits,
-            "max_concrete_loop_iters": self.max_concrete_loop_iters,
-            "opt_level": self.opt_level,
-            "opt_pipeline": self.opt_pipeline,
-            "run_cobra_mba": self.run_cobra_mba,
-            "fork_on_setcc": self.fork_on_setcc,
-            "resolve_indirect_finite_domain": bool(self.resolve_indirect_finite_domain),
-            "max_indirect_resolve_rounds": int(self.max_indirect_resolve_rounds),
-            "resolve_indirect_z3": bool(self.resolve_indirect_z3),
-            "z3_indirect_timeout_ms": int(self.z3_indirect_timeout_ms),
-            "z3_indirect_max_blocks": int(self.z3_indirect_max_blocks),
-            "recover_rsp_on_resume": bool(self.recover_rsp_on_resume),
-            "attach_dynamic_arena_accesses": bool(self.attach_dynamic_arena_accesses),
+            "budgets": self.budgets.to_dict(),
+            "indirect": self.indirect.to_dict(),
+            "post_opt": self.post_opt.to_dict(),
         }
 
 
@@ -605,7 +643,8 @@ class ConcolicSession:
         eff_ir = resume_ir if resume_ir is not None else self._default_ir
         res = self._project._resume_concolic(
             self._handle,
-            config=eff_cfg,
+            config=config,
+            default_config=eff_cfg,
             va=eff_cfg.entry_va or self._va,
             resume_ir=eff_ir,
             site_targets=site_targets,

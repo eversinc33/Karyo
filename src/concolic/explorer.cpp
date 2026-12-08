@@ -486,25 +486,31 @@ ConcolicReport ExplorerSession::build_report(std::shared_ptr<ConcolicSession> se
         iat_imports_,
         [&](VA target) -> std::optional<CallEffect> {
           CallEffect eff;
-          TargetKind kind = classify_target(empty_st, /*has_target=*/true, target, /*is_call_or_jmp_out=*/true, eff);
+          TargetKind kind = classify_target(empty_st, /*has_target=*/true, target, /*is_call_or_jmp_out=*/true, eff,
+                                            /*site_pc=*/0, /*record_auto_bound=*/false);
           if (kind != TargetKind::ExternalCall || eff.symbol_name.empty()) return std::nullopt;
           return eff;
         },
         auto_bound_syms_,
-        opt_resolved_sentinel_sites_,
-        opt_unresolved_sites_,
     };
     ConcolicPostOptimizer optimizer(std::move(pctx));
+    PostOptResult opt_res;
     switch (opts_.post_opt.level) {
       case ConcolicOptLevel::RegsOnly:
-        optimizer.run_regs_only();
+        opt_res = optimizer.run_regs_only();
         break;
       case ConcolicOptLevel::Full:
-        optimizer.run_full();
+        opt_res = optimizer.run_full();
         break;
       case ConcolicOptLevel::None:
         break;
     }
+    for (const auto& [sym, va] : opt_res.auto_bound_syms) {
+      auto_bound_syms_[sym] = va;
+    }
+    opt_resolved_sentinel_sites_.insert(opt_res.resolved_sentinel_sites.begin(), opt_res.resolved_sentinel_sites.end());
+    opt_unresolved_sites_.insert(opt_unresolved_sites_.end(), opt_res.unresolved_sites.begin(),
+                                 opt_res.unresolved_sites.end());
   }
 
   ConcolicReport out;
@@ -555,10 +561,6 @@ ConcolicReport ExplorerSession::build_report(std::shared_ptr<ConcolicSession> se
                                                            site.is_tail_call, std::move(ssa_nm), site.target_kind,
                                                            site.two_vals, std::move(expr_prev)});
   }
-  // Release Python callback closures held in `opts_` so ConcolicSession never creates a
-  // reference cycle with caller-owned ConcolicResult/Project objects (`resume()` supplies fresh callbacks).
-  opts_.node_key.custom_key_fn = {};
-  opts_.call_boundary.custom_call_effect_fn = {};
   std::sort(out.jump_indirect_sites.begin(), out.jump_indirect_sites.end(),
             [](const JumpIndirectSiteInfo& a, const JumpIndirectSiteInfo& b) { return a.site_id < b.site_id; });
   out.ret_sites = rep_.ret_sites;
@@ -984,32 +986,33 @@ void ExplorerSession::invalidate_non_arena_mem_ov(ConcolicState& st, bool invali
   }
 }
 
+std::optional<uint8_t> ExplorerSession::read_concrete_byte(VA bva, const ConcolicState& st) const {
+  int16_t ov = st.mem_ov.get(bva);
+  if (ov != SymMemOverlay::kAbsent) {
+    if (ov < 0) return std::nullopt;
+    return static_cast<uint8_t>(ov);
+  }
+  if (opts_.teb_base != 0 && bva >= opts_.teb_base && bva < opts_.teb_base + 0x2000 && !overlay_.is_mapped(bva, 1)) {
+    return std::nullopt;
+  }
+  MemoryMutability mut = MemoryMutability::Mutable;
+  auto mb = overlay_.read_byte(bva, &mut);
+  if (!mb || mut == MemoryMutability::Volatile) return std::nullopt;
+  if (mut == MemoryMutability::Mutable &&
+      (opts_.memory.writable_image_unknown || (opts_.memory.symbolic_store_invalidates_writable &&
+                                               st.writable_image_invalidated && find_arena_index(bva, 1) < 0))) {
+    return std::nullopt;
+  }
+  return *mb;
+}
+
 bool ExplorerSession::read_concrete_mem(VA va, uint32_t size, const ConcolicState& st, llvm::APInt& out) const {
   if (size == 0 || size > 16) return false;
   llvm::APInt acc(size * 8, 0);
   for (uint32_t i = 0; i < size; ++i) {
-    VA bva = va + i;
-    int16_t ov = st.mem_ov.get(bva);
-    uint8_t b = 0;
-    if (ov != SymMemOverlay::kAbsent) {
-      if (ov < 0) return false;
-      b = static_cast<uint8_t>(ov);
-    } else {
-      if (opts_.teb_base != 0 && bva >= opts_.teb_base && bva < opts_.teb_base + 0x2000 &&
-          !overlay_.is_mapped(bva, 1)) {
-        return false;
-      }
-      MemoryMutability mut = MemoryMutability::Mutable;
-      auto mb = overlay_.read_byte(bva, &mut);
-      if (!mb || mut == MemoryMutability::Volatile) return false;
-      if (mut == MemoryMutability::Mutable &&
-          (opts_.memory.writable_image_unknown || (opts_.memory.symbolic_store_invalidates_writable &&
-                                                   st.writable_image_invalidated && find_arena_index(bva, 1) < 0))) {
-        return false;
-      }
-      b = *mb;
-    }
-    acc |= (llvm::APInt(size * 8, b) << (i * 8));
+    auto b = read_concrete_byte(va + i, st);
+    if (!b) return false;
+    acc |= (llvm::APInt(size * 8, *b) << (i * 8));
   }
   out = std::move(acc);
   return true;
@@ -1020,28 +1023,9 @@ void ExplorerSession::read_partial_concrete_mem(VA va, uint32_t size, const Conc
   out_mask = 0;
   if (size == 0 || size > 16) return;
   for (uint32_t i = 0; i < size; ++i) {
-    VA bva = va + i;
-    int16_t ov = st.mem_ov.get(bva);
-    if (ov != SymMemOverlay::kAbsent) {
-      if (ov >= 0) {
-        out_mask |= static_cast<uint16_t>(1u << i);
-        out_bytes[i] = static_cast<uint8_t>(ov);
-      }
-    } else {
-      if (opts_.teb_base != 0 && bva >= opts_.teb_base && bva < opts_.teb_base + 0x2000 &&
-          !overlay_.is_mapped(bva, 1)) {
-        continue;
-      }
-      MemoryMutability mut = MemoryMutability::Mutable;
-      auto mb = overlay_.read_byte(bva, &mut);
-      if (!mb || mut == MemoryMutability::Volatile) continue;
-      if (mut == MemoryMutability::Mutable &&
-          (opts_.memory.writable_image_unknown || (opts_.memory.symbolic_store_invalidates_writable &&
-                                                   st.writable_image_invalidated && find_arena_index(bva, 1) < 0))) {
-        continue;
-      }
+    if (auto b = read_concrete_byte(va + i, st)) {
       out_mask |= static_cast<uint16_t>(1u << i);
-      out_bytes[i] = *mb;
+      out_bytes[i] = *b;
     }
   }
 }
