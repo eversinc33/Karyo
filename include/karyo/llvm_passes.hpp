@@ -57,7 +57,7 @@ std::vector<DispatcherInfo> find_dispatchers(const llvm::Module& mod);
 
 /// Specializes execution paths across flattened dispatchers and restores valid SSA dominance.
 uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOptions& opts = {},
-                          const OverlayMap* overlay = nullptr);
+                          const OverlayMap* overlay = nullptr, bool* cfg_mutated = nullptr);
 
 /// CFG-preserving algebraic peepholes collapsing linear, disjoint-mask, odd-affine, and select-linear MBAs.
 uint32_t simplify_mba(llvm::Module& mod);
@@ -152,7 +152,9 @@ struct PathSpecializePass : llvm::PassInfoMixin<PathSpecializePass> {
     PathSpecializeOptions opts;
     opts.max_hops = max_hops;
     opts.max_iters = max_iters;
-    if (passes::specialize_paths(mod, arch, opts, overlay) == 0) return llvm::PreservedAnalyses::all();
+    bool mutated = false;
+    uint32_t bypassed = passes::specialize_paths(mod, arch, opts, overlay, &mutated);
+    if (bypassed == 0 && !mutated) return llvm::PreservedAnalyses::all();
     return llvm::PreservedAnalyses::none();
   }
 };

@@ -1,5 +1,6 @@
 #include "alloca_analysis.hpp"
 
+#include <karyo/intrinsics.hpp>
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/IR/Constants.h>
@@ -10,6 +11,7 @@
 #include <llvm/IR/Module.h>
 
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace karyo::passes {
@@ -25,7 +27,9 @@ bool is_int_or_intvec(llvm::Type* ty, uint32_t& out_bytes) {
   } else if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(ty)) {
     if (auto* et = llvm::dyn_cast<llvm::IntegerType>(vt->getElementType())) {
       if (et->getBitWidth() >= 8 && (et->getBitWidth() % 8) == 0) {
-        out_bytes = (et->getBitWidth() * vt->getNumElements()) / 8;
+        uint64_t bytes = (static_cast<uint64_t>(et->getBitWidth()) * vt->getNumElements()) / 8;
+        if (bytes > std::numeric_limits<uint32_t>::max()) return false;
+        out_bytes = static_cast<uint32_t>(bytes);
         return true;
       }
     }
@@ -38,6 +42,8 @@ bool is_int_or_intvec(llvm::Type* ty, uint32_t& out_bytes) {
 uint32_t split_overlapping_allocas(llvm::Module& mod) {
   llvm::LLVMContext& ctx = mod.getContext();
   const llvm::DataLayout& dl = mod.getDataLayout();
+  if (!dl.isLittleEndian()) return 0;
+  const unsigned va_md_kind = ctx.getMDKindID(intrinsics::kMdVa);
   llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx);
   llvm::Type* i64_ty = llvm::Type::getInt64Ty(ctx);
   llvm::Type* i128_ty = llvm::Type::getInt128Ty(ctx);
@@ -99,10 +105,13 @@ uint32_t split_overlapping_allocas(llvm::Module& mod) {
   uint32_t split_count = 0;
   for (llvm::LoadInst* ld : loads_to_split) {
     llvm::IRBuilder<> B(ld);
+    llvm::MDNode* va_md = ld->getMetadata(va_md_kind);
     llvm::Value* p0 = ld->getPointerOperand();
-    llvm::Value* lo = B.CreateAlignedLoad(i64_ty, p0, llvm::Align(1));
+    auto* lo = B.CreateAlignedLoad(i64_ty, p0, llvm::Align(1));
+    if (va_md) lo->setMetadata(va_md_kind, va_md);
     llvm::Value* p1 = B.CreateInBoundsGEP(i8_ty, p0, llvm::ConstantInt::get(i64_ty, 8));
-    llvm::Value* hi = B.CreateAlignedLoad(i64_ty, p1, llvm::Align(1));
+    auto* hi = B.CreateAlignedLoad(i64_ty, p1, llvm::Align(1));
+    if (va_md) hi->setMetadata(va_md_kind, va_md);
     llvm::Value* rebuilt = nullptr;
     if (ld->getType() == i128_ty) {
       llvm::Value* z0 = B.CreateZExt(lo, i128_ty);
@@ -120,6 +129,7 @@ uint32_t split_overlapping_allocas(llvm::Module& mod) {
 
   for (llvm::StoreInst* st : stores_to_split) {
     llvm::IRBuilder<> B(st);
+    llvm::MDNode* va_md = st->getMetadata(va_md_kind);
     llvm::Value* val = st->getValueOperand();
     llvm::Value* p0 = st->getPointerOperand();
     llvm::Value* lo = nullptr;
@@ -131,9 +141,11 @@ uint32_t split_overlapping_allocas(llvm::Module& mod) {
       lo = B.CreateExtractElement(val, uint64_t{0});
       hi = B.CreateExtractElement(val, uint64_t{1});
     }
-    B.CreateAlignedStore(lo, p0, llvm::Align(1));
+    auto* s0 = B.CreateAlignedStore(lo, p0, llvm::Align(1));
+    if (va_md) s0->setMetadata(va_md_kind, va_md);
     llvm::Value* p1 = B.CreateInBoundsGEP(i8_ty, p0, llvm::ConstantInt::get(i64_ty, 8));
-    B.CreateAlignedStore(hi, p1, llvm::Align(1));
+    auto* s1 = B.CreateAlignedStore(hi, p1, llvm::Align(1));
+    if (va_md) s1->setMetadata(va_md_kind, va_md);
     st->eraseFromParent();
     ++split_count;
   }
@@ -213,21 +225,49 @@ uint32_t scalarize_small_byte_allocas(llvm::Module& mod, uint64_t max_bytes) {
       msi->eraseFromParent();
     }
 
+    auto store_scalar_bytes = [&](llvm::IRBuilder<>& B, llvm::Value* scalar, uint64_t base_off, uint32_t nbytes) {
+      for (uint32_t b = 0; b < nbytes; ++b) {
+        llvm::Value* bv = scalar;
+        if (nbytes > 1) {
+          if (b > 0) bv = B.CreateLShr(bv, b * 8);
+          bv = B.CreateTrunc(bv, i8_ty);
+        }
+        B.CreateStore(bv, byte_ais[base_off + b]);
+      }
+    };
+
+    auto load_scalar_bytes = [&](llvm::IRBuilder<>& B, uint64_t base_off, uint32_t nbytes) -> llvm::Value* {
+      llvm::Type* dst_ty = B.getIntNTy(nbytes * 8);
+      llvm::Value* acc = nullptr;
+      for (uint32_t b = 0; b < nbytes; ++b) {
+        llvm::Value* lb = B.CreateLoad(i8_ty, byte_ais[base_off + b]);
+        if (nbytes == 1) {
+          acc = lb;
+        } else {
+          llvm::Value* ext = B.CreateZExt(lb, dst_ty);
+          if (b > 0) ext = B.CreateShl(ext, b * 8);
+          acc = acc ? B.CreateOr(acc, ext) : ext;
+        }
+      }
+      return acc;
+    };
+
     for (const AllocaByteUse& use : plan.stores) {
       auto* si = llvm::cast<llvm::StoreInst>(use.inst);
       llvm::IRBuilder<> B(si);
       llvm::Value* val = si->getValueOperand();
       uint32_t sz = static_cast<uint32_t>(use.size);
-      if (val->getType()->isVectorTy()) {
-        val = B.CreateBitCast(val, B.getIntNTy(sz * 8));
-      }
-      for (uint32_t b = 0; b < sz; ++b) {
-        llvm::Value* bv = val;
-        if (sz > 1) {
-          if (b > 0) bv = B.CreateLShr(bv, b * 8);
-          bv = B.CreateTrunc(bv, i8_ty);
+      // Decompose vectors per-lane via extractelement instead of whole-vector bitcast,
+      // which in LLVM IR poisons all bits if any single lane is poison.
+      if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(val->getType())) {
+        uint32_t num_elems = static_cast<uint32_t>(vt->getNumElements());
+        uint32_t elem_bytes = sz / num_elems;
+        for (uint32_t e = 0; e < num_elems; ++e) {
+          llvm::Value* lane = B.CreateExtractElement(val, uint64_t{e});
+          store_scalar_bytes(B, lane, use.offset + static_cast<uint64_t>(e) * elem_bytes, elem_bytes);
         }
-        B.CreateStore(bv, byte_ais[use.offset + b]);
+      } else {
+        store_scalar_bytes(B, val, use.offset, sz);
       }
       si->eraseFromParent();
     }
@@ -236,22 +276,19 @@ uint32_t scalarize_small_byte_allocas(llvm::Module& mod, uint64_t max_bytes) {
       auto* li = llvm::cast<llvm::LoadInst>(use.inst);
       llvm::IRBuilder<> B(li);
       uint32_t sz = static_cast<uint32_t>(use.size);
-      auto* wide_ty = B.getIntNTy(sz * 8);
-      llvm::Value* acc = nullptr;
-      for (uint32_t b = 0; b < sz; ++b) {
-        llvm::Value* lb = B.CreateLoad(i8_ty, byte_ais[use.offset + b]);
-        if (sz == 1) {
-          acc = lb;
-        } else {
-          llvm::Value* ext = B.CreateZExt(lb, wide_ty);
-          if (b > 0) ext = B.CreateShl(ext, b * 8);
-          acc = acc ? B.CreateOr(acc, ext) : ext;
+      llvm::Value* repl = nullptr;
+      if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(li->getType())) {
+        uint32_t num_elems = static_cast<uint32_t>(vt->getNumElements());
+        uint32_t elem_bytes = sz / num_elems;
+        repl = llvm::PoisonValue::get(vt);
+        for (uint32_t e = 0; e < num_elems; ++e) {
+          llvm::Value* lane = load_scalar_bytes(B, use.offset + static_cast<uint64_t>(e) * elem_bytes, elem_bytes);
+          repl = B.CreateInsertElement(repl, lane, uint64_t{e});
         }
+      } else {
+        repl = load_scalar_bytes(B, use.offset, sz);
       }
-      if (li->getType()->isVectorTy()) {
-        acc = B.CreateBitCast(acc, li->getType());
-      }
-      li->replaceAllUsesWith(acc);
+      li->replaceAllUsesWith(repl);
       li->eraseFromParent();
     }
 

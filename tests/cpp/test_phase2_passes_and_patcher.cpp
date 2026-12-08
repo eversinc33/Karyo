@@ -10,10 +10,13 @@
 #include <karyo/pe_patcher.hpp>
 #include "../../src/passes/alloca_analysis.hpp"
 
+#include <llvm/IR/Attributes.h>
+#include <llvm/IR/CallingConv.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -3004,5 +3007,546 @@ TEST(Phase2PassesTest, Phase3Soundness_FuncSummaryJccUnmappedArmTailPushAndSpDel
       ASSERT_TRUE(sum.analyzed);
       EXPECT_TRUE(sum.writes_global_memory);
     }
+  }
+}
+
+TEST(Phase2PassesTest, Phase3Soundness_PathSpecializeOverlayI1AndI128) {
+  karyo::OverlayMap ov;
+  ov.add_region(0x140002000ULL, {0x03, 0x02}, karyo::MemoryMutability::Constant, ".rdata");
+
+  {
+    const char* ir = R"(
+define i32 @disp_i1(i1 %sel) {
+entry:
+  br i1 %sel, label %p1, label %p2
+p1:
+  br label %disp
+p2:
+  br label %disp
+disp:
+  %state = phi i32 [ 0, %p1 ], [ 1, %p2 ]
+  %z = zext i32 %state to i64
+  %addr = add i64 5368717312, %z
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %b = load i1, ptr addrspace(1) %ptr, align 1
+  br i1 %b, label %true_dst, label %false_dst
+true_dst:
+  ret i32 111
+false_dst:
+  ret i32 222
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    uint32_t bypassed = karyo::passes::specialize_paths(mod->module(), karyo::Arch::X86_64, {}, &ov);
+    EXPECT_GE(bypassed, 1u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+
+    llvm::Function* fn = mod->module().getFunction("disp_i1");
+    ASSERT_NE(fn, nullptr);
+    const std::string out_ir = mod->to_ir_string();
+    EXPECT_NE(out_ir.find("select i1 %sel, i32 111, i32 222"), std::string::npos) << out_ir;
+  }
+
+  // Must not trigger APInt::getZExtValue assertion on i128 values >= 2^64 fed into inttoptr.
+  {
+    const char* ir = R"(
+define i32 @disp_i128(i1 %sel) {
+entry:
+  br i1 %sel, label %p1, label %p2
+p1:
+  br label %disp
+p2:
+  br label %disp
+disp:
+  %state = phi i32 [ 0, %p1 ], [ 1, %p2 ]
+  %hi = shl i128 1, 80
+  %z = zext i32 %state to i128
+  %low = add i128 5368717312, %z
+  %big = or i128 %hi, %low
+  %ptr = inttoptr i128 %big to ptr addrspace(1)
+  %b = load i1, ptr addrspace(1) %ptr, align 1
+  br i1 %b, label %true_dst, label %false_dst
+true_dst:
+  ret i32 1
+false_dst:
+  ret i32 2
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    karyo::passes::specialize_paths(mod->module(), karyo::Arch::X86_64, {}, &ov);
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+  }
+}
+
+TEST(Phase2PassesTest, Phase3Soundness_PathSpecializePreservesValueAcrossRevisitedPredAndNoDispatcherCfg) {
+  // (a) Predecessor revisit via indirectbr: sunk reload would read clobbered state=2 instead of 1.
+  {
+    const char* ir = R"(
+define i32 @revisit_pred(i1 %take_exit) {
+entry:
+  br label %p1
+p1:
+  br label %disp
+disp:
+  %state = phi i32 [ 1, %p1 ], [ 2, %p2 ]
+  %v = add i32 %state, 100
+  switch i32 %state, label %exit [
+    i32 1, label %case1
+    i32 2, label %case2
+  ]
+case1:
+  br label %p2
+p2:
+  %dst = select i1 %take_exit, ptr blockaddress(@revisit_pred, %exit), ptr blockaddress(@revisit_pred, %disp)
+  indirectbr ptr %dst, [ label %disp, label %exit ]
+case2:
+  ret i32 999
+exit:
+  ret i32 %v
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    uint32_t bypassed = karyo::passes::specialize_paths(mod->module(), karyo::Arch::X86_64);
+    EXPECT_GE(bypassed, 1u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+
+    mod->run_passes("function(sroa,early-cse,instcombine,simplifycfg)");
+    const std::string out_ir = mod->to_ir_string();
+    EXPECT_NE(out_ir.find("ret i32 101"), std::string::npos) << out_ir;
+    EXPECT_EQ(out_ir.find("ret i32 102"), std::string::npos) << out_ir;
+  }
+
+  // (b) Normal nested-loop br/switch dispatcher where a secondary PHI saves %v across loop iteration.
+  {
+    const char* ir = R"(
+define i32 @nested_loop_phi(i1 %flag) {
+entry:
+  br i1 %flag, label %p1, label %p1b
+p1:
+  br label %disp
+p1b:
+  br label %disp
+disp:
+  %state = phi i32 [ 1, %p1 ], [ 1, %p1b ], [ 2, %p2 ]
+  %saved = phi i32 [ 0, %p1 ], [ 0, %p1b ], [ %v, %p2 ]
+  %v = add i32 %state, 100
+  switch i32 %state, label %exit [
+    i32 1, label %case1
+    i32 2, label %case2
+  ]
+case1:
+  br label %p2
+p2:
+  br label %disp
+case2:
+  ret i32 %saved
+exit:
+  ret i32 0
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    uint32_t bypassed = karyo::passes::specialize_paths(mod->module(), karyo::Arch::X86_64);
+    EXPECT_GE(bypassed, 1u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+
+    mod->run_passes("function(sroa,early-cse,instcombine,simplifycfg)");
+    const std::string out_ir = mod->to_ir_string();
+    EXPECT_NE(out_ir.find("ret i32 101"), std::string::npos) << out_ir;
+  }
+
+  // (c) No-dispatcher function with critical edges must NOT mutate CFG or invalidate analyses.
+  {
+    const char* ir = R"(
+define i32 @no_dispatcher_crit(i1 %c1, i1 %c2, i32 %a, i32 %b) {
+entry:
+  br i1 %c1, label %left, label %join
+left:
+  br i1 %c2, label %join, label %exit
+join:
+  %p = phi i32 [ %a, %entry ], [ %b, %left ]
+  %r = add i32 %p, 1
+  ret i32 %r
+exit:
+  ret i32 %a
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    const size_t before_blocks = mod->module().getFunction("no_dispatcher_crit")->size();
+
+    llvm::LoopAnalysisManager LAM;
+    llvm::FunctionAnalysisManager FAM;
+    llvm::CGSCCAnalysisManager CGAM;
+    llvm::ModuleAnalysisManager MAM;
+    llvm::PassBuilder PB;
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+    karyo::PathSpecializePass pass{};
+    pass.arch = karyo::Arch::X86_64;
+    pass.overlay = nullptr;
+    llvm::PreservedAnalyses pa = pass.run(mod->module(), MAM);
+    EXPECT_TRUE(pa.areAllPreserved());
+    EXPECT_EQ(mod->module().getFunction("no_dispatcher_crit")->size(), before_blocks);
+  }
+}
+
+TEST(Phase2PassesTest, Phase3Soundness_ForwardAllocaLoadsAndScalarizeAllocasPreserveNonPoisonVectorLane) {
+  const char* store_vec_ir = R"(
+define i32 @vec_store_lane0() {
+  %a = alloca [8 x i8], align 8
+  %v = insertelement <2 x i32> poison, i32 42, i32 0
+  store <2 x i32> %v, ptr %a, align 8
+  %r = load i32, ptr %a, align 4
+  ret i32 %r
+}
+)";
+  const char* load_vec_ir = R"(
+define i32 @vec_load_lane0() {
+  %a = alloca [8 x i8], align 8
+  store i32 42, ptr %a, align 4
+  %p4 = getelementptr i8, ptr %a, i64 4
+  store i32 poison, ptr %p4, align 4
+  %v = load <2 x i32>, ptr %a, align 8
+  %r = extractelement <2 x i32> %v, i32 0
+  ret i32 %r
+}
+)";
+
+  for (const char* ir : {store_vec_ir, load_vec_ir}) {
+    auto mod_fwd = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_fwd, nullptr);
+    EXPECT_GE(karyo::passes::forward_alloca_loads(mod_fwd->module()), 1u);
+    std::string err1;
+    ASSERT_TRUE(mod_fwd->verify(&err1)) << err1 << "\n" << mod_fwd->to_ir_string();
+    mod_fwd->run_passes("function(instcombine)");
+    const std::string out1 = mod_fwd->to_ir_string();
+    EXPECT_NE(out1.find("ret i32 42"), std::string::npos) << out1;
+    EXPECT_EQ(out1.find("ret i32 poison"), std::string::npos) << out1;
+
+    auto mod_sc = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_sc, nullptr);
+    EXPECT_GE(karyo::passes::scalarize_small_byte_allocas(mod_sc->module(), 64), 1u);
+    std::string err2;
+    ASSERT_TRUE(mod_sc->verify(&err2)) << err2 << "\n" << mod_sc->to_ir_string();
+    mod_sc->run_passes("function(sroa,instcombine)");
+    const std::string out2 = mod_sc->to_ir_string();
+    EXPECT_NE(out2.find("ret i32 42"), std::string::npos) << out2;
+    EXPECT_EQ(out2.find("ret i32 poison"), std::string::npos) << out2;
+  }
+}
+
+TEST(Phase2PassesTest, Phase3Soundness_FiniteDomainOvershiftFailsClosedAndVec2InsertPoisonSucceeds) {
+  auto find_val = [](llvm::Function* F, const char* name) -> llvm::Value* {
+    for (auto& BB : *F) {
+      for (auto& I : BB) {
+        if (I.getName() == name) return &I;
+      }
+    }
+    return nullptr;
+  };
+
+  // (a) Overshift & scalar poison under default options must NEVER return Proven.
+  {
+    const char* ir = R"(
+define i64 @overshift_fn(i1 %b) {
+entry:
+  %z = zext i1 %b to i64
+  %sh = add i64 %z, 63
+  %tgt = shl i64 1, %sh
+  %s64 = or i64 %z, 64
+  %ov64 = shl i64 1, %s64
+  %p1 = add i1 poison, false
+  %res = add i64 %tgt, %ov64
+  ret i64 %res
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    llvm::Function* F = mod->module().getFunction("overshift_fn");
+    ASSERT_NE(F, nullptr);
+    llvm::Value* tgt = find_val(F, "tgt");
+    llvm::Value* ov64 = find_val(F, "ov64");
+    llvm::Value* p1 = find_val(F, "p1");
+    ASSERT_TRUE(tgt && ov64 && p1);
+
+    EXPECT_FALSE(karyo::eval_boolean_cone(tgt).is_proven());
+    EXPECT_FALSE(karyo::collect_finite_targets(tgt).is_proven());
+    EXPECT_FALSE(karyo::eval_boolean_cone(ov64).is_proven());
+    EXPECT_FALSE(karyo::collect_finite_targets(ov64).is_proven());
+    auto* i1_ty = llvm::Type::getInt1Ty(mod->context());
+    EXPECT_FALSE(karyo::collect_finite_targets(llvm::PoisonValue::get(i1_ty)).is_proven());
+    EXPECT_FALSE(karyo::collect_finite_targets(llvm::UndefValue::get(i1_ty)).is_proven());
+    karyo::FiniteDomainOptions reject_opts;
+    reject_opts.reject_undef_poison_freeze = true;
+    EXPECT_FALSE(karyo::collect_finite_targets(p1, reject_opts).is_proven());
+  }
+
+  // (b) <2 x i64> insertelement poison with defined lanes succeeds under reject_undef_poison_freeze = true.
+  {
+    const char* ir = R"(
+define i64 @vec2_insert_poison(i1 %c) {
+entry:
+  %a = select i1 %c, i64 10, i64 20
+  %b = select i1 %c, i64 30, i64 40
+  %v0 = insertelement <2 x i64> poison, i64 %a, i32 0
+  %v1 = insertelement <2 x i64> %v0, i64 %b, i32 1
+  %e0 = extractelement <2 x i64> %v1, i32 0
+  %e1 = extractelement <2 x i64> %v1, i32 1
+  %sum = add i64 %e0, %e1
+  %e0_only = extractelement <2 x i64> %v0, i32 0
+  %e1_poison = extractelement <2 x i64> %v0, i32 1
+  %splat = shufflevector <2 x i64> %v0, <2 x i64> poison, <2 x i32> <i32 0, i32 0>
+  %es = extractelement <2 x i64> %splat, i32 1
+  %tmp = add i64 %sum, %e0_only
+  %tmp2 = add i64 %tmp, %e1_poison
+  %out = add i64 %tmp2, %es
+  ret i64 %out
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    llvm::Function* F = mod->module().getFunction("vec2_insert_poison");
+    ASSERT_NE(F, nullptr);
+    llvm::Value* sum = find_val(F, "sum");
+    llvm::Value* e0_only = find_val(F, "e0_only");
+    llvm::Value* e1_poison = find_val(F, "e1_poison");
+    llvm::Value* es = find_val(F, "es");
+    ASSERT_TRUE(sum && e0_only && e1_poison && es);
+
+    karyo::FiniteDomainOptions strict_opts;
+    strict_opts.reject_undef_poison_freeze = true;
+
+    auto sum_cone = karyo::eval_boolean_cone(sum, true, 14, 0, /*reject_undef_poison_freeze=*/true);
+    ASSERT_TRUE(sum_cone.is_proven());
+    ASSERT_EQ(sum_cone.values.size(), 2u);
+    EXPECT_EQ(sum_cone.values[0].getZExtValue(), 40u);
+    EXPECT_EQ(sum_cone.values[1].getZExtValue(), 60u);
+
+    auto sum_ft = karyo::collect_finite_targets(sum, strict_opts);
+    ASSERT_TRUE(sum_ft.is_proven());
+    ASSERT_EQ(sum_ft.values.size(), 2u);
+
+    auto sum_impl = karyo::analyze_boolean_cone_implications(
+        sum, 2, [](const llvm::APInt& ap) -> int32_t { return ap.getZExtValue() == 40 ? 0 : 1; });
+    ASSERT_TRUE(sum_impl.is_proven());
+
+    auto e0_ft = karyo::collect_finite_targets(e0_only, strict_opts);
+    ASSERT_TRUE(e0_ft.is_proven());
+    ASSERT_EQ(e0_ft.values.size(), 2u);
+    EXPECT_EQ(e0_ft.values[0].getZExtValue(), 10u);
+    EXPECT_EQ(e0_ft.values[1].getZExtValue(), 20u);
+
+    auto splat_ft = karyo::collect_finite_targets(es, strict_opts);
+    ASSERT_TRUE(splat_ft.is_proven());
+    ASSERT_EQ(splat_ft.values.size(), 2u);
+    EXPECT_EQ(splat_ft.values[0].getZExtValue(), 10u);
+    EXPECT_EQ(splat_ft.values[1].getZExtValue(), 20u);
+
+    EXPECT_FALSE(karyo::eval_boolean_cone(e1_poison, true, 14, 0, true).is_proven());
+  }
+
+  // (c) Structural IntToPtrInst on Arch::X86 must truncate 64-bit integer inputs to 32-bit pointer width.
+  {
+    const char* ir = R"(
+target datalayout = "e-m:x-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32-a:0:32-S32"
+define ptr addrspace(1) @x86_itp() {
+entry:
+  %c = add i64 4294971392, 0
+  %p = inttoptr i64 %c to ptr addrspace(1)
+  ret ptr addrspace(1) %p
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86, 0x401000ULL);
+    ASSERT_NE(mod, nullptr);
+    llvm::Function* F = mod->module().getFunction("x86_itp");
+    ASSERT_NE(F, nullptr);
+    llvm::Value* p = find_val(F, "p");
+    ASSERT_NE(p, nullptr);
+    auto ft = karyo::collect_finite_targets(p);
+    ASSERT_TRUE(ft.is_proven());
+    ASSERT_EQ(ft.values.size(), 1u);
+    EXPECT_EQ(ft.values[0].getBitWidth(), 32u);
+    EXPECT_EQ(ft.values[0].getZExtValue(), 0x1000ULL);
+  }
+}
+
+TEST(Phase2PassesTest, Phase3Soundness_CanonicalizeConstantCallsPreservesAttrsMetadataAndChecksCallingConv) {
+  {
+    const char* ir = R"(
+define void @caller(ptr %a, ptr %b, i32 %c) {
+entry:
+  call x86_stdcallcc void inttoptr (i64 4198400 to ptr)(ptr byval(i64) %a, ptr sret(i64) %b, i32 inreg %c) #0, !karyo.va !0
+  ret void
+}
+attributes #0 = { nounwind }
+!0 = !{i64 4198400}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86, 0x401000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->canonicalize_constant_calls(), 1u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+
+    llvm::Function* sub = mod->module().getFunction("sub_401000");
+    ASSERT_NE(sub, nullptr);
+    EXPECT_EQ(sub->getCallingConv(), llvm::CallingConv::X86_StdCall);
+    EXPECT_TRUE(sub->hasParamAttribute(0, llvm::Attribute::ByVal));
+    EXPECT_TRUE(sub->hasParamAttribute(1, llvm::Attribute::StructRet));
+    EXPECT_TRUE(sub->hasParamAttribute(2, llvm::Attribute::InReg));
+
+    llvm::CallInst* direct_call = nullptr;
+    for (auto& BB : *mod->module().getFunction("caller")) {
+      for (auto& I : BB) {
+        if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) direct_call = ci;
+      }
+    }
+    ASSERT_NE(direct_call, nullptr);
+    EXPECT_EQ(direct_call->getCalledFunction(), sub);
+    EXPECT_EQ(direct_call->getCallingConv(), llvm::CallingConv::X86_StdCall);
+    EXPECT_TRUE(direct_call->paramHasAttr(0, llvm::Attribute::ByVal));
+    EXPECT_TRUE(direct_call->paramHasAttr(1, llvm::Attribute::StructRet));
+    EXPECT_TRUE(direct_call->paramHasAttr(2, llvm::Attribute::InReg));
+    EXPECT_TRUE(direct_call->hasFnAttr(llvm::Attribute::NoUnwind));
+    EXPECT_NE(direct_call->getMetadata("karyo.va"), nullptr);
+  }
+
+  // Mismatched CallingConv against pre-existing @sub_402000 must NOT canonicalize.
+  {
+    const char* ir = R"(
+declare x86_stdcallcc i32 @sub_402000(i32)
+
+define i32 @caller_mismatch(i32 %x) {
+entry:
+  %r = call i32 inttoptr (i64 4202496 to ptr)(i32 %x)
+  ret i32 %r
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86, 0x401000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(mod->canonicalize_constant_calls(), 0u);
+    EXPECT_NE(mod->to_ir_string().find("inttoptr"), std::string::npos);
+  }
+}
+
+TEST(Phase2PassesTest, Phase3Soundness_FoldTableLoadSignedNarrowGepAndVerifyRollback) {
+  karyo::OverlayMap ov;
+  std::vector<uint8_t> table(256);
+  for (size_t i = 0; i < table.size(); ++i)
+    table[i] = static_cast<uint8_t>(i);
+  ov.add_region(0x140002000ULL, table, karyo::MemoryMutability::Constant, "tbl");
+
+  // (a) X86_64 i8 negative GEP index (-1) must access base - 1 (OOB), NEVER base + 255!
+  {
+    const char* ir = R"(
+define i8 @signed_gep_i8(i8 %idx) {
+entry:
+  %ptr = getelementptr i8, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)), i8 %idx
+  %v = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %v
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    ASSERT_TRUE(mod->fold_table_load(0, 1, 0x140002000ULL, 0, 256, ov, /*require_const=*/true));
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    const std::string folded_ir = mod->to_ir_string();
+    EXPECT_NE(folded_ir.find("sext i8 %idx to i64"), std::string::npos) << folded_ir;
+    EXPECT_EQ(folded_ir.find("zext i8 %idx to i64"), std::string::npos) << folded_ir;
+
+    // Specialize %idx = -1 (255 unsigned): folded code MUST stay on the OOB addrspace(1) path!
+    llvm::Function* F = mod->module().getFunction("signed_gep_i8");
+    ASSERT_NE(F, nullptr);
+    F->getArg(0)->replaceAllUsesWith(llvm::ConstantInt::getSigned(F->getArg(0)->getType(), -1));
+    mod->run_passes("function(instcombine,simplifycfg)");
+    const std::string spec_ir = mod->to_ir_string();
+    EXPECT_NE(spec_ir.find("addrspace(1)"), std::string::npos) << spec_ir;
+    EXPECT_EQ(spec_ir.find("ret i8 -1"), std::string::npos) << spec_ir;
+  }
+
+  // (b) Scaled GEP i32 index on X86_64 uses sext -> i64 before scale multiply.
+  {
+    const char* ir = R"(
+define i32 @signed_gep_i32(i8 %idx) {
+entry:
+  %ptr = getelementptr i32, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)), i8 %idx
+  %v = load i32, ptr addrspace(1) %ptr, align 4
+  ret i32 %v
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    ASSERT_TRUE(mod->fold_table_load(0, 1, 0x140002000ULL, 0, 256, ov, /*require_const=*/true));
+    EXPECT_NE(mod->to_ir_string().find("sext i8 %idx to i64"), std::string::npos) << mod->to_ir_string();
+  }
+
+  // (c) X86 signed i8 GEP index extends to 32-bit pointer width before zero-extending to 64.
+  {
+    karyo::OverlayMap ov32;
+    ov32.add_region(0x00402000ULL, table, karyo::MemoryMutability::Constant, "tbl32");
+    const char* ir = R"(
+target datalayout = "e-m:x-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32-a:0:32-S32"
+define i8 @x86_gep_i8(i8 %idx) {
+entry:
+  %ptr = getelementptr i8, ptr addrspace(1) inttoptr (i32 4202496 to ptr addrspace(1)), i8 %idx
+  %v = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %v
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(mod, nullptr);
+    ASSERT_TRUE(mod->fold_table_load(0, 1, 0x00402000ULL, 0, 256, ov32, /*require_const=*/true));
+    EXPECT_NE(mod->to_ir_string().find("sext i8 %idx to i32"), std::string::npos) << mod->to_ir_string();
+  }
+
+  // (d) Verification failure in another function triggers complete rollback of fold_table_load.
+  {
+    const char* ir = R"(
+define i8 @tbl_fn(i8 %idx) {
+entry:
+  %z = zext i8 %idx to i64
+  %addr = add i64 5368717312, %z
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %v = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %v
+}
+
+define i32 @broken_fn(i32 %x) {
+entry:
+  %a = add i32 %x, 1
+  %b = add i32 %a, 1
+  ret i32 %b
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    mod->set_image_bounds(0x140000000ULL, 0x140010000ULL);
+
+    // Introduce an SSA dominance violation in @broken_fn (still bitcode-serializable, but fails verify()).
+    llvm::Function* broken = mod->module().getFunction("broken_fn");
+    ASSERT_NE(broken, nullptr);
+    auto it = broken->getEntryBlock().begin();
+    llvm::Instruction* ia = &*it++;
+    llvm::Instruction* ib = &*it++;
+    ib->moveBefore(ia);
+
+    EXPECT_THROW(mod->fold_table_load(0, 3, 0x140002000ULL, 0, 256, ov, /*require_const=*/true), std::runtime_error);
+    const std::string after_rollback = mod->to_ir_string();
+    EXPECT_EQ(after_rollback.find("karyo_tbl_"), std::string::npos) << after_rollback;
+    EXPECT_EQ(after_rollback.find("karyo_tbl_fast"), std::string::npos) << after_rollback;
+    EXPECT_EQ(mod->image_base(), 0x140000000ULL);
+    EXPECT_EQ(mod->image_end(), 0x140010000ULL);
   }
 }

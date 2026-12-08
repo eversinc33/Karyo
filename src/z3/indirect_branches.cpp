@@ -72,6 +72,7 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
   fd_opts.max_leaves = 14;
   fd_opts.max_targets = max_targets;
   fd_opts.max_depth = 12;
+  fd_opts.reject_undef_poison_freeze = true;
   fd_opts.overlay = overlay;
   fd_opts.may_alias_target_write = [&target_writes](VA pva, uint64_t bytes) {
     return target_writes.may_alias_any(pva, bytes);

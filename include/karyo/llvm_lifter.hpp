@@ -193,6 +193,8 @@ class LiftedModule {
   std::vector<VA> external_call_targets() const;
 
  private:
+  void restore_from_bitcode(const std::vector<uint8_t>& bc);
+
   Arch arch_;
   std::string func_name_;
   VA entry_va_ = 0;

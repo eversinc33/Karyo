@@ -513,6 +513,16 @@ std::vector<IRBasicBlockInfo> LiftedModule::inspect_blocks() const {
   return out;
 }
 
+void LiftedModule::restore_from_bitcode(const std::vector<uint8_t>& bc) {
+  mod_.reset();
+  ctx_.reset();
+  auto restored = from_bitcode(bc, arch_, entry_va_);
+  restored->func_name_ = func_name_;
+  restored->image_base_ = image_base_;
+  restored->image_end_ = image_end_;
+  *this = std::move(*restored);
+}
+
 uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops) {
   if (ops.empty()) return 0;
 
@@ -845,13 +855,7 @@ uint32_t LiftedModule::apply_transaction(const std::vector<IRTransactionOp>& ops
   if (applied > 0) {
     std::string err;
     if (!verify(&err)) {
-      mod_.reset();
-      ctx_.reset();
-      auto restored = from_bitcode(rollback_bc, arch_, entry_va_);
-      restored->func_name_ = func_name_;
-      restored->image_base_ = image_base_;
-      restored->image_end_ = image_end_;
-      *this = std::move(*restored);
+      restore_from_bitcode(rollback_bc);
       throw std::runtime_error("IR verification failed after apply_transaction: " + err);
     }
   }
@@ -883,8 +887,11 @@ bool LiftedModule::fold_load_const(uint32_t bb_index, uint32_t inst_index, uint6
 
 bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA base_va, uint64_t lo, uint64_t hi,
                                    const OverlayMap& overlay, bool require_const) {
-  if (lo >= hi || (hi - lo) > 65536) {
-    throw std::invalid_argument("fold_table_load requires 0 <= lo < hi and (hi - lo) <= 65536");
+  const unsigned ptr_bits = arch_ptr_size(arch_) * 8;
+  const uint64_t addr_max = (arch_ == Arch::X86) ? 0xFFFFFFFFULL : std::numeric_limits<uint64_t>::max();
+  if (lo >= hi || (hi - lo) > 65536 || base_va > addr_max || (hi - 1) > (addr_max - base_va)) {
+    throw std::invalid_argument(
+        "fold_table_load requires 0 <= lo < hi, (hi - lo) <= 65536, and [base_va, base_va + hi) within address space");
   }
   llvm::Function* fn = primary_defined_function(*mod_, func_name_);
   llvm::Instruction* I = lookup_instruction(fn, bb_index, inst_index);
@@ -903,48 +910,43 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
     throw std::invalid_argument("fold_table_load supports 8, 16, 32, or 64-bit integer loads");
   }
 
-  auto extract_const_ptr_va = [](llvm::Value* v) -> std::optional<VA> {
-    if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(v)) {
-      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(itp->getOperand(0));
-          ci && ci->getValue().getActiveBits() <= 64) {
-        return ci->getZExtValue();
-      }
-    } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
-      if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
-        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0));
-            ci && ci->getValue().getActiveBits() <= 64) {
-          return ci->getZExtValue();
-        }
-      }
-    }
-    return std::nullopt;
-  };
-
   llvm::Value* ptr = li->getPointerOperand();
   llvm::Value* idx_val = nullptr;
   uint64_t elem_scale = 1;
+  bool is_gep = false;
 
   if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr)) {
     llvm::Value* addr = itp->getOperand(0);
-    if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(addr); bo && bo->getOpcode() == llvm::Instruction::Add) {
-      if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
-          c0 && c0->getValue().getActiveBits() <= 64 && c0->getZExtValue() == base_va) {
-        idx_val = bo->getOperand(1);
-      } else if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-                 c1 && c1->getValue().getActiveBits() <= 64 && c1->getZExtValue() == base_va) {
-        idx_val = bo->getOperand(0);
+    if (addr->getType()->isIntegerTy() && addr->getType()->getIntegerBitWidth() >= ptr_bits) {
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(addr); bo && bo->getOpcode() == llvm::Instruction::Add) {
+        auto matches_base = [&](llvm::Value* v) {
+          auto* c = llvm::dyn_cast<llvm::ConstantInt>(v);
+          return c && c->getValue().getActiveBits() <= 64 &&
+                 c->getValue().zextOrTrunc(ptr_bits).getZExtValue() == base_va;
+        };
+        if (matches_base(bo->getOperand(0))) {
+          idx_val = bo->getOperand(1);
+        } else if (matches_base(bo->getOperand(1))) {
+          idx_val = bo->getOperand(0);
+        }
+      } else if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(addr);
+                 ci && ci->getValue().getActiveBits() <= 64 &&
+                 ci->getValue().zextOrTrunc(ptr_bits).getZExtValue() == base_va) {
+        idx_val = llvm::ConstantInt::get(llvm::Type::getIntNTy(*ctx_, ptr_bits), 0);
       }
-    } else if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(addr);
-               ci && ci->getValue().getActiveBits() <= 64 && ci->getZExtValue() == base_va) {
-      idx_val = llvm::ConstantInt::get(llvm::Type::getInt64Ty(*ctx_), 0);
     }
   } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr)) {
-    if (auto pva = extract_const_ptr_va(gep->getPointerOperand());
+    if (auto pva = passes::extract_const_target_va(gep->getPointerOperand(), arch_);
         pva && *pva == base_va && gep->getNumIndices() == 1) {
-      idx_val = gep->getOperand(1);
       llvm::Type* src_ty = gep->getSourceElementType();
-      if (src_ty->isSized()) {
-        elem_scale = mod_->getDataLayout().getTypeAllocSize(src_ty);
+      if (!src_ty->isSized()) {
+        throw std::invalid_argument("fold_table_load: unsized GEP element type");
+      }
+      llvm::TypeSize tsz = mod_->getDataLayout().getTypeAllocSize(src_ty);
+      if (!tsz.isScalable() && tsz.getFixedValue() > 0) {
+        idx_val = gep->getOperand(1);
+        elem_scale = tsz.getFixedValue();
+        is_gep = true;
       }
     }
   }
@@ -972,6 +974,8 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
     throw std::invalid_argument("fold_table_load: unmapped or truncated table range in overlay");
   }
 
+  auto rollback_bc = to_bitcode();
+
   auto* arr_const = llvm::ConstantDataArray::get(*ctx_, llvm::ArrayRef<uint8_t>(raw->data(), raw->size()));
   std::ostringstream gname;
   gname << "karyo_tbl_" << std::hex << (base_va + lo);
@@ -990,11 +994,12 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
 
   llvm::Instruction* old_br = orig_bb->getTerminator();
   llvm::IRBuilder<> B(old_br);
-  llvm::Value* idx64 = (arch_ == Arch::X86) ? B.CreateSExtOrTrunc(idx_val, B.getInt64Ty())
-                                            : B.CreateZExtOrTrunc(idx_val, B.getInt64Ty());
+  auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits);
+  llvm::Value* idx_ptr = is_gep ? B.CreateSExtOrTrunc(idx_val, iptr_ty) : B.CreateZExtOrTrunc(idx_val, iptr_ty);
+  llvm::Value* idx64 = (ptr_bits == 64) ? idx_ptr : B.CreateZExt(idx_ptr, B.getInt64Ty());
   llvm::Value* no_mul_ov = nullptr;
   if (elem_scale > 1) {
-    uint64_t max_elem = std::numeric_limits<uint64_t>::max() / elem_scale;
+    uint64_t max_elem = addr_max / elem_scale;
     no_mul_ov = B.CreateICmpULE(idx64, B.getInt64(max_elem));
     idx64 = B.CreateMul(idx64, B.getInt64(elem_scale));
   }
@@ -1034,6 +1039,7 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
 
   std::string err;
   if (!verify(&err)) {
+    restore_from_bitcode(rollback_bc);
     throw std::runtime_error("IR verification failed after fold_table_load: " + err);
   }
   return true;

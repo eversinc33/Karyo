@@ -38,6 +38,7 @@
 namespace karyo::passes {
 
 uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay) {
+  if (!mod.getDataLayout().isLittleEndian()) return 0;
   uint32_t folded = 0;
   llvm::LLVMContext& ctx = mod.getContext();
   std::vector<llvm::LoadInst*> to_erase;
@@ -66,8 +67,9 @@ uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& 
             ++folded;
           } else if (bits == 128) {
             if (target_writes.may_alias(li, *va, 16)) continue;
+            const VA hi_va = (arch == Arch::X86) ? ((*va + 8) & 0xFFFFFFFFULL) : (*va + 8);
             auto lo = overlay.read_const_uint(*va, 8);
-            auto hi = overlay.read_const_uint(*va + 8, 8);
+            auto hi = overlay.read_const_uint(hi_va, 8);
             if (!lo || !hi) continue;
             uint64_t words[2] = {*lo, *hi};
             llvm::APInt ap(128, words);
@@ -828,7 +830,12 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
       arena_alloca = eb.CreateAlloca(arr_ty, nullptr, alloca_name);
       arena_alloca->setAlignment(llvm::Align(16));
       if (zero_init) {
-        eb.CreateMemSet(arena_alloca, llvm::ConstantInt::get(i8_ty, 0), size, llvm::Align(16));
+        auto ins_pt = F.getEntryBlock().getFirstInsertionPt();
+        while (ins_pt != F.getEntryBlock().end() && llvm::isa<llvm::AllocaInst>(&*ins_pt)) {
+          ++ins_pt;
+        }
+        llvm::IRBuilder<> init_b(&F.getEntryBlock(), ins_pt);
+        init_b.CreateMemSet(arena_alloca, llvm::ConstantInt::get(i8_ty, 0), size, llvm::Align(16));
       }
       return arena_alloca;
     };
@@ -1404,6 +1411,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
     uint8_t cbyte = 0;
     llvm::Value* src = nullptr;
     uint8_t src_byte = 0;
+    int16_t src_lane = -1;
   };
 
   uint32_t forwarded = 0;
@@ -1479,7 +1487,8 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
     llvm::DenseSet<llvm::BasicBlock*> visited_bbs;
 
     auto byte_val_eq = [](const ByteVal& a, const ByteVal& b) -> bool {
-      return a.is_const == b.is_const && a.cbyte == b.cbyte && a.src == b.src && a.src_byte == b.src_byte;
+      return a.is_const == b.is_const && a.cbyte == b.cbyte && a.src == b.src && a.src_byte == b.src_byte &&
+             a.src_lane == b.src_lane;
     };
 
     llvm::ReversePostOrderTraversal<llvm::Function*> rpot(&fn);
@@ -1654,15 +1663,38 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             continue;
           }
           auto& bmap = state[ai];
-          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(val)) {
+          if (llvm::isa<llvm::ConstantAggregateZero>(val)) {
+            for (unsigned k = 0; k < w; ++k) {
+              bmap[off + k] = ByteVal{true, 0, nullptr, 0, -1};
+            }
+          } else if (auto* cdv = llvm::dyn_cast<llvm::ConstantDataVector>(val)) {
+            unsigned num_elems = cdv->getNumElements();
+            unsigned elem_bytes = w / num_elems;
+            for (unsigned e = 0; e < num_elems; ++e) {
+              llvm::APInt ev = cdv->getElementAsAPInt(e);
+              for (unsigned b = 0; b < elem_bytes; ++b) {
+                uint8_t byte_v = static_cast<uint8_t>(ev.lshr(b * 8).trunc(8).getZExtValue());
+                bmap[off + e * elem_bytes + b] = ByteVal{true, byte_v, nullptr, 0, -1};
+              }
+            }
+          } else if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(val->getType())) {
+            unsigned num_elems = static_cast<unsigned>(vt->getNumElements());
+            unsigned elem_bytes = w / num_elems;
+            for (unsigned e = 0; e < num_elems; ++e) {
+              for (unsigned b = 0; b < elem_bytes; ++b) {
+                bmap[off + e * elem_bytes + b] =
+                    ByteVal{false, 0, val, static_cast<uint8_t>(b), static_cast<int16_t>(e)};
+              }
+            }
+          } else if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(val)) {
             const llvm::APInt& cv = ci->getValue();
             for (unsigned k = 0; k < w; ++k) {
               uint8_t byte_v = static_cast<uint8_t>(cv.lshr(k * 8).trunc(8).getZExtValue());
-              bmap[off + k] = ByteVal{true, byte_v, nullptr, 0};
+              bmap[off + k] = ByteVal{true, byte_v, nullptr, 0, -1};
             }
           } else {
             for (unsigned k = 0; k < w; ++k) {
-              bmap[off + k] = ByteVal{false, 0, val, static_cast<uint8_t>(k)};
+              bmap[off + k] = ByteVal{false, 0, val, static_cast<uint8_t>(k), -1};
             }
           }
         } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(&inst)) {
@@ -1706,11 +1738,12 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           if (li->isVolatile()) continue;
           unsigned w = byte_width_of(li->getType());
           if (w == 0) continue;
-          unsigned bits = w * 8;
-          auto* wide_ity = llvm::Type::getIntNTy(ctx, bits);
           llvm::AllocaInst* ai = nullptr;
           int64_t off = 0;
-          if (!resolve_ptr(li->getPointerOperand(), ai, off) || off < 0) continue;
+          if (!resolve_ptr(li->getPointerOperand(), ai, off) || off < 0 ||
+              off > std::numeric_limits<int64_t>::max() - static_cast<int64_t>(w)) {
+            continue;
+          }
           auto sit = state.find(ai);
           if (sit == state.end()) continue;
           const auto& bmap = sit->second;
@@ -1726,55 +1759,69 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           }
           if (!all_known) continue;
 
-          llvm::IRBuilder<> ir(li);
-          llvm::APInt const_acc(bits, 0);
-          llvm::Value* dyn_acc = nullptr;
-          unsigned k = 0;
-          while (k < w) {
-            if (bytes[k].is_const) {
-              const_acc |= llvm::APInt(bits, bytes[k].cbyte).shl(k * 8);
-              ++k;
-              continue;
+          auto reconstruct_int = [&](llvm::IRBuilder<>& ir, unsigned start_byte, unsigned num_bytes) -> llvm::Value* {
+            unsigned bits = num_bytes * 8;
+            auto* dst_ty = llvm::Type::getIntNTy(ctx, bits);
+            llvm::APInt const_acc(bits, 0);
+            llvm::Value* dyn_acc = nullptr;
+            unsigned k = 0;
+            while (k < num_bytes) {
+              const ByteVal& cur_b = bytes[start_byte + k];
+              if (cur_b.is_const) {
+                const_acc |= llvm::APInt(bits, cur_b.cbyte).shl(k * 8);
+                ++k;
+                continue;
+              }
+              llvm::Value* src = cur_b.src;
+              int16_t src_lane = cur_b.src_lane;
+              unsigned src_start = cur_b.src_byte;
+              unsigned run = 1;
+              while (k + run < num_bytes && !bytes[start_byte + k + run].is_const &&
+                     bytes[start_byte + k + run].src == src && bytes[start_byte + k + run].src_lane == src_lane &&
+                     bytes[start_byte + k + run].src_byte == src_start + run) {
+                ++run;
+              }
+              // Extract vector lanes via extractelement rather than bitcasting the whole vector,
+              // because whole-vector bitcast becomes poison if any sibling lane is poison.
+              llvm::Value* piece =
+                  (src_lane >= 0) ? ir.CreateExtractElement(src, static_cast<uint64_t>(src_lane)) : src;
+              if (src_start > 0) {
+                piece = ir.CreateLShr(piece, llvm::ConstantInt::get(piece->getType(), src_start * 8));
+              }
+              auto* run_ty = llvm::Type::getIntNTy(ctx, run * 8);
+              if (piece->getType() != run_ty) {
+                piece = ir.CreateTrunc(piece, run_ty);
+              }
+              if (piece->getType() != dst_ty) {
+                piece = ir.CreateZExt(piece, dst_ty);
+              }
+              if (k > 0) {
+                piece = ir.CreateShl(piece, llvm::ConstantInt::get(dst_ty, k * 8));
+              }
+              dyn_acc = dyn_acc ? ir.CreateOr(dyn_acc, piece) : piece;
+              k += run;
             }
-            llvm::Value* src = bytes[k].src;
-            unsigned src_start = bytes[k].src_byte;
-            unsigned run = 1;
-            while (k + run < w && !bytes[k + run].is_const && bytes[k + run].src == src &&
-                   bytes[k + run].src_byte == src_start + run) {
-              ++run;
+            if (!dyn_acc) {
+              return llvm::ConstantInt::get(ctx, const_acc);
             }
-            llvm::Value* piece = src;
-            if (piece->getType()->isVectorTy()) {
-              unsigned sbits = static_cast<unsigned>(dl.getTypeSizeInBits(piece->getType()).getFixedValue());
-              piece = ir.CreateBitCast(piece, llvm::Type::getIntNTy(ctx, sbits));
+            if (!const_acc.isZero()) {
+              return ir.CreateOr(dyn_acc, llvm::ConstantInt::get(ctx, const_acc));
             }
-            if (src_start > 0) {
-              piece = ir.CreateLShr(piece, llvm::ConstantInt::get(piece->getType(), src_start * 8));
-            }
-            auto* run_ty = llvm::Type::getIntNTy(ctx, run * 8);
-            if (piece->getType() != run_ty) {
-              piece = ir.CreateTrunc(piece, run_ty);
-            }
-            if (piece->getType() != wide_ity) {
-              piece = ir.CreateZExt(piece, wide_ity);
-            }
-            if (k > 0) {
-              piece = ir.CreateShl(piece, llvm::ConstantInt::get(wide_ity, k * 8));
-            }
-            dyn_acc = dyn_acc ? ir.CreateOr(dyn_acc, piece) : piece;
-            k += run;
-          }
+            return dyn_acc;
+          };
 
+          llvm::IRBuilder<> ir(li);
           llvm::Value* repl = nullptr;
-          if (!dyn_acc) {
-            repl = llvm::ConstantInt::get(ctx, const_acc);
-          } else if (!const_acc.isZero()) {
-            repl = ir.CreateOr(dyn_acc, llvm::ConstantInt::get(ctx, const_acc));
+          if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(li->getType())) {
+            unsigned num_elems = static_cast<unsigned>(vt->getNumElements());
+            unsigned elem_bytes = w / num_elems;
+            repl = llvm::PoisonValue::get(vt);
+            for (unsigned e = 0; e < num_elems; ++e) {
+              llvm::Value* lane = reconstruct_int(ir, e * elem_bytes, elem_bytes);
+              repl = ir.CreateInsertElement(repl, lane, uint64_t{e});
+            }
           } else {
-            repl = dyn_acc;
-          }
-          if (li->getType()->isVectorTy()) {
-            repl = ir.CreateBitCast(repl, li->getType());
+            repl = reconstruct_int(ir, 0, w);
           }
           li->replaceAllUsesWith(repl);
           to_erase.push_back(li);

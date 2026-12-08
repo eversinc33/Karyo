@@ -91,3 +91,59 @@ entry:
     remaining_loads = [ins for ins in ir.instructions() if ins.opcode == "load" and ins.addrspace == 1]
     assert len(remaining_loads) == 1
     assert "karyo_tbl_" not in ir.text
+
+
+def test_ir_verbs_signed_gep_call_attrs_and_overshift() -> None:
+    """Verify signed GEP index sign-extension, call attrs/CC preservation, and overshift fail-closed."""
+    # 1. Signed i8 GEP index must use sext (not zext).
+    gep_ir = """
+define i8 @tbl_signed(i8 %idx) {
+entry:
+  %ptr = getelementptr i8, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)), i8 %idx
+  %v = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %v
+}
+"""
+    ov = karyo.OverlayMap()
+    ov.add_const(0x140002000, bytes(range(256)), "tbl")
+    ir = karyo.LiftedIR.from_ir(gep_ir, arch="x86_64", entry_va=0x140001000)
+    loads = [ins for ins in ir.instructions() if ins.opcode == "load" and ins.addrspace == 1]
+    assert len(loads) == 1
+    assert ir.fold_table_load(loads[0], 0x140002000, 0, 256, ov, require_const=True) is True
+    assert "sext i8 %idx to i64" in ir.text
+    assert "zext i8 %idx to i64" not in ir.text
+
+    # 2. canonicalize_constant_calls skips CallingConv mismatch and preserves call attrs/metadata.
+    call_ir = """
+declare x86_stdcallcc i32 @sub_402000(i32)
+
+define i32 @calls(ptr %a, i32 %x) {
+entry:
+  %r1 = call x86_stdcallcc i32 inttoptr (i64 4198400 to ptr)(ptr byval(i64) %a, i32 inreg %x) #0, !karyo.va !0
+  %r2 = call i32 inttoptr (i64 4202496 to ptr)(i32 %x)
+  %s = add i32 %r1, %r2
+  ret i32 %s
+}
+attributes #0 = { nounwind }
+!0 = !{i64 4198400}
+"""
+    ir_calls = karyo.LiftedIR.from_ir(call_ir, arch="x86", entry_va=0x401000)
+    assert ir_calls.canonicalize_constant_calls() == 1
+    assert "@sub_401000" in ir_calls.text
+    assert "byval(i64)" in ir_calls.text
+    assert "!karyo.va" in ir_calls.text
+    assert "inttoptr (i64 4202496 to ptr)" in ir_calls.text
+
+    # 3. eval_boolean_cone returns None on overshift shl 1, 64.
+    ovsh_ir = """
+define i64 @ovsh(i1 %b) {
+entry:
+  %z = zext i1 %b to i64
+  %sh = add i64 %z, 63
+  %tgt = shl i64 1, %sh
+  ret i64 %tgt
+}
+"""
+    ir_ov = karyo.LiftedIR.from_ir(ovsh_ir, arch="x86_64", entry_va=0x140001000)
+    tgt_ins = next(ins for ins in ir_ov.instructions() if ins.opcode == "shl")
+    assert ir_ov.eval_boolean_cone(tgt_ins, strict_01=True) is None

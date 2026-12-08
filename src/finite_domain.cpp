@@ -417,7 +417,7 @@ BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_0
   };
 
   std::function<bool(const llvm::Value*)> collect = [&](const llvm::Value* cur) -> bool {
-    if (!cur) return false;
+    if (!cur || llvm::isa<llvm::UndefValue>(cur) || llvm::isa<llvm::PoisonValue>(cur)) return false;
     bool is_vec = false;
     unsigned elem_bits = 0;
     if (!is_supported_cone_type(cur->getType(), is_vec, elem_bits)) return false;
@@ -719,12 +719,15 @@ void eval_cone_assignment(const BooleanConePlan& plan, uint64_t assign_idx, std:
     } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
       const EvalVal& a = env.at(bo->getOperand(0));
       const EvalVal& b = env.at(bo->getOperand(1));
-      ev.lane0_undef = a.lane0_undef || b.lane0_undef;
-      ev.lane0 = passes::eval_binary_op(bo->getOpcode(), a.lane0, b.lane0, saw_overshift).value_or(llvm::APInt(bw, 0));
+      const bool l0_undef = a.lane0_undef || b.lane0_undef;
+      auto r0 = passes::eval_binary_op(bo->getOpcode(), a.lane0, b.lane0, l0_undef ? nullptr : saw_overshift);
+      ev.lane0_undef = l0_undef || !r0.has_value();
+      ev.lane0 = r0.value_or(llvm::APInt(bw, 0));
       if (is_vec) {
-        ev.lane1_undef = a.lane1_undef || b.lane1_undef;
-        ev.lane1 =
-            passes::eval_binary_op(bo->getOpcode(), a.lane1, b.lane1, saw_overshift).value_or(llvm::APInt(bw, 0));
+        const bool l1_undef = a.lane1_undef || b.lane1_undef;
+        auto r1 = passes::eval_binary_op(bo->getOpcode(), a.lane1, b.lane1, l1_undef ? nullptr : saw_overshift);
+        ev.lane1_undef = l1_undef || !r1.has_value();
+        ev.lane1 = r1.value_or(llvm::APInt(bw, 0));
       }
     } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
       const EvalVal& c = env.at(sel->getCondition());
@@ -740,11 +743,13 @@ void eval_cone_assignment(const BooleanConePlan& plan, uint64_t assign_idx, std:
       }
     } else if (auto* ci_cast = llvm::dyn_cast<llvm::CastInst>(cur)) {
       const EvalVal& src = env.at(ci_cast->getOperand(0));
-      ev.lane0_undef = src.lane0_undef;
-      ev.lane0 = passes::eval_cast_op(ci_cast->getOpcode(), src.lane0, bw).value_or(llvm::APInt(bw, 0));
+      auto r0 = passes::eval_cast_op(ci_cast->getOpcode(), src.lane0, bw);
+      ev.lane0_undef = src.lane0_undef || !r0.has_value();
+      ev.lane0 = r0.value_or(llvm::APInt(bw, 0));
       if (is_vec) {
-        ev.lane1_undef = src.lane1_undef;
-        ev.lane1 = passes::eval_cast_op(ci_cast->getOpcode(), src.lane1, bw).value_or(llvm::APInt(bw, 0));
+        auto r1 = passes::eval_cast_op(ci_cast->getOpcode(), src.lane1, bw);
+        ev.lane1_undef = src.lane1_undef || !r1.has_value();
+        ev.lane1 = r1.value_or(llvm::APInt(bw, 0));
       }
     } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(cur)) {
       const EvalVal& a = env.at(ic->getOperand(0));
@@ -845,23 +850,28 @@ DomainCertainty is_provably_boolean(const llvm::Value* v) {
   return classifier.classify(v);
 }
 
+bool cone_has_unsafe_undef_poison_or_freeze(const BooleanConePlan& plan) {
+  for (const llvm::Value* cur : plan.topo) {
+    if (llvm::isa<llvm::UndefValue>(cur) || llvm::isa<llvm::PoisonValue>(cur) || llvm::isa<llvm::FreezeInst>(cur)) {
+      return true;
+    }
+    if (plan.leaf_bit.contains(cur) && has_undef_poison_or_freeze(cur)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_t max_leaves, uint32_t max_targets,
                                 bool reject_undef_poison_freeze, const llvm::DominatorTree* dt) {
   FiniteTargets out;
-  if (reject_undef_poison_freeze && has_undef_poison_or_freeze(root)) {
-    return out;
-  }
   BooleanConePlan plan = collect_boolean_cone_plan(root, strict_01, max_leaves, dt);
   if (!plan.is_proven()) {
     out.certainty = plan.certainty;
     return out;
   }
-  if (reject_undef_poison_freeze) {
-    for (const llvm::Value* cur : plan.topo) {
-      if (llvm::isa<llvm::UndefValue>(cur) || llvm::isa<llvm::PoisonValue>(cur) || llvm::isa<llvm::FreezeInst>(cur)) {
-        return out;
-      }
-    }
+  if (reject_undef_poison_freeze && cone_has_unsafe_undef_poison_or_freeze(plan)) {
+    return out;
   }
 
   const uint64_t num_assignments = plan.total_assignments;
@@ -873,8 +883,7 @@ FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_
   bool saw_undef_lane = false;
 
   for (uint64_t idx = 0; idx < num_assignments; ++idx) {
-    eval_cone_assignment(plan, idx, phi_choices, env, reject_undef_poison_freeze ? &saw_overshift : nullptr,
-                         &saw_undef_lane);
+    eval_cone_assignment(plan, idx, phi_choices, env, &saw_overshift, &saw_undef_lane);
     const EvalVal& root_ev = env.at(root);
     if (saw_overshift || saw_undef_lane || root_ev.lane0_undef) {
       out.values.clear();
@@ -902,9 +911,6 @@ BooleanConeImplications analyze_boolean_cone_implications(
   if (!root || num_buckets == 0 || !classify_output || !root->getType()->isIntegerTy()) {
     return out;
   }
-  if (has_undef_poison_or_freeze(root)) {
-    return out;
-  }
   max_leaves = std::min<uint32_t>(max_leaves, 12u);
 
   BooleanConePlan plan = collect_boolean_cone_plan(root, /*strict_01=*/true, max_leaves, dt);
@@ -913,10 +919,8 @@ BooleanConeImplications analyze_boolean_cone_implications(
     return out;
   }
 
-  for (const llvm::Value* cur : plan.topo) {
-    if (llvm::isa<llvm::UndefValue>(cur) || llvm::isa<llvm::PoisonValue>(cur) || llvm::isa<llvm::FreezeInst>(cur)) {
-      return out;
-    }
+  if (cone_has_unsafe_undef_poison_or_freeze(plan)) {
+    return out;
   }
 
   std::vector<const llvm::Value*> scalar_nodes;
@@ -956,12 +960,17 @@ BooleanConeImplications analyze_boolean_cone_implications(
     if (!rb.any_sat) {
       rb.any_sat = true;
       for (size_t j = 0; j < scalar_nodes.size(); ++j) {
-        rb.invariant[j] = 1;
-        rb.values[j] = env.at(scalar_nodes[j]).lane0;
+        const EvalVal& sev = env.at(scalar_nodes[j]);
+        if (!sev.lane0_undef) {
+          rb.invariant[j] = 1;
+          rb.values[j] = sev.lane0;
+        }
       }
     } else {
       for (size_t j = 0; j < scalar_nodes.size(); ++j) {
-        if (rb.invariant[j] && rb.values[j] != env.at(scalar_nodes[j]).lane0) {
+        if (!rb.invariant[j]) continue;
+        const EvalVal& sev = env.at(scalar_nodes[j]);
+        if (sev.lane0_undef || rb.values[j] != sev.lane0) {
           rb.invariant[j] = 0;
         }
       }
@@ -986,10 +995,6 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
   FiniteTargets out;
   if (!root) return out;
 
-  if (opts.reject_undef_poison_freeze && has_undef_poison_or_freeze(root)) {
-    return out;
-  }
-
   bool saw_cycle = false;
   if (root->getType()->isIntegerTy()) {
     FiniteTargets cone = eval_boolean_cone(root, opts.strict_01, opts.max_leaves, opts.max_targets,
@@ -1007,6 +1012,10 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
     return out;
   }
 
+  if (opts.reject_undef_poison_freeze && has_undef_poison_or_freeze(root)) {
+    return out;
+  }
+
   struct StructuralRes {
     std::vector<llvm::APInt> values;
     DomainCertainty certainty = DomainCertainty::NotProven;
@@ -1016,6 +1025,15 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
   std::unordered_set<const llvm::Value*> visiting;
   std::unordered_map<const llvm::Value*, StructuralRes> memo;
 
+  auto get_ptr_bits = [&](llvm::Type* ptr_ty) -> unsigned {
+    if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(root)) {
+      if (const llvm::Module* mod = inst->getModule()) {
+        return mod->getDataLayout().getPointerSizeInBits(ptr_ty->getPointerAddressSpace());
+      }
+    }
+    return 64;
+  };
+
   std::function<StructuralRes(const llvm::Value*, uint32_t)> rec = [&](const llvm::Value* cur,
                                                                        uint32_t depth) -> StructuralRes {
     StructuralRes res;
@@ -1024,6 +1042,10 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
       return mit->second;
     }
 
+    if (llvm::isa<llvm::UndefValue>(cur) || llvm::isa<llvm::PoisonValue>(cur)) {
+      memo[cur] = res;
+      return res;
+    }
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
       if (ci->getBitWidth() > 0 && ci->getBitWidth() <= kMaxEvalBits) {
         res.values.push_back(ci->getValue());
@@ -1044,24 +1066,23 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
       return res;
     }
 
+    auto normalize_itp_res = [&](StructuralRes& r, llvm::Type* ptr_ty) {
+      if (r.certainty != DomainCertainty::Proven) return;
+      unsigned ptr_bits = get_ptr_bits(ptr_ty);
+      for (llvm::APInt& ap : r.values) {
+        if (ap.getBitWidth() != ptr_bits) {
+          ap = ap.zextOrTrunc(ptr_bits);
+        }
+      }
+    };
+
     if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
       res = rec(itp->getOperand(0), depth + 1);
+      normalize_itp_res(res, itp->getType());
     } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
       if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
         res = rec(ce->getOperand(0), depth + 1);
-        if (res.certainty == DomainCertainty::Proven) {
-          unsigned ptr_bits = 64;
-          if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(root)) {
-            if (const llvm::Module* mod = inst->getModule()) {
-              ptr_bits = mod->getDataLayout().getPointerSizeInBits(ce->getType()->getPointerAddressSpace());
-            }
-          }
-          for (llvm::APInt& ap : res.values) {
-            if (ap.getBitWidth() != ptr_bits) {
-              ap = ap.zextOrTrunc(ptr_bits);
-            }
-          }
-        }
+        normalize_itp_res(res, ce->getType());
       } else if (ce->getOpcode() == llvm::Instruction::ZExt) {
         res = rec(ce->getOperand(0), depth + 1);
         if (res.certainty == DomainCertainty::Proven && ce->getType()->isIntegerTy()) {

@@ -6,6 +6,7 @@
 
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/IR/Attributes.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
@@ -13,6 +14,7 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 
+#include <array>
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
@@ -183,6 +185,7 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
     return false;
   };
 
+  const llvm::DataLayout& dl = mod.getDataLayout();
   std::vector<std::pair<llvm::CallInst*, VA>> targets;
   for (llvm::Function& fn : mod) {
     if (fn.isDeclaration()) continue;
@@ -200,7 +203,8 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
           cva = llvm::dyn_cast<llvm::ConstantInt>(itp->getOperand(0));
         }
         if (!cva || cva->getBitWidth() > 64) continue;
-        VA va = cva->getZExtValue();
+        unsigned ptr_bits = dl.getPointerSizeInBits(callee->getType()->getPointerAddressSpace());
+        VA va = cva->getValue().zextOrTrunc(ptr_bits).getZExtValue();
         if (!in_ranges(va)) continue;
         targets.emplace_back(ci, va);
       }
@@ -208,6 +212,30 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
   }
 
   if (targets.empty()) return 0;
+
+  constexpr std::array<llvm::Attribute::AttrKind, 11> kAbiParamAttrs = {
+      llvm::Attribute::ByVal, llvm::Attribute::ByRef,     llvm::Attribute::StructRet,  llvm::Attribute::InReg,
+      llvm::Attribute::SExt,  llvm::Attribute::ZExt,      llvm::Attribute::InAlloca,   llvm::Attribute::Preallocated,
+      llvm::Attribute::Nest,  llvm::Attribute::SwiftSelf, llvm::Attribute::SwiftError,
+  };
+  constexpr std::array<llvm::Attribute::AttrKind, 3> kAbiRetAttrs = {
+      llvm::Attribute::SExt,
+      llvm::Attribute::ZExt,
+      llvm::Attribute::InReg,
+  };
+  auto abi_attrs_match = [](const llvm::AttributeSet& a, const llvm::AttributeSet& b, auto kinds) -> bool {
+    for (llvm::Attribute::AttrKind k : kinds) {
+      if (a.hasAttribute(k) != b.hasAttribute(k)) return false;
+      if (a.hasAttribute(k) && a.getAttribute(k) != b.getAttribute(k)) return false;
+    }
+    return true;
+  };
+  auto has_any_attr = [](const llvm::AttributeSet& s, auto kinds) -> bool {
+    for (llvm::Attribute::AttrKind k : kinds) {
+      if (s.hasAttribute(k)) return true;
+    }
+    return false;
+  };
 
   std::unordered_map<std::string, VA> existing_syms;
   if (auto* nmd = mod.getNamedMetadata(intrinsics::kMdExternSyms)) {
@@ -236,44 +264,81 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
     llvm::FunctionType* call_fty = ci->getFunctionType();
     llvm::Function* callee_fn = mod.getFunction(sub_name);
     llvm::SmallVector<llvm::Value*, 8> call_args;
+    const llvm::AttributeList orig_attrs = ci->getAttributes();
 
     if (callee_fn) {
+      if (callee_fn->getCallingConv() != ci->getCallingConv()) continue;
       llvm::FunctionType* decl_fty = callee_fn->getFunctionType();
       if (decl_fty->getReturnType() != call_fty->getReturnType()) continue;
+      if (!abi_attrs_match(callee_fn->getAttributes().getRetAttrs(), orig_attrs.getRetAttrs(), kAbiRetAttrs)) {
+        continue;
+      }
       unsigned n_decl = decl_fty->getNumParams();
       if (ci->arg_size() < n_decl) continue;
       bool types_ok = true;
       for (unsigned i = 0; i < n_decl; ++i) {
-        if (ci->getArgOperand(i)->getType() != decl_fty->getParamType(i)) {
+        if (ci->getArgOperand(i)->getType() != decl_fty->getParamType(i) ||
+            !abi_attrs_match(callee_fn->getAttributes().getParamAttrs(i), orig_attrs.getParamAttrs(i),
+                             kAbiParamAttrs)) {
           types_ok = false;
           break;
         }
       }
       if (!types_ok) continue;
       unsigned n_copy = (!decl_fty->isVarArg() && ci->arg_size() > n_decl) ? n_decl : ci->arg_size();
+      bool dropped_abi_attr = false;
+      for (unsigned i = n_copy; i < ci->arg_size(); ++i) {
+        if (has_any_attr(orig_attrs.getParamAttrs(i), kAbiParamAttrs)) {
+          dropped_abi_attr = true;
+          break;
+        }
+      }
+      if (dropped_abi_attr) continue;
       for (unsigned i = 0; i < n_copy; ++i) {
         call_args.push_back(ci->getArgOperand(i));
       }
     } else {
       callee_fn = llvm::Function::Create(call_fty, llvm::GlobalValue::ExternalLinkage, sub_name, &mod);
+      callee_fn->setCallingConv(ci->getCallingConv());
+      llvm::AttrBuilder ret_ab(ctx);
+      for (llvm::Attribute::AttrKind k : kAbiRetAttrs) {
+        if (orig_attrs.getRetAttrs().hasAttribute(k)) {
+          ret_ab.addAttribute(orig_attrs.getRetAttrs().getAttribute(k));
+        }
+      }
+      if (ret_ab.hasAttributes()) callee_fn->addRetAttrs(ret_ab);
       for (unsigned i = 0; i < ci->arg_size(); ++i) {
         call_args.push_back(ci->getArgOperand(i));
+        llvm::AttrBuilder param_ab(ctx);
+        for (llvm::Attribute::AttrKind k : kAbiParamAttrs) {
+          if (orig_attrs.getParamAttrs(i).hasAttribute(k)) {
+            param_ab.addAttribute(orig_attrs.getParamAttrs(i).getAttribute(k));
+          }
+        }
+        if (param_ab.hasAttributes()) callee_fn->addParamAttrs(i, param_ab);
       }
     }
 
+    llvm::SmallVector<llvm::OperandBundleDef, 2> bundles;
+    ci->getOperandBundlesAsDefs(bundles);
     llvm::IRBuilder<> B(ci);
-    llvm::CallInst* new_ci = B.CreateCall(callee_fn->getFunctionType(), callee_fn, call_args);
+    llvm::CallInst* new_ci = B.CreateCall(callee_fn->getFunctionType(), callee_fn, call_args, bundles);
     new_ci->setCallingConv(ci->getCallingConv());
-    if (ci->getCallingConv() == llvm::CallingConv::X86_FastCall) {
-      const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(call_args.size(), 2));
-      for (unsigned ai = 0; ai < reg_n; ++ai) {
-        if (ci->paramHasAttr(ai, llvm::Attribute::InReg)) {
-          new_ci->addParamAttr(ai, llvm::Attribute::InReg);
-          if (callee_fn->use_empty()) callee_fn->addParamAttr(ai, llvm::Attribute::InReg);
-        }
+    llvm::AttributeList new_attrs;
+    if (orig_attrs.getFnAttrs().hasAttributes()) {
+      new_attrs = new_attrs.addFnAttributes(ctx, llvm::AttrBuilder(ctx, orig_attrs.getFnAttrs()));
+    }
+    if (orig_attrs.getRetAttrs().hasAttributes()) {
+      new_attrs = new_attrs.addRetAttributes(ctx, llvm::AttrBuilder(ctx, orig_attrs.getRetAttrs()));
+    }
+    for (unsigned i = 0; i < call_args.size(); ++i) {
+      if (orig_attrs.getParamAttrs(i).hasAttributes()) {
+        new_attrs = new_attrs.addParamAttributes(ctx, i, llvm::AttrBuilder(ctx, orig_attrs.getParamAttrs(i)));
       }
     }
+    new_ci->setAttributes(new_attrs);
     new_ci->setTailCallKind(ci->getTailCallKind());
+    new_ci->copyMetadata(*ci);
     if (!ci->getType()->isVoidTy()) {
       new_ci->takeName(ci);
       ci->replaceAllUsesWith(new_ci);
