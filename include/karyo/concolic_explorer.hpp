@@ -27,8 +27,8 @@ struct MemoryArenaSpec;
 /// Copy-on-Write 256-byte page overlay tracking concrete vs. symbolic bytes during concolic
 /// exploration:
 ///   kAbsent   (-3): not modified (falls back to base OverlayMap)
-///   kCleanSym (-2): symbolic, synced with target memory (no pre-call stack flush needed)
-///   kDirtySym (-1): symbolic, modified in local arena/stack (flush before external call if aliased)
+///   kCleanSym (-2): symbolic, synced with target memory
+///   kDirtySym (-1): symbolic, modified in local arena/stack (overwritten/dirty symbolic bytes)
 ///   0..255        : known concrete byte value
 class SymMemOverlay {
  public:
@@ -264,7 +264,7 @@ struct CallBoundarySpec {
   /// Optional forced control-flow overrides `block_va -> target_vas` (1 target = direct branch, >1 = switch).
   std::unordered_map<VA, std::vector<VA>> force_succ;
 
-  /// Number of bytes (`N` pointer slots) flushed/reloaded around concrete stack out-parameter pointers.
+  /// Minimum clobber window (bytes) applied around concrete stack pointer arguments across external calls.
   uint64_t stack_out_param_sync_bytes = 32;
 
   /// Automatically classify MSVC `__security_check_cookie` targets matching the PE Load Config cookie as no-op helpers.

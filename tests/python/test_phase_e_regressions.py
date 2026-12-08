@@ -354,7 +354,7 @@ entry:
 """
     mod_a = karyo.module_from_ir(arena_ir, arch="x86_64", entry_va=0x140001000)
     mod_a.run_passes("mba_simplify,function(instcombine,dce)")
-    promoted = mod_a.promote_memory_arena(0x5000000000, 0x400, "test_cstack", zero_init=True)
+    promoted = mod_a.promote_memory_arena(0x5000000000, 0x400, "test_cstack", zero_init=True, assume_isolated=True)
     assert promoted >= 4, f"Expected >= 4 arena ops promoted, got {promoted}:\n{mod_a.text}"
     mod_a.run_passes("function(sroa,early-cse,instcombine,dse,adce,simplifycfg)")
     ok, err = mod_a.verify()
@@ -1001,10 +1001,11 @@ def test_site_targets_closing_loop_backedge_stays_open_for_exit(tmp_path):
 
 
 def test_localize_stack_frame_persists_metadata_and_rewrites_post_o3_constants():
-    """localize_stack_frame rewrites post-O3 ptr inttoptr & integer synthetic stack VAs and grows %karyo_local_frame."""
+    """localize_stack_frame rewrites post-O3 ptr inttoptr VAs, grows %karyo_local_frame, and preserves integers."""
     # Start with a module carrying !karyo.local_frame metadata (existing 0x100-byte frame covering
-    # [0x5000000fff00, 0x500000100000)) and newly-exposed post-O3 synthetic stack addresses including
-    # a lower address (0x5000000ffe80) that forces downward frame growth plus addrspace(0) ptr inttoptr.
+    # [0x5000000fff00, 0x500000100000)) and newly-exposed post-O3 typed ptr inttoptr stack pointers
+    # including a lower address (0x5000000ffe80) that forces downward frame growth, while a plain
+    # numeric integer constant 87960931270472 inside `xor` must NOT be hijacked into `%karyo_local_frame`.
     ir_text = """
 target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-pc-windows-msvc"
@@ -1018,9 +1019,11 @@ entry:
   store i64 42, ptr inttoptr (i64 87960931270272 to ptr), align 8
   %v0 = load i64, ptr inttoptr (i64 87960931270272 to ptr), align 8
   %v1 = load i64, ptr %p0, align 8
-  %diff = add i64 %local_frame_base, -87960931270472
+  %ptr_i = ptrtoint ptr inttoptr (i64 87960931270472 to ptr) to i64
+  %diff = sub i64 %local_frame_base, %ptr_i
   %sum = add i64 %v0, %v1
-  %out = xor i64 %sum, %diff
+  %mixed = mul i64 %sum, %diff
+  %out = xor i64 %mixed, 87960931270472
   ret i64 %out
 }
 
@@ -1039,12 +1042,12 @@ entry:
     assert ok, err
 
     fn_body = rt.text.split("!karyo.local_frame")[0]
-    assert "87960931270472" not in fn_body, f"Leaked positive synthetic stack VA:\n{rt.text}"
+    assert "inttoptr" not in fn_body, f"Leaked typed synthetic stack pointer inttoptr:\n{rt.text}"
     assert "87960931270272" not in fn_body, f"Leaked lower synthetic stack VA:\n{rt.text}"
-    assert "-87960931270472" not in fn_body, f"Leaked negated synthetic stack VA:\n{rt.text}"
-    # Frame must have grown downward from 0x5000000fff00 to 0x5000000ffe80 (384 bytes total) and cancelled diff to -72.
+    # Integer xor literal must stay intact while frame grows downward to 384 bytes and cancels diff to -72.
+    assert "xor i64" in fn_body and "87960931270472" in fn_body, f"Numeric constant was wrongly hijacked:\n{rt.text}"
     assert "alloca [384 x i8]" in fn_body, f"Expected grown 384-byte local frame:\n{rt.text}"
-    assert "xor i64 %sum, -72" in fn_body, f"Expected frame_base - 0x5000000fff48 to cancel to -72:\n{rt.text}"
+    assert "-72" in fn_body, f"Expected frame_base - ptr_i to cancel to -72:\n{rt.text}"
     # COFF emission must succeed cleanly on both localized and pre-localized bitcode.
     obj = mod.emit_coff()
     assert len(obj) > 0

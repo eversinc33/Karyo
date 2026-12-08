@@ -534,63 +534,94 @@ def test_multi_hop_cycle_keeps_fswdef_open_and_dynamic_stack_store_dirty(tmp_pat
     assert len(r2.jump_indirect_sites) == 0
     assert r2.vm_exits >= 1
 
-    # (b) Dynamic stack store must invalidate bytes as `kDirtySym` so external call flushes [esp+0x10]
+    # (b) Dynamic stack store must invalidate overlapping concrete bytes (`kDirtySym`) and
+    # preserve exact stack provenance / Unicorn parity across post-opt levels.
     text_b = bytearray(b"\xCC" * 0x200)
     # 0x401000:
-    #   sub esp, 0x40                  ; 81 EC 40 00 00 00
+    #   sub esp, 0x40                    ; 81 EC 40 00 00 00
     #   mov dword [esp+0x10], 0x11223344 ; C7 44 24 10 44 33 22 11
-    #   mov ecx, [esp+0x44]            ; 8B 4C 24 44
-    #   and ecx, 3                     ; 83 E1 03
-    #   mov byte [esp+ecx+0x10], 0x55  ; C6 44 0C 10 55
-    #   lea eax, [esp+0x10]            ; 8D 44 24 10
-    #   push eax                       ; 50
-    #   call 0x401100                  ; E8 rel32 (at 0x40101F -> next=0x401024, rel=0xDC)
-    #   add esp, 4                     ; 83 C4 04
-    #   add esp, 0x40                  ; 81 C4 40 00 00 00
-    #   ret                            ; C3
+    #   mov ecx, [esp+0x44]              ; 8B 4C 24 44
+    #   and ecx, 3                       ; 83 E1 03
+    #   mov byte [esp+ecx+0x10], 0x55    ; C6 44 0C 10 55
+    #   mov edx, [esp+0x10]              ; 8B 54 24 10  (must not fold to stale 0x11223344)
+    #   lea eax, [esp+0x10]              ; 8D 44 24 10
+    #   push edx                         ; 52
+    #   push eax                         ; 50
+    #   call 0x401100                    ; E8 rel32 (next=0x401029 -> target=0x401100, rel=0xD7)
+    #   add esp, 8                       ; 83 C4 08
+    #   add esp, 0x40                    ; 81 C4 40 00 00 00
+    #   ret                              ; C3
     entry_b = (
         b"\x81\xEC\x40\x00\x00\x00"
         b"\xC7\x44\x24\x10\x44\x33\x22\x11"
         b"\x8B\x4C\x24\x44"
         b"\x83\xE1\x03"
         b"\xC6\x44\x0C\x10\x55"
-        b"\x8D\x44\x24\x10\x50"
-        b"\xE8" + struct.pack("<i", 0xDC)
-        + b"\x83\xC4\x04\x81\xC4\x40\x00\x00\x00\xC3"
+        b"\x8B\x54\x24\x10"
+        b"\x8D\x44\x24\x10\x52\x50"
+        b"\xE8" + struct.pack("<i", 0xD7)
+        + b"\x83\xC4\x08\x81\xC4\x40\x00\x00\x00\xC3"
     )
     text_b[0 : len(entry_b)] = entry_b
-    text_b[0x100:0x101] = b"\xC3"
+    # ext_use_buf(ptr buf, u32 seen): returns *(u32*)buf ^ seen
+    helper_b = bytes.fromhex("8B 44 24 04 8B 00 33 44 24 08 C3")
+    text_b[0x100 : 0x100 + len(helper_b)] = helper_b
 
     pe_b = tmp_path / "dyn_stk_dirty.exe"
     pe_b.write_bytes(_build_pe32_three_sections(bytes(text_b), b"\x00" * 64, b"\x00" * 64))
     proj_b = karyo.create(pe_b, tmp_path / "dyn_stk_dirty_ws", discover_functions=False)
+    fn_b = proj_b.add_function(0x401000, name="dyn_stk_fn", size_hint=len(entry_b))
 
     stack_base = 0x500F0000
     stack_top = 0x50100000
     buf_va = stack_top - 0x30  # [esp+0x10] after `sub esp, 0x40`
     cfg_b = ConcolicConfig(
         entry_va=0x401000,
+        func_name="dyn_stk_fn",
         stack_base=stack_base,
         stack_top=stack_top,
         num_args=1,
+        symbolic_caller_stack_args=True,
         post_opt=ConcolicPostOptSpec(level="none"),
         call_boundary=CallBoundarySpec(
             internal_ranges=[(0x401000, 0x401040)],
             external_ranges=[(0x401100, 0x401200)],
-            callee_effects={0x401100: CallEffect(symbol_name="ext_use_buf", arity=1)},
+            callee_effects={0x401100: CallEffect(symbol_name="ext_use_buf", arity=2)},
         ),
     )
     res_b = proj_b.explore_concolic(cfg_b)
     assert res_b.ir.verify()[0]
-    expected_flush = f"call void @__karyo_ext_stack_write(i32 {buf_va}"
-    assert expected_flush in res_b.ir.text, (
-        f"Dynamic stack store invalidated [esp+0x10] ({hex(buf_va)}) as kCleanSym instead of kDirtySym, "
-        f"skipping `{expected_flush}`:\n{res_b.ir.text}"
+    assert f"i32 {buf_va}" not in res_b.ir.text, f"Raw stack VA leaked instead of provenance pointer:\n{res_b.ir.text}"
+    assert "call i32 @ext_use_buf(i32 %" in res_b.ir.text and "i32 287454020)" not in res_b.ir.text, (
+        f"Dynamic stack store failed to invalidate [esp+0x10], folding loaded value to stale 0x11223344:\n"
+        f"{res_b.ir.text}"
     )
+
+    cfg_b_full = ConcolicConfig(
+        entry_va=0x401000,
+        func_name="dyn_stk_fn",
+        stack_base=stack_base,
+        stack_top=stack_top,
+        num_args=1,
+        symbolic_caller_stack_args=True,
+        post_opt=ConcolicPostOptSpec(level="full"),
+        call_boundary=CallBoundarySpec(
+            internal_ranges=[(0x401000, 0x401040)],
+            external_ranges=[(0x401100, 0x401200)],
+            callee_effects={0x401100: CallEffect(symbol_name="ext_use_buf", arity=2)},
+        ),
+    )
+    res_b_full = proj_b.explore_concolic(cfg_b_full)
+    assert res_b_full.ir.verify()[0]
+    diff_b = fn_b.verify_by_emulation(
+        res_b_full.ir,
+        inputs=[karyo.InputCase(stack_args=[i]) for i in range(4)],
+    )
+    assert diff_b.passed, f"Dynamic stack store Unicorn parity failed:\n{diff_b.results}\nIR:\n{res_b_full.ir.text}"
 
 
 def test_post_opt_neg_bias_rejects_oob_dmax_and_compact_stack_large_neg_offset(tmp_path: Path) -> None:
-    """Negative-biased arena check must reject OOB dmax, and compact_dynamic_stack_arena must cover negative offsets."""
+    """Negative-biased arena check must reject OOB dmax, and partition_and_compact_stack_arena must cover negative offsets."""
     # (a) Arena [0x403030, 0x403070), load from 0x40302C + ((arg & 0x3FF) + 4) -> dmax exceeds 0x403070!
     text_a = bytearray(b"\xCC" * 0x200)
     # 0x401000:
@@ -790,3 +821,79 @@ def test_func_summary_mutable_tail_jump_and_bogus_preserved_and_implicit_regs(tm
         f"`summarize_function` treated `[ebp]` after `mov ebp, ecx` as stack_only, "
         f"allowing stale .data fold to 0x11223344:\n{res_c.ir.text}"
     )
+
+
+def test_concolic_numeric_constant_in_stack_range_and_wide_stack_store_parity(tmp_path: Path) -> None:
+    """Numeric constants inside [stack_base, stack_top) and wide overlapping stack stores must remain sound."""
+    # (a) x86 PE function using literal constant 0x500F8000 (inside default x86 [stack_base, stack_top))
+    text_a = bytearray(b"\xCC" * 0x200)
+    caller_a = bytearray()
+    caller_a += b"\x83\xEC\x40"                          # sub esp, 0x40
+    caller_a += b"\x8D\x44\x24\x10\x50"                  # lea eax, [esp+0x10]; push eax
+    rel_a = 0x100 - (len(caller_a) + 5)
+    caller_a += b"\xE8" + struct.pack("<i", rel_a)       # call 0x401100
+    caller_a += b"\x83\xC4\x04"                          # add esp, 4
+    caller_a += b"\x8B\x44\x24\x10"                      # mov eax, [esp+0x10]
+    caller_a += b"\x35" + struct.pack("<I", 0x500F8000)  # xor eax, 0x500F8000
+    caller_a += b"\x83\xC4\x40\xC3"                      # add esp, 0x40; ret
+    text_a[0 : len(caller_a)] = caller_a
+    # 0x401100: cdecl helper writes 0x11223344 to *[esp+4]
+    text_a[0x100:0x10D] = b"\x8B\x44\x24\x04\xC7\x00" + struct.pack("<I", 0x11223344) + b"\x31\xC0\xC3"
+
+    pe_a = tmp_path / "num_const_stk32.exe"
+    pe_a.write_bytes(_build_pe32_three_sections(bytes(text_a), b"\x00" * 64, b"\x00" * 64))
+    proj_a = karyo.create(pe_a, tmp_path / "num_const_stk32_ws", discover_functions=False)
+    fn_a = proj_a.add_function(0x401000, name="stk_const_fn", size_hint=len(caller_a))
+    res_a = proj_a.explore_concolic(
+        ConcolicConfig(
+            entry_va=0x401000,
+            func_name="stk_const_fn",
+            call_boundary=CallBoundarySpec(
+                internal_ranges=[(0x401000, 0x401040)],
+                callee_effects={0x401100: CallEffect(symbol_name="ext_init", arity=1)},
+            ),
+        )
+    )
+    ok_a, err_a = res_a.ir.verify()
+    assert ok_a, err_a
+    diff_a = fn_a.verify_by_emulation(res_a.ir, inputs=[karyo.InputCase(args=[1])])
+    assert diff_a.passed, f"Numeric stack-range constant was corrupted:\n{diff_a}\n{res_a.ir.text}"
+
+    # (b) x64 PE function writing 16-byte movups [rsp+0x18] straddling escaped out-param &[rsp+0x20]
+    text_b = bytearray(b"\xCC" * 0x200)
+    caller_b = bytearray()
+    caller_b += b"\x48\x83\xEC\x48"                                      # sub rsp, 0x48
+    caller_b += b"\x48\xB8" + struct.pack("<Q", 0x1122334455667788)      # movabs rax, ...
+    caller_b += b"\x66\x48\x0F\x6E\xC0"                                  # movq xmm0, rax
+    caller_b += b"\x66\x0F\x6C\xC0"                                      # punpcklqdq xmm0, xmm0
+    caller_b += b"\x0F\x11\x44\x24\x18"                                  # movups [rsp+0x18], xmm0
+    caller_b += b"\x48\x8D\x4C\x24\x20"                                  # lea rcx, [rsp+0x20]
+    rel_b = 0x100 - (len(caller_b) + 5)
+    caller_b += b"\xE8" + struct.pack("<i", rel_b)                       # call 0x140001100
+    caller_b += b"\x48\x8B\x44\x24\x18"                                  # mov rax, [rsp+0x18]
+    caller_b += b"\x48\x33\x44\x24\x20"                                  # xor rax, [rsp+0x20]
+    caller_b += b"\x48\x33\x44\x24\x28"                                  # xor rax, [rsp+0x28]
+    caller_b += b"\x48\x83\xC4\x48\xC3"                                  # add rsp, 0x48; ret
+    text_b[0 : len(caller_b)] = caller_b
+    # 0x140001100: rax = [rcx]; inc rax; [rcx+8] = rax; [rcx] = 0x55; ret
+    text_b[0x100:0x112] = b"\x48\x8B\x01\x48\xFF\xC0\x48\x89\x41\x08\x48\xC7\x01\x55\x00\x00\x00\xC3"
+
+    pe_b = tmp_path / "wide_straddle_stk64.exe"
+    pe_b.write_bytes(build_pe64_three_sections(bytes(text_b), b"\x00" * 64, b"\x00" * 64))
+    proj_b = karyo.create(pe_b, tmp_path / "wide_straddle_stk64_ws", discover_functions=False)
+    fn_b = proj_b.add_function(0x140001000, name="wide_straddle_fn", size_hint=len(caller_b))
+    res_b = proj_b.explore_concolic(
+        ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="wide_straddle_fn",
+            call_boundary=CallBoundarySpec(
+                internal_ranges=[(0x140001000, 0x140001060)],
+                callee_effects={0x140001100: CallEffect(symbol_name="ext_wide", arity=1)},
+            ),
+        )
+    )
+    ok_b, err_b = res_b.ir.verify()
+    assert ok_b, err_b
+    assert "karyo_subbuf" not in res_b.ir.text, res_b.ir.text
+    diff_b = fn_b.verify_by_emulation(res_b.ir, inputs=[karyo.InputCase(args=[1])])
+    assert diff_b.passed, f"Wide straddling stack store failed parity:\n{diff_b}\n{res_b.ir.text}"

@@ -58,6 +58,32 @@ llvm::AllocaInst* ExplorerSession::live_arena_alloca(size_t idx) const {
   return (ai && ai->getParent()) ? ai : nullptr;
 }
 
+llvm::Value* ExplorerSession::get_stack_base_int() {
+  if (auto* pti = llvm::dyn_cast_or_null<llvm::Instruction>(stack_base_int_); pti && pti->getParent()) {
+    return pti;
+  }
+  if (!opts_.fresh_stack || stack_alloca_idx_ < 0 || !entry_bb_) return nullptr;
+  llvm::AllocaInst* stk = live_arena_alloca(static_cast<size_t>(stack_alloca_idx_));
+  if (!stk) return nullptr;
+  auto ins_it = stk->getIterator();
+  ++ins_it;
+  llvm::IRBuilder<> eb(stk->getParent(), ins_it);
+  llvm::Value* pti = eb.CreatePtrToInt(stk, llvm::Type::getIntNTy(*ctx_, ptr_bits_), "karyo_cstack_base");
+  stack_base_int_ = pti;
+  return pti;
+}
+
+llvm::Value* ExplorerSession::emit_stack_va_ir(VA stack_va, unsigned bits, llvm::IRBuilder<>& ir) {
+  auto* dst_ty = llvm::Type::getIntNTy(*ctx_, bits);
+  llvm::Value* base_int = get_stack_base_int();
+  if (!base_int || stack_alloca_idx_ < 0) {
+    return llvm::ConstantInt::get(dst_ty, stack_va);
+  }
+  const uint64_t rel = stack_va - arenas_[stack_alloca_idx_].base_va;
+  llvm::Value* v = (rel == 0) ? base_int : ir.CreateAdd(base_int, llvm::ConstantInt::get(base_int->getType(), rel));
+  return (v->getType() == dst_ty) ? v : ir.CreateZExtOrTrunc(v, dst_ty);
+}
+
 llvm::Value* ExplorerSession::emit_clobber_reg_value(uint32_t reg_off, uint32_t sz, uint64_t clobber_site_id,
                                                      llvm::IRBuilder<>& ir) {
   auto fn_cal = intrinsics::get_or_insert_clobber_reg(*mod_, sz * 8);
@@ -752,7 +778,7 @@ ConcolicState ExplorerSession::build_initial_state(llvm::IRBuilder<>& eb) {
   auto* i8_ty = eb.getInt8Ty();
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
 
-  auto set_concrete_reg = [&](const std::string& nm, uint64_t v) {
+  auto set_concrete_reg = [&](const std::string& nm, uint64_t v, bool is_stack_ptr = false) {
     auto it = reg_by_name_.find(to_upper_ascii(nm));
     if (it == reg_by_name_.end()) return;
     auto [off, sz] = it->second;
@@ -760,14 +786,17 @@ ConcolicState ExplorerSession::build_initial_state(llvm::IRBuilder<>& eb) {
     llvm::APInt ap(sz * 8, v);
     store_le_apint(st.regs.data() + off, ap, sz);
     st.reg_known.mark(off, sz, true);
-    bool is_stk = opts_.fresh_stack && sz == ptr_bytes_ && v >= opts_.stack_base && v < stack_arena_end_;
+    erase_overlapping_range(st.reg_stack_ptr, off, sz);
+    const bool is_stk = opts_.fresh_stack && sz == ptr_bytes_ && is_stack_ptr && is_local_stack_va(v);
+    if (is_stk) st.reg_stack_ptr[off] = {sz, 1};
     st.reg_stack_taint.mark(off, sz, is_stk);
-    auto* rty = llvm::Type::getIntNTy(*ctx_, sz * 8);
-    eb.CreateStore(llvm::ConstantInt::get(rty, ap), eb.CreateInBoundsGEP(i8_ty, out_regs_, eb.getInt64(off)));
+    llvm::Value* reg_v =
+        is_stk ? emit_stack_va_ir(v, sz * 8, eb) : llvm::ConstantInt::get(llvm::Type::getIntNTy(*ctx_, sz * 8), ap);
+    eb.CreateStore(reg_v, eb.CreateInBoundsGEP(i8_ty, out_regs_, eb.getInt64(off)));
   };
 
   if (opts_.fresh_stack) {
-    set_concrete_reg(sp_reg_name_, opts_.stack_top);
+    set_concrete_reg(sp_reg_name_, opts_.stack_top, /*is_stack_ptr=*/true);
     // Push sentinel return address at `[stack_top]`
     for (uint32_t b = 0; b < ptr_bytes_; ++b) {
       uint8_t byte_v = static_cast<uint8_t>((opts_.sentinel_va >> (b * 8)) & 0xFF);
@@ -786,7 +815,8 @@ ConcolicState ExplorerSession::build_initial_state(llvm::IRBuilder<>& eb) {
   }
 
   for (const auto& [rname, rval] : opts_.initial_regs) {
-    set_concrete_reg(rname, rval);
+    const bool sp_ov = (to_upper_ascii(rname) == sp_reg_name_);
+    set_concrete_reg(rname, rval, /*is_stack_ptr=*/sp_ov);
   }
 
   // Mark symbolic input registers & bind LLVM function arguments
@@ -945,6 +975,15 @@ void ExplorerSession::invalidate_writable_image(ConcolicState& st) const {
       ++it;
     }
   }
+  for (auto it = st.mem_stack_ptr.begin(); it != st.mem_stack_ptr.end();) {
+    VA va = it->first;
+    bool is_stack = opts_.fresh_stack && va >= opts_.stack_base && va < stack_arena_end_ + 0x200ULL;
+    if (!is_stack && find_arena_index(va, 1) < 0) {
+      it = st.mem_stack_ptr.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 bool ExplorerSession::may_alias_local_stack(llvm::Value* addr_ir, const ConcolicState& st) const {
@@ -1079,9 +1118,10 @@ bool ExplorerSession::agrees_on_full_concrete_state(const ConcolicState& prev, c
 
 bool ExplorerSession::states_equal(const ConcolicState& a, const ConcolicState& b) {
   if (a.mem_ov != b.mem_ov || a.writable_image_invalidated != b.writable_image_invalidated ||
-      a.stack_addr_escaped != b.stack_addr_escaped || a.reg_stack_taint != b.reg_stack_taint ||
-      a.reg_twoval != b.reg_twoval || a.mem_twoval != b.mem_twoval || a.reg_iat_slot != b.reg_iat_slot ||
-      a.mem_iat_slot != b.mem_iat_slot || a.branch_tag != b.branch_tag || a.call_stack != b.call_stack) {
+      a.stack_addr_escaped != b.stack_addr_escaped || a.sym_stack_ptr_spilled != b.sym_stack_ptr_spilled ||
+      a.reg_stack_taint != b.reg_stack_taint || a.reg_twoval != b.reg_twoval || a.mem_twoval != b.mem_twoval ||
+      a.reg_iat_slot != b.reg_iat_slot || a.mem_iat_slot != b.mem_iat_slot || a.reg_stack_ptr != b.reg_stack_ptr ||
+      a.mem_stack_ptr != b.mem_stack_ptr || a.branch_tag != b.branch_tag || a.call_stack != b.call_stack) {
     return false;
   }
   if (a.reg_known.size() != b.reg_known.size()) return false;

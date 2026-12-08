@@ -117,12 +117,21 @@ class NodeStepper {
     cf_deps_->mems.emplace_back(va, sz);
   }
 
+  llvm::Value* materialize_ir(const SymVal& sv, llvm::IRBuilder<>& ir) {
+    if (sv.is_stack_ptr && sv.cval && sess_.opts_.fresh_stack && sv.cval->getBitWidth() <= 64 &&
+        sess_.is_local_stack_va(sv.cval->getZExtValue())) {
+      return sess_.emit_stack_va_ir(sv.cval->getZExtValue(), sv.ir->getType()->getIntegerBitWidth(), ir);
+    }
+    return sv.ir;
+  }
+
   SymVal coerce_sv(const SymVal& sv, unsigned dst_bits, llvm::IRBuilder<>& ir) {
     if (sv.cval) {
       llvm::APInt c = *sv.cval;
       if (c.getBitWidth() < dst_bits) c = c.zext(dst_bits);
       else if (c.getBitWidth() > dst_bits) c = c.trunc(dst_bits);
-      return SymVal{llvm::ConstantInt::get(*sess_.ctx_, c), c};
+      bool keep_stk = sv.is_stack_ptr && sess_.opts_.fresh_stack && dst_bits == sess_.ptr_bits_;
+      return SymVal{llvm::ConstantInt::get(*sess_.ctx_, c), c, std::nullopt, 0, {}, std::nullopt, keep_stk};
     }
     if (sv.twoval && dst_bits <= 64) {
       uint64_t r0 = twoval_mask(sv.twoval->val_for(false), dst_bits);
@@ -158,7 +167,7 @@ class NodeStepper {
         }
       }
     }
-    llvm::Value* v = coerce_pcode_int(ir, sv.ir, dst_bits);
+    llvm::Value* v = coerce_pcode_int(ir, materialize_ir(sv, ir), dst_bits);
     std::optional<TwoVal> tv;
     if (sv.twoval && dst_bits <= 64) {
       tv = make_twoval_opt(sv.twoval->val_for(false), sv.twoval->val_for(true), dst_bits, sv.twoval->origin_id);
@@ -182,7 +191,9 @@ class NodeStepper {
       llvm::APInt cv;
       if (!is_iat_data_load && sess_.read_concrete_mem(va, sz, s.st, cv)) {
         record_mem_dep(va, sz);
-        return SymVal{llvm::ConstantInt::get(*sess_.ctx_, cv), cv};
+        bool is_stk =
+            sess_.opts_.fresh_stack && sz == sess_.ptr_bytes_ && has_exact_stack_ptr(s.st.mem_stack_ptr, va, sz);
+        return SymVal{llvm::ConstantInt::get(*sess_.ctx_, cv), cv, std::nullopt, 0, {}, std::nullopt, is_stk};
       }
       std::optional<VA> iat_slot;
       if (sz == sess_.ptr_bytes_ && sess_.iat_imports_.contains(va)) {
@@ -248,10 +259,10 @@ class NodeStepper {
         auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.arena_allocas_[aidx], ir.getInt64(rel));
         return SymVal{ir.CreateLoad(ty, gep), std::nullopt, recon_tv, pmask, pbytes, iat_slot};
       }
-      llvm::Value* ptr = ir.CreateIntToPtr(addr_sv.ir, llvm::PointerType::get(*sess_.ctx_, kTargetAS));
+      llvm::Value* ptr = ir.CreateIntToPtr(materialize_ir(addr_sv, ir), llvm::PointerType::get(*sess_.ctx_, kTargetAS));
       return SymVal{ir.CreateLoad(ty, ptr), std::nullopt, recon_tv, pmask, pbytes, iat_slot};
     }
-    llvm::Value* ptr = ir.CreateIntToPtr(addr_sv.ir, llvm::PointerType::get(*sess_.ctx_, kTargetAS));
+    llvm::Value* ptr = ir.CreateIntToPtr(materialize_ir(addr_sv, ir), llvm::PointerType::get(*sess_.ctx_, kTargetAS));
     return SymVal{ir.CreateLoad(ty, ptr), std::nullopt, std::nullopt, pmask, pbytes};
   }
 
@@ -259,24 +270,34 @@ class NodeStepper {
     if (sess_.opts_.fresh_stack && !s.st.stack_addr_escaped) {
       bool val_is_stk = false;
       if (val_sv.cval) {
-        val_is_stk = (sz == sess_.ptr_bytes_ && val_sv.cval->getBitWidth() <= 64 &&
+        val_is_stk = (sz == sess_.ptr_bytes_ && val_sv.is_stack_ptr && val_sv.cval->getBitWidth() <= 64 &&
                       sess_.is_local_stack_va(val_sv.cval->getZExtValue()));
       } else if (sz >= sess_.ptr_bytes_) {
         val_is_stk = sess_.may_alias_local_stack(val_sv.ir, s);
       }
-      if (val_is_stk && (!addr_sv.cval || !sess_.is_local_stack_va(addr_sv.cval->getZExtValue()))) {
-        s.st.stack_addr_escaped = true;
+      if (val_is_stk) {
+        if (!addr_sv.cval || !sess_.is_local_stack_va(addr_sv.cval->getZExtValue())) {
+          s.st.stack_addr_escaped = true;
+        } else if (!val_sv.cval) {
+          s.st.sym_stack_ptr_spilled = true;
+        }
       }
     }
+    llvm::Value* store_val_ir = materialize_ir(val_sv, ir);
     if (addr_sv.cval) {
       VA va = addr_sv.cval->getZExtValue();
       erase_overlapping_twoval(s.st.mem_twoval, va, sz);
       erase_overlapping_range(s.st.mem_iat_slot, va, sz);
+      erase_overlapping_range(s.st.mem_stack_ptr, va, sz);
       sess_.invalidate_mem_cache(s, va, sz);
       if (val_sv.cval) {
         for (uint32_t b = 0; b < sz; ++b) {
           uint8_t byte_v = static_cast<uint8_t>(val_sv.cval->lshr(b * 8).trunc(8).getZExtValue());
           s.st.mem_ov.set(va + b, byte_v);
+        }
+        if (sess_.opts_.fresh_stack && val_sv.is_stack_ptr && sz == sess_.ptr_bytes_ &&
+            val_sv.cval->getBitWidth() <= 64) {
+          s.st.mem_stack_ptr[va] = {sz, 1};
         }
       } else {
         for (uint32_t b = 0; b < sz; ++b) {
@@ -286,7 +307,7 @@ class NodeStepper {
             s.st.mem_ov.set(va + b, SymMemOverlay::kDirtySym);
           }
         }
-        s.mem_ssa_cache[va] = {sz, val_sv.ir};
+        s.mem_ssa_cache[va] = {sz, store_val_ir};
         if (val_sv.twoval && sz <= 8) {
           s.st.mem_twoval[va] = {sz, *val_sv.twoval};
         }
@@ -298,7 +319,7 @@ class NodeStepper {
         unsigned seg_as = (sess_.arch_ == Arch::X86_64) ? kX64GsAS : kX86FsAS;
         auto* seg_ptr = ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty_, va - sess_.opts_.teb_base),
                                           llvm::PointerType::get(*sess_.ctx_, seg_as));
-        ir.CreateAlignedStore(val_sv.ir, seg_ptr, llvm::Align(1));
+        ir.CreateAlignedStore(store_val_ir, seg_ptr, llvm::Align(1));
         return;
       }
       if (sess_.opts_.fresh_stack && sess_.opts_.symbolic_caller_stack_args) {
@@ -306,7 +327,7 @@ class NodeStepper {
         VA caller_hi = sess_.opts_.stack_top + 0x200ULL;
         if (va >= caller_lo && va + sz <= caller_hi) {
           llvm::Value* arg_ptr = emit_caller_stack_slot_ptr(ir, *sess_.mod_, sess_.arch_, va - sess_.opts_.stack_top);
-          ir.CreateAlignedStore(val_sv.ir, arg_ptr, llvm::Align(1));
+          ir.CreateAlignedStore(store_val_ir, arg_ptr, llvm::Align(1));
           return;
         }
       }
@@ -314,7 +335,7 @@ class NodeStepper {
       if (aidx >= 0) {
         uint64_t rel = va - sess_.arenas_[aidx].base_va;
         auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.arena_allocas_[aidx], ir.getInt64(rel));
-        ir.CreateStore(val_sv.ir, gep);
+        ir.CreateStore(store_val_ir, gep);
         return;
       }
     } else {
@@ -329,20 +350,33 @@ class NodeStepper {
           tmp_st.reg_stack_taint = s.block_stack_taint;
           taint_st = &tmp_st;
         }
-        StackStoreTarget stk_tgt =
-            analyze_stack_store_target(addr_sv, sz, *taint_st, sess_.opts_.stack_base, sess_.opts_.stack_top,
-                                       sess_.stack_arena_end_, sess_.out_regs_, sess_.mod_->getDataLayout());
+        const llvm::AllocaInst* stk_alloca = sess_.stack_alloca_idx_ >= 0
+                                                 ? sess_.live_arena_alloca(static_cast<size_t>(sess_.stack_alloca_idx_))
+                                                 : nullptr;
+        StackStoreTarget stk_tgt = analyze_stack_store_target(addr_sv, sz, *taint_st, sess_.opts_.stack_base,
+                                                              sess_.opts_.stack_top, sess_.stack_arena_end_,
+                                                              sess_.out_regs_, sess_.mod_->getDataLayout(), stk_alloca);
+        auto erase_stack_ptr_win = [&](VA lo, VA hi) {
+          if (lo < hi) {
+            erase_overlapping_range(s.st.mem_stack_ptr, lo,
+                                    static_cast<uint32_t>(std::min<uint64_t>(hi - lo, 0xFFFFFFFFULL)));
+          }
+        };
         if (stk_tgt.kind == StackStoreTargetKind::ExactSet) {
           sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/false);
           for (VA sva : stk_tgt.exact_vas) {
             VA lo = std::max(sva, sess_.opts_.stack_base);
             VA hi = std::min(sva + sz, sess_.stack_arena_end_);
-            if (lo < hi) s.st.mem_ov.invalidate_range(lo, hi, SymMemOverlay::kDirtySym, /*mark_absent=*/true);
+            if (lo < hi) {
+              s.st.mem_ov.invalidate_range(lo, hi, SymMemOverlay::kDirtySym, /*mark_absent=*/true);
+              erase_stack_ptr_win(lo, hi);
+            }
           }
         } else if (stk_tgt.kind == StackStoreTargetKind::Range) {
           sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/false);
           s.st.mem_ov.invalidate_range(stk_tgt.range_lo, stk_tgt.range_hi, SymMemOverlay::kDirtySym,
                                        /*mark_absent=*/true);
+          erase_stack_ptr_win(stk_tgt.range_lo, stk_tgt.range_hi);
         } else {
           sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/stk_tgt.kind == StackStoreTargetKind::Unbounded);
         }
@@ -353,15 +387,17 @@ class NodeStepper {
         sess_.invalidate_writable_image(s.st);
       }
     }
-    llvm::Value* ptr = ir.CreateIntToPtr(addr_sv.ir, llvm::PointerType::get(*sess_.ctx_, kTargetAS));
-    ir.CreateStore(val_sv.ir, ptr);
+    llvm::Value* ptr = ir.CreateIntToPtr(materialize_ir(addr_sv, ir), llvm::PointerType::get(*sess_.ctx_, kTargetAS));
+    ir.CreateStore(store_val_ir, ptr);
   }
 
   SymVal slice_symval(const SymVal& src, uint64_t byte_off, uint32_t dst_bytes, llvm::IRBuilder<>& ir) {
     const unsigned dst_bits = dst_bytes * 8;
     if (src.cval) {
       llvm::APInt sub = src.cval->lshr(byte_off * 8).trunc(dst_bits);
-      return SymVal{llvm::ConstantInt::get(*sess_.ctx_, sub), sub};
+      bool keep_stk = sess_.opts_.fresh_stack && src.is_stack_ptr && byte_off == 0 && dst_bytes == sess_.ptr_bytes_ &&
+                      src.cval->getBitWidth() == sess_.ptr_bits_;
+      return SymVal{llvm::ConstantInt::get(*sess_.ctx_, sub), sub, std::nullopt, 0, {}, std::nullopt, keep_stk};
     }
     uint16_t pmask = 0;
     std::array<uint8_t, 16> pbytes{};
@@ -463,7 +499,7 @@ class NodeStepper {
           }
         }
       }
-      llvm::Value* ext = coerce_pcode_int(ir, piece.ir, bits);
+      llvm::Value* ext = coerce_pcode_int(ir, materialize_ir(piece, ir), bits);
       if (cur_b > 0) ext = ir.CreateShl(ext, cur_b * 8);
       acc = acc ? ir.CreateOr(acc, ext) : ext;
       cur_b += chunk;
@@ -493,9 +529,9 @@ class NodeStepper {
           return;
         }
         llvm::APInt clear_mask = ~llvm::APInt::getBitsSet(u_bits, shift_bits, shift_bits + sz * 8);
-        llvm::Value* cleared =
-            ir.CreateAnd(coerce_pcode_int(ir, u.val.ir, u_bits), llvm::ConstantInt::get(*sess_.ctx_, clear_mask));
-        llvm::Value* ins = coerce_pcode_int(ir, sv.ir, u_bits);
+        llvm::Value* cleared = ir.CreateAnd(coerce_pcode_int(ir, materialize_ir(u.val, ir), u_bits),
+                                            llvm::ConstantInt::get(*sess_.ctx_, clear_mask));
+        llvm::Value* ins = coerce_pcode_int(ir, materialize_ir(sv, ir), u_bits);
         if (shift_bits > 0) ins = ir.CreateShl(ins, shift_bits);
         llvm::Value* merged = ir.CreateOr(cleared, ins);
         uint16_t pmask = 0;
@@ -567,7 +603,9 @@ class NodeStepper {
         if (s.st.reg_known.known(coff, vn.size)) {
           record_reg_dep(coff, vn.size);
           llvm::APInt c = load_le_apint(s.st.regs.data() + coff, vn.size);
-          return SymVal{llvm::ConstantInt::get(*sess_.ctx_, c), c};
+          bool is_stk = sess_.opts_.fresh_stack && vn.size == sess_.ptr_bytes_ &&
+                        has_exact_stack_ptr(s.st.reg_stack_ptr, coff, vn.size);
+          return SymVal{llvm::ConstantInt::get(*sess_.ctx_, c), c, std::nullopt, 0, {}, std::nullopt, is_stk};
         }
         uint16_t pmask = 0;
         std::array<uint8_t, 16> pbytes{};
@@ -644,6 +682,8 @@ class NodeStepper {
         uint32_t coff = sess_.resolve_reg_compact_off(vn.offset, vn.size);
         erase_overlapping_twoval(s.st.reg_twoval, coff, vn.size);
         erase_overlapping_range(s.st.reg_iat_slot, coff, vn.size);
+        erase_overlapping_range(s.st.reg_stack_ptr, coff, vn.size);
+        llvm::Value* reg_ir = materialize_ir(sv, ir);
         if (sv.cval) {
           store_le_apint(s.st.regs.data() + coff, *sv.cval, vn.size);
           s.st.reg_known.mark(coff, vn.size, true);
@@ -651,10 +691,10 @@ class NodeStepper {
             if (s.st.reg_stack_taint.any(coff, vn.size)) {
               s.block_stack_taint.mark(coff, vn.size, true);
             }
-            bool is_stk = (vn.size == sess_.ptr_bytes_ && sv.cval->getBitWidth() <= 64 &&
-                           sess_.is_local_stack_va(sv.cval->getZExtValue()));
-            s.st.reg_stack_taint.mark(coff, vn.size, is_stk);
-            if (is_stk) s.block_stack_taint.mark(coff, vn.size, true);
+            bool has_prov = (vn.size == sess_.ptr_bytes_ && sv.is_stack_ptr && sv.cval->getBitWidth() <= 64);
+            if (has_prov) s.st.reg_stack_ptr[coff] = {vn.size, 1};
+            s.st.reg_stack_taint.mark(coff, vn.size, has_prov);
+            if (has_prov) s.block_stack_taint.mark(coff, vn.size, true);
           }
         } else {
           for (uint32_t b = 0; b < vn.size; ++b) {
@@ -669,7 +709,7 @@ class NodeStepper {
             if (s.st.reg_stack_taint.any(coff, vn.size)) {
               s.block_stack_taint.mark(coff, vn.size, true);
             }
-            bool is_stk = (vn.size >= sess_.ptr_bytes_) && sess_.may_alias_local_stack(sv.ir, s);
+            bool is_stk = (vn.size >= sess_.ptr_bytes_) && sess_.may_alias_local_stack(reg_ir, s);
             s.st.reg_stack_taint.mark(coff, vn.size, is_stk);
             if (is_stk) s.block_stack_taint.mark(coff, vn.size, true);
           }
@@ -681,11 +721,11 @@ class NodeStepper {
           }
         }
         sess_.invalidate_reg_cache(s, coff, vn.size);
-        s.reg_ssa_cache[coff] = {vn.size, sv.ir};
+        s.reg_ssa_cache[coff] = {vn.size, reg_ir};
         auto idx_rip = sess_.reg_by_name_.find(ip_reg_name(sess_.arch_));
         if (idx_rip == sess_.reg_by_name_.end() || coff != idx_rip->second.first) {
           auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(coff));
-          ir.CreateStore(sv.ir, gep);
+          ir.CreateStore(reg_ir, gep);
         }
         // Apply shared sub-register write policy (x86-64 32-bit GPR writes zero-extend to 64 bits).
         const bool is_gpr64_base = sess_.gpr64_compact_offs_.contains(coff);
@@ -697,6 +737,7 @@ class NodeStepper {
           std::memset(s.st.regs.data() + hi_off, 0, hi_sz);
           s.st.reg_known.mark(hi_off, hi_sz, true);
           if (sess_.opts_.fresh_stack) s.st.reg_stack_taint.mark(hi_off, hi_sz, false);
+          erase_overlapping_range(s.st.reg_stack_ptr, hi_off, hi_sz);
           erase_overlapping_twoval(s.st.reg_twoval, hi_off, hi_sz);
           erase_overlapping_range(s.st.reg_iat_slot, hi_off, hi_sz);
           if (!sv.cval && sv.twoval) {
@@ -755,9 +796,9 @@ class NodeStepper {
       llvm::APInt cv(sz * 8, c);
       store_le_apint(fs.st.regs.data() + coff, cv, sz);
       fs.st.reg_known.mark(coff, sz, true);
+      erase_overlapping_range(fs.st.reg_stack_ptr, coff, sz);
       if (sess_.opts_.fresh_stack) {
-        bool is_stk = (sz == sess_.ptr_bytes_ && sess_.is_local_stack_va(c));
-        fs.st.reg_stack_taint.mark(coff, sz, is_stk);
+        fs.st.reg_stack_taint.mark(coff, sz, false);
       }
       sess_.invalidate_reg_cache(fs, coff, sz);
       if (idx_rip == sess_.reg_by_name_.end() || coff != idx_rip->second.first) {
@@ -777,6 +818,7 @@ class NodeStepper {
     }
     for (const auto& [va, sz, tv] : mem_pins) {
       uint64_t c = tv.val_for(outcome);
+      erase_overlapping_range(fs.st.mem_stack_ptr, va, sz);
       for (uint32_t b = 0; b < sz; ++b) {
         fs.st.mem_ov.set(va + b, static_cast<uint8_t>((c >> (b * 8)) & 0xFFULL));
       }
@@ -811,6 +853,7 @@ class NodeStepper {
       }
     }
     if (writes_mem || always_invalidate_mem) {
+      s.st.mem_stack_ptr.clear();
       sess_.invalidate_writable_image(s.st);
       sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/true);
     }
@@ -837,6 +880,7 @@ class NodeStepper {
       if (sess_.arch_ == Arch::X86_64 && sz == 4 && sess_.gpr64_compact_offs_.contains(off)) {
         erase_overlapping_twoval(s.st.reg_twoval, off, 8);
         erase_overlapping_range(s.st.reg_iat_slot, off, 8);
+        erase_overlapping_range(s.st.reg_stack_ptr, off, 8);
         s.st.reg_known.mark(off, 8, false);
         if (sess_.opts_.fresh_stack) s.st.reg_stack_taint.mark(off, 8, false);
         sess_.invalidate_reg_cache(s, off, 8);
@@ -847,6 +891,7 @@ class NodeStepper {
       } else {
         erase_overlapping_twoval(s.st.reg_twoval, off, sz);
         erase_overlapping_range(s.st.reg_iat_slot, off, sz);
+        erase_overlapping_range(s.st.reg_stack_ptr, off, sz);
         s.st.reg_known.mark(off, sz, false);
         if (sess_.opts_.fresh_stack) s.st.reg_stack_taint.mark(off, sz, false);
         sess_.invalidate_reg_cache(s, off, sz);
@@ -891,7 +936,9 @@ class NodeStepper {
       auto [off, sz] = sess_.reg_by_name_.at(rname);
       erase_overlapping_twoval(s.st.reg_twoval, off, sz);
       erase_overlapping_range(s.st.reg_iat_slot, off, sz);
+      erase_overlapping_range(s.st.reg_stack_ptr, off, sz);
       s.st.reg_known.mark(off, sz, false);
+      if (sess_.opts_.fresh_stack) s.st.reg_stack_taint.mark(off, sz, false);
       sess_.invalidate_reg_cache(s, off, sz);
       llvm::Value* ext = (sz == 8) ? ir.CreateZExt(v32, ir.getInt64Ty()) : v32;
       s.reg_ssa_cache[off] = {sz, ext};
@@ -944,7 +991,43 @@ class NodeStepper {
     SymVal b = coerce_sv(rhs, bw, ir);
     if (a.cval && b.cval) {
       llvm::APInt r = ap_fn(*a.cval, *b.cval);
-      write_vn(s, *op.output, SymVal{llvm::ConstantInt::get(*sess_.ctx_, r), r}, ir);
+      bool out_stk = false;
+      if (sess_.opts_.fresh_stack && r.getBitWidth() == sess_.ptr_bits_) {
+        const bool a_loc = sess_.is_local_stack_va(a.cval->getZExtValue());
+        const bool b_loc = sess_.is_local_stack_va(b.cval->getZExtValue());
+        const bool r_loc = sess_.is_local_stack_va(r.getZExtValue());
+        const bool small_int = r.isZero() || r.getLimitedValue() < 0x10000 || (-r).getLimitedValue() < 0x10000;
+        if (opc == ghidra::CPUI_INT_ADD || opc == ghidra::CPUI_INT_SUB) {
+          if (a.is_stack_ptr != b.is_stack_ptr) {
+            out_stk = true;
+          } else if (a.is_stack_ptr && b.is_stack_ptr) {
+            out_stk = !(a_loc && b_loc) && (r_loc || !small_int);
+          }
+        } else if (opc == ghidra::CPUI_INT_XOR) {
+          if (a.is_stack_ptr != b.is_stack_ptr) {
+            out_stk = true;
+          } else if (a.is_stack_ptr && b.is_stack_ptr) {
+            out_stk = !(a_loc && b_loc) && (r_loc || !small_int);
+          }
+        } else if (opc == ghidra::CPUI_INT_AND) {
+          auto is_small_low_mask = [](const llvm::APInt& m) {
+            return !m.isNegative() && m.getLimitedValue() < 0x10000;
+          };
+          if (a.is_stack_ptr && b.is_stack_ptr) {
+            out_stk = !r.isZero();
+          } else if (a.is_stack_ptr && !b.is_stack_ptr) {
+            out_stk = !b.cval->isZero() && !is_small_low_mask(*b.cval);
+          } else if (b.is_stack_ptr && !a.is_stack_ptr) {
+            out_stk = !a.cval->isZero() && !is_small_low_mask(*a.cval);
+          }
+        } else if (opc == ghidra::CPUI_INT_OR) {
+          out_stk = (a.is_stack_ptr || b.is_stack_ptr) && !a.cval->isAllOnes() && !b.cval->isAllOnes();
+        } else if (opc == ghidra::CPUI_INT_MULT) {
+          out_stk = (a.is_stack_ptr != b.is_stack_ptr) && !a.cval->isZero() && !b.cval->isZero();
+        }
+      }
+      write_vn(s, *op.output,
+               SymVal{llvm::ConstantInt::get(*sess_.ctx_, r), r, std::nullopt, 0, {}, std::nullopt, out_stk}, ir);
       return;
     }
     if ((opc == ghidra::CPUI_INT_XOR || opc == ghidra::CPUI_INT_SUB) && a.ir == b.ir) {
@@ -1085,6 +1168,8 @@ class NodeStepper {
     }
 
     // Online LLVM algebraic simplification cancels `X ^ (A ^ X) -> A`, `(X + A) - X -> A`, etc.
+    llvm::Value* a_ir = materialize_ir(a, ir);
+    llvm::Value* b_ir = materialize_ir(b, ir);
     unsigned llvm_bin_opc = 0;
     if (opc == ghidra::CPUI_INT_ADD) llvm_bin_opc = llvm::Instruction::Add;
     else if (opc == ghidra::CPUI_INT_SUB) llvm_bin_opc = llvm::Instruction::Sub;
@@ -1092,7 +1177,7 @@ class NodeStepper {
     else if (opc == ghidra::CPUI_INT_AND) llvm_bin_opc = llvm::Instruction::And;
     else if (opc == ghidra::CPUI_INT_OR) llvm_bin_opc = llvm::Instruction::Or;
     if (llvm_bin_opc != 0) {
-      if (llvm::Value* simp = llvm::simplifyBinOp(static_cast<llvm::Instruction::BinaryOps>(llvm_bin_opc), a.ir, b.ir,
+      if (llvm::Value* simp = llvm::simplifyBinOp(static_cast<llvm::Instruction::BinaryOps>(llvm_bin_opc), a_ir, b_ir,
                                                   sess_.mod_->getDataLayout())) {
         if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(simp)) {
           write_vn(s, *op.output, SymVal{ci, ci->getValue()}, ir);
@@ -1102,7 +1187,7 @@ class NodeStepper {
         return;
       }
     }
-    llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+    llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {a_ir, b_ir}, op.output->size);
     write_vn(s, *op.output, SymVal{res, std::nullopt, out_tv}, ir);
   }
 
@@ -1168,7 +1253,8 @@ class NodeStepper {
       uint64_t oid = open_twoval_origin(s, cinsn.dis.va, static_cast<uint32_t>(s.op_idx));
       out_tv = make_twoval_opt(0, 1, out_bits, oid);
     }
-    llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+    llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {materialize_ir(a, ir), materialize_ir(b, ir)},
+                                           op.output->size);
     write_vn(s, *op.output, SymVal{res, std::nullopt, out_tv}, ir);
   }
 
@@ -1198,8 +1284,16 @@ class NodeStepper {
           llvm::APInt val0, val1;
           if (sess_.read_concrete_mem(va0, op.output->size, s.st, val0) &&
               sess_.read_concrete_mem(va1, op.output->size, s.st, val1)) {
+            const bool stk0 = sess_.opts_.fresh_stack && op.output->size == sess_.ptr_bytes_ &&
+                              has_exact_stack_ptr(s.st.mem_stack_ptr, va0, op.output->size);
+            const bool stk1 = sess_.opts_.fresh_stack && op.output->size == sess_.ptr_bytes_ &&
+                              has_exact_stack_ptr(s.st.mem_stack_ptr, va1, op.output->size);
             if (val0 == val1) {
-              write_vn(s, *op.output, SymVal{llvm::ConstantInt::get(*sess_.ctx_, val0), val0}, ir);
+              write_vn(
+                  s, *op.output,
+                  SymVal{
+                      llvm::ConstantInt::get(*sess_.ctx_, val0), val0, std::nullopt, 0, {}, std::nullopt, stk0 && stk1},
+                  ir);
               return false;
             }
             // Branchless 2-way concrete table load: fork into concrete `val0` / `val1` arms
@@ -1219,7 +1313,9 @@ class NodeStepper {
             pin_twoval_origin(ft, t_bb, fork_oid, /*outcome=*/true);
             {
               llvm::IRBuilder<> fir(t_bb);
-              write_vn(ft, *op.output, SymVal{llvm::ConstantInt::get(*sess_.ctx_, val1), val1}, fir);
+              write_vn(ft, *op.output,
+                       SymVal{llvm::ConstantInt::get(*sess_.ctx_, val1), val1, std::nullopt, 0, {}, std::nullopt, stk1},
+                       fir);
             }
 
             ExecStep ff = std::move(s);
@@ -1230,7 +1326,9 @@ class NodeStepper {
             pin_twoval_origin(ff, f_bb, fork_oid, /*outcome=*/false);
             {
               llvm::IRBuilder<> fir(f_bb);
-              write_vn(ff, *op.output, SymVal{llvm::ConstantInt::get(*sess_.ctx_, val0), val0}, fir);
+              write_vn(ff, *op.output,
+                       SymVal{llvm::ConstantInt::get(*sess_.ctx_, val0), val0, std::nullopt, 0, {}, std::nullopt, stk0},
+                       fir);
             }
 
             stack.push_back(std::move(ff));
@@ -1288,7 +1386,8 @@ class NodeStepper {
           }
         }
         bool terminated = false;
-        llvm::Value* res = lower_pure_pcode(s, ir, op.opcode, {a.ir, b.ir}, op.output->size, 0, &terminated);
+        llvm::Value* res = lower_pure_pcode(s, ir, op.opcode, {materialize_ir(a, ir), materialize_ir(b, ir)},
+                                            op.output->size, 0, &terminated);
         if (terminated) return true;
         write_vn(s, *op.output, SymVal{res, std::nullopt}, ir);
         return false;
@@ -1307,7 +1406,10 @@ class NodeStepper {
         };
         if (a.cval && b.cval) {
           llvm::APInt r = eval_shift(*a.cval, *b.cval);
-          write_vn(s, *op.output, SymVal{llvm::ConstantInt::get(*sess_.ctx_, r), r}, ir);
+          bool out_stk = sess_.opts_.fresh_stack && a.is_stack_ptr && bw == sess_.ptr_bits_ &&
+                         opc == ghidra::CPUI_INT_LEFT && b.cval->getLimitedValue() < 4 && !r.isZero();
+          write_vn(s, *op.output,
+                   SymVal{llvm::ConstantInt::get(*sess_.ctx_, r), r, std::nullopt, 0, {}, std::nullopt, out_stk}, ir);
         } else if (a.cval && (a.cval->isZero() || (opc == ghidra::CPUI_INT_SRIGHT && a.cval->isAllOnes()))) {
           write_vn(s, *op.output, a, ir);
         } else if (b.cval) {
@@ -1327,7 +1429,8 @@ class NodeStepper {
               }
               tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw, a.twoval->origin_id);
             }
-            llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+            llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode,
+                                                   {materialize_ir(a, ir), materialize_ir(b, ir)}, op.output->size);
             write_vn(s, *op.output, SymVal{res, std::nullopt, tv}, ir);
           }
         } else {
@@ -1353,7 +1456,8 @@ class NodeStepper {
               tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), bw, a.twoval->origin_id);
             }
           }
-          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode,
+                                                 {materialize_ir(a, ir), materialize_ir(b, ir)}, op.output->size);
           write_vn(s, *op.output, SymVal{res, std::nullopt, tv}, ir);
         }
         return false;
@@ -1364,7 +1468,9 @@ class NodeStepper {
         SymVal a = read_vn(s, cinsn, op.inputs[0], ir);
         if (a.cval) {
           llvm::APInt r = (opc == ghidra::CPUI_INT_2COMP) ? -(*a.cval) : ~(*a.cval);
-          write_vn(s, *op.output, SymVal{llvm::ConstantInt::get(*sess_.ctx_, r), r}, ir);
+          bool out_stk = sess_.opts_.fresh_stack && a.is_stack_ptr && r.getBitWidth() == sess_.ptr_bits_;
+          write_vn(s, *op.output,
+                   SymVal{llvm::ConstantInt::get(*sess_.ctx_, r), r, std::nullopt, 0, {}, std::nullopt, out_stk}, ir);
         } else {
           unsigned bw = a.ir->getType()->getIntegerBitWidth();
           std::optional<TwoVal> tv;
@@ -1373,7 +1479,7 @@ class NodeStepper {
             uint64_t r1 = (opc == ghidra::CPUI_INT_2COMP) ? -a.twoval->val_for(true) : ~a.twoval->val_for(true);
             tv = make_twoval_opt(r0, r1, bw, a.twoval->origin_id);
           }
-          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {a.ir}, op.output->size);
+          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {materialize_ir(a, ir)}, op.output->size);
           write_vn(s, *op.output, SymVal{res, std::nullopt, tv}, ir);
         }
         return false;
@@ -1388,7 +1494,10 @@ class NodeStepper {
         unsigned out_bits = op.output->size * 8;
         if (a.cval) {
           llvm::APInt r = a.cval->sextOrTrunc(out_bits);
-          write_vn(s, *op.output, SymVal{llvm::ConstantInt::get(*sess_.ctx_, r), r}, ir);
+          bool out_stk = sess_.opts_.fresh_stack && a.is_stack_ptr && out_bits == sess_.ptr_bits_ &&
+                         a.cval->getBitWidth() == sess_.ptr_bits_;
+          write_vn(s, *op.output,
+                   SymVal{llvm::ConstantInt::get(*sess_.ctx_, r), r, std::nullopt, 0, {}, std::nullopt, out_stk}, ir);
         } else {
           std::optional<TwoVal> tv;
           if (a.twoval && out_bits <= 64) {
@@ -1401,7 +1510,7 @@ class NodeStepper {
             }
             tv = make_twoval_opt(r0.getZExtValue(), r1.getZExtValue(), out_bits, a.twoval->origin_id);
           }
-          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {a.ir}, op.output->size);
+          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {materialize_ir(a, ir)}, op.output->size);
           write_vn(s, *op.output, SymVal{res, std::nullopt, tv}, ir);
         }
         return false;
@@ -1447,7 +1556,8 @@ class NodeStepper {
           write_vn(s, *op.output, SymVal{llvm::ConstantInt::get(*sess_.ctx_, r), r}, ir);
         } else {
           uint64_t oid = open_twoval_origin(s, cinsn.dis.va, static_cast<uint32_t>(s.op_idx));
-          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode,
+                                                 {materialize_ir(a, ir), materialize_ir(b, ir)}, op.output->size);
           write_vn(s, *op.output, SymVal{res, std::nullopt, make_twoval_opt(0, 1, out_bits, oid)}, ir);
         }
         return false;
@@ -1474,7 +1584,7 @@ class NodeStepper {
             uint64_t oid = open_twoval_origin(s, cinsn.dis.va, static_cast<uint32_t>(s.op_idx));
             tv = make_twoval_opt(0, 1, out_bits, oid);
           }
-          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {a.ir}, op.output->size);
+          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {materialize_ir(a, ir)}, op.output->size);
           write_vn(s, *op.output, SymVal{res, std::nullopt, tv}, ir);
         }
         return false;
@@ -1538,7 +1648,8 @@ class NodeStepper {
             uint64_t oid = open_twoval_origin(s, cinsn.dis.va, static_cast<uint32_t>(s.op_idx));
             tv = make_twoval_opt(0, 1, out_bits, oid);
           }
-          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {a.ir, b.ir}, op.output->size);
+          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode,
+                                                 {materialize_ir(a, ir), materialize_ir(b, ir)}, op.output->size);
           write_vn(s, *op.output, SymVal{res, std::nullopt, tv}, ir);
         }
         return false;
@@ -1554,7 +1665,10 @@ class NodeStepper {
                                     ? llvm::APInt(v.cval->getBitWidth(), 0)
                                     : v.cval->lshr(static_cast<unsigned>(low_byte * 8));
           llvm::APInt r = shifted.zextOrTrunc(out_bits);
-          write_vn(s, *op.output, SymVal{llvm::ConstantInt::get(*sess_.ctx_, r), r}, ir);
+          bool out_stk = sess_.opts_.fresh_stack && v.is_stack_ptr && low_byte == 0 && out_bits == sess_.ptr_bits_ &&
+                         v.cval->getBitWidth() == sess_.ptr_bits_;
+          write_vn(s, *op.output,
+                   SymVal{llvm::ConstantInt::get(*sess_.ctx_, r), r, std::nullopt, 0, {}, std::nullopt, out_stk}, ir);
         } else {
           uint16_t pmask = 0;
           std::array<uint8_t, 16> pbytes{};
@@ -1590,7 +1704,7 @@ class NodeStepper {
             }
             tv = make_twoval_opt(r0, r1, out_bits, v.twoval->origin_id);
           }
-          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {v.ir}, out_sz, low_byte);
+          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {materialize_ir(v, ir)}, out_sz, low_byte);
           write_vn(s, *op.output, SymVal{res, std::nullopt, tv, pmask, pbytes}, ir);
         }
         return false;
@@ -1653,7 +1767,8 @@ class NodeStepper {
                             llvm::APInt(lo_sz * 8, lo.twoval->val_for(true)), hi.twoval->origin_id);
             }
           }
-          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {hi.ir, lo.ir}, out_sz, lo_sz);
+          llvm::Value* res = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode,
+                                                 {materialize_ir(hi, ir), materialize_ir(lo, ir)}, out_sz, lo_sz);
           write_vn(s, *op.output, SymVal{res, std::nullopt, tv, pmask, pbytes}, ir);
         }
         return false;
@@ -1667,7 +1782,9 @@ class NodeStepper {
           write_vn(s, *op.output, SymVal{llvm::ConstantInt::get(*sess_.ctx_, r), r}, ir);
         } else {
           write_vn(s, *op.output,
-                   SymVal{lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {v.ir}, op.output->size), std::nullopt}, ir);
+                   SymVal{lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {materialize_ir(v, ir)}, op.output->size),
+                          std::nullopt},
+                   ir);
         }
         return false;
       }
@@ -1680,7 +1797,9 @@ class NodeStepper {
           write_vn(s, *op.output, SymVal{llvm::ConstantInt::get(*sess_.ctx_, r), r}, ir);
         } else {
           write_vn(s, *op.output,
-                   SymVal{lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {v.ir}, op.output->size), std::nullopt}, ir);
+                   SymVal{lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, {materialize_ir(v, ir)}, op.output->size),
+                          std::nullopt},
+                   ir);
         }
         return false;
       }
@@ -1954,8 +2073,9 @@ class NodeStepper {
         std::vector<llvm::Type*> arg_tys;
         for (size_t k = 1; k < op.inputs.size(); ++k) {
           SymVal v = read_vn(s, cinsn, op.inputs[k], ir);
-          args.push_back(v.ir);
-          arg_tys.push_back(v.ir->getType());
+          llvm::Value* v_ir = materialize_ir(v, ir);
+          args.push_back(v_ir);
+          arg_tys.push_back(v_ir->getType());
         }
         llvm::Type* rty =
             op.output.has_value() ? llvm::Type::getIntNTy(*sess_.ctx_, op.output->size * 8) : ir.getVoidTy();
@@ -1972,7 +2092,7 @@ class NodeStepper {
         if (op.output.has_value() && !op.inputs.empty()) {
           llvm::SmallVector<llvm::Value*, 4> pure_ins;
           for (const auto& inp : op.inputs) {
-            pure_ins.push_back(read_vn(s, cinsn, inp, ir).ir);
+            pure_ins.push_back(materialize_ir(read_vn(s, cinsn, inp, ir), ir));
           }
           if (llvm::Value* lowered = lower_pure_pcode_op(ir, *sess_.mod_, op.opcode, pure_ins, op.output->size)) {
             write_vn(s, *op.output, SymVal{lowered, std::nullopt}, ir);
@@ -2008,6 +2128,7 @@ class NodeStepper {
     auto write_reg8_const = [&](ExecStep& es, llvm::BasicBlock* bb, uint32_t off, uint8_t val) {
       erase_overlapping_twoval(es.st.reg_twoval, off, 1);
       erase_overlapping_range(es.st.reg_iat_slot, off, 1);
+      erase_overlapping_range(es.st.reg_stack_ptr, off, 1);
       es.st.regs[off] = val;
       es.st.reg_known.mark(off, 1, true);
       es.reg_ssa_cache.clear();

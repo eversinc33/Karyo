@@ -43,7 +43,7 @@ void run_fast_clone_opt(llvm::Module& m) {
   pb.crossRegisterProxies(lam, fam, cgam, mam);
   llvm::ModulePassManager mpm;
   constexpr const char* kFastClonePasses =
-      "function(simplifycfg,sroa,early-cse,instcombine,sccp,gvn,"
+      "function(simplifycfg,sroa,early-cse,instcombine,adce,sroa,sccp,gvn,"
       "correlated-propagation,simplifycfg)";
   if (auto err = pb.parsePassPipeline(mpm, kFastClonePasses)) {
     llvm::consumeError(std::move(err));
@@ -54,11 +54,20 @@ void run_fast_clone_opt(llvm::Module& m) {
 }
 
 void anchor_dynamic_store_arenas_in_clone(llvm::Module& cloned, llvm::Function& cfn,
-                                          const std::vector<MemoryArenaSpec>& arenas, uint32_t ptr_bits) {
-  std::vector<bool> anchor_arena = find_arenas_needing_anchor(cfn, arenas, ptr_bits, /*stores_only=*/true);
-  if (std::none_of(anchor_arena.begin(), anchor_arena.end(), [](bool v) { return v; })) {
-    return;
+                                          const std::vector<MemoryArenaSpec>& arenas, int stack_alloca_idx) {
+  bool has_dyn_store = false;
+  for (const llvm::BasicBlock& bb : cfn) {
+    for (const llvm::Instruction& inst : bb) {
+      if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (st->getPointerAddressSpace() == kTargetAS && !llvm::isa<llvm::Constant>(st->getPointerOperand())) {
+          has_dyn_store = true;
+          break;
+        }
+      }
+    }
+    if (has_dyn_store) break;
   }
+  if (!has_dyn_store) return;
 
   auto* keep_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(cloned.getContext()),
                                           {llvm::PointerType::get(cloned.getContext(), 0)}, false);
@@ -67,7 +76,7 @@ void anchor_dynamic_store_arenas_in_clone(llvm::Module& cloned, llvm::Function& 
     auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst);
     if (!ai) continue;
     for (size_t i = 0; i < arenas.size(); ++i) {
-      if (!anchor_arena[i] || arenas[i].size == 0) continue;
+      if (static_cast<int>(i) == stack_alloca_idx || arenas[i].size == 0) continue;
       std::string aname =
           arenas[i].name.empty() ? ("karyo_arena_" + std::to_string(i)) : sanitize_ident(arenas[i].name);
       if (ai->getName() == aname) {
@@ -77,6 +86,43 @@ void anchor_dynamic_store_arenas_in_clone(llvm::Module& cloned, llvm::Function& 
       }
     }
   }
+}
+
+std::optional<std::pair<VA, bool>> resolve_probed_rsp(llvm::Value* v, const llvm::AllocaInst* cstack, VA stack_base,
+                                                      const llvm::DataLayout& dl, int depth = 0) {
+  if (!v || depth > 8) return std::nullopt;
+  if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v); ci && ci->getBitWidth() <= 64) {
+    return std::make_pair(ci->getZExtValue(), false);
+  }
+  if (!cstack) return std::nullopt;
+  if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v)) {
+    llvm::APInt ap_off(dl.getIndexTypeSizeInBits(pti->getPointerOperandType()), 0);
+    llvm::Value* base = pti->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, ap_off, true);
+    if (base == cstack) {
+      return std::make_pair(stack_base + static_cast<uint64_t>(ap_off.getSExtValue()), true);
+    }
+    return std::nullopt;
+  }
+  if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+    if (bo->getOpcode() == llvm::Instruction::Add) {
+      for (unsigned side = 0; side < 2; ++side) {
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(side)); ci && ci->getBitWidth() <= 64) {
+          if (auto base_r = resolve_probed_rsp(bo->getOperand(1 - side), cstack, stack_base, dl, depth + 1);
+              base_r && base_r->second) {
+            return std::make_pair(base_r->first + static_cast<uint64_t>(ci->getSExtValue()), true);
+          }
+        }
+      }
+    } else if (bo->getOpcode() == llvm::Instruction::Sub) {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); ci && ci->getBitWidth() <= 64) {
+        if (auto base_r = resolve_probed_rsp(bo->getOperand(0), cstack, stack_base, dl, depth + 1);
+            base_r && base_r->second) {
+          return std::make_pair(base_r->first - static_cast<uint64_t>(ci->getSExtValue()), true);
+        }
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 bool collect_exec_finite_targets(llvm::Value* target_expr, const OverlayMap& overlay,
@@ -148,16 +194,25 @@ void ExplorerSession::recover_constant_rsp_for_sites(const std::unordered_set<st
   auto* cfn = cloned->getFunction(out_fn_->getName());
   if (!cfn) return;
   llvm::AllocaInst* cregs = nullptr;
+  llvm::AllocaInst* cstack = nullptr;
+  std::string stk_name;
+  if (stack_alloca_idx_ >= 0 && static_cast<size_t>(stack_alloca_idx_) < arenas_.size()) {
+    stk_name = arenas_[stack_alloca_idx_].name.empty() ? ("karyo_arena_" + std::to_string(stack_alloca_idx_))
+                                                       : sanitize_ident(arenas_[stack_alloca_idx_].name);
+  }
   for (auto& I : cfn->getEntryBlock()) {
-    if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I); ai && ai->getName() == "karyo_regs") {
-      cregs = ai;
-      break;
+    if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+      if (ai->getName() == "karyo_regs") {
+        cregs = ai;
+      } else if (!stk_name.empty() && ai->getName() == stk_name) {
+        cstack = ai;
+      }
     }
   }
   if (!cregs) return;
 
   if (opts_.memory.symbolic_store_invalidates_stack) {
-    anchor_dynamic_store_arenas_in_clone(*cloned, *cfn, arenas_, ptr_bits_);
+    anchor_dynamic_store_arenas_in_clone(*cloned, *cfn, arenas_, stack_alloca_idx_);
   }
 
   auto* ciptr_ty = llvm::Type::getIntNTy(cloned->getContext(), ptr_bits_);
@@ -184,7 +239,11 @@ void ExplorerSession::recover_constant_rsp_for_sites(const std::unordered_set<st
 
   run_fast_clone_opt(*cloned);
 
-  std::unordered_map<std::string, std::pair<bool, std::optional<uint64_t>>> probed;
+  const VA cstack_base = (stack_alloca_idx_ >= 0 && static_cast<size_t>(stack_alloca_idx_) < arenas_.size())
+                             ? arenas_[stack_alloca_idx_].base_va
+                             : opts_.stack_base;
+  const llvm::DataLayout& cdl = cloned->getDataLayout();
+  std::unordered_map<std::string, std::pair<bool, std::optional<std::pair<VA, bool>>>> probed;
   for (auto& cbb : *cfn) {
     for (auto& I : cbb) {
       auto* call = llvm::dyn_cast<llvm::CallInst>(&I);
@@ -198,16 +257,15 @@ void ExplorerSession::recover_constant_rsp_for_sites(const std::unordered_set<st
       auto& entry = probed[mds->getString().str()];
       if (!entry.second.has_value() && !entry.first) entry.first = true;
       if (!entry.first) continue;
-      auto* ci = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
-      if (!ci) {
+      auto res_rsp = resolve_probed_rsp(call->getArgOperand(0), cstack, cstack_base, cdl);
+      if (!res_rsp) {
         entry.first = false;
         entry.second.reset();
         continue;
       }
-      uint64_t val = ci->getZExtValue();
       if (!entry.second.has_value()) {
-        entry.second = val;
-      } else if (*entry.second != val) {
+        entry.second = *res_rsp;
+      } else if (*entry.second != *res_rsp) {
         entry.first = false;
         entry.second.reset();
       }
@@ -217,13 +275,18 @@ void ExplorerSession::recover_constant_rsp_for_sites(const std::unordered_set<st
     if (!pr.first || !pr.second.has_value()) continue;
     auto sit = indirect_sites_.find(bname);
     if (sit == indirect_sites_.end()) continue;
-    uint64_t val = *pr.second;
+    VA val = pr.second->first;
+    bool from_stack = pr.second->second;
     llvm::APInt rsp_ap(rsp_sz * 8, val);
     store_le_apint(sit->second.st.regs.data() + rsp_coff, rsp_ap, rsp_sz);
     sit->second.st.reg_known.mark(rsp_coff, rsp_sz, true);
     erase_overlapping_twoval(sit->second.st.reg_twoval, rsp_coff, rsp_sz);
+    erase_overlapping_range(sit->second.st.reg_stack_ptr, rsp_coff, rsp_sz);
+    if (opts_.fresh_stack && from_stack) {
+      sit->second.st.reg_stack_ptr[rsp_coff] = {rsp_sz, 1};
+    }
     if (opts_.fresh_stack) {
-      sit->second.st.reg_stack_taint.mark(rsp_coff, rsp_sz, is_local_stack_va(val));
+      sit->second.st.reg_stack_taint.mark(rsp_coff, rsp_sz, from_stack || is_local_stack_va(val));
     }
   }
 }
@@ -800,7 +863,7 @@ std::vector<IndirectTargetSet> ExplorerSession::resolve_indirect_sites_finite_do
   auto cloned = llvm::CloneModule(*mod_);
   if (auto* cfn = cloned->getFunction(out_fn_->getName())) {
     if (opts_.memory.symbolic_store_invalidates_stack) {
-      anchor_dynamic_store_arenas_in_clone(*cloned, *cfn, arenas_, ptr_bits_);
+      anchor_dynamic_store_arenas_in_clone(*cloned, *cfn, arenas_, stack_alloca_idx_);
     }
 
     run_fast_clone_opt(*cloned);

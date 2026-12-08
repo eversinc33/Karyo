@@ -2034,12 +2034,14 @@ PyObject* py_module_promote_memory_arena(PyObject*, PyObject* args) {
   unsigned long size = 0;
   const char* name = "karyo_arena";
   int zero_init = 0;
-  if (!PyArg_ParseTuple(args, "OKk|sp", &cap, &base_va, &size, &name, &zero_init)) return nullptr;
+  int assume_isolated = 0;
+  if (!PyArg_ParseTuple(args, "OKk|spp", &cap, &base_va, &size, &name, &zero_init, &assume_isolated)) return nullptr;
   auto m = unwrap_shared<karyo::LiftedModule>(cap, kModuleCap);
   if (!m) return nullptr;
   KARYO_PY_TRY
-  return PyLong_FromUnsignedLong(karyo::passes::promote_memory_arena(
-      m->module(), m->arch(), base_va, static_cast<uint32_t>(size), name ? name : "karyo_arena", zero_init != 0));
+  return PyLong_FromUnsignedLong(
+      karyo::passes::promote_memory_arena(m->module(), m->arch(), base_va, static_cast<uint32_t>(size),
+                                          name ? name : "karyo_arena", zero_init != 0, assume_isolated != 0));
   KARYO_PY_CATCH
 }
 

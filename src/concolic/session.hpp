@@ -145,6 +145,8 @@ class ExplorerSession {
   const CachedBlock& get_or_lift_block(VA start_va);
   int find_arena_index(VA va, uint32_t sz) const;
   llvm::AllocaInst* live_arena_alloca(size_t idx) const;
+  llvm::Value* get_stack_base_int();
+  llvm::Value* emit_stack_va_ir(VA stack_va, unsigned bits, llvm::IRBuilder<>& ir);
   llvm::Value* emit_clobber_reg_value(uint32_t reg_off, uint32_t sz, uint64_t clobber_site_id, llvm::IRBuilder<>& ir);
   void emit_unexplored_terminator(VA target_addr, llvm::IRBuilder<>& ir);
   void emit_unexplored_cap_leaf(const NodeKey& from_nk, VA next_addr, VA next_vpc, const char* reason,
@@ -156,18 +158,13 @@ class ExplorerSession {
   void invalidate_reg_cache(ExecStep& s, uint32_t off, uint32_t sz);
   llvm::Value* load_reg_arg(const ExecStep& s, const char* rname, llvm::IRBuilder<>& ir);
   llvm::Value* load_stack_arg(const ExecStep& s, VA sp_at_call, uint64_t slot_off, std::vector<VA>& ptr_args,
-                              std::vector<VA>* stack_ptr_args, llvm::IRBuilder<>& ir);
+                              bool* escaped_stack_arg, llvm::IRBuilder<>& ir);
   void clobber_volatile_regs(ExecStep& s, const std::vector<std::string>& preserved_regs, llvm::IRBuilder<>& ir);
   void apply_call_effect_clobbers(ExecStep& s, const CallEffect& ce, llvm::IRBuilder<>& ir);
   llvm::Value* record_call_return_regs(ExecStep& s, llvm::Value* res, llvm::IRBuilder<>& ir);
-  void emit_arena_clobber_stores(int aidx, VA lo, VA hi, llvm::IRBuilder<>& ir,
-                                 const std::vector<VA>* skip_slots = nullptr);
+  void emit_arena_clobber_stores(int aidx, VA lo, VA hi, llvm::IRBuilder<>& ir);
   void clobber_pointer_memory(ConcolicState& st, const std::vector<VA>& args, llvm::IRBuilder<>& ir,
-                              const std::vector<VA>* skip_slots = nullptr);
-  std::vector<VA> collect_stack_sync_slots(const ConcolicState& st, const std::vector<VA>& ptr_args,
-                                           VA rsp_at_call) const;
-  void flush_stack_sync_slots(const ConcolicState& st, const std::vector<VA>& slots, llvm::IRBuilder<>& ir);
-  void reload_stack_sync_slots(ConcolicState& st, const std::vector<VA>& slots, llvm::IRBuilder<>& ir);
+                              bool skip_stack_clobber_range = false);
   bool is_security_check_cookie(VA target) const;
   const IATImportBinding* resolve_iat_load_target(const llvm::Value* v) const;
   void populate_iat_call_effect(const IATImportBinding& binding, CallEffect& out_eff) const;
@@ -181,7 +178,7 @@ class ExplorerSession {
   struct MarshaledCallArgs {
     std::vector<llvm::Value*> ir_args;
     std::vector<VA> ptr_args;
-    std::vector<VA> sync_slots;
+    bool escaped_stack_arg = false;
   };
   ResolvedCallPlan build_external_call_plan(const CallEffect& eff, llvm::Function* existing, const ConcolicState& st,
                                             VA sp_at_call) const;
@@ -242,6 +239,7 @@ class ExplorerSession {
 
   std::vector<MemoryArenaSpec> arenas_;
   std::vector<llvm::WeakVH> arena_allocas_;
+  llvm::WeakVH stack_base_int_;
   int stack_alloca_idx_ = -1;
   VA stack_arena_end_ = 0;
 

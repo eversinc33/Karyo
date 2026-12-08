@@ -275,8 +275,9 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
           }
         } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr_op)) {
           if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(itp->getOperand(0));
-              bo && bo->getOpcode() == llvm::Instruction::Add) {
-            for (unsigned side = 0; side < 2; ++side) {
+              bo && (bo->getOpcode() == llvm::Instruction::Add || bo->getOpcode() == llvm::Instruction::Sub)) {
+            const unsigned max_side = (bo->getOpcode() == llvm::Instruction::Sub) ? 1u : 2u;
+            for (unsigned side = 0; side < max_side; ++side) {
               if (auto o = resolve_off(bo->getOperand(side));
                   o && o->align_req == 0 && o->off >= 0 && o->off < kEntryStackOff) {
                 min_unaligned_off = std::min(min_unaligned_off, o->off);
@@ -375,11 +376,25 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
       return load_sz > 0;
     };
 
-    // Any caller-stack byte (`>= kEntryStackOff`) read by a load without a dominating local
-    // store, plus the transitive closure of overlapping positive-offset stores, must stay in
-    // `caller_frame_base` (`addrspace(0)`) so overlapping accesses are never split across
-    // `stack_alloca` and caller RAM.
+    auto is_callee_shadow_space = [&](int64_t off, uint64_t sz) -> bool {
+      if (arch != Arch::X86_64 || sz == 0) return false;
+      int64_t end_off = 0;
+      if (__builtin_add_overflow(off, static_cast<int64_t>(sz), &end_off)) return false;
+      return off >= kEntryStackOff + 8 && end_off <= kEntryStackOff + 0x28;
+    };
+
+    // Any caller-stack byte (`>= kEntryStackOff`) outside Win64 callee shadow space written by a
+    // local store, any byte read without a dominating local store, plus the transitive closure of
+    // overlapping positive-offset stores must stay in `caller_frame_base` (`addrspace(0)`) so
+    // caller memory is preserved and overlapping accesses never split across two bases.
     std::unordered_set<int64_t> caller_frame_bytes;
+    for (const auto& ps : pos_stores) {
+      if (!is_callee_shadow_space(ps.off, ps.sz)) {
+        for (uint64_t b = 0; b < ps.sz; ++b) {
+          caller_frame_bytes.insert(ps.off + static_cast<int64_t>(b));
+        }
+      }
+    }
     for (auto& BB : F) {
       for (auto& I : BB) {
         auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
@@ -387,7 +402,7 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
         uint64_t access_sz = dl.getTypeStoreSize(li->getType());
         auto info = extract_stack_ptr_off(li->getPointerOperand());
         if (info && info->align_req == 0 && info->off >= kEntryStackOff &&
-            !has_dominating_local_store(li, info->off, access_sz)) {
+            (!is_callee_shadow_space(info->off, access_sz) || !has_dominating_local_store(li, info->off, access_sz))) {
           for (uint64_t b = 0; b < access_sz; ++b) {
             caller_frame_bytes.insert(info->off + static_cast<int64_t>(b));
           }
@@ -431,11 +446,16 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
       return caller_frame_base;
     };
 
-    auto dyn_stack_offset_in_bounds = [&](int64_t base_off, llvm::Value* dyn_idx, uint64_t access_sz) -> bool {
+    auto dyn_stack_offset_in_bounds = [&](int64_t base_off, llvm::Value* dyn_idx, bool is_sub,
+                                          uint64_t access_sz) -> bool {
       if (base_off < 0 || access_sz == 0 || access_sz > stack_size) return false;
       llvm::ConstantRange dyn_r = compute_value_range64(dyn_idx, dl, arch, 8);
-      llvm::ConstantRange full_r = dyn_r.add(llvm::ConstantRange(llvm::APInt(64, static_cast<uint64_t>(base_off))));
-      if (full_r.isEmptySet() || full_r.isFullSet() || full_r.isWrappedSet()) return false;
+      if (dyn_r.isEmptySet() || dyn_r.isFullSet()) return false;
+      llvm::ConstantRange base_r(llvm::APInt(64, static_cast<uint64_t>(base_off)));
+      llvm::ConstantRange full_r = is_sub ? base_r.sub(dyn_r) : base_r.add(dyn_r);
+      if (full_r.isEmptySet() || full_r.isFullSet() || full_r.isWrappedSet() || full_r.getSignedMin().isNegative()) {
+        return false;
+      }
       if (full_r.getUnsignedMax().ugt(stack_size - access_sz)) return false;
       if (!caller_frame_bytes.empty()) {
         uint64_t local_limit = static_cast<uint64_t>(kEntryStackOff);
@@ -453,28 +473,33 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
           uint64_t access_sz = dl.getTypeStoreSize(li->getType());
           auto info = extract_stack_ptr_off(li->getPointerOperand());
           if (!info) {
-            // Dynamic indexed local stack load: `inttoptr(add(stack_base_off, dyn_idx))`
+            // Dynamic indexed local stack load: `inttoptr(add/sub(stack_base_off, dyn_idx))`
             if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(li->getPointerOperand())) {
               if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(itp->getOperand(0));
-                  bo && bo->getOpcode() == llvm::Instruction::Add) {
+                  bo && (bo->getOpcode() == llvm::Instruction::Add || bo->getOpcode() == llvm::Instruction::Sub)) {
+                const bool is_sub = (bo->getOpcode() == llvm::Instruction::Sub);
                 std::optional<OffInfo> base_info;
                 llvm::Value* dyn_idx = nullptr;
                 if (auto o0 = resolve_off(bo->getOperand(0));
                     o0 && o0->align_req == 0 && o0->off >= 0 && o0->off < kEntryStackOff) {
                   base_info = o0;
                   dyn_idx = bo->getOperand(1);
-                } else if (auto o1 = resolve_off(bo->getOperand(1));
-                           o1 && o1->align_req == 0 && o1->off >= 0 && o1->off < kEntryStackOff) {
-                  base_info = o1;
-                  dyn_idx = bo->getOperand(0);
+                } else if (!is_sub) {
+                  if (auto o1 = resolve_off(bo->getOperand(1));
+                      o1 && o1->align_req == 0 && o1->off >= 0 && o1->off < kEntryStackOff) {
+                    base_info = o1;
+                    dyn_idx = bo->getOperand(0);
+                  }
                 }
                 if (base_info && dyn_idx) {
-                  if (unsafe_aligned_ranges.empty() && dyn_stack_offset_in_bounds(base_info->off, dyn_idx, access_sz)) {
+                  if (unsafe_aligned_ranges.empty() &&
+                      dyn_stack_offset_in_bounds(base_info->off, dyn_idx, is_sub, access_sz)) {
                     llvm::IRBuilder<> B(li);
                     auto* i64_ty = llvm::Type::getInt64Ty(ctx);
                     llvm::Value* idx64 = (arch == Arch::X86) ? B.CreateSExtOrTrunc(dyn_idx, i64_ty)
                                                              : B.CreateZExtOrTrunc(dyn_idx, i64_ty);
-                    llvm::Value* full_off = B.CreateAdd(llvm::ConstantInt::get(i64_ty, base_info->off), idx64);
+                    llvm::Value* full_off = is_sub ? B.CreateSub(llvm::ConstantInt::get(i64_ty, base_info->off), idx64)
+                                                   : B.CreateAdd(llvm::ConstantInt::get(i64_ty, base_info->off), idx64);
                     llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, stack_alloca, full_off);
                     auto* new_li = B.CreateAlignedLoad(li->getType(), gep, li->getAlign(), false);
                     if (auto* md = li->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
@@ -502,7 +527,8 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
           // host stack accesses stay in addrspace(0) while avoiding BasicAA OOB assumptions on the
           // return-address slot.
           if (info->align_req == 0 && info->off >= kEntryStackOff &&
-              (!has_dominating_local_store(li, info->off, access_sz) || overlaps_caller_frame(info->off, access_sz))) {
+              (!is_callee_shadow_space(info->off, access_sz) || !has_dominating_local_store(li, info->off, access_sz) ||
+               overlaps_caller_frame(info->off, access_sz))) {
             llvm::IRBuilder<> B(li);
             llvm::Value* arg_ptr = emit_caller_stack_slot_ptr(
                 B, mod, arch, static_cast<uint64_t>(info->off - kEntryStackOff), get_caller_frame_base());
@@ -538,7 +564,7 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
             continue;
           }
           if (info && info->align_req == 0 && info->off >= kEntryStackOff &&
-              overlaps_caller_frame(info->off, access_sz)) {
+              (!is_callee_shadow_space(info->off, access_sz) || overlaps_caller_frame(info->off, access_sz))) {
             llvm::IRBuilder<> B(si);
             llvm::Value* arg_ptr = emit_caller_stack_slot_ptr(
                 B, mod, arch, static_cast<uint64_t>(info->off - kEntryStackOff), get_caller_frame_base());
@@ -563,29 +589,34 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
             ++promoted;
             continue;
           }
-          // Dynamic indexed local stack store: `inttoptr(add(stack_base_off, dyn_idx))`
+          // Dynamic indexed local stack store: `inttoptr(add/sub(stack_base_off, dyn_idx))`
           // (e.g. `mov [rsp + rcx], al` inside XOR string-decryptor loops after __chkstk).
           if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(si->getPointerOperand())) {
             if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(itp->getOperand(0));
-                bo && bo->getOpcode() == llvm::Instruction::Add) {
+                bo && (bo->getOpcode() == llvm::Instruction::Add || bo->getOpcode() == llvm::Instruction::Sub)) {
+              const bool is_sub = (bo->getOpcode() == llvm::Instruction::Sub);
               std::optional<OffInfo> base_info;
               llvm::Value* dyn_idx = nullptr;
               if (auto o0 = resolve_off(bo->getOperand(0));
                   o0 && o0->align_req == 0 && o0->off >= 0 && o0->off < kEntryStackOff) {
                 base_info = o0;
                 dyn_idx = bo->getOperand(1);
-              } else if (auto o1 = resolve_off(bo->getOperand(1));
-                         o1 && o1->align_req == 0 && o1->off >= 0 && o1->off < kEntryStackOff) {
-                base_info = o1;
-                dyn_idx = bo->getOperand(0);
+              } else if (!is_sub) {
+                if (auto o1 = resolve_off(bo->getOperand(1));
+                    o1 && o1->align_req == 0 && o1->off >= 0 && o1->off < kEntryStackOff) {
+                  base_info = o1;
+                  dyn_idx = bo->getOperand(0);
+                }
               }
               if (base_info && dyn_idx) {
-                if (unsafe_aligned_ranges.empty() && dyn_stack_offset_in_bounds(base_info->off, dyn_idx, access_sz)) {
+                if (unsafe_aligned_ranges.empty() &&
+                    dyn_stack_offset_in_bounds(base_info->off, dyn_idx, is_sub, access_sz)) {
                   llvm::IRBuilder<> B(si);
                   auto* i64_ty = llvm::Type::getInt64Ty(ctx);
                   llvm::Value* idx64 =
                       (arch == Arch::X86) ? B.CreateSExtOrTrunc(dyn_idx, i64_ty) : B.CreateZExtOrTrunc(dyn_idx, i64_ty);
-                  llvm::Value* full_off = B.CreateAdd(llvm::ConstantInt::get(i64_ty, base_info->off), idx64);
+                  llvm::Value* full_off = is_sub ? B.CreateSub(llvm::ConstantInt::get(i64_ty, base_info->off), idx64)
+                                                 : B.CreateAdd(llvm::ConstantInt::get(i64_ty, base_info->off), idx64);
                   llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, stack_alloca, full_off);
                   auto* new_si = B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
                   if (auto* md = si->getMetadata(ctx.getMDKindID(intrinsics::kMdVa))) {
@@ -635,11 +666,89 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
     };
 
     // Ensure any remaining dynamic `addrspace(1)` loads/stores provably derived from
-    // `stack_alloca` on every arm (e.g. PHI-based `rep stosb` pointers) are rebound to
-    // `addrspace(0)` without tainting mixed target-memory pointers.
-    auto derives_from_stack = [&](llvm::Value* v) -> bool {
-      return unsafe_aligned_ranges.empty() && !may_reach_caller_frame(v) &&
-             must_derive_from_alloca(v, stack_alloca, nullptr, dl);
+    // `stack_alloca` within `[0, kEntryStackOff - access_sz]` on every path are rebound to
+    // `addrspace(0)` without tainting caller frames or unbounded offsets.
+    std::unordered_map<llvm::Value*, std::optional<llvm::ConstantRange>> range_memo;
+    std::unordered_set<llvm::Value*> range_visiting;
+    std::function<std::optional<llvm::ConstantRange>(llvm::Value*)> compute_stack_offset_range =
+        [&](llvm::Value* cur) -> std::optional<llvm::ConstantRange> {
+      if (!cur) return std::nullopt;
+      if (auto it = range_memo.find(cur); it != range_memo.end()) return it->second;
+      if (!range_visiting.insert(cur).second) return std::nullopt;
+
+      std::optional<llvm::ConstantRange> res;
+      if (auto o = resolve_off(cur)) {
+        if (o->align_req == 0 && o->off >= 0 && static_cast<uint64_t>(o->off) < stack_size) {
+          res = llvm::ConstantRange(llvm::APInt(64, static_cast<uint64_t>(o->off)));
+        }
+      } else if (auto* ci = llvm::dyn_cast<llvm::CastInst>(cur)) {
+        auto opc = ci->getOpcode();
+        if ((opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt) &&
+            ci->getOperand(0)->getType()->isIntegerTy() && ci->getOperand(0)->getType()->getIntegerBitWidth() >= 32) {
+          res = compute_stack_offset_range(ci->getOperand(0));
+        }
+      } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
+        auto opc = bo->getOpcode();
+        if (opc == llvm::Instruction::Add) {
+          llvm::Value* op0 = bo->getOperand(0);
+          llvm::Value* op1 = bo->getOperand(1);
+          auto r0 = compute_stack_offset_range(op0);
+          auto r1 = compute_stack_offset_range(op1);
+          if (r0 && !r1) {
+            llvm::ConstantRange step = compute_value_range64(op1, dl, arch, 8);
+            if (!step.isEmptySet() && !step.isFullSet()) res = r0->add(step);
+          } else if (r1 && !r0) {
+            llvm::ConstantRange step = compute_value_range64(op0, dl, arch, 8);
+            if (!step.isEmptySet() && !step.isFullSet()) res = r1->add(step);
+          }
+        } else if (opc == llvm::Instruction::Sub) {
+          auto r0 = compute_stack_offset_range(bo->getOperand(0));
+          auto r1 = compute_stack_offset_range(bo->getOperand(1));
+          if (r0 && !r1) {
+            llvm::ConstantRange step = compute_value_range64(bo->getOperand(1), dl, arch, 8);
+            if (!step.isEmptySet() && !step.isFullSet()) res = r0->sub(step);
+          }
+        }
+      } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+        auto rt = compute_stack_offset_range(sel->getTrueValue());
+        auto rf = compute_stack_offset_range(sel->getFalseValue());
+        if (rt && rf) res = rt->unionWith(*rf);
+      } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(cur)) {
+        if (phi->getNumIncomingValues() > 0) {
+          llvm::ConstantRange acc(64, false);
+          bool ok = true;
+          for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+            auto ri = compute_stack_offset_range(phi->getIncomingValue(i));
+            if (!ri) {
+              ok = false;
+              break;
+            }
+            acc = acc.unionWith(*ri);
+          }
+          if (ok && !acc.isEmptySet()) res = acc;
+        }
+      }
+
+      if (res && (res->isEmptySet() || res->isFullSet() || res->isWrappedSet() || res->getSignedMin().isNegative())) {
+        res = std::nullopt;
+      }
+      range_visiting.erase(cur);
+      range_memo[cur] = res;
+      return res;
+    };
+
+    auto derives_from_stack = [&](llvm::Value* v, uint64_t access_sz) -> bool {
+      if (!unsafe_aligned_ranges.empty() || !caller_frame_bytes.empty() || access_sz == 0 || access_sz > stack_size ||
+          access_sz > static_cast<uint64_t>(kEntryStackOff)) {
+        return false;
+      }
+      if (may_reach_caller_frame(v) || !must_derive_from_alloca(v, stack_alloca, nullptr, dl)) {
+        return false;
+      }
+      auto rng = compute_stack_offset_range(v);
+      if (!rng) return false;
+      uint64_t max_end = std::min<uint64_t>(stack_size, static_cast<uint64_t>(kEntryStackOff));
+      return access_sz <= max_end && rng->getUnsignedMax().ule(max_end - access_sz);
     };
     auto* ptr0_ty = llvm::PointerType::get(ctx, 0);
     std::vector<llvm::Instruction*> cross_erase;
@@ -647,8 +756,9 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
       for (auto& I : BB) {
         if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I); li && li->getPointerAddressSpace() == kTargetAS) {
           if (li->isVolatile() || li->isAtomic() || skipped_unbounded.contains(li)) continue;
+          uint64_t access_sz = dl.getTypeStoreSize(li->getType());
           if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(li->getPointerOperand());
-              itp && derives_from_stack(itp->getOperand(0))) {
+              itp && derives_from_stack(itp->getOperand(0), access_sz)) {
             llvm::IRBuilder<> B(li);
             llvm::Value* p0 = B.CreateIntToPtr(itp->getOperand(0), ptr0_ty);
             auto* new_li = B.CreateAlignedLoad(li->getType(), p0, li->getAlign(), false);
@@ -661,8 +771,9 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
           }
         } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I); si && si->getPointerAddressSpace() == kTargetAS) {
           if (si->isVolatile() || si->isAtomic() || skipped_unbounded.contains(si)) continue;
+          uint64_t access_sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
           if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(si->getPointerOperand());
-              itp && derives_from_stack(itp->getOperand(0))) {
+              itp && derives_from_stack(itp->getOperand(0), access_sz)) {
             llvm::IRBuilder<> B(si);
             llvm::Value* p0 = B.CreateIntToPtr(itp->getOperand(0), ptr0_ty);
             auto* new_si = B.CreateAlignedStore(si->getValueOperand(), p0, si->getAlign(), false);
@@ -686,13 +797,15 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
 }
 
 uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t size, const std::string& alloca_name,
-                              bool zero_init) {
+                              bool zero_init, bool assume_isolated) {
   if (size == 0) return 0;
   uint32_t promoted = 0;
   llvm::LLVMContext& ctx = mod.getContext();
   const llvm::DataLayout& dl = mod.getDataLayout();
+  const unsigned ptr_bits = arch_ptr_size(arch) * 8;
   auto* i8_ty = llvm::Type::getInt8Ty(ctx);
   auto* i64_ty = llvm::Type::getInt64Ty(ctx);
+  auto* iptr_ty = llvm::Type::getIntNTy(ctx, ptr_bits);
 
   for (auto& F : mod) {
     if (F.isDeclaration()) continue;
@@ -720,51 +833,75 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
       return arena_alloca;
     };
 
-    auto mask_va = [&](uint64_t v) -> uint64_t { return (arch == Arch::X86) ? (v & 0xFFFFFFFFULL) : v; };
+    auto mask_va = [&](uint64_t v) -> uint64_t {
+      return (arch == Arch::X86) ? (v & static_cast<uint64_t>(~uint32_t{0})) : v;
+    };
+    const uint64_t base_masked = mask_va(base_va);
+
+    auto compute_addr_rel_range = [&](llvm::Value* int_v, int64_t extra_const, uint64_t shift_base_va,
+                                      llvm::ConstantRange& out_rel) -> bool {
+      if (!int_v || !int_v->getType()->isIntegerTy()) return false;
+      unsigned bw = int_v->getType()->getIntegerBitWidth();
+      if (bw == 0 || bw > 64) return false;
+      llvm::ConstantRange r = compute_value_range_native(int_v, dl, 12);
+      if (r.isEmptySet() || r.isFullSet()) return false;
+      if (bw < ptr_bits) r = r.zeroExtend(ptr_bits);
+      else if (bw > ptr_bits) r = r.truncate(ptr_bits);
+      if (extra_const != 0) {
+        r = r.add(llvm::ConstantRange(llvm::APInt(ptr_bits, static_cast<uint64_t>(extra_const))));
+      }
+      out_rel = r.sub(llvm::ConstantRange(llvm::APInt(ptr_bits, mask_va(shift_base_va))));
+      return !out_rel.isEmptySet() && !out_rel.isFullSet() && !out_rel.isWrappedSet();
+    };
 
     auto match_arena_int = [&](llvm::Value* int_v, int64_t extra_const, uint64_t access_sz,
                                llvm::IRBuilder<>* B) -> llvm::Value* {
-      if (!int_v || access_sz > size) return nullptr;
+      if (!int_v || !int_v->getType()->isIntegerTy() || access_sz == 0 || access_sz > size) return nullptr;
+      unsigned bw = int_v->getType()->getIntegerBitWidth();
+      if (bw == 0 || bw > 64) return nullptr;
+
       if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(int_v)) {
-        if (ci->getValue().getActiveBits() > 64) return nullptr;
-        uint64_t va = mask_va(ci->getZExtValue() + static_cast<uint64_t>(extra_const));
-        if (va >= base_va && (va - base_va) <= size - access_sz) {
-          return llvm::ConstantInt::get(i64_ty, va - base_va);
+        uint64_t raw = ci->getValue().zextOrTrunc(ptr_bits).getZExtValue();
+        uint64_t va = mask_va(raw + static_cast<uint64_t>(extra_const));
+        if (va >= base_masked && (va - base_masked) <= size - access_sz) {
+          return llvm::ConstantInt::get(i64_ty, va - base_masked);
         }
         return nullptr;
       }
 
-      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(int_v)) {
-        bool is_add = (bo->getOpcode() == llvm::Instruction::Add);
-        bool is_disjoint_or = (bo->getOpcode() == llvm::Instruction::Or) &&
-                              llvm::haveNoCommonBitsSet(bo->getOperand(0), bo->getOperand(1), dl);
-        if (is_add || is_disjoint_or) {
-          for (unsigned side = 0; side < 2; ++side) {
-            if (auto* c_base = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(side));
-                c_base && c_base->getValue().getActiveBits() <= 64) {
-              uint64_t bva = mask_va(c_base->getZExtValue() + static_cast<uint64_t>(extra_const));
-              if (bva >= base_va && (bva - base_va) < size) {
-                llvm::Value* dyn_part = bo->getOperand(1 - side);
-                uint64_t base_rel = bva - base_va;
-                llvm::ConstantRange dyn_r = compute_value_range64(dyn_part, dl, arch, 8);
-                llvm::ConstantRange full_r = dyn_r.add(llvm::ConstantRange(llvm::APInt(64, base_rel)));
-                // Provably in-bounds: every runtime offset + access_sz fits within [0, size].
-                if (full_r.isEmptySet() || full_r.isFullSet() || full_r.isWrappedSet() ||
-                    full_r.getUnsignedMax().ugt(size - access_sz)) {
-                  continue;
-                }
-                if (!B) return dyn_part;  // Dry-run probe: do not emit IR
-                if (dyn_part->getType() != i64_ty) {
-                  dyn_part = (arch == Arch::X86) ? B->CreateSExtOrTrunc(dyn_part, i64_ty)
-                                                 : B->CreateZExtOrTrunc(dyn_part, i64_ty);
-                }
-                return base_rel == 0 ? dyn_part : B->CreateAdd(dyn_part, llvm::ConstantInt::get(i64_ty, base_rel));
-              }
-            }
-          }
-        }
+      llvm::ConstantRange rel_r(ptr_bits, false);
+      if (!compute_addr_rel_range(int_v, extra_const, base_va, rel_r)) return nullptr;
+      if (rel_r.getUnsignedMax().ugt(size - access_sz)) return nullptr;
+
+      if (!B) return int_v;  // Dry-run probe: do not emit IR
+      llvm::Value* eff_int = (bw == ptr_bits) ? int_v : B->CreateZExtOrTrunc(int_v, iptr_ty);
+      uint64_t eff_base = mask_va(base_masked - static_cast<uint64_t>(extra_const));
+      llvm::Value* rel_ptr =
+          (eff_base == 0) ? eff_int : B->CreateSub(eff_int, llvm::ConstantInt::get(iptr_ty, eff_base));
+      return (rel_ptr->getType() == i64_ty) ? rel_ptr : B->CreateZExt(rel_ptr, i64_ty);
+    };
+
+    auto may_alias_int = [&](llvm::Value* int_v, int64_t extra_const, uint64_t access_sz) -> bool {
+      if (!int_v || access_sz == 0) return true;
+      uint64_t span = 0;
+      if (__builtin_add_overflow(static_cast<uint64_t>(size), access_sz - 1, &span)) return true;
+      if (ptr_bits == 32 && span >= (1ULL << 32)) return true;
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(int_v); ci && ci->getValue().getActiveBits() <= 64) {
+        uint64_t raw = ci->getValue().zextOrTrunc(ptr_bits).getZExtValue();
+        uint64_t va = mask_va(raw + static_cast<uint64_t>(extra_const));
+        uint64_t lo_base = mask_va(base_masked - (access_sz - 1));
+        uint64_t dist = mask_va(va - lo_base);
+        return dist < span;
       }
-      return nullptr;
+      llvm::ConstantRange shifted(ptr_bits, false);
+      if (!compute_addr_rel_range(int_v, extra_const, base_va - (access_sz - 1), shifted)) return true;
+      return !shifted.getUnsignedMin().uge(span);
+    };
+
+    auto may_alias_ptr = [&](llvm::Value* ptr_op, uint64_t access_sz) -> bool {
+      int64_t extra_const = 0;
+      llvm::Value* int_v = passes::unwrap_target_int_offset(ptr_op, dl, extra_const);
+      return may_alias_int(int_v, extra_const, access_sz);
     };
 
     auto match_arena_offset = [&](llvm::Value* ptr_op, uint64_t access_sz, llvm::IRBuilder<>& B) -> llvm::Value* {
@@ -777,8 +914,10 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
       llvm::Value* cond = nullptr;
       llvm::Value* t_int = nullptr;
       int64_t t_extra = 0;
+      bool t_in = false;
       llvm::Value* f_int = nullptr;
       int64_t f_extra = 0;
+      bool f_in = false;
     };
 
     auto match_select_ptr = [&](llvm::Value* ptr_op, uint64_t sz, SelectPtrSplit& out) -> bool {
@@ -789,8 +928,8 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
         bool t_in = match_arena_int(sel->getTrueValue(), extra_const, sz, nullptr) != nullptr;
         bool f_in = match_arena_int(sel->getFalseValue(), extra_const, sz, nullptr) != nullptr;
         if (t_in || f_in) {
-          out =
-              SelectPtrSplit{sel->getCondition(), sel->getTrueValue(), extra_const, sel->getFalseValue(), extra_const};
+          out = SelectPtrSplit{sel->getCondition(),  sel->getTrueValue(), extra_const, t_in,
+                               sel->getFalseValue(), extra_const,         f_in};
           return true;
         }
       }
@@ -813,7 +952,7 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
           bool t_in = match_arena_int(ti, te, sz, nullptr) != nullptr;
           bool f_in = match_arena_int(fi, fe, sz, nullptr) != nullptr;
           if (t_in || f_in) {
-            out = SelectPtrSplit{psel->getCondition(), ti, te, fi, fe};
+            out = SelectPtrSplit{psel->getCondition(), ti, te, t_in, fi, fe, f_in};
             return true;
           }
         }
@@ -821,54 +960,200 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
       return false;
     };
 
-    std::vector<llvm::Instruction*> to_erase;
-    std::vector<llvm::LoadInst*> select_loads_to_split;
-    std::vector<llvm::StoreInst*> select_stores_to_split;
+    // Phase 1: Dry-run classification of all candidate accesses before mutating IR.
+    std::vector<llvm::LoadInst*> loads_to_promote;
+    std::vector<llvm::StoreInst*> stores_to_promote;
+    std::vector<std::pair<llvm::LoadInst*, SelectPtrSplit>> select_loads_to_split;
+    std::vector<std::pair<llvm::StoreInst*, SelectPtrSplit>> select_stores_to_split;
+    std::unordered_set<const llvm::Instruction*> handled_mem;
+
     for (auto& BB : F) {
       for (auto& I : BB) {
         if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
           if (li->getPointerAddressSpace() != kTargetAS || li->isVolatile() || li->isAtomic()) continue;
           uint64_t sz = dl.getTypeStoreSize(li->getType());
-          llvm::IRBuilder<> B(li);
-          if (llvm::Value* rel_off = match_arena_offset(li->getPointerOperand(), sz, B)) {
-            llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, get_or_create_arena_alloca(), rel_off);
-            auto* new_li = B.CreateAlignedLoad(li->getType(), gep, li->getAlign(), false);
-            li->replaceAllUsesWith(new_li);
-            to_erase.push_back(li);
-            ++promoted;
+          int64_t extra_const = 0;
+          llvm::Value* int_v = passes::unwrap_target_int_offset(li->getPointerOperand(), dl, extra_const);
+          if (match_arena_int(int_v, extra_const, sz, nullptr) != nullptr) {
+            loads_to_promote.push_back(li);
+            handled_mem.insert(li);
           } else {
             SelectPtrSplit sp;
             if (match_select_ptr(li->getPointerOperand(), sz, sp)) {
-              select_loads_to_split.push_back(li);
+              select_loads_to_split.emplace_back(li, sp);
+              handled_mem.insert(li);
             }
           }
         } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
           if (si->getPointerAddressSpace() != kTargetAS || si->isVolatile() || si->isAtomic()) continue;
           uint64_t sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
-          llvm::IRBuilder<> B(si);
-          if (llvm::Value* rel_off = match_arena_offset(si->getPointerOperand(), sz, B)) {
-            llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, get_or_create_arena_alloca(), rel_off);
-            B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
-            to_erase.push_back(si);
-            ++promoted;
+          int64_t extra_const = 0;
+          llvm::Value* int_v = passes::unwrap_target_int_offset(si->getPointerOperand(), dl, extra_const);
+          if (match_arena_int(int_v, extra_const, sz, nullptr) != nullptr) {
+            stores_to_promote.push_back(si);
+            handled_mem.insert(si);
           } else {
             SelectPtrSplit sp;
             if (match_select_ptr(si->getPointerOperand(), sz, sp)) {
-              select_stores_to_split.push_back(si);
+              select_stores_to_split.emplace_back(si, sp);
+              handled_mem.insert(si);
             }
           }
         }
       }
     }
-    for (auto* inst : to_erase)
-      inst->eraseFromParent();
+
+    if (loads_to_promote.empty() && stores_to_promote.empty() && select_loads_to_split.empty() &&
+        select_stores_to_split.empty()) {
+      continue;
+    }
+
+    // Check fail-closed alias safety when `!assume_isolated`.
+    if (!assume_isolated) {
+      bool existing_alloca_has_write = false;
+      if (arena_alloca) {
+        std::unordered_set<const llvm::Value*> seen_a{arena_alloca};
+        std::vector<const llvm::Value*> work_a{arena_alloca};
+        while (!work_a.empty() && !existing_alloca_has_write) {
+          const llvm::Value* cur = work_a.back();
+          work_a.pop_back();
+          for (const llvm::User* u : cur->users()) {
+            if (llvm::isa<llvm::GEPOperator>(u) || llvm::isa<llvm::BitCastInst>(u)) {
+              if (seen_a.insert(u).second) work_a.push_back(u);
+            } else if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(u)) {
+              if (ld->getPointerOperand() != cur) existing_alloca_has_write = true;
+            } else if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(u)) {
+              if (ii->isLifetimeStartOrEnd()) continue;
+              if (const auto* msi = llvm::dyn_cast<llvm::MemSetInst>(ii);
+                  msi && msi->getRawDest() == arena_alloca && msi->getParent() == &F.getEntryBlock()) {
+                if (const auto* vci = llvm::dyn_cast<llvm::ConstantInt>(msi->getValue()); vci && vci->isZero()) {
+                  if (const auto* lci = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
+                      lci && lci->getBitWidth() <= 64 && lci->getZExtValue() == size) {
+                    continue;
+                  }
+                }
+              }
+              existing_alloca_has_write = true;
+            } else {
+              existing_alloca_has_write = true;
+            }
+          }
+        }
+      }
+
+      const bool has_arena_write =
+          existing_alloca_has_write || !stores_to_promote.empty() || !select_stores_to_split.empty();
+      bool abort_func = false;
+
+      for (const auto& [li, sp] : select_loads_to_split) {
+        uint64_t sz = dl.getTypeStoreSize(li->getType());
+        if (has_arena_write && ((!sp.t_in && may_alias_int(sp.t_int, sp.t_extra, sz)) ||
+                                (!sp.f_in && may_alias_int(sp.f_int, sp.f_extra, sz)))) {
+          abort_func = true;
+          break;
+        }
+      }
+      for (const auto& [si, sp] : select_stores_to_split) {
+        if (abort_func) break;
+        uint64_t sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
+        if ((!sp.t_in && may_alias_int(sp.t_int, sp.t_extra, sz)) ||
+            (!sp.f_in && may_alias_int(sp.f_int, sp.f_extra, sz))) {
+          abort_func = true;
+          break;
+        }
+      }
+
+      for (auto& BB : F) {
+        if (abort_func) break;
+        for (auto& I : BB) {
+          if (handled_mem.contains(&I)) continue;
+          if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+            if (li->getPointerAddressSpace() == kTargetAS && (li->isVolatile() || li->isAtomic() || has_arena_write) &&
+                may_alias_ptr(li->getPointerOperand(), dl.getTypeStoreSize(li->getType()))) {
+              abort_func = true;
+              break;
+            }
+          } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+            if (si->getPointerAddressSpace() == kTargetAS &&
+                may_alias_ptr(si->getPointerOperand(), dl.getTypeStoreSize(si->getValueOperand()->getType()))) {
+              abort_func = true;
+              break;
+            }
+          } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+            if (rmw->getPointerAddressSpace() == kTargetAS &&
+                may_alias_ptr(rmw->getPointerOperand(), dl.getTypeStoreSize(rmw->getValOperand()->getType()))) {
+              abort_func = true;
+              break;
+            }
+          } else if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+            if (cx->getPointerAddressSpace() == kTargetAS &&
+                may_alias_ptr(cx->getPointerOperand(), dl.getTypeStoreSize(cx->getNewValOperand()->getType()))) {
+              abort_func = true;
+              break;
+            }
+          } else if (auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(&I)) {
+            bool dest_as1 = (mi->getDestAddressSpace() == kTargetAS);
+            bool src_as1 = false;
+            if (auto* mti = llvm::dyn_cast<llvm::MemTransferInst>(mi)) {
+              src_as1 = (mti->getSourceAddressSpace() == kTargetAS);
+            }
+            if (dest_as1 || (src_as1 && has_arena_write)) {
+              abort_func = true;
+              break;
+            }
+          } else if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+            if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb)) {
+              if (ii->isLifetimeStartOrEnd()) continue;
+            }
+            if (auto* cf = cb->getCalledFunction();
+                cf && cf->getName() == intrinsics::kClobberRange && cb->arg_size() >= 1) {
+              llvm::Value* base = cb->getArgOperand(0)->stripPointerCasts();
+              while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+                base = gep->getPointerOperand()->stripPointerCasts();
+              }
+              if (llvm::isa<llvm::AllocaInst>(base) && base != arena_alloca) continue;
+              abort_func = true;
+              break;
+            }
+            if (!cb->doesNotAccessMemory() && !cb->onlyAccessesInaccessibleMemory() &&
+                (!cb->onlyReadsMemory() || has_arena_write)) {
+              abort_func = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (abort_func) continue;
+    }
+
+    // Phase 2: Execute validated promotions & select splits.
+    for (llvm::LoadInst* li : loads_to_promote) {
+      uint64_t sz = dl.getTypeStoreSize(li->getType());
+      llvm::IRBuilder<> B(li);
+      llvm::Value* rel_off = match_arena_offset(li->getPointerOperand(), sz, B);
+      if (!rel_off) continue;
+      llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, get_or_create_arena_alloca(), rel_off);
+      auto* new_li = B.CreateAlignedLoad(li->getType(), gep, li->getAlign(), false);
+      li->replaceAllUsesWith(new_li);
+      li->eraseFromParent();
+      ++promoted;
+    }
+    for (llvm::StoreInst* si : stores_to_promote) {
+      uint64_t sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
+      llvm::IRBuilder<> B(si);
+      llvm::Value* rel_off = match_arena_offset(si->getPointerOperand(), sz, B);
+      if (!rel_off) continue;
+      llvm::Value* gep = B.CreateInBoundsGEP(i8_ty, get_or_create_arena_alloca(), rel_off);
+      B.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
+      si->eraseFromParent();
+      ++promoted;
+    }
 
     // Split mixed/predicated `select` loads so in-arena arms use `addrspace(0)` (unlocking SROA)
     // while out-of-arena arms stay in `addrspace(1)`.
-    for (llvm::LoadInst* li : select_loads_to_split) {
+    for (auto& [li, sp] : select_loads_to_split) {
       uint64_t sz = dl.getTypeStoreSize(li->getType());
-      SelectPtrSplit sp;
-      if (!match_select_ptr(li->getPointerOperand(), sz, sp)) continue;
       llvm::BasicBlock* orig_bb = li->getParent();
       llvm::BasicBlock* merge_bb = orig_bb->splitBasicBlock(li, orig_bb->getName() + ".asel.merge");
       llvm::BasicBlock* t_bb = llvm::BasicBlock::Create(ctx, "asel.t", &F, merge_bb);
@@ -884,9 +1169,9 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
           llvm::Value* gep = ab.CreateInBoundsGEP(i8_ty, get_or_create_arena_alloca(), rel_off);
           loaded = ab.CreateAlignedLoad(li->getType(), gep, li->getAlign(), false);
         } else {
-          llvm::Value* addr = arm_int;
+          llvm::Value* addr = (arm_int->getType() == iptr_ty) ? arm_int : ab.CreateZExtOrTrunc(arm_int, iptr_ty);
           if (arm_extra != 0) {
-            addr = ab.CreateAdd(addr, llvm::ConstantInt::get(addr->getType(), static_cast<uint64_t>(arm_extra)));
+            addr = ab.CreateAdd(addr, llvm::ConstantInt::get(iptr_ty, static_cast<uint64_t>(arm_extra)));
           }
           llvm::Value* ptr = ab.CreateIntToPtr(addr, llvm::PointerType::get(ctx, kTargetAS));
           loaded = ab.CreateAlignedLoad(li->getType(), ptr, li->getAlign(), false);
@@ -908,10 +1193,8 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
 
     // Split mixed/predicated `select` stores symmetrically so in-arena arms emit constant
     // `addrspace(0)` GEPs (avoiding arena escape via `ptrtoint` or dynamic GEPs).
-    for (llvm::StoreInst* si : select_stores_to_split) {
+    for (auto& [si, sp] : select_stores_to_split) {
       uint64_t sz = dl.getTypeStoreSize(si->getValueOperand()->getType());
-      SelectPtrSplit sp;
-      if (!match_select_ptr(si->getPointerOperand(), sz, sp)) continue;
       llvm::BasicBlock* orig_bb = si->getParent();
       llvm::BasicBlock* merge_bb = orig_bb->splitBasicBlock(si, orig_bb->getName() + ".assel.merge");
       llvm::BasicBlock* t_bb = llvm::BasicBlock::Create(ctx, "assel.t", &F, merge_bb);
@@ -926,9 +1209,9 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
           llvm::Value* gep = ab.CreateInBoundsGEP(i8_ty, get_or_create_arena_alloca(), rel_off);
           ab.CreateAlignedStore(si->getValueOperand(), gep, si->getAlign(), false);
         } else {
-          llvm::Value* addr = arm_int;
+          llvm::Value* addr = (arm_int->getType() == iptr_ty) ? arm_int : ab.CreateZExtOrTrunc(arm_int, iptr_ty);
           if (arm_extra != 0) {
-            addr = ab.CreateAdd(addr, llvm::ConstantInt::get(addr->getType(), static_cast<uint64_t>(arm_extra)));
+            addr = ab.CreateAdd(addr, llvm::ConstantInt::get(iptr_ty, static_cast<uint64_t>(arm_extra)));
           }
           llvm::Value* ptr = ab.CreateIntToPtr(addr, llvm::PointerType::get(ctx, kTargetAS));
           ab.CreateAlignedStore(si->getValueOperand(), ptr, si->getAlign(), false);
@@ -950,47 +1233,6 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
   const llvm::DataLayout& dl = mod.getDataLayout();
   if (!dl.isLittleEndian()) return 0;
 
-  auto collect_escapes = [](llvm::AllocaInst* ai) -> std::unordered_set<llvm::Instruction*> {
-    std::unordered_set<llvm::Instruction*> escapes;
-    std::vector<llvm::Value*> work{ai};
-    std::unordered_set<llvm::Value*> seen{ai};
-    while (!work.empty()) {
-      llvm::Value* cur = work.back();
-      work.pop_back();
-      for (llvm::Use& u : cur->uses()) {
-        llvm::User* usr = u.getUser();
-        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
-          if (seen.insert(gep).second) work.push_back(gep);
-        } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
-          if (seen.insert(bc).second) work.push_back(bc);
-        } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
-          if (li->getPointerOperand() != cur) escapes.insert(li);
-        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
-          if (si->getPointerOperand() != cur || si->getValueOperand() == cur) escapes.insert(si);
-        } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
-          if (msi->getRawDest() != cur) escapes.insert(msi);
-        } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(usr)) {
-          auto id = ii->getIntrinsicID();
-          if (id != llvm::Intrinsic::lifetime_start && id != llvm::Intrinsic::lifetime_end) {
-            escapes.insert(ii);
-          }
-        } else if (auto* ci = llvm::dyn_cast<llvm::CallInst>(usr)) {
-          llvm::Function* cal_f = ci->getCalledFunction();
-          if (!(cal_f && cal_f->getName() == intrinsics::kClobberRange && ci->arg_size() >= 2 &&
-                ci->getArgOperand(0) == cur && u.getOperandNo() == 0)) {
-            escapes.insert(ci);
-          }
-        } else if (auto* inst = llvm::dyn_cast<llvm::Instruction>(usr)) {
-          escapes.insert(inst);
-        } else {
-          // ConstantExpr or non-instruction use: treat as escaped from entry.
-          escapes.insert(ai);
-        }
-      }
-    }
-    return escapes;
-  };
-
   auto byte_width_of = [](llvm::Type* t) -> unsigned {
     if (auto* it = llvm::dyn_cast<llvm::IntegerType>(t)) {
       if ((it->getBitWidth() % 8) == 0 && it->getBitWidth() > 0 && it->getBitWidth() <= 128) {
@@ -1003,6 +1245,158 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
       }
     }
     return 0;
+  };
+
+  auto collect_escapes = [&dl, &byte_width_of](llvm::AllocaInst* ai) -> std::unordered_set<llvm::Instruction*> {
+    struct ConstLoad {
+      llvm::LoadInst* li = nullptr;
+      int64_t lo = 0;
+      int64_t hi = 0;
+    };
+    std::vector<ConstLoad> const_loads;
+    std::vector<llvm::LoadInst*> dyn_loads;
+    {
+      std::vector<llvm::Value*> scan_work{ai};
+      std::unordered_set<llvm::Value*> scan_seen{ai};
+      while (!scan_work.empty()) {
+        llvm::Value* cur = scan_work.back();
+        scan_work.pop_back();
+        for (llvm::User* usr : cur->users()) {
+          if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
+            if (scan_seen.insert(gep).second) scan_work.push_back(gep);
+          } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
+            if (scan_seen.insert(bc).second) scan_work.push_back(bc);
+          } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr); li && li->getPointerOperand() == cur) {
+            llvm::APInt off(dl.getIndexTypeSizeInBits(li->getPointerOperandType()), 0);
+            llvm::Value* base = li->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, off, true);
+            llvm::TypeSize lsz = dl.getTypeStoreSize(li->getType());
+            if (base == ai && !lsz.isScalable() && lsz.getFixedValue() > 0) {
+              int64_t lo = off.getSExtValue();
+              int64_t hi = lo + static_cast<int64_t>(lsz.getFixedValue());
+              const_loads.push_back(ConstLoad{li, lo, hi});
+            } else {
+              dyn_loads.push_back(li);
+            }
+          }
+        }
+      }
+    }
+
+    std::unordered_set<llvm::Instruction*> escapes;
+    std::vector<llvm::Value*> ptr_work{ai};
+    std::unordered_set<llvm::Value*> ptr_seen{ai};
+    std::vector<llvm::Value*> int_work;
+    std::unordered_set<llvm::Value*> int_seen;
+
+    auto push_int = [&](llvm::Value* v) {
+      if (int_seen.insert(v).second) int_work.push_back(v);
+    };
+
+    auto handle_int_store = [&](llvm::StoreInst* si, CfgReachabilityCache& cfg_reach) {
+      llvm::Value* ptr = si->getPointerOperand();
+      llvm::APInt off(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
+      llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
+      unsigned store_sz = byte_width_of(si->getValueOperand()->getType());
+      if (base != ai || store_sz == 0) {
+        escapes.insert(si);
+        return;
+      }
+      int64_t s_lo = off.getSExtValue();
+      int64_t s_hi = s_lo + static_cast<int64_t>(store_sz);
+      for (llvm::LoadInst* dl_inst : dyn_loads) {
+        if (cfg_reach.can_reach_inst(si, dl_inst)) {
+          push_int(dl_inst);
+        }
+      }
+      for (const ConstLoad& cl : const_loads) {
+        if (cl.lo < s_hi && cl.hi > s_lo && cfg_reach.can_reach_inst(si, cl.li)) {
+          push_int(cl.li);
+        }
+      }
+    };
+
+    CfgReachabilityCache cfg_reach;
+
+    while (!ptr_work.empty() || !int_work.empty()) {
+      while (!ptr_work.empty()) {
+        llvm::Value* cur = ptr_work.back();
+        ptr_work.pop_back();
+        for (llvm::Use& u : cur->uses()) {
+          llvm::User* usr = u.getUser();
+          if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
+            if (ptr_seen.insert(gep).second) ptr_work.push_back(gep);
+          } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
+            if (ptr_seen.insert(bc).second) ptr_work.push_back(bc);
+          } else if (auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(usr)) {
+            push_int(pti);
+          } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
+            if (li->getPointerOperand() != cur) escapes.insert(li);
+          } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
+            if (si->getValueOperand() == cur) {
+              handle_int_store(si, cfg_reach);
+            } else if (si->getPointerOperand() != cur) {
+              escapes.insert(si);
+            }
+          } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
+            if (msi->getRawDest() != cur) escapes.insert(msi);
+          } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(usr)) {
+            auto id = ii->getIntrinsicID();
+            if (id != llvm::Intrinsic::lifetime_start && id != llvm::Intrinsic::lifetime_end) {
+              escapes.insert(ii);
+            }
+          } else if (auto* ci = llvm::dyn_cast<llvm::CallInst>(usr)) {
+            llvm::Function* cal_f = ci->getCalledFunction();
+            if (!(cal_f && cal_f->getName() == intrinsics::kClobberRange && ci->arg_size() >= 2 &&
+                  ci->getArgOperand(0) == cur && u.getOperandNo() == 0)) {
+              escapes.insert(ci);
+            }
+          } else if (auto* inst = llvm::dyn_cast<llvm::Instruction>(usr)) {
+            escapes.insert(inst);
+          } else {
+            // ConstantExpr or non-instruction use: treat as escaped from entry.
+            escapes.insert(ai);
+          }
+        }
+      }
+      while (!int_work.empty()) {
+        llvm::Value* cur = int_work.back();
+        int_work.pop_back();
+        for (llvm::Use& u : cur->uses()) {
+          llvm::User* usr = u.getUser();
+          if (llvm::isa<llvm::ICmpInst>(usr)) {
+            continue;
+          }
+          if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(usr)) {
+            push_int(bo);
+          } else if (auto* ci = llvm::dyn_cast<llvm::CastInst>(usr)) {
+            auto opc = ci->getOpcode();
+            if (opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt || opc == llvm::Instruction::Trunc ||
+                opc == llvm::Instruction::BitCast) {
+              push_int(ci);
+            } else {
+              escapes.insert(ci);
+            }
+          } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(usr)) {
+            push_int(sel);
+          } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(usr)) {
+            push_int(phi);
+          } else if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(usr)) {
+            push_int(fr);
+          } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
+            if (si->getValueOperand() == cur) {
+              handle_int_store(si, cfg_reach);
+            } else {
+              escapes.insert(si);
+            }
+          } else if (auto* inst = llvm::dyn_cast<llvm::Instruction>(usr)) {
+            escapes.insert(inst);
+          } else {
+            escapes.insert(ai);
+          }
+        }
+      }
+    }
+    return escapes;
   };
 
   struct ByteVal {
@@ -1391,7 +1785,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
         li->eraseFromParent();
       BlockByteState saved;
       for (auto& [ai, bmap] : state) {
-        if (!bmap.empty() && bmap.size() <= 512) {
+        if (!bmap.empty() && bmap.size() <= 4096) {
           saved.emplace(ai, std::move(bmap));
         }
       }

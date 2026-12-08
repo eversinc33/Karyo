@@ -54,7 +54,6 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
   auto* i8_ty = llvm::Type::getInt8Ty(ctx);
   auto* i64_ty = llvm::Type::getInt64Ty(ctx);
   auto* ptr0_ty = llvm::PointerType::get(ctx, kLocalAS);
-  const uint64_t ptr_mask = (ptr_bits == 32) ? 0xFFFFFFFFULL : ~0ULL;
 
   const VA orig_frame_lo = frame_lo;
   const VA orig_frame_hi = frame_hi;
@@ -76,12 +75,6 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
     }
     if (!new_name.empty()) md_name = new_name;
     md_updated = true;
-  };
-
-  auto is_neg_stack_const_user = [](const llvm::Instruction& inst) -> bool {
-    unsigned opc = inst.getOpcode();
-    return opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Select ||
-           opc == llvm::Instruction::PHI || opc == llvm::Instruction::ICmp;
   };
 
   const llvm::DataLayout& dl = mod.getDataLayout();
@@ -131,19 +124,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
             continue;
           }
           llvm::Value* opv = I.getOperand(oi);
-          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(opv)) {
-            if (ci->getBitWidth() == ptr_bits) {
-              uint64_t v = ci->getZExtValue();
-              if (v >= stack_base && v < stack_top) {
-                record_va_access(v, 1);
-              } else if (is_neg_stack_const_user(I)) {
-                uint64_t neg_v = (0ULL - v) & ptr_mask;
-                if (neg_v >= stack_base && neg_v < stack_top) {
-                  record_va_access(neg_v, 1);
-                }
-              }
-            }
-          } else if (auto v = extract_const_inttoptr_va(opv)) {
+          if (auto v = extract_const_inttoptr_va(opv)) {
             if (*v >= stack_base && *v < stack_top) {
               record_va_access(*v, 1);
             }
@@ -317,41 +298,9 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
       return val;
     };
 
-    std::unordered_map<VA, llvm::Value*> neg_stk_int_vals;
-    auto get_neg_stk_int = [&](VA sva) -> llvm::Value* {
-      if (auto it = neg_stk_int_vals.find(sva); it != neg_stk_int_vals.end()) return it->second;
-      llvm::Value* base_v = get_frame_base_int();
-      llvm::IRBuilder<> eb(llvm::cast<llvm::Instruction>(base_v)->getNextNode());
-      // Rewrite `-sva` as `(fn_frame_lo - sva) - frame_base_int` so `sva_a + (-sva_b)` cancels `frame_base_int`.
-      llvm::Value* val = eb.CreateSub(llvm::ConstantInt::get(iptr_ty, fn_frame_lo - sva), base_v);
-      if (auto* inst = llvm::dyn_cast<llvm::Instruction>(val)) generated_frame_insts.insert(inst);
-      neg_stk_int_vals[sva] = val;
-      return val;
-    };
-
     auto rewrite_operand_if_stack_va = [&](llvm::Instruction& I, unsigned oi) {
       llvm::Value* opv = I.getOperand(oi);
-      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(opv)) {
-        if (ci->getBitWidth() == ptr_bits) {
-          VA v = ci->getZExtValue();
-          if (live_stack_vas.contains(v)) {
-            llvm::Value* repl = get_stk_int(v);
-            if (&I != repl) {
-              I.setOperand(oi, repl);
-              ++changes;
-            }
-          } else if (is_neg_stack_const_user(I)) {
-            VA neg_v = (0ULL - v) & ptr_mask;
-            if (live_stack_vas.contains(neg_v)) {
-              llvm::Value* repl = get_neg_stk_int(neg_v);
-              if (&I != repl) {
-                I.setOperand(oi, repl);
-                ++changes;
-              }
-            }
-          }
-        }
-      } else if (auto v = extract_const_inttoptr_va(opv); v && live_stack_vas.contains(*v)) {
+      if (auto v = extract_const_inttoptr_va(opv); v && live_stack_vas.contains(*v)) {
         if (opv->getType() == ptr0_ty) {
           llvm::IRBuilder<> gb(anchor_pt);
           llvm::Value* gep =
@@ -467,86 +416,6 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
     }
     for (llvm::Instruction* dead : as_erase) {
       dead->eraseFromParent();
-    }
-
-    // Only drop `@karyo.intrinsic.clobber_range` barriers on `frame_alloca` when BOTH:
-    // (1) `frame_alloca` / `frame_base_inst` escapes into a live non-nocapture, non-readonly
-    //     call argument or non-local store value (so LLVM AA models external writes), AND
-    // (2) an impure call precedes the `clobber_range` barrier in the same basic block.
-    if (auto* clob_fn = mod.getFunction(intrinsics::kClobberRange)) {
-      auto frame_escapes = [&]() -> bool {
-        std::unordered_set<const llvm::Value*> visited;
-        std::vector<const llvm::Value*> work{frame_alloca};
-        if (frame_base_inst) work.push_back(frame_base_inst);
-        while (!work.empty()) {
-          const llvm::Value* cur = work.back();
-          work.pop_back();
-          if (!cur || !visited.insert(cur).second) continue;
-          for (const llvm::User* u : cur->users()) {
-            if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(u)) {
-              auto opc = bo->getOpcode();
-              if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Or ||
-                  opc == llvm::Instruction::And) {
-                work.push_back(bo);
-              }
-            } else if (llvm::isa<llvm::CastInst>(u) || llvm::isa<llvm::GEPOperator>(u) || llvm::isa<llvm::PHINode>(u) ||
-                       llvm::isa<llvm::SelectInst>(u)) {
-              work.push_back(u);
-            } else if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(u)) {
-              if (st->getValueOperand() == cur &&
-                  !must_derive_from_alloca(st->getPointerOperand(), frame_alloca, frame_base_inst, dl)) {
-                return true;
-              }
-            } else if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(u)) {
-              if (cb->getCalledFunction() == clob_fn) continue;
-              if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb)) {
-                if (ii->isLifetimeStartOrEnd()) continue;
-              }
-              if (cb->doesNotAccessMemory() || cb->onlyReadsMemory() || cb->onlyAccessesInaccessibleMemory()) continue;
-              for (unsigned oi = 0; oi < cb->arg_size(); ++oi) {
-                if (cb->getArgOperand(oi) == cur && !cb->doesNotCapture(oi)) {
-                  return true;
-                }
-              }
-            }
-          }
-        }
-        return false;
-      };
-
-      auto has_preceding_impure_call = [&](llvm::CallInst* clob_ci) -> bool {
-        llvm::BasicBlock* bb = clob_ci->getParent();
-        for (auto it = bb->begin(); &*it != clob_ci; ++it) {
-          auto* cb = llvm::dyn_cast<llvm::CallBase>(&*it);
-          if (!cb || cb->getCalledFunction() == clob_fn) continue;
-          if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb)) {
-            if (ii->isLifetimeStartOrEnd()) continue;
-          }
-          if (!cb->doesNotAccessMemory() && !cb->onlyReadsMemory() && !cb->onlyAccessesInaccessibleMemory()) {
-            return true;
-          }
-        }
-        return false;
-      };
-
-      if (frame_escapes()) {
-        std::vector<llvm::CallInst*> dead_clobbers;
-        for (llvm::User* u : clob_fn->users()) {
-          auto* ci = llvm::dyn_cast<llvm::CallInst>(u);
-          if (!ci || ci->getFunction() != fn || ci->arg_size() < 1) continue;
-          llvm::Value* base = ci->getArgOperand(0)->stripPointerCasts();
-          while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
-            base = gep->getPointerOperand()->stripPointerCasts();
-          }
-          if (base == frame_alloca && has_preceding_impure_call(ci)) {
-            dead_clobbers.push_back(ci);
-          }
-        }
-        for (llvm::CallInst* ci : dead_clobbers) {
-          ci->eraseFromParent();
-          ++changes;
-        }
-      }
     }
   }
 

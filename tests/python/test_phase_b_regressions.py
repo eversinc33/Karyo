@@ -85,11 +85,17 @@ entry:
   %p_ok = inttoptr i64 %p_ok_i to ptr addrspace(1)
   %v_ok = load i64, ptr addrspace(1) %p_ok, align 1
 
-  ; 3. Non-disjoint OR (0x500000000004 | (idx & 4)): MUST NOT promote
+  ; 3a. Non-disjoint OR that can exceed arena bounds (0x500000000004 | (idx & 0x1004)): MUST stay addrspace(1)
+  %moob = and i64 %idx, 4100
+  %p_or_oob_i = or i64 87960930222084, %moob
+  %p_or_oob = inttoptr i64 %p_or_oob_i to ptr addrspace(1)
+  %v_or_oob = load i64, ptr addrspace(1) %p_or_oob, align 1
+
+  ; 3b. Non-disjoint OR that is provably in-bounds (0x500000000004 | (idx & 4)) must never mis-lower as `add %m4, 4`
   %m4 = and i64 %idx, 4
-  %p_or_i = or i64 87960930222084, %m4
-  %p_or = inttoptr i64 %p_or_i to ptr addrspace(1)
-  %v_or = load i64, ptr addrspace(1) %p_or, align 1
+  %p_or_in_i = or i64 87960930222084, %m4
+  %p_or_in = inttoptr i64 %p_or_in_i to ptr addrspace(1)
+  %v_or_in = load i64, ptr addrspace(1) %p_or_in, align 1
 
   ; 4. Mixed select (in-arena const vs out-of-arena global): MUST split across condition
   %sel_i = select i1 %cond, i64 87960930222096, i64 5368713216
@@ -97,8 +103,9 @@ entry:
   %v_sel = load i64, ptr addrspace(1) %p_sel, align 1
 
   %s1 = add i64 %v_unb, %v_ok
-  %s2 = add i64 %v_or, %v_sel
-  %res = add i64 %s1, %s2
+  %s2 = add i64 %v_or_oob, %v_or_in
+  %s3 = add i64 %s2, %v_sel
+  %res = add i64 %s1, %s3
   ret i64 %res
 }
 """
@@ -107,12 +114,13 @@ entry:
     promoted = ir.promote_memory_arena(0x500000000000, 0x1000, "test_arena", zero_init=True)
     ok, err = ir.verify()
     assert ok, err
-    # Promoted: #2 (provably in-bounds) and #4 (mixed select split) = 2; #1 and #3 stayed addrspace(1)
-    assert promoted == 2
+    # Promoted: #2 (provably in-bounds), #3b (in-bounds non-disjoint OR, lowered via sub from %p_or_in_i), #4 (select)
+    assert promoted == 3
     txt = ir.text
     assert "asel.t" in txt and "asel.f" in txt
     assert "load i64, ptr addrspace(1) %p_unb" in txt
-    assert "load i64, ptr addrspace(1) %p_or" in txt
+    assert "load i64, ptr addrspace(1) %p_or_oob" in txt
+    assert "add i64 %m4, 4" not in txt
 
 
 def test_ir_verbs_erase_if_dead_preserves_side_effects_and_redirect_self_noop() -> None:

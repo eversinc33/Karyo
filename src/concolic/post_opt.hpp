@@ -57,23 +57,9 @@ class ConcolicPostOptimizer {
   PostOptResult run_full();
 
  private:
-  struct SubBuffer {
-    int parent_aidx = -1;
-    VA lo = 0;
-    VA hi = 0;
-    llvm::WeakVH alloca_inst;
-
-    llvm::AllocaInst* live_alloca() const {
-      auto* ai = llvm::dyn_cast_or_null<llvm::AllocaInst>(alloca_inst);
-      return (ai && ai->getParent()) ? ai : nullptr;
-    }
-  };
-
   llvm::AllocaInst* live_arena_alloca(size_t idx) const;
-  std::vector<SubBuffer> precarve_ext_stack_subbuffers();
-  void attach_induction_loops_to_subbuffers(const std::vector<SubBuffer>& subs);
-  std::pair<bool, uint64_t> attach_dynamic_accesses_to_arenas(const std::vector<SubBuffer>& subs);
-  void compact_dynamic_stack_arena(uint64_t min_dyn_off);
+  bool attach_provenance_stack_accesses();
+  void partition_and_compact_stack_arena();
   void remap_ext_stack_helpers_and_frame();
   bool resolve_folded_constant_indirect_calls();
 

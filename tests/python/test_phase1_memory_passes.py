@@ -213,13 +213,13 @@ entry:
 
 
 def test_localize_stack_frame_rewrites_stored_stack_va_and_zeroes_upper_growth_and_preserves_atomics_and_all_funcs():
-    # (a) Store of a synthetic stack VA constant into another constant-VA stack slot.
+    # (a) Store of a typed synthetic stack pointer constant into another constant-VA stack slot.
     ir_a = LiftedIR.from_ir(
         _WIN64_HEADER
         + """
 define void @store_stack_va() {
 entry:
-  store i64 87960930156544, ptr addrspace(1) inttoptr (i64 87960930156552 to ptr addrspace(1)), align 8
+  store ptr inttoptr (i64 87960930156544 to ptr), ptr addrspace(1) inttoptr (i64 87960930156552 to ptr addrspace(1)), align 8
   ret void
 }
 

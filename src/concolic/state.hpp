@@ -185,6 +185,12 @@ inline void erase_overlapping_range(std::map<KeyT, std::pair<uint32_t, ValT>>& m
 }
 
 template <typename KeyT>
+inline bool has_exact_stack_ptr(const std::map<KeyT, std::pair<uint32_t, uint8_t>>& m, KeyT k, uint32_t sz) {
+  auto it = m.find(k);
+  return it != m.end() && it->second.first == sz && it->second.second != 0;
+}
+
+template <typename KeyT>
 inline void erase_overlapping_twoval(std::map<KeyT, std::pair<uint32_t, TwoVal>>& m, KeyT start, uint32_t sz) {
   erase_overlapping_range(m, start, sz);
 }
@@ -204,9 +210,12 @@ struct ConcolicState {
   std::map<VA, std::pair<uint32_t, TwoVal>> mem_twoval;
   std::map<uint32_t, std::pair<uint32_t, VA>> reg_iat_slot;
   std::map<VA, std::pair<uint32_t, VA>> mem_iat_slot;
+  std::map<uint32_t, std::pair<uint32_t, uint8_t>> reg_stack_ptr;
+  std::map<VA, std::pair<uint32_t, uint8_t>> mem_stack_ptr;
   uint8_t branch_tag = 0;
   bool writable_image_invalidated = false;
   bool stack_addr_escaped = false;
+  bool sym_stack_ptr_spilled = false;
   std::vector<CallFrame> call_stack;
 };
 
@@ -274,6 +283,7 @@ struct SymVal {
   uint16_t partial_known_mask = 0;
   std::array<uint8_t, 16> partial_bytes{};
   std::optional<VA> iat_slot_va = std::nullopt;
+  bool is_stack_ptr = false;
 };
 
 /// Result of sound stack-aliasing and range-narrowing analysis for a symbolic store address.
@@ -299,7 +309,8 @@ bool may_alias_local_stack(llvm::Value* addr_ir, const ConcolicState& st, VA sta
 /// of width `store_size` at `addr_sv` may overwrite.
 StackStoreTarget analyze_stack_store_target(const SymVal& addr_sv, uint32_t store_size, const ConcolicState& st,
                                             VA stack_base, VA stack_top, VA stack_arena_end,
-                                            const llvm::AllocaInst* regs_alloca, const llvm::DataLayout& dl);
+                                            const llvm::AllocaInst* regs_alloca, const llvm::DataLayout& dl,
+                                            const llvm::AllocaInst* stack_alloca = nullptr);
 
 struct StateJoinContext {
   const OverlayMap& overlay;
@@ -314,12 +325,6 @@ struct StateJoinContext {
 /// correlated `TwoVal` entries, IAT slot provenance, stack-pointer taint, and invalidation flags.
 void join_concolic_states(ConcolicState& dst, const ConcolicState& src, const StateJoinContext& jctx,
                           bool merge_branch_tag = false);
-
-/// Returns a per-arena mask indicating which arenas need Round-1 anchoring because
-/// `fn` contains dynamic `addrspace(1)` accesses (stores only when `stores_only` is true)
-/// alongside constant integer operands near `[arena.base_va - 0x1000, arena.base_va + arena.size)`.
-std::vector<bool> find_arenas_needing_anchor(const llvm::Function& fn, const std::vector<MemoryArenaSpec>& arenas,
-                                             uint32_t ptr_bits, bool stores_only);
 
 struct ResolvedCallPlan {
   llvm::Type* ret_ty = nullptr;

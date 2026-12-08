@@ -70,9 +70,6 @@ inline constexpr llvm::StringLiteral kX86Prefix("karyo.x86.");
 
 inline constexpr llvm::StringLiteral kSymVaPrefix("__karyo_va_");
 inline constexpr llvm::StringLiteral kSymIatPrefix("__karyo_iat_");
-inline constexpr llvm::StringLiteral kSymExtStackWrite("__karyo_ext_stack_write");
-inline constexpr llvm::StringLiteral kSymExtStackRead("__karyo_ext_stack_read");
-inline constexpr llvm::StringLiteral kSymKeepSubbuf("__karyo_keep_subbuf");
 inline constexpr llvm::StringLiteral kSymKeepArena("__karyo_keep_arena");
 inline constexpr llvm::StringLiteral kSymKeepCloneArena("__karyo_keep_clone_arena");
 inline constexpr llvm::StringLiteral kSymRspProbe("__karyo_rsp_probe");

@@ -49,6 +49,11 @@ llvm::Value* ExplorerSession::load_reg_arg(const ExecStep& s, const char* rname,
   if (it == reg_by_name_.end()) return llvm::ConstantInt::get(iptr_ty, 0);
   auto [off, sz] = it->second;
   if (s.st.reg_known.known(off, sz)) {
+    uint64_t val = load_le_apint(s.st.regs.data() + off, sz).getZExtValue();
+    if (opts_.fresh_stack && sz == ptr_bytes_ && has_exact_stack_ptr(s.st.reg_stack_ptr, off, sz) &&
+        is_local_stack_va(val)) {
+      return emit_stack_va_ir(val, sz * 8, ir);
+    }
     return llvm::ConstantInt::get(*ctx_, load_le_apint(s.st.regs.data() + off, sz));
   }
   auto cit = s.reg_ssa_cache.find(off);
@@ -59,7 +64,7 @@ llvm::Value* ExplorerSession::load_reg_arg(const ExecStep& s, const char* rname,
 }
 
 llvm::Value* ExplorerSession::load_stack_arg(const ExecStep& s, VA sp_at_call, uint64_t slot_off,
-                                             std::vector<VA>& ptr_args, std::vector<VA>* stack_ptr_args,
+                                             std::vector<VA>& ptr_args, bool* escaped_stack_arg,
                                              llvm::IRBuilder<>& ir) {
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   VA slot_va = sp_at_call + slot_off;
@@ -67,8 +72,9 @@ llvm::Value* ExplorerSession::load_stack_arg(const ExecStep& s, VA sp_at_call, u
   if (sp_at_call && read_concrete_mem(slot_va, ptr_bytes_, s.st, sv)) {
     uint64_t u = sv.getZExtValue();
     ptr_args.push_back(u);
-    if (stack_ptr_args && u >= opts_.stack_base && u >= sp_at_call && u < opts_.stack_top) {
-      stack_ptr_args->push_back(u);
+    if (opts_.fresh_stack && has_exact_stack_ptr(s.st.mem_stack_ptr, slot_va, ptr_bytes_) && is_local_stack_va(u)) {
+      if (escaped_stack_arg) *escaped_stack_arg = true;
+      return emit_stack_va_ir(u, ptr_bits_, ir);
     }
     return llvm::ConstantInt::get(iptr_ty, u);
   }
@@ -100,6 +106,7 @@ void ExplorerSession::clobber_volatile_regs(ExecStep& s, const std::vector<std::
     auto [off, sz] = it->second;
     erase_overlapping_twoval(s.st.reg_twoval, off, sz);
     erase_overlapping_range(s.st.reg_iat_slot, off, sz);
+    erase_overlapping_range(s.st.reg_stack_ptr, off, sz);
     s.st.reg_known.mark(off, sz, false);
     invalidate_reg_cache(s, off, sz);
     if (sz > 0 && sz <= 16) {
@@ -123,8 +130,7 @@ void ExplorerSession::clobber_volatile_regs(ExecStep& s, const std::vector<std::
     mark_sym_reg(fl);
 }
 
-void ExplorerSession::emit_arena_clobber_stores(int aidx, VA lo, VA hi, llvm::IRBuilder<>& ir,
-                                                const std::vector<VA>* skip_slots) {
+void ExplorerSession::emit_arena_clobber_stores(int aidx, VA lo, VA hi, llvm::IRBuilder<>& ir) {
   if (aidx < 0 || lo >= hi) return;
   llvm::AllocaInst* ai = live_arena_alloca(static_cast<size_t>(aidx));
   if (!ai) return;
@@ -135,30 +141,8 @@ void ExplorerSession::emit_arena_clobber_stores(int aidx, VA lo, VA hi, llvm::IR
   VA end_va = std::min<VA>(hi, arena_end);
   if (start_va >= end_va) return;
 
-  // Build maximal contiguous sub-spans of [start_va, end_va) excluding any synced stack slots.
-  std::vector<std::pair<VA, VA>> skips;
-  if (skip_slots && !skip_slots->empty()) {
-    skips.reserve(skip_slots->size());
-    for (VA sva : *skip_slots) {
-      VA slo = std::max<VA>(sva, start_va);
-      VA shi = std::min<VA>(sva + ptr_bytes_, end_va);
-      if (slo < shi) skips.emplace_back(slo, shi);
-    }
-    std::sort(skips.begin(), skips.end());
-  }
-
-  auto emit_span = [&](VA slo, VA shi) {
-    if (slo >= shi) return;
-    auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), ai, ir.getInt64(slo - arena_base));
-    ir.CreateCall(clob_fn, {gep, ir.getInt64(shi - slo)});
-  };
-
-  VA cur = start_va;
-  for (const auto& [slo, shi] : skips) {
-    if (slo > cur) emit_span(cur, slo);
-    if (shi > cur) cur = shi;
-  }
-  if (cur < end_va) emit_span(cur, end_va);
+  auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), ai, ir.getInt64(start_va - arena_base));
+  ir.CreateCall(clob_fn, {gep, ir.getInt64(end_va - start_va)});
 }
 
 // An external call can write through any pointer argument. Mark the reachable data as
@@ -166,7 +150,7 @@ void ExplorerSession::emit_arena_clobber_stores(int aidx, VA lo, VA hi, llvm::IR
 // stepping nor LLVM SROA/GVN fold stale pre-call values. Without an object size, use a
 // bounded window inside the containing arena/section.
 void ExplorerSession::clobber_pointer_memory(ConcolicState& st, const std::vector<VA>& args, llvm::IRBuilder<>& ir,
-                                             const std::vector<VA>* synced_slots) {
+                                             bool skip_stack_clobber_range) {
   const uint64_t rsp = read_reg_u64(st, sp_reg_name_).value_or(0);
   for (VA p : args) {
     if (p == 0 || p == opts_.sentinel_va) continue;
@@ -193,79 +177,13 @@ void ExplorerSession::clobber_pointer_memory(ConcolicState& st, const std::vecto
     if (lo >= hi) continue;
     erase_overlapping_twoval(st.mem_twoval, lo, static_cast<uint32_t>(std::min<uint64_t>(hi - lo, 0xFFFFFFFFULL)));
     erase_overlapping_range(st.mem_iat_slot, lo, static_cast<uint32_t>(std::min<uint64_t>(hi - lo, 0xFFFFFFFFULL)));
+    erase_overlapping_range(st.mem_stack_ptr, lo, static_cast<uint32_t>(std::min<uint64_t>(hi - lo, 0xFFFFFFFFULL)));
     for (uint64_t b = lo; b < hi; ++b) {
       st.mem_ov.set(b, SymMemOverlay::kDirtySym);
     }
-    if (aidx >= 0) {
-      emit_arena_clobber_stores(aidx, lo, hi, ir, (aidx == stack_alloca_idx_) ? synced_slots : nullptr);
+    if (aidx >= 0 && !(skip_stack_clobber_range && aidx == stack_alloca_idx_)) {
+      emit_arena_clobber_stores(aidx, lo, hi, ir);
     }
-  }
-}
-
-std::vector<VA> ExplorerSession::collect_stack_sync_slots(const ConcolicState& st, const std::vector<VA>& ptr_args,
-                                                          VA rsp_at_call) const {
-  std::vector<VA> slots;
-  if (!opts_.fresh_stack || stack_alloca_idx_ < 0 || opts_.call_boundary.stack_out_param_sync_bytes == 0) {
-    return slots;
-  }
-  if (rsp_at_call == 0) return slots;
-  for (VA base_va : ptr_args) {
-    if (base_va < opts_.stack_base || base_va < rsp_at_call || base_va >= opts_.stack_top) {
-      continue;
-    }
-    for (uint64_t off = 0; off < opts_.call_boundary.stack_out_param_sync_bytes; off += ptr_bytes_) {
-      VA slot_va = base_va + off;
-      if (slot_va + ptr_bytes_ > opts_.stack_top) break;
-      llvm::APInt cur_v;
-      if (read_concrete_mem(slot_va, ptr_bytes_, st, cur_v)) {
-        uint64_t cv = cur_v.getZExtValue();
-        bool looks_like_code_or_ctx = (cv == opts_.sentinel_va) || (cv >= image_lo_ && cv < image_hi_) ||
-                                      (find_arena_index(cv, 1) >= 0 && find_arena_index(cv, 1) != stack_alloca_idx_);
-        if (looks_like_code_or_ctx) break;
-      }
-      if (std::find(slots.begin(), slots.end(), slot_va) == slots.end()) {
-        slots.push_back(slot_va);
-      }
-    }
-  }
-  return slots;
-}
-
-void ExplorerSession::flush_stack_sync_slots(const ConcolicState& st, const std::vector<VA>& slots,
-                                             llvm::IRBuilder<>& ir) {
-  if (slots.empty() || stack_alloca_idx_ < 0) return;
-  auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
-  auto* fn_ty = llvm::FunctionType::get(ir.getVoidTy(), {iptr_ty, iptr_ty}, false);
-  auto wr_fn = mod_->getOrInsertFunction(intrinsics::kSymExtStackWrite, fn_ty);
-
-  for (VA sva : slots) {
-    if (!st.mem_ov.has_dirty_in_range(sva, ptr_bytes_)) continue;
-    uint64_t rel = sva - arenas_[stack_alloca_idx_].base_va;
-    auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[stack_alloca_idx_], ir.getInt64(rel));
-    auto* cur_v = ir.CreateLoad(iptr_ty, gep);
-    ir.CreateCall(wr_fn, {llvm::ConstantInt::get(iptr_ty, sva), cur_v});
-  }
-}
-
-void ExplorerSession::reload_stack_sync_slots(ConcolicState& st, const std::vector<VA>& slots, llvm::IRBuilder<>& ir) {
-  if (slots.empty() || stack_alloca_idx_ < 0) return;
-  auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
-  auto* fn_ty = llvm::FunctionType::get(iptr_ty, {iptr_ty}, false);
-  auto rd_fn = mod_->getOrInsertFunction(intrinsics::kSymExtStackRead, fn_ty);
-  if (auto* fdecl = llvm::dyn_cast<llvm::Function>(rd_fn.getCallee())) {
-    fdecl->setOnlyReadsMemory();
-    fdecl->setDoesNotThrow();
-    fdecl->setWillReturn();
-  }
-
-  for (VA sva : slots) {
-    for (uint32_t b = 0; b < ptr_bytes_; ++b) {
-      st.mem_ov.set(sva + b, SymMemOverlay::kCleanSym);
-    }
-    auto* opaque = ir.CreateCall(rd_fn, {llvm::ConstantInt::get(iptr_ty, sva)});
-    uint64_t rel = sva - arenas_[stack_alloca_idx_].base_va;
-    auto* gep = ir.CreateInBoundsGEP(ir.getInt8Ty(), arena_allocas_[stack_alloca_idx_], ir.getInt64(rel));
-    ir.CreateStore(opaque, gep);
   }
 }
 
@@ -596,11 +514,22 @@ void ExplorerSession::pop_and_continue_after_call(ExecStep& s, const NodeKey& nk
     VA ret_addr = ret_ap.getZExtValue();
     uint64_t new_sp = *sp_opt + ptr_bytes_ + extra_pop;
     auto [sp_off, sp_sz] = reg_by_name_.at(sp_reg_name_);
+    const bool was_stk = opts_.fresh_stack && has_exact_stack_ptr(s.st.reg_stack_ptr, sp_off, sp_sz);
     store_le_apint(s.st.regs.data() + sp_off, llvm::APInt(sp_sz * 8, new_sp), sp_sz);
     s.st.reg_known.mark(sp_off, sp_sz, true);
+    erase_overlapping_range(s.st.reg_stack_ptr, sp_off, sp_sz);
+    const bool new_is_stk = was_stk && is_local_stack_va(new_sp);
+    if (new_is_stk) {
+      s.st.reg_stack_ptr[sp_off] = {sp_sz, 1};
+    }
+    if (opts_.fresh_stack) {
+      s.st.reg_stack_taint.mark(sp_off, sp_sz, new_is_stk);
+      if (new_is_stk) s.block_stack_taint.mark(sp_off, sp_sz, true);
+    }
     invalidate_reg_cache(s, sp_off, sp_sz);
-    ir.CreateStore(llvm::ConstantInt::get(iptr_ty, new_sp),
-                   ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(sp_off)));
+    llvm::Value* sp_ir = new_is_stk ? emit_stack_va_ir(new_sp, sp_sz * 8, ir) : llvm::ConstantInt::get(iptr_ty, new_sp);
+    s.reg_ssa_cache[sp_off] = {sp_sz, sp_ir};
+    ir.CreateStore(sp_ir, ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(sp_off)));
     if (ret_addr == opts_.sentinel_va) {
       ++rep_.vm_exits;
       ir.CreateRet(call_res);
@@ -611,12 +540,22 @@ void ExplorerSession::pop_and_continue_after_call(ExecStep& s, const NodeKey& nk
     // Syntactic `call` whose `[SP]` return address was lost due to symbolic/widened SP:
     // advance SP by `ptr_bytes_ + extra_pop` and resume at the fallthrough VA instead of truncating with `ret`.
     auto [sp_off, sp_sz] = reg_by_name_.at(sp_reg_name_);
+    const bool was_stk = opts_.fresh_stack && has_exact_stack_ptr(s.st.reg_stack_ptr, sp_off, sp_sz);
     llvm::Value* sp_val = load_reg_arg(s, sp_reg_name_.c_str(), ir);
     llvm::Value* new_sp_ir = ir.CreateAdd(sp_val, llvm::ConstantInt::get(iptr_ty, ptr_bytes_ + extra_pop));
+    erase_overlapping_range(s.st.reg_stack_ptr, sp_off, sp_sz);
     if (sp_opt) {
       uint64_t new_sp = *sp_opt + ptr_bytes_ + extra_pop;
       store_le_apint(s.st.regs.data() + sp_off, llvm::APInt(sp_sz * 8, new_sp), sp_sz);
       s.st.reg_known.mark(sp_off, sp_sz, true);
+      const bool new_is_stk = was_stk && is_local_stack_va(new_sp);
+      if (new_is_stk) {
+        s.st.reg_stack_ptr[sp_off] = {sp_sz, 1};
+      }
+      if (opts_.fresh_stack) {
+        s.st.reg_stack_taint.mark(sp_off, sp_sz, new_is_stk);
+        if (new_is_stk) s.block_stack_taint.mark(sp_off, sp_sz, true);
+      }
     } else {
       s.st.reg_known.mark(sp_off, sp_sz, false);
     }
@@ -756,30 +695,29 @@ ExplorerSession::MarshaledCallArgs ExplorerSession::marshal_call_args(ExecStep& 
       out.ir_args.push_back(av);
       if (auto cv = read_reg_u64(s.st, reg_arg)) {
         out.ptr_args.push_back(*cv);
-        if (is_local_stack_va(*cv)) s.st.stack_addr_escaped = true;
-        if (*cv >= opts_.stack_base && *cv >= sp_at_call && *cv < opts_.stack_top) {
-          out.sync_slots.push_back(*cv);
+        auto it_reg = reg_by_name_.find(reg_arg);
+        if (opts_.fresh_stack && it_reg != reg_by_name_.end() &&
+            has_exact_stack_ptr(s.st.reg_stack_ptr, it_reg->second.first, it_reg->second.second) &&
+            is_local_stack_va(*cv)) {
+          out.escaped_stack_arg = true;
+          s.st.stack_addr_escaped = true;
         }
       } else if (opts_.fresh_stack && may_alias_local_stack(av, s)) {
+        out.escaped_stack_arg = true;
         s.st.stack_addr_escaped = true;
       }
     } else {
       uint64_t slot_off = (arch_ == Arch::X86_64)
                               ? (0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL)
                               : (0x04ULL + static_cast<uint64_t>(a - plan.x86_reg_arg_count) * 4ULL);
-      llvm::Value* av = load_stack_arg(s, sp_at_call, slot_off, out.ptr_args, &out.sync_slots, ir);
+      llvm::Value* av = load_stack_arg(s, sp_at_call, slot_off, out.ptr_args, &out.escaped_stack_arg, ir);
       out.ir_args.push_back(av);
-      if (opts_.fresh_stack && !s.st.stack_addr_escaped && may_alias_local_stack(av, s)) {
+      if (opts_.fresh_stack && may_alias_local_stack(av, s)) {
+        out.escaped_stack_arg = true;
         s.st.stack_addr_escaped = true;
       }
     }
   }
-  for (VA p : out.ptr_args) {
-    if (is_local_stack_va(p)) s.st.stack_addr_escaped = true;
-  }
-
-  out.sync_slots = collect_stack_sync_slots(s.st, out.sync_slots, sp_at_call);
-  flush_stack_sync_slots(s.st, out.sync_slots, ir);
   return out;
 }
 
@@ -821,14 +759,13 @@ void ExplorerSession::emit_external_call(ExecStep& s, const CallEffect& eff, con
     return;
   }
 
-  clobber_pointer_memory(s.st, marshaled.ptr_args, ir, &marshaled.sync_slots);
+  clobber_pointer_memory(s.st, marshaled.ptr_args, ir, marshaled.escaped_stack_arg);
   s.mem_ssa_cache.clear();
   apply_call_effect_clobbers(s, eff, ir);
   clobber_volatile_regs(s, eff.preserved_regs, ir);
 
   llvm::Value* ret_lo = record_call_return_regs(s, res, ir);
 
-  reload_stack_sync_slots(s.st, marshaled.sync_slots, ir);
   s.st.branch_tag = 0;
   pop_and_continue_after_call(s, nk, ret_lo, plan.stdcall_pop, ir, is_call);
 }
@@ -841,6 +778,7 @@ void ExplorerSession::apply_call_effect_clobbers(ExecStep& s, const CallEffect& 
     if (csz == 0) continue;
     erase_overlapping_twoval(s.st.mem_twoval, cva, static_cast<uint32_t>(std::min<uint64_t>(csz, 0xFFFFFFFFULL)));
     erase_overlapping_range(s.st.mem_iat_slot, cva, static_cast<uint32_t>(std::min<uint64_t>(csz, 0xFFFFFFFFULL)));
+    erase_overlapping_range(s.st.mem_stack_ptr, cva, static_cast<uint32_t>(std::min<uint64_t>(csz, 0xFFFFFFFFULL)));
     for (uint64_t b = 0; b < csz; ++b) {
       s.st.mem_ov.set(cva + b, SymMemOverlay::kDirtySym);
     }
@@ -864,6 +802,7 @@ llvm::Value* ExplorerSession::record_call_return_regs(ExecStep& s, llvm::Value* 
     auto [off, sz] = rit->second;
     erase_overlapping_twoval(s.st.reg_twoval, off, sz);
     erase_overlapping_range(s.st.reg_iat_slot, off, sz);
+    erase_overlapping_range(s.st.reg_stack_ptr, off, sz);
     s.st.reg_known.mark(off, sz, false);
     if (opts_.fresh_stack) s.st.reg_stack_taint.mark(off, sz, false);
   };
@@ -924,7 +863,7 @@ void ExplorerSession::emit_indirect_call(ExecStep& s, llvm::Value* target_val, i
     indirect_sites_[bname] = std::move(tsite);
   }
 
-  clobber_pointer_memory(s.st, marshaled.ptr_args, ir, &marshaled.sync_slots);
+  clobber_pointer_memory(s.st, marshaled.ptr_args, ir, marshaled.escaped_stack_arg);
   s.mem_ssa_cache.clear();
   if (eff_override) {
     apply_call_effect_clobbers(s, *eff_override, ir);
@@ -933,7 +872,6 @@ void ExplorerSession::emit_indirect_call(ExecStep& s, llvm::Value* target_val, i
 
   llvm::Value* ret_lo = record_call_return_regs(s, res, ir);
 
-  reload_stack_sync_slots(s.st, marshaled.sync_slots, ir);
   s.st.branch_tag = 0;
   pop_and_continue_after_call(s, nk, ret_lo, plan.stdcall_pop, ir, is_call);
 }

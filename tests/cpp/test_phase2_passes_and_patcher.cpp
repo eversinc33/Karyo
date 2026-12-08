@@ -1133,8 +1133,20 @@ entry:
   auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
   ASSERT_NE(mod, nullptr);
 
+  // (a) Fail-closed default (`assume_isolated=false`): because unpromoted volatile/atomic/unbounded
+  // stores exist that may alias the arena, default `promote_memory_arena` aborts promotion.
+  {
+    auto mod_default = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_default, nullptr);
+    EXPECT_EQ(karyo::passes::promote_memory_arena(mod_default->module(), mod_default->arch(), kArenaBase, 0x1000,
+                                                  "test_arena", /*zero_init=*/false),
+              0u);
+  }
+
+  // (b) Explicit `assume_isolated=true`: skips volatile/atomic/unbounded accesses cleanly while
+  // promoting only bounded dynamic + normal accesses (4).
   uint32_t promoted = karyo::passes::promote_memory_arena(mod->module(), mod->arch(), kArenaBase, 0x1000, "test_arena",
-                                                          /*zero_init=*/false);
+                                                          /*zero_init=*/false, /*assume_isolated=*/true);
   std::string out_ir = mod->to_ir_string();
   std::string err;
   EXPECT_TRUE(mod->verify(&err)) << err << "\n" << out_ir;
@@ -2703,4 +2715,189 @@ f:
   EXPECT_NO_THROW(lm2->run_passes("function(mem2reg,instcombine,dce)"));
   EXPECT_NO_THROW(lm2->run_passes("cobra_mba<verify_z3=0;max_vars=4>"));
   EXPECT_THROW(lm2->run_passes("instcombine;dce=1"), std::runtime_error);
+}
+
+TEST(Phase2PassesTest, Phase3Soundness_LocalizeStackFrameDoesNotHijackNumericConstant) {
+  const std::string ir = R"(
+define i32 @hash(i32 %x) {
+entry:
+  %h = xor i32 %x, 1572864
+  ret i32 %h
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 1048576, i64 2097152, i64 0, i64 0, !""}
+)";
+  auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86, 0x00401000ULL);
+  ASSERT_NE(lm, nullptr);
+  uint32_t changes = karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86);
+  std::string out = lm->to_ir_string();
+  EXPECT_EQ(changes, 0u) << out;
+  EXPECT_EQ(out.find("alloca"), std::string::npos) << out;
+  EXPECT_EQ(out.find("ptrtoint"), std::string::npos) << out;
+  EXPECT_NE(out.find("xor i32 %x, 1572864"), std::string::npos) << out;
+}
+
+TEST(Phase2PassesTest, Phase3Soundness_LocalizeStackFramePreservesClobberRangeBeforePostCallEscape) {
+  const std::string ir = R"(
+declare void @foo()
+declare void @bar(ptr)
+declare void @karyo.intrinsic.clobber_range(ptr, i64)
+
+define i64 @clobber_drop_bug() {
+entry:
+  %karyo_local_frame = alloca [256 x i8], align 16
+  store i64 42, ptr %karyo_local_frame, align 8
+  call void @foo()
+  call void @karyo.intrinsic.clobber_range(ptr %karyo_local_frame, i64 8)
+  %v = load i64, ptr %karyo_local_frame, align 8
+  call void @bar(ptr %karyo_local_frame)
+  ret i64 %v
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 87960930156544, i64 87960930222080, i64 87960930156544, i64 87960930156800, !"karyo_local_frame"}
+)";
+  auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm, nullptr);
+  karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64);
+  std::string mid = lm->to_ir_string();
+  EXPECT_NE(mid.find("karyo.intrinsic.clobber_range"), std::string::npos) << mid;
+  lm->run_passes("default<O3>");
+  std::string out = lm->to_ir_string();
+  EXPECT_EQ(out.find("ret i64 42"), std::string::npos) << out;
+}
+
+TEST(Phase2PassesTest, Phase3Soundness_PromoteStackFailsClosedOnUnboundedSubAndCallerFrameStore) {
+  // (a) Unbounded sub from local stack pointer must not bypass skipped_unbounded into %karyo_stack.
+  {
+    const std::string ir = R"(
+define i64 @stack_escape_bug(i64 %delta) {
+entry:
+  %karyo_stack = alloca [65536 x i8], align 16
+  %sp_base = getelementptr inbounds i8, ptr %karyo_stack, i64 61440
+  %sp = ptrtoint ptr %sp_base to i64
+  %caller_arg_p = add i64 %sp, 8
+  %p1 = inttoptr i64 %caller_arg_p to ptr addrspace(1)
+  %a = load i64, ptr addrspace(1) %p1, align 8
+
+  %local_sp = add i64 %sp, -40
+  %dyn = sub i64 %local_sp, %delta
+  %p2 = inttoptr i64 %dyn to ptr addrspace(1)
+  store i64 999, ptr addrspace(1) %p2, align 8
+
+  %b = load i64, ptr addrspace(1) %p1, align 8
+  %sum = add i64 %a, %b
+  ret i64 %sum
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::promote_stack(lm->module(), karyo::Arch::X86_64);
+    std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("store i64 999, ptr addrspace(1)"), std::string::npos) << out;
+  }
+
+  // (b) Write to caller stack frame ([entry_rsp + 0x28]) without prior local load must NOT vanish into %karyo_stack.
+  {
+    const std::string ir = R"(
+define void @write_caller_arg(i64 %v) {
+entry:
+  %karyo_stack = alloca [65536 x i8], align 16
+  %sp_base = getelementptr inbounds i8, ptr %karyo_stack, i64 61440
+  %sp = ptrtoint ptr %sp_base to i64
+  %arg_va = add i64 %sp, 40
+  %arg_p = inttoptr i64 %arg_va to ptr addrspace(1)
+  store i64 %v, ptr addrspace(1) %arg_p, align 8
+  ret void
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::promote_stack(lm->module(), karyo::Arch::X86_64);
+    lm->run_passes("function(sroa,dse,adce)");
+    std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("entry:\n  ret void"), std::string::npos) << out;
+  }
+}
+
+TEST(Phase2PassesTest, Phase3Soundness_PromoteMemoryArenaFailsClosedOnAliasingAndPreservesWidths) {
+  // (a) Unpromoted dynamic store targeting arena must abort arena promotion for the function.
+  {
+    const std::string ir = R"(
+define i32 @arena_split_bug(i64 %idx) {
+entry:
+  store i32 1, ptr addrspace(1) inttoptr (i64 7340032 to ptr addrspace(1)), align 4
+  %p = add i64 7340032, %idx
+  %ptr = inttoptr i64 %p to ptr addrspace(1)
+  store i32 2, ptr addrspace(1) %ptr, align 4
+  %v = load i32, ptr addrspace(1) inttoptr (i64 7340032 to ptr addrspace(1)), align 4
+  ret i32 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    uint32_t promoted = karyo::passes::promote_memory_arena(lm->module(), karyo::Arch::X86_64, 0x700000ULL, 0x1000,
+                                                            "test_arena", false);
+    EXPECT_EQ(promoted, 0u) << lm->to_ir_string();
+  }
+
+  // (b) Default `promote_memory_arena` must also abort when unknown `addrspace(1)` pointer stores exist.
+  {
+    const std::string ir = R"(
+define i32 @arena_unknown_store_bug(ptr addrspace(1) %unk) {
+entry:
+  store i32 1, ptr addrspace(1) inttoptr (i64 7340032 to ptr addrspace(1)), align 4
+  store i32 2, ptr addrspace(1) %unk, align 4
+  %v = load i32, ptr addrspace(1) inttoptr (i64 7340032 to ptr addrspace(1)), align 4
+  ret i32 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    uint32_t promoted = karyo::passes::promote_memory_arena(lm->module(), karyo::Arch::X86_64, 0x700000ULL, 0x1000,
+                                                            "test_arena", false);
+    EXPECT_EQ(promoted, 0u) << lm->to_ir_string();
+  }
+
+  // (c) x86 i16 dynamic offset must use unsigned zext matching compute_value_range64 (not sext negative OOB).
+  {
+    const std::string ir = R"(
+define i8 @arena_sext_oob(i1 %c) {
+entry:
+  %dyn = select i1 %c, i16 0, i16 -32768
+  %addr = add i16 4096, %dyn
+  %ptr = inttoptr i16 %addr to ptr addrspace(1)
+  %v = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(lm, nullptr);
+    uint32_t promoted =
+        karyo::passes::promote_memory_arena(lm->module(), karyo::Arch::X86, 0x1000ULL, 0x9000, "test_arena", false);
+    std::string out = lm->to_ir_string();
+    EXPECT_EQ(promoted, 1u) << out;
+    EXPECT_EQ(out.find("sext "), std::string::npos) << out;
+  }
+
+  // (d) Mixed select out-of-arena arm must widen narrow integer pointer base to i64 BEFORE adding GEP offset.
+  {
+    const std::string ir = R"(
+define i8 @select_narrow_gep(i1 %c, i32 %x) {
+entry:
+  %xp = inttoptr i32 %x to ptr addrspace(1)
+  %xg = getelementptr i8, ptr addrspace(1) %xp, i64 4
+  %ap = inttoptr i64 7340032 to ptr addrspace(1)
+  %sel = select i1 %c, ptr addrspace(1) %ap, ptr addrspace(1) %xg
+  %v = load i8, ptr addrspace(1) %sel, align 1
+  ret i8 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::promote_memory_arena(lm->module(), karyo::Arch::X86_64, 0x700000ULL, 0x1000, "test_arena", false);
+    std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("zext i32 %x to i64"), std::string::npos) << out;
+  }
 }

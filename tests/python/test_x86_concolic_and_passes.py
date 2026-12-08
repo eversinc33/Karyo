@@ -35,7 +35,7 @@ def test_localize_stack_frame_reuses_compacted_cstack_frame(tmp_path: Path) -> N
     #   mov [esi], cl
     #   inc esi
     #   dec ecx
-    #   jnz .loop                   ; pointer-induction loop -> triggers compact_dynamic_stack_arena -> %karyo_cstack_frame
+    #   jnz .loop                   ; pointer-induction loop -> triggers partition_and_compact_stack_arena -> %karyo_cstack_frame
     #   lea eax, [esp+0x10]
     #   push eax
     #   call 0x401100               ; external call taking &[esp+0x10] -> triggers localize_stack_frame
@@ -616,7 +616,7 @@ def test_summarize_function_follows_tail_jmp_for_stdcall_pop(tmp_path: Path) -> 
 
 
 def test_attach_dynamic_arena_handles_negative_base_bias(tmp_path: Path) -> None:
-    """attach_dynamic_accesses_to_arenas must attach `add %idx, (lo - K)` when `%idx >= K` provably lands in arena."""
+    """promote_memory_arena / provenance attachment must handle `add %idx, (lo - K)` when `%idx >= K` provably lands in arena."""
     # Arena is [0x403030, 0x403070) (64 bytes).
     # Function computes a shifted dynamic index across a branch so InstCombine keeps
     # `add %scaled_idx, 0x403000` (base = lo - 48, negative bias K = 48) while `%scaled_idx >= 48`:

@@ -838,8 +838,15 @@ class LiftedIR:
             self._sync_workspace()
         return count
 
-    def promote_memory_arena(self, base_va: int, size: int, name: str = "karyo_arena", zero_init: bool = False) -> int:
-        count = int(_native.module_promote_memory_arena(self._handle, base_va, size, name, zero_init))
+    def promote_memory_arena(
+        self,
+        base_va: int,
+        size: int,
+        name: str = "karyo_arena",
+        zero_init: bool = False,
+        assume_isolated: bool = False,
+    ) -> int:
+        count = int(_native.module_promote_memory_arena(self._handle, base_va, size, name, zero_init, assume_isolated))
         if count > 0:
             self._sync_workspace()
         return count

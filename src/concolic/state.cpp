@@ -532,6 +532,13 @@ bool may_alias_local_stack(llvm::Value* addr_ir, const ConcolicState& st, VA sta
         continue;
       }
       if (st.stack_addr_escaped) return true;
+      if (st.sym_stack_ptr_spilled) {
+        llvm::Value* ubase = ptr->stripPointerCastsAndAliases();
+        while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ubase)) {
+          ubase = gep->getPointerOperand()->stripPointerCastsAndAliases();
+        }
+        if (llvm::isa<llvm::AllocaInst>(ubase) && ubase != regs_alloca) return true;
+      }
       continue;
     }
     if (llvm::isa<llvm::CallBase>(v)) {
@@ -562,11 +569,28 @@ bool try_compute_small_unsigned_bounds(llvm::Value* v, const llvm::DataLayout& d
 // (with out_lo > out_hi meaning the expression provably does not touch the stack).
 bool try_narrow_stack_addr(llvm::Value* v, uint32_t store_size, const ConcolicState& st, VA stack_base,
                            VA stack_arena_end, const llvm::AllocaInst* regs_alloca, const llvm::DataLayout& dl,
-                           VA& out_lo, VA& out_hi, int depth) {
+                           const llvm::AllocaInst* stack_alloca, VA& out_lo, VA& out_hi, int depth) {
   if (!v || depth > 10 || !v->getType()->isIntegerTy()) return false;
   unsigned bw = v->getType()->getIntegerBitWidth();
   if (bw == 0 || bw > 64) return false;
   const uint64_t bw_max = (bw == 64) ? std::numeric_limits<VA>::max() : ((1ULL << bw) - 1ULL);
+  if (stack_alloca) {
+    if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v)) {
+      llvm::APInt ap_off(dl.getIndexTypeSizeInBits(pti->getPointerOperandType()), 0);
+      llvm::Value* base = pti->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, ap_off, true);
+      if (base == stack_alloca) {
+        int64_t rel = ap_off.getSExtValue();
+        if (rel >= 0 && static_cast<uint64_t>(rel) <= std::numeric_limits<VA>::max() - stack_base) {
+          VA va = stack_base + static_cast<uint64_t>(rel);
+          if (va <= bw_max - store_size) {
+            out_lo = va;
+            out_hi = va + store_size;
+            return true;
+          }
+        }
+      }
+    }
+  }
   if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
     VA va = ci->getZExtValue();
     if (va > bw_max - store_size) return false;
@@ -586,10 +610,10 @@ bool try_narrow_stack_addr(llvm::Value* v, uint32_t store_size, const ConcolicSt
   }
   if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
     VA tlo = 1, thi = 0, flo = 1, fhi = 0;
-    if (!try_narrow_stack_addr(sel->getTrueValue(), store_size, st, stack_base, stack_arena_end, regs_alloca, dl, tlo,
-                               thi, depth + 1) ||
-        !try_narrow_stack_addr(sel->getFalseValue(), store_size, st, stack_base, stack_arena_end, regs_alloca, dl, flo,
-                               fhi, depth + 1)) {
+    if (!try_narrow_stack_addr(sel->getTrueValue(), store_size, st, stack_base, stack_arena_end, regs_alloca, dl,
+                               stack_alloca, tlo, thi, depth + 1) ||
+        !try_narrow_stack_addr(sel->getFalseValue(), store_size, st, stack_base, stack_arena_end, regs_alloca, dl,
+                               stack_alloca, flo, fhi, depth + 1)) {
       return false;
     }
     bool t_empty = (tlo >= thi);
@@ -616,19 +640,20 @@ bool try_narrow_stack_addr(llvm::Value* v, uint32_t store_size, const ConcolicSt
     auto opc = bo->getOpcode();
     bool is_add_like = (opc == llvm::Instruction::Add) ||
                        (opc == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint());
+    const uint64_t max_const_disp = std::max<uint64_t>(kMaxBoundedOffset, stack_arena_end - stack_base);
     if (is_add_like) {
       auto try_base_plus_off = [&](llvm::Value* base_v, llvm::Value* off_v) -> bool {
         if (may_alias_local_stack(off_v, st, stack_base, stack_arena_end, regs_alloca, dl)) return false;
         VA blo = 1, bhi = 0;
-        if (!try_narrow_stack_addr(base_v, store_size, st, stack_base, stack_arena_end, regs_alloca, dl, blo, bhi,
-                                   depth + 1) ||
+        if (!try_narrow_stack_addr(base_v, store_size, st, stack_base, stack_arena_end, regs_alloca, dl, stack_alloca,
+                                   blo, bhi, depth + 1) ||
             blo >= bhi) {
           return false;
         }
         // Handle small signed constant displacement (e.g. `base - 16` encoded as `add base, -16`).
         if (auto* off_ci = llvm::dyn_cast<llvm::ConstantInt>(off_v); off_ci && off_ci->getBitWidth() <= 64) {
           int64_t delta = off_ci->getSExtValue();
-          if (delta >= -static_cast<int64_t>(kMaxBoundedOffset) && delta <= static_cast<int64_t>(kMaxBoundedOffset)) {
+          if (delta >= -static_cast<int64_t>(max_const_disp) && delta <= static_cast<int64_t>(max_const_disp)) {
             if (delta < 0) {
               uint64_t mag = static_cast<uint64_t>(-delta);
               if (blo < mag) return false;
@@ -660,8 +685,8 @@ bool try_narrow_stack_addr(llvm::Value* v, uint32_t store_size, const ConcolicSt
       llvm::Value* off_v = bo->getOperand(1);
       if (may_alias_local_stack(off_v, st, stack_base, stack_arena_end, regs_alloca, dl)) return false;
       VA blo = 1, bhi = 0;
-      if (!try_narrow_stack_addr(base_v, store_size, st, stack_base, stack_arena_end, regs_alloca, dl, blo, bhi,
-                                 depth + 1) ||
+      if (!try_narrow_stack_addr(base_v, store_size, st, stack_base, stack_arena_end, regs_alloca, dl, stack_alloca,
+                                 blo, bhi, depth + 1) ||
           blo >= bhi) {
         return false;
       }
@@ -680,7 +705,8 @@ bool try_narrow_stack_addr(llvm::Value* v, uint32_t store_size, const ConcolicSt
 
 StackStoreTarget analyze_stack_store_target(const SymVal& addr_sv, uint32_t store_size, const ConcolicState& st,
                                             VA stack_base, VA stack_top, VA stack_arena_end,
-                                            const llvm::AllocaInst* regs_alloca, const llvm::DataLayout& dl) {
+                                            const llvm::AllocaInst* regs_alloca, const llvm::DataLayout& dl,
+                                            const llvm::AllocaInst* stack_alloca) {
   (void)stack_top;
   StackStoreTarget res;
   if (stack_base >= stack_arena_end || store_size == 0) return res;
@@ -705,7 +731,8 @@ StackStoreTarget analyze_stack_store_target(const SymVal& addr_sv, uint32_t stor
 
   // 3. Sound structural narrowing (e.g. `select(c, heap, stack_slot)`, `base + (idx & mask)`).
   VA nlo = 1, nhi = 0;
-  if (try_narrow_stack_addr(addr_sv.ir, store_size, st, stack_base, stack_arena_end, regs_alloca, dl, nlo, nhi, 0)) {
+  if (try_narrow_stack_addr(addr_sv.ir, store_size, st, stack_base, stack_arena_end, regs_alloca, dl, stack_alloca, nlo,
+                            nhi, 0)) {
     if (nlo >= nhi) return res;
     VA clo = std::max(nlo, stack_base);
     VA chi = std::min(nhi, stack_arena_end);
@@ -875,8 +902,34 @@ void join_concolic_states(ConcolicState& dst, const ConcolicState& src, const St
       ++it;
     }
   }
+  for (auto it = dst.reg_stack_ptr.begin(); it != dst.reg_stack_ptr.end();) {
+    auto sit = src.reg_stack_ptr.find(it->first);
+    bool bytes_ok = dst.reg_known.known(it->first, it->second.first);
+    if (!bytes_ok || sit == src.reg_stack_ptr.end() || sit->second != it->second) {
+      it = dst.reg_stack_ptr.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = dst.mem_stack_ptr.begin(); it != dst.mem_stack_ptr.end();) {
+    auto sit = src.mem_stack_ptr.find(it->first);
+    bool bytes_ok = true;
+    for (uint32_t b = 0; b < it->second.first; ++b) {
+      int16_t v = dst.mem_ov.get(it->first + b);
+      if (v < 0) {
+        bytes_ok = false;
+        break;
+      }
+    }
+    if (!bytes_ok || sit == src.mem_stack_ptr.end() || sit->second != it->second) {
+      it = dst.mem_stack_ptr.erase(it);
+    } else {
+      ++it;
+    }
+  }
   dst.writable_image_invalidated = dst.writable_image_invalidated || src.writable_image_invalidated;
   dst.stack_addr_escaped = dst.stack_addr_escaped || src.stack_addr_escaped;
+  dst.sym_stack_ptr_spilled = dst.sym_stack_ptr_spilled || src.sym_stack_ptr_spilled;
   if (merge_branch_tag && dst.branch_tag != src.branch_tag) {
     dst.branch_tag = 0;
   }
@@ -888,53 +941,6 @@ void join_concolic_states(ConcolicState& dst, const ConcolicState& src, const St
     }
     dst.call_stack.resize(common);
   }
-}
-
-std::vector<bool> find_arenas_needing_anchor(const llvm::Function& fn, const std::vector<MemoryArenaSpec>& arenas,
-                                             uint32_t ptr_bits, bool stores_only) {
-  std::vector<bool> anchor_arena(arenas.size(), false);
-  if (arenas.empty()) return anchor_arena;
-
-  bool has_dyn_as1 = false;
-  for (const llvm::BasicBlock& bb : fn) {
-    for (const llvm::Instruction& inst : bb) {
-      if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-        if (st->getPointerAddressSpace() == kTargetAS && !llvm::isa<llvm::Constant>(st->getPointerOperand())) {
-          has_dyn_as1 = true;
-          break;
-        }
-      } else if (!stores_only) {
-        if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
-          if (ld->getPointerAddressSpace() == kTargetAS && !llvm::isa<llvm::Constant>(ld->getPointerOperand())) {
-            has_dyn_as1 = true;
-            break;
-          }
-        }
-      }
-    }
-    if (has_dyn_as1) break;
-  }
-  if (!has_dyn_as1) return anchor_arena;
-
-  for (const llvm::BasicBlock& bb : fn) {
-    for (const llvm::Instruction& inst : bb) {
-      for (const llvm::Value* op : inst.operands()) {
-        const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op);
-        if (!ci || ci->getBitWidth() != ptr_bits) continue;
-        VA va = ci->getZExtValue();
-        for (size_t i = 0; i < arenas.size(); ++i) {
-          if (anchor_arena[i] || arenas[i].size == 0) continue;
-          VA lo = arenas[i].base_va;
-          VA hi = lo + arenas[i].size;
-          VA neg_lo = (lo > 0x1000ULL) ? (lo - 0x1000ULL) : 0ULL;
-          if (va >= neg_lo && va < hi) {
-            anchor_arena[i] = true;
-          }
-        }
-      }
-    }
-  }
-  return anchor_arena;
 }
 
 llvm::Type* resolve_call_ret_ty(Arch arch, uint32_t ret_bits, llvm::LLVMContext& ctx, llvm::Type* iptr_ty) {

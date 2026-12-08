@@ -31,6 +31,39 @@ namespace karyo::passes {
 
 inline constexpr unsigned kLocalAS = 0;  // Promotable registers, stack allocas, VM context
 
+/// Lazily computes intra-function non-empty CFG reachability between instructions.
+class CfgReachabilityCache {
+ public:
+  const llvm::DenseSet<const llvm::BasicBlock*>& non_empty_reachable_bbs(const llvm::BasicBlock* start) {
+    auto it = cache_.find(start);
+    if (it != cache_.end()) return it->second;
+    llvm::DenseSet<const llvm::BasicBlock*> reach;
+    std::vector<const llvm::BasicBlock*> work;
+    for (const llvm::BasicBlock* succ : llvm::successors(start)) {
+      if (succ && reach.insert(succ).second) work.push_back(succ);
+    }
+    while (!work.empty()) {
+      const llvm::BasicBlock* cur = work.back();
+      work.pop_back();
+      for (const llvm::BasicBlock* succ : llvm::successors(cur)) {
+        if (succ && reach.insert(succ).second) work.push_back(succ);
+      }
+    }
+    return cache_.emplace(start, std::move(reach)).first->second;
+  }
+
+  bool can_reach_inst(const llvm::Instruction* src, const llvm::Instruction* dst) {
+    if (!src || !dst || !src->getParent() || !dst->getParent()) return false;
+    const llvm::BasicBlock* sbb = src->getParent();
+    const llvm::BasicBlock* dbb = dst->getParent();
+    if (sbb == dbb && src->comesBefore(dst)) return true;
+    return non_empty_reachable_bbs(sbb).contains(dbb);
+  }
+
+ private:
+  std::unordered_map<const llvm::BasicBlock*, llvm::DenseSet<const llvm::BasicBlock*>> cache_;
+};
+
 inline llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataLayout& dl, unsigned depth,
                                                       llvm::DenseSet<const llvm::Value*>* visiting = nullptr) {
   if (!v || !v->getType()->isIntegerTy()) return llvm::ConstantRange::getFull(64);
