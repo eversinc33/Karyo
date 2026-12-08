@@ -111,9 +111,14 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
   const uint64_t max_va = (ptr_bits_ == 32) ? uint64_t{0xFFFFFFFFULL} : UINT64_MAX;
   uint64_t total_frame_size = 0;
   uint64_t max_frame_align = 16;
+  bool uses_ret_addr = false;
   std::unordered_map<const llvm::AllocaInst*, uint64_t> alloca_offsets;
   for (const auto& BB : F) {
     for (const auto& I : BB) {
+      if (const auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(&I);
+          intr && intr->getIntrinsicID() == llvm::Intrinsic::addressofreturnaddress) {
+        uses_ret_addr = true;
+      }
       if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
         if (ai->getAllocatedType()->isScalableTy()) {
           mark_unsound("Scalable alloca type not supported in Z3Translator");
@@ -167,11 +172,29 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
       }
     }
   }
-  out.has_as0_ptr_arg = has_as0_ptr_arg;
+  const bool shares_caller_as0 = has_as0_ptr_arg || uses_ret_addr;
+  out.has_as0_ptr_arg = shares_caller_as0;
 
   const uint64_t frame_region_lo = uint64_t{1} << (ptr_bits_ - 1);
   const uint64_t frame_region_size = uint64_t{1} << (ptr_bits_ - 2);
   const uint64_t frame_region_hi = frame_region_lo + frame_region_size;
+  if (uses_ret_addr && !ret_addr_constrained_) {
+    ret_addr_constrained_ = true;
+    const uint64_t min_ra = 0x10000ULL;
+    const uint64_t max_ra = (ptr_bits_ == 32) ? 0xFFFF0000ULL : 0xFFFFFFFFFFFF0000ULL;  // KARYO-ALLOW: high guard limit
+    const uint64_t guard_sz = 0x10000ULL;
+    const uint64_t align_mask = ptr_bytes_ - 1;
+    init_constraints_.push_back(z3::uge(ret_addr_ptr_, ctx_.bv_val(min_ra, ptr_bits_)));
+    init_constraints_.push_back(z3::ule(ret_addr_ptr_, ctx_.bv_val(max_ra, ptr_bits_)));
+    init_constraints_.push_back((ret_addr_ptr_ & ctx_.bv_val(align_mask, ptr_bits_)) ==
+                                ctx_.bv_val(uint64_t{0}, ptr_bits_));
+    init_constraints_.push_back(
+        z3::ult(ret_addr_ptr_, ctx_.bv_val(static_cast<uint64_t>(frame_region_lo - guard_sz), ptr_bits_)) ||
+        z3::uge(ret_addr_ptr_, ctx_.bv_val(static_cast<uint64_t>(frame_region_hi), ptr_bits_)));
+    init_constraints_.push_back(
+        z3::ult(ret_addr_ptr_, ctx_.bv_val(static_cast<uint64_t>(kStatePtrVal - guard_sz), ptr_bits_)) ||
+        z3::uge(ret_addr_ptr_, ctx_.bv_val(static_cast<uint64_t>(kStatePtrVal + guard_sz), ptr_bits_)));
+  }
   z3::expr frame_base = ctx_.bv_const(("frame_base_" + std::to_string(tid)).c_str(), ptr_bits_);
   if (total_frame_size > 0) {
     if (total_frame_size > frame_region_size) {
@@ -188,9 +211,7 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
     }
   }
 
-  z3::expr local0 = has_as0_ptr_arg ? initial_caller_as0_
-                                    : ctx_.constant(("local_" + std::to_string(tid)).c_str(),
-                                                    ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
+  z3::expr local0 = initial_caller_as0_;
 
   auto write_array_le = [&](z3::expr arr, const z3::expr& addr, const z3::expr& val) -> z3::expr {
     unsigned bits = val.get_sort().bv_size();
@@ -701,7 +722,7 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
               }
             }
             if (intr->getIntrinsicID() == llvm::Intrinsic::addressofreturnaddress) {
-              st.env.insert_or_assign(&I, ctx_.bv_val(uint64_t{kSymRetAddrVal}, ptr_bits_));
+              st.env.insert_or_assign(&I, ret_addr_ptr_);
               continue;
             }
             active_st = &st;

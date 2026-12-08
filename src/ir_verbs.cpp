@@ -496,17 +496,6 @@ std::vector<IRBasicBlockInfo> LiftedModule::inspect_blocks() const {
       ++i_idx;
     }
 
-    if (!binfo.va.has_value() && binfo.name.rfind("bb_", 0) == 0 && binfo.name.size() > 3) {
-      try {
-        size_t pos = 0;
-        std::string hex = binfo.name.substr(3);
-        VA parsed = std::stoull(hex, &pos, 16);
-        if (pos == hex.size() && parsed >= 0x1000) {
-          binfo.va = parsed;
-        }
-      } catch (...) {}
-    }
-
     out.push_back(std::move(binfo));
     ++b_idx;
   }

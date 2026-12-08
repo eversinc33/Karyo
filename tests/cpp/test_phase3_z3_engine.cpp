@@ -3084,3 +3084,120 @@ f:
     EXPECT_EQ(karyo::Z3Engine::fold_opaque_predicates(mod->module(), mod->arch()), 1u);
   }
 }
+
+TEST(Phase3Z3Test, AddressOfReturnAddressIsSymbolicNotHardcoded) {
+  // Part A: returning addressofreturnaddress() vs hardcoded 0x7FFF0000 sentinel must not prove equivalent.
+  {
+    auto ma = karyo::LiftedModule::from_ir(R"(
+declare ptr @llvm.addressofreturnaddress()
+define i64 @f(i64 %x) {
+  %p = call ptr @llvm.addressofreturnaddress()
+  %v = ptrtoint ptr %p to i64
+  %r = add i64 %v, %x
+  ret i64 %r
+}
+)",
+                                           karyo::Arch::X86_64);
+    auto mb = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i64 %x) {
+  %r = add i64 2147418112, %x
+  ret i64 %r
+}
+)",
+                                           karyo::Arch::X86_64);
+    ASSERT_NE(ma, nullptr);
+    ASSERT_NE(mb, nullptr);
+    karyo::EquivOptions opts;
+    opts.timeout_ms = 5000;
+    opts.fuzz_rounds = 0;
+    auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::CounterexampleFound);
+    EXPECT_FALSE(eq.equivalent);
+  }
+
+  // Part B: overwriting caller return-address slot must be caught as caller-as0 divergence.
+  {
+    auto ma = karyo::LiftedModule::from_ir(R"(
+declare ptr @llvm.addressofreturnaddress()
+define i64 @f(i64 %x) {
+  %p = call ptr @llvm.addressofreturnaddress()
+  store i64 4660, ptr %p, align 8
+  ret i64 %x
+}
+)",
+                                           karyo::Arch::X86_64);
+    auto mb = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i64 %x) {
+  ret i64 %x
+}
+)",
+                                           karyo::Arch::X86_64);
+    ASSERT_NE(ma, nullptr);
+    ASSERT_NE(mb, nullptr);
+    karyo::EquivOptions opts;
+    opts.timeout_ms = 5000;
+    opts.fuzz_rounds = 0;
+    auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::CounterexampleFound);
+    EXPECT_FALSE(eq.equivalent);
+  }
+
+  // Part C (positive control): consistent caller return-address read verifies equivalent.
+  {
+    auto ma = karyo::LiftedModule::from_ir(R"(
+declare ptr @llvm.addressofreturnaddress()
+define i64 @f(i64 %x) {
+  %p = call ptr @llvm.addressofreturnaddress()
+  %ra = load i64, ptr %p, align 8
+  %s = add i64 %ra, %x
+  ret i64 %s
+}
+)",
+                                           karyo::Arch::X86_64);
+    auto mb = karyo::LiftedModule::from_ir(R"(
+declare ptr @llvm.addressofreturnaddress()
+define i64 @f(i64 %x) {
+  %p = call ptr @llvm.addressofreturnaddress()
+  %ra = load i64, ptr %p, align 8
+  %s = add i64 %x, %ra
+  ret i64 %s
+}
+)",
+                                           karyo::Arch::X86_64);
+    ASSERT_NE(ma, nullptr);
+    ASSERT_NE(mb, nullptr);
+    karyo::EquivOptions opts;
+    opts.timeout_ms = 5000;
+    opts.fuzz_rounds = 0;
+    auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::Proven);
+    EXPECT_TRUE(eq.equivalent);
+  }
+
+  // Part D: Asymmetric unused @llvm.addressofreturnaddress() call must still verify Proven (shared
+  // initial_caller_as0_).
+  {
+    auto ma = karyo::LiftedModule::from_ir(R"(
+declare ptr @llvm.addressofreturnaddress()
+define i64 @f(i64 %x) {
+  %p = call ptr @llvm.addressofreturnaddress()
+  ret i64 %x
+}
+)",
+                                           karyo::Arch::X86_64);
+    auto mb = karyo::LiftedModule::from_ir(R"(
+define i64 @f(i64 %x) {
+  ret i64 %x
+}
+)",
+                                           karyo::Arch::X86_64);
+    ASSERT_NE(ma, nullptr);
+    ASSERT_NE(mb, nullptr);
+    karyo::EquivOptions opts;
+    opts.timeout_ms = 5000;
+    opts.fuzz_rounds = 0;
+    auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::Proven);
+    EXPECT_TRUE(eq.equivalent);
+  }
+}

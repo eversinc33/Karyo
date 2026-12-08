@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <unordered_set>
 #include <vector>
 
 namespace karyo::passes {
@@ -276,6 +277,187 @@ inline AllocaSummary analyze_static_alloca(llvm::AllocaInst* ai, const llvm::Dat
   }
 
   return summary;
+}
+
+/// Returns a byte-size when `ty` is a non-scalable scalar integer or fixed vector up to 16 bytes,
+/// or 0 otherwise (treating stores of larger/aggregate types conservatively as escaping).
+inline unsigned alloca_forwardable_store_bytes(const llvm::Type* ty, const llvm::DataLayout& dl) {
+  if (!ty) return 0;
+  if (const auto* it = llvm::dyn_cast<llvm::IntegerType>(ty)) {
+    if ((it->getBitWidth() % 8) == 0 && it->getBitWidth() > 0 && it->getBitWidth() <= 128) {
+      return it->getBitWidth() / 8;
+    }
+    return 0;
+  }
+  if (const auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(ty)) {
+    if (const auto* et = llvm::dyn_cast<llvm::IntegerType>(vt->getElementType())) {
+      unsigned tot = et->getBitWidth() * vt->getNumElements();
+      if ((et->getBitWidth() % 8) == 0 && tot > 0 && tot <= 128) return tot / 8;
+    }
+    return 0;
+  }
+  llvm::TypeSize tsz = dl.getTypeStoreSize(const_cast<llvm::Type*>(ty));
+  if (!tsz.isScalable() && tsz.getFixedValue() > 0 && tsz.getFixedValue() <= 16) {
+    return static_cast<unsigned>(tsz.getFixedValue());
+  }
+  return 0;
+}
+
+/// Collects flow-sensitive escape instructions for `ai` (tracking pointer derivations as well as
+/// `ptrtoint` values spilled back into `ai` and reloaded later along reachable CFG paths).
+/// If a non-instruction / ConstantExpr use escapes globally, `ai` itself is included in the set.
+inline std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(
+    llvm::AllocaInst* ai, const llvm::DataLayout& dl, CfgReachabilityCache* cfg_reach_cache = nullptr) {
+  struct ConstLoad {
+    llvm::LoadInst* li = nullptr;
+    int64_t lo = 0;
+    int64_t hi = 0;
+  };
+  std::vector<ConstLoad> const_loads;
+  std::vector<llvm::LoadInst*> dyn_loads;
+  {
+    std::vector<llvm::Value*> scan_work{ai};
+    std::unordered_set<llvm::Value*> scan_seen{ai};
+    while (!scan_work.empty()) {
+      llvm::Value* cur = scan_work.back();
+      scan_work.pop_back();
+      for (llvm::User* usr : cur->users()) {
+        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
+          if (scan_seen.insert(gep).second) scan_work.push_back(gep);
+        } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
+          if (scan_seen.insert(bc).second) scan_work.push_back(bc);
+        } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr); li && li->getPointerOperand() == cur) {
+          llvm::APInt off(dl.getIndexTypeSizeInBits(li->getPointerOperandType()), 0);
+          llvm::Value* base = li->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, off, true);
+          llvm::TypeSize lsz = dl.getTypeStoreSize(li->getType());
+          if (base == ai && !lsz.isScalable() && lsz.getFixedValue() > 0) {
+            int64_t lo = off.getSExtValue();
+            int64_t hi = lo + static_cast<int64_t>(lsz.getFixedValue());
+            const_loads.push_back(ConstLoad{li, lo, hi});
+          } else {
+            dyn_loads.push_back(li);
+          }
+        }
+      }
+    }
+  }
+
+  CfgReachabilityCache owned_cfg_reach;
+  CfgReachabilityCache& cfg_reach = cfg_reach_cache ? *cfg_reach_cache : owned_cfg_reach;
+
+  std::unordered_set<llvm::Instruction*> escapes;
+  std::vector<llvm::Value*> ptr_work{ai};
+  std::unordered_set<llvm::Value*> ptr_seen{ai};
+  std::vector<llvm::Value*> int_work;
+  std::unordered_set<llvm::Value*> int_seen;
+
+  auto push_int = [&](llvm::Value* v) {
+    if (int_seen.insert(v).second) int_work.push_back(v);
+  };
+
+  auto handle_int_store = [&](llvm::StoreInst* si) {
+    llvm::Value* ptr = si->getPointerOperand();
+    llvm::APInt off(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
+    llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
+    unsigned store_sz = alloca_forwardable_store_bytes(si->getValueOperand()->getType(), dl);
+    if (base != ai || store_sz == 0) {
+      escapes.insert(si);
+      return;
+    }
+    int64_t s_lo = off.getSExtValue();
+    int64_t s_hi = s_lo + static_cast<int64_t>(store_sz);
+    for (llvm::LoadInst* dl_inst : dyn_loads) {
+      if (cfg_reach.can_reach_inst(si, dl_inst)) {
+        push_int(dl_inst);
+      }
+    }
+    for (const ConstLoad& cl : const_loads) {
+      if (cl.lo < s_hi && cl.hi > s_lo && cfg_reach.can_reach_inst(si, cl.li)) {
+        push_int(cl.li);
+      }
+    }
+  };
+
+  while (!ptr_work.empty() || !int_work.empty()) {
+    while (!ptr_work.empty()) {
+      llvm::Value* cur = ptr_work.back();
+      ptr_work.pop_back();
+      for (llvm::Use& u : cur->uses()) {
+        llvm::User* usr = u.getUser();
+        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
+          if (ptr_seen.insert(gep).second) ptr_work.push_back(gep);
+        } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
+          if (ptr_seen.insert(bc).second) ptr_work.push_back(bc);
+        } else if (auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(usr)) {
+          push_int(pti);
+        } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
+          if (li->getPointerOperand() != cur) escapes.insert(li);
+        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
+          if (si->getValueOperand() == cur) {
+            handle_int_store(si);
+          } else if (si->getPointerOperand() != cur) {
+            escapes.insert(si);
+          }
+        } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
+          if (msi->getRawDest() != cur) escapes.insert(msi);
+        } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(usr)) {
+          auto id = ii->getIntrinsicID();
+          if (id != llvm::Intrinsic::lifetime_start && id != llvm::Intrinsic::lifetime_end) {
+            escapes.insert(ii);
+          }
+        } else if (auto* ci = llvm::dyn_cast<llvm::CallInst>(usr)) {
+          llvm::Function* cal_f = ci->getCalledFunction();
+          if (!(cal_f && cal_f->getName() == intrinsics::kClobberRange && ci->arg_size() >= 2 &&
+                ci->getArgOperand(0) == cur && u.getOperandNo() == 0)) {
+            escapes.insert(ci);
+          }
+        } else if (auto* inst = llvm::dyn_cast<llvm::Instruction>(usr)) {
+          escapes.insert(inst);
+        } else {
+          // ConstantExpr or non-instruction use: treat as escaped from entry.
+          escapes.insert(ai);
+        }
+      }
+    }
+    while (!int_work.empty()) {
+      llvm::Value* cur = int_work.back();
+      int_work.pop_back();
+      for (llvm::Use& u : cur->uses()) {
+        llvm::User* usr = u.getUser();
+        if (llvm::isa<llvm::ICmpInst>(usr)) {
+          continue;
+        }
+        if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(usr)) {
+          push_int(bo);
+        } else if (auto* ci = llvm::dyn_cast<llvm::CastInst>(usr)) {
+          auto opc = ci->getOpcode();
+          if (opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt || opc == llvm::Instruction::Trunc ||
+              opc == llvm::Instruction::BitCast) {
+            push_int(ci);
+          } else {
+            escapes.insert(ci);
+          }
+        } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(usr)) {
+          push_int(sel);
+        } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(usr)) {
+          push_int(phi);
+        } else if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(usr)) {
+          push_int(fr);
+        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
+          if (si->getValueOperand() == cur) {
+            handle_int_store(si);
+          } else {
+            escapes.insert(si);
+          }
+        } else if (auto* inst = llvm::dyn_cast<llvm::Instruction>(usr)) {
+          escapes.insert(inst);
+        } else {
+          escapes.insert(ai);
+        }
+      }
+    }
+  }
+  return escapes;
 }
 
 }  // namespace karyo::passes

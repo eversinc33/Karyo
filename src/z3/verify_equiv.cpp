@@ -174,8 +174,9 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
         }
       }
 
-      auto ra = eval_concrete_function(*fa, arch, vec, opts.overlay, raw_abi ? nullptr : &arg_keys);
-      auto rb = eval_concrete_function(*fb, arch, vec, opts.overlay, raw_abi ? nullptr : &arg_keys);
+      const uint64_t ret_addr_va = z3_detail::kDefaultConcreteRetAddr + static_cast<uint64_t>(r % 256) * 0x1000ULL;
+      auto ra = eval_concrete_function(*fa, arch, vec, opts.overlay, raw_abi ? nullptr : &arg_keys, 2048, ret_addr_va);
+      auto rb = eval_concrete_function(*fb, arch, vec, opts.overlay, raw_abi ? nullptr : &arg_keys, 2048, ret_addr_va);
       if (!ra.ok || !rb.ok) {
         all_concrete_ran = false;
         break;
@@ -302,6 +303,12 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
       if (sb.frame_size > 0) {
         probe_in_caller = probe_in_caller && (z3::ult(probe, sb.frame_base) ||
                                               z3::uge(probe, sb.frame_base + ctx.bv_val(sb.frame_size, ptr_bits)));
+      }
+      if (raw_abi) {
+        const uint64_t state_sz = static_cast<uint64_t>(rnames.size()) * arch_ptr_size(arch);
+        probe_in_caller =
+            probe_in_caller && (z3::ult(probe, ctx.bv_val(z3_detail::kSymStateBase, ptr_bits)) ||
+                                z3::uge(probe, ctx.bv_val(z3_detail::kSymStateBase + state_sz, ptr_bits)));
       }
       diff_body =
           diff_body || (probe_in_caller && (z3::select(sa.local_mem, probe) != z3::select(sb.local_mem, probe)));

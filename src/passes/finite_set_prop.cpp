@@ -5,10 +5,12 @@
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
 
 #include <cstdint>
 #include <deque>
@@ -23,20 +25,23 @@ constexpr uint8_t kFiniteSetMax = 8;
 
 struct FiniteSet {
   enum Kind : uint8_t { Bot = 0, Set = 1, Top = 2 } kind = Bot;
+  bool may_be_poison = false;
   uint8_t count = 0;
   llvm::APInt vals[kFiniteSetMax];
 
   FiniteSet() = default;
 
-  static FiniteSet make_top() {
+  static FiniteSet make_top(bool poison = true) {
     FiniteSet s;
     s.kind = Top;
+    s.may_be_poison = poison;
     return s;
   }
 
-  static FiniteSet make_const(llvm::APInt v) {
+  static FiniteSet make_const(llvm::APInt v, bool poison = false) {
     FiniteSet s;
     s.kind = Set;
+    s.may_be_poison = poison;
     s.count = 1;
     s.vals[0] = std::move(v);
     return s;
@@ -52,6 +57,7 @@ struct FiniteSet {
     }
     if (count == kFiniteSetMax) {
       kind = Top;
+      may_be_poison = true;
       count = 0;
       return true;
     }
@@ -61,13 +67,18 @@ struct FiniteSet {
   }
 
   bool join(const FiniteSet& o) {
-    if (o.kind == Bot || kind == Top) return false;
+    if (o.kind == Bot && !o.may_be_poison) return false;
+    bool ch = false;
+    if (!may_be_poison && o.may_be_poison) {
+      may_be_poison = true;
+      ch = true;
+    }
+    if (kind == Top) return ch;
     if (o.kind == Top) {
       kind = Top;
       count = 0;
       return true;
     }
-    bool ch = false;
     for (uint8_t i = 0; i < o.count; ++i) {
       ch |= insert(o.vals[i]);
     }
@@ -117,13 +128,13 @@ uint32_t fold_finite_set_constants(llvm::Function& F) {
   auto get_val = [&](llvm::Value* v) -> FiniteSet {
     if (!v || !is_tracked_int(v->getType())) return FiniteSet::make_top();
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-      return FiniteSet::make_const(ci->getValue());
+      return FiniteSet::make_const(ci->getValue(), false);
     }
     if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
       auto it = lat.find(inst);
       return (it != lat.end()) ? it->second : FiniteSet::make_top();
     }
-    return FiniteSet::make_top();
+    return FiniteSet::make_top(!llvm::isGuaranteedNotToBeUndefOrPoison(v));
   };
 
   auto eval_inst = [&](llvm::Instruction* I) -> FiniteSet {
@@ -133,7 +144,7 @@ uint32_t fold_finite_set_constants(llvm::Function& F) {
       for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
         if (!reachable.contains(phi->getIncomingBlock(i))) continue;
         out.join(get_val(phi->getIncomingValue(i)));
-        if (out.kind == FiniteSet::Top) return out;
+        if (out.kind == FiniteSet::Top && out.may_be_poison) return out;
       }
       return out;
     }
@@ -141,14 +152,21 @@ uint32_t fold_finite_set_constants(llvm::Function& F) {
       FiniteSet c = get_val(sel->getCondition());
       if (c.kind == FiniteSet::Bot) return FiniteSet{};
       if (c.kind == FiniteSet::Set && c.count == 1) {
-        return c.vals[0].isOne() ? get_val(sel->getTrueValue()) : get_val(sel->getFalseValue());
+        FiniteSet chosen = c.vals[0].isOne() ? get_val(sel->getTrueValue()) : get_val(sel->getFalseValue());
+        chosen.may_be_poison = chosen.may_be_poison || c.may_be_poison;
+        return chosen;
       }
       FiniteSet out = get_val(sel->getTrueValue());
       out.join(get_val(sel->getFalseValue()));
+      out.may_be_poison = out.may_be_poison || c.may_be_poison;
       return out;
     }
     if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(I)) {
-      return get_val(fr->getOperand(0));
+      FiniteSet op = get_val(fr->getOperand(0));
+      if (op.kind == FiniteSet::Bot && !op.may_be_poison) return FiniteSet{};
+      if (op.may_be_poison) return FiniteSet::make_top(/*poison=*/false);
+      op.may_be_poison = false;
+      return op;
     }
     if (auto* ci = llvm::dyn_cast<llvm::CastInst>(I)) {
       auto opc = ci->getOpcode();
@@ -156,11 +174,15 @@ uint32_t fold_finite_set_constants(llvm::Function& F) {
         FiniteSet s = get_val(ci->getOperand(0));
         if (s.kind != FiniteSet::Set) return s;
         FiniteSet out;
+        out.may_be_poison = s.may_be_poison;
         for (uint8_t i = 0; i < s.count; ++i) {
-          auto res = passes::eval_cast_op(opc, s.vals[i], bw);
+          auto res = passes::eval_cast_inst_checked(*ci, s.vals[i], bw);
           if (!res) return FiniteSet::make_top();
           out.insert(*res);
-          if (out.kind == FiniteSet::Top) return out;
+          if (out.kind == FiniteSet::Top) {
+            out.may_be_poison = true;
+            return out;
+          }
         }
         return out;
       }
@@ -170,22 +192,34 @@ uint32_t fold_finite_set_constants(llvm::Function& F) {
       FiniteSet s0 = get_val(bo->getOperand(0));
       FiniteSet s1 = get_val(bo->getOperand(1));
       unsigned opc = bo->getOpcode();
+      const auto* pdo = llvm::dyn_cast<llvm::PossiblyDisjointInst>(bo);
+      const bool is_disjoint = (pdo && pdo->isDisjoint());
       if ((opc == llvm::Instruction::And || opc == llvm::Instruction::Mul) && (s0.is_zero() || s1.is_zero())) {
-        return FiniteSet::make_const(llvm::APInt::getZero(bw));
+        if ((s0.is_zero() && s1.kind == FiniteSet::Bot) || (s1.is_zero() && s0.kind == FiniteSet::Bot)) {
+          return FiniteSet{};
+        }
+        return FiniteSet::make_const(llvm::APInt::getZero(bw), s0.may_be_poison || s1.may_be_poison);
       }
-      if (opc == llvm::Instruction::Or && (s0.is_all_ones() || s1.is_all_ones())) {
-        return FiniteSet::make_const(llvm::APInt::getAllOnes(bw));
+      if (opc == llvm::Instruction::Or && !is_disjoint && (s0.is_all_ones() || s1.is_all_ones())) {
+        if ((s0.is_all_ones() && s1.kind == FiniteSet::Bot) || (s1.is_all_ones() && s0.kind == FiniteSet::Bot)) {
+          return FiniteSet{};
+        }
+        return FiniteSet::make_const(llvm::APInt::getAllOnes(bw), s0.may_be_poison || s1.may_be_poison);
       }
       if (s0.kind == FiniteSet::Bot || s1.kind == FiniteSet::Bot) return FiniteSet{};
       if (s0.kind == FiniteSet::Top || s1.kind == FiniteSet::Top) return FiniteSet::make_top();
       if (static_cast<unsigned>(s0.count) * s1.count > 16) return FiniteSet::make_top();
       FiniteSet out;
+      out.may_be_poison = s0.may_be_poison || s1.may_be_poison;
       for (uint8_t i = 0; i < s0.count; ++i) {
         for (uint8_t j = 0; j < s1.count; ++j) {
-          auto res = passes::eval_binary_op(opc, s0.vals[i], s1.vals[j]);
+          auto res = passes::eval_binary_inst_checked(*bo, s0.vals[i], s1.vals[j]);
           if (!res) return FiniteSet::make_top();
           out.insert(*res);
-          if (out.kind == FiniteSet::Top) return out;
+          if (out.kind == FiniteSet::Top) {
+            out.may_be_poison = true;
+            return out;
+          }
         }
       }
       return out;
@@ -198,6 +232,7 @@ uint32_t fold_finite_set_constants(llvm::Function& F) {
       if (s0.kind == FiniteSet::Top || s1.kind == FiniteSet::Top) return FiniteSet::make_top();
       if (static_cast<unsigned>(s0.count) * s1.count > 16) return FiniteSet::make_top();
       FiniteSet out;
+      out.may_be_poison = s0.may_be_poison || s1.may_be_poison;
       for (uint8_t i = 0; i < s0.count; ++i) {
         for (uint8_t j = 0; j < s1.count; ++j) {
           if (s0.vals[i].getBitWidth() != s1.vals[j].getBitWidth()) return FiniteSet::make_top();
@@ -222,6 +257,7 @@ uint32_t fold_finite_set_constants(llvm::Function& F) {
     }
   }
 
+  const llvm::DenseSet<const llvm::Value*> freeze_cone = passes::collect_freeze_cone(F);
   uint32_t folded = 0;
   std::vector<llvm::Instruction*> to_erase;
   for (llvm::BasicBlock* bb : order) {
@@ -230,9 +266,20 @@ uint32_t fold_finite_set_constants(llvm::Function& F) {
       if (it == lat.end() || it->second.kind != FiniteSet::Set || it->second.count != 1) continue;
       if (I.mayHaveSideEffects()) continue;
       llvm::Constant* c = llvm::ConstantInt::get(I.getType(), it->second.vals[0]);
-      I.replaceAllUsesWith(c);
-      to_erase.push_back(&I);
-      ++folded;
+      if (it->second.may_be_poison) {
+        bool replaced = false;
+        I.replaceUsesWithIf(c, [&](llvm::Use& u) {
+          if (llvm::isa<llvm::FreezeInst>(u.getUser()) || freeze_cone.contains(u.getUser())) return false;
+          replaced = true;
+          return true;
+        });
+        if (replaced) ++folded;
+        if (I.use_empty()) to_erase.push_back(&I);
+      } else {
+        I.replaceAllUsesWith(c);
+        to_erase.push_back(&I);
+        ++folded;
+      }
     }
   }
   for (llvm::Instruction* dead : to_erase) {

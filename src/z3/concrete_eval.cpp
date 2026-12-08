@@ -188,7 +188,8 @@ std::vector<std::string> state_reg_names(Arch arch) {
 
 ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
                                          const std::map<std::string, uint64_t>& inputs, const OverlayMap* overlay,
-                                         const std::vector<std::string>* arg_keys, uint32_t max_steps) {
+                                         const std::vector<std::string>* arg_keys, uint32_t max_steps,
+                                         uint64_t ret_addr_va) {
   ConcreteRunResult res;
   const llvm::DataLayout& dl = F.getParent()->getDataLayout();
   const uint32_t ptr_bits = arch_ptr_size(arch) * 8;
@@ -545,7 +546,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
           continue;
         }
         if (intr->getIntrinsicID() == llvm::Intrinsic::addressofreturnaddress) {
-          env[&I] = llvm::APInt(ptr_bits, kSymRetAddrVal);
+          env[&I] = llvm::APInt(ptr_bits, ret_addr_va);
           continue;
         }
         if (intr->arg_size() == 0) return res;

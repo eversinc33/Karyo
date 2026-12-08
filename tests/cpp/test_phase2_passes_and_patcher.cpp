@@ -4175,3 +4175,213 @@ entry:
     EXPECT_EQ(rep_ext.base_relocations_added, 0u);
   }
 }
+
+TEST(Phase2PassTest, FreezeAndPoisonSoundnessInFiniteSetAndBranchCondProp) {
+  // Part A: finite_set_prop must not fold flag-violating ops (nsw/disjoint/nneg) or freeze over potentially-poison ops.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i32 @f(i32 %x) {
+entry:
+  %ovf = add nsw i32 2147483647, 1
+  %fr_ovf = freeze i32 %ovf
+  %disj = or disjoint i32 1, 3
+  %fr_disj = freeze i32 %disj
+  %nneg = zext nneg i8 -1 to i32
+  %masked = and i32 %x, 0
+  %fr_masked = freeze i32 %masked
+  %s0 = add i32 %fr_ovf, %fr_disj
+  %s1 = add i32 %s0, %nneg
+  %s2 = add i32 %s1, %fr_masked
+  ret i32 %s2
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::propagate_finite_sets(mod->module()), 0u);
+    std::string ir = mod->to_ir_string();
+    EXPECT_NE(ir.find("freeze i32 %masked"), std::string::npos);
+    EXPECT_NE(ir.find("ret i32 %s2"), std::string::npos);
+  }
+
+  // Positive control: freeze of a provably non-poison constant folds cleanly.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i32 @ok() {
+entry:
+  %z = xor i32 10, 3
+  %fr = freeze i32 %z
+  ret i32 %fr
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_GT(karyo::passes::propagate_finite_sets(mod->module()), 0u);
+    EXPECT_NE(mod->to_ir_string().find("ret i32 9"), std::string::npos);
+  }
+
+  // Part B: branch_cond_prop must preserve poison flags and refuse freezing potentially-poison values under dominating
+  // eq.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i32 @g(i32 %x, i32 %y) {
+entry:
+  %c = icmp eq i32 %x, 1
+  br i1 %c, label %t, label %f
+t:
+  %ovf = add nsw i32 %x, 2147483647
+  %fr_ovf = freeze i32 %ovf
+  %disj = or disjoint i32 %x, 3
+  %sub = sub i32 %x, 1
+  %mulz = mul i32 %sub, %y
+  %fr_mulz = freeze i32 %mulz
+  %ok = add nsw i32 %x, 41
+  %fr_ok = freeze i32 %ok
+  %s0 = add i32 %fr_ovf, %disj
+  %s1 = add i32 %s0, %fr_mulz
+  %s2 = add i32 %s1, %fr_ok
+  ret i32 %s2
+f:
+  ret i32 0
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    llvm::PassBuilder pb;
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    llvm::ModulePassManager mpm;
+    mpm.addPass(karyo::BranchCondPropPass());
+    mpm.run(mod->module(), mam);
+
+    std::string ir = mod->to_ir_string();
+    EXPECT_NE(ir.find("add i32 %fr_ovf, %disj"), std::string::npos);
+    EXPECT_NE(ir.find("freeze i32 %mulz"), std::string::npos);
+    EXPECT_NE(ir.find("add i32 %s1, 42"), std::string::npos);
+  }
+
+  // Multi-hop freeze chain in finite_set_prop (`and %x, 0 -> add 1 -> freeze`) must not drop poison.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i32 @f_chain(i32 %x) {
+entry:
+  %m = and i32 %x, 0
+  %sum = add i32 %m, 1
+  %fr = freeze i32 %sum
+  ret i32 %fr
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::propagate_finite_sets(mod->module()), 0u);
+    std::string ir = mod->to_ir_string();
+    EXPECT_NE(ir.find("and i32 %x, 0"), std::string::npos);
+    EXPECT_NE(ir.find("freeze i32 %sum"), std::string::npos);
+  }
+
+  // Multi-hop freeze chain & correlated bool/select ops in branch_cond_prop must preserve poison.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i32 @g_chain(i32 %x, i32 %y) {
+entry:
+  %c = icmp eq i32 %x, 1
+  br i1 %c, label %t, label %f
+t:
+  %sub = sub i32 %x, 1
+  %mulz = mul i32 %sub, %y
+  %sum = add i32 %mulz, 1
+  %fr = freeze i32 %sum
+  %cmpz = icmp eq i32 %mulz, 0
+  %guarded = and i1 %c, %cmpz
+  %sel = select i1 %guarded, i32 42, i32 99
+  %fr2 = freeze i32 %sel
+  %r = add i32 %fr, %fr2
+  ret i32 %r
+f:
+  ret i32 0
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    llvm::PassBuilder pb;
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    llvm::ModulePassManager mpm;
+    mpm.addPass(karyo::BranchCondPropPass());
+    mpm.run(mod->module(), mam);
+
+    std::string ir = mod->to_ir_string();
+    EXPECT_NE(ir.find("mul i32 0, %y"), std::string::npos);
+    EXPECT_NE(ir.find("freeze i32 %sum"), std::string::npos);
+    EXPECT_NE(ir.find("select i1 %"), std::string::npos);
+    EXPECT_NE(ir.find("freeze i32 %sel"), std::string::npos);
+    EXPECT_EQ(ir.find("select i1 %guarded, i32 42, i32 99\n  ret"), std::string::npos);
+  }
+
+  // Straight-line fold_correlated_bool_ops in branch_cond_prop must not drop poison into FreezeInst.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define i32 @h_corr(i32 %x, i32 %y) {
+entry:
+  %c = icmp eq i32 %x, 1
+  %sub = sub i32 %x, 1
+  %mulz = mul i32 %sub, %y
+  %cmpz = icmp eq i32 %mulz, 0
+  %guarded = and i1 %c, %cmpz
+  %sel_a = select i1 %guarded, i32 42, i32 99
+  %fr_a = freeze i32 %sel_a
+  %sel_b = select i1 %c, i32 %mulz, i32 5
+  %fr_b = freeze i32 %sel_b
+  %r = add i32 %fr_a, %fr_b
+  ret i32 %r
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    llvm::PassBuilder pb;
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    llvm::ModulePassManager mpm;
+    mpm.addPass(karyo::BranchCondPropPass());
+    mpm.run(mod->module(), mam);
+
+    std::string ir = mod->to_ir_string();
+    EXPECT_NE(ir.find("and i1 %c, %cmpz"), std::string::npos);
+    EXPECT_NE(ir.find("select i1 %c, i32 %mulz, i32 5"), std::string::npos);
+  }
+}
+
+TEST(Phase2PassTest, InspectBlocksDoesNotScrapeBbHexNameWithoutMetadata) {
+  auto mod = karyo::LiftedModule::from_ir(R"(
+define i64 @f() {
+bb_401000:
+  ret i64 7
+}
+)",
+                                          karyo::Arch::X86_64);
+  ASSERT_NE(mod, nullptr);
+  auto blocks = mod->inspect_blocks();
+  ASSERT_EQ(blocks.size(), 1u);
+  EXPECT_EQ(blocks[0].name, "bb_401000");
+  EXPECT_FALSE(blocks[0].va.has_value());
+}
