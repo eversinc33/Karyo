@@ -489,3 +489,49 @@ def test_post_opt_sentinel_fold_and_closed_switch_default_trap(tmp_path: Path) -
     assert "ret i64 0" not in r2.ir.text
 
 
+def test_escaped_stack_xchg_respects_symbolic_store_invalidates_stack(tmp_path: Path) -> None:
+    """Escaped stack local `xchg [rsp], esi` stays concrete when symbolic_store_invalidates_stack=False."""
+    text = bytearray(b"\xCC" * 0x100)
+    # 0x140001000: mov [rcx], rsp; sub rsp, 8; mov qword ptr [rsp], 0x2B103F82;
+    #              mov esi, 0xFFD4EF81; xchg [rsp], esi; mov eax, esi; add rsp, 8; ret
+    code = (
+        b"\x48\x89\x21"
+        b"\x48\x83\xEC\x08"
+        b"\x48\xC7\x04\x24\x82\x3F\x10\x2B"
+        b"\xBE\x81\xEF\xD4\xFF"
+        b"\x87\x34\x24"
+        b"\x89\xF0"
+        b"\x48\x83\xC4\x08"
+        b"\xC3"
+    )
+    text[0 : len(code)] = code
+    pe = tmp_path / "escaped_xchg.exe"
+    pe.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 0x100, b"\x00" * 0x100))
+    proj = karyo.create(pe, tmp_path / "ex_ws", discover_functions=False)
+
+    res_prop = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            memory=karyo.ConcolicMemorySpec(symbolic_store_invalidates_stack=False),
+            node_key=karyo.NodeKeySpec(track_rsp_in_ranges=[(0x140001000, 0x140002000)]),
+        )
+    )
+    assert res_prop.ir.verify()[0]
+    assert res_prop.first_rsp_lost_va is None
+    assert "atomicrmw" not in res_prop.ir.text
+    assert "ret i64 722485122" in res_prop.ir.text
+
+    res_safe = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            memory=karyo.ConcolicMemorySpec(symbolic_store_invalidates_stack=True),
+        )
+    )
+    assert res_safe.ir.verify()[0]
+    assert "atomicrmw xchg ptr" in res_safe.ir.text
+    assert "ret i64 722485122" not in res_safe.ir.text
+
+
+

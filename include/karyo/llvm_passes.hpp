@@ -40,6 +40,9 @@ uint32_t promote_memory_arena(llvm::Module& mod, Arch arch, VA base_va, uint32_t
 /// Sound escape-aware intra-block byte-granular store-to-load forwarding for non-escaping allocas.
 uint32_t forward_alloca_loads(llvm::Module& mod);
 
+/// Sound post-order byte-granular dead store elimination for static allocas (including escaped frames).
+uint32_t eliminate_dead_alloca_stores(llvm::Module& mod);
+
 /// Sound backward-reachability pass eliminating unescaped allocas in closed dead cycles.
 uint32_t eliminate_dead_allocas(llvm::Module& mod);
 
@@ -240,6 +243,15 @@ struct ForwardAllocaLoadsPass : llvm::PassInfoMixin<ForwardAllocaLoadsPass> {
   }
 };
 
+struct DeadAllocaStoresPass : llvm::PassInfoMixin<DeadAllocaStoresPass> {
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::eliminate_dead_alloca_stores(mod) == 0) return llvm::PreservedAnalyses::all();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
 struct DeadAllocaPass : llvm::PassInfoMixin<DeadAllocaPass> {
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
     if (passes::eliminate_dead_allocas(mod) == 0) return llvm::PreservedAnalyses::all();
@@ -331,9 +343,10 @@ inline bool is_karyo_pass_name(llvm::StringRef name) {
   return base == "overlay_fold" || base == "stack_promote" || base == "partial_reg_cleanup" ||
          base == "path_specialize" || base == "mba_simplify" || base == "branch_cond_prop" ||
          base == "finite_set_prop" || base == "cobra_mba" || base == "z3_opaque_pred" || base == "z3_indirect_br" ||
-         base == "cleanup_split_phis" || base == "forward_alloca_loads" || base == "dead_alloca" ||
-         base == "localize_stack_frame" || base == "scalarize_allocas" || base == "prune_dead_clobber_ranges" ||
-         base == "prune_covered_switches" || base == "canonicalize_constant_calls";
+         base == "cleanup_split_phis" || base == "forward_alloca_loads" || base == "dead_alloca_stores" ||
+         base == "dead_alloca" || base == "localize_stack_frame" || base == "scalarize_allocas" ||
+         base == "prune_dead_clobber_ranges" || base == "prune_covered_switches" ||
+         base == "canonicalize_constant_calls";
 }
 
 /// Register all Karyo `PassInfoMixin` passes on an LLVM `PassBuilder` so they compose natively
@@ -452,6 +465,11 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
     if (base == "forward_alloca_loads") {
       if (!params.empty()) return false;
       mpm.addPass(ForwardAllocaLoadsPass{});
+      return true;
+    }
+    if (base == "dead_alloca_stores") {
+      if (!params.empty()) return false;
+      mpm.addPass(DeadAllocaStoresPass{});
       return true;
     }
     if (base == "dead_alloca") {

@@ -230,6 +230,7 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   }
   if (stk_dyn_used || stk_has_pti) {
     passes::forward_alloca_loads(*mod_);
+    passes::eliminate_dead_alloca_stores(*mod_);
     ctx_.lm.run_passes("function(instcombine,dce,adce)", &ctx_.overlay);
     partition_and_compact_stack_arena();
   }
@@ -246,10 +247,11 @@ PostOptResult ConcolicPostOptimizer::run_full() {
     passes::prune_dead_clobber_ranges(*mod_);
   }
 
-  // Round 2: SROA on `%vmctx` & `%karyo_cstack` + byte-granular forwarding + GVN + DSE + MBA.
+  // Round 2: SROA on `%vmctx` & `%karyo_cstack` + byte-granular forwarding + DSE + GVN + MBA.
   passes::forward_alloca_loads(*mod_);
+  passes::eliminate_dead_alloca_stores(*mod_);
   std::string r2 =
-      "sroa,early-cse,gvn,partial_reg_cleanup,instcombine,mba_simplify,branch_cond_prop,finite_set_prop,"
+      "sroa,early-cse,dse,adce,gvn,partial_reg_cleanup,instcombine,mba_simplify,branch_cond_prop,finite_set_prop,"
       "simplifycfg,dse,adce,simplifycfg";
   if (ctx_.opts.post_opt.run_cobra_mba) {
     r2 += ",cobra_mba,instcombine";
@@ -270,6 +272,7 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   ctx_.lm.run_passes(round3_pipe, &ctx_.overlay);
   bool byte_changed = (passes::scalarize_small_byte_allocas(*mod_) > 0);
   byte_changed |= (passes::forward_alloca_loads(*mod_) > 0);
+  byte_changed |= (passes::eliminate_dead_alloca_stores(*mod_) > 0);
   if (byte_changed) {
     ctx_.lm.run_passes(round3_pipe, &ctx_.overlay);
   }
@@ -848,6 +851,15 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
     }
   }
 
+  std::vector<size_t> load_indices;
+  std::vector<size_t> non_store_indices;
+  load_indices.reserve(mem_accesses.size());
+  non_store_indices.reserve(mem_accesses.size());
+  for (size_t i = 0; i < mem_accesses.size(); ++i) {
+    if (mem_accesses[i].kind == MemAccess::Kind::Load) load_indices.push_back(i);
+    if (mem_accesses[i].kind != MemAccess::Kind::Store) non_store_indices.push_back(i);
+  }
+
   // Phase 2: Integer-domain escape & self-store classification from every `PtrToIntInst`.
   using IntRange = std::optional<llvm::ConstantRange>;
   struct SelfStore {
@@ -994,9 +1006,9 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
                 vr = std::nullopt;
               }
             }
-            for (const MemAccess& cand : mem_accesses) {
-              if (cand.kind == MemAccess::Kind::Load && (!cand.is_const || (cand.lo < ma.hi && cand.hi > ma.lo)) &&
-                  cfg_reach.can_reach_inst(si, cand.inst)) {
+            for (size_t idx : load_indices) {
+              const MemAccess& cand = mem_accesses[idx];
+              if ((!cand.is_const || (cand.lo < ma.hi && cand.hi > ma.lo)) && cfg_reach.can_reach_inst(si, cand.inst)) {
                 push_int(cand.inst, std::nullopt);
               }
             }
@@ -1011,17 +1023,18 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
   }
 
   // Phase 3: Compute escaped interval `[esc_lo, esc_hi)` cleanly via fixed-point overlap closure.
-  auto overlaps_any_load_or_clobber = [&](uint64_t lo, uint64_t hi, bool include_stores = false) -> bool {
-    for (const MemAccess& ma : mem_accesses) {
+  auto overlaps_any_load_or_clobber = [&](uint64_t lo, uint64_t hi) -> bool {
+    for (size_t idx : non_store_indices) {
+      const MemAccess& ma = mem_accesses[idx];
       if (ma.lo >= ma.hi) continue;
-      if (ma.kind == MemAccess::Kind::Store && !include_stores) continue;
       if (ma.lo < hi && ma.hi > lo) return true;
     }
     return false;
   };
   auto reachable_load_or_clobber_after_store = [&](const llvm::StoreInst* src_si, uint64_t lo, uint64_t hi) -> bool {
-    for (const MemAccess& ma : mem_accesses) {
-      if (ma.lo >= ma.hi || ma.kind == MemAccess::Kind::Store) continue;
+    for (size_t idx : non_store_indices) {
+      const MemAccess& ma = mem_accesses[idx];
+      if (ma.lo >= ma.hi) continue;
       if (ma.lo < hi && ma.hi > lo && cfg_reach.can_reach_inst(src_si, ma.inst)) return true;
     }
     return false;

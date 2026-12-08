@@ -1,3 +1,4 @@
+#include <chrono>
 #include <gtest/gtest.h>
 #include <Zydis/Zydis.h>
 #include <karyo/disasm.hpp>
@@ -4618,5 +4619,122 @@ entry:
     EXPECT_NE(mod->to_ir_string().find("ptrtoint (ptr @my_global to i64)"), std::string::npos);
     std::string err;
     EXPECT_TRUE(mod->verify(&err)) << err;
+  }
+}
+
+TEST(Phase2PassTest, DeadAllocaStoresSoundnessAndEscapedStackScale) {
+  // 1. Soundness negative checks for eliminate_dead_alloca_stores.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+declare i64 @ext_obs()
+
+define i64 @dse_soundness(i1 %c, ptr addrspace(1) %gptr, i64 %arg) {
+entry:
+  %stk = alloca [64 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %stk, i64 0
+  %p8 = getelementptr inbounds i8, ptr %stk, i64 8
+  %p16 = getelementptr inbounds i8, ptr %stk, i64 16
+  %p24 = getelementptr inbounds i8, ptr %stk, i64 24
+  %pti = ptrtoint ptr %stk to i64
+  store i64 %pti, ptr addrspace(1) %gptr, align 8
+
+  ; (a) Overwritten before an aliasing addrspace(1) load: 111 is dead, 222 MUST survive!
+  store i64 111, ptr %p0, align 8
+  store i64 222, ptr %p0, align 8
+  %gaddr = load i64, ptr addrspace(1) %gptr, align 8
+  %aptr = inttoptr i64 %gaddr to ptr
+  %alias_v = load i64, ptr %aptr, align 8
+
+  ; (b) Store read across external call must survive!
+  store i64 333, ptr %p8, align 8
+  %cv = call i64 @ext_obs()
+
+  ; (c) Store before icmp bit-laundered pointer load (both integer ptrtoint and direct ptr icmp) must survive!
+  store i64 444, ptr %p16, align 8
+  %b0 = icmp ne i64 %pti, 0
+  %z0 = zext i1 %b0 to i64
+  %launder = add i64 %z0, %arg
+  %lptr = inttoptr i64 %launder to ptr
+  %lv = load i64, ptr %lptr, align 8
+
+  store i64 445, ptr %p16, align 8
+  %b1 = icmp ugt ptr %stk, null
+  %z1 = zext i1 %b1 to i64
+  %launder_ptr = add i64 %z1, %arg
+  %lptr2 = inttoptr i64 %launder_ptr to ptr addrspace(1)
+  %lv2 = load i64, ptr addrspace(1) %lptr2, align 8
+
+  ; (d) Volatile / atomic stores must NEVER be deleted before ret!
+  store volatile i64 555, ptr %p24, align 8
+  store atomic i64 666, ptr %p24 seq_cst, align 8
+
+  ; (e) Store dead in left arm but read in right arm must survive; store dead across both before ret dies!
+  store i64 777, ptr %p0, align 8
+  store i64 888, ptr %p8, align 8
+  br i1 %c, label %left, label %right
+left:
+  store i64 999, ptr %p8, align 8
+  br label %exit
+right:
+  %r8 = load i64, ptr %p8, align 8
+  br label %exit
+exit:
+  %phi = phi i64 [ 0, %left ], [ %r8, %right ]
+  %s0 = add i64 %alias_v, %cv
+  %s1 = add i64 %s0, %lv
+  %s2 = add i64 %s1, %lv2
+  %s3 = add i64 %s2, %phi
+  ret i64 %s3
+}
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    const uint32_t removed = karyo::passes::eliminate_dead_alloca_stores(mod->module());
+    EXPECT_GE(removed, 2u);  // 111 and 777 are dead.
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    const std::string ir = mod->to_ir_string();
+    EXPECT_EQ(ir.find("store i64 111"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("store i64 777"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("store i64 222"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("store i64 333"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("store i64 444"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("store i64 445"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("store volatile i64 555"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("store atomic i64 666"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("store i64 888"), std::string::npos) << ir;
+  }
+
+  // 2. Scale benchmark: escaped %karyo_cstack_frame with 25,000 overwritten constant stores + non-stack load
+  //    eliminates all 24,999 dead stores in << 2 seconds.
+  {
+    std::string ir_txt =
+        "declare void @keep_val(i64)\n"
+        "define i64 @escaped_scale(ptr addrspace(1) %g, i64 %arg0) {\n"
+        "entry:\n"
+        "  %karyo_cstack_frame = alloca [1024 x i8], align 16\n"
+        "  %pti = ptrtoint ptr %karyo_cstack_frame to i64\n"
+        "  store i64 %pti, ptr addrspace(1) %g, align 8\n"
+        "  %slot = getelementptr inbounds i8, ptr %karyo_cstack_frame, i64 64\n"
+        "  %nonsk = inttoptr i64 %arg0 to ptr addrspace(1)\n";
+    for (int i = 0; i < 25000; ++i) {
+      ir_txt += "  store i64 " + std::to_string(i + 1) + ", ptr %slot, align 8\n";
+      if ((i % 250) == 0) {
+        ir_txt += "  %v" + std::to_string(i) + " = load i64, ptr addrspace(1) %nonsk, align 8\n";
+      }
+    }
+    ir_txt +=
+        "  ret i64 0\n"
+        "}\n";
+    auto mod = karyo::LiftedModule::from_ir(ir_txt, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    auto t0 = std::chrono::steady_clock::now();
+    const uint32_t removed = karyo::passes::eliminate_dead_alloca_stores(mod->module());
+    auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_EQ(removed, 25000u);
+    EXPECT_LT(elapsed_ms, 2000) << "elapsed_ms=" << elapsed_ms;
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
   }
 }

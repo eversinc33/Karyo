@@ -290,8 +290,11 @@ struct ConcolicMemorySpec {
   /// image sections unknown (path-local `mem_ov` stores outside stack/arenas are always invalidated).
   bool symbolic_store_invalidates_writable = false;
   /// When true (default), symbolic stores that may alias the local stack invalidate concrete
-  /// stack overlay bytes (narrowed to exact two-valued targets or provable byte ranges when possible).
-  /// Set false to preserve concrete stack overlay bytes across obfuscated/predicated symbolic stores.
+  /// stack overlay bytes (narrowed to exact two-valued targets or provable byte ranges when possible),
+  /// and locked/atomic stack RMWs (`xchg [rsp], reg`) lower conservatively as atomic instructions
+  /// once `stack_addr_escaped` becomes true.
+  /// Set false to preserve concrete stack overlay bytes across obfuscated/predicated symbolic stores
+  /// and continue concrete propagation on local-stack atomic RMWs even after a stack pointer escapes.
   bool symbolic_store_invalidates_stack = true;
   /// Additional promotable memory arenas (e.g., `MemoryArenaSpec{"vmctx", ctx_va - 0x100, 0x700}`).
   /// The synthetic frame `[stack_base, stack_top + shadow)` is automatically promoted as `"karyo_cstack"`.

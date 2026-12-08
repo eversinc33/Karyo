@@ -1360,9 +1360,10 @@ class NodeStepper {
         }
         SymVal addr = coerce_sv(read_vn(s, cinsn, op.inputs[1], ir), sess_.ptr_bits_, ir);
         if (plan.kind != LockedAtomicKind::None && s.op_idx == plan.first_load_idx) {
-          const bool is_private_local_stack = addr.cval && sess_.is_local_stack_va(addr.cval->getZExtValue()) &&
-                                              addr.cval->getZExtValue() + plan.width_bytes <= sess_.stack_arena_end_ &&
-                                              !s.st.stack_addr_escaped;
+          const bool local_stack_slot = addr.cval && sess_.is_local_stack_va(addr.cval->getZExtValue()) &&
+                                        plan.width_bytes <= sess_.stack_arena_end_ - addr.cval->getZExtValue();
+          const bool is_private_local_stack =
+              local_stack_slot && (!s.st.stack_addr_escaped || !sess_.opts_.memory.symbolic_store_invalidates_stack);
           if (!is_private_local_stack) {
             const uint32_t abytes = plan.width_bytes;
             const unsigned abits = abytes * 8;
@@ -1422,7 +1423,12 @@ class NodeStepper {
             }
             // Branchless 2-way concrete table load: fork into concrete `val0` / `val1` arms
             // and pin all state values sharing `fork_oid`.
-            llvm::Value* cond_i1 = ir.CreateICmpEQ(addr.ir, llvm::ConstantInt::get(addr.ir->getType(), va1));
+            const bool cmp_as_stack = sess_.opts_.fresh_stack && sess_.is_local_stack_va(va1) &&
+                                      (addr.is_stack_ptr || sess_.may_alias_local_stack(addr.ir, s));
+            llvm::Value* va1_ir = cmp_as_stack
+                                      ? sess_.emit_stack_va_ir(va1, addr.ir->getType()->getIntegerBitWidth(), ir)
+                                      : llvm::ConstantInt::get(addr.ir->getType(), va1);
+            llvm::Value* cond_i1 = ir.CreateICmpEQ(addr.ir, va1_ir);
             auto* t_bb = llvm::BasicBlock::Create(*sess_.ctx_, "forkT", sess_.out_fn_);
             auto* f_bb = llvm::BasicBlock::Create(*sess_.ctx_, "forkF", sess_.out_fn_);
             sess_.node_fork_bbs_[nk_].push_back(t_bb);

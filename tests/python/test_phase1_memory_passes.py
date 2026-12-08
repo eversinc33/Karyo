@@ -385,3 +385,56 @@ exit:
     assert "load i64, ptr addrspace(1) %p" in ir_b.text, (
         f"Load through mutual PHI cycle with non-base arm must remain addrspace(1):\n{ir_b.text}"
     )
+
+
+def test_dead_alloca_stores_soundness_and_escaped_frame_dse():
+    """DeadAllocaStores eliminates dead/overwritten stores on escaped frames while preserving live reads."""
+    # Escaped alloca via ptrtoint stored to addrspace(1):
+    # - 111 overwritten by 222 before aliasing load -> 111 removed, 222 preserved
+    # - 333 before non-stack (inttoptr %arg) load -> removed (disjoint provenance), final 444 before ret -> removed
+    # - 555 before external call / unreachable leaf -> preserved
+    ir = LiftedIR.from_ir(
+        _WIN64_HEADER
+        + """
+declare void @ext_fn()
+
+define i64 @dead_stores_escaped(i1 %cond, ptr addrspace(1) %gptr, i64 %arg) {
+entry:
+  %frame = alloca [64 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %frame, i64 0
+  %p8 = getelementptr inbounds i8, ptr %frame, i64 8
+  %pti = ptrtoint ptr %frame to i64
+  store i64 %pti, ptr addrspace(1) %gptr, align 8
+
+  store i64 111, ptr %p0, align 8
+  store i64 222, ptr %p0, align 8
+  %gv = load i64, ptr addrspace(1) %gptr, align 8
+  %ap = inttoptr i64 %gv to ptr
+  %av = load i64, ptr %ap, align 8
+
+  store i64 333, ptr %p8, align 8
+  %nonstk = inttoptr i64 %arg to ptr addrspace(1)
+  %nv = load i64, ptr addrspace(1) %nonstk, align 8
+  store i64 444, ptr %p8, align 8
+  br i1 %cond, label %dead_ret, label %halt
+
+dead_ret:
+  %sum = add i64 %av, %nv
+  ret i64 %sum
+
+halt:
+  store i64 555, ptr %p8, align 8
+  unreachable
+}
+""",
+        arch="x86_64",
+    )
+    ir.run_passes([passes.DeadAllocaStores])
+    ok, err = ir.verify()
+    assert ok, err
+    assert "store i64 111" not in ir.text
+    assert "store i64 333" not in ir.text
+    assert "store i64 444" not in ir.text
+    assert "store i64 222" in ir.text
+    assert "store i64 555" in ir.text
+

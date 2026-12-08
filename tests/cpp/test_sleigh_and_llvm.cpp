@@ -3900,3 +3900,108 @@ TEST(SleighLLVMTest, IatTraceSafetyAndSegValScoping) {
     }
   }
 }
+
+TEST(SleighLLVMTest, EscapedStackXchgRespectsSymbolicStoreInvalidatesStack) {
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh(karyo::Arch::X86_64);
+
+  // 1. Escape RSP to [rcx] (setting stack_addr_escaped = true), then perform a local-stack `xchg [rsp], esi`:
+  //    mov [rcx], rsp; sub rsp, 8; mov qword ptr [rsp], 0x2B103F82; mov esi, 0xFFD4EF81;
+  //    xchg dword ptr [rsp], esi; mov eax, esi; add rsp, 8; ret
+  const std::vector<uint8_t> stack_xchg = {
+      0x48, 0x89, 0x21,                                // mov [rcx], rsp
+      0x48, 0x83, 0xEC, 0x08,                          // sub rsp, 8
+      0x48, 0xC7, 0x04, 0x24, 0x82, 0x3F, 0x10, 0x2B,  // mov qword ptr [rsp], 0x2B103F82
+      0xBE, 0x81, 0xEF, 0xD4, 0xFF,                    // mov esi, 0xFFD4EF81
+      0x87, 0x34, 0x24,                                // xchg dword ptr [rsp], esi
+      0x89, 0xF0,                                      // mov eax, esi
+      0x48, 0x83, 0xC4, 0x08,                          // add rsp, 8
+      0xC3,                                            // ret
+  };
+  {
+    const auto pe = build_regression_pe64(stack_xchg);
+    auto img = karyo::PEImage::load_bytes(pe, "escaped_stk_xchg.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer explorer(*img, dis, sleigh);
+
+    // With symbolic_store_invalidates_stack = false: propagates concrete shadow cleanly.
+    karyo::ConcolicOptions opts_prop;
+    opts_prop.entry_va = 0x140001000ULL;
+    opts_prop.func_name = "stk_xchg_prop";
+    opts_prop.num_args = 1;
+    opts_prop.memory.symbolic_store_invalidates_stack = false;
+    opts_prop.node_key.track_rsp_in_ranges = {{0x140001000ULL, 0x140002000ULL}};
+    auto rep_prop = explorer.explore(ov, opts_prop);
+    ASSERT_NE(rep_prop.module, nullptr);
+    EXPECT_EQ(rep_prop.first_rsp_lost_va, 0u);
+    const std::string ir_prop = rep_prop.module->to_ir_string();
+    EXPECT_EQ(ir_prop.find("atomicrmw"), std::string::npos) << ir_prop;
+    EXPECT_NE(ir_prop.find("ret i64 722485122"), std::string::npos) << ir_prop;
+
+    // With symbolic_store_invalidates_stack = true (default): soundly emits atomicrmw xchg.
+    karyo::ConcolicOptions opts_safe = opts_prop;
+    opts_safe.func_name = "stk_xchg_safe";
+    opts_safe.memory.symbolic_store_invalidates_stack = true;
+    auto rep_safe = explorer.explore(ov, opts_safe);
+    ASSERT_NE(rep_safe.module, nullptr);
+    const std::string ir_safe = rep_safe.module->to_ir_string();
+    EXPECT_NE(ir_safe.find("atomicrmw xchg ptr"), std::string::npos) << ir_safe;
+    EXPECT_EQ(ir_safe.find("ret i64 722485122"), std::string::npos) << ir_safe;
+  }
+
+  // 2. Non-stack `xchg [rcx], esi` MUST still emit `atomicrmw xchg` even when symbolic_store_invalidates_stack=false.
+  {
+    const std::vector<uint8_t> heap_xchg = {
+        0x87, 0x31,  // xchg dword ptr [rcx], esi
+        0x89, 0xF0,  // mov eax, esi
+        0xC3,        // ret
+    };
+    const auto pe = build_regression_pe64(heap_xchg);
+    auto img = karyo::PEImage::load_bytes(pe, "heap_xchg.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer explorer(*img, dis, sleigh);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "heap_xchg";
+    opts.num_args = 2;
+    opts.memory.symbolic_store_invalidates_stack = false;
+    auto rep = explorer.explore(ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    EXPECT_NE(rep.module->to_ir_string().find("atomicrmw xchg ptr"), std::string::npos) << rep.module->to_ir_string();
+  }
+
+  // 3. Branchless two-valued stack-address load fork (`cmovne` between `[rsp]` and `[rsp+8]`)
+  //    compares against `%karyo_cstack_base`-relative pointer (never raw synthetic VA constant)
+  //    and simplifies cleanly to `select i1 ..., i64 22, i64 11` under Full post_opt.
+  {
+    const std::vector<uint8_t> two_val_stk_code = {
+        0x48, 0x83, 0xEC, 0x10,                                // sub rsp, 16
+        0x48, 0xC7, 0x04, 0x24, 0x0B, 0x00, 0x00, 0x00,        // mov qword ptr [rsp], 11
+        0x48, 0xC7, 0x44, 0x24, 0x08, 0x16, 0x00, 0x00, 0x00,  // mov qword ptr [rsp + 8], 22
+        0x48, 0x8D, 0x04, 0x24,                                // lea rax, [rsp]
+        0x48, 0x8D, 0x54, 0x24, 0x08,                          // lea rdx, [rsp + 8]
+        0x85, 0xC9,                                            // test ecx, ecx
+        0x48, 0x0F, 0x45, 0xC2,                                // cmovne rax, rdx
+        0x48, 0x8B, 0x00,                                      // mov rax, [rax]
+        0x48, 0x83, 0xC4, 0x10,                                // add rsp, 16
+        0xC3,                                                  // ret
+    };
+    const auto pe = build_regression_pe64(two_val_stk_code);
+    auto img = karyo::PEImage::load_bytes(pe, "twoval_stk_fork.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer explorer(*img, dis, sleigh);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "twoval_stk_fork";
+    opts.num_args = 1;
+    opts.fork_policy.fork_two_val_loads = true;
+    opts.post_opt.level = karyo::ConcolicOptLevel::Full;
+    auto rep = explorer.explore(ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_EQ(ir.find("8796093"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("select i1"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("i64 22"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("i64 11"), std::string::npos) << ir;
+  }
+}

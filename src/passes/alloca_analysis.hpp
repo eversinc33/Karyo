@@ -9,6 +9,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/Operator.h>
 
 #include <cstdint>
 #include <limits>
@@ -458,6 +459,135 @@ inline std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(
     }
   }
   return escapes;
+}
+
+/// Returns true if memory access through `ptr` may alias an already-escaped local stack alloca `ai`.
+/// Rejects disjoint segment spaces, other entry allocas/globals/arguments, and bounded pure
+/// `IntToPtr` derivations (while catching `PtrToInt` derivations and `ICmp` bit laundering).
+inline bool ptr_may_alias_escaped_alloca(const llvm::Value* ptr, const llvm::AllocaInst* ai,
+                                         const llvm::DataLayout& dl) {
+  if (!ptr || !ptr->getType()->isPointerTy()) return true;
+  const unsigned as = ptr->getType()->getPointerAddressSpace();
+  if (as == 256 || as == 257) return false;
+
+  const llvm::Value* base = ptr->stripPointerCastsAndAliases();
+  while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+    base = gep->getPointerOperand()->stripPointerCastsAndAliases();
+  }
+  if (base == ai) return true;
+  if (llvm::isa<llvm::AllocaInst>(base) || llvm::isa<llvm::GlobalValue>(base) ||
+      llvm::isa<llvm::ConstantPointerNull>(base) || llvm::isa<llvm::Argument>(base) ||
+      llvm::isa<llvm::UndefValue>(base)) {
+    return false;
+  }
+
+  auto is_inttoptr_op = [](const llvm::Value* v) -> const llvm::Operator* {
+    if (auto* op = llvm::dyn_cast<llvm::Operator>(v); op && op->getOpcode() == llvm::Instruction::IntToPtr) {
+      return op;
+    }
+    return nullptr;
+  };
+  const llvm::Operator* itp = is_inttoptr_op(base);
+  if (!itp) return true;
+
+  auto is_pure_bit_intrinsic = [](llvm::Intrinsic::ID id) -> bool {
+    switch (id) {
+      case llvm::Intrinsic::bswap:
+      case llvm::Intrinsic::bitreverse:
+      case llvm::Intrinsic::ctpop:
+      case llvm::Intrinsic::ctlz:
+      case llvm::Intrinsic::cttz:
+      case llvm::Intrinsic::fshl:
+      case llvm::Intrinsic::fshr:
+      case llvm::Intrinsic::umin:
+      case llvm::Intrinsic::umax:
+      case llvm::Intrinsic::smin:
+      case llvm::Intrinsic::smax:
+      case llvm::Intrinsic::abs:
+      case llvm::Intrinsic::uadd_sat:
+      case llvm::Intrinsic::usub_sat:
+      case llvm::Intrinsic::sadd_sat:
+      case llvm::Intrinsic::ssub_sat:
+      case llvm::Intrinsic::uadd_with_overflow:
+      case llvm::Intrinsic::usub_with_overflow:
+      case llvm::Intrinsic::sadd_with_overflow:
+      case llvm::Intrinsic::ssub_with_overflow:
+      case llvm::Intrinsic::umul_with_overflow:
+      case llvm::Intrinsic::smul_with_overflow:
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  constexpr size_t kMaxWork = 64;
+  std::vector<const llvm::Value*> work{itp->getOperand(0)};
+  llvm::DenseSet<const llvm::Value*> seen;
+  seen.insert(itp->getOperand(0));
+
+  while (!work.empty()) {
+    if (seen.size() > kMaxWork) return true;
+    const llvm::Value* cur = work.back();
+    work.pop_back();
+
+    if (cur == ai) return true;
+    if (llvm::isa<llvm::ConstantInt>(cur) || llvm::isa<llvm::ConstantAggregateZero>(cur) ||
+        llvm::isa<llvm::UndefValue>(cur) || llvm::isa<llvm::Argument>(cur) || llvm::isa<llvm::AllocaInst>(cur) ||
+        llvm::isa<llvm::GlobalValue>(cur) || llvm::isa<llvm::ConstantPointerNull>(cur)) {
+      continue;
+    }
+    if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(cur)) {
+      const llvm::Value* u = pti->getPointerOperand()->stripPointerCastsAndAliases();
+      while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(u)) {
+        u = gep->getPointerOperand()->stripPointerCastsAndAliases();
+      }
+      if (u != ai &&
+          (llvm::isa<llvm::AllocaInst>(u) || llvm::isa<llvm::GlobalValue>(u) || llvm::isa<llvm::Argument>(u))) {
+        continue;
+      }
+      return true;
+    }
+    auto push_val = [&](const llvm::Value* v) -> bool {
+      if (seen.insert(v).second) {
+        if (seen.size() > kMaxWork) return false;
+        work.push_back(v);
+      }
+      return true;
+    };
+    if (auto* cb = llvm::dyn_cast<llvm::CallBase>(cur)) {
+      if (const llvm::Function* cf = cb->getCalledFunction()) {
+        if (cf->getName() == intrinsics::kEntryReg) continue;
+        if (is_pure_bit_intrinsic(cf->getIntrinsicID())) {
+          for (const llvm::Value* arg : cb->args()) {
+            if (!push_val(arg)) return true;
+          }
+          continue;
+        }
+      }
+      return true;
+    }
+    if (llvm::isa<llvm::BinaryOperator>(cur) || llvm::isa<llvm::UnaryOperator>(cur) ||
+        llvm::isa<llvm::FreezeInst>(cur) || llvm::isa<llvm::CastInst>(cur) || llvm::isa<llvm::SelectInst>(cur) ||
+        llvm::isa<llvm::PHINode>(cur) || llvm::isa<llvm::ICmpInst>(cur) || llvm::isa<llvm::ExtractElementInst>(cur) ||
+        llvm::isa<llvm::InsertElementInst>(cur) || llvm::isa<llvm::ShuffleVectorInst>(cur) ||
+        llvm::isa<llvm::GEPOperator>(cur) || llvm::isa<llvm::BitCastOperator>(cur) ||
+        llvm::isa<llvm::AddrSpaceCastOperator>(cur)) {
+      const auto* op_node = llvm::cast<llvm::User>(cur);
+      for (const llvm::Value* opv : op_node->operands()) {
+        if (!push_val(opv)) return true;
+      }
+      continue;
+    }
+    if (const auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur);
+        ce && ce->getOpcode() != llvm::Instruction::PtrToInt && ce->getNumOperands() > 0) {
+      for (const llvm::Value* opv : ce->operands()) {
+        if (!push_val(opv)) return true;
+      }
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 }  // namespace karyo::passes

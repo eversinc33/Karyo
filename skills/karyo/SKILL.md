@@ -217,7 +217,7 @@ with proj.experiment("concolic_devirt") as exp:
         memory=karyo.ConcolicMemorySpec(
             writable_image="file",          # or "unknown" (treats non-Constant writable image sections as symbolic)
             symbolic_store_invalidates_writable=False,
-            symbolic_store_invalidates_stack=True,  # narrows bounded/two-val stack writes; set False for VMs with predicated dummy stack stores
+            symbolic_store_invalidates_stack=True,  # narrows bounded/two-val stack writes & preserves atomic lowering on escaped stack RMWs; set False to keep concrete shadow propagation on dummy stores and local-stack xchg [rsp], reg
             arenas=[karyo.MemoryArena("vmctx", ctx_va - 0x100, 0x700)],
         ),
         budgets=karyo.ConcolicBudgetSpec(
@@ -349,6 +349,7 @@ PYTHONPATH=build/python:python python3 -m karyo diff-test sample.karyo 0x1400010
 - `ir.promote_memory_arena(base_va, size, name="karyo_arena", zero_init=False, assume_isolated=False)`: Promotes arbitrary `[base_va, base_va + size)` memory arenas (`%vmctx`, `%karyo_cstack`) into `addrspace(0)` allocas so `SROA` scalarizes virtual registers and stack slots; fails closed on unpromoted aliasing `addrspace(1)` accesses unless `assume_isolated=True` (legacy `promote_vm_context` removed).
 - `passes.CleanupSplitPhis` (`"cleanup_split_phis"` / `ir.cleanup_split_phis()`): Collapses split 32/64-bit masked PHIs & Selects after `SROA`.
 - `passes.ForwardAllocaLoads` (`"forward_alloca_loads"`): Sound escape-aware intra-block byte-granular store-to-load forwarding for static allocas (handles overlapping/misaligned stores and large allocas where LLVM GVN hits `memdep-block-scan-limit`).
+- `passes.DeadAllocaStores` (`"dead_alloca_stores"`): Sound single-pass post-order byte-granular dead store elimination for static allocas (including escaped `%karyo_cstack_frame` allocas via `ptr_may_alias_escaped_alloca`).
 - `passes.DeadAlloca` (`"dead_alloca"`): Sound backward-reachability + `PostDominatorTree` control-dependence elimination for non-escaping static allocas stuck in closed dynamic-GEP RMW cycles (e.g., dead obfuscator chaff arrays).
 - `passes.LocalizeStackFrame` (`"localize_stack_frame"` / `ir.localize_stack_frame()`): Rewrites surviving typed `ptr inttoptr` synthetic concolic stack pointers recorded in persistent `!karyo.local_frame` metadata and `derives_from_frame` `addrspace(1)` accesses onto the live `%karyo_cstack_frame` / local `addrspace(0)` frame alloca while preserving plain integer constants and `@karyo.intrinsic.clobber_range` barriers (also invoked automatically before COFF emission).
 - `passes.ScalarizeAllocas` (`"scalarize_allocas<max_bytes=N>"`): Splits wide `i128`/`<2 x i64>` accesses on overlapping `addrspace(0)` allocas (`ir.split_overlapping_allocas()`) and lowers small non-escaping aggregate allocas (`<= max_bytes`, default `128`) with constant-offset accesses into per-byte `i8` allocas.
