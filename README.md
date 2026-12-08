@@ -71,7 +71,7 @@ Devirtualized Tencent VM DriverEntry for ACE:
 
 ### Disclaimer
 
-**Karyo** is experimental software, and as any software, not free of bugs. Feel free to [report bugs and request features via GitHub Issues](https://github.com/eversinc33/Karyo/issues). Please include a minimal reproducer (or the sample), the exact commands/scripts you ran, and the relevant logs.
+**Karyo** is experimental software, and as any software, not free of bugs. Feel free to [report bugs and request features via GitHub Issues](https://github.com/eversinc33/Karyo/issues). Please include a minimal reproducer (or the sample) and the relevant logs.
 
 ### License and Attribution
 
