@@ -979,6 +979,12 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           if (id != llvm::Intrinsic::lifetime_start && id != llvm::Intrinsic::lifetime_end) {
             escapes.insert(ii);
           }
+        } else if (auto* ci = llvm::dyn_cast<llvm::CallInst>(usr)) {
+          llvm::Function* cal_f = ci->getCalledFunction();
+          if (!(cal_f && cal_f->getName() == intrinsics::kClobberRange && ci->arg_size() >= 2 &&
+                ci->getArgOperand(0) == cur && u.getOperandNo() == 0)) {
+            escapes.insert(ci);
+          }
         } else if (auto* inst = llvm::dyn_cast<llvm::Instruction>(usr)) {
           escapes.insert(inst);
         } else {
@@ -1158,12 +1164,50 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
         for (const auto& [ai, eset] : alloca_escapes) {
           if (eset.contains(&inst)) currently_escaped.insert(ai);
         }
+        auto invalidate_alloca_range = [&](llvm::Value* ptr, llvm::Value* len_v) {
+          llvm::AllocaInst* ai = nullptr;
+          int64_t off = 0;
+          if (!resolve_ptr(ptr, ai, off)) {
+            if (auto* uai = find_underlying_tracked(ptr)) {
+              state[uai].clear();
+            } else {
+              for (llvm::AllocaInst* eai : currently_escaped)
+                state[eai].clear();
+            }
+            return;
+          }
+          auto* len_ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(len_v);
+          if (!len_ci || off < 0 || len_ci->getValue().getActiveBits() > 64 || len_ci->isMinusOne()) {
+            state[ai].clear();
+            return;
+          }
+          uint64_t len = len_ci->getZExtValue();
+          if (len > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - static_cast<uint64_t>(off) ||
+              len > 4096) {
+            state[ai].clear();
+            return;
+          }
+          auto& bmap = state[ai];
+          for (uint64_t k = 0; k < len; ++k) {
+            bmap.erase(off + static_cast<int64_t>(k));
+          }
+        };
         if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
           if (!llvm::isa<llvm::MemSetInst>(cb)) {
             auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb);
-            bool is_lifetime = ii && (ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
-                                      ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end);
-            if (!is_lifetime && !cb->doesNotAccessMemory() && !cb->onlyReadsMemory()) {
+            if (ii && (ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
+                       ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end)) {
+              if (ii->arg_size() >= 2) {
+                invalidate_alloca_range(ii->getArgOperand(1), ii->getArgOperand(0));
+              }
+              continue;
+            }
+            if (llvm::Function* cal_f = cb->getCalledFunction();
+                cal_f && cal_f->getName() == intrinsics::kClobberRange && cb->arg_size() >= 2) {
+              invalidate_alloca_range(cb->getArgOperand(0), cb->getArgOperand(1));
+              continue;
+            }
+            if (!cb->doesNotAccessMemory() && !cb->onlyReadsMemory()) {
               for (llvm::AllocaInst* eai : currently_escaped)
                 state[eai].clear();
             }
@@ -1215,7 +1259,8 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           }
           llvm::Value* val = si->getValueOperand();
           unsigned w = byte_width_of(val->getType());
-          if (si->isVolatile() || si->isAtomic() || off < 0 || w == 0) {
+          if (si->isVolatile() || si->isAtomic() || off < 0 || w == 0 ||
+              off > std::numeric_limits<int64_t>::max() - static_cast<int64_t>(w)) {
             state[ai].clear();
             continue;
           }

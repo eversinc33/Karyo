@@ -8,11 +8,15 @@
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/pe_patcher.hpp>
+#include "../../src/passes/alloca_analysis.hpp"
 
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/PassManager.h>
+#include <llvm/Passes/PassBuilder.h>
 
 #include <algorithm>
 #include <cstring>
@@ -2490,4 +2494,213 @@ TEST(Phase2PassesTest, Phase1Soundness_FuncSummarySoundness) {
     ASSERT_TRUE(sum.analyzed);
     EXPECT_FALSE(contains_reg(sum.regs_preserved, "EDX"));
   }
+}
+
+TEST(Phase2PassesTest, AllocaAnalysisDynamicClobberRangeMustNotBeSilentlyIgnored) {
+  const std::string ir = R"(
+declare void @karyo.intrinsic.clobber_range(ptr, i64)
+
+define void @dyn_clob(i64 %idx, i64 %len) {
+entry:
+  %a = alloca [16 x i8], align 8
+  %b = alloca [16 x i8], align 8
+  call void @karyo.intrinsic.clobber_range(ptr %a, i64 %len)
+  %p = getelementptr i8, ptr %b, i64 %idx
+  call void @karyo.intrinsic.clobber_range(ptr %p, i64 8)
+  ret void
+}
+)";
+  auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm, nullptr);
+  auto* fn = lm->module().getFunction("dyn_clob");
+  ASSERT_NE(fn, nullptr);
+  const auto& dl = lm->module().getDataLayout();
+
+  llvm::AllocaInst* a = nullptr;
+  llvm::AllocaInst* b = nullptr;
+  for (auto& I : fn->getEntryBlock()) {
+    if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+      if (ai->getName() == "a") a = ai;
+      if (ai->getName() == "b") b = ai;
+    }
+  }
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(b, nullptr);
+
+  // With require_constant_offsets=true, dynamic length / dynamic offset clobbers must escape.
+  {
+    karyo::passes::AllocaAnalysisOptions opts;
+    opts.allow_clobber_range = true;
+    opts.require_constant_offsets = true;
+    opts.check_access_in_bounds = true;
+    auto sum_a = karyo::passes::analyze_static_alloca(a, dl, opts);
+    auto sum_b = karyo::passes::analyze_static_alloca(b, dl, opts);
+    EXPECT_TRUE(sum_a.escaped) << "Dynamic clobber_range length must escape when require_constant_offsets=true";
+    EXPECT_TRUE(sum_b.escaped) << "Dynamic clobber_range offset must escape when require_constant_offsets=true";
+  }
+
+  // With require_constant_offsets=false, dynamic clobbers must be recorded in clobber_ranges (never dropped).
+  {
+    karyo::passes::AllocaAnalysisOptions opts;
+    opts.allow_clobber_range = true;
+    opts.require_constant_offsets = false;
+    opts.check_access_in_bounds = true;
+    auto sum_a = karyo::passes::analyze_static_alloca(a, dl, opts);
+    auto sum_b = karyo::passes::analyze_static_alloca(b, dl, opts);
+    EXPECT_FALSE(sum_a.escaped);
+    ASSERT_EQ(sum_a.clobber_ranges.size(), 1u);
+    EXPECT_FALSE(sum_a.clobber_ranges[0].has_const_offset);
+    EXPECT_FALSE(sum_b.escaped);
+    ASSERT_EQ(sum_b.clobber_ranges.size(), 1u);
+    EXPECT_FALSE(sum_b.clobber_ranges[0].has_const_offset);
+  }
+}
+
+TEST(Phase2PassesTest, DeadAllocaEliminatesSelfUpdatingCycleAndPreservesLivePtrCycle) {
+  // Part A: Dead alloca whose only users are a self-updating load -> add -> store cycle.
+  const std::string ir_dead = R"(
+define i64 @dead_cycle(i64 %x) {
+entry:
+  %dead = alloca i64, align 8
+  store i64 0, ptr %dead, align 8
+  %v0 = load i64, ptr %dead, align 8
+  %v1 = add i64 %v0, 1
+  store i64 %v1, ptr %dead, align 8
+  %retv = add i64 %x, 5
+  ret i64 %retv
+}
+)";
+  auto lm_dead = karyo::LiftedModule::from_ir(ir_dead, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm_dead, nullptr);
+  uint32_t removed = karyo::passes::eliminate_dead_allocas(lm_dead->module());
+  EXPECT_GT(removed, 0u);
+  std::string err;
+  ASSERT_TRUE(lm_dead->verify(&err)) << err;
+  EXPECT_EQ(lm_dead->metrics().alloca_count, 0u) << lm_dead->to_ir_string();
+
+  // Part B: Indirectly live pointer cycle (%p1 <-> %p2 where %p2 escapes/feeds return).
+  const std::string ir_live = R"(
+define i1 @live_ptr_cycle(i1 %cond, i32 %n) {
+entry:
+  %a = alloca i64, align 8
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %p1 = phi ptr [ %a, %entry ], [ %p2, %loop ]
+  %p2 = select i1 %cond, ptr %p1, ptr %a
+  %ni = add i32 %i, 1
+  %done = icmp uge i32 %ni, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %res = icmp ne ptr %p2, null
+  ret i1 %res
+}
+)";
+  auto lm_live = karyo::LiftedModule::from_ir(ir_live, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm_live, nullptr);
+  (void)karyo::passes::eliminate_dead_allocas(lm_live->module());
+  ASSERT_TRUE(lm_live->verify(&err)) << err;
+  EXPECT_EQ(lm_live->metrics().alloca_count, 1u) << lm_live->to_ir_string();
+}
+
+TEST(Phase2PassesTest, ForwardAllocaLoadsRespectsLifetimeAndClobberRange) {
+  // Part A: lifetime.end + lifetime.start invalidates prior stored value.
+  const std::string ir_lt = R"(
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+
+define i64 @lt_invalid(ptr %out) {
+entry:
+  %a = alloca i64, align 8
+  call void @llvm.lifetime.start.p0(i64 8, ptr %a)
+  store i64 42, ptr %a, align 8
+  call void @llvm.lifetime.end.p0(i64 8, ptr %a)
+  call void @llvm.lifetime.start.p0(i64 8, ptr %a)
+  %v = load i64, ptr %a, align 8
+  ret i64 %v
+}
+)";
+  auto lm_lt = karyo::LiftedModule::from_ir(ir_lt, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm_lt, nullptr);
+  uint32_t fwd_lt = karyo::passes::forward_alloca_loads(lm_lt->module());
+  EXPECT_EQ(fwd_lt, 0u) << "Must not forward across lifetime.end/lifetime.start:\n" << lm_lt->to_ir_string();
+
+  // Part B: clobber_range([0..8)) invalidates [0..8) while keeping disjoint [8..16) forwardable.
+  const std::string ir_clob = R"(
+declare void @karyo.intrinsic.clobber_range(ptr, i64)
+
+define i64 @partial_clob() {
+entry:
+  %a = alloca [16 x i8], align 8
+  store i64 42, ptr %a, align 8
+  %hi_ptr = getelementptr i8, ptr %a, i64 8
+  store i64 99, ptr %hi_ptr, align 8
+  call void @karyo.intrinsic.clobber_range(ptr %a, i64 8)
+  %v_lo = load i64, ptr %a, align 8
+  %v_hi = load i64, ptr %hi_ptr, align 8
+  %sum = add i64 %v_lo, %v_hi
+  ret i64 %sum
+}
+)";
+  auto lm_clob = karyo::LiftedModule::from_ir(ir_clob, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm_clob, nullptr);
+  uint32_t fwd_clob = karyo::passes::forward_alloca_loads(lm_clob->module());
+  EXPECT_EQ(fwd_clob, 1u) << "Only disjoint [8..16) load should forward:\n" << lm_clob->to_ir_string();
+  EXPECT_NE(lm_clob->to_ir_string().find("add i64 %v_lo, 99"), std::string::npos) << lm_clob->to_ir_string();
+}
+
+TEST(Phase2PassesTest, TargetWriteSummaryDetectsAddrSpaceCastWrite) {
+  const std::string ir = R"(
+define i64 @addrspace_alias_store() {
+entry:
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %castp = addrspacecast ptr addrspace(1) %gp to ptr
+  store i64 7, ptr %castp, align 8
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)";
+  auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm, nullptr);
+  karyo::OverlayMap ov;
+  ov.add_region(0x140003000ULL, {0x7B, 0, 0, 0, 0, 0, 0, 0}, karyo::MemoryMutability::Constant, "rodata");
+  uint32_t folded = karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov);
+  EXPECT_EQ(folded, 0u) << "Must not fold overlay load aliased via addrspacecast store:\n" << lm->to_ir_string();
+}
+
+TEST(Phase2PassesTest, CoBRAMBAPassPreservesAnalysesSoundly) {
+  const std::string ir = R"(
+define i64 @trivial_branch(i64 %x) {
+entry:
+  br i1 true, label %t, label %f
+t:
+  ret i64 %x
+f:
+  ret i64 0
+}
+)";
+  auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm, nullptr);
+  llvm::ModuleAnalysisManager MAM;
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  karyo::CoBRAMBAPass pass;
+  llvm::PreservedAnalyses pa = pass.run(lm->module(), MAM);
+  EXPECT_FALSE(pa.areAllPreserved()) << "CoBRAMBAPass ran early-cse,instcombine mutating CFG and must not return all()";
+
+  auto lm2 = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm2, nullptr);
+  EXPECT_NO_THROW(lm2->run_passes("function(mem2reg,instcombine,dce)"));
+  EXPECT_NO_THROW(lm2->run_passes("cobra_mba<verify_z3=0;max_vars=4>"));
+  EXPECT_THROW(lm2->run_passes("instcombine;dce=1"), std::runtime_error);
 }

@@ -1453,7 +1453,7 @@ PyObject* py_module_fold_opaque_predicates(PyObject*, PyObject* args) {
   }
   KARYO_PY_TRY
   return PyLong_FromUnsignedLong(
-      karyo::passes::fold_opaque_predicates(*m, ov.get(), static_cast<uint32_t>(timeout_ms)));
+      karyo::passes::fold_opaque_predicates(m->module(), m->arch(), ov.get(), static_cast<uint32_t>(timeout_ms)));
   KARYO_PY_CATCH
 }
 
@@ -1504,7 +1504,7 @@ PyObject* py_module_resolve_indirect_branches(PyObject*, PyObject* args) {
   }
   KARYO_PY_TRY
   return PyLong_FromUnsignedLong(karyo::passes::resolve_indirect_branches(
-      *m, ov.get(), static_cast<uint32_t>(max_targets), static_cast<uint32_t>(timeout_ms)));
+      m->module(), m->arch(), ov.get(), static_cast<uint32_t>(max_targets), static_cast<uint32_t>(timeout_ms)));
   KARYO_PY_CATCH
 }
 
@@ -1521,7 +1521,7 @@ PyObject* py_module_simplify_mba_cobra(PyObject*, PyObject* args) {
   if (!m) return nullptr;
   KARYO_PY_TRY
   return PyLong_FromUnsignedLong(karyo::passes::simplify_mba_cobra(
-      *m, verify_z3 != 0, static_cast<uint32_t>(max_vars), static_cast<uint32_t>(min_ast_size),
+      m->module(), verify_z3 != 0, static_cast<uint32_t>(max_vars), static_cast<uint32_t>(min_ast_size),
       static_cast<uint32_t>(total_timeout_ms), static_cast<uint32_t>(max_exprs)));
   KARYO_PY_CATCH
 }

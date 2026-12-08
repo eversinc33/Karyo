@@ -316,6 +316,16 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
             unsafe = true;
             break;
           }
+        } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(cur)) {
+          if (st->isVolatile() || st->isAtomic() || !is_all_dead_access(st)) {
+            unsafe = true;
+            break;
+          }
+        } else if (auto* ms = llvm::dyn_cast<llvm::MemSetInst>(cur)) {
+          if (ms->isVolatile() || !is_all_dead_access(ms)) {
+            unsafe = true;
+            break;
+          }
         } else if (cur->mayHaveSideEffects() || cur->isTerminator() ||
                    (!llvm::isa<llvm::PHINode>(cur) && !llvm::isSafeToSpeculativelyExecute(cur))) {
           unsafe = true;
@@ -346,14 +356,14 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
   uint32_t changes = 0;
   std::unordered_set<llvm::Instruction*> dead_closure;
   std::deque<llvm::Instruction*> cq;
-  std::vector<llvm::Instruction*> to_erase_mem;
   for (llvm::BasicBlock& BB : F) {
     for (llvm::Instruction& I : BB) {
       if (!is_all_dead_access(&I)) continue;
-      if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-        if (dead_closure.insert(ld).second) cq.push_back(ld);
-      } else if (llvm::isa<llvm::StoreInst>(&I) || llvm::isa<llvm::MemSetInst>(&I) || is_lifetime_intrinsic(&I)) {
-        to_erase_mem.push_back(&I);
+      if (llvm::isa<llvm::LoadInst>(&I) || llvm::isa<llvm::StoreInst>(&I) || llvm::isa<llvm::MemSetInst>(&I) ||
+          is_lifetime_intrinsic(&I)) {
+        if (dead_closure.insert(&I).second && !I.getType()->isVoidTy()) {
+          cq.push_back(&I);
+        }
       }
     }
   }
@@ -391,11 +401,6 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
     }
   }
 
-  for (llvm::Instruction* dead : to_erase_mem) {
-    dead->eraseFromParent();
-    ++changes;
-  }
-
   // Sweep now-dead pointer GEPs/casts/PHIs/selects (including dead pointer PHI cycles) and dead allocas.
   auto is_dead_ptr_val = [&](llvm::Instruction* inst) -> bool {
     auto it = val_allocas.find(inst);
@@ -426,22 +431,30 @@ uint32_t run_dead_alloca_on_function(llvm::Function& F) {
     }
   }
 
-  std::vector<llvm::Instruction*> cyc_dead_ptrs;
+  std::unordered_set<llvm::Instruction*> cyc_dead_ptrs;
   for (llvm::BasicBlock& BB : F) {
     for (llvm::Instruction& I : BB) {
       if (is_dead_ptr_val(&I)) {
-        bool only_dead_ptr_users = true;
-        for (llvm::User* u : I.users()) {
-          auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
-          if (!ui || !is_dead_ptr_val(ui)) {
-            only_dead_ptr_users = false;
-            break;
-          }
-        }
-        if (only_dead_ptr_users) {
-          cyc_dead_ptrs.push_back(&I);
+        cyc_dead_ptrs.insert(&I);
+      }
+    }
+  }
+  bool pruned_cyc = true;
+  while (pruned_cyc && !cyc_dead_ptrs.empty()) {
+    pruned_cyc = false;
+    std::vector<llvm::Instruction*> drop;
+    for (llvm::Instruction* dp : cyc_dead_ptrs) {
+      for (llvm::User* u : dp->users()) {
+        auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
+        if (!ui || !cyc_dead_ptrs.contains(ui)) {
+          drop.push_back(dp);
+          break;
         }
       }
+    }
+    for (llvm::Instruction* dp : drop) {
+      cyc_dead_ptrs.erase(dp);
+      pruned_cyc = true;
     }
   }
   for (llvm::Instruction* dp : cyc_dead_ptrs) {

@@ -11,6 +11,7 @@
 
 namespace llvm {
 class ConstantInt;
+class DominatorTree;
 class Value;
 }  // namespace llvm
 
@@ -58,6 +59,8 @@ struct FiniteDomainOptions {
   /// Optional alias predicate for `overlay` loads: returns true if the enclosing function
   /// may write to `[va, va + size_bytes)`.
   std::function<bool(VA, uint64_t)> may_alias_target_write;
+  /// Optional precomputed DominatorTree for the enclosing function.
+  const llvm::DominatorTree* dt = nullptr;
 };
 
 /// Returns true if the def-use cone rooted at `root` contains `undef`, `poison`, or `freeze`
@@ -73,7 +76,8 @@ DomainCertainty is_provably_boolean(const llvm::Value* v);
 /// Exact lockstep boolean-domain cone evaluator over `{0, 1}` leaves (scalar & `<2 x iN>`) and
 /// lockstep same-block `PHINode`s, supporting integer bitwidths up to 128 bits via `llvm::APInt`.
 FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01 = true, uint32_t max_leaves = 14,
-                                uint32_t max_targets = 0, bool reject_undef_poison_freeze = false);
+                                uint32_t max_targets = 0, bool reject_undef_poison_freeze = false,
+                                const llvm::DominatorTree* dt = nullptr);
 
 /// Per-bucket exact implications produced by `analyze_boolean_cone_implications`.
 struct BooleanConeBucket {
@@ -102,7 +106,7 @@ struct BooleanConeImplications {
 /// depends on non-boolean leaves, touches a cycle, or triggers an out-of-range shift.
 BooleanConeImplications analyze_boolean_cone_implications(
     const llvm::Value* root, uint32_t num_buckets, const std::function<int32_t(const llvm::APInt&)>& classify_output,
-    uint32_t max_leaves = 12);
+    uint32_t max_leaves = 12, const llvm::DominatorTree* dt = nullptr);
 
 /// Unified static finite-target evaluator combining:
 /// 1. Optional `undef`/`poison`/`freeze` rejection,

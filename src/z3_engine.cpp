@@ -4,6 +4,7 @@
 #include <karyo/x86_semantics.hpp>
 #include <karyo/z3_engine.hpp>
 #include <karyo/z3_ir_eval.hpp>
+#include "passes/pass_utils.hpp"
 
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/IR/CFG.h>
@@ -642,67 +643,6 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
   }
 
   return res;
-}
-
-// Returns true if any instruction in `F` may write to target memory (`addrspace(1)`)
-// overlapping `[load_va, load_va + load_bytes)`.
-bool may_alias_target_write(const llvm::Function& F, VA load_va, uint64_t load_bytes) {
-  const llvm::DataLayout& dl = F.getParent()->getDataLayout();
-  auto extract_const_va = [](const llvm::Value* ptr) -> std::optional<VA> {
-    const llvm::Value* cur = ptr;
-    if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
-      cur = itp->getOperand(0);
-    } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
-      if (ce->getOpcode() == llvm::Instruction::IntToPtr) cur = ce->getOperand(0);
-    }
-    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
-      if (ci->getBitWidth() <= 64) return static_cast<VA>(ci->getZExtValue());
-    }
-    return std::nullopt;
-  };
-  auto ranges_overlap = [](VA a, uint64_t len_a, VA b, uint64_t len_b) -> bool {
-    if (len_a == 0 || len_b == 0) return false;
-    VA a_end = (UINT64_MAX - a < len_a - 1) ? UINT64_MAX : (a + len_a - 1);
-    VA b_end = (UINT64_MAX - b < len_b - 1) ? UINT64_MAX : (b + len_b - 1);
-    return a <= b_end && b <= a_end;
-  };
-
-  for (const auto& BB : F) {
-    for (const auto& I : BB) {
-      if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-        if (si->getPointerAddressSpace() != kTargetAS) continue;
-        if (auto s_va = extract_const_va(si->getPointerOperand())) {
-          uint64_t s_bytes = dl.getTypeStoreSize(si->getValueOperand()->getType());
-          if (s_bytes == 0 || ranges_overlap(*s_va, s_bytes, load_va, load_bytes)) {
-            return true;
-          }
-        } else {
-          return true;
-        }
-        continue;
-      }
-      if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
-        if (rmw->getPointerAddressSpace() == kTargetAS) return true;
-        continue;
-      }
-      if (auto* cmpx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
-        if (cmpx->getPointerAddressSpace() == kTargetAS) return true;
-        continue;
-      }
-      if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
-        if (cb->doesNotAccessMemory() || cb->onlyReadsMemory() || cb->onlyAccessesInaccessibleMemory()) continue;
-        if (const auto* callee = cb->getCalledFunction()) {
-          const intrinsics::Z3Policy ipol = intrinsics::z3_policy(intrinsics::classify(callee->getName()));
-          if (ipol == intrinsics::Z3Policy::IndirectJump || ipol == intrinsics::Z3Policy::PureEntryUF ||
-              ipol == intrinsics::Z3Policy::FreshPerInvocation) {
-            continue;
-          }
-        }
-        return true;
-      }
-    }
-  }
-  return false;
 }
 
 // ============================================================================
@@ -1882,21 +1822,15 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
   return result;
 }
 
-uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* overlay, uint32_t timeout_ms,
+uint32_t Z3Engine::fold_opaque_predicates(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint32_t timeout_ms,
                                           uint32_t max_loop_iters) {
-  llvm::Function* F = find_main_func_mut(mod.module());
+  llvm::Function* F = find_main_func_mut(mod);
   if (!F) return 0;
 
   try {
-    // Sound over-approximate Cone-of-Influence + Dominator-Edge Z3 opaque predicate solver:
-    // - Avoids whole-function loop unrolling (which is unsound on >N-iteration CFF loops and
-    //   exponentially slow on 200+ block functions).
-    // - Models loop PHIs, non-constant loads, and arguments as memoized free bitvectors (with exact
-    //   inductive constant-set disjunctions bounded by `max_loop_iters` for loop-carried PHIs),
-    //   and conjoins dominating branch-edge conditions proven via
-    //   `llvm::DominatorTree::dominates(BasicBlockEdge, BB)`.
     llvm::DominatorTree DT(*F);
-    const uint32_t ptr_bits = (mod.arch() == Arch::X86_64) ? 64 : 32;
+    const passes::TargetWriteSummary target_writes = passes::TargetWriteSummary::collect(*F, arch);
+    const uint32_t ptr_bits = (arch == Arch::X86_64) ? 64 : 32;
 
     z3::context ctx;
     z3::params p(ctx);
@@ -2230,7 +2164,7 @@ uint32_t Z3Engine::fold_opaque_predicates(LiftedModule& mod, const OverlayMap* o
             if (ci->getBitWidth() <= 64) {
               const VA load_va = static_cast<VA>(ci->getZExtValue());
               const uint64_t load_bytes = v_bw / 8;
-              if (!may_alias_target_write(*F, load_va, load_bytes)) {
+              if (!target_writes.may_alias_any(load_va, load_bytes)) {
                 if (auto cval = overlay->read_const_uint(load_va, load_bytes)) {
                   z3::expr ce_val = ctx.bv_val(*cval, v_bw);
                   cone_memo.emplace(v, ce_val);
@@ -2401,13 +2335,16 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
   }
   if (all_sites.empty()) return {};
 
+  const passes::TargetWriteSummary target_writes = passes::TargetWriteSummary::collect(F, arch);
   FiniteDomainOptions fd_opts;
   fd_opts.strict_01 = true;
   fd_opts.max_leaves = 14;
   fd_opts.max_targets = max_targets;
   fd_opts.max_depth = 12;
   fd_opts.overlay = overlay;
-  fd_opts.may_alias_target_write = [&F](VA pva, uint64_t bytes) { return may_alias_target_write(F, pva, bytes); };
+  fd_opts.may_alias_target_write = [&target_writes](VA pva, uint64_t bytes) {
+    return target_writes.may_alias_any(pva, bytes);
+  };
 
   std::unordered_map<const llvm::CallInst*, IndirectTargetSet> static_results;
   std::unordered_set<const llvm::CallInst*> statically_complete_sites;
@@ -2605,14 +2542,14 @@ std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const Lifted
   return out;
 }
 
-uint32_t Z3Engine::resolve_in_module_indirect_branches(LiftedModule& mod, const OverlayMap* overlay,
+uint32_t Z3Engine::resolve_in_module_indirect_branches(llvm::Module& mod, Arch arch, const OverlayMap* overlay,
                                                        uint32_t max_targets, uint32_t timeout_ms) {
-  llvm::Function* F = find_main_func_mut(mod.module());
+  llvm::Function* F = find_main_func_mut(mod);
   if (!F) return 0;
 
   std::vector<EnumeratedIndirectSite> sites;
   try {
-    sites = enumerate_indirect_targets_for_func(*F, mod.arch(), overlay, max_targets, timeout_ms, /*max_loop_iters=*/4);
+    sites = enumerate_indirect_targets_for_func(*F, arch, overlay, max_targets, timeout_ms, /*max_loop_iters=*/4);
   } catch (const z3::exception&) {
     return 0;
   }

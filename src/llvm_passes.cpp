@@ -3,12 +3,15 @@
 #include <karyo/llvm_passes.hpp>
 #include <karyo/z3_engine.hpp>
 
+#include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/Passes/PassBuilder.h>
 
+#include <cctype>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace karyo {
@@ -22,28 +25,80 @@ std::string trim(const std::string& s) {
   return s.substr(a, b - a + 1);
 }
 
+std::string normalize_instcombine_tokens(const std::string& pipeline) {
+  std::string out;
+  out.reserve(pipeline.size() + 32);
+  size_t i = 0;
+  while (i < pipeline.size()) {
+    const unsigned char ch = static_cast<unsigned char>(pipeline[i]);
+    if (std::isalnum(ch) || ch == '_' || ch == '-') {
+      size_t j = i;
+      int angle_depth = 0;
+      while (j < pipeline.size()) {
+        const unsigned char cj = static_cast<unsigned char>(pipeline[j]);
+        if (cj == '<') {
+          ++angle_depth;
+        } else if (cj == '>' && angle_depth > 0) {
+          --angle_depth;
+          ++j;
+          if (angle_depth == 0) break;
+          continue;
+        } else if (angle_depth == 0 && !(std::isalnum(cj) || cj == '_' || cj == '-')) {
+          break;
+        }
+        ++j;
+      }
+      const std::string_view tok(pipeline.data() + i, j - i);
+      if (tok == "instcombine") {
+        out.append("instcombine<max-iterations=4>");
+      } else {
+        out.append(tok);
+      }
+      i = j;
+    } else {
+      out.push_back(pipeline[i++]);
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 namespace passes {
 
-uint32_t simplify_mba_cobra(LiftedModule& lm, bool verify_z3, uint32_t max_vars, uint32_t min_ast_size,
+uint32_t simplify_mba_cobra(llvm::Module& mod, bool verify_z3, uint32_t max_vars, uint32_t min_ast_size,
                             uint32_t total_timeout_ms, uint32_t max_exprs) {
-  return CoBRAEngine::simplify_module(lm, verify_z3, max_vars, min_ast_size, total_timeout_ms, max_exprs);
+  return CoBRAEngine::simplify_module(mod, verify_z3, max_vars, min_ast_size, total_timeout_ms, max_exprs);
 }
 
-uint32_t fold_opaque_predicates(LiftedModule& lm, const OverlayMap* overlay, uint32_t timeout_ms) {
-  return Z3Engine::fold_opaque_predicates(lm, overlay, timeout_ms);
+uint32_t fold_opaque_predicates(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint32_t timeout_ms) {
+  return Z3Engine::fold_opaque_predicates(mod, arch, overlay, timeout_ms);
 }
 
-uint32_t resolve_indirect_branches(LiftedModule& lm, const OverlayMap* overlay, uint32_t max_targets,
+uint32_t resolve_indirect_branches(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint32_t max_targets,
                                    uint32_t timeout_ms) {
-  return Z3Engine::resolve_in_module_indirect_branches(lm, overlay, max_targets, timeout_ms);
+  return Z3Engine::resolve_in_module_indirect_branches(mod, arch, overlay, max_targets, timeout_ms);
 }
 
 }  // namespace passes
 
+llvm::PreservedAnalyses CoBRAMBAPass::run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+  bool has_defs = false;
+  for (const auto& f : mod) {
+    if (!f.isDeclaration() && !f.empty()) {
+      has_defs = true;
+      break;
+    }
+  }
+  (void)passes::simplify_mba_cobra(mod, verify_z3, max_vars, min_ast_size, total_timeout_ms, max_exprs);
+  // simplify_mba_cobra runs early-cse and instcombine across non-empty functions even when 0 MBA roots rewrite.
+  if (!has_defs) return llvm::PreservedAnalyses::all();
+  return llvm::PreservedAnalyses::none();
+}
+
 IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap* overlay) {
   if (pipeline.empty()) return metrics();
+  const std::string normalized_pipeline = normalize_instcombine_tokens(pipeline);
 
   llvm::LoopAnalysisManager LAM;
   llvm::FunctionAnalysisManager FAM;
@@ -56,13 +111,14 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
   PB.registerFunctionAnalyses(FAM);
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
-  register_karyo_passes(PB, *this, overlay);
+  register_karyo_passes(PB, arch_, overlay);
 
   // If the caller already passed structured NewPM syntax (contains '(' or ')'), parse directly.
-  if (pipeline.find('(') != std::string::npos || pipeline.find(')') != std::string::npos) {
+  if (normalized_pipeline.find('(') != std::string::npos || normalized_pipeline.find(')') != std::string::npos) {
     llvm::ModulePassManager MPM;
-    if (auto err = PB.parsePassPipeline(MPM, pipeline)) {
-      throw std::runtime_error("Invalid LLVM pass pipeline '" + pipeline + "': " + llvm::toString(std::move(err)));
+    if (auto err = PB.parsePassPipeline(MPM, normalized_pipeline)) {
+      throw std::runtime_error("Invalid LLVM pass pipeline '" + normalized_pipeline +
+                               "': " + llvm::toString(std::move(err)));
     }
     MPM.run(*mod_, MAM);
   } else {
@@ -70,7 +126,7 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
     // `default<O*>`, and LLVM module passes) and function-level pass groups wrapped in `function(...)`.
     std::vector<std::string> tokens;
     {
-      std::stringstream ss(pipeline);
+      std::stringstream ss(normalized_pipeline);
       std::string tok;
       while (std::getline(ss, tok, ',')) {
         tok = trim(tok);
@@ -103,7 +159,7 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
     };
 
     for (const auto& tok : tokens) {
-      std::string norm = (tok == "instcombine") ? "instcombine<max-iterations=4>" : tok;
+      std::string norm = tok;
       if (is_module_level(norm)) {
         flush_fn();
         module_elems.push_back(std::move(norm));

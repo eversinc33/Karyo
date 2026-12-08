@@ -617,7 +617,7 @@ uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::D
             }
             return static_cast<int32_t>(def_bucket);
           },
-          /*max_leaves=*/12);
+          /*max_leaves=*/12, &DT);
     } else if (auto* br = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
                br && br->isConditional() && br->getSuccessor(0) != br->getSuccessor(1) &&
                !llvm::isa<llvm::Constant>(br->getCondition())) {
@@ -625,7 +625,7 @@ uint32_t specialize_under_dominating_conditions(llvm::Function& F, const llvm::D
       slot->succ_bucket[br->getSuccessor(0)] = 1;
       slot->imps = analyze_boolean_cone_implications(
           br->getCondition(), 2, [](const llvm::APInt& out_v) -> int32_t { return out_v.isOne() ? 1 : 0; },
-          /*max_leaves=*/12);
+          /*max_leaves=*/12, &DT);
     }
     return *slot;
   };

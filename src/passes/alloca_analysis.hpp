@@ -226,17 +226,22 @@ inline AllocaSummary analyze_static_alloca(llvm::AllocaInst* ai, const llvm::Dat
         if (opts.allow_clobber_range && cal_f && cal_f->getName() == intrinsics::kClobberRange &&
             call->arg_size() >= 2 && call->getArgOperand(0) == cur && u.getOperandNo() == 0) {
           auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
-          if (len_ci && len_ci->getValue().getActiveBits() <= 64) {
-            uint64_t len = len_ci->getZExtValue();
-            uint64_t off = 0;
-            if (resolve_const_off(cur, off) && len <= std::numeric_limits<uint64_t>::max() - off) {
-              if (opts.check_access_in_bounds && !in_bounds(off, len)) {
-                summary.escaped = true;
-                break;
-              }
-              summary.clobber_ranges.push_back({call, off, len, true});
-            }
+          const bool has_const_len = len_ci && len_ci->getValue().getActiveBits() <= 64;
+          const uint64_t len = has_const_len ? len_ci->getZExtValue() : 0;
+          uint64_t off = 0;
+          bool has_off = has_const_len && resolve_const_off(cur, off);
+          if (has_off && len > std::numeric_limits<uint64_t>::max() - off) {
+            has_off = false;
           }
+          if (has_off && opts.check_access_in_bounds && !in_bounds(off, len)) {
+            summary.escaped = true;
+            break;
+          }
+          if (opts.require_constant_offsets && !has_off) {
+            summary.escaped = true;
+            break;
+          }
+          summary.clobber_ranges.push_back({call, has_off ? off : 0, len, has_off});
         } else {
           summary.escaped = true;
           break;

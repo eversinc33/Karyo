@@ -65,7 +65,8 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
   llvm::ModulePassManager cleanup_mpm;
-  if (auto err = PB.parsePassPipeline(cleanup_mpm, "function(mem2reg,simplifycfg,instcombine,adce)")) {
+  if (auto err =
+          PB.parsePassPipeline(cleanup_mpm, "function(mem2reg,simplifycfg,instcombine<max-iterations=4>,adce)")) {
     llvm::consumeError(std::move(err));
   }
 
@@ -430,7 +431,6 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
     if (!lhs->is_select && !rhs->is_select) {
       leaf_count++;
       if (leaf_count > 8) return nullptr;
-      llvm::APInt res;
       unsigned bits = std::max(lhs->val.getBitWidth(), rhs->val.getBitWidth());
       llvm::APInt lval = lhs->val;
       if (lval.getBitWidth() < bits) lval = lval.zext(bits);
@@ -439,41 +439,9 @@ uint32_t specialize_paths(llvm::Module& mod, Arch arch, const PathSpecializeOpti
       llvm::APInt rval = rhs->val;
       if (rval.getBitWidth() < bits) rval = rval.zext(bits);
       else if (rval.getBitWidth() > bits) rval = rval.trunc(bits);
-      switch (op) {
-        case llvm::Instruction::Add:
-          res = lval + rval;
-          break;
-        case llvm::Instruction::Sub:
-          res = lval - rval;
-          break;
-        case llvm::Instruction::Xor:
-          res = lval ^ rval;
-          break;
-        case llvm::Instruction::And:
-          res = lval & rval;
-          break;
-        case llvm::Instruction::Or:
-          res = lval | rval;
-          break;
-        case llvm::Instruction::Mul:
-          res = lval * rval;
-          break;
-        case llvm::Instruction::Shl:
-          if (rval.uge(bits)) return nullptr;
-          res = lval.shl(rval);
-          break;
-        case llvm::Instruction::LShr:
-          if (rval.uge(bits)) return nullptr;
-          res = lval.lshr(rval);
-          break;
-        case llvm::Instruction::AShr:
-          if (rval.uge(bits)) return nullptr;
-          res = lval.ashr(rval);
-          break;
-        default:
-          return nullptr;
-      }
-      return std::make_shared<ExprNode>(ExprNode{false, res, nullptr, nullptr, nullptr});
+      auto res = eval_binary_op(op, lval, rval);
+      if (!res) return nullptr;
+      return std::make_shared<ExprNode>(ExprNode{false, *res, nullptr, nullptr, nullptr});
     }
     if (lhs->is_select) {
       auto tb = apply_binop(op, lhs->t_branch, rhs, leaf_count);

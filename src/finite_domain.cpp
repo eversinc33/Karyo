@@ -219,7 +219,8 @@ struct BooleanConePlan {
   bool is_proven() const { return certainty == DomainCertainty::Proven; }
 };
 
-BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_01, uint32_t max_leaves) {
+BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_01, uint32_t max_leaves,
+                                          const llvm::DominatorTree* caller_dt = nullptr) {
   BooleanConePlan plan;
   if (!root || !root->getType()->isIntegerTy()) return plan;
   unsigned root_bw = root->getType()->getIntegerBitWidth();
@@ -245,9 +246,11 @@ BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_0
   if (auto* ri = llvm::dyn_cast<llvm::Instruction>(root)) {
     parent_fn = ri->getFunction();
   }
-  std::unique_ptr<llvm::DominatorTree> dt;
-  if (parent_fn && !parent_fn->isDeclaration() && !parent_fn->empty()) {
-    dt = std::make_unique<llvm::DominatorTree>(*const_cast<llvm::Function*>(parent_fn));
+  std::unique_ptr<llvm::DominatorTree> owned_dt;
+  const llvm::DominatorTree* dt = caller_dt;
+  if (!dt && parent_fn && !parent_fn->isDeclaration() && !parent_fn->empty()) {
+    owned_dt = std::make_unique<llvm::DominatorTree>(*const_cast<llvm::Function*>(parent_fn));
+    dt = owned_dt.get();
   }
   auto is_lockstep_safe_block = [&](const llvm::BasicBlock* bb) -> bool {
     if (!bb || !dt || !dt->isReachableFromEntry(bb)) return false;
@@ -844,12 +847,12 @@ DomainCertainty is_provably_boolean(const llvm::Value* v) {
 }
 
 FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_t max_leaves, uint32_t max_targets,
-                                bool reject_undef_poison_freeze) {
+                                bool reject_undef_poison_freeze, const llvm::DominatorTree* dt) {
   FiniteTargets out;
   if (reject_undef_poison_freeze && has_undef_poison_or_freeze(root)) {
     return out;
   }
-  BooleanConePlan plan = collect_boolean_cone_plan(root, strict_01, max_leaves);
+  BooleanConePlan plan = collect_boolean_cone_plan(root, strict_01, max_leaves, dt);
   if (!plan.is_proven()) {
     out.certainty = plan.certainty;
     return out;
@@ -895,7 +898,7 @@ FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_
 
 BooleanConeImplications analyze_boolean_cone_implications(
     const llvm::Value* root, uint32_t num_buckets, const std::function<int32_t(const llvm::APInt&)>& classify_output,
-    uint32_t max_leaves) {
+    uint32_t max_leaves, const llvm::DominatorTree* dt) {
   BooleanConeImplications out;
   if (!root || num_buckets == 0 || !classify_output || !root->getType()->isIntegerTy()) {
     return out;
@@ -905,7 +908,7 @@ BooleanConeImplications analyze_boolean_cone_implications(
   }
   max_leaves = std::min<uint32_t>(max_leaves, 12u);
 
-  BooleanConePlan plan = collect_boolean_cone_plan(root, /*strict_01=*/true, max_leaves);
+  BooleanConePlan plan = collect_boolean_cone_plan(root, /*strict_01=*/true, max_leaves, dt);
   if (!plan.is_proven()) {
     out.certainty = plan.certainty;
     return out;
@@ -990,8 +993,8 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
 
   bool saw_cycle = false;
   if (root->getType()->isIntegerTy()) {
-    FiniteTargets cone =
-        eval_boolean_cone(root, opts.strict_01, opts.max_leaves, opts.max_targets, opts.reject_undef_poison_freeze);
+    FiniteTargets cone = eval_boolean_cone(root, opts.strict_01, opts.max_leaves, opts.max_targets,
+                                           opts.reject_undef_poison_freeze, opts.dt);
     if (cone.certainty == DomainCertainty::Proven) {
       return cone;
     }

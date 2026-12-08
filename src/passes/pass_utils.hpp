@@ -290,10 +290,82 @@ struct TargetWriteSummary {
     TargetWriteSummary summary;
     summary.arch = arch;
     const llvm::DataLayout& dl = F.getParent()->getDataLayout();
+
+    bool has_target_addrspace_cast = false;
+    std::unordered_set<const llvm::Value*> casted_target_ptrs;
+    std::vector<const llvm::Value*> cast_work;
+    auto seed_cast = [&](const llvm::Value* v) {
+      if (casted_target_ptrs.insert(v).second) cast_work.push_back(v);
+    };
+    std::unordered_set<const llvm::ConstantExpr*> visited_ces;
+    auto scan_constant_expr = [&](const llvm::ConstantExpr* root) {
+      std::vector<const llvm::ConstantExpr*> ce_work;
+      ce_work.push_back(root);
+      while (!ce_work.empty()) {
+        const llvm::ConstantExpr* ce = ce_work.back();
+        ce_work.pop_back();
+        if (!visited_ces.insert(ce).second) continue;
+        if (ce->getOpcode() == llvm::Instruction::AddrSpaceCast) {
+          auto* src_pty = llvm::dyn_cast<llvm::PointerType>(ce->getOperand(0)->getType());
+          auto* dst_pty = llvm::dyn_cast<llvm::PointerType>(ce->getType());
+          if ((src_pty && src_pty->getAddressSpace() == kTargetAS) ||
+              (dst_pty && dst_pty->getAddressSpace() == kTargetAS)) {
+            has_target_addrspace_cast = true;
+            seed_cast(ce);
+          }
+        }
+        for (const llvm::Value* ce_op : ce->operands()) {
+          if (const auto* sub_ce = llvm::dyn_cast<llvm::ConstantExpr>(ce_op)) {
+            ce_work.push_back(sub_ce);
+          }
+        }
+      }
+    };
+    for (const auto& BB : F) {
+      for (const auto& I : BB) {
+        if (const auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastInst>(&I)) {
+          if (asc->getSrcAddressSpace() == kTargetAS || asc->getDestAddressSpace() == kTargetAS) {
+            has_target_addrspace_cast = true;
+            seed_cast(asc);
+          }
+        }
+        for (const llvm::Value* op : I.operands()) {
+          if (const auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(op)) {
+            scan_constant_expr(ce);
+          }
+        }
+      }
+    }
+    while (!cast_work.empty()) {
+      const llvm::Value* cur = cast_work.back();
+      cast_work.pop_back();
+      for (const llvm::User* u : cur->users()) {
+        if (llvm::isa<llvm::GetElementPtrInst>(u) || llvm::isa<llvm::BitCastInst>(u) ||
+            llvm::isa<llvm::AddrSpaceCastInst>(u) || llvm::isa<llvm::PHINode>(u) || llvm::isa<llvm::SelectInst>(u)) {
+          seed_cast(u);
+        }
+      }
+    }
+    auto may_originate_from_target_as = [&](const llvm::Value* ptr) -> bool {
+      if (!ptr || !has_target_addrspace_cast) return false;
+      if (casted_target_ptrs.contains(ptr)) return true;
+      const llvm::Value* base = ptr->stripPointerCastsAndAliases();
+      while (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+        base = gep->getPointerOperand()->stripPointerCastsAndAliases();
+      }
+      if (casted_target_ptrs.contains(base)) return true;
+      return !llvm::isa<llvm::AllocaInst>(base);
+    };
+
     for (const auto& BB : F) {
       for (const auto& I : BB) {
         if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-          if (si->getPointerAddressSpace() != kTargetAS) continue;
+          if (si->getPointerAddressSpace() != kTargetAS) {
+            if (may_originate_from_target_as(si->getPointerOperand())) {
+              summary.unknown_writes.push_back(&I);
+            }
+            continue;
+          }
           if (auto s_va = extract_const_target_va(si->getPointerOperand(), arch)) {
             uint64_t s_bytes = dl.getTypeStoreSize(si->getValueOperand()->getType());
             if (s_bytes == 0) {
@@ -307,13 +379,13 @@ struct TargetWriteSummary {
           continue;
         }
         if (const auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
-          if (rmw->getPointerAddressSpace() == kTargetAS) {
+          if (rmw->getPointerAddressSpace() == kTargetAS || may_originate_from_target_as(rmw->getPointerOperand())) {
             summary.unknown_writes.push_back(&I);
           }
           continue;
         }
         if (const auto* cmpx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
-          if (cmpx->getPointerAddressSpace() == kTargetAS) {
+          if (cmpx->getPointerAddressSpace() == kTargetAS || may_originate_from_target_as(cmpx->getPointerOperand())) {
             summary.unknown_writes.push_back(&I);
           }
           continue;
@@ -321,7 +393,7 @@ struct TargetWriteSummary {
         if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
           if (cb->doesNotAccessMemory() || cb->onlyReadsMemory() || cb->onlyAccessesInaccessibleMemory()) continue;
           if (const auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(cb)) {
-            if (mi->getDestAddressSpace() != kTargetAS) continue;
+            if (mi->getDestAddressSpace() != kTargetAS && !may_originate_from_target_as(mi->getRawDest())) continue;
             summary.unknown_writes.push_back(&I);
             continue;
           }
@@ -336,6 +408,15 @@ struct TargetWriteSummary {
       }
     }
     return summary;
+  }
+
+  /// Function-wide target write alias query (used when load site instruction is not fixed).
+  bool may_alias_any(VA load_va, uint64_t load_bytes) const {
+    if (!unknown_writes.empty()) return true;
+    for (const auto& cw : const_writes) {
+      if (ranges_overlap(cw.va, cw.bytes, load_va, load_bytes)) return true;
+    }
+    return false;
   }
 
   const std::unordered_set<const llvm::BasicBlock*>& strict_predecessors(const llvm::BasicBlock* bb) const {

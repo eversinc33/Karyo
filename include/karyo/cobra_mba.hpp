@@ -1,10 +1,12 @@
 #pragma once
 
-#include <karyo/llvm_lifter.hpp>
-
 #include <cstdint>
 #include <string>
 #include <vector>
+
+namespace llvm {
+class Module;
+}  // namespace llvm
 
 namespace karyo {
 
@@ -31,7 +33,7 @@ class CoBRAEngine {
 
   /// Simplify MBA expression trees across all functions in `mod` using CoBRA's LLVM IR
   /// detector, 36-pass solver, and Z3 equivalence proof gate. Returns count of simplified roots.
-  static uint32_t simplify_module(LiftedModule& mod, bool verify_z3 = true, uint32_t max_vars = 16,
+  static uint32_t simplify_module(llvm::Module& mod, bool verify_z3 = true, uint32_t max_vars = 16,
                                   uint32_t min_ast_size = 3, uint32_t total_timeout_ms = 0, uint32_t max_exprs = 0);
 };
 

@@ -69,16 +69,17 @@ uint32_t propagate_branch_conditions(llvm::Module& mod, llvm::FunctionAnalysisMa
 /// casts, arithmetic, and comparisons to fold multi-constant invariants.
 uint32_t propagate_finite_sets(llvm::Module& mod);
 
-/// Runs Trail of Bits' CoBRA 36-pass MBA solver across all functions in `lm`.
-uint32_t simplify_mba_cobra(LiftedModule& lm, bool verify_z3 = true, uint32_t max_vars = 16, uint32_t min_ast_size = 3,
+/// Runs Trail of Bits' CoBRA 36-pass MBA solver across all functions in `mod`.
+uint32_t simplify_mba_cobra(llvm::Module& mod, bool verify_z3 = true, uint32_t max_vars = 16, uint32_t min_ast_size = 3,
                             uint32_t total_timeout_ms = 0, uint32_t max_exprs = 0);
 
 /// Folds provably constant conditional branches into unconditional jumps via Z3.
-uint32_t fold_opaque_predicates(LiftedModule& lm, const OverlayMap* overlay = nullptr, uint32_t timeout_ms = 1000);
+uint32_t fold_opaque_predicates(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr,
+                                uint32_t timeout_ms = 1000);
 
-/// Converts `@karyo.jump_indirect` calls whose enumerated Z3 targets exist in `lm` into `SwitchInst`s.
-uint32_t resolve_indirect_branches(LiftedModule& lm, const OverlayMap* overlay = nullptr, uint32_t max_targets = 32,
-                                   uint32_t timeout_ms = 1500);
+/// Converts `@karyo.jump_indirect` calls whose enumerated Z3 targets exist in `mod` into `SwitchInst`s.
+uint32_t resolve_indirect_branches(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr,
+                                   uint32_t max_targets = 32, uint32_t timeout_ms = 1500);
 
 /// Splits wide `i128` / `<2 x i64>` loads and stores on non-escaping `addrspace(0)` allocas
 /// that also have narrow integer accesses into `i64` pairs.
@@ -182,38 +183,31 @@ struct FiniteSetPropPass : llvm::PassInfoMixin<FiniteSetPropPass> {
 };
 
 struct CoBRAMBAPass : llvm::PassInfoMixin<CoBRAMBAPass> {
-  LiftedModule* lm = nullptr;
   bool verify_z3 = true;
   uint32_t max_vars = 16;
   uint32_t min_ast_size = 3;
   uint32_t total_timeout_ms = 0;
   uint32_t max_exprs = 0;
-  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || passes::simplify_mba_cobra(*lm, verify_z3, max_vars, min_ast_size, total_timeout_ms, max_exprs) == 0)
-      return llvm::PreservedAnalyses::all();
-    llvm::PreservedAnalyses pa;
-    pa.preserveSet<llvm::CFGAnalyses>();
-    return pa;
-  }
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&);
 };
 
 struct Z3OpaquePredPass : llvm::PassInfoMixin<Z3OpaquePredPass> {
-  LiftedModule* lm = nullptr;
+  Arch arch = Arch::X86_64;
   const OverlayMap* overlay = nullptr;
   uint32_t timeout_ms = 1000;
-  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || passes::fold_opaque_predicates(*lm, overlay, timeout_ms) == 0) return llvm::PreservedAnalyses::all();
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::fold_opaque_predicates(mod, arch, overlay, timeout_ms) == 0) return llvm::PreservedAnalyses::all();
     return llvm::PreservedAnalyses::none();
   }
 };
 
 struct Z3IndirectBrPass : llvm::PassInfoMixin<Z3IndirectBrPass> {
-  LiftedModule* lm = nullptr;
+  Arch arch = Arch::X86_64;
   const OverlayMap* overlay = nullptr;
   uint32_t max_targets = 32;
   uint32_t timeout_ms = 1500;
-  llvm::PreservedAnalyses run(llvm::Module&, llvm::ModuleAnalysisManager&) {
-    if (!lm || passes::resolve_indirect_branches(*lm, overlay, max_targets, timeout_ms) == 0)
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::resolve_indirect_branches(mod, arch, overlay, max_targets, timeout_ms) == 0)
       return llvm::PreservedAnalyses::all();
     return llvm::PreservedAnalyses::none();
   }
@@ -337,10 +331,9 @@ inline bool is_karyo_pass_name(llvm::StringRef name) {
 /// Register all Karyo `PassInfoMixin` passes on an LLVM `PassBuilder` so they compose natively
 /// with standard LLVM NewPM pipelines and share cached `ModuleAnalysisManager`/`FunctionAnalysisManager`
 /// analyses.
-inline void register_karyo_passes(llvm::PassBuilder& pb, LiftedModule& lm, const OverlayMap* overlay = nullptr) {
-  Arch arch = lm.arch();
-  pb.registerPipelineParsingCallback([&lm, arch, overlay](llvm::StringRef name, llvm::ModulePassManager& mpm,
-                                                          llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
+inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const OverlayMap* overlay = nullptr) {
+  pb.registerPipelineParsingCallback([arch, overlay](llvm::StringRef name, llvm::ModulePassManager& mpm,
+                                                     llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
     llvm::StringRef base;
     llvm::SmallVector<std::pair<llvm::StringRef, llvm::StringRef>, 8> params;
     if (!detail::parse_pass_params(name, base, params)) {
@@ -392,7 +385,7 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, LiftedModule& lm, const
       return true;
     }
     if (base == "cobra_mba") {
-      CoBRAMBAPass pass{{}, &lm};
+      CoBRAMBAPass pass{};
       for (const auto& [k, v] : params) {
         if (k == "verify_z3") {
           if (v == "1") {
@@ -418,7 +411,7 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, LiftedModule& lm, const
       return true;
     }
     if (base == "z3_opaque_pred") {
-      Z3OpaquePredPass pass{{}, &lm, overlay};
+      Z3OpaquePredPass pass{{}, arch, overlay};
       for (const auto& [k, v] : params) {
         if (k == "timeout_ms") {
           if (v.getAsInteger(10, pass.timeout_ms)) return false;
@@ -430,7 +423,7 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, LiftedModule& lm, const
       return true;
     }
     if (base == "z3_indirect_br") {
-      Z3IndirectBrPass pass{{}, &lm, overlay};
+      Z3IndirectBrPass pass{{}, arch, overlay};
       for (const auto& [k, v] : params) {
         if (k == "max_targets") {
           if (v.getAsInteger(10, pass.max_targets)) return false;
