@@ -50,7 +50,7 @@ void print_usage() {
             << "  karyo-cli cfg <workspace.karyo> <hex_va>\n"
             << "  karyo-cli lift <workspace.karyo> <hex_va> [--passes PIPELINE | PIPELINE]\n"
             << "  karyo-cli compile <workspace.karyo> <hex_va> <out.obj>\n"
-            << "  karyo-cli patch <workspace.karyo> <out.exe> <hex_va1> [hex_va2 ...]\n"
+            << "  karyo-cli patch <workspace.karyo> <out.exe> [--raw-shim] <hex_va1> [hex_va2 ...]\n"
             << "  karyo-cli cobra-simplify --expr <mba_expr> [--bitwidth N]\n";
 }
 
@@ -205,11 +205,27 @@ int main(int argc, char** argv) {
         print_usage();
         return 1;
       }
+      bool raw_shim = false;
+      std::string out_exe;
       std::vector<karyo::VA> vas;
-      for (int i = 4; i < argc; ++i) {
-        vas.push_back(std::stoull(argv[i], nullptr, 0));
+      for (int i = 3; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--raw-shim") {
+          raw_shim = true;
+        } else if (!a.empty() && a[0] == '-') {
+          print_usage();
+          return 1;
+        } else if (out_exe.empty()) {
+          out_exe = a;
+        } else {
+          vas.push_back(std::stoull(a, nullptr, 0));
+        }
       }
-      auto rep = proj->patch_binary(argv[3], vas);
+      if (out_exe.empty() || vas.empty()) {
+        print_usage();
+        return 1;
+      }
+      auto rep = proj->patch_binary(out_exe, vas, raw_shim);
       std::cout << "{\"output_path\":\"" << json_escape(rep.output_path) << "\",\"karyo_section_va\":\""
                 << hex_va(rep.karyo_section_va) << "\",\"karyo_section_size\":" << rep.karyo_section_size
                 << ",\"base_relocations_added\":" << rep.base_relocations_added << ",\"functions\":[";

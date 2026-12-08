@@ -1309,7 +1309,8 @@ class NodeStepper {
       case ghidra::CPUI_LOAD: {
         SymVal addr = coerce_sv(read_vn(s, cinsn, op.inputs[1], ir), sess_.ptr_bits_, ir);
         if (!addr.cval && addr.twoval &&
-            (sess_.opts_.fork_on_setcc || in_va_ranges(nk_.addr, sess_.opts_.call_boundary.internal_ranges))) {
+            (sess_.opts_.fork_policy.fork_two_val_loads ||
+             in_va_ranges(nk_.addr, sess_.opts_.call_boundary.internal_ranges))) {
           uint64_t fork_oid = addr.twoval->origin_id;
           VA va0 = addr.twoval->val_for(false);
           VA va1 = addr.twoval->val_for(true);
@@ -2141,7 +2142,9 @@ class NodeStepper {
 
   bool try_fork_setcc(ExecStep& s, const CachedInsn& cinsn, const std::vector<PCodeOp>& ops,
                       std::vector<ExecStep>& stack, llvm::IRBuilder<>& ir) {
-    if (!sess_.opts_.fork_on_setcc || !cinsn.is_setcc || ops.empty()) return false;
+    if (!sess_.opts_.fork_policy.fork_on_setcc || !cinsn.is_setcc || ops.empty()) return false;
+    const auto& ranges = sess_.opts_.fork_policy.setcc_ranges;
+    if (!ranges.empty() && !in_va_ranges(cinsn.dis.va, ranges)) return false;
     const auto& last_op = ops.back();
     if (!last_op.output.has_value() || last_op.output->space != VarnodeSpace::Register || last_op.output->size != 1) {
       return false;

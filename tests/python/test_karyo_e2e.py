@@ -293,3 +293,46 @@ def test_native_llvm_newpm_nested_pipeline(tmp_path: Path) -> None:
     assert ok, err
     assert "add i64 %rcx, 5" in ir.text
 
+
+def test_native_cli_patch_raw_shim(tmp_path: Path) -> None:
+    """Verify native karyo-cli `patch --raw-shim` wraps raw-state IR with GPR-preserving ABI shim."""
+    cli_bin = Path(__file__).resolve().parents[2] / "build" / "karyo-cli"
+    assert cli_bin.exists(), f"Missing {cli_bin}"
+
+    code = bytes([0x48, 0x8D, 0x41, 0x05, 0xC3])  # lea rax, [rcx+5]; ret
+    pe_path = tmp_path / "raw_shim.exe"
+    pe_path.write_bytes(build_synthetic_pe64(code, b"\x00" * 16))
+    ws_path = tmp_path / "raw_shim.karyo"
+    out_exe = tmp_path / "patched_raw_shim.exe"
+
+    proj = karyo.create(pe_path, ws_path)
+    with proj.experiment("lift_raw") as exp:
+        raw_ir = proj.func(0x140001000).lift(raw_state_abi=True)
+        assert "karyo.raw_state_abi" in raw_ir.text
+        exp.commit("raw_abi")
+
+    # Without --raw-shim, Project::patch_binary fails closed on raw_state_abi IR.
+    proc_no_shim = subprocess.run(
+        [str(cli_bin), "patch", str(ws_path), str(tmp_path / "no_shim.exe"), "0x140001000"],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_no_shim.returncode != 0
+
+    proc = subprocess.run(
+        [str(cli_bin), "patch", str(ws_path), str(out_exe), "--raw-shim", "0x140001000"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(proc.stdout)
+    assert len(payload["functions"]) == 1
+    assert out_exe.exists()
+
+    patched_proj = karyo.create(out_exe, tmp_path / "patched_ws", discover_functions=False)
+    emu = patched_proj.emulate(0x140001000, regs={"rcx": 37, "rbx": 0x1122334455667788})
+    assert emu.halted_cleanly, emu.error
+    assert emu.final_regs["rax"] == 42
+    assert emu.final_regs["rbx"] == 0x1122334455667788
+
+

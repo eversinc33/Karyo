@@ -302,7 +302,7 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
     opts_.node_key = u.node_key;
     opts_.budgets = u.budgets;
     opts_.post_opt = u.post_opt;
-    opts_.fork_on_setcc = u.fork_on_setcc;
+    opts_.fork_policy = u.fork_policy;
     opts_.memory.writable_image_unknown = u.memory.writable_image_unknown;
     opts_.memory.symbolic_store_invalidates_writable = u.memory.symbolic_store_invalidates_writable;
     opts_.memory.symbolic_store_invalidates_stack = u.memory.symbolic_store_invalidates_stack;

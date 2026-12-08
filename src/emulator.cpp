@@ -118,25 +118,53 @@ std::string to_lower_str(std::string s) {
 }
 
 struct RegMapEntry {
-  const char* name;
+  std::string name;
   int uc_id;
 };
 
-std::vector<RegMapEntry> reg_table(Arch arch) {
+int uc_id_for_reg(Arch arch, std::string_view canonical_name) {
   if (arch == Arch::X86_64) {
-    return {
-        {"rax", KARYO_UC_REG_RAX}, {"rbx", KARYO_UC_REG_RBX}, {"rcx", KARYO_UC_REG_RCX}, {"rdx", KARYO_UC_REG_RDX},
-        {"rsi", KARYO_UC_REG_RSI}, {"rdi", KARYO_UC_REG_RDI}, {"rbp", KARYO_UC_REG_RBP}, {"rsp", KARYO_UC_REG_RSP},
-        {"r8", KARYO_UC_REG_R8},   {"r9", KARYO_UC_REG_R9},   {"r10", KARYO_UC_REG_R10}, {"r11", KARYO_UC_REG_R11},
-        {"r12", KARYO_UC_REG_R12}, {"r13", KARYO_UC_REG_R13}, {"r14", KARYO_UC_REG_R14}, {"r15", KARYO_UC_REG_R15},
-        {"rip", KARYO_UC_REG_RIP},
-    };
+    if (canonical_name == "RAX") return KARYO_UC_REG_RAX;
+    if (canonical_name == "RBX") return KARYO_UC_REG_RBX;
+    if (canonical_name == "RCX") return KARYO_UC_REG_RCX;
+    if (canonical_name == "RDX") return KARYO_UC_REG_RDX;
+    if (canonical_name == "RSI") return KARYO_UC_REG_RSI;
+    if (canonical_name == "RDI") return KARYO_UC_REG_RDI;
+    if (canonical_name == "RBP") return KARYO_UC_REG_RBP;
+    if (canonical_name == "RSP") return KARYO_UC_REG_RSP;
+    if (canonical_name == "R8") return KARYO_UC_REG_R8;
+    if (canonical_name == "R9") return KARYO_UC_REG_R9;
+    if (canonical_name == "R10") return KARYO_UC_REG_R10;
+    if (canonical_name == "R11") return KARYO_UC_REG_R11;
+    if (canonical_name == "R12") return KARYO_UC_REG_R12;
+    if (canonical_name == "R13") return KARYO_UC_REG_R13;
+    if (canonical_name == "R14") return KARYO_UC_REG_R14;
+    if (canonical_name == "R15") return KARYO_UC_REG_R15;
+    if (canonical_name == "RIP") return KARYO_UC_REG_RIP;
+  } else {
+    if (canonical_name == "EAX") return KARYO_UC_REG_EAX;
+    if (canonical_name == "EBX") return KARYO_UC_REG_EBX;
+    if (canonical_name == "ECX") return KARYO_UC_REG_ECX;
+    if (canonical_name == "EDX") return KARYO_UC_REG_EDX;
+    if (canonical_name == "ESI") return KARYO_UC_REG_ESI;
+    if (canonical_name == "EDI") return KARYO_UC_REG_EDI;
+    if (canonical_name == "EBP") return KARYO_UC_REG_EBP;
+    if (canonical_name == "ESP") return KARYO_UC_REG_ESP;
+    if (canonical_name == "EIP") return KARYO_UC_REG_EIP;
   }
-  return {
-      {"eax", KARYO_UC_REG_EAX}, {"ebx", KARYO_UC_REG_EBX}, {"ecx", KARYO_UC_REG_ECX},
-      {"edx", KARYO_UC_REG_EDX}, {"esi", KARYO_UC_REG_ESI}, {"edi", KARYO_UC_REG_EDI},
-      {"ebp", KARYO_UC_REG_EBP}, {"esp", KARYO_UC_REG_ESP}, {"eip", KARYO_UC_REG_EIP},
-  };
+  throw std::logic_error("Unknown canonical register name in emulator reg_table");
+}
+
+std::vector<RegMapEntry> reg_table(Arch arch) {
+  std::vector<RegMapEntry> out;
+  const auto gprs = state_gpr_order(arch);
+  out.reserve(gprs.size() + 1);
+  for (const char* rn : gprs) {
+    out.push_back({to_lower_str(rn), uc_id_for_reg(arch, rn)});
+  }
+  const char* ip = ip_reg_name(arch);
+  out.push_back({to_lower_str(ip), uc_id_for_reg(arch, ip)});
+  return out;
 }
 
 std::map<std::string, uint64_t> read_all_gprs(uc_engine* uc, Arch arch, const std::vector<RegMapEntry>& rtable) {
@@ -507,22 +535,22 @@ bool compare_emulation_outputs(Arch arch, const EmulationResult& ra, const Emula
       }
     }
 
-    const char* sp_reg = (arch == Arch::X86_64) ? "rsp" : "esp";
+    const std::string sp_reg = to_lower_str(sp_reg_name(arch));
     if (lookup_reg_ci(ra.final_regs, sp_reg) != lookup_reg_ci(rb.final_regs, sp_reg)) {
       vr.status = "abi_mismatch";
-      vr.reason = label_prefix + std::string("Stack pointer (") + sp_reg + ") mismatch";
+      vr.reason = label_prefix + "Stack pointer (" + sp_reg + ") mismatch";
       return false;
     }
 
-    if (arch == Arch::X86_64) {
-      static constexpr const char* kX64CalleeSaved[] = {"rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"};
-      for (const char* cs : kX64CalleeSaved) {
-        if (lookup_reg_ci(ra.final_regs, cs) != lookup_reg_ci(rb.final_regs, cs)) {
-          vr.status = "abi_mismatch";
-          vr.reason = label_prefix + "Callee-saved register '" + cs + "' mismatch";
-          return false;
-        }
+    for (const char* cs_canon : callee_saved_gprs(arch)) {
+      const std::string cs = to_lower_str(cs_canon);
+      if (lookup_reg_ci(ra.final_regs, cs) != lookup_reg_ci(rb.final_regs, cs)) {
+        vr.status = "abi_mismatch";
+        vr.reason = label_prefix + "Callee-saved register '" + cs + "' mismatch";
+        return false;
       }
+    }
+    if (arch == Arch::X86_64) {
       for (int i = 6; i <= 15; ++i) {
         std::string lo_name = "xmm" + std::to_string(i);
         std::string hi_name = lo_name + "_hi";
@@ -530,15 +558,6 @@ bool compare_emulation_outputs(Arch arch, const EmulationResult& ra, const Emula
             lookup_reg_ci(ra.final_regs, hi_name) != lookup_reg_ci(rb.final_regs, hi_name)) {
           vr.status = "abi_mismatch";
           vr.reason = label_prefix + "Callee-saved register '" + lo_name + "' mismatch";
-          return false;
-        }
-      }
-    } else {
-      static constexpr const char* kX86CalleeSaved[] = {"ebx", "ebp", "esi", "edi"};
-      for (const char* cs : kX86CalleeSaved) {
-        if (lookup_reg_ci(ra.final_regs, cs) != lookup_reg_ci(rb.final_regs, cs)) {
-          vr.status = "abi_mismatch";
-          vr.reason = label_prefix + "Callee-saved register '" + cs + "' mismatch";
           return false;
         }
       }

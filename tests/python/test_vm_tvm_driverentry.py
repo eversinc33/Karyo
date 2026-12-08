@@ -1,7 +1,7 @@
 """Self-contained Tencent VM (.tvm0) DriverEntry devirtualization regression test.
 
 Exercises the exact `examples/vm-tvm/devirtualize.py` pipeline configuration
-(stack-anchored VIP at `[rbp+0x60]`, `fork_on_setcc=True`, CoBRA MBA simplification,
+(stack-anchored VIP at `[rbp+0x60]`, `ForkPolicy(fork_on_setcc=True)`, CoBRA MBA simplification,
 and LLVM optimization) strictly in-memory via `karyo.from_raw_code` + `OverlayMap`
 using minimal compressed slices extracted from a real `.tvm0`-protected x64 driver's
 `DriverEntry` (`0x140009758`).
@@ -677,7 +677,7 @@ def test_vm_tvm_driverentry_devirtualization(tmp_path: Path) -> None:
         ),
         budgets=karyo.ConcolicBudgetSpec(max_nodes=50000, max_node_revisits=16),
         post_opt=karyo.ConcolicPostOptSpec(run_cobra_mba=True),
-        fork_on_setcc=True,
+        fork_policy=karyo.ForkPolicy(fork_on_setcc=True),
     )
 
     res = proj.explore_concolic(cfg, overlay=ov)

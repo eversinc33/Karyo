@@ -5,7 +5,7 @@ Generic, CLI-driven devirtualizer for **Tencent VM (`.tvm*`)** protected x64 Win
 ## Overview
 
 - **Stack-Anchored VM Context**: Tracks TVM's `rbp`-relative Virtual Instruction Pointer at `[rbp+0x60]` via `StateExpr.reg_mem("rbp", 0x60, 8)`.
-- **Native Branchless `SETcc` Forking**: Uses Karyo's `ConcolicConfig(fork_on_setcc=True)` to fork natively on TVM's branchless `setcc` condition handlers without patching `.tvm*` code (preserving self-reading RIP-relative MBA constants).
+- **Native Branchless `SETcc` Forking**: Uses Karyo's `ConcolicConfig(fork_policy=ForkPolicy(fork_on_setcc=True))` to fork natively on TVM's branchless `setcc` condition handlers without patching `.tvm*` code (preserving self-reading RIP-relative MBA constants).
 - **Single-Function & Full-Binary (`--all`) Modes**: Defaults to devirtualizing `GsDriverEntry` + auto-discovered `DriverEntry`, or pass `--all` to batch-devirtualize every `.tvm*`-protected `.pdata` function in the binary and emit a patched native PE/driver.
 
 ## CLI Usage

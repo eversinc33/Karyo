@@ -2263,7 +2263,15 @@ bool parse_concolic_options_dict(PyObject* cfg_dict, karyo::ConcolicOptions& opt
     opts.symbolic_non_arg_regs = PyObject_IsTrue(snar);
   if (PyObject* sc = PyDict_GetItemString(cfg_dict, "symbolic_caller_stack_args"))
     opts.symbolic_caller_stack_args = PyObject_IsTrue(sc);
-  if (PyObject* fscc = PyDict_GetItemString(cfg_dict, "fork_on_setcc")) opts.fork_on_setcc = PyObject_IsTrue(fscc);
+  if (PyObject* fp = PyDict_GetItemString(cfg_dict, "fork_policy"); fp && PyDict_Check(fp)) {
+    if (PyObject* fscc = PyDict_GetItemString(fp, "fork_on_setcc"))
+      opts.fork_policy.fork_on_setcc = PyObject_IsTrue(fscc);
+    if (PyObject* ftv = PyDict_GetItemString(fp, "fork_two_val_loads"))
+      opts.fork_policy.fork_two_val_loads = PyObject_IsTrue(ftv);
+    if (PyObject* sr = PyDict_GetItemString(fp, "setcc_ranges")) {
+      if (!parse_va_pairs(sr, opts.fork_policy.setcc_ranges)) return false;
+    }
+  }
 
   if (PyObject* mem_d = PyDict_GetItemString(cfg_dict, "memory"); mem_d && PyDict_Check(mem_d)) {
     if (PyObject* wiu = PyDict_GetItemString(mem_d, "writable_image_unknown"))

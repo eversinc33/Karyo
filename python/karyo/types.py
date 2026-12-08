@@ -512,6 +512,20 @@ class ConcolicPostOptSpec:
 
 
 @dataclass
+class ForkPolicy:
+    fork_on_setcc: bool = False
+    fork_two_val_loads: bool = False
+    setcc_ranges: Sequence[tuple[int, int]] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "fork_on_setcc": bool(self.fork_on_setcc),
+            "fork_two_val_loads": bool(self.fork_two_val_loads),
+            "setcc_ranges": [(int(a), int(b)) for a, b in self.setcc_ranges],
+        }
+
+
+@dataclass
 class ConcolicConfig:
     entry_va: int = 0
     func_name: str = ""
@@ -525,7 +539,7 @@ class ConcolicConfig:
     initial_reg_policy: str = "symbolic"  # "symbolic" | "zero"
     num_args: int = 4
     symbolic_caller_stack_args: bool = True
-    fork_on_setcc: bool = False
+    fork_policy: ForkPolicy = field(default_factory=ForkPolicy)
     memory: ConcolicMemorySpec = field(default_factory=ConcolicMemorySpec)
     node_key: NodeKeySpec = field(default_factory=NodeKeySpec)
     call_boundary: CallBoundarySpec = field(default_factory=CallBoundarySpec)
@@ -556,7 +570,7 @@ class ConcolicConfig:
             "symbolic_non_arg_regs": sym_non_arg,
             "num_args": self.num_args,
             "symbolic_caller_stack_args": self.symbolic_caller_stack_args,
-            "fork_on_setcc": self.fork_on_setcc,
+            "fork_policy": self.fork_policy.to_dict(),
             "memory": self.memory.to_dict(),
             "node_key": self.node_key.to_dict(),
             "call_boundary": self.call_boundary.to_dict(),

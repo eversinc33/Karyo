@@ -185,6 +185,12 @@ struct ShimWithUnwind {
   std::vector<uint8_t> unwind_info;
 };
 
+static_assert(kX64StateGprOrder.size() == 16, "Win64 raw-state shim assumes 16 GPR slots");
+static_assert(kX86StateGprOrder.size() == 8, "Win32 raw-state shim assumes 8 GPR slots");
+static_assert(0x20 + kX64StateGprOrder.size() * 8 + 8 == 0xA8,
+              "Win64 raw-state shim frame size must match shadow + State64 + alignment pad");
+static_assert(kX64CalleeSavedGprs.size() == 8, "Win64 UNWIND_INFO expects 8 non-volatile GPR saves");
+
 ShimWithUnwind build_raw_state_shim_with_unwind(Arch arch, VA shim_va, VA target_fn_va, uint16_t stdcall_pop_bytes) {
   if (arch == Arch::X86_64 && stdcall_pop_bytes != 0) {
     throw std::invalid_argument("PEPatcher: stdcall_pop_bytes is only supported on x86-32");

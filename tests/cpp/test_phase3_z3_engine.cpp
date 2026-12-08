@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <karyo/disasm.hpp>
 #include <karyo/llvm_lifter.hpp>
+#include <karyo/llvm_passes.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/project.hpp>
 #include <karyo/z3_engine.hpp>
@@ -1302,7 +1303,7 @@ bb_140001040:
     EXPECT_FALSE(sets_inc[0].complete);
 
     uint32_t resolved_inc =
-        karyo::Z3Engine::resolve_in_module_indirect_branches(mod->module(), mod->arch(), nullptr, /*max_targets=*/1);
+        karyo::passes::resolve_indirect_branches(mod->module(), mod->arch(), nullptr, /*max_targets=*/1);
     EXPECT_EQ(resolved_inc, 0u) << mod->to_ir_string();
     EXPECT_NE(mod->to_ir_string().find("call void @karyo.jump_indirect"), std::string::npos) << mod->to_ir_string();
     EXPECT_EQ(mod->to_ir_string().find("switch "), std::string::npos) << mod->to_ir_string();
@@ -1316,7 +1317,7 @@ bb_140001040:
     EXPECT_EQ(sets_ok[0].targets, (std::vector<karyo::VA>{0x140001030ULL, 0x140001040ULL}));
 
     uint32_t resolved_ok =
-        karyo::Z3Engine::resolve_in_module_indirect_branches(mod->module(), mod->arch(), nullptr, /*max_targets=*/4);
+        karyo::passes::resolve_indirect_branches(mod->module(), mod->arch(), nullptr, /*max_targets=*/4);
     EXPECT_EQ(resolved_ok, 1u) << mod->to_ir_string();
     EXPECT_EQ(mod->to_ir_string().find("call void @karyo.jump_indirect"), std::string::npos) << mod->to_ir_string();
     EXPECT_NE(mod->to_ir_string().find("switch "), std::string::npos) << mod->to_ir_string();
@@ -1346,7 +1347,7 @@ bb_140001030:
     EXPECT_TRUE(sets[0].complete);
     EXPECT_EQ(sets[0].targets, (std::vector<karyo::VA>{0x140001030ULL, 0x140001040ULL}));
 
-    uint32_t resolved = karyo::Z3Engine::resolve_in_module_indirect_branches(mod->module(), mod->arch());
+    uint32_t resolved = karyo::passes::resolve_indirect_branches(mod->module(), mod->arch());
     EXPECT_EQ(resolved, 0u) << mod->to_ir_string();
     EXPECT_NE(mod->to_ir_string().find("call void @karyo.jump_indirect"), std::string::npos) << mod->to_ir_string();
     EXPECT_EQ(mod->to_ir_string().find("switch "), std::string::npos) << mod->to_ir_string();
@@ -1376,7 +1377,7 @@ bb_140001040:
                                             karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr);
 
-    uint32_t resolved = karyo::Z3Engine::resolve_in_module_indirect_branches(mod->module(), mod->arch());
+    uint32_t resolved = karyo::passes::resolve_indirect_branches(mod->module(), mod->arch());
     EXPECT_EQ(resolved, 1u) << mod->to_ir_string();
     std::string ir = mod->to_ir_string();
     EXPECT_EQ(ir.find("call void @karyo.jump_indirect"), std::string::npos) << ir;
@@ -1392,7 +1393,7 @@ TEST(Phase3Z3Test, EnumerateAndResolveReconcilesStaticPartialWithZ3AndMultipleSi
   // 1. Static collector finds a partial candidate (`0x140001030`) from one arm of a `select`,
   //    while Z3 refines the full set (`0x140001030`, `0x140001040`, `0x140001050`).
   //    `enumerate_indirect_targets` must return ONE authoritative entry (not a duplicate where
-  //    the partial static entry shadows Z3), and `resolve_in_module_indirect_branches` must
+  //    the partial static entry shadows Z3), and `passes::resolve_indirect_branches` must
   //    emit all 3 cases.
   {
     auto mod = karyo::LiftedModule::from_ir(R"(
@@ -1423,7 +1424,7 @@ bb_140001050:
     EXPECT_EQ(sets[0].insn_va, 0x140001010ULL);
     EXPECT_EQ(sets[0].targets, (std::vector<karyo::VA>{0x140001030ULL, 0x140001040ULL, 0x140001050ULL}));
 
-    uint32_t resolved = karyo::Z3Engine::resolve_in_module_indirect_branches(mod->module(), mod->arch());
+    uint32_t resolved = karyo::passes::resolve_indirect_branches(mod->module(), mod->arch());
     EXPECT_EQ(resolved, 1u) << mod->to_ir_string();
     std::string ir = mod->to_ir_string();
     EXPECT_EQ(ir.find("call void @karyo.jump_indirect"), std::string::npos) << ir;
@@ -1495,7 +1496,7 @@ bb_140001040:
     ASSERT_NE(mod, nullptr);
 
     uint32_t resolved =
-        karyo::Z3Engine::resolve_in_module_indirect_branches(mod->module(), mod->arch(), nullptr, /*max_targets=*/4);
+        karyo::passes::resolve_indirect_branches(mod->module(), mod->arch(), nullptr, /*max_targets=*/4);
     EXPECT_EQ(resolved, 1u) << mod->to_ir_string();
     std::string ir = mod->to_ir_string();
     EXPECT_NE(ir.find("call void @karyo.jump_indirect(i64 %x, i64 5368713232)"), std::string::npos) << ir;

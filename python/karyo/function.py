@@ -265,6 +265,7 @@ class Function:
         if config is not None:
             cfg = dataclasses.replace(
                 config,
+                fork_policy=dataclasses.replace(config.fork_policy),
                 memory=dataclasses.replace(config.memory),
                 node_key=dataclasses.replace(config.node_key),
                 call_boundary=dataclasses.replace(config.call_boundary),

@@ -1062,7 +1062,7 @@ def test_cet_lifting_state_expr_reg_mem_and_monolithic_pdata_split(tmp_path: Pat
 
 
 def test_concolic_fork_on_setcc_resolves_branchless_vm_jcc(tmp_path):
-    """ConcolicConfig(fork_on_setcc=True) forks on symbolic x86 `setcc` instructions and
+    """ConcolicConfig(fork_policy=ForkPolicy(fork_on_setcc=True)) forks on symbolic x86 `setcc` instructions and
     keeps both arms separated in `NodeKey` so branchless VM conditional dispatch tables
     (like Tencent VM `.tvm0`) resolve to clean native branches without overlay patching."""
     # Entry @ 0x140001000:
@@ -1109,7 +1109,7 @@ def test_concolic_fork_on_setcc_resolves_branchless_vm_jcc(tmp_path):
                 internal_ranges=[(0x140001000, 0x140001200)],
             ),
             budgets=karyo.ConcolicBudgetSpec(max_nodes=64),
-            fork_on_setcc=True,
+            fork_policy=karyo.ForkPolicy(fork_on_setcc=True),
         )
         res = proj.explore_concolic(cfg)
         assert res.ir.verify()[0]

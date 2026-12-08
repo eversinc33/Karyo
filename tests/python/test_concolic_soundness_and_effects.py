@@ -1580,7 +1580,11 @@ def test_fork_on_setcc_correlates_flags_eliminating_infeasible_paths(tmp_path: P
     pe_a.write_bytes(build_pe64_three_sections(bytes(text_a), b"\x00" * 64, b"\x00" * 0x200))
     proj_a = karyo.create(pe_a, tmp_path / "setcc_zf_ws", discover_functions=False)
     res_a = proj_a.explore_concolic(
-        karyo.ConcolicConfig(entry_va=0x140001000, num_args=1, fork_on_setcc=True)
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            fork_policy=karyo.ForkPolicy(fork_on_setcc=True),
+        )
     )
     ok, err = res_a.ir.verify()
     assert ok, err
@@ -1620,7 +1624,11 @@ def test_fork_on_setcc_correlates_flags_eliminating_infeasible_paths(tmp_path: P
     pe_b.write_bytes(build_pe64_three_sections(bytes(text_b), b"\x00" * 64, b"\x00" * 0x200))
     proj_b = karyo.create(pe_b, tmp_path / "setcc_cf_ws", discover_functions=False)
     res_b = proj_b.explore_concolic(
-        karyo.ConcolicConfig(entry_va=0x140001000, num_args=1, fork_on_setcc=True)
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            fork_policy=karyo.ForkPolicy(fork_on_setcc=True),
+        )
     )
     ok, err = res_b.ir.verify()
     assert ok, err
@@ -1633,6 +1641,86 @@ def test_fork_on_setcc_correlates_flags_eliminating_infeasible_paths(tmp_path: P
         f"fork_on_setcc explored infeasible (al!=CF) paths: nodes={res_b.nodes_emitted}, "
         f"edges={res_b.edges}, ret_sites={len(res_b.ret_sites)}"
     )
+
+
+def test_fork_policy_orthogonality_and_setcc_ranges(tmp_path: Path) -> None:
+    """ConcolicConfig uses orthogonal ForkPolicy controls (`fork_on_setcc`, `fork_two_val_loads`, `setcc_ranges`)."""
+    import pytest
+
+    with pytest.raises(TypeError):
+        karyo.ConcolicConfig(fork_on_setcc=True)  # type: ignore[call-arg]
+
+    # Entry @ 0x140001000:
+    #   +0x00 (2B): test ecx, ecx            (85 c9)
+    #   +0x02 (3B): setz al                  (0f 94 c0)
+    #   +0x05 (3B): movzx eax, al            (0f b6 c0)
+    #   +0x08 (10B): mov rcx, 0x140002000    (48 b9 <imm64>)
+    #   +0x12 (4B): mov rax, [rcx + rax*8]   (48 8b 04 c1)
+    #   +0x16 (2B): jmp rax                  (ff e0)
+    code = (
+        b"\x85\xc9"
+        b"\x0f\x94\xc0"
+        b"\x0f\xb6\xc0"
+        + b"\x48\xb9" + struct.pack("<Q", 0x140002000)
+        + b"\x48\x8b\x04\xc1"
+        + b"\xff\xe0"
+    )
+    text = bytearray(b"\xCC" * 0x200)
+    text[0x00 : len(code)] = code
+    text[0x40:0x46] = b"\xb8\x11\x00\x00\x00\xc3"  # mov eax, 0x11; ret
+    text[0x60:0x66] = b"\xb8\x22\x00\x00\x00\xc3"  # mov eax, 0x22; ret
+    rdata = struct.pack("<QQ", 0x140001040, 0x140001060)
+
+    pe_path = tmp_path / "fork_policy.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), rdata, b"\x00" * 0x200))
+    proj = karyo.create(pe_path, tmp_path / "fork_policy_ws", discover_functions=False)
+
+    # 1. setcc_ranges covering 0x140001002 enables SETcc fork; disjoint range disables it.
+    res_in = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            fork_policy=karyo.ForkPolicy(fork_on_setcc=True, setcc_ranges=[(0x140001002, 0x140001005)]),
+        )
+    )
+    assert res_in.nodes_emitted == 3
+    assert res_in.vm_exits == 2
+    assert res_in.unresolved_sites == ()
+    assert "34" in res_in.ir.text and "17" in res_in.ir.text
+
+    res_out = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            fork_policy=karyo.ForkPolicy(fork_on_setcc=True, setcc_ranges=[(0x140001100, 0x140001200)]),
+        )
+    )
+    assert res_out.nodes_emitted == 1
+    assert len(res_out.unresolved_sites) >= 1
+
+    # 2. fork_two_val_loads acts orthogonally when fork_on_setcc=False.
+    res_tv = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            fork_policy=karyo.ForkPolicy(fork_on_setcc=False, fork_two_val_loads=True),
+        )
+    )
+    assert res_tv.nodes_emitted == 3
+    assert res_tv.vm_exits == 2
+    assert res_tv.unresolved_sites == ()
+    assert "34" in res_tv.ir.text and "17" in res_tv.ir.text
+
+    res_off = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            fork_policy=karyo.ForkPolicy(fork_on_setcc=False, fork_two_val_loads=False),
+        )
+    )
+    assert len(res_off.unresolved_sites) >= 1
+    assert res_off.vm_exits == 0
+
 
 
 def test_concolic_symbolic_div_idiv_guarded_and_matches_lifter(tmp_path: Path) -> None:

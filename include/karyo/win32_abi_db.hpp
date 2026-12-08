@@ -10,8 +10,12 @@ struct Win32ApiSig {
   uint8_t num_args = 0;
   bool is_stdcall = true;
   bool is_noreturn = false;
+  uint16_t stack_bytes = 0;  // Explicit stack pop override (e.g. 64-bit by-value params on x86); 0 => num_args * 4
 
-  uint32_t x86_stdcall_pop_bytes() const { return is_stdcall ? static_cast<uint32_t>(num_args) * 4u : 0u; }
+  uint32_t x86_stdcall_pop_bytes() const {
+    if (!is_stdcall) return 0u;
+    return (stack_bytes > 0) ? static_cast<uint32_t>(stack_bytes) : static_cast<uint32_t>(num_args) * 4u;
+  }
 };
 
 /// Looks up a Win32 API signature by name (tolerates optional `__imp_`, leading `_`, and `@N` decoration).

@@ -371,10 +371,18 @@ struct ConcolicOptions {
   bool symbolic_non_arg_regs = true;
   uint32_t num_args = 4;
   bool symbolic_caller_stack_args = true;
-  /// Forks concolic execution on symbolic x86 `SETcc` instructions, concretizing the
-  /// destination byte to `1`/`0` in each arm and tagging `NodeKey` with branch polarity
-  /// so branchless VM conditional branches (e.g. Tencent VM `.tvm0`) stay concrete.
-  bool fork_on_setcc = false;
+
+  /// Controls symbolic path forking policies during concolic exploration.
+  struct ForkPolicy {
+    /// Forks on symbolic x86 `SETcc` instructions (restricted to `setcc_ranges` when non-empty),
+    /// concretizing the destination byte to `1`/`0` in each arm and tagging `NodeKey` polarity.
+    bool fork_on_setcc = false;
+    /// Forks on symbolic two-valued `CPUI_LOAD` addresses (`SymVal::twoval`) everywhere, even
+    /// outside `call_boundary.internal_ranges`.
+    bool fork_two_val_loads = false;
+    /// Optional `[start_va, end_va)` filter scoping `fork_on_setcc`; empty means all instructions.
+    std::vector<std::pair<VA, VA>> setcc_ranges;
+  } fork_policy;
 
   ConcolicMemorySpec memory;
   NodeKeySpec node_key;

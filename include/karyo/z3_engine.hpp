@@ -9,6 +9,11 @@
 #include <string>
 #include <vector>
 
+namespace llvm {
+class CallInst;
+class Module;
+}  // namespace llvm
+
 namespace karyo {
 
 enum class EquivStatus : uint8_t {
@@ -50,6 +55,11 @@ struct IndirectTargetSet {
   bool complete = false;
 };
 
+struct EnumeratedIndirectSite {
+  const llvm::CallInst* call = nullptr;
+  IndirectTargetSet target_set;
+};
+
 /// LLVM IR -> Z3 bitvector/array translator, fuzz-then-prove equivalence verifier,
 /// opaque predicate eliminator, and indirect jump target enumerator.
 class Z3Engine {
@@ -65,17 +75,20 @@ class Z3Engine {
                                          uint32_t timeout_ms = 1000, uint32_t max_loop_iters = 4);
 
   /// Enumerates up to `max_targets` feasible target VAs for every `@karyo.jump_indirect`
+  /// call in `mod` (keyed by `CallInst*` for downstream passes), without mutating IR.
+  static std::vector<EnumeratedIndirectSite> enumerate_indirect_sites(const llvm::Module& mod, Arch arch,
+                                                                      const OverlayMap* overlay = nullptr,
+                                                                      uint32_t max_targets = 32,
+                                                                      uint32_t timeout_ms = 1500,
+                                                                      uint32_t max_loop_iters = 4);
+
+  /// Enumerates up to `max_targets` feasible target VAs for every `@karyo.jump_indirect`
   /// call in `mod` using Z3 model enumeration seeded with `OverlayMap` constants.
   static std::vector<IndirectTargetSet> enumerate_indirect_targets(const LiftedModule& mod,
                                                                    const OverlayMap* overlay = nullptr,
                                                                    uint32_t max_targets = 32,
                                                                    uint32_t timeout_ms = 1500,
                                                                    uint32_t max_loop_iters = 4);
-
-  /// Rewrites `@karyo.jump_indirect` calls in `mod` into LLVM `SwitchInst`s whenever
-  /// resolved target VAs match `bb_<hex>` blocks already present in `mod`.
-  static uint32_t resolve_in_module_indirect_branches(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr,
-                                                      uint32_t max_targets = 32, uint32_t timeout_ms = 1500);
 };
 
 }  // namespace karyo

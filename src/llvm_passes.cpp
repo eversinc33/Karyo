@@ -75,11 +75,6 @@ uint32_t fold_opaque_predicates(llvm::Module& mod, Arch arch, const OverlayMap* 
   return Z3Engine::fold_opaque_predicates(mod, arch, overlay, timeout_ms);
 }
 
-uint32_t resolve_indirect_branches(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint32_t max_targets,
-                                   uint32_t timeout_ms) {
-  return Z3Engine::resolve_in_module_indirect_branches(mod, arch, overlay, max_targets, timeout_ms);
-}
-
 }  // namespace passes
 
 llvm::PreservedAnalyses CoBRAMBAPass::run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {

@@ -68,6 +68,25 @@ inline constexpr std::array<const char*, 3> kX86VolatileGprs = {
     "EDX",
 };
 
+/// Windows x64 / x86 callee-saved (non-volatile) GPRs.
+inline constexpr std::array<const char*, 8> kX64CalleeSavedGprs = {
+    "RBX", "RBP", "RSI", "RDI", "R12", "R13", "R14", "R15",
+};
+
+inline constexpr std::array<const char*, 4> kX86CalleeSavedGprs = {
+    "EBX",
+    "EBP",
+    "ESI",
+    "EDI",
+};
+
+static_assert(kX64GprLayout.size() == kX64StateGprOrder.size(), "x64 GPR count mismatch");
+static_assert(kX86GprLayout.size() == kX86StateGprOrder.size(), "x86 GPR count mismatch");
+static_assert(kX64VolatileGprs.size() + kX64CalleeSavedGprs.size() + 1 == kX64StateGprOrder.size(),
+              "Win64 GPRs must partition into volatile + callee-saved + RSP");
+static_assert(kX86VolatileGprs.size() + kX86CalleeSavedGprs.size() + 1 == kX86StateGprOrder.size(),
+              "Win32 GPRs must partition into volatile + callee-saved + ESP");
+
 inline constexpr std::span<const X86RegDesc> gpr_layout(Arch arch) {
   if (arch == Arch::X86_64) return kX64GprLayout;
   return kX86GprLayout;
@@ -81,6 +100,11 @@ inline constexpr std::span<const char* const> state_gpr_order(Arch arch) {
 inline constexpr std::span<const char* const> volatile_gprs(Arch arch) {
   if (arch == Arch::X86_64) return kX64VolatileGprs;
   return kX86VolatileGprs;
+}
+
+inline constexpr std::span<const char* const> callee_saved_gprs(Arch arch) {
+  if (arch == Arch::X86_64) return kX64CalleeSavedGprs;
+  return kX86CalleeSavedGprs;
 }
 
 inline constexpr const char* sp_reg_name(Arch arch) {

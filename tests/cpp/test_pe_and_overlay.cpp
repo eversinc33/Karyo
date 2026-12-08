@@ -825,3 +825,25 @@ TEST(PEImageTest, Phase2Soundness_StubIatHaltsCleanlyOnNoreturnApi) {
   EXPECT_TRUE(res.halted_cleanly) << res.error;
   EXPECT_EQ(res.final_pc, karyo::PEImage::kSyntheticImportBase);
 }
+
+TEST(PEImageTest, Win32AbiDbExplicit64BitStackBytes) {
+  auto set_ptr_ex = karyo::lookup_win32_api("SetFilePointerEx");
+  ASSERT_TRUE(set_ptr_ex.has_value());
+  EXPECT_TRUE(set_ptr_ex->is_stdcall);
+  EXPECT_EQ(set_ptr_ex->x86_stdcall_pop_bytes(), 20u);
+  EXPECT_EQ(karyo::win32_stdcall_pop_bytes("__imp_SetFilePointerEx"), 20u);
+
+  auto set_valid = karyo::lookup_win32_api("SetFileValidData");
+  ASSERT_TRUE(set_valid.has_value());
+  EXPECT_TRUE(set_valid->is_stdcall);
+  EXPECT_EQ(set_valid->x86_stdcall_pop_bytes(), 12u);
+
+  auto ver_mask = karyo::lookup_win32_api("VerSetConditionMask");
+  ASSERT_TRUE(ver_mask.has_value());
+  EXPECT_TRUE(ver_mask->is_stdcall);
+  EXPECT_EQ(ver_mask->x86_stdcall_pop_bytes(), 16u);
+
+  auto close_h = karyo::lookup_win32_api("CloseHandle");
+  ASSERT_TRUE(close_h.has_value());
+  EXPECT_EQ(close_h->x86_stdcall_pop_bytes(), 4u);
+}

@@ -209,6 +209,11 @@ with proj.experiment("concolic_devirt") as exp:
     cfg = karyo.ConcolicConfig(
         entry_va=fn.va,
         initial_reg_policy="symbolic",  # or "zero" (non-arg GPRs default to symbolic `@karyo.intrinsic.entry_reg`)
+        fork_policy=karyo.ForkPolicy(
+            fork_on_setcc=False,            # set True to fork on symbolic x86 `SETcc` instructions
+            fork_two_val_loads=False,       # set True to fork on symbolic two-valued `CPUI_LOAD` outside `internal_ranges`
+            setcc_ranges=[],                # optional `[(start_va, end_va), ...]` scoping `fork_on_setcc`
+        ),
         memory=karyo.ConcolicMemorySpec(
             writable_image="file",          # or "unknown" (treats non-Constant writable image sections as symbolic)
             symbolic_store_invalidates_writable=False,
@@ -320,7 +325,7 @@ proj.patch_binary("sample_deobf.exe", functions=[fn_custom], use_raw_state_shim=
 
 ## 3. CLI Quick Reference
 
-Both `python3 -m karyo` and native `karyo-cli` share the same JSON output schema and core flags (`--limit`, `--passes`, `--count`).
+Both `python3 -m karyo` and native `karyo-cli` share the same JSON output schema and core flags (`--limit`, `--passes`, `--count`, `--raw-shim`).
 
 ```bash
 PYTHONPATH=build/python:python python3 -m karyo init sample.exe sample.karyo
@@ -329,7 +334,7 @@ PYTHONPATH=build/python:python python3 -m karyo disasm sample.karyo 0x140001000 
 PYTHONPATH=build/python:python python3 -m karyo cfg sample.karyo 0x140001000
 PYTHONPATH=build/python:python python3 -m karyo lift sample.karyo 0x140001000 --passes mem2reg,stack_promote,sroa,path_specialize,mba_simplify,default\<O2\>
 PYTHONPATH=build/python:python python3 -m karyo compile sample.karyo 0x140001000 out.obj
-PYTHONPATH=build/python:python python3 -m karyo patch sample.karyo sample_clean.exe 0x140001000
+PYTHONPATH=build/python:python python3 -m karyo patch sample.karyo sample_clean.exe 0x140001000  # add --raw-shim for raw-state ABI functions
 PYTHONPATH=build/python:python python3 -m karyo verify-equiv sample.karyo 0x140001000 HEAD~1 HEAD
 PYTHONPATH=build/python:python python3 -m karyo resolve-cfg sample.karyo 0x140001000
 PYTHONPATH=build/python:python python3 -m karyo verify-emu sample.karyo 0x140001000 --arg-str RtlAllocateHeap --arg-str CreateFileW
