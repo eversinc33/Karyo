@@ -31,6 +31,11 @@ size_t align_up(size_t val, size_t align) {
   return (val + align - 1) & ~(align - 1);
 }
 
+VA add_sat_va(VA base, uint64_t len) {
+  if (len > UINT64_MAX - base) return UINT64_MAX;
+  return base + len;
+}
+
 int32_t checked_rel32(VA target_va, VA next_ip, int64_t addend, const char* context) {
   __int128 disp = static_cast<__int128>(target_va) + static_cast<__int128>(addend) - static_cast<__int128>(next_ip);
   if (disp < static_cast<__int128>(INT32_MIN) || disp > static_cast<__int128>(INT32_MAX)) {
@@ -163,10 +168,29 @@ size_t find_sp_state_slot(Arch arch) {
   throw std::logic_error("SP register missing from state_gpr_order");
 }
 
-}  // namespace
+std::optional<uint8_t> win64_nonvol_reg_number(std::string_view name) {
+  if (name == "RBX") return 3;
+  if (name == "RBP") return 5;
+  if (name == "RSI") return 6;
+  if (name == "RDI") return 7;
+  if (name == "R12") return 12;
+  if (name == "R13") return 13;
+  if (name == "R14") return 14;
+  if (name == "R15") return 15;
+  return std::nullopt;
+}
 
-std::vector<uint8_t> PEPatcher::build_raw_state_shim(Arch arch, VA shim_va, VA target_fn_va) {
+struct ShimWithUnwind {
   std::vector<uint8_t> code;
+  std::vector<uint8_t> unwind_info;
+};
+
+ShimWithUnwind build_raw_state_shim_with_unwind(Arch arch, VA shim_va, VA target_fn_va, uint16_t stdcall_pop_bytes) {
+  if (arch == Arch::X86_64 && stdcall_pop_bytes != 0) {
+    throw std::invalid_argument("PEPatcher: stdcall_pop_bytes is only supported on x86-32");
+  }
+  ShimWithUnwind out;
+  std::vector<uint8_t>& code = out.code;
   code.reserve(192);
   const auto gpr_order = karyo::state_gpr_order(arch);
   const size_t sp_slot = find_sp_state_slot(arch);
@@ -177,11 +201,27 @@ std::vector<uint8_t> PEPatcher::build_raw_state_shim(Arch arch, VA shim_va, VA t
     //   [rsp + 0x00 .. 0x20): 32-byte Win64 shadow space
     //   [rsp + 0x20 .. 0xA0): State64 = 16 x i64 ordered by state_gpr_order(X86_64)
     emit_sub_add_sp(code, arch, ZYDIS_MNEMONIC_SUB, 0xA8);
+    const uint8_t sub_end_off = static_cast<uint8_t>(code.size());
+
+    struct NonvolSave {
+      uint8_t code_off = 0;
+      uint8_t reg_num = 0;
+      uint16_t stack_slot = 0;
+    };
+    std::vector<NonvolSave> nonvol_saves;
     for (size_t i = 0; i < gpr_order.size(); ++i) {
       if (i == sp_slot) continue;
-      emit_mov_sp_mem_reg(code, arch, 0x20 + static_cast<int32_t>(i * 8), zydis_reg_from_name(gpr_order[i]),
-                          /*store_to_mem=*/true);
+      const int32_t disp = 0x20 + static_cast<int32_t>(i * 8);
+      emit_mov_sp_mem_reg(code, arch, disp, zydis_reg_from_name(gpr_order[i]), /*store_to_mem=*/true);
+      if (auto rnum = win64_nonvol_reg_number(gpr_order[i])) {
+        if (code.size() > 255) {
+          throw std::logic_error("PEPatcher: Win64 raw-state shim prolog exceeded 255 bytes");
+        }
+        nonvol_saves.push_back(NonvolSave{static_cast<uint8_t>(code.size()), *rnum, static_cast<uint16_t>(disp / 8)});
+      }
     }
+    const uint8_t prolog_size = nonvol_saves.empty() ? sub_end_off : nonvol_saves.back().code_off;
+
     // Store pre-decrement caller RSP (`rsp + 0xA8`) into State64's RSP slot.
     emit_lea_sp_disp(code, arch, ZYDIS_REGISTER_RAX, 0xA8);
     emit_mov_sp_mem_reg(code, arch, 0x20 + static_cast<int32_t>(sp_slot * 8), ZYDIS_REGISTER_RAX,
@@ -203,8 +243,30 @@ std::vector<uint8_t> PEPatcher::build_raw_state_shim(Arch arch, VA shim_va, VA t
     }
     emit_sub_add_sp(code, arch, ZYDIS_MNEMONIC_ADD, 0xA8);
     code.push_back(0xC3);  // ret
+
+    // Build Win64 UNWIND_INFO (Version=1, Flags=0, FrameRegister=0):
+    // UWOP_SAVE_NONVOL (code=4, 2 slots) in descending prolog offset, then UWOP_ALLOC_LARGE (code=1, op=0, 2 slots).
+    const uint8_t count_of_codes = static_cast<uint8_t>(nonvol_saves.size() * 2 + 2);
+    out.unwind_info.push_back(0x01);
+    out.unwind_info.push_back(prolog_size);
+    out.unwind_info.push_back(count_of_codes);
+    out.unwind_info.push_back(0x00);
+    for (auto it = nonvol_saves.rbegin(); it != nonvol_saves.rend(); ++it) {
+      out.unwind_info.push_back(it->code_off);
+      out.unwind_info.push_back(static_cast<uint8_t>((it->reg_num << 4) | 0x04));
+      out.unwind_info.push_back(static_cast<uint8_t>(it->stack_slot & 0xFF));
+      out.unwind_info.push_back(static_cast<uint8_t>((it->stack_slot >> 8) & 0xFF));
+    }
+    constexpr uint16_t kAllocSlots = 0xA8 / 8;
+    out.unwind_info.push_back(sub_end_off);
+    out.unwind_info.push_back(0x01);  // UWOP_ALLOC_LARGE (1), OpInfo=0 -> size / 8 in 1 USHORT slot
+    out.unwind_info.push_back(static_cast<uint8_t>(kAllocSlots & 0xFF));
+    out.unwind_info.push_back(static_cast<uint8_t>((kAllocSlots >> 8) & 0xFF));
+    while (out.unwind_info.size() % 4 != 0) {
+      out.unwind_info.push_back(0x00);
+    }
   } else {
-    // x86-32 cdecl frame:
+    // x86-32 frame:
     //   sub esp, 0x28
     //   [esp + 0x00]: cdecl arg0 (&State32)
     //   [esp + 0x04 .. 0x24): State32 = 8 x i32 ordered by state_gpr_order(X86)
@@ -234,10 +296,23 @@ std::vector<uint8_t> PEPatcher::build_raw_state_shim(Arch arch, VA shim_va, VA t
                           /*store_to_mem=*/false);
     }
     emit_sub_add_sp(code, arch, ZYDIS_MNEMONIC_ADD, 0x28);
-    code.push_back(0xC3);  // ret
+    if (stdcall_pop_bytes > 0) {
+      code.push_back(0xC2);  // ret imm16
+      code.push_back(static_cast<uint8_t>(stdcall_pop_bytes & 0xFF));
+      code.push_back(static_cast<uint8_t>((stdcall_pop_bytes >> 8) & 0xFF));
+    } else {
+      code.push_back(0xC3);  // ret
+    }
   }
 
-  return code;
+  return out;
+}
+
+}  // namespace
+
+std::vector<uint8_t> PEPatcher::build_raw_state_shim(Arch arch, VA shim_va, VA target_fn_va,
+                                                     uint16_t stdcall_pop_bytes) {
+  return build_raw_state_shim_with_unwind(arch, shim_va, target_fn_va, stdcall_pop_bytes).code;
 }
 
 std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
@@ -339,12 +414,14 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     }
   };
 
-  // Wipe specified dead regions with 0xCC (int3) before writing detour jumps
+  // Wipe specified dead regions with 0xCC (int3) before writing detour jumps.
+  std::vector<std::pair<VA, VA>> wiped_intervals;
   for (const auto& [wipe_va, wipe_sz] : wipe_ranges) {
     if (wipe_va >= image_base && wipe_sz > 0) {
       record_overwritten_va(wipe_va, wipe_sz);
       VA cur_va = wipe_va;
-      VA end_va = wipe_va + wipe_sz;
+      VA end_va = add_sat_va(wipe_va, wipe_sz);
+      wiped_intervals.emplace_back(wipe_va, end_va);
       while (cur_va < end_va) {
         LIEF::PE::Section* sec = pe->section_from_rva(cur_va - image_base);
         if (!sec) break;
@@ -622,6 +699,10 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     }
   }
 
+  std::vector<std::pair<VA, VA>> written_detour_intervals;
+  VA placed_karyo_va = 0;
+  size_t placed_karyo_size = 0;
+
   if (!specs.empty()) {
     // Parsed representation of each COFF object laid out inside `.karyo`
     struct ObjectLayout {
@@ -634,6 +715,8 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       bool has_shim = false;
       size_t shim_offset = 0;
       size_t shim_size = 0;
+      size_t shim_unwind_offset = 0;
+      size_t shim_unwind_size = 0;
     };
 
     std::vector<ObjectLayout> layouts;
@@ -643,12 +726,14 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     // Map from IAT name -> offset of generated 6-byte `jmp [iat]` thunk inside karyo_buf
     std::unordered_map<std::string, size_t> iat_thunk_offsets;
 
-    const size_t proto_shim_size = build_raw_state_shim(arch, 0x10000, 0x10100).size();
     bool has_writable_coff_sec = false;
     size_t max_coff_align = 16;
 
     // Pass 1: Parse COFF objects and lay out all sections + optional ABI shims + IAT thunks
     for (const auto& spec : specs) {
+      if (arch == Arch::X86_64 && spec.stdcall_pop_bytes != 0) {
+        throw std::invalid_argument("PEPatcher: stdcall_pop_bytes is only supported on x86-32");
+      }
       ObjectLayout lay;
       lay.mem_buf = llvm::MemoryBuffer::getMemBufferCopy(
           llvm::StringRef(reinterpret_cast<const char*>(spec.coff_object.data()), spec.coff_object.size()));
@@ -750,10 +835,16 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       }
 
       if (spec.use_raw_state_shim) {
+        auto proto_shim = build_raw_state_shim_with_unwind(arch, 0x10000, 0x10100, spec.stdcall_pop_bytes);
         lay.has_shim = true;
         lay.shim_offset = align_up(karyo_buf.size(), 16);
-        lay.shim_size = proto_shim_size;
+        lay.shim_size = proto_shim.code.size();
         karyo_buf.resize(lay.shim_offset + lay.shim_size, 0xCC);
+        if (arch == Arch::X86_64 && !proto_shim.unwind_info.empty()) {
+          lay.shim_unwind_offset = align_up(karyo_buf.size(), 4);
+          lay.shim_unwind_size = proto_shim.unwind_info.size();
+          karyo_buf.resize(lay.shim_unwind_offset + lay.shim_unwind_size, 0x00);
+        }
       }
 
       layouts.push_back(std::move(lay));
@@ -795,6 +886,9 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
 
     size_t new_pdata_count = 0;
     for (const auto& lay : layouts) {
+      if (arch == Arch::X86_64 && lay.has_shim && lay.shim_unwind_size > 0) {
+        ++new_pdata_count;
+      }
       for (const llvm::object::SectionRef& sec : lay.coff->sections()) {
         auto exp_name = sec.getName();
         if (!exp_name || *exp_name != ".pdata") continue;
@@ -808,28 +902,65 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     size_t chosen_wipe_avail = 0;
 
     if (!wipe_ranges.empty()) {
+      // Reserve detour trampoline slots, raw patches, and import-rewrite slots so in-place
+      // placement inside a wipe range never overlaps and overwrites them.
+      std::vector<std::pair<VA, VA>> reserved_ivs;
+      reserved_ivs.reserve(specs.size() + extras.raw_patches.size() + extras.import_rewrites.size());
+      const size_t min_detour_reserve = (arch == Arch::X86_64) ? 14u : 5u;
+      for (const auto& sp : specs) {
+        VA r_lo = sp.original_va;
+        VA r_hi = add_sat_va(r_lo, std::max<size_t>(min_detour_reserve, sp.pad_size));
+        if (r_hi > r_lo) reserved_ivs.emplace_back(r_lo, r_hi);
+      }
+      for (const auto& [rva, rbytes] : extras.raw_patches) {
+        if (!rbytes.empty()) {
+          VA r_hi = add_sat_va(rva, rbytes.size());
+          if (r_hi > rva) reserved_ivs.emplace_back(rva, r_hi);
+        }
+      }
+      for (const auto& [ir_va, _] : extras.import_rewrites) {
+        VA r_hi = add_sat_va(ir_va, 6);
+        if (r_hi > ir_va) reserved_ivs.emplace_back(ir_va, r_hi);
+      }
+
       for (const auto& [w_va, w_sz] : wipe_ranges) {
-        if (w_va >= image_base && w_sz > 0) {
-          VA place_va = align_up(w_va, max_coff_align);
-          if (place_va < w_va + w_sz && (w_va + w_sz) - place_va >= total_needed) {
-            LIEF::PE::Section* cand = pe->section_from_rva(place_va - image_base);
-            const uint32_t req_chars =
-                static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE) |
-                (has_writable_coff_sec ? static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_WRITE) : 0u);
-            if (cand != nullptr && (cand->characteristics() & req_chars) == req_chars) {
-              VA cand_end = image_base + cand->virtual_address() +
-                            std::max<size_t>(cand->virtual_size(), cand->sizeof_raw_data());
-              if (place_va + total_needed <= cand_end) {
-                text_sec = cand;
-                text_off = static_cast<size_t>((place_va - image_base) - cand->virtual_address());
-                karyo_va = place_va;
-                chosen_wipe_avail = static_cast<size_t>((w_va + w_sz) - place_va);
-                placed_in_wipe = true;
-                break;
-              }
+        if (w_va < image_base || w_sz == 0) continue;
+        std::vector<std::pair<VA, VA>> free_subs = {{w_va, add_sat_va(w_va, w_sz)}};
+        for (const auto& [res_lo, res_hi] : reserved_ivs) {
+          std::vector<std::pair<VA, VA>> next_subs;
+          for (const auto& [sub_lo, sub_hi] : free_subs) {
+            if (res_hi <= sub_lo || res_lo >= sub_hi) {
+              next_subs.emplace_back(sub_lo, sub_hi);
+            } else {
+              if (sub_lo < res_lo) next_subs.emplace_back(sub_lo, res_lo);
+              if (res_hi < sub_hi) next_subs.emplace_back(res_hi, sub_hi);
+            }
+          }
+          free_subs = std::move(next_subs);
+        }
+
+        for (const auto& [sub_lo, sub_hi] : free_subs) {
+          if (max_coff_align > 1 && sub_lo > UINT64_MAX - (max_coff_align - 1)) continue;
+          VA place_va = align_up(sub_lo, max_coff_align);
+          if (place_va < sub_lo || place_va >= sub_hi || (sub_hi - place_va) < total_needed) continue;
+          LIEF::PE::Section* cand = pe->section_from_rva(place_va - image_base);
+          const uint32_t req_chars =
+              static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_EXECUTE) |
+              (has_writable_coff_sec ? static_cast<uint32_t>(LIEF::PE::Section::CHARACTERISTICS::MEM_WRITE) : 0u);
+          if (cand != nullptr && (cand->characteristics() & req_chars) == req_chars) {
+            VA cand_end =
+                image_base + cand->virtual_address() + std::max<size_t>(cand->virtual_size(), cand->sizeof_raw_data());
+            if (place_va <= cand_end && total_needed <= (cand_end - place_va)) {
+              text_sec = cand;
+              text_off = static_cast<size_t>((place_va - image_base) - cand->virtual_address());
+              karyo_va = place_va;
+              chosen_wipe_avail = static_cast<size_t>(std::min(sub_hi, cand_end) - place_va);
+              placed_in_wipe = true;
+              break;
             }
           }
         }
+        if (placed_in_wipe) break;
       }
     }
 
@@ -877,7 +1008,10 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     std::unordered_map<std::string, VA> global_syms;
     auto register_global_sym = [&](const std::string& name, VA addr) {
       global_syms[name] = addr;
-      global_syms.try_emplace(karyo::demangle_coff_symbol(name, arch).base_name, addr);
+      std::string demangled = karyo::demangle_coff_symbol(name, arch).base_name;
+      if (!demangled.empty() && demangled != name) {
+        global_syms[demangled] = addr;
+      }
     };
     for (const auto& spec : specs) {
       for (const auto& [k, v] : spec.extern_symbols) {
@@ -953,6 +1087,9 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       if (auto it = global_syms.find(sname); it != global_syms.end()) {
         return it->second;
       }
+      if (auto it = global_syms.find(unmangled); it != global_syms.end()) {
+        return it->second;
+      }
       if (auto kva = karyo::parse_karyo_va_symbol(sname, arch)) {
         return *kva;
       }
@@ -979,14 +1116,17 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
           if (sname == "__divti3") return karyo_va + stubs.divti3;
           if (sname == "__modti3") return karyo_va + stubs.modti3;
         } else {
-          if (sname == "__aulldiv" || unmangled == "_aulldiv") return karyo_va + stubs.aulldiv;
-          if (sname == "__aullrem" || unmangled == "_aullrem") return karyo_va + stubs.aullrem;
-          if (sname == "__alldiv" || unmangled == "_alldiv") return karyo_va + stubs.alldiv;
-          if (sname == "__allrem" || unmangled == "_allrem") return karyo_va + stubs.allrem;
+          if (sname == "__aulldiv" || sname == "_aulldiv" || unmangled == "_aulldiv") return karyo_va + stubs.aulldiv;
+          if (sname == "__aullrem" || sname == "_aullrem" || unmangled == "_aullrem") return karyo_va + stubs.aullrem;
+          if (sname == "__alldiv" || sname == "_alldiv" || unmangled == "_alldiv") return karyo_va + stubs.alldiv;
+          if (sname == "__allrem" || sname == "_allrem" || unmangled == "_allrem") return karyo_va + stubs.allrem;
         }
       }
       throw std::runtime_error("PEPatcher: unresolved external symbol '" + sname + "'");
     };
+
+    const uint64_t reloc_image_end = std::max<uint64_t>(image_base + pe->virtual_size(), karyo_va + karyo_buf.size());
+    written_detour_intervals.reserve(specs.size());
 
     for (size_t i = 0; i < specs.size(); ++i) {
       const auto& spec = specs[i];
@@ -1030,7 +1170,7 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
               std::memcpy(&addend, karyo_buf.data() + patch_off, 8);
               uint64_t val64 = static_cast<uint64_t>(static_cast<int64_t>(target_va) + addend);
               std::memcpy(karyo_buf.data() + patch_off, &val64, 8);
-              if (!is_abs_sym) {
+              if (!is_abs_sym && target_va >= image_base && target_va < reloc_image_end) {
                 uint32_t rva = static_cast<uint32_t>(patch_va - image_base);
                 new_base_relocs.emplace_back(rva, LIEF::PE::RelocationEntry::BASE_TYPES::DIR64);
               }
@@ -1064,7 +1204,7 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
               }
               uint32_t val32 = static_cast<uint32_t>(val128);
               std::memcpy(karyo_buf.data() + patch_off, &val32, 4);
-              if (!is_abs_sym) {
+              if (!is_abs_sym && target_va >= image_base && target_va < reloc_image_end) {
                 uint32_t rva = static_cast<uint32_t>(patch_va - image_base);
                 new_base_relocs.emplace_back(rva, LIEF::PE::RelocationEntry::BASE_TYPES::HIGHLOW);
               }
@@ -1091,11 +1231,17 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       VA detour_dest_va = fn_va;
       if (lay.has_shim) {
         VA shim_va = karyo_va + lay.shim_offset;
-        auto shim_bytes = build_raw_state_shim(arch, shim_va, fn_va);
-        if (shim_bytes.size() > lay.shim_size) {
+        auto shim = build_raw_state_shim_with_unwind(arch, shim_va, fn_va, spec.stdcall_pop_bytes);
+        if (shim.code.size() > lay.shim_size) {
           throw std::runtime_error("PEPatcher: shim exceeded reserved buffer size");
         }
-        std::memcpy(karyo_buf.data() + lay.shim_offset, shim_bytes.data(), shim_bytes.size());
+        std::memcpy(karyo_buf.data() + lay.shim_offset, shim.code.data(), shim.code.size());
+        if (arch == Arch::X86_64 && lay.shim_unwind_size > 0) {
+          if (shim.unwind_info.size() > lay.shim_unwind_size) {
+            throw std::runtime_error("PEPatcher: shim UNWIND_INFO exceeded reserved buffer size");
+          }
+          std::memcpy(karyo_buf.data() + lay.shim_unwind_offset, shim.unwind_info.data(), shim.unwind_info.size());
+        }
         detour_dest_va = shim_va;
       }
 
@@ -1134,6 +1280,7 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
 
       size_t write_len = std::max<size_t>(detour.size(), spec.pad_size);
       record_overwritten_va(spec.original_va, write_len);
+      written_detour_intervals.emplace_back(spec.original_va, spec.original_va + write_len);
       if (off_in_sec + write_len > sec_bytes.size()) {
         sec_bytes.resize(static_cast<size_t>(off_in_sec + write_len), 0xCC);
       }
@@ -1155,6 +1302,12 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
     // sorted, non-overlapping [begin, end) ranges (even when patching inside a monolithic .pdata).
     std::vector<std::array<uint32_t, 3>> new_rt_entries;
     for (auto& lay : layouts) {
+      if (arch == Arch::X86_64 && lay.has_shim && lay.shim_unwind_size > 0) {
+        uint32_t begin = static_cast<uint32_t>((karyo_va + lay.shim_offset) - image_base);
+        uint32_t end = static_cast<uint32_t>((karyo_va + lay.shim_offset + lay.shim_size) - image_base);
+        uint32_t unwind = static_cast<uint32_t>((karyo_va + lay.shim_unwind_offset) - image_base);
+        new_rt_entries.push_back({begin, end, unwind});
+      }
       for (const llvm::object::SectionRef& sec : lay.coff->sections()) {
         auto exp_name = sec.getName();
         if (!exp_name || *exp_name != ".pdata") continue;
@@ -1250,72 +1403,12 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       throw std::runtime_error("PEPatcher: karyo_buf size exceeds chosen wipe range available space");
     }
 
-    // Add DIR64 (x64) / HIGHLOW (x86) base relocations for absolute image addresses in COFF code
-    // sections so patched functions remain ASLR-safe when the image is rebased.
-    std::unordered_set<uint32_t> reloc_rvas;
-    for (const auto& [rva, _] : new_base_relocs)
-      reloc_rvas.insert(rva);
-    const uint64_t image_end = image_base + pe->virtual_size();
-    {
-      ZydisDecoder dec;
-      ZydisDecoderInit(&dec, arch == Arch::X86_64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
-                       arch == Arch::X86_64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
-      for (const auto& lay : layouts) {
-        for (const llvm::object::SectionRef& sec : lay.coff->sections()) {
-          const auto* csec = lay.coff->getCOFFSection(sec);
-          if ((csec->Characteristics & llvm::COFF::IMAGE_SCN_CNT_CODE) == 0) continue;
-          int32_t sec_id = static_cast<int32_t>(lay.coff->getSectionID(sec));
-          auto off_it = lay.sec_offsets.find(sec_id);
-          if (off_it == lay.sec_offsets.end()) continue;
-          size_t sec_off = off_it->second;
-          size_t sec_sz = csec->SizeOfRawData;
-          size_t pos = 0;
-          while (pos < sec_sz) {
-            ZydisDecodedInstruction ins;
-            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-            if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, karyo_buf.data() + sec_off + pos, sec_sz - pos, &ins, ops))) {
-              if (arch == Arch::X86_64) {
-                if (ins.mnemonic == ZYDIS_MNEMONIC_MOV && ins.operand_count_visible >= 2 &&
-                    ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].size == 64 && ins.raw.imm[0].size == 64) {
-                  uint64_t imm = ops[1].imm.value.u;
-                  if (imm >= image_base && imm < image_end) {
-                    size_t imm_off = sec_off + pos + ins.raw.imm[0].offset;
-                    uint32_t rva = static_cast<uint32_t>((karyo_va + imm_off) - image_base);
-                    if (reloc_rvas.insert(rva).second) {
-                      new_base_relocs.emplace_back(rva, LIEF::PE::RelocationEntry::BASE_TYPES::DIR64);
-                    }
-                  }
-                }
-              } else if (image_base >= 0x10000) {
-                for (uint8_t oi = 0; oi < ins.operand_count_visible; ++oi) {
-                  if (ops[oi].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !ops[oi].imm.is_relative &&
-                      ins.raw.imm[0].size == 32) {
-                    uint64_t imm = ops[oi].imm.value.u & 0xFFFFFFFFULL;
-                    if (imm >= image_base && imm < image_end) {
-                      size_t imm_off = sec_off + pos + ins.raw.imm[0].offset;
-                      uint32_t rva = static_cast<uint32_t>((karyo_va + imm_off) - image_base);
-                      if (reloc_rvas.insert(rva).second) {
-                        new_base_relocs.emplace_back(rva, LIEF::PE::RelocationEntry::BASE_TYPES::HIGHLOW);
-                      }
-                    }
-                  } else if (ops[oi].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[oi].mem.base == ZYDIS_REGISTER_NONE &&
-                             ops[oi].mem.disp.has_displacement && ins.raw.disp.size == 32) {
-                    uint64_t disp_u = static_cast<uint64_t>(ops[oi].mem.disp.value) & 0xFFFFFFFFULL;
-                    if (disp_u >= image_base && disp_u < image_end) {
-                      size_t disp_off = sec_off + pos + ins.raw.disp.offset;
-                      uint32_t rva = static_cast<uint32_t>((karyo_va + disp_off) - image_base);
-                      if (reloc_rvas.insert(rva).second) {
-                        new_base_relocs.emplace_back(rva, LIEF::PE::RelocationEntry::BASE_TYPES::HIGHLOW);
-                      }
-                    }
-                  }
-                }
-              }
-              pos += ins.length;
-            } else {
-              pos += 1;
-            }
-          }
+    // Verify in-place placement never overlaps any written detour trampoline.
+    if (text_sec) {
+      const VA k_end = karyo_va + karyo_buf.size();
+      for (const auto& [det_lo, det_hi] : written_detour_intervals) {
+        if (karyo_va < det_hi && k_end > det_lo) {
+          throw std::runtime_error("PEPatcher: placed code overlaps written detour trampoline");
         }
       }
     }
@@ -1336,7 +1429,22 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
       added_sec->sizeof_raw_data(static_cast<uint32_t>(align_up(karyo_buf.size(), 0x200)));
       added_sec->content(karyo_buf);
     }
+    placed_karyo_va = karyo_va;
+    placed_karyo_size = karyo_buf.size();
   }  // end if (!specs.empty())
+
+  // Helper to check overlap against placed code or written detour trampolines.
+  auto check_no_overlap_with_patched = [&](VA lo, VA hi, const char* kind) {
+    if (hi <= lo) return;
+    if (placed_karyo_size > 0 && lo < add_sat_va(placed_karyo_va, placed_karyo_size) && hi > placed_karyo_va) {
+      throw std::runtime_error(std::string("PEPatcher: ") + kind + " overlaps placed patched code");
+    }
+    for (const auto& [det_lo, det_hi] : written_detour_intervals) {
+      if (lo < det_hi && hi > det_lo) {
+        throw std::runtime_error(std::string("PEPatcher: ") + kind + " overlaps detour trampoline");
+      }
+    }
+  };
 
   // Helper to write bytes directly into an existing LIEF PE section at `va`.
   auto write_pe_bytes = [&](VA va, const uint8_t* data, size_t len) -> bool {
@@ -1354,6 +1462,9 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
 
   // Apply arbitrary raw byte patches
   for (const auto& [va, bytes] : extras.raw_patches) {
+    if (!bytes.empty()) {
+      check_no_overlap_with_patched(va, add_sat_va(va, bytes.size()), "raw_patch");
+    }
     if (write_pe_bytes(va, bytes.data(), bytes.size())) {
       record_overwritten_va(va, bytes.size());
       ++report.raw_patches_applied;
@@ -1361,42 +1472,81 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
   }
 
   // Apply import call/wrapper rewrites (`va -> import_name`)
-  for (const auto& [va, api_name] : extras.import_rewrites) {
-    auto iat_opt = lookup_import_iat(api_name);
-    auto it_thk = report.import_thunk_vas.find(api_name);
-    if (!iat_opt || it_thk == report.import_thunk_vas.end()) continue;
-    if (va < image_base) continue;
-    LIEF::PE::Section* sec = pe->section_from_rva(va - image_base);
-    if (!sec) continue;
-    size_t off = (va - image_base) - sec->virtual_address();
-    auto span = sec->content();
-    if (off >= span.size()) continue;
-    uint8_t op = span[off];
-    if (op == 0xE8 || op == 0xE9) {
-      int32_t disp = checked_rel32(it_thk->second, va + 5, 0, "import_rewrite call/jmp");
-      uint8_t patch[4];
-      std::memcpy(patch, &disp, 4);
-      if (write_pe_bytes(va + 1, patch, 4)) {
-        record_overwritten_va(va + 1, 4);
-        ++report.import_rewrites_applied;
+  if (!extras.import_rewrites.empty()) {
+    ZydisDecoder dec;
+    ZydisDecoderInit(&dec, arch == Arch::X86_64 ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32,
+                     arch == Arch::X86_64 ? ZYDIS_STACK_WIDTH_64 : ZYDIS_STACK_WIDTH_32);
+    for (const auto& [va, api_name] : extras.import_rewrites) {
+      auto iat_opt = lookup_import_iat(api_name);
+      auto it_thk = report.import_thunk_vas.find(api_name);
+      if (!iat_opt || it_thk == report.import_thunk_vas.end()) continue;
+      if (va < image_base) continue;
+      for (const auto& [w_lo, w_hi] : wiped_intervals) {
+        if (va >= w_lo && va < w_hi) {
+          throw std::runtime_error("PEPatcher: import_rewrite target lies inside wipe_ranges");
+        }
       }
-    } else if (arch == Arch::X86_64) {
-      int32_t disp = checked_rel32(*iat_opt, va + 6, 0, "import_rewrite jmp [rip+disp32]");
-      uint8_t patch[6] = {0xFF, 0x25, 0, 0, 0, 0};
-      std::memcpy(patch + 2, &disp, 4);
-      if (write_pe_bytes(va, patch, 6)) {
-        record_overwritten_va(va, 6);
-        ++report.import_rewrites_applied;
+      LIEF::PE::Section* sec = pe->section_from_rva(va - image_base);
+      if (!sec) continue;
+      size_t off = (va - image_base) - sec->virtual_address();
+      auto span = sec->content();
+      if (off >= span.size()) continue;
+
+      ZydisDecodedInstruction ins;
+      ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+      const bool decoded = ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, span.data() + off, span.size() - off, &ins, ops));
+
+      const bool is_rel32_branch =
+          decoded && (ins.mnemonic == ZYDIS_MNEMONIC_CALL || ins.mnemonic == ZYDIS_MNEMONIC_JMP) && ins.length == 5 &&
+          ins.operand_count_visible >= 1 && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative &&
+          ins.raw.imm[0].size == 32;
+      const bool is_indirect_call_mem =
+          decoded && ins.mnemonic == ZYDIS_MNEMONIC_CALL && ins.length == 6 && ins.operand_count_visible >= 1 &&
+          ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY && ins.raw.disp.size == 32 &&
+          ((arch == Arch::X86_64)
+               ? (ops[0].mem.base == ZYDIS_REGISTER_RIP)
+               : (ops[0].mem.base == ZYDIS_REGISTER_NONE && ops[0].mem.index == ZYDIS_REGISTER_NONE));
+
+      if (decoded && ins.mnemonic == ZYDIS_MNEMONIC_CALL && !is_rel32_branch && !is_indirect_call_mem) {
+        std::ostringstream oss;
+        oss << "PEPatcher: import_rewrites cannot safely rewrite unsupported call form at VA 0x" << std::hex << va;
+        throw std::runtime_error(oss.str());
       }
-    } else {
-      uint32_t abs32 = static_cast<uint32_t>(*iat_opt);
-      uint8_t patch[6] = {0xFF, 0x25, 0, 0, 0, 0};
-      std::memcpy(patch + 2, &abs32, 4);
-      if (write_pe_bytes(va, patch, 6)) {
-        record_overwritten_va(va, 6);
-        new_base_relocs.emplace_back(static_cast<uint32_t>((va + 2) - image_base),
-                                     LIEF::PE::RelocationEntry::BASE_TYPES::HIGHLOW);
-        ++report.import_rewrites_applied;
+
+      if (is_rel32_branch) {
+        check_no_overlap_with_patched(va, add_sat_va(va, 5), "import_rewrite");
+        size_t disp_off = ins.raw.imm[0].offset;
+        int32_t disp = checked_rel32(it_thk->second, va + 5, 0, "import_rewrite call/jmp");
+        uint8_t patch[4];
+        std::memcpy(patch, &disp, 4);
+        if (write_pe_bytes(va + disp_off, patch, 4)) {
+          record_overwritten_va(va + disp_off, 4);
+          ++report.import_rewrites_applied;
+        }
+      } else {
+        check_no_overlap_with_patched(va, add_sat_va(va, 6), "import_rewrite");
+        const uint8_t op2 = is_indirect_call_mem ? 0x15 : 0x25;
+        if (arch == Arch::X86_64) {
+          int32_t disp = checked_rel32(
+              *iat_opt, va + 6, 0,
+              is_indirect_call_mem ? "import_rewrite call [rip+disp32]" : "import_rewrite jmp [rip+disp32]");
+          uint8_t patch[6] = {0xFF, op2, 0, 0, 0, 0};
+          std::memcpy(patch + 2, &disp, 4);
+          if (write_pe_bytes(va, patch, 6)) {
+            record_overwritten_va(va, 6);
+            ++report.import_rewrites_applied;
+          }
+        } else {
+          uint32_t abs32 = static_cast<uint32_t>(*iat_opt);
+          uint8_t patch[6] = {0xFF, op2, 0, 0, 0, 0};
+          std::memcpy(patch + 2, &abs32, 4);
+          if (write_pe_bytes(va, patch, 6)) {
+            record_overwritten_va(va, 6);
+            new_base_relocs.emplace_back(static_cast<uint32_t>((va + 2) - image_base),
+                                         LIEF::PE::RelocationEntry::BASE_TYPES::HIGHLOW);
+            ++report.import_rewrites_applied;
+          }
+        }
       }
     }
   }
@@ -1414,11 +1564,12 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
 
   const bool relocs_stripped = pe->header().has_characteristic(LIEF::PE::Header::CHARACTERISTICS::RELOCS_STRIPPED);
   const bool dynamic_base = pe->optional_header().has(LIEF::PE::OptionalHeader::DLL_CHARACTERISTICS::DYNAMIC_BASE);
-  if (relocs_stripped && !new_base_relocs.empty() && (dynamic_base || pe->has_relocations())) {
+  const bool is_dll = pe->header().has_characteristic(LIEF::PE::Header::CHARACTERISTICS::DLL);
+  if (relocs_stripped && !new_base_relocs.empty() && (dynamic_base || pe->has_relocations() || is_dll)) {
     throw std::runtime_error(
         "PEPatcher: cannot emit base relocations for relocatable PE with RELOCS_STRIPPED characteristic set");
   }
-  const bool needs_relocations = !relocs_stripped && (dynamic_base || pe->has_relocations());
+  const bool needs_relocations = !relocs_stripped && (dynamic_base || pe->has_relocations() || is_dll);
   if (needs_relocations) {
     auto entry_overlaps_overwritten = [&](uint32_t rva, LIEF::PE::RelocationEntry::BASE_TYPES rtype) -> bool {
       uint32_t width = (rtype == LIEF::PE::RelocationEntry::BASE_TYPES::DIR64) ? 8u : 4u;

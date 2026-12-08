@@ -547,52 +547,281 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
     }
   }
 
-  // Lower addrspace(1) loads/stores/inttoptr to addrspace(0) for native X86 COFF codegen.
-  // Constant image-neighborhood VAs are lowered to external DSO-local `__karyo_va_<hex>` globals
-  // so LLVM emits real COFF relocations (RIP-relative REL32 on x64, DIR32 + HIGHLOW on x86).
+  // Lower addrspace(1) loads/stores/atomics/mem-intrinsics to addrspace(0) for native X86 COFF codegen.
+  // Target expressions rooted at image-neighborhood VAs are lowered to DSO-local symbolic
+  // `__karyo_va_<hex>` globals (plus non-inbounds GEPs for offsets) so LLVM emits real COFF
+  // relocations (RIP-relative REL32 on x64, DIR32 + HIGHLOW on x86) without disassembly heuristics.
   llvm::LLVMContext& c = cloned->getContext();
+  const unsigned ptr_bits = arch_ptr_size(arch_) * 8u;
   auto* ptr0 = llvm::PointerType::get(c, 0);
   auto* i8_ty = llvm::Type::getInt8Ty(c);
-  auto try_symbolic_va_ptr = [&](llvm::Value* p) -> llvm::Value* {
-    if (image_end_ <= image_base_ && entry_va_ == 0) return nullptr;
-    llvm::Value* int_op = nullptr;
-    if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
-      int_op = itp->getOperand(0);
-    } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(p); ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
-      int_op = ce->getOperand(0);
+
+  struct TargetPtrSymbolizer {
+    llvm::Module& mod;
+    VA image_base;
+    VA image_end;
+    VA entry_va;
+    unsigned ptr_bits;
+    llvm::PointerType* ptr0;
+    llvm::Type* i8_ty;
+    llvm::DenseMap<llvm::PHINode*, llvm::Value*> completed_phis{};
+    llvm::DenseMap<llvm::PHINode*, llvm::PHINode*> active_phis{};
+    std::vector<llvm::Instruction*> created_insts{};
+
+    llvm::Value* track(llvm::Value* v) {
+      if (auto* inst = llvm::dyn_cast_or_null<llvm::Instruction>(v)) {
+        created_insts.push_back(inst);
+      }
+      return v;
     }
-    auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(int_op);
-    if (!ci || ci->getBitWidth() > 64) return nullptr;
-    VA va = ci->getZExtValue();
-    if (image_end_ > image_base_) {
-      if (va < image_base_ || va >= image_end_) return nullptr;
-    } else {
+
+    void rollback_created(size_t checkpoint) {
+      while (created_insts.size() > checkpoint) {
+        llvm::Instruction* inst = created_insts.back();
+        created_insts.pop_back();
+        if (!inst->use_empty()) {
+          inst->replaceAllUsesWith(llvm::PoisonValue::get(inst->getType()));
+        }
+        inst->eraseFromParent();
+      }
+    }
+
+    bool is_strict_image_va(VA va) const { return image_end > image_base && va >= image_base && va < image_end; }
+
+    bool is_direct_image_va(VA va) const {
+      if (image_end > image_base) return va >= image_base && va < image_end;
+      if (entry_va == 0) return false;
       constexpr uint64_t kFallbackRadius = 1ULL << 28;
-      const uint64_t diff = (va >= entry_va_) ? (va - entry_va_) : (entry_va_ - va);
-      if (va < 0x10000ULL || diff >= kFallbackRadius) return nullptr;
+      const uint64_t diff = (va >= entry_va) ? (va - entry_va) : (entry_va - va);
+      return va >= 0x10000ULL && diff < kFallbackRadius;
     }
-    std::ostringstream ss;
-    ss << intrinsics::kSymVaPrefix.data() << std::hex << va;
-    std::string sym = ss.str();
-    if (auto* existing = cloned->getNamedValue(sym)) {
-      return existing;
+
+    llvm::Value* get_or_create_va_global(VA va) {
+      std::ostringstream ss;
+      ss << intrinsics::kSymVaPrefix.data() << std::hex << va;
+      std::string sym = ss.str();
+      if (auto* existing = mod.getNamedValue(sym)) {
+        if (auto* gv = llvm::dyn_cast<llvm::GlobalValue>(existing)) {
+          gv->setDSOLocal(true);
+        }
+        return existing;
+      }
+      auto* gv = new llvm::GlobalVariable(mod, i8_ty, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+                                          /*Initializer=*/nullptr, sym);
+      gv->setDSOLocal(true);
+      return gv;
     }
-    auto* gv = new llvm::GlobalVariable(*cloned, i8_ty, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
-                                        /*Initializer=*/nullptr, sym);
-    gv->setDSOLocal(true);
-    return gv;
-  };
-  auto lower_target_ptr = [&](llvm::IRBuilder<>& B, llvm::Value* p) -> llvm::Value* {
-    if (p->getType()->getPointerAddressSpace() != kTargetAS) return p;
-    if (llvm::Value* sym_p = try_symbolic_va_ptr(p)) return sym_p;
-    if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
-      return B.CreateIntToPtr(itp->getOperand(0), ptr0);
+
+    llvm::Value* symbolize_phi(llvm::PHINode* phi, bool as_target_ptr, bool allow_fallback_direct, unsigned depth,
+                               bool& hit_real_root) {
+      if (auto it = completed_phis.find(phi); it != completed_phis.end()) {
+        if (it->second) hit_real_root = true;
+        return it->second;
+      }
+      if (auto it = active_phis.find(phi); it != active_phis.end()) {
+        return it->second;
+      }
+      if (depth > 8 || phi->getNumIncomingValues() == 0) return nullptr;
+
+      const size_t ckpt = created_insts.size();
+      auto* new_phi = llvm::PHINode::Create(ptr0, phi->getNumIncomingValues(), phi->getName() + ".sym", phi);
+      track(new_phi);
+      active_phis[phi] = new_phi;
+
+      llvm::SmallVector<llvm::Value*, 4> sym_arms;
+      sym_arms.reserve(phi->getNumIncomingValues());
+      bool any_real_root = false;
+      for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+        llvm::Value* iv = phi->getIncomingValue(i);
+        llvm::BasicBlock* inc_bb = phi->getIncomingBlock(i);
+        llvm::IRBuilder<> predB(inc_bb->getTerminator());
+        bool arm_root = false;
+        llvm::Value* sv = as_target_ptr ? symbolize_target_ptr(predB, iv, allow_fallback_direct, depth + 1, arm_root)
+                                        : symbolize_addr_expr(predB, iv, allow_fallback_direct, depth + 1, arm_root);
+        if (arm_root) any_real_root = true;
+        sym_arms.push_back(sv);
+      }
+
+      active_phis.erase(phi);
+      if (!any_real_root) {
+        rollback_created(ckpt);
+        if (active_phis.empty()) {
+          completed_phis[phi] = nullptr;
+        }
+        return nullptr;
+      }
+
+      completed_phis[phi] = new_phi;
+      hit_real_root = true;
+      for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+        llvm::Value* arm = sym_arms[i];
+        if (!arm) {
+          llvm::IRBuilder<> predB(phi->getIncomingBlock(i)->getTerminator());
+          arm = as_target_ptr ? lower_target_ptr(predB, phi->getIncomingValue(i))
+                              : predB.CreateIntToPtr(phi->getIncomingValue(i), ptr0);
+        }
+        new_phi->addIncoming(arm, phi->getIncomingBlock(i));
+      }
+      return new_phi;
     }
-    if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(p); ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
-      return B.CreateIntToPtr(ce->getOperand(0), ptr0);
+
+    llvm::Value* symbolize_addr_expr(llvm::IRBuilder<>& B, llvm::Value* addr, bool allow_fallback_direct,
+                                     unsigned depth, bool& hit_real_root) {
+      if (!addr || depth > 8) return nullptr;
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(addr)) {
+        if (ci->getBitWidth() > 64) return nullptr;
+        VA va = ci->getValue().zextOrTrunc(ptr_bits).getZExtValue();
+        const bool ok = allow_fallback_direct ? is_direct_image_va(va) : is_strict_image_va(va);
+        if (!ok) return nullptr;
+        hit_real_root = true;
+        return get_or_create_va_global(va);
+      }
+      if (!addr->getType()->isIntegerTy(ptr_bits)) return nullptr;
+
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(addr)) {
+        const auto opc = bo->getOpcode();
+        if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Or) {
+          if (opc == llvm::Instruction::Or) {
+            auto* pdi = llvm::dyn_cast<llvm::PossiblyDisjointInst>(bo);
+            if (!pdi || !pdi->isDisjoint()) return nullptr;
+          }
+          llvm::Value* lhs = bo->getOperand(0);
+          llvm::Value* rhs = bo->getOperand(1);
+          if (auto* rhs_ci = llvm::dyn_cast<llvm::ConstantInt>(rhs); rhs_ci && rhs_ci->getBitWidth() <= 64) {
+            VA va = rhs_ci->getValue().zextOrTrunc(ptr_bits).getZExtValue();
+            if (is_strict_image_va(va)) {
+              hit_real_root = true;
+              return track(B.CreateGEP(i8_ty, get_or_create_va_global(va), lhs));
+            }
+          }
+          if (auto* lhs_ci = llvm::dyn_cast<llvm::ConstantInt>(lhs); lhs_ci && lhs_ci->getBitWidth() <= 64) {
+            VA va = lhs_ci->getValue().zextOrTrunc(ptr_bits).getZExtValue();
+            if (is_strict_image_va(va)) {
+              hit_real_root = true;
+              return track(B.CreateGEP(i8_ty, get_or_create_va_global(va), rhs));
+            }
+          }
+          if (llvm::Value* base = symbolize_addr_expr(B, lhs, false, depth + 1, hit_real_root)) {
+            return track(B.CreateGEP(i8_ty, base, rhs));
+          }
+          if (llvm::Value* base = symbolize_addr_expr(B, rhs, false, depth + 1, hit_real_root)) {
+            return track(B.CreateGEP(i8_ty, base, lhs));
+          }
+          return nullptr;
+        }
+        if (opc == llvm::Instruction::Sub) {
+          llvm::Value* lhs = bo->getOperand(0);
+          llvm::Value* rhs = bo->getOperand(1);
+          if (auto* lhs_ci = llvm::dyn_cast<llvm::ConstantInt>(lhs); lhs_ci && lhs_ci->getBitWidth() <= 64) {
+            VA va = lhs_ci->getValue().zextOrTrunc(ptr_bits).getZExtValue();
+            if (is_strict_image_va(va)) {
+              hit_real_root = true;
+              return track(B.CreateGEP(i8_ty, get_or_create_va_global(va), track(B.CreateNeg(rhs))));
+            }
+          }
+          if (llvm::Value* base = symbolize_addr_expr(B, lhs, false, depth + 1, hit_real_root)) {
+            return track(B.CreateGEP(i8_ty, base, track(B.CreateNeg(rhs))));
+          }
+          return nullptr;
+        }
+        return nullptr;
+      }
+
+      if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(addr); sel && !sel->getType()->isVectorTy()) {
+        bool t_root = false;
+        bool f_root = false;
+        llvm::Value* t_sym = symbolize_addr_expr(B, sel->getTrueValue(), allow_fallback_direct, depth + 1, t_root);
+        llvm::Value* f_sym = symbolize_addr_expr(B, sel->getFalseValue(), allow_fallback_direct, depth + 1, f_root);
+        if (!t_sym && !f_sym) return nullptr;
+        hit_real_root |= (t_root || f_root);
+        llvm::Value* pt = t_sym ? t_sym : track(B.CreateIntToPtr(sel->getTrueValue(), ptr0));
+        llvm::Value* pf = f_sym ? f_sym : track(B.CreateIntToPtr(sel->getFalseValue(), ptr0));
+        return track(B.CreateSelect(sel->getCondition(), pt, pf));
+      }
+
+      if (auto* phi = llvm::dyn_cast<llvm::PHINode>(addr)) {
+        return symbolize_phi(phi, /*as_target_ptr=*/false, allow_fallback_direct, depth, hit_real_root);
+      }
+
+      if (auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(addr)) {
+        if (pti->getPointerAddressSpace() == kTargetAS) {
+          return symbolize_target_ptr(B, pti->getPointerOperand(), allow_fallback_direct, depth + 1, hit_real_root);
+        }
+      } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(addr);
+                 ce && ce->getOpcode() == llvm::Instruction::PtrToInt) {
+        llvm::Value* src = ce->getOperand(0);
+        if (src->getType()->getPointerAddressSpace() == kTargetAS) {
+          return symbolize_target_ptr(B, src, allow_fallback_direct, depth + 1, hit_real_root);
+        }
+      }
+      return nullptr;
     }
-    return B.CreateAddrSpaceCast(p, ptr0);
-  };
+
+    llvm::Value* symbolize_target_ptr(llvm::IRBuilder<>& B, llvm::Value* p, bool allow_fallback_direct, unsigned depth,
+                                      bool& hit_real_root) {
+      if (!p || depth > 8 || !p->getType()->isPointerTy() || p->getType()->getPointerAddressSpace() != kTargetAS) {
+        return nullptr;
+      }
+      if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
+        return symbolize_addr_expr(B, itp->getOperand(0), allow_fallback_direct, depth + 1, hit_real_root);
+      }
+      if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(p); ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
+        return symbolize_addr_expr(B, ce->getOperand(0), allow_fallback_direct, depth + 1, hit_real_root);
+      }
+      if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(p)) {
+        if (llvm::Value* base =
+                symbolize_target_ptr(B, gep->getPointerOperand(), allow_fallback_direct, depth + 1, hit_real_root)) {
+          llvm::SmallVector<llvm::Value*, 4> idxs(gep->idx_begin(), gep->idx_end());
+          return track(B.CreateGEP(gep->getSourceElementType(), base, idxs));
+        }
+        return nullptr;
+      }
+      if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(p)) {
+        bool t_root = false;
+        bool f_root = false;
+        llvm::Value* t_sym = symbolize_target_ptr(B, sel->getTrueValue(), allow_fallback_direct, depth + 1, t_root);
+        llvm::Value* f_sym = symbolize_target_ptr(B, sel->getFalseValue(), allow_fallback_direct, depth + 1, f_root);
+        if (!t_sym && !f_sym) return nullptr;
+        hit_real_root |= (t_root || f_root);
+        llvm::Value* pt = t_sym ? t_sym : lower_target_ptr(B, sel->getTrueValue());
+        llvm::Value* pf = f_sym ? f_sym : lower_target_ptr(B, sel->getFalseValue());
+        return track(B.CreateSelect(sel->getCondition(), pt, pf));
+      }
+      if (auto* phi = llvm::dyn_cast<llvm::PHINode>(p)) {
+        return symbolize_phi(phi, /*as_target_ptr=*/true, allow_fallback_direct, depth, hit_real_root);
+      }
+      if (auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(p)) {
+        if (bc->getSrcTy()->getPointerAddressSpace() == kTargetAS) {
+          return symbolize_target_ptr(B, bc->getOperand(0), allow_fallback_direct, depth + 1, hit_real_root);
+        }
+      }
+      if (auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastInst>(p); asc && asc->getSrcAddressSpace() == kTargetAS) {
+        return symbolize_target_ptr(B, asc->getOperand(0), allow_fallback_direct, depth + 1, hit_real_root);
+      }
+      return nullptr;
+    }
+
+    llvm::Value* lower_target_ptr(llvm::IRBuilder<>& B, llvm::Value* p) {
+      if (p->getType()->getPointerAddressSpace() != kTargetAS) return p;
+      bool dummy_root = false;
+      if (llvm::Value* sym_p = symbolize_target_ptr(B, p, /*allow_fallback_direct=*/true, 0, dummy_root)) {
+        return sym_p;
+      }
+      if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
+        return track(B.CreateIntToPtr(itp->getOperand(0), ptr0));
+      }
+      if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(p); ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
+        return track(B.CreateIntToPtr(ce->getOperand(0), ptr0));
+      }
+      if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(p)) {
+        llvm::Value* base = lower_target_ptr(B, gep->getPointerOperand());
+        llvm::SmallVector<llvm::Value*, 4> idxs(gep->idx_begin(), gep->idx_end());
+        return track(B.CreateGEP(gep->getSourceElementType(), base, idxs));
+      }
+      return track(B.CreateAddrSpaceCast(p, ptr0));
+    }
+  } symbolizer{*cloned, image_base_, image_end_, entry_va_, ptr_bits, ptr0, i8_ty};
+
   for (auto& F : *cloned) {
     if (F.isDeclaration()) continue;
     std::vector<llvm::Instruction*> to_erase;
@@ -601,33 +830,57 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
         if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
           if (li->getPointerAddressSpace() == kTargetAS) {
             llvm::IRBuilder<> B(li);
-            llvm::Value* p = lower_target_ptr(B, li->getPointerOperand());
+            llvm::Value* p = symbolizer.lower_target_ptr(B, li->getPointerOperand());
             auto* new_li = B.CreateAlignedLoad(li->getType(), p, li->getAlign(), li->isVolatile());
+            if (li->isAtomic()) new_li->setAtomic(li->getOrdering(), li->getSyncScopeID());
             li->replaceAllUsesWith(new_li);
             to_erase.push_back(li);
           }
         } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
           if (si->getPointerAddressSpace() == kTargetAS) {
             llvm::IRBuilder<> B(si);
-            llvm::Value* p = lower_target_ptr(B, si->getPointerOperand());
-            B.CreateAlignedStore(si->getValueOperand(), p, si->getAlign(), si->isVolatile());
+            llvm::Value* p = symbolizer.lower_target_ptr(B, si->getPointerOperand());
+            auto* new_si = B.CreateAlignedStore(si->getValueOperand(), p, si->getAlign(), si->isVolatile());
+            if (si->isAtomic()) new_si->setAtomic(si->getOrdering(), si->getSyncScopeID());
             to_erase.push_back(si);
+          }
+        } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+          if (rmw->getPointerAddressSpace() == kTargetAS) {
+            llvm::IRBuilder<> B(rmw);
+            llvm::Value* p = symbolizer.lower_target_ptr(B, rmw->getPointerOperand());
+            auto* new_rmw = B.CreateAtomicRMW(rmw->getOperation(), p, rmw->getValOperand(), rmw->getAlign(),
+                                              rmw->getOrdering(), rmw->getSyncScopeID());
+            new_rmw->setVolatile(rmw->isVolatile());
+            rmw->replaceAllUsesWith(new_rmw);
+            to_erase.push_back(rmw);
+          }
+        } else if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+          if (cx->getPointerAddressSpace() == kTargetAS) {
+            llvm::IRBuilder<> B(cx);
+            llvm::Value* p = symbolizer.lower_target_ptr(B, cx->getPointerOperand());
+            auto* new_cx =
+                B.CreateAtomicCmpXchg(p, cx->getCompareOperand(), cx->getNewValOperand(), cx->getAlign(),
+                                      cx->getSuccessOrdering(), cx->getFailureOrdering(), cx->getSyncScopeID());
+            new_cx->setVolatile(cx->isVolatile());
+            new_cx->setWeak(cx->isWeak());
+            cx->replaceAllUsesWith(new_cx);
+            to_erase.push_back(cx);
           }
         } else if (auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(&I)) {
           auto* mti = llvm::dyn_cast<llvm::MemTransferInst>(mi);
           if (mi->getDestAddressSpace() == kTargetAS || (mti && mti->getSourceAddressSpace() == kTargetAS)) {
             llvm::IRBuilder<> B(mi);
-            llvm::Value* dst = lower_target_ptr(B, mi->getRawDest());
+            llvm::Value* dst = symbolizer.lower_target_ptr(B, mi->getRawDest());
             if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(mi)) {
               B.CreateMemSet(dst, msi->getValue(), msi->getLength(), msi->getDestAlign(), msi->isVolatile());
               to_erase.push_back(mi);
             } else if (auto* mcpi = llvm::dyn_cast<llvm::MemCpyInst>(mi)) {
-              llvm::Value* src = lower_target_ptr(B, mcpi->getRawSource());
+              llvm::Value* src = symbolizer.lower_target_ptr(B, mcpi->getRawSource());
               B.CreateMemCpy(dst, mcpi->getDestAlign(), src, mcpi->getSourceAlign(), mcpi->getLength(),
                              mcpi->isVolatile());
               to_erase.push_back(mi);
             } else if (auto* mmvi = llvm::dyn_cast<llvm::MemMoveInst>(mi)) {
-              llvm::Value* src = lower_target_ptr(B, mmvi->getRawSource());
+              llvm::Value* src = symbolizer.lower_target_ptr(B, mmvi->getRawSource());
               B.CreateMemMove(dst, mmvi->getDestAlign(), src, mmvi->getSourceAlign(), mmvi->getLength(),
                               mmvi->isVolatile());
               to_erase.push_back(mi);
@@ -673,17 +926,38 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
     }
     for (auto* inst : to_erase)
       inst->eraseFromParent();
-    // Clean up any now-dead inttoptr addrspace(1) instructions
-    std::vector<llvm::Instruction*> dead_itp;
-    for (auto& BB : F) {
-      for (auto& I : BB) {
-        if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(&I)) {
-          if (itp->use_empty()) dead_itp.push_back(itp);
+    // Clean up any now-dead addrspace(1) pointer chains (`inttoptr`, `gep`, `bitcast`, `addrspacecast`, `select`,
+    // `phi`).
+    bool erased_ptr = true;
+    while (erased_ptr) {
+      erased_ptr = false;
+      std::vector<llvm::Instruction*> dead_ptrs;
+      for (auto& BB : F) {
+        for (auto& I : BB) {
+          if (!I.getType()->isPointerTy() || I.getType()->getPointerAddressSpace() != kTargetAS) {
+            continue;
+          }
+          const bool only_self_phi = [&]() {
+            auto* phi = llvm::dyn_cast<llvm::PHINode>(&I);
+            return phi && llvm::all_of(I.users(), [&](llvm::User* u) { return u == phi; });
+          }();
+          if (!I.use_empty() && !only_self_phi) continue;
+          if (llvm::isa<llvm::IntToPtrInst>(&I) || llvm::isa<llvm::GetElementPtrInst>(&I) ||
+              llvm::isa<llvm::BitCastInst>(&I) || llvm::isa<llvm::AddrSpaceCastInst>(&I) ||
+              llvm::isa<llvm::SelectInst>(&I) || llvm::isa<llvm::PHINode>(&I)) {
+            if (only_self_phi) {
+              I.replaceAllUsesWith(llvm::PoisonValue::get(I.getType()));
+            }
+            dead_ptrs.push_back(&I);
+          }
         }
       }
+      if (!dead_ptrs.empty()) {
+        erased_ptr = true;
+        for (auto* inst : dead_ptrs)
+          inst->eraseFromParent();
+      }
     }
-    for (auto* inst : dead_itp)
-      inst->eraseFromParent();
   }
 
   llvm::SmallVector<char, 0> obj_buf;

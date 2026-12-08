@@ -379,15 +379,16 @@ def test_aurastealer_dispatcher_split_and_zero_init_arena(tmp_path: Path) -> Non
 
 
 def test_pe_patcher_inplace_pdata_merge_and_dir64_relocs(tmp_path: Path) -> None:
-    """Extracted AuraStealer PEPatcher regression: in-place .text, pre-wipe .pdata, DIR64 relocs."""
-    # Non-leaf function at 0x140001000: calls 0x140001A00 (`xor eax, eax; ret`) and adds
-    # 0x140003000 + rcx so LLVM emits both a COFF `.pdata` unwind entry and a `movabs imm64`.
+    """Extracted AuraStealer PEPatcher regression: in-place .text, pre-wipe .pdata, COFF relocs."""
+    # Non-leaf function at 0x140001000: calls 0x140001A00 (`xor eax, eax; ret`) and reads
+    # [0x140003000] + rcx so LLVM emits both a COFF `.pdata` unwind entry and a real COFF relocation.
     fn_code = (
         b"\x48\x83\xEC\x28" +                     # sub rsp, 0x28
         b"\x51" +                                 # push rcx (triggers frame/pdata)
         b"\xE8" + struct.pack("<i", 0xA00 - 10) + # call 0x140001A00
         b"\x59" +                                 # pop rcx
         b"\x48\xB8" + struct.pack("<Q", 0x140003000) +
+        b"\x48\x8B\x00" +                         # mov rax, [rax]
         b"\x48\x01\xC8" +                         # add rax, rcx
         b"\x48\x83\xC4\x28" +                     # add rsp, 0x28
         b"\xC3"
@@ -434,7 +435,7 @@ def test_pe_patcher_inplace_pdata_merge_and_dir64_relocs(tmp_path: Path) -> None
         wipe_ranges=[(0x140001000, 0xA00)],
     )
     assert rep.karyo_section_va >= 0x140001000 and rep.karyo_section_va < 0x140001A00
-    assert rep.base_relocations_added >= 1
+    assert rep.functions[0].relocations_applied >= 1
 
     # Inspect patched PE on disk: no .karyo section, surviving 0x1A00 .pdata preserved, sorted, no 0xCC
     p2 = karyo.create(patched, tmp_path / "ws_patched")

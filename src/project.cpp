@@ -1,5 +1,6 @@
 #include <karyo/project.hpp>
 
+#include <karyo/func_summary.hpp>
 #include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/x86_reg_layout.hpp>
@@ -9,10 +10,38 @@
 #include <llvm/IR/Type.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <sstream>
 #include <stdexcept>
 
 namespace karyo {
+
+namespace {
+
+const llvm::Function* find_primary_defined_fn(const LiftedModule& mod) {
+  if (const llvm::Function* fn = mod.module().getFunction(mod.func_name()); fn && !fn->isDeclaration()) {
+    return fn;
+  }
+  for (const auto& f : mod.module()) {
+    if (!f.isDeclaration()) return &f;
+  }
+  return nullptr;
+}
+
+void validate_raw_state_abi_match(const LiftedModule& mod, VA va, bool use_raw_state_shim, const char* caller_name) {
+  const llvm::Function* fn = find_primary_defined_fn(mod);
+  if (!fn) return;
+  const bool ir_has_raw_state = fn->hasFnAttribute(intrinsics::kAttrRawStateAbi);
+  if (ir_has_raw_state != use_raw_state_shim) {
+    std::ostringstream oss;
+    oss << caller_name << ": ABI mismatch at VA 0x" << std::hex << va << ": module function '" << fn->getName().str()
+        << "' has " << intrinsics::kAttrRawStateAbi.str() << "=" << (ir_has_raw_state ? "true" : "false")
+        << " but use_raw_state_shim=" << (use_raw_state_shim ? "true" : "false");
+    throw std::invalid_argument(oss.str());
+  }
+}
+
+}  // namespace
 
 std::unique_ptr<Project> Project::create(const std::string& binary_path, const std::string& workspace_dir,
                                          bool discover_functions) {
@@ -360,6 +389,26 @@ DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<Emu
                                                     const LiftedModule* candidate_mod,
                                                     const std::string& patched_pe_path, bool use_raw_state_shim,
                                                     bool stub_iat, size_t max_insns, const OverlayMap* overlay) {
+  if (candidate_mod) {
+    validate_raw_state_abi_match(*candidate_mod, va, use_raw_state_shim, "Project::verify_by_emulation");
+  }
+
+  auto infer_x86_stdcall_pop = [&](const OverlayMap* explicit_ov) -> uint16_t {
+    if (!use_raw_state_shim || image_->arch() != Arch::X86) return 0;
+    std::optional<OverlayMap> ws_ov;
+    const OverlayMap* sum_ov = explicit_ov;
+    if (!sum_ov && workspace_) {
+      ws_ov = workspace_->load_function_overlay(va);
+      if (ws_ov) sum_ov = &*ws_ov;
+    }
+    if (!sum_ov) sum_ov = &image_->base_overlay();
+    auto sum = summarize_function(*disasm_, *sum_ov, va);
+    if (sum.analyzed && sum.stdcall_pop_bytes > 0 && sum.stdcall_pop_bytes <= UINT16_MAX) {
+      return static_cast<uint16_t>(sum.stdcall_pop_bytes);
+    }
+    return 0;
+  };
+
   std::shared_ptr<PEImage> patched_img;
   if (!patched_pe_path.empty()) {
     patched_img = PEImage::load_file(patched_pe_path);
@@ -379,6 +428,7 @@ DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<Emu
       }
       mod_ptr = owned_mod.get();
     }
+    validate_raw_state_abi_match(*mod_ptr, va, use_raw_state_shim, "Project::verify_by_emulation");
 
     FunctionPatchSpec ps;
     ps.original_va = va;
@@ -386,6 +436,7 @@ DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<Emu
     ps.coff_object = mod_ptr->emit_coff_object();
     ps.extern_symbols = mod_ptr->extern_symbols();
     ps.use_raw_state_shim = use_raw_state_shim;
+    ps.stdcall_pop_bytes = infer_x86_stdcall_pop(overlay);
 
     const std::vector<uint8_t> base_pe_bytes =
         image_->raw_bytes().empty() ? image_->synthesize_pe_bytes() : image_->raw_bytes();
@@ -447,16 +498,7 @@ DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<Emu
       }
     }
     if (insp_mod) {
-      std::string fname = insp_mod->func_name();
-      const llvm::Function* fn = insp_mod->module().getFunction(fname);
-      if (!fn) {
-        for (const auto& f : insp_mod->module()) {
-          if (!f.isDeclaration()) {
-            fn = &f;
-            break;
-          }
-        }
-      }
+      const llvm::Function* fn = find_primary_defined_fn(*insp_mod);
       if (fn && !use_raw_state_shim && !fn->hasFnAttribute(intrinsics::kAttrRawStateAbi)) {
         const llvm::Type* rty = fn->getReturnType();
         std::vector<std::string> auto_regs;
@@ -519,12 +561,22 @@ PatchReport Project::patch_binary(const std::string& output_pe_path, const std::
       mod = lift_function(va, nullptr, opts);
     }
 
+    validate_raw_state_abi_match(*mod, va, use_raw_state_shim, "Project::patch_binary");
+
     FunctionPatchSpec ps;
     ps.original_va = va;
     ps.symbol_name = mod->func_name();
     ps.coff_object = mod->emit_coff_object();
     ps.extern_symbols = mod->extern_symbols();
     ps.use_raw_state_shim = use_raw_state_shim;
+    if (ps.use_raw_state_shim && image_->arch() == Arch::X86) {
+      auto fn_ov = workspace_->load_function_overlay(va);
+      const OverlayMap& sum_ov = fn_ov ? *fn_ov : image_->base_overlay();
+      auto sum = summarize_function(*disasm_, sum_ov, va);
+      if (sum.analyzed && sum.stdcall_pop_bytes > 0 && sum.stdcall_pop_bytes <= UINT16_MAX) {
+        ps.stdcall_pop_bytes = static_cast<uint16_t>(sum.stdcall_pop_bytes);
+      }
+    }
     specs.push_back(std::move(ps));
   }
 

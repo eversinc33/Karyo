@@ -97,12 +97,18 @@ RuntimeStubOffsets emit_runtime_stubs(std::vector<uint8_t>& buf, Arch arch, bool
                            0xFF, 0xE0});                  // jmp rax
   } else {
     // x86 `@karyo.call_indirect(target, ecx, edx, ...)`:
-    // Tail-jump via `mov eax, [esp+4]; mov ecx, [esp+8]; mov edx, [esp+12]; jmp eax`
-    // so the callee sees the caller's return address directly on top of the stack.
-    buf.insert(buf.end(), {0x8B, 0x44, 0x24, 0x04,  // mov eax, [esp+4]
-                           0x8B, 0x4C, 0x24, 0x08,  // mov ecx, [esp+8]
-                           0x8B, 0x54, 0x24, 0x0C,  // mov edx, [esp+12]
-                           0xFF, 0xE0});            // jmp eax
+    // Create an isolated scratch frame (`sub esp, 0x40`) and `call eax` so caller stack slots are
+    // preserved and `mov esp, ebp` restores ESP even if the callee cleans args with `ret N`.
+    buf.insert(buf.end(), {0x55,              // push ebp
+                           0x89, 0xE5,        // mov ebp, esp
+                           0x83, 0xEC, 0x40,  // sub esp, 0x40
+                           0x8B, 0x4D, 0x0C,  // mov ecx, [ebp+0x0C]
+                           0x8B, 0x55, 0x10,  // mov edx, [ebp+0x10]
+                           0x8B, 0x45, 0x08,  // mov eax, [ebp+0x08]
+                           0xFF, 0xD0,        // call eax
+                           0x89, 0xEC,        // mov esp, ebp
+                           0x5D,              // pop ebp
+                           0xC3});            // ret
   }
 
   out.memcpy_fn = prepare_stub_slot(buf, 8);

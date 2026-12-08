@@ -17,9 +17,9 @@ struct PatchExtras {
   std::map<std::string, std::vector<std::string>> add_imports;
   /// Arbitrary raw byte patches applied in-place at `(va, bytes)` in the output PE.
   std::vector<std::pair<VA, std::vector<uint8_t>>> raw_patches;
-  /// Redirects `(va -> import_name)`: if the byte at `va` is `0xE8`/`0xE9` (`call`/`jmp rel32`),
-  /// rewrites its 4-byte displacement to target the `jmp [__imp_<name>]` IAT thunk; otherwise
-  /// writes a 6-byte `FF 25 disp32` (`jmp [__imp_<name>]`) thunk directly at `va`.
+  /// Redirects `(va -> import_name)`: direct relative `E8`/`E9` (`call`/`jmp rel32`) sites rewrite
+  /// their 4-byte displacement to target the `.kimp` thunk; 6-byte `FF 15` (`call [mem]`) sites
+  /// preserve `FF 15` (`call [iat]`); `FF 25` jumps or non-call stub entries write 6-byte `FF 25` (`jmp [iat]`).
   std::unordered_map<VA, std::string> import_rewrites;
 
   bool empty() const { return add_imports.empty() && raw_patches.empty() && import_rewrites.empty(); }
@@ -34,6 +34,8 @@ struct FunctionPatchSpec {
   /// When true, wraps the compiled function in a GPR-preserving ABI shim matching
   /// `LiftOptions::raw_state_abi` (`RAX..R15` on x64, `EAX..ESP` on x86).
   bool use_raw_state_shim = false;
+  /// Callee stack bytes to clean (`ret N`) in x86-32 raw-state shims; must be 0 on x64.
+  uint16_t stdcall_pop_bytes = 0;
   /// Optional number of bytes at `original_va` to pad with `0xCC` (`int3`) after detour jump.
   uint32_t pad_size = 0;
 };
@@ -86,8 +88,9 @@ class PEPatcher {
 
   /// Generates a standalone machine-code ABI shim matching `LiftOptions::raw_state_abi`:
   /// saves all GPRs into a stack `State` array, passes `&State` to `target_fn_va`,
-  /// restores updated GPRs on return, and executes `ret`.
-  static std::vector<uint8_t> build_raw_state_shim(Arch arch, VA shim_va, VA target_fn_va);
+  /// restores updated GPRs on return, and executes `ret` (or `ret stdcall_pop_bytes` on x86-32).
+  static std::vector<uint8_t> build_raw_state_shim(Arch arch, VA shim_va, VA target_fn_va,
+                                                   uint16_t stdcall_pop_bytes = 0);
 };
 
 }  // namespace karyo

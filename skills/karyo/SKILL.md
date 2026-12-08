@@ -309,7 +309,9 @@ coff_bytes = fn.compile_coff("out/sub_140001000.obj")
 report = proj.patch_binary("sample_deobf.exe", functions=[fn])
 print(report.to_dict())
 
-# For internal/obfuscated functions with non-standard register calling conventions:
+# For internal/obfuscated functions with non-standard register calling conventions
+# (`patch_binary` and `verify_by_emulation` fail closed if `use_raw_state_shim` mismatches `karyo.raw_state_abi`,
+# and `import_rewrites` preserves `FF 15` indirect calls via Zydis decoding):
 with proj.experiment("custom_abi_fn") as exp:
     fn_custom.lift(raw_state_abi=True, opt_pipeline=passes.DEOBF_STANDARD_PIPELINE)
     exp.commit("Lifted with raw GPR state ABI")

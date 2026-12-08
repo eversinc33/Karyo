@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <Zydis/Zydis.h>
 #include <karyo/disasm.hpp>
+#include <karyo/emulator.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/func_summary.hpp>
 #include <karyo/llvm_lifter.hpp>
@@ -8,6 +9,7 @@
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/pe_patcher.hpp>
+#include <karyo/project.hpp>
 #include "../../src/passes/alloca_analysis.hpp"
 
 #include <llvm/IR/Attributes.h>
@@ -24,6 +26,7 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace {
@@ -3548,5 +3551,627 @@ entry:
     EXPECT_EQ(after_rollback.find("karyo_tbl_fast"), std::string::npos) << after_rollback;
     EXPECT_EQ(mod->image_base(), 0x140000000ULL);
     EXPECT_EQ(mod->image_end(), 0x140010000ULL);
+  }
+}
+
+namespace {
+
+std::vector<uint8_t> build_pe64_with_text_pdata_rdata(const std::vector<uint8_t>& text_code,
+                                                      const std::vector<std::array<uint32_t, 3>>& pdata_entries,
+                                                      bool dynamic_base = false, uint32_t text_sz = 0x800) {
+  const uint32_t text_raw = ((text_sz + 0x1FFu) / 0x200u) * 0x200u;
+  const uint32_t pdata_rva = 0x1000u + ((text_sz + 0xFFFu) & ~0xFFFu);
+  const uint32_t rdata_rva = pdata_rva + 0x1000u;
+  const uint32_t size_of_image = rdata_rva + 0x1000u;
+  const uint32_t pdata_file_off = 0x200u + text_raw;
+  const uint32_t rdata_file_off = pdata_file_off + 0x200u;
+  std::vector<uint8_t> pe(rdata_file_off + 0x200u, 0);
+  auto write_u16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+  auto write_u32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+  auto write_u64 = [&](size_t off, uint64_t v) { std::memcpy(pe.data() + off, &v, 8); };
+
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  write_u32(0x3C, 0x80);
+  size_t nt = 0x80;
+  pe[nt] = 'P';
+  pe[nt + 1] = 'E';
+  size_t coff = nt + 4;
+  write_u16(coff + 0, 0x8664);
+  write_u16(coff + 2, 3);
+  write_u16(coff + 16, 0xF0);
+  write_u16(coff + 18, 0x0022);
+
+  size_t opt = coff + 20;
+  write_u16(opt + 0, 0x020B);
+  write_u32(opt + 16, 0x1000);
+  write_u64(opt + 24, 0x140000000ULL);
+  write_u32(opt + 32, 0x1000);
+  write_u32(opt + 36, 0x200);
+  write_u16(opt + 40, 6);
+  write_u16(opt + 48, 6);
+  write_u32(opt + 56, size_of_image);
+  write_u32(opt + 60, 0x200);
+  write_u16(opt + 68, 3);
+  if (dynamic_base) write_u16(opt + 70, 0x0140);  // DYNAMIC_BASE | NX_COMPAT
+  write_u32(opt + 108, 16);
+  if (!pdata_entries.empty()) {
+    write_u32(opt + 112 + 3 * 8, pdata_rva);
+    write_u32(opt + 112 + 3 * 8 + 4, static_cast<uint32_t>(pdata_entries.size() * 12));
+  }
+
+  size_t s1 = opt + 0xF0;
+  std::memcpy(pe.data() + s1, ".text", 5);
+  write_u32(s1 + 8, text_sz);
+  write_u32(s1 + 12, 0x1000);
+  write_u32(s1 + 16, text_raw);
+  write_u32(s1 + 20, 0x200);
+  write_u32(s1 + 36, 0x60000020);
+
+  size_t s2 = s1 + 40;
+  std::memcpy(pe.data() + s2, ".pdata", 6);
+  write_u32(s2 + 8, 0x200);
+  write_u32(s2 + 12, pdata_rva);
+  write_u32(s2 + 16, 0x200);
+  write_u32(s2 + 20, pdata_file_off);
+  write_u32(s2 + 36, 0x40000040);
+
+  size_t s3 = s2 + 40;
+  std::memcpy(pe.data() + s3, ".rdata", 6);
+  write_u32(s3 + 8, 0x200);
+  write_u32(s3 + 12, rdata_rva);
+  write_u32(s3 + 16, 0x200);
+  write_u32(s3 + 20, rdata_file_off);
+  write_u32(s3 + 36, 0x40000040);
+
+  std::memcpy(pe.data() + 0x200, text_code.data(), std::min<size_t>(text_raw, text_code.size()));
+  for (size_t i = 0; i < pdata_entries.size() && (i + 1) * 12 <= 0x200; ++i) {
+    write_u32(pdata_file_off + i * 12 + 0, pdata_entries[i][0]);
+    write_u32(pdata_file_off + i * 12 + 4, pdata_entries[i][1]);
+    write_u32(pdata_file_off + i * 12 + 8, pdata_entries[i][2]);
+  }
+  pe[rdata_file_off] = 0x01;  // minimal Version=1 UNWIND_INFO
+  return pe;
+}
+
+std::vector<uint8_t> build_pe32_with_text_data(const std::vector<uint8_t>& text_code,
+                                               const std::vector<uint8_t>& data_bytes, bool dynamic_base = false) {
+  std::vector<uint8_t> pe(0x800, 0);
+  auto write_u16 = [&](size_t off, uint16_t v) { std::memcpy(pe.data() + off, &v, 2); };
+  auto write_u32 = [&](size_t off, uint32_t v) { std::memcpy(pe.data() + off, &v, 4); };
+
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  write_u32(0x3C, 0x80);
+  size_t nt = 0x80;
+  pe[nt] = 'P';
+  pe[nt + 1] = 'E';
+  size_t coff = nt + 4;
+  write_u16(coff + 0, 0x014C);
+  write_u16(coff + 2, 2);
+  write_u16(coff + 16, 0xE0);
+  write_u16(coff + 18, 0x0102);
+
+  size_t opt = coff + 20;
+  write_u16(opt + 0, 0x010B);
+  write_u32(opt + 16, 0x1000);
+  write_u32(opt + 28, 0x00400000);
+  write_u32(opt + 32, 0x1000);
+  write_u32(opt + 36, 0x200);
+  write_u16(opt + 40, 6);
+  write_u16(opt + 48, 6);
+  write_u32(opt + 56, 0x3000);
+  write_u32(opt + 60, 0x200);
+  write_u16(opt + 68, 3);
+  if (dynamic_base) write_u16(opt + 70, 0x0140);
+  write_u32(opt + 92, 16);
+
+  size_t s1 = opt + 0xE0;
+  std::memcpy(pe.data() + s1, ".text", 5);
+  write_u32(s1 + 8, 0x400);
+  write_u32(s1 + 12, 0x1000);
+  write_u32(s1 + 16, 0x400);
+  write_u32(s1 + 20, 0x200);
+  write_u32(s1 + 36, 0x60000020);
+
+  size_t s2 = s1 + 40;
+  std::memcpy(pe.data() + s2, ".data", 5);
+  write_u32(s2 + 8, 0x200);
+  write_u32(s2 + 12, 0x2000);
+  write_u32(s2 + 16, 0x200);
+  write_u32(s2 + 20, 0x600);
+  write_u32(s2 + 36, 0xC0000040);
+
+  std::memcpy(pe.data() + 0x200, text_code.data(), std::min<size_t>(0x400, text_code.size()));
+  std::memcpy(pe.data() + 0x600, data_bytes.data(), std::min<size_t>(0x200, data_bytes.size()));
+  return pe;
+}
+
+}  // namespace
+
+TEST(Phase2PatcherTest, WipeRangePlacementPreservesDetourJumps) {
+  std::vector<uint8_t> text(0x800, 0xCC);
+  text[0x00] = 0xC3;
+  text[0x20] = 0xC3;
+  auto pe_bytes = build_pe64_with_text_pdata_rdata(text, {});
+
+  auto mod1 = karyo::LiftedModule::from_ir("define i64 @fn1(i64 %rcx) { %r = add i64 %rcx, 1\n ret i64 %r }",
+                                           karyo::Arch::X86_64, 0x140001000ULL);
+  auto mod2 = karyo::LiftedModule::from_ir("define i64 @fn2(i64 %rcx) { %r = add i64 %rcx, 2\n ret i64 %r }",
+                                           karyo::Arch::X86_64, 0x140001020ULL);
+  ASSERT_NE(mod1, nullptr);
+  ASSERT_NE(mod2, nullptr);
+
+  karyo::FunctionPatchSpec s1;
+  s1.original_va = 0x140001000ULL;
+  s1.symbol_name = "fn1";
+  s1.coff_object = mod1->emit_coff_object();
+
+  karyo::FunctionPatchSpec s2;
+  s2.original_va = 0x140001020ULL;
+  s2.symbol_name = "fn2";
+  s2.coff_object = mod2->emit_coff_object();
+
+  auto [rep, patched] = karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {s1, s2}, {}, {{0x140001000ULL, 0x800}});
+  ASSERT_GE(rep.karyo_section_va, 0x140001000ULL);
+  ASSERT_LT(rep.karyo_section_va, 0x140001800ULL);
+  ASSERT_EQ(rep.functions.size(), 2u);
+
+  auto img = karyo::PEImage::load_bytes(patched, "wipe_detours.exe");
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  for (size_t i = 0; i < 2; ++i) {
+    auto ins = dis.decode_one(img->base_overlay(), rep.functions[i].original_va);
+    ASSERT_TRUE(ins.has_value());
+    EXPECT_EQ(ins->mnemonic, "jmp") << ins->text;
+    ASSERT_TRUE(ins->direct_target.has_value()) << ins->text;
+    EXPECT_EQ(*ins->direct_target, rep.functions[i].detour_target_va);
+  }
+
+  karyo::MicroEmulator emu(karyo::Arch::X86_64);
+  karyo::EmulationOptions opts;
+  opts.initial_regs["rcx"] = 10;
+  auto r1 = emu.emulate(*img, 0x140001000ULL, nullptr, opts);
+  ASSERT_TRUE(r1.halted_cleanly) << r1.error;
+  EXPECT_EQ(r1.final_regs["rax"], 11u);
+  auto r2 = emu.emulate(*img, 0x140001020ULL, nullptr, opts);
+  ASSERT_TRUE(r2.halted_cleanly) << r2.error;
+  EXPECT_EQ(r2.final_regs["rax"], 12u);
+
+  // Also test a raw-state shim inside the wipe range at 0x140001000.
+  auto raw_mod = karyo::LiftedModule::from_ir(R"(
+define void @raw_fn(ptr %st) "karyo.raw_state_abi" {
+entry:
+  store i64 77, ptr %st, align 8
+  ret void
+}
+)",
+                                              karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(raw_mod, nullptr);
+  karyo::FunctionPatchSpec sraw;
+  sraw.original_va = 0x140001000ULL;
+  sraw.symbol_name = "raw_fn";
+  sraw.coff_object = raw_mod->emit_coff_object();
+  sraw.use_raw_state_shim = true;
+  auto [rep_raw, patched_raw] = karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {sraw}, {}, {{0x140001000ULL, 0x800}});
+  auto img_raw = karyo::PEImage::load_bytes(patched_raw, "wipe_shim.exe");
+  auto ins_raw = dis.decode_one(img_raw->base_overlay(), 0x140001000ULL);
+  ASSERT_TRUE(ins_raw.has_value() && ins_raw->direct_target.has_value());
+  EXPECT_EQ(*ins_raw->direct_target, rep_raw.functions[0].detour_target_va);
+  auto rraw = emu.emulate(*img_raw, 0x140001000ULL, nullptr, opts);
+  ASSERT_TRUE(rraw.halted_cleanly) << rraw.error;
+  EXPECT_EQ(rraw.final_regs["rax"], 77u);
+}
+
+TEST(Phase2PatcherTest, PEImagePrefersUpdatedExceptionTableOverOldPdataSection) {
+  std::vector<uint8_t> text(0x400, 0x90);
+  text[0x00] = 0xC3;
+  text[0x100] = 0x31;
+  text[0x101] = 0xC0;
+  text[0x102] = 0xC3;
+  auto pe_bytes = build_pe64_with_text_pdata_rdata(text, {{0x1000u, 0x1040u, 0x3000u}}, false, 0x400);
+
+  auto mod = karyo::LiftedModule::from_ir(R"(
+declare i64 @helper()
+define i64 @nonleaf() {
+entry:
+  %x = call i64 @helper()
+  %r = add i64 %x, 5
+  ret i64 %r
+}
+)",
+                                          karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  karyo::FunctionPatchSpec spec;
+  spec.original_va = 0x140001000ULL;
+  spec.symbol_name = "nonleaf";
+  spec.coff_object = mod->emit_coff_object();
+
+  auto [rep, patched] = karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {spec}, {{"helper", 0x140001100ULL}});
+  ASSERT_EQ(rep.functions.size(), 1u);
+
+  auto img = karyo::PEImage::load_bytes(patched, "updated_exc_dir.exe");
+  ASSERT_NE(img, nullptr);
+  bool found_new = false;
+  for (const auto& e : img->pdata_entries()) {
+    if (e.start_va == rep.functions[0].injected_code_va) {
+      found_new = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_new) << "Expected updated EXCEPTION_TABLE entry for " << std::hex
+                         << rep.functions[0].injected_code_va;
+}
+
+TEST(Phase2PatcherTest, X86KaryoVaSymbolHonorsGlobalSyms) {
+  std::vector<uint8_t> text(0x400, 0xCC);
+  text[0x00] = 0xC3;
+  const std::vector<uint8_t> ret_111 = {0xB8, 0x6F, 0x00, 0x00, 0x00, 0xC3};
+  const std::vector<uint8_t> ret_222 = {0xB8, 0xDE, 0x00, 0x00, 0x00, 0xC3};
+  std::memcpy(text.data() + 0x80, ret_111.data(), ret_111.size());
+  std::memcpy(text.data() + 0xC0, ret_222.data(), ret_222.size());
+  auto pe32 = build_pe32_with_text_data(text, std::vector<uint8_t>(0x200, 0));
+
+  auto mod = karyo::LiftedModule::from_ir(R"(
+declare i32 @__karyo_va_401080()
+define i32 @caller32() {
+entry:
+  %r = call i32 @__karyo_va_401080()
+  ret i32 %r
+}
+)",
+                                          karyo::Arch::X86, 0x00401000ULL);
+  ASSERT_NE(mod, nullptr);
+  karyo::FunctionPatchSpec spec;
+  spec.original_va = 0x00401000ULL;
+  spec.symbol_name = "caller32";
+  spec.coff_object = mod->emit_coff_object();
+
+  auto [rep, patched] = karyo::PEPatcher::patch_pe_to_memory(pe32, {spec}, {{"__karyo_va_401080", 0x004010C0ULL}});
+  auto img = karyo::PEImage::load_bytes(patched, "x86_karyo_va_override.exe");
+  karyo::MicroEmulator emu(karyo::Arch::X86);
+  auto r = emu.emulate(*img, 0x00401000ULL);
+  ASSERT_TRUE(r.halted_cleanly) << r.error;
+  EXPECT_EQ(r.final_regs["eax"], 222u);
+
+  // Mutual patch of two x86 functions: __karyo_va_401080 must resolve directly to patched fn2.
+  auto mod2 = karyo::LiftedModule::from_ir("define i32 @fn2() { ret i32 333 }", karyo::Arch::X86, 0x00401080ULL);
+  ASSERT_NE(mod2, nullptr);
+  karyo::FunctionPatchSpec spec2;
+  spec2.original_va = 0x00401080ULL;
+  spec2.symbol_name = "fn2";
+  spec2.coff_object = mod2->emit_coff_object();
+
+  auto [rep_m, patched_m] = karyo::PEPatcher::patch_pe_to_memory(pe32, {spec, spec2});
+  ASSERT_EQ(rep_m.functions.size(), 2u);
+  auto img_m = karyo::PEImage::load_bytes(patched_m, "x86_karyo_va_mutual.exe");
+  auto rm = emu.emulate(*img_m, 0x00401000ULL);
+  ASSERT_TRUE(rm.halted_cleanly) << rm.error;
+  EXPECT_EQ(rm.final_regs["eax"], 333u);
+
+  karyo::Disassembler dis(karyo::Arch::X86);
+  auto ins = dis.decode_one(img_m->base_overlay(), rep_m.functions[0].injected_code_va);
+  ASSERT_TRUE(ins.has_value() && ins->direct_target.has_value()) << (ins ? ins->text : "<none>");
+  EXPECT_EQ(*ins->direct_target, rep_m.functions[1].injected_code_va);
+}
+
+TEST(Phase2PatcherTest, X86CallIndirectPreservesStackBalance) {
+  std::vector<uint8_t> text(0x400, 0xCC);
+  text[0x00] = 0xC3;
+  text[0xF0] = 0xC3;  // trivial ret to measure baseline esp
+  // Callee @ 0x00401080:
+  //   mov dword ptr [esp+4], 0xDEADBEEF
+  //   mov eax, ecx
+  //   add eax, edx
+  //   ret 8
+  const std::vector<uint8_t> callee = {0xC7, 0x44, 0x24, 0x04, 0xEF, 0xBE, 0xAD, 0xDE,
+                                       0x89, 0xC8, 0x01, 0xD0, 0xC2, 0x08, 0x00};
+  std::memcpy(text.data() + 0x80, callee.data(), callee.size());
+  auto pe32 = build_pe32_with_text_data(text, std::vector<uint8_t>(0x200, 0));
+
+  auto base_img = karyo::PEImage::load_bytes(pe32, "base32.exe");
+  karyo::MicroEmulator emu(karyo::Arch::X86);
+  karyo::EmulationOptions base_opts;
+  base_opts.stack_args = {10, 30};
+  auto r0 = emu.emulate(*base_img, 0x004010F0ULL, nullptr, base_opts);
+  ASSERT_TRUE(r0.halted_cleanly) << r0.error;
+  const uint64_t expected_esp = r0.final_regs.at("esp");
+
+  auto mod = karyo::LiftedModule::from_ir(R"(
+declare i32 @karyo.call_indirect(i32, i32, i32, i32, i32)
+define i32 @caller(i32 %a, i32 %b) {
+entry:
+  %r = call i32 @karyo.call_indirect(i32 4198528, i32 %a, i32 %b, i32 0, i32 0)
+  %out = add i32 %r, 1
+  ret i32 %out
+}
+)",
+                                          karyo::Arch::X86, 0x00401000ULL);
+  ASSERT_NE(mod, nullptr);
+  karyo::FunctionPatchSpec spec;
+  spec.original_va = 0x00401000ULL;
+  spec.symbol_name = "caller";
+  spec.coff_object = mod->emit_coff_object();
+
+  auto [rep, patched] = karyo::PEPatcher::patch_pe_to_memory(pe32, {spec});
+  (void)rep;
+  auto img = karyo::PEImage::load_bytes(patched, "x86_callind.exe");
+  auto r = emu.emulate(*img, 0x00401000ULL, nullptr, base_opts);
+  ASSERT_TRUE(r.halted_cleanly) << r.error;
+  EXPECT_EQ(r.final_regs["eax"], 41u);
+  EXPECT_EQ(r.final_regs["esp"], expected_esp);
+}
+
+TEST(Phase2PatcherTest, RawStateShimStdcallRetAndWin64Pdata) {
+  // Part A: x86 stdcall raw-state shim emits `ret imm16` and Project::patch_binary cleans caller ESP.
+  {
+    auto shim32 = karyo::PEPatcher::build_raw_state_shim(karyo::Arch::X86, 0x00402000ULL, 0x00402100ULL, 8);
+    ASSERT_GE(shim32.size(), 3u);
+    EXPECT_EQ(shim32[shim32.size() - 3], 0xC2);
+    EXPECT_EQ(shim32[shim32.size() - 2], 0x08);
+    EXPECT_EQ(shim32[shim32.size() - 1], 0x00);
+    EXPECT_THROW(karyo::PEPatcher::build_raw_state_shim(karyo::Arch::X86_64, 0x140002000ULL, 0x140002100ULL, 8),
+                 std::invalid_argument);
+
+    std::vector<uint8_t> text(0x400, 0xCC);
+    // Custom register-arg + stdcall ret 8 at 0x00401000: mov eax, ecx; add eax, 15; ret 8
+    const std::vector<uint8_t> fn = {0x89, 0xC8, 0x83, 0xC0, 0x0F, 0xC2, 0x08, 0x00};
+    std::memcpy(text.data(), fn.data(), fn.size());
+    auto pe32 = build_pe32_with_text_data(text, std::vector<uint8_t>(0x200, 0));
+
+    const auto tmp_root = std::filesystem::temp_directory_path() / "karyo_raw_shim_stdcall_test";
+    std::filesystem::remove_all(tmp_root);
+    std::filesystem::create_directories(tmp_root);
+    const std::string in_exe = (tmp_root / "in32.exe").string();
+    const std::string out_exe = (tmp_root / "out32.exe").string();
+    {
+      std::ofstream ofs(in_exe, std::ios::binary | std::ios::trunc);
+      ofs.write(reinterpret_cast<const char*>(pe32.data()), static_cast<std::streamsize>(pe32.size()));
+    }
+
+    auto proj = karyo::Project::create(in_exe, (tmp_root / "ws").string(), false);
+    karyo::LiftOptions lopts;
+    lopts.raw_state_abi = true;
+    auto lifted = proj->lift_function(0x00401000ULL, nullptr, lopts);
+    ASSERT_NE(lifted, nullptr);
+    proj->add_function(0x00401000ULL, lifted->func_name());
+    proj->workspace().save_function_ir(0x00401000ULL, lifted->to_bitcode(), lifted->metrics());
+    proj->patch_binary(out_exe, {0x00401000ULL}, /*use_raw_state_shim=*/true);
+
+    auto orig_img = karyo::PEImage::load_file(in_exe);
+    auto pat_img = karyo::PEImage::load_file(out_exe);
+    karyo::MicroEmulator emu(karyo::Arch::X86);
+    karyo::EmulationOptions eopts;
+    eopts.initial_regs["ecx"] = 27;
+    eopts.stack_args = {1, 2};
+    auto ro = emu.emulate(*orig_img, 0x00401000ULL, nullptr, eopts);
+    auto rp = emu.emulate(*pat_img, 0x00401000ULL, nullptr, eopts);
+    ASSERT_TRUE(ro.halted_cleanly) << ro.error;
+    ASSERT_TRUE(rp.halted_cleanly) << rp.error;
+    EXPECT_EQ(rp.final_regs["eax"], 42u);
+    EXPECT_EQ(rp.final_regs["esp"], ro.final_regs["esp"]);
+    std::filesystem::remove_all(tmp_root);
+  }
+
+  // Part B: Win64 raw-state shim emits .pdata + UNWIND_INFO covering the shim itself.
+  {
+    std::vector<uint8_t> text(0x400, 0x90);
+    text[0] = 0xC3;
+    auto pe64 = build_pe64_for_patch(text);
+    auto mod = karyo::LiftedModule::from_ir(R"(
+define void @leaf_raw(ptr %st) "karyo.raw_state_abi" {
+entry:
+  store i64 99, ptr %st, align 8
+  ret void
+}
+)",
+                                            karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    karyo::FunctionPatchSpec spec;
+    spec.original_va = 0x140001000ULL;
+    spec.symbol_name = "leaf_raw";
+    spec.coff_object = mod->emit_coff_object();
+    spec.use_raw_state_shim = true;
+
+    auto [rep, patched] = karyo::PEPatcher::patch_pe_to_memory(pe64, {spec});
+    ASSERT_EQ(rep.functions.size(), 1u);
+    auto img = karyo::PEImage::load_bytes(patched, "raw_shim_pdata.exe");
+    const auto& pdatas = img->pdata_entries();
+    auto it = std::find_if(pdatas.begin(), pdatas.end(),
+                           [&](const auto& e) { return e.start_va == rep.functions[0].detour_target_va; });
+    ASSERT_NE(it, pdatas.end()) << "Missing .pdata entry for Win64 raw-state shim at " << std::hex
+                                << rep.functions[0].detour_target_va;
+    EXPECT_GT(it->end_va, it->start_va);
+    auto uw = img->read(it->unwind_va, 4);
+    ASSERT_TRUE(uw.has_value() && uw->size() == 4);
+    EXPECT_EQ((*uw)[0] & 0x07, 1u);
+    EXPECT_GT((*uw)[1], 0u);
+    EXPECT_GE((*uw)[2], 2u);
+  }
+}
+
+TEST(Phase2PatcherTest, ImportRewritesPreservesIndirectCallFF15) {
+  auto verify_ff15 = [](karyo::Arch arch, const std::vector<uint8_t>& pe_bytes, karyo::VA call_va) {
+    karyo::PatchExtras extras;
+    extras.add_imports["KERNEL32.dll"] = {"GetTickCount"};
+    extras.import_rewrites[call_va] = "GetTickCount";
+    auto [rep, patched] = karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {}, {}, {}, extras);
+    ASSERT_EQ(rep.import_rewrites_applied, 1u);
+    ASSERT_TRUE(rep.import_iat_vas.contains("GetTickCount"));
+
+    auto img = karyo::PEImage::load_bytes(patched, "ff15.exe");
+    auto bytes = img->read(call_va, 6);
+    ASSERT_TRUE(bytes.has_value() && bytes->size() == 6);
+    EXPECT_EQ((*bytes)[0], 0xFF);
+    EXPECT_EQ((*bytes)[1], 0x15);
+
+    karyo::Disassembler dis(arch);
+    auto ins = dis.decode_one(img->base_overlay(), call_va);
+    ASSERT_TRUE(ins.has_value());
+    EXPECT_EQ(ins->mnemonic, "call") << ins->text;
+    const karyo::VA expected_iat = rep.import_iat_vas.at("GetTickCount");
+    int32_t disp = 0;
+    std::memcpy(&disp, bytes->data() + 2, 4);
+    if (arch == karyo::Arch::X86_64) {
+      EXPECT_EQ(static_cast<karyo::VA>(static_cast<int64_t>(call_va + 6) + disp), expected_iat);
+    } else {
+      EXPECT_EQ(static_cast<uint32_t>(disp), static_cast<uint32_t>(expected_iat));
+    }
+  };
+
+  std::vector<uint8_t> code = {0xFF, 0x15, 0x00, 0x00, 0x00, 0x00, 0xC3};
+  verify_ff15(karyo::Arch::X86_64, build_pe64_with_text_pdata_rdata(code, {}, true, 0x400), 0x140001000ULL);
+  verify_ff15(karyo::Arch::X86, build_pe32_with_text_data(code, std::vector<uint8_t>(0x200, 0), true), 0x00401000ULL);
+
+  // Unsupported call instruction form (e.g., `call eax` / `FF D0`) must fail closed rather than turn into `jmp`.
+  std::vector<uint8_t> call_eax = {0xFF, 0xD0, 0xC3};
+  auto pe32_bad = build_pe32_with_text_data(call_eax, std::vector<uint8_t>(0x200, 0), true);
+  karyo::PatchExtras bad_ex;
+  bad_ex.add_imports["KERNEL32.dll"] = {"GetTickCount"};
+  bad_ex.import_rewrites[0x00401000ULL] = "GetTickCount";
+  EXPECT_THROW(karyo::PEPatcher::patch_pe_to_memory(pe32_bad, {}, {}, {}, bad_ex), std::runtime_error);
+}
+
+TEST(Phase2PatcherTest, RealCoffAslrRelocationsWithoutHeuristicFalsePositives) {
+  // Part A: bare integer constants inside [image_base, image_end) produce 0 base relocations.
+  {
+    std::vector<uint8_t> t32(0x40, 0x90);
+    t32[0] = 0xC3;
+    auto pe32 = build_pe32_with_text_data(t32, std::vector<uint8_t>(0x200, 0), /*dynamic_base=*/true);
+    auto m32 = karyo::LiftedModule::from_ir(R"(
+define i32 @hash32(i32 %x) {
+entry:
+  %r = xor i32 %x, 4198400
+  ret i32 %r
+}
+)",
+                                            karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(m32, nullptr);
+    m32->set_image_bounds(0x00400000ULL, 0x00403000ULL);
+    karyo::FunctionPatchSpec s32{0x00401000ULL, "hash32", m32->emit_coff_object()};
+    auto [rep32, _32] = karyo::PEPatcher::patch_pe_to_memory(pe32, {s32});
+    EXPECT_EQ(rep32.base_relocations_added, 0u);
+
+    auto pe64 = build_pe64_with_text_pdata_rdata(t32, {}, /*dynamic_base=*/true, 0x400);
+    auto m64 = karyo::LiftedModule::from_ir(R"(
+define i64 @hash64(i64 %x) {
+entry:
+  %r = add i64 %x, 5368721408
+  ret i64 %r
+}
+)",
+                                            karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m64, nullptr);
+    m64->set_image_bounds(0x140000000ULL, 0x140004000ULL);
+    karyo::FunctionPatchSpec s64{0x140001000ULL, "hash64", m64->emit_coff_object()};
+    auto [rep64, _64] = karyo::PEPatcher::patch_pe_to_memory(pe64, {s64});
+    EXPECT_EQ(rep64.base_relocations_added, 0u);
+  }
+
+  // Part B: GEP(IntToPtr), inttoptr(add/sub(va, idx)), atomics, and llvm.memcpy get real COFF relocations.
+  {
+    std::vector<uint8_t> t32(0x40, 0x90);
+    t32[0] = 0xC3;
+    std::vector<uint8_t> data(0x200, 0);
+    for (uint32_t i = 0; i < 4; ++i) {
+      uint32_t val = (i + 1) * 10;
+      std::memcpy(data.data() + i * 4, &val, 4);
+    }
+    auto pe32 = build_pe32_with_text_data(t32, data, /*dynamic_base=*/true);
+    auto m32 = karyo::LiftedModule::from_ir(R"(
+declare void @llvm.memcpy.p1.p1.i32(ptr addrspace(1), ptr addrspace(1), i32, i1)
+define i32 @reloc_ops32(i32 %idx, ptr %dst) {
+entry:
+  %scaled = shl i32 %idx, 2
+  %addr1 = add i32 %scaled, 4202496
+  %p1 = inttoptr i32 %addr1 to ptr addrspace(1)
+  %v1 = load i32, ptr addrspace(1) %p1, align 4
+  %p2 = getelementptr i32, ptr addrspace(1) inttoptr (i32 4202512 to ptr addrspace(1)), i32 %idx
+  %v2 = load i32, ptr addrspace(1) %p2, align 4
+  %v3 = atomicrmw add ptr addrspace(1) inttoptr (i32 4202528 to ptr addrspace(1)), i32 1 seq_cst, align 4
+  %dst1 = addrspacecast ptr %dst to ptr addrspace(1)
+  call void @llvm.memcpy.p1.p1.i32(ptr addrspace(1) %dst1, ptr addrspace(1) getelementptr (i8, ptr addrspace(1) inttoptr (i32 4202544 to ptr addrspace(1)), i32 4), i32 4, i1 false)
+  %s12 = add i32 %v1, %v2
+  %tot = add i32 %s12, %v3
+  ret i32 %tot
+}
+)",
+                                            karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(m32, nullptr);
+    m32->set_image_bounds(0x00400000ULL, 0x00403000ULL);
+    karyo::FunctionPatchSpec s32{0x00401000ULL, "reloc_ops32", m32->emit_coff_object()};
+    auto [rep32, _p32] = karyo::PEPatcher::patch_pe_to_memory(pe32, {s32});
+    EXPECT_GE(rep32.functions[0].relocations_applied, 4u);
+    EXPECT_GE(rep32.base_relocations_added, 4u);
+
+    auto pe64 = build_pe64_with_text_pdata_rdata(t32, {}, /*dynamic_base=*/true, 0x400);
+    auto m64 = karyo::LiftedModule::from_ir(R"(
+define i32 @reloc_ops64(i64 %idx) {
+entry:
+  %scaled = shl i64 %idx, 2
+  %addr1 = add i64 %scaled, 5368721408
+  %p1 = inttoptr i64 %addr1 to ptr addrspace(1)
+  %v1 = load i32, ptr addrspace(1) %p1, align 4
+  %p2 = getelementptr i32, ptr addrspace(1) inttoptr (i64 5368721424 to ptr addrspace(1)), i64 %idx
+  %v2 = load i32, ptr addrspace(1) %p2, align 4
+  %v3 = atomicrmw add ptr addrspace(1) inttoptr (i64 5368721440 to ptr addrspace(1)), i32 1 seq_cst, align 4
+  %s12 = add i32 %v1, %v2
+  %tot = add i32 %s12, %v3
+  ret i32 %tot
+}
+)",
+                                            karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(m64, nullptr);
+    m64->set_image_bounds(0x140000000ULL, 0x140004000ULL);
+    karyo::FunctionPatchSpec s64{0x140001000ULL, "reloc_ops64", m64->emit_coff_object()};
+    auto [rep64, _p64] = karyo::PEPatcher::patch_pe_to_memory(pe64, {s64});
+    EXPECT_GE(rep64.functions[0].relocations_applied, 3u);
+  }
+
+  // Part D: Post-opt diamond PHINode merging global addresses still emits real COFF relocations.
+  {
+    std::vector<uint8_t> t32(0x40, 0x90);
+    t32[0] = 0xC3;
+    auto pe32 = build_pe32_with_text_data(t32, std::vector<uint8_t>(0x200, 0), /*dynamic_base=*/true);
+    auto m_phi = karyo::LiftedModule::from_ir(R"(
+define i32 @phi_reloc32(i1 %cond) {
+entry:
+  br i1 %cond, label %left, label %right
+left:
+  br label %merge
+right:
+  br label %merge
+merge:
+  %p = phi ptr addrspace(1) [ inttoptr (i32 4202496 to ptr addrspace(1)), %left ], [ inttoptr (i32 4202512 to ptr addrspace(1)), %right ]
+  %v = load i32, ptr addrspace(1) %p, align 4
+  ret i32 %v
+}
+)",
+                                              karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(m_phi, nullptr);
+    m_phi->set_image_bounds(0x00400000ULL, 0x00403000ULL);
+    karyo::FunctionPatchSpec s_phi{0x00401000ULL, "phi_reloc32", m_phi->emit_coff_object()};
+    auto [rep_phi, _pphi] = karyo::PEPatcher::patch_pe_to_memory(pe32, {s_phi});
+    EXPECT_GE(rep_phi.functions[0].relocations_applied, 2u);
+    EXPECT_GE(rep_phi.base_relocations_added, 2u);
+  }
+
+  // Part C: Out-of-image external symbol VA (0x7FFE0000) receives NO HIGHLOW base relocation.
+  {
+    std::vector<uint8_t> t32(0x40, 0x90);
+    t32[0] = 0xC3;
+    auto pe32 = build_pe32_with_text_data(t32, std::vector<uint8_t>(0x200, 0), /*dynamic_base=*/true);
+    auto m_ext = karyo::LiftedModule::from_ir(R"(
+@kuser_shared = external global i32
+define i32 @read_kuser() {
+entry:
+  %v = load i32, ptr @kuser_shared, align 4
+  ret i32 %v
+}
+)",
+                                              karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(m_ext, nullptr);
+    karyo::FunctionPatchSpec s_ext{0x00401000ULL, "read_kuser", m_ext->emit_coff_object()};
+    auto [rep_ext, _pext] = karyo::PEPatcher::patch_pe_to_memory(pe32, {s_ext}, {{"kuser_shared", 0x7FFE0000ULL}});
+    EXPECT_EQ(rep_ext.base_relocations_added, 0u);
   }
 }

@@ -8,6 +8,7 @@ import struct
 from pathlib import Path
 
 import karyo
+import pytest
 from test_extracted_vm_regressions import _build_pe32_three_sections, _build_pe64_with_reloc_and_pdata
 from test_phase4_vm_devirt_e2e import build_pe64_three_sections
 
@@ -1455,6 +1456,139 @@ def test_concolic_overlapping_misaligned_alloca_store_to_load_forwarding(tmp_pat
     assert "and i64 %rcx, 4294967295" in res.ir.text, res.ir.text
 
 
+def test_patch_binary_and_verify_reject_raw_state_abi_mismatch(tmp_path: Path) -> None:
+    """`patch_binary` and `verify_by_emulation` reject `use_raw_state_shim` mismatches vs cached `karyo.raw_state_abi`."""
+    # mov rax, rcx; add rax, 7; ret
+    fn_code = b"\x48\x89\xC8\x48\x83\xC0\x07\xC3"
+    text = bytearray(b"\xCC" * 0x200)
+    text[0x00 : len(fn_code)] = fn_code
+    text[0x40 : 0x40 + len(fn_code)] = fn_code
+
+    exe = tmp_path / "abi_mismatch.exe"
+    exe.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 0x200))
+    proj = karyo.create(exe, tmp_path / "ws_abi")
+    fn_raw = proj.add_function(0x140001000, name="fn_raw")
+    fn_std = proj.add_function(0x140001040, name="fn_std")
+
+    with proj.experiment("lift_both") as exp:
+        ir_raw = fn_raw.lift(raw_state_abi=True)
+        ir_std = fn_std.lift(raw_state_abi=False)
+        assert ir_raw.verify()[0] and ir_std.verify()[0]
+        exp.commit("committed")
+
+    out_exe = tmp_path / "abi_mismatch.patched.exe"
+    for fn, wrong_shim in [(fn_raw, False), (fn_std, True)]:
+        with pytest.raises((ValueError, RuntimeError), match="raw_state_abi"):
+            proj.patch_binary(out_exe, functions=[fn], use_raw_state_shim=wrong_shim)
+        with pytest.raises((ValueError, RuntimeError), match="raw_state_abi"):
+            fn.verify_by_emulation(inputs=[karyo.InputCase(args=[1])], use_raw_state_shim=wrong_shim)
+
+
+def _rebase_pe32(pe_bytes: bytes, new_image_base: int) -> bytes:
+    """Apply PE32 .reloc HIGHLOW fixups and update OptionalHeader.ImageBase for ASLR tests."""
+    buf = bytearray(pe_bytes)
+    e_lfanew = struct.unpack_from("<I", buf, 0x3C)[0]
+    opt_off = e_lfanew + 24
+    old_base = struct.unpack_from("<I", buf, opt_off + 28)[0]
+    delta = (new_image_base - old_base) & 0xFFFFFFFF
+    struct.pack_into("<I", buf, opt_off + 28, new_image_base)
+
+    num_secs = struct.unpack_from("<H", buf, e_lfanew + 6)[0]
+    opt_sz = struct.unpack_from("<H", buf, e_lfanew + 20)[0]
+    dd_off = opt_off + 96
+    rel_rva, rel_sz = struct.unpack_from("<II", buf, dd_off + 5 * 8)
+    secs = []
+    so = opt_off + opt_sz
+    for _ in range(num_secs):
+        vsz, va, rsz, rptr = struct.unpack_from("<IIII", buf, so + 8)
+        secs.append((va, vsz, rptr, rsz))
+        so += 40
+
+    def rva_to_off(rva: int) -> int:
+        for va, vsz, rptr, rsz in secs:
+            if va <= rva < va + max(vsz, rsz):
+                return rptr + (rva - va)
+        raise AssertionError(f"Unmapped RVA {rva:#x}")
+
+    if rel_rva and rel_sz:
+        roff = rva_to_off(rel_rva)
+        pos = 0
+        while pos + 8 <= rel_sz:
+            page_rva, blk_sz = struct.unpack_from("<II", buf, roff + pos)
+            if blk_sz < 8:
+                break
+            for j in range(8, blk_sz, 2):
+                entry = struct.unpack_from("<H", buf, roff + pos + j)[0]
+                typ, off = entry >> 12, entry & 0xFFF
+                if typ == 3:
+                    foff = rva_to_off(page_rva + off)
+                    val = struct.unpack_from("<I", buf, foff)[0]
+                    struct.pack_into("<I", buf, foff, (val + delta) & 0xFFFFFFFF)
+            pos += blk_sz
+    return bytes(buf)
+
+
+def test_aslr_rebase_no_corrupted_int_constants_and_indexed_tables_relocated(tmp_path: Path) -> None:
+    """Rebased PE32 keeps integer constants inside [image_base, image_end) intact while relocating indexed global tables."""
+    # 0x00401000: mov eax, [ecx*4 + 0x00403000]; ret
+    fn_tbl = b"\x8B\x04\x8D" + struct.pack("<I", 0x00403000) + b"\xC3"
+    # 0x00401040: mov eax, ecx; xor eax, 0x00401000; ret
+    fn_hash = b"\x89\xC8\x35" + struct.pack("<I", 0x00401000) + b"\xC3"
+    text = bytearray(b"\xCC" * 0x800)
+    text[0x00 : len(fn_tbl)] = fn_tbl
+    text[0x40 : 0x40 + len(fn_hash)] = fn_hash
+    data = struct.pack("<4I", 100, 200, 300, 400) + b"\x00" * (0x200 - 16)
+
+    exe = tmp_path / "pe32_aslr_real.exe"
+    exe.write_bytes(_build_pe32_with_reloc(bytes(text), data))
+
+    proj = karyo.create(exe, tmp_path / "ws_aslr")
+    fn1 = proj.add_function(0x00401000, name="tbl_fn")
+    fn2 = proj.add_function(0x00401040, name="hash_fn")
+
+    def make_cfg(va: int, nm: str) -> karyo.ConcolicConfig:
+        return karyo.ConcolicConfig(
+            entry_va=va,
+            func_name=nm,
+            fresh_stack=False,
+            stack_base=0x180000,
+            stack_top=0x18FF00,
+            sentinel_va=0x18FFFF,
+            initial_regs={"ESP": 0x18FF00},
+            symbolic_regs=["ECX"],
+            num_args=1,
+        )
+
+    ov = proj.overlay.clone()
+    ov.add_const(0x18FF00, struct.pack("<I", 0x18FFFF), label="ret")
+    with proj.experiment("lift") as exp:
+        r1 = proj.explore_concolic(make_cfg(0x00401000, "tbl_fn"), overlay=ov)
+        r2 = proj.explore_concolic(make_cfg(0x00401040, "hash_fn"), overlay=ov)
+        assert r1.ir.verify()[0] and r2.ir.verify()[0]
+        exp.commit("committed")
+
+    patched = tmp_path / "pe32_aslr_real.patched.exe"
+    rep = proj.patch_binary(patched, functions=[fn1, fn2])
+    patched_bytes = patched.read_bytes()
+    _, _, _, relocs = _parse_pe_headers_and_relocs(patched_bytes)
+    highlow_rvas = [rva for typ, rva in relocs if typ == 3]
+
+    tbl_rec, hash_rec = rep.functions[0], rep.functions[1]
+    tbl_start_rva = tbl_rec.injected_code_va - 0x00400000
+    tbl_end_rva = tbl_start_rva + tbl_rec.code_size
+    hash_start_rva = hash_rec.injected_code_va - 0x00400000
+    hash_end_rva = hash_start_rva + hash_rec.code_size
+
+    assert any(tbl_start_rva <= rva < tbl_end_rva for rva in highlow_rvas), highlow_rvas
+    assert not any(hash_start_rva <= rva < hash_end_rva for rva in highlow_rvas), highlow_rvas
+
+    rebased = tmp_path / "pe32_aslr_real.rebased.exe"
+    rebased.write_bytes(_rebase_pe32(patched_bytes, 0x10400000))
+    p_reb = karyo.create(rebased, tmp_path / "ws_reb")
+    res_tbl = p_reb.emulate(0x10401000, regs={"ecx": 2})
+    assert res_tbl.halted_cleanly and res_tbl.final_regs["eax"] == 300
+    res_hash = p_reb.emulate(0x10401040, regs={"ecx": 0x1234})
+    assert res_hash.halted_cleanly and res_hash.final_regs["eax"] == (0x1234 ^ 0x00401000)
 
 
 

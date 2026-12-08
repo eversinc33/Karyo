@@ -189,15 +189,15 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, 
 
     auto parse_pdata_range = [&](VA range_va, size_t range_sz) -> bool {
       if (range_va == 0 || range_sz < 12) return false;
-      std::vector<uint8_t> pd_buf(range_sz, 0);
-      size_t valid_len = 0;
+      std::vector<uint8_t> pd_buf;
+      pd_buf.reserve(std::min<size_t>(range_sz, 0x10000));
       for (size_t i = 0; i < range_sz; ++i) {
         auto b = img->base_overlay_.read_byte(range_va + i);
         if (!b) break;
-        pd_buf[valid_len++] = *b;
+        pd_buf.push_back(*b);
       }
       size_t added = 0;
-      for (size_t off = 0; off + 12 <= valid_len; off += 12) {
+      for (size_t off = 0; off + 12 <= pd_buf.size(); off += 12) {
         uint32_t beg = 0, end = 0, unw = 0;
         std::memcpy(&beg, pd_buf.data() + off, 4);
         std::memcpy(&end, pd_buf.data() + off + 4, 4);
@@ -220,28 +220,20 @@ std::shared_ptr<PEImage> PEImage::load_bytes(const std::vector<uint8_t>& bytes, 
         ++added;
       }
       if (added > 0) {
-        std::sort(img->pdata_entries_.begin(), img->pdata_entries_.end(),
-                  [](const auto& a, const auto& b) { return a.start_va < b.start_va; });
+        std::sort(img->pdata_entries_.begin(), img->pdata_entries_.end(), [](const auto& a, const auto& b) {
+          return (a.start_va != b.start_va) ? (a.start_va < b.start_va) : (a.end_va < b.end_va);
+        });
       }
       return added > 0;
     };
 
     bool parsed = false;
-    if (pdata_sec) {
-      size_t sec_sz = static_cast<size_t>(std::max<uint64_t>(pdata_sec->virtual_size, pdata_sec->raw_size));
-      if (dd_va >= pdata_sec->va && dd_va < pdata_sec->va + sec_sz) {
-        parsed = parse_pdata_range(dd_va, dd_sz);
-      } else {
-        // Prefer an intact `.pdata` section when a packer redirected EXCEPTION_TABLE away from it,
-        // and fall back to the EXCEPTION_TABLE data directory when `.pdata` contains no valid
-        // RUNTIME_FUNCTION entries (e.g. protectors that move the table and repurpose `.pdata`).
-        parsed = parse_pdata_range(pdata_sec->va, sec_sz);
-        if (!parsed && dd_va != 0) {
-          parsed = parse_pdata_range(dd_va, dd_sz);
-        }
-      }
-    } else if (dd_va != 0) {
+    if (dd_va != 0) {
       parsed = parse_pdata_range(dd_va, dd_sz);
+    }
+    if (!parsed && pdata_sec != nullptr) {
+      size_t sec_sz = static_cast<size_t>(std::max<uint64_t>(pdata_sec->virtual_size, pdata_sec->raw_size));
+      parsed = parse_pdata_range(pdata_sec->va, sec_sz);
     }
     (void)parsed;
   }
