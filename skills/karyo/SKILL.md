@@ -247,8 +247,8 @@ with proj.experiment("concolic_devirt") as exp:
             auto_inline_max_insns=0,            # set e.g. 16 to auto-inline small leaf helper gadgets in external_ranges
             noop_vas=[chkstk_va],
             noreturn_vas=[],  # `int 29h` (__fastfail) is modeled as noreturn `@karyo.intrinsic.fastfail` automatically
-            auto_noop_security_cookie=True,       # treat PE Load Config __security_check_cookie as NoopHelper
-            speculative_indirect_tail_calls=True, # promote non-call indirect jumps with return address on stack to indirect tail-calls
+            auto_noop_security_cookie=False,       # opt-in (default False for soundness): treat PE Load Config __security_check_cookie as NoopHelper
+            speculative_indirect_tail_calls=False, # opt-in (default False for soundness): promote non-call indirect jumps with return address on stack to indirect tail-calls
             site_effects={},  # `{call_insn_va: CallEffect(...)}` for per-site indirect calls (`call reg` / `call [mem]`)
             # `custom_call_fn(state, target_va)` (with `state.pc` for call-site VA, `target_va == 0` for indirect calls; maps to C++ `custom_call_effect_fn`)
             # and `callee_effects` (`VA -> CallEffect | (name, arity[, pop])`; `entry_va` and `custom_symbols` removed)

@@ -267,7 +267,10 @@ def test_concolic_resume_from_post_pass_folded_tail_call(tmp_path: Path) -> None
     buf[0x180:0x185] = b"\x48\x8D\x41\x42\xC3"
 
     proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, bytes(buf), tmp_path / "res_tail_ws")
-    cfg = karyo.ConcolicConfig(entry_va=0x140001000)
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        call_boundary=karyo.CallBoundarySpec(speculative_indirect_tail_calls=True),
+    )
     res1 = proj.explore_concolic(cfg)
     assert res1.nodes_emitted == 1
     assert res1.external_calls == 1

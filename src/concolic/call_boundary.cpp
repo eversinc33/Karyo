@@ -96,38 +96,78 @@ llvm::Value* ExplorerSession::load_stack_arg(const ExecStep& s, VA sp_at_call, u
 
 void ExplorerSession::clobber_volatile_regs(ExecStep& s, const std::vector<std::string>& preserved_regs,
                                             llvm::IRBuilder<>& ir) {
-  // Clobber volatile caller-saved GPRs and core status flags in both concrete state and
-  // `%karyo_regs` using unique opaque clobber intrinsics so SROA/SCCP/InstCombine cannot
-  // forward stale pre-call values or fold clobbered registers to concrete constants.
+  // Clobber volatile caller-saved GPRs, vector/x87 registers, and core status flags in both
+  // concrete state and `%karyo_regs` using unique opaque clobber intrinsics so SROA/SCCP/InstCombine
+  // cannot forward stale pre-call values or fold clobbered registers to concrete constants.
   const uint64_t clobber_site_id = next_clobber_site_id_++;
-  auto mark_sym_reg = [&](const char* rname) {
-    auto it = reg_by_name_.find(rname);
-    if (it == reg_by_name_.end()) return;
-    auto [off, sz] = it->second;
+  auto mark_sym_range = [&](uint32_t off, uint32_t sz, bool may_carry_stack_ptr) {
+    if (sz == 0) return;
     erase_overlapping_twoval(s.st.reg_twoval, off, sz);
     erase_overlapping_range(s.st.reg_iat_slot, off, sz);
     erase_overlapping_range(s.st.reg_stack_ptr, off, sz);
     s.st.reg_known.mark(off, sz, false);
+    if (opts_.fresh_stack) {
+      const bool taint = may_carry_stack_ptr && s.st.stack_addr_escaped;
+      s.st.reg_stack_taint.mark(off, sz, taint);
+      if (taint) s.block_stack_taint.mark(off, sz, true);
+    }
     invalidate_reg_cache(s, off, sz);
-    if (sz > 0 && sz <= 16) {
-      ir.CreateStore(emit_clobber_reg_value(off, sz, clobber_site_id, ir),
-                     ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off)));
+    uint32_t cur = 0;
+    while (cur < sz) {
+      uint32_t chunk = next_clobber_chunk_size(sz - cur);
+      ir.CreateAlignedStore(emit_clobber_reg_value(off + cur, chunk, clobber_site_id, ir),
+                            ir.CreateInBoundsGEP(ir.getInt8Ty(), out_regs_, ir.getInt64(off + cur)), llvm::Align(1));
+      cur += chunk;
     }
   };
+  auto mark_sym_reg = [&](const char* rname, bool may_carry_stack_ptr) {
+    auto it = reg_by_name_.find(rname);
+    if (it == reg_by_name_.end()) return;
+    mark_sym_range(it->second.first, it->second.second, may_carry_stack_ptr);
+  };
+  std::unordered_set<std::string> keep;
   if (!preserved_regs.empty()) {
-    std::unordered_set<std::string> keep;
     for (const auto& pr : preserved_regs)
       keep.insert(to_upper_ascii(pr));
     keep.insert(sp_reg_name_);
     for (const char* r : state_gpr_order(arch_)) {
-      if (!keep.contains(r)) mark_sym_reg(r);
+      if (!keep.contains(r)) mark_sym_reg(r, true);
     }
   } else {
     for (const char* vr : volatile_gprs(arch_))
-      mark_sym_reg(vr);
+      mark_sym_reg(vr, true);
   }
   for (const char* fl : kX86CoreStatusFlags)
-    mark_sym_reg(fl);
+    mark_sym_reg(fl, false);
+
+  auto find_vec_reg = [&](uint32_t idx) -> std::optional<std::pair<uint32_t, uint32_t>> {
+    std::string num = std::to_string(idx);
+    for (const char* pfx : {"ZMM", "YMM", "XMM"}) {
+      auto it = reg_by_name_.find(pfx + num);
+      if (it != reg_by_name_.end()) return it->second;
+    }
+    return std::nullopt;
+  };
+  const uint32_t vol_vecs = X86SimdLayout::volatile_vec_count(arch_);
+  const uint32_t max_vecs = X86SimdLayout::max_vec_regs(arch_);
+  for (uint32_t i = 0; i < max_vecs; ++i) {
+    auto vreg = find_vec_reg(i);
+    if (!vreg) continue;
+    std::string num = std::to_string(i);
+    std::string zmm = "ZMM" + num;
+    std::string ymm = "YMM" + num;
+    std::string xmm = "XMM" + num;
+    const bool keep_full = keep.contains(zmm) || keep.contains(ymm);
+    const bool keep_low = keep_full || keep.contains(xmm);
+    if (i < vol_vecs || i >= 16) {
+      if (!keep_low) mark_sym_range(vreg->first, vreg->second, false);
+    } else if (!keep_full && vreg->second > X86SimdLayout::kXmmWidthBytes) {
+      mark_sym_range(vreg->first + X86SimdLayout::kXmmWidthBytes, vreg->second - X86SimdLayout::kXmmWidthBytes, false);
+    }
+  }
+  for (const char* st_reg : kX87StackRegs) {
+    if (!keep.contains(st_reg)) mark_sym_reg(st_reg, false);
+  }
 }
 
 void ExplorerSession::emit_arena_clobber_stores(int aidx, VA lo, VA hi, llvm::IRBuilder<>& ir) {
@@ -177,7 +217,7 @@ void ExplorerSession::clobber_pointer_memory(ConcolicState& st, const std::vecto
     if (lo >= hi) continue;
     erase_overlapping_twoval(st.mem_twoval, lo, static_cast<uint32_t>(std::min<uint64_t>(hi - lo, 0xFFFFFFFFULL)));
     erase_overlapping_range(st.mem_iat_slot, lo, static_cast<uint32_t>(std::min<uint64_t>(hi - lo, 0xFFFFFFFFULL)));
-    erase_overlapping_range(st.mem_stack_ptr, lo, static_cast<uint32_t>(std::min<uint64_t>(hi - lo, 0xFFFFFFFFULL)));
+    erase_stack_ptr_window(st, lo, hi);
     for (uint64_t b = lo; b < hi; ++b) {
       st.mem_ov.set(b, SymMemOverlay::kDirtySym);
     }
@@ -400,7 +440,7 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
     if (auto ce = opts_.call_boundary.custom_call_effect_fn(view, target)) {
       out_eff = std::move(*ce);
       fill_fallback_symbol(out_eff);
-      if (arch_ == Arch::X86 && out_eff.stdcall_pop_bytes == 0) {
+      if (arch_ == Arch::X86 && out_eff.stdcall_pop_bytes == 0 && out_eff.calling_conv == X86CallingConv::Auto) {
         out_eff.stdcall_pop_bytes = win32_stdcall_pop_bytes(out_eff.symbol_name);
       }
       if (opts_.call_boundary.noreturn_vas.contains(target)) out_eff.is_noreturn = true;
@@ -425,8 +465,7 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
 
   // Self-recursion (`target == entry_va` after initial entry)
   VA entry_hi = opts_.call_boundary.entry_end_va;
-  bool in_entry_body = (entry_hi > entry_lo) ? (target > entry_lo && target < entry_hi)
-                                             : (target > entry_lo && target < entry_lo + 0x400);
+  bool in_entry_body = (entry_hi > entry_lo) && (target > entry_lo && target < entry_hi);
   if (is_call_or_jmp_out && target == entry_lo) {
     std::ostringstream ss;
     ss << intrinsics::kSymVaPrefix.data() << std::hex << target;
@@ -572,7 +611,7 @@ int ExplorerSession::infer_stack_arity(const ConcolicState& st, VA sp_at_call, i
   if (arch_ == Arch::X86_64) {
     int arity = std::max(4, min_arity);
     if (sp_at_call == 0) return arity;
-    for (int a = arity; a < 12; ++a) {
+    for (int a = arity; a < kMaxCallArity; ++a) {
       VA slot_va = sp_at_call + 0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL;
       if (opts_.fresh_stack && slot_va + 8ULL > opts_.stack_top) break;
       if (!st.mem_ov.has_dirty_in_range(slot_va, 8)) break;
@@ -582,7 +621,7 @@ int ExplorerSession::infer_stack_arity(const ConcolicState& st, VA sp_at_call, i
   }
   int arity = std::max(0, min_arity);
   if (sp_at_call == 0) return arity;
-  for (int a = arity; a < 12; ++a) {
+  for (int a = arity; a < kMaxCallArity; ++a) {
     VA slot_va = sp_at_call + 0x04ULL + static_cast<uint64_t>(a) * 4ULL;
     if (opts_.fresh_stack && slot_va + 4ULL > opts_.stack_top) break;
     if (!st.mem_ov.has_dirty_in_range(slot_va, 4)) break;
@@ -614,17 +653,18 @@ ResolvedCallPlan ExplorerSession::build_external_call_plan(const CallEffect& eff
       }
     }
   } else if (plan.arity < 0) {
-    if (arch_ == Arch::X86 && plan.stdcall_pop > 0 && (plan.stdcall_pop % 4u) == 0 && plan.stdcall_pop <= 48u) {
+    if (arch_ == Arch::X86 && plan.stdcall_pop > 0 && (plan.stdcall_pop % 4u) == 0 &&
+        plan.stdcall_pop <= kMaxStdcallPopBytes) {
       plan.arity = static_cast<int>(plan.stdcall_pop / 4u) + plan.x86_reg_arg_count;
     } else {
       plan.arity = infer_stack_arity(st, sp_at_call, arch_ == Arch::X86_64 ? 4 : 0) + plan.x86_reg_arg_count;
     }
-  } else if (plan.arity > 12) {
-    plan.arity = 4;
+  } else if (plan.arity > kMaxCallArity) {
+    plan.arity = kMaxCallArity;
   }
 
   if (arch_ == Arch::X86 && !existing && eff.calling_conv == X86CallingConv::Auto && plan.stdcall_pop > 0 &&
-      (plan.stdcall_pop % 4u) == 0 && plan.stdcall_pop <= 48u) {
+      (plan.stdcall_pop % 4u) == 0 && plan.stdcall_pop <= kMaxStdcallPopBytes) {
     int expected_stack_args = static_cast<int>(plan.stdcall_pop / 4u);
     if (std::max(0, plan.arity - plan.x86_reg_arg_count) != expected_stack_args) {
       plan.arity = expected_stack_args + plan.x86_reg_arg_count;
@@ -655,9 +695,9 @@ ResolvedCallPlan ExplorerSession::build_indirect_call_plan(int arity, const Call
   }
 
   if (eff_override && eff_override->arity >= 0) {
-    plan.arity = eff_override->arity;
+    plan.arity = std::min(eff_override->arity, kMaxCallArity);
   } else if (plan.arity < 0 && arch_ == Arch::X86) {
-    if (plan.stdcall_pop > 0 && (plan.stdcall_pop % 4u) == 0 && plan.stdcall_pop <= 48u) {
+    if (plan.stdcall_pop > 0 && (plan.stdcall_pop % 4u) == 0 && plan.stdcall_pop <= kMaxStdcallPopBytes) {
       plan.arity = static_cast<int>(plan.stdcall_pop / 4u) + plan.x86_reg_arg_count;
     } else {
       plan.arity = infer_stack_arity(st, sp_at_call, 0) + plan.x86_reg_arg_count;
@@ -738,6 +778,12 @@ void ExplorerSession::emit_external_call(ExecStep& s, const CallEffect& eff, con
     if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee());
         fdecl && (!existing || existing->use_empty())) {
       fdecl->setCallingConv(plan.cc);
+      if (plan.cc == llvm::CallingConv::X86_FastCall) {
+        const unsigned reg_n = static_cast<unsigned>(std::min<int>(plan.arity, 2));
+        for (unsigned ai = 0; ai < reg_n; ++ai) {
+          fdecl->addParamAttr(ai, llvm::Attribute::InReg);
+        }
+      }
     }
   }
 
@@ -749,6 +795,12 @@ void ExplorerSession::emit_external_call(ExecStep& s, const CallEffect& eff, con
   } else if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee());
              fdecl && fdecl->getCallingConv() != llvm::CallingConv::C) {
     res->setCallingConv(fdecl->getCallingConv());
+  }
+  if (arch_ == Arch::X86 && res->getCallingConv() == llvm::CallingConv::X86_FastCall) {
+    const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(res->arg_size(), 2));
+    for (unsigned ai = 0; ai < reg_n; ++ai) {
+      res->addParamAttr(ai, llvm::Attribute::InReg);
+    }
   }
   if (eff.is_noreturn) {
     if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee())) {
@@ -778,7 +830,7 @@ void ExplorerSession::apply_call_effect_clobbers(ExecStep& s, const CallEffect& 
     if (csz == 0) continue;
     erase_overlapping_twoval(s.st.mem_twoval, cva, static_cast<uint32_t>(std::min<uint64_t>(csz, 0xFFFFFFFFULL)));
     erase_overlapping_range(s.st.mem_iat_slot, cva, static_cast<uint32_t>(std::min<uint64_t>(csz, 0xFFFFFFFFULL)));
-    erase_overlapping_range(s.st.mem_stack_ptr, cva, static_cast<uint32_t>(std::min<uint64_t>(csz, 0xFFFFFFFFULL)));
+    erase_stack_ptr_window(s.st, cva, cva + csz);
     for (uint64_t b = 0; b < csz; ++b) {
       s.st.mem_ov.set(cva + b, SymMemOverlay::kDirtySym);
     }
@@ -804,7 +856,11 @@ llvm::Value* ExplorerSession::record_call_return_regs(ExecStep& s, llvm::Value* 
     erase_overlapping_range(s.st.reg_iat_slot, off, sz);
     erase_overlapping_range(s.st.reg_stack_ptr, off, sz);
     s.st.reg_known.mark(off, sz, false);
-    if (opts_.fresh_stack) s.st.reg_stack_taint.mark(off, sz, false);
+    if (opts_.fresh_stack) {
+      const bool ret_taint = s.st.stack_addr_escaped;
+      s.st.reg_stack_taint.mark(off, sz, ret_taint);
+      if (ret_taint) s.block_stack_taint.mark(off, sz, true);
+    }
   };
 
   auto [ret_off, ret_sz] = reg_by_name_.at(ret_reg_name_);
@@ -840,6 +896,12 @@ void ExplorerSession::emit_indirect_call(ExecStep& s, llvm::Value* target_val, i
   llvm::CallInst* res = ir.CreateCall(fty, fn_ptr, marshaled.ir_args);
   if (arch_ == Arch::X86 && plan.cc != llvm::CallingConv::C) {
     res->setCallingConv(plan.cc);
+    if (plan.cc == llvm::CallingConv::X86_FastCall) {
+      const unsigned reg_n = static_cast<unsigned>(std::min<int>(plan.arity, 2));
+      for (unsigned ai = 0; ai < reg_n; ++ai) {
+        res->addParamAttr(ai, llvm::Attribute::InReg);
+      }
+    }
   }
   if (eff_override && eff_override->is_noreturn) {
     res->setDoesNotReturn();

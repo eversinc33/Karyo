@@ -288,6 +288,22 @@ class NodeStepper {
       VA va = addr_sv.cval->getZExtValue();
       erase_overlapping_twoval(s.st.mem_twoval, va, sz);
       erase_overlapping_range(s.st.mem_iat_slot, va, sz);
+      if (sess_.opts_.fresh_stack && !s.st.mem_stack_ptr.empty()) {
+        auto it = s.st.mem_stack_ptr.lower_bound(va);
+        if (it != s.st.mem_stack_ptr.begin()) {
+          auto prev = std::prev(it);
+          if (prev->first + prev->second.first > va) it = prev;
+        }
+        const VA w_end = va + sz;
+        for (; it != s.st.mem_stack_ptr.end() && it->first < w_end; ++it) {
+          const VA e_lo = it->first;
+          const VA e_hi = e_lo + it->second.first;
+          if (va > e_lo || w_end < e_hi) {
+            s.st.sym_stack_ptr_spilled = true;
+            break;
+          }
+        }
+      }
       erase_overlapping_range(s.st.mem_stack_ptr, va, sz);
       sess_.invalidate_mem_cache(s, va, sz);
       if (val_sv.cval) {
@@ -322,7 +338,7 @@ class NodeStepper {
         ir.CreateAlignedStore(store_val_ir, seg_ptr, llvm::Align(1));
         return;
       }
-      if (sess_.opts_.fresh_stack && sess_.opts_.symbolic_caller_stack_args) {
+      if (sess_.opts_.fresh_stack) {
         VA caller_lo = sess_.opts_.stack_top + ((sess_.arch_ == Arch::X86_64) ? 0x28ULL : 0x04ULL);
         VA caller_hi = sess_.opts_.stack_top + 0x200ULL;
         if (va >= caller_lo && va + sz <= caller_hi) {
@@ -356,12 +372,7 @@ class NodeStepper {
         StackStoreTarget stk_tgt = analyze_stack_store_target(addr_sv, sz, *taint_st, sess_.opts_.stack_base,
                                                               sess_.opts_.stack_top, sess_.stack_arena_end_,
                                                               sess_.out_regs_, sess_.mod_->getDataLayout(), stk_alloca);
-        auto erase_stack_ptr_win = [&](VA lo, VA hi) {
-          if (lo < hi) {
-            erase_overlapping_range(s.st.mem_stack_ptr, lo,
-                                    static_cast<uint32_t>(std::min<uint64_t>(hi - lo, 0xFFFFFFFFULL)));
-          }
-        };
+        auto erase_stack_ptr_win = [&](VA lo, VA hi) { erase_stack_ptr_window(s.st, lo, hi); };
         if (stk_tgt.kind == StackStoreTargetKind::ExactSet) {
           sess_.invalidate_non_arena_mem_ov(s.st, /*invalidate_stack=*/false);
           for (VA sva : stk_tgt.exact_vas) {
@@ -709,7 +720,7 @@ class NodeStepper {
             if (s.st.reg_stack_taint.any(coff, vn.size)) {
               s.block_stack_taint.mark(coff, vn.size, true);
             }
-            bool is_stk = (vn.size >= sess_.ptr_bytes_) && sess_.may_alias_local_stack(reg_ir, s);
+            bool is_stk = (vn.size > 1) && sess_.may_alias_local_stack(reg_ir, s);
             s.st.reg_stack_taint.mark(coff, vn.size, is_stk);
             if (is_stk) s.block_stack_taint.mark(coff, vn.size, true);
           }
@@ -796,14 +807,22 @@ class NodeStepper {
       llvm::APInt cv(sz * 8, c);
       store_le_apint(fs.st.regs.data() + coff, cv, sz);
       fs.st.reg_known.mark(coff, sz, true);
+      const bool had_taint = sess_.opts_.fresh_stack && fs.st.reg_stack_taint.any(coff, sz);
+      const bool pin_is_stk = had_taint && sz == sess_.ptr_bytes_ && sess_.is_local_stack_va(c);
       erase_overlapping_range(fs.st.reg_stack_ptr, coff, sz);
+      if (pin_is_stk) {
+        fs.st.reg_stack_ptr[coff] = {sz, 1};
+      }
       if (sess_.opts_.fresh_stack) {
-        fs.st.reg_stack_taint.mark(coff, sz, false);
+        fs.st.reg_stack_taint.mark(coff, sz, pin_is_stk);
+        fs.block_stack_taint.mark(coff, sz, pin_is_stk);
       }
       sess_.invalidate_reg_cache(fs, coff, sz);
       if (idx_rip == sess_.reg_by_name_.end() || coff != idx_rip->second.first) {
         auto* gep = pir.CreateInBoundsGEP(pir.getInt8Ty(), sess_.out_regs_, pir.getInt64(coff));
-        pir.CreateStore(llvm::ConstantInt::get(*sess_.ctx_, cv), gep);
+        llvm::Value* pin_v =
+            pin_is_stk ? sess_.emit_stack_va_ir(c, sz * 8, pir) : llvm::ConstantInt::get(*sess_.ctx_, cv);
+        pir.CreateStore(pin_v, gep);
       }
     }
 
@@ -818,7 +837,20 @@ class NodeStepper {
     }
     for (const auto& [va, sz, tv] : mem_pins) {
       uint64_t c = tv.val_for(outcome);
+      const bool had_stk = sess_.opts_.fresh_stack && (has_exact_stack_ptr(fs.st.mem_stack_ptr, va, sz) ||
+                                                       fs.st.sym_stack_ptr_spilled || fs.st.stack_addr_escaped);
+      const bool pin_is_stk = had_stk && sz == sess_.ptr_bytes_ && sess_.is_local_stack_va(c);
       erase_overlapping_range(fs.st.mem_stack_ptr, va, sz);
+      if (pin_is_stk) {
+        fs.st.mem_stack_ptr[va] = {sz, 1};
+        if (int aidx = sess_.find_arena_index(va, sz); aidx >= 0) {
+          if (llvm::AllocaInst* aai = sess_.live_arena_alloca(static_cast<size_t>(aidx))) {
+            uint64_t rel = va - sess_.arenas_[static_cast<size_t>(aidx)].base_va;
+            auto* gep = pir.CreateInBoundsGEP(pir.getInt8Ty(), aai, pir.getInt64(rel));
+            pir.CreateStore(sess_.emit_stack_va_ir(c, sz * 8, pir), gep);
+          }
+        }
+      }
       for (uint32_t b = 0; b < sz; ++b) {
         fs.st.mem_ov.set(va + b, static_cast<uint8_t>((c >> (b * 8)) & 0xFFULL));
       }

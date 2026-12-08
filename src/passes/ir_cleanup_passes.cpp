@@ -264,6 +264,15 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
     llvm::IRBuilder<> B(ci);
     llvm::CallInst* new_ci = B.CreateCall(callee_fn->getFunctionType(), callee_fn, call_args);
     new_ci->setCallingConv(ci->getCallingConv());
+    if (ci->getCallingConv() == llvm::CallingConv::X86_FastCall) {
+      const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(call_args.size(), 2));
+      for (unsigned ai = 0; ai < reg_n; ++ai) {
+        if (ci->paramHasAttr(ai, llvm::Attribute::InReg)) {
+          new_ci->addParamAttr(ai, llvm::Attribute::InReg);
+          if (callee_fn->use_empty()) callee_fn->addParamAttr(ai, llvm::Attribute::InReg);
+        }
+      }
+    }
     new_ci->setTailCallKind(ci->getTailCallKind());
     if (!ci->getType()->isVoidTy()) {
       new_ci->takeName(ci);

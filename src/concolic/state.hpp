@@ -195,6 +195,9 @@ inline void erase_overlapping_twoval(std::map<KeyT, std::pair<uint32_t, TwoVal>>
   erase_overlapping_range(m, start, sz);
 }
 
+inline constexpr int kMaxCallArity = 32;
+inline constexpr uint32_t kMaxStdcallPopBytes = static_cast<uint32_t>(kMaxCallArity) * 4u;
+
 struct CallFrame {
   VA ret_va = 0;
   VA sp_at_push = 0;
@@ -218,6 +221,21 @@ struct ConcolicState {
   bool sym_stack_ptr_spilled = false;
   std::vector<CallFrame> call_stack;
 };
+
+/// Erases tracked `mem_stack_ptr` slots overlapping `[lo, hi)` and sets `st.sym_stack_ptr_spilled`
+/// if any entry overlapped so subsequent loads from those stack slots stay tainted.
+inline void erase_stack_ptr_window(ConcolicState& st, VA lo, VA hi) {
+  if (lo >= hi || st.mem_stack_ptr.empty()) return;
+  auto it = st.mem_stack_ptr.lower_bound(lo);
+  if (it != st.mem_stack_ptr.begin()) {
+    auto prev = std::prev(it);
+    if (prev->first + prev->second.first > lo) it = prev;
+  }
+  if (it != st.mem_stack_ptr.end() && it->first < hi) {
+    st.sym_stack_ptr_spilled = true;
+  }
+  erase_overlapping_range(st.mem_stack_ptr, lo, static_cast<uint32_t>(std::min<uint64_t>(hi - lo, 0xFFFFFFFFULL)));
+}
 
 struct StateViewImpl final : public ConcolicStateView {
   const ConcolicState& st;

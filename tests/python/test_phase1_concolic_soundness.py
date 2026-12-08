@@ -897,3 +897,357 @@ def test_concolic_numeric_constant_in_stack_range_and_wide_stack_store_parity(tm
     assert "karyo_subbuf" not in res_b.ir.text, res_b.ir.text
     diff_b = fn_b.verify_by_emulation(res_b.ir, inputs=[karyo.InputCase(args=[1])])
     assert diff_b.passed, f"Wide straddling stack store failed parity:\n{diff_b}\n{res_b.ir.text}"
+
+
+def test_concolic_sound_defaults_speculative_tail_call_cookie_and_external_ranges(tmp_path: Path) -> None:
+    """Speculative heuristics default False and entry_end_va=0 never overrides explicit external_ranges."""
+    default_cb = CallBoundarySpec()
+    assert default_cb.speculative_indirect_tail_calls is False
+    assert default_cb.auto_noop_security_cookie is False
+
+    # (a) Internal helper switch `jmp rax` must not be hijacked into an indirect call by default.
+    #   0x140001000: sub rsp, 0x28; call 0x140001020; add rsp, 0x28; ret
+    #   0x140001020: mov rax, rcx; jmp rax
+    text_a = bytearray(b"\xCC" * 0x100)
+    caller_a = b"\x48\x83\xEC\x28\xE8\x17\x00\x00\x00\x48\x83\xC4\x28\xC3"
+    text_a[0 : len(caller_a)] = caller_a
+    text_a[0x20:0x25] = b"\x48\x89\xC8\xFF\xE0"
+    pe_a = tmp_path / "default_no_spec_tail.exe"
+    pe_a.write_bytes(build_pe64_three_sections(bytes(text_a), b"\x00" * 64, b"\x00" * 64))
+    proj_a = karyo.create(pe_a, tmp_path / "default_no_spec_tail_ws", discover_functions=False)
+    res_a = proj_a.explore_concolic(
+        ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="no_spec_tail_fn",
+            num_args=1,
+            call_boundary=CallBoundarySpec(internal_ranges=[(0x140001000, 0x140001080)]),
+        )
+    )
+    ok_a, err_a = res_a.ir.verify()
+    assert ok_a, err_a
+    assert res_a.external_calls == 0, res_a.ir.text
+    assert len(res_a.jump_indirect_sites) == 1
+    assert res_a.jump_indirect_sites[0].is_tail_call is False
+
+    # (b) Explicit external_ranges within entry_va + 0x400 must be honored when entry_end_va == 0.
+    #   0x140001000: call 0x140001040; ret
+    #   0x140001040: mov eax, 42; ret
+    text_b = bytearray(b"\xCC" * 0x100)
+    text_b[0x00:0x06] = b"\xE8\x3B\x00\x00\x00\xC3"
+    text_b[0x40:0x46] = b"\xB8\x2A\x00\x00\x00\xC3"
+    pe_b = tmp_path / "ext_range_within_400.exe"
+    pe_b.write_bytes(build_pe64_three_sections(bytes(text_b), b"\x00" * 64, b"\x00" * 64))
+    proj_b = karyo.create(pe_b, tmp_path / "ext_range_within_400_ws", discover_functions=False)
+    res_b = proj_b.explore_concolic(
+        ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="ext_range_fn",
+            call_boundary=CallBoundarySpec(
+                entry_end_va=0,
+                external_ranges=[(0x140001040, 0x140001060)],
+            ),
+        )
+    )
+    ok_b, err_b = res_b.ir.verify()
+    assert ok_b, err_b
+    assert "@__karyo_va_140001040" in res_b.ir.text, res_b.ir.text
+    assert "ret i64 42" not in res_b.ir.text, res_b.ir.text
+
+
+def test_concolic_stack_aliasing_spill_call_return_and_unbounded_dirty(tmp_path: Path) -> None:
+    """Stack aliasing must track spilled stack ptrs, call return values, and mark Unbounded absent slots dirty."""
+    # (a) Concrete stack pointer spilled across branch join -> dynamic store must invalidate stack slot.
+    text_a = bytearray(b"\xCC" * 0x200)
+    code_a = (
+        b"\x48\x83\xEC\x60"              # sub rsp, 0x60
+        b"\xC7\x44\x24\x40\x11\x11\x00\x00"  # mov dword [rsp+0x40], 0x1111
+        b"\xC7\x44\x24\x48\x22\x22\x00\x00"  # mov dword [rsp+0x48], 0x2222
+        b"\x48\x85\xC9"                  # test rcx, rcx
+        b"\x74\x0C"                      # jz .else (+12)
+        b"\x48\x8D\x44\x24\x40"          # lea rax, [rsp+0x40]
+        b"\x48\x89\x44\x24\x20"          # mov [rsp+0x20], rax
+        b"\xEB\x0A"                      # jmp .join (+10)
+        b"\x48\x8D\x44\x24\x48"          # .else: lea rax, [rsp+0x48]
+        b"\x48\x89\x44\x24\x20"          # mov [rsp+0x20], rax
+        b"\x48\x8B\x54\x24\x20"          # .join: mov rdx, [rsp+0x20]
+        b"\xC7\x02\x99\x99\x00\x00"      # mov dword [rdx], 0x9999
+        b"\x8B\x44\x24\x40"              # mov eax, [rsp+0x40]
+        b"\x48\x83\xC4\x60"              # add rsp, 0x60
+        b"\xC3"                          # ret
+    )
+    text_a[0 : len(code_a)] = code_a
+    pe_a = tmp_path / "spill_stk_join.exe"
+    pe_a.write_bytes(build_pe64_three_sections(bytes(text_a), b"\x00" * 64, b"\x00" * 64))
+    proj_a = karyo.create(pe_a, tmp_path / "spill_stk_join_ws", discover_functions=False)
+    fn_a = proj_a.add_function(0x140001000, name="spill_join_fn", size_hint=len(code_a))
+    res_a = proj_a.explore_concolic(
+        ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="spill_join_fn",
+            num_args=1,
+            call_boundary=CallBoundarySpec(internal_ranges=[(0x140001000, 0x140001080)]),
+        )
+    )
+    ok_a, err_a = res_a.ir.verify()
+    assert ok_a, err_a
+    assert "ret i64 4369" not in res_a.ir.text, res_a.ir.text
+    diff_a = fn_a.verify_by_emulation(
+        res_a.ir,
+        inputs=[karyo.InputCase(args=[1]), karyo.InputCase(args=[0])],
+    )
+    assert diff_a.passed, f"Spilled stack ptr join failed parity:\n{diff_a}\n{res_a.ir.text}"
+
+    # (b) External call returning escaped stack ptr across a block boundary must keep stack taint on RAX.
+    text_b = bytearray(b"\xCC" * 0x200)
+    code_b = bytearray()
+    code_b += b"\x48\x83\xEC\x48"                  # sub rsp, 0x48
+    code_b += b"\xC7\x44\x24\x20\x11\x11\x00\x00"  # mov dword [rsp+0x20], 0x1111
+    code_b += b"\x48\x8D\x4C\x24\x20"              # lea rcx, [rsp+0x20]
+    rel_b = 0x100 - (len(code_b) + 5)
+    code_b += b"\xE8" + struct.pack("<i", rel_b)   # call 0x140001100
+    code_b += b"\x48\x85\xD2"                      # test rdx, rdx
+    code_b += b"\x74\x06"                          # jz +6
+    code_b += b"\xC7\x00\x55\x55\x00\x00"          # mov dword [rax], 0x5555
+    code_b += b"\x8B\x44\x24\x20"                  # mov eax, [rsp+0x20]
+    code_b += b"\x48\x83\xC4\x48\xC3"              # add rsp, 0x48; ret
+    text_b[0 : len(code_b)] = code_b
+    text_b[0x100:0x104] = b"\x48\x89\xC8\xC3"      # mov rax, rcx; ret
+    pe_b = tmp_path / "call_ret_stk_ptr.exe"
+    pe_b.write_bytes(build_pe64_three_sections(bytes(text_b), b"\x00" * 64, b"\x00" * 64))
+    proj_b = karyo.create(pe_b, tmp_path / "call_ret_stk_ptr_ws", discover_functions=False)
+    fn_b = proj_b.add_function(0x140001000, name="call_ret_stk_fn", size_hint=len(code_b))
+    res_b = proj_b.explore_concolic(
+        ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="call_ret_stk_fn",
+            num_args=2,
+            call_boundary=CallBoundarySpec(
+                internal_ranges=[(0x140001000, 0x140001060)],
+                callee_effects={0x140001100: CallEffect(symbol_name="id_ptr", arity=1)},
+            ),
+        )
+    )
+    ok_b, err_b = res_b.ir.verify()
+    assert ok_b, err_b
+    assert "ret i64 4369" not in res_b.ir.text, res_b.ir.text
+    assert fn_b is not None
+
+    # (c) Unbounded symbolic store marks kAbsent outgoing arg5 slot dirty so infer_stack_arity sees >= 5 args.
+    text_c = bytearray(b"\xCC" * 0x200)
+    code_c = bytearray()
+    code_c += b"\x48\x83\xEC\x60"              # sub rsp, 0x60
+    code_c += b"\x48\x89\xE0"                  # mov rax, rsp
+    code_c += b"\x48\x01\xC8"                  # add rax, rcx
+    code_c += b"\x48\xC7\x00\x77\x77\x00\x00"  # mov qword [rax], 0x7777 (unbounded symbolic stack store!)
+    rel_c = 0x100 - (len(code_c) + 5)
+    code_c += b"\xE8" + struct.pack("<i", rel_c)  # call 0x140001100
+    code_c += b"\x48\x83\xC4\x60\xC3"          # add rsp, 0x60; ret
+    text_c[0 : len(code_c)] = code_c
+    text_c[0x100:0x105] = b"\x8B\x44\x24\x28\xC3"  # mov eax, [rsp+0x28]; ret
+    pe_c = tmp_path / "unbounded_dirty_arity.exe"
+    pe_c.write_bytes(build_pe64_three_sections(bytes(text_c), b"\x00" * 64, b"\x00" * 64))
+    proj_c = karyo.create(pe_c, tmp_path / "unbounded_dirty_arity_ws", discover_functions=False)
+    res_c = proj_c.explore_concolic(
+        ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="unbounded_arity_fn",
+            num_args=1,
+            call_boundary=CallBoundarySpec(
+                internal_ranges=[(0x140001000, 0x140001060)],
+                external_ranges=[(0x140001100, 0x140001120)],
+            ),
+        )
+    )
+    ok_c, err_c = res_c.ir.verify()
+    assert ok_c, err_c
+    m_decl = re.search(r"declare i64 @__karyo_va_140001100\(([^)]*)\)", res_c.ir.text)
+    assert m_decl is not None, res_c.ir.text
+    arg_count = len([a for a in m_decl.group(1).split(",") if a.strip()])
+    assert arg_count >= 5, f"Expected >= 5 inferred args after unbounded stack store, got {arg_count}:\n{res_c.ir.text}"
+
+
+def test_concolic_volatile_simd_x87_clobbers_high_arity_arena_init_and_x86_abi(tmp_path: Path) -> None:
+    """Clobber volatile XMM/ST0, support arity > 12, respect Volatile/writable_image_unknown in arenas, and fix x86 entry ABI."""
+    # (a) Volatile XMM0 and x87 ST0 clobbered across call; Win64 callee-saved XMM6 preserved.
+    cases_simd = [
+        (
+            "xmm0_clob",
+            # sub rsp, 0x28; pxor xmm0, xmm0; call 0x140001100; movd eax, xmm0; add rsp, 0x28; ret
+            b"\x48\x83\xEC\x28\x66\x0F\xEF\xC0\xE8",
+            b"\x66\x0F\x7E\xC0\x48\x83\xC4\x28\xC3",
+            False,
+        ),
+        (
+            "st0_clob",
+            # sub rsp, 0x28; fldz; call 0x140001100; fstp dword [rsp+0x20]; mov eax, [rsp+0x20]; add rsp, 0x28; ret
+            b"\x48\x83\xEC\x28\xD9\xEE\xE8",
+            b"\xD9\x5C\x24\x20\x8B\x44\x24\x20\x48\x83\xC4\x28\xC3",
+            False,
+        ),
+        (
+            "xmm6_pres",
+            # sub rsp, 0x28; pxor xmm6, xmm6; call 0x140001100; movd eax, xmm6; add rsp, 0x28; ret
+            b"\x48\x83\xEC\x28\x66\x0F\xEF\xF6\xE8",
+            b"\x66\x0F\x7E\xF0\x48\x83\xC4\x28\xC3",
+            True,
+        ),
+    ]
+    for label, pre, post, expect_zero in cases_simd:
+        text = bytearray(b"\xCC" * 0x200)
+        rel = 0x100 - (len(pre) + 4)
+        fn_bytes = pre + struct.pack("<i", rel) + post
+        text[0 : len(fn_bytes)] = fn_bytes
+        text[0x100:0x103] = b"\x31\xC0\xC3"
+        pe = tmp_path / f"{label}.exe"
+        pe.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 64))
+        proj = karyo.create(pe, tmp_path / f"{label}_ws", discover_functions=False)
+        res = proj.explore_concolic(
+            ConcolicConfig(
+                entry_va=0x140001000,
+                func_name=label,
+                call_boundary=CallBoundarySpec(
+                    internal_ranges=[(0x140001000, 0x140001040)],
+                    callee_effects={0x140001100: CallEffect(symbol_name="ext_fn", arity=1)},
+                ),
+            )
+        )
+        ok, err = res.ir.verify()
+        assert ok, err
+        if expect_zero:
+            assert "ret i64 0" in res.ir.text, f"{label} expected Win64 XMM6 preserved:\n{res.ir.text}"
+        else:
+            assert "ret i64 0" not in res.ir.text, f"{label} folded stale volatile register across call:\n{res.ir.text}"
+
+    # (b) arity > 12 (14 args on Win64 and x86 stdcall) must not truncate to 4.
+    text_14_64 = bytearray(b"\xCC" * 0x200)
+    code_14_64 = b"\x48\x83\xEC\x78\xE8\xF7\x00\x00\x00\x48\x83\xC4\x78\xC3"
+    text_14_64[0 : len(code_14_64)] = code_14_64
+    text_14_64[0x100:0x101] = b"\xC3"
+    pe_14_64 = tmp_path / "arity14_64.exe"
+    pe_14_64.write_bytes(build_pe64_three_sections(bytes(text_14_64), b"\x00" * 64, b"\x00" * 64))
+    proj_14_64 = karyo.create(pe_14_64, tmp_path / "arity14_64_ws", discover_functions=False)
+    res_14_64 = proj_14_64.explore_concolic(
+        ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="arity14_64_fn",
+            call_boundary=CallBoundarySpec(
+                internal_ranges=[(0x140001000, 0x140001040)],
+                callee_effects={0x140001100: CallEffect(symbol_name="api14", arity=14)},
+            ),
+        )
+    )
+    m14_64 = re.search(r"declare i64 @api14\(([^)]*)\)", res_14_64.ir.text)
+    assert m14_64 is not None and len(m14_64.group(1).split(",")) == 14, res_14_64.ir.text
+
+    text_14_32 = bytearray(b"\xCC" * 0x200)
+    code_14_32 = b"\xE8\xFB\x00\x00\x00\xC3"
+    text_14_32[0 : len(code_14_32)] = code_14_32
+    text_14_32[0x100:0x103] = b"\xC2\x38\x00"
+    pe_14_32 = tmp_path / "arity14_32.exe"
+    pe_14_32.write_bytes(_build_pe32_three_sections(bytes(text_14_32), b"\x00" * 64, b"\x00" * 64))
+    proj_14_32 = karyo.create(pe_14_32, tmp_path / "arity14_32_ws", discover_functions=False)
+    res_14_32 = proj_14_32.explore_concolic(
+        ConcolicConfig(
+            entry_va=0x401000,
+            func_name="arity14_32_fn",
+            call_boundary=CallBoundarySpec(
+                internal_ranges=[(0x401000, 0x401040)],
+                callee_effects={
+                    0x401100: CallEffect(
+                        symbol_name="api14_std", arity=14, calling_conv="stdcall", stdcall_pop_bytes=56
+                    )
+                },
+            ),
+        )
+    )
+    m14_32 = re.search(r"declare x86_stdcallcc i32 @api14_std\(([^)]*)\)", res_14_32.ir.text)
+    assert m14_32 is not None and len(m14_32.group(1).split(",")) == 14, res_14_32.ir.text
+
+    # (c) Non-stack arena with writable_image="unknown", Volatile overlay, and name="stack" collision.
+    text_ar = bytearray(b"\xCC" * 0x100)
+    # mov rax, [0x140003008]; ret  (48 A1 08 30 00 40 01 00 00 00 C3)
+    code_ar = b"\x48\xA1" + struct.pack("<Q", 0x140003008) + b"\xC3"
+    text_ar[0 : len(code_ar)] = code_ar
+    data_ar = bytearray(0x80)
+    struct.pack_into("<Q", data_ar, 0x08, 0x11223344)
+    pe_ar = tmp_path / "arena_unk_vol.exe"
+    pe_ar.write_bytes(build_pe64_three_sections(bytes(text_ar), b"\x00" * 64, bytes(data_ar)))
+    proj_ar = karyo.create(pe_ar, tmp_path / "arena_unk_vol_ws", discover_functions=False)
+    fn_ar = proj_ar.add_function(0x140001000, name="arena_read_fn", size_hint=len(code_ar))
+
+    for mode_label, w_mode, vol in [
+        ("wr_unk_vmctx", "unknown", False),
+        ("vol_vmctx", "file", True),
+        ("named_stack", "file", False),
+    ]:
+        ov_ar = proj_ar.overlay.clone()
+        if vol:
+            ov_ar.mark_volatile(0x140003008, 8, label="mmio_slot")
+        ar_name = "stack" if mode_label == "named_stack" else "vmctx"
+        res_ar = proj_ar.explore_concolic(
+            ConcolicConfig(
+                entry_va=0x140001000,
+                func_name=f"read_{mode_label}",
+                memory=karyo.ConcolicMemorySpec(
+                    writable_image=w_mode,
+                    arenas=[karyo.MemoryArena(ar_name, 0x140003000, 0x40)],
+                ),
+            ),
+            overlay=ov_ar,
+        )
+        ok_ar, err_ar = res_ar.ir.verify()
+        assert ok_ar, err_ar
+        if mode_label == "named_stack":
+            assert f"ret i64 {0x11223344}" in res_ar.ir.text, (
+                f"Arena literally named 'stack' skipped overlay init:\n{res_ar.ir.text}"
+            )
+        else:
+            assert f"ret i64 {0x11223344}" not in res_ar.ir.text, (
+                f"{mode_label} folded mutable/volatile arena byte to stale constant:\n{res_ar.ir.text}"
+            )
+            diff_ar = fn_ar.verify_by_emulation(
+                res_ar.ir,
+                inputs=[karyo.InputCase(mem={0x140003008: struct.pack("<Q", 0x99887766)})],
+            )
+            assert diff_ar.passed, f"{mode_label} failed Unicorn parity:\n{diff_ar}\n{res_ar.ir.text}"
+
+    # (d) x86 entry ABI: fastcall register args (ECX, EDX, [esp+4]; ret 4) and stdcall ([esp+4], [esp+8]; ret 8).
+    # Fastcall: mov eax, ecx; add eax, edx; add eax, [esp+4]; ret 4
+    text_fc = bytearray(b"\xCC" * 0x100)
+    code_fc = b"\x89\xC8\x01\xD0\x03\x44\x24\x04\xC2\x04\x00"
+    text_fc[0 : len(code_fc)] = code_fc
+    pe_fc = tmp_path / "x86_entry_fc.exe"
+    pe_fc.write_bytes(_build_pe32_three_sections(bytes(text_fc), b"\x00" * 64, b"\x00" * 64))
+    proj_fc = karyo.create(pe_fc, tmp_path / "x86_entry_fc_ws", discover_functions=False)
+    fn_fc = proj_fc.add_function(0x401000, name="entry_fc", size_hint=len(code_fc))
+    res_fc = proj_fc.explore_concolic(
+        ConcolicConfig(entry_va=0x401000, func_name="entry_fc", num_args=3)
+    )
+    ok_fc, err_fc = res_fc.ir.verify()
+    assert ok_fc, err_fc
+    assert "x86_fastcallcc" in res_fc.ir.text, res_fc.ir.text
+    diff_fc = fn_fc.verify_by_emulation(
+        res_fc.ir,
+        inputs=[karyo.InputCase(regs={"ecx": 100, "edx": 200}, stack_args=[7])],
+    )
+    assert diff_fc.passed, f"x86 entry fastcall failed Unicorn parity:\n{diff_fc}\n{res_fc.ir.text}"
+
+    # Stdcall: mov eax, [esp+4]; add eax, [esp+8]; ret 8
+    text_sc = bytearray(b"\xCC" * 0x100)
+    code_sc = b"\x8B\x44\x24\x04\x03\x44\x24\x08\xC2\x08\x00"
+    text_sc[0 : len(code_sc)] = code_sc
+    pe_sc = tmp_path / "x86_entry_sc.exe"
+    pe_sc.write_bytes(_build_pe32_three_sections(bytes(text_sc), b"\x00" * 64, b"\x00" * 64))
+    proj_sc = karyo.create(pe_sc, tmp_path / "x86_entry_sc_ws", discover_functions=False)
+    fn_sc = proj_sc.add_function(0x401000, name="entry_sc", size_hint=len(code_sc))
+    res_sc = proj_sc.explore_concolic(
+        ConcolicConfig(entry_va=0x401000, func_name="entry_sc", num_args=0)
+    )
+    ok_sc, err_sc = res_sc.ir.verify()
+    assert ok_sc, err_sc
+    assert "x86_stdcallcc" in res_sc.ir.text, res_sc.ir.text
+    diff_sc = fn_sc.verify_by_emulation(
+        res_sc.ir,
+        inputs=[karyo.InputCase(args=[10, 20])],
+    )
+    assert diff_sc.passed, f"x86 entry stdcall failed Unicorn parity:\n{diff_sc}\n{res_sc.ir.text}"

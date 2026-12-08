@@ -2901,3 +2901,108 @@ entry:
     EXPECT_NE(out.find("zext i32 %x to i64"), std::string::npos) << out;
   }
 }
+
+TEST(Phase2PassesTest, Phase3Soundness_FuncSummaryJccUnmappedArmTailPushAndSpDelta) {
+  karyo::Disassembler dis32(karyo::Arch::X86);
+  auto contains_reg = [](const std::vector<std::string>& regs, const std::string& target) {
+    return std::find(regs.begin(), regs.end(), target) != regs.end();
+  };
+
+  // (a) 1-arm unmapped Jcc (`test ecx, ecx; jz 0x409999; ud2`) must NOT be treated as complete noreturn.
+  {
+    const std::vector<uint8_t> code = {
+        0x85, 0xC9,                          // test ecx, ecx
+        0x0F, 0x84, 0x91, 0x89, 0x00, 0x00,  // jz 0x00409999 (unmapped)
+        0x0F, 0x0B,                          // ud2
+    };
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, code, karyo::MemoryMutability::Constant, ".text");
+    auto sum = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(sum.analyzed);
+    EXPECT_FALSE(sum.is_noreturn);
+    EXPECT_TRUE(sum.writes_global_memory);
+  }
+
+  // (b) Direct tail jump with non-zero SP (`push 1; jmp stdcall_B` -> `ret 4`) must NOT infer stdcall_pop_bytes == 4.
+  {
+    std::vector<uint8_t> code(0x20, 0x90);
+    code[0x00] = 0x6A;
+    code[0x01] = 0x01;  // push 1
+    code[0x02] = 0xEB;
+    code[0x03] = 0x0C;  // jmp 0x00401010
+    code[0x10] = 0xB8;
+    code[0x11] = 0x07;
+    code[0x12] = 0x00;
+    code[0x13] = 0x00;
+    code[0x14] = 0x00;  // mov eax, 7
+    code[0x15] = 0xC2;
+    code[0x16] = 0x04;
+    code[0x17] = 0x00;  // ret 4
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, code, karyo::MemoryMutability::Constant, ".text");
+    auto sum = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(sum.analyzed);
+    EXPECT_EQ(sum.stdcall_pop_bytes, 0u);
+  }
+
+  // (c) `CALL` must conservatively clobber all GPRs (cannot assume custom/obfuscated callees preserve EBX/ESI/EDI/EBP).
+  {
+    std::vector<uint8_t> code(0x24, 0xCC);
+    code[0x00] = 0xE8;
+    code[0x01] = 0x1B;
+    code[0x02] = 0x00;
+    code[0x03] = 0x00;
+    code[0x04] = 0x00;  // call 0x00401020
+    code[0x05] = 0xC3;  // ret
+    code[0x20] = 0xC3;  // ret
+    karyo::OverlayMap ov;
+    ov.add_region(0x00401000ULL, code, karyo::MemoryMutability::Constant, ".text");
+    auto sum = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+    ASSERT_TRUE(sum.analyzed);
+    EXPECT_FALSE(contains_reg(sum.regs_preserved, "EBX"));
+    EXPECT_FALSE(contains_reg(sum.regs_preserved, "ESI"));
+    EXPECT_FALSE(contains_reg(sum.regs_preserved, "EDI"));
+    EXPECT_FALSE(contains_reg(sum.regs_preserved, "EBP"));
+  }
+
+  // (d) step_sp_delta & stack_only soundness (ENTER, 16-bit pushf/pusha, SP pivot, fs:[esp]).
+  {
+    const std::vector<uint8_t> std8_target = {0xB8, 0x07, 0x00, 0x00, 0x00, 0xC2, 0x08, 0x00};
+    const std::vector<uint8_t> data_ptr = {0x00, 0x20, 0x40, 0x00};
+
+    auto check_tail_pop_zero = [&](const std::vector<uint8_t>& body) {
+      karyo::OverlayMap ov;
+      ov.add_region(0x00401000ULL, body, karyo::MemoryMutability::Constant, ".text");
+      ov.add_region(0x00402000ULL, std8_target, karyo::MemoryMutability::Constant, ".text");
+      ov.add_region(0x00403000ULL, data_ptr, karyo::MemoryMutability::Constant, ".rdata");
+      auto sum = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+      ASSERT_TRUE(sum.analyzed);
+      EXPECT_EQ(sum.stdcall_pop_bytes, 0u);
+    };
+
+    // ENTER 8, 0; jmp [0x403000]
+    check_tail_pop_zero({0xC8, 0x08, 0x00, 0x00, 0xFF, 0x25, 0x00, 0x30, 0x40, 0x00});
+    // pushf (2B); add esp, 4; jmp [0x403000] -> imbalanced sp (+2)
+    check_tail_pop_zero({0x66, 0x9C, 0x83, 0xC4, 0x04, 0xFF, 0x25, 0x00, 0x30, 0x40, 0x00});
+    // pusha (16B); add esp, 32; jmp [0x403000] -> imbalanced sp (+16)
+    check_tail_pop_zero({0x66, 0x60, 0x83, 0xC4, 0x20, 0xFF, 0x25, 0x00, 0x30, 0x40, 0x00});
+
+    // Stack pivot: mov esp, ecx; mov [esp], eax; ret
+    {
+      karyo::OverlayMap ov;
+      ov.add_region(0x00401000ULL, {0x89, 0xCC, 0x89, 0x04, 0x24, 0xC3}, karyo::MemoryMutability::Constant, ".text");
+      auto sum = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+      ASSERT_TRUE(sum.analyzed);
+      EXPECT_TRUE(sum.writes_global_memory);
+    }
+
+    // Segment override: mov dword ptr fs:[esp], eax; ret
+    {
+      karyo::OverlayMap ov;
+      ov.add_region(0x00401000ULL, {0x64, 0x89, 0x04, 0x24, 0xC3}, karyo::MemoryMutability::Constant, ".text");
+      auto sum = karyo::summarize_function(dis32, ov, 0x00401000ULL);
+      ASSERT_TRUE(sum.analyzed);
+      EXPECT_TRUE(sum.writes_global_memory);
+    }
+  }
+}

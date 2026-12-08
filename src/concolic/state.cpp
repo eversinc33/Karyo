@@ -260,11 +260,33 @@ void SymMemOverlay::invalidate_range(VA lo, VA hi, int16_t sym_kind, bool mark_a
     return;
   }
 
+  auto get_shared_sym_page = [](int16_t sk) -> PagePtr {
+    static const PagePtr kDirtyPage = [] {
+      auto p = std::make_shared<Page>();
+      p->fill(kDirtySym);
+      return p;
+    }();
+    static const PagePtr kCleanPage = [] {
+      auto p = std::make_shared<Page>();
+      p->fill(kCleanSym);
+      return p;
+    }();
+    if (sk == kDirtySym) return kDirtyPage;
+    if (sk == kCleanSym) return kCleanPage;
+    return nullptr;
+  };
+
   for (uint64_t pk = lo_page; pk <= hi_page; ++pk) {
     unsigned i_lo = (pk == lo_page) ? static_cast<unsigned>(lo & 0xFF) : 0u;
     unsigned i_hi = (pk == hi_page) ? static_cast<unsigned>((hi - 1) & 0xFF) + 1u : 256u;
     auto it = pages_.find(pk);
     if (it == pages_.end()) {
+      if (i_lo == 0 && i_hi == 256) {
+        if (PagePtr shared = get_shared_sym_page(sym_kind)) {
+          pages_.emplace(pk, std::move(shared));
+          continue;
+        }
+      }
       auto p = std::make_shared<Page>();
       p->fill(kAbsent);
       for (unsigned i = i_lo; i < i_hi; ++i) {
@@ -276,7 +298,7 @@ void SymMemOverlay::invalidate_range(VA lo, VA hi, int16_t sym_kind, bool mark_a
     const Page& p = *it->second;
     bool need_mut = false;
     for (unsigned i = i_lo; i < i_hi; ++i) {
-      if (p[i] >= 0 || p[i] == kAbsent) {
+      if (p[i] >= 0 || p[i] == kAbsent || (sym_kind == kDirtySym && p[i] == kCleanSym)) {
         need_mut = true;
         break;
       }
@@ -287,7 +309,7 @@ void SymMemOverlay::invalidate_range(VA lo, VA hi, int16_t sym_kind, bool mark_a
     }
     Page& mp = *it->second;
     for (unsigned i = i_lo; i < i_hi; ++i) {
-      if (mp[i] >= 0 || mp[i] == kAbsent) mp[i] = sym_kind;
+      if (mp[i] >= 0 || mp[i] == kAbsent || (sym_kind == kDirtySym && mp[i] == kCleanSym)) mp[i] = sym_kind;
     }
   }
 }
@@ -532,12 +554,22 @@ bool may_alias_local_stack(llvm::Value* addr_ir, const ConcolicState& st, VA sta
         continue;
       }
       if (st.stack_addr_escaped) return true;
-      if (st.sym_stack_ptr_spilled) {
-        llvm::Value* ubase = ptr->stripPointerCastsAndAliases();
-        while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ubase)) {
-          ubase = gep->getPointerOperand()->stripPointerCastsAndAliases();
-        }
-        if (llvm::isa<llvm::AllocaInst>(ubase) && ubase != regs_alloca) return true;
+      llvm::APInt const_off(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
+      llvm::Value* const_base = ptr->stripAndAccumulateConstantOffsets(dl, const_off, true);
+      if (llvm::isa<llvm::AllocaInst>(const_base) && const_base != regs_alloca) {
+        if (st.sym_stack_ptr_spilled) return true;
+        continue;
+      }
+      llvm::Value* ubase = ptr->stripPointerCastsAndAliases();
+      while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ubase)) {
+        ubase = gep->getPointerOperand()->stripPointerCastsAndAliases();
+      }
+      if (llvm::isa<llvm::AllocaInst>(ubase) && ubase != regs_alloca) {
+        if (st.sym_stack_ptr_spilled || !st.mem_stack_ptr.empty()) return true;
+        continue;
+      }
+      if (st.sym_stack_ptr_spilled || !st.mem_stack_ptr.empty()) {
+        if (vis.insert(ptr).second) wl.push_back(ptr);
       }
       continue;
     }
@@ -911,6 +943,12 @@ void join_concolic_states(ConcolicState& dst, const ConcolicState& src, const St
       ++it;
     }
   }
+  auto has_sym_mem_bytes = [&](VA va, uint32_t sz) {
+    for (uint32_t b = 0; b < sz; ++b) {
+      if (dst.mem_ov.get(va + b) < 0) return true;
+    }
+    return false;
+  };
   for (auto it = dst.mem_stack_ptr.begin(); it != dst.mem_stack_ptr.end();) {
     auto sit = src.mem_stack_ptr.find(it->first);
     bool bytes_ok = true;
@@ -922,9 +960,17 @@ void join_concolic_states(ConcolicState& dst, const ConcolicState& src, const St
       }
     }
     if (!bytes_ok || sit == src.mem_stack_ptr.end() || sit->second != it->second) {
+      if (has_sym_mem_bytes(it->first, it->second.first)) {
+        dst.sym_stack_ptr_spilled = true;
+      }
       it = dst.mem_stack_ptr.erase(it);
     } else {
       ++it;
+    }
+  }
+  for (const auto& [va, ent] : src.mem_stack_ptr) {
+    if (!dst.mem_stack_ptr.contains(va) && has_sym_mem_bytes(va, ent.first)) {
+      dst.sym_stack_ptr_spilled = true;
     }
   }
   dst.writable_image_invalidated = dst.writable_image_invalidated || src.writable_image_invalidated;

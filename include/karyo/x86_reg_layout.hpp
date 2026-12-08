@@ -204,8 +204,25 @@ struct X86SimdLayout {
   static constexpr uint32_t kZmmWidthBytes = 64;
   static constexpr uint32_t kX87RegCount = 8;
   static constexpr uint32_t kX87WidthBytes = 10;
+  static constexpr uint32_t kX64VolatileVecCount = 6;
+  static constexpr uint32_t kX86VolatileVecCount = 8;
 
   static constexpr uint32_t max_vec_regs(Arch arch) { return (arch == Arch::X86_64) ? kMaxZmmRegs : kMaxX86VecRegs; }
+  static constexpr uint32_t volatile_vec_count(Arch arch) {
+    return (arch == Arch::X86_64) ? kX64VolatileVecCount : kX86VolatileVecCount;
+  }
 };
+
+inline constexpr std::array<const char*, 8> kX87StackRegs = {
+    "ST0", "ST1", "ST2", "ST3", "ST4", "ST5", "ST6", "ST7",
+};
+
+inline constexpr uint32_t next_clobber_chunk_size(uint32_t remaining) {
+  if (remaining >= 16) return 16;
+  if (remaining >= 8) return 8;
+  if (remaining >= 4) return 4;
+  if (remaining >= 2) return 2;
+  return 1;
+}
 
 }  // namespace karyo

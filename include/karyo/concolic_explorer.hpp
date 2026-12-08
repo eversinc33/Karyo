@@ -267,12 +267,13 @@ struct CallBoundarySpec {
   /// Minimum clobber window (bytes) applied around concrete stack pointer arguments across external calls.
   uint64_t stack_out_param_sync_bytes = 32;
 
-  /// Automatically classify MSVC `__security_check_cookie` targets matching the PE Load Config cookie as no-op helpers.
-  bool auto_noop_security_cookie = true;
+  /// Opt-in: automatically classify MSVC `__security_check_cookie` targets matching the PE Load Config cookie as no-op
+  /// helpers.
+  bool auto_noop_security_cookie = false;
 
-  /// Speculatively emit indirect tail-calls for non-`call` indirect transfers outside `dispatcher_ranges`
+  /// Opt-in: speculatively emit indirect tail-calls for non-`call` indirect transfers outside `dispatcher_ranges`
   /// when `[RSP]` holds `sentinel_va` or an in-image return address.
-  bool speculative_indirect_tail_calls = true;
+  bool speculative_indirect_tail_calls = false;
 
   /// Optional rich custom callback `(state, target_va) -> optional<CallEffect>`.
   std::function<std::optional<CallEffect>(const ConcolicStateView&, VA)> custom_call_effect_fn;

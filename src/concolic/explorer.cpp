@@ -123,6 +123,9 @@ ConcolicReport ExplorerSession::run(std::shared_ptr<ConcolicSession> self_sess) 
     out_fn_->getArg(2)->setName("r8");
     out_fn_->getArg(3)->setName("r9");
   } else if (out_fn_->arg_size() == 2) {
+    out_fn_->setCallingConv(llvm::CallingConv::X86_FastCall);
+    out_fn_->addParamAttr(0, llvm::Attribute::InReg);
+    out_fn_->addParamAttr(1, llvm::Attribute::InReg);
     out_fn_->getArg(0)->setName("ecx");
     out_fn_->getArg(1)->setName("edx");
   }
@@ -138,15 +141,17 @@ ConcolicReport ExplorerSession::run(std::shared_ptr<ConcolicSession> self_sess) 
   // Setup promotable memory arenas (user-defined + synthetic concolic stack)
   arenas_ = opts_.memory.arenas;
   stack_arena_end_ = opts_.stack_top + (arch_ == Arch::X86_64 ? 0x28ULL : 0x04ULL);
+  stack_alloca_idx_ = -1;
   if (opts_.fresh_stack && opts_.stack_base < stack_arena_end_) {
-    bool has_stack = false;
-    for (const auto& a : arenas_) {
-      if (opts_.stack_base >= a.base_va && stack_arena_end_ <= a.base_va + a.size) {
-        has_stack = true;
+    for (size_t i = 0; i < arenas_.size(); ++i) {
+      if (arenas_[i].size > 0 && opts_.stack_base >= arenas_[i].base_va &&
+          stack_arena_end_ <= arenas_[i].base_va + arenas_[i].size) {
+        stack_alloca_idx_ = static_cast<int>(i);
         break;
       }
     }
-    if (!has_stack) {
+    if (stack_alloca_idx_ < 0) {
+      stack_alloca_idx_ = static_cast<int>(arenas_.size());
       arenas_.push_back(MemoryArenaSpec{"karyo_cstack", opts_.stack_base, stack_arena_end_ - opts_.stack_base});
     }
   }
@@ -159,31 +164,61 @@ ConcolicReport ExplorerSession::run(std::shared_ptr<ConcolicSession> self_sess) 
         arenas_[i].name.empty() ? ("karyo_arena_" + std::to_string(i)) : sanitize_ident(arenas_[i].name);
     auto* ai = eb.CreateAlloca(aty, nullptr, aname);
     ai->setAlignment(llvm::Align(16));
-    eb.CreateMemSet(ai, eb.getInt8(0), arenas_[i].size, llvm::Align(16));
-    if (aname != "karyo_cstack" && aname != "stack") {
+    if (static_cast<int>(i) == stack_alloca_idx_) {
+      eb.CreateMemSet(ai, eb.getInt8(0), arenas_[i].size, llvm::Align(16));
+    } else {
       VA a_lo = arenas_[i].base_va;
-      VA a_hi = a_lo + arenas_[i].size;
-      std::map<VA, uint8_t> init_bytes;
-      for (const auto& reg : overlay_.regions()) {
-        if (reg.data.empty()) continue;
-        VA r_lo = reg.va;
-        VA r_hi = reg.va + reg.data.size();
-        VA o_lo = std::max(a_lo, r_lo);
-        VA o_hi = std::min(a_hi, r_hi);
-        for (VA va = o_lo; va < o_hi; ++va) {
-          init_bytes[va] = reg.data[static_cast<size_t>(va - r_lo)];
+      uint64_t sz = arenas_[i].size;
+      uint64_t off = 0;
+      while (off < sz) {
+        MemoryMutability mut = MemoryMutability::Mutable;
+        auto mb = overlay_.read_byte(a_lo + off, &mut);
+        const bool is_unk =
+            mb.has_value() && (mut == MemoryMutability::Volatile ||
+                               (mut == MemoryMutability::Mutable && opts_.memory.writable_image_unknown));
+        if (is_unk) {
+          uint64_t run_end = off + 1;
+          while (run_end < sz) {
+            MemoryMutability rmut = MemoryMutability::Mutable;
+            auto rmb = overlay_.read_byte(a_lo + run_end, &rmut);
+            if (!(rmb.has_value() && (rmut == MemoryMutability::Volatile ||
+                                      (rmut == MemoryMutability::Mutable && opts_.memory.writable_image_unknown)))) {
+              break;
+            }
+            ++run_end;
+          }
+          uint64_t len = run_end - off;
+          auto* dst_gep = eb.CreateInBoundsGEP(i8_ty, ai, eb.getInt64(off));
+          auto* src_ptr =
+              eb.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty, a_lo + off), llvm::PointerType::get(*ctx_, kTargetAS));
+          eb.CreateMemCpy(dst_gep, llvm::Align(1), src_ptr, llvm::Align(1), len);
+          off = run_end;
+        } else {
+          uint64_t run_end = off + 1;
+          while (run_end < sz) {
+            MemoryMutability rmut = MemoryMutability::Mutable;
+            auto rmb = overlay_.read_byte(a_lo + run_end, &rmut);
+            if (rmb.has_value() && (rmut == MemoryMutability::Volatile ||
+                                    (rmut == MemoryMutability::Mutable && opts_.memory.writable_image_unknown))) {
+              break;
+            }
+            ++run_end;
+          }
+          uint64_t len = run_end - off;
+          auto* span_gep = eb.CreateInBoundsGEP(i8_ty, ai, eb.getInt64(off));
+          eb.CreateMemSet(span_gep, eb.getInt8(0), len, llvm::Align(1));
+          for (uint64_t pos = off; pos < run_end; ++pos) {
+            MemoryMutability bmut = MemoryMutability::Mutable;
+            if (auto b = overlay_.read_byte(a_lo + pos, &bmut); b && *b != 0) {
+              auto* bgep = eb.CreateInBoundsGEP(i8_ty, ai, eb.getInt64(pos));
+              eb.CreateStore(eb.getInt8(*b), bgep);
+            }
+          }
+          off = run_end;
         }
-      }
-      for (const auto& [va, byte_v] : init_bytes) {
-        if (byte_v == 0) continue;
-        auto* gep = eb.CreateInBoundsGEP(i8_ty, ai, eb.getInt64(va - a_lo));
-        eb.CreateStore(eb.getInt8(byte_v), gep);
       }
     }
     arena_allocas_[i] = ai;
-    if (aname == "karyo_cstack" || aname == "stack") {
-      stack_alloca_idx_ = static_cast<int>(i);
-    }
   }
 
   // Seed initial architectural state (concrete + symbolic ABI arguments)
@@ -495,6 +530,56 @@ ConcolicReport ExplorerSession::build_report(std::shared_ptr<ConcolicSession> se
   }
 
   auto out_lm = LiftedModule::from_bitcode(raw_lm_->to_bitcode(), arch_, opts_.entry_va);
+  if (arch_ == Arch::X86 && opts_.fresh_stack && rep_.vm_exits > 0) {
+    std::optional<uint32_t> consistent_pop;
+    bool pop_ok = true;
+    uint32_t exit_count = 0;
+    for (const auto& rs : rep_.ret_sites) {
+      if (rs.outcome != "vm_exit_sentinel") continue;
+      ++exit_count;
+      if (!rs.stack_top_delta || *rs.stack_top_delta <= 0 || (*rs.stack_top_delta % 4) != 0 ||
+          static_cast<uint64_t>(*rs.stack_top_delta) > kMaxStdcallPopBytes) {
+        pop_ok = false;
+        break;
+      }
+      uint32_t pop_b = static_cast<uint32_t>(*rs.stack_top_delta);
+      if (!consistent_pop) {
+        consistent_pop = pop_b;
+      } else if (*consistent_pop != pop_b) {
+        pop_ok = false;
+        break;
+      }
+    }
+    if (pop_ok && consistent_pop && exit_count > 0 && exit_count == rep_.vm_exits) {
+      llvm::Module& om = out_lm->module();
+      if (llvm::Function* old_fn = om.getFunction(fname_); old_fn && !old_fn->isDeclaration() && old_fn->use_empty()) {
+        const size_t orig_args = old_fn->arg_size();
+        if (orig_args == 0 || orig_args == 2) {
+          llvm::LLVMContext& oc = om.getContext();
+          auto* i32_ty = llvm::Type::getInt32Ty(oc);
+          const uint32_t extra_stack_args = *consistent_pop / 4u;
+          std::vector<llvm::Type*> new_params(orig_args + extra_stack_args, i32_ty);
+          auto* new_fty = llvm::FunctionType::get(old_fn->getReturnType(), new_params, false);
+          std::string orig_name = old_fn->getName().str();
+          old_fn->setName("");
+          llvm::Function* new_fn = llvm::Function::Create(new_fty, old_fn->getLinkage(), orig_name, &om);
+          new_fn->setCallingConv(orig_args == 2 ? llvm::CallingConv::X86_FastCall : llvm::CallingConv::X86_StdCall);
+          new_fn->addFnAttrs(llvm::AttrBuilder(oc, old_fn->getAttributes().getFnAttrs()));
+          new_fn->addRetAttrs(llvm::AttrBuilder(oc, old_fn->getAttributes().getRetAttrs()));
+          for (size_t ai = 0; ai < orig_args; ++ai) {
+            old_fn->getArg(ai)->replaceAllUsesWith(new_fn->getArg(ai));
+            new_fn->getArg(ai)->setName(old_fn->getArg(ai)->getName());
+            if (orig_args == 2) new_fn->addParamAttr(ai, llvm::Attribute::InReg);
+          }
+          for (uint32_t si = 0; si < extra_stack_args; ++si) {
+            new_fn->getArg(orig_args + si)->setName("stack_pop_" + std::to_string(si));
+          }
+          new_fn->splice(new_fn->end(), old_fn);
+          old_fn->eraseFromParent();
+        }
+      }
+    }
+  }
   opt_resolved_sentinel_sites_.clear();
   opt_unresolved_sites_.clear();
   if (opts_.post_opt.level != ConcolicOptLevel::None) {
@@ -708,7 +793,7 @@ void ExplorerSession::init_registers() {
   for (uint32_t si = 0; si < X86SimdLayout::kX87RegCount; ++si) {
     std::string st_nm = "ST" + std::to_string(si);
     if (sleigh_->register_varnode(st_nm)) {
-      add_reg(st_nm.c_str(), X86SimdLayout::kX87WidthBytes);
+      add_reg(st_nm.c_str(), 16);
     }
   }
 
@@ -1016,11 +1101,13 @@ void ExplorerSession::invalidate_non_arena_mem_ov(ConcolicState& st, bool invali
   });
   if (invalidate_stack && opts_.fresh_stack) {
     if (opts_.stack_base < opts_.stack_top) {
-      st.mem_ov.invalidate_range(opts_.stack_base, opts_.stack_top, SymMemOverlay::kDirtySym, /*mark_absent=*/false);
+      st.mem_ov.invalidate_range(opts_.stack_base, opts_.stack_top, SymMemOverlay::kDirtySym, /*mark_absent=*/true);
+      erase_stack_ptr_window(st, opts_.stack_base, opts_.stack_top);
     }
     const VA home_lo = opts_.stack_top + ptr_bytes_;
     if (home_lo < stack_arena_end_) {
-      st.mem_ov.invalidate_range(home_lo, stack_arena_end_, SymMemOverlay::kDirtySym, /*mark_absent=*/false);
+      st.mem_ov.invalidate_range(home_lo, stack_arena_end_, SymMemOverlay::kDirtySym, /*mark_absent=*/true);
+      erase_stack_ptr_window(st, home_lo, stack_arena_end_);
     }
   }
 }

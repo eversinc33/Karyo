@@ -582,6 +582,17 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
     gv->setDSOLocal(true);
     return gv;
   };
+  auto lower_target_ptr = [&](llvm::IRBuilder<>& B, llvm::Value* p) -> llvm::Value* {
+    if (p->getType()->getPointerAddressSpace() != kTargetAS) return p;
+    if (llvm::Value* sym_p = try_symbolic_va_ptr(p)) return sym_p;
+    if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
+      return B.CreateIntToPtr(itp->getOperand(0), ptr0);
+    }
+    if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(p); ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
+      return B.CreateIntToPtr(ce->getOperand(0), ptr0);
+    }
+    return B.CreateAddrSpaceCast(p, ptr0);
+  };
   for (auto& F : *cloned) {
     if (F.isDeclaration()) continue;
     std::vector<llvm::Instruction*> to_erase;
@@ -590,14 +601,7 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
         if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
           if (li->getPointerAddressSpace() == kTargetAS) {
             llvm::IRBuilder<> B(li);
-            llvm::Value* p = li->getPointerOperand();
-            if (llvm::Value* sym_p = try_symbolic_va_ptr(p)) {
-              p = sym_p;
-            } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
-              p = B.CreateIntToPtr(itp->getOperand(0), ptr0);
-            } else {
-              p = B.CreateAddrSpaceCast(p, ptr0);
-            }
+            llvm::Value* p = lower_target_ptr(B, li->getPointerOperand());
             auto* new_li = B.CreateAlignedLoad(li->getType(), p, li->getAlign(), li->isVolatile());
             li->replaceAllUsesWith(new_li);
             to_erase.push_back(li);
@@ -605,16 +609,29 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
         } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
           if (si->getPointerAddressSpace() == kTargetAS) {
             llvm::IRBuilder<> B(si);
-            llvm::Value* p = si->getPointerOperand();
-            if (llvm::Value* sym_p = try_symbolic_va_ptr(p)) {
-              p = sym_p;
-            } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
-              p = B.CreateIntToPtr(itp->getOperand(0), ptr0);
-            } else {
-              p = B.CreateAddrSpaceCast(p, ptr0);
-            }
+            llvm::Value* p = lower_target_ptr(B, si->getPointerOperand());
             B.CreateAlignedStore(si->getValueOperand(), p, si->getAlign(), si->isVolatile());
             to_erase.push_back(si);
+          }
+        } else if (auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(&I)) {
+          auto* mti = llvm::dyn_cast<llvm::MemTransferInst>(mi);
+          if (mi->getDestAddressSpace() == kTargetAS || (mti && mti->getSourceAddressSpace() == kTargetAS)) {
+            llvm::IRBuilder<> B(mi);
+            llvm::Value* dst = lower_target_ptr(B, mi->getRawDest());
+            if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(mi)) {
+              B.CreateMemSet(dst, msi->getValue(), msi->getLength(), msi->getDestAlign(), msi->isVolatile());
+              to_erase.push_back(mi);
+            } else if (auto* mcpi = llvm::dyn_cast<llvm::MemCpyInst>(mi)) {
+              llvm::Value* src = lower_target_ptr(B, mcpi->getRawSource());
+              B.CreateMemCpy(dst, mcpi->getDestAlign(), src, mcpi->getSourceAlign(), mcpi->getLength(),
+                             mcpi->isVolatile());
+              to_erase.push_back(mi);
+            } else if (auto* mmvi = llvm::dyn_cast<llvm::MemMoveInst>(mi)) {
+              llvm::Value* src = lower_target_ptr(B, mmvi->getRawSource());
+              B.CreateMemMove(dst, mmvi->getDestAlign(), src, mmvi->getSourceAlign(), mmvi->getLength(),
+                              mmvi->isVolatile());
+              to_erase.push_back(mi);
+            }
           }
         } else if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
           if (auto* cf = ci->getCalledFunction()) {
@@ -754,6 +771,9 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
       fn->getArg(2)->setName("r8");
       fn->getArg(3)->setName("r9");
     } else {
+      fn->setCallingConv(llvm::CallingConv::X86_FastCall);
+      fn->addParamAttr(0, llvm::Attribute::InReg);
+      fn->addParamAttr(1, llvm::Attribute::InReg);
       fn->getArg(0)->setName("ecx");
       fn->getArg(1)->setName("edx");
     }
@@ -982,14 +1002,26 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
   auto clobber_volatile_after_call = [&]() {
     const uint64_t site_id = next_clobber_site++;
     const char* ret_r = ret_reg_name(arch_);
+    auto clobber_reg_range = [&](CanonicalReg* cr, uint32_t start_byte, uint32_t byte_len) {
+      uint32_t cur = start_byte;
+      const uint32_t end = std::min(cr->size, start_byte + byte_len);
+      while (cur < end) {
+        uint32_t chunk = next_clobber_chunk_size(end - cur);
+        auto clob_fn = intrinsics::get_or_insert_clobber_reg(mod, chunk * 8);
+        llvm::Value* v = builder.CreateCall(
+            clob_fn, {llvm::ConstantInt::get(builder.getInt32Ty(), static_cast<uint32_t>(cr->offset + cur)),
+                      llvm::ConstantInt::get(i64_ty, site_id)});
+        llvm::Value* ptr = (cur == 0)
+                               ? static_cast<llvm::Value*>(cr->alloca)
+                               : builder.CreateInBoundsGEP(builder.getInt8Ty(), cr->alloca, builder.getInt64(cur));
+        builder.CreateAlignedStore(v, ptr, llvm::Align(1));
+        cur += chunk;
+      }
+    };
     auto clobber_reg = [&](const char* rname) {
       if (!reg_by_name.contains(rname)) return;
       CanonicalReg* cr = reg_by_name[rname];
-      auto clob_fn = intrinsics::get_or_insert_clobber_reg(mod, cr->size * 8);
-      llvm::Value* v =
-          builder.CreateCall(clob_fn, {llvm::ConstantInt::get(builder.getInt32Ty(), static_cast<uint32_t>(cr->offset)),
-                                       llvm::ConstantInt::get(i64_ty, site_id)});
-      builder.CreateStore(v, cr->alloca);
+      clobber_reg_range(cr, 0, cr->size);
     };
     for (const char* vr : volatile_gprs(arch_)) {
       if (std::string_view(vr) == ret_r) continue;
@@ -997,6 +1029,28 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     }
     for (const char* fl : kX86CoreStatusFlags) {
       clobber_reg(fl);
+    }
+    const uint32_t vol_vecs = X86SimdLayout::volatile_vec_count(arch_);
+    const uint32_t max_vecs = X86SimdLayout::max_vec_regs(arch_);
+    for (uint32_t i = 0; i < max_vecs; ++i) {
+      CanonicalReg* cr = nullptr;
+      std::string num = std::to_string(i);
+      for (const char* pfx : {"ZMM", "YMM", "XMM"}) {
+        auto it = reg_by_name.find(pfx + num);
+        if (it != reg_by_name.end()) {
+          cr = it->second;
+          break;
+        }
+      }
+      if (!cr) continue;
+      if (i < vol_vecs || i >= 16) {
+        clobber_reg_range(cr, 0, cr->size);
+      } else if (cr->size > X86SimdLayout::kXmmWidthBytes) {
+        clobber_reg_range(cr, X86SimdLayout::kXmmWidthBytes, cr->size - X86SimdLayout::kXmmWidthBytes);
+      }
+    }
+    for (const char* st_reg : kX87StackRegs) {
+      clobber_reg(st_reg);
     }
   };
 

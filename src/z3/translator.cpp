@@ -659,6 +659,47 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
                 continue;
               }
             }
+            if (intr->getIntrinsicID() == llvm::Intrinsic::memcpy) {
+              if (auto* mcpi = llvm::dyn_cast<llvm::MemCpyInst>(intr); mcpi && mcpi->isVolatile()) {
+                mark_unsound("Volatile llvm.memcpy");
+                continue;
+              }
+              if (intr->arg_size() >= 3) {
+                unsigned dst_as = intr->getArgOperand(0)->getType()->getPointerAddressSpace();
+                unsigned src_as = intr->getArgOperand(1)->getType()->getPointerAddressSpace();
+                if ((dst_as == 0 || dst_as == 1) && (src_as == 0 || src_as == 1)) {
+                  z3::expr dst = eval_value(st, intr->getArgOperand(0));
+                  z3::expr src = eval_value(st, intr->getArgOperand(1));
+                  z3::expr& dst_mem = (dst_as == 1) ? st.ram_mem : st.local_mem;
+                  z3::expr src_snap = (src_as == 1) ? st.ram_mem : st.local_mem;
+                  auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(intr->getArgOperand(2));
+                  if (len_ci && len_ci->getValue().getActiveBits() <= 64 && len_ci->getZExtValue() <= 64) {
+                    uint64_t len = len_ci->getZExtValue();
+                    z3::expr updated = dst_mem;
+                    for (uint64_t b = 0; b < len; ++b) {
+                      z3::expr s_addr = (b == 0) ? src : (src + ctx_.bv_val(b, ptr_bits_));
+                      z3::expr d_addr = (b == 0) ? dst : (dst + ctx_.bv_val(b, ptr_bits_));
+                      updated = z3::store(updated, d_addr, z3::select(src_snap, s_addr));
+                    }
+                    dst_mem = std::move(updated);
+                  } else {
+                    z3::expr len_e = eval_value(st, intr->getArgOperand(2));
+                    if (len_e.get_sort().bv_size() != ptr_bits_) {
+                      len_e = (len_e.get_sort().bv_size() > ptr_bits_)
+                                  ? len_e.extract(ptr_bits_ - 1, 0)
+                                  : z3::zext(len_e, ptr_bits_ - len_e.get_sort().bv_size());
+                    }
+                    z3::expr dst_snap = dst_mem;
+                    z3::expr idx = ctx_.bv_const("__memcpy_idx", ptr_bits_);
+                    z3::expr off = idx - dst;
+                    z3::expr in_range = z3::ult(off, len_e);
+                    dst_mem =
+                        z3::lambda(idx, z3::ite(in_range, z3::select(src_snap, src + off), z3::select(dst_snap, idx)));
+                  }
+                  continue;
+                }
+              }
+            }
             if (intr->getIntrinsicID() == llvm::Intrinsic::addressofreturnaddress) {
               st.env.insert_or_assign(&I, ctx_.bv_val(uint64_t{kSymRetAddrVal}, ptr_bits_));
               continue;

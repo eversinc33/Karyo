@@ -1289,7 +1289,7 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       } else if (arity < 0) {
         arity = static_cast<int>(call->arg_size());
       }
-      if (arity < 0 || arity > 12 || static_cast<unsigned>(arity) > call->arg_size()) continue;
+      if (arity < 0 || arity > (kMaxCallArity + 2) || static_cast<unsigned>(arity) > call->arg_size()) continue;
 
       llvm::CallingConv::ID x86_cc = call->getCallingConv();
       if (ctx_.arch == Arch::X86) {
@@ -1323,6 +1323,12 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
         if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee());
             fdecl && (!existing || existing->use_empty())) {
           fdecl->setCallingConv(x86_cc);
+          if (x86_cc == llvm::CallingConv::X86_FastCall) {
+            const unsigned reg_n = static_cast<unsigned>(std::min<int>(arity, 2));
+            for (unsigned ai = 0; ai < reg_n; ++ai) {
+              fdecl->addParamAttr(ai, llvm::Attribute::InReg);
+            }
+          }
         }
       }
 
@@ -1333,6 +1339,12 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       } else if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee());
                  fdecl && fdecl->getCallingConv() != llvm::CallingConv::C) {
         repl->setCallingConv(fdecl->getCallingConv());
+      }
+      if (ctx_.arch == Arch::X86 && repl->getCallingConv() == llvm::CallingConv::X86_FastCall) {
+        const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(repl->arg_size(), 2));
+        for (unsigned ai = 0; ai < reg_n; ++ai) {
+          repl->addParamAttr(ai, llvm::Attribute::InReg);
+        }
       }
       if (eff.is_noreturn) {
         if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee())) {

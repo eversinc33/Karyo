@@ -205,6 +205,7 @@ def test_security_check_cookie_auto_detected_preserves_rax(tmp_path: Path) -> No
     cb = CallBoundarySpec(
         entry_end_va=0x140001040,
         external_ranges=[(0x140001100, 0x140001120)],
+        auto_noop_security_cookie=True,
     )
     cfg = ConcolicConfig(call_boundary=cb)
     rep = fn.explore_concolic(cfg)
@@ -214,11 +215,10 @@ def test_security_check_cookie_auto_detected_preserves_rax(tmp_path: Path) -> No
     assert "fastfail" not in rep.ir.text, f"Cookie check was inlined instead of auto-nooped:\n{rep.ir.text}"
     assert "add i64" in rep.ir.text, f"Expected rax = rcx + rdx to survive:\n{rep.ir.text}"
 
-    # Explicit opt-out: `auto_noop_security_cookie=False` keeps it as an external call.
+    # Default (`auto_noop_security_cookie=False`) keeps it as an external call.
     cb_no_auto = CallBoundarySpec(
         entry_end_va=0x140001040,
         external_ranges=[(0x140001100, 0x140001120)],
-        auto_noop_security_cookie=False,
     )
     cfg_no_auto = ConcolicConfig(call_boundary=cb_no_auto)
     rep_no_auto = fn.explore_concolic(cfg_no_auto)
@@ -227,19 +227,19 @@ def test_security_check_cookie_auto_detected_preserves_rax(tmp_path: Path) -> No
     )
 
     # Even with a generic custom_call_fn (e.g. .pdata-based classifier), auto_noop_security_cookie=True
-    # still recognizes __security_check_cookie as NoopHelper while False delegates to custom_call_fn.
+    # recognizes __security_check_cookie as NoopHelper while default False delegates to custom_call_fn.
     def on_call(_st: karyo.ConcolicStateProxy, va: int):
         return (f"sub_{va:x}", 4) if va == 0x140001100 else None
 
     cb_custom = CallBoundarySpec(
         entry_end_va=0x140001040,
+        auto_noop_security_cookie=True,
         custom_call_fn=on_call,
     )
     rep_custom_auto = fn.explore_concolic(ConcolicConfig(call_boundary=cb_custom))
     assert "sub_140001100" not in rep_custom_auto.ir.text and "add i64" in rep_custom_auto.ir.text
     cb_custom_off = CallBoundarySpec(
         entry_end_va=0x140001040,
-        auto_noop_security_cookie=False,
         custom_call_fn=on_call,
     )
     rep_custom_off = fn.explore_concolic(ConcolicConfig(call_boundary=cb_custom_off))
