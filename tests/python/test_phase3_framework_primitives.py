@@ -675,3 +675,101 @@ def test_input_case_compare_regs_and_auto_buffer_comparison(tmp_path: Path) -> N
     assert diff_ok.passed
     assert diff_ok.results[0].status == "match"
 
+
+def test_nanobind_edge_cases_equality_negative_consts_lossy_utf8_and_callbacks(
+    tmp_path: Path,
+) -> None:
+    """Verify IRMetrics equality/hash/from_dict kwargs, negative masked IR constants,
+    lossy UTF-8 IR block/extern names, non-sequence iterables, bool rejection, and
+    clean callback SystemExit unwinding."""
+    # 1. IRMetrics equality, hashing, cross-type comparison, and keyword from_dict
+    m1 = karyo.IRMetrics(1, 2, 3, 4, 5, 6, 7)
+    m2 = karyo.IRMetrics.from_dict(d=m1.to_dict())
+    assert m1 == m2
+    assert not (m1 != m2)
+    assert hash(m1) == hash(m2)
+    assert m2 in {m1}
+    assert (m1 == None) is False  # noqa: E711
+    assert (m1 != None) is True  # noqa: E711
+    assert (m1 == "not-metrics") is False
+
+    # 2. Negative integer masking in fold_load_const, replace_uses_with_const, IRTransaction, StateExpr
+    assert karyo.StateExpr("const", -1).imm == 0xFFFFFFFFFFFFFFFF
+    ir_neg = karyo.module_from_ir(
+        """
+define i64 @neg_consts(ptr addrspace(1) %p, i64 %x) {
+entry:
+  %ld = load i64, ptr addrspace(1) %p, align 8
+  %a = add i64 %ld, %x
+  %b = xor i64 %a, %x
+  ret i64 %b
+}
+""",
+        arch="x86_64",
+        entry_va=0x140001000,
+    )
+    ld = next(i for i in ir_neg.instructions() if i.opcode == "load")
+    assert ir_neg.fold_load_const(ld, -1) is True
+    add_i = next(i for i in ir_neg.instructions() if i.opcode == "add")
+    assert ir_neg.replace_uses_with_const(add_i, -2) is True
+    xor_i = next(i for i in ir_neg.instructions() if i.opcode == "xor")
+    with ir_neg.edit() as tx:
+        tx.replace_const(xor_i, -3)
+    assert tx.applied == 1
+    assert "ret i64 -3" in ir_neg.text
+
+    # 3. Lossy UTF-8 on IR block preds/succs and !karyo.extern_syms
+    ir_nonutf8 = karyo.module_from_ir(
+        """
+declare i64 @"ext_\\FF"()
+define i64 @sub_140001000() {
+"entry_\\FF":
+  br label %"bb_\\FE"
+"bb_\\FE":
+  %v = call i64 @"ext_\\FF"()
+  ret i64 %v
+}
+!karyo.extern_syms = !{!0}
+!0 = !{!"ext_\\FF", i64 5368721408}
+""",
+        arch="x86_64",
+        entry_va=0x140001000,
+    )
+    blks = ir_nonutf8.blocks
+    assert len(blks) == 2
+    assert "\ufffd" in blks[0].name
+    assert blks[0].succs == (blks[1].name,)
+    assert blks[1].preds == (blks[0].name,)
+    esyms = ir_nonutf8.extern_symbols
+    assert any("\ufffd" in k and v == 5368721408 for k, v in esyms.items())
+
+    # 4. Set/generator iterables in ConcolicConfig, bool rejection in force_succ, and SystemExit in callback
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, b"\x48\x89\xC8\xC3", tmp_path / "nb_edge_ws")
+    cfg_iter = ConcolicConfig(
+        entry_va=0x140001000,
+        symbolic_regs={"rcx"},  # type: ignore[arg-type]
+        memory=ConcolicMemorySpec(
+            arenas=(a for a in [karyo.MemoryArena("a0", 0x140003000, 0x40)]),  # type: ignore[arg-type]
+        ),
+    )
+    res_iter = proj.explore_concolic(cfg_iter)
+    assert res_iter.ir.verify()[0]
+
+    cfg_bool_fs = ConcolicConfig(
+        entry_va=0x140001000,
+        call_boundary=CallBoundarySpec(force_succ={0x140001000: True}),  # type: ignore[dict-item]
+    )
+    with pytest.raises(TypeError):
+        proj.explore_concolic(cfg_bool_fs)
+
+    def _raise_system_exit(_st: karyo.ConcolicStateProxy, _va: int, _h: int) -> int:
+        raise SystemExit(42)
+
+    cfg_sysexit = ConcolicConfig(
+        entry_va=0x140001000,
+        node_key=NodeKeySpec(custom_key_fn=_raise_system_exit),
+    )
+    with pytest.raises(RuntimeError, match="custom_key_fn"):
+        proj.explore_concolic(cfg_sysexit)
+
+

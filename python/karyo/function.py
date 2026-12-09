@@ -1,6 +1,5 @@
 """Function-level disassembly, CFG, lifting, emulation, and concolic exploration."""
 
-
 from __future__ import annotations
 
 import dataclasses
@@ -11,10 +10,10 @@ if TYPE_CHECKING:
     from .project import Project
 
 from ._native_loader import _native
+from .ir import LiftedIR
 from .overlay import OverlayMap
 from .passes import PassSpec, format_pipeline
 from .types import (
-    BasicBlock,
     CFG,
     ConcolicConfig,
     ConcolicResult,
@@ -24,11 +23,7 @@ from .types import (
     InputCase,
     MemoryArena,
     StateExpr,
-    VectorDiffResult,
 )
-
-
-from .ir import LiftedIR
 
 
 class Function:
@@ -43,17 +38,17 @@ class Function:
 
     @property
     def overlay(self) -> OverlayMap:
-        loaded = _native.ws_load_overlay(self._project._handle, self.va, "")
+        loaded = self._project._handle.load_overlay(self.va, "")
         if loaded is not None:
             return OverlayMap(loaded)
         return self._project.overlay
 
     def save_overlay(self, overlay: OverlayMap) -> None:
-        _native.ws_save_overlay(self._project._handle, self.va, overlay._handle)
+        self._project._handle.save_overlay(self.va, overlay._handle)
 
     def disasm(self, max_insns: int = 64, overlay: Optional[OverlayMap] = None) -> List[Dict[str, Any]]:
         ov_handle = overlay._handle if overlay is not None else None
-        return _native.project_disasm(self._project._handle, self.va, max_insns, ov_handle)
+        return self._project._handle.disasm(self.va, max_insns, ov_handle)
 
     def cfg(
         self,
@@ -62,17 +57,7 @@ class Function:
         max_blocks: int = 4096,
     ) -> CFG:
         ov_handle = overlay._handle if overlay is not None else None
-        raw = _native.project_build_cfg(
-            self._project._handle, self.va, ov_handle, extra_edges, max_blocks
-        )
-        blocks = {b["start_va"]: BasicBlock(**b) for b in raw["blocks"]}
-        return CFG(
-            entry_va=raw["entry_va"],
-            blocks=blocks,
-            unresolved_indirect_blocks=raw["unresolved_indirect_blocks"],
-            truncated=bool(raw.get("truncated", False)),
-            reachable_leaders=int(raw.get("reachable_leaders", len(blocks))),
-        )
+        return self._project._handle.build_cfg(self.va, ov_handle, extra_edges, max_blocks)
 
     def lift(
         self,
@@ -86,23 +71,21 @@ class Function:
         max_blocks: int = 4096,
     ) -> LiftedIR:
         ov_handle = overlay._handle if overlay is not None else None
-        pipe = format_pipeline(opt_pipeline)
-        mod_handle = _native.project_lift_function(
-            self._project._handle,
+        mod_handle = self._project._handle.lift_function(
             self.va,
             ov_handle,
             eliminate_dead_flags,
             promote_registers,
             fold_overlay,
             raw_state_abi,
-            pipe,
+            format_pipeline(opt_pipeline),
             extra_edges,
             max_blocks,
         )
         return LiftedIR(mod_handle, project=self._project, va=self.va)
 
     def load_ir(self, ref: str = "") -> Optional[LiftedIR]:
-        mod_handle = _native.ws_load_ir(self._project._handle, self.va, ref)
+        mod_handle = self._project._handle.load_ir(self.va, ref)
         if mod_handle is None:
             return None
         return LiftedIR(mod_handle, project=self._project, va=self.va)
@@ -110,13 +93,13 @@ class Function:
     def replace_ir(self, ir: Union[LiftedIR, str]) -> LiftedIR:
         """Replace this function's IR in the current experiment/workspace with a modified LiftedIR or IR string."""
         if isinstance(ir, str):
-            mod_handle = _native.module_from_ir(ir, self._project.arch, int(self.va))
+            mod_handle = _native.LiftedModule.from_ir(ir, self._project.arch, int(self.va))
         else:
             mod_handle = ir._handle
-        ok, err = _native.module_verify(mod_handle)
+        ok, err = mod_handle.verify()
         if not ok:
             raise ValueError(f"replace_ir received invalid LLVM IR: {err}")
-        _native.ws_save_ir(self._project._handle, self.va, mod_handle)
+        self._project._handle.save_ir(self.va, mod_handle)
         return LiftedIR(mod_handle, project=self._project, va=self.va)
 
     def compile_coff(self, out_path: Optional[Union[str, Path]] = None) -> bytes:
@@ -131,22 +114,13 @@ class Function:
         max_targets: int = 32,
     ) -> IndirectResolveResult:
         ov_handle = overlay._handle if overlay is not None else None
-        pipe = format_pipeline(opt_pipeline)
-        raw = _native.project_resolve_indirect_jumps(
-            self._project._handle, self.va, ov_handle, pipe, max_iters, max_targets
+        rep = self._project._handle.resolve_indirect_jumps(
+            self.va, ov_handle, format_pipeline(opt_pipeline), max_iters, max_targets
         )
-        raw_cfg = raw["cfg"]
-        blocks = {b["start_va"]: BasicBlock(**b) for b in raw_cfg["blocks"]}
-        cfg = CFG(
-            entry_va=raw_cfg["entry_va"],
-            blocks=blocks,
-            unresolved_indirect_blocks=raw_cfg["unresolved_indirect_blocks"],
-            truncated=bool(raw_cfg.get("truncated", False)),
-            reachable_leaders=int(raw_cfg.get("reachable_leaders", len(blocks))),
-        )
-        ir = LiftedIR(raw["module"], project=self._project, va=self.va)
-        res_edges = {int(k): list(v) for k, v in raw["resolved_edges"].items()}
-        diagnostics = {int(k): dict(v) for k, v in raw.get("diagnostics", {}).items()}
+        cfg = rep.cfg
+        ir = LiftedIR(rep.module, project=self._project, va=self.va)
+        res_edges = rep.resolved_edges
+        diagnostics = rep.diagnostics
         reasons: Dict[int, str] = {}
         for sva, d in diagnostics.items():
             reasons[sva] = str(d.get("status", "unresolved_indirect_branch"))
@@ -158,7 +132,7 @@ class Function:
             cfg=cfg,
             ir=ir,
             resolved_edges=res_edges,
-            iterations=raw["iterations"],
+            iterations=rep.iterations,
             reasons=reasons,
             diagnostics=diagnostics,
         )
@@ -226,20 +200,16 @@ class Function:
         elif candidate is not None:
             raise TypeError("candidate must be LiftedIR, str/Path to patched PE, or None")
 
-        native_cases = [ic.to_native_dict() for ic in inputs] if inputs is not None else None
-        raw = _native.project_verify_by_emulation(
-            self._project._handle,
+        return self._project._handle.verify_by_emulation(
             self.va,
-            native_cases,
+            inputs,
             cand_handle,
             patched_path,
-            1 if use_raw_state_shim else 0,
-            1 if stub_iat else 0,
+            bool(use_raw_state_shim),
+            bool(stub_iat),
             max_insns,
             overlay._handle if overlay is not None else None,
         )
-        vec_results = tuple(VectorDiffResult(**r) for r in raw.pop("results", ()))
-        return DifferentialTestResult(**raw, results=vec_results)
 
     def show_disassembly(
         self,
@@ -260,7 +230,7 @@ class Function:
         vpc_expr: Optional[StateExpr] = None,
         arenas: Sequence[MemoryArena] = (),
         overlay: Optional[OverlayMap] = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> ConcolicResult:
         if config is not None:
             cfg = dataclasses.replace(
@@ -287,5 +257,3 @@ class Function:
                 raise TypeError(f"explore_concolic() got an unexpected keyword argument {k!r}")
             setattr(cfg, k, v)
         return self._project.explore_concolic(cfg, overlay=overlay)
-
-

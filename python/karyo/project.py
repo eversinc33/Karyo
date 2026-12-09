@@ -6,32 +6,22 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
 
 from ._native_loader import _native
+from .experiment import Experiment
+from .function import Function
+from .ir import LiftedIR
 from .overlay import OverlayMap
 from .types import (
-    BreakpointHit,
     ConcolicConfig,
-    ConcolicPlace,
-    ConcolicRetSite,
     ConcolicResult,
     ConcolicSession,
-    ConcolicUnresolvedSite,
     DifferentialTestResult,
     EmulationResult,
     ExperimentDiff,
     InputCase,
-    JumpIndirectSiteInfo,
-    MemWriteEvent,
-    PatchedFunctionRecord,
     PatchReport,
     PDataEntry,
     TriageEntry,
-    VectorDiffResult,
 )
-
-
-from .experiment import Experiment
-from .function import Function
-from .ir import LiftedIR
 
 
 class Project:
@@ -39,55 +29,54 @@ class Project:
 
     def __init__(self, handle: Any):
         self._handle = handle
-        self._info = _native.project_info(handle)
 
     @property
     def arch(self) -> str:
-        return self._info["arch"]
+        return self._handle.arch
 
     @property
     def image_base(self) -> int:
-        return self._info["image_base"]
+        return self._handle.image_base
 
     @property
     def entry_point(self) -> int:
-        return self._info["entry_point"]
+        return self._handle.entry_point
 
     @property
     def security_cookie_va(self) -> Optional[int]:
-        return self._info.get("security_cookie_va")
+        return self._handle.security_cookie_va
 
     @property
     def path(self) -> str:
-        return self._info["path"]
+        return self._handle.path
 
     @property
     def sha256(self) -> str:
-        return self._info["sha256"]
+        return self._handle.sha256
 
     @property
     def workspace_dir(self) -> str:
-        return self._info["workspace_dir"]
+        return self._handle.workspace_dir
 
     @property
     def sections(self) -> List[Dict[str, Any]]:
-        return _native.project_sections(self._handle)
+        return self._handle.sections
 
     @property
     def imports(self) -> List[Dict[str, Any]]:
-        return _native.project_imports(self._handle)
+        return self._handle.imports
 
     @property
     def exports(self) -> List[Dict[str, Any]]:
-        return _native.project_exports(self._handle)
+        return self._handle.exports
 
     @property
     def pdata_entries(self) -> List[PDataEntry]:
-        return [PDataEntry(**p) for p in _native.project_pdata_entries(self._handle)]
+        return self._handle.pdata_entries
 
     @property
     def overlay(self) -> OverlayMap:
-        return OverlayMap(_native.project_base_overlay(self._handle))
+        return OverlayMap(self._handle.base_overlay())
 
     def read_bytes(
         self,
@@ -103,7 +92,7 @@ class Project:
 
     @property
     def functions(self) -> List[Function]:
-        return [Function(self, **f) for f in _native.project_functions(self._handle)]
+        return [Function(self, **f) for f in self._handle.functions]
 
     def func(self, va_or_name: Union[int, str]) -> Function:
         if isinstance(va_or_name, int):
@@ -138,7 +127,7 @@ class Project:
 
     def add_function(self, va: int, name: Optional[str] = None, size_hint: int = 0) -> Function:
         """Register a function VA in the workspace so it appears in `functions` and `triage()`."""
-        _native.project_add_function(self._handle, int(va), name or "", int(size_hint))
+        self._handle.add_function(int(va), name or "", int(size_hint))
         return self.func(int(va))
 
     def triage(
@@ -155,12 +144,12 @@ class Project:
             for v in vas:
                 if int(v) not in existing:
                     self.add_function(int(v))
-            entries = [TriageEntry(**r) for r in _native.project_triage(self._handle, max(len(self.functions), limit))]
+            entries = self._handle.triage(max(len(self.functions), limit))
             va_set = {int(v) for v in vas}
             entries = [e for e in entries if e.va in va_set]
         else:
             fetch = limit if (min_cc <= 0 and section is None) else max(limit, len(self.functions))
-            entries = [TriageEntry(**r) for r in _native.project_triage(self._handle, fetch)]
+            entries = self._handle.triage(fetch)
         if min_cc > 0:
             entries = [e for e in entries if e.cyclomatic_complexity >= min_cc]
         if section is not None:
@@ -173,28 +162,28 @@ class Project:
 
     @property
     def branch(self) -> str:
-        return _native.ws_current_branch(self._handle)
+        return self._handle.current_branch
 
     @property
     def head(self) -> str:
-        return _native.ws_head_commit(self._handle)
+        return self._handle.head_commit
 
     @property
     def branches(self) -> List[str]:
-        return _native.ws_branches(self._handle)
+        return self._handle.branches
 
     def history(self, limit: int = 50) -> List[Dict[str, Any]]:
-        return _native.ws_history(self._handle, limit)
+        return self._handle.history(limit)
 
     def experiment(self, name: str) -> Experiment:
         return Experiment(self, name)
 
     def checkout(self, ref: str) -> None:
-        _native.ws_checkout(self._handle, ref)
+        self._handle.checkout(ref)
 
     def diff(self, fn: Union[int, Function], from_ref: str = "HEAD", to_ref: str = "") -> ExperimentDiff:
         va = fn.va if isinstance(fn, Function) else int(fn)
-        return ExperimentDiff(**_native.ws_diff_function(self._handle, va, from_ref, to_ref))
+        return self._handle.diff_function(va, from_ref, to_ref)
 
     def _resolve_va(self, va_or_fn: Union[int, str, Function]) -> int:
         if isinstance(va_or_fn, int):
@@ -211,7 +200,7 @@ class Project:
     ) -> List[Dict[str, Any]]:
         va = self._resolve_va(va_or_fn)
         ov_handle = overlay._handle if overlay is not None else None
-        return _native.project_disasm(self._handle, va, max_insns, ov_handle)
+        return self._handle.disasm(va, max_insns, ov_handle)
 
     def disasm_range(
         self,
@@ -248,9 +237,8 @@ class Project:
         overlay: Optional[OverlayMap] = None,
     ) -> str:
         va = self._resolve_va(va_or_fn)
-        cfg_mode = 1 if mode == "cfg" else 0
         ov_handle = overlay._handle if overlay is not None else None
-        return _native.project_show_disassembly(self._handle, va, max_insns, cfg_mode, 1 if show_bytes else 0, ov_handle)
+        return self._handle.show_disassembly(va, max_insns, mode == "cfg", bool(show_bytes), ov_handle)
 
     def find_bytes(
         self,
@@ -320,18 +308,17 @@ class Project:
     ) -> EmulationResult:
         va = self._resolve_va(va_or_fn)
         ov_handle = overlay._handle if overlay is not None else None
-        raw = _native.project_emulate_function(
-            self._handle,
+        return self._handle.emulate_function(
             va,
             ov_handle,
-            dict(regs) if regs is not None else None,
+            regs,
             stop_va,
             max_insns,
             list(snapshot_ranges) if snapshot_ranges is not None else None,
             record_trace,
-            list(stack_args) if stack_args is not None else None,
+            stack_args,
             stub_iat,
-            1 if map_teb_peb else 0,
+            bool(map_teb_peb),
             stack_base_override,
             list(watch_write_ranges) if watch_write_ranges is not None else None,
             max_write_events,
@@ -339,56 +326,44 @@ class Project:
             list(break_on_pcs) if break_on_pcs is not None else None,
             list(watch_pcs) if watch_pcs is not None else None,
             max_bp_hits,
-            1 if capture_write_regs else 0,
-            input_case.to_native_dict() if input_case is not None else None,
+            bool(capture_write_regs),
+            input_case,
         )
-        raw["mem_writes"] = [MemWriteEvent(**mw) for mw in raw.get("mem_writes", [])]
-        raw["bp_hits"] = [BreakpointHit(**bh) for bh in raw.get("bp_hits", [])]
-        return EmulationResult(**raw)
 
     def _build_concolic_result(
         self,
-        ir: LiftedIR,
-        raw: Dict[str, Any],
+        rep: Any,
         *,
         config: ConcolicConfig,
         va: int,
     ) -> ConcolicResult:
-        vip_lost = int(raw.get("first_vip_lost_va", 0))
-        rsp_lost = int(raw.get("first_rsp_lost_va", 0))
-        raw_sess = raw.get("session")
+        ir = LiftedIR(rep.module, project=self, va=va)
         session = (
-            ConcolicSession(raw_sess, project=self, config=config, va=va, default_ir=ir)
-            if raw_sess is not None
+            ConcolicSession(rep.session, project=self, config=config, va=va, default_ir=ir)
+            if rep.session is not None
             else None
         )
         return ConcolicResult(
             ir=ir,
-            nodes_emitted=int(raw["nodes_emitted"]),
-            unique_vstates=int(raw["unique_vstates"]),
-            external_calls=int(raw["external_calls"]),
-            vm_exits=int(raw["vm_exits"]),
-            merge_widens=int(raw["merge_widens"]),
-            vip_symbolized=bool(raw["vip_symbolized"]),
-            unique_nodes=int(raw.get("unique_nodes", 0)),
-            fastfails=int(raw.get("fastfails", 0)),
-            split_cap_hits=int(raw.get("split_cap_hits", 0)),
-            revisit_cap_hits=int(raw.get("revisit_cap_hits", 0)),
-            max_nodes_hits=int(raw.get("max_nodes_hits", 0)),
-            first_vip_lost_va=vip_lost if vip_lost != 0 else None,
-            first_rsp_lost_va=rsp_lost if rsp_lost != 0 else None,
-            places=tuple(ConcolicPlace(**p) for p in raw.get("places", ())),
-            edges=tuple((int(a), int(b)) for a, b in raw.get("edges", ())),
-            unresolved_sites=tuple(
-                ConcolicUnresolvedSite(**u) for u in raw.get("unresolved_sites", ())
-            ),
-            jump_indirect_sites=tuple(
-                JumpIndirectSiteInfo(**s) for s in raw.get("jump_indirect_sites", ())
-            ),
-            ret_sites=tuple(ConcolicRetSite(**r) for r in raw.get("ret_sites", ())),
-            resolved_indirect={
-                int(k): [int(x) for x in v] for k, v in raw.get("resolved_indirect", {}).items()
-            },
+            nodes_emitted=rep.nodes_emitted,
+            unique_vstates=rep.unique_vstates,
+            external_calls=rep.external_calls,
+            vm_exits=rep.vm_exits,
+            merge_widens=rep.merge_widens,
+            vip_symbolized=rep.vip_symbolized,
+            unique_nodes=rep.unique_nodes,
+            fastfails=rep.fastfails,
+            split_cap_hits=rep.split_cap_hits,
+            revisit_cap_hits=rep.revisit_cap_hits,
+            max_nodes_hits=rep.max_nodes_hits,
+            first_vip_lost_va=rep.first_vip_lost_va if rep.first_vip_lost_va != 0 else None,
+            first_rsp_lost_va=rep.first_rsp_lost_va if rep.first_rsp_lost_va != 0 else None,
+            places=rep.places,
+            edges=rep.edges,
+            unresolved_sites=rep.unresolved_sites,
+            jump_indirect_sites=rep.jump_indirect_sites,
+            ret_sites=rep.ret_sites,
+            resolved_indirect=rep.resolved_indirect,
             session=session,
         )
 
@@ -399,11 +374,8 @@ class Project:
         overlay: Optional[OverlayMap] = None,
     ) -> ConcolicResult:
         ov_handle = overlay._handle if overlay is not None else None
-        cfg_dict = config.to_dict()
-        raw = _native.project_explore_concolic(self._handle, cfg_dict, ov_handle)
-        va = config.entry_va
-        mod = LiftedIR(raw["module"], project=self, va=va)
-        return self._build_concolic_result(mod, raw, config=config, va=va)
+        rep = self._handle.explore_concolic(config, ov_handle)
+        return self._build_concolic_result(rep, config=config, va=config.entry_va)
 
     def _resume_concolic(
         self,
@@ -419,18 +391,15 @@ class Project:
     ) -> ConcolicResult:
         ov_handle = overlay._handle if overlay is not None else None
         eff_cfg = config if config is not None else default_config
-        resume_dict: Dict[str, Any] = {"config": eff_cfg.to_dict()}
-        if resume_ir is not None:
-            resume_dict["resume_module"] = resume_ir._handle
-        if site_targets is not None:
-            resume_dict["site_targets"] = {k: [int(x) for x in v] for k, v in site_targets.items()}
-        if prune_dead_sites is not None:
-            resume_dict["prune_dead_sites"] = [int(x) for x in prune_dead_sites]
-        raw = _native.project_resume_concolic(
-            self._handle, session_handle, resume_dict, ov_handle
+        rep = self._handle.resume_concolic(
+            session_handle,
+            eff_cfg,
+            resume_ir._handle if resume_ir is not None else None,
+            {k: [int(x) for x in v] for k, v in site_targets.items()} if site_targets is not None else None,
+            {int(x) for x in prune_dead_sites} if prune_dead_sites is not None else None,
+            ov_handle,
         )
-        mod = LiftedIR(raw["module"], project=self, va=va)
-        return self._build_concolic_result(mod, raw, config=default_config, va=va)
+        return self._build_concolic_result(rep, config=default_config, va=va)
 
     def explore_concolic_batch(
         self,
@@ -439,14 +408,8 @@ class Project:
         overlay: Optional[OverlayMap] = None,
     ) -> List[ConcolicResult]:
         ov_handle = overlay._handle if overlay is not None else None
-        cfg_dicts = [c.to_dict() for c in configs]
-        raw_list = _native.project_explore_concolic_batch(self._handle, cfg_dicts, ov_handle)
-        out: List[ConcolicResult] = []
-        for c, raw in zip(configs, raw_list):
-            eff_va = c.entry_va
-            mod = LiftedIR(raw["module"], project=self, va=eff_va)
-            out.append(self._build_concolic_result(mod, raw, config=c, va=eff_va))
-        return out
+        reps = self._handle.explore_concolic_batch(configs, ov_handle)
+        return [self._build_concolic_result(rep, config=c, va=c.entry_va) for c, rep in zip(configs, reps)]
 
     def patch_binary(
         self,
@@ -465,16 +428,15 @@ class Project:
                 vas.append(f.va)
             elif isinstance(f, LiftedIR):
                 if f._va != 0:
-                    _native.ws_save_ir(self._handle, f._va, f._handle)
+                    self._handle.save_ir(f._va, f._handle)
                 vas.append(f._va)
             elif isinstance(f, ConcolicResult):
                 if f.ir._va != 0:
-                    _native.ws_save_ir(self._handle, f.ir._va, f.ir._handle)
+                    self._handle.save_ir(f.ir._va, f.ir._handle)
                 vas.append(f.ir._va)
             else:
                 vas.append(int(f))
-        raw = _native.project_patch_binary(
-            self._handle,
+        return self._handle.patch_binary(
             str(output_path),
             vas,
             use_raw_state_shim,
@@ -484,18 +446,6 @@ class Project:
             [(int(va), bytes(b)) for va, b in raw_patches] if raw_patches is not None else None,
             {int(va): str(nm) for va, nm in import_rewrites.items()} if import_rewrites is not None else None,
         )
-        recs = [PatchedFunctionRecord(**r) for r in raw["functions"]]
-        return PatchReport(
-            output_path=raw["output_path"],
-            karyo_section_va=raw["karyo_section_va"],
-            karyo_section_size=raw["karyo_section_size"],
-            base_relocations_added=raw["base_relocations_added"],
-            functions=recs,
-            import_iat_vas=dict(raw.get("import_iat_vas", {})),
-            import_thunk_vas=dict(raw.get("import_thunk_vas", {})),
-            raw_patches_applied=int(raw.get("raw_patches_applied", 0)),
-            import_rewrites_applied=int(raw.get("import_rewrites_applied", 0)),
-        )
 
     def differential_test(
         self,
@@ -504,11 +454,7 @@ class Project:
         num_vectors: int = 24,
     ) -> DifferentialTestResult:
         va = fn.va if isinstance(fn, Function) else int(fn)
-        raw = _native.project_differential_test_patched(
-            self._handle, va, str(patched_pe_path), num_vectors
-        )
-        vec_results = tuple(VectorDiffResult(**r) for r in raw.pop("results", ()))
-        return DifferentialTestResult(**raw, results=vec_results)
+        return self._handle.differential_test_patched(va, str(patched_pe_path), num_vectors)
 
 
 def create(
@@ -518,12 +464,12 @@ def create(
     discover_functions: bool = True,
 ) -> Project:
     return Project(
-        _native.project_create(str(binary_path), str(workspace_dir), bool(discover_functions))
+        _native.Project.create(str(binary_path), str(workspace_dir), bool(discover_functions))
     )
 
 
 def open(workspace_dir: Union[str, Path]) -> Project:
-    return Project(_native.project_open(str(workspace_dir)))
+    return Project(_native.Project.open(str(workspace_dir)))
 
 
 def module_from_bitcode(bitcode: bytes, arch: str = "x86_64", entry_va: int = 0) -> LiftedIR:
@@ -543,4 +489,6 @@ def from_raw_code(
     code: bytes,
     workspace_dir: Union[str, Path],
 ) -> Project:
-    return Project(_native.project_from_raw_code(arch, image_base, code_va, code, str(workspace_dir)))
+    return Project(
+        _native.Project.from_raw_code(arch, image_base, code_va, code, str(workspace_dir))
+    )

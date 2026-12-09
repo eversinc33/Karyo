@@ -68,6 +68,7 @@ struct IRInstructionInfo {
   uint32_t num_uses = 0;
   std::string text;
   std::vector<IRValueInfo> operands;
+  std::optional<uint64_t> ir_version;
 };
 
 struct IRBasicBlockInfo {

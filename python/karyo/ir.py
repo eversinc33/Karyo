@@ -1,6 +1,5 @@
 """LLVM IR container, inspection, graph queries, and mutation verbs."""
 
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -189,7 +188,7 @@ class IRTransaction:
 
     def __init__(self, ir: "LiftedIR"):
         self._ir = ir
-        self._ops: List[Dict[str, Any]] = []
+        self._ops: List[Any] = []
         self._closed = False
         self.applied: int = 0
 
@@ -198,34 +197,27 @@ class IRTransaction:
             raise RuntimeError("IRTransaction already closed")
         return self
 
-    def _queue(self, op_dict: Dict[str, Any]) -> None:
+    def _queue(self, op: Any) -> None:
         if self._closed:
             raise RuntimeError("IRTransaction already closed")
-        self._ops.append(op_dict)
+        self._ops.append(op)
 
     def replace_const(self, inst: IRInstruction, value: int, *, erase: bool = True) -> None:
         if value is None or isinstance(value, bool) or not isinstance(value, int):
             raise ValueError(f"replace_const requires an integer value, got {value!r}")
         self._ir._check_fresh(inst)
         self._queue(
-            {
-                "kind": "replace_const",
-                "bb_index": int(inst.bb_index),
-                "inst_index": int(inst.inst_index),
-                "value": int(value),
-                "erase": bool(erase),
-            }
+            _native.IRTransactionOp.replace_const(
+                int(inst.bb_index), int(inst.inst_index), int(value), bool(erase)
+            )
         )
 
     def fold_icmp(self, inst: IRInstruction, value: bool) -> None:
         self._ir._check_fresh(inst)
         self._queue(
-            {
-                "kind": "fold_icmp",
-                "bb_index": int(inst.bb_index),
-                "inst_index": int(inst.inst_index),
-                "value": bool(value),
-            }
+            _native.IRTransactionOp.fold_icmp(
+                int(inst.bb_index), int(inst.inst_index), bool(value)
+            )
         )
 
     def replace_symbol_addr(
@@ -235,36 +227,25 @@ class IRTransaction:
             raise ValueError("replace_symbol_addr requires a non-empty symbol_name")
         self._ir._check_fresh(inst)
         self._queue(
-            {
-                "kind": "replace_symbol_addr",
-                "bb_index": int(inst.bb_index),
-                "inst_index": int(inst.inst_index),
-                "symbol_name": str(symbol_name),
-                "erase": bool(erase),
-            }
+            _native.IRTransactionOp.replace_symbol_addr(
+                int(inst.bb_index), int(inst.inst_index), str(symbol_name), bool(erase)
+            )
         )
 
     def fold_branch(self, term: IRInstruction, take_true: bool) -> None:
         self._ir._check_fresh(term)
         self._queue(
-            {
-                "kind": "fold_branch",
-                "bb_index": int(term.bb_index),
-                "inst_index": int(term.inst_index),
-                "take_true": bool(take_true),
-            }
+            _native.IRTransactionOp.fold_branch(
+                int(term.bb_index), int(term.inst_index), bool(take_true)
+            )
         )
 
     def redirect_branch(self, term: IRInstruction, old_succ: str, new_succ: str) -> None:
         self._ir._check_fresh(term)
         self._queue(
-            {
-                "kind": "redirect_branch",
-                "bb_index": int(term.bb_index),
-                "inst_index": int(term.inst_index),
-                "old_succ": str(old_succ),
-                "new_succ": str(new_succ),
-            }
+            _native.IRTransactionOp.redirect_branch(
+                int(term.bb_index), int(term.inst_index), str(old_succ), str(new_succ)
+            )
         )
 
     def replace_indirect_br(
@@ -272,13 +253,12 @@ class IRTransaction:
     ) -> None:
         self._ir._check_fresh(inst)
         self._queue(
-            {
-                "kind": "replace_indirect_br",
-                "bb_index": int(inst.bb_index),
-                "inst_index": int(inst.inst_index),
-                "cases": {int(k): str(v) for k, v in cases.items()},
-                "default_block": str(default_block),
-            }
+            _native.IRTransactionOp.replace_indirect_br(
+                int(inst.bb_index),
+                int(inst.inst_index),
+                {int(k): str(v) for k, v in cases.items()},
+                str(default_block),
+            )
         )
 
     def prune_switch_default(
@@ -286,33 +266,25 @@ class IRTransaction:
     ) -> None:
         self._ir._check_fresh(sw_inst)
         self._queue(
-            {
-                "kind": "prune_switch_default",
-                "bb_index": int(sw_inst.bb_index),
-                "inst_index": int(sw_inst.inst_index),
-                "fallback_case_val": (
-                    int(fallback_case_val) if fallback_case_val is not None else None
-                ),
-            }
+            _native.IRTransactionOp.prune_switch_default(
+                int(sw_inst.bb_index),
+                int(sw_inst.inst_index),
+                int(fallback_case_val) if fallback_case_val is not None else None,
+            )
         )
 
     def erase_if_dead(self, inst: IRInstruction) -> None:
         self._ir._check_fresh(inst)
         self._queue(
-            {
-                "kind": "erase_if_dead",
-                "bb_index": int(inst.bb_index),
-                "inst_index": int(inst.inst_index),
-            }
+            _native.IRTransactionOp.erase_if_dead(int(inst.bb_index), int(inst.inst_index))
         )
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self._closed = True
         if exc_type is None and self._ops:
-            self.applied = int(_native.module_apply_transaction(self._ir._handle, self._ops))
+            self.applied = int(self._ir._handle.apply_transaction(self._ops))
             if self.applied > 0:
                 self._ir._sync_workspace()
-
 
 
 class LiftedIR:
@@ -334,7 +306,11 @@ class LiftedIR:
         project: Optional["Project"] = None,
     ) -> "LiftedIR":
         """Reconstruct a LiftedIR from serialized LLVM bitcode."""
-        return cls(_native.module_from_bitcode(bitcode, arch, int(entry_va)), project=project, va=int(entry_va))
+        return cls(
+            _native.LiftedModule.from_bitcode(bitcode, arch, int(entry_va)),
+            project=project,
+            va=int(entry_va),
+        )
 
     @classmethod
     def from_ir(
@@ -345,13 +321,17 @@ class LiftedIR:
         project: Optional["Project"] = None,
     ) -> "LiftedIR":
         """Parse textual LLVM IR into a verified LiftedIR."""
-        return cls(_native.module_from_ir(ir_text, arch, int(entry_va)), project=project, va=int(entry_va))
+        return cls(
+            _native.LiftedModule.from_ir(ir_text, arch, int(entry_va)),
+            project=project,
+            va=int(entry_va),
+        )
 
     def apply_pass(self, fn: Callable[[str], str]) -> "LiftedIR":
         """Apply a Python IR transform `(ir_text: str) -> str` in-place and sync workspace."""
         new_ir_text = fn(self.text)
-        new_handle = _native.module_from_ir_like(self._handle, new_ir_text)
-        ok, err = _native.module_verify(new_handle)
+        new_handle = _native.LiftedModule.from_ir_like(self._handle, new_ir_text)
+        ok, err = new_handle.verify()
         if not ok:
             raise ValueError(f"CustomPass produced invalid LLVM IR: {err}")
         self._handle = new_handle
@@ -360,43 +340,42 @@ class LiftedIR:
 
     @property
     def text(self) -> str:
-        return _native.module_ir_string(self._handle)
+        return self._handle.ir_string()
 
     def __str__(self) -> str:
         return self.text
 
     @property
     def bitcode(self) -> bytes:
-        return _native.module_bitcode(self._handle)
+        return self._handle.bitcode()
 
     @property
     def metrics(self) -> IRMetrics:
-        return IRMetrics.from_dict(_native.module_metrics(self._handle))
+        return self._handle.metrics()
 
     @property
     def extern_symbols(self) -> Dict[str, int]:
         """Returns custom external symbol -> target VA bindings recorded in `!karyo.extern_syms`."""
-        return {str(k): int(v) for k, v in _native.module_extern_symbols(self._handle).items()}
+        return self._handle.extern_symbols()
 
     @property
     def image_bounds(self) -> Tuple[int, int]:
         """Returns authoritative PE image bounds `(image_base, image_end)` recorded on this module."""
-        b, e = _native.module_image_bounds(self._handle)
+        b, e = self._handle.image_bounds()
         return (int(b), int(e))
 
     @property
     def external_call_targets(self) -> List[int]:
         """Returns sorted unique target VAs called via `@__karyo_va_<hex>` or custom external symbols."""
-        return [int(v) for v in _native.module_external_call_targets(self._handle)]
+        return self._handle.external_call_targets()
 
     def verify(self) -> tuple[bool, str]:
-        return _native.module_verify(self._handle)
+        return self._handle.verify()
 
     @property
     def blocks(self) -> List[IRBasicBlock]:
         """Structured read-only view of basic blocks, instructions, operands, and `!karyo.va`."""
-        raw = _native.module_inspect_blocks(self._handle)
-        return [IRBasicBlock.from_dict(b, ir_version=self._version) for b in raw]
+        return self._handle.inspect_blocks(self._version)
 
     def instructions(self) -> List[IRInstruction]:
         """Flat list of all instructions across `self.blocks`."""
@@ -477,11 +456,7 @@ class LiftedIR:
         if value is None or isinstance(value, bool) or not isinstance(value, int):
             raise ValueError(f"fold_load_const requires an integer value, got {value!r}")
         self._check_fresh(inst)
-        ok = bool(
-            _native.module_fold_load_const(
-                self._handle, int(inst.bb_index), int(inst.inst_index), int(value)
-            )
-        )
+        ok = bool(self._handle.fold_load_const(int(inst.bb_index), int(inst.inst_index), int(value)))
         if ok:
             self._sync_workspace()
         return ok
@@ -502,8 +477,7 @@ class LiftedIR:
         if ov is None:
             raise ValueError("fold_table_load requires an OverlayMap (or a Project-bound LiftedIR)")
         ok = bool(
-            _native.module_fold_table_load(
-                self._handle,
+            self._handle.fold_table_load(
                 int(inst.bb_index),
                 int(inst.inst_index),
                 int(base_va),
@@ -525,12 +499,8 @@ class LiftedIR:
             raise ValueError(f"replace_uses_with_const requires an integer value, got {value!r}")
         self._check_fresh(inst)
         ok = bool(
-            _native.module_replace_uses_with_const(
-                self._handle,
-                int(inst.bb_index),
-                int(inst.inst_index),
-                int(value),
-                bool(erase),
+            self._handle.replace_uses_with_const(
+                int(inst.bb_index), int(inst.inst_index), int(value), bool(erase)
             )
         )
         if ok:
@@ -540,11 +510,7 @@ class LiftedIR:
     def erase_if_dead(self, inst: IRInstruction) -> bool:
         """Erase a non-terminator instruction if it has zero remaining uses."""
         self._check_fresh(inst)
-        ok = bool(
-            _native.module_erase_if_dead(
-                self._handle, int(inst.bb_index), int(inst.inst_index)
-            )
-        )
+        ok = bool(self._handle.erase_if_dead(int(inst.bb_index), int(inst.inst_index)))
         if ok:
             self._sync_workspace()
         return ok
@@ -557,13 +523,11 @@ class LiftedIR:
     ) -> bool:
         """Replace an `indirectbr` or `@karyo.jump_indirect` with a verified `SwitchInst` (with PHI fixup)."""
         self._check_fresh(inst)
-        norm_cases = {int(k): str(v) for k, v in cases.items()}
         ok = bool(
-            _native.module_replace_indirect_br(
-                self._handle,
+            self._handle.replace_indirect_br(
                 int(inst.bb_index),
                 int(inst.inst_index),
-                norm_cases,
+                {int(k): str(v) for k, v in cases.items()},
                 str(default_block),
             )
         )
@@ -575,12 +539,8 @@ class LiftedIR:
         """Redirect terminator edges `old_succ` -> `new_succ` with PHI fixup & SSA verification."""
         self._check_fresh(inst)
         ok = bool(
-            _native.module_redirect_branch(
-                self._handle,
-                int(inst.bb_index),
-                int(inst.inst_index),
-                str(old_succ),
-                str(new_succ),
+            self._handle.redirect_branch(
+                int(inst.bb_index), int(inst.inst_index), str(old_succ), str(new_succ)
             )
         )
         if ok:
@@ -597,7 +557,7 @@ class LiftedIR:
 
     def dominates(self, bb_a: str, bb_b: str) -> bool:
         """Return True iff basic block `bb_a` dominates `bb_b` (LLVM DominatorTree)."""
-        return bool(_native.module_dominates(self._handle, str(bb_a), str(bb_b)))
+        return bool(self._handle.dominates(str(bb_a), str(bb_b)))
 
     def sccs(self, graph: str = "cfg") -> List[set[str]]:
         """Compute Tarjan strongly connected components over `'cfg'` (blocks) or `'ssa'` (def-use)."""
@@ -606,11 +566,7 @@ class LiftedIR:
     def fold_icmp(self, inst: IRInstruction, value: bool) -> bool:
         """Replace an `icmp` instruction with constant `true`/`false` and verify IR."""
         self._check_fresh(inst)
-        ok = bool(
-            _native.module_fold_icmp(
-                self._handle, int(inst.bb_index), int(inst.inst_index), bool(value)
-            )
-        )
+        ok = bool(self._handle.fold_icmp(int(inst.bb_index), int(inst.inst_index), bool(value)))
         if ok:
             self._sync_workspace()
         return ok
@@ -618,11 +574,7 @@ class LiftedIR:
     def fold_branch(self, term: IRInstruction, take_true: bool) -> bool:
         """Rewrite conditional `br` into unconditional `br`, updating dead-successor PHIs."""
         self._check_fresh(term)
-        ok = bool(
-            _native.module_fold_branch(
-                self._handle, int(term.bb_index), int(term.inst_index), bool(take_true)
-            )
-        )
+        ok = bool(self._handle.fold_branch(int(term.bb_index), int(term.inst_index), bool(take_true)))
         if ok:
             self._sync_workspace()
         return ok
@@ -633,8 +585,7 @@ class LiftedIR:
         """Redirect a `switch`'s unreachable `default:` to a case block while preserving PHI multiplicity."""
         self._check_fresh(sw_inst)
         ok = bool(
-            _native.module_prune_switch_default(
-                self._handle,
+            self._handle.prune_switch_default(
                 int(sw_inst.bb_index),
                 int(sw_inst.inst_index),
                 int(fallback_case_val) if fallback_case_val is not None else None,
@@ -646,7 +597,7 @@ class LiftedIR:
 
     def prune_covered_switches(self) -> int:
         """Prune unreachable `switch` defaults whose boolean-domain cone is fully covered by cases."""
-        count = int(_native.module_prune_covered_switches(self._handle))
+        count = int(self._handle.prune_covered_switches())
         if count > 0:
             self._sync_workspace()
         return count
@@ -657,7 +608,7 @@ class LiftedIR:
     ) -> int:
         """Rewrite constant-folded `call inttoptr (i64 <VA> to ptr)(...)` into `@sub_<va>` + `!karyo.extern_syms`."""
         ranges_arg = [(int(lo), int(hi)) for lo, hi in va_ranges] if va_ranges is not None else None
-        count = int(_native.module_canonicalize_constant_calls(self._handle, ranges_arg))
+        count = int(self._handle.canonicalize_constant_calls(ranges_arg))
         if count > 0:
             self._sync_workspace()
         return count
@@ -670,12 +621,8 @@ class LiftedIR:
             raise ValueError("replace_symbol_addr requires a non-empty symbol_name")
         self._check_fresh(inst)
         ok = bool(
-            _native.module_replace_symbol_addr(
-                self._handle,
-                int(inst.bb_index),
-                int(inst.inst_index),
-                str(symbol_name),
-                bool(erase),
+            self._handle.replace_symbol_addr(
+                int(inst.bb_index), int(inst.inst_index), str(symbol_name), bool(erase)
             )
         )
         if ok:
@@ -684,7 +631,7 @@ class LiftedIR:
 
     def split_overlapping_allocas(self) -> int:
         """Split overlapping `i128`/`<2 x i64>` loads & stores on non-escaping `addrspace(0)` allocas into `i64` pairs."""
-        count = int(_native.module_split_overlapping_allocas(self._handle))
+        count = int(self._handle.split_overlapping_allocas())
         if count > 0:
             self._sync_workspace()
         return count
@@ -698,46 +645,30 @@ class LiftedIR:
     ) -> Optional[List[int]]:
         """Exact lockstep evaluation of a bounded `{0, 1}` boolean-domain cone."""
         self._check_fresh(inst)
-        res = _native.module_eval_boolean_cone(
-            self._handle,
-            int(inst.bb_index),
-            int(inst.inst_index),
-            bool(strict_01),
-            int(max_leaves),
+        return self._handle.eval_boolean_cone(
+            int(inst.bb_index), int(inst.inst_index), bool(strict_01), int(max_leaves)
         )
-        return [int(x) for x in res] if res is not None else None
 
     def fold_overlay(self, overlay: OverlayMap) -> int:
-        count = int(_native.module_fold_overlay(self._handle, overlay._handle))
+        count = int(self._handle.fold_overlay(overlay._handle))
         if count > 0:
             self._sync_workspace()
         return count
 
     def promote_stack(self) -> int:
-        count = int(_native.module_promote_stack(self._handle))
+        count = int(self._handle.promote_stack())
         if count > 0:
             self._sync_workspace()
         return count
 
     def cleanup_partial_regs(self) -> int:
-        count = int(_native.module_cleanup_partial_regs(self._handle))
+        count = int(self._handle.cleanup_partial_regs())
         if count > 0:
             self._sync_workspace()
         return count
 
     def find_dispatchers(self) -> List[DispatcherInfo]:
-        raw_list = _native.module_find_dispatchers(self._handle)
-        return [
-            DispatcherInfo(
-                block_name=d["block_name"],
-                pred_count=int(d["pred_count"]),
-                succ_count=int(d["succ_count"]),
-                resolvable_preds=int(d["resolvable_preds"]),
-                has_switch=bool(d["has_switch"]),
-                state_phis=list(d["state_phis"]),
-            )
-            for d in raw_list
-        ]
+        return self._handle.find_dispatchers()
 
     def specialize_paths(
         self,
@@ -750,8 +681,7 @@ class LiftedIR:
     ) -> int:
         ov_handle = overlay._handle if overlay is not None else None
         count = int(
-            _native.module_specialize_paths(
-                self._handle,
+            self._handle.specialize_paths(
                 list(target_blocks) if target_blocks is not None else None,
                 list(state_phis) if state_phis is not None else None,
                 max_hops,
@@ -764,19 +694,19 @@ class LiftedIR:
         return count
 
     def simplify_mba(self) -> int:
-        count = int(_native.module_simplify_mba(self._handle))
+        count = int(self._handle.simplify_mba())
         if count > 0:
             self._sync_workspace()
         return count
 
     def propagate_branch_conditions(self) -> int:
-        count = int(_native.module_propagate_branch_conditions(self._handle))
+        count = int(self._handle.propagate_branch_conditions())
         if count > 0:
             self._sync_workspace()
         return count
 
     def propagate_finite_sets(self) -> int:
-        count = int(_native.module_propagate_finite_sets(self._handle))
+        count = int(self._handle.propagate_finite_sets())
         if count > 0:
             self._sync_workspace()
         return count
@@ -792,8 +722,8 @@ class LiftedIR:
     ) -> int:
         """Simplify MBA expression trees in this LLVM IR module via Trail of Bits' CoBRA."""
         count = int(
-            _native.module_simplify_mba_cobra(
-                self._handle, bool(verify_z3), max_vars, min_ast_size, total_timeout_ms, max_exprs
+            self._handle.simplify_mba_cobra(
+                bool(verify_z3), max_vars, min_ast_size, total_timeout_ms, max_exprs
             )
         )
         if count > 0:
@@ -806,7 +736,7 @@ class LiftedIR:
         timeout_ms: int = 1000,
     ) -> int:
         ov_handle = overlay._handle if overlay is not None else None
-        count = int(_native.module_fold_opaque_predicates(self._handle, ov_handle, timeout_ms))
+        count = int(self._handle.fold_opaque_predicates(ov_handle, timeout_ms))
         if count > 0:
             self._sync_workspace()
         return count
@@ -818,9 +748,7 @@ class LiftedIR:
         timeout_ms: int = 1500,
     ) -> List[Dict[str, Any]]:
         ov_handle = overlay._handle if overlay is not None else None
-        return _native.module_enumerate_indirect_targets(
-            self._handle, ov_handle, max_targets, timeout_ms
-        )
+        return self._handle.enumerate_indirect_targets(ov_handle, max_targets, timeout_ms)
 
     def resolve_indirect_branches(
         self,
@@ -829,11 +757,7 @@ class LiftedIR:
         timeout_ms: int = 1500,
     ) -> int:
         ov_handle = overlay._handle if overlay is not None else None
-        count = int(
-            _native.module_resolve_indirect_branches(
-                self._handle, ov_handle, max_targets, timeout_ms
-            )
-        )
+        count = int(self._handle.resolve_indirect_branches(ov_handle, max_targets, timeout_ms))
         if count > 0:
             self._sync_workspace()
         return count
@@ -846,19 +770,21 @@ class LiftedIR:
         zero_init: bool = False,
         assume_isolated: bool = False,
     ) -> int:
-        count = int(_native.module_promote_memory_arena(self._handle, base_va, size, name, zero_init, assume_isolated))
+        count = int(
+            self._handle.promote_memory_arena(base_va, size, name, zero_init, assume_isolated)
+        )
         if count > 0:
             self._sync_workspace()
         return count
 
     def cleanup_split_phis(self) -> int:
-        count = int(_native.module_cleanup_split_phis(self._handle))
+        count = int(self._handle.cleanup_split_phis())
         if count > 0:
             self._sync_workspace()
         return count
 
     def localize_stack_frame(self) -> int:
-        count = int(_native.module_localize_stack_frame(self._handle))
+        count = int(self._handle.localize_stack_frame())
         if count > 0:
             self._sync_workspace()
         return count
@@ -870,9 +796,9 @@ class LiftedIR:
     ) -> IRMetrics:
         ov_handle = overlay._handle if overlay is not None else None
         if isinstance(pipeline, str):
-            raw = _native.module_run_passes(self._handle, pipeline, ov_handle)
+            res = self._handle.run_passes(pipeline, ov_handle)
             self._sync_workspace()
-            return IRMetrics.from_dict(raw)
+            return res
 
         if isinstance(pipeline, (PassSpec, CustomPass)):
             items: List[Union[str, PassSpec, CustomPass]] = [pipeline]
@@ -882,24 +808,23 @@ class LiftedIR:
             native_items: List[Union[str, PassSpec]] = [
                 p for p in items if not isinstance(p, CustomPass)
             ]
-            pipe_str = format_pipeline(native_items)
-            raw = _native.module_run_passes(self._handle, pipe_str, ov_handle)
+            res = self._handle.run_passes(format_pipeline(native_items), ov_handle)
             self._sync_workspace()
-            return IRMetrics.from_dict(raw)
+            return res
 
         chunk: List[Union[str, PassSpec]] = []
         for p in items:
             if isinstance(p, CustomPass):
                 if chunk:
-                    _native.module_run_passes(self._handle, format_pipeline(chunk), ov_handle)
+                    self._handle.run_passes(format_pipeline(chunk), ov_handle)
                     chunk.clear()
                 self.apply_pass(p.fn)
             else:
                 chunk.append(p)
         if chunk:
-            raw = _native.module_run_passes(self._handle, format_pipeline(chunk), ov_handle)
+            res = self._handle.run_passes(format_pipeline(chunk), ov_handle)
             self._sync_workspace()
-            return IRMetrics.from_dict(raw)
+            return res
         return self.metrics
 
     def optimize_if_smaller(
@@ -914,12 +839,12 @@ class LiftedIR:
         if after_m.insn_count < before_m.insn_count:
             return True, after_m
         arch = self._project.arch if self._project is not None else "x86_64"
-        self._handle = _native.module_from_bitcode(before_bc, arch, int(self._va))
+        self._handle = _native.LiftedModule.from_bitcode(before_bc, arch, int(self._va))
         self._sync_workspace()
         return False, before_m
 
     def emit_coff(self, out_path: Optional[Union[str, Path]] = None) -> bytes:
-        obj = _native.module_emit_coff(self._handle)
+        obj = self._handle.emit_coff()
         if out_path is not None:
             Path(out_path).write_bytes(obj)
         return obj
@@ -928,6 +853,4 @@ class LiftedIR:
         self._version += 1
         self._cached_graph = None
         if self._project is not None and self._va != 0:
-            _native.ws_save_ir(self._project._handle, self._va, self._handle)
-
-
+            self._project._handle.save_ir(self._va, self._handle)

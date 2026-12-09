@@ -1,6 +1,5 @@
 """Transactional experiment sessions with optional Z3 proof gates."""
 
-
 from __future__ import annotations
 
 import json
@@ -9,18 +8,11 @@ from typing import TYPE_CHECKING, Any, Dict, Literal, Optional, Sequence, Union
 if TYPE_CHECKING:
     from .project import Project
 
-from ._native_loader import _native
 from . import z3 as _z3_mod
-from .overlay import OverlayMap
-from .types import (
-    DifferentialTestResult,
-    ExperimentDiff,
-    InputCase,
-)
-
-
 from .function import Function
 from .ir import LiftedIR
+from .overlay import OverlayMap
+from .types import DifferentialTestResult, ExperimentDiff, InputCase
 
 
 class Experiment:
@@ -36,15 +28,14 @@ class Experiment:
 
     def __enter__(self) -> "Experiment":
         self.base_commit = self._project.head
-        self.branch = _native.ws_begin_experiment(self._project._handle, self.name)
+        self.branch = self._project._handle.begin_experiment(self.name)
         self._active = True
         self._committed = False
         return self
 
     def diff(self, fn: Union[int, "Function"]) -> ExperimentDiff:
         va = fn.va if isinstance(fn, Function) else int(fn)
-        d = _native.ws_diff_function(self._project._handle, va, self.base_commit, "")
-        return ExperimentDiff(**d)
+        return self._project._handle.diff_function(va, self.base_commit, "")
 
     def verify_equiv(
         self,
@@ -60,8 +51,12 @@ class Experiment:
             if ir_b is None:
                 raise ValueError("ir_b is required when first argument is a LiftedIR")
             return _z3_mod.verify_equiv(
-                fn_or_ir_a, ir_b, overlay=overlay, fuzz_rounds=fuzz_rounds,
-                timeout_ms=timeout_ms, max_loop_iters=max_loop_iters
+                fn_or_ir_a,
+                ir_b,
+                overlay=overlay,
+                fuzz_rounds=fuzz_rounds,
+                timeout_ms=timeout_ms,
+                max_loop_iters=max_loop_iters,
             )
         fn = fn_or_ir_a if isinstance(fn_or_ir_a, Function) else self._project.func(int(fn_or_ir_a))
         base_ir = fn.load_ir(self.base_commit)
@@ -72,8 +67,12 @@ class Experiment:
             raise RuntimeError(f"No candidate IR staged for {hex(fn.va)}")
         ov = overlay if overlay is not None else fn.overlay
         return _z3_mod.verify_equiv(
-            base_ir, cand_ir, overlay=ov, fuzz_rounds=fuzz_rounds,
-            timeout_ms=timeout_ms, max_loop_iters=max_loop_iters
+            base_ir,
+            cand_ir,
+            overlay=ov,
+            fuzz_rounds=fuzz_rounds,
+            timeout_ms=timeout_ms,
+            max_loop_iters=max_loop_iters,
         )
 
     def verify_by_emulation(
@@ -103,19 +102,17 @@ class Experiment:
             raise RuntimeError("Experiment is not active")
         msg = message or f"Experiment {self.name}"
         mjson = json.dumps(metrics or {})
-        cid = _native.ws_commit_experiment(self._project._handle, msg, mjson)
+        cid = self._project._handle.commit_experiment(msg, mjson)
         self._committed = True
         self._active = False
         return cid
 
     def rollback(self) -> None:
         if self._active:
-            _native.ws_rollback_experiment(self._project._handle)
+            self._project._handle.rollback_experiment()
             self._active = False
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Literal[False]:
         if self._active and not self._committed:
             self.rollback()
         return False
-
-

@@ -1,329 +1,680 @@
 """Karyo C++20 native reverse engineering & deobfuscation core"""
 
+from __future__ import annotations
+
+from typing import Any, Dict, Final, Iterable, List, Optional, Sequence, Tuple, Union
 
 
-class ProjectHandle:
+class DispatcherInfo:
+    block_name: Final[str]
+    pred_count: Final[int]
+    succ_count: Final[int]
+    resolvable_preds: Final[int]
+    has_switch: Final[bool]
+    state_phis: Final[List[str]]
+
+
+class TriageEntry:
+    va: Final[int]
+    name: Final[str]
+    block_count: Final[int]
+    insn_count: Final[int]
+    edge_count: Final[int]
+    cyclomatic_complexity: Final[int]
+    indirect_branch_count: Final[int]
+    bitwise_op_count: Final[int]
+    bitwise_ratio: Final[float]
+    obfuscation_score: Final[float]
+    def to_dict(self) -> Dict[str, Any]: ...
+
+
+class IRMetrics:
+    block_count: Final[int]
+    insn_count: Final[int]
+    alloca_count: Final[int]
+    load_count: Final[int]
+    store_count: Final[int]
+    intrinsic_count: Final[int]
+    indirect_br_count: Final[int]
+    def __init__(
+        self,
+        block_count: int = 0,
+        insn_count: int = 0,
+        alloca_count: int = 0,
+        load_count: int = 0,
+        store_count: int = 0,
+        intrinsic_count: int = 0,
+        indirect_br_count: int = 0,
+    ) -> None: ...
+    def to_dict(self) -> Dict[str, int]: ...
+    @staticmethod
+    def from_dict(d: Dict[str, int]) -> IRMetrics: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+
+class ExperimentDiff:
+    from_commit: Final[str]
+    to_commit: Final[str]
+    function_va: Final[int]
+    blocks_delta: Final[int]
+    insns_delta: Final[int]
+    indirect_br_delta: Final[int]
+    insns_ratio: Final[float]
+
+
+class PatchedFunctionRecord:
+    original_va: Final[int]
+    injected_code_va: Final[int]
+    detour_target_va: Final[int]
+    code_size: Final[int]
+    relocations_applied: Final[int]
+
+
+class PatchReport:
+    output_path: Final[str]
+    karyo_section_va: Final[int]
+    karyo_section_size: Final[int]
+    base_relocations_added: Final[int]
+    functions: Final[List[PatchedFunctionRecord]]
+    import_iat_vas: Final[Dict[str, int]]
+    import_thunk_vas: Final[Dict[str, int]]
+    raw_patches_applied: Final[int]
+    import_rewrites_applied: Final[int]
+    def to_dict(self) -> Dict[str, Any]: ...
+
+
+class PDataEntry:
+    start_va: Final[int]
+    end_va: Final[int]
+    unwind_va: Final[int]
+
+
+class MemWriteEvent:
+    step: Final[int]
+    pc: Final[int]
+    addr: Final[int]
+    size: Final[int]
+    value: Final[int]
+    regs: Final[Dict[str, int]]
+
+
+class BreakpointHit:
+    step: Final[int]
+    pc: Final[int]
+    regs: Final[Dict[str, int]]
+
+
+class EmulationResult:
+    halted_cleanly: Final[bool]
+    insns_executed: Final[int]
+    final_pc: Final[int]
+    final_regs: Final[Dict[str, int]]
+    executed_pcs: Final[List[int]]
+    trace_truncated: Final[bool]
+    observed_indirect_edges: Final[Dict[int, List[int]]]
+    snapshots: Final[Dict[int, bytes]]
+    mem_writes: Final[List[MemWriteEvent]]
+    bp_hits: Final[List[BreakpointHit]]
+    error: Final[str]
+    def apply_snapshots(self, overlay: Any, const: bool = True, label: str = "emu_snap") -> None: ...
+
+
+class VectorDiffResult:
+    index: Final[int]
+    status: Final[str]
+    expected_ret: Final[int]
+    actual_ret: Final[int]
+    orig_halted: Final[bool]
+    patched_halted: Final[bool]
+    orig_insns: Final[int]
+    patched_insns: Final[int]
+    reason: Final[str]
+    def to_dict(self) -> Dict[str, Any]: ...
+
+
+class DifferentialTestResult:
+    passed: Final[bool]
+    vectors_tested: Final[int]
+    total_insns_a: Final[int]
+    total_insns_b: Final[int]
+    failing_input: Final[Dict[str, int]]
+    expected_ret: Final[int]
+    actual_ret: Final[int]
+    reason: Final[str]
+    results: Final[Tuple[VectorDiffResult, ...]]
+    def to_dict(self) -> Dict[str, Any]: ...
+
+
+class CoBRAResult:
+    simplified: Final[bool]
+    verified: Final[bool]
+    z3_proven: Final[bool]
+    spot_checked: Final[bool]
+    input_expr: Final[str]
+    output_expr: Final[str]
+    semantic_class: Final[str]
+    bitwidth: Final[int]
+    variables: Final[List[str]]
+    active_variables: Final[List[str]]
+    reason: Final[str]
+    def to_dict(self) -> Dict[str, Any]: ...
+
+
+class EquivProof:
+    status: Final[str]
+    equivalent: Final[bool]
+    fuzz_passed: Final[bool]
+    counterexample: Final[Dict[str, int]]
+    reason: Final[str]
+    def to_dict(self) -> Dict[str, Any]: ...
+
+
+class ConcolicPlace:
+    addr: Final[int]
+    vpc: Final[int]
+    rsp: Final[int]
+    state_hash: Final[int]
+    split_id: Final[int]
+    revisit_count: Final[int]
+
+
+class ConcolicUnresolvedSite:
+    block_va: Final[int]
+    vpc: Final[int]
+    kind: Final[str]
+
+
+class JumpIndirectSiteInfo:
+    site_id: Final[int]
+    block_name: Final[str]
+    insn_va: Final[int]
+    block_va: Final[int]
+    vpc: Final[int]
+    rsp: Final[int]
+    state_hash: Final[int]
+    xfer_kind: Final[str]
+    target_ssa_name: Final[str]
+    target_kind: Final[str]
+    two_vals: Final[Optional[Tuple[int, int]]]
+    target_expr_preview: Final[str]
+
+
+class ConcolicRetSite:
+    ret_va: Final[int]
+    from_vpc: Final[int]
+    rsp_at_ret: Final[Optional[int]]
+    stack_top_delta: Final[Optional[int]]
+    outcome: Final[str]
+    target_va: Final[Optional[int]]
+    target_expr_preview: Final[str]
+
+
+class ConcolicStateProxy:
+    pc: Final[int]
+    def reg(self, name: str) -> Optional[int]: ...
+    def mem(self, va: int, size: int = 8) -> Optional[int]: ...
+
+
+class MemoryArena:
+    name: str
+    base_va: int
+    size: int
+    def __init__(self, name: str, base_va: int, size: int) -> None: ...
+
+
+class StateExpr:
+    kind: str
+    imm: int
+    reg_name: str
+    byte_width: int
+    lhs: Optional[StateExpr]
+    rhs: Optional[StateExpr]
+    def __init__(
+        self,
+        kind: str,
+        imm: int = 0,
+        reg_name: str = "",
+        byte_width: int = 8,
+        lhs: Optional[StateExpr] = None,
+        rhs: Optional[StateExpr] = None,
+    ) -> None: ...
+    @staticmethod
+    def const(val: int) -> StateExpr: ...
+    @staticmethod
+    def reg(name: str) -> StateExpr: ...
+    @staticmethod
+    def mem(addr: Union[int, StateExpr], width: int = 8) -> StateExpr: ...
+    @staticmethod
+    def reg_mem(reg_name: str, offset: int = 0, width: int = 8) -> StateExpr: ...
+    def __add__(self, other: Union[int, StateExpr]) -> StateExpr: ...
+    def __sub__(self, other: Union[int, StateExpr]) -> StateExpr: ...
+    def __and__(self, other: Union[int, StateExpr]) -> StateExpr: ...
+    def __or__(self, other: Union[int, StateExpr]) -> StateExpr: ...
+    def __xor__(self, other: Union[int, StateExpr]) -> StateExpr: ...
+    def __lshift__(self, other: Union[int, StateExpr]) -> StateExpr: ...
+    def __rshift__(self, other: Union[int, StateExpr]) -> StateExpr: ...
+    def to_dict(self) -> Dict[str, Any]: ...
+
+
+class CallEffect:
+    symbol_name: str
+    arity: int
+    stdcall_pop_bytes: int
+    calling_conv: str
+    ret_bits: int
+    is_noreturn: bool
+    clobber_writable_image: bool
+    clobber_ranges: List[Tuple[int, int]]
+    preserved_regs: List[str]
+    def __init__(
+        self,
+        symbol_name: str,
+        arity: int = 4,
+        stdcall_pop_bytes: int = 0,
+        calling_conv: str = "auto",
+        ret_bits: int = 0,
+        is_noreturn: bool = False,
+        clobber_writable_image: bool = False,
+        clobber_ranges: Sequence[Tuple[int, int]] = (),
+        preserved_regs: Sequence[str] = (),
+    ) -> None: ...
+    def to_dict(self) -> Dict[str, Any]: ...
+
+
+class BasicBlock:
+    start_va: Final[int]
+    end_va: Final[int]
+    instructions: Final[List[Dict[str, Any]]]
+    successors: Final[List[int]]
+    has_indirect_branch: Final[bool]
+    is_return_block: Final[bool]
+
+
+class CFG:
+    entry_va: Final[int]
+    blocks: Final[Dict[int, BasicBlock]]
+    unresolved_indirect_blocks: Final[List[int]]
+    truncated: Final[bool]
+    reachable_leaders: Final[int]
+    def outline(self) -> Dict[str, Any]: ...
+
+
+class IRValue:
+    name: Final[str]
+    type: Final[str]
+    bitwidth: Final[int]
+    addrspace: Final[Optional[int]]
+    is_const: Final[bool]
+    const_int: Final[Optional[int]]
+    is_arg: Final[bool]
+    is_inst: Final[bool]
+    def_bb_index: Final[Optional[int]]
+    def_inst_index: Final[Optional[int]]
+
+
+class IRInstruction:
+    bb_index: Final[int]
+    inst_index: Final[int]
+    parent: Final[str]
+    name: Final[str]
+    opcode: Final[str]
+    type: Final[str]
+    bitwidth: Final[int]
+    addrspace: Final[Optional[int]]
+    va: Final[Optional[int]]
+    callee: Final[Optional[str]]
+    predicate: Final[Optional[str]]
+    flags: Final[Tuple[str, ...]]
+    num_uses: Final[int]
+    text: Final[str]
+    operands: Final[Tuple[IRValue, ...]]
+    ir_version: Final[Optional[int]]
+    def is_karyo_indirect_br(self) -> bool: ...
+
+
+class IRBasicBlock:
+    index: Final[int]
+    name: Final[str]
+    va: Final[Optional[int]]
+    preds: Final[Tuple[str, ...]]
+    succs: Final[Tuple[str, ...]]
+    insts: Final[Tuple[IRInstruction, ...]]
+    terminator: Final[Optional[IRInstruction]]
+
+
+class IRTransactionOp:
+    @staticmethod
+    def replace_const(bb_index: int, inst_index: int, value: int, erase: bool = True) -> IRTransactionOp: ...
+    @staticmethod
+    def fold_icmp(bb_index: int, inst_index: int, value: bool) -> IRTransactionOp: ...
+    @staticmethod
+    def replace_symbol_addr(
+        bb_index: int, inst_index: int, symbol_name: str, erase: bool = True
+    ) -> IRTransactionOp: ...
+    @staticmethod
+    def fold_branch(bb_index: int, inst_index: int, take_true: bool) -> IRTransactionOp: ...
+    @staticmethod
+    def redirect_branch(bb_index: int, inst_index: int, old_succ: str, new_succ: str) -> IRTransactionOp: ...
+    @staticmethod
+    def replace_indirect_br(
+        bb_index: int, inst_index: int, cases: Dict[int, str], default_block: str = ""
+    ) -> IRTransactionOp: ...
+    @staticmethod
+    def prune_switch_default(
+        bb_index: int, inst_index: int, fallback_case_val: Optional[int] = None
+    ) -> IRTransactionOp: ...
+    @staticmethod
+    def erase_if_dead(bb_index: int, inst_index: int) -> IRTransactionOp: ...
+
+
+class NativeSession:
     pass
 
-class OverlayHandle:
-    pass
 
-class ModuleHandle:
-    pass
-
-class SessionHandle:
-    pass
-
-class StateViewHandle:
-    pass
-
-def project_create(*args) -> object:
-    """Create Karyo project from PE binary."""
-
-def project_open(*args) -> object:
-    """Open existing Karyo workspace."""
-
-def project_from_raw_code(*args) -> object:
-    """Create project from raw x86/x64 machine code."""
-
-def project_info(*args) -> object:
-    """Get project metadata."""
-
-def project_sections(*args) -> object:
-    """List PE sections."""
-
-def project_imports(*args) -> object:
-    """List PE imports."""
-
-def project_exports(*args) -> object:
-    """List PE exports."""
-
-def project_pdata_entries(*args) -> object:
-    """List Win64 .pdata entries."""
-
-def project_functions(*args) -> object:
-    """List discovered functions."""
-
-def project_add_function(*args) -> object:
-    """Register a function VA in the workspace."""
-
-def project_triage(*args) -> object:
-    """Rank functions by obfuscation score."""
-
-def project_disasm(*args) -> object:
-    """Disassemble instructions at VA."""
-
-def project_show_disassembly(*args) -> object:
-    """Show formatted disassembly."""
-
-def project_build_cfg(*args) -> object:
-    """Build CFG for function."""
-
-def project_base_overlay(*args) -> object:
-    """Clone base OverlayMap."""
-
-def project_lift_function(*args) -> object:
-    """Lift function to LLVM IR."""
-
-def project_patch_binary(*args) -> object:
-    """Compile COFF objects, inject .karyo section, and patch PE binary."""
-
-def project_resolve_indirect_jumps(*args) -> object:
-    """Interleaved Z3 + LLVM indirect jump CFG recovery."""
-
-def project_emulate_function(*args) -> object:
-    """Run Unicorn concrete micro-emulation on function."""
-
-def project_differential_test_patched(*args) -> object:
-    """Run Unicorn differential execution comparing original vs patched PE."""
-
-def project_verify_by_emulation(*args) -> object:
-    """
-    Run relocated-PE Unicorn equivalence verification across custom InputCases.
-    """
-
-def overlay_create() -> object:
-    """Create empty OverlayMap."""
-
-def overlay_clone(*args) -> object:
-    """Clone OverlayMap."""
-
-def overlay_add_region(*args) -> object:
-    """Add memory region to OverlayMap."""
-
-def overlay_mark_const(*args) -> object:
-    """Mark existing VA range constant."""
-
-def overlay_mark_mutable(*args) -> object:
-    """Mark existing VA range mutable."""
-
-def overlay_mark_volatile(*args) -> object:
-    """Mark existing VA range volatile."""
-
-def overlay_read(*args) -> object:
-    """Read bytes from OverlayMap."""
-
-def overlay_read_const_uint(*args) -> object:
-    """Read constant integer from OverlayMap."""
-
-def overlay_is_constant(*args) -> object:
-    """Check if range is constant."""
-
-def overlay_find_bytes(*args) -> object:
-    """Scan overlay for byte pattern."""
-
-def overlay_find_pattern(*args) -> object:
-    """Scan overlay for wildcard hex pattern."""
-
-def module_ir_string(*args) -> object:
-    """Get LLVM IR text."""
-
-def module_bitcode(*args) -> object:
-    """Serialize LLVM module to bitcode."""
-
-def module_from_bitcode(*args) -> object:
-    """Restore LLVM module from bitcode."""
-
-def module_from_ir(*args) -> object:
-    """Parse LLVM module from textual IR."""
-
-def module_from_ir_like(*args) -> object:
-    """
-    Parse textual IR preserving arch, entry_va, and image_bounds from an existing module.
-    """
-
-def module_image_bounds(*args) -> object:
-    """Return (image_base, image_end) of LLVM module."""
-
-def module_external_call_targets(*args) -> object:
-    """Return sorted unique target VAs called by module functions."""
-
-def module_metrics(*args) -> object:
-    """Get IR complexity metrics."""
-
-def module_inspect_blocks(*args) -> object:
-    """
-    Structured read-only view of basic blocks, instructions, operands, and !karyo.va.
-    """
-
-def module_fold_load_const(*args) -> object:
-    """Fold an integer LoadInst to a ConstantInt and erase it."""
-
-def module_fold_table_load(*args) -> object:
-    """
-    Fold an indexed addrspace(1) table load into a constant addrspace(0) lookup table.
-    """
-
-def module_replace_uses_with_const(*args) -> object:
-    """Replace all uses of an integer instruction with a ConstantInt."""
-
-def module_erase_if_dead(*args) -> object:
-    """Erase a non-terminator instruction if it has no remaining uses."""
-
-def module_replace_indirect_br(*args) -> object:
-    """Replace an indirectbr or @karyo.jump_indirect with a SwitchInst."""
-
-def module_redirect_branch(*args) -> object:
-    """Redirect terminator successor edges old_succ -> new_succ safely."""
-
-def module_eval_boolean_cone(*args) -> object:
-    """Evaluate bounded {0, 1} boolean-domain cone over an IR instruction."""
-
-def module_dominates(*args) -> object:
-    """Return True if basic block bb_a dominates basic block bb_b."""
-
-def module_fold_icmp(*args) -> object:
-    """Fold an icmp instruction to a constant boolean and erase it."""
-
-def module_apply_transaction(*args) -> object:
-    """Apply a batch of IR mutation ops atomically with one verify."""
-
-def module_replace_symbol_addr(*args) -> object:
-    """Replace uses of an integer instruction with ptrtoint @<symbol_name>."""
-
-def module_fold_branch(*args) -> object:
-    """Fold a conditional branch to an unconditional branch with PHI cleanup."""
-
-def module_prune_switch_default(*args) -> object:
-    """
-    Redirect a switch default edge to a case block while preserving PHI multiplicity.
-    """
-
-def module_prune_covered_switches(*args) -> object:
-    """
-    Prune unreachable switch default edges whose boolean-domain cone is covered by cases.
-    """
-
-def module_canonicalize_constant_calls(*args) -> object:
-    """
-    Rewrite constant-folded inttoptr calls into named @sub_<va> calls and !karyo.extern_syms.
-    """
-
-def module_split_overlapping_allocas(*args) -> object:
-    """
-    Split overlapping i128/<2 x i64> loads and stores on non-escaping stack allocas into i64 pairs.
-    """
-
-def module_fold_overlay(*args) -> object:
-    """Fold constant OverlayMap loads."""
-
-def module_promote_stack(*args) -> object:
-    """Promote RSP/ESP stack memory accesses to addrspace(0) allocas."""
-
-def module_cleanup_partial_regs(*args) -> object:
-    """Simplify redundant partial-register bitmasks."""
-
-def module_find_dispatchers(*args) -> object:
-    """Find control-flow-flattening dispatchers in module."""
-
-def module_specialize_paths(*args) -> object:
-    """Specialize execution paths across flattened dispatchers."""
-
-def module_simplify_mba(*args) -> object:
-    """Simplify linear Mixed Boolean-Arithmetic identities."""
-
-def module_propagate_branch_conditions(*args) -> object:
-    """Lower switches on select trees and propagate dominating branch conditions."""
-
-def module_propagate_finite_sets(*args) -> object:
-    """Run bounded finite-set multi-constant lattice propagation."""
-
-def module_simplify_mba_cobra(*args) -> object:
-    """
-    Simplify linear, semilinear, polynomial, and mixed MBAs via Trail of Bits CoBRA.
-    """
-
-def cobra_simplify_expr(*args) -> object:
-    """
-    Simplify a standalone MBA expression string via Trail of Bits CoBRA + Z3.
-    """
-
-def module_fold_opaque_predicates(*args) -> object:
-    """Fold provably constant conditional branches via Z3."""
-
-def module_enumerate_indirect_targets(*args) -> object:
-    """Enumerate indirect jump targets via Z3."""
-
-def module_resolve_indirect_branches(*args) -> object:
-    """Convert resolved in-module indirect jumps into LLVM SwitchInst."""
-
-def module_promote_memory_arena(*args) -> object:
-    """Promote memory arena to alloca."""
-
-def module_cleanup_split_phis(*args) -> object:
-    """Cleanup split PHIs."""
-
-def module_localize_stack_frame(*args) -> object:
-    """Localize surviving synthetic stack addresses onto local addrspace(0) frame alloca."""
-
-def state_view_pc(*args) -> object:
-    """Read current instruction VA from StateView."""
-
-def state_view_read_reg(*args) -> object:
-    """Read register from StateView."""
-
-def state_view_read_mem(*args) -> object:
-    """Read memory from StateView."""
-
-def project_explore_concolic(*args) -> object:
-    """Run concolic exploration."""
-
-def project_resume_concolic(*args) -> object:
-    """Resume live concolic exploration."""
-
-def project_explore_concolic_batch(*args) -> object:
-    """Run shared-cache batch concolic exploration."""
-
-def z3_verify_equiv(*args) -> object:
-    """Fuzz-then-prove semantic equivalence between two LiftedModules."""
-
-def module_run_passes(*args) -> object:
-    """Run LLVM / Karyo pass pipeline."""
-
-def module_verify(*args) -> object:
-    """Verify LLVM module."""
-
-def module_emit_coff(*args) -> object:
-    """Emit Windows COFF .obj bytes."""
-
-def module_extern_symbols(*args) -> object:
-    """Get custom external symbol -> VA map from !karyo.extern_syms."""
-
-def ws_current_branch(*args) -> object:
-    """Get current branch."""
-
-def ws_head_commit(*args) -> object:
-    """Get HEAD commit ID."""
-
-def ws_branches(*args) -> object:
-    """List branches."""
-
-def ws_history(*args) -> object:
-    """Get commit history."""
-
-def ws_begin_experiment(*args) -> object:
-    """Begin experiment branch."""
-
-def ws_commit_experiment(*args) -> object:
-    """Commit experiment."""
-
-def ws_rollback_experiment(*args) -> object:
-    """Rollback experiment."""
-
-def ws_checkout(*args) -> object:
-    """Checkout ref."""
-
-def ws_save_ir(*args) -> object:
-    """Stage function IR in workspace."""
-
-def ws_load_ir(*args) -> object:
-    """Load function IR from workspace."""
-
-def ws_save_overlay(*args) -> object:
-    """Stage function overlay."""
-
-def ws_load_overlay(*args) -> object:
-    """Load function overlay."""
-
-def ws_diff_function(*args) -> object:
-    """Diff function metrics across refs."""
+class NativeConcolicReport:
+    module: Final[LiftedModule]
+    nodes_emitted: Final[int]
+    unique_nodes: Final[int]
+    unique_vstates: Final[int]
+    external_calls: Final[int]
+    vm_exits: Final[int]
+    merge_widens: Final[int]
+    fastfails: Final[int]
+    split_cap_hits: Final[int]
+    revisit_cap_hits: Final[int]
+    max_nodes_hits: Final[int]
+    vip_symbolized: Final[bool]
+    first_vip_lost_va: Final[int]
+    first_rsp_lost_va: Final[int]
+    places: Final[Tuple[ConcolicPlace, ...]]
+    edges: Final[Tuple[Tuple[int, int], ...]]
+    unresolved_sites: Final[Tuple[ConcolicUnresolvedSite, ...]]
+    jump_indirect_sites: Final[Tuple[JumpIndirectSiteInfo, ...]]
+    ret_sites: Final[Tuple[ConcolicRetSite, ...]]
+    resolved_indirect: Final[Dict[int, List[int]]]
+    session: Final[Optional[NativeSession]]
+
+
+class NativeIndirectResolveReport:
+    cfg: Final[CFG]
+    module: Final[LiftedModule]
+    resolved_edges: Final[Dict[int, List[int]]]
+    diagnostics: Final[Dict[int, Dict[str, Any]]]
+    iterations: Final[int]
+
+
+class OverlayMap:
+    def __init__(self) -> None: ...
+    def clone(self) -> OverlayMap: ...
+    def add_region(self, va: int, data: bytes, mutability: int = 0, label: str = "") -> None: ...
+    def mark_const(self, va: int, size: int, label: str = "const_mark") -> bool: ...
+    def mark_mutable(self, va: int, size: int, label: str = "mutable_mark") -> bool: ...
+    def mark_volatile(self, va: int, size: int, label: str = "volatile_mark") -> bool: ...
+    def read(self, va: int, size: int) -> Optional[bytes]: ...
+    def read_const_uint(self, va: int, width: int) -> Optional[int]: ...
+    def is_constant(self, va: int, size: int = 1) -> bool: ...
+    def find_bytes(
+        self,
+        pattern: bytes,
+        start_va: Optional[int] = None,
+        end_va: Optional[int] = None,
+        max_hits: int = 4096,
+    ) -> List[int]: ...
+    def find_pattern(
+        self,
+        pattern: str,
+        start_va: Optional[int] = None,
+        end_va: Optional[int] = None,
+        max_hits: int = 4096,
+    ) -> List[int]: ...
+
+
+class LiftedModule:
+    @staticmethod
+    def from_bitcode(bitcode: bytes, arch: str = "x86_64", entry_va: int = 0) -> LiftedModule: ...
+    @staticmethod
+    def from_ir(ir_text: str, arch: str = "x86_64", entry_va: int = 0) -> LiftedModule: ...
+    @staticmethod
+    def from_ir_like(orig: LiftedModule, ir_text: str) -> LiftedModule: ...
+    def ir_string(self) -> str: ...
+    def bitcode(self) -> bytes: ...
+    def image_bounds(self) -> Tuple[int, int]: ...
+    def external_call_targets(self) -> List[int]: ...
+    def metrics(self) -> IRMetrics: ...
+    def extern_symbols(self) -> Dict[str, int]: ...
+    def verify(self) -> Tuple[bool, str]: ...
+    def emit_coff(self) -> bytes: ...
+    def inspect_blocks(self, ir_version: Optional[int] = None) -> List[IRBasicBlock]: ...
+    def fold_load_const(self, bb_index: int, inst_index: int, value: int) -> bool: ...
+    def fold_table_load(
+        self,
+        bb_index: int,
+        inst_index: int,
+        base_va: int,
+        lo: int,
+        hi: int,
+        overlay: OverlayMap,
+        require_const: bool = False,
+    ) -> bool: ...
+    def replace_uses_with_const(
+        self, bb_index: int, inst_index: int, value: int, erase_if_unused: bool = True
+    ) -> bool: ...
+    def erase_if_dead(self, bb_index: int, inst_index: int) -> bool: ...
+    def replace_indirect_br(
+        self, bb_index: int, inst_index: int, cases: Dict[int, str], default_block: str = ""
+    ) -> bool: ...
+    def redirect_branch(self, bb_index: int, inst_index: int, old_succ: str, new_succ: str) -> bool: ...
+    def eval_boolean_cone(
+        self, bb_index: int, inst_index: int, strict_01: bool = True, max_leaves: int = 14
+    ) -> Optional[List[int]]: ...
+    def dominates(self, bb_a: str, bb_b: str) -> bool: ...
+    def fold_icmp(self, bb_index: int, inst_index: int, value: bool) -> bool: ...
+    def apply_transaction(self, ops: Sequence[IRTransactionOp]) -> int: ...
+    def replace_symbol_addr(
+        self, bb_index: int, inst_index: int, symbol_name: str, erase_if_unused: bool = True
+    ) -> bool: ...
+    def fold_branch(self, bb_index: int, inst_index: int, take_true: bool) -> bool: ...
+    def prune_switch_default(
+        self, bb_index: int, inst_index: int, fallback_case_val: Optional[int] = None
+    ) -> bool: ...
+    def prune_covered_switches(self) -> int: ...
+    def canonicalize_constant_calls(self, va_ranges: Optional[Sequence[Tuple[int, int]]] = None) -> int: ...
+    def split_overlapping_allocas(self) -> int: ...
+    def fold_overlay(self, overlay: OverlayMap) -> int: ...
+    def promote_stack(self) -> int: ...
+    def cleanup_partial_regs(self) -> int: ...
+    def find_dispatchers(self) -> List[DispatcherInfo]: ...
+    def specialize_paths(
+        self,
+        target_blocks: Optional[Sequence[str]] = None,
+        state_phis: Optional[Sequence[str]] = None,
+        max_hops: int = 24,
+        max_iters: int = 64,
+        overlay: Optional[OverlayMap] = None,
+    ) -> int: ...
+    def simplify_mba(self) -> int: ...
+    def propagate_branch_conditions(self) -> int: ...
+    def propagate_finite_sets(self) -> int: ...
+    def localize_stack_frame(self) -> int: ...
+    def simplify_mba_cobra(
+        self,
+        verify_z3: bool = True,
+        max_vars: int = 16,
+        min_ast_size: int = 3,
+        total_timeout_ms: int = 0,
+        max_exprs: int = 0,
+    ) -> int: ...
+    def fold_opaque_predicates(self, overlay: Optional[OverlayMap] = None, timeout_ms: int = 1000) -> int: ...
+    def enumerate_indirect_targets(
+        self, overlay: Optional[OverlayMap] = None, max_targets: int = 32, timeout_ms: int = 1500
+    ) -> List[Dict[str, Any]]: ...
+    def resolve_indirect_branches(
+        self, overlay: Optional[OverlayMap] = None, max_targets: int = 32, timeout_ms: int = 1500
+    ) -> int: ...
+    def promote_memory_arena(
+        self,
+        base_va: int,
+        size: int,
+        name: str = "karyo_arena",
+        zero_init: bool = False,
+        assume_isolated: bool = False,
+    ) -> int: ...
+    def cleanup_split_phis(self) -> int: ...
+    def run_passes(self, pipeline: str, overlay: Optional[OverlayMap] = None) -> IRMetrics: ...
+
+
+class Project:
+    arch: Final[str]
+    image_base: Final[int]
+    entry_point: Final[int]
+    security_cookie_va: Final[Optional[int]]
+    path: Final[str]
+    sha256: Final[str]
+    workspace_dir: Final[str]
+    sections: Final[List[Dict[str, Any]]]
+    imports: Final[List[Dict[str, Any]]]
+    exports: Final[List[Dict[str, Any]]]
+    pdata_entries: Final[List[PDataEntry]]
+    functions: Final[List[Dict[str, Any]]]
+    current_branch: Final[str]
+    head_commit: Final[str]
+    branches: Final[List[str]]
+    @staticmethod
+    def create(binary_path: str, workspace_dir: str, discover_functions: bool = True) -> Project: ...
+    @staticmethod
+    def open(workspace_dir: str) -> Project: ...
+    @staticmethod
+    def from_raw_code(
+        arch: str, image_base: int, code_va: int, code: bytes, workspace_dir: str
+    ) -> Project: ...
+    def add_function(self, va: int, name: str = "", size_hint: int = 0) -> Dict[str, Any]: ...
+    def triage(self, limit: int = 20) -> List[TriageEntry]: ...
+    def base_overlay(self) -> OverlayMap: ...
+    def disasm(self, va: int, max_insns: int = 64, overlay: Optional[OverlayMap] = None) -> List[Dict[str, Any]]: ...
+    def show_disassembly(
+        self,
+        va: int,
+        max_insns: int = 64,
+        cfg_mode: bool = False,
+        show_bytes: bool = True,
+        overlay: Optional[OverlayMap] = None,
+    ) -> str: ...
+    def build_cfg(
+        self,
+        va: int,
+        overlay: Optional[OverlayMap] = None,
+        extra_edges: Optional[Dict[int, List[int]]] = None,
+        max_blocks: int = 4096,
+    ) -> CFG: ...
+    def lift_function(
+        self,
+        va: int,
+        overlay: Optional[OverlayMap] = None,
+        eliminate_dead_flags: bool = True,
+        promote_registers: bool = True,
+        fold_overlay: bool = True,
+        raw_state_abi: bool = False,
+        opt_pipeline: str = ...,
+        extra_edges: Optional[Dict[int, List[int]]] = None,
+        max_blocks: int = 4096,
+    ) -> LiftedModule: ...
+    def resolve_indirect_jumps(
+        self,
+        va: int,
+        overlay: Optional[OverlayMap] = None,
+        opt_pipeline: str = ...,
+        max_iters: int = 4,
+        max_targets: int = 32,
+    ) -> NativeIndirectResolveReport: ...
+    def emulate_function(
+        self,
+        va: int,
+        overlay: Optional[OverlayMap] = None,
+        regs: Optional[Dict[str, int]] = None,
+        stop_va: Optional[int] = None,
+        max_insns: int = 100000,
+        snapshot_ranges: Optional[Sequence[Tuple[int, int]]] = None,
+        record_trace: bool = True,
+        stack_args: Optional[Sequence[int]] = None,
+        stub_iat: bool = False,
+        map_teb_peb: bool = True,
+        stack_base_override: Optional[int] = None,
+        watch_write_ranges: Optional[Sequence[Tuple[int, int]]] = None,
+        max_write_events: int = 4096,
+        stop_after_indirect_jumps: int = 0,
+        break_on_pcs: Optional[Sequence[int]] = None,
+        watch_pcs: Optional[Sequence[int]] = None,
+        max_bp_hits: int = 256,
+        capture_write_regs: bool = False,
+        input_case: Any = None,
+    ) -> EmulationResult: ...
+    def explore_concolic(
+        self, config: Any, overlay: Optional[OverlayMap] = None
+    ) -> NativeConcolicReport: ...
+    def resume_concolic(
+        self,
+        session: NativeSession,
+        config: Any = None,
+        resume_module: Optional[LiftedModule] = None,
+        site_targets: Optional[Dict[Any, Sequence[int]]] = None,
+        prune_dead_sites: Optional[Iterable[int]] = None,
+        overlay: Optional[OverlayMap] = None,
+    ) -> NativeConcolicReport: ...
+    def explore_concolic_batch(
+        self, configs: Sequence[Any], overlay: Optional[OverlayMap] = None
+    ) -> List[NativeConcolicReport]: ...
+    def differential_test_patched(
+        self, va: int, patched_path: str, num_vectors: int = 24
+    ) -> DifferentialTestResult: ...
+    def verify_by_emulation(
+        self,
+        va: int,
+        cases: Optional[Sequence[Any]] = None,
+        candidate_module: Optional[LiftedModule] = None,
+        patched_path: str = "",
+        use_raw_state_shim: bool = False,
+        stub_iat: bool = True,
+        max_insns: int = 100000,
+        overlay: Optional[OverlayMap] = None,
+    ) -> DifferentialTestResult: ...
+    def patch_binary(
+        self,
+        output_path: str,
+        function_vas: Sequence[int],
+        use_raw_state_shim: bool = False,
+        wipe_ranges: Optional[Sequence[Tuple[int, int]]] = None,
+        extra_symbols: Optional[Dict[str, int]] = None,
+        add_imports: Optional[Dict[str, Sequence[str]]] = None,
+        raw_patches: Optional[Sequence[Tuple[int, bytes]]] = None,
+        import_rewrites: Optional[Dict[int, str]] = None,
+    ) -> PatchReport: ...
+    def history(self, limit: int = 50) -> List[Dict[str, Any]]: ...
+    def begin_experiment(self, name: str) -> str: ...
+    def commit_experiment(self, message: str = "", metrics_json: str = "{}") -> str: ...
+    def rollback_experiment(self) -> None: ...
+    def checkout(self, ref: str) -> None: ...
+    def save_ir(self, va: int, module: LiftedModule) -> None: ...
+    def load_ir(self, va: int, ref: str = "") -> Optional[LiftedModule]: ...
+    def save_overlay(self, va: int, overlay: OverlayMap) -> None: ...
+    def load_overlay(self, va: int, ref: str = "") -> Optional[OverlayMap]: ...
+    def diff_function(self, va: int, from_ref: str = "HEAD", to_ref: str = "") -> ExperimentDiff: ...
+
+
+def cobra_simplify_expr(
+    expr: str,
+    bitwidth: int = 64,
+    verify_z3: bool = True,
+    max_vars: int = 16,
+    z3_timeout_ms: int = 1500,
+) -> CoBRAResult: ...
+
+
+def z3_verify_equiv(
+    mod_a: LiftedModule,
+    mod_b: LiftedModule,
+    overlay: Optional[OverlayMap] = None,
+    fuzz_rounds: int = 64,
+    timeout_ms: int = 5000,
+    max_loop_iters: int = 4,
+) -> EquivProof: ...
