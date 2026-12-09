@@ -67,6 +67,7 @@ jobs:
 
       - name: Run Python lint, typecheck & test suite
         run: |
+          .githooks/karyo-guard check-tree
           ruff check python tests/python
           mypy python/karyo --ignore-missing-imports
           python3 -m compileall -q python tests/python
