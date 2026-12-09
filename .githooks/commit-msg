@@ -15,7 +15,7 @@ if ! grep -Fq "$MARKER" "$MSG_FILE"; then
 Commit rejected: missing required documentation check marker.
 
 Please check whether your changes affect any of:
-  - README.md
+  - README.md (if so, also update the simplified chinese readme)
   - docs/spec/SPEC.md
   - skills/karyo/SKILL.md
 
