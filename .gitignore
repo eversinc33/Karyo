@@ -27,6 +27,7 @@ examples/**/*.sys
 examples/**/*.exes
 examples/**/*.exe
 examples/**/*.o
+examples/vm-eac/
 build-asan/
 work/
 corpus-exe/
