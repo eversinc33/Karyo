@@ -524,6 +524,18 @@ def test_check_tree_rejects_promoted_structural_violations(tmp_path: Path) -> No
             'bool is_bb(const llvm::BasicBlock* BB) { return BB->getName().starts_with("bb_"); }\n',
             "block/function name scraping",
         ),
+        (
+            "bare_instcombine_var",
+            "src/concolic/foo.cpp",
+            'constexpr const char* kFastClonePasses = "function(sroa,instcombine,dce)";\n',
+            "bare instcombine in pass pipeline string",
+        ),
+        (
+            "bare_instcombine_parse",
+            "src/concolic/bar.cpp",
+            'void run(llvm::PassBuilder& pb, llvm::ModulePassManager& mpm) { (void)pb.parsePassPipeline(mpm, "instcombine"); }\n',
+            "bare instcombine in parsePassPipeline call",
+        ),
     ]
     for name, rel, body, expected_msg in cases:
         repo = _repo(tmp_path / name)

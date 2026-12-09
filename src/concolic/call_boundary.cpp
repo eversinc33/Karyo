@@ -308,7 +308,7 @@ void ExplorerSession::record_auto_bound_symbol(const CallEffect& eff, VA target)
 
 ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState& st, bool has_target, VA target,
                                                              bool is_call_or_jmp_out, CallEffect& out_eff, VA site_pc,
-                                                             bool record_auto_bound) {
+                                                             bool record_auto_bound, bool bypass_defer) {
   out_eff = CallEffect{};
   out_eff.arity = (arch_ == Arch::X86_64) ? 4 : 2;
 
@@ -352,6 +352,10 @@ ExplorerSession::TargetKind ExplorerSession::classify_target(const ConcolicState
     if (opts_.call_boundary.noreturn_vas.contains(target)) out_eff.is_noreturn = true;
     if (record_auto_bound) record_auto_bound_symbol(out_eff, target);
     return TargetKind::ExternalCall;
+  }
+
+  if (!bypass_defer && opts_.call_boundary.defer_vas.contains(target)) {
+    return TargetKind::Deferred;
   }
 
   if (opts_.call_boundary.auto_noop_security_cookie && target != entry_lo &&
@@ -1071,7 +1075,7 @@ void ExplorerSession::emit_open_indirect_switch(ExecStep& s, const SymVal& targe
 
 void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_sv, IndirectXferKind xfer_kind,
                                               const NodeKey& nk, llvm::IRBuilder<>& ir,
-                                              const std::optional<RetSiteMeta>& ret_meta) {
+                                              const std::optional<RetSiteMeta>& ret_meta, bool bypass_defer) {
   VA target = target_sv.cval ? target_sv.cval->getZExtValue() : 0;
   bool has_target = target_sv.cval.has_value();
 
@@ -1109,7 +1113,12 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
     }
   }
 
-  if (is_ret && has_target && target != opts_.sentinel_va && !s.st.call_stack.empty()) {
+  CallEffect eff;
+  TargetKind kind = classify_target(s.st, has_target, target, /*is_call_or_jmp_out=*/true, eff, site_pc,
+                                    /*record_auto_bound=*/true, bypass_defer);
+
+  if (is_ret && has_target && target != opts_.sentinel_va && kind != TargetKind::Deferred &&
+      kind != TargetKind::IndirectCall && !s.st.call_stack.empty()) {
     if (s.st.call_stack.back().ret_va == target) {
       s.st.call_stack.pop_back();
     } else {
@@ -1121,9 +1130,6 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
       }
     }
   }
-
-  CallEffect eff;
-  TargetKind kind = classify_target(s.st, has_target, target, /*is_call_or_jmp_out=*/true, eff, site_pc);
 
   switch (kind) {
     case TargetKind::SentinelExit: {
@@ -1157,6 +1163,17 @@ void ExplorerSession::handle_control_transfer(ExecStep& s, const SymVal& target_
         auto* ptr_op = llvm::dyn_cast<llvm::Instruction>(resolved_iat_load->getPointerOperand());
         resolved_iat_load->eraseFromParent();
         if (ptr_op && ptr_op->use_empty()) ptr_op->eraseFromParent();
+      }
+      break;
+    }
+    case TargetKind::Deferred: {
+      auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+      llvm::BasicBlock* jbb = ir.GetInsertBlock();
+      llvm::Value* deferred_tgt = llvm::ConstantInt::get(iptr_ty, target);
+      std::string bname = emit_open_jump_indirect_site(jbb, deferred_tgt, site_pc, xfer_kind, nk, s.st, "deferred",
+                                                       std::nullopt, s.cur_insn_next_va, ret_meta, nullptr, "", {}, ir);
+      if (is_ret && ret_meta) {
+        record_live_ret_site(nk, jbb, bname, site_pc, *ret_meta, "deferred", target);
       }
       break;
     }

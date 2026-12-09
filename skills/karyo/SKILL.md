@@ -127,13 +127,13 @@ with proj.experiment("custom_ir_pass") as exp:
 with proj.experiment("structured_ir_fold") as exp:
     ir = fn.lift(opt_pipeline=passes.CLEAN_LIFT_PIPELINE)
     print(ir.count_foldable(), ir.count_resolvable())  # applicability diagnostics before scanning
-    g = ir.graph()  # cached O(1) snapshot: g.block(name), g.inst_at(bb, idx), g.preds/succs, g.def_of(v), g.users_of(ins), g.sccs()
+    g = ir.graph()  # cached O(1) snapshot; methods: g.block(name), g.inst_at(bb, idx), g.site_inst(site_id), g.instructions(), g.preds/succs, g.def_of(v), g.users_of(ins), g.sccs()
     for bb in g.blocks:
         for ins in bb.insts:
-            # Typed fields: `ins.opcode`, `ins.type`, `ins.va` (!karyo.va), `ins.addrspace`,
-            # `ins.predicate` (`icmp`/`fcmp`), `ins.flags` (`nuw`, `nsw`, `exact`, `disjoint`, ...),
-            # `ins.operands` (`IRValue`, with arbitrary >64-bit `const_int` support)
-            # Predicates: `ins.is_karyo_indirect_br()` (matches both `indirectbr` and `@karyo.jump_indirect`)
+            # Properties (no parens): `ins.opcode`, `ins.type`, `ins.va` (!karyo.va), `ins.addrspace`,
+            # `ins.callee`, `ins.predicate` (`icmp`/`fcmp`), `ins.flags` (`nuw`, `nsw`, `exact`, ...),
+            # `ins.operands` (tuple of `IRValue`, where `v.const_int` / `v.name` / `v.is_const` are properties).
+            # Methods (with parens): `ins.is_karyo_indirect_br()`, `g.instructions()`, `g.site_inst(sid)`, `g.def_of(v)`.
             if ins.opcode == "load" and ins.addrspace == 1 and ins.bitwidth == 8:
                 # Safe SSA/addrspace-checked single-op verbs & graph queries (re-read `ir.blocks`/`ir.graph()` after mutating):
                 #   ir.image_bounds / ir.external_call_targets / ir.extern_symbols
@@ -143,7 +143,8 @@ with proj.experiment("structured_ir_fold") as exp:
                 #   ir.fold_table_load(ins, base_va=0x477C94, lo=0, hi=16, overlay=proj.overlay)
                 #   ir.fold_icmp(icmp_ins, True) / ir.fold_branch(br_ins, True)
                 #   ir.prune_switch_default(sw_ins) / ir.prune_covered_switches()
-                #   ir.canonicalize_constant_calls([(text_lo, vm_hi)]) / ir.replace_symbol_addr(call_ins, "__karyo_iat_ZwOpenKey")
+                #   ir.canonicalize_constant_calls([(text_lo, vm_hi)]) / ir.strip_dead_timing()
+                #   ir.replace_symbol_addr(call_ins, "__karyo_iat_ZwOpenKey")
                 #   ir.split_overlapping_allocas()
                 #   ir.replace_uses_with_const(ins, 0x41, erase=True) / ir.erase_if_dead(ins)
                 #   ir.replace_indirect_br(call_or_ibr, {0x401200: "bb_401200"})  # includes PHI fixup & self-loops
@@ -156,6 +157,27 @@ with proj.experiment("structured_ir_fold") as exp:
                 #       tx.fold_branch / tx.redirect_branch / tx.replace_indirect_br / tx.prune_switch_default / tx.erase_if_dead
                 pass
     exp.commit("Structured IR pass")
+
+# 3e. Default pattern: inspect open `@karyo.jump_indirect` sites via `ir.graph()` (never regex-scrape `ir.text`)
+# Remember: `g.instructions()`, `g.site_inst(sid)`, `g.def_of(v)`, and `ins.is_karyo_indirect_br()` are METHODS,
+# while `ins.operands`, `ins.opcode`, `ins.callee`, and `v.const_int` are PROPERTIES.
+g = dev.ir.graph()
+targets = {}
+for site in dev.jump_indirect_sites:
+    ins = g.site_inst(site.site_id)  # O(1) lookup of `@karyo.jump_indirect(tgt, insn_va, site_id)`
+    if ins is None or not ins.is_karyo_indirect_br():
+        continue
+    tgt_val = ins.operands[0]  # property: operands[0]=target, [1]=insn_va, [2]=site_id
+    if tgt_val.const_int is not None:  # property: constant integer or None
+        targets[site.site_id] = [tgt_val.const_int]
+    else:
+        def_ins = g.def_of(tgt_val)  # method: trace SSA def without parsing text
+        if def_ins is not None and def_ins.opcode == "select":
+            vals = [op.const_int for op in def_ins.operands[1:] if op.const_int is not None]
+            if vals:
+                targets[site.site_id] = vals
+if targets:
+    dev = dev.resume(site_targets=targets, overlay=ov)
 
 # 4. Trail of Bits CoBRA MBA Simplification (standalone expression OR lifted IR)
 mba = karyo.cobra_simplify(
@@ -245,6 +267,8 @@ with proj.experiment("concolic_devirt") as exp:
             auto_inline_max_insns=0,            # set e.g. 16 to auto-inline small leaf helper gadgets in external_ranges
             noop_vas=[chkstk_va],
             noreturn_vas=[],  # `int 29h` (__fastfail) is modeled as noreturn `@karyo.intrinsic.fastfail` automatically
+            defer_vas=[],     # pause exploration at these target VAs as open `@karyo.jump_indirect` (`target_kind="deferred"`), skipped by `finite_domain`/`use_z3` until resumed
+            callee_effects=proj.iat_callee_effects(arities={"VirtualAlloc": 4}),  # builds `__karyo_iat_<Name>` CallEffects for every IAT stub VA (`imp["stub_va"]`) + `jmp [iat]` thunk so `patch_binary` links cleanly
             auto_noop_security_cookie=False,       # opt-in (default False for soundness): treat PE Load Config __security_check_cookie as NoopHelper
             speculative_indirect_tail_calls=False, # opt-in (default False for soundness): promote non-call indirect jumps with return address on stack to indirect tail-calls
             site_effects={},  # `{call_insn_va: CallEffect(...)}` for per-site indirect calls (`call reg` / `call [mem]`)
@@ -282,8 +306,13 @@ with proj.experiment("concolic_devirt") as exp:
    - `vm_exits` is derived in `build_report()` from live reachable function exits (`ReturnInst`s reached via `CPUI_RETURN` popping `ConcolicOptions.sentinel_va` = `0x500000FFFF` at `[stack_top]` = `[0x500000100000]`, via `force_succ` / `resume(site_targets={sid: [sentinel_va]})` reaching `sentinel_va`, or via post-opt folding of an indirect exit target to `sentinel_va`), reconciled 1:1 with `dev.ret_sites` (`ConcolicRetSite`) and open `dev.jump_indirect_sites`.
    - Unknown/symbolic `[RSP]` returns (`CPUI_RETURN`) fail closed instead of fabricating exits: they emit `@karyo.jump_indirect(i64 %ret_val, i64 <ret_insn_va>, i64 <site_id>)` with `xfer_kind == "ret"` alongside a diagnostic `ConcolicRetSite(outcome="symbolic_indirect")` without incrementing `vm_exits`. Resolving such a site to `[sentinel_va]` via `resume(...)` promotes it to `vm_exits` and reconciles `ret_sites` and x86 stdcall pop inference (`stack_top_delta`). If `dev.vm_exits == 0` after reaching a `VMEXIT` stub, inspect remaining `jump_indirect_sites` and `ret_sites` (common causes: an inlined callee missing from `custom_call_fn`, mismatched frame adjustment leaving `RSP != stack_top`, or an encrypted return address on the stack).
 3. **Pass Budgeting on Large Multi-Round Modules & Offline `.zst` Iteration:**
-   - Do **not** run heavy Z3/SMT passes (`cobra_mba`, `z3_opaque_pred`, `z3_indirect_br`) uncapped inside every intermediate `res.resume()` round once IR grows past a few thousand lines—use bounded `<key=val>` parameters (e.g. `cobra_mba<total_timeout_ms=5000;max_exprs=200>`, `z3_opaque_pred<timeout_ms=500>`) or run fast algebraic/scalar passes (`scalarizer`, `sroa`, `early-cse`, `gvn`, `instcombine<max-iterations=4>`, `cleanup_split_phis`, `partial_reg_cleanup`, `mba_simplify`, `branch_cond_prop`, `finite_set_prop`) inside the discovery loop, and run `cobra_mba` / Z3 cone passes once after CFG convergence.
+   - Do **not** run heavy Z3/SMT passes (`cobra_mba`, `z3_opaque_pred`, `z3_indirect_br`) uncapped inside every intermediate `res.resume()` round once IR grows past a few thousand lines—use bounded `<key=val>` parameters (e.g. `cobra_mba<total_timeout_ms=5000;max_exprs=200>`, `z3_opaque_pred<timeout_ms=500>`) or run fast algebraic/scalar passes (`scalarizer`, `sroa`, `early-cse`, `gvn`, `instcombine<max-iterations=4>`, `cleanup_split_phis`, `partial_reg_cleanup`, `mba_simplify`, `branch_cond_prop`, `finite_set_prop`, `strip_dead_timing`) inside the discovery loop, and run `cobra_mba` / Z3 cone passes once after CFG convergence.
    - Workspace snapshots live in `<workspace>.karyo/objects/*.zst` (zstd-compressed LLVM bitcode). When debugging a custom pass on round $N$, test it directly in `<1s` against the saved `.zst` bitcode (`karyo.module_from_bitcode` or `llvm-dis-19` / `opt-19 -passes=verify`) instead of re-running rounds $0 \dots N-1$.
+4. **High-Impact Exploration Hygiene (`hash_regs_in_ranges`, `iat_callee_effects`, `defer_vas`, & `mark_volatile`):**
+   - **Never include `.rdata`/`.data` in `NodeKeySpec.hash_regs_in_ranges`:** Restrict `hash_regs_in_ranges` strictly to executable VM/dispatcher code ranges (and the stack range if needed). Hashing data-section pointers causes loop cursors and string pointers to fragment `NodeKey` state into thousands of redundant nodes.
+   - **Prefer C++ `callee_effects` over Python `custom_call_fn`:** Seed `callee_effects=proj.iat_callee_effects(...)` (which covers both PE IAT synthetic `stub_va`s and `jmp [iat_slot]` thunks with `__karyo_iat_<Name>` symbols so `patch_binary` links cleanly to the PE IAT) plus any static native helpers, keeping `custom_call_fn` only for truly state-dependent decisions to avoid per-transfer Python GIL overhead.
+   - **Use `CallBoundarySpec.defer_vas` for staged/recursive exploration:** Add target VAs to `defer_vas` to pause exploration cleanly at those entries (`target_kind == "deferred"`) without inlining, synthesizing an external call, or auto-expanding in `finite_domain` / `use_z3`; resume a single site later with `dev.resume(site_targets={site.site_id: [va]})` or un-defer globally by removing `va` from `defer_vas` on `dev.resume(config=cfg)`.
+   - **Mark dumped runtime globals volatile:** When seeding a runtime memory dump of `.data`/`.bss` into `OverlayMap`, call `ov.mark_volatile(va, size)` on runtime-mutable flags/globals (e.g. lazy-init booleans, heap pointers) so `OverlayFold` never bakes one dump's snapshot value as an eternal constant.
 
 ```python
 # 4. Verify via relocated-PE emulation (checks `rax`/`eax`, `rsp`/`esp`, callee-saved regs/DF, auto-marshaled buffer payloads, `compare_regs`, and `compare_mem`; works on both PE-backed and `from_raw_code` projects)
@@ -329,6 +358,7 @@ proj.patch_binary("sample_deobf.exe", functions=[fn_custom], use_raw_state_shim=
 - `passes.PruneDeadClobberRanges` (`"prune_dead_clobber_ranges"`): Erases `@karyo.intrinsic.clobber_range` barriers on non-escaping static allocas when no load overlaps the barrier range.
 - `passes.PruneCoveredSwitches` (`"prune_covered_switches"` / `ir.prune_covered_switches()`): Prunes unreachable default edges from all provably covered switches.
 - `passes.CanonicalizeConstantCalls` (`"canonicalize_constant_calls"` / `ir.canonicalize_constant_calls()`): Rewrites constant-folded `call inttoptr (<VA> to ptr)` calls into named `@sub_<va>` calls and records them in `!karyo.extern_syms`.
+- `passes.StripDeadTiming` (`"strip_dead_timing"` / `ir.strip_dead_timing()`): Explicit opt-in pass that erases unused `@karyo.x86.rdtsc`, `@karyo.x86.rdtscp`, and `@karyo.x86.cpuid` calls (including dead `extractvalue` projections) while preserving all live timing/CPUID calls intact so LLVM GVN never CSEs distinct timestamps.
 - `passes.PartialRegCleanup` (`"partial_reg_cleanup"`): Simplifies redundant `AL`/`AX`/`EAX` partial-register bitmasks.
 - `ir.find_dispatchers()` & `passes.PathSpecialize` (`"path_specialize<max_hops=N;max_iters=N>"` / `ir.specialize_paths(target_blocks=..., state_phis=..., max_hops=24, max_iters=64)`): Composable CFF inspection & path-specialization primitives. `find_dispatchers()` returns `DispatcherInfo` hubs (`block_name`, `pred_count`, `succ_count`, `resolvable_preds`, `has_switch`, `state_phis`), and `specialize_paths()` evaluates bounded arithmetic/`select` trees and clones upstream merge blocks to wire predecessors directly to target blocks while preserving SSA dominance.
 - `passes.MBASimplify` (`"mba_simplify"` / `ir.simplify_mba()`): CFG-preserving algebraic peepholes collapsing linear, disjoint-OR/XOR, odd-affine modular-inverse, consecutive-product parity (`(x * ~x) & 1`, `(x * (x ± 1)) & 1`), boolean-lerp, same-condition `select` pair, and two's-complement masked Mixed Boolean-Arithmetic identities that stock LLVM `-O2`/`-O3` miss.

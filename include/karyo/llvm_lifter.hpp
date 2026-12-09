@@ -132,7 +132,7 @@ class LiftedModule {
   static std::unique_ptr<LiftedModule> from_ir(const std::string& ir_text, Arch arch, VA entry_va = 0);
 
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
-  /// Also recognizes the 18 Karyo helper passes registered in `include/karyo/llvm_passes.hpp`
+  /// Also recognizes the 20 Karyo helper passes registered in `include/karyo/llvm_passes.hpp`
   /// (with optional `<key=val;...>` parameters on supported passes):
   ///   "overlay_fold", "stack_promote", "partial_reg_cleanup",
   ///   "path_specialize<max_hops=N;max_iters=N>", "mba_simplify", "branch_cond_prop",
@@ -141,7 +141,7 @@ class LiftedModule {
   ///   "z3_opaque_pred<timeout_ms=N>", "z3_indirect_br<max_targets=N;timeout_ms=N>",
   ///   "cleanup_split_phis", "forward_alloca_loads", "dead_alloca_stores", "dead_alloca",
   ///   "localize_stack_frame", "scalarize_allocas<max_bytes=N>", "prune_dead_clobber_ranges",
-  ///   "prune_covered_switches", "canonicalize_constant_calls".
+  ///   "prune_covered_switches", "canonicalize_constant_calls", "strip_dead_timing".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
 
   IRMetrics metrics() const;

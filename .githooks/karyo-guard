@@ -454,6 +454,7 @@ def check_tree(root_arg: str | None = None) -> int:
                         f"{rel}: KARYO-ALLOW count {count} exceeds ratchet baseline {allowed}"
                     )
                 prev_code = ""
+                pwin: deque[tuple[bool, bool]] = deque(maxlen=5)
                 for lineno, ln in enumerate(lines, 1):
                     code = strip_cpp_comments(ln)
                     if rel not in EVAL_SWITCH_OWNERS and IR_EVAL_SWITCH_CASE.search(code):
@@ -484,6 +485,20 @@ def check_tree(root_arg: str | None = None) -> int:
                         failures.append(
                             f"{rel}:{lineno}: block/function name scraping; use !karyo.va metadata or explicit symbol metadata"
                         )
+                    if rel.startswith("src/") and rel != "src/llvm_passes.cpp":
+                        has_bare_lit = has_bare_instcombine_pipeline_literal(code)
+                        has_parse_now = bool(PARSE_PASS_PIPELINE.search(code))
+                        if has_bare_lit and PIPELINE_VAR_ASSIGN.search(code) and "run_passes(" not in code:
+                            failures.append(
+                                f"{rel}:{lineno}: bare instcombine in pass pipeline string; use instcombine<max-iterations=4>"
+                            )
+                        if (has_parse_now and any(prev_bare for _, prev_bare in pwin)) or (
+                            has_bare_lit and any(prev_parse for prev_parse, _ in pwin)
+                        ) or (has_parse_now and has_bare_lit):
+                            failures.append(
+                                f"{rel}:{lineno}: bare instcombine in parsePassPipeline call; use instcombine<max-iterations=4>"
+                            )
+                        pwin.append((has_parse_now, has_bare_lit))
                     if code.strip():
                         prev_code = code
 

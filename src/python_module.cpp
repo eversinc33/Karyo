@@ -223,6 +223,15 @@ std::vector<std::pair<uint64_t, uint64_t>> parse_u64_pair_iter(nb::handle obj, c
   return out;
 }
 
+std::unordered_set<karyo::VA> parse_va_set(nb::handle obj, const char* what) {
+  std::unordered_set<karyo::VA> out;
+  if (!obj || obj.is_none()) return out;
+  for (nb::handle item : nb::iter(obj)) {
+    out.insert(py_to_va(item, what));
+  }
+  return out;
+}
+
 std::map<std::string, uint64_t> parse_reg_map(nb::handle obj) {
   std::map<std::string, uint64_t> out;
   if (!obj || obj.is_none()) return out;
@@ -556,8 +565,9 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   opts.call_boundary.external_ranges =
       parse_u64_pair_iter(cb.attr("external_ranges"), "external_ranges entries must be (int, int)");
   opts.call_boundary.auto_inline_max_insns = nb::cast<uint32_t>(cb.attr("auto_inline_max_insns"));
-  opts.call_boundary.noop_vas = nb::cast<std::unordered_set<karyo::VA>>(cb.attr("noop_vas"));
-  opts.call_boundary.noreturn_vas = nb::cast<std::unordered_set<karyo::VA>>(cb.attr("noreturn_vas"));
+  opts.call_boundary.noop_vas = parse_va_set(cb.attr("noop_vas"), "noop_vas entries must be int");
+  opts.call_boundary.noreturn_vas = parse_va_set(cb.attr("noreturn_vas"), "noreturn_vas entries must be int");
+  opts.call_boundary.defer_vas = parse_va_set(cb.attr("defer_vas"), "defer_vas entries must be int");
   for (auto [k, v] : nb::cast<nb::dict>(cb.attr("callee_effects"))) {
     opts.call_boundary.callee_effects[py_to_va(k, "callee_effects keys must be int")] = parse_call_effect_py(v);
   }
@@ -1624,6 +1634,7 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("assume_isolated") = false)
       .def("cleanup_split_phis",
            [](karyo::LiftedModule& mod) { return karyo::passes::cleanup_split_phis(mod.module()); })
+      .def("strip_dead_timing", [](karyo::LiftedModule& mod) { return karyo::passes::strip_dead_timing(mod.module()); })
       .def(
           "run_passes",
           [](karyo::LiftedModule& mod, const std::string& pipe, const karyo::OverlayMap* ov) {
@@ -1685,12 +1696,16 @@ NB_MODULE(_karyo_native, m) {
       .def_prop_ro("imports",
                    [](const karyo::Project& p) {
                      nb::list out;
-                     for (const auto& imp : p.image().imports()) {
+                     const auto& imps = p.image().imports();
+                     for (size_t i = 0; i < imps.size(); ++i) {
+                       const auto& imp = imps[i];
                        nb::dict d;
                        d["dll"] = py_str_lossy(imp.dll);
                        d["name"] = py_str_lossy(imp.name);
                        d["ordinal"] = imp.ordinal;
                        d["iat_va"] = imp.iat_va;
+                       d["stub_va"] =
+                           karyo::PEImage::kSyntheticImportBase + i * karyo::PEImage::kSyntheticImportStride;
                        out.append(std::move(d));
                      }
                      return out;
@@ -1895,6 +1910,23 @@ NB_MODULE(_karyo_native, m) {
           },
           nb::arg("session"), nb::arg("config") = nb::none(), nb::arg("resume_module").none() = nullptr,
           nb::arg("site_targets") = nb::none(), nb::arg("prune_dead_sites") = std::nullopt,
+          nb::arg("overlay").none() = nullptr)
+      .def(
+          "iat_callee_effects",
+          [](const karyo::Project& p, nb::object arities_obj, nb::object scan_thunk_ranges_obj, bool scan_thunks,
+             const karyo::OverlayMap* ov) {
+            std::unordered_map<std::string, int> arities;
+            if (!arities_obj.is_none()) {
+              for (auto [k, v] : nb::cast<nb::dict>(arities_obj)) {
+                arities[cast_or_type_error<std::string>(k, "arities keys must be str")] =
+                    cast_or_type_error<int>(v, "arities values must be int");
+              }
+            }
+            auto ranges = parse_u64_pair_iter(scan_thunk_ranges_obj, "scan_thunk_ranges entries must be (int, int)");
+            nb::gil_scoped_release rel;
+            return p.iat_callee_effects(arities, ranges, scan_thunks, ov);
+          },
+          nb::arg("arities") = nb::none(), nb::arg("scan_thunk_ranges") = nb::none(), nb::arg("scan_thunks") = true,
           nb::arg("overlay").none() = nullptr)
       .def(
           "explore_concolic_batch",

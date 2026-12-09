@@ -238,11 +238,25 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
 
   // Stage 2: Exact Z3 Bitvector & Array Equivalence Proof
   try {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max<uint32_t>(1u, opts.timeout_ms));
     z3::context ctx;
     Z3Translator translator(ctx, arch, opts.overlay);
 
-    SymFunctionResult sa = translator.translate(*fa, opts.max_loop_iters, raw_abi ? nullptr : &arg_keys);
-    SymFunctionResult sb = translator.translate(*fb, opts.max_loop_iters, raw_abi ? nullptr : &arg_keys);
+    SymFunctionResult sa = translator.translate(*fa, opts.max_loop_iters, raw_abi ? nullptr : &arg_keys, deadline);
+    if (sa.timed_out) {
+      result.status = EquivStatus::Unknown;
+      result.equivalent = false;
+      result.reason = "Z3 translation timed out";
+      return result;
+    }
+    SymFunctionResult sb = translator.translate(*fb, opts.max_loop_iters, raw_abi ? nullptr : &arg_keys, deadline);
+    if (sb.timed_out) {
+      result.status = EquivStatus::Unknown;
+      result.equivalent = false;
+      result.reason = "Z3 translation timed out";
+      return result;
+    }
 
     if (!sa.sound || !sb.sound) {
       result.status = EquivStatus::Unknown;
@@ -252,10 +266,32 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
       return result;
     }
 
-    z3::solver solver = make_equiv_solver(ctx, opts.timeout_ms);
+    uint32_t rem_ms = remaining_budget_ms(deadline);
+    if (rem_ms == 0) {
+      result.status = EquivStatus::Unknown;
+      result.equivalent = false;
+      result.reason = "Z3 solver returned unknown / timed out";
+      return result;
+    }
+    z3::solver solver = make_equiv_solver(ctx, rem_ms);
     translator.add_init_constraints(solver);
 
+    auto refresh_solver_timeout = [&]() -> bool {
+      uint32_t r = remaining_budget_ms(deadline);
+      if (r == 0) return false;
+      z3::params p(ctx);
+      p.set("timeout", r);
+      solver.set(p);
+      return true;
+    };
+
     if (!sa.truncated.is_false() || !sb.truncated.is_false()) {
+      if (!refresh_solver_timeout()) {
+        result.status = EquivStatus::Unknown;
+        result.equivalent = false;
+        result.reason = "Z3 solver returned unknown / timed out";
+        return result;
+      }
       solver.push();
       solver.add(sa.truncated || sb.truncated);
       auto tres = solver.check();
@@ -269,6 +305,12 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
     }
 
     if (!sa.ub_triggered.is_false() || !sb.ub_triggered.is_false()) {
+      if (!refresh_solver_timeout()) {
+        result.status = EquivStatus::Unknown;
+        result.equivalent = false;
+        result.reason = "Z3 solver returned unknown / timed out";
+        return result;
+      }
       solver.push();
       solver.add(sa.ub_triggered || sb.ub_triggered);
       auto ub_res = solver.check();
@@ -326,6 +368,13 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
     }
 
     solver.add(diff_cond);
+
+    if (!refresh_solver_timeout()) {
+      result.status = EquivStatus::Unknown;
+      result.equivalent = false;
+      result.reason = "Z3 solver returned unknown / timed out";
+      return result;
+    }
 
     switch (solver.check()) {
       case z3::unsat:

@@ -341,4 +341,65 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
   return count;
 }
 
+uint32_t strip_dead_timing(llvm::Module& mod) {
+  auto is_timing_or_cpuid = [](llvm::Function* callee) -> bool {
+    if (!callee) return false;
+    const auto k = intrinsics::classify(callee->getName());
+    return k == intrinsics::Kind::X86Rdtsc || k == intrinsics::Kind::X86Rdtscp || k == intrinsics::Kind::X86Cpuid;
+  };
+
+  uint32_t erased = 0;
+  std::vector<llvm::Function*> touched_decls;
+  llvm::DenseSet<llvm::Function*> seen_decls;
+
+  for (llvm::Function& F : mod) {
+    if (F.isDeclaration()) continue;
+    for (llvm::BasicBlock& BB : F) {
+      std::vector<llvm::CallInst*> dead_calls;
+      for (llvm::Instruction& I : BB) {
+        auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
+        if (!ci) continue;
+        llvm::Function* callee = ci->getCalledFunction();
+        if (!is_timing_or_cpuid(callee)) continue;
+
+        bool all_uses_dead = true;
+        for (llvm::User* u : ci->users()) {
+          auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(u);
+          if (!ev || !ev->use_empty()) {
+            all_uses_dead = false;
+            break;
+          }
+        }
+        if (all_uses_dead) {
+          dead_calls.push_back(ci);
+          if (seen_decls.insert(callee).second) {
+            touched_decls.push_back(callee);
+          }
+        }
+      }
+
+      for (llvm::CallInst* ci : dead_calls) {
+        llvm::SmallVector<llvm::Instruction*, 4> dead_extracts;
+        for (llvm::User* u : ci->users()) {
+          if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(u)) {
+            dead_extracts.push_back(ev);
+          }
+        }
+        for (llvm::Instruction* ev : dead_extracts) {
+          ev->eraseFromParent();
+        }
+        ci->eraseFromParent();
+        ++erased;
+      }
+    }
+  }
+
+  for (llvm::Function* decl : touched_decls) {
+    if (decl->isDeclaration() && decl->use_empty()) {
+      decl->eraseFromParent();
+    }
+  }
+  return erased;
+}
+
 }  // namespace karyo::passes

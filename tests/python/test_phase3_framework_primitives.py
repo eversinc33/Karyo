@@ -773,3 +773,176 @@ define i64 @sub_140001000() {
         proj.explore_concolic(cfg_sysexit)
 
 
+def test_iat_callee_effects_pe64_and_pe32_thunks_and_patch_linking(tmp_path: Path) -> None:
+    """Project.iat_callee_effects covers synthetic stub_vas and Zydis-verified jmp [iat] thunks on PE64 & PE32."""
+    # --- PE64 ---
+    text64 = bytearray(b"\xCC" * 0x200)
+    base_pe64 = tmp_path / "iat_base64.exe"
+    base_pe64.write_bytes(build_pe64_three_sections(bytes(text64), b"\x00" * 64, b"\x00" * 0x100))
+    p0 = karyo.create(base_pe64, tmp_path / "ws_iat_b64", discover_functions=False)
+    pe64_with_iat = tmp_path / "iat_with_imports64.exe"
+    p0.patch_binary(
+        pe64_with_iat,
+        functions=[],
+        add_imports={"KERNEL32.dll": ["VirtualAlloc", "ExitProcess"]},
+    )
+
+    p1 = karyo.create(pe64_with_iat, tmp_path / "ws_iat_p64", discover_functions=False)
+    imps = {imp["name"]: imp for imp in p1.imports}
+    assert "VirtualAlloc" in imps and "ExitProcess" in imps
+    assert imps["VirtualAlloc"]["stub_va"] != 0
+    assert imps["ExitProcess"]["stub_va"] != imps["VirtualAlloc"]["stub_va"]
+
+    # Place a PE64 `jmp qword ptr [rip + disp32]` thunk at 0x140001080 -> VirtualAlloc IAT slot
+    # and a caller function at 0x140001000: sub rsp, 0x28; call 0x140001080; add rsp, 0x28; ret.
+    thunk_va = 0x140001080
+    va_iat = imps["VirtualAlloc"]["iat_va"]
+    disp32 = va_iat - (thunk_va + 6)
+    thunk_bytes = b"\xFF\x25" + struct.pack("<i", disp32)
+    caller_bytes = b"\x48\x83\xEC\x28\xE8" + struct.pack("<i", thunk_va - (0x140001000 + 9)) + b"\x48\x83\xC4\x28\xC3"
+
+    ov64 = p1.overlay
+    ov64.add_const(0x140001000, caller_bytes, label="caller64")
+    ov64.add_const(thunk_va, thunk_bytes, label="iat_thunk64")
+
+    effects64 = p1.iat_callee_effects(arities={"VirtualAlloc": 4}, overlay=ov64)
+    assert imps["VirtualAlloc"]["stub_va"] in effects64
+    assert thunk_va in effects64
+    assert effects64[thunk_va].symbol_name == "__karyo_iat_VirtualAlloc"
+    assert effects64[thunk_va].arity == 4
+    assert effects64[imps["ExitProcess"]["stub_va"]].is_noreturn is True
+
+    # Explore caller using `callee_effects=effects64`, commit IR, and link via `patch_binary`!
+    cfg64 = ConcolicConfig(
+        entry_va=0x140001000,
+        func_name="call_valloc_thunk",
+        num_args=4,
+        call_boundary=CallBoundarySpec(callee_effects=effects64),
+    )
+    res64 = p1.explore_concolic(cfg64, overlay=ov64)
+    assert res64.ir.verify()[0]
+    assert "@__karyo_iat_VirtualAlloc" in res64.ir.text
+    with p1.experiment("link_iat_thunk") as exp:
+        fn64 = p1.add_function(0x140001000, name="call_valloc_thunk")
+        fn64.replace_ir(res64.ir)
+        exp.commit("Linked IAT thunk call")
+    patched64 = tmp_path / "iat_patched64.exe"
+    rep64 = p1.patch_binary(patched64, functions=[0x140001000])
+    assert rep64.functions and patched64.is_file()
+
+    # --- PE32 ---
+    text32 = bytearray(b"\xCC" * 0x200)
+    base_pe32 = tmp_path / "iat_base32.exe"
+    base_pe32.write_bytes(_build_pe32_three_sections(bytes(text32), b"\x00" * 64, b"\x00" * 0x100))
+    p32_0 = karyo.create(base_pe32, tmp_path / "ws_iat_b32", discover_functions=False)
+    pe32_with_iat = tmp_path / "iat_with_imports32.exe"
+    p32_0.patch_binary(
+        pe32_with_iat,
+        functions=[],
+        add_imports={"KERNEL32.dll": ["VirtualAlloc", "ExitProcess"]},
+    )
+    p32 = karyo.create(pe32_with_iat, tmp_path / "ws_iat_p32", discover_functions=False)
+    imps32 = {imp["name"]: imp for imp in p32.imports}
+    thunk32_va = 0x401080
+    ov32 = p32.overlay
+    ov32.add_const(thunk32_va, b"\xFF\x25" + struct.pack("<I", imps32["VirtualAlloc"]["iat_va"]), label="iat_thunk32")
+
+    effects32 = p32.iat_callee_effects(overlay=ov32)
+    assert thunk32_va in effects32
+    assert effects32[thunk32_va].symbol_name == "__karyo_iat_VirtualAlloc"
+    assert effects32[thunk32_va].stdcall_pop_bytes == 16
+    assert effects32[imps32["ExitProcess"]["stub_va"]].is_noreturn is True
+
+
+def test_strip_dead_timing_defer_vas_and_graph_site_inst(tmp_path: Path) -> None:
+    """Tests ir.strip_dead_timing(), passes.StripDeadTiming, CallBoundarySpec.defer_vas, and IRGraph.site_inst()."""
+    # 1. strip_dead_timing via direct method and PassSpec
+    ir_txt = """
+declare i64 @karyo.x86.rdtsc()
+declare { i32, i32, i32, i32 } @karyo.x86.cpuid(i32, i32)
+
+define i64 @sub_140001000(i32 %x) {
+entry:
+  %dead = call i64 @karyo.x86.rdtsc()
+  %dc = call { i32, i32, i32, i32 } @karyo.x86.cpuid(i32 %x, i32 0)
+  %d0 = extractvalue { i32, i32, i32, i32 } %dc, 0
+  %live = call i64 @karyo.x86.rdtsc()
+  ret i64 %live
+}
+"""
+    ir1 = karyo.module_from_ir(ir_txt, arch="x86_64", entry_va=0x140001000)
+    assert ir1.strip_dead_timing() == 2
+    assert ir1.verify()[0]
+    assert "karyo.x86.cpuid" not in ir1.text
+    assert ir1.text.count("call i64 @karyo.x86.rdtsc()") == 1
+
+    ir2 = karyo.module_from_ir(ir_txt, arch="x86_64", entry_va=0x140001000)
+    ir2.run_passes([passes.StripDeadTiming])
+    assert ir2.verify()[0]
+    assert "karyo.x86.cpuid" not in ir2.text
+    assert ir2.text.count("call i64 @karyo.x86.rdtsc()") == 1
+
+    # 2. CallBoundarySpec.defer_vas + IRGraph.site_inst(site_id) + resume(site_targets=...)
+    text = bytearray(b"\xCC" * 0x100)
+    # 0x140001000: jmp 0x140001040 (EB 3E)
+    text[0x00:0x02] = b"\xEB\x3E"
+    # 0x140001040: mov eax, 77; ret
+    text[0x40:0x46] = b"\xB8\x4D\x00\x00\x00\xC3"
+    pe_path = tmp_path / "defer_site_inst.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 64, b"\x00" * 0x100))
+    proj = karyo.create(pe_path, tmp_path / "ws_defer_si", discover_functions=False)
+
+    cfg = ConcolicConfig(
+        entry_va=0x140001000,
+        call_boundary=CallBoundarySpec(defer_vas={0x140001040}),
+        indirect=ConcolicIndirectSpec(finite_domain=True, use_z3=True),
+    )
+    assert cfg.to_dict()["call_boundary"]["defer_vas"] == [0x140001040]
+    res1 = proj.explore_concolic(cfg)
+    assert res1.vm_exits == 0
+    assert len(res1.jump_indirect_sites) == 1
+    site = res1.jump_indirect_sites[0]
+    assert site.target_kind == "deferred"
+
+    g = res1.ir.graph()
+    ins = g.site_inst(site.site_id)
+    assert ins is not None
+    assert ins.is_karyo_indirect_br()
+    assert ins.operands[0].const_int == 0x140001040
+    assert ins.operands[2].const_int == site.site_id
+    assert g.site_inst(site.site_id + 999) is None
+
+    res2 = res1.resume(site_targets={site.site_id: [0x140001040]})
+    assert res2.vm_exits == 1
+    assert not res2.jump_indirect_sites
+    assert "ret i64 77" in res2.ir.text
+
+    # 3. Single-pass generator in CallBoundarySpec.defer_vas must survive explore_concolic -> resume()
+    text_gen = bytearray(b"\xCC" * 0x100)
+    # 0x140001000: test rcx, rcx; jz 0x140001010; jmp 0x140001040
+    text_gen[0x00:0x07] = b"\x48\x85\xC9\x74\x0B\xEB\x39"
+    # 0x140001010: jmp 0x140001060
+    text_gen[0x10:0x12] = b"\xEB\x4E"
+    text_gen[0x40:0x46] = b"\xB8\x0B\x00\x00\x00\xC3"
+    text_gen[0x60:0x66] = b"\xB8\x16\x00\x00\x00\xC3"
+    pe_gen = tmp_path / "defer_gen.exe"
+    pe_gen.write_bytes(build_pe64_three_sections(bytes(text_gen), b"\x00" * 64, b"\x00" * 0x100))
+    proj_gen = karyo.create(pe_gen, tmp_path / "ws_defer_gen", discover_functions=False)
+
+    cfg_gen = ConcolicConfig(
+        entry_va=0x140001000,
+        num_args=1,
+        call_boundary=CallBoundarySpec(defer_vas=(v for v in [0x140001040, 0x140001060])),
+    )
+    g_res1 = proj_gen.explore_concolic(cfg_gen)
+    assert len(g_res1.jump_indirect_sites) == 2
+    sid_40 = next(s.site_id for s in g_res1.jump_indirect_sites if s.insn_va == 0x140001005)
+    g_res2 = g_res1.resume(site_targets={sid_40: [0x140001040]})
+    assert g_res2.vm_exits == 1
+    assert len(g_res2.jump_indirect_sites) == 1
+    assert g_res2.jump_indirect_sites[0].target_kind == "deferred"
+    assert g_res2.jump_indirect_sites[0].insn_va == 0x140001010
+
+
+
+

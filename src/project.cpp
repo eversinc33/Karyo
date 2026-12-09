@@ -3,6 +3,7 @@
 #include <karyo/func_summary.hpp>
 #include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/win32_abi_db.hpp>
 #include <karyo/x86_reg_layout.hpp>
 
 #include <llvm/IR/Function.h>
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -536,6 +538,86 @@ DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<Emu
 
   return MicroEmulator::verify_by_emulation(*image_, va, *patched_img, va, effective_cases, ov_a ? &*ov_a : nullptr,
                                             ov_b ? &*ov_b : nullptr, stub_iat, max_insns);
+}
+
+std::unordered_map<VA, CallEffect> Project::iat_callee_effects(const std::unordered_map<std::string, int>& arities,
+                                                               const std::vector<std::pair<VA, VA>>& scan_thunk_ranges,
+                                                               bool scan_thunks, const OverlayMap* overlay) const {
+  std::unordered_map<VA, CallEffect> out;
+  std::unordered_map<VA, IATImportBinding> synth_imports;
+  std::unordered_map<VA, IATImportBinding> iat_imports;
+  populate_iat_bindings(*image_, synth_imports, iat_imports);
+  if (synth_imports.empty() && iat_imports.empty()) {
+    return out;
+  }
+
+  const Arch arch = image_->arch();
+  const uint32_t ptr_bits = arch_ptr_size(arch) * 8;
+
+  auto make_effect = [&](const IATImportBinding& binding) -> CallEffect {
+    CallEffect ce;
+    ce.symbol_name = std::string(intrinsics::kSymIatPrefix) + binding.name;
+    ce.arity = -1;
+    ce.stdcall_pop_bytes = binding.stdcall_bytes;
+    if (auto sig = lookup_win32_api(binding.name)) {
+      ce.arity = static_cast<int>(sig->num_args);
+      if (arch == Arch::X86 && ce.stdcall_pop_bytes == 0) {
+        ce.stdcall_pop_bytes = sig->x86_stdcall_pop_bytes();
+      }
+      if (sig->is_noreturn) {
+        ce.is_noreturn = true;
+      }
+    }
+    if (auto it = arities.find(binding.name); it != arities.end()) {
+      ce.arity = it->second;
+    } else if (!binding.dll.empty()) {
+      if (auto it2 = arities.find(binding.dll + "!" + binding.name); it2 != arities.end()) {
+        ce.arity = it2->second;
+      }
+    }
+    return ce;
+  };
+
+  for (const auto& [synth_va, binding] : synth_imports) {
+    out.emplace(synth_va, make_effect(binding));
+  }
+
+  if (scan_thunks && !iat_imports.empty()) {
+    const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
+    std::vector<std::pair<VA, VA>> ranges = scan_thunk_ranges;
+    if (ranges.empty()) {
+      for (const auto& sec : image_->sections()) {
+        if (!has_perm(sec.perm, MemPerm::Exec)) continue;
+        const uint64_t span = std::max<uint64_t>(sec.virtual_size, sec.raw_size);
+        if (span == 0) continue;
+        ranges.emplace_back(sec.va, sec.va + span);
+      }
+    }
+
+    const std::vector<uint8_t> kJmpIndirectLeadByte = {0xFF};
+    for (const auto& [lo, hi] : ranges) {
+      if (hi <= lo) continue;
+      auto hits = mem.find_bytes(kJmpIndirectLeadByte, lo, hi, std::numeric_limits<size_t>::max());
+      for (VA cand_va : hits) {
+        if (out.contains(cand_va)) continue;
+        auto ins = disasm_->decode_one(mem, cand_va);
+        if (!ins || !ins->is_branch || ins->is_conditional || ins->is_call || !ins->is_indirect ||
+            !ins->mem_target.has_value()) {
+          continue;
+        }
+        if (ins->operands.size() != 1) continue;
+        const auto& op = ins->operands[0];
+        if (op.type != "mem" || !op.index_reg.empty() || op.size_bits != ptr_bits) continue;
+        if (!op.segment.empty() && op.segment != "ds") continue;
+        if (!op.base_reg.empty() && op.base_reg != "rip" && op.base_reg != "eip") continue;
+        if (auto iit = iat_imports.find(*ins->mem_target); iit != iat_imports.end()) {
+          out.emplace(cand_va, make_effect(iit->second));
+        }
+      }
+    }
+  }
+
+  return out;
 }
 
 PatchReport Project::patch_binary(const std::string& output_pe_path, const std::vector<VA>& function_vas,

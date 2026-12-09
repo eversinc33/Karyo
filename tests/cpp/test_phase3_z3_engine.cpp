@@ -12,8 +12,10 @@
 #include <llvm/IR/Module.h>
 #include <z3++.h>
 
+#include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <sstream>
 #include <vector>
 
 TEST(Phase3Z3Test, VerifyEquivProvesMBAAndCatches64BitMagicCornerCase) {
@@ -3605,4 +3607,56 @@ attributes #0 = { "karyo.entry_func" }
     EXPECT_EQ(eq.status, karyo::EquivStatus::Proven);
     EXPECT_TRUE(eq.equivalent);
   }
+}
+
+TEST(Phase3Z3Test, EnumerateIndirectTargetsEnforcesSharedTranslationDeadline) {
+  // Build a deep symbolic loop chain that would spend many seconds building Z3 ASTs
+  // if `Z3Translator::translate()` ignored `timeout_ms`.
+  std::ostringstream oss;
+  oss << "declare void @karyo.jump_indirect(i64, i64, i64)\n";
+  oss << "define void @heavy_crc_like(i64 %x) {\n";
+  oss << "entry:\n  br label %loop0\n";
+  constexpr int kStages = 40;
+  for (int i = 0; i < kStages; ++i) {
+    oss << "loop" << i << ":\n";
+    if (i == 0) {
+      oss << "  %acc0 = phi i64 [ %x, %entry ], [ %next" << (kStages - 1) << ", %loop" << (kStages - 1) << " ]\n";
+      oss << "  %cnt0 = phi i64 [ 0, %entry ], [ %cnt_next, %loop" << (kStages - 1) << " ]\n";
+    }
+    const std::string prev = (i == 0) ? "%acc0" : ("%next" + std::to_string(i - 1));
+    oss << "  %m" << i << " = mul i64 " << prev << ", 6364136223846793005\n";
+    oss << "  %s" << i << " = lshr i64 %m" << i << ", 17\n";
+    oss << "  %x" << i << " = xor i64 %m" << i << ", %s" << i << "\n";
+    oss << "  %b" << i << " = and i64 %x" << i << ", 1\n";
+    oss << "  %c" << i << " = icmp eq i64 %b" << i << ", 0\n";
+    oss << "  br i1 %c" << i << ", label %t" << i << ", label %f" << i << "\n";
+    oss << "t" << i << ":\n  %vt" << i << " = xor i64 %x" << i << ", 3988292384\n  br label %j" << i << "\n";
+    oss << "f" << i << ":\n  %vf" << i << " = add i64 %x" << i << ", 1442695040888963407\n  br label %j" << i << "\n";
+    oss << "j" << i << ":\n";
+    oss << "  %next" << i << " = phi i64 [ %vt" << i << ", %t" << i << " ], [ %vf" << i << ", %f" << i << " ]\n";
+    if (i + 1 < kStages) {
+      oss << "  br label %loop" << (i + 1) << "\n";
+    } else {
+      oss << "  %cnt_next = add i64 %cnt0, 1\n";
+      oss << "  %done = icmp uge i64 %cnt_next, 32\n";
+      oss << "  br i1 %done, label %exit, label %loop0\n";
+    }
+  }
+  oss << "exit:\n";
+  oss << "  call void @karyo.jump_indirect(i64 %next" << (kStages - 1) << ", i64 5368713216, i64 1)\n";
+  oss << "  ret void\n";
+  oss << "}\n";
+
+  auto mod = karyo::LiftedModule::from_ir(oss.str(), karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod, nullptr, /*max_targets=*/8, /*timeout_ms=*/50,
+                                                          /*max_loop_iters=*/32);
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+  EXPECT_LT(elapsed_ms, 2000) << "enumerate_indirect_targets exceeded shared translation/solver deadline";
+  ASSERT_EQ(sets.size(), 1u);
+  EXPECT_FALSE(sets[0].complete);
 }

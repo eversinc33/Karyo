@@ -59,6 +59,7 @@ ScalarizeAllocas = PassSpec("scalarize_allocas")
 PruneDeadClobberRanges = PassSpec("prune_dead_clobber_ranges")
 PruneCoveredSwitches = PassSpec("prune_covered_switches")
 CanonicalizeConstantCalls = PassSpec("canonicalize_constant_calls")
+StripDeadTiming = PassSpec("strip_dead_timing")
 
 # Common LLVM passes
 Mem2Reg = PassSpec("mem2reg")

@@ -704,3 +704,238 @@ TEST(ConcolicExplorer, VmExitAndIndirectSiteSingleSourceOfTruth) {
     EXPECT_NE(ir.find("ret i64 42"), std::string::npos) << ir;
   }
 }
+
+TEST(Phase4ConcolicDevirtTest, DeferVasPausesWithoutAutoExpansionAndResumesCleanly) {
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh(karyo::Arch::X86_64);
+
+  // Entry 0x140001000:
+  //   test rcx, rcx             ; 48 85 C9 (3B)
+  //   jz   0x140001010          ; 74 0B    (2B) -> offset 0x05 -> target 0x10
+  //   jmp  0x140001040          ; EB 39    (2B) -> offset 0x07 -> target 0x40 (deferred #1)
+  //   (pad to 0x10)
+  // 0x140001010:
+  //   jmp  0x140001060          ; EB 4E    (2B) -> offset 0x12 -> target 0x60 (deferred #2)
+  // 0x140001040:
+  //   mov eax, 11               ; B8 0B 00 00 00
+  //   ret                       ; C3
+  // 0x140001060:
+  //   mov eax, 22               ; B8 16 00 00 00
+  //   ret                       ; C3
+  std::vector<uint8_t> text(0x100, 0xCC);
+  const std::vector<uint8_t> entry = {0x48, 0x85, 0xC9, 0x74, 0x0B, 0xEB, 0x39};
+  std::copy(entry.begin(), entry.end(), text.begin());
+  text[0x10] = 0xEB;
+  text[0x11] = 0x4E;
+  const std::vector<uint8_t> tgt1 = {0xB8, 0x0B, 0x00, 0x00, 0x00, 0xC3};
+  const std::vector<uint8_t> tgt2 = {0xB8, 0x16, 0x00, 0x00, 0x00, 0xC3};
+  std::copy(tgt1.begin(), tgt1.end(), text.begin() + 0x40);
+  std::copy(tgt2.begin(), tgt2.end(), text.begin() + 0x60);
+
+  auto pe_bytes = build_vm_pe64(text, {0});
+  auto img = karyo::PEImage::load_bytes(pe_bytes, "defer_vas.exe");
+  karyo::OverlayMap ov = img->base_overlay();
+  karyo::ConcolicExplorer explorer(*img, dis, sleigh);
+
+  karyo::ConcolicOptions opts;
+  opts.entry_va = 0x140001000ULL;
+  opts.func_name = "defer_test";
+  opts.num_args = 1;
+  opts.indirect.finite_domain = true;
+  opts.indirect.use_z3 = true;
+  opts.call_boundary.defer_vas = {0x140001040ULL, 0x140001060ULL};
+
+  auto rep1 = explorer.explore(ov, opts);
+  ASSERT_NE(rep1.module, nullptr);
+  EXPECT_EQ(rep1.vm_exits, 0u);
+  ASSERT_EQ(rep1.jump_indirect_sites.size(), 2u);
+  uint64_t sid_1040 = 0;
+  for (const auto& s : rep1.jump_indirect_sites) {
+    EXPECT_EQ(s.target_kind, "deferred");
+    if (s.insn_va == 0x140001005ULL) sid_1040 = s.site_id;
+  }
+  ASSERT_NE(sid_1040, 0u);
+
+  // Resume ONLY site 1 via explicit `site_targets` while keeping both VAs in `defer_vas`:
+  // site 1 must expand to `ret 11`, while site 2 remains paused as `"deferred"`.
+  karyo::ConcolicResumeOptions ropts1;
+  ropts1.site_targets[sid_1040] = {0x140001040ULL};
+  auto rep2 = explorer.resume(ov, rep1.session, ropts1);
+  ASSERT_NE(rep2.module, nullptr);
+  EXPECT_EQ(rep2.vm_exits, 1u);
+  ASSERT_EQ(rep2.jump_indirect_sites.size(), 1u);
+  EXPECT_EQ(rep2.jump_indirect_sites[0].target_kind, "deferred");
+  EXPECT_EQ(rep2.jump_indirect_sites[0].insn_va, 0x140001010ULL);
+
+  // Resume site 2 by removing 0x140001060 from `defer_vas` via `updated_options`.
+  karyo::ConcolicOptions opts2 = opts;
+  opts2.call_boundary.defer_vas.erase(0x140001060ULL);
+  karyo::ConcolicResumeOptions ropts2;
+  ropts2.updated_options = opts2;
+  auto rep3 = explorer.resume(ov, rep2.session, ropts2);
+  ASSERT_NE(rep3.module, nullptr);
+  EXPECT_EQ(rep3.vm_exits, 2u);
+  EXPECT_TRUE(rep3.jump_indirect_sites.empty());
+  const std::string final_ir = rep3.module->to_ir_string();
+  EXPECT_NE(final_ir.find("11"), std::string::npos) << final_ir;
+  EXPECT_NE(final_ir.find("22"), std::string::npos) << final_ir;
+
+  // Sub-test B: `force_succ` on resume must not clobber a deferred site at the same `insn_va`,
+  // and `site_targets` on a non-deferred symbolic site must still respect `defer_vas`.
+  {
+    // 0x140001000:
+    //   test rcx, rcx        ; 48 85 C9 (3B)
+    //   jz 0x140001010       ; 74 0B    (2B) -> symbolic rdx
+    //   mov rdx, 0x140001040 ; 48 C7 C2 40 10 00 40 -- use lea rdx, [rip+0x34] (48 8D 15 34 00 00 00, 7B @ 0x05..0x0C)
+    //   jmp 0x140001010      ; EB 02    (2B @ 0x0C..0x0E)
+    // 0x140001010:
+    //   jmp rdx              ; FF E2    (2B @ 0x10) -> shared insn_va 0x140001010 (deferred on path A, symbolic on path
+    //   B)
+    // 0x140001040:
+    //   mov eax, 33; ret
+    // 0x140001060:
+    //   mov eax, 44; ret
+    std::vector<uint8_t> t2(0x100, 0xCC);
+    const std::vector<uint8_t> p = {
+        0x48, 0x85, 0xC9, 0x74, 0x0B, 0x48, 0x8D, 0x15, 0x34, 0x00, 0x00, 0x00, 0xEB, 0x02,
+    };
+    std::copy(p.begin(), p.end(), t2.begin());
+    t2[0x10] = 0xFF;
+    t2[0x11] = 0xE2;
+    const std::vector<uint8_t> b40 = {0xB8, 0x21, 0x00, 0x00, 0x00, 0xC3};
+    const std::vector<uint8_t> b60 = {0xB8, 0x2C, 0x00, 0x00, 0x00, 0xC3};
+    std::copy(b40.begin(), b40.end(), t2.begin() + 0x40);
+    std::copy(b60.begin(), b60.end(), t2.begin() + 0x60);
+
+    auto pe2 = build_vm_pe64(t2, {0});
+    auto img2 = karyo::PEImage::load_bytes(pe2, "defer_shared_insn.exe");
+    karyo::OverlayMap ov2 = img2->base_overlay();
+    karyo::ConcolicExplorer ex2(*img2, dis, sleigh);
+
+    karyo::ConcolicOptions o2;
+    o2.entry_va = 0x140001000ULL;
+    o2.func_name = "defer_shared";
+    o2.num_args = 2;
+    o2.call_boundary.defer_vas = {0x140001040ULL};
+
+    auto r1 = ex2.explore(ov2, o2);
+    ASSERT_NE(r1.module, nullptr);
+    ASSERT_EQ(r1.jump_indirect_sites.size(), 2u);
+    uint64_t def_sid = 0;
+    uint64_t sym_sid = 0;
+    for (const auto& s : r1.jump_indirect_sites) {
+      EXPECT_EQ(s.insn_va, 0x140001010ULL);
+      if (s.target_kind == "deferred") def_sid = s.site_id;
+      if (s.target_kind == "symbolic") sym_sid = s.site_id;
+    }
+    ASSERT_NE(def_sid, 0u);
+    ASSERT_NE(sym_sid, 0u);
+
+    // Resuming with `force_succ[0x140001010] = {0x140001060}` must only expand the symbolic site,
+    // leaving the deferred site untouched as `"deferred"` with its original site_id.
+    karyo::ConcolicOptions o2_fs = o2;
+    o2_fs.call_boundary.force_succ[0x140001010ULL] = {0x140001060ULL};
+    karyo::ConcolicResumeOptions ro_fs;
+    ro_fs.updated_options = o2_fs;
+    auto r2 = ex2.resume(ov2, r1.session, ro_fs);
+    ASSERT_NE(r2.module, nullptr);
+    EXPECT_EQ(r2.vm_exits, 1u);
+    bool found_untouched_defer = false;
+    for (const auto& s : r2.jump_indirect_sites) {
+      if (s.site_id == def_sid) {
+        EXPECT_EQ(s.target_kind, "deferred");
+        found_untouched_defer = true;
+      }
+    }
+    EXPECT_TRUE(found_untouched_defer);
+
+    // Injecting a deferred VA into a non-deferred symbolic site must still pause as `"deferred"`.
+    auto r_sym_init = ex2.explore(ov2, o2);
+    uint64_t sym_sid2 = 0;
+    for (const auto& s : r_sym_init.jump_indirect_sites) {
+      if (s.target_kind == "symbolic") sym_sid2 = s.site_id;
+    }
+    ASSERT_NE(sym_sid2, 0u);
+    karyo::ConcolicResumeOptions ro_sym;
+    ro_sym.site_targets[sym_sid2] = {0x140001040ULL};
+    auto r_sym_after = ex2.resume(ov2, r_sym_init.session, ro_sym);
+    EXPECT_EQ(r_sym_after.vm_exits, 0u);
+    ASSERT_EQ(r_sym_after.jump_indirect_sites.size(), 2u);
+    for (const auto& s : r_sym_after.jump_indirect_sites) {
+      EXPECT_EQ(s.target_kind, "deferred");
+    }
+  }
+
+  // Sub-test C: `ret` to a deferred return VA must not double-pop `call_stack` on resume.
+  {
+    // 0x140001000:
+    //   xor eax, eax         ; 31 C0          (2B @ 0x00)
+    //   call 0x140001020     ; E8 19 00 00 00 (5B @ 0x02, ret_va=0x140001007)
+    //   ret                  ; C3             (1B @ 0x07)
+    // 0x140001020: (recursive 3-level helper; recursive return VA is 0x14000102C)
+    //   inc eax              ; FF C0          (2B @ 0x20)
+    //   cmp eax, 3           ; 83 F8 03       (3B @ 0x22)
+    //   jae 0x14000102F      ; 73 08          (2B @ 0x25, next=0x27 -> 0x2F)
+    //   call 0x140001020     ; E8 F4 FF FF FF (5B @ 0x27, ret_va=0x14000102C)
+    //   add eax, 10          ; 83 C0 0A       (3B @ 0x2C..0x2F)
+    //   ret                  ; C3             (1B @ 0x2F)
+    // Result: 3 + 10 + 10 = 23, with call_stack=[0x140001007, 0x14000102C, 0x14000102C] at depth 2.
+    std::vector<uint8_t> t3(0x100, 0xCC);
+    const std::vector<uint8_t> main_code = {0x31, 0xC0, 0xE8, 0x19, 0x00, 0x00, 0x00, 0xC3};
+    std::copy(main_code.begin(), main_code.end(), t3.begin());
+    const std::vector<uint8_t> rec_code = {
+        0xFF, 0xC0, 0x83, 0xF8, 0x03, 0x73, 0x08, 0xE8, 0xF4, 0xFF, 0xFF, 0xFF, 0x83, 0xC0, 0x0A, 0xC3,
+    };
+    std::copy(rec_code.begin(), rec_code.end(), t3.begin() + 0x20);
+
+    auto pe3 = build_vm_pe64(t3, {0});
+    auto img3 = karyo::PEImage::load_bytes(pe3, "defer_ret_callstack.exe");
+    karyo::OverlayMap ov3 = img3->base_overlay();
+    karyo::ConcolicExplorer ex3(*img3, dis, sleigh);
+
+    karyo::ConcolicOptions o3;
+    o3.entry_va = 0x140001000ULL;
+    o3.func_name = "defer_ret";
+    o3.num_args = 0;
+    o3.node_key.hash_call_stack = true;
+    o3.call_boundary.defer_vas = {0x14000102CULL};
+
+    // Depth-2 ret pauses at deferred 0x14000102C without popping either 0x14000102C frame.
+    auto r3_1 = ex3.explore(ov3, o3);
+    ASSERT_EQ(r3_1.vm_exits, 0u);
+    ASSERT_EQ(r3_1.jump_indirect_sites.size(), 1u);
+    EXPECT_EQ(r3_1.jump_indirect_sites[0].target_kind, "deferred");
+    EXPECT_EQ(r3_1.jump_indirect_sites[0].xfer_kind, "ret");
+    ASSERT_EQ(r3_1.ret_sites.size(), 1u);
+    EXPECT_EQ(r3_1.ret_sites[0].outcome, "deferred");
+
+    // Resuming depth-2 ret pops ONLY one 0x14000102C frame, runs `add eax, 10`, and pauses again at depth-1 ret.
+    karyo::ConcolicResumeOptions ro3_1;
+    ro3_1.site_targets[r3_1.jump_indirect_sites[0].site_id] = {0x14000102CULL};
+    auto r3_2 = ex3.resume(ov3, r3_1.session, ro3_1);
+    ASSERT_EQ(r3_2.vm_exits, 0u);
+    ASSERT_EQ(r3_2.jump_indirect_sites.size(), 1u);
+    EXPECT_EQ(r3_2.jump_indirect_sites[0].target_kind, "deferred");
+    EXPECT_EQ(r3_2.jump_indirect_sites[0].xfer_kind, "ret");
+    // The two distinct call_stack depths at 0x14000102C must NOT collapse into one NodeKey.
+    uint32_t places_at_2c = 0;
+    for (const auto& pl : r3_2.places) {
+      if (pl.addr == 0x14000102CULL) ++places_at_2c;
+    }
+    EXPECT_EQ(places_at_2c, 1u);
+
+    // Resuming depth-1 ret finishes depth-0 and returns 23.
+    karyo::ConcolicResumeOptions ro3_2;
+    ro3_2.site_targets[r3_2.jump_indirect_sites[0].site_id] = {0x14000102CULL};
+    auto r3_3 = ex3.resume(ov3, r3_2.session, ro3_2);
+    ASSERT_NE(r3_3.module, nullptr);
+    EXPECT_EQ(r3_3.vm_exits, 1u);
+    EXPECT_TRUE(r3_3.jump_indirect_sites.empty());
+    uint32_t final_places_at_2c = 0;
+    for (const auto& pl : r3_3.places) {
+      if (pl.addr == 0x14000102CULL) ++final_places_at_2c;
+    }
+    EXPECT_EQ(final_places_at_2c, 2u) << "Double-popped call_stack would collapse distinct recursive return depths!";
+    EXPECT_NE(r3_3.module->to_ir_string().find("ret i64 23"), std::string::npos) << r3_3.module->to_ir_string();
+  }
+}

@@ -11,6 +11,7 @@ from .function import Function
 from .ir import LiftedIR
 from .overlay import OverlayMap
 from .types import (
+    CallEffect,
     ConcolicConfig,
     ConcolicResult,
     ConcolicSession,
@@ -399,7 +400,28 @@ class Project:
             {int(x) for x in prune_dead_sites} if prune_dead_sites is not None else None,
             ov_handle,
         )
-        return self._build_concolic_result(rep, config=default_config, va=va)
+        return self._build_concolic_result(rep, config=eff_cfg, va=va)
+
+    def iat_callee_effects(
+        self,
+        arities: Optional[Dict[str, int]] = None,
+        *,
+        scan_thunk_ranges: Optional[Sequence[tuple[int, int]]] = None,
+        scan_thunks: bool = True,
+        overlay: Optional[OverlayMap] = None,
+    ) -> Dict[int, CallEffect]:
+        """Build a `VA -> CallEffect` map covering PE IAT synthetic stubs and `jmp [iat_slot]` thunks.
+
+        Returned `CallEffect`s use `__karyo_iat_<Name>` symbols so `patch_binary()` links emitted calls
+        directly against the target PE's IAT.
+        """
+        ov_handle = overlay._handle if overlay is not None else None
+        return self._handle.iat_callee_effects(
+            arities,
+            [(int(lo), int(hi)) for lo, hi in scan_thunk_ranges] if scan_thunk_ranges is not None else None,
+            bool(scan_thunks),
+            ov_handle,
+        )
 
     def explore_concolic_batch(
         self,

@@ -78,6 +78,7 @@ class ExplorerSession {
     SentinelExit,
     NoopHelper,
     ExternalCall,
+    Deferred,
     InternalCode,
     IndirectCall,
   };
@@ -159,7 +160,7 @@ class ExplorerSession {
   };
   void recover_constant_rsp_for_sites(const std::unordered_set<std::string>& candidate_sites);
   bool expand_target_sets(const std::vector<IndirectTargetSet>& tsets,
-                          std::vector<PendingCycleSwitch>* pending_cycles = nullptr);
+                          std::vector<PendingCycleSwitch>* pending_cycles = nullptr, bool allow_deferred = false);
   void finalize_pending_cycle_switches(const std::vector<PendingCycleSwitch>& pending_cycles);
   std::vector<IndirectTargetSet> resolve_indirect_sites_finite_domain();
   void drain_worklist_and_resolve_indirect(bool allow_resolution);
@@ -228,7 +229,8 @@ class ExplorerSession {
   void populate_iat_call_effect(const IATImportBinding& binding, CallEffect& out_eff) const;
   void record_auto_bound_symbol(const CallEffect& eff, VA target);
   TargetKind classify_target(const ConcolicState& st, bool has_target, VA target, bool is_call_or_jmp_out,
-                             CallEffect& out_eff, VA site_pc = 0, bool record_auto_bound = true);
+                             CallEffect& out_eff, VA site_pc = 0, bool record_auto_bound = true,
+                             bool bypass_defer = false);
   bool is_auto_inline_leaf(VA target);
   void pop_and_continue_after_call(ExecStep& s, const NodeKey& nk, llvm::Value* call_res, uint32_t extra_pop,
                                    llvm::IRBuilder<>& ir, bool is_call = false);
@@ -257,7 +259,8 @@ class ExplorerSession {
                                  const std::vector<VA>& targets, llvm::IRBuilder<>& ir,
                                  const std::optional<RetSiteMeta>& ret_meta = std::nullopt);
   void handle_control_transfer(ExecStep& s, const SymVal& target_sv, IndirectXferKind xfer_kind, const NodeKey& nk,
-                               llvm::IRBuilder<>& ir, const std::optional<RetSiteMeta>& ret_meta = std::nullopt);
+                               llvm::IRBuilder<>& ir, const std::optional<RetSiteMeta>& ret_meta = std::nullopt,
+                               bool bypass_defer = false);
 
   // --- P-Code symbolic block stepping (step.cpp) ---
   friend class NodeStepper;

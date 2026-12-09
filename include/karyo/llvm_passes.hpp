@@ -121,6 +121,11 @@ uint32_t prune_covered_switches(llvm::Module& mod);
 /// calls and records them in `!karyo.extern_syms`. If `va_ranges` is non-empty, restricts to those ranges.
 uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::pair<VA, VA>>& va_ranges = {});
 
+/// Erases unused timing/serialization intrinsic calls (`@karyo.x86.rdtsc`, `@karyo.x86.rdtscp`,
+/// `@karyo.x86.cpuid`) whose return values (including any dead `extractvalue` projections) have no uses.
+/// Live timing/CPUID calls are preserved intact so LLVM GVN never CSEs distinct timestamps.
+uint32_t strip_dead_timing(llvm::Module& mod);
+
 /// Clones a `LoadInst` or `StoreInst` targeting `new_ptr`, preserving alignment, atomicity,
 /// volatility, and metadata (and replacing uses for loads).
 bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, llvm::IRBuilderBase& B);
@@ -313,6 +318,15 @@ struct CanonicalizeConstantCallsPass : llvm::PassInfoMixin<CanonicalizeConstantC
   }
 };
 
+struct StripDeadTimingPass : llvm::PassInfoMixin<StripDeadTimingPass> {
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::strip_dead_timing(mod) == 0) return llvm::PreservedAnalyses::all();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
 namespace detail {
 
 inline bool parse_pass_params(llvm::StringRef name, llvm::StringRef& base_out,
@@ -352,7 +366,7 @@ inline bool is_karyo_pass_name(llvm::StringRef name) {
          base == "cleanup_split_phis" || base == "forward_alloca_loads" || base == "dead_alloca_stores" ||
          base == "dead_alloca" || base == "localize_stack_frame" || base == "scalarize_allocas" ||
          base == "prune_dead_clobber_ranges" || base == "prune_covered_switches" ||
-         base == "canonicalize_constant_calls";
+         base == "canonicalize_constant_calls" || base == "strip_dead_timing";
 }
 
 /// Register all Karyo `PassInfoMixin` passes on an LLVM `PassBuilder` so they compose natively
@@ -513,6 +527,11 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
     if (base == "canonicalize_constant_calls") {
       if (!params.empty()) return false;
       mpm.addPass(CanonicalizeConstantCallsPass{});
+      return true;
+    }
+    if (base == "strip_dead_timing") {
+      if (!params.empty()) return false;
+      mpm.addPass(StripDeadTimingPass{});
       return true;
     }
     return false;

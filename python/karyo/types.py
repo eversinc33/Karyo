@@ -110,8 +110,9 @@ class CallBoundarySpec:
     internal_ranges: Sequence[tuple[int, int]] = ()
     external_ranges: Sequence[tuple[int, int]] = ()
     auto_inline_max_insns: int = 0
-    noop_vas: Sequence[int] = ()
-    noreturn_vas: Sequence[int] = ()
+    noop_vas: Iterable[int] = ()
+    noreturn_vas: Iterable[int] = ()
+    defer_vas: Iterable[int] = ()
     callee_effects: Dict[int, Union[CallEffect, tuple[str, int], tuple[str, int, int]]] = field(
         default_factory=dict
     )
@@ -126,6 +127,12 @@ class CallBoundarySpec:
             Optional[tuple[str, int] | tuple[str, int, int] | CallEffect],
         ]
     ] = None
+
+    def __post_init__(self) -> None:
+        for attr in ("noop_vas", "noreturn_vas", "defer_vas"):
+            val = getattr(self, attr)
+            if not isinstance(val, (set, frozenset, list, tuple)):
+                setattr(self, attr, tuple(val))
 
 
 @dataclass
@@ -270,6 +277,7 @@ class ConcolicConfig:
                 "auto_inline_max_insns": int(self.call_boundary.auto_inline_max_insns),
                 "noop_vas": [int(v) for v in self.call_boundary.noop_vas],
                 "noreturn_vas": [int(v) for v in self.call_boundary.noreturn_vas],
+                "defer_vas": [int(v) for v in self.call_boundary.defer_vas],
                 "callee_effects": callee_effects_dict,
                 "site_effects": site_effects_dict,
                 "force_succ": {

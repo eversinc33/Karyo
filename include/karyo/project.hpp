@@ -94,6 +94,15 @@ class Project {
   ConcolicReport resume_concolic(std::shared_ptr<ConcolicSession> session, const ConcolicResumeOptions& resume_opts,
                                  const OverlayMap* overlay = nullptr);
 
+  /// Builds a `VA -> CallEffect` map covering every PE IAT synthetic import stub VA and,
+  /// when `scan_thunks` is true, every indirect `jmp [iat_slot]` thunk in `scan_thunk_ranges`
+  /// (or all executable PE sections if empty). Symbols use the `__karyo_iat_<Name>` convention
+  /// so `PEPatcher` links emitted calls directly against the PE IAT.
+  std::unordered_map<VA, CallEffect> iat_callee_effects(const std::unordered_map<std::string, int>& arities = {},
+                                                        const std::vector<std::pair<VA, VA>>& scan_thunk_ranges = {},
+                                                        bool scan_thunks = true,
+                                                        const OverlayMap* overlay = nullptr) const;
+
   /// Explores a batch of functions sharing the decoded SLEIGH P-Code block cache across all items.
   std::vector<ConcolicReport> explore_concolic_batch(const std::vector<ConcolicOptions>& batch_opts,
                                                      const OverlayMap* overlay = nullptr);

@@ -5048,3 +5048,52 @@ entry:
     EXPECT_NE(mod_va->to_ir_string().find("call i32 @sub_401010"), std::string::npos);
   }
 }
+
+TEST(Phase2PassesTest, StripDeadTimingErasesUnusedAndPreservesLiveTimingCalls) {
+  // 1. Dead rdtsc, rdtscp (+ dead extractvalue), and cpuid (+ dead extractvalue) are erased cleanly,
+  //    while a live rdtsc timing delta `t2 - t1` is preserved and NOT CSE'd by GVN.
+  const char* ir = R"(
+declare i64 @karyo.x86.rdtsc()
+declare { i64, i32 } @karyo.x86.rdtscp()
+declare { i32, i32, i32, i32 } @karyo.x86.cpuid(i32, i32)
+
+define i64 @timing_mix(i32 %leaf) {
+entry:
+  %dead_tsc = call i64 @karyo.x86.rdtsc()
+  %dead_tscp = call { i64, i32 } @karyo.x86.rdtscp()
+  %dead_tscp_0 = extractvalue { i64, i32 } %dead_tscp, 0
+  %dead_cpuid = call { i32, i32, i32, i32 } @karyo.x86.cpuid(i32 %leaf, i32 0)
+  %dead_cpuid_eax = extractvalue { i32, i32, i32, i32 } %dead_cpuid, 0
+  %t1 = call i64 @karyo.x86.rdtsc()
+  %t2 = call i64 @karyo.x86.rdtsc()
+  %delta = sub i64 %t2, %t1
+  %live_cpuid = call { i32, i32, i32, i32 } @karyo.x86.cpuid(i32 1, i32 0)
+  %live_eax = extractvalue { i32, i32, i32, i32 } %live_cpuid, 0
+  %live_z = zext i32 %live_eax to i64
+  %out = add i64 %delta, %live_z
+  ret i64 %out
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  const uint32_t stripped = karyo::passes::strip_dead_timing(mod->module());
+  EXPECT_EQ(stripped, 3u) << mod->to_ir_string();
+
+  std::string err;
+  ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+
+  // Running strip_dead_timing + gvn + dce via NewPM must keep both live rdtsc calls distinct!
+  mod->run_passes("strip_dead_timing,gvn,dce");
+  ASSERT_TRUE(mod->verify(&err)) << err;
+  const std::string out_ir = mod->to_ir_string();
+  EXPECT_EQ(out_ir.find("karyo.x86.rdtscp"), std::string::npos) << out_ir;
+
+  size_t rdtsc_calls = 0;
+  size_t pos = 0;
+  while ((pos = out_ir.find("call i64 @karyo.x86.rdtsc()", pos)) != std::string::npos) {
+    ++rdtsc_calls;
+    pos += 27;
+  }
+  EXPECT_EQ(rdtsc_calls, 2u) << "Live rdtsc calls must be preserved and never CSE'd:\n" << out_ir;
+  EXPECT_NE(out_ir.find("call { i32, i32, i32, i32 } @karyo.x86.cpuid(i32 1, i32 0)"), std::string::npos) << out_ir;
+}

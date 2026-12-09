@@ -31,6 +31,7 @@ class IRGraph:
         self._def_by_name: Dict[str, IRInstruction] = {}
         self._users_by_pos: Dict[tuple[int, int], List[IRInstruction]] = {}
         self._users_by_name: Dict[str, List[IRInstruction]] = {}
+        self._site_by_id: Dict[int, IRInstruction] = {}
         all_insts: List[IRInstruction] = []
 
         for bb in self.blocks:
@@ -40,6 +41,12 @@ class IRGraph:
                 self._inst_by_pos[(ins.bb_index, ins.inst_index)] = ins
                 if ins.name:
                     self._def_by_name[ins.name] = ins
+                if (
+                    ins.is_karyo_indirect_br()
+                    and len(ins.operands) >= 3
+                    and ins.operands[2].const_int is not None
+                ):
+                    self._site_by_id[int(ins.operands[2].const_int)] = ins
                 seen_pos: set[tuple[int, int]] = set()
                 seen_names: set[str] = set()
                 for op in ins.operands:
@@ -65,6 +72,10 @@ class IRGraph:
     def inst_at(self, bb_index: int, inst_index: int) -> Optional[IRInstruction]:
         """Look up an instruction by `(bb_index, inst_index)` in O(1)."""
         return self._inst_by_pos.get((bb_index, inst_index))
+
+    def site_inst(self, site_id: int) -> Optional[IRInstruction]:
+        """Look up the `@karyo.jump_indirect` instruction matching `site.site_id` in O(1)."""
+        return self._site_by_id.get(int(site_id))
 
     def preds(self, bb_name: str) -> Tuple[str, ...]:
         """Return predecessor block names for `bb_name`."""
@@ -609,6 +620,13 @@ class LiftedIR:
         """Rewrite constant-folded `call inttoptr (i64 <VA> to ptr)(...)` into `@sub_<va>` + `!karyo.extern_syms`."""
         ranges_arg = [(int(lo), int(hi)) for lo, hi in va_ranges] if va_ranges is not None else None
         count = int(self._handle.canonicalize_constant_calls(ranges_arg))
+        if count > 0:
+            self._sync_workspace()
+        return count
+
+    def strip_dead_timing(self) -> int:
+        """Erase unused `@karyo.x86.rdtsc`, `@karyo.x86.rdtscp`, and `@karyo.x86.cpuid` calls (preserving live ones)."""
+        count = int(self._handle.strip_dead_timing())
         if count > 0:
             self._sync_workspace()
         return count

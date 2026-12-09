@@ -44,7 +44,7 @@ void run_fast_clone_opt(llvm::Module& m) {
   pb.crossRegisterProxies(lam, fam, cgam, mam);
   llvm::ModulePassManager mpm;
   constexpr const char* kFastClonePasses =
-      "function(simplifycfg,sroa,early-cse,instcombine,adce,sroa,sccp,gvn,"
+      "function(simplifycfg,sroa,early-cse,instcombine<max-iterations=4>,adce,sroa,sccp,gvn,"
       "correlated-propagation,simplifycfg)";
   if (auto err = pb.parsePassPipeline(mpm, kFastClonePasses)) {
     llvm::consumeError(std::move(err));
@@ -353,11 +353,32 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
     }
   }
 
+  // If `updated_options` removed a previously-deferred VA from `defer_vas`, resume those
+  // paused deferred sites unless already explicitly scheduled in Plan 0.
+  if (resume_opts.updated_options) {
+    for (const auto& [bn, site] : indirect_sites_) {
+      if (site.target_kind != "deferred" || plan0_bnames.contains(bn)) continue;
+      llvm::Value* tv = site.target_expr ? site.target_expr : (site.call ? site.call->getArgOperand(0) : nullptr);
+      auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(tv);
+      if (!ci) continue;
+      VA tgt_va = ci->getZExtValue();
+      if (opts_.call_boundary.defer_vas.contains(tgt_va)) continue;
+      pending_rsp_sites.insert(bn);
+      plan0_bnames.insert(bn);
+      IndirectTargetSet ts;
+      ts.block_name = bn;
+      ts.insn_va = site.insn_va;
+      ts.targets = {tgt_va};
+      ts.complete = true;
+      direct_tsets.push_back(std::move(ts));
+    }
+  }
+
   // Plan 1: Identify open `indirect_sites_` matched by updated `force_succ[insn_va]` entries.
   std::vector<std::string> force_keys;
   std::unordered_set<std::string> plan1_bnames;
   for (const auto& [bname, site] : indirect_sites_) {
-    if (site.is_tail_call() || plan0_bnames.contains(bname)) continue;
+    if (site.is_tail_call() || site.target_kind == "deferred" || plan0_bnames.contains(bname)) continue;
     auto fit = opts_.call_boundary.force_succ.find(site.insn_va);
     if (fit == opts_.call_boundary.force_succ.end() || fit->second.empty()) continue;
     bool has_new =
@@ -371,7 +392,9 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
 
   // Plan 2: Harvest finite indirect jump & indirect call+ret targets folded in `resume_opts.resume_module`.
   auto is_already_planned = [&](const std::string& bn) {
-    return plan0_bnames.contains(bn) || plan1_bnames.contains(bn);
+    auto it = indirect_sites_.find(bn);
+    return plan0_bnames.contains(bn) || plan1_bnames.contains(bn) ||
+           (it != indirect_sites_.end() && it->second.target_kind == "deferred");
   };
   std::vector<IndirectTargetSet> resume_tsets;
   if (const LiftedModule* cleaned = resume_opts.resume_module.get()) {
@@ -482,14 +505,14 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
 
   bool any_expanded = false;
   std::vector<PendingCycleSwitch> pending_cycles;
-  if (!direct_tsets.empty() && expand_target_sets(direct_tsets, &pending_cycles)) {
+  if (!direct_tsets.empty() && expand_target_sets(direct_tsets, &pending_cycles, /*allow_deferred=*/true)) {
     any_expanded = true;
   }
 
   // Apply `force_succ` expansions (preserving open SwitchInst default fallback).
   for (const auto& bname : force_keys) {
     auto sit = indirect_sites_.find(bname);
-    if (sit == indirect_sites_.end() || sit->second.is_tail_call()) continue;
+    if (sit == indirect_sites_.end() || sit->second.is_tail_call() || sit->second.target_kind == "deferred") continue;
     auto fit = opts_.call_boundary.force_succ.find(sit->second.insn_va);
     if (fit == opts_.call_boundary.force_succ.end() || fit->second.empty()) continue;
 
@@ -643,16 +666,18 @@ void ExplorerSession::finalize_pending_cycle_switches(const std::vector<PendingC
 }
 
 bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& tsets,
-                                         std::vector<PendingCycleSwitch>* pending_cycles) {
+                                         std::vector<PendingCycleSwitch>* pending_cycles, bool allow_deferred) {
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   bool expanded = false;
   for (const auto& tset : tsets) {
     if (!tset.complete || tset.targets.empty()) continue;
     auto sit = indirect_sites_.find(tset.block_name);
     if (sit == indirect_sites_.end()) continue;
+    if (!allow_deferred && sit->second.target_kind == "deferred") continue;
     if (!sit->second.is_call_xfer()) {
       bool all_valid = std::all_of(tset.targets.begin(), tset.targets.end(), [&](VA va) {
         return va == opts_.sentinel_va || synth_imports_.contains(va) ||
+               opts_.call_boundary.callee_effects.contains(va) || opts_.call_boundary.noop_vas.contains(va) ||
                (in_va_ranges(va, exec_ranges_) && overlay_.is_mapped(va, 1));
       });
       if (!all_valid) continue;
@@ -670,6 +695,7 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
     }
 
     JumpIndirectSite site = std::move(sit->second);
+    const bool site_was_deferred = (site.target_kind == "deferred");
     site_id_to_bname_.erase(site.site_id);
     indirect_sites_.erase(sit);
     {
@@ -703,7 +729,8 @@ bool ExplorerSession::expand_target_sets(const std::vector<IndirectTargetSet>& t
       cs.cur_insn_va = site.insn_va;
       cs.cur_insn_next_va = site.is_call_xfer() ? site.call_next_va : 0;
       cs.st = std::move(case_st);
-      handle_control_transfer(cs, case_sv, eff_kind, site.from_nk, cb, site.ret_meta);
+      handle_control_transfer(cs, case_sv, eff_kind, site.from_nk, cb, site.ret_meta,
+                              /*bypass_defer=*/allow_deferred && site_was_deferred);
     };
 
     auto collect_ancestors = [&](const llvm::BasicBlock* start) {
@@ -873,7 +900,7 @@ std::vector<IndirectTargetSet> ExplorerSession::resolve_indirect_sites_finite_do
         if (!mds) continue;
         std::string bname = mds->getString().str();
         auto sit_it = indirect_sites_.find(bname);
-        if (sit_it == indirect_sites_.end()) continue;
+        if (sit_it == indirect_sites_.end() || sit_it->second.target_kind == "deferred") continue;
 
         llvm::Value* target_expr = nullptr;
         if (call->getCalledFunction() && call->getCalledFunction()->getName() == intrinsics::kJumpIndirect) {
@@ -919,6 +946,11 @@ void ExplorerSession::drain_worklist_and_resolve_indirect(bool allow_resolution)
 
   for (uint32_t round = 0; round < opts_.indirect.max_rounds; ++round) {
     if (indirect_sites_.empty() || out_fn_->size() > 16384 || rep_.nodes_emitted >= opts_.budgets.max_nodes) {
+      break;
+    }
+    const bool has_auto_resolvable = std::any_of(indirect_sites_.begin(), indirect_sites_.end(),
+                                                 [](const auto& kv) { return kv.second.target_kind != "deferred"; });
+    if (!has_auto_resolvable) {
       break;
     }
 

@@ -43,7 +43,8 @@
 namespace karyo::z3_detail {
 
 SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_loop_iters,
-                                          const std::vector<std::string>* arg_keys) {
+                                          const std::vector<std::string>* arg_keys,
+                                          std::optional<std::chrono::steady_clock::time_point> deadline) {
   SymFunctionResult out(ctx_);
   const llvm::DataLayout& dl = F.getParent()->getDataLayout();
   const bool raw_abi = is_raw_state_func(F, arch_);
@@ -52,6 +53,9 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
   auto mark_unsound = [&](const std::string& reason) {
     out.sound = false;
     if (out.unsound_reason.empty()) out.unsound_reason = reason;
+  };
+  auto deadline_expired = [&]() -> bool {
+    return deadline.has_value() && std::chrono::steady_clock::now() >= *deadline;
   };
 
   auto type_bw = [&](const llvm::Type* ty) -> unsigned {
@@ -405,7 +409,13 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
       for (const llvm::Value* ur : e.state.undef_read_once)
         merged.undef_read_once.insert(ur);
     }
+    uint32_t key_steps = 0;
     for (const llvm::Value* k : keys) {
+      if ((++key_steps & 63u) == 0 && deadline_expired()) {
+        out.timed_out = true;
+        mark_unsound("Z3 translation timeout exceeded");
+        return merged;
+      }
       std::optional<z3::expr> acc;
       for (int i = static_cast<int>(edges.size()) - 1; i >= 0; --i) {
         auto it = edges[i].state.env.find(k);
@@ -449,16 +459,30 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
     return merged;
   };
 
+  auto finish_timeout = [&]() -> SymFunctionResult {
+    out.timed_out = true;
+    mark_unsound("Z3 translation timeout exceeded");
+    out.indirect_jumps.clear();
+    out.ret_expr = ctx_.bv_val(0, ptr_bits_);
+    out.local_mem = local0;
+    out.ram_mem = initial_ram_;
+    out.returned = ctx_.bool_val(false);
+    return out;
+  };
+
   for (uint32_t iter = 0; iter < passes; ++iter) {
+    if (deadline_expired()) return finish_timeout();
     std::unordered_map<const llvm::BasicBlock*, std::vector<IncomingEdge>> next_iter_backedges;
 
     for (const llvm::BasicBlock* bb : rpo_blocks) {
+      if (deadline_expired()) return finish_timeout();
       auto in_it = pending_in.find(bb);
       if (in_it == pending_in.end() || in_it->second.empty()) continue;
       std::vector<IncomingEdge> edges = std::move(in_it->second);
       pending_in.erase(in_it);
 
       SymState st = merge_incoming(bb, edges);
+      if (out.timed_out) return finish_timeout();
 
       auto push_edge = [&](const llvm::BasicBlock* succ, const z3::expr& cond, const SymState& cur_st) {
         z3::expr full_c = (cur_st.reach && cond).simplify();
@@ -474,8 +498,10 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
         }
       };
 
+      uint32_t inst_steps = 0;
       for (const auto& I : *bb) {
         if (llvm::isa<llvm::PHINode>(&I)) continue;
+        if ((++inst_steps & 15u) == 0 && deadline_expired()) return finish_timeout();
         cur_eval_saw_undef = false;
         struct UndefTaintGuard {
           const llvm::Instruction& inst;
@@ -938,6 +964,7 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
     z3::expr acc_rmem = returns.back().ram_mem;
     z3::expr any_ret = returns.back().cond;
     for (int i = static_cast<int>(returns.size()) - 2; i >= 0; --i) {
+      if ((i & 15) == 0 && deadline_expired()) return finish_timeout();
       acc_ret = z3::ite(returns[i].cond, returns[i].val, acc_ret);
       acc_lmem = z3::ite(returns[i].cond, returns[i].local_mem, acc_lmem);
       acc_rmem = z3::ite(returns[i].cond, returns[i].ram_mem, acc_rmem);

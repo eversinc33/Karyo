@@ -255,6 +255,12 @@ struct CallBoundarySpec {
   /// Callee VAs that never return (e.g. `KeBugCheckEx`, `__report_gsfailure`, `ExitProcess`).
   std::unordered_set<VA> noreturn_vas;
 
+  /// Target VAs where exploration pauses without inlining or synthesizing an external call,
+  /// emitting an open `@karyo.jump_indirect` site (`target_kind == "deferred"`) that is not
+  /// auto-expanded by `finite_domain` or `use_z3`. Resume explicitly via `site_targets` or by
+  /// removing the VA from `defer_vas` in `resume(config=...)`.
+  std::unordered_set<VA> defer_vas;
+
   /// Explicit callee overrides `target_va -> CallEffect`.
   std::unordered_map<VA, CallEffect> callee_effects;
 

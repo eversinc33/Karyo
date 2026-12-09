@@ -9,8 +9,11 @@
 #include <llvm/IR/Type.h>
 #include <z3++.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -73,6 +76,13 @@ inline bool is_overflow_intrinsic(llvm::Intrinsic::ID id) {
   }
 }
 
+inline uint32_t remaining_budget_ms(std::chrono::steady_clock::time_point deadline) {
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= deadline) return 0;
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+  return static_cast<uint32_t>(std::max<int64_t>(1, ms));
+}
+
 struct ConcreteRunResult {
   bool ok = false;
   bool trapped = false;
@@ -98,6 +108,7 @@ struct SymFunctionResult {
   z3::expr truncated;
   z3::expr ub_triggered;
   bool sound = true;
+  bool timed_out = false;
   std::string unsound_reason;
   std::map<size_t, z3::expr> state_out;
   // Per `@karyo.jump_indirect`: (call, insn_va, block_name, reachability_bool, target_bv)
@@ -151,7 +162,8 @@ class Z3Translator {
   }
 
   SymFunctionResult translate(const llvm::Function& F, uint32_t max_loop_iters = 4,
-                              const std::vector<std::string>* arg_keys = nullptr);
+                              const std::vector<std::string>* arg_keys = nullptr,
+                              std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
 
  private:
   void seed_const_overlay_range(VA va, size_t n);
