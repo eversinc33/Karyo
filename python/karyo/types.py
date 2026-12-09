@@ -185,6 +185,8 @@ class ConcolicConfig:
     stack_top: int = 0x500000100000
     sentinel_va: int = 0x500000FFFF
     teb_base: int = 0x7FFDF0000000
+    concrete_tsc: Optional[int] = None
+    concrete_cpuid: Dict[int, Tuple[int, int, int, int]] = field(default_factory=dict)
     initial_regs: Dict[str, int] = field(default_factory=dict)
     symbolic_regs: Sequence[str] = ()
     initial_reg_policy: str = "symbolic"  # "symbolic" | "zero"
@@ -240,6 +242,8 @@ class ConcolicConfig:
             "stack_top": self.stack_top,
             "sentinel_va": self.sentinel_va,
             "teb_base": self.teb_base,
+            "concrete_tsc": self.concrete_tsc,
+            "concrete_cpuid": {int(k): tuple(v) for k, v in self.concrete_cpuid.items()},
             "initial_regs": dict(self.initial_regs),
             "symbolic_regs": list(self.symbolic_regs),
             "symbolic_non_arg_regs": sym_non_arg,

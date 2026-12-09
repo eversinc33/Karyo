@@ -4,6 +4,7 @@
 #include <karyo/pe_image.hpp>
 #include <karyo/types.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -57,6 +58,8 @@ struct EmulationOptions {
   size_t max_bp_hits = 256;
   /// When true, each `MemWriteEvent` also captures all GPRs + eflags at the moment of the write.
   bool capture_write_regs = false;
+  /// `cpuid` results `{eax, ebx, ecx, edx}` by leaf; leaves not listed fall through to Unicorn's CPU model.
+  std::map<uint32_t, std::array<uint32_t, 4>> cpuid;
 };
 
 struct EmulationArg {

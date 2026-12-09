@@ -1016,6 +1016,13 @@ class NodeStepper {
       s.reg_ssa_cache[off] = {sz, ext};
       ir.CreateStore(ext, ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off)));
     };
+    auto store_const32 = [&](const char* rname, uint32_t v) {
+      store_zext32(rname, ir.getInt32(v));
+      auto [off, sz] = sess_.reg_by_name_.at(rname);
+      uint64_t v64 = v;
+      std::memcpy(s.st.regs.data() + off, &v64, sz);
+      s.st.reg_known.mark(off, sz, true);
+    };
     if (cinsn.special == SpecialInsnKind::Cpuid) {
       auto load_low32 = [&](const char* rname) -> llvm::Value* {
         auto [off, _] = sess_.reg_by_name_.at(rname);
@@ -1024,6 +1031,19 @@ class NodeStepper {
         }
         return ir.CreateLoad(ir.getInt32Ty(), ir.CreateInBoundsGEP(ir.getInt8Ty(), sess_.out_regs_, ir.getInt64(off)));
       };
+      {
+        auto [leaf_off, _] = sess_.reg_by_name_.at(sess_.arch_ == Arch::X86_64 ? "RAX" : "EAX");
+        if (s.st.reg_known.known(leaf_off, 4)) {
+          auto leaf = static_cast<uint32_t>(load_le_apint(s.st.regs.data() + leaf_off, 4).getZExtValue());
+          if (auto it = sess_.opts_.concrete_cpuid.find(leaf); it != sess_.opts_.concrete_cpuid.end()) {
+            store_const32(sess_.arch_ == Arch::X86_64 ? "RAX" : "EAX", it->second[0]);
+            store_const32(sess_.arch_ == Arch::X86_64 ? "RBX" : "EBX", it->second[1]);
+            store_const32(sess_.arch_ == Arch::X86_64 ? "RCX" : "ECX", it->second[2]);
+            store_const32(sess_.arch_ == Arch::X86_64 ? "RDX" : "EDX", it->second[3]);
+            return false;
+          }
+        }
+      }
       llvm::Value* res =
           emit_x86_cpuid_intrinsic(ir, *sess_.mod_, load_low32(sess_.arch_ == Arch::X86_64 ? "RAX" : "EAX"),
                                    load_low32(sess_.arch_ == Arch::X86_64 ? "RCX" : "ECX"));
@@ -1034,6 +1054,12 @@ class NodeStepper {
       return false;
     }
     if (cinsn.special == SpecialInsnKind::Rdtsc || cinsn.special == SpecialInsnKind::Rdtscp) {
+      if (cinsn.special == SpecialInsnKind::Rdtsc && sess_.opts_.concrete_tsc) {
+        uint64_t tsc = *sess_.opts_.concrete_tsc;
+        store_const32(sess_.arch_ == Arch::X86_64 ? "RAX" : "EAX", static_cast<uint32_t>(tsc));
+        store_const32(sess_.arch_ == Arch::X86_64 ? "RDX" : "EDX", static_cast<uint32_t>(tsc >> 32));
+        return false;
+      }
       if (cinsn.special == SpecialInsnKind::Rdtsc) {
         llvm::Value* tsc = emit_x86_rdtsc_intrinsic(ir, *sess_.mod_);
         store_zext32(sess_.arch_ == Arch::X86_64 ? "RAX" : "EAX", ir.CreateTrunc(tsc, ir.getInt32Ty()));
