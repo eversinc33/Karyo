@@ -75,7 +75,6 @@ add_library(karyo_base STATIC
   src/pe_image.cpp
   src/coff_symbols.cpp
   src/win32_abi_db.cpp
-  src/iat_binding.cpp
   src/disasm.cpp
   src/func_summary.cpp
   src/sleigh_engine.cpp
@@ -105,6 +104,7 @@ karyo_configure_lib(karyo_base)
 add_library(karyo_ir_analysis STATIC
   src/ir_semantics.cpp
   src/finite_domain.cpp
+  src/iat_binding.cpp
 )
 target_link_libraries(karyo_ir_analysis
   PUBLIC

@@ -1,6 +1,7 @@
 #include "lifter_internal.hpp"
 
 #include <karyo/intrinsics.hpp>
+#include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
 
@@ -312,11 +313,8 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
       if (!p || depth > 8 || !p->getType()->isPointerTy() || p->getType()->getPointerAddressSpace() != kTargetAS) {
         return nullptr;
       }
-      if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
-        return symbolize_addr_expr(B, itp->getOperand(0), allow_fallback_direct, depth + 1, hit_real_root);
-      }
-      if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(p); ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
-        return symbolize_addr_expr(B, ce->getOperand(0), allow_fallback_direct, depth + 1, hit_real_root);
+      if (llvm::Value* iv = ir::unwrap_inttoptr_operand(p)) {
+        return symbolize_addr_expr(B, iv, allow_fallback_direct, depth + 1, hit_real_root);
       }
       if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(p)) {
         if (llvm::Value* base =
@@ -357,11 +355,8 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
       if (llvm::Value* sym_p = symbolize_target_ptr(B, p, /*allow_fallback_direct=*/true, 0, dummy_root)) {
         return sym_p;
       }
-      if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(p)) {
-        return track(B.CreateIntToPtr(itp->getOperand(0), ptr0));
-      }
-      if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(p); ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
-        return track(B.CreateIntToPtr(ce->getOperand(0), ptr0));
+      if (llvm::Value* iv = ir::unwrap_inttoptr_operand(p)) {
+        return track(B.CreateIntToPtr(iv, ptr0));
       }
       if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(p)) {
         llvm::Value* base = lower_target_ptr(B, gep->getPointerOperand());

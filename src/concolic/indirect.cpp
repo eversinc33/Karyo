@@ -403,10 +403,9 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
               }
             }
           } else if (!call->getCalledFunction() && is_ret_like_tail(call)) {
-            llvm::Value* callee = call->getCalledOperand();
-            if (llvm::Operator::getOpcode(callee) == llvm::Instruction::IntToPtr) {
+            if (llvm::Value* iv = ir::unwrap_inttoptr_operand(call->getCalledOperand())) {
               is_ind_tail = true;
-              target_expr = llvm::cast<llvm::Operator>(callee)->getOperand(0);
+              target_expr = iv;
             }
           }
           if (!target_expr) continue;
@@ -880,10 +879,7 @@ std::vector<IndirectTargetSet> ExplorerSession::resolve_indirect_sites_finite_do
         if (call->getCalledFunction() && call->getCalledFunction()->getName() == intrinsics::kJumpIndirect) {
           target_expr = call->getArgOperand(0);
         } else if (sit_it->second.is_tail_call() && !call->getCalledFunction()) {
-          llvm::Value* callee = call->getCalledOperand();
-          if (llvm::Operator::getOpcode(callee) == llvm::Instruction::IntToPtr) {
-            target_expr = llvm::cast<llvm::Operator>(callee)->getOperand(0);
-          }
+          target_expr = ir::unwrap_inttoptr_operand(call->getCalledOperand());
         }
         if (!target_expr) continue;
 

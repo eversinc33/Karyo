@@ -75,10 +75,8 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
     while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
       cur = gep->getPointerOperand();
     }
-    if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
-      cur = itp->getOperand(0);
-    } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(cur)) {
-      if (ce->getOpcode() == llvm::Instruction::IntToPtr) cur = ce->getOperand(0);
+    if (const llvm::Value* iv = ir::unwrap_inttoptr_operand(cur)) {
+      cur = iv;
     }
     if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
       if (bo->getOpcode() == llvm::Instruction::Add || bo->getOpcode() == llvm::Instruction::Or) {

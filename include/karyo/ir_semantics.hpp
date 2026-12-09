@@ -3,6 +3,7 @@
 #include <karyo/types.hpp>
 
 #include <llvm/ADT/APInt.h>
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DataLayout.h>
@@ -79,6 +80,10 @@ std::optional<VA> block_entry_va(const llvm::BasicBlock& BB);
 /// Creates a zero `APInt` sized to `dl.getIndexTypeSizeInBits(ptr->getType())`.
 llvm::APInt gep_offset_apint(const llvm::DataLayout& dl, const llvm::Value* ptr);
 
+/// Unwraps the integer operand of an `IntToPtrInst` or `ConstantExpr::IntToPtr`, or returns `nullptr`.
+const llvm::Value* unwrap_inttoptr_operand(const llvm::Value* v);
+llvm::Value* unwrap_inttoptr_operand(llvm::Value* v);
+
 /// Extracts a `ConstantExpr::IntToPtr` constant address, masked for `arch`.
 std::optional<VA> extract_const_inttoptr_va(const llvm::Value* v, Arch arch);
 
@@ -134,9 +139,34 @@ struct TargetWriteSummary {
 /// integer bitwidth equals `dl.getPointerSizeInBits(pointer_as)`.
 bool is_full_width_ptrtoint(const llvm::Value* v, const llvm::DataLayout& dl);
 
+/// Options configuring read-only alloca provenance analysis.
+struct AllocaProvenanceOptions {
+  /// When non-zero, treat non-negative, non-wrapped integer values whose unsigned range is
+  /// provably within `[0, max_bounded_offset]` as non-base offsets that cannot cancel `base_alloca`.
+  uint64_t max_bounded_offset = 0;
+  /// When set, allow non-volatile loads from `[base_alloca + off, off + sz)` with `off >= *caller_frame_min_offset`
+  /// as caller-initialized non-base offsets, provided no store/atomic/mem-intrinsic on `base_alloca` can write
+  /// into that byte range.
+  std::optional<int64_t> caller_frame_min_offset = std::nullopt;
+};
+
+/// Read-only provenance proof produced by `analyze_alloca_provenance`.
+struct AllocaProvenancePlan {
+  bool derived = false;
+  /// For commutative `BinaryOperator`s (`Add`, disjoint `Or`, alignment `And`) on the proven derivation
+  /// graph, records `true` when operand 1 is the alloca-derived side and `false` when operand 0 is.
+  llvm::DenseMap<const llvm::BinaryOperator*, bool> rhs_is_base;
+};
+
+/// Computes whether `val` is provably derived from `base_alloca` (or its full-width `ptrtoint`
+/// `base_int`) on every control-flow arm, recording operand orientation for offset materialization.
+AllocaProvenancePlan analyze_alloca_provenance(const llvm::Value* val, const llvm::AllocaInst* base_alloca,
+                                               const llvm::Value* base_int, const llvm::DataLayout& dl,
+                                               const AllocaProvenanceOptions& opts = {});
+
 /// Returns true only when `val` is provably derived from `base_alloca` (or its full-width
 /// `ptrtoint` `base_int`) on every control-flow arm, without base cancellation or mixed non-base arms.
 bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaInst* base_alloca, const llvm::Value* base_int,
-                             const llvm::DataLayout& dl);
+                             const llvm::DataLayout& dl, const AllocaProvenanceOptions& opts = {});
 
 }  // namespace karyo::ir

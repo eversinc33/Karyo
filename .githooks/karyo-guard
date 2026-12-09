@@ -61,6 +61,8 @@ IR_ANALYSIS_PATHS = frozenset({
     "src/ir_semantics.cpp",
     "include/karyo/finite_domain.hpp",
     "src/finite_domain.cpp",
+    "include/karyo/iat_binding.hpp",
+    "src/iat_binding.cpp",
 })
 UPWARD_IR_ANALYSIS_INCLUDE = re.compile(
     r'#\s*include\s*[<"]karyo/(?:z3_engine|z3_ir_eval|llvm_passes|cobra_mba|concolic_explorer|project)\.hpp[>"]'

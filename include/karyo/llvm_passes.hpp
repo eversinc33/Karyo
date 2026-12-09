@@ -1,5 +1,6 @@
 #pragma once
 
+#include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_lifter.hpp>
 
 #include <llvm/ADT/APInt.h>
@@ -49,6 +50,11 @@ uint32_t eliminate_dead_allocas(llvm::Module& mod);
 /// Rewrites surviving synthetic concolic stack VAs (recorded in `!karyo.local_frame`)
 /// and frame-derived `addrspace(1)` accesses onto a local `addrspace(0)` stack frame alloca.
 uint32_t localize_stack_frame(llvm::Module& mod, Arch arch);
+
+/// Rewrites `addrspace(1)` loads/stores in `fn` whose pointer is provably derived from `base_alloca`
+/// into `addrspace(0)` GEPs off `base_alloca`, returning the number of rewritten instructions.
+uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst* base_alloca, Arch arch,
+                                           const ir::AllocaProvenanceOptions& opts = {});
 
 /// Simplifies redundant x86 partial-register bitmask insert/extract chains (`AL`/`AX`/`EAX`).
 uint32_t cleanup_partial_regs(llvm::Module& mod);

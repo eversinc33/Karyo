@@ -5,6 +5,7 @@
 #include <karyo/emulator.hpp>
 #include <karyo/finite_domain.hpp>
 #include <karyo/func_summary.hpp>
+#include <karyo/iat_binding.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
@@ -4736,5 +4737,314 @@ exit:
     EXPECT_LT(elapsed_ms, 2000) << "elapsed_ms=" << elapsed_ms;
     std::string err;
     ASSERT_TRUE(mod->verify(&err)) << err;
+  }
+}
+
+TEST(Phase2PassesTest, UnifiedAllocaProvenanceAndConstTargetVaSoundness) {
+  // 1. Reject unreachable pure PHI cycle joined with %stk, GEP dynamic index referencing %stk,
+  //    and pure readnone call (@llvm.bswap.i64) over %stk, while accepting @llvm.bswap.i64(%arg)
+  //    and @karyo.intrinsic.entry_reg.
+  {
+    auto mod = karyo::LiftedModule::from_ir(R"(
+declare i64 @llvm.bswap.i64(i64) #0
+declare i64 @karyo.intrinsic.entry_reg(i32) #1
+
+define i64 @provenance_guards(i1 %c, i64 %arg, i64 %heap) {
+entry:
+  %stk = alloca [128 x i8], align 16
+  %pti = ptrtoint ptr %stk to i64
+  br label %live
+
+dead_loop:
+  %dead = phi i64 [ %dead, %dead_loop ]
+  %bad_sel = select i1 %c, i64 %pti, i64 %dead
+  %bad_sel_p = inttoptr i64 %bad_sel to ptr addrspace(1)
+  %v_sel = load i64, ptr addrspace(1) %bad_sel_p, align 8
+  br label %dead_loop
+
+live:
+  %idx_cancel = sub i64 %heap, %pti
+  %bad_gep = getelementptr i8, ptr %stk, i64 %idx_cancel
+  %bad_gep_i = ptrtoint ptr %bad_gep to i64
+  %bad_gep_p = inttoptr i64 %bad_gep_i to ptr addrspace(1)
+  %v_gep = load i64, ptr addrspace(1) %bad_gep_p, align 8
+
+  %bs_stk = call i64 @llvm.bswap.i64(i64 %pti)
+  %bad_call_a = add i64 %pti, %bs_stk
+  %bad_call_p = inttoptr i64 %bad_call_a to ptr addrspace(1)
+  %v_bcall = load i64, ptr addrspace(1) %bad_call_p, align 8
+
+  %bs_arg = call i64 @llvm.bswap.i64(i64 %arg)
+  %good_bcall_a = add i64 %pti, %bs_arg
+  %good_bcall_p = inttoptr i64 %good_bcall_a to ptr addrspace(1)
+  %v_gcall = load i64, ptr addrspace(1) %good_bcall_p, align 8
+
+  %ereg = call i64 @karyo.intrinsic.entry_reg(i32 1)
+  %good_ereg_a = add i64 %pti, %ereg
+  %good_ereg_p = inttoptr i64 %good_ereg_a to ptr addrspace(1)
+  %v_ereg = load i64, ptr addrspace(1) %good_ereg_p, align 8
+
+  %s1 = add i64 %v_gep, %v_bcall
+  %s2 = add i64 %s1, %v_gcall
+  %s3 = add i64 %s2, %v_ereg
+  ret i64 %s3
+}
+
+attributes #0 = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }
+attributes #1 = { inaccessiblememonly nounwind willreturn }
+)",
+                                            karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    llvm::Function* F = mod->module().getFunction("provenance_guards");
+    ASSERT_NE(F, nullptr);
+    auto* stk = llvm::cast<llvm::AllocaInst>(&F->getEntryBlock().front());
+    const uint32_t attached = karyo::passes::attach_provenance_alloca_accesses(*F, stk, karyo::Arch::X86_64);
+    EXPECT_EQ(attached, 2u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    const std::string ir = mod->to_ir_string();
+    EXPECT_NE(ir.find("load i64, ptr addrspace(1) %bad_sel_p"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("load i64, ptr addrspace(1) %bad_gep_p"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("load i64, ptr addrspace(1) %bad_call_p"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("load i64, ptr addrspace(1) %good_bcall_p"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("load i64, ptr addrspace(1) %good_ereg_p"), std::string::npos) << ir;
+  }
+
+  // 2. Accepts & materializes multi-index GEP, loop PHI, and alignment-masked pointer
+  //    (including x86-32 i32 -16 sign extension into i64), plus caller-frame write checks.
+  {
+    auto mod32 = karyo::LiftedModule::from_ir(R"(
+target datalayout = "e-m:x-p:32:32-p1:32:32-i64:64-f80:32-n8:16:32-a:0:32-S32"
+target triple = "i386-pc-windows-msvc"
+
+define i32 @x86_align_and_gep(i1 %cond, i32 %idx) {
+entry:
+  %stk = alloca [128 x i8], align 16
+  %pti = ptrtoint ptr %stk to i32
+  %sum = add i32 %pti, %idx
+  %aligned = and i32 %sum, -16
+  %ap = inttoptr i32 %aligned to ptr addrspace(1)
+  %va = load i32, ptr addrspace(1) %ap, align 4
+
+  %mgep = getelementptr [128 x i8], ptr %stk, i32 0, i32 %idx
+  %mi = ptrtoint ptr %mgep to i32
+  %mp = inttoptr i32 %mi to ptr addrspace(1)
+  %vm = load i32, ptr addrspace(1) %mp, align 4
+
+  br label %loop
+
+loop:
+  %lp = phi i32 [ %pti, %entry ], [ %next, %loop ]
+  %lpp = inttoptr i32 %lp to ptr addrspace(1)
+  %vl = load i32, ptr addrspace(1) %lpp, align 4
+  %next = add i32 %lp, 4
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  %r0 = add i32 %va, %vm
+  %r1 = add i32 %r0, %vl
+  ret i32 %r1
+}
+)",
+                                              karyo::Arch::X86);
+    ASSERT_NE(mod32, nullptr);
+    llvm::Function* F = mod32->module().getFunction("x86_align_and_gep");
+    ASSERT_NE(F, nullptr);
+    auto* stk = llvm::cast<llvm::AllocaInst>(&F->getEntryBlock().front());
+    const uint32_t attached = karyo::passes::attach_provenance_alloca_accesses(*F, stk, karyo::Arch::X86);
+    EXPECT_EQ(attached, 3u);
+    std::string err;
+    ASSERT_TRUE(mod32->verify(&err)) << err;
+    const std::string ir = mod32->to_ir_string();
+    EXPECT_EQ(ir.find("load i32, ptr addrspace(1)"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("and i64"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("-16"), std::string::npos) << ir;
+  }
+
+  // 3. Caller-frame load exemption rejects caller-frame slots overwritten on %stk,
+  //    while allowing read-only caller-frame slots above caller_frame_min_offset.
+  {
+    auto mod_cf = karyo::LiftedModule::from_ir(R"(
+define i64 @caller_frame_checks() {
+entry:
+  %stk = alloca [128 x i8], align 16
+  %pti = ptrtoint ptr %stk to i64
+  %cf_dirty_ptr = getelementptr i8, ptr %stk, i64 96
+  store i64 7, ptr %cf_dirty_ptr, align 8
+  %dirty_off = load i64, ptr %cf_dirty_ptr, align 8
+  %dirty_a = add i64 %pti, %dirty_off
+
+  %cf_clean_ptr = getelementptr i8, ptr %stk, i64 104
+  %clean_off = load i64, ptr %cf_clean_ptr, align 8
+  %clean_a = add i64 %pti, %clean_off
+  %clean_p = inttoptr i64 %clean_a to ptr addrspace(1)
+  %clean_v = load i64, ptr addrspace(1) %clean_p, align 8
+  %dirty_p = inttoptr i64 %dirty_a to ptr addrspace(1)
+  %dirty_v = load i64, ptr addrspace(1) %dirty_p, align 8
+  %res = add i64 %clean_v, %dirty_v
+  ret i64 %res
+}
+)",
+                                               karyo::Arch::X86_64);
+    ASSERT_NE(mod_cf, nullptr);
+    llvm::Function* F = mod_cf->module().getFunction("caller_frame_checks");
+    ASSERT_NE(F, nullptr);
+    auto* stk = llvm::cast<llvm::AllocaInst>(&F->getEntryBlock().front());
+    const llvm::DataLayout& dl = mod_cf->module().getDataLayout();
+    llvm::Value* dirty_a = nullptr;
+    llvm::Value* clean_a = nullptr;
+    for (llvm::Instruction& I : F->getEntryBlock()) {
+      if (I.getName() == "dirty_a") dirty_a = &I;
+      if (I.getName() == "clean_a") clean_a = &I;
+    }
+    ASSERT_NE(dirty_a, nullptr);
+    ASSERT_NE(clean_a, nullptr);
+    karyo::ir::AllocaProvenanceOptions cf_opts;
+    cf_opts.caller_frame_min_offset = 96;
+    EXPECT_FALSE(karyo::ir::must_derive_from_alloca(dirty_a, stk, nullptr, dl, cf_opts));
+    EXPECT_TRUE(karyo::ir::must_derive_from_alloca(clean_a, stk, nullptr, dl, cf_opts));
+    // Without caller_frame_min_offset, caller-frame loads fail closed:
+    EXPECT_FALSE(karyo::ir::must_derive_from_alloca(clean_a, stk, nullptr, dl));
+  }
+
+  // 3b. Adversarial caller-frame write via ptrtoint + add + inttoptr store, atomicrmw offset,
+  //     and int64-overflowing GEP index must all fail closed cleanly.
+  {
+    auto mod_adv = karyo::LiftedModule::from_ir(R"(
+define i64 @provenance_adversarial(i64 %heap_val, ptr addrspace(1) %heap_slot) {
+entry:
+  %stk = alloca [128 x i8], align 16
+  %pti = ptrtoint ptr %stk to i64
+
+  ; Store to caller-frame offset 96 through ptrtoint->add->inttoptr must invalidate caller-frame load at 96:
+  %cf_p = getelementptr i8, ptr %stk, i64 96
+  %cf_load = load i64, ptr %cf_p, align 8
+  %cf_cand = add i64 %pti, %cf_load
+  %w_addr = add i64 %pti, 96
+  %w_ptr = inttoptr i64 %w_addr to ptr addrspace(1)
+  store i64 7, ptr addrspace(1) %w_ptr, align 8
+
+  ; AtomicRMW return value can hold spilled %stk cancellation -> must fail may_ref_base:
+  %old = atomicrmw xchg ptr addrspace(1) %heap_slot, i64 %heap_val seq_cst
+  %rmw_cand = add i64 %pti, %old
+
+  ; Large GEP index overflowing int64 byte offset must be rejected without UB:
+  %big_gep = getelementptr i64, ptr %stk, i64 4611686018427387904
+  %big_pti = ptrtoint ptr %big_gep to i64
+  %big_cand = add i64 %big_pti, 0
+  ret i64 %big_cand
+}
+)",
+                                                karyo::Arch::X86_64);
+    ASSERT_NE(mod_adv, nullptr);
+    llvm::Function* F = mod_adv->module().getFunction("provenance_adversarial");
+    ASSERT_NE(F, nullptr);
+    auto* stk = llvm::cast<llvm::AllocaInst>(&F->getEntryBlock().front());
+    const llvm::DataLayout& dl = mod_adv->module().getDataLayout();
+    auto find_val = [&](llvm::StringRef name) -> llvm::Value* {
+      for (llvm::Instruction& I : F->getEntryBlock()) {
+        if (I.getName() == name) return &I;
+      }
+      return nullptr;
+    };
+    llvm::Value* cf_cand = find_val("cf_cand");
+    llvm::Value* rmw_cand = find_val("rmw_cand");
+    llvm::Value* big_cand = find_val("big_cand");
+    ASSERT_NE(cf_cand, nullptr);
+    ASSERT_NE(rmw_cand, nullptr);
+    ASSERT_NE(big_cand, nullptr);
+
+    karyo::ir::AllocaProvenanceOptions cf_opts;
+    cf_opts.caller_frame_min_offset = 96;
+    EXPECT_FALSE(karyo::ir::must_derive_from_alloca(cf_cand, stk, nullptr, dl, cf_opts));
+    EXPECT_FALSE(karyo::ir::must_derive_from_alloca(rmw_cand, stk, nullptr, dl));
+    EXPECT_FALSE(karyo::ir::must_derive_from_alloca(big_cand, stk, nullptr, dl));
+  }
+
+  // 3c. Self-store escape, unreachable non-PHI select cycle, and vector bitcast arithmetic
+  //     must all be rejected cleanly without crashing or unsoundly attaching provenance.
+  {
+    auto mod_edge = karyo::LiftedModule::from_ir(R"(
+define i64 @provenance_edge_counterexamples(i1 %c, i64 %heap) {
+entry:
+  %stk = alloca [128 x i8], align 16
+  %pti = ptrtoint ptr %stk to i64
+
+  ; (a) Self-store escape: storing %stk into itself allows reload + untracked caller-frame write.
+  store ptr %stk, ptr %stk, align 8
+  %reloaded = load ptr, ptr %stk, align 8
+  %reloaded_i = ptrtoint ptr %reloaded to i64
+  %cancel = sub i64 %heap, %reloaded_i
+  %cf_wr = getelementptr i8, ptr %reloaded, i64 96
+  store i64 %cancel, ptr %cf_wr, align 8
+  %cf_rd = getelementptr i8, ptr %stk, i64 96
+  %cf_val = load i64, ptr %cf_rd, align 8
+  %self_addr = add i64 %pti, %cf_val
+  %self_p = inttoptr i64 %self_addr to ptr addrspace(1)
+  %v_self = load i64, ptr addrspace(1) %self_p, align 8
+
+  ; (b) Vector bitcast lane addition has no carry between lanes and must be rejected.
+  %vec = bitcast i64 %pti to <2 x i32>
+  %vadd = add <2 x i32> %vec, <i32 4, i32 0>
+  %back = bitcast <2 x i32> %vadd to i64
+  %vec_p = inttoptr i64 %back to ptr addrspace(1)
+  %v_vec = load i64, ptr addrspace(1) %vec_p, align 8
+
+  %res = add i64 %v_self, %v_vec
+  ret i64 %res
+
+dead:
+  ; (c) Unreachable non-PHI select cycle must not be treated as Derived or crash build_offset.
+  %x = select i1 %c, i64 %pti, i64 %x
+  %cyc_p = inttoptr i64 %x to ptr addrspace(1)
+  %v_cyc = load i64, ptr addrspace(1) %cyc_p, align 8
+  br label %dead
+}
+)",
+                                                 karyo::Arch::X86_64);
+    ASSERT_NE(mod_edge, nullptr);
+    llvm::Function* F = mod_edge->module().getFunction("provenance_edge_counterexamples");
+    ASSERT_NE(F, nullptr);
+    auto* stk = llvm::cast<llvm::AllocaInst>(&F->getEntryBlock().front());
+    karyo::ir::AllocaProvenanceOptions cf_opts;
+    cf_opts.caller_frame_min_offset = 96;
+    EXPECT_EQ(karyo::passes::attach_provenance_alloca_accesses(*F, stk, karyo::Arch::X86_64, cf_opts), 0u);
+    std::string err;
+    ASSERT_TRUE(mod_edge->verify(&err)) << err;
+  }
+
+  // 4. Unified extract_const_target_va unwraps freeze(bitcast(gep(inttoptr))) + masks x86-32,
+  //    and canonicalize_constant_calls resolves constant GEP-offset calls + masks 32-bit VAs.
+  {
+    auto mod_va = karyo::LiftedModule::from_ir(R"(
+target datalayout = "e-m:x-p:32:32-p1:32:32-i64:64-f80:32-n8:16:32-a:0:32-S32"
+target triple = "i386-pc-windows-msvc"
+
+define i32 @va_call(i32 %x) {
+entry:
+  %base = inttoptr i64 4299165696 to ptr
+  %gep = getelementptr i8, ptr %base, i32 16
+  %fr = freeze ptr %gep
+  %r = call i32 %fr(i32 %x)
+  ret i32 %r
+}
+)",
+                                               karyo::Arch::X86);
+    ASSERT_NE(mod_va, nullptr);
+    llvm::Function* F = mod_va->module().getFunction("va_call");
+    ASSERT_NE(F, nullptr);
+    llvm::CallInst* ci = nullptr;
+    for (llvm::Instruction& I : F->getEntryBlock()) {
+      if (auto* c = llvm::dyn_cast<llvm::CallInst>(&I)) ci = c;
+    }
+    ASSERT_NE(ci, nullptr);
+    const llvm::DataLayout& dl = mod_va->module().getDataLayout();
+    auto va = karyo::ir::extract_const_target_va(ci->getCalledOperand(), dl, karyo::Arch::X86);
+    ASSERT_TRUE(va.has_value());
+    EXPECT_EQ(*va, 0x00401010ULL);
+    const uint32_t canon =
+        karyo::passes::canonicalize_constant_calls(mod_va->module(), {{0x00400000ULL, 0x00410000ULL}});
+    EXPECT_EQ(canon, 1u);
+    EXPECT_NE(mod_va->to_ir_string().find("call i32 @sub_401010"), std::string::npos);
   }
 }

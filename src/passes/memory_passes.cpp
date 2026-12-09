@@ -251,18 +251,12 @@ uint32_t promote_stack(llvm::Module& mod, Arch arch) {
 
     auto extract_stack_ptr_off = [&](llvm::Value* ptr_op) -> std::optional<OffInfo> {
       int64_t extra = 0;
-      while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ptr_op)) {
-        llvm::APInt ap = ir::gep_offset_apint(dl, gep);
-        if (!gep->accumulateConstantOffset(dl, ap)) return std::nullopt;
-        if (__builtin_add_overflow(extra, ap.getSExtValue(), &extra)) return std::nullopt;
-        ptr_op = gep->getPointerOperand();
-      }
-      if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr_op)) {
-        if (auto base_info = resolve_off(itp->getOperand(0))) {
-          int64_t total = 0;
-          if (__builtin_add_overflow(base_info->off, extra, &total)) return std::nullopt;
-          return OffInfo{total, base_info->align_req};
-        }
+      llvm::Value* addr = ir::unwrap_target_int_offset(ptr_op, dl, extra);
+      if (!addr) return std::nullopt;
+      if (auto base_info = resolve_off(addr)) {
+        int64_t total = 0;
+        if (__builtin_add_overflow(base_info->off, extra, &total)) return std::nullopt;
+        return OffInfo{total, base_info->align_req};
       }
       return std::nullopt;
     };

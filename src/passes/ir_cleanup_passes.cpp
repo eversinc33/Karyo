@@ -195,19 +195,11 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
         auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst);
         if (!ci || ci->getCalledFunction() != nullptr) continue;
         llvm::Value* callee = ci->getCalledOperand();
-        llvm::ConstantInt* cva = nullptr;
-        if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(callee)) {
-          if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
-            cva = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0));
-          }
-        } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(callee)) {
-          cva = llvm::dyn_cast<llvm::ConstantInt>(itp->getOperand(0));
-        }
-        if (!cva || cva->getBitWidth() > 64) continue;
-        unsigned ptr_bits = dl.getPointerSizeInBits(callee->getType()->getPointerAddressSpace());
-        VA va = cva->getValue().zextOrTrunc(ptr_bits).getZExtValue();
-        if (!in_ranges(va)) continue;
-        targets.emplace_back(ci, va);
+        const unsigned ptr_bits = dl.getPointerSizeInBits(callee->getType()->getPointerAddressSpace());
+        const Arch call_arch = (ptr_bits == 32) ? Arch::X86 : Arch::X86_64;
+        auto opt_va = ir::extract_const_target_va(callee, dl, call_arch);
+        if (!opt_va || !in_ranges(*opt_va)) continue;
+        targets.emplace_back(ci, *opt_va);
       }
     }
   }

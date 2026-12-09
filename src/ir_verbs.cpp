@@ -294,9 +294,9 @@ std::vector<IRBasicBlockInfo> LiftedModule::inspect_blocks() const {
         };
         if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op)) {
           extract_const_int(ci);
-        } else if (const auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(op)) {
-          if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
-            if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))) {
+        } else if (llvm::isa<llvm::ConstantExpr>(op)) {
+          if (const llvm::Value* iv = ir::unwrap_inttoptr_operand(op)) {
+            if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(iv)) {
               extract_const_int(ci);
             }
           }
@@ -726,14 +726,12 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
   uint64_t elem_scale = 1;
   bool is_gep = false;
 
-  if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr)) {
-    llvm::Value* addr = itp->getOperand(0);
+  if (llvm::Value* addr = ir::unwrap_inttoptr_operand(ptr)) {
     if (addr->getType()->isIntegerTy() && addr->getType()->getIntegerBitWidth() >= ptr_bits) {
       if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(addr); bo && bo->getOpcode() == llvm::Instruction::Add) {
         auto matches_base = [&](llvm::Value* v) {
           auto* c = llvm::dyn_cast<llvm::ConstantInt>(v);
-          return c && c->getValue().getActiveBits() <= 64 &&
-                 c->getValue().zextOrTrunc(ptr_bits).getZExtValue() == base_va;
+          return c && c->getValue().getActiveBits() <= 64 && ir::mask_va(c->getZExtValue(), arch_) == base_va;
         };
         if (matches_base(bo->getOperand(0))) {
           idx_val = bo->getOperand(1);
@@ -741,8 +739,7 @@ bool LiftedModule::fold_table_load(uint32_t bb_index, uint32_t inst_index, VA ba
           idx_val = bo->getOperand(0);
         }
       } else if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(addr);
-                 ci && ci->getValue().getActiveBits() <= 64 &&
-                 ci->getValue().zextOrTrunc(ptr_bits).getZExtValue() == base_va) {
+                 ci && ci->getValue().getActiveBits() <= 64 && ir::mask_va(ci->getZExtValue(), arch_) == base_va) {
         idx_val = llvm::ConstantInt::get(llvm::Type::getIntNTy(*ctx_, ptr_bits), 0);
       }
     }

@@ -2,9 +2,11 @@
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
 
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -435,6 +437,178 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
     clob_fn->eraseFromParent();
   }
   return changes;
+}
+
+uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst* base_alloca, Arch arch,
+                                           const ir::AllocaProvenanceOptions& opts) {
+  if (!base_alloca || fn.isDeclaration() || fn.empty()) return 0;
+  llvm::Module* mod = fn.getParent();
+  if (!mod) return 0;
+
+  llvm::LLVMContext& lctx = mod->getContext();
+  const llvm::DataLayout& dl = mod->getDataLayout();
+  auto* i8_ty = llvm::Type::getInt8Ty(lctx);
+  auto* i64_ty = llvm::Type::getInt64Ty(lctx);
+  const unsigned ptr_idx_bits = dl.getIndexSizeInBits(base_alloca->getAddressSpace());
+
+  llvm::BasicBlock& entry_bb = fn.getEntryBlock();
+  auto first_non_alloca_it = entry_bb.begin();
+  while (first_non_alloca_it != entry_bb.end()) {
+    if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&*first_non_alloca_it); ai && ai->isStaticAlloca()) {
+      ++first_non_alloca_it;
+    } else {
+      break;
+    }
+  }
+  llvm::Instruction* entry_insert_pt =
+      (first_non_alloca_it != entry_bb.end()) ? &*first_non_alloca_it : entry_bb.getTerminator();
+
+  auto insert_pt_for = [&](llvm::Value* v) -> llvm::Instruction* {
+    if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
+      if (auto* phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+        return &*phi->getParent()->getFirstInsertionPt();
+      }
+      return inst;
+    }
+    return entry_insert_pt;
+  };
+
+  auto widen_step = [&](llvm::IRBuilder<>& sb, llvm::Value* step) -> llvm::Value* {
+    if (step->getType() == i64_ty) return step;
+    return (arch == Arch::X86) ? sb.CreateSExtOrTrunc(step, i64_ty) : sb.CreateZExtOrTrunc(step, i64_ty);
+  };
+
+  std::vector<llvm::Instruction*> mem_insts;
+  for (auto& BB : fn) {
+    for (auto& I : BB) {
+      if (ir::get_mem_ptr_if_as(&I, kTargetAS)) mem_insts.push_back(&I);
+    }
+  }
+  if (mem_insts.empty()) return 0;
+
+  llvm::DenseMap<llvm::Value*, llvm::Value*> offset_cache;
+  uint32_t attached = 0;
+
+  for (llvm::Instruction* mi : mem_insts) {
+    llvm::Value* ptr_op = ir::get_mem_ptr_if_as(mi, kTargetAS);
+    int64_t extra_const_off = 0;
+    llvm::Value* addr = ir::unwrap_target_int_offset(ptr_op, dl, extra_const_off);
+    if (!addr) continue;
+
+    ir::AllocaProvenancePlan plan = ir::analyze_alloca_provenance(addr, base_alloca, nullptr, dl, opts);
+    if (!plan.derived) continue;
+
+    auto build_offset = [&](llvm::Value* v, auto& self) -> llvm::Value* {
+      if (auto it = offset_cache.find(v); it != offset_cache.end()) return it->second;
+      if (v == base_alloca) {
+        return llvm::ConstantInt::get(i64_ty, 0);
+      }
+      if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v); ir::is_full_width_ptrtoint(pti, dl)) {
+        llvm::Value* res = self(pti->getPointerOperand(), self);
+        offset_cache[v] = res;
+        return res;
+      }
+      if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(v)) {
+        llvm::Value* off = self(gep->getPointerOperand(), self);
+        llvm::IRBuilder<> gb(insert_pt_for(gep));
+        int64_t const_bytes = 0;
+        for (llvm::gep_type_iterator gti = llvm::gep_type_begin(gep), gte = llvm::gep_type_end(gep); gti != gte;
+             ++gti) {
+          llvm::Value* idx = gti.getOperand();
+          if (gti.isStruct()) {
+            const uint64_t elem_off =
+                dl.getStructLayout(gti.getStructTypeOrNull())
+                    ->getElementOffset(static_cast<unsigned>(llvm::cast<llvm::ConstantInt>(idx)->getZExtValue()));
+            (void)__builtin_add_overflow(const_bytes, static_cast<int64_t>(elem_off), &const_bytes);
+          } else {
+            const uint64_t elem_sz = dl.getTypeAllocSize(gti.getIndexedType()).getFixedValue();
+            if (elem_sz == 0) continue;
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(idx)) {
+              const int64_t signed_idx = ci->getValue().sextOrTrunc(ptr_idx_bits).sextOrTrunc(64).getSExtValue();
+              int64_t scaled = 0;
+              (void)__builtin_mul_overflow(signed_idx, static_cast<int64_t>(elem_sz), &scaled);
+              (void)__builtin_add_overflow(const_bytes, scaled, &const_bytes);
+            } else {
+              llvm::Type* idx_ty = llvm::Type::getIntNTy(lctx, ptr_idx_bits);
+              llvm::Value* idx_narrow = (idx->getType() == idx_ty) ? idx : gb.CreateSExtOrTrunc(idx, idx_ty);
+              llvm::Value* idx64 = (ptr_idx_bits == 64) ? idx_narrow : gb.CreateSExt(idx_narrow, i64_ty);
+              llvm::Value* scaled =
+                  (elem_sz == 1) ? idx64 : gb.CreateMul(idx64, llvm::ConstantInt::get(i64_ty, elem_sz));
+              off = gb.CreateAdd(off, scaled);
+            }
+          }
+        }
+        if (const_bytes != 0) {
+          off = gb.CreateAdd(off, llvm::ConstantInt::get(i64_ty, static_cast<uint64_t>(const_bytes)));
+        }
+        offset_cache[v] = off;
+        return off;
+      }
+      if (auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(v)) {
+        llvm::Value* res = self(bc->getOperand(0), self);
+        offset_cache[v] = res;
+        return res;
+      }
+      if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(v)) {
+        llvm::Value* res = self(fr->getOperand(0), self);
+        offset_cache[fr] = res;
+        return res;
+      }
+      if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
+        llvm::Value* res = self(ci->getOperand(0), self);
+        offset_cache[ci] = res;
+        return res;
+      }
+      if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+        llvm::IRBuilder<> pb(phi);
+        auto* rphi = pb.CreatePHI(i64_ty, phi->getNumIncomingValues(), "karyo_stk_idx");
+        offset_cache[phi] = rphi;
+        for (unsigned pi = 0; pi < phi->getNumIncomingValues(); ++pi) {
+          rphi->addIncoming(self(phi->getIncomingValue(pi), self), phi->getIncomingBlock(pi));
+        }
+        return rphi;
+      }
+      if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+        llvm::IRBuilder<> sb(sel);
+        llvm::Value* res =
+            sb.CreateSelect(sel->getCondition(), self(sel->getTrueValue(), self), self(sel->getFalseValue(), self));
+        offset_cache[sel] = res;
+        return res;
+      }
+      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+        llvm::IRBuilder<> sb(bo);
+        const bool rhs_base = plan.rhs_is_base.lookup(bo);
+        llvm::Value* base_side = rhs_base ? bo->getOperand(1) : bo->getOperand(0);
+        llvm::Value* other_side = rhs_base ? bo->getOperand(0) : bo->getOperand(1);
+        llvm::Value* res = nullptr;
+        if (bo->getOpcode() == llvm::Instruction::Sub) {
+          res = sb.CreateSub(self(base_side, self), widen_step(sb, other_side));
+        } else if (bo->getOpcode() == llvm::Instruction::And) {
+          const auto* cm = llvm::cast<llvm::ConstantInt>(other_side);
+          const llvm::APInt inv = ~cm->getValue();
+          const uint64_t mask64 = ~inv.getZExtValue();
+          res = sb.CreateAnd(self(base_side, self), llvm::ConstantInt::get(i64_ty, mask64));
+        } else {
+          res = sb.CreateAdd(self(base_side, self), widen_step(sb, other_side));
+        }
+        offset_cache[bo] = res;
+        return res;
+      }
+      return llvm::ConstantInt::get(i64_ty, 0);
+    };
+
+    llvm::Value* rel_off = build_offset(addr, build_offset);
+    llvm::IRBuilder<> B(mi);
+    if (extra_const_off != 0) {
+      rel_off = B.CreateAdd(rel_off, llvm::ConstantInt::get(i64_ty, static_cast<uint64_t>(extra_const_off)));
+    }
+    llvm::Value* gep = B.CreateGEP(i8_ty, base_alloca, rel_off);
+    if (clone_mem_inst_with_ptr(mi, gep, B)) {
+      mi->eraseFromParent();
+      ++attached;
+    }
+  }
+  return attached;
 }
 
 }  // namespace passes

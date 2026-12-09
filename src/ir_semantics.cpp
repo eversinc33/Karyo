@@ -6,6 +6,7 @@
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
+#include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/Instruction.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -359,30 +360,50 @@ llvm::APInt gep_offset_apint(const llvm::DataLayout& dl, const llvm::Value* ptr)
   return llvm::APInt(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
 }
 
-std::optional<VA> extract_const_inttoptr_va(const llvm::Value* v, Arch arch) {
+const llvm::Value* unwrap_inttoptr_operand(const llvm::Value* v) {
+  if (const auto* itp = llvm::dyn_cast_or_null<llvm::IntToPtrInst>(v)) {
+    return itp->getOperand(0);
+  }
   if (const auto* ce = llvm::dyn_cast_or_null<llvm::ConstantExpr>(v);
       ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
-    if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0));
-        ci && ci->getValue().getActiveBits() <= 64) {
+    return ce->getOperand(0);
+  }
+  return nullptr;
+}
+
+llvm::Value* unwrap_inttoptr_operand(llvm::Value* v) {
+  return const_cast<llvm::Value*>(unwrap_inttoptr_operand(static_cast<const llvm::Value*>(v)));
+}
+
+std::optional<VA> extract_const_inttoptr_va(const llvm::Value* v, Arch arch) {
+  if (!llvm::isa_and_nonnull<llvm::ConstantExpr>(v)) return std::nullopt;
+  if (const llvm::Value* iv = unwrap_inttoptr_operand(v)) {
+    if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(iv); ci && ci->getValue().getActiveBits() <= 64) {
       return mask_va(ci->getZExtValue(), arch);
     }
   }
   return std::nullopt;
 }
 
-std::optional<VA> extract_const_target_va(const llvm::Value* ptr_val, const llvm::DataLayout& dl, Arch arch) {
-  if (!ptr_val) return std::nullopt;
-  if (auto va = extract_const_inttoptr_va(ptr_val, arch)) {
-    return va;
+namespace {
+
+std::optional<VA> extract_const_target_va_impl(const llvm::Value* ptr_val, const llvm::DataLayout& dl, Arch arch,
+                                               unsigned depth) {
+  if (!ptr_val || depth > 16) return std::nullopt;
+  if (const auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(ptr_val)) {
+    return extract_const_target_va_impl(bc->getOperand(0), dl, arch, depth + 1);
   }
-  if (const auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr_val)) {
-    if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(itp->getOperand(0));
-        ci && ci->getValue().getActiveBits() <= 64) {
+  if (const auto* fi = llvm::dyn_cast<llvm::FreezeInst>(ptr_val)) {
+    return extract_const_target_va_impl(fi->getOperand(0), dl, arch, depth + 1);
+  }
+  if (const llvm::Value* iv = unwrap_inttoptr_operand(ptr_val)) {
+    if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(iv); ci && ci->getValue().getActiveBits() <= 64) {
       return mask_va(ci->getZExtValue(), arch);
     }
+    return std::nullopt;
   }
   if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ptr_val)) {
-    if (auto base = extract_const_target_va(gep->getPointerOperand(), dl, arch)) {
+    if (auto base = extract_const_target_va_impl(gep->getPointerOperand(), dl, arch, depth + 1)) {
       llvm::APInt ap_off = gep_offset_apint(dl, gep);
       if (gep->accumulateConstantOffset(dl, ap_off) && ap_off.isSignedIntN(64)) {
         return mask_va(*base + static_cast<uint64_t>(ap_off.getSExtValue()), arch);
@@ -390,6 +411,12 @@ std::optional<VA> extract_const_target_va(const llvm::Value* ptr_val, const llvm
     }
   }
   return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<VA> extract_const_target_va(const llvm::Value* ptr_val, const llvm::DataLayout& dl, Arch arch) {
+  return extract_const_target_va_impl(ptr_val, dl, arch, 0);
 }
 
 llvm::Value* unwrap_target_int_offset(llvm::Value* ptr_op, const llvm::DataLayout& dl, int64_t& extra_const) {
@@ -402,11 +429,7 @@ llvm::Value* unwrap_target_int_offset(llvm::Value* ptr_op, const llvm::DataLayou
     extra_const = next_const;
     ptr_op = gep->getPointerOperand();
   }
-  if (auto* itp = llvm::dyn_cast_or_null<llvm::IntToPtrInst>(ptr_op)) return itp->getOperand(0);
-  if (auto* ce = llvm::dyn_cast_or_null<llvm::ConstantExpr>(ptr_op)) {
-    if (ce->getOpcode() == llvm::Instruction::IntToPtr) return ce->getOperand(0);
-  }
-  return nullptr;
+  return unwrap_inttoptr_operand(ptr_op);
 }
 
 llvm::Value* get_mem_ptr_if_as(llvm::Instruction* inst, unsigned addrspace, bool skip_volatile_atomic) {
@@ -816,25 +839,212 @@ bool is_full_width_ptrtoint(const llvm::Value* v, const llvm::DataLayout& dl) {
          pti->getType()->getIntegerBitWidth() == dl.getPointerSizeInBits(pti->getPointerAddressSpace());
 }
 
-bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaInst* base_alloca, const llvm::Value* base_int,
-                             const llvm::DataLayout& dl) {
-  if (!val || !base_alloca) return false;
+AllocaProvenancePlan analyze_alloca_provenance(const llvm::Value* val, const llvm::AllocaInst* base_alloca,
+                                               const llvm::Value* base_int, const llvm::DataLayout& dl,
+                                               const AllocaProvenanceOptions& opts) {
+  AllocaProvenancePlan plan;
+  if (!val || !base_alloca) return plan;
   const unsigned alloca_ptr_bits = dl.getPointerSizeInBits(base_alloca->getAddressSpace());
 
-  auto is_base = [&](const llvm::Value* v) -> bool {
-    if (!v) return false;
-    if (v == base_alloca || (base_int && v == base_int)) return true;
-    if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v)) {
-      if (!is_full_width_ptrtoint(pti, dl)) {
-        return false;
+  auto is_base = [&](const llvm::Value* v) -> bool { return v && (v == base_alloca || (base_int && v == base_int)); };
+
+  struct CallerWriteRange {
+    int64_t lo = 0;
+    uint64_t sz = 0;
+  };
+  bool caller_writes_scanned = false;
+  bool has_unknown_alloca_write = false;
+  std::vector<CallerWriteRange> alloca_writes;
+
+  auto ensure_caller_writes_scanned = [&]() {
+    if (caller_writes_scanned) return;
+    caller_writes_scanned = true;
+    struct TrackItem {
+      const llvm::Value* v = nullptr;
+      bool is_ptr = true;
+      bool const_ok = true;
+      int64_t off = 0;
+    };
+    llvm::DenseMap<const llvm::Value*, std::pair<bool, int64_t>> seen_state;
+    std::vector<TrackItem> pwork{{base_alloca, true, true, 0}};
+    seen_state[base_alloca] = {true, 0};
+
+    auto push_state = [&](const llvm::Value* v, bool is_ptr, bool const_ok, int64_t off) {
+      auto it = seen_state.find(v);
+      if (it == seen_state.end()) {
+        seen_state[v] = {const_ok, off};
+        pwork.push_back(TrackItem{v, is_ptr, const_ok, off});
+      } else if (it->second.first && (!const_ok || it->second.second != off)) {
+        it->second = {false, 0};
+        pwork.push_back(TrackItem{v, is_ptr, false, 0});
       }
-      llvm::APInt ap_off = gep_offset_apint(dl, pti->getPointerOperand());
-      if (pti->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, ap_off, /*AllowNonInbounds=*/true) ==
-          base_alloca) {
-        return true;
+    };
+
+    auto record_write = [&](bool const_ok, int64_t lo, uint64_t sz) {
+      if (!const_ok || sz == 0) {
+        has_unknown_alloca_write = true;
+        return;
+      }
+      alloca_writes.push_back(CallerWriteRange{lo, sz});
+    };
+
+    while (!pwork.empty() && !has_unknown_alloca_write) {
+      TrackItem cur = pwork.back();
+      pwork.pop_back();
+      for (const llvm::User* u : cur.v->users()) {
+        if (!cur.is_ptr) {
+          if (const auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(u)) {
+            const bool ptr_ok = cur.const_ok && itp->getType()->isPointerTy() &&
+                                dl.getPointerSizeInBits(itp->getType()->getPointerAddressSpace()) == alloca_ptr_bits;
+            push_state(itp, /*is_ptr=*/true, ptr_ok, ptr_ok ? cur.off : 0);
+          } else if (const auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(u);
+                     ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
+            const bool ptr_ok = cur.const_ok && ce->getType()->isPointerTy() &&
+                                dl.getPointerSizeInBits(ce->getType()->getPointerAddressSpace()) == alloca_ptr_bits;
+            push_state(ce, /*is_ptr=*/true, ptr_ok, ptr_ok ? cur.off : 0);
+          } else if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(u)) {
+            const auto opc = bo->getOpcode();
+            const llvm::ConstantInt* ci = nullptr;
+            bool is_sub = false;
+            if (opc == llvm::Instruction::Add) {
+              if (bo->getOperand(0) == cur.v) ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+              else if (bo->getOperand(1) == cur.v) ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
+            } else if (opc == llvm::Instruction::Sub && bo->getOperand(0) == cur.v) {
+              ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+              is_sub = true;
+            }
+            bool next_ok = false;
+            int64_t next_off = 0;
+            if (cur.const_ok && bo->getType()->isIntegerTy(alloca_ptr_bits) && ci && ci->getValue().isSignedIntN(64)) {
+              const int64_t cval = ci->getSExtValue();
+              next_ok = is_sub ? !__builtin_sub_overflow(cur.off, cval, &next_off)
+                               : !__builtin_add_overflow(cur.off, cval, &next_off);
+              if (next_ok && alloca_ptr_bits == 32 && (next_off < INT32_MIN || next_off > INT32_MAX)) {
+                next_ok = false;
+              }
+            }
+            push_state(bo, /*is_ptr=*/false, next_ok, next_off);
+          } else if (llvm::isa<llvm::CastInst>(u) || llvm::isa<llvm::FreezeInst>(u) || llvm::isa<llvm::PHINode>(u) ||
+                     llvm::isa<llvm::SelectInst>(u)) {
+            push_state(u, /*is_ptr=*/false, false, 0);
+          } else if (llvm::isa<llvm::CmpInst>(u)) {
+            continue;
+          } else {
+            has_unknown_alloca_write = true;
+          }
+          continue;
+        }
+
+        if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(u)) {
+          if (gep->getPointerOperand() != cur.v) {
+            has_unknown_alloca_write = true;
+            break;
+          }
+          bool next_ok = false;
+          int64_t next_off = 0;
+          if (cur.const_ok) {
+            llvm::APInt ap = gep_offset_apint(dl, gep);
+            int64_t sum = 0;
+            if (gep->accumulateConstantOffset(dl, ap) && ap.isSignedIntN(64) &&
+                !__builtin_add_overflow(cur.off, ap.getSExtValue(), &sum)) {
+              if (alloca_ptr_bits != 32 || (sum >= INT32_MIN && sum <= INT32_MAX)) {
+                next_ok = true;
+                next_off = sum;
+              }
+            }
+          }
+          push_state(gep, /*is_ptr=*/true, next_ok, next_off);
+        } else if (llvm::isa<llvm::BitCastOperator>(u) || llvm::isa<llvm::FreezeInst>(u)) {
+          push_state(u, /*is_ptr=*/true, cur.const_ok, cur.off);
+        } else if (const auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(u)) {
+          const bool ptr_ok = cur.const_ok && asc->getType()->isPointerTy() &&
+                              dl.getPointerSizeInBits(asc->getType()->getPointerAddressSpace()) == alloca_ptr_bits;
+          push_state(asc, /*is_ptr=*/true, ptr_ok, ptr_ok ? cur.off : 0);
+        } else if (llvm::isa<llvm::PHINode>(u) || llvm::isa<llvm::SelectInst>(u)) {
+          push_state(u, /*is_ptr=*/true, false, 0);
+        } else if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(u)) {
+          if (is_full_width_ptrtoint(pti, dl)) {
+            push_state(pti, /*is_ptr=*/false, cur.const_ok, cur.off);
+          } else {
+            push_state(pti, /*is_ptr=*/false, false, 0);
+          }
+        } else if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(u)) {
+          if (st->getPointerOperand() == cur.v && st->getValueOperand() != cur.v) {
+            const llvm::TypeSize sz = dl.getTypeStoreSize(st->getValueOperand()->getType());
+            record_write(cur.const_ok && !sz.isScalable(), cur.off, sz.isScalable() ? 0 : sz.getFixedValue());
+          } else {
+            has_unknown_alloca_write = true;
+          }
+        } else if (const auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(u)) {
+          const llvm::TypeSize sz = dl.getTypeStoreSize(rmw->getValOperand()->getType());
+          record_write(
+              rmw->getPointerOperand() == cur.v && rmw->getValOperand() != cur.v && cur.const_ok && !sz.isScalable(),
+              cur.off, sz.isScalable() ? 0 : sz.getFixedValue());
+        } else if (const auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(u)) {
+          const llvm::TypeSize sz = dl.getTypeStoreSize(cx->getNewValOperand()->getType());
+          record_write(
+              cx->getPointerOperand() == cur.v && cx->getNewValOperand() != cur.v && cur.const_ok && !sz.isScalable(),
+              cur.off, sz.isScalable() ? 0 : sz.getFixedValue());
+        } else if (const auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(u)) {
+          if (mi->getRawDest() == cur.v) {
+            const auto* clen = llvm::dyn_cast<llvm::ConstantInt>(mi->getLength());
+            if (cur.const_ok && clen && clen->getValue().getActiveBits() <= 64) {
+              record_write(true, cur.off, clen->getZExtValue());
+            } else {
+              has_unknown_alloca_write = true;
+            }
+          }
+        } else if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(u)) {
+          if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb)) {
+            if (ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
+                ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end) {
+              continue;
+            }
+          }
+          if (const llvm::Function* cf = cb->getCalledFunction();
+              (cf && cf->getName() == intrinsics::kSymKeepArena) || (cb->onlyReadsMemory() && cb->use_empty())) {
+            continue;
+          }
+          has_unknown_alloca_write = true;
+        } else if (llvm::isa<llvm::LoadInst>(u) || llvm::isa<llvm::CmpInst>(u)) {
+          continue;
+        } else {
+          has_unknown_alloca_write = true;
+        }
       }
     }
-    return false;
+  };
+
+  auto is_clean_caller_frame_load = [&](const llvm::LoadInst* ld) -> bool {
+    if (!opts.caller_frame_min_offset || !ld || ld->isVolatile()) return false;
+    llvm::APInt loff = gep_offset_apint(dl, ld->getPointerOperand());
+    const llvm::Value* lbase =
+        ld->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, loff, /*AllowNonInbounds=*/true);
+    if (lbase != base_alloca || !loff.isSignedIntN(64)) return false;
+    const int64_t load_lo = loff.getSExtValue();
+    if (load_lo < *opts.caller_frame_min_offset) return false;
+    const llvm::TypeSize lsz = dl.getTypeStoreSize(ld->getType());
+    if (lsz.isScalable() || lsz.getFixedValue() == 0) return false;
+    const uint64_t load_bytes = lsz.getFixedValue();
+    if (load_bytes > static_cast<uint64_t>(INT64_MAX)) return false;
+    int64_t load_hi = 0;
+    if (__builtin_add_overflow(load_lo, static_cast<int64_t>(load_bytes), &load_hi)) return false;
+    if (alloca_ptr_bits == 32 && (load_lo < INT32_MIN || load_hi > static_cast<int64_t>(INT32_MAX) + 1)) {
+      return false;
+    }
+
+    ensure_caller_writes_scanned();
+    if (has_unknown_alloca_write) return false;
+    for (const CallerWriteRange& w : alloca_writes) {
+      if (w.sz > static_cast<uint64_t>(INT64_MAX)) return false;
+      int64_t w_hi = 0;
+      if (__builtin_add_overflow(w.lo, static_cast<int64_t>(w.sz), &w_hi)) return false;
+      if (alloca_ptr_bits == 32 && (w.lo < INT32_MIN || w_hi > static_cast<int64_t>(INT32_MAX) + 1)) {
+        return false;
+      }
+      if (load_lo < w_hi && w.lo < load_hi) return false;
+    }
+    return true;
   };
 
   std::unordered_map<const llvm::Value*, bool> ref_memo;
@@ -851,11 +1061,59 @@ bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaInst* bas
         found = true;
         break;
       }
-      if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
-        if (llvm::isa<llvm::LoadInst>(inst) || llvm::isa<llvm::CallBase>(inst)) {
+      if (opts.max_bounded_offset > 0 && cur->getType()->isIntegerTy() && cur->getType()->getIntegerBitWidth() <= 64) {
+        llvm::ConstantRange r = compute_value_range_native(const_cast<llvm::Value*>(cur), dl, 6);
+        if (!r.isEmptySet() && !r.isFullSet() && !r.isWrappedSet() && !r.getSignedMin().isNegative() &&
+            r.getUnsignedMax().ule(opts.max_bounded_offset)) {
+          continue;
+        }
+      }
+      if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(cur)) {
+        work.push_back(pti->getPointerOperand());
+      } else if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+        work.push_back(gep->getPointerOperand());
+        for (const llvm::Use& idx_u : gep->indices()) {
+          if (!llvm::isa<llvm::ConstantInt>(idx_u.get())) {
+            work.push_back(idx_u.get());
+          }
+        }
+      } else if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(cur)) {
+        if (is_clean_caller_frame_load(ld)) {
+          continue;
+        }
+        found = true;
+        break;
+      } else if (llvm::isa<llvm::AtomicRMWInst>(cur) || llvm::isa<llvm::AtomicCmpXchgInst>(cur) ||
+                 llvm::isa<llvm::VAArgInst>(cur)) {
+        found = true;
+        break;
+      } else if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(cur)) {
+        if (cb->isInlineAsm()) {
           found = true;
           break;
         }
+        const llvm::Function* cf = cb->getCalledFunction();
+        if (cf && cf->getName() == intrinsics::kEntryReg) {
+          continue;
+        }
+        if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb)) {
+          const auto id = ii->getIntrinsicID();
+          if (id == llvm::Intrinsic::frameaddress || id == llvm::Intrinsic::addressofreturnaddress ||
+              id == llvm::Intrinsic::sponentry || id == llvm::Intrinsic::stacksave) {
+            found = true;
+            break;
+          }
+        }
+        if (cb->doesNotAccessMemory()) {
+          if (!cf) work.push_back(cb->getCalledOperand());
+          for (const llvm::Value* arg : cb->args()) {
+            work.push_back(arg);
+          }
+          continue;
+        }
+        found = true;
+        break;
+      } else if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
         for (const llvm::Value* op : inst->operands()) {
           if (llvm::isa<llvm::Instruction>(op) || llvm::isa<llvm::Operator>(op)) {
             work.push_back(op);
@@ -871,34 +1129,81 @@ bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaInst* bas
     return found;
   };
 
+  auto gep_indices_valid = [&](const llvm::GEPOperator* gep) -> bool {
+    const unsigned ptr_idx_bits = dl.getIndexSizeInBits(gep->getPointerAddressSpace());
+    int64_t const_bytes = 0;
+    for (llvm::gep_type_iterator gti = llvm::gep_type_begin(gep), gte = llvm::gep_type_end(gep); gti != gte; ++gti) {
+      llvm::Value* idx = gti.getOperand();
+      if (gti.isStruct()) {
+        const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(idx);
+        llvm::StructType* st = gti.getStructTypeOrNull();
+        if (!ci || !st || ci->getValue().getActiveBits() > 64 || ci->getZExtValue() >= st->getNumElements()) {
+          return false;
+        }
+        const uint64_t elem_off = dl.getStructLayout(st)->getElementOffset(static_cast<unsigned>(ci->getZExtValue()));
+        if (elem_off > static_cast<uint64_t>(INT64_MAX) ||
+            __builtin_add_overflow(const_bytes, static_cast<int64_t>(elem_off), &const_bytes)) {
+          return false;
+        }
+      } else {
+        llvm::Type* ety = gti.getIndexedType();
+        if (!ety || !ety->isSized()) return false;
+        const llvm::TypeSize tsz = dl.getTypeAllocSize(ety);
+        if (tsz.isScalable()) return false;
+        const uint64_t elem_sz = tsz.getFixedValue();
+        if (elem_sz > static_cast<uint64_t>(INT64_MAX)) return false;
+        if (!idx->getType()->isIntegerTy()) return false;
+        if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(idx)) {
+          llvm::APInt idx_ext = ci->getValue().sextOrTrunc(ptr_idx_bits);
+          if (!idx_ext.isSignedIntN(64)) return false;
+          int64_t scaled = 0;
+          if (__builtin_mul_overflow(idx_ext.getSExtValue(), static_cast<int64_t>(elem_sz), &scaled)) return false;
+          if (__builtin_add_overflow(const_bytes, scaled, &const_bytes)) return false;
+        } else if (may_ref_base(idx)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
   enum class Prov : uint8_t { NonBase = 0, Derived = 1, Cycle = 2 };
   std::unordered_map<const llvm::Value*, Prov> memo;
-  std::unordered_set<const llvm::Value*> active;
+  llvm::DenseMap<const llvm::Value*, unsigned> active_depth;
 
-  std::function<Prov(const llvm::Value*, unsigned, bool&)> check = [&](const llvm::Value* cur, unsigned depth,
-                                                                       bool& out_hit_cycle) -> Prov {
+  std::function<Prov(const llvm::Value*, unsigned, unsigned&)> check = [&](const llvm::Value* cur, unsigned depth,
+                                                                           unsigned& out_min_cycle_depth) -> Prov {
     if (!cur || depth > 24) return Prov::NonBase;
+    if (!cur->getType()->isIntegerTy() && !cur->getType()->isPointerTy()) return Prov::NonBase;
     if (is_base(cur)) return Prov::Derived;
     if (auto it = memo.find(cur); it != memo.end()) return it->second;
-    if (!active.insert(cur).second) {
-      out_hit_cycle = true;
+    if (auto ait = active_depth.find(cur); ait != active_depth.end()) {
+      if (!llvm::isa<llvm::PHINode>(cur)) return Prov::NonBase;
+      out_min_cycle_depth = std::min(out_min_cycle_depth, ait->second);
       return Prov::Cycle;
     }
+    active_depth[cur] = depth;
 
-    bool sub_hit_cycle = false;
+    unsigned sub_min_cycle_depth = UINT_MAX;
     Prov res = Prov::NonBase;
-    if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
-      res = check(gep->getPointerOperand(), depth + 1, sub_hit_cycle);
+    if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(cur)) {
+      if (is_full_width_ptrtoint(pti, dl)) {
+        res = check(pti->getPointerOperand(), depth + 1, sub_min_cycle_depth);
+      }
+    } else if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+      if (gep_indices_valid(gep)) {
+        res = check(gep->getPointerOperand(), depth + 1, sub_min_cycle_depth);
+      }
     } else if (const auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(cur)) {
-      res = check(bc->getOperand(0), depth + 1, sub_hit_cycle);
+      res = check(bc->getOperand(0), depth + 1, sub_min_cycle_depth);
     } else if (const auto* fr = llvm::dyn_cast<llvm::FreezeInst>(cur)) {
-      res = check(fr->getOperand(0), depth + 1, sub_hit_cycle);
+      res = check(fr->getOperand(0), depth + 1, sub_min_cycle_depth);
     } else if (const auto* ci = llvm::dyn_cast<llvm::CastInst>(cur)) {
       auto opc = ci->getOpcode();
       if ((opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt) &&
           ci->getOperand(0)->getType()->isIntegerTy() &&
           ci->getOperand(0)->getType()->getIntegerBitWidth() >= alloca_ptr_bits) {
-        res = check(ci->getOperand(0), depth + 1, sub_hit_cycle);
+        res = check(ci->getOperand(0), depth + 1, sub_min_cycle_depth);
       }
     } else if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
       auto opc = bo->getOpcode();
@@ -908,75 +1213,106 @@ bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaInst* bas
                          (opc == llvm::Instruction::Or && (llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint() ||
                                                            llvm::haveNoCommonBitsSet(op0, op1, dl)));
       if (is_add_like) {
-        Prov p0 = check(op0, depth + 1, sub_hit_cycle);
+        unsigned c0 = UINT_MAX;
+        Prov p0 = check(op0, depth + 1, c0);
         if (p0 != Prov::NonBase && !may_ref_base(op1)) {
           res = p0;
+          sub_min_cycle_depth = std::min(sub_min_cycle_depth, c0);
+          plan.rhs_is_base[bo] = false;
         } else {
-          bool sub_hit_cycle1 = false;
-          Prov p1 = check(op1, depth + 1, sub_hit_cycle1);
+          unsigned c1 = UINT_MAX;
+          Prov p1 = check(op1, depth + 1, c1);
           if (p1 != Prov::NonBase && !may_ref_base(op0)) {
             res = p1;
-            sub_hit_cycle = sub_hit_cycle1;
+            sub_min_cycle_depth = std::min(sub_min_cycle_depth, c1);
+            plan.rhs_is_base[bo] = true;
           }
         }
       } else if (opc == llvm::Instruction::Sub) {
-        Prov p0 = check(op0, depth + 1, sub_hit_cycle);
+        unsigned c0 = UINT_MAX;
+        Prov p0 = check(op0, depth + 1, c0);
         if (p0 != Prov::NonBase && !may_ref_base(op1)) {
           res = p0;
+          sub_min_cycle_depth = std::min(sub_min_cycle_depth, c0);
+          plan.rhs_is_base[bo] = false;
         }
       } else if (opc == llvm::Instruction::And) {
-        auto try_align = [&](const llvm::Value* ptr_side, const llvm::Value* mask_side, bool& cyc) -> Prov {
+        auto try_align = [&](const llvm::Value* ptr_side, const llvm::Value* mask_side, bool rhs_base) -> Prov {
           const auto* cm = llvm::dyn_cast<llvm::ConstantInt>(mask_side);
           if (!cm || cm->getBitWidth() > 64) return Prov::NonBase;
           llvm::APInt inv = ~cm->getValue();
           if (inv.ule(63) && (inv + 1).isPowerOf2() && base_alloca->getAlign().value() >= (inv.getZExtValue() + 1)) {
-            return check(ptr_side, depth + 1, cyc);
+            unsigned c = UINT_MAX;
+            Prov p = check(ptr_side, depth + 1, c);
+            if (p != Prov::NonBase) {
+              sub_min_cycle_depth = std::min(sub_min_cycle_depth, c);
+              plan.rhs_is_base[bo] = rhs_base;
+            }
+            return p;
           }
           return Prov::NonBase;
         };
-        res = try_align(op0, op1, sub_hit_cycle);
+        res = try_align(op0, op1, false);
         if (res == Prov::NonBase) {
-          bool sub_hit_cycle1 = false;
-          res = try_align(op1, op0, sub_hit_cycle1);
-          if (res != Prov::NonBase) sub_hit_cycle = sub_hit_cycle1;
+          res = try_align(op1, op0, true);
         }
       }
     } else if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
-      Prov pt = check(sel->getTrueValue(), depth + 1, sub_hit_cycle);
-      if (pt != Prov::NonBase) {
-        Prov pf = check(sel->getFalseValue(), depth + 1, sub_hit_cycle);
-        if (pf != Prov::NonBase) {
-          res = (pt == Prov::Derived || pf == Prov::Derived) ? Prov::Derived : Prov::Cycle;
+      if (!sel->getCondition()->getType()->isIntegerTy(1)) {
+        res = Prov::NonBase;
+      } else {
+        unsigned ct = UINT_MAX;
+        Prov pt = check(sel->getTrueValue(), depth + 1, ct);
+        if (pt != Prov::NonBase) {
+          unsigned cf = UINT_MAX;
+          Prov pf = check(sel->getFalseValue(), depth + 1, cf);
+          if (pf != Prov::NonBase) {
+            sub_min_cycle_depth = std::min(ct, cf);
+            res = (pt == Prov::Derived || pf == Prov::Derived) ? Prov::Derived : Prov::Cycle;
+          }
         }
       }
     } else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(cur)) {
       if (phi->getNumIncomingValues() > 0) {
         bool any_nonbase = false;
         bool any_derived = false;
+        unsigned cphi = UINT_MAX;
         for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
-          Prov pi = check(phi->getIncomingValue(i), depth + 1, sub_hit_cycle);
+          unsigned ci_depth = UINT_MAX;
+          Prov pi = check(phi->getIncomingValue(i), depth + 1, ci_depth);
           if (pi == Prov::NonBase) {
             any_nonbase = true;
             break;
           }
+          cphi = std::min(cphi, ci_depth);
           if (pi == Prov::Derived) any_derived = true;
         }
         if (!any_nonbase) {
+          sub_min_cycle_depth = cphi;
           res = any_derived ? Prov::Derived : Prov::Cycle;
         }
       }
     }
 
-    active.erase(cur);
-    if (sub_hit_cycle) out_hit_cycle = true;
-    if (res == Prov::NonBase || !sub_hit_cycle || active.empty()) {
+    active_depth.erase(cur);
+    if (res == Prov::Cycle && sub_min_cycle_depth >= depth) {
+      res = Prov::NonBase;
+    }
+    out_min_cycle_depth = std::min(out_min_cycle_depth, sub_min_cycle_depth);
+    if (res == Prov::NonBase || sub_min_cycle_depth >= depth) {
       memo[cur] = res;
     }
     return res;
   };
 
-  bool root_hit_cycle = false;
-  return check(val, 0, root_hit_cycle) == Prov::Derived;
+  unsigned root_min_cycle_depth = UINT_MAX;
+  plan.derived = (check(val, 0, root_min_cycle_depth) == Prov::Derived);
+  return plan;
+}
+
+bool must_derive_from_alloca(const llvm::Value* val, const llvm::AllocaInst* base_alloca, const llvm::Value* base_int,
+                             const llvm::DataLayout& dl, const AllocaProvenanceOptions& opts) {
+  return analyze_alloca_provenance(val, base_alloca, base_int, dl, opts).derived;
 }
 
 }  // namespace karyo::ir
