@@ -37,6 +37,8 @@ constexpr uint32_t KARYO_UC_PROT_ALL = 7;
 constexpr int KARYO_UC_HOOK_CODE = 4;
 constexpr int KARYO_UC_HOOK_BLOCK = 8;
 constexpr int KARYO_UC_HOOK_MEM_WRITE = 2048;
+constexpr int KARYO_UC_HOOK_INSN = 2;
+constexpr int KARYO_UC_X86_INS_CPUID = 113;
 
 // Unicorn 2.1 x86 register IDs (verified from system unicorn/x86_const.py)
 constexpr int KARYO_UC_REG_CS = 11;
@@ -319,6 +321,22 @@ void bp_watch_hook_cb(uc_engine* uc, uint64_t address, uint32_t /*size*/, void* 
   auto regs = read_all_gprs(uc, ctx->arch, *ctx->rtable);
   regs[ctx->arch == Arch::X86_64 ? "rip" : "eip"] = static_cast<VA>(address);
   ctx->bp_hits->push_back(BreakpointHit{ctx->count, static_cast<VA>(address), std::move(regs)});
+}
+
+int cpuid_hook_cb(uc_engine* uc, void* user_data) {
+  auto* ctx = static_cast<TraceHookCtx*>(user_data);
+  const bool is64 = ctx->arch == Arch::X86_64;
+  uint64_t leaf = 0;
+  uc_reg_read(uc, is64 ? KARYO_UC_REG_RAX : KARYO_UC_REG_EAX, &leaf);
+  auto it = ctx->opts->cpuid.find(static_cast<uint32_t>(leaf));
+  if (it == ctx->opts->cpuid.end()) return 0;
+  const int regs64[4] = {KARYO_UC_REG_RAX, KARYO_UC_REG_RBX, KARYO_UC_REG_RCX, KARYO_UC_REG_RDX};
+  const int regs32[4] = {KARYO_UC_REG_EAX, KARYO_UC_REG_EBX, KARYO_UC_REG_ECX, KARYO_UC_REG_EDX};
+  for (int i = 0; i < 4; ++i) {
+    uint64_t v = it->second[i];
+    uc_reg_write(uc, is64 ? regs64[i] : regs32[i], &v);
+  }
+  return 1;
 }
 
 void bp_stop_hook_cb(uc_engine* uc, uint64_t address, uint32_t /*size*/, void* user_data) {
@@ -1004,6 +1022,14 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     if (!check_uc(uc_hook_add(guard.uc, &hh_block, KARYO_UC_HOOK_BLOCK, reinterpret_cast<void*>(&block_hook_cb),
                               &hook_ctx, 1, 0),
                   "uc_hook_add(block)")) {
+      return res;
+    }
+  }
+  if (!opts.cpuid.empty()) {
+    uc_hook hh_cpuid = 0;
+    if (!check_uc(uc_hook_add(guard.uc, &hh_cpuid, KARYO_UC_HOOK_INSN, reinterpret_cast<void*>(&cpuid_hook_cb),
+                              &hook_ctx, 1, 0, KARYO_UC_X86_INS_CPUID),
+                  "uc_hook_add(cpuid)")) {
       return res;
     }
   }

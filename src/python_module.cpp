@@ -29,6 +29,10 @@
 #include <utility>
 #include <vector>
 
+#if PY_VERSION_HEX < 0x030D0000
+#define Py_IsFinalizing _Py_IsFinalizing
+#endif
+
 namespace nb = nanobind;
 
 namespace {
@@ -441,6 +445,12 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   opts.stack_top = nb::cast<karyo::VA>(cfg.attr("stack_top"));
   opts.sentinel_va = nb::cast<karyo::VA>(cfg.attr("sentinel_va"));
   opts.teb_base = nb::cast<karyo::VA>(cfg.attr("teb_base"));
+  if (nb::object tsc = cfg.attr("concrete_tsc"); !tsc.is_none()) opts.concrete_tsc = nb::cast<uint64_t>(tsc);
+  for (auto [k, v] : nb::cast<nb::dict>(cfg.attr("concrete_cpuid"))) {
+    auto vals = nb::cast<std::vector<uint32_t>>(v);
+    if (vals.size() != 4) throw std::invalid_argument("concrete_cpuid values must be (eax, ebx, ecx, edx)");
+    opts.concrete_cpuid[nb::cast<uint32_t>(k)] = {vals[0], vals[1], vals[2], vals[3]};
+  }
   opts.initial_regs = parse_reg_map(cfg.attr("initial_regs"));
   opts.symbolic_regs = parse_iter_vec<std::string>(cfg.attr("symbolic_regs"), "symbolic_regs entries must be str");
   {
@@ -1827,7 +1837,7 @@ NB_MODULE(_karyo_native, m) {
              std::optional<std::vector<std::pair<karyo::VA, size_t>>> watch_ranges, size_t max_write_events,
              uint32_t stop_after_indirect_jumps, std::optional<std::vector<karyo::VA>> break_pcs,
              std::optional<std::vector<karyo::VA>> watch_pcs, size_t max_bp_hits, bool capture_write_regs,
-             nb::object input_case_obj) {
+             nb::object input_case_obj, nb::object cpuid) {
             karyo::EmulationOptions opts;
             opts.initial_regs = parse_reg_map(regs);
             opts.stop_va = stop_va;
@@ -1845,6 +1855,13 @@ NB_MODULE(_karyo_native, m) {
             if (watch_pcs) opts.watch_pcs = std::move(*watch_pcs);
             opts.max_bp_hits = max_bp_hits;
             opts.capture_write_regs = capture_write_regs;
+            if (!cpuid.is_none()) {
+              for (auto [k, v] : nb::cast<nb::dict>(cpuid)) {
+                auto vals = nb::cast<std::vector<uint32_t>>(v);
+                if (vals.size() != 4) throw std::invalid_argument("cpuid values must be (eax, ebx, ecx, edx)");
+                opts.cpuid[nb::cast<uint32_t>(k)] = {vals[0], vals[1], vals[2], vals[3]};
+              }
+            }
             std::optional<karyo::EmulationInputCase> ic;
             if (!input_case_obj.is_none()) ic = parse_input_case_py(input_case_obj);
             nb::gil_scoped_release rel;
@@ -1857,7 +1874,7 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("watch_write_ranges") = std::nullopt, nb::arg("max_write_events") = 4096,
           nb::arg("stop_after_indirect_jumps") = 0, nb::arg("break_on_pcs") = std::nullopt,
           nb::arg("watch_pcs") = std::nullopt, nb::arg("max_bp_hits") = 256, nb::arg("capture_write_regs") = false,
-          nb::arg("input_case") = nb::none())
+          nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none())
       .def(
           "explore_concolic",
           [](karyo::Project& p, nb::handle cfg, const karyo::OverlayMap* ov) {

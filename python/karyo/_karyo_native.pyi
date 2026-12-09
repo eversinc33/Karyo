@@ -609,6 +609,7 @@ class Project:
         max_bp_hits: int = 256,
         capture_write_regs: bool = False,
         input_case: Any = None,
+        cpuid: Optional[Dict[int, Sequence[int]]] = None,
     ) -> EmulationResult: ...
     def explore_concolic(
         self, config: Any, overlay: Optional[OverlayMap] = None

@@ -306,6 +306,7 @@ class Project:
         max_bp_hits: int = 256,
         capture_write_regs: bool = False,
         input_case: Optional[InputCase] = None,
+        cpuid: Optional[Dict[int, Sequence[int]]] = None,
     ) -> EmulationResult:
         va = self._resolve_va(va_or_fn)
         ov_handle = overlay._handle if overlay is not None else None
@@ -329,6 +330,7 @@ class Project:
             max_bp_hits,
             bool(capture_write_regs),
             input_case,
+            cpuid,
         )
 
     def _build_concolic_result(

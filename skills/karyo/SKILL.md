@@ -211,6 +211,7 @@ emu = proj.emulate(
     record_trace=False,       # skips per-insn UC_HOOK_CODE (uses cached UC_HOOK_BLOCK for insns_executed; when True, `emu.trace_truncated` flags >250k PC cap)
     map_teb_peb=True,
     stub_iat=True,
+    cpuid={1: (0x306C4, 0x800, 0x4ED82203, 0x078BFBFD)},  # optional fixed `cpuid` results per leaf: (eax, ebx, ecx, edx)
     watch_pcs=cmpxchg_vas,    # captures full GPR snapshots (`emu.bp_hits`) at watched PCs without halting
     watch_write_ranges=[(data_va, data_size)],  # required: `emu.mem_writes` is empty unless ranges are supplied
     snapshot_ranges=[(data_va, data_size)],     # required: `emu.snapshots` is empty unless ranges are supplied
@@ -230,6 +231,8 @@ with proj.experiment("concolic_devirt") as exp:
     cfg = karyo.ConcolicConfig(
         entry_va=fn.va,
         initial_reg_policy="symbolic",  # or "zero" (non-arg GPRs default to symbolic `@karyo.intrinsic.entry_reg`)
+        concrete_tsc=0x123456789,       # optional: every `rdtsc` returns this constant instead of a symbolic value
+        concrete_cpuid={1: (0x306C4, 0x800, 0x4ED82203, 0x078BFBFD)},  # optional fixed `cpuid` results per leaf; other leaves stay symbolic
         fork_policy=karyo.ForkPolicy(
             fork_on_setcc=False,            # set True to fork on symbolic x86 `SETcc` instructions
             fork_two_val_loads=False,       # set True to fork on symbolic two-valued `CPUI_LOAD` outside `internal_ranges`
