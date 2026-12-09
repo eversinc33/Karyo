@@ -62,7 +62,7 @@ class ConcolicPostOptimizer {
  private:
   llvm::AllocaInst* live_arena_alloca(size_t idx) const;
   bool attach_provenance_stack_accesses();
-  void partition_and_compact_stack_arena();
+  bool partition_and_compact_stack_arena();
   void remap_ext_stack_helpers_and_frame();
   bool resolve_folded_constant_indirect_calls();
 

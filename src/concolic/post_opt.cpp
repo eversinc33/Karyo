@@ -270,7 +270,16 @@ PostOptResult ConcolicPostOptimizer::run_full() {
           ? "cleanup_split_phis,default<O3>,mba_simplify,branch_cond_prop,finite_set_prop,adce"
           : ctx_.opts.post_opt.pipeline;
   ctx_.lm.run_passes(round3_pipe, &ctx_.overlay);
-  bool byte_changed = (passes::scalarize_small_byte_allocas(*mod_) > 0);
+  bool byte_changed = false;
+  if (ctx_.stack_alloca_idx >= 0) {
+    if (auto* sa = live_arena_alloca(static_cast<size_t>(ctx_.stack_alloca_idx));
+        sa && sa->getName() == "karyo_cstack") {
+      if (partition_and_compact_stack_arena()) {
+        byte_changed = true;
+      }
+    }
+  }
+  byte_changed |= (passes::scalarize_small_byte_allocas(*mod_) > 0);
   byte_changed |= (passes::forward_alloca_loads(*mod_) > 0);
   byte_changed |= (passes::eliminate_dead_alloca_stores(*mod_) > 0);
   if (byte_changed) {
@@ -426,13 +435,14 @@ bool ConcolicPostOptimizer::attach_provenance_stack_accesses() {
   return passes::attach_provenance_alloca_accesses(*fn_, stk_alloca, ctx_.arch, opts) > 0;
 }
 
-void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
-  if (ctx_.stack_alloca_idx < 0) return;
+bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
+  if (ctx_.stack_alloca_idx < 0) return false;
   llvm::AllocaInst* stk_alloca = live_arena_alloca(static_cast<size_t>(ctx_.stack_alloca_idx));
-  if (!stk_alloca) return;
+  if (!stk_alloca) return false;
+  const std::string old_stk_name = stk_alloca->getName().str();
   const llvm::DataLayout& dl = mod_->getDataLayout();
   const uint64_t stk_size = ctx_.arenas[ctx_.stack_alloca_idx].size;
-  if (stk_size == 0) return;
+  if (stk_size == 0) return false;
   auto* i8_ty = llvm::Type::getInt8Ty(*lctx_);
   auto* i64_ty = llvm::Type::getInt64Ty(*lctx_);
   auto* clob_fn = mod_->getFunction(intrinsics::kClobberRange);
@@ -460,7 +470,7 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
       return check_bounded_range(out_r, stk_size);
     }
     if (gep->getNumIndices() == 1 && gep->getSourceElementType()->isIntegerTy(8)) {
-      llvm::ConstantRange r = ir::compute_value_range_native(gep->getOperand(1), dl, 8);
+      llvm::ConstantRange r = ir::compute_value_range_native(gep->getOperand(1), dl, 8, nullptr, gep->getParent());
       if (r.isEmptySet() || r.isFullSet()) return false;
       if (r.getBitWidth() < idx_bits) {
         r = (ctx_.arch == Arch::X86) ? r.signExtend(idx_bits) : r.zeroExtend(idx_bits);
@@ -548,7 +558,7 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
         bool next_const = false;
         uint64_t next_off = 0;
         if (!analyze_gep_range(gep, cur.range, next_r, next_const, next_off, cur.is_const, cur.const_off)) {
-          return;
+          return false;
         }
         if (cur.is_const && !next_const) {
           root_dyn_geps.push_back(DynGepInfo{gep, cur.const_off, next_r});
@@ -561,16 +571,16 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
           ptr_work.push_back(PtrWorkItem{bc, cur.is_const, cur.const_off, cur.range});
         }
       } else if (auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(u)) {
-        if (!ir::is_full_width_ptrtoint(pti, dl)) return;
+        if (!ir::is_full_width_ptrtoint(pti, dl)) return false;
         llvm::ConstantRange pti_r = cur.range;
         if (pti_r.getBitWidth() != ptr_bits_) {
           pti_r = pti_r.truncate(ptr_bits_);
         }
         pti_roots.push_back(PtiRootInfo{pti, cur.is_const, cur.const_off, std::move(pti_r)});
       } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(u)) {
-        if (msi->getRawDest() != cur.ptr) return;
+        if (msi->getRawDest() != cur.ptr) return false;
         auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
-        if (!len_ci || len_ci->getBitWidth() > 64) return;
+        if (!len_ci || len_ci->getBitWidth() > 64) return false;
         uint64_t len = len_ci->getZExtValue();
         if (cur.ptr == stk_alloca && len == stk_size) {
           if (auto* vci = llvm::dyn_cast<llvm::ConstantInt>(msi->getValue()); vci && vci->isZero()) {
@@ -580,27 +590,27 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
         }
         uint64_t lo = cur.is_const ? cur.const_off : cur.range.getUnsignedMin().getZExtValue();
         uint64_t hi = cur.is_const ? (cur.const_off + len) : (cur.range.getUnsignedMax().getZExtValue() + len);
-        if (hi < lo || hi > stk_size) return;
+        if (hi < lo || hi > stk_size) return false;
         mem_accesses.push_back(MemAccess{MemAccess::Kind::MemSet, msi, cur.is_const, lo, hi, false});
       } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(u)) {
-        if (li->getPointerOperand() != cur.ptr) return;
+        if (li->getPointerOperand() != cur.ptr) return false;
         llvm::TypeSize tsz = dl.getTypeStoreSize(li->getType());
-        if (tsz.isScalable() || tsz.getFixedValue() == 0) return;
+        if (tsz.isScalable() || tsz.getFixedValue() == 0) return false;
         uint64_t bytes = tsz.getFixedValue();
         uint64_t lo = cur.is_const ? cur.const_off : cur.range.getUnsignedMin().getZExtValue();
         uint64_t hi = cur.is_const ? (cur.const_off + bytes) : (cur.range.getUnsignedMax().getZExtValue() + bytes);
-        if (hi < lo || hi > stk_size) return;
+        if (hi < lo || hi > stk_size) return false;
         size_t idx = mem_accesses.size();
         mem_accesses.push_back(MemAccess{MemAccess::Kind::Load, li, cur.is_const, lo, hi, false});
         load_idx_map[li] = idx;
       } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(u)) {
-        if (si->getPointerOperand() != cur.ptr || si->getValueOperand() == cur.ptr) return;
+        if (si->getPointerOperand() != cur.ptr || si->getValueOperand() == cur.ptr) return false;
         llvm::TypeSize tsz = dl.getTypeStoreSize(si->getValueOperand()->getType());
-        if (tsz.isScalable() || tsz.getFixedValue() == 0) return;
+        if (tsz.isScalable() || tsz.getFixedValue() == 0) return false;
         uint64_t bytes = tsz.getFixedValue();
         uint64_t lo = cur.is_const ? cur.const_off : cur.range.getUnsignedMin().getZExtValue();
         uint64_t hi = cur.is_const ? (cur.const_off + bytes) : (cur.range.getUnsignedMax().getZExtValue() + bytes);
-        if (hi < lo || hi > stk_size) return;
+        if (hi < lo || hi > stk_size) return false;
         bool is_ereg = cur.is_const && is_entry_reg_spill(si, lo, hi);
         size_t idx = mem_accesses.size();
         mem_accesses.push_back(MemAccess{MemAccess::Kind::Store, si, cur.is_const, lo, hi, is_ereg});
@@ -608,17 +618,17 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
       } else if (auto* ci = llvm::dyn_cast<llvm::CallInst>(u)) {
         if (clob_fn && ci->getCalledFunction() == clob_fn && ci->arg_size() >= 2 && ci->getArgOperand(0) == cur.ptr) {
           auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1));
-          if (!len_ci || len_ci->getBitWidth() > 64) return;
+          if (!len_ci || len_ci->getBitWidth() > 64) return false;
           uint64_t len = len_ci->getZExtValue();
           uint64_t lo = cur.is_const ? cur.const_off : cur.range.getUnsignedMin().getZExtValue();
           uint64_t hi = cur.is_const ? (cur.const_off + len) : (cur.range.getUnsignedMax().getZExtValue() + len);
-          if (hi < lo || hi > stk_size) return;
+          if (hi < lo || hi > stk_size) return false;
           mem_accesses.push_back(MemAccess{MemAccess::Kind::ClobberRange, ci, cur.is_const, lo, hi, false});
         } else {
-          return;
+          return false;
         }
       } else {
-        return;
+        return false;
       }
     }
   }
@@ -728,13 +738,14 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
           unsigned bw = cur_r->getBitWidth();
           if (bo->getOpcode() == llvm::Instruction::Add) {
             llvm::Value* other = (bo->getOperand(0) == cur_i) ? bo->getOperand(1) : bo->getOperand(0);
-            llvm::ConstantRange orng = ir::compute_value_range_native(other, dl, 8);
+            llvm::ConstantRange orng = ir::compute_value_range_native(other, dl, 8, nullptr, bo->getParent());
             if (!orng.isEmptySet() && !orng.isFullSet()) {
               if (orng.getBitWidth() != bw) orng = orng.sextOrTrunc(bw);
               out_r = try_bounded_range(cur_r->add(orng));
             }
           } else if (bo->getOpcode() == llvm::Instruction::Sub && bo->getOperand(0) == cur_i) {
-            llvm::ConstantRange orng = ir::compute_value_range_native(bo->getOperand(1), dl, 8);
+            llvm::ConstantRange orng =
+                ir::compute_value_range_native(bo->getOperand(1), dl, 8, nullptr, bo->getParent());
             if (!orng.isEmptySet() && !orng.isFullSet()) {
               if (orng.getBitWidth() != bw) orng = orng.sextOrTrunc(bw);
               out_r = try_bounded_range(cur_r->sub(orng));
@@ -851,7 +862,7 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
     if (erased) {
       ctx_.lm.run_passes("function(dce,adce)");
     }
-    return;
+    return erased;
   }
 
   const uint64_t top_va_off = ctx_.opts.stack_top - ctx_.arenas[ctx_.stack_alloca_idx].base_va;
@@ -961,7 +972,7 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
     if (esc_lo == prev_lo && esc_hi == prev_hi && has_unbounded_escape == prev_unb) break;
   }
 
-  if (esc_lo >= esc_hi) return;
+  if (esc_lo >= esc_hi) return false;
 
   // Phase 4: Partition constant accesses strictly outside `[esc_lo, esc_hi)` into `priv_ai`,
   // erase dead self-stores outside `[esc_lo, esc_hi)`, and keep `[esc_lo, esc_hi)` + dynamic accesses
@@ -987,7 +998,7 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
   }
 
   if (esc_lo == 0 && esc_hi == stk_size && priv_accesses.empty() && erase_dead_stores.empty()) {
-    return;
+    return false;
   }
 
   const uint64_t esc_sz = esc_hi - esc_lo;
@@ -1078,7 +1089,27 @@ void ConcolicPostOptimizer::partition_and_compact_stack_arena() {
   ctx_.arenas[ctx_.stack_alloca_idx].base_va += esc_lo;
   ctx_.arenas[ctx_.stack_alloca_idx].size = esc_sz;
   ctx_.arenas[ctx_.stack_alloca_idx].name = esc_ai->getName().str();
+
+  // Keep `!karyo.local_frame` synchronized with the compacted frame bounds and alloca name
+  // when compaction runs after `remap_ext_stack_helpers_and_frame()`.
+  if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdLocalFrame); nmd && nmd->getNumOperands() > 0) {
+    if (auto* md = nmd->getOperand(0); md && md->getNumOperands() >= 5) {
+      auto* nm = llvm::dyn_cast_or_null<llvm::MDString>(md->getOperand(4).get());
+      if (nm && (nm->getString().empty() || nm->getString() == old_stk_name)) {
+        const VA new_lo = ctx_.arenas[ctx_.stack_alloca_idx].base_va;
+        const VA new_hi = new_lo + esc_sz;
+        llvm::StringRef new_name = nm->getString().empty() ? llvm::StringRef("") : esc_ai->getName();
+        nmd->setOperand(
+            0, llvm::MDNode::get(*lctx_, {md->getOperand(0).get(), md->getOperand(1).get(),
+                                          llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, new_lo)),
+                                          llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, new_hi)),
+                                          llvm::MDString::get(*lctx_, new_name)}));
+      }
+    }
+  }
+
   ctx_.lm.run_passes("function(instcombine,dce,adce)");
+  return true;
 }
 
 bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {

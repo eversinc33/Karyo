@@ -4005,3 +4005,325 @@ TEST(SleighLLVMTest, EscapedStackXchgRespectsSymbolicStoreInvalidatesStack) {
     EXPECT_NE(ir.find("i64 11"), std::string::npos) << ir;
   }
 }
+
+TEST(SleighLLVMTest, EmulatorInitializesX87AndSseControlWords) {
+  // 1. x86-64: verify FINIT/reset defaults (FPCW=0x037F, MXCSR=0x1F80) and that fnstcw+fldcw
+  //    preserves full x87 precision on -32767 * 32767 = -1073676289 (0xC000FFFF, not 24-bit 0xC0010000).
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x83, 0xEC, 0x20,        // sub rsp, 0x20
+        0xD9, 0x7C, 0x24, 0x00,        // fnstcw [rsp]
+        0x0F, 0xAE, 0x5C, 0x24, 0x04,  // stmxcsr [rsp+4]
+        0xD9, 0x6C, 0x24, 0x00,        // fldcw [rsp]
+        0x89, 0x4C, 0x24, 0x08,        // mov [rsp+8], ecx
+        0x89, 0x54, 0x24, 0x0C,        // mov [rsp+12], edx
+        0xDB, 0x44, 0x24, 0x08,        // fild dword ptr [rsp+8]
+        0xDA, 0x4C, 0x24, 0x0C,        // fimul dword ptr [rsp+12]
+        0xDB, 0x5C, 0x24, 0x10,        // fistp dword ptr [rsp+16]
+        0x0F, 0xB7, 0x44, 0x24, 0x00,  // movzx eax, word ptr [rsp]       (FPCW)
+        0x8B, 0x5C, 0x24, 0x04,        // mov ebx, [rsp+4]                (MXCSR -> r10 below)
+        0x41, 0x89, 0xDA,              // mov r10d, ebx
+        0x44, 0x8B, 0x5C, 0x24, 0x10,  // mov r11d, [rsp+16]              (product)
+        0x48, 0x83, 0xC4, 0x20,        // add rsp, 0x20
+        0xC3,                          // ret
+    };
+    const auto pe = build_regression_pe64(code);
+    auto img = karyo::PEImage::load_bytes(pe, "fpcw64.exe");
+    karyo::MicroEmulator emu(karyo::Arch::X86_64);
+    karyo::EmulationOptions eopts;
+    eopts.initial_regs["RCX"] = 0xFFFF8001ULL;  // -32767
+    eopts.initial_regs["RDX"] = 0x00007FFFULL;  // +32767
+    auto er = emu.emulate(*img, 0x140001000ULL, nullptr, eopts);
+    ASSERT_TRUE(er.halted_cleanly) << er.error;
+    EXPECT_EQ(er.final_regs.at("rax"), 0x037FULL);
+    EXPECT_EQ(er.final_regs.at("r10"), 0x1F80ULL);
+    EXPECT_EQ(er.final_regs.at("r11"), 0xC000FFFFULL);
+
+    // Explicit FPCW override (e.g. 24-bit single precision 0x007F) must take effect.
+    eopts.initial_regs["fpcw"] = 0x007FULL;
+    auto er24 = emu.emulate(*img, 0x140001000ULL, nullptr, eopts);
+    ASSERT_TRUE(er24.halted_cleanly) << er24.error;
+    EXPECT_EQ(er24.final_regs.at("rax"), 0x007FULL);
+    EXPECT_EQ(er24.final_regs.at("r11"), 0xC0010000ULL);
+  }
+
+  // 2. x86-32: verify the same FINIT/reset defaults and precision preservation on PE32.
+  {
+    const std::vector<uint8_t> code32 = {
+        0x83, 0xEC, 0x18,              // sub esp, 0x18
+        0xD9, 0x7C, 0x24, 0x00,        // fnstcw [esp]
+        0x0F, 0xAE, 0x5C, 0x24, 0x04,  // stmxcsr [esp+4]
+        0xD9, 0x6C, 0x24, 0x00,        // fldcw [esp]
+        0x89, 0x4C, 0x24, 0x08,        // mov [esp+8], ecx
+        0x89, 0x54, 0x24, 0x0C,        // mov [esp+12], edx
+        0xDB, 0x44, 0x24, 0x08,        // fild dword ptr [esp+8]
+        0xDA, 0x4C, 0x24, 0x0C,        // fimul dword ptr [esp+12]
+        0xDB, 0x5C, 0x24, 0x10,        // fistp dword ptr [esp+16]
+        0x0F, 0xB7, 0x44, 0x24, 0x00,  // movzx eax, word ptr [esp]
+        0x8B, 0x4C, 0x24, 0x04,        // mov ecx, [esp+4]
+        0x8B, 0x54, 0x24, 0x10,        // mov edx, [esp+16]
+        0x83, 0xC4, 0x18,              // add esp, 0x18
+        0xC3,                          // ret
+    };
+    const auto pe32 = build_regression_pe32(code32);
+    auto img32 = karyo::PEImage::load_bytes(pe32, "fpcw32.exe");
+    karyo::MicroEmulator emu32(karyo::Arch::X86);
+    karyo::EmulationOptions eopts;
+    eopts.initial_regs["ECX"] = 0xFFFF8001ULL;
+    eopts.initial_regs["EDX"] = 0x00007FFFULL;
+    auto er = emu32.emulate(*img32, 0x00401000ULL, nullptr, eopts);
+    ASSERT_TRUE(er.halted_cleanly) << er.error;
+    EXPECT_EQ(er.final_regs.at("eax") & 0xFFFFFFFFULL, 0x037FULL);
+    EXPECT_EQ(er.final_regs.at("ecx") & 0xFFFFFFFFULL, 0x1F80ULL);
+    EXPECT_EQ(er.final_regs.at("edx") & 0xFFFFFFFFULL, 0xC000FFFFULL);
+  }
+}
+
+TEST(SleighLLVMTest, PackedIntMulUseropsLowerCleanlyInLifterAndConcolic) {
+  auto pmulld_ref = [](uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi) -> std::pair<uint64_t, uint64_t> {
+    auto mul2 = [](uint64_t x, uint64_t y) -> uint64_t {
+      uint32_t l0 = static_cast<uint32_t>(x) * static_cast<uint32_t>(y);
+      uint32_t l1 = static_cast<uint32_t>(x >> 32) * static_cast<uint32_t>(y >> 32);
+      return static_cast<uint64_t>(l0) | (static_cast<uint64_t>(l1) << 32);
+    };
+    return {mul2(a_lo, b_lo), mul2(a_hi, b_hi)};
+  };
+  auto pmullw_ref = [](uint64_t a_lo, uint64_t b_lo) -> uint64_t {
+    uint64_t out = 0;
+    for (int i = 0; i < 4; ++i) {
+      uint16_t xa = static_cast<uint16_t>(a_lo >> (i * 16));
+      uint16_t xb = static_cast<uint16_t>(b_lo >> (i * 16));
+      out |= static_cast<uint64_t>(static_cast<uint16_t>(xa * xb)) << (i * 16);
+    }
+    return out;
+  };
+
+  // 1. SSE4.1 pmulld: lower, compile COFF, patch, and verify bit-exact match of patched PE
+  //    in Unicorn against the 4x32-bit packed multiply reference across both LLVMLifter and ConcolicExplorer.
+  const std::vector<uint8_t> code = {
+      0x66, 0x48, 0x0F, 0x6E, 0xC1,  // movq xmm0, rcx
+      0x66, 0x48, 0x0F, 0x6E, 0xCA,  // movq xmm1, rdx
+      0x66, 0x0F, 0x6C, 0xC1,        // punpcklqdq xmm0, xmm1
+      0x66, 0x49, 0x0F, 0x6E, 0xD0,  // movq xmm2, r8
+      0x66, 0x49, 0x0F, 0x6E, 0xD9,  // movq xmm3, r9
+      0x66, 0x0F, 0x6C, 0xD3,        // punpcklqdq xmm2, xmm3
+      0x66, 0x0F, 0x38, 0x40, 0xC2,  // pmulld xmm0, xmm2
+      0x66, 0x0F, 0x38, 0x40, 0xC2,  // pmulld xmm0, xmm2
+      0x66, 0x48, 0x0F, 0x7E, 0xC0,  // movq rax, xmm0
+      0x66, 0x0F, 0x73, 0xD8, 0x08,  // psrldq xmm0, 8
+      0x66, 0x48, 0x0F, 0x7E, 0xC2,  // movq rdx, xmm0
+      0x48, 0x31, 0xD0,              // xor rax, rdx
+      0xC3,                          // ret
+  };
+  const auto pe = build_regression_pe64(code);
+  auto img = karyo::PEImage::load_bytes(pe, "pmulld_test.exe");
+  karyo::OverlayMap ov = img->base_overlay();
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+  karyo::MicroEmulator emu(karyo::Arch::X86_64);
+
+  auto verify_module = [&](karyo::LiftedModule& mod, const char* label) {
+    const std::string ir = mod.to_ir_string();
+    EXPECT_EQ(ir.find("karyo.x86.userop."), std::string::npos) << label << ":\n" << ir;
+    std::string err;
+    ASSERT_TRUE(mod.verify(&err)) << label << ": " << err;
+    auto coff = mod.emit_coff_object();
+    ASSERT_FALSE(coff.empty()) << label;
+    karyo::FunctionPatchSpec spec{0x140001000ULL, "pmulld_fn", std::move(coff)};
+    auto [rep, patched_bytes] = karyo::PEPatcher::patch_pe_to_memory(pe, {spec});
+    auto patched_img = karyo::PEImage::load_bytes(patched_bytes, "pmulld_patched.exe");
+    const std::vector<std::array<uint64_t, 4>> vecs = {
+        {0x0000000300000002ULL, 0x0000000500000004ULL, 0x0000000700000006ULL, 0x0000000B00000009ULL},
+        {0xFFFFFFFF80000001ULL, 0xDEADBEEFCAFEBABEULL, 0x123456789ABCDEF0ULL, 0x0F0F0F0FF0F0F0F0ULL},
+    };
+    for (const auto& a : vecs) {
+      auto [p1_lo, p1_hi] = pmulld_ref(a[0], a[1], a[2], a[3]);
+      auto [p2_lo, p2_hi] = pmulld_ref(p1_lo, p1_hi, a[2], a[3]);
+      const uint64_t expected = p2_lo ^ p2_hi;
+      karyo::EmulationOptions eo;
+      eo.initial_regs["RCX"] = a[0];
+      eo.initial_regs["RDX"] = a[1];
+      eo.initial_regs["R8"] = a[2];
+      eo.initial_regs["R9"] = a[3];
+      auto e2 = emu.emulate(*patched_img, 0x140001000ULL, nullptr, eo);
+      ASSERT_TRUE(e2.halted_cleanly) << label << ": " << e2.error;
+      EXPECT_EQ(e2.final_regs.at("rax"), expected) << label;
+    }
+  };
+
+  auto cfg = dis.build_cfg(ov, 0x140001000ULL, {}, 64);
+  karyo::LiftOptions lopts;
+  lopts.opt_pipeline = "mem2reg,instcombine,dce";
+  auto lmod = lifter.lift_cfg(cfg, ov, "pmulld_fn", lopts);
+  ASSERT_NE(lmod, nullptr);
+  verify_module(*lmod, "LLVMLifter");
+
+  karyo::ConcolicExplorer explorer(*img, dis, lifter.sleigh());
+  karyo::ConcolicOptions copts;
+  copts.entry_va = 0x140001000ULL;
+  copts.func_name = "pmulld_fn";
+  copts.num_args = 4;
+  copts.symbolic_regs = {"RCX", "RDX", "R8", "R9"};
+  copts.post_opt.level = karyo::ConcolicOptLevel::Full;
+  auto crep = explorer.explore(ov, copts);
+  ASSERT_NE(crep.module, nullptr);
+  verify_module(*crep.module, "ConcolicExplorer");
+
+  // 2. AVX/AVX2 vpmulld + vpmullw (128-bit & 256-bit): verify lowering leaves zero userops,
+  //    emits valid COFF, and patched PE matches exact packed-lane semantics in Unicorn.
+  const std::vector<uint8_t> avx_code = {
+      0x66, 0x48, 0x0F, 0x6E, 0xC1,  // movq xmm0, rcx
+      0x66, 0x48, 0x0F, 0x6E, 0xCA,  // movq xmm1, rdx
+      0xC4, 0xE2, 0x71, 0x40, 0xC0,  // vpmulld xmm0, xmm1, xmm0
+      0xC5, 0xF1, 0xD5, 0xC0,        // vpmullw xmm0, xmm1, xmm0
+      0xC4, 0xE2, 0x75, 0x40, 0xC0,  // vpmulld ymm0, ymm1, ymm0
+      0xC5, 0xF5, 0xD5, 0xC0,        // vpmullw ymm0, ymm1, ymm0
+      0x66, 0x48, 0x0F, 0x7E, 0xC0,  // movq rax, xmm0
+      0xC3,                          // ret
+  };
+  const auto avx_pe = build_regression_pe64(avx_code);
+  auto avx_img = karyo::PEImage::load_bytes(avx_pe, "vpmull_test.exe");
+  karyo::OverlayMap avx_ov = avx_img->base_overlay();
+  auto verify_avx = [&](karyo::LiftedModule& mod, const char* label) {
+    EXPECT_EQ(mod.to_ir_string().find("karyo.x86.userop."), std::string::npos) << label << ":\n" << mod.to_ir_string();
+    auto coff = mod.emit_coff_object();
+    ASSERT_FALSE(coff.empty()) << label;
+    karyo::FunctionPatchSpec spec{0x140001000ULL, "vpmull_fn", std::move(coff)};
+    auto [prep, patched_bytes] = karyo::PEPatcher::patch_pe_to_memory(avx_pe, {spec});
+    auto patched_img = karyo::PEImage::load_bytes(patched_bytes, "vpmull_patched.exe");
+    const uint64_t rcx = 0x123456789ABCDEF1ULL;
+    const uint64_t rdx = 0x000300050007000BULL;
+    uint64_t v = pmulld_ref(rdx, 0, rcx, 0).first;
+    v = pmullw_ref(rdx, v);
+    v = pmulld_ref(rdx, 0, v, 0).first;
+    v = pmullw_ref(rdx, v);
+    karyo::EmulationOptions eo;
+    eo.initial_regs["RCX"] = rcx;
+    eo.initial_regs["RDX"] = rdx;
+    auto e2 = emu.emulate(*patched_img, 0x140001000ULL, nullptr, eo);
+    ASSERT_TRUE(e2.halted_cleanly) << label << ": " << e2.error;
+    EXPECT_EQ(e2.final_regs.at("rax"), v) << label;
+  };
+  auto avx_cfg = dis.build_cfg(avx_ov, 0x140001000ULL, {}, 64);
+  auto avx_mod = lifter.lift_cfg(avx_cfg, avx_ov, "vpmull_fn", lopts);
+  ASSERT_NE(avx_mod, nullptr);
+  verify_avx(*avx_mod, "LLVMLifter-AVX");
+
+  karyo::ConcolicExplorer avx_explorer(*avx_img, dis, lifter.sleigh());
+  copts.func_name = "vpmull_fn";
+  auto avx_crep = avx_explorer.explore(avx_ov, copts);
+  ASSERT_NE(avx_crep.module, nullptr);
+  verify_avx(*avx_crep.module, "ConcolicExplorer-AVX");
+
+  // 3. Direct call followed by full SSE XMM0..XMM3 re-init must not leave dead upper ZMM
+  //    @karyo.intrinsic.clobber_reg.i128 calls alive when only 128-bit XMM ops are used.
+  {
+    const std::vector<uint8_t> call_sse_code = {
+        0x48, 0x83, 0xEC, 0x28,        // sub rsp, 0x28
+        0xE8, 0x37, 0x00, 0x00, 0x00,  // call +0x37 (0x140001040)
+        0x48, 0x83, 0xC4, 0x28,        // add rsp, 0x28
+        0x48, 0x89, 0xC1,              // mov rcx, rax
+        0x48, 0x8D, 0x50, 0x11,        // lea rdx, [rax+0x11]
+        0x66, 0x48, 0x0F, 0x6E, 0xC1,  // movq xmm0, rcx
+        0x66, 0x48, 0x0F, 0x6E, 0xCA,  // movq xmm1, rdx
+        0x66, 0x0F, 0x6C, 0xC1,        // punpcklqdq xmm0, xmm1
+        0x66, 0x0F, 0xEF, 0xC1,        // pxor xmm0, xmm1
+        0x66, 0x48, 0x0F, 0x7E, 0xC0,  // movq rax, xmm0
+        0x66, 0x0F, 0x73, 0xD8, 0x08,  // psrldq xmm0, 8
+        0x66, 0x48, 0x0F, 0x7E, 0xC2,  // movq rdx, xmm0
+        0x48, 0x31, 0xD0,              // xor rax, rdx
+        0xC3,                          // ret
+    };
+    const auto call_pe = build_regression_pe64(call_sse_code);
+    auto call_img = karyo::PEImage::load_bytes(call_pe, "call_sse_clobber.exe");
+    karyo::OverlayMap call_ov = call_img->base_overlay();
+    auto call_cfg = dis.build_cfg(call_ov, 0x140001000ULL, {}, 64);
+    auto call_mod = lifter.lift_cfg(call_cfg, call_ov, "call_sse_fn", lopts);
+    ASSERT_NE(call_mod, nullptr);
+    for (const llvm::Function& f : call_mod->module()) {
+      if (f.getName().starts_with(karyo::intrinsics::kClobberRegPrefix)) {
+        EXPECT_TRUE(f.use_empty()) << "Live clobber_reg call survived in:\n" << call_mod->to_ir_string();
+      }
+    }
+    EXPECT_FALSE(call_mod->emit_coff_object().empty());
+  }
+}
+
+TEST(SleighLLVMTest, ConcolicRepMovsbCompactsStackAndEliminatesDeadEntryRegSpills) {
+  // push rdi; push rsi; bounded rep movsb inside [rsp+0x10..rsp+0x40); pop rsi; pop rdi.
+  // The bounded loop indices must not retain dead callee-saved @karyo.intrinsic.entry_reg spills.
+  const std::vector<uint8_t> code = {
+      0x48, 0x83, 0xEC, 0x40,        // sub rsp, 0x40
+      0x48, 0x89, 0x0C, 0x24,        // mov [rsp], rcx
+      0x48, 0x89, 0x54, 0x24, 0x08,  // mov [rsp+0x08], rdx
+      0x4C, 0x89, 0x44, 0x24, 0x10,  // mov [rsp+0x10], r8
+      0x4C, 0x89, 0x4C, 0x24, 0x18,  // mov [rsp+0x18], r9
+      0x48, 0x89, 0x4C, 0x24, 0x20,  // mov [rsp+0x20], rcx
+      0x48, 0x89, 0x54, 0x24, 0x28,  // mov [rsp+0x28], rdx
+      0x4C, 0x89, 0x44, 0x24, 0x30,  // mov [rsp+0x30], r8
+      0x4C, 0x89, 0x4C, 0x24, 0x38,  // mov [rsp+0x38], r9
+      0x57,                          // push rdi
+      0x56,                          // push rsi
+      0x48, 0x8D, 0x7C, 0x24, 0x10,  // lea rdi, [rsp+0x10]
+      0x48, 0x8D, 0x74, 0x24, 0x30,  // lea rsi, [rsp+0x30]
+      0x48, 0x83, 0xE1, 0x0F,        // and rcx, 0x0F
+      0xFC,                          // cld
+      0xF3, 0xA4,                    // rep movsb
+      0x5E,                          // pop rsi
+      0x5F,                          // pop rdi
+      0x10, 0xD5,                    // adc ch, dl (triggers byte-split RCX countdown)
+      0x48, 0x8B, 0x04, 0x24,        // mov rax, [rsp]
+      0x48, 0x03, 0x44, 0x24, 0x08,  // add rax, [rsp+0x08]
+      0x48, 0x31, 0xC8,              // xor rax, rcx
+      0x48, 0x83, 0xC4, 0x40,        // add rsp, 0x40
+      0xC3,                          // ret
+  };
+  const auto pe = build_regression_pe64(code);
+  auto img = karyo::PEImage::load_bytes(pe, "rep_movsb_ereg.exe");
+  karyo::OverlayMap ov = img->base_overlay();
+  karyo::Disassembler dis(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh(karyo::Arch::X86_64);
+  karyo::ConcolicExplorer explorer(*img, dis, sleigh);
+  karyo::ConcolicOptions copts;
+  copts.entry_va = 0x140001000ULL;
+  copts.func_name = "rep_movsb_fn";
+  copts.num_args = 4;
+  copts.symbolic_regs = {"RCX", "RDX", "R8", "R9"};
+  copts.post_opt.level = karyo::ConcolicOptLevel::Full;
+  auto rep = explorer.explore(ov, copts);
+  ASSERT_NE(rep.module, nullptr);
+
+  const std::string ir = rep.module->to_ir_string();
+  EXPECT_EQ(ir.find("karyo.intrinsic.entry_reg"), std::string::npos) << ir;
+  // Compacted %karyo_cstack_frame must synchronize !karyo.local_frame bounds (never leave stale 64KB bounds).
+  if (auto* nmd = rep.module->module().getNamedMetadata(karyo::intrinsics::kMdLocalFrame);
+      nmd && nmd->getNumOperands() > 0) {
+    auto* md = nmd->getOperand(0);
+    ASSERT_GE(md->getNumOperands(), 5u);
+    auto* lo_cm = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(md->getOperand(2).get());
+    auto* hi_cm = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(md->getOperand(3).get());
+    ASSERT_NE(lo_cm, nullptr);
+    ASSERT_NE(hi_cm, nullptr);
+    const uint64_t span = hi_cm->getZExtValue() - lo_cm->getZExtValue();
+    EXPECT_LE(span, 256ULL) << "Stale uncompacted !karyo.local_frame span=" << span << "\n" << ir;
+  }
+  auto coff = rep.module->emit_coff_object();
+  ASSERT_FALSE(coff.empty());
+
+  karyo::FunctionPatchSpec spec{0x140001000ULL, "rep_movsb_fn", std::move(coff)};
+  auto [prep, patched_bytes] = karyo::PEPatcher::patch_pe_to_memory(pe, {spec});
+  auto patched_img = karyo::PEImage::load_bytes(patched_bytes, "rep_movsb_patched.exe");
+  karyo::MicroEmulator emu(karyo::Arch::X86_64);
+  for (uint64_t rcx : {0ULL, 1ULL, 2ULL, 7ULL, 15ULL, 0x105ULL}) {
+    karyo::EmulationOptions eo;
+    eo.initial_regs["RCX"] = rcx;
+    eo.initial_regs["RDX"] = 0x1122334455667788ULL;
+    eo.initial_regs["R8"] = 0xAABBCCDDEEFF0011ULL;
+    eo.initial_regs["R9"] = 0x0102030405060708ULL;
+    auto e1 = emu.emulate(*img, 0x140001000ULL, nullptr, eo);
+    auto e2 = emu.emulate(*patched_img, 0x140001000ULL, nullptr, eo);
+    ASSERT_TRUE(e1.halted_cleanly) << e1.error;
+    ASSERT_TRUE(e2.halted_cleanly) << e2.error;
+    EXPECT_EQ(e2.final_regs.at("rax"), e1.final_regs.at("rax")) << "rcx=" << rcx;
+  }
+}

@@ -238,6 +238,27 @@ std::optional<std::vector<uint8_t>> encode_req(const ZydisEncoderRequest& req) {
   return std::vector<uint8_t>(buf, buf + len);
 }
 
+void append_xmm_init(Arch arch, std::vector<uint8_t>& out) {
+  if (arch == Arch::X86_64) {
+    // Initialize XMM0..XMM3 deterministically from rcx/rdx/r8/r9:
+    // movq xmm0, rcx; movq xmm1, rdx; punpcklqdq xmm0, xmm1
+    // movq xmm2, r8;  movq xmm3, r9;  punpcklqdq xmm2, xmm3
+    // movdqa xmm1, xmm2; pxor xmm3, xmm0
+    out.insert(out.end(), {0x66, 0x48, 0x0F, 0x6E, 0xC1,  // movq xmm0, rcx
+                           0x66, 0x48, 0x0F, 0x6E, 0xCA,  // movq xmm1, rdx
+                           0x66, 0x0F, 0x6C, 0xC1,        // punpcklqdq xmm0, xmm1
+                           0x66, 0x49, 0x0F, 0x6E, 0xD0,  // movq xmm2, r8
+                           0x66, 0x49, 0x0F, 0x6E, 0xD9,  // movq xmm3, r9
+                           0x66, 0x0F, 0x6C, 0xD3,        // punpcklqdq xmm2, xmm3
+                           0x66, 0x0F, 0x6F, 0xCA,        // movdqa xmm1, xmm2
+                           0x66, 0x0F, 0xEF, 0xD8});      // pxor xmm3, xmm0
+  } else {
+    // movd xmm0, eax; movd xmm1, ecx; movd xmm2, edx; pshufd xmm0, xmm0, 0x1B; pxor xmm3, xmm3
+    out.insert(out.end(), {0x66, 0x0F, 0x6E, 0xC0, 0x66, 0x0F, 0x6E, 0xC9, 0x66, 0x0F, 0x6E,
+                           0xD2, 0x66, 0x0F, 0x70, 0xC0, 0x1B, 0x66, 0x0F, 0xEF, 0xDB});
+  }
+}
+
 struct GeneratedFunc {
   bool has_stack_frame = false;
   bool uses_xmm = false;
@@ -253,18 +274,7 @@ struct GeneratedFunc {
                                0x54, 0x24, 0x28, 0x4C, 0x89, 0x44, 0x24, 0x30, 0x4C, 0x89, 0x4C, 0x24, 0x38});
       }
       if (uses_xmm) {
-        // Initialize XMM0..XMM3 deterministically from rcx/rdx/r8/r9:
-        // movq xmm0, rcx; movq xmm1, rdx; punpcklqdq xmm0, xmm1
-        // movq xmm2, r8;  movq xmm3, r9;  punpcklqdq xmm2, xmm3
-        // movdqa xmm1, xmm2; pxor xmm3, xmm0
-        out.insert(out.end(), {0x66, 0x48, 0x0F, 0x6E, 0xC1,  // movq xmm0, rcx
-                               0x66, 0x48, 0x0F, 0x6E, 0xCA,  // movq xmm1, rdx
-                               0x66, 0x0F, 0x6C, 0xC1,        // punpcklqdq xmm0, xmm1
-                               0x66, 0x49, 0x0F, 0x6E, 0xD0,  // movq xmm2, r8
-                               0x66, 0x49, 0x0F, 0x6E, 0xD9,  // movq xmm3, r9
-                               0x66, 0x0F, 0x6C, 0xD3,        // punpcklqdq xmm2, xmm3
-                               0x66, 0x0F, 0x6F, 0xCA,        // movdqa xmm1, xmm2
-                               0x66, 0x0F, 0xEF, 0xD8});      // pxor xmm3, xmm0
+        append_xmm_init(arch, out);
       }
       // mov rax, rcx; mov r10, rdx; mov r11, r8; cmp rcx, rdx (defines all flags!)
       out.insert(out.end(), {0x48, 0x89, 0xC8, 0x49, 0x89, 0xD2, 0x4D, 0x89, 0xC3, 0x48, 0x39, 0xD1});
@@ -277,9 +287,7 @@ struct GeneratedFunc {
                                0x24, 0x14, 0x89, 0x44, 0x24, 0x18, 0x89, 0x4C, 0x24, 0x1C});
       }
       if (uses_xmm) {
-        // movd xmm0, eax; movd xmm1, ecx; movd xmm2, edx; pshufd xmm0, xmm0, 0x1B; pxor xmm3, xmm3
-        out.insert(out.end(), {0x66, 0x0F, 0x6E, 0xC0, 0x66, 0x0F, 0x6E, 0xC9, 0x66, 0x0F, 0x6E,
-                               0xD2, 0x66, 0x0F, 0x70, 0xC0, 0x1B, 0x66, 0x0F, 0xEF, 0xDB});
+        append_xmm_init(arch, out);
       }
       // cmp eax, ecx (defines all flags deterministically after sub esp, 0x20!)
       out.insert(out.end(), {0x39, 0xC8});
@@ -1076,6 +1084,9 @@ std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame
       // lea ecx, [eax+0x11]; lea edx, [eax+0x22]
       u.bytes.insert(u.bytes.end(), {0x8D, 0x48, 0x11, 0x8D, 0x50, 0x22});
     }
+    if (uses_xmm) {
+      append_xmm_init(rp.arch, u.bytes);
+    }
     flags_valid = false;
     return u;
   }
@@ -1110,6 +1121,9 @@ std::optional<BodyUnit> generate_compound_unit(RegPool& rp, bool has_stack_frame
         u.tag = "call_indirect_reg";
       }
       u.bytes.insert(u.bytes.end(), {0x8D, 0x48, 0x11, 0x8D, 0x50, 0x22});
+    }
+    if (uses_xmm) {
+      append_xmm_init(rp.arch, u.bytes);
     }
     flags_valid = false;
     return u;
@@ -1639,8 +1653,8 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
     std::map<std::string, uint64_t> callee_saved;
     std::vector<uint8_t> data_snap;
   };
-  static const std::vector<std::string> kCalleeSaved64 = {"RBX", "RBP", "RSI", "RDI", "R12", "R13", "R14", "R15"};
-  static const std::vector<std::string> kCalleeSaved32 = {"EBX", "EBP", "ESI", "EDI"};
+  static const std::vector<std::string> kCalleeSaved64 = {"rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"};
+  static const std::vector<std::string> kCalleeSaved32 = {"ebx", "ebp", "esi", "edi"};
   const auto& callee_saved_names = (arch == Arch::X86_64) ? kCalleeSaved64 : kCalleeSaved32;
 
   // 1. Run original in Unicorn across all inputs
@@ -1653,10 +1667,10 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
       return res;
     }
     ExpectedState es;
-    es.ret = (arch == Arch::X86_64) ? er.final_regs["RAX"] : (er.final_regs["EAX"] & 0xFFFFFFFFULL);
-    es.sp = (arch == Arch::X86_64) ? er.final_regs["RSP"] : (er.final_regs["ESP"] & 0xFFFFFFFFULL);
+    es.ret = (arch == Arch::X86_64) ? er.final_regs.at("rax") : (er.final_regs.at("eax") & 0xFFFFFFFFULL);
+    es.sp = (arch == Arch::X86_64) ? er.final_regs.at("rsp") : (er.final_regs.at("esp") & 0xFFFFFFFFULL);
     for (const auto& rn : callee_saved_names) {
-      es.callee_saved[rn] = (arch == Arch::X86_64) ? er.final_regs[rn] : (er.final_regs[rn] & 0xFFFFFFFFULL);
+      es.callee_saved[rn] = (arch == Arch::X86_64) ? er.final_regs.at(rn) : (er.final_regs.at(rn) & 0xFFFFFFFFULL);
     }
     if (auto it = er.snapshots.find(data_va); it != er.snapshots.end()) {
       es.data_snap = it->second;
@@ -1786,7 +1800,7 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
       res.ir_text = mod->to_ir_string();
       return res;
     }
-    uint64_t got = (arch == Arch::X86_64) ? er.final_regs["RAX"] : (er.final_regs["EAX"] & 0xFFFFFFFFULL);
+    uint64_t got = (arch == Arch::X86_64) ? er.final_regs.at("rax") : (er.final_regs.at("eax") & 0xFFFFFFFFULL);
     if (got != exp.ret) {
       std::ostringstream oss;
       oss << "Mismatch on input #" << i << " (args=0x" << std::hex << args[0] << ", 0x" << args[1] << ", 0x" << args[2]
@@ -1797,7 +1811,7 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
       res.ir_text = mod->to_ir_string();
       return res;
     }
-    uint64_t got_sp = (arch == Arch::X86_64) ? er.final_regs["RSP"] : (er.final_regs["ESP"] & 0xFFFFFFFFULL);
+    uint64_t got_sp = (arch == Arch::X86_64) ? er.final_regs.at("rsp") : (er.final_regs.at("esp") & 0xFFFFFFFFULL);
     if (got_sp != exp.sp) {
       std::ostringstream oss;
       oss << "SP mismatch on input #" << i << ": expected=0x" << std::hex << exp.sp << " got=0x" << got_sp;
@@ -1808,7 +1822,7 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
       return res;
     }
     for (const auto& rn : callee_saved_names) {
-      uint64_t got_r = (arch == Arch::X86_64) ? er.final_regs[rn] : (er.final_regs[rn] & 0xFFFFFFFFULL);
+      uint64_t got_r = (arch == Arch::X86_64) ? er.final_regs.at(rn) : (er.final_regs.at(rn) & 0xFFFFFFFFULL);
       uint64_t exp_r = exp.callee_saved.at(rn);
       if (got_r != exp_r) {
         std::ostringstream oss;

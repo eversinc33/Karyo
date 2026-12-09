@@ -2169,6 +2169,16 @@ class NodeStepper {
           args.push_back(v_ir);
           arg_tys.push_back(v_ir->getType());
         }
+        if (op.output.has_value()) {
+          if (llvm::Value* lowered = try_lower_pure_pcode_userop(ir, uname, args, op.output->size)) {
+            std::optional<llvm::APInt> conc;
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(lowered)) {
+              conc = ci->getValue();
+            }
+            write_vn(s, *op.output, SymVal{lowered, conc}, ir);
+            return false;
+          }
+        }
         llvm::Type* rty =
             op.output.has_value() ? llvm::Type::getIntNTy(*sess_.ctx_, op.output->size * 8) : ir.getVoidTy();
         auto callee = intrinsics::get_or_insert_x86_userop(*sess_.mod_, uname, rty, arg_tys);

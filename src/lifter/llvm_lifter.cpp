@@ -357,17 +357,65 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     }
   };
 
-  auto add_vector_regs = [&](int count) {
+  auto add_vector_regs = [&](int count, const std::map<VA, PCodeBlock>& pblocks) {
+    struct VecSlot {
+      std::optional<PCodeVarnode> xmm;
+      std::optional<PCodeVarnode> ymm;
+      std::optional<PCodeVarnode> zmm;
+      uint64_t base_off = 0;
+      uint32_t max_possible = 0;
+      uint32_t max_used = 0;
+    };
+    std::vector<VecSlot> slots(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
-      std::string zmm = "ZMM" + std::to_string(i);
-      std::string ymm = "YMM" + std::to_string(i);
-      std::string xmm = "XMM" + std::to_string(i);
-      if (sleigh_.register_varnode(zmm)) {
-        add_canonical(zmm);
-      } else if (sleigh_.register_varnode(ymm)) {
-        add_canonical(ymm);
-      } else {
-        add_canonical(xmm);
+      auto& s = slots[static_cast<size_t>(i)];
+      s.xmm = sleigh_.register_varnode("XMM" + std::to_string(i));
+      s.ymm = sleigh_.register_varnode("YMM" + std::to_string(i));
+      s.zmm = sleigh_.register_varnode("ZMM" + std::to_string(i));
+      if (s.zmm) {
+        s.base_off = s.zmm->offset;
+        s.max_possible = s.zmm->size;
+      } else if (s.ymm) {
+        s.base_off = s.ymm->offset;
+        s.max_possible = s.ymm->size;
+      } else if (s.xmm) {
+        s.base_off = s.xmm->offset;
+        s.max_possible = s.xmm->size;
+      }
+    }
+    auto observe_vec_vn = [&](const PCodeVarnode& vn) {
+      if (vn.space != VarnodeSpace::Register || vn.size == 0) return;
+      for (auto& s : slots) {
+        if (s.max_possible == 0) continue;
+        if (vn.offset >= s.base_off && vn.offset < s.base_off + s.max_possible) {
+          const uint64_t rel_end = (vn.offset - s.base_off) + vn.size;
+          const uint32_t clamped = static_cast<uint32_t>(std::min<uint64_t>(rel_end, s.max_possible));
+          if (clamped > s.max_used) s.max_used = clamped;
+          break;
+        }
+      }
+    };
+    for (const auto& [_, pb] : pblocks) {
+      for (const auto& pi : pb.insns) {
+        for (const auto& op : pi.ops) {
+          if (op.output) observe_vec_vn(*op.output);
+          for (const auto& inp : op.inputs)
+            observe_vec_vn(inp);
+        }
+      }
+    }
+    for (int i = 0; i < count; ++i) {
+      const auto& s = slots[static_cast<size_t>(i)];
+      if (s.max_used > 32 && s.zmm) {
+        add_canonical("ZMM" + std::to_string(i));
+      } else if (s.max_used > 16 && s.ymm) {
+        add_canonical("YMM" + std::to_string(i));
+      } else if (s.xmm) {
+        add_canonical("XMM" + std::to_string(i));
+      } else if (s.ymm) {
+        add_canonical("YMM" + std::to_string(i));
+      } else if (s.zmm) {
+        add_canonical("ZMM" + std::to_string(i));
       }
     }
   };
@@ -376,7 +424,6 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     add_canonical(r);
   }
   add_canonical(ip_reg_name(arch_));
-  add_vector_regs(static_cast<int>(X86SimdLayout::max_vec_regs(arch_)));
   for (uint32_t i = 0; i < X86SimdLayout::kX87RegCount; ++i) {
     add_canonical("ST" + std::to_string(i));
   }
@@ -409,6 +456,11 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
     }
     mat_pblocks.emplace(bb_va, std::move(pb));
   }
+
+  // Size each architectural vector register slot to the widest sub-register actually accessed
+  // in `mat_pblocks` (XMM=16B, YMM=32B, ZMM=64B). Always using ZMM (i512) forces every SSE
+  // instruction into 512-bit read-modify-writes that keep dead upper-lane call clobbers live.
+  add_vector_regs(static_cast<int>(X86SimdLayout::max_vec_regs(arch_)), mat_pblocks);
 
   auto find_parent_reg = [&](uint64_t offset, uint32_t size) -> CanonicalReg* {
     for (auto& cr : canonical_regs) {
@@ -1268,6 +1320,12 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
               llvm::Value* v = read_varnode(op.inputs[k]).val;
               args.push_back(v);
               arg_tys.push_back(v->getType());
+            }
+            if (op.output.has_value()) {
+              if (llvm::Value* lowered = try_lower_pure_pcode_userop(builder, u_op, args, op.output->size)) {
+                write_varnode(*op.output, lowered);
+                break;
+              }
             }
             llvm::Type* rty = op.output.has_value() ? llvm::Type::getIntNTy(ctx, op.output->size * 8) : void_ty;
             auto callee = intrinsics::get_or_insert_x86_userop(mod, u_op, rty, arg_tys);

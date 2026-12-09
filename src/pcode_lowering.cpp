@@ -58,6 +58,49 @@ bool is_fastfail_pcode_userop(llvm::StringRef userop_name, const PCodeOp& op) {
          op.inputs[1].offset == 0x29;
 }
 
+namespace {
+
+llvm::Value* lower_packed_int_mul(llvm::IRBuilder<>& builder, llvm::Value* lhs, llvm::Value* rhs, unsigned lane_bits) {
+  auto* ity = llvm::dyn_cast_or_null<llvm::IntegerType>(lhs ? lhs->getType() : nullptr);
+  if (!ity || !rhs || rhs->getType() != ity) return nullptr;
+  const unsigned total_bits = ity->getBitWidth();
+  if (lane_bits == 0 || total_bits < lane_bits || (total_bits % lane_bits) != 0) return nullptr;
+  const unsigned lanes = total_bits / lane_bits;
+  auto* lane_ty = llvm::Type::getIntNTy(builder.getContext(), lane_bits);
+  llvm::Value* acc = nullptr;
+  for (unsigned i = 0; i < lanes; ++i) {
+    const unsigned shift = i * lane_bits;
+    llvm::Value* a = (shift == 0) ? lhs : builder.CreateLShr(lhs, llvm::ConstantInt::get(ity, shift));
+    llvm::Value* b = (shift == 0) ? rhs : builder.CreateLShr(rhs, llvm::ConstantInt::get(ity, shift));
+    llvm::Value* prod = builder.CreateMul(builder.CreateTrunc(a, lane_ty), builder.CreateTrunc(b, lane_ty));
+    llvm::Value* ext = builder.CreateZExt(prod, ity);
+    llvm::Value* placed = (shift == 0) ? ext : builder.CreateShl(ext, llvm::ConstantInt::get(ity, shift));
+    acc = acc ? builder.CreateOr(acc, placed) : placed;
+  }
+  return acc;
+}
+
+}  // namespace
+
+llvm::Value* try_lower_pure_pcode_userop(llvm::IRBuilder<>& builder, llvm::StringRef userop_name,
+                                         llvm::ArrayRef<llvm::Value*> args, uint32_t out_bytes) {
+  if (out_bytes == 0 || args.size() != 2 || !args[0] || !args[1]) return nullptr;
+  const unsigned out_bits = out_bytes * 8;
+  auto* a0 = llvm::dyn_cast<llvm::IntegerType>(args[0]->getType());
+  auto* a1 = llvm::dyn_cast<llvm::IntegerType>(args[1]->getType());
+  if (!a0 || !a1 || a0->getBitWidth() != out_bits || a1->getBitWidth() != out_bits) return nullptr;
+
+  if (userop_name == "pmulld" || userop_name == "pmulld_avx" || userop_name == "pmulld_avx2" ||
+      userop_name == "vpmulld_avx" || userop_name == "vpmulld_avx2") {
+    return lower_packed_int_mul(builder, args[0], args[1], 32);
+  }
+  if (userop_name == "pmullw" || userop_name == "pmullw_avx" || userop_name == "pmullw_avx2" ||
+      userop_name == "vpmullw_avx" || userop_name == "vpmullw_avx2") {
+    return lower_packed_int_mul(builder, args[0], args[1], 16);
+  }
+  return nullptr;
+}
+
 llvm::Value* emit_x86_cpuid_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, llvm::Value* eax_in,
                                       llvm::Value* ecx_in) {
   auto cpuid_fn = intrinsics::get_or_insert_x86_cpuid(mod);
