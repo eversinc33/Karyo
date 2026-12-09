@@ -5,7 +5,7 @@ description: Headless Windows PE (x86/x86-64) reverse engineering and deobfuscat
 
 # Karyo Agent Playbook
 
-Karyo is a headless, standalone C++20/Python deobfuscation and devirtualization **framework** targeting **Windows PE32 / PE32+ (x86 / x86-64)** binaries. It uses a local transactional SQLite workspace (`target.karyo/`)—**no MCP or background server is needed**. Write concise Python scripts directly against `import karyo`.
+Karyo is a headless, standalone C++20/Python deobfuscation and devirtualization **framework** targeting **Windows PE32 / PE32+ (x86 / x86-64)** binaries. It uses a local transactional SQLite workspace (`target.karyo/`). Agents write concise Python scripts directly against `import karyo`.
 
 > **Important — Framework, Not an Out-of-the-Box (OOTB) Deobfuscator:**
 > Karyo is **not** a magic one-click unpacker or OOTB devirtualizer. Built-in pipelines (`DEOBF_STANDARD_PIPELINE`, `DEOBF_Z3_PIPELINE`) and default `explore_concolic()` settings provide general-purpose building blocks, **not** turnkey solutions for bespoke obfuscators or custom VMs.
