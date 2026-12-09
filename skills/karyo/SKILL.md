@@ -87,7 +87,13 @@ with proj.experiment("fold_rodata_and_o2") as exp:
         exp.rollback()
 ```
 
-### Z3 Equivalence Verification, Opaque Predicates & Interleaved Indirect-Jump Recovery
+### Branch & Target Evaluation Hierarchy (Avoid Reflexive Z3 on Loops)
+
+Do **not** reach for Z3 as a first step when evaluating branches or indirect targets—whole-function SMT blows up on loops (CRC/hash/copy/VM loops) and heap/aliasing state, and is only reliable on narrow local cones. Follow this strict escalation order:
+
+1. **Concrete emulation & concolic exploration first:** `proj.emulate(...)` and `ConcolicExplorer` never call Z3 on conditional branches (`indirect.use_z3=False` by default) and resolve concrete/two-valued/finite-domain targets without SMT overhead.
+2. **Non-SMT IR cleanup & graph inspection second:** Prefer `passes.DEOBF_STANDARD_PIPELINE`, `passes.MBASimplify`, `passes.BranchCondProp`, `passes.FiniteSetProp`, `passes.OverlayFold`, and `ir.graph()` before invoking any solver.
+3. **Z3 last, on localized cones or final proofs:** Use `passes.Z3OpaquePred` (Cone-of-Influence sliced), `passes.Z3IndirectBr` / `ir.enumerate_indirect_targets(timeout_ms=...)` (Tier 1 static `FiniteDomain` $\rightarrow$ Tier 2 loop-immune Cone-of-Influence slice + guarded constant-overlay jump tables $\rightarrow$ Tier 3 bounded whole-function fallback), or `exp.verify_equiv(fn)` only after fast passes have simplified the IR.
 
 ```python
 # 1. Baseline lift committed to main
@@ -95,7 +101,7 @@ with proj.experiment("baseline") as exp:
     fn.lift(opt_pipeline="mem2reg,stack_promote,sroa,dce")
     exp.commit("Baseline lift")
 
-# 2. Speculative Z3 + CFF + MBA deobfuscation with mathematical proof gate!
+# 2. Speculative deobfuscation with Z3 proof gate (prefer DEOBF_STANDARD_PIPELINE first; use DEOBF_Z3_PIPELINE when local opaque predicates/MBAs remain)
 with proj.experiment("z3_deobf") as exp:
     ir = fn.lift(opt_pipeline=passes.DEOBF_Z3_PIPELINE)
     proof = exp.verify_equiv(fn)  # Fuzz-then-prove via Z3!
@@ -105,7 +111,7 @@ with proj.experiment("z3_deobf") as exp:
         print("Counterexample:", proof.counterexample)
         exp.rollback()
 
-# 3. Interleaved CFG <-> LLVM <-> Z3 indirect jump recovery (jump tables / computed jumps)
+# 3. Interleaved CFG <-> LLVM <-> CoI/Z3 indirect jump recovery (jump tables / computed jumps)
 res = fn.resolve_indirect_jumps()
 print(res.cfg.outline(), res.resolved_edges, res.reasons)  # `cfg.truncated` flags incomplete CFGs
 

@@ -114,6 +114,7 @@ karyo_configure_lib(karyo_ir_analysis)
 
 add_library(karyo_z3 STATIC
   src/z3_ir_eval.cpp
+  src/z3/cone_slice.cpp
   src/z3/concrete_eval.cpp
   src/z3/translator.cpp
   src/z3/verify_equiv.cpp

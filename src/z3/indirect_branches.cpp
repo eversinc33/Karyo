@@ -123,113 +123,215 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
     return out;
   }
 
-  bool sym_complete_base = false;
-  std::unordered_map<const llvm::CallInst*, IndirectTargetSet> z3_results;
-  try {
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max<uint32_t>(1u, timeout_ms));
-    z3::context ctx;
-    Z3Translator translator(ctx, arch, overlay);
-    SymFunctionResult sym = translator.translate(F, max_loop_iters, /*arg_keys=*/nullptr, deadline);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max<uint32_t>(1u, timeout_ms));
 
-    sym_complete_base = sym.sound && !sym.timed_out;
-    if (sym_complete_base && !sym.truncated.is_false()) {
-      uint32_t rem_ms = remaining_budget_ms(deadline);
-      if (rem_ms == 0) {
-        sym_complete_base = false;
-      } else {
-        z3::solver trunc_s(ctx);
-        z3::params tp(ctx);
-        tp.set("timeout", rem_ms);
-        trunc_s.set(tp);
-        translator.add_init_constraints(trunc_s);
-        trunc_s.add(sym.truncated);
-        if (trunc_s.check() != z3::unsat) {
-          sym_complete_base = false;
-        }
+  // Tier 2: Fast loop-immune backwards Cone-of-Influence (CoI) slicing before whole-function translation.
+  // Resolves local bitvector/MBA cones, dominating BranchInst/SwitchInst guards, inductive PHI invariants,
+  // and guarded Constant-overlay jump tables without unrolling unrelated loops elsewhere in F.
+  std::unordered_map<const llvm::CallInst*, IndirectTargetSet> coi_results;
+  std::unordered_set<const llvm::CallInst*> coi_complete_sites;
+  std::unordered_set<const llvm::CallInst*> unreachable_sites;
+  try {
+    llvm::DominatorTree DT(*const_cast<llvm::Function*>(&F));
+    z3::context coi_ctx;
+    ConeOfInfluenceBuilder coi(coi_ctx, F, arch, DT, target_writes, overlay, max_loop_iters);
+
+    for (const llvm::CallInst* ci : all_sites) {
+      if (statically_complete_sites.contains(ci)) continue;
+      if (!DT.isReachableFromEntry(ci->getParent())) {
+        unreachable_sites.insert(ci);
+        continue;
       }
-    }
-    if (sym_complete_base && !sym.ub_triggered.is_false()) {
-      uint32_t rem_ms = remaining_budget_ms(deadline);
-      if (rem_ms == 0) {
-        sym_complete_base = false;
-      } else {
-        z3::solver ub_s(ctx);
-        z3::params up(ctx);
+      if (remaining_budget_ms(deadline) == 0) break;
+
+      ConeSliceResult slice = coi.slice_value_at(*ci->getParent(), ci->getArgOperand(0),
+                                                 /*resolve_guarded_const_loads=*/true,
+                                                 /*max_load_addrs=*/max_targets, deadline);
+      if (slice.saw_poison || slice.timed_out) continue;
+
+      if (!slice.ub.is_false()) {
+        uint32_t rem_ms = remaining_budget_ms(deadline);
+        if (rem_ms == 0) break;
+        z3::solver ub_s(coi_ctx);
+        z3::params up(coi_ctx);
         up.set("timeout", rem_ms);
         ub_s.set(up);
-        translator.add_init_constraints(ub_s);
-        ub_s.add(sym.ub_triggered);
-        if (ub_s.check() != z3::unsat) {
-          sym_complete_base = false;
-        }
+        ub_s.add(slice.reach && slice.ub);
+        if (ub_s.check() != z3::unsat) continue;
       }
-    }
 
-    // Merge loop-unrolled IndirectJumpSites by exact CallInst identity and enforce a single shared
-    // wall-clock budget (`timeout_ms`) across translation, side-condition checks, and all sites.
-    if (!sym.timed_out) {
-      for (const auto& site : sym.indirect_jumps) {
-        if (!site.call || statically_complete_sites.contains(site.call)) continue;
-        auto [it, inserted] = z3_results.try_emplace(site.call);
-        IndirectTargetSet& tset = it->second;
-        if (inserted) {
-          tset.insn_va = site.insn_va;
-          tset.block_name = site.block_name;
-          tset.complete = sym_complete_base;
+      z3::solver solver(coi_ctx);
+      solver.add(slice.reach);
+      std::vector<VA> targets;
+      bool exhausted = false;
+      const unsigned tgt_bw = slice.value.get_sort().bv_size();
+
+      for (uint32_t k = 0; k <= max_targets; ++k) {
+        uint32_t rem_ms = remaining_budget_ms(deadline);
+        if (rem_ms == 0) break;
+        z3::params p(coi_ctx);
+        p.set("timeout", rem_ms);
+        solver.set(p);
+
+        auto res = solver.check();
+        if (res == z3::unsat) {
+          exhausted = true;
+          break;
         }
-
-        if (remaining_budget_ms(deadline) == 0) {
-          tset.complete = false;
-          continue;
+        if (res != z3::sat || k == max_targets) {
+          break;
         }
+        z3::model mdl = solver.get_model();
+        z3::expr tv = mdl.eval(slice.value, /*model_completion=*/true);
+        uint64_t val = 0;
+        if (!tv.is_numeral_u64(val)) break;
+        targets.push_back(static_cast<VA>(val));
+        solver.add(slice.value != coi_ctx.bv_val(val, tgt_bw));
+      }
 
-        z3::solver solver(ctx);
-        translator.add_init_constraints(solver);
-        solver.add(site.reach);
-        for (VA existing : tset.targets) {
-          solver.add(site.target != ctx.bv_val(existing, site.target.get_sort().bv_size()));
-        }
-
-        bool site_exhausted = false;
-        for (uint32_t k = static_cast<uint32_t>(tset.targets.size()); k <= max_targets; ++k) {
-          uint32_t rem_ms = remaining_budget_ms(deadline);
-          if (rem_ms == 0) break;
-          z3::params p(ctx);
-          p.set("timeout", rem_ms);
-          solver.set(p);
-
-          auto res = solver.check();
-          if (res == z3::unsat) {
-            site_exhausted = true;
-            break;
-          }
-          if (res != z3::sat) {
-            break;
-          }
-          if (k == max_targets) {
-            // At least one more target exists beyond max_targets.
-            break;
-          }
-          z3::model mdl = solver.get_model();
-          z3::expr tv = mdl.eval(site.target, /*model_completion=*/true);
-          uint64_t val = 0;
-          if (!tv.is_numeral_u64(val)) break;
-          tset.targets.push_back(static_cast<VA>(val));
-          solver.add(site.target != ctx.bv_val(val, site.target.get_sort().bv_size()));
-        }
-        if (!site_exhausted) {
-          tset.complete = false;
-        }
-
-        std::sort(tset.targets.begin(), tset.targets.end());
-        tset.targets.erase(std::unique(tset.targets.begin(), tset.targets.end()), tset.targets.end());
+      if (exhausted) {
+        std::sort(targets.begin(), targets.end());
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+        IndirectTargetSet tset;
+        tset.insn_va = extract_site_insn_va(ci);
+        tset.block_name = ci->getParent()->getName().str();
+        tset.targets = std::move(targets);
+        tset.complete = true;
+        coi_complete_sites.insert(ci);
+        coi_results.emplace(ci, std::move(tset));
       }
     }
   } catch (const z3::exception&) {
-    sym_complete_base = false;
-    for (auto& [_, tset] : z3_results) {
-      tset.complete = false;
+    coi_complete_sites.clear();
+    coi_results.clear();
+  }
+
+  const size_t resolved_before_whole_func =
+      statically_complete_sites.size() + coi_complete_sites.size() + unreachable_sites.size();
+  if (resolved_before_whole_func == all_sites.size()) {
+    std::vector<EnumeratedIndirectSite> out;
+    out.reserve(all_sites.size());
+    for (const llvm::CallInst* ci : all_sites) {
+      if (statically_complete_sites.contains(ci)) {
+        out.push_back({ci, std::move(static_results.at(ci))});
+      } else if (coi_complete_sites.contains(ci)) {
+        out.push_back({ci, std::move(coi_results.at(ci))});
+      }
+    }
+    return out;
+  }
+
+  // Tier 3: Whole-function `Z3Translator` fallback for remaining sites (e.g. store-before-load
+  // through local stack allocas or mutable RAM), strictly bounded by the remaining shared `deadline`.
+  bool sym_complete_base = false;
+  std::unordered_map<const llvm::CallInst*, IndirectTargetSet> z3_results;
+  if (remaining_budget_ms(deadline) > 0) {
+    try {
+      z3::context ctx;
+      Z3Translator translator(ctx, arch, overlay);
+      SymFunctionResult sym = translator.translate(F, max_loop_iters, /*arg_keys=*/nullptr, deadline);
+
+      sym_complete_base = sym.sound && !sym.timed_out;
+      if (sym_complete_base && !sym.truncated.is_false()) {
+        uint32_t rem_ms = remaining_budget_ms(deadline);
+        if (rem_ms == 0) {
+          sym_complete_base = false;
+        } else {
+          z3::solver trunc_s(ctx);
+          z3::params tp(ctx);
+          tp.set("timeout", rem_ms);
+          trunc_s.set(tp);
+          translator.add_init_constraints(trunc_s);
+          trunc_s.add(sym.truncated);
+          if (trunc_s.check() != z3::unsat) {
+            sym_complete_base = false;
+          }
+        }
+      }
+      if (sym_complete_base && !sym.ub_triggered.is_false()) {
+        uint32_t rem_ms = remaining_budget_ms(deadline);
+        if (rem_ms == 0) {
+          sym_complete_base = false;
+        } else {
+          z3::solver ub_s(ctx);
+          z3::params up(ctx);
+          up.set("timeout", rem_ms);
+          ub_s.set(up);
+          translator.add_init_constraints(ub_s);
+          ub_s.add(sym.ub_triggered);
+          if (ub_s.check() != z3::unsat) {
+            sym_complete_base = false;
+          }
+        }
+      }
+
+      // Merge loop-unrolled IndirectJumpSites by exact CallInst identity under the shared `deadline`.
+      if (!sym.timed_out) {
+        for (const auto& site : sym.indirect_jumps) {
+          if (!site.call || statically_complete_sites.contains(site.call) || coi_complete_sites.contains(site.call)) {
+            continue;
+          }
+          auto [it, inserted] = z3_results.try_emplace(site.call);
+          IndirectTargetSet& tset = it->second;
+          if (inserted) {
+            tset.insn_va = site.insn_va;
+            tset.block_name = site.block_name;
+            tset.complete = sym_complete_base;
+          }
+
+          if (remaining_budget_ms(deadline) == 0) {
+            tset.complete = false;
+            continue;
+          }
+
+          z3::solver solver(ctx);
+          translator.add_init_constraints(solver);
+          solver.add(site.reach);
+          for (VA existing : tset.targets) {
+            solver.add(site.target != ctx.bv_val(existing, site.target.get_sort().bv_size()));
+          }
+
+          bool site_exhausted = false;
+          for (uint32_t k = static_cast<uint32_t>(tset.targets.size()); k <= max_targets; ++k) {
+            uint32_t rem_ms = remaining_budget_ms(deadline);
+            if (rem_ms == 0) break;
+            z3::params p(ctx);
+            p.set("timeout", rem_ms);
+            solver.set(p);
+
+            auto res = solver.check();
+            if (res == z3::unsat) {
+              site_exhausted = true;
+              break;
+            }
+            if (res != z3::sat) {
+              break;
+            }
+            if (k == max_targets) {
+              // At least one more target exists beyond max_targets.
+              break;
+            }
+            z3::model mdl = solver.get_model();
+            z3::expr tv = mdl.eval(site.target, /*model_completion=*/true);
+            uint64_t val = 0;
+            if (!tv.is_numeral_u64(val)) break;
+            tset.targets.push_back(static_cast<VA>(val));
+            solver.add(site.target != ctx.bv_val(val, site.target.get_sort().bv_size()));
+          }
+          if (!site_exhausted) {
+            tset.complete = false;
+          }
+
+          std::sort(tset.targets.begin(), tset.targets.end());
+          tset.targets.erase(std::unique(tset.targets.begin(), tset.targets.end()), tset.targets.end());
+        }
+      }
+    } catch (const z3::exception&) {
+      sym_complete_base = false;
+      for (auto& [_, tset] : z3_results) {
+        tset.complete = false;
+      }
     }
   }
 
@@ -239,6 +341,13 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
   for (const llvm::CallInst* ci : all_sites) {
     if (statically_complete_sites.contains(ci)) {
       out.push_back({ci, std::move(static_results.at(ci))});
+      continue;
+    }
+    if (coi_complete_sites.contains(ci)) {
+      out.push_back({ci, std::move(coi_results.at(ci))});
+      continue;
+    }
+    if (unreachable_sites.contains(ci)) {
       continue;
     }
     if (auto zit = z3_results.find(ci); zit != z3_results.end()) {

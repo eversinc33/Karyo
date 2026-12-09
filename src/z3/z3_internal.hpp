@@ -1,8 +1,10 @@
 #pragma once
 
+#include <karyo/ir_semantics.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/z3_engine.hpp>
 
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Module.h>
@@ -12,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -22,6 +25,10 @@
 
 namespace llvm {
 class CallInst;
+class DataLayout;
+class GEPOperator;
+class LoadInst;
+class PHINode;
 }  // namespace llvm
 
 namespace karyo::z3_detail {
@@ -183,6 +190,73 @@ class Z3Translator {
   std::map<std::string, z3::expr> input_args_;
   uint64_t next_undef_id_ = 0;
   uint64_t next_translation_id_ = 0;
+};
+
+/// Evaluates a scalar `GEPOperator` (`GetElementPtrInst` or `ConstantExpr` GEP) into a
+/// `ptr_bits`-wide Z3 bitvector. Returns `std::nullopt` (and populates `err_out`) on vector
+/// GEPs or invalid/unsupported aggregate indices.
+std::optional<z3::expr> z3_eval_gep(const llvm::GEPOperator* gep, const llvm::DataLayout& dl, z3::context& ctx,
+                                    uint32_t ptr_bits, const std::function<z3::expr(const llvm::Value*)>& eval_op,
+                                    std::string* err_out = nullptr);
+
+struct ConeSliceResult {
+  z3::expr value;
+  z3::expr reach;
+  z3::expr ub;
+  bool saw_poison = false;
+  bool timed_out = false;
+
+  explicit ConeSliceResult(z3::context& c) : value(c.bv_val(0, 1)), reach(c.bool_val(true)), ub(c.bool_val(false)) {}
+};
+
+/// Shared sound backwards Cone-of-Influence (CoI) builder used by both `find_opaque_predicates`
+/// and `enumerate_indirect_targets`. Slices backwards from a target SSA value at `site_bb`
+/// without unrolling unrelated loops, collecting proven-UB-free dominating `BranchInst`/`SwitchInst`
+/// edge guards and inductively closed PHI constant-set invariants.
+class ConeOfInfluenceBuilder {
+ public:
+  ConeOfInfluenceBuilder(z3::context& ctx, const llvm::Function& F, Arch arch, const llvm::DominatorTree& DT,
+                         const ir::TargetWriteSummary& target_writes, const OverlayMap* overlay,
+                         uint32_t max_loop_iters = 4);
+
+  ConeSliceResult slice_value_at(const llvm::BasicBlock& site_bb, const llvm::Value* target_val,
+                                 bool resolve_guarded_const_loads = false, uint32_t max_load_addrs = 32,
+                                 std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
+
+ private:
+  z3::expr get_leaf_bv(const llvm::Value* v, unsigned bw);
+  unsigned cone_type_bw(const llvm::Type* ty);
+  bool deadline_expired() const;
+  z3::expr eval_cone(const llvm::Value* v, int depth);
+  std::optional<z3::expr> try_resolve_guarded_const_load(const llvm::LoadInst* li, unsigned v_bw, int depth);
+  z3::expr collect_dominating_guards(const llvm::BasicBlock& site_bb);
+
+  z3::context& ctx_;
+  const llvm::Function& F_;
+  Arch arch_;
+  uint32_t ptr_bits_;
+  const llvm::DominatorTree& DT_;
+  const ir::TargetWriteSummary& target_writes_;
+  const OverlayMap* overlay_;
+  uint32_t max_loop_iters_;
+
+  std::unordered_map<const llvm::Value*, z3::expr> sym_leaves_;
+  uint32_t next_sym_id_ = 0;
+
+  std::unordered_map<const llvm::Value*, z3::expr> cone_memo_;
+  std::vector<z3::expr> phi_invariants_;
+  std::unordered_set<const llvm::PHINode*> constrained_phis_;
+  z3::expr active_reach_;
+  z3::expr cone_ub_;
+  bool track_ub_ = false;
+  bool saw_poison_ = false;
+  bool timed_out_ = false;
+  bool cone_sub_undef_ = false;
+  bool resolve_guarded_const_loads_ = false;
+  uint32_t max_load_addrs_ = 32;
+  uint32_t load_resolve_depth_ = 0;
+  int cur_depth_ = 0;
+  std::optional<std::chrono::steady_clock::time_point> deadline_;
 };
 
 z3::solver make_equiv_solver(z3::context& ctx, uint32_t timeout_ms);

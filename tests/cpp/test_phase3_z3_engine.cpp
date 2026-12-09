@@ -3660,3 +3660,167 @@ TEST(Phase3Z3Test, EnumerateIndirectTargetsEnforcesSharedTranslationDeadline) {
   ASSERT_EQ(sets.size(), 1u);
   EXPECT_FALSE(sets[0].complete);
 }
+
+TEST(Phase3Z3Test, EnumerateIndirectTargetsCoIResolvesJumpTableAndSwitchAfterHeavyLoop) {
+  karyo::OverlayMap ov;
+  const std::array<uint64_t, 4> jtbl = {0x140001100ULL, 0x140001200ULL, 0x140001300ULL, 0x140001400ULL};
+  std::vector<uint8_t> jtbl_bytes(sizeof(jtbl));
+  std::memcpy(jtbl_bytes.data(), jtbl.data(), sizeof(jtbl));
+  ov.add_region(0x140002000ULL, jtbl_bytes, karyo::MemoryMutability::Constant, "jtbl");
+
+  auto append_heavy_loop = [](std::ostringstream& oss, const char* next_label) {
+    oss << "  br label %loop0\n";
+    constexpr int kStages = 40;
+    for (int i = 0; i < kStages; ++i) {
+      oss << "loop" << i << ":\n";
+      if (i == 0) {
+        oss << "  %acc0 = phi i64 [ %x, %entry ], [ %next" << (kStages - 1) << ", %loop" << (kStages - 1) << " ]\n";
+        oss << "  %cnt0 = phi i64 [ 0, %entry ], [ %cnt_next, %loop" << (kStages - 1) << " ]\n";
+      }
+      const std::string prev = (i == 0) ? "%acc0" : ("%next" + std::to_string(i - 1));
+      oss << "  %m" << i << " = mul i64 " << prev << ", 6364136223846793005\n";
+      oss << "  %s" << i << " = lshr i64 %m" << i << ", 17\n";
+      oss << "  %x" << i << " = xor i64 %m" << i << ", %s" << i << "\n";
+      oss << "  %b" << i << " = and i64 %x" << i << ", 1\n";
+      oss << "  %c" << i << " = icmp eq i64 %b" << i << ", 0\n";
+      oss << "  br i1 %c" << i << ", label %t" << i << ", label %f" << i << "\n";
+      oss << "t" << i << ":\n  %vt" << i << " = xor i64 %x" << i << ", 3988292384\n  br label %j" << i << "\n";
+      oss << "f" << i << ":\n  %vf" << i << " = add i64 %x" << i << ", 1442695040888963407\n  br label %j" << i << "\n";
+      oss << "j" << i << ":\n";
+      oss << "  %next" << i << " = phi i64 [ %vt" << i << ", %t" << i << " ], [ %vf" << i << ", %f" << i << " ]\n";
+      if (i + 1 < kStages) {
+        oss << "  br label %loop" << (i + 1) << "\n";
+      } else {
+        oss << "  %cnt_next = add i64 %cnt0, 1\n";
+        oss << "  %done = icmp uge i64 %cnt_next, 32\n";
+        oss << "  br i1 %done, label %" << next_label << ", label %loop0\n";
+      }
+    }
+  };
+
+  // 1. Guarded 4-entry GEP jump table after a heavy 40-stage loop resolves completely via CoI in milliseconds.
+  {
+    std::ostringstream oss;
+    oss << "declare void @karyo.jump_indirect(i64, i64, i64)\n";
+    oss << "define void @jtbl_after_loop(i64 %x, i64 %idx) {\n";
+    oss << "entry:\n";
+    append_heavy_loop(oss, "check_idx");
+    oss << "check_idx:\n";
+    oss << "  %in_range = icmp ult i64 %idx, 4\n";
+    oss << "  br i1 %in_range, label %dispatch, label %out\n";
+    oss << "dispatch:\n";
+    oss << "  %ptr = getelementptr i64, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)), i64 %idx\n";
+    oss << "  %tgt = load i64, ptr addrspace(1) %ptr, align 8\n";
+    oss << "  call void @karyo.jump_indirect(i64 %tgt, i64 5368713216, i64 1)\n";
+    oss << "  ret void\n";
+    oss << "out:\n  ret void\n}\n";
+
+    auto mod = karyo::LiftedModule::from_ir(oss.str(), karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod, &ov, /*max_targets=*/16, /*timeout_ms=*/500,
+                                                            /*max_loop_iters=*/32);
+    const auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_LT(ms, 450);
+    ASSERT_EQ(sets.size(), 1u);
+    EXPECT_TRUE(sets[0].complete);
+    EXPECT_EQ(sets[0].targets,
+              (std::vector<karyo::VA>{0x140001100ULL, 0x140001200ULL, 0x140001300ULL, 0x140001400ULL}));
+  }
+
+  // 2. Dominating SwitchInst case edge resolves computed target after the same heavy loop.
+  {
+    std::ostringstream oss;
+    oss << "declare void @karyo.jump_indirect(i64, i64, i64)\n";
+    oss << "define void @sw_guard_after_loop(i64 %x, i64 %k) {\n";
+    oss << "entry:\n";
+    append_heavy_loop(oss, "sw_bb");
+    oss << "sw_bb:\n";
+    oss << "  switch i64 %k, label %out [ i64 2, label %case2 ]\n";
+    oss << "case2:\n";
+    oss << "  %off = shl i64 %k, 4\n";
+    oss << "  %tgt = add i64 5368713216, %off\n";
+    oss << "  call void @karyo.jump_indirect(i64 %tgt, i64 5368713280, i64 2)\n";
+    oss << "  ret void\n";
+    oss << "out:\n  ret void\n}\n";
+
+    auto mod = karyo::LiftedModule::from_ir(oss.str(), karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod, &ov, /*max_targets=*/16, /*timeout_ms=*/500,
+                                                            /*max_loop_iters=*/32);
+    ASSERT_EQ(sets.size(), 1u);
+    EXPECT_TRUE(sets[0].complete);
+    EXPECT_EQ(sets[0].targets, (std::vector<karyo::VA>{0x140001020ULL}));
+  }
+
+  // 3. Soundness negative: poison-producing `add nuw` overflow under dominating `reach` fails closed.
+  {
+    auto mod_poison = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+define void @poison_jind(i64 %idx) {
+entry:
+  %in_range = icmp ult i64 %idx, 2
+  br i1 %in_range, label %dispatch, label %out
+dispatch:
+  %bad = add nuw i64 %idx, -1
+  %p = add i64 5368713216, %bad
+  call void @karyo.jump_indirect(i64 %p, i64 5368713216, i64 3)
+  ret void
+out:
+  ret void
+}
+)",
+                                                   karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_poison, nullptr);
+    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod_poison, &ov, /*max_targets=*/16, /*timeout_ms=*/500);
+    ASSERT_EQ(sets.size(), 1u);
+    EXPECT_FALSE(sets[0].complete);
+  }
+
+  // 4. Soundness negative: a symbolic store that may alias the Constant jump table prevents CoI
+  //    from returning stale overlay targets even after a heavy loop.
+  {
+    std::ostringstream oss;
+    oss << "declare void @karyo.jump_indirect(i64, i64, i64)\n";
+    oss << "define void @aliased_jtbl_after_loop(i64 %x, i64 %idx, ptr addrspace(1) %sym_ptr) {\n";
+    oss << "entry:\n";
+    oss << "  store i64 %x, ptr addrspace(1) %sym_ptr, align 8\n";
+    append_heavy_loop(oss, "check_idx");
+    oss << "check_idx:\n";
+    oss << "  %in_range = icmp ult i64 %idx, 4\n";
+    oss << "  br i1 %in_range, label %dispatch, label %out\n";
+    oss << "dispatch:\n";
+    oss << "  %ptr = getelementptr i64, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)), i64 %idx\n";
+    oss << "  %tgt = load i64, ptr addrspace(1) %ptr, align 8\n";
+    oss << "  call void @karyo.jump_indirect(i64 %tgt, i64 5368713216, i64 4)\n";
+    oss << "  ret void\n";
+    oss << "out:\n  ret void\n}\n";
+
+    auto mod_alias = karyo::LiftedModule::from_ir(oss.str(), karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_alias, nullptr);
+    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod_alias, &ov, /*max_targets=*/16, /*timeout_ms=*/100,
+                                                            /*max_loop_iters=*/32);
+    ASSERT_EQ(sets.size(), 1u);
+    EXPECT_FALSE(sets[0].complete);
+  }
+
+  // 5. Scalable GEP source element type must fail closed without asserting in z3_eval_gep.
+  {
+    auto mod_scal = karyo::LiftedModule::from_ir(R"(
+declare void @karyo.jump_indirect(i64, i64, i64)
+define void @scalable_gep_jind(ptr %p, i64 %i) {
+entry:
+  %q = getelementptr <vscale x 4 x i32>, ptr %p, i64 %i
+  %v = ptrtoint ptr %q to i64
+  call void @karyo.jump_indirect(i64 %v, i64 5368713216, i64 5)
+  ret void
+}
+)",
+                                                 karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_scal, nullptr);
+    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod_scal, &ov, /*max_targets=*/8, /*timeout_ms=*/200);
+    ASSERT_EQ(sets.size(), 1u);
+    EXPECT_FALSE(sets[0].complete);
+  }
+}

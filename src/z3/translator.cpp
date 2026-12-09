@@ -104,11 +104,12 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
     std::unordered_map<const llvm::Value*, z3::expr> env;
     llvm::DenseSet<const llvm::Value*> undef_tainted;
     llvm::DenseSet<const llvm::Value*> undef_read_once;
+    z3::expr frame_mem;
     z3::expr local_mem;
     z3::expr ram_mem;
 
-    SymState(z3::context& c, z3::expr r, z3::expr lmem, z3::expr rmem)
-        : reach(std::move(r)), local_mem(std::move(lmem)), ram_mem(std::move(rmem)) {}
+    SymState(z3::context& c, z3::expr r, z3::expr fmem, z3::expr lmem, z3::expr rmem)
+        : reach(std::move(r)), frame_mem(std::move(fmem)), local_mem(std::move(lmem)), ram_mem(std::move(rmem)) {}
   };
 
   constexpr uint64_t kStatePtrVal = kSymStateBase;
@@ -118,6 +119,7 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
   uint64_t max_frame_align = 16;
   bool uses_ret_addr = false;
   std::unordered_map<const llvm::AllocaInst*, uint64_t> alloca_offsets;
+  std::unordered_map<const llvm::AllocaInst*, uint64_t> alloca_sizes;
   for (const auto& BB : F) {
     for (const auto& I : BB) {
       if (const auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(&I);
@@ -140,6 +142,7 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
             mark_unsound("Dynamic array alloca not supported in Z3Translator");
           }
         }
+        if (!overflowed) alloca_sizes[ai] = sz;
         uint64_t align = std::max<uint64_t>(16, ai->getAlign().value());
         max_frame_align = std::max(max_frame_align, align);
         uint64_t aligned_off = 0;
@@ -216,6 +219,99 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
     }
   }
 
+  // Identify non-escaping static allocas whose accesses are strictly in-bounds constant offsets.
+  // Routing them to a dedicated per-translation `frame_mem` array keeps caller `local_mem`
+  // completely free of local scratch writes and lets Z3 fold stack read-over-write in O(1).
+  llvm::DenseSet<const llvm::AllocaInst*> private_allocas;
+  for (const auto& [ai, sz] : alloca_sizes) {
+    if (sz == 0 || !ai->isStaticAlloca() || ai->getParent() != &F.getEntryBlock() || ai->getAddressSpace() != 0) {
+      continue;
+    }
+    std::vector<std::pair<const llvm::Value*, uint64_t>> work{{ai, 0}};
+    bool escaped = false;
+    while (!work.empty() && !escaped) {
+      auto [cur, off] = work.back();
+      work.pop_back();
+      for (const llvm::Use& u : cur->uses()) {
+        const llvm::User* usr = u.getUser();
+        if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
+          work.emplace_back(bc, off);
+        } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
+          if (u.getOperandNo() != 0 || gep->getType()->isVectorTy()) {
+            escaped = true;
+            break;
+          }
+          llvm::APInt delta = ir::gep_offset_apint(dl, gep);
+          if (!gep->accumulateConstantOffset(dl, delta) || delta.isNegative() || delta.getActiveBits() > 64 ||
+              delta.getZExtValue() > sz - off) {
+            escaped = true;
+            break;
+          }
+          work.emplace_back(gep, off + delta.getZExtValue());
+        } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
+          auto bw = z3_fixed_type_bits(li->getType(), ptr_bits_);
+          if (u.getOperandNo() != 0 || li->isVolatile() || li->isAtomic() || li->getPointerAddressSpace() != 0 || !bw) {
+            escaped = true;
+            break;
+          }
+          const uint64_t nb = bit_width_to_byte_size(*bw);
+          if (nb > sz - off) {
+            escaped = true;
+            break;
+          }
+        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
+          auto bw = z3_fixed_type_bits(si->getValueOperand()->getType(), ptr_bits_);
+          if (u.getOperandNo() != 1 || si->isVolatile() || si->isAtomic() || si->getPointerAddressSpace() != 0 || !bw) {
+            escaped = true;
+            break;
+          }
+          const uint64_t nb = bit_width_to_byte_size(*bw);
+          if (nb > sz - off) {
+            escaped = true;
+            break;
+          }
+        } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
+          auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
+          if (u.getOperandNo() != 0 || msi->isVolatile() || !len_ci || len_ci->getValue().getActiveBits() > 64 ||
+              len_ci->getZExtValue() > sz - off) {
+            escaped = true;
+            break;
+          }
+        } else if (auto* mcpi = llvm::dyn_cast<llvm::MemCpyInst>(usr)) {
+          auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(mcpi->getLength());
+          if ((u.getOperandNo() != 0 && u.getOperandNo() != 1) || mcpi->isVolatile() || !len_ci ||
+              len_ci->getValue().getActiveBits() > 64 || len_ci->getZExtValue() > sz - off) {
+            escaped = true;
+            break;
+          }
+        } else if (auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(usr);
+                   intr && (intr->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
+                            intr->getIntrinsicID() == llvm::Intrinsic::lifetime_end)) {
+          continue;
+        } else {
+          escaped = true;
+          break;
+        }
+      }
+    }
+    if (!escaped) {
+      private_allocas.insert(ai);
+    }
+  }
+
+  auto resolve_private_alloca_offset = [&](const llvm::Value* ptr_op) -> std::optional<uint64_t> {
+    if (!ptr_op || private_allocas.empty()) return std::nullopt;
+    llvm::APInt off_ap = ir::gep_offset_apint(dl, ptr_op);
+    const llvm::Value* base = ptr_op->stripAndAccumulateConstantOffsets(dl, off_ap, /*AllowNonInbounds=*/true);
+    auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
+    if (!ai || !private_allocas.contains(ai) || off_ap.isNegative() || off_ap.getActiveBits() > 64) {
+      return std::nullopt;
+    }
+    return alloca_offsets.at(ai) + off_ap.getZExtValue();
+  };
+
+  z3::expr frame0 = ctx_.constant(("frame0_" + std::to_string(tid)).c_str(),
+                                  ctx_.array_sort(ctx_.bv_sort(ptr_bits_), ctx_.bv_sort(8)));
   z3::expr local0 = initial_caller_as0_;
 
   auto write_array_le = [&](z3::expr arr, const z3::expr& addr, const z3::expr& val) -> z3::expr {
@@ -243,7 +339,7 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
     return acc;
   };
 
-  SymState init_state(ctx_, ctx_.bool_val(true), local0, ram_seeded);
+  SymState init_state(ctx_, ctx_.bool_val(true), frame0, local0, ram_seeded);
   if (raw_abi) {
     init_state.env.emplace(F.getArg(0), ctx_.bv_val(kStatePtrVal, ptr_bits_));
     for (size_t i = 0; i < rnames.size(); ++i) {
@@ -386,9 +482,13 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
       reach_or = reach_or || edges[i].edge_cond;
     }
 
+    z3::expr fmem = edges.back().state.frame_mem;
     z3::expr lmem = edges.back().state.local_mem;
     z3::expr rmem = edges.back().state.ram_mem;
     for (int i = static_cast<int>(edges.size()) - 2; i >= 0; --i) {
+      if (!z3::eq(edges[i].state.frame_mem, fmem)) {
+        fmem = z3::ite(edges[i].edge_cond, edges[i].state.frame_mem, fmem);
+      }
       if (!z3::eq(edges[i].state.local_mem, lmem)) {
         lmem = z3::ite(edges[i].edge_cond, edges[i].state.local_mem, lmem);
       }
@@ -397,7 +497,7 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
       }
     }
 
-    SymState merged(ctx_, reach_or.simplify(), std::move(lmem), std::move(rmem));
+    SymState merged(ctx_, reach_or.simplify(), std::move(fmem), std::move(lmem), std::move(rmem));
 
     // Merge SSA values & undef taint across incoming environments
     std::unordered_set<const llvm::Value*> keys;
@@ -516,67 +616,26 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
         } undef_guard{I, st, cur_eval_saw_undef};
 
         if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
-          z3::expr ptr_val = (frame_base + ctx_.bv_val(alloca_offsets.at(ai), ptr_bits_)).simplify();
-          st.env.insert_or_assign(&I, ptr_val);
+          if (private_allocas.contains(ai)) {
+            st.env.insert_or_assign(&I, ctx_.bv_val(alloca_offsets.at(ai), ptr_bits_));
+          } else {
+            z3::expr ptr_val = (frame_base + ctx_.bv_val(alloca_offsets.at(ai), ptr_bits_)).simplify();
+            st.env.insert_or_assign(&I, ptr_val);
+          }
           continue;
         }
 
         if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
-          if (gep->getType()->isVectorTy()) {
-            st.env.insert_or_assign(
-                &I, fresh_unsound_bv("unsupported_gep", gep->getType(), "Vector GEP not supported in Z3Translator"));
-            continue;
-          }
-          z3::expr base = eval_value(st, gep->getPointerOperand());
-          llvm::APInt const_off = ir::gep_offset_apint(dl, gep);
-          if (gep->accumulateConstantOffset(dl, const_off)) {
-            st.env.insert_or_assign(&I, base + z3_bv_from_apint(ctx_, const_off.sextOrTrunc(ptr_bits_)));
+          std::string gep_err;
+          auto gep_res = z3_eval_gep(
+              llvm::cast<llvm::GEPOperator>(gep), dl, ctx_, ptr_bits_,
+              [&](const llvm::Value* op) { return eval_value(st, op); }, &gep_err);
+          if (gep_res) {
+            st.env.insert_or_assign(&I, std::move(*gep_res));
           } else {
-            z3::expr acc = base;
-            llvm::Type* cur_ty = gep->getSourceElementType();
-            for (unsigned op_i = 1; op_i < gep->getNumOperands(); ++op_i) {
-              z3::expr idx = eval_value(st, gep->getOperand(op_i));
-              unsigned ibw = idx.get_sort().bv_size();
-              if (ibw < ptr_bits_) idx = z3::sext(idx, ptr_bits_ - ibw);
-              if (ibw > ptr_bits_) idx = idx.extract(ptr_bits_ - 1, 0);
-              if (op_i == 1) {
-                uint64_t elem_sz = dl.getTypeAllocSize(cur_ty);
-                acc = acc + idx * ctx_.bv_val(elem_sz, ptr_bits_);
-              } else if (auto* arr_ty = llvm::dyn_cast<llvm::ArrayType>(cur_ty)) {
-                cur_ty = arr_ty->getElementType();
-                uint64_t elem_sz = dl.getTypeAllocSize(cur_ty);
-                acc = acc + idx * ctx_.bv_val(elem_sz, ptr_bits_);
-              } else if (auto* vec_ty = llvm::dyn_cast<llvm::VectorType>(cur_ty)) {
-                cur_ty = vec_ty->getElementType();
-                uint64_t elem_sz = dl.getTypeAllocSize(cur_ty);
-                acc = acc + idx * ctx_.bv_val(elem_sz, ptr_bits_);
-              } else if (auto* st_ty = llvm::dyn_cast<llvm::StructType>(cur_ty)) {
-                auto* idx_ci = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(op_i));
-                if (!idx_ci || idx_ci->getValue().getActiveBits() > 32) {
-                  mark_unsound("Invalid struct field index in dynamic GEP");
-                  acc = fresh_unsound_bv("bad_gep_struct", gep->getType(), "Invalid struct field index in dynamic GEP");
-                  break;
-                }
-                uint64_t field_idx = idx_ci->getZExtValue();
-                if (field_idx >= st_ty->getNumElements()) {
-                  mark_unsound("Out-of-bounds struct field index in dynamic GEP");
-                  acc = fresh_unsound_bv("oob_gep_struct", gep->getType(),
-                                         "Out-of-bounds struct field index in dynamic GEP");
-                  break;
-                }
-                uint64_t field_off = dl.getStructLayout(st_ty)->getElementOffset(static_cast<unsigned>(field_idx));
-                if (field_off != 0) {
-                  acc = acc + ctx_.bv_val(field_off, ptr_bits_);
-                }
-                cur_ty = st_ty->getElementType(static_cast<unsigned>(field_idx));
-              } else {
-                mark_unsound("Unsupported aggregate type in dynamic GEP");
-                acc = fresh_unsound_bv("unsupported_gep_agg", gep->getType(),
-                                       "Unsupported aggregate type in dynamic GEP");
-                break;
-              }
-            }
-            st.env.insert_or_assign(&I, acc);
+            st.env.insert_or_assign(&I,
+                                    fresh_unsound_bv("unsupported_gep", gep->getType(),
+                                                     gep_err.empty() ? "Unsupported GEP in Z3Translator" : gep_err));
           }
           continue;
         }
@@ -666,6 +725,8 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
               }
             }
             st.env.insert_or_assign(&I, read_array_le(st.ram_mem, ptr_e, bw));
+          } else if (auto p_off = resolve_private_alloca_offset(li->getPointerOperand())) {
+            st.env.insert_or_assign(&I, read_array_le(st.frame_mem, ctx_.bv_val(*p_off, ptr_bits_), bw).simplify());
           } else {
             st.env.insert_or_assign(&I, read_array_le(st.local_mem, ptr_e, bw));
           }
@@ -690,6 +751,8 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
               seed_const_overlay_range(store_va, bit_width_to_byte_size(val_e.get_sort().bv_size()));
             }
             st.ram_mem = write_array_le(st.ram_mem, ptr_e, val_e);
+          } else if (auto p_off = resolve_private_alloca_offset(si->getPointerOperand())) {
+            st.frame_mem = write_array_le(st.frame_mem, ctx_.bv_val(*p_off, ptr_bits_), val_e);
           } else {
             st.local_mem = write_array_le(st.local_mem, ptr_e, val_e);
           }
@@ -709,7 +772,9 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
                 continue;
               }
               if (intr->arg_size() >= 3 && intr->getArgOperand(0)->getType()->getPointerAddressSpace() == 0) {
-                z3::expr dst = eval_value(st, intr->getArgOperand(0));
+                auto p_off = resolve_private_alloca_offset(intr->getArgOperand(0));
+                z3::expr& dst_mem = p_off ? st.frame_mem : st.local_mem;
+                z3::expr dst = p_off ? ctx_.bv_val(*p_off, ptr_bits_) : eval_value(st, intr->getArgOperand(0));
                 z3::expr fill = eval_value(st, intr->getArgOperand(1));
                 if (fill.get_sort().bv_size() != 8) {
                   fill = (fill.get_sort().bv_size() > 8) ? fill.extract(7, 0)
@@ -719,8 +784,8 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
                 if (len_ci && len_ci->getValue().getActiveBits() <= 64 && len_ci->getZExtValue() <= 64) {
                   uint64_t len = len_ci->getZExtValue();
                   for (uint64_t b = 0; b < len; ++b) {
-                    z3::expr off_addr = (b == 0) ? dst : (dst + ctx_.bv_val(b, ptr_bits_));
-                    st.local_mem = z3::store(st.local_mem, off_addr, fill);
+                    z3::expr off_addr = (b == 0) ? dst : (dst + ctx_.bv_val(b, ptr_bits_)).simplify();
+                    dst_mem = z3::store(dst_mem, off_addr, fill);
                   }
                 } else {
                   z3::expr len_e = eval_value(st, intr->getArgOperand(2));
@@ -731,7 +796,7 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
                   }
                   z3::expr idx = ctx_.bv_const("__memset_idx", ptr_bits_);
                   z3::expr in_range = z3::ult(idx - dst, len_e);
-                  st.local_mem = z3::lambda(idx, z3::ite(in_range, fill, z3::select(st.local_mem, idx)));
+                  dst_mem = z3::lambda(idx, z3::ite(in_range, fill, z3::select(dst_mem, idx)));
                 }
                 continue;
               }
@@ -745,18 +810,20 @@ SymFunctionResult Z3Translator::translate(const llvm::Function& F, uint32_t max_
                 unsigned dst_as = intr->getArgOperand(0)->getType()->getPointerAddressSpace();
                 unsigned src_as = intr->getArgOperand(1)->getType()->getPointerAddressSpace();
                 if ((dst_as == 0 || dst_as == 1) && (src_as == 0 || src_as == 1)) {
-                  z3::expr dst = eval_value(st, intr->getArgOperand(0));
-                  z3::expr src = eval_value(st, intr->getArgOperand(1));
-                  z3::expr& dst_mem = (dst_as == 1) ? st.ram_mem : st.local_mem;
-                  z3::expr src_snap = (src_as == 1) ? st.ram_mem : st.local_mem;
+                  auto dst_priv = (dst_as == 0) ? resolve_private_alloca_offset(intr->getArgOperand(0)) : std::nullopt;
+                  auto src_priv = (src_as == 0) ? resolve_private_alloca_offset(intr->getArgOperand(1)) : std::nullopt;
+                  z3::expr dst = dst_priv ? ctx_.bv_val(*dst_priv, ptr_bits_) : eval_value(st, intr->getArgOperand(0));
+                  z3::expr src = src_priv ? ctx_.bv_val(*src_priv, ptr_bits_) : eval_value(st, intr->getArgOperand(1));
+                  z3::expr& dst_mem = (dst_as == 1) ? st.ram_mem : (dst_priv ? st.frame_mem : st.local_mem);
+                  z3::expr src_snap = (src_as == 1) ? st.ram_mem : (src_priv ? st.frame_mem : st.local_mem);
                   auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(intr->getArgOperand(2));
                   if (len_ci && len_ci->getValue().getActiveBits() <= 64 && len_ci->getZExtValue() <= 64) {
                     uint64_t len = len_ci->getZExtValue();
                     z3::expr updated = dst_mem;
                     for (uint64_t b = 0; b < len; ++b) {
-                      z3::expr s_addr = (b == 0) ? src : (src + ctx_.bv_val(b, ptr_bits_));
-                      z3::expr d_addr = (b == 0) ? dst : (dst + ctx_.bv_val(b, ptr_bits_));
-                      updated = z3::store(updated, d_addr, z3::select(src_snap, s_addr));
+                      z3::expr s_addr = (b == 0) ? src : (src + ctx_.bv_val(b, ptr_bits_)).simplify();
+                      z3::expr d_addr = (b == 0) ? dst : (dst + ctx_.bv_val(b, ptr_bits_)).simplify();
+                      updated = z3::store(updated, d_addr, z3::select(src_snap, s_addr).simplify());
                     }
                     dst_mem = std::move(updated);
                   } else {
