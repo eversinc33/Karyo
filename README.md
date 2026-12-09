@@ -1,6 +1,7 @@
 <p align="center">
   <img src="docs/logo.png" alt="KARYO Logo" style="width: 300px">
   <h1 align="center">Karyo</h1>
+  <p align="center"><a href="README.zh-Hans-CN.md">简体中文</a></p>
   <p align="center">Agent-first binary lifter and bin2bin devirtualization/deobfuscation framework.</p>
 </p>
 

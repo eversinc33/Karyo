@@ -31,10 +31,12 @@ PYTHONPATH=build/python:python pytest tests/python -v
 ```
 
 ## Fuzzing & Sanitizers
-Run the differential lifter/concolic fuzzer (`karyo-fuzzer`) against Unicorn + Z3:
+Run the differential lifter/concolic fuzzer (`karyo-fuzzer`) against Unicorn + Z3 (synthetic or real PE/ELF binaries via `--corpus-exe`):
 ```bash
 ./build/karyo-fuzzer --arch x86_64 --duration 60 --jobs 4
 ./build/karyo-fuzzer --arch x86 --duration 60 --jobs 4
+./build/karyo-fuzzer --arch x86_64 --mode both --verify-z3 --corpus-exe corpus-exe --duration 60 --jobs 4
+./build/karyo-fuzzer --arch x86 --mode both --verify-z3 --corpus-exe corpus-exe --duration 60 --jobs 4
 ```
 
 To build and fuzz with AddressSanitizer + UndefinedBehaviorSanitizer (`KARYO_ENABLE_SANITIZERS=ON`):
