@@ -5097,3 +5097,104 @@ entry:
   EXPECT_EQ(rdtsc_calls, 2u) << "Live rdtsc calls must be preserved and never CSE'd:\n" << out_ir;
   EXPECT_NE(out_ir.find("call { i32, i32, i32, i32 } @karyo.x86.cpuid(i32 1, i32 0)"), std::string::npos) << out_ir;
 }
+
+TEST(Phase2PassesTest, ValueRangeBoundsSingleLatchAffineLoopAndFailsClosedOnWrap) {
+  const char* ir = R"(
+define i64 @loop_ranges(i64 %rcx) {
+entry:
+  %n = and i64 %rcx, 15
+  %z0 = icmp eq i64 %n, 0
+  br i1 %z0, label %exit, label %pre
+
+pre:
+  %t = trunc i64 %n to i32
+  %k0_add = add i32 %t, 255
+  %k0 = and i32 %k0_add, 255
+  %z1 = icmp eq i32 %k0, 0
+  br i1 %z1, label %exit, label %loop
+
+loop:
+  %k = phi i32 [ %k_next, %loop ], [ %k0, %pre ]
+  %idx_up = phi i64 [ %idx_up_next, %loop ], [ 65473, %pre ]
+  %idx_dn = phi i64 [ %idx_dn_next, %loop ], [ 100, %pre ]
+  %idx_ovf = phi i64 [ %idx_ovf_next, %loop ], [ 18446744073709551610, %pre ]
+  %idx_up_next = add i64 %idx_up, 1
+  %idx_dn_next = sub i64 %idx_dn, 1
+  %idx_ovf_next = add i64 %idx_ovf, 1
+  %k_add = add i32 %k, 255
+  %k_next = and i32 %k_add, 255
+  %done = icmp eq i32 %k_next, 0
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret i64 0
+}
+
+define i64 @unguarded_zero_wrap(i64 %rcx) {
+entry:
+  %n = and i64 %rcx, 15
+  %k0 = trunc i64 %n to i32
+  br label %loop
+
+loop:
+  %k = phi i32 [ %k_next, %loop ], [ %k0, %entry ]
+  %idx = phi i64 [ %idx_next, %loop ], [ 65473, %entry ]
+  %idx_next = add i64 %idx, 1
+  %k_add = add i32 %k, 255
+  %k_next = and i32 %k_add, 255
+  %done = icmp eq i32 %k_next, 0
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret i64 0
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  const llvm::DataLayout& dl = mod->module().getDataLayout();
+
+  auto find_val = [&](llvm::Function* fn, llvm::StringRef name) -> llvm::Value* {
+    for (llvm::BasicBlock& bb : *fn) {
+      for (llvm::Instruction& inst : bb) {
+        if (inst.getName() == name) return &inst;
+      }
+    }
+    return nullptr;
+  };
+
+  llvm::Function* f1 = mod->module().getFunction("loop_ranges");
+  ASSERT_NE(f1, nullptr);
+  auto* idx_up = llvm::cast<llvm::Instruction>(find_val(f1, "idx_up"));
+  auto* idx_dn = llvm::cast<llvm::Instruction>(find_val(f1, "idx_dn"));
+  auto* idx_ovf = llvm::cast<llvm::Instruction>(find_val(f1, "idx_ovf"));
+  ASSERT_NE(idx_up, nullptr);
+  ASSERT_NE(idx_dn, nullptr);
+  ASSERT_NE(idx_ovf, nullptr);
+
+  llvm::ConstantRange r_up = karyo::ir::compute_value_range_native(idx_up, dl, 8, nullptr, idx_up->getParent());
+  ASSERT_FALSE(r_up.isFullSet());
+  EXPECT_EQ(r_up.getUnsignedMin().getZExtValue(), 65473ULL);
+  EXPECT_EQ(r_up.getUnsignedMax().getZExtValue(), 65486ULL);
+
+  llvm::ConstantRange r_dn = karyo::ir::compute_value_range_native(idx_dn, dl, 8, nullptr, idx_dn->getParent());
+  ASSERT_FALSE(r_dn.isFullSet());
+  EXPECT_EQ(r_dn.getUnsignedMin().getZExtValue(), 87ULL);
+  EXPECT_EQ(r_dn.getUnsignedMax().getZExtValue(), 100ULL);
+
+  // Overflowing induction variable MUST fail closed to FullSet.
+  llvm::ConstantRange r_ovf = karyo::ir::compute_value_range_native(idx_ovf, dl, 8, nullptr, idx_ovf->getParent());
+  EXPECT_TRUE(r_ovf.isFullSet()) << "Expected FullSet on unsigned wrap";
+
+  // Unguarded k0 in [0, 15] can enter loop with k0 == 0 and wrap 0 -> 255: MUST fail closed!
+  llvm::Function* f2 = mod->module().getFunction("unguarded_zero_wrap");
+  ASSERT_NE(f2, nullptr);
+  auto* idx_wrap = llvm::cast<llvm::Instruction>(find_val(f2, "idx"));
+  ASSERT_NE(idx_wrap, nullptr);
+  llvm::ConstantRange r_wrap = karyo::ir::compute_value_range_native(idx_wrap, dl, 8, nullptr, idx_wrap->getParent());
+  EXPECT_TRUE(r_wrap.isFullSet()) << "Expected FullSet when K_init can be 0";
+
+  // UndefValue MUST never be refined by a predecessor branch guard (two uses can differ).
+  llvm::Value* undef64 = llvm::UndefValue::get(llvm::Type::getInt64Ty(mod->context()));
+  llvm::ConstantRange r_undef = karyo::ir::compute_value_range_native(undef64, dl, 8, nullptr, idx_up->getParent());
+  EXPECT_TRUE(r_undef.isFullSet()) << "Expected FullSet for UndefValue";
+}

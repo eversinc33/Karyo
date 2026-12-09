@@ -418,7 +418,7 @@ struct PyCallbackSlot {
   ~PyCallbackSlot() { reset(); }
   void reset() {
     if (!fn.is_valid()) return;
-    if (Py_IsInitialized() && !Py_IsFinalizing()) {
+    if (nb::is_alive()) {
       nb::gil_scoped_acquire gil;
       fn.reset();
     } else {

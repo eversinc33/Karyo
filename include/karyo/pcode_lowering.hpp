@@ -40,6 +40,11 @@ SpecialInsnKind classify_special_insn(const InstructionInfo& di);
 bool is_benign_pcode_userop(llvm::StringRef userop_name);
 bool try_lower_pcode_fence_userop(llvm::IRBuilder<>& builder, llvm::StringRef userop_name);
 bool is_fastfail_pcode_userop(llvm::StringRef userop_name, const PCodeOp& op);
+/// Lowers pure value-producing x86 SLEIGH `CPUI_CALLOTHER` userops (e.g. packed integer SIMD ops
+/// like `pmulld` / `vpmulld_*` / `vpmullw_*`) into scalar integer LLVM IR. Returns `nullptr` if
+/// `userop_name` or the operand/result widths are not recognized.
+llvm::Value* try_lower_pure_pcode_userop(llvm::IRBuilder<>& builder, llvm::StringRef userop_name,
+                                         llvm::ArrayRef<llvm::Value*> args, uint32_t out_bytes);
 
 llvm::Value* emit_x86_cpuid_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, llvm::Value* eax_in,
                                       llvm::Value* ecx_in);

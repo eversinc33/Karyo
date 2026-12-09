@@ -60,6 +60,9 @@ constexpr int KARYO_UC_REG_SS = 49;
 constexpr int KARYO_UC_REG_XMM0 = 122;
 constexpr int KARYO_UC_REG_XMM6 = 128;
 constexpr int KARYO_UC_REG_GDTR = 243;
+constexpr int KARYO_UC_REG_FPCW = 246;
+constexpr int KARYO_UC_REG_FPTAG = 247;
+constexpr int KARYO_UC_REG_MXCSR = 249;
 constexpr int KARYO_UC_REG_FS_BASE = 250;
 constexpr int KARYO_UC_REG_GS_BASE = 251;
 
@@ -933,12 +936,34 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
     }
   }
 
-  // Apply caller-provided initial register values (GPRs + XMM0..XMM15 + EFLAGS)
+  // Initialize architectural x86 x87/SSE control state (FINIT/reset defaults):
+  // Unicorn leaves FPCW=0 (24-bit precision, unmasked exceptions), FPTAG=0x5555, and MXCSR=0,
+  // so the first FLDCW after FNSTCW would silently downgrade x87 arithmetic to 24-bit precision.
+  {
+    uint64_t fpcw = 0x037FULL;
+    uint64_t fptag = 0xFFFFULL;
+    uint64_t mxcsr = 0x1F80ULL;
+    if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_FPCW, &fpcw), "uc_reg_write(FPCW)")) return res;
+    if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_FPTAG, &fptag), "uc_reg_write(FPTAG)")) return res;
+    if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_MXCSR, &mxcsr), "uc_reg_write(MXCSR)")) return res;
+  }
+
+  // Apply caller-provided initial register values (GPRs + XMM0..XMM15 + EFLAGS + FPCW/MXCSR)
   auto rtable = reg_table(arch_);
   std::array<std::array<uint64_t, 2>, 16> xmm_init{};
   std::array<bool, 16> xmm_active{};
   for (const auto& [rname, rval] : opts.initial_regs) {
     std::string low = to_lower_str(rname);
+    if (low == "fpcw") {
+      uint64_t v = rval & 0xFFFFULL;
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_FPCW, &v), "uc_reg_write(FPCW)")) return res;
+      continue;
+    }
+    if (low == "mxcsr") {
+      uint64_t v = rval & 0xFFFFFFFFULL;
+      if (!check_uc(uc_reg_write(guard.uc, KARYO_UC_REG_MXCSR, &v), "uc_reg_write(MXCSR)")) return res;
+      continue;
+    }
     if (low == "eflags") {
       if (arch_ == Arch::X86_64) {
         uint64_t v64 = rval;

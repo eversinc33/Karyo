@@ -29,5 +29,4 @@ examples/**/*.exe
 examples/**/*.o
 build-asan/
 work/
-*.dll
-examples/**/*.json
+corpus-exe/
