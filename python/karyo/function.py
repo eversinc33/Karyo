@@ -156,6 +156,7 @@ class Function:
         watch_pcs: Optional[Sequence[int]] = None,
         max_bp_hits: int = 256,
         capture_write_regs: bool = False,
+        cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
     ) -> EmulationResult:
         return self._project.emulate(
             self.va,
@@ -176,6 +177,7 @@ class Function:
             watch_pcs=watch_pcs,
             max_bp_hits=max_bp_hits,
             capture_write_regs=capture_write_regs,
+            cpuid=cpuid,
         )
 
     def verify_by_emulation(
@@ -186,11 +188,12 @@ class Function:
         stub_iat: bool = True,
         max_insns: int = 100000,
         overlay: Optional[OverlayMap] = None,
+        cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
     ) -> DifferentialTestResult:
         """Relocated-PE emulation equivalence test comparing this function against `candidate`
         (a `LiftedIR`, a patched PE path on disk, or `None` to use the workspace's staged IR).
         Supports both PE-backed and `from_raw_code` projects, and accepts an optional `overlay`
-        for post-startup runtime memory state."""
+        for post-startup runtime memory state and `cpuid` overrides."""
         cand_handle = None
         patched_path = ""
         if isinstance(candidate, LiftedIR):
@@ -209,6 +212,7 @@ class Function:
             bool(stub_iat),
             max_insns,
             overlay._handle if overlay is not None else None,
+            cpuid,
         )
 
     def show_disassembly(

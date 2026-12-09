@@ -186,7 +186,7 @@ class ConcolicConfig:
     sentinel_va: int = 0x500000FFFF
     teb_base: int = 0x7FFDF0000000
     concrete_tsc: Optional[int] = None
-    concrete_cpuid: Dict[int, Tuple[int, int, int, int]] = field(default_factory=dict)
+    concrete_cpuid: Dict[Union[int, Tuple[int, int]], Tuple[int, int, int, int]] = field(default_factory=dict)
     initial_regs: Dict[str, int] = field(default_factory=dict)
     symbolic_regs: Sequence[str] = ()
     initial_reg_policy: str = "symbolic"  # "symbolic" | "zero"
@@ -234,6 +234,13 @@ class ConcolicConfig:
         callee_effects_dict = {int(k): _norm_effect(v) for k, v in self.call_boundary.callee_effects.items()}
         site_effects_dict = {int(k): _norm_effect(v) for k, v in self.call_boundary.site_effects.items()}
 
+        def _norm_cpuid_key(k: Any) -> Union[int, Tuple[int, int]]:
+            if isinstance(k, tuple):
+                if len(k) != 2:
+                    raise ValueError(f"ConcolicConfig.concrete_cpuid tuple keys must be (leaf, subleaf), got {k!r}")
+                return (int(k[0]), int(k[1]))
+            return int(k)
+
         return {
             "entry_va": self.entry_va,
             "func_name": self.func_name,
@@ -243,7 +250,7 @@ class ConcolicConfig:
             "sentinel_va": self.sentinel_va,
             "teb_base": self.teb_base,
             "concrete_tsc": self.concrete_tsc,
-            "concrete_cpuid": {int(k): tuple(v) for k, v in self.concrete_cpuid.items()},
+            "concrete_cpuid": {_norm_cpuid_key(k): tuple(int(x) for x in v) for k, v in self.concrete_cpuid.items()},
             "initial_regs": dict(self.initial_regs),
             "symbolic_regs": list(self.symbolic_regs),
             "symbolic_non_arg_regs": sym_non_arg,

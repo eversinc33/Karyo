@@ -944,5 +944,83 @@ entry:
     assert g_res2.jump_indirect_sites[0].insn_va == 0x140001010
 
 
+def test_concrete_tsc_cpuid_explorer_emulate_and_verify(tmp_path: Path) -> None:
+    """Tests concrete_tsc (rdtsc/rdtscp), concrete_cpuid (leaf + subleaf), resume(config=...),
+    Project/Function.emulate(..., cpuid=...), and verify_by_emulation(..., cpuid=...)."""
+    # push rbx; mov eax, 7; xor ecx, ecx; cpuid; mov r8d, ebx;
+    # mov eax, 7; mov ecx, 1; cpuid; add eax, r8d;
+    # mov r9d, eax; mov eax, 1; cpuid; add eax, r9d; pop rbx; ret
+    code = bytes([
+        0x53,
+        0xB8, 0x07, 0x00, 0x00, 0x00, 0x31, 0xC9, 0x0F, 0xA2, 0x41, 0x89, 0xD8,
+        0xB8, 0x07, 0x00, 0x00, 0x00, 0xB9, 0x01, 0x00, 0x00, 0x00, 0x0F, 0xA2, 0x44, 0x01, 0xC0,
+        0x41, 0x89, 0xC1, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0xA2, 0x44, 0x01, 0xC8,
+        0x5B, 0xC3,
+    ])
+    pe_path = tmp_path / "cpuid_e2e.exe"
+    pe_path.write_bytes(build_pe64_three_sections(code, b"\x00" * 64, b"\x00" * 0x100))
+    proj = karyo.create(pe_path, tmp_path / "ws_cpuid_e2e", discover_functions=False)
+    fn = proj.add_function(0x140001000, name="cpuid_e2e")
+
+    cpuid_map = {
+        (7, 0): (0, 0x1000, 0, 0),
+        (7, 1): (0x0200, 0, 0, 0),
+        1: (0x0034, 0, 0, 0),
+    }
+
+    # Project.emulate and Function.emulate both apply leaf + subleaf overrides.
+    e1 = proj.emulate(0x140001000, cpuid=cpuid_map)
+    assert e1.halted_cleanly and e1.final_regs["rax"] == 0x1234
+    e2 = fn.emulate(cpuid=cpuid_map)
+    assert e2.halted_cleanly and e2.final_regs["rax"] == 0x1234
+
+    # ConcolicConfig with concrete_cpuid folds to ret i64 0x1234 (4660).
+    cfg = ConcolicConfig(entry_va=0x140001000, func_name="cpuid_e2e", num_args=0, concrete_cpuid=cpuid_map)
+    assert cfg.to_dict()["concrete_cpuid"][(7, 0)] == (0, 0x1000, 0, 0)
+    res = proj.explore_concolic(cfg)
+    assert res.ir.verify()[0]
+    assert "karyo.x86.cpuid" not in res.ir.text
+    assert "ret i64 4660" in res.ir.text
+
+    # verify_by_emulation passes with matching cpuid and fails with mismatched cpuid.
+    v_ok = fn.verify_by_emulation(candidate=res.ir, inputs=[karyo.InputCase()], cpuid=cpuid_map)
+    assert v_ok.passed, v_ok.reason
+    with proj.experiment("cpuid_verify") as exp:
+        fn.replace_ir(res.ir)
+        v_exp = exp.verify_by_emulation(fn, inputs=[karyo.InputCase()], cpuid=cpuid_map)
+        assert v_exp.passed, v_exp.reason
+        exp.rollback()
+
+    v_bad = fn.verify_by_emulation(
+        candidate=res.ir,
+        inputs=[karyo.InputCase()],
+        cpuid={1: (0x9999, 0, 0, 0), (7, 0): (0, 0, 0, 0), (7, 1): (0, 0, 0, 0)},
+    )
+    assert not v_bad.passed
+
+    # Input validation on malformed cpuid dicts.
+    with pytest.raises(ValueError):
+        proj.emulate(0x140001000, cpuid={1: (1, 2, 3)})
+    with pytest.raises(ValueError):
+        proj.emulate(0x140001000, cpuid={(1, 2, 3): (0, 0, 0, 0)})
+    with pytest.raises(ValueError):
+        ConcolicConfig(concrete_cpuid={(1, 2, 3): (0, 0, 0, 0)}).to_dict()  # type: ignore[dict-item]
+    with pytest.raises(TypeError):
+        proj.emulate(0x140001000, cpuid={True: (0, 0, 0, 0)})
+    with pytest.raises(TypeError):
+        proj.emulate(0x140001000, cpuid={(True, 0): (0, 0, 0, 0)})
+    with pytest.raises(TypeError):
+        proj.emulate(0x140001000, cpuid={1: (True, 0, 0, 0)})
+    with pytest.raises(TypeError):
+        proj.emulate(0x140001000, cpuid={1: bytearray(4)})
+    with pytest.raises(TypeError):
+        proj.emulate(0x140001000, cpuid={-1: (0, 0, 0, 0)})
+    with pytest.raises(TypeError):
+        proj.emulate(0x140001000, cpuid={1 << 32: (0, 0, 0, 0)})
+    with pytest.raises(TypeError):
+        proj.emulate(0x140001000, cpuid=[1, 2, 3])
+
+
+
 
 

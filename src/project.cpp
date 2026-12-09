@@ -390,7 +390,8 @@ DifferentialTestResult Project::differential_test_patched(VA va, const std::stri
 DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<EmulationInputCase>& cases,
                                                     const LiftedModule* candidate_mod,
                                                     const std::string& patched_pe_path, bool use_raw_state_shim,
-                                                    bool stub_iat, size_t max_insns, const OverlayMap* overlay) {
+                                                    bool stub_iat, size_t max_insns, const OverlayMap* overlay,
+                                                    const CpuidMap& cpuid) {
   if (candidate_mod) {
     validate_raw_state_abi_match(*candidate_mod, va, use_raw_state_shim, "Project::verify_by_emulation");
   }
@@ -537,7 +538,7 @@ DifferentialTestResult Project::verify_by_emulation(VA va, const std::vector<Emu
   }
 
   return MicroEmulator::verify_by_emulation(*image_, va, *patched_img, va, effective_cases, ov_a ? &*ov_a : nullptr,
-                                            ov_b ? &*ov_b : nullptr, stub_iat, max_insns);
+                                            ov_b ? &*ov_b : nullptr, stub_iat, max_insns, cpuid);
 }
 
 std::unordered_map<VA, CallEffect> Project::iat_callee_effects(const std::unordered_map<std::string, int>& arities,

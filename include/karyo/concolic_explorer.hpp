@@ -370,10 +370,11 @@ struct ConcolicOptions {
   VA sentinel_va = kDefaultSentinelVa64;
   VA teb_base = kDefaultTebBase64;
 
-  /// When set, every `rdtsc` yields this value instead of a symbolic timestamp.
+  /// When set, every `rdtsc` / `rdtscp` yields this timestamp instead of a symbolic value
+  /// (`rdtscp` additionally sets `ECX`/`RCX` (`IA32_TSC_AUX`) to `0`).
   std::optional<uint64_t> concrete_tsc;
-  /// `cpuid` results `{eax, ebx, ecx, edx}` by leaf, used when the leaf in `EAX` is concrete and listed here.
-  std::map<uint32_t, std::array<uint32_t, 4>> concrete_cpuid;
+  /// `cpuid` results `{eax, ebx, ecx, edx}` keyed by `(leaf, optional subleaf)` via `CpuidMap`.
+  CpuidMap concrete_cpuid;
 
   /// Normalizes default 64-bit synthetic stack/sentinel/TEB addresses to 32-bit defaults when `arch == Arch::X86`.
   void normalize_for_arch(Arch arch);

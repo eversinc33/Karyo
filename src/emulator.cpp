@@ -326,18 +326,26 @@ void bp_watch_hook_cb(uc_engine* uc, uint64_t address, uint32_t /*size*/, void* 
   ctx->bp_hits->push_back(BreakpointHit{ctx->count, static_cast<VA>(address), std::move(regs)});
 }
 
-int cpuid_hook_cb(uc_engine* uc, void* user_data) {
+uint32_t cpuid_hook_cb(uc_engine* uc, void* user_data) {
   auto* ctx = static_cast<TraceHookCtx*>(user_data);
+  if (!ctx || !ctx->opts) return 0;
   const bool is64 = ctx->arch == Arch::X86_64;
   uint64_t leaf = 0;
+  uint64_t subleaf = 0;
   uc_reg_read(uc, is64 ? KARYO_UC_REG_RAX : KARYO_UC_REG_EAX, &leaf);
-  auto it = ctx->opts->cpuid.find(static_cast<uint32_t>(leaf));
-  if (it == ctx->opts->cpuid.end()) return 0;
+  uc_reg_read(uc, is64 ? KARYO_UC_REG_RCX : KARYO_UC_REG_ECX, &subleaf);
+  auto hit = lookup_cpuid(ctx->opts->cpuid, static_cast<uint32_t>(leaf), static_cast<uint32_t>(subleaf));
+  if (!hit) return 0;
   const int regs64[4] = {KARYO_UC_REG_RAX, KARYO_UC_REG_RBX, KARYO_UC_REG_RCX, KARYO_UC_REG_RDX};
   const int regs32[4] = {KARYO_UC_REG_EAX, KARYO_UC_REG_EBX, KARYO_UC_REG_ECX, KARYO_UC_REG_EDX};
   for (int i = 0; i < 4; ++i) {
-    uint64_t v = it->second[i];
-    uc_reg_write(uc, is64 ? regs64[i] : regs32[i], &v);
+    if (is64) {
+      uint64_t v = (*hit)[i];
+      uc_reg_write(uc, regs64[i], &v);
+    } else {
+      uint32_t v = (*hit)[i];
+      uc_reg_write(uc, regs32[i], &v);
+    }
   }
   return 1;
 }
@@ -1188,7 +1196,7 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
 DifferentialTestResult MicroEmulator::differential_test(const PEImage& image_a, VA va_a, const PEImage& image_b,
                                                         VA va_b, uint32_t num_vectors, size_t max_insns,
                                                         const OverlayMap* base_overlay_a,
-                                                        const OverlayMap* base_overlay_b) {
+                                                        const OverlayMap* base_overlay_b, const CpuidMap& cpuid) {
   DifferentialTestResult out;
   if (image_a.arch() != image_b.arch()) {
     out.reason = "Architecture mismatch between images";
@@ -1210,6 +1218,7 @@ DifferentialTestResult MicroEmulator::differential_test(const PEImage& image_a, 
     opts.record_trace = false;
     opts.count_insns = true;
     opts.max_insns = max_insns;
+    opts.cpuid = cpuid;
     for (size_t k = 0; k < arg_regs.size(); ++k) {
       uint64_t val = (i < kSeeds.size()) ? kSeeds[(i + k) % kSeeds.size()] : (rng() & 0xFFFFFFFFULL);
       opts.initial_regs[arg_regs[k]] = val;
@@ -1400,9 +1409,9 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
                                                           VA va_b, const std::vector<EmulationInputCase>& cases,
                                                           const OverlayMap* base_overlay_a,
                                                           const OverlayMap* base_overlay_b, bool stub_iat,
-                                                          size_t max_insns) {
+                                                          size_t max_insns, const CpuidMap& cpuid) {
   if (cases.empty()) {
-    return differential_test(image_a, va_a, image_b, va_b, 24, max_insns, base_overlay_a, base_overlay_b);
+    return differential_test(image_a, va_a, image_b, va_b, 24, max_insns, base_overlay_a, base_overlay_b, cpuid);
   }
 
   DifferentialTestResult out;
@@ -1425,6 +1434,7 @@ DifferentialTestResult MicroEmulator::verify_by_emulation(const PEImage& image_a
     opts.count_insns = true;
     opts.stub_iat = stub_iat;
     opts.max_insns = max_insns;
+    opts.cpuid = cpuid;
     std::vector<std::pair<VA, size_t>> arg_buffers;
     marshal_input_case(arch, ic, opts, ova, &ovb, &image_a, &image_b, &arg_buffers);
     seed_callee_saved_canaries(arch, opts);

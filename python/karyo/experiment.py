@@ -84,6 +84,7 @@ class Experiment:
         stub_iat: bool = True,
         max_insns: int = 100000,
         overlay: Optional[OverlayMap] = None,
+        cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
     ) -> DifferentialTestResult:
         """Links & relocates the staged (or `candidate`) IR into an in-memory patched PE image
         and verifies equivalence against the original function across `inputs`."""
@@ -95,6 +96,7 @@ class Experiment:
             stub_iat=stub_iat,
             max_insns=max_insns,
             overlay=overlay,
+            cpuid=cpuid,
         )
 
     def commit(self, message: str = "", metrics: Optional[Dict[str, Any]] = None) -> str:

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <compare>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -203,5 +205,40 @@ struct ExperimentDiff {
   int32_t indirect_br_delta = 0;
   double insns_ratio = 1.0;
 };
+
+/// Key for concrete `cpuid` overrides: `(leaf, subleaf)`.
+/// When `subleaf` is `std::nullopt`, the entry matches any `ECX` value for `leaf`
+/// (exact `(leaf, ecx)` matches take precedence over wildcard `(leaf, std::nullopt)`).
+struct CpuidKey {
+  uint32_t leaf = 0;
+  std::optional<uint32_t> subleaf;
+
+  auto operator<=>(const CpuidKey&) const = default;
+};
+
+using CpuidMap = std::map<CpuidKey, std::array<uint32_t, 4>>;
+
+/// Looks up a concrete `cpuid` override for `(leaf, subleaf)`.
+/// Exact `(leaf, subleaf)` match takes precedence when `subleaf` is known; otherwise falls back to
+/// wildcard `(leaf, std::nullopt)`. Fails closed (`std::nullopt`) if `subleaf` is unknown and
+/// `leaf` has any subleaf-specific entry.
+inline std::optional<std::array<uint32_t, 4>> lookup_cpuid(const CpuidMap& overrides, uint32_t leaf,
+                                                           std::optional<uint32_t> subleaf) {
+  if (overrides.empty()) return std::nullopt;
+  if (subleaf) {
+    if (auto it = overrides.find(CpuidKey{leaf, *subleaf}); it != overrides.end()) {
+      return it->second;
+    }
+  } else {
+    auto it = overrides.lower_bound(CpuidKey{leaf, 0u});
+    if (it != overrides.end() && it->first.leaf == leaf && it->first.subleaf.has_value()) {
+      return std::nullopt;
+    }
+  }
+  if (auto it = overrides.find(CpuidKey{leaf, std::nullopt}); it != overrides.end()) {
+    return it->second;
+  }
+  return std::nullopt;
+}
 
 }  // namespace karyo

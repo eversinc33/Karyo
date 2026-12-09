@@ -30,3 +30,5 @@ examples/**/*.o
 build-asan/
 work/
 corpus-exe/
+*.dll
+examples/**/*.json

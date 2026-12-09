@@ -122,7 +122,7 @@ class Project {
                                              const LiftedModule* candidate_mod = nullptr,
                                              const std::string& patched_pe_path = "", bool use_raw_state_shim = false,
                                              bool stub_iat = true, size_t max_insns = 100000,
-                                             const OverlayMap* overlay = nullptr);
+                                             const OverlayMap* overlay = nullptr, const CpuidMap& cpuid = {});
 
   /// Compiles the specified functions (using persisted workspace IR or fresh lift) into COFF
   /// objects, links them into a `.karyo` section with detour trampolines, and writes a patched PE.

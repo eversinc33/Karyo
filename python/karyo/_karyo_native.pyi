@@ -609,7 +609,7 @@ class Project:
         max_bp_hits: int = 256,
         capture_write_regs: bool = False,
         input_case: Any = None,
-        cpuid: Optional[Dict[int, Sequence[int]]] = None,
+        cpuid: Optional[Dict[Union[int, Tuple[int, int]], Sequence[int]]] = None,
     ) -> EmulationResult: ...
     def explore_concolic(
         self, config: Any, overlay: Optional[OverlayMap] = None
@@ -646,6 +646,7 @@ class Project:
         stub_iat: bool = True,
         max_insns: int = 100000,
         overlay: Optional[OverlayMap] = None,
+        cpuid: Optional[Dict[Union[int, Tuple[int, int]], Sequence[int]]] = None,
     ) -> DifferentialTestResult: ...
     def patch_binary(
         self,

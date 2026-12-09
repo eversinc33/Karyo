@@ -58,8 +58,9 @@ struct EmulationOptions {
   size_t max_bp_hits = 256;
   /// When true, each `MemWriteEvent` also captures all GPRs + eflags at the moment of the write.
   bool capture_write_regs = false;
-  /// `cpuid` results `{eax, ebx, ecx, edx}` by leaf; leaves not listed fall through to Unicorn's CPU model.
-  std::map<uint32_t, std::array<uint32_t, 4>> cpuid;
+  /// `cpuid` results `{eax, ebx, ecx, edx}` keyed by `(leaf, optional subleaf)`; unmatched queries
+  /// fall through to Unicorn's CPU model.
+  CpuidMap cpuid;
 };
 
 struct EmulationArg {
@@ -153,7 +154,8 @@ class MicroEmulator {
   static DifferentialTestResult differential_test(const PEImage& image_a, VA va_a, const PEImage& image_b, VA va_b,
                                                   uint32_t num_vectors = 24, size_t max_insns = 100000,
                                                   const OverlayMap* base_overlay_a = nullptr,
-                                                  const OverlayMap* base_overlay_b = nullptr);
+                                                  const OverlayMap* base_overlay_b = nullptr,
+                                                  const CpuidMap& cpuid = {});
 
   /// Runs structured concrete equivalence verification between `(image_a, va_a)` and a relocated
   /// `(image_b, va_b)` across caller-supplied `EmulationInputCase`s (supporting pointer/buffer
@@ -162,7 +164,7 @@ class MicroEmulator {
                                                     const std::vector<EmulationInputCase>& cases,
                                                     const OverlayMap* base_overlay_a = nullptr,
                                                     const OverlayMap* base_overlay_b = nullptr, bool stub_iat = true,
-                                                    size_t max_insns = 100000);
+                                                    size_t max_insns = 100000, const CpuidMap& cpuid = {});
 
   /// Marshals a structured `EmulationInputCase` into `opts` and `ov` (plus optional `mirror_ov`),
   /// allocating buffer arguments at a dynamic conflict-free page-aligned scratch base.

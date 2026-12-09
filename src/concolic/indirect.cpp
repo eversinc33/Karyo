@@ -309,6 +309,8 @@ ConcolicReport ExplorerSession::resume(const OverlayMap& overlay, const Concolic
     opts_.memory.symbolic_store_invalidates_writable = u.memory.symbolic_store_invalidates_writable;
     opts_.memory.symbolic_store_invalidates_stack = u.memory.symbolic_store_invalidates_stack;
     opts_.indirect = u.indirect;
+    opts_.concrete_tsc = u.concrete_tsc;
+    opts_.concrete_cpuid = u.concrete_cpuid;
   }
 
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);

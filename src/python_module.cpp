@@ -29,10 +29,6 @@
 #include <utility>
 #include <vector>
 
-#if PY_VERSION_HEX < 0x030D0000
-#define Py_IsFinalizing _Py_IsFinalizing
-#endif
-
 namespace nb = nanobind;
 
 namespace {
@@ -245,6 +241,52 @@ std::map<std::string, uint64_t> parse_reg_map(nb::handle obj) {
   return out;
 }
 
+karyo::CpuidMap parse_cpuid_map(nb::handle obj, const char* name) {
+  karyo::CpuidMap out;
+  if (!obj || obj.is_none()) return out;
+  if (!nb::isinstance<nb::dict>(obj)) {
+    throw nb::type_error(
+        (std::string(name) + " must be a dict mapping leaf or (leaf, subleaf) -> (eax, ebx, ecx, edx)").c_str());
+  }
+  for (auto [k, v] : nb::cast<nb::dict>(obj)) {
+    karyo::CpuidKey key;
+    if (nb::isinstance<nb::tuple>(k)) {
+      nb::tuple kt = nb::cast<nb::tuple>(k);
+      if (kt.size() != 2) {
+        throw nb::value_error((std::string(name) + " tuple keys must be (leaf, subleaf) pairs").c_str());
+      }
+      if (PyBool_Check(kt[0].ptr()) || PyBool_Check(kt[1].ptr())) {
+        throw nb::type_error((std::string(name) + " keys must be int or (int, int)").c_str());
+      }
+      key.leaf = cast_or_type_error<uint32_t>(kt[0], "cpuid leaf must be uint32");
+      key.subleaf = cast_or_type_error<uint32_t>(kt[1], "cpuid subleaf must be uint32");
+    } else {
+      if (PyBool_Check(k.ptr())) {
+        throw nb::type_error((std::string(name) + " keys must be int or (int, int)").c_str());
+      }
+      key.leaf = cast_or_type_error<uint32_t>(k, "cpuid leaf must be uint32");
+    }
+    if (PyUnicode_Check(v.ptr()) || PyBytes_Check(v.ptr()) || PyByteArray_Check(v.ptr()) ||
+        !nb::isinstance<nb::sequence>(v)) {
+      throw nb::type_error((std::string(name) + " values must be a 4-element uint32 sequence").c_str());
+    }
+    nb::sequence seq = nb::cast<nb::sequence>(v);
+    if (nb::len(seq) != 4) {
+      throw nb::value_error((std::string(name) + " values must be (eax, ebx, ecx, edx)").c_str());
+    }
+    std::array<uint32_t, 4> regs{};
+    for (size_t i = 0; i < 4; ++i) {
+      nb::object elem = seq[i];
+      if (PyBool_Check(elem.ptr())) {
+        throw nb::type_error((std::string(name) + " values must be uint32 ints, not bool").c_str());
+      }
+      regs[i] = cast_or_type_error<uint32_t>(elem, "cpuid values must be uint32");
+    }
+    out[key] = regs;
+  }
+  return out;
+}
+
 std::vector<uint64_t> parse_u64_mask_vec(nb::handle obj) {
   std::vector<uint64_t> out;
   if (!obj || obj.is_none()) return out;
@@ -445,12 +487,11 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   opts.stack_top = nb::cast<karyo::VA>(cfg.attr("stack_top"));
   opts.sentinel_va = nb::cast<karyo::VA>(cfg.attr("sentinel_va"));
   opts.teb_base = nb::cast<karyo::VA>(cfg.attr("teb_base"));
-  if (nb::object tsc = cfg.attr("concrete_tsc"); !tsc.is_none()) opts.concrete_tsc = nb::cast<uint64_t>(tsc);
-  for (auto [k, v] : nb::cast<nb::dict>(cfg.attr("concrete_cpuid"))) {
-    auto vals = nb::cast<std::vector<uint32_t>>(v);
-    if (vals.size() != 4) throw std::invalid_argument("concrete_cpuid values must be (eax, ebx, ecx, edx)");
-    opts.concrete_cpuid[nb::cast<uint32_t>(k)] = {vals[0], vals[1], vals[2], vals[3]};
+  if (nb::object tsc = cfg.attr("concrete_tsc"); !tsc.is_none()) {
+    if (PyBool_Check(tsc.ptr())) throw nb::type_error("concrete_tsc must be uint64");
+    opts.concrete_tsc = cast_or_type_error<uint64_t>(tsc, "concrete_tsc must be uint64");
   }
+  opts.concrete_cpuid = parse_cpuid_map(cfg.attr("concrete_cpuid"), "concrete_cpuid");
   opts.initial_regs = parse_reg_map(cfg.attr("initial_regs"));
   opts.symbolic_regs = parse_iter_vec<std::string>(cfg.attr("symbolic_regs"), "symbolic_regs entries must be str");
   {
@@ -1855,13 +1896,7 @@ NB_MODULE(_karyo_native, m) {
             if (watch_pcs) opts.watch_pcs = std::move(*watch_pcs);
             opts.max_bp_hits = max_bp_hits;
             opts.capture_write_regs = capture_write_regs;
-            if (!cpuid.is_none()) {
-              for (auto [k, v] : nb::cast<nb::dict>(cpuid)) {
-                auto vals = nb::cast<std::vector<uint32_t>>(v);
-                if (vals.size() != 4) throw std::invalid_argument("cpuid values must be (eax, ebx, ecx, edx)");
-                opts.cpuid[nb::cast<uint32_t>(k)] = {vals[0], vals[1], vals[2], vals[3]};
-              }
-            }
+            opts.cpuid = parse_cpuid_map(cpuid, "cpuid");
             std::optional<karyo::EmulationInputCase> ic;
             if (!input_case_obj.is_none()) ic = parse_input_case_py(input_case_obj);
             nb::gil_scoped_release rel;
@@ -1975,17 +2010,19 @@ NB_MODULE(_karyo_native, m) {
           "verify_by_emulation",
           [](karyo::Project& p, karyo::VA va, nb::object cases_obj, const karyo::LiftedModule* cand_mod,
              const std::string& patched_path, bool use_raw_shim, bool stub_iat, size_t max_insns,
-             const karyo::OverlayMap* ov) {
+             const karyo::OverlayMap* ov, nb::object cpuid) {
             std::vector<karyo::EmulationInputCase> cases;
             if (!cases_obj.is_none()) {
               for (nb::handle item : nb::iter(cases_obj)) cases.push_back(parse_input_case_py(item));
             }
+            karyo::CpuidMap cpuid_map = parse_cpuid_map(cpuid, "cpuid");
             nb::gil_scoped_release rel;
-            return p.verify_by_emulation(va, cases, cand_mod, patched_path, use_raw_shim, stub_iat, max_insns, ov);
+            return p.verify_by_emulation(va, cases, cand_mod, patched_path, use_raw_shim, stub_iat, max_insns, ov,
+                                         cpuid_map);
           },
           nb::arg("va"), nb::arg("cases") = nb::none(), nb::arg("candidate_module").none() = nullptr,
           nb::arg("patched_path") = "", nb::arg("use_raw_state_shim") = false, nb::arg("stub_iat") = true,
-          nb::arg("max_insns") = 100000, nb::arg("overlay").none() = nullptr)
+          nb::arg("max_insns") = 100000, nb::arg("overlay").none() = nullptr, nb::arg("cpuid") = nb::none())
       .def(
           "patch_binary",
           [](karyo::Project& p, const std::string& out_path, const std::vector<karyo::VA>& vas, bool use_raw_shim,

@@ -939,3 +939,163 @@ TEST(Phase4ConcolicDevirtTest, DeferVasPausesWithoutAutoExpansionAndResumesClean
     EXPECT_NE(r3_3.module->to_ir_string().find("ret i64 23"), std::string::npos) << r3_3.module->to_ir_string();
   }
 }
+
+TEST(Phase4VmDevirtTest, ConcreteTscAndCpuidOverrides) {
+  // 1. Unit-test shared CpuidMap / lookup_cpuid precedence and fail-closed symbolic subleaf semantics.
+  {
+    karyo::CpuidMap m;
+    m[karyo::CpuidKey{1, std::nullopt}] = {0x10, 0x20, 0x30, 0x40};
+    m[karyo::CpuidKey{4, 0u}] = {0xA0, 0xA1, 0xA2, 0xA3};
+    m[karyo::CpuidKey{4, std::nullopt}] = {0, 0, 0, 0};
+    m[karyo::CpuidKey{7, 0u}] = {0x70, 0x71, 0x72, 0x73};
+
+    // Wildcard-only leaf matches both concrete and symbolic subleaf.
+    auto w_conc = karyo::lookup_cpuid(m, 1, 5u);
+    ASSERT_TRUE(w_conc.has_value());
+    EXPECT_EQ((*w_conc)[0], 0x10u);
+    auto w_sym = karyo::lookup_cpuid(m, 1, std::nullopt);
+    ASSERT_TRUE(w_sym.has_value());
+    EXPECT_EQ((*w_sym)[3], 0x40u);
+
+    // Exact (leaf, subleaf) wins over wildcard (leaf, nullopt); unmatched concrete subleaf falls back to wildcard.
+    auto c4_0 = karyo::lookup_cpuid(m, 4, 0u);
+    ASSERT_TRUE(c4_0.has_value());
+    EXPECT_EQ((*c4_0)[0], 0xA0u);
+    auto c4_1 = karyo::lookup_cpuid(m, 4, 1u);
+    ASSERT_TRUE(c4_1.has_value());
+    EXPECT_EQ((*c4_1)[0], 0u);
+
+    // Symbolic subleaf on a leaf with subleaf-specific entries MUST fail closed even when wildcard exists.
+    EXPECT_FALSE(karyo::lookup_cpuid(m, 4, std::nullopt).has_value());
+    EXPECT_FALSE(karyo::lookup_cpuid(m, 7, std::nullopt).has_value());
+    EXPECT_FALSE(karyo::lookup_cpuid(m, 7, 1u).has_value());
+    EXPECT_FALSE(karyo::lookup_cpuid(m, 99, 0u).has_value());
+  }
+
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  // 2. ConcolicExplorer concrete_tsc covers both rdtsc and rdtscp (setting rdtscp ECX=0).
+  {
+    // rdtsc; shl rdx, 32; or rax, rdx; mov r8, rax;
+    // rdtscp; shl rdx, 32; or rax, rdx; sub rax, r8; add rax, rcx; add rax, 42; ret
+    const std::vector<uint8_t> code = {
+        0x0F, 0x31, 0x48, 0xC1, 0xE2, 0x20, 0x48, 0x09, 0xD0, 0x49, 0x89, 0xC0, 0x0F, 0x01, 0xF9, 0x48, 0xC1, 0xE2,
+        0x20, 0x48, 0x09, 0xD0, 0x4C, 0x29, 0xC0, 0x48, 0x01, 0xC8, 0x48, 0x05, 0x2A, 0x00, 0x00, 0x00, 0xC3,
+    };
+    auto pe = build_vm_pe64(code, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "concrete_tsc_test.exe");
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "tsc_fn";
+    opts.num_args = 0;
+    opts.concrete_tsc = 0x0000123456789ABCULL;
+    auto rep = ex.explore(img->base_overlay(), opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string ir = rep.module->to_ir_string();
+    EXPECT_EQ(ir.find("karyo.x86.rdtsc"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("ret i64 42"), std::string::npos) << ir;
+  }
+
+  // 3. ConcolicExplorer concrete_cpuid distinguishes subleaf ECX and fails closed when ECX is symbolic.
+  {
+    // push rbx; mov eax, 7; xor ecx, ecx; cpuid; mov r8d, ebx;
+    // mov eax, 7; mov ecx, 1; cpuid; add eax, r8d; pop rbx; ret
+    const std::vector<uint8_t> subleaf_code = {
+        0x53, 0xB8, 0x07, 0x00, 0x00, 0x00, 0x31, 0xC9, 0x0F, 0xA2, 0x41, 0x89, 0xD8, 0xB8, 0x07,
+        0x00, 0x00, 0x00, 0xB9, 0x01, 0x00, 0x00, 0x00, 0x0F, 0xA2, 0x44, 0x01, 0xC0, 0x5B, 0xC3,
+    };
+    auto pe = build_vm_pe64(subleaf_code, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "cpuid_subleaf.exe");
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "cpuid_subleaf_fn";
+    opts.num_args = 0;
+    opts.concrete_cpuid[karyo::CpuidKey{7, 0u}] = {0, 0x11111111u, 0, 0};
+    opts.concrete_cpuid[karyo::CpuidKey{7, 1u}] = {0x22222222u, 0, 0, 0};
+    auto rep = ex.explore(img->base_overlay(), opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string ir = rep.module->to_ir_string();
+    EXPECT_EQ(ir.find("karyo.x86.cpuid"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("ret i64 858993459"), std::string::npos) << ir;  // 0x33333333 == 858993459
+
+    // Verify MicroEmulator x86-64 executes the exact same subleaf dispatch and zeroes upper 32 bits.
+    karyo::MicroEmulator emu64(karyo::Arch::X86_64);
+    karyo::EmulationOptions eopts;
+    eopts.cpuid = opts.concrete_cpuid;
+    eopts.initial_regs["RAX"] = 0xFFFFFFFF00000000ULL;
+    auto er = emu64.emulate(*img, 0x140001000ULL, nullptr, eopts);
+    ASSERT_TRUE(er.halted_cleanly) << er.error;
+    EXPECT_EQ(er.final_regs.at("rax"), 0x33333333ULL);
+
+    // Symbolic ECX on a subleaf-keyed leaf must fail closed to @karyo.x86.cpuid.
+    // push rbx; mov eax, 7; cpuid; pop rbx; ret  (ECX = arg0 = symbolic)
+    const std::vector<uint8_t> sym_sub_code = {0x53, 0xB8, 0x07, 0x00, 0x00, 0x00, 0x0F, 0xA2, 0x5B, 0xC3};
+    auto pe_sym = build_vm_pe64(sym_sub_code, {0});
+    auto img_sym = karyo::PEImage::load_bytes(pe_sym, "cpuid_sym_subleaf.exe");
+    karyo::ConcolicExplorer ex_sym(*img_sym, dis64, sleigh64);
+    karyo::ConcolicOptions opts_sym;
+    opts_sym.entry_va = 0x140001000ULL;
+    opts_sym.func_name = "cpuid_sym_sub";
+    opts_sym.num_args = 1;
+    opts_sym.concrete_cpuid[karyo::CpuidKey{7, 0u}] = {0x11u, 0, 0, 0};
+    opts_sym.concrete_cpuid[karyo::CpuidKey{7, std::nullopt}] = {0x99u, 0, 0, 0};
+    auto rep_sym = ex_sym.explore(img_sym->base_overlay(), opts_sym);
+    ASSERT_NE(rep_sym.module, nullptr);
+    EXPECT_NE(rep_sym.module->to_ir_string().find("karyo.x86.cpuid"), std::string::npos)
+        << rep_sym.module->to_ir_string();
+  }
+
+  // 4. ConcolicSession::resume(updated_options) propagates concrete_tsc and concrete_cpuid.
+  {
+    std::vector<uint8_t> text(0x100, 0xCC);
+    text[0] = 0xEB;
+    text[1] = 0x3E;  // jmp 0x140001040
+    // 0x140001040: push rbx; mov eax, 1; xor ecx, ecx; cpuid; mov r8d, eax; rdtsc; add eax, r8d; pop rbx; ret
+    const std::vector<uint8_t> body = {0x53, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x31, 0xC9, 0x0F, 0xA2,
+                                       0x41, 0x89, 0xC0, 0x0F, 0x31, 0x44, 0x01, 0xC0, 0x5B, 0xC3};
+    std::copy(body.begin(), body.end(), text.begin() + 0x40);
+    auto pe = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "resume_tsc_cpuid.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+
+    karyo::ConcolicOptions o1;
+    o1.entry_va = 0x140001000ULL;
+    o1.func_name = "resume_machine_vals";
+    o1.num_args = 0;
+    o1.call_boundary.defer_vas = {0x140001040ULL};
+    auto r1 = ex.explore(ov, o1);
+    ASSERT_EQ(r1.jump_indirect_sites.size(), 1u);
+
+    karyo::ConcolicOptions o2 = o1;
+    o2.call_boundary.defer_vas.clear();
+    o2.concrete_tsc = 0x23ULL;
+    o2.concrete_cpuid[karyo::CpuidKey{1, std::nullopt}] = {0x100u, 0, 0, 0};
+    karyo::ConcolicResumeOptions ro;
+    ro.updated_options = o2;
+    ro.site_targets[r1.jump_indirect_sites[0].site_id] = {0x140001040ULL};
+    auto r2 = ex.resume(ov, r1.session, ro);
+    ASSERT_NE(r2.module, nullptr);
+    std::string ir = r2.module->to_ir_string();
+    EXPECT_EQ(ir.find("karyo.x86.cpuid"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("karyo.x86.rdtsc"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("ret i64 291"), std::string::npos) << ir;  // 0x100 + 0x23 == 291
+  }
+
+  // 5. MicroEmulator x86-32 cpuid override with subleaf and unlisted-leaf fallthrough.
+  {
+    // push ebx; mov eax, 7; mov ecx, 1; cpuid; add eax, ebx; pop ebx; ret
+    const std::vector<uint8_t> code32 = {0x53, 0xB8, 0x07, 0x00, 0x00, 0x00, 0xB9, 0x01, 0x00,
+                                         0x00, 0x00, 0x0F, 0xA2, 0x01, 0xD8, 0x5B, 0xC3};
+    auto img32 = karyo::PEImage::from_raw_code(karyo::Arch::X86, 0x00400000ULL, 0x00401000ULL, code32, "cpuid32.exe");
+    karyo::MicroEmulator emu32(karyo::Arch::X86);
+    karyo::EmulationOptions eopts;
+    eopts.cpuid[karyo::CpuidKey{7, 1u}] = {0x1000u, 0x0234u, 0, 0};
+    auto er = emu32.emulate(*img32, 0x00401000ULL, nullptr, eopts);
+    ASSERT_TRUE(er.halted_cleanly) << er.error;
+    EXPECT_EQ(er.final_regs.at("eax") & 0xFFFFFFFFULL, 0x1234ULL);
+  }
+}
