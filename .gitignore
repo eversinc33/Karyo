@@ -29,3 +29,4 @@ examples/**/*.exe
 examples/**/*.o
 build-asan/
 work/
+corpus-exe/
