@@ -1628,6 +1628,8 @@ NB_MODULE(_karyo_native, m) {
            [](karyo::LiftedModule& mod) { return karyo::passes::propagate_branch_conditions(mod.module()); })
       .def("propagate_finite_sets",
            [](karyo::LiftedModule& mod) { return karyo::passes::propagate_finite_sets(mod.module()); })
+      .def("fold_flag_compares",
+           [](karyo::LiftedModule& mod) { return karyo::passes::fold_flag_compares(mod.module()); })
       .def("localize_stack_frame",
            [](karyo::LiftedModule& mod) { return karyo::passes::localize_stack_frame(mod.module(), mod.arch()); })
       .def(

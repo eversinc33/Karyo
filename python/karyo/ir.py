@@ -729,6 +729,12 @@ class LiftedIR:
             self._sync_workspace()
         return count
 
+    def fold_flag_compares(self) -> int:
+        count = int(self._handle.fold_flag_compares())
+        if count > 0:
+            self._sync_workspace()
+        return count
+
     def cobra_simplify(
         self,
         *,

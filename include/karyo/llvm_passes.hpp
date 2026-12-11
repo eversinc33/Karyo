@@ -80,6 +80,11 @@ uint32_t propagate_branch_conditions(llvm::Module& mod, llvm::FunctionAnalysisMa
 /// casts, arithmetic, and comparisons to fold multi-constant invariants.
 uint32_t propagate_finite_sets(llvm::Module& mod);
 
+/// Folds an `i1` xor (or `icmp eq/ne i1`) of x86 sign and overflow flags back into one signed compare where proven:
+/// two predicates of one value with constant offsets (decided exactly over the points where either can change), or
+/// the sign of `a - b` against `ssub.with.overflow(a, b)`'s overflow bit (`a <s b`).
+uint32_t fold_flag_compares(llvm::Module& mod);
+
 /// Runs Trail of Bits' CoBRA 36-pass MBA solver across all functions in `mod`.
 uint32_t simplify_mba_cobra(llvm::Module& mod, bool verify_z3 = true, uint32_t max_vars = 16, uint32_t min_ast_size = 3,
                             uint32_t total_timeout_ms = 0, uint32_t max_exprs = 0);
@@ -198,6 +203,15 @@ struct BranchCondPropPass : llvm::PassInfoMixin<BranchCondPropPass> {
 struct FiniteSetPropPass : llvm::PassInfoMixin<FiniteSetPropPass> {
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
     if (passes::propagate_finite_sets(mod) == 0) return llvm::PreservedAnalyses::all();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
+struct FlagCompareFoldPass : llvm::PassInfoMixin<FlagCompareFoldPass> {
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::fold_flag_compares(mod) == 0) return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -362,10 +376,10 @@ inline bool is_karyo_pass_name(llvm::StringRef name) {
   llvm::StringRef base = name.split('<').first;
   return base == "overlay_fold" || base == "stack_promote" || base == "partial_reg_cleanup" ||
          base == "path_specialize" || base == "mba_simplify" || base == "branch_cond_prop" ||
-         base == "finite_set_prop" || base == "cobra_mba" || base == "z3_opaque_pred" || base == "z3_indirect_br" ||
-         base == "cleanup_split_phis" || base == "forward_alloca_loads" || base == "dead_alloca_stores" ||
-         base == "dead_alloca" || base == "localize_stack_frame" || base == "scalarize_allocas" ||
-         base == "prune_dead_clobber_ranges" || base == "prune_covered_switches" ||
+         base == "finite_set_prop" || base == "flag_compare_fold" || base == "cobra_mba" || base == "z3_opaque_pred" ||
+         base == "z3_indirect_br" || base == "cleanup_split_phis" || base == "forward_alloca_loads" ||
+         base == "dead_alloca_stores" || base == "dead_alloca" || base == "localize_stack_frame" ||
+         base == "scalarize_allocas" || base == "prune_dead_clobber_ranges" || base == "prune_covered_switches" ||
          base == "canonicalize_constant_calls" || base == "strip_dead_timing";
 }
 
@@ -423,6 +437,11 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
     if (base == "finite_set_prop") {
       if (!params.empty()) return false;
       mpm.addPass(FiniteSetPropPass{});
+      return true;
+    }
+    if (base == "flag_compare_fold") {
+      if (!params.empty()) return false;
+      mpm.addPass(FlagCompareFoldPass{});
       return true;
     }
     if (base == "cobra_mba") {

@@ -1,0 +1,171 @@
+#include "cone_eval.hpp"
+
+#include <karyo/ir_semantics.hpp>
+
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Operator.h>
+
+#include <functional>
+
+namespace karyo::passes {
+
+namespace {
+
+bool is_overflow_intrinsic(const llvm::IntrinsicInst* ii) {
+  if (!ii) return false;
+  switch (ii->getIntrinsicID()) {
+    case llvm::Intrinsic::sadd_with_overflow:
+    case llvm::Intrinsic::uadd_with_overflow:
+    case llvm::Intrinsic::ssub_with_overflow:
+    case llvm::Intrinsic::usub_with_overflow:
+    case llvm::Intrinsic::smul_with_overflow:
+    case llvm::Intrinsic::umul_with_overflow:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool is_division(unsigned opc) {
+  return opc == llvm::Instruction::UDiv || opc == llvm::Instruction::SDiv || opc == llvm::Instruction::URem ||
+         opc == llvm::Instruction::SRem;
+}
+
+}  // namespace
+
+// Tracks whether the evaluated result could carry `poison` or `undef` (`may_be_poison`) while validating flag-checked
+// arithmetic (`nsw`, `nuw`, `exact`, `disjoint`) and casts (`nneg`, `nuw`, `nsw`). `poison` marks an expression that is
+// poison for certain; it is set only where no value results.
+std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::DenseMap<llvm::Value*, llvm::APInt>& env,
+                                              bool* out_may_be_poison, bool* out_poison) {
+  if (out_may_be_poison) *out_may_be_poison = false;
+  if (out_poison) *out_poison = false;
+  if (!root || !root->getType()->isIntegerTy() || root->getType()->getIntegerBitWidth() > ir::kMaxFiniteEvalBits) {
+    return std::nullopt;
+  }
+  struct EvalRes {
+    std::optional<llvm::APInt> val;
+    bool may_be_poison = false;
+    bool poison = false;
+  };
+  const EvalRes kPoison{std::nullopt, true, true};
+  llvm::DenseMap<llvm::Value*, EvalRes> memo;
+  unsigned steps = 0;
+  constexpr unsigned kMaxSteps = 96;
+
+  std::function<EvalRes(llvm::Value*)> eval = [&](llvm::Value* v) -> EvalRes {
+    if (!v || !v->getType()->isIntegerTy() || v->getType()->getIntegerBitWidth() > ir::kMaxFiniteEvalBits) {
+      return {std::nullopt, true};
+    }
+    if (auto it = env.find(v); it != env.end()) return {it->second, false};
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) return {ci->getValue(), false};
+    if (auto it = memo.find(v); it != memo.end()) return it->second;
+    if (++steps > kMaxSteps) return {std::nullopt, true};
+    if (llvm::isa<llvm::PoisonValue>(v)) {
+      memo[v] = kPoison;
+      return kPoison;
+    }
+
+    EvalRes res{std::nullopt, true};
+    if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(v)) {
+      EvalRes op = eval(fr->getOperand(0));
+      if (op.val && !op.may_be_poison) {
+        res = {op.val, false};
+      } else {
+        res = {std::nullopt, false};
+      }
+    } else if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
+      unsigned dst_bw = ci->getType()->getIntegerBitWidth();
+      EvalRes src = eval(ci->getOperand(0));
+      if (src.poison) {
+        res = kPoison;
+      } else if (src.val) {
+        if (auto cv = ir::eval_cast_inst(*ci, *src.val, dst_bw)) {
+          res = {cv, src.may_be_poison};
+        } else if (ir::has_cast_poison_flags(*ci)) {
+          res = kPoison;
+        }
+      }
+    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+      EvalRes c = eval(sel->getCondition());
+      if (c.poison) {
+        res = kPoison;
+      } else if (c.val) {
+        EvalRes arm = c.val->isOne() ? eval(sel->getTrueValue()) : eval(sel->getFalseValue());
+        res = arm.poison ? kPoison : EvalRes{arm.val, c.may_be_poison || arm.may_be_poison};
+      }
+    } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(v)) {
+      if (ic->getOperand(0)->getType()->isIntegerTy()) {
+        EvalRes lhs = eval(ic->getOperand(0));
+        EvalRes rhs = eval(ic->getOperand(1));
+        if (lhs.poison || rhs.poison) {
+          res = kPoison;
+        } else if (lhs.val && rhs.val && lhs.val->getBitWidth() == rhs.val->getBitWidth()) {
+          res = {llvm::APInt(1, ir::eval_icmp_op(ic->getPredicate(), *lhs.val, *rhs.val) ? 1 : 0),
+                 lhs.may_be_poison || rhs.may_be_poison};
+        }
+      }
+    } else if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(v)) {
+      auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand());
+      if (is_overflow_intrinsic(ii)) {
+        EvalRes lhs = eval(ii->getArgOperand(0));
+        EvalRes rhs = eval(ii->getArgOperand(1));
+        if (lhs.poison || rhs.poison) {
+          res = kPoison;
+        } else if (lhs.val && rhs.val) {
+          if (auto r = ir::eval_overflow_extract(*ev, *lhs.val, *rhs.val)) {
+            res = {r, lhs.may_be_poison || rhs.may_be_poison};
+          }
+        }
+      }
+    } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+      unsigned bw = bo->getType()->getIntegerBitWidth();
+      unsigned opc = bo->getOpcode();
+      const auto* pdo = llvm::dyn_cast<llvm::PossiblyDisjointInst>(bo);
+      const bool is_disjoint = (pdo && pdo->isDisjoint());
+      EvalRes lhs = eval(bo->getOperand(0));
+      EvalRes rhs = eval(bo->getOperand(1));
+      auto other_may_poison = [](const EvalRes& er, const llvm::Value* op) -> bool {
+        return er.val ? er.may_be_poison : !llvm::isGuaranteedNotToBeUndefOrPoison(op);
+      };
+      if (lhs.val && (((opc == llvm::Instruction::And || opc == llvm::Instruction::Mul) && lhs.val->isZero()) ||
+                      (opc == llvm::Instruction::Or && !is_disjoint && lhs.val->isAllOnes()))) {
+        llvm::APInt cval = (opc == llvm::Instruction::Or) ? llvm::APInt::getAllOnes(bw) : llvm::APInt::getZero(bw);
+        res = {cval, lhs.may_be_poison || other_may_poison(rhs, bo->getOperand(1))};
+      } else if (rhs.val && (((opc == llvm::Instruction::And || opc == llvm::Instruction::Mul) && rhs.val->isZero()) ||
+                             (opc == llvm::Instruction::Or && !is_disjoint && rhs.val->isAllOnes()))) {
+        llvm::APInt cval = (opc == llvm::Instruction::Or) ? llvm::APInt::getAllOnes(bw) : llvm::APInt::getZero(bw);
+        res = {cval, rhs.may_be_poison || other_may_poison(lhs, bo->getOperand(0))};
+      } else if (lhs.poison || rhs.poison) {
+        // a division with a poison operand may be immediate UB rather than poison: left unknown
+        if (!is_division(opc)) res = kPoison;
+      } else if (lhs.val && rhs.val) {
+        if (auto bv = ir::eval_binary_inst(*bo, *lhs.val, *rhs.val)) {
+          res = {bv, lhs.may_be_poison || rhs.may_be_poison};
+        } else if (!is_division(opc)) {
+          // the operands are known and within the evaluator's widths: only a violated flag or an out-of-range shift is
+          // left, both poison (a division may also be immediate UB, which is not treated as poison here)
+          res = kPoison;
+        }
+      }
+    }
+    memo[v] = res;
+    return res;
+  };
+  EvalRes out = eval(root);
+  if (out_may_be_poison) *out_may_be_poison = out.may_be_poison;
+  if (out_poison) *out_poison = out.poison;
+  return out.val;
+}
+
+std::optional<llvm::APInt> try_eval_under_const(llvm::Value* root, llvm::Value* bound_var, const llvm::APInt& bound_val,
+                                                bool* out_may_be_poison, bool* out_poison) {
+  llvm::DenseMap<llvm::Value*, llvm::APInt> env;
+  env.try_emplace(bound_var, bound_val);
+  return try_eval_under_env(root, env, out_may_be_poison, out_poison);
+}
+
+}  // namespace karyo::passes
