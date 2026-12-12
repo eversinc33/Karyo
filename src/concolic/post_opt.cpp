@@ -267,7 +267,7 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   // byte-granular scalarization/forwarding for any misaligned overlapping non-escaping allocas.
   const std::string round3_pipe =
       ctx_.opts.post_opt.pipeline.empty()
-          ? "cleanup_split_phis,default<O3>,mba_simplify,branch_cond_prop,finite_set_prop,adce"
+          ? "cleanup_split_phis,default<O3>,mba_simplify,flag_compare_fold,branch_cond_prop,finite_set_prop,adce"
           : ctx_.opts.post_opt.pipeline;
   ctx_.lm.run_passes(round3_pipe, &ctx_.overlay);
   bool byte_changed = false;

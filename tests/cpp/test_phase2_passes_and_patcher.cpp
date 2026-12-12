@@ -5198,3 +5198,133 @@ exit:
   llvm::ConstantRange r_undef = karyo::ir::compute_value_range_native(undef64, dl, 8, nullptr, idx_up->getParent());
   EXPECT_TRUE(r_undef.isFullSet()) << "Expected FullSet for UndefValue";
 }
+
+TEST(Phase2PassTest, FlagCompareFoldSignedConditions) {
+  const std::string decls = R"(
+declare {i8, i1} @llvm.ssub.with.overflow.i8(i8, i8)
+declare {i8, i1} @llvm.usub.with.overflow.i8(i8, i8)
+declare {i8, i1} @llvm.sadd.with.overflow.i8(i8, i8)
+declare {i8, i1} @llvm.uadd.with.overflow.i8(i8, i8)
+)";
+  struct Case {
+    const char* name;
+    std::string body;
+    uint32_t folded;
+    const char* expect;  // a line the folded function holds (or the xor left alone)
+  };
+  const std::vector<Case> cases = {
+      // `cmp eax, 0x2FE16DC7` and a signed condition, as InstCombine leaves it (overflow bit written inverted)
+      {"dispatcher",
+       "define i1 @f(i32 %s) {\nentry:\n  %d = add i32 %s, -803279559\n  %sf = icmp slt i32 %d, 0\n"
+       "  %of = icmp sgt i32 %s, -1344204090\n  %r = xor i1 %of, %sf\n  ret i1 %r\n}\n",
+       1, "%r = icmp sgt i32 %s, 803279558"},
+      // sign of a - b against ssub.with.overflow(a, b)'s overflow bit
+      {"sign_overflow",
+       "define i1 @f(i8 %a, i8 %b) {\nentry:\n  %o = call {i8, i1} @llvm.ssub.with.overflow.i8(i8 %a, i8 %b)\n"
+       "  %d = sub i8 %a, %b\n  %s = icmp slt i8 %d, 0\n  %of = extractvalue {i8, i1} %o, 1\n"
+       "  %r = xor i1 %s, %of\n  ret i1 %r\n}\n",
+       1, "%r = icmp slt i8 %a, %b"},
+      // the same through the intrinsic's own difference, a non-negative test and icmp eq: inverted twice
+      {"sign_overflow_eq",
+       "define i1 @f(i8 %a, i8 %b) {\nentry:\n  %o = call {i8, i1} @llvm.ssub.with.overflow.i8(i8 %a, i8 %b)\n"
+       "  %d = extractvalue {i8, i1} %o, 0\n  %s = icmp sgt i8 %d, -1\n  %of = extractvalue {i8, i1} %o, 1\n"
+       "  %r = icmp eq i1 %of, %s\n  ret i1 %r\n}\n",
+       1, "%r = icmp slt i8 %a, %b"},
+      // x - 5 with the intrinsic's overflow bit, constant on the left of the sign test
+      {"intrinsic_chain",
+       "define i1 @f(i8 %x) {\nentry:\n  %o = call {i8, i1} @llvm.ssub.with.overflow.i8(i8 %x, i8 5)\n"
+       "  %y = extractvalue {i8, i1} %o, 0\n  %s = icmp sgt i8 0, %y\n  %of = extractvalue {i8, i1} %o, 1\n"
+       "  %r = icmp ne i1 %s, %of\n  ret i1 %r\n}\n",
+       1, "%r = icmp slt i8 %x, 5"},
+      // an unsigned form of the sign test (`d >u 127`: sign bit set)
+      {"unsigned_sign_test",
+       "define i1 @f(i8 %a, i8 %b) {\nentry:\n  %o = call {i8, i1} @llvm.ssub.with.overflow.i8(i8 %a, i8 %b)\n"
+       "  %d = sub i8 %a, %b\n  %s = icmp ugt i8 %d, 127\n  %of = extractvalue {i8, i1} %o, 1\n"
+       "  %r = xor i1 %s, %of\n  ret i1 %r\n}\n",
+       1, "%r = icmp slt i8 %a, %b"},
+      // two sides that always differ: a constant
+      {"constant",
+       "define i1 @f(i8 %x) {\nentry:\n  %y = add i8 %x, 3\n  %a1 = icmp slt i8 %y, 9\n  %a2 = icmp sge i8 %y, 9\n"
+       "  %r = xor i1 %a1, %a2\n  ret i1 %r\n}\n",
+       1, "ret i1 true"},
+      // unsigned overflow bits of x + 100 and x - 20: true for x <u 20 or x >=u 156, three runs in signed order
+      {"unsigned_overflows",
+       "define i1 @f(i8 %x) {\nentry:\n  %o1 = call {i8, i1} @llvm.uadd.with.overflow.i8(i8 %x, i8 100)\n"
+       "  %a1 = extractvalue {i8, i1} %o1, 1\n  %o2 = call {i8, i1} @llvm.usub.with.overflow.i8(i8 %x, i8 20)\n"
+       "  %a2 = extractvalue {i8, i1} %o2, 1\n  %r = xor i1 %a1, %a2\n  ret i1 %r\n}\n",
+       0, "%r = xor i1 %a1, %a2"},
+      // `x + 3` carries nsw and wraps for x >= 125: those x are poison in the original, which leaves one threshold
+      // (without nsw, x = 125 and 126 would be true again)
+      {"nsw_poison",
+       "define i1 @f(i8 %x) {\nentry:\n  %y = add nsw i8 %x, 3\n  %o = call {i8, i1} @llvm.sadd.with.overflow.i8(i8 "
+       "%x, i8 1)\n"
+       "  %a1 = extractvalue {i8, i1} %o, 1\n  %a2 = icmp slt i8 %y, 10\n  %r = xor i1 %a1, %a2\n  ret i1 %r\n}\n",
+       1, "%r = icmp slt i8 %x, 7"},
+      {"no_nsw",
+       "define i1 @f(i8 %x) {\nentry:\n  %y = add i8 %x, 3\n  %o = call {i8, i1} @llvm.sadd.with.overflow.i8(i8 %x, i8 "
+       "1)\n"
+       "  %a1 = extractvalue {i8, i1} %o, 1\n  %a2 = icmp slt i8 %y, 10\n  %r = xor i1 %a1, %a2\n  ret i1 %r\n}\n",
+       0, "%r = xor i1 %a1, %a2"},
+      // two roots
+      {"two_roots",
+       "define i1 @f(i8 %x, i8 %z) {\nentry:\n  %a1 = icmp slt i8 %x, 3\n  %a2 = icmp sgt i8 %z, 5\n"
+       "  %r = xor i1 %a1, %a2\n  ret i1 %r\n}\n",
+       0, "%r = xor i1 %a1, %a2"},
+      // true at x = 5 and x = 7 only: three runs
+      {"three_runs",
+       "define i1 @f(i8 %x) {\nentry:\n  %a1 = icmp eq i8 %x, 5\n  %a2 = icmp eq i8 %x, 7\n"
+       "  %r = xor i1 %a1, %a2\n  ret i1 %r\n}\n",
+       0, "%r = xor i1 %a1, %a2"},
+      // the sign of a - b against the overflow of b - a
+      {"swapped_difference",
+       "define i1 @f(i8 %a, i8 %b) {\nentry:\n  %d = sub i8 %a, %b\n  %s = icmp slt i8 %d, 0\n"
+       "  %o = call {i8, i1} @llvm.ssub.with.overflow.i8(i8 %b, i8 %a)\n  %of = extractvalue {i8, i1} %o, 1\n"
+       "  %r = xor i1 %s, %of\n  ret i1 %r\n}\n",
+       0, "%r = xor i1 %s, %of"},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    auto mod = karyo::LiftedModule::from_ir(c.body + decls, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::fold_flag_compares(mod->module()), c.folded);
+    std::string err;
+    EXPECT_TRUE(mod->verify(&err)) << err;
+    const std::string ir = mod->to_ir_string();
+    EXPECT_NE(ir.find(c.expect), std::string::npos) << ir;
+  }
+
+  // the chain of constant steps is followed 16 deep and no further
+  auto chain_fold = [&](int steps) {
+    std::string b = "define i1 @f(i8 %x) {\nentry:\n  %c0 = add i8 %x, 1\n";
+    for (int i = 1; i < steps; ++i)
+      b += "  %c" + std::to_string(i) + " = add i8 %c" + std::to_string(i - 1) + ", 1\n";
+    const std::string y = "%c" + std::to_string(steps - 1);
+    b += "  %a1 = icmp slt i8 " + y + ", 9\n  %a2 = icmp sge i8 " + y + ", 9\n  %r = xor i1 %a1, %a2\n  ret i1 %r\n}\n";
+    auto mod = karyo::LiftedModule::from_ir(b, karyo::Arch::X86_64);
+    return karyo::passes::fold_flag_compares(mod->module());
+  };
+  EXPECT_EQ(chain_fold(16), 1u);
+  EXPECT_EQ(chain_fold(17), 0u);
+}
+
+TEST(Phase2PassTest, BranchCondPropEvaluatesOverflowFieldsUnderAnEquality) {
+  // `x == 5 and uadd.ov(x, 250).overflow`: under x = 5 the sum is 255, no overflow, so the `and` is false
+  auto mod = karyo::LiftedModule::from_ir(R"(
+define i1 @f(i8 %x) {
+entry:
+  %g = icmp eq i8 %x, 5
+  %o = call {i8, i1} @llvm.uadd.with.overflow.i8(i8 %x, i8 250)
+  %of = extractvalue {i8, i1} %o, 1
+  %r = and i1 %g, %of
+  ret i1 %r
+}
+declare {i8, i1} @llvm.uadd.with.overflow.i8(i8, i8)
+)",
+                                          karyo::Arch::X86_64);
+  ASSERT_NE(mod, nullptr);
+  EXPECT_GT(karyo::passes::propagate_branch_conditions(mod->module()), 0u);
+  std::string err;
+  EXPECT_TRUE(mod->verify(&err)) << err;
+  const std::string ir = mod->to_ir_string();
+  EXPECT_NE(ir.find("ret i1 false"), std::string::npos) << ir;
+}

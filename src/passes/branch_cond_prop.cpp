@@ -1,3 +1,5 @@
+#include "cone_eval.hpp"
+
 #include <karyo/finite_domain.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
@@ -392,102 +394,6 @@ uint32_t propagate_dominating_bools(llvm::Function& F, llvm::DominatorTree& DT, 
   return changes;
 }
 
-// Evaluate a pure integer/boolean SSA expression under a map of dominating equality bindings `env`.
-// Tracks whether the evaluated result could carry `poison` or `undef` (`out_may_be_poison`) while
-// validating flag-checked arithmetic (`nsw`, `nuw`, `exact`, `disjoint`) and casts (`nneg`, `nuw`, `nsw`).
-std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::DenseMap<llvm::Value*, llvm::APInt>& env,
-                                              bool* out_may_be_poison = nullptr) {
-  if (out_may_be_poison) *out_may_be_poison = false;
-  if (!root || !root->getType()->isIntegerTy() || root->getType()->getIntegerBitWidth() > ir::kMaxFiniteEvalBits) {
-    return std::nullopt;
-  }
-  struct EvalRes {
-    std::optional<llvm::APInt> val;
-    bool may_be_poison = false;
-  };
-  llvm::DenseMap<llvm::Value*, EvalRes> memo;
-  unsigned steps = 0;
-  constexpr unsigned kMaxSteps = 96;
-
-  std::function<EvalRes(llvm::Value*)> eval = [&](llvm::Value* v) -> EvalRes {
-    if (!v || !v->getType()->isIntegerTy() || v->getType()->getIntegerBitWidth() > ir::kMaxFiniteEvalBits) {
-      return {std::nullopt, true};
-    }
-    if (auto it = env.find(v); it != env.end()) return {it->second, false};
-    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) return {ci->getValue(), false};
-    if (auto it = memo.find(v); it != memo.end()) return it->second;
-    if (++steps > kMaxSteps) return {std::nullopt, true};
-
-    EvalRes res{std::nullopt, true};
-    if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(v)) {
-      EvalRes op = eval(fr->getOperand(0));
-      if (op.val && !op.may_be_poison) {
-        res = {op.val, false};
-      } else {
-        res = {std::nullopt, false};
-      }
-    } else if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
-      unsigned dst_bw = ci->getType()->getIntegerBitWidth();
-      EvalRes src = eval(ci->getOperand(0));
-      if (src.val) {
-        if (auto cv = ir::eval_cast_inst(*ci, *src.val, dst_bw)) {
-          res = {cv, src.may_be_poison};
-        }
-      }
-    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
-      EvalRes c = eval(sel->getCondition());
-      if (c.val) {
-        EvalRes arm = c.val->isOne() ? eval(sel->getTrueValue()) : eval(sel->getFalseValue());
-        res = {arm.val, c.may_be_poison || arm.may_be_poison};
-      }
-    } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(v)) {
-      if (ic->getOperand(0)->getType()->isIntegerTy()) {
-        EvalRes lhs = eval(ic->getOperand(0));
-        EvalRes rhs = eval(ic->getOperand(1));
-        if (lhs.val && rhs.val && lhs.val->getBitWidth() == rhs.val->getBitWidth()) {
-          res = {llvm::APInt(1, ir::eval_icmp_op(ic->getPredicate(), *lhs.val, *rhs.val) ? 1 : 0),
-                 lhs.may_be_poison || rhs.may_be_poison};
-        }
-      }
-    } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
-      unsigned bw = bo->getType()->getIntegerBitWidth();
-      unsigned opc = bo->getOpcode();
-      const auto* pdo = llvm::dyn_cast<llvm::PossiblyDisjointInst>(bo);
-      const bool is_disjoint = (pdo && pdo->isDisjoint());
-      EvalRes lhs = eval(bo->getOperand(0));
-      EvalRes rhs = eval(bo->getOperand(1));
-      auto other_may_poison = [](const EvalRes& er, const llvm::Value* op) -> bool {
-        return er.val ? er.may_be_poison : !llvm::isGuaranteedNotToBeUndefOrPoison(op);
-      };
-      if (lhs.val && (((opc == llvm::Instruction::And || opc == llvm::Instruction::Mul) && lhs.val->isZero()) ||
-                      (opc == llvm::Instruction::Or && !is_disjoint && lhs.val->isAllOnes()))) {
-        llvm::APInt cval = (opc == llvm::Instruction::Or) ? llvm::APInt::getAllOnes(bw) : llvm::APInt::getZero(bw);
-        res = {cval, lhs.may_be_poison || other_may_poison(rhs, bo->getOperand(1))};
-      } else if (rhs.val && (((opc == llvm::Instruction::And || opc == llvm::Instruction::Mul) && rhs.val->isZero()) ||
-                             (opc == llvm::Instruction::Or && !is_disjoint && rhs.val->isAllOnes()))) {
-        llvm::APInt cval = (opc == llvm::Instruction::Or) ? llvm::APInt::getAllOnes(bw) : llvm::APInt::getZero(bw);
-        res = {cval, rhs.may_be_poison || other_may_poison(lhs, bo->getOperand(0))};
-      } else if (lhs.val && rhs.val) {
-        if (auto bv = ir::eval_binary_inst(*bo, *lhs.val, *rhs.val)) {
-          res = {bv, lhs.may_be_poison || rhs.may_be_poison};
-        }
-      }
-    }
-    memo[v] = res;
-    return res;
-  };
-  EvalRes out = eval(root);
-  if (out_may_be_poison) *out_may_be_poison = out.may_be_poison;
-  return out.val;
-}
-
-std::optional<llvm::APInt> try_eval_under_const(llvm::Value* root, llvm::Value* bound_var, const llvm::APInt& bound_val,
-                                                bool* out_may_be_poison = nullptr) {
-  llvm::DenseMap<llvm::Value*, llvm::APInt> env;
-  env.try_emplace(bound_var, bound_val);
-  return try_eval_under_env(root, env, out_may_be_poison);
-}
-
 // Simplify a value under dominating path equality bindings `env`:
 // - If the full expression evaluates to a constant `APInt`, return that `ConstantInt`
 //   (unless `allow_poison` is false, e.g. for `FreezeInst`, and evaluation may carry poison).
@@ -501,7 +407,7 @@ llvm::Value* try_simplify_under_env(llvm::Value* root, const llvm::DenseMap<llvm
     return nullptr;
   }
   bool ev_poison = false;
-  if (auto c = try_eval_under_env(root, env, &ev_poison)) {
+  if (auto c = passes::try_eval_under_env(root, env, &ev_poison)) {
     if (!allow_poison && ev_poison) return nullptr;
     return llvm::ConstantInt::get(root->getType(), *c);
   }
@@ -512,7 +418,7 @@ llvm::Value* try_simplify_under_env(llvm::Value* root, const llvm::DenseMap<llvm
     bool step_poison = false;
     if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
       bool cond_poison = false;
-      if (auto c = try_eval_under_env(sel->getCondition(), env, &cond_poison)) {
+      if (auto c = passes::try_eval_under_env(sel->getCondition(), env, &cond_poison)) {
         next = c->isOne() ? sel->getTrueValue() : sel->getFalseValue();
         step_poison = cond_poison;
       }
@@ -521,32 +427,32 @@ llvm::Value* try_simplify_under_env(llvm::Value* root, const llvm::DenseMap<llvm
       llvm::Value *op0 = bo->getOperand(0), *op1 = bo->getOperand(1);
       bool id_poison = false;
       if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor) {
-        if (auto r = try_eval_under_env(op1, env, &id_poison); r && r->isZero()) {
+        if (auto r = passes::try_eval_under_env(op1, env, &id_poison); r && r->isZero()) {
           next = op0;
           step_poison = id_poison;
-        } else if (auto l = try_eval_under_env(op0, env, &id_poison); l && l->isZero()) {
+        } else if (auto l = passes::try_eval_under_env(op0, env, &id_poison); l && l->isZero()) {
           next = op1;
           step_poison = id_poison;
         }
       } else if (opc == llvm::Instruction::Sub || opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr ||
                  opc == llvm::Instruction::AShr) {
-        if (auto r = try_eval_under_env(op1, env, &id_poison); r && r->isZero()) {
+        if (auto r = passes::try_eval_under_env(op1, env, &id_poison); r && r->isZero()) {
           next = op0;
           step_poison = id_poison;
         }
       } else if (opc == llvm::Instruction::Mul) {
-        if (auto r = try_eval_under_env(op1, env, &id_poison); r && r->isOne()) {
+        if (auto r = passes::try_eval_under_env(op1, env, &id_poison); r && r->isOne()) {
           next = op0;
           step_poison = id_poison;
-        } else if (auto l = try_eval_under_env(op0, env, &id_poison); l && l->isOne()) {
+        } else if (auto l = passes::try_eval_under_env(op0, env, &id_poison); l && l->isOne()) {
           next = op1;
           step_poison = id_poison;
         }
       } else if (opc == llvm::Instruction::And) {
-        if (auto r = try_eval_under_env(op1, env, &id_poison); r && r->isAllOnes()) {
+        if (auto r = passes::try_eval_under_env(op1, env, &id_poison); r && r->isAllOnes()) {
           next = op0;
           step_poison = id_poison;
-        } else if (auto l = try_eval_under_env(op0, env, &id_poison); l && l->isAllOnes()) {
+        } else if (auto l = passes::try_eval_under_env(op0, env, &id_poison); l && l->isAllOnes()) {
           next = op1;
           step_poison = id_poison;
         }
@@ -556,7 +462,7 @@ llvm::Value* try_simplify_under_env(llvm::Value* root, const llvm::DenseMap<llvm
     cur = next;
     stepped = true;
     bool cur_poison = false;
-    if (auto cv = try_eval_under_env(cur, env, &cur_poison)) {
+    if (auto cv = passes::try_eval_under_env(cur, env, &cur_poison)) {
       if (!allow_poison && cur_poison) return nullptr;
       return llvm::ConstantInt::get(cur->getType(), *cv);
     }
@@ -826,7 +732,7 @@ uint32_t fold_correlated_bool_ops(llvm::Function& F) {
             llvm::Value* other = bo->getOperand(1 - side);
             if (!match_eq_const(guard, llvm::ICmpInst::ICMP_EQ, x, k)) continue;
             bool ev_poison = false;
-            if (auto ev = try_eval_under_const(other, x, *k, &ev_poison); ev && !(forbid_poison && ev_poison)) {
+            if (auto ev = passes::try_eval_under_const(other, x, *k, &ev_poison); ev && !(forbid_poison && ev_poison)) {
               llvm::Value* repl = ev->isOne() ? guard : llvm::ConstantInt::getFalse(bo->getType());
               bo->replaceAllUsesWith(repl);
               dead.push_back(bo);
@@ -842,7 +748,7 @@ uint32_t fold_correlated_bool_ops(llvm::Function& F) {
             llvm::Value* other = bo->getOperand(1 - side);
             if (!match_eq_const(guard, llvm::ICmpInst::ICMP_NE, x, k)) continue;
             bool ev_poison = false;
-            if (auto ev = try_eval_under_const(other, x, *k, &ev_poison); ev && !(forbid_poison && ev_poison)) {
+            if (auto ev = passes::try_eval_under_const(other, x, *k, &ev_poison); ev && !(forbid_poison && ev_poison)) {
               llvm::Value* repl = ev->isZero() ? guard : llvm::ConstantInt::getTrue(bo->getType());
               bo->replaceAllUsesWith(repl);
               dead.push_back(bo);
@@ -858,7 +764,7 @@ uint32_t fold_correlated_bool_ops(llvm::Function& F) {
         if (match_eq_const(sel->getCondition(), llvm::ICmpInst::ICMP_EQ, x, k) &&
             !llvm::isa<llvm::Constant>(sel->getTrueValue())) {
           bool ev_poison = false;
-          if (auto ev = try_eval_under_const(sel->getTrueValue(), x, *k, &ev_poison);
+          if (auto ev = passes::try_eval_under_const(sel->getTrueValue(), x, *k, &ev_poison);
               ev && !(forbid_poison && ev_poison)) {
             sel->setTrueValue(llvm::ConstantInt::get(sel->getType(), *ev));
             ++changes;
@@ -866,7 +772,7 @@ uint32_t fold_correlated_bool_ops(llvm::Function& F) {
         } else if (match_eq_const(sel->getCondition(), llvm::ICmpInst::ICMP_NE, x, k) &&
                    !llvm::isa<llvm::Constant>(sel->getFalseValue())) {
           bool ev_poison = false;
-          if (auto ev = try_eval_under_const(sel->getFalseValue(), x, *k, &ev_poison);
+          if (auto ev = passes::try_eval_under_const(sel->getFalseValue(), x, *k, &ev_poison);
               ev && !(forbid_poison && ev_poison)) {
             sel->setFalseValue(llvm::ConstantInt::get(sel->getType(), *ev));
             ++changes;

@@ -338,7 +338,7 @@ struct ConcolicPostOptSpec {
   /// without algebraic/O3 passes), or `None` (raw lifted IR).
   ConcolicOptLevel level = ConcolicOptLevel::Full;
   /// Optional custom Round-3 pass pipeline (empty = default
-  /// `cleanup_split_phis,default<O3>,mba_simplify,branch_cond_prop,finite_set_prop,adce`).
+  /// `cleanup_split_phis,default<O3>,mba_simplify,flag_compare_fold,branch_cond_prop,finite_set_prop,adce`).
   std::string pipeline;
   /// Runs Trail of Bits CoBRA MBA simplification during Round 2 optimization.
   bool run_cobra_mba = false;
