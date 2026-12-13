@@ -2,7 +2,7 @@
 #include <karyo/emulator.hpp>
 #include <karyo/pe_patcher.hpp>
 #include <karyo/project.hpp>
-#include <karyo/z3_engine.hpp>
+#include <karyo/smt_engine.hpp>
 
 #include <algorithm>
 #include <cstring>
@@ -245,7 +245,7 @@ TEST(Phase4VMDevirtTest, StackVMWithMBAHandlerDevirtualizesToPureNativeCode) {
   EXPECT_EQ(m.store_count, 0u) << ir;
   EXPECT_LE(m.insn_count, 5u) << ir;  // add, xor 4919, add 66, ret!
 
-  // 3. Prove bit-exact equivalence via Z3 against reference native assembly!
+  // 3. Prove bit-exact equivalence via Bitwuzla against reference native assembly!
   //    lea rax, [rcx + rdx]; xor rax, 0x1337; add rax, 0x42; ret
   std::vector<uint8_t> ref_code = {
       0x48, 0x8D, 0x04, 0x11, 0x48, 0x35, 0x37, 0x13, 0x00, 0x00, 0x48, 0x83, 0xC0, 0x42, 0xC3,
@@ -253,7 +253,7 @@ TEST(Phase4VMDevirtTest, StackVMWithMBAHandlerDevirtualizesToPureNativeCode) {
   karyo::OverlayMap ref_ov;
   ref_ov.add_region(0x140001000ULL, ref_code, karyo::MemoryMutability::Constant);
   auto ref_mod = proj->lifter().lift_cfg(proj->disasm().build_cfg(ref_ov, 0x140001000ULL), ref_ov, "ref_fn");
-  auto proof = karyo::Z3Engine::verify_equiv(*drep.module, *ref_mod);
+  auto proof = karyo::SmtEngine::verify_equiv(*drep.module, *ref_mod);
   EXPECT_TRUE(proof.equivalent) << proof.reason << "\nDEVIRT IR:\n" << ir << "\nREF IR:\n" << ref_mod->to_ir_string();
   EXPECT_EQ(proof.status, karyo::EquivStatus::Proven);
 
@@ -742,7 +742,7 @@ TEST(Phase4ConcolicDevirtTest, DeferVasPausesWithoutAutoExpansionAndResumesClean
   opts.func_name = "defer_test";
   opts.num_args = 1;
   opts.indirect.finite_domain = true;
-  opts.indirect.use_z3 = true;
+  opts.indirect.use_smt = true;
   opts.call_boundary.defer_vas = {0x140001040ULL, 0x140001060ULL};
 
   auto rep1 = explorer.explore(ov, opts);

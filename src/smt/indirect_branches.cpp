@@ -1,12 +1,12 @@
-#include "z3_internal.hpp"
+#include "smt_internal.hpp"
 
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
-#include <karyo/z3_engine.hpp>
-#include <karyo/z3_ir_eval.hpp>
+#include <karyo/smt_engine.hpp>
+#include <karyo/smt_ir_eval.hpp>
 
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/IR/CFG.h>
@@ -20,7 +20,7 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
-#include <z3++.h>
+#include <karyo/smt.hpp>
 
 #include <algorithm>
 #include <array>
@@ -41,7 +41,7 @@
 
 namespace karyo {
 
-using namespace z3_detail;
+using namespace smt_detail;
 
 namespace {
 
@@ -134,7 +134,7 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
   std::unordered_set<const llvm::CallInst*> unreachable_sites;
   try {
     llvm::DominatorTree DT(*const_cast<llvm::Function*>(&F));
-    z3::context coi_ctx;
+    smt::Context coi_ctx;
     ConeOfInfluenceBuilder coi(coi_ctx, F, arch, DT, target_writes, overlay, max_loop_iters);
 
     for (const llvm::CallInst* ci : all_sites) {
@@ -153,41 +153,34 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
       if (!slice.ub.is_false()) {
         uint32_t rem_ms = remaining_budget_ms(deadline);
         if (rem_ms == 0) break;
-        z3::solver ub_s(coi_ctx);
-        z3::params up(coi_ctx);
-        up.set("timeout", rem_ms);
-        ub_s.set(up);
+        smt::Solver ub_s(coi_ctx, rem_ms, smt::ModelMode::Disabled);
         ub_s.add(slice.reach && slice.ub);
-        if (ub_s.check() != z3::unsat) continue;
+        if (ub_s.check() != smt::Result::UNSAT) continue;
       }
 
-      z3::solver solver(coi_ctx);
+      smt::Solver solver(coi_ctx);
       solver.add(slice.reach);
       std::vector<VA> targets;
       bool exhausted = false;
-      const unsigned tgt_bw = slice.value.get_sort().bv_size();
+      const unsigned tgt_bw = slice.value.bw();
 
       for (uint32_t k = 0; k <= max_targets; ++k) {
         uint32_t rem_ms = remaining_budget_ms(deadline);
         if (rem_ms == 0) break;
-        z3::params p(coi_ctx);
-        p.set("timeout", rem_ms);
-        solver.set(p);
+        solver.set_timeout(rem_ms);
 
         auto res = solver.check();
-        if (res == z3::unsat) {
+        if (res == smt::Result::UNSAT) {
           exhausted = true;
           break;
         }
-        if (res != z3::sat || k == max_targets) {
+        if (res != smt::Result::SAT || k == max_targets) {
           break;
         }
-        z3::model mdl = solver.get_model();
-        z3::expr tv = mdl.eval(slice.value, /*model_completion=*/true);
-        uint64_t val = 0;
-        if (!tv.is_numeral_u64(val)) break;
-        targets.push_back(static_cast<VA>(val));
-        solver.add(slice.value != coi_ctx.bv_val(val, tgt_bw));
+        const std::optional<uint64_t> val = solver.value(slice.value).as_u64();
+        if (!val) break;
+        targets.push_back(static_cast<VA>(*val));
+        solver.add(slice.value != coi_ctx.bv_val(*val, tgt_bw));
       }
 
       if (exhausted) {
@@ -202,7 +195,7 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
         coi_results.emplace(ci, std::move(tset));
       }
     }
-  } catch (const z3::exception&) {
+  } catch (const smt::Exception&) {
     coi_complete_sites.clear();
     coi_results.clear();
   }
@@ -222,14 +215,14 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
     return out;
   }
 
-  // Tier 3: Whole-function `Z3Translator` fallback for remaining sites (e.g. store-before-load
+  // Tier 3: Whole-function `SmtTranslator` fallback for remaining sites (e.g. store-before-load
   // through local stack allocas or mutable RAM), strictly bounded by the remaining shared `deadline`.
   bool sym_complete_base = false;
-  std::unordered_map<const llvm::CallInst*, IndirectTargetSet> z3_results;
+  std::unordered_map<const llvm::CallInst*, IndirectTargetSet> smt_results;
   if (remaining_budget_ms(deadline) > 0) {
     try {
-      z3::context ctx;
-      Z3Translator translator(ctx, arch, overlay);
+      smt::Context ctx;
+      SmtTranslator translator(ctx, arch, overlay);
       SymFunctionResult sym = translator.translate(F, max_loop_iters, /*arg_keys=*/nullptr, deadline);
 
       sym_complete_base = sym.sound && !sym.timed_out;
@@ -238,13 +231,10 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
         if (rem_ms == 0) {
           sym_complete_base = false;
         } else {
-          z3::solver trunc_s(ctx);
-          z3::params tp(ctx);
-          tp.set("timeout", rem_ms);
-          trunc_s.set(tp);
+          smt::Solver trunc_s(ctx, rem_ms, smt::ModelMode::Disabled);
           translator.add_init_constraints(trunc_s);
           trunc_s.add(sym.truncated);
-          if (trunc_s.check() != z3::unsat) {
+          if (trunc_s.check() != smt::Result::UNSAT) {
             sym_complete_base = false;
           }
         }
@@ -254,13 +244,10 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
         if (rem_ms == 0) {
           sym_complete_base = false;
         } else {
-          z3::solver ub_s(ctx);
-          z3::params up(ctx);
-          up.set("timeout", rem_ms);
-          ub_s.set(up);
+          smt::Solver ub_s(ctx, rem_ms, smt::ModelMode::Disabled);
           translator.add_init_constraints(ub_s);
           ub_s.add(sym.ub_triggered);
-          if (ub_s.check() != z3::unsat) {
+          if (ub_s.check() != smt::Result::UNSAT) {
             sym_complete_base = false;
           }
         }
@@ -272,7 +259,7 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
           if (!site.call || statically_complete_sites.contains(site.call) || coi_complete_sites.contains(site.call)) {
             continue;
           }
-          auto [it, inserted] = z3_results.try_emplace(site.call);
+          auto [it, inserted] = smt_results.try_emplace(site.call);
           IndirectTargetSet& tset = it->second;
           if (inserted) {
             tset.insn_va = site.insn_va;
@@ -285,39 +272,35 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
             continue;
           }
 
-          z3::solver solver(ctx);
+          smt::Solver solver(ctx);
           translator.add_init_constraints(solver);
           solver.add(site.reach);
           for (VA existing : tset.targets) {
-            solver.add(site.target != ctx.bv_val(existing, site.target.get_sort().bv_size()));
+            solver.add(site.target != ctx.bv_val(existing, site.target.bw()));
           }
 
           bool site_exhausted = false;
           for (uint32_t k = static_cast<uint32_t>(tset.targets.size()); k <= max_targets; ++k) {
             uint32_t rem_ms = remaining_budget_ms(deadline);
             if (rem_ms == 0) break;
-            z3::params p(ctx);
-            p.set("timeout", rem_ms);
-            solver.set(p);
+            solver.set_timeout(rem_ms);
 
             auto res = solver.check();
-            if (res == z3::unsat) {
+            if (res == smt::Result::UNSAT) {
               site_exhausted = true;
               break;
             }
-            if (res != z3::sat) {
+            if (res != smt::Result::SAT) {
               break;
             }
             if (k == max_targets) {
               // At least one more target exists beyond max_targets.
               break;
             }
-            z3::model mdl = solver.get_model();
-            z3::expr tv = mdl.eval(site.target, /*model_completion=*/true);
-            uint64_t val = 0;
-            if (!tv.is_numeral_u64(val)) break;
-            tset.targets.push_back(static_cast<VA>(val));
-            solver.add(site.target != ctx.bv_val(val, site.target.get_sort().bv_size()));
+            const std::optional<uint64_t> val = solver.value(site.target).as_u64();
+            if (!val) break;
+            tset.targets.push_back(static_cast<VA>(*val));
+            solver.add(site.target != ctx.bv_val(*val, site.target.bw()));
           }
           if (!site_exhausted) {
             tset.complete = false;
@@ -327,9 +310,9 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
           tset.targets.erase(std::unique(tset.targets.begin(), tset.targets.end()), tset.targets.end());
         }
       }
-    } catch (const z3::exception&) {
+    } catch (const smt::Exception&) {
       sym_complete_base = false;
-      for (auto& [_, tset] : z3_results) {
+      for (auto& [_, tset] : smt_results) {
         tset.complete = false;
       }
     }
@@ -350,7 +333,7 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
     if (unreachable_sites.contains(ci)) {
       continue;
     }
-    if (auto zit = z3_results.find(ci); zit != z3_results.end()) {
+    if (auto zit = smt_results.find(ci); zit != smt_results.end()) {
       IndirectTargetSet tset = std::move(zit->second);
       if (!tset.complete) {
         if (auto sit = static_results.find(ci); sit != static_results.end()) {
@@ -385,21 +368,21 @@ std::vector<EnumeratedIndirectSite> enumerate_indirect_targets_for_func(const ll
 
 }  // namespace
 
-std::vector<EnumeratedIndirectSite> Z3Engine::enumerate_indirect_sites(const llvm::Module& mod, Arch arch,
-                                                                       const OverlayMap* overlay, uint32_t max_targets,
-                                                                       uint32_t timeout_ms, uint32_t max_loop_iters) {
+std::vector<EnumeratedIndirectSite> SmtEngine::enumerate_indirect_sites(const llvm::Module& mod, Arch arch,
+                                                                        const OverlayMap* overlay, uint32_t max_targets,
+                                                                        uint32_t timeout_ms, uint32_t max_loop_iters) {
   const llvm::Function* F = find_main_func(mod);
   if (!F) return {};
   try {
     return enumerate_indirect_targets_for_func(*F, arch, overlay, max_targets, timeout_ms, max_loop_iters);
-  } catch (const z3::exception&) {
+  } catch (const smt::Exception&) {
     return {};
   }
 }
 
-std::vector<IndirectTargetSet> Z3Engine::enumerate_indirect_targets(const LiftedModule& mod, const OverlayMap* overlay,
-                                                                    uint32_t max_targets, uint32_t timeout_ms,
-                                                                    uint32_t max_loop_iters) {
+std::vector<IndirectTargetSet> SmtEngine::enumerate_indirect_targets(const LiftedModule& mod, const OverlayMap* overlay,
+                                                                     uint32_t max_targets, uint32_t timeout_ms,
+                                                                     uint32_t max_loop_iters) {
   auto sites = enumerate_indirect_sites(mod.module(), mod.arch(), overlay, max_targets, timeout_ms, max_loop_iters);
   std::vector<IndirectTargetSet> out;
   out.reserve(sites.size());

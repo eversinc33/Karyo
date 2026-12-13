@@ -106,7 +106,7 @@ ConcolicReport ExplorerSession::run(std::shared_ptr<ConcolicSession> self_sess) 
   auto* iptr_ty = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
   auto* i8_ty = llvm::Type::getInt8Ty(*ctx_);
 
-  // Build standard Karyo ABI signature so PEPatcher & Z3Engine & verify_by_emulation work seamlessly
+  // Build standard Karyo ABI signature so PEPatcher & SmtEngine & verify_by_emulation work seamlessly
   llvm::FunctionType* fty = nullptr;
   if (arch_ == Arch::X86_64) {
     fty = llvm::FunctionType::get(iptr_ty, {iptr_ty, iptr_ty, iptr_ty, iptr_ty}, false);

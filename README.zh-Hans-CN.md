@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/API-python-blue" alt="Python">
 </p>
 
-**Karyo** 是一个 **Agent-First（智能体优先）** 的反虚拟化、反混淆与二进制提升（Binary Lifting）框架，集成了 LLVM、SLEIGH、Z3、CoBRA 和 Unicorn，面向 Windows x86（32 位与 64 位）PE 文件。将机器码提升至中间表示（IR）能让你与所对抗的混淆器站在同一抽象层级上，而 Karyo 的设计目标正是让这一过程尽可能低摩擦、高可控。
+**Karyo** 是一个 **Agent-First（智能体优先）** 的反虚拟化、反混淆与二进制提升（Binary Lifting）框架，集成了 LLVM、SLEIGH、Bitwuzla、CoBRA 和 Unicorn，面向 Windows x86（32 位与 64 位）PE 文件。将机器码提升至中间表示（IR）能让你与所对抗的混淆器站在同一抽象层级上，而 Karyo 的设计目标正是让这一过程尽可能低摩擦、高可控。
 
 ### 特性与架构
 
@@ -26,14 +26,14 @@ Karyo 将反混淆建模为一条可编程的提升流水线（x86 -> SLEIGH -> 
 - **VPC 感知的混合符号执行器（Concolic Explorer）：** 通过可配置的 `NodeKey` 探索虚拟化或混淆函数，将 VM Handler 展开并提升为扁平化的 LLVM IR。
 - **反混淆 Pass 与 CoBRA MBA 化简：** 内置多种常用反混淆 Pass，并集成 Trail of Bits 的 `CoBRA` MBA（混合布尔算术）化简器。
 - **丰富的二进制操作原语：** 便于编写简洁的反混淆 Pass 以及对目标二进制进行打补丁操作。
-- **形式化与差分验证（`Z3` + `Unicorn`）：** 通过 `z3.verify_equiv`（`QF_BV` + `Array` + `UF`）证明 IR 等价性，并通过 Unicorn 并行模拟执行（`verify_by_emulation`）与原始二进制进行对照验证。
+- **形式化与差分验证（`Bitwuzla` + `Unicorn`）：** 通过 `smt.verify_equiv`（`QF_BV` + `Array` + `UF`）证明 IR 等价性，并通过 Unicorn 并行模拟执行（`verify_by_emulation`）与原始二进制进行对照验证。
 - **bin2bin 重编译与回写：** 将优化后的 LLVM IR 编译为 Windows COFF 目标文件，将反混淆后的代码原地回写（或写入新增节区）并自动修正重定位。
 
 ### 快速开始
 
 #### 1. 构建 Docker 镜像
 
-Karyo 将 LLVM 19、LIEF、Zydis、Unicorn、Z3、SLEIGH 和 CoBRA 全部打包进单一 Docker 镜像中，避免宿主机环境依赖问题：
+Karyo 将 LLVM 19、LIEF、Zydis、Unicorn、Bitwuzla、SLEIGH 和 CoBRA 全部打包进单一 Docker 镜像中，避免宿主机环境依赖问题：
 
 ```bash
 git clone https://github.com/eversinc33/Karyo.git
@@ -80,4 +80,4 @@ Skill 文档包含了供智能体使用 **Karyo** 的完整说明（包括如何
 - [`third_party/sleigh/`](third_party/sleigh/)（Ghidra SLEIGH）— **Apache License 2.0**（[`LICENSE`](third_party/sleigh/LICENSE)）
 - [`third_party/cobra/`](third_party/cobra/)（Trail of Bits CoBRA）— **Apache License 2.0**（[`LICENSE`](third_party/cobra/LICENSE)）
 
-构建时链接的外部系统依赖包括：LLVM 19（Apache-2.0 with LLVM Exception）、LIEF（Apache-2.0）、Zydis（MIT）、Z3（MIT）、SQLite3（Public Domain）、zstd（BSD-3-Clause）、nanobind（BSD-3-Clause）以及 Unicorn Engine（**GPL-2.0-only**）。Karyo 仅以源代码形式分发（请通过 `Dockerfile` 或 CMake 在本地构建），不提供预编译二进制文件或镜像。
+构建时链接的外部系统依赖包括：LLVM 19（Apache-2.0 with LLVM Exception）、LIEF（Apache-2.0）、Zydis（MIT）、Bitwuzla（MIT）、SQLite3（Public Domain）、zstd（BSD-3-Clause）、nanobind（BSD-3-Clause）以及 Unicorn Engine（**GPL-2.0-only**）。Karyo 仅以源代码形式分发（请通过 `Dockerfile` 或 CMake 在本地构建），不提供预编译二进制文件或镜像。

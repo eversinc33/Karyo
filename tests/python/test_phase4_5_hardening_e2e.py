@@ -30,8 +30,8 @@ def test_obfuscated_djb2_with_data_global_and_indirect_branch_verify_by_emulatio
     """Tests:
     - `.data` global `5381` at `0x140003000` (proving relocated-PE in-memory linking preserves globals!)
     - Remus-style `.data` 2-entry indirect branch `setnz al; lea r10, [0x140003010]; jmp [r10 + rax*8]`
-      automatically recovered via `SelectInst` Z3 constant-table resolution!
-    - Sound `Z3OpaquePred` on a multi-iteration `djb2` string loop (>15 iterations on `"RtlAllocateHeap"`)!
+      automatically recovered via `SelectInst` SMT constant-table resolution!
+    - Sound `SmtOpaquePred` on a multi-iteration `djb2` string loop (>15 iterations on `"RtlAllocateHeap"`)!
     - `exp.verify_by_emulation(fn, inputs=[InputCase(args=["RtlAllocateHeap"]), ...])`!
     """
     # Assemble obfuscated x64 djb2(const char* rcx):
@@ -105,7 +105,7 @@ def test_obfuscated_djb2_with_data_global_and_indirect_branch_verify_by_emulatio
     with proj.experiment("deobf_djb2") as exp:
         ov = fn.overlay.clone()
         assert ov.mark_const(0x140003010, 16)
-        res = fn.resolve_indirect_jumps(overlay=ov, opt_pipeline=passes.DEOBF_Z3_PIPELINE)
+        res = fn.resolve_indirect_jumps(overlay=ov, opt_pipeline=passes.DEOBF_SMT_PIPELINE)
         assert len(res.cfg.blocks) == 4
         assert len(res.cfg.unresolved_indirect_blocks) == 0
         ok, err = res.ir.verify()
@@ -208,7 +208,7 @@ def test_lumma_style_opt_block_cff_opaque_and_6th_stack_arg(tmp_path: Path) -> N
     fn = proj.func(0x140001000)
 
     with proj.experiment("deobf_lumma_pattern") as exp:
-        ir = fn.lift(opt_pipeline=passes.DEOBF_Z3_PIPELINE)
+        ir = fn.lift(opt_pipeline=passes.DEOBF_SMT_PIPELINE)
         ok, err = ir.verify()
         assert ok, err
         # Completely unflattened & opaque-eliminated into 1 single basic block!

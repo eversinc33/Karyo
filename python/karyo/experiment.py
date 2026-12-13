@@ -1,4 +1,4 @@
-"""Transactional experiment sessions with optional Z3 proof gates."""
+"""Transactional experiment sessions with optional SMT proof gates."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Dict, Literal, Optional, Sequence, Union
 if TYPE_CHECKING:
     from .project import Project
 
-from . import z3 as _z3_mod
+from . import smt as _smt_mod
 from .function import Function
 from .ir import LiftedIR
 from .overlay import OverlayMap
@@ -45,12 +45,12 @@ class Experiment:
         fuzz_rounds: int = 64,
         timeout_ms: int = 5000,
         max_loop_iters: int = 4,
-    ) -> _z3_mod.EquivProof:
+    ) -> _smt_mod.EquivProof:
         """Proves equivalence between experiment base commit IR and staged IR (or two LiftedIRs)."""
         if isinstance(fn_or_ir_a, LiftedIR):
             if ir_b is None:
                 raise ValueError("ir_b is required when first argument is a LiftedIR")
-            return _z3_mod.verify_equiv(
+            return _smt_mod.verify_equiv(
                 fn_or_ir_a,
                 ir_b,
                 overlay=overlay,
@@ -66,7 +66,7 @@ class Experiment:
         if cand_ir is None:
             raise RuntimeError(f"No candidate IR staged for {hex(fn.va)}")
         ov = overlay if overlay is not None else fn.overlay
-        return _z3_mod.verify_equiv(
+        return _smt_mod.verify_equiv(
             base_ir,
             cand_ir,
             overlay=ov,

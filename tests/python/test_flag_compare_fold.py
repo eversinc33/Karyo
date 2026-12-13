@@ -145,8 +145,8 @@ def test_signed_condition_forms_i8():
     combined by xor, icmp ne or icmp eq. Each is `x <s k` or `x >=s k`, and must be folded to it."""
     ks = sorted({MIN, MIN + 1, -2, -1, 0, 1, 2, MAX - 1, MAX} | set(random.Random(3).sample(range(MIN, MAX + 1), 30)))
     for k in ks:
-        sfs = {"sf": (f"  %a1 = icmp slt i8 %y, 0\n", lambda x: s8(x - k) < 0),
-               "not sf": (f"  %a1 = icmp sgt i8 %y, -1\n", lambda x: s8(x - k) >= 0)}
+        sfs = {"sf": ("  %a1 = icmp slt i8 %y, 0\n", lambda x: s8(x - k) < 0),
+               "not sf": ("  %a1 = icmp sgt i8 %y, -1\n", lambda x: s8(x - k) >= 0)}
         ofs = {"intrinsic": ("  %o = call {i8, i1} @llvm.ssub.with.overflow.i8(i8 %x, i8 " + str(k) + ")\n"
                              "  %a2 = extractvalue {i8, i1} %o, 1\n", lambda x: overflow("ssub", x, k))}
         if k > 0:

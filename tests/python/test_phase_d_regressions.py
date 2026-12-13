@@ -1,4 +1,4 @@
-"""Regression tests: Z3Engine, CoBRA, and MicroEmulator verification soundness."""
+"""Regression tests: SmtEngine, CoBRA, and MicroEmulator verification soundness."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 import karyo
 
 
-def test_z3_verify_equiv_catches_deleted_ram_store() -> None:
+def test_smt_verify_equiv_catches_deleted_ram_store() -> None:
     """Deleting a store to addrspace(1) RAM must NEVER prove equivalent."""
     ir_a = karyo.module_from_ir(
         """
@@ -31,12 +31,12 @@ entry:
         arch="x86_64",
         entry_va=0x140001000,
     )
-    proof = karyo.z3.verify_equiv(ir_a, ir_b, fuzz_rounds=0)
+    proof = karyo.smt.verify_equiv(ir_a, ir_b, fuzz_rounds=0)
     assert not proof.equivalent
     assert proof.status != "proven"
 
 
-def test_z3_verify_equiv_rejects_deleted_impure_call() -> None:
+def test_smt_verify_equiv_rejects_deleted_impure_call() -> None:
     """Deleting an impure void call must fail closed (Unknown), never Proven."""
     ir_a = karyo.module_from_ir(
         """
@@ -60,12 +60,12 @@ entry:
         arch="x86_64",
         entry_va=0x140001000,
     )
-    proof = karyo.z3.verify_equiv(ir_a, ir_b, fuzz_rounds=0)
+    proof = karyo.smt.verify_equiv(ir_a, ir_b, fuzz_rounds=0)
     assert not proof.equivalent
     assert proof.status == "unknown"
 
 
-def test_z3_verify_equiv_catches_umul_with_overflow_flag() -> None:
+def test_smt_verify_equiv_catches_umul_with_overflow_flag() -> None:
     """umul.with.overflow flag (idx 1) must be modeled accurately, not hardcoded to 0."""
     ir_a = karyo.module_from_ir(
         """
@@ -91,12 +91,12 @@ entry:
         arch="x86_64",
         entry_va=0x140001000,
     )
-    proof = karyo.z3.verify_equiv(ir_a, ir_b, fuzz_rounds=0)
+    proof = karyo.smt.verify_equiv(ir_a, ir_b, fuzz_rounds=0)
     assert not proof.equivalent
     assert proof.status == "counterexample_found"
 
 
-def test_z3_verify_equiv_does_not_prove_truncated_loops() -> None:
+def test_smt_verify_equiv_does_not_prove_truncated_loops() -> None:
     """Loops exceeding max_loop_iters must return Unknown, never falsely Proven."""
     loop_tpl = """
 define i64 @f(i64 %n) {
@@ -113,12 +113,12 @@ exit:
 """
     ir_a = karyo.module_from_ir(loop_tpl.replace("{RET}", "42"), arch="x86_64", entry_va=0x140001000)
     ir_b = karyo.module_from_ir(loop_tpl.replace("{RET}", "99"), arch="x86_64", entry_va=0x140001000)
-    proof = karyo.z3.verify_equiv(ir_a, ir_b, fuzz_rounds=0)
+    proof = karyo.smt.verify_equiv(ir_a, ir_b, fuzz_rounds=0)
     assert not proof.equivalent
     assert proof.status == "unknown"
 
 
-def test_z3_opaque_pred_does_not_fold_fptosi_vs_bitcast() -> None:
+def test_smt_opaque_pred_does_not_fold_fptosi_vs_bitcast() -> None:
     """fptosi double->i64 and bitcast double->i64 must NOT be treated as identical in eval_cone."""
     ir = karyo.module_from_ir(
         """
@@ -151,7 +151,7 @@ def test_emulator_infinite_loop_max_insns_not_halted_cleanly(tmp_path: Path) -> 
     assert "max_insns" in res.error
 
 
-def test_z3_verify_equiv_models_addrspace0_memset() -> None:
+def test_smt_verify_equiv_models_addrspace0_memset() -> None:
     """llvm.memset on addrspace(0) must overwrite prior stores instead of being silently skipped."""
     ir_a = karyo.module_from_ir(
         """
@@ -188,8 +188,8 @@ entry:
         arch="x86_64",
         entry_va=0x140001000,
     )
-    proof_wrong = karyo.z3.verify_equiv(ir_a, ir_42, fuzz_rounds=0)
+    proof_wrong = karyo.smt.verify_equiv(ir_a, ir_42, fuzz_rounds=0)
     assert not proof_wrong.equivalent
-    proof_right = karyo.z3.verify_equiv(ir_a, ir_0, fuzz_rounds=0)
+    proof_right = karyo.smt.verify_equiv(ir_a, ir_0, fuzz_rounds=0)
     assert proof_right.equivalent
 

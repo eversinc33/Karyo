@@ -7,8 +7,8 @@
 #include "cobra/core/ExprUtils.h"
 #include "cobra/core/SignatureChecker.h"
 #include "cobra/core/Simplifier.h"
-#ifdef COBRA_HAS_Z3
-#include "cobra/verify/Z3Verifier.h"
+#ifdef COBRA_HAS_SMT
+#include "cobra/verify/SmtVerifier.h"
 #endif
 
 #include "llvm/ADT/ArrayRef.h"
@@ -33,7 +33,7 @@
 
 namespace cobra {
 
-uint32_t RunCobraOnFunction(llvm::Function &f, uint32_t max_vars, uint32_t min_ast_size, bool verify_z3,
+uint32_t RunCobraOnFunction(llvm::Function &f, uint32_t max_vars, uint32_t min_ast_size, bool verify_smt,
                             uint32_t total_timeout_ms, uint32_t max_exprs) {
   uint32_t simplified_count = 0;
   uint32_t processed_exprs = 0;
@@ -92,16 +92,16 @@ uint32_t RunCobraOnFunction(llvm::Function &f, uint32_t max_vars, uint32_t min_a
       continue;
     }
 
-#ifdef COBRA_HAS_Z3
-    if (verify_z3) {
+#ifdef COBRA_HAS_SMT
+    if (verify_smt) {
       bool phi_arms_ok = true;
       for (const auto &group : cand.phi_arm_groups) {
         if (group.size() < 2) {
           continue;
         }
         for (size_t k = 1; k < group.size(); ++k) {
-          auto phi_z3 = Z3VerifyExprs(*group[0], *group[k], cand.var_names, cand.bitwidth, check_timeout_ms);
-          if (!phi_z3.equivalent) {
+          auto phi_smt = SmtVerifyExprs(*group[0], *group[k], cand.var_names, cand.bitwidth, check_timeout_ms);
+          if (!phi_smt.equivalent) {
             phi_arms_ok = false;
             break;
           }
@@ -113,18 +113,18 @@ uint32_t RunCobraOnFunction(llvm::Function &f, uint32_t max_vars, uint32_t min_a
       if (!phi_arms_ok) {
         continue;
       }
-      auto z3_simpl = CloneExpr(*result.value().expr);
+      auto smt_simpl = CloneExpr(*result.value().expr);
       if (!var_map.empty()) {
-        RemapVarIndices(*z3_simpl, var_map);
+        RemapVarIndices(*smt_simpl, var_map);
       }
-      auto z3r = Z3VerifyExprs(*cand.expr, *z3_simpl, cand.var_names, cand.bitwidth, check_timeout_ms);
-      if (!z3r.equivalent) {
-        // Fail closed on both counterexample and Z3 timeout when verify_z3 is enabled
+      auto smt_res = SmtVerifyExprs(*cand.expr, *smt_simpl, cand.var_names, cand.bitwidth, check_timeout_ms);
+      if (!smt_res.equivalent) {
+        // Fail closed on both counterexample and Bitwuzla timeout when verify_smt is enabled
         continue;
       }
     }
 #else
-    if (verify_z3) {
+    if (verify_smt) {
       continue;
     }
 #endif
@@ -162,7 +162,7 @@ uint32_t RunCobraOnFunction(llvm::Function &f, uint32_t max_vars, uint32_t min_a
 }
 
 llvm::PreservedAnalyses CobraPass::run(llvm::Function &f, llvm::FunctionAnalysisManager & /*AM*/) {
-  uint32_t n = RunCobraOnFunction(f, max_vars_, min_ast_size_, verify_z3_);
+  uint32_t n = RunCobraOnFunction(f, max_vars_, min_ast_size_, verify_smt_);
   return (n > 0) ? llvm::PreservedAnalyses::none() : llvm::PreservedAnalyses::all();
 }
 

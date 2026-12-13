@@ -9,7 +9,7 @@
 #include <karyo/pe_patcher.hpp>
 #include <karyo/types.hpp>
 #include <karyo/workspace.hpp>
-#include <karyo/z3_engine.hpp>
+#include <karyo/smt_engine.hpp>
 
 #include <memory>
 #include <mutex>
@@ -36,7 +36,7 @@ struct IndirectResolveReport {
   uint32_t iterations = 0;
 };
 
-/// Top-level Karyo Project tying PEImage, Disassembler, LLVMLifter, Z3Engine, and Workspace together.
+/// Top-level Karyo Project tying PEImage, Disassembler, LLVMLifter, SmtEngine, and Workspace together.
 class Project {
  public:
   static std::unique_ptr<Project> create(const std::string& binary_path, const std::string& workspace_dir,
@@ -77,8 +77,8 @@ class Project {
                                               const std::unordered_map<VA, std::vector<VA>>& extra_edges = {},
                                               size_t max_blocks = 4096);
 
-  /// Interleaved CFG <-> LLVM <-> Z3 recovery loop: iteratively lifts `va`, enumerates
-  /// indirect branch targets via Z3 + OverlayMap, expands the CFG, and re-lifts into native
+  /// Interleaved CFG <-> LLVM <-> SMT recovery loop: iteratively lifts `va`, enumerates
+  /// indirect branch targets via Bitwuzla + OverlayMap, expands the CFG, and re-lifts into native
   /// LLVM `SwitchInst`s until fixpoint or `max_iters`.
   IndirectResolveReport resolve_indirect_jumps(VA va, const OverlayMap* overlay = nullptr, const LiftOptions& opts = {},
                                                uint32_t max_iters = 4, uint32_t max_targets = 32);

@@ -56,18 +56,18 @@ CoffPolicy coff_policy(Kind k) {
   return CoffPolicy::None;
 }
 
-Z3Policy z3_policy(Kind k) {
+SmtPolicy smt_policy(Kind k) {
   switch (k) {
     case Kind::None:
-      return Z3Policy::None;
+      return SmtPolicy::None;
     case Kind::JumpIndirect:
-      return Z3Policy::IndirectJump;
+      return SmtPolicy::IndirectJump;
     case Kind::EntryReg:
-      return Z3Policy::PureEntryUF;
+      return SmtPolicy::PureEntryUF;
     case Kind::ClobberReg:
-      return Z3Policy::FreshPerInvocation;
+      return SmtPolicy::FreshPerInvocation;
     case Kind::ClobberRange:
-      return Z3Policy::InvalidateMemory;
+      return SmtPolicy::InvalidateMemory;
     case Kind::Unexplored:
     case Kind::FastFail:
     case Kind::X86Cpuid:
@@ -76,9 +76,9 @@ Z3Policy z3_policy(Kind k) {
     case Kind::X86SysInsn:
     case Kind::X86Userop:
     case Kind::CallIndirect:
-      return Z3Policy::UnsoundSideEffect;
+      return SmtPolicy::UnsoundSideEffect;
   }
-  return Z3Policy::None;
+  return SmtPolicy::None;
 }
 
 bool is_forbidden_in_coff(llvm::StringRef name) {

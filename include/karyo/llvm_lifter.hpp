@@ -137,8 +137,8 @@ class LiftedModule {
   ///   "overlay_fold", "stack_promote", "partial_reg_cleanup",
   ///   "path_specialize<max_hops=N;max_iters=N>", "mba_simplify", "branch_cond_prop",
   ///   "finite_set_prop", "flag_compare_fold",
-  ///   "cobra_mba<verify_z3=0|1;max_vars=N;min_ast_size=N;total_timeout_ms=N;max_exprs=N>",
-  ///   "z3_opaque_pred<timeout_ms=N>", "z3_indirect_br<max_targets=N;timeout_ms=N>",
+  ///   "cobra_mba<verify_smt=0|1;max_vars=N;min_ast_size=N;total_timeout_ms=N;max_exprs=N>",
+  ///   "smt_opaque_pred<timeout_ms=N>", "smt_indirect_br<max_targets=N;timeout_ms=N>",
   ///   "cleanup_split_phis", "forward_alloca_loads", "dead_alloca_stores", "dead_alloca",
   ///   "localize_stack_frame", "scalarize_allocas<max_bytes=N>", "prune_dead_clobber_ranges",
   ///   "prune_covered_switches", "canonicalize_constant_calls", "strip_dead_timing".

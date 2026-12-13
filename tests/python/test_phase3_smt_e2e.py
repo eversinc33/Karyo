@@ -1,4 +1,4 @@
-"""Phase 3 E2E tests: Z3 equivalence proof gate in Experiments, OpaquePredicatePass,
+"""Phase 3 E2E tests: Bitwuzla equivalence proof gate in Experiments, OpaquePredicatePass,
 interleaved indirect-jump CFG recovery, and PE patching of recovered switch tables."""
 
 from __future__ import annotations
@@ -13,9 +13,9 @@ from karyo import passes
 from test_phase2_patching_e2e import build_pe64, emulate_pe64_call
 
 
-def test_experiment_z3_proof_gate_and_verify_equiv(tmp_path: Path) -> None:
+def test_experiment_smt_proof_gate_and_verify_equiv(tmp_path: Path) -> None:
     """Combines OLLVM number-theoretic opaque predicate `((rcx * (rcx + 1)) & 1) != 0`
-    with linear MBA `(rcx ^ rdx) + 2*(rcx & rdx)`, proves bit-exact equivalence via Z3
+    with linear MBA `(rcx ^ rdx) + 2*(rcx & rdx)`, proves bit-exact equivalence via Bitwuzla
     across saved commits, patches PE, and executes under Unicorn."""
     # 0x140001000:
     #   lea rax, [rcx + 1]        (48 8d 41 01)
@@ -62,26 +62,26 @@ def test_experiment_z3_proof_gate_and_verify_equiv(tmp_path: Path) -> None:
         assert base_ir.metrics.block_count >= 3
         base_commit = exp.commit("Baseline with opaque predicate + MBA")
 
-    # Deobfuscate with Z3OpaquePred + MBASimplify and gate commit on Z3 equivalence proof!
-    with proj.experiment("z3_deobf") as exp:
-        clean_ir = fn.lift(opt_pipeline=passes.DEOBF_Z3_PIPELINE)
+    # Deobfuscate with SmtOpaquePred + MBASimplify and gate commit on Bitwuzla equivalence proof!
+    with proj.experiment("smt_deobf") as exp:
+        clean_ir = fn.lift(opt_pipeline=passes.DEOBF_SMT_PIPELINE)
         assert clean_ir.metrics.block_count == 1
         assert clean_ir.metrics.insn_count == 2  # literally `add i64 %rdx, %rcx` + `ret`!
         assert "xor" not in clean_ir.text
 
         proof = exp.verify_equiv(fn)
         assert proof.equivalent is True
-        assert proof.status == "z3_proven"
+        assert proof.status == "smt_proven"
         assert proof.fuzz_passed is True
         clean_commit = exp.commit(f"Verified deobfuscation ({proof.status})")
 
-    # Verify Z3 equivalence between baseline commit and clean commit via Python API
+    # Verify Bitwuzla equivalence between baseline commit and clean commit via Python API
     ir_base = fn.load_ir(base_commit)
     ir_clean = fn.load_ir(clean_commit)
     assert ir_base is not None and ir_clean is not None
-    api_proof = karyo.z3.verify_equiv(ir_base, ir_clean, overlay=fn.overlay)
+    api_proof = karyo.smt.verify_equiv(ir_base, ir_clean, overlay=fn.overlay)
     assert api_proof.equivalent is True
-    assert api_proof.status == "z3_proven"
+    assert api_proof.status == "smt_proven"
 
     # Patch PE and verify Unicorn execution
     proj.patch_binary(patched_exe, [fn])
@@ -94,7 +94,7 @@ def test_experiment_z3_proof_gate_and_verify_equiv(tmp_path: Path) -> None:
 
 
 def test_interleaved_indirect_jump_recovery_patch_and_unicorn(tmp_path: Path) -> None:
-    """End-to-end test of interleaved CFG <-> LLVM <-> Z3 indirect jump table recovery,
+    """End-to-end test of interleaved CFG <-> LLVM <-> Bitwuzla indirect jump table recovery,
     recompilation to COFF SwitchInst, PE binary patching, and Unicorn execution!"""
     # 0x140001000:
     #   and ecx, 3                      (83 e1 03)
@@ -133,7 +133,7 @@ def test_interleaved_indirect_jump_recovery_patch_and_unicorn(tmp_path: Path) ->
     assert len(fn.cfg().blocks) == 1
     assert len(fn.cfg().unresolved_indirect_blocks) == 1
 
-    # Interleaved Z3 recovery discovers all 4 cases, lifts into SwitchInst, and optimizes!
+    # Interleaved Bitwuzla recovery discovers all 4 cases, lifts into SwitchInst, and optimizes!
     with proj.experiment("recover_jump_table") as exp:
         res = fn.resolve_indirect_jumps(opt_pipeline=passes.DEOBF_STANDARD_PIPELINE)
         assert len(res.cfg.blocks) == 5
@@ -141,7 +141,7 @@ def test_interleaved_indirect_jump_recovery_patch_and_unicorn(tmp_path: Path) ->
         ok, err = res.ir.verify()
         assert ok, err
         assert "switch" in res.ir.text
-        exp.commit("Recovered 4-way indirect jump table via Z3")
+        exp.commit("Recovered 4-way indirect jump table via Bitwuzla")
 
     proj.patch_binary(patched_exe, [fn])
 

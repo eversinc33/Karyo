@@ -64,7 +64,7 @@ def test_raw_byte_pattern_in_core_is_rejected(tmp_path: Path) -> None:
 
 def test_magic_va_in_core_is_rejected(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _stage(repo, "src/z3_engine.cpp", "  constexpr uint64_t kFoo = 0x140003008ULL;\n")
+    _stage(repo, "src/smt/opaque_predicates.cpp", "  constexpr uint64_t kFoo = 0x140003008ULL;\n")
     result = _check(repo, "diff")
     assert result.returncode == 1
     assert "magic VA / hex constant" in result.stderr
@@ -210,7 +210,7 @@ def test_duplicate_ir_evaluator_switch_rejected(tmp_path: Path) -> None:
     repo2 = _repo(tmp_path / "r2")
     _stage(
         repo2,
-        "src/z3/opaque_predicates.cpp",
+        "src/smt/opaque_predicates.cpp",
         "  switch (opc) {\n"
         "    case llvm::Instruction::Shl: return a;\n"
         "  }\n",
@@ -230,7 +230,7 @@ def test_duplicate_ir_evaluator_switch_rejected(tmp_path: Path) -> None:
     repo4 = _repo(tmp_path / "r4")
     _stage(
         repo4,
-        "src/z3_ir_eval.cpp",
+        "src/smt_ir_eval.cpp",
         "  switch (opc) {\n"
         "    case llvm::Instruction::LShr: return a;\n"
         "  }\n",
@@ -240,7 +240,7 @@ def test_duplicate_ir_evaluator_switch_rejected(tmp_path: Path) -> None:
 
 def test_cross_layer_passes_include_rejected(tmp_path: Path) -> None:
     for idx, rel in enumerate([
-        "src/z3/translator.cpp",
+        "src/smt/translator.cpp",
         "src/concolic/state.cpp",
         "src/finite_domain.cpp",
     ]):
@@ -254,7 +254,7 @@ def test_cross_layer_passes_include_rejected(tmp_path: Path) -> None:
 
 def test_upward_include_in_ir_analysis_rejected(tmp_path: Path) -> None:
     for idx, (rel, inc) in enumerate([
-        ("src/ir_semantics.cpp", "<karyo/z3_engine.hpp>"),
+        ("src/ir_semantics.cpp", "<karyo/smt_engine.hpp>"),
         ("src/finite_domain.cpp", "<karyo/llvm_passes.hpp>"),
     ]):
         repo = _repo(tmp_path / f"r{idx}")
@@ -264,21 +264,21 @@ def test_upward_include_in_ir_analysis_rejected(tmp_path: Path) -> None:
         assert "forbidden upward include" in res.stderr
 
 
-def test_mutating_z3_engine_signature_rejected(tmp_path: Path) -> None:
+def test_mutating_smt_engine_signature_rejected(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _stage(
         repo,
-        "include/karyo/z3_engine.hpp",
+        "include/karyo/smt_engine.hpp",
         "  static uint32_t fold_opaque_predicates(llvm::Module& mod, Arch arch);\n",
     )
     res = _check(repo, "diff")
     assert res.returncode == 1
-    assert "Z3Engine must remain read-only" in res.stderr
+    assert "SmtEngine must remain read-only" in res.stderr
 
     repo2 = _repo(tmp_path / "r2")
     _stage(
         repo2,
-        "include/karyo/z3_engine.hpp",
+        "include/karyo/smt_engine.hpp",
         "  static uint32_t find_opaque_predicates(const llvm::Module& mod, Arch arch);\n",
     )
     assert _check(repo2, "diff").returncode == 0
@@ -334,12 +334,12 @@ def test_karyo_allow_ratchet_and_cmake_dag_check_tree(tmp_path: Path) -> None:
 
     repo2 = _repo(tmp_path / "r2")
     (repo2 / "CMakeLists.txt").write_text(
-        "add_library(karyo_z3 STATIC src/z3/a.cpp)\n"
-        "target_link_libraries(karyo_z3 PUBLIC karyo_ir_analysis karyo_passes)\n"
+        "add_library(karyo_smt STATIC src/smt/a.cpp)\n"
+        "target_link_libraries(karyo_smt PUBLIC karyo_ir_analysis karyo_passes)\n"
     )
     res2 = _check(repo2, "check-tree", str(repo2))
     assert res2.returncode == 1
-    assert "karyo_z3 must not link higher-layer target karyo_passes" in res2.stderr
+    assert "karyo_smt must not link higher-layer target karyo_passes" in res2.stderr
 
 
 def test_live_repo_passes_karyo_guard_check_tree() -> None:
@@ -348,7 +348,7 @@ def test_live_repo_passes_karyo_guard_check_tree() -> None:
     assert res.returncode == 0, res.stderr
 
 
-def test_mutating_z3_engine_signature_mixed_and_pointer_rejected(tmp_path: Path) -> None:
+def test_mutating_smt_engine_signature_mixed_and_pointer_rejected(tmp_path: Path) -> None:
     bad_sigs = [
         "  static void f(const llvm::Module& a, llvm::Module& b);\n",
         "  static void f(llvm::Module* m);  // KARYO-ALLOW: bypass\n",
@@ -356,10 +356,10 @@ def test_mutating_z3_engine_signature_mixed_and_pointer_rejected(tmp_path: Path)
     ]
     for idx, sig in enumerate(bad_sigs):
         repo = _repo(tmp_path / f"bad{idx}")
-        _stage(repo, "include/karyo/z3_engine.hpp", sig)
+        _stage(repo, "include/karyo/smt_engine.hpp", sig)
         res = _check(repo, "diff")
         assert res.returncode == 1, sig
-        assert "Z3Engine must remain read-only" in res.stderr
+        assert "SmtEngine must remain read-only" in res.stderr
 
     good_sigs = [
         "  static void f(const llvm::Module& a, const llvm::Module* b);\n",
@@ -367,7 +367,7 @@ def test_mutating_z3_engine_signature_mixed_and_pointer_rejected(tmp_path: Path)
     ]
     for idx, sig in enumerate(good_sigs):
         repo = _repo(tmp_path / f"good{idx}")
-        _stage(repo, "include/karyo/z3_engine.hpp", sig)
+        _stage(repo, "include/karyo/smt_engine.hpp", sig)
         res = _check(repo, "diff")
         assert res.returncode == 0, res.stderr
 
@@ -399,14 +399,14 @@ def test_cmake_dag_genex_transitive_leaf_and_cycle_rejected(tmp_path: Path) -> N
     bad_cmakes = [
         (
             "genex",
-            "target_link_libraries(karyo_z3 PUBLIC karyo_ir_analysis $<LINK_ONLY:karyo_passes>)\n",
-            "karyo_z3 must not link higher-layer target karyo_passes",
+            "target_link_libraries(karyo_smt PUBLIC karyo_ir_analysis $<LINK_ONLY:karyo_passes>)\n",
+            "karyo_smt must not link higher-layer target karyo_passes",
         ),
         (
             "transitive",
-            "target_link_libraries(karyo_z3 PUBLIC karyo_helper)\n"
+            "target_link_libraries(karyo_smt PUBLIC karyo_helper)\n"
             "target_link_libraries(karyo_helper PUBLIC karyo_passes)\n",
-            "karyo_z3 must not link higher-layer target karyo_passes",
+            "karyo_smt must not link higher-layer target karyo_passes",
         ),
         (
             "leaf",
@@ -440,19 +440,19 @@ def test_live_repo_archives_have_zero_upward_symbol_deps() -> None:
     allowed_deps = {
         "karyo_base": set(),
         "karyo_ir_analysis": {"karyo_base"},
-        "karyo_z3": {"karyo_ir_analysis", "karyo_base"},
+        "karyo_smt": {"karyo_ir_analysis", "karyo_base"},
         "karyo_emulator": {"karyo_base"},
         "karyo_patcher": {"karyo_base"},
         "karyo_workspace": {"karyo_base"},
-        "karyo_passes": {"karyo_z3", "karyo_ir_analysis", "karyo_base"},
-        "karyo_concolic": {"karyo_passes", "karyo_z3", "karyo_ir_analysis", "karyo_emulator", "karyo_base"},
+        "karyo_passes": {"karyo_smt", "karyo_ir_analysis", "karyo_base"},
+        "karyo_concolic": {"karyo_passes", "karyo_smt", "karyo_ir_analysis", "karyo_emulator", "karyo_base"},
         "karyo_project": {
             "karyo_concolic",
             "karyo_patcher",
             "karyo_emulator",
             "karyo_workspace",
             "karyo_passes",
-            "karyo_z3",
+            "karyo_smt",
             "karyo_ir_analysis",
             "karyo_base",
         },
@@ -484,20 +484,20 @@ def test_check_tree_rejects_promoted_structural_violations(tmp_path: Path) -> No
     cases = [
         (
             "dup_eval_switch",
-            "src/z3/foo.cpp",
+            "src/smt/foo.cpp",
             "void f(unsigned opc) { switch (opc) { case llvm::Instruction::SDiv: break; } }\n",
             "duplicate LLVM IR op evaluator switch",
         ),
         (
             "cross_layer_include",
-            "src/z3/foo.cpp",
+            "src/smt/foo.cpp",
             '#include "../passes/cfg_rewrite.hpp"\n',
             "forbidden cross-layer include from src/passes/",
         ),
         (
             "upward_ir_analysis_include",
             "src/ir_semantics.cpp",
-            "#include <karyo/z3_engine.hpp>\n",
+            "#include <karyo/smt_engine.hpp>\n",
             "forbidden upward include in read-only IR analysis layer",
         ),
         (
@@ -507,14 +507,14 @@ def test_check_tree_rejects_promoted_structural_violations(tmp_path: Path) -> No
             "silent UndefValue fabrication in CFG/PHI rewriter",
         ),
         (
-            "mutating_z3_engine_header",
-            "include/karyo/z3_engine.hpp",
-            "namespace karyo { struct Z3Engine { static void bad(llvm::Module& m); }; }\n",
-            "Z3Engine must remain read-only",
+            "mutating_smt_engine_header",
+            "include/karyo/smt_engine.hpp",
+            "namespace karyo { struct SmtEngine { static void bad(llvm::Module& m); }; }\n",
+            "SmtEngine must remain read-only",
         ),
         (
             "sub_name_scraping",
-            "src/z3/foo.cpp",
+            "src/smt/foo.cpp",
             'bool is_sub(const llvm::Function* F) { return F->getName().starts_with("sub_"); }\n',
             "block/function name scraping",
         ),

@@ -5,7 +5,7 @@
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/func_summary.hpp>
 #include <karyo/iat_binding.hpp>
-#include <karyo/z3_engine.hpp>
+#include <karyo/smt_engine.hpp>
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>

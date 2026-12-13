@@ -31,5 +31,6 @@ examples/vm-eac/
 build-asan/
 work/
 corpus-exe/
+.deps/
 *.dll
 examples/**/*.json

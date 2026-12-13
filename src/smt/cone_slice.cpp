@@ -1,7 +1,7 @@
-#include "z3_internal.hpp"
+#include "smt_internal.hpp"
 
 #include <karyo/ir_semantics.hpp>
-#include <karyo/z3_ir_eval.hpp>
+#include <karyo/smt_ir_eval.hpp>
 
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
@@ -12,27 +12,27 @@
 #include <algorithm>
 #include <vector>
 
-namespace karyo::z3_detail {
+namespace karyo::smt_detail {
 
-std::optional<z3::expr> z3_eval_gep(const llvm::GEPOperator* gep, const llvm::DataLayout& dl, z3::context& ctx,
-                                    uint32_t ptr_bits, const std::function<z3::expr(const llvm::Value*)>& eval_op,
-                                    std::string* err_out) {
+std::optional<smt::Expr> smt_eval_gep(const llvm::GEPOperator* gep, const llvm::DataLayout& dl, smt::Context& ctx,
+                                      uint32_t ptr_bits, const std::function<smt::Expr(const llvm::Value*)>& eval_op,
+                                      std::string* err_out) {
   if (!gep || gep->getType()->isVectorTy() || gep->getSourceElementType()->isScalableTy()) {
-    if (err_out) *err_out = "Vector or scalable GEP not supported in Z3";
+    if (err_out) *err_out = "Vector or scalable GEP not supported in Bitwuzla";
     return std::nullopt;
   }
-  z3::expr base = eval_op(gep->getPointerOperand());
+  smt::Expr base = eval_op(gep->getPointerOperand());
   llvm::APInt const_off = ir::gep_offset_apint(dl, gep);
   if (gep->accumulateConstantOffset(dl, const_off)) {
-    return (base + z3_bv_from_apint(ctx, const_off.sextOrTrunc(ptr_bits))).simplify();
+    return (base + smt_bv_from_apint(ctx, const_off.sextOrTrunc(ptr_bits))).simplify();
   }
 
-  z3::expr acc = base;
+  smt::Expr acc = base;
   llvm::Type* cur_ty = gep->getSourceElementType();
   for (unsigned op_i = 1; op_i < gep->getNumOperands(); ++op_i) {
-    z3::expr idx = eval_op(gep->getOperand(op_i));
-    unsigned ibw = idx.get_sort().bv_size();
-    if (ibw < ptr_bits) idx = z3::sext(idx, ptr_bits - ibw);
+    smt::Expr idx = eval_op(gep->getOperand(op_i));
+    unsigned ibw = idx.bw();
+    if (ibw < ptr_bits) idx = smt::sext(idx, ptr_bits - ibw);
     if (ibw > ptr_bits) idx = idx.extract(ptr_bits - 1, 0);
     if (op_i == 1) {
       uint64_t elem_sz = dl.getTypeAllocSize(cur_ty);
@@ -69,7 +69,7 @@ std::optional<z3::expr> z3_eval_gep(const llvm::GEPOperator* gep, const llvm::Da
   return acc.simplify();
 }
 
-ConeOfInfluenceBuilder::ConeOfInfluenceBuilder(z3::context& ctx, const llvm::Function& F, Arch arch,
+ConeOfInfluenceBuilder::ConeOfInfluenceBuilder(smt::Context& ctx, const llvm::Function& F, Arch arch,
                                                const llvm::DominatorTree& DT,
                                                const ir::TargetWriteSummary& target_writes, const OverlayMap* overlay,
                                                uint32_t max_loop_iters)
@@ -84,17 +84,17 @@ ConeOfInfluenceBuilder::ConeOfInfluenceBuilder(z3::context& ctx, const llvm::Fun
       active_reach_(ctx.bool_val(true)),
       cone_ub_(ctx.bool_val(false)) {}
 
-z3::expr ConeOfInfluenceBuilder::get_leaf_bv(const llvm::Value* v, unsigned bw) {
+smt::Expr ConeOfInfluenceBuilder::get_leaf_bv(const llvm::Value* v, unsigned bw) {
   auto it = sym_leaves_.find(v);
   if (it != sym_leaves_.end()) return it->second;
   std::string nm = "coi_leaf_" + std::to_string(next_sym_id_++);
-  z3::expr e = ctx_.bv_const(nm.c_str(), bw);
+  smt::Expr e = ctx_.bv_const(nm, bw);
   sym_leaves_.emplace(v, e);
   return e;
 }
 
 unsigned ConeOfInfluenceBuilder::cone_type_bw(const llvm::Type* ty) {
-  if (auto bw = z3_fixed_type_bits(ty, ptr_bits_)) return *bw;
+  if (auto bw = smt_fixed_type_bits(ty, ptr_bits_)) return *bw;
   saw_poison_ = true;
   return ptr_bits_;
 }
@@ -103,8 +103,8 @@ bool ConeOfInfluenceBuilder::deadline_expired() const {
   return deadline_.has_value() && std::chrono::steady_clock::now() >= *deadline_;
 }
 
-std::optional<z3::expr> ConeOfInfluenceBuilder::try_resolve_guarded_const_load(const llvm::LoadInst* li, unsigned v_bw,
-                                                                               int depth) {
+std::optional<smt::Expr> ConeOfInfluenceBuilder::try_resolve_guarded_const_load(const llvm::LoadInst* li, unsigned v_bw,
+                                                                                int depth) {
   if (!overlay_ || !resolve_guarded_const_loads_ || load_resolve_depth_ >= 2 || max_load_addrs_ == 0) {
     return std::nullopt;
   }
@@ -115,19 +115,18 @@ std::optional<z3::expr> ConeOfInfluenceBuilder::try_resolve_guarded_const_load(c
 
   const uint64_t load_bytes = v_bw / 8;
   ++load_resolve_depth_;
-  z3::expr ptr_e = eval_cone(li->getPointerOperand(), depth + 1).simplify();
+  smt::Expr ptr_e = eval_cone(li->getPointerOperand(), depth + 1).simplify();
   --load_resolve_depth_;
 
   if (saw_poison_ || timed_out_) return std::nullopt;
-  if (ptr_e.get_sort().bv_size() != ptr_bits_) {
-    unsigned pbw = ptr_e.get_sort().bv_size();
-    ptr_e = (pbw < ptr_bits_) ? z3::zext(ptr_e, ptr_bits_ - pbw) : ptr_e.extract(ptr_bits_ - 1, 0);
+  if (ptr_e.bw() != ptr_bits_) {
+    unsigned pbw = ptr_e.bw();
+    ptr_e = (pbw < ptr_bits_) ? smt::zext(ptr_e, ptr_bits_ - pbw) : ptr_e.extract(ptr_bits_ - 1, 0);
   }
 
-  uint64_t single_va = 0;
-  if (ptr_e.is_numeral_u64(single_va)) {
-    if (!target_writes_.may_alias_any(single_va, load_bytes)) {
-      if (auto cval = overlay_->read_const_uint(single_va, load_bytes)) {
+  if (const std::optional<uint64_t> single_va = ptr_e.as_u64()) {
+    if (!target_writes_.may_alias_any(*single_va, load_bytes)) {
+      if (auto cval = overlay_->read_const_uint(*single_va, load_bytes)) {
         return ctx_.bv_val(*cval, v_bw);
       }
     }
@@ -135,13 +134,13 @@ std::optional<z3::expr> ConeOfInfluenceBuilder::try_resolve_guarded_const_load(c
   }
 
   // Build current reachability constraint (dominating guards + any PHI invariants discovered so far).
-  z3::expr cur_reach = active_reach_;
+  smt::Expr cur_reach = active_reach_;
   for (const auto& inv : phi_invariants_) {
     cur_reach = cur_reach && inv;
   }
   cur_reach = cur_reach.simplify();
 
-  z3::solver s(ctx_);
+  smt::Solver s(ctx_);
   s.add(cur_reach);
   std::vector<std::pair<VA, uint64_t>> entries;
   bool exhausted = false;
@@ -156,47 +155,44 @@ std::optional<z3::expr> ConeOfInfluenceBuilder::try_resolve_guarded_const_load(c
       }
       check_ms = std::min<uint32_t>(rem, 250u);
     }
-    z3::params p(ctx_);
-    p.set("timeout", check_ms);
-    s.set(p);
+    s.set_timeout(check_ms);
 
     auto res = s.check();
-    if (res == z3::unsat) {
+    if (res == smt::Result::UNSAT) {
       exhausted = true;
       break;
     }
-    if (res != z3::sat) {
+    if (res != smt::Result::SAT) {
       return std::nullopt;
     }
     if (k == max_load_addrs_) {
       return std::nullopt;
     }
-    z3::model mdl = s.get_model();
-    z3::expr av = mdl.eval(ptr_e, /*model_completion=*/true);
-    uint64_t addr = 0;
-    if (!av.is_numeral_u64(addr)) return std::nullopt;
-    if (target_writes_.may_alias_any(addr, load_bytes)) return std::nullopt;
-    auto cval = overlay_->read_const_uint(addr, load_bytes);
+    const std::optional<uint64_t> addr = s.value(ptr_e).as_u64();
+    if (!addr) return std::nullopt;
+    if (target_writes_.may_alias_any(*addr, load_bytes)) return std::nullopt;
+    auto cval = overlay_->read_const_uint(*addr, load_bytes);
     if (!cval) return std::nullopt;
-    entries.emplace_back(static_cast<VA>(addr), *cval);
-    s.add(ptr_e != ctx_.bv_val(addr, ptr_bits_));
+    entries.emplace_back(static_cast<VA>(*addr), *cval);
+    s.add(ptr_e != ctx_.bv_val(*addr, ptr_bits_));
   }
 
   if (!exhausted || entries.empty()) {
     return std::nullopt;
   }
 
-  z3::expr tbl_val = ctx_.bv_val(entries.back().second, v_bw);
+  smt::Expr tbl_val = ctx_.bv_val(entries.back().second, v_bw);
   for (int i = static_cast<int>(entries.size()) - 2; i >= 0; --i) {
-    tbl_val = z3::ite(ptr_e == ctx_.bv_val(entries[i].first, ptr_bits_), ctx_.bv_val(entries[i].second, v_bw), tbl_val);
+    tbl_val =
+        smt::ite(ptr_e == ctx_.bv_val(entries[i].first, ptr_bits_), ctx_.bv_val(entries[i].second, v_bw), tbl_val);
   }
   return tbl_val.simplify();
 }
 
-z3::expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
+smt::Expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
   const bool prev_undef = cone_sub_undef_;
   cone_sub_undef_ = false;
-  auto finish = [&](z3::expr result, bool cache) -> z3::expr {
+  auto finish = [&](smt::Expr result, bool cache) -> smt::Expr {
     const bool self_undef = cone_sub_undef_;
     cone_sub_undef_ = prev_undef || self_undef;
     if (cache && !self_undef) {
@@ -210,28 +206,28 @@ z3::expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
     return finish(get_leaf_bv(v, cone_type_bw(v->getType())), /*cache=*/false);
   }
 
-  Z3IREvalContext eval_ctx{
+  SmtIREvalContext eval_ctx{
       ctx_,
       ptr_bits_,
-      /*eval_operand=*/[&](const llvm::Value* op) -> z3::expr { return eval_cone(op, cur_depth_ + 1); },
+      /*eval_operand=*/[&](const llvm::Value* op) -> smt::Expr { return eval_cone(op, cur_depth_ + 1); },
       /*fresh_sym=*/
-      [&](const char* prefix, unsigned bw) -> z3::expr {
+      [&](const char* prefix, unsigned bw) -> smt::Expr {
         if (std::string_view(prefix) == "undef") {
           cone_sub_undef_ = true;
         }
         std::string nm = std::string("coi_") + prefix + "_" + std::to_string(next_sym_id_++);
-        return ctx_.bv_const(nm.c_str(), bw);
+        return ctx_.bv_const(nm, bw);
       },
       /*on_ub=*/
-      [&](const z3::expr& defined, const z3::expr& total_res, unsigned bw) -> z3::expr {
+      [&](const smt::Expr& defined, const smt::Expr& total_res, unsigned bw) -> smt::Expr {
         if (track_ub_) {
-          z3::expr neg_def = (!defined).simplify();
+          smt::Expr neg_def = (!defined).simplify();
           if (!neg_def.is_false()) {
             cone_ub_ = (cone_ub_ || neg_def).simplify();
           }
         }
         std::string nm = "coi_ub_" + std::to_string(next_sym_id_++);
-        return z3::ite(defined, total_res, ctx_.bv_const(nm.c_str(), bw));
+        return smt::ite(defined, total_res, ctx_.bv_const(nm, bw));
       },
       /*on_poison=*/
       [&](const llvm::Value*, const std::string&) { saw_poison_ = true; },
@@ -239,7 +235,7 @@ z3::expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
       [&](const llvm::Value*, const std::string&) { saw_poison_ = true; },
   };
 
-  if (Z3EvalResult pv = z3_eval_pure_value(v, eval_ctx); pv.ok()) {
+  if (SmtEvalResult pv = smt_eval_pure_value(v, eval_ctx); pv.ok()) {
     return finish(*pv.expr, /*cache=*/false);
   }
 
@@ -257,7 +253,7 @@ z3::expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
     int prev_depth = cur_depth_;
     cur_depth_ = depth;
     auto gep_res =
-        z3_eval_gep(gep, dl, ctx_, ptr_bits_, [&](const llvm::Value* op) { return eval_cone(op, cur_depth_ + 1); });
+        smt_eval_gep(gep, dl, ctx_, ptr_bits_, [&](const llvm::Value* op) { return eval_cone(op, cur_depth_ + 1); });
     cur_depth_ = prev_depth;
     if (gep_res) {
       return finish(*gep_res, /*cache=*/true);
@@ -266,7 +262,7 @@ z3::expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
   }
 
   if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
-    z3::expr leaf = get_leaf_bv(phi, v_bw);
+    smt::Expr leaf = get_leaf_bv(phi, v_bw);
     if (phi->getType()->isIntegerTy() && v_bw <= 64 && phi->getNumIncomingValues() > 0 &&
         phi->getNumIncomingValues() <= 16 && constrained_phis_.insert(phi).second) {
       constexpr size_t kMaxPhiConstSet = 16;
@@ -437,9 +433,9 @@ z3::expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
       }
 
       if (closed && !const_set.empty()) {
-        z3::expr disj = (leaf == z3_bv_from_apint(ctx_, const_set[0]));
+        smt::Expr disj = (leaf == smt_bv_from_apint(ctx_, const_set[0]));
         for (size_t i = 1; i < const_set.size(); ++i) {
-          disj = disj || (leaf == z3_bv_from_apint(ctx_, const_set[i]));
+          disj = disj || (leaf == smt_bv_from_apint(ctx_, const_set[i]));
         }
         phi_invariants_.push_back(disj.simplify());
       }
@@ -467,7 +463,7 @@ z3::expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
   if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
     int prev_depth = cur_depth_;
     cur_depth_ = depth;
-    Z3EvalResult pure_res = z3_eval_pure_instruction(inst, eval_ctx);
+    SmtEvalResult pure_res = smt_eval_pure_instruction(inst, eval_ctx);
     cur_depth_ = prev_depth;
     if (pure_res.ok()) {
       if (llvm::isa<llvm::FreezeInst>(inst)) {
@@ -480,8 +476,8 @@ z3::expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
   return finish(get_leaf_bv(v, v_bw), /*cache=*/true);
 }
 
-z3::expr ConeOfInfluenceBuilder::collect_dominating_guards(const llvm::BasicBlock& site_bb) {
-  z3::expr reach = ctx_.bool_val(true);
+smt::Expr ConeOfInfluenceBuilder::collect_dominating_guards(const llvm::BasicBlock& site_bb) {
+  smt::Expr reach = ctx_.bool_val(true);
   const llvm::DomTreeNode* node = DT_.getNode(&site_bb);
   for (int hop = 0; hop < 16 && node && node->getIDom(); ++hop) {
     if (deadline_expired()) {
@@ -490,16 +486,16 @@ z3::expr ConeOfInfluenceBuilder::collect_dominating_guards(const llvm::BasicBloc
     }
     const llvm::BasicBlock* dom_bb = node->getIDom()->getBlock();
 
-    auto try_add_guard_expr = [&](const llvm::Value* cond_val, const std::function<z3::expr(const z3::expr&)>& mk) {
+    auto try_add_guard_expr = [&](const llvm::Value* cond_val, const std::function<smt::Expr(const smt::Expr&)>& mk) {
       const size_t saved_inv_sz = phi_invariants_.size();
       auto saved_constrained = constrained_phis_;
-      const z3::expr saved_cone_ub = cone_ub_;
+      const smt::Expr saved_cone_ub = cone_ub_;
       cone_ub_ = ctx_.bool_val(false);
       track_ub_ = true;
       saw_poison_ = false;
-      z3::expr dcond = eval_cone(cond_val, 0);
+      smt::Expr dcond = eval_cone(cond_val, 0);
       track_ub_ = false;
-      z3::expr guard_ub = cone_ub_.simplify();
+      smt::Expr guard_ub = cone_ub_.simplify();
       cone_ub_ = saved_cone_ub;
       if (!saw_poison_ && !timed_out_ && guard_ub.is_false()) {
         reach = reach && mk(dcond);
@@ -518,7 +514,7 @@ z3::expr ConeOfInfluenceBuilder::collect_dominating_guards(const llvm::BasicBloc
             !take_true_edge && DT_.dominates(llvm::BasicBlockEdge(dom_bb, dbr->getSuccessor(1)), &site_bb);
         if (take_true_edge || take_false_edge) {
           try_add_guard_expr(dbr->getCondition(),
-                             [&](const z3::expr& c) { return c == ctx_.bv_val(take_true_edge ? 1u : 0u, 1); });
+                             [&](const smt::Expr& c) { return c == ctx_.bv_val(take_true_edge ? 1u : 0u, 1); });
         }
       }
     } else if (const auto* dsw = llvm::dyn_cast<llvm::SwitchInst>(dom_bb->getTerminator())) {
@@ -542,7 +538,7 @@ z3::expr ConeOfInfluenceBuilder::collect_dominating_guards(const llvm::BasicBloc
           }
           if (edges_to_succ == 1) {
             try_add_guard_expr(dsw->getCondition(),
-                               [&](const z3::expr& c) { return c == z3_bv_from_apint(ctx_, *matched_val); });
+                               [&](const smt::Expr& c) { return c == smt_bv_from_apint(ctx_, *matched_val); });
           }
         } else if (dom_case_hits == 0 && dsw->getNumCases() > 0 && dsw->getNumCases() <= 16 &&
                    DT_.dominates(llvm::BasicBlockEdge(dom_bb, def_dest), &site_bb)) {
@@ -554,10 +550,10 @@ z3::expr ConeOfInfluenceBuilder::collect_dominating_guards(const llvm::BasicBloc
             }
           }
           if (!case_shares_default) {
-            try_add_guard_expr(dsw->getCondition(), [&](const z3::expr& c) {
-              z3::expr conj = ctx_.bool_val(true);
+            try_add_guard_expr(dsw->getCondition(), [&](const smt::Expr& c) {
+              smt::Expr conj = ctx_.bool_val(true);
               for (const auto& cs : dsw->cases()) {
-                conj = conj && (c != z3_bv_from_apint(ctx_, cs.getCaseValue()->getValue()));
+                conj = conj && (c != smt_bv_from_apint(ctx_, cs.getCaseValue()->getValue()));
               }
               return conj;
             });
@@ -588,7 +584,7 @@ ConeSliceResult ConeOfInfluenceBuilder::slice_value_at(const llvm::BasicBlock& s
   max_load_addrs_ = max_load_addrs;
   load_resolve_depth_ = 0;
 
-  z3::expr reach_guards = collect_dominating_guards(site_bb);
+  smt::Expr reach_guards = collect_dominating_guards(site_bb);
   if (timed_out_) {
     res.timed_out = true;
     return res;
@@ -607,7 +603,7 @@ ConeSliceResult ConeOfInfluenceBuilder::slice_value_at(const llvm::BasicBlock& s
   res.timed_out = timed_out_;
   res.ub = cone_ub_.simplify();
 
-  z3::expr full_reach = reach_guards;
+  smt::Expr full_reach = reach_guards;
   for (const auto& inv : phi_invariants_) {
     full_reach = full_reach && inv;
   }
@@ -615,4 +611,4 @@ ConeSliceResult ConeOfInfluenceBuilder::slice_value_at(const llvm::BasicBlock& s
   return res;
 }
 
-}  // namespace karyo::z3_detail
+}  // namespace karyo::smt_detail

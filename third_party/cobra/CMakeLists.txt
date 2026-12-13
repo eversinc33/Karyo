@@ -6,7 +6,7 @@ file(GLOB COBRA_CORE_SOURCES CONFIGURE_DEPENDS
 
 add_library(karyo_cobra STATIC
   ${COBRA_CORE_SOURCES}
-  lib/verify/Z3Verifier.cpp
+  lib/verify/SmtVerifier.cpp
   lib/llvm/MBADetector.cpp
   lib/llvm/IRReconstructor.cpp
   lib/llvm/CobraPass.cpp
@@ -33,14 +33,14 @@ target_include_directories(karyo_cobra
 
 target_compile_definitions(karyo_cobra
   PUBLIC
-    COBRA_HAS_Z3=1
+    COBRA_HAS_SMT=1
   PRIVATE
     ${LLVM_DEFINITIONS}
 )
 
 target_link_libraries(karyo_cobra
   PUBLIC
-    PkgConfig::Z3
+    PkgConfig::BITWUZLA
     ${KARYO_LLVM_LIBS}
 )
 

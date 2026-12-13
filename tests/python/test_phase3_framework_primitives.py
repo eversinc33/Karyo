@@ -208,13 +208,13 @@ else_bb:
 def test_parameterized_pass_specs_and_unknown_param_error() -> None:
     """Parameterized PassSpec tokens work in run_passes and unknown params raise an error."""
     cobra_p = passes.CoBRAMBA(
-        verify_z3=True, max_vars=4, min_ast_size=3, total_timeout_ms=5000, max_exprs=100
+        verify_smt=True, max_vars=4, min_ast_size=3, total_timeout_ms=5000, max_exprs=100
     )
     scal_p = passes.ScalarizeAllocas(max_bytes=64)
     spec_p = passes.PathSpecialize(max_hops=8, max_iters=16)
 
     assert cobra_p.to_pipeline_token() == (
-        "cobra_mba<verify_z3=1;max_vars=4;min_ast_size=3;total_timeout_ms=5000;max_exprs=100>"
+        "cobra_mba<verify_smt=1;max_vars=4;min_ast_size=3;total_timeout_ms=5000;max_exprs=100>"
     )
     assert scal_p.to_pipeline_token() == "scalarize_allocas<max_bytes=64>"
     assert spec_p.to_pipeline_token() == "path_specialize<max_hops=8;max_iters=16>"
@@ -564,13 +564,13 @@ def test_concolic_config_nested_subspecs_and_no_flat_kwargs(tmp_path: Path) -> N
         entry_va=0x140001000,
         memory=ConcolicMemorySpec(writable_image="unknown", symbolic_store_invalidates_writable=True),
         budgets=ConcolicBudgetSpec(max_nodes=500, max_node_revisits=8),
-        indirect=ConcolicIndirectSpec(finite_domain=False, max_rounds=4, use_z3=True, z3_max_blocks=64),
+        indirect=ConcolicIndirectSpec(finite_domain=False, max_rounds=4, use_smt=True, smt_max_blocks=64),
         post_opt=ConcolicPostOptSpec(level="regs_only", run_cobra_mba=False),
     )
     d = cfg.to_dict()
     assert d["memory"]["writable_image_unknown"] is True
     assert d["budgets"]["max_nodes"] == 500
-    assert d["indirect"]["use_z3"] is True
+    assert d["indirect"]["use_smt"] is True
     assert d["post_opt"]["level"] == "regs_only"
 
     for bad_kw in [
@@ -578,7 +578,7 @@ def test_concolic_config_nested_subspecs_and_no_flat_kwargs(tmp_path: Path) -> N
         {"opt_level": "none"},
         {"writable_image": "unknown"},
         {"arenas": []},
-        {"resolve_indirect_z3": True},
+        {"resolve_indirect_smt": True},
     ]:
         with pytest.raises(TypeError):
             ConcolicConfig(**bad_kw)  # type: ignore[arg-type]
@@ -895,7 +895,7 @@ entry:
     cfg = ConcolicConfig(
         entry_va=0x140001000,
         call_boundary=CallBoundarySpec(defer_vas={0x140001040}),
-        indirect=ConcolicIndirectSpec(finite_domain=True, use_z3=True),
+        indirect=ConcolicIndirectSpec(finite_domain=True, use_smt=True),
     )
     assert cfg.to_dict()["call_boundary"]["defer_vas"] == [0x140001040]
     res1 = proj.explore_concolic(cfg)

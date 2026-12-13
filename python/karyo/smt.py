@@ -1,4 +1,4 @@
-"""Z3 equivalence verification & symbolic analysis helpers."""
+"""Bitwuzla equivalence verification & symbolic analysis helpers."""
 
 from __future__ import annotations
 
@@ -22,9 +22,9 @@ def verify_equiv(
     timeout_ms: int = 5000,
     max_loop_iters: int = 4,
 ) -> EquivProof:
-    """Fuzz-then-prove semantic equivalence between two `LiftedIR` modules via Z3."""
+    """Fuzz-then-prove semantic equivalence between two `LiftedIR` modules via Bitwuzla."""
     ov_handle = overlay._handle if overlay is not None else None
-    return _native.z3_verify_equiv(
+    return _native.smt_verify_equiv(
         ir_a._handle,
         ir_b._handle,
         ov_handle,

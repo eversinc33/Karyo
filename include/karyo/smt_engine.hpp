@@ -26,7 +26,7 @@ enum class EquivStatus : uint8_t {
 inline const char* equiv_status_name(EquivStatus s) {
   switch (s) {
     case EquivStatus::Proven:
-      return "z3_proven";
+      return "smt_proven";
     case EquivStatus::CounterexampleFound:
       return "counterexample_found";
     default:
@@ -66,15 +66,15 @@ struct OpaqueBranchDecision {
   bool always_true = false;
 };
 
-/// LLVM IR -> Z3 bitvector/array translator, fuzz-then-prove equivalence verifier,
+/// LLVM IR -> Bitwuzla bitvector/array translator, fuzz-then-prove equivalence verifier,
 /// opaque predicate eliminator, and indirect jump target enumerator.
-class Z3Engine {
+class SmtEngine {
  public:
   /// Proves or refutes semantic equivalence between two lifted LLVM modules
-  /// using fast concrete random/edge-case fuzzing followed by exact Z3 bitvector solving.
+  /// using fast concrete random/edge-case fuzzing followed by exact Bitwuzla bitvector solving.
   static EquivResult verify_equiv(const LiftedModule& mod_a, const LiftedModule& mod_b, const EquivOptions& opts = {});
 
-  /// Queries Z3 on every conditional branch in `mod` under exact path reachability constraints
+  /// Queries Bitwuzla on every conditional branch in `mod` under exact path reachability constraints
   /// and returns provably constant branches (AlwaysTrue / AlwaysFalse) without mutating IR.
   static std::vector<OpaqueBranchDecision> find_opaque_predicates(const llvm::Module& mod, Arch arch,
                                                                   const OverlayMap* overlay = nullptr,
@@ -90,7 +90,7 @@ class Z3Engine {
                                                                       uint32_t max_loop_iters = 4);
 
   /// Enumerates up to `max_targets` feasible target VAs for every `@karyo.jump_indirect`
-  /// call in `mod` using Z3 model enumeration seeded with `OverlayMap` constants.
+  /// call in `mod` using Bitwuzla model enumeration seeded with `OverlayMap` constants.
   static std::vector<IndirectTargetSet> enumerate_indirect_targets(const LiftedModule& mod,
                                                                    const OverlayMap* overlay = nullptr,
                                                                    uint32_t max_targets = 32,

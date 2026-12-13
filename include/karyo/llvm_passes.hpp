@@ -86,14 +86,14 @@ uint32_t propagate_finite_sets(llvm::Module& mod);
 uint32_t fold_flag_compares(llvm::Module& mod);
 
 /// Runs Trail of Bits' CoBRA 36-pass MBA solver across all functions in `mod`.
-uint32_t simplify_mba_cobra(llvm::Module& mod, bool verify_z3 = true, uint32_t max_vars = 16, uint32_t min_ast_size = 3,
-                            uint32_t total_timeout_ms = 0, uint32_t max_exprs = 0);
+uint32_t simplify_mba_cobra(llvm::Module& mod, bool verify_smt = true, uint32_t max_vars = 16,
+                            uint32_t min_ast_size = 3, uint32_t total_timeout_ms = 0, uint32_t max_exprs = 0);
 
-/// Folds provably constant conditional branches into unconditional jumps via Z3.
+/// Folds provably constant conditional branches into unconditional jumps via Bitwuzla.
 uint32_t fold_opaque_predicates(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr,
                                 uint32_t timeout_ms = 1000, uint32_t max_loop_iters = 4);
 
-/// Converts `@karyo.jump_indirect` calls whose enumerated Z3 targets exist in `mod` into `SwitchInst`s.
+/// Converts `@karyo.jump_indirect` calls whose enumerated SMT targets exist in `mod` into `SwitchInst`s.
 uint32_t resolve_indirect_branches(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr,
                                    uint32_t max_targets = 32, uint32_t timeout_ms = 1500);
 
@@ -219,7 +219,7 @@ struct FlagCompareFoldPass : llvm::PassInfoMixin<FlagCompareFoldPass> {
 };
 
 struct CoBRAMBAPass : llvm::PassInfoMixin<CoBRAMBAPass> {
-  bool verify_z3 = true;
+  bool verify_smt = true;
   uint32_t max_vars = 16;
   uint32_t min_ast_size = 3;
   uint32_t total_timeout_ms = 0;
@@ -227,7 +227,7 @@ struct CoBRAMBAPass : llvm::PassInfoMixin<CoBRAMBAPass> {
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&);
 };
 
-struct Z3OpaquePredPass : llvm::PassInfoMixin<Z3OpaquePredPass> {
+struct SmtOpaquePredPass : llvm::PassInfoMixin<SmtOpaquePredPass> {
   Arch arch = Arch::X86_64;
   const OverlayMap* overlay = nullptr;
   uint32_t timeout_ms = 1000;
@@ -237,7 +237,7 @@ struct Z3OpaquePredPass : llvm::PassInfoMixin<Z3OpaquePredPass> {
   }
 };
 
-struct Z3IndirectBrPass : llvm::PassInfoMixin<Z3IndirectBrPass> {
+struct SmtIndirectBrPass : llvm::PassInfoMixin<SmtIndirectBrPass> {
   Arch arch = Arch::X86_64;
   const OverlayMap* overlay = nullptr;
   uint32_t max_targets = 32;
@@ -376,8 +376,8 @@ inline bool is_karyo_pass_name(llvm::StringRef name) {
   llvm::StringRef base = name.split('<').first;
   return base == "overlay_fold" || base == "stack_promote" || base == "partial_reg_cleanup" ||
          base == "path_specialize" || base == "mba_simplify" || base == "branch_cond_prop" ||
-         base == "finite_set_prop" || base == "flag_compare_fold" || base == "cobra_mba" || base == "z3_opaque_pred" ||
-         base == "z3_indirect_br" || base == "cleanup_split_phis" || base == "forward_alloca_loads" ||
+         base == "finite_set_prop" || base == "flag_compare_fold" || base == "cobra_mba" || base == "smt_opaque_pred" ||
+         base == "smt_indirect_br" || base == "cleanup_split_phis" || base == "forward_alloca_loads" ||
          base == "dead_alloca_stores" || base == "dead_alloca" || base == "localize_stack_frame" ||
          base == "scalarize_allocas" || base == "prune_dead_clobber_ranges" || base == "prune_covered_switches" ||
          base == "canonicalize_constant_calls" || base == "strip_dead_timing";
@@ -447,11 +447,11 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
     if (base == "cobra_mba") {
       CoBRAMBAPass pass{};
       for (const auto& [k, v] : params) {
-        if (k == "verify_z3") {
+        if (k == "verify_smt") {
           if (v == "1") {
-            pass.verify_z3 = true;
+            pass.verify_smt = true;
           } else if (v == "0") {
-            pass.verify_z3 = false;
+            pass.verify_smt = false;
           } else {
             return false;
           }
@@ -470,8 +470,8 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
       mpm.addPass(std::move(pass));
       return true;
     }
-    if (base == "z3_opaque_pred") {
-      Z3OpaquePredPass pass{{}, arch, overlay};
+    if (base == "smt_opaque_pred") {
+      SmtOpaquePredPass pass{{}, arch, overlay};
       for (const auto& [k, v] : params) {
         if (k == "timeout_ms") {
           if (v.getAsInteger(10, pass.timeout_ms)) return false;
@@ -482,8 +482,8 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
       mpm.addPass(std::move(pass));
       return true;
     }
-    if (base == "z3_indirect_br") {
-      Z3IndirectBrPass pass{{}, arch, overlay};
+    if (base == "smt_indirect_br") {
+      SmtIndirectBrPass pass{{}, arch, overlay};
       for (const auto& [k, v] : params) {
         if (k == "max_targets") {
           if (v.getAsInteger(10, pass.max_targets)) return false;

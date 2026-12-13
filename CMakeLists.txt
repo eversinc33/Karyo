@@ -38,7 +38,16 @@ find_package(zydis REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
-pkg_check_modules(Z3 REQUIRED IMPORTED_TARGET z3)
+foreach(_bz_pc_dir "${CMAKE_SOURCE_DIR}/.deps/bitwuzla/lib/pkgconfig" "/opt/bitwuzla/lib/pkgconfig")
+  if(EXISTS "${_bz_pc_dir}")
+    if(DEFINED ENV{PKG_CONFIG_PATH} AND NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
+      set(ENV{PKG_CONFIG_PATH} "$ENV{PKG_CONFIG_PATH}:${_bz_pc_dir}")
+    else()
+      set(ENV{PKG_CONFIG_PATH} "${_bz_pc_dir}")
+    endif()
+  endif()
+endforeach()
+pkg_check_modules(BITWUZLA REQUIRED IMPORTED_TARGET bitwuzla)
 find_library(UNICORN_LIBRARY NAMES unicorn libunicorn.so.2 REQUIRED)
 message(STATUS "Found Unicorn library: ${UNICORN_LIBRARY}")
 
@@ -112,21 +121,24 @@ target_link_libraries(karyo_ir_analysis
 )
 karyo_configure_lib(karyo_ir_analysis)
 
-add_library(karyo_z3 STATIC
-  src/z3_ir_eval.cpp
-  src/z3/cone_slice.cpp
-  src/z3/concrete_eval.cpp
-  src/z3/translator.cpp
-  src/z3/verify_equiv.cpp
-  src/z3/opaque_predicates.cpp
-  src/z3/indirect_branches.cpp
+add_library(karyo_smt STATIC
+  src/smt_ir_eval.cpp
+  src/smt/cone_slice.cpp
+  src/smt/concrete_eval.cpp
+  src/smt/translator.cpp
+  src/smt/verify_equiv.cpp
+  src/smt/opaque_predicates.cpp
+  src/smt/indirect_branches.cpp
 )
-target_link_libraries(karyo_z3
+target_link_libraries(karyo_smt
   PUBLIC
     karyo_ir_analysis
-    PkgConfig::Z3
+    PkgConfig::BITWUZLA
 )
-karyo_configure_lib(karyo_z3)
+foreach(_bz_libdir IN LISTS BITWUZLA_LIBRARY_DIRS)
+  target_link_options(karyo_smt PUBLIC "LINKER:-rpath,${_bz_libdir}")
+endforeach()
+karyo_configure_lib(karyo_smt)
 
 add_library(karyo_passes STATIC
   src/lifter/lifted_module.cpp
@@ -156,7 +168,7 @@ set_source_files_properties(src/cobra_mba.cpp PROPERTIES
 )
 target_link_libraries(karyo_passes
   PUBLIC
-    karyo_z3
+    karyo_smt
     karyo_ir_analysis
     karyo_base
     karyo_cobra
@@ -205,7 +217,7 @@ add_library(karyo_concolic STATIC
 target_link_libraries(karyo_concolic
   PUBLIC
     karyo_passes
-    karyo_z3
+    karyo_smt
     karyo_ir_analysis
     karyo_emulator
     karyo_base
@@ -222,7 +234,7 @@ target_link_libraries(karyo_project
     karyo_emulator
     karyo_workspace
     karyo_passes
-    karyo_z3
+    karyo_smt
     karyo_base
 )
 karyo_configure_lib(karyo_project)
@@ -288,7 +300,7 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_sleigh_and_llvm.cpp
     tests/cpp/test_workspace_experiments.cpp
     tests/cpp/test_phase2_passes_and_patcher.cpp
-    tests/cpp/test_phase3_z3_engine.cpp
+    tests/cpp/test_phase3_smt_engine.cpp
     tests/cpp/test_phase4_vm_devirt.cpp
     tests/cpp/test_phase5_cobra_mba.cpp
   )

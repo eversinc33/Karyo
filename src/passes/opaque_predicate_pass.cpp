@@ -1,6 +1,6 @@
 #include <karyo/intrinsics.hpp>
 #include <karyo/llvm_passes.hpp>
-#include <karyo/z3_engine.hpp>
+#include <karyo/smt_engine.hpp>
 
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/IRBuilder.h>
@@ -14,7 +14,7 @@ namespace karyo::passes {
 uint32_t fold_opaque_predicates(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint32_t timeout_ms,
                                 uint32_t max_loop_iters) {
   std::vector<OpaqueBranchDecision> decisions =
-      Z3Engine::find_opaque_predicates(mod, arch, overlay, timeout_ms, max_loop_iters);
+      SmtEngine::find_opaque_predicates(mod, arch, overlay, timeout_ms, max_loop_iters);
   if (decisions.empty()) return 0;
 
   const unsigned va_md_kind = mod.getContext().getMDKindID(intrinsics::kMdVa);

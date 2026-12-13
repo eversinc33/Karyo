@@ -37,8 +37,8 @@ enum class CoffPolicy {
   LinkRuntimeStub,
 };
 
-/// Handling policy for an intrinsic during Z3 translation.
-enum class Z3Policy {
+/// Handling policy for an intrinsic during SMT translation.
+enum class SmtPolicy {
   None,
   IndirectJump,
   PureEntryUF,
@@ -89,8 +89,8 @@ Kind classify(llvm::StringRef name);
 /// Returns the COFF codegen policy for `k`.
 CoffPolicy coff_policy(Kind k);
 
-/// Returns the Z3 symbolic modeling policy for `k`.
-Z3Policy z3_policy(Kind k);
+/// Returns the SMT symbolic modeling policy for `k`.
+SmtPolicy smt_policy(Kind k);
 
 /// Returns true iff live calls to `name` must be rejected before COFF codegen.
 bool is_forbidden_in_coff(llvm::StringRef name);

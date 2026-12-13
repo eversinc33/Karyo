@@ -329,7 +329,7 @@ def test_xmm_16byte_movups_preserves_partial_concrete_slot(tmp_path: Path) -> No
     buf[0x100:0x105] = b"\x48\x8D\x42\x05\xC3"
 
     proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, bytes(buf), tmp_path / "xmm_partial_ws")
-    # Even with optimize=False (zero Z3/clone passes), `mov rax, [rsp+0x28]` must be concrete online!
+    # Even with optimize=False (zero SMT/clone passes), `mov rax, [rsp+0x28]` must be concrete online!
     res_raw = proj.explore_concolic(
         karyo.ConcolicConfig(
             entry_va=0x140001000,
@@ -1731,7 +1731,7 @@ def test_fork_policy_orthogonality_and_setcc_ranges(tmp_path: Path) -> None:
 def test_concolic_symbolic_div_idiv_guarded_and_matches_lifter(tmp_path: Path) -> None:
     """Symbolic unsigned `div` and signed `idiv` in ConcolicExplorer must emit definedness-guarded
     division IR (`br i1 %defined, %div_ok, %div_trap` + `@llvm.trap`) via shared `pcode_lowering`,
-    avoid raw LLVM UB on divisor 0 or `INT_MIN / -1`, and prove Z3-equivalent to `LLVMLifter`."""
+    avoid raw LLVM UB on divisor 0 or `INT_MIN / -1`, and prove SMT-equivalent to `LLVMLifter`."""
     # Part A: symbolic unsigned div (arg0=rcx divisor, arg1=rdx dividend)
     #   mov eax, edx            ; 89 D0
     #   xor edx, edx            ; 31 D2
@@ -1752,7 +1752,7 @@ def test_concolic_symbolic_div_idiv_guarded_and_matches_lifter(tmp_path: Path) -
     )
     assert "br i1 " in ir_a, f"Symbolic unsigned div must emit definedness branch guard:\n{ir_a}"
     lifted_a = proj_a.add_function(0x140001000).lift(opt_pipeline="default<O2>")
-    proof_a = karyo.z3.verify_equiv(lifted_a, res_a.ir, fuzz_rounds=0)
+    proof_a = karyo.smt.verify_equiv(lifted_a, res_a.ir, fuzz_rounds=0)
     assert proof_a.equivalent, f"LLVMLifter vs ConcolicExplorer mismatch on symbolic udiv: {proof_a.reason}"
 
     # Part B: symbolic signed idiv (arg0=rcx divisor, arg1=rdx dividend)
@@ -1775,7 +1775,7 @@ def test_concolic_symbolic_div_idiv_guarded_and_matches_lifter(tmp_path: Path) -
     )
     assert "br i1 " in ir_b, f"Symbolic signed idiv must emit definedness branch guard:\n{ir_b}"
     lifted_b = proj_b.add_function(0x140001000).lift(opt_pipeline="default<O2>")
-    proof_b = karyo.z3.verify_equiv(lifted_b, res_b.ir, fuzz_rounds=0)
+    proof_b = karyo.smt.verify_equiv(lifted_b, res_b.ir, fuzz_rounds=0)
     assert proof_b.equivalent, f"LLVMLifter vs ConcolicExplorer mismatch on symbolic idiv: {proof_b.reason}"
 
     # Part C: Symbolic 64-bit dividend (EDX:EAX, both symbolic) divided by constant -1
@@ -1798,7 +1798,7 @@ def test_concolic_symbolic_div_idiv_guarded_and_matches_lifter(tmp_path: Path) -
         f"Symbolic dividend / -1 must still guard against INT_MIN / -1 via @llvm.trap:\n{ir_c}"
     )
     lifted_c = proj_c.add_function(0x140001000).lift(opt_pipeline="default<O2>")
-    proof_c = karyo.z3.verify_equiv(lifted_c, res_c.ir, fuzz_rounds=0)
+    proof_c = karyo.smt.verify_equiv(lifted_c, res_c.ir, fuzz_rounds=0)
     assert proof_c.equivalent, f"LLVMLifter vs ConcolicExplorer mismatch on idiv -1: {proof_c.reason}"
 
 
@@ -1839,7 +1839,7 @@ def test_shr_by_one_sets_of_to_pre_shift_msb_and_matches_unicorn(tmp_path: Path)
         assert "ret i64 0" not in res.ir.text, f"{name} collapsed OF to constant 0:\n{res.ir.text}"
 
         lifted = proj.add_function(0x140001000).lift(opt_pipeline="default<O2>")
-        proof = karyo.z3.verify_equiv(lifted, res.ir, fuzz_rounds=0)
+        proof = karyo.smt.verify_equiv(lifted, res.ir, fuzz_rounds=0)
         assert proof.equivalent, f"{name}: LLVMLifter vs ConcolicExplorer mismatch: {proof.reason}"
 
         out_pe = tmp_path / f"{name}_patched.exe"

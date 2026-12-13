@@ -49,8 +49,8 @@ BranchCondProp = PassSpec("branch_cond_prop")
 FiniteSetProp = PassSpec("finite_set_prop")
 FlagCompareFold = PassSpec("flag_compare_fold")
 CoBRAMBA = PassSpec("cobra_mba")
-Z3OpaquePred = PassSpec("z3_opaque_pred")
-Z3IndirectBr = PassSpec("z3_indirect_br")
+SmtOpaquePred = PassSpec("smt_opaque_pred")
+SmtIndirectBr = PassSpec("smt_indirect_br")
 CleanupSplitPhis = PassSpec("cleanup_split_phis")
 ForwardAllocaLoads = PassSpec("forward_alloca_loads")
 DeadAllocaStores = PassSpec("dead_alloca_stores")
@@ -118,7 +118,7 @@ DEOBF_CFF_PIPELINE = [
     MBASimplify,
     O2,
 ]
-DEOBF_Z3_PIPELINE = [
+DEOBF_SMT_PIPELINE = [
     Mem2Reg,
     PartialRegCleanup,
     InstCombine,
@@ -130,7 +130,7 @@ DEOBF_Z3_PIPELINE = [
     MBASimplify,
     CoBRAMBA,
     InstCombine,
-    Z3OpaquePred,
+    SmtOpaquePred,
     SimplifyCFG,
     PathSpecialize,
     MBASimplify,

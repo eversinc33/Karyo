@@ -2,14 +2,14 @@
 
 #include <karyo/ir_semantics.hpp>
 #include <karyo/x86_reg_layout.hpp>
-#include <karyo/z3_engine.hpp>
+#include <karyo/smt_engine.hpp>
 
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
-#include <z3++.h>
+#include <karyo/smt.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -31,10 +31,10 @@ class LoadInst;
 class PHINode;
 }  // namespace llvm
 
-namespace karyo::z3_detail {
+namespace karyo::smt_detail {
 
-inline constexpr uint64_t kSymStateBase = 0x10000000ULL;   // KARYO-ALLOW: synthetic Z3 symbolic state buffer base
-inline constexpr uint64_t kSymAllocaBase = 0x20000000ULL;  // KARYO-ALLOW: synthetic Z3 symbolic local alloca base
+inline constexpr uint64_t kSymStateBase = 0x10000000ULL;   // KARYO-ALLOW: synthetic Bitwuzla symbolic state buffer base
+inline constexpr uint64_t kSymAllocaBase = 0x20000000ULL;  // KARYO-ALLOW: synthetic Bitwuzla symbolic local alloca base
 inline constexpr uint64_t kDefaultConcreteRetAddr = 0x0012FF00ULL;  // KARYO-ALLOW: default concrete return-address slot
 
 const llvm::Function* find_primary_entry_func(const llvm::Module& mod);
@@ -104,64 +104,60 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
                                          uint64_t ret_addr_va = kDefaultConcreteRetAddr);
 
 struct SymFunctionResult {
-  z3::expr ret_expr;
-  z3::expr local_mem;
-  z3::expr ram_mem;
-  z3::expr frame_base;
+  smt::Expr ret_expr;
+  smt::Expr local_mem;
+  smt::Expr ram_mem;
+  smt::Expr frame_base;
   uint64_t frame_size = 0;
   bool has_as0_ptr_arg = false;
-  z3::expr returned;
-  z3::expr trapped;
-  z3::expr truncated;
-  z3::expr ub_triggered;
+  smt::Expr returned;
+  smt::Expr trapped;
+  smt::Expr truncated;
+  smt::Expr ub_triggered;
   bool sound = true;
   bool timed_out = false;
   std::string unsound_reason;
-  std::map<size_t, z3::expr> state_out;
+  std::map<size_t, smt::Expr> state_out;
   // Per `@karyo.jump_indirect`: (call, insn_va, block_name, reachability_bool, target_bv)
   struct IndirectJumpSite {
     const llvm::CallInst* call = nullptr;
     VA insn_va = 0;
     std::string block_name;
-    z3::expr reach;
-    z3::expr target;
+    smt::Expr reach;
+    smt::Expr target;
   };
   std::vector<IndirectJumpSite> indirect_jumps;
 
-  explicit SymFunctionResult(z3::context& c)
-      : ret_expr(c),
-        local_mem(c),
-        ram_mem(c),
-        frame_base(c),
-        returned(c.bool_val(false)),
+  explicit SymFunctionResult(smt::Context& c)
+      : returned(c.bool_val(false)),
         trapped(c.bool_val(false)),
         truncated(c.bool_val(false)),
         ub_triggered(c.bool_val(false)) {}
 };
 
-class Z3Translator {
+class SmtTranslator {
  public:
-  Z3Translator(z3::context& ctx, Arch arch, const OverlayMap* overlay)
+  SmtTranslator(smt::Context& ctx, Arch arch, const OverlayMap* overlay)
       : ctx_(ctx),
         arch_(arch),
         ptr_bits_(arch_ptr_size(arch) * 8),
         ptr_bytes_(arch_ptr_size(arch)),
         overlay_(overlay),
-        initial_ram_(ctx.constant("ram0", ctx.array_sort(ctx.bv_sort(ptr_bits_), ctx.bv_sort(8)))),
-        initial_caller_as0_(ctx.constant("caller_as0", ctx.array_sort(ctx.bv_sort(ptr_bits_), ctx.bv_sort(8)))),
+        initial_ram_(ctx.byte_array_const("ram0", ptr_bits_)),
+        initial_caller_as0_(ctx.byte_array_const("caller_as0", ptr_bits_)),
         ret_addr_ptr_(ctx.bv_const("ret_addr_ptr", ptr_bits_)) {
     // Create shared symbolic inputs for standard ABI and raw_state_abi
     for (const auto& rn : state_reg_names(arch)) {
-      input_regs_.emplace(rn, ctx_.bv_const(rn.c_str(), ptr_bits_));
+      input_regs_.emplace(rn, ctx_.bv_const(rn, ptr_bits_));
     }
   }
 
-  const std::map<std::string, z3::expr>& input_regs() const { return input_regs_; }
-  const std::map<std::string, z3::expr>& input_args() const { return input_args_; }
+  const std::map<std::string, smt::Expr>& input_regs() const { return input_regs_; }
+  const std::map<std::string, smt::Expr>& input_args() const { return input_args_; }
 
-  void add_init_constraints(z3::solver& solver) const {
+  void add_init_constraints(smt::Solver& solver) const {
     for (const auto& [va, byte] : seeded_ram_bytes_) {
-      solver.add(z3::select(initial_ram_, ctx_.bv_val(va, ptr_bits_)) == ctx_.bv_val(byte, 8));
+      solver.add(smt::select(initial_ram_, ctx_.bv_val(va, ptr_bits_)) == ctx_.bv_val(byte, 8));
     }
     for (const auto& c : init_constraints_) {
       solver.add(c);
@@ -175,38 +171,38 @@ class Z3Translator {
  private:
   void seed_const_overlay_range(VA va, size_t n);
 
-  z3::context& ctx_;
+  smt::Context& ctx_;
   Arch arch_;
   uint32_t ptr_bits_;
   uint32_t ptr_bytes_;
   const OverlayMap* overlay_;
-  z3::expr initial_ram_;
-  z3::expr initial_caller_as0_;
-  z3::expr ret_addr_ptr_;
+  smt::Expr initial_ram_;
+  smt::Expr initial_caller_as0_;
+  smt::Expr ret_addr_ptr_;
   bool ret_addr_constrained_ = false;
-  std::vector<z3::expr> init_constraints_;
+  std::vector<smt::Expr> init_constraints_;
   std::map<VA, uint8_t> seeded_ram_bytes_;
-  std::map<std::string, z3::expr> input_regs_;
-  std::map<std::string, z3::expr> input_args_;
+  std::map<std::string, smt::Expr> input_regs_;
+  std::map<std::string, smt::Expr> input_args_;
   uint64_t next_undef_id_ = 0;
   uint64_t next_translation_id_ = 0;
 };
 
 /// Evaluates a scalar `GEPOperator` (`GetElementPtrInst` or `ConstantExpr` GEP) into a
-/// `ptr_bits`-wide Z3 bitvector. Returns `std::nullopt` (and populates `err_out`) on vector
+/// `ptr_bits`-wide Bitwuzla bitvector. Returns `std::nullopt` (and populates `err_out`) on vector
 /// GEPs or invalid/unsupported aggregate indices.
-std::optional<z3::expr> z3_eval_gep(const llvm::GEPOperator* gep, const llvm::DataLayout& dl, z3::context& ctx,
-                                    uint32_t ptr_bits, const std::function<z3::expr(const llvm::Value*)>& eval_op,
-                                    std::string* err_out = nullptr);
+std::optional<smt::Expr> smt_eval_gep(const llvm::GEPOperator* gep, const llvm::DataLayout& dl, smt::Context& ctx,
+                                      uint32_t ptr_bits, const std::function<smt::Expr(const llvm::Value*)>& eval_op,
+                                      std::string* err_out = nullptr);
 
 struct ConeSliceResult {
-  z3::expr value;
-  z3::expr reach;
-  z3::expr ub;
+  smt::Expr value;
+  smt::Expr reach;
+  smt::Expr ub;
   bool saw_poison = false;
   bool timed_out = false;
 
-  explicit ConeSliceResult(z3::context& c) : value(c.bv_val(0, 1)), reach(c.bool_val(true)), ub(c.bool_val(false)) {}
+  explicit ConeSliceResult(smt::Context& c) : value(c.bv_val(0, 1)), reach(c.bool_val(true)), ub(c.bool_val(false)) {}
 };
 
 /// Shared sound backwards Cone-of-Influence (CoI) builder used by both `find_opaque_predicates`
@@ -215,7 +211,7 @@ struct ConeSliceResult {
 /// edge guards and inductively closed PHI constant-set invariants.
 class ConeOfInfluenceBuilder {
  public:
-  ConeOfInfluenceBuilder(z3::context& ctx, const llvm::Function& F, Arch arch, const llvm::DominatorTree& DT,
+  ConeOfInfluenceBuilder(smt::Context& ctx, const llvm::Function& F, Arch arch, const llvm::DominatorTree& DT,
                          const ir::TargetWriteSummary& target_writes, const OverlayMap* overlay,
                          uint32_t max_loop_iters = 4);
 
@@ -224,14 +220,14 @@ class ConeOfInfluenceBuilder {
                                  std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
 
  private:
-  z3::expr get_leaf_bv(const llvm::Value* v, unsigned bw);
+  smt::Expr get_leaf_bv(const llvm::Value* v, unsigned bw);
   unsigned cone_type_bw(const llvm::Type* ty);
   bool deadline_expired() const;
-  z3::expr eval_cone(const llvm::Value* v, int depth);
-  std::optional<z3::expr> try_resolve_guarded_const_load(const llvm::LoadInst* li, unsigned v_bw, int depth);
-  z3::expr collect_dominating_guards(const llvm::BasicBlock& site_bb);
+  smt::Expr eval_cone(const llvm::Value* v, int depth);
+  std::optional<smt::Expr> try_resolve_guarded_const_load(const llvm::LoadInst* li, unsigned v_bw, int depth);
+  smt::Expr collect_dominating_guards(const llvm::BasicBlock& site_bb);
 
-  z3::context& ctx_;
+  smt::Context& ctx_;
   const llvm::Function& F_;
   Arch arch_;
   uint32_t ptr_bits_;
@@ -240,14 +236,14 @@ class ConeOfInfluenceBuilder {
   const OverlayMap* overlay_;
   uint32_t max_loop_iters_;
 
-  std::unordered_map<const llvm::Value*, z3::expr> sym_leaves_;
+  std::unordered_map<const llvm::Value*, smt::Expr> sym_leaves_;
   uint32_t next_sym_id_ = 0;
 
-  std::unordered_map<const llvm::Value*, z3::expr> cone_memo_;
-  std::vector<z3::expr> phi_invariants_;
+  std::unordered_map<const llvm::Value*, smt::Expr> cone_memo_;
+  std::vector<smt::Expr> phi_invariants_;
   std::unordered_set<const llvm::PHINode*> constrained_phis_;
-  z3::expr active_reach_;
-  z3::expr cone_ub_;
+  smt::Expr active_reach_;
+  smt::Expr cone_ub_;
   bool track_ub_ = false;
   bool saw_poison_ = false;
   bool timed_out_ = false;
@@ -259,6 +255,4 @@ class ConeOfInfluenceBuilder {
   std::optional<std::chrono::steady_clock::time_point> deadline_;
 };
 
-z3::solver make_equiv_solver(z3::context& ctx, uint32_t timeout_ms);
-
-}  // namespace karyo::z3_detail
+}  // namespace karyo::smt_detail

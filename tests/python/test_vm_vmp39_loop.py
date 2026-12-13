@@ -16,7 +16,7 @@ Runs the actual `examples/vm-vmp3.9.4/devirtualize.py` pipeline and verifies:
   1. Concolic exploration completes with 0 unresolved sites and valid LLVM IR.
   2. The recovered LLVM IR preserves the clean 36-iteration loop (`phi` + `xor` + `add`
      + `icmp eq i32 ..., 36` + back-edge) and is NOT unrolled or SIMD-vectorized.
-  3. Formal Z3 equivalence proof (`karyo.z3.verify_equiv`) against reference 36-iteration loop IR.
+  3. Formal SMT equivalence proof (`karyo.smt.verify_equiv`) against reference 36-iteration loop IR.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ import zlib
 from pathlib import Path
 
 import karyo
-import karyo.z3 as karyo_z3
+import karyo.smt as karyo_smt
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEVIRT_SCRIPT = REPO_ROOT / "examples" / "vm-vmp3.9.4" / "devirtualize.py"
@@ -1221,7 +1221,7 @@ def test_vmp39_devirtualizer_preserves_clean_loop(tmp_path: Path) -> None:
     assert "shufflevector" not in ir_text
     assert "insertelement" not in ir_text
 
-    # 3. Formal Z3 equivalence proof against reference loop IR
+    # 3. Formal SMT equivalence proof against reference loop IR
     ref_ir = karyo.module_from_ir(_REF_LOOP_IR, arch="x86_64", entry_va=ENTRY_VA)
-    proof = karyo_z3.verify_equiv(res.ir, ref_ir, fuzz_rounds=16, timeout_ms=10000, max_loop_iters=40)
-    assert proof.equivalent, f"Z3 equivalence proof failed: {proof}"
+    proof = karyo_smt.verify_equiv(res.ir, ref_ir, fuzz_rounds=16, timeout_ms=10000, max_loop_iters=40)
+    assert proof.equivalent, f"SMT equivalence proof failed: {proof}"

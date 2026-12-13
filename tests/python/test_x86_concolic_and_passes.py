@@ -450,7 +450,7 @@ def test_resolved_external_indirect_call_resumes_when_esp_widened(tmp_path: Path
         func_name="widened_ind_call",
         symbolic_regs=["ecx"],
         budgets=ConcolicBudgetSpec(max_node_splits=0),
-        indirect=ConcolicIndirectSpec(use_z3=True),
+        indirect=ConcolicIndirectSpec(use_smt=True),
         call_boundary=CallBoundarySpec(
             entry_end_va=0x401080,
             internal_ranges=[(0x401000, 0x401080)],
@@ -467,8 +467,8 @@ def test_resolved_external_indirect_call_resumes_when_esp_widened(tmp_path: Path
     assert "@after_ind_call" in ir_txt, f"Exploration terminated at `call eax` instead of resuming:\n{ir_txt}"
 
 
-def test_mba_simplify_folds_parity_opaque_predicates_without_z3(tmp_path: Path) -> None:
-    """MBAAlgebraicPass must fold (x * ~x) & 1 == 0 and (x * (x +/- 1)) & 1 == 0 in O(1) without Z3."""
+def test_mba_simplify_folds_parity_opaque_predicates_without_smt(tmp_path: Path) -> None:
+    """MBAAlgebraicPass must fold (x * ~x) & 1 == 0 and (x * (x +/- 1)) & 1 == 0 in O(1) without SMT."""
     # Exact parity opaque predicate pattern from stage2 (0x40fb71 / 0x418c8d):
     #   mov eax, [0x403000]       ; symbolic .data word
     #   mov ecx, eax
@@ -511,7 +511,7 @@ def test_mba_simplify_folds_parity_opaque_predicates_without_z3(tmp_path: Path) 
     )
     res = proj.explore_concolic(cfg)
     ir_txt = res.ir.text
-    assert "2989" not in ir_txt, f"Dead arm (0xBAD) survived without Z3:\n{ir_txt}"
+    assert "2989" not in ir_txt, f"Dead arm (0xBAD) survived without SMT:\n{ir_txt}"
     assert "mul " not in ir_txt, f"Consecutive-product parity mul was not folded by MBASimplify:\n{ir_txt}"
 
 

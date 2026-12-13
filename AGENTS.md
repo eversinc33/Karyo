@@ -20,7 +20,7 @@ Agent config & usage guides stay in their standard discovery locations:
    - *Duplication Audit:* Verify duplicate evaluators, VA extractors, and CFG rewriters strictly decreased and zero new helper copies were introduced.
    - *Adversarial Soundness Counterexample Audit:* Attempt to construct concrete x86 or LLVM IR counterexamples breaking the new code (poison/freeze, x86-32 wrap, multi-function modules, multi-edge PHIs, unreachable cycles, ASLR).
    - *No-Shim / Dead-Code Audit:* Confirm deprecated paths were deleted cleanly with no compatibility wrappers or stale spec/skill claims.
-   - *Mechanical Gate Audit:* Run `.githooks/karyo-guard check-tree`, `.githooks/karyo-guard diff`, CMake DAG build, `ctest`, `pytest`, and (on core/lifter/Z3 changes) ASan+UBSan + `karyo-fuzzer`.
+   - *Mechanical Gate Audit:* Run `.githooks/karyo-guard check-tree`, `.githooks/karyo-guard diff`, CMake DAG build, `ctest`, `pytest`, and (on core/lifter/SMT changes) ASan+UBSan + `karyo-fuzzer`.
 
 ## Build & Test Commands
 ```bash
@@ -31,12 +31,12 @@ PYTHONPATH=build/python:python pytest tests/python -v
 ```
 
 ## Fuzzing & Sanitizers
-Run the differential lifter/concolic fuzzer (`karyo-fuzzer`) against Unicorn + Z3 (synthetic or real PE/ELF binaries via `--corpus-exe`):
+Run the differential lifter/concolic fuzzer (`karyo-fuzzer`) against Unicorn + Bitwuzla (synthetic or real PE/ELF binaries via `--corpus-exe`):
 ```bash
 ./build/karyo-fuzzer --arch x86_64 --duration 60 --jobs 4
 ./build/karyo-fuzzer --arch x86 --duration 60 --jobs 4
-./build/karyo-fuzzer --arch x86_64 --mode both --verify-z3 --corpus-exe corpus-exe --duration 60 --jobs 4
-./build/karyo-fuzzer --arch x86 --mode both --verify-z3 --corpus-exe corpus-exe --duration 60 --jobs 4
+./build/karyo-fuzzer --arch x86_64 --mode both --verify-smt --corpus-exe corpus-exe --duration 60 --jobs 4
+./build/karyo-fuzzer --arch x86 --mode both --verify-smt --corpus-exe corpus-exe --duration 60 --jobs 4
 ```
 
 To build and fuzz with AddressSanitizer + UndefinedBehaviorSanitizer (`KARYO_ENABLE_SANITIZERS=ON`):
@@ -53,12 +53,12 @@ ASAN_OPTIONS=quarantine_size_mb=32:detect_leaks=0 ./build-asan/karyo-fuzzer --ar
 - **Address Space Convention in LLVM IR:**
   - `addrspace(0)` = local register allocas & promoted stack / VM context slots.
   - `addrspace(1)` = target PE virtual memory (heap, globals, unpromoted stack, overlay-backed memory).
-- **Single Source of Truth for x86 Semantics:** SLEIGH P-Code $\rightarrow$ Pre-LLVM Normalization $\rightarrow$ LLVM IR $\rightarrow$ Z3. Do not duplicate x86 instruction semantics in Z3.
+- **Single Source of Truth for x86 Semantics:** SLEIGH P-Code $\rightarrow$ Pre-LLVM Normalization $\rightarrow$ LLVM IR $\rightarrow$ Bitwuzla SMT. Do not duplicate x86 instruction semantics in SMT.
 - **Transactional State:** Mutations to a workspace's lifted IR, overlays, or CFG happen inside explicit experiment commits/branches in `state.sqlite` + content-addressed `objects/`.
 - **No Backwards Compatibility Shims:** Karyo is an unreleased framework. Backwards compatibility is bloat—never add compatibility aliases, deprecated wrappers, legacy fallbacks, or re-export shims when refactoring or changing APIs; update callers cleanly instead.
 - **No Spec/Proposal References in Code Comments:** Comments must describe what the code does directly—never reference proposal numbers, roadmap phases, or spec section numbers in source code comments.
 - **Strict Acyclic Layering (`CMakeLists.txt` DAG + `karyo-guard`):**
-  - Core libraries form a strict acyclic DAG aggregated by `karyo_core`: `karyo_base` $\rightarrow$ `karyo_ir_analysis` (`finite_domain`, read-only) $\rightarrow$ `karyo_z3` (read-only) $\rightarrow$ `karyo_passes` $\rightarrow$ `karyo_concolic` $\rightarrow$ `karyo_project`, with `karyo_emulator`, `karyo_patcher`, and `karyo_workspace` depending only on `karyo_base`.
-  - Lower layers (`karyo_z3`, `karyo_ir_analysis`, `karyo_concolic`) must never `#include` private headers from `src/passes/`.
-  - `Z3Engine` must remain read-only (`const llvm::Module&`); IR mutations belong in `karyo_passes`.
-  - Use a single shared IR semantics evaluator (`ir_semantics` / `z3_ir_eval`) with no duplicate IR op evaluator switches, use `!karyo.va` metadata instead of `bb_`/`sub_` name scraping, and never exceed the per-file `KARYO-ALLOW:` ratchet.
+  - Core libraries form a strict acyclic DAG aggregated by `karyo_core`: `karyo_base` $\rightarrow$ `karyo_ir_analysis` (`finite_domain`, read-only) $\rightarrow$ `karyo_smt` (read-only) $\rightarrow$ `karyo_passes` $\rightarrow$ `karyo_concolic` $\rightarrow$ `karyo_project`, with `karyo_emulator`, `karyo_patcher`, and `karyo_workspace` depending only on `karyo_base`.
+  - Lower layers (`karyo_smt`, `karyo_ir_analysis`, `karyo_concolic`) must never `#include` private headers from `src/passes/`.
+  - `SmtEngine` must remain read-only (`const llvm::Module&`); IR mutations belong in `karyo_passes`.
+  - Use a single shared IR semantics evaluator (`ir_semantics` / `smt_ir_eval`) with no duplicate IR op evaluator switches, use `!karyo.va` metadata instead of `bb_`/`sub_` name scraping, and never exceed the per-file `KARYO-ALLOW:` ratchet.

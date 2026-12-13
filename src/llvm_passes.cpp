@@ -1,7 +1,7 @@
 #include <karyo/cobra_mba.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
-#include <karyo/z3_engine.hpp>
+#include <karyo/smt_engine.hpp>
 
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
@@ -68,9 +68,9 @@ std::string normalize_instcombine_tokens(const std::string& pipeline) {
 
 namespace passes {
 
-uint32_t simplify_mba_cobra(llvm::Module& mod, bool verify_z3, uint32_t max_vars, uint32_t min_ast_size,
+uint32_t simplify_mba_cobra(llvm::Module& mod, bool verify_smt, uint32_t max_vars, uint32_t min_ast_size,
                             uint32_t total_timeout_ms, uint32_t max_exprs) {
-  return CoBRAEngine::simplify_module(mod, verify_z3, max_vars, min_ast_size, total_timeout_ms, max_exprs);
+  return CoBRAEngine::simplify_module(mod, verify_smt, max_vars, min_ast_size, total_timeout_ms, max_exprs);
 }
 
 bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, llvm::IRBuilderBase& B) {
@@ -102,7 +102,7 @@ llvm::PreservedAnalyses CoBRAMBAPass::run(llvm::Module& mod, llvm::ModuleAnalysi
       break;
     }
   }
-  (void)passes::simplify_mba_cobra(mod, verify_z3, max_vars, min_ast_size, total_timeout_ms, max_exprs);
+  (void)passes::simplify_mba_cobra(mod, verify_smt, max_vars, min_ast_size, total_timeout_ms, max_exprs);
   // simplify_mba_cobra runs early-cse and instcombine across non-empty functions even when 0 MBA roots rewrite.
   if (!has_defs) return llvm::PreservedAnalyses::all();
   return llvm::PreservedAnalyses::none();

@@ -155,9 +155,9 @@ class ConcolicBudgetSpec:
 class ConcolicIndirectSpec:
     finite_domain: bool = True
     max_rounds: int = 128
-    use_z3: bool = False
-    z3_timeout_ms: int = 1500
-    z3_max_blocks: int = 128
+    use_smt: bool = False
+    smt_timeout_ms: int = 1500
+    smt_max_blocks: int = 128
     recover_rsp_on_resume: bool = True
 
 
@@ -309,9 +309,9 @@ class ConcolicConfig:
             "indirect": {
                 "finite_domain": bool(self.indirect.finite_domain),
                 "max_rounds": int(self.indirect.max_rounds),
-                "use_z3": bool(self.indirect.use_z3),
-                "z3_timeout_ms": int(self.indirect.z3_timeout_ms),
-                "z3_max_blocks": int(self.indirect.z3_max_blocks),
+                "use_smt": bool(self.indirect.use_smt),
+                "smt_timeout_ms": int(self.indirect.smt_timeout_ms),
+                "smt_max_blocks": int(self.indirect.smt_max_blocks),
                 "recover_rsp_on_resume": bool(self.indirect.recover_rsp_on_resume),
             },
             "post_opt": {
@@ -421,9 +421,9 @@ def cobra_simplify(
     expr: str,
     *,
     bitwidth: int = 64,
-    verify_z3: bool = True,
+    verify_smt: bool = True,
     max_vars: int = 16,
-    z3_timeout_ms: int = 1500,
+    smt_timeout_ms: int = 1500,
 ) -> CoBRAResult:
-    """Simplify a standalone MBA expression string via Trail of Bits' CoBRA + Z3 proof."""
-    return _native.cobra_simplify_expr(expr, bitwidth, bool(verify_z3), max_vars, z3_timeout_ms)
+    """Simplify a standalone MBA expression string via Trail of Bits' CoBRA + Bitwuzla proof."""
+    return _native.cobra_simplify_expr(expr, bitwidth, bool(verify_smt), max_vars, smt_timeout_ms)

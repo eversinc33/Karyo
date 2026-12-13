@@ -6,7 +6,7 @@ Invoked as:
   karyo-guard check-tree [root]     from .githooks/pre-commit and tests
   karyo-guard message <file>        from .githooks/commit-msg
 
-Enforces declarative layering, single-owner IR semantics, read-only Z3Engine,
+Enforces declarative layering, single-owner IR semantics, read-only SmtEngine,
 CMake DAG boundaries, and KARYO-ALLOW ratchets.
 """
 
@@ -21,7 +21,7 @@ ALLOW_MARKER = "KARYO-ALLOW:"
 
 CORE_PATH = re.compile(r"(?:src(?:/[^/]+)*|include/karyo)/[^/]+\.(?:cpp|hpp|h|cc)$")
 LIFTER_PATH = re.compile(
-    r"(?:src/(?:concolic|lifter|passes|z3)/[^/]+|(?:llvm_passes|concolic_explorer|z3_ir_eval|pe_patcher|disasm|emulator|project|ir_verbs|pcode_lowering|func_summary|sleigh_engine|cobra_mba|finite_domain))\.(cpp|hpp)$"
+    r"(?:src/(?:concolic|lifter|passes|smt)/[^/]+|(?:llvm_passes|concolic_explorer|smt_ir_eval|pe_patcher|disasm|emulator|project|ir_verbs|pcode_lowering|func_summary|sleigh_engine|cobra_mba|finite_domain))\.(cpp|hpp)$"
 )
 DECLARATIVE_PATH = re.compile(
     r"(win32_abi_db|x86_semantics|x86_reg_layout|overlay|pe_runtime_stubs)\.(cpp|hpp)$"
@@ -46,7 +46,7 @@ RAW_INTRINSIC_LITERAL = re.compile(
 EVAL_SWITCH_OWNERS = frozenset({
     "include/karyo/ir_semantics.hpp",
     "src/ir_semantics.cpp",
-    "src/z3_ir_eval.cpp",
+    "src/smt_ir_eval.cpp",
 })
 IR_EVAL_SWITCH_CASE = re.compile(
     r"\bcase\s+llvm::Instruction::(?:SDiv|UDiv|SRem|URem|Shl|LShr|AShr)\s*:"
@@ -65,9 +65,9 @@ IR_ANALYSIS_PATHS = frozenset({
     "src/iat_binding.cpp",
 })
 UPWARD_IR_ANALYSIS_INCLUDE = re.compile(
-    r'#\s*include\s*[<"]karyo/(?:z3_engine|z3_ir_eval|llvm_passes|cobra_mba|concolic_explorer|project)\.hpp[>"]'
+    r'#\s*include\s*[<"]karyo/(?:smt|smt_engine|smt_ir_eval|llvm_passes|cobra_mba|concolic_explorer|project)\.hpp[>"]'
 )
-Z3_ENGINE_HEADER = "include/karyo/z3_engine.hpp"
+SMT_ENGINE_HEADER = "include/karyo/smt_engine.hpp"
 CONST_MODULE_PARAM = re.compile(
     r"\b(?:const\s+(?:llvm::Module|LiftedModule)|(?:llvm::Module|LiftedModule)\s+const)\s*[&*]"
 )
@@ -96,15 +96,15 @@ KARYO_ALLOW_BASELINE = {
     "include/karyo/concolic_explorer.hpp": 8,
     "src/emulator.cpp": 26,
     "src/passes/reg_phi_passes.cpp": 1,
-    "src/z3/translator.cpp": 1,
-    "src/z3/verify_equiv.cpp": 11,
-    "src/z3/z3_internal.hpp": 3,
+    "src/smt/translator.cpp": 1,
+    "src/smt/verify_equiv.cpp": 11,
+    "src/smt/smt_internal.hpp": 3,
 }
 
 ALLOWED_TRANSITIVE_KARYO_DEPS = {
     "karyo_base": frozenset({"karyo_sleigh"}),
     "karyo_ir_analysis": frozenset({"karyo_base", "karyo_sleigh"}),
-    "karyo_z3": frozenset({"karyo_ir_analysis", "karyo_base", "karyo_sleigh"}),
+    "karyo_smt": frozenset({"karyo_ir_analysis", "karyo_base", "karyo_sleigh"}),
     "karyo_emulator": frozenset({"karyo_base", "karyo_sleigh"}),
     "karyo_patcher": frozenset({"karyo_base", "karyo_sleigh"}),
     "karyo_workspace": frozenset({"karyo_base", "karyo_sleigh"}),
@@ -117,7 +117,7 @@ DIFF_GUIDANCE = """
 Commit rejected: architectural invariant or ad-hoc recognizer rule violated.
 
 Fix the concept in the declarative layer that owns it instead of adding a custom branch to
-llvm_lifter.cpp / src/concolic/*.cpp / src/passes/*.cpp / src/z3/*.cpp / pe_patcher.cpp:
+llvm_lifter.cpp / src/concolic/*.cpp / src/passes/*.cpp / src/smt/*.cpp / pe_patcher.cpp:
   - ABI/call behavior   -> CallBoundarySpec / CallEffect / win32_abi_db.hpp
   - exploration state   -> NodeKeySpec / StateExpr / MemoryArena
   - memory assumptions  -> OverlayMap
@@ -127,9 +127,9 @@ llvm_lifter.cpp / src/concolic/*.cpp / src/passes/*.cpp / src/z3/*.cpp / pe_patc
   - Karyo intrinsics    -> intrinsics.hpp constants/helpers instead of raw string literals
   - GEP offset bitwidth -> DataLayout::getIndexSizeInBits instead of hardcoded APInt(64, ...)
   - LLVM InstCombine    -> instcombine<max-iterations=4> instead of no-verify-fixpoint
-  - IR op evaluation    -> single owner ir_semantics / z3_ir_eval (no duplicate switches)
-  - layer boundaries    -> never include src/passes/ from z3/concolic/finite_domain
-  - Z3Engine read-only  -> Z3Engine takes const llvm::Module&; mutate IR in a pass
+  - IR op evaluation    -> single owner ir_semantics / smt_ir_eval (no duplicate switches)
+  - layer boundaries    -> never include src/passes/ from smt/concolic/finite_domain
+  - SmtEngine read-only -> SmtEngine takes const llvm::Module&; mutate IR in a pass
   - block/func identity -> !karyo.va metadata (no bb_ / sub_ name scraping)
 
 If a non-structural hard-coded constant or byte pattern is genuinely unavoidable, keep it
@@ -244,7 +244,7 @@ def check_structural_diff_rules(
 
     if path not in EVAL_SWITCH_OWNERS and IR_EVAL_SWITCH_CASE.search(code):
         problems.append(
-            (path, "duplicate LLVM IR op evaluator switch; use shared ir_semantics / z3_ir_eval", line)
+            (path, "duplicate LLVM IR op evaluator switch; use shared ir_semantics / smt_ir_eval", line)
         )
 
     if is_cross_layer_passes_checked_path(path) and CROSS_LAYER_PASSES_INCLUDE.search(code):
@@ -255,13 +255,13 @@ def check_structural_diff_rules(
     if path in IR_ANALYSIS_PATHS and UPWARD_IR_ANALYSIS_INCLUDE.search(code):
         problems.append((path, "forbidden upward include in read-only IR analysis layer", line))
 
-    if path == Z3_ENGINE_HEADER:
+    if path == SMT_ENGINE_HEADER:
         remaining = CONST_MODULE_PARAM.sub("", code)
         if TRAILING_CONST.search(prev_code) and LEADING_MODULE_PARAM.match(remaining):
             remaining = LEADING_MODULE_PARAM.sub("", remaining, count=1)
         if ANY_MODULE_PARAM.search(remaining):
             problems.append(
-                (path, "Z3Engine must remain read-only; take const llvm::Module& and mutate IR in a pass", line)
+                (path, "SmtEngine must remain read-only; take const llvm::Module& and mutate IR in a pass", line)
             )
 
     if NAME_SCRAPING.search(code):
@@ -459,7 +459,7 @@ def check_tree(root_arg: str | None = None) -> int:
                     code = strip_cpp_comments(ln)
                     if rel not in EVAL_SWITCH_OWNERS and IR_EVAL_SWITCH_CASE.search(code):
                         failures.append(
-                            f"{rel}:{lineno}: duplicate LLVM IR op evaluator switch; use shared ir_semantics / z3_ir_eval"
+                            f"{rel}:{lineno}: duplicate LLVM IR op evaluator switch; use shared ir_semantics / smt_ir_eval"
                         )
                     if is_cross_layer_passes_checked_path(rel) and CROSS_LAYER_PASSES_INCLUDE.search(code):
                         failures.append(
@@ -473,13 +473,13 @@ def check_tree(root_arg: str | None = None) -> int:
                         failures.append(
                             f"{rel}:{lineno}: silent UndefValue fabrication in CFG/PHI rewriter; fail closed or require explicit PHI values"
                         )
-                    if rel == Z3_ENGINE_HEADER:
+                    if rel == SMT_ENGINE_HEADER:
                         remaining = CONST_MODULE_PARAM.sub("", code)
                         if TRAILING_CONST.search(prev_code) and LEADING_MODULE_PARAM.match(remaining):
                             remaining = LEADING_MODULE_PARAM.sub("", remaining, count=1)
                         if ANY_MODULE_PARAM.search(remaining):
                             failures.append(
-                                f"{rel}:{lineno}: Z3Engine must remain read-only; take const llvm::Module& and mutate IR in a pass"
+                                f"{rel}:{lineno}: SmtEngine must remain read-only; take const llvm::Module& and mutate IR in a pass"
                             )
                     if NAME_SCRAPING.search(code):
                         failures.append(

@@ -22,13 +22,16 @@ jobs:
             cmake \
             curl \
             g++ \
+            git \
+            libgmp-dev \
             libgtest-dev \
+            libmpfr-dev \
             libsqlite3-dev \
             libunicorn-dev \
-            libz3-dev \
             libzstd-dev \
             libzydis-dev \
             llvm-19-dev \
+            meson \
             ninja-build \
             pkg-config \
             python3-dev \
@@ -51,6 +54,17 @@ jobs:
           sudo mkdir -p /opt/lief
           curl -fsSL https://github.com/lief-project/LIEF/releases/download/0.17.1/LIEF-0.17.1-Linux-x86_64.tar.gz \
             | sudo tar -xz --strip-components=1 -C /opt/lief
+
+      - name: Cache Bitwuzla
+        id: cache-bitwuzla
+        uses: actions/cache@v4
+        with:
+          path: .deps/bitwuzla
+          key: bitwuzla-0.9.1-linux-x86_64-${{ hashFiles('devtools/install-bitwuzla.sh') }}
+
+      - name: Install Bitwuzla
+        if: steps.cache-bitwuzla.outputs.cache-hit != 'true'
+        run: bash devtools/install-bitwuzla.sh "${GITHUB_WORKSPACE}/.deps/bitwuzla"
 
       - name: Configure CMake
         run: |
@@ -88,13 +102,16 @@ jobs:
             cmake \
             curl \
             g++ \
+            git \
+            libgmp-dev \
             libgtest-dev \
+            libmpfr-dev \
             libsqlite3-dev \
             libunicorn-dev \
-            libz3-dev \
             libzstd-dev \
             libzydis-dev \
             llvm-19-dev \
+            meson \
             ninja-build \
             pkg-config
 
@@ -111,6 +128,17 @@ jobs:
           sudo mkdir -p /opt/lief
           curl -fsSL https://github.com/lief-project/LIEF/releases/download/0.17.1/LIEF-0.17.1-Linux-x86_64.tar.gz \
             | sudo tar -xz --strip-components=1 -C /opt/lief
+
+      - name: Cache Bitwuzla
+        id: cache-bitwuzla
+        uses: actions/cache@v4
+        with:
+          path: .deps/bitwuzla
+          key: bitwuzla-0.9.1-linux-x86_64-${{ hashFiles('devtools/install-bitwuzla.sh') }}
+
+      - name: Install Bitwuzla
+        if: steps.cache-bitwuzla.outputs.cache-hit != 'true'
+        run: bash devtools/install-bitwuzla.sh "${GITHUB_WORKSPACE}/.deps/bitwuzla"
 
       - name: Configure and build with ASan + UBSan
         run: |

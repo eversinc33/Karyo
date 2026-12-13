@@ -149,7 +149,7 @@ class DifferentialTestResult:
 class CoBRAResult:
     simplified: Final[bool]
     verified: Final[bool]
-    z3_proven: Final[bool]
+    smt_proven: Final[bool]
     spot_checked: Final[bool]
     input_expr: Final[str]
     output_expr: Final[str]
@@ -500,7 +500,7 @@ class LiftedModule:
     def localize_stack_frame(self) -> int: ...
     def simplify_mba_cobra(
         self,
-        verify_z3: bool = True,
+        verify_smt: bool = True,
         max_vars: int = 16,
         min_ast_size: int = 3,
         total_timeout_ms: int = 0,
@@ -675,13 +675,13 @@ class Project:
 def cobra_simplify_expr(
     expr: str,
     bitwidth: int = 64,
-    verify_z3: bool = True,
+    verify_smt: bool = True,
     max_vars: int = 16,
-    z3_timeout_ms: int = 1500,
+    smt_timeout_ms: int = 1500,
 ) -> CoBRAResult: ...
 
 
-def z3_verify_equiv(
+def smt_verify_equiv(
     mod_a: LiftedModule,
     mod_b: LiftedModule,
     overlay: Optional[OverlayMap] = None,

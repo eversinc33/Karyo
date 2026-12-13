@@ -53,8 +53,8 @@ from .types import (
     VectorDiffResult,
     cobra_simplify,
 )
-from . import passes, z3
-from .z3 import EquivProof
+from . import passes, smt
+from .smt import EquivProof
 
 __all__ = [
     "BasicBlock",
@@ -110,5 +110,5 @@ __all__ = [
     "module_from_ir",
     "open",
     "passes",
-    "z3",
+    "smt",
 ]

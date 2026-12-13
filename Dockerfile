@@ -8,13 +8,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     curl \
     g++ \
+    git \
+    libgmp-dev \
     libgtest-dev \
+    libmpfr-dev \
     libsqlite3-dev \
     libunicorn-dev \
-    libz3-dev \
     libzstd-dev \
     libzydis-dev \
     llvm-19-dev \
+    meson \
     ninja-build \
     pkg-config \
     python3 \
@@ -27,6 +30,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN mkdir -p /opt/lief \
     && curl -fsSL https://github.com/lief-project/LIEF/releases/download/0.17.1/LIEF-0.17.1-Linux-x86_64.tar.gz \
        | tar -xz --strip-components=1 -C /opt/lief
+
+# Build & install Bitwuzla shared library
+COPY devtools/install-bitwuzla.sh /tmp/install-bitwuzla.sh
+RUN bash /tmp/install-bitwuzla.sh /opt/bitwuzla && rm -f /tmp/install-bitwuzla.sh
 
 WORKDIR /opt/karyo
 COPY . /opt/karyo
@@ -44,10 +51,11 @@ FROM ubuntu:24.04 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgmp10 \
     libllvm19 \
+    libmpfr6 \
     libsqlite3-0 \
     libunicorn2t64 \
-    libz3-4 \
     libzstd1 \
     libzydis4.0t64 \
     python3 \
@@ -56,6 +64,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-unicorn \
     && rm -rf /var/lib/apt/lists/*
 
+COPY --from=builder /opt/bitwuzla/lib /opt/bitwuzla/lib
 COPY --from=builder /opt/karyo/build/python /opt/karyo/build/python
 COPY --from=builder /opt/karyo/python /opt/karyo/python
 COPY --from=builder /opt/karyo/third_party/sleigh/specs /opt/karyo/third_party/sleigh/specs

@@ -5,7 +5,7 @@
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
-#include <karyo/z3_engine.hpp>
+#include <karyo/smt_engine.hpp>
 
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
@@ -942,7 +942,7 @@ std::vector<IndirectTargetSet> ExplorerSession::resolve_indirect_sites_finite_do
 void ExplorerSession::drain_worklist_and_resolve_indirect(bool allow_resolution) {
   drain_worklist_only();
   if (!allow_resolution || opts_.indirect.max_rounds == 0 ||
-      (!opts_.indirect.finite_domain && !opts_.indirect.use_z3)) {
+      (!opts_.indirect.finite_domain && !opts_.indirect.use_smt)) {
     return;
   }
 
@@ -961,11 +961,11 @@ void ExplorerSession::drain_worklist_and_resolve_indirect(bool allow_resolution)
       tsets = resolve_indirect_sites_finite_domain();
     }
 
-    // Explicit opt-in Z3 SMT indirect-target enumeration when finite-domain expansion made no progress.
-    if (tsets.empty() && opts_.indirect.use_z3 && mod_->getFunction(intrinsics::kJumpIndirect) != nullptr &&
-        out_fn_->size() <= opts_.indirect.z3_max_blocks) {
+    // Explicit opt-in SMT indirect-target enumeration when finite-domain expansion made no progress.
+    if (tsets.empty() && opts_.indirect.use_smt && mod_->getFunction(intrinsics::kJumpIndirect) != nullptr &&
+        out_fn_->size() <= opts_.indirect.smt_max_blocks) {
       tsets =
-          Z3Engine::enumerate_indirect_targets(*raw_lm_, &overlay_, /*max_targets=*/32, opts_.indirect.z3_timeout_ms);
+          SmtEngine::enumerate_indirect_targets(*raw_lm_, &overlay_, /*max_targets=*/32, opts_.indirect.smt_timeout_ms);
     }
 
     std::vector<PendingCycleSwitch> round_cycles;

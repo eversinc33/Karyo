@@ -1,12 +1,12 @@
-#include "z3_internal.hpp"
+#include "smt_internal.hpp"
 
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
-#include <karyo/z3_engine.hpp>
-#include <karyo/z3_ir_eval.hpp>
+#include <karyo/smt_engine.hpp>
+#include <karyo/smt_ir_eval.hpp>
 
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/IR/CFG.h>
@@ -20,7 +20,7 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
-#include <z3++.h>
+#include <karyo/smt.hpp>
 
 #include <algorithm>
 #include <array>
@@ -39,7 +39,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace karyo::z3_detail {
+namespace karyo::smt_detail {
 
 const llvm::Function* find_primary_entry_func(const llvm::Module& mod) {
   std::vector<const llvm::Function*> defs;
@@ -520,7 +520,7 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
         return res;
       }
 
-      // Uninterpreted external call or unsupported op -> bail out to Stage 2 Z3
+      // Uninterpreted external call or unsupported op -> bail out to Stage 2 Bitwuzla
       return res;
     }
 
@@ -532,4 +532,4 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
   return res;
 }
 
-}  // namespace karyo::z3_detail
+}  // namespace karyo::smt_detail

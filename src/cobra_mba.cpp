@@ -8,8 +8,8 @@
 #include "cobra/core/SignatureChecker.h"
 #include "cobra/core/Simplifier.h"
 #include "cobra/llvm/CobraPass.h"
-#ifdef COBRA_HAS_Z3
-#include "cobra/verify/Z3Verifier.h"
+#ifdef COBRA_HAS_SMT
+#include "cobra/verify/SmtVerifier.h"
 #endif
 
 #include <llvm/IR/Module.h>
@@ -57,8 +57,8 @@ const char* semantic_class_str(cobra::SemanticClass cls) {
 
 }  // namespace
 
-CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, uint32_t bitwidth, bool verify_z3,
-                                                     uint32_t max_vars, uint32_t z3_timeout_ms) {
+CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, uint32_t bitwidth, bool verify_smt,
+                                                     uint32_t max_vars, uint32_t smt_timeout_ms) {
   CoBRASimplifyResult out;
   out.input_expr = expr;
   out.bitwidth = bitwidth;
@@ -136,30 +136,30 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
   }
   out.spot_checked = true;
 
-  if (verify_z3) {
-#ifdef COBRA_HAS_Z3
-    auto z3_expr = cobra::CloneExpr(*outcome.expr);
+  if (verify_smt) {
+#ifdef COBRA_HAS_SMT
+    auto smt_expr = cobra::CloneExpr(*outcome.expr);
     if (!var_map.empty()) {
-      cobra::RemapVarIndices(*z3_expr, var_map);
+      cobra::RemapVarIndices(*smt_expr, var_map);
     }
-    cobra::Z3VerifyResult z3r;
+    cobra::SmtVerifyResult smt_res;
     try {
-      z3r = cobra::Z3VerifyExprs(*folded, *z3_expr, vars, bitwidth, z3_timeout_ms);
+      smt_res = cobra::SmtVerifyExprs(*folded, *smt_expr, vars, bitwidth, smt_timeout_ms);
     } catch (const std::exception& e) {
       out.verified = false;
-      out.z3_proven = false;
+      out.smt_proven = false;
       out.simplified = false;
-      out.reason = std::string("Z3 equivalence verification failed: ") + e.what();
+      out.reason = std::string("Bitwuzla equivalence verification failed: ") + e.what();
       return out;
     }
-    if (z3r.equivalent) {
-      out.z3_proven = true;
+    if (smt_res.equivalent) {
+      out.smt_proven = true;
       out.verified = true;
-    } else if (!z3r.timed_out) {
+    } else if (!smt_res.timed_out) {
       out.verified = false;
-      out.z3_proven = false;
+      out.smt_proven = false;
       out.simplified = false;
-      out.reason = "Z3 equivalence counterexample: " + z3r.counterexample;
+      out.reason = "Bitwuzla equivalence counterexample: " + smt_res.counterexample;
       return out;
     } else if (num_vars > 0 && static_cast<uint64_t>(num_vars) * bitwidth <= 20) {
       // Exhaustive proof over all 2^(num_vars * bitwidth) inputs (<= 1,048,576 states in <5ms)
@@ -170,19 +170,19 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
         for (uint32_t v = 0; v < num_vars; ++v) {
           in_vals[v] = (s >> (v * bitwidth)) & mask;
         }
-        if (cobra::EvalExpr(*folded, in_vals, bitwidth) != cobra::EvalExpr(*z3_expr, in_vals, bitwidth)) {
+        if (cobra::EvalExpr(*folded, in_vals, bitwidth) != cobra::EvalExpr(*smt_expr, in_vals, bitwidth)) {
           out.spot_checked = false;
           out.verified = false;
-          out.z3_proven = false;
+          out.smt_proven = false;
           out.simplified = false;
           out.reason = "Exhaustive equivalence check found counterexample";
           return out;
         }
       }
-      out.z3_proven = true;
+      out.smt_proven = true;
       out.verified = true;
     } else {
-      // Z3 timed out on wide non-linear expression: run extended 256-vector corner + random check
+      // Bitwuzla timed out on wide non-linear expression: run extended 256-vector corner + random check
       // to catch concrete mismatches, but fail closed (verified=false, simplified=false).
       const uint64_t mask = (bitwidth >= 64) ? UINT64_MAX : ((1ULL << bitwidth) - 1ULL);
       const uint64_t corners[] = {0ULL,
@@ -206,28 +206,28 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
           in_vals[v] = (t < 64) ? corners[(t + v * 3) & 7] : next_u64();
         }
         uint64_t lhs_v = cobra::EvalExpr(*folded, in_vals, bitwidth);
-        uint64_t rhs_v = cobra::EvalExpr(*z3_expr, in_vals, bitwidth);
+        uint64_t rhs_v = cobra::EvalExpr(*smt_expr, in_vals, bitwidth);
         if (lhs_v != rhs_v) {
           out.spot_checked = false;
           out.verified = false;
-          out.z3_proven = false;
+          out.smt_proven = false;
           out.simplified = false;
-          out.reason = "Extended full-width equivalence check failed after Z3 timeout";
+          out.reason = "Extended full-width equivalence check failed after Bitwuzla timeout";
           return out;
         }
       }
       out.verified = false;
-      out.z3_proven = false;
+      out.smt_proven = false;
       out.simplified = false;
-      out.reason = "Z3 equivalence proof timed out after passing full-width spot check";
+      out.reason = "Bitwuzla equivalence proof timed out after passing full-width spot check";
       return out;
     }
 #else
-    (void)z3_timeout_ms;
+    (void)smt_timeout_ms;
     out.verified = false;
-    out.z3_proven = false;
+    out.smt_proven = false;
     out.simplified = false;
-    out.reason = "Z3 verification requested but CoBRA was built without Z3 support";
+    out.reason = "Bitwuzla verification requested but CoBRA was built without Bitwuzla support";
     return out;
 #endif
   }
@@ -235,15 +235,15 @@ CoBRASimplifyResult CoBRAEngine::simplify_expression(const std::string& expr, ui
   out.simplified = true;
   out.active_variables = outcome.real_vars;
   out.output_expr = cobra::Render(*outcome.expr, outcome.real_vars, bitwidth);
-  if (out.z3_proven) {
-    out.reason = "Simplified and Z3-proven equivalent";
+  if (out.smt_proven) {
+    out.reason = "Simplified and Bitwuzla-proven equivalent";
   } else {
-    out.reason = "Simplified and spot-checked (Z3 verification disabled)";
+    out.reason = "Simplified and spot-checked (Bitwuzla verification disabled)";
   }
   return out;
 }
 
-uint32_t CoBRAEngine::simplify_module(llvm::Module& mod, bool verify_z3, uint32_t max_vars, uint32_t min_ast_size,
+uint32_t CoBRAEngine::simplify_module(llvm::Module& mod, bool verify_smt, uint32_t max_vars, uint32_t min_ast_size,
                                       uint32_t total_timeout_ms, uint32_t max_exprs) {
   // Normalize common subexpressions (e.g. duplicate ZExt/SExt leaves) before tree extraction.
   run_module_cleanup_pipeline(mod, "function(early-cse,instcombine<max-iterations=4>)");
@@ -251,7 +251,7 @@ uint32_t CoBRAEngine::simplify_module(llvm::Module& mod, bool verify_z3, uint32_
   uint32_t total = 0;
   for (auto& F : mod) {
     if (F.isDeclaration()) continue;
-    total += cobra::RunCobraOnFunction(F, max_vars, min_ast_size, verify_z3, total_timeout_ms, max_exprs);
+    total += cobra::RunCobraOnFunction(F, max_vars, min_ast_size, verify_smt, total_timeout_ms, max_exprs);
   }
   if (total > 0) {
     run_module_cleanup_pipeline(mod, "function(instcombine<max-iterations=4>,dce)");

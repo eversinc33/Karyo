@@ -1,12 +1,12 @@
-#include "z3_internal.hpp"
+#include "smt_internal.hpp"
 
 #include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
-#include <karyo/z3_engine.hpp>
-#include <karyo/z3_ir_eval.hpp>
+#include <karyo/smt_engine.hpp>
+#include <karyo/smt_ir_eval.hpp>
 
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/IR/CFG.h>
@@ -20,7 +20,7 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
-#include <z3++.h>
+#include <karyo/smt.hpp>
 
 #include <algorithm>
 #include <array>
@@ -41,9 +41,21 @@
 
 namespace karyo {
 
-using namespace z3_detail;
+using namespace smt_detail;
 
-EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule& mod_b, const EquivOptions& opts) {
+namespace {
+
+/// One output that must agree: under `guard`, `a` (first function) against `b` (second).
+struct Difference {
+  smt::Expr guard;
+  smt::Expr a;
+  smt::Expr b;
+  smt::Expr query() const { return guard && (a != b); }
+};
+
+}  // namespace
+
+EquivResult SmtEngine::verify_equiv(const LiftedModule& mod_a, const LiftedModule& mod_b, const EquivOptions& opts) {
   EquivResult result;
   if (mod_a.arch() != mod_b.arch()) {
     result.status = EquivStatus::Unknown;
@@ -158,7 +170,7 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
         for (size_t i = 0; i < arg_keys.size(); ++i) {
           uint64_t v = (r < kEdgeVals.size()) ? kEdgeVals[(r + i) % kEdgeVals.size()] : rng();
           const llvm::Type* aty = fa->getArg(static_cast<unsigned>(i))->getType();
-          if (auto bw = z3_fixed_type_bits(aty, ptr_bits); bw && *bw < 64) {
+          if (auto bw = smt_fixed_type_bits(aty, ptr_bits); bw && *bw < 64) {
             v &= ((1ULL << *bw) - 1ULL);
           }
           vec[arg_keys[i]] = v;
@@ -167,14 +179,14 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
         if (r == 2 && arg_keys.size() >= 2) {
           uint64_t v0 = vec[arg_keys[0]];
           const llvm::Type* aty1 = fa->getArg(1)->getType();
-          if (auto bw1 = z3_fixed_type_bits(aty1, ptr_bits); bw1 && *bw1 < 64) {
+          if (auto bw1 = smt_fixed_type_bits(aty1, ptr_bits); bw1 && *bw1 < 64) {
             v0 &= ((1ULL << *bw1) - 1ULL);
           }
           vec[arg_keys[1]] = v0;
         }
       }
 
-      const uint64_t ret_addr_va = z3_detail::kDefaultConcreteRetAddr + static_cast<uint64_t>(r % 256) * 0x1000ULL;
+      const uint64_t ret_addr_va = smt_detail::kDefaultConcreteRetAddr + static_cast<uint64_t>(r % 256) * 0x1000ULL;
       auto ra = eval_concrete_function(*fa, arch, vec, opts.overlay, raw_abi ? nullptr : &arg_keys, 2048, ret_addr_va);
       auto rb = eval_concrete_function(*fb, arch, vec, opts.overlay, raw_abi ? nullptr : &arg_keys, 2048, ret_addr_va);
       if (!ra.ok || !rb.ok) {
@@ -236,25 +248,25 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
     result.fuzz_passed = all_concrete_ran && (completed_rounds > 0);
   }
 
-  // Stage 2: Exact Z3 Bitvector & Array Equivalence Proof
+  // Stage 2: Exact Bitwuzla Bitvector & Array Equivalence Proof
   try {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max<uint32_t>(1u, opts.timeout_ms));
-    z3::context ctx;
-    Z3Translator translator(ctx, arch, opts.overlay);
+    smt::Context ctx;
+    SmtTranslator translator(ctx, arch, opts.overlay);
 
     SymFunctionResult sa = translator.translate(*fa, opts.max_loop_iters, raw_abi ? nullptr : &arg_keys, deadline);
     if (sa.timed_out) {
       result.status = EquivStatus::Unknown;
       result.equivalent = false;
-      result.reason = "Z3 translation timed out";
+      result.reason = "Bitwuzla translation timed out";
       return result;
     }
     SymFunctionResult sb = translator.translate(*fb, opts.max_loop_iters, raw_abi ? nullptr : &arg_keys, deadline);
     if (sb.timed_out) {
       result.status = EquivStatus::Unknown;
       result.equivalent = false;
-      result.reason = "Z3 translation timed out";
+      result.reason = "Bitwuzla translation timed out";
       return result;
     }
 
@@ -266,147 +278,117 @@ EquivResult Z3Engine::verify_equiv(const LiftedModule& mod_a, const LiftedModule
       return result;
     }
 
-    uint32_t rem_ms = remaining_budget_ms(deadline);
-    if (rem_ms == 0) {
-      result.status = EquivStatus::Unknown;
-      result.equivalent = false;
-      result.reason = "Z3 solver returned unknown / timed out";
-      return result;
-    }
-    z3::solver solver = make_equiv_solver(ctx, rem_ms);
-    translator.add_init_constraints(solver);
-
-    auto refresh_solver_timeout = [&]() -> bool {
-      uint32_t r = remaining_budget_ms(deadline);
-      if (r == 0) return false;
-      z3::params p(ctx);
-      p.set("timeout", r);
-      solver.set(p);
-      return true;
+    auto run_non_incremental = [&](const smt::Expr& query, smt::ModelMode models,
+                                   std::optional<smt::Solver>& out_solver) -> smt::Result {
+      uint32_t rem_ms = remaining_budget_ms(deadline);
+      if (rem_ms == 0) return smt::Result::UNKNOWN;
+      out_solver.emplace(ctx, rem_ms, models);
+      translator.add_init_constraints(*out_solver);
+      out_solver->add(query);
+      return out_solver->check();
     };
 
     if (!sa.truncated.is_false() || !sb.truncated.is_false()) {
-      if (!refresh_solver_timeout()) {
+      std::optional<smt::Solver> trunc_solver;
+      auto tres = run_non_incremental(sa.truncated || sb.truncated, smt::ModelMode::Disabled, trunc_solver);
+      if (tres != smt::Result::UNSAT) {
         result.status = EquivStatus::Unknown;
         result.equivalent = false;
-        result.reason = "Z3 solver returned unknown / timed out";
-        return result;
-      }
-      solver.push();
-      solver.add(sa.truncated || sb.truncated);
-      auto tres = solver.check();
-      solver.pop();
-      if (tres != z3::unsat) {
-        result.status = EquivStatus::Unknown;
-        result.equivalent = false;
-        result.reason = "Loop unrolling bound exceeded; cannot prove equivalence";
+        result.reason = (remaining_budget_ms(deadline) == 0)
+                            ? "Bitwuzla solver returned unknown / timed out"
+                            : "Loop unrolling bound exceeded; cannot prove equivalence";
         return result;
       }
     }
 
     if (!sa.ub_triggered.is_false() || !sb.ub_triggered.is_false()) {
-      if (!refresh_solver_timeout()) {
-        result.status = EquivStatus::Unknown;
-        result.equivalent = false;
-        result.reason = "Z3 solver returned unknown / timed out";
-        return result;
-      }
-      solver.push();
-      solver.add(sa.ub_triggered || sb.ub_triggered);
-      auto ub_res = solver.check();
-      solver.pop();
-      if (ub_res != z3::unsat) {
+      std::optional<smt::Solver> ub_solver;
+      auto ub_res = run_non_incremental(sa.ub_triggered || sb.ub_triggered, smt::ModelMode::Disabled, ub_solver);
+      if (ub_res != smt::Result::UNSAT) {
         result.status = EquivStatus::Unknown;
         result.equivalent = false;
         result.reason =
-            "Undefined behavior (division/remainder/shift/unreachable) is reachable; cannot prove equivalence";
+            (remaining_budget_ms(deadline) == 0)
+                ? "Bitwuzla solver returned unknown / timed out"
+                : "Undefined behavior (division/remainder/shift/unreachable) is reachable; cannot prove equivalence";
         return result;
       }
     }
 
-    z3::expr ret_a = sa.ret_expr;
-    z3::expr ret_b = sb.ret_expr;
-    unsigned bwa = ret_a.get_sort().bv_size();
-    unsigned bwb = ret_b.get_sort().bv_size();
-    if (bwa < bwb) ret_a = z3::zext(ret_a, bwb - bwa);
-    if (bwb < bwa) ret_b = z3::zext(ret_b, bwa - bwb);
+    smt::Expr ret_a = sa.ret_expr;
+    smt::Expr ret_b = sb.ret_expr;
+    unsigned bwa = ret_a.bw();
+    unsigned bwb = ret_b.bw();
+    if (bwa < bwb) ret_a = smt::zext(ret_a, bwb - bwa);
+    if (bwb < bwa) ret_b = smt::zext(ret_b, bwa - bwb);
 
-    z3::expr diff_body = (ret_a != ret_b);
-    if (!z3::eq(sa.ram_mem, sb.ram_mem)) {
-      diff_body = diff_body || (sa.ram_mem != sb.ram_mem);
+    // One non-incremental solver per output, so each query gets full Bitwuzla preprocessing
+    // and only touches the cone that feeds that output.
+    const smt::Expr always = ctx.bool_val(true);
+    std::vector<Difference> differences{
+        {always, sa.trapped, sb.trapped}, {always, sa.returned, sb.returned}, {sa.returned, ret_a, ret_b}};
+    if (raw_abi) {
+      for (const auto& [slot_idx, expr_a] : sa.state_out) {
+        if (sb.state_out.contains(slot_idx)) {
+          const smt::Expr& expr_b = sb.state_out.at(slot_idx);
+          if (!smt::same(expr_a, expr_b)) differences.push_back({sa.returned, expr_a, expr_b});
+        }
+      }
     }
-    if ((sa.has_as0_ptr_arg || sb.has_as0_ptr_arg) && !z3::eq(sa.local_mem, sb.local_mem)) {
-      z3::expr probe = ctx.bv_const("__as0_probe", ptr_bits);
-      z3::expr probe_in_caller = ctx.bool_val(true);
+    if (!smt::same(sa.ram_mem, sb.ram_mem)) {
+      differences.push_back({sa.returned, sa.ram_mem, sb.ram_mem});
+    }
+    if ((sa.has_as0_ptr_arg || sb.has_as0_ptr_arg) && !smt::same(sa.local_mem, sb.local_mem)) {
+      smt::Expr probe = ctx.bv_const("__as0_probe", ptr_bits);
+      smt::Expr probe_in_caller = ctx.bool_val(true);
       if (sa.frame_size > 0) {
-        probe_in_caller = probe_in_caller && (z3::ult(probe, sa.frame_base) ||
-                                              z3::uge(probe, sa.frame_base + ctx.bv_val(sa.frame_size, ptr_bits)));
+        probe_in_caller = probe_in_caller && (smt::ult(probe, sa.frame_base) ||
+                                              smt::uge(probe, sa.frame_base + ctx.bv_val(sa.frame_size, ptr_bits)));
       }
       if (sb.frame_size > 0) {
-        probe_in_caller = probe_in_caller && (z3::ult(probe, sb.frame_base) ||
-                                              z3::uge(probe, sb.frame_base + ctx.bv_val(sb.frame_size, ptr_bits)));
+        probe_in_caller = probe_in_caller && (smt::ult(probe, sb.frame_base) ||
+                                              smt::uge(probe, sb.frame_base + ctx.bv_val(sb.frame_size, ptr_bits)));
       }
       if (raw_abi) {
         const uint64_t state_sz = static_cast<uint64_t>(rnames.size()) * arch_ptr_size(arch);
         probe_in_caller =
-            probe_in_caller && (z3::ult(probe, ctx.bv_val(z3_detail::kSymStateBase, ptr_bits)) ||
-                                z3::uge(probe, ctx.bv_val(z3_detail::kSymStateBase + state_sz, ptr_bits)));
+            probe_in_caller && (smt::ult(probe, ctx.bv_val(smt_detail::kSymStateBase, ptr_bits)) ||
+                                smt::uge(probe, ctx.bv_val(smt_detail::kSymStateBase + state_sz, ptr_bits)));
       }
-      diff_body =
-          diff_body || (probe_in_caller && (z3::select(sa.local_mem, probe) != z3::select(sb.local_mem, probe)));
-    }
-    z3::expr diff_cond = (sa.trapped != sb.trapped) || (sa.returned != sb.returned) || (sa.returned && diff_body);
-    if (raw_abi) {
-      for (const auto& [slot_idx, expr_a] : sa.state_out) {
-        if (sb.state_out.contains(slot_idx)) {
-          const z3::expr& expr_b = sb.state_out.at(slot_idx);
-          if (!z3::eq(expr_a, expr_b)) {
-            diff_cond = diff_cond || (sa.returned && (expr_a != expr_b));
-          }
-        }
-      }
+      differences.push_back(
+          {sa.returned && probe_in_caller, smt::select(sa.local_mem, probe), smt::select(sb.local_mem, probe)});
     }
 
-    solver.add(diff_cond);
-
-    if (!refresh_solver_timeout()) {
-      result.status = EquivStatus::Unknown;
+    result.status = EquivStatus::Proven;
+    result.equivalent = true;
+    result.reason = "Proven bit-exact equivalent across all inputs by Bitwuzla";
+    for (const Difference& d : differences) {
+      if (smt::same(d.a, d.b)) continue;
+      smt::Expr q = d.query().simplify();
+      if (q.is_false()) continue;
+      std::optional<smt::Solver> diff_solver;
+      const smt::Result answer = run_non_incremental(q, smt::ModelMode::Enabled, diff_solver);
+      if (answer == smt::Result::UNSAT) continue;
       result.equivalent = false;
-      result.reason = "Z3 solver returned unknown / timed out";
-      return result;
-    }
-
-    switch (solver.check()) {
-      case z3::unsat:
-        result.status = EquivStatus::Proven;
-        result.equivalent = true;
-        result.reason = "Proven bit-exact equivalent across all inputs by Z3";
-        break;
-      case z3::sat: {
+      if (answer == smt::Result::SAT) {
         result.status = EquivStatus::CounterexampleFound;
-        result.equivalent = false;
-        z3::model mdl = solver.get_model();
         const auto& sym_inputs = raw_abi ? translator.input_regs() : translator.input_args();
         for (const auto& [nm, sym_v] : sym_inputs) {
-          z3::expr mv = mdl.eval(sym_v, /*model_completion=*/true);
-          uint64_t cval = 0;
-          if (mv.is_numeral_u64(cval)) {
-            result.counterexample[nm] = cval;
+          if (const std::optional<uint64_t> cval = diff_solver->value(sym_v).as_u64()) {
+            result.counterexample[nm] = *cval;
           }
         }
-        result.reason = "Z3 found concrete counterexample";
-        break;
-      }
-      default:
+        result.reason = "Bitwuzla found concrete counterexample";
+      } else {
         result.status = EquivStatus::Unknown;
-        result.equivalent = false;
-        result.reason = "Z3 solver returned unknown / timed out";
-        break;
+        result.reason = "Bitwuzla solver returned unknown / timed out";
+      }
+      break;
     }
-  } catch (const z3::exception& e) {
+  } catch (const smt::Exception& e) {
     result.status = EquivStatus::Unknown;
     result.equivalent = false;
-    result.reason = std::string("Z3 exception: ") + e.msg();
+    result.reason = std::string("Bitwuzla exception: ") + e.msg();
   }
 
   return result;

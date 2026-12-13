@@ -257,7 +257,7 @@ struct CallBoundarySpec {
 
   /// Target VAs where exploration pauses without inlining or synthesizing an external call,
   /// emitting an open `@karyo.jump_indirect` site (`target_kind == "deferred"`) that is not
-  /// auto-expanded by `finite_domain` or `use_z3`. Resume explicitly via `site_targets` or by
+  /// auto-expanded by `finite_domain` or `use_smt`. Resume explicitly via `site_targets` or by
   /// removing the VA from `defer_vas` in `resume(config=...)`.
   std::unordered_set<VA> defer_vas;
 
@@ -323,11 +323,11 @@ struct ConcolicIndirectSpec {
   bool finite_domain = true;
   /// Maximum internal indirect-target resolution rounds per `explore()` / `resume()` call (0 disables).
   uint32_t max_rounds = 128;
-  /// Explicit opt-in for Z3 SMT indirect-target enumeration (`Z3Engine::enumerate_indirect_targets`)
-  /// when static finite-domain expansion makes no progress and CFG size <= `z3_max_blocks`.
-  bool use_z3 = false;
-  uint32_t z3_timeout_ms = 1500;
-  uint32_t z3_max_blocks = 128;
+  /// Explicit opt-in for SMT indirect-target enumeration (`SmtEngine::enumerate_indirect_targets`)
+  /// when static finite-domain expansion makes no progress and CFG size <= `smt_max_blocks`.
+  bool use_smt = false;
+  uint32_t smt_timeout_ms = 1500;
+  uint32_t smt_max_blocks = 128;
   /// Probe pending indirect sites with unknown `RSP` via a fast cloned optimization pass during `resume()`.
   bool recover_rsp_on_resume = true;
 };

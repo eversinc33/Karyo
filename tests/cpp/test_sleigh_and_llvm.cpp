@@ -13,7 +13,7 @@
 #include <karyo/sleigh_engine.hpp>
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/x86_semantics.hpp>
-#include <karyo/z3_engine.hpp>
+#include <karyo/smt_engine.hpp>
 
 #include <array>
 #include <atomic>
@@ -207,7 +207,7 @@ TEST(SleighLLVMTest, X64SubRegister32BitWriteZeroExtendsWhile8And16BitPreserve) 
   EXPECT_NE(ir.find("zext i32"), std::string::npos) << ir;
   EXPECT_EQ(ir.find("-4294967296"), std::string::npos) << "32-bit GPR write preserved upper 32 bits of RAX:\n" << ir;
 
-  // Also verify pure register 32-bit write (`mov rax, rcx; add eax, edx; ret`) end-to-end via Z3.
+  // Also verify pure register 32-bit write (`mov rax, rcx; add eax, edx; ret`) end-to-end via Bitwuzla.
   std::vector<uint8_t> add32_code = {0x48, 0x89, 0xC8, 0x01, 0xD0, 0xC3};
   karyo::OverlayMap ov_add32;
   ov_add32.add_region(0x140001800ULL, add32_code, karyo::MemoryMutability::Constant);
@@ -225,7 +225,7 @@ TEST(SleighLLVMTest, X64SubRegister32BitWriteZeroExtendsWhile8And16BitPreserve) 
   )",
                                                      karyo::Arch::X86_64);
   ASSERT_NE(expected_add32, nullptr);
-  auto proof_add32 = karyo::Z3Engine::verify_equiv(*lifted_add32, *expected_add32);
+  auto proof_add32 = karyo::SmtEngine::verify_equiv(*lifted_add32, *expected_add32);
   EXPECT_TRUE(proof_add32.equivalent) << "32-bit add failed to zero-extend RAX: " << proof_add32.reason;
 
   // Contrast: 8-bit (`mov al, dl`) and 16-bit (`mov ax, dx`) writes MUST preserve upper bits.
@@ -247,7 +247,7 @@ TEST(SleighLLVMTest, X64SubRegister32BitWriteZeroExtendsWhile8And16BitPreserve) 
     }
   )",
                                                 karyo::Arch::X86_64);
-  auto proof8 = karyo::Z3Engine::verify_equiv(*lifted8, *expected8);
+  auto proof8 = karyo::SmtEngine::verify_equiv(*lifted8, *expected8);
   EXPECT_TRUE(proof8.equivalent) << "8-bit GPR write did not preserve upper bits: " << proof8.reason;
 
   //   mov rax, rcx   (48 89 c8)
@@ -268,7 +268,7 @@ TEST(SleighLLVMTest, X64SubRegister32BitWriteZeroExtendsWhile8And16BitPreserve) 
     }
   )",
                                                  karyo::Arch::X86_64);
-  auto proof16 = karyo::Z3Engine::verify_equiv(*lifted16, *expected16);
+  auto proof16 = karyo::SmtEngine::verify_equiv(*lifted16, *expected16);
   EXPECT_TRUE(proof16.equivalent) << "16-bit GPR write did not preserve upper bits: " << proof16.reason;
 }
 
@@ -313,12 +313,12 @@ TEST(SleighLLVMTest, PCodeLoweringPieceMasksLowOperandAndHandlesShifts) {
                                                karyo::Arch::X86_64);
   ASSERT_NE(expected, nullptr);
 
-  auto proof = karyo::Z3Engine::verify_equiv(*lifted, *expected);
+  auto proof = karyo::SmtEngine::verify_equiv(*lifted, *expected);
   EXPECT_TRUE(proof.equivalent) << "CPUI_PIECE failed to mask low operand: " << proof.reason << "\nIR:\n"
                                 << lifted->to_ir_string();
 }
 
-TEST(SleighLLVMTest, Z3NonByteMultipleStoreLoadRoundTripMatchesConcrete) {
+TEST(SleighLLVMTest, SmtNonByteMultipleStoreLoadRoundTripMatchesConcrete) {
   auto mod_store = karyo::LiftedModule::from_ir(R"(
     define i64 @store_load_i12(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
       %slot = alloca i16, align 2
@@ -342,8 +342,8 @@ TEST(SleighLLVMTest, Z3NonByteMultipleStoreLoadRoundTripMatchesConcrete) {
                                               karyo::Arch::X86_64);
   ASSERT_NE(mod_ref, nullptr);
 
-  auto proof = karyo::Z3Engine::verify_equiv(*mod_store, *mod_ref);
-  EXPECT_TRUE(proof.equivalent) << "Non-byte-multiple i12 store/load disagreed in Z3Engine: " << proof.reason;
+  auto proof = karyo::SmtEngine::verify_equiv(*mod_store, *mod_ref);
+  EXPECT_TRUE(proof.equivalent) << "Non-byte-multiple i12 store/load disagreed in SmtEngine: " << proof.reason;
 }
 
 TEST(SleighLLVMTest, SharedX86SemanticsPredicatesAndEvaluators) {
@@ -679,7 +679,7 @@ TEST(SleighLLVMTest, X86RegLayoutMatchesSleighAndStateOrdering) {
   verify_arch(karyo::Arch::X86_64);
   verify_arch(karyo::Arch::X86);
 
-  // Verify raw_state_abi slot ordering consistency between LLVMLifter and Z3Engine for both x64 and x86:
+  // Verify raw_state_abi slot ordering consistency between LLVMLifter and SmtEngine for both x64 and x86:
   // `mov rax, rbx; ret` (slot 1) vs `mov rax, rcx; ret` (slot 2) must be equivalent to themselves
   // and produce a counterexample distinguishing rbx/rcx (ebx/ecx) against each other.
   {
@@ -696,10 +696,10 @@ TEST(SleighLLVMTest, X86RegLayoutMatchesSleighAndStateOrdering) {
     auto mod_a = lifter.lift_cfg(dis.build_cfg(ov_a, 0x140001000ULL), ov_a, "raw64_rbx", opts);
     auto mod_b = lifter.lift_cfg(dis.build_cfg(ov_b, 0x140001000ULL), ov_b, "raw64_rcx", opts);
 
-    auto eq = karyo::Z3Engine::verify_equiv(*mod_a, *mod_a);
+    auto eq = karyo::SmtEngine::verify_equiv(*mod_a, *mod_a);
     EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason;
 
-    auto neq = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto neq = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_EQ(neq.status, karyo::EquivStatus::CounterexampleFound) << neq.reason;
     EXPECT_TRUE(neq.counterexample.contains("rbx"));
     EXPECT_TRUE(neq.counterexample.contains("rcx"));
@@ -719,10 +719,10 @@ TEST(SleighLLVMTest, X86RegLayoutMatchesSleighAndStateOrdering) {
     auto mod_a = lifter.lift_cfg(dis.build_cfg(ov_a, 0x00401000ULL), ov_a, "raw32_ebx", opts);
     auto mod_b = lifter.lift_cfg(dis.build_cfg(ov_b, 0x00401000ULL), ov_b, "raw32_ecx", opts);
 
-    auto eq = karyo::Z3Engine::verify_equiv(*mod_a, *mod_a);
+    auto eq = karyo::SmtEngine::verify_equiv(*mod_a, *mod_a);
     EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason;
 
-    auto neq = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto neq = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_EQ(neq.status, karyo::EquivStatus::CounterexampleFound) << neq.reason;
     EXPECT_TRUE(neq.counterexample.contains("ebx"));
     EXPECT_TRUE(neq.counterexample.contains("ecx"));
@@ -910,8 +910,8 @@ TEST(SleighLLVMTest, ShrByOneSetsOFToPreShiftMSBAndSarByOneClearsOF) {
     ASSERT_TRUE(lifted->verify(&err)) << tc.name << ": " << err;
     auto expected = karyo::LiftedModule::from_ir(tc.expected_ir, karyo::Arch::X86_64);
     ASSERT_NE(expected, nullptr);
-    auto proof = karyo::Z3Engine::verify_equiv(*lifted, *expected);
-    EXPECT_TRUE(proof.equivalent) << tc.name << " failed Z3 equiv: " << proof.reason << "\nIR:\n"
+    auto proof = karyo::SmtEngine::verify_equiv(*lifted, *expected);
+    EXPECT_TRUE(proof.equivalent) << tc.name << " failed SMT equiv: " << proof.reason << "\nIR:\n"
                                   << lifted->to_ir_string();
   }
 }
@@ -2692,7 +2692,7 @@ define i64 @expected(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
 )",
                                                karyo::Arch::X86_64);
   ASSERT_NE(expected, nullptr);
-  auto eq = karyo::Z3Engine::verify_equiv(*rep.module, *expected);
+  auto eq = karyo::SmtEngine::verify_equiv(*rep.module, *expected);
   EXPECT_TRUE(eq.equivalent) << eq.reason << "\n" << rep.module->to_ir_string();
 }
 
@@ -2753,7 +2753,7 @@ TEST(SleighLLVMTest, MergeVarnodeByteIntervalsUnifiesOverlaps) {
   EXPECT_EQ(merged[3].size, 72u);
 }
 
-TEST(SleighLLVMTest, ShiftWidthPreservationInLoweringAndZ3) {
+TEST(SleighLLVMTest, ShiftWidthPreservationInLoweringAndSmt) {
   const std::vector<std::pair<uint32_t, uint64_t>> const_cases = {
       {static_cast<uint32_t>(ghidra::CPUI_INT_LEFT), 0x00ULL},
       {static_cast<uint32_t>(ghidra::CPUI_INT_RIGHT), 0x00ULL},
@@ -2783,7 +2783,7 @@ define i64 @f(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
         "define i64 @exp(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) { ret i64 " + std::to_string(expected_bits) + " }",
         karyo::Arch::X86_64);
     ASSERT_NE(exp_lm, nullptr);
-    auto eq = karyo::Z3Engine::verify_equiv(*lm, *exp_lm);
+    auto eq = karyo::SmtEngine::verify_equiv(*lm, *exp_lm);
     EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason << "\n" << lm->to_ir_string();
     EXPECT_TRUE(eq.equivalent);
   }
@@ -2847,7 +2847,7 @@ define i64 @ref(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
 })";
     auto ref_lm = karyo::LiftedModule::from_ir(ref_ir, karyo::Arch::X86_64);
     ASSERT_NE(ref_lm, nullptr);
-    auto eq = karyo::Z3Engine::verify_equiv(*lm, *ref_lm);
+    auto eq = karyo::SmtEngine::verify_equiv(*lm, *ref_lm);
     EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason << "\n" << lm->to_ir_string();
     EXPECT_TRUE(eq.equivalent);
   }
@@ -2919,7 +2919,7 @@ TEST(SleighLLVMTest, X86DivIdivQuotientOverflowTraps) {
     EXPECT_NE(cir.find("@llvm.trap"), std::string::npos) << cir;
   }
 
-  // 3. Valid in-range unsigned div: 10 / 3 == 3 without trapping, Z3-equivalent between lifter and concolic.
+  // 3. Valid in-range unsigned div: 10 / 3 == 3 without trapping, SMT-equivalent between lifter and concolic.
   const std::vector<uint8_t> udiv_ok_code = {
       0x31, 0xD2,                    // xor edx, edx
       0xB8, 0x0A, 0x00, 0x00, 0x00,  // mov eax, 10
@@ -3188,7 +3188,7 @@ TEST(SleighLLVMTest, FencesAndLockAtomicsLowering) {
   }
 
   // 6. ConcolicExplorer scalarizes private local-stack `xchg [rsp], rax` with zero fences/atomics
-  //    and preserves pure `memory(none)` verifiable by Z3Engine.
+  //    and preserves pure `memory(none)` verifiable by SmtEngine.
   {
     const std::vector<uint8_t> stack_xchg_code = {
         0x48, 0x83, 0xEC, 0x10,  // sub rsp, 16
@@ -3217,7 +3217,7 @@ TEST(SleighLLVMTest, FencesAndLockAtomicsLowering) {
     auto ref_lm = karyo::LiftedModule::from_ir(
         "define i64 @ref_stack_xchg(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) { ret i64 %rcx }", karyo::Arch::X86_64);
     ASSERT_NE(ref_lm, nullptr);
-    auto eq = karyo::Z3Engine::verify_equiv(*rep.module, *ref_lm);
+    auto eq = karyo::SmtEngine::verify_equiv(*rep.module, *ref_lm);
     EXPECT_TRUE(eq.equivalent) << eq.reason << "\n" << ir;
   }
 

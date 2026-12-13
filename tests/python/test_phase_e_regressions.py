@@ -291,7 +291,7 @@ entry:
 
 def test_mba_simplify_bool_linear_interpolation_and_select_store_arena_sroa():
     """mba_simplify lowers boolean linear interpolation (`a + (b - a)*bit01`, `a - (a - b)*bit01`,
-    `C0 + C1*bit01`, `C0 + (x - C0)*bit01`) to SelectInst (Z3-proven equivalent), and
+    `C0 + C1*bit01`, `C0 + (x - C0)*bit01`) to SelectInst (SMT-proven equivalent), and
     promote_memory_arena splits predicated select stores so arenas SROA without escaping."""
     ir_text = """
 define i64 @test_bool_lerp(i64 %a, i64 %b, i64 %raw) {
@@ -326,8 +326,8 @@ entry:
     assert "mul i64" not in opt.text, f"Expected all boolean lerp muls eliminated:\n{opt.text}"
     assert "select i1" in opt.text, f"Expected SelectInst lowering:\n{opt.text}"
 
-    proof = karyo.z3.verify_equiv(orig, opt)
-    assert proof.equivalent, f"Z3 equivalence failed: {proof}\n{opt.text}"
+    proof = karyo.smt.verify_equiv(orig, opt)
+    assert proof.equivalent, f"SMT equivalence failed: {proof}\n{opt.text}"
 
     # Verify predicated store between dummy stack slot and heap ptr splits cleanly and unlocks SROA.
     arena_ir = """
@@ -429,7 +429,7 @@ entry:
     assert "ptrtoint" in ir.text
 
     # 4. cobra_simplify accepts total_timeout_ms and max_exprs budgets cleanly
-    assert ir.cobra_simplify(verify_z3=True, total_timeout_ms=500, max_exprs=10) == 0
+    assert ir.cobra_simplify(verify_smt=True, total_timeout_ms=500, max_exprs=10) == 0
     ok, err = ir.verify()
     assert ok, err
 
@@ -588,9 +588,9 @@ entry:
 
     # %s0+%s1-%a and %s2+%s3-%a both vanish completely, leaving only the single merged select.
     assert ir_opt.text.count(" select ") == 1, f"Expected redundant select pairs to collapse:\n{ir_opt.text}"
-    # Formal Z3 equivalence check against the unsimplified IR.
-    eq = karyo.z3.verify_equiv(ir_orig, ir_opt)
-    assert eq.equivalent, f"Select pair collapse broke Z3 equivalence:\n{ir_opt.text}"
+    # Formal SMT equivalence check against the unsimplified IR.
+    eq = karyo.smt.verify_equiv(ir_orig, ir_opt)
+    assert eq.equivalent, f"Select pair collapse broke SMT equivalence:\n{ir_opt.text}"
 
 
 def test_concolic_local_frame_negative_stack_const_and_full_top_sizing(tmp_path):
@@ -745,8 +745,8 @@ dead:
     assert "201" in ir_opt.text and "200" not in ir_opt.text, (
         f"Expected dominating bit == 1 to fold arm1 to constant 201:\n{ir_opt.text}"
     )
-    eq = karyo.z3.verify_equiv(ir_orig, ir_opt)
-    assert eq.equivalent, f"Odd-affine modular inverse broke Z3 equivalence:\n{ir_opt.text}"
+    eq = karyo.smt.verify_equiv(ir_orig, ir_opt)
+    assert eq.equivalent, f"Odd-affine modular inverse broke SMT equivalence:\n{ir_opt.text}"
 
 
 def test_finite_set_prop_phi_bit_invariant():
@@ -796,7 +796,7 @@ exit:
 
 def test_branch_cond_prop_lowers_select_tree_switch_and_specializes_uses():
     """branch_cond_prop lowers switch(select-tree of constants) to br i1, sinks pure chains, and specializes selects."""
-    # 1. Acyclic 3-way select-tree switch verified formally with Z3.
+    # 1. Acyclic 3-way select-tree switch verified formally with Bitwuzla.
     ir_acyclic = """
 target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-pc-windows-msvc"
@@ -846,8 +846,8 @@ common.ret:
     assert "switch i64" not in mod_opt.text, f"Expected switch on select tree lowered to branches:\n{mod_opt.text}"
     assert "select i1" not in mod_opt.text, f"Expected correlated selects specialized away on all arms:\n{mod_opt.text}"
     assert "1000" in mod_opt.text, f"Expected arm_c1_true to fold v_outer+1 -> 1000:\n{mod_opt.text}"
-    eq = karyo.z3.verify_equiv(mod_orig, mod_opt)
-    assert eq.equivalent, f"branch_cond_prop broke Z3 equivalence:\n{mod_opt.text}"
+    eq = karyo.smt.verify_equiv(mod_orig, mod_opt)
+    assert eq.equivalent, f"branch_cond_prop broke SMT equivalence:\n{mod_opt.text}"
 
     # 2. Self-looping switch with PHI update on back-edge and dead default block.
     ir_loop = """
@@ -1238,8 +1238,8 @@ def_bb:
     assert "[ %x, %entry ]" in txt or "ret i64 %x" in txt, f"Expected arm10 specialized to %x:\n{txt}"
     assert "add i64 %down, 7" in txt, f"Expected arm20 specialized (%a -> 7, %m1 -> 0):\n{txt}"
     assert "d_join:" not in txt, f"Expected correlated diamond threaded:\n{txt}"
-    eq = karyo.z3.verify_equiv(orig, opt)
-    assert eq.equivalent, f"branch_cond_prop broke Z3 equivalence:\n{txt}"
+    eq = karyo.smt.verify_equiv(orig, opt)
+    assert eq.equivalent, f"branch_cond_prop broke SMT equivalence:\n{txt}"
 
 
 

@@ -10,7 +10,7 @@
 namespace karyo {
 
 /// Canonical x86 / x86-64 architectural register layout shared across LLVMLifter,
-/// ConcolicExplorer, Z3Engine, and func_summary.
+/// ConcolicExplorer, SmtEngine, and func_summary.
 struct X86RegDesc {
   const char* name;
   uint64_t sleigh_offset;  // Offset in SLEIGH x86/x86-64 register space

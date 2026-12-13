@@ -4,7 +4,7 @@
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/pe_patcher.hpp>
-#include <karyo/z3_engine.hpp>
+#include <karyo/smt_engine.hpp>
 
 #include <Zydis/Zydis.h>
 #include <llvm/IR/Instructions.h>
@@ -2535,7 +2535,7 @@ struct EvalOutcome {
 };
 
 EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const std::vector<uint8_t>& code,
-                           const std::string& pipeline, bool use_concolic, bool verify_z3,
+                           const std::string& pipeline, bool use_concolic, bool verify_smt,
                            const std::vector<std::array<uint64_t, 4>>& inputs, Disassembler& disasm, LLVMLifter& lifter,
                            MicroEmulator& emu, bool corpus_mode = false,
                            std::vector<std::string>* live_userops_out = nullptr) {
@@ -2683,30 +2683,30 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
     }
   }
 
-  // Optional Z3 equivalence oracle: compare raw unoptimized lifted IR vs optimized IR
-  if (verify_z3 && !use_concolic && !pipeline.empty()) {
+  // Optional SMT equivalence oracle: compare raw unoptimized lifted IR vs optimized IR
+  if (verify_smt && !use_concolic && !pipeline.empty()) {
     try {
       auto cfg = disasm.build_cfg(orig_img->base_overlay(), entry_va, {}, 128);
       LiftOptions raw_opts;
       raw_opts.opt_pipeline =
           (pipeline.find("stack_promote") != std::string::npos) ? "stack_promote,mem2reg" : "mem2reg";
       auto raw_mod = lifter.lift_cfg(cfg, orig_img->base_overlay(), "fuzz_fn", raw_opts);
-      EquivOptions zopts;
-      zopts.overlay = &orig_img->base_overlay();
-      zopts.fuzz_rounds = 4;
-      zopts.timeout_ms = 500;
-      zopts.max_loop_iters = 4;
-      auto zres = Z3Engine::verify_equiv(*raw_mod, *mod, zopts);
-      if (zres.status == EquivStatus::CounterexampleFound) {
+      EquivOptions sopts;
+      sopts.overlay = &orig_img->base_overlay();
+      sopts.fuzz_rounds = 4;
+      sopts.timeout_ms = 500;
+      sopts.max_loop_iters = 4;
+      auto sres = SmtEngine::verify_equiv(*raw_mod, *mod, sopts);
+      if (sres.status == EquivStatus::CounterexampleFound) {
         res.ok = false;
-        res.kind = "z3_counterexample";
-        res.detail = "Z3 found counterexample between raw and optimized IR: " + zres.reason;
+        res.kind = "smt_counterexample";
+        res.detail = "SMT found counterexample between raw and optimized IR: " + sres.reason;
         res.ir_text = mod->to_ir_string();
         return res;
       }
     } catch (const std::exception& e) {
       res.ok = false;
-      res.kind = "z3_exception";
+      res.kind = "smt_exception";
       res.detail = e.what();
       res.ir_text = mod->to_ir_string();
       return res;
@@ -2793,7 +2793,7 @@ EvalOutcome test_candidate(Arch arch, const std::vector<uint8_t>& pe_tmpl, const
 }
 
 GeneratedFunc shrink_func(Arch arch, const std::vector<uint8_t>& pe_tmpl, GeneratedFunc gf, const std::string& pipeline,
-                          bool use_concolic, bool verify_z3, const std::vector<std::array<uint64_t, 4>>& inputs,
+                          bool use_concolic, bool verify_smt, const std::vector<std::array<uint64_t, 4>>& inputs,
                           Disassembler& disasm, LLVMLifter& lifter, MicroEmulator& emu, const std::string& target_kind,
                           bool corpus_mode = false) {
   bool progress = true;
@@ -2802,7 +2802,7 @@ GeneratedFunc shrink_func(Arch arch, const std::vector<uint8_t>& pe_tmpl, Genera
     for (size_t i = 0; i < gf.body.size(); ++i) {
       GeneratedFunc cand = gf;
       cand.body.erase(cand.body.begin() + static_cast<ptrdiff_t>(i));
-      auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, verify_z3, inputs, disasm,
+      auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, verify_smt, inputs, disasm,
                                lifter, emu, corpus_mode);
       if (!ev.ok && ev.kind == target_kind) {
         gf = std::move(cand);
@@ -2814,7 +2814,7 @@ GeneratedFunc shrink_func(Arch arch, const std::vector<uint8_t>& pe_tmpl, Genera
   if (!gf.corpus_harness && gf.has_stack_frame) {
     GeneratedFunc cand = gf;
     cand.has_stack_frame = false;
-    auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, verify_z3, inputs, disasm,
+    auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, verify_smt, inputs, disasm,
                              lifter, emu, corpus_mode);
     if (!ev.ok && ev.kind == target_kind) {
       gf = std::move(cand);
@@ -2823,7 +2823,7 @@ GeneratedFunc shrink_func(Arch arch, const std::vector<uint8_t>& pe_tmpl, Genera
   if (gf.uses_xmm) {
     GeneratedFunc cand = gf;
     cand.uses_xmm = false;
-    auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, verify_z3, inputs, disasm,
+    auto ev = test_candidate(arch, pe_tmpl, cand.assemble(arch), pipeline, use_concolic, verify_smt, inputs, disasm,
                              lifter, emu, corpus_mode);
     if (!ev.ok && ev.kind == target_kind) {
       gf = std::move(cand);
@@ -2858,7 +2858,7 @@ std::string hex_str(const std::vector<uint8_t>& bytes) {
 int main(int argc, char** argv) {
   Arch arch = Arch::X86_64;
   FuzzMode mode = FuzzMode::Lifter;
-  bool verify_z3 = false;
+  bool verify_smt = false;
   uint64_t duration_sec = 60;
   size_t jobs = std::max<size_t>(1, std::min<size_t>(4, std::thread::hardware_concurrency()));
   uint64_t base_seed = 0x5EED123456789ABCULL;
@@ -2879,8 +2879,8 @@ int main(int argc, char** argv) {
       if (v == "concolic") mode = FuzzMode::Concolic;
       else if (v == "both") mode = FuzzMode::Both;
       else mode = FuzzMode::Lifter;
-    } else if (a == "--verify-z3") {
-      verify_z3 = true;
+    } else if (a == "--verify-smt") {
+      verify_smt = true;
     } else if (a == "--duration" && i + 1 < argc) {
       duration_sec = std::stoull(argv[++i]);
     } else if (a == "--jobs" && i + 1 < argc) {
@@ -2900,7 +2900,7 @@ int main(int argc, char** argv) {
     } else if (a == "--corpus-max-files" && i + 1 < argc) {
       corpus_max_files = std::stoull(argv[++i]);
     } else if (a == "-h" || a == "--help") {
-      std::cout << "Usage: karyo-fuzzer [--arch x86_64|x86] [--mode lifter|concolic|both] [--verify-z3]\n"
+      std::cout << "Usage: karyo-fuzzer [--arch x86_64|x86] [--mode lifter|concolic|both] [--verify-smt]\n"
                 << "                    [--duration SEC] [--jobs N] [--seed SEED] [--pipeline STR]\n"
                 << "                    [--out-dir DIR] [--min-insns N] [--max-insns N]\n"
                 << "                    [--corpus-exe DIR_OR_FILE]... [--corpus-max-files N]\n";
@@ -2994,7 +2994,7 @@ int main(int argc, char** argv) {
         auto code = gf.assemble(arch);
 
         std::vector<std::string> live_userops;
-        auto ev = test_candidate(arch, pe_tmpl, code, pipe, use_concolic, verify_z3, inputs, disasm, lifter, emu,
+        auto ev = test_candidate(arch, pe_tmpl, code, pipe, use_concolic, verify_smt, inputs, disasm, lifter, emu,
                                  corpus_mode, corpus_mode ? &live_userops : nullptr);
         if (ev.skipped) {
           if (!live_userops.empty()) {
@@ -3009,10 +3009,10 @@ int main(int argc, char** argv) {
 
         if (!ev.ok) {
           total_bugs.fetch_add(1, std::memory_order_relaxed);
-          auto min_gf = shrink_func(arch, pe_tmpl, std::move(gf), pipe, use_concolic, verify_z3, inputs, disasm, lifter,
-                                    emu, ev.kind, corpus_mode);
+          auto min_gf = shrink_func(arch, pe_tmpl, std::move(gf), pipe, use_concolic, verify_smt, inputs, disasm,
+                                    lifter, emu, ev.kind, corpus_mode);
           auto min_code = min_gf.assemble(arch);
-          auto min_ev = test_candidate(arch, pe_tmpl, min_code, pipe, use_concolic, verify_z3, inputs, disasm, lifter,
+          auto min_ev = test_candidate(arch, pe_tmpl, min_code, pipe, use_concolic, verify_smt, inputs, disasm, lifter,
                                        emu, corpus_mode);
 
           std::ostringstream sig_ss;

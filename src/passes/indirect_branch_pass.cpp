@@ -2,7 +2,7 @@
 
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
-#include <karyo/z3_engine.hpp>
+#include <karyo/smt_engine.hpp>
 
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Function.h>
@@ -21,7 +21,7 @@ namespace karyo::passes {
 uint32_t resolve_indirect_branches(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint32_t max_targets,
                                    uint32_t timeout_ms) {
   std::vector<EnumeratedIndirectSite> sites =
-      Z3Engine::enumerate_indirect_sites(mod, arch, overlay, max_targets, timeout_ms, /*max_loop_iters=*/4);
+      SmtEngine::enumerate_indirect_sites(mod, arch, overlay, max_targets, timeout_ms, /*max_loop_iters=*/4);
   if (sites.empty()) return 0;
 
   // Group enumerated sites by owning Function so multi-function modules are handled cleanly.

@@ -15,7 +15,7 @@
 #include <karyo/intrinsics.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/project.hpp>
-#include <karyo/z3_engine.hpp>
+#include <karyo/smt_engine.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -543,9 +543,9 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   nb::object ind = cfg.attr("indirect");
   opts.indirect.finite_domain = py_to_bool(ind.attr("finite_domain"));
   opts.indirect.max_rounds = nb::cast<uint32_t>(ind.attr("max_rounds"));
-  opts.indirect.use_z3 = py_to_bool(ind.attr("use_z3"));
-  opts.indirect.z3_timeout_ms = nb::cast<uint32_t>(ind.attr("z3_timeout_ms"));
-  opts.indirect.z3_max_blocks = nb::cast<uint32_t>(ind.attr("z3_max_blocks"));
+  opts.indirect.use_smt = py_to_bool(ind.attr("use_smt"));
+  opts.indirect.smt_timeout_ms = nb::cast<uint32_t>(ind.attr("smt_timeout_ms"));
+  opts.indirect.smt_max_blocks = nb::cast<uint32_t>(ind.attr("smt_max_blocks"));
   opts.indirect.recover_rsp_on_resume = py_to_bool(ind.attr("recover_rsp_on_resume"));
 
   // ConcolicPostOptSpec
@@ -1023,7 +1023,7 @@ NB_MODULE(_karyo_native, m) {
   nb::class_<karyo::CoBRASimplifyResult>(m, "CoBRAResult")
       .def_ro("simplified", &karyo::CoBRASimplifyResult::simplified)
       .def_ro("verified", &karyo::CoBRASimplifyResult::verified)
-      .def_ro("z3_proven", &karyo::CoBRASimplifyResult::z3_proven)
+      .def_ro("smt_proven", &karyo::CoBRASimplifyResult::smt_proven)
       .def_ro("spot_checked", &karyo::CoBRASimplifyResult::spot_checked)
       .def_ro("input_expr", &karyo::CoBRASimplifyResult::input_expr)
       .def_ro("output_expr", &karyo::CoBRASimplifyResult::output_expr)
@@ -1036,7 +1036,7 @@ NB_MODULE(_karyo_native, m) {
         nb::dict d;
         d["simplified"] = r.simplified;
         d["verified"] = r.verified;
-        d["z3_proven"] = r.z3_proven;
+        d["smt_proven"] = r.smt_proven;
         d["spot_checked"] = r.spot_checked;
         d["input_expr"] = r.input_expr;
         d["output_expr"] = r.output_expr;
@@ -1634,13 +1634,13 @@ NB_MODULE(_karyo_native, m) {
            [](karyo::LiftedModule& mod) { return karyo::passes::localize_stack_frame(mod.module(), mod.arch()); })
       .def(
           "simplify_mba_cobra",
-          [](karyo::LiftedModule& mod, bool verify_z3, uint32_t max_vars, uint32_t min_ast_size,
+          [](karyo::LiftedModule& mod, bool verify_smt, uint32_t max_vars, uint32_t min_ast_size,
              uint32_t total_timeout_ms, uint32_t max_exprs) {
             nb::gil_scoped_release rel;
-            return karyo::passes::simplify_mba_cobra(mod.module(), verify_z3, max_vars, min_ast_size, total_timeout_ms,
+            return karyo::passes::simplify_mba_cobra(mod.module(), verify_smt, max_vars, min_ast_size, total_timeout_ms,
                                                      max_exprs);
           },
-          nb::arg("verify_z3") = true, nb::arg("max_vars") = 16, nb::arg("min_ast_size") = 3,
+          nb::arg("verify_smt") = true, nb::arg("max_vars") = 16, nb::arg("min_ast_size") = 3,
           nb::arg("total_timeout_ms") = 0, nb::arg("max_exprs") = 0)
       .def(
           "fold_opaque_predicates",
@@ -1655,7 +1655,7 @@ NB_MODULE(_karyo_native, m) {
             std::vector<karyo::IndirectTargetSet> sets;
             {
               nb::gil_scoped_release rel;
-              sets = karyo::Z3Engine::enumerate_indirect_targets(mod, ov, max_targets, timeout_ms);
+              sets = karyo::SmtEngine::enumerate_indirect_targets(mod, ov, max_targets, timeout_ms);
             }
             nb::list out;
             for (const auto& s : sets) {
@@ -2124,15 +2124,15 @@ NB_MODULE(_karyo_native, m) {
 
   m.def(
       "cobra_simplify_expr",
-      [](const std::string& expr, uint32_t bitwidth, bool verify_z3, uint32_t max_vars, uint32_t z3_timeout_ms) {
+      [](const std::string& expr, uint32_t bitwidth, bool verify_smt, uint32_t max_vars, uint32_t smt_timeout_ms) {
         nb::gil_scoped_release rel;
-        return karyo::CoBRAEngine::simplify_expression(expr, bitwidth, verify_z3, max_vars, z3_timeout_ms);
+        return karyo::CoBRAEngine::simplify_expression(expr, bitwidth, verify_smt, max_vars, smt_timeout_ms);
       },
-      nb::arg("expr"), nb::arg("bitwidth") = 64, nb::arg("verify_z3") = true, nb::arg("max_vars") = 16,
-      nb::arg("z3_timeout_ms") = 1500);
+      nb::arg("expr"), nb::arg("bitwidth") = 64, nb::arg("verify_smt") = true, nb::arg("max_vars") = 16,
+      nb::arg("smt_timeout_ms") = 1500);
 
   m.def(
-      "z3_verify_equiv",
+      "smt_verify_equiv",
       [](const karyo::LiftedModule& ma, const karyo::LiftedModule& mb, const karyo::OverlayMap* ov,
          uint32_t fuzz_rounds, uint32_t timeout_ms, uint32_t max_loop_iters) {
         karyo::EquivOptions opts;
@@ -2141,7 +2141,7 @@ NB_MODULE(_karyo_native, m) {
         opts.max_loop_iters = max_loop_iters;
         opts.overlay = ov;
         nb::gil_scoped_release rel;
-        return karyo::Z3Engine::verify_equiv(ma, mb, opts);
+        return karyo::SmtEngine::verify_equiv(ma, mb, opts);
       },
       nb::arg("mod_a"), nb::arg("mod_b"), nb::arg("overlay").none() = nullptr, nb::arg("fuzz_rounds") = 64,
       nb::arg("timeout_ms") = 5000, nb::arg("max_loop_iters") = 4);

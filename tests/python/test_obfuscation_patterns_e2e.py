@@ -94,7 +94,7 @@ def test_rolling_xor_string_decryption_folds_to_plaintext(tmp_path: Path) -> Non
 
         ir = fn_decrypt.lift(
             overlay=ov,
-            opt_pipeline=passes.DEOBF_Z3_PIPELINE
+            opt_pipeline=passes.DEOBF_SMT_PIPELINE
             + [passes.O3, passes.OverlayFold, passes.SCCP, passes.InstCombine],
         )
         ok, err = ir.verify()
@@ -168,7 +168,7 @@ def test_cff_simple_switch_dispatcher_deobfuscation(tmp_path: Path) -> None:
         ir_raw = fn.lift(opt_pipeline=passes.CLEAN_LIFT_PIPELINE)
         assert ir_raw.metrics.block_count >= 8
 
-        ir_deobf = fn.lift(opt_pipeline=passes.DEOBF_Z3_PIPELINE + [passes.O3])
+        ir_deobf = fn.lift(opt_pipeline=passes.DEOBF_SMT_PIPELINE + [passes.O3])
         ok, err = ir_deobf.verify()
         assert ok, err
         assert ir_deobf.metrics.block_count <= 4, ir_deobf.text
@@ -229,7 +229,7 @@ def test_cff_obfuscated_xor_dispatcher_deobfuscation(tmp_path: Path) -> None:
         ir_raw = fn.lift(opt_pipeline=passes.CLEAN_LIFT_PIPELINE)
         assert ir_raw.metrics.block_count >= 8
 
-        ir_deobf = fn.lift(opt_pipeline=passes.DEOBF_Z3_PIPELINE + [passes.O3])
+        ir_deobf = fn.lift(opt_pipeline=passes.DEOBF_SMT_PIPELINE + [passes.O3])
         ok, err = ir_deobf.verify()
         assert ok, err
         assert ir_deobf.metrics.block_count <= 4, ir_deobf.text

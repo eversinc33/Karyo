@@ -1,4 +1,4 @@
-"""Phase 5 E2E tests for Trail of Bits CoBRA MBA integration + Z3 & Emulation verification."""
+"""Phase 5 E2E tests for Trail of Bits CoBRA MBA integration + Bitwuzla & Emulation verification."""
 
 from __future__ import annotations
 
@@ -15,49 +15,49 @@ def test_cobra_standalone_expression_api() -> None:
     res = karyo.cobra_simplify(
         "((x | 23696) * (x & 23696)) + (((x & 23696) ^ 23696) * (x & 41839))",
         bitwidth=16,
-        verify_z3=True,
+        verify_smt=True,
     )
     assert res.simplified, res.to_dict()
-    assert res.verified and res.z3_proven
+    assert res.verified and res.smt_proven
     assert "23696" in res.output_expr
     assert "41839" not in res.output_expr
 
     # 2. Standalone 32-bit multi-variable MBA expression
-    res2 = karyo.cobra_simplify("((a^b)&c) | ((a&b)^c)", bitwidth=32, verify_z3=True)
+    res2 = karyo.cobra_simplify("((a^b)&c) | ((a&b)^c)", bitwidth=32, verify_smt=True)
     assert res2.simplified is True
     assert res2.verified is True
-    assert res2.z3_proven is True
+    assert res2.smt_proven is True
     assert res2.spot_checked is True
     assert set(res2.active_variables) == {"a", "b", "c"}
 
 
-def test_cobra_expression_fail_closed_on_z3_timeout_and_spot_check_flag() -> None:
-    # 1. Provable linear MBA: spot_checked, z3_proven, verified, simplified are all True
-    provable = karyo.cobra_simplify("(x ^ y) + 2 * (x & y)", bitwidth=64, verify_z3=True)
+def test_cobra_expression_fail_closed_on_smt_timeout_and_spot_check_flag() -> None:
+    # 1. Provable linear MBA: spot_checked, smt_proven, verified, simplified are all True
+    provable = karyo.cobra_simplify("(x ^ y) + 2 * (x & y)", bitwidth=64, verify_smt=True)
     assert provable.simplified is True
     assert provable.spot_checked is True
-    assert provable.z3_proven is True
+    assert provable.smt_proven is True
     assert provable.verified is True
     assert provable.output_expr == "x + y"
 
-    # 2. Explicit verify_z3=False: simplified + spot_checked, but NOT verified or z3_proven
-    spot_only = karyo.cobra_simplify("(x ^ y) + 2 * (x & y)", bitwidth=64, verify_z3=False)
+    # 2. Explicit verify_smt=False: simplified + spot_checked, but NOT verified or smt_proven
+    spot_only = karyo.cobra_simplify("(x ^ y) + 2 * (x & y)", bitwidth=64, verify_smt=False)
     assert spot_only.simplified is True
     assert spot_only.spot_checked is True
-    assert spot_only.z3_proven is False
+    assert spot_only.smt_proven is False
     assert spot_only.verified is False
     assert spot_only.output_expr == "x + y"
 
-    # 3. Wide non-linear bvmul MBA that times out in Z3 -> MUST fail closed
+    # 3. Wide non-linear bvmul MBA that times out in Bitwuzla -> MUST fail closed
     quad_mixed = (
         "-357*(x&~y)*(x&y)+102*(x&~y)*(x&~y)+374*(x&~y)*~(x^y)"
         "-306*(x&~y)*~(x|y)-17*(x&~y)*~(x|~y)-105*~(x|~y)*(x&y)+30*~(x|~y)*(x&~y)"
         "+110*~(x|~y)*~(x^y)-90*~(x|~y)*~(x|y)-5*~(x|~y)*~(x|~y)+34*(x&~y)*~x"
         "-85*(x&~y)*~y+10*~(x|~y)*~x-25*~(x|~y)*~y"
     )
-    timed_out = karyo.cobra_simplify(quad_mixed, bitwidth=64, verify_z3=True, z3_timeout_ms=1)
+    timed_out = karyo.cobra_simplify(quad_mixed, bitwidth=64, verify_smt=True, smt_timeout_ms=1)
     assert timed_out.spot_checked is True
-    assert timed_out.z3_proven is False
+    assert timed_out.smt_proven is False
     assert timed_out.verified is False
     assert timed_out.simplified is False
 
@@ -67,8 +67,8 @@ def test_remus_style_mixed_product_mba_wstring_decryptor_deobf_and_verify(
 ) -> None:
     """End-to-end test reproducing Remus Stealer's `0x140008EA0` mixed-product MBA wide-string
     decryption loop (`(uint16_t)(((i|0x5C90)*(i&0x5C90) + ((i&0x5C90)^0x5C90)*(i&0xA36F)) ^ enc[i-1])`),
-    simplifying it via `passes.CoBRAMBA`, proving equivalence with Z3 & relocated-PE `verify_by_emulation`,
-    and exercising `ir.cobra_simplify(verify_z3=True)` directly.
+    simplifying it via `passes.CoBRAMBA`, proving equivalence with Bitwuzla & relocated-PE `verify_by_emulation`,
+    and exercising `ir.cobra_simplify(verify_smt=True)` directly.
     """
     plaintext = "\\BaseNamedObjects\\\x00"
     enc_words = []
@@ -136,12 +136,12 @@ def test_remus_style_mixed_product_mba_wstring_decryptor_deobf_and_verify(
     proj = karyo.create(exe_path, ws_dir)
     fn = proj.func(0x140001000)
 
-    # 1. Verify `DEOBF_Z3_PIPELINE` (with `CoBRAMBA`) eliminates the mixed-product `0xA36F` (41839)
+    # 1. Verify `DEOBF_SMT_PIPELINE` (with `CoBRAMBA`) eliminates the mixed-product `0xA36F` (41839)
     with proj.experiment("cobra_deobf_loop") as exp:
         raw_ir = fn.lift(opt_pipeline=passes.CLEAN_LIFT_PIPELINE)
         assert "41839" in raw_ir.text
 
-        deobf_ir = fn.lift(opt_pipeline=passes.DEOBF_Z3_PIPELINE)
+        deobf_ir = fn.lift(opt_pipeline=passes.DEOBF_SMT_PIPELINE)
         ok, err = deobf_ir.verify()
         assert ok, err
         assert "41839" not in deobf_ir.text, deobf_ir.text
@@ -170,7 +170,7 @@ def test_remus_style_mixed_product_mba_wstring_decryptor_deobf_and_verify(
     )
     assert emu.snapshots[0x60020000].decode("utf-16le") == plaintext
 
-    # 2. Test direct `ir.cobra_simplify(verify_z3=True)` workflow on a fresh workspace
+    # 2. Test direct `ir.cobra_simplify(verify_smt=True)` workflow on a fresh workspace
     ws_api = tmp_path / "remus_api.karyo"
     api_proj = karyo.create(exe_path, ws_api)
     api_fn = api_proj.func(0x140001000)
@@ -178,9 +178,9 @@ def test_remus_style_mixed_product_mba_wstring_decryptor_deobf_and_verify(
         base_ir = api_fn.lift(opt_pipeline=passes.CLEAN_LIFT_PIPELINE)
         before_insns = base_ir.metrics.insn_count
         work_ir = karyo.module_from_bitcode(base_ir.bitcode, arch=api_proj.arch, entry_va=api_fn.va)
-        roots = work_ir.cobra_simplify(verify_z3=True)
+        roots = work_ir.cobra_simplify(verify_smt=True)
         work_ir.run_passes("instcombine<max-iterations=4>,simplifycfg,dce")
-        proof = karyo.z3.verify_equiv(base_ir, work_ir, overlay=api_fn.overlay)
+        proof = karyo.smt.verify_equiv(base_ir, work_ir, overlay=api_fn.overlay)
         assert proof.status != "counterexample_found"
         assert roots >= 1
         assert work_ir.metrics.insn_count < before_insns

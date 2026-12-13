@@ -1,5 +1,5 @@
 """Tests for PE32 HIGHLOW relocations, single merged .reloc, multi-callsite & x86 stack arity
-inference, x64 .pdata/.xdata unwind info, XMM0 FP arg binding, and Z3 switch recovery.
+inference, x64 .pdata/.xdata unwind info, XMM0 FP arg binding, and SMT switch recovery.
 """
 
 from __future__ import annotations
@@ -339,8 +339,8 @@ def test_x64_xmm0_fp_arg_binding(tmp_path: Path) -> None:
     assert "fptosi double" in res.ir.text
 
 
-def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> None:
-    """1b/2.2: Symbolic BRANCHIND jump table in ConcolicExplorer expands via Z3 into SwitchInst."""
+def test_concolic_smt_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> None:
+    """1b/2.2: Symbolic BRANCHIND jump table in ConcolicExplorer expands via Bitwuzla into SwitchInst."""
     text = bytearray(b"\xCC" * 0x400)
     # 0x140001000: sub rsp, 0x28; and ecx, 3; movabs rax, 0x140002000; jmp qword ptr [rax + rcx*8]
     entry = (
@@ -358,14 +358,14 @@ def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> No
     rdata = bytearray(0x200)
     struct.pack_into("<QQQQ", rdata, 0, 0x140001100, 0x140001110, 0x140001120, 0x140001130)
 
-    exe = tmp_path / "z3_switch.exe"
+    exe = tmp_path / "smt_switch.exe"
     exe.write_bytes(build_pe64_three_sections(bytes(text), bytes(rdata)))
     proj = karyo.create(exe, tmp_path / "ws")
     ov = proj.overlay
     ov.add_const(0x140002000, bytes(rdata[:32]), label="jtbl")
 
-    # Default resolve_indirect_z3=False never invokes Z3 silently.
-    res_no_z3 = proj.explore_concolic(
+    # Default use_smt=False never invokes SMT silently.
+    res_no_smt = proj.explore_concolic(
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             func_name="sub_140001000",
@@ -373,15 +373,15 @@ def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> No
         ),
         overlay=ov,
     )
-    assert res_no_z3.ir.verify()[0]
-    assert "karyo.jump_indirect" in res_no_z3.ir.text
+    assert res_no_smt.ir.verify()[0]
+    assert "karyo.jump_indirect" in res_no_smt.ir.text
 
     res = proj.explore_concolic(
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             func_name="sub_140001000",
             num_args=1,
-            indirect=karyo.ConcolicIndirectSpec(use_z3=True),
+            indirect=karyo.ConcolicIndirectSpec(use_smt=True),
         ),
         overlay=ov,
     )
@@ -396,14 +396,14 @@ def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> No
         or "mul i64" in res.ir.text
     )
 
-    patched = tmp_path / "z3_switch.patched.exe"
+    patched = tmp_path / "smt_switch.patched.exe"
     with proj.experiment("sw") as exp:
         r2 = proj.explore_concolic(
             karyo.ConcolicConfig(
                 entry_va=0x140001000,
                 func_name="sub_140001000",
                 num_args=1,
-                indirect=karyo.ConcolicIndirectSpec(use_z3=True),
+                indirect=karyo.ConcolicIndirectSpec(use_smt=True),
             ),
             overlay=ov,
         )
@@ -417,8 +417,8 @@ def test_concolic_z3_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> No
     assert eq.passed, eq.reason
 
 
-def test_concolic_z3_verify_equiv_raw_vs_optimized(tmp_path: Path) -> None:
-    """4: Prove semantic equivalence (Z3 QF_BV) between raw and optimized ConcolicExplorer IR."""
+def test_concolic_smt_verify_equiv_raw_vs_optimized(tmp_path: Path) -> None:
+    """4: Prove semantic equivalence (Bitwuzla QF_BV) between raw and optimized ConcolicExplorer IR."""
     # Linear MBA `(rcx ^ rdx) + 2 * (rcx & rdx)` == `rcx + rdx`
     # mov rax, rcx; xor rax, rdx; and rcx, rdx; lea rax, [rax + rcx*2]; ret
     code = (
@@ -428,7 +428,7 @@ def test_concolic_z3_verify_equiv_raw_vs_optimized(tmp_path: Path) -> None:
         b"\x48\x8D\x04\x48" +  # lea rax, [rax + rcx*2]
         b"\xC3"
     )
-    exe = tmp_path / "z3_equiv.exe"
+    exe = tmp_path / "smt_equiv.exe"
     exe.write_bytes(build_pe64_three_sections(code + b"\xCC" * (0x400 - len(code)), b""))
     proj = karyo.create(exe, tmp_path / "ws")
 
@@ -444,7 +444,7 @@ def test_concolic_z3_verify_equiv_raw_vs_optimized(tmp_path: Path) -> None:
         karyo.ConcolicConfig(entry_va=0x140001000, func_name="sub_140001000", num_args=2)
     )
     assert raw_res.ir.verify()[0] and opt_res.ir.verify()[0]
-    proof = karyo.z3.verify_equiv(raw_res.ir, opt_res.ir)
+    proof = karyo.smt.verify_equiv(raw_res.ir, opt_res.ir)
     assert proof.equivalent, proof.reason
 
 

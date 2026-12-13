@@ -229,7 +229,7 @@ IndirectResolveReport Project::resolve_indirect_jumps(VA va, const OverlayMap* o
     }
 
     auto probe_mod = lifter_->lift_cfg(rep.cfg, mem, name, probe_opts);
-    auto tsets = Z3Engine::enumerate_indirect_targets(*probe_mod, &mem, max_targets);
+    auto tsets = SmtEngine::enumerate_indirect_targets(*probe_mod, &mem, max_targets);
     bool added_new = false;
     for (const auto& ts : tsets) {
       if (ts.insn_va == 0) continue;

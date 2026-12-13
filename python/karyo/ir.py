@@ -738,7 +738,7 @@ class LiftedIR:
     def cobra_simplify(
         self,
         *,
-        verify_z3: bool = True,
+        verify_smt: bool = True,
         max_vars: int = 16,
         min_ast_size: int = 3,
         total_timeout_ms: int = 0,
@@ -747,7 +747,7 @@ class LiftedIR:
         """Simplify MBA expression trees in this LLVM IR module via Trail of Bits' CoBRA."""
         count = int(
             self._handle.simplify_mba_cobra(
-                bool(verify_z3), max_vars, min_ast_size, total_timeout_ms, max_exprs
+                bool(verify_smt), max_vars, min_ast_size, total_timeout_ms, max_exprs
             )
         )
         if count > 0:

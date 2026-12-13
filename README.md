@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/API-python-blue" alt="Python">
 </p>
 
-**Karyo** is an **Agent-First** devirtualization, deobfuscation and binary lifting framework, integrating LLVM, SLEIGH, z3, CoBRA and Unicorn, targeting Windows x86 (32 and 64bit) PEs. Lifting puts you back on the same level that compile-time obfuscators are working on, and Karyo is designed to make this as friction-less as possible.
+**Karyo** is an **Agent-First** devirtualization, deobfuscation and binary lifting framework, integrating LLVM, SLEIGH, Bitwuzla, CoBRA and Unicorn, targeting Windows x86 (32 and 64bit) PEs. Lifting puts you back on the same level that compile-time obfuscators are working on, and Karyo is designed to make this as friction-less as possible.
 
 ### Features & Architecture
 
@@ -26,14 +26,14 @@ Karyo models deobfuscation as a programmable lifting pipeline (x86 -> P-Code -> 
 - **VPC-Sensitive Concolic Explorer:** Explores virtualized or obfuscated functions with a configurable `NodeKey` to lift VM handlers into flat LLVM IR.
 - **Deobfuscation Passes & CoBRA MBA:** Includes various common deobfuscation passes and Trail of Bits' `CoBRA` MBA simplifier.
 - **Various binary manipulation primitives** to aid in writing simpler deobfuscation passes and patching binaries.
-- **Formal & Differential Verification (`Z3` + `Unicorn`):** Proves IR equivalence via `z3.verify_equiv` (`QF_BV` + `Array` + `UF`) and runs side-by-side Unicorn emulation (`verify_by_emulation`) against the original binary.
+- **Formal & Differential Verification (`Bitwuzla` + `Unicorn`):** Proves IR equivalence via `smt.verify_equiv` (`QF_BV` + `Array` + `UF`) and runs side-by-side Unicorn emulation (`verify_by_emulation`) against the original binary.
 - **bin2bin:** Compiles LLVM IR to Windows COFF and places deobfuscated code in-place (or in a fallback section), adjusting relocations.
 
 ### Getting started
 
 #### 1. Build the Docker image
 
-Karyo bundles LLVM 19, LIEF, Zydis, Unicorn, Z3, SLEIGH, and CoBRA inside a single Docker image so there are no host dependency issues:
+Karyo bundles LLVM 19, LIEF, Zydis, Unicorn, Bitwuzla, SLEIGH, and CoBRA inside a single Docker image so there are no host dependency issues:
 
 ```bash
 git clone https://github.com/eversinc33/Karyo.git
@@ -80,4 +80,4 @@ All original material in this repository is licensed under the [MIT License](LIC
 - [`third_party/sleigh/`](third_party/sleigh/) (Ghidra SLEIGH) — **Apache License 2.0** ([`LICENSE`](third_party/sleigh/LICENSE))
 - [`third_party/cobra/`](third_party/cobra/) (Trail of Bits CoBRA) — **Apache License 2.0** ([`LICENSE`](third_party/cobra/LICENSE))
 
-External system dependencies linked at build time include LLVM 19 (Apache-2.0 with LLVM Exception), LIEF (Apache-2.0), Zydis (MIT), Z3 (MIT), SQLite3 (Public Domain), zstd (BSD-3-Clause), nanobind (BSD-3-Clause), and Unicorn Engine (**GPL-2.0-only**). Karyo is distributed as source code only (build locally via `Dockerfile` or CMake) rather than pre-built binaries or images.
+External system dependencies linked at build time include LLVM 19 (Apache-2.0 with LLVM Exception), LIEF (Apache-2.0), Zydis (MIT), Bitwuzla (MIT), SQLite3 (Public Domain), zstd (BSD-3-Clause), nanobind (BSD-3-Clause), and Unicorn Engine (**GPL-2.0-only**). Karyo is distributed as source code only (build locally via `Dockerfile` or CMake) rather than pre-built binaries or images.

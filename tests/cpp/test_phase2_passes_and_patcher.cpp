@@ -2722,7 +2722,7 @@ f:
   auto lm2 = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
   ASSERT_NE(lm2, nullptr);
   EXPECT_NO_THROW(lm2->run_passes("function(mem2reg,instcombine,dce)"));
-  EXPECT_NO_THROW(lm2->run_passes("cobra_mba<verify_z3=0;max_vars=4>"));
+  EXPECT_NO_THROW(lm2->run_passes("cobra_mba<verify_smt=0;max_vars=4>"));
   EXPECT_THROW(lm2->run_passes("instcombine;dce=1"), std::runtime_error);
 }
 

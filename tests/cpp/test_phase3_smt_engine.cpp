@@ -5,12 +5,12 @@
 #include <karyo/llvm_passes.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/project.hpp>
-#include <karyo/z3_engine.hpp>
-#include <karyo/z3_ir_eval.hpp>
+#include <karyo/smt_engine.hpp>
+#include <karyo/smt_ir_eval.hpp>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
-#include <z3++.h>
+#include <karyo/smt.hpp>
 
 #include <chrono>
 #include <cstring>
@@ -18,7 +18,7 @@
 #include <sstream>
 #include <vector>
 
-TEST(Phase3Z3Test, VerifyEquivProvesMBAAndCatches64BitMagicCornerCase) {
+TEST(Phase3SmtTest, VerifyEquivProvesMBAAndCatches64BitMagicCornerCase) {
   // Function A: MBA `(rcx ^ rdx) + 2*(rcx & rdx)`
   std::vector<uint8_t> mba_code = {
       0x48, 0x89, 0xC8,  // mov rax, rcx
@@ -45,13 +45,13 @@ TEST(Phase3Z3Test, VerifyEquivProvesMBAAndCatches64BitMagicCornerCase) {
   auto mod_a = lifter.lift_cfg(dis.build_cfg(ov_a, 0x140001000ULL), ov_a, "mba");
   auto mod_b = lifter.lift_cfg(dis.build_cfg(ov_b, 0x140001000ULL), ov_b, "clean");
 
-  auto proof = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  auto proof = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
   EXPECT_TRUE(proof.equivalent) << proof.reason;
   EXPECT_EQ(proof.status, karyo::EquivStatus::Proven);
   EXPECT_TRUE(proof.fuzz_passed);
 
   // Function C: Subtly buggy rewrite that only diverges when rcx == 0xDEADBEEF13370000ULL
-  // (1-in-2^64 corner case that random fuzzing passes, proving Stage 2 Z3 catches it!):
+  // (1-in-2^64 corner case that random fuzzing passes, proving Stage 2 Bitwuzla catches it!):
   //   movabs r10, 0xDEADBEEF13370000  (49 ba 00 00 37 13 ef be ad de)
   //   cmp rcx, r10                    (4c 39 d1)
   //   je bug                          (74 05)
@@ -68,15 +68,15 @@ TEST(Phase3Z3Test, VerifyEquivProvesMBAAndCatches64BitMagicCornerCase) {
   ov_c.add_region(0x140001000ULL, buggy_code, karyo::MemoryMutability::Constant);
   auto mod_c = lifter.lift_cfg(dis.build_cfg(ov_c, 0x140001000ULL), ov_c, "buggy");
 
-  auto refute = karyo::Z3Engine::verify_equiv(*mod_b, *mod_c);
+  auto refute = karyo::SmtEngine::verify_equiv(*mod_b, *mod_c);
   EXPECT_FALSE(refute.equivalent);
   EXPECT_EQ(refute.status, karyo::EquivStatus::CounterexampleFound);
-  EXPECT_TRUE(refute.fuzz_passed);  // Random fuzzing missed the 64-bit magic, Z3 caught it!
+  EXPECT_TRUE(refute.fuzz_passed);  // Random fuzzing missed the 64-bit magic, Bitwuzla caught it!
   ASSERT_TRUE(refute.counterexample.contains("rcx"));
   EXPECT_EQ(refute.counterexample.at("rcx"), 0xDEADBEEF13370000ULL);
 }
 
-TEST(Phase3Z3Test, OpaquePredicatePassEliminatesConsecutiveProductParityBranch) {
+TEST(Phase3SmtTest, OpaquePredicatePassEliminatesConsecutiveProductParityBranch) {
   // Number-theoretic opaque predicate: `(rcx * (rcx + 1)) & 1 != 0` is ALWAYS FALSE!
   //   lea rax, [rcx + 1]        (48 8d 41 01)
   //   imul rax, rcx             (48 0f af c1)
@@ -103,9 +103,9 @@ TEST(Phase3Z3Test, OpaquePredicatePassEliminatesConsecutiveProductParityBranch) 
   baseline_opts.opt_pipeline = "default<O2>";
   auto before = lifter.lift_cfg(cfg, ov, "opaque_before", baseline_opts);
 
-  karyo::LiftOptions z3_opts;
-  z3_opts.opt_pipeline = "mem2reg,instcombine,z3_opaque_pred,simplifycfg,adce,instcombine";
-  auto after = lifter.lift_cfg(cfg, ov, "opaque_after", z3_opts);
+  karyo::LiftOptions smt_opts;
+  smt_opts.opt_pipeline = "mem2reg,instcombine,smt_opaque_pred,simplifycfg,adce,instcombine";
+  auto after = lifter.lift_cfg(cfg, ov, "opaque_after", smt_opts);
 
   std::string err;
   ASSERT_TRUE(after->verify(&err)) << err;
@@ -114,11 +114,11 @@ TEST(Phase3Z3Test, OpaquePredicatePassEliminatesConsecutiveProductParityBranch) 
   EXPECT_EQ(after->metrics().block_count, 1u) << after->to_ir_string();
 
   // Prove before and after are bit-exact equivalent!
-  auto proof = karyo::Z3Engine::verify_equiv(*before, *after);
+  auto proof = karyo::SmtEngine::verify_equiv(*before, *after);
   EXPECT_TRUE(proof.equivalent) << proof.reason;
 }
 
-TEST(Phase3Z3Test, InterleavedIndirectJumpTableCFGRecovery) {
+TEST(Phase3SmtTest, InterleavedIndirectJumpTableCFGRecovery) {
   // Jump-table dispatch at 0x140001000 with 4 targets stored at 0x140002000:
   //   0x140001000: and ecx, 3                     (83 e1 03)
   //   0x140001003: movabs r10, 0x140002000        (49 ba 00 20 00 40 01 00 00 00)
@@ -144,7 +144,7 @@ TEST(Phase3Z3Test, InterleavedIndirectJumpTableCFGRecovery) {
   uint64_t targets[4] = {0x140001030ULL, 0x140001040ULL, 0x140001050ULL, 0x140001060ULL};
   std::memcpy(jtable.data(), targets, sizeof(targets));
 
-  auto ws_dir = std::filesystem::temp_directory_path() / "karyo_test_z3_jtable.karyo";
+  auto ws_dir = std::filesystem::temp_directory_path() / "karyo_test_smt_jtable.karyo";
   std::filesystem::remove_all(ws_dir);
 
   auto proj = karyo::Project::from_raw_code(karyo::Arch::X86_64, 0x140000000ULL, 0x140001000ULL, text, ws_dir.string());
@@ -156,7 +156,7 @@ TEST(Phase3Z3Test, InterleavedIndirectJumpTableCFGRecovery) {
   EXPECT_EQ(static_cfg.blocks.size(), 1u);
   EXPECT_EQ(static_cfg.unresolved_indirect_blocks.size(), 1u);
 
-  // Interleaved Z3 recovery discovers all 4 targets and re-lifts into SwitchInst!
+  // Interleaved Bitwuzla recovery discovers all 4 targets and re-lifts into SwitchInst!
   auto rep = proj->resolve_indirect_jumps(0x140001000ULL, &ov);
   EXPECT_EQ(rep.cfg.blocks.size(), 5u);
   EXPECT_TRUE(rep.cfg.unresolved_indirect_blocks.empty());
@@ -167,10 +167,11 @@ TEST(Phase3Z3Test, InterleavedIndirectJumpTableCFGRecovery) {
   ASSERT_TRUE(rep.module->verify(&err)) << err;
   EXPECT_NE(rep.module->to_ir_string().find("switch"), std::string::npos) << rep.module->to_ir_string();
 
+  proj.reset();
   std::filesystem::remove_all(ws_dir);
 }
 
-TEST(Phase3Z3Test, VerifyEquivRejectsUndefAndPoisonConcretization) {
+TEST(Phase3SmtTest, VerifyEquivRejectsUndefAndPoisonConcretization) {
   auto mod_undef = karyo::LiftedModule::from_ir(R"(
 define i32 @f() {
 entry:
@@ -189,7 +190,7 @@ entry:
   ASSERT_NE(mod_zero, nullptr);
 
   // `ret i32 undef` vs `ret i32 0` must NOT be proven equivalent, and concrete fuzzing must bail.
-  auto res_undef = karyo::Z3Engine::verify_equiv(*mod_undef, *mod_zero);
+  auto res_undef = karyo::SmtEngine::verify_equiv(*mod_undef, *mod_zero);
   EXPECT_FALSE(res_undef.equivalent) << res_undef.reason;
   EXPECT_NE(res_undef.status, karyo::EquivStatus::Proven) << res_undef.reason;
   EXPECT_FALSE(res_undef.fuzz_passed);
@@ -203,7 +204,7 @@ entry:
 )",
                                                  karyo::Arch::X86_64);
   ASSERT_NE(mod_poison, nullptr);
-  auto res_poison = karyo::Z3Engine::verify_equiv(*mod_poison, *mod_zero);
+  auto res_poison = karyo::SmtEngine::verify_equiv(*mod_poison, *mod_zero);
   EXPECT_FALSE(res_poison.equivalent) << res_poison.reason;
   EXPECT_EQ(res_poison.status, karyo::EquivStatus::Unknown) << res_poison.reason;
   EXPECT_FALSE(res_poison.fuzz_passed);
@@ -227,7 +228,7 @@ entry:
                                                    karyo::Arch::X86_64);
   ASSERT_NE(mod_add_undef, nullptr);
   ASSERT_NE(mod_add_zero, nullptr);
-  auto res_add = karyo::Z3Engine::verify_equiv(*mod_add_undef, *mod_add_zero);
+  auto res_add = karyo::SmtEngine::verify_equiv(*mod_add_undef, *mod_add_zero);
   EXPECT_FALSE(res_add.equivalent) << res_add.reason;
   EXPECT_NE(res_add.status, karyo::EquivStatus::Proven) << res_add.reason;
   EXPECT_FALSE(res_add.fuzz_passed);
@@ -241,12 +242,12 @@ entry:
 )",
                                                  karyo::Arch::X86_64);
   ASSERT_NE(mod_undef2, nullptr);
-  auto res_undef_both = karyo::Z3Engine::verify_equiv(*mod_undef, *mod_undef2);
+  auto res_undef_both = karyo::SmtEngine::verify_equiv(*mod_undef, *mod_undef2);
   EXPECT_FALSE(res_undef_both.equivalent) << res_undef_both.reason;
   EXPECT_NE(res_undef_both.status, karyo::EquivStatus::Proven) << res_undef_both.reason;
 }
 
-TEST(Phase3Z3Test, FoldOpaquePredicatesDoesNotFoldUndefOrPoisonComparisons) {
+TEST(Phase3SmtTest, FoldOpaquePredicatesDoesNotFoldUndefOrPoisonComparisons) {
   // `icmp eq i32 undef, undef` must use fresh unconstrained symbols per use site
   // and must NOT fold to constant true.
   auto mod_undef_cmp = karyo::LiftedModule::from_ir(R"(
@@ -284,14 +285,14 @@ f:
   EXPECT_EQ(folded_poison, 0u) << mod_poison_cmp->to_ir_string();
 }
 
-TEST(Phase3Z3Test, VerifyEquivRejectsUBDivRemAndOversizedShiftSemantics) {
+TEST(Phase3SmtTest, VerifyEquivRejectsUBDivRemAndOversizedShiftSemantics) {
   auto make_mod = [](const char* ir) {
     auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
     EXPECT_NE(m, nullptr) << ir;
     return m;
   };
 
-  // 1. udiv %x, 0 vs ret -1 (Z3 total udiv returns all-ones on div-by-zero)
+  // 1. udiv %x, 0 vs ret -1 (Bitwuzla total udiv returns all-ones on div-by-zero)
   {
     auto mod_a = make_mod(R"(
 define i32 @f(i32 %x) {
@@ -306,13 +307,13 @@ entry:
   ret i32 -1
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
   }
 
-  // 2. urem %x, 0 vs ret %x (Z3 total urem returns %x on div-by-zero)
+  // 2. urem %x, 0 vs ret %x (Bitwuzla total urem returns %x on div-by-zero)
   {
     auto mod_a = make_mod(R"(
 define i32 @f(i32 %x) {
@@ -327,13 +328,13 @@ entry:
   ret i32 %x
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
   }
 
-  // 3. sdiv %rcx, -1 vs sub 0, %rcx (diverges on INT_MIN / -1 UB in both concrete and Z3)
+  // 3. sdiv %rcx, -1 vs sub 0, %rcx (diverges on INT_MIN / -1 UB in both concrete and Bitwuzla)
   {
     auto mod_a = make_mod(R"(
 define i32 @f(i32 %rcx) {
@@ -349,13 +350,13 @@ entry:
   ret i32 %n
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
   }
 
-  // 4. srem %rcx, -1 vs ret 0 (diverges on INT_MIN % -1 UB in both concrete and Z3)
+  // 4. srem %rcx, -1 vs ret 0 (diverges on INT_MIN % -1 UB in both concrete and Bitwuzla)
   {
     auto mod_a = make_mod(R"(
 define i32 @f(i32 %rcx) {
@@ -370,13 +371,13 @@ entry:
   ret i32 0
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
   }
 
-  // 4b. sdiv with non-register arg name (fuzzing skips edge values, Z3 still catches INT_MIN / -1)
+  // 4b. sdiv with non-register arg name (fuzzing skips edge values, Bitwuzla still catches INT_MIN / -1)
   {
     auto mod_a = make_mod(R"(
 define i32 @f(i32 %x) {
@@ -392,7 +393,7 @@ entry:
   ret i32 %n
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
   }
@@ -412,7 +413,7 @@ entry:
   ret i32 0
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
@@ -433,7 +434,7 @@ entry:
   ret i32 0
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
@@ -455,7 +456,7 @@ entry:
   ret i32 %s
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
@@ -476,14 +477,14 @@ entry:
   ret i32 0
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
   }
 }
 
-TEST(Phase3Z3Test, VerifyEquivProvesGuardedDivAndMaskedShift) {
+TEST(Phase3SmtTest, VerifyEquivProvesGuardedDivAndMaskedShift) {
   auto make_mod = [](const char* ir) {
     auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
     EXPECT_NE(m, nullptr) << ir;
@@ -516,7 +517,7 @@ zero_bb:
   ret i32 0
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_TRUE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
     EXPECT_TRUE(res.fuzz_passed);
@@ -558,7 +559,7 @@ zero_bb:
   ret i32 0
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_TRUE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
     EXPECT_TRUE(res.fuzz_passed);
@@ -582,14 +583,14 @@ entry:
   ret i32 %r
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_TRUE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
     EXPECT_TRUE(res.fuzz_passed);
   }
 }
 
-TEST(Phase3Z3Test, FoldOpaquePredicatesRejectsUBDivRemAndOversizedShifts) {
+TEST(Phase3SmtTest, FoldOpaquePredicatesRejectsUBDivRemAndOversizedShifts) {
   auto check_no_fold = [](const char* ir) {
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr) << ir;
@@ -709,7 +710,7 @@ zero_bb:
   EXPECT_EQ(folded_guarded, 1u) << mod_guarded->to_ir_string();
 }
 
-TEST(Phase3Z3Test, VerifyEquivRespectsStoreOverConstantOverlay) {
+TEST(Phase3SmtTest, VerifyEquivRespectsStoreOverConstantOverlay) {
   karyo::OverlayMap ov;
   // Constant region at 0x140002000 containing 0x11223344 (little-endian).
   ov.add_region(0x140002000ULL, {0x44, 0x33, 0x22, 0x11}, karyo::MemoryMutability::Constant, "const_table");
@@ -743,16 +744,16 @@ entry:
   ASSERT_NE(mod_store_init, nullptr);
   ASSERT_NE(mod_store_new, nullptr);
 
-  // Test Stage 2 Z3 directly (fuzz_rounds = 0) so symbolic memory modeling is exercised.
-  karyo::EquivOptions z3_only;
-  z3_only.fuzz_rounds = 0;
-  z3_only.overlay = &ov;
+  // Test Stage 2 Bitwuzla directly (fuzz_rounds = 0) so symbolic memory modeling is exercised.
+  karyo::EquivOptions smt_only;
+  smt_only.fuzz_rounds = 0;
+  smt_only.overlay = &ov;
 
-  auto vs_init = karyo::Z3Engine::verify_equiv(*mod_store_load, *mod_store_init, z3_only);
+  auto vs_init = karyo::SmtEngine::verify_equiv(*mod_store_load, *mod_store_init, smt_only);
   EXPECT_FALSE(vs_init.equivalent) << vs_init.reason;
   EXPECT_EQ(vs_init.status, karyo::EquivStatus::CounterexampleFound) << vs_init.reason;
 
-  auto vs_new = karyo::Z3Engine::verify_equiv(*mod_store_load, *mod_store_new, z3_only);
+  auto vs_new = karyo::SmtEngine::verify_equiv(*mod_store_load, *mod_store_new, smt_only);
   EXPECT_TRUE(vs_new.equivalent) << vs_new.reason;
   EXPECT_EQ(vs_new.status, karyo::EquivStatus::Proven) << vs_new.reason;
 
@@ -787,16 +788,16 @@ entry:
   ASSERT_NE(mod_partial_expected, nullptr);
   ASSERT_NE(mod_partial_stale, nullptr);
 
-  auto partial_ok = karyo::Z3Engine::verify_equiv(*mod_partial_load, *mod_partial_expected, z3_only);
+  auto partial_ok = karyo::SmtEngine::verify_equiv(*mod_partial_load, *mod_partial_expected, smt_only);
   EXPECT_TRUE(partial_ok.equivalent) << partial_ok.reason;
   EXPECT_EQ(partial_ok.status, karyo::EquivStatus::Proven) << partial_ok.reason;
 
-  auto partial_bad = karyo::Z3Engine::verify_equiv(*mod_partial_load, *mod_partial_stale, z3_only);
+  auto partial_bad = karyo::SmtEngine::verify_equiv(*mod_partial_load, *mod_partial_stale, smt_only);
   EXPECT_FALSE(partial_bad.equivalent) << partial_bad.reason;
   EXPECT_EQ(partial_bad.status, karyo::EquivStatus::CounterexampleFound) << partial_bad.reason;
 }
 
-TEST(Phase3Z3Test, VerifyEquivSymbolicStoreAliasesConstantOverlay) {
+TEST(Phase3SmtTest, VerifyEquivSymbolicStoreAliasesConstantOverlay) {
   karyo::OverlayMap ov;
   ov.add_region(0x140002000ULL, {0x44, 0x33, 0x22, 0x11}, karyo::MemoryMutability::Constant, "const_table");
 
@@ -826,12 +827,12 @@ entry:
   opts.fuzz_rounds = 0;
   opts.overlay = &ov;
 
-  auto res = karyo::Z3Engine::verify_equiv(*mod_sym_store_load, *mod_sym_store_const, opts);
+  auto res = karyo::SmtEngine::verify_equiv(*mod_sym_store_load, *mod_sym_store_const, opts);
   EXPECT_FALSE(res.equivalent) << res.reason;
   EXPECT_EQ(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
 }
 
-TEST(Phase3Z3Test, VerifyEquivRejectsVolatileLoadAndNonConstantOverlayRegions) {
+TEST(Phase3SmtTest, VerifyEquivRejectsVolatileLoadAndNonConstantOverlayRegions) {
   karyo::OverlayMap ov;
   ov.add_region(0x140002000ULL, {0x44, 0x33, 0x22, 0x11}, karyo::MemoryMutability::Constant, "const_table");
   ov.add_region(0x140003000ULL, {0x88, 0x77, 0x66, 0x55}, karyo::MemoryMutability::Mutable, "mutable_table");
@@ -857,7 +858,7 @@ entry:
 
   karyo::EquivOptions opts;
   opts.overlay = &ov;
-  auto vol_res = karyo::Z3Engine::verify_equiv(*mod_volatile_load, *mod_const_ret, opts);
+  auto vol_res = karyo::SmtEngine::verify_equiv(*mod_volatile_load, *mod_const_ret, opts);
   EXPECT_FALSE(vol_res.equivalent) << vol_res.reason;
   EXPECT_EQ(vol_res.status, karyo::EquivStatus::Unknown) << vol_res.reason;
 
@@ -879,7 +880,7 @@ entry:
                                                   karyo::Arch::X86_64);
   ASSERT_NE(mod_mut_load, nullptr);
   ASSERT_NE(mod_mut_ret, nullptr);
-  auto mut_res = karyo::Z3Engine::verify_equiv(*mod_mut_load, *mod_mut_ret, opts);
+  auto mut_res = karyo::SmtEngine::verify_equiv(*mod_mut_load, *mod_mut_ret, opts);
   EXPECT_FALSE(mut_res.equivalent) << mut_res.reason;
   EXPECT_NE(mut_res.status, karyo::EquivStatus::Proven) << mut_res.reason;
 
@@ -900,12 +901,12 @@ entry:
                                                          karyo::Arch::X86_64);
   ASSERT_NE(mod_vol_region_load, nullptr);
   ASSERT_NE(mod_vol_region_ret, nullptr);
-  auto vol_reg_res = karyo::Z3Engine::verify_equiv(*mod_vol_region_load, *mod_vol_region_ret, opts);
+  auto vol_reg_res = karyo::SmtEngine::verify_equiv(*mod_vol_region_load, *mod_vol_region_ret, opts);
   EXPECT_FALSE(vol_reg_res.equivalent) << vol_reg_res.reason;
   EXPECT_NE(vol_reg_res.status, karyo::EquivStatus::Proven) << vol_reg_res.reason;
 }
 
-TEST(Phase3Z3Test, FoldOpaquePredicatesDoesNotFoldAfterStoreOrVolatileLoad) {
+TEST(Phase3SmtTest, FoldOpaquePredicatesDoesNotFoldAfterStoreOrVolatileLoad) {
   karyo::OverlayMap ov;
   ov.add_region(0x140002000ULL, {0x44, 0x33, 0x22, 0x11}, karyo::MemoryMutability::Constant, "const_table");
 
@@ -985,7 +986,7 @@ f:
       << mod_clean->to_ir_string();
 }
 
-TEST(Phase3Z3Test, EnumerateIndirectTargetsSeesStoreOverConstantOverlay) {
+TEST(Phase3SmtTest, EnumerateIndirectTargetsSeesStoreOverConstantOverlay) {
   karyo::OverlayMap ov;
   uint64_t initial_target = 0x140001050ULL;
   std::vector<uint8_t> init_bytes(8);
@@ -1007,13 +1008,13 @@ bb_140001000:
                                           karyo::Arch::X86_64);
   ASSERT_NE(mod, nullptr);
 
-  auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod, &ov);
+  auto sets = karyo::SmtEngine::enumerate_indirect_targets(*mod, &ov);
   ASSERT_EQ(sets.size(), 1u);
   ASSERT_EQ(sets[0].targets.size(), 1u);
   EXPECT_EQ(sets[0].targets[0], 0x140001090ULL);
 }
 
-TEST(Phase3Z3Test, VerifyEquivRejectsFloatingPointOpsAndCasts) {
+TEST(Phase3SmtTest, VerifyEquivRejectsFloatingPointOpsAndCasts) {
   auto make_mod = [](const char* ir) {
     auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
     EXPECT_NE(m, nullptr) << ir;
@@ -1036,7 +1037,7 @@ entry:
   ret float %r
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_add, *mod_sub);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_add, *mod_sub);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
@@ -1058,7 +1059,7 @@ entry:
   ret i32 %r
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_si, *mod_ui);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_si, *mod_ui);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
@@ -1080,7 +1081,7 @@ entry:
   ret float %r
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_si, *mod_ui);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_si, *mod_ui);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
@@ -1103,7 +1104,7 @@ entry:
   ret i1 %c
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_neg, *mod_cmp);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_neg, *mod_cmp);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
@@ -1131,14 +1132,14 @@ entry:
   ret i32 %r
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
   }
 }
 
-TEST(Phase3Z3Test, VerifyEquivRejectsVectorOpsAndElementExtraction) {
+TEST(Phase3SmtTest, VerifyEquivRejectsVectorOpsAndElementExtraction) {
   auto make_mod = [](const char* ir) {
     auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
     EXPECT_NE(m, nullptr) << ir;
@@ -1161,7 +1162,7 @@ entry:
   ret <4 x i32> %r
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_add, *mod_xor);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_add, *mod_xor);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
@@ -1183,7 +1184,7 @@ entry:
   ret <4 x i32> %r
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_add1, *mod_add2);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_add1, *mod_add2);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
@@ -1205,14 +1206,14 @@ entry:
   ret i32 %r
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_e0, *mod_e1);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_e0, *mod_e1);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
     EXPECT_FALSE(res.fuzz_passed);
   }
 }
 
-TEST(Phase3Z3Test, FoldOpaquePredicatesDoesNotFoldFPOrVectorOps) {
+TEST(Phase3SmtTest, FoldOpaquePredicatesDoesNotFoldFPOrVectorOps) {
   auto check_no_fold = [](const char* ir) {
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr) << ir;
@@ -1278,7 +1279,7 @@ f_bb:
 )");
 }
 
-TEST(Phase3Z3Test, ResolveIndirectBranchesRefusesIncompleteAndMissingTargets) {
+TEST(Phase3SmtTest, ResolveIndirectBranchesRefusesIncompleteAndMissingTargets) {
   // 1. Incomplete target set (`max_targets = 1` when 2 targets exist):
   //    must NOT erase `@karyo.jump_indirect` or build a closed switch.
   {
@@ -1303,7 +1304,7 @@ bb_140001040:
                                             karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr);
 
-    auto sets_inc = karyo::Z3Engine::enumerate_indirect_targets(*mod, nullptr, /*max_targets=*/1);
+    auto sets_inc = karyo::SmtEngine::enumerate_indirect_targets(*mod, nullptr, /*max_targets=*/1);
     ASSERT_EQ(sets_inc.size(), 1u);
     EXPECT_FALSE(sets_inc[0].complete);
 
@@ -1316,7 +1317,7 @@ bb_140001040:
     EXPECT_TRUE(mod->verify(&err)) << err;
 
     // Positive control: with `max_targets = 4`, enumeration is complete and resolves to a switch.
-    auto sets_ok = karyo::Z3Engine::enumerate_indirect_targets(*mod, nullptr, /*max_targets=*/4);
+    auto sets_ok = karyo::SmtEngine::enumerate_indirect_targets(*mod, nullptr, /*max_targets=*/4);
     ASSERT_EQ(sets_ok.size(), 1u);
     EXPECT_TRUE(sets_ok[0].complete);
     EXPECT_EQ(sets_ok[0].targets, (std::vector<karyo::VA>{0x140001030ULL, 0x140001040ULL}));
@@ -1348,7 +1349,7 @@ bb_140001030:
                                             karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr);
 
-    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod);
+    auto sets = karyo::SmtEngine::enumerate_indirect_targets(*mod);
     ASSERT_EQ(sets.size(), 1u);
     EXPECT_TRUE(sets[0].complete);
     EXPECT_EQ(sets[0].targets, (std::vector<karyo::VA>{0x140001030ULL, 0x140001040ULL}));
@@ -1397,11 +1398,11 @@ bb_140001040:
   }
 }
 
-TEST(Phase3Z3Test, EnumerateAndResolveReconcilesStaticPartialWithZ3AndMultipleSitesInSameBlock) {
+TEST(Phase3SmtTest, EnumerateAndResolveReconcilesStaticPartialWithSmtAndMultipleSitesInSameBlock) {
   // 1. Static collector finds a partial candidate (`0x140001030`) from one arm of a `select`,
-  //    while Z3 refines the full set (`0x140001030`, `0x140001040`, `0x140001050`).
+  //    while Bitwuzla refines the full set (`0x140001030`, `0x140001040`, `0x140001050`).
   //    `enumerate_indirect_targets` must return ONE authoritative entry (not a duplicate where
-  //    the partial static entry shadows Z3), and `passes::resolve_indirect_branches` must
+  //    the partial static entry shadows Bitwuzla), and `passes::resolve_indirect_branches` must
   //    emit all 3 cases.
   {
     auto mod = karyo::LiftedModule::from_ir(R"(
@@ -1429,7 +1430,7 @@ bb_140001050:
                                             karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr);
 
-    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod);
+    auto sets = karyo::SmtEngine::enumerate_indirect_targets(*mod);
     ASSERT_EQ(sets.size(), 1u);
     EXPECT_TRUE(sets[0].complete);
     EXPECT_EQ(sets[0].insn_va, 0x140001010ULL);
@@ -1447,7 +1448,7 @@ bb_140001050:
   }
 
   // 2. Two `@karyo.jump_indirect` sites in the SAME basic block:
-  //    Site 0 is statically complete (`select`), Site 1 requires Z3 (`add`/`shl`/`and`).
+  //    Site 0 is statically complete (`select`), Site 1 requires Bitwuzla (`add`/`shl`/`and`).
   //    Keying by call instruction (not block name) must enumerate BOTH sites without suppressing Site 1.
   {
     auto mod = karyo::LiftedModule::from_ir(R"(
@@ -1475,7 +1476,7 @@ bb_140001060:
                                             karyo::Arch::X86_64);
     ASSERT_NE(mod, nullptr);
 
-    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod);
+    auto sets = karyo::SmtEngine::enumerate_indirect_targets(*mod);
     ASSERT_EQ(sets.size(), 2u);
     EXPECT_EQ(sets[0].insn_va, 0x140001010ULL);
     EXPECT_TRUE(sets[0].complete);
@@ -1520,7 +1521,7 @@ bb_140001040:
   }
 }
 
-TEST(Phase3Z3Test, VerifyEquivMatchesEntryFunctionIgnoringPrependedHelpers) {
+TEST(Phase3SmtTest, VerifyEquivMatchesEntryFunctionIgnoringPrependedHelpers) {
   // 1. Module B has a helper function prepended before `@target`:
   //    `verify_equiv` must compare `@target` vs `@target`, NOT `@target` vs `@helper`.
   {
@@ -1549,7 +1550,7 @@ entry:
     ASSERT_NE(mod_a, nullptr);
     ASSERT_NE(mod_b, nullptr);
 
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_TRUE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
   }
@@ -1582,7 +1583,7 @@ entry:
     ASSERT_NE(mod_a, nullptr);
     ASSERT_NE(mod_b, nullptr);
 
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_TRUE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
   }
@@ -1615,13 +1616,13 @@ entry:
     ASSERT_NE(mod_a, nullptr);
     ASSERT_NE(mod_b, nullptr);
 
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
   }
 }
 
-TEST(Phase3Z3Test, VerifyEquivRejectsMismatchedSignaturesAndCallingConventions) {
+TEST(Phase3SmtTest, VerifyEquivRejectsMismatchedSignaturesAndCallingConventions) {
   auto make_mod = [](const char* ir) {
     auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
     EXPECT_NE(m, nullptr) << ir;
@@ -1643,7 +1644,7 @@ entry:
   ret i32 %t
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
   }
@@ -1662,7 +1663,7 @@ entry:
   ret i32 0
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
   }
@@ -1681,13 +1682,13 @@ entry:
   ret i32 %x
 }
 )");
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
   }
 }
 
-TEST(Phase3Z3Test, VerifyEquivFuzzesNonRawArgsAndExtractsReplayableCounterexample) {
+TEST(Phase3SmtTest, VerifyEquivFuzzesNonRawArgsAndExtractsReplayableCounterexample) {
   auto mod_add = karyo::LiftedModule::from_ir(R"(
 define i32 @f(i32 %a, i32 %b) {
 entry:
@@ -1709,7 +1710,7 @@ entry:
 
   // Stage 1 concrete fuzzer must seed non-zero values for non-raw args and catch the mismatch.
   {
-    auto res = karyo::Z3Engine::verify_equiv(*mod_add, *mod_sub);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_add, *mod_sub);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
     EXPECT_FALSE(res.fuzz_passed) << "Concrete fuzzer should have caught add vs sub with non-zero args";
@@ -1720,11 +1721,11 @@ entry:
     EXPECT_NE(static_cast<uint32_t>(a + b), static_cast<uint32_t>(a - b));
   }
 
-  // Stage 2 Z3 (fuzz_rounds = 0) must also extract replayable non-raw arg values.
+  // Stage 2 Bitwuzla (fuzz_rounds = 0) must also extract replayable non-raw arg values.
   {
-    karyo::EquivOptions z3_only;
-    z3_only.fuzz_rounds = 0;
-    auto res = karyo::Z3Engine::verify_equiv(*mod_add, *mod_sub, z3_only);
+    karyo::EquivOptions smt_only;
+    smt_only.fuzz_rounds = 0;
+    auto res = karyo::SmtEngine::verify_equiv(*mod_add, *mod_sub, smt_only);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
     ASSERT_TRUE(res.counterexample.contains("arg_0"));
@@ -1735,7 +1736,7 @@ entry:
   }
 }
 
-TEST(Phase3Z3Test, VerifyEquivDoesNotMisclassifySinglePointerFunctionsAsRawState) {
+TEST(Phase3SmtTest, VerifyEquivDoesNotMisclassifySinglePointerFunctionsAsRawState) {
   // 1. `ptrtoint ptr %p to i64` vs constant `0x10000000` (the internal kStateBase constant!):
   //    If `%p` is misclassified as raw_state_abi, `%p` gets hardcoded to 0x10000000 and falsely proven!
   {
@@ -1757,7 +1758,7 @@ entry:
     ASSERT_NE(mod_a, nullptr);
     ASSERT_NE(mod_b, nullptr);
 
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
     ASSERT_TRUE(res.counterexample.contains("arg_0"));
@@ -1784,7 +1785,7 @@ entry:
     ASSERT_NE(mod_a, nullptr);
     ASSERT_NE(mod_b, nullptr);
 
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
   }
@@ -1802,13 +1803,13 @@ entry:
     opts.raw_state_abi = true;
     auto mod_a = lifter.lift_cfg(dis.build_cfg(ov_a, 0x140001000ULL), ov_a, "raw_a", opts);
     auto mod_b = lifter.lift_cfg(dis.build_cfg(ov_b, 0x140001000ULL), ov_b, "raw_b", opts);
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_TRUE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
   }
 }
 
-TEST(Phase3Z3Test, VerifyEquivDoesNotSharePureUFForDefinedHelpersWithDifferentBodies) {
+TEST(Phase3SmtTest, VerifyEquivDoesNotSharePureUFForDefinedHelpersWithDifferentBodies) {
   // 1. Same-named defined pure helper `@helper` with different bodies (`ret i32 1` vs `ret i32 2`):
   //    `@main` is defined first so entry selection picks `@main`, which calls `@helper`.
   //    `verify_equiv` must NOT treat `@helper` as a shared pure UF and must NOT return Proven!
@@ -1842,7 +1843,7 @@ entry:
     ASSERT_NE(mod_a, nullptr);
     ASSERT_NE(mod_b, nullptr);
 
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
   }
@@ -1875,14 +1876,14 @@ entry:
     ASSERT_NE(mod_a, nullptr);
     ASSERT_NE(mod_b, nullptr);
 
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_TRUE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
   }
 }
 
-TEST(Phase3Z3Test, VerifyEquivFuzzPassedTruthfulWhenFuzzDisabledOrBailed) {
-  // 1. `fuzz_rounds = 0`: Z3 proves equivalence, but Stage 1 fuzzing never ran -> `fuzz_passed` MUST be false.
+TEST(Phase3SmtTest, VerifyEquivFuzzPassedTruthfulWhenFuzzDisabledOrBailed) {
+  // 1. `fuzz_rounds = 0`: Bitwuzla proves equivalence, but Stage 1 fuzzing never ran -> `fuzz_passed` MUST be false.
   {
     auto mod_a = karyo::LiftedModule::from_ir(R"(
 define i32 @f(i32 %x, i32 %y) {
@@ -1905,7 +1906,7 @@ entry:
 
     karyo::EquivOptions opts;
     opts.fuzz_rounds = 0;
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, opts);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b, opts);
     EXPECT_TRUE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
     EXPECT_FALSE(res.fuzz_passed) << "fuzz_passed must be false when fuzz_rounds == 0";
@@ -1913,14 +1914,14 @@ entry:
     // Positive control: when fuzz_rounds > 0 and concrete fuzzing completes, fuzz_passed is true.
     karyo::EquivOptions opts_fuzz;
     opts_fuzz.fuzz_rounds = 8;
-    auto res_fuzz = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, opts_fuzz);
+    auto res_fuzz = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b, opts_fuzz);
     EXPECT_TRUE(res_fuzz.equivalent) << res_fuzz.reason;
     EXPECT_EQ(res_fuzz.status, karyo::EquivStatus::Proven) << res_fuzz.reason;
     EXPECT_TRUE(res_fuzz.fuzz_passed) << "fuzz_passed must be true when concrete fuzzing ran and passed";
   }
 
   // 2. Stage 1 concrete fuzzing bails (pure external declaration cannot be concretely evaluated),
-  //    but Stage 2 Z3 proves equivalence via shared UF -> `fuzz_passed` MUST remain false.
+  //    but Stage 2 Bitwuzla proves equivalence via shared UF -> `fuzz_passed` MUST remain false.
   {
     auto mod_a = karyo::LiftedModule::from_ir(R"(
 declare i32 @ext_pure(i32) readnone nounwind
@@ -1949,14 +1950,14 @@ entry:
 
     karyo::EquivOptions opts;
     opts.fuzz_rounds = 8;
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, opts);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b, opts);
     EXPECT_TRUE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
     EXPECT_FALSE(res.fuzz_passed) << "fuzz_passed must be false when Stage 1 concrete fuzzing bailed";
   }
 }
 
-TEST(Phase3Z3Test, FoldOpaquePredicatesRespectsMaxLoopIters) {
+TEST(Phase3SmtTest, FoldOpaquePredicatesRespectsMaxLoopIters) {
   auto make_mod = [](const char* ir) {
     auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
     EXPECT_NE(m, nullptr) << ir;
@@ -2080,7 +2081,7 @@ exit:
   }
 }
 
-TEST(Phase3Z3Test, TranslatorAndOpaquePredicateBehavioralParityCorpus) {
+TEST(Phase3SmtTest, TranslatorAndOpaquePredicateBehavioralParityCorpus) {
   enum class ExpectedTruth {
     AlwaysTrue,
     AlwaysFalse,
@@ -2495,9 +2496,9 @@ TEST(Phase3Z3Test, TranslatorAndOpaquePredicateBehavioralParityCorpus) {
     ASSERT_NE(mod_true, nullptr);
     ASSERT_NE(mod_false, nullptr);
 
-    // 1. Evaluate via Z3Translator (verify_equiv)
-    auto eq_true = karyo::Z3Engine::verify_equiv(*mod_pred, *mod_true, no_fuzz);
-    auto eq_false = karyo::Z3Engine::verify_equiv(*mod_pred, *mod_false, no_fuzz);
+    // 1. Evaluate via SmtTranslator (verify_equiv)
+    auto eq_true = karyo::SmtEngine::verify_equiv(*mod_pred, *mod_true, no_fuzz);
+    auto eq_false = karyo::SmtEngine::verify_equiv(*mod_pred, *mod_false, no_fuzz);
     ExpectedTruth translator_truth = ExpectedTruth::NotProvable;
     if (eq_true.status == karyo::EquivStatus::Proven && eq_true.equivalent) {
       translator_truth = ExpectedTruth::AlwaysTrue;
@@ -2522,13 +2523,13 @@ TEST(Phase3Z3Test, TranslatorAndOpaquePredicateBehavioralParityCorpus) {
     }
 
     EXPECT_EQ(translator_truth, tc.expected)
-        << "Z3Translator mismatch: eq_true=" << eq_true.reason << ", eq_false=" << eq_false.reason;
+        << "SmtTranslator mismatch: eq_true=" << eq_true.reason << ", eq_false=" << eq_false.reason;
     EXPECT_EQ(opaque_truth, tc.expected) << "fold_opaque_predicates mismatch (folded=" << folded << ")";
-    EXPECT_EQ(translator_truth, opaque_truth) << "Behavioral parity violation between Z3Translator and eval_cone";
+    EXPECT_EQ(translator_truth, opaque_truth) << "Behavioral parity violation between SmtTranslator and eval_cone";
   }
 }
 
-TEST(Phase3Z3Test, SharedZ3IREvalDirectAPIAndNormalizedEquivalence) {
+TEST(Phase3SmtTest, SharedSmtIREvalDirectAPIAndNormalizedEquivalence) {
   auto mod = karyo::LiftedModule::from_ir(R"(
 declare i16 @llvm.fshl.i16(i16, i16, i16)
 declare i16 @llvm.fshr.i16(i16, i16, i16)
@@ -2553,38 +2554,38 @@ entry:
   const llvm::Function* F = mod->module().getFunction("f");
   ASSERT_NE(F, nullptr);
 
-  z3::context ctx;
+  karyo::smt::Context ctx;
   uint64_t sym_id = 0;
   bool saw_poison = false;
   bool saw_ub = false;
-  std::unordered_map<const llvm::Value*, z3::expr> env;
+  std::unordered_map<const llvm::Value*, karyo::smt::Expr> env;
 
-  z3::expr sym_x = ctx.bv_const("x", 16);
-  z3::expr sym_k = ctx.bv_const("k", 16);
+  karyo::smt::Expr sym_x = ctx.bv_const("x", 16);
+  karyo::smt::Expr sym_k = ctx.bv_const("k", 16);
   env.emplace(F->getArg(0), sym_x);
   env.emplace(F->getArg(1), sym_k);
 
-  karyo::Z3IREvalContext eval_ctx{
+  karyo::SmtIREvalContext eval_ctx{
       ctx,
       64,
       /*eval_operand=*/nullptr,
       /*fresh_sym=*/
       [&](const char* prefix, unsigned bw) {
         std::string nm = std::string(prefix) + "_" + std::to_string(sym_id++);
-        return ctx.bv_const(nm.c_str(), bw);
+        return ctx.bv_const(nm, bw);
       },
       /*on_ub=*/
-      [&](const z3::expr& defined, const z3::expr& total_res, unsigned bw) {
+      [&](const karyo::smt::Expr& defined, const karyo::smt::Expr& total_res, unsigned bw) {
         if (!defined.simplify().is_true()) saw_ub = true;
         std::string nm = "ub_" + std::to_string(sym_id++);
-        return z3::ite(defined, total_res, ctx.bv_const(nm.c_str(), bw));
+        return karyo::smt::ite(defined, total_res, ctx.bv_const(nm, bw));
       },
       /*on_poison=*/[&](const llvm::Value*, const std::string&) { saw_poison = true; },
       /*on_unsound=*/nullptr,
   };
-  eval_ctx.eval_operand = [&](const llvm::Value* v) -> z3::expr {
+  eval_ctx.eval_operand = [&](const llvm::Value* v) -> karyo::smt::Expr {
     if (auto it = env.find(v); it != env.end()) return it->second;
-    auto pv = karyo::z3_eval_pure_value(v, eval_ctx);
+    auto pv = karyo::smt_eval_pure_value(v, eval_ctx);
     EXPECT_TRUE(pv.ok());
     return *pv.expr;
   };
@@ -2592,7 +2593,7 @@ entry:
   for (const auto& I : F->getEntryBlock()) {
     if (llvm::isa<llvm::ReturnInst>(&I)) break;
     if (I.getType()->isStructTy()) continue;
-    auto res = karyo::z3_eval_pure_instruction(&I, eval_ctx);
+    auto res = karyo::smt_eval_pure_instruction(&I, eval_ctx);
     ASSERT_TRUE(res.ok()) << I.getOpcodeName() << ": " << res.reason;
     env.emplace(&I, std::move(*res.expr));
   }
@@ -2601,32 +2602,32 @@ entry:
   EXPECT_FALSE(saw_ub);
 
   const auto* ret = llvm::cast<llvm::ReturnInst>(F->getEntryBlock().getTerminator());
-  z3::expr out_expr = eval_ctx.eval_operand(ret->getReturnValue());
-  z3::solver s(ctx);
+  karyo::smt::Expr out_expr = eval_ctx.eval_operand(ret->getReturnValue());
+  karyo::smt::Solver s(ctx);
   s.add(out_expr != sym_x);
-  EXPECT_EQ(s.check(), z3::unsat) << "Expected lowered expression to equal %x for all inputs";
+  EXPECT_EQ(s.check(), karyo::smt::Result::UNSAT) << "Expected lowered expression to equal %x for all inputs";
 
   // Check wide APInt > 64 bits conversion
   llvm::APInt wide(128, 0);
   wide.setBit(127);
   wide.setBit(0);
-  z3::expr wide_bv = karyo::z3_bv_from_apint(ctx, wide);
-  EXPECT_EQ(wide_bv.get_sort().bv_size(), 128u);
-  z3::solver s_wide(ctx);
+  karyo::smt::Expr wide_bv = karyo::smt_bv_from_apint(ctx, wide);
+  EXPECT_EQ(wide_bv.bw(), 128u);
+  karyo::smt::Solver s_wide(ctx);
   s_wide.add(wide_bv.extract(127, 127) != ctx.bv_val(1, 1) || wide_bv.extract(0, 0) != ctx.bv_val(1, 1) ||
              wide_bv.extract(126, 1) != ctx.bv_val(0, 126));
-  EXPECT_EQ(s_wide.check(), z3::unsat);
+  EXPECT_EQ(s_wide.check(), karyo::smt::Result::UNSAT);
 
   // Check fixed_type_bits on scalar, ptr, float, fixed vector, and void
   auto& lctx = mod->module().getContext();
-  EXPECT_EQ(karyo::z3_fixed_type_bits(llvm::Type::getInt32Ty(lctx), 64), 32u);
-  EXPECT_EQ(karyo::z3_fixed_type_bits(llvm::PointerType::get(lctx, 0), 32), 32u);
-  EXPECT_EQ(karyo::z3_fixed_type_bits(llvm::Type::getFloatTy(lctx), 64), 32u);
-  EXPECT_EQ(karyo::z3_fixed_type_bits(llvm::FixedVectorType::get(llvm::Type::getInt32Ty(lctx), 4), 64), 128u);
-  EXPECT_EQ(karyo::z3_fixed_type_bits(llvm::Type::getVoidTy(lctx), 64), std::nullopt);
+  EXPECT_EQ(karyo::smt_fixed_type_bits(llvm::Type::getInt32Ty(lctx), 64), 32u);
+  EXPECT_EQ(karyo::smt_fixed_type_bits(llvm::PointerType::get(lctx, 0), 32), 32u);
+  EXPECT_EQ(karyo::smt_fixed_type_bits(llvm::Type::getFloatTy(lctx), 64), 32u);
+  EXPECT_EQ(karyo::smt_fixed_type_bits(llvm::FixedVectorType::get(llvm::Type::getInt32Ty(lctx), 4), 64), 128u);
+  EXPECT_EQ(karyo::smt_fixed_type_bits(llvm::Type::getVoidTy(lctx), 64), std::nullopt);
 }
 
-TEST(Phase3Z3Test, Phase1Soundness_Z3DynamicStructGepNotFalseProven) {
+TEST(Phase3SmtTest, Phase1Soundness_SmtDynamicStructGepNotFalseProven) {
   const std::string ir_a = R"(
 %S = type { i64, i64 }
 
@@ -2652,12 +2653,12 @@ entry:
   ASSERT_NE(mod_a, nullptr);
   ASSERT_NE(mod_b, nullptr);
 
-  auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
   EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
   EXPECT_FALSE(res.equivalent) << res.reason;
 }
 
-TEST(Phase3Z3Test, Phase1Soundness_Z3VoidReadnoneNoreturnNotIgnored) {
+TEST(Phase3SmtTest, Phase1Soundness_SmtVoidReadnoneNoreturnNotIgnored) {
   const std::string ir_a = R"(
 declare void @trap_a(i64) #0
 attributes #0 = { noreturn nounwind readnone }
@@ -2681,12 +2682,12 @@ entry:
 
   karyo::EquivOptions opts;
   opts.fuzz_rounds = 0;
-  auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, opts);
+  auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b, opts);
   EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
   EXPECT_FALSE(res.equivalent) << res.reason;
 }
 
-TEST(Phase3Z3Test, Phase1Soundness_Z3RespectsAllocaAlignment) {
+TEST(Phase3SmtTest, Phase1Soundness_SmtRespectsAllocaAlignment) {
   const std::string ir_a = R"(
 define i64 @f() {
 entry:
@@ -2712,18 +2713,18 @@ entry:
   ASSERT_NE(mod_a, nullptr);
   ASSERT_NE(mod_b, nullptr);
 
-  auto res_default = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  auto res_default = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
   EXPECT_EQ(res_default.status, karyo::EquivStatus::Proven) << res_default.reason;
   EXPECT_TRUE(res_default.equivalent) << res_default.reason;
 
   karyo::EquivOptions no_fuzz;
   no_fuzz.fuzz_rounds = 0;
-  auto res_z3 = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, no_fuzz);
-  EXPECT_EQ(res_z3.status, karyo::EquivStatus::Proven) << res_z3.reason;
-  EXPECT_TRUE(res_z3.equivalent) << res_z3.reason;
+  auto res_smt = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b, no_fuzz);
+  EXPECT_EQ(res_smt.status, karyo::EquivStatus::Proven) << res_smt.reason;
+  EXPECT_TRUE(res_smt.equivalent) << res_smt.reason;
 }
 
-TEST(Phase3Z3Test, Phase1Soundness_Z3ClobberRegFreshAcrossLoopAndClobberRangeInvalidatesLocalMem) {
+TEST(Phase3SmtTest, Phase1Soundness_SmtClobberRegFreshAcrossLoopAndClobberRangeInvalidatesLocalMem) {
   const std::string ir_a = R"(
 declare i64 @karyo.intrinsic.clobber_reg.i64(i64, i64)
 
@@ -2748,7 +2749,7 @@ entry:
 
   karyo::EquivOptions no_fuzz;
   no_fuzz.fuzz_rounds = 0;
-  auto eq = karyo::Z3Engine::verify_equiv(*mod_a, *mod_zero, no_fuzz);
+  auto eq = karyo::SmtEngine::verify_equiv(*mod_a, *mod_zero, no_fuzz);
   EXPECT_NE(eq.status, karyo::EquivStatus::Proven) << eq.reason;
   EXPECT_FALSE(eq.equivalent) << eq.reason;
 
@@ -2769,7 +2770,7 @@ entry:
   auto mod_clob = karyo::LiftedModule::from_ir(ir_clob, karyo::Arch::X86_64);
   ASSERT_NE(mod_clob, nullptr);
 
-  auto tsets = karyo::Z3Engine::enumerate_indirect_targets(*mod_clob);
+  auto tsets = karyo::SmtEngine::enumerate_indirect_targets(*mod_clob);
   for (const auto& ts : tsets) {
     bool is_false_closed_single = ts.complete && ts.targets.size() == 1 && ts.targets[0] == 0x140001000ULL;
     EXPECT_FALSE(is_false_closed_single)
@@ -2777,7 +2778,7 @@ entry:
   }
 }
 
-TEST(Phase3Z3Test, Phase1Soundness_Z3Stage1CtlzZeroPoisonParity) {
+TEST(Phase3SmtTest, Phase1Soundness_SmtStage1CtlzZeroPoisonParity) {
   const std::string ir_a = R"(
 declare i64 @llvm.ctlz.i64(i64, i1)
 
@@ -2805,11 +2806,11 @@ entry:
 
   karyo::EquivOptions opts;
   opts.fuzz_rounds = 16;
-  auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, opts);
+  auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b, opts);
   EXPECT_NE(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
 }
 
-TEST(Phase3Z3Test, Phase2Soundness_DuplicateArgRegNamesNotFalseProven) {
+TEST(Phase3SmtTest, Phase2Soundness_DuplicateArgRegNamesNotFalseProven) {
   auto mod_a = karyo::LiftedModule::from_ir(R"(
 define i64 @f(i64 %rcx, i64 %y) {
 entry:
@@ -2827,18 +2828,18 @@ entry:
   ASSERT_NE(mod_a, nullptr);
   ASSERT_NE(mod_b, nullptr);
 
-  auto res_default = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  auto res_default = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
   EXPECT_FALSE(res_default.equivalent) << res_default.reason;
   EXPECT_EQ(res_default.status, karyo::EquivStatus::CounterexampleFound) << res_default.reason;
 
   karyo::EquivOptions no_fuzz;
   no_fuzz.fuzz_rounds = 0;
-  auto res_z3 = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, no_fuzz);
-  EXPECT_FALSE(res_z3.equivalent) << res_z3.reason;
-  EXPECT_EQ(res_z3.status, karyo::EquivStatus::CounterexampleFound) << res_z3.reason;
+  auto res_smt = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b, no_fuzz);
+  EXPECT_FALSE(res_smt.equivalent) << res_smt.reason;
+  EXPECT_EQ(res_smt.status, karyo::EquivStatus::CounterexampleFound) << res_smt.reason;
 }
 
-TEST(Phase3Z3Test, Phase2Soundness_Addrspace0PointerArgWritesCompared) {
+TEST(Phase3SmtTest, Phase2Soundness_Addrspace0PointerArgWritesCompared) {
   // Negative: differing writes through addrspace(0) pointer argument must be refuted.
   {
     auto mod_a = karyo::LiftedModule::from_ir(R"(
@@ -2860,7 +2861,7 @@ entry:
     ASSERT_NE(mod_a, nullptr);
     ASSERT_NE(mod_b, nullptr);
 
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::CounterexampleFound) << res.reason;
   }
@@ -2893,13 +2894,13 @@ entry:
     ASSERT_NE(mod_a, nullptr);
     ASSERT_NE(mod_b, nullptr);
 
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_TRUE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Proven) << res.reason;
   }
 }
 
-TEST(Phase3Z3Test, Phase2Soundness_AllocaAddressSymbolicNotHardcoded) {
+TEST(Phase3SmtTest, Phase2Soundness_AllocaAddressSymbolicNotHardcoded) {
   auto mod_a = karyo::LiftedModule::from_ir(R"(
 define i64 @f() {
 entry:
@@ -2919,18 +2920,18 @@ entry:
   ASSERT_NE(mod_a, nullptr);
   ASSERT_NE(mod_b, nullptr);
 
-  auto res_default = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  auto res_default = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
   EXPECT_FALSE(res_default.equivalent) << res_default.reason;
   EXPECT_EQ(res_default.status, karyo::EquivStatus::CounterexampleFound) << res_default.reason;
 
   karyo::EquivOptions no_fuzz;
   no_fuzz.fuzz_rounds = 0;
-  auto res_z3 = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, no_fuzz);
-  EXPECT_FALSE(res_z3.equivalent) << res_z3.reason;
-  EXPECT_EQ(res_z3.status, karyo::EquivStatus::CounterexampleFound) << res_z3.reason;
+  auto res_smt = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b, no_fuzz);
+  EXPECT_FALSE(res_smt.equivalent) << res_smt.reason;
+  EXPECT_EQ(res_smt.status, karyo::EquivStatus::CounterexampleFound) << res_smt.reason;
 }
 
-TEST(Phase3Z3Test, Phase2Soundness_UninitializedAllocaNotFalseProven) {
+TEST(Phase3SmtTest, Phase2Soundness_UninitializedAllocaNotFalseProven) {
   auto mod_a = karyo::LiftedModule::from_ir(R"(
 define i64 @f() {
 entry:
@@ -2952,18 +2953,18 @@ entry:
   ASSERT_NE(mod_a, nullptr);
   ASSERT_NE(mod_b, nullptr);
 
-  auto res_default = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  auto res_default = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
   EXPECT_FALSE(res_default.equivalent) << res_default.reason;
   EXPECT_NE(res_default.status, karyo::EquivStatus::Proven) << res_default.reason;
 
   karyo::EquivOptions no_fuzz;
   no_fuzz.fuzz_rounds = 0;
-  auto res_z3 = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b, no_fuzz);
-  EXPECT_FALSE(res_z3.equivalent) << res_z3.reason;
-  EXPECT_NE(res_z3.status, karyo::EquivStatus::Proven) << res_z3.reason;
+  auto res_smt = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b, no_fuzz);
+  EXPECT_FALSE(res_smt.equivalent) << res_smt.reason;
+  EXPECT_NE(res_smt.status, karyo::EquivStatus::Proven) << res_smt.reason;
 }
 
-TEST(Phase3Z3Test, Phase2Soundness_StructIntrinsicAndNonNounwindFailClosed) {
+TEST(Phase3SmtTest, Phase2Soundness_StructIntrinsicAndNonNounwindFailClosed) {
   // (a) Unused struct-returning target intrinsic (e.g. rdrand) must fail closed (Unknown).
   {
     auto mod_a = karyo::LiftedModule::from_ir(R"(
@@ -2986,7 +2987,7 @@ entry:
     ASSERT_NE(mod_a, nullptr);
     ASSERT_NE(mod_b, nullptr);
 
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
   }
@@ -3018,13 +3019,13 @@ entry:
     ASSERT_NE(mod_a, nullptr);
     ASSERT_NE(mod_b, nullptr);
 
-    auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+    auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
     EXPECT_FALSE(res.equivalent) << res.reason;
     EXPECT_EQ(res.status, karyo::EquivStatus::Unknown) << res.reason;
   }
 }
 
-TEST(Phase3Z3Test, Phase2Soundness_UnreachableWithDifferingWritesNotFalseProven) {
+TEST(Phase3SmtTest, Phase2Soundness_UnreachableWithDifferingWritesNotFalseProven) {
   auto mod_a = karyo::LiftedModule::from_ir(R"(
 define void @f(ptr addrspace(1) %p) {
 entry:
@@ -3044,12 +3045,12 @@ entry:
   ASSERT_NE(mod_a, nullptr);
   ASSERT_NE(mod_b, nullptr);
 
-  auto res = karyo::Z3Engine::verify_equiv(*mod_a, *mod_b);
+  auto res = karyo::SmtEngine::verify_equiv(*mod_a, *mod_b);
   EXPECT_FALSE(res.equivalent) << res.reason;
   EXPECT_NE(res.status, karyo::EquivStatus::Proven) << res.reason;
 }
 
-TEST(Phase3Z3Test, Phase2Soundness_FoldOpaqueDoesNotFoldUnfrozenUndefXorSelf) {
+TEST(Phase3SmtTest, Phase2Soundness_FoldOpaqueDoesNotFoldUnfrozenUndefXorSelf) {
   // Negative: `%a = xor i64 %x, undef; %b = xor i64 %a, %a` has two independent `undef` reads.
   {
     auto mod = karyo::LiftedModule::from_ir(R"(
@@ -3092,7 +3093,7 @@ f:
   }
 }
 
-TEST(Phase3Z3Test, AddressOfReturnAddressIsSymbolicNotHardcoded) {
+TEST(Phase3SmtTest, AddressOfReturnAddressIsSymbolicNotHardcoded) {
   // Part A: returning addressofreturnaddress() vs hardcoded 0x7FFF0000 sentinel must not prove equivalent.
   {
     auto ma = karyo::LiftedModule::from_ir(R"(
@@ -3117,7 +3118,7 @@ define i64 @f(i64 %x) {
     karyo::EquivOptions opts;
     opts.timeout_ms = 5000;
     opts.fuzz_rounds = 0;
-    auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
+    auto eq = karyo::SmtEngine::verify_equiv(*ma, *mb, opts);
     EXPECT_EQ(eq.status, karyo::EquivStatus::CounterexampleFound);
     EXPECT_FALSE(eq.equivalent);
   }
@@ -3144,7 +3145,7 @@ define i64 @f(i64 %x) {
     karyo::EquivOptions opts;
     opts.timeout_ms = 5000;
     opts.fuzz_rounds = 0;
-    auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
+    auto eq = karyo::SmtEngine::verify_equiv(*ma, *mb, opts);
     EXPECT_EQ(eq.status, karyo::EquivStatus::CounterexampleFound);
     EXPECT_FALSE(eq.equivalent);
   }
@@ -3176,7 +3177,7 @@ define i64 @f(i64 %x) {
     karyo::EquivOptions opts;
     opts.timeout_ms = 5000;
     opts.fuzz_rounds = 0;
-    auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
+    auto eq = karyo::SmtEngine::verify_equiv(*ma, *mb, opts);
     EXPECT_EQ(eq.status, karyo::EquivStatus::Proven);
     EXPECT_TRUE(eq.equivalent);
   }
@@ -3203,13 +3204,13 @@ define i64 @f(i64 %x) {
     karyo::EquivOptions opts;
     opts.timeout_ms = 5000;
     opts.fuzz_rounds = 0;
-    auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
+    auto eq = karyo::SmtEngine::verify_equiv(*ma, *mb, opts);
     EXPECT_EQ(eq.status, karyo::EquivStatus::Proven);
     EXPECT_TRUE(eq.equivalent);
   }
 }
 
-TEST(Phase3Z3Test, Milestone1A_SharedIrSemanticsPoisonAndMetadataIndirectResolution) {
+TEST(Phase3SmtTest, Milestone1A_SharedIrSemanticsPoisonAndMetadataIndirectResolution) {
   // 1. finite_domain: poison-flag check (`add nuw`) prevents false constant evaluation on overflow.
   {
     auto mod = karyo::LiftedModule::from_ir(R"(
@@ -3371,7 +3372,7 @@ t2:
     EXPECT_EQ(karyo::passes::resolve_indirect_branches(mod_ambig->module(), mod_ambig->arch()), 0u);
   }
 
-  // 5. Z3Translator handles Arch::X86 GEPs even when IR omits target datalayout (default 64-bit index).
+  // 5. SmtTranslator handles Arch::X86 GEPs even when IR omits target datalayout (default 64-bit index).
   {
     auto ma = karyo::LiftedModule::from_ir(R"(
 define i32 @f(ptr %p) {
@@ -3393,14 +3394,14 @@ define i32 @f(ptr %p) {
     ASSERT_NE(mb, nullptr);
     karyo::EquivOptions opts;
     opts.timeout_ms = 5000;
-    auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb, opts);
+    auto eq = karyo::SmtEngine::verify_equiv(*ma, *mb, opts);
     EXPECT_EQ(eq.status, karyo::EquivStatus::Proven);
     EXPECT_TRUE(eq.equivalent);
   }
 }
 
-TEST(Phase3Z3Engine, ReadOnlyOpaquePredPoisonUndefAndEntryAttr) {
-  // 1. Read-only Z3Engine::find_opaque_predicates reports decisions without mutating IR.
+TEST(Phase3SmtEngine, ReadOnlyOpaquePredPoisonUndefAndEntryAttr) {
+  // 1. Read-only SmtEngine::find_opaque_predicates reports decisions without mutating IR.
   {
     auto lm = karyo::LiftedModule::from_ir(R"(
 define i64 @f(i64 %x) #0 {
@@ -3423,7 +3424,7 @@ attributes #0 = { "karyo.entry_func" }
                                            karyo::Arch::X86_64);
     ASSERT_NE(lm, nullptr);
     const std::string before = lm->to_ir_string();
-    auto decisions = karyo::Z3Engine::find_opaque_predicates(lm->module(), karyo::Arch::X86_64);
+    auto decisions = karyo::SmtEngine::find_opaque_predicates(lm->module(), karyo::Arch::X86_64);
     EXPECT_EQ(lm->to_ir_string(), before);
     EXPECT_FALSE(decisions.empty());
   }
@@ -3449,7 +3450,7 @@ attributes #0 = { "karyo.entry_func" }
     EXPECT_TRUE(lm->verify(&err)) << err;
   }
 
-  // 3. z3_ir_eval poison flags: unconstrained poison-producing ops fail closed; guarded ops still prove.
+  // 3. smt_ir_eval poison flags: unconstrained poison-producing ops fail closed; guarded ops still prove.
   {
     const char* poison_irs[] = {
         R"(define i32 @f(i32 %x) { %r = add nsw i32 %x, 1
@@ -3486,7 +3487,7 @@ attributes #0 = { "karyo.entry_func" }
       auto mb = karyo::LiftedModule::from_ir(clean_irs[i], karyo::Arch::X86_64);
       ASSERT_NE(ma, nullptr);
       ASSERT_NE(mb, nullptr);
-      auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb);
+      auto eq = karyo::SmtEngine::verify_equiv(*ma, *mb);
       EXPECT_EQ(eq.status, karyo::EquivStatus::Unknown) << "case " << i;
       EXPECT_FALSE(eq.equivalent) << "case " << i;
     }
@@ -3507,7 +3508,7 @@ define i32 @f(i32 %x) {
                                            karyo::Arch::X86_64);
     ASSERT_NE(ga, nullptr);
     ASSERT_NE(gb, nullptr);
-    EXPECT_EQ(karyo::Z3Engine::verify_equiv(*ga, *gb).status, karyo::EquivStatus::Proven);
+    EXPECT_EQ(karyo::SmtEngine::verify_equiv(*ga, *gb).status, karyo::EquivStatus::Proven);
 
     auto na = karyo::LiftedModule::from_ir(R"(
 define i64 @f(i32 %x) {
@@ -3525,7 +3526,7 @@ define i64 @f(i32 %x) {
                                            karyo::Arch::X86_64);
     ASSERT_NE(na, nullptr);
     ASSERT_NE(nb, nullptr);
-    EXPECT_EQ(karyo::Z3Engine::verify_equiv(*na, *nb).status, karyo::EquivStatus::Proven);
+    EXPECT_EQ(karyo::SmtEngine::verify_equiv(*na, *nb).status, karyo::EquivStatus::Proven);
   }
 
   // 4. Unfrozen undef read twice fails closed (Unknown); frozen undef proves Proven.
@@ -3553,10 +3554,10 @@ define i64 @f(i64 %x) {
     ASSERT_NE(unfrozen, nullptr);
     ASSERT_NE(frozen, nullptr);
     ASSERT_NE(zero, nullptr);
-    auto u_res = karyo::Z3Engine::verify_equiv(*unfrozen, *zero);
+    auto u_res = karyo::SmtEngine::verify_equiv(*unfrozen, *zero);
     EXPECT_EQ(u_res.status, karyo::EquivStatus::Unknown);
     EXPECT_FALSE(u_res.equivalent);
-    auto f_res = karyo::Z3Engine::verify_equiv(*frozen, *zero);
+    auto f_res = karyo::SmtEngine::verify_equiv(*frozen, *zero);
     EXPECT_EQ(f_res.status, karyo::EquivStatus::Proven);
     EXPECT_TRUE(f_res.equivalent);
 
@@ -3572,7 +3573,7 @@ define i64 @f(i64 %x) {
 })",
                                                      karyo::Arch::X86_64);
     ASSERT_NE(mem_unfrozen, nullptr);
-    auto m_res = karyo::Z3Engine::verify_equiv(*mem_unfrozen, *zero);
+    auto m_res = karyo::SmtEngine::verify_equiv(*mem_unfrozen, *zero);
     EXPECT_EQ(m_res.status, karyo::EquivStatus::Unknown);
     EXPECT_FALSE(m_res.equivalent);
   }
@@ -3603,15 +3604,15 @@ attributes #0 = { "karyo.entry_func" }
                                            karyo::Arch::X86_64);
     ASSERT_NE(ma, nullptr);
     ASSERT_NE(mb, nullptr);
-    auto eq = karyo::Z3Engine::verify_equiv(*ma, *mb);
+    auto eq = karyo::SmtEngine::verify_equiv(*ma, *mb);
     EXPECT_EQ(eq.status, karyo::EquivStatus::Proven);
     EXPECT_TRUE(eq.equivalent);
   }
 }
 
-TEST(Phase3Z3Test, EnumerateIndirectTargetsEnforcesSharedTranslationDeadline) {
-  // Build a deep symbolic loop chain that would spend many seconds building Z3 ASTs
-  // if `Z3Translator::translate()` ignored `timeout_ms`.
+TEST(Phase3SmtTest, EnumerateIndirectTargetsEnforcesSharedTranslationDeadline) {
+  // Build a deep symbolic loop chain that would spend many seconds building Bitwuzla ASTs
+  // if `SmtTranslator::translate()` ignored `timeout_ms`.
   std::ostringstream oss;
   oss << "declare void @karyo.jump_indirect(i64, i64, i64)\n";
   oss << "define void @heavy_crc_like(i64 %x) {\n";
@@ -3620,8 +3621,8 @@ TEST(Phase3Z3Test, EnumerateIndirectTargetsEnforcesSharedTranslationDeadline) {
   for (int i = 0; i < kStages; ++i) {
     oss << "loop" << i << ":\n";
     if (i == 0) {
-      oss << "  %acc0 = phi i64 [ %x, %entry ], [ %next" << (kStages - 1) << ", %loop" << (kStages - 1) << " ]\n";
-      oss << "  %cnt0 = phi i64 [ 0, %entry ], [ %cnt_next, %loop" << (kStages - 1) << " ]\n";
+      oss << "  %acc0 = phi i64 [ %x, %entry ], [ %next" << (kStages - 1) << ", %j" << (kStages - 1) << " ]\n";
+      oss << "  %cnt0 = phi i64 [ 0, %entry ], [ %cnt_next, %j" << (kStages - 1) << " ]\n";
     }
     const std::string prev = (i == 0) ? "%acc0" : ("%next" + std::to_string(i - 1));
     oss << "  %m" << i << " = mul i64 " << prev << ", 6364136223846793005\n";
@@ -3651,8 +3652,8 @@ TEST(Phase3Z3Test, EnumerateIndirectTargetsEnforcesSharedTranslationDeadline) {
   ASSERT_NE(mod, nullptr);
 
   const auto t0 = std::chrono::steady_clock::now();
-  auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod, nullptr, /*max_targets=*/8, /*timeout_ms=*/50,
-                                                          /*max_loop_iters=*/32);
+  auto sets = karyo::SmtEngine::enumerate_indirect_targets(*mod, nullptr, /*max_targets=*/8, /*timeout_ms=*/50,
+                                                           /*max_loop_iters=*/32);
   const auto elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
 
@@ -3661,7 +3662,7 @@ TEST(Phase3Z3Test, EnumerateIndirectTargetsEnforcesSharedTranslationDeadline) {
   EXPECT_FALSE(sets[0].complete);
 }
 
-TEST(Phase3Z3Test, EnumerateIndirectTargetsCoIResolvesJumpTableAndSwitchAfterHeavyLoop) {
+TEST(Phase3SmtTest, EnumerateIndirectTargetsCoIResolvesJumpTableAndSwitchAfterHeavyLoop) {
   karyo::OverlayMap ov;
   const std::array<uint64_t, 4> jtbl = {0x140001100ULL, 0x140001200ULL, 0x140001300ULL, 0x140001400ULL};
   std::vector<uint8_t> jtbl_bytes(sizeof(jtbl));
@@ -3674,8 +3675,8 @@ TEST(Phase3Z3Test, EnumerateIndirectTargetsCoIResolvesJumpTableAndSwitchAfterHea
     for (int i = 0; i < kStages; ++i) {
       oss << "loop" << i << ":\n";
       if (i == 0) {
-        oss << "  %acc0 = phi i64 [ %x, %entry ], [ %next" << (kStages - 1) << ", %loop" << (kStages - 1) << " ]\n";
-        oss << "  %cnt0 = phi i64 [ 0, %entry ], [ %cnt_next, %loop" << (kStages - 1) << " ]\n";
+        oss << "  %acc0 = phi i64 [ %x, %entry ], [ %next" << (kStages - 1) << ", %j" << (kStages - 1) << " ]\n";
+        oss << "  %cnt0 = phi i64 [ 0, %entry ], [ %cnt_next, %j" << (kStages - 1) << " ]\n";
       }
       const std::string prev = (i == 0) ? "%acc0" : ("%next" + std::to_string(i - 1));
       oss << "  %m" << i << " = mul i64 " << prev << ", 6364136223846793005\n";
@@ -3718,8 +3719,8 @@ TEST(Phase3Z3Test, EnumerateIndirectTargetsCoIResolvesJumpTableAndSwitchAfterHea
     auto mod = karyo::LiftedModule::from_ir(oss.str(), karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod, nullptr);
     const auto t0 = std::chrono::steady_clock::now();
-    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod, &ov, /*max_targets=*/16, /*timeout_ms=*/500,
-                                                            /*max_loop_iters=*/32);
+    auto sets = karyo::SmtEngine::enumerate_indirect_targets(*mod, &ov, /*max_targets=*/16, /*timeout_ms=*/500,
+                                                             /*max_loop_iters=*/32);
     const auto ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     EXPECT_LT(ms, 450);
@@ -3747,8 +3748,8 @@ TEST(Phase3Z3Test, EnumerateIndirectTargetsCoIResolvesJumpTableAndSwitchAfterHea
 
     auto mod = karyo::LiftedModule::from_ir(oss.str(), karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod, nullptr);
-    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod, &ov, /*max_targets=*/16, /*timeout_ms=*/500,
-                                                            /*max_loop_iters=*/32);
+    auto sets = karyo::SmtEngine::enumerate_indirect_targets(*mod, &ov, /*max_targets=*/16, /*timeout_ms=*/500,
+                                                             /*max_loop_iters=*/32);
     ASSERT_EQ(sets.size(), 1u);
     EXPECT_TRUE(sets[0].complete);
     EXPECT_EQ(sets[0].targets, (std::vector<karyo::VA>{0x140001020ULL}));
@@ -3773,7 +3774,7 @@ out:
 )",
                                                    karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod_poison, nullptr);
-    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod_poison, &ov, /*max_targets=*/16, /*timeout_ms=*/500);
+    auto sets = karyo::SmtEngine::enumerate_indirect_targets(*mod_poison, &ov, /*max_targets=*/16, /*timeout_ms=*/500);
     ASSERT_EQ(sets.size(), 1u);
     EXPECT_FALSE(sets[0].complete);
   }
@@ -3799,13 +3800,13 @@ out:
 
     auto mod_alias = karyo::LiftedModule::from_ir(oss.str(), karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod_alias, nullptr);
-    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod_alias, &ov, /*max_targets=*/16, /*timeout_ms=*/100,
-                                                            /*max_loop_iters=*/32);
+    auto sets = karyo::SmtEngine::enumerate_indirect_targets(*mod_alias, &ov, /*max_targets=*/16, /*timeout_ms=*/100,
+                                                             /*max_loop_iters=*/32);
     ASSERT_EQ(sets.size(), 1u);
     EXPECT_FALSE(sets[0].complete);
   }
 
-  // 5. Scalable GEP source element type must fail closed without asserting in z3_eval_gep.
+  // 5. Scalable GEP source element type must fail closed without asserting in smt_eval_gep.
   {
     auto mod_scal = karyo::LiftedModule::from_ir(R"(
 declare void @karyo.jump_indirect(i64, i64, i64)
@@ -3819,7 +3820,7 @@ entry:
 )",
                                                  karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(mod_scal, nullptr);
-    auto sets = karyo::Z3Engine::enumerate_indirect_targets(*mod_scal, &ov, /*max_targets=*/8, /*timeout_ms=*/200);
+    auto sets = karyo::SmtEngine::enumerate_indirect_targets(*mod_scal, &ov, /*max_targets=*/8, /*timeout_ms=*/200);
     ASSERT_EQ(sets.size(), 1u);
     EXPECT_FALSE(sets[0].complete);
   }
