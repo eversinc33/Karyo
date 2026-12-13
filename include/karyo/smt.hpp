@@ -32,6 +32,7 @@ class Expr {
   unsigned bw() const { return static_cast<unsigned>(term_.sort().bv_size()); }
   bool is_true() const { return term_.is_true(); }
   bool is_false() const { return term_.is_false(); }
+  bool has_operands() const { return term_.num_children() > 0; }
 
   /// The value of a bitvector constant that fits in 64 bits.
   std::optional<uint64_t> as_u64() const;
@@ -278,6 +279,11 @@ inline Expr store(const Expr& arr, const Expr& index, const Expr& value) {
 
 inline bool same(const Expr& a, const Expr& b) {
   return a.term() == b.term();
+}
+
+/// `e` with each key of `map` replaced by its value.
+inline Expr substitute(const Expr& e, const std::unordered_map<bitwuzla::Term, bitwuzla::Term>& map) {
+  return {e.ctx(), e.ctx().tm().substitute_term(e.term(), map)};
 }
 
 /// One Bitwuzla instance. A timeout bounds each `check` call; a check that runs out of time

@@ -1650,6 +1650,13 @@ NB_MODULE(_karyo_native, m) {
           },
           nb::arg("overlay").none() = nullptr, nb::arg("timeout_ms") = 1000)
       .def(
+          "recover_branch_comparisons",
+          [](karyo::LiftedModule& mod, const karyo::OverlayMap* ov, uint32_t timeout_ms) {
+            nb::gil_scoped_release rel;
+            return karyo::passes::recover_branch_comparisons(mod.module(), mod.arch(), ov, timeout_ms);
+          },
+          nb::arg("overlay").none() = nullptr, nb::arg("timeout_ms") = 1000)
+      .def(
           "enumerate_indirect_targets",
           [](const karyo::LiftedModule& mod, const karyo::OverlayMap* ov, uint32_t max_targets, uint32_t timeout_ms) {
             std::vector<karyo::IndirectTargetSet> sets;

@@ -151,3 +151,35 @@ def test_interleaved_indirect_jump_recovery_patch_and_unicorn(tmp_path: Path) ->
         patch_out, _ = emulate_pe64_call(patched_exe, 0x140001000, regs_in)
         assert orig_out[x86.UC_X86_REG_RAX] == 1000 + bonus
         assert patch_out[x86.UC_X86_REG_RAX] == 1000 + bonus
+
+
+def test_smt_branch_cmp_pass_and_method_e2e() -> None:
+    ir_txt = """
+define i32 @obf_lt(i32 %a, i32 %b) {
+entry:
+  %diff = sub i32 %a, %b
+  %ab = xor i32 %a, %b
+  %da = xor i32 %diff, %a
+  %ov = and i32 %ab, %da
+  %sfo = xor i32 %diff, %ov
+  %cond = icmp slt i32 %sfo, 0
+  br i1 %cond, label %lt, label %ge
+lt:
+  ret i32 1
+ge:
+  ret i32 0
+}
+"""
+    ir_orig = karyo.module_from_ir(ir_txt, arch="x86_64")
+    ir_method = karyo.module_from_ir(ir_txt, arch="x86_64")
+    assert ir_method.recover_branch_comparisons(timeout_ms=1000) == 1
+    assert ir_method.verify()[0]
+    assert "icmp slt i32 %a, %b" in ir_method.text or "icmp sgt i32 %b, %a" in ir_method.text
+    proof1 = karyo.smt.verify_equiv(ir_orig, ir_method)
+    assert proof1.equivalent, proof1.reason
+
+    ir_pass = karyo.module_from_ir(ir_txt, arch="x86_64")
+    ir_pass.run_passes([passes.SmtBranchCmp(timeout_ms=1000), passes.DCE])
+    assert ir_pass.verify()[0]
+    proof2 = karyo.smt.verify_equiv(ir_orig, ir_pass)
+    assert proof2.equivalent, proof2.reason

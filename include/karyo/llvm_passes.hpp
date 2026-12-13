@@ -93,6 +93,12 @@ uint32_t simplify_mba_cobra(llvm::Module& mod, bool verify_smt = true, uint32_t 
 uint32_t fold_opaque_predicates(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr,
                                 uint32_t timeout_ms = 1000, uint32_t max_loop_iters = 4);
 
+/// Replaces obfuscated branch conditions that Bitwuzla proves equal to a single integer comparison
+/// with that comparison (and simplifies 2-case `unreachable`-default switches to conditional branches).
+/// If `cfg_changed` is non-null, sets `*cfg_changed` to true iff any CFG edge was modified.
+uint32_t recover_branch_comparisons(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr,
+                                    uint32_t timeout_ms = 1000, bool* cfg_changed = nullptr);
+
 /// Converts `@karyo.jump_indirect` calls whose enumerated SMT targets exist in `mod` into `SwitchInst`s.
 uint32_t resolve_indirect_branches(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr,
                                    uint32_t max_targets = 32, uint32_t timeout_ms = 1500);
@@ -237,6 +243,22 @@ struct SmtOpaquePredPass : llvm::PassInfoMixin<SmtOpaquePredPass> {
   }
 };
 
+struct SmtBranchCmpPass : llvm::PassInfoMixin<SmtBranchCmpPass> {
+  Arch arch = Arch::X86_64;
+  const OverlayMap* overlay = nullptr;
+  uint32_t timeout_ms = 1000;
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    bool cfg_changed = false;
+    if (passes::recover_branch_comparisons(mod, arch, overlay, timeout_ms, &cfg_changed) == 0) {
+      return llvm::PreservedAnalyses::all();
+    }
+    if (cfg_changed) return llvm::PreservedAnalyses::none();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
 struct SmtIndirectBrPass : llvm::PassInfoMixin<SmtIndirectBrPass> {
   Arch arch = Arch::X86_64;
   const OverlayMap* overlay = nullptr;
@@ -377,10 +399,10 @@ inline bool is_karyo_pass_name(llvm::StringRef name) {
   return base == "overlay_fold" || base == "stack_promote" || base == "partial_reg_cleanup" ||
          base == "path_specialize" || base == "mba_simplify" || base == "branch_cond_prop" ||
          base == "finite_set_prop" || base == "flag_compare_fold" || base == "cobra_mba" || base == "smt_opaque_pred" ||
-         base == "smt_indirect_br" || base == "cleanup_split_phis" || base == "forward_alloca_loads" ||
-         base == "dead_alloca_stores" || base == "dead_alloca" || base == "localize_stack_frame" ||
-         base == "scalarize_allocas" || base == "prune_dead_clobber_ranges" || base == "prune_covered_switches" ||
-         base == "canonicalize_constant_calls" || base == "strip_dead_timing";
+         base == "smt_branch_cmp" || base == "smt_indirect_br" || base == "cleanup_split_phis" ||
+         base == "forward_alloca_loads" || base == "dead_alloca_stores" || base == "dead_alloca" ||
+         base == "localize_stack_frame" || base == "scalarize_allocas" || base == "prune_dead_clobber_ranges" ||
+         base == "prune_covered_switches" || base == "canonicalize_constant_calls" || base == "strip_dead_timing";
 }
 
 /// Register all Karyo `PassInfoMixin` passes on an LLVM `PassBuilder` so they compose natively
@@ -472,6 +494,18 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
     }
     if (base == "smt_opaque_pred") {
       SmtOpaquePredPass pass{{}, arch, overlay};
+      for (const auto& [k, v] : params) {
+        if (k == "timeout_ms") {
+          if (v.getAsInteger(10, pass.timeout_ms)) return false;
+        } else {
+          return false;
+        }
+      }
+      mpm.addPass(std::move(pass));
+      return true;
+    }
+    if (base == "smt_branch_cmp") {
+      SmtBranchCmpPass pass{{}, arch, overlay};
       for (const auto& [k, v] : params) {
         if (k == "timeout_ms") {
           if (v.getAsInteger(10, pass.timeout_ms)) return false;

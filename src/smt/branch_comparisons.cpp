@@ -1,0 +1,546 @@
+#include "smt_internal.hpp"
+
+#include <karyo/ir_semantics.hpp>
+#include <karyo/smt.hpp>
+#include <karyo/smt_engine.hpp>
+#include <karyo/smt_ir_eval.hpp>
+
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
+#include <llvm/IR/PatternMatch.h>
+
+#include <algorithm>
+#include <array>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace karyo {
+
+using namespace smt_detail;
+
+namespace {
+
+constexpr size_t kMaxConditionInsts = 256;
+constexpr unsigned kMaxUndecidedQueries = 3;
+constexpr size_t kMaxRefutingSolvers = 8;
+
+constexpr std::array<llvm::CmpInst::Predicate, 10> kAllPredicates = {
+    llvm::CmpInst::ICMP_EQ,  llvm::CmpInst::ICMP_NE,  llvm::CmpInst::ICMP_ULT, llvm::CmpInst::ICMP_ULE,
+    llvm::CmpInst::ICMP_UGT, llvm::CmpInst::ICMP_UGE, llvm::CmpInst::ICMP_SLT, llvm::CmpInst::ICMP_SLE,
+    llvm::CmpInst::ICMP_SGT, llvm::CmpInst::ICMP_SGE,
+};
+constexpr std::array<llvm::CmpInst::Predicate, 4> kZeroPredicates = {
+    llvm::CmpInst::ICMP_EQ,
+    llvm::CmpInst::ICMP_NE,
+    llvm::CmpInst::ICMP_SLT,
+    llvm::CmpInst::ICMP_SGE,
+};
+
+struct OperandPair {
+  const llvm::Value* lhs = nullptr;
+  const llvm::Value* rhs = nullptr;
+  bool against_zero = false;
+  const llvm::ConstantInt* lhs_offset = nullptr;
+  const llvm::ConstantInt* rhs_offset = nullptr;
+};
+
+bool is_undef_or_poison(const llvm::Value* v) {
+  return !v || llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::PoisonValue>(v);
+}
+
+bool is_condition_inst(const llvm::Value* v) {
+  if (!v || !v->getType()->isIntegerTy()) return false;
+  if (llvm::isa<llvm::BinaryOperator>(v) || llvm::isa<llvm::ICmpInst>(v) || llvm::isa<llvm::SelectInst>(v)) {
+    return true;
+  }
+  const auto* cast = llvm::dyn_cast<llvm::CastInst>(v);
+  return cast && cast->getSrcTy()->isIntegerTy();
+}
+
+bool dominates_branch(const llvm::Value* v, const llvm::BranchInst* br, const llvm::DominatorTree& DT) {
+  if (!v) return false;
+  if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
+    return inst->getFunction() == br->getFunction() && DT.dominates(inst, br);
+  }
+  if (const auto* arg = llvm::dyn_cast<llvm::Argument>(v)) {
+    return arg->getParent() == br->getFunction();
+  }
+  return llvm::isa<llvm::ConstantInt>(v);
+}
+
+/// Returns true iff `v == poison` guarantees that `cond` evaluates to `poison` (so `br i1 cond`
+/// already triggers immediate UB whenever `v` is poison). `FreezeInst` never propagates poison,
+/// and `SelectInst` propagates poison only from its condition operand (not its value arms).
+bool must_propagate_poison_to_cond(const llvm::Value* v, const llvm::Instruction* cond,
+                                   const std::vector<const llvm::Instruction*>& topo_insts) {
+  if (v == cond) return true;
+  llvm::SmallPtrSet<const llvm::Value*, 32> poisoned;
+  poisoned.insert(v);
+  for (const llvm::Instruction* inst : topo_insts) {
+    if (llvm::isa<llvm::FreezeInst>(inst)) continue;
+    bool prop = false;
+    if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+      prop = poisoned.contains(sel->getCondition());
+    } else if (llvm::isa<llvm::BinaryOperator>(inst) || llvm::isa<llvm::CastInst>(inst) ||
+               llvm::isa<llvm::ICmpInst>(inst)) {
+      for (const llvm::Use& op : inst->operands()) {
+        if (poisoned.contains(op.get())) {
+          prop = true;
+          break;
+        }
+      }
+    }
+    if (prop) poisoned.insert(inst);
+  }
+  return poisoned.contains(cond);
+}
+
+bool safe_to_evaluate_at_branch(const llvm::Value* v, const llvm::Instruction* cond, const llvm::BranchInst* br,
+                                const llvm::DominatorTree& DT,
+                                const std::vector<const llvm::Instruction*>& topo_insts) {
+  if (llvm::isa<llvm::ConstantInt>(v)) return true;
+  if (llvm::isGuaranteedNotToBeUndefOrPoison(v, /*AC=*/nullptr, br, &DT)) return true;
+  return must_propagate_poison_to_cond(v, cond, topo_insts);
+}
+
+/// Collects the operands of `v` that `ConeOfInfluenceBuilder::eval_cone` recursively expands
+/// (binary ops, casts, icmps, selects, GEPs, extractvalue over overflow intrinsics, and pure
+/// scalar intrinsics). Returns false if `v` is treated as a leaf by `eval_cone` (or `FreezeInst`).
+bool collect_smt_expanded_operands(const llvm::Value* v, llvm::SmallVectorImpl<const llvm::Value*>& out) {
+  if (!v || llvm::isa<llvm::Constant>(v) || llvm::isa<llvm::FreezeInst>(v)) return false;
+  if (llvm::isa<llvm::BinaryOperator>(v) || llvm::isa<llvm::ICmpInst>(v) || llvm::isa<llvm::SelectInst>(v) ||
+      llvm::isa<llvm::CastInst>(v) || llvm::isa<llvm::GEPOperator>(v)) {
+    const auto* usr = llvm::cast<llvm::User>(v);
+    for (const llvm::Use& op : usr->operands()) {
+      out.push_back(op.get());
+    }
+    return true;
+  }
+  if (const auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(v)) {
+    if (const auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(ev->getAggregateOperand())) {
+      for (const llvm::Use& arg : intr->args()) {
+        out.push_back(arg.get());
+      }
+      return true;
+    }
+    return false;
+  }
+  if (const auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(v)) {
+    for (const llvm::Use& arg : intr->args()) {
+      out.push_back(arg.get());
+    }
+    return true;
+  }
+  return false;
+}
+
+/// Checks whether evaluating the replacement `icmp` over `(lhs, rhs)` reads any potentially-`undef`
+/// leaf more than once along paths expanded by `eval_cone` (either shared between `lhs` and `rhs`,
+/// or duplicated inside `lhs` or `rhs` alone). Fails closed (returns true) if the expanded DAG
+/// exceeds `kMaxConditionInsts`.
+bool pair_has_duplicate_possible_undef(const llvm::Value* lhs, const llvm::Value* rhs, const llvm::BranchInst* br,
+                                       const llvm::DominatorTree& DT) {
+  std::vector<const llvm::Value*> topo;
+  llvm::SmallPtrSet<const llvm::Value*, 32> visited;
+  size_t seen = 0;
+  bool overflow = false;
+
+  auto dfs = [&](auto& self, const llvm::Value* v) -> void {
+    if (overflow || !v || llvm::isa<llvm::Constant>(v)) return;
+    if (!visited.insert(v).second) return;
+    if (++seen > kMaxConditionInsts) {
+      overflow = true;
+      return;
+    }
+    llvm::SmallVector<const llvm::Value*, 4> ops;
+    if (collect_smt_expanded_operands(v, ops)) {
+      for (const llvm::Value* op : ops) {
+        self(self, op);
+        if (overflow) return;
+      }
+    }
+    topo.push_back(v);
+  };
+  dfs(dfs, lhs);
+  dfs(dfs, rhs);
+  if (overflow) return true;
+
+  std::unordered_map<const llvm::Value*, uint8_t> uses;
+  auto add_use = [&](const llvm::Value* v, uint8_t n) {
+    if (!v || llvm::isa<llvm::Constant>(v)) return;
+    uint8_t& slot = uses[v];
+    slot = static_cast<uint8_t>(std::min<unsigned>(2u, static_cast<unsigned>(slot) + n));
+  };
+  add_use(lhs, 1);
+  add_use(rhs, 1);
+
+  for (auto it = topo.rbegin(); it != topo.rend(); ++it) {
+    const llvm::Value* cur = *it;
+    auto uit = uses.find(cur);
+    if (uit == uses.end() || uit->second == 0) continue;
+    const uint8_t u = uit->second;
+    llvm::SmallVector<const llvm::Value*, 4> ops;
+    if (collect_smt_expanded_operands(cur, ops)) {
+      for (const llvm::Value* op : ops) {
+        add_use(op, u);
+      }
+    } else if (u >= 2 && !llvm::isGuaranteedNotToBeUndefOrPoison(cur, /*AC=*/nullptr, br, &DT)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool matches_candidate_operand(const llvm::Value* ic_op, const llvm::Value* cand, unsigned bits, unsigned full_bits) {
+  if (bits == full_bits) return ic_op == cand;
+  if (const auto* tr = llvm::dyn_cast<llvm::TruncInst>(ic_op)) {
+    return tr->getOperand(0) == cand && tr->getType()->isIntegerTy(bits);
+  }
+  if (const auto* ic_ci = llvm::dyn_cast<llvm::ConstantInt>(ic_op)) {
+    if (const auto* cand_ci = llvm::dyn_cast<llvm::ConstantInt>(cand)) {
+      return ic_ci->getBitWidth() == bits && cand_ci->getValue().trunc(bits) == ic_ci->getValue();
+    }
+  }
+  return false;
+}
+
+bool is_noop_replacement(const llvm::Instruction* cond, llvm::CmpInst::Predicate pred, const llvm::Value* lhs,
+                         const llvm::Value* rhs, unsigned bits, unsigned full_bits, const llvm::ConstantInt* lhs_offset,
+                         const llvm::ConstantInt* rhs_offset) {
+  if (lhs_offset || rhs_offset) return false;
+  const auto* ic = llvm::dyn_cast<llvm::ICmpInst>(cond);
+  if (!ic) return false;
+  if (ic->getPredicate() == pred && matches_candidate_operand(ic->getOperand(0), lhs, bits, full_bits) &&
+      matches_candidate_operand(ic->getOperand(1), rhs, bits, full_bits)) {
+    return true;
+  }
+  if (ic->getSwappedPredicate() == pred && matches_candidate_operand(ic->getOperand(0), rhs, bits, full_bits) &&
+      matches_candidate_operand(ic->getOperand(1), lhs, bits, full_bits)) {
+    return true;
+  }
+  return false;
+}
+
+/// Collects the integer instructions computing `cond` in topological (operand-before-user) order
+/// and the candidate pairs worth comparing: subtraction operands (including constant additions as
+/// negated subtractions and `a + ~b` as `a - b - 1`), the same with a constant-folded `+ d` offset
+/// restored (`C - v == ~(v + ~C)`), and each input/sum/difference against zero.
+/// Returns false when the cone exceeds `kMaxConditionInsts`.
+bool collect_operand_pairs(const llvm::Instruction* cond, const llvm::BranchInst* br, const llvm::DominatorTree& DT,
+                           size_t& inst_count, std::vector<OperandPair>& pairs,
+                           std::vector<const llvm::Value*>& inputs) {
+  // Post-order DFS gives operand-before-user topological order across the condition DAG.
+  std::vector<const llvm::Instruction*> topo_insts;
+  llvm::SmallPtrSet<const llvm::Value*, 32> visited;
+  size_t seen_insts = 0;
+  bool limit_hit = false;
+
+  auto dfs = [&](auto& self, const llvm::Value* v) -> void {
+    if (limit_hit || !visited.insert(v).second) return;
+    if (!is_condition_inst(v)) {
+      if (v && v->getType()->isIntegerTy() && !llvm::isa<llvm::Constant>(v) && dominates_branch(v, br, DT)) {
+        inputs.push_back(v);
+      }
+      return;
+    }
+    const auto* inst = llvm::cast<llvm::Instruction>(v);
+    if (++seen_insts > kMaxConditionInsts) {
+      limit_hit = true;
+      return;
+    }
+    for (const llvm::Use& op : inst->operands()) {
+      self(self, op.get());
+      if (limit_hit) return;
+    }
+    topo_insts.push_back(inst);
+  };
+  dfs(dfs, cond);
+  if (limit_hit) return false;
+  inst_count = topo_insts.size();
+
+  // Filter `inputs` down to values safe to evaluate unconditionally at `br` without introducing poison.
+  std::erase_if(inputs, [&](const llvm::Value* v) {
+    return v == cond || v->getType()->isIntegerTy(1) || !safe_to_evaluate_at_branch(v, cond, br, DT, topo_insts);
+  });
+
+  auto push_pair = [&](const llvm::Value* lhs, const llvm::Value* rhs, bool against_zero,
+                       const llvm::ConstantInt* lhs_off = nullptr, const llvm::ConstantInt* rhs_off = nullptr) {
+    if (is_undef_or_poison(lhs) || is_undef_or_poison(rhs)) return;
+    if (lhs == cond || rhs == cond) return;
+    if (!lhs->getType()->isIntegerTy() || lhs->getType() != rhs->getType()) return;
+    if (lhs->getType()->isIntegerTy(1)) return;
+    if (lhs == rhs) return;
+    if (!dominates_branch(lhs, br, DT) || !dominates_branch(rhs, br, DT)) return;
+    if (!safe_to_evaluate_at_branch(lhs, cond, br, DT, topo_insts) ||
+        !safe_to_evaluate_at_branch(rhs, cond, br, DT, topo_insts)) {
+      return;
+    }
+    if (pair_has_duplicate_possible_undef(lhs, rhs, br, DT)) return;
+    pairs.push_back({lhs, rhs, against_zero, lhs_off, rhs_off});
+  };
+
+  std::vector<const llvm::Value*> zero_tested = inputs;
+  auto zero_test = [&](const llvm::Value* v) {
+    if (!v || v == cond || !v->getType()->isIntegerTy() || v->getType()->isIntegerTy(1) ||
+        llvm::isa<llvm::Constant>(v) || !dominates_branch(v, br, DT)) {
+      return;
+    }
+    if (!safe_to_evaluate_at_branch(v, cond, br, DT, topo_insts)) return;
+    if (std::find(zero_tested.begin(), zero_tested.end(), v) == zero_tested.end()) {
+      zero_tested.push_back(v);
+    }
+  };
+
+  // `C - v` is `~(v + d)` with `d = -1 - C`: constant folding leaves it behind when the compared
+  // value was `v + d` and that sum no longer exists.
+  std::vector<std::pair<const llvm::Value*, const llvm::ConstantInt*>> folded_sums;
+  for (const llvm::Instruction* inst : topo_insts) {
+    const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(inst);
+    if (!bo || (bo->getOpcode() != llvm::Instruction::Sub && bo->getOpcode() != llvm::Instruction::Add)) continue;
+    const llvm::Value* a = bo->getOperand(0);
+    const llvm::Value* b = bo->getOperand(1);
+    if (bo->getOpcode() == llvm::Instruction::Sub) {
+      if (!llvm::isa<llvm::Constant>(a) || !llvm::isa<llvm::Constant>(b)) push_pair(a, b, false);
+      if (const auto* c = llvm::dyn_cast<llvm::ConstantInt>(a);
+          c && !llvm::isa<llvm::Constant>(b) && !c->isMinusOne()) {
+        folded_sums.emplace_back(b,
+                                 llvm::cast<llvm::ConstantInt>(llvm::ConstantInt::get(c->getType(), ~c->getValue())));
+      }
+    } else if (const auto* c = llvm::dyn_cast<llvm::ConstantInt>(b); c && !llvm::isa<llvm::Constant>(a)) {
+      push_pair(a, llvm::ConstantInt::get(c->getType(), -c->getValue()), false);
+    } else if (const llvm::Value* negated = nullptr;
+               llvm::PatternMatch::match(a, llvm::PatternMatch::m_Not(llvm::PatternMatch::m_Value(negated)))) {
+      push_pair(b, negated, false);
+    } else if (llvm::PatternMatch::match(b, llvm::PatternMatch::m_Not(llvm::PatternMatch::m_Value(negated)))) {
+      push_pair(a, negated, false);
+    }
+    zero_test(a);
+    zero_test(b);
+    zero_test(bo);
+  }
+  const size_t plain_pairs = pairs.size();
+  for (const auto& [v, d] : folded_sums) {
+    auto shifted = [&](const llvm::Value* other) -> const llvm::Value* {
+      const auto* c = llvm::dyn_cast<llvm::ConstantInt>(other);
+      return c ? llvm::ConstantInt::get(c->getType(), c->getValue() + d->getValue()) : other;
+    };
+    for (size_t i = 0; i < plain_pairs; ++i) {
+      const OperandPair p = pairs[i];
+      if (p.lhs == v) push_pair(v, shifted(p.rhs), false, d, nullptr);
+      if (p.rhs == v) push_pair(shifted(p.lhs), v, false, nullptr, d);
+    }
+  }
+  for (const llvm::Value* v : zero_tested) {
+    push_pair(v, llvm::ConstantInt::get(v->getType(), 0), true);
+  }
+  return true;
+}
+
+void find_branch_comparisons_in_func(const llvm::Function& F, Arch arch, const OverlayMap* overlay, uint32_t timeout_ms,
+                                     uint32_t max_loop_iters, std::vector<BranchComparison>& found) {
+  llvm::DominatorTree DT(*const_cast<llvm::Function*>(&F));
+  const ir::TargetWriteSummary target_writes = ir::TargetWriteSummary::collect(F, arch);
+  const uint32_t check_ms = std::max<uint32_t>(1u, timeout_ms);
+
+  smt::Context ctx;
+  ConeOfInfluenceBuilder coi(ctx, F, arch, DT, target_writes, overlay, max_loop_iters);
+  uint64_t next_stand_in_id = 0;
+
+  for (const auto& BB : F) {
+    if (!DT.isReachableFromEntry(&BB)) continue;
+    const auto* br = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
+    if (!br || !br->isConditional()) continue;
+    const auto* cond = llvm::dyn_cast<llvm::Instruction>(br->getCondition());
+    if (!cond) continue;
+
+    size_t inst_count = 0;
+    std::vector<OperandPair> pairs;
+    std::vector<const llvm::Value*> inputs;
+    if (!collect_operand_pairs(cond, br, DT, inst_count, pairs, inputs) || inst_count < 3) continue;
+
+    ConeSliceResult slice = coi.slice_value_at(BB, cond, /*resolve_guarded_const_loads=*/false);
+    if (slice.saw_poison || slice.timed_out || slice.hit_depth_limit) continue;
+    smt::Expr orig = slice.value == ctx.bv_val(1, 1);
+
+    if (!slice.reach.is_true()) {
+      smt::Solver s_reach(ctx, check_ms, smt::ModelMode::Disabled);
+      s_reach.add(slice.reach);
+      if (s_reach.check() != smt::Result::SAT) continue;
+    }
+
+    // The replacement comparison is evaluated unconditionally at `br`, so the original cone must
+    // be free of undefined results on every path that reaches `br`.
+    if (!slice.ub.is_false()) {
+      smt::Solver s_ub(ctx, check_ms, smt::ModelMode::Disabled);
+      s_ub.add(slice.reach && slice.ub);
+      if (s_ub.check() != smt::Result::UNSAT) continue;
+    }
+
+    // Counterexamples from earlier refuted candidates eliminate most subsequent wrong guesses
+    // without invoking the SAT solver again.
+    std::vector<std::unique_ptr<smt::Solver>> refuting_inputs;
+    unsigned undecided = 0;
+    auto proven_equal = [&](const smt::Expr& guess, const std::optional<smt::Expr>& differs_with_stand_ins) {
+      smt::Expr differs = orig != guess;
+      for (const auto& refuted : refuting_inputs) {
+        if (refuted->value(differs).is_true()) return false;
+      }
+      if (differs_with_stand_ins) {
+        smt::Solver s(ctx, check_ms, smt::ModelMode::Disabled);
+        s.add(*differs_with_stand_ins);
+        if (s.check() == smt::Result::UNSAT) return true;
+      }
+      const smt::ModelMode mode =
+          (refuting_inputs.size() < kMaxRefutingSolvers) ? smt::ModelMode::Enabled : smt::ModelMode::Disabled;
+      auto s = std::make_unique<smt::Solver>(ctx, check_ms, mode);
+      s->add(slice.reach && differs);
+      const smt::Result r = s->check();
+      if (r == smt::Result::UNSAT) return true;
+      if (r == smt::Result::SAT) {
+        if (mode == smt::ModelMode::Enabled) refuting_inputs.push_back(std::move(s));
+      } else {
+        ++undecided;
+      }
+      return false;
+    };
+
+    auto try_width = [&](unsigned bits) {
+      if (bits == 0) return false;
+      for (const OperandPair& pair : pairs) {
+        const unsigned full_bits = pair.lhs->getType()->getIntegerBitWidth();
+        if (bits > full_bits) continue;
+        std::optional<smt::Expr> a = coi.eval_in_slice(pair.lhs);
+        std::optional<smt::Expr> b = coi.eval_in_slice(pair.rhs);
+        if (!a || !b || a->bw() != full_bits || b->bw() != full_bits) continue;
+
+        // First abstract compound operands (such as `rcx + rdx` in `r8 - (rcx + rdx)`) with fresh
+        // stand-in variables: universal equality over the stand-ins implies equality for the real
+        // expressions and avoids relating duplicate copies inside Bitwuzla.
+        std::unordered_map<bitwuzla::Term, bitwuzla::Term> stand_ins;
+        smt::Expr a_free = *a;
+        smt::Expr b_free = *b;
+        const bool same_ab = smt::same(*a, *b);
+        if (a->has_operands()) {
+          a_free = ctx.bv_const("__karyo_cmp_lhs_" + std::to_string(next_stand_in_id++), full_bits);
+          stand_ins.emplace(a->term(), a_free.term());
+          if (same_ab) b_free = a_free;
+        }
+        if (b->has_operands() && !same_ab) {
+          b_free = ctx.bv_const("__karyo_cmp_rhs_" + std::to_string(next_stand_in_id++), full_bits);
+          stand_ins.emplace(b->term(), b_free.term());
+        }
+        std::optional<smt::Expr> orig_free;
+        if (!stand_ins.empty()) orig_free = smt::substitute(orig, stand_ins);
+        auto add_offset = [&](smt::Expr& e, const llvm::ConstantInt* offset) {
+          if (offset) e = e + smt_bv_from_apint(ctx, offset->getValue());
+        };
+        add_offset(*a, pair.lhs_offset);
+        add_offset(a_free, pair.lhs_offset);
+        add_offset(*b, pair.rhs_offset);
+        add_offset(b_free, pair.rhs_offset);
+        if (bits < full_bits) {
+          a = a->extract(bits - 1, 0);
+          b = b->extract(bits - 1, 0);
+          a_free = a_free.extract(bits - 1, 0);
+          b_free = b_free.extract(bits - 1, 0);
+        }
+        const llvm::CmpInst::Predicate* first = pair.against_zero ? kZeroPredicates.data() : kAllPredicates.data();
+        const llvm::CmpInst::Predicate* last =
+            first + (pair.against_zero ? kZeroPredicates.size() : kAllPredicates.size());
+        for (const llvm::CmpInst::Predicate* pred = first; pred != last; ++pred) {
+          if (is_noop_replacement(cond, *pred, pair.lhs, pair.rhs, bits, full_bits, pair.lhs_offset, pair.rhs_offset)) {
+            continue;
+          }
+          std::optional<smt::Expr> guess = smt_eval_icmp_predicate(*pred, *a, *b);
+          if (!guess) continue;
+          std::optional<smt::Expr> differs_free;
+          if (orig_free) {
+            if (std::optional<smt::Expr> guess_free = smt_eval_icmp_predicate(*pred, a_free, b_free)) {
+              differs_free = (*orig_free != *guess_free);
+            }
+          }
+          if (proven_equal(*guess, differs_free)) {
+            found.push_back({br, *pred, pair.lhs, pair.rhs, bits, pair.lhs_offset, pair.rhs_offset});
+            return true;
+          }
+          if (undecided > kMaxUndecidedQueries) return true;
+        }
+      }
+      return false;
+    };
+
+    std::vector<unsigned> widths{32u, 16u, 8u};
+    unsigned widest = 0;
+    for (const OperandPair& pair : pairs) {
+      const unsigned w = pair.lhs->getType()->getIntegerBitWidth();
+      widest = std::max(widest, w);
+      if (std::find(widths.begin(), widths.end(), w) == widths.end()) widths.push_back(w);
+    }
+    std::erase_if(widths, [&](unsigned w) { return w == 0 || w > widest; });
+    std::sort(widths.rbegin(), widths.rend());
+    bool is_comparison = false;
+    for (unsigned bits : widths) {
+      if ((is_comparison = try_width(bits))) break;
+    }
+    if (is_comparison || undecided > kMaxUndecidedQueries) continue;
+
+    // A condition that flips at a single threshold of an input `in` (going up from 0 or INT_MIN)
+    // is a comparison of `in` against that threshold; query `orig(a) != orig(a - 1)` for candidate
+    // boundaries, then formally prove equivalence via `proven_equal`.
+    for (const llvm::Value* in : inputs) {
+      std::optional<smt::Expr> a = coi.eval_in_slice(in);
+      if (!a || !a->term().is_const() || a->bw() == 0 || a->bw() > 64) continue;
+      const unsigned bw = a->bw();
+      const smt::Expr below = smt::substitute(orig, {{a->term(), (*a - ctx.bv_val(1, bw)).term()}});
+      smt::Solver changes(ctx, check_ms, smt::ModelMode::Enabled);
+      changes.add(slice.reach && orig != below);
+      // Unsigned and signed order change at zero and at the lowest negative number too.
+      for (unsigned tries = 0; tries < 3 && !is_comparison && changes.check() == smt::Result::SAT; ++tries) {
+        const std::optional<uint64_t> at = changes.value(*a).as_u64();
+        if (!at) break;
+        const smt::Expr bound = ctx.bv_val(*at, bw);
+        changes.add(*a != bound);
+        const auto* rhs_ci = llvm::cast<llvm::ConstantInt>(llvm::ConstantInt::get(in->getType(), *at));
+        for (llvm::CmpInst::Predicate pred :
+             {llvm::CmpInst::ICMP_UGE, llvm::CmpInst::ICMP_ULT, llvm::CmpInst::ICMP_SGE, llvm::CmpInst::ICMP_SLT}) {
+          if (is_noop_replacement(cond, pred, in, rhs_ci, bw, bw, nullptr, nullptr)) continue;
+          std::optional<smt::Expr> guess = smt_eval_icmp_predicate(pred, *a, bound);
+          if (!guess || !proven_equal(*guess, std::nullopt)) continue;
+          found.push_back({br, pred, in, rhs_ci, bw});
+          is_comparison = true;
+          break;
+        }
+      }
+      if (is_comparison || undecided > kMaxUndecidedQueries) break;
+    }
+  }
+}
+
+}  // namespace
+
+std::vector<BranchComparison> SmtEngine::find_branch_comparisons(const llvm::Module& mod, Arch arch,
+                                                                 const OverlayMap* overlay, uint32_t timeout_ms,
+                                                                 uint32_t max_loop_iters) {
+  std::vector<BranchComparison> found;
+  try {
+    for (const llvm::Function& F : mod) {
+      if (F.isDeclaration() || F.empty()) continue;
+      find_branch_comparisons_in_func(F, arch, overlay, timeout_ms, max_loop_iters, found);
+    }
+    return found;
+  } catch (const smt::Exception&) {
+    return {};
+  }
+}
+
+}  // namespace karyo

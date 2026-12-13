@@ -3825,3 +3825,376 @@ entry:
     EXPECT_FALSE(sets[0].complete);
   }
 }
+
+TEST(Phase3SmtTest, BranchComparisonsRecoversObfuscatedPredicatesAndGuardsSwitchRewrite) {
+  // 1. Obfuscated flag-arithmetic signed comparison (`SF ^ OF` computed via bitops),
+  //    compound operand stand-in (`r8 - (rcx + rdx)`), boundary solving (`orig(a) != orig(a-1)`),
+  //    and multi-function module coverage.
+  {
+    const char* ir = R"(
+define i32 @helper_boundary(i32 %x) {
+entry:
+  %sub = sub i32 %x, 100
+  %lt = icmp ult i32 %x, 100
+  %ge_inv = xor i1 %lt, true
+  %z = zext i1 %ge_inv to i32
+  %m = xor i32 %z, 1
+  %cond = icmp eq i32 %m, 0
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+
+define i32 @main_cmp(i32 %a, i32 %b, i32 %c) "karyo.entry_func" {
+entry:
+  ; Obfuscated signed less-than: ((a - b) ^ ((a ^ b) & ((a - b) ^ a))) <s 0  <=>  a <s b
+  %diff = sub i32 %a, %b
+  %ab = xor i32 %a, %b
+  %da = xor i32 %diff, %a
+  %ov_bits = and i32 %ab, %da
+  %sfo = xor i32 %diff, %ov_bits
+  %cond1 = icmp slt i32 %sfo, 0
+  br i1 %cond1, label %bb_compound, label %ret_no
+
+bb_compound:
+  ; Compound operand stand-in: ((c - (a + b)) == 0) via bitwise OR/negation
+  %sum = add i32 %a, %b
+  %d2 = sub i32 %c, %sum
+  %nd2 = sub i32 0, %d2
+  %or2 = or i32 %d2, %nd2
+  %s2 = lshr i32 %or2, 31
+  %cond2 = icmp eq i32 %s2, 0
+  br i1 %cond2, label %ret_yes, label %ret_mid
+
+ret_yes:
+  ret i32 10
+ret_mid:
+  ret i32 20
+ret_no:
+  ret i32 30
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+
+    // Read-only analysis must find all 3 comparisons across both defined functions.
+    auto found = karyo::SmtEngine::find_branch_comparisons(opt->module(), karyo::Arch::X86_64, nullptr, 1000);
+    EXPECT_EQ(found.size(), 3u);
+
+    bool cfg_changed = true;
+    const uint32_t rewritten =
+        karyo::passes::recover_branch_comparisons(opt->module(), karyo::Arch::X86_64, nullptr, 1000, &cfg_changed);
+    EXPECT_EQ(rewritten, 3u);
+    EXPECT_FALSE(cfg_changed);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+
+    // Verify simplified IR matches original IR bit-for-bit on both functions!
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\n" << opt->to_ir_string();
+    const std::string opt_txt = opt->to_ir_string();
+    EXPECT_EQ(opt_txt.find("lshr"), std::string::npos) << opt_txt;
+    EXPECT_EQ(opt_txt.find("and i32"), std::string::npos) << opt_txt;
+  }
+
+  // 2. 2-case `unreachable`-default SwitchInst lowers to CondBr and sets `cfg_changed = true`;
+  //    must REFUSE when default_dest == case_dest or when default contains `@llvm.trap()`.
+  {
+    const char* sw_ok_ir = R"(
+define i32 @sw_ok(i32 %x) {
+entry:
+  switch i32 %x, label %def [
+    i32 7, label %c1
+    i32 9, label %c2
+  ]
+c1:
+  ret i32 1
+c2:
+  ret i32 2
+def:
+  unreachable
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(sw_ok_ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    // Run via NewPM pipeline (`smt_branch_cmp,simplifycfg`) to validate PreservedAnalyses!
+    mod->run_passes("smt_branch_cmp<timeout_ms=500>,simplifycfg");
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    EXPECT_EQ(mod->to_ir_string().find("switch "), std::string::npos) << mod->to_ir_string();
+  }
+
+  {
+    const char* sw_shared_def_ir = R"(
+define i32 @sw_shared_def(i32 %x) {
+entry:
+  switch i32 %x, label %def [
+    i32 7, label %def
+    i32 9, label %c2
+  ]
+c2:
+  ret i32 2
+def:
+  unreachable
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(sw_shared_def_ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    bool cfg_changed = true;
+    EXPECT_EQ(karyo::passes::recover_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 500, &cfg_changed),
+              0u);
+    EXPECT_FALSE(cfg_changed);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+  }
+
+  {
+    const char* sw_trap_def_ir = R"(
+declare void @llvm.trap()
+define i32 @sw_trap_def(i32 %x) {
+entry:
+  switch i32 %x, label %def [
+    i32 7, label %c1
+    i32 9, label %c2
+  ]
+c1:
+  ret i32 1
+c2:
+  ret i32 2
+def:
+  call void @llvm.trap()
+  unreachable
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(sw_trap_def_ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    bool cfg_changed = true;
+    EXPECT_EQ(karyo::passes::recover_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 500, &cfg_changed),
+              0u);
+    EXPECT_FALSE(cfg_changed);
+    EXPECT_NE(mod->to_ir_string().find("switch "), std::string::npos);
+  }
+
+  // 3. Soundness negative: UB (`add nsw` overflow) or `undef` in condition cone must fail closed.
+  {
+    const char* ub_ir = R"(
+define i32 @ub_cone(i32 %a, i32 %b) {
+entry:
+  %d = sub nsw i32 %a, %b
+  %z = xor i32 %d, 0
+  %n = sub i32 0, %z
+  %o = or i32 %z, %n
+  %cond = icmp eq i32 %o, 0
+  br i1 %cond, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 0
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ub_ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::SmtEngine::find_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 500).size(), 0u);
+  }
+
+  {
+    const char* undef_ir = R"(
+define i32 @undef_cone(i32 %a) {
+entry:
+  %u = sub i32 %a, undef
+  %x = xor i32 %u, %u
+  %y = add i32 %x, 1
+  %cond = icmp eq i32 %y, 1
+  br i1 %cond, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 0
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(undef_ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::SmtEngine::find_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 500).size(), 0u);
+  }
+
+  // 4. Adversarial soundness regressions: masked PHI poison/undef, freeze+select poison drop,
+  //    depth>48 nsw/poison cones, and idempotence / no-op refusal on simple `icmp` & `i1` cones.
+  {
+    const char* freeze_select_ir = R"(
+define i32 @freeze_and_select_poison(i1 noundef %flag, i32 noundef %x, i32 noundef %y) {
+entry:
+  br i1 %flag, label %left, label %right
+left:
+  br label %merge
+right:
+  br label %merge
+merge:
+  %p = phi i32 [ poison, %left ], [ %x, %right ]
+  %f = freeze i32 %p
+  %d1 = sub i32 %p, %y
+  %d2 = sub i32 %f, %y
+  %s = select i1 %flag, i32 %d2, i32 %d1
+  %cond = icmp eq i32 %s, 0
+  br i1 %cond, label %t, label %f_bb
+t:
+  ret i32 1
+f_bb:
+  ret i32 0
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(freeze_select_ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::SmtEngine::find_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 500).size(), 0u);
+  }
+
+  {
+    const char* masked_phi_ir = R"(
+define i32 @phi_poison_and_undef_masked(i1 noundef %flag, i32 noundef %x) {
+entry:
+  br i1 %flag, label %left, label %right
+left:
+  br label %merge
+right:
+  br label %merge
+merge:
+  %p = phi i32 [ poison, %left ], [ %x, %right ]
+  %d = sub i32 %p, %p
+  %s = select i1 %flag, i32 0, i32 %d
+  %c1 = icmp eq i32 %s, 0
+  br i1 %c1, label %next, label %f_bb
+next:
+  %u = phi i32 [ undef, %merge ]
+  %du = sub i32 %u, %u
+  %z = and i32 %du, 0
+  %c2 = icmp eq i32 %z, 0
+  br i1 %c2, label %t, label %f_bb
+t:
+  ret i32 1
+f_bb:
+  ret i32 0
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(masked_phi_ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::SmtEngine::find_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 500).size(), 0u);
+  }
+
+  {
+    std::ostringstream oss;
+    oss << "define i32 @depth49_nsw(i32 noundef %a, i32 noundef %b) {\nentry:\n"
+        << "  %safe = icmp eq i32 %a, 0\n"
+        << "  %p = add nsw i32 %a, %b\n"
+        << "  %d = sub i32 %p, %p\n"
+        << "  %s0 = select i1 %safe, i32 %d, i32 0\n";
+    for (int i = 1; i <= 46; ++i) {
+      oss << "  %s" << i << " = xor i32 %s" << (i - 1) << ", 0\n";
+    }
+    oss << "  %cond = icmp eq i32 %s46, 0\n"
+        << "  br i1 %cond, label %t, label %f\n"
+        << "t:\n  ret i32 1\nf:\n  ret i32 0\n}\n";
+    auto mod = karyo::LiftedModule::from_ir(oss.str(), karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::SmtEngine::find_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 500).size(), 0u);
+  }
+
+  {
+    const char* idemp_ir = R"(
+define i32 @idempotent_and_i1(i32 %a, i32 %b, i32 %c) {
+entry:
+  %c1 = icmp slt i32 %a, %b
+  %c2 = icmp eq i32 %a, 0
+  %cond1 = add i1 %c1, %c2
+  br i1 %cond1, label %next, label %out
+next:
+  %s1 = add i32 %a, %b
+  %s2 = add i32 %s1, %c
+  %cond2 = icmp slt i32 %s2, 0
+  br i1 %cond2, label %yes, label %out
+yes:
+  ret i32 1
+out:
+  ret i32 0
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(idemp_ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::recover_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 500), 0u);
+  }
+
+  // 5. Round-2 adversarial regressions: multi-use undef leaf inside single operand, shared leaf
+  //    behind IntrinsicInst, and narrowed `trunc` icmp idempotence.
+  {
+    const char* multi_undef_ir = R"(
+declare i32 @llvm.bswap.i32(i32)
+
+define i32 @self_undef_phi_inside_lhs(i1 noundef %flag, i32 noundef %y, i32 noundef %z) {
+entry:
+  br i1 %flag, label %left, label %right
+left:
+  %u = xor i32 %y, undef
+  br label %merge
+right:
+  br label %merge
+merge:
+  %p = phi i32 [ %u, %left ], [ %y, %right ]
+  %d = sub i32 %p, %p
+  %a = add i32 %d, %y
+  %q = sub i32 %a, %z
+  %m = and i32 %q, 0
+  %e = xor i32 %y, %z
+  %v = or i32 %e, %m
+  %cond = icmp eq i32 %v, 0
+  br i1 %cond, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 0
+}
+
+define i32 @bswap_undef_nonconst(i32 %p, i32 noundef %y) {
+entry:
+  %b1 = call i32 @llvm.bswap.i32(i32 %p)
+  %b2 = call i32 @llvm.bswap.i32(i32 %p)
+  %b2y = add i32 %b2, %y
+  %diff = sub i32 %b1, %b2y
+  %m = and i32 %diff, 0
+  %v = or i32 %y, %m
+  %cond = icmp eq i32 %v, 0
+  br i1 %cond, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 0
+}
+
+define i32 @trunc_zero_pingpong(i32 %a, i32 %b) {
+entry:
+  %x = add i32 %a, %b
+  %tx = trunc i32 %x to i8
+  %cond = icmp slt i8 %tx, 0
+  br i1 %cond, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 0
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(multi_undef_ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    // `@self_undef_phi_inside_lhs` and `@trunc_zero_pingpong` must NOT rewrite (0);
+    // `@bswap_undef_nonconst` must NOT emit `%b1 == %b2y` (duplicating `%p`), and instead cleanly
+    // collapses to the sound `noundef` comparison `icmp eq i32 %y, 0` (1), then reaches fixpoint (0).
+    EXPECT_EQ(karyo::passes::recover_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 500), 1u);
+    EXPECT_EQ(karyo::passes::recover_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 500), 0u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    const std::string txt = mod->to_ir_string();
+    EXPECT_NE(txt.find("icmp eq i32 %y, 0"), std::string::npos) << txt;
+    EXPECT_EQ(txt.find("icmp eq i32 %b1"), std::string::npos) << txt;
+    EXPECT_EQ(txt.find("icmp eq i32 %a, %z"), std::string::npos) << txt;
+  }
+}

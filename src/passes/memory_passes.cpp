@@ -40,10 +40,65 @@
 
 namespace karyo::passes {
 
+namespace {
+
+llvm::Constant* read_overlay_const_value(const OverlayMap& overlay, const ir::TargetWriteSummary& target_writes,
+                                         const llvm::LoadInst* li, VA va, Arch arch, llvm::LLVMContext& ctx) {
+  llvm::Type* lty = li->getType();
+  if (auto* int_ty = llvm::dyn_cast<llvm::IntegerType>(lty)) {
+    const unsigned bits = int_ty->getBitWidth();
+    if (bits == 8 || bits == 16 || bits == 32 || bits == 64) {
+      if (target_writes.may_alias(li, va, bits / 8)) return nullptr;
+      auto val = overlay.read_const_uint(va, bits / 8);
+      if (!val) return nullptr;
+      return llvm::ConstantInt::get(int_ty, *val, false);
+    }
+    if (bits == 128) {
+      if (target_writes.may_alias(li, va, 16)) return nullptr;
+      const VA hi_va = (arch == Arch::X86) ? ((va + 8) & 0xFFFFFFFFULL) : (va + 8);
+      auto lo = overlay.read_const_uint(va, 8);
+      auto hi = overlay.read_const_uint(hi_va, 8);
+      if (!lo || !hi) return nullptr;
+      uint64_t words[2] = {*lo, *hi};
+      return llvm::ConstantInt::get(ctx, llvm::APInt(128, words));
+    }
+    return nullptr;
+  }
+  if (lty->isFloatTy()) {
+    if (target_writes.may_alias(li, va, 4)) return nullptr;
+    auto val = overlay.read_const_uint(va, 4);
+    if (!val) return nullptr;
+    llvm::APFloat apf(llvm::APFloat::IEEEsingle(), llvm::APInt(32, static_cast<uint32_t>(*val)));
+    return llvm::ConstantFP::get(ctx, apf);
+  }
+  if (lty->isDoubleTy()) {
+    if (target_writes.may_alias(li, va, 8)) return nullptr;
+    auto val = overlay.read_const_uint(va, 8);
+    if (!val) return nullptr;
+    llvm::APFloat apf(llvm::APFloat::IEEEdouble(), llvm::APInt(64, *val));
+    return llvm::ConstantFP::get(ctx, apf);
+  }
+  return nullptr;
+}
+
+std::optional<VA> extract_select_arm_va(const llvm::Value* arm, const llvm::DataLayout& dl, Arch arch) {
+  if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(arm)) {
+    if (ci->getValue().getActiveBits() > 64) return std::nullopt;
+    return ir::mask_va(ci->getZExtValue(), arch);
+  }
+  if (arm->getType()->isPointerTy() && arm->getType()->getPointerAddressSpace() == kTargetAS) {
+    return ir::extract_const_target_va(arm, dl, arch);
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
 uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay) {
   if (!mod.getDataLayout().isLittleEndian()) return 0;
   uint32_t folded = 0;
   llvm::LLVMContext& ctx = mod.getContext();
+  const llvm::DataLayout& dl = mod.getDataLayout();
   std::vector<llvm::LoadInst*> to_erase;
 
   for (auto& F : mod) {
@@ -55,48 +110,42 @@ uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& 
         if (!li || li->isVolatile() || li->isAtomic()) continue;
         if (li->getPointerAddressSpace() != kTargetAS) continue;
 
-        auto va = ir::extract_const_target_va(li->getPointerOperand(), mod.getDataLayout(), arch);
-        if (!va) continue;
-
-        llvm::Type* lty = li->getType();
-        if (auto* int_ty = llvm::dyn_cast<llvm::IntegerType>(lty)) {
-          unsigned bits = int_ty->getBitWidth();
-          if (bits == 8 || bits == 16 || bits == 32 || bits == 64) {
-            if (target_writes.may_alias(li, *va, bits / 8)) continue;
-            auto val = overlay.read_const_uint(*va, bits / 8);
-            if (!val) continue;
-            li->replaceAllUsesWith(llvm::ConstantInt::get(int_ty, *val, false));
-            to_erase.push_back(li);
-            ++folded;
-          } else if (bits == 128) {
-            if (target_writes.may_alias(li, *va, 16)) continue;
-            const VA hi_va = (arch == Arch::X86) ? ((*va + 8) & 0xFFFFFFFFULL) : (*va + 8);
-            auto lo = overlay.read_const_uint(*va, 8);
-            auto hi = overlay.read_const_uint(hi_va, 8);
-            if (!lo || !hi) continue;
-            uint64_t words[2] = {*lo, *hi};
-            llvm::APInt ap(128, words);
-            li->replaceAllUsesWith(llvm::ConstantInt::get(ctx, ap));
+        auto va = ir::extract_const_target_va(li->getPointerOperand(), dl, arch);
+        if (va) {
+          if (llvm::Constant* cval = read_overlay_const_value(overlay, target_writes, li, *va, arch, ctx)) {
+            li->replaceAllUsesWith(cval);
             to_erase.push_back(li);
             ++folded;
           }
-        } else if (lty->isFloatTy()) {
-          if (target_writes.may_alias(li, *va, 4)) continue;
-          auto val = overlay.read_const_uint(*va, 4);
-          if (!val) continue;
-          llvm::APFloat apf(llvm::APFloat::IEEEsingle(), llvm::APInt(32, static_cast<uint32_t>(*val)));
-          li->replaceAllUsesWith(llvm::ConstantFP::get(ctx, apf));
-          to_erase.push_back(li);
-          ++folded;
-        } else if (lty->isDoubleTy()) {
-          if (target_writes.may_alias(li, *va, 8)) continue;
-          auto val = overlay.read_const_uint(*va, 8);
-          if (!val) continue;
-          llvm::APFloat apf(llvm::APFloat::IEEEdouble(), llvm::APInt(64, *val));
-          li->replaceAllUsesWith(llvm::ConstantFP::get(ctx, apf));
-          to_erase.push_back(li);
-          ++folded;
+          continue;
         }
+
+        // A read from one of two constant target addresses (`inttoptr(select(c, A, B))` or
+        // `select(c, ptr_A, ptr_B)`) folds to a select between the two constant overlay values.
+        llvm::SelectInst* choice = llvm::dyn_cast<llvm::SelectInst>(li->getPointerOperand());
+        if (!choice) {
+          if (auto* cast = llvm::dyn_cast<llvm::IntToPtrInst>(li->getPointerOperand())) {
+            choice = llvm::dyn_cast<llvm::SelectInst>(cast->getOperand(0));
+          }
+        }
+        if (!choice || !choice->getCondition()->getType()->isIntegerTy(1)) continue;
+        auto va_true = extract_select_arm_va(choice->getTrueValue(), dl, arch);
+        auto va_false = extract_select_arm_va(choice->getFalseValue(), dl, arch);
+        if (!va_true || !va_false) continue;
+        llvm::Constant* c_true = read_overlay_const_value(overlay, target_writes, li, *va_true, arch, ctx);
+        llvm::Constant* c_false = read_overlay_const_value(overlay, target_writes, li, *va_false, arch, ctx);
+        if (!c_true || !c_false) continue;
+        if (c_true == c_false) {
+          li->replaceAllUsesWith(c_true);
+        } else {
+          // Do not duplicate a literal `undef` select condition across distinct users of `choice`,
+          // which would break pointer-value correlation (`poison` is fine since the load is UB).
+          llvm::Value* cond = choice->getCondition();
+          if (llvm::isa<llvm::UndefValue>(cond) && !llvm::isa<llvm::PoisonValue>(cond)) continue;
+          li->replaceAllUsesWith(llvm::SelectInst::Create(cond, c_true, c_false, "", li->getIterator()));
+        }
+        to_erase.push_back(li);
+        ++folded;
       }
     }
   }

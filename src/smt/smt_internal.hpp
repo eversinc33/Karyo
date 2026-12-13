@@ -201,14 +201,15 @@ struct ConeSliceResult {
   smt::Expr ub;
   bool saw_poison = false;
   bool timed_out = false;
+  bool hit_depth_limit = false;
 
   explicit ConeSliceResult(smt::Context& c) : value(c.bv_val(0, 1)), reach(c.bool_val(true)), ub(c.bool_val(false)) {}
 };
 
-/// Shared sound backwards Cone-of-Influence (CoI) builder used by both `find_opaque_predicates`
-/// and `enumerate_indirect_targets`. Slices backwards from a target SSA value at `site_bb`
-/// without unrolling unrelated loops, collecting proven-UB-free dominating `BranchInst`/`SwitchInst`
-/// edge guards and inductively closed PHI constant-set invariants.
+/// Shared sound backwards Cone-of-Influence (CoI) builder used by `find_opaque_predicates`,
+/// `find_branch_comparisons`, and `enumerate_indirect_targets`. Slices backwards from a target SSA
+/// value at `site_bb` without unrolling unrelated loops, collecting proven-UB-free dominating
+/// `BranchInst`/`SwitchInst` edge guards and inductively closed PHI constant-set invariants.
 class ConeOfInfluenceBuilder {
  public:
   ConeOfInfluenceBuilder(smt::Context& ctx, const llvm::Function& F, Arch arch, const llvm::DominatorTree& DT,
@@ -218,6 +219,10 @@ class ConeOfInfluenceBuilder {
   ConeSliceResult slice_value_at(const llvm::BasicBlock& site_bb, const llvm::Value* target_val,
                                  bool resolve_guarded_const_loads = false, uint32_t max_load_addrs = 32,
                                  std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
+
+  /// Returns the already-validated SMT term from the most recent `slice_value_at` call for `v`
+  /// (or a `ConstantInt` bitvector). Never expands unvalidated subtrees or returns `undef`/poison.
+  std::optional<smt::Expr> eval_in_slice(const llvm::Value* v);
 
  private:
   smt::Expr get_leaf_bv(const llvm::Value* v, unsigned bw);
@@ -247,6 +252,7 @@ class ConeOfInfluenceBuilder {
   bool track_ub_ = false;
   bool saw_poison_ = false;
   bool timed_out_ = false;
+  bool hit_depth_limit_ = false;
   bool cone_sub_undef_ = false;
   bool resolve_guarded_const_loads_ = false;
   uint32_t max_load_addrs_ = 32;

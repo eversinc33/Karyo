@@ -128,6 +128,7 @@ add_library(karyo_smt STATIC
   src/smt/translator.cpp
   src/smt/verify_equiv.cpp
   src/smt/opaque_predicates.cpp
+  src/smt/branch_comparisons.cpp
   src/smt/indirect_branches.cpp
 )
 target_link_libraries(karyo_smt
@@ -159,6 +160,7 @@ add_library(karyo_passes STATIC
   src/passes/ir_cleanup_passes.cpp
   src/passes/indirect_branch_pass.cpp
   src/passes/opaque_predicate_pass.cpp
+  src/passes/branch_comparison_pass.cpp
   src/passes/cfg_rewrite.cpp
   src/ir_verbs.cpp
   src/cobra_mba.cpp

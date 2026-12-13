@@ -4,6 +4,8 @@
 #include <karyo/overlay.hpp>
 #include <karyo/types.hpp>
 
+#include <llvm/IR/InstrTypes.h>
+
 #include <cstdint>
 #include <map>
 #include <string>
@@ -12,7 +14,9 @@
 namespace llvm {
 class BranchInst;
 class CallInst;
+class ConstantInt;
 class Module;
+class Value;
 }  // namespace llvm
 
 namespace karyo {
@@ -66,6 +70,19 @@ struct OpaqueBranchDecision {
   bool always_true = false;
 };
 
+/// A conditional branch whose condition is proven equal to a single `icmp predicate lhs, rhs`.
+/// A non-null offset is added to its operand first (wrapping, no nsw/nuw), and both operands
+/// are truncated to `bits` when `bits` is narrower than their integer type.
+struct BranchComparison {
+  const llvm::BranchInst* branch = nullptr;
+  llvm::CmpInst::Predicate predicate = llvm::CmpInst::ICMP_EQ;
+  const llvm::Value* lhs = nullptr;
+  const llvm::Value* rhs = nullptr;
+  unsigned bits = 0;
+  const llvm::ConstantInt* lhs_offset = nullptr;
+  const llvm::ConstantInt* rhs_offset = nullptr;
+};
+
 /// LLVM IR -> Bitwuzla bitvector/array translator, fuzz-then-prove equivalence verifier,
 /// opaque predicate eliminator, and indirect jump target enumerator.
 class SmtEngine {
@@ -80,6 +97,14 @@ class SmtEngine {
                                                                   const OverlayMap* overlay = nullptr,
                                                                   uint32_t timeout_ms = 1000,
                                                                   uint32_t max_loop_iters = 4);
+
+  /// Finds conditional branches whose condition is computed by three or more integer instructions
+  /// yet is proven by Bitwuzla (under exact path reachability and zero-UB constraints) equal to a
+  /// single integer comparison between dominating values in that cone (or an input against a
+  /// boundary constant). Does not mutate IR.
+  static std::vector<BranchComparison> find_branch_comparisons(const llvm::Module& mod, Arch arch,
+                                                               const OverlayMap* overlay = nullptr,
+                                                               uint32_t timeout_ms = 1000, uint32_t max_loop_iters = 4);
 
   /// Enumerates up to `max_targets` feasible target VAs for every `@karyo.jump_indirect`
   /// call in `mod` (keyed by `CallInst*` for downstream passes), without mutating IR.

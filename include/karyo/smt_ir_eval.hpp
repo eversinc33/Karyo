@@ -1,6 +1,7 @@
 #pragma once
 
 #include <llvm/ADT/APInt.h>
+#include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Instruction.h>
 #include <llvm/IR/Type.h>
 #include <llvm/IR/Value.h>
@@ -19,6 +20,10 @@ std::optional<unsigned> smt_fixed_type_bits(const llvm::Type* ty, uint32_t ptr_b
 
 /// Converts an arbitrary-width `llvm::APInt` to an exact Bitwuzla bitvector constant.
 smt::Expr smt_bv_from_apint(smt::Context& ctx, const llvm::APInt& ap);
+
+/// Lowers an integer `llvm::CmpInst::Predicate` on equal-width bitvector operands into a Bitwuzla
+/// Boolean expression, returning `std::nullopt` for non-integer predicates.
+std::optional<smt::Expr> smt_eval_icmp_predicate(llvm::CmpInst::Predicate pred, const smt::Expr& a, const smt::Expr& b);
 
 /// Result of lowering a pure LLVM value or instruction into a Bitwuzla bitvector expression.
 struct SmtEvalResult {

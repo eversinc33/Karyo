@@ -68,6 +68,34 @@ smt::Expr smt_bv_from_apint(smt::Context& ctx, const llvm::APInt& ap) {
   return res;
 }
 
+std::optional<smt::Expr> smt_eval_icmp_predicate(llvm::CmpInst::Predicate pred, const smt::Expr& a,
+                                                 const smt::Expr& b) {
+  switch (pred) {
+    case llvm::CmpInst::ICMP_EQ:
+      return a == b;
+    case llvm::CmpInst::ICMP_NE:
+      return a != b;
+    case llvm::CmpInst::ICMP_UGT:
+      return smt::ugt(a, b);
+    case llvm::CmpInst::ICMP_UGE:
+      return smt::uge(a, b);
+    case llvm::CmpInst::ICMP_ULT:
+      return smt::ult(a, b);
+    case llvm::CmpInst::ICMP_ULE:
+      return smt::ule(a, b);
+    case llvm::CmpInst::ICMP_SGT:
+      return smt::sgt(a, b);
+    case llvm::CmpInst::ICMP_SGE:
+      return smt::sge(a, b);
+    case llvm::CmpInst::ICMP_SLT:
+      return smt::slt(a, b);
+    case llvm::CmpInst::ICMP_SLE:
+      return smt::sle(a, b);
+    default:
+      return std::nullopt;
+  }
+}
+
 SmtEvalResult smt_eval_pure_value(const llvm::Value* v, const SmtIREvalContext& eval_ctx) {
   if (!v) return SmtEvalResult::make_unsupported("Null LLVM value");
 
@@ -313,42 +341,11 @@ SmtEvalResult smt_eval_pure_instruction(const llvm::Instruction* inst, const Smt
     }
     smt::Expr a = eval_ctx.eval_operand(ic->getOperand(0));
     smt::Expr b = eval_ctx.eval_operand(ic->getOperand(1));
-    smt::Expr cond_b;
-    switch (ic->getPredicate()) {
-      case llvm::CmpInst::ICMP_EQ:
-        cond_b = (a == b);
-        break;
-      case llvm::CmpInst::ICMP_NE:
-        cond_b = (a != b);
-        break;
-      case llvm::CmpInst::ICMP_UGT:
-        cond_b = smt::ugt(a, b);
-        break;
-      case llvm::CmpInst::ICMP_UGE:
-        cond_b = smt::uge(a, b);
-        break;
-      case llvm::CmpInst::ICMP_ULT:
-        cond_b = smt::ult(a, b);
-        break;
-      case llvm::CmpInst::ICMP_ULE:
-        cond_b = smt::ule(a, b);
-        break;
-      case llvm::CmpInst::ICMP_SGT:
-        cond_b = smt::sgt(a, b);
-        break;
-      case llvm::CmpInst::ICMP_SGE:
-        cond_b = smt::sge(a, b);
-        break;
-      case llvm::CmpInst::ICMP_SLT:
-        cond_b = smt::slt(a, b);
-        break;
-      case llvm::CmpInst::ICMP_SLE:
-        cond_b = smt::sle(a, b);
-        break;
-      default:
-        return SmtEvalResult::make_unsupported("Unsupported ICmp predicate");
+    std::optional<smt::Expr> cond_b = smt_eval_icmp_predicate(ic->getPredicate(), a, b);
+    if (!cond_b) {
+      return SmtEvalResult::make_unsupported("Unsupported ICmp predicate");
     }
-    return SmtEvalResult::make_ok(smt::ite(cond_b, ctx.bv_val(1, 1), ctx.bv_val(0, 1)));
+    return SmtEvalResult::make_ok(smt::ite(*cond_b, ctx.bv_val(1, 1), ctx.bv_val(0, 1)));
   }
 
   if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(inst)) {

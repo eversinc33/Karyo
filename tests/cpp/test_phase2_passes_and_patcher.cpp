@@ -5328,3 +5328,90 @@ declare {i8, i1} @llvm.uadd.with.overflow.i8(i8, i8)
   const std::string ir = mod->to_ir_string();
   EXPECT_NE(ir.find("ret i1 false"), std::string::npos) << ir;
 }
+
+TEST(Phase2PassTest, OverlayConstantFoldSelectOfTwoConstantsAndGuards) {
+  karyo::OverlayMap ov;
+  // Two 4-byte constants at 0x140002000 (0x11223344) and 0x140002004 (0x55667788)
+  ov.add_region(0x140002000ULL, {0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55}, karyo::MemoryMutability::Constant,
+                ".rdata");
+
+  // 1. Both `inttoptr(select(c, C1, C2))` and `select(c, inttoptr C1, inttoptr C2)` fold cleanly.
+  {
+    const char* ir = R"(
+define i32 @sel_loads(i1 %c) {
+entry:
+  %a_i = select i1 %c, i64 5368717312, i64 5368717316
+  %p1 = inttoptr i64 %a_i to ptr addrspace(1)
+  %v1 = load i32, ptr addrspace(1) %p1, align 4
+
+  %p2 = select i1 %c, ptr addrspace(1) inttoptr (i64 5368717312 to ptr addrspace(1)),
+                      ptr addrspace(1) inttoptr (i64 5368717316 to ptr addrspace(1))
+  %v2 = load i32, ptr addrspace(1) %p2, align 4
+
+  %sum = add i32 %v1, %v2
+  ret i32 %sum
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov), 2u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    const std::string out = mod->to_ir_string();
+    EXPECT_EQ(out.find("load i32"), std::string::npos) << out;
+    EXPECT_NE(out.find("select i1 %c, i32 287454020, i32 1432778632"), std::string::npos) << out;
+  }
+
+  // 2. Must NOT assert on >64-bit select integer arms (`i128` >= 2^64).
+  {
+    const char* ir = R"(
+define i32 @sel_i128(i1 %c) {
+entry:
+  %a_i = select i1 %c, i128 340282366920938463463374607431768211455, i128 5368717312
+  %p = inttoptr i128 %a_i to ptr addrspace(1)
+  %v = load i32, ptr addrspace(1) %p, align 4
+  ret i32 %v
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov), 0u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+  }
+
+  // 3. Must refuse when a store may alias either selected target address.
+  {
+    const char* ir = R"(
+define i32 @sel_aliased(i1 %c, ptr addrspace(1) %w) {
+entry:
+  store i32 99, ptr addrspace(1) %w, align 4
+  %a_i = select i1 %c, i64 5368717312, i64 5368717316
+  %p = inttoptr i64 %a_i to ptr addrspace(1)
+  %v = load i32, ptr addrspace(1) %p, align 4
+  ret i32 %v
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov), 0u);
+  }
+
+  // 4. Must NOT duplicate a literal `undef` select condition when `c_true != c_false`.
+  {
+    const char* ir = R"(
+define i1 @sel_undef_cond() {
+entry:
+  %a_i = select i1 undef, i64 5368717312, i64 5368717316
+  %p = inttoptr i64 %a_i to ptr addrspace(1)
+  %v1 = load i32, ptr addrspace(1) %p, align 4
+  %v2 = load i32, ptr addrspace(1) %p, align 4
+  %ok = icmp eq i32 %v1, %v2
+  ret i1 %ok
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(mod->module(), karyo::Arch::X86_64, ov), 0u);
+  }
+}
