@@ -202,8 +202,15 @@ llvm::Value* fold_constant_offsets(llvm::Instruction& I) {
     llvm::Value* v;
     llvm::APInt c;
   };
-  const Candidate cands[] = {
-      {root, llvm::APInt(n, 0)}, {a1->y, a1->lin.offsets.back()}, {a2->y, a2->lin.offsets.back()}};
+  llvm::SmallVector<Candidate, 3> cands{{root, llvm::APInt(n, 0)}};
+  auto push_cand = [&](llvm::Value* v, const llvm::APInt& c) {
+    for (const Candidate& e : cands) {
+      if (e.v == v) return;
+    }
+    cands.push_back({v, c});
+  };
+  push_cand(a1->y, a1->lin.offsets.back());
+  push_cand(a2->y, a2->lin.offsets.back());
   for (const Candidate& cand : cands) {
     std::vector<llvm::APInt> vs{min};
     for (const llvm::APInt& x : xs)

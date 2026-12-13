@@ -131,17 +131,17 @@ std::optional<llvm::APInt> try_eval_under_env(llvm::Value* root, const llvm::Den
       auto other_may_poison = [](const EvalRes& er, const llvm::Value* op) -> bool {
         return er.val ? er.may_be_poison : !llvm::isGuaranteedNotToBeUndefOrPoison(op);
       };
-      if (lhs.val && (((opc == llvm::Instruction::And || opc == llvm::Instruction::Mul) && lhs.val->isZero()) ||
-                      (opc == llvm::Instruction::Or && !is_disjoint && lhs.val->isAllOnes()))) {
+      if (lhs.poison || rhs.poison) {
+        // a division with a poison operand may be immediate UB rather than poison: left unknown
+        if (!is_division(opc)) res = kPoison;
+      } else if (lhs.val && (((opc == llvm::Instruction::And || opc == llvm::Instruction::Mul) && lhs.val->isZero()) ||
+                             (opc == llvm::Instruction::Or && !is_disjoint && lhs.val->isAllOnes()))) {
         llvm::APInt cval = (opc == llvm::Instruction::Or) ? llvm::APInt::getAllOnes(bw) : llvm::APInt::getZero(bw);
         res = {cval, lhs.may_be_poison || other_may_poison(rhs, bo->getOperand(1))};
       } else if (rhs.val && (((opc == llvm::Instruction::And || opc == llvm::Instruction::Mul) && rhs.val->isZero()) ||
                              (opc == llvm::Instruction::Or && !is_disjoint && rhs.val->isAllOnes()))) {
         llvm::APInt cval = (opc == llvm::Instruction::Or) ? llvm::APInt::getAllOnes(bw) : llvm::APInt::getZero(bw);
         res = {cval, rhs.may_be_poison || other_may_poison(lhs, bo->getOperand(0))};
-      } else if (lhs.poison || rhs.poison) {
-        // a division with a poison operand may be immediate UB rather than poison: left unknown
-        if (!is_division(opc)) res = kPoison;
       } else if (lhs.val && rhs.val) {
         if (auto bv = ir::eval_binary_inst(*bo, *lhs.val, *rhs.val)) {
           res = {bv, lhs.may_be_poison || rhs.may_be_poison};
