@@ -777,6 +777,18 @@ class LiftedIR:
             self._sync_workspace()
         return count
 
+    def fold_luts(
+        self,
+        overlay: Optional[OverlayMap] = None,
+        max_combos: int = 65536,
+    ) -> int:
+        """Synthesize bounded constant-overlay LUT loads and fuse multi-digit lanes."""
+        ov_handle = overlay._handle if overlay is not None else None
+        count = int(self._handle.fold_luts(ov_handle, int(max_combos)))
+        if count > 0:
+            self._sync_workspace()
+        return count
+
     def enumerate_indirect_targets(
         self,
         overlay: Optional[OverlayMap] = None,

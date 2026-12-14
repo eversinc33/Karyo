@@ -132,9 +132,9 @@ class LiftedModule {
   static std::unique_ptr<LiftedModule> from_ir(const std::string& ir_text, Arch arch, VA entry_va = 0);
 
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
-  /// Also recognizes the 22 Karyo helper passes registered in `include/karyo/llvm_passes.hpp`
+  /// Also recognizes the 23 Karyo helper passes registered in `include/karyo/llvm_passes.hpp`
   /// (with optional `<key=val;...>` parameters on supported passes):
-  ///   "overlay_fold", "stack_promote", "partial_reg_cleanup",
+  ///   "overlay_fold", "fold_luts<max_combos=N>", "stack_promote", "partial_reg_cleanup",
   ///   "path_specialize<max_hops=N;max_iters=N>", "mba_simplify", "branch_cond_prop",
   ///   "finite_set_prop", "flag_compare_fold",
   ///   "cobra_mba<verify_smt=0|1;max_vars=N;min_ast_size=N;total_timeout_ms=N;max_exprs=N>",

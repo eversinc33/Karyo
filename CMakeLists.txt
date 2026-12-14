@@ -147,6 +147,7 @@ add_library(karyo_passes STATIC
   src/lifter/llvm_lifter.cpp
   src/llvm_passes.cpp
   src/passes/memory_passes.cpp
+  src/passes/fold_luts.cpp
   src/passes/localize_stack_frame.cpp
   src/passes/reg_phi_passes.cpp
   src/passes/path_specialize.cpp

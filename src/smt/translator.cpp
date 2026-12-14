@@ -72,22 +72,57 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
   };
 
   // Helper to extract a ConstantInt base VA from a target pointer expression
-  // (handles IntToPtr over Add, Or-disjoint, Sub, or GEPOperator)
+  // (handles GEP with constant offsets over IntToPtr(ConstantInt), or IntToPtr over Add/Or-disjoint with ConstantInt).
   auto find_const_table_base = [&](const llvm::Value* ptr_op) -> std::optional<VA> {
     if (!overlay_) return std::nullopt;
     const llvm::Value* cur = ptr_op;
+    uint64_t gep_const_off = 0;
     while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+      llvm::Type* cur_ty = gep->getSourceElementType();
+      for (unsigned i = 1; i < gep->getNumOperands(); ++i) {
+        const llvm::Value* op = gep->getOperand(i);
+        uint64_t elem_sz = 0;
+        if (i == 1) {
+          if (!cur_ty->isSized() || cur_ty->isScalableTy()) return std::nullopt;
+          elem_sz = dl.getTypeAllocSize(cur_ty).getFixedValue();
+        } else if (auto* arr_ty = llvm::dyn_cast<llvm::ArrayType>(cur_ty)) {
+          cur_ty = arr_ty->getElementType();
+          if (!cur_ty->isSized() || cur_ty->isScalableTy()) return std::nullopt;
+          elem_sz = dl.getTypeAllocSize(cur_ty).getFixedValue();
+        } else if (auto* st_ty = llvm::dyn_cast<llvm::StructType>(cur_ty)) {
+          if (st_ty->isOpaque() || !st_ty->isSized()) return std::nullopt;
+          auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op);
+          if (!ci || ci->getValue().getActiveBits() > 32) return std::nullopt;
+          const unsigned fidx = static_cast<unsigned>(ci->getZExtValue());
+          if (fidx >= st_ty->getNumElements()) return std::nullopt;
+          gep_const_off += dl.getStructLayout(st_ty)->getElementOffset(fidx);
+          cur_ty = st_ty->getElementType(fidx);
+          continue;
+        } else {
+          return std::nullopt;
+        }
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op)) {
+          if (ci->getValue().getSignificantBits() > 64) return std::nullopt;
+          gep_const_off += static_cast<uint64_t>(ci->getSExtValue()) * elem_sz;
+        }
+      }
       cur = gep->getPointerOperand();
     }
     if (const llvm::Value* iv = ir::unwrap_inttoptr_operand(cur)) {
       cur = iv;
+    }
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
+      if (ci->getValue().getActiveBits() <= 64) {
+        VA cand = ir::mask_va(ci->getZExtValue() + gep_const_off, arch_);
+        if (overlay_->is_constant(cand, 1)) return cand;
+      }
     }
     if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
       if (bo->getOpcode() == llvm::Instruction::Add || bo->getOpcode() == llvm::Instruction::Or) {
         for (unsigned k = 0; k < 2; ++k) {
           if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(k))) {
             if (ci->getValue().getActiveBits() <= 64) {
-              VA cand = ir::mask_va(ci->getZExtValue(), arch_);
+              VA cand = ir::mask_va(ci->getZExtValue() + gep_const_off, arch_);
               if (overlay_->is_constant(cand, 1)) return cand;
             }
           }
@@ -713,20 +748,83 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
                   }
                 }
                 if (auto base_va = find_const_table_base(li->getPointerOperand())) {
-                  for (int k = 0; k < 64; ++k) {
-                    VA entry_va = ir::mask_va(*base_va + static_cast<VA>(k) * byte_sz, arch_);
-                    seed_const_overlay_range(entry_va, byte_sz);
-                  }
-                  if (ram_unmodified) {
-                    smt::Expr acc = read_array_le(st.ram_mem, ptr_e, bw);
-                    for (int k = 63; k >= 0; --k) {
-                      VA entry_va = ir::mask_va(*base_va + static_cast<VA>(k) * byte_sz, arch_);
-                      if (auto entry_val = overlay_->read_const_uint(entry_va, byte_sz)) {
-                        acc = smt::ite(ptr_e == ctx_.bv_val(entry_va, ptr_bits_), ctx_.bv_val(*entry_val, bw), acc);
-                      }
+                  // Read contiguous constant overlay entries from `base_va` (byte-granular up to
+                  // 4096 offsets to handle aligned and misaligned `byte_sz > 1` loads uniformly,
+                  // falling back to 4096 aligned entries for larger multi-byte tables).
+                  constexpr size_t kMaxByteOffsets = 4096;
+                  const uint64_t max_addr = (ptr_bits_ == 32) ? 0xFFFFFFFFULL : UINT64_MAX;
+                  std::vector<uint64_t> byte_indexed_vals;
+                  byte_indexed_vals.reserve(256);
+                  bool truncated_bytes = false;
+                  for (size_t k = 0; k <= kMaxByteOffsets; ++k) {
+                    if (static_cast<uint64_t>(k) > max_addr - *base_va) break;
+                    const VA entry_va = *base_va + static_cast<uint64_t>(k);
+                    if (byte_sz > 1 && entry_va > max_addr - (byte_sz - 1)) break;
+                    auto entry_val = overlay_->read_const_uint(entry_va, byte_sz);
+                    if (!entry_val) break;
+                    if (k == kMaxByteOffsets) {
+                      truncated_bytes = true;
+                      break;
                     }
-                    st.env.insert_or_assign(&I, acc.simplify());
-                    continue;
+                    byte_indexed_vals.push_back(*entry_val);
+                  }
+                  if (!byte_indexed_vals.empty()) {
+                    if (ram_unmodified) {
+                      smt::Expr fallback = read_array_le(st.ram_mem, ptr_e, bw);
+                      smt::Expr delta = ptr_e - ctx_.bv_val(*base_va, ptr_bits_);
+
+                      const bool use_aligned = (byte_sz > 1 && truncated_bytes);
+                      std::vector<uint64_t> mux_vals;
+                      uint64_t entry_step = 1;
+                      if (!use_aligned) {
+                        mux_vals = std::move(byte_indexed_vals);
+                      } else {
+                        entry_step = byte_sz;
+                        mux_vals.reserve(1024);
+                        for (size_t k = 0; k < kMaxByteOffsets; ++k) {
+                          const uint64_t off = static_cast<uint64_t>(k) * byte_sz;
+                          if (off > max_addr - *base_va) break;
+                          const VA entry_va = *base_va + off;
+                          if (entry_va > max_addr - (byte_sz - 1)) break;
+                          auto entry_val = overlay_->read_const_uint(entry_va, byte_sz);
+                          if (!entry_val) break;
+                          mux_vals.push_back(*entry_val);
+                        }
+                      }
+
+                      const size_t n = mux_vals.size();
+                      const uint64_t max_off = static_cast<uint64_t>(n - 1) * entry_step;
+                      smt::Expr in_range = smt::ule(delta, ctx_.bv_val(max_off, ptr_bits_));
+                      unsigned shift = 0;
+                      if (entry_step > 1) {
+                        in_range =
+                            in_range && ((delta & ctx_.bv_val(entry_step - 1, ptr_bits_)) == ctx_.bv_val(0, ptr_bits_));
+                        while ((uint64_t{1} << shift) < entry_step)
+                          ++shift;
+                      }
+                      smt::Expr idx_full = (shift == 0) ? delta : smt::lshr(delta, ctx_.bv_val(shift, ptr_bits_));
+                      unsigned idx_bits = 0;
+                      while ((size_t{1} << idx_bits) < n)
+                        ++idx_bits;
+                      std::function<smt::Expr(size_t, unsigned)> build_mux = [&](size_t lo, unsigned bit) -> smt::Expr {
+                        if (bit == 0) {
+                          const uint64_t v = (lo < n) ? mux_vals[lo] : mux_vals[0];
+                          return ctx_.bv_val(v, bw);
+                        }
+                        const size_t half = size_t{1} << (bit - 1);
+                        smt::Expr lo_e = build_mux(lo, bit - 1);
+                        if (lo + half >= n) return lo_e;
+                        smt::Expr hi_e = build_mux(lo + half, bit - 1);
+                        if (smt::same(lo_e, hi_e)) return lo_e;
+                        smt::Expr sel_bit = idx_full.extract(bit - 1, bit - 1) == ctx_.bv_val(1, 1);
+                        return smt::ite(sel_bit, hi_e, lo_e);
+                      };
+                      smt::Expr tree = build_mux(0, idx_bits);
+                      st.env.insert_or_assign(&I, smt::ite(in_range, tree, fallback).simplify());
+                      continue;
+                    }
+                    const size_t seed_bytes = std::min<size_t>(byte_indexed_vals.size() + byte_sz - 1, 256);
+                    seed_const_overlay_range(*base_va, seed_bytes);
                   }
                 }
               }

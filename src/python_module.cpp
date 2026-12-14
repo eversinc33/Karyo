@@ -1603,6 +1603,12 @@ NB_MODULE(_karyo_native, m) {
             return karyo::passes::fold_overlay_constants(mod.module(), mod.arch(), ov);
           },
           nb::arg("overlay"))
+      .def(
+          "fold_luts",
+          [](karyo::LiftedModule& mod, const karyo::OverlayMap* ov, uint32_t max_combos) {
+            return karyo::passes::fold_luts(mod.module(), mod.arch(), ov, max_combos);
+          },
+          nb::arg("overlay").none() = nullptr, nb::arg("max_combos") = 65536)
       .def("promote_stack",
            [](karyo::LiftedModule& mod) { return karyo::passes::promote_stack(mod.module(), mod.arch()); })
       .def("cleanup_partial_regs",

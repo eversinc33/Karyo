@@ -30,6 +30,11 @@ namespace passes {
 /// Replaces `addrspace(1)` loads from constant addresses backed by `overlay` with `ConstantInt`s.
 uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay);
 
+/// Synthesizes provably-bounded constant-overlay LUT loads (1 to 3 bit-sliced or range-bounded inputs)
+/// into direct arithmetic/bitwise/select IR and fuses multi-digit bitwise, carry/borrow ripple, and
+/// equality chains into wide scalar operations.
+uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr, uint32_t max_combos = 65536);
+
 /// Promotes constant-offset RSP/ESP (`karyo_stack`) accesses from `addrspace(1)` to `addrspace(0)`.
 uint32_t promote_stack(llvm::Module& mod, Arch arch);
 
@@ -148,6 +153,18 @@ struct OverlayFoldPass : llvm::PassInfoMixin<OverlayFoldPass> {
   const OverlayMap* overlay = nullptr;
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
     if (!overlay || passes::fold_overlay_constants(mod, arch, *overlay) == 0) return llvm::PreservedAnalyses::all();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
+struct FoldLutsPass : llvm::PassInfoMixin<FoldLutsPass> {
+  Arch arch = Arch::X86_64;
+  const OverlayMap* overlay = nullptr;
+  uint32_t max_combos = 65536;
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::fold_luts(mod, arch, overlay, max_combos) == 0) return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -396,7 +413,7 @@ inline bool parse_pass_params(llvm::StringRef name, llvm::StringRef& base_out,
 /// Returns true if `name` is a registered Karyo module-level `PassInfoMixin` pass name.
 inline bool is_karyo_pass_name(llvm::StringRef name) {
   llvm::StringRef base = name.split('<').first;
-  return base == "overlay_fold" || base == "stack_promote" || base == "partial_reg_cleanup" ||
+  return base == "overlay_fold" || base == "fold_luts" || base == "stack_promote" || base == "partial_reg_cleanup" ||
          base == "path_specialize" || base == "mba_simplify" || base == "branch_cond_prop" ||
          base == "finite_set_prop" || base == "flag_compare_fold" || base == "cobra_mba" || base == "smt_opaque_pred" ||
          base == "smt_branch_cmp" || base == "smt_indirect_br" || base == "cleanup_split_phis" ||
@@ -420,6 +437,18 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
     if (base == "overlay_fold") {
       if (!params.empty()) return false;
       mpm.addPass(OverlayFoldPass{{}, arch, overlay});
+      return true;
+    }
+    if (base == "fold_luts") {
+      FoldLutsPass pass{{}, arch, overlay};
+      for (const auto& [k, v] : params) {
+        if (k == "max_combos") {
+          if (v.getAsInteger(10, pass.max_combos) || pass.max_combos == 0) return false;
+        } else {
+          return false;
+        }
+      }
+      mpm.addPass(std::move(pass));
       return true;
     }
     if (base == "stack_promote") {
