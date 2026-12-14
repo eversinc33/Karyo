@@ -80,25 +80,60 @@ llvm::Value* lower_packed_int_mul(llvm::IRBuilder<>& builder, llvm::Value* lhs, 
   return acc;
 }
 
+unsigned pure_pcode_userop_lane_bits(llvm::StringRef userop_name) {
+  if (userop_name == "pmulld" || userop_name == "pmulld_avx" || userop_name == "pmulld_avx2" ||
+      userop_name == "vpmulld_avx" || userop_name == "vpmulld_avx2") {
+    return 32;
+  }
+  if (userop_name == "pmullw" || userop_name == "pmullw_avx" || userop_name == "pmullw_avx2" ||
+      userop_name == "vpmullw_avx" || userop_name == "vpmullw_avx2") {
+    return 16;
+  }
+  return 0;
+}
+
 }  // namespace
+
+bool is_boolean_pcode_op(uint32_t opcode) {
+  switch (static_cast<ghidra::OpCode>(opcode)) {
+    case ghidra::CPUI_INT_EQUAL:
+    case ghidra::CPUI_INT_NOTEQUAL:
+    case ghidra::CPUI_INT_LESS:
+    case ghidra::CPUI_INT_LESSEQUAL:
+    case ghidra::CPUI_INT_SLESS:
+    case ghidra::CPUI_INT_SLESSEQUAL:
+    case ghidra::CPUI_INT_CARRY:
+    case ghidra::CPUI_INT_SCARRY:
+    case ghidra::CPUI_INT_SBORROW:
+    case ghidra::CPUI_BOOL_NEGATE:
+    case ghidra::CPUI_BOOL_AND:
+    case ghidra::CPUI_BOOL_OR:
+    case ghidra::CPUI_BOOL_XOR:
+    case ghidra::CPUI_FLOAT_EQUAL:
+    case ghidra::CPUI_FLOAT_NOTEQUAL:
+    case ghidra::CPUI_FLOAT_LESS:
+    case ghidra::CPUI_FLOAT_LESSEQUAL:
+    case ghidra::CPUI_FLOAT_NAN:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool is_pure_pcode_userop(llvm::StringRef userop_name) {
+  return pure_pcode_userop_lane_bits(userop_name) != 0;
+}
 
 llvm::Value* try_lower_pure_pcode_userop(llvm::IRBuilder<>& builder, llvm::StringRef userop_name,
                                          llvm::ArrayRef<llvm::Value*> args, uint32_t out_bytes) {
   if (out_bytes == 0 || args.size() != 2 || !args[0] || !args[1]) return nullptr;
+  const unsigned lane_bits = pure_pcode_userop_lane_bits(userop_name);
+  if (lane_bits == 0) return nullptr;
   const unsigned out_bits = out_bytes * 8;
   auto* a0 = llvm::dyn_cast<llvm::IntegerType>(args[0]->getType());
   auto* a1 = llvm::dyn_cast<llvm::IntegerType>(args[1]->getType());
   if (!a0 || !a1 || a0->getBitWidth() != out_bits || a1->getBitWidth() != out_bits) return nullptr;
-
-  if (userop_name == "pmulld" || userop_name == "pmulld_avx" || userop_name == "pmulld_avx2" ||
-      userop_name == "vpmulld_avx" || userop_name == "vpmulld_avx2") {
-    return lower_packed_int_mul(builder, args[0], args[1], 32);
-  }
-  if (userop_name == "pmullw" || userop_name == "pmullw_avx" || userop_name == "pmullw_avx2" ||
-      userop_name == "vpmullw_avx" || userop_name == "vpmullw_avx2") {
-    return lower_packed_int_mul(builder, args[0], args[1], 16);
-  }
-  return nullptr;
+  return lower_packed_int_mul(builder, args[0], args[1], lane_bits);
 }
 
 llvm::Value* emit_x86_cpuid_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, llvm::Value* eax_in,
@@ -416,8 +451,9 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
     case ghidra::CPUI_SUBPIECE: {
       llvm::Value* v = inputs[0];
       if (aux_bytes > 0) {
-        unsigned in_bits = v->getType()->getIntegerBitWidth();
-        if (aux_bytes * 8 >= in_bits) {
+        const unsigned in_bits = v->getType()->getIntegerBitWidth();
+        const uint64_t in_bytes_ceil = (static_cast<uint64_t>(in_bits) + 7u) / 8u;
+        if (aux_bytes >= in_bytes_ceil || aux_bytes * 8 >= in_bits) {
           return llvm::ConstantInt::get(out_ty, 0);
         }
         v = builder.CreateLShr(v, llvm::ConstantInt::get(v->getType(), aux_bytes * 8));
@@ -427,7 +463,9 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
 
     case ghidra::CPUI_PIECE: {
       if (inputs.size() < 2) return nullptr;
-      return emit_pcode_piece(builder, inputs[0], inputs[1], out_bits, static_cast<unsigned>(aux_bytes * 8));
+      const uint64_t out_bytes_ceil = (static_cast<uint64_t>(out_bits) + 7u) / 8u;
+      const unsigned lo_bits = (aux_bytes >= out_bytes_ceil) ? out_bits : static_cast<unsigned>(aux_bytes * 8);
+      return emit_pcode_piece(builder, inputs[0], inputs[1], out_bits, lo_bits);
     }
 
     case ghidra::CPUI_POPCOUNT: {
@@ -582,6 +620,140 @@ llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, 
 
     default:
       return nullptr;
+  }
+}
+
+std::optional<uint64_t> eval_pure_pcode_op(uint32_t opcode, uint64_t a, unsigned a_bits, uint64_t b, unsigned b_bits,
+                                           unsigned out_bits, uint64_t aux_bytes) {
+  if (a_bits == 0 || a_bits > 64 || b_bits > 64 || out_bits == 0 || out_bits > 64) {
+    return std::nullopt;
+  }
+  auto mask_w = [](uint64_t v, unsigned w) -> uint64_t { return (w >= 64) ? v : (v & ((uint64_t{1} << w) - 1u)); };
+  const uint64_t am_in = mask_w(a, a_bits);
+  const uint64_t bm_in = (b_bits == 0) ? 0u : mask_w(b, b_bits);
+  const uint64_t am_out = mask_w(am_in, out_bits);
+  const uint64_t bm_out = mask_w(bm_in, out_bits);
+  const auto opc = static_cast<ghidra::OpCode>(opcode);
+
+  switch (opc) {
+    case ghidra::CPUI_INT_ADD:
+      if (b_bits == 0) return std::nullopt;
+      return mask_w(am_out + bm_out, out_bits);
+    case ghidra::CPUI_INT_SUB:
+      if (b_bits == 0) return std::nullopt;
+      return mask_w(am_out - bm_out, out_bits);
+    case ghidra::CPUI_INT_MULT:
+      if (b_bits == 0) return std::nullopt;
+      return mask_w(am_out * bm_out, out_bits);
+    case ghidra::CPUI_INT_DIV:
+      if (b_bits == 0 || !is_udiv_defined(bm_out, out_bits)) return std::nullopt;
+      return mask_w(am_out / bm_out, out_bits);
+    case ghidra::CPUI_INT_REM:
+      if (b_bits == 0 || !is_udiv_defined(bm_out, out_bits)) return std::nullopt;
+      return mask_w(am_out % bm_out, out_bits);
+    case ghidra::CPUI_INT_SDIV: {
+      if (b_bits == 0 || !is_sdiv_defined(am_out, bm_out, out_bits)) return std::nullopt;
+      return llvm::APInt(out_bits, am_out).sdiv(llvm::APInt(out_bits, bm_out)).getZExtValue();
+    }
+    case ghidra::CPUI_INT_SREM: {
+      if (b_bits == 0 || !is_sdiv_defined(am_out, bm_out, out_bits)) return std::nullopt;
+      return llvm::APInt(out_bits, am_out).srem(llvm::APInt(out_bits, bm_out)).getZExtValue();
+    }
+    case ghidra::CPUI_INT_AND:
+      if (b_bits == 0) return std::nullopt;
+      return mask_w(am_out & bm_out, out_bits);
+    case ghidra::CPUI_INT_OR:
+      if (b_bits == 0) return std::nullopt;
+      return mask_w(am_out | bm_out, out_bits);
+    case ghidra::CPUI_INT_XOR:
+      if (b_bits == 0) return std::nullopt;
+      return mask_w(am_out ^ bm_out, out_bits);
+
+    case ghidra::CPUI_INT_LEFT:
+      if (b_bits == 0) return std::nullopt;
+      return eval_pcode_shl(llvm::APInt(out_bits, am_out), llvm::APInt(b_bits, bm_in)).getZExtValue();
+    case ghidra::CPUI_INT_RIGHT:
+      if (b_bits == 0) return std::nullopt;
+      return eval_pcode_lshr(llvm::APInt(out_bits, am_out), llvm::APInt(b_bits, bm_in)).getZExtValue();
+    case ghidra::CPUI_INT_SRIGHT:
+      if (b_bits == 0) return std::nullopt;
+      return eval_pcode_ashr(llvm::APInt(out_bits, am_out), llvm::APInt(b_bits, bm_in)).getZExtValue();
+
+    case ghidra::CPUI_INT_2COMP:
+      return mask_w(uint64_t{0} - am_out, out_bits);
+    case ghidra::CPUI_INT_NEGATE:
+      return mask_w(~am_out, out_bits);
+    case ghidra::CPUI_INT_ZEXT:
+      return am_out;
+    case ghidra::CPUI_INT_SEXT:
+      return llvm::APInt(a_bits, am_in).sextOrTrunc(out_bits).getZExtValue();
+
+    case ghidra::CPUI_INT_EQUAL:
+      if (b_bits == 0) return std::nullopt;
+      return (am_in == mask_w(bm_in, a_bits)) ? 1u : 0u;
+    case ghidra::CPUI_INT_NOTEQUAL:
+      if (b_bits == 0) return std::nullopt;
+      return (am_in != mask_w(bm_in, a_bits)) ? 1u : 0u;
+    case ghidra::CPUI_INT_LESS:
+      if (b_bits == 0) return std::nullopt;
+      return (am_in < mask_w(bm_in, a_bits)) ? 1u : 0u;
+    case ghidra::CPUI_INT_LESSEQUAL:
+      if (b_bits == 0) return std::nullopt;
+      return (am_in <= mask_w(bm_in, a_bits)) ? 1u : 0u;
+    case ghidra::CPUI_INT_SLESS:
+      if (b_bits == 0) return std::nullopt;
+      return llvm::APInt(a_bits, am_in).slt(llvm::APInt(a_bits, mask_w(bm_in, a_bits))) ? 1u : 0u;
+    case ghidra::CPUI_INT_SLESSEQUAL:
+      if (b_bits == 0) return std::nullopt;
+      return llvm::APInt(a_bits, am_in).sle(llvm::APInt(a_bits, mask_w(bm_in, a_bits))) ? 1u : 0u;
+
+    case ghidra::CPUI_INT_CARRY: {
+      if (b_bits == 0) return std::nullopt;
+      bool ov = false;
+      (void)llvm::APInt(a_bits, am_in).uadd_ov(llvm::APInt(a_bits, mask_w(bm_in, a_bits)), ov);
+      return ov ? 1u : 0u;
+    }
+    case ghidra::CPUI_INT_SCARRY: {
+      if (b_bits == 0) return std::nullopt;
+      bool ov = false;
+      (void)llvm::APInt(a_bits, am_in).sadd_ov(llvm::APInt(a_bits, mask_w(bm_in, a_bits)), ov);
+      return ov ? 1u : 0u;
+    }
+    case ghidra::CPUI_INT_SBORROW: {
+      if (b_bits == 0) return std::nullopt;
+      bool ov = false;
+      (void)llvm::APInt(a_bits, am_in).ssub_ov(llvm::APInt(a_bits, mask_w(bm_in, a_bits)), ov);
+      return ov ? 1u : 0u;
+    }
+
+    case ghidra::CPUI_BOOL_NEGATE:
+      return (am_in == 0) ? 1u : 0u;
+    case ghidra::CPUI_BOOL_AND:
+      if (b_bits == 0) return std::nullopt;
+      return (am_in != 0 && bm_in != 0) ? 1u : 0u;
+    case ghidra::CPUI_BOOL_OR:
+      if (b_bits == 0) return std::nullopt;
+      return (am_in != 0 || bm_in != 0) ? 1u : 0u;
+    case ghidra::CPUI_BOOL_XOR:
+      if (b_bits == 0) return std::nullopt;
+      return ((am_in != 0) != (bm_in != 0)) ? 1u : 0u;
+
+    case ghidra::CPUI_SUBPIECE: {
+      if (aux_bytes >= 8 || aux_bytes * 8 >= a_bits) return uint64_t{0};
+      return mask_w(am_in >> (aux_bytes * 8), out_bits);
+    }
+    case ghidra::CPUI_PIECE: {
+      if (b_bits == 0) return std::nullopt;
+      const unsigned lo_bits = (aux_bytes >= 8) ? 64u : static_cast<unsigned>(aux_bytes * 8);
+      return eval_pcode_piece(llvm::APInt(a_bits, am_in), llvm::APInt(b_bits, bm_in), out_bits, lo_bits).getZExtValue();
+    }
+    case ghidra::CPUI_POPCOUNT:
+      return mask_w(static_cast<uint64_t>(llvm::APInt(a_bits, am_in).popcount()), out_bits);
+    case ghidra::CPUI_LZCOUNT:
+      return mask_w(static_cast<uint64_t>(llvm::APInt(a_bits, am_in).countLeadingZeros()), out_bits);
+
+    default:
+      return std::nullopt;
   }
 }
 

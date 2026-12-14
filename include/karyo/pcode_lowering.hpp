@@ -14,6 +14,7 @@
 #include <llvm/IR/Value.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -40,11 +41,24 @@ SpecialInsnKind classify_special_insn(const InstructionInfo& di);
 bool is_benign_pcode_userop(llvm::StringRef userop_name);
 bool try_lower_pcode_fence_userop(llvm::IRBuilder<>& builder, llvm::StringRef userop_name);
 bool is_fastfail_pcode_userop(llvm::StringRef userop_name, const PCodeOp& op);
+/// Returns true iff `userop_name` is a recognized pure value-producing `CPUI_CALLOTHER`
+/// (e.g. packed integer SIMD muls `pmulld`/`pmullw`/`vpmulld_*`/`vpmullw_*`).
+bool is_pure_pcode_userop(llvm::StringRef userop_name);
 /// Lowers pure value-producing x86 SLEIGH `CPUI_CALLOTHER` userops (e.g. packed integer SIMD ops
 /// like `pmulld` / `vpmulld_*` / `vpmullw_*`) into scalar integer LLVM IR. Returns `nullptr` if
 /// `userop_name` or the operand/result widths are not recognized.
 llvm::Value* try_lower_pure_pcode_userop(llvm::IRBuilder<>& builder, llvm::StringRef userop_name,
                                          llvm::ArrayRef<llvm::Value*> args, uint32_t out_bytes);
+
+/// Returns true iff `opcode` is a SLEIGH P-Code opcode whose semantic output is always boolean `{0, 1}`.
+bool is_boolean_pcode_op(uint32_t opcode);
+
+/// Single-owner concrete evaluator for pure P-Code integer/boolean/bit opcodes on <=64-bit inputs.
+/// Matches `lower_pure_pcode_op` on constant inputs, returning `std::nullopt` on faulting divisions
+/// (`b == 0` or signed `INT_MIN / -1`), floats (`CPUI_FLOAT_*`), invalid widths (`0` or `> 64`),
+/// or non-pure opcodes.
+std::optional<uint64_t> eval_pure_pcode_op(uint32_t opcode, uint64_t a, unsigned a_bits, uint64_t b, unsigned b_bits,
+                                           unsigned out_bits, uint64_t aux_bytes = 0);
 
 llvm::Value* emit_x86_cpuid_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, llvm::Value* eax_in,
                                       llvm::Value* ecx_in);
