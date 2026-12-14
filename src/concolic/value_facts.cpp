@@ -17,13 +17,14 @@ inline uint64_t mask_bits(uint64_t v, unsigned bits) {
   return (bits >= 64) ? v : (v & ((uint64_t{1} << bits) - 1u));
 }
 
-bool is_low_mask_of_width(uint64_t m, unsigned max_bits, unsigned& out_bits) {
-  if (m == 0) return false;
-  if (((m + 1u) & m) != 0) return false;
-  const unsigned w = static_cast<unsigned>(std::popcount(m));
-  if (w == 0 || w > max_bits) return false;
-  out_bits = w;
-  return true;
+ValueFacts::KnownBits zext_or_trunc_kb(ValueFacts::KnownBits kb, unsigned src_bits, unsigned out_bits) {
+  const uint64_t out_mask = mask_bits(~uint64_t{0}, out_bits);
+  if (out_bits <= src_bits) {
+    return {kb.zero & out_mask, kb.one & out_mask};
+  }
+  const uint64_t src_mask = mask_bits(~uint64_t{0}, src_bits);
+  const uint64_t hi_zero = out_mask & ~src_mask;
+  return {(kb.zero & src_mask) | hi_zero, kb.one & src_mask};
 }
 
 }  // namespace
@@ -31,9 +32,304 @@ bool is_low_mask_of_width(uint64_t m, unsigned max_bits, unsigned& out_bits) {
 ValueFacts::ValueFacts(ValueGraph& graph, ValueGraph::ImageRead image) : graph_(graph), image_(std::move(image)) {}
 
 void ValueFacts::clear_caches() {
+  known_bits_cache_.clear();
   sources_cache_.clear();
   cases_cache_.clear();
   apart_cache_.clear();
+}
+
+ValueFacts::KnownBits ValueFacts::known_bits(ValueId root) const {
+  if (root == 0 || root >= graph_.size()) return {};
+  if (auto it = known_bits_cache_.find(root); it != known_bits_cache_.end()) {
+    return it->second;
+  }
+
+  // Iterative post-order traversal over the `ValueGraph` DAG.
+  struct Frame {
+    ValueId id;
+    bool expanded;
+  };
+  std::vector<Frame> stack;
+  stack.push_back({root, false});
+
+  while (!stack.empty()) {
+    const Frame f = stack.back();
+    stack.pop_back();
+    if (known_bits_cache_.contains(f.id)) continue;
+
+    if (f.id == 0 || f.id >= graph_.size()) {
+      known_bits_cache_.emplace(f.id, KnownBits{});
+      continue;
+    }
+    const ValueGraph::Node n = graph_.node(f.id);
+    if (n.bits == 0 || n.bits > 64) {
+      known_bits_cache_.emplace(f.id, KnownBits{});
+      continue;
+    }
+    const uint64_t mask = mask_bits(~uint64_t{0}, n.bits);
+
+    if (n.kind == ValueGraph::Kind::Constant) {
+      const uint64_t v = mask_bits(n.imm, n.bits);
+      known_bits_cache_.emplace(f.id, KnownBits{mask & ~v, v});
+      continue;
+    }
+    if (n.kind == ValueGraph::Kind::Unknown) {
+      if (auto cit = custom_values_.find(f.id); cit != custom_values_.end() && !cit->second.empty()) {
+        uint64_t all_one = mask;
+        uint64_t any_one = 0;
+        for (uint64_t v : cit->second) {
+          all_one &= v;
+          any_one |= v;
+        }
+        known_bits_cache_.emplace(f.id, KnownBits{mask & ~any_one, all_one & mask});
+      } else {
+        known_bits_cache_.emplace(f.id, KnownBits{});
+      }
+      continue;
+    }
+
+    // Boolean ops always produce `{0, 1}` regardless of operand widths/values.
+    if (is_boolean_pcode_op(n.opcode)) {
+      known_bits_cache_.emplace(f.id, KnownBits{mask & ~uint64_t{1}, 0});
+      continue;
+    }
+
+    const auto opc = static_cast<ghidra::OpCode>(n.opcode);
+    ValueId kids[2] = {0, 0};
+    size_t n_kids = 0;
+    if (n.opcode == ValueGraph::kSelect) {
+      kids[0] = n.a;
+      kids[1] = n.b;
+      n_kids = 2;
+    } else {
+      switch (opc) {
+        case ghidra::CPUI_INT_AND:
+        case ghidra::CPUI_INT_OR:
+        case ghidra::CPUI_INT_XOR:
+        case ghidra::CPUI_INT_ADD:
+        case ghidra::CPUI_INT_SUB:
+        case ghidra::CPUI_PIECE:
+          kids[0] = n.a;
+          kids[1] = n.b;
+          n_kids = 2;
+          break;
+        case ghidra::CPUI_INT_NEGATE:
+        case ghidra::CPUI_INT_ZEXT:
+        case ghidra::CPUI_INT_SEXT:
+        case ghidra::CPUI_SUBPIECE:
+        case ghidra::CPUI_INT_LEFT:
+        case ghidra::CPUI_INT_RIGHT:
+        case ghidra::CPUI_INT_SRIGHT:
+          kids[0] = n.a;
+          n_kids = 1;
+          break;
+        default:
+          known_bits_cache_.emplace(f.id, KnownBits{});
+          continue;
+      }
+    }
+
+    if (!f.expanded) {
+      bool any_missing = false;
+      for (size_t i = 0; i < n_kids; ++i) {
+        if (kids[i] != 0 && !known_bits_cache_.contains(kids[i])) {
+          any_missing = true;
+          break;
+        }
+      }
+      if (any_missing) {
+        stack.push_back({f.id, true});
+        for (size_t i = n_kids; i > 0; --i) {
+          const ValueId k = kids[i - 1];
+          if (k != 0 && !known_bits_cache_.contains(k)) {
+            stack.push_back({k, false});
+          }
+        }
+        continue;
+      }
+    }
+
+    const KnownBits raw_a = (n.a != 0) ? known_bits_cache_.at(n.a) : KnownBits{};
+    const KnownBits raw_b = (n.b != 0 && known_bits_cache_.contains(n.b)) ? known_bits_cache_.at(n.b) : KnownBits{};
+    const unsigned a_bits = (n.a != 0) ? graph_.bits(n.a) : 0u;
+    const unsigned b_bits = (n.b != 0) ? graph_.bits(n.b) : 0u;
+    KnownBits res{};
+
+    if (n.opcode == ValueGraph::kSelect) {
+      if (a_bits > 0 && a_bits <= 64 && b_bits > 0 && b_bits <= 64) {
+        const KnownBits ka = zext_or_trunc_kb(raw_a, a_bits, n.bits);
+        const KnownBits kb = zext_or_trunc_kb(raw_b, b_bits, n.bits);
+        res.zero = (ka.zero & kb.zero) & mask;
+        res.one = (ka.one & kb.one) & mask;
+      }
+    } else if (a_bits > 0 && a_bits <= 64) {
+      switch (opc) {
+        case ghidra::CPUI_INT_AND:
+          if (b_bits > 0 && b_bits <= 64) {
+            const KnownBits ka = zext_or_trunc_kb(raw_a, a_bits, n.bits);
+            const KnownBits kb = zext_or_trunc_kb(raw_b, b_bits, n.bits);
+            res.zero = (ka.zero | kb.zero) & mask;
+            res.one = (ka.one & kb.one) & mask;
+          }
+          break;
+        case ghidra::CPUI_INT_OR:
+          if (b_bits > 0 && b_bits <= 64) {
+            const KnownBits ka = zext_or_trunc_kb(raw_a, a_bits, n.bits);
+            const KnownBits kb = zext_or_trunc_kb(raw_b, b_bits, n.bits);
+            res.one = (ka.one | kb.one) & mask;
+            res.zero = (ka.zero & kb.zero) & mask;
+          }
+          break;
+        case ghidra::CPUI_INT_XOR:
+          if (b_bits > 0 && b_bits <= 64) {
+            const KnownBits ka = zext_or_trunc_kb(raw_a, a_bits, n.bits);
+            const KnownBits kb = zext_or_trunc_kb(raw_b, b_bits, n.bits);
+            res.one = ((ka.one & kb.zero) | (ka.zero & kb.one)) & mask;
+            res.zero = ((ka.zero & kb.zero) | (ka.one & kb.one)) & mask;
+          }
+          break;
+        case ghidra::CPUI_INT_NEGATE: {
+          const KnownBits ka = zext_or_trunc_kb(raw_a, a_bits, n.bits);
+          res.one = ka.zero & mask;
+          res.zero = ka.one & mask;
+          break;
+        }
+        case ghidra::CPUI_INT_ZEXT:
+          res = zext_or_trunc_kb(raw_a, a_bits, n.bits);
+          break;
+        case ghidra::CPUI_INT_SEXT: {
+          if (n.bits <= a_bits) {
+            res = {raw_a.zero & mask, raw_a.one & mask};
+          } else {
+            const uint64_t src_mask = mask_bits(~uint64_t{0}, a_bits);
+            const uint64_t hi_mask = mask & ~src_mask;
+            const uint64_t sign_bit = uint64_t{1} << (a_bits - 1u);
+            res.one = raw_a.one & src_mask;
+            res.zero = raw_a.zero & src_mask;
+            if (raw_a.one & sign_bit) {
+              res.one |= hi_mask;
+            } else if (raw_a.zero & sign_bit) {
+              res.zero |= hi_mask;
+            }
+          }
+          break;
+        }
+        case ghidra::CPUI_SUBPIECE: {
+          if (n.imm >= 8 || n.imm * 8u >= a_bits) {
+            res = {mask, 0};
+          } else {
+            const unsigned sh = static_cast<unsigned>(n.imm * 8u);
+            const unsigned rem = a_bits - sh;
+            res = zext_or_trunc_kb({raw_a.zero >> sh, raw_a.one >> sh}, rem, n.bits);
+          }
+          break;
+        }
+        case ghidra::CPUI_PIECE: {
+          if (b_bits > 0 && b_bits <= 64) {
+            const unsigned lo_bits = (n.imm >= 8) ? 64u : static_cast<unsigned>(n.imm * 8u);
+            const unsigned lo_w = std::min<unsigned>(n.bits, lo_bits);
+            const KnownBits lo_k = (lo_w > 0) ? zext_or_trunc_kb(raw_b, b_bits, lo_w) : KnownBits{};
+            res = lo_k;
+            if (lo_bits < n.bits) {
+              const unsigned hi_w = n.bits - lo_bits;
+              const KnownBits hi_k = zext_or_trunc_kb(raw_a, a_bits, hi_w);
+              res.one |= (hi_k.one << lo_bits) & mask;
+              res.zero |= (hi_k.zero << lo_bits) & mask;
+            }
+          }
+          break;
+        }
+        case ghidra::CPUI_INT_LEFT: {
+          if (auto sh_c = graph_.constant_of(n.b)) {
+            const KnownBits ka = zext_or_trunc_kb(raw_a, a_bits, n.bits);
+            if (*sh_c >= n.bits) {
+              res = {mask, 0};
+            } else if (*sh_c == 0) {
+              res = ka;
+            } else {
+              const unsigned sh = static_cast<unsigned>(*sh_c);
+              const uint64_t low_zero = (uint64_t{1} << sh) - 1u;
+              res.one = mask_bits(ka.one << sh, n.bits);
+              res.zero = mask_bits((ka.zero << sh) | low_zero, n.bits);
+            }
+          }
+          break;
+        }
+        case ghidra::CPUI_INT_RIGHT: {
+          if (auto sh_c = graph_.constant_of(n.b)) {
+            const KnownBits ka = zext_or_trunc_kb(raw_a, a_bits, n.bits);
+            if (*sh_c >= n.bits) {
+              res = {mask, 0};
+            } else if (*sh_c == 0) {
+              res = ka;
+            } else {
+              const unsigned sh = static_cast<unsigned>(*sh_c);
+              const uint64_t hi_zero = mask & ~mask_bits(~uint64_t{0}, n.bits - sh);
+              res.one = mask_bits(ka.one >> sh, n.bits);
+              res.zero = mask_bits((ka.zero >> sh) | hi_zero, n.bits);
+            }
+          }
+          break;
+        }
+        case ghidra::CPUI_INT_SRIGHT: {
+          if (auto sh_c = graph_.constant_of(n.b)) {
+            const KnownBits ka = zext_or_trunc_kb(raw_a, a_bits, n.bits);
+            const uint64_t sign_bit = uint64_t{1} << (n.bits - 1u);
+            if (*sh_c >= n.bits) {
+              res.one = (ka.one & sign_bit) ? mask : 0;
+              res.zero = (ka.zero & sign_bit) ? mask : 0;
+            } else if (*sh_c == 0) {
+              res = ka;
+            } else {
+              const unsigned sh = static_cast<unsigned>(*sh_c);
+              const uint64_t hi_mask = mask & ~mask_bits(~uint64_t{0}, n.bits - sh);
+              res.one = mask_bits(ka.one >> sh, n.bits) | ((ka.one & sign_bit) ? hi_mask : 0);
+              res.zero = mask_bits(ka.zero >> sh, n.bits) | ((ka.zero & sign_bit) ? hi_mask : 0);
+            }
+          }
+          break;
+        }
+        case ghidra::CPUI_INT_ADD:
+          if (b_bits > 0 && b_bits <= 64) {
+            const KnownBits ka = zext_or_trunc_kb(raw_a, a_bits, n.bits);
+            const KnownBits kb = zext_or_trunc_kb(raw_b, b_bits, n.bits);
+            const uint64_t a_min = ka.one;
+            const uint64_t a_max = mask & ~ka.zero;
+            const uint64_t b_min = kb.one;
+            const uint64_t b_max = mask & ~kb.zero;
+            const uint64_t sum_min = mask_bits(a_min + b_min, n.bits);
+            const uint64_t sum_max = mask_bits(a_max + b_max, n.bits);
+            const uint64_t unk = mask & ((sum_min ^ sum_max) | ~(ka.zero | ka.one) | ~(kb.zero | kb.one));
+            res.one = sum_min & ~unk;
+            res.zero = mask & ~sum_min & ~unk;
+          }
+          break;
+        case ghidra::CPUI_INT_SUB:
+          if (b_bits > 0 && b_bits <= 64) {
+            const KnownBits ka = zext_or_trunc_kb(raw_a, a_bits, n.bits);
+            const KnownBits kb = zext_or_trunc_kb(raw_b, b_bits, n.bits);
+            const uint64_t a_min = ka.one;
+            const uint64_t a_max = mask & ~ka.zero;
+            const uint64_t b_not_min = kb.zero;
+            const uint64_t b_not_max = mask & ~kb.one;
+            const uint64_t sum_min = mask_bits(a_min + b_not_min + uint64_t{1}, n.bits);
+            const uint64_t sum_max = mask_bits(a_max + b_not_max + uint64_t{1}, n.bits);
+            const uint64_t unk = mask & ((sum_min ^ sum_max) | ~(ka.zero | ka.one) | ~(kb.zero | kb.one));
+            res.one = sum_min & ~unk;
+            res.zero = mask & ~sum_min & ~unk;
+          }
+          break;
+        default:
+          break;
+      }
+    }
+
+    res.zero &= mask;
+    res.one &= mask;
+    known_bits_cache_.emplace(f.id, res);
+  }
+
+  return known_bits_cache_.at(root);
 }
 
 bool ValueFacts::is_explicit_source(ValueId id) const {
@@ -51,30 +347,31 @@ size_t ValueFacts::source_domain_size(ValueId source) const {
     return it->second.size();
   }
   const ValueGraph::Node& n = graph_.node(source);
-  if (n.kind == ValueGraph::Kind::Op) {
-    if (is_boolean_pcode_op(n.opcode)) return 2;
-    if (n.opcode == static_cast<uint32_t>(ghidra::CPUI_INT_AND)) {
-      if (auto c = graph_.constant_of(n.b)) {
-        unsigned w = 0;
-        if (is_low_mask_of_width(*c, kMaxSourceBits, w)) {
-          return size_t{1} << w;
-        }
-      }
-    }
-  }
-  if (n.bits >= 1 && n.bits <= kMaxSourceBits) {
-    return size_t{1} << n.bits;
-  }
-  return 0;
+  if (n.bits == 0 || n.bits > 64) return 0;
+  const KnownBits kb = known_bits(source);
+  const uint64_t unk = mask_bits(~(kb.zero | kb.one), n.bits);
+  const unsigned w = static_cast<unsigned>(std::popcount(unk));
+  if (w > kMaxSourceBits) return 0;
+  return size_t{1} << w;
 }
 
 std::vector<uint64_t> ValueFacts::source_values(ValueId source) const {
   if (auto it = custom_values_.find(source); it != custom_values_.end()) {
     return it->second;
   }
-  const size_t sz = source_domain_size(source);
-  std::vector<uint64_t> out(sz);
-  std::iota(out.begin(), out.end(), uint64_t{0});
+  const ValueGraph::Node& n = graph_.node(source);
+  if (n.bits == 0 || n.bits > 64) return {};
+  const KnownBits kb = known_bits(source);
+  const uint64_t unk = mask_bits(~(kb.zero | kb.one), n.bits);
+  const unsigned w = static_cast<unsigned>(std::popcount(unk));
+  if (w > kMaxSourceBits) return {};
+  std::vector<uint64_t> out;
+  out.reserve(size_t{1} << w);
+  uint64_t sub = 0;
+  do {
+    out.push_back(kb.one | sub);
+    sub = (sub - unk) & unk;
+  } while (sub != 0);
   return out;
 }
 
@@ -99,6 +396,7 @@ void ValueFacts::set_values(ValueId unknown, std::vector<uint64_t> values) {
   }
   custom_values_[unknown] = std::move(values);
   // Invalidate cached results that may depend on `unknown`.
+  known_bits_cache_.clear();
   sources_cache_.clear();
   cases_cache_.clear();
   apart_cache_.clear();
@@ -221,22 +519,12 @@ const std::vector<ValueId>* ValueFacts::sources(ValueId root) {
       continue;
     }
 
-    // Fallback leaf abstraction: if a wide sub-DAG produces a boolean flag, a <= 8-bit value,
-    // or a low-bit-masked slice `x & ((1<<k)-1)` (`k <= 8`), treat `f.id` itself as a finite source.
-    if (is_boolean_pcode_op(n.opcode)) {
-      sources_cache_.emplace(f.id, std::vector<ValueId>{f.id});
-      continue;
-    }
-    if (n.opcode == static_cast<uint32_t>(ghidra::CPUI_INT_AND)) {
-      if (auto c = graph_.constant_of(n.b)) {
-        unsigned w = 0;
-        if (is_low_mask_of_width(*c, kMaxSourceBits, w)) {
-          sources_cache_.emplace(f.id, std::vector<ValueId>{f.id});
-          continue;
-        }
-      }
-    }
-    if (n.bits >= 1 && n.bits <= kMaxSourceBits) {
+    // Fallback leaf abstraction: if known-bits analysis bounds `f.id` to at most
+    // `kMaxSourceBits` unknown bits (covering booleans, <=8-bit values, sparse bit masks,
+    // De Morgan NAND/OR masks, and shifted/extended slices), treat `f.id` itself as a finite source.
+    const KnownBits kb = known_bits(f.id);
+    const uint64_t unk = mask_bits(~(kb.zero | kb.one), n.bits);
+    if (static_cast<unsigned>(std::popcount(unk)) <= kMaxSourceBits) {
       sources_cache_.emplace(f.id, std::vector<ValueId>{f.id});
       continue;
     }

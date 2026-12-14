@@ -24,45 +24,6 @@ namespace karyo {
 struct ConcolicSession;
 struct MemoryArenaSpec;
 
-/// Copy-on-Write 256-byte page overlay tracking concrete vs. symbolic bytes during concolic
-/// exploration:
-///   kAbsent   (-3): not modified (falls back to base OverlayMap)
-///   kCleanSym (-2): symbolic, synced with target memory
-///   kDirtySym (-1): symbolic, modified in local arena/stack (overwritten/dirty symbolic bytes)
-///   0..255        : known concrete byte value
-class SymMemOverlay {
- public:
-  static constexpr int16_t kAbsent = -3;
-  static constexpr int16_t kCleanSym = -2;
-  static constexpr int16_t kDirtySym = -1;
-
-  using Page = std::array<int16_t, 256>;
-  using PagePtr = std::shared_ptr<Page>;
-
-  int16_t get(VA va) const;
-  void set(VA va, int16_t v);
-  bool has_dirty_in_range(VA va, uint32_t size) const;
-
-  bool operator==(const SymMemOverlay& other) const;
-  bool operator!=(const SymMemOverlay& other) const { return !(*this == other); }
-  bool concrete_bytes_equal(const SymMemOverlay& other) const;
-
-  /// Performs sound abstract join (widening mismatched concrete bytes to symbolic).
-  /// Returns true if `this` changed.
-  bool merge_from(const SymMemOverlay& other, const OverlayMap& base_mem, bool dst_writable_inv = false,
-                  bool src_writable_inv = false, bool global_writable_unk = false,
-                  const std::vector<MemoryArenaSpec>* arenas = nullptr);
-
-  /// Marks matching bytes (`>= 0`, and `kAbsent` when `mark_absent` is true) as `sym_kind`.
-  void invalidate_if(const std::function<bool(VA)>& pred, int16_t sym_kind = kCleanSym, bool mark_absent = false);
-
-  /// Marks bytes in `[lo, hi)` (`>= 0`, and `kAbsent` when `mark_absent` is true) as `sym_kind`.
-  void invalidate_range(VA lo, VA hi, int16_t sym_kind = kCleanSym, bool mark_absent = false);
-
- private:
-  std::map<uint64_t, PagePtr> pages_;
-};
-
 /// Declarative expression tree evaluated over a `ConcolicStateView` to extract VPC (`VIP`),
 /// rolling decryption keys, or custom context slots at C++ speed without Python GIL overhead.
 enum class StateExprKind : uint8_t {
@@ -334,8 +295,8 @@ struct ConcolicIndirectSpec {
 
 /// Configures post-exploration IR lowering, arena attachment, and LLVM optimization passes.
 struct ConcolicPostOptSpec {
-  /// Optimization level: `Full` (default), `RegsOnly` (promote `%karyo_regs` to readable SSA
-  /// without algebraic/O3 passes), or `None` (raw lifted IR).
+  /// Optimization level: `Full` (default), `RegsOnly` (lightweight `sroa,simplifycfg` on direct-SSA
+  /// IR without algebraic/O3 passes), or `None` (raw lifted IR).
   ConcolicOptLevel level = ConcolicOptLevel::Full;
   /// Optional custom Round-3 pass pipeline (empty = default
   /// `cleanup_split_phis,default<O3>,mba_simplify,flag_compare_fold,branch_cond_prop,finite_set_prop,adce`).

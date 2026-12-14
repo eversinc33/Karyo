@@ -71,6 +71,14 @@ class ValueFacts {
   uint64_t questions() const { return questions_; }
   uint64_t largest_question() const { return largest_question_; }
 
+  struct KnownBits {
+    uint64_t zero = 0;  // Bits provably 0 (within node width).
+    uint64_t one = 0;   // Bits provably 1 (within node width).
+  };
+
+  /// Computes sound per-bit known-zero / known-one facts for `id` (within `graph_.bits(id)` <= 64).
+  KnownBits known_bits(ValueId id) const;
+
  private:
   bool is_explicit_source(ValueId id) const;
   bool compute_cases(ValueId id, std::vector<uint64_t>& out);
@@ -79,6 +87,7 @@ class ValueFacts {
   ValueGraph& graph_;
   ValueGraph::ImageRead image_;
   std::unordered_map<ValueId, std::vector<uint64_t>> custom_values_;
+  mutable std::unordered_map<ValueId, KnownBits> known_bits_cache_;
   std::unordered_map<ValueId, std::optional<std::vector<ValueId>>> sources_cache_;
   std::unordered_map<ValueId, std::optional<std::vector<uint64_t>>> cases_cache_;
   std::unordered_map<ValueId, std::optional<Apart>> apart_cache_;

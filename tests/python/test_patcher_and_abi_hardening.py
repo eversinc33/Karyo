@@ -364,12 +364,27 @@ def test_concolic_smt_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> N
     ov = proj.overlay
     ov.add_const(0x140002000, bytes(rdata[:32]), label="jtbl")
 
-    # Default use_smt=False never invokes SMT silently.
+    # Default finite_domain=True resolves the 4-entry .rdata jump table directly without SMT.
+    res_fd = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            func_name="sub_140001000",
+            num_args=1,
+        ),
+        overlay=ov,
+    )
+    assert res_fd.ir.verify()[0]
+    assert "karyo.jump_indirect" not in res_fd.ir.text
+    assert res_fd.vm_exits == 4
+    assert len(res_fd.resolved_indirect.get(0x140001011, [])) == 4
+
+    # With finite_domain=False and use_smt=False, SMT is never invoked silently.
     res_no_smt = proj.explore_concolic(
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             func_name="sub_140001000",
             num_args=1,
+            indirect=karyo.ConcolicIndirectSpec(finite_domain=False, use_smt=False),
         ),
         overlay=ov,
     )
@@ -381,7 +396,7 @@ def test_concolic_smt_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> N
             entry_va=0x140001000,
             func_name="sub_140001000",
             num_args=1,
-            indirect=karyo.ConcolicIndirectSpec(use_smt=True),
+            indirect=karyo.ConcolicIndirectSpec(finite_domain=False, use_smt=True),
         ),
         overlay=ov,
     )
@@ -403,7 +418,7 @@ def test_concolic_smt_switch_recovery_on_symbolic_branchind(tmp_path: Path) -> N
                 entry_va=0x140001000,
                 func_name="sub_140001000",
                 num_args=1,
-                indirect=karyo.ConcolicIndirectSpec(use_smt=True),
+                indirect=karyo.ConcolicIndirectSpec(finite_domain=False, use_smt=True),
             ),
             overlay=ov,
         )

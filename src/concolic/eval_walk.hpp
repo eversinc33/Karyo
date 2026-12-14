@@ -190,6 +190,7 @@ class EvalWalkEnv {
 
   const std::unordered_map<std::string, VA>& auto_bound_syms() const { return auto_bound_syms_; }
   void record_auto_bound_symbol(const CallEffect& eff, VA target);
+  void record_auto_bound_symbol(const std::string& sym, VA target);
 
   bool is_local_stack_va(VA va) const { return opts_.fresh_stack && va >= opts_.stack_base && va < stack_arena_end_; }
   bool is_caller_stack_va(VA va, uint32_t sz) const;
@@ -236,7 +237,8 @@ class EvalWalkEnv {
     uint32_t stdcall_pop = 0;
     uint32_t ret_bits = 0;
   };
-  CallAbiPlan resolve_external_call_plan(const CallEffect& eff, const EvalState& state, VA sp_at_call) const;
+  CallAbiPlan resolve_external_call_plan(const CallEffect& eff, const EvalState& state, VA sp_at_call,
+                                         const CallAbiPlan* existing = nullptr) const;
   CallAbiPlan resolve_indirect_call_plan(int arity, const CallEffect* eff_override, const EvalState& state,
                                          VA sp_at_call) const;
 
@@ -349,7 +351,6 @@ struct EvalEffect {
     uint32_t size = 0;
     uint64_t clobber_site_id = 0;
     ValueId value = 0;
-    bool zext_to_64 = false;
   };
 
   Kind kind = Kind::Load;
@@ -480,7 +481,6 @@ struct WalkTerminator {
   uint32_t false_target = 0;  // CondBranch
   ValueId switch_val = 0;     // Switch
   std::vector<WalkSwitchCase> cases;
-  uint32_t default_target = 0;  // Switch (when closed & non-exhaustive, or 0)
   bool exhaustive_switch = false;
   ValueId return_value = 0;
   bool return_is_stack_ptr = false;
@@ -674,6 +674,7 @@ class BlockEvaluator {
   std::optional<VA> resolve_mem_va(ValueId id);
   ValueId materialize_for_symbolic(const EvalVal& v);
   bool is_stack_derived(const EvalVal& v) const;
+  bool may_alias_local_stack(const EvalVal& addr) const;
   void mark_stack_derived(ValueId id);
 
   void record_reg_dep(uint32_t coff, uint32_t sz);
@@ -744,9 +745,22 @@ class EvalWalk {
   /// Concretizes `SP` in the saved snapshot of open site `site_id` (used by `recover_rsp_on_resume`).
   bool recover_site_rsp(uint64_t site_id, VA rsp_va, bool is_stack_ptr);
 
+  /// Closes the open default on a `Switch` terminator owned by `site_id` (collapsing 1-case switches to `Branch`).
+  bool close_open_switch_default(uint64_t site_id);
+
   /// Finds the `WalkNode` owning `site_id`, or `nullptr` if closed/pruned.
   WalkNode* find_site_node(uint64_t site_id);
   const WalkNode* find_site_node(uint64_t site_id) const;
+
+  /// Returns live outgoing terminator successor node IDs of `node_id`.
+  std::vector<uint32_t> live_node_successors(uint32_t node_id) const;
+
+  /// Collects all ancestor node IDs (including `node_id`) reaching `node_id` via live incoming edges.
+  std::unordered_set<uint32_t> collect_ancestors(uint32_t node_id) const;
+
+  /// Returns true iff `src_id` can reach any node in `targets` along live terminator edges (skipping `skip_node`).
+  bool node_reaches_any(uint32_t src_id, const std::unordered_set<uint32_t>& targets,
+                        uint32_t skip_node = UINT32_MAX) const;
 
   EvalWalkEnv& env() { return env_; }
   const EvalWalkEnv& env() const { return env_; }
@@ -762,6 +776,15 @@ class EvalWalk {
   const std::unordered_map<ValueId, UnknownOrigin>& unknown_origins() const { return unknown_origins_; }
   const std::unordered_set<ValueId>& stack_derived_values() const { return stack_derived_values_; }
 
+  /// Clears cached per-symbol external call ABI plans (e.g. when `resume()` updates `callee_effects`).
+  void clear_declared_extern_sigs() { declared_extern_sigs_.clear(); }
+
+  /// Returns true if the worklist still has pending nodes (e.g. after `max_nodes` truncation).
+  bool has_pending_work() const { return !ready_queue_.empty(); }
+
+  /// Returns true if `node_id` is currently queued for (re-)evaluation in the worklist.
+  bool is_pending(uint32_t node_id) const { return queued_key_.contains(node_id); }
+
   // Walk telemetry counters & diagnostics (reconciled into `ConcolicReport`).
   uint32_t nodes_emitted() const { return nodes_emitted_; }
   uint32_t unique_vstates() const { return static_cast<uint32_t>(seen_vpcs_.size()); }
@@ -774,7 +797,6 @@ class EvalWalk {
   bool vip_symbolized() const { return vip_symbolized_; }
   VA first_vip_lost_va() const { return first_vip_lost_va_; }
   VA first_rsp_lost_va() const { return first_rsp_lost_va_; }
-  const std::vector<ConcolicUnresolvedSite>& extra_unresolved_sites() const { return extra_unresolved_sites_; }
   const std::vector<ConcolicUnresolvedSite>& max_nodes_unresolved() const { return max_nodes_unresolved_; }
   const std::unordered_map<VA, std::vector<VA>>& resolved_indirect() const { return resolved_indirect_; }
 
@@ -783,6 +805,7 @@ class EvalWalk {
 
  private:
   ValueId alloc_unknown(unsigned bits, UnknownOrigin origin);
+  ValueId read_reg_or_opaque(EvalState& st, uint32_t node_id, uint32_t coff, uint32_t sz);
   void seed_entry_state(EvalState& out_state, WalkPathMeta& out_meta);
   bool is_stack_derived_val(ValueId id, bool is_stk_flag) const;
   std::optional<uint64_t> resolve_const_under(ValueId id, const std::map<ValueId, uint64_t>& known,
@@ -802,7 +825,7 @@ class EvalWalk {
   bool agrees_on_full_concrete_state(const EvalState& prev, const WalkPathMeta& prev_meta, const EvalState& cur,
                                      const WalkPathMeta& cur_meta) const;
 
-  void rebuild_node_entry_state(WalkNode& node);
+  void rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete = nullptr);
   void evaluate_node(uint32_t node_id);
 
   uint32_t route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_addr, const EvalState& st,
@@ -880,9 +903,10 @@ class EvalWalk {
   std::vector<WalkNode> nodes_;
   std::map<WalkNodeKey, uint32_t> key_to_node_;
 
-  // Staged min-depth worklist: `(topo_depth, revisit_count, node_id)`.
-  std::set<std::tuple<uint32_t, uint32_t, uint32_t>> ready_queue_;
-  std::unordered_map<uint32_t, std::tuple<uint32_t, uint32_t, uint32_t>> queued_key_;
+  // Staged min-depth worklist: `(topo_depth, revisit_count, addr, node_id)`.
+  // Breaking same-depth ties by address evaluates fallthrough bodies before forward skip targets.
+  std::set<std::tuple<uint32_t, uint32_t, VA, uint32_t>> ready_queue_;
+  std::unordered_map<uint32_t, std::tuple<uint32_t, uint32_t, VA, uint32_t>> queued_key_;
 
   uint64_t next_site_id_ = 1;
   uint64_t next_clobber_site_id_ = 1;
@@ -890,8 +914,10 @@ class EvalWalk {
   uint32_t indirect_expansions_used_ = 0;
   std::unordered_map<uint64_t, uint32_t> site_id_to_node_;
   std::map<WalkNodeKey, std::vector<VA>> expanded_node_targets_;
+  std::unordered_map<std::string, EvalWalkEnv::CallAbiPlan> declared_extern_sigs_;
   std::unordered_set<uint32_t> reemit_prev_outgoing_;
   std::unordered_set<uint32_t> reemit_reattached_;
+  std::unordered_set<uint32_t> deferred_dropped_succs_;
 
   // Telemetry
   uint32_t nodes_emitted_ = 0;
@@ -905,7 +931,6 @@ class EvalWalk {
   VA first_vip_lost_va_ = 0;
   VA first_rsp_lost_va_ = 0;
   std::unordered_set<VA> seen_vpcs_;
-  std::vector<ConcolicUnresolvedSite> extra_unresolved_sites_;
   std::vector<ConcolicUnresolvedSite> max_nodes_unresolved_;
   std::unordered_map<VA, std::vector<VA>> resolved_indirect_;
 };

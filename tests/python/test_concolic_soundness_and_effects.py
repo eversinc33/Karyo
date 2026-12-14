@@ -1680,11 +1680,14 @@ def test_fork_policy_orthogonality_and_setcc_ranges(tmp_path: Path) -> None:
     pe_path.write_bytes(build_pe64_three_sections(bytes(text), rdata, b"\x00" * 0x200))
     proj = karyo.create(pe_path, tmp_path / "fork_policy_ws", discover_functions=False)
 
-    # 1. setcc_ranges covering 0x140001002 enables SETcc fork; disjoint range disables it.
+    # 1. setcc_ranges covering 0x140001002 enables SETcc fork; disjoint range disables it
+    # (isolate ForkPolicy by disabling finite-domain jump-table enumeration).
+    no_fd = karyo.ConcolicIndirectSpec(finite_domain=False)
     res_in = proj.explore_concolic(
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
+            indirect=no_fd,
             fork_policy=karyo.ForkPolicy(fork_on_setcc=True, setcc_ranges=[(0x140001002, 0x140001005)]),
         )
     )
@@ -1697,6 +1700,7 @@ def test_fork_policy_orthogonality_and_setcc_ranges(tmp_path: Path) -> None:
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
+            indirect=no_fd,
             fork_policy=karyo.ForkPolicy(fork_on_setcc=True, setcc_ranges=[(0x140001100, 0x140001200)]),
         )
     )
@@ -1708,6 +1712,7 @@ def test_fork_policy_orthogonality_and_setcc_ranges(tmp_path: Path) -> None:
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
+            indirect=no_fd,
             fork_policy=karyo.ForkPolicy(fork_on_setcc=False, fork_two_val_loads=True),
         )
     )
@@ -1720,11 +1725,24 @@ def test_fork_policy_orthogonality_and_setcc_ranges(tmp_path: Path) -> None:
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=1,
+            indirect=no_fd,
             fork_policy=karyo.ForkPolicy(fork_on_setcc=False, fork_two_val_loads=False),
         )
     )
     assert len(res_off.unresolved_sites) >= 1
     assert res_off.vm_exits == 0
+
+    # 3. With default finite_domain=True, ValueFacts resolves the .rdata jump table even with both fork flags off.
+    res_fd = proj.explore_concolic(
+        karyo.ConcolicConfig(
+            entry_va=0x140001000,
+            num_args=1,
+            fork_policy=karyo.ForkPolicy(fork_on_setcc=False, fork_two_val_loads=False),
+        )
+    )
+    assert res_fd.vm_exits == 2
+    assert res_fd.unresolved_sites == ()
+    assert "34" in res_fd.ir.text and "17" in res_fd.ir.text
 
 
 
@@ -2825,18 +2843,19 @@ def test_widened_ancestor_reuses_orphaned_expanded_successor(tmp_path: Path) -> 
     text[0x10:0x14] = b"\xFF\xC2\xEB\x0C"
 
     # 0x140001020 (dispatch - indirect branch; uses r10 as concrete dep):
-    #   mov r8, rcx                         ; 49 89 C8
-    #   shl r8, 2                           ; 49 C1 E0 02
-    #   and r8d, 3                          ; 41 83 E0 03 (0 in LLVM, symbolic in emit_node)
+    #   lea r8, [rcx + 1]                   ; 4C 8D 41 01
+    #   imul r8, rcx                        ; 4C 0F AF C1
+    #   and r8d, 1                          ; 41 83 E0 01 (always 0 at runtime, opaque to online KnownBits)
     #   mov rax, r10                        ; 4C 89 D0
     #   xor rax, r10                        ; 4C 31 D0  (records r10 in node_cf_deps_, evaluates to 0)
     #   or rax, r8                          ; 4C 09 C0
-    #   add rax, 0x140001060                ; 48 05 ... -> use movabs r9, 0x140001060; add rax, r9
+    #   movabs r9, 0x140001060              ; 49 B9 <imm64>
+    #   add rax, r9                         ; 4C 01 C8
     #   jmp rax                             ; FF E0
     dispatch = (
-        b"\x49\x89\xC8"
-        b"\x49\xC1\xE0\x02"
-        b"\x41\x83\xE0\x03"
+        b"\x4C\x8D\x41\x01"
+        b"\x4C\x0F\xAF\xC1"
+        b"\x41\x83\xE0\x01"
         b"\x4C\x89\xD0"
         b"\x4C\x31\xD0"
         b"\x4C\x09\xC0"

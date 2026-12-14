@@ -289,6 +289,27 @@ ValueId ValueGraph::simplified(uint32_t opcode, ValueId a, ValueId b, unsigned o
             return op(opcode, an.a, sum_c, out_bits);
           }
         }
+        // Hoist additive constants to the outermost `ADD` so `(base + c1) + off` canonicalizes to
+        // `(base + off) + c1` and `((base + c1) + off) - (base + c2)` cancels `base` cleanly.
+        if (!has_ca && !has_cb) {
+          const bool a_add_c = is_op(a, static_cast<uint32_t>(ghidra::CPUI_INT_ADD)) && constant_of(nodes_[a].b);
+          const bool b_add_c = is_op(b, static_cast<uint32_t>(ghidra::CPUI_INT_ADD)) && constant_of(nodes_[b].b);
+          if (a_add_c && b_add_c) {
+            const Node an = nodes_[a];
+            const Node bn = nodes_[b];
+            const ValueId inner = op(opcode, an.a, bn.a, out_bits);
+            const ValueId sum_c = constant(mask_bits(*constant_of(an.b) + *constant_of(bn.b), out_bits), out_bits);
+            return op(opcode, inner, sum_c, out_bits);
+          }
+          if (a_add_c) {
+            const Node an = nodes_[a];
+            return op(opcode, op(opcode, an.a, b, out_bits), an.b, out_bits);
+          }
+          if (b_add_c) {
+            const Node bn = nodes_[b];
+            return op(opcode, op(opcode, a, bn.a, out_bits), bn.b, out_bits);
+          }
+        }
         // `(x - y) + y -> x` and `y + (x - y) -> x`
         if (is_op(a, static_cast<uint32_t>(ghidra::CPUI_INT_SUB)) && nodes_[a].b == b) return nodes_[a].a;
         if (is_op(b, static_cast<uint32_t>(ghidra::CPUI_INT_SUB)) && nodes_[b].b == a) return nodes_[b].a;
@@ -308,6 +329,30 @@ ValueId ValueGraph::simplified(uint32_t opcode, ValueId a, ValueId b, unsigned o
         }
         if (has_ca && ca_v == 0) {
           return op(static_cast<uint32_t>(ghidra::CPUI_INT_2COMP), b, 0, out_bits);
+        }
+        // Hoist additive constants out of `SUB`: `(u + c1) - (v + c2) -> (u - v) + (c1 - c2)`,
+        // `(u + c1) - v -> (u - v) + c1`, and `u - (v + c2) -> (u - v) + (-c2)`.
+        {
+          const bool a_add_c = is_op(a, static_cast<uint32_t>(ghidra::CPUI_INT_ADD)) && constant_of(nodes_[a].b);
+          const bool b_add_c = is_op(b, static_cast<uint32_t>(ghidra::CPUI_INT_ADD)) && constant_of(nodes_[b].b);
+          if (a_add_c && b_add_c) {
+            const Node an = nodes_[a];
+            const Node bn = nodes_[b];
+            const ValueId diff_uv = op(opcode, an.a, bn.a, out_bits);
+            const ValueId diff_c = constant(mask_bits(*constant_of(an.b) - *constant_of(bn.b), out_bits), out_bits);
+            return op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), diff_uv, diff_c, out_bits);
+          }
+          if (a_add_c) {
+            const Node an = nodes_[a];
+            const ValueId diff_ub = op(opcode, an.a, b, out_bits);
+            return op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), diff_ub, an.b, out_bits);
+          }
+          if (b_add_c && !has_ca) {
+            const Node bn = nodes_[b];
+            const ValueId diff_av = op(opcode, a, bn.a, out_bits);
+            const ValueId neg_c = constant(mask_bits(uint64_t{0} - *constant_of(bn.b), out_bits), out_bits);
+            return op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), diff_av, neg_c, out_bits);
+          }
         }
         // `(x + y) - x -> y`, `(y + x) - x -> y`
         if (is_op(a, static_cast<uint32_t>(ghidra::CPUI_INT_ADD))) {

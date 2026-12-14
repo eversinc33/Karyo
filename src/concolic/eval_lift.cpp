@@ -1,0 +1,1342 @@
+#include "eval_lift.hpp"
+
+#include <karyo/intrinsics.hpp>
+#include <karyo/pcode_lowering.hpp>
+
+#include <opcodes.hh>
+
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/Module.h>
+#include <llvm/Support/raw_ostream.h>
+
+#include <algorithm>
+#include <deque>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+#include <unordered_set>
+#include <vector>
+
+namespace karyo::concolic {
+
+namespace {
+
+std::string format_hex_va(VA va) {
+  std::ostringstream oss;
+  oss << std::hex << va;
+  return oss.str();
+}
+
+std::string format_expr_preview(const llvm::Value* v) {
+  if (!v) return {};
+  std::string prev;
+  llvm::raw_string_ostream rso(prev);
+  if (llvm::isa<llvm::Instruction>(v)) {
+    v->print(rso);
+  } else {
+    v->printAsOperand(rso, /*PrintType=*/true);
+  }
+  rso.flush();
+  while (!prev.empty() && (prev.front() == ' ' || prev.front() == '\t')) {
+    prev.erase(prev.begin());
+  }
+  if (prev.size() > 160) prev.resize(160);
+  return prev;
+}
+
+std::string format_ssa_operand(const llvm::Value* v) {
+  if (!v) return {};
+  std::string nm;
+  llvm::raw_string_ostream rso(nm);
+  v->printAsOperand(rso, /*PrintType=*/false);
+  rso.flush();
+  return nm;
+}
+
+bool value_dag_contains_opcode(const ValueGraph& g, ValueId root, uint32_t target_opc, ValueId target_id) {
+  if (root == 0 || root >= g.size()) return false;
+  std::vector<ValueId> wl{root};
+  std::unordered_set<ValueId> seen{root};
+  while (!wl.empty()) {
+    const ValueId cur = wl.back();
+    wl.pop_back();
+    if (target_id != 0 && cur == target_id) return true;
+    const ValueGraph::Node& n = g.node(cur);
+    if (n.kind != ValueGraph::Kind::Op) continue;
+    if (target_opc != 0 && n.opcode == target_opc) return true;
+    if (n.a != 0 && seen.insert(n.a).second) wl.push_back(n.a);
+    if (n.b != 0 && seen.insert(n.b).second) wl.push_back(n.b);
+    if (n.opcode == ValueGraph::kSelect && n.imm != 0) {
+      const ValueId cid = static_cast<ValueId>(n.imm);
+      if (seen.insert(cid).second) wl.push_back(cid);
+    }
+  }
+  return false;
+}
+
+class DirectSsaLifter {
+ public:
+  DirectSsaLifter(const EvalWalk& walk, const std::string& func_name, bool attach_site_bundles)
+      : walk_(walk),
+        env_(walk.env()),
+        graph_(walk.graph()),
+        arch_(env_.arch()),
+        ptr_bytes_(env_.ptr_bytes()),
+        ptr_bits_(env_.ptr_bits()),
+        func_name_(func_name),
+        attach_site_bundles_(attach_site_bundles) {}
+
+  EvalLiftResult lift() {
+    collect_rpo();
+    analyze_stack_needs();
+    setup_module_and_entry();
+    precreate_blocks_and_phis();
+    emit_all_nodes();
+    wire_phis();
+    finalize_module_metadata();
+
+    EvalLiftResult res;
+    res.module = std::move(lm_);
+    res.site_id_to_bname = std::move(site_id_to_bname_);
+    res.site_id_to_ssa = std::move(site_id_to_ssa_);
+    res.site_id_to_preview = std::move(site_id_to_preview_);
+    res.node_id_to_bname = std::move(node_id_to_bname_);
+    return res;
+  }
+
+ private:
+  struct LiftedEdge {
+    uint32_t pred_id = 0;  // EvalWalk::kSyntheticEntryPred for `entry` -> entry_node
+    uint32_t edge_tag = 0;
+    bool exact_tag = false;
+    uint32_t dst_id = 0;
+    llvm::BasicBlock* pred_bb = nullptr;
+  };
+
+  void collect_rpo() {
+    const auto& nodes = walk_.nodes();
+    if (nodes.empty() || walk_.entry_node_id() >= nodes.size()) return;
+    if (nodes[walk_.entry_node_id()].dead) return;
+
+    // Iterative post-order DFS over reachable live nodes -> reverse gives RPO.
+    struct Frame {
+      uint32_t id = 0;
+      std::vector<uint32_t> succs;
+      size_t idx = 0;
+    };
+    std::vector<Frame> stk;
+    std::unordered_set<uint32_t> visited;
+    visited.insert(walk_.entry_node_id());
+    stk.push_back({walk_.entry_node_id(), walk_.live_node_successors(walk_.entry_node_id()), 0});
+
+    std::vector<uint32_t> post_order;
+    while (!stk.empty()) {
+      Frame& f = stk.back();
+      if (f.idx < f.succs.size()) {
+        const uint32_t nxt = f.succs[f.idx++];
+        if (visited.insert(nxt).second) {
+          stk.push_back({nxt, walk_.live_node_successors(nxt), 0});
+        }
+      } else {
+        post_order.push_back(f.id);
+        stk.pop_back();
+      }
+    }
+    rpo_.assign(post_order.rbegin(), post_order.rend());
+    reachable_.insert(rpo_.begin(), rpo_.end());
+  }
+
+  void analyze_stack_needs() {
+    const int sidx = env_.stack_alloca_idx();
+    if (sidx < 0 || !env_.opts().fresh_stack) {
+      stack_has_any_load_or_escape_ = false;
+      return;
+    }
+    const auto& arenas = env_.arenas();
+    const auto& sar = arenas[static_cast<size_t>(sidx)];
+    if (sar.name != "karyo_cstack") {
+      // User explicitly provided an arena covering the stack range: always materialize it.
+      stack_has_any_load_or_escape_ = true;
+      return;
+    }
+
+    const ValueId sb = walk_.stack_base_val();
+    const VA stk_lo = sar.base_va;
+    const VA stk_hi = (UINT64_MAX - stk_lo < sar.size) ? UINT64_MAX : (stk_lo + sar.size);
+    auto touches_stack = [&](VA va, uint32_t sz) -> bool {
+      if (sz == 0) return false;
+      const VA end = (UINT64_MAX - va < sz) ? UINT64_MAX : (va + sz);
+      return va < stk_hi && end > stk_lo;
+    };
+    auto uses_sb = [&](ValueId v) -> bool { return sb != 0 && v != 0 && value_dag_contains_opcode(graph_, v, 0, sb); };
+
+    const auto& nodes = walk_.nodes();
+    const uint32_t ret_off = env_.layout().ret_off();
+    const uint32_t sp_off = env_.layout().sp_off();
+    for (uint32_t nid : rpo_) {
+      if (walk_.is_pending(nid)) continue;
+      const WalkNode& n = nodes[nid];
+      if (n.entry_meta.stack_addr_escaped || n.exit_meta.stack_addr_escaped || n.entry_meta.sym_stack_ptr_spilled ||
+          n.exit_meta.sym_stack_ptr_spilled) {
+        stack_has_any_load_or_escape_ = true;
+        return;
+      }
+      for (const WalkMerge& m : n.merges) {
+        if (m.is_stack_ptr) {
+          stack_has_any_load_or_escape_ = true;
+          return;
+        }
+      }
+      for (const WalkIncoming& inc : n.incoming) {
+        if (inc.from_node != EvalWalk::kSyntheticEntryPred && !reachable_.contains(inc.from_node)) continue;
+        for (size_t i = 0; i < inc.merge_values.size(); ++i) {
+          if ((i < inc.merge_is_stack_ptr.size() && inc.merge_is_stack_ptr[i]) || uses_sb(inc.merge_values[i])) {
+            stack_has_any_load_or_escape_ = true;
+            return;
+          }
+        }
+      }
+      for (const EvalEffect& eff : n.effects) {
+        switch (eff.kind) {
+          case EvalEffect::Kind::Load:
+          case EvalEffect::Kind::AtomicRmw:
+          case EvalEffect::Kind::AtomicCmpXchg: {
+            auto va = graph_.constant_of(eff.addr);
+            if (!va || touches_stack(*va, eff.size) || eff.addr_is_stack_ptr || eff.val_is_stack_ptr ||
+                uses_sb(eff.addr) || uses_sb(eff.rhs) || uses_sb(eff.expected) || uses_sb(eff.desired)) {
+              stack_has_any_load_or_escape_ = true;
+              return;
+            }
+            break;
+          }
+          case EvalEffect::Kind::Store: {
+            auto va = graph_.constant_of(eff.addr);
+            if (!va || eff.val_is_stack_ptr || uses_sb(eff.addr) || uses_sb(eff.value)) {
+              stack_has_any_load_or_escape_ = true;
+              return;
+            }
+            break;
+          }
+          default: {
+            if (uses_sb(eff.value) || uses_sb(eff.rhs)) {
+              stack_has_any_load_or_escape_ = true;
+              return;
+            }
+            for (ValueId a : eff.args) {
+              if (uses_sb(a)) {
+                stack_has_any_load_or_escape_ = true;
+                return;
+              }
+            }
+            break;
+          }
+        }
+      }
+      if (n.call) {
+        const WalkCall& wc = *n.call;
+        if (wc.escaped_stack_arg || uses_sb(wc.target_val)) {
+          stack_has_any_load_or_escape_ = true;
+          return;
+        }
+        for (size_t a = 0; a < wc.arguments.size(); ++a) {
+          if ((a < wc.arg_is_stack_ptr.size() && wc.arg_is_stack_ptr[a]) || uses_sb(wc.arguments[a])) {
+            stack_has_any_load_or_escape_ = true;
+            return;
+          }
+        }
+        for (const auto& [lo, hi] : wc.clobber_ranges) {
+          if (lo < stk_hi && hi > stk_lo) {
+            stack_has_any_load_or_escape_ = true;
+            return;
+          }
+        }
+      }
+      if (n.term.return_is_stack_ptr || uses_sb(n.term.return_value) || uses_sb(n.term.cond) ||
+          uses_sb(n.term.switch_val) || uses_sb(n.term.fastfail_code)) {
+        stack_has_any_load_or_escape_ = true;
+        return;
+      }
+      if (n.term.open_site) {
+        const WalkOpenIndirect& os = *n.term.open_site;
+        if (uses_sb(os.target_val) || uses_sb(os.ret_reg_val) || uses_sb(os.rsp_val) ||
+            os.meta_snapshot.stack_addr_escaped || os.meta_snapshot.sym_stack_ptr_spilled ||
+            os.meta_snapshot.reg_stack_ptr.contains(ret_off) || os.meta_snapshot.reg_stack_ptr.contains(sp_off)) {
+          stack_has_any_load_or_escape_ = true;
+          return;
+        }
+      }
+    }
+  }
+
+  void setup_module_and_entry() {
+    lm_ = std::make_unique<LiftedModule>(arch_, func_name_, env_.opts().entry_va);
+    lm_->set_image_bounds(env_.image_lo(), env_.image_hi());
+    ctx_ = &lm_->context();
+    mod_ = &lm_->module();
+    va_md_kind_ = ctx_->getMDKindID(intrinsics::kMdVa);
+    iptr_ty_ = llvm::Type::getIntNTy(*ctx_, ptr_bits_);
+    i8_ty_ = llvm::Type::getInt8Ty(*ctx_);
+
+    const auto& opts = env_.opts();
+    llvm::FunctionType* fty = nullptr;
+    if (arch_ == Arch::X86_64) {
+      fty = llvm::FunctionType::get(iptr_ty_, {iptr_ty_, iptr_ty_, iptr_ty_, iptr_ty_}, false);
+    } else if (opts.num_args == 0 && opts.symbolic_regs.empty()) {
+      fty = llvm::FunctionType::get(iptr_ty_, {}, false);
+    } else {
+      fty = llvm::FunctionType::get(iptr_ty_, {iptr_ty_, iptr_ty_}, false);
+    }
+    fn_ = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, func_name_, *mod_);
+    fn_->addFnAttr(intrinsics::kAttrEntryFunc);
+    if (arch_ == Arch::X86_64) {
+      fn_->getArg(0)->setName("rcx");
+      fn_->getArg(1)->setName("rdx");
+      fn_->getArg(2)->setName("r8");
+      fn_->getArg(3)->setName("r9");
+    } else if (fn_->arg_size() == 2) {
+      fn_->setCallingConv(llvm::CallingConv::X86_FastCall);
+      fn_->addParamAttr(0, llvm::Attribute::InReg);
+      fn_->addParamAttr(1, llvm::Attribute::InReg);
+      fn_->getArg(0)->setName("ecx");
+      fn_->getArg(1)->setName("edx");
+    }
+
+    entry_bb_ = llvm::BasicBlock::Create(*ctx_, "entry", fn_);
+    llvm::IRBuilder<> eb(entry_bb_);
+
+    const auto& arenas = env_.arenas();
+    const int sidx = env_.stack_alloca_idx();
+    arena_allocas_.assign(arenas.size(), nullptr);
+    for (size_t i = 0; i < arenas.size(); ++i) {
+      if (arenas[i].size == 0) continue;
+      if (static_cast<int>(i) == sidx && !stack_has_any_load_or_escape_) continue;
+
+      auto* aty = llvm::ArrayType::get(i8_ty_, arenas[i].size);
+      const std::string aname =
+          arenas[i].name.empty() ? ("karyo_arena_" + std::to_string(i)) : sanitize_ident(arenas[i].name);
+      auto* ai = eb.CreateAlloca(aty, nullptr, aname);
+      ai->setAlignment(llvm::Align(16));
+      arena_allocas_[i] = ai;
+
+      if (static_cast<int>(i) == sidx) {
+        eb.CreateMemSet(ai, eb.getInt8(0), arenas[i].size, llvm::Align(16));
+        if (opts.fresh_stack && opts.stack_top >= arenas[i].base_va &&
+            (opts.stack_top - arenas[i].base_va) + ptr_bytes_ <= arenas[i].size) {
+          auto* sgep = eb.CreateInBoundsGEP(i8_ty_, ai, eb.getInt64(opts.stack_top - arenas[i].base_va));
+          eb.CreateAlignedStore(llvm::ConstantInt::get(iptr_ty_, opts.sentinel_va), sgep, llvm::Align(1));
+        }
+      } else {
+        const VA a_lo = arenas[i].base_va;
+        const uint64_t sz = arenas[i].size;
+        uint64_t off = 0;
+        while (off < sz) {
+          MemoryMutability mut = MemoryMutability::Mutable;
+          auto mb = env_.overlay().read_byte(a_lo + off, &mut);
+          const bool is_unk =
+              mb.has_value() && (mut == MemoryMutability::Volatile ||
+                                 (mut == MemoryMutability::Mutable && opts.memory.writable_image_unknown));
+          if (is_unk) {
+            uint64_t run_end = off + 1;
+            while (run_end < sz) {
+              MemoryMutability rmut = MemoryMutability::Mutable;
+              auto rmb = env_.overlay().read_byte(a_lo + run_end, &rmut);
+              if (!(rmb.has_value() && (rmut == MemoryMutability::Volatile ||
+                                        (rmut == MemoryMutability::Mutable && opts.memory.writable_image_unknown)))) {
+                break;
+              }
+              ++run_end;
+            }
+            const uint64_t len = run_end - off;
+            auto* dst_gep = eb.CreateInBoundsGEP(i8_ty_, ai, eb.getInt64(off));
+            auto* src_ptr = eb.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty_, a_lo + off),
+                                              llvm::PointerType::get(*ctx_, kTargetAS));
+            eb.CreateMemCpy(dst_gep, llvm::Align(1), src_ptr, llvm::Align(1), len);
+            off = run_end;
+          } else {
+            uint64_t run_end = off + 1;
+            while (run_end < sz) {
+              MemoryMutability rmut = MemoryMutability::Mutable;
+              auto rmb = env_.overlay().read_byte(a_lo + run_end, &rmut);
+              if (rmb.has_value() && (rmut == MemoryMutability::Volatile ||
+                                      (rmut == MemoryMutability::Mutable && opts.memory.writable_image_unknown))) {
+                break;
+              }
+              ++run_end;
+            }
+            const uint64_t len = run_end - off;
+            auto* span_gep = eb.CreateInBoundsGEP(i8_ty_, ai, eb.getInt64(off));
+            eb.CreateMemSet(span_gep, eb.getInt8(0), len, llvm::Align(1));
+            for (uint64_t pos = off; pos < run_end; ++pos) {
+              MemoryMutability bmut = MemoryMutability::Mutable;
+              if (auto b = env_.overlay().read_byte(a_lo + pos, &bmut); b && *b != 0) {
+                auto* bgep = eb.CreateInBoundsGEP(i8_ty_, ai, eb.getInt64(pos));
+                eb.CreateStore(eb.getInt8(*b), bgep);
+              }
+            }
+            off = run_end;
+          }
+        }
+      }
+    }
+
+    // Pre-bind `EntryArg` unknowns directly to LLVM `Argument`s.
+    for (const auto& [vid, orig] : walk_.unknown_origins()) {
+      if (orig.kind == UnknownOrigin::Kind::EntryArg && orig.index < fn_->arg_size()) {
+        llvm::Value* arg = fn_->getArg(orig.index);
+        const unsigned vbits = graph_.bits(vid);
+        if (arg->getType()->getIntegerBitWidth() != vbits) {
+          arg = coerce_pcode_int(eb, arg, vbits);
+        }
+        global_emitted_[vid] = arg;
+      }
+    }
+  }
+
+  llvm::Value* get_stack_base_int() {
+    if (stack_base_int_) return stack_base_int_;
+    const int sidx = env_.stack_alloca_idx();
+    if (sidx < 0 || static_cast<size_t>(sidx) >= arena_allocas_.size() || !arena_allocas_[sidx]) {
+      return nullptr;
+    }
+    llvm::AllocaInst* stk = arena_allocas_[sidx];
+    auto ins_it = stk->getIterator();
+    ++ins_it;
+    llvm::IRBuilder<> eb(stk->getParent(), ins_it);
+    stack_base_int_ = eb.CreatePtrToInt(stk, iptr_ty_, "karyo_cstack_base");
+    return stack_base_int_;
+  }
+
+  llvm::Value* get_entry_aora_base() {
+    if (aora_base_) return aora_base_;
+    llvm::IRBuilder<> eb(entry_bb_,
+                         entry_bb_->getTerminator() ? entry_bb_->getTerminator()->getIterator() : entry_bb_->end());
+    auto* ptr0_ty = llvm::PointerType::get(*ctx_, 0);
+    llvm::Function* aora_fn = llvm::Intrinsic::getDeclaration(mod_, llvm::Intrinsic::addressofreturnaddress, {ptr0_ty});
+    aora_base_ = eb.CreateCall(aora_fn, {});
+    return aora_base_;
+  }
+
+  llvm::Value* emit_stack_va_ir(VA stack_va, unsigned bits, llvm::IRBuilder<>& ir) {
+    auto* dst_ty = llvm::Type::getIntNTy(*ctx_, bits);
+    llvm::Value* base_int = get_stack_base_int();
+    const int sidx = env_.stack_alloca_idx();
+    if (!base_int || sidx < 0) {
+      return llvm::ConstantInt::get(dst_ty, stack_va);
+    }
+    const uint64_t rel = stack_va - env_.arenas()[static_cast<size_t>(sidx)].base_va;
+    llvm::Value* v = (rel == 0) ? base_int : ir.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty_, rel));
+    return (v->getType() == dst_ty) ? v : ir.CreateZExtOrTrunc(v, dst_ty);
+  }
+
+  llvm::Value* get_or_emit_entry_reg(uint32_t idx, unsigned bits) {
+    auto it = entry_reg_cache_.find(idx);
+    llvm::Value* base = nullptr;
+    if (it != entry_reg_cache_.end()) {
+      base = it->second;
+    } else {
+      llvm::IRBuilder<> eb(entry_bb_,
+                           entry_bb_->getTerminator() ? entry_bb_->getTerminator()->getIterator() : entry_bb_->end());
+      auto er_fn = intrinsics::get_or_insert_entry_reg(*mod_, ptr_bits_);
+      base = eb.CreateCall(er_fn, {eb.getInt32(idx)});
+      entry_reg_cache_.emplace(idx, base);
+    }
+    if (base->getType()->getIntegerBitWidth() == bits) return base;
+    llvm::IRBuilder<> eb(entry_bb_,
+                         entry_bb_->getTerminator() ? entry_bb_->getTerminator()->getIterator() : entry_bb_->end());
+    return coerce_pcode_int(eb, base, bits);
+  }
+
+  void precreate_blocks_and_phis() {
+    const auto& nodes = walk_.nodes();
+    if (rpo_.empty()) {
+      llvm::IRBuilder<> eb(entry_bb_);
+      auto ufn = intrinsics::get_or_insert_unexplored(*mod_, ptr_bits_);
+      auto* uc = eb.CreateCall(ufn, {llvm::ConstantInt::get(iptr_ty_, env_.opts().entry_va)});
+      uc->setDoesNotReturn();
+      eb.CreateUnreachable();
+      return;
+    }
+
+    for (uint32_t nid : rpo_) {
+      const WalkNode& n = nodes[nid];
+      std::string bname;
+      if (n.key.is_block_entry()) {
+        bname = "bb_" + format_hex_va(n.addr);
+        if (n.key.base.vpc != 0) bname += "_v" + format_hex_va(n.key.base.vpc);
+        if (n.key.base.split_id != 0) bname += "_s" + std::to_string(n.key.base.split_id);
+      } else {
+        bname = "mid_" + format_hex_va(n.addr) + "_" + std::to_string(nid);
+      }
+      llvm::BasicBlock* bb = llvm::BasicBlock::Create(*ctx_, bname, fn_);
+      node_entry_bb_[nid] = bb;
+      node_id_to_bname_[nid] = bb->getName().str();
+
+      if (walk_.is_pending(nid)) continue;
+      llvm::IRBuilder<> pb(bb);
+      for (const WalkMerge& m : n.merges) {
+        const unsigned mbits = graph_.bits(m.phi_value);
+        auto* phi = pb.CreatePHI(llvm::Type::getIntNTy(*ctx_, mbits), static_cast<unsigned>(n.incoming.size()), "mphi");
+        global_emitted_[m.phi_value] = phi;
+        node_merge_phis_[nid].push_back(phi);
+      }
+    }
+
+    // Wire `entry` -> entry node.
+    const uint32_t entry_nid = walk_.entry_node_id();
+    llvm::IRBuilder<> eb(entry_bb_);
+    eb.CreateBr(node_entry_bb_[entry_nid]);
+    lifted_edges_.push_back(LiftedEdge{EvalWalk::kSyntheticEntryPred, 0, false, entry_nid, entry_bb_});
+  }
+
+  llvm::PHINode* get_or_create_way_phi(uint32_t nid, ValueId way_vid) {
+    if (auto it = global_emitted_.find(way_vid); it != global_emitted_.end()) {
+      return llvm::cast<llvm::PHINode>(it->second);
+    }
+    llvm::BasicBlock* bb = node_entry_bb_.at(nid);
+    llvm::IRBuilder<> pb(bb, bb->begin());
+    auto* wphi = pb.CreatePHI(i8_ty_, static_cast<unsigned>(walk_.nodes()[nid].incoming.size()), "way");
+    global_emitted_[way_vid] = wphi;
+    node_way_phi_[nid] = wphi;
+    return wphi;
+  }
+
+  llvm::Value* resolve_unknown(ValueId id) {
+    if (auto it = global_emitted_.find(id); it != global_emitted_.end()) {
+      return it->second;
+    }
+    auto oit = walk_.unknown_origins().find(id);
+    if (oit == walk_.unknown_origins().end()) {
+      throw std::runtime_error("eval_lift: missing UnknownOrigin for ValueId " + std::to_string(id));
+    }
+    const UnknownOrigin& orig = oit->second;
+    const unsigned vbits = graph_.bits(id);
+
+    switch (orig.kind) {
+      case UnknownOrigin::Kind::EntryArg: {
+        if (orig.index < fn_->arg_size()) {
+          llvm::Value* v = fn_->getArg(orig.index);
+          if (v->getType()->getIntegerBitWidth() != vbits) {
+            llvm::IRBuilder<> eb(entry_bb_, entry_bb_->getTerminator()->getIterator());
+            v = coerce_pcode_int(eb, v, vbits);
+          }
+          global_emitted_[id] = v;
+          return v;
+        }
+        throw std::runtime_error("eval_lift: EntryArg index out of range (" + std::to_string(orig.index) + ")");
+      }
+      case UnknownOrigin::Kind::EntryReg: {
+        llvm::Value* v = get_or_emit_entry_reg(orig.index, vbits);
+        global_emitted_[id] = v;
+        return v;
+      }
+      case UnknownOrigin::Kind::StackBase: {
+        llvm::Value* sb = get_stack_base_int();
+        if (!sb) {
+          throw std::runtime_error("eval_lift: StackBase referenced without materialized stack arena");
+        }
+        if (sb->getType()->getIntegerBitWidth() != vbits) {
+          llvm::IRBuilder<> eb(entry_bb_, entry_bb_->getTerminator()->getIterator());
+          sb = coerce_pcode_int(eb, sb, vbits);
+        }
+        global_emitted_[id] = sb;
+        return sb;
+      }
+      case UnknownOrigin::Kind::WayPhi: {
+        if (!node_entry_bb_.contains(orig.node_id)) {
+          throw std::runtime_error("eval_lift: WayPhi references unreachable node " + std::to_string(orig.node_id));
+        }
+        return get_or_create_way_phi(orig.node_id, id);
+      }
+      case UnknownOrigin::Kind::UnreadUnique:
+      case UnknownOrigin::Kind::OpaqueReg: {
+        auto bit = node_entry_bb_.find(orig.node_id);
+        llvm::BasicBlock* host_bb = (bit != node_entry_bb_.end()) ? bit->second : entry_bb_;
+        llvm::IRBuilder<> cb(host_bb, host_bb->getFirstInsertionPt());
+        auto cfn = intrinsics::get_or_insert_clobber_reg(*mod_, vbits);
+        llvm::Value* cv =
+            cb.CreateCall(cfn, {cb.getInt32(static_cast<uint32_t>(orig.offset)), cb.getInt64(orig.clobber_site)});
+        global_emitted_[id] = cv;
+        return cv;
+      }
+      case UnknownOrigin::Kind::MergePhi:
+      case UnknownOrigin::Kind::EffectResult:
+      case UnknownOrigin::Kind::CallResult:
+      case UnknownOrigin::Kind::CallClobberReg:
+      case UnknownOrigin::Kind::OpaqueInsnClobberReg:
+        throw std::runtime_error("eval_lift: unbound SSA Unknown ValueId " + std::to_string(id) +
+                                 " (kind=" + std::to_string(static_cast<unsigned>(orig.kind)) +
+                                 ", node=" + std::to_string(orig.node_id) + ")");
+    }
+    throw std::runtime_error("eval_lift: invalid UnknownOrigin kind");
+  }
+
+  // Emits `id` at `ir`'s current insertion point, caching pure `Op` nodes in `local_cache`
+  // (per-block / per-node dominance scope so hash-consed `ValueGraph` ops never violate SSA dominance).
+  llvm::Value* emit_value(ValueId id, llvm::IRBuilder<>& ir, std::unordered_map<ValueId, llvm::Value*>& local_cache,
+                          bool materialize_if_const_stack = false) {
+    if (id == 0) {
+      return llvm::ConstantInt::get(iptr_ty_, 0);
+    }
+    const ValueGraph::Node& n = graph_.node(id);
+    if (n.kind == ValueGraph::Kind::Constant) {
+      if (materialize_if_const_stack && env_.opts().fresh_stack && n.bits == ptr_bits_ &&
+          env_.is_local_stack_va(n.imm)) {
+        return emit_stack_va_ir(n.imm, n.bits, ir);
+      }
+      return llvm::ConstantInt::get(llvm::Type::getIntNTy(*ctx_, n.bits), n.imm);
+    }
+    if (n.kind == ValueGraph::Kind::Unknown) {
+      return resolve_unknown(id);
+    }
+    if (auto lit = local_cache.find(id); lit != local_cache.end()) {
+      return lit->second;
+    }
+
+    llvm::Value* res = nullptr;
+    if (n.opcode == ValueGraph::kSelect) {
+      const ValueId cond_id = static_cast<ValueId>(n.imm);
+      llvm::Value* cv = emit_value(cond_id, ir, local_cache);
+      llvm::Value* i1_c = ir.CreateICmpNE(cv, llvm::ConstantInt::get(cv->getType(), 0));
+      llvm::Value* tv = coerce_pcode_int(ir, emit_value(n.a, ir, local_cache), n.bits);
+      llvm::Value* fv = coerce_pcode_int(ir, emit_value(n.b, ir, local_cache), n.bits);
+      res = ir.CreateSelect(i1_c, tv, fv);
+    } else if (n.opcode == ValueGraph::kImageLoad) {
+      llvm::Value* av = coerce_pcode_int(ir, emit_value(n.a, ir, local_cache), ptr_bits_);
+      llvm::Value* ptr = ir.CreateIntToPtr(av, llvm::PointerType::get(*ctx_, kTargetAS));
+      res = ir.CreateAlignedLoad(llvm::Type::getIntNTy(*ctx_, n.bits), ptr, llvm::Align(1));
+    } else {
+      llvm::SmallVector<llvm::Value*, 2> inps;
+      if (n.a != 0) inps.push_back(emit_value(n.a, ir, local_cache));
+      if (n.b != 0) inps.push_back(emit_value(n.b, ir, local_cache));
+      const uint32_t out_bytes = std::max<uint32_t>(1u, (n.bits + 7u) / 8u);
+      res = lower_pure_pcode_op(ir, *mod_, n.opcode, inps, out_bytes, n.imm);
+      if (!res) {
+        std::ostringstream oss;
+        oss << "eval_lift: lower_pure_pcode_op failed for opcode " << SleighEngine::opcode_name(n.opcode) << " ("
+            << n.opcode << "), bits=" << n.bits;
+        throw std::runtime_error(oss.str());
+      }
+      if (res->getType()->getIntegerBitWidth() != n.bits) {
+        res = coerce_pcode_int(ir, res, n.bits);
+      }
+    }
+    local_cache.emplace(id, res);
+    return res;
+  }
+
+  llvm::Value* emit_mem_ptr(ValueId addr_id, uint32_t sz, llvm::IRBuilder<>& ir,
+                            std::unordered_map<ValueId, llvm::Value*>& local_cache, bool* out_is_elided_stack_store) {
+    if (out_is_elided_stack_store) *out_is_elided_stack_store = false;
+    std::optional<VA> cva = graph_.constant_of(addr_id);
+    if (!cva && walk_.stack_base_val() != 0 && env_.opts().fresh_stack) {
+      cva = try_extract_stack_base_va(graph_, addr_id, walk_.stack_base_val(), env_.opts().stack_base,
+                                      env_.stack_arena_end(), ptr_bits_);
+    }
+    if (cva) {
+      const VA va = *cva;
+      const VA teb = env_.opts().teb_base;
+      if (teb != 0 && va >= teb && (va - teb) <= 0x2000ULL && sz <= 0x2000ULL - (va - teb)) {
+        const unsigned seg_as = (arch_ == Arch::X86_64) ? kX64GsAS : kX86FsAS;
+        return ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty_, va - teb), llvm::PointerType::get(*ctx_, seg_as));
+      }
+      if (env_.is_caller_stack_va(va, sz)) {
+        return emit_caller_stack_slot_ptr(ir, *mod_, arch_, va - env_.opts().stack_top, get_entry_aora_base());
+      }
+      const int aidx = env_.find_arena_index(va, sz);
+      if (aidx >= 0) {
+        if (aidx == env_.stack_alloca_idx() && !stack_has_any_load_or_escape_) {
+          if (out_is_elided_stack_store) *out_is_elided_stack_store = true;
+          return nullptr;
+        }
+        if (arena_allocas_[static_cast<size_t>(aidx)]) {
+          const uint64_t off = va - env_.arenas()[static_cast<size_t>(aidx)].base_va;
+          return ir.CreateInBoundsGEP(i8_ty_, arena_allocas_[static_cast<size_t>(aidx)], ir.getInt64(off));
+        }
+      }
+      return ir.CreateIntToPtr(llvm::ConstantInt::get(iptr_ty_, va), llvm::PointerType::get(*ctx_, kTargetAS));
+    }
+    llvm::Value* av = coerce_pcode_int(ir, emit_value(addr_id, ir, local_cache), ptr_bits_);
+    return ir.CreateIntToPtr(av, llvm::PointerType::get(*ctx_, kTargetAS));
+  }
+
+  void stamp_va_if_needed(llvm::BasicBlock* bb, VA va) {
+    if (!bb || va == 0) return;
+    for (llvm::Instruction& I : *bb) {
+      if (llvm::isa<llvm::PHINode>(&I)) continue;
+      if (!I.getMetadata(va_md_kind_)) {
+        I.setMetadata(va_md_kind_, llvm::MDNode::get(*ctx_, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                                                                llvm::Type::getInt64Ty(*ctx_), va))));
+      }
+      return;
+    }
+  }
+
+  void emit_open_jump_indirect(const WalkOpenIndirect& site, llvm::BasicBlock* bb, llvm::IRBuilder<>& ir,
+                               std::unordered_map<ValueId, llvm::Value*>& local_cache) {
+    llvm::Value* tgt_v = coerce_pcode_int(ir, emit_value(site.target_val, ir, local_cache), ptr_bits_);
+    const std::string bname = bb->getName().str();
+    site_id_to_bname_[site.site_id] = bname;
+    site_id_to_ssa_[site.site_id] = format_ssa_operand(tgt_v);
+    site_id_to_preview_[site.site_id] = format_expr_preview(tgt_v);
+
+    auto jfn = intrinsics::get_or_insert_jump_indirect(*mod_, ptr_bits_);
+    llvm::Value* args[3] = {tgt_v, llvm::ConstantInt::get(iptr_ty_, site.insn_va), ir.getInt64(site.site_id)};
+    llvm::CallInst* call = nullptr;
+    if (attach_site_bundles_) {
+      const uint32_t ret_off = env_.layout().ret_off();
+      const uint32_t sp_off = env_.layout().sp_off();
+      const bool ret_is_stk = site.meta_snapshot.reg_stack_ptr.contains(ret_off);
+      const bool sp_is_stk = site.meta_snapshot.reg_stack_ptr.contains(sp_off);
+      llvm::Value* ret_v = coerce_pcode_int(ir, emit_value(site.ret_reg_val, ir, local_cache, ret_is_stk), ptr_bits_);
+      llvm::Value* rsp_v = coerce_pcode_int(ir, emit_value(site.rsp_val, ir, local_cache, sp_is_stk), ptr_bits_);
+      llvm::OperandBundleDef bundles[2] = {
+          llvm::OperandBundleDef(std::string(intrinsics::kBundleSiteRet), ret_v),
+          llvm::OperandBundleDef(std::string(intrinsics::kBundleSiteRsp), rsp_v),
+      };
+      call = ir.CreateCall(jfn, args, llvm::ArrayRef<llvm::OperandBundleDef>(bundles));
+    } else {
+      call = ir.CreateCall(jfn, args);
+    }
+    call->setMetadata(intrinsics::kMdSite, llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, bname)));
+    emit_trap_intrinsic(ir, *mod_);
+  }
+
+  void emit_node_effects(const WalkNode& n, llvm::IRBuilder<>& ir,
+                         std::unordered_map<ValueId, llvm::Value*>& local_cache) {
+    for (const EvalEffect& eff : n.effects) {
+      switch (eff.kind) {
+        case EvalEffect::Kind::Load: {
+          llvm::Value* ptr = emit_mem_ptr(eff.addr, eff.size, ir, local_cache, nullptr);
+          llvm::Value* lv = ir.CreateAlignedLoad(llvm::Type::getIntNTy(*ctx_, eff.size * 8u), ptr, llvm::Align(1));
+          if (eff.result != 0) global_emitted_[eff.result] = lv;
+          break;
+        }
+        case EvalEffect::Kind::Store: {
+          bool elided = false;
+          llvm::Value* ptr = emit_mem_ptr(eff.addr, eff.size, ir, local_cache, &elided);
+          if (elided || !ptr) break;
+          llvm::Value* vv =
+              coerce_pcode_int(ir, emit_value(eff.value, ir, local_cache, eff.val_is_stack_ptr), eff.size * 8u);
+          ir.CreateAlignedStore(vv, ptr, llvm::Align(1));
+          break;
+        }
+        case EvalEffect::Kind::AtomicRmw: {
+          llvm::Value* ptr = emit_mem_ptr(eff.addr, eff.size, ir, local_cache, nullptr);
+          llvm::Value* rv =
+              coerce_pcode_int(ir, emit_value(eff.rhs, ir, local_cache, eff.val_is_stack_ptr), eff.size * 8u);
+          llvm::Value* old_v =
+              ir.CreateAtomicRMW(eff.rmw_op, ptr, rv, llvm::Align(1), llvm::AtomicOrdering::SequentiallyConsistent);
+          if (eff.result != 0) global_emitted_[eff.result] = old_v;
+          break;
+        }
+        case EvalEffect::Kind::AtomicCmpXchg: {
+          llvm::Value* ptr = emit_mem_ptr(eff.addr, eff.size, ir, local_cache, nullptr);
+          llvm::Value* ev = coerce_pcode_int(ir, emit_value(eff.expected, ir, local_cache), eff.size * 8u);
+          llvm::Value* dv =
+              coerce_pcode_int(ir, emit_value(eff.desired, ir, local_cache, eff.val_is_stack_ptr), eff.size * 8u);
+          auto* cx = ir.CreateAtomicCmpXchg(ptr, ev, dv, llvm::Align(1), llvm::AtomicOrdering::SequentiallyConsistent,
+                                            llvm::AtomicOrdering::SequentiallyConsistent);
+          llvm::Value* old_v = ir.CreateExtractValue(cx, 0);
+          if (eff.result != 0) global_emitted_[eff.result] = old_v;
+          break;
+        }
+        case EvalEffect::Kind::Fence:
+          ir.CreateFence(eff.fence_ordering);
+          break;
+        case EvalEffect::Kind::Cpuid: {
+          llvm::Value* eax_in = emit_value(eff.value, ir, local_cache);
+          llvm::Value* ecx_in = emit_value(eff.rhs, ir, local_cache);
+          llvm::Value* tup = emit_x86_cpuid_intrinsic(ir, *mod_, eax_in, ecx_in);
+          for (uint32_t sub = 0; sub < 4 && sub < eff.extra_results.size(); ++sub) {
+            if (eff.extra_results[sub] != 0) {
+              global_emitted_[eff.extra_results[sub]] = ir.CreateExtractValue(tup, sub);
+            }
+          }
+          break;
+        }
+        case EvalEffect::Kind::Rdtsc: {
+          llvm::Value* tsc = emit_x86_rdtsc_intrinsic(ir, *mod_);
+          if (eff.extra_results.size() >= 1 && eff.extra_results[0] != 0) {
+            global_emitted_[eff.extra_results[0]] = ir.CreateTrunc(tsc, llvm::Type::getInt32Ty(*ctx_));
+          }
+          if (eff.extra_results.size() >= 2 && eff.extra_results[1] != 0) {
+            global_emitted_[eff.extra_results[1]] =
+                ir.CreateTrunc(ir.CreateLShr(tsc, ir.getInt64(32)), llvm::Type::getInt32Ty(*ctx_));
+          }
+          break;
+        }
+        case EvalEffect::Kind::Rdtscp: {
+          llvm::Value* tup = emit_x86_rdtscp_intrinsic(ir, *mod_);
+          for (uint32_t sub = 0; sub < 3 && sub < eff.extra_results.size(); ++sub) {
+            if (eff.extra_results[sub] != 0) {
+              global_emitted_[eff.extra_results[sub]] = ir.CreateExtractValue(tup, sub);
+            }
+          }
+          break;
+        }
+        case EvalEffect::Kind::SysInsn: {
+          emit_x86_sys_insn_intrinsic(ir, *mod_, arch_, eff.insn_va);
+          for (const auto& cr : eff.clobbered_regs) {
+            if (cr.value == 0) continue;
+            auto cfn = intrinsics::get_or_insert_clobber_reg(*mod_, cr.size * 8u);
+            global_emitted_[cr.value] = ir.CreateCall(cfn, {ir.getInt32(cr.reg_off), ir.getInt64(cr.clobber_site_id)});
+          }
+          break;
+        }
+        case EvalEffect::Kind::PureUserop: {
+          llvm::SmallVector<llvm::Value*, 4> uargs;
+          for (ValueId a : eff.args)
+            uargs.push_back(emit_value(a, ir, local_cache));
+          llvm::Value* res = try_lower_pure_pcode_userop(ir, eff.userop_name, uargs, eff.size);
+          if (!res) {
+            llvm::SmallVector<llvm::Type*, 4> atys;
+            for (llvm::Value* v : uargs)
+              atys.push_back(v->getType());
+            llvm::Type* rty = llvm::Type::getIntNTy(*ctx_, eff.size * 8u);
+            auto ufn = intrinsics::get_or_insert_x86_userop(*mod_, eff.userop_name, rty, atys);
+            res = ir.CreateCall(ufn, uargs);
+          }
+          if (eff.result != 0) global_emitted_[eff.result] = res;
+          break;
+        }
+        case EvalEffect::Kind::OpaqueUserop: {
+          llvm::SmallVector<llvm::Value*, 4> uargs;
+          llvm::SmallVector<llvm::Type*, 4> atys;
+          for (ValueId a : eff.args) {
+            llvm::Value* v = emit_value(a, ir, local_cache);
+            uargs.push_back(v);
+            atys.push_back(v->getType());
+          }
+          llvm::Type* rty = (eff.size > 0) ? static_cast<llvm::Type*>(llvm::Type::getIntNTy(*ctx_, eff.size * 8u))
+                                           : static_cast<llvm::Type*>(llvm::Type::getVoidTy(*ctx_));
+          auto ufn = intrinsics::get_or_insert_x86_userop(*mod_, eff.userop_name, rty, atys);
+          llvm::CallInst* uc = ir.CreateCall(ufn, uargs);
+          if (eff.result != 0 && eff.size > 0) global_emitted_[eff.result] = uc;
+          for (const auto& cr : eff.clobbered_regs) {
+            if (cr.value == 0) continue;
+            auto cfn = intrinsics::get_or_insert_clobber_reg(*mod_, cr.size * 8u);
+            global_emitted_[cr.value] = ir.CreateCall(cfn, {ir.getInt32(cr.reg_off), ir.getInt64(cr.clobber_site_id)});
+          }
+          break;
+        }
+        case EvalEffect::Kind::DivRem: {
+          llvm::Value* av = coerce_pcode_int(ir, emit_value(eff.value, ir, local_cache), eff.size * 8u);
+          llvm::Value* bv = coerce_pcode_int(ir, emit_value(eff.rhs, ir, local_cache), eff.size * 8u);
+          llvm::SmallVector<llvm::BasicBlock*, 4> created;
+          llvm::Value* dv = lower_pure_pcode_op(ir, *mod_, eff.opcode, {av, bv}, eff.size, 0, &created);
+          if (!dv) {
+            throw std::runtime_error("eval_lift: lower_pure_pcode_op failed for DivRem");
+          }
+          if (eff.result != 0) global_emitted_[eff.result] = dv;
+          break;
+        }
+        case EvalEffect::Kind::TrapUnless: {
+          llvm::Value* cv = emit_value(eff.value, ir, local_cache);
+          llvm::Value* ok = ir.CreateICmpNE(cv, llvm::ConstantInt::get(cv->getType(), 0));
+          llvm::BasicBlock* trap_bb = llvm::BasicBlock::Create(*ctx_, "div_trap", fn_);
+          llvm::BasicBlock* cont_bb = llvm::BasicBlock::Create(*ctx_, "div_ok", fn_);
+          ir.CreateCondBr(ok, cont_bb, trap_bb);
+          llvm::IRBuilder<> tb(trap_bb);
+          emit_trap_intrinsic(tb, *mod_);
+          ir.SetInsertPoint(cont_bb);
+          break;
+        }
+      }
+    }
+  }
+
+  void emit_node_call(const WalkNode& n, llvm::IRBuilder<>& ir,
+                      std::unordered_map<ValueId, llvm::Value*>& local_cache) {
+    if (!n.call) return;
+    const WalkCall& wc = *n.call;
+    llvm::Type* ret_ty = resolve_call_ret_ty(arch_, wc.ret_bits, *ctx_, iptr_ty_);
+
+    std::vector<llvm::Value*> args;
+    args.reserve(wc.arguments.size());
+    std::vector<llvm::Type*> arg_tys;
+    arg_tys.reserve(wc.arguments.size());
+    for (size_t a = 0; a < wc.arguments.size(); ++a) {
+      const bool is_stk = (a < wc.arg_is_stack_ptr.size() && wc.arg_is_stack_ptr[a]);
+      llvm::Value* av = coerce_pcode_int(ir, emit_value(wc.arguments[a], ir, local_cache, is_stk), ptr_bits_);
+      args.push_back(av);
+      arg_tys.push_back(iptr_ty_);
+    }
+
+    auto* fty = llvm::FunctionType::get(ret_ty, arg_tys, false);
+    llvm::CallInst* ci = nullptr;
+    llvm::Value* ind_target_v = nullptr;
+    if (!wc.is_indirect) {
+      llvm::Function* existing = mod_->getFunction(wc.symbol);
+      if (existing && existing->getFunctionType() == fty) {
+        ci = ir.CreateCall(existing, args);
+      } else if (existing) {
+        ci = ir.CreateCall(fty, existing, args);
+      } else {
+        auto ext_fn = mod_->getOrInsertFunction(wc.symbol, fty);
+        if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee())) {
+          if (arch_ == Arch::X86 && wc.llvm_cc != llvm::CallingConv::C) {
+            fdecl->setCallingConv(wc.llvm_cc);
+            if (wc.llvm_cc == llvm::CallingConv::X86_FastCall) {
+              const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(args.size(), 2));
+              for (unsigned ai = 0; ai < reg_n; ++ai)
+                fdecl->addParamAttr(ai, llvm::Attribute::InReg);
+            }
+          }
+          if (!wc.returns) fdecl->setDoesNotReturn();
+        }
+        ci = ir.CreateCall(ext_fn, args);
+      }
+    } else {
+      ind_target_v = coerce_pcode_int(ir, emit_value(wc.target_val, ir, local_cache), ptr_bits_);
+      llvm::Value* fn_ptr = ir.CreateIntToPtr(ind_target_v, llvm::PointerType::get(*ctx_, 0));
+      if (wc.is_tail_sentinel && attach_site_bundles_ && n.term.open_site) {
+        const uint32_t sp_off = env_.layout().sp_off();
+        const bool sp_is_stk = n.term.open_site->meta_snapshot.reg_stack_ptr.contains(sp_off);
+        llvm::Value* rsp_v =
+            coerce_pcode_int(ir, emit_value(n.term.open_site->rsp_val, ir, local_cache, sp_is_stk), ptr_bits_);
+        llvm::OperandBundleDef bundle(std::string(intrinsics::kBundleSiteRsp), rsp_v);
+        ci = ir.CreateCall(fty, fn_ptr, args, {bundle});
+      } else {
+        ci = ir.CreateCall(fty, fn_ptr, args);
+      }
+    }
+
+    if (arch_ == Arch::X86 && wc.llvm_cc != llvm::CallingConv::C) {
+      ci->setCallingConv(wc.llvm_cc);
+      if (wc.llvm_cc == llvm::CallingConv::X86_FastCall) {
+        const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(args.size(), 2));
+        for (unsigned ai = 0; ai < reg_n; ++ai)
+          ci->addParamAttr(ai, llvm::Attribute::InReg);
+      }
+    } else if (!wc.is_indirect) {
+      if (auto* fdecl = ci->getCalledFunction(); fdecl && fdecl->getCallingConv() != llvm::CallingConv::C) {
+        ci->setCallingConv(fdecl->getCallingConv());
+        if (fdecl->getCallingConv() == llvm::CallingConv::X86_FastCall) {
+          const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(args.size(), 2));
+          for (unsigned ai = 0; ai < reg_n; ++ai)
+            ci->addParamAttr(ai, llvm::Attribute::InReg);
+        }
+      }
+    }
+    if (!wc.returns) {
+      ci->setDoesNotReturn();
+    }
+    if (wc.sp_at_call != 0) {
+      ci->setMetadata(intrinsics::kMdCallSp,
+                      llvm::MDNode::get(*ctx_, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                                                   llvm::Type::getInt64Ty(*ctx_), wc.sp_at_call))));
+    }
+    if (wc.is_tail_sentinel && wc.tail_site_id != 0) {
+      const std::string bname = ir.GetInsertBlock()->getName().str();
+      ci->setMetadata(intrinsics::kMdSite, llvm::MDNode::get(*ctx_, llvm::MDString::get(*ctx_, bname)));
+      site_id_to_bname_[wc.tail_site_id] = bname;
+      site_id_to_ssa_[wc.tail_site_id] = format_ssa_operand(ind_target_v);
+      site_id_to_preview_[wc.tail_site_id] = format_expr_preview(ind_target_v);
+    }
+
+    if (!wc.returns) return;
+
+    // Emit arena clobber ranges.
+    if (!wc.clobber_ranges.empty()) {
+      auto cr_fn = intrinsics::get_or_insert_clobber_range(*mod_);
+      const auto& arenas = env_.arenas();
+      for (const auto& [lo, hi] : wc.clobber_ranges) {
+        if (lo >= hi) continue;
+        const uint64_t len = hi - lo;
+        const int aidx = env_.find_arena_index(lo, 1);
+        if (aidx >= 0 && arena_allocas_[static_cast<size_t>(aidx)]) {
+          const auto& ar = arenas[static_cast<size_t>(aidx)];
+          const uint64_t a_hi = (UINT64_MAX - ar.base_va < ar.size) ? UINT64_MAX : (ar.base_va + ar.size);
+          const uint64_t clamped_len = std::min<uint64_t>(len, a_hi - lo);
+          if (clamped_len > 0) {
+            llvm::Value* gep =
+                ir.CreateInBoundsGEP(i8_ty_, arena_allocas_[static_cast<size_t>(aidx)], ir.getInt64(lo - ar.base_va));
+            ir.CreateCall(cr_fn, {gep, ir.getInt64(clamped_len)});
+          }
+        }
+      }
+    }
+
+    // Emit post-call register clobbers.
+    for (const auto& cr : wc.clobbered_regs) {
+      if (cr.value == 0) continue;
+      auto cfn = intrinsics::get_or_insert_clobber_reg(*mod_, cr.size * 8u);
+      global_emitted_[cr.value] = ir.CreateCall(cfn, {ir.getInt32(cr.reg_off), ir.getInt64(cr.clobber_site_id)});
+    }
+
+    // Bind call return value(s) (`EAX` / `RAX`, plus `EDX` for x86 64-bit returns).
+    if (arch_ == Arch::X86 && ci->getType()->isIntegerTy(64)) {
+      if (wc.result_lo != 0) global_emitted_[wc.result_lo] = ir.CreateTrunc(ci, iptr_ty_);
+      if (wc.result_hi != 0) {
+        global_emitted_[wc.result_hi] = ir.CreateTrunc(ir.CreateLShr(ci, ir.getInt64(32)), iptr_ty_);
+      }
+    } else if (wc.result_lo != 0) {
+      global_emitted_[wc.result_lo] = coerce_pcode_int(ir, ci, ptr_bits_);
+    }
+  }
+
+  void emit_all_nodes() {
+    const auto& nodes = walk_.nodes();
+    for (uint32_t nid : rpo_) {
+      const WalkNode& n = nodes[nid];
+      llvm::BasicBlock* entry_bb = node_entry_bb_.at(nid);
+      llvm::IRBuilder<> ir(entry_bb);
+      if (walk_.is_pending(nid)) {
+        node_tail_bb_[nid] = entry_bb;
+        auto ufn = intrinsics::get_or_insert_unexplored(*mod_, ptr_bits_);
+        auto* uc = ir.CreateCall(ufn, {llvm::ConstantInt::get(iptr_ty_, n.addr)});
+        uc->setDoesNotReturn();
+        ir.CreateUnreachable();
+        stamp_va_if_needed(entry_bb, n.addr);
+        continue;
+      }
+      std::unordered_map<ValueId, llvm::Value*> local_cache;
+
+      emit_node_effects(n, ir, local_cache);
+      emit_node_call(n, ir, local_cache);
+
+      llvm::BasicBlock* tail_bb = ir.GetInsertBlock();
+      node_tail_bb_[nid] = tail_bb;
+
+      // Helper to resolve a terminator target BB, inserting a tiny edge trampoline whenever:
+      // 1. Multiple terminator edges from `tail_bb` share the same `dst_id` (multi-edge PHI safety), OR
+      // 2. `tail_bb` has >1 outgoing edges AND the incoming edge's `merge_values` contain `kImageLoad`
+      //    (so guarded table loads never execute speculatively before the branch guard!).
+      std::unordered_set<uint32_t> seen_dsts_from_tail;
+      auto add_edge = [&](uint32_t edge_tag, bool exact_tag, uint32_t dst_id,
+                          bool multi_succ_term) -> llvm::BasicBlock* {
+        llvm::BasicBlock* dst_bb = node_entry_bb_.at(dst_id);
+        bool need_trampoline = !seen_dsts_from_tail.insert(dst_id).second;
+        if (!need_trampoline && multi_succ_term && !nodes[dst_id].merges.empty()) {
+          for (const WalkIncoming& inc : nodes[dst_id].incoming) {
+            if (inc.from_node != nid) continue;
+            if (exact_tag && inc.edge_tag != edge_tag) continue;
+            for (ValueId mv : inc.merge_values) {
+              if (value_dag_contains_opcode(graph_, mv, ValueGraph::kImageLoad, 0)) {
+                need_trampoline = true;
+                break;
+              }
+            }
+            if (need_trampoline) break;
+          }
+        }
+        if (need_trampoline) {
+          llvm::BasicBlock* edge_bb = llvm::BasicBlock::Create(
+              *ctx_, tail_bb->getName().str() + ".e" + std::to_string(edge_tag) + "_" + std::to_string(dst_id), fn_);
+          llvm::IRBuilder<> eb(edge_bb);
+          eb.CreateBr(dst_bb);
+          lifted_edges_.push_back(LiftedEdge{nid, edge_tag, exact_tag, dst_id, edge_bb});
+          return edge_bb;
+        }
+        lifted_edges_.push_back(LiftedEdge{nid, edge_tag, exact_tag, dst_id, tail_bb});
+        return dst_bb;
+      };
+
+      switch (n.term.kind) {
+        case WalkTerminator::Kind::Branch: {
+          llvm::BasicBlock* dst_bb = add_edge(/*edge_tag=*/0, /*exact_tag=*/false, n.term.target, false);
+          ir.CreateBr(dst_bb);
+          break;
+        }
+        case WalkTerminator::Kind::CondBranch: {
+          llvm::Value* cv = emit_value(n.term.cond, ir, local_cache);
+          llvm::Value* cond_i1 = ir.CreateICmpNE(cv, llvm::ConstantInt::get(cv->getType(), 0));
+          llvm::BasicBlock* t_bb = add_edge(/*edge_tag=*/1, /*exact_tag=*/true, n.term.true_target, true);
+          llvm::BasicBlock* f_bb = add_edge(/*edge_tag=*/2, /*exact_tag=*/true, n.term.false_target, true);
+          ir.CreateCondBr(cond_i1, t_bb, f_bb);
+          break;
+        }
+        case WalkTerminator::Kind::Switch: {
+          llvm::Value* sw_v = coerce_pcode_int(ir, emit_value(n.term.switch_val, ir, local_cache), ptr_bits_);
+          llvm::BasicBlock* def_bb = nullptr;
+          if (n.term.open_site) {
+            def_bb = llvm::BasicBlock::Create(*ctx_, tail_bb->getName().str() + ".fswdef", fn_);
+            llvm::IRBuilder<> dfb(def_bb);
+            std::unordered_map<ValueId, llvm::Value*> def_cache;
+            emit_open_jump_indirect(*n.term.open_site, def_bb, dfb, def_cache);
+            stamp_va_if_needed(def_bb, n.term.open_site->insn_va ? n.term.open_site->insn_va : n.addr);
+          } else {
+            def_bb = llvm::BasicBlock::Create(*ctx_, tail_bb->getName().str() + ".swdef", fn_);
+            llvm::IRBuilder<> dfb(def_bb);
+            if (n.term.exhaustive_switch) {
+              dfb.CreateUnreachable();
+            } else {
+              emit_trap_intrinsic(dfb, *mod_);
+            }
+          }
+          llvm::SwitchInst* sw = ir.CreateSwitch(sw_v, def_bb, static_cast<unsigned>(n.term.cases.size()));
+          for (size_t ci = 0; ci < n.term.cases.size(); ++ci) {
+            const WalkSwitchCase& sc = n.term.cases[ci];
+            llvm::BasicBlock* cbb =
+                add_edge(/*edge_tag=*/static_cast<uint32_t>(ci + 1), /*exact_tag=*/false, sc.target_node, true);
+            sw->addCase(llvm::ConstantInt::get(iptr_ty_, sc.value), cbb);
+          }
+          break;
+        }
+        case WalkTerminator::Kind::Return: {
+          llvm::Value* rv = coerce_pcode_int(
+              ir, emit_value(n.term.return_value, ir, local_cache, n.term.return_is_stack_ptr), ptr_bits_);
+          ir.CreateRet(rv);
+          break;
+        }
+        case WalkTerminator::Kind::OpenIndirect: {
+          if (n.term.open_site) {
+            emit_open_jump_indirect(*n.term.open_site, tail_bb, ir, local_cache);
+          } else {
+            emit_trap_intrinsic(ir, *mod_);
+          }
+          break;
+        }
+        case WalkTerminator::Kind::NoReturnCall:
+          ir.CreateUnreachable();
+          break;
+        case WalkTerminator::Kind::Trap:
+          emit_trap_intrinsic(ir, *mod_);
+          break;
+        case WalkTerminator::Kind::FastFail: {
+          llvm::Value* cv = emit_value(n.term.fastfail_code, ir, local_cache);
+          emit_fastfail_intrinsic(ir, *mod_, arch_, cv);
+          break;
+        }
+        case WalkTerminator::Kind::Unexplored:
+        case WalkTerminator::Kind::None: {
+          const VA uva = n.term.unexplored_va ? n.term.unexplored_va : n.addr;
+          auto ufn = intrinsics::get_or_insert_unexplored(*mod_, ptr_bits_);
+          auto* uc = ir.CreateCall(ufn, {llvm::ConstantInt::get(iptr_ty_, uva)});
+          uc->setDoesNotReturn();
+          ir.CreateUnreachable();
+          break;
+        }
+      }
+
+      stamp_va_if_needed(entry_bb, n.addr);
+    }
+  }
+
+  void wire_phis() {
+    const auto& nodes = walk_.nodes();
+    // Group lifted edges by destination node.
+    std::unordered_map<uint32_t, std::vector<LiftedEdge>> edges_by_dst;
+    for (const LiftedEdge& e : lifted_edges_) {
+      edges_by_dst[e.dst_id].push_back(e);
+    }
+
+    // Per-pred_bb local cache so multiple PHIs emitted on the same predecessor share common sub-expressions.
+    std::unordered_map<llvm::BasicBlock*, std::unordered_map<ValueId, llvm::Value*>> pred_caches;
+
+    // Wire `MergePhi`s first, then wire any `WayPhi`s (including any lazily materialized during PHI emission).
+    for (uint32_t nid : rpo_) {
+      const WalkNode& n = nodes[nid];
+      auto phis_it = node_merge_phis_.find(nid);
+      const bool has_merges = (phis_it != node_merge_phis_.end() && !phis_it->second.empty());
+      if (!has_merges) continue;
+
+      const auto& dst_edges = edges_by_dst[nid];
+      std::vector<uint8_t> used_inc(n.incoming.size(), 0);
+
+      for (const LiftedEdge& e : dst_edges) {
+        const WalkIncoming* matched = nullptr;
+        if (e.exact_tag) {
+          for (size_t i = 0; i < n.incoming.size(); ++i) {
+            if (!used_inc[i] && n.incoming[i].from_node == e.pred_id && n.incoming[i].edge_tag == e.edge_tag) {
+              used_inc[i] = 1;
+              matched = &n.incoming[i];
+              break;
+            }
+          }
+        }
+        if (!matched) {
+          for (size_t i = 0; i < n.incoming.size(); ++i) {
+            if (!used_inc[i] && n.incoming[i].from_node == e.pred_id) {
+              used_inc[i] = 1;
+              matched = &n.incoming[i];
+              break;
+            }
+          }
+        }
+        if (!matched) {
+          for (size_t i = 0; i < n.incoming.size(); ++i) {
+            if (n.incoming[i].from_node == e.pred_id) {
+              matched = &n.incoming[i];
+              break;
+            }
+          }
+        }
+        if (!matched) {
+          throw std::runtime_error("eval_lift: missing WalkIncoming for CFG edge " + std::to_string(e.pred_id) +
+                                   " -> " + std::to_string(nid));
+        }
+
+        llvm::Instruction* pred_term = e.pred_bb->getTerminator();
+        llvm::IRBuilder<> eb(pred_term);
+        auto& pcache = pred_caches[e.pred_bb];
+
+        const auto& phis = phis_it->second;
+        for (size_t mi = 0; mi < phis.size(); ++mi) {
+          const unsigned mbits = phis[mi]->getType()->getIntegerBitWidth();
+          const ValueId mv = (mi < matched->merge_values.size()) ? matched->merge_values[mi] : 0;
+          const bool is_stk = (mi < matched->merge_is_stack_ptr.size()) && matched->merge_is_stack_ptr[mi];
+          llvm::Value* in_v = coerce_pcode_int(eb, emit_value(mv, eb, pcache, is_stk), mbits);
+          phis[mi]->addIncoming(in_v, e.pred_bb);
+        }
+      }
+    }
+
+    for (uint32_t nid : rpo_) {
+      auto way_it = node_way_phi_.find(nid);
+      if (way_it == node_way_phi_.end() || !way_it->second) continue;
+      const WalkNode& n = nodes[nid];
+      const auto& dst_edges = edges_by_dst[nid];
+      std::vector<uint8_t> used_inc(n.incoming.size(), 0);
+      for (const LiftedEdge& e : dst_edges) {
+        const WalkIncoming* matched = nullptr;
+        if (e.exact_tag) {
+          for (size_t i = 0; i < n.incoming.size(); ++i) {
+            if (!used_inc[i] && n.incoming[i].from_node == e.pred_id && n.incoming[i].edge_tag == e.edge_tag) {
+              used_inc[i] = 1;
+              matched = &n.incoming[i];
+              break;
+            }
+          }
+        }
+        if (!matched) {
+          for (size_t i = 0; i < n.incoming.size(); ++i) {
+            if (!used_inc[i] && n.incoming[i].from_node == e.pred_id) {
+              used_inc[i] = 1;
+              matched = &n.incoming[i];
+              break;
+            }
+          }
+        }
+        if (!matched) {
+          for (size_t i = 0; i < n.incoming.size(); ++i) {
+            if (n.incoming[i].from_node == e.pred_id) {
+              matched = &n.incoming[i];
+              break;
+            }
+          }
+        }
+        if (!matched) {
+          throw std::runtime_error("eval_lift: missing WalkIncoming for WayPhi edge " + std::to_string(e.pred_id) +
+                                   " -> " + std::to_string(nid));
+        }
+        way_it->second->addIncoming(llvm::ConstantInt::get(i8_ty_, matched->way_value), e.pred_bb);
+      }
+    }
+  }
+
+  void finalize_module_metadata() {
+    if (!env_.auto_bound_syms().empty()) {
+      auto* nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdExternSyms);
+      nmd->clearOperands();
+      auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+      for (const auto& [sym, va] : env_.auto_bound_syms()) {
+        llvm::Metadata* ops[2] = {llvm::MDString::get(*ctx_, sym),
+                                  llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, va))};
+        nmd->addOperand(llvm::MDNode::get(*ctx_, ops));
+      }
+    }
+    if (auto* unexp = mod_->getFunction(intrinsics::kUnexplored); unexp && unexp->use_empty()) {
+      unexp->eraseFromParent();
+    }
+    if (auto* jfn = mod_->getFunction(intrinsics::kJumpIndirect); jfn && jfn->use_empty()) {
+      jfn->eraseFromParent();
+    }
+  }
+
+  const EvalWalk& walk_;
+  const EvalWalkEnv& env_;
+  const ValueGraph& graph_;
+  Arch arch_ = Arch::X86_64;
+  uint32_t ptr_bytes_ = 8;
+  uint32_t ptr_bits_ = 64;
+  std::string func_name_;
+  bool attach_site_bundles_ = true;
+
+  std::vector<uint32_t> rpo_;
+  std::unordered_set<uint32_t> reachable_;
+  bool stack_has_any_load_or_escape_ = false;
+
+  std::unique_ptr<LiftedModule> lm_;
+  llvm::LLVMContext* ctx_ = nullptr;
+  llvm::Module* mod_ = nullptr;
+  llvm::Function* fn_ = nullptr;
+  llvm::BasicBlock* entry_bb_ = nullptr;
+  unsigned va_md_kind_ = 0;
+  llvm::IntegerType* iptr_ty_ = nullptr;
+  llvm::IntegerType* i8_ty_ = nullptr;
+
+  std::vector<llvm::AllocaInst*> arena_allocas_;
+  llvm::Value* stack_base_int_ = nullptr;
+  llvm::Value* aora_base_ = nullptr;
+  std::unordered_map<uint32_t, llvm::Value*> entry_reg_cache_;
+
+  std::unordered_map<uint32_t, llvm::BasicBlock*> node_entry_bb_;
+  std::unordered_map<uint32_t, llvm::BasicBlock*> node_tail_bb_;
+  std::unordered_map<uint32_t, std::vector<llvm::PHINode*>> node_merge_phis_;
+  std::unordered_map<uint32_t, llvm::PHINode*> node_way_phi_;
+  std::unordered_map<ValueId, llvm::Value*> global_emitted_;
+  std::vector<LiftedEdge> lifted_edges_;
+
+  std::unordered_map<uint64_t, std::string> site_id_to_bname_;
+  std::unordered_map<uint64_t, std::string> site_id_to_ssa_;
+  std::unordered_map<uint64_t, std::string> site_id_to_preview_;
+  std::unordered_map<uint32_t, std::string> node_id_to_bname_;
+};
+
+}  // namespace
+
+EvalLiftResult lift_eval_walk(const EvalWalk& walk, const std::string& func_name, bool attach_site_bundles) {
+  DirectSsaLifter lifter(walk, func_name, attach_site_bundles);
+  return lifter.lift();
+}
+
+bool strip_internal_site_bundles(llvm::Module& mod) {
+  std::vector<llvm::CallInst*> to_strip;
+  for (llvm::Function& F : mod) {
+    if (F.isDeclaration()) continue;
+    for (llvm::BasicBlock& BB : F) {
+      for (llvm::Instruction& I : BB) {
+        auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
+        if (!ci || !ci->hasOperandBundles()) continue;
+        if (ci->getOperandBundle(intrinsics::kBundleSiteRet).has_value() ||
+            ci->getOperandBundle(intrinsics::kBundleSiteRsp).has_value()) {
+          to_strip.push_back(ci);
+        }
+      }
+    }
+  }
+  if (to_strip.empty()) return false;
+
+  for (llvm::CallInst* old_ci : to_strip) {
+    llvm::SmallVector<llvm::Value*, 8> args(old_ci->args());
+    llvm::SmallVector<llvm::OperandBundleDef, 2> kept_bundles;
+    for (unsigned bi = 0; bi < old_ci->getNumOperandBundles(); ++bi) {
+      auto bu = old_ci->getOperandBundleAt(bi);
+      llvm::StringRef tag = bu.getTagName();
+      if (tag == intrinsics::kBundleSiteRet || tag == intrinsics::kBundleSiteRsp) continue;
+      kept_bundles.emplace_back(bu);
+    }
+    llvm::IRBuilder<> B(old_ci);
+    llvm::CallInst* new_ci =
+        B.CreateCall(old_ci->getFunctionType(), old_ci->getCalledOperand(), args, kept_bundles, old_ci->getName());
+    new_ci->setCallingConv(old_ci->getCallingConv());
+    new_ci->setAttributes(old_ci->getAttributes());
+    new_ci->setTailCallKind(old_ci->getTailCallKind());
+    new_ci->copyMetadata(*old_ci);
+    if (!old_ci->getType()->isVoidTy()) {
+      old_ci->replaceAllUsesWith(new_ci);
+    }
+    old_ci->eraseFromParent();
+  }
+  return true;
+}
+
+}  // namespace karyo::concolic

@@ -42,7 +42,6 @@ struct PostOptContext {
   int stack_alloca_idx = -1;
   const std::unordered_map<VA, IATImportBinding>& iat_imports;
   const std::unordered_map<VA, IATImportBinding>& synth_imports;
-  uint32_t ret_reg_coff = 0;
   std::function<std::optional<CallEffect>(VA)> classify_external_target;
   const std::unordered_map<std::string, VA>& existing_bound_syms;
 };
@@ -52,7 +51,7 @@ class ConcolicPostOptimizer {
  public:
   explicit ConcolicPostOptimizer(PostOptContext ctx);
 
-  /// Promotes `%karyo_regs` to readable SSA while keeping arena allocas anchored.
+  /// Runs lightweight `sroa,simplifycfg` on direct-SSA IR while keeping arena allocas anchored.
   PostOptResult run_regs_only();
 
   /// Runs the full 3-round SROA, arena/sub-buffer attachment, overlay folding, stack frame

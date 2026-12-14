@@ -70,15 +70,16 @@ inline constexpr llvm::StringLiteral kSymVaPrefix("__karyo_va_");
 inline constexpr llvm::StringLiteral kSymIatPrefix("__karyo_iat_");
 inline constexpr llvm::StringLiteral kSymKeepArena("__karyo_keep_arena");
 inline constexpr llvm::StringLiteral kSymKeepCloneArena("__karyo_keep_clone_arena");
-inline constexpr llvm::StringLiteral kSymKeepRet("__karyo_keep_ret");
-inline constexpr llvm::StringLiteral kSymRspProbe("__karyo_rsp_probe");
 inline constexpr llvm::StringLiteral kStackAllocaPrefix("karyo_stack");
+
+inline constexpr llvm::StringLiteral kBundleSiteRet("karyo.ret");
+inline constexpr llvm::StringLiteral kBundleSiteRsp("karyo.rsp");
 
 inline constexpr llvm::StringLiteral kMdLocalFrame("karyo.local_frame");
 inline constexpr llvm::StringLiteral kMdImageBounds("karyo.image_bounds");
 inline constexpr llvm::StringLiteral kMdExternSyms("karyo.extern_syms");
 inline constexpr llvm::StringLiteral kMdSite("karyo.site");
-inline constexpr llvm::StringLiteral kMdRspSite("karyo.rsp_site");
+inline constexpr llvm::StringLiteral kMdCallSp("karyo.call_sp");
 inline constexpr llvm::StringLiteral kMdVa("karyo.va");
 inline constexpr llvm::StringLiteral kAttrRawStateAbi("karyo.raw_state_abi");
 inline constexpr llvm::StringLiteral kAttrEntryFunc("karyo.entry_func");

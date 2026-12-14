@@ -317,9 +317,13 @@ TEST(EvalWalkTest, SequentialDiamondsLinearScaling) {
   EvalWalk walk(env);
   walk.run();
 
-  // Linear scaling (1 + 8*3 = 25 blocks) instead of 2^8 = 256 paths, with 0 merge widens.
+  // Linear scaling (1 + 8*3 = 25 blocks) instead of 2^8 = 256 paths, with 0 revisits
+  // and at most 1 concrete widen (Diamond #0 widening concrete EAX=0+1 vs 0+10 to a MergePhi).
   EXPECT_LE(walk.nodes_emitted(), 26u);
-  EXPECT_EQ(walk.merge_widens(), 0u);
+  EXPECT_LE(walk.merge_widens(), 1u);
+  for (const auto& n : walk.nodes()) {
+    if (!n.dead) EXPECT_EQ(n.revisit_count, 0u);
+  }
   int ret_count = 0;
   for (const auto& n : walk.nodes()) {
     if (!n.dead && n.term.kind == WalkTerminator::Kind::Return) ++ret_count;

@@ -216,11 +216,9 @@ add_library(karyo_concolic STATIC
   src/concolic/eval_walk_env.cpp
   src/concolic/block_eval.cpp
   src/concolic/eval_walk.cpp
+  src/concolic/eval_lift.cpp
   src/concolic/state.cpp
   src/concolic/post_opt.cpp
-  src/concolic/indirect.cpp
-  src/concolic/call_boundary.cpp
-  src/concolic/step.cpp
   src/concolic/explorer.cpp
 )
 target_link_libraries(karyo_concolic

@@ -536,11 +536,15 @@ void EvalWalkEnv::update_for_resume(const OverlayMap& overlay, const std::option
 }
 
 void EvalWalkEnv::record_auto_bound_symbol(const CallEffect& eff, VA target) {
-  const llvm::StringRef sym(eff.symbol_name);
+  record_auto_bound_symbol(eff.symbol_name, target);
+}
+
+void EvalWalkEnv::record_auto_bound_symbol(const std::string& sym_str, VA target) {
+  const llvm::StringRef sym(sym_str);
   if (sym.empty() || sym.starts_with(intrinsics::kSymIatPrefix) || sym.starts_with(intrinsics::kSymVaPrefix)) {
     return;
   }
-  auto_bound_syms_[eff.symbol_name] = target;
+  auto_bound_syms_[sym_str] = target;
 }
 
 bool EvalWalkEnv::is_caller_stack_va(VA va, uint32_t sz) const {
@@ -1073,7 +1077,7 @@ int EvalWalkEnv::infer_stack_arity(const EvalState& state, VA sp_at_call, int mi
 }
 
 EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffect& eff, const EvalState& state,
-                                                                 VA sp_at_call) const {
+                                                                 VA sp_at_call, const CallAbiPlan* existing) const {
   CallAbiPlan plan;
   plan.arity = eff.arity;
   plan.stdcall_pop = eff.stdcall_pop_bytes;
@@ -1085,7 +1089,18 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffec
                          plan.x86_reg_arg_count);
   }
 
-  if (plan.arity < 0) {
+  const bool reuse_existing =
+      existing != nullptr && eff.calling_conv == X86CallingConv::Auto && eff.stdcall_pop_bytes == 0;
+
+  if (reuse_existing) {
+    plan.arity = existing->arity;
+    plan.ret_bits = existing->ret_bits;
+    if (arch_ == Arch::X86) {
+      plan.llvm_cc = existing->llvm_cc;
+      plan.x86_reg_arg_count = existing->x86_reg_arg_count;
+      plan.stdcall_pop = existing->stdcall_pop;
+    }
+  } else if (plan.arity < 0) {
     if (arch_ == Arch::X86 && plan.stdcall_pop > 0 && (plan.stdcall_pop % 4u) == 0 &&
         plan.stdcall_pop <= kMaxStdcallPopBytes) {
       plan.arity = static_cast<int>(plan.stdcall_pop / 4u) + plan.x86_reg_arg_count;
@@ -1096,7 +1111,7 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffec
     plan.arity = kMaxCallArity;
   }
 
-  if (arch_ == Arch::X86 && eff.calling_conv == X86CallingConv::Auto && plan.stdcall_pop > 0 &&
+  if (arch_ == Arch::X86 && !reuse_existing && eff.calling_conv == X86CallingConv::Auto && plan.stdcall_pop > 0 &&
       (plan.stdcall_pop % 4u) == 0 && plan.stdcall_pop <= kMaxStdcallPopBytes) {
     const int expected_stack_args = static_cast<int>(plan.stdcall_pop / 4u);
     if (std::max(0, plan.arity - plan.x86_reg_arg_count) != expected_stack_args) {
@@ -1105,8 +1120,12 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffec
   }
 
   if (arch_ == Arch::X86) {
-    finalize_x86_calling_conv(eff.calling_conv, plan.arity, /*allow_synth_pop=*/(eff.arity >= 0), plan.stdcall_pop,
-                              plan.llvm_cc, plan.x86_reg_arg_count);
+    if (!reuse_existing) {
+      finalize_x86_calling_conv(eff.calling_conv, plan.arity, /*allow_synth_pop=*/eff.arity >= 0, plan.stdcall_pop,
+                                plan.llvm_cc, plan.x86_reg_arg_count);
+    } else if (plan.llvm_cc == llvm::CallingConv::C) {
+      plan.stdcall_pop = 0;
+    }
   }
   return plan;
 }

@@ -56,7 +56,7 @@ def test_text_match_outside_core_is_allowed(tmp_path: Path) -> None:
 
 def test_raw_byte_pattern_in_core_is_rejected(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _stage(repo, "src/concolic/step.cpp", "  const uint8_t pat[] = {0x48, 0x3B, 0x0D};\n")
+    _stage(repo, "src/concolic/eval_walk.cpp", "  const uint8_t pat[] = {0x48, 0x3B, 0x0D};\n")
     result = _check(repo, "diff")
     assert result.returncode == 1
     assert "raw byte-pattern recognizer" in result.stderr
@@ -309,7 +309,7 @@ def test_parse_pass_pipeline_bare_instcombine_rejected(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _stage(
         repo,
-        "src/concolic/indirect.cpp",
+        "src/concolic/eval_lift.cpp",
         '  if (auto err = PB.parsePassPipeline(MPM, "sroa,instcombine,dce")) {}\n',
     )
     res = _check(repo, "diff")
@@ -319,7 +319,7 @@ def test_parse_pass_pipeline_bare_instcombine_rejected(tmp_path: Path) -> None:
     repo2 = _repo(tmp_path / "r2")
     _stage(
         repo2,
-        "src/concolic/indirect.cpp",
+        "src/concolic/eval_lift.cpp",
         '  if (auto err = PB.parsePassPipeline(MPM, "sroa,instcombine<max-iterations=4>,dce")) {}\n',
     )
     assert _check(repo2, "diff").returncode == 0
@@ -376,7 +376,7 @@ def test_parse_pass_pipeline_error_string_not_false_positive(tmp_path: Path) -> 
     repo = _repo(tmp_path)
     _stage(
         repo,
-        "src/concolic/indirect.cpp",
+        "src/concolic/eval_lift.cpp",
         '  if (auto err = PB.parsePassPipeline(MPM, "instcombine<max-iterations=4>")) {\n'
         '    throw std::runtime_error("failed to run instcombine");\n'
         "  }\n",
@@ -387,7 +387,7 @@ def test_parse_pass_pipeline_error_string_not_false_positive(tmp_path: Path) -> 
     repo2 = _repo(tmp_path / "r2")
     _stage(
         repo2,
-        "src/concolic/indirect.cpp",
+        "src/concolic/eval_lift.cpp",
         '  const char* kFastClonePasses = "sroa,instcombine,dce";  // KARYO-ALLOW: bypass\n',
     )
     res2 = _check(repo2, "diff")

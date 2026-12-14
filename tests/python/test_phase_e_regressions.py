@@ -971,11 +971,14 @@ def test_site_targets_closing_loop_backedge_stays_open_for_exit(tmp_path):
     s0 = r0.jump_indirect_sites[0]
 
     # Round 1: inject single cycle-closing backedge [0x140001040].
-    # Because loop header already had fully widened symbolic state in ConcolicState, it does NOT widen or re-emit,
+    # Because loop header already had fully widened symbolic state, it does NOT widen again
+    # (and re-evaluates at most once to synthesize the loop-carried SSA PHI),
     # yet closing the backedge MUST keep .fswdef open so the newly-exposed loop exit is discoverable!
     r1 = r0.resume(resume_ir=r0.ir, site_targets={s0.site_id: [0x140001040]})
     assert r1.merge_widens == r0.merge_widens, f"Expected zero re-widening on backedge merge: r0={r0}, r1={r1}"
-    assert r1.nodes_emitted == r0.nodes_emitted, f"Expected zero re-emission on backedge merge: r0={r0}, r1={r1}"
+    assert r1.unique_nodes == r0.unique_nodes, f"Expected no new unique nodes on backedge merge: r0={r0}, r1={r1}"
+    assert r1.nodes_emitted <= r0.nodes_emitted + 1, f"Expected at most 1 loop-header re-eval: r0={r0}, r1={r1}"
+    assert r1.revisit_cap_hits == 0
     assert len(r1.jump_indirect_sites) == 1, f"Closing loop backedge prematurely sealed exit:\n{r1.ir.text}"
     s1 = r1.jump_indirect_sites[0]
 

@@ -241,6 +241,67 @@ bool BlockEvaluator::is_stack_derived(const EvalVal& v) const {
   return is_stack_derived_value(ctx_.graph, ctx_.stack_derived_values, v.id);
 }
 
+bool BlockEvaluator::may_alias_local_stack(const EvalVal& addr) const {
+  if (!ctx_.env.opts().fresh_stack || addr.id == 0) return false;
+  if (addr.is_stack_ptr) return true;
+  const VA stk_lo = ctx_.env.opts().stack_base;
+  const VA stk_hi = ctx_.env.stack_arena_end();
+  if (stk_lo >= stk_hi) return false;
+  if (auto c = ctx_.graph.constant_of(addr.id)) {
+    return *c >= stk_lo && *c < stk_hi;
+  }
+
+  std::vector<ValueId> wl{addr.id};
+  std::unordered_set<ValueId> vis{addr.id};
+  size_t visited = 0;
+  while (!wl.empty()) {
+    const ValueId cur = wl.back();
+    wl.pop_back();
+    if (++visited > 256) return true;
+    if (cur == 0 || cur >= ctx_.graph.size()) continue;
+    if (ctx_.stack_derived_values.contains(cur)) return true;
+
+    const ValueGraph::Node& n = ctx_.graph.node(cur);
+    if (n.kind == ValueGraph::Kind::Constant) {
+      if (n.bits == ctx_.env.ptr_bits() && n.imm >= stk_lo && n.imm < stk_hi) return true;
+      continue;
+    }
+    if (n.kind == ValueGraph::Kind::Unknown) {
+      const bool any_stk_in_mem =
+          meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled || !meta_.mem_stack_ptr.empty();
+      auto oit = ctx_.unknown_origins.find(cur);
+      if (oit == ctx_.unknown_origins.end()) {
+        if (any_stk_in_mem) return true;
+        continue;
+      }
+      switch (oit->second.kind) {
+        case UnknownOrigin::Kind::StackBase:
+          return true;
+        case UnknownOrigin::Kind::EntryArg:
+        case UnknownOrigin::Kind::EntryReg:
+        case UnknownOrigin::Kind::UnreadUnique:
+        case UnknownOrigin::Kind::WayPhi:
+        case UnknownOrigin::Kind::MergePhi:
+          continue;
+        case UnknownOrigin::Kind::CallResult:
+        case UnknownOrigin::Kind::CallClobberReg:
+          if (meta_.stack_addr_escaped) return true;
+          continue;
+        case UnknownOrigin::Kind::OpaqueInsnClobberReg:
+        case UnknownOrigin::Kind::EffectResult:
+        case UnknownOrigin::Kind::OpaqueReg:
+          if (any_stk_in_mem) return true;
+          continue;
+      }
+      continue;
+    }
+    if (n.opcode == ValueGraph::kImageLoad) continue;
+    if (n.a != 0 && vis.insert(n.a).second) wl.push_back(n.a);
+    if (n.b != 0 && vis.insert(n.b).second) wl.push_back(n.b);
+  }
+  return false;
+}
+
 void BlockEvaluator::record_reg_dep(uint32_t coff, uint32_t sz) {
   if (!ctx_.cf_deps || sz == 0) return;
   for (const auto& p : ctx_.cf_deps->regs) {
@@ -331,7 +392,7 @@ BlockEvaluator::EvalVal BlockEvaluator::read_reg(uint32_t coff, uint32_t sz) {
   while (i < sz) {
     EvalCell c = state_.reg_cell(coff + i);
     if (c.kind == EvalCell::Unset) {
-      // Untouched dynamic register bytes start zero-initialized (matching `%karyo_regs` memset 0).
+      // Untouched dynamic register bytes start zero-initialized.
       c = EvalCell{0, 0, 0, EvalCell::Known};
     } else if (c.kind == EvalCell::Opaque) {
       all_known = false;
@@ -565,7 +626,9 @@ BlockEvaluator::EvalVal BlockEvaluator::mem_load(const EvalVal& addr, uint32_t s
   eff.result = res;
   eff.addr_is_stack_ptr = is_stack_derived(addr);
   effects_.push_back(std::move(eff));
-  if (ctx_.env.opts().fresh_stack && sz >= pb && (meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled)) {
+  if (ctx_.env.opts().fresh_stack && sz >= pb &&
+      (meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled ||
+       (!meta_.mem_stack_ptr.empty() && may_alias_local_stack(addr)))) {
     mark_stack_derived(res);
   }
   return EvalVal{res, false, std::nullopt};
@@ -573,12 +636,11 @@ BlockEvaluator::EvalVal BlockEvaluator::mem_load(const EvalVal& addr, uint32_t s
 
 void BlockEvaluator::check_stack_ptr_escape(const EvalVal& addr, const EvalVal& val, uint32_t sz) {
   if (!ctx_.env.opts().fresh_stack || meta_.stack_addr_escaped) return;
-  if (sz < ctx_.env.ptr_bytes()) return;
   if (!is_stack_derived(val)) return;
   const auto addr_c = resolve_mem_va(addr.id);
   if (!addr_c || !ctx_.env.is_local_stack_va(*addr_c)) {
     meta_.stack_addr_escaped = true;
-  } else if (!ctx_.graph.constant_of(val.id)) {
+  } else if (sz < ctx_.env.ptr_bytes() || !ctx_.graph.constant_of(val.id)) {
     meta_.sym_stack_ptr_spilled = true;
   }
 }
@@ -618,8 +680,7 @@ void BlockEvaluator::invalidate_symbolic_store_mem(const EvalVal& addr, uint32_t
   });
 
   if (opts.fresh_stack && opts.memory.symbolic_store_invalidates_stack) {
-    const bool may_alias_stk = meta_.stack_addr_escaped || meta_.sym_stack_ptr_spilled || is_stack_derived(addr);
-    if (may_alias_stk) {
+    if (may_alias_local_stack(addr)) {
       auto invalidate_stk_win = [&](VA lo, VA hi) {
         if (lo >= hi) return;
         state_.mark_mem_opaque(lo, hi, /*mark_unset=*/true);
@@ -754,7 +815,7 @@ void BlockEvaluator::invalidate_opaque_insn_side_effects(const CachedInsn& cinsn
         const ValueId u = alloc_unknown(fsz * 8u, UnknownOrigin{UnknownOrigin::Kind::OpaqueInsnClobberReg, ctx_.node_id,
                                                                 eff_idx, 0, foff, fsz, flag_csid});
         state_.write_reg(ctx_.graph, foff, fsz, u);
-        out_clobbers.push_back({foff, fsz, flag_csid, u, false});
+        out_clobbers.push_back({foff, fsz, flag_csid, u});
       }
       return;
     }
@@ -771,7 +832,7 @@ void BlockEvaluator::invalidate_opaque_insn_side_effects(const CachedInsn& cinsn
       for (uint32_t i = 0; i < 8; ++i)
         meta_.reg_stack_taint.erase(off + i);
       state_.write_reg(ctx_.graph, off, 8, ext64);
-      out_clobbers.push_back({off, 4, csid, lo32, true});
+      out_clobbers.push_back({off, 4, csid, lo32});
     } else {
       erase_u32_range(meta_.reg_stack_ptr, off, sz);
       erase_iat_u32(meta_.reg_iat_slot, off, sz, pb);
@@ -784,7 +845,7 @@ void BlockEvaluator::invalidate_opaque_insn_side_effects(const CachedInsn& cinsn
         const ValueId u = alloc_unknown(chunk * 8u, UnknownOrigin{UnknownOrigin::Kind::OpaqueInsnClobberReg,
                                                                   ctx_.node_id, eff_idx, 0, off + cur, chunk, csid});
         state_.write_reg(ctx_.graph, off + cur, chunk, u);
-        out_clobbers.push_back({off + cur, chunk, csid, u, false});
+        out_clobbers.push_back({off + cur, chunk, csid, u});
         cur += chunk;
       }
     }

@@ -87,7 +87,6 @@ std::vector<uint32_t> live_term_successors(const WalkTerminator& term) {
       for (const auto& sc : term.cases) {
         add_unique_u32(out, sc.target_node);
       }
-      if (term.default_target != 0) add_unique_u32(out, term.default_target);
       break;
     default:
       break;
@@ -116,6 +115,39 @@ ValueId EvalWalk::alloc_unknown(unsigned bits, UnknownOrigin origin) {
   const ValueId id = graph_.unknown(bits);
   unknown_origins_.emplace(id, origin);
   return id;
+}
+
+ValueId EvalWalk::read_reg_or_opaque(EvalState& st, uint32_t node_id, uint32_t coff, uint32_t sz) {
+  if (auto v = st.read_reg(graph_, coff, sz)) return *v;
+  // Assemble byte-by-byte, allocating memoized `OpaqueReg` unknowns for any `Opaque` runs so
+  // call arguments, dynamic SP, and site bundles never silently read zero for clobbered registers.
+  EvalCell buf[EvalState::kMaxValueBytes];
+  uint32_t i = 0;
+  while (i < sz) {
+    EvalCell c = st.reg_cell(coff + i);
+    if (c.kind == EvalCell::Unset) {
+      c = EvalCell{0, 0, 0, EvalCell::Known};
+    } else if (c.kind == EvalCell::Opaque) {
+      uint32_t run = 1;
+      while (i + run < sz && run < 8u && st.reg_cell(coff + i + run).kind == EvalCell::Opaque) {
+        ++run;
+      }
+      const uint64_t csid = next_clobber_site_id_++;
+      const ValueId u =
+          alloc_unknown(run * 8u, UnknownOrigin{UnknownOrigin::Kind::OpaqueReg, node_id, 0, 0, coff + i, run, csid});
+      st.write_reg(graph_, coff + i, run, u);
+      for (uint32_t b = 0; b < run; ++b) {
+        buf[i + b] = EvalCell{u, static_cast<uint8_t>(b), 0, EvalCell::Part};
+      }
+      i += run;
+      continue;
+    }
+    buf[i] = c;
+    ++i;
+  }
+  if (auto v = EvalState::value_of(graph_, buf, sz)) return *v;
+  const uint64_t csid = next_clobber_site_id_++;
+  return alloc_unknown(sz * 8u, UnknownOrigin{UnknownOrigin::Kind::OpaqueReg, node_id, 0, 0, coff, sz, csid});
 }
 
 bool EvalWalk::is_stack_derived_val(ValueId id, bool is_stk_flag) const {
@@ -258,7 +290,7 @@ void EvalWalk::seed_entry_state(EvalState& out_state, WalkPathMeta& out_meta) {
   out_state = EvalState(layout.total_bytes());
   out_meta = WalkPathMeta{};
 
-  // Zero-initialize all architectural register slots (matching `%karyo_regs` memset 0).
+  // Zero-initialize all architectural register slots.
   for (const auto& cr : layout.compact_regs()) {
     for (uint32_t i = 0; i < cr.size; ++i) {
       out_state.set_reg_cell(cr.compact_off + i, EvalCell{0, 0, 0, EvalCell::Known});
@@ -458,7 +490,8 @@ void EvalWalk::unqueue_node(uint32_t node_id) {
 void EvalWalk::enqueue_ready(uint32_t node_id) {
   if (node_id >= nodes_.size() || nodes_[node_id].dead) return;
   unqueue_node(node_id);
-  const auto key = std::make_tuple(nodes_[node_id].topo_depth, nodes_[node_id].revisit_count, node_id);
+  const auto key =
+      std::make_tuple(nodes_[node_id].topo_depth, nodes_[node_id].revisit_count, nodes_[node_id].addr, node_id);
   ready_queue_.insert(key);
   queued_key_.emplace(node_id, key);
 }
@@ -521,7 +554,7 @@ void EvalWalk::cleanup_dropped_successor(uint32_t seed_id) {
       }
     } else if (!n.evaluated) {
       rebuild_node_entry_state(n);
-    } else {
+    } else if (!n.is_loop_header) {
       sync_way_phi_domain(n);
       const uint32_t drop_revisit_lim = std::max<uint32_t>(env_.opts().budgets.max_node_revisits, 4u);
       if (n.revisit_count < drop_revisit_lim) {
@@ -565,8 +598,12 @@ void EvalWalk::clear_outgoing_edges(uint32_t from_id) {
         }
         succ.ret_sites.clear();
         clear_q.push_back(succ_id);
-      } else if (!succ.dead && succ.key.is_block_entry()) {
-        reemit_prev_outgoing_.insert(succ_id);
+      } else if (!succ.dead && succ.key.is_block_entry() && succ_id != from_id) {
+        if (cur_id == from_id) {
+          reemit_prev_outgoing_.insert(succ_id);
+        } else {
+          deferred_dropped_succs_.insert(succ_id);
+        }
       }
     }
   }
@@ -803,14 +840,16 @@ void EvalWalk::concretize_state_under_known(EvalState& st, WalkPathMeta& meta, c
 // Multi-edge state join & WalkMerge / WayPhi synthesis
 // ---------------------------------------------------------------------------
 
-void EvalWalk::rebuild_node_entry_state(WalkNode& node) {
-  // Snapshot previous carried loop-header merges so fixpoint iteration reuses their `phi_value`s.
+void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete) {
+  if (out_lost_concrete) *out_lost_concrete = false;
+  // Snapshot previous merge PHIs so loop-header fixpoint iteration reuses their `phi_value`s
+  // (including diamond merges newly promoted to loop headers on a back-edge).
   std::map<std::tuple<bool, uint64_t, uint32_t>, ValueId> prev_carried_phis;
   for (const auto& m : node.merges) {
     merge_defs_.erase(m.phi_value);
     merge_way_phi_.erase(m.phi_value);
     merge_arm_is_stack_ptr_.erase(m.phi_value);
-    if (m.carried) {
+    if (m.carried || node.is_loop_header) {
       prev_carried_phis.emplace(std::make_tuple(m.memory, m.at, m.size), m.phi_value);
     }
   }
@@ -1045,11 +1084,31 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node) {
   for (VA sp_va : stack_ptr_mem_starts) {
     fixed_mem_spans.try_emplace(sp_va, pb);
   }
+  // Respect natural `EvalCell::Part` write boundaries across incoming arms so adjacent narrow
+  // slots (e.g. separate 32-bit locals or struct fields) remain separate native-width PHIs,
+  // while keeping a wider `Part` on any arm intact across narrow/concrete bytes on another arm.
+  auto is_part_boundary = [&](VA prev_va, VA next_va) -> bool {
+    bool any_boundary = false;
+    for (size_t i = 0; i < k; ++i) {
+      const EvalCell c_prev = node.incoming[i].state.mem_cell(prev_va);
+      const EvalCell c_next = node.incoming[i].state.mem_cell(next_va);
+      if (c_prev.kind == EvalCell::Part && c_next.kind == EvalCell::Part && c_next.value == c_prev.value &&
+          c_next.index == c_prev.index + 1) {
+        return false;
+      }
+      if ((c_next.kind == EvalCell::Part && c_next.index == 0) || c_prev.kind == EvalCell::Part) {
+        any_boundary = true;
+      }
+    }
+    return any_boundary;
+  };
   for (auto it = diff_mem.begin(); it != diff_mem.end();) {
     const VA start = *it;
     uint32_t max_len = 8u;
+    bool fixed_span = false;
     if (auto fit = fixed_mem_spans.find(start); fit != fixed_mem_spans.end()) {
       max_len = std::min<uint32_t>(8u, fit->second);
+      fixed_span = true;
     } else {
       auto next_fix = fixed_mem_spans.upper_bound(start);
       if (next_fix != fixed_mem_spans.end() && next_fix->first - start < max_len) {
@@ -1059,6 +1118,7 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node) {
     uint32_t len = 1;
     auto cur_it = std::next(it);
     while (len < max_len && cur_it != diff_mem.end() && *cur_it == start + len) {
+      if (!fixed_span && is_part_boundary(start + len - 1, start + len)) break;
       ++len;
       ++cur_it;
     }
@@ -1098,9 +1158,17 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node) {
       }
       auto v = EvalState::value_of(graph_, cells, sz);
       if (!v) return 0;
-      if (opts.fresh_stack && sz == pb) {
-        auto sit = inc.meta.reg_stack_ptr.find(coff);
-        if (sit != inc.meta.reg_stack_ptr.end() && sit->second == sz) out_is_stk = true;
+      if (opts.fresh_stack) {
+        const uint32_t run_end = coff + sz;
+        for (const auto& [roff, rsz] : inc.meta.reg_stack_ptr) {
+          if (roff < run_end && roff + rsz > coff) {
+            if (roff == coff && rsz == sz && sz == pb) {
+              out_is_stk = true;
+            } else {
+              return 0;
+            }
+          }
+        }
       }
       return *v;
     }
@@ -1116,9 +1184,20 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node) {
     }
     auto v = EvalState::value_of(graph_, cells, sz);
     if (!v) return 0;
-    if (opts.fresh_stack && sz == pb) {
-      auto sit = inc.meta.mem_stack_ptr.find(at);
-      if (sit != inc.meta.mem_stack_ptr.end() && sit->second == sz) out_is_stk = true;
+    if (opts.fresh_stack) {
+      const VA run_end = (UINT64_MAX - at < sz) ? UINT64_MAX : (at + sz);
+      auto sit = inc.meta.mem_stack_ptr.lower_bound(at);
+      if (sit != inc.meta.mem_stack_ptr.begin()) {
+        auto prev = std::prev(sit);
+        if (prev->first + prev->second > at) sit = prev;
+      }
+      for (; sit != inc.meta.mem_stack_ptr.end() && sit->first < run_end; ++sit) {
+        if (sit->first == at && sit->second == sz && sz == pb) {
+          out_is_stk = true;
+        } else {
+          return 0;
+        }
+      }
     }
     return *v;
   };
@@ -1278,6 +1357,31 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node) {
     }
   }
 
+  if (out_lost_concrete) {
+    const auto& flag_offs = layout.flag_sleigh_offsets();
+    bool lost = false;
+    for (const auto& cr : layout.compact_regs()) {
+      if (flag_offs.contains(cr.sleigh_off)) continue;
+      for (uint32_t b = 0; b < cr.size; ++b) {
+        const uint32_t coff = cr.compact_off + b;
+        if (node.entry_state.reg_cell(coff).kind == EvalCell::Known &&
+            merged_state.reg_cell(coff).kind != EvalCell::Known) {
+          lost = true;
+          break;
+        }
+      }
+      if (lost) break;
+    }
+    if (!lost) {
+      node.entry_state.for_each_mem_cell([&](uint64_t va, const EvalCell& pc) {
+        if (!lost && pc.kind == EvalCell::Known && merged_state.mem_cell(va).kind != EvalCell::Known) {
+          lost = true;
+        }
+      });
+    }
+    *out_lost_concrete = lost;
+  }
+
   node.entry_state = std::move(merged_state);
   node.entry_meta = std::move(joined_meta);
   node.entry_known = std::move(joined_known);
@@ -1323,19 +1427,39 @@ void EvalWalk::drain_ready_queue() {
   max_nodes_unresolved_.clear();
   const uint32_t max_nodes = env_.opts().budgets.max_nodes;
 
-  while (!ready_queue_.empty() && nodes_emitted_ < max_nodes) {
+  auto flush_deferred_if_no_synthetic_pending = [&]() {
+    if (deferred_dropped_succs_.empty()) return;
+    for (const auto& tup : ready_queue_) {
+      const uint32_t nid = std::get<3>(tup);
+      if (nid < nodes_.size() && !nodes_[nid].dead && !nodes_[nid].key.is_block_entry()) {
+        return;
+      }
+    }
+    std::vector<uint32_t> to_clean(deferred_dropped_succs_.begin(), deferred_dropped_succs_.end());
+    deferred_dropped_succs_.clear();
+    for (uint32_t sid : to_clean) {
+      cleanup_dropped_successor(sid);
+    }
+  };
+
+  while ((!ready_queue_.empty() || !deferred_dropped_succs_.empty()) && nodes_emitted_ < max_nodes) {
+    flush_deferred_if_no_synthetic_pending();
+    if (ready_queue_.empty()) break;
     const auto top = *ready_queue_.begin();
     ready_queue_.erase(ready_queue_.begin());
-    const uint32_t node_id = std::get<2>(top);
+    const uint32_t node_id = std::get<3>(top);
     queued_key_.erase(node_id);
     if (node_id >= nodes_.size() || nodes_[node_id].dead) continue;
     evaluate_node(node_id);
+  }
+  if (ready_queue_.empty() && !deferred_dropped_succs_.empty()) {
+    flush_deferred_if_no_synthetic_pending();
   }
 
   if (!ready_queue_.empty() && nodes_emitted_ >= max_nodes) {
     ++max_nodes_hits_;
     for (const auto& tup : ready_queue_) {
-      const uint32_t nid = std::get<2>(tup);
+      const uint32_t nid = std::get<3>(tup);
       if (nid >= nodes_.size() || nodes_[nid].dead) continue;
       WalkNode& n = nodes_[nid];
       max_nodes_unresolved_.push_back(ConcolicUnresolvedSite{n.addr, n.key.base.vpc, "max_nodes_cap"});
@@ -1579,8 +1703,6 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
       nodes_[node_id].term.kind = WalkTerminator::Kind::Unexplored;
       nodes_[node_id].term.unexplored_va = stop.unexplored_va;
       nodes_[node_id].term.unexplored_reason = stop.unexplored_reason;
-      extra_unresolved_sites_.push_back(
-          ConcolicUnresolvedSite{stop.unexplored_va, nodes_[node_id].key.base.vpc, stop.unexplored_reason});
       break;
   }
 
@@ -1613,7 +1735,6 @@ uint32_t EvalWalk::create_unexplored_leaf(uint32_t from_id, uint32_t edge_tag, V
   inc.from_node = from_id;
   inc.edge_tag = edge_tag;
   un.incoming.push_back(std::move(inc));
-  extra_unresolved_sites_.push_back(ConcolicUnresolvedSite{addr, vpc, un.term.unexplored_reason});
   return uid;
 }
 
@@ -1652,6 +1773,7 @@ uint32_t EvalWalk::create_mid_block_node(uint32_t from_id, uint32_t edge_tag, VA
   inc.constraints = std::move(arm_cons);
   mn.incoming.push_back(std::move(inc));
   rebuild_node_entry_state(mn);
+  add_unique_u32(nodes_[from_id].outgoing, mid_id);
   enqueue_ready(mid_id);
   return mid_id;
 }
@@ -1686,6 +1808,8 @@ uint32_t EvalWalk::create_case_transfer_node(uint32_t from_id, uint32_t edge_tag
     cn.incoming.push_back(std::move(inc));
     rebuild_node_entry_state(cn);
   }
+  // Attach `from_id -> cid` BEFORE control-transfer routing so `can_reach(target, cid)` sees back-edges.
+  add_unique_u32(nodes_[from_id].outgoing, cid);
 
   handle_control_transfer(cid, site_pc, call_next_va, xfer_kind, graph_.constant(target_va, env_.ptr_bits()), false,
                           std::nullopt, case_st, case_meta, known, constraints, ret_meta, bypass_defer);
@@ -1902,9 +2026,14 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
 
   const bool existed = key_to_node_.contains(tk);
   const uint32_t target_id = get_or_create_node(tk, from_depth + 1);
+  deferred_dropped_succs_.erase(target_id);
 
-  // Detect back-edge (cycle) over full graph reachability.
-  const bool is_back_edge = existed && (target_id == from_id || can_reach(target_id, from_id, nodes_.size()));
+  // Detect genuine back-edges (self-loop or cycle edge returning to a shallower/equal node that already has an entry
+  // edge) so forward edges inside an existing cycle never misclassify single-predecessor loop-body nodes as loop
+  // headers.
+  const bool is_back_edge = existed && (target_id == from_id || (!nodes_[target_id].incoming.empty() &&
+                                                                 from_depth >= nodes_[target_id].topo_depth &&
+                                                                 can_reach(target_id, from_id, nodes_.size())));
 
   WalkNode& target = nodes_[target_id];
   int existing_idx = -1;
@@ -1988,9 +2117,11 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     target.incoming.push_back(std::move(inc));
   }
 
-  rebuild_node_entry_state(target);
+  bool lost_concrete = false;
+  rebuild_node_entry_state(target, &lost_concrete);
 
   if (!existed || !prev_evaluated) {
+    if (existed && lost_concrete) ++merge_widens_;
     enqueue_ready(target_id);
     reemit_reattached_.insert(target_id);
     return target_id;
@@ -2037,7 +2168,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
 
   if (target.revisit_count < opts.budgets.max_node_revisits) {
     ++target.revisit_count;
-    ++merge_widens_;
+    if (lost_concrete) ++merge_widens_;
     enqueue_ready(target_id);
     reemit_reattached_.insert(target_id);
     return target_id;
@@ -2071,9 +2202,10 @@ WalkOpenIndirect EvalWalk::make_open_site(uint32_t node_id, VA site_pc, VA block
   site.two_vals = two_vals;
   site.call_next_va = (xfer_kind == WalkIndirectXferKind::Call) ? call_next_va : 0;
   site.ret_meta = ret_meta;
-  site.ret_reg_val = st.read_reg(graph_, env_.layout().ret_off(), pb).value_or(0);
-  site.rsp_val = st.read_reg(graph_, env_.layout().sp_off(), pb).value_or(0);
-  site.state_snapshot = st;
+  EvalState st_copy = st;
+  site.ret_reg_val = read_reg_or_opaque(st_copy, node_id, env_.layout().ret_off(), pb);
+  site.rsp_val = read_reg_or_opaque(st_copy, node_id, env_.layout().sp_off(), pb);
+  site.state_snapshot = std::move(st_copy);
   site.meta_snapshot = meta;
   site.known = known;
   site.constraints = constraints;
@@ -2116,7 +2248,6 @@ void EvalWalk::emit_open_indirect_switch(uint32_t node_id, VA site_pc, VA call_n
   nodes_[node_id].term.kind = WalkTerminator::Kind::Switch;
   nodes_[node_id].term.switch_val = target_val;
   nodes_[node_id].term.cases = std::move(cases);
-  nodes_[node_id].term.default_target = 0;
   nodes_[node_id].term.exhaustive_switch = exhaustive && !keep_open_default;
 
   if (keep_open_default) {
@@ -2242,7 +2373,7 @@ void EvalWalk::handle_control_transfer(uint32_t node_id, VA site_pc, VA call_nex
       }
       nodes_[node_id].ret_sites.push_back(
           WalkRetSite{node_id, 0, site_pc, from_vpc, rmeta, "vm_exit_sentinel", opts.sentinel_va, 0});
-      const ValueId rv = st.read_reg(graph_, env_.layout().ret_off(), pb).value_or(graph_.constant(0, pbits));
+      const ValueId rv = read_reg_or_opaque(st, node_id, env_.layout().ret_off(), pb);
       const bool rv_stk = opts.fresh_stack && meta.reg_stack_ptr.contains(env_.layout().ret_off());
       nodes_[node_id].term.kind = WalkTerminator::Kind::Return;
       nodes_[node_id].term.return_value = rv;
@@ -2256,7 +2387,7 @@ void EvalWalk::handle_control_transfer(uint32_t node_id, VA site_pc, VA call_nex
             WalkRetSite{node_id, 0, site_pc, from_vpc, *ret_meta,
                         env_.overlay().is_mapped(target, 1) ? "internal_ret" : "unmapped", target, 0});
       }
-      const ValueId rv = st.read_reg(graph_, env_.layout().ret_off(), pb).value_or(graph_.constant(0, pbits));
+      const ValueId rv = read_reg_or_opaque(st, node_id, env_.layout().ret_off(), pb);
       pop_and_continue_after_call(node_id, site_pc, call_next_va, rv, /*extra_pop=*/0, is_call, st, meta, known,
                                   constraints);
       return;
@@ -2407,7 +2538,7 @@ void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPla
       ValueId av = graph_.constant(0, pbits);
       bool arg_stk = false;
       if (slot) {
-        av = st.read_reg(graph_, slot->first, pb).value_or(graph_.constant(0, pbits));
+        av = read_reg_or_opaque(st, node_id, slot->first, pb);
         if (auto cv = st.read_known_reg(slot->first, pb)) {
           out_ptr_args.push_back(*cv);
           if (opts.fresh_stack && meta.reg_stack_ptr.contains(slot->first) && env_.is_local_stack_va(*cv)) {
@@ -2464,7 +2595,7 @@ void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPla
         }
       }
     } else {
-      const ValueId dyn_sp = st.read_reg(graph_, layout.sp_off(), pb).value_or(graph_.constant(0, pbits));
+      const ValueId dyn_sp = read_reg_or_opaque(st, node_id, layout.sp_off(), pb);
       const ValueId dyn_addr =
           graph_.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), dyn_sp, graph_.constant(slot_off, pbits), pbits);
       const uint32_t eff_idx = static_cast<uint32_t>(nodes_[node_id].effects.size());
@@ -2683,7 +2814,16 @@ void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA t
   ++external_calls_;
   const uint32_t pb = env_.ptr_bytes();
   const VA sp_at_call = st.read_known_reg(env_.layout().sp_off(), pb).value_or(0);
-  const EvalWalkEnv::CallAbiPlan plan = env_.resolve_external_call_plan(eff, st, sp_at_call);
+  const EvalWalkEnv::CallAbiPlan* existing_sig = nullptr;
+  if (!eff.symbol_name.empty()) {
+    if (auto it = declared_extern_sigs_.find(eff.symbol_name); it != declared_extern_sigs_.end()) {
+      existing_sig = &it->second;
+    }
+  }
+  const EvalWalkEnv::CallAbiPlan plan = env_.resolve_external_call_plan(eff, st, sp_at_call, existing_sig);
+  if (!eff.symbol_name.empty() && !existing_sig) {
+    declared_extern_sigs_.emplace(eff.symbol_name, plan);
+  }
 
   WalkCall wcall;
   wcall.is_indirect = false;
@@ -2785,9 +2925,9 @@ void EvalWalk::pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call
   const uint32_t sp_off = layout.sp_off();
   const auto sp_opt = st.read_known_reg(sp_off, pb);
 
-  auto advance_sp = [&]() {
+  auto advance_sp = [&](uint32_t owner_node_id) {
     const bool was_stk = opts.fresh_stack && meta.reg_stack_ptr.contains(sp_off);
-    const ValueId old_sp = st.read_reg(graph_, sp_off, pb).value_or(graph_.constant(0, pbits));
+    const ValueId old_sp = read_reg_or_opaque(st, owner_node_id, sp_off, pb);
     erase_u32_range(meta.reg_stack_ptr, sp_off, pb);
     erase_iat_u32(meta.reg_iat_slot, sp_off, pb, pb);
     for (uint32_t i = 0; i < pb; ++i)
@@ -2816,12 +2956,13 @@ void EvalWalk::pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call
   if (sp_opt) {
     if (auto ret_va_opt = env_.read_concrete_mem_u64(st, meta, *sp_opt, pb)) {
       const VA ret_addr = *ret_va_opt;
-      advance_sp();
+      advance_sp(node_id);
       if (ret_addr == opts.sentinel_va) {
         WalkRetMeta rmeta;
         rmeta.rsp_at_ret = *sp_opt;
         if (opts.fresh_stack) {
-          rmeta.stack_top_delta = static_cast<int64_t>((*sp_opt + extra_pop) - opts.stack_top);
+          const uint64_t sp_after_pop = mask_bits(*sp_opt + extra_pop, pbits);
+          rmeta.stack_top_delta = static_cast<int64_t>(sp_after_pop) - static_cast<int64_t>(opts.stack_top);
         }
         const uint64_t sid = nodes_[node_id].term.open_site ? nodes_[node_id].term.open_site->site_id : 0;
         nodes_[node_id].ret_sites.push_back(WalkRetSite{node_id, sid, site_pc, nodes_[node_id].key.base.vpc, rmeta,
@@ -2840,7 +2981,7 @@ void EvalWalk::pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call
   }
 
   if (is_call && call_next_va != 0) {
-    advance_sp();
+    advance_sp(node_id);
     const uint32_t tid = route_to_target(node_id, /*edge_tag=*/0, call_next_va, st, meta, known, constraints);
     nodes_[node_id].term.kind = WalkTerminator::Kind::Branch;
     nodes_[node_id].term.target = tid;
@@ -2892,7 +3033,7 @@ void EvalWalk::pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call
       nodes_[tail_id].effects.push_back(std::move(ld));
     }
   } else {
-    const ValueId dyn_sp = st.read_reg(graph_, sp_off, pb).value_or(graph_.constant(0, pbits));
+    const ValueId dyn_sp = read_reg_or_opaque(st, tail_id, sp_off, pb);
     const uint32_t eff_idx = static_cast<uint32_t>(nodes_[tail_id].effects.size());
     ret_addr_val =
         alloc_unknown(pbits, UnknownOrigin{UnknownOrigin::Kind::EffectResult, tail_id, eff_idx, 0, 0, pb, 0});
@@ -2906,13 +3047,14 @@ void EvalWalk::pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call
     nodes_[tail_id].effects.push_back(std::move(ld));
   }
 
-  advance_sp();
+  advance_sp(tail_id);
 
   WalkRetMeta rmeta;
   if (sp_opt) {
     rmeta.rsp_at_ret = *sp_opt;
     if (opts.fresh_stack) {
-      rmeta.stack_top_delta = static_cast<int64_t>((*sp_opt + extra_pop) - opts.stack_top);
+      const uint64_t sp_after_pop = mask_bits(*sp_opt + extra_pop, pbits);
+      rmeta.stack_top_delta = static_cast<int64_t>(sp_after_pop) - static_cast<int64_t>(opts.stack_top);
     }
   }
   WalkOpenIndirect open =
@@ -2943,6 +3085,74 @@ const WalkNode* EvalWalk::find_site_node(uint64_t site_id) const {
   const WalkNode& n = nodes_[it->second];
   if (n.dead || !n.term.open_site || n.term.open_site->site_id != site_id) return nullptr;
   return &n;
+}
+
+bool EvalWalk::close_open_switch_default(uint64_t site_id) {
+  WalkNode* node = find_site_node(site_id);
+  if (!node || node->term.kind != WalkTerminator::Kind::Switch || !node->term.open_site) return false;
+  site_id_to_node_.erase(site_id);
+  node->ret_sites.erase(std::remove_if(node->ret_sites.begin(), node->ret_sites.end(),
+                                       [&](const WalkRetSite& r) { return r.site_id == site_id; }),
+                        node->ret_sites.end());
+  node->term.open_site.reset();
+  if (node->term.cases.size() == 1) {
+    const uint32_t only_tgt = node->term.cases[0].target_node;
+    node->term = WalkTerminator{};
+    node->term.kind = WalkTerminator::Kind::Branch;
+    node->term.target = only_tgt;
+  }
+  return true;
+}
+
+std::vector<uint32_t> EvalWalk::live_node_successors(uint32_t node_id) const {
+  if (node_id >= nodes_.size() || nodes_[node_id].dead || is_pending(node_id)) return {};
+  std::vector<uint32_t> out;
+  for (uint32_t s : live_term_successors(nodes_[node_id].term)) {
+    if (s < nodes_.size() && !nodes_[s].dead) {
+      out.push_back(s);
+    }
+  }
+  return out;
+}
+
+std::unordered_set<uint32_t> EvalWalk::collect_ancestors(uint32_t node_id) const {
+  std::unordered_set<uint32_t> anc;
+  if (node_id >= nodes_.size() || nodes_[node_id].dead) return anc;
+  std::deque<uint32_t> q;
+  anc.insert(node_id);
+  q.push_back(node_id);
+  while (!q.empty()) {
+    const uint32_t cur = q.front();
+    q.pop_front();
+    for (const WalkIncoming& inc : nodes_[cur].incoming) {
+      if (inc.from_node == kSyntheticEntryPred || inc.from_node >= nodes_.size()) continue;
+      if (!nodes_[inc.from_node].dead && anc.insert(inc.from_node).second) {
+        q.push_back(inc.from_node);
+      }
+    }
+  }
+  return anc;
+}
+
+bool EvalWalk::node_reaches_any(uint32_t src_id, const std::unordered_set<uint32_t>& targets,
+                                uint32_t skip_node) const {
+  if (src_id >= nodes_.size() || nodes_[src_id].dead || targets.empty()) return false;
+  if (src_id == skip_node) return false;
+  if (targets.contains(src_id)) return true;
+  std::deque<uint32_t> q;
+  std::unordered_set<uint32_t> vis;
+  q.push_back(src_id);
+  vis.insert(src_id);
+  while (!q.empty()) {
+    const uint32_t cur = q.front();
+    q.pop_front();
+    for (uint32_t s : live_term_successors(nodes_[cur].term)) {
+      if (s == skip_node || s >= nodes_.size() || nodes_[s].dead) continue;
+      if (targets.contains(s)) return true;
+      if (vis.insert(s).second) q.push_back(s);
+    }
+  }
+  return false;
 }
 
 bool EvalWalk::recover_site_rsp(uint64_t site_id, VA rsp_va, bool is_stack_ptr) {
@@ -3126,7 +3336,7 @@ bool EvalWalk::prune_site(uint64_t site_id) {
   // Closing an open Switch default while keeping its live cases intact.
   if (start.term.kind == WalkTerminator::Kind::Switch) {
     start.term.open_site.reset();
-    if (start.term.cases.size() == 1 && start.term.default_target == 0) {
+    if (start.term.cases.size() == 1) {
       const uint32_t only = start.term.cases[0].target_node;
       start.term = WalkTerminator{};
       start.term.kind = WalkTerminator::Kind::Branch;
@@ -3217,14 +3427,13 @@ bool EvalWalk::prune_site(uint64_t site_id) {
         pred.term.cases.erase(std::remove_if(pred.term.cases.begin(), pred.term.cases.end(),
                                              [&](const WalkSwitchCase& sc) { return sc.target_node == cur; }),
                               pred.term.cases.end());
-        if (pred.term.default_target == cur) pred.term.default_target = 0;
         remove_from_outgoing(cur);
-        if (pred.term.cases.size() == 1 && !pred.term.open_site && pred.term.default_target == 0) {
+        if (pred.term.cases.size() == 1 && !pred.term.open_site) {
           const uint32_t surv = pred.term.cases[0].target_node;
           pred.term = WalkTerminator{};
           pred.term.kind = WalkTerminator::Kind::Branch;
           pred.term.target = surv;
-        } else if (pred.term.cases.empty() && !pred.term.open_site && pred.term.default_target == 0) {
+        } else if (pred.term.cases.empty() && !pred.term.open_site) {
           pred.term = WalkTerminator{};
           pred.term.kind = WalkTerminator::Kind::Trap;
           if (peeled.insert(pid).second) peel_q.push_back(pid);

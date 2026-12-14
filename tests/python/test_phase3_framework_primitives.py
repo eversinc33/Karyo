@@ -280,8 +280,11 @@ def test_concolic_config_strict_validation_and_opt_levels(tmp_path: Path) -> Non
     for r in (res_none, res_regs, res_full):
         assert r.ir.verify()[0]
 
-    assert res_none.ir.metrics.alloca_count > 0
-    assert res_none.ir.metrics.insn_count > res_regs.ir.metrics.insn_count
+    # Direct-SSA lifting emits zero register/stack allocas on a pure spill/reload MBA snippet,
+    # while `regs_only` collapses the entry->bb trampoline without running MBA simplification
+    # and `full` simplifies `(rcx ^ rdx) + 2*(rcx & rdx)` to `rcx + rdx`.
+    assert res_none.ir.metrics.alloca_count == 0
+    assert res_none.ir.metrics.block_count > res_regs.ir.metrics.block_count
     assert "xor i64" in res_regs.ir.text
     assert "xor" not in res_full.ir.text
     assert "add i64" in res_full.ir.text
