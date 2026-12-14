@@ -30,6 +30,12 @@ bool is_low_mask_of_width(uint64_t m, unsigned max_bits, unsigned& out_bits) {
 
 ValueFacts::ValueFacts(ValueGraph& graph, ValueGraph::ImageRead image) : graph_(graph), image_(std::move(image)) {}
 
+void ValueFacts::clear_caches() {
+  sources_cache_.clear();
+  cases_cache_.clear();
+  apart_cache_.clear();
+}
+
 bool ValueFacts::is_explicit_source(ValueId id) const {
   if (id == 0 || id >= graph_.size()) return false;
   if (custom_values_.contains(id)) return true;
@@ -88,6 +94,9 @@ void ValueFacts::set_values(ValueId unknown, std::vector<uint64_t> values) {
   }
   std::sort(values.begin(), values.end());
   values.erase(std::unique(values.begin(), values.end()), values.end());
+  if (auto it = custom_values_.find(unknown); it != custom_values_.end() && it->second == values) {
+    return;
+  }
   custom_values_[unknown] = std::move(values);
   // Invalidate cached results that may depend on `unknown`.
   sources_cache_.clear();

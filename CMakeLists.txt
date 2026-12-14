@@ -213,6 +213,9 @@ add_library(karyo_concolic STATIC
   src/concolic/value_graph.cpp
   src/concolic/eval_state.cpp
   src/concolic/value_facts.cpp
+  src/concolic/eval_walk_env.cpp
+  src/concolic/block_eval.cpp
+  src/concolic/eval_walk.cpp
   src/concolic/state.cpp
   src/concolic/post_opt.cpp
   src/concolic/indirect.cpp
@@ -309,6 +312,7 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_phase3_smt_engine.cpp
     tests/cpp/test_phase4_vm_devirt.cpp
     tests/cpp/test_pcode_eval_primitives.cpp
+    tests/cpp/test_eval_walk.cpp
     tests/cpp/test_phase5_cobra_mba.cpp
   )
   target_compile_options(karyo_tests PRIVATE ${KARYO_SANITIZER_COMPILE_FLAGS})

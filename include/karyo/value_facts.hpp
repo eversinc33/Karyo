@@ -60,6 +60,9 @@ class ValueFacts {
   /// Registers the explicit finite domain for an `Unknown` (e.g. a join-way discriminator `{0, 1, 2}`).
   void set_values(ValueId unknown, std::vector<uint64_t> values);
 
+  /// Clears memoized query caches while preserving registered explicit `custom_values_` domains.
+  void clear_caches();
+
   /// Simplifies `id` under fixed `known` substitutions and optional `path` constraints.
   ValueId with_known(ValueId id, const std::map<ValueId, uint64_t>& known, std::unordered_map<ValueId, ValueId>& memo,
                      const Constraints* path = nullptr);

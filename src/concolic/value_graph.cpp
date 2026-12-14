@@ -220,85 +220,34 @@ bool ValueGraph::extract_constant_bytes(ValueId id, uint8_t* out, uint32_t size)
 std::optional<ValueId> ValueGraph::fold_wide_op(uint32_t opcode, ValueId a, ValueId b, unsigned out_bits,
                                                 uint64_t aux_bytes) {
   if (out_bits == 0 || out_bits > 128) return std::nullopt;
+  const unsigned a_bits = bits(a);
+  if (a_bits == 0 || a_bits > 128) return std::nullopt;
   auto wa = wide_constant_of(a);
   if (!wa) return std::nullopt;
-  const auto opc = static_cast<ghidra::OpCode>(opcode);
-  const unsigned a_bits = bits(a);
 
-  if (opc == ghidra::CPUI_SUBPIECE) {
-    if (aux_bytes >= 16 || aux_bytes * 8 >= a_bits) {
-      return (out_bits <= 64) ? constant(0, out_bits) : wide_constant({0, 0}, out_bits);
-    }
-    const unsigned shift = static_cast<unsigned>(aux_bytes * 8);
-    uint64_t lo = 0;
-    uint64_t hi = 0;
-    if (shift == 0) {
-      lo = wa->lo;
-      hi = wa->hi;
-    } else if (shift < 64) {
-      lo = (wa->lo >> shift) | (wa->hi << (64 - shift));
-      hi = wa->hi >> shift;
-    } else {
-      lo = wa->hi >> (shift - 64);
-      hi = 0;
-    }
-    if (out_bits <= 64) return constant(lo, out_bits);
-    return wide_constant({mask_bits(hi, out_bits - 64), lo}, out_bits);
+  auto to_apint = [](const Wide& w, unsigned wbits) -> llvm::APInt {
+    if (wbits <= 64) return llvm::APInt(wbits, w.lo);
+    const uint64_t words[2] = {w.lo, w.hi};
+    return llvm::APInt(wbits, words);
+  };
+
+  std::optional<llvm::APInt> ap_b;
+  if (b != 0) {
+    const unsigned b_bits = bits(b);
+    if (b_bits == 0 || b_bits > 128) return std::nullopt;
+    auto wb = wide_constant_of(b);
+    if (!wb) return std::nullopt;
+    ap_b = to_apint(*wb, b_bits);
   }
 
-  if (opc == ghidra::CPUI_INT_ZEXT) {
-    if (out_bits <= 64) return constant(wa->lo, out_bits);
-    return wide_constant({mask_bits(wa->hi, out_bits - 64), wa->lo}, out_bits);
+  auto folded = eval_pure_pcode_op_apint(opcode, to_apint(*wa, a_bits), ap_b, out_bits, aux_bytes);
+  if (!folded) return std::nullopt;
+  if (out_bits <= 64) {
+    return constant(folded->getZExtValue(), out_bits);
   }
-
-  if (opc == ghidra::CPUI_INT_NEGATE) {
-    if (out_bits <= 64) return constant(~wa->lo, out_bits);
-    return wide_constant({mask_bits(~wa->hi, out_bits - 64), ~wa->lo}, out_bits);
-  }
-
-  if (b == 0) return std::nullopt;
-  auto wb = wide_constant_of(b);
-  if (!wb) return std::nullopt;
-
-  if (opc == ghidra::CPUI_PIECE) {
-    const unsigned lo_bits = (aux_bytes >= 16) ? 128u : static_cast<unsigned>(aux_bytes * 8);
-    __uint128_t v_hi = (static_cast<__uint128_t>(wa->hi) << 64) | wa->lo;
-    __uint128_t v_lo = (static_cast<__uint128_t>(wb->hi) << 64) | wb->lo;
-    __uint128_t lo_mask = (lo_bits >= 128) ? ~__uint128_t{0} : ((__uint128_t{1} << lo_bits) - 1);
-    __uint128_t shifted_hi = (lo_bits >= 128) ? __uint128_t{0} : (v_hi << lo_bits);
-    __uint128_t combined = shifted_hi | (v_lo & lo_mask);
-    if (out_bits <= 64) return constant(static_cast<uint64_t>(combined), out_bits);
-    const uint64_t rlo = static_cast<uint64_t>(combined);
-    const uint64_t rhi = mask_bits(static_cast<uint64_t>(combined >> 64), out_bits - 64);
-    return wide_constant({rhi, rlo}, out_bits);
-  }
-
-  if (opc == ghidra::CPUI_INT_AND || opc == ghidra::CPUI_INT_OR || opc == ghidra::CPUI_INT_XOR) {
-    uint64_t rlo = 0, rhi = 0;
-    if (opc == ghidra::CPUI_INT_AND) {
-      rlo = wa->lo & wb->lo;
-      rhi = wa->hi & wb->hi;
-    } else if (opc == ghidra::CPUI_INT_OR) {
-      rlo = wa->lo | wb->lo;
-      rhi = wa->hi | wb->hi;
-    } else {
-      rlo = wa->lo ^ wb->lo;
-      rhi = wa->hi ^ wb->hi;
-    }
-    if (out_bits <= 64) return constant(rlo, out_bits);
-    return wide_constant({mask_bits(rhi, out_bits - 64), rlo}, out_bits);
-  }
-
-  if (opc == ghidra::CPUI_INT_ADD || opc == ghidra::CPUI_INT_SUB) {
-    __uint128_t va = (static_cast<__uint128_t>(wa->hi) << 64) | wa->lo;
-    __uint128_t vb = (static_cast<__uint128_t>(wb->hi) << 64) | wb->lo;
-    __uint128_t r = (opc == ghidra::CPUI_INT_ADD) ? (va + vb) : (va - vb);
-    if (out_bits <= 64) return constant(static_cast<uint64_t>(r), out_bits);
-    return wide_constant({mask_bits(static_cast<uint64_t>(r >> 64), out_bits - 64), static_cast<uint64_t>(r)},
-                         out_bits);
-  }
-
-  return std::nullopt;
+  const uint64_t rlo = folded->extractBitsAsZExtValue(64, 0);
+  const uint64_t rhi = folded->extractBitsAsZExtValue(out_bits - 64, 64);
+  return wide_constant({rhi, rlo}, out_bits);
 }
 
 ValueId ValueGraph::simplified(uint32_t opcode, ValueId a, ValueId b, unsigned out_bits, uint64_t aux_bytes) {
@@ -491,9 +440,37 @@ ValueId ValueGraph::simplified(uint32_t opcode, ValueId a, ValueId b, unsigned o
     switch (opc) {
       case ghidra::CPUI_INT_EQUAL:
         if (a == b) return constant(1, out_bits);
+        if (has_cb && is_op(a, kSelect)) {
+          const Node an = nodes_[a];
+          const auto c1 = constant_of(an.a);
+          const auto c0 = constant_of(an.b);
+          const ValueId cond_id = static_cast<ValueId>(an.imm);
+          if (c1 && c0 && *c1 != *c0 && bits(cond_id) <= 64) {
+            if (cb_v == *c1) {
+              const ValueId z = constant(0, bits(cond_id));
+              return op(static_cast<uint32_t>(ghidra::CPUI_INT_NOTEQUAL), cond_id, z, out_bits);
+            }
+            if (cb_v == *c0) return op(static_cast<uint32_t>(ghidra::CPUI_BOOL_NEGATE), cond_id, 0, out_bits);
+            return constant(0, out_bits);
+          }
+        }
         break;
       case ghidra::CPUI_INT_NOTEQUAL:
         if (a == b) return constant(0, out_bits);
+        if (has_cb && is_op(a, kSelect)) {
+          const Node an = nodes_[a];
+          const auto c1 = constant_of(an.a);
+          const auto c0 = constant_of(an.b);
+          const ValueId cond_id = static_cast<ValueId>(an.imm);
+          if (c1 && c0 && *c1 != *c0 && bits(cond_id) <= 64) {
+            if (cb_v == *c1) return op(static_cast<uint32_t>(ghidra::CPUI_BOOL_NEGATE), cond_id, 0, out_bits);
+            if (cb_v == *c0) {
+              const ValueId z = constant(0, bits(cond_id));
+              return op(static_cast<uint32_t>(ghidra::CPUI_INT_NOTEQUAL), cond_id, z, out_bits);
+            }
+            return constant(1, out_bits);
+          }
+        }
         break;
       case ghidra::CPUI_INT_LESS:
         if (a == b || (has_cb && cb_v == 0)) return constant(0, out_bits);

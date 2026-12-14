@@ -4,6 +4,7 @@
 #include <karyo/pcode_normalize.hpp>
 #include <karyo/sleigh_engine.hpp>
 
+#include <llvm/ADT/APInt.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
@@ -59,6 +60,13 @@ bool is_boolean_pcode_op(uint32_t opcode);
 /// or non-pure opcodes.
 std::optional<uint64_t> eval_pure_pcode_op(uint32_t opcode, uint64_t a, unsigned a_bits, uint64_t b, unsigned b_bits,
                                            unsigned out_bits, uint64_t aux_bytes = 0);
+
+/// Arbitrary-width (1..512-bit) single-owner concrete evaluator for pure P-Code integer/boolean/bit opcodes.
+/// Matches `lower_pure_pcode_op` on constant inputs, returning `std::nullopt` on faulting divisions
+/// (`b == 0` or signed `INT_MIN / -1`), floats (`CPUI_FLOAT_*`), invalid widths, or non-pure opcodes.
+std::optional<llvm::APInt> eval_pure_pcode_op_apint(uint32_t opcode, const llvm::APInt& a,
+                                                    const std::optional<llvm::APInt>& b, unsigned out_bits,
+                                                    uint64_t aux_bytes = 0);
 
 llvm::Value* emit_x86_cpuid_intrinsic(llvm::IRBuilder<>& builder, llvm::Module& mod, llvm::Value* eax_in,
                                       llvm::Value* ecx_in);
