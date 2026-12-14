@@ -1,10 +1,14 @@
 #include "../../src/concolic/eval_walk.hpp"
 
 #include <gtest/gtest.h>
+#include <karyo/concolic_explorer.hpp>
 #include <karyo/disasm.hpp>
+#include <karyo/func_summary.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/sleigh_engine.hpp>
+
+#include <opcodes.hh>
 
 #include <algorithm>
 #include <cstring>
@@ -1496,5 +1500,184 @@ TEST(EvalWalkTest, RevisitDroppingSuccessorRebuildsPendingJoinAndCleansOrphans) 
     EXPECT_EQ(j_top2->term.kind, WalkTerminator::Kind::Branch);
     ASSERT_LT(j_top2->term.target, walk2.nodes().size());
     EXPECT_EQ(walk2.nodes()[j_top2->term.target].addr, va_t0);
+  }
+}
+
+TEST(EvalWalkTest, ArenaThreadPrivateSummaryAndFactsCache) {
+  const VA base = 0x140001000ULL;
+
+  // 1. `MemoryArenaSpec::thread_private` defaults to false (LOCK CMPXCHG fails closed as `AtomicCmpXchg`),
+  //    while explicit `thread_private = true` allows private promotion without `AtomicCmpXchg`.
+  {
+    const VA arena_va = 0x140003000ULL;
+    std::vector<uint8_t> text = {
+        0x48, 0xB9, 0,    0,    0,    0, 0, 0, 0, 0,  // movabs rcx, arena_va
+        0x31, 0xC0,                                   // xor eax, eax
+        0xBA, 0x01, 0x00, 0x00, 0x00,                 // mov edx, 1
+        0xF0, 0x0F, 0xB1, 0x11,                       // lock cmpxchg dword ptr [rcx], edx
+        0xC3,                                         // ret
+    };
+    std::memcpy(text.data() + 2, &arena_va, 8);
+    std::vector<uint8_t> data(0x100, 0);
+
+    auto count_atomics = [&](bool thread_private) {
+      WalkHarness h(build_pe64(text, {}, data));
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      MemoryArenaSpec arena;
+      arena.name = "vmctx";
+      arena.base_va = arena_va;
+      arena.size = 0x100;
+      arena.thread_private = thread_private;
+      opts.memory.arenas.push_back(arena);
+      EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+      EvalWalk walk(env);
+      walk.run();
+      size_t n = 0;
+      for (const auto& nd : walk.nodes()) {
+        if (nd.dead) continue;
+        for (const auto& eff : nd.effects) {
+          if (eff.kind == EvalEffect::Kind::AtomicCmpXchg) ++n;
+        }
+      }
+      return n;
+    };
+    EXPECT_EQ(count_atomics(/*thread_private=*/false), 1u);
+    EXPECT_EQ(count_atomics(/*thread_private=*/true), 0u);
+  }
+
+  // 4. `FunctionSummary` tracks `x64_max_stack_args` through direct `[rsp+off]` and tracked
+  //    `mov rbp, rsp` frames, while failing closed (`std::nullopt`) on untracked GPR copies of RSP
+  //    and home-space LEA.
+  {
+    // Direct `[rsp + 0x28]` -> reads 5th argument (`x64_max_stack_args == 1`).
+    std::vector<uint8_t> text_direct = {
+        0x48, 0x8B, 0x44, 0x24, 0x28,  // mov rax, [rsp + 0x28]
+        0xC3,                          // ret
+    };
+    WalkHarness h0(build_pe64(text_direct, {}));
+    const FunctionSummary s0 = summarize_function(h0.disasm, h0.ov, base);
+    ASSERT_TRUE(s0.x64_max_stack_args.has_value());
+    EXPECT_EQ(*s0.x64_max_stack_args, 1);
+
+    // Tracked RBP frame (`push rbp; mov rbp, rsp; mov rax, [rbp + 0x30]; pop rbp; ret`):
+    // `rbp == entry_rsp - 8`, so `[rbp + 0x30] == [entry_rsp + 0x28]` -> `x64_max_stack_args == 1`.
+    std::vector<uint8_t> text_rbp = {
+        0x55,                    // push rbp
+        0x48, 0x89, 0xE5,        // mov rbp, rsp
+        0x48, 0x8B, 0x45, 0x30,  // mov rax, [rbp + 0x30]
+        0x5D,                    // pop rbp
+        0xC3,                    // ret
+    };
+    WalkHarness h_rbp(build_pe64(text_rbp, {}));
+    const FunctionSummary s_rbp = summarize_function(h_rbp.disasm, h_rbp.ov, base);
+    ASSERT_TRUE(s_rbp.x64_max_stack_args.has_value());
+    EXPECT_EQ(*s_rbp.x64_max_stack_args, 1);
+
+    // `mov r11, rsp; mov rax, [r11 + 0x28]; ret` -> untracked RSP alias fails closed (`std::nullopt`).
+    std::vector<uint8_t> text_copy = {
+        0x49, 0x89, 0xE3,        // mov r11, rsp
+        0x49, 0x8B, 0x43, 0x28,  // mov rax, [r11 + 0x28]
+        0xC3,                    // ret
+    };
+    WalkHarness h1(build_pe64(text_copy, {}));
+    const FunctionSummary s1 = summarize_function(h1.disasm, h1.ov, base);
+    EXPECT_FALSE(s1.x64_max_stack_args.has_value());
+
+    // `lea rax, [rsp + 0x08]; ret` -> takes address of home-space / stack args (`std::nullopt`).
+    std::vector<uint8_t> text_lea = {
+        0x48, 0x8D, 0x44, 0x24, 0x08,  // lea rax, [rsp + 0x08]
+        0xC3,                          // ret
+    };
+    WalkHarness h2(build_pe64(text_lea, {}));
+    const FunctionSummary s2 = summarize_function(h2.disasm, h2.ov, base);
+    EXPECT_FALSE(s2.x64_max_stack_args.has_value());
+
+    // Straddling 16-byte load starting below 0x28 (`movdqu xmm0, [rsp + 0x20]; ret`) reads `[0x20..0x2F]` -> 1.
+    std::vector<uint8_t> text_straddle = {
+        0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20,  // movdqu xmm0, [rsp + 0x20]
+        0xC3,                                // ret
+    };
+    WalkHarness h3(build_pe64(text_straddle, {}));
+    const FunctionSummary s3 = summarize_function(h3.disasm, h3.ov, base);
+    ASSERT_TRUE(s3.x64_max_stack_args.has_value());
+    EXPECT_EQ(*s3.x64_max_stack_args, 1);
+
+    // Implicit `POP` reading `[entry_rsp + 0x28]` (`add rsp, 0x28; pop rax; sub rsp, 0x30; ret`) -> 1.
+    std::vector<uint8_t> text_pop = {
+        0x48, 0x83, 0xC4, 0x28,  // add rsp, 0x28
+        0x58,                    // pop rax
+        0x48, 0x83, 0xEC, 0x30,  // sub rsp, 0x30
+        0xC3,                    // ret
+    };
+    WalkHarness h4(build_pe64(text_pop, {}));
+    const FunctionSummary s4 = summarize_function(h4.disasm, h4.ov, base);
+    ASSERT_TRUE(s4.x64_max_stack_args.has_value());
+    EXPECT_EQ(*s4.x64_max_stack_args, 1);
+
+    // `RBP` in `index_reg` (`push rbp; mov rbp, rsp; xor eax, eax; mov rax, [rax+rbp+0x30]; pop rbp; ret`) fails
+    // closed.
+    std::vector<uint8_t> text_bp_idx = {
+        0x55,                          // push rbp
+        0x48, 0x89, 0xE5,              // mov rbp, rsp
+        0x31, 0xC0,                    // xor eax, eax
+        0x48, 0x8B, 0x44, 0x28, 0x30,  // mov rax, [rax + rbp + 0x30]
+        0x5D,                          // pop rbp
+        0xC3,                          // ret
+    };
+    WalkHarness h5(build_pe64(text_bp_idx, {}));
+    const FunctionSummary s5 = summarize_function(h5.disasm, h5.ov, base);
+    EXPECT_FALSE(s5.x64_max_stack_args.has_value());
+
+    // Non-zero SP at `RET` (`add rsp, 0x30; ret`) fails closed (`std::nullopt`).
+    std::vector<uint8_t> text_ret_nz = {
+        0x48, 0x83, 0xC4, 0x30,  // add rsp, 0x30
+        0xC3,                    // ret
+    };
+    WalkHarness h6(build_pe64(text_ret_nz, {}));
+    const FunctionSummary s6 = summarize_function(h6.disasm, h6.ov, base);
+    EXPECT_FALSE(s6.x64_max_stack_args.has_value());
+
+    // `POP [rsp + disp]` computes EA using post-increment RSP: `sub rsp, 8; pop qword ptr [rsp+0x28]; ret` -> 1.
+    std::vector<uint8_t> text_pop_mem = {
+        0x48, 0x83, 0xEC, 0x08,  // sub rsp, 8
+        0x8F, 0x44, 0x24, 0x28,  // pop qword ptr [rsp + 0x28]
+        0xC3,                    // ret
+    };
+    WalkHarness h7(build_pe64(text_pop_mem, {}));
+    const FunctionSummary s7 = summarize_function(h7.disasm, h7.ov, base);
+    ASSERT_TRUE(s7.x64_max_stack_args.has_value());
+    EXPECT_EQ(*s7.x64_max_stack_args, 1);
+
+    // Un-analyzed `CALL` inside callee (`call +5; ret`) fails closed (`std::nullopt`).
+    std::vector<uint8_t> text_call = {
+        0xE8, 0x01, 0x00, 0x00, 0x00,  // call next+1
+        0xC3,                          // ret
+        0xC3,                          // callee: ret
+    };
+    WalkHarness h8(build_pe64(text_call, {}));
+    const FunctionSummary s8 = summarize_function(h8.disasm, h8.ov, base);
+    EXPECT_FALSE(s8.x64_max_stack_args.has_value());
+  }
+
+  // 3. `ValueFacts` unconditional negative cache stays populated across `clear_caches()` even with an
+  //    unrelated `custom_values_` entry present, yet still respects domains registered on cone leaves.
+  {
+    ValueGraph g;
+    ValueFacts facts(g, [](uint64_t, unsigned) -> std::optional<uint64_t> { return std::nullopt; });
+    ValueId x = g.unknown(64);
+    ValueId y = g.unknown(64);
+    ValueId wp = g.unknown(8);
+    ValueId expr = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), x, y, 64);
+    facts.set_values(wp, {1, 2});
+    EXPECT_FALSE(facts.prove_constant(expr).has_value());
+    facts.clear_caches();
+    EXPECT_FALSE(facts.prove_constant(expr).has_value());
+    // Constraining the actual cone leaves MUST bypass the cached negative entry and prove `3 + 4 == 7`.
+    facts.set_values(x, {3});
+    facts.set_values(y, {4});
+    auto folded = facts.prove_constant(expr);
+    ASSERT_TRUE(folded.has_value());
+    EXPECT_EQ(*folded, 7u);
   }
 }

@@ -1131,21 +1131,8 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
       if (cur->getType()->isIntegerTy() && cur->getType()->getIntegerBitWidth() <= kMaxEvalBits) {
         unsigned cur_bits = cur->getType()->getIntegerBitWidth();
         auto opc = bo->getOpcode();
-        bool handled = false;
-        if (opc == llvm::Instruction::And) {
-          auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
-          auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-          auto* mask_c = c1 ? c1 : c0;
-          if (mask_c && mask_c->getValue().popcount() == 1) {
-            res.values.push_back(llvm::APInt(cur_bits, 0));
-            res.values.push_back(mask_c->getValue());
-            res.certainty = DomainCertainty::Proven;
-            handled = true;
-          }
-        }
-        if (!handled &&
-            (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Xor ||
-             opc == llvm::Instruction::Or || opc == llvm::Instruction::And || opc == llvm::Instruction::Mul)) {
+        if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Xor ||
+            opc == llvm::Instruction::Or || opc == llvm::Instruction::And || opc == llvm::Instruction::Mul) {
           StructuralRes la = rec(bo->getOperand(0), depth + 1);
           StructuralRes rb = rec(bo->getOperand(1), depth + 1);
           DomainCertainty cert = combine_and(la.certainty, rb.certainty);
@@ -1172,6 +1159,33 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
           } else {
             res.certainty =
                 (cert == DomainCertainty::CycleAssumed) ? DomainCertainty::CycleAssumed : DomainCertainty::NotProven;
+          }
+        }
+        // Fallback for `x & const_mask` when the masked operand is opaque: every concrete result
+        // must be one of the `2^popcount(mask)` submasks of `mask`.
+        if (res.certainty != DomainCertainty::Proven && opc == llvm::Instruction::And) {
+          auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
+          auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+          auto* mask_c = c1 ? c1 : c0;
+          if (mask_c) {
+            const llvm::APInt& mv = mask_c->getValue();
+            const unsigned pc = mv.popcount();
+            if (pc == 1) {
+              res.values.clear();
+              res.values.push_back(llvm::APInt(cur_bits, 0));
+              res.values.push_back(mv);
+              res.certainty = DomainCertainty::Proven;
+            } else if (pc >= 2 && pc <= 4 && mv.getActiveBits() <= 64 && (uint32_t{1} << pc) <= max_targets) {
+              res.values.clear();
+              const uint64_t m = mv.getZExtValue();
+              uint64_t sub = m;
+              while (true) {
+                res.values.push_back(llvm::APInt(cur_bits, sub));
+                if (sub == 0) break;
+                sub = (sub - 1u) & m;
+              }
+              res.certainty = DomainCertainty::Proven;
+            }
           }
         }
       }

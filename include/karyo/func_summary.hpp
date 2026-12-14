@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,9 @@ struct FunctionSummary {
   bool is_noreturn = false;
   bool writes_global_memory = false;
   uint32_t stdcall_pop_bytes = 0;
+  /// On x86-64, exact upper bound on stack arguments (`[entry_rsp + 0x28 + i*8]`) read by a
+  /// completely analyzed callee (or `std::nullopt` when unknown/incomplete/address-taken).
+  std::optional<int> x64_max_stack_args;
   std::vector<std::string> regs_written;
   std::vector<std::string> regs_preserved;
 };

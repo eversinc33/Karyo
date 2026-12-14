@@ -1115,10 +1115,12 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("va"), nb::arg("size") = 8);
 
   nb::class_<karyo::MemoryArenaSpec>(m, "MemoryArena")
-      .def(nb::init<std::string, karyo::VA, uint64_t>(), nb::arg("name"), nb::arg("base_va"), nb::arg("size"))
+      .def(nb::init<std::string, karyo::VA, uint64_t, bool>(), nb::arg("name"), nb::arg("base_va"), nb::arg("size"),
+           nb::arg("thread_private") = false)
       .def_rw("name", &karyo::MemoryArenaSpec::name)
       .def_rw("base_va", &karyo::MemoryArenaSpec::base_va)
-      .def_rw("size", &karyo::MemoryArenaSpec::size);
+      .def_rw("size", &karyo::MemoryArenaSpec::size)
+      .def_rw("thread_private", &karyo::MemoryArenaSpec::thread_private);
 
   auto make_bin = [](karyo::StateExprKind k) {
     return [k](std::shared_ptr<karyo::StateExpr> self, nb::handle other) -> std::shared_ptr<karyo::StateExpr> {

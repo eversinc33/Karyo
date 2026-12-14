@@ -244,9 +244,15 @@ class ConeOfInfluenceBuilder {
   std::unordered_map<const llvm::Value*, smt::Expr> sym_leaves_;
   uint32_t next_sym_id_ = 0;
 
-  std::unordered_map<const llvm::Value*, smt::Expr> cone_memo_;
+  struct ConeMemoEntry {
+    smt::Expr value;
+    smt::Expr ub;
+    bool has_opaque_leaf = false;
+  };
+  std::unordered_map<const llvm::Value*, ConeMemoEntry> cone_memo_;
   std::vector<smt::Expr> phi_invariants_;
   std::unordered_set<const llvm::PHINode*> constrained_phis_;
+  std::unordered_set<const llvm::PHINode*> in_progress_phis_;
   smt::Expr active_reach_;
   smt::Expr cone_ub_;
   bool track_ub_ = false;
@@ -254,6 +260,7 @@ class ConeOfInfluenceBuilder {
   bool timed_out_ = false;
   bool hit_depth_limit_ = false;
   bool cone_sub_undef_ = false;
+  bool cone_has_opaque_leaf_ = false;
   bool resolve_guarded_const_loads_ = false;
   uint32_t max_load_addrs_ = 32;
   uint32_t load_resolve_depth_ = 0;

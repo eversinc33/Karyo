@@ -4198,3 +4198,174 @@ f:
     EXPECT_EQ(txt.find("icmp eq i32 %a, %z"), std::string::npos) << txt;
   }
 }
+
+TEST(Phase3SmtTest, ConeSliceFreezeAndAcyclicMergePhiSoundness) {
+  // 1. Isolated `FreezeInst` absorbs poison from `add nsw` so an invariant over the frozen value folds,
+  //    while the unfrozen `add nsw` stays conservatively unfolded.
+  {
+    const char* ir = R"(
+define i32 @freeze_absorbs_poison(i32 %x) {
+entry:
+  %a = add nsw i32 %x, 1
+  %f = freeze i32 %a
+  %eq = icmp eq i32 %f, %f
+  br i1 %eq, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    auto decs = karyo::SmtEngine::find_opaque_predicates(mod->module(), karyo::Arch::X86_64);
+    ASSERT_EQ(decs.size(), 1u);
+    EXPECT_TRUE(decs[0].always_true);
+  }
+
+  // 2. Diamond-DAG acyclic merge `PHINode` with shared subexpressions and UB-free `or disjoint` arms
+  //    must fold cleanly (regression for `mentions_phi` visited-set bug and bounded arm-UB proof).
+  {
+    const char* ir = R"(
+define i32 @diamond_acyclic_phi_or_disjoint(i1 %c, i32 %x) {
+entry:
+  %lo = and i32 %x, 15
+  br i1 %c, label %left, label %right
+left:
+  %a1 = or disjoint i32 %lo, 16
+  %a2 = xor i32 %a1, %lo
+  br label %merge
+right:
+  %b1 = or disjoint i32 %lo, 32
+  %b2 = xor i32 %b1, %lo
+  br label %merge
+merge:
+  %p = phi i32 [ %a2, %left ], [ %b2, %right ]
+  %m = and i32 %p, 15
+  %cond = icmp eq i32 %m, 0
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    auto decs = karyo::SmtEngine::find_opaque_predicates(mod->module(), karyo::Arch::X86_64);
+    ASSERT_EQ(decs.size(), 1u);
+    EXPECT_TRUE(decs[0].always_true);
+  }
+
+  // 3. Mutually recursive loop PHIs with non-constant entry must NOT be treated as acyclic merge PHIs.
+  {
+    const char* ir = R"(
+define i1 @counterexample_mutual_phi(i32 %x, i1 %c) {
+entry:
+  br label %loop
+loop:
+  %phi_a = phi i32 [ %x, %entry ], [ %b_plus_1, %latch ]
+  %phi_b = phi i32 [ %x, %entry ], [ %phi_a, %latch ]
+  %diff = sub i32 %phi_a, %x
+  %pred = icmp ult i32 %diff, 2
+  br i1 %pred, label %latch, label %exit
+latch:
+  %b_plus_1 = add i32 %phi_b, 1
+  br i1 %c, label %loop, label %exit
+exit:
+  ret i1 %pred
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    auto decs = karyo::SmtEngine::find_opaque_predicates(mod->module(), karyo::Arch::X86_64);
+    EXPECT_TRUE(decs.empty());
+  }
+
+  // 4. Independent `freeze`s of the same potentially-poison `add nuw` must NOT be equated via
+  //    shared `cone_memo_`, and an outer unfrozen use of `%x` must preserve outer poison/UB.
+  {
+    const char* ir_multi_freeze = R"(
+define void @freeze_memo_distinct(i32 %a) {
+entry:
+  %x = add nuw i32 %a, 2
+  %f1 = freeze i32 %x
+  %f2 = freeze i32 %x
+  %f3 = freeze i32 %x
+  %c1 = icmp eq i32 %f1, %f1
+  %c2 = icmp eq i32 %f2, %f3
+  %cond = and i1 %c1, %c2
+  br i1 %cond, label %t, label %f
+t:
+  ret void
+f:
+  ret void
+}
+)";
+    auto mod1 = karyo::LiftedModule::from_ir(ir_multi_freeze, karyo::Arch::X86_64);
+    ASSERT_NE(mod1, nullptr);
+    EXPECT_TRUE(karyo::SmtEngine::find_opaque_predicates(mod1->module(), karyo::Arch::X86_64).empty());
+
+    const char* ir_outer_poison = R"(
+define void @freeze_memo_outer_ub(i32 %a) {
+entry:
+  %x = add nuw i32 %a, 2
+  %f = freeze i32 %x
+  %c1 = icmp eq i32 %f, %f
+  %c2 = icmp eq i32 %x, %x
+  %cond = and i1 %c1, %c2
+  br i1 %cond, label %yes, label %no
+yes:
+  ret void
+no:
+  ret void
+}
+)";
+    auto mod2 = karyo::LiftedModule::from_ir(ir_outer_poison, karyo::Arch::X86_64);
+    ASSERT_NE(mod2, nullptr);
+    EXPECT_TRUE(karyo::SmtEngine::find_opaque_predicates(mod2->module(), karyo::Arch::X86_64).empty());
+  }
+
+  // 5. Independent `freeze`s wrapping an opaque `LoadInst` or `CallBase` inside pure arithmetic
+  //    (`add %ld, 1`, `add %c, 1`) must NOT be equated via `cone_memo_`.
+  {
+    const char* ir_load_freeze = R"(
+define void @two_freezes_of_add_load(ptr addrspace(1) %p) {
+entry:
+  %ld = load i32, ptr addrspace(1) %p, align 4
+  %x = add i32 %ld, 1
+  %f1 = freeze i32 %x
+  %f2 = freeze i32 %x
+  %eq = icmp eq i32 %f1, %f2
+  br i1 %eq, label %yes, label %no
+yes:
+  ret void
+no:
+  ret void
+}
+)";
+    auto m_ld = karyo::LiftedModule::from_ir(ir_load_freeze, karyo::Arch::X86_64);
+    ASSERT_NE(m_ld, nullptr);
+    EXPECT_TRUE(karyo::SmtEngine::find_opaque_predicates(m_ld->module(), karyo::Arch::X86_64).empty());
+
+    const char* ir_call_freeze = R"(
+declare i32 @ext_opaque_call()
+define void @two_freezes_of_add_call() {
+entry:
+  %c = call i32 @ext_opaque_call()
+  %x = add i32 %c, 1
+  %f1 = freeze i32 %x
+  %f2 = freeze i32 %x
+  %eq = icmp eq i32 %f1, %f2
+  br i1 %eq, label %yes, label %no
+yes:
+  ret void
+no:
+  ret void
+}
+)";
+    auto m_call = karyo::LiftedModule::from_ir(ir_call_freeze, karyo::Arch::X86_64);
+    ASSERT_NE(m_call, nullptr);
+    EXPECT_TRUE(karyo::SmtEngine::find_opaque_predicates(m_call->module(), karyo::Arch::X86_64).empty());
+  }
+}

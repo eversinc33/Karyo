@@ -1,11 +1,22 @@
 #include <karyo/pcode_lowering.hpp>
+#include <karyo/smt_engine.hpp>
 #include <karyo/value_facts.hpp>
+
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
 
 #include <opcodes.hh>
 
 #include <algorithm>
 #include <bit>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 
 namespace karyo {
@@ -27,6 +38,22 @@ ValueFacts::KnownBits zext_or_trunc_kb(ValueFacts::KnownBits kb, unsigned src_bi
   return {(kb.zero & src_mask) | hi_zero, kb.one & src_mask};
 }
 
+bool is_pure_bitwise_op(uint32_t opcode) {
+  switch (static_cast<ghidra::OpCode>(opcode)) {
+    case ghidra::CPUI_INT_AND:
+    case ghidra::CPUI_INT_OR:
+    case ghidra::CPUI_INT_XOR:
+    case ghidra::CPUI_INT_NEGATE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool is_pure_bv_smt_op(uint32_t opcode) {
+  return opcode == ValueGraph::kSelect || is_pure_int_pcode_op(opcode);
+}
+
 }  // namespace
 
 ValueFacts::ValueFacts(ValueGraph& graph, ValueGraph::ImageRead image) : graph_(graph), image_(std::move(image)) {}
@@ -35,7 +62,9 @@ void ValueFacts::clear_caches() {
   known_bits_cache_.clear();
   sources_cache_.clear();
   cases_cache_.clear();
+  value_set_cache_.clear();
   apart_cache_.clear();
+  const_oracle_cache_.clear();
 }
 
 ValueFacts::KnownBits ValueFacts::known_bits(ValueId root) const {
@@ -351,8 +380,13 @@ size_t ValueFacts::source_domain_size(ValueId source) const {
   const KnownBits kb = known_bits(source);
   const uint64_t unk = mask_bits(~(kb.zero | kb.one), n.bits);
   const unsigned w = static_cast<unsigned>(std::popcount(unk));
-  if (w > kMaxSourceBits) return 0;
-  return size_t{1} << w;
+  const size_t kb_sz = (w <= kMaxSourceBits) ? (size_t{1} << w) : 0;
+  if (n.kind == ValueGraph::Kind::Op) {
+    if (const auto* vs = eval_value_set(source); vs && !vs->empty() && (kb_sz == 0 || vs->size() < kb_sz)) {
+      return vs->size();
+    }
+  }
+  return kb_sz;
 }
 
 std::vector<uint64_t> ValueFacts::source_values(ValueId source) const {
@@ -364,9 +398,15 @@ std::vector<uint64_t> ValueFacts::source_values(ValueId source) const {
   const KnownBits kb = known_bits(source);
   const uint64_t unk = mask_bits(~(kb.zero | kb.one), n.bits);
   const unsigned w = static_cast<unsigned>(std::popcount(unk));
-  if (w > kMaxSourceBits) return {};
+  const size_t kb_sz = (w <= kMaxSourceBits) ? (size_t{1} << w) : 0;
+  if (n.kind == ValueGraph::Kind::Op) {
+    if (const auto* vs = eval_value_set(source); vs && !vs->empty() && (kb_sz == 0 || vs->size() < kb_sz)) {
+      return *vs;
+    }
+  }
+  if (kb_sz == 0) return {};
   std::vector<uint64_t> out;
-  out.reserve(size_t{1} << w);
+  out.reserve(kb_sz);
   uint64_t sub = 0;
   do {
     out.push_back(kb.one | sub);
@@ -396,10 +436,537 @@ void ValueFacts::set_values(ValueId unknown, std::vector<uint64_t> values) {
   }
   custom_values_[unknown] = std::move(values);
   // Invalidate cached results that may depend on `unknown`.
-  known_bits_cache_.clear();
-  sources_cache_.clear();
-  cases_cache_.clear();
-  apart_cache_.clear();
+  clear_caches();
+}
+
+void ValueFacts::clear_values(ValueId unknown) {
+  if (custom_values_.erase(unknown) > 0) {
+    clear_caches();
+  }
+}
+
+const std::vector<uint64_t>* ValueFacts::registered_values(ValueId unknown) const {
+  auto it = custom_values_.find(unknown);
+  return (it != custom_values_.end()) ? &it->second : nullptr;
+}
+
+std::optional<uint64_t> ValueFacts::try_prove_const_truth_table(ValueId root) const {
+  if (root == 0 || root >= graph_.size()) return std::nullopt;
+  const ValueGraph::Node rn = graph_.node(root);
+  if (rn.kind != ValueGraph::Kind::Op || rn.bits == 0 || rn.bits > 64 || !is_pure_bitwise_op(rn.opcode)) {
+    return std::nullopt;
+  }
+  const unsigned width = rn.bits;
+
+  constexpr size_t kMaxNodes = 256;
+  constexpr size_t kMaxLeaves = 6;
+
+  struct Step {
+    enum class Kind : uint8_t { Const, Leaf, Op };
+    Kind kind = Kind::Const;
+    uint32_t opcode = 0;
+    uint32_t a_idx = 0;
+    uint32_t b_idx = 0;
+    uint64_t imm = 0;
+  };
+
+  std::vector<Step> steps;
+  std::unordered_map<ValueId, uint32_t> id_to_step;
+  std::unordered_map<ValueId, uint32_t> leaf_to_var;
+  uint32_t num_vars = 0;
+  bool aborted = false;
+
+  struct Frame {
+    ValueId id;
+    bool expanded;
+  };
+  std::vector<Frame> stk;
+  stk.push_back({root, false});
+
+  while (!stk.empty()) {
+    const Frame f = stk.back();
+    stk.pop_back();
+    if (id_to_step.contains(f.id)) continue;
+    if (steps.size() >= kMaxNodes) {
+      aborted = true;
+      break;
+    }
+
+    const ValueGraph::Node n = graph_.node(f.id);
+    if (n.kind == ValueGraph::Kind::Constant && n.bits == width) {
+      const uint32_t idx = static_cast<uint32_t>(steps.size());
+      steps.push_back(Step{Step::Kind::Const, 0, 0, 0, mask_bits(n.imm, width)});
+      id_to_step.emplace(f.id, idx);
+      continue;
+    }
+
+    const bool expandable = (n.kind == ValueGraph::Kind::Op && n.bits == width && is_pure_bitwise_op(n.opcode) &&
+                             n.a != 0 && graph_.bits(n.a) == width && (n.b == 0 || graph_.bits(n.b) == width));
+    if (!expandable) {
+      uint32_t v_idx = 0;
+      if (auto vit = leaf_to_var.find(f.id); vit != leaf_to_var.end()) {
+        v_idx = vit->second;
+      } else {
+        if (num_vars >= kMaxLeaves) {
+          aborted = true;
+          break;
+        }
+        v_idx = num_vars++;
+        leaf_to_var.emplace(f.id, v_idx);
+      }
+      const uint32_t idx = static_cast<uint32_t>(steps.size());
+      steps.push_back(Step{Step::Kind::Leaf, 0, v_idx, 0, 0});
+      id_to_step.emplace(f.id, idx);
+      continue;
+    }
+
+    if (!f.expanded) {
+      stk.push_back({f.id, true});
+      if (n.b != 0 && !id_to_step.contains(n.b)) stk.push_back({n.b, false});
+      if (!id_to_step.contains(n.a)) stk.push_back({n.a, false});
+      continue;
+    }
+
+    const uint32_t idx = static_cast<uint32_t>(steps.size());
+    steps.push_back(Step{Step::Kind::Op, n.opcode, id_to_step.at(n.a), (n.b != 0) ? id_to_step.at(n.b) : 0u, 0});
+    id_to_step.emplace(f.id, idx);
+  }
+
+  if (aborted || steps.empty() || num_vars == 0) return std::nullopt;
+
+  uint64_t basis[kMaxLeaves]{};
+  for (uint32_t v = 0; v < num_vars; ++v) {
+    uint64_t m = 0;
+    for (unsigned lane = 0; lane < 64u; ++lane) {
+      if ((lane >> v) & 1u) m |= (uint64_t{1} << lane);
+    }
+    basis[v] = m;
+  }
+
+  std::vector<uint64_t> vals(steps.size());
+  uint64_t result = 0;
+  for (unsigned bit = 0; bit < width; ++bit) {
+    for (size_t i = 0; i < steps.size(); ++i) {
+      const Step& s = steps[i];
+      if (s.kind == Step::Kind::Const) {
+        vals[i] = ((s.imm >> bit) & 1u) ? ~uint64_t{0} : uint64_t{0};
+      } else if (s.kind == Step::Kind::Leaf) {
+        vals[i] = basis[s.a_idx];
+      } else {
+        switch (static_cast<ghidra::OpCode>(s.opcode)) {
+          case ghidra::CPUI_INT_AND:
+            vals[i] = vals[s.a_idx] & vals[s.b_idx];
+            break;
+          case ghidra::CPUI_INT_OR:
+            vals[i] = vals[s.a_idx] | vals[s.b_idx];
+            break;
+          case ghidra::CPUI_INT_XOR:
+            vals[i] = vals[s.a_idx] ^ vals[s.b_idx];
+            break;
+          case ghidra::CPUI_INT_NEGATE:
+            vals[i] = ~vals[s.a_idx];
+            break;
+          default:
+            return std::nullopt;
+        }
+      }
+    }
+    const uint64_t r = vals.back();
+    if (r == ~uint64_t{0}) {
+      result |= (uint64_t{1} << bit);
+    } else if (r != 0) {
+      return std::nullopt;
+    }
+  }
+  return mask_bits(result, width);
+}
+
+std::optional<uint64_t> ValueFacts::try_prove_const_smt(ValueId root, bool* out_used_domain,
+                                                        std::vector<ValueId>* out_leaves, bool* out_aborted) const {
+  if (out_used_domain) *out_used_domain = false;
+  if (out_leaves) out_leaves->clear();
+  if (out_aborted) *out_aborted = false;
+  if (root == 0 || root >= graph_.size()) return std::nullopt;
+  const ValueGraph::Node rn = graph_.node(root);
+  if (rn.kind != ValueGraph::Kind::Op || rn.bits == 0 || rn.bits > 64 || (rn.bits % 8u) != 0 ||
+      !is_pure_bv_smt_op(rn.opcode)) {
+    if (out_aborted) *out_aborted = true;
+    return std::nullopt;
+  }
+
+  constexpr size_t kMaxNodes = 256;
+  constexpr size_t kMaxLeaves = 32;
+
+  std::vector<ValueId> order;
+  std::unordered_map<ValueId, uint32_t> id_to_pos;
+  std::unordered_map<ValueId, uint32_t> nonconst_refs;
+  std::vector<ValueId> leaves;
+  std::unordered_map<ValueId, uint32_t> leaf_to_arg;
+  std::vector<uint64_t> cone_consts;
+  bool aborted = false;
+
+  auto is_expandable = [&](const ValueGraph::Node& n) -> bool {
+    if (n.kind != ValueGraph::Kind::Op || n.bits == 0 || n.bits > 64 || (n.bits % 8u) != 0 ||
+        !is_pure_bv_smt_op(n.opcode)) {
+      return false;
+    }
+    auto ok_child = [&](ValueId cid) -> bool {
+      if (cid == 0) return true;
+      const unsigned cb = graph_.bits(cid);
+      return cb > 0 && cb <= 64 && (cb % 8u) == 0;
+    };
+    if (!ok_child(n.a) || !ok_child(n.b)) return false;
+    if (n.opcode == ValueGraph::kSelect && !ok_child(static_cast<ValueId>(n.imm))) return false;
+    return true;
+  };
+
+  struct Frame {
+    ValueId id;
+    bool expanded;
+  };
+  std::vector<Frame> stk;
+  stk.push_back({root, false});
+
+  while (!stk.empty()) {
+    const Frame f = stk.back();
+    stk.pop_back();
+    if (id_to_pos.contains(f.id)) continue;
+    if (order.size() >= kMaxNodes) {
+      aborted = true;
+      break;
+    }
+
+    const ValueGraph::Node n = graph_.node(f.id);
+    if (n.kind == ValueGraph::Kind::Constant) {
+      if (cone_consts.size() < 16) cone_consts.push_back(mask_bits(n.imm, n.bits));
+      id_to_pos.emplace(f.id, static_cast<uint32_t>(order.size()));
+      order.push_back(f.id);
+      continue;
+    }
+
+    if (!is_expandable(n)) {
+      if (n.bits == 0 || n.bits > 64) {
+        aborted = true;
+        break;
+      }
+      if (!leaf_to_arg.contains(f.id)) {
+        if (leaves.size() >= kMaxLeaves) {
+          aborted = true;
+          break;
+        }
+        leaf_to_arg.emplace(f.id, static_cast<uint32_t>(leaves.size()));
+        leaves.push_back(f.id);
+      }
+      id_to_pos.emplace(f.id, static_cast<uint32_t>(order.size()));
+      order.push_back(f.id);
+      continue;
+    }
+
+    if (!f.expanded) {
+      stk.push_back({f.id, true});
+      auto note_child = [&](ValueId cid) {
+        if (cid == 0) return;
+        if (graph_.node(cid).kind != ValueGraph::Kind::Constant) {
+          ++nonconst_refs[cid];
+        }
+        if (!id_to_pos.contains(cid)) stk.push_back({cid, false});
+      };
+      if (n.opcode == ValueGraph::kSelect) {
+        note_child(n.b);
+        note_child(n.a);
+        note_child(static_cast<ValueId>(n.imm));
+      } else {
+        note_child(n.b);
+        note_child(n.a);
+      }
+      continue;
+    }
+
+    id_to_pos.emplace(f.id, static_cast<uint32_t>(order.size()));
+    order.push_back(f.id);
+  }
+
+  if (aborted || order.empty() || leaves.empty()) {
+    if (out_aborted) *out_aborted = true;
+    return std::nullopt;
+  }
+  if (out_leaves) *out_leaves = leaves;
+
+  // Gather optional registered finite domains for leaves.
+  bool used_domain = false;
+  std::vector<std::vector<uint64_t>> leaf_domains(leaves.size());
+  for (size_t i = 0; i < leaves.size(); ++i) {
+    if (auto cit = custom_values_.find(leaves[i]); cit != custom_values_.end() && !cit->second.empty()) {
+      leaf_domains[i] = cit->second;
+      used_domain = true;
+    }
+  }
+  if (out_used_domain) *out_used_domain = used_domain;
+
+  // A read-once expression tree with no constrained leaf domains cannot cancel its own variables
+  // into a non-trivial MBA constant (and single-leaf masks/shifts are already caught by `KnownBits`).
+  bool has_shared_var = false;
+  for (const auto& [cid, cnt] : nonconst_refs) {
+    if (cnt >= 2) {
+      has_shared_var = true;
+      break;
+    }
+  }
+  if (!used_domain && !has_shared_var) return std::nullopt;
+
+  // Fast concrete probe filter (corner values, constants appearing in the cone +/- 1, plus random probes)
+  // using single-owner `ValueGraph::apply` so non-constant comparisons/expressions reject in <1us.
+  std::sort(cone_consts.begin(), cone_consts.end());
+  cone_consts.erase(std::unique(cone_consts.begin(), cone_consts.end()), cone_consts.end());
+
+  std::vector<uint64_t> probe_seeds = {0ULL, ~uint64_t{0}, 1ULL, uint64_t{1} << 63, (uint64_t{1} << 63) - 1ULL};
+  for (uint64_t c : cone_consts) {
+    probe_seeds.push_back(c);
+    probe_seeds.push_back(c - 1ULL);
+    probe_seeds.push_back(c + 1ULL);
+  }
+  const size_t total_probes = probe_seeds.size() + 4u;
+
+  std::mt19937_64 rng(static_cast<uint64_t>(root) * 2654435761ULL + 17ULL);
+  std::vector<uint64_t> pvals(order.size());
+  uint64_t candidate = 0;
+  for (size_t p = 0; p < total_probes; ++p) {
+    std::vector<uint64_t> lvals(leaves.size());
+    for (size_t i = 0; i < leaves.size(); ++i) {
+      const unsigned lb = graph_.bits(leaves[i]);
+      if (!leaf_domains[i].empty()) {
+        const auto& dom = leaf_domains[i];
+        lvals[i] = (p < dom.size()) ? dom[p] : dom[static_cast<size_t>(rng() % dom.size())];
+      } else if (p < probe_seeds.size()) {
+        // Diversify leaf assignments across corner seeds so multi-leaf differences (`a - b`, `a == b`)
+        // falsify immediately rather than aliasing every leaf to the same value.
+        const size_t seed_idx = (p == 0 || leaves.size() == 1) ? p : ((p + i * 3u) % probe_seeds.size());
+        uint64_t s = probe_seeds[seed_idx];
+        if (seed_idx == 3 && lb < 64) s = uint64_t{1} << (lb - 1u);
+        else if (seed_idx == 4 && lb < 64) s = (uint64_t{1} << (lb - 1u)) - 1ULL;
+        lvals[i] = mask_bits(s, lb);
+      } else {
+        lvals[i] = mask_bits(rng(), lb);
+      }
+    }
+
+    for (size_t i = 0; i < order.size(); ++i) {
+      const ValueId nid = order[i];
+      const ValueGraph::Node n = graph_.node(nid);
+      if (n.kind == ValueGraph::Kind::Constant) {
+        pvals[i] = mask_bits(n.imm, n.bits);
+      } else if (auto lit = leaf_to_arg.find(nid); lit != leaf_to_arg.end()) {
+        pvals[i] = lvals[lit->second];
+      } else if (n.opcode == ValueGraph::kSelect) {
+        const uint64_t cv = pvals[id_to_pos.at(static_cast<ValueId>(n.imm))];
+        const uint64_t tv = pvals[id_to_pos.at(n.a)];
+        const uint64_t fv = pvals[id_to_pos.at(n.b)];
+        auto v = graph_.apply(nid, tv, fv, cv, image_);
+        if (!v) return std::nullopt;
+        pvals[i] = *v;
+      } else {
+        const uint64_t va = (n.a != 0) ? pvals[id_to_pos.at(n.a)] : 0ULL;
+        const uint64_t vb = (n.b != 0) ? pvals[id_to_pos.at(n.b)] : 0ULL;
+        auto v = graph_.apply(nid, va, vb, 0, image_);
+        if (!v) return std::nullopt;
+        pvals[i] = *v;
+      }
+    }
+    const uint64_t res = pvals.back();
+    if (p == 0) {
+      candidate = res;
+    } else if (res != candidate) {
+      return std::nullopt;
+    }
+  }
+
+  // All probes matched `candidate`: lower the pure cone via single-owner `lower_pure_pcode_op` and
+  // formally prove `ret == candidate` via read-only `SmtEngine::prove_pure_return_constant`.
+  llvm::LLVMContext lctx;
+  llvm::Module lmod("karyo_vf_const_probe", lctx);
+  std::vector<llvm::Type*> arg_tys;
+  arg_tys.reserve(leaves.size());
+  for (ValueId lid : leaves) {
+    arg_tys.push_back(llvm::Type::getIntNTy(lctx, graph_.bits(lid)));
+  }
+  llvm::Type* ret_ty = llvm::Type::getIntNTy(lctx, rn.bits);
+  auto* fty = llvm::FunctionType::get(ret_ty, arg_tys, false);
+  auto* fn = llvm::Function::Create(fty, llvm::Function::ExternalLinkage, "probe", lmod);
+  auto* bb = llvm::BasicBlock::Create(lctx, "entry", fn);
+  llvm::IRBuilder<> ir(bb);
+
+  std::vector<llvm::Value*> lvals(order.size(), nullptr);
+  for (size_t i = 0; i < order.size(); ++i) {
+    const ValueId nid = order[i];
+    const ValueGraph::Node n = graph_.node(nid);
+    if (n.kind == ValueGraph::Kind::Constant) {
+      lvals[i] = llvm::ConstantInt::get(llvm::Type::getIntNTy(lctx, n.bits), mask_bits(n.imm, n.bits));
+    } else if (auto lit = leaf_to_arg.find(nid); lit != leaf_to_arg.end()) {
+      lvals[i] = fn->getArg(lit->second);
+    } else if (n.opcode == ValueGraph::kSelect) {
+      llvm::Value* cv = lvals[id_to_pos.at(static_cast<ValueId>(n.imm))];
+      llvm::Value* i1_c = ir.CreateICmpNE(cv, llvm::ConstantInt::get(cv->getType(), 0));
+      llvm::Value* tv = coerce_pcode_int(ir, lvals[id_to_pos.at(n.a)], n.bits);
+      llvm::Value* fv = coerce_pcode_int(ir, lvals[id_to_pos.at(n.b)], n.bits);
+      lvals[i] = ir.CreateSelect(i1_c, tv, fv);
+    } else {
+      llvm::SmallVector<llvm::Value*, 2> inps;
+      if (n.a != 0) inps.push_back(lvals[id_to_pos.at(n.a)]);
+      if (n.b != 0) inps.push_back(lvals[id_to_pos.at(n.b)]);
+      const uint32_t out_bytes = std::max<uint32_t>(1u, n.bits / 8u);
+      llvm::Value* r = lower_pure_pcode_op(ir, lmod, n.opcode, inps, out_bytes, n.imm);
+      if (!r || ir.GetInsertBlock() != bb) return std::nullopt;
+      if (r->getType()->getIntegerBitWidth() != n.bits) {
+        r = coerce_pcode_int(ir, r, n.bits);
+      }
+      lvals[i] = r;
+    }
+  }
+  ir.CreateRet(coerce_pcode_int(ir, lvals.back(), rn.bits));
+
+  if (SmtEngine::prove_pure_return_constant(lmod, *fn, candidate, leaf_domains, /*timeout_ms=*/50)) {
+    return candidate;
+  }
+  return std::nullopt;
+}
+
+std::optional<uint64_t> ValueFacts::prove_constant(ValueId id, const Constraints* path, bool allow_smt) {
+  if (id == 0 || id >= graph_.size()) return std::nullopt;
+  if (auto c = graph_.constant_of(id)) return c;
+  const ValueGraph::Node n = graph_.node(id);
+  if (n.bits == 0 || n.bits > 64) return std::nullopt;
+
+  const bool has_path = (path != nullptr && !path->empty());
+  auto uncond_entry_blocks_smt = [&](const UncondConstEntry& e) -> bool {
+    if (e.value.has_value() || e.aborted) return true;
+    for (ValueId lv : e.leaves) {
+      if (custom_values_.contains(lv)) return false;
+    }
+    return true;
+  };
+  if (auto uit = uncond_const_cache_.find(id); uit != uncond_const_cache_.end() && uit->second.value.has_value()) {
+    return uit->second.value;
+  }
+  if (auto it = const_oracle_cache_.find(id); it != const_oracle_cache_.end()) {
+    if (it->second.kind == ConstOracleKind::Const) return it->second.value;
+    if (!has_path && (it->second.kind == ConstOracleKind::FullNonConst || !allow_smt)) return std::nullopt;
+  }
+
+  // Tier 1a: `KnownBits` (instant for constants, single-element domains, and bitwise masks).
+  const uint64_t mask = mask_bits(~uint64_t{0}, n.bits);
+  const KnownBits kb = known_bits(id);
+  if ((kb.zero | kb.one) == mask) {
+    const uint64_t c = kb.one & mask;
+    const_oracle_cache_[id] = ConstOracleEntry{ConstOracleKind::Const, c};
+    return c;
+  }
+
+  // Tier 1b: Finite-domain enumeration (handles small sources & path constraints).
+  if (auto vals = values(id, 1, path); vals && vals->size() == 1) {
+    const uint64_t c = (*vals)[0];
+    if (!has_path) const_oracle_cache_[id] = ConstOracleEntry{ConstOracleKind::Const, c};
+    return c;
+  }
+
+  if (n.kind != ValueGraph::Kind::Op) {
+    if (!has_path) const_oracle_cache_[id] = ConstOracleEntry{ConstOracleKind::FullNonConst, 0};
+    return std::nullopt;
+  }
+
+  // If oracle was already computed as non-constant under current domains at this tier, avoid re-running under `path`.
+  if (auto it = const_oracle_cache_.find(id);
+      it != const_oracle_cache_.end() && (it->second.kind == ConstOracleKind::FullNonConst || !allow_smt)) {
+    return std::nullopt;
+  }
+
+  // Tier 2: Exact 64-lane bit-parallel truth table for pure bitwise cones (sub-microsecond, zero solver calls).
+  auto uit = uncond_const_cache_.find(id);
+  if (uit == uncond_const_cache_.end()) {
+    if (auto tc = try_prove_const_truth_table(id)) {
+      uncond_const_cache_[id] = UncondConstEntry{*tc, {}, false};
+      const_oracle_cache_[id] = ConstOracleEntry{ConstOracleKind::Const, *tc};
+      return *tc;
+    }
+  }
+
+  if (!allow_smt) {
+    if (!const_oracle_cache_.contains(id)) {
+      const_oracle_cache_[id] = ConstOracleEntry{ConstOracleKind::FastNonConst, 0};
+    }
+    return std::nullopt;
+  }
+
+  // Tier 3: Probe-guarded Bitwuzla proof for mixed-arithmetic/bitwise MBA cones (address/VIP/transfer boundaries).
+  if (uit == uncond_const_cache_.end() || !uncond_entry_blocks_smt(uit->second)) {
+    bool used_domain = false;
+    std::vector<ValueId> cone_leaves;
+    bool cone_aborted = false;
+    if (auto sc = try_prove_const_smt(id, &used_domain, &cone_leaves, &cone_aborted)) {
+      if (!used_domain) uncond_const_cache_[id] = UncondConstEntry{*sc, {}, false};
+      const_oracle_cache_[id] = ConstOracleEntry{ConstOracleKind::Const, *sc};
+      return *sc;
+    }
+    if (!used_domain) {
+      uncond_const_cache_[id] = UncondConstEntry{std::nullopt, std::move(cone_leaves), cone_aborted};
+    }
+  }
+
+  const_oracle_cache_[id] = ConstOracleEntry{ConstOracleKind::FullNonConst, 0};
+  return std::nullopt;
+}
+
+ValueId ValueFacts::collapse_const_subexprs(ValueId id) {
+  if (id == 0 || id >= graph_.size()) return id;
+  if (graph_.constant_of(id).has_value() || sources(id) != nullptr) return id;
+
+  std::unordered_map<ValueId, ValueId> memo;
+  std::function<ValueId(ValueId, unsigned)> go = [&](ValueId cur, unsigned depth) -> ValueId {
+    if (cur == 0 || cur >= graph_.size() || depth > 64) return cur;
+    if (auto it = memo.find(cur); it != memo.end()) return it->second;
+    const ValueGraph::Node n = graph_.node(cur);
+    if (n.kind != ValueGraph::Kind::Op) {
+      memo.emplace(cur, cur);
+      return cur;
+    }
+    if (sources(cur) != nullptr) {
+      memo.emplace(cur, cur);
+      return cur;
+    }
+    if (auto c = prove_constant(cur)) {
+      const ValueId cv = graph_.constant(*c, n.bits);
+      memo.emplace(cur, cv);
+      return cv;
+    }
+    ValueId res = cur;
+    if (n.opcode == ValueGraph::kSelect) {
+      const ValueId cid = static_cast<ValueId>(n.imm);
+      const ValueId nc = go(cid, depth + 1);
+      const ValueId na = go(n.a, depth + 1);
+      const ValueId nb = go(n.b, depth + 1);
+      if (nc != cid || na != n.a || nb != n.b) {
+        res = graph_.select(nc, na, nb);
+      }
+    } else if (n.opcode == ValueGraph::kImageLoad) {
+      const ValueId na = go(n.a, depth + 1);
+      if (na != n.a) {
+        res = graph_.image_load(na, static_cast<unsigned>(n.imm));
+      }
+    } else {
+      const ValueId na = (n.a != 0) ? go(n.a, depth + 1) : 0;
+      const ValueId nb = (n.b != 0) ? go(n.b, depth + 1) : 0;
+      if (na != n.a || nb != n.b) {
+        res = graph_.op(n.opcode, na, nb, n.bits, n.imm);
+      }
+    }
+    if (res != cur && !graph_.constant_of(res) && sources(res) == nullptr) {
+      if (auto c = prove_constant(res)) {
+        res = graph_.constant(*c, graph_.bits(res));
+      }
+    }
+    memo.emplace(cur, res);
+    return res;
+  };
+  return go(id, 0);
 }
 
 const std::vector<ValueId>* ValueFacts::sources(ValueId root) {
@@ -519,9 +1086,15 @@ const std::vector<ValueId>* ValueFacts::sources(ValueId root) {
       continue;
     }
 
-    // Fallback leaf abstraction: if known-bits analysis bounds `f.id` to at most
-    // `kMaxSourceBits` unknown bits (covering booleans, <=8-bit values, sparse bit masks,
-    // De Morgan NAND/OR masks, and shifted/extended slices), treat `f.id` itself as a finite source.
+    // Fallback leaf abstraction: when exact child Cartesian product exceeds `kMaxCases` or hits an
+    // unbounded condition, abstract `f.id` as a finite source if either a sound bottom-up finite
+    // value set (`eval_value_set`, e.g. deep join ladders or `select(unbounded_cond, C1, C2)`) or
+    // `KnownBits` (<= `kMaxSourceBits` unknown bits) bounds its domain (`source_values` picks the
+    // strictly tighter of the two).
+    if (const auto* vs = eval_value_set(f.id); vs && !vs->empty()) {
+      sources_cache_.emplace(f.id, std::vector<ValueId>{f.id});
+      continue;
+    }
     const KnownBits kb = known_bits(f.id);
     const uint64_t unk = mask_bits(~(kb.zero | kb.one), n.bits);
     if (static_cast<unsigned>(std::popcount(unk)) <= kMaxSourceBits) {
@@ -558,7 +1131,12 @@ bool ValueFacts::compute_cases(ValueId id, std::vector<uint64_t>& out) {
     src_index.emplace((*srcs)[i], i);
   }
 
-  std::unordered_map<ValueId, std::vector<uint64_t>> cols;
+  std::unordered_map<ValueId, std::vector<uint64_t>> owned_cols;
+  std::unordered_map<ValueId, const std::vector<uint64_t>*> cols;
+  auto store_col = [&](ValueId cid, std::vector<uint64_t>&& vec) {
+    auto [it, _] = owned_cols.insert_or_assign(cid, std::move(vec));
+    cols[cid] = &it->second;
+  };
   struct Frame {
     ValueId id;
     bool expanded;
@@ -580,14 +1158,69 @@ bool ValueFacts::compute_cases(ValueId id, std::vector<uint64_t>& out) {
       for (size_t r = 0; r < total; ++r) {
         col[r] = d[(r / stride) % dsz];
       }
-      cols.emplace(f.id, std::move(col));
+      store_col(f.id, std::move(col));
       work_done_ += total;
       continue;
     }
 
+    // Reuse previously cached sub-expression columns without re-evaluating ancestor DAGs.
+    if (f.id != id) {
+      if (auto cit = cases_cache_.find(f.id); cit != cases_cache_.end() && cit->second) {
+        const auto& cached = *cit->second;
+        const auto* csrcs = sources(f.id);
+        if (csrcs) {
+          if (*csrcs == *srcs && cached.size() == total) {
+            cols.emplace(f.id, &cached);
+            continue;
+          }
+          const size_t ck = csrcs->size();
+          std::vector<size_t> map_pos(ck);
+          std::vector<size_t> c_sizes(ck);
+          std::vector<size_t> c_strides(ck, 1);
+          size_t c_total = 1;
+          bool subset_ok = true;
+          for (size_t ci = 0; ci < ck; ++ci) {
+            auto pit = src_index.find((*csrcs)[ci]);
+            if (pit == src_index.end()) {
+              subset_ok = false;
+              break;
+            }
+            map_pos[ci] = pit->second;
+            c_sizes[ci] = doms[pit->second].size();
+            if (c_sizes[ci] == 0 || c_total > cached.size() / c_sizes[ci]) {
+              subset_ok = false;
+              break;
+            }
+            c_total *= c_sizes[ci];
+          }
+          if (subset_ok && c_total == cached.size()) {
+            for (size_t ci = ck; ci > 0; --ci) {
+              c_strides[ci - 1] = (ci == ck) ? 1 : (c_strides[ci] * c_sizes[ci]);
+            }
+            std::vector<uint64_t> col(total);
+            if (ck == 0) {
+              std::fill(col.begin(), col.end(), cached[0]);
+            } else {
+              for (size_t r = 0; r < total; ++r) {
+                size_t cr = 0;
+                for (size_t ci = 0; ci < ck; ++ci) {
+                  const size_t si = map_pos[ci];
+                  cr += ((r / strides[si]) % doms[si].size()) * c_strides[ci];
+                }
+                col[r] = cached[cr];
+              }
+            }
+            store_col(f.id, std::move(col));
+            work_done_ += total;
+            continue;
+          }
+        }
+      }
+    }
+
     const ValueGraph::Node& n = graph_.node(f.id);
     if (n.kind == ValueGraph::Kind::Constant) {
-      cols.emplace(f.id, std::vector<uint64_t>(total, n.imm));
+      store_col(f.id, std::vector<uint64_t>(total, n.imm));
       work_done_ += total;
       continue;
     }
@@ -613,23 +1246,23 @@ bool ValueFacts::compute_cases(ValueId id, std::vector<uint64_t>& out) {
 
     std::vector<uint64_t> col(total);
     if (n.opcode == ValueGraph::kSelect) {
-      const auto& cc = cols.at(static_cast<ValueId>(n.imm));
-      const auto& ca = cols.at(n.a);
-      const auto& cb = cols.at(n.b);
+      const auto& cc = *cols.at(static_cast<ValueId>(n.imm));
+      const auto& ca = *cols.at(n.a);
+      const auto& cb = *cols.at(n.b);
       const unsigned cbits = graph_.bits(static_cast<ValueId>(n.imm));
       for (size_t r = 0; r < total; ++r) {
         col[r] = (mask_bits(cc[r], cbits) != 0) ? mask_bits(ca[r], n.bits) : mask_bits(cb[r], n.bits);
       }
     } else if (n.opcode == ValueGraph::kImageLoad) {
-      const auto& ca = cols.at(n.a);
+      const auto& ca = *cols.at(n.a);
       for (size_t r = 0; r < total; ++r) {
         auto v = graph_.apply(f.id, ca[r], 0, 0, image_);
         if (!v) return false;
         col[r] = *v;
       }
     } else {
-      const auto& ca = cols.at(n.a);
-      const std::vector<uint64_t>* cb_ptr = (n.b != 0) ? &cols.at(n.b) : nullptr;
+      const auto& ca = *cols.at(n.a);
+      const std::vector<uint64_t>* cb_ptr = (n.b != 0) ? cols.at(n.b) : nullptr;
       for (size_t r = 0; r < total; ++r) {
         auto v = graph_.apply(f.id, ca[r], cb_ptr ? (*cb_ptr)[r] : 0, 0, image_);
         if (!v) return false;
@@ -637,10 +1270,15 @@ bool ValueFacts::compute_cases(ValueId id, std::vector<uint64_t>& out) {
       }
     }
     work_done_ += total;
-    cols.emplace(f.id, std::move(col));
+    store_col(f.id, std::move(col));
   }
 
-  out = std::move(cols.at(id));
+  auto oit = owned_cols.find(id);
+  if (oit != owned_cols.end()) {
+    out = std::move(oit->second);
+  } else {
+    out = *cols.at(id);
+  }
   return true;
 }
 
@@ -906,6 +1544,204 @@ ValueFacts::Constraints ValueFacts::constraints_that(ValueId id, uint64_t value,
   return out;
 }
 
+const std::vector<uint64_t>* ValueFacts::eval_value_set(ValueId root) const {
+  constexpr size_t kMaxValueSet = 64;
+  constexpr size_t kMaxPairProduct = 256;
+  constexpr size_t kMaxWalkNodes = 4096;
+
+  if (root == 0 || root >= graph_.size()) return nullptr;
+  if (auto it = value_set_cache_.find(root); it != value_set_cache_.end()) {
+    return it->second ? &(*it->second) : nullptr;
+  }
+
+  struct Frame {
+    ValueId id;
+    bool expanded;
+  };
+  std::vector<Frame> stack;
+  stack.push_back({root, false});
+  size_t visited = 0;
+
+  while (!stack.empty()) {
+    const Frame f = stack.back();
+    stack.pop_back();
+    if (value_set_cache_.contains(f.id)) continue;
+    if (++visited > kMaxWalkNodes) return nullptr;
+
+    if (f.id == 0 || f.id >= graph_.size()) {
+      value_set_cache_.emplace(f.id, std::nullopt);
+      continue;
+    }
+    const ValueGraph::Node n = graph_.node(f.id);
+    if (n.bits == 0 || n.bits > 64) {
+      value_set_cache_.emplace(f.id, std::nullopt);
+      continue;
+    }
+    if (n.kind == ValueGraph::Kind::Constant) {
+      value_set_cache_.emplace(f.id, std::vector<uint64_t>{mask_bits(n.imm, n.bits)});
+      continue;
+    }
+    if (n.kind == ValueGraph::Kind::Unknown) {
+      if (auto cit = custom_values_.find(f.id);
+          cit != custom_values_.end() && !cit->second.empty() && cit->second.size() <= kMaxValueSet) {
+        value_set_cache_.emplace(f.id, cit->second);
+      } else {
+        value_set_cache_.emplace(f.id, std::nullopt);
+      }
+      continue;
+    }
+
+    const bool is_float_op = (n.opcode >= static_cast<uint32_t>(ghidra::CPUI_FLOAT_EQUAL) &&
+                              n.opcode <= static_cast<uint32_t>(ghidra::CPUI_FLOAT_ROUND));
+    if (is_float_op) {
+      value_set_cache_.emplace(f.id, std::nullopt);
+      continue;
+    }
+
+    if (n.opcode == ValueGraph::kSelect) {
+      const ValueId cond_id = static_cast<ValueId>(n.imm);
+      if (auto cc = graph_.constant_of(cond_id)) {
+        const ValueId live = (*cc != 0) ? n.a : n.b;
+        if (!f.expanded && !value_set_cache_.contains(live)) {
+          stack.push_back({f.id, true});
+          stack.push_back({live, false});
+          continue;
+        }
+        auto lit = value_set_cache_.find(live);
+        value_set_cache_.emplace(f.id, (lit != value_set_cache_.end()) ? lit->second : std::nullopt);
+        continue;
+      }
+      if (!f.expanded) {
+        stack.push_back({f.id, true});
+        if (!value_set_cache_.contains(n.a)) stack.push_back({n.a, false});
+        if (n.b != n.a && !value_set_cache_.contains(n.b)) stack.push_back({n.b, false});
+        continue;
+      }
+      auto ait = value_set_cache_.find(n.a);
+      auto bit = value_set_cache_.find(n.b);
+      if (ait == value_set_cache_.end() || !ait->second || bit == value_set_cache_.end() || !bit->second) {
+        value_set_cache_.emplace(f.id, std::nullopt);
+        continue;
+      }
+      std::vector<uint64_t> merged;
+      merged.reserve(ait->second->size() + bit->second->size());
+      merged.insert(merged.end(), ait->second->begin(), ait->second->end());
+      merged.insert(merged.end(), bit->second->begin(), bit->second->end());
+      std::sort(merged.begin(), merged.end());
+      merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
+      if (merged.size() > kMaxValueSet) {
+        value_set_cache_.emplace(f.id, std::nullopt);
+      } else {
+        value_set_cache_.emplace(f.id, std::move(merged));
+      }
+      continue;
+    }
+
+    if (n.opcode == ValueGraph::kImageLoad) {
+      if (!image_) {
+        value_set_cache_.emplace(f.id, std::nullopt);
+        continue;
+      }
+      if (!f.expanded) {
+        stack.push_back({f.id, true});
+        if (!value_set_cache_.contains(n.a)) stack.push_back({n.a, false});
+        continue;
+      }
+      auto ait = value_set_cache_.find(n.a);
+      if (ait == value_set_cache_.end() || !ait->second || ait->second->empty()) {
+        value_set_cache_.emplace(f.id, std::nullopt);
+        continue;
+      }
+      std::vector<uint64_t> out;
+      out.reserve(ait->second->size());
+      bool ok = true;
+      for (uint64_t va : *ait->second) {
+        auto v = image_(va, static_cast<unsigned>(n.imm));
+        if (!v) {
+          ok = false;
+          break;
+        }
+        out.push_back(mask_bits(*v, n.bits));
+      }
+      if (!ok) {
+        value_set_cache_.emplace(f.id, std::nullopt);
+        continue;
+      }
+      std::sort(out.begin(), out.end());
+      out.erase(std::unique(out.begin(), out.end()), out.end());
+      if (out.size() > kMaxValueSet) {
+        value_set_cache_.emplace(f.id, std::nullopt);
+      } else {
+        value_set_cache_.emplace(f.id, std::move(out));
+      }
+      continue;
+    }
+
+    if (n.a == 0) {
+      value_set_cache_.emplace(f.id, std::nullopt);
+      continue;
+    }
+    if (!f.expanded) {
+      stack.push_back({f.id, true});
+      if (!value_set_cache_.contains(n.a)) stack.push_back({n.a, false});
+      if (n.b != 0 && n.b != n.a && !value_set_cache_.contains(n.b)) stack.push_back({n.b, false});
+      continue;
+    }
+
+    auto ait = value_set_cache_.find(n.a);
+    if (ait == value_set_cache_.end() || !ait->second || ait->second->empty()) {
+      value_set_cache_.emplace(f.id, std::nullopt);
+      continue;
+    }
+    std::vector<uint64_t> out;
+    bool ok = true;
+    if (n.b == 0) {
+      out.reserve(ait->second->size());
+      for (uint64_t va : *ait->second) {
+        auto v = graph_.apply(f.id, va, 0, 0, image_);
+        if (!v) {
+          ok = false;
+          break;
+        }
+        out.push_back(*v);
+      }
+    } else {
+      auto bit = value_set_cache_.find(n.b);
+      if (bit == value_set_cache_.end() || !bit->second || bit->second->empty() ||
+          ait->second->size() > kMaxPairProduct / bit->second->size()) {
+        value_set_cache_.emplace(f.id, std::nullopt);
+        continue;
+      }
+      out.reserve(ait->second->size() * bit->second->size());
+      for (uint64_t va : *ait->second) {
+        for (uint64_t vb : *bit->second) {
+          auto v = graph_.apply(f.id, va, vb, 0, image_);
+          if (!v) {
+            ok = false;
+            break;
+          }
+          out.push_back(*v);
+        }
+        if (!ok) break;
+      }
+    }
+    if (!ok) {
+      value_set_cache_.emplace(f.id, std::nullopt);
+      continue;
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    if (out.size() > kMaxValueSet) {
+      value_set_cache_.emplace(f.id, std::nullopt);
+    } else {
+      value_set_cache_.emplace(f.id, std::move(out));
+    }
+  }
+
+  auto it = value_set_cache_.find(root);
+  return (it != value_set_cache_.end() && it->second) ? &(*it->second) : nullptr;
+}
+
 std::vector<std::pair<ValueId, uint64_t>> ValueFacts::decided_by(ValueId id, uint64_t value) {
   std::vector<std::pair<ValueId, uint64_t>> out;
   const Apart* ap = apart(id);
@@ -949,6 +1785,53 @@ std::vector<std::pair<ValueId, uint64_t>> ValueFacts::decided_by(ValueId id, uin
 
 ValueId ValueFacts::with_known(ValueId id, const std::map<ValueId, uint64_t>& known,
                                std::unordered_map<ValueId, ValueId>& memo, const Constraints* path) {
+  if (id == 0 || id >= graph_.size()) return id;
+  if (graph_.node(id).kind == ValueGraph::Kind::Constant) return id;
+
+  std::unordered_set<ValueId> path_sources;
+  std::unordered_map<ValueId, uint64_t> path_forced;
+  if (path && !path->empty()) {
+    for (const auto& con : *path) {
+      if (!con || con->sources.size() != con->sizes.size()) continue;
+      for (ValueId s : con->sources) {
+        path_sources.insert(s);
+      }
+    }
+    // Solve each individually constrained source once (fast 1-source projection; never walks op DAGs).
+    for (ValueId s : path_sources) {
+      if (known.contains(s)) continue;
+      if (auto vals = values(s, 1, path); vals && vals->size() == 1) {
+        path_forced.emplace(s, (*vals)[0]);
+      }
+    }
+  }
+
+  auto shares_path_source = [&](ValueId v, size_t max_prod) -> bool {
+    if (path_sources.empty() || v == 0 || v >= graph_.size()) return false;
+    const auto* srcs = sources(v);
+    if (!srcs) return false;
+    bool hit = false;
+    size_t prod = 1;
+    for (ValueId s : *srcs) {
+      if (path_sources.contains(s)) hit = true;
+      const size_t d = source_domain_size(s);
+      if (d == 0 || prod > max_prod / d) return false;
+      prod *= d;
+    }
+    return hit;
+  };
+
+  auto try_fold_under_path = [&](ValueId v, size_t max_prod) -> ValueId {
+    if (v == 0 || v >= graph_.size()) return v;
+    const unsigned bits = graph_.bits(v);
+    if (bits == 0 || bits > 64 || graph_.constant_of(v).has_value()) return v;
+    if (!shares_path_source(v, max_prod)) return v;
+    if (auto vals = values(v, 1, path); vals && vals->size() == 1) {
+      return graph_.constant((*vals)[0], bits);
+    }
+    return v;
+  };
+
   std::function<ValueId(ValueId, unsigned)> go = [&](ValueId cur, unsigned depth) -> ValueId {
     if (cur == 0 || cur >= graph_.size()) return cur;
     if (auto it = memo.find(cur); it != memo.end()) return it->second;
@@ -961,20 +1844,12 @@ ValueId ValueFacts::with_known(ValueId id, const std::map<ValueId, uint64_t>& kn
       memo.emplace(cur, res);
       return res;
     }
-    if (n.kind == ValueGraph::Kind::Constant) {
-      memo.emplace(cur, cur);
-      return cur;
+    if (auto pit = path_forced.find(cur); pit != path_forced.end() && n.bits <= 64) {
+      const ValueId res = graph_.constant(pit->second, n.bits);
+      memo.emplace(cur, res);
+      return res;
     }
-
-    if (path && !path->empty() && n.bits <= 64) {
-      if (auto vals = values(cur, 1, path); vals && vals->size() == 1) {
-        const ValueId res = graph_.constant((*vals)[0], n.bits);
-        memo.emplace(cur, res);
-        return res;
-      }
-    }
-
-    if (n.kind == ValueGraph::Kind::Unknown) {
+    if (n.kind == ValueGraph::Kind::Constant || n.kind == ValueGraph::Kind::Unknown) {
       memo.emplace(cur, cur);
       return cur;
     }
@@ -982,7 +1857,10 @@ ValueId ValueFacts::with_known(ValueId id, const std::map<ValueId, uint64_t>& kn
     ValueId res = cur;
     if (n.opcode == ValueGraph::kSelect) {
       const ValueId cond_id = static_cast<ValueId>(n.imm);
-      const ValueId nc = go(cond_id, depth + 1);
+      ValueId nc = go(cond_id, depth + 1);
+      if (!graph_.constant_of(nc) && !path_sources.empty()) {
+        nc = try_fold_under_path(nc, kMaxCases);
+      }
       if (auto cv = graph_.constant_of(nc)) {
         res = go((*cv != 0) ? n.a : n.b, depth + 1);
       } else {
@@ -991,7 +1869,10 @@ ValueId ValueFacts::with_known(ValueId id, const std::map<ValueId, uint64_t>& kn
         res = (nc == cond_id && na == n.a && nb == n.b) ? cur : graph_.select(nc, na, nb);
       }
     } else if (n.opcode == ValueGraph::kImageLoad) {
-      const ValueId na = go(n.a, depth + 1);
+      ValueId na = go(n.a, depth + 1);
+      if (!graph_.constant_of(na) && !path_sources.empty()) {
+        na = try_fold_under_path(na, kMaxCases);
+      }
       if (auto va = graph_.constant_of(na); va && image_) {
         if (auto val = image_(*va, static_cast<unsigned>(n.imm))) {
           res = graph_.constant(*val, n.bits);
@@ -1002,15 +1883,33 @@ ValueId ValueFacts::with_known(ValueId id, const std::map<ValueId, uint64_t>& kn
         res = (na == n.a) ? cur : graph_.image_load(na, static_cast<unsigned>(n.imm));
       }
     } else {
-      const ValueId na = go(n.a, depth + 1);
-      const ValueId nb = (n.b != 0) ? go(n.b, depth + 1) : 0;
+      ValueId na = go(n.a, depth + 1);
+      ValueId nb = (n.b != 0) ? go(n.b, depth + 1) : 0;
       res = (na == n.a && nb == n.b) ? cur : graph_.op(n.opcode, na, nb, n.bits, n.imm);
+      // If `res` itself is unbounded (`sources(res) == nullptr`), fold any maximal small finite child
+      // constrained by `path` (e.g., `(s1 ^ s2) + %rcx` where `path` forces `s1 ^ s2 == 7`).
+      if (!path_sources.empty() && !graph_.constant_of(res) && sources(res) == nullptr) {
+        const ValueId fa = try_fold_under_path(na, 256);
+        const ValueId fb = (nb != 0) ? try_fold_under_path(nb, 256) : 0;
+        if (fa != na || fb != nb) {
+          res = graph_.op(n.opcode, fa, fb, n.bits, n.imm);
+        }
+      }
     }
 
     memo.emplace(cur, res);
     return res;
   };
-  return go(id, 0);
+
+  ValueId root_res = go(id, 0);
+  if (!path_sources.empty() && !graph_.constant_of(root_res)) {
+    const ValueId folded = try_fold_under_path(root_res, kMaxCases);
+    if (folded != root_res) {
+      root_res = folded;
+      memo[id] = root_res;
+    }
+  }
+  return root_res;
 }
 
 }  // namespace karyo

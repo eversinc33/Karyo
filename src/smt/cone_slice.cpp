@@ -4,6 +4,7 @@
 #include <karyo/smt_ir_eval.hpp>
 
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Instructions.h>
@@ -191,12 +192,24 @@ std::optional<smt::Expr> ConeOfInfluenceBuilder::try_resolve_guarded_const_load(
 
 smt::Expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
   const bool prev_undef = cone_sub_undef_;
+  const bool prev_opaque = cone_has_opaque_leaf_;
+  const smt::Expr prev_ub = cone_ub_;
   cone_sub_undef_ = false;
+  cone_has_opaque_leaf_ = false;
+  cone_ub_ = ctx_.bool_val(false);
   auto finish = [&](smt::Expr result, bool cache) -> smt::Expr {
     const bool self_undef = cone_sub_undef_;
+    const bool self_opaque = cone_has_opaque_leaf_;
+    const smt::Expr self_ub = cone_ub_.simplify();
     cone_sub_undef_ = prev_undef || self_undef;
+    cone_has_opaque_leaf_ = prev_opaque || self_opaque;
+    if (track_ub_ && !self_ub.is_false()) {
+      cone_ub_ = (prev_ub || self_ub).simplify();
+    } else {
+      cone_ub_ = prev_ub;
+    }
     if (cache && !self_undef && !saw_poison_ && !timed_out_ && !hit_depth_limit_) {
-      cone_memo_.emplace(v, result);
+      cone_memo_.emplace(v, ConeMemoEntry{result, self_ub, self_opaque});
     }
     return result;
   };
@@ -240,7 +253,13 @@ smt::Expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
   }
 
   if (auto mit = cone_memo_.find(v); mit != cone_memo_.end()) {
-    return finish(mit->second, /*cache=*/false);
+    if (track_ub_ && !mit->second.ub.is_false()) {
+      cone_ub_ = (cone_ub_ || mit->second.ub).simplify();
+    }
+    if (mit->second.has_opaque_leaf) {
+      cone_has_opaque_leaf_ = true;
+    }
+    return finish(mit->second.value, /*cache=*/false);
   }
 
   unsigned v_bw = cone_type_bw(v->getType());
@@ -259,10 +278,15 @@ smt::Expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
     if (gep_res) {
       return finish(*gep_res, /*cache=*/true);
     }
+    cone_has_opaque_leaf_ = true;
     return finish(get_leaf_bv(v, v_bw), /*cache=*/true);
   }
 
   if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+    if (in_progress_phis_.contains(phi)) {
+      hit_depth_limit_ = true;
+      return finish(get_leaf_bv(phi, v_bw), /*cache=*/false);
+    }
     for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
       const llvm::Value* inc = phi->getIncomingValue(i);
       if (llvm::isa<llvm::PoisonValue>(inc)) {
@@ -276,6 +300,7 @@ smt::Expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
       }
     }
     smt::Expr leaf = get_leaf_bv(phi, v_bw);
+    bool phi_defined_by_inv = false;
     if (phi->getType()->isIntegerTy() && v_bw <= 64 && phi->getNumIncomingValues() > 0 &&
         phi->getNumIncomingValues() <= 16 && constrained_phis_.insert(phi).second) {
       constexpr size_t kMaxPhiConstSet = 16;
@@ -378,7 +403,6 @@ smt::Expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
           add_unique(const_set, ci->getValue());
         } else {
           init_ok = false;
-          break;
         }
       }
 
@@ -451,7 +475,133 @@ smt::Expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
           disj = disj || (leaf == smt_bv_from_apint(ctx_, const_set[i]));
         }
         phi_invariants_.push_back(disj.simplify());
+        phi_defined_by_inv = true;
+      } else if (back_edges.empty() && depth < 24) {
+        // Non-constant acyclic merge PHI: verify true CFG acyclicity (no incoming block is
+        // reachable from `phi`'s block, rejecting both reducible and irreducible loops), verify no
+        // def-use cycle through any PHI reaches `phi` (including mutual recursion), and require
+        // every unique incoming expression to evaluate cleanly without UB/poison/undef.
+        const llvm::BasicBlock* phi_bb = phi->getParent();
+        llvm::SmallPtrSet<const llvm::BasicBlock*, 16> inc_bbs;
+        llvm::SmallVector<const llvm::Value*, 8> uniq_inc;
+        bool cfg_acyclic = true;
+        for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+          const llvm::BasicBlock* ibb = phi->getIncomingBlock(i);
+          if (ibb == phi_bb) {
+            cfg_acyclic = false;
+            break;
+          }
+          inc_bbs.insert(ibb);
+          const llvm::Value* inc = phi->getIncomingValue(i);
+          if (std::find(uniq_inc.begin(), uniq_inc.end(), inc) == uniq_inc.end()) {
+            uniq_inc.push_back(inc);
+          }
+        }
+        if (cfg_acyclic) {
+          llvm::SmallPtrSet<const llvm::BasicBlock*, 32> bb_seen;
+          llvm::SmallVector<const llvm::BasicBlock*, 32> bb_wl;
+          for (const llvm::BasicBlock* succ : llvm::successors(phi_bb)) {
+            if (bb_seen.insert(succ).second) bb_wl.push_back(succ);
+          }
+          while (!bb_wl.empty() && cfg_acyclic) {
+            const llvm::BasicBlock* cur_bb = bb_wl.pop_back_val();
+            if (inc_bbs.contains(cur_bb)) {
+              cfg_acyclic = false;
+              break;
+            }
+            if (bb_seen.size() > 256) {
+              cfg_acyclic = false;
+              break;
+            }
+            for (const llvm::BasicBlock* succ : llvm::successors(cur_bb)) {
+              if (bb_seen.insert(succ).second) bb_wl.push_back(succ);
+            }
+          }
+        }
+        auto mentions_phi = [&](const llvm::Value* root) -> bool {
+          llvm::SmallPtrSet<const llvm::Value*, 32> seen;
+          llvm::SmallVector<const llvm::Value*, 16> wl{root};
+          while (!wl.empty()) {
+            const llvm::Value* cur = wl.pop_back_val();
+            if (cur == phi) return true;
+            if (!seen.insert(cur).second) continue;
+            if (seen.size() > 256) return true;
+            if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
+              for (const llvm::Use& u : inst->operands()) {
+                if (llvm::isa<llvm::Instruction>(u.get())) wl.push_back(u.get());
+              }
+            }
+          }
+          return false;
+        };
+        bool acyclic = cfg_acyclic && !uniq_inc.empty() && uniq_inc.size() <= 8;
+        for (const llvm::Value* inc : uniq_inc) {
+          if (!acyclic) break;
+          if (mentions_phi(inc)) acyclic = false;
+        }
+        if (acyclic) {
+          const size_t saved_inv_sz = phi_invariants_.size();
+          auto saved_constrained = constrained_phis_;
+          auto saved_memo = cone_memo_;
+          const bool saved_track = track_ub_;
+          const bool saved_poison = saw_poison_;
+          const bool saved_depth = hit_depth_limit_;
+          const bool saved_undef = cone_sub_undef_;
+
+          in_progress_phis_.insert(phi);
+          std::vector<smt::Expr> inc_exprs;
+          inc_exprs.reserve(uniq_inc.size());
+          bool all_clean = true;
+          bool any_arm_opaque = false;
+          for (const llvm::Value* inc : uniq_inc) {
+            cone_ub_ = ctx_.bool_val(false);
+            track_ub_ = true;
+            saw_poison_ = false;
+            hit_depth_limit_ = false;
+            cone_sub_undef_ = false;
+            cone_has_opaque_leaf_ = false;
+            smt::Expr ie = eval_cone(inc, depth + 1);
+            if (cone_has_opaque_leaf_) any_arm_opaque = true;
+            const smt::Expr iub = cone_ub_.simplify();
+            bool ub_clean = iub.is_false();
+            if (!ub_clean && !timed_out_ && !saw_poison_ && !hit_depth_limit_ && !cone_sub_undef_ && ie.bw() == v_bw) {
+              smt::Solver s_iub(ctx_, 50, smt::ModelMode::Disabled);
+              for (const auto& inv : phi_invariants_) {
+                s_iub.add(inv);
+              }
+              s_iub.add(iub);
+              ub_clean = (s_iub.check() == smt::Result::UNSAT);
+            }
+            if (timed_out_ || saw_poison_ || hit_depth_limit_ || cone_sub_undef_ || !ub_clean || ie.bw() != v_bw) {
+              all_clean = false;
+              break;
+            }
+            inc_exprs.push_back(std::move(ie));
+          }
+          in_progress_phis_.erase(phi);
+          cone_ub_ = ctx_.bool_val(false);
+          cone_has_opaque_leaf_ = false;
+          track_ub_ = saved_track;
+          saw_poison_ = saved_poison;
+          hit_depth_limit_ = saved_depth;
+          cone_sub_undef_ = saved_undef;
+          if (all_clean && !inc_exprs.empty()) {
+            smt::Expr disj = (leaf == inc_exprs[0]);
+            for (size_t i = 1; i < inc_exprs.size(); ++i) {
+              disj = disj || (leaf == inc_exprs[i]);
+            }
+            phi_invariants_.push_back(disj.simplify());
+            phi_defined_by_inv = !any_arm_opaque;
+          } else {
+            phi_invariants_.resize(saved_inv_sz);
+            constrained_phis_ = std::move(saved_constrained);
+            cone_memo_ = std::move(saved_memo);
+          }
+        }
       }
+    }
+    if (!phi_defined_by_inv && !llvm::isGuaranteedNotToBeUndefOrPoison(phi, /*AC=*/nullptr, /*CtxI=*/nullptr, &DT_)) {
+      cone_has_opaque_leaf_ = true;
     }
     return finish(leaf, /*cache=*/true);
   }
@@ -470,6 +620,9 @@ smt::Expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
         return finish(*guarded, /*cache=*/true);
       }
     }
+    if (!llvm::isGuaranteedNotToBeUndefOrPoison(li, /*AC=*/nullptr, /*CtxI=*/nullptr, &DT_)) {
+      cone_has_opaque_leaf_ = true;
+    }
     return finish(get_leaf_bv(v, v_bw), /*cache=*/true);
   }
 
@@ -479,7 +632,77 @@ smt::Expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
       return finish(get_leaf_bv(v, v_bw), /*cache=*/false);
     }
     const llvm::Value* op = fi->getOperand(0);
+    if (llvm::isa<llvm::PoisonValue>(op) || llvm::isa<llvm::UndefValue>(op) || llvm::isa<llvm::LoadInst>(op) ||
+        llvm::isa<llvm::CallBase>(op)) {
+      return finish(get_leaf_bv(fi, v_bw), /*cache=*/true);
+    }
     if (!llvm::isa<llvm::Argument>(op) && !llvm::isGuaranteedNotToBeUndefOrPoison(op, /*AC=*/nullptr, fi, &DT_)) {
+      // Evaluate `op` in an isolated poison/UB scope: `freeze` absorbs poison/undef into an
+      // arbitrary fixed value (`leaf(fi)`) rather than propagating poison to the outer cone.
+      const size_t saved_inv_sz = phi_invariants_.size();
+      auto saved_constrained = constrained_phis_;
+      auto saved_memo = cone_memo_;
+      const bool saved_track = track_ub_;
+      const bool saved_poison = saw_poison_;
+      const bool saved_depth = hit_depth_limit_;
+      const bool saved_undef = cone_sub_undef_;
+
+      cone_ub_ = ctx_.bool_val(false);
+      track_ub_ = true;
+      saw_poison_ = false;
+      hit_depth_limit_ = false;
+      cone_sub_undef_ = false;
+      cone_has_opaque_leaf_ = false;
+      smt::Expr inner = eval_cone(op, depth + 1);
+      const smt::Expr inner_ub = cone_ub_.simplify();
+      const bool inner_bad = timed_out_ || saw_poison_ || hit_depth_limit_ || cone_sub_undef_ ||
+                             cone_has_opaque_leaf_ || inner.bw() != v_bw;
+
+      // `freeze` absorbs inner poison into `leaf(fi)` so its own `self_ub` and `self_opaque` are always `false`.
+      cone_ub_ = ctx_.bool_val(false);
+      cone_has_opaque_leaf_ = false;
+      track_ub_ = saved_track;
+      saw_poison_ = saved_poison;
+      hit_depth_limit_ = saved_depth;
+      cone_sub_undef_ = saved_undef;
+
+      if (!inner_bad && inner_ub.is_false()) {
+        // `op` is proven free of UB/poison/undef: `freeze(op) == op` identically.
+        return finish(inner, /*cache=*/true);
+      }
+      if (!inner_bad) {
+        // Check if `op`'s cone contains any immediate-UB div/rem (which `freeze` cannot absorb);
+        // otherwise `freeze(op) == ite(inner_ub, leaf(fi), op)` is exact for poison flags/overshifts.
+        bool has_div_rem = false;
+        llvm::SmallPtrSet<const llvm::Value*, 32> seen;
+        llvm::SmallVector<const llvm::Value*, 16> wl{op};
+        while (!wl.empty() && !has_div_rem) {
+          const llvm::Value* cur = wl.pop_back_val();
+          if (!seen.insert(cur).second) continue;
+          if (seen.size() > 1024) {
+            has_div_rem = true;
+            break;
+          }
+          if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
+            const unsigned opc = inst->getOpcode();
+            if (opc == llvm::Instruction::UDiv || opc == llvm::Instruction::SDiv || opc == llvm::Instruction::URem ||
+                opc == llvm::Instruction::SRem) {
+              has_div_rem = true;
+              break;
+            }
+            if (llvm::isa<llvm::PHINode>(inst) || llvm::isa<llvm::FreezeInst>(inst)) continue;
+            for (const llvm::Use& u : inst->operands()) {
+              if (llvm::isa<llvm::Instruction>(u.get())) wl.push_back(u.get());
+            }
+          }
+        }
+        if (!has_div_rem) {
+          return finish(smt::ite(inner_ub, get_leaf_bv(fi, v_bw), inner).simplify(), /*cache=*/true);
+        }
+      }
+      phi_invariants_.resize(saved_inv_sz);
+      constrained_phis_ = std::move(saved_constrained);
+      cone_memo_ = std::move(saved_memo);
       return finish(get_leaf_bv(fi, v_bw), /*cache=*/true);
     }
   }
@@ -492,11 +715,16 @@ smt::Expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
     if (pure_res.ok()) {
       if (llvm::isa<llvm::FreezeInst>(inst)) {
         cone_sub_undef_ = false;
+        cone_has_opaque_leaf_ = false;
       }
       return finish(*pure_res.expr, /*cache=*/true);
     }
   }
 
+  if (!llvm::isa<llvm::Argument>(v) && !llvm::isa<llvm::FreezeInst>(v) &&
+      !llvm::isGuaranteedNotToBeUndefOrPoison(v, /*AC=*/nullptr, /*CtxI=*/nullptr, &DT_)) {
+    cone_has_opaque_leaf_ = true;
+  }
   return finish(get_leaf_bv(v, v_bw), /*cache=*/true);
 }
 
@@ -599,11 +827,13 @@ ConeSliceResult ConeOfInfluenceBuilder::slice_value_at(const llvm::BasicBlock& s
   ConeSliceResult res(ctx_);
   phi_invariants_.clear();
   constrained_phis_.clear();
+  in_progress_phis_.clear();
   cone_memo_.clear();
   saw_poison_ = false;
   timed_out_ = false;
   hit_depth_limit_ = false;
   cone_sub_undef_ = false;
+  cone_has_opaque_leaf_ = false;
   cone_ub_ = ctx_.bool_val(false);
   active_reach_ = ctx_.bool_val(true);
   deadline_ = deadline;
@@ -646,8 +876,8 @@ std::optional<smt::Expr> ConeOfInfluenceBuilder::eval_in_slice(const llvm::Value
     return smt_bv_from_apint(ctx_, ci->getValue());
   }
   auto mit = cone_memo_.find(v);
-  if (mit == cone_memo_.end()) return std::nullopt;
-  return mit->second;
+  if (mit == cone_memo_.end() || !mit->second.ub.is_false()) return std::nullopt;
+  return mit->second.value;
 }
 
 }  // namespace karyo::smt_detail

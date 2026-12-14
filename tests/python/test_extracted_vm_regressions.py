@@ -481,7 +481,9 @@ def test_x64_outgoing_call_stack_arg_recovery(tmp_path: Path) -> None:
     )
     text = bytearray(b"\xCC" * 0x400)
     text[0x00 : len(fn_code)] = fn_code
-    text[0x200:0x203] = b"\x31\xC0\xC3"
+    # Callee @ 0x140001200 genuinely reads its 5th and 6th Win64 stack arguments
+    # (`mov rax, [rsp + 0x28]; add rax, [rsp + 0x30]; ret`).
+    text[0x200:0x20B] = b"\x48\x8B\x44\x24\x28\x48\x03\x44\x24\x30\xC3"
     pe_bytes = build_pe64_three_sections(bytes(text), b"")
     exe = tmp_path / "x64_6args.exe"
     exe.write_bytes(pe_bytes)

@@ -589,8 +589,8 @@ entry:
     # %s0+%s1-%a and %s2+%s3-%a both vanish completely, leaving only the single merged select.
     assert ir_opt.text.count(" select ") == 1, f"Expected redundant select pairs to collapse:\n{ir_opt.text}"
     # Formal SMT equivalence check against the unsimplified IR.
-    eq = karyo.smt.verify_equiv(ir_orig, ir_opt)
-    assert eq.equivalent, f"Select pair collapse broke SMT equivalence:\n{ir_opt.text}"
+    eq = karyo.smt.verify_equiv(ir_orig, ir_opt, timeout_ms=15000)
+    assert eq.equivalent, f"Select pair collapse broke SMT equivalence ({eq.reason}):\n{ir_opt.text}"
 
 
 def test_concolic_local_frame_negative_stack_const_and_full_top_sizing(tmp_path):

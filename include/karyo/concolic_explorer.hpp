@@ -72,6 +72,11 @@ struct MemoryArenaSpec {
   std::string name;
   VA base_va = 0;
   uint64_t size = 0;
+  /// Explicit opt-in for thread-private arenas (e.g. a single-threaded VM context pool): when true,
+  /// concrete `LOCK`-prefixed atomic operations inside this arena evaluate against local arena shadow
+  /// memory instead of emitting opaque `atomicrmw`/`cmpxchg` barriers (still failing closed on
+  /// symbolic addresses or external-call clobbers). Defaults to `false` (preserving atomic barriers).
+  bool thread_private = false;
 };
 
 /// Configures how exploration graph nodes `NodeKey = (addr, vpc, rsp, state_hash)` are keyed.

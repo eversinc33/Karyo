@@ -1636,6 +1636,46 @@ entry:
   EXPECT_THROW(karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {spec}), std::runtime_error);
 }
 
+TEST(Phase2PatcherTest, RelocsStrippedFixedBaseExeWithLeftoverRelocTablePatchesCleanly) {
+  std::vector<uint8_t> text(0x40, 0x90);
+  text[0] = 0xC3;
+  // Build a non-DLL fixed-base EXE with a leftover BASE_RELOCATION_TABLE entry, RELOCS_STRIPPED=1, DYNAMIC_BASE=0.
+  auto pe_bytes = build_pe64_for_patch(text);
+  constexpr size_t kCoff = 0x84;
+  constexpr size_t kOpt = kCoff + 20;
+  uint16_t chars = 0x0023;      // RELOCS_STRIPPED | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+  uint16_t dll_chars = 0x0000;  // No DYNAMIC_BASE
+  std::memcpy(pe_bytes.data() + kCoff + 18, &chars, 2);
+  std::memcpy(pe_bytes.data() + kOpt + 70, &dll_chars, 2);
+  // Point BASE_RELOCATION_TABLE (DD[5]) at a valid 12-byte dummy block inside .text (RVA 0x1020)
+  // so LIEF parses pe->has_relocations() == true, matching packed fixed-base EXEs like VMP 3.0.9.
+  uint32_t reloc_block[3] = {0x1000u, 12u, 0x00000000u};
+  std::memcpy(pe_bytes.data() + 0x200 + 0x20, reloc_block, sizeof(reloc_block));
+  uint32_t reloc_dd[2] = {0x1020u, 12u};
+  std::memcpy(pe_bytes.data() + kOpt + 112 + 5 * 8, reloc_dd, sizeof(reloc_dd));
+
+  const char* ir = R"(
+@g_val = internal global i64 42, align 8
+@g_ptr = internal constant ptr @g_val, align 8
+define i64 @read_via_ptr() {
+entry:
+  %p = load ptr, ptr @g_ptr, align 8
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+)";
+  auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(mod, nullptr);
+  karyo::FunctionPatchSpec spec;
+  spec.original_va = 0x140001000ULL;
+  spec.symbol_name = "read_via_ptr";
+  spec.coff_object = mod->emit_coff_object();
+
+  auto [rep, patched] = karyo::PEPatcher::patch_pe_to_memory(pe_bytes, {spec});
+  EXPECT_EQ(rep.base_relocations_added, 0u);
+  EXPECT_GT(patched.size(), pe_bytes.size());
+}
+
 TEST(Phase2PatcherTest, OverlappingGeneratedPdataRangesRejected) {
   std::vector<uint8_t> text(0x40, 0x90);
   text[0] = 0xC3;

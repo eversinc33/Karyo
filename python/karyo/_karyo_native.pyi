@@ -220,7 +220,8 @@ class MemoryArena:
     name: str
     base_va: int
     size: int
-    def __init__(self, name: str, base_va: int, size: int) -> None: ...
+    thread_private: bool
+    def __init__(self, name: str, base_va: int, size: int, thread_private: bool = False) -> None: ...
 
 
 class StateExpr:

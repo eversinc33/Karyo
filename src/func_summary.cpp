@@ -273,6 +273,7 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
 
   const Arch arch = disasm.arch();
   const std::string_view sp_canon = sp_reg_name(arch);
+  const std::string_view bp_canon = (arch == Arch::X86_64) ? "RBP" : "EBP";
   std::unordered_set<std::string> clobbered;
   bool has_return = false;
   bool saw_explicit_trap = false;
@@ -282,6 +283,8 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
   bool any_truncated = false;
   std::optional<uint32_t> consistent_ret_pop;
   bool pop_conflict = false;
+  bool unknown_x64_caller_stack = false;
+  int max_x64_stack_args = 0;
 
   auto is_noreturn_trap = [](const InstructionInfo& ins) -> bool {
     std::string mn = to_upper(ins.mnemonic);
@@ -410,6 +413,7 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
           const bool is_far_ret = (mn == "RETF" || mn == "RETFD" || mn == "RETFQ");
           if (is_far_ret || inst_sp.unknown || inst_sp.pivoted || inst_sp.delta != 0) {
             pop_conflict = true;
+            if (arch == Arch::X86_64) unknown_x64_caller_stack = true;
           } else {
             uint32_t pop_b = 0;
             if (!ins.operands.empty() && ins.operands[0].type == "imm") {
@@ -424,10 +428,14 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
           continue;
         }
 
-        if (ins.is_call || mn == "SYSCALL" || mn == "SYSENTER" || mn == "INT") {
-          sum.writes_global_memory = true;
-          for (const char* g_raw : state_gpr_order(arch)) {
-            if (std::string_view(g_raw) != sp_canon) clobbered.insert(g_raw);
+        if (ins.is_call || mn == "SYSCALL" || mn == "SYSENTER" || mn == "INT" || mn == "ENTER" || mn == "IRET" ||
+            mn == "IRETD" || mn == "IRETQ") {
+          if (arch == Arch::X86_64) unknown_x64_caller_stack = true;
+          if (ins.is_call || mn == "SYSCALL" || mn == "SYSENTER" || mn == "INT") {
+            sum.writes_global_memory = true;
+            for (const char* g_raw : state_gpr_order(arch)) {
+              if (std::string_view(g_raw) != sp_canon) clobbered.insert(g_raw);
+            }
           }
         } else if (is_implicit_global_mem_write(ins, mn) ||
                    (inst_sp.pivoted && (mn == "PUSH" || mn == "PUSHF" || mn == "PUSHFD" || mn == "PUSHFQ" ||
@@ -435,7 +443,140 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
           sum.writes_global_memory = true;
         }
 
+        // Fail closed on any x86-64 SP/BP aliasing into another GPR (e.g. `mov r11, rsp`, `push rsp`,
+        // `lea r11, [rsp+...]`, or reading `[rbp+...]` after `rbp` was derived from `rsp` without a
+        // known concrete delta), or taking the address of home/arg space (`lea dst, [rsp + >= 0]`).
+        if (arch == Arch::X86_64 && !unknown_x64_caller_stack) {
+          const bool is_sp_self_update = !ins.operands.empty() && ins.operands[0].type == "reg" &&
+                                         is_sp_alias(ins.operands[0].reg, arch) &&
+                                         (mn == "SUB" || mn == "ADD" || mn == "AND" || mn == "LEA");
+          const bool is_tracked_bp_save =
+              mn == "MOV" && ins.operands.size() == 2 && ins.operands[0].type == "reg" &&
+              ins.operands[1].type == "reg" && canonical_gpr(ins.operands[0].reg, arch) == bp_canon &&
+              canonical_gpr(ins.operands[1].reg, arch) == sp_canon && ins.operands[0].size_bits == 64 &&
+              ins.operands[1].size_bits == 64 && !inst_sp.unknown && !inst_sp.pivoted;
+          if (!is_sp_self_update && !is_tracked_bp_save) {
+            for (const auto& op : ins.operands) {
+              if (op.type == "reg" && (op.access == "read" || op.access == "readwrite") && is_sp_alias(op.reg, arch)) {
+                unknown_x64_caller_stack = true;
+                break;
+              }
+            }
+          }
+          const bool is_tracked_bp_restore =
+              mn == "MOV" && ins.operands.size() == 2 && ins.operands[0].type == "reg" &&
+              ins.operands[1].type == "reg" && canonical_gpr(ins.operands[0].reg, arch) == sp_canon &&
+              canonical_gpr(ins.operands[1].reg, arch) == bp_canon && ins.operands[0].size_bits == 64 &&
+              ins.operands[1].size_bits == 64 && inst_sp.bp_delta.has_value();
+          // Fail closed if a frame-pointer RBP is copied/read into another GPR (e.g. `mov r11, rbp`)
+          // or if RBP is used as a memory base when its delta is unknown.
+          if (!unknown_x64_caller_stack && inst_sp.bp_delta.has_value() && !is_tracked_bp_restore) {
+            for (const auto& op : ins.operands) {
+              if (op.type == "reg" && (op.access == "read" || op.access == "readwrite") && is_bp_alias(op.reg, arch)) {
+                unknown_x64_caller_stack = true;
+                break;
+              }
+            }
+          }
+          if (!unknown_x64_caller_stack) {
+            for (const auto& op : ins.operands) {
+              if (op.type != "mem") continue;
+              if (is_sp_alias(op.index_reg, arch) || is_bp_alias(op.index_reg, arch) ||
+                  (!inst_sp.bp_delta.has_value() && is_bp_alias(op.base_reg, arch))) {
+                unknown_x64_caller_stack = true;
+                break;
+              }
+            }
+          }
+          // Account for implicit `[RSP]`/`[RBP]` reads performed by stack-popping instructions.
+          if (!unknown_x64_caller_stack) {
+            if (mn == "LEAVE") {
+              if (!inst_sp.bp_delta.has_value() || inst_sp.pivoted) {
+                unknown_x64_caller_stack = true;
+              } else if (*inst_sp.bp_delta + 8 > 0x28) {
+                const int64_t slots = ((*inst_sp.bp_delta + 8 - 0x28) + 7) / 8;
+                if (slots > 32) {
+                  unknown_x64_caller_stack = true;
+                } else {
+                  max_x64_stack_args = std::max<int>(max_x64_stack_args, static_cast<int>(slots));
+                }
+              }
+            } else if (mn == "POP" || mn == "POPF" || mn == "POPFD" || mn == "POPFQ" || mn == "POPA" || mn == "POPAD") {
+              if (inst_sp.unknown || inst_sp.pivoted) {
+                unknown_x64_caller_stack = true;
+              } else {
+                int64_t pop_bytes = 8;
+                if (mn == "POPF") pop_bytes = 2;
+                else if (mn == "POPFD") pop_bytes = 4;
+                else if (mn == "POPA") pop_bytes = 16;
+                else if (mn == "POPAD") pop_bytes = 32;
+                else if (mn == "POP" && !ins.operands.empty() && ins.operands[0].size_bits > 0) {
+                  pop_bytes = std::max<int64_t>(1, (ins.operands[0].size_bits + 7) / 8);
+                }
+                if (inst_sp.delta + pop_bytes > 0x28) {
+                  const int64_t slots = ((inst_sp.delta + pop_bytes - 0x28) + 7) / 8;
+                  if (slots > 32) {
+                    unknown_x64_caller_stack = true;
+                  } else {
+                    max_x64_stack_args = std::max<int>(max_x64_stack_args, static_cast<int>(slots));
+                  }
+                }
+              }
+            } else if (mn == "PUSH" || mn == "PUSHF" || mn == "PUSHFD" || mn == "PUSHFQ" || mn == "PUSHA" ||
+                       mn == "PUSHAD") {
+              if (inst_sp.unknown || inst_sp.pivoted) {
+                unknown_x64_caller_stack = true;
+              } else if (inst_sp.delta > 0x28) {
+                const int64_t slots = ((inst_sp.delta - 0x28) + 7) / 8;
+                if (slots > 32) {
+                  unknown_x64_caller_stack = true;
+                } else {
+                  max_x64_stack_args = std::max<int>(max_x64_stack_args, static_cast<int>(slots));
+                }
+              }
+            }
+          }
+        }
+
         for (const auto& op : ins.operands) {
+          if (arch == Arch::X86_64 && op.type == "mem" && !unknown_x64_caller_stack) {
+            const std::string base_u = to_upper(op.base_reg);
+            const bool base_is_sp = is_sp_alias(base_u, arch);
+            const bool base_is_bp = is_bp_alias(base_u, arch) && inst_sp.bp_delta.has_value();
+            if (base_is_sp || base_is_bp) {
+              if (inst_sp.unknown || inst_sp.pivoted || !op.index_reg.empty()) {
+                unknown_x64_caller_stack = true;
+              } else {
+                const int64_t entry_off = (base_is_sp ? inst_sp.delta : *inst_sp.bp_delta) + op.disp;
+                if (mn == "LEA") {
+                  const bool dst_is_sp =
+                      !ins.operands.empty() && ins.operands[0].type == "reg" && is_sp_alias(ins.operands[0].reg, arch);
+                  if (!dst_is_sp) {
+                    // Fail closed whenever an address derived from RSP/RBP is materialized into a
+                    // general-purpose register (covers both varargs home-space `lea rax, [rsp+8]`
+                    // and frame-base copies `lea r11, [rsp-0x40]; mov rax, [r11+0x68]`).
+                    unknown_x64_caller_stack = true;
+                  }
+                } else if (op.size_bits == 0) {
+                  // Unsized stack memory operation (e.g., `fxrstor [rsp+...]`) fails closed.
+                  unknown_x64_caller_stack = true;
+                } else {
+                  const int64_t access_bytes = std::max<int64_t>(1, (op.size_bits + 7) / 8);
+                  // `POP [rsp + disp]` increments RSP by `access_bytes` before computing the EA.
+                  const int64_t adj_off = entry_off + ((mn == "POP" && base_is_sp) ? access_bytes : 0);
+                  if (adj_off + access_bytes > 0x28) {
+                    const int64_t rel_end = (adj_off + access_bytes) - 0x28;
+                    const int64_t slots = (rel_end + 7) / 8;
+                    if (slots > 32) {
+                      unknown_x64_caller_stack = true;
+                    } else {
+                      max_x64_stack_args = std::max<int>(max_x64_stack_args, static_cast<int>(slots));
+                    }
+                  }
+                }
+              }
+            }
+          }
           bool is_write = (op.access == "write" || op.access == "readwrite");
           if (!is_write) continue;
           if (op.type == "mem") {
@@ -476,6 +617,9 @@ FunctionSummary summarize_function(const Disassembler& disasm, const OverlayMap&
   sum.is_noreturn = !has_return && saw_explicit_trap && !has_non_trap_exit;
   if (arch == Arch::X86 && consistent_ret_pop.has_value() && !pop_conflict) {
     sum.stdcall_pop_bytes = *consistent_ret_pop;
+  }
+  if (arch == Arch::X86_64 && !unknown_x64_caller_stack) {
+    sum.x64_max_stack_args = max_x64_stack_args;
   }
 
   for (const char* g_raw : state_gpr_order(arch)) {

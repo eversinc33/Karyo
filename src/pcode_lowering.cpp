@@ -271,6 +271,67 @@ llvm::Value* emit_guarded_div_rem(llvm::IRBuilder<>& builder, llvm::Module& mod,
 
 }  // namespace
 
+bool is_pure_int_pcode_op(uint32_t opcode) {
+  switch (static_cast<ghidra::OpCode>(opcode)) {
+    case ghidra::CPUI_INT_ADD:
+    case ghidra::CPUI_INT_SUB:
+    case ghidra::CPUI_INT_MULT:
+    case ghidra::CPUI_INT_AND:
+    case ghidra::CPUI_INT_OR:
+    case ghidra::CPUI_INT_XOR:
+    case ghidra::CPUI_INT_LEFT:
+    case ghidra::CPUI_INT_RIGHT:
+    case ghidra::CPUI_INT_SRIGHT:
+    case ghidra::CPUI_INT_2COMP:
+    case ghidra::CPUI_INT_NEGATE:
+    case ghidra::CPUI_INT_ZEXT:
+    case ghidra::CPUI_INT_SEXT:
+    case ghidra::CPUI_INT_EQUAL:
+    case ghidra::CPUI_INT_NOTEQUAL:
+    case ghidra::CPUI_INT_LESS:
+    case ghidra::CPUI_INT_LESSEQUAL:
+    case ghidra::CPUI_INT_SLESS:
+    case ghidra::CPUI_INT_SLESSEQUAL:
+    case ghidra::CPUI_INT_CARRY:
+    case ghidra::CPUI_INT_SCARRY:
+    case ghidra::CPUI_INT_SBORROW:
+    case ghidra::CPUI_BOOL_NEGATE:
+    case ghidra::CPUI_BOOL_AND:
+    case ghidra::CPUI_BOOL_OR:
+    case ghidra::CPUI_BOOL_XOR:
+    case ghidra::CPUI_SUBPIECE:
+    case ghidra::CPUI_PIECE:
+    case ghidra::CPUI_POPCOUNT:
+    case ghidra::CPUI_LZCOUNT:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool is_speculatable_pure_pcode_op(uint32_t opcode) {
+  if (is_pure_int_pcode_op(opcode)) return true;
+  switch (static_cast<ghidra::OpCode>(opcode)) {
+    case ghidra::CPUI_FLOAT_INT2FLOAT:
+    case ghidra::CPUI_FLOAT_FLOAT2FLOAT:
+    case ghidra::CPUI_FLOAT_NEG:
+    case ghidra::CPUI_FLOAT_ABS:
+    case ghidra::CPUI_FLOAT_SQRT:
+    case ghidra::CPUI_FLOAT_ADD:
+    case ghidra::CPUI_FLOAT_SUB:
+    case ghidra::CPUI_FLOAT_MULT:
+    case ghidra::CPUI_FLOAT_DIV:
+    case ghidra::CPUI_FLOAT_EQUAL:
+    case ghidra::CPUI_FLOAT_NOTEQUAL:
+    case ghidra::CPUI_FLOAT_LESS:
+    case ghidra::CPUI_FLOAT_LESSEQUAL:
+    case ghidra::CPUI_FLOAT_NAN:
+      return true;
+    default:
+      return false;
+  }
+}
+
 llvm::Value* lower_pure_pcode_op(llvm::IRBuilder<>& builder, llvm::Module& mod, uint32_t opcode,
                                  llvm::ArrayRef<llvm::Value*> inputs, uint32_t out_bytes, uint64_t aux_bytes,
                                  llvm::SmallVectorImpl<llvm::BasicBlock*>* created_bbs) {

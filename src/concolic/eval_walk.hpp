@@ -102,7 +102,8 @@ class EvalStateView final : public ConcolicStateView {
  public:
   EvalStateView(const EvalState& state, const WalkPathMeta& meta, const OverlayMap& overlay,
                 const EvalRegLayout& layout, const ConcolicOptions& opts, const std::vector<MemoryArenaSpec>& arenas,
-                VA pc_va = 0);
+                VA pc_va = 0, ValueGraph* graph = nullptr,
+                std::function<std::optional<uint64_t>(ValueId)> sym_const_resolver = {});
 
   std::optional<uint64_t> read_reg(const std::string& name) const override;
   std::optional<uint64_t> read_mem(VA va, uint32_t size) const override;
@@ -118,6 +119,8 @@ class EvalStateView final : public ConcolicStateView {
   const ConcolicOptions& opts_;
   const std::vector<MemoryArenaSpec>& arenas_;
   VA pc_va_ = 0;
+  ValueGraph* graph_ = nullptr;
+  std::function<std::optional<uint64_t>(ValueId)> sym_const_resolver_;
 };
 
 enum class WalkTargetKind : uint8_t {
@@ -227,7 +230,9 @@ class EvalWalkEnv {
   ConcolicNodeKey make_node_key(const EvalState& state, const WalkPathMeta& meta, VA next_addr, VA cur_vpc,
                                 uint64_t rsp_key, uint32_t split_id) const;
 
-  int infer_stack_arity(const EvalState& state, VA sp_at_call, int min_arity) const;
+  int infer_stack_arity(const EvalState& state, VA sp_at_call, int min_arity,
+                        std::optional<int> max_stack_args = std::nullopt) const;
+  std::optional<int> x64_max_stack_args_for(VA target) const;
 
   struct CallAbiPlan {
     int arity = 0;
@@ -238,7 +243,8 @@ class EvalWalkEnv {
     uint32_t ret_bits = 0;
   };
   CallAbiPlan resolve_external_call_plan(const CallEffect& eff, const EvalState& state, VA sp_at_call,
-                                         const CallAbiPlan* existing = nullptr) const;
+                                         const CallAbiPlan* existing = nullptr,
+                                         std::optional<int> max_stack_args = std::nullopt) const;
   CallAbiPlan resolve_indirect_call_plan(int arity, const CallEffect* eff_override, const EvalState& state,
                                          VA sp_at_call) const;
 
@@ -274,6 +280,8 @@ class EvalWalkEnv {
 };
 
 /// Shared range-erasure and provenance helpers used across `EvalWalkEnv`, `BlockEvaluator`, and `EvalWalk`.
+bool has_overlap_u32_range(const std::map<uint32_t, uint32_t>& m, uint32_t start, uint32_t sz);
+bool has_overlap_va_range(const std::map<VA, uint32_t>& m, VA start, uint64_t sz);
 void erase_u32_range(std::map<uint32_t, uint32_t>& m, uint32_t start, uint32_t sz);
 void erase_va_range(std::map<VA, uint32_t>& m, VA start, uint64_t sz, bool* had_overlap = nullptr,
                     bool* had_partial = nullptr);
@@ -415,6 +423,7 @@ struct WalkMerge {
   uint32_t size = 0;
   bool carried = false;
   bool is_stack_ptr = false;
+  uint64_t phi_created_seq = 0;
 };
 
 struct WalkRetMeta {
@@ -494,6 +503,8 @@ struct WalkTerminator {
 struct WalkIncoming {
   uint32_t from_node = 0;  // UINT32_MAX for synthetic entry edge
   uint32_t edge_tag = 0;   // disambiguates parallel edges from the same predecessor
+  bool is_back_edge = false;
+  uint64_t edge_seq = 0;
   EvalState state;
   WalkPathMeta meta;
   uint32_t way_value = 0;
@@ -539,6 +550,7 @@ struct WalkNode {
   size_t op_idx = 0;
   uint32_t topo_depth = 0;
   uint32_t revisit_count = 0;
+  bool domain_dirty = false;
   bool evaluated = false;
   bool pending_rebuild = false;
   bool is_loop_header = false;
@@ -564,9 +576,9 @@ struct WalkNode {
   std::optional<WalkCall> call;
   WalkTerminator term;
 
-  // State immediately after `effects` (before terminator), saved for mid-block / exit inspection.
-  EvalState exit_state;
-  WalkPathMeta exit_meta;
+  // Post-block escape flags preserved for `DirectSsaLifter::analyze_stack_needs`.
+  bool exit_stack_addr_escaped = false;
+  bool exit_sym_stack_ptr_spilled = false;
 
   std::vector<uint32_t> outgoing;
   std::vector<WalkRetSite> ret_sites;
@@ -670,7 +682,7 @@ class BlockEvaluator {
   };
 
   ValueId alloc_unknown(unsigned bits, UnknownOrigin origin);
-  std::optional<uint64_t> resolve_const(ValueId id);
+  std::optional<uint64_t> resolve_const(ValueId id, bool allow_smt = false);
   std::optional<VA> resolve_mem_va(ValueId id);
   ValueId materialize_for_symbolic(const EvalVal& v);
   bool is_stack_derived(const EvalVal& v) const;
@@ -810,11 +822,16 @@ class EvalWalk {
   bool is_stack_derived_val(ValueId id, bool is_stk_flag) const;
   std::optional<uint64_t> resolve_const_under(ValueId id, const std::map<ValueId, uint64_t>& known,
                                               const ValueFacts::Constraints& constraints);
+  VA resolve_vpc_at_transfer(const EvalState& st, const WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
+                             const ValueFacts::Constraints& constraints, std::optional<EvalState>& out_materialized);
+  void update_loop_header_phi_domains(const WalkNode& node);
   void mark_node_as_loop_header(WalkNode& node);
+  void mark_reachable_domain_dirty(uint32_t root_id);
 
   uint32_t get_or_create_node(const WalkNodeKey& key, uint32_t topo_depth);
   void enqueue_ready(uint32_t node_id);
   void unqueue_node(uint32_t node_id);
+  void bump_topo_depth(uint32_t root_id, uint32_t min_depth);
   void clear_outgoing_edges(uint32_t from_id);
   void erase_incoming_from(WalkNode& succ, uint32_t from_id);
   void sync_way_phi_domain(WalkNode& node);
@@ -911,6 +928,7 @@ class EvalWalk {
   uint64_t next_site_id_ = 1;
   uint64_t next_clobber_site_id_ = 1;
   uint64_t next_synthetic_tag_ = 1;
+  uint64_t eval_clock_ = 0;
   uint32_t indirect_expansions_used_ = 0;
   std::unordered_map<uint64_t, uint32_t> site_id_to_node_;
   std::map<WalkNodeKey, std::vector<VA>> expanded_node_targets_;
@@ -918,6 +936,14 @@ class EvalWalk {
   std::unordered_set<uint32_t> reemit_prev_outgoing_;
   std::unordered_set<uint32_t> reemit_reattached_;
   std::unordered_set<uint32_t> deferred_dropped_succs_;
+
+  // Reusable scratch buffers for zero-allocation `can_reach` BFS and `bump_topo_depth` queries.
+  mutable std::vector<uint32_t> reach_gen_;
+  mutable uint32_t reach_epoch_ = 0;
+  mutable std::vector<uint32_t> reach_q_;
+  std::vector<uint32_t> bump_gen_;
+  std::vector<uint32_t> bump_old_depth_;
+  uint32_t bump_epoch_ = 0;
 
   // Telemetry
   uint32_t nodes_emitted_ = 0;

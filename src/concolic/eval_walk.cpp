@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <queue>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -261,10 +262,165 @@ std::optional<uint64_t> EvalWalk::resolve_const_under(ValueId id, const std::map
     simp = facts_.with_known(exp, known, memo, cptr);
     if (auto c = graph_.constant_of(simp)) return c;
   }
-  if (auto vals = facts_.values(simp, 1, cptr); vals && vals->size() == 1) {
-    return (*vals)[0];
+  return facts_.prove_constant(simp, cptr);
+}
+
+VA EvalWalk::resolve_vpc_at_transfer(const EvalState& st, const WalkPathMeta& meta,
+                                     const std::map<ValueId, uint64_t>& known,
+                                     const ValueFacts::Constraints& constraints,
+                                     std::optional<EvalState>& out_materialized) {
+  const auto& opts = env_.opts();
+  if (!opts.node_key.vpc_expr) return 0;
+
+  EvalStateView sym_view(st, meta, env_.overlay(), env_.layout(), opts, env_.arenas(), 0, &graph_,
+                         [&](ValueId vid) { return resolve_const_under(vid, known, constraints); });
+  auto resolved = sym_view.eval(*opts.node_key.vpc_expr);
+  if (!resolved || *resolved == 0) return 0;
+
+  // Materialize the proven-constant VIP slot lazily into `out_materialized` so downstream fetches
+  // from `[VIP]` see concrete bytes without copying `EvalState` on normal concrete transfers.
+  const StateExpr& expr = *opts.node_key.vpc_expr;
+  if (expr.kind == StateExprKind::Mem && expr.lhs && expr.byte_width >= 1 && expr.byte_width <= 8) {
+    if (auto slot_va = sym_view.eval(*expr.lhs); slot_va && !st.read_known_mem(*slot_va, expr.byte_width) &&
+                                                 !has_overlap_va_range(meta.mem_stack_ptr, *slot_va, expr.byte_width)) {
+      out_materialized.emplace(st);
+      out_materialized->write_mem(graph_, *slot_va, expr.byte_width, graph_.constant(*resolved, expr.byte_width * 8u));
+    }
+  } else if (expr.kind == StateExprKind::Reg) {
+    if (auto slot = env_.layout().find_reg(expr.reg_name);
+        slot && slot->second >= 1 && slot->second <= 8 && !st.read_known_reg(slot->first, slot->second) &&
+        !has_overlap_u32_range(meta.reg_stack_ptr, slot->first, slot->second)) {
+      out_materialized.emplace(st);
+      out_materialized->write_reg(graph_, slot->first, slot->second, graph_.constant(*resolved, slot->second * 8u));
+    }
   }
-  return std::nullopt;
+  return *resolved;
+}
+
+void EvalWalk::update_loop_header_phi_domains(const WalkNode& node) {
+  if (!node.is_loop_header) return;
+  constexpr size_t kMaxPhiDomain = 16;
+
+  // Clear all carried PHI domains up front so solving `merges[0]` can never observe stale
+  // `custom_values_` left on `merges[1..]` from a previous rebuild.
+  for (const WalkMerge& m : node.merges) {
+    facts_.clear_values(m.phi_value);
+  }
+
+  auto dag_mentions = [&](ValueId root, ValueId target) -> bool {
+    if (root == 0 || target == 0) return false;
+    if (root == target) return true;
+    std::vector<ValueId> wl{root};
+    std::unordered_set<ValueId> seen{root};
+    size_t steps = 0;
+    while (!wl.empty() && steps < 512) {
+      ++steps;
+      const ValueId cur = wl.back();
+      wl.pop_back();
+      if (cur == target) return true;
+      const ValueGraph::Node& n = graph_.node(cur);
+      if (n.kind == ValueGraph::Kind::Op) {
+        if (n.a != 0 && seen.insert(n.a).second) wl.push_back(n.a);
+        if (n.b != 0 && seen.insert(n.b).second) wl.push_back(n.b);
+        if (n.opcode == ValueGraph::kSelect && n.imm != 0) {
+          const ValueId cid = static_cast<ValueId>(n.imm);
+          if (seen.insert(cid).second) wl.push_back(cid);
+        }
+      } else if (n.kind == ValueGraph::Kind::Unknown) {
+        if (auto dit = merge_defs_.find(cur); dit != merge_defs_.end() && seen.insert(dit->second).second) {
+          wl.push_back(dit->second);
+        }
+      }
+    }
+    return steps >= 512;  // Fail closed when DAG exceeds walk budget.
+  };
+
+  for (size_t mi = 0; mi < node.merges.size(); ++mi) {
+    const WalkMerge& m = node.merges[mi];
+    if (m.size == 0 || m.size > 8 || m.is_stack_ptr) continue;
+
+    // Never infer a finite domain while any back-edge was computed BEFORE this loop-header PHI
+    // existed (e.g. a concrete pass-0 back-edge `ecx = 4` from before `ecx` widened to a PHI),
+    // because treating a stale pre-widening back-edge as an independent constant arm is unsound.
+    bool has_stale_back_edge = false;
+    for (const WalkIncoming& inc : node.incoming) {
+      if (inc.is_back_edge && inc.edge_seq < m.phi_created_seq) {
+        has_stale_back_edge = true;
+        break;
+      }
+    }
+    if (has_stale_back_edge) continue;
+
+    std::vector<ValueId> indep_arms;
+    std::vector<ValueId> dep_arms;
+    for (const WalkIncoming& inc : node.incoming) {
+      if (mi >= inc.merge_values.size()) continue;
+      const ValueId av = inc.merge_values[mi];
+      if (av == m.phi_value) continue;
+      if (dag_mentions(av, m.phi_value)) dep_arms.push_back(av);
+      else indep_arms.push_back(av);
+    }
+    if (indep_arms.empty()) continue;
+
+    std::vector<uint64_t> dom;
+    bool ok = true;
+    for (ValueId av : indep_arms) {
+      const ValueId ea = expand_for_facts(av);
+      auto vals = facts_.values(ea, kMaxPhiDomain);
+      if (!vals || vals->empty()) {
+        ok = false;
+        break;
+      }
+      dom.insert(dom.end(), vals->begin(), vals->end());
+      std::sort(dom.begin(), dom.end());
+      dom.erase(std::unique(dom.begin(), dom.end()), dom.end());
+      if (dom.size() > kMaxPhiDomain) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok || dom.empty()) continue;
+
+    if (dep_arms.empty()) {
+      facts_.set_values(m.phi_value, std::move(dom));
+      continue;
+    }
+
+    // Inductive fixpoint check for backedge arms referencing `m.phi_value`.
+    bool closed = false;
+    for (int iter = 0; iter < 4; ++iter) {
+      facts_.set_values(m.phi_value, dom);
+      std::vector<uint64_t> next_dom = dom;
+      bool step_ok = true;
+      for (ValueId da : dep_arms) {
+        const ValueId ea = expand_for_facts(da);
+        auto vals = facts_.values(ea, kMaxPhiDomain);
+        if (!vals || vals->empty()) {
+          step_ok = false;
+          break;
+        }
+        next_dom.insert(next_dom.end(), vals->begin(), vals->end());
+        std::sort(next_dom.begin(), next_dom.end());
+        next_dom.erase(std::unique(next_dom.begin(), next_dom.end()), next_dom.end());
+        if (next_dom.size() > kMaxPhiDomain) {
+          step_ok = false;
+          break;
+        }
+      }
+      if (!step_ok) {
+        facts_.clear_values(m.phi_value);
+        break;
+      }
+      if (next_dom == dom) {
+        closed = true;
+        break;
+      }
+      dom = std::move(next_dom);
+    }
+    if (!closed) {
+      facts_.clear_values(m.phi_value);
+    }
+  }
 }
 
 void EvalWalk::mark_node_as_loop_header(WalkNode& node) {
@@ -496,6 +652,66 @@ void EvalWalk::enqueue_ready(uint32_t node_id) {
   queued_key_.emplace(node_id, key);
 }
 
+void EvalWalk::bump_topo_depth(uint32_t root_id, uint32_t min_depth) {
+  const size_t n_nodes = nodes_.size();
+  if (root_id >= n_nodes || nodes_[root_id].dead || nodes_[root_id].topo_depth >= min_depth) return;
+
+  // Propagate monotone topological depth forward along existing non-back-edges in ascending
+  // pre-bump `topo_depth` order (a valid topological order of the existing DAG), so every
+  // affected node is popped at most once (`O(K log K)` with zero exponential re-pushes).
+  if (bump_gen_.size() < n_nodes) {
+    bump_gen_.resize(n_nodes, 0);
+    bump_old_depth_.resize(n_nodes, 0);
+  }
+  if (++bump_epoch_ == 0) {
+    std::fill(bump_gen_.begin(), bump_gen_.end(), 0);
+    bump_epoch_ = 1;
+  }
+  const uint32_t gen = bump_epoch_;
+
+  using HeapElem = std::pair<uint32_t, uint32_t>;  // (old_topo_depth, node_id)
+  std::priority_queue<HeapElem, std::vector<HeapElem>, std::greater<HeapElem>> pq;
+
+  bump_gen_[root_id] = gen;
+  bump_old_depth_[root_id] = nodes_[root_id].topo_depth;
+  nodes_[root_id].topo_depth = min_depth;
+  if (queued_key_.contains(root_id)) enqueue_ready(root_id);
+  pq.emplace(bump_old_depth_[root_id], root_id);
+
+  while (!pq.empty()) {
+    const uint32_t cur_id = pq.top().second;
+    pq.pop();
+    const WalkNode& cur = nodes_[cur_id];
+    if (cur.dead) continue;
+    const uint32_t next_d = cur.topo_depth + 1u;
+    for (uint32_t succ_id : cur.outgoing) {
+      if (succ_id == cur_id || succ_id == root_id || succ_id >= n_nodes || nodes_[succ_id].dead) continue;
+      WalkNode& succ = nodes_[succ_id];
+      if (succ.topo_depth >= next_d) continue;
+      bool back = false;
+      for (const WalkIncoming& inc : succ.incoming) {
+        if (inc.from_node == cur_id && inc.is_back_edge) {
+          back = true;
+          break;
+        }
+      }
+      if (back) continue;
+      const bool first_touch = (bump_gen_[succ_id] != gen);
+      if (first_touch) {
+        bump_gen_[succ_id] = gen;
+        bump_old_depth_[succ_id] = succ.topo_depth;
+        succ.topo_depth = next_d;
+        if (queued_key_.contains(succ_id)) enqueue_ready(succ_id);
+        pq.emplace(bump_old_depth_[succ_id], succ_id);
+      } else {
+        // Already queued (or already popped on an unmarked cycle): update depth without re-queuing.
+        succ.topo_depth = next_d;
+        if (queued_key_.contains(succ_id)) enqueue_ready(succ_id);
+      }
+    }
+  }
+}
+
 void EvalWalk::erase_incoming_from(WalkNode& succ, uint32_t from_id) {
   auto& inc = succ.incoming;
   inc.erase(std::remove_if(inc.begin(), inc.end(), [&](const WalkIncoming& e) { return e.from_node == from_id; }),
@@ -611,19 +827,28 @@ void EvalWalk::clear_outgoing_edges(uint32_t from_id) {
 
 bool EvalWalk::can_reach(uint32_t src_id, uint32_t dst_id, size_t max_visit) const {
   if (src_id == dst_id) return true;
-  if (src_id >= nodes_.size() || dst_id >= nodes_.size()) return false;
-  std::deque<uint32_t> q;
-  std::unordered_set<uint32_t> vis;
-  q.push_back(src_id);
-  vis.insert(src_id);
-  while (!q.empty() && vis.size() <= max_visit) {
-    const uint32_t cur = q.front();
-    q.pop_front();
+  const size_t n_nodes = nodes_.size();
+  if (src_id >= n_nodes || dst_id >= n_nodes) return false;
+  if (reach_gen_.size() < n_nodes) reach_gen_.resize(n_nodes, 0);
+  if (++reach_epoch_ == 0) {
+    std::fill(reach_gen_.begin(), reach_gen_.end(), 0);
+    reach_epoch_ = 1;
+  }
+  const uint32_t gen = reach_epoch_;
+  reach_q_.clear();
+  reach_q_.push_back(src_id);
+  reach_gen_[src_id] = gen;
+  size_t head = 0;
+  size_t visited = 1;
+  while (head < reach_q_.size() && visited <= max_visit) {
+    const uint32_t cur = reach_q_[head++];
     if (nodes_[cur].dead) continue;
     for (uint32_t nxt : nodes_[cur].outgoing) {
       if (nxt == dst_id) return true;
-      if (nxt < nodes_.size() && !nodes_[nxt].dead && vis.insert(nxt).second) {
-        q.push_back(nxt);
+      if (nxt < n_nodes && !nodes_[nxt].dead && reach_gen_[nxt] != gen) {
+        reach_gen_[nxt] = gen;
+        reach_q_.push_back(nxt);
+        ++visited;
       }
     }
   }
@@ -844,13 +1069,14 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
   if (out_lost_concrete) *out_lost_concrete = false;
   // Snapshot previous merge PHIs so loop-header fixpoint iteration reuses their `phi_value`s
   // (including diamond merges newly promoted to loop headers on a back-edge).
-  std::map<std::tuple<bool, uint64_t, uint32_t>, ValueId> prev_carried_phis;
+  std::map<std::tuple<bool, uint64_t, uint32_t>, std::pair<ValueId, uint64_t>> prev_carried_phis;
   for (const auto& m : node.merges) {
     merge_defs_.erase(m.phi_value);
     merge_way_phi_.erase(m.phi_value);
     merge_arm_is_stack_ptr_.erase(m.phi_value);
     if (m.carried || node.is_loop_header) {
-      prev_carried_phis.emplace(std::make_tuple(m.memory, m.at, m.size), m.phi_value);
+      const uint64_t seq = m.carried ? m.phi_created_seq : 0;
+      prev_carried_phis.emplace(std::make_tuple(m.memory, m.at, m.size), std::make_pair(m.phi_value, seq));
     }
   }
   node.merges.clear();
@@ -1290,19 +1516,22 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
     const uint32_t merge_idx = static_cast<uint32_t>(node.merges.size());
     const bool carried = node.is_loop_header;
     ValueId phi_val = 0;
+    uint64_t phi_seq = 0;
     if (carried) {
       if (auto pit = prev_carried_phis.find(std::make_tuple(run.memory, run.at, run.size));
           pit != prev_carried_phis.end()) {
-        phi_val = pit->second;
+        phi_val = pit->second.first;
+        phi_seq = pit->second.second != 0 ? pit->second.second : ++eval_clock_;
         unknown_origins_[phi_val].index = merge_idx;
       }
     }
     if (phi_val == 0) {
       phi_val = alloc_unknown(run.size * 8u,
                               UnknownOrigin{UnknownOrigin::Kind::MergePhi, node.id, merge_idx, 0, run.at, run.size, 0});
+      if (carried) phi_seq = ++eval_clock_;
     }
 
-    node.merges.push_back(WalkMerge{phi_val, run.memory, run.at, run.size, carried, all_stk});
+    node.merges.push_back(WalkMerge{phi_val, run.memory, run.at, run.size, carried, all_stk, phi_seq});
     for (size_t i = 0; i < k; ++i) {
       node.incoming[i].merge_values.push_back(mat_vals[i]);
       node.incoming[i].merge_is_stack_ptr.push_back(arm_stk[i]);
@@ -1338,6 +1567,10 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
       merge_way_phi_[phi_val] = wp;
       merge_arm_is_stack_ptr_[phi_val] = std::move(arm_stk);
     }
+  }
+
+  if (node.is_loop_header) {
+    update_loop_header_phi_domains(node);
   }
 
   // Ensure concrete stack-pointer provenance entries only survive where bytes remain concrete.
@@ -1480,6 +1713,28 @@ void EvalWalk::drain_ready_queue() {
 // Node evaluation
 // ---------------------------------------------------------------------------
 
+void EvalWalk::mark_reachable_domain_dirty(uint32_t root_id) {
+  if (root_id >= nodes_.size()) return;
+  if (reach_gen_.size() < nodes_.size()) reach_gen_.resize(nodes_.size(), 0);
+  if (++reach_epoch_ == 0) {
+    std::fill(reach_gen_.begin(), reach_gen_.end(), 0);
+    reach_epoch_ = 1;
+  }
+  const uint32_t epoch = reach_epoch_;
+  reach_q_.clear();
+  reach_gen_[root_id] = epoch;
+  reach_q_.push_back(root_id);
+  for (size_t head = 0; head < reach_q_.size(); ++head) {
+    const uint32_t u = reach_q_[head];
+    for (uint32_t v : nodes_[u].outgoing) {
+      if (v >= nodes_.size() || nodes_[v].dead || reach_gen_[v] == epoch) continue;
+      reach_gen_[v] = epoch;
+      if (nodes_[v].evaluated) nodes_[v].domain_dirty = true;
+      reach_q_.push_back(v);
+    }
+  }
+}
+
 void EvalWalk::evaluate_node(uint32_t node_id) {
   {
     WalkNode& n = nodes_[node_id];
@@ -1488,8 +1743,26 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
     if (n.pending_rebuild) {
       n.pending_rebuild = false;
       ++n.revisit_count;
+      std::unordered_map<ValueId, std::optional<std::vector<uint64_t>>> before_doms;
+      before_doms.reserve(n.merges.size() * 2 + 1);
+      for (const auto& m : n.merges) {
+        const auto* d = facts_.registered_values(m.phi_value);
+        before_doms.emplace(m.phi_value, d ? std::optional<std::vector<uint64_t>>(*d) : std::nullopt);
+      }
       rebuild_node_entry_state(n);
+      bool carried_dom_changed = false;
+      for (const auto& m : n.merges) {
+        auto bit = before_doms.find(m.phi_value);
+        if (bit == before_doms.end()) continue;
+        const auto* d = facts_.registered_values(m.phi_value);
+        if ((d != nullptr) != bit->second.has_value() || (d != nullptr && *d != *bit->second)) {
+          carried_dom_changed = true;
+          break;
+        }
+      }
+      if (carried_dom_changed) mark_reachable_domain_dirty(node_id);
     }
+    n.domain_dirty = false;
     if (n.key.base.vpc != 0) seen_vpcs_.insert(n.key.base.vpc);
     if (n.key.is_block_entry()) ++nodes_emitted_;
 
@@ -1549,8 +1822,8 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
   BlockEvalStop stop = bev.evaluate(blk, start_insn, start_op);
 
   nodes_[node_id].effects = std::move(effects);
-  nodes_[node_id].exit_state = st;
-  nodes_[node_id].exit_meta = meta;
+  nodes_[node_id].exit_stack_addr_escaped = meta.stack_addr_escaped;
+  nodes_[node_id].exit_sym_stack_ptr_spilled = meta.sym_stack_ptr_spilled;
   if (record_deps) {
     nodes_[node_id].cf_deps = std::move(cf_deps);
   }
@@ -1844,19 +2117,24 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
   const uint32_t from_split = nodes_[from_id].key.base.split_id;
   const uint32_t from_depth = nodes_[from_id].topo_depth;
 
-  const VA next_vpc = env_.eval_vpc(st_in, meta_cur);
+  VA next_vpc = env_.eval_vpc(st_in, meta_cur);
+  std::optional<EvalState> st_mat;
+  if (next_vpc == 0 && opts.node_key.vpc_expr) {
+    next_vpc = resolve_vpc_at_transfer(st_in, meta_cur, known, constraints, st_mat);
+  }
+  const EvalState& st_cur = st_mat ? *st_mat : st_in;
   if (from_vpc != 0 && next_vpc == 0) {
     vip_symbolized_ = true;
     if (first_vip_lost_va_ == 0) first_vip_lost_va_ = from_addr;
   }
-  const uint64_t next_rsp = env_.track_rsp_for(next_addr, st_in);
+  const uint64_t next_rsp = env_.track_rsp_for(next_addr, st_cur);
   const bool rsp_tracked = opts.node_key.track_rsp_always || in_va_ranges(next_addr, opts.node_key.track_rsp_in_ranges);
   if (rsp_tracked && from_rsp != 0 && next_rsp == 0 && first_rsp_lost_va_ == 0) {
     first_rsp_lost_va_ = from_addr;
   }
 
   WalkNodeKey tk;
-  tk.base = env_.make_node_key(st_in, meta_cur, next_addr, next_vpc, next_rsp, 0);
+  tk.base = env_.make_node_key(st_cur, meta_cur, next_addr, next_vpc, next_rsp, 0);
   tk.decides_tag = decides_tag;
 
   const bool in_disp_node =
@@ -1897,14 +2175,14 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     if (bn.evaluated && !bn.cf_deps.had_symbolic_branch && (!bn.cf_deps.regs.empty() || !bn.cf_deps.mems.empty())) {
       is_concrete_loop = true;
       for (const auto& [coff, sz] : bn.cf_deps.regs) {
-        if (!st_in.read_known_reg(coff, sz).has_value()) {
+        if (!st_cur.read_known_reg(coff, sz).has_value()) {
           is_concrete_loop = false;
           break;
         }
       }
       if (is_concrete_loop) {
         for (const auto& [mva, sz] : bn.cf_deps.mems) {
-          if (!env_.read_concrete_mem_u64(st_in, meta_cur, mva, sz).has_value()) {
+          if (!env_.read_concrete_mem_u64(st_cur, meta_cur, mva, sz).has_value()) {
             is_concrete_loop = false;
             break;
           }
@@ -1915,7 +2193,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
 
   const bool is_concrete_loop_reentry =
       is_concrete_loop && opts.budgets.max_concrete_loop_iters > 0 && base_node_id != UINT32_MAX &&
-      (from_addr == next_addr || from_split > 0 || can_reach(base_node_id, from_id, nodes_.size()));
+      (from_addr == next_addr || from_split > 0 || can_reach(base_node_id, from_id, /*max_visit=*/128));
 
   const bool has_indirect_xfer = env_.get_or_lift_block(next_addr).has_indirect_transfer;
   const bool finite_indirect_on = opts.indirect.finite_domain && opts.indirect.max_rounds > 0;
@@ -1925,15 +2203,14 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     if (in_disp_node || is_concrete_loop_reentry) return true;
     if (!has_indirect_xfer) return false;
     if (!finite_indirect_on) return true;
-    if (cn.is_loop_header || can_reach(cand_id, from_id, nodes_.size())) return true;
-    if (cn.incoming.size() >= kMaxWayPhiArms) return true;
+    if (cn.is_loop_header || cn.incoming.size() >= kMaxWayPhiArms) return true;
     const auto& flags = env_.layout().flag_sleigh_offsets();
     for (const auto& cr : env_.layout().compact_regs()) {
       if (cr.size != pb || flags.contains(cr.sleigh_off)) continue;
       const auto pv = cn.entry_state.read_known_reg(cr.compact_off, pb);
-      const auto cv = st_in.read_known_reg(cr.compact_off, pb);
+      const auto cv = st_cur.read_known_reg(cr.compact_off, pb);
       if (pv && env_.is_exec_code_va(*pv) && !cv) {
-        auto cur_v = st_in.read_reg(graph_, cr.compact_off, pb);
+        auto cur_v = st_cur.read_reg(graph_, cr.compact_off, pb);
         if (!cur_v) return true;
         const ValueFacts::Constraints* cptr = constraints.empty() ? nullptr : &constraints;
         if (!facts_.values(expand_for_facts(*cur_v), kMaxIndirectTargets, cptr).has_value()) return true;
@@ -1944,14 +2221,14 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
         if (!facts_.values(expand_for_facts(*prev_v), kMaxIndirectTargets, pptr).has_value()) return true;
       }
     }
-    return false;
+    return from_depth >= cn.topo_depth && can_reach(cand_id, from_id, nodes_.size());
   };
 
   auto agrees_on_deps = [&](uint32_t cand_id) -> bool {
     const WalkNode& cn = nodes_[cand_id];
     if (in_disp_node && !opts.node_key.key_exprs.empty()) {
       EvalStateView pv(cn.entry_state, cn.entry_meta, env_.overlay(), env_.layout(), opts, env_.arenas(), next_addr);
-      EvalStateView sv(st_in, meta_cur, env_.overlay(), env_.layout(), opts, env_.arenas(), next_addr);
+      EvalStateView sv(st_cur, meta_cur, env_.overlay(), env_.layout(), opts, env_.arenas(), next_addr);
       for (const auto& ke : opts.node_key.key_exprs) {
         if (!ke) continue;
         auto pkv = pv.eval(*ke);
@@ -1962,21 +2239,21 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     }
     if (cn.key.base.split_id == 0 || !cn.evaluated) {
       if (!opts.node_key.vpc_expr) {
-        return agrees_on_full_concrete_state(cn.entry_state, cn.entry_meta, st_in, meta_cur);
+        return agrees_on_full_concrete_state(cn.entry_state, cn.entry_meta, st_cur, meta_cur);
       }
-      if (!agrees_on_code_ptr_regs(cn.entry_state, st_in)) return false;
+      if (!agrees_on_code_ptr_regs(cn.entry_state, st_cur)) return false;
       if (!cn.evaluated) return true;
     }
     for (const auto& [coff, sz] : cn.cf_deps.regs) {
       const auto pv = cn.entry_state.read_known_reg(coff, sz);
       if (!pv) continue;
-      const auto cv = st_in.read_known_reg(coff, sz);
+      const auto cv = st_cur.read_known_reg(coff, sz);
       if (!cv || *pv != *cv) return false;
     }
     for (const auto& [mva, sz] : cn.cf_deps.mems) {
       const auto pv = env_.read_concrete_mem_u64(cn.entry_state, cn.entry_meta, mva, sz);
       if (!pv) continue;
-      const auto cv = env_.read_concrete_mem_u64(st_in, meta_cur, mva, sz);
+      const auto cv = env_.read_concrete_mem_u64(st_cur, meta_cur, mva, sz);
       if (!cv || *pv != *cv) return false;
     }
     return true;
@@ -1998,7 +2275,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
       }
       const uint32_t cid = it->second;
       const bool orphaned_own_succ = reemit_prev_outgoing_.contains(cid) && nodes_[cid].incoming.empty();
-      if (orphaned_own_succ || !should_split_candidate(cid) || agrees_on_deps(cid)) {
+      if (orphaned_own_succ || agrees_on_deps(cid) || !should_split_candidate(cid)) {
         found = true;
         break;
       }
@@ -2015,7 +2292,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     split0.base.split_id = 0;
     if (auto s0_it = key_to_node_.find(split0); s0_it != key_to_node_.end()) {
       const uint32_t s0_id = s0_it->second;
-      if (!preserves_key_exprs_pair_join(nodes_[s0_id].entry_state, nodes_[s0_id].entry_meta, st_in, meta_cur)) {
+      if (!preserves_key_exprs_pair_join(nodes_[s0_id].entry_state, nodes_[s0_id].entry_meta, st_cur, meta_cur)) {
         ++split_cap_hits_;
         return create_unexplored_leaf(from_id, edge_tag, next_addr, next_vpc, "split_cap");
       }
@@ -2028,12 +2305,14 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
   const uint32_t target_id = get_or_create_node(tk, from_depth + 1);
   deferred_dropped_succs_.erase(target_id);
 
-  // Detect genuine back-edges (self-loop or cycle edge returning to a shallower/equal node that already has an entry
-  // edge) so forward edges inside an existing cycle never misclassify single-predecessor loop-body nodes as loop
-  // headers.
-  const bool is_back_edge = existed && (target_id == from_id || (!nodes_[target_id].incoming.empty() &&
-                                                                 from_depth >= nodes_[target_id].topo_depth &&
-                                                                 can_reach(target_id, from_id, nodes_.size())));
+  // Detect genuine back-edges (self-loop or cycle edge returning to a shallower/equal node—or an
+  // existing loop header—that already has an entry edge) so forward edges inside an existing cycle
+  // never misclassify single-predecessor loop-body nodes as loop headers.
+  const bool is_back_edge =
+      existed &&
+      (target_id == from_id || (!nodes_[target_id].incoming.empty() &&
+                                (nodes_[target_id].is_loop_header || from_depth >= nodes_[target_id].topo_depth) &&
+                                can_reach(target_id, from_id, nodes_.size())));
 
   WalkNode& target = nodes_[target_id];
   int existing_idx = -1;
@@ -2044,22 +2323,25 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     }
   }
 
-  // Fast path: if this exact incoming edge already exists with identical state/meta/known/constraints
-  // and does not newly promote `target` to a loop header, avoid rebuilding & spuriously burning revisits.
-  if (existed && existing_idx >= 0 && (!is_back_edge || target.is_loop_header)) {
+  // Fast path: if this exact incoming edge already exists with identical state/meta/known/constraints,
+  // no ancestor loop-header PHI domain changed since `target` was last evaluated, and this does not
+  // newly promote `target` to a loop header, avoid rebuilding & spuriously burning revisits.
+  if (existed && existing_idx >= 0 && (!is_back_edge || target.is_loop_header) && !target.domain_dirty) {
     const WalkIncoming& cur_e = target.incoming[static_cast<size_t>(existing_idx)];
-    if (cur_e.state == st_in && cur_e.meta == meta_cur && cur_e.known == known &&
+    if (cur_e.state == st_cur && cur_e.meta == meta_cur && cur_e.known == known &&
         constraints_equal(cur_e.constraints, constraints)) {
       if (!is_back_edge && from_depth + 1 > target.topo_depth) {
-        target.topo_depth = from_depth + 1;
-        if (queued_key_.contains(target_id)) enqueue_ready(target_id);
+        bump_topo_depth(target_id, from_depth + 1);
       }
       reemit_reattached_.insert(target_id);
       return target_id;
     }
   }
 
-  // Full snapshot of target's merge/PHI state BEFORE mutation so rollback never orphans live `MergePhi`s.
+  const bool prev_evaluated = target.evaluated;
+  const bool need_snapshot = existed && prev_evaluated;
+
+  // Full snapshot of target's merge/PHI state BEFORE mutation (only when rollback is possible).
   struct SavedMergeMaps {
     ValueId phi = 0;
     std::optional<ValueId> def;
@@ -2067,50 +2349,66 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     std::optional<std::vector<bool>> arm_stk;
     std::optional<UnknownOrigin> origin;
   };
-  const bool prev_is_loop_header = target.is_loop_header;
-  const ValueId prev_way_phi = target.way_phi;
-  const std::vector<WalkMerge> prev_merges = target.merges;
-  const std::vector<WalkIncoming> prev_incoming = target.incoming;
-  const EvalState prev_entry_state = target.entry_state;
-  const WalkPathMeta prev_entry_meta = target.entry_meta;
-  const std::map<ValueId, uint64_t> prev_entry_known = target.entry_known;
-  const ValueFacts::Constraints prev_entry_constraints = target.entry_constraints;
-  const bool prev_evaluated = target.evaluated;
-  const bool prev_pending_rebuild = target.pending_rebuild;
-  target.pending_rebuild = false;
+  bool prev_is_loop_header = false;
+  ValueId prev_way_phi = 0;
+  std::vector<WalkMerge> prev_merges;
+  std::vector<WalkIncoming> prev_incoming;
+  EvalState prev_entry_state;
+  WalkPathMeta prev_entry_meta;
+  std::map<ValueId, uint64_t> prev_entry_known;
+  ValueFacts::Constraints prev_entry_constraints;
+  bool prev_pending_rebuild = false;
   std::vector<SavedMergeMaps> prev_merge_maps;
-  prev_merge_maps.reserve(prev_merges.size());
-  for (const auto& m : prev_merges) {
-    SavedMergeMaps sm;
-    sm.phi = m.phi_value;
-    if (auto it = merge_defs_.find(m.phi_value); it != merge_defs_.end()) sm.def = it->second;
-    if (auto it = merge_way_phi_.find(m.phi_value); it != merge_way_phi_.end()) sm.wp = it->second;
-    if (auto it = merge_arm_is_stack_ptr_.find(m.phi_value); it != merge_arm_is_stack_ptr_.end()) {
-      sm.arm_stk = it->second;
+  std::unordered_map<ValueId, std::optional<std::vector<uint64_t>>> prev_phi_domains;
+  if (need_snapshot) {
+    prev_is_loop_header = target.is_loop_header;
+    prev_way_phi = target.way_phi;
+    prev_merges = target.merges;
+    prev_incoming = target.incoming;
+    prev_entry_state = target.entry_state;
+    prev_entry_meta = target.entry_meta;
+    prev_entry_known = target.entry_known;
+    prev_entry_constraints = target.entry_constraints;
+    prev_pending_rebuild = target.pending_rebuild;
+    prev_merge_maps.reserve(prev_merges.size());
+    prev_phi_domains.reserve(prev_merges.size() * 2 + 1);
+    for (const auto& m : prev_merges) {
+      SavedMergeMaps sm;
+      sm.phi = m.phi_value;
+      if (auto it = merge_defs_.find(m.phi_value); it != merge_defs_.end()) sm.def = it->second;
+      if (auto it = merge_way_phi_.find(m.phi_value); it != merge_way_phi_.end()) sm.wp = it->second;
+      if (auto it = merge_arm_is_stack_ptr_.find(m.phi_value); it != merge_arm_is_stack_ptr_.end()) {
+        sm.arm_stk = it->second;
+      }
+      if (auto it = unknown_origins_.find(m.phi_value); it != unknown_origins_.end()) sm.origin = it->second;
+      prev_merge_maps.push_back(std::move(sm));
+      const auto* dom = facts_.registered_values(m.phi_value);
+      prev_phi_domains.emplace(m.phi_value, dom ? std::optional<std::vector<uint64_t>>(*dom) : std::nullopt);
     }
-    if (auto it = unknown_origins_.find(m.phi_value); it != unknown_origins_.end()) sm.origin = it->second;
-    prev_merge_maps.push_back(std::move(sm));
   }
+  target.pending_rebuild = false;
 
   if (is_back_edge) {
     mark_node_as_loop_header(target);
   } else if (from_depth + 1 > target.topo_depth) {
-    target.topo_depth = from_depth + 1;
-    if (queued_key_.contains(target_id)) {
-      enqueue_ready(target_id);
-    }
+    bump_topo_depth(target_id, from_depth + 1);
   }
 
   if (existing_idx >= 0) {
-    target.incoming[static_cast<size_t>(existing_idx)].state = st_in;
-    target.incoming[static_cast<size_t>(existing_idx)].meta = meta_cur;
-    target.incoming[static_cast<size_t>(existing_idx)].known = known;
-    target.incoming[static_cast<size_t>(existing_idx)].constraints = constraints;
+    auto& inc = target.incoming[static_cast<size_t>(existing_idx)];
+    inc.is_back_edge = inc.is_back_edge || is_back_edge;
+    inc.edge_seq = ++eval_clock_;
+    inc.state = st_cur;
+    inc.meta = meta_cur;
+    inc.known = known;
+    inc.constraints = constraints;
   } else {
     WalkIncoming inc;
     inc.from_node = from_id;
     inc.edge_tag = edge_tag;
-    inc.state = st_in;
+    inc.is_back_edge = is_back_edge;
+    inc.edge_seq = ++eval_clock_;
+    inc.state = st_cur;
     inc.meta = meta_cur;
     inc.known = known;
     inc.constraints = constraints;
@@ -2127,9 +2425,23 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     return target_id;
   }
 
+  // Detect carried loop-header PHI domain changes (e.g. `{0, 1}` widening to `{0, 1, 2}` or unbounded)
+  // on any reused `MergePhi` `ValueId`, even when `entry_state` retains the exact same `ValueId`.
+  bool carried_phi_domain_changed = false;
+  for (const auto& m : target.merges) {
+    auto pit = prev_phi_domains.find(m.phi_value);
+    if (pit == prev_phi_domains.end()) continue;
+    const auto* cur_dom = facts_.registered_values(m.phi_value);
+    if ((cur_dom != nullptr) != pit->second.has_value() || (cur_dom != nullptr && *cur_dom != *pit->second)) {
+      carried_phi_domain_changed = true;
+      break;
+    }
+  }
+
   const bool changed = (target.entry_state != prev_entry_state) || (target.entry_meta != prev_entry_meta) ||
                        (target.entry_known != prev_entry_known) ||
-                       !constraints_equal(target.entry_constraints, prev_entry_constraints);
+                       !constraints_equal(target.entry_constraints, prev_entry_constraints) ||
+                       carried_phi_domain_changed || target.domain_dirty;
 
   if (!changed) {
     reemit_reattached_.insert(target_id);
@@ -2142,6 +2454,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
       merge_defs_.erase(m.phi_value);
       merge_way_phi_.erase(m.phi_value);
       merge_arm_is_stack_ptr_.erase(m.phi_value);
+      facts_.clear_values(m.phi_value);
     }
     tn.is_loop_header = prev_is_loop_header;
     tn.way_phi = prev_way_phi;
@@ -2158,6 +2471,13 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
       if (sm.arm_stk) merge_arm_is_stack_ptr_[sm.phi] = *sm.arm_stk;
       if (sm.origin) unknown_origins_[sm.phi] = *sm.origin;
     }
+    sync_way_phi_domain(tn);
+    if (tn.is_loop_header) {
+      for (const auto& [phi_id, dom] : prev_phi_domains) {
+        if (dom.has_value()) facts_.set_values(phi_id, *dom);
+        else facts_.clear_values(phi_id);
+      }
+    }
   };
 
   if (!preserves_key_exprs(prev_entry_state, prev_entry_meta, target.entry_state, target.entry_meta)) {
@@ -2169,6 +2489,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
   if (target.revisit_count < opts.budgets.max_node_revisits) {
     ++target.revisit_count;
     if (lost_concrete) ++merge_widens_;
+    if (carried_phi_domain_changed) mark_reachable_domain_dirty(target_id);
     enqueue_ready(target_id);
     reemit_reattached_.insert(target_id);
     return target_id;
@@ -2307,11 +2628,19 @@ void EvalWalk::handle_control_transfer(uint32_t node_id, VA site_pc, VA call_nex
   }
 
   // Pure-P-Code finite-domain indirect target resolution via `ValueFacts`.
-  const ValueId exp_tgt = expand_for_facts(target_val);
+  ValueId exp_tgt = expand_for_facts(target_val);
   const ValueFacts::Constraints* cptr = constraints.empty() ? nullptr : &constraints;
   if (!has_target && opts.indirect.finite_domain && opts.indirect.max_rounds > 0 &&
       static_cast<uint64_t>(indirect_expansions_used_) < static_cast<uint64_t>(opts.indirect.max_rounds) * 64ULL) {
-    if (auto vals = facts_.values(exp_tgt, kMaxIndirectTargets, cptr); vals && !vals->empty()) {
+    auto vals = facts_.values(exp_tgt, kMaxIndirectTargets, cptr);
+    if (!vals) {
+      const ValueId collapsed = facts_.collapse_const_subexprs(exp_tgt);
+      if (collapsed != exp_tgt) {
+        exp_tgt = collapsed;
+        vals = facts_.values(exp_tgt, kMaxIndirectTargets, cptr);
+      }
+    }
+    if (vals && !vals->empty()) {
       bool all_valid = true;
       if (!is_call) {
         for (VA cand : *vals) {
@@ -2820,7 +3149,9 @@ void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA t
       existing_sig = &it->second;
     }
   }
-  const EvalWalkEnv::CallAbiPlan plan = env_.resolve_external_call_plan(eff, st, sp_at_call, existing_sig);
+  const std::optional<int> max_stk_args = (eff.arity < 0) ? env_.x64_max_stack_args_for(target_va) : std::nullopt;
+  const EvalWalkEnv::CallAbiPlan plan =
+      env_.resolve_external_call_plan(eff, st, sp_at_call, existing_sig, max_stk_args);
   if (!eff.symbol_name.empty() && !existing_sig) {
     declared_extern_sigs_.emplace(eff.symbol_name, plan);
   }

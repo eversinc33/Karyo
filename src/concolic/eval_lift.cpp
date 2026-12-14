@@ -95,6 +95,7 @@ class DirectSsaLifter {
 
   EvalLiftResult lift() {
     collect_rpo();
+    compute_dominators();
     analyze_stack_needs();
     setup_module_and_entry();
     precreate_blocks_and_phis();
@@ -153,6 +154,87 @@ class DirectSsaLifter {
     reachable_.insert(rpo_.begin(), rpo_.end());
   }
 
+  void compute_dominators() {
+    const size_t n = rpo_.size();
+    if (n == 0) return;
+
+    std::unordered_map<uint32_t, uint32_t> rpo_idx;
+    rpo_idx.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+      rpo_idx.emplace(rpo_[i], static_cast<uint32_t>(i));
+    }
+
+    std::vector<std::vector<uint32_t>> preds(n);
+    for (size_t u = 0; u < n; ++u) {
+      for (uint32_t s_nid : walk_.live_node_successors(rpo_[u])) {
+        if (auto it = rpo_idx.find(s_nid); it != rpo_idx.end()) {
+          preds[it->second].push_back(static_cast<uint32_t>(u));
+        }
+      }
+    }
+
+    constexpr uint32_t kUndef = UINT32_MAX;
+    std::vector<uint32_t> idom(n, kUndef);
+    idom[0] = 0;
+
+    auto intersect = [&](uint32_t b1, uint32_t b2) -> uint32_t {
+      while (b1 != b2) {
+        while (b1 > b2)
+          b1 = idom[b1];
+        while (b2 > b1)
+          b2 = idom[b2];
+      }
+      return b1;
+    };
+
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (size_t b = 1; b < n; ++b) {
+        uint32_t new_idom = kUndef;
+        for (uint32_t p : preds[b]) {
+          if (idom[p] == kUndef) continue;
+          new_idom = (new_idom == kUndef) ? p : intersect(p, new_idom);
+        }
+        if (new_idom != kUndef && idom[b] != new_idom) {
+          idom[b] = new_idom;
+          changed = true;
+        }
+      }
+    }
+
+    std::vector<std::vector<uint32_t>> dom_children(n);
+    for (size_t b = 1; b < n; ++b) {
+      if (idom[b] != kUndef) {
+        dom_children[idom[b]].push_back(static_cast<uint32_t>(b));
+      }
+    }
+
+    dom_order_.clear();
+    dom_order_.reserve(n);
+    node_dom_depth_.clear();
+    node_dom_depth_.reserve(n * 2);
+
+    std::vector<std::pair<uint32_t, uint32_t>> stk;
+    stk.emplace_back(0u, 1u);
+    while (!stk.empty()) {
+      auto [u, depth] = stk.back();
+      stk.pop_back();
+      dom_order_.push_back(rpo_[u]);
+      node_dom_depth_[rpo_[u]] = depth;
+      for (auto it = dom_children[u].rbegin(); it != dom_children[u].rend(); ++it) {
+        stk.emplace_back(*it, depth + 1u);
+      }
+    }
+  }
+
+  void register_sub_bb(llvm::BasicBlock* sub_bb, llvm::BasicBlock* parent_bb) {
+    if (!sub_bb || bb_dom_depth_.contains(sub_bb)) return;
+    auto it = bb_dom_depth_.find(parent_bb);
+    const uint64_t pdepth = (it != bb_dom_depth_.end()) ? it->second : 0;
+    bb_dom_depth_[sub_bb] = pdepth + 1;
+  }
+
   void analyze_stack_needs() {
     const int sidx = env_.stack_alloca_idx();
     if (sidx < 0 || !env_.opts().fresh_stack) {
@@ -183,8 +265,8 @@ class DirectSsaLifter {
     for (uint32_t nid : rpo_) {
       if (walk_.is_pending(nid)) continue;
       const WalkNode& n = nodes[nid];
-      if (n.entry_meta.stack_addr_escaped || n.exit_meta.stack_addr_escaped || n.entry_meta.sym_stack_ptr_spilled ||
-          n.exit_meta.sym_stack_ptr_spilled) {
+      if (n.entry_meta.stack_addr_escaped || n.exit_stack_addr_escaped || n.entry_meta.sym_stack_ptr_spilled ||
+          n.exit_sym_stack_ptr_spilled) {
         stack_has_any_load_or_escape_ = true;
         return;
       }
@@ -309,6 +391,7 @@ class DirectSsaLifter {
     }
 
     entry_bb_ = llvm::BasicBlock::Create(*ctx_, "entry", fn_);
+    bb_dom_depth_[entry_bb_] = 0;
     llvm::IRBuilder<> eb(entry_bb_);
 
     const auto& arenas = env_.arenas();
@@ -476,6 +559,7 @@ class DirectSsaLifter {
       }
       llvm::BasicBlock* bb = llvm::BasicBlock::Create(*ctx_, bname, fn_);
       node_entry_bb_[nid] = bb;
+      bb_dom_depth_[bb] = static_cast<uint64_t>(node_dom_depth_.at(nid)) << 24;
       node_id_to_bname_[nid] = bb->getName().str();
 
       if (walk_.is_pending(nid)) continue;
@@ -577,57 +661,146 @@ class DirectSsaLifter {
     throw std::runtime_error("eval_lift: invalid UnknownOrigin kind");
   }
 
-  // Emits `id` at `ir`'s current insertion point, caching pure `Op` nodes in `local_cache`
-  // (per-block / per-node dominance scope so hash-consed `ValueGraph` ops never violate SSA dominance).
+  // Emits `id`, sharing pure speculatable `Op` nodes globally at their deepest operand-defining
+  // dominator block (valid because all valid uses of a `ValueGraph` op are dominated by every leaf
+  // `Unknown`, whose defining blocks form a chain in the dominator tree). Non-speculatable ops and
+  // ops depending on them stay in `local_cache` at `ir`.
   llvm::Value* emit_value(ValueId id, llvm::IRBuilder<>& ir, std::unordered_map<ValueId, llvm::Value*>& local_cache,
-                          bool materialize_if_const_stack = false) {
+                          bool materialize_if_const_stack = false, bool* out_speculatable = nullptr) {
+    auto set_spec = [&](bool s) {
+      if (out_speculatable) *out_speculatable = s;
+    };
     if (id == 0) {
+      set_spec(true);
       return llvm::ConstantInt::get(iptr_ty_, 0);
     }
     const ValueGraph::Node& n = graph_.node(id);
     if (n.kind == ValueGraph::Kind::Constant) {
       if (materialize_if_const_stack && env_.opts().fresh_stack && n.bits == ptr_bits_ &&
           env_.is_local_stack_va(n.imm)) {
+        set_spec(false);
         return emit_stack_va_ir(n.imm, n.bits, ir);
       }
+      set_spec(true);
       return llvm::ConstantInt::get(llvm::Type::getIntNTy(*ctx_, n.bits), n.imm);
     }
     if (n.kind == ValueGraph::Kind::Unknown) {
+      set_spec(true);
       return resolve_unknown(id);
     }
+    if (auto git = global_emitted_.find(id); git != global_emitted_.end()) {
+      set_spec(true);
+      return git->second;
+    }
     if (auto lit = local_cache.find(id); lit != local_cache.end()) {
+      set_spec(false);
       return lit->second;
     }
+
+    const bool op_spec = (n.opcode == ValueGraph::kSelect) || is_speculatable_pure_pcode_op(n.opcode);
+    bool all_children_spec = op_spec;
+    llvm::BasicBlock* place_bb = entry_bb_;
+    uint64_t place_depth = 0;
+    auto update_place = [&](llvm::Value* v) {
+      if (!all_children_spec) return;
+      auto* inst = llvm::dyn_cast_or_null<llvm::Instruction>(v);
+      if (!inst) return;
+      llvm::BasicBlock* dbb = inst->getParent();
+      auto dit = bb_dom_depth_.find(dbb);
+      if (dit == bb_dom_depth_.end()) {
+        all_children_spec = false;
+        return;
+      }
+      if (dit->second > place_depth) {
+        place_depth = dit->second;
+        place_bb = dbb;
+      }
+    };
 
     llvm::Value* res = nullptr;
     if (n.opcode == ValueGraph::kSelect) {
       const ValueId cond_id = static_cast<ValueId>(n.imm);
-      llvm::Value* cv = emit_value(cond_id, ir, local_cache);
-      llvm::Value* i1_c = ir.CreateICmpNE(cv, llvm::ConstantInt::get(cv->getType(), 0));
-      llvm::Value* tv = coerce_pcode_int(ir, emit_value(n.a, ir, local_cache), n.bits);
-      llvm::Value* fv = coerce_pcode_int(ir, emit_value(n.b, ir, local_cache), n.bits);
-      res = ir.CreateSelect(i1_c, tv, fv);
+      bool cs = false, ts = false, fs = false;
+      llvm::Value* cv = emit_value(cond_id, ir, local_cache, false, &cs);
+      llvm::Value* tv_raw = emit_value(n.a, ir, local_cache, false, &ts);
+      llvm::Value* fv_raw = emit_value(n.b, ir, local_cache, false, &fs);
+      all_children_spec = all_children_spec && cs && ts && fs;
+      update_place(cv);
+      update_place(tv_raw);
+      update_place(fv_raw);
+
+      auto emit_select = [&](llvm::IRBuilder<>& b) -> llvm::Value* {
+        llvm::Value* i1_c = b.CreateICmpNE(cv, llvm::ConstantInt::get(cv->getType(), 0));
+        llvm::Value* tv = coerce_pcode_int(b, tv_raw, n.bits);
+        llvm::Value* fv = coerce_pcode_int(b, fv_raw, n.bits);
+        return b.CreateSelect(i1_c, tv, fv);
+      };
+      if (all_children_spec && place_bb != ir.GetInsertBlock()) {
+        llvm::IRBuilder<> pb(place_bb);
+        if (llvm::Instruction* term = place_bb->getTerminator()) pb.SetInsertPoint(term);
+        res = emit_select(pb);
+      } else {
+        res = emit_select(ir);
+      }
     } else if (n.opcode == ValueGraph::kImageLoad) {
+      all_children_spec = false;
       llvm::Value* av = coerce_pcode_int(ir, emit_value(n.a, ir, local_cache), ptr_bits_);
       llvm::Value* ptr = ir.CreateIntToPtr(av, llvm::PointerType::get(*ctx_, kTargetAS));
       res = ir.CreateAlignedLoad(llvm::Type::getIntNTy(*ctx_, n.bits), ptr, llvm::Align(1));
     } else {
       llvm::SmallVector<llvm::Value*, 2> inps;
-      if (n.a != 0) inps.push_back(emit_value(n.a, ir, local_cache));
-      if (n.b != 0) inps.push_back(emit_value(n.b, ir, local_cache));
-      const uint32_t out_bytes = std::max<uint32_t>(1u, (n.bits + 7u) / 8u);
-      res = lower_pure_pcode_op(ir, *mod_, n.opcode, inps, out_bytes, n.imm);
-      if (!res) {
-        std::ostringstream oss;
-        oss << "eval_lift: lower_pure_pcode_op failed for opcode " << SleighEngine::opcode_name(n.opcode) << " ("
-            << n.opcode << "), bits=" << n.bits;
-        throw std::runtime_error(oss.str());
+      if (n.a != 0) {
+        bool s = false;
+        llvm::Value* va = emit_value(n.a, ir, local_cache, false, &s);
+        all_children_spec = all_children_spec && s;
+        update_place(va);
+        inps.push_back(va);
       }
-      if (res->getType()->getIntegerBitWidth() != n.bits) {
-        res = coerce_pcode_int(ir, res, n.bits);
+      if (n.b != 0) {
+        bool s = false;
+        llvm::Value* vb = emit_value(n.b, ir, local_cache, false, &s);
+        all_children_spec = all_children_spec && s;
+        update_place(vb);
+        inps.push_back(vb);
+      }
+      const uint32_t out_bytes = std::max<uint32_t>(1u, (n.bits + 7u) / 8u);
+      auto emit_op = [&](llvm::IRBuilder<>& b) -> llvm::Value* {
+        llvm::BasicBlock* before_bb = b.GetInsertBlock();
+        llvm::SmallVector<llvm::BasicBlock*, 4> created;
+        llvm::Value* r = lower_pure_pcode_op(b, *mod_, n.opcode, inps, out_bytes, n.imm, &created);
+        if (!r) {
+          std::ostringstream oss;
+          oss << "eval_lift: lower_pure_pcode_op failed for opcode " << SleighEngine::opcode_name(n.opcode) << " ("
+              << n.opcode << "), bits=" << n.bits;
+          throw std::runtime_error(oss.str());
+        }
+        for (llvm::BasicBlock* cbb : created) {
+          register_sub_bb(cbb, before_bb);
+        }
+        if (llvm::BasicBlock* after_bb = b.GetInsertBlock(); after_bb != before_bb) {
+          register_sub_bb(after_bb, before_bb);
+        }
+        if (r->getType()->getIntegerBitWidth() != n.bits) {
+          r = coerce_pcode_int(b, r, n.bits);
+        }
+        return r;
+      };
+      if (all_children_spec && place_bb != ir.GetInsertBlock()) {
+        llvm::IRBuilder<> pb(place_bb);
+        if (llvm::Instruction* term = place_bb->getTerminator()) pb.SetInsertPoint(term);
+        res = emit_op(pb);
+      } else {
+        res = emit_op(ir);
       }
     }
-    local_cache.emplace(id, res);
+
+    if (all_children_spec) {
+      global_emitted_.emplace(id, res);
+      set_spec(true);
+    } else {
+      local_cache.emplace(id, res);
+      set_spec(false);
+    }
     return res;
   }
 
@@ -829,10 +1002,17 @@ class DirectSsaLifter {
         case EvalEffect::Kind::DivRem: {
           llvm::Value* av = coerce_pcode_int(ir, emit_value(eff.value, ir, local_cache), eff.size * 8u);
           llvm::Value* bv = coerce_pcode_int(ir, emit_value(eff.rhs, ir, local_cache), eff.size * 8u);
+          llvm::BasicBlock* before_bb = ir.GetInsertBlock();
           llvm::SmallVector<llvm::BasicBlock*, 4> created;
           llvm::Value* dv = lower_pure_pcode_op(ir, *mod_, eff.opcode, {av, bv}, eff.size, 0, &created);
           if (!dv) {
             throw std::runtime_error("eval_lift: lower_pure_pcode_op failed for DivRem");
+          }
+          for (llvm::BasicBlock* cbb : created) {
+            register_sub_bb(cbb, before_bb);
+          }
+          if (llvm::BasicBlock* after_bb = ir.GetInsertBlock(); after_bb != before_bb) {
+            register_sub_bb(after_bb, before_bb);
           }
           if (eff.result != 0) global_emitted_[eff.result] = dv;
           break;
@@ -840,8 +1020,11 @@ class DirectSsaLifter {
         case EvalEffect::Kind::TrapUnless: {
           llvm::Value* cv = emit_value(eff.value, ir, local_cache);
           llvm::Value* ok = ir.CreateICmpNE(cv, llvm::ConstantInt::get(cv->getType(), 0));
+          llvm::BasicBlock* before_bb = ir.GetInsertBlock();
           llvm::BasicBlock* trap_bb = llvm::BasicBlock::Create(*ctx_, "div_trap", fn_);
           llvm::BasicBlock* cont_bb = llvm::BasicBlock::Create(*ctx_, "div_ok", fn_);
+          register_sub_bb(trap_bb, before_bb);
+          register_sub_bb(cont_bb, before_bb);
           ir.CreateCondBr(ok, cont_bb, trap_bb);
           llvm::IRBuilder<> tb(trap_bb);
           emit_trap_intrinsic(tb, *mod_);
@@ -984,7 +1167,7 @@ class DirectSsaLifter {
 
   void emit_all_nodes() {
     const auto& nodes = walk_.nodes();
-    for (uint32_t nid : rpo_) {
+    for (uint32_t nid : dom_order_) {
       const WalkNode& n = nodes[nid];
       llvm::BasicBlock* entry_bb = node_entry_bb_.at(nid);
       llvm::IRBuilder<> ir(entry_bb);
@@ -994,7 +1177,6 @@ class DirectSsaLifter {
         auto* uc = ir.CreateCall(ufn, {llvm::ConstantInt::get(iptr_ty_, n.addr)});
         uc->setDoesNotReturn();
         ir.CreateUnreachable();
-        stamp_va_if_needed(entry_bb, n.addr);
         continue;
       }
       std::unordered_map<ValueId, llvm::Value*> local_cache;
@@ -1030,6 +1212,7 @@ class DirectSsaLifter {
         if (need_trampoline) {
           llvm::BasicBlock* edge_bb = llvm::BasicBlock::Create(
               *ctx_, tail_bb->getName().str() + ".e" + std::to_string(edge_tag) + "_" + std::to_string(dst_id), fn_);
+          register_sub_bb(edge_bb, tail_bb);
           llvm::IRBuilder<> eb(edge_bb);
           eb.CreateBr(dst_bb);
           lifted_edges_.push_back(LiftedEdge{nid, edge_tag, exact_tag, dst_id, edge_bb});
@@ -1058,12 +1241,14 @@ class DirectSsaLifter {
           llvm::BasicBlock* def_bb = nullptr;
           if (n.term.open_site) {
             def_bb = llvm::BasicBlock::Create(*ctx_, tail_bb->getName().str() + ".fswdef", fn_);
+            register_sub_bb(def_bb, tail_bb);
             llvm::IRBuilder<> dfb(def_bb);
             std::unordered_map<ValueId, llvm::Value*> def_cache;
             emit_open_jump_indirect(*n.term.open_site, def_bb, dfb, def_cache);
             stamp_va_if_needed(def_bb, n.term.open_site->insn_va ? n.term.open_site->insn_va : n.addr);
           } else {
             def_bb = llvm::BasicBlock::Create(*ctx_, tail_bb->getName().str() + ".swdef", fn_);
+            register_sub_bb(def_bb, tail_bb);
             llvm::IRBuilder<> dfb(def_bb);
             if (n.term.exhaustive_switch) {
               dfb.CreateUnreachable();
@@ -1115,8 +1300,6 @@ class DirectSsaLifter {
           break;
         }
       }
-
-      stamp_va_if_needed(entry_bb, n.addr);
     }
   }
 
@@ -1233,6 +1416,10 @@ class DirectSsaLifter {
   }
 
   void finalize_module_metadata() {
+    const auto& nodes = walk_.nodes();
+    for (uint32_t nid : dom_order_) {
+      stamp_va_if_needed(node_entry_bb_.at(nid), nodes[nid].addr);
+    }
     if (!env_.auto_bound_syms().empty()) {
       auto* nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdExternSyms);
       nmd->clearOperands();
@@ -1261,6 +1448,9 @@ class DirectSsaLifter {
   bool attach_site_bundles_ = true;
 
   std::vector<uint32_t> rpo_;
+  std::vector<uint32_t> dom_order_;
+  std::unordered_map<uint32_t, uint32_t> node_dom_depth_;
+  std::unordered_map<llvm::BasicBlock*, uint64_t> bb_dom_depth_;
   std::unordered_set<uint32_t> reachable_;
   bool stack_has_any_load_or_escape_ = false;
 

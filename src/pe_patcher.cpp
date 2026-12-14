@@ -1560,7 +1560,7 @@ std::pair<PatchReport, std::vector<uint8_t>> PEPatcher::patch_pe_to_memory(
   const bool relocs_stripped = pe->header().has_characteristic(LIEF::PE::Header::CHARACTERISTICS::RELOCS_STRIPPED);
   const bool dynamic_base = pe->optional_header().has(LIEF::PE::OptionalHeader::DLL_CHARACTERISTICS::DYNAMIC_BASE);
   const bool is_dll = pe->header().has_characteristic(LIEF::PE::Header::CHARACTERISTICS::DLL);
-  if (relocs_stripped && !new_base_relocs.empty() && (dynamic_base || pe->has_relocations() || is_dll)) {
+  if (relocs_stripped && !new_base_relocs.empty() && (dynamic_base || is_dll)) {
     throw std::runtime_error(
         "PEPatcher: cannot emit base relocations for relocatable PE with RELOCS_STRIPPED characteristic set");
   }

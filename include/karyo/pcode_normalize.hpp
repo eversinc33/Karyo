@@ -22,7 +22,9 @@ void adjust_relative_pcode_branches_on_replace(std::vector<PCodeOp>& ops, int64_
 void adjust_relative_pcode_branches_on_insert(std::vector<PCodeOp>& ops, int64_t ins_idx, int64_t delta);
 
 /// Runs architecture-level P-Code normalizations on a decoded instruction (`bsf`/`bsr`/`tzcnt`
-/// bitscan compression, `shr 1` `OF`, `pushf` reserved bit 1, and `DIV`/`IDIV` `#DE` overflow traps).
-void normalize_pcode_insn(PCodeInsn& insn, Arch arch);
+/// bitscan compression, `shr 1` `OF`, `pushf` reserved bit 1, `DIV`/`IDIV` `#DE` overflow traps,
+/// and lowering direct `Ram` varnodes inside `LOCK ... UNLOCK` instructions to explicit `LOAD`/`STORE`).
+void normalize_pcode_insn(PCodeInsn& insn, Arch arch, uint32_t lock_userop_idx = UINT32_MAX,
+                          uint32_t unlock_userop_idx = UINT32_MAX);
 
 }  // namespace karyo

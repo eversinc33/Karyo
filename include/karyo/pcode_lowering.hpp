@@ -54,6 +54,15 @@ llvm::Value* try_lower_pure_pcode_userop(llvm::IRBuilder<>& builder, llvm::Strin
 /// Returns true iff `opcode` is a SLEIGH P-Code opcode whose semantic output is always boolean `{0, 1}`.
 bool is_boolean_pcode_op(uint32_t opcode);
 
+/// Returns true iff `opcode` is a pure, total, non-trapping integer/boolean/bit P-Code opcode
+/// lowered into pure bitvector LLVM IR by `lower_pure_pcode_op` (excludes divisions and floats).
+bool is_pure_int_pcode_op(uint32_t opcode);
+
+/// Returns true iff `lower_pure_pcode_op` lowers `opcode` into pure, non-trapping, non-CFG-splitting,
+/// non-inline-asm LLVM IR that is safe to hoist to the nearest common dominator of its operands.
+/// Fail-closed allowlist kept in lockstep with `lower_pure_pcode_op`.
+bool is_speculatable_pure_pcode_op(uint32_t opcode);
+
 /// Single-owner concrete evaluator for pure P-Code integer/boolean/bit opcodes on <=64-bit inputs.
 /// Matches `lower_pure_pcode_op` on constant inputs, returning `std::nullopt` on faulting divisions
 /// (`b == 0` or signed `INT_MIN / -1`), floats (`CPUI_FLOAT_*`), invalid widths (`0` or `> 64`),

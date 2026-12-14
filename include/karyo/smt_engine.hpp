@@ -121,6 +121,14 @@ class SmtEngine {
                                                                    uint32_t max_targets = 32,
                                                                    uint32_t timeout_ms = 1500,
                                                                    uint32_t max_loop_iters = 4);
+
+  /// Proves via Bitwuzla whether the integer return value of single-block pure function `fn`
+  /// in `mod` unconditionally equals `candidate` (with optional per-argument finite domain
+  /// constraints), without mutating IR. Fails closed (`false`) on UB, poison, unsupported ops,
+  /// counterexamples, or solver timeout.
+  static bool prove_pure_return_constant(const llvm::Module& mod, const llvm::Function& fn, uint64_t candidate,
+                                         const std::vector<std::vector<uint64_t>>& arg_domains = {},
+                                         uint32_t timeout_ms = 50);
 };
 
 }  // namespace karyo

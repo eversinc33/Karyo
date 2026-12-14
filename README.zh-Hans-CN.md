@@ -17,17 +17,16 @@
 
 ### 特性与架构
 
-Karyo 将反混淆建模为一条可编程的提升流水线（x86 -> SLEIGH -> LLVM），作为一个 bin2bin 反混淆**框架**工作——它不是一个开箱即用的“一键脱壳/反虚拟化”工具，而是一组可组合的 C++/Python 原语，用于编写针对特定目标的钩子（hook）、自定义 IR Pass、内存覆盖层（overlay）以及二进制补丁。
+Karyo 将反混淆建模为一条可编程、可迭代的流水线（**x86/x64 -> SLEIGH P-Code -> Direct-SSA LLVM 19 IR -> Windows COFF -> 重构 PE**）。它不是开箱即用的“一键脱壳/反虚拟化”工具，而是一组可组合的 C++/Python 原语，用于编写针对特定目标的探索钩子、结构化 IR 编辑、自定义 Pass 流水线、内存覆盖层以及二进制补丁：
 
-- **Python API：** 智能体通过调用 Karyo API 编写 Python 脚本来驱动整个分析与反混淆流程。
-- **事务性工作区（`state.sqlite`）：** 每次反混淆尝试都在独立的 `experiment` 分支中执行。智能体可在任意步骤检查提升后的 LLVM IR、验证语义等价性，并执行 `commit`（提交）或 `rollback`（回滚），支持探索式/实验式工作流。
-- **SLEIGH -> LLVM 19 提升器：** 通过 Ghidra SLEIGH 将 x86/x64 指令精准提升为 LLVM IR，完整保留底层指令语义。
-- **分层 `OverlayMap`：** 可在原始镜像之上叠加虚拟内存快照（例如解密后的字节码、脱壳后的 `.data` 段，或运行时初始化的 VM Handler 表）。
-- **VPC 感知的混合符号执行器（Concolic Explorer）：** 通过可配置的 `NodeKey` 探索虚拟化或混淆函数，将 VM Handler 展开并提升为扁平化的 LLVM IR。
-- **反混淆 Pass 与 CoBRA MBA 化简：** 内置多种常用反混淆 Pass，并集成 Trail of Bits 的 `CoBRA` MBA（混合布尔算术）化简器。
-- **丰富的二进制操作原语：** 便于编写简洁的反混淆 Pass 以及对目标二进制进行打补丁操作。
-- **形式化与差分验证（`Bitwuzla` + `Unicorn`）：** 通过 `smt.verify_equiv`（`QF_BV` + `Array` + `UF`）证明 IR 等价性，并通过 Unicorn 并行模拟执行（`verify_by_emulation`）与原始二进制进行对照验证。
-- **bin2bin 重编译与回写：** 将优化后的 LLVM IR 编译为 Windows COFF 目标文件，将反混淆后的代码原地回写（或写入新增节区）并自动修正重定位。
+- **智能体优先的 Python API（`nanobind`）：** 直接面向进程内 C++20 核心编写简洁、带类型标注的 Python 脚本（`import karyo`），并配套开箱即用的智能体操作手册 [`skills/karyo/SKILL.md`](skills/karyo/SKILL.md)。
+- **事务性工作区（`state.sqlite` + 内容寻址对象存储）：** 每次变换都在显式的 `experiment()` 分支内执行，自动记录 IR 指标变化、快照，支持 `commit` 与 `rollback`，专为“尝试—验证—迭代”的智能体工作流而设计。
+- **纯 P-Code 混合符号执行器与 Direct-SSA 提升器：** 直接在 SLEIGH P-Code 层探索混淆函数及自研/商业虚拟机（VMP、TVM、AuraStealer 等）——基于哈希去重表达式 DAG（`ValueGraph`）、写时复制字节粒度状态（`EvalState`）、有限域/`KnownBits` 推理器（`ValueFacts`）与分阶段拓扑菱形/循环合并——随后单遍生成干净的 SSA LLVM IR，彻底消除寄存器 alloca 噪声。支持可配置 `NodeKey`/VPC 追踪、可编程调用边界、批量探索（`explore_concolic_batch`）以及用于交互式间接跳转解析的增量续跑（`ConcolicSession.resume()`）。
+- **结构化 IR 图与原子化事务编辑：** 通过带缓存的 SSA/CFG/支配树/强连通分量视图（`ir.graph()`）检查提升后的 LLVM IR，使用 `ir.eval_boolean_cone` 求解布尔锥，并在带验证与回滚保护的 `with ir.edit() as tx:` 事务中执行多指令重写——告别脆弱的 IR 文本正则解析与替换。
+- **可组合反混淆 Pass 库（23 个 LLVM NewPM Pass）与 CoBRA MBA：** 将标准 LLVM 19 Pass 与 Karyo 原生反混淆 Pass 自由组合，涵盖基数无关的查表合成与多数字融合（`fold_luts`）、`SF xor OF` 有符号比较还原（`flag_compare_fold`）、覆盖层常量/选择加载折叠（`overlay_const_fold`）、相关分支与有限集传播（`branch_cond_prop`、`finite_set_prop`）、CFF 分发器特化（`path_specialize`）、代数 MBA 化简（`mba_simplify`）、基于 Bitwuzla 的不透明谓词/分支比较/间接跳转恢复（`smt_opaque_pred`、`smt_branch_cmp`、`smt_indirect_br`）以及 Trail of Bits 的 **CoBRA** MBA 引擎（`cobra_mba`）。
+- **分层 `OverlayMap` 与快速路径 Unicorn 微模拟：** 以显式的 `Constant`/`Mutable`/`Volatile` 内存策略在原始 PE 镜像之上叠加运行时快照（解密后的字节码、脱壳后的 `.data`、已解析的 Handler 表），并配合快速路径 Unicorn 断点/观察点、TEB/PEB 初始化与通配符特征扫描（`find_pattern`）。
+- **形式化（`Bitwuzla`）与差分（`Unicorn`）验证：** 只读 Bitwuzla SMT 引擎提供对循环免疫的影响锥（Cone-of-Influence）切片与按输出增量等价性证明（`smt.verify_equiv`），辅以重定位 PE 上的 Unicorn 并行差分测试（`verify_by_emulation`），支持自动封送 `InputCase` 缓冲区及 ABI 检查。
+- **ASLR 安全的 bin2bin COFF 代码生成与 PE 修补：** 将化简后的 LLVM IR 直接编译为带原生重定位的 Windows COFF（`.obj`），支持 Win64/x86 ABI 适配桩、非破坏性导入表扩展（`add_imports` / `import_rewrites`）、`.pdata`/`.reloc` 更新以及原地（`wipe_ranges`）或 `.karyo` 节区跳转修补。
 
 ### 快速开始
 

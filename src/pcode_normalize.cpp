@@ -446,6 +446,72 @@ void normalize_x86_div_overflow(PCodeInsn& insn) {
   }
 }
 
+/// Lowers direct `VarnodeSpace::Ram` operands inside `LOCK ... UNLOCK` instructions (such as
+/// x86-64 RIP-relative `lock inc/dec/add/xchg/cmpxchg [rip+disp]`) into explicit `CPUI_LOAD` and
+/// `CPUI_STORE` ops so `analyze_locked_atomic` recognizes them uniformly in all lifters.
+void normalize_locked_ram_varnodes(PCodeInsn& insn, Arch arch, uint32_t lock_userop_idx, uint32_t unlock_userop_idx) {
+  if (lock_userop_idx == UINT32_MAX || unlock_userop_idx == UINT32_MAX) return;
+  auto& ops = insn.ops;
+  bool has_lock = false;
+  bool has_unlock = false;
+  bool has_ram = false;
+  for (const PCodeOp& op : ops) {
+    const auto opc = static_cast<ghidra::OpCode>(op.opcode);
+    if (opc == ghidra::CPUI_CALLOTHER && !op.inputs.empty() && op.inputs[0].space == VarnodeSpace::Const) {
+      if (op.inputs[0].offset == lock_userop_idx) has_lock = true;
+      else if (op.inputs[0].offset == unlock_userop_idx) has_unlock = true;
+    }
+    if (opc == ghidra::CPUI_BRANCH || opc == ghidra::CPUI_CBRANCH || opc == ghidra::CPUI_CALL) continue;
+    if (op.output && op.output->space == VarnodeSpace::Ram) has_ram = true;
+    const size_t first_in = (opc == ghidra::CPUI_LOAD || opc == ghidra::CPUI_STORE) ? 1u : 0u;
+    for (size_t k = first_in; k < op.inputs.size(); ++k) {
+      if (op.inputs[k].space == VarnodeSpace::Ram) has_ram = true;
+    }
+  }
+  if (!has_lock || !has_unlock || !has_ram) return;
+
+  const uint32_t ptr_sz = (arch == Arch::X86_64) ? 8u : 4u;
+  UniqueAllocator uniq(ops);
+  for (size_t i = 0; i < ops.size(); ++i) {
+    const auto opc = static_cast<ghidra::OpCode>(ops[i].opcode);
+    if (opc == ghidra::CPUI_BRANCH || opc == ghidra::CPUI_CBRANCH || opc == ghidra::CPUI_CALL) continue;
+    const size_t first_in = (opc == ghidra::CPUI_LOAD || opc == ghidra::CPUI_STORE) ? 1u : 0u;
+    bool needs_rewrite = (ops[i].output && ops[i].output->space == VarnodeSpace::Ram);
+    for (size_t k = first_in; !needs_rewrite && k < ops[i].inputs.size(); ++k) {
+      if (ops[i].inputs[k].space == VarnodeSpace::Ram) needs_rewrite = true;
+    }
+    if (!needs_rewrite) continue;
+
+    PCodeOp mod_op = ops[i];
+    std::vector<PCodeOp> expanded;
+    for (size_t k = first_in; k < mod_op.inputs.size(); ++k) {
+      if (mod_op.inputs[k].space == VarnodeSpace::Ram) {
+        const PCodeVarnode ram_in = mod_op.inputs[k];
+        const PCodeVarnode tmp = uniq.alloc(ram_in.size);
+        expanded.push_back(
+            make_op(ghidra::CPUI_LOAD, tmp, {make_const_vn(0, ptr_sz), make_const_vn(ram_in.offset, ptr_sz)}));
+        mod_op.inputs[k] = tmp;
+      }
+    }
+    if (mod_op.output && mod_op.output->space == VarnodeSpace::Ram) {
+      const PCodeVarnode ram_out = *mod_op.output;
+      const PCodeVarnode tmp = uniq.alloc(ram_out.size);
+      mod_op.output = tmp;
+      expanded.push_back(std::move(mod_op));
+      expanded.push_back(make_op(ghidra::CPUI_STORE, std::nullopt,
+                                 {make_const_vn(0, ptr_sz), make_const_vn(ram_out.offset, ptr_sz), tmp}));
+    } else {
+      expanded.push_back(std::move(mod_op));
+    }
+
+    const int64_t idx = static_cast<int64_t>(i);
+    adjust_relative_pcode_branches_on_replace(ops, idx, idx, static_cast<int64_t>(expanded.size()));
+    ops.erase(ops.begin() + idx);
+    ops.insert(ops.begin() + idx, expanded.begin(), expanded.end());
+    i += expanded.size() - 1;
+  }
+}
+
 }  // namespace
 
 int64_t sext_pcode_rel(const PCodeVarnode& vn) {
@@ -471,7 +537,7 @@ void adjust_relative_pcode_branches_on_replace(std::vector<PCodeOp>& ops, int64_
       if (idx < rep_start && target > rep_end) {
         ops[i].inputs[0].offset = static_cast<uint64_t>(cur_delta + shift);
         ops[i].inputs[0].size = 8;
-      } else if (idx > rep_end && target < rep_start) {
+      } else if (idx > rep_end && target <= rep_start) {
         ops[i].inputs[0].offset = static_cast<uint64_t>(cur_delta - shift);
         ops[i].inputs[0].size = 8;
       }
@@ -499,11 +565,12 @@ void adjust_relative_pcode_branches_on_insert(std::vector<PCodeOp>& ops, int64_t
   }
 }
 
-void normalize_pcode_insn(PCodeInsn& insn, Arch /*arch*/) {
+void normalize_pcode_insn(PCodeInsn& insn, Arch arch, uint32_t lock_userop_idx, uint32_t unlock_userop_idx) {
   normalize_bitscan_loops(insn);
   normalize_shr1_of(insn);
   normalize_pushf_reserved_bit1(insn);
   normalize_x86_div_overflow(insn);
+  normalize_locked_ram_varnodes(insn, arch, lock_userop_idx, unlock_userop_idx);
 }
 
 }  // namespace karyo

@@ -1035,7 +1035,9 @@ def test_call_effect_clobber_ranges_marks_dirty_sym(tmp_path: Path) -> None:
     )
     text2[0 : len(entry2)] = entry2
     text2[0x100 : 0x103] = b"\x31\xC0\xC3"
-    text2[0x200 : 0x203] = b"\x31\xC0\xC3"
+    # 0x140001200 genuinely reads its 5th Win64 stack argument (`mov rax, [rsp + 0x28]; ret`)
+    # so `summarize_function` reports `x64_max_stack_args == 1`.
+    text2[0x200 : 0x206] = b"\x48\x8B\x44\x24\x28\xC3"
 
     pe2 = tmp_path / "clobber_range_dirty_arity.exe"
     pe2.write_bytes(build_pe64_three_sections(bytes(text2), b"\x00" * 64, b"\x00" * 0x200))
@@ -2843,9 +2845,8 @@ def test_widened_ancestor_reuses_orphaned_expanded_successor(tmp_path: Path) -> 
     text[0x10:0x14] = b"\xFF\xC2\xEB\x0C"
 
     # 0x140001020 (dispatch - indirect branch; uses r10 as concrete dep):
-    #   lea r8, [rcx + 1]                   ; 4C 8D 41 01
-    #   imul r8, rcx                        ; 4C 0F AF C1
-    #   and r8d, 1                          ; 41 83 E0 01 (always 0 at runtime, opaque to online KnownBits)
+    #   movabs r8, 0x140003000              ; 49 B8 <imm64>
+    #   mov r8, [r8]                        ; 4D 8B 00  (0 in .data at runtime; symbolic under writable_image="unknown")
     #   mov rax, r10                        ; 4C 89 D0
     #   xor rax, r10                        ; 4C 31 D0  (records r10 in node_cf_deps_, evaluates to 0)
     #   or rax, r8                          ; 4C 09 C0
@@ -2853,13 +2854,12 @@ def test_widened_ancestor_reuses_orphaned_expanded_successor(tmp_path: Path) -> 
     #   add rax, r9                         ; 4C 01 C8
     #   jmp rax                             ; FF E0
     dispatch = (
-        b"\x4C\x8D\x41\x01"
-        b"\x4C\x0F\xAF\xC1"
-        b"\x41\x83\xE0\x01"
-        b"\x4C\x89\xD0"
-        b"\x4C\x31\xD0"
-        b"\x4C\x09\xC0"
-        b"\x49\xB9" + struct.pack("<Q", 0x140001060)
+        b"\x49\xB8" + struct.pack("<Q", 0x140003000)
+        + b"\x4D\x8B\x00"
+        + b"\x4C\x89\xD0"
+        + b"\x4C\x31\xD0"
+        + b"\x4C\x09\xC0"
+        + b"\x49\xB9" + struct.pack("<Q", 0x140001060)
         + b"\x4C\x01\xC8"
         + b"\xFF\xE0"
     )
@@ -2888,6 +2888,7 @@ def test_widened_ancestor_reuses_orphaned_expanded_successor(tmp_path: Path) -> 
         entry_va=0x140001000,
         func_name="widened_ancestor_fn",
         num_args=1,
+        memory=karyo.ConcolicMemorySpec(writable_image="unknown"),
         budgets=karyo.ConcolicBudgetSpec(max_concrete_loop_iters=0, max_node_splits=4),
         indirect=karyo.ConcolicIndirectSpec(finite_domain=False),
     )
@@ -2907,6 +2908,9 @@ def test_widened_ancestor_reuses_orphaned_expanded_successor(tmp_path: Path) -> 
     assert len(dispatch_places) == 1, f"Expected dispatch(split=0) reused in-place, got {dispatch_places}"
     assert "ret i64 4" in res1.ir.text, res1.ir.text
 
+    ov_const = proj.overlay.clone()
+    ov_const.mark_const(0x140003000, 8)
+    res1.ir.run_passes("overlay_fold,default<O3>", overlay=ov_const)
     diff = fn.verify_by_emulation(res1.ir, inputs=[karyo.InputCase(args=[0]), karyo.InputCase(args=[5])])
     assert diff.passed, f"Unicorn mismatch: {diff.results}\n{res1.ir.text}"
     assert [r.expected_ret for r in diff.results] == [4, 4]
@@ -3030,6 +3034,14 @@ def test_branch_tag_clears_across_call_and_branch_allowing_reconvergence(tmp_pat
     )
     assert diff.passed, f"Unicorn mismatch: {diff.results}\n{res.ir.text}"
     assert [r.expected_ret for r in diff.results] == [0x117, 0x217]
+
+
+def test_memory_arena_thread_private_flag() -> None:
+    a_def = karyo.MemoryArena("vmctx", 0x140003000, 0x100)
+    a_priv = karyo.MemoryArena("vmctx", 0x140003000, 0x100, thread_private=True)
+    assert a_def.thread_private is False
+    assert a_priv.thread_private is True
+
 
 
 

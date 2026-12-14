@@ -689,7 +689,8 @@ def test_vm_tvm_driverentry_devirtualization(tmp_path: Path) -> None:
 
     ir_txt = res.ir.text
 
-    # 1. Verify all five DRIVER_OBJECT (%rcx) field stores with exact offsets & handler VAs:
+    # 1. Verify all five DRIVER_OBJECT (%rcx) field stores with exact offsets & handler VAs
+    #    via structured IR graph traversal (independent of pure `add` dominator placement):
     #    DriverUnload (+0x68), MajorFunction[0] (+0x70), [2] (+0x80), [14] (+0xE0), [16] (+0xF0).
     expected_driver_stores = {
         0x68: 0x1400096FC,  # DriverObject->DriverUnload
@@ -698,14 +699,34 @@ def test_vm_tvm_driverentry_devirtualization(tmp_path: Path) -> None:
         0xE0: 0x1400096E0,  # DriverObject->MajorFunction[14] (IRP_MJ_DEVICE_CONTROL)
         0xF0: 0x140009734,  # DriverObject->MajorFunction[16] (IRP_MJ_SHUTDOWN)
     }
+    g = res.ir.graph()
+    inst_by_pos = {(ins.bb_index, ins.inst_index): ins for ins in g.instructions()}
+    observed_driver_stores: dict[int, int] = {}
+    for ins in g.instructions():
+        if ins.opcode != "store" or len(ins.operands) != 2:
+            continue
+        val_op, ptr_op = ins.operands
+        if not val_op.is_const or val_op.const_int is None:
+            continue
+        if ptr_op.def_bb_index is None or ptr_op.def_inst_index is None:
+            continue
+        ptr_def = inst_by_pos[(ptr_op.def_bb_index, ptr_op.def_inst_index)]
+        if ptr_def.opcode != "inttoptr" or len(ptr_def.operands) != 1:
+            continue
+        addr_op = ptr_def.operands[0]
+        if addr_op.def_bb_index is None or addr_op.def_inst_index is None:
+            continue
+        addr_def = inst_by_pos[(addr_op.def_bb_index, addr_op.def_inst_index)]
+        if addr_def.opcode == "add" and len(addr_def.operands) == 2:
+            a, b = addr_def.operands
+            if a.name.lstrip("%") == "rcx" and b.is_const and b.const_int is not None:
+                observed_driver_stores[b.const_int] = val_op.const_int
+            elif b.name.lstrip("%") == "rcx" and a.is_const and a.const_int is not None:
+                observed_driver_stores[a.const_int] = val_op.const_int
     for offset, handler_va in expected_driver_stores.items():
-        pat = (
-            rf"(%[\w.]+)\s*=\s*add i64 %rcx,\s*{offset}\n"
-            rf"\s*(%[\w.]+)\s*=\s*inttoptr i64 \1 to ptr addrspace\(1\)\n"
-            rf"\s*store i64 {handler_va}, ptr addrspace\(1\) \2"
-        )
-        assert re.search(pat, ir_txt), (
-            f"Missing DriverObject+{offset:#x} store of {handler_va:#x} in IR:\n{ir_txt}"
+        assert observed_driver_stores.get(offset) == handler_va, (
+            f"Missing DriverObject+{offset:#x} store of {handler_va:#x} "
+            f"(observed={observed_driver_stores}) in IR:\n{ir_txt}"
         )
 
     # 2. Verify sub_140008FF4() call and 32-bit zero check: `if (!(uint32_t)sub_140008FF4())`.

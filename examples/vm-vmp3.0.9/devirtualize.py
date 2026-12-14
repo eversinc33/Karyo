@@ -156,7 +156,7 @@ def main():
     print(f"Unique VStates: {res.unique_vstates}")
     print(f"External Calls: {res.external_calls}")
     print(f"VM Exits: {res.vm_exits}")
-    print(f"IR Metrics: {res.ir.metrics}")
+    print(f"IR Metrics: {res.ir.metrics.to_dict()}")
 
     print("\n--- Recovered LLVM IR ---")
     ir_text = res.ir.text

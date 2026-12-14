@@ -120,6 +120,8 @@ struct SleighEngine::Impl {
   ghidra::DocumentStorage doc_storage;
   std::unique_ptr<ghidra::Sleigh> sleigh;
   std::vector<std::string> userops;
+  uint32_t lock_userop_idx = UINT32_MAX;
+  uint32_t unlock_userop_idx = UINT32_MAX;
 };
 
 SleighEngine::SleighEngine(Arch arch, const std::string& spec_dir) : arch_(arch), impl_(std::make_unique<Impl>()) {
@@ -183,6 +185,10 @@ SleighEngine::SleighEngine(Arch arch, const std::string& spec_dir) : arch_(arch)
   }
 
   impl_->sleigh->getUserOpNames(impl_->userops);
+  for (uint32_t i = 0; i < impl_->userops.size(); ++i) {
+    if (impl_->userops[i] == "LOCK") impl_->lock_userop_idx = i;
+    else if (impl_->userops[i] == "UNLOCK") impl_->unlock_userop_idx = i;
+  }
 }
 
 SleighEngine::~SleighEngine() = default;
@@ -221,7 +227,7 @@ PCodeInsn SleighEngine::lift_insn(const OverlayMap& mem, VA va) {
   } catch (const ghidra::LowlevelError& e) {
     throw std::runtime_error("SLEIGH decode error at " + hex_va(va) + ": " + e.explain);
   }
-  normalize_pcode_insn(insn, arch_);
+  normalize_pcode_insn(insn, arch_, impl_->lock_userop_idx, impl_->unlock_userop_idx);
   return insn;
 }
 

@@ -108,11 +108,36 @@ def main() -> None:
             if s["name"] == ".text":
                 text_range = (lo, hi)
 
-    def make_config(va: int, name: str, num_args: int = 4, end_va: int | None = None) -> karyo.ConcolicConfig:
+    # Known WDM kernel API arities resolved dynamically via `proj.imports` (no hardcoded VAs).
+    wdm_arities: dict[str, int] = {
+        "RtlInitUnicodeString": 2,
+        "IoCreateDevice": 7,
+        "IoRegisterShutdownNotification": 1,
+    }
+    base_callee_effects: dict[int, karyo.CallEffect] = {}
+    for imp in proj.imports:
+        arity = wdm_arities.get(imp["name"])
+        if arity is not None and imp.get("stub_va"):
+            base_callee_effects[int(imp["stub_va"])] = karyo.CallEffect(
+                symbol_name=f"__karyo_iat_{imp['name']}",
+                arity=arity,
+            )
+
+    def make_config(
+        va: int,
+        name: str,
+        num_args: int = 4,
+        end_va: int | None = None,
+        extra_effects: dict[int, karyo.CallEffect] | None = None,
+    ) -> karyo.ConcolicConfig:
+        effects = dict(base_callee_effects)
+        if extra_effects:
+            effects.update(extra_effects)
         return karyo.ConcolicConfig(
             entry_va=va,
             func_name=name,
             num_args=num_args,
+            initial_reg_policy="zero",
             node_key=karyo.NodeKeySpec(
                 vpc_expr=karyo.StateExpr.reg_mem("rbp", 0x60, 8),
                 track_rsp_in_ranges=internal_ranges,
@@ -122,6 +147,7 @@ def main() -> None:
                 entry_end_va=end_va if end_va is not None else pdata_end_for(proj, va),
                 internal_ranges=internal_ranges,
                 external_ranges=external_ranges,
+                callee_effects=effects,
                 stack_out_param_sync_bytes=16,
             ),
             budgets=karyo.ConcolicBudgetSpec(max_nodes=50000, max_node_revisits=16),
@@ -185,10 +211,27 @@ def main() -> None:
                 if text_targets:
                     de_va = text_targets[-1]
 
+            if args.target_va is None and de_va is not None and de_va != gs_va:
+                # Re-lift GsDriverEntry with DriverEntry's known 2-arg WDM signature so no
+                # unused volatile register clobber intrinsics remain in the entry wrapper.
+                gs_effects = {
+                    de_va: karyo.CallEffect(symbol_name=f"__karyo_va_{de_va:x}", arity=2),
+                }
+                gs_res = proj.explore_concolic(
+                    make_config(gs_va, "GsDriverEntry", num_args=2, extra_effects=gs_effects)
+                )
+                ok, err = gs_res.ir.verify()
+                if not ok:
+                    print(f"Error: GsDriverEntry IR verification failed: {err}", file=sys.stderr)
+                    sys.exit(1)
+                results[-1] = ("GsDriverEntry", gs_va, gs_res)
+
             if de_va is not None and de_va != gs_va:
                 name = "DriverEntry" if args.target_va is None else f"sub_{de_va:x}"
                 t_de = time.perf_counter()
-                de_res = proj.explore_concolic(make_config(de_va, name, num_args=4))
+                de_res = proj.explore_concolic(
+                    make_config(de_va, name, num_args=2 if args.target_va is None else 4)
+                )
                 ok, err = de_res.ir.verify()
                 if not ok:
                     print(f"Error: {name} IR verification failed: {err}", file=sys.stderr)

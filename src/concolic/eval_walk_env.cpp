@@ -20,6 +20,29 @@ namespace karyo::concolic {
 // Shared range, provenance & overlay helpers
 // ---------------------------------------------------------------------------
 
+bool has_overlap_u32_range(const std::map<uint32_t, uint32_t>& m, uint32_t start, uint32_t sz) {
+  if (m.empty() || sz == 0) return false;
+  const uint64_t end = static_cast<uint64_t>(start) + sz;
+  auto it = m.lower_bound(start);
+  if (it != m.begin()) {
+    auto prev = std::prev(it);
+    if (static_cast<uint64_t>(prev->first) + prev->second > start) return true;
+  }
+  return it != m.end() && it->first < end;
+}
+
+bool has_overlap_va_range(const std::map<VA, uint32_t>& m, VA start, uint64_t sz) {
+  if (m.empty() || sz == 0) return false;
+  const uint64_t end = (UINT64_MAX - start < sz) ? UINT64_MAX : (start + sz);
+  auto it = m.lower_bound(start);
+  if (it != m.begin()) {
+    auto prev = std::prev(it);
+    const uint64_t prev_end = (UINT64_MAX - prev->first < prev->second) ? UINT64_MAX : (prev->first + prev->second);
+    if (prev_end > start) return true;
+  }
+  return it != m.end() && it->first < end;
+}
+
 void erase_u32_range(std::map<uint32_t, uint32_t>& m, uint32_t start, uint32_t sz) {
   if (m.empty() || sz == 0) return;
   const uint64_t end = static_cast<uint64_t>(start) + sz;
@@ -39,11 +62,13 @@ void erase_va_range(std::map<VA, uint32_t>& m, VA start, uint64_t sz, bool* had_
   auto it = m.lower_bound(start);
   if (it != m.begin()) {
     auto prev = std::prev(it);
-    if (prev->first + prev->second > start) it = prev;
+    const uint64_t prev_end = (UINT64_MAX - prev->first < prev->second) ? UINT64_MAX : (prev->first + prev->second);
+    if (prev_end > start) it = prev;
   }
   while (it != m.end() && it->first < end) {
     if (had_overlap) *had_overlap = true;
-    if (had_partial && (start > it->first || end < it->first + it->second)) {
+    const uint64_t it_end = (UINT64_MAX - it->first < it->second) ? UINT64_MAX : (it->first + it->second);
+    if (had_partial && (start > it->first || end < it_end)) {
       *had_partial = true;
     }
     it = m.erase(it);
@@ -435,8 +460,17 @@ uint32_t EvalRegLayout::run_limit_for_reg(uint64_t at, uint32_t max_len) const {
 
 EvalStateView::EvalStateView(const EvalState& state, const WalkPathMeta& meta, const OverlayMap& overlay,
                              const EvalRegLayout& layout, const ConcolicOptions& opts,
-                             const std::vector<MemoryArenaSpec>& arenas, VA pc_va)
-    : state_(state), meta_(meta), overlay_(overlay), layout_(layout), opts_(opts), arenas_(arenas), pc_va_(pc_va) {}
+                             const std::vector<MemoryArenaSpec>& arenas, VA pc_va, ValueGraph* graph,
+                             std::function<std::optional<uint64_t>(ValueId)> sym_const_resolver)
+    : state_(state),
+      meta_(meta),
+      overlay_(overlay),
+      layout_(layout),
+      opts_(opts),
+      arenas_(arenas),
+      pc_va_(pc_va),
+      graph_(graph),
+      sym_const_resolver_(std::move(sym_const_resolver)) {}
 
 std::optional<uint8_t> EvalStateView::read_byte(VA va) const {
   const EvalCell c = state_.mem_cell(va);
@@ -448,18 +482,34 @@ std::optional<uint8_t> EvalStateView::read_byte(VA va) const {
 std::optional<uint64_t> EvalStateView::read_reg(const std::string& name) const {
   auto slot = layout_.find_reg(name);
   if (!slot || slot->second == 0 || slot->second > 8) return std::nullopt;
-  return state_.read_known_reg(slot->first, slot->second);
+  if (auto cv = state_.read_known_reg(slot->first, slot->second)) return cv;
+  if (graph_ && sym_const_resolver_) {
+    if (auto vid = state_.read_reg(*graph_, slot->first, slot->second)) {
+      return sym_const_resolver_(*vid);
+    }
+  }
+  return std::nullopt;
 }
 
 std::optional<uint64_t> EvalStateView::read_mem(VA va, uint32_t size) const {
   if (size == 0 || size > 8 || UINT64_MAX - va < size - 1) return std::nullopt;
   uint64_t val = 0;
+  bool all_known = true;
   for (uint32_t i = 0; i < size; ++i) {
     auto b = read_byte(va + i);
-    if (!b) return std::nullopt;
+    if (!b) {
+      all_known = false;
+      break;
+    }
     val |= static_cast<uint64_t>(*b) << (i * 8u);
   }
-  return val;
+  if (all_known) return val;
+  if (graph_ && sym_const_resolver_) {
+    if (auto vid = state_.read_mem(*graph_, va, size)) {
+      return sym_const_resolver_(*vid);
+    }
+  }
+  return std::nullopt;
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,11 +1102,21 @@ ConcolicNodeKey EvalWalkEnv::make_node_key(const EvalState& state, const WalkPat
   return nk;
 }
 
-int EvalWalkEnv::infer_stack_arity(const EvalState& state, VA sp_at_call, int min_arity) const {
+std::optional<int> EvalWalkEnv::x64_max_stack_args_for(VA target) const {
+  if (arch_ != Arch::X86_64) return std::nullopt;
+  auto it = summary_cache_.find(target);
+  if (it == summary_cache_.end() || !it->second.analyzed) return std::nullopt;
+  return it->second.x64_max_stack_args;
+}
+
+int EvalWalkEnv::infer_stack_arity(const EvalState& state, VA sp_at_call, int min_arity,
+                                   std::optional<int> max_stack_args) const {
   if (arch_ == Arch::X86_64) {
     int arity = std::max(4, min_arity);
     if (sp_at_call == 0) return arity;
-    for (int a = arity; a < kMaxCallArity; ++a) {
+    const int arity_cap =
+        max_stack_args ? std::min<int>(kMaxCallArity, 4 + std::max(0, *max_stack_args)) : kMaxCallArity;
+    for (int a = arity; a < arity_cap; ++a) {
       const VA slot_va = sp_at_call + 0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL;
       if (opts_.fresh_stack && slot_va + 8ULL > opts_.stack_top) break;
       if (!state.has_written_mem(slot_va, 8)) break;
@@ -1077,7 +1137,8 @@ int EvalWalkEnv::infer_stack_arity(const EvalState& state, VA sp_at_call, int mi
 }
 
 EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffect& eff, const EvalState& state,
-                                                                 VA sp_at_call, const CallAbiPlan* existing) const {
+                                                                 VA sp_at_call, const CallAbiPlan* existing,
+                                                                 std::optional<int> max_stack_args) const {
   CallAbiPlan plan;
   plan.arity = eff.arity;
   plan.stdcall_pop = eff.stdcall_pop_bytes;
@@ -1105,7 +1166,8 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffec
         plan.stdcall_pop <= kMaxStdcallPopBytes) {
       plan.arity = static_cast<int>(plan.stdcall_pop / 4u) + plan.x86_reg_arg_count;
     } else {
-      plan.arity = infer_stack_arity(state, sp_at_call, arch_ == Arch::X86_64 ? 4 : 0) + plan.x86_reg_arg_count;
+      plan.arity =
+          infer_stack_arity(state, sp_at_call, arch_ == Arch::X86_64 ? 4 : 0, max_stack_args) + plan.x86_reg_arg_count;
     }
   } else if (plan.arity > kMaxCallArity) {
     plan.arity = kMaxCallArity;

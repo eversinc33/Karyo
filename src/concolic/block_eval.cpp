@@ -192,22 +192,21 @@ ValueId BlockEvaluator::materialize_for_symbolic(const EvalVal& v) {
   return v.id;
 }
 
-std::optional<uint64_t> BlockEvaluator::resolve_const(ValueId id) {
+std::optional<uint64_t> BlockEvaluator::resolve_const(ValueId id, bool allow_smt) {
   if (auto c = ctx_.graph.constant_of(id)) return c;
-  if (ctx_.entry_known.empty() && ctx_.entry_constraints.empty()) return std::nullopt;
   const ValueId exp = ctx_.expand_for_facts ? ctx_.expand_for_facts(id) : id;
   if (auto c = ctx_.graph.constant_of(exp)) return c;
   const ValueFacts::Constraints* cptr = ctx_.entry_constraints.empty() ? nullptr : &ctx_.entry_constraints;
-  const ValueId simp = ctx_.facts.with_known(exp, ctx_.entry_known, path_memo_, cptr);
-  if (auto c = ctx_.graph.constant_of(simp)) return c;
-  if (auto vals = ctx_.facts.values(simp, 1, cptr); vals && vals->size() == 1) {
-    return (*vals)[0];
+  ValueId simp = exp;
+  if (!ctx_.entry_known.empty() || cptr) {
+    simp = ctx_.facts.with_known(exp, ctx_.entry_known, path_memo_, cptr);
+    if (auto c = ctx_.graph.constant_of(simp)) return c;
   }
-  return std::nullopt;
+  return ctx_.facts.prove_constant(simp, cptr, allow_smt);
 }
 
 std::optional<VA> BlockEvaluator::resolve_mem_va(ValueId id) {
-  if (auto c = resolve_const(id)) return *c;
+  if (auto c = resolve_const(id, /*allow_smt=*/true)) return *c;
   if (ctx_.stack_base_val != 0) {
     if (auto sb = try_extract_stack_base_va(ctx_.graph, id, ctx_.stack_base_val, ctx_.env.opts().stack_base,
                                             ctx_.env.stack_arena_end(), ctx_.env.ptr_bits())) {
@@ -598,9 +597,24 @@ BlockEvaluator::EvalVal BlockEvaluator::mem_load(const EvalVal& addr, uint32_t s
   // represent as a pure `ValueGraph::kImageLoad` so jump tables and LUTs remain transparent.
   if (ctx_.env.opts().indirect.finite_domain && ctx_.env.opts().indirect.max_rounds > 0 &&
       (sz == 1 || sz == 2 || sz == 4 || sz == 8)) {
-    const ValueId exp_addr = ctx_.expand_for_facts ? ctx_.expand_for_facts(addr.id) : addr.id;
+    const ValueId orig_exp = ctx_.expand_for_facts ? ctx_.expand_for_facts(addr.id) : addr.id;
+    ValueId exp_addr = orig_exp;
     const ValueFacts::Constraints* path_ptr = ctx_.entry_constraints.empty() ? nullptr : &ctx_.entry_constraints;
-    if (auto addrs = ctx_.facts.values(exp_addr, ValueFacts::kMaxCases, path_ptr); addrs && !addrs->empty()) {
+    auto addrs = ctx_.facts.values(exp_addr, ValueFacts::kMaxCases, path_ptr);
+    if (!addrs) {
+      const ValueId collapsed = ctx_.facts.collapse_const_subexprs(exp_addr);
+      if (collapsed != exp_addr) {
+        exp_addr = collapsed;
+        if (auto cva = ctx_.graph.constant_of(exp_addr)) {
+          if (auto hit = try_read_concrete_or_state_mem(*cva, sz)) return *hit;
+        }
+        addrs = ctx_.facts.values(exp_addr, ValueFacts::kMaxCases, path_ptr);
+      }
+    }
+    if (addrs && !addrs->empty()) {
+      if (addrs->size() == 1) {
+        if (auto hit = try_read_concrete_or_state_mem((*addrs)[0], sz)) return *hit;
+      }
       bool all_const_image = true;
       for (VA a : *addrs) {
         if (!ctx_.env.is_immutable_constant_range(a, sz) || state_.has_written_mem(a, sz)) {
@@ -609,7 +623,8 @@ BlockEvaluator::EvalVal BlockEvaluator::mem_load(const EvalVal& addr, uint32_t s
         }
       }
       if (all_const_image) {
-        return EvalVal{ctx_.graph.image_load(addr.id, sz), false, std::nullopt};
+        const ValueId lift_addr = (exp_addr != orig_exp) ? ctx_.facts.collapse_const_subexprs(addr.id) : addr.id;
+        return EvalVal{ctx_.graph.image_load(lift_addr, sz), false, std::nullopt};
       }
     }
   }
@@ -1515,7 +1530,10 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
             const bool is_private_local_stack =
                 local_stack_slot &&
                 (!meta_.stack_addr_escaped || !ctx_.env.opts().memory.symbolic_store_invalidates_stack);
-            if (!is_private_local_stack) {
+            const int arena_idx = addr_c ? ctx_.env.find_arena_index(*addr_c, plan.width_bytes) : -1;
+            const bool is_private_user_arena = arena_idx >= 0 && arena_idx != ctx_.env.stack_alloca_idx() &&
+                                               ctx_.env.arenas()[static_cast<size_t>(arena_idx)].thread_private;
+            if (!is_private_local_stack && !is_private_user_arena) {
               const uint32_t abytes = plan.width_bytes;
               const unsigned abits = abytes * 8u;
               const uint32_t eff_idx = static_cast<uint32_t>(effects_.size());

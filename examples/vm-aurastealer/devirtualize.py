@@ -50,7 +50,17 @@ def main() -> None:
     data_sec = sections[".data"]
 
     # 1. Discover PE layout, .pdata protected functions & wildcards
-    pdatas = proj.pdata_entries
+    # AuraStealer redirects EXCEPTION_TABLE to a packer-generated table covering the prepended
+    # VM region, while the `.pdata` section retains the original native RUNTIME_FUNCTION table.
+    pdata_sec = sections.get(".pdata")
+    native_pdata_starts: set[int] = set()
+    if pdata_sec is not None:
+        raw_pdata = proj.overlay.read(pdata_sec["va"], pdata_sec["virtual_size"]) or b""
+        for off in range(0, len(raw_pdata) - 11, 12):
+            beg_rva, end_rva, _ = struct.unpack_from("<III", raw_pdata, off)
+            if beg_rva and end_rva > beg_rva:
+                native_pdata_starts.add(ib + beg_rva)
+    pdatas = [p for p in proj.pdata_entries if not native_pdata_starts or p.start_va in native_pdata_starts]
     vm_lo = text_sec["va"]
     vm_hi = min(p.start_va for p in pdatas) & ~0xFFF
     text_end = text_sec["va"] + align(max(text_sec["virtual_size"], text_sec["raw_size"]))
@@ -157,7 +167,7 @@ def main() -> None:
     devirt_ov.add_const(tbl_min, bytes(post_data[tbl_min - data_va : tbl_max - data_va]), label="vm_handler_table")
 
     dispatcher_ranges = [(a - 0x500, a + 0xC00) for a in cmpxchg_hits]
-    custom_syms = {
+    custom_syms: dict[int, karyo.CallEffect | tuple[str, int] | tuple[str, int, int]] = {
         memset_hits[0]: ("memset", 3),
         memcpy_hits[0]: ("memcpy", 3),
     }
@@ -167,10 +177,11 @@ def main() -> None:
             entry_va=p.start_va,
             func_name=f"sub_{p.start_va:x}",
             initial_regs={"RBP": ctx1},
+            initial_reg_policy="zero",
             # The VM context pool has two slots, 0x1A0 apart. The dispatcher's rbp selects the
             # live slot, so promote both and key VIP/rolling-key loads off rbp.
             memory=karyo.ConcolicMemorySpec(
-                arenas=[karyo.MemoryArena("vmctx", ctx0 - 0x100, (ctx1 - ctx0) + 0x700)],
+                arenas=[karyo.MemoryArena("vmctx", ctx0 - 0x100, (ctx1 - ctx0) + 0x700, thread_private=True)],
             ),
             node_key=karyo.NodeKeySpec(
                 vpc_expr=karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + vip_off, 8),
@@ -190,6 +201,7 @@ def main() -> None:
                 external_ranges=[(vm_hi, text_end)],
                 noop_vas=[chkstk_hits[0]],
                 callee_effects=custom_syms,
+                speculative_indirect_tail_calls=True,
             ),
             budgets=karyo.ConcolicBudgetSpec(max_nodes=200000, max_node_revisits=16),
         )
@@ -229,8 +241,9 @@ def main() -> None:
                 entry_va=va,
                 func_name=f"sub_{va:x}",
                 initial_regs={"RBP": ctx1},
+                initial_reg_policy="zero",
                 memory=karyo.ConcolicMemorySpec(
-                    arenas=[karyo.MemoryArena("vmctx", ctx0 - 0x100, (ctx1 - ctx0) + 0x700)],
+                    arenas=[karyo.MemoryArena("vmctx", ctx0 - 0x100, (ctx1 - ctx0) + 0x700, thread_private=True)],
                 ),
                 node_key=karyo.NodeKeySpec(
                     vpc_expr=karyo.StateExpr.mem(karyo.StateExpr.reg("RBP") + vip_off, 8),
@@ -250,6 +263,7 @@ def main() -> None:
                     external_ranges=[(vm_hi, text_end)],
                     noop_vas=[chkstk_hits[0]],
                     callee_effects=custom_syms,
+                    speculative_indirect_tail_calls=True,
                 ),
                 budgets=karyo.ConcolicBudgetSpec(max_nodes=200000, max_node_revisits=16),
             )
@@ -273,15 +287,30 @@ def main() -> None:
             ir_path.write_text(r.ir.text)
         print(f"[*] Dumped LLVM IR for {len(batch_res)} functions to {args.dump_ir}")
 
-    # 5. Optional binary patching (wipes dead VM handler region [vm_lo, vm_hi) with 0xCC and patches in-place)
+    # 5. Optional binary patching (only patch functions free of live COFF-forbidden markers;
+    #    wipe the dead VM handler region only when every protected function compiled cleanly).
     patched_pe_candidate = None
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        print(f"[*] Emitting patched PE binary to {args.out}...")
+
+        def is_coff_ready(r: karyo.ConcolicResult) -> bool:
+            for ins in r.ir.graph().instructions():
+                callee = ins.callee or ""
+                if callee == "karyo.jump_indirect":
+                    return False
+                if callee.startswith("karyo.intrinsic.") and callee != "karyo.intrinsic.fastfail":
+                    return False
+                if callee.startswith("karyo.x86."):
+                    return False
+            return True
+
+        patchable = [r for r in batch_res if is_coff_ready(r)]
+        wipe_ranges = [(vm_lo, vm_hi - vm_lo)] if len(patchable) == len(batch_res) else []
+        print(f"[*] Emitting patched PE binary ({len(patchable)}/{len(batch_res)} complete functions) to {args.out}...")
         rep = proj.patch_binary(
             args.out,
-            functions=batch_res,
-            wipe_ranges=[(vm_lo, vm_hi - vm_lo)],
+            functions=patchable,
+            wipe_ranges=wipe_ranges,
             extra_symbols={"memcpy": memcpy_hits[0], "memmove": memcpy_hits[0], "memset": memset_hits[0]},
         )
         print(f"[*] Successfully wrote patched binary to {args.out}: {rep.to_dict()['karyo_section_size']} bytes placed at {rep.karyo_section_va:#x}")
