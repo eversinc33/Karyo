@@ -30,9 +30,10 @@ namespace passes {
 /// Replaces `addrspace(1)` loads from constant addresses backed by `overlay` with `ConstantInt`s.
 uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay);
 
-/// Synthesizes provably-bounded constant-overlay LUT loads (1 to 3 bit-sliced or range-bounded inputs)
-/// into direct arithmetic/bitwise/select IR and fuses multi-digit bitwise, carry/borrow ripple, and
-/// equality chains into wide scalar operations.
+/// Synthesizes provably-bounded constant-overlay LUT cones (single-load, compositional multi-load,
+/// `ICmp`-rooted S-box consumers, and Myhill-Nerode permuted state-chains over 0..3 inputs) into
+/// direct arithmetic/bitwise/select IR and fuses bit-parallel Boolean trees, multi-digit
+/// carry/borrow ripple chains, slice reductions, and equality chains into wide scalar operations.
 uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr, uint32_t max_combos = 65536);
 
 /// Promotes constant-offset RSP/ESP (`karyo_stack`) accesses from `addrspace(1)` to `addrspace(0)`.

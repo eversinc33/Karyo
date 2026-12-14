@@ -63,6 +63,8 @@ IR_ANALYSIS_PATHS = frozenset({
     "src/finite_domain.cpp",
     "include/karyo/iat_binding.hpp",
     "src/iat_binding.cpp",
+    "include/karyo/lut_synth.hpp",
+    "src/lut_synth.cpp",
 })
 UPWARD_IR_ANALYSIS_INCLUDE = re.compile(
     r'#\s*include\s*[<"]karyo/(?:smt|smt_engine|smt_ir_eval|llvm_passes|cobra_mba|concolic_explorer|project)\.hpp[>"]'

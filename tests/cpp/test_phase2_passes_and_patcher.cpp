@@ -9,6 +9,7 @@
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_lifter.hpp>
 #include <karyo/llvm_passes.hpp>
+#include <karyo/lut_synth.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/pe_patcher.hpp>
@@ -6191,5 +6192,595 @@ unguarded:
     const std::string out = mod->to_ir_string();
     EXPECT_NE(out.find("freeze i8 %x"), std::string::npos) << out;
     EXPECT_EQ(out.find("xor i8 %x, %x"), std::string::npos) << out;
+  }
+}
+
+TEST(Phase2PassTest, FoldLutsSynthesizerAndAdvancedFusionEquiv) {
+  // 1. Direct `karyo::lut` unit tests: known bits, masked synthesis, Myhill-Nerode partition/project,
+  //    N-D masked affine, and `verify_expr`.
+  {
+    std::vector<uint64_t> vals(16);
+    for (unsigned i = 0; i < 16; ++i)
+      vals[i] = 0x10u | (i ^ 5u);
+    const karyo::lut::LutKnownBits kb = karyo::lut::analyze_known_bits(vals, 8);
+    EXPECT_EQ(kb.known_one & 0xFFu, 0x10u);
+    EXPECT_EQ(kb.known_zero & 0xFFu, 0xE0u);
+
+    // Masked synthesis: low 4 bits are `x ^ 5`, high 4 bits are an arbitrary non-affine permutation.
+    karyo::lut::LutSpec masked_spec;
+    masked_spec.out_bits = 8;
+    masked_spec.inputs.push_back(karyo::lut::LutDomain{4, true, 0, 15, {}});
+    masked_spec.values.resize(16);
+    const uint8_t perm[16] = {9, 2, 14, 0, 7, 11, 5, 13, 1, 15, 4, 8, 12, 3, 6, 10};
+    for (unsigned x = 0; x < 16; ++x) {
+      masked_spec.values[x] = (static_cast<uint64_t>(perm[x]) << 4) | (x ^ 5u);
+    }
+    auto full_expr = karyo::lut::synthesize(masked_spec);
+    auto low_expr = karyo::lut::synthesize_masked(masked_spec, 0xFu);
+    EXPECT_FALSE(full_expr.has_value());
+    ASSERT_TRUE(low_expr.has_value());
+    EXPECT_TRUE(karyo::lut::verify_expr(masked_spec, *low_expr, 0xFu));
+    EXPECT_FALSE(karyo::lut::verify_expr(masked_spec, *low_expr, 0xFFu));
+
+    // Myhill-Nerode state partitioning: 16 permuted states collapsing into 2 behavioral classes (`even` vs `odd`).
+    karyo::lut::LutSpec state_spec;
+    state_spec.out_bits = 8;
+    state_spec.inputs.push_back(karyo::lut::LutDomain{4, true, 0, 15, {}});
+    state_spec.inputs.push_back(karyo::lut::LutDomain{4, true, 0, 15, {}});
+    state_spec.values.resize(256);
+    for (unsigned s = 0; s < 16; ++s) {
+      const unsigned cls = (perm[s] & 1u);
+      for (unsigned d = 0; d < 16; ++d) {
+        state_spec.values[(s << 4) | d] = d + cls;
+      }
+    }
+    const karyo::lut::StatePartition part = karyo::lut::partition_state_axis(state_spec, 0);
+    EXPECT_EQ(part.num_classes, 2u);
+    const karyo::lut::LutSpec proj = karyo::lut::project_state_axis(state_spec, 0, part);
+    EXPECT_EQ(proj.values.size(), 32u);
+    auto proj_expr = karyo::lut::synthesize(proj);
+    ASSERT_TRUE(proj_expr.has_value());
+    EXPECT_TRUE(karyo::lut::verify_expr(proj, *proj_expr));
+
+    // N-D masked-operand affine: `3 * (a & 0xA) + 5 * (b & 0x5) + 7 (mod 256)`.
+    karyo::lut::LutSpec maff;
+    maff.out_bits = 8;
+    maff.inputs.push_back(karyo::lut::LutDomain{4, true, 0, 15, {}});
+    maff.inputs.push_back(karyo::lut::LutDomain{4, true, 0, 15, {}});
+    maff.values.resize(256);
+    for (unsigned a = 0; a < 16; ++a) {
+      for (unsigned b = 0; b < 16; ++b) {
+        maff.values[(a << 4) | b] = (3u * (a & 0xAu) + 5u * (b & 0x5u) + 7u) & 0xFFu;
+      }
+    }
+    auto maff_expr = karyo::lut::synthesize(maff);
+    ASSERT_TRUE(maff_expr.has_value());
+    EXPECT_TRUE(karyo::lut::verify_expr(maff, *maff_expr));
+  }
+
+  auto verify_equiv_fold = [](const std::string& ir, const karyo::OverlayMap* ov = nullptr) {
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    EXPECT_NE(orig, nullptr);
+    EXPECT_NE(opt, nullptr);
+    const uint32_t folded = karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, ov);
+    std::string err;
+    EXPECT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    karyo::EquivOptions eq_opts;
+    eq_opts.overlay = ov;
+    eq_opts.timeout_ms = 5000;
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\nOPT:\n" << opt->to_ir_string();
+    return std::make_pair(folded, opt->to_ir_string());
+  };
+
+  // 2. Mixed-width 3-input XOR (`a ^ b ^ c`) and De-Morgan `(a & ~b) | (~a & b)` in `fuse_bit_parallel_ops`,
+  //    plus strict fixpoint idempotence (second `fold_luts` call returns 0).
+  {
+    const std::string ir = R"(
+define i16 @mixed_width_xor3(i16 noundef %a, i16 noundef %b, i16 noundef %c) {
+entry:
+  %a8 = trunc i16 %a to i8
+  %b8 = trunc i16 %b to i8
+  %c8 = trunc i16 %c to i8
+  %na8 = xor i8 %a8, -1
+  %nb8 = xor i8 %b8, -1
+  %ab1 = and i8 %a8, %nb8
+  %ab2 = and i8 %na8, %b8
+  %ab8 = or i8 %ab1, %ab2
+  %lo8 = xor i8 %ab8, %c8
+  %lo16 = zext i8 %lo8 to i16
+
+  %a_hi1 = and i16 %a, 3840
+  %b_hi1 = and i16 %b, 3840
+  %c_hi1 = and i16 %c, 3840
+  %x1 = xor i16 %a_hi1, %b_hi1
+  %m1 = xor i16 %x1, %c_hi1
+
+  %as3 = lshr i16 %a, 12
+  %bs3 = lshr i16 %b, 12
+  %cs3 = lshr i16 %c, 12
+  %x2 = xor i16 %as3, %bs3
+  %x3 = xor i16 %x2, %cs3
+  %m2 = shl i16 %x3, 12
+
+  %o1 = or i16 %lo16, %m1
+  %res = or i16 %o1, %m2
+  ret i16 %res
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_GE(karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, nullptr), 1u);
+    EXPECT_EQ(karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, nullptr), 0u);  // idempotent!
+    EXPECT_EQ(opt->to_ir_string().find("lshr"), std::string::npos) << opt->to_ir_string();
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\nOPT:\n" << opt->to_ir_string();
+  }
+
+  // 3. `ICmp`-rooted S-box consumer fold + `fuse_digit_equalities` with constant RHS +
+  //    disjoint-slice `or`-reduction == 0 -> `icmp eq i16 %x, 0`.
+  {
+    karyo::OverlayMap ov;
+    constexpr karyo::VA kPermBase = 0x140200000ULL;
+    const std::vector<uint8_t> perm = {9, 2, 14, 0, 7, 11, 5, 13, 1, 15, 4, 8, 12, 3, 6, 10};
+    ov.add_region(kPermBase, perm, karyo::MemoryMutability::Constant, "perm4");
+    const std::string ir = R"(
+define i1 @sbox_icmp_and_const_eq(i8 noundef %x) {
+entry:
+  %lo = and i8 %x, 15
+  %hi_s = lshr i8 %x, 4
+  %hi = and i8 %hi_s, 15
+  %loz = zext i8 %lo to i64
+  %va = add i64 5370806272, %loz
+  %p = inttoptr i64 %va to ptr addrspace(1)
+  %sv = load i8, ptr addrspace(1) %p, align 1
+  %c_lo = icmp eq i8 %sv, 11
+  %hi4 = trunc i8 %hi to i4
+  %c_hi = icmp eq i4 %hi4, 3
+  %both = and i1 %c_lo, %c_hi
+  ret i1 %both
+}
+)";
+    auto [folded, out] = verify_equiv_fold(ir, &ov);
+    EXPECT_GE(folded, 1u) << out;
+    EXPECT_EQ(out.find("load i8"), std::string::npos) << out;
+
+    const std::string ir_or_zero = R"(
+define i1 @nibble_or_zero(i16 noundef %x) {
+entry:
+  %n0 = and i16 %x, 15
+  %s1 = lshr i16 %x, 4
+  %n1 = and i16 %s1, 15
+  %s2 = lshr i16 %x, 8
+  %n2 = and i16 %s2, 15
+  %n3 = lshr i16 %x, 12
+  %o01 = or i16 %n0, %n1
+  %o23 = or i16 %n2, %n3
+  %all = or i16 %o01, %o23
+  %z = icmp eq i16 %all, 0
+  ret i1 %z
+}
+)";
+    auto [f2, out2] = verify_equiv_fold(ir_or_zero);
+    EXPECT_GE(f2, 1u) << out2;
+    EXPECT_NE(out2.find("icmp eq i16 %x, 0"), std::string::npos) << out2;
+  }
+
+  // 4. Soundness regressions for `FreezeInst` unwrapping (non-entry freeze, distinct entry freezes,
+  //    and late intra-block `freeze` after an earlier use must never violate SSA dominance or conflate).
+  {
+    const std::string ir_non_entry = R"(
+define i32 @non_entry_freeze_reasm(i1 %c, i32 %arg) {
+entry:
+  br i1 %c, label %bb1, label %exit
+bb1:
+  %f = freeze i32 %arg
+  %lo = and i32 %f, 65535
+  %hi = and i32 %f, -65536
+  %r = or i32 %lo, %hi
+  ret i32 %r
+exit:
+  ret i32 0
+}
+)";
+    auto opt_ne = karyo::LiftedModule::from_ir(ir_non_entry, karyo::Arch::X86_64);
+    ASSERT_NE(opt_ne, nullptr);
+    karyo::passes::fold_luts(opt_ne->module(), karyo::Arch::X86_64, nullptr);
+    const std::string out_ne = opt_ne->to_ir_string();
+    EXPECT_EQ(out_ne.find("ret i32 %arg"), std::string::npos) << out_ne;
+    EXPECT_NE(out_ne.find("ret i32 %f"), std::string::npos) << out_ne;
+
+    const std::string ir_two_freezes = R"(
+define i1 @distinct_freezes_no_conflate(i32 %arg) {
+entry:
+  %f1 = freeze i32 %arg
+  %f2 = freeze i32 %arg
+  %lo = and i32 %f2, 65535
+  %hi = and i32 %f2, -65536
+  %r = or i32 %lo, %hi
+  %eq = icmp eq i32 %r, %f2
+  ret i1 %eq
+}
+)";
+    auto opt_tf = karyo::LiftedModule::from_ir(ir_two_freezes, karyo::Arch::X86_64);
+    ASSERT_NE(opt_tf, nullptr);
+    karyo::passes::fold_luts(opt_tf->module(), karyo::Arch::X86_64, nullptr);
+    const std::string out_tf = opt_tf->to_ir_string();
+    EXPECT_EQ(out_tf.find("icmp eq i32 %f1, %f2"), std::string::npos) << out_tf;
+    EXPECT_EQ(out_tf.find("icmp eq i32 %f2, %f1"), std::string::npos) << out_tf;
+    EXPECT_NE(out_tf.find("icmp eq i32 %f2, %f2"), std::string::npos) << out_tf;
+
+    const std::string ir_late_arg_freeze = R"(
+define i32 @entry_order_freeze_dom(i32 %arg) {
+entry:
+  %lo = and i32 %arg, 65535
+  %hi = and i32 %arg, -65536
+  %r = or i32 %lo, %hi
+  %u = add i32 %r, 1
+  %f1 = freeze i32 %arg
+  %sum = add i32 %u, %f1
+  ret i32 %sum
+}
+)";
+    auto opt_la = karyo::LiftedModule::from_ir(ir_late_arg_freeze, karyo::Arch::X86_64);
+    ASSERT_NE(opt_la, nullptr);
+    karyo::passes::fold_luts(opt_la->module(), karyo::Arch::X86_64, nullptr);
+    std::string verr_la;
+    EXPECT_TRUE(opt_la->verify(&verr_la)) << verr_la << "\n" << opt_la->to_ir_string();
+
+    const std::string ir_late_inst_freeze = R"(
+define i32 @same_bb_freeze_dom(i32 %x, i32 %y) {
+entry:
+  %a = add i32 %x, %y
+  %lo = and i32 %a, 65535
+  %hi = and i32 %a, -65536
+  %r = or i32 %lo, %hi
+  %u = add i32 %r, 1
+  %f = freeze i32 %a
+  %sum = add i32 %u, %f
+  ret i32 %sum
+}
+)";
+    auto opt_li = karyo::LiftedModule::from_ir(ir_late_inst_freeze, karyo::Arch::X86_64);
+    ASSERT_NE(opt_li, nullptr);
+    karyo::passes::fold_luts(opt_li->module(), karyo::Arch::X86_64, nullptr);
+    std::string verr_li;
+    EXPECT_TRUE(opt_li->verify(&verr_li)) << verr_li << "\n" << opt_li->to_ir_string();
+  }
+
+  // 5. Strict poison demanded-bits preservation: a constant `0xFF` LUT feeding `shl nsw i8 %v, 1`
+  //    must NOT drop bit 7 (which would turn `-1 << 1` into `shl nsw i8 127, 1` = poison).
+  {
+    karyo::OverlayMap ov;
+    constexpr karyo::VA kFfBase = 0x140210000ULL;
+    const std::vector<uint8_t> ff_tbl(16, 0xFFu);
+    ov.add_region(kFfBase, ff_tbl, karyo::MemoryMutability::Constant, "all_ff");
+    const std::string ir = R"(
+define i8 @lut_shl_nsw_poison(i8 noundef %x) {
+entry:
+  %idx = and i8 %x, 15
+  %z = zext i8 %idx to i64
+  %va = add i64 5370871808, %z
+  %p = inttoptr i64 %va to ptr addrspace(1)
+  %v = load i8, ptr addrspace(1) %p, align 1
+  %r = shl nsw i8 %v, 1
+  ret i8 %r
+}
+)";
+    auto [folded, out] = verify_equiv_fold(ir, &ov);
+    EXPECT_GE(folded, 1u) << out;
+    EXPECT_EQ(out.find("shl nsw i8 127, 1"), std::string::npos) << out;
+    EXPECT_NE(out.find("shl nsw i8 -1, 1"), std::string::npos) << out;
+  }
+
+  // 6. State-chain producer slicing: bounded high-nibble slice `((prod_li >> 4) & 0xF)` where
+  //    `prod_li` outputs values in `[0, 0x5F]` must shift by `src_lo = 4` during Myhill-Nerode
+  //    class remapping (never treating `is_full_slice == false` as unshifted `pv`).
+  {
+    karyo::OverlayMap ov;
+    constexpr karyo::VA kProdBase = 0x140220000ULL;
+    constexpr karyo::VA kConsBase = 0x140221000ULL;
+    std::vector<uint8_t> prod_tbl = {
+        0x03, 0x15, 0x24, 0x05, 0x12, 0x21, 0x04, 0x13, 0x30, 0x41, 0x52, 0x33, 0x44, 0x55, 0x31, 0x42,
+    };
+    std::vector<uint8_t> cons_tbl(16 * 16, 0);
+    for (uint8_t hi = 0; hi < 16; ++hi) {
+      const uint8_t cls = (hi >= 3) ? 1u : 0u;
+      for (uint8_t y = 0; y < 16; ++y) {
+        cons_tbl[static_cast<size_t>(hi) * 16u + y] = static_cast<uint8_t>((y ^ (cls ? 0x0Du : 0x05u)) & 0x0Fu);
+      }
+    }
+    ov.add_region(kProdBase, prod_tbl, karyo::MemoryMutability::Constant, "prod_hi");
+    ov.add_region(kConsBase, cons_tbl, karyo::MemoryMutability::Constant, "cons_hi");
+    const std::string ir = R"(
+define i8 @state_chain_bounded_slice(i8 noundef %x, i8 noundef %y) {
+entry:
+  %xi = and i8 %x, 15
+  %xz = zext i8 %xi to i64
+  %pva = add i64 5370937344, %xz
+  %pp = inttoptr i64 %pva to ptr addrspace(1)
+  %pv = load i8, ptr addrspace(1) %pp, align 1
+  %hi = lshr i8 %pv, 4
+  %his = shl i8 %hi, 4
+  %yi = and i8 %y, 15
+  %ci = or i8 %his, %yi
+  %cz = zext i8 %ci to i64
+  %cva = add i64 5370941440, %cz
+  %cp = inttoptr i64 %cva to ptr addrspace(1)
+  %cv = load i8, ptr addrspace(1) %cp, align 1
+  ret i8 %cv
+}
+)";
+    auto [folded, out] = verify_equiv_fold(ir, &ov);
+    EXPECT_GE(folded, 1u) << out;
+  }
+}
+
+TEST(Phase2PassTest, FoldLutsAdversarialSoundnessRegressions) {
+  // 1. `fuse_bit_parallel_ops` memo rollback: rolling back `bases` on non-bit-aligned `xor` must
+  //    also roll back `memo` entries so subsequent visits to `%x` cannot alias newly pushed `%k`.
+  {
+    const std::string ir = R"(
+define i16 @memo_rollback_miscompile(i16 noundef %x, i16 noundef %y) {
+entry:
+  %s = shl i16 %x, 1
+  %k = xor i16 %s, %y
+  %nx = xor i16 %x, -1
+  %res = xor i16 %k, %nx
+  ret i16 %res
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, nullptr);
+    const std::string out = opt->to_ir_string();
+    EXPECT_EQ(out.find("ret i16 -1"), std::string::npos) << out;
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\nOPT:\n" << out;
+  }
+
+  // 2. `fuse_digit_lanes` flag matching: `zext i1 (trunc i16 %k to i1) to i16` must NOT match
+  //    unmasked `%k` inside the carry-out sum.
+  {
+    const std::string ir = R"(
+define i16 @same_flag_trunc_miscompile(i16 noundef %a, i16 noundef %b, i16 noundef %k) {
+entry:
+  %k1 = trunc i16 %k to i1
+  %c0_bit = zext i1 %k1 to i16
+  %a0 = and i16 %a, 255
+  %b0 = and i16 %b, 255
+  %ab0 = add i16 %a0, %b0
+  %sum0_lane = add i16 %ab0, %c0_bit
+  %lo = and i16 %sum0_lane, 255
+  %sum0_bad = add i16 %ab0, %k
+  %c1 = lshr i16 %sum0_bad, 8
+  %a1 = lshr i16 %a, 8
+  %b1 = lshr i16 %b, 8
+  %ab1 = add i16 %a1, %b1
+  %sum1 = add i16 %ab1, %c1
+  %hi = shl i16 %sum1, 8
+  %res = or i16 %lo, %hi
+  ret i16 %res
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_EQ(karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, nullptr), 0u) << opt->to_ir_string();
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\nOPT:\n" << opt->to_ir_string();
+  }
+
+  // 3. `undef` correlation preservation across fusion helpers:
+  //    (a) live outside user of an interior slice of unfrozen `%x` must block fusion;
+  //    (b) `seed.cin0` derived from an interior slice of unfrozen `%x` must block carry-ripple fusion;
+  //    (c) `all_const` cancellation with outside users of `%a`/`%b` must block fusion;
+  //    (d) multi-use bare identity on unfrozen `%x` must emit `freeze` instead of raw `%x`;
+  //    (e) canonical hoisted `freeze` used inside & outside the cone still fuses cleanly.
+  {
+    const std::string ir_shared_undef = R"(
+define i1 @shared_undef_base_correlation_bug(i16 %x) {
+entry:
+  %x0 = and i16 %x, 255
+  %x1 = lshr i16 %x, 8
+  %hi = shl i16 %x1, 8
+  %reasm = or i16 %x0, %hi
+  %lo_again = and i16 %reasm, 255
+  %eq = icmp eq i16 %lo_again, %x0
+  ret i1 %eq
+}
+)";
+    auto opt_su = karyo::LiftedModule::from_ir(ir_shared_undef, karyo::Arch::X86_64);
+    EXPECT_EQ(karyo::passes::fold_luts(opt_su->module(), karyo::Arch::X86_64, nullptr), 0u) << opt_su->to_ir_string();
+
+    const std::string ir_cin0_undef = R"(
+define i16 @cin0_shared_ssa_undef_bug(i16 %x, i16 noundef %y) {
+entry:
+  %x0 = and i16 %x, 255
+  %c0 = and i16 %x0, 1
+  %y0 = and i16 %y, 255
+  %ab0 = add i16 %x0, %y0
+  %sum0 = add i16 %ab0, %c0
+  %lo = and i16 %sum0, 255
+  %carry0 = lshr i16 %sum0, 8
+  %x1 = lshr i16 %x, 8
+  %y1 = lshr i16 %y, 8
+  %ab1 = add i16 %x1, %y1
+  %sum1 = add i16 %ab1, %carry0
+  %hi = shl i16 %sum1, 8
+  %res = or i16 %lo, %hi
+  ret i16 %res
+}
+)";
+    auto opt_c0 = karyo::LiftedModule::from_ir(ir_cin0_undef, karyo::Arch::X86_64);
+    EXPECT_EQ(karyo::passes::fold_luts(opt_c0->module(), karyo::Arch::X86_64, nullptr), 0u) << opt_c0->to_ir_string();
+
+    const std::string ir_all_const_undef = R"(
+define i1 @all_const_two_outside_uses(i16 %x) {
+entry:
+  %a = and i16 %x, 255
+  %b = and i16 %x, 255
+  %r = xor i16 %a, %b
+  %eq = icmp eq i16 %a, %b
+  %r_is_zero = icmp eq i16 %r, 0
+  %same = icmp eq i1 %eq, %r_is_zero
+  ret i1 %same
+}
+)";
+    auto opt_ac = karyo::LiftedModule::from_ir(ir_all_const_undef, karyo::Arch::X86_64);
+    EXPECT_EQ(karyo::passes::fold_luts(opt_ac->module(), karyo::Arch::X86_64, nullptr), 0u) << opt_ac->to_ir_string();
+
+    const std::string ir_multi_use_id = R"(
+define i16 @multi_use_bare_identity(i16 %x) {
+entry:
+  %x0 = and i16 %x, 255
+  %x1 = lshr i16 %x, 8
+  %hi = shl i16 %x1, 8
+  %r = or i16 %x0, %hi
+  %z = add i16 %r, %r
+  ret i16 %z
+}
+)";
+    auto opt_mu = karyo::LiftedModule::from_ir(ir_multi_use_id, karyo::Arch::X86_64);
+    EXPECT_GE(karyo::passes::fold_luts(opt_mu->module(), karyo::Arch::X86_64, nullptr), 1u);
+    const std::string out_mu = opt_mu->to_ir_string();
+    EXPECT_NE(out_mu.find("freeze i16 %x"), std::string::npos) << out_mu;
+    EXPECT_EQ(out_mu.find("add i16 %x, %x"), std::string::npos) << out_mu;
+
+    const std::string ir_canonical_fr = R"(
+define i1 @canonical_freeze_shared_slice(i16 %x) {
+entry:
+  %xf = freeze i16 %x
+  %x0 = and i16 %xf, 255
+  %x1 = lshr i16 %xf, 8
+  %hi = shl i16 %x1, 8
+  %reasm = or i16 %x0, %hi
+  %lo_again = and i16 %reasm, 255
+  %eq = icmp eq i16 %lo_again, %x0
+  ret i1 %eq
+}
+)";
+    auto opt_cf = karyo::LiftedModule::from_ir(ir_canonical_fr, karyo::Arch::X86_64);
+    EXPECT_GE(karyo::passes::fold_luts(opt_cf->module(), karyo::Arch::X86_64, nullptr), 1u);
+    const std::string out_cf = opt_cf->to_ir_string();
+    EXPECT_NE(out_cf.find("and i16 %xf, 255"), std::string::npos) << out_cf;
+    EXPECT_EQ(out_cf.find("lshr"), std::string::npos) << out_cf;
+
+    // (f) Cross-block loop sinking: neither single-use bare identity nor cross-block cone fusion
+    //     may sink a raw unfrozen `undef` read from `entry` into `%loop`.
+    const std::string ir_loop_bare_id = R"(
+define i1 @loop_single_use_bare_identity(i16 %x) {
+entry:
+  %x0 = and i16 %x, 255
+  %x1 = lshr i16 %x, 8
+  %hi = shl i16 %x1, 8
+  %r = or i16 %x0, %hi
+  br label %loop
+loop:
+  %iter = phi i1 [ false, %entry ], [ true, %loop ]
+  %prev = phi i16 [ 0, %entry ], [ %cur, %loop ]
+  %cur = sub i16 %r, 1
+  br i1 %iter, label %exit, label %loop
+exit:
+  %eq = icmp eq i16 %cur, %prev
+  ret i1 %eq
+}
+)";
+    auto opt_lb = karyo::LiftedModule::from_ir(ir_loop_bare_id, karyo::Arch::X86_64);
+    EXPECT_GE(karyo::passes::fold_luts(opt_lb->module(), karyo::Arch::X86_64, nullptr), 1u);
+    const std::string out_lb = opt_lb->to_ir_string();
+    EXPECT_NE(out_lb.find("freeze i16 %x"), std::string::npos) << out_lb;
+    EXPECT_EQ(out_lb.find("sub i16 %x, 1"), std::string::npos) << out_lb;
+
+    const std::string ir_loop_sunk_cone = R"(
+define i1 @loop_sunk_cone_undef(i16 %x) {
+entry:
+  %x0 = and i16 %x, 255
+  %x1 = lshr i16 %x, 8
+  %hi = shl i16 %x1, 8
+  %r = or i16 %x0, %hi
+  br label %loop
+loop:
+  %iter = phi i1 [ false, %entry ], [ true, %loop ]
+  %prev = phi i16 [ 0, %entry ], [ %cur, %loop ]
+  %cur = xor i16 %r, 1
+  br i1 %iter, label %exit, label %loop
+exit:
+  %eq = icmp eq i16 %cur, %prev
+  ret i1 %eq
+}
+)";
+    auto opt_ls = karyo::LiftedModule::from_ir(ir_loop_sunk_cone, karyo::Arch::X86_64);
+    EXPECT_GE(karyo::passes::fold_luts(opt_ls->module(), karyo::Arch::X86_64, nullptr), 1u);
+    const std::string out_ls = opt_ls->to_ir_string();
+    EXPECT_NE(out_ls.find("freeze i16 %x"), std::string::npos) << out_ls;
+    EXPECT_EQ(out_ls.find("xor i16 %x, 1"), std::string::npos) << out_ls;
+  }
+
+  // 4. `karyo::lut` safety invariants: sparse+is_full_slice 2D/3D (no OOB), domain product
+  //    overflow, zero-width domains/masks, invalid `StatePartition`, overshift/malformed DAG
+  //    rejection in `verify_expr`, and malformed-spec rejection on `synthesize_masked(..., 0)`.
+  {
+    EXPECT_EQ(karyo::lut::low_mask(0), 0u);
+    EXPECT_EQ((karyo::lut::LutDomain{0, true, 0, 0, {}}).domain_size(), 0u);
+    EXPECT_EQ((karyo::lut::LutDomain{64, false, 0, std::numeric_limits<uint64_t>::max(), {}}).domain_size(), 0u);
+
+    // Sparse domains with `is_full_slice = true` set simultaneously must never read out of bounds.
+    karyo::lut::LutSpec sparse_2d;
+    sparse_2d.out_bits = 8;
+    sparse_2d.inputs = {{4, true, 0, 1, {0, 1}}, {4, true, 0, 1, {0, 1}}};
+    sparse_2d.values = {0, 1, 2, 3};
+    if (auto e2 = karyo::lut::synthesize(sparse_2d)) {
+      EXPECT_TRUE(karyo::lut::verify_expr(sparse_2d, *e2));
+    }
+
+    karyo::lut::LutSpec sparse_3d;
+    sparse_3d.out_bits = 8;
+    sparse_3d.inputs = {{4, true, 0, 1, {0, 1}}, {4, true, 0, 1, {0, 1}}, {1, true, 0, 1, {0, 1}}};
+    sparse_3d.values = {0, 1, 2, 3, 4, 5, 6, 7};
+    if (auto e3 = karyo::lut::synthesize(sparse_3d)) {
+      EXPECT_TRUE(karyo::lut::verify_expr(sparse_3d, *e3));
+    }
+
+    // Overflowing `na * nb` wrapping mod 2^64 to `values.size()` must be rejected everywhere.
+    karyo::lut::LutSpec ovf_2d;
+    ovf_2d.out_bits = 8;
+    ovf_2d.inputs = {{64, false, 0, 0x8000000000000000ULL, {}}, {1, true, 0, 1, {}}};
+    ovf_2d.values = {0, 0};
+    EXPECT_FALSE(karyo::lut::synthesize(ovf_2d).has_value());
+    EXPECT_FALSE(karyo::lut::synthesize_masked(ovf_2d, 0).has_value());
+    EXPECT_FALSE(karyo::lut::synthesize_masked(ovf_2d, 0xFFu).has_value());
+
+    // Malformed `StatePartition` must fail closed without out-of-bounds indexing.
+    karyo::lut::StatePartition bad_part;
+    bad_part.num_classes = 2;
+    bad_part.class_rep_idx = {99};
+    EXPECT_TRUE(karyo::lut::project_state_axis(sparse_2d, 0, bad_part).values.empty());
+
+    // `verify_expr` must reject overshifts (`shift >= bits`) and malformed DAG references.
+    karyo::lut::LutSpec tiny;
+    tiny.out_bits = 8;
+    tiny.inputs = {{2, true, 0, 3, {}}};
+    tiny.values = {0, 0, 0, 0};
+
+    karyo::lut::Expr overshift;
+    overshift.nodes = {
+        {karyo::lut::ExprNode::Kind::Input, 8, 0, 0, 0, 0, karyo::lut::CmpPred::Eq},
+        {karyo::lut::ExprNode::Kind::Const, 8, 0, 0, 0, 8, karyo::lut::CmpPred::Eq},
+        {karyo::lut::ExprNode::Kind::LShr, 8, 0, 1, 0, 0, karyo::lut::CmpPred::Eq},
+    };
+    overshift.root = 2;
+    EXPECT_FALSE(karyo::lut::verify_expr(tiny, overshift));
+
+    karyo::lut::Expr bad_ref;
+    bad_ref.nodes = {{karyo::lut::ExprNode::Kind::Not, 8, 0, 0, 0, 0, karyo::lut::CmpPred::Eq}};
+    bad_ref.root = 0;
+    EXPECT_FALSE(karyo::lut::verify_expr(tiny, bad_ref));
+
+    // Malformed spec (`values.size()` mismatch) rejected even on `synthesize_masked(..., 0)`.
+    karyo::lut::LutSpec bad_sz = tiny;
+    bad_sz.values.pop_back();
+    EXPECT_FALSE(karyo::lut::synthesize_masked(bad_sz, 0).has_value());
+    EXPECT_FALSE(karyo::lut::synthesize_masked(bad_sz, 1).has_value());
   }
 }

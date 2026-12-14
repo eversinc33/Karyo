@@ -114,6 +114,7 @@ add_library(karyo_ir_analysis STATIC
   src/ir_semantics.cpp
   src/finite_domain.cpp
   src/iat_binding.cpp
+  src/lut_synth.cpp
 )
 target_link_libraries(karyo_ir_analysis
   PUBLIC
