@@ -6,6 +6,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/PassInstrumentation.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/Passes/PassBuilder.h>
 
@@ -64,6 +65,26 @@ std::string normalize_instcombine_tokens(const std::string& pipeline) {
   return out;
 }
 
+bool pipeline_has_pass_token(std::string_view pipeline, std::string_view target) {
+  size_t i = 0;
+  while (i < pipeline.size()) {
+    const unsigned char ch = static_cast<unsigned char>(pipeline[i]);
+    if (std::isalnum(ch) || ch == '_' || ch == '-') {
+      size_t j = i;
+      while (j < pipeline.size()) {
+        const unsigned char cj = static_cast<unsigned char>(pipeline[j]);
+        if (!(std::isalnum(cj) || cj == '_' || cj == '-')) break;
+        ++j;
+      }
+      if (pipeline.substr(i, j - i) == target) return true;
+      i = j;
+    } else {
+      ++i;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 namespace passes {
@@ -112,12 +133,33 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
   if (pipeline.empty()) return metrics();
   const std::string normalized_pipeline = normalize_instcombine_tokens(pipeline);
 
+  // Keep `default<O*>` pipelines scalar-first so SLP/loop vectorization and loop interleaving do not
+  // obscure scalar arithmetic/LUT cones from downstream deobfuscation passes or SMT analysis.
+  // LLVM 19's `default<O*>` text pipeline still schedules `SLPVectorizerPass` regardless of
+  // `PipelineTuningOptions`, so gate both optional vectorizers via `PassInstrumentationCallbacks`
+  // unless the caller explicitly names `"slp-vectorizer"` or `"loop-vectorize"` in the pipeline.
+  // Declare `PIC` before all four analysis managers so it strictly outlives `PassInstrumentationAnalysis`.
+  llvm::PassInstrumentationCallbacks PIC;
+  const bool explicit_slp = pipeline_has_pass_token(normalized_pipeline, "slp-vectorizer");
+  const bool explicit_lv = pipeline_has_pass_token(normalized_pipeline, "loop-vectorize");
+  if (!explicit_slp || !explicit_lv) {
+    PIC.registerShouldRunOptionalPassCallback([explicit_slp, explicit_lv](llvm::StringRef pass_id, llvm::Any) {
+      if (!explicit_slp && pass_id == "SLPVectorizerPass") return false;
+      if (!explicit_lv && pass_id == "LoopVectorizePass") return false;
+      return true;
+    });
+  }
+
   llvm::LoopAnalysisManager LAM;
   llvm::FunctionAnalysisManager FAM;
   llvm::CGSCCAnalysisManager CGAM;
   llvm::ModuleAnalysisManager MAM;
 
-  llvm::PassBuilder PB;
+  llvm::PipelineTuningOptions pto;
+  pto.SLPVectorization = false;
+  pto.LoopVectorization = false;
+  pto.LoopInterleaving = false;
+  llvm::PassBuilder PB(nullptr, pto, std::nullopt, &PIC);
   PB.registerModuleAnalyses(MAM);
   PB.registerCGSCCAnalyses(CGAM);
   PB.registerFunctionAnalyses(FAM);

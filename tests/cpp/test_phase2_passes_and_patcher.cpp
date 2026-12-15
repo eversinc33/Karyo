@@ -7281,3 +7281,80 @@ entry:
     EXPECT_EQ(folded_cp_rng_ctrl, 1u) << out_cp_rng_ctrl;
   }
 }
+
+TEST(Phase2PassTest, DefaultO3StaysScalarAndExplicitSlpRemainsAvailable) {
+  // 1. A 4-way parallel scalar reduction that LLVM's SLP vectorizer packs into `<4 x i32>`
+  //    must remain scalar under `LiftedModule::run_passes("default<O3>")`, while explicit
+  //    `"slp-vectorizer"` remains invocable on demand.
+  const char* slp_ir = R"(
+define i32 @four_lane_scalar(i32 %a0, i32 %a1, i32 %a2, i32 %a3, i32 %b0, i32 %b1, i32 %b2, i32 %b3) {
+entry:
+  %x0 = add i32 %a0, %b0
+  %x1 = add i32 %a1, %b1
+  %x2 = add i32 %a2, %b2
+  %x3 = add i32 %a3, %b3
+  %y0 = xor i32 %x0, 17
+  %y1 = xor i32 %x1, 35
+  %y2 = xor i32 %x2, 53
+  %y3 = xor i32 %x3, 71
+  %z0 = mul i32 %y0, 3
+  %z1 = mul i32 %y1, 5
+  %z2 = mul i32 %y2, 7
+  %z3 = mul i32 %y3, 11
+  %s0 = add i32 %z0, %z1
+  %s1 = add i32 %z2, %z3
+  %sum = add i32 %s0, %s1
+  ret i32 %sum
+}
+)";
+  {
+    auto mod = karyo::LiftedModule::from_ir(slp_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    mod->run_passes("default<O3>");
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    const std::string out = mod->to_ir_string();
+    EXPECT_EQ(out.find("<4 x i32>"), std::string::npos) << out;
+    EXPECT_EQ(out.find("<2 x i32>"), std::string::npos) << out;
+  }
+  {
+    auto mod = karyo::LiftedModule::from_ir(slp_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    mod->run_passes("function(slp-vectorizer)");
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    const std::string out = mod->to_ir_string();
+    EXPECT_TRUE(out.find("<4 x i32>") != std::string::npos || out.find("<2 x i32>") != std::string::npos) << out;
+  }
+
+  // 2. Counted scalar loop must stay non-vectorized and non-interleaved under `default<O3>`.
+  const char* loop_ir = R"(
+define void @inc_loop(ptr noalias %buf, i64 %n) {
+entry:
+  %cmp0 = icmp eq i64 %n, 0
+  br i1 %cmp0, label %exit, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %p = getelementptr inbounds i64, ptr %buf, i64 %i
+  %v = load i64, ptr %p, align 8
+  %v2 = add i64 %v, 7
+  store i64 %v2, ptr %p, align 8
+  %next = add nuw i64 %i, 1
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+)";
+  {
+    auto mod = karyo::LiftedModule::from_ir(loop_ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    mod->run_passes("default<O3>");
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    const std::string out = mod->to_ir_string();
+    EXPECT_EQ(out.find("vector.body"), std::string::npos) << out;
+    EXPECT_EQ(out.find("<2 x i64>"), std::string::npos) << out;
+    EXPECT_EQ(out.find("<4 x i64>"), std::string::npos) << out;
+  }
+}

@@ -150,8 +150,7 @@ CONCOLIC_CLEANUP_PIPELINE = [
 ]
 # Pre-GVN LUT-first recipe for `ConcolicPostOptSpec(level="regs_only")` or LUT-heavy lifted IR:
 # runs scalarization + `FoldLuts` before `InstCombine`/`GVN`/`O3` so `InstCombine` does not sink
-# diamond/switch table loads across PHIs, GVN PRE does not hoist them into `phi ptr addrspace(1)`,
-# and O3 does not vectorize surviving digit math.
+# diamond/switch table loads across PHIs and GVN PRE does not hoist them into `phi ptr addrspace(1)`.
 DEOBF_LUT_PIPELINE = [
     ForwardAllocaLoads,
     DeadAllocaStores,
