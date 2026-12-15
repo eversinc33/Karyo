@@ -5,6 +5,7 @@
 #include <karyo/smt_engine.hpp>
 #include <karyo/smt_ir_eval.hpp>
 
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
@@ -52,6 +53,7 @@ struct OperandPair {
   bool against_zero = false;
   const llvm::ConstantInt* lhs_offset = nullptr;
   const llvm::ConstantInt* rhs_offset = nullptr;
+  bool allow_reach_guards = true;
 };
 
 bool is_undef_or_poison(const llvm::Value* v) {
@@ -78,12 +80,26 @@ bool dominates_branch(const llvm::Value* v, const llvm::BranchInst* br, const ll
   return llvm::isa<llvm::ConstantInt>(v);
 }
 
-/// Returns true iff `v == poison` guarantees that `cond` evaluates to `poison` (so `br i1 cond`
-/// already triggers immediate UB whenever `v` is poison). `FreezeInst` never propagates poison,
-/// and `SelectInst` propagates poison only from its condition operand (not its value arms).
-bool must_propagate_poison_to_cond(const llvm::Value* v, const llvm::Instruction* cond,
-                                   const std::vector<const llvm::Instruction*>& topo_insts) {
-  if (v == cond) return true;
+using MergeRegionCache = llvm::DenseMap<const llvm::PHINode*, std::optional<AcyclicMergeRegion>>;
+
+const std::optional<AcyclicMergeRegion>& get_merge_region(const llvm::PHINode* phi, const llvm::DominatorTree& DT,
+                                                          MergeRegionCache& cache) {
+  auto [it, inserted] = cache.try_emplace(phi, std::nullopt);
+  if (inserted && phi && phi->getType()->isIntegerTy() && phi->getType()->getIntegerBitWidth() <= 64) {
+    it->second = collect_acyclic_merge_region(*phi, DT);
+  }
+  return it->second;
+}
+
+/// Returns true iff `v == poison` guarantees that either `cond` or a conditional branch condition
+/// strictly dominating `br` evaluates to `poison` (so execution already triggers immediate UB
+/// whenever `v` is poison). `FreezeInst` never propagates poison, `SelectInst` propagates poison
+/// only from its condition operand, and an acyclic merge `PHINode` propagates poison only when
+/// every reachable incoming value is poisoned.
+bool must_propagate_poison_to_ub(const llvm::Value* v, const llvm::SmallPtrSetImpl<const llvm::Value*>& ub_sinks,
+                                 const std::vector<const llvm::Instruction*>& topo_insts,
+                                 const MergeRegionCache& merge_regions) {
+  if (ub_sinks.contains(v)) return true;
   llvm::SmallPtrSet<const llvm::Value*, 32> poisoned;
   poisoned.insert(v);
   for (const llvm::Instruction* inst : topo_insts) {
@@ -91,6 +107,18 @@ bool must_propagate_poison_to_cond(const llvm::Value* v, const llvm::Instruction
     bool prop = false;
     if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(inst)) {
       prop = poisoned.contains(sel->getCondition());
+    } else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+      if (auto mit = merge_regions.find(phi);
+          mit != merge_regions.end() && mit->second && !mit->second->inc_edges.empty()) {
+        prop = true;
+        for (const auto& [ibb, inc] : mit->second->inc_edges) {
+          (void)ibb;
+          if (!poisoned.contains(inc)) {
+            prop = false;
+            break;
+          }
+        }
+      }
     } else if (llvm::isa<llvm::BinaryOperator>(inst) || llvm::isa<llvm::CastInst>(inst) ||
                llvm::isa<llvm::ICmpInst>(inst)) {
       for (const llvm::Use& op : inst->operands()) {
@@ -102,22 +130,55 @@ bool must_propagate_poison_to_cond(const llvm::Value* v, const llvm::Instruction
     }
     if (prop) poisoned.insert(inst);
   }
-  return poisoned.contains(cond);
+  for (const llvm::Value* sink : ub_sinks) {
+    if (poisoned.contains(sink)) return true;
+  }
+  return false;
 }
 
-bool safe_to_evaluate_at_branch(const llvm::Value* v, const llvm::Instruction* cond, const llvm::BranchInst* br,
-                                const llvm::DominatorTree& DT,
-                                const std::vector<const llvm::Instruction*>& topo_insts) {
+bool safe_to_evaluate_at_branch(const llvm::Value* v, const llvm::SmallPtrSetImpl<const llvm::Value*>& ub_sinks,
+                                const llvm::BranchInst* br, const llvm::DominatorTree& DT,
+                                const std::vector<const llvm::Instruction*>& topo_insts,
+                                const MergeRegionCache& merge_regions) {
   if (llvm::isa<llvm::ConstantInt>(v)) return true;
   if (llvm::isGuaranteedNotToBeUndefOrPoison(v, /*AC=*/nullptr, br, &DT)) return true;
-  return must_propagate_poison_to_cond(v, cond, topo_insts);
+  return must_propagate_poison_to_ub(v, ub_sinks, topo_insts, merge_regions);
 }
 
 /// Collects the operands of `v` that `ConeOfInfluenceBuilder::eval_cone` recursively expands
-/// (binary ops, casts, icmps, selects, GEPs, extractvalue over overflow intrinsics, and pure
-/// scalar intrinsics). Returns false if `v` is treated as a leaf by `eval_cone` (or `FreezeInst`).
-bool collect_smt_expanded_operands(const llvm::Value* v, llvm::SmallVectorImpl<const llvm::Value*>& out) {
+/// (binary ops, casts, icmps, selects, GEPs, extractvalue over overflow intrinsics, pure scalar
+/// intrinsics, acyclic merge PHIs, and non-region CFG-acyclic PHIs). Returns false if `v` is
+/// treated as a leaf (or `FreezeInst`).
+bool collect_smt_expanded_operands(const llvm::Value* v, llvm::SmallVectorImpl<const llvm::Value*>& out,
+                                   const llvm::DominatorTree& DT, MergeRegionCache& merge_regions) {
   if (!v || llvm::isa<llvm::Constant>(v) || llvm::isa<llvm::FreezeInst>(v)) return false;
+  if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+    const auto& reg = get_merge_region(phi, DT, merge_regions);
+    if (reg) {
+      for (const auto& [ibb, inc] : reg->inc_edges) {
+        (void)ibb;
+        out.push_back(inc);
+      }
+      for (const llvm::BasicBlock* u : reg->topo) {
+        const auto* ubr = llvm::cast<llvm::BranchInst>(u->getTerminator());
+        if (ubr->isConditional() && ubr->getSuccessor(0) != ubr->getSuccessor(1)) {
+          out.push_back(ubr->getCondition());
+        }
+      }
+      return true;
+    }
+    if (phi->getType()->isIntegerTy() && phi->getType()->getIntegerBitWidth() <= 64 &&
+        phi->getNumIncomingValues() > 0 && phi->getNumIncomingValues() <= 16) {
+      llvm::SmallVector<const llvm::Value*, 8> uniq_inc;
+      if (is_cfg_acyclic_phi(*phi, &uniq_inc)) {
+        for (const llvm::Value* inc : uniq_inc) {
+          out.push_back(inc);
+        }
+        return true;
+      }
+    }
+    return false;
+  }
   if (llvm::isa<llvm::BinaryOperator>(v) || llvm::isa<llvm::ICmpInst>(v) || llvm::isa<llvm::SelectInst>(v) ||
       llvm::isa<llvm::CastInst>(v) || llvm::isa<llvm::GEPOperator>(v)) {
     const auto* usr = llvm::cast<llvm::User>(v);
@@ -144,31 +205,136 @@ bool collect_smt_expanded_operands(const llvm::Value* v, llvm::SmallVectorImpl<c
   return false;
 }
 
+/// Collects all non-constant leaf values (plus visited `PHINode`s) reached by expanding `roots`
+/// through `collect_smt_expanded_operands` and `FreezeInst` operands. When `stop_at_freezes` is
+/// null (collecting guard leaves), every visited `FreezeInst` is recorded in `out_leaves` and its
+/// operand is traversed; when non-null (collecting pair leaves), a `FreezeInst` already present in
+/// `*stop_at_freezes` is the exact same frozen value and stops traversal, whereas any other
+/// `FreezeInst` traverses its operand so distinct freezes or frozen-vs-unfrozen pairs are caught.
+void collect_expanded_leaves(const llvm::SmallVectorImpl<const llvm::Value*>& roots, const llvm::DominatorTree& DT,
+                             MergeRegionCache& merge_regions, llvm::SmallPtrSetImpl<const llvm::Value*>& out_leaves,
+                             bool& out_overflow,
+                             const llvm::SmallPtrSetImpl<const llvm::Value*>* stop_at_freezes = nullptr) {
+  llvm::SmallPtrSet<const llvm::Value*, 32> visited;
+  llvm::SmallPtrSet<const llvm::Value*, 32> in_stack;
+  size_t seen = 0;
+  out_overflow = false;
+
+  auto dfs = [&](auto& self, const llvm::Value* v) -> void {
+    if (out_overflow || !v || llvm::isa<llvm::Constant>(v)) return;
+    if (in_stack.contains(v)) {
+      out_overflow = true;
+      return;
+    }
+    if (!visited.insert(v).second) return;
+    if (++seen > kMaxConditionInsts) {
+      out_overflow = true;
+      return;
+    }
+    if (const auto* fi = llvm::dyn_cast<llvm::FreezeInst>(v)) {
+      if (stop_at_freezes && stop_at_freezes->contains(fi)) return;
+      if (!stop_at_freezes) {
+        out_leaves.insert(fi);
+      }
+      in_stack.insert(v);
+      self(self, fi->getOperand(0));
+      in_stack.erase(v);
+      return;
+    }
+    if (llvm::isa<llvm::PHINode>(v)) {
+      out_leaves.insert(v);
+    }
+    in_stack.insert(v);
+    llvm::SmallVector<const llvm::Value*, 4> ops;
+    if (collect_smt_expanded_operands(v, ops, DT, merge_regions)) {
+      for (const llvm::Value* op : ops) {
+        self(self, op);
+        if (out_overflow) break;
+      }
+    } else {
+      out_leaves.insert(v);
+    }
+    in_stack.erase(v);
+  };
+  for (const llvm::Value* root : roots) {
+    dfs(dfs, root);
+    if (out_overflow) return;
+  }
+}
+
+/// Returns true iff `(lhs, rhs)` contains any possibly-`undef` leaf that also appears in
+/// `guard_leaves` (or fails closed when `guard_overflow` / pair expansion overflows and a
+/// possibly-`undef` leaf exists in `(lhs, rhs)`).
+bool pair_shares_possible_undef_with_roots(const llvm::Value* lhs, const llvm::Value* rhs, const llvm::BranchInst* br,
+                                           const llvm::DominatorTree& DT, MergeRegionCache& merge_regions,
+                                           const llvm::SmallPtrSetImpl<const llvm::Value*>& guard_leaves,
+                                           bool guard_overflow) {
+  if (!guard_overflow && guard_leaves.empty()) return false;
+  llvm::SmallVector<const llvm::Value*, 2> roots;
+  if (lhs) roots.push_back(lhs);
+  if (rhs) roots.push_back(rhs);
+  llvm::SmallPtrSet<const llvm::Value*, 16> pair_leaves;
+  llvm::SmallPtrSet<const llvm::Value*, 1> empty_freezes;
+  bool pair_overflow = false;
+  collect_expanded_leaves(roots, DT, merge_regions, pair_leaves, pair_overflow,
+                          guard_overflow ? &empty_freezes : &guard_leaves);
+  if (pair_overflow) return true;
+  for (const llvm::Value* leaf : pair_leaves) {
+    if (llvm::isGuaranteedNotToBeUndefOrPoison(leaf, /*AC=*/nullptr, br, &DT)) continue;
+    if (guard_overflow || guard_leaves.contains(leaf)) return true;
+  }
+  return false;
+}
+
 /// Checks whether evaluating the replacement `icmp` over `(lhs, rhs)` reads any potentially-`undef`
 /// leaf more than once along paths expanded by `eval_cone` (either shared between `lhs` and `rhs`,
-/// or duplicated inside `lhs` or `rhs` alone). Fails closed (returns true) if the expanded DAG
-/// exceeds `kMaxConditionInsts`.
+/// duplicated inside `lhs` or `rhs` alone, or split across distinct `FreezeInst`s / frozen vs
+/// unfrozen uses). Fails closed (returns true) on `undef`/`poison`, cycles, or budget overflow.
 bool pair_has_duplicate_possible_undef(const llvm::Value* lhs, const llvm::Value* rhs, const llvm::BranchInst* br,
-                                       const llvm::DominatorTree& DT) {
+                                       const llvm::DominatorTree& DT, MergeRegionCache& merge_regions) {
   std::vector<const llvm::Value*> topo;
   llvm::SmallPtrSet<const llvm::Value*, 32> visited;
+  llvm::SmallPtrSet<const llvm::Value*, 32> in_stack;
   size_t seen = 0;
   bool overflow = false;
 
   auto dfs = [&](auto& self, const llvm::Value* v) -> void {
-    if (overflow || !v || llvm::isa<llvm::Constant>(v)) return;
+    if (overflow || !v) return;
+    if (is_undef_or_poison(v)) {
+      overflow = true;
+      return;
+    }
+    if (llvm::isa<llvm::Constant>(v)) return;
+    if (in_stack.contains(v)) {
+      overflow = true;
+      return;
+    }
     if (!visited.insert(v).second) return;
     if (++seen > kMaxConditionInsts) {
       overflow = true;
       return;
     }
+    in_stack.insert(v);
+    if (const auto* fi = llvm::dyn_cast<llvm::FreezeInst>(v)) {
+      if (!llvm::isa<llvm::Constant>(fi->getOperand(0))) {
+        self(self, fi->getOperand(0));
+      }
+      in_stack.erase(v);
+      if (overflow) return;
+      topo.push_back(v);
+      return;
+    }
     llvm::SmallVector<const llvm::Value*, 4> ops;
-    if (collect_smt_expanded_operands(v, ops)) {
+    if (collect_smt_expanded_operands(v, ops, DT, merge_regions)) {
       for (const llvm::Value* op : ops) {
         self(self, op);
-        if (overflow) return;
+        if (overflow) {
+          in_stack.erase(v);
+          return;
+        }
       }
     }
+    in_stack.erase(v);
     topo.push_back(v);
   };
   dfs(dfs, lhs);
@@ -189,8 +355,20 @@ bool pair_has_duplicate_possible_undef(const llvm::Value* lhs, const llvm::Value
     auto uit = uses.find(cur);
     if (uit == uses.end() || uit->second == 0) continue;
     const uint8_t u = uit->second;
+    if (const auto* fi = llvm::dyn_cast<llvm::FreezeInst>(cur)) {
+      // A single `FreezeInst` reads its operand once regardless of how many times `fi` is reused,
+      // whereas two distinct `FreezeInst`s (or `fi` + an unfrozen use) each contribute 1 -> >= 2.
+      if (!llvm::isa<llvm::Constant>(fi->getOperand(0))) {
+        add_use(fi->getOperand(0), 1);
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::PHINode>(cur) && u >= 2 &&
+        !llvm::isGuaranteedNotToBeUndefOrPoison(cur, /*AC=*/nullptr, br, &DT)) {
+      return true;
+    }
     llvm::SmallVector<const llvm::Value*, 4> ops;
-    if (collect_smt_expanded_operands(cur, ops)) {
+    if (collect_smt_expanded_operands(cur, ops, DT, merge_regions)) {
       for (const llvm::Value* op : ops) {
         add_use(op, u);
       }
@@ -214,39 +392,129 @@ bool matches_candidate_operand(const llvm::Value* ic_op, const llvm::Value* cand
   return false;
 }
 
-bool is_noop_replacement(const llvm::Instruction* cond, llvm::CmpInst::Predicate pred, const llvm::Value* lhs,
-                         const llvm::Value* rhs, unsigned bits, unsigned full_bits, const llvm::ConstantInt* lhs_offset,
-                         const llvm::ConstantInt* rhs_offset) {
+bool is_noop_replacement(const llvm::Instruction* cond, const llvm::Value* lhs, const llvm::Value* rhs, unsigned bits,
+                         unsigned full_bits, const llvm::ConstantInt* lhs_offset, const llvm::ConstantInt* rhs_offset) {
   if (lhs_offset || rhs_offset) return false;
   const auto* ic = llvm::dyn_cast<llvm::ICmpInst>(cond);
   if (!ic) return false;
-  if (ic->getPredicate() == pred && matches_candidate_operand(ic->getOperand(0), lhs, bits, full_bits) &&
-      matches_candidate_operand(ic->getOperand(1), rhs, bits, full_bits)) {
+  const llvm::Value* ic0 = ic->getOperand(0);
+  const llvm::Value* ic1 = ic->getOperand(1);
+  // Wrapping `cond`'s own direct operands in narrower `trunc`s (or swapping predicates over the
+  // same direct operands) never eliminates `ic0`/`ic1` and causes cascading narrowing / oscillation.
+  if ((ic0 == lhs && ic1 == rhs) || (ic0 == rhs && ic1 == lhs)) {
     return true;
   }
-  if (ic->getSwappedPredicate() == pred && matches_candidate_operand(ic->getOperand(0), rhs, bits, full_bits) &&
-      matches_candidate_operand(ic->getOperand(1), lhs, bits, full_bits)) {
+  if (llvm::isa<llvm::ConstantInt>(ic1) && llvm::isa<llvm::ConstantInt>(rhs) && ic0 == lhs) return true;
+  if (llvm::isa<llvm::ConstantInt>(ic1) && llvm::isa<llvm::ConstantInt>(lhs) && ic0 == rhs) return true;
+  if (llvm::isa<llvm::ConstantInt>(ic0) && llvm::isa<llvm::ConstantInt>(rhs) && ic1 == lhs) return true;
+  if (llvm::isa<llvm::ConstantInt>(ic0) && llvm::isa<llvm::ConstantInt>(lhs) && ic1 == rhs) return true;
+  // Also skip replacing an already-truncated `icmp` over `(lhs, rhs)` (or `(v, C1)` vs `(v, C2)`)
+  // at the same width.
+  if ((matches_candidate_operand(ic0, lhs, bits, full_bits) && matches_candidate_operand(ic1, rhs, bits, full_bits)) ||
+      (matches_candidate_operand(ic0, rhs, bits, full_bits) && matches_candidate_operand(ic1, lhs, bits, full_bits))) {
+    return true;
+  }
+  auto is_const_w = [bits](const llvm::Value* v) {
+    const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v);
+    return ci && ci->getBitWidth() == bits;
+  };
+  if (is_const_w(ic1) && llvm::isa<llvm::ConstantInt>(rhs) && matches_candidate_operand(ic0, lhs, bits, full_bits)) {
+    return true;
+  }
+  if (is_const_w(ic1) && llvm::isa<llvm::ConstantInt>(lhs) && matches_candidate_operand(ic0, rhs, bits, full_bits)) {
+    return true;
+  }
+  if (is_const_w(ic0) && llvm::isa<llvm::ConstantInt>(rhs) && matches_candidate_operand(ic1, lhs, bits, full_bits)) {
+    return true;
+  }
+  if (is_const_w(ic0) && llvm::isa<llvm::ConstantInt>(lhs) && matches_candidate_operand(ic1, rhs, bits, full_bits)) {
     return true;
   }
   return false;
 }
 
+/// Collects the dominating `BranchInst`/`SwitchInst` condition values along up to 16 `idom` hops
+/// from `site_bb`, matching `ConeOfInfluenceBuilder::collect_dominating_guards`.
+void collect_dom_guard_roots(const llvm::BasicBlock& site_bb, const llvm::DominatorTree& DT,
+                             llvm::SmallVectorImpl<const llvm::Value*>& out) {
+  const llvm::DomTreeNode* node = DT.getNode(&site_bb);
+  for (int hop = 0; hop < 16 && node && node->getIDom(); ++hop) {
+    const llvm::BasicBlock* dom_bb = node->getIDom()->getBlock();
+    if (const auto* dbr = llvm::dyn_cast<llvm::BranchInst>(dom_bb->getTerminator())) {
+      if (dbr->isConditional() && dbr->getSuccessor(0) != dbr->getSuccessor(1)) {
+        out.push_back(dbr->getCondition());
+      }
+    } else if (const auto* dsw = llvm::dyn_cast<llvm::SwitchInst>(dom_bb->getTerminator())) {
+      if (dsw->getCondition()->getType()->isIntegerTy()) {
+        out.push_back(dsw->getCondition());
+      }
+    }
+    node = node->getIDom();
+  }
+}
+
+struct ThresholdInput {
+  const llvm::Value* value = nullptr;
+  bool allow_reach_guards = true;
+};
+
 /// Collects the integer instructions computing `cond` in topological (operand-before-user) order
-/// and the candidate pairs worth comparing: subtraction operands (including constant additions as
-/// negated subtractions and `a + ~b` as `a - b - 1`), the same with a constant-folded `+ d` offset
+/// (including bounded acyclic merge PHIs and their diamond branch guards) and the candidate pairs
+/// worth comparing: `icmp` operands, subtraction operands (including constant additions as negated
+/// subtractions and `a + ~b` as `a - b - 1`), the same with a constant-folded `+ d` offset
 /// restored (`C - v == ~(v + ~C)`), and each input/sum/difference against zero.
 /// Returns false when the cone exceeds `kMaxConditionInsts`.
 bool collect_operand_pairs(const llvm::Instruction* cond, const llvm::BranchInst* br, const llvm::DominatorTree& DT,
                            size_t& inst_count, std::vector<OperandPair>& pairs,
-                           std::vector<const llvm::Value*>& inputs) {
+                           std::vector<ThresholdInput>& threshold_inputs) {
   // Post-order DFS gives operand-before-user topological order across the condition DAG.
   std::vector<const llvm::Instruction*> topo_insts;
+  std::vector<const llvm::Value*> inputs;
   llvm::SmallPtrSet<const llvm::Value*, 32> visited;
+  llvm::SmallPtrSet<const llvm::Value*, 16> ub_sinks;
+  llvm::SmallVector<const llvm::Value*, 8> merge_phi_roots;
+  ub_sinks.insert(cond);
+  MergeRegionCache merge_regions;
   size_t seen_insts = 0;
   bool limit_hit = false;
 
   auto dfs = [&](auto& self, const llvm::Value* v) -> void {
     if (limit_hit || !visited.insert(v).second) return;
+    if (const auto* phi = llvm::dyn_cast_or_null<llvm::PHINode>(v)) {
+      const auto& reg = get_merge_region(phi, DT, merge_regions);
+      if (reg) {
+        merge_phi_roots.push_back(phi);
+        if (!phi->getType()->isIntegerTy(1) && dominates_branch(phi, br, DT)) {
+          inputs.push_back(phi);
+        }
+        if (++seen_insts > kMaxConditionInsts) {
+          limit_hit = true;
+          return;
+        }
+        for (const auto& [ibb, inc] : reg->inc_edges) {
+          (void)ibb;
+          self(self, inc);
+          if (limit_hit) return;
+        }
+        for (const llvm::BasicBlock* u : reg->topo) {
+          const auto* ubr = llvm::cast<llvm::BranchInst>(u->getTerminator());
+          if (ubr->isConditional() && ubr->getSuccessor(0) != ubr->getSuccessor(1)) {
+            const llvm::Value* gcond = ubr->getCondition();
+            if (!llvm::isa<llvm::Constant>(gcond) && DT.properlyDominates(u, br->getParent())) {
+              ub_sinks.insert(gcond);
+            }
+            self(self, gcond);
+            if (limit_hit) return;
+          }
+        }
+        topo_insts.push_back(phi);
+        return;
+      }
+      if (phi->getType()->isIntegerTy() && phi->getType()->getIntegerBitWidth() <= 64 &&
+          phi->getNumIncomingValues() > 0 && phi->getNumIncomingValues() <= 16 && is_cfg_acyclic_phi(*phi)) {
+        merge_phi_roots.push_back(phi);
+      }
+    }
     if (!is_condition_inst(v)) {
       if (v && v->getType()->isIntegerTy() && !llvm::isa<llvm::Constant>(v) && dominates_branch(v, br, DT)) {
         inputs.push_back(v);
@@ -268,10 +536,35 @@ bool collect_operand_pairs(const llvm::Instruction* cond, const llvm::BranchInst
   if (limit_hit) return false;
   inst_count = topo_insts.size();
 
+  llvm::SmallPtrSet<const llvm::Value*, 32> merge_phi_leaves;
+  bool merge_phi_overflow = false;
+  if (!merge_phi_roots.empty()) {
+    collect_expanded_leaves(merge_phi_roots, DT, merge_regions, merge_phi_leaves, merge_phi_overflow);
+  }
+
+  llvm::SmallVector<const llvm::Value*, 16> dom_guard_roots;
+  collect_dom_guard_roots(*br->getParent(), DT, dom_guard_roots);
+  llvm::SmallPtrSet<const llvm::Value*, 32> dom_guard_leaves;
+  bool dom_guard_overflow = false;
+  if (!dom_guard_roots.empty()) {
+    collect_expanded_leaves(dom_guard_roots, DT, merge_regions, dom_guard_leaves, dom_guard_overflow);
+  }
+
   // Filter `inputs` down to values safe to evaluate unconditionally at `br` without introducing poison.
   std::erase_if(inputs, [&](const llvm::Value* v) {
-    return v == cond || v->getType()->isIntegerTy(1) || !safe_to_evaluate_at_branch(v, cond, br, DT, topo_insts);
+    return v == cond || v->getType()->isIntegerTy(1) ||
+           !safe_to_evaluate_at_branch(v, ub_sinks, br, DT, topo_insts, merge_regions);
   });
+  for (const llvm::Value* v : inputs) {
+    if (pair_has_duplicate_possible_undef(v, nullptr, br, DT, merge_regions)) continue;
+    if (pair_shares_possible_undef_with_roots(v, nullptr, br, DT, merge_regions, merge_phi_leaves,
+                                              merge_phi_overflow)) {
+      continue;
+    }
+    const bool allow_reach =
+        !pair_shares_possible_undef_with_roots(v, nullptr, br, DT, merge_regions, dom_guard_leaves, dom_guard_overflow);
+    threshold_inputs.push_back({v, allow_reach});
+  }
 
   auto push_pair = [&](const llvm::Value* lhs, const llvm::Value* rhs, bool against_zero,
                        const llvm::ConstantInt* lhs_off = nullptr, const llvm::ConstantInt* rhs_off = nullptr) {
@@ -281,12 +574,24 @@ bool collect_operand_pairs(const llvm::Instruction* cond, const llvm::BranchInst
     if (lhs->getType()->isIntegerTy(1)) return;
     if (lhs == rhs) return;
     if (!dominates_branch(lhs, br, DT) || !dominates_branch(rhs, br, DT)) return;
-    if (!safe_to_evaluate_at_branch(lhs, cond, br, DT, topo_insts) ||
-        !safe_to_evaluate_at_branch(rhs, cond, br, DT, topo_insts)) {
+    if (!safe_to_evaluate_at_branch(lhs, ub_sinks, br, DT, topo_insts, merge_regions) ||
+        !safe_to_evaluate_at_branch(rhs, ub_sinks, br, DT, topo_insts, merge_regions)) {
       return;
     }
-    if (pair_has_duplicate_possible_undef(lhs, rhs, br, DT)) return;
-    pairs.push_back({lhs, rhs, against_zero, lhs_off, rhs_off});
+    if (pair_has_duplicate_possible_undef(lhs, rhs, br, DT, merge_regions)) return;
+    if (pair_shares_possible_undef_with_roots(lhs, rhs, br, DT, merge_regions, merge_phi_leaves, merge_phi_overflow)) {
+      return;
+    }
+    for (const OperandPair& ex : pairs) {
+      if (ex.lhs == lhs && ex.rhs == rhs && ex.lhs_offset == lhs_off && ex.rhs_offset == rhs_off) return;
+      if (!against_zero && !ex.against_zero && ex.lhs == rhs && ex.rhs == lhs && ex.lhs_offset == rhs_off &&
+          ex.rhs_offset == lhs_off) {
+        return;
+      }
+    }
+    const bool allow_reach =
+        !pair_shares_possible_undef_with_roots(lhs, rhs, br, DT, merge_regions, dom_guard_leaves, dom_guard_overflow);
+    pairs.push_back({lhs, rhs, against_zero, lhs_off, rhs_off, allow_reach});
   };
 
   std::vector<const llvm::Value*> zero_tested = inputs;
@@ -295,7 +600,7 @@ bool collect_operand_pairs(const llvm::Instruction* cond, const llvm::BranchInst
         llvm::isa<llvm::Constant>(v) || !dominates_branch(v, br, DT)) {
       return;
     }
-    if (!safe_to_evaluate_at_branch(v, cond, br, DT, topo_insts)) return;
+    if (!safe_to_evaluate_at_branch(v, ub_sinks, br, DT, topo_insts, merge_regions)) return;
     if (std::find(zero_tested.begin(), zero_tested.end(), v) == zero_tested.end()) {
       zero_tested.push_back(v);
     }
@@ -305,6 +610,14 @@ bool collect_operand_pairs(const llvm::Instruction* cond, const llvm::BranchInst
   // value was `v + d` and that sum no longer exists.
   std::vector<std::pair<const llvm::Value*, const llvm::ConstantInt*>> folded_sums;
   for (const llvm::Instruction* inst : topo_insts) {
+    if (const auto* ic = llvm::dyn_cast<llvm::ICmpInst>(inst)) {
+      const llvm::Value* a = ic->getOperand(0);
+      const llvm::Value* b = ic->getOperand(1);
+      if (!llvm::isa<llvm::Constant>(a) || !llvm::isa<llvm::Constant>(b)) push_pair(a, b, false);
+      zero_test(a);
+      zero_test(b);
+      continue;
+    }
     const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(inst);
     if (!bo || (bo->getOpcode() != llvm::Instruction::Sub && bo->getOpcode() != llvm::Instruction::Add)) continue;
     const llvm::Value* a = bo->getOperand(0);
@@ -365,8 +678,9 @@ void find_branch_comparisons_in_func(const llvm::Function& F, Arch arch, const O
 
     size_t inst_count = 0;
     std::vector<OperandPair> pairs;
-    std::vector<const llvm::Value*> inputs;
-    if (!collect_operand_pairs(cond, br, DT, inst_count, pairs, inputs) || inst_count < 3) continue;
+    std::vector<ThresholdInput> threshold_inputs;
+    const size_t min_insts = llvm::isa<llvm::PHINode>(cond) ? 2u : 3u;
+    if (!collect_operand_pairs(cond, br, DT, inst_count, pairs, threshold_inputs) || inst_count < min_insts) continue;
 
     ConeSliceResult slice = coi.slice_value_at(BB, cond, /*resolve_guarded_const_loads=*/false);
     if (slice.saw_poison || slice.timed_out || slice.hit_depth_limit) continue;
@@ -390,7 +704,8 @@ void find_branch_comparisons_in_func(const llvm::Function& F, Arch arch, const O
     // without invoking the SAT solver again.
     std::vector<std::unique_ptr<smt::Solver>> refuting_inputs;
     unsigned undecided = 0;
-    auto proven_equal = [&](const smt::Expr& guess, const std::optional<smt::Expr>& differs_with_stand_ins) {
+    auto proven_equal = [&](const smt::Expr& guess, const std::optional<smt::Expr>& differs_with_stand_ins,
+                            bool use_reach) {
       smt::Expr differs = orig != guess;
       for (const auto& refuted : refuting_inputs) {
         if (refuted->value(differs).is_true()) return false;
@@ -400,10 +715,11 @@ void find_branch_comparisons_in_func(const llvm::Function& F, Arch arch, const O
         s.add(*differs_with_stand_ins);
         if (s.check() == smt::Result::UNSAT) return true;
       }
-      const smt::ModelMode mode =
-          (refuting_inputs.size() < kMaxRefutingSolvers) ? smt::ModelMode::Enabled : smt::ModelMode::Disabled;
+      const smt::ModelMode mode = (use_reach && refuting_inputs.size() < kMaxRefutingSolvers)
+                                      ? smt::ModelMode::Enabled
+                                      : smt::ModelMode::Disabled;
       auto s = std::make_unique<smt::Solver>(ctx, check_ms, mode);
-      s->add(slice.reach && differs);
+      s->add(use_reach ? (slice.reach && differs) : differs);
       const smt::Result r = s->check();
       if (r == smt::Result::UNSAT) return true;
       if (r == smt::Result::SAT) {
@@ -458,7 +774,7 @@ void find_branch_comparisons_in_func(const llvm::Function& F, Arch arch, const O
         const llvm::CmpInst::Predicate* last =
             first + (pair.against_zero ? kZeroPredicates.size() : kAllPredicates.size());
         for (const llvm::CmpInst::Predicate* pred = first; pred != last; ++pred) {
-          if (is_noop_replacement(cond, *pred, pair.lhs, pair.rhs, bits, full_bits, pair.lhs_offset, pair.rhs_offset)) {
+          if (is_noop_replacement(cond, pair.lhs, pair.rhs, bits, full_bits, pair.lhs_offset, pair.rhs_offset)) {
             continue;
           }
           std::optional<smt::Expr> guess = smt_eval_icmp_predicate(*pred, *a, *b);
@@ -469,7 +785,7 @@ void find_branch_comparisons_in_func(const llvm::Function& F, Arch arch, const O
               differs_free = (*orig_free != *guess_free);
             }
           }
-          if (proven_equal(*guess, differs_free)) {
+          if (proven_equal(*guess, differs_free, pair.allow_reach_guards)) {
             found.push_back({br, *pred, pair.lhs, pair.rhs, bits, pair.lhs_offset, pair.rhs_offset});
             return true;
           }
@@ -497,13 +813,14 @@ void find_branch_comparisons_in_func(const llvm::Function& F, Arch arch, const O
     // A condition that flips at a single threshold of an input `in` (going up from 0 or INT_MIN)
     // is a comparison of `in` against that threshold; query `orig(a) != orig(a - 1)` for candidate
     // boundaries, then formally prove equivalence via `proven_equal`.
-    for (const llvm::Value* in : inputs) {
+    for (const ThresholdInput& tin : threshold_inputs) {
+      const llvm::Value* in = tin.value;
       std::optional<smt::Expr> a = coi.eval_in_slice(in);
       if (!a || !a->term().is_const() || a->bw() == 0 || a->bw() > 64) continue;
       const unsigned bw = a->bw();
       const smt::Expr below = smt::substitute(orig, {{a->term(), (*a - ctx.bv_val(1, bw)).term()}});
       smt::Solver changes(ctx, check_ms, smt::ModelMode::Enabled);
-      changes.add(slice.reach && orig != below);
+      changes.add(tin.allow_reach_guards ? (slice.reach && orig != below) : (orig != below));
       // Unsigned and signed order change at zero and at the lowest negative number too.
       for (unsigned tries = 0; tries < 3 && !is_comparison && changes.check() == smt::Result::SAT; ++tries) {
         const std::optional<uint64_t> at = changes.value(*a).as_u64();
@@ -513,9 +830,9 @@ void find_branch_comparisons_in_func(const llvm::Function& F, Arch arch, const O
         const auto* rhs_ci = llvm::cast<llvm::ConstantInt>(llvm::ConstantInt::get(in->getType(), *at));
         for (llvm::CmpInst::Predicate pred :
              {llvm::CmpInst::ICMP_UGE, llvm::CmpInst::ICMP_ULT, llvm::CmpInst::ICMP_SGE, llvm::CmpInst::ICMP_SLT}) {
-          if (is_noop_replacement(cond, pred, in, rhs_ci, bw, bw, nullptr, nullptr)) continue;
+          if (is_noop_replacement(cond, in, rhs_ci, bw, bw, nullptr, nullptr)) continue;
           std::optional<smt::Expr> guess = smt_eval_icmp_predicate(pred, *a, bound);
-          if (!guess || !proven_equal(*guess, std::nullopt)) continue;
+          if (!guess || !proven_equal(*guess, std::nullopt, tin.allow_reach_guards)) continue;
           found.push_back({br, pred, in, rhs_ci, bw});
           is_comparison = true;
           break;

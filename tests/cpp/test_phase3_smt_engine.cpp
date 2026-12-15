@@ -4369,3 +4369,678 @@ no:
     EXPECT_TRUE(karyo::SmtEngine::find_opaque_predicates(m_call->module(), karyo::Arch::X86_64).empty());
   }
 }
+
+TEST(Phase3SmtTest, BranchComparisonsAcyclicMergePhiAndSoundnessRefusals) {
+  auto verify_recover = [](const char* ir, uint32_t expected_rewrites) -> std::string {
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(orig, nullptr);
+    EXPECT_NE(opt, nullptr);
+    if (!orig || !opt) return {};
+    const uint32_t rw = karyo::passes::recover_branch_comparisons(opt->module(), karyo::Arch::X86_64, nullptr, 1000);
+    EXPECT_EQ(rw, expected_rewrites) << opt->to_ir_string();
+    // Idempotence: second pass must reach fixpoint.
+    EXPECT_EQ(karyo::passes::recover_branch_comparisons(opt->module(), karyo::Arch::X86_64, nullptr, 1000), 0u)
+        << opt->to_ir_string();
+    std::string err;
+    EXPECT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\nOPT:\n" << opt->to_ir_string();
+    return opt->to_ir_string();
+  };
+
+  // 1. Short-circuit diamond merge PHI: `(a <u b) || (a == b)` -> `icmp ule i64 %a, %b`
+  //    (both `noundef` and `freeze` inputs satisfy Alive2 guard-re-read soundness).
+  {
+    const char* ir = R"(
+define i32 @short_circuit_ule(i64 noundef %a, i64 noundef %b) {
+entry:
+  %lt = icmp ult i64 %a, %b
+  br i1 %lt, label %merge, label %rhs
+rhs:
+  %eq = icmp eq i64 %a, %b
+  br label %merge
+merge:
+  %p = phi i1 [ true, %entry ], [ %eq, %rhs ]
+  br i1 %p, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out = verify_recover(ir, 1u);
+    EXPECT_NE(out.find("icmp ule i64 %a, %b"), std::string::npos) << out;
+    EXPECT_EQ(out.find("phi i1"), std::string::npos) << out;
+  }
+
+  // 2. Correlated sibling merge PHIs + threshold discovery across a diamond (using `freeze`d
+  //    inputs like lifted IR): `a < 50 ? (4, 2) : (a < 100 ? (4, 2) : (0, 1))` tested for
+  //    `(m0 == 4 && m1 == 2)` must recover `icmp ult i64 %af, 100`.
+  {
+    const char* ir = R"(
+define i32 @correlated_sibling_phis_threshold(i64 %a) {
+entry:
+  %af = freeze i64 %a
+  %c1 = icmp ult i64 %af, 50
+  br i1 %c1, label %left, label %right
+left:
+  br label %merge
+right:
+  %c2 = icmp ult i64 %af, 100
+  %v0 = select i1 %c2, i64 4, i64 0
+  %v1 = select i1 %c2, i64 2, i64 1
+  br label %merge
+merge:
+  %m0 = phi i64 [ 4, %left ], [ %v0, %right ]
+  %m1 = phi i64 [ 2, %left ], [ %v1, %right ]
+  %e0 = icmp eq i64 %m0, 4
+  %e1 = icmp eq i64 %m1, 2
+  %both = and i1 %e0, %e1
+  br i1 %both, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out = verify_recover(ir, 1u);
+    EXPECT_NE(out.find("icmp ult i64 %af, 100"), std::string::npos) << out;
+  }
+
+  // 3. Dominating side-exit diamond recovers exact comparison for `noundef` inputs (and refuses
+  //    without `noundef` because re-reading `undef` across a side exit is unsound), while a
+  //    NON-dominating nested side-exit diamond must NOT leak its reachability invariant.
+  {
+    const char* dom_side_exit_ir = R"(
+define i32 @dom_side_exit_diamond(i64 noundef %a, i64 noundef %b, i1 noundef %err) {
+entry:
+  %lt = icmp ult i64 %a, %b
+  br i1 %lt, label %left, label %right
+left:
+  br i1 %err, label %bail, label %merge
+right:
+  br label %merge
+merge:
+  %p = phi i64 [ 11, %left ], [ 22, %right ]
+  %d = sub i64 %p, 11
+  %z = xor i64 %d, 0
+  %cond = icmp eq i64 %z, 0
+  br i1 %cond, label %yes, label %no
+bail:
+  ret i32 -1
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out = verify_recover(dom_side_exit_ir, 1u);
+    EXPECT_NE(out.find("icmp ult i64 %a, %b"), std::string::npos) << out;
+
+    const char* dom_side_exit_undef_ir = R"(
+define i32 @dom_side_exit_diamond_undef(i64 %a, i64 %b, i1 %err) {
+entry:
+  %lt = icmp ult i64 %a, %b
+  br i1 %lt, label %left, label %right
+left:
+  br i1 %err, label %bail, label %merge
+right:
+  br label %merge
+merge:
+  %p = phi i64 [ 11, %left ], [ 22, %right ]
+  %d = sub i64 %p, 11
+  %z = xor i64 %d, 0
+  %cond = icmp eq i64 %z, 0
+  br i1 %cond, label %yes, label %no
+bail:
+  ret i32 -1
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    auto m_se_undef = karyo::LiftedModule::from_ir(dom_side_exit_undef_ir, karyo::Arch::X86_64);
+    ASSERT_NE(m_se_undef, nullptr);
+    auto found_se_undef =
+        karyo::SmtEngine::find_branch_comparisons(m_se_undef->module(), karyo::Arch::X86_64, nullptr, 500);
+    for (const auto& fc : found_se_undef) {
+      EXPECT_NE(fc.lhs->getName(), "a");
+      EXPECT_NE(fc.rhs->getName(), "a");
+    }
+
+    const char* nested_side_exit_ir = R"(
+define i32 @non_dom_nested_side_exit(i1 %outer, i1 %c, i1 %err) {
+entry:
+  br i1 %outer, label %sub_entry, label %other
+sub_entry:
+  br i1 %c, label %sub_left, label %sub_right
+sub_left:
+  br i1 %err, label %bail, label %sub_merge
+sub_right:
+  br label %sub_merge
+sub_merge:
+  %sp = phi i32 [ 1, %sub_left ], [ 2, %sub_right ]
+  br label %outer_merge
+other:
+  br label %outer_merge
+outer_merge:
+  %op = phi i32 [ %sp, %sub_merge ], [ 3, %other ]
+  %is3 = icmp eq i32 %op, 3
+  %both = and i1 %c, %err
+  %chk = and i1 %is3, %both
+  br i1 %chk, label %yes, label %no
+bail:
+  ret i32 -1
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(nested_side_exit_ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    // At `%outer_merge`, `%chk = (%op == 3) && %c && %err` is true iff `!%outer && %c && %err`.
+    // Leaking `%sub_merge`'s side-exit invariant `!(%c && %err)` globally would falsely fold `%chk` to false.
+    EXPECT_TRUE(karyo::SmtEngine::find_opaque_predicates(mod->module(), karyo::Arch::X86_64).empty());
+  }
+
+  // 4. Acyclic diamond merge PHI nested inside an outer loop recovers cleanly (`%if <=u %n`).
+  {
+    const char* loop_diamond_ir = R"(
+define i32 @diamond_inside_loop(i64 noundef %n) {
+entry:
+  br label %loop_hdr
+loop_hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  %if = freeze i64 %i
+  %lt = icmp ult i64 %if, %n
+  br i1 %lt, label %merge, label %rhs
+rhs:
+  %eq = icmp eq i64 %if, %n
+  br label %merge
+merge:
+  %p = phi i1 [ true, %loop_hdr ], [ %eq, %rhs ]
+  br i1 %p, label %latch, label %exit
+latch:
+  %next = add i64 %if, 1
+  %cont = icmp ult i64 %next, 4
+  br i1 %cont, label %loop_hdr, label %exit
+exit:
+  ret i32 0
+}
+)";
+    std::string out = verify_recover(loop_diamond_ir, 1u);
+    EXPECT_NE(out.find("icmp ule i64 %if, %n"), std::string::npos) << out;
+  }
+
+  // 5. Soundness & idempotence refusals: cyclic loop PHI, one-arm hoisted `add nsw` poison,
+  //    one-arm non-`noundef` arg (with matched `noundef` control), undef correlation across both
+  //    region and non-region (`SwitchInst`) merge PHIs, call-result undef split across diamond,
+  //    dominating-guard undef re-read, UB in a diamond guard, `SwitchInst` in a diamond,
+  //    same-operand / same-constant-operand `icmp` ping-pong, and two `freeze`s of opaque merge PHI.
+  {
+    const char* cyclic_phi_ir = R"(
+define i32 @cyclic_loop_phi_refused(i32 noundef %a, i32 noundef %b) {
+entry:
+  %init = icmp ult i32 %a, %b
+  br label %loop
+loop:
+  %lp = phi i1 [ %init, %entry ], [ %flip, %loop ]
+  %flip = xor i1 %lp, true
+  br i1 %lp, label %loop, label %exit
+exit:
+  ret i32 0
+}
+)";
+    auto m_cyc = karyo::LiftedModule::from_ir(cyclic_phi_ir, karyo::Arch::X86_64);
+    ASSERT_NE(m_cyc, nullptr);
+    EXPECT_EQ(karyo::SmtEngine::find_branch_comparisons(m_cyc->module(), karyo::Arch::X86_64, nullptr, 500).size(), 0u);
+
+    // Hoisted `add nsw` is poison when `%a == INT_MAX`, which takes `%entry -> %merge` without UB.
+    const char* hoisted_nsw_one_arm_ir = R"(
+define i32 @hoisted_nsw_one_arm(i32 noundef %a, i32 noundef %b) {
+entry:
+  %x = add nsw i32 %a, 1
+  %at_max = icmp eq i32 %a, 2147483647
+  br i1 %at_max, label %merge, label %rhs
+rhs:
+  %lt = icmp slt i32 %x, %b
+  %eq = icmp eq i32 %x, %b
+  %le = or i1 %lt, %eq
+  br label %merge
+merge:
+  %p = phi i1 [ true, %entry ], [ %le, %rhs ]
+  br i1 %p, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    auto m_nsw = karyo::LiftedModule::from_ir(hoisted_nsw_one_arm_ir, karyo::Arch::X86_64);
+    ASSERT_NE(m_nsw, nullptr);
+    EXPECT_EQ(karyo::SmtEngine::find_branch_comparisons(m_nsw->module(), karyo::Arch::X86_64, nullptr, 500).size(), 0u);
+
+    // Non-`noundef` `%b` is ONLY evaluated on `%rhs`, NOT in `entry`'s dominating guard: evaluating
+    // `%a <u %b` unconditionally at `%merge` introduces UB when `%b == poison` and `%a == -1`.
+    // Adding `noundef` on `%a, %b` (control) recovers `icmp ult i64 %a, %b`.
+    const char* one_arm_poison_arg_ir = R"(
+define i32 @one_arm_poison_arg(i64 noundef %a, i64 %b) {
+entry:
+  %is_max = icmp eq i64 %a, -1
+  br i1 %is_max, label %merge, label %rhs
+rhs:
+  %lt = icmp ult i64 %a, %b
+  br label %merge
+merge:
+  %p = phi i1 [ false, %entry ], [ %lt, %rhs ]
+  br i1 %p, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    auto m_arg = karyo::LiftedModule::from_ir(one_arm_poison_arg_ir, karyo::Arch::X86_64);
+    ASSERT_NE(m_arg, nullptr);
+    EXPECT_EQ(karyo::SmtEngine::find_branch_comparisons(m_arg->module(), karyo::Arch::X86_64, nullptr, 500).size(), 0u);
+
+    std::string one_arm_clean_ir = one_arm_poison_arg_ir;
+    one_arm_clean_ir.replace(one_arm_clean_ir.find("i64 %b"), 6, "i64 noundef %b");
+    std::string out_one_arm = verify_recover(one_arm_clean_ir.c_str(), 1u);
+    EXPECT_NE(out_one_arm.find("icmp ult i64 %a, %b"), std::string::npos) << out_one_arm;
+
+    // Duplicate possible `undef` across BOTH region merge PHI and non-region (`SwitchInst`) merge
+    // PHI: `%p = %x + %y` on every arm; without `noundef %x`, `(%p, %x)` MUST be refused (only
+    // `icmp eq i32 %y, 0` is emitted); with `noundef %x`, `(%p, %x)` is valid and reaches fixpoint.
+    const char* phi_undef_dup_ir = R"(
+define i32 @phi_undef_duplicate(i1 noundef %flag, i32 %x, i32 noundef %y) {
+entry:
+  br i1 %flag, label %left, label %right
+left:
+  %l = add i32 %x, %y
+  br label %merge
+right:
+  %r = add i32 %x, %y
+  br label %merge
+merge:
+  %p = phi i32 [ %l, %left ], [ %r, %right ]
+  %d = sub i32 %p, %x
+  %m = and i32 %d, 0
+  %z = or i32 %m, %y
+  %cond = icmp eq i32 %z, 0
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out_udup = verify_recover(phi_undef_dup_ir, 1u);
+    EXPECT_NE(out_udup.find("icmp eq i32 %y, 0"), std::string::npos) << out_udup;
+    EXPECT_EQ(out_udup.find("icmp eq i32 %p, %x"), std::string::npos) << out_udup;
+
+    const char* switch_phi_undef_dup_ir = R"(
+define i32 @switch_phi_undef_dup(i32 noundef %sel, i32 %x, i32 noundef %y) {
+entry:
+  switch i32 %sel, label %dflt [
+    i32 0, label %c0
+    i32 1, label %c1
+  ]
+c0:
+  %v0 = add i32 %x, %y
+  br label %merge
+c1:
+  %v1 = add i32 %x, %y
+  br label %merge
+dflt:
+  %v2 = add i32 %x, %y
+  br label %merge
+merge:
+  %p = phi i32 [ %v0, %c0 ], [ %v1, %c1 ], [ %v2, %dflt ]
+  %d = sub i32 %p, %x
+  %m = and i32 %d, 0
+  %z = or i32 %m, %y
+  %cond = icmp eq i32 %z, 0
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out_sw_udup = verify_recover(switch_phi_undef_dup_ir, 1u);
+    EXPECT_NE(out_sw_udup.find("icmp eq i32 %y, 0"), std::string::npos) << out_sw_udup;
+    EXPECT_EQ(out_sw_udup.find("icmp eq i32 %p, %x"), std::string::npos) << out_sw_udup;
+
+    // External call (possibly returning `undef`) branched on at `entry`: re-reading `%a` at `merge`
+    // would desynchronize `%p` (returned by `yes`/`no`) from the branch direction.
+    const char* call_undef_split_ir = R"(
+declare i64 @ext_maybe_undef()
+define i32 @call_undef_split(i64 noundef %b) {
+entry:
+  %a = call i64 @ext_maybe_undef()
+  %lt = icmp ult i64 %a, %b
+  br i1 %lt, label %left, label %right
+left:
+  br label %merge
+right:
+  br label %merge
+merge:
+  %p = phi i32 [ 11, %left ], [ 22, %right ]
+  %d = sub i32 %p, 11
+  %z = xor i32 %d, 0
+  %c = icmp eq i32 %z, 0
+  br i1 %c, label %yes, label %no
+yes:
+  ret i32 %p
+no:
+  %r = add i32 %p, 100
+  ret i32 %r
+}
+)";
+    auto m_call_split = karyo::LiftedModule::from_ir(call_undef_split_ir, karyo::Arch::X86_64);
+    ASSERT_NE(m_call_split, nullptr);
+    auto found_cs =
+        karyo::SmtEngine::find_branch_comparisons(m_call_split->module(), karyo::Arch::X86_64, nullptr, 500);
+    for (const auto& fc : found_cs) {
+      EXPECT_NE(fc.lhs->getName(), "a");
+      EXPECT_NE(fc.rhs->getName(), "a");
+    }
+
+    // Dominating-guard re-read of non-`noundef` `%a` must NOT use `%a == 5` to emit `icmp eq %a, %b`
+    // (must fall back to `icmp eq i64 %b, 5`, while marking `%a` `noundef` permits `icmp eq %a, %b`).
+    const char* dom_guard_relies_ir = R"(
+define i32 @dom_guard_undef_reread(i64 %a, i64 noundef %b) {
+entry:
+  %g = icmp eq i64 %a, 5
+  br i1 %g, label %guarded, label %bail
+guarded:
+  %d = sub i64 %a, %b
+  %m = and i64 %d, 0
+  %s = sub i64 %b, 5
+  %o = or i64 %m, %s
+  %c = icmp eq i64 %o, 0
+  br i1 %c, label %yes, label %no
+bail:
+  ret i32 -1
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out_dg_undef = verify_recover(dom_guard_relies_ir, 1u);
+    EXPECT_NE(out_dg_undef.find("icmp eq i64 %b, 5"), std::string::npos) << out_dg_undef;
+    EXPECT_EQ(out_dg_undef.find("icmp eq i64 %a, %b"), std::string::npos) << out_dg_undef;
+
+    std::string dom_guard_noundef_ir = dom_guard_relies_ir;
+    dom_guard_noundef_ir.replace(dom_guard_noundef_ir.find("i64 %a"), 6, "i64 noundef %a");
+    std::string out_dg_ok = verify_recover(dom_guard_noundef_ir.c_str(), 1u);
+    EXPECT_NE(out_dg_ok.find("icmp eq i64 %a, %b"), std::string::npos) << out_dg_ok;
+
+    // Idempotence / ping-pong refusals: `icmp eq %y, 0` (must NOT oscillate with `ule %y, 0` or
+    // `ult %y, 1`), `icmp eq %x, %y` under `%x >=u %y`, and `icmp eq %op, 3` on a `{1, 2, 3}` PHI.
+    const char* pingpong_ir = R"(
+define i32 @pingpong_zero(i32 %a, i32 %b, i32 %c) {
+entry:
+  %x = add i32 %a, %b
+  %y = xor i32 %x, %c
+  %cond = icmp eq i32 %y, 0
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+
+define i32 @pingpong_dom_ge(i32 noundef %a, i32 noundef %b, i32 noundef %c) {
+entry:
+  %x = add i32 %a, %c
+  %y = add i32 %b, %c
+  %ge = icmp uge i32 %x, %y
+  br i1 %ge, label %guarded, label %no
+guarded:
+  %cond = icmp eq i32 %x, %y
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+
+define i32 @pingpong_finite_phi(i32 noundef %x, i1 noundef %c2) {
+entry:
+  %c1 = icmp eq i32 %x, 0
+  br i1 %c1, label %left, label %mid
+mid:
+  br i1 %c2, label %m1, label %m2
+left:
+  br label %merge
+m1:
+  br label %merge
+m2:
+  br label %merge
+merge:
+  %op = phi i32 [ 1, %left ], [ 2, %m1 ], [ 3, %m2 ]
+  %cond = icmp eq i32 %op, 3
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+
+define i32 @narrow_pingpong(i32 %a, i32 %b) {
+entry:
+  %x = xor i32 %a, %b
+  %y = and i32 %x, 255
+  %cond = icmp eq i32 %y, 0
+  br i1 %cond, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    auto m_pp = karyo::LiftedModule::from_ir(pingpong_ir, karyo::Arch::X86_64);
+    ASSERT_NE(m_pp, nullptr);
+    EXPECT_EQ(karyo::passes::recover_branch_comparisons(m_pp->module(), karyo::Arch::X86_64, nullptr, 500), 0u)
+        << m_pp->to_ir_string();
+
+    // `FreezeInst` soundness regressions: frozen guard vs unfrozen use (diamond & dominating guard),
+    // distinct freezes across diamond, and two distinct freezes of the same arg in one block.
+    const char* freeze_diamond_unfrozen_ir = R"(
+define i32 @freeze_diamond_guard_vs_unfrozen_use(i64 %a, i64 noundef %b) {
+entry:
+  %f = freeze i64 %a
+  %lt = icmp ult i64 %f, %b
+  br i1 %lt, label %left, label %right
+left:
+  br label %merge
+right:
+  br label %merge
+merge:
+  %p = phi i32 [ 11, %left ], [ 22, %right ]
+  %k = sub i64 %a, %b
+  %k0 = and i64 %k, 0
+  %k1 = trunc i64 %k0 to i32
+  %d = sub i32 %p, 11
+  %z = or i32 %k1, %d
+  %c = icmp eq i32 %z, 0
+  br i1 %c, label %yes, label %no
+yes:
+  ret i32 %p
+no:
+  %r = add i32 %p, 100
+  ret i32 %r
+}
+)";
+    auto m_fdu = karyo::LiftedModule::from_ir(freeze_diamond_unfrozen_ir, karyo::Arch::X86_64);
+    ASSERT_NE(m_fdu, nullptr);
+    for (const auto& fc :
+         karyo::SmtEngine::find_branch_comparisons(m_fdu->module(), karyo::Arch::X86_64, nullptr, 500)) {
+      EXPECT_NE(fc.lhs->getName(), "a");
+      EXPECT_NE(fc.rhs->getName(), "a");
+    }
+
+    const char* freeze_dom_unfrozen_ir = R"(
+define i32 @freeze_in_dom_guard_vs_unfrozen_use(i64 %a, i64 noundef %b) {
+entry:
+  %f = freeze i64 %a
+  %g = icmp eq i64 %f, 5
+  br i1 %g, label %guarded, label %bail
+guarded:
+  %d = sub i64 %a, %b
+  %m = and i64 %d, 0
+  %s = sub i64 %b, 5
+  %o = or i64 %m, %s
+  %c = icmp eq i64 %o, 0
+  br i1 %c, label %yes, label %no
+bail:
+  ret i32 -1
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out_fdom = verify_recover(freeze_dom_unfrozen_ir, 1u);
+    EXPECT_NE(out_fdom.find("icmp eq i64 %b, 5"), std::string::npos) << out_fdom;
+    EXPECT_EQ(out_fdom.find("icmp eq i64 %a, %b"), std::string::npos) << out_fdom;
+
+    const char* two_freezes_arg_ir = R"(
+define i32 @two_freezes_of_arg(i64 %a, i64 noundef %y) {
+entry:
+  %f1 = freeze i64 %a
+  %f2 = freeze i64 %a
+  %f1y = add i64 %f1, %y
+  %d = sub i64 %f1y, %f2
+  %m = and i64 %d, 0
+  %z = or i64 %m, %y
+  %c = icmp eq i64 %z, 0
+  br i1 %c, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    std::string out_2fr = verify_recover(two_freezes_arg_ir, 1u);
+    EXPECT_NE(out_2fr.find("icmp eq i64 %y, 0"), std::string::npos) << out_2fr;
+    EXPECT_EQ(out_2fr.find("icmp eq i64 %f1y, %f2"), std::string::npos) << out_2fr;
+
+    const char* two_freezes_diamond_ir = R"(
+define i32 @two_distinct_freezes_across_diamond(i64 %a, i64 noundef %b) {
+entry:
+  %f1 = freeze i64 %a
+  %f2 = freeze i64 %a
+  %lt = icmp ult i64 %f1, %b
+  br i1 %lt, label %left, label %right
+left:
+  br label %merge
+right:
+  br label %merge
+merge:
+  %p = phi i32 [ 11, %left ], [ 22, %right ]
+  %k = sub i64 %f2, %b
+  %k0 = and i64 %k, 0
+  %k1 = trunc i64 %k0 to i32
+  %d = sub i32 %p, 11
+  %z = or i32 %k1, %d
+  %c = icmp eq i32 %z, 0
+  br i1 %c, label %yes, label %no
+yes:
+  ret i32 %p
+no:
+  %r = add i32 %p, 100
+  ret i32 %r
+}
+)";
+    auto m_2fd = karyo::LiftedModule::from_ir(two_freezes_diamond_ir, karyo::Arch::X86_64);
+    ASSERT_NE(m_2fd, nullptr);
+    for (const auto& fc :
+         karyo::SmtEngine::find_branch_comparisons(m_2fd->module(), karyo::Arch::X86_64, nullptr, 500)) {
+      EXPECT_NE(fc.lhs->getName(), "f2");
+      EXPECT_NE(fc.rhs->getName(), "f2");
+    }
+
+    // Reachable `add nsw` UB in diamond guard must fail closed.
+    const char* guard_ub_ir = R"(
+define i32 @diamond_guard_ub(i32 noundef %a, i32 noundef %b) {
+entry:
+  %inc = add nsw i32 %a, 1
+  %c1 = icmp ult i32 %inc, %b
+  br i1 %c1, label %merge, label %rhs
+rhs:
+  %c2 = icmp eq i32 %inc, %b
+  br label %merge
+merge:
+  %p = phi i1 [ true, %entry ], [ %c2, %rhs ]
+  br i1 %p, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    auto m_gub = karyo::LiftedModule::from_ir(guard_ub_ir, karyo::Arch::X86_64);
+    ASSERT_NE(m_gub, nullptr);
+    EXPECT_EQ(karyo::SmtEngine::find_branch_comparisons(m_gub->module(), karyo::Arch::X86_64, nullptr, 500).size(), 0u);
+
+    // `SwitchInst` inside the diamond must fail closed.
+    const char* switch_diamond_ir = R"(
+define i32 @switch_inside_diamond(i32 noundef %a) {
+entry:
+  switch i32 %a, label %dflt [
+    i32 0, label %c0
+    i32 1, label %c1
+  ]
+c0:
+  br label %merge
+c1:
+  br label %merge
+dflt:
+  br label %merge
+merge:
+  %p = phi i1 [ true, %c0 ], [ true, %c1 ], [ false, %dflt ]
+  br i1 %p, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+)";
+    auto m_sw = karyo::LiftedModule::from_ir(switch_diamond_ir, karyo::Arch::X86_64);
+    ASSERT_NE(m_sw, nullptr);
+    EXPECT_EQ(karyo::SmtEngine::find_branch_comparisons(m_sw->module(), karyo::Arch::X86_64, nullptr, 500).size(), 0u);
+
+    // Two independent `freeze`s of an acyclic merge PHI with an opaque `load` arm must NOT equate.
+    const char* freeze_phi_load_ir = R"(
+define void @two_freezes_of_opaque_merge_phi(i1 %c, ptr addrspace(1) %ptr) {
+entry:
+  br i1 %c, label %left, label %right
+left:
+  %ld = load i32, ptr addrspace(1) %ptr, align 4
+  br label %merge
+right:
+  br label %merge
+merge:
+  %p = phi i32 [ %ld, %left ], [ 0, %right ]
+  %f1 = freeze i32 %p
+  %f2 = freeze i32 %p
+  %eq = icmp eq i32 %f1, %f2
+  br i1 %eq, label %yes, label %no
+yes:
+  ret void
+no:
+  ret void
+}
+)";
+    auto m_fl = karyo::LiftedModule::from_ir(freeze_phi_load_ir, karyo::Arch::X86_64);
+    ASSERT_NE(m_fl, nullptr);
+    EXPECT_TRUE(karyo::SmtEngine::find_opaque_predicates(m_fl->module(), karyo::Arch::X86_64).empty());
+  }
+}

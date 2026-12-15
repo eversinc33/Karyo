@@ -3,6 +3,8 @@
 #include <karyo/ir_semantics.hpp>
 #include <karyo/smt_ir_eval.hpp>
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
@@ -68,6 +70,153 @@ std::optional<smt::Expr> smt_eval_gep(const llvm::GEPOperator* gep, const llvm::
     }
   }
   return acc.simplify();
+}
+
+std::optional<AcyclicMergeRegion> collect_acyclic_merge_region(const llvm::PHINode& phi,
+                                                               const llvm::DominatorTree& DT) {
+  constexpr size_t kMaxMergeRegionBlocks = 16;
+  constexpr size_t kMaxMergeIncoming = 8;
+
+  const llvm::BasicBlock* phi_bb = phi.getParent();
+  if (!phi_bb) return std::nullopt;
+  const llvm::DomTreeNode* dtn = DT.getNode(phi_bb);
+  if (!dtn || !dtn->getIDom()) return std::nullopt;
+  const llvm::BasicBlock* idom_bb = dtn->getIDom()->getBlock();
+  if (!idom_bb || idom_bb == phi_bb) return std::nullopt;
+
+  AcyclicMergeRegion region;
+  region.idom_bb = idom_bb;
+  llvm::SmallDenseMap<const llvm::BasicBlock*, const llvm::Value*, kMaxMergeIncoming> seen_inc;
+  for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+    const llvm::BasicBlock* ibb = phi.getIncomingBlock(i);
+    const llvm::Value* inc = phi.getIncomingValue(i);
+    if (!ibb || !DT.isReachableFromEntry(ibb)) continue;
+    if (ibb == phi_bb) return std::nullopt;
+    if (auto it = seen_inc.find(ibb); it != seen_inc.end()) {
+      if (it->second != inc) return std::nullopt;
+      continue;
+    }
+    if (region.inc_edges.size() >= kMaxMergeIncoming) return std::nullopt;
+    seen_inc.try_emplace(ibb, inc);
+    region.inc_edges.emplace_back(ibb, inc);
+  }
+  if (region.inc_edges.empty()) return std::nullopt;
+
+  llvm::SmallPtrSet<const llvm::BasicBlock*, kMaxMergeRegionBlocks> in_region;
+  llvm::SmallVector<const llvm::BasicBlock*, kMaxMergeRegionBlocks> wl;
+  for (const auto& [ibb, _] : region.inc_edges) {
+    if (in_region.insert(ibb).second) wl.push_back(ibb);
+  }
+  while (!wl.empty()) {
+    const llvm::BasicBlock* cur = wl.pop_back_val();
+    if (cur == phi_bb || !DT.dominates(idom_bb, cur)) return std::nullopt;
+    if (in_region.size() > kMaxMergeRegionBlocks) return std::nullopt;
+    if (cur == idom_bb) continue;
+    for (const llvm::BasicBlock* pred : llvm::predecessors(cur)) {
+      if (!DT.isReachableFromEntry(pred)) continue;
+      if (pred == phi_bb) return std::nullopt;
+      if (in_region.insert(pred).second) {
+        if (in_region.size() > kMaxMergeRegionBlocks) return std::nullopt;
+        wl.push_back(pred);
+      }
+    }
+  }
+  if (!in_region.contains(idom_bb)) return std::nullopt;
+
+  llvm::SmallDenseMap<const llvm::BasicBlock*, unsigned, kMaxMergeRegionBlocks> indeg;
+  for (const llvm::BasicBlock* u : in_region) {
+    indeg[u] = 0;
+  }
+  for (const llvm::BasicBlock* u : in_region) {
+    const auto* br = llvm::dyn_cast<llvm::BranchInst>(u->getTerminator());
+    if (!br) return std::nullopt;
+    const unsigned nsucc = br->getNumSuccessors();
+    for (unsigned si = 0; si < nsucc; ++si) {
+      const llvm::BasicBlock* succ = br->getSuccessor(si);
+      if (si == 1 && succ == br->getSuccessor(0)) continue;
+      if (succ == idom_bb) return std::nullopt;
+      if (in_region.contains(succ)) {
+        ++indeg[succ];
+      } else if (succ != phi_bb) {
+        region.has_side_exit = true;
+      }
+    }
+  }
+
+  llvm::SmallVector<const llvm::BasicBlock*, kMaxMergeRegionBlocks> ready;
+  for (const llvm::BasicBlock* u : in_region) {
+    if (indeg[u] == 0) ready.push_back(u);
+  }
+  if (ready.size() != 1 || ready[0] != idom_bb) return std::nullopt;
+
+  while (!ready.empty()) {
+    const llvm::BasicBlock* u = ready.pop_back_val();
+    region.topo.push_back(u);
+    const auto* br = llvm::cast<llvm::BranchInst>(u->getTerminator());
+    const unsigned nsucc = br->getNumSuccessors();
+    for (unsigned si = 0; si < nsucc; ++si) {
+      const llvm::BasicBlock* succ = br->getSuccessor(si);
+      if (si == 1 && succ == br->getSuccessor(0)) continue;
+      if (in_region.contains(succ)) {
+        if (--indeg[succ] == 0) ready.push_back(succ);
+      }
+    }
+  }
+  if (region.topo.size() != in_region.size()) return std::nullopt;
+  return region;
+}
+
+bool is_cfg_acyclic_phi(const llvm::PHINode& phi, llvm::SmallVectorImpl<const llvm::Value*>* out_uniq_inc) {
+  const llvm::BasicBlock* phi_bb = phi.getParent();
+  if (!phi_bb) return false;
+  llvm::SmallPtrSet<const llvm::BasicBlock*, 16> inc_bbs;
+  llvm::SmallVector<const llvm::Value*, 8> uniq_inc;
+  for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+    const llvm::BasicBlock* ibb = phi.getIncomingBlock(i);
+    if (!ibb || ibb == phi_bb) return false;
+    inc_bbs.insert(ibb);
+    const llvm::Value* inc = phi.getIncomingValue(i);
+    if (std::find(uniq_inc.begin(), uniq_inc.end(), inc) == uniq_inc.end()) {
+      if (uniq_inc.size() >= 8) return false;
+      uniq_inc.push_back(inc);
+    }
+  }
+  if (uniq_inc.empty()) return false;
+
+  llvm::SmallPtrSet<const llvm::BasicBlock*, 32> bb_seen;
+  llvm::SmallVector<const llvm::BasicBlock*, 32> bb_wl;
+  for (const llvm::BasicBlock* succ : llvm::successors(phi_bb)) {
+    if (bb_seen.insert(succ).second) bb_wl.push_back(succ);
+  }
+  while (!bb_wl.empty()) {
+    const llvm::BasicBlock* cur_bb = bb_wl.pop_back_val();
+    if (inc_bbs.contains(cur_bb)) return false;
+    if (bb_seen.size() > 256) return false;
+    for (const llvm::BasicBlock* succ : llvm::successors(cur_bb)) {
+      if (bb_seen.insert(succ).second) bb_wl.push_back(succ);
+    }
+  }
+
+  for (const llvm::Value* inc : uniq_inc) {
+    llvm::SmallPtrSet<const llvm::Value*, 32> seen;
+    llvm::SmallVector<const llvm::Value*, 16> wl{inc};
+    while (!wl.empty()) {
+      const llvm::Value* cur = wl.pop_back_val();
+      if (cur == &phi) return false;
+      if (!seen.insert(cur).second) continue;
+      if (seen.size() > 256) return false;
+      if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
+        for (const llvm::Use& u : inst->operands()) {
+          if (llvm::isa<llvm::Instruction>(u.get())) wl.push_back(u.get());
+        }
+      }
+    }
+  }
+
+  if (out_uniq_inc) {
+    out_uniq_inc->assign(uniq_inc.begin(), uniq_inc.end());
+  }
+  return true;
 }
 
 ConeOfInfluenceBuilder::ConeOfInfluenceBuilder(smt::Context& ctx, const llvm::Function& F, Arch arch,
@@ -190,6 +339,187 @@ std::optional<smt::Expr> ConeOfInfluenceBuilder::try_resolve_guarded_const_load(
   return tbl_val.simplify();
 }
 
+std::optional<smt::Expr> ConeOfInfluenceBuilder::try_eval_acyclic_merge_phi(const llvm::PHINode* phi, unsigned v_bw,
+                                                                            int depth, bool& out_any_opaque) {
+  auto region = collect_acyclic_merge_region(*phi, DT_);
+  if (!region) return std::nullopt;
+
+  const llvm::BasicBlock* phi_bb = phi->getParent();
+  const size_t saved_inv_sz = phi_invariants_.size();
+  auto saved_constrained = constrained_phis_;
+  auto saved_memo = cone_memo_;
+  const bool saved_track = track_ub_;
+  const bool saved_poison = saw_poison_;
+  const bool saved_depth = hit_depth_limit_;
+  const bool saved_undef = cone_sub_undef_;
+  const bool saved_opaque = cone_has_opaque_leaf_;
+
+  in_progress_phis_.insert(phi);
+
+  bool ok = true;
+  bool any_opaque = false;
+  llvm::SmallPtrSet<const llvm::BasicBlock*, 16> in_region(region->topo.begin(), region->topo.end());
+  std::unordered_map<const llvm::BasicBlock*, smt::Expr> path_to;
+  std::unordered_map<const llvm::BasicBlock*, smt::Expr> edge_to_phi;
+  path_to.emplace(region->idom_bb, ctx_.bool_val(true));
+
+  auto add_path = [&](std::unordered_map<const llvm::BasicBlock*, smt::Expr>& dst, const llvm::BasicBlock* key,
+                      const smt::Expr& cond) {
+    auto it = dst.find(key);
+    if (it == dst.end()) {
+      dst.emplace(key, cond);
+    } else {
+      it->second = (it->second || cond).simplify();
+    }
+  };
+
+  for (const llvm::BasicBlock* u : region->topo) {
+    if (deadline_expired()) {
+      timed_out_ = true;
+      ok = false;
+      break;
+    }
+    auto pit = path_to.find(u);
+    if (pit == path_to.end()) continue;
+    const smt::Expr p_u = pit->second.simplify();
+    if (p_u.is_false()) continue;
+
+    const auto* br = llvm::cast<llvm::BranchInst>(u->getTerminator());
+    if (!br->isConditional() || br->getSuccessor(0) == br->getSuccessor(1)) {
+      const llvm::BasicBlock* succ = br->getSuccessor(0);
+      if (succ == phi_bb) {
+        add_path(edge_to_phi, u, p_u);
+      } else if (in_region.contains(succ)) {
+        add_path(path_to, succ, p_u);
+      }
+      continue;
+    }
+
+    cone_ub_ = ctx_.bool_val(false);
+    track_ub_ = true;
+    saw_poison_ = false;
+    hit_depth_limit_ = false;
+    cone_sub_undef_ = false;
+    cone_has_opaque_leaf_ = false;
+    smt::Expr c = eval_cone(br->getCondition(), depth + 1);
+    if (cone_has_opaque_leaf_) any_opaque = true;
+    const smt::Expr gub = cone_ub_.simplify();
+    bool ub_clean = gub.is_false();
+    if (!ub_clean && !timed_out_ && !saw_poison_ && !hit_depth_limit_ && !cone_sub_undef_ && c.bw() == 1) {
+      smt::Solver s_gub(ctx_, 50, smt::ModelMode::Disabled);
+      for (const auto& inv : phi_invariants_) {
+        s_gub.add(inv);
+      }
+      s_gub.add(p_u);
+      s_gub.add(gub);
+      ub_clean = (s_gub.check() == smt::Result::UNSAT);
+    }
+    if (timed_out_ || saw_poison_ || hit_depth_limit_ || cone_sub_undef_ || !ub_clean || c.bw() != 1) {
+      ok = false;
+      break;
+    }
+
+    const smt::Expr t_cond = (p_u && (c == ctx_.bv_val(1, 1))).simplify();
+    const smt::Expr f_cond = (p_u && (c == ctx_.bv_val(0, 1))).simplify();
+    const llvm::BasicBlock* t_bb = br->getSuccessor(0);
+    const llvm::BasicBlock* f_bb = br->getSuccessor(1);
+    if (t_bb == phi_bb) {
+      add_path(edge_to_phi, u, t_cond);
+    } else if (in_region.contains(t_bb)) {
+      add_path(path_to, t_bb, t_cond);
+    }
+    if (f_bb == phi_bb) {
+      add_path(edge_to_phi, u, f_cond);
+    } else if (in_region.contains(f_bb)) {
+      add_path(path_to, f_bb, f_cond);
+    }
+  }
+
+  struct LiveArm {
+    smt::Expr cond;
+    smt::Expr val;
+  };
+  std::vector<LiveArm> live_arms;
+  if (ok) {
+    live_arms.reserve(region->inc_edges.size());
+    for (const auto& [ibb, inc] : region->inc_edges) {
+      if (deadline_expired()) {
+        timed_out_ = true;
+        ok = false;
+        break;
+      }
+      auto eit = edge_to_phi.find(ibb);
+      if (eit == edge_to_phi.end()) continue;
+      const smt::Expr arm_cond = eit->second.simplify();
+      if (arm_cond.is_false()) continue;
+
+      cone_ub_ = ctx_.bool_val(false);
+      track_ub_ = true;
+      saw_poison_ = false;
+      hit_depth_limit_ = false;
+      cone_sub_undef_ = false;
+      cone_has_opaque_leaf_ = false;
+      smt::Expr ie = eval_cone(inc, depth + 1);
+      if (cone_has_opaque_leaf_) any_opaque = true;
+      const smt::Expr iub = cone_ub_.simplify();
+      bool ub_clean = iub.is_false();
+      if (!ub_clean && !timed_out_ && !saw_poison_ && !hit_depth_limit_ && !cone_sub_undef_ && ie.bw() == v_bw) {
+        smt::Solver s_iub(ctx_, 50, smt::ModelMode::Disabled);
+        for (const auto& inv : phi_invariants_) {
+          s_iub.add(inv);
+        }
+        s_iub.add(arm_cond);
+        s_iub.add(iub);
+        ub_clean = (s_iub.check() == smt::Result::UNSAT);
+      }
+      if (timed_out_ || saw_poison_ || hit_depth_limit_ || cone_sub_undef_ || !ub_clean || ie.bw() != v_bw) {
+        ok = false;
+        break;
+      }
+      live_arms.push_back(LiveArm{arm_cond, std::move(ie)});
+    }
+  }
+
+  in_progress_phis_.erase(phi);
+  cone_ub_ = ctx_.bool_val(false);
+  track_ub_ = saved_track;
+  saw_poison_ = saved_poison;
+  hit_depth_limit_ = saved_depth;
+  cone_sub_undef_ = saved_undef;
+  cone_has_opaque_leaf_ = saved_opaque;
+
+  if (!ok || live_arms.empty()) {
+    phi_invariants_.resize(saved_inv_sz);
+    constrained_phis_ = std::move(saved_constrained);
+    cone_memo_ = std::move(saved_memo);
+    return std::nullopt;
+  }
+
+  const bool phi_doms_site = (site_bb_ != nullptr) && DT_.dominates(phi_bb, site_bb_);
+  const bool use_last_as_else = !region->has_side_exit || phi_doms_site;
+  if (region->has_side_exit && phi_doms_site) {
+    smt::Expr any_arm = live_arms[0].cond;
+    for (size_t i = 1; i < live_arms.size(); ++i) {
+      any_arm = any_arm || live_arms[i].cond;
+    }
+    any_arm = any_arm.simplify();
+    if (!any_arm.is_true()) {
+      phi_invariants_.push_back(std::move(any_arm));
+    }
+  }
+  if (!use_last_as_else) {
+    any_opaque = true;
+  }
+
+  smt::Expr expr = use_last_as_else ? live_arms.back().val : get_leaf_bv(phi, v_bw);
+  const size_t n_cond = use_last_as_else ? (live_arms.size() - 1) : live_arms.size();
+  for (size_t i = n_cond; i-- > 0;) {
+    expr = smt::ite(live_arms[i].cond, live_arms[i].val, expr);
+  }
+  out_any_opaque = any_opaque;
+  return expr.simplify();
+}
+
 smt::Expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
   const bool prev_undef = cone_sub_undef_;
   const bool prev_opaque = cone_has_opaque_leaf_;
@@ -303,6 +633,18 @@ smt::Expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
     bool phi_defined_by_inv = false;
     if (phi->getType()->isIntegerTy() && v_bw <= 64 && phi->getNumIncomingValues() > 0 &&
         phi->getNumIncomingValues() <= 16 && constrained_phis_.insert(phi).second) {
+      if (depth < 24) {
+        bool any_opaque = false;
+        if (auto exact = try_eval_acyclic_merge_phi(phi, v_bw, depth, any_opaque)) {
+          if (any_opaque && !llvm::isGuaranteedNotToBeUndefOrPoison(phi, /*AC=*/nullptr, /*CtxI=*/nullptr, &DT_)) {
+            cone_has_opaque_leaf_ = true;
+          }
+          return finish(*exact, /*cache=*/true);
+        }
+        if (timed_out_) {
+          return finish(leaf, /*cache=*/false);
+        }
+      }
       constexpr size_t kMaxPhiConstSet = 16;
       auto add_unique = [](std::vector<llvm::APInt>& dst, const llvm::APInt& val) -> bool {
         for (const auto& existing : dst) {
@@ -481,65 +823,8 @@ smt::Expr ConeOfInfluenceBuilder::eval_cone(const llvm::Value* v, int depth) {
         // reachable from `phi`'s block, rejecting both reducible and irreducible loops), verify no
         // def-use cycle through any PHI reaches `phi` (including mutual recursion), and require
         // every unique incoming expression to evaluate cleanly without UB/poison/undef.
-        const llvm::BasicBlock* phi_bb = phi->getParent();
-        llvm::SmallPtrSet<const llvm::BasicBlock*, 16> inc_bbs;
         llvm::SmallVector<const llvm::Value*, 8> uniq_inc;
-        bool cfg_acyclic = true;
-        for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
-          const llvm::BasicBlock* ibb = phi->getIncomingBlock(i);
-          if (ibb == phi_bb) {
-            cfg_acyclic = false;
-            break;
-          }
-          inc_bbs.insert(ibb);
-          const llvm::Value* inc = phi->getIncomingValue(i);
-          if (std::find(uniq_inc.begin(), uniq_inc.end(), inc) == uniq_inc.end()) {
-            uniq_inc.push_back(inc);
-          }
-        }
-        if (cfg_acyclic) {
-          llvm::SmallPtrSet<const llvm::BasicBlock*, 32> bb_seen;
-          llvm::SmallVector<const llvm::BasicBlock*, 32> bb_wl;
-          for (const llvm::BasicBlock* succ : llvm::successors(phi_bb)) {
-            if (bb_seen.insert(succ).second) bb_wl.push_back(succ);
-          }
-          while (!bb_wl.empty() && cfg_acyclic) {
-            const llvm::BasicBlock* cur_bb = bb_wl.pop_back_val();
-            if (inc_bbs.contains(cur_bb)) {
-              cfg_acyclic = false;
-              break;
-            }
-            if (bb_seen.size() > 256) {
-              cfg_acyclic = false;
-              break;
-            }
-            for (const llvm::BasicBlock* succ : llvm::successors(cur_bb)) {
-              if (bb_seen.insert(succ).second) bb_wl.push_back(succ);
-            }
-          }
-        }
-        auto mentions_phi = [&](const llvm::Value* root) -> bool {
-          llvm::SmallPtrSet<const llvm::Value*, 32> seen;
-          llvm::SmallVector<const llvm::Value*, 16> wl{root};
-          while (!wl.empty()) {
-            const llvm::Value* cur = wl.pop_back_val();
-            if (cur == phi) return true;
-            if (!seen.insert(cur).second) continue;
-            if (seen.size() > 256) return true;
-            if (const auto* inst = llvm::dyn_cast<llvm::Instruction>(cur)) {
-              for (const llvm::Use& u : inst->operands()) {
-                if (llvm::isa<llvm::Instruction>(u.get())) wl.push_back(u.get());
-              }
-            }
-          }
-          return false;
-        };
-        bool acyclic = cfg_acyclic && !uniq_inc.empty() && uniq_inc.size() <= 8;
-        for (const llvm::Value* inc : uniq_inc) {
-          if (!acyclic) break;
-          if (mentions_phi(inc)) acyclic = false;
-        }
-        if (acyclic) {
+        if (is_cfg_acyclic_phi(*phi, &uniq_inc)) {
           const size_t saved_inv_sz = phi_invariants_.size();
           auto saved_constrained = constrained_phis_;
           auto saved_memo = cone_memo_;
@@ -741,6 +1026,7 @@ smt::Expr ConeOfInfluenceBuilder::collect_dominating_guards(const llvm::BasicBlo
     auto try_add_guard_expr = [&](const llvm::Value* cond_val, const std::function<smt::Expr(const smt::Expr&)>& mk) {
       const size_t saved_inv_sz = phi_invariants_.size();
       auto saved_constrained = constrained_phis_;
+      auto saved_memo = cone_memo_;
       const smt::Expr saved_cone_ub = cone_ub_;
       cone_ub_ = ctx_.bool_val(false);
       track_ub_ = true;
@@ -757,7 +1043,7 @@ smt::Expr ConeOfInfluenceBuilder::collect_dominating_guards(const llvm::BasicBlo
         phi_invariants_.erase(phi_invariants_.begin() + static_cast<std::ptrdiff_t>(saved_inv_sz),
                               phi_invariants_.end());
         constrained_phis_ = std::move(saved_constrained);
-        cone_memo_.clear();
+        cone_memo_ = std::move(saved_memo);
       }
     };
 
@@ -837,6 +1123,7 @@ ConeSliceResult ConeOfInfluenceBuilder::slice_value_at(const llvm::BasicBlock& s
   cone_ub_ = ctx_.bool_val(false);
   active_reach_ = ctx_.bool_val(true);
   deadline_ = deadline;
+  site_bb_ = &site_bb;
   resolve_guarded_const_loads_ = false;
   max_load_addrs_ = max_load_addrs;
   load_resolve_depth_ = 0;

@@ -4,6 +4,7 @@
 #include <karyo/x86_reg_layout.hpp>
 #include <karyo/smt_engine.hpp>
 
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Intrinsics.h>
@@ -206,10 +207,27 @@ struct ConeSliceResult {
   explicit ConeSliceResult(smt::Context& c) : value(c.bv_val(0, 1)), reach(c.bool_val(true)), ub(c.bool_val(false)) {}
 };
 
+struct AcyclicMergeRegion {
+  const llvm::BasicBlock* idom_bb = nullptr;
+  llvm::SmallVector<const llvm::BasicBlock*, 16> topo;
+  llvm::SmallVector<std::pair<const llvm::BasicBlock*, const llvm::Value*>, 8> inc_edges;
+  bool has_side_exit = false;
+};
+
+/// Collects a bounded (`<= 16` blocks, `<= 8` reachable incoming edges) acyclic `BranchInst`-only
+/// single-entry DAG from `phi`'s immediate dominator to `phi`'s block, rejecting cycles through
+/// `phi`'s block, backedges to `idom`, and internal loops.
+std::optional<AcyclicMergeRegion> collect_acyclic_merge_region(const llvm::PHINode& phi, const llvm::DominatorTree& DT);
+
+/// Returns true iff `phi` is CFG-acyclic (no incoming block is reachable from `phi`'s block within
+/// 256 blocks), has `1..8` unique incoming values, and has no def-use cycle reaching `phi`.
+bool is_cfg_acyclic_phi(const llvm::PHINode& phi, llvm::SmallVectorImpl<const llvm::Value*>* out_uniq_inc = nullptr);
+
 /// Shared sound backwards Cone-of-Influence (CoI) builder used by `find_opaque_predicates`,
 /// `find_branch_comparisons`, and `enumerate_indirect_targets`. Slices backwards from a target SSA
 /// value at `site_bb` without unrolling unrelated loops, collecting proven-UB-free dominating
-/// `BranchInst`/`SwitchInst` edge guards and inductively closed PHI constant-set invariants.
+/// `BranchInst`/`SwitchInst` edge guards, exact path-conditioned acyclic merge-PHI expressions,
+/// and inductively closed PHI constant-set invariants.
 class ConeOfInfluenceBuilder {
  public:
   ConeOfInfluenceBuilder(smt::Context& ctx, const llvm::Function& F, Arch arch, const llvm::DominatorTree& DT,
@@ -229,6 +247,8 @@ class ConeOfInfluenceBuilder {
   unsigned cone_type_bw(const llvm::Type* ty);
   bool deadline_expired() const;
   smt::Expr eval_cone(const llvm::Value* v, int depth);
+  std::optional<smt::Expr> try_eval_acyclic_merge_phi(const llvm::PHINode* phi, unsigned v_bw, int depth,
+                                                      bool& out_any_opaque);
   std::optional<smt::Expr> try_resolve_guarded_const_load(const llvm::LoadInst* li, unsigned v_bw, int depth);
   smt::Expr collect_dominating_guards(const llvm::BasicBlock& site_bb);
 
@@ -240,6 +260,7 @@ class ConeOfInfluenceBuilder {
   const ir::TargetWriteSummary& target_writes_;
   const OverlayMap* overlay_;
   uint32_t max_loop_iters_;
+  const llvm::BasicBlock* site_bb_ = nullptr;
 
   std::unordered_map<const llvm::Value*, smt::Expr> sym_leaves_;
   uint32_t next_sym_id_ = 0;
