@@ -52,7 +52,8 @@ struct BitOrigin {
 using BitVector64 = std::array<BitOrigin, 64>;
 
 /// Read-only bit-origin tracker across pure integer bit-movement ops (`ConstantInt`, `Trunc`,
-/// `ZExt`, `And`, `Or`, disjoint `Add`, constant `Shl`/`LShr`). Never mutates IR or creates PHIs.
+/// `ZExt`, `SExt`, `And`, `Or`, disjoint `Add`, constant `Shl`/`LShr`/`AShr`). Never mutates IR
+/// or creates PHIs.
 class BitOriginTracker {
  public:
   explicit BitOriginTracker(const llvm::DataLayout* dl = nullptr, const FreezeCache* frozen_cache = nullptr)

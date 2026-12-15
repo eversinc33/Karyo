@@ -6921,5 +6921,140 @@ entry:
     auto [folded_c, out_c] = verify_fold(ir_dead_hi_load);
     EXPECT_GE(folded_c, 1u) << out_c;
     EXPECT_EQ(out_c.find("load i16"), std::string::npos) << out_c;
+
+    // (d) `AShr` + `SExt` bit-origin and demanded-bits propagation:
+    //     `((sext (ashr i4 %s, 3) to i32) << 3) + select(%c, 8, 9)` only takes values `{0, 1, 8, 9}`,
+    //     so `& 65520` evaluates to 0 inside `analyze_lut_cone`, folding the LUT over `%y[0..3]`.
+    //     Also verify non-trivial negative sign-extension (`ashr i4 %s, 2`) preserves sign bits exactly.
+    const std::string ir_ashr_sext = R"(
+define i16 @lut_ashr_sext_zero_hi(i4 %s, i1 %c, i32 %y) {
+entry:
+  %a = ashr i4 %s, 3
+  %se = sext i4 %a to i32
+  %sh = shl i32 %se, 3
+  %sel = select i1 %c, i32 8, i32 9
+  %sum = add i32 %sh, %sel
+  %hi = and i32 %sum, 65520
+  %lo = and i32 %y, 15
+  %idx = or i32 %hi, %lo
+  %off = shl i32 %idx, 1
+  %off64 = zext i32 %off to i64
+  %va = add i64 %off64, 5368840192
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i16, ptr addrspace(1) %ptr, align 1
+  ret i16 %val
+}
+)";
+    auto [folded_d, out_d] = verify_fold(ir_ashr_sext);
+    EXPECT_EQ(folded_d, 1u) << out_d;
+    EXPECT_EQ(out_d.find("load i16"), std::string::npos) << out_d;
+
+    const std::string ir_ashr_sign = R"(
+define i16 @lut_ashr_preserves_sign(i4 %s) {
+entry:
+  %a = ashr i4 %s, 2
+  %se = sext i4 %a to i32
+  %nib = and i32 %se, 15
+  %off = shl i32 %nib, 1
+  %off64 = zext i32 %off to i64
+  %va = add i64 %off64, 5368840192
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i16, ptr addrspace(1) %ptr, align 1
+  ret i16 %val
+}
+)";
+    auto [folded_d2, out_d2] = verify_fold(ir_ashr_sign);
+    EXPECT_EQ(folded_d2, 1u) << out_d2;
+    EXPECT_EQ(out_d2.find("load i16"), std::string::npos) << out_d2;
+    EXPECT_EQ(out_d2.find("= ashr "), std::string::npos) << out_d2;
+    EXPECT_EQ(out_d2.find("= sext "), std::string::npos) << out_d2;
+
+    // (e) `compute_demanded_bits_by_users` through `SExtInst` and `AShr`:
+    //     - Non-synthesizable low nibble paired with clean high nibble `(i << 4) | sbox[i]` folds
+    //       under non-exact `ashr i8 %val, 4` (demanded mask `0xF0`) and under `sext` demanding
+    //       only the sign bit (`ashr (sext i8 %val to i16), 8`, demanded mask `0x80`),
+    //     - Refuses under `ashr exact i8 %val, 4` (must demand all 8 bits to preserve poison),
+    //     - Refuses under `sext i64 %val to i128` (must conservatively demand all 64 bits).
+    constexpr uint64_t kBaseDem = 0x140023000ULL;
+    const std::array<uint8_t, 16> sbox_noise = {7, 6, 15, 5, 8, 12, 10, 9, 0, 14, 2, 13, 3, 11, 1, 4};
+    std::vector<uint8_t> tbl_dem(16, 0);
+    for (uint8_t i = 0; i < 16; ++i) {
+      tbl_dem[i] = static_cast<uint8_t>((i << 4u) | (sbox_noise[i] & 0x0Fu));
+    }
+    ov.add_region(kBaseDem, tbl_dem, karyo::MemoryMutability::Constant, "lut_dem_ashr_sext");
+
+    const std::string ir_dem_ashr = R"(
+define i8 @lut_demanded_ashr_hi(i64 %x) {
+entry:
+  %idx = and i64 %x, 15
+  %va = add i64 %idx, 5368852480
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i8, ptr addrspace(1) %ptr, align 1
+  %sh = ashr i8 %val, 4
+  ret i8 %sh
+}
+)";
+    auto [folded_dem_ashr, out_dem_ashr] = verify_fold(ir_dem_ashr);
+    EXPECT_EQ(folded_dem_ashr, 1u) << out_dem_ashr;
+    EXPECT_EQ(out_dem_ashr.find("load i8"), std::string::npos) << out_dem_ashr;
+
+    const std::string ir_dem_sext = R"(
+define i16 @lut_demanded_sext_sign(i64 %x) {
+entry:
+  %idx = and i64 %x, 15
+  %va = add i64 %idx, 5368852480
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i8, ptr addrspace(1) %ptr, align 1
+  %se = sext i8 %val to i16
+  %hi = lshr i16 %se, 8
+  ret i16 %hi
+}
+)";
+    auto [folded_dem_sext, out_dem_sext] = verify_fold(ir_dem_sext);
+    EXPECT_EQ(folded_dem_sext, 1u) << out_dem_sext;
+    EXPECT_EQ(out_dem_sext.find("load i8"), std::string::npos) << out_dem_sext;
+
+    const std::string ir_dem_ashr_exact = R"(
+define i8 @lut_demanded_ashr_exact_refuses(i64 %x) {
+entry:
+  %idx = and i64 %x, 15
+  %va = add i64 %idx, 5368852480
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i8, ptr addrspace(1) %ptr, align 1
+  %sh = ashr exact i8 %val, 4
+  ret i8 %sh
+}
+)";
+    auto opt_exact = karyo::LiftedModule::from_ir(ir_dem_ashr_exact, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_exact, nullptr);
+    EXPECT_EQ(karyo::passes::fold_luts(opt_exact->module(), karyo::Arch::X86_64, &ov), 0u) << opt_exact->to_ir_string();
+
+    constexpr uint64_t kBaseDem64 = 0x140024000ULL;
+    std::vector<uint8_t> tbl_dem64(16 * 8, 0);
+    for (uint64_t i = 0; i < 16; ++i) {
+      const uint64_t w = ((i & 1u) << 63u) | static_cast<uint64_t>(sbox_noise[i]);
+      for (unsigned b = 0; b < 8; ++b) {
+        tbl_dem64[i * 8u + b] = static_cast<uint8_t>((w >> (b * 8u)) & 0xFFu);
+      }
+    }
+    ov.add_region(kBaseDem64, tbl_dem64, karyo::MemoryMutability::Constant, "lut_dem_sext128");
+
+    const std::string ir_dem_sext128 = R"(
+define i64 @lut_demanded_sext_i128_refuses(i64 %x) {
+entry:
+  %idx = and i64 %x, 15
+  %off = shl i64 %idx, 3
+  %va = add i64 %off, 5368856576
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i64, ptr addrspace(1) %ptr, align 1
+  %se = sext i64 %val to i128
+  %hi = lshr i128 %se, 64
+  %tr = trunc i128 %hi to i64
+  ret i64 %tr
+}
+)";
+    auto opt_i128 = karyo::LiftedModule::from_ir(ir_dem_sext128, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_i128, nullptr);
+    EXPECT_EQ(karyo::passes::fold_luts(opt_i128->module(), karyo::Arch::X86_64, &ov), 0u) << opt_i128->to_ir_string();
   }
 }

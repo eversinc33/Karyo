@@ -154,6 +154,18 @@ BitVector64 BitOriginTracker::compute(const llvm::Value* v, unsigned depth, bool
     return out;
   }
 
+  if (llvm::isa<llvm::SExtInst>(inst)) {
+    const llvm::Value* src_v = inst->getOperand(0);
+    if (!src_v->getType()->isIntegerTy()) return opaque(v);
+    const unsigned src_bw = src_v->getType()->getIntegerBitWidth();
+    if (src_bw == 0 || src_bw > 64) return opaque(v);
+    const BitVector64 src = of(src_v, depth + 1, &child_limited);
+    for (unsigned i = 0; i < full; ++i) {
+      out[i] = (i < src_bw) ? src[i] : src[src_bw - 1u];
+    }
+    return out;
+  }
+
   if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(inst)) {
     const auto iid = ii->getIntrinsicID();
     if (iid == llvm::Intrinsic::fshl || iid == llvm::Intrinsic::fshr) {
@@ -179,7 +191,7 @@ BitVector64 BitOriginTracker::compute(const llvm::Value* v, unsigned depth, bool
   if (!bo) return opaque(v);
 
   const unsigned opc = bo->getOpcode();
-  if (opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr) {
+  if (opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr || opc == llvm::Instruction::AShr) {
     const auto* amt_ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
     if (!amt_ci || amt_ci->getValue().uge(full)) return opaque(v);
     const unsigned amt = static_cast<unsigned>(amt_ci->getZExtValue());
@@ -187,8 +199,10 @@ BitVector64 BitOriginTracker::compute(const llvm::Value* v, unsigned depth, bool
     for (unsigned i = 0; i < full; ++i) {
       if (opc == llvm::Instruction::Shl) {
         out[i] = (i >= amt) ? src[i - amt] : BitOrigin{nullptr, 0};
-      } else {
+      } else if (opc == llvm::Instruction::LShr) {
         out[i] = (i + amt < full) ? src[i + amt] : BitOrigin{nullptr, 0};
+      } else {
+        out[i] = (i + amt < full) ? src[i + amt] : src[full - 1u];
       }
     }
     return out;
@@ -451,8 +465,8 @@ struct LutTable {
 std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch, const OverlayMap& overlay,
                                          const ir::TargetWriteSummary& target_writes, const llvm::DataLayout& dl,
                                          const llvm::DominatorTree& dt, BitOriginTracker& tracker,
-                                         FreezeCache& frozen_cache, uint32_t max_combos,
-                                         bool stop_at_multivar_binop = true, bool* out_stopped_at_multivar = nullptr) {
+                                         FreezeCache& frozen_cache, uint32_t max_combos, bool shallow_cut_mode = true,
+                                         bool* out_took_shallow_cut = nullptr) {
   constexpr unsigned kMaxConeDepth = 48;
   constexpr size_t kMaxConeNodes = 160;
   constexpr unsigned kMaxInnerLoads = 10;
@@ -963,8 +977,8 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
 
     // Determine whether `r.base` is a walkable expression whose full value was carried into `v`
     // (walk through so correlated inputs deduplicate), vs. a genuine leaf boundary (`i1` predicate,
-    // shifted high carry/borrow slice of arithmetic, multi-operand arithmetic/bitwise cut when
-    // `stop_at_multivar_binop` is active, or opaque non-arithmetic value).
+    // shifted high carry/borrow or multi-operand arithmetic/bitwise cut when `shallow_cut_mode` is
+    // active, or opaque non-arithmetic value).
     // Check inner-load reachability on `r.base` (not `v`), since `BitOriginTracker` already proved
     // all demanded bits of `v` depend exclusively on `r.base`.
     auto should_stop_at_slice = [&]() -> bool {
@@ -979,16 +993,15 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
             !llvm::isa<llvm::Constant>(rbo->getOperand(0)) && !llvm::isa<llvm::Constant>(rbo->getOperand(1));
         if (ropc == llvm::Instruction::And || ropc == llvm::Instruction::Or || ropc == llvm::Instruction::Xor) {
           if (r.base->getType()->isIntegerTy(1)) return true;
-          if (stop_at_multivar_binop && is_multivar) {
-            if (out_stopped_at_multivar) *out_stopped_at_multivar = true;
+          if (shallow_cut_mode && is_multivar) {
+            if (out_took_shallow_cut) *out_took_shallow_cut = true;
             return true;
           }
           return false;
         }
         if (ropc == llvm::Instruction::Add || ropc == llvm::Instruction::Sub || ropc == llvm::Instruction::Mul) {
-          if (r.src_lo > 0) return true;
-          if (stop_at_multivar_binop && is_multivar) {
-            if (out_stopped_at_multivar) *out_stopped_at_multivar = true;
+          if (shallow_cut_mode && (r.src_lo > 0 || is_multivar)) {
+            if (out_took_shallow_cut) *out_took_shallow_cut = true;
             return true;
           }
           return false;
@@ -1167,6 +1180,12 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
         if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); c1 && c1->getValue().ult(bw)) {
           const unsigned amt = static_cast<unsigned>(c1->getZExtValue());
           dem0 = (amt < 64) ? ((dem << amt) & full_mask) : 0;
+        }
+      } else if (opc == llvm::Instruction::AShr) {
+        if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); c1 && c1->getValue().ult(bw)) {
+          const unsigned amt = static_cast<unsigned>(c1->getZExtValue());
+          dem0 = (amt < 64) ? ((dem << amt) & full_mask) : 0;
+          if ((dem & ~low_mask(bw - amt)) != 0) dem0 |= (uint64_t{1} << (bw - 1u));
         }
       } else if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Mul) {
         const unsigned hi_bits = static_cast<unsigned>(std::bit_width(dem));
@@ -1596,6 +1615,11 @@ uint64_t compute_demanded_bits_by_users(const llvm::Value* v, unsigned depth = 0
     if (const auto* zext = llvm::dyn_cast<llvm::ZExtInst>(u)) {
       if (zext->hasNonNeg()) return full;
       union_dem |= compute_demanded_bits_by_users(zext, depth + 1) & full;
+    } else if (const auto* sext = llvm::dyn_cast<llvm::SExtInst>(u)) {
+      if (sext->getType()->getIntegerBitWidth() > 64) return full;
+      const uint64_t udem = compute_demanded_bits_by_users(sext, depth + 1);
+      union_dem |= udem & full;
+      if ((udem & ~full) != 0) union_dem |= (uint64_t{1} << (bw - 1u));
     } else if (const auto* tr = llvm::dyn_cast<llvm::TruncInst>(u)) {
       if (ir::has_cast_poison_flags(*tr)) return full;
       const unsigned dbw = tr->getType()->getIntegerBitWidth();
@@ -1639,6 +1663,17 @@ uint64_t compute_demanded_bits_by_users(const llvm::Value* v, unsigned depth = 0
           const unsigned amt = static_cast<unsigned>(ci->getZExtValue());
           const uint64_t udem = compute_demanded_bits_by_users(bo, depth + 1);
           union_dem |= ((amt < 64) ? (udem << amt) : 0) & full;
+        } else {
+          return full;
+        }
+      } else if (opc == llvm::Instruction::AShr && bo->getOperand(0) == v) {
+        if (const auto* pe = llvm::dyn_cast<llvm::PossiblyExactOperator>(bo); pe && pe->isExact()) return full;
+        if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); ci && ci->getValue().ult(bw)) {
+          const unsigned amt = static_cast<unsigned>(ci->getZExtValue());
+          const uint64_t udem = compute_demanded_bits_by_users(bo, depth + 1);
+          uint64_t d = ((amt < 64) ? (udem << amt) : 0) & full;
+          if ((udem & ~low_mask(bw - amt)) != 0) d |= (uint64_t{1} << (bw - 1u));
+          union_dem |= d;
         } else {
           return full;
         }
@@ -1775,12 +1810,13 @@ uint32_t fold_const_known_bit_users(llvm::LoadInst* li, BitOriginTracker& tracke
     if (cur->use_empty() || !cur->getType()->isIntegerTy()) continue;
     const unsigned bw = cur->getType()->getIntegerBitWidth();
     if (bw == 0 || bw > 64) continue;
-    const bool is_bit_op = llvm::isa<llvm::ZExtInst>(cur) || llvm::isa<llvm::TruncInst>(cur) ||
-                           llvm::isa<llvm::FreezeInst>(cur) ||
-                           (llvm::isa<llvm::BinaryOperator>(cur) &&
-                            (cur->getOpcode() == llvm::Instruction::And || cur->getOpcode() == llvm::Instruction::Or ||
-                             cur->getOpcode() == llvm::Instruction::Xor || cur->getOpcode() == llvm::Instruction::Shl ||
-                             cur->getOpcode() == llvm::Instruction::LShr));
+    const bool is_bit_op =
+        llvm::isa<llvm::ZExtInst>(cur) || llvm::isa<llvm::SExtInst>(cur) || llvm::isa<llvm::TruncInst>(cur) ||
+        llvm::isa<llvm::FreezeInst>(cur) ||
+        (llvm::isa<llvm::BinaryOperator>(cur) &&
+         (cur->getOpcode() == llvm::Instruction::And || cur->getOpcode() == llvm::Instruction::Or ||
+          cur->getOpcode() == llvm::Instruction::Xor || cur->getOpcode() == llvm::Instruction::Shl ||
+          cur->getOpcode() == llvm::Instruction::LShr || cur->getOpcode() == llvm::Instruction::AShr));
     if (!is_bit_op) continue;
     const BitVector64 bv = tracker.of(cur);
     uint64_t cval = 0;
@@ -1880,23 +1916,23 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
         }
 
         // Analyze `root` as a single bounded LUT cone using hierarchical cut-based synthesis:
-        // try a minimal-fanin shallow cut (treating multi-operand non-load interior ops as atomic
-        // slice leaves) first, and fall back to deep expansion only when shallow synthesis fails
-        // and at least one multi-operand cut was taken.
+        // try a minimal-fanin shallow cut (treating non-load arithmetic and multi-operand bitwise
+        // interior ops as atomic slice leaves) first, and fall back to deep expansion only when
+        // shallow synthesis fails and at least one shallow cut was taken.
         auto try_synthesize_root = [&](llvm::Instruction* root, llvm::IRBuilder<>& B, uint64_t dem_mask,
                                        std::optional<LutTable>& out_best) -> llvm::Value* {
-          bool stopped_at_multivar = false;
+          bool took_shallow_cut = false;
           auto tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
-                                      /*stop_at_multivar_binop=*/true, &stopped_at_multivar);
+                                      /*shallow_cut_mode=*/true, &took_shallow_cut);
           if (tbl) {
             if (llvm::Value* rep = synthesize_lut(*tbl, B, dt, frozen_cache, dem_mask)) {
               return rep;
             }
           }
-          if (stopped_at_multivar) {
+          if (took_shallow_cut) {
             auto deep_tbl =
                 analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
-                                 /*stop_at_multivar_binop=*/false, nullptr);
+                                 /*shallow_cut_mode=*/false, nullptr);
             if (deep_tbl) {
               if (llvm::Value* rep = synthesize_lut(*deep_tbl, B, dt, frozen_cache, dem_mask)) {
                 return rep;
@@ -1987,8 +2023,8 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
                   (llvm::isa<llvm::BinaryOperator>(cur) &&
                    (cur->getOpcode() == llvm::Instruction::And || cur->getOpcode() == llvm::Instruction::Or ||
                     cur->getOpcode() == llvm::Instruction::Xor || cur->getOpcode() == llvm::Instruction::Shl ||
-                    cur->getOpcode() == llvm::Instruction::LShr || cur->getOpcode() == llvm::Instruction::Add ||
-                    cur->getOpcode() == llvm::Instruction::Sub)) ||
+                    cur->getOpcode() == llvm::Instruction::LShr || cur->getOpcode() == llvm::Instruction::AShr ||
+                    cur->getOpcode() == llvm::Instruction::Add || cur->getOpcode() == llvm::Instruction::Sub)) ||
                   (llvm::isa<llvm::IntrinsicInst>(cur) &&
                    (llvm::cast<llvm::IntrinsicInst>(cur)->getIntrinsicID() == llvm::Intrinsic::fshl ||
                     llvm::cast<llvm::IntrinsicInst>(cur)->getIntrinsicID() == llvm::Intrinsic::fshr));
