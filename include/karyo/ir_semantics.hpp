@@ -8,6 +8,7 @@
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/InstrTypes.h>
+#include <llvm/Support/KnownBits.h>
 
 #include <cstdint>
 #include <optional>
@@ -58,6 +59,24 @@ std::optional<llvm::APInt> eval_cast_inst(const llvm::CastInst& ci, const llvm::
 
 /// Evaluates an integer comparison predicate on equal-width `APInt` operands.
 bool eval_icmp_op(llvm::CmpInst::Predicate pred, const llvm::APInt& a, const llvm::APInt& b);
+
+/// Evaluates abstract `KnownBits` for an integer `BinaryOperator` on equal-width operands, setting
+/// `out_may_be_poison = true` whenever poison flags (`nuw`, `nsw`, `exact`, `disjoint`) or
+/// shift/division UB conditions cannot be ruled out from `(lhs, rhs)`. Never assumes unverified
+/// poison flags when computing bits; returns all-unknown bits if the op is provably always poison/UB.
+llvm::KnownBits eval_binary_known_bits(const llvm::BinaryOperator& bo, const llvm::KnownBits& lhs,
+                                       const llvm::KnownBits& rhs, bool& out_may_be_poison);
+
+/// Evaluates abstract `KnownBits` for an integer `CastInst` (`ZExt`, `SExt`, `Trunc`, `BitCast`),
+/// setting `out_may_be_poison = true` whenever cast poison flags (`nneg`, `nuw`, `nsw`) cannot be
+/// ruled out from `src`. Returns `std::nullopt` for unsupported casts or width mismatches.
+std::optional<llvm::KnownBits> eval_cast_known_bits(const llvm::CastInst& ci, const llvm::KnownBits& src,
+                                                    unsigned dst_bits, bool& out_may_be_poison);
+
+/// Evaluates an integer `ICmp` predicate over equal-width `KnownBits`, returning the unique boolean
+/// result when provably constant across all concrete values matching `(lhs, rhs)`.
+std::optional<bool> eval_icmp_known_bits(llvm::CmpInst::Predicate pred, const llvm::KnownBits& lhs,
+                                         const llvm::KnownBits& rhs);
 
 /// Evaluates `ExtractValueInst` over `{u,s}{add,sub,mul}.with.overflow` intrinsics.
 std::optional<llvm::APInt> eval_overflow_extract(const llvm::ExtractValueInst& ev, const llvm::APInt& a,

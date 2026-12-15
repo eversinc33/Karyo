@@ -359,11 +359,12 @@ struct ConcolicPostOptSpec {
   std::string pipeline;
   /// Runs Trail of Bits CoBRA MBA simplification during Round 2 optimization.
   bool run_cobra_mba = false;
-  /// Runs `FoldLutsPass` (`fold_luts`) + lightweight cleanup before Round-1 `instcombine`
-  /// (store-preserving), before Round-2 `gvn`, and once after Round-3 scalar `default<O3>` (when
+  /// Defers `instcombine` (using `instsimplify` in Round 1) until after arena unanchoring,
+  /// stack forwarding, dead-store elimination, and a pre-GVN `FoldLutsPass` (`fold_luts`) loop,
+  /// then runs `fold_luts` once more after Round-3 scalar `default<O3>` (when
   /// `level == ConcolicOptLevel::Full`), preventing `instcombine` PHI-load sinking and GVN PRE
-  /// `phi ptr addrspace(1)` from obscuring constant-overlay LUT cones while also folding
-  /// GVN/O3-exposed LUTs.
+  /// `phi ptr addrspace(1)` from obscuring constant-overlay LUT cones while avoiding scanning
+  /// unforwarded dead stack loads.
   bool fold_luts_before_gvn = false;
   /// Anchor arena allocas across Round-1 SROA and re-home dynamic arena-derived `addrspace(1)`
   /// accesses (e.g. `rep stosb` or indexed stack buffers) onto their arena allocas.

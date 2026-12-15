@@ -7745,3 +7745,410 @@ entry:
     EXPECT_EQ(karyo::passes::fold_luts(mod_sc->module(), karyo::Arch::X86_64, nullptr), 0u) << mod_sc->to_ir_string();
   }
 }
+
+TEST(Phase2PassesTest, TargetWriteSummaryExemptsLocalKeepArena) {
+  karyo::OverlayMap ov;
+  ov.add_region(0x140003000ULL, {0x2A, 0, 0, 0, 0, 0, 0, 0}, karyo::MemoryMutability::Constant, "rodata");
+
+  // Local alloca passed to `@__karyo_keep_arena` cannot alias `addrspace(1)` constant overlay loads.
+  {
+    const std::string ir = R"(
+declare void @__karyo_keep_arena(ptr)
+
+define i64 @keep_local_alloca() {
+entry:
+  %arena = alloca [64 x i8], align 8
+  call void @__karyo_keep_arena(ptr %arena)
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov), 1u) << lm->to_ir_string();
+    EXPECT_NE(lm->to_ir_string().find("ret i64 42"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // Fail closed when `@__karyo_keep_arena` receives an `addrspacecast` from `addrspace(1)`.
+  {
+    const std::string ir = R"(
+declare void @__karyo_keep_arena(ptr)
+
+define i64 @keep_casted_target_ptr() {
+entry:
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %castp = addrspacecast ptr addrspace(1) %gp to ptr
+  call void @__karyo_keep_arena(ptr %castp)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov), 0u) << lm->to_ir_string();
+  }
+
+  // Fail closed when `@__karyo_keep_arena` receives an `addrspace(1)` alloca cast to `ptr`.
+  {
+    const std::string ir = R"(
+declare void @__karyo_keep_arena(ptr)
+
+define i64 @keep_target_as_alloca() {
+entry:
+  %a = alloca [8 x i8], align 8, addrspace(1)
+  %castp = addrspacecast ptr addrspace(1) %a to ptr
+  call void @__karyo_keep_arena(ptr %castp)
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov), 0u) << lm->to_ir_string();
+  }
+
+  // Fail closed when `@__karyo_keep_arena` receives an arbitrary non-alloca `ptr` argument.
+  {
+    const std::string ir = R"(
+declare void @__karyo_keep_arena(ptr)
+
+define i64 @keep_unknown_ptr(ptr %p) {
+entry:
+  call void @__karyo_keep_arena(ptr %p)
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov), 0u) << lm->to_ir_string();
+  }
+}
+
+TEST(Phase2PassTest, FoldLutsThroughUnfoldedLoadsPreservesMultivarLeaf) {
+  constexpr karyo::VA kT1Base = 0x140060000ULL;
+  constexpr karyo::VA kT2Base = 0x140061000ULL;
+
+  // Non-linear 4-bit permutation so stage-1 `T1[nib(c)]` cannot fold on its own and lands in `unfolded_tables`.
+  const uint8_t perm[16] = {3, 14, 7, 0, 12, 9, 2, 15, 5, 10, 1, 8, 13, 6, 11, 4};
+  std::vector<uint8_t> t1(perm, perm + 16);
+  std::vector<uint8_t> t2(256, 0);
+  for (uint32_t x = 0; x < 16; ++x) {
+    for (uint32_t y = 0; y < 16; ++y) {
+      // Stage 2 inverts `perm[x]` and computes `(15 - x) + y`: linear in `(x, y)` with no mod-16 wrap.
+      // Expanding `y = nib(a + b)` into `(nib(a), nib(b))` would turn `y` into `(nib(a) + nib(b)) & 15`,
+      // breaking linearity; `CutMode::ThroughUnfoldedLoads` walks through `T1` while keeping `a + b` atomic.
+      t2[(static_cast<uint32_t>(perm[x]) << 4) | y] = static_cast<uint8_t>((15u - x) + y);
+    }
+  }
+
+  karyo::OverlayMap ov;
+  ov.add_region(kT1Base, t1, karyo::MemoryMutability::Constant, "t1_perm");
+  ov.add_region(kT2Base, t2, karyo::MemoryMutability::Constant, "t2_combine");
+
+  const std::string ir = R"(
+define i8 @two_stage_perm_with_multivar(i64 noundef %a, i64 noundef %b, i64 noundef %c) {
+entry:
+  %v3 = add i64 %a, %b
+  %nc = and i64 %c, 15
+  %p1_addr = add i64 5369102336, %nc
+  %p1 = inttoptr i64 %p1_addr to ptr addrspace(1)
+  %s1 = load i8, ptr addrspace(1) %p1, align 1
+  %s1z = zext i8 %s1 to i64
+  %s1sh = shl i64 %s1z, 4
+  %nv3 = and i64 %v3, 15
+  %idx2 = or i64 %s1sh, %nv3
+  %p2_addr = add i64 5369106432, %idx2
+  %p2 = inttoptr i64 %p2_addr to ptr addrspace(1)
+  %res = load i8, ptr addrspace(1) %p2, align 1
+  ret i8 %res
+}
+)";
+  auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(orig, nullptr);
+  ASSERT_NE(opt, nullptr);
+
+  const uint32_t folded = karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, &ov);
+  EXPECT_GE(folded, 1u) << opt->to_ir_string();
+  std::string err;
+  ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+  const std::string out_ir = opt->to_ir_string();
+  EXPECT_EQ(out_ir.find("load i8, ptr addrspace(1)"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("%v3 = add i64 %a, %b"), std::string::npos) << out_ir;
+
+  karyo::EquivOptions eq_opts;
+  eq_opts.overlay = &ov;
+  eq_opts.timeout_ms = 10000;
+  const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+  EXPECT_TRUE(eq.equivalent) << eq.reason << "\n" << out_ir;
+}
+
+TEST(Phase2PassesTest, FiniteSetPropKnownBitsAndNonPoisonFreeze) {
+  // 1. Deep (>6-PHI) bounded EFLAGS-style bitfield: `add nuw nsw` and `or disjoint` over disjoint
+  //    masked bits preserve known zeros and prove non-poison across unbounded PHI depth, folding
+  //    downstream compares and soundly eliminating `freeze`.
+  {
+    const std::string ir = R"(
+define i1 @deep_eflags_phi(i1 noundef %b0, i1 noundef %b1, i1 noundef %b2, i1 noundef %b3,
+                           i1 noundef %b4, i1 noundef %b5, i1 noundef %b6, i1 noundef %b7,
+                           i64 noundef %x) {
+entry:
+  %f0 = zext i1 %b0 to i64
+  %f6 = shl nuw nsw i64 %f0, 6
+  %m0 = and i64 %x, 1
+  %init = add nuw nsw i64 %f6, %m0
+  br i1 %b0, label %t0, label %m_0
+t0:
+  %v0 = or disjoint i64 %init, 128
+  br label %m_0
+m_0:
+  %p0 = phi i64 [ %init, %entry ], [ %v0, %t0 ]
+  br i1 %b1, label %t1, label %m_1
+t1:
+  %v1 = or disjoint i64 %p0, 256
+  br label %m_1
+m_1:
+  %p1 = phi i64 [ %p0, %m_0 ], [ %v1, %t1 ]
+  br i1 %b2, label %t2, label %m_2
+t2:
+  %v2 = or disjoint i64 %p1, 512
+  br label %m_2
+m_2:
+  %p2 = phi i64 [ %p1, %m_1 ], [ %v2, %t2 ]
+  br i1 %b3, label %t3, label %m_3
+t3:
+  %v3 = or disjoint i64 %p2, 1024
+  br label %m_3
+m_3:
+  %p3 = phi i64 [ %p2, %m_2 ], [ %v3, %t3 ]
+  br i1 %b4, label %t4, label %m_4
+t4:
+  %v4 = or disjoint i64 %p3, 2048
+  br label %m_4
+m_4:
+  %p4 = phi i64 [ %p3, %m_3 ], [ %v4, %t4 ]
+  br i1 %b5, label %t5, label %m_5
+t5:
+  %v5 = or disjoint i64 %p4, 4096
+  br label %m_5
+m_5:
+  %p5 = phi i64 [ %p4, %m_4 ], [ %v5, %t5 ]
+  br i1 %b6, label %t6, label %m_6
+t6:
+  %v6 = or disjoint i64 %p5, 8192
+  br label %m_6
+m_6:
+  %p6 = phi i64 [ %p5, %m_5 ], [ %v6, %t6 ]
+  br i1 %b7, label %t7, label %m_7
+t7:
+  %v7 = or disjoint i64 %p6, 16384
+  br label %m_7
+m_7:
+  %p7 = phi i64 [ %p6, %m_6 ], [ %v7, %t7 ]
+  %fr = freeze i64 %p7
+  %masked = and i64 %fr, 14
+  %cmp = icmp eq i64 %masked, 14
+  ret i1 %cmp
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_GE(karyo::passes::propagate_finite_sets(opt->module()), 2u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    const std::string out = opt->to_ir_string();
+    EXPECT_EQ(out.find("freeze i64"), std::string::npos) << out;
+    EXPECT_NE(out.find("ret i1 false"), std::string::npos) << out;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+
+  // 2. Unbounded loop PHI `p = phi [0, entry], [p + 4, loop]`:
+  //    - Without `nuw`: converges to `(p & 3) == 0`, non-poison -> eliminates `freeze` AND folds `icmp`.
+  //    - With `nuw`: `p + 4` can eventually wrap -> preserves `freeze`, still folds non-frozen `icmp`.
+  {
+    const std::string ir_wrap = R"(
+define i1 @loop_align_nowrap_free(i64 noundef %n) {
+entry:
+  br label %loop
+loop:
+  %p = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %i = phi i64 [ 0, %entry ], [ %inc, %loop ]
+  %next = add i64 %p, 4
+  %inc = add i64 %i, 1
+  %cont = icmp ult i64 %inc, %n
+  br i1 %cont, label %loop, label %exit
+exit:
+  %fr = freeze i64 %p
+  %low = and i64 %fr, 3
+  %bad = icmp eq i64 %low, 2
+  ret i1 %bad
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_wrap, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_GE(karyo::passes::propagate_finite_sets(mod->module()), 2u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    const std::string out = mod->to_ir_string();
+    EXPECT_EQ(out.find("freeze i64"), std::string::npos) << out;
+    EXPECT_NE(out.find("ret i1 false"), std::string::npos) << out;
+  }
+
+  {
+    const std::string ir_nuw_loop = R"(
+define i64 @loop_align_nuw(i64 noundef %n) {
+entry:
+  br label %loop
+loop:
+  %p = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %i = phi i64 [ 0, %entry ], [ %inc, %loop ]
+  %next = add nuw i64 %p, 4
+  %inc = add i64 %i, 1
+  %cont = icmp ult i64 %inc, %n
+  br i1 %cont, label %loop, label %exit
+exit:
+  %fr = freeze i64 %p
+  %low = and i64 %p, 3
+  %bad = icmp eq i64 %low, 2
+  %z = zext i1 %bad to i64
+  %res = add i64 %fr, %z
+  ret i64 %res
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir_nuw_loop, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_GE(karyo::passes::propagate_finite_sets(mod->module()), 1u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    const std::string out = mod->to_ir_string();
+    EXPECT_NE(out.find("freeze i64 %p"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i64 %fr, 0"), std::string::npos) << out;
+  }
+}
+
+TEST(Phase2PassesTest, FiniteSetPropKnownBitsPoisonSoundness) {
+  // Every poison-generating flag or UB condition that cannot be ruled out from `KnownBits`
+  // must keep `may_be_undef_or_poison = true` and preserve its `freeze` barrier.
+  {
+    const std::string ir = R"(
+define i8 @all_poison_barriers(i8 noundef %x, i8 noundef %y, i32 noundef %w, i32 %maybe_p, ptr %ptr) {
+entry:
+  %a1 = add nuw i8 %x, 1
+  %f1 = freeze i8 %a1
+
+  %xm127 = and i8 %x, 127
+  %a2 = add nsw i8 %xm127, 1
+  %f2 = freeze i8 %a2
+
+  %xm15 = and i8 %x, 15
+  %a3 = sub nuw i8 %xm15, 1
+  %f3 = freeze i8 %a3
+
+  %a4 = mul nuw i8 %xm15, 20
+  %f4 = freeze i8 %a4
+
+  %xm3 = and i8 %x, 3
+  %ym2 = and i8 %y, 2
+  %a5 = or disjoint i8 %xm3, %ym2
+  %f5 = freeze i8 %a5
+
+  %a6 = zext nneg i8 %x to i32
+  %f6 = freeze i32 %a6
+  %f6t = trunc i32 %f6 to i8
+
+  %w256 = and i32 %w, 256
+  %a7 = trunc nuw i32 %w256 to i8
+  %f7 = freeze i8 %a7
+
+  %w128 = and i32 %w, 128
+  %a8 = trunc nsw i32 %w128 to i8
+  %f8 = freeze i8 %a8
+
+  %a9 = shl i8 0, %xm15
+  %f9 = freeze i8 %a9
+
+  %a10 = shl i8 0, 8
+  %f10 = freeze i8 %a10
+
+  %xm64 = and i8 %x, 64
+  %a11 = shl nuw i8 %xm64, 2
+  %f11 = freeze i8 %a11
+
+  %xm6 = and i8 %x, 6
+  %a12 = lshr exact i8 %xm6, 2
+  %f12 = freeze i8 %a12
+
+  %a13 = and i32 %maybe_p, 0
+  %f13 = freeze i32 %a13
+  %f13t = trunc i32 %f13 to i8
+
+  %ld = load i8, ptr %ptr, align 1
+  %f14 = freeze i8 %ld
+
+  %a15 = udiv i8 %x, %xm3
+  %f15 = freeze i8 %a15
+
+  %ym2neg = or i8 %y, -2
+  %a16 = sdiv i8 %x, %ym2neg
+  %f16 = freeze i8 %a16
+
+  %r1 = xor i8 %f1, %f2
+  %r2 = xor i8 %r1, %f3
+  %r3 = xor i8 %r2, %f4
+  %r4 = xor i8 %r3, %f5
+  %r5 = xor i8 %r4, %f6t
+  %r6 = xor i8 %r5, %f7
+  %r7 = xor i8 %r6, %f8
+  %r8 = xor i8 %r7, %f9
+  %r9 = xor i8 %r8, %f10
+  %r10 = xor i8 %r9, %f11
+  %r11 = xor i8 %r10, %f12
+  %r12 = xor i8 %r11, %f13t
+  %r13 = xor i8 %r12, %f14
+  %r14 = xor i8 %r13, %f15
+  %r15 = xor i8 %r14, %f16
+  ret i8 %r15
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_EQ(karyo::passes::propagate_finite_sets(mod->module()), 0u) << mod->to_ir_string();
+    const std::string out = mod->to_ir_string();
+    for (int i = 1; i <= 16; ++i) {
+      EXPECT_NE(out.find("%f" + std::to_string(i) + " = freeze "), std::string::npos) << "f" << i << " dropped!\n"
+                                                                                      << out;
+    }
+  }
+
+  // Positive control on unmarked load: `freeze(load)` stays, while downstream `and(freeze(load), 4)`
+  // is provably non-poison so its outer `freeze` is eliminated and `icmp eq ..., 2` folds to `false`.
+  {
+    const std::string ir = R"(
+define i1 @frozen_load_masked(ptr %ptr) {
+entry:
+  %ld = load i16, ptr %ptr, align 2
+  %f_ld = freeze i16 %ld
+  %m = and i16 %f_ld, 4
+  %f_m = freeze i16 %m
+  %cmp = icmp eq i16 %f_m, 2
+  ret i1 %cmp
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    EXPECT_GE(karyo::passes::propagate_finite_sets(mod->module()), 2u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    const std::string out = mod->to_ir_string();
+    EXPECT_NE(out.find("%f_ld = freeze i16 %ld"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%f_m = freeze"), std::string::npos) << out;
+    EXPECT_NE(out.find("ret i1 false"), std::string::npos) << out;
+  }
+}

@@ -456,6 +456,12 @@ struct LutTable {
   std::vector<uint64_t> values;
 };
 
+enum class CutMode : uint8_t {
+  Shallow,               // Cut unfolded inner LUT loads and multi-var/select leaves.
+  ThroughUnfoldedLoads,  // Walk through unfolded inner LUT loads, still cutting multi-var/select leaves.
+  Deep,                  // Expand both unfolded inner LUT loads and multi-var/select leaves.
+};
+
 /// Compositional multi-load LUT cone analyzer.
 /// Walks backward from `root_inst` (a constant-overlay `addrspace(1)` `LoadInst` or an `ICmpInst`
 /// consuming one) through pure integer ops, `inttoptr`/`gep` address arithmetic, and inner
@@ -465,8 +471,9 @@ struct LutTable {
 std::optional<LutTable> analyze_lut_cone(
     llvm::Instruction* root_inst, Arch arch, const OverlayMap& overlay, const ir::TargetWriteSummary& target_writes,
     const llvm::DataLayout& dl, const llvm::DominatorTree& dt, BitOriginTracker& tracker, FreezeCache& frozen_cache,
-    uint32_t max_combos, bool shallow_cut_mode = true, bool expand_hi_slices = false,
-    bool* out_took_multivar_cut = nullptr, bool* out_took_hi_slice_cut = nullptr,
+    uint32_t max_combos, CutMode cut_mode = CutMode::Shallow, bool expand_hi_slices = false,
+    bool* out_took_unfolded_load_cut = nullptr, bool* out_took_multivar_cut = nullptr,
+    bool* out_took_hi_slice_cut = nullptr,
     const llvm::DenseMap<const llvm::LoadInst*, LutTable>* unfolded_tables = nullptr) {
   constexpr unsigned kMaxConeDepth = 48;
   constexpr size_t kMaxConeNodes = 160;
@@ -984,10 +991,12 @@ std::optional<LutTable> analyze_lut_cone(
 
     // Determine whether `r.base` is a walkable expression whose full value was carried into `v`
     // (walk through so correlated inputs deduplicate), vs. a genuine leaf boundary (`i1` predicate,
-    // shifted high carry/borrow or multi-operand arithmetic/bitwise cut when `shallow_cut_mode` is
+    // shifted high carry/borrow or multi-operand arithmetic/bitwise cut when `cut_multivar` is
     // active, or opaque non-arithmetic value).
     // Check inner-load reachability on `r.base` (not `v`), since `BitOriginTracker` already proved
     // all demanded bits of `v` depend exclusively on `r.base`.
+    const bool cut_unfolded_loads = (cut_mode == CutMode::Shallow);
+    const bool cut_multivar = (cut_mode != CutMode::Deep);
     auto should_stop_at_slice = [&]() -> bool {
       if (!sd.is_valid || sd.runs.size() != 1) return false;
       const RawSliceRun& r = sd.runs[0];
@@ -997,8 +1006,8 @@ std::optional<LutTable> analyze_lut_cone(
           base_load = llvm::dyn_cast<llvm::LoadInst>(fr->getOperand(0));
         }
       }
-      if (shallow_cut_mode && unfolded_tables && base_load && unfolded_tables->contains(base_load)) {
-        if (out_took_multivar_cut) *out_took_multivar_cut = true;
+      if (cut_unfolded_loads && unfolded_tables && base_load && unfolded_tables->contains(base_load)) {
+        if (out_took_unfolded_load_cut) *out_took_unfolded_load_cut = true;
         return true;
       }
       if (has_reachable_inner_load(has_reachable_inner_load, r.base, 0)) return false;
@@ -1022,7 +1031,7 @@ std::optional<LutTable> analyze_lut_cone(
             !llvm::isa<llvm::Constant>(rbo->getOperand(0)) && !llvm::isa<llvm::Constant>(rbo->getOperand(1));
         if (ropc == llvm::Instruction::And || ropc == llvm::Instruction::Or || ropc == llvm::Instruction::Xor) {
           if (r.base->getType()->isIntegerTy(1)) return true;
-          if (shallow_cut_mode && is_multivar) {
+          if (cut_multivar && is_multivar) {
             if (out_took_multivar_cut) *out_took_multivar_cut = true;
             return true;
           }
@@ -1036,8 +1045,8 @@ std::optional<LutTable> analyze_lut_cone(
             }
             return false;
           }
-          if (shallow_cut_mode && (is_multivar || ((ropc == llvm::Instruction::Add || ropc == llvm::Instruction::Sub) &&
-                                                   r.width < base_active_bits()))) {
+          if (cut_multivar && (is_multivar || ((ropc == llvm::Instruction::Add || ropc == llvm::Instruction::Sub) &&
+                                               r.width < base_active_bits()))) {
             if (out_took_multivar_cut) *out_took_multivar_cut = true;
             return true;
           }
@@ -1279,7 +1288,7 @@ std::optional<LutTable> analyze_lut_cone(
         (v != root_inst) && llvm::isa<llvm::SelectInst>(v) && has_reachable_inner_load(has_reachable_inner_load, v, 0);
     if (llvm::isa<llvm::SelectInst>(v) && !select_reaches_load) {
       const bool const_armed = is_const_armed_select_tree(is_const_armed_select_tree, v, 0);
-      if (shallow_cut_mode || const_armed) {
+      if (cut_multivar || const_armed) {
         bool is_const = false;
         const int sid = try_sparse_phi_select_leaf(&is_const);
         if (sid >= 0) {
@@ -1287,7 +1296,7 @@ std::optional<LutTable> analyze_lut_cone(
           return sid;
         }
       }
-      if (shallow_cut_mode && !const_armed) {
+      if (cut_multivar && !const_armed) {
         bool is_const = false;
         const int rid = try_range_leaf(16u, &is_const);
         if (rid >= 0) {
@@ -2057,26 +2066,42 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
         llvm::DenseMap<const llvm::LoadInst*, LutTable> unfolded_tables;
 
         // Analyze `root` as a single bounded LUT cone using hierarchical cut-based synthesis:
-        // try a minimal-fanin shallow cut first (preserving shifted carry/borrow slices and
-        // arithmetic/multi-operand ops as atomic leaves). Fall back to expanding cuts when
-        // shallow synthesis fails, and only expand shifted arithmetic high-slices (`r.src_lo > 0`)
-        // when shallow analysis itself failed to map the table (avoiding carry-chain disruption).
+        // 1. `CutMode::Shallow`: cut both unfolded inner LUT loads and multi-operand/select leaves
+        //    so earlier stages stay minimal-fanin and state-chain fusion sees direct producer loads.
+        // 2. `CutMode::ThroughUnfoldedLoads`: walk through unfolded permutation inner loads while
+        //    still preserving multi-operand word-level arithmetic (e.g. `add i64 %a, %b`) as atomic
+        //    slice leaves rather than splitting them into low-bit modulo wraparound.
+        // 3. `CutMode::Deep`: expand multi-operand/select leaves when correlations require it, and
+        //    only expand shifted arithmetic high-slices (`r.src_lo > 0`) when earlier tiers failed
+        //    to map any table.
         auto try_synthesize_root = [&](llvm::Instruction* root, llvm::IRBuilder<>& B, uint64_t dem_mask,
                                        std::optional<LutTable>& out_best) -> llvm::Value* {
+          bool took_unfolded_load_cut = false;
           bool took_multivar_cut = false;
           bool took_hi_slice_cut = false;
           auto tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
-                                      /*shallow_cut_mode=*/true, /*expand_hi_slices=*/false, &took_multivar_cut,
-                                      &took_hi_slice_cut, &unfolded_tables);
+                                      CutMode::Shallow, /*expand_hi_slices=*/false, &took_unfolded_load_cut,
+                                      &took_multivar_cut, &took_hi_slice_cut, &unfolded_tables);
           if (tbl) {
             if (llvm::Value* rep = synthesize_lut(*tbl, B, dt, frozen_cache, dem_mask)) {
               return rep;
             }
           }
+          if (took_unfolded_load_cut) {
+            auto mid_tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache,
+                                            max_combos, CutMode::ThroughUnfoldedLoads, /*expand_hi_slices=*/false,
+                                            nullptr, &took_multivar_cut, &took_hi_slice_cut, &unfolded_tables);
+            if (mid_tbl) {
+              if (llvm::Value* rep = synthesize_lut(*mid_tbl, B, dt, frozen_cache, dem_mask)) {
+                return rep;
+              }
+              if (!tbl) tbl = std::move(mid_tbl);
+            }
+          }
           if (took_multivar_cut) {
             auto deep_tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache,
-                                             max_combos, /*shallow_cut_mode=*/false, /*expand_hi_slices=*/false,
-                                             nullptr, &took_hi_slice_cut, &unfolded_tables);
+                                             max_combos, CutMode::Deep, /*expand_hi_slices=*/false, nullptr, nullptr,
+                                             &took_hi_slice_cut, &unfolded_tables);
             if (deep_tbl) {
               if (llvm::Value* rep = synthesize_lut(*deep_tbl, B, dt, frozen_cache, dem_mask)) {
                 return rep;
@@ -2085,9 +2110,9 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
             }
           }
           if (!tbl && took_hi_slice_cut) {
-            auto hi_tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache,
-                                           max_combos, /*shallow_cut_mode=*/false, /*expand_hi_slices=*/true, nullptr,
-                                           nullptr, &unfolded_tables);
+            auto hi_tbl =
+                analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
+                                 CutMode::Deep, /*expand_hi_slices=*/true, nullptr, nullptr, nullptr, &unfolded_tables);
             if (hi_tbl) {
               if (llvm::Value* rep = synthesize_lut(*hi_tbl, B, dt, frozen_cache, dem_mask)) {
                 return rep;

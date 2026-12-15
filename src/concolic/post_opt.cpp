@@ -122,33 +122,20 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
   promote_all_arenas(/*allow_create_new=*/true);
 
-  auto run_pre_gvn_lut_rounds = [&](bool allow_sroa_dse) {
-    // Fold constant-overlay LUT cones before InstCombine PHI-load sinking and GVN PRE (`phi ptr
-    // addrspace(1)`). Before arena anchoring (`allow_sroa_dse == false`), run strictly
-    // store-preserving passes (never `forward_alloca_loads`/`sroa`/`dse`) so unattached
-    // `addrspace(1)` writes aliasing an unanchored arena cannot be bypassed or dropped.
-    if (allow_sroa_dse) {
-      ctx_.lm.run_passes("function(sroa,early-cse,dse,adce,simplifycfg)", &ctx_.overlay);
-    } else {
-      ctx_.lm.run_passes("function(early-cse,adce,simplifycfg),partial_reg_cleanup", &ctx_.overlay);
-    }
+  auto run_pre_gvn_lut_rounds = [&]() {
+    // Fold constant-overlay LUT cones after arena unanchoring, stack forwarding, and dead-store
+    // elimination have stripped dead VM-stack loads, and strictly before `instcombine` PHI-load
+    // sinking or `gvn` PRE (`phi ptr addrspace(1)`).
+    ctx_.lm.run_passes("function(sroa,early-cse,instsimplify,dse,adce,simplifycfg)", &ctx_.overlay);
     passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
-    const char* iter_pipe = allow_sroa_dse ? "function(early-cse,dse,adce,simplifycfg),mba_simplify,branch_cond_prop,"
-                                             "finite_set_prop"
-                                           : "function(early-cse,adce,simplifycfg),mba_simplify,branch_cond_prop,"
-                                             "finite_set_prop";
+    constexpr const char* kIterPipe =
+        "function(early-cse,instsimplify,dse,adce,simplifycfg),mba_simplify,branch_cond_prop,finite_set_prop";
     for (int round = 0; round < 6; ++round) {
       if (passes::fold_luts(*mod_, ctx_.arch, &ctx_.overlay) == 0) break;
-      ctx_.lm.run_passes(iter_pipe, &ctx_.overlay);
+      ctx_.lm.run_passes(kIterPipe, &ctx_.overlay);
       passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
     }
   };
-
-  if (ctx_.opts.post_opt.fold_luts_before_gvn) {
-    // Run before `@karyo.keep_arena` anchoring (which would appear as an unknown write to
-    // `TargetWriteSummary`) and before Round-1 `instcombine` sinks diamond/switch LUT loads.
-    run_pre_gvn_lut_rounds(/*allow_sroa_dse=*/false);
-  }
 
   bool has_as1_mem = false;
   for (const auto& BB : *fn_) {
@@ -173,10 +160,18 @@ PostOptResult ConcolicPostOptimizer::run_full() {
     }
   }
 
-  // Round 1: Collapse straight-line handler blocks + SROA on unanchored arenas.
-  ctx_.lm.run_passes(
-      "simplifycfg,sroa,early-cse,partial_reg_cleanup,instcombine,mba_simplify,instcombine,simplifycfg,adce",
-      &ctx_.overlay);
+  // Round 1: Collapse straight-line handler blocks + SROA on unanchored register/local allocas.
+  // When `fold_luts_before_gvn` is enabled, substitute `instsimplify` for `instcombine` until the
+  // Round-2 pre-GVN LUT sweep finishes (so diamond/switch LUT loads are never sunk across PHIs
+  // before `fold_luts`, while avoiding running `fold_luts` before dead stack stores are stripped).
+  if (ctx_.opts.post_opt.fold_luts_before_gvn) {
+    ctx_.lm.run_passes("simplifycfg,sroa,early-cse,partial_reg_cleanup,mba_simplify,instsimplify,simplifycfg,adce",
+                       &ctx_.overlay);
+  } else {
+    ctx_.lm.run_passes(
+        "simplifycfg,sroa,early-cse,partial_reg_cleanup,instcombine,mba_simplify,instcombine,simplifycfg,adce",
+        &ctx_.overlay);
+  }
 
   // Promote newly-simplified constant and bounded `addrspace(1)` accesses into still-live arenas
   // BEFORE attaching provenance-based dynamic stack accesses.
@@ -219,7 +214,9 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   if (stk_dyn_used || stk_has_pti) {
     passes::forward_alloca_loads(*mod_);
     passes::eliminate_dead_alloca_stores(*mod_);
-    ctx_.lm.run_passes("function(instcombine,dce,adce)", &ctx_.overlay);
+    ctx_.lm.run_passes(
+        ctx_.opts.post_opt.fold_luts_before_gvn ? "function(instsimplify,dce,adce)" : "function(instcombine,dce,adce)",
+        &ctx_.overlay);
     partition_and_compact_stack_arena();
   }
 
@@ -239,9 +236,9 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   passes::forward_alloca_loads(*mod_);
   passes::eliminate_dead_alloca_stores(*mod_);
   if (ctx_.opts.post_opt.fold_luts_before_gvn) {
-    // Second pre-GVN pass after arena unanchoring & stack-provenance attachment catches LUTs that
-    // depended on promoted arena loads or were previously blocked by unattached stack stores.
-    run_pre_gvn_lut_rounds(/*allow_sroa_dse=*/true);
+    // Run the pre-GVN LUT sweep after arena unanchoring, stack forwarding, and dead-store
+    // elimination — and strictly before the first `instcombine` / `gvn` pass.
+    run_pre_gvn_lut_rounds();
   }
   std::string r2 =
       "sroa,early-cse,dse,adce,gvn,partial_reg_cleanup,instcombine,mba_simplify,branch_cond_prop,finite_set_prop,"

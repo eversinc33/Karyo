@@ -224,6 +224,238 @@ bool eval_icmp_op(llvm::CmpInst::Predicate pred, const llvm::APInt& a, const llv
   return llvm::ICmpInst::compare(a, b, pred);
 }
 
+llvm::KnownBits eval_binary_known_bits(const llvm::BinaryOperator& bo, const llvm::KnownBits& lhs,
+                                       const llvm::KnownBits& rhs, bool& out_may_be_poison) {
+  out_may_be_poison = false;
+  const unsigned bw = lhs.getBitWidth();
+  if (bw == 0 || rhs.getBitWidth() != bw || lhs.hasConflict() || rhs.hasConflict()) {
+    out_may_be_poison = true;
+    return llvm::KnownBits(bw > 0 ? bw : 1);
+  }
+
+  llvm::KnownBits kb(bw);
+  const unsigned opc = bo.getOpcode();
+  switch (opc) {
+    case llvm::Instruction::And:
+      kb = lhs & rhs;
+      break;
+    case llvm::Instruction::Or:
+      if (const auto* pdo = llvm::dyn_cast<llvm::PossiblyDisjointInst>(&bo); pdo && pdo->isDisjoint()) {
+        if (!llvm::KnownBits::haveNoCommonBitsSet(lhs, rhs)) out_may_be_poison = true;
+      }
+      kb = lhs | rhs;
+      break;
+    case llvm::Instruction::Xor:
+      kb = lhs ^ rhs;
+      break;
+    case llvm::Instruction::Add: {
+      if (bo.hasNoUnsignedWrap()) {
+        bool ov = false;
+        (void)lhs.getMaxValue().uadd_ov(rhs.getMaxValue(), ov);
+        if (ov) out_may_be_poison = true;
+      }
+      if (bo.hasNoSignedWrap()) {
+        bool ov_lo = false;
+        bool ov_hi = false;
+        (void)lhs.getSignedMinValue().sadd_ov(rhs.getSignedMinValue(), ov_lo);
+        (void)lhs.getSignedMaxValue().sadd_ov(rhs.getSignedMaxValue(), ov_hi);
+        if (ov_lo || ov_hi) out_may_be_poison = true;
+      }
+      kb = llvm::KnownBits::computeForAddSub(/*Add=*/true, /*NSW=*/false, /*NUW=*/false, lhs, rhs);
+      break;
+    }
+    case llvm::Instruction::Sub: {
+      if (bo.hasNoUnsignedWrap() && lhs.getMinValue().ult(rhs.getMaxValue())) {
+        out_may_be_poison = true;
+      }
+      if (bo.hasNoSignedWrap()) {
+        bool ov_lo = false;
+        bool ov_hi = false;
+        (void)lhs.getSignedMinValue().ssub_ov(rhs.getSignedMaxValue(), ov_lo);
+        (void)lhs.getSignedMaxValue().ssub_ov(rhs.getSignedMinValue(), ov_hi);
+        if (ov_lo || ov_hi) out_may_be_poison = true;
+      }
+      kb = llvm::KnownBits::computeForAddSub(/*Add=*/false, /*NSW=*/false, /*NUW=*/false, lhs, rhs);
+      break;
+    }
+    case llvm::Instruction::Mul: {
+      if (bo.hasNoUnsignedWrap()) {
+        bool ov = false;
+        (void)lhs.getMaxValue().umul_ov(rhs.getMaxValue(), ov);
+        if (ov) out_may_be_poison = true;
+      }
+      if (bo.hasNoSignedWrap()) {
+        const llvm::APInt a_lo = lhs.getSignedMinValue();
+        const llvm::APInt a_hi = lhs.getSignedMaxValue();
+        const llvm::APInt b_lo = rhs.getSignedMinValue();
+        const llvm::APInt b_hi = rhs.getSignedMaxValue();
+        bool ov0 = false;
+        bool ov1 = false;
+        bool ov2 = false;
+        bool ov3 = false;
+        (void)a_lo.smul_ov(b_lo, ov0);
+        (void)a_lo.smul_ov(b_hi, ov1);
+        (void)a_hi.smul_ov(b_lo, ov2);
+        (void)a_hi.smul_ov(b_hi, ov3);
+        if (ov0 || ov1 || ov2 || ov3) out_may_be_poison = true;
+      }
+      kb = llvm::KnownBits::mul(lhs, rhs);
+      break;
+    }
+    case llvm::Instruction::Shl:
+    case llvm::Instruction::LShr:
+    case llvm::Instruction::AShr: {
+      const llvm::APInt min_sh = rhs.getMinValue();
+      const llvm::APInt max_sh = rhs.getMaxValue();
+      if (min_sh.uge(bw)) {
+        out_may_be_poison = true;
+        return llvm::KnownBits(bw);
+      }
+      if (max_sh.uge(bw)) {
+        out_may_be_poison = true;
+      } else {
+        const unsigned max_amt = static_cast<unsigned>(max_sh.getZExtValue());
+        if (opc == llvm::Instruction::Shl) {
+          if (bo.hasNoUnsignedWrap() && lhs.countMinLeadingZeros() < max_amt) out_may_be_poison = true;
+          if (bo.hasNoSignedWrap() && lhs.countMinSignBits() <= max_amt) out_may_be_poison = true;
+        } else if (const auto* peo = llvm::dyn_cast<llvm::PossiblyExactOperator>(&bo); peo && peo->isExact()) {
+          if (lhs.countMinTrailingZeros() < max_amt) out_may_be_poison = true;
+        }
+      }
+      if (opc == llvm::Instruction::Shl) {
+        kb = llvm::KnownBits::shl(lhs, rhs, /*NUW=*/false, /*NSW=*/false, /*ShAmtNonZero=*/false);
+      } else if (opc == llvm::Instruction::LShr) {
+        kb = llvm::KnownBits::lshr(lhs, rhs, /*ShAmtNonZero=*/false, /*Exact=*/false);
+      } else {
+        kb = llvm::KnownBits::ashr(lhs, rhs, /*ShAmtNonZero=*/false, /*Exact=*/false);
+      }
+      break;
+    }
+    case llvm::Instruction::UDiv:
+    case llvm::Instruction::SDiv:
+    case llvm::Instruction::URem:
+    case llvm::Instruction::SRem: {
+      if (rhs.isZero()) {
+        out_may_be_poison = true;
+        return llvm::KnownBits(bw);
+      }
+      if (!rhs.isNonZero()) out_may_be_poison = true;
+      if (opc == llvm::Instruction::SDiv || opc == llvm::Instruction::SRem) {
+        if (lhs.isConstant() && lhs.getConstant().isMinSignedValue() && rhs.isAllOnes()) {
+          out_may_be_poison = true;
+          return llvm::KnownBits(bw);
+        }
+        if (lhs.getSignedMinValue().isMinSignedValue() && rhs.Zero.isZero()) {
+          out_may_be_poison = true;
+        }
+      }
+      if (const auto* peo = llvm::dyn_cast<llvm::PossiblyExactOperator>(&bo); peo && peo->isExact()) {
+        out_may_be_poison = true;
+      }
+      if (opc == llvm::Instruction::UDiv) {
+        kb = llvm::KnownBits::udiv(lhs, rhs, /*Exact=*/false);
+      } else if (opc == llvm::Instruction::SDiv) {
+        kb = llvm::KnownBits::sdiv(lhs, rhs, /*Exact=*/false);
+      } else if (opc == llvm::Instruction::URem) {
+        kb = llvm::KnownBits::urem(lhs, rhs);
+      } else {
+        kb = llvm::KnownBits::srem(lhs, rhs);
+      }
+      break;
+    }
+    default:
+      out_may_be_poison = true;
+      return llvm::KnownBits(bw);
+  }
+
+  if (kb.hasConflict()) {
+    out_may_be_poison = true;
+    kb.resetAll();
+  }
+  return kb;
+}
+
+std::optional<llvm::KnownBits> eval_cast_known_bits(const llvm::CastInst& ci, const llvm::KnownBits& src,
+                                                    unsigned dst_bits, bool& out_may_be_poison) {
+  out_may_be_poison = false;
+  const unsigned src_bits = src.getBitWidth();
+  if (src_bits == 0 || dst_bits == 0 || src.hasConflict()) {
+    out_may_be_poison = true;
+    return std::nullopt;
+  }
+  if (const auto* nni = llvm::dyn_cast<llvm::PossiblyNonNegInst>(&ci); nni && nni->hasNonNeg()) {
+    if (!src.isNonNegative()) out_may_be_poison = true;
+  }
+  switch (ci.getOpcode()) {
+    case llvm::Instruction::ZExt:
+      if (dst_bits <= src_bits) {
+        out_may_be_poison = true;
+        return std::nullopt;
+      }
+      return src.zext(dst_bits);
+    case llvm::Instruction::SExt:
+      if (dst_bits <= src_bits) {
+        out_may_be_poison = true;
+        return std::nullopt;
+      }
+      return src.sext(dst_bits);
+    case llvm::Instruction::Trunc:
+      if (dst_bits >= src_bits) {
+        out_may_be_poison = true;
+        return std::nullopt;
+      }
+      if (const auto* trunc = llvm::dyn_cast<llvm::TruncInst>(&ci)) {
+        if (trunc->hasNoUnsignedWrap() && src.countMinLeadingZeros() < src_bits - dst_bits) {
+          out_may_be_poison = true;
+        }
+        if (trunc->hasNoSignedWrap() && src.countMinSignBits() < src_bits - dst_bits + 1) {
+          out_may_be_poison = true;
+        }
+      }
+      return src.trunc(dst_bits);
+    case llvm::Instruction::BitCast:
+      if (dst_bits != src_bits) {
+        out_may_be_poison = true;
+        return std::nullopt;
+      }
+      return src;
+    default:
+      out_may_be_poison = true;
+      return std::nullopt;
+  }
+}
+
+std::optional<bool> eval_icmp_known_bits(llvm::CmpInst::Predicate pred, const llvm::KnownBits& lhs,
+                                         const llvm::KnownBits& rhs) {
+  if (lhs.getBitWidth() == 0 || lhs.getBitWidth() != rhs.getBitWidth() || lhs.hasConflict() || rhs.hasConflict()) {
+    return std::nullopt;
+  }
+  switch (pred) {
+    case llvm::ICmpInst::ICMP_EQ:
+      return llvm::KnownBits::eq(lhs, rhs);
+    case llvm::ICmpInst::ICMP_NE:
+      return llvm::KnownBits::ne(lhs, rhs);
+    case llvm::ICmpInst::ICMP_UGT:
+      return llvm::KnownBits::ugt(lhs, rhs);
+    case llvm::ICmpInst::ICMP_UGE:
+      return llvm::KnownBits::uge(lhs, rhs);
+    case llvm::ICmpInst::ICMP_ULT:
+      return llvm::KnownBits::ult(lhs, rhs);
+    case llvm::ICmpInst::ICMP_ULE:
+      return llvm::KnownBits::ule(lhs, rhs);
+    case llvm::ICmpInst::ICMP_SGT:
+      return llvm::KnownBits::sgt(lhs, rhs);
+    case llvm::ICmpInst::ICMP_SGE:
+      return llvm::KnownBits::sge(lhs, rhs);
+    case llvm::ICmpInst::ICMP_SLT:
+      return llvm::KnownBits::slt(lhs, rhs);
+    case llvm::ICmpInst::ICMP_SLE:
+      return llvm::KnownBits::sle(lhs, rhs);
+    default:
+      return std::nullopt;
+  }
+}
+
 std::optional<llvm::APInt> eval_overflow_extract(const llvm::ExtractValueInst& ev, const llvm::APInt& a,
                                                  const llvm::APInt& b) {
   if (ev.getNumIndices() != 1 || a.getBitWidth() != b.getBitWidth() || a.getBitWidth() == 0) {
@@ -1011,6 +1243,15 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
         }
         if (const auto* callee = cb->getCalledFunction()) {
           if (callee->getName() == intrinsics::kJumpIndirect) continue;
+          if (callee->getName() == intrinsics::kSymKeepArena && cb->arg_size() == 1) {
+            const llvm::Value* arg = cb->getArgOperand(0);
+            const auto* ai = llvm::dyn_cast<llvm::AllocaInst>(arg->stripPointerCastsAndAliases());
+            if (auto* pty = llvm::dyn_cast<llvm::PointerType>(arg->getType());
+                pty && pty->getAddressSpace() != kTargetAS && ai && ai->getAddressSpace() != kTargetAS &&
+                !may_originate_from_target_as(arg)) {
+              continue;
+            }
+          }
         }
         summary.unknown_writes.push_back(&I);
       }
