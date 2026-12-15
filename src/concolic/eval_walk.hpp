@@ -18,6 +18,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -44,6 +45,7 @@ class EvalRegLayout {
   const std::vector<CompactReg>& compact_regs() const { return compact_regs_; }
   const std::unordered_map<std::string, std::pair<uint32_t, uint32_t>>& reg_by_name() const { return reg_by_name_; }
   const std::unordered_set<uint32_t>& gpr64_compact_offs() const { return gpr64_compact_offs_; }
+  const std::vector<uint32_t>& full_gpr_compact_offs() const { return full_gpr_compact_offs_; }
   const std::unordered_set<uint64_t>& flag_sleigh_offsets() const { return flag_sleigh_offsets_; }
 
   /// Looks up a register (case-insensitive) returning `(compact_off, byte_size)`.
@@ -60,6 +62,9 @@ class EvalRegLayout {
   /// Returns true iff `compact_off` is the base offset of an x86-64 64-bit GPR.
   bool is_gpr64_base(uint32_t compact_off) const { return gpr64_compact_offs_.contains(compact_off); }
 
+  /// Returns true iff `compact_off` is the base offset of a full-width architectural GPR (`RAX..R15` / `EAX..ESP`).
+  bool is_full_gpr_compact_off(uint32_t compact_off) const { return full_gpr_compact_off_set_.contains(compact_off); }
+
  private:
   Arch arch_ = Arch::X86_64;
   uint32_t ptr_bytes_ = 8;
@@ -70,6 +75,8 @@ class EvalRegLayout {
   std::vector<CompactReg> dyn_regs_;
   std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> reg_by_name_;
   std::unordered_set<uint32_t> gpr64_compact_offs_;
+  std::vector<uint32_t> full_gpr_compact_offs_;
+  std::unordered_set<uint32_t> full_gpr_compact_off_set_;
   std::unordered_set<uint64_t> flag_sleigh_offsets_;
   std::string sp_reg_name_;
   std::string ret_reg_name_;
@@ -288,6 +295,11 @@ class EvalWalkEnv {
 inline constexpr uint32_t kMaxWayPhiArms = 64;
 inline constexpr size_t kMaxIndirectTargets = 64;
 
+/// Returns true iff `sym` matches a memory-protection or cross-process write API that may alter
+/// `MemoryMutability::Constant` image pages (e.g. `VirtualProtect`, `NtProtectVirtualMemory`,
+/// `WriteProcessMemory`, `NtWriteVirtualMemory`).
+bool is_const_memory_clobbering_api(std::string_view sym);
+
 /// Shared range-erasure, provenance, and walk-graph helpers used across `EvalWalk` units.
 void append_unique_constraints(ValueFacts::Constraints& dst, const ValueFacts::Constraints& extra);
 void add_unique_u32(std::vector<uint32_t>& vec, uint32_t val);
@@ -422,6 +434,7 @@ struct WalkCall {
   std::vector<ClobberedReg> clobbered_regs;
   bool escaped_stack_arg = false;
   bool clobber_writable_image = false;
+  bool clobber_constant_memory = false;
   std::vector<std::pair<VA, uint64_t>> clobber_ranges;  // (lo, hi) exclusive
 };
 
@@ -468,6 +481,7 @@ struct WalkOpenIndirect {
   std::optional<WalkRetMeta> ret_meta;
   ValueId ret_reg_val = 0;
   ValueId rsp_val = 0;
+  std::vector<std::pair<uint32_t, ValueId>> sym_gpr_vals;
   EvalState state_snapshot;
   WalkPathMeta meta_snapshot;
   std::map<ValueId, uint64_t> known;
@@ -772,6 +786,9 @@ class EvalWalk {
 
   /// Concretizes `SP` in the saved snapshot of open site `site_id` (used by `recover_rsp_on_resume`).
   bool recover_site_rsp(uint64_t site_id, VA rsp_va, bool is_stack_ptr);
+
+  /// Concretizes a full-width architectural GPR (`compact_off`) in the saved snapshot of open site `site_id`.
+  bool recover_site_reg(uint64_t site_id, uint32_t compact_off, VA reg_va, bool is_stack_ptr);
 
   /// Closes the open default on a `Switch` terminator owned by `site_id` (collapsing 1-case switches to `Branch`).
   bool close_open_switch_default(uint64_t site_id);

@@ -253,8 +253,10 @@ with proj.experiment("concolic_devirt") as exp:
         indirect=karyo.ConcolicIndirectSpec(
             finite_domain=True,             # fast static FiniteDomain indirect-target expansion
             max_rounds=128,
+            max_refine_blocks=16384,        # post-linear-coalesce CFG block cap for refinement/state recovery (0 = uncapped)
             use_smt=False,                  # opt-in Bitwuzla SMT indirect-target enumeration (smt_timeout_ms=1500, smt_max_blocks=128)
             recover_rsp_on_resume=True,     # fast-clone RSP recovery for pending sites on resume
+            recover_regs=False,             # opt-in: also recover proven constant symbolic GPRs via `"karyo.regs"` on refine/resume (skipped on direct cycle-closing sites)
         ),
         post_opt=karyo.ConcolicPostOptSpec(
             level="full",                   # "full" (default) | "regs_only" (lightweight sroa+simplifycfg on direct-SSA IR) | "none"
@@ -286,7 +288,7 @@ with proj.experiment("concolic_devirt") as exp:
             # and `callee_effects` (`VA -> CallEffect | (name, arity[, pop])`; `entry_va` and `custom_symbols` removed)
             # may return `(name, arity)`, `(name, arity, pop)`, or `karyo.CallEffect(symbol_name, arity,
             # calling_conv="cdecl"|"stdcall"|"thiscall"|"fastcall", ret_bits=0|32|64, stdcall_pop_bytes=...,
-            # is_noreturn=..., is_variadic=..., clobber_writable_image=..., clobber_ranges=[...], preserved_regs=[...])`;
+            # is_noreturn=..., is_variadic=..., clobber_writable_image=..., clobber_constant_memory=..., clobber_ranges=[...], preserved_regs=[...])`;
             # custom symbol addresses are recorded in `!karyo.extern_syms` so `patch_binary` resolves them automatically.
         ),
     )

@@ -19,7 +19,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -433,6 +435,24 @@ bool is_noop_replacement(const llvm::Instruction* cond, const llvm::Value* lhs, 
   return false;
 }
 
+bool is_noop_replacement(const llvm::Instruction* cond, const llvm::Value* lhs, unsigned bits,
+                         std::optional<uint64_t> rhs_const_u64) {
+  if (!rhs_const_u64) return false;
+  const auto* ic = llvm::dyn_cast<llvm::ICmpInst>(cond);
+  if (!ic) return false;
+  const llvm::Value* ic0 = ic->getOperand(0);
+  const llvm::Value* ic1 = ic->getOperand(1);
+  if (llvm::isa<llvm::ConstantInt>(ic1) && ic0 == lhs) return true;
+  if (llvm::isa<llvm::ConstantInt>(ic0) && ic1 == lhs) return true;
+  auto is_const_w = [bits](const llvm::Value* v) {
+    const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v);
+    return ci && ci->getBitWidth() == bits;
+  };
+  if (is_const_w(ic1) && matches_candidate_operand(ic0, lhs, bits, bits)) return true;
+  if (is_const_w(ic0) && matches_candidate_operand(ic1, lhs, bits, bits)) return true;
+  return false;
+}
+
 /// Collects the dominating `BranchInst`/`SwitchInst` condition values along up to 16 `idom` hops
 /// from `site_bb`, matching `ConeOfInfluenceBuilder::collect_dominating_guards`.
 void collect_dom_guard_roots(const llvm::BasicBlock& site_bb, const llvm::DominatorTree& DT,
@@ -659,16 +679,249 @@ bool collect_operand_pairs(const llvm::Instruction* cond, const llvm::BranchInst
   return true;
 }
 
-void find_branch_comparisons_in_func(const llvm::Function& F, Arch arch, const OverlayMap* overlay, uint32_t timeout_ms,
+struct BranchWorkItem {
+  const llvm::BasicBlock* bb = nullptr;
+  const llvm::BranchInst* br = nullptr;
+  const llvm::Instruction* cond = nullptr;
+  std::vector<OperandPair> pairs;
+  std::vector<ThresholdInput> threshold_inputs;
+};
+
+struct BranchMatchResult {
+  const llvm::BranchInst* branch = nullptr;
+  llvm::CmpInst::Predicate predicate = llvm::CmpInst::ICMP_EQ;
+  const llvm::Value* lhs = nullptr;
+  const llvm::Value* rhs = nullptr;
+  unsigned bits = 0;
+  const llvm::ConstantInt* lhs_offset = nullptr;
+  const llvm::ConstantInt* rhs_offset = nullptr;
+  std::optional<uint64_t> threshold_rhs_u64;
+};
+
+std::optional<BranchMatchResult> prove_branch_work_item(const BranchWorkItem& item, smt::Context& ctx,
+                                                        ConeOfInfluenceBuilder& coi, uint64_t& next_stand_in_id,
+                                                        uint32_t check_ms) {
+  ConeSliceResult slice = coi.slice_value_at(*item.bb, item.cond, /*resolve_guarded_const_loads=*/false);
+  if (slice.saw_poison || slice.timed_out || slice.hit_depth_limit) return std::nullopt;
+  smt::Expr orig = slice.value == ctx.bv_val(1, 1);
+
+  struct ConcreteWitness {
+    ConcreteTermEnv env;
+    ConcreteTermMemo memo;
+    bool orig_val = false;
+  };
+  bool reach_witnessed = false;
+  std::vector<ConcreteWitness> concrete_witnesses;
+  {
+    std::vector<bitwuzla::Term> leaves;
+    if (collect_concrete_term_leaves({slice.reach.term(), slice.ub.term(), orig.term()}, leaves)) {
+      std::vector<ConcreteTermEnv> samples = make_concrete_term_samples(leaves, 24);
+      concrete_witnesses.reserve(16);
+      for (ConcreteTermEnv& env : samples) {
+        ConcreteTermMemo memo;
+        const std::optional<bool> reach_v = eval_concrete_bool(slice.reach.term(), env, &memo);
+        if (!reach_v || !*reach_v) continue;
+        reach_witnessed = true;
+        const std::optional<bool> ub_v = eval_concrete_bool(slice.ub.term(), env, &memo);
+        if (!ub_v) continue;
+        if (*ub_v) {
+          // UB is demonstrably reachable under `reach` -> refuse to rewrite this branch.
+          return std::nullopt;
+        }
+        if (concrete_witnesses.size() < 16) {
+          const std::optional<bool> orig_v = eval_concrete_bool(orig.term(), env, &memo);
+          if (orig_v) {
+            concrete_witnesses.push_back({std::move(env), std::move(memo), *orig_v});
+          }
+        }
+        if (slice.ub.is_false() && concrete_witnesses.size() >= 16) break;
+      }
+    }
+  }
+
+  // Verify dominating guards are satisfiable (skip dead blocks) and that the original cone is free
+  // of undefined results on every path that reaches `br`.
+  const bool need_reach_check = !slice.reach.is_true() && !reach_witnessed;
+  const bool need_ub_check = !slice.ub.is_false();
+  if (need_reach_check || need_ub_check) {
+    smt::Solver s_guard(ctx, check_ms, smt::ModelMode::Disabled);
+    if (!slice.reach.is_true()) {
+      s_guard.add(slice.reach);
+    }
+    if (need_reach_check && s_guard.check() != smt::Result::SAT) {
+      return std::nullopt;
+    }
+    if (need_ub_check) {
+      s_guard.add(slice.ub);
+      if (s_guard.check() != smt::Result::UNSAT) {
+        return std::nullopt;
+      }
+    }
+  }
+
+  // Concrete witnesses and counterexamples from earlier refuted candidates eliminate most wrong
+  // guesses without invoking the SAT solver again.
+  std::vector<std::unique_ptr<smt::Solver>> refuting_inputs;
+  unsigned undecided = 0;
+  auto proven_equal = [&](const smt::Expr& guess, const std::optional<smt::Expr>& differs_with_stand_ins,
+                          bool use_reach) {
+    for (const ConcreteWitness& w : concrete_witnesses) {
+      const std::optional<bool> gv = eval_concrete_bool(guess.term(), w.env, /*memo=*/nullptr, &w.memo);
+      if (gv && *gv != w.orig_val) return false;
+    }
+    smt::Expr differs = orig != guess;
+    for (const auto& refuted : refuting_inputs) {
+      if (refuted->value(differs).is_true()) return false;
+    }
+    if (differs_with_stand_ins) {
+      smt::Solver s(ctx, check_ms, smt::ModelMode::Disabled);
+      s.add(*differs_with_stand_ins);
+      if (s.check() == smt::Result::UNSAT) return true;
+    }
+    const smt::ModelMode mode = (use_reach && refuting_inputs.size() < kMaxRefutingSolvers) ? smt::ModelMode::Enabled
+                                                                                            : smt::ModelMode::Disabled;
+    auto s = std::make_unique<smt::Solver>(ctx, check_ms, mode);
+    s->add(use_reach ? (slice.reach && differs) : differs);
+    const smt::Result r = s->check();
+    if (r == smt::Result::UNSAT) return true;
+    if (r == smt::Result::SAT) {
+      if (mode == smt::ModelMode::Enabled) refuting_inputs.push_back(std::move(s));
+    } else {
+      ++undecided;
+    }
+    return false;
+  };
+
+  std::optional<BranchMatchResult> match;
+  auto try_width = [&](unsigned bits) {
+    if (bits == 0) return false;
+    for (const OperandPair& pair : item.pairs) {
+      const unsigned full_bits = pair.lhs->getType()->getIntegerBitWidth();
+      if (bits > full_bits) continue;
+      std::optional<smt::Expr> a = coi.eval_in_slice(pair.lhs);
+      std::optional<smt::Expr> b = coi.eval_in_slice(pair.rhs);
+      if (!a || !b || a->bw() != full_bits || b->bw() != full_bits) continue;
+
+      // First abstract compound operands (such as `rcx + rdx` in `r8 - (rcx + rdx)`) with fresh
+      // stand-in variables: universal equality over the stand-ins implies equality for the real
+      // expressions and avoids relating duplicate copies inside Bitwuzla.
+      std::unordered_map<bitwuzla::Term, bitwuzla::Term> stand_ins;
+      smt::Expr a_free = *a;
+      smt::Expr b_free = *b;
+      const bool same_ab = smt::same(*a, *b);
+      if (a->has_operands()) {
+        a_free = ctx.bv_const("__karyo_cmp_lhs_" + std::to_string(next_stand_in_id++), full_bits);
+        stand_ins.emplace(a->term(), a_free.term());
+        if (same_ab) b_free = a_free;
+      }
+      if (b->has_operands() && !same_ab) {
+        b_free = ctx.bv_const("__karyo_cmp_rhs_" + std::to_string(next_stand_in_id++), full_bits);
+        stand_ins.emplace(b->term(), b_free.term());
+      }
+      std::optional<smt::Expr> orig_free;
+      if (!stand_ins.empty()) orig_free = smt::substitute(orig, stand_ins);
+      auto add_offset = [&](smt::Expr& e, const llvm::ConstantInt* offset) {
+        if (offset) e = e + smt_bv_from_apint(ctx, offset->getValue());
+      };
+      add_offset(*a, pair.lhs_offset);
+      add_offset(a_free, pair.lhs_offset);
+      add_offset(*b, pair.rhs_offset);
+      add_offset(b_free, pair.rhs_offset);
+      if (bits < full_bits) {
+        a = a->extract(bits - 1, 0);
+        b = b->extract(bits - 1, 0);
+        a_free = a_free.extract(bits - 1, 0);
+        b_free = b_free.extract(bits - 1, 0);
+      }
+      const llvm::CmpInst::Predicate* first = pair.against_zero ? kZeroPredicates.data() : kAllPredicates.data();
+      const llvm::CmpInst::Predicate* last =
+          first + (pair.against_zero ? kZeroPredicates.size() : kAllPredicates.size());
+      for (const llvm::CmpInst::Predicate* pred = first; pred != last; ++pred) {
+        if (is_noop_replacement(item.cond, pair.lhs, pair.rhs, bits, full_bits, pair.lhs_offset, pair.rhs_offset)) {
+          continue;
+        }
+        std::optional<smt::Expr> guess = smt_eval_icmp_predicate(*pred, *a, *b);
+        if (!guess) continue;
+        std::optional<smt::Expr> differs_free;
+        if (orig_free) {
+          if (std::optional<smt::Expr> guess_free = smt_eval_icmp_predicate(*pred, a_free, b_free)) {
+            differs_free = (*orig_free != *guess_free);
+          }
+        }
+        if (proven_equal(*guess, differs_free, pair.allow_reach_guards)) {
+          match = BranchMatchResult{item.br, *pred,           pair.lhs,        pair.rhs,
+                                    bits,    pair.lhs_offset, pair.rhs_offset, std::nullopt};
+          return true;
+        }
+        if (undecided > kMaxUndecidedQueries) return true;
+      }
+    }
+    return false;
+  };
+
+  std::vector<unsigned> widths{32u, 16u, 8u};
+  unsigned widest = 0;
+  for (const OperandPair& pair : item.pairs) {
+    const unsigned w = pair.lhs->getType()->getIntegerBitWidth();
+    widest = std::max(widest, w);
+    if (std::find(widths.begin(), widths.end(), w) == widths.end()) widths.push_back(w);
+  }
+  std::erase_if(widths, [&](unsigned w) { return w == 0 || w > widest; });
+  std::sort(widths.rbegin(), widths.rend());
+  for (unsigned bits : widths) {
+    if (try_width(bits)) break;
+  }
+  if (match) return match;
+  if (undecided > kMaxUndecidedQueries) return std::nullopt;
+
+  // A condition that flips at a single threshold of an input `in` (going up from 0 or INT_MIN)
+  // is a comparison of `in` against that threshold; query `orig(a) != orig(a - 1)` for candidate
+  // boundaries, then formally prove equivalence via `proven_equal`.
+  for (const ThresholdInput& tin : item.threshold_inputs) {
+    const llvm::Value* in = tin.value;
+    std::optional<smt::Expr> a = coi.eval_in_slice(in);
+    if (!a || !a->term().is_const() || a->bw() == 0 || a->bw() > 64) continue;
+    const unsigned bw = a->bw();
+    if (is_noop_replacement(item.cond, in, bw, uint64_t{0})) continue;
+    const smt::Expr below = smt::substitute(orig, {{a->term(), (*a - ctx.bv_val(1, bw)).term()}});
+    smt::Solver changes(ctx, check_ms, smt::ModelMode::Enabled);
+    changes.add(tin.allow_reach_guards ? (slice.reach && orig != below) : (orig != below));
+    // Unsigned and signed order change at zero and at the lowest negative number too.
+    for (unsigned tries = 0; tries < 3 && changes.check() == smt::Result::SAT; ++tries) {
+      const std::optional<uint64_t> at = changes.value(*a).as_u64();
+      if (!at) break;
+      const smt::Expr bound = ctx.bv_val(*at, bw);
+      changes.add(*a != bound);
+      for (llvm::CmpInst::Predicate pred :
+           {llvm::CmpInst::ICMP_UGE, llvm::CmpInst::ICMP_ULT, llvm::CmpInst::ICMP_SGE, llvm::CmpInst::ICMP_SLT}) {
+        if (is_noop_replacement(item.cond, in, bw, *at)) continue;
+        std::optional<smt::Expr> guess = smt_eval_icmp_predicate(pred, *a, bound);
+        if (!guess || !proven_equal(*guess, std::nullopt, tin.allow_reach_guards)) continue;
+        return BranchMatchResult{item.br,
+                                 pred,
+                                 in,
+                                 /*rhs=*/nullptr,
+                                 bw,
+                                 /*lhs_offset=*/nullptr,
+                                 /*rhs_offset=*/nullptr,
+                                 *at};
+      }
+      if (undecided > kMaxUndecidedQueries) return std::nullopt;
+    }
+    if (undecided > kMaxUndecidedQueries) return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+bool find_branch_comparisons_in_func(const llvm::Function& F, Arch arch, const OverlayMap* overlay, uint32_t timeout_ms,
                                      uint32_t max_loop_iters, std::vector<BranchComparison>& found) {
   llvm::DominatorTree DT(*const_cast<llvm::Function*>(&F));
   const ir::TargetWriteSummary target_writes = ir::TargetWriteSummary::collect(F, arch);
   const uint32_t check_ms = std::max<uint32_t>(1u, timeout_ms);
 
-  smt::Context ctx;
-  ConeOfInfluenceBuilder coi(ctx, F, arch, DT, target_writes, overlay, max_loop_iters);
-  uint64_t next_stand_in_id = 0;
-
+  // Collect candidate operand pairs and threshold inputs on the main thread so all LLVMContext
+  // constant creation (`llvm::ConstantInt::get`) happens single-threaded.
+  std::vector<BranchWorkItem> items;
   for (const auto& BB : F) {
     if (!DT.isReachableFromEntry(&BB)) continue;
     const auto* br = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
@@ -681,166 +934,43 @@ void find_branch_comparisons_in_func(const llvm::Function& F, Arch arch, const O
     std::vector<ThresholdInput> threshold_inputs;
     const size_t min_insts = llvm::isa<llvm::PHINode>(cond) ? 2u : 3u;
     if (!collect_operand_pairs(cond, br, DT, inst_count, pairs, threshold_inputs) || inst_count < min_insts) continue;
-
-    ConeSliceResult slice = coi.slice_value_at(BB, cond, /*resolve_guarded_const_loads=*/false);
-    if (slice.saw_poison || slice.timed_out || slice.hit_depth_limit) continue;
-    smt::Expr orig = slice.value == ctx.bv_val(1, 1);
-
-    if (!slice.reach.is_true()) {
-      smt::Solver s_reach(ctx, check_ms, smt::ModelMode::Disabled);
-      s_reach.add(slice.reach);
-      if (s_reach.check() != smt::Result::SAT) continue;
-    }
-
-    // The replacement comparison is evaluated unconditionally at `br`, so the original cone must
-    // be free of undefined results on every path that reaches `br`.
-    if (!slice.ub.is_false()) {
-      smt::Solver s_ub(ctx, check_ms, smt::ModelMode::Disabled);
-      s_ub.add(slice.reach && slice.ub);
-      if (s_ub.check() != smt::Result::UNSAT) continue;
-    }
-
-    // Counterexamples from earlier refuted candidates eliminate most subsequent wrong guesses
-    // without invoking the SAT solver again.
-    std::vector<std::unique_ptr<smt::Solver>> refuting_inputs;
-    unsigned undecided = 0;
-    auto proven_equal = [&](const smt::Expr& guess, const std::optional<smt::Expr>& differs_with_stand_ins,
-                            bool use_reach) {
-      smt::Expr differs = orig != guess;
-      for (const auto& refuted : refuting_inputs) {
-        if (refuted->value(differs).is_true()) return false;
-      }
-      if (differs_with_stand_ins) {
-        smt::Solver s(ctx, check_ms, smt::ModelMode::Disabled);
-        s.add(*differs_with_stand_ins);
-        if (s.check() == smt::Result::UNSAT) return true;
-      }
-      const smt::ModelMode mode = (use_reach && refuting_inputs.size() < kMaxRefutingSolvers)
-                                      ? smt::ModelMode::Enabled
-                                      : smt::ModelMode::Disabled;
-      auto s = std::make_unique<smt::Solver>(ctx, check_ms, mode);
-      s->add(use_reach ? (slice.reach && differs) : differs);
-      const smt::Result r = s->check();
-      if (r == smt::Result::UNSAT) return true;
-      if (r == smt::Result::SAT) {
-        if (mode == smt::ModelMode::Enabled) refuting_inputs.push_back(std::move(s));
-      } else {
-        ++undecided;
-      }
-      return false;
-    };
-
-    auto try_width = [&](unsigned bits) {
-      if (bits == 0) return false;
-      for (const OperandPair& pair : pairs) {
-        const unsigned full_bits = pair.lhs->getType()->getIntegerBitWidth();
-        if (bits > full_bits) continue;
-        std::optional<smt::Expr> a = coi.eval_in_slice(pair.lhs);
-        std::optional<smt::Expr> b = coi.eval_in_slice(pair.rhs);
-        if (!a || !b || a->bw() != full_bits || b->bw() != full_bits) continue;
-
-        // First abstract compound operands (such as `rcx + rdx` in `r8 - (rcx + rdx)`) with fresh
-        // stand-in variables: universal equality over the stand-ins implies equality for the real
-        // expressions and avoids relating duplicate copies inside Bitwuzla.
-        std::unordered_map<bitwuzla::Term, bitwuzla::Term> stand_ins;
-        smt::Expr a_free = *a;
-        smt::Expr b_free = *b;
-        const bool same_ab = smt::same(*a, *b);
-        if (a->has_operands()) {
-          a_free = ctx.bv_const("__karyo_cmp_lhs_" + std::to_string(next_stand_in_id++), full_bits);
-          stand_ins.emplace(a->term(), a_free.term());
-          if (same_ab) b_free = a_free;
-        }
-        if (b->has_operands() && !same_ab) {
-          b_free = ctx.bv_const("__karyo_cmp_rhs_" + std::to_string(next_stand_in_id++), full_bits);
-          stand_ins.emplace(b->term(), b_free.term());
-        }
-        std::optional<smt::Expr> orig_free;
-        if (!stand_ins.empty()) orig_free = smt::substitute(orig, stand_ins);
-        auto add_offset = [&](smt::Expr& e, const llvm::ConstantInt* offset) {
-          if (offset) e = e + smt_bv_from_apint(ctx, offset->getValue());
-        };
-        add_offset(*a, pair.lhs_offset);
-        add_offset(a_free, pair.lhs_offset);
-        add_offset(*b, pair.rhs_offset);
-        add_offset(b_free, pair.rhs_offset);
-        if (bits < full_bits) {
-          a = a->extract(bits - 1, 0);
-          b = b->extract(bits - 1, 0);
-          a_free = a_free.extract(bits - 1, 0);
-          b_free = b_free.extract(bits - 1, 0);
-        }
-        const llvm::CmpInst::Predicate* first = pair.against_zero ? kZeroPredicates.data() : kAllPredicates.data();
-        const llvm::CmpInst::Predicate* last =
-            first + (pair.against_zero ? kZeroPredicates.size() : kAllPredicates.size());
-        for (const llvm::CmpInst::Predicate* pred = first; pred != last; ++pred) {
-          if (is_noop_replacement(cond, pair.lhs, pair.rhs, bits, full_bits, pair.lhs_offset, pair.rhs_offset)) {
-            continue;
-          }
-          std::optional<smt::Expr> guess = smt_eval_icmp_predicate(*pred, *a, *b);
-          if (!guess) continue;
-          std::optional<smt::Expr> differs_free;
-          if (orig_free) {
-            if (std::optional<smt::Expr> guess_free = smt_eval_icmp_predicate(*pred, a_free, b_free)) {
-              differs_free = (*orig_free != *guess_free);
-            }
-          }
-          if (proven_equal(*guess, differs_free, pair.allow_reach_guards)) {
-            found.push_back({br, *pred, pair.lhs, pair.rhs, bits, pair.lhs_offset, pair.rhs_offset});
-            return true;
-          }
-          if (undecided > kMaxUndecidedQueries) return true;
-        }
-      }
-      return false;
-    };
-
-    std::vector<unsigned> widths{32u, 16u, 8u};
-    unsigned widest = 0;
-    for (const OperandPair& pair : pairs) {
-      const unsigned w = pair.lhs->getType()->getIntegerBitWidth();
-      widest = std::max(widest, w);
-      if (std::find(widths.begin(), widths.end(), w) == widths.end()) widths.push_back(w);
-    }
-    std::erase_if(widths, [&](unsigned w) { return w == 0 || w > widest; });
-    std::sort(widths.rbegin(), widths.rend());
-    bool is_comparison = false;
-    for (unsigned bits : widths) {
-      if ((is_comparison = try_width(bits))) break;
-    }
-    if (is_comparison || undecided > kMaxUndecidedQueries) continue;
-
-    // A condition that flips at a single threshold of an input `in` (going up from 0 or INT_MIN)
-    // is a comparison of `in` against that threshold; query `orig(a) != orig(a - 1)` for candidate
-    // boundaries, then formally prove equivalence via `proven_equal`.
-    for (const ThresholdInput& tin : threshold_inputs) {
-      const llvm::Value* in = tin.value;
-      std::optional<smt::Expr> a = coi.eval_in_slice(in);
-      if (!a || !a->term().is_const() || a->bw() == 0 || a->bw() > 64) continue;
-      const unsigned bw = a->bw();
-      const smt::Expr below = smt::substitute(orig, {{a->term(), (*a - ctx.bv_val(1, bw)).term()}});
-      smt::Solver changes(ctx, check_ms, smt::ModelMode::Enabled);
-      changes.add(tin.allow_reach_guards ? (slice.reach && orig != below) : (orig != below));
-      // Unsigned and signed order change at zero and at the lowest negative number too.
-      for (unsigned tries = 0; tries < 3 && !is_comparison && changes.check() == smt::Result::SAT; ++tries) {
-        const std::optional<uint64_t> at = changes.value(*a).as_u64();
-        if (!at) break;
-        const smt::Expr bound = ctx.bv_val(*at, bw);
-        changes.add(*a != bound);
-        const auto* rhs_ci = llvm::cast<llvm::ConstantInt>(llvm::ConstantInt::get(in->getType(), *at));
-        for (llvm::CmpInst::Predicate pred :
-             {llvm::CmpInst::ICMP_UGE, llvm::CmpInst::ICMP_ULT, llvm::CmpInst::ICMP_SGE, llvm::CmpInst::ICMP_SLT}) {
-          if (is_noop_replacement(cond, in, rhs_ci, bw, bw, nullptr, nullptr)) continue;
-          std::optional<smt::Expr> guess = smt_eval_icmp_predicate(pred, *a, bound);
-          if (!guess || !proven_equal(*guess, std::nullopt, tin.allow_reach_guards)) continue;
-          found.push_back({br, pred, in, rhs_ci, bw});
-          is_comparison = true;
-          break;
-        }
-      }
-      if (is_comparison || undecided > kMaxUndecidedQueries) break;
-    }
+    items.push_back({&BB, br, cond, std::move(pairs), std::move(threshold_inputs)});
   }
+  if (items.empty()) return true;
+
+  std::vector<std::optional<BranchMatchResult>> results(items.size());
+  std::atomic<size_t> next_idx{0};
+  std::atomic<bool> smt_failed{false};
+
+  auto worker = [&]() {
+    try {
+      smt::Context ctx;
+      ConeOfInfluenceBuilder coi(ctx, F, arch, DT, target_writes, overlay, max_loop_iters);
+      uint64_t next_stand_in_id = 0;
+      while (!smt_failed.load(std::memory_order_relaxed)) {
+        const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= items.size()) break;
+        results[idx] = prove_branch_work_item(items[idx], ctx, coi, next_stand_in_id, check_ms);
+      }
+    } catch (const smt::Exception&) {
+      smt_failed.store(true, std::memory_order_relaxed);
+    }
+  };
+
+  run_parallel_smt_workers(items.size(), F, DT, worker);
+
+  if (smt_failed.load(std::memory_order_relaxed)) return false;
+
+  // Materialize threshold constants on the main thread in exact original deterministic order.
+  for (const std::optional<BranchMatchResult>& r : results) {
+    if (!r) continue;
+    const llvm::Value* rhs = r->rhs;
+    if (r->threshold_rhs_u64) {
+      rhs = llvm::ConstantInt::get(r->lhs->getType(), *r->threshold_rhs_u64);
+    }
+    found.push_back({r->branch, r->predicate, r->lhs, rhs, r->bits, r->lhs_offset, r->rhs_offset});
+  }
+  return true;
 }
 
 }  // namespace
@@ -852,7 +982,9 @@ std::vector<BranchComparison> SmtEngine::find_branch_comparisons(const llvm::Mod
   try {
     for (const llvm::Function& F : mod) {
       if (F.isDeclaration() || F.empty()) continue;
-      find_branch_comparisons_in_func(F, arch, overlay, timeout_ms, max_loop_iters, found);
+      if (!find_branch_comparisons_in_func(F, arch, overlay, timeout_ms, max_loop_iters, found)) {
+        return {};
+      }
     }
     return found;
   } catch (const smt::Exception&) {

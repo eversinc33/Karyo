@@ -286,6 +286,7 @@ class CallEffect:
     is_noreturn: bool
     is_variadic: bool
     clobber_writable_image: bool
+    clobber_constant_memory: bool
     clobber_ranges: List[Tuple[int, int]]
     preserved_regs: List[str]
     def __init__(
@@ -300,6 +301,7 @@ class CallEffect:
         clobber_ranges: Sequence[Tuple[int, int]] = (),
         preserved_regs: Sequence[str] = (),
         is_variadic: bool = False,
+        clobber_constant_memory: bool = False,
     ) -> None: ...
     def to_dict(self) -> Dict[str, Any]: ...
 

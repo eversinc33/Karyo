@@ -5044,3 +5044,146 @@ no:
     EXPECT_TRUE(karyo::SmtEngine::find_opaque_predicates(m_fl->module(), karyo::Arch::X86_64).empty());
   }
 }
+
+TEST(Phase3SmtTest, ParallelConcretePreFilterOpaquePredAndBranchCmpSoundness) {
+  // 1. 8-branch function exercising multi-threaded `find_opaque_predicates` (>= 4 branches),
+  //    guarded concrete pre-filtering (`reach && !ub`), tight path-guarded opaque predicates,
+  //    path-guarded UB refusal, and deterministic result ordering across repeated runs.
+  {
+    const char* ir = R"(
+define i32 @multi_branch_opaque(i32 noundef %x, i32 noundef %y, i32 noundef %z) {
+entry:
+  %g0 = icmp eq i32 %x, 324478056
+  br i1 %g0, label %tight_true, label %check_b1
+
+tight_true:
+  %tx = xor i32 %x, 324478056
+  %op_tight = icmp eq i32 %tx, 0
+  br i1 %op_tight, label %ret_1, label %ret_2
+
+check_b1:
+  %g1 = icmp eq i32 %y, 0
+  br i1 %g1, label %ub_guarded, label %check_b2
+
+ub_guarded:
+  %div0 = udiv i32 %x, %y
+  %ub_cmp = icmp eq i32 %div0, 0
+  br i1 %ub_cmp, label %ret_1, label %ret_2
+
+check_b2:
+  %xp1 = add i32 %x, 1
+  %prod = mul i32 %x, %xp1
+  %par = and i32 %prod, 1
+  %op_even = icmp eq i32 %par, 0
+  br i1 %op_even, label %check_b3, label %ret_2
+
+check_b3:
+  %low1 = and i32 %z, 1
+  %op_false = icmp eq i32 %low1, 2
+  br i1 %op_false, label %ret_2, label %check_b4
+
+check_b4:
+  %real0 = icmp ult i32 %x, %z
+  br i1 %real0, label %check_b5, label %ret_1
+
+check_b5:
+  %real1 = icmp ne i32 %y, %z
+  br i1 %real1, label %ret_1, label %ret_2
+
+ret_1:
+  ret i32 1
+ret_2:
+  ret i32 2
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    auto d1 = karyo::SmtEngine::find_opaque_predicates(mod->module(), karyo::Arch::X86_64, nullptr, 1500);
+    auto d2 = karyo::SmtEngine::find_opaque_predicates(mod->module(), karyo::Arch::X86_64, nullptr, 1500);
+    ASSERT_EQ(d1.size(), 3u);
+    ASSERT_EQ(d2.size(), d1.size());
+    for (size_t i = 0; i < d1.size(); ++i) {
+      EXPECT_EQ(d1[i].branch, d2[i].branch);
+      EXPECT_EQ(d1[i].always_true, d2[i].always_true);
+    }
+    EXPECT_EQ(d1[0].branch->getParent()->getName(), "tight_true");
+    EXPECT_TRUE(d1[0].always_true);
+    EXPECT_EQ(d1[1].branch->getParent()->getName(), "check_b2");
+    EXPECT_TRUE(d1[1].always_true);
+    EXPECT_EQ(d1[2].branch->getParent()->getName(), "check_b3");
+    EXPECT_FALSE(d1[2].always_true);
+  }
+
+  // 2. 6-branch obfuscated comparison function exercising multi-threaded `find_branch_comparisons`,
+  //    guarded concrete witness pre-filtering, threshold discovery (`ConstantInt::get` materialized
+  //    on the main thread), and deterministic ordering across repeated runs.
+  {
+    const char* ir = R"(
+define i32 @multi_branch_cmp(i32 noundef %a, i32 noundef %b, i32 noundef %c) {
+entry:
+  %d0 = sub i32 %a, %b
+  %o0 = or i32 %d0, 0
+  %z0 = xor i32 %o0, 0
+  %k0 = icmp eq i32 %z0, 0
+  br i1 %k0, label %b1, label %b2
+
+b1:
+  %x1 = xor i32 %a, 42
+  %y1 = add i32 %x1, 0
+  %k1 = icmp eq i32 %y1, 0
+  br i1 %k1, label %b2, label %b3
+
+b2:
+  %s2 = sub i32 %b, %c
+  %m2 = and i32 %s2, -1
+  %n2 = xor i32 %m2, 0
+  %k2 = icmp ne i32 %n2, 0
+  br i1 %k2, label %b3, label %b4
+
+b3:
+  %u3 = lshr i32 %a, 3
+  %v3 = add i32 %u3, 0
+  %k3 = icmp eq i32 %v3, 0
+  br i1 %k3, label %b4, label %b5
+
+b4:
+  %u4 = lshr i32 %b, 4
+  %v4 = or i32 %u4, 0
+  %k4 = icmp ne i32 %v4, 0
+  br i1 %k4, label %b5, label %ret0
+
+b5:
+  %d5 = xor i32 %c, 77
+  %m5 = and i32 %d5, -1
+  %k5 = icmp ne i32 %m5, 0
+  br i1 %k5, label %ret1, label %ret0
+
+ret0:
+  ret i32 0
+ret1:
+  ret i32 1
+}
+)";
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(mod, nullptr);
+    auto c1 = karyo::SmtEngine::find_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 1500);
+    auto c2 = karyo::SmtEngine::find_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 1500);
+    ASSERT_GE(c1.size(), 5u);
+    ASSERT_EQ(c2.size(), c1.size());
+    for (size_t i = 0; i < c1.size(); ++i) {
+      EXPECT_EQ(c1[i].branch, c2[i].branch);
+      EXPECT_EQ(c1[i].predicate, c2[i].predicate);
+      EXPECT_EQ(c1[i].lhs, c2[i].lhs);
+      EXPECT_EQ(c1[i].rhs, c2[i].rhs);
+      EXPECT_EQ(c1[i].bits, c2[i].bits);
+    }
+
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    EXPECT_GE(karyo::passes::recover_branch_comparisons(mod->module(), karyo::Arch::X86_64, nullptr, 1500), 5u);
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *mod);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+}

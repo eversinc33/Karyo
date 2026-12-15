@@ -73,6 +73,15 @@ WalkOpenIndirect EvalWalk::make_open_site(uint32_t node_id, VA site_pc, VA block
   EvalState st_copy = st;
   site.ret_reg_val = read_reg_or_opaque(st_copy, node_id, env_.layout().ret_off(), pb);
   site.rsp_val = read_reg_or_opaque(st_copy, node_id, env_.layout().sp_off(), pb);
+  const uint32_t sp_off = env_.layout().sp_off();
+  const uint32_t ip_off = env_.layout().ip_off();
+  for (uint32_t coff : env_.layout().full_gpr_compact_offs()) {
+    if (coff == sp_off || coff == ip_off) continue;
+    if (st_copy.read_known_reg(coff, pb).has_value()) continue;
+    if (auto vid = st_copy.read_reg(graph_, coff, pb); vid && !graph_.constant_of(*vid).has_value()) {
+      site.sym_gpr_vals.emplace_back(coff, *vid);
+    }
+  }
   site.state_snapshot = std::move(st_copy);
   site.meta_snapshot = meta;
   site.known = known;
@@ -713,6 +722,7 @@ void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA t
   wcall.ret_bits = plan.ret_bits;
   wcall.clobber_site_id = next_clobber_site_id_++;
   wcall.clobber_writable_image = eff.clobber_writable_image;
+  wcall.clobber_constant_memory = eff.clobber_constant_memory || is_const_memory_clobbering_api(eff.symbol_name);
 
   std::vector<VA> ptr_args;
   marshal_call_args(node_id, plan, site_pc, sp_at_call, st, meta, wcall, ptr_args);
@@ -760,6 +770,9 @@ void EvalWalk::apply_indirect_call(uint32_t node_id, ValueId target_val, int ari
   wcall.ret_bits = plan.ret_bits;
   wcall.clobber_site_id = next_clobber_site_id_++;
   wcall.clobber_writable_image = eff_override ? eff_override->clobber_writable_image : false;
+  wcall.clobber_constant_memory = eff_override ? (eff_override->clobber_constant_memory ||
+                                                  is_const_memory_clobbering_api(eff_override->symbol_name))
+                                               : true;
 
   std::vector<VA> ptr_args;
   marshal_call_args(node_id, plan, site_pc, sp_at_call, st, meta, wcall, ptr_args);
@@ -1032,27 +1045,40 @@ bool EvalWalk::node_reaches_any(uint32_t src_id, const std::unordered_set<uint32
   return false;
 }
 
-bool EvalWalk::recover_site_rsp(uint64_t site_id, VA rsp_va, bool is_stack_ptr) {
+bool EvalWalk::recover_site_reg(uint64_t site_id, uint32_t compact_off, VA reg_va, bool is_stack_ptr) {
   WalkNode* node = find_site_node(site_id);
   if (!node || !node->term.open_site) return false;
+  if (!env_.layout().is_full_gpr_compact_off(compact_off)) return false;
   WalkOpenIndirect& site = *node->term.open_site;
   const uint32_t pb = env_.ptr_bytes();
   const unsigned pbits = env_.ptr_bits();
-  const uint32_t sp_off = env_.layout().sp_off();
-  const ValueId sp_c = graph_.constant(rsp_va, pbits);
+  const VA masked_va = mask_bits(reg_va, pbits);
+  const ValueId val_c = graph_.constant(masked_va, pbits);
 
-  site.state_snapshot.write_reg(graph_, sp_off, pb, sp_c);
-  site.rsp_val = sp_c;
-  erase_u32_range(site.meta_snapshot.reg_stack_ptr, sp_off, pb);
-  erase_iat_u32(site.meta_snapshot.reg_iat_slot, sp_off, pb, pb);
-  for (uint32_t i = 0; i < pb; ++i)
-    site.meta_snapshot.reg_stack_taint.erase(sp_off + i);
-  if (env_.opts().fresh_stack && is_stack_ptr && env_.is_local_stack_va(rsp_va)) {
-    site.meta_snapshot.reg_stack_ptr[sp_off] = pb;
-    for (uint32_t i = 0; i < pb; ++i)
-      site.meta_snapshot.reg_stack_taint.insert(sp_off + i);
+  site.state_snapshot.write_reg(graph_, compact_off, pb, val_c);
+  if (compact_off == env_.layout().sp_off()) {
+    site.rsp_val = val_c;
   }
+  if (compact_off == env_.layout().ret_off()) {
+    site.ret_reg_val = val_c;
+  }
+  erase_u32_range(site.meta_snapshot.reg_stack_ptr, compact_off, pb);
+  erase_iat_u32(site.meta_snapshot.reg_iat_slot, compact_off, pb, pb);
+  for (uint32_t i = 0; i < pb; ++i)
+    site.meta_snapshot.reg_stack_taint.erase(compact_off + i);
+  if (env_.opts().fresh_stack && is_stack_ptr && env_.is_local_stack_va(masked_va)) {
+    site.meta_snapshot.reg_stack_ptr[compact_off] = pb;
+    for (uint32_t i = 0; i < pb; ++i)
+      site.meta_snapshot.reg_stack_taint.insert(compact_off + i);
+  }
+  site.sym_gpr_vals.erase(std::remove_if(site.sym_gpr_vals.begin(), site.sym_gpr_vals.end(),
+                                         [&](const std::pair<uint32_t, ValueId>& p) { return p.first == compact_off; }),
+                          site.sym_gpr_vals.end());
   return true;
+}
+
+bool EvalWalk::recover_site_rsp(uint64_t site_id, VA rsp_va, bool is_stack_ptr) {
+  return recover_site_reg(site_id, env_.layout().sp_off(), rsp_va, is_stack_ptr);
 }
 
 bool EvalWalk::inject_site_targets(uint64_t site_id, const std::vector<VA>& targets, bool keep_open_default,

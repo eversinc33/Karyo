@@ -74,6 +74,7 @@ inline constexpr llvm::StringLiteral kStackAllocaPrefix("karyo_stack");
 
 inline constexpr llvm::StringLiteral kBundleSiteRet("karyo.ret");
 inline constexpr llvm::StringLiteral kBundleSiteRsp("karyo.rsp");
+inline constexpr llvm::StringLiteral kBundleSiteRegs("karyo.regs");
 
 inline constexpr llvm::StringLiteral kMdLocalFrame("karyo.local_frame");
 inline constexpr llvm::StringLiteral kMdImageBounds("karyo.image_bounds");
@@ -83,6 +84,7 @@ inline constexpr llvm::StringLiteral kMdCallSp("karyo.call_sp");
 inline constexpr llvm::StringLiteral kMdVa("karyo.va");
 inline constexpr llvm::StringLiteral kAttrRawStateAbi("karyo.raw_state_abi");
 inline constexpr llvm::StringLiteral kAttrEntryFunc("karyo.entry_func");
+inline constexpr llvm::StringLiteral kAttrPreservesConstOverlay("karyo.preserves_const_overlay");
 
 /// Classifies an LLVM function or symbol name into its Karyo intrinsic `Kind`.
 Kind classify(llvm::StringRef name);

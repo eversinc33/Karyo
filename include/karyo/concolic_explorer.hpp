@@ -185,6 +185,9 @@ struct CallEffect {
   bool is_noreturn = false;
   bool is_variadic = false;
   bool clobber_writable_image = false;
+  /// When true, this call may modify `MemoryMutability::Constant` image pages (e.g. `VirtualProtect` /
+  /// `WriteProcessMemory` / self-modifying code), preventing `karyo.preserves_const_overlay` from being attached.
+  bool clobber_constant_memory = false;
   std::vector<std::pair<VA, uint64_t>> clobber_ranges;
   /// Register names preserved across this call (empty = standard Win64 / x86 callee-saved ABI).
   std::vector<std::string> preserved_regs;
@@ -345,8 +348,14 @@ struct ConcolicIndirectSpec {
   bool use_smt = false;
   uint32_t smt_timeout_ms = 1500;
   uint32_t smt_max_blocks = 128;
+  /// Maximum post-coalesced CFG block count eligible for fast cloned optimization during indirect
+  /// refinement and resume state recovery (`0` disables the cap).
+  uint32_t max_refine_blocks = 16384;
   /// Probe pending indirect sites with unknown `RSP` via a fast cloned optimization pass during `resume()`.
   bool recover_rsp_on_resume = true;
+  /// Opt-in: recover proven constant symbolic GPRs (via `"karyo.regs"` operand bundles) alongside
+  /// `RSP` during indirect refinement and `resume()` (skipped on direct cycle-closing sites).
+  bool recover_regs = false;
 };
 
 /// Configures post-exploration IR lowering, arena attachment, and LLVM optimization passes.

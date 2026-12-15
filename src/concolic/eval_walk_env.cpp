@@ -10,6 +10,7 @@
 #include <opcodes.hh>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -20,6 +21,21 @@ namespace karyo::concolic {
 // ---------------------------------------------------------------------------
 // Shared range, provenance & overlay helpers
 // ---------------------------------------------------------------------------
+
+bool is_const_memory_clobbering_api(std::string_view sym) {
+  if (sym.empty()) return false;
+  const std::string upper = to_upper_ascii(std::string(sym));
+  static constexpr std::array<std::string_view, 4> kSmcApis = {
+      "VIRTUALPROTECT",
+      "PROTECTVIRTUALMEMORY",
+      "WRITEPROCESSMEMORY",
+      "WRITEVIRTUALMEMORY",
+  };
+  for (std::string_view api : kSmcApis) {
+    if (upper.find(api) != std::string::npos) return true;
+  }
+  return false;
+}
 
 bool has_overlap_u32_range(const std::map<uint32_t, uint32_t>& m, uint32_t start, uint32_t sz) {
   if (m.empty() || sz == 0) return false;
@@ -235,6 +251,8 @@ void EvalRegLayout::init(Arch arch, SleighEngine& sleigh) {
   dyn_regs_.clear();
   reg_by_name_.clear();
   gpr64_compact_offs_.clear();
+  full_gpr_compact_offs_.clear();
+  full_gpr_compact_off_set_.clear();
   flag_sleigh_offsets_.clear();
 
   auto add_reg = [&](const std::string& nm, uint32_t align = 8) {
@@ -259,6 +277,8 @@ void EvalRegLayout::init(Arch arch, SleighEngine& sleigh) {
       add_reg(r, 8);
       if (auto it = reg_by_name_.find(r); it != reg_by_name_.end()) {
         gpr64_compact_offs_.insert(it->second.first);
+        full_gpr_compact_offs_.push_back(it->second.first);
+        full_gpr_compact_off_set_.insert(it->second.first);
       }
     }
     for (const char* r : {ip_reg_name(Arch::X86_64), "GS_OFFSET", "FS_OFFSET", "rflags"}) {
@@ -338,6 +358,10 @@ void EvalRegLayout::init(Arch arch, SleighEngine& sleigh) {
   } else {
     for (const char* r : state_gpr_order(Arch::X86)) {
       add_reg(r, 4);
+      if (auto it = reg_by_name_.find(r); it != reg_by_name_.end()) {
+        full_gpr_compact_offs_.push_back(it->second.first);
+        full_gpr_compact_off_set_.insert(it->second.first);
+      }
     }
     for (const char* r : {ip_reg_name(Arch::X86), "FS_OFFSET", "GS_OFFSET", "eflags"}) {
       add_reg(r, 4);
@@ -831,6 +855,9 @@ void EvalWalkEnv::record_unknown_iat_if_needed(const IATImportBinding& binding) 
 void EvalWalkEnv::populate_iat_call_effect(const IATImportBinding& binding, CallEffect& out_eff,
                                            bool record_diagnostic) const {
   populate_iat_effect_base(binding, arch_, out_eff);
+  if (is_const_memory_clobbering_api(out_eff.symbol_name)) {
+    out_eff.clobber_constant_memory = true;
+  }
   if (opts_.call_boundary.noreturn_vas.contains(binding.synth_va) ||
       opts_.call_boundary.noreturn_vas.contains(binding.iat_va)) {
     out_eff.is_noreturn = true;
@@ -913,6 +940,7 @@ WalkTargetKind EvalWalkEnv::classify_transfer(const EvalState& state, const Walk
   auto finalize_explicit_effect = [&](CallEffect& eff) {
     fill_fallback_symbol(eff);
     apply_default_win32_abi_to_explicit_effect(arch_, eff);
+    if (is_const_memory_clobbering_api(eff.symbol_name)) eff.clobber_constant_memory = true;
     if (opts_.call_boundary.noreturn_vas.contains(target)) eff.is_noreturn = true;
     maybe_record_unresolved_iat_effect(eff);
     if (record_auto_bound) record_auto_bound_symbol(eff, target);

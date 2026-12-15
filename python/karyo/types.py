@@ -162,7 +162,9 @@ class ConcolicIndirectSpec:
     use_smt: bool = False
     smt_timeout_ms: int = 1500
     smt_max_blocks: int = 128
+    max_refine_blocks: int = 16384
     recover_rsp_on_resume: bool = True
+    recover_regs: bool = False
 
 
 @dataclass
@@ -317,7 +319,9 @@ class ConcolicConfig:
                 "use_smt": bool(self.indirect.use_smt),
                 "smt_timeout_ms": int(self.indirect.smt_timeout_ms),
                 "smt_max_blocks": int(self.indirect.smt_max_blocks),
+                "max_refine_blocks": int(self.indirect.max_refine_blocks),
                 "recover_rsp_on_resume": bool(self.indirect.recover_rsp_on_resume),
+                "recover_regs": bool(self.indirect.recover_regs),
             },
             "post_opt": {
                 "level": self.post_opt.level,

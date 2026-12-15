@@ -135,6 +135,7 @@ bool try_compute_unsigned_bounds(llvm::Value* v, const llvm::DataLayout& dl, uin
 llvm::ConstantRange compute_value_range64(llvm::Value* v, const llvm::DataLayout& dl, Arch arch, unsigned depth = 8);
 
 /// Summarizes all instructions in a function that may write to target virtual memory (`addrspace(1)`).
+/// Precomputes CFG write-reachability during `collect()` so all queries are `const`-thread-safe.
 struct TargetWriteSummary {
   struct ConstWrite {
     const llvm::Instruction* inst;
@@ -142,17 +143,33 @@ struct TargetWriteSummary {
     uint64_t bytes;
   };
 
+  struct UnknownWriteReach {
+    llvm::DenseMap<const llvm::BasicBlock*, const llvm::Instruction*> first_write_in_bb;
+    llvm::DenseSet<const llvm::BasicBlock*> strict_pred_has_write;
+
+    bool empty() const { return first_write_in_bb.empty(); }
+    void record(const llvm::Instruction* inst);
+    void finalize();
+    bool has_preceding_write(const llvm::Instruction* inst) const;
+  };
+
   Arch arch = Arch::X86_64;
   std::vector<const llvm::Instruction*> unknown_writes;
+  std::vector<const llvm::Instruction*> const_overlay_unknown_writes;
   std::vector<ConstWrite> const_writes;
-  mutable std::unordered_map<const llvm::BasicBlock*, std::unordered_set<const llvm::BasicBlock*>> pred_cache;
+  UnknownWriteReach unknown_reach;
+  UnknownWriteReach const_overlay_unknown_reach;
+  UnknownWriteReach const_write_reach;
+  std::unordered_map<const llvm::BasicBlock*, llvm::DenseSet<const llvm::BasicBlock*>> const_write_succ_bbs;
 
   static TargetWriteSummary collect(const llvm::Function& F, Arch arch);
   bool may_alias_any(VA load_va, uint64_t load_bytes) const;
-  const std::unordered_set<const llvm::BasicBlock*>& strict_predecessors(const llvm::BasicBlock* bb) const;
+  bool has_preceding_unknown_write(const llvm::Instruction* load_inst, bool for_const_overlay = false) const;
+  bool has_preceding_const_write(const llvm::Instruction* load_inst) const;
   bool write_may_precede(const llvm::Instruction* write_inst, const llvm::Instruction* load_inst) const;
   bool ranges_overlap(VA a_va, uint64_t a_bytes, VA b_va, uint64_t b_bytes) const;
   bool may_alias(const llvm::Instruction* load_inst, VA load_va, uint64_t load_bytes) const;
+  bool may_alias_const_overlay(const llvm::Instruction* load_inst, VA load_va, uint64_t load_bytes) const;
 };
 
 /// Returns `true` iff `v` is a `PtrToIntOperator` (`PtrToIntInst` or `ConstantExpr`) whose result

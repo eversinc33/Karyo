@@ -8152,3 +8152,128 @@ entry:
     EXPECT_NE(out.find("ret i1 false"), std::string::npos) << out;
   }
 }
+
+TEST(Phase2PassesTest, TargetWriteSummaryPrecomputedLoopBackedgeAndConstOverlayPrecision) {
+  karyo::OverlayMap ov;
+  ov.add_region(0x140003000ULL, {0x2A, 0, 0, 0, 0, 0, 0, 0}, karyo::MemoryMutability::Constant, "rodata");
+
+  // 1. Loop self-reachability: an unknown write *after* a load inside a loop block still precedes
+  //    the load on the backedge and must block `fold_overlay_constants`.
+  {
+    const std::string ir = R"(
+define i64 @loop_post_load_write(ptr addrspace(1) %dyn, i1 %cont) {
+entry:
+  br label %loop
+loop:
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  store i64 7, ptr addrspace(1) %dyn, align 8
+  br i1 %cont, label %loop, label %exit
+exit:
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov), 0u) << lm->to_ir_string();
+  }
+
+  // 2. `@karyo.intrinsic.clobber_range` and `memory(argmem: write)` calls targeting pure local
+  //    non-`addrspace(1)` allocas must NOT block `fold_overlay_constants`, while an `addrspacecast`
+  //    taint on that alloca must still fail closed.
+  {
+    const std::string ir = R"(
+declare void @karyo.intrinsic.clobber_range(ptr, i64)
+declare void @argmem_write(ptr) memory(argmem: write)
+
+define i64 @local_clobber_and_argmem() {
+entry:
+  %buf = alloca [64 x i8], align 8
+  %gep = getelementptr inbounds i8, ptr %buf, i64 8
+  call void @karyo.intrinsic.clobber_range(ptr %gep, i64 16)
+  call void @argmem_write(ptr %gep)
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov), 1u) << lm->to_ir_string();
+    EXPECT_NE(lm->to_ir_string().find("ret i64 42"), std::string::npos) << lm->to_ir_string();
+  }
+
+  {
+    const std::string ir_tainted = R"(
+declare void @argmem_write(ptr) memory(argmem: write)
+
+define i64 @tainted_alloca_argmem() {
+entry:
+  %buf = alloca [64 x i8], align 8
+  %cast = addrspacecast ptr %buf to ptr addrspace(1)
+  %esc = ptrtoint ptr addrspace(1) %cast to i64
+  call void @argmem_write(ptr %buf)
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  %res = add i64 %v, %esc
+  ret i64 %res
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_tainted, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    const llvm::Function* fn = lm->module().getFunction("tainted_alloca_argmem");
+    ASSERT_NE(fn, nullptr);
+    const karyo::ir::TargetWriteSummary tws = karyo::ir::TargetWriteSummary::collect(*fn, karyo::Arch::X86_64);
+    EXPECT_EQ(tws.unknown_writes.size(), 1u);
+    EXPECT_EQ(tws.const_overlay_unknown_writes.size(), 1u);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov), 0u) << lm->to_ir_string();
+  }
+
+  // 3. Calls carrying `"karyo.preserves_const_overlay"` allow folding immutable `Constant` overlay
+  //    loads (`may_alias_const_overlay == false`) while general `may_alias` still reports aliasing
+  //    for mutable memory and unmarked calls still fail closed.
+  {
+    const std::string ir = R"(
+declare void @non_smc_ext(i64) "karyo.preserves_const_overlay"
+
+define i64 @preserves_const_call(i64 %x) {
+entry:
+  call void @non_smc_ext(i64 %x)
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    const llvm::Function* fn = lm->module().getFunction("preserves_const_call");
+    ASSERT_NE(fn, nullptr);
+    const karyo::ir::TargetWriteSummary tws = karyo::ir::TargetWriteSummary::collect(*fn, karyo::Arch::X86_64);
+    const llvm::LoadInst* ld = nullptr;
+    for (const llvm::Instruction& I : fn->getEntryBlock()) {
+      if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) ld = li;
+    }
+    ASSERT_NE(ld, nullptr);
+    EXPECT_TRUE(tws.may_alias(ld, 0x140003000ULL, 8));
+    EXPECT_FALSE(tws.may_alias_const_overlay(ld, 0x140003000ULL, 8));
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov), 1u) << lm->to_ir_string();
+    EXPECT_NE(lm->to_ir_string().find("ret i64 42"), std::string::npos) << lm->to_ir_string();
+  }
+
+  {
+    const std::string ir_unmarked = R"(
+declare void @opaque_smc_ext(i64)
+
+define i64 @unmarked_ext_call(i64 %x) {
+entry:
+  call void @opaque_smc_ext(i64 %x)
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_unmarked, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov), 0u) << lm->to_ir_string();
+  }
+}

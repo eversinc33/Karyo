@@ -353,6 +353,14 @@ class DirectSsaLifter {
           stack_has_any_load_or_escape_ = true;
           return;
         }
+        if (attach_site_bundles_) {
+          for (const auto& [coff, vid] : os.sym_gpr_vals) {
+            if (uses_sb(vid) || os.meta_snapshot.reg_stack_ptr.contains(coff)) {
+              stack_has_any_load_or_escape_ = true;
+              return;
+            }
+          }
+        }
       }
     }
   }
@@ -869,11 +877,20 @@ class DirectSsaLifter {
       const bool sp_is_stk = site.meta_snapshot.reg_stack_ptr.contains(sp_off);
       llvm::Value* ret_v = coerce_pcode_int(ir, emit_value(site.ret_reg_val, ir, local_cache, ret_is_stk), ptr_bits_);
       llvm::Value* rsp_v = coerce_pcode_int(ir, emit_value(site.rsp_val, ir, local_cache, sp_is_stk), ptr_bits_);
-      llvm::OperandBundleDef bundles[2] = {
-          llvm::OperandBundleDef(std::string(intrinsics::kBundleSiteRet), ret_v),
-          llvm::OperandBundleDef(std::string(intrinsics::kBundleSiteRsp), rsp_v),
-      };
-      call = ir.CreateCall(jfn, args, llvm::ArrayRef<llvm::OperandBundleDef>(bundles));
+      llvm::SmallVector<llvm::OperandBundleDef, 3> bundles;
+      bundles.emplace_back(std::string(intrinsics::kBundleSiteRet), ret_v);
+      bundles.emplace_back(std::string(intrinsics::kBundleSiteRsp), rsp_v);
+      if (!site.sym_gpr_vals.empty()) {
+        std::vector<llvm::Value*> reg_bundle_args;
+        reg_bundle_args.reserve(site.sym_gpr_vals.size() * 2);
+        for (const auto& [coff, vid] : site.sym_gpr_vals) {
+          const bool is_stk = site.meta_snapshot.reg_stack_ptr.contains(coff);
+          reg_bundle_args.push_back(ir.getInt32(coff));
+          reg_bundle_args.push_back(coerce_pcode_int(ir, emit_value(vid, ir, local_cache, is_stk), ptr_bits_));
+        }
+        bundles.emplace_back(std::string(intrinsics::kBundleSiteRegs), reg_bundle_args);
+      }
+      call = ir.CreateCall(jfn, args, bundles);
     } else {
       call = ir.CreateCall(jfn, args);
     }
@@ -1081,12 +1098,23 @@ class DirectSsaLifter {
       ind_target_v = coerce_pcode_int(ir, emit_value(wc.target_val, ir, local_cache), ptr_bits_);
       llvm::Value* fn_ptr = ir.CreateIntToPtr(ind_target_v, llvm::PointerType::get(*ctx_, 0));
       if (wc.is_tail_sentinel && attach_site_bundles_ && n.term.open_site) {
+        const WalkOpenIndirect& os = *n.term.open_site;
         const uint32_t sp_off = env_.layout().sp_off();
-        const bool sp_is_stk = n.term.open_site->meta_snapshot.reg_stack_ptr.contains(sp_off);
-        llvm::Value* rsp_v =
-            coerce_pcode_int(ir, emit_value(n.term.open_site->rsp_val, ir, local_cache, sp_is_stk), ptr_bits_);
-        llvm::OperandBundleDef bundle(std::string(intrinsics::kBundleSiteRsp), rsp_v);
-        ci = ir.CreateCall(fty, fn_ptr, args, {bundle});
+        const bool sp_is_stk = os.meta_snapshot.reg_stack_ptr.contains(sp_off);
+        llvm::Value* rsp_v = coerce_pcode_int(ir, emit_value(os.rsp_val, ir, local_cache, sp_is_stk), ptr_bits_);
+        llvm::SmallVector<llvm::OperandBundleDef, 2> bundles;
+        bundles.emplace_back(std::string(intrinsics::kBundleSiteRsp), rsp_v);
+        if (!os.sym_gpr_vals.empty()) {
+          std::vector<llvm::Value*> reg_bundle_args;
+          reg_bundle_args.reserve(os.sym_gpr_vals.size() * 2);
+          for (const auto& [coff, vid] : os.sym_gpr_vals) {
+            const bool is_stk = os.meta_snapshot.reg_stack_ptr.contains(coff);
+            reg_bundle_args.push_back(ir.getInt32(coff));
+            reg_bundle_args.push_back(coerce_pcode_int(ir, emit_value(vid, ir, local_cache, is_stk), ptr_bits_));
+          }
+          bundles.emplace_back(std::string(intrinsics::kBundleSiteRegs), reg_bundle_args);
+        }
+        ci = ir.CreateCall(fty, fn_ptr, args, bundles);
       } else {
         ci = ir.CreateCall(fty, fn_ptr, args);
       }
@@ -1111,6 +1139,9 @@ class DirectSsaLifter {
     }
     if (!wc.returns) {
       ci->setDoesNotReturn();
+    }
+    if (!wc.is_indirect && !wc.clobber_constant_memory) {
+      ci->addFnAttr(llvm::Attribute::get(*ctx_, intrinsics::kAttrPreservesConstOverlay));
     }
     if (wc.sp_at_call != 0) {
       ci->setMetadata(intrinsics::kMdCallSp,
@@ -1498,7 +1529,8 @@ bool strip_internal_site_bundles(llvm::Module& mod) {
         auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
         if (!ci || !ci->hasOperandBundles()) continue;
         if (ci->getOperandBundle(intrinsics::kBundleSiteRet).has_value() ||
-            ci->getOperandBundle(intrinsics::kBundleSiteRsp).has_value()) {
+            ci->getOperandBundle(intrinsics::kBundleSiteRsp).has_value() ||
+            ci->getOperandBundle(intrinsics::kBundleSiteRegs).has_value()) {
           to_strip.push_back(ci);
         }
       }
@@ -1512,7 +1544,10 @@ bool strip_internal_site_bundles(llvm::Module& mod) {
     for (unsigned bi = 0; bi < old_ci->getNumOperandBundles(); ++bi) {
       auto bu = old_ci->getOperandBundleAt(bi);
       llvm::StringRef tag = bu.getTagName();
-      if (tag == intrinsics::kBundleSiteRet || tag == intrinsics::kBundleSiteRsp) continue;
+      if (tag == intrinsics::kBundleSiteRet || tag == intrinsics::kBundleSiteRsp ||
+          tag == intrinsics::kBundleSiteRegs) {
+        continue;
+      }
       kept_bundles.emplace_back(bu);
     }
     llvm::IRBuilder<> B(old_ci);

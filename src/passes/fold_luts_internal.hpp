@@ -59,20 +59,21 @@ class BitOriginTracker {
   explicit BitOriginTracker(const llvm::DataLayout* dl = nullptr, const FreezeCache* frozen_cache = nullptr)
       : dl_(dl), frozen_cache_(frozen_cache) {}
 
-  void clear_memo() {
-    memo_.clear();
-    known_defined_.clear();
-  }
   void clear() {
     memo_.clear();
     known_defined_.clear();
     known_bits_.clear();
   }
+  void invalidate_users(const llvm::Value* root);
   void set_known_bits(const llvm::Value* v, const lut::LutKnownBits& kb) {
     known_bits_[v] = kb;
-    memo_.clear();
+    invalidate_users(v);
   }
-  void erase_known_bits(const llvm::Value* v) { known_bits_.erase(v); }
+  void erase_known_bits(const llvm::Value* v) {
+    if (known_bits_.erase(v)) {
+      invalidate_users(v);
+    }
+  }
 
   BitVector64 of(const llvm::Value* v, unsigned depth = 0, bool* hit_limit = nullptr);
 

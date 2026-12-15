@@ -8,10 +8,13 @@
 #include <karyo/smt_engine.hpp>
 #include <karyo/smt_ir_eval.hpp>
 
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
+#include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
@@ -530,6 +533,869 @@ ConcreteRunResult eval_concrete_function(const llvm::Function& F, Arch arch,
   }
 
   return res;
+}
+
+namespace {
+
+bool is_supported_concrete_sort(const bitwuzla::Sort& s) {
+  if (s.is_null()) return false;
+  if (s.is_bool()) return true;
+  if (s.is_bv()) {
+    const uint64_t bw = s.bv_size();
+    return bw >= 1 && bw <= 128;
+  }
+  return false;
+}
+
+bool is_supported_concrete_kind(bitwuzla::Kind k, size_t n) {
+  switch (k) {
+    case bitwuzla::Kind::CONSTANT:
+    case bitwuzla::Kind::VALUE:
+      return n == 0;
+    case bitwuzla::Kind::NOT:
+    case bitwuzla::Kind::BV_NOT:
+    case bitwuzla::Kind::BV_NEG:
+    case bitwuzla::Kind::BV_INC:
+    case bitwuzla::Kind::BV_DEC:
+    case bitwuzla::Kind::BV_NEG_OVERFLOW:
+    case bitwuzla::Kind::BV_REDAND:
+    case bitwuzla::Kind::BV_REDOR:
+    case bitwuzla::Kind::BV_REDXOR:
+    case bitwuzla::Kind::BV_EXTRACT:
+    case bitwuzla::Kind::BV_ZERO_EXTEND:
+    case bitwuzla::Kind::BV_SIGN_EXTEND:
+    case bitwuzla::Kind::BV_REPEAT:
+    case bitwuzla::Kind::BV_ROLI:
+    case bitwuzla::Kind::BV_RORI:
+      return n == 1;
+    case bitwuzla::Kind::DISTINCT:
+    case bitwuzla::Kind::BV_SUB:
+    case bitwuzla::Kind::BV_NAND:
+    case bitwuzla::Kind::BV_NOR:
+    case bitwuzla::Kind::BV_XNOR:
+    case bitwuzla::Kind::BV_COMP:
+    case bitwuzla::Kind::BV_SHL:
+    case bitwuzla::Kind::BV_SHR:
+    case bitwuzla::Kind::BV_ASHR:
+    case bitwuzla::Kind::BV_ROL:
+    case bitwuzla::Kind::BV_ROR:
+    case bitwuzla::Kind::BV_UDIV:
+    case bitwuzla::Kind::BV_UREM:
+    case bitwuzla::Kind::BV_SDIV:
+    case bitwuzla::Kind::BV_SREM:
+    case bitwuzla::Kind::BV_SDIV_OVERFLOW:
+    case bitwuzla::Kind::BV_UADD_OVERFLOW:
+    case bitwuzla::Kind::BV_SADD_OVERFLOW:
+    case bitwuzla::Kind::BV_USUB_OVERFLOW:
+    case bitwuzla::Kind::BV_SSUB_OVERFLOW:
+    case bitwuzla::Kind::BV_UMUL_OVERFLOW:
+    case bitwuzla::Kind::BV_SMUL_OVERFLOW:
+    case bitwuzla::Kind::BV_ULT:
+    case bitwuzla::Kind::BV_ULE:
+    case bitwuzla::Kind::BV_UGT:
+    case bitwuzla::Kind::BV_UGE:
+    case bitwuzla::Kind::BV_SLT:
+    case bitwuzla::Kind::BV_SLE:
+    case bitwuzla::Kind::BV_SGT:
+    case bitwuzla::Kind::BV_SGE:
+      return n == 2;
+    case bitwuzla::Kind::ITE:
+      return n == 3;
+    case bitwuzla::Kind::AND:
+    case bitwuzla::Kind::OR:
+    case bitwuzla::Kind::XOR:
+    case bitwuzla::Kind::IMPLIES:
+    case bitwuzla::Kind::IFF:
+    case bitwuzla::Kind::EQUAL:
+    case bitwuzla::Kind::BV_ADD:
+    case bitwuzla::Kind::BV_MUL:
+    case bitwuzla::Kind::BV_AND:
+    case bitwuzla::Kind::BV_OR:
+    case bitwuzla::Kind::BV_XOR:
+    case bitwuzla::Kind::BV_CONCAT:
+      return n >= 2;
+    default:
+      return false;
+  }
+}
+
+std::optional<ConcreteTermVal> eval_value_term(const bitwuzla::Term& t) {
+  const bitwuzla::Sort s = t.sort();
+  if (s.is_bool()) {
+    if (t.is_true()) return ConcreteTermVal::make_bool(true);
+    if (t.is_false()) return ConcreteTermVal::make_bool(false);
+    return std::nullopt;
+  }
+  if (!s.is_bv()) return std::nullopt;
+  const uint64_t bw64 = s.bv_size();
+  if (bw64 == 0 || bw64 > 128) return std::nullopt;
+  const unsigned bw = static_cast<unsigned>(bw64);
+  if (t.is_bv_value_zero()) return ConcreteTermVal::make_bv(llvm::APInt::getZero(bw));
+  if (t.is_bv_value_one()) return ConcreteTermVal::make_bv(llvm::APInt(bw, 1));
+  if (t.is_bv_value_ones()) return ConcreteTermVal::make_bv(llvm::APInt::getAllOnes(bw));
+  const std::string bits = t.value<std::string>(2);
+  if (bits.size() != bw) return std::nullopt;
+  if (bw <= 64) {
+    uint64_t v = 0;
+    for (char ch : bits) {
+      if (ch != '0' && ch != '1') return std::nullopt;
+      v = (v << 1) | static_cast<uint64_t>(ch - '0');
+    }
+    return ConcreteTermVal::make_bv(llvm::APInt(bw, v));
+  }
+  for (char ch : bits) {
+    if (ch != '0' && ch != '1') return std::nullopt;
+  }
+  return ConcreteTermVal::make_bv(llvm::APInt(bw, bits, 2));
+}
+
+std::optional<ConcreteTermVal> eval_const_term(const bitwuzla::Term& t, const ConcreteTermEnv& env) {
+  const bitwuzla::Sort s = t.sort();
+  if (s.is_bool()) {
+    auto it = env.bool_vals.find(t.id());
+    if (it == env.bool_vals.end()) return std::nullopt;
+    return ConcreteTermVal::make_bool(it->second);
+  }
+  if (s.is_bv()) {
+    const uint64_t bw = s.bv_size();
+    if (bw == 0 || bw > 128) return std::nullopt;
+    auto it = env.bv_vals.find(t.id());
+    if (it == env.bv_vals.end() || it->second.getBitWidth() != bw) return std::nullopt;
+    return ConcreteTermVal::make_bv(it->second);
+  }
+  return std::nullopt;
+}
+
+std::optional<ConcreteTermVal> eval_strict_op(const bitwuzla::Term& t, bitwuzla::Kind k,
+                                              const llvm::SmallVectorImpl<const ConcreteTermVal*>& args) {
+  switch (k) {
+    case bitwuzla::Kind::NOT:
+      if (args.size() != 1 || !args[0]->is_bool) return std::nullopt;
+      return ConcreteTermVal::make_bool(!args[0]->bool_val);
+
+    case bitwuzla::Kind::XOR: {
+      if (args.size() < 2 || !args[0]->is_bool) return std::nullopt;
+      bool acc = args[0]->bool_val;
+      for (size_t i = 1; i < args.size(); ++i) {
+        if (!args[i]->is_bool) return std::nullopt;
+        acc = (acc != args[i]->bool_val);
+      }
+      return ConcreteTermVal::make_bool(acc);
+    }
+
+    case bitwuzla::Kind::IFF: {
+      if (args.size() < 2 || !args[0]->is_bool) return std::nullopt;
+      const bool first = args[0]->bool_val;
+      for (size_t i = 1; i < args.size(); ++i) {
+        if (!args[i]->is_bool) return std::nullopt;
+        if (args[i]->bool_val != first) return ConcreteTermVal::make_bool(false);
+      }
+      return ConcreteTermVal::make_bool(true);
+    }
+
+    case bitwuzla::Kind::EQUAL: {
+      if (args.size() < 2) return std::nullopt;
+      if (args[0]->is_bool) {
+        const bool first = args[0]->bool_val;
+        for (size_t i = 1; i < args.size(); ++i) {
+          if (!args[i]->is_bool) return std::nullopt;
+          if (args[i]->bool_val != first) return ConcreteTermVal::make_bool(false);
+        }
+        return ConcreteTermVal::make_bool(true);
+      }
+      const llvm::APInt& first = args[0]->bv_val;
+      const unsigned bw = first.getBitWidth();
+      for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i]->is_bool || args[i]->bv_val.getBitWidth() != bw) return std::nullopt;
+        if (args[i]->bv_val != first) return ConcreteTermVal::make_bool(false);
+      }
+      return ConcreteTermVal::make_bool(true);
+    }
+
+    case bitwuzla::Kind::DISTINCT: {
+      if (args.size() != 2 || args[0]->is_bool != args[1]->is_bool) return std::nullopt;
+      if (args[0]->is_bool) {
+        return ConcreteTermVal::make_bool(args[0]->bool_val != args[1]->bool_val);
+      }
+      if (args[0]->bv_val.getBitWidth() != args[1]->bv_val.getBitWidth()) return std::nullopt;
+      return ConcreteTermVal::make_bool(args[0]->bv_val != args[1]->bv_val);
+    }
+
+    case bitwuzla::Kind::BV_NOT:
+      if (args.size() != 1 || args[0]->is_bool) return std::nullopt;
+      return ConcreteTermVal::make_bv(~args[0]->bv_val);
+
+    case bitwuzla::Kind::BV_NEG:
+      if (args.size() != 1 || args[0]->is_bool) return std::nullopt;
+      return ConcreteTermVal::make_bv(-args[0]->bv_val);
+
+    case bitwuzla::Kind::BV_INC:
+      if (args.size() != 1 || args[0]->is_bool) return std::nullopt;
+      return ConcreteTermVal::make_bv(args[0]->bv_val + 1);
+
+    case bitwuzla::Kind::BV_DEC:
+      if (args.size() != 1 || args[0]->is_bool) return std::nullopt;
+      return ConcreteTermVal::make_bv(args[0]->bv_val - 1);
+
+    case bitwuzla::Kind::BV_NEG_OVERFLOW:
+      if (args.size() != 1 || args[0]->is_bool) return std::nullopt;
+      return ConcreteTermVal::make_bool(args[0]->bv_val.isMinSignedValue());
+
+    case bitwuzla::Kind::BV_REDAND:
+      if (args.size() != 1 || args[0]->is_bool) return std::nullopt;
+      return ConcreteTermVal::make_bv(llvm::APInt(1, args[0]->bv_val.isAllOnes() ? 1u : 0u));
+
+    case bitwuzla::Kind::BV_REDOR:
+      if (args.size() != 1 || args[0]->is_bool) return std::nullopt;
+      return ConcreteTermVal::make_bv(llvm::APInt(1, !args[0]->bv_val.isZero() ? 1u : 0u));
+
+    case bitwuzla::Kind::BV_REDXOR:
+      if (args.size() != 1 || args[0]->is_bool) return std::nullopt;
+      return ConcreteTermVal::make_bv(llvm::APInt(1, (args[0]->bv_val.popcount() & 1u) ? 1u : 0u));
+
+    case bitwuzla::Kind::BV_EXTRACT: {
+      if (args.size() != 1 || args[0]->is_bool || t.num_indices() != 2) return std::nullopt;
+      const std::vector<uint64_t> idx = t.indices();
+      const uint64_t hi = idx[0];
+      const uint64_t lo = idx[1];
+      const unsigned bw = args[0]->bv_val.getBitWidth();
+      if (lo > hi || hi >= bw) return std::nullopt;
+      const uint64_t width = hi - lo + 1;
+      if (width == 0 || width > 128) return std::nullopt;
+      return ConcreteTermVal::make_bv(
+          args[0]->bv_val.extractBits(static_cast<unsigned>(width), static_cast<unsigned>(lo)));
+    }
+
+    case bitwuzla::Kind::BV_ZERO_EXTEND:
+    case bitwuzla::Kind::BV_SIGN_EXTEND: {
+      if (args.size() != 1 || args[0]->is_bool || t.num_indices() != 1) return std::nullopt;
+      const uint64_t extra = t.indices()[0];
+      const unsigned bw = args[0]->bv_val.getBitWidth();
+      if (extra > 128 || bw + extra > 128) return std::nullopt;
+      if (extra == 0) return ConcreteTermVal::make_bv(args[0]->bv_val);
+      const unsigned new_bw = static_cast<unsigned>(bw + extra);
+      return ConcreteTermVal::make_bv((k == bitwuzla::Kind::BV_ZERO_EXTEND) ? args[0]->bv_val.zext(new_bw)
+                                                                            : args[0]->bv_val.sext(new_bw));
+    }
+
+    case bitwuzla::Kind::BV_REPEAT: {
+      if (args.size() != 1 || args[0]->is_bool || t.num_indices() != 1) return std::nullopt;
+      const uint64_t rep = t.indices()[0];
+      const unsigned bw = args[0]->bv_val.getBitWidth();
+      if (rep == 0 || rep > 128 || bw * rep > 128) return std::nullopt;
+      llvm::APInt acc = args[0]->bv_val;
+      for (uint64_t i = 1; i < rep; ++i) {
+        acc = acc.concat(args[0]->bv_val);
+      }
+      return ConcreteTermVal::make_bv(std::move(acc));
+    }
+
+    case bitwuzla::Kind::BV_ROLI:
+    case bitwuzla::Kind::BV_RORI: {
+      if (args.size() != 1 || args[0]->is_bool || t.num_indices() != 1) return std::nullopt;
+      const unsigned bw = args[0]->bv_val.getBitWidth();
+      const unsigned amt = static_cast<unsigned>(t.indices()[0] % bw);
+      return ConcreteTermVal::make_bv((k == bitwuzla::Kind::BV_ROLI) ? args[0]->bv_val.rotl(amt)
+                                                                     : args[0]->bv_val.rotr(amt));
+    }
+
+    case bitwuzla::Kind::BV_ADD:
+    case bitwuzla::Kind::BV_MUL:
+    case bitwuzla::Kind::BV_AND:
+    case bitwuzla::Kind::BV_OR:
+    case bitwuzla::Kind::BV_XOR: {
+      if (args.size() < 2 || args[0]->is_bool) return std::nullopt;
+      llvm::APInt acc = args[0]->bv_val;
+      const unsigned bw = acc.getBitWidth();
+      for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i]->is_bool || args[i]->bv_val.getBitWidth() != bw) return std::nullopt;
+        if (k == bitwuzla::Kind::BV_ADD) {
+          acc += args[i]->bv_val;
+        } else if (k == bitwuzla::Kind::BV_MUL) {
+          acc *= args[i]->bv_val;
+        } else if (k == bitwuzla::Kind::BV_AND) {
+          acc &= args[i]->bv_val;
+        } else if (k == bitwuzla::Kind::BV_OR) {
+          acc |= args[i]->bv_val;
+        } else {
+          acc ^= args[i]->bv_val;
+        }
+      }
+      return ConcreteTermVal::make_bv(std::move(acc));
+    }
+
+    case bitwuzla::Kind::BV_CONCAT: {
+      if (args.size() < 2 || args[0]->is_bool) return std::nullopt;
+      uint64_t total_bw = args[0]->bv_val.getBitWidth();
+      for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i]->is_bool) return std::nullopt;
+        total_bw += args[i]->bv_val.getBitWidth();
+        if (total_bw > 128) return std::nullopt;
+      }
+      llvm::APInt acc = args[0]->bv_val;
+      for (size_t i = 1; i < args.size(); ++i) {
+        acc = acc.concat(args[i]->bv_val);
+      }
+      return ConcreteTermVal::make_bv(std::move(acc));
+    }
+
+    default:
+      break;
+  }
+
+  // Remaining supported kinds are binary equal-width BV operations / predicates.
+  if (args.size() != 2 || args[0]->is_bool || args[1]->is_bool) return std::nullopt;
+  const llvm::APInt& a = args[0]->bv_val;
+  const llvm::APInt& b = args[1]->bv_val;
+  const unsigned bw = a.getBitWidth();
+  if (b.getBitWidth() != bw) return std::nullopt;
+
+  switch (k) {
+    case bitwuzla::Kind::BV_SUB:
+      return ConcreteTermVal::make_bv(a - b);
+    case bitwuzla::Kind::BV_NAND:
+      return ConcreteTermVal::make_bv(~(a & b));
+    case bitwuzla::Kind::BV_NOR:
+      return ConcreteTermVal::make_bv(~(a | b));
+    case bitwuzla::Kind::BV_XNOR:
+      return ConcreteTermVal::make_bv(~(a ^ b));
+    case bitwuzla::Kind::BV_COMP:
+      return ConcreteTermVal::make_bv(llvm::APInt(1, a == b ? 1u : 0u));
+    case bitwuzla::Kind::BV_SHL:
+      if (b.uge(bw)) return ConcreteTermVal::make_bv(llvm::APInt::getZero(bw));
+      return ConcreteTermVal::make_bv(a.shl(static_cast<unsigned>(b.getZExtValue())));
+    case bitwuzla::Kind::BV_SHR:
+      if (b.uge(bw)) return ConcreteTermVal::make_bv(llvm::APInt::getZero(bw));
+      return ConcreteTermVal::make_bv(a.lshr(static_cast<unsigned>(b.getZExtValue())));
+    case bitwuzla::Kind::BV_ASHR:
+      if (b.uge(bw)) {
+        return ConcreteTermVal::make_bv(a.isNegative() ? llvm::APInt::getAllOnes(bw) : llvm::APInt::getZero(bw));
+      }
+      return ConcreteTermVal::make_bv(a.ashr(static_cast<unsigned>(b.getZExtValue())));
+    case bitwuzla::Kind::BV_ROL:
+      return ConcreteTermVal::make_bv(a.rotl(static_cast<unsigned>(b.urem(static_cast<uint64_t>(bw)))));
+    case bitwuzla::Kind::BV_ROR:
+      return ConcreteTermVal::make_bv(a.rotr(static_cast<unsigned>(b.urem(static_cast<uint64_t>(bw)))));
+    case bitwuzla::Kind::BV_UDIV:
+      if (b.isZero()) return std::nullopt;
+      return ConcreteTermVal::make_bv(a.udiv(b));
+    case bitwuzla::Kind::BV_UREM:
+      if (b.isZero()) return std::nullopt;
+      return ConcreteTermVal::make_bv(a.urem(b));
+    case bitwuzla::Kind::BV_SDIV:
+      if (b.isZero() || (a.isMinSignedValue() && b.isAllOnes())) return std::nullopt;
+      return ConcreteTermVal::make_bv(a.sdiv(b));
+    case bitwuzla::Kind::BV_SREM:
+      if (b.isZero() || (a.isMinSignedValue() && b.isAllOnes())) return std::nullopt;
+      return ConcreteTermVal::make_bv(a.srem(b));
+    case bitwuzla::Kind::BV_SDIV_OVERFLOW:
+      if (b.isZero()) return std::nullopt;
+      return ConcreteTermVal::make_bool(a.isMinSignedValue() && b.isAllOnes());
+    case bitwuzla::Kind::BV_UADD_OVERFLOW: {
+      bool ov = false;
+      (void)a.uadd_ov(b, ov);
+      return ConcreteTermVal::make_bool(ov);
+    }
+    case bitwuzla::Kind::BV_SADD_OVERFLOW: {
+      bool ov = false;
+      (void)a.sadd_ov(b, ov);
+      return ConcreteTermVal::make_bool(ov);
+    }
+    case bitwuzla::Kind::BV_USUB_OVERFLOW: {
+      bool ov = false;
+      (void)a.usub_ov(b, ov);
+      return ConcreteTermVal::make_bool(ov);
+    }
+    case bitwuzla::Kind::BV_SSUB_OVERFLOW: {
+      bool ov = false;
+      (void)a.ssub_ov(b, ov);
+      return ConcreteTermVal::make_bool(ov);
+    }
+    case bitwuzla::Kind::BV_UMUL_OVERFLOW: {
+      bool ov = false;
+      (void)a.umul_ov(b, ov);
+      return ConcreteTermVal::make_bool(ov);
+    }
+    case bitwuzla::Kind::BV_SMUL_OVERFLOW: {
+      bool ov = false;
+      (void)a.smul_ov(b, ov);
+      return ConcreteTermVal::make_bool(ov);
+    }
+    case bitwuzla::Kind::BV_ULT:
+      return ConcreteTermVal::make_bool(a.ult(b));
+    case bitwuzla::Kind::BV_ULE:
+      return ConcreteTermVal::make_bool(a.ule(b));
+    case bitwuzla::Kind::BV_UGT:
+      return ConcreteTermVal::make_bool(a.ugt(b));
+    case bitwuzla::Kind::BV_UGE:
+      return ConcreteTermVal::make_bool(a.uge(b));
+    case bitwuzla::Kind::BV_SLT:
+      return ConcreteTermVal::make_bool(a.slt(b));
+    case bitwuzla::Kind::BV_SLE:
+      return ConcreteTermVal::make_bool(a.sle(b));
+    case bitwuzla::Kind::BV_SGT:
+      return ConcreteTermVal::make_bool(a.sgt(b));
+    case bitwuzla::Kind::BV_SGE:
+      return ConcreteTermVal::make_bool(a.sge(b));
+    default:
+      return std::nullopt;
+  }
+}
+
+}  // namespace
+
+bool collect_concrete_term_leaves(const std::vector<bitwuzla::Term>& roots, std::vector<bitwuzla::Term>& out_leaves,
+                                  size_t max_nodes) {
+  out_leaves.clear();
+  std::unordered_set<uint64_t> visited;
+  visited.reserve(64);
+  std::vector<bitwuzla::Term> wl;
+  wl.reserve(64);
+  for (size_t i = roots.size(); i-- > 0;) {
+    wl.push_back(roots[i]);
+  }
+
+  while (!wl.empty()) {
+    bitwuzla::Term t = std::move(wl.back());
+    wl.pop_back();
+    if (t.is_null()) return false;
+    if (!visited.insert(t.id()).second) continue;
+    if (visited.size() > max_nodes) return false;
+    if (!is_supported_concrete_sort(t.sort())) return false;
+    const bitwuzla::Kind k = t.kind();
+    const size_t n = t.num_children();
+    if (!is_supported_concrete_kind(k, n)) return false;
+    if (k == bitwuzla::Kind::CONSTANT) {
+      out_leaves.push_back(std::move(t));
+      continue;
+    }
+    for (size_t i = n; i-- > 0;) {
+      wl.push_back(t[i]);
+    }
+  }
+  return true;
+}
+
+std::vector<ConcreteTermEnv> make_concrete_term_samples(const std::vector<bitwuzla::Term>& leaves, size_t num_samples) {
+  std::vector<ConcreteTermEnv> out;
+  if (num_samples == 0) return out;
+  if (leaves.empty()) {
+    out.emplace_back();
+    return out;
+  }
+
+  out.reserve(num_samples);
+  uint64_t rng_state = 0x9e3779b97f4a7c15ULL;
+  auto next_u64 = [&]() -> uint64_t {
+    rng_state += 0x9e3779b97f4a7c15ULL;
+    uint64_t z = rng_state;
+    z = (z ^ (z >> 30)) * 0x517cc1b727220a95ULL;
+    z = (z ^ (z >> 27)) * 0x9e3779b97f4a7c15ULL;
+    return z ^ (z >> 31);
+  };
+
+  auto make_rand_apint = [&](unsigned bw) -> llvm::APInt {
+    if (bw <= 64) {
+      return llvm::APInt(bw, next_u64());
+    }
+    llvm::APInt lo(64, next_u64());
+    llvm::APInt hi(bw - 64, next_u64());
+    return hi.concat(lo);
+  };
+
+  auto make_boundary_apint = [](unsigned bw, size_t kind) -> llvm::APInt {
+    switch (kind % 6) {
+      case 0:
+        return llvm::APInt::getZero(bw);
+      case 1:
+        return llvm::APInt(bw, 1);
+      case 2:
+        return llvm::APInt::getAllOnes(bw);
+      case 3:
+        return llvm::APInt::getSignedMinValue(bw);
+      case 4:
+        return llvm::APInt::getSignedMaxValue(bw);
+      default:
+        return llvm::APInt(bw, 2);
+    }
+  };
+
+  for (size_t s = 0; s < num_samples; ++s) {
+    ConcreteTermEnv env;
+    env.bv_vals.reserve(leaves.size());
+    for (size_t j = 0; j < leaves.size(); ++j) {
+      const bitwuzla::Term& leaf = leaves[j];
+      const bitwuzla::Sort sort = leaf.sort();
+      const uint64_t id = leaf.id();
+      if (sort.is_bool()) {
+        bool bv = false;
+        if (s == 0 || s == 3) {
+          bv = false;
+        } else if (s == 1 || s == 2 || s == 4) {
+          bv = true;
+        } else if (s == 5) {
+          bv = ((j & 1u) == 0);
+        } else if (s == 6) {
+          bv = ((j & 1u) != 0);
+        } else if (s == 7) {
+          bv = (((j + 1) & 1u) == 0);
+        } else {
+          bv = (next_u64() & 1u) != 0;
+        }
+        env.bool_vals.emplace(id, bv);
+        continue;
+      }
+      if (!sort.is_bv()) continue;
+      const uint64_t bw64 = sort.bv_size();
+      if (bw64 == 0 || bw64 > 128) continue;
+      const unsigned bw = static_cast<unsigned>(bw64);
+
+      llvm::APInt val(bw, 0);
+      if (s <= 4) {
+        val = make_boundary_apint(bw, s);
+      } else if (s == 5) {
+        val = llvm::APInt(bw, static_cast<uint64_t>(j + 2));
+      } else if (s == 6) {
+        val = llvm::APInt(bw, static_cast<uint64_t>(leaves.size() + 2 - j));
+      } else if (s == 7) {
+        val = -llvm::APInt(bw, static_cast<uint64_t>(j + 2));
+      } else if (s < 12) {
+        const uint64_t mask = (s < 10) ? 0xFu : 0xFFu;
+        val = llvm::APInt(bw, next_u64() & mask);
+      } else if (s < 16) {
+        const uint64_t r = next_u64();
+        if ((r & 3u) == 0) {
+          val = make_boundary_apint(bw, static_cast<size_t>((r >> 2) % 6));
+        } else {
+          val = make_rand_apint(bw);
+        }
+      } else {
+        val = make_rand_apint(bw);
+      }
+      env.bv_vals.emplace(id, std::move(val));
+    }
+    out.push_back(std::move(env));
+  }
+  return out;
+}
+
+std::optional<ConcreteTermVal> eval_concrete_term(const bitwuzla::Term& root, const ConcreteTermEnv& env,
+                                                  ConcreteTermMemo* memo, const ConcreteTermMemo* readonly_memo) {
+  if (root.is_null()) return std::nullopt;
+
+  ConcreteTermMemo local_memo;
+  ConcreteTermMemo& write_memo = memo ? *memo : local_memo;
+  auto lookup = [&](uint64_t id) -> const std::optional<ConcreteTermVal>* {
+    if (readonly_memo) {
+      if (auto it = readonly_memo->entries.find(id); it != readonly_memo->entries.end()) {
+        return &it->second;
+      }
+    }
+    if (auto it = write_memo.entries.find(id); it != write_memo.entries.end()) {
+      return &it->second;
+    }
+    return nullptr;
+  };
+
+  auto get_or_eval_leaf = [&](const bitwuzla::Term& t) -> const std::optional<ConcreteTermVal>* {
+    if (t.is_null()) return nullptr;
+    const uint64_t tid = t.id();
+    if (const auto* hit = lookup(tid)) return hit;
+    const bitwuzla::Kind k = t.kind();
+    if (k == bitwuzla::Kind::VALUE) {
+      auto [it, _] = write_memo.entries.emplace(tid, eval_value_term(t));
+      return &it->second;
+    }
+    if (k == bitwuzla::Kind::CONSTANT) {
+      auto [it, _] = write_memo.entries.emplace(tid, eval_const_term(t, env));
+      return &it->second;
+    }
+    return nullptr;
+  };
+
+  if (const auto* root_hit = get_or_eval_leaf(root)) {
+    return *root_hit;
+  }
+
+  struct EvalFrame {
+    bitwuzla::Term term;
+    uint64_t id = 0;
+    bitwuzla::Kind kind = bitwuzla::Kind::CONSTANT;
+    size_t num_children = 0;
+    size_t next_child = 0;
+    bool any_child_failed = false;
+    int8_t ite_branch = -1;
+  };
+
+  std::vector<EvalFrame> stack;
+  stack.reserve(64);
+  auto push_node = [&](bitwuzla::Term t) {
+    const uint64_t id = t.id();
+    const bitwuzla::Kind k = t.kind();
+    const size_t n = t.num_children();
+    stack.push_back(EvalFrame{std::move(t), id, k, n, 0, false, -1});
+  };
+  push_node(root);
+
+  constexpr size_t kMaxEvalSteps = 65536;
+  size_t steps = 0;
+  while (!stack.empty()) {
+    if (++steps > kMaxEvalSteps) return std::nullopt;
+    EvalFrame& f = stack.back();
+
+    if (lookup(f.id) != nullptr) {
+      stack.pop_back();
+      continue;
+    }
+
+    if (!is_supported_concrete_sort(f.term.sort()) || !is_supported_concrete_kind(f.kind, f.num_children)) {
+      write_memo.entries.emplace(f.id, std::nullopt);
+      stack.pop_back();
+      continue;
+    }
+
+    if (f.kind == bitwuzla::Kind::ITE) {
+      if (f.ite_branch == -1) {
+        const bitwuzla::Term cond_t = f.term[0];
+        if (cond_t.is_null()) {
+          write_memo.entries.emplace(f.id, std::nullopt);
+          stack.pop_back();
+          continue;
+        }
+        const auto* cv = get_or_eval_leaf(cond_t);
+        if (!cv) {
+          push_node(cond_t);
+          continue;
+        }
+        if (!*cv || !(*cv)->is_bool) {
+          write_memo.entries.emplace(f.id, std::nullopt);
+          stack.pop_back();
+          continue;
+        }
+        f.ite_branch = (*cv)->bool_val ? 1 : 2;
+      }
+      const bitwuzla::Term arm_t = f.term[static_cast<size_t>(f.ite_branch)];
+      if (arm_t.is_null()) {
+        write_memo.entries.emplace(f.id, std::nullopt);
+        stack.pop_back();
+        continue;
+      }
+      const auto* av = get_or_eval_leaf(arm_t);
+      if (!av) {
+        push_node(arm_t);
+        continue;
+      }
+      std::optional<ConcreteTermVal> arm_copy = *av;
+      write_memo.entries.emplace(f.id, std::move(arm_copy));
+      stack.pop_back();
+      continue;
+    }
+
+    if (f.kind == bitwuzla::Kind::AND || f.kind == bitwuzla::Kind::OR) {
+      bool pushed = false;
+      bool finished = false;
+      while (f.next_child < f.num_children) {
+        const bitwuzla::Term ch = f.term[f.next_child];
+        if (ch.is_null()) {
+          f.any_child_failed = true;
+          ++f.next_child;
+          continue;
+        }
+        const auto* cv = get_or_eval_leaf(ch);
+        if (!cv) {
+          push_node(ch);
+          pushed = true;
+          break;
+        }
+        ++f.next_child;
+        if (!*cv || !(*cv)->is_bool) {
+          f.any_child_failed = true;
+        } else if (f.kind == bitwuzla::Kind::AND && !(*cv)->bool_val) {
+          write_memo.entries.emplace(f.id, ConcreteTermVal::make_bool(false));
+          stack.pop_back();
+          finished = true;
+          break;
+        } else if (f.kind == bitwuzla::Kind::OR && (*cv)->bool_val) {
+          write_memo.entries.emplace(f.id, ConcreteTermVal::make_bool(true));
+          stack.pop_back();
+          finished = true;
+          break;
+        }
+      }
+      if (pushed || finished) continue;
+      if (f.any_child_failed) {
+        write_memo.entries.emplace(f.id, std::nullopt);
+      } else {
+        write_memo.entries.emplace(f.id, ConcreteTermVal::make_bool(f.kind == bitwuzla::Kind::AND));
+      }
+      stack.pop_back();
+      continue;
+    }
+
+    if (f.kind == bitwuzla::Kind::IMPLIES) {
+      bool pushed = false;
+      bool finished = false;
+      while (f.next_child < f.num_children) {
+        const bitwuzla::Term ch = f.term[f.next_child];
+        if (ch.is_null()) {
+          f.any_child_failed = true;
+          ++f.next_child;
+          continue;
+        }
+        const auto* cv = get_or_eval_leaf(ch);
+        if (!cv) {
+          push_node(ch);
+          pushed = true;
+          break;
+        }
+        ++f.next_child;
+        const bool is_consequent = (f.next_child == f.num_children);
+        if (!*cv || !(*cv)->is_bool) {
+          f.any_child_failed = true;
+        } else if (!is_consequent && !(*cv)->bool_val) {
+          write_memo.entries.emplace(f.id, ConcreteTermVal::make_bool(true));
+          stack.pop_back();
+          finished = true;
+          break;
+        } else if (is_consequent && (*cv)->bool_val) {
+          write_memo.entries.emplace(f.id, ConcreteTermVal::make_bool(true));
+          stack.pop_back();
+          finished = true;
+          break;
+        }
+      }
+      if (pushed || finished) continue;
+      if (f.any_child_failed) {
+        write_memo.entries.emplace(f.id, std::nullopt);
+      } else {
+        write_memo.entries.emplace(f.id, ConcreteTermVal::make_bool(false));
+      }
+      stack.pop_back();
+      continue;
+    }
+
+    // Strict operators: every child must evaluate cleanly.
+    bool pushed = false;
+    while (f.next_child < f.num_children) {
+      const bitwuzla::Term ch = f.term[f.next_child];
+      if (ch.is_null()) {
+        f.any_child_failed = true;
+        break;
+      }
+      const auto* cv = get_or_eval_leaf(ch);
+      if (!cv) {
+        push_node(ch);
+        pushed = true;
+        break;
+      }
+      ++f.next_child;
+      if (!*cv) {
+        f.any_child_failed = true;
+        break;
+      }
+    }
+    if (pushed) continue;
+    if (f.any_child_failed) {
+      write_memo.entries.emplace(f.id, std::nullopt);
+      stack.pop_back();
+      continue;
+    }
+
+    llvm::SmallVector<const ConcreteTermVal*, 4> child_vals;
+    child_vals.reserve(f.num_children);
+    bool all_ok = true;
+    for (size_t i = 0; i < f.num_children; ++i) {
+      const auto* cv = lookup(f.term[i].id());
+      if (!cv || !*cv) {
+        all_ok = false;
+        break;
+      }
+      child_vals.push_back(&(**cv));
+    }
+    std::optional<ConcreteTermVal> res = all_ok ? eval_strict_op(f.term, f.kind, child_vals) : std::nullopt;
+    write_memo.entries.emplace(f.id, std::move(res));
+    stack.pop_back();
+  }
+
+  const auto* final_hit = lookup(root.id());
+  return final_hit ? *final_hit : std::nullopt;
+}
+
+std::optional<bool> eval_concrete_bool(const bitwuzla::Term& root, const ConcreteTermEnv& env, ConcreteTermMemo* memo,
+                                       const ConcreteTermMemo* readonly_memo) {
+  const std::optional<ConcreteTermVal> val = eval_concrete_term(root, env, memo, readonly_memo);
+  if (!val || !val->is_bool) return std::nullopt;
+  return val->bool_val;
+}
+
+void prepare_function_for_parallel_read(const llvm::Function& F, llvm::DominatorTree& DT) {
+  DT.updateDFSNumbers();
+  const llvm::Module* mod = F.getParent();
+  llvm::DenseSet<const llvm::Type*> visited_types;
+  llvm::SmallVector<const llvm::Type*, 32> type_wl;
+  auto enqueue_type = [&](const llvm::Type* ty) {
+    if (ty && visited_types.insert(ty).second) {
+      type_wl.push_back(ty);
+    }
+  };
+  llvm::DenseSet<const llvm::Constant*> visited_consts;
+  llvm::SmallVector<const llvm::Constant*, 16> const_wl;
+  auto enqueue_const = [&](const llvm::Constant* c) {
+    if (c && visited_consts.insert(c).second) {
+      const_wl.push_back(c);
+    }
+  };
+
+  for (const llvm::BasicBlock& BB : F) {
+    if (!BB.isInstrOrderValid()) {
+      const_cast<llvm::BasicBlock&>(BB).renumberInstructions();
+    }
+    if (!mod) continue;
+    for (const llvm::Instruction& I : BB) {
+      enqueue_type(I.getType());
+      if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(&I)) {
+        enqueue_type(gep->getSourceElementType());
+      } else if (const auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+        enqueue_type(ai->getAllocatedType());
+      }
+      for (const llvm::Use& u : I.operands()) {
+        if (const auto* c = llvm::dyn_cast<llvm::Constant>(u.get())) {
+          enqueue_const(c);
+        }
+      }
+    }
+  }
+  if (!mod) return;
+  const llvm::DataLayout& dl = mod->getDataLayout();
+  while (!const_wl.empty()) {
+    const llvm::Constant* c = const_wl.pop_back_val();
+    enqueue_type(c->getType());
+    if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(c)) {
+      enqueue_type(gep->getSourceElementType());
+    }
+    for (const llvm::Use& u : c->operands()) {
+      if (const auto* sub = llvm::dyn_cast<llvm::Constant>(u.get())) {
+        enqueue_const(sub);
+      }
+    }
+  }
+  while (!type_wl.empty()) {
+    const llvm::Type* ty = type_wl.pop_back_val();
+    if (const auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+      if (st->isSized()) {
+        (void)dl.getStructLayout(const_cast<llvm::StructType*>(st));
+      }
+      if (!st->isOpaque()) {
+        for (const llvm::Type* elem : st->elements()) {
+          enqueue_type(elem);
+        }
+      }
+    } else if (const auto* at = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+      enqueue_type(at->getElementType());
+    } else if (const auto* vt = llvm::dyn_cast<llvm::VectorType>(ty)) {
+      enqueue_type(vt->getElementType());
+    }
+  }
 }
 
 }  // namespace karyo::smt_detail

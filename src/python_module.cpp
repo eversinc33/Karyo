@@ -342,6 +342,7 @@ nb::dict call_effect_to_dict(const karyo::CallEffect& ce) {
   d["is_noreturn"] = ce.is_noreturn;
   d["is_variadic"] = ce.is_variadic;
   d["clobber_writable_image"] = ce.clobber_writable_image;
+  d["clobber_constant_memory"] = ce.clobber_constant_memory;
   d["clobber_ranges"] = ce.clobber_ranges;
   d["preserved_regs"] = ce.preserved_regs;
   return d;
@@ -380,6 +381,8 @@ karyo::CallEffect parse_call_effect_py(nb::handle obj) {
     if (d.contains("is_variadic") && !d["is_variadic"].is_none()) ce.is_variadic = py_to_bool(d["is_variadic"]);
     if (d.contains("clobber_writable_image") && !d["clobber_writable_image"].is_none())
       ce.clobber_writable_image = py_to_bool(d["clobber_writable_image"]);
+    if (d.contains("clobber_constant_memory") && !d["clobber_constant_memory"].is_none())
+      ce.clobber_constant_memory = py_to_bool(d["clobber_constant_memory"]);
     if (d.contains("clobber_ranges") && !d["clobber_ranges"].is_none())
       ce.clobber_ranges =
           parse_u64_pair_iter(d["clobber_ranges"], "CallEffect.clobber_ranges items must be (int, int)");
@@ -549,7 +552,9 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   opts.indirect.use_smt = py_to_bool(ind.attr("use_smt"));
   opts.indirect.smt_timeout_ms = nb::cast<uint32_t>(ind.attr("smt_timeout_ms"));
   opts.indirect.smt_max_blocks = nb::cast<uint32_t>(ind.attr("smt_max_blocks"));
+  opts.indirect.max_refine_blocks = nb::cast<uint32_t>(ind.attr("max_refine_blocks"));
   opts.indirect.recover_rsp_on_resume = py_to_bool(ind.attr("recover_rsp_on_resume"));
+  opts.indirect.recover_regs = py_to_bool(ind.attr("recover_regs"));
 
   // ConcolicPostOptSpec
   nb::object po = cfg.attr("post_opt");
@@ -665,8 +670,8 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
         if (res.is_none()) return std::nullopt;
         karyo::CallEffect ce = parse_call_effect_py(res);
         if (!ce.symbol_name.empty() || ce.calling_conv != karyo::X86CallingConv::Auto || ce.stdcall_pop_bytes > 0 ||
-            ce.ret_bits > 0 || ce.is_noreturn || ce.clobber_writable_image || !ce.clobber_ranges.empty() ||
-            !ce.preserved_regs.empty()) {
+            ce.ret_bits > 0 || ce.is_noreturn || ce.clobber_writable_image || ce.clobber_constant_memory ||
+            !ce.clobber_ranges.empty() || !ce.preserved_regs.empty()) {
           return ce;
         }
         return std::nullopt;
@@ -1231,7 +1236,7 @@ NB_MODULE(_karyo_native, m) {
           [](karyo::CallEffect* self, std::string symbol_name, int arity, uint32_t stdcall_pop_bytes,
              std::string calling_conv, uint32_t ret_bits, bool is_noreturn, bool clobber_writable_image,
              std::vector<std::pair<karyo::VA, uint64_t>> clobber_ranges, std::vector<std::string> preserved_regs,
-             bool is_variadic) {
+             bool is_variadic, bool clobber_constant_memory) {
             new (self) karyo::CallEffect{
                 std::move(symbol_name),
                 arity,
@@ -1241,6 +1246,7 @@ NB_MODULE(_karyo_native, m) {
                 is_noreturn,
                 is_variadic,
                 clobber_writable_image,
+                clobber_constant_memory,
                 std::move(clobber_ranges),
                 std::move(preserved_regs),
             };
@@ -1249,7 +1255,8 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("calling_conv") = "auto", nb::arg("ret_bits") = 0, nb::arg("is_noreturn") = false,
           nb::arg("clobber_writable_image") = false,
           nb::arg("clobber_ranges") = std::vector<std::pair<karyo::VA, uint64_t>>{},
-          nb::arg("preserved_regs") = std::vector<std::string>{}, nb::arg("is_variadic") = false)
+          nb::arg("preserved_regs") = std::vector<std::string>{}, nb::arg("is_variadic") = false,
+          nb::arg("clobber_constant_memory") = false)
       .def_rw("symbol_name", &karyo::CallEffect::symbol_name)
       .def_rw("arity", &karyo::CallEffect::arity)
       .def_rw("stdcall_pop_bytes", &karyo::CallEffect::stdcall_pop_bytes)
@@ -1260,6 +1267,7 @@ NB_MODULE(_karyo_native, m) {
       .def_rw("is_noreturn", &karyo::CallEffect::is_noreturn)
       .def_rw("is_variadic", &karyo::CallEffect::is_variadic)
       .def_rw("clobber_writable_image", &karyo::CallEffect::clobber_writable_image)
+      .def_rw("clobber_constant_memory", &karyo::CallEffect::clobber_constant_memory)
       .def_rw("clobber_ranges", &karyo::CallEffect::clobber_ranges)
       .def_rw("preserved_regs", &karyo::CallEffect::preserved_regs)
       .def("to_dict", &call_effect_to_dict);

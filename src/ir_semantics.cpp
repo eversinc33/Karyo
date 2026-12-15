@@ -2,6 +2,7 @@
 #include <karyo/ir_semantics.hpp>
 #include <karyo/x86_semantics.hpp>
 
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
@@ -19,7 +20,7 @@
 #include <algorithm>
 #include <climits>
 #include <functional>
-#include <queue>
+#include <limits>
 
 namespace karyo::ir {
 
@@ -1118,6 +1119,42 @@ llvm::ConstantRange compute_value_range64(llvm::Value* v, const llvm::DataLayout
   return r;
 }
 
+void TargetWriteSummary::UnknownWriteReach::record(const llvm::Instruction* inst) {
+  if (!inst) return;
+  if (const llvm::BasicBlock* bb = inst->getParent()) {
+    first_write_in_bb.try_emplace(bb, inst);
+  }
+}
+
+void TargetWriteSummary::UnknownWriteReach::finalize() {
+  if (first_write_in_bb.empty()) return;
+  llvm::SmallVector<const llvm::BasicBlock*, 32> work;
+  for (const auto& [w_bb, _] : first_write_in_bb) {
+    for (const llvm::BasicBlock* succ : llvm::successors(w_bb)) {
+      if (succ && strict_pred_has_write.insert(succ).second) {
+        work.push_back(succ);
+      }
+    }
+  }
+  while (!work.empty()) {
+    const llvm::BasicBlock* cur = work.pop_back_val();
+    for (const llvm::BasicBlock* succ : llvm::successors(cur)) {
+      if (succ && strict_pred_has_write.insert(succ).second) {
+        work.push_back(succ);
+      }
+    }
+  }
+}
+
+bool TargetWriteSummary::UnknownWriteReach::has_preceding_write(const llvm::Instruction* inst) const {
+  if (first_write_in_bb.empty() || !inst) return false;
+  const llvm::BasicBlock* bb = inst->getParent();
+  if (!bb) return false;
+  if (strict_pred_has_write.contains(bb)) return true;
+  auto it = first_write_in_bb.find(bb);
+  return it != first_write_in_bb.end() && it->second->comesBefore(inst);
+}
+
 TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arch) {
   TargetWriteSummary summary;
   summary.arch = arch;
@@ -1127,7 +1164,19 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
   std::unordered_set<const llvm::Value*> casted_target_ptrs;
   std::vector<const llvm::Value*> cast_work;
   auto seed_cast = [&](const llvm::Value* v) {
-    if (casted_target_ptrs.insert(v).second) cast_work.push_back(v);
+    if (v && casted_target_ptrs.insert(v).second) cast_work.push_back(v);
+  };
+  auto seed_cast_source = [&](const llvm::Value* src) {
+    if (!src) return;
+    seed_cast(src);
+    const llvm::Value* base = src->stripPointerCastsAndAliases();
+    unsigned steps = 0;
+    while (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+      if (++steps > 64) break;
+      seed_cast(base);
+      base = gep->getPointerOperand()->stripPointerCastsAndAliases();
+    }
+    seed_cast(base);
   };
   std::unordered_set<const llvm::ConstantExpr*> visited_ces;
   auto scan_constant_expr = [&](const llvm::ConstantExpr* root) {
@@ -1144,6 +1193,9 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
             (dst_pty && dst_pty->getAddressSpace() == kTargetAS)) {
           has_target_addrspace_cast = true;
           seed_cast(ce);
+          if (dst_pty && dst_pty->getAddressSpace() == kTargetAS) {
+            seed_cast_source(ce->getOperand(0));
+          }
         }
       } else if (ce->getOpcode() == llvm::Instruction::PtrToInt) {
         if (auto* src_pty = llvm::dyn_cast<llvm::PointerType>(ce->getOperand(0)->getType());
@@ -1164,6 +1216,9 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
         if (asc->getSrcAddressSpace() == kTargetAS || asc->getDestAddressSpace() == kTargetAS) {
           has_target_addrspace_cast = true;
           seed_cast(asc);
+          if (asc->getDestAddressSpace() == kTargetAS) {
+            seed_cast_source(asc->getOperand(0));
+          }
         }
       } else if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(&I)) {
         if (pti->getPointerAddressSpace() == kTargetAS) {
@@ -1181,8 +1236,9 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
     const llvm::Value* cur = cast_work.back();
     cast_work.pop_back();
     for (const llvm::User* u : cur->users()) {
-      if (llvm::isa<llvm::GetElementPtrInst>(u) || llvm::isa<llvm::BitCastInst>(u) ||
-          llvm::isa<llvm::AddrSpaceCastInst>(u) || llvm::isa<llvm::PHINode>(u) || llvm::isa<llvm::SelectInst>(u)) {
+      if (llvm::isa<llvm::GEPOperator>(u) || llvm::isa<llvm::BitCastOperator>(u) ||
+          llvm::isa<llvm::AddrSpaceCastOperator>(u) || llvm::isa<llvm::FreezeInst>(u) || llvm::isa<llvm::PHINode>(u) ||
+          llvm::isa<llvm::SelectInst>(u)) {
         seed_cast(u);
       }
     }
@@ -1191,11 +1247,51 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
     if (!ptr || !has_target_addrspace_cast) return false;
     if (casted_target_ptrs.contains(ptr)) return true;
     const llvm::Value* base = ptr->stripPointerCastsAndAliases();
+    unsigned steps = 0;
     while (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+      if (++steps > 64) return true;
       base = gep->getPointerOperand()->stripPointerCastsAndAliases();
     }
     if (casted_target_ptrs.contains(base)) return true;
     return !llvm::isa<llvm::AllocaInst>(base);
+  };
+  auto is_pure_local_alloca_ptr = [&](const llvm::Value* arg) -> bool {
+    if (!arg) return false;
+    const auto* pty = llvm::dyn_cast<llvm::PointerType>(arg->getType());
+    if (!pty || pty->getAddressSpace() == kTargetAS) return false;
+    if (may_originate_from_target_as(arg)) return false;
+    const llvm::Value* base = arg->stripPointerCastsAndAliases();
+    unsigned steps = 0;
+    while (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+      if (++steps > 64 || gep->getPointerAddressSpace() == kTargetAS) return false;
+      base = gep->getPointerOperand()->stripPointerCastsAndAliases();
+    }
+    if (casted_target_ptrs.contains(base)) return false;
+    const auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
+    return ai && ai->getAddressSpace() != kTargetAS;
+  };
+  auto type_contains_pointer = [](auto&& self, const llvm::Type* ty, unsigned depth) -> bool {
+    if (!ty || depth > 8) return true;
+    if (ty->isPtrOrPtrVectorTy()) return true;
+    if (const auto* arr = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+      return self(self, arr->getElementType(), depth + 1);
+    }
+    if (const auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+      if (st->isOpaque()) return true;
+      for (const llvm::Type* ety : st->elements()) {
+        if (self(self, ety, depth + 1)) return true;
+      }
+      return false;
+    }
+    return false;
+  };
+  auto record_unknown_write = [&](const llvm::Instruction* inst, bool affects_const_overlay) {
+    summary.unknown_writes.push_back(inst);
+    summary.unknown_reach.record(inst);
+    if (affects_const_overlay) {
+      summary.const_overlay_unknown_writes.push_back(inst);
+      summary.const_overlay_unknown_reach.record(inst);
+    }
   };
 
   for (const auto& BB : F) {
@@ -1203,31 +1299,32 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
       if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
         if (si->getPointerAddressSpace() != kTargetAS) {
           if (may_originate_from_target_as(si->getPointerOperand())) {
-            summary.unknown_writes.push_back(&I);
+            record_unknown_write(&I, /*affects_const_overlay=*/true);
           }
           continue;
         }
         if (auto s_va = extract_const_target_va(si->getPointerOperand(), dl, arch)) {
-          uint64_t s_bytes = dl.getTypeStoreSize(si->getValueOperand()->getType());
-          if (s_bytes == 0) {
-            summary.unknown_writes.push_back(&I);
+          const llvm::TypeSize s_ts = dl.getTypeStoreSize(si->getValueOperand()->getType());
+          if (s_ts.isScalable() || s_ts.getFixedValue() == 0) {
+            record_unknown_write(&I, /*affects_const_overlay=*/true);
           } else {
-            summary.const_writes.push_back({&I, *s_va, s_bytes});
+            summary.const_writes.push_back({&I, *s_va, s_ts.getFixedValue()});
+            summary.const_write_reach.record(&I);
           }
         } else {
-          summary.unknown_writes.push_back(&I);
+          record_unknown_write(&I, /*affects_const_overlay=*/true);
         }
         continue;
       }
       if (const auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
         if (rmw->getPointerAddressSpace() == kTargetAS || may_originate_from_target_as(rmw->getPointerOperand())) {
-          summary.unknown_writes.push_back(&I);
+          record_unknown_write(&I, /*affects_const_overlay=*/true);
         }
         continue;
       }
       if (const auto* cmpx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
         if (cmpx->getPointerAddressSpace() == kTargetAS || may_originate_from_target_as(cmpx->getPointerOperand())) {
-          summary.unknown_writes.push_back(&I);
+          record_unknown_write(&I, /*affects_const_overlay=*/true);
         }
         continue;
       }
@@ -1235,27 +1332,67 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
         if (cb->doesNotAccessMemory() || cb->onlyReadsMemory() || cb->onlyAccessesInaccessibleMemory()) continue;
         if (const auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(cb)) {
           if (mi->getDestAddressSpace() != kTargetAS && !may_originate_from_target_as(mi->getRawDest())) continue;
-          summary.unknown_writes.push_back(&I);
+          record_unknown_write(&I, /*affects_const_overlay=*/true);
           continue;
         }
         if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb)) {
           if (ii->isLifetimeStartOrEnd()) continue;
         }
         if (const auto* callee = cb->getCalledFunction()) {
-          if (callee->getName() == intrinsics::kJumpIndirect) continue;
-          if (callee->getName() == intrinsics::kSymKeepArena && cb->arg_size() == 1) {
-            const llvm::Value* arg = cb->getArgOperand(0);
-            const auto* ai = llvm::dyn_cast<llvm::AllocaInst>(arg->stripPointerCastsAndAliases());
-            if (auto* pty = llvm::dyn_cast<llvm::PointerType>(arg->getType());
-                pty && pty->getAddressSpace() != kTargetAS && ai && ai->getAddressSpace() != kTargetAS &&
-                !may_originate_from_target_as(arg)) {
-              continue;
-            }
+          const llvm::StringRef name = callee->getName();
+          if (name == intrinsics::kJumpIndirect) continue;
+          if ((name == intrinsics::kSymKeepArena || name == intrinsics::kSymKeepCloneArena) && cb->arg_size() == 1 &&
+              is_pure_local_alloca_ptr(cb->getArgOperand(0))) {
+            continue;
+          }
+          if (name == intrinsics::kClobberRange && cb->arg_size() >= 1 &&
+              is_pure_local_alloca_ptr(cb->getArgOperand(0))) {
+            continue;
           }
         }
-        summary.unknown_writes.push_back(&I);
+        if (!cb->isInlineAsm() && cb->onlyAccessesArgMemory()) {
+          bool all_local_allocas = true;
+          for (const llvm::Value* arg : cb->args()) {
+            if (arg->getType()->isPointerTy()) {
+              if (!is_pure_local_alloca_ptr(arg)) {
+                all_local_allocas = false;
+                break;
+              }
+            } else if (type_contains_pointer(type_contains_pointer, arg->getType(), 0)) {
+              all_local_allocas = false;
+              break;
+            }
+          }
+          if (all_local_allocas) continue;
+        }
+        const bool preserves_const_overlay =
+            !cb->isInlineAsm() && cb->hasFnAttr(intrinsics::kAttrPreservesConstOverlay);
+        record_unknown_write(&I, /*affects_const_overlay=*/!preserves_const_overlay);
       }
     }
+  }
+
+  summary.unknown_reach.finalize();
+  summary.const_overlay_unknown_reach.finalize();
+  summary.const_write_reach.finalize();
+
+  constexpr size_t kMaxPrecomputedConstWriteBBs = 256;
+  for (const ConstWrite& cw : summary.const_writes) {
+    const llvm::BasicBlock* w_bb = cw.inst->getParent();
+    if (!w_bb || summary.const_write_succ_bbs.contains(w_bb)) continue;
+    if (summary.const_write_succ_bbs.size() >= kMaxPrecomputedConstWriteBBs) break;
+    llvm::DenseSet<const llvm::BasicBlock*> reach;
+    llvm::SmallVector<const llvm::BasicBlock*, 32> work;
+    for (const llvm::BasicBlock* succ : llvm::successors(w_bb)) {
+      if (succ && reach.insert(succ).second) work.push_back(succ);
+    }
+    while (!work.empty()) {
+      const llvm::BasicBlock* cur = work.pop_back_val();
+      for (const llvm::BasicBlock* succ : llvm::successors(cur)) {
+        if (succ && reach.insert(succ).second) work.push_back(succ);
+      }
+    }
+    summary.const_write_succ_bbs.emplace(w_bb, std::move(reach));
   }
   return summary;
 }
@@ -1268,31 +1405,39 @@ bool TargetWriteSummary::may_alias_any(VA load_va, uint64_t load_bytes) const {
   return false;
 }
 
-const std::unordered_set<const llvm::BasicBlock*>& TargetWriteSummary::strict_predecessors(
-    const llvm::BasicBlock* bb) const {
-  auto it = pred_cache.find(bb);
-  if (it != pred_cache.end()) return it->second;
-  auto& reach = pred_cache[bb];
-  std::queue<const llvm::BasicBlock*> q;
-  for (const llvm::BasicBlock* p : llvm::predecessors(bb)) {
-    if (reach.insert(p).second) q.push(p);
-  }
-  while (!q.empty()) {
-    const llvm::BasicBlock* cur = q.front();
-    q.pop();
-    for (const llvm::BasicBlock* p : llvm::predecessors(cur)) {
-      if (reach.insert(p).second) q.push(p);
-    }
-  }
-  return reach;
+bool TargetWriteSummary::has_preceding_unknown_write(const llvm::Instruction* load_inst, bool for_const_overlay) const {
+  return for_const_overlay ? const_overlay_unknown_reach.has_preceding_write(load_inst)
+                           : unknown_reach.has_preceding_write(load_inst);
+}
+
+bool TargetWriteSummary::has_preceding_const_write(const llvm::Instruction* load_inst) const {
+  return const_write_reach.has_preceding_write(load_inst);
 }
 
 bool TargetWriteSummary::write_may_precede(const llvm::Instruction* write_inst,
                                            const llvm::Instruction* load_inst) const {
+  if (!write_inst || !load_inst) return false;
   const llvm::BasicBlock* w_bb = write_inst->getParent();
   const llvm::BasicBlock* l_bb = load_inst->getParent();
+  if (!w_bb || !l_bb) return false;
   if (w_bb == l_bb && write_inst->comesBefore(load_inst)) return true;
-  return strict_predecessors(l_bb).count(w_bb) > 0;
+  if (auto it = const_write_succ_bbs.find(w_bb); it != const_write_succ_bbs.end()) {
+    return it->second.contains(l_bb);
+  }
+  llvm::DenseSet<const llvm::BasicBlock*> seen;
+  llvm::SmallVector<const llvm::BasicBlock*, 32> work;
+  for (const llvm::BasicBlock* succ : llvm::successors(w_bb)) {
+    if (succ == l_bb) return true;
+    if (succ && seen.insert(succ).second) work.push_back(succ);
+  }
+  while (!work.empty()) {
+    const llvm::BasicBlock* cur = work.pop_back_val();
+    for (const llvm::BasicBlock* succ : llvm::successors(cur)) {
+      if (succ == l_bb) return true;
+      if (succ && seen.insert(succ).second) work.push_back(succ);
+    }
+  }
+  return false;
 }
 
 bool TargetWriteSummary::ranges_overlap(VA a_va, uint64_t a_bytes, VA b_va, uint64_t b_bytes) const {
@@ -1328,11 +1473,22 @@ bool TargetWriteSummary::ranges_overlap(VA a_va, uint64_t a_bytes, VA b_va, uint
 }
 
 bool TargetWriteSummary::may_alias(const llvm::Instruction* load_inst, VA load_va, uint64_t load_bytes) const {
-  if (unknown_writes.empty() && const_writes.empty()) return false;
   if (load_bytes == 0) return false;
-  for (const llvm::Instruction* w : unknown_writes) {
-    if (write_may_precede(w, load_inst)) return true;
+  if (has_preceding_unknown_write(load_inst, /*for_const_overlay=*/false)) return true;
+  if (!has_preceding_const_write(load_inst)) return false;
+  for (const auto& cw : const_writes) {
+    if (ranges_overlap(load_va, load_bytes, cw.va, cw.bytes) && write_may_precede(cw.inst, load_inst)) {
+      return true;
+    }
   }
+  return false;
+}
+
+bool TargetWriteSummary::may_alias_const_overlay(const llvm::Instruction* load_inst, VA load_va,
+                                                 uint64_t load_bytes) const {
+  if (load_bytes == 0) return false;
+  if (has_preceding_unknown_write(load_inst, /*for_const_overlay=*/true)) return true;
+  if (!has_preceding_const_write(load_inst)) return false;
   for (const auto& cw : const_writes) {
     if (ranges_overlap(load_va, load_bytes, cw.va, cw.bytes) && write_may_precede(cw.inst, load_inst)) {
       return true;

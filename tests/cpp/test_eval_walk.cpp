@@ -1,9 +1,11 @@
+#include "../../src/concolic/eval_lift.hpp"
 #include "../../src/concolic/eval_walk.hpp"
 
 #include <gtest/gtest.h>
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/disasm.hpp>
 #include <karyo/func_summary.hpp>
+#include <karyo/intrinsics.hpp>
 #include <karyo/overlay.hpp>
 #include <karyo/pe_image.hpp>
 #include <karyo/sleigh_engine.hpp>
@@ -1889,5 +1891,181 @@ TEST(EvalWalkTest, OrthogonalTwoValLoadsTrackedStoresAndChainedImageLoads) {
     for (const auto& n : walk.nodes()) {
       EXPECT_FALSE(n.entry_forced_store_va.has_value());
     }
+  }
+}
+
+TEST(EvalWalkTest, LinearChainCoalescePreservesConstOverlayAndResumeRegRecovery) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA rdata_va = 0x140002000ULL;
+
+  // 1. Linear-chain coalescing before `max_refine_blocks`:
+  //    12 sequential `jmp` blocks exceed `max_refine_blocks = 4` raw, but coalesce into 1 block
+  //    before checking the cap, allowing indirect-target refinement to resolve `jmp rax`.
+  {
+    std::vector<uint8_t> text(0x200, 0xCC);
+    for (size_t i = 0; i < 12; ++i) {
+      const size_t off = i * 8;
+      text[off] = 0x90;      // nop
+      text[off + 1] = 0xEB;  // jmp +6 -> next 8-byte slot
+      text[off + 2] = 0x05;
+    }
+    // Block 12 at off=0x60: compute `rax = (base + 0x100) + ((rcx * (rcx + 1)) & 1)` -> always base+0x100
+    // wait: LLVM simplifies `(rcx * (rcx + 1)) & 1` via `mba_simplify`, or simpler: push/pop + `sub rax, rcx; add rax,
+    // rcx` via a conditional diamond whose two arms store the same target into `[rsp-8]` then `jmp [rsp-8]`.
+    const std::vector<uint8_t> tail = {
+        0x48, 0xB8, 0x00, 0x11, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,  // movabs rax, 0x140001100
+        0x48, 0x89, 0x44, 0x24, 0xF8,                                // mov [rsp-8], rax
+        0x85, 0xC9,                                                  // test ecx, ecx
+        0x74, 0x05,                                                  // jz +5 (to off+0x18)
+        0x90, 0x90, 0x90, 0xEB, 0x00,                                // nop; nop; nop; jmp next
+        0xFF, 0x64, 0x24, 0xF8,                                      // jmp qword ptr [rsp-8]
+    };
+    std::memcpy(text.data() + 0x60, tail.data(), tail.size());
+    // Target at 0x140001100 (off=0x100): mov eax, 77; ret
+    const std::vector<uint8_t> tgt = {0xB8, 0x4D, 0x00, 0x00, 0x00, 0xC3};
+    std::memcpy(text.data() + 0x100, tgt.data(), tgt.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.indirect.finite_domain = true;
+    opts.indirect.max_refine_blocks = 4;  // strictly smaller than the 12 raw linear blocks
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_EQ(rep.vm_exits, 1u);
+    EXPECT_TRUE(rep.unresolved_sites.empty());
+    EXPECT_NE(rep.module->to_ir_string().find("ret i64 77"), std::string::npos) << rep.module->to_ir_string();
+  }
+
+  // 2. `CallEffect::clobber_constant_memory` + `karyo.preserves_const_overlay` attribute:
+  //    Regular external call gets `"karyo.preserves_const_overlay"`; `VirtualProtect` (auto-SMC)
+  //    and explicit `clobber_constant_memory = true` do NOT.
+  {
+    std::vector<uint8_t> text = {
+        0x48, 0x83, 0xEC, 0x28,        // sub rsp, 0x28
+        0xE8, 0xF7, 0x00, 0x00, 0x00,  // call 0x140001100 (normal helper)
+        0xE8, 0x02, 0x01, 0x00, 0x00,  // call 0x140001110 (VirtualProtect)
+        0xE8, 0x0D, 0x01, 0x00, 0x00,  // call 0x140001120 (explicit clobber_constant_memory)
+        0x48, 0x83, 0xC4, 0x28,        // add rsp, 0x28
+        0xC3,                          // ret
+    };
+    text.resize(0x200, 0xCC);
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.call_boundary.entry_end_va = base + 0x40;
+    opts.call_boundary.external_ranges = {{base + 0x100, base + 0x200}};
+    CallEffect normal_eff;
+    normal_eff.symbol_name = "my_memset";
+    normal_eff.arity = 1;
+    CallEffect vp_eff;
+    vp_eff.symbol_name = "VirtualProtect";
+    vp_eff.arity = 4;
+    CallEffect smc_eff;
+    smc_eff.symbol_name = "custom_smc";
+    smc_eff.arity = 1;
+    smc_eff.clobber_constant_memory = true;
+    opts.call_boundary.callee_effects[base + 0x100] = normal_eff;
+    opts.call_boundary.callee_effects[base + 0x110] = vp_eff;
+    opts.call_boundary.callee_effects[base + 0x120] = smc_eff;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    EvalLiftResult lifted = lift_eval_walk(walk, "check_const_attr", /*attach_site_bundles=*/false);
+    const llvm::Function* fn = lifted.module->module().getFunction("check_const_attr");
+    ASSERT_NE(fn, nullptr);
+
+    bool saw_normal = false;
+    bool saw_vp = false;
+    bool saw_smc = false;
+    for (const llvm::BasicBlock& bb : *fn) {
+      for (const llvm::Instruction& I : bb) {
+        auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
+        if (!ci || !ci->getCalledFunction()) continue;
+        llvm::StringRef name = ci->getCalledFunction()->getName();
+        if (name == "my_memset") {
+          saw_normal = true;
+          EXPECT_TRUE(ci->hasFnAttr(intrinsics::kAttrPreservesConstOverlay));
+        } else if (name == "VirtualProtect") {
+          saw_vp = true;
+          EXPECT_FALSE(ci->hasFnAttr(intrinsics::kAttrPreservesConstOverlay));
+        } else if (name == "custom_smc") {
+          saw_smc = true;
+          EXPECT_FALSE(ci->hasFnAttr(intrinsics::kAttrPreservesConstOverlay));
+        }
+      }
+    }
+    EXPECT_TRUE(saw_normal);
+    EXPECT_TRUE(saw_vp);
+    EXPECT_TRUE(saw_smc);
+  }
+
+  // 3. `"karyo.regs"` constant GPR recovery during `ConcolicSession::resume()`:
+  //    After a symbolic branch causes `r11` to become a `WayPhi`/symbolic expression whose LLVM
+  //    value simplifies to exact constant `rdata_va` (`0x140002000`), resuming a deferred site
+  //    recovers `r11 = 0x140002000` into the resumed `WalkNode` so `mov eax, [r11]` folds cleanly.
+  {
+    std::vector<uint8_t> rdata(16, 0);
+    const uint32_t magic = 0x13572468U;
+    std::memcpy(rdata.data(), &magic, sizeof(magic));
+
+    std::vector<uint8_t> text(0x180, 0xCC);
+    // Entry at 0x140001000:
+    //   test ecx, ecx; jz arm_b
+    // arm_a: mov r11, 0x140002000; xor r11, rdx; xor r11, rdx; jmp merge
+    // arm_b: mov r11, 0x140002000; add r11, rdx; sub r11, rdx; jmp merge
+    // Wait: make `eval_walk` keep `r11` symbolic by computing `(rdx ^ r10) ^ rdx ^ r10 + 0x140002000`
+    // where `r10` comes from a second symbolic register so `ValueGraph` leaves `r11` symbolic while
+    // LLVM `instcombine` cancels `((a ^ b) ^ a) ^ b -> 0` and folds `r11` to `0x140002000`!
+    const std::vector<uint8_t> entry_code = {
+        0x4D, 0x89, 0xC3,                                            // mov r11, r8
+        0x49, 0x31, 0xD3,                                            // xor r11, rdx
+        0x4D, 0x31, 0xC3,                                            // xor r11, r8
+        0x49, 0x31, 0xD3,                                            // xor r11, rdx  (LLVM -> 0!)
+        0x49, 0xBA, 0x00, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,  // movabs r10, 0x140002000
+        0x4D, 0x01, 0xD3,                                            // add r11, r10  (LLVM -> 0x140002000!)
+        0xE9, 0xE2, 0x00, 0x00, 0x00,                                // jmp 0x140001100 (deferred!)
+    };
+    std::memcpy(text.data(), entry_code.data(), entry_code.size());
+    // Deferred target at 0x140001100:
+    //   mov eax, dword ptr [r11]; ret
+    const std::vector<uint8_t> resume_code = {
+        0x41, 0x8B, 0x03,  // mov eax, dword ptr [r11]
+        0xC3,              // ret
+    };
+    std::memcpy(text.data() + 0x100, resume_code.data(), resume_code.size());
+
+    WalkHarness h(build_pe64(text, rdata));
+    h.ov.add_region(rdata_va, rdata, MemoryMutability::Constant, "rdata");
+
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.call_boundary.defer_vas.insert(base + 0x100);
+    opts.indirect.recover_rsp_on_resume = true;
+    opts.indirect.recover_regs = true;
+    opts.post_opt.level = ConcolicOptLevel::RegsOnly;
+
+    ConcolicReport paused = explorer.explore(h.ov, opts);
+    ASSERT_EQ(paused.jump_indirect_sites.size(), 1u);
+    const uint64_t sid = paused.jump_indirect_sites[0].site_id;
+    ASSERT_NE(paused.session, nullptr);
+
+    // Resume into 0x140001100: `"karyo.regs"` probes `r11 = 0x140002000` into the resumed snapshot!
+    ConcolicResumeOptions ropts;
+    ropts.site_targets[sid] = {base + 0x100};
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ropts.updated_options = opts;
+    ConcolicReport resumed = explorer.resume(h.ov, paused.session, ropts);
+    EXPECT_EQ(resumed.vm_exits, 1u);
+    EXPECT_TRUE(resumed.jump_indirect_sites.empty());
+    EXPECT_NE(resumed.module->to_ir_string().find("ret i64 324478056"), std::string::npos)
+        << "Expected resumed [r11] read to fold via recovered constant GPR r11:\n"
+        << resumed.module->to_ir_string();
   }
 }
