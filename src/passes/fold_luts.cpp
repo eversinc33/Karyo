@@ -451,7 +451,8 @@ struct LutTable {
 std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch, const OverlayMap& overlay,
                                          const ir::TargetWriteSummary& target_writes, const llvm::DataLayout& dl,
                                          const llvm::DominatorTree& dt, BitOriginTracker& tracker,
-                                         FreezeCache& frozen_cache, uint32_t max_combos) {
+                                         FreezeCache& frozen_cache, uint32_t max_combos,
+                                         bool stop_at_multivar_binop = true, bool* out_stopped_at_multivar = nullptr) {
   constexpr unsigned kMaxConeDepth = 48;
   constexpr size_t kMaxConeNodes = 160;
   constexpr unsigned kMaxInnerLoads = 10;
@@ -960,23 +961,37 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
       return add_node(v, dem, std::move(n));
     }
 
-    const bool reaches_load = (v != root_inst) && has_reachable_inner_load(has_reachable_inner_load, v, 0);
-
     // Determine whether `r.base` is a walkable expression whose full value was carried into `v`
     // (walk through so correlated inputs deduplicate), vs. a genuine leaf boundary (`i1` predicate,
-    // shifted high carry/borrow slice of arithmetic, or opaque non-arithmetic value).
+    // shifted high carry/borrow slice of arithmetic, multi-operand arithmetic/bitwise cut when
+    // `stop_at_multivar_binop` is active, or opaque non-arithmetic value).
+    // Check inner-load reachability on `r.base` (not `v`), since `BitOriginTracker` already proved
+    // all demanded bits of `v` depend exclusively on `r.base`.
     auto should_stop_at_slice = [&]() -> bool {
-      if (!sd.is_valid || sd.runs.size() != 1 || reaches_load) return false;
+      if (!sd.is_valid || sd.runs.size() != 1) return false;
       const RawSliceRun& r = sd.runs[0];
+      if (has_reachable_inner_load(has_reachable_inner_load, r.base, 0)) return false;
       if (llvm::isa<llvm::PHINode>(r.base) || llvm::isa<llvm::SelectInst>(r.base)) return false;
       if (llvm::isa<llvm::ICmpInst>(r.base)) return true;
       if (const auto* rbo = llvm::dyn_cast<llvm::BinaryOperator>(r.base)) {
         const unsigned ropc = rbo->getOpcode();
+        const bool is_multivar =
+            !llvm::isa<llvm::Constant>(rbo->getOperand(0)) && !llvm::isa<llvm::Constant>(rbo->getOperand(1));
         if (ropc == llvm::Instruction::And || ropc == llvm::Instruction::Or || ropc == llvm::Instruction::Xor) {
-          return r.base->getType()->isIntegerTy(1);
+          if (r.base->getType()->isIntegerTy(1)) return true;
+          if (stop_at_multivar_binop && is_multivar) {
+            if (out_stopped_at_multivar) *out_stopped_at_multivar = true;
+            return true;
+          }
+          return false;
         }
         if (ropc == llvm::Instruction::Add || ropc == llvm::Instruction::Sub || ropc == llvm::Instruction::Mul) {
-          return r.src_lo > 0;
+          if (r.src_lo > 0) return true;
+          if (stop_at_multivar_binop && is_multivar) {
+            if (out_stopped_at_multivar) *out_stopped_at_multivar = true;
+            return true;
+          }
+          return false;
         }
       }
       if (!llvm::isa<llvm::BinaryOperator>(r.base)) return true;
@@ -1108,7 +1123,9 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
 
     // Cut constant-armed `select` trees (no inner loads) into a compact sparse leaf before
     // expanding their condition chains.
-    if (!reaches_load && llvm::isa<llvm::SelectInst>(v)) {
+    const bool select_reaches_load =
+        (v != root_inst) && llvm::isa<llvm::SelectInst>(v) && has_reachable_inner_load(has_reachable_inner_load, v, 0);
+    if (llvm::isa<llvm::SelectInst>(v) && !select_reaches_load) {
       const int sid = try_sparse_phi_select_leaf();
       if (sid >= 0) return sid;
     }
@@ -1230,7 +1247,7 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
           interior_id = add_node(v, dem, std::move(n));
         }
       }
-    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v); sel && !reaches_load) {
+    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v); sel && !select_reaches_load) {
       const int cc = self(self, sel->getCondition(), depth + 1, 1);
       const int ct = (cc >= 0) ? self(self, sel->getTrueValue(), depth + 1, dem) : -1;
       const int cf = (ct >= 0) ? self(self, sel->getFalseValue(), depth + 1, dem) : -1;
@@ -1862,16 +1879,32 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
           }
         }
 
-        // Analyze `root` as a single bounded LUT cone and attempt synthesis (falling back to
-        // `out_best` for Myhill-Nerode state-chain collapse and known-bit propagation).
+        // Analyze `root` as a single bounded LUT cone using hierarchical cut-based synthesis:
+        // try a minimal-fanin shallow cut (treating multi-operand non-load interior ops as atomic
+        // slice leaves) first, and fall back to deep expansion only when shallow synthesis fails
+        // and at least one multi-operand cut was taken.
         auto try_synthesize_root = [&](llvm::Instruction* root, llvm::IRBuilder<>& B, uint64_t dem_mask,
                                        std::optional<LutTable>& out_best) -> llvm::Value* {
-          auto tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos);
-          if (!tbl) return nullptr;
-          if (llvm::Value* rep = synthesize_lut(*tbl, B, dt, frozen_cache, dem_mask)) {
-            return rep;
+          bool stopped_at_multivar = false;
+          auto tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
+                                      /*stop_at_multivar_binop=*/true, &stopped_at_multivar);
+          if (tbl) {
+            if (llvm::Value* rep = synthesize_lut(*tbl, B, dt, frozen_cache, dem_mask)) {
+              return rep;
+            }
           }
-          out_best = std::move(*tbl);
+          if (stopped_at_multivar) {
+            auto deep_tbl =
+                analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
+                                 /*stop_at_multivar_binop=*/false, nullptr);
+            if (deep_tbl) {
+              if (llvm::Value* rep = synthesize_lut(*deep_tbl, B, dt, frozen_cache, dem_mask)) {
+                return rep;
+              }
+              if (!tbl) tbl = std::move(deep_tbl);
+            }
+          }
+          if (tbl) out_best = std::move(*tbl);
           return nullptr;
         };
 

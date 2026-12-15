@@ -670,7 +670,6 @@ uint32_t fuse_bit_parallel_ops(llvm::Function& F, const llvm::DominatorTree& dt,
       if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(inst)) {
         if (is_canonical_entry_arg_freeze(fr, &frozen_cache) ||
             llvm::isGuaranteedNotToBeUndefOrPoison(fr->getOperand(0), nullptr, fr, &dt)) {
-          ++cone_insts;
           auto res = self(self, fr->getOperand(0), depth + 1);
           if (!res) return fail();
           return finish(res);

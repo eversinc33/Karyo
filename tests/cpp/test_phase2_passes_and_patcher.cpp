@@ -6783,4 +6783,143 @@ exit:
     EXPECT_FALSE(karyo::lut::synthesize_masked(bad_sz, 0).has_value());
     EXPECT_FALSE(karyo::lut::synthesize_masked(bad_sz, 1).has_value());
   }
+
+  // 5. `fuse_bit_parallel_ops` idempotence through `freeze`: walking through a dominating
+  //    `freeze(arg)` must not inflate `cone_insts` and spin re-emitting identical `trunc + not`.
+  {
+    const std::string ir_freeze_not = R"(
+define i32 @freeze_trunc_not_idempotent(i64 %arg) {
+entry:
+  %f = freeze i64 %arg
+  %t = trunc i64 %f to i32
+  %n = xor i32 %t, -1
+  ret i32 %n
+}
+)";
+    auto opt = karyo::LiftedModule::from_ir(ir_freeze_not, karyo::Arch::X86_64);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_EQ(karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, nullptr), 0u) << opt->to_ir_string();
+  }
+
+  // 6. Hierarchical shallow-cut-first LUT folding + deep correlated fallback + `r.base` inner-load check:
+  //    (a) `load[base + 2 * (~((a + b) & 15) & 15)]` where `T[y] = y + 17` must fold via the
+  //        1-input shallow slice cut `y = (a + b)[0..3]` instead of expanding `a + b` into a
+  //        2-input modular-wrap table `32 - ((a + b) mod 16)`.
+  //    (b) `load[base + ((a ^ b) & 15) * 16 + (a & 15)]` where `T[u, v] = (u ^ v) * 3 + 1`
+  //        cannot be synthesized as a single-op/affine function of `(u, v)` directly, so deep
+  //        fallback must expand `u = a ^ b`, cancel `a`, and synthesize `3 * (b & 15) + 1`.
+  //    (c) An un-demanded inner load ORed into high bits of `v` must not block the shallow cut
+  //        on `r.base` when all demanded bits of `v` come exclusively from `r.base`.
+  {
+    karyo::OverlayMap ov;
+    constexpr uint64_t kBaseA = 0x140020000ULL;
+    std::vector<uint8_t> tbl_a(32, 0);
+    for (uint16_t i = 0; i < 16; ++i) {
+      const uint16_t v = static_cast<uint16_t>(i + 17u);
+      tbl_a[i * 2u] = static_cast<uint8_t>(v & 0xFFu);
+      tbl_a[i * 2u + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    }
+    ov.add_region(kBaseA, tbl_a, karyo::MemoryMutability::Constant, "lut_shallow_add");
+
+    auto verify_fold = [&](const std::string& ir) {
+      auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+      auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+      EXPECT_NE(orig, nullptr);
+      EXPECT_NE(opt, nullptr);
+      const uint32_t folded = karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, &ov);
+      EXPECT_EQ(karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, &ov), 0u);
+      std::string err;
+      EXPECT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+      karyo::EquivOptions eq_opts;
+      eq_opts.overlay = &ov;
+      eq_opts.timeout_ms = 5000;
+      auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+      EXPECT_TRUE(eq.equivalent) << eq.reason << "\nOPT:\n" << opt->to_ir_string();
+      return std::make_pair(folded, opt->to_ir_string());
+    };
+
+    const std::string ir_shallow = R"(
+define i16 @lut_over_add_nibble(i16 %a, i16 %b) {
+entry:
+  %sum = add i16 %a, %b
+  %sh = shl i16 %sum, 4
+  %m = and i16 %sh, 240
+  %z = zext i16 %m to i32
+  %inv = xor i32 %z, -1
+  %r = lshr i32 %inv, 4
+  %nib = and i32 %r, 15
+  %off = shl i32 %nib, 1
+  %off64 = zext i32 %off to i64
+  %va = add i64 %off64, 5368840192
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i16, ptr addrspace(1) %ptr, align 1
+  ret i16 %val
+}
+)";
+    auto [folded_a, out_a] = verify_fold(ir_shallow);
+    EXPECT_EQ(folded_a, 1u) << out_a;
+    EXPECT_EQ(out_a.find("load i16"), std::string::npos) << out_a;
+    EXPECT_NE(out_a.find("%sum = add i16 %a, %b"), std::string::npos) << out_a;
+
+    constexpr uint64_t kBaseB = 0x140021000ULL;
+    std::vector<uint8_t> tbl_b(256, 0);
+    for (uint8_t u = 0; u < 16; ++u) {
+      for (uint8_t v = 0; v < 16; ++v) {
+        tbl_b[static_cast<size_t>(u) * 16u + v] = static_cast<uint8_t>(((u ^ v) * 3u) + 1u);
+      }
+    }
+    ov.add_region(kBaseB, tbl_b, karyo::MemoryMutability::Constant, "lut_deep_corr");
+
+    const std::string ir_deep = R"(
+define i8 @lut_deep_correlated_fallback(i8 %a, i8 %b) {
+entry:
+  %u = xor i8 %a, %b
+  %un = and i8 %u, 15
+  %an = and i8 %a, 15
+  %hi = shl i8 %un, 4
+  %idx = or i8 %hi, %an
+  %idx64 = zext i8 %idx to i64
+  %va = add i64 %idx64, 5368844288
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %val
+}
+)";
+    auto [folded_b, out_b] = verify_fold(ir_deep);
+    EXPECT_EQ(folded_b, 1u) << out_b;
+    EXPECT_EQ(out_b.find("load i8"), std::string::npos) << out_b;
+    EXPECT_EQ(out_b.find("xor i8 %a, %b"), std::string::npos) << out_b;
+
+    // (c) Un-demanded inner load in upper bits of `v` must not block shallow cut on `r.base`.
+    constexpr uint64_t kBaseC = 0x140022000ULL;
+    // Non-synthesizable permutation table for the un-demanded upper load.
+    const std::vector<uint8_t> tbl_c = {7, 6, 15, 5, 8, 12, 10, 9, 0, 14, 2, 13, 3, 11, 1, 4};
+    ov.add_region(kBaseC, tbl_c, karyo::MemoryMutability::Constant, "lut_sbox_hi");
+
+    const std::string ir_dead_hi_load = R"(
+define i16 @lut_with_undemanded_hi_load(i16 %a, i16 %b, i64 %c) {
+entry:
+  %ci = and i64 %c, 15
+  %cva = add i64 %ci, 5368848384
+  %cptr = inttoptr i64 %cva to ptr addrspace(1)
+  %cload = load i8, ptr addrspace(1) %cptr, align 1
+  %chi = zext i8 %cload to i32
+  %chish = shl i32 %chi, 8
+  %sum = add i16 %a, %b
+  %lo = and i16 %sum, 15
+  %lo32 = zext i16 %lo to i32
+  %mix = or i32 %chish, %lo32
+  %nib = and i32 %mix, 15
+  %off = shl i32 %nib, 1
+  %off64 = zext i32 %off to i64
+  %va = add i64 %off64, 5368840192
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i16, ptr addrspace(1) %ptr, align 1
+  ret i16 %val
+}
+)";
+    auto [folded_c, out_c] = verify_fold(ir_dead_hi_load);
+    EXPECT_GE(folded_c, 1u) << out_c;
+    EXPECT_EQ(out_c.find("load i16"), std::string::npos) << out_c;
+  }
 }
