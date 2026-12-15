@@ -416,8 +416,7 @@ struct ConcolicOptions {
     /// Forks on symbolic x86 `SETcc` instructions (restricted to `setcc_ranges` when non-empty),
     /// concretizing the destination byte to `1`/`0` in each arm and tagging `NodeKey` polarity.
     bool fork_on_setcc = false;
-    /// Forks on symbolic two-valued `CPUI_LOAD` addresses (`SymVal::twoval`) everywhere, even
-    /// outside `call_boundary.internal_ranges`.
+    /// Forks on symbolic two-valued `CPUI_LOAD` addresses (independent of `call_boundary.internal_ranges`).
     bool fork_two_val_loads = false;
     /// Optional `[start_va, end_va)` filter scoping `fork_on_setcc`; empty means all instructions.
     std::vector<std::pair<VA, VA>> setcc_ranges;

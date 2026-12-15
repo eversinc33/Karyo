@@ -1545,14 +1545,32 @@ ValueFacts::Constraints ValueFacts::constraints_that(ValueId id, uint64_t value,
 }
 
 const std::vector<uint64_t>* ValueFacts::eval_value_set(ValueId root) const {
-  constexpr size_t kMaxValueSet = 64;
+  constexpr size_t kMaxValueSet = 256;
   constexpr size_t kMaxPairProduct = 256;
   constexpr size_t kMaxWalkNodes = 4096;
+  constexpr unsigned kMaxKnownBitsFallbackUnk = 8;  // 2^8 == kMaxValueSet
 
   if (root == 0 || root >= graph_.size()) return nullptr;
   if (auto it = value_set_cache_.find(root); it != value_set_cache_.end()) {
     return it->second ? &(*it->second) : nullptr;
   }
+
+  // Sound `known_bits` fallback used ONLY when exact child value-set evaluation fails (e.g. an
+  // unbounded wide `Unknown` masked to a narrow slice like `arg & 0xF` or a boolean predicate).
+  auto try_known_bits_fallback = [&](ValueId id, unsigned bits) -> std::optional<std::vector<uint64_t>> {
+    const KnownBits kb = known_bits(id);
+    const uint64_t unk = mask_bits(~(kb.zero | kb.one), bits);
+    const unsigned w = static_cast<unsigned>(std::popcount(unk));
+    if (w > kMaxKnownBitsFallbackUnk) return std::nullopt;
+    std::vector<uint64_t> out;
+    out.reserve(size_t{1} << w);
+    uint64_t sub = 0;
+    do {
+      out.push_back(kb.one | sub);
+      sub = (sub - unk) & unk;
+    } while (sub != 0);
+    return out;
+  };
 
   struct Frame {
     ValueId id;
@@ -1586,7 +1604,7 @@ const std::vector<uint64_t>* ValueFacts::eval_value_set(ValueId root) const {
           cit != custom_values_.end() && !cit->second.empty() && cit->second.size() <= kMaxValueSet) {
         value_set_cache_.emplace(f.id, cit->second);
       } else {
-        value_set_cache_.emplace(f.id, std::nullopt);
+        value_set_cache_.emplace(f.id, try_known_bits_fallback(f.id, n.bits));
       }
       continue;
     }
@@ -1608,7 +1626,11 @@ const std::vector<uint64_t>* ValueFacts::eval_value_set(ValueId root) const {
           continue;
         }
         auto lit = value_set_cache_.find(live);
-        value_set_cache_.emplace(f.id, (lit != value_set_cache_.end()) ? lit->second : std::nullopt);
+        if (lit != value_set_cache_.end() && lit->second) {
+          value_set_cache_.emplace(f.id, lit->second);
+        } else {
+          value_set_cache_.emplace(f.id, try_known_bits_fallback(f.id, n.bits));
+        }
         continue;
       }
       if (!f.expanded) {
@@ -1620,7 +1642,7 @@ const std::vector<uint64_t>* ValueFacts::eval_value_set(ValueId root) const {
       auto ait = value_set_cache_.find(n.a);
       auto bit = value_set_cache_.find(n.b);
       if (ait == value_set_cache_.end() || !ait->second || bit == value_set_cache_.end() || !bit->second) {
-        value_set_cache_.emplace(f.id, std::nullopt);
+        value_set_cache_.emplace(f.id, try_known_bits_fallback(f.id, n.bits));
         continue;
       }
       std::vector<uint64_t> merged;
@@ -1630,7 +1652,7 @@ const std::vector<uint64_t>* ValueFacts::eval_value_set(ValueId root) const {
       std::sort(merged.begin(), merged.end());
       merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
       if (merged.size() > kMaxValueSet) {
-        value_set_cache_.emplace(f.id, std::nullopt);
+        value_set_cache_.emplace(f.id, try_known_bits_fallback(f.id, n.bits));
       } else {
         value_set_cache_.emplace(f.id, std::move(merged));
       }
@@ -1678,7 +1700,7 @@ const std::vector<uint64_t>* ValueFacts::eval_value_set(ValueId root) const {
     }
 
     if (n.a == 0) {
-      value_set_cache_.emplace(f.id, std::nullopt);
+      value_set_cache_.emplace(f.id, try_known_bits_fallback(f.id, n.bits));
       continue;
     }
     if (!f.expanded) {
@@ -1690,7 +1712,7 @@ const std::vector<uint64_t>* ValueFacts::eval_value_set(ValueId root) const {
 
     auto ait = value_set_cache_.find(n.a);
     if (ait == value_set_cache_.end() || !ait->second || ait->second->empty()) {
-      value_set_cache_.emplace(f.id, std::nullopt);
+      value_set_cache_.emplace(f.id, try_known_bits_fallback(f.id, n.bits));
       continue;
     }
     std::vector<uint64_t> out;
@@ -1709,7 +1731,7 @@ const std::vector<uint64_t>* ValueFacts::eval_value_set(ValueId root) const {
       auto bit = value_set_cache_.find(n.b);
       if (bit == value_set_cache_.end() || !bit->second || bit->second->empty() ||
           ait->second->size() > kMaxPairProduct / bit->second->size()) {
-        value_set_cache_.emplace(f.id, std::nullopt);
+        value_set_cache_.emplace(f.id, try_known_bits_fallback(f.id, n.bits));
         continue;
       }
       out.reserve(ait->second->size() * bit->second->size());
@@ -1726,13 +1748,13 @@ const std::vector<uint64_t>* ValueFacts::eval_value_set(ValueId root) const {
       }
     }
     if (!ok) {
-      value_set_cache_.emplace(f.id, std::nullopt);
+      value_set_cache_.emplace(f.id, try_known_bits_fallback(f.id, n.bits));
       continue;
     }
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
     if (out.size() > kMaxValueSet) {
-      value_set_cache_.emplace(f.id, std::nullopt);
+      value_set_cache_.emplace(f.id, try_known_bits_fallback(f.id, n.bits));
     } else {
       value_set_cache_.emplace(f.id, std::move(out));
     }

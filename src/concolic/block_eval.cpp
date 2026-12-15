@@ -163,7 +163,8 @@ BlockEvaluator::BlockEvaluator(Context ctx, EvalState& state, WalkPathMeta& meta
                                std::vector<EvalEffect>& effects,
                                const std::map<uint64_t, std::pair<uint32_t, bool>>* init_unique_stack_ptr,
                                const std::map<uint64_t, std::pair<uint32_t, VA>>* init_unique_iat_slot,
-                               bool init_atomic_active, ValueId init_atomic_old_val, ValueId init_atomic_new_val)
+                               bool init_atomic_active, ValueId init_atomic_old_val, ValueId init_atomic_new_val,
+                               std::optional<VA> init_forced_store_va)
     : ctx_(std::move(ctx)),
       state_(state),
       meta_(meta),
@@ -171,7 +172,8 @@ BlockEvaluator::BlockEvaluator(Context ctx, EvalState& state, WalkPathMeta& meta
       effects_(effects),
       atomic_active_(init_atomic_active),
       atomic_old_val_(init_atomic_old_val),
-      atomic_new_val_(init_atomic_new_val) {
+      atomic_new_val_(init_atomic_new_val),
+      init_forced_store_va_(init_forced_store_va) {
   if (init_unique_stack_ptr) init_unique_stack_ptr_ = *init_unique_stack_ptr;
   if (init_unique_iat_slot) init_unique_iat_slot_ = *init_unique_iat_slot;
 }
@@ -1447,6 +1449,35 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
   // Per-instruction unique provenance maps (seeded from mid-block continuation when `start_op_idx > 0`).
   std::map<uint64_t, std::pair<uint32_t, bool>> unique_stack_ptr = init_unique_stack_ptr_;
   std::map<uint64_t, std::pair<uint32_t, VA>> unique_iat_slot = init_unique_iat_slot_;
+  std::optional<VA> forced_store_va = init_forced_store_va_;
+
+  auto build_two_val_addr_eq_cond = [&](const EvalVal& addr, VA va1) -> ValueId {
+    // Build branch condition `addr == rhs_va1`, using `StackBase + rel` when `va1` is local stack
+    // so runtime comparisons match `ptrtoint(%karyo_cstack) + rel`.
+    const bool va1_is_local_stk = ctx_.env.opts().fresh_stack && ctx_.stack_base_val != 0 &&
+                                  ctx_.env.is_local_stack_va(va1) && is_stack_derived(addr);
+    const ValueId rhs_va1 = va1_is_local_stk ? materialize_local_stack_ptr(ctx_.graph, ctx_.stack_base_val, va1,
+                                                                           ctx_.env.opts().stack_base, pbits)
+                                             : ctx_.graph.constant(va1, pbits);
+    if (ctx_.graph.node(addr.id).kind == ValueGraph::Kind::Op &&
+        ctx_.graph.node(addr.id).opcode == ValueGraph::kSelect) {
+      return ctx_.graph.op(static_cast<uint32_t>(ghidra::CPUI_INT_EQUAL), addr.id, rhs_va1, 8);
+    }
+    const ValueId diff = ctx_.graph.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), addr.id, rhs_va1, pbits);
+    return ctx_.graph.op(static_cast<uint32_t>(ghidra::CPUI_INT_EQUAL), diff, ctx_.graph.constant(0, pbits), 8);
+  };
+
+  auto expand_addr_for_two_val = [&](ValueId addr_id, const ValueFacts::Constraints*& out_path_ptr) -> ValueId {
+    ValueId exp_addr = ctx_.expand_for_facts ? ctx_.expand_for_facts(addr_id) : addr_id;
+    out_path_ptr = ctx_.entry_constraints.empty() ? nullptr : &ctx_.entry_constraints;
+    if (ctx_.stack_base_val != 0) {
+      std::map<ValueId, uint64_t> known_sb = ctx_.entry_known;
+      known_sb[ctx_.stack_base_val] = ctx_.env.opts().stack_base;
+      std::unordered_map<ValueId, ValueId> sb_memo;
+      exp_addr = ctx_.facts.with_known(exp_addr, known_sb, sb_memo, out_path_ptr);
+    }
+    return exp_addr;
+  };
 
   auto read_vn_with_uprov = [&](const PCodeVarnode& vn) -> EvalVal {
     EvalVal v = read_vn(vn);
@@ -1613,19 +1644,10 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
             }
           }
 
-          // Check 2-valued concrete load (`fork_two_val_loads` or inside `internal_ranges`).
-          if (!resolve_mem_va(addr.id).has_value() &&
-              (ctx_.env.opts().fork_policy.fork_two_val_loads ||
-               in_va_ranges(ctx_.node_addr, ctx_.env.opts().call_boundary.internal_ranges))) {
-            ValueId exp_addr = ctx_.expand_for_facts ? ctx_.expand_for_facts(addr.id) : addr.id;
-            const ValueFacts::Constraints* path_ptr =
-                ctx_.entry_constraints.empty() ? nullptr : &ctx_.entry_constraints;
-            if (ctx_.stack_base_val != 0) {
-              std::map<ValueId, uint64_t> known_sb = ctx_.entry_known;
-              known_sb[ctx_.stack_base_val] = ctx_.env.opts().stack_base;
-              std::unordered_map<ValueId, ValueId> sb_memo;
-              exp_addr = ctx_.facts.with_known(exp_addr, known_sb, sb_memo, path_ptr);
-            }
+          // Check 2-valued concrete load when explicitly enabled by `fork_policy.fork_two_val_loads`.
+          if (!resolve_mem_va(addr.id).has_value() && ctx_.env.opts().fork_policy.fork_two_val_loads) {
+            const ValueFacts::Constraints* path_ptr = nullptr;
+            const ValueId exp_addr = expand_addr_for_two_val(addr.id, path_ptr);
             if (auto vals = ctx_.facts.values(exp_addr, 2, path_ptr); vals && vals->size() == 2) {
               const VA va0 = (*vals)[0];
               const VA va1 = (*vals)[1];
@@ -1636,24 +1658,7 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
                   write_vn_with_uprov(*op.output, *v0);
                   break;
                 }
-                // Build branch condition `addr == rhs_va1`, using `StackBase + rel` when `va1` is local stack
-                // so runtime comparisons match `ptrtoint(%karyo_cstack) + rel`.
-                const bool va1_is_local_stk = ctx_.env.opts().fresh_stack && ctx_.stack_base_val != 0 &&
-                                              ctx_.env.is_local_stack_va(va1) && is_stack_derived(addr);
-                const ValueId rhs_va1 = va1_is_local_stk
-                                            ? materialize_local_stack_ptr(ctx_.graph, ctx_.stack_base_val, va1,
-                                                                          ctx_.env.opts().stack_base, pbits)
-                                            : ctx_.graph.constant(va1, pbits);
-                ValueId eq_cond = 0;
-                if (ctx_.graph.node(addr.id).kind == ValueGraph::Kind::Op &&
-                    ctx_.graph.node(addr.id).opcode == ValueGraph::kSelect) {
-                  eq_cond = ctx_.graph.op(static_cast<uint32_t>(ghidra::CPUI_INT_EQUAL), addr.id, rhs_va1, 8);
-                } else {
-                  const ValueId diff =
-                      ctx_.graph.op(static_cast<uint32_t>(ghidra::CPUI_INT_SUB), addr.id, rhs_va1, pbits);
-                  eq_cond = ctx_.graph.op(static_cast<uint32_t>(ghidra::CPUI_INT_EQUAL), diff,
-                                          ctx_.graph.constant(0, pbits), 8);
-                }
+                const ValueId eq_cond = build_two_val_addr_eq_cond(addr, va1);
 
                 stop.kind = BlockEvalStop::Kind::MidBlockFork;
                 stop.insn_va = insn_va;
@@ -1709,9 +1714,62 @@ BlockEvalStop BlockEvaluator::evaluate(const CachedBlock& blk, size_t start_insn
           if (atomic_active_ && op_idx == cinsn.atomic_plan.store_idx) {
             break;
           }
-          const EvalVal addr = coerce_val(read_vn_with_uprov(op.inputs[1]), pbits);
           const EvalVal val = read_vn_with_uprov(op.inputs[2]);
-          mem_store(addr, val, op.inputs[2].size, insn_va);
+          const uint32_t store_sz = op.inputs[2].size;
+          if (forced_store_va && insn_idx == start_insn_idx && op_idx == start_op_idx) {
+            const VA chosen_va = *forced_store_va;
+            forced_store_va.reset();
+            const bool chosen_is_local_stk = ctx_.env.opts().fresh_stack && ctx_.env.is_local_stack_va(chosen_va);
+            const EvalVal forced_addr{ctx_.graph.constant(chosen_va, pbits), chosen_is_local_stk, std::nullopt};
+            mem_store(forced_addr, val, store_sz, insn_va);
+            break;
+          }
+          const EvalVal addr = coerce_val(read_vn_with_uprov(op.inputs[1]), pbits);
+          if (!resolve_mem_va(addr.id).has_value() && ctx_.env.opts().indirect.finite_domain &&
+              ctx_.env.opts().indirect.max_rounds > 0) {
+            const ValueFacts::Constraints* path_ptr = nullptr;
+            const ValueId exp_addr = expand_addr_for_two_val(addr.id, path_ptr);
+            if (auto vals = ctx_.facts.values(exp_addr, 2, path_ptr); vals && vals->size() == 2) {
+              const VA va0 = (*vals)[0];
+              const VA va1 = (*vals)[1];
+              const int a0 = ctx_.env.find_arena_index(va0, store_sz);
+              const int a1 = ctx_.env.find_arena_index(va1, store_sz);
+              const bool addr_is_select = ctx_.graph.node(addr.id).kind == ValueGraph::Kind::Op &&
+                                          ctx_.graph.node(addr.id).opcode == ValueGraph::kSelect;
+              if (a0 >= 0 && a1 >= 0 && (a0 == a1 || !is_stack_derived(addr) || addr_is_select)) {
+                const ValueId eq_cond = build_two_val_addr_eq_cond(addr, va1);
+                stop.kind = BlockEvalStop::Kind::MidBlockFork;
+                stop.insn_va = insn_va;
+                stop.insn_next_va = insn_next_va;
+                stop.branch_cond = eq_cond;
+
+                auto fill_store_arm = [&](BlockEvalStop::ForkArm& arm, VA chosen_va, uint8_t btag) {
+                  arm.insn_idx = insn_idx;
+                  arm.op_idx = op_idx;
+                  arm.forced_store_va = chosen_va;
+                  arm.state = state_;
+                  arm.meta = meta_;
+                  arm.meta.branch_tag = btag;
+                  if (op_idx > 0) {
+                    arm.uniques = uniques_;
+                    arm.unique_stack_ptr = unique_stack_ptr;
+                    arm.unique_iat_slot = unique_iat_slot;
+                    arm.atomic_active = atomic_active_;
+                    arm.atomic_old_val = atomic_old_val_;
+                    arm.atomic_new_val = atomic_new_val_;
+                  }
+                  arm.extra_constraints = ctx_.facts.constraints_that(exp_addr, chosen_va, /*differs=*/false);
+                  for (const auto& [k, v] : ctx_.facts.decided_by(exp_addr, chosen_va)) {
+                    if (k != ctx_.stack_base_val) arm.extra_known[k] = v;
+                  }
+                };
+                fill_store_arm(stop.true_arm, va1, 1);
+                fill_store_arm(stop.false_arm, va0, 2);
+                return stop;
+              }
+            }
+          }
+          mem_store(addr, val, store_sz, insn_va);
           break;
         }
 

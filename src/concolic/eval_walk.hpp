@@ -535,7 +535,7 @@ struct WalkNodeKey {
   size_t op_idx = 0;
   uint64_t decides_tag = 0;
 
-  bool is_block_entry() const { return insn_idx == 0 && op_idx == 0; }
+  bool is_block_entry() const { return insn_idx == 0 && op_idx == 0 && decides_tag == 0; }
 
   bool operator<(const WalkNodeKey& o) const {
     if (!(base == o.base)) return base < o.base;
@@ -568,13 +568,14 @@ struct WalkNode {
   bool is_loop_header = false;
   bool dead = false;
 
-  // Instruction-local `Unique` & locked-atomic state carried ONLY into mid-block continuation nodes (`op_idx > 0`).
+  // Instruction-local `Unique`, locked-atomic, & forced-store state carried ONLY into mid-block continuation nodes.
   std::map<uint64_t, EvalCell> entry_uniques;
   std::map<uint64_t, std::pair<uint32_t, bool>> entry_unique_stack_ptr;
   std::map<uint64_t, std::pair<uint32_t, VA>> entry_unique_iat_slot;
   bool entry_atomic_active = false;
   ValueId entry_atomic_old_val = 0;
   ValueId entry_atomic_new_val = 0;
+  std::optional<VA> entry_forced_store_va;
 
   std::vector<WalkIncoming> incoming;
   EvalState entry_state;
@@ -626,7 +627,7 @@ struct BlockEvalStop {
   VA true_va = 0;
   VA false_va = 0;
 
-  // MidBlockFork (side-effecting intra-block CBRANCH, SETcc fork, or fork_two_val_loads)
+  // MidBlockFork (side-effecting intra-block CBRANCH, SETcc fork, fork_two_val_loads, or 2-valued tracked CPUI_STORE)
   struct ForkArm {
     size_t insn_idx = 0;
     size_t op_idx = 0;
@@ -638,6 +639,7 @@ struct BlockEvalStop {
     bool atomic_active = false;
     ValueId atomic_old_val = 0;
     ValueId atomic_new_val = 0;
+    std::optional<VA> forced_store_va;
     std::map<ValueId, uint64_t> extra_known;
     ValueFacts::Constraints extra_constraints;
     bool is_unexplored = false;
@@ -678,7 +680,8 @@ class BlockEvaluator {
                  std::vector<EvalEffect>& effects,
                  const std::map<uint64_t, std::pair<uint32_t, bool>>* init_unique_stack_ptr = nullptr,
                  const std::map<uint64_t, std::pair<uint32_t, VA>>* init_unique_iat_slot = nullptr,
-                 bool init_atomic_active = false, ValueId init_atomic_old_val = 0, ValueId init_atomic_new_val = 0);
+                 bool init_atomic_active = false, ValueId init_atomic_old_val = 0, ValueId init_atomic_new_val = 0,
+                 std::optional<VA> init_forced_store_va = std::nullopt);
 
   BlockEvalStop evaluate(const CachedBlock& blk, size_t start_insn_idx, size_t start_op_idx);
 
@@ -738,6 +741,7 @@ class BlockEvaluator {
   bool atomic_active_ = false;
   ValueId atomic_old_val_ = 0;
   ValueId atomic_new_val_ = 0;
+  std::optional<VA> init_forced_store_va_;
   VA cur_insn_va_ = 0;
   std::map<uint64_t, std::pair<uint32_t, bool>> init_unique_stack_ptr_;
   std::map<uint64_t, std::pair<uint32_t, VA>> init_unique_iat_slot_;

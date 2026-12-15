@@ -1681,3 +1681,199 @@ TEST(EvalWalkTest, ArenaThreadPrivateSummaryAndFactsCache) {
     EXPECT_EQ(*folded, 7u);
   }
 }
+
+TEST(EvalWalkTest, OrthogonalTwoValLoadsTrackedStoresAndChainedImageLoads) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA rdata_va = 0x140002000ULL;
+
+  // 1. `internal_ranges` must NOT silently force `fork_two_val_loads` on 2-valued immutable constant loads:
+  //    the load stays a straight-line `kImageLoad` (zero `MidBlockFork` splits).
+  {
+    std::vector<uint8_t> text = {
+        0x83, 0xE1, 0x01,                                            // and ecx, 1
+        0x48, 0xBA, 0x00, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,  // mov rdx, 0x140002000
+        0x0F, 0xB7, 0x04, 0x4A,                                      // movzx eax, word ptr [rdx + rcx*2]
+        0xC3,                                                        // ret
+    };
+    std::vector<uint8_t> rdata = {0x11, 0x00, 0x22, 0x00};
+    WalkHarness h(build_pe64(text, rdata));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.fork_policy.fork_two_val_loads = false;
+    opts.indirect.finite_domain = true;
+    opts.call_boundary.internal_ranges = {{base, base + 0x100}};
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    EXPECT_EQ(walk.nodes_emitted(), 1u);
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    EXPECT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    ValueId rv = entry.term.return_value;
+    while (walk.graph().node(rv).kind == ValueGraph::Kind::Op &&
+           walk.graph().node(rv).opcode == static_cast<uint32_t>(ghidra::CPUI_INT_ZEXT)) {
+      rv = walk.graph().node(rv).a;
+    }
+    EXPECT_EQ(walk.graph().node(rv).opcode, ValueGraph::kImageLoad);
+  }
+
+  // 2. 2-valued local-stack `CPUI_STORE` (`mov [rax], rdx` where `rax in {rsp-0x10, rsp-0x20}`) forks
+  //    cleanly on `addr == StackBase + rel` without leaking synthetic stack VAs or falsely marking
+  //    `stack_addr_escaped`, and preserves concrete slot contents on both arms.
+  {
+    std::vector<uint8_t> text = {
+        0xC7, 0x44, 0x24, 0xF0, 0x10, 0x00, 0x00, 0x00,  // mov dword ptr [rsp-0x10], 0x10
+        0xC7, 0x44, 0x24, 0xE0, 0x20, 0x00, 0x00, 0x00,  // mov dword ptr [rsp-0x20], 0x20
+        0x48, 0x8D, 0x44, 0x24, 0xF0,                    // lea rax, [rsp-0x10]
+        0x48, 0x8D, 0x5C, 0x24, 0xE0,                    // lea rbx, [rsp-0x20]
+        0x85, 0xC9,                                      // test ecx, ecx
+        0x48, 0x0F, 0x44, 0xC3,                          // cmovz rax, rbx
+        0x89, 0x10,                                      // mov dword ptr [rax], edx
+        0x8B, 0x44, 0x24, 0xF0,                          // mov eax, dword ptr [rsp-0x10]
+        0x03, 0x44, 0x24, 0xE0,                          // add eax, dword ptr [rsp-0x20]
+        0xC3,                                            // ret
+    };
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.fork_policy.fork_two_val_loads = false;
+    opts.indirect.finite_domain = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::CondBranch);
+    // No synthetic stack VA leak in branch condition.
+    std::vector<ValueId> wl{entry.term.cond};
+    while (!wl.empty()) {
+      ValueId cur = wl.back();
+      wl.pop_back();
+      if (auto c = walk.graph().constant_of(cur)) {
+        EXPECT_FALSE(*c >= opts.stack_base && *c < env.stack_arena_end())
+            << "Synthetic stack VA leaked into 2-val store fork cond: 0x" << std::hex << *c;
+      }
+      const auto& nd = walk.graph().node(cur);
+      if (nd.kind == ValueGraph::Kind::Op) {
+        if (nd.a) wl.push_back(nd.a);
+        if (nd.b) wl.push_back(nd.b);
+        if (nd.opcode == ValueGraph::kSelect && nd.imm) wl.push_back(static_cast<ValueId>(nd.imm));
+      }
+    }
+    int rets = 0;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      EXPECT_FALSE(n.exit_stack_addr_escaped) << "Spurious stack_addr_escaped on forked 2-val stack store";
+      if (n.term.kind == WalkTerminator::Kind::Return) {
+        ++rets;
+        EXPECT_NE(walk.graph().node(n.term.return_value).kind, ValueGraph::Kind::Unknown);
+      }
+    }
+    EXPECT_EQ(rets, 2);
+  }
+
+  // 3. `ValueFacts::eval_value_set` retains exact finite domains through 5 chained `kImageLoad` stages
+  //    mixing 5 independent 4-bit nibble slices (`16^5 > kMaxCases`) via the `known_bits` fallback.
+  {
+    ValueGraph g;
+    // Small 16-entry LUT at `rdata_va` mapping nibble `i -> (i & 1)` (binary carry output).
+    std::array<uint8_t, 32> lut{};
+    for (size_t i = 0; i < 32; ++i)
+      lut[i] = static_cast<uint8_t>((i >> 4) ^ (i & 1u));
+    ValueFacts facts(g, [&](uint64_t va, unsigned sz) -> std::optional<uint64_t> {
+      if (sz != 1 || va < rdata_va || va >= rdata_va + lut.size()) return std::nullopt;
+      return lut[static_cast<size_t>(va - rdata_va)];
+    });
+    ValueId arg = g.unknown(64);
+    ValueId carry = g.constant(0, 64);
+    for (unsigned stage = 0; stage < 5; ++stage) {
+      ValueId shifted = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_RIGHT), arg, g.constant(stage * 4u, 64), 64);
+      ValueId nib = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), shifted, g.constant(0xFu, 64), 64);
+      ValueId c_sh = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_LEFT), carry, g.constant(4, 64), 64);
+      ValueId idx = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_OR), c_sh, nib, 64);
+      ValueId addr = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), g.constant(rdata_va, 64), idx, 64);
+      ValueId ld = g.image_load(addr, 1);
+      carry = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ZEXT), ld, 0, 64);
+    }
+    auto vals = facts.values(carry, 4);
+    ASSERT_TRUE(vals.has_value());
+    EXPECT_EQ(*vals, (std::vector<uint64_t>{0, 1}));
+  }
+
+  // 4. 2-valued local-stack `CPUI_STORE` at `(insn_idx == 0, op_idx == 0)` of a target block produces
+  //    synthetic mid-block arms (`is_block_entry() == false`), never inflating `nodes_emitted()`.
+  {
+    std::vector<uint8_t> text(0x40, 0xCC);
+    const std::vector<uint8_t> head = {
+        0xC7, 0x44, 0x24, 0xF0, 0x10, 0x00, 0x00, 0x00,  // mov dword ptr [rsp-0x10], 0x10
+        0xC7, 0x44, 0x24, 0xE0, 0x20, 0x00, 0x00, 0x00,  // mov dword ptr [rsp-0x20], 0x20
+        0x48, 0x8D, 0x44, 0x24, 0xF0,                    // lea rax, [rsp-0x10]
+        0x48, 0x8D, 0x5C, 0x24, 0xE0,                    // lea rbx, [rsp-0x20]
+        0x85, 0xC9,                                      // test ecx, ecx
+        0x48, 0x0F, 0x44, 0xC3,                          // cmovz rax, rbx
+        0xEB, 0x0E,                                      // jmp +0x0E -> 0x140001030
+    };
+    std::memcpy(text.data(), head.data(), head.size());
+    const std::vector<uint8_t> tail = {
+        0x89, 0x10,              // 0x140001030 (insn 0, op 0): mov dword ptr [rax], edx
+        0x8B, 0x44, 0x24, 0xF0,  // mov eax, dword ptr [rsp-0x10]
+        0x03, 0x44, 0x24, 0xE0,  // add eax, dword ptr [rsp-0x20]
+        0xC3,                    // ret
+    };
+    std::memcpy(text.data() + 0x30, tail.data(), tail.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.fork_policy.fork_two_val_loads = false;
+    opts.indirect.finite_domain = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    // Only the 2 architectural blocks (`base` and `base+0x30`) count as block entries.
+    EXPECT_EQ(walk.nodes_emitted(), 2u);
+    int store_mid_nodes = 0;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      if (n.entry_forced_store_va.has_value()) {
+        EXPECT_FALSE(n.key.is_block_entry());
+        ++store_mid_nodes;
+      }
+    }
+    EXPECT_EQ(store_mid_nodes, 2);
+  }
+
+  // 5. 2-valued stack-derived store where one arm lands outside `karyo_cstack` (upper OOB / caller stack)
+  //    MUST fail closed (no `MidBlockFork`, no synthetic stack VA leak, preserves exact semantics on OOB arm).
+  {
+    std::vector<uint8_t> text = {
+        0xC7, 0x44, 0x24, 0xF0, 0x11, 0x11, 0x11, 0x11,  // mov dword ptr [rsp-0x10], 0x11111111
+        0x83, 0xE1, 0x01,                                // and ecx, 1
+        0x48, 0xC1, 0xE1, 0x06,                          // shl rcx, 6  (delta in {0, 0x40})
+        0x48, 0x8D, 0x44, 0x0C, 0xF0,                    // lea rax, [rsp + rcx - 0x10] (va1 = stack_top+0x30 > end)
+        0x89, 0x10,                                      // mov dword ptr [rax], edx
+        0x8B, 0x44, 0x24, 0xF0,                          // mov eax, dword ptr [rsp-0x10]
+        0xC3,                                            // ret
+    };
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.fork_policy.fork_two_val_loads = false;
+    opts.indirect.finite_domain = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    EXPECT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    EXPECT_EQ(walk.nodes_emitted(), 1u);
+    for (const auto& n : walk.nodes()) {
+      EXPECT_FALSE(n.entry_forced_store_va.has_value());
+    }
+  }
+}

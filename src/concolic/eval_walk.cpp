@@ -696,6 +696,7 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
   const bool init_atomic_active = nodes_[node_id].entry_atomic_active;
   const ValueId init_atomic_old = nodes_[node_id].entry_atomic_old_val;
   const ValueId init_atomic_new = nodes_[node_id].entry_atomic_new_val;
+  const std::optional<VA> init_forced_store_va = nodes_[node_id].entry_forced_store_va;
   const std::map<ValueId, uint64_t> entry_known = nodes_[node_id].entry_known;
   const ValueFacts::Constraints entry_constraints = nodes_[node_id].entry_constraints;
 
@@ -719,7 +720,7 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
       record_deps ? &cf_deps : nullptr,
   };
   BlockEvaluator bev(std::move(bctx), st, meta, uniques, effects, &init_u_stk, &init_u_iat, init_atomic_active,
-                     init_atomic_old, init_atomic_new);
+                     init_atomic_old, init_atomic_new, init_forced_store_va);
   BlockEvalStop stop = bev.evaluate(blk, start_insn, start_op);
 
   nodes_[node_id].effects = std::move(effects);
@@ -938,6 +939,7 @@ uint32_t EvalWalk::create_mid_block_node(uint32_t from_id, uint32_t edge_tag, VA
   mn.entry_atomic_active = arm.atomic_active;
   mn.entry_atomic_old_val = arm.atomic_old_val;
   mn.entry_atomic_new_val = arm.atomic_new_val;
+  mn.entry_forced_store_va = arm.forced_store_va;
   WalkIncoming inc;
   inc.from_node = from_id;
   inc.edge_tag = edge_tag;
