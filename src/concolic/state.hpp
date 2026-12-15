@@ -61,12 +61,26 @@ llvm::Type* resolve_call_ret_ty(Arch arch, uint32_t ret_bits, llvm::LLVMContext&
 /// Returns the number of register arguments (`ECX`/`EDX`) for an x86 LLVM calling convention.
 int x86_cc_reg_arg_count(llvm::CallingConv::ID cc);
 
+/// Returns true iff `cc` is an x86-32 callee-cleanup calling convention (`stdcall`/`thiscall`/`fastcall`).
+bool is_x86_callee_cleanup_cc(llvm::CallingConv::ID cc);
+
 /// Maps an `X86CallingConv` hint to its initial LLVM calling convention and register-arg count.
 void map_x86_calling_conv(X86CallingConv eff_cc, llvm::CallingConv::ID auto_fallback_cc, uint32_t& io_stdcall_pop,
                           llvm::CallingConv::ID& out_cc, int& out_reg_arg_count);
 
+/// Reconciles an x86-32 `i32` argument count `io_arity` against known `stdcall_pop` cleanup bytes
+/// (or a callee-cleanup convention with `stdcall_pop == 0` when `io_arity < 0`). Returns true iff
+/// `io_arity` was determined from `stdcall_pop` / callee-cleanup rules.
+bool reconcile_x86_stack_pop_arity(llvm::CallingConv::ID llvm_cc, uint32_t stdcall_pop, int x86_reg_arg_count,
+                                   int& io_arity);
+
 /// Finalizes x86 `stdcall` stack cleanup bytes or `Auto` -> `X86_StdCall` promotion for a known `arity`.
 void finalize_x86_calling_conv(X86CallingConv eff_cc, int arity, bool allow_synth_pop, uint32_t& io_stdcall_pop,
                                llvm::CallingConv::ID& io_cc, int x86_reg_arg_count);
+
+/// Fills unspecified `win32_abi_db` / COFF `@N` ABI defaults (`calling_conv`, `stdcall_pop_bytes`,
+/// `is_variadic`) on an explicit `CallEffect` after stripping any `__karyo_iat_` prefix, without
+/// overwriting caller-specified `arity`, `calling_conv`, or `stdcall_pop_bytes`.
+void apply_default_win32_abi_to_explicit_effect(Arch arch, CallEffect& eff);
 
 }  // namespace karyo::concolic

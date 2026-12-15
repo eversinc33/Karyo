@@ -791,7 +791,8 @@ class ExplorerSession {
             CallEffect eff;
             WalkTargetKind kind = env_->classify_transfer(empty_st, empty_meta, /*has_target=*/true, target,
                                                           /*is_call_or_jmp_out=*/true, eff, /*site_pc=*/0,
-                                                          /*record_auto_bound=*/false);
+                                                          /*record_auto_bound=*/false, /*bypass_defer=*/false,
+                                                          /*record_unknown_api=*/true);
             if (kind != WalkTargetKind::ExternalCall || eff.symbol_name.empty()) return std::nullopt;
             return eff;
           },
@@ -844,6 +845,12 @@ class ExplorerSession {
     out.first_vip_lost_va = walk_->first_vip_lost_va();
     out.first_rsp_lost_va = walk_->first_rsp_lost_va();
     out.resolved_indirect = walk_->resolved_indirect();
+    for (const UnknownApiDiagnostic& diag : env_->unknown_apis()) {
+      auto cit = opts.call_boundary.callee_effects.find(diag.synth_va);
+      if (cit == opts.call_boundary.callee_effects.end() || !is_call_effect_abi_resolved(arch, cit->second)) {
+        out.unknown_apis.push_back(diag);
+      }
+    }
     out.unresolved_sites.insert(out.unresolved_sites.end(), opt_unresolved_sites.begin(), opt_unresolved_sites.end());
 
     // Build architectural `places` and collapsed architectural `edges`.

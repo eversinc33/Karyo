@@ -1,5 +1,6 @@
 #include "eval_walk.hpp"
 
+#include <karyo/coff_symbols.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/pcode_lowering.hpp>
 #include <karyo/win32_abi_db.hpp>
@@ -813,22 +814,29 @@ bool EvalWalkEnv::is_auto_inline_leaf(VA target) {
   return ok;
 }
 
-void EvalWalkEnv::populate_iat_call_effect(const IATImportBinding& binding, CallEffect& out_eff) const {
-  out_eff.symbol_name = std::string(intrinsics::kSymIatPrefix) + binding.name;
-  out_eff.arity = -1;
-  out_eff.stdcall_pop_bytes = binding.stdcall_bytes;
-  if (auto sig = lookup_win32_api(binding.name)) {
-    out_eff.arity = static_cast<int>(sig->num_args);
-    if (arch_ == Arch::X86 && out_eff.stdcall_pop_bytes == 0) {
-      out_eff.stdcall_pop_bytes = sig->x86_stdcall_pop_bytes();
-    }
-    if (sig->is_noreturn) {
-      out_eff.is_noreturn = true;
-    }
+void EvalWalkEnv::record_unknown_iat_if_needed(const IATImportBinding& binding) const {
+  const Win32ApiAbiStatus status = classify_win32_api_abi(arch_, binding.name);
+  if (status == Win32ApiAbiStatus::Known) return;
+  if (unknown_api_vas_.insert(binding.synth_va).second) {
+    unknown_apis_.push_back(UnknownApiDiagnostic{
+        binding.synth_va,
+        binding.iat_va,
+        binding.dll,
+        binding.name,
+        format_unknown_api_diagnostic(arch_, binding.dll, binding.name, binding.synth_va, binding.iat_va, status),
+    });
   }
+}
+
+void EvalWalkEnv::populate_iat_call_effect(const IATImportBinding& binding, CallEffect& out_eff,
+                                           bool record_diagnostic) const {
+  populate_iat_effect_base(binding, arch_, out_eff);
   if (opts_.call_boundary.noreturn_vas.contains(binding.synth_va) ||
       opts_.call_boundary.noreturn_vas.contains(binding.iat_va)) {
     out_eff.is_noreturn = true;
+  }
+  if (record_diagnostic) {
+    record_unknown_iat_if_needed(binding);
   }
 }
 
@@ -855,7 +863,8 @@ void EvalWalkEnv::apply_func_summary(VA target, CallEffect& eff) {
 
 WalkTargetKind EvalWalkEnv::classify_transfer(const EvalState& state, const WalkPathMeta& meta, bool has_target,
                                               VA target, bool is_call_or_jmp_out, CallEffect& out_eff, VA site_pc,
-                                              bool record_auto_bound, bool bypass_defer) {
+                                              bool record_auto_bound, bool bypass_defer,
+                                              std::optional<bool> record_unknown_api) {
   out_eff = CallEffect{};
   out_eff.arity = (arch_ == Arch::X86_64) ? 4 : 2;
 
@@ -875,12 +884,37 @@ WalkTargetKind EvalWalkEnv::classify_transfer(const EvalState& state, const Walk
     eff.symbol_name = ss.str();
   };
 
+  auto maybe_record_unresolved_iat_effect = [&](const CallEffect& eff) {
+    if (!record_unknown_api.value_or(record_auto_bound) || is_call_effect_abi_resolved(arch_, eff)) return;
+    if (auto iit = synth_imports_.find(target); iit != synth_imports_.end()) {
+      record_unknown_iat_if_needed(iit->second);
+      return;
+    }
+    auto iat_sym = parse_karyo_iat_symbol(eff.symbol_name, Arch::X86_64);
+    if (!iat_sym) return;
+    if (overlay_.is_mapped(target, 2)) {
+      if (auto ins = disasm_.decode_one(overlay_, target); ins && ins->is_branch && !ins->is_conditional &&
+                                                           !ins->is_call && ins->is_indirect &&
+                                                           ins->mem_target.has_value()) {
+        if (auto mit = iat_imports_.find(*ins->mem_target); mit != iat_imports_.end()) {
+          record_unknown_iat_if_needed(mit->second);
+          return;
+        }
+      }
+    }
+    for (const auto& [sva, binding] : synth_imports_) {
+      if (binding.name == *iat_sym) {
+        record_unknown_iat_if_needed(binding);
+        return;
+      }
+    }
+  };
+
   auto finalize_explicit_effect = [&](CallEffect& eff) {
     fill_fallback_symbol(eff);
-    if (arch_ == Arch::X86 && eff.stdcall_pop_bytes == 0 && eff.calling_conv == X86CallingConv::Auto) {
-      eff.stdcall_pop_bytes = win32_stdcall_pop_bytes(eff.symbol_name);
-    }
+    apply_default_win32_abi_to_explicit_effect(arch_, eff);
     if (opts_.call_boundary.noreturn_vas.contains(target)) eff.is_noreturn = true;
+    maybe_record_unresolved_iat_effect(eff);
     if (record_auto_bound) record_auto_bound_symbol(eff, target);
   };
 
@@ -916,7 +950,8 @@ WalkTargetKind EvalWalkEnv::classify_transfer(const EvalState& state, const Walk
   }
 
   if (auto iit = synth_imports_.find(target); iit != synth_imports_.end()) {
-    populate_iat_call_effect(iit->second, out_eff);
+    populate_iat_call_effect(iit->second, out_eff,
+                             /*record_diagnostic=*/record_unknown_api.value_or(record_auto_bound));
     return WalkTargetKind::ExternalCall;
   }
 
@@ -1142,16 +1177,16 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffec
   CallAbiPlan plan;
   plan.arity = eff.arity;
   plan.stdcall_pop = eff.stdcall_pop_bytes;
-  plan.x86_cc = eff.calling_conv;
+  const X86CallingConv eff_cc = (arch_ == Arch::X86 && eff.is_variadic) ? X86CallingConv::Cdecl : eff.calling_conv;
+  plan.x86_cc = eff_cc;
   plan.ret_bits = (arch_ == Arch::X86 && eff.ret_bits == 64u) ? 64u : ptr_bits_;
 
   if (arch_ == Arch::X86) {
-    map_x86_calling_conv(eff.calling_conv, llvm::CallingConv::C, plan.stdcall_pop, plan.llvm_cc,
-                         plan.x86_reg_arg_count);
+    map_x86_calling_conv(eff_cc, llvm::CallingConv::C, plan.stdcall_pop, plan.llvm_cc, plan.x86_reg_arg_count);
   }
 
   const bool reuse_existing =
-      existing != nullptr && eff.calling_conv == X86CallingConv::Auto && eff.stdcall_pop_bytes == 0;
+      !eff.is_variadic && existing != nullptr && eff_cc == X86CallingConv::Auto && eff.stdcall_pop_bytes == 0;
 
   if (reuse_existing) {
     plan.arity = existing->arity;
@@ -1162,9 +1197,9 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffec
       plan.stdcall_pop = existing->stdcall_pop;
     }
   } else if (plan.arity < 0) {
-    if (arch_ == Arch::X86 && plan.stdcall_pop > 0 && (plan.stdcall_pop % 4u) == 0 &&
-        plan.stdcall_pop <= kMaxStdcallPopBytes) {
-      plan.arity = static_cast<int>(plan.stdcall_pop / 4u) + plan.x86_reg_arg_count;
+    if (arch_ == Arch::X86 &&
+        reconcile_x86_stack_pop_arity(plan.llvm_cc, plan.stdcall_pop, plan.x86_reg_arg_count, plan.arity)) {
+      // `plan.arity` determined from x86 stack-cleanup bytes or 0-pop callee-cleanup convention.
     } else {
       plan.arity =
           infer_stack_arity(state, sp_at_call, arch_ == Arch::X86_64 ? 4 : 0, max_stack_args) + plan.x86_reg_arg_count;
@@ -1173,19 +1208,16 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffec
     plan.arity = kMaxCallArity;
   }
 
-  if (arch_ == Arch::X86 && !reuse_existing && eff.calling_conv == X86CallingConv::Auto && plan.stdcall_pop > 0 &&
-      (plan.stdcall_pop % 4u) == 0 && plan.stdcall_pop <= kMaxStdcallPopBytes) {
-    const int expected_stack_args = static_cast<int>(plan.stdcall_pop / 4u);
-    if (std::max(0, plan.arity - plan.x86_reg_arg_count) != expected_stack_args) {
-      plan.arity = expected_stack_args + plan.x86_reg_arg_count;
-    }
+  if (arch_ == Arch::X86 && !reuse_existing && plan.stdcall_pop > 0) {
+    reconcile_x86_stack_pop_arity(plan.llvm_cc, plan.stdcall_pop, plan.x86_reg_arg_count, plan.arity);
   }
 
   if (arch_ == Arch::X86) {
     if (!reuse_existing) {
-      finalize_x86_calling_conv(eff.calling_conv, plan.arity, /*allow_synth_pop=*/eff.arity >= 0, plan.stdcall_pop,
-                                plan.llvm_cc, plan.x86_reg_arg_count);
-    } else if (plan.llvm_cc == llvm::CallingConv::C) {
+      finalize_x86_calling_conv(eff_cc, plan.arity, /*allow_synth_pop=*/eff.arity >= 0, plan.stdcall_pop, plan.llvm_cc,
+                                plan.x86_reg_arg_count);
+    }
+    if (plan.llvm_cc == llvm::CallingConv::C) {
       plan.stdcall_pop = 0;
     }
   }
@@ -1197,20 +1229,24 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_indirect_call_plan(int arity, cons
   CallAbiPlan plan;
   plan.arity = arity;
   plan.stdcall_pop = eff_override ? eff_override->stdcall_pop_bytes : 0;
-  plan.x86_cc = eff_override ? eff_override->calling_conv : X86CallingConv::Auto;
+  const X86CallingConv eff_cc =
+      !eff_override
+          ? X86CallingConv::Auto
+          : ((arch_ == Arch::X86 && eff_override->is_variadic) ? X86CallingConv::Cdecl : eff_override->calling_conv);
+  plan.x86_cc = eff_cc;
   plan.ret_bits = (arch_ == Arch::X86 && eff_override && eff_override->ret_bits == 64u) ? 64u : ptr_bits_;
 
   if (arch_ == Arch::X86 && eff_override) {
-    map_x86_calling_conv(eff_override->calling_conv, llvm::CallingConv::C, plan.stdcall_pop, plan.llvm_cc,
-                         plan.x86_reg_arg_count);
+    map_x86_calling_conv(eff_cc, llvm::CallingConv::C, plan.stdcall_pop, plan.llvm_cc, plan.x86_reg_arg_count);
   }
 
   if (eff_override && eff_override->arity >= 0) {
     plan.arity = std::min(eff_override->arity, kMaxCallArity);
+    if (arch_ == Arch::X86 && plan.stdcall_pop > 0) {
+      reconcile_x86_stack_pop_arity(plan.llvm_cc, plan.stdcall_pop, plan.x86_reg_arg_count, plan.arity);
+    }
   } else if (plan.arity < 0 && arch_ == Arch::X86) {
-    if (plan.stdcall_pop > 0 && (plan.stdcall_pop % 4u) == 0 && plan.stdcall_pop <= kMaxStdcallPopBytes) {
-      plan.arity = static_cast<int>(plan.stdcall_pop / 4u) + plan.x86_reg_arg_count;
-    } else {
+    if (!reconcile_x86_stack_pop_arity(plan.llvm_cc, plan.stdcall_pop, plan.x86_reg_arg_count, plan.arity)) {
       plan.arity = infer_stack_arity(state, sp_at_call, 0) + plan.x86_reg_arg_count;
     }
   } else if (arch_ == Arch::X86_64) {
@@ -1219,9 +1255,14 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_indirect_call_plan(int arity, cons
     plan.arity = std::max(0, plan.arity);
   }
 
-  if (arch_ == Arch::X86 && eff_override) {
-    finalize_x86_calling_conv(eff_override->calling_conv, plan.arity, /*allow_synth_pop=*/(eff_override->arity >= 0),
-                              plan.stdcall_pop, plan.llvm_cc, plan.x86_reg_arg_count);
+  if (arch_ == Arch::X86) {
+    if (eff_override) {
+      finalize_x86_calling_conv(eff_cc, plan.arity, /*allow_synth_pop=*/(eff_override->arity >= 0), plan.stdcall_pop,
+                                plan.llvm_cc, plan.x86_reg_arg_count);
+    }
+    if (plan.llvm_cc == llvm::CallingConv::C) {
+      plan.stdcall_pop = 0;
+    }
   }
   return plan;
 }

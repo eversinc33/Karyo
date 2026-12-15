@@ -6,6 +6,7 @@
 #include <karyo/pe_image.hpp>
 #include <karyo/sleigh_engine.hpp>
 #include <karyo/types.hpp>
+#include <karyo/win32_abi_db.hpp>
 
 #include <array>
 #include <cstdint>
@@ -182,11 +183,61 @@ struct CallEffect {
   /// Return value width in bits (`0` = default pointer width; `64` on x86 models an `EDX:EAX` pair).
   uint32_t ret_bits = 0;
   bool is_noreturn = false;
+  bool is_variadic = false;
   bool clobber_writable_image = false;
   std::vector<std::pair<VA, uint64_t>> clobber_ranges;
   /// Register names preserved across this call (empty = standard Win64 / x86 callee-saved ABI).
   std::vector<std::string> preserved_regs;
 };
+
+/// Applies a `Win32ApiSig` from `win32_abi_db` to `eff` consistently across concolic exploration
+/// and `Project::iat_callee_effects`.
+inline void apply_win32_api_sig(const Win32ApiSig& sig, Arch arch, CallEffect& eff) {
+  if (sig.has_known_arity()) {
+    eff.arity = static_cast<int>(sig.num_args);
+  }
+  if (arch == Arch::X86) {
+    if (sig.is_fastcall) {
+      if (eff.calling_conv == X86CallingConv::Auto) {
+        eff.calling_conv = X86CallingConv::FastCall;
+      }
+      if (eff.stdcall_pop_bytes == 0) {
+        eff.stdcall_pop_bytes = sig.x86_stdcall_pop_bytes();
+      }
+    } else if (!sig.is_stdcall) {
+      if (eff.calling_conv == X86CallingConv::Auto) {
+        eff.calling_conv = X86CallingConv::Cdecl;
+      }
+      eff.stdcall_pop_bytes = 0;
+    } else if (eff.stdcall_pop_bytes == 0) {
+      eff.stdcall_pop_bytes = sig.x86_stdcall_pop_bytes();
+    }
+  }
+  if (sig.is_noreturn) {
+    eff.is_noreturn = true;
+  }
+  if (sig.is_variadic) {
+    eff.is_variadic = true;
+  }
+}
+
+/// Populates baseline IAT symbol, x86 calling-convention/stack-cleanup, variadic, and noreturn
+/// fields on `out_eff` from `binding` + `win32_abi_db` (and x86 COFF `@N` decoration fallback).
+void populate_iat_effect_base(const IATImportBinding& binding, Arch arch, CallEffect& out_eff);
+
+/// Returns true iff `eff` carries enough ABI information on `arch` that exploration does not need
+/// to fall back to unknown-API heuristic arity/cleanup guessing.
+inline bool is_call_effect_abi_resolved(Arch arch, const CallEffect& eff) {
+  if (eff.arity >= 0 || eff.is_variadic) return true;
+  if (arch == Arch::X86) {
+    if (eff.stdcall_pop_bytes > 0) return true;
+    if (eff.calling_conv == X86CallingConv::StdCall || eff.calling_conv == X86CallingConv::ThisCall ||
+        eff.calling_conv == X86CallingConv::FastCall) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /// Post-exploration IR optimization level.
 enum class ConcolicOptLevel : uint8_t {
@@ -426,6 +477,16 @@ struct ConcolicRetSite {
   std::string target_expr_preview;
 };
 
+/// Diagnostic recorded when concolic exploration encounters an imported API whose ABI is not
+/// in `win32_abi_db` (or lacks parameter count on x86-64) and has no user `CallEffect` override.
+struct UnknownApiDiagnostic {
+  VA synth_va = 0;
+  VA iat_va = 0;
+  std::string dll;
+  std::string name;
+  std::string message;
+};
+
 struct ConcolicReport {
   std::unique_ptr<LiftedModule> module;
   uint32_t nodes_emitted = 0;
@@ -447,6 +508,7 @@ struct ConcolicReport {
   std::vector<ConcolicUnresolvedSite> unresolved_sites;
   std::vector<JumpIndirectSiteInfo> jump_indirect_sites;
   std::vector<ConcolicRetSite> ret_sites;
+  std::vector<UnknownApiDiagnostic> unknown_apis;
   std::unordered_map<VA, std::vector<VA>> resolved_indirect;
   std::shared_ptr<ConcolicSession> session;
 };

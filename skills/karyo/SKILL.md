@@ -285,14 +285,14 @@ with proj.experiment("concolic_devirt") as exp:
             # and `callee_effects` (`VA -> CallEffect | (name, arity[, pop])`; `entry_va` and `custom_symbols` removed)
             # may return `(name, arity)`, `(name, arity, pop)`, or `karyo.CallEffect(symbol_name, arity,
             # calling_conv="cdecl"|"stdcall"|"thiscall"|"fastcall", ret_bits=0|32|64, stdcall_pop_bytes=...,
-            # is_noreturn=..., clobber_writable_image=..., clobber_ranges=[...], preserved_regs=[...])`;
+            # is_noreturn=..., is_variadic=..., clobber_writable_image=..., clobber_ranges=[...], preserved_regs=[...])`;
             # custom symbol addresses are recorded in `!karyo.extern_syms` so `patch_binary` resolves them automatically.
         ),
     )
     dev = fn.explore_concolic(config=cfg, overlay=ov)
     # Inspect structured exploration diagnostics if exploration stops early:
     #   dev.places, dev.edges, dev.unresolved_sites, dev.jump_indirect_sites (`insn_va`, `block_va`, `xfer_kind`, `target_kind`, `two_vals`, `target_expr_preview`),
-    #   dev.ret_sites, dev.resolved_indirect, dev.first_vip_lost_va, dev.first_rsp_lost_va, dev.fastfails
+    #   dev.ret_sites, dev.unknown_apis, dev.resolved_indirect, dev.first_vip_lost_va, dev.first_rsp_lost_va, dev.fastfails
     # Incrementally resume the single-shot `ConcolicSession` without re-exploring prefix nodes (`dev.session.consumed` tracks single-shot use;
     # `resume_from` was removed from `ConcolicConfig` / `explore_concolic`):
     #   dev = dev.resume(resume_ir=cleaned_ir)
@@ -319,7 +319,7 @@ with proj.experiment("concolic_devirt") as exp:
    - Workspace snapshots live in `<workspace>.karyo/objects/*.zst` (zstd-compressed LLVM bitcode). When debugging a custom pass on round $N$, test it directly in `<1s` against the saved `.zst` bitcode (`karyo.module_from_bitcode` or `llvm-dis-19` / `opt-19 -passes=verify`) instead of re-running rounds $0 \dots N-1$.
 4. **High-Impact Exploration Hygiene (`hash_regs_in_ranges`, `iat_callee_effects`, `defer_vas`, & `mark_volatile`):**
    - **Never include `.rdata`/`.data` in `NodeKeySpec.hash_regs_in_ranges`:** Restrict `hash_regs_in_ranges` strictly to executable VM/dispatcher code ranges (and the stack range if needed). Hashing data-section pointers causes loop cursors and string pointers to fragment `NodeKey` state into thousands of redundant nodes.
-   - **Prefer C++ `callee_effects` over Python `custom_call_fn`:** Seed `callee_effects=proj.iat_callee_effects(...)` (which covers both PE IAT synthetic `stub_va`s and `jmp [iat_slot]` thunks with `__karyo_iat_<Name>` symbols so `patch_binary` links cleanly to the PE IAT) plus any static native helpers, keeping `custom_call_fn` only for truly state-dependent decisions to avoid per-transfer Python GIL overhead.
+   - **Prefer C++ `callee_effects` over Python `custom_call_fn`:** Seed `callee_effects=proj.iat_callee_effects(...)` (backed by Karyo's generated ~33k-entry Win32/WDK/NTDLL/CRT ABI database queryable via `karyo.lookup_win32_api(name)`, covering both PE IAT synthetic `stub_va`s and `jmp [iat_slot]` thunks with `__karyo_iat_<Name>` symbols so `patch_binary` links cleanly to the PE IAT) plus any static native helpers, keeping `custom_call_fn` only for truly state-dependent decisions to avoid per-transfer Python GIL overhead. When an imported custom/ordinal DLL export has an incomplete or missing ABI in `win32_abi_db`, both `proj.iat_callee_effects(...)` and `proj.explore_concolic(...)` (even when seeded with unresolved entries from `proj.iat_callee_effects()`) emit a `UserWarning` and populate `dev.unknown_apis` with exact `CallBoundarySpec(callee_effects={...})` override instructions (including `stdcall_pop_bytes`/`calling_conv` on x86-32, or `arities={...}` on x86-64).
    - **Use `CallBoundarySpec.defer_vas` for staged/recursive exploration:** Add target VAs to `defer_vas` to pause exploration cleanly at those entries (`target_kind == "deferred"`) without inlining, synthesizing an external call, or auto-expanding in `finite_domain` / `use_smt`; resume a single site later with `dev.resume(site_targets={site.site_id: [va]})` or un-defer globally by removing `va` from `defer_vas` on `dev.resume(config=cfg)`.
    - **Mark dumped runtime globals volatile:** When seeding a runtime memory dump of `.data`/`.bss` into `OverlayMap`, call `ov.mark_volatile(va, size)` on runtime-mutable flags/globals (e.g. lazy-init booleans, heap pointers) so `OverlayFold` never bakes one dump's snapshot value as an eternal constant.
 

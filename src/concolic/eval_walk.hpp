@@ -219,11 +219,15 @@ class EvalWalkEnv {
 
   bool is_security_check_cookie(VA target) const;
   bool is_auto_inline_leaf(VA target);
-  void populate_iat_call_effect(const IATImportBinding& binding, CallEffect& out_eff) const;
+  void populate_iat_call_effect(const IATImportBinding& binding, CallEffect& out_eff,
+                                bool record_diagnostic = false) const;
+  void record_unknown_iat_if_needed(const IATImportBinding& binding) const;
+  const std::vector<UnknownApiDiagnostic>& unknown_apis() const { return unknown_apis_; }
 
   WalkTargetKind classify_transfer(const EvalState& state, const WalkPathMeta& meta, bool has_target, VA target,
                                    bool is_call_or_jmp_out, CallEffect& out_eff, VA site_pc = 0,
-                                   bool record_auto_bound = true, bool bypass_defer = false);
+                                   bool record_auto_bound = true, bool bypass_defer = false,
+                                   std::optional<bool> record_unknown_api = std::nullopt);
 
   VA eval_vpc(const EvalState& state, const WalkPathMeta& meta) const;
   uint64_t track_rsp_for(VA next_addr, const EvalState& state) const;
@@ -277,6 +281,8 @@ class EvalWalkEnv {
   std::unordered_map<VA, FunctionSummary> summary_cache_;
   std::unordered_map<VA, bool> leaf_inline_cache_;
   std::unordered_map<std::string, VA> auto_bound_syms_;
+  mutable std::vector<UnknownApiDiagnostic> unknown_apis_;
+  mutable std::unordered_set<VA> unknown_api_vas_;
 };
 
 /// Shared range-erasure and provenance helpers used across `EvalWalkEnv`, `BlockEvaluator`, and `EvalWalk`.
@@ -397,6 +403,7 @@ struct WalkCall {
   VA site_va = 0;
   VA sp_at_call = 0;
   bool returns = true;
+  bool is_variadic = false;
   bool is_tail_sentinel = false;
   uint64_t tail_site_id = 0;
   llvm::CallingConv::ID llvm_cc = llvm::CallingConv::C;

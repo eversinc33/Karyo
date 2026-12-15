@@ -899,3 +899,168 @@ TEST(PEImageTest, Win32AbiDbExplicit64BitStackBytes) {
   ASSERT_TRUE(close_h.has_value());
   EXPECT_EQ(close_h->x86_stdcall_pop_bytes(), 4u);
 }
+
+TEST(PEImageTest, Win32AbiDbGeneratedTableWdmFastcallVariadicAndDiagnostics) {
+  EXPECT_GT(karyo::win32_abi_db_size(), 30000u);
+
+  // WDM / WDK exports (not in the old 122-entry handwritten map).
+  auto stall = karyo::lookup_win32_api("KeStallExecutionProcessor");
+  ASSERT_TRUE(stall.has_value());
+  EXPECT_TRUE(stall->has_known_arity());
+  EXPECT_EQ(stall->num_args, 1u);
+  EXPECT_EQ(stall->x86_stdcall_pop_bytes(), 4u);
+
+  auto set_bits = karyo::lookup_win32_api("RtlSetBits");
+  ASSERT_TRUE(set_bits.has_value());
+  EXPECT_EQ(set_bits->num_args, 3u);
+  EXPECT_EQ(set_bits->x86_stdcall_pop_bytes(), 12u);
+
+  auto phys = karyo::lookup_win32_api("MmGetPhysicalAddress");
+  ASSERT_TRUE(phys.has_value());
+  EXPECT_EQ(phys->num_args, 1u);
+  EXPECT_EQ(phys->x86_stdcall_pop_bytes(), 4u);
+
+  auto bugcheck = karyo::lookup_win32_api("KeBugCheckEx");
+  ASSERT_TRUE(bugcheck.has_value());
+  EXPECT_TRUE(bugcheck->is_noreturn);
+  EXPECT_EQ(bugcheck->num_args, 5u);
+  EXPECT_EQ(bugcheck->x86_stdcall_pop_bytes(), 20u);
+
+  // x86 __fastcall kernel exports corrected via MinGW-w64 lib32 metadata.
+  auto iof = karyo::lookup_win32_api("IofCompleteRequest");
+  ASSERT_TRUE(iof.has_value());
+  EXPECT_TRUE(iof->is_fastcall);
+  EXPECT_FALSE(iof->is_stdcall);
+  EXPECT_EQ(iof->num_args, 2u);
+  EXPECT_EQ(iof->x86_stdcall_pop_bytes(), 0u);
+
+  auto exf = karyo::lookup_win32_api("ExfInterlockedInsertHeadList");
+  ASSERT_TRUE(exf.has_value());
+  EXPECT_TRUE(exf->is_fastcall);
+  EXPECT_EQ(exf->num_args, 3u);
+  EXPECT_EQ(exf->x86_stdcall_pop_bytes(), 4u);
+
+  // Variadic cdecl APIs must never clamp arity or emit stdcall stack pop.
+  auto dbg = karyo::lookup_win32_api("DbgPrint");
+  ASSERT_TRUE(dbg.has_value());
+  EXPECT_TRUE(dbg->is_variadic);
+  EXPECT_FALSE(dbg->has_known_arity());
+  EXPECT_FALSE(dbg->is_stdcall);
+  EXPECT_EQ(dbg->x86_stdcall_pop_bytes(), 0u);
+
+  auto wsp = karyo::lookup_win32_api("wsprintfA");
+  ASSERT_TRUE(wsp.has_value());
+  EXPECT_TRUE(wsp->is_variadic);
+  EXPECT_FALSE(wsp->has_known_arity());
+  EXPECT_EQ(wsp->x86_stdcall_pop_bytes(), 0u);
+
+  // CRT cdecl & noreturn APIs from MinGW headers / import libs.
+  auto mal = karyo::lookup_win32_api("malloc");
+  ASSERT_TRUE(mal.has_value());
+  EXPECT_FALSE(mal->is_stdcall);
+  EXPECT_EQ(mal->num_args, 1u);
+  EXPECT_EQ(mal->x86_stdcall_pop_bytes(), 0u);
+
+  auto inv = karyo::lookup_win32_api("_invalid_parameter_noinfo_noreturn");
+  ASSERT_TRUE(inv.has_value());
+  EXPECT_TRUE(inv->is_noreturn);
+  EXPECT_FALSE(inv->is_stdcall);
+
+  // MinGW-only undocumented NTDLL export carries exact x86 stack pop bytes.
+  auto ntp = karyo::lookup_win32_api("NtProtectVirtualMemory");
+  ASSERT_TRUE(ntp.has_value());
+  EXPECT_TRUE(ntp->is_stdcall);
+  EXPECT_FALSE(ntp->has_known_arity());
+  EXPECT_EQ(ntp->x86_stdcall_pop_bytes(), 20u);
+
+  // Corrupt gendef DATA exports with huge / non-4-aligned @N must be rejected.
+  EXPECT_FALSE(karyo::lookup_win32_api("NdrTypeFlags").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("SimpleTypeAlignment").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("SimpleTypeBufferSize").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("SimpleTypeMemorySize").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("_wctype").has_value());
+  EXPECT_EQ(karyo::win32_stdcall_pop_bytes("NdrTypeFlags"), 0u);
+
+  // Header-corrected WDK/kernel FASTCALL exports, gendef FASTCALL, @0 stdcall, @4 fastcall, and Nt/Zw mirroring.
+  auto obf_deref = karyo::lookup_win32_api("ObfDereferenceObjectWithTag");
+  ASSERT_TRUE(obf_deref.has_value());
+  EXPECT_TRUE(obf_deref->is_fastcall);
+  EXPECT_FALSE(obf_deref->is_stdcall);
+  EXPECT_EQ(obf_deref->num_args, 2u);
+  EXPECT_EQ(obf_deref->x86_stdcall_pop_bytes(), 0u);
+
+  auto slist = karyo::lookup_win32_api("InterlockedPushListSList");
+  ASSERT_TRUE(slist.has_value());
+  EXPECT_TRUE(slist->is_fastcall);
+  EXPECT_FALSE(slist->is_stdcall);
+  EXPECT_EQ(slist->num_args, 4u);
+  EXPECT_EQ(slist->x86_stdcall_pop_bytes(), 8u);
+
+  auto rpc_assoc = karyo::lookup_win32_api("I_RpcGetAssociationContext");
+  ASSERT_TRUE(rpc_assoc.has_value());
+  EXPECT_TRUE(rpc_assoc->is_stdcall);
+  EXPECT_FALSE(rpc_assoc->has_known_arity());
+  EXPECT_EQ(rpc_assoc->x86_stdcall_pop_bytes(), 4u);
+
+  auto adsi = karyo::lookup_win32_api("ADSIPrint");
+  ASSERT_TRUE(adsi.has_value());
+  EXPECT_TRUE(adsi->has_known_arity());
+  EXPECT_EQ(adsi->num_args, 0u);
+  EXPECT_EQ(adsi->x86_stdcall_pop_bytes(), 0u);
+
+  auto pushlock_acq = karyo::lookup_win32_api("ExfAcquirePushLockExclusive");
+  ASSERT_TRUE(pushlock_acq.has_value());
+  EXPECT_TRUE(pushlock_acq->is_fastcall);
+  EXPECT_TRUE(pushlock_acq->has_known_arity());
+  EXPECT_EQ(pushlock_acq->num_args, 1u);
+  EXPECT_EQ(pushlock_acq->x86_stdcall_pop_bytes(), 0u);
+
+  auto pushlock_rel = karyo::lookup_win32_api("ExfReleasePushLock");
+  ASSERT_TRUE(pushlock_rel.has_value());
+  EXPECT_TRUE(pushlock_rel->is_fastcall);
+  EXPECT_FALSE(pushlock_rel->has_known_arity());
+  EXPECT_EQ(pushlock_rel->x86_stdcall_pop_bytes(), 0u);
+
+  auto nt_flush = karyo::lookup_win32_api("NtFlushInstructionCache");
+  ASSERT_TRUE(nt_flush.has_value());
+  EXPECT_EQ(nt_flush->num_args, 3u);
+  EXPECT_EQ(nt_flush->x86_stdcall_pop_bytes(), 12u);
+
+  auto amsg = karyo::lookup_win32_api("_amsg_exit");
+  ASSERT_TRUE(amsg.has_value());
+  EXPECT_TRUE(amsg->is_noreturn);
+  EXPECT_FALSE(amsg->is_stdcall);
+  EXPECT_EQ(amsg->num_args, 1u);
+
+  // Unified ABI classifier across x86 and x64.
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86_64, "VirtualAlloc"), karyo::Win32ApiAbiStatus::Known);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86_64, "DbgPrint"), karyo::Win32ApiAbiStatus::Known);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86_64, "NtProtectVirtualMemory"),
+            karyo::Win32ApiAbiStatus::X86CleanupOnly);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86, "NtProtectVirtualMemory"), karyo::Win32ApiAbiStatus::Known);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86, "ExfReleasePushLock"), karyo::Win32ApiAbiStatus::Known);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86_64, "ExfReleasePushLock"),
+            karyo::Win32ApiAbiStatus::X86CleanupOnly);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86, "@CustomFast@12"), karyo::Win32ApiAbiStatus::Known);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86_64, "@CustomFast@12"), karyo::Win32ApiAbiStatus::NotFound);
+
+  // Unknown API returns nullopt and formats actionable override instructions.
+  EXPECT_FALSE(karyo::lookup_win32_api("MyCustomNonexistentDllApi").has_value());
+  const std::string diag64 = karyo::format_unknown_api_diagnostic(karyo::Arch::X86_64, "custom.dll", "SecretFn",
+                                                                  0x7DF00000ULL, 0x140002000ULL);
+  EXPECT_NE(diag64.find("custom.dll!SecretFn"), std::string::npos);
+  EXPECT_NE(diag64.find("CallBoundarySpec(callee_effects="), std::string::npos);
+  EXPECT_NE(diag64.find("iat_callee_effects(arities={'SecretFn': <N>})"), std::string::npos);
+
+  const std::string diag32 =
+      karyo::format_unknown_api_diagnostic(karyo::Arch::X86, "custom.dll", "SecretFn", 0x7DF00000ULL, 0x402000ULL);
+  EXPECT_NE(diag32.find("stdcall_pop_bytes"), std::string::npos);
+  EXPECT_NE(diag32.find("calling_conv"), std::string::npos);
+  EXPECT_EQ(diag32.find("iat_callee_effects(arities="), std::string::npos);
+
+  const std::string diag_arity_only =
+      karyo::format_unknown_api_diagnostic(karyo::Arch::X86_64, "crt.dll", "SomeCdecl", 0x7DF00010ULL, 0x140002010ULL,
+                                           karyo::Win32ApiAbiStatus::ArityUnknown);
+  EXPECT_EQ(diag_arity_only.find("only x86 stack cleanup bytes"), std::string::npos);
+  EXPECT_NE(diag_arity_only.find("exact parameter count is not in win32_abi_db"), std::string::npos);
+}

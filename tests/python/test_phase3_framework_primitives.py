@@ -1024,6 +1024,322 @@ def test_concrete_tsc_cpuid_explorer_emulate_and_verify(tmp_path: Path) -> None:
         proj.emulate(0x140001000, cpuid=[1, 2, 3])
 
 
+def test_generated_win32_abi_db_and_unknown_api_diagnostics(tmp_path: Path) -> None:
+    """Verify generated Win32/WDK/CRT ABI lookup and actionable UserWarning/unknown_apis diagnostics."""
+    import warnings
+
+    # 1. Direct Python lookup over generated Win32/WDK/NTDLL/CRT table.
+    ver_mask = karyo.lookup_win32_api("VerSetConditionMask")
+    assert ver_mask is not None
+    assert ver_mask.num_args == 3 and ver_mask.x86_stdcall_pop_bytes == 16 and not ver_mask.is_noreturn
+
+    stall = karyo.lookup_win32_api("KeStallExecutionProcessor")
+    assert stall is not None and stall.num_args == 1 and stall.x86_stdcall_pop_bytes == 4
+
+    iof = karyo.lookup_win32_api("IofCompleteRequest")
+    assert iof is not None and iof.is_fastcall and iof.num_args == 2 and iof.x86_stdcall_pop_bytes == 0
+
+    dbg = karyo.lookup_win32_api("DbgPrint")
+    assert dbg is not None and dbg.is_variadic and not dbg.has_known_arity and dbg.x86_stdcall_pop_bytes == 0
+
+    assert karyo.lookup_win32_api("TotallyUnknownCustomExport") is None
+
+    # 2. PE64 calling an unknown custom DLL import triggers `res.unknown_apis` + `UserWarning`
+    #    with explicit override instructions; supplying `callee_effects` silences both cleanly.
+    base_pe64 = tmp_path / "unk_api64_base.exe"
+    base_pe64.write_bytes(build_pe64_three_sections(b"\xCC" * 0x200, b"\x00" * 64, b"\x00" * 0x100))
+    p0 = karyo.create(base_pe64, tmp_path / "ws_unk64_0", discover_functions=False)
+    pe64_path = tmp_path / "unk_api64.exe"
+    p0.patch_binary(
+        pe64_path,
+        functions=[],
+        add_imports={
+            "KERNEL32.dll": ["VirtualAlloc"],
+            "ntdll.dll": ["DbgPrint"],
+            "CustomPlugin.dll": ["MySecretApi"],
+        },
+    )
+    p64 = karyo.create(pe64_path, tmp_path / "ws_unk64_1", discover_functions=False)
+    imps64 = {imp["name"]: imp for imp in p64.imports}
+    secret_iat = imps64["MySecretApi"]["iat_va"]
+    secret_stub = imps64["MySecretApi"]["stub_va"]
+    valloc_iat = imps64["VirtualAlloc"]["iat_va"]
+    dbg_iat = imps64["DbgPrint"]["iat_va"]
+
+    # Caller at 0x140001000: sub rsp, 0x28; call [VirtualAlloc]; call [DbgPrint]; call [MySecretApi]; add rsp, 0x28; ret
+    def _call_rip_iat(pc: int, iat_va: int) -> bytes:
+        return b"\xFF\x15" + struct.pack("<i", iat_va - (pc + 6))
+
+    code64 = bytearray(b"\x48\x83\xEC\x28")
+    code64 += _call_rip_iat(0x140001000 + len(code64), valloc_iat)
+    code64 += _call_rip_iat(0x140001000 + len(code64), dbg_iat)
+    code64 += _call_rip_iat(0x140001000 + len(code64), secret_iat)
+    code64 += b"\x48\x83\xC4\x28\xC3"
+    ov64 = p64.overlay
+    ov64.add_const(0x140001000, bytes(code64), label="caller_unk64")
+
+    # (a) Unoverridden exploration warns ONLY for MySecretApi (NOT VirtualAlloc or variadic DbgPrint).
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res_unk = p64.explore_concolic(
+            ConcolicConfig(entry_va=0x140001000, num_args=4),
+            overlay=ov64,
+        )
+    assert res_unk.ir.verify()[0]
+    assert len(res_unk.unknown_apis) == 1
+    diag = res_unk.unknown_apis[0]
+    assert diag.name == "MySecretApi"
+    assert diag.synth_va == secret_stub
+    assert diag.iat_va == secret_iat
+    assert "CallBoundarySpec(callee_effects=" in diag.message
+    assert "iat_callee_effects(arities={'MySecretApi': <N>})" in diag.message
+    user_warns = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert len(user_warns) == 1 and "MySecretApi" in str(user_warns[0].message)
+
+    # (b) `iat_callee_effects()` warns for MySecretApi; passing unresolved `eff64_unres` to
+    #     `CallBoundarySpec(callee_effects=...)` must STILL report `MySecretApi` in `unknown_apis`.
+    with warnings.catch_warnings(record=True) as caught_iat:
+        warnings.simplefilter("always")
+        eff64_unres = p64.iat_callee_effects(overlay=ov64)
+    assert any("MySecretApi" in str(w.message) and "arities=" in str(w.message) for w in caught_iat)
+
+    with warnings.catch_warnings(record=True) as caught_unres_exp:
+        warnings.simplefilter("always")
+        res_unres_exp = p64.explore_concolic(
+            ConcolicConfig(
+                entry_va=0x140001000,
+                num_args=4,
+                call_boundary=CallBoundarySpec(callee_effects=eff64_unres),
+            ),
+            overlay=ov64,
+        )
+    assert res_unres_exp.ir.verify()[0]
+    assert len(res_unres_exp.unknown_apis) == 1
+    assert res_unres_exp.unknown_apis[0].name == "MySecretApi"
+    assert any("MySecretApi" in str(w.message) for w in caught_unres_exp)
+
+    # Passing `arities` silences both `iat_callee_effects()` and exploration diagnostics.
+    with warnings.catch_warnings(record=True) as caught_iat_ok:
+        warnings.simplefilter("always")
+        eff64 = p64.iat_callee_effects(arities={"MySecretApi": 2}, overlay=ov64)
+    assert not caught_iat_ok
+    assert eff64[secret_stub].arity == 2
+    assert eff64[imps64["DbgPrint"]["stub_va"]].is_variadic is True
+
+    # (c) Exploring with `callee_effects=eff64` emits ZERO unknown_apis and ZERO warnings.
+    with warnings.catch_warnings(record=True) as caught_ok:
+        warnings.simplefilter("always")
+        res_ok = p64.explore_concolic(
+            ConcolicConfig(
+                entry_va=0x140001000,
+                num_args=4,
+                call_boundary=CallBoundarySpec(callee_effects=eff64),
+            ),
+            overlay=ov64,
+        )
+    assert res_ok.ir.verify()[0]
+    assert res_ok.unknown_apis == ()
+    assert not caught_ok
+
+    # (d) Variadic x64 API (`DbgPrint`) called with 1 arg then 6 args must NOT clamp Call 2 to 4 args.
+    code64_va = bytearray()
+    # sub rsp, 0x38
+    code64_va += b"\x48\x83\xEC\x38"
+    # Call 1: DbgPrint(rcx) -> 4 register args
+    code64_va += _call_rip_iat(0x140001080 + len(code64_va), dbg_iat)
+    # Call 2: write stack args 5 & 6 at [rsp+0x20] and [rsp+0x28], then call DbgPrint -> 6 args
+    code64_va += b"\x48\xC7\x44\x24\x20\x55\x00\x00\x00"  # mov qword ptr [rsp+0x20], 0x55
+    code64_va += b"\x48\xC7\x44\x24\x28\x66\x00\x00\x00"  # mov qword ptr [rsp+0x28], 0x66
+    code64_va += _call_rip_iat(0x140001080 + len(code64_va), dbg_iat)
+    code64_va += b"\x48\x83\xC4\x38\xC3"
+    ov64.add_const(0x140001080, bytes(code64_va), label="caller_vararg64")
+    res_va = p64.explore_concolic(ConcolicConfig(entry_va=0x140001080, num_args=4), overlay=ov64)
+    assert res_va.ir.verify()[0]
+    dbg_calls = [ins for ins in res_va.ir.graph().instructions() if ins.opcode == "call" and ins.callee == "__karyo_iat_DbgPrint"]
+    assert len(dbg_calls) == 2
+    # Operands of a CallInst include the callee as the last operand, so 6 args => 7 operands.
+    assert any(len(ins.operands) == 7 for ins in dbg_calls), res_va.ir.text
+
+    # (e) x64 PE importing `NtProtectVirtualMemory` (x86 cleanup-only in win32_abi_db) gets accurate
+    #     warning wording (`only x86 stack cleanup bytes are known`, NOT `API ABI not found`).
+    pe64_ntp = tmp_path / "unk_api64_ntp.exe"
+    p0.patch_binary(pe64_ntp, functions=[], add_imports={"ntdll.dll": ["NtProtectVirtualMemory"]})
+    p64_ntp = karyo.create(pe64_ntp, tmp_path / "ws_unk64_ntp", discover_functions=False)
+    with warnings.catch_warnings(record=True) as caught_ntp:
+        warnings.simplefilter("always")
+        _ = p64_ntp.iat_callee_effects()
+    assert len(caught_ntp) == 1
+    assert "only x86 stack cleanup bytes are known" in str(caught_ntp[0].message)
+    assert "API ABI not found" not in str(caught_ntp[0].message)
+
+    # 3. PE32: unknown import guidance (with thunk VA), x86 fastcall 0-pop non-scraping,
+    #    explicit empty-symbol `__karyo_iat_VirtualAlloc` & `ExfInterlockedInsertHeadList` defaults,
+    #    and folded indirect `VerSetConditionMask` (16-byte stack pop -> 4 i32 args).
+    base_pe32 = tmp_path / "unk_api32_base.exe"
+    base_pe32.write_bytes(_build_pe32_three_sections(b"\xCC" * 0x200, b"\x00" * 64, b"\x00" * 0x100))
+    p32_0 = karyo.create(base_pe32, tmp_path / "ws_unk32_0", discover_functions=False)
+    pe32_path = tmp_path / "unk_api32.exe"
+    p32_0.patch_binary(
+        pe32_path,
+        functions=[],
+        add_imports={
+            "CustomPlugin.dll": ["MySecretApi32"],
+            "KERNEL32.dll": ["VirtualAlloc"],
+            "ntoskrnl.exe": [
+                "ExfReleasePushLock",
+                "ExfAcquirePushLockExclusive",
+                "ExfInterlockedInsertHeadList",
+                "VerSetConditionMask",
+            ],
+        },
+    )
+    p32 = karyo.create(pe32_path, tmp_path / "ws_unk32_1", discover_functions=False)
+    imps32 = {imp["name"]: imp for imp in p32.imports}
+    # 0x401000: call dword ptr [MySecretApi32]; ret
+    # 0x401010: jmp dword ptr [MySecretApi32] (thunk scanned by iat_callee_effects)
+    code32 = (
+        b"\xFF\x15" + struct.pack("<I", imps32["MySecretApi32"]["iat_va"]) + b"\xC3"
+    ).ljust(0x10, b"\x90") + (b"\xFF\x25" + struct.pack("<I", imps32["MySecretApi32"]["iat_va"]))
+    ov32 = p32.overlay
+    ov32.add_const(0x401000, code32, label="caller_unk32")
+
+    with warnings.catch_warnings(record=True) as caught32:
+        warnings.simplefilter("always")
+        res32 = p32.explore_concolic(ConcolicConfig(entry_va=0x401000, num_args=0), overlay=ov32)
+    assert res32.ir.verify()[0]
+    assert len(res32.unknown_apis) == 1
+    assert "stdcall_pop_bytes" in res32.unknown_apis[0].message
+    assert "calling_conv" in res32.unknown_apis[0].message
+    assert "iat_callee_effects(arities=" not in res32.unknown_apis[0].message
+    assert any("MySecretApi32" in str(w.message) for w in caught32)
+
+    with warnings.catch_warnings(record=True) as caught32_iat:
+        warnings.simplefilter("always")
+        _ = p32.iat_callee_effects(overlay=ov32)
+    assert len(caught32_iat) == 1
+    iat32_msg = str(caught32_iat[0].message)
+    assert "MySecretApi32" in iat32_msg
+    assert f"0x{imps32['MySecretApi32']['stub_va']:x}" in iat32_msg
+    assert "0x401010" in iat32_msg
+    assert "stdcall_pop_bytes" in iat32_msg and "calling_conv" in iat32_msg
+    assert "arities=" not in iat32_msg
+
+    # (a) x86-32 `ExfReleasePushLock` (unknown-arity fastcall, 0 stack pop) with written local at [esp+4]
+    #     must pass ONLY (ECX, EDX) and pop 0 bytes — never scraping stack locals into x86_fastcallcc!
+    fc_code = bytearray()
+    fc_code += b"\x83\xEC\x10"                              # sub esp, 0x10
+    fc_code += b"\xC7\x44\x24\x04\x44\x33\x22\x11"          # mov dword ptr [esp+4], 0x11223344 (local!)
+    fc_code += b"\xB9\x01\x00\x00\x00"                      # mov ecx, 1
+    fc_code += b"\xBA\x02\x00\x00\x00"                      # mov edx, 2
+    fc_code += b"\xFF\x15" + struct.pack("<I", imps32["ExfReleasePushLock"]["iat_va"])
+    fc_code += b"\xB9\x03\x00\x00\x00"                      # mov ecx, 3
+    fc_code += b"\xFF\x15" + struct.pack("<I", imps32["ExfAcquirePushLockExclusive"]["iat_va"])
+    fc_code += b"\x83\xC4\x10\xC3"                          # add esp, 0x10; ret
+    ov32.add_const(0x401040, bytes(fc_code), label="caller_fc32")
+    with warnings.catch_warnings(record=True) as caught_fc:
+        warnings.simplefilter("always")
+        res_fc = p32.explore_concolic(ConcolicConfig(entry_va=0x401040, num_args=0), overlay=ov32)
+    assert res_fc.ir.verify()[0]
+    assert res_fc.unknown_apis == ()
+    assert not caught_fc
+    assert "call x86_fastcallcc i32 @__karyo_iat_ExfReleasePushLock(i32 inreg 1, i32 inreg 2)" in res_fc.ir.text
+    assert "call x86_fastcallcc i32 @__karyo_iat_ExfAcquirePushLockExclusive(i32 inreg 3)" in res_fc.ir.text
+
+    # (b) Explicit callee_effects with empty symbol on VirtualAlloc stub AND explicit fastcall symbol
+    #     must pick up x86 stdcall (16B) and fastcall (3 args, 4B) defaults cleanly.
+    exp_code = bytearray()
+    exp_code += b"\x6A\x04\x6A\x03\x6A\x02\x6A\x01"  # push 4; push 3; push 2; push 1
+    exp_code += b"\xFF\x15" + struct.pack("<I", imps32["VirtualAlloc"]["iat_va"])
+    exp_code += b"\x6A\x09"                          # push 9 (3rd arg on stack)
+    exp_code += b"\xB9\x07\x00\x00\x00"              # mov ecx, 7
+    exp_code += b"\xBA\x08\x00\x00\x00"              # mov edx, 8
+    exp_code += b"\xFF\x15" + struct.pack("<I", imps32["ExfInterlockedInsertHeadList"]["iat_va"])
+    exp_code += b"\xC3"
+    ov32.add_const(0x401080, bytes(exp_code), label="caller_explicit32")
+    res_exp = p32.explore_concolic(
+        ConcolicConfig(
+            entry_va=0x401080,
+            num_args=0,
+            call_boundary=CallBoundarySpec(
+                callee_effects={
+                    imps32["VirtualAlloc"]["stub_va"]: CallEffect("", 4),
+                    imps32["ExfInterlockedInsertHeadList"]["stub_va"]: CallEffect("ExfInterlockedInsertHeadList", 3),
+                }
+            ),
+        ),
+        overlay=ov32,
+    )
+    assert res_exp.ir.verify()[0]
+    assert "call x86_stdcallcc i32 @__karyo_iat_VirtualAlloc(i32 1, i32 2, i32 3, i32 4)" in res_exp.ir.text
+    assert "call x86_fastcallcc i32 @ExfInterlockedInsertHeadList(i32 inreg 7, i32 inreg 8, i32 9)" in res_exp.ir.text
+
+    # (c) Folded indirect x86-32 call to VerSetConditionMask (num_args=3, stack_bytes=16 -> 4 i32 stack args)
+    #     reconciles to 4-arg x86_stdcallcc in post-opt (`(x & ~x) + vcm_stub` folds in LLVM InstCombine).
+    vcm_stub = imps32["VerSetConditionMask"]["stub_va"]
+    fold_code = bytearray()
+    fold_code += b"\x8B\x44\x24\x04"                    # mov eax, [esp+4]
+    fold_code += b"\x89\xC1"                            # mov ecx, eax
+    fold_code += b"\xF7\xD1"                            # not ecx
+    fold_code += b"\x21\xC8"                            # and eax, ecx
+    fold_code += b"\x05" + struct.pack("<I", vcm_stub)  # add eax, vcm_stub
+    fold_code += b"\x6A\x04\x6A\x03\x6A\x02\x6A\x01"    # push 4; push 3; push 2; push 1
+    fold_code += b"\xFF\xD0"                            # call eax
+    fold_code += b"\xC3"                                # ret
+    ov32.add_const(0x4010C0, bytes(fold_code), label="caller_fold_vcm32")
+    res_vcm = p32.explore_concolic(ConcolicConfig(entry_va=0x4010C0, num_args=1), overlay=ov32)
+    assert res_vcm.ir.verify()[0]
+    assert "call x86_stdcallcc i32 @__karyo_iat_VerSetConditionMask(i32 1, i32 2, i32 3, i32 4)" in res_vcm.ir.text
+
+    # (d) x86-32 variadic `CallEffect` enforces `cdecl` (`CallingConv::C`), never attaches `inreg`
+    #     past `fdecl->arg_size() == 0`, and passes LLVM verification even if `calling_conv` is
+    #     passed as `"fastcall"` or `"stdcall"`.
+    va32_code = b"\x6A\x02\x6A\x01\xFF\x15" + struct.pack("<I", imps32["MySecretApi32"]["iat_va"]) + b"\x83\xC4\x08\xC3"
+    ov32.add_const(0x401100, va32_code, label="caller_va32")
+    for cc in ("fastcall", "stdcall"):
+        res_va32 = p32.explore_concolic(
+            ConcolicConfig(
+                entry_va=0x401100,
+                num_args=0,
+                call_boundary=CallBoundarySpec(
+                    callee_effects={
+                        imps32["MySecretApi32"]["stub_va"]: CallEffect(
+                            "MyVarArg32", arity=2, calling_conv=cc, is_variadic=True
+                        )
+                    }
+                ),
+            ),
+            overlay=ov32,
+        )
+        assert res_va32.ir.verify()[0], res_va32.ir.text
+        assert "call i32 (...) @MyVarArg32(i32 1, i32 2)" in res_va32.ir.text
+
+    # Folded indirect x86_fastcallcc call to a variadic target must fail closed cleanly in post-opt.
+    va32_fold = bytearray()
+    va32_fold += b"\x8B\x44\x24\x04\x89\xC1\xF7\xD1\x21\xC8"  # eax = arg0 & ~arg0 (folds to 0 in post-opt)
+    va32_fold += b"\x05" + struct.pack("<I", imps32["MySecretApi32"]["stub_va"])
+    va32_fold += b"\xB9\x01\x00\x00\x00\xBA\x02\x00\x00\x00"  # mov ecx, 1; mov edx, 2
+    call_va32_fold = 0x401140 + len(va32_fold)
+    va32_fold += b"\xFF\xD0\xC3"                              # call eax; ret
+    ov32.add_const(0x401140, bytes(va32_fold), label="caller_va32_fold")
+    res_va32_fold = p32.explore_concolic(
+        ConcolicConfig(
+            entry_va=0x401140,
+            num_args=1,
+            call_boundary=CallBoundarySpec(
+                site_effects={call_va32_fold: CallEffect("", arity=2, calling_conv="fastcall")},
+                callee_effects={
+                    imps32["MySecretApi32"]["stub_va"]: CallEffect("MyVarArg32", arity=-1, is_variadic=True)
+                },
+            ),
+        ),
+        overlay=ov32,
+    )
+    assert res_va32_fold.ir.verify()[0], res_va32_fold.ir.text
+    assert "@MyVarArg32" not in res_va32_fold.ir.text
+
+
+
+
 
 
 

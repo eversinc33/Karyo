@@ -1052,7 +1052,8 @@ class DirectSsaLifter {
       arg_tys.push_back(iptr_ty_);
     }
 
-    auto* fty = llvm::FunctionType::get(ret_ty, arg_tys, false);
+    auto* fty = wc.is_variadic ? llvm::FunctionType::get(ret_ty, /*isVarArg=*/true)
+                               : llvm::FunctionType::get(ret_ty, arg_tys, false);
     llvm::CallInst* ci = nullptr;
     llvm::Value* ind_target_v = nullptr;
     if (!wc.is_indirect) {
@@ -1067,7 +1068,7 @@ class DirectSsaLifter {
           if (arch_ == Arch::X86 && wc.llvm_cc != llvm::CallingConv::C) {
             fdecl->setCallingConv(wc.llvm_cc);
             if (wc.llvm_cc == llvm::CallingConv::X86_FastCall) {
-              const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(args.size(), 2));
+              const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(fdecl->arg_size(), 2));
               for (unsigned ai = 0; ai < reg_n; ++ai)
                 fdecl->addParamAttr(ai, llvm::Attribute::InReg);
             }

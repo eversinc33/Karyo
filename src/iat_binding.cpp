@@ -1,5 +1,6 @@
 #include <karyo/iat_binding.hpp>
 
+#include <karyo/coff_symbols.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/win32_abi_db.hpp>
 
@@ -74,7 +75,16 @@ void populate_iat_bindings(const PEImage& img, std::unordered_map<VA, IATImportB
     b.name = imps[i].name;
     b.iat_va = imps[i].iat_va;
     b.synth_va = PEImage::kSyntheticImportBase + i * PEImage::kSyntheticImportStride;
-    b.stdcall_bytes = (img.arch() == Arch::X86) ? win32_stdcall_pop_bytes(imps[i].name) : 0;
+    if (img.arch() == Arch::X86) {
+      const DemangledCoffSymbol dem = demangle_coff_symbol(imps[i].name, Arch::X86);
+      if (dem.stack_bytes) {
+        b.is_fastcall = dem.is_fastcall;
+        b.stdcall_bytes = dem.is_fastcall ? ((*dem.stack_bytes > 8u) ? (*dem.stack_bytes - 8u) : 0u) : *dem.stack_bytes;
+      } else if (auto sig = lookup_win32_api(imps[i].name)) {
+        b.is_fastcall = sig->is_fastcall;
+        b.stdcall_bytes = sig->x86_stdcall_pop_bytes();
+      }
+    }
     synth_imports[b.synth_va] = b;
     iat_imports[b.iat_va] = std::move(b);
   }

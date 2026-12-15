@@ -1135,8 +1135,10 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       if (call->getType() != ret_ty) continue;
 
       int arity = eff.arity;
+      llvm::CallingConv::ID x86_cc = call->getCallingConv();
       llvm::Function* existing = mod_->getFunction(eff.symbol_name);
-      if (existing) {
+      const bool use_existing_sig = existing != nullptr && !eff.is_variadic;
+      if (use_existing_sig) {
         if (existing->getReturnType() != ret_ty || existing->isVarArg()) continue;
         bool sig_ok = true;
         for (const llvm::Argument& arg : existing->args()) {
@@ -1147,22 +1149,35 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
         }
         if (!sig_ok) continue;
         arity = static_cast<int>(existing->arg_size());
-      } else if (arity < 0) {
-        arity = static_cast<int>(call->arg_size());
-      }
-      if (arity < 0 || arity > (kMaxCallArity + 2) || static_cast<unsigned>(arity) > call->arg_size()) continue;
-
-      llvm::CallingConv::ID x86_cc = call->getCallingConv();
-      if (ctx_.arch == Arch::X86) {
-        if (existing && !existing->use_empty()) {
-          x86_cc = existing->getCallingConv();
-        } else {
+        if (ctx_.arch == Arch::X86) {
+          if (!existing->use_empty()) {
+            x86_cc = existing->getCallingConv();
+          } else {
+            uint32_t tmp_pop = eff.stdcall_pop_bytes;
+            int reg_cnt = 0;
+            map_x86_calling_conv(eff.calling_conv, x86_cc, tmp_pop, x86_cc, reg_cnt);
+            finalize_x86_calling_conv(eff.calling_conv, arity, /*allow_synth_pop=*/false, tmp_pop, x86_cc, reg_cnt);
+          }
+        }
+      } else {
+        if (ctx_.arch == Arch::X86) {
+          const X86CallingConv eff_cc = eff.is_variadic ? X86CallingConv::Cdecl : eff.calling_conv;
           uint32_t tmp_pop = eff.stdcall_pop_bytes;
           int reg_cnt = 0;
-          map_x86_calling_conv(eff.calling_conv, x86_cc, tmp_pop, x86_cc, reg_cnt);
-          finalize_x86_calling_conv(eff.calling_conv, arity, /*allow_synth_pop=*/false, tmp_pop, x86_cc, reg_cnt);
+          map_x86_calling_conv(eff_cc, x86_cc, tmp_pop, x86_cc, reg_cnt);
+          reconcile_x86_stack_pop_arity(x86_cc, tmp_pop, reg_cnt, arity);
+          if (arity < 0) {
+            arity = static_cast<int>(call->arg_size());
+          }
+          finalize_x86_calling_conv(eff_cc, arity, /*allow_synth_pop=*/false, tmp_pop, x86_cc, reg_cnt);
+        } else if (arity < 0) {
+          arity = static_cast<int>(call->arg_size());
         }
       }
+      if (ctx_.arch == Arch::X86 && x86_cc_reg_arg_count(x86_cc) != x86_cc_reg_arg_count(call->getCallingConv())) {
+        continue;
+      }
+      if (arity < 0 || arity > (kMaxCallArity + 2) || static_cast<unsigned>(arity) > call->arg_size()) continue;
 
       bool args_ok = true;
       std::vector<llvm::Value*> call_args;
@@ -1178,14 +1193,17 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       if (!args_ok) continue;
 
       std::vector<llvm::Type*> arg_tys(static_cast<size_t>(arity), iptr_ty);
-      auto* ext_ty = llvm::FunctionType::get(ret_ty, arg_tys, false);
-      auto ext_fn = mod_->getOrInsertFunction(eff.symbol_name, ext_ty);
+      auto* ext_ty = eff.is_variadic ? llvm::FunctionType::get(ret_ty, /*isVarArg=*/true)
+                                     : llvm::FunctionType::get(ret_ty, arg_tys, false);
+      llvm::FunctionCallee ext_fn = (existing && existing->getFunctionType() != ext_ty)
+                                        ? llvm::FunctionCallee(ext_ty, existing)
+                                        : mod_->getOrInsertFunction(eff.symbol_name, ext_ty);
       if (ctx_.arch == Arch::X86 && x86_cc != llvm::CallingConv::C) {
         if (auto* fdecl = llvm::dyn_cast<llvm::Function>(ext_fn.getCallee());
             fdecl && (!existing || existing->use_empty())) {
           fdecl->setCallingConv(x86_cc);
           if (x86_cc == llvm::CallingConv::X86_FastCall) {
-            const unsigned reg_n = static_cast<unsigned>(std::min<int>(arity, 2));
+            const unsigned reg_n = static_cast<unsigned>(std::min<size_t>(fdecl->arg_size(), 2));
             for (unsigned ai = 0; ai < reg_n; ++ai) {
               fdecl->addParamAttr(ai, llvm::Attribute::InReg);
             }

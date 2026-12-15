@@ -156,6 +156,7 @@ struct IATImportBinding {
   VA iat_va = 0;
   VA synth_va = 0;
   uint32_t stdcall_bytes = 0;
+  bool is_fastcall = false;
 };
 
 struct LiftOptions {

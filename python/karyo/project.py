@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
+import warnings
 
 from ._native_loader import _native
 from .experiment import Experiment
@@ -346,6 +347,12 @@ class Project:
             if rep.session is not None
             else None
         )
+        if rep.unknown_apis:
+            warnings.warn(
+                "\n".join(u.message for u in rep.unknown_apis),
+                UserWarning,
+                stacklevel=3,
+            )
         return ConcolicResult(
             ir=ir,
             nodes_emitted=rep.nodes_emitted,
@@ -366,6 +373,7 @@ class Project:
             unresolved_sites=rep.unresolved_sites,
             jump_indirect_sites=rep.jump_indirect_sites,
             ret_sites=rep.ret_sites,
+            unknown_apis=rep.unknown_apis,
             resolved_indirect=rep.resolved_indirect,
             session=session,
         )
@@ -418,12 +426,58 @@ class Project:
         directly against the target PE's IAT.
         """
         ov_handle = overlay._handle if overlay is not None else None
-        return self._handle.iat_callee_effects(
+        effects: Dict[int, CallEffect] = self._handle.iat_callee_effects(
             arities,
             [(int(lo), int(hi)) for lo, hi in scan_thunk_ranges] if scan_thunk_ranges is not None else None,
             bool(scan_thunks),
             ov_handle,
         )
+        unresolved_by_name: Dict[str, tuple[str, List[int]]] = {}
+        is_x86 = self.arch == "x86"
+        for va, ce in sorted(effects.items()):
+            if _native.is_call_effect_abi_resolved(self.arch, ce):
+                continue
+            api_name = ce.symbol_name.removeprefix("__karyo_iat_")
+            status = _native.classify_win32_api_abi(self.arch, api_name)
+            if status == "known":
+                continue
+            entry = unresolved_by_name.get(api_name)
+            if entry is None:
+                unresolved_by_name[api_name] = (status, [va])
+            else:
+                entry[1].append(va)
+        if unresolved_by_name:
+            items = sorted(unresolved_by_name.items())
+            preview = ", ".join(f"{nm} ({'/'.join(f'0x{v:x}' for v in vas)})" for nm, (_, vas) in items[:5])
+            if len(items) > 5:
+                preview += f", ... (+{len(items) - 5} more)"
+            sample_name, (sample_status, sample_vas) = items[0]
+            all_x86_cleanup_only = all(st == "x86_cleanup_only" for _, (st, _) in items)
+            if all_x86_cleanup_only:
+                reason = "Exact parameter count is not in win32_abi_db (only x86 stack cleanup bytes are known)"
+            else:
+                reason = "Incomplete or missing API ABI in win32_abi_db"
+            if len(sample_vas) == 1:
+                assign_expr = f"effects[0x{sample_vas[0]:x}] = "
+            else:
+                vas_tuple = ", ".join(f"0x{v:x}" for v in sample_vas)
+                assign_expr = f"for va in ({vas_tuple}): effects[va] = "
+            if is_x86 and sample_status == "not_found":
+                hint = (
+                    f"Override {assign_expr}CallEffect(symbol_name='__karyo_iat_{sample_name}', "
+                    f"arity=<N>, stdcall_pop_bytes=<4*N>, calling_conv='stdcall'|'fastcall'|'cdecl', is_noreturn=False)."
+                )
+            else:
+                hint = (
+                    f"Pass arities={{'{sample_name}': <N>}} to proj.iat_callee_effects(...) or override "
+                    f"{assign_expr}CallEffect(symbol_name='__karyo_iat_{sample_name}', arity=<N>, is_noreturn=False)."
+                )
+            warnings.warn(
+                f"{reason} for {len(items)} IAT import(s): {preview}. {hint}",
+                UserWarning,
+                stacklevel=2,
+            )
+        return effects
 
     def explore_concolic_batch(
         self,

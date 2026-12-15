@@ -50,8 +50,11 @@ from .types import (
     PDataEntry,
     StateExpr,
     TriageEntry,
+    UnknownApiDiagnostic,
     VectorDiffResult,
+    Win32ApiSig,
     cobra_simplify,
+    lookup_win32_api,
 )
 from . import passes, smt
 from .smt import EquivProof
@@ -102,10 +105,13 @@ __all__ = [
     "Project",
     "StateExpr",
     "TriageEntry",
+    "UnknownApiDiagnostic",
     "VectorDiffResult",
+    "Win32ApiSig",
     "cobra_simplify",
     "create",
     "from_raw_code",
+    "lookup_win32_api",
     "module_from_bitcode",
     "module_from_ir",
     "open",

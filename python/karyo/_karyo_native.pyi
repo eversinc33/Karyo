@@ -210,6 +210,25 @@ class ConcolicRetSite:
     target_expr_preview: Final[str]
 
 
+class UnknownApiDiagnostic:
+    synth_va: Final[int]
+    iat_va: Final[int]
+    dll: Final[str]
+    name: Final[str]
+    message: Final[str]
+
+
+class Win32ApiSig:
+    num_args: Final[int]
+    has_known_arity: Final[bool]
+    is_stdcall: Final[bool]
+    is_fastcall: Final[bool]
+    is_noreturn: Final[bool]
+    is_variadic: Final[bool]
+    stack_bytes: Final[int]
+    x86_stdcall_pop_bytes: Final[int]
+
+
 class ConcolicStateProxy:
     pc: Final[int]
     def reg(self, name: str) -> Optional[int]: ...
@@ -265,6 +284,7 @@ class CallEffect:
     calling_conv: str
     ret_bits: int
     is_noreturn: bool
+    is_variadic: bool
     clobber_writable_image: bool
     clobber_ranges: List[Tuple[int, int]]
     preserved_regs: List[str]
@@ -279,6 +299,7 @@ class CallEffect:
         clobber_writable_image: bool = False,
         clobber_ranges: Sequence[Tuple[int, int]] = (),
         preserved_regs: Sequence[str] = (),
+        is_variadic: bool = False,
     ) -> None: ...
     def to_dict(self) -> Dict[str, Any]: ...
 
@@ -393,6 +414,7 @@ class NativeConcolicReport:
     unresolved_sites: Final[Tuple[ConcolicUnresolvedSite, ...]]
     jump_indirect_sites: Final[Tuple[JumpIndirectSiteInfo, ...]]
     ret_sites: Final[Tuple[ConcolicRetSite, ...]]
+    unknown_apis: Final[Tuple[UnknownApiDiagnostic, ...]]
     resolved_indirect: Final[Dict[int, List[int]]]
     session: Final[Optional[NativeSession]]
 
@@ -692,3 +714,9 @@ def smt_verify_equiv(
     timeout_ms: int = 5000,
     max_loop_iters: int = 4,
 ) -> EquivProof: ...
+
+
+def lookup_win32_api(name: str) -> Optional[Win32ApiSig]: ...
+def win32_abi_db_size() -> int: ...
+def classify_win32_api_abi(arch: str, name: str) -> str: ...
+def is_call_effect_abi_resolved(arch: str, effect: CallEffect) -> bool: ...

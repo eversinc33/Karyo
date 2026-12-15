@@ -2792,10 +2792,7 @@ void EvalWalk::handle_control_transfer(uint32_t node_id, VA site_pc, VA call_nex
             site_eff = opts.call_boundary.custom_call_effect_fn(view, 0);
           }
           if (site_eff && !site_eff->symbol_name.empty()) {
-            if (env_.arch() == Arch::X86 && site_eff->stdcall_pop_bytes == 0 &&
-                site_eff->calling_conv == X86CallingConv::Auto) {
-              site_eff->stdcall_pop_bytes = win32_stdcall_pop_bytes(site_eff->symbol_name);
-            }
+            apply_default_win32_abi_to_explicit_effect(env_.arch(), *site_eff);
             apply_external_call(node_id, *site_eff, target, site_pc, call_next_va, /*is_call=*/true, st, meta, known,
                                 constraints);
             return;
@@ -3152,7 +3149,7 @@ void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA t
   const std::optional<int> max_stk_args = (eff.arity < 0) ? env_.x64_max_stack_args_for(target_va) : std::nullopt;
   const EvalWalkEnv::CallAbiPlan plan =
       env_.resolve_external_call_plan(eff, st, sp_at_call, existing_sig, max_stk_args);
-  if (!eff.symbol_name.empty() && !existing_sig) {
+  if (!eff.symbol_name.empty() && !existing_sig && !eff.is_variadic) {
     declared_extern_sigs_.emplace(eff.symbol_name, plan);
   }
 
@@ -3163,6 +3160,7 @@ void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA t
   wcall.site_va = site_pc;
   wcall.sp_at_call = sp_at_call;
   wcall.returns = !eff.is_noreturn;
+  wcall.is_variadic = eff.is_variadic;
   wcall.llvm_cc = plan.llvm_cc;
   wcall.stdcall_pop_bytes = plan.stdcall_pop;
   wcall.ret_bits = plan.ret_bits;
@@ -3208,6 +3206,7 @@ void EvalWalk::apply_indirect_call(uint32_t node_id, ValueId target_val, int ari
   wcall.site_va = site_pc;
   wcall.sp_at_call = sp_at_call;
   wcall.returns = !(eff_override && eff_override->is_noreturn);
+  wcall.is_variadic = (eff_override && eff_override->is_variadic);
   wcall.is_tail_sentinel = is_tail_sentinel;
   wcall.llvm_cc = plan.llvm_cc;
   wcall.stdcall_pop_bytes = plan.stdcall_pop;

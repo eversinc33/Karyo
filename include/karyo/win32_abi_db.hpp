@@ -1,28 +1,61 @@
 #pragma once
 
+#include <karyo/types.hpp>
+
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace karyo {
 
 struct Win32ApiSig {
-  uint8_t num_args = 0;
-  bool is_stdcall = true;
-  bool is_noreturn = false;
-  uint16_t stack_bytes = 0;  // Explicit stack pop override (e.g. 64-bit by-value params on x86); 0 => num_args * 4
+  static constexpr uint8_t kUnknownArity = 0xFF;
+
+  uint8_t num_args = 0;      // Exact parameter count, or `kUnknownArity` for variadic / stack-pop-only exports
+  bool is_stdcall = true;    // True for x86 callee-cleanup `__stdcall`
+  bool is_fastcall = false;  // True for x86 `__fastcall` (`ECX`/`EDX` + callee pops remaining stack bytes)
+  bool is_noreturn = false;  // True for non-returning APIs (`ExitProcess`, `KeBugCheckEx`, `abort`, ...)
+  bool is_variadic = false;  // True for variadic `cdecl` APIs (`DbgPrint`, `wsprintfA`, `printf`, ...)
+  uint16_t stack_bytes = 0;  // Exact x86 callee-cleanup pop bytes (0 => `num_args * 4` for `is_stdcall`, 0 otherwise)
+
+  bool has_known_arity() const { return !is_variadic && num_args != kUnknownArity; }
 
   uint32_t x86_stdcall_pop_bytes() const {
+    if (is_fastcall) return static_cast<uint32_t>(stack_bytes);
     if (!is_stdcall) return 0u;
-    return (stack_bytes > 0) ? static_cast<uint32_t>(stack_bytes) : static_cast<uint32_t>(num_args) * 4u;
+    if (stack_bytes > 0) return static_cast<uint32_t>(stack_bytes);
+    return (num_args != kUnknownArity) ? static_cast<uint32_t>(num_args) * 4u : 0u;
   }
 };
 
-/// Looks up a Win32 API signature by name (tolerates optional `__imp_`, leading `_`, and `@N` decoration).
+/// Looks up a Win32/WDK/NTDLL/CRT API signature by name via binary search over the generated
+/// read-only table (tolerates optional `__imp_`, leading `_`/`@`, and `@N` decoration).
 std::optional<Win32ApiSig> lookup_win32_api(std::string_view raw_name);
 
 /// Returns standard 32-bit Win32 callee stack-cleanup byte count for known `__stdcall`/`__fastcall`
 /// decorations or Windows API names, or 0 for `cdecl` / unknown exports.
 uint32_t win32_stdcall_pop_bytes(std::string_view api_name);
+
+/// Number of entries compiled into the generated read-only Win32/WDK/NTDLL/CRT ABI table.
+size_t win32_abi_db_size();
+
+/// Classification of how much ABI information `win32_abi_db` (or x86 COFF `@N` decoration)
+/// provides for an imported Windows API on a given target architecture.
+enum class Win32ApiAbiStatus : uint8_t {
+  Known = 0,           // Exact arity/variadic, or exact x86 callee-cleanup convention + stack bytes on x86
+  X86CleanupOnly = 1,  // In win32_abi_db with x86 stdcall/fastcall cleanup bytes, but x64 arity is unknown
+  ArityUnknown = 2,    // In win32_abi_db (e.g. cdecl), but exact parameter count is unknown
+  NotFound = 3,        // Not in win32_abi_db (and no x86 @N decoration)
+};
+
+/// Single-source-of-truth classifier for whether an import's ABI is sufficiently known on `arch`.
+Win32ApiAbiStatus classify_win32_api_abi(Arch arch, std::string_view raw_name);
+
+/// Formats an actionable user diagnostic explaining that an imported API's ABI is missing or
+/// incomplete in `win32_abi_db` and how to set it manually via `CallBoundarySpec` / `iat_callee_effects`.
+std::string format_unknown_api_diagnostic(Arch arch, std::string_view dll, std::string_view name, VA synth_va,
+                                          VA iat_va, Win32ApiAbiStatus status = Win32ApiAbiStatus::NotFound);
 
 }  // namespace karyo

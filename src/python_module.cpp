@@ -16,6 +16,7 @@
 #include <karyo/llvm_passes.hpp>
 #include <karyo/project.hpp>
 #include <karyo/smt_engine.hpp>
+#include <karyo/win32_abi_db.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -339,6 +340,7 @@ nb::dict call_effect_to_dict(const karyo::CallEffect& ce) {
   d["calling_conv"] = calling_conv_name(ce.calling_conv);
   d["ret_bits"] = ce.ret_bits;
   d["is_noreturn"] = ce.is_noreturn;
+  d["is_variadic"] = ce.is_variadic;
   d["clobber_writable_image"] = ce.clobber_writable_image;
   d["clobber_ranges"] = ce.clobber_ranges;
   d["preserved_regs"] = ce.preserved_regs;
@@ -375,6 +377,7 @@ karyo::CallEffect parse_call_effect_py(nb::handle obj) {
     if (d.contains("ret_bits") && !d["ret_bits"].is_none())
       ce.ret_bits = cast_or_type_error<uint32_t>(d["ret_bits"], "CallEffect.ret_bits must be int");
     if (d.contains("is_noreturn") && !d["is_noreturn"].is_none()) ce.is_noreturn = py_to_bool(d["is_noreturn"]);
+    if (d.contains("is_variadic") && !d["is_variadic"].is_none()) ce.is_variadic = py_to_bool(d["is_variadic"]);
     if (d.contains("clobber_writable_image") && !d["clobber_writable_image"].is_none())
       ce.clobber_writable_image = py_to_bool(d["clobber_writable_image"]);
     if (d.contains("clobber_ranges") && !d["clobber_ranges"].is_none())
@@ -703,6 +706,7 @@ struct NativeConcolicReport {
   std::vector<karyo::ConcolicUnresolvedSite> unresolved_sites;
   std::vector<karyo::JumpIndirectSiteInfo> jump_indirect_sites;
   std::vector<karyo::ConcolicRetSite> ret_sites;
+  std::vector<karyo::UnknownApiDiagnostic> unknown_apis;
   std::unordered_map<karyo::VA, std::vector<karyo::VA>> resolved_indirect;
   std::optional<NativeSession> session;
 
@@ -727,6 +731,7 @@ struct NativeConcolicReport {
     out.unresolved_sites = std::move(rep.unresolved_sites);
     out.jump_indirect_sites = std::move(rep.jump_indirect_sites);
     out.ret_sites = std::move(rep.ret_sites);
+    out.unknown_apis = std::move(rep.unknown_apis);
     out.resolved_indirect = std::move(rep.resolved_indirect);
     if (rep.session) out.session = NativeSession{std::move(rep.session)};
     return out;
@@ -1104,6 +1109,37 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("target_va", &karyo::ConcolicRetSite::target_va)
       .def_ro("target_expr_preview", &karyo::ConcolicRetSite::target_expr_preview);
 
+  nb::class_<karyo::UnknownApiDiagnostic>(m, "UnknownApiDiagnostic")
+      .def_ro("synth_va", &karyo::UnknownApiDiagnostic::synth_va)
+      .def_ro("iat_va", &karyo::UnknownApiDiagnostic::iat_va)
+      .def_ro("dll", &karyo::UnknownApiDiagnostic::dll)
+      .def_ro("name", &karyo::UnknownApiDiagnostic::name)
+      .def_ro("message", &karyo::UnknownApiDiagnostic::message)
+      .def("__repr__", [](const karyo::UnknownApiDiagnostic& d) {
+        std::ostringstream ss;
+        ss << "UnknownApiDiagnostic(name=" << d.name << ", synth_va=0x" << std::hex << d.synth_va << ")";
+        return ss.str();
+      });
+
+  nb::class_<karyo::Win32ApiSig>(m, "Win32ApiSig")
+      .def_ro("num_args", &karyo::Win32ApiSig::num_args)
+      .def_prop_ro("has_known_arity", &karyo::Win32ApiSig::has_known_arity)
+      .def_ro("is_stdcall", &karyo::Win32ApiSig::is_stdcall)
+      .def_ro("is_fastcall", &karyo::Win32ApiSig::is_fastcall)
+      .def_ro("is_noreturn", &karyo::Win32ApiSig::is_noreturn)
+      .def_ro("is_variadic", &karyo::Win32ApiSig::is_variadic)
+      .def_ro("stack_bytes", &karyo::Win32ApiSig::stack_bytes)
+      .def_prop_ro("x86_stdcall_pop_bytes", &karyo::Win32ApiSig::x86_stdcall_pop_bytes)
+      .def("__repr__", [](const karyo::Win32ApiSig& s) {
+        std::ostringstream ss;
+        ss << "Win32ApiSig(num_args=" << static_cast<unsigned>(s.num_args)
+           << ", is_stdcall=" << (s.is_stdcall ? "True" : "False")
+           << ", is_fastcall=" << (s.is_fastcall ? "True" : "False")
+           << ", is_noreturn=" << (s.is_noreturn ? "True" : "False")
+           << ", is_variadic=" << (s.is_variadic ? "True" : "False") << ", stack_bytes=" << s.stack_bytes << ")";
+        return ss.str();
+      });
+
   nb::class_<StateViewHandle>(m, "ConcolicStateProxy")
       .def_prop_ro("pc", [](const StateViewHandle& h) { return h.require_live().pc(); })
       .def(
@@ -1193,7 +1229,8 @@ NB_MODULE(_karyo_native, m) {
           "__init__",
           [](karyo::CallEffect* self, std::string symbol_name, int arity, uint32_t stdcall_pop_bytes,
              std::string calling_conv, uint32_t ret_bits, bool is_noreturn, bool clobber_writable_image,
-             std::vector<std::pair<karyo::VA, uint64_t>> clobber_ranges, std::vector<std::string> preserved_regs) {
+             std::vector<std::pair<karyo::VA, uint64_t>> clobber_ranges, std::vector<std::string> preserved_regs,
+             bool is_variadic) {
             new (self) karyo::CallEffect{
                 std::move(symbol_name),
                 arity,
@@ -1201,6 +1238,7 @@ NB_MODULE(_karyo_native, m) {
                 parse_calling_conv(std::move(calling_conv)),
                 ret_bits,
                 is_noreturn,
+                is_variadic,
                 clobber_writable_image,
                 std::move(clobber_ranges),
                 std::move(preserved_regs),
@@ -1210,7 +1248,7 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("calling_conv") = "auto", nb::arg("ret_bits") = 0, nb::arg("is_noreturn") = false,
           nb::arg("clobber_writable_image") = false,
           nb::arg("clobber_ranges") = std::vector<std::pair<karyo::VA, uint64_t>>{},
-          nb::arg("preserved_regs") = std::vector<std::string>{})
+          nb::arg("preserved_regs") = std::vector<std::string>{}, nb::arg("is_variadic") = false)
       .def_rw("symbol_name", &karyo::CallEffect::symbol_name)
       .def_rw("arity", &karyo::CallEffect::arity)
       .def_rw("stdcall_pop_bytes", &karyo::CallEffect::stdcall_pop_bytes)
@@ -1219,6 +1257,7 @@ NB_MODULE(_karyo_native, m) {
           [](karyo::CallEffect& c, std::string s) { c.calling_conv = parse_calling_conv(std::move(s)); })
       .def_rw("ret_bits", &karyo::CallEffect::ret_bits)
       .def_rw("is_noreturn", &karyo::CallEffect::is_noreturn)
+      .def_rw("is_variadic", &karyo::CallEffect::is_variadic)
       .def_rw("clobber_writable_image", &karyo::CallEffect::clobber_writable_image)
       .def_rw("clobber_ranges", &karyo::CallEffect::clobber_ranges)
       .def_rw("preserved_regs", &karyo::CallEffect::preserved_regs)
@@ -1445,6 +1484,7 @@ NB_MODULE(_karyo_native, m) {
       .def_prop_ro("jump_indirect_sites",
                    [](const NativeConcolicReport& r) { return vec_to_tuple(r.jump_indirect_sites); })
       .def_prop_ro("ret_sites", [](const NativeConcolicReport& r) { return vec_to_tuple(r.ret_sites); })
+      .def_prop_ro("unknown_apis", [](const NativeConcolicReport& r) { return vec_to_tuple(r.unknown_apis); })
       .def_ro("resolved_indirect", &NativeConcolicReport::resolved_indirect)
       .def_ro("session", &NativeConcolicReport::session);
 
@@ -2160,4 +2200,29 @@ NB_MODULE(_karyo_native, m) {
       },
       nb::arg("mod_a"), nb::arg("mod_b"), nb::arg("overlay").none() = nullptr, nb::arg("fuzz_rounds") = 64,
       nb::arg("timeout_ms") = 5000, nb::arg("max_loop_iters") = 4);
+
+  m.def("lookup_win32_api", [](const std::string& name) { return karyo::lookup_win32_api(name); }, nb::arg("name"));
+  m.def("win32_abi_db_size", &karyo::win32_abi_db_size);
+  m.def(
+      "classify_win32_api_abi",
+      [](const std::string& arch, const std::string& name) -> std::string {
+        switch (karyo::classify_win32_api_abi(parse_arch(arch), name)) {
+          case karyo::Win32ApiAbiStatus::Known:
+            return "known";
+          case karyo::Win32ApiAbiStatus::X86CleanupOnly:
+            return "x86_cleanup_only";
+          case karyo::Win32ApiAbiStatus::ArityUnknown:
+            return "arity_unknown";
+          case karyo::Win32ApiAbiStatus::NotFound:
+            return "not_found";
+        }
+        return "not_found";
+      },
+      nb::arg("arch"), nb::arg("name"));
+  m.def(
+      "is_call_effect_abi_resolved",
+      [](const std::string& arch, const karyo::CallEffect& eff) {
+        return karyo::is_call_effect_abi_resolved(parse_arch(arch), eff);
+      },
+      nb::arg("arch"), nb::arg("effect"));
 }

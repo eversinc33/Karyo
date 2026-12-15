@@ -34,7 +34,9 @@ if TYPE_CHECKING:
         PDataEntry as PDataEntry,
         StateExpr as StateExpr,
         TriageEntry as TriageEntry,
+        UnknownApiDiagnostic as UnknownApiDiagnostic,
         VectorDiffResult as VectorDiffResult,
+        Win32ApiSig as Win32ApiSig,
     )
     from .ir import LiftedIR
     from .overlay import OverlayMap
@@ -65,7 +67,9 @@ else:
     PDataEntry = _native.PDataEntry
     StateExpr = _native.StateExpr
     TriageEntry = _native.TriageEntry
+    UnknownApiDiagnostic = _native.UnknownApiDiagnostic
     VectorDiffResult = _native.VectorDiffResult
+    Win32ApiSig = _native.Win32ApiSig
 
 
 @dataclass
@@ -394,6 +398,7 @@ class ConcolicResult:
     unresolved_sites: Tuple[ConcolicUnresolvedSite, ...] = ()
     jump_indirect_sites: Tuple[JumpIndirectSiteInfo, ...] = ()
     ret_sites: Tuple[ConcolicRetSite, ...] = ()
+    unknown_apis: Tuple[UnknownApiDiagnostic, ...] = ()
     resolved_indirect: Dict[int, list[int]] = field(default_factory=dict)
     session: Optional[ConcolicSession] = field(default=None, repr=False, compare=False)
 
@@ -427,3 +432,8 @@ def cobra_simplify(
 ) -> CoBRAResult:
     """Simplify a standalone MBA expression string via Trail of Bits' CoBRA + Bitwuzla proof."""
     return _native.cobra_simplify_expr(expr, bitwidth, bool(verify_smt), max_vars, smt_timeout_ms)
+
+
+def lookup_win32_api(name: str) -> Optional[Win32ApiSig]:
+    """Look up a Win32/WDK/NTDLL/CRT API signature in Karyo's generated ABI database."""
+    return _native.lookup_win32_api(name)

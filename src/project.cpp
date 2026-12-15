@@ -557,18 +557,7 @@ std::unordered_map<VA, CallEffect> Project::iat_callee_effects(const std::unorde
 
   auto make_effect = [&](const IATImportBinding& binding) -> CallEffect {
     CallEffect ce;
-    ce.symbol_name = std::string(intrinsics::kSymIatPrefix) + binding.name;
-    ce.arity = -1;
-    ce.stdcall_pop_bytes = binding.stdcall_bytes;
-    if (auto sig = lookup_win32_api(binding.name)) {
-      ce.arity = static_cast<int>(sig->num_args);
-      if (arch == Arch::X86 && ce.stdcall_pop_bytes == 0) {
-        ce.stdcall_pop_bytes = sig->x86_stdcall_pop_bytes();
-      }
-      if (sig->is_noreturn) {
-        ce.is_noreturn = true;
-      }
-    }
+    populate_iat_effect_base(binding, arch, ce);
     if (auto it = arities.find(binding.name); it != arities.end()) {
       ce.arity = it->second;
     } else if (!binding.dll.empty()) {
