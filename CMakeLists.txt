@@ -149,6 +149,7 @@ add_library(karyo_passes STATIC
   src/llvm_passes.cpp
   src/passes/memory_passes.cpp
   src/passes/fold_luts.cpp
+  src/passes/fold_luts_fusion.cpp
   src/passes/localize_stack_frame.cpp
   src/passes/reg_phi_passes.cpp
   src/passes/path_specialize.cpp
@@ -217,6 +218,8 @@ add_library(karyo_concolic STATIC
   src/concolic/eval_walk_env.cpp
   src/concolic/block_eval.cpp
   src/concolic/eval_walk.cpp
+  src/concolic/eval_walk_join.cpp
+  src/concolic/eval_walk_calls.cpp
   src/concolic/eval_lift.cpp
   src/concolic/state.cpp
   src/concolic/post_opt.cpp

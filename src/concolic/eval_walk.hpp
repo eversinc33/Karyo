@@ -285,7 +285,12 @@ class EvalWalkEnv {
   mutable std::unordered_set<VA> unknown_api_vas_;
 };
 
-/// Shared range-erasure and provenance helpers used across `EvalWalkEnv`, `BlockEvaluator`, and `EvalWalk`.
+inline constexpr uint32_t kMaxWayPhiArms = 64;
+inline constexpr size_t kMaxIndirectTargets = 64;
+
+/// Shared range-erasure, provenance, and walk-graph helpers used across `EvalWalk` units.
+void append_unique_constraints(ValueFacts::Constraints& dst, const ValueFacts::Constraints& extra);
+void add_unique_u32(std::vector<uint32_t>& vec, uint32_t val);
 bool has_overlap_u32_range(const std::map<uint32_t, uint32_t>& m, uint32_t start, uint32_t sz);
 bool has_overlap_va_range(const std::map<VA, uint32_t>& m, VA start, uint64_t sz);
 void erase_u32_range(std::map<uint32_t, uint32_t>& m, uint32_t start, uint32_t sz);
