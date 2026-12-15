@@ -1774,11 +1774,11 @@ TEST(EvalWalkTest, OrthogonalTwoValLoadsTrackedStoresAndChainedImageLoads) {
     EXPECT_EQ(rets, 2);
   }
 
-  // 3. `ValueFacts::eval_value_set` retains exact finite domains through 5 chained `kImageLoad` stages
-  //    mixing 5 independent 4-bit nibble slices (`16^5 > kMaxCases`) via the `known_bits` fallback.
+  // 3. `ValueFacts::eval_value_set` retains exact finite domains through chained `kImageLoad` stages
+  //    driven by finite `kSelect` sources while refusing to explode unbounded byte-masked `Unknown`s
+  //    beyond `kMaxCases`.
   {
     ValueGraph g;
-    // Small 16-entry LUT at `rdata_va` mapping nibble `i -> (i & 1)` (binary carry output).
     std::array<uint8_t, 32> lut{};
     for (size_t i = 0; i < 32; ++i)
       lut[i] = static_cast<uint8_t>((i >> 4) ^ (i & 1u));
@@ -1786,13 +1786,12 @@ TEST(EvalWalkTest, OrthogonalTwoValLoadsTrackedStoresAndChainedImageLoads) {
       if (sz != 1 || va < rdata_va || va >= rdata_va + lut.size()) return std::nullopt;
       return lut[static_cast<size_t>(va - rdata_va)];
     });
-    ValueId arg = g.unknown(64);
     ValueId carry = g.constant(0, 64);
     for (unsigned stage = 0; stage < 5; ++stage) {
-      ValueId shifted = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_RIGHT), arg, g.constant(stage * 4u, 64), 64);
-      ValueId nib = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), shifted, g.constant(0xFu, 64), 64);
+      ValueId cond = g.unknown(8);
+      ValueId sel = g.select(cond, g.constant(3, 64), g.constant(2, 64));
       ValueId c_sh = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_LEFT), carry, g.constant(4, 64), 64);
-      ValueId idx = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_OR), c_sh, nib, 64);
+      ValueId idx = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_OR), c_sh, sel, 64);
       ValueId addr = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), g.constant(rdata_va, 64), idx, 64);
       ValueId ld = g.image_load(addr, 1);
       carry = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ZEXT), ld, 0, 64);
@@ -1800,6 +1799,21 @@ TEST(EvalWalkTest, OrthogonalTwoValLoadsTrackedStoresAndChainedImageLoads) {
     auto vals = facts.values(carry, 4);
     ASSERT_TRUE(vals.has_value());
     EXPECT_EQ(*vals, (std::vector<uint64_t>{0, 1}));
+
+    // Unbounded multi-nibble LUT chains (`16^5 > kMaxCases`) must NOT be bootstrapped via `known_bits`
+    // inside `eval_value_set`, keeping `mem_load` bounded so deep data-LUT chains stay flat `EvalEffect::Load`s.
+    ValueId raw_arg = g.unknown(64);
+    ValueId unb_carry = g.constant(0, 64);
+    for (unsigned stage = 0; stage < 5; ++stage) {
+      ValueId shifted = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_RIGHT), raw_arg, g.constant(stage * 4u, 64), 64);
+      ValueId nib = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_AND), shifted, g.constant(0xFu, 64), 64);
+      ValueId c_sh = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_LEFT), unb_carry, g.constant(4, 64), 64);
+      ValueId idx = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_OR), c_sh, nib, 64);
+      ValueId addr = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), g.constant(rdata_va, 64), idx, 64);
+      ValueId ld = g.image_load(addr, 1);
+      unb_carry = g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ZEXT), ld, 0, 64);
+    }
+    EXPECT_FALSE(facts.values(unb_carry, 4).has_value());
   }
 
   // 4. 2-valued local-stack `CPUI_STORE` at `(insn_idx == 0, op_idx == 0)` of a target block produces
