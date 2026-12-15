@@ -40,13 +40,37 @@ struct LaneTerm {
   unsigned width = 0;
 };
 
-/// Collects disjoint shifted lane terms combined by `or` / `add` into `root` (e.g.
+/// Returns true iff `a` and `b` have no overlapping potentially-1 bits within `mask` (so
+/// `(a + b) & mask == (a | b) & mask` whenever `mask` is a contiguous low mask `2^k - 1`).
+bool are_bits_disjoint_in_mask(llvm::Value* a, llvm::Value* b, uint64_t mask, BitOriginTracker& tracker) {
+  if (!a || !b || !a->getType()->isIntegerTy() || !b->getType()->isIntegerTy()) return false;
+  const unsigned aw = a->getType()->getIntegerBitWidth();
+  const unsigned bw = b->getType()->getIntegerBitWidth();
+  if (aw == 0 || aw > 64 || bw == 0 || bw > 64) return false;
+  const BitVector64 ba = tracker.of(a);
+  const BitVector64 bb = tracker.of(b);
+  const unsigned lim = std::min<unsigned>(64u, std::max(aw, bw));
+  for (unsigned i = 0; i < lim; ++i) {
+    if (((mask >> i) & 1u) == 0) continue;
+    const bool az = (i >= aw) || (ba[i].is_const() && ba[i].bit_idx == 0);
+    const bool bz = (i >= bw) || (bb[i].is_const() && bb[i].bit_idx == 0);
+    if (!az && !bz) return false;
+  }
+  return true;
+}
+
+/// Collects disjoint shifted lane terms combined by `or` / disjoint `add` into `root` (e.g.
 /// `zext(lane0) | (zext(lane1) << d) | ...`). Returns false if lanes overlap or don't cleanly
 /// cover `[0, total_bits)`.
-bool collect_disjoint_lanes(llvm::Value* root, std::vector<LaneTerm>& out) {
+bool collect_disjoint_lanes(llvm::Value* root, BitOriginTracker& tracker, std::vector<LaneTerm>& out) {
   if (!root || !root->getType()->isIntegerTy()) return false;
   const unsigned full_w = root->getType()->getIntegerBitWidth();
   if (full_w != 8 && full_w != 16 && full_w != 32 && full_w != 64) return false;
+
+  auto is_disjoint_add_in_mask = [&](llvm::BinaryOperator* bo, uint64_t mask) -> bool {
+    return bo->getOpcode() == llvm::Instruction::Add && ((mask + 1u) & mask) == 0 &&
+           are_bits_disjoint_in_mask(bo->getOperand(0), bo->getOperand(1), mask, tracker);
+  };
 
   std::vector<std::pair<llvm::Value*, uint64_t>> work{{root, low_mask(full_w)}};
   llvm::SmallPtrSet<llvm::Value*, 32> seen;
@@ -63,10 +87,11 @@ bool collect_disjoint_lanes(llvm::Value* root, std::vector<LaneTerm>& out) {
     if (auto* zext = llvm::dyn_cast<llvm::ZExtInst>(v)) {
       llvm::Value* sub = zext->getOperand(0);
       if (sub->getType()->isIntegerTy() && sub->getType()->getIntegerBitWidth() <= 64) {
+        const uint64_t sub_mask = cur_mask & low_mask(sub->getType()->getIntegerBitWidth());
         if (auto* sbo = llvm::dyn_cast<llvm::BinaryOperator>(sub);
-            sbo && (sbo->getOpcode() == llvm::Instruction::Or || sbo->getOpcode() == llvm::Instruction::Add ||
-                    sbo->getOpcode() == llvm::Instruction::And)) {
-          work.push_back({sub, cur_mask & low_mask(sub->getType()->getIntegerBitWidth())});
+            sbo && (sbo->getOpcode() == llvm::Instruction::Or || sbo->getOpcode() == llvm::Instruction::And ||
+                    is_disjoint_add_in_mask(sbo, sub_mask))) {
+          work.push_back({sub, sub_mask});
           if (work.size() > 64) return false;
           continue;
         }
@@ -84,8 +109,7 @@ bool collect_disjoint_lanes(llvm::Value* root, std::vector<LaneTerm>& out) {
       if (mci && mci->getValue().getActiveBits() <= 64) {
         const uint64_t next_mask = cur_mask & mci->getZExtValue();
         if (auto* sbo = llvm::dyn_cast<llvm::BinaryOperator>(sub);
-            sbo && (sbo->getOpcode() == llvm::Instruction::Or ||
-                    (sbo->getOpcode() == llvm::Instruction::Add && ((next_mask + 1u) & next_mask) == 0))) {
+            sbo && (sbo->getOpcode() == llvm::Instruction::Or || is_disjoint_add_in_mask(sbo, next_mask))) {
           work.push_back({sub, next_mask});
           if (work.size() > 64) return false;
           continue;
@@ -94,8 +118,7 @@ bool collect_disjoint_lanes(llvm::Value* root, std::vector<LaneTerm>& out) {
     }
 
     if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
-        bo && (bo->getOpcode() == llvm::Instruction::Or ||
-               (bo->getOpcode() == llvm::Instruction::Add && ((cur_mask + 1u) & cur_mask) == 0))) {
+        bo && (bo->getOpcode() == llvm::Instruction::Or || is_disjoint_add_in_mask(bo, cur_mask))) {
       work.push_back({bo->getOperand(0), cur_mask});
       work.push_back({bo->getOperand(1), cur_mask});
       if (work.size() > 64) return false;
@@ -344,6 +367,128 @@ bool match_digit_operand(llvm::Value* v, unsigned expected_shift, unsigned d, bo
     return true;
   }
   return false;
+}
+
+/// Proves `v` cannot be `undef` or `poison` at `ctx_inst` (including non-overflowing `add nuw/nsw`
+/// carry sums) and returns a sound unsigned upper bound `<= low_mask(bitwidth(v))`. Fails closed on
+/// all non-`Add` poison-generating flags (`disjoint`, `nneg`, `exact`, `trunc`/`shl`/`sub` wraps).
+std::optional<uint64_t> prove_defined_max_u64(const llvm::Value* v, const llvm::Instruction* ctx_inst,
+                                              const llvm::DominatorTree& dt, BitOriginTracker& tracker,
+                                              FreezeCache& frozen_cache, unsigned depth = 0) {
+  if (!v || !v->getType()->isIntegerTy() || depth > 6) return std::nullopt;
+  const unsigned bw = v->getType()->getIntegerBitWidth();
+  if (bw == 0 || bw > 64) return std::nullopt;
+  const uint64_t full = low_mask(bw);
+
+  if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+    return ci->getZExtValue() & full;
+  }
+
+  auto tracker_upper_bound = [&]() -> uint64_t {
+    const BitVector64 bv = tracker.of(v);
+    uint64_t ub = 0;
+    for (unsigned i = 0; i < bw; ++i) {
+      if (!bv[i].is_const() || bv[i].bit_idx != 0) ub |= (uint64_t{1} << i);
+    }
+    return ub;
+  };
+
+  if (is_known_defined(v, frozen_cache.known_defined) ||
+      llvm::isGuaranteedNotToBeUndefOrPoison(v, /*AC=*/nullptr, ctx_inst, &dt)) {
+    return tracker_upper_bound();
+  }
+
+  if (llvm::isa<llvm::FreezeInst>(v)) {
+    return tracker_upper_bound();
+  }
+  if (const auto* z = llvm::dyn_cast<llvm::ZExtInst>(v)) {
+    if (z->hasNonNeg()) return std::nullopt;
+    return prove_defined_max_u64(z->getOperand(0), ctx_inst, dt, tracker, frozen_cache, depth + 1);
+  }
+  if (const auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
+    if (tr->hasNoUnsignedWrap() || tr->hasNoSignedWrap()) return std::nullopt;
+    auto sb = prove_defined_max_u64(tr->getOperand(0), ctx_inst, dt, tracker, frozen_cache, depth + 1);
+    if (!sb) return std::nullopt;
+    return (*sb <= full) ? *sb : full;
+  }
+  if (const auto* ic = llvm::dyn_cast<llvm::ICmpInst>(v)) {
+    if (!prove_defined_max_u64(ic->getOperand(0), ctx_inst, dt, tracker, frozen_cache, depth + 1) ||
+        !prove_defined_max_u64(ic->getOperand(1), ctx_inst, dt, tracker, frozen_cache, depth + 1)) {
+      return std::nullopt;
+    }
+    return 1u;
+  }
+  if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+    if (!prove_defined_max_u64(sel->getCondition(), ctx_inst, dt, tracker, frozen_cache, depth + 1)) {
+      return std::nullopt;
+    }
+    auto bt = prove_defined_max_u64(sel->getTrueValue(), ctx_inst, dt, tracker, frozen_cache, depth + 1);
+    auto bf = prove_defined_max_u64(sel->getFalseValue(), ctx_inst, dt, tracker, frozen_cache, depth + 1);
+    if (!bt || !bf) return std::nullopt;
+    return std::max(*bt, *bf);
+  }
+  if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+    const unsigned opc = bo->getOpcode();
+    if (opc == llvm::Instruction::Add) {
+      auto b0 = prove_defined_max_u64(bo->getOperand(0), ctx_inst, dt, tracker, frozen_cache, depth + 1);
+      auto b1 = prove_defined_max_u64(bo->getOperand(1), ctx_inst, dt, tracker, frozen_cache, depth + 1);
+      if (!b0 || !b1) return std::nullopt;
+      const bool no_u_ov = (*b0 <= full - *b1);
+      if (bo->hasNoUnsignedWrap() && !no_u_ov) return std::nullopt;
+      if (bo->hasNoSignedWrap()) {
+        if (bw < 2) return std::nullopt;
+        const uint64_t s_max = low_mask(bw - 1u);
+        if (*b0 > s_max || *b1 > s_max || *b0 > s_max - *b1) return std::nullopt;
+      }
+      return no_u_ov ? (*b0 + *b1) : full;
+    }
+    if (opc == llvm::Instruction::Sub) {
+      if (bo->hasNoUnsignedWrap() || bo->hasNoSignedWrap()) return std::nullopt;
+      if (!prove_defined_max_u64(bo->getOperand(0), ctx_inst, dt, tracker, frozen_cache, depth + 1) ||
+          !prove_defined_max_u64(bo->getOperand(1), ctx_inst, dt, tracker, frozen_cache, depth + 1)) {
+        return std::nullopt;
+      }
+      return full;
+    }
+    if (opc == llvm::Instruction::And) {
+      auto b0 = prove_defined_max_u64(bo->getOperand(0), ctx_inst, dt, tracker, frozen_cache, depth + 1);
+      auto b1 = prove_defined_max_u64(bo->getOperand(1), ctx_inst, dt, tracker, frozen_cache, depth + 1);
+      if (!b0 || !b1) return std::nullopt;
+      return std::min(*b0, *b1);
+    }
+    if (opc == llvm::Instruction::Xor) {
+      if (!prove_defined_max_u64(bo->getOperand(0), ctx_inst, dt, tracker, frozen_cache, depth + 1) ||
+          !prove_defined_max_u64(bo->getOperand(1), ctx_inst, dt, tracker, frozen_cache, depth + 1)) {
+        return std::nullopt;
+      }
+      return tracker_upper_bound();
+    }
+    if (opc == llvm::Instruction::Or) {
+      if (const auto* pd = llvm::dyn_cast<llvm::PossiblyDisjointInst>(bo); pd && pd->isDisjoint()) {
+        return std::nullopt;
+      }
+      if (!prove_defined_max_u64(bo->getOperand(0), ctx_inst, dt, tracker, frozen_cache, depth + 1) ||
+          !prove_defined_max_u64(bo->getOperand(1), ctx_inst, dt, tracker, frozen_cache, depth + 1)) {
+        return std::nullopt;
+      }
+      return tracker_upper_bound();
+    }
+    if (opc == llvm::Instruction::LShr) {
+      if (bo->isExact()) return std::nullopt;
+      auto* amt = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+      if (!amt || amt->getValue().uge(bw)) return std::nullopt;
+      auto b0 = prove_defined_max_u64(bo->getOperand(0), ctx_inst, dt, tracker, frozen_cache, depth + 1);
+      if (!b0) return std::nullopt;
+      return *b0 >> static_cast<unsigned>(amt->getZExtValue());
+    }
+  }
+  return std::nullopt;
+}
+
+bool is_proven_no_poison_freeze(const llvm::FreezeInst* fr, const llvm::DominatorTree& dt, BitOriginTracker& tracker,
+                                FreezeCache& frozen_cache) {
+  if (!fr) return false;
+  return prove_defined_max_u64(fr->getOperand(0), fr, dt, tracker, frozen_cache).has_value();
 }
 
 }  // namespace
@@ -1022,22 +1167,33 @@ uint32_t fuse_digit_lanes(llvm::Function& F, const llvm::DominatorTree& dt, BitO
     auto* root = llvm::dyn_cast_or_null<llvm::Instruction>(static_cast<llvm::Value*>(vh));
     if (!root || root->use_empty()) continue;
     std::vector<LaneTerm> lanes;
-    if (!collect_disjoint_lanes(root, lanes)) continue;
+    if (!collect_disjoint_lanes(root, tracker, lanes)) continue;
     const unsigned full_w = root->getType()->getIntegerBitWidth();
     const unsigned d = lanes[0].width;
+
+    auto peel_proven_freeze = [&](llvm::Value* v) -> llvm::Value* {
+      while (auto* fr = llvm::dyn_cast_or_null<llvm::FreezeInst>(v)) {
+        if (!is_proven_no_poison_freeze(fr, dt, tracker, frozen_cache)) break;
+        v = fr->getOperand(0);
+      }
+      return v;
+    };
 
     llvm::SmallPtrSet<const llvm::Value*, 8> known_1bit_flags;
     auto is_proven_1bit = [&](llvm::Value* v) -> bool {
       return v && (known_1bit_flags.contains(v) || has_zero_bits_above(v, 1, tracker));
     };
 
-    // Peels `zext` unconditionally, and peels `trunc` ONLY when the pre-trunc value is already
-    // proven to hold a 1-bit `{0, 1}` flag (so `same_flag_value` never conflates a truncated
-    // 1-bit carry with an unmasked wider value).
+    // Peels `zext` and proven-defined `freeze` unconditionally, and peels `trunc` ONLY when the
+    // pre-trunc value is already proven to hold a 1-bit `{0, 1}` flag (so `same_flag_value` never
+    // conflates a truncated 1-bit carry with an unmasked wider value).
     auto unwrap_flag_preserving = [&](llvm::Value* v) -> llvm::Value* {
       while (v) {
         if (auto* z = llvm::dyn_cast<llvm::ZExtInst>(v)) {
           v = z->getOperand(0);
+        } else if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(v);
+                   fr && is_proven_no_poison_freeze(fr, dt, tracker, frozen_cache)) {
+          v = fr->getOperand(0);
         } else if (auto* t = llvm::dyn_cast<llvm::TruncInst>(v); t && is_proven_1bit(t->getOperand(0))) {
           v = t->getOperand(0);
         } else {
@@ -1047,12 +1203,16 @@ uint32_t fuse_digit_lanes(llvm::Function& F, const llvm::DominatorTree& dt, BitO
       return v;
     };
 
-    // Peels outer `zext`/`trunc` wrappers around a candidate carry/borrow expression whose inner
-    // producer (`lshr sum, d` / `select 1, 0` / `icmp`) is immediately verified to be in `{0, 1}`.
-    auto unwrap_candidate_flag = [](llvm::Value* v) -> llvm::Value* {
+    // Peels outer `zext`/`trunc`/proven-defined `freeze` wrappers around a candidate carry/borrow
+    // expression whose inner producer (`lshr sum, d` / `select 1, 0` / `icmp`) is immediately
+    // verified to be in `{0, 1}`.
+    auto unwrap_candidate_flag = [&](llvm::Value* v) -> llvm::Value* {
       while (v) {
         if (auto* z = llvm::dyn_cast<llvm::ZExtInst>(v)) {
           v = z->getOperand(0);
+        } else if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(v);
+                   fr && is_proven_no_poison_freeze(fr, dt, tracker, frozen_cache)) {
+          v = fr->getOperand(0);
         } else if (auto* t = llvm::dyn_cast<llvm::TruncInst>(v)) {
           v = t->getOperand(0);
         } else {
@@ -1069,9 +1229,10 @@ uint32_t fuse_digit_lanes(llvm::Function& F, const llvm::DominatorTree& dt, BitO
       auto* lx = llvm::dyn_cast<llvm::BinaryOperator>(ux);
       auto* ly = llvm::dyn_cast<llvm::BinaryOperator>(uy);
       if (lx && ly && lx->getOpcode() == llvm::Instruction::LShr && ly->getOpcode() == llvm::Instruction::LShr) {
-        return lx->getOperand(0) == ly->getOperand(0) && lx->getOperand(1) == ly->getOperand(1) &&
-               (is_known_defined(lx->getOperand(0), frozen_cache.known_defined) ||
-                llvm::isGuaranteedNotToBeUndefOrPoison(lx->getOperand(0), nullptr, root, &dt) ||
+        llvm::Value* ox = peel_proven_freeze(lx->getOperand(0));
+        llvm::Value* oy = peel_proven_freeze(ly->getOperand(0));
+        return ox == oy && lx->getOperand(1) == ly->getOperand(1) &&
+               (prove_defined_max_u64(ox, root, dt, tracker, frozen_cache).has_value() ||
                 (lx->hasOneUse() && ly->hasOneUse()));
       }
       return false;
@@ -1095,80 +1256,195 @@ uint32_t fuse_digit_lanes(llvm::Function& F, const llvm::DominatorTree& dt, BitO
         return terms.size() >= 2 && terms.size() <= 3;
       };
 
+      struct SignedTerm {
+        llvm::Value* val = nullptr;
+        bool neg = false;
+      };
+
+      // Mod-`2^d` signed linear flattener for lane outputs (`require_zero_ext == false` ONLY):
+      // expands `Add` / `Sub` / proven-defined `FreezeInst` into `<= 3` non-constant signed terms
+      // plus a `d`-bit constant accumulator `out_const` (mod `2^d`).
+      auto flatten_mod_d_linear = [&](llvm::Value* expr, llvm::SmallVectorImpl<SignedTerm>& non_consts,
+                                      uint64_t& out_const) -> bool {
+        const uint64_t d_mask = low_mask(d);
+        out_const = 0;
+        llvm::SmallVector<SignedTerm, 8> wl;
+        wl.push_back({peel_proven_freeze(expr), false});
+        unsigned steps = 0;
+        while (!wl.empty()) {
+          if (++steps > 16) return false;
+          auto [cur_raw, neg] = wl.pop_back_val();
+          llvm::Value* cur = peel_proven_freeze(cur_raw);
+          if (!cur || !cur->getType()->isIntegerTy() || cur->getType()->getIntegerBitWidth() < d) return false;
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cur)) {
+            if (ci->getValue().getActiveBits() > 64) return false;
+            const uint64_t cv = ci->getZExtValue() & d_mask;
+            out_const = (neg ? (out_const - cv) : (out_const + cv)) & d_mask;
+            continue;
+          }
+          if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur);
+              bo && (bo->getOpcode() == llvm::Instruction::Add || bo->getOpcode() == llvm::Instruction::Sub)) {
+            const bool rhs_neg = (bo->getOpcode() == llvm::Instruction::Sub) ? !neg : neg;
+            wl.push_back({bo->getOperand(1), rhs_neg});
+            wl.push_back({bo->getOperand(0), neg});
+            continue;
+          }
+          if (non_consts.size() >= 3) return false;
+          non_consts.push_back({cur, neg});
+        }
+        return !non_consts.empty();
+      };
+
       // Matches a flattened add expression against expected `(op_a, op_b_or_const, expect_cin_opt)`.
       // When `b_is_const` is true, `op_b` is a constant digit (omitted when 0), and `out_const_digit`
-      // receives the matched digit.
+      // receives the matched digit. When `require_zero_ext` is false, also supports mod-`2^d`
+      // `Add`/`Sub`/defined-`FreezeInst` canonicalizations via `-s == (~s) + 1 (mod 2^d)`.
       auto match_expected_add = [&](llvm::BinaryOperator* bo, unsigned shift, bool require_zero_ext,
                                     const DigitOperand& expect_a, const DigitOperand& expect_b, bool b_is_const,
                                     std::optional<uint64_t> expect_const_digit, llvm::Value* expect_cin,
                                     bool require_cin, llvm::Value*& out_cin, uint64_t& out_const_digit) -> bool {
-        llvm::SmallVector<llvm::Value*, 4> terms;
-        if (!flatten_add_terms(bo, terms)) return false;
+        if (require_zero_ext) {
+          llvm::SmallVector<llvm::Value*, 4> terms;
+          if (!flatten_add_terms(bo, terms)) return false;
 
-        // Try matching each term as `A`, `B` (or const digit), and `cin`.
-        auto try_assign = [&](int idx_a, int idx_b, int idx_c) -> bool {
-          DigitOperand da;
-          if (!match_digit_operand(terms[static_cast<size_t>(idx_a)], shift, d, require_zero_ext, false, tracker, da) ||
-              !da.same_source(expect_a)) {
-            return false;
-          }
-          uint64_t cdig = 0;
-          if (b_is_const) {
-            if (idx_b >= 0) {
-              DigitOperand db;
-              if (!match_digit_operand(terms[static_cast<size_t>(idx_b)], shift, d, require_zero_ext, true, tracker,
-                                       db) ||
-                  !db.is_const()) {
-                return false;
-              }
-              cdig = db.const_digit;
-            }
-            if (expect_const_digit && cdig != *expect_const_digit) return false;
-          } else {
-            if (idx_b < 0) return false;
-            DigitOperand db;
-            if (!match_digit_operand(terms[static_cast<size_t>(idx_b)], shift, d, require_zero_ext, false, tracker,
-                                     db) ||
-                !db.same_source(expect_b)) {
+          auto try_assign = [&](int idx_a, int idx_b, int idx_c) -> bool {
+            DigitOperand da;
+            if (!match_digit_operand(terms[static_cast<size_t>(idx_a)], shift, d, true, false, tracker, da) ||
+                !da.same_source(expect_a)) {
               return false;
             }
-          }
-          llvm::Value* cin_v = (idx_c >= 0) ? terms[static_cast<size_t>(idx_c)] : nullptr;
-          if (require_cin && !cin_v) return false;
-          if (cin_v && require_zero_ext && !is_proven_1bit(cin_v)) return false;
-          if (expect_cin) {
-            if (!cin_v || !same_flag_value(cin_v, expect_cin)) return false;
-          } else if (!require_cin && cin_v) {
-            return false;
-          }
-          out_cin = cin_v;
-          out_const_digit = cdig;
-          return true;
-        };
-
-        const int n = static_cast<int>(terms.size());
-        if (n == 2) {
-          if (b_is_const) {
-            // Either `A + const_digit` (no cin) or `A + cin` (const_digit == 0).
-            if (require_cin || expect_cin) {
-              if (try_assign(0, -1, 1) || try_assign(1, -1, 0)) return true;
+            uint64_t cdig = 0;
+            if (b_is_const) {
+              if (idx_b >= 0) {
+                DigitOperand db;
+                if (!match_digit_operand(terms[static_cast<size_t>(idx_b)], shift, d, true, true, tracker, db) ||
+                    !db.is_const()) {
+                  return false;
+                }
+                cdig = db.const_digit;
+              }
+              if (expect_const_digit && cdig != *expect_const_digit) return false;
             } else {
+              if (idx_b < 0) return false;
+              DigitOperand db;
+              if (!match_digit_operand(terms[static_cast<size_t>(idx_b)], shift, d, true, false, tracker, db) ||
+                  !db.same_source(expect_b)) {
+                return false;
+              }
+            }
+            llvm::Value* cin_v = (idx_c >= 0) ? terms[static_cast<size_t>(idx_c)] : nullptr;
+            if (require_cin && !cin_v) return false;
+            if (cin_v && !is_proven_1bit(cin_v)) return false;
+            if (expect_cin) {
+              if (!cin_v || !same_flag_value(cin_v, expect_cin)) return false;
+            } else if (!require_cin && cin_v) {
+              return false;
+            }
+            out_cin = cin_v;
+            out_const_digit = cdig;
+            return true;
+          };
+
+          const int n = static_cast<int>(terms.size());
+          if (n == 2) {
+            if (b_is_const) {
+              if (require_cin || expect_cin) {
+                if (try_assign(0, -1, 1) || try_assign(1, -1, 0)) return true;
+              } else {
+                if (try_assign(0, 1, -1) || try_assign(1, 0, -1)) return true;
+              }
+            } else if (!require_cin && !expect_cin) {
               if (try_assign(0, 1, -1) || try_assign(1, 0, -1)) return true;
             }
-          } else {
-            if (!require_cin && !expect_cin) {
-              if (try_assign(0, 1, -1) || try_assign(1, 0, -1)) return true;
+            return false;
+          }
+          for (int ia = 0; ia < 3; ++ia) {
+            for (int ib = 0; ib < 3; ++ib) {
+              if (ib == ia) continue;
+              const int ic = 3 - ia - ib;
+              if (try_assign(ia, ib, ic)) return true;
             }
           }
           return false;
         }
-        // `n == 3`: try all 6 permutations of `(idx_a, idx_b, idx_c)`.
-        for (int ia = 0; ia < 3; ++ia) {
-          for (int ib = 0; ib < 3; ++ib) {
-            if (ib == ia) continue;
-            const int ic = 3 - ia - ib;
-            if (try_assign(ia, ib, ic)) return true;
+
+        // Mod-`2^d` lane matching (`require_zero_ext == false`): allow `Add`/`Sub`/proven-defined `Freeze`.
+        llvm::SmallVector<SignedTerm, 4> non_consts;
+        uint64_t const_acc = 0;
+        if (!flatten_mod_d_linear(bo, non_consts, const_acc)) return false;
+        const uint64_t d_mask = low_mask(d);
+
+        auto match_signed_digit = [&](const SignedTerm& st, const DigitOperand& expect, uint64_t& c_adj) -> bool {
+          DigitOperand dm;
+          if (!match_digit_operand(st.val, shift, d, /*require_zero_ext=*/false, /*allow_const=*/false, tracker, dm)) {
+            return false;
           }
+          if (st.neg) {
+            dm.inverted = !dm.inverted;
+            c_adj = (c_adj + 1u) & d_mask;
+          }
+          return dm.same_source(expect);
+        };
+
+        const int n = static_cast<int>(non_consts.size());
+        if (b_is_const) {
+          // Expect `A [+ cin] + cdig` (`n == 1` without cin, `n == 2` with positive cin).
+          if (require_cin || expect_cin) {
+            if (n != 2) return false;
+            for (int ia = 0; ia < 2; ++ia) {
+              const int ic = 1 - ia;
+              if (non_consts[static_cast<size_t>(ic)].neg) continue;
+              uint64_t cdig = const_acc;
+              if (!match_signed_digit(non_consts[static_cast<size_t>(ia)], expect_a, cdig)) continue;
+              if (expect_const_digit && cdig != *expect_const_digit) continue;
+              llvm::Value* cin_v = non_consts[static_cast<size_t>(ic)].val;
+              if (expect_cin && !same_flag_value(cin_v, expect_cin)) continue;
+              out_cin = cin_v;
+              out_const_digit = cdig;
+              return true;
+            }
+            return false;
+          }
+          if (n != 1) return false;
+          uint64_t cdig = const_acc;
+          if (!match_signed_digit(non_consts[0], expect_a, cdig)) return false;
+          if (expect_const_digit && cdig != *expect_const_digit) return false;
+          out_cin = nullptr;
+          out_const_digit = cdig;
+          return true;
+        }
+
+        // Non-constant `B`: expect `A + B [+ cin]` with `const_acc` canceling to 0 (mod `2^d`).
+        if (require_cin || expect_cin) {
+          if (n != 3) return false;
+          for (int ia = 0; ia < 3; ++ia) {
+            for (int ib = 0; ib < 3; ++ib) {
+              if (ib == ia) continue;
+              const int ic = 3 - ia - ib;
+              if (non_consts[static_cast<size_t>(ic)].neg) continue;
+              uint64_t c_rem = const_acc;
+              if (!match_signed_digit(non_consts[static_cast<size_t>(ia)], expect_a, c_rem)) continue;
+              if (!match_signed_digit(non_consts[static_cast<size_t>(ib)], expect_b, c_rem)) continue;
+              if (c_rem != 0) continue;
+              llvm::Value* cin_v = non_consts[static_cast<size_t>(ic)].val;
+              if (expect_cin && !same_flag_value(cin_v, expect_cin)) continue;
+              out_cin = cin_v;
+              out_const_digit = 0;
+              return true;
+            }
+          }
+          return false;
+        }
+        if (n != 2) return false;
+        for (int ia = 0; ia < 2; ++ia) {
+          const int ib = 1 - ia;
+          uint64_t c_rem = const_acc;
+          if (!match_signed_digit(non_consts[static_cast<size_t>(ia)], expect_a, c_rem)) continue;
+          if (!match_signed_digit(non_consts[static_cast<size_t>(ib)], expect_b, c_rem)) continue;
+          if (c_rem != 0) continue;
+          out_cin = nullptr;
+          out_const_digit = 0;
+          return true;
         }
         return false;
       };
@@ -1193,10 +1469,7 @@ uint32_t fuse_digit_lanes(llvm::Function& F, const llvm::DominatorTree& dt, BitO
           return true;
         };
         auto check_carry_sum = [&](llvm::Value* sum_v) -> bool {
-          if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(sum_v);
-              fr && llvm::isGuaranteedNotToBeUndefOrPoison(fr->getOperand(0), nullptr, fr, &dt)) {
-            sum_v = fr->getOperand(0);
-          }
+          sum_v = peel_proven_freeze(sum_v);
           auto* add_bo = llvm::dyn_cast<llvm::BinaryOperator>(sum_v);
           if (!add_bo || add_bo->getType()->getIntegerBitWidth() < d + 1u) return false;
           llvm::Value* dummy_cin = nullptr;
@@ -1249,20 +1522,29 @@ uint32_t fuse_digit_lanes(llvm::Function& F, const llvm::DominatorTree& dt, BitO
             }
             // InstCombine canonicalizes `(a_k + C) >= 2^d` to `a_k >= 2^d - C` / `a_k > 2^d - C - 1`
             // and `((~a_k) + C) >= 2^d` to `a_k < C` / `a_k <= C - 1` when `expect_prev_cin == nullptr`.
+            // At exact width `d` and `C == 2^(d-1)`, InstCombine further folds to signed sign-bit
+            // comparisons (`icmp slt iD x, 0` / `icmp sge iD x, 0` / `icmp sgt iD x, -1`).
             if (b_is_const && !expect_prev_cin && prev_const_digit > 0 && prev_const_digit < pow_d) {
               DigitOperand da;
               if (match_digit_operand(ic->getOperand(0), prev_shift, d, /*require_zero_ext=*/true, false, tracker,
                                       da) &&
                   da.base == expect_a.base) {
+                const uint64_t half_d = uint64_t{1} << (d - 1u);
+                const bool exact_d_width = (ic->getOperand(0)->getType()->getIntegerBitWidth() == d);
                 if (da.inverted == expect_a.inverted) {
                   const uint64_t thr = pow_d - prev_const_digit;
                   if ((ic->getPredicate() == llvm::CmpInst::ICMP_UGE && lv == thr) ||
-                      (ic->getPredicate() == llvm::CmpInst::ICMP_UGT && lv == thr - 1u)) {
+                      (ic->getPredicate() == llvm::CmpInst::ICMP_UGT && lv == thr - 1u) ||
+                      (exact_d_width && prev_const_digit == half_d && ic->getPredicate() == llvm::CmpInst::ICMP_SLT &&
+                       lim->isZero())) {
                     return accept_carry();
                   }
                 } else {
                   if ((ic->getPredicate() == llvm::CmpInst::ICMP_ULT && lv == prev_const_digit) ||
-                      (ic->getPredicate() == llvm::CmpInst::ICMP_ULE && lv == prev_const_digit - 1u)) {
+                      (ic->getPredicate() == llvm::CmpInst::ICMP_ULE && lv == prev_const_digit - 1u) ||
+                      (exact_d_width && prev_const_digit == half_d &&
+                       ((ic->getPredicate() == llvm::CmpInst::ICMP_SGE && lim->isZero()) ||
+                        (ic->getPredicate() == llvm::CmpInst::ICMP_SGT && lim->isMinusOne())))) {
                     return accept_carry();
                   }
                 }
@@ -1273,48 +1555,112 @@ uint32_t fuse_digit_lanes(llvm::Function& F, const llvm::DominatorTree& dt, BitO
         return false;
       };
 
-      // Extract candidate `(op_a, op_b, b_is_const, const_b0, cin0)` from lane 0.
+      // Extract candidate `(op_a, op_b, b_is_const, const_b0, cin0, lane0_xor_fixup)` from lane 0.
       struct AddSeed {
         DigitOperand a;
         DigitOperand b;
         bool b_is_const = false;
         uint64_t const_b0 = 0;
         llvm::Value* cin0 = nullptr;
+        uint64_t lane0_xor_fixup = 0;
       };
       llvm::SmallVector<AddSeed, 4> seeds;
-      if (llvm::BinaryOperator* bo0 = unwrap_lane_binop(lanes[0].expr, d)) {
-        llvm::SmallVector<llvm::Value*, 4> t0;
-        if (flatten_add_terms(bo0, t0)) {
-          if (t0.size() == 2) {
+      llvm::BinaryOperator* bo0 = unwrap_lane_binop(peel_proven_freeze(lanes[0].expr), d);
+      if (!bo0 && lanes[0].expr) {
+        if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(lanes[0].expr); tr && tr->getType()->isIntegerTy(d)) {
+          bo0 = llvm::dyn_cast<llvm::BinaryOperator>(peel_proven_freeze(tr->getOperand(0)));
+        }
+      }
+      if (bo0) {
+        llvm::SmallVector<SignedTerm, 4> nc0;
+        uint64_t c0_acc = 0;
+        if (flatten_mod_d_linear(bo0, nc0, c0_acc)) {
+          const uint64_t d_mask = low_mask(d);
+          if (nc0.size() == 1) {
+            DigitOperand d0;
+            if (match_digit_operand(nc0[0].val, 0, d, false, false, tracker, d0)) {
+              uint64_t cdig = c0_acc;
+              if (nc0[0].neg) {
+                d0.inverted = !d0.inverted;
+                cdig = (cdig + 1u) & d_mask;
+              }
+              if (cdig != 0) seeds.push_back({d0, {}, true, cdig, nullptr, 0});
+            }
+          } else if (nc0.size() == 2) {
             DigitOperand d0, d1;
-            const bool m0 = match_digit_operand(t0[0], 0, d, false, true, tracker, d0);
-            const bool m1 = match_digit_operand(t0[1], 0, d, false, true, tracker, d1);
+            const bool m0 = match_digit_operand(nc0[0].val, 0, d, false, false, tracker, d0);
+            const bool m1 = match_digit_operand(nc0[1].val, 0, d, false, false, tracker, d1);
             if (m0 && m1) {
-              if (!d0.is_const() && !d1.is_const()) {
-                seeds.push_back({d0, d1, false, 0, nullptr});
-              } else if (!d0.is_const() && d1.is_const() && d1.const_digit != 0) {
-                seeds.push_back({d0, {}, true, d1.const_digit, nullptr});
-              } else if (d0.is_const() && !d1.is_const() && d0.const_digit != 0) {
-                seeds.push_back({d1, {}, true, d0.const_digit, nullptr});
+              uint64_t c_rem = c0_acc;
+              if (nc0[0].neg) {
+                d0.inverted = !d0.inverted;
+                c_rem = (c_rem + 1u) & d_mask;
+              }
+              if (nc0[1].neg) {
+                d1.inverted = !d1.inverted;
+                c_rem = (c_rem + 1u) & d_mask;
+              }
+              if (c_rem == 0) {
+                seeds.push_back({d0, d1, false, 0, nullptr, 0});
+              } else if (c_rem == 1u) {
+                llvm::Value* one_v = llvm::ConstantInt::get(bo0->getType(), 1u);
+                seeds.push_back({d0, d1, false, 0, one_v, 0});
               }
             }
-          } else if (t0.size() == 3) {
+          } else if (nc0.size() == 3) {
             for (int ic = 0; ic < 3; ++ic) {
+              if (nc0[static_cast<size_t>(ic)].neg) continue;
               const int ia = (ic + 1) % 3;
               const int ib = (ic + 2) % 3;
               DigitOperand da, db;
-              if (match_digit_operand(t0[static_cast<size_t>(ia)], 0, d, false, false, tracker, da) &&
-                  match_digit_operand(t0[static_cast<size_t>(ib)], 0, d, false, false, tracker, db)) {
-                llvm::Value* c0 = t0[static_cast<size_t>(ic)];
-                const bool c0_is_one = llvm::isa<llvm::ConstantInt>(c0) && llvm::cast<llvm::ConstantInt>(c0)->isOne();
+              if (match_digit_operand(nc0[static_cast<size_t>(ia)].val, 0, d, false, false, tracker, da) &&
+                  match_digit_operand(nc0[static_cast<size_t>(ib)].val, 0, d, false, false, tracker, db)) {
+                uint64_t c_rem = c0_acc;
+                if (nc0[static_cast<size_t>(ia)].neg) {
+                  da.inverted = !da.inverted;
+                  c_rem = (c_rem + 1u) & d_mask;
+                }
+                if (nc0[static_cast<size_t>(ib)].neg) {
+                  db.inverted = !db.inverted;
+                  c_rem = (c_rem + 1u) & d_mask;
+                }
+                if (c_rem != 0) continue;
+                llvm::Value* c0 = nc0[static_cast<size_t>(ic)].val;
                 const bool c0_is_bit = !llvm::isa<llvm::ConstantInt>(c0) && dominates_inst(c0, root, dt) &&
                                        has_zero_bits_above(c0, 1, tracker);
-                if (c0_is_one || c0_is_bit) {
-                  seeds.push_back({da, db, false, 0, c0});
+                if (c0_is_bit) {
+                  seeds.push_back({da, db, false, 0, c0, 0});
                   break;
                 }
               }
             }
+          }
+        }
+      }
+
+      // Constant-hoisted Lane 0 (`(x_0 + 2^(d-1)) mod 2^d == x_0 ^ 2^(d-1)` and
+      // `((~x_0) + 2^(d-1)) mod 2^d == x_0 ^ (2^(d-1) - 1)`): InstCombine can simplify Lane 0 to
+      // `x_0 ^ m` (or bare `x_0` when `^ m` is hoisted into an outer `xor`). Emit the exact
+      // compensating low-`d`-bit `xor` mask on the fused output.
+      if (seeds.empty() && lanes[0].expr && lanes[0].expr->getType()->isIntegerTy() &&
+          lanes[0].expr->getType()->getIntegerBitWidth() >= d) {
+        const BitVector64 bv0 = tracker.of(lanes[0].expr);
+        const llvm::Value* base0 = bv0[0].base;
+        if (base0 && !llvm::isa<llvm::UndefValue>(base0) && !llvm::isa<llvm::PoisonValue>(base0) &&
+            bv0[0].bit_idx == 0) {
+          uint64_t m = bv0[0].inverted ? 1u : 0u;
+          bool ok0 = true;
+          for (unsigned bit = 1; bit < d; ++bit) {
+            if (bv0[bit].base != base0 || bv0[bit].bit_idx != bit) {
+              ok0 = false;
+              break;
+            }
+            if (bv0[bit].inverted) m |= (uint64_t{1} << bit);
+          }
+          if (ok0) {
+            const uint64_t half_d = uint64_t{1} << (d - 1u);
+            seeds.push_back({DigitOperand{base0, false, 0}, {}, true, half_d, nullptr, m ^ half_d});
+            seeds.push_back({DigitOperand{base0, true, 0}, {}, true, half_d, nullptr, m ^ (half_d - 1u)});
           }
         }
       }
@@ -1336,7 +1682,12 @@ uint32_t fuse_digit_lanes(llvm::Function& F, const llvm::DominatorTree& dt, BitO
         uint64_t prev_cdig = seed.const_b0;
         uint64_t full_const_b = seed.const_b0;
         for (size_t i = 1; i < lanes.size() && all_ok; ++i) {
-          llvm::BinaryOperator* boi = unwrap_lane_binop(lanes[i].expr, d);
+          llvm::BinaryOperator* boi = unwrap_lane_binop(peel_proven_freeze(lanes[i].expr), d);
+          if (!boi && lanes[i].expr) {
+            if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(lanes[i].expr); tr && tr->getType()->isIntegerTy(d)) {
+              boi = llvm::dyn_cast<llvm::BinaryOperator>(peel_proven_freeze(tr->getOperand(0)));
+            }
+          }
           llvm::Value* cin_i = nullptr;
           uint64_t cdig_i = 0;
           if (!boi ||
@@ -1374,6 +1725,9 @@ uint32_t fuse_digit_lanes(llvm::Function& F, const llvm::DominatorTree& dt, BitO
           if (seed.cin0) {
             llvm::Value* cv = resize_to_width(B, seed.cin0, full_w, root, dt, /*need_freeze=*/false, frozen_cache);
             rep = B.CreateAdd(rep, cv);
+          }
+          if (seed.lane0_xor_fixup != 0) {
+            rep = B.CreateXor(rep, llvm::ConstantInt::get(B.getIntNTy(full_w), seed.lane0_xor_fixup));
           }
           root->replaceAllUsesWith(rep);
           record_dead(root);

@@ -7570,3 +7570,178 @@ entry:
     EXPECT_EQ(out.find("5369008128"), std::string::npos) << out;
   }
 }
+
+TEST(Phase2PassTest, FuseDigitLanesDisjointAddLinearSubFreezeCarryAndHoistedLane0) {
+  auto verify_fuse = [](const std::string& ir) {
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    EXPECT_NE(orig, nullptr);
+    EXPECT_NE(opt, nullptr);
+    const uint32_t folded = karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, nullptr);
+    std::string err;
+    EXPECT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\n--- ORIG ---\n"
+                               << orig->to_ir_string() << "\n--- OPT ---\n"
+                               << opt->to_ir_string();
+    return std::make_pair(folded, opt->to_ir_string());
+  };
+
+  // 1. 16-bit 4-nibble `a + (~b)` reassembled with `and (add a0, ~b0), 15` on Lane 0 (must NOT be split
+  //    by `collect_disjoint_lanes`), `freeze(add nuw nsw i16 ...)` carries, and InstCombine's 3-term top
+  //    lane `add i4 (sub i4 (add i4 c2, a3), b3), -1`.
+  {
+    const std::string ir = R"(
+define i16 @fuse_disjoint_add_lane0_and_3term_top(i16 noundef %a, i16 noundef %b) {
+entry:
+  %na = xor i16 %b, -1
+  %a0 = and i16 %a, 15
+  %b0 = and i16 %na, 15
+  %s0 = add nuw nsw i16 %a0, %b0
+  %f0 = freeze i16 %s0
+  %l0 = and i16 %s0, 15
+  %c0 = lshr i16 %f0, 4
+
+  %a1s = lshr i16 %a, 4
+  %a1 = and i16 %a1s, 15
+  %b1s = lshr i16 %na, 4
+  %b1 = and i16 %b1s, 15
+  %s1a = add nuw nsw i16 %a1, %b1
+  %s1 = add nuw nsw i16 %s1a, %c0
+  %f1 = freeze i16 %s1
+  %l1 = and i16 %s1, 15
+  %l1sh = shl i16 %l1, 4
+  %c1 = lshr i16 %f1, 4
+
+  %a2s = lshr i16 %a, 8
+  %a2 = and i16 %a2s, 15
+  %b2s = lshr i16 %na, 8
+  %b2 = and i16 %b2s, 15
+  %s2a = add nuw nsw i16 %a2, %b2
+  %s2 = add nuw nsw i16 %s2a, %c1
+  %f2 = freeze i16 %s2
+  %l2 = and i16 %s2, 15
+  %l2sh = shl i16 %l2, 8
+  %c2 = lshr i16 %f2, 4
+
+  %c2_4 = trunc i16 %c2 to i4
+  %a3s = lshr i16 %a, 12
+  %a3_4 = trunc i16 %a3s to i4
+  %b3s = lshr i16 %b, 12
+  %b3_4 = trunc i16 %b3s to i4
+  %t3a = add i4 %c2_4, %a3_4
+  %t3b = sub i4 %t3a, %b3_4
+  %l3_4 = add i4 %t3b, -1
+  %l3 = zext i4 %l3_4 to i16
+  %l3sh = shl i16 %l3, 12
+
+  %p01 = add i16 %l0, %l1sh
+  %p23 = or i16 %l2sh, %l3sh
+  %res = or i16 %p01, %p23
+  ret i16 %res
+}
+)";
+    auto [folded, out] = verify_fuse(ir);
+    EXPECT_EQ(folded, 1u) << out;
+    EXPECT_EQ(out.find("shl i16"), std::string::npos) << out;
+  }
+
+  // 2. Constant-hoisted Lane 0 (`(~x) + 0x03E8` with bare `x & 15` on Lane 0, `icmp sgt i4 x0, -1`
+  //    carry, `freeze(add nuw nsw i16 ...)` middle carries, and `add i4 (freeze (sub i4 c2, x3)), -1`
+  //    on Lane 3): must emit compensating `xor ..., 7` so outer `xor ..., -8` equals `x - 1000`.
+  {
+    const std::string ir = R"(
+define i16 @fuse_hoisted_lane0_signed_carry(i16 noundef %x) {
+entry:
+  %nx = xor i16 %x, -1
+  %l0 = and i16 %x, 15
+  %x0_4 = trunc i16 %x to i4
+  %c0_1 = icmp sgt i4 %x0_4, -1
+  %c0 = zext i1 %c0_1 to i16
+
+  %x1s = lshr i16 %nx, 4
+  %x1 = and i16 %x1s, 15
+  %s1a = add nuw nsw i16 %x1, 14
+  %s1 = add nuw nsw i16 %s1a, %c0
+  %f1 = freeze i16 %s1
+  %l1 = and i16 %s1, 15
+  %l1sh = shl i16 %l1, 4
+  %c1 = lshr i16 %f1, 4
+
+  %x2s = lshr i16 %nx, 8
+  %x2 = and i16 %x2s, 15
+  %s2a = add nuw nsw i16 %x2, 3
+  %s2 = add nuw nsw i16 %s2a, %c1
+  %f2 = freeze i16 %s2
+  %l2 = and i16 %s2, 15
+  %l2sh = shl i16 %l2, 8
+  %c2 = lshr i16 %f2, 4
+
+  %c2_4 = trunc i16 %c2 to i4
+  %x3s = lshr i16 %x, 12
+  %x3_4 = trunc i16 %x3s to i4
+  %sub3 = sub i4 %c2_4, %x3_4
+  %fsub3 = freeze i4 %sub3
+  %l3_4 = add i4 %fsub3, -1
+  %l3 = zext i4 %l3_4 to i16
+  %l3sh = shl i16 %l3, 12
+
+  %p01 = or i16 %l0, %l1sh
+  %p23 = or i16 %l2sh, %l3sh
+  %joined = or i16 %p01, %p23
+  %res = xor i16 %joined, -8
+  ret i16 %res
+}
+)";
+    auto [folded, out] = verify_fuse(ir);
+    EXPECT_GE(folded, 1u) << out;
+    EXPECT_EQ(out.find("shl i16"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i16"), std::string::npos) << out;
+    EXPECT_NE(out.find("1000"), std::string::npos) << out;
+  }
+
+  // 3. Negative soundness: wide zero-extended `icmp sgt i16 (x & 15), -1` (always true, NOT `x0 < 8`)
+  //    MUST NOT fuse; and `add (sub c, x), -1` inside a carry sum (`bw > d`) MUST NOT fuse.
+  {
+    const std::string ir_wide_signed = R"(
+define i8 @reject_wide_signed_carry_pred(i8 noundef %x) {
+entry:
+  %nx = xor i8 %x, -1
+  %l0 = and i8 %x, 15
+  %z0 = zext i8 %l0 to i16
+  %bad_c0 = icmp sgt i16 %z0, -1
+  %c0 = zext i1 %bad_c0 to i8
+  %x1s = lshr i8 %nx, 4
+  %l1 = add i8 %x1s, %c0
+  %l1sh = shl i8 %l1, 4
+  %res = or i8 %l0, %l1sh
+  ret i8 %res
+}
+)";
+    auto mod_ws = karyo::LiftedModule::from_ir(ir_wide_signed, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_ws, nullptr);
+    EXPECT_EQ(karyo::passes::fold_luts(mod_ws->module(), karyo::Arch::X86_64, nullptr), 0u) << mod_ws->to_ir_string();
+
+    const std::string ir_sub_in_carry = R"(
+define i8 @reject_sub_inside_carry_sum(i8 noundef %x) {
+entry:
+  %x0 = and i8 %x, 15
+  %l0 = add i8 %x0, 1
+  %l0m = and i8 %l0, 15
+  %sub_bad = sub i8 1, %x0
+  %sum_bad = add i8 %sub_bad, -1
+  %c0 = lshr i8 %sum_bad, 4
+  %x1s = lshr i8 %x, 4
+  %l1 = add i8 %x1s, %c0
+  %l1sh = shl i8 %l1, 4
+  %res = or i8 %l0m, %l1sh
+  ret i8 %res
+}
+)";
+    auto mod_sc = karyo::LiftedModule::from_ir(ir_sub_in_carry, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod_sc, nullptr);
+    EXPECT_EQ(karyo::passes::fold_luts(mod_sc->module(), karyo::Arch::X86_64, nullptr), 0u) << mod_sc->to_ir_string();
+  }
+}
