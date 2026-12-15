@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/eversinc33/Karyo/actions"><img src="https://github.com/eversinc33/Karyo/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-0.1-blue" alt="C++">
+  <img src="https://img.shields.io/badge/version-0.2.0-blue" alt="Version">
   <a href="https://github.com/eversinc33/Karyo/blob/main/LICENSE"><img src="https://img.shields.io/github/license/eversinc33/Karyo?style=flat&colorA=222222&colorB=58A6FF" alt="License"></a>
   <img src="https://img.shields.io/badge/core-c++-blue" alt="C++">
   <img src="https://img.shields.io/badge/API-python-blue" alt="Python">
@@ -25,7 +25,7 @@ Karyo models deobfuscation as a programmable, iterative pipeline (**x86/x64 -> S
 - **Structured IR Graph & Atomic Editing:** Inspect lifted LLVM IR via cached SSA/CFG/dominator/SCC views (`ir.graph()`), evaluate boolean cones (`ir.eval_boolean_cone`), and apply multi-op IR rewrites inside verified, rollback-safe `with ir.edit() as tx:` transactions—no brittle IR text parsing or regex patching.
 - **Composable Deobfuscation Pass Library (23 LLVM NewPM Passes) & CoBRA MBA:** Mix standard LLVM 19 passes with Karyo's native deobfuscation passes—including radix-agnostic LUT synthesis & multi-digit fusion (`fold_luts`), `SF xor OF` signed-compare recovery (`flag_compare_fold`), overlay constant/select folding (`overlay_fold`), correlated branch & finite-set propagation (`branch_cond_prop`, `finite_set_prop`), CFF dispatcher specialization (`path_specialize`), algebraic MBA simplification (`mba_simplify`), Bitwuzla-backed opaque-predicate / branch-comparison / indirect-jump recovery (`smt_opaque_pred`, `smt_branch_cmp`, `smt_indirect_br`), and Trail of Bits' **CoBRA** MBA engine (`cobra_mba`).
 - **Layered `OverlayMap` & Fast-Path Unicorn Micro-Emulation:** Layer runtime snapshots (decrypted bytecode, unpacked `.data`, resolved handler tables) with explicit `Constant`/`Mutable`/`Volatile` memory policies on top of the PE image, driven by fast-path Unicorn breakpoints, watchpoints, TEB/PEB setup, and wildcard pattern scanning (`find_pattern`).
-- **Formal (`Bitwuzla`) & Differential (`Unicorn`) Verification:** Read-only Bitwuzla SMT engine with loop-immune Cone-of-Influence slicing and incremental per-output equivalence proofs (`smt.verify_equiv`), complemented by side-by-side relocated-PE Unicorn differential testing (`verify_by_emulation`) with auto-marshaled `InputCase` buffers and ABI checks.
+- **Formal (`Bitwuzla`) & Differential (`Unicorn`) Verification:** Read-only Bitwuzla SMT engine with loop-immune Cone-of-Influence slicing and per-output equivalence proofs (`smt.verify_equiv`), complemented by side-by-side relocated-PE Unicorn differential testing (`verify_by_emulation`) with auto-marshaled `InputCase` buffers and ABI checks.
 - **ASLR-Safe bin2bin COFF Codegen & PE Patching:** Compiles simplified LLVM IR directly to Windows COFF (`.obj`) with native relocations, Win64/x86 ABI shims, non-destructive IAT extension (`add_imports` / `import_rewrites`), `.pdata`/`.reloc` updates, and in-place (`wipe_ranges`) or `.karyo`-section detour patching.
 
 ### Getting started

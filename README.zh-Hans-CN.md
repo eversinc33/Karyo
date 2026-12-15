@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/eversinc33/Karyo/actions"><img src="https://github.com/eversinc33/Karyo/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-0.1-blue" alt="C++">
+  <img src="https://img.shields.io/badge/version-0.2.0-blue" alt="Version">
   <a href="https://github.com/eversinc33/Karyo/blob/main/LICENSE"><img src="https://img.shields.io/github/license/eversinc33/Karyo?style=flat&colorA=222222&colorB=58A6FF" alt="License"></a>
   <img src="https://img.shields.io/badge/core-c++-blue" alt="C++">
   <img src="https://img.shields.io/badge/API-python-blue" alt="Python">
@@ -25,7 +25,7 @@ Karyo 将反混淆建模为一条可编程、可迭代的流水线（**x86/x64 -
 - **结构化 IR 图与原子化事务编辑：** 通过带缓存的 SSA/CFG/支配树/强连通分量视图（`ir.graph()`）检查提升后的 LLVM IR，使用 `ir.eval_boolean_cone` 求解布尔锥，并在带验证与回滚保护的 `with ir.edit() as tx:` 事务中执行多指令重写——告别脆弱的 IR 文本正则解析与替换。
 - **可组合反混淆 Pass 库（23 个 LLVM NewPM Pass）与 CoBRA MBA：** 将标准 LLVM 19 Pass 与 Karyo 原生反混淆 Pass 自由组合，涵盖基数无关的查表合成与多数字融合（`fold_luts`）、`SF xor OF` 有符号比较还原（`flag_compare_fold`）、覆盖层常量/选择加载折叠（`overlay_fold`）、相关分支与有限集传播（`branch_cond_prop`、`finite_set_prop`）、CFF 分发器特化（`path_specialize`）、代数 MBA 化简（`mba_simplify`）、基于 Bitwuzla 的不透明谓词/分支比较/间接跳转恢复（`smt_opaque_pred`、`smt_branch_cmp`、`smt_indirect_br`）以及 Trail of Bits 的 **CoBRA** MBA 引擎（`cobra_mba`）。
 - **分层 `OverlayMap` 与快速路径 Unicorn 微模拟：** 以显式的 `Constant`/`Mutable`/`Volatile` 内存策略在原始 PE 镜像之上叠加运行时快照（解密后的字节码、脱壳后的 `.data`、已解析的 Handler 表），并配合快速路径 Unicorn 断点/观察点、TEB/PEB 初始化与通配符特征扫描（`find_pattern`）。
-- **形式化（`Bitwuzla`）与差分（`Unicorn`）验证：** 只读 Bitwuzla SMT 引擎提供对循环免疫的影响锥（Cone-of-Influence）切片与按输出增量等价性证明（`smt.verify_equiv`），辅以重定位 PE 上的 Unicorn 并行差分测试（`verify_by_emulation`），支持自动封送 `InputCase` 缓冲区及 ABI 检查。
+- **形式化（`Bitwuzla`）与差分（`Unicorn`）验证：** 只读 Bitwuzla SMT 引擎提供对循环免疫的影响锥（Cone-of-Influence）切片与按输出等价性证明（`smt.verify_equiv`），辅以重定位 PE 上的 Unicorn 并行差分测试（`verify_by_emulation`），支持自动封送 `InputCase` 缓冲区及 ABI 检查。
 - **ASLR 安全的 bin2bin COFF 代码生成与 PE 修补：** 将化简后的 LLVM IR 直接编译为带原生重定位的 Windows COFF（`.obj`），支持 Win64/x86 ABI 适配桩、非破坏性导入表扩展（`add_imports` / `import_rewrites`）、`.pdata`/`.reloc` 更新以及原地（`wipe_ranges`）或 `.karyo` 节区跳转修补。
 
 ### 快速开始
