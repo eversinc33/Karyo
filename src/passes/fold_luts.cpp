@@ -986,7 +986,10 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
       if (!sd.is_valid || sd.runs.size() != 1) return false;
       const RawSliceRun& r = sd.runs[0];
       if (has_reachable_inner_load(has_reachable_inner_load, r.base, 0)) return false;
-      if (llvm::isa<llvm::PHINode>(r.base) || llvm::isa<llvm::SelectInst>(r.base)) return false;
+      if (llvm::isa<llvm::PHINode>(r.base)) return false;
+      if (llvm::isa<llvm::SelectInst>(r.base)) {
+        return r.base->getType()->isIntegerTy(1);
+      }
       if (llvm::isa<llvm::ICmpInst>(r.base)) return true;
       if (const auto* rbo = llvm::dyn_cast<llvm::BinaryOperator>(r.base)) {
         const unsigned ropc = rbo->getOpcode();
@@ -1083,7 +1086,7 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
       if (sid >= 0) return sid;
     }
 
-    auto try_sparse_phi_select_leaf = [&]() -> int {
+    auto try_sparse_phi_select_leaf = [&](bool* out_is_const = nullptr) -> int {
       if (v == root_inst || !dominates_inst(v, root_inst, dt) ||
           (!llvm::isa<llvm::PHINode>(v) && !llvm::isa<llvm::SelectInst>(v))) {
         return -1;
@@ -1112,14 +1115,17 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
         n.val = v;
         n.bw = bw;
         n.const_val = llvm::APInt(bw, svals[0]);
-        return add_node(v, dem, std::move(n));
+        const int cid = add_node(v, dem, std::move(n));
+        if (cid >= 0 && out_is_const) *out_is_const = true;
+        return cid;
       }
+      const Checkpoint scp = save();
       // If the proven finite set is an exact power-of-two contiguous range `[0, 2^k - 1]`,
       // register it as a full `k`-bit slice leaf so full-slice synthesizers apply directly.
       const size_t sz = svals.size();
       if ((sz & (sz - 1u)) == 0 && svals.front() == 0 && svals.back() == sz - 1u) {
         const unsigned k = static_cast<unsigned>(std::countr_zero(sz));
-        if (k >= 1 && k <= kMaxLeafBits) {
+        if (k >= 1 && k <= kMaxLeafBits && k <= bw) {
           const int lidx = register_slice_leaf(v, 0, k);
           if (lidx >= 0) {
             ConeNode n;
@@ -1128,27 +1134,112 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
             n.bw = bw;
             n.const_bits = 0;
             n.slice_runs.push_back(SliceRun{static_cast<unsigned>(lidx), 0, k, 0, 0});
-            return add_node(v, dem, std::move(n));
+            const int sid = add_node(v, dem, std::move(n));
+            if (sid >= 0) return sid;
           }
+          restore(scp);
         }
       }
       const int lidx = register_sparse_leaf(v, std::move(svals));
-      if (lidx < 0) return -1;
-      ConeNode n;
-      n.kind = ConeKind::RangeLeaf;
-      n.val = v;
-      n.bw = bw;
-      n.leaf_idx = static_cast<unsigned>(lidx);
-      return add_node(v, dem, std::move(n));
+      if (lidx >= 0) {
+        ConeNode n;
+        n.kind = ConeKind::RangeLeaf;
+        n.val = v;
+        n.bw = bw;
+        n.leaf_idx = static_cast<unsigned>(lidx);
+        const int rid = add_node(v, dem, std::move(n));
+        if (rid >= 0) return rid;
+      }
+      restore(scp);
+      return -1;
     };
 
-    // Cut constant-armed `select` trees (no inner loads) into a compact sparse leaf before
-    // expanding their condition chains.
+    auto try_range_leaf = [&](uint64_t max_span, bool* out_is_const = nullptr) -> int {
+      if (v == root_inst || !dominates_inst(v, root_inst, dt)) return -1;
+      const llvm::ConstantRange cr = ir::compute_value_range_native(v, dl, 10, nullptr, root_inst->getParent());
+      if (cr.isEmptySet() || cr.isFullSet() || cr.isWrappedSet()) return -1;
+      const uint64_t lo = cr.getUnsignedMin().getZExtValue();
+      const uint64_t hi = cr.getUnsignedMax().getZExtValue();
+      if (hi < lo || (hi - lo) >= max_span || (hi - lo) >= max_combos) return -1;
+      if (hi == lo) {
+        ConeNode n;
+        n.kind = ConeKind::Const;
+        n.val = v;
+        n.bw = bw;
+        n.const_val = llvm::APInt(bw, lo);
+        const int cid = add_node(v, dem, std::move(n));
+        if (cid >= 0 && out_is_const) *out_is_const = true;
+        return cid;
+      }
+      const Checkpoint rcp = save();
+      // Exact power-of-two `[0, 2^k - 1]` range upgrades to a full `k`-bit `SliceLeaf` so
+      // full-slice synthesizers apply directly.
+      if (lo == 0 && hi != std::numeric_limits<uint64_t>::max()) {
+        const uint64_t span = hi + 1u;
+        if ((span & (span - 1u)) == 0) {
+          const unsigned k = static_cast<unsigned>(std::countr_zero(span));
+          if (k >= 1 && k <= kMaxLeafBits && k <= bw) {
+            const int lidx = register_slice_leaf(v, 0, k);
+            if (lidx >= 0) {
+              ConeNode n;
+              n.kind = ConeKind::SliceLeaf;
+              n.val = v;
+              n.bw = bw;
+              n.const_bits = 0;
+              n.slice_runs.push_back(SliceRun{static_cast<unsigned>(lidx), 0, k, 0, 0});
+              const int sid = add_node(v, dem, std::move(n));
+              if (sid >= 0) return sid;
+            }
+            restore(rcp);
+          }
+        }
+      }
+      const int lidx = register_range_leaf(v, lo, hi);
+      if (lidx >= 0) {
+        ConeNode n;
+        n.kind = ConeKind::RangeLeaf;
+        n.val = v;
+        n.bw = bw;
+        n.leaf_idx = static_cast<unsigned>(lidx);
+        const int rid = add_node(v, dem, std::move(n));
+        if (rid >= 0) return rid;
+      }
+      restore(rcp);
+      return -1;
+    };
+
+    // In shallow-cut mode, cut `select` trees (no inner loads) with a small proven finite set or
+    // tight unsigned range into a compact leaf before expanding their condition/arm chains. When
+    // the `select` has non-constant data arms (e.g. `select %c, (%x + 41), (%x + 33)`), mark
+    // `out_took_multivar_cut` so deep fallback can expand it if cutting severs input correlations.
+    auto is_const_armed_select_tree = [](auto&& self, const llvm::Value* sv, unsigned d) -> bool {
+      if (llvm::isa<llvm::ConstantInt>(sv)) return true;
+      if (d > 8) return false;
+      if (const auto* s = llvm::dyn_cast<llvm::SelectInst>(sv)) {
+        return self(self, s->getTrueValue(), d + 1) && self(self, s->getFalseValue(), d + 1);
+      }
+      return false;
+    };
     const bool select_reaches_load =
         (v != root_inst) && llvm::isa<llvm::SelectInst>(v) && has_reachable_inner_load(has_reachable_inner_load, v, 0);
     if (llvm::isa<llvm::SelectInst>(v) && !select_reaches_load) {
-      const int sid = try_sparse_phi_select_leaf();
-      if (sid >= 0) return sid;
+      const bool const_armed = is_const_armed_select_tree(is_const_armed_select_tree, v, 0);
+      if (shallow_cut_mode || const_armed) {
+        bool is_const = false;
+        const int sid = try_sparse_phi_select_leaf(&is_const);
+        if (sid >= 0) {
+          if (!const_armed && !is_const && out_took_multivar_cut) *out_took_multivar_cut = true;
+          return sid;
+        }
+      }
+      if (shallow_cut_mode && !const_armed) {
+        bool is_const = false;
+        const int rid = try_range_leaf(16u, &is_const);
+        if (rid >= 0) {
+          if (!is_const && out_took_multivar_cut) *out_took_multivar_cut = true;
+          return rid;
+        }
+      }
     }
 
     // Try walking through pure integer interior ops with exact backward demanded-bits propagation
@@ -1307,23 +1398,8 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
     }
 
     // Fallback 3: bounded contiguous range leaf (`compute_value_range_native`).
-    if (v != root_inst && dominates_inst(v, root_inst, dt)) {
-      const llvm::ConstantRange cr = ir::compute_value_range_native(v, dl, 10, nullptr, root_inst->getParent());
-      if (!cr.isEmptySet() && !cr.isFullSet() && !cr.isWrappedSet()) {
-        const uint64_t lo = cr.getUnsignedMin().getZExtValue();
-        const uint64_t hi = cr.getUnsignedMax().getZExtValue();
-        if (hi >= lo && (hi - lo) < (uint64_t{1} << kMaxLeafBits) && (hi - lo) < max_combos) {
-          const int lidx = register_range_leaf(v, lo, hi);
-          if (lidx >= 0) {
-            ConeNode n;
-            n.kind = ConeKind::RangeLeaf;
-            n.val = v;
-            n.bw = bw;
-            n.leaf_idx = static_cast<unsigned>(lidx);
-            return add_node(v, dem, std::move(n));
-          }
-        }
-      }
+    if (const int rid = try_range_leaf(uint64_t{1} << kMaxLeafBits); rid >= 0) {
+      return rid;
     }
 
     return -1;

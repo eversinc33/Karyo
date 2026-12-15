@@ -6821,13 +6821,13 @@ entry:
     }
     ov.add_region(kBaseA, tbl_a, karyo::MemoryMutability::Constant, "lut_shallow_add");
 
-    auto verify_fold = [&](const std::string& ir) {
+    auto verify_fold = [&](const std::string& ir, uint32_t max_combos = 65536) {
       auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
       auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
       EXPECT_NE(orig, nullptr);
       EXPECT_NE(opt, nullptr);
-      const uint32_t folded = karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, &ov);
-      EXPECT_EQ(karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, &ov), 0u);
+      const uint32_t folded = karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, &ov, max_combos);
+      EXPECT_EQ(karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, &ov, max_combos), 0u);
       std::string err;
       EXPECT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
       karyo::EquivOptions eq_opts;
@@ -7056,5 +7056,228 @@ entry:
     auto opt_i128 = karyo::LiftedModule::from_ir(ir_dem_sext128, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(opt_i128, nullptr);
     EXPECT_EQ(karyo::passes::fold_luts(opt_i128->module(), karyo::Arch::X86_64, &ov), 0u) << opt_i128->to_ir_string();
+
+    // (f) `SelectInst` shallow-cut + deep correlated fallback + logical `i1` select leaf cutting:
+    //     - Non-constant-armed `select %c, (%x & 7) + 41, (%x & 7) + 33` correlated with `%x & 15`
+    //       in a 2-stage LUT (`load2 = 80 + c + (a & digit) + b` where `digit = a & 7`) fails
+    //       shallow cut `[33, 48]` and folds cleanly via deep fallback deduplicating `%x`.
+    //     - Logical `i1` `select i1 %p, i1 false, i1 %q` feeding a 3-input LUT alongside two 4-bit
+    //       nibble inputs cuts as a single 1-bit leaf instead of overflowing the 3-leaf cap.
+    //     - Uncorrelated range-bounded `select`s cut directly into compact leaves in shallow mode
+    //       (`[0, 15]` upgrading to a 4-bit full `SliceLeaf`, `[33, 46]` as a `RangeLeaf`, and
+    //       branch-refined `hi == lo` collapsing to a constant), while poison-capable conditional
+    //       arms are refused by `!leaf_uncond && !is_known_defined`.
+    constexpr uint64_t kBaseSel1 = 0x140025000ULL;
+    // 2-stage table: stage1[r, a] = ((r >= 41 ? 1 : 0) + (a & ((r - 33) & 7))) for r in 33..48,
+    // stage2[s1, b] = 80 + s1 + b (modeled in one 16-byte-per-row flat region).
+    // Encode directly as a single table indexed by `((r - 33) << 8) | (a << 4) | b` (4096 x i16).
+    std::vector<uint8_t> tbl_sel_corr(4096 * 2, 0);
+    for (uint32_t dr = 0; dr < 16; ++dr) {
+      const uint32_t carry = (dr >> 3) & 1u;
+      const uint32_t mask = dr & 7u;
+      for (uint32_t a = 0; a < 16; ++a) {
+        for (uint32_t b = 0; b < 16; ++b) {
+          const uint16_t val = static_cast<uint16_t>(80u + carry + (a & mask) + b);
+          const size_t idx = ((dr << 8) | (a << 4) | b) * 2u;
+          tbl_sel_corr[idx] = static_cast<uint8_t>(val & 0xFFu);
+          tbl_sel_corr[idx + 1] = static_cast<uint8_t>((val >> 8u) & 0xFFu);
+        }
+      }
+    }
+    ov.add_region(kBaseSel1, tbl_sel_corr, karyo::MemoryMutability::Constant, "lut_sel_corr");
+
+    const std::string ir_sel_corr = R"(
+define i16 @lut_correlated_arith_select(i64 %x, i1 %p, i1 %q, i64 %y) {
+entry:
+  %a = and i64 %x, 15
+  %a16 = trunc i64 %x to i16
+  %d = and i16 %a16, 7
+  %arm0 = add i16 %d, 33
+  %arm1 = add i16 %d, 41
+  %cond = select i1 %p, i1 false, i1 %q
+  %r = select i1 %cond, i16 %arm1, i16 %arm0
+  %dr = sub i16 %r, 33
+  %dr64 = zext i16 %dr to i64
+  %hi = shl i64 %dr64, 8
+  %mid = shl i64 %a, 4
+  %b = and i64 %y, 15
+  %idx0 = or i64 %hi, %mid
+  %idx = or i64 %idx0, %b
+  %off = shl i64 %idx, 1
+  %va = add i64 %off, 5368860672
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i16, ptr addrspace(1) %ptr, align 1
+  ret i16 %val
+}
+)";
+    auto [folded_f1, out_f1] = verify_fold(ir_sel_corr);
+    EXPECT_EQ(folded_f1, 1u) << out_f1;
+    EXPECT_EQ(out_f1.find("load i16"), std::string::npos) << out_f1;
+
+    // Uncorrelated range-bounded `select` (`urem i16 %k, 8` -> `r in [0, 15]`, where
+    // `collect_finite_targets` returns `NotProven` so `try_range_leaf(16)` upgrades `[0, 15]` to
+    // a 4-bit full `SliceLeaf` and folds 2D affine `T[r, b] = r + b` directly on `freeze i16 %r`).
+    constexpr uint64_t kBaseSelRange = 0x140028000ULL;
+    std::vector<uint8_t> tbl_sel_range(256 * 2, 0);
+    for (uint32_t r = 0; r < 16; ++r) {
+      for (uint32_t b = 0; b < 16; ++b) {
+        const uint16_t val = static_cast<uint16_t>(r + b);
+        const size_t idx = ((r << 4) | b) * 2u;
+        tbl_sel_range[idx] = static_cast<uint8_t>(val & 0xFFu);
+        tbl_sel_range[idx + 1] = static_cast<uint8_t>((val >> 8u) & 0xFFu);
+      }
+    }
+    ov.add_region(kBaseSelRange, tbl_sel_range, karyo::MemoryMutability::Constant, "lut_sel_range");
+
+    const std::string ir_sel_range = R"(
+define i16 @lut_uncorrelated_range_select(i16 %k, i1 %p, i1 %q, i1 %s, i64 %y) {
+entry:
+  %d = urem i16 %k, 8
+  %arm1 = add i16 %d, 8
+  %s0 = select i1 %p, i16 %arm1, i16 %d
+  %s1 = select i1 %q, i16 %s0, i16 %d
+  %r = select i1 %s, i16 %arm1, i16 %s1
+  %r64 = zext i16 %r to i64
+  %hi = shl i64 %r64, 4
+  %b = and i64 %y, 15
+  %idx = or i64 %hi, %b
+  %off = shl i64 %idx, 1
+  %va = add i64 %off, 5368872960
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i16, ptr addrspace(1) %ptr, align 1
+  ret i16 %val
+}
+)";
+    auto [folded_f2, out_f2] = verify_fold(ir_sel_range);
+    EXPECT_EQ(folded_f2, 1u) << out_f2;
+    EXPECT_EQ(out_f2.find("load i16"), std::string::npos) << out_f2;
+    EXPECT_NE(out_f2.find("freeze i16 %r"), std::string::npos) << out_f2;
+
+    // Non-power-of-two tight range `[33, 46]` (`urem i16 %k, 6` -> `collect_finite_targets`
+    // `NotProven`, `try_range_leaf(16)` emits `RangeLeaf` directly on `freeze i16 %r`) and
+    // branch-refined `hi == lo` collapse (`%x == 5` -> `%r == 38` folds to constant `13`).
+    constexpr uint64_t kBaseSelStep = 0x140029000ULL;
+    std::vector<uint8_t> tbl_sel_step(16 * 2, 0);
+    for (uint32_t dr = 0; dr < 16; ++dr) {
+      const uint16_t val = (dr >= 8u) ? 77u : 13u;
+      tbl_sel_step[dr * 2u] = static_cast<uint8_t>(val & 0xFFu);
+      tbl_sel_step[dr * 2u + 1u] = static_cast<uint8_t>((val >> 8u) & 0xFFu);
+    }
+    ov.add_region(kBaseSelStep, tbl_sel_step, karyo::MemoryMutability::Constant, "lut_sel_step");
+
+    const std::string ir_sel_non_pow2 = R"(
+define i16 @lut_range_select_non_pow2(i16 %k, i1 %p) {
+entry:
+  %d = urem i16 %k, 6
+  %arm0 = add i16 %d, 33
+  %arm1 = add i16 %d, 41
+  %r = select i1 %p, i16 %arm1, i16 %arm0
+  %dr = sub i16 %r, 33
+  %idx = zext i16 %dr to i64
+  %off = shl i64 %idx, 1
+  %va = add i64 %off, 5368877056
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i16, ptr addrspace(1) %ptr, align 1
+  ret i16 %val
+}
+)";
+    auto [folded_f3, out_f3] = verify_fold(ir_sel_non_pow2);
+    EXPECT_EQ(folded_f3, 1u) << out_f3;
+    EXPECT_EQ(out_f3.find("load i16"), std::string::npos) << out_f3;
+    EXPECT_NE(out_f3.find("freeze i16 %r"), std::string::npos) << out_f3;
+
+    const std::string ir_sel_hi_eq_lo = R"(
+define i16 @lut_range_select_const_collapse(i16 %x, i1 %c) {
+entry:
+  %eq = icmp eq i16 %x, 5
+  br i1 %eq, label %lut_bb, label %exit
+lut_bb:
+  %arm0 = add i16 %x, 33
+  %r = select i1 %c, i16 %arm0, i16 38
+  %dr = sub i16 %r, 33
+  %idx = zext i16 %dr to i64
+  %off = shl i64 %idx, 1
+  %va = add i64 %off, 5368877056
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i16, ptr addrspace(1) %ptr, align 1
+  ret i16 %val
+exit:
+  ret i16 0
+}
+)";
+    auto [folded_f4, out_f4] = verify_fold(ir_sel_hi_eq_lo);
+    EXPECT_EQ(folded_f4, 1u) << out_f4;
+    EXPECT_EQ(out_f4.find("load i16"), std::string::npos) << out_f4;
+    EXPECT_EQ(out_f4.find("freeze i16 %r"), std::string::npos) << out_f4;
+
+    // Conditional-poison refusal checks (`!leaf_uncond && !is_known_defined`): with `max_combos =
+    // 1024`, `%idx` spanning `[0, 1054]` (11 active bits, `2^11 = 2048 > 1024`, `span = 1055 > 1024`)
+    // cannot be cut as a leaf via finite-domain, slice-decomp, or range-leaf fallbacks, forcing
+    // traversal into `%idx` so the exact `!leaf_uncond && !is_known_defined` gate rejects
+    // poison-capable inner `i1` and tight-range `select` leaves (removing `nuw` makes
+    // `isGuaranteedNotToBeUndefOrPoison` true and lets both fold cleanly and pass Bitwuzla equiv).
+    constexpr uint64_t kBaseSelWide = 0x14002A000ULL;
+    std::vector<uint8_t> tbl_sel_wide(1056 * 2, 0);
+    for (uint32_t i = 0; i < 1056; ++i) {
+      tbl_sel_wide[i * 2u] = (i < 16u) ? 7u : 9u;
+    }
+    ov.add_region(kBaseSelWide, tbl_sel_wide, karyo::MemoryMutability::Constant, "lut_sel_wide");
+
+    const std::string ir_cond_poison_i1 = R"(
+define i16 @lut_cond_poison_i1_select(i16 noundef %x, i1 noundef %p, i1 noundef %outer_c, i64 noundef %other) {
+entry:
+  %inc = add nuw i16 %x, 1
+  %bad = icmp eq i16 %inc, 0
+  %cond = select i1 %p, i1 %bad, i1 false
+  %arm = zext i1 %cond to i64
+  %u = and i64 %other, 31
+  %wide = add i64 %u, 1023
+  %idx = select i1 %outer_c, i64 %arm, i64 %wide
+  %off = shl i64 %idx, 1
+  %va = add i64 %off, 5368881152
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i16, ptr addrspace(1) %ptr, align 1
+  ret i16 %val
+}
+)";
+    auto opt_cp_i1 = karyo::LiftedModule::from_ir(ir_cond_poison_i1, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_cp_i1, nullptr);
+    EXPECT_EQ(karyo::passes::fold_luts(opt_cp_i1->module(), karyo::Arch::X86_64, &ov, 1024), 0u)
+        << opt_cp_i1->to_ir_string();
+
+    std::string ir_cond_clean_i1 = ir_cond_poison_i1;
+    ir_cond_clean_i1.replace(ir_cond_clean_i1.find("add nuw"), 7, "add");
+    auto [folded_cp_i1_ctrl, out_cp_i1_ctrl] = verify_fold(ir_cond_clean_i1, 1024);
+    EXPECT_EQ(folded_cp_i1_ctrl, 1u) << out_cp_i1_ctrl;
+
+    const std::string ir_cond_poison_range = R"(
+define i16 @lut_cond_poison_range_select(i16 noundef %x, i1 noundef %q, i1 noundef %outer_c, i64 noundef %other) {
+entry:
+  %inc = add nuw i16 %x, 1
+  %d = urem i16 %inc, 6
+  %arm0 = add i16 %d, 33
+  %arm1 = add i16 %d, 41
+  %r = select i1 %q, i16 %arm1, i16 %arm0
+  %dr = sub i16 %r, 33
+  %arm = zext i16 %dr to i64
+  %u = and i64 %other, 31
+  %wide = add i64 %u, 1023
+  %idx = select i1 %outer_c, i64 %arm, i64 %wide
+  %off = shl i64 %idx, 1
+  %va = add i64 %off, 5368881152
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %val = load i16, ptr addrspace(1) %ptr, align 1
+  ret i16 %val
+}
+)";
+    auto opt_cp_rng = karyo::LiftedModule::from_ir(ir_cond_poison_range, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_cp_rng, nullptr);
+    EXPECT_EQ(karyo::passes::fold_luts(opt_cp_rng->module(), karyo::Arch::X86_64, &ov, 1024), 0u)
+        << opt_cp_rng->to_ir_string();
+
+    std::string ir_cond_clean_range = ir_cond_poison_range;
+    ir_cond_clean_range.replace(ir_cond_clean_range.find("add nuw"), 7, "add");
+    auto [folded_cp_rng_ctrl, out_cp_rng_ctrl] = verify_fold(ir_cond_clean_range, 1024);
+    EXPECT_EQ(folded_cp_rng_ctrl, 1u) << out_cp_rng_ctrl;
   }
 }
