@@ -466,7 +466,8 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
                                          const ir::TargetWriteSummary& target_writes, const llvm::DataLayout& dl,
                                          const llvm::DominatorTree& dt, BitOriginTracker& tracker,
                                          FreezeCache& frozen_cache, uint32_t max_combos, bool shallow_cut_mode = true,
-                                         bool* out_took_shallow_cut = nullptr) {
+                                         bool expand_hi_slices = false, bool* out_took_multivar_cut = nullptr,
+                                         bool* out_took_hi_slice_cut = nullptr) {
   constexpr unsigned kMaxConeDepth = 48;
   constexpr size_t kMaxConeNodes = 160;
   constexpr unsigned kMaxInnerLoads = 10;
@@ -994,14 +995,21 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
         if (ropc == llvm::Instruction::And || ropc == llvm::Instruction::Or || ropc == llvm::Instruction::Xor) {
           if (r.base->getType()->isIntegerTy(1)) return true;
           if (shallow_cut_mode && is_multivar) {
-            if (out_took_shallow_cut) *out_took_shallow_cut = true;
+            if (out_took_multivar_cut) *out_took_multivar_cut = true;
             return true;
           }
           return false;
         }
         if (ropc == llvm::Instruction::Add || ropc == llvm::Instruction::Sub || ropc == llvm::Instruction::Mul) {
-          if (shallow_cut_mode && (r.src_lo > 0 || is_multivar)) {
-            if (out_took_shallow_cut) *out_took_shallow_cut = true;
+          if (r.src_lo > 0) {
+            if (!expand_hi_slices) {
+              if (out_took_hi_slice_cut) *out_took_hi_slice_cut = true;
+              return true;
+            }
+            return false;
+          }
+          if (shallow_cut_mode && is_multivar) {
+            if (out_took_multivar_cut) *out_took_multivar_cut = true;
             return true;
           }
           return false;
@@ -1916,28 +1924,42 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
         }
 
         // Analyze `root` as a single bounded LUT cone using hierarchical cut-based synthesis:
-        // try a minimal-fanin shallow cut (treating non-load arithmetic and multi-operand bitwise
-        // interior ops as atomic slice leaves) first, and fall back to deep expansion only when
-        // shallow synthesis fails and at least one shallow cut was taken.
+        // try a minimal-fanin shallow cut first (preserving shifted carry/borrow slices and
+        // multi-operand ops as atomic leaves). Fall back to expanding multi-operand ops when
+        // shallow synthesis fails, and only expand shifted arithmetic high-slices (`r.src_lo > 0`)
+        // when shallow analysis itself failed to map the table (avoiding carry-chain disruption).
         auto try_synthesize_root = [&](llvm::Instruction* root, llvm::IRBuilder<>& B, uint64_t dem_mask,
                                        std::optional<LutTable>& out_best) -> llvm::Value* {
-          bool took_shallow_cut = false;
+          bool took_multivar_cut = false;
+          bool took_hi_slice_cut = false;
           auto tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
-                                      /*shallow_cut_mode=*/true, &took_shallow_cut);
+                                      /*shallow_cut_mode=*/true, /*expand_hi_slices=*/false, &took_multivar_cut,
+                                      &took_hi_slice_cut);
           if (tbl) {
             if (llvm::Value* rep = synthesize_lut(*tbl, B, dt, frozen_cache, dem_mask)) {
               return rep;
             }
           }
-          if (took_shallow_cut) {
+          if (took_multivar_cut) {
             auto deep_tbl =
                 analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
-                                 /*shallow_cut_mode=*/false, nullptr);
+                                 /*shallow_cut_mode=*/false, /*expand_hi_slices=*/false, nullptr, &took_hi_slice_cut);
             if (deep_tbl) {
               if (llvm::Value* rep = synthesize_lut(*deep_tbl, B, dt, frozen_cache, dem_mask)) {
                 return rep;
               }
               if (!tbl) tbl = std::move(deep_tbl);
+            }
+          }
+          if (!tbl && took_hi_slice_cut) {
+            auto hi_tbl =
+                analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
+                                 /*shallow_cut_mode=*/false, /*expand_hi_slices=*/true, nullptr, nullptr);
+            if (hi_tbl) {
+              if (llvm::Value* rep = synthesize_lut(*hi_tbl, B, dt, frozen_cache, dem_mask)) {
+                return rep;
+              }
+              tbl = std::move(hi_tbl);
             }
           }
           if (tbl) out_best = std::move(*tbl);
