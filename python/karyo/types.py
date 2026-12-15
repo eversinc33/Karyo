@@ -170,6 +170,7 @@ class ConcolicPostOptSpec:
     level: str = "full"  # "full" | "regs_only" | "none"
     pipeline: str = ""
     run_cobra_mba: bool = False
+    fold_luts_before_gvn: bool = False
     attach_dynamic_arena_accesses: bool = True
 
 
@@ -322,6 +323,7 @@ class ConcolicConfig:
                 "level": self.post_opt.level,
                 "pipeline": self.post_opt.pipeline,
                 "run_cobra_mba": bool(self.post_opt.run_cobra_mba),
+                "fold_luts_before_gvn": bool(self.post_opt.fold_luts_before_gvn),
                 "attach_dynamic_arena_accesses": bool(self.post_opt.attach_dynamic_arena_accesses),
             },
         }

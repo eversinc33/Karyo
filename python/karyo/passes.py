@@ -67,6 +67,8 @@ StripDeadTiming = PassSpec("strip_dead_timing")
 # Common LLVM passes
 Mem2Reg = PassSpec("mem2reg")
 SROA = PassSpec("sroa")
+EarlyCSE = PassSpec("early-cse")
+DSE = PassSpec("dse")
 InstCombine = PassSpec("instcombine")
 GVN = PassSpec("gvn")
 SCCP = PassSpec("sccp")
@@ -145,6 +147,39 @@ CONCOLIC_CLEANUP_PIPELINE = [
     InstCombine,
     SimplifyCFG,
     DCE,
+]
+# Pre-GVN LUT-first recipe for `ConcolicPostOptSpec(level="regs_only")` or LUT-heavy lifted IR:
+# runs scalarization + `FoldLuts` before `InstCombine`/`GVN`/`O3` so `InstCombine` does not sink
+# diamond/switch table loads across PHIs, GVN PRE does not hoist them into `phi ptr addrspace(1)`,
+# and O3 does not vectorize surviving digit math.
+DEOBF_LUT_PIPELINE = [
+    ForwardAllocaLoads,
+    DeadAllocaStores,
+    PruneDeadClobberRanges,
+    SROA,
+    EarlyCSE,
+    DSE,
+    ADCE,
+    SimplifyCFG,
+    OverlayFold,
+    FoldLuts,
+    EarlyCSE,
+    DSE,
+    ADCE,
+    SimplifyCFG,
+    MBASimplify,
+    BranchCondProp,
+    FiniteSetProp,
+    OverlayFold,
+    FoldLuts,
+    GVN,
+    InstCombine,
+    CleanupSplitPhis,
+    O3,
+    FlagCompareFold,
+    BranchCondProp,
+    FiniteSetProp,
+    ADCE,
 ]
 
 

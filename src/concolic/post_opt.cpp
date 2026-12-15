@@ -122,6 +122,34 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
   promote_all_arenas(/*allow_create_new=*/true);
 
+  auto run_pre_gvn_lut_rounds = [&](bool allow_sroa_dse) {
+    // Fold constant-overlay LUT cones before InstCombine PHI-load sinking, GVN PRE (`phi ptr
+    // addrspace(1)`), and O3 SLP vectorization. Before arena anchoring (`allow_sroa_dse == false`),
+    // run strictly store-preserving passes (never `forward_alloca_loads`/`sroa`/`dse`) so unattached
+    // `addrspace(1)` writes aliasing an unanchored arena cannot be bypassed or dropped.
+    if (allow_sroa_dse) {
+      ctx_.lm.run_passes("function(sroa,early-cse,dse,adce,simplifycfg)", &ctx_.overlay);
+    } else {
+      ctx_.lm.run_passes("function(early-cse,adce,simplifycfg),partial_reg_cleanup", &ctx_.overlay);
+    }
+    passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
+    const char* iter_pipe = allow_sroa_dse ? "function(early-cse,dse,adce,simplifycfg),mba_simplify,branch_cond_prop,"
+                                             "finite_set_prop"
+                                           : "function(early-cse,adce,simplifycfg),mba_simplify,branch_cond_prop,"
+                                             "finite_set_prop";
+    for (int round = 0; round < 6; ++round) {
+      if (passes::fold_luts(*mod_, ctx_.arch, &ctx_.overlay) == 0) break;
+      ctx_.lm.run_passes(iter_pipe, &ctx_.overlay);
+      passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
+    }
+  };
+
+  if (ctx_.opts.post_opt.fold_luts_before_gvn) {
+    // Run before `@karyo.keep_arena` anchoring (which would appear as an unknown write to
+    // `TargetWriteSummary`) and before Round-1 `instcombine` sinks diamond/switch LUT loads.
+    run_pre_gvn_lut_rounds(/*allow_sroa_dse=*/false);
+  }
+
   bool has_as1_mem = false;
   for (const auto& BB : *fn_) {
     for (const auto& I : BB) {
@@ -210,6 +238,11 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   // Round 2: SROA on `%vmctx` & `%karyo_cstack` + byte-granular forwarding + DSE + GVN + MBA.
   passes::forward_alloca_loads(*mod_);
   passes::eliminate_dead_alloca_stores(*mod_);
+  if (ctx_.opts.post_opt.fold_luts_before_gvn) {
+    // Second pre-GVN pass after arena unanchoring & stack-provenance attachment catches LUTs that
+    // depended on promoted arena loads or were previously blocked by unattached stack stores.
+    run_pre_gvn_lut_rounds(/*allow_sroa_dse=*/true);
+  }
   std::string r2 =
       "sroa,early-cse,dse,adce,gvn,partial_reg_cleanup,instcombine,mba_simplify,branch_cond_prop,finite_set_prop,"
       "simplifycfg,dse,adce,simplifycfg";

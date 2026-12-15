@@ -568,6 +568,7 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   }
   opts.post_opt.pipeline = nb::cast<std::string>(po.attr("pipeline"));
   opts.post_opt.run_cobra_mba = py_to_bool(po.attr("run_cobra_mba"));
+  opts.post_opt.fold_luts_before_gvn = py_to_bool(po.attr("fold_luts_before_gvn"));
   opts.post_opt.attach_dynamic_arena_accesses = py_to_bool(po.attr("attach_dynamic_arena_accesses"));
 
   // NodeKeySpec
