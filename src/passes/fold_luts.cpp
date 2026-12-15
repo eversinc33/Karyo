@@ -451,7 +451,7 @@ struct LutInput : lut::LutDomain {
 struct LutTable {
   llvm::Instruction* root = nullptr;
   unsigned out_bits = 0;
-  llvm::SmallVector<LutInput, 3> inputs;
+  llvm::SmallVector<LutInput, lut::kMaxLutInputs> inputs;
   /// Flattened table values in row-major order over `inputs` (`inputs[0]` outermost, last innermost).
   std::vector<uint64_t> values;
 };
@@ -459,15 +459,15 @@ struct LutTable {
 /// Compositional multi-load LUT cone analyzer.
 /// Walks backward from `root_inst` (a constant-overlay `addrspace(1)` `LoadInst` or an `ICmpInst`
 /// consuming one) through pure integer ops, `inttoptr`/`gep` address arithmetic, and inner
-/// non-volatile constant-overlay `addrspace(1)` `LoadInst`s down to 0..3 bounded leaf inputs
+/// non-volatile constant-overlay `addrspace(1)` `LoadInst`s down to 0..4 bounded leaf inputs
 /// (deduplicating repeated slices of the same SSA value), then evaluates the DAG over the full
 /// Cartesian product using `karyo::ir`'s shared semantics and `OverlayMap`.
-std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch, const OverlayMap& overlay,
-                                         const ir::TargetWriteSummary& target_writes, const llvm::DataLayout& dl,
-                                         const llvm::DominatorTree& dt, BitOriginTracker& tracker,
-                                         FreezeCache& frozen_cache, uint32_t max_combos, bool shallow_cut_mode = true,
-                                         bool expand_hi_slices = false, bool* out_took_multivar_cut = nullptr,
-                                         bool* out_took_hi_slice_cut = nullptr) {
+std::optional<LutTable> analyze_lut_cone(
+    llvm::Instruction* root_inst, Arch arch, const OverlayMap& overlay, const ir::TargetWriteSummary& target_writes,
+    const llvm::DataLayout& dl, const llvm::DominatorTree& dt, BitOriginTracker& tracker, FreezeCache& frozen_cache,
+    uint32_t max_combos, bool shallow_cut_mode = true, bool expand_hi_slices = false,
+    bool* out_took_multivar_cut = nullptr, bool* out_took_hi_slice_cut = nullptr,
+    const llvm::DenseMap<const llvm::LoadInst*, LutTable>* unfolded_tables = nullptr) {
   constexpr unsigned kMaxConeDepth = 48;
   constexpr size_t kMaxConeNodes = 160;
   constexpr unsigned kMaxInnerLoads = 10;
@@ -585,7 +585,7 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
 
   using NodeKey = std::pair<const llvm::Value*, uint64_t>;
   llvm::SmallVector<ConeNode, 64> nodes;
-  llvm::SmallVector<LutInput, 3> leaves;
+  llvm::SmallVector<LutInput, lut::kMaxLutInputs> leaves;
   llvm::DenseMap<NodeKey, int> val_to_node;
   llvm::SmallVector<NodeKey, 64> inserted_keys;
   llvm::SmallPtrSet<const llvm::Value*, 32> visiting;
@@ -593,7 +593,7 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
 
   struct Checkpoint {
     size_t nodes_sz;
-    llvm::SmallVector<LutInput, 3> leaves_snap;
+    llvm::SmallVector<LutInput, lut::kMaxLutInputs> leaves_snap;
     size_t keys_sz;
     unsigned inner_loads;
   };
@@ -637,8 +637,8 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
       const unsigned u_w = u_hi - u_lo;
       const bool overlaps = (a_lo < b_hi && src_lo < a_hi);
       // Merge overlapping slices (or pack disjoint slices of the same base within 8 bits only
-      // when the 3-input cap would otherwise overflow) into one enclosing slice leaf.
-      if (overlaps || (leaves.size() >= 3 && u_w <= 8)) {
+      // when the input cap would otherwise overflow) into one enclosing slice leaf.
+      if (overlaps || (leaves.size() >= lut::kMaxLutInputs && u_w <= 8)) {
         if (u_w > kMaxLeafBits || merge_idx >= 0) return -1;
         merge_idx = static_cast<int>(i);
       }
@@ -660,7 +660,7 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
       li.max_val = (uint64_t{1} << u_w) - 1u;
       return merge_idx;
     }
-    if (leaves.size() >= 3) return -1;
+    if (leaves.size() >= lut::kMaxLutInputs) return -1;
     LutInput in;
     in.val = const_cast<llvm::Value*>(base);
     in.src_lo = src_lo;
@@ -683,7 +683,7 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
       }
       return -1;
     }
-    if (leaves.size() >= 3) return -1;
+    if (leaves.size() >= lut::kMaxLutInputs) return -1;
     LutInput in;
     in.val = const_cast<llvm::Value*>(base);
     in.src_lo = src_lo;
@@ -696,6 +696,30 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
     return idx;
   };
 
+  auto register_sparse_slice_leaf = [&](const llvm::Value* base, unsigned src_lo, unsigned width,
+                                        std::vector<uint64_t> svals) -> int {
+    for (size_t i = 0; i < leaves.size(); ++i) {
+      if (leaves[i].val != base) continue;
+      if (!leaves[i].is_full_slice && leaves[i].src_lo == src_lo && leaves[i].width == width &&
+          leaves[i].sparse_vals == svals) {
+        return static_cast<int>(i);
+      }
+      return -1;
+    }
+    if (leaves.size() >= lut::kMaxLutInputs || svals.size() < 2) return -1;
+    LutInput in;
+    in.val = const_cast<llvm::Value*>(base);
+    in.src_lo = src_lo;
+    in.width = width;
+    in.min_val = svals.front();
+    in.max_val = svals.back();
+    in.is_full_slice = false;
+    in.sparse_vals = std::move(svals);
+    const int idx = static_cast<int>(leaves.size());
+    leaves.push_back(std::move(in));
+    return idx;
+  };
+
   auto register_range_leaf = [&](llvm::Value* v, uint64_t lo, uint64_t hi) -> int {
     for (size_t i = 0; i < leaves.size(); ++i) {
       if (leaves[i].val != v) continue;
@@ -705,7 +729,7 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
       }
       return -1;
     }
-    if (leaves.size() >= 3) return -1;
+    if (leaves.size() >= lut::kMaxLutInputs) return -1;
     LutInput in;
     in.val = v;
     in.src_lo = 0;
@@ -719,25 +743,7 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
   };
 
   auto register_sparse_leaf = [&](llvm::Value* v, std::vector<uint64_t> svals) -> int {
-    for (size_t i = 0; i < leaves.size(); ++i) {
-      if (leaves[i].val != v) continue;
-      if (!leaves[i].is_full_slice && leaves[i].sparse_vals == svals) {
-        return static_cast<int>(i);
-      }
-      return -1;
-    }
-    if (leaves.size() >= 3 || svals.size() < 2) return -1;
-    LutInput in;
-    in.val = v;
-    in.src_lo = 0;
-    in.width = v->getType()->getIntegerBitWidth();
-    in.min_val = svals.front();
-    in.max_val = svals.back();
-    in.is_full_slice = false;
-    in.sparse_vals = std::move(svals);
-    const int idx = static_cast<int>(leaves.size());
-    leaves.push_back(std::move(in));
-    return idx;
+    return register_sparse_slice_leaf(v, 0, v->getType()->getIntegerBitWidth(), std::move(svals));
   };
 
   auto visit_ptr = [&](auto&& self_ptr, auto&& self_int, llvm::Value* ptr, unsigned depth) -> int {
@@ -985,12 +991,31 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
     auto should_stop_at_slice = [&]() -> bool {
       if (!sd.is_valid || sd.runs.size() != 1) return false;
       const RawSliceRun& r = sd.runs[0];
+      const llvm::LoadInst* base_load = llvm::dyn_cast<llvm::LoadInst>(r.base);
+      if (!base_load) {
+        if (const auto* fr = llvm::dyn_cast<llvm::FreezeInst>(r.base)) {
+          base_load = llvm::dyn_cast<llvm::LoadInst>(fr->getOperand(0));
+        }
+      }
+      if (shallow_cut_mode && unfolded_tables && base_load && unfolded_tables->contains(base_load)) {
+        if (out_took_multivar_cut) *out_took_multivar_cut = true;
+        return true;
+      }
       if (has_reachable_inner_load(has_reachable_inner_load, r.base, 0)) return false;
       if (llvm::isa<llvm::PHINode>(r.base)) return false;
       if (llvm::isa<llvm::SelectInst>(r.base)) {
         return r.base->getType()->isIntegerTy(1);
       }
       if (llvm::isa<llvm::ICmpInst>(r.base)) return true;
+      auto base_active_bits = [&]() -> unsigned {
+        const BitVector64 base_bv = tracker.of(r.base);
+        const unsigned base_w = std::min(64u, r.base->getType()->getIntegerBitWidth());
+        unsigned active = 0;
+        for (unsigned i = 0; i < base_w; ++i) {
+          if (!base_bv[i].is_const() || base_bv[i].bit_idx != 0) active = i + 1;
+        }
+        return active;
+      };
       if (const auto* rbo = llvm::dyn_cast<llvm::BinaryOperator>(r.base)) {
         const unsigned ropc = rbo->getOpcode();
         const bool is_multivar =
@@ -1011,7 +1036,8 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
             }
             return false;
           }
-          if (shallow_cut_mode && is_multivar) {
+          if (shallow_cut_mode && (is_multivar || ((ropc == llvm::Instruction::Add || ropc == llvm::Instruction::Sub) &&
+                                                   r.width < base_active_bits()))) {
             if (out_took_multivar_cut) *out_took_multivar_cut = true;
             return true;
           }
@@ -1020,13 +1046,7 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
       }
       if (!llvm::isa<llvm::BinaryOperator>(r.base)) return true;
       if (r.base == v) return false;
-      const BitVector64 base_bv = tracker.of(r.base);
-      const unsigned base_w = std::min(64u, r.base->getType()->getIntegerBitWidth());
-      unsigned base_active = 0;
-      for (unsigned i = 0; i < base_w; ++i) {
-        if (!base_bv[i].is_const() || base_bv[i].bit_idx != 0) base_active = i + 1;
-      }
-      return r.src_lo > 0 || r.width < base_active;
+      return r.src_lo > 0 || r.width < base_active_bits();
     };
 
     auto try_emit_slice_decomp = [&]() -> int {
@@ -1039,10 +1059,45 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
       n.const_bits = sd.const_bits;
       for (const RawSliceRun& r : sd.runs) {
         int lidx = -1;
+        // If `r.base` (or `freeze(load)`) is an already-evaluated unfolded LUT load in this round,
+        // tighten this slice leaf directly to its exact reachable value set instead of widening to
+        // bit-level `known_zero/known_one` masks.
+        const llvm::LoadInst* base_load = llvm::dyn_cast<llvm::LoadInst>(r.base);
+        if (!base_load) {
+          if (const auto* fr = llvm::dyn_cast<llvm::FreezeInst>(r.base)) {
+            base_load = llvm::dyn_cast<llvm::LoadInst>(fr->getOperand(0));
+          }
+        }
+        if (unfolded_tables && base_load && r.src_lo < 64) {
+          if (auto uit = unfolded_tables->find(base_load);
+              uit != unfolded_tables->end() && !uit->second.values.empty()) {
+            const uint64_t rmask = low_mask(r.width);
+            std::vector<uint64_t> svals;
+            svals.reserve(uit->second.values.size());
+            for (uint64_t pv : uit->second.values) {
+              svals.push_back((pv >> r.src_lo) & rmask);
+            }
+            std::sort(svals.begin(), svals.end());
+            svals.erase(std::unique(svals.begin(), svals.end()), svals.end());
+            if (svals.size() == 1) {
+              n.const_bits |= ((svals[0] ^ r.inv_mask) << r.shift_in_v);
+              continue;
+            }
+            const uint64_t full_span = (r.width < 64) ? (uint64_t{1} << r.width) : 0;
+            if (full_span == 0 || svals.size() < full_span) {
+              if (svals.back() - svals.front() + 1u == svals.size()) {
+                lidx = register_bounded_slice_leaf(r.base, r.src_lo, r.width, svals.front(), svals.back());
+              } else if (svals.size() <= 16) {
+                lidx = register_sparse_slice_leaf(r.base, r.src_lo, r.width, std::move(svals));
+              }
+            }
+          }
+        }
         // If `r.base` has a provably tighter unsigned range `[lo, hi]` with no active bits above
         // `r.src_lo + r.width`, narrow the slice leaf to `[lo >> src_lo, hi >> src_lo]` so
         // unreachable out-of-range states are excluded from the table.
-        if (r.src_lo + r.width < 64 && llvm::isa<llvm::Instruction>(r.base) && !llvm::isa<llvm::FreezeInst>(r.base)) {
+        if (lidx < 0 && r.src_lo + r.width < 64 && llvm::isa<llvm::Instruction>(r.base) &&
+            !llvm::isa<llvm::FreezeInst>(r.base)) {
           const llvm::ConstantRange cr =
               ir::compute_value_range_native(const_cast<llvm::Value*>(r.base), dl, 10, nullptr, root_inst->getParent());
           if (!cr.isEmptySet() && !cr.isFullSet() && !cr.isWrappedSet()) {
@@ -1427,7 +1482,7 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
       }
     }
   }
-  llvm::SmallVector<bool, 3> leaf_uncond(leaves.size(), false);
+  llvm::SmallVector<bool, lut::kMaxLutInputs> leaf_uncond(leaves.size(), false);
   for (size_t ni = 0; ni < nodes.size(); ++ni) {
     if (!uncond_node[ni]) continue;
     if (nodes[ni].kind == ConeKind::SliceLeaf) {
@@ -1457,7 +1512,7 @@ std::optional<LutTable> analyze_lut_cone(llvm::Instruction* root_inst, Arch arch
   tbl.inputs = std::move(leaves);
   tbl.values.resize(static_cast<size_t>(total_combos));
 
-  llvm::SmallVector<uint64_t, 3> cur(tbl.inputs.size(), 0);
+  llvm::SmallVector<uint64_t, lut::kMaxLutInputs> cur(tbl.inputs.size(), 0);
   llvm::SmallVector<llvm::APInt, 64> vals(nodes.size());
 
   for (uint64_t flat = 0; flat < total_combos; ++flat) {
@@ -1870,7 +1925,7 @@ llvm::Value* try_synthesize_state_chain(const LutTable& cons_tbl,
 
     llvm::Value* clean_state = lower_lut_expr(*prod_expr, prod_tbl, B, dt, frozen_cache, {}, cons_tbl.root);
     if (!clean_state) continue;
-    llvm::SmallVector<llvm::Value*, 3> overrides(cons_tbl.inputs.size(), nullptr);
+    llvm::SmallVector<llvm::Value*, lut::kMaxLutInputs> overrides(cons_tbl.inputs.size(), nullptr);
     overrides[ax] = clean_state;
     return lower_lut_expr(*cons_expr, cons_tbl, B, dt, frozen_cache, overrides, cons_tbl.root);
   }
@@ -1999,9 +2054,11 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
           }
         }
 
+        llvm::DenseMap<const llvm::LoadInst*, LutTable> unfolded_tables;
+
         // Analyze `root` as a single bounded LUT cone using hierarchical cut-based synthesis:
         // try a minimal-fanin shallow cut first (preserving shifted carry/borrow slices and
-        // multi-operand ops as atomic leaves). Fall back to expanding multi-operand ops when
+        // arithmetic/multi-operand ops as atomic leaves). Fall back to expanding cuts when
         // shallow synthesis fails, and only expand shifted arithmetic high-slices (`r.src_lo > 0`)
         // when shallow analysis itself failed to map the table (avoiding carry-chain disruption).
         auto try_synthesize_root = [&](llvm::Instruction* root, llvm::IRBuilder<>& B, uint64_t dem_mask,
@@ -2010,16 +2067,16 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
           bool took_hi_slice_cut = false;
           auto tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
                                       /*shallow_cut_mode=*/true, /*expand_hi_slices=*/false, &took_multivar_cut,
-                                      &took_hi_slice_cut);
+                                      &took_hi_slice_cut, &unfolded_tables);
           if (tbl) {
             if (llvm::Value* rep = synthesize_lut(*tbl, B, dt, frozen_cache, dem_mask)) {
               return rep;
             }
           }
           if (took_multivar_cut) {
-            auto deep_tbl =
-                analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
-                                 /*shallow_cut_mode=*/false, /*expand_hi_slices=*/false, nullptr, &took_hi_slice_cut);
+            auto deep_tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache,
+                                             max_combos, /*shallow_cut_mode=*/false, /*expand_hi_slices=*/false,
+                                             nullptr, &took_hi_slice_cut, &unfolded_tables);
             if (deep_tbl) {
               if (llvm::Value* rep = synthesize_lut(*deep_tbl, B, dt, frozen_cache, dem_mask)) {
                 return rep;
@@ -2028,9 +2085,9 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
             }
           }
           if (!tbl && took_hi_slice_cut) {
-            auto hi_tbl =
-                analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
-                                 /*shallow_cut_mode=*/false, /*expand_hi_slices=*/true, nullptr, nullptr);
+            auto hi_tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache,
+                                           max_combos, /*shallow_cut_mode=*/false, /*expand_hi_slices=*/true, nullptr,
+                                           nullptr, &unfolded_tables);
             if (hi_tbl) {
               if (llvm::Value* rep = synthesize_lut(*hi_tbl, B, dt, frozen_cache, dem_mask)) {
                 return rep;
@@ -2063,7 +2120,6 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
 
         // Forward RPO pass: fold earlier stages first so downstream carry stages see clean
         // `add`-defined 1-bit carries instead of over-inlining across stage boundaries.
-        llvm::DenseMap<const llvm::LoadInst*, LutTable> unfolded_tables;
         for (llvm::WeakTrackingVH& vh : load_vhs) {
           auto* li = llvm::dyn_cast_or_null<llvm::LoadInst>(static_cast<llvm::Value*>(vh));
           if (!li || li->use_empty()) continue;

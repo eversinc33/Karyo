@@ -12,7 +12,9 @@ inline constexpr uint64_t low_mask(unsigned bits) {
   return (bits == 0) ? 0u : ((bits >= 64) ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1u));
 }
 
-/// Exact concrete domain of one LUT input (0..3 inputs per table).
+inline constexpr size_t kMaxLutInputs = 4;
+
+/// Exact concrete domain of one LUT input (0..4 inputs per table).
 struct LutDomain {
   unsigned width = 0;  // slice width (is_full_slice) or full value width (range/sparse)
   bool is_full_slice = false;
@@ -37,7 +39,7 @@ struct LutDomain {
   }
 };
 
-/// Exact flattened truth table of a 0D/1D/2D/3D LUT over the Cartesian product of `inputs`
+/// Exact flattened truth table of a 0D/1D/2D/3D/4D LUT over the Cartesian product of `inputs`
 /// (row-major: `inputs[0]` varies slowest, `inputs.back()` varies fastest).
 struct LutSpec {
   unsigned out_bits = 0;

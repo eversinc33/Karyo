@@ -337,16 +337,18 @@ std::optional<Expr> try_drop_degenerate_axis(const LutSpec& spec) {
   return std::nullopt;
 }
 
-/// Unified N-D (`1..3` full-slice inputs) affine synthesizer covering:
+/// Unified N-D (`1..4` full-slice inputs) affine synthesizer covering:
 ///   (a) full-width `sum(k_i * x_i) + c0 (mod 2^out_bits)`,
-///   (b) narrow `d`-bit affine + constant upper bits (`out_bits > d`), and
+///   (b) narrow `d`-bit affine + aligned constant upper bits or wrap-safe base offset (`out_bits > d`), and
 ///   (c) masked-operand `sum(k_i * (x_i & m_i)) + c0 (mod 2^out_bits)`.
 std::optional<Expr> try_synthesize_affine_nd(const LutSpec& spec) {
   const size_t ndim = spec.inputs.size();
-  if (ndim == 0 || ndim > 3) return std::nullopt;
+  if (ndim == 0 || ndim > kMaxLutInputs) return std::nullopt;
 
-  std::array<uint64_t, 3> dims{1, 1, 1};
-  std::array<uint64_t, 3> strides{1, 1, 1};
+  std::array<uint64_t, kMaxLutInputs> dims{};
+  std::array<uint64_t, kMaxLutInputs> strides{};
+  dims.fill(1);
+  strides.fill(1);
   unsigned max_w = 0;
   for (size_t i = 0; i < ndim; ++i) {
     const LutDomain& in = spec.inputs[i];
@@ -395,7 +397,7 @@ std::optional<Expr> try_synthesize_affine_nd(const LutSpec& spec) {
     return B.finish(B.emit_affine(spec.inputs, ks, full_masks, c0, spec.out_bits));
   }
 
-  // (b) Narrow `max_w`-bit affine + constant upper bits (`out_bits > max_w`).
+  // (b) Narrow `max_w`-bit affine + constant upper bits or wrap-safe base offset (`out_bits > max_w`).
   if (spec.out_bits > max_w) {
     const uint64_t d_mask = low_mask(max_w);
     const uint64_t hi_mask = out_mask & ~d_mask;
@@ -409,6 +411,63 @@ std::optional<Expr> try_synthesize_affine_nd(const LutSpec& spec) {
       ExprBuilder B;
       const uint32_t core = B.emit_affine(spec.inputs, ks_d, full_masks, c0_d, max_w);
       return B.finish(B.widen_with_const_hi(core, max_w, spec.out_bits, hi_bits));
+    }
+
+    // Wrap-safe unaligned base offset: `((sum(k_i * x_i) + c0_d) & d_mask) + c_base (mod 2^out_bits)`.
+    // Because `2^out_bits >= 2 * 2^max_w`, any valid arc of length `<= 2^max_w` leaves a unique
+    // maximum circular gap among sorted unique output values.
+    std::vector<uint64_t> uniq;
+    uniq.reserve(spec.values.size());
+    for (uint64_t v : spec.values)
+      uniq.push_back(v & out_mask);
+    std::sort(uniq.begin(), uniq.end());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+    if (uniq.size() >= 2 && uniq.size() <= (uint64_t{1} << max_w)) {
+      size_t g_max = 0;
+      uint64_t max_gap = 0;
+      for (size_t g = 0; g < uniq.size(); ++g) {
+        const uint64_t nxt = uniq[(g + 1) % uniq.size()];
+        const uint64_t gap = (nxt - uniq[g]) & out_mask;
+        if (gap > max_gap) {
+          max_gap = gap;
+          g_max = g;
+        }
+      }
+      const uint64_t c_base = uniq[(g_max + 1) % uniq.size()];
+      bool fits_arc = (c_base != 0);
+      for (uint64_t v : uniq) {
+        if (((v - c_base) & out_mask) > d_mask) {
+          fits_arc = false;
+          break;
+        }
+      }
+      if (fits_arc) {
+        const uint64_t shifted_c0 = (c0 - c_base) & d_mask;
+        for (size_t i = 0; i < ndim; ++i) {
+          ks_d[i] = (spec.values[static_cast<size_t>(strides[i])] - c0) & d_mask;
+        }
+        bool ok_offset = true;
+        for (uint64_t flat = 0; flat < total; ++flat) {
+          uint64_t sum_d = shifted_c0;
+          uint64_t rem = flat;
+          for (size_t i = 0; i < ndim; ++i) {
+            const uint64_t coord = rem / strides[i];
+            rem %= strides[i];
+            sum_d += ks_d[i] * coord;
+          }
+          const uint64_t expect = ((sum_d & d_mask) + c_base) & out_mask;
+          if (expect != (spec.values[static_cast<size_t>(flat)] & out_mask)) {
+            ok_offset = false;
+            break;
+          }
+        }
+        if (ok_offset) {
+          ExprBuilder B;
+          const uint32_t core = B.emit_affine(spec.inputs, ks_d, full_masks, shifted_c0, max_w);
+          const uint32_t wide = B.un(ExprNode::Kind::ZExt, spec.out_bits, core);
+          return B.finish(B.bin(ExprNode::Kind::Add, spec.out_bits, wide, B.c(spec.out_bits, c_base)));
+        }
+      }
     }
   }
 
@@ -425,7 +484,7 @@ std::optional<Expr> try_synthesize_affine_nd(const LutSpec& spec) {
   }
   if (!any_strict_mask) return std::nullopt;
 
-  std::array<std::array<uint64_t, 2>, 3> cand_ks{};
+  std::array<std::array<uint64_t, 2>, kMaxLutInputs> cand_ks{};
   for (size_t i = 0; i < ndim; ++i) {
     const unsigned j0 = static_cast<unsigned>(std::countr_zero(masks[i]));
     const uint64_t delta = (spec.values[static_cast<size_t>((uint64_t{1} << j0) * strides[i])] - c0) & out_mask;
@@ -1134,62 +1193,141 @@ std::optional<Expr> synthesize_3d(const LutSpec& spec) {
     if (auto v = try_carry_borrow_3d(cp, ap, bp)) return v;
   }
 
-  // 3. Bit-parallel 3-input Boolean truth table when `i0.width == i1.width == i2.width == d`
+  // 3. Equal-width bit-parallel 3-input Boolean synthesis with per-bit const 0/1 and input/output XOR masks,
   //    via exact Shannon expansion `(~x0 & f0(x1, x2)) | (x0 & f1(x1, x2))`.
-  if (i0.width == i1.width && i1.width == i2.width) {
+  if (i0.width == i1.width && i1.width == i2.width && i0.width <= 16) {
     const unsigned d = i0.width;
     const uint64_t d_mask = low_mask(d);
     const uint64_t hi_mask = out_mask & ~d_mask;
     const uint64_t hi_bits = first & hi_mask;
 
-    uint8_t tt8 = 0;
-    for (unsigned idx3 = 0; idx3 < 8; ++idx3) {
-      if (at((idx3 >> 2) & 1u, (idx3 >> 1) & 1u, idx3 & 1u) & 1u) tt8 |= static_cast<uint8_t>(1u << idx3);
+    std::array<uint8_t, 16> bit_tt{};
+    for (unsigned bit = 0; bit < d; ++bit) {
+      const uint64_t b1 = uint64_t{1} << bit;
+      uint8_t tt = 0;
+      for (unsigned idx3 = 0; idx3 < 8u; ++idx3) {
+        const uint64_t s0 = ((idx3 >> 2) & 1u) ? b1 : 0;
+        const uint64_t s1 = ((idx3 >> 1) & 1u) ? b1 : 0;
+        const uint64_t s2 = (idx3 & 1u) ? b1 : 0;
+        if ((at(s0, s1, s2) >> bit) & 1u) tt |= static_cast<uint8_t>(1u << idx3);
+      }
+      bit_tt[bit] = tt;
     }
-    bool ok = true;
-    for (uint64_t x0 = 0; x0 < n0 && ok; ++x0) {
-      for (uint64_t x1 = 0; x1 < n1 && ok; ++x1) {
+    bool bit_indep = true;
+    for (uint64_t x0 = 0; x0 < n0 && bit_indep; ++x0) {
+      for (uint64_t x1 = 0; x1 < n1 && bit_indep; ++x1) {
         for (uint64_t x2 = 0; x2 < n2; ++x2) {
           const uint64_t v = at(x0, x1, x2);
           if ((v & hi_mask) != hi_bits) {
-            ok = false;
+            bit_indep = false;
             break;
           }
           uint64_t expect = 0;
           for (unsigned bit = 0; bit < d; ++bit) {
             const unsigned idx3 =
                 static_cast<unsigned>((((x0 >> bit) & 1u) << 2) | (((x1 >> bit) & 1u) << 1) | ((x2 >> bit) & 1u));
-            if ((tt8 >> idx3) & 1u) expect |= (uint64_t{1} << bit);
+            if ((bit_tt[bit] >> idx3) & 1u) expect |= (uint64_t{1} << bit);
           }
           if ((v & d_mask) != expect) {
-            ok = false;
+            bit_indep = false;
             break;
           }
         }
       }
     }
-    if (ok) {
-      const uint32_t v0 = B.input(0, d);
-      const uint32_t v1 = B.input(1, d);
-      const uint32_t v2 = B.input(2, d);
-      const uint8_t f0_tt = tt8 & 0xFu;
-      const uint8_t f1_tt = (tt8 >> 4) & 0xFu;
-      uint32_t core = 0;
-      if (f0_tt == f1_tt) {
-        core = B.emit_bool_2(f0_tt, d, v1, v2);
-      } else if (f1_tt == (static_cast<uint8_t>(~f0_tt) & 0xFu)) {
-        core = B.bin(ExprNode::Kind::Xor, d, v0, B.emit_bool_2(f0_tt, d, v1, v2));
-      } else {
-        const uint32_t f0 = B.emit_bool_2(f0_tt, d, v1, v2);
-        const uint32_t f1 = B.emit_bool_2(f1_tt, d, v1, v2);
-        core = B.bin(ExprNode::Kind::Or, d, B.bin(ExprNode::Kind::And, d, B.un(ExprNode::Kind::Not, d, v0), f0),
-                     B.bin(ExprNode::Kind::And, d, v0, f1));
+    if (bit_indep) {
+      auto flip_tt8 = [](uint8_t tt, bool f0, bool f1, bool f2, bool fo) -> uint8_t {
+        uint8_t res = 0;
+        for (unsigned idx = 0; idx < 8u; ++idx) {
+          const unsigned src = idx ^ (f0 ? 4u : 0u) ^ (f1 ? 2u : 0u) ^ (f2 ? 1u : 0u);
+          unsigned bit_v = (tt >> src) & 1u;
+          if (fo) bit_v ^= 1u;
+          res |= static_cast<uint8_t>(bit_v << idx);
+        }
+        return res;
+      };
+      int base_tt8 = -1;
+      for (unsigned bit = 0; bit < d; ++bit) {
+        if (bit_tt[bit] != 0x00u && bit_tt[bit] != 0xFFu) {
+          base_tt8 = static_cast<int>(bit_tt[bit]);
+          break;
+        }
       }
-      return B.finish(B.widen_with_const_hi(core, d, spec.out_bits, hi_bits));
+      if (base_tt8 >= 0) {
+        const uint8_t bt = static_cast<uint8_t>(base_tt8);
+        uint64_t m0 = 0, m1 = 0, m2 = 0, mo = 0, keep = 0, set1 = 0;
+        bool single_family = true;
+        for (unsigned bit = 0; bit < d; ++bit) {
+          const uint8_t t = bit_tt[bit];
+          if (t == 0x00u) continue;
+          if (t == 0xFFu) {
+            set1 |= (uint64_t{1} << bit);
+            continue;
+          }
+          keep |= (uint64_t{1} << bit);
+          bool matched = false;
+          for (int fo = 0; fo < 2 && !matched; ++fo) {
+            for (int f0 = 0; f0 < 2 && !matched; ++f0) {
+              for (int f1 = 0; f1 < 2 && !matched; ++f1) {
+                for (int f2 = 0; f2 < 2 && !matched; ++f2) {
+                  if (flip_tt8(bt, f0 != 0, f1 != 0, f2 != 0, fo != 0) == t) {
+                    if (f0) m0 |= (uint64_t{1} << bit);
+                    if (f1) m1 |= (uint64_t{1} << bit);
+                    if (f2) m2 |= (uint64_t{1} << bit);
+                    if (fo) mo |= (uint64_t{1} << bit);
+                    matched = true;
+                  }
+                }
+              }
+            }
+          }
+          if (!matched) {
+            single_family = false;
+            break;
+          }
+        }
+        if (single_family) {
+          uint32_t v0 = B.input(0, d);
+          uint32_t v1 = B.input(1, d);
+          uint32_t v2 = B.input(2, d);
+          if (m0 != 0) v0 = B.bin(ExprNode::Kind::Xor, d, v0, B.c(d, m0));
+          if (m1 != 0) v1 = B.bin(ExprNode::Kind::Xor, d, v1, B.c(d, m1));
+          if (m2 != 0) v2 = B.bin(ExprNode::Kind::Xor, d, v2, B.c(d, m2));
+          const uint8_t f0_tt = bt & 0xFu;
+          const uint8_t f1_tt = (bt >> 4) & 0xFu;
+          uint32_t core = 0;
+          if (f0_tt == f1_tt) {
+            core = B.emit_bool_2(f0_tt, d, v1, v2);
+          } else if (f1_tt == (static_cast<uint8_t>(~f0_tt) & 0xFu)) {
+            core = B.bin(ExprNode::Kind::Xor, d, v0, B.emit_bool_2(f0_tt, d, v1, v2));
+          } else {
+            const uint32_t f0 = B.emit_bool_2(f0_tt, d, v1, v2);
+            const uint32_t f1 = B.emit_bool_2(f1_tt, d, v1, v2);
+            core = B.bin(ExprNode::Kind::Or, d, B.bin(ExprNode::Kind::And, d, B.un(ExprNode::Kind::Not, d, v0), f0),
+                         B.bin(ExprNode::Kind::And, d, v0, f1));
+          }
+          if (keep != d_mask) core = B.bin(ExprNode::Kind::And, d, core, B.c(d, keep));
+          if (mo != 0) core = B.bin(ExprNode::Kind::Xor, d, core, B.c(d, mo));
+          if (set1 != 0) core = B.bin(ExprNode::Kind::Or, d, core, B.c(d, set1));
+          return B.finish(B.widen_with_const_hi(core, d, spec.out_bits, hi_bits));
+        }
+      }
     }
   }
 
   // 4. Small-domain Shannon decomposition or Myhill-Nerode quotient.
+  return try_shannon_or_quotient_nd(spec);
+}
+
+std::optional<Expr> synthesize_4d(const LutSpec& spec) {
+  if (!checked_total_size(spec)) return std::nullopt;
+  const uint64_t first = spec.values[0];
+  if (std::all_of(spec.values.begin(), spec.values.end(), [&](uint64_t v) { return v == first; })) {
+    ExprBuilder B;
+    return B.finish(B.c(spec.out_bits, first));
+  }
+  if (auto deg = try_drop_degenerate_axis(spec)) return deg;
+  if (auto aff = try_synthesize_affine_nd(spec)) return aff;
   return try_shannon_or_quotient_nd(spec);
 }
 
@@ -1202,6 +1340,7 @@ std::optional<Expr> synthesize_internal(const LutSpec& spec) {
   if (spec.inputs.size() == 1) return synthesize_1d(spec);
   if (spec.inputs.size() == 2) return synthesize_2d(spec);
   if (spec.inputs.size() == 3) return synthesize_3d(spec);
+  if (spec.inputs.size() == 4) return synthesize_4d(spec);
   return std::nullopt;
 }
 
@@ -1408,7 +1547,7 @@ bool verify_expr(const LutSpec& spec, const Expr& expr, uint64_t out_mask) {
   if (expr.root >= expr.nodes.size() || expr.nodes[expr.root].bits != spec.out_bits) return false;
   const uint64_t mask = out_mask & low_mask(spec.out_bits);
 
-  std::array<uint64_t, 4> cur{};
+  std::array<uint64_t, kMaxLutInputs> cur{};
   const size_t n_in = spec.inputs.size();
   if (n_in > cur.size()) return false;
 

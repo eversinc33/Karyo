@@ -7358,3 +7358,215 @@ exit:
     EXPECT_EQ(out.find("<4 x i64>"), std::string::npos) << out;
   }
 }
+
+TEST(Phase2PassTest, FoldLuts4InputCorrelated3DXorBaseOffsetAndUnfoldedSliceDomains) {
+  auto verify_fold = [](const std::string& ir, const karyo::OverlayMap& ov, uint32_t max_combos = 65536) {
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    EXPECT_NE(orig, nullptr);
+    EXPECT_NE(opt, nullptr);
+    const uint32_t folded = karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, &ov, max_combos);
+    std::string err;
+    EXPECT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    karyo::EquivOptions eq_opts;
+    eq_opts.overlay = &ov;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\n--- ORIG ---\n"
+                               << orig->to_ir_string() << "\n--- OPT ---\n"
+                               << opt->to_ir_string();
+    return std::make_pair(folded, opt->to_ir_string());
+  };
+
+  // 1. 4-input correlated `select` LUT cone (2 x i1 + 2 x 4-bit = 1024 combos):
+  //    `s = select c1, (x & 7) + 33, select c2, (x & 7) + 41, (x & 7) + 33`
+  //    `T_B[((s - 33) << 4) | x]` encodes `((u & 7) & (x & 7)) + (u >> 3)` (non-affine if uncorrelated!),
+  //    followed by `T_C[(T_B << 4) | y] = 80 + T_B + y`. Under correlation (`u & 7 == x & 7`),
+  //    the 4D cone collapses to `80 + (x & 7) + (!c1 & c2) + y`.
+  {
+    constexpr karyo::VA kBase4D = 0x140040000ULL;
+    // Direct 2-stage table at kBase4D: entry `(s << 4 | x)` -> `((s - 33) & 7 & x) + (((s - 33) >> 3) & 1)` (9 vals),
+    // and stage 2 at kBase4D + 0x2000: entry `(t << 4 | y)` -> `80 + t + y`.
+    std::vector<uint8_t> t1(1024 * 2, 0);
+    for (uint32_t s = 33; s <= 48; ++s) {
+      const uint32_t u = s - 33;
+      for (uint32_t x = 0; x < 16; ++x) {
+        const uint32_t idx = (s << 4) | x;
+        const uint16_t val = static_cast<uint16_t>(((u & 7u) & (x & 7u)) + ((u >> 3) & 1u));
+        t1[idx * 2u] = static_cast<uint8_t>(val & 0xFFu);
+        t1[idx * 2u + 1u] = static_cast<uint8_t>(val >> 8);
+      }
+    }
+    std::vector<uint8_t> t2(256 * 2, 0);
+    for (uint32_t st = 0; st < 16; ++st) {
+      for (uint32_t y = 0; y < 16; ++y) {
+        const uint32_t idx = (st << 4) | y;
+        const uint16_t val = static_cast<uint16_t>(80u + st + y);
+        t2[idx * 2u] = static_cast<uint8_t>(val & 0xFFu);
+        t2[idx * 2u + 1u] = static_cast<uint8_t>(val >> 8);
+      }
+    }
+    karyo::OverlayMap ov;
+    ov.add_region(kBase4D, t1, karyo::MemoryMutability::Constant, "t1_4d");
+    ov.add_region(kBase4D + 0x2000ULL, t2, karyo::MemoryMutability::Constant, "t2_4d");
+
+    const std::string ir = R"(
+define i16 @lut_4d_correlated(i64 noundef %a, i64 noundef %b, i1 noundef %c1, i1 noundef %c2) {
+entry:
+  %x = and i64 %a, 15
+  %x3 = and i64 %a, 7
+  %a0 = add i64 %x3, 33
+  %a1 = add i64 %x3, 41
+  %s1 = select i1 %c2, i64 %a1, i64 %a0
+  %s2 = select i1 %c1, i64 %a0, i64 %s1
+  %sh1 = shl i64 %s2, 4
+  %i1 = or i64 %sh1, %x
+  %o1 = shl i64 %i1, 1
+  %va1 = add i64 %o1, 5368971264
+  %p1 = inttoptr i64 %va1 to ptr addrspace(1)
+  %l1 = load i16, ptr addrspace(1) %p1, align 1
+  %z1 = zext i16 %l1 to i64
+  %sh2 = shl i64 %z1, 4
+  %y = and i64 %b, 15
+  %i2 = or i64 %sh2, %y
+  %o2 = shl i64 %i2, 1
+  %va2 = add i64 %o2, 5368979456
+  %p2 = inttoptr i64 %va2 to ptr addrspace(1)
+  %l2 = load i16, ptr addrspace(1) %p2, align 1
+  ret i16 %l2
+}
+)";
+    auto [folded, out] = verify_fold(ir, ov, 4096);
+    EXPECT_GE(folded, 1u) << out;
+    EXPECT_EQ(out.find("load i16"), std::string::npos) << out;
+  }
+
+  // 2. 3D bit-parallel LUT with per-bit XOR mask (`~((~(x | (y ^ 8))) & z) & 15`)
+  //    AND shallow single-var `Add` cut (`u = ((x & 15) + 6) & 15`).
+  {
+    constexpr karyo::VA kBase3DXor = 0x140044000ULL;
+    std::vector<uint8_t> tbl_xor(4096, 0);
+    std::vector<uint8_t> tbl_addcut(4096, 0);
+    for (uint32_t x = 0; x < 16; ++x) {
+      for (uint32_t y = 0; y < 16; ++y) {
+        for (uint32_t z = 0; z < 16; ++z) {
+          const uint32_t idx = (x << 8) | (y << 4) | z;
+          tbl_xor[idx] = static_cast<uint8_t>((~((~(x | (y ^ 8u))) & z)) & 0xFu);
+          tbl_addcut[idx] = static_cast<uint8_t>((~((~(x | y)) & z)) & 0xFu);
+        }
+      }
+    }
+    karyo::OverlayMap ov;
+    ov.add_region(kBase3DXor, tbl_xor, karyo::MemoryMutability::Constant, "t3d_xor");
+    ov.add_region(kBase3DXor + 0x2000ULL, tbl_addcut, karyo::MemoryMutability::Constant, "t3d_addcut");
+
+    const std::string ir_xor = R"(
+define i8 @lut_3d_perbit_xor(i64 noundef %a, i64 noundef %b, i64 noundef %c) {
+entry:
+  %x = and i64 %a, 15
+  %y = and i64 %b, 15
+  %z = and i64 %c, 15
+  %sx = shl i64 %x, 8
+  %sy = shl i64 %y, 4
+  %i0 = or i64 %sx, %sy
+  %idx = or i64 %i0, %z
+  %va = add i64 %idx, 5368987648
+  %p = inttoptr i64 %va to ptr addrspace(1)
+  %v = load i8, ptr addrspace(1) %p, align 1
+  ret i8 %v
+}
+)";
+    auto [f_xor, out_xor] = verify_fold(ir_xor, ov, 8192);
+    EXPECT_EQ(f_xor, 1u) << out_xor;
+    EXPECT_EQ(out_xor.find("load i8"), std::string::npos) << out_xor;
+
+    const std::string ir_addcut = R"(
+define i8 @lut_3d_shallow_single_var_add(i64 noundef %a, i64 noundef %b, i64 noundef %c) {
+entry:
+  %a0 = add i64 %a, 6
+  %x = and i64 %a0, 15
+  %y = and i64 %b, 15
+  %z = and i64 %c, 15
+  %sx = shl i64 %x, 8
+  %sy = shl i64 %y, 4
+  %i0 = or i64 %sx, %sy
+  %idx = or i64 %i0, %z
+  %va = add i64 %idx, 5368995840
+  %p = inttoptr i64 %va to ptr addrspace(1)
+  %v = load i8, ptr addrspace(1) %p, align 1
+  ret i8 %v
+}
+)";
+    auto [f_ac, out_ac] = verify_fold(ir_addcut, ov, 8192);
+    EXPECT_EQ(f_ac, 1u) << out_ac;
+    EXPECT_EQ(out_ac.find("load i8"), std::string::npos) << out_ac;
+  }
+
+  // 3. Wrap-safe base-offset narrow affine: both crossing 0x1F->0x20 (`((1 - x) & 15) + 17` in i16)
+  //    and wrapping 255->0 (`((x & 15) + 250) & 255` in i8).
+  {
+    karyo::lut::LutSpec s1;
+    s1.out_bits = 16;
+    s1.inputs.push_back({4, true, 0, 15, {}});
+    for (uint64_t x = 0; x < 16; ++x)
+      s1.values.push_back((((1u - x) & 15u) + 17u) & 0xFFFFu);
+    auto e1 = karyo::lut::synthesize(s1);
+    ASSERT_TRUE(e1.has_value());
+    EXPECT_TRUE(karyo::lut::verify_expr(s1, *e1));
+
+    karyo::lut::LutSpec s2;
+    s2.out_bits = 8;
+    s2.inputs.push_back({4, true, 0, 15, {}});
+    for (uint64_t x = 0; x < 16; ++x)
+      s2.values.push_back((x + 250u) & 0xFFu);
+    auto e2 = karyo::lut::synthesize(s2);
+    ASSERT_TRUE(e2.has_value());
+    EXPECT_TRUE(karyo::lut::verify_expr(s2, *e2));
+  }
+
+  // 4. Unfolded `FreezeInst(LoadInst)` slice domain propagation: producer outputs non-linear S-box values
+  //    whose high nibble is strictly `{5, 6}` (not `{4, 5, 6, 7}`); consumer table has garbage on rows 4 & 7
+  //    but clean affine on rows 5 & 6, so exact slice-domain propagation folds consumer cleanly.
+  {
+    constexpr karyo::VA kBaseProd = 0x140048000ULL;
+    constexpr karyo::VA kBaseCons = 0x140049000ULL;
+    // Non-linear 16-entry producer with values in [0x50..0x67] (hi nibble strictly {5, 6}).
+    static constexpr uint8_t kProdVals[16] = {
+        0x53, 0x62, 0x57, 0x51, 0x65, 0x50, 0x61, 0x54, 0x66, 0x52, 0x63, 0x55, 0x60, 0x56, 0x64, 0x67,
+    };
+    std::vector<uint8_t> t_prod(kProdVals, kProdVals + 16);
+    std::vector<uint8_t> t_cons(256, 0xA5);  // garbage on rows 0..4, 7..15
+    for (uint32_t hi : {5u, 6u}) {
+      for (uint32_t y = 0; y < 16; ++y) {
+        t_cons[(hi << 4) | y] = static_cast<uint8_t>((hi == 6u ? 1u : 0u) + y + 10u);
+      }
+    }
+    karyo::OverlayMap ov;
+    ov.add_region(kBaseProd, t_prod, karyo::MemoryMutability::Constant, "t_prod_slice");
+    ov.add_region(kBaseCons, t_cons, karyo::MemoryMutability::Constant, "t_cons_slice");
+
+    const std::string ir = R"(
+define i8 @lut_unfolded_freeze_slice_domain(i64 noundef %a, i64 noundef %b) {
+entry:
+  %x = and i64 %a, 15
+  %va1 = add i64 %x, 5369004032
+  %p1 = inttoptr i64 %va1 to ptr addrspace(1)
+  %l1 = load i8, ptr addrspace(1) %p1, align 1
+  %fl1 = freeze i8 %l1
+  %hi = lshr i8 %fl1, 4
+  %z_hi = zext i8 %hi to i64
+  %sh = shl i64 %z_hi, 4
+  %y = and i64 %b, 15
+  %idx = or i64 %sh, %y
+  %va2 = add i64 %idx, 5369008128
+  %p2 = inttoptr i64 %va2 to ptr addrspace(1)
+  %l2 = load i8, ptr addrspace(1) %p2, align 1
+  ret i8 %l2
+}
+)";
+    auto [folded, out] = verify_fold(ir, ov, 4096);
+    EXPECT_GE(folded, 1u) << out;
+    // Consumer load at kBaseCons (5369008128) MUST be folded away.
+    EXPECT_EQ(out.find("5369008128"), std::string::npos) << out;
+  }
+}
