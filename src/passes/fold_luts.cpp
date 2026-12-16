@@ -47,53 +47,129 @@ bool is_canonical_entry_arg_freeze(const llvm::FreezeInst* fr, const FreezeCache
   return it != fc->frozen.end() && static_cast<llvm::Value*>(it->second) == fr;
 }
 
-void BitOriginTracker::invalidate_users(const llvm::Value* root) {
-  if (!root || (memo_.empty() && known_defined_.empty())) return;
+uint32_t BitOriginTracker::alloc_slot() {
+  if (!free_slots_.empty()) {
+    const uint32_t idx = free_slots_.back();
+    free_slots_.pop_back();
+    return idx;
+  }
+  const uint32_t idx = static_cast<uint32_t>(pool_.size());
+  pool_.emplace_back();
+  return idx;
+}
+
+void BitOriginTracker::erase_memo(const llvm::Value* v) {
+  auto it = memo_.find(v);
+  if (it != memo_.end()) {
+    free_slots_.push_back(it->second);
+    memo_.erase(it);
+  }
+}
+
+void BitOriginTracker::invalidate_known_bits_users(const llvm::Value* v) {
+  if (!v || memo_.empty()) return;
+  llvm::SmallVector<const llvm::Value*, 32> work;
   llvm::SmallPtrSet<const llvm::Value*, 32> seen;
-  llvm::SmallVector<const llvm::Value*, 64> work;
-  seen.insert(root);
-  work.push_back(root);
+  erase_memo(v);
+  seen.insert(v);
+  work.push_back(v);
   for (size_t i = 0; i < work.size(); ++i) {
     const llvm::Value* cur = work[i];
-    memo_.erase(cur);
-    known_defined_.erase(cur);
     for (const llvm::User* u : cur->users()) {
-      if (seen.insert(u).second) work.push_back(u);
+      if (memo_.contains(u) && seen.insert(u).second) {
+        erase_memo(u);
+        work.push_back(u);
+      }
     }
   }
 }
 
-BitVector64 BitOriginTracker::of(const llvm::Value* v, unsigned depth, bool* hit_limit) {
-  if (!v || !v->getType()->isIntegerTy()) return {};
+void BitOriginTracker::invalidate_users(const llvm::Value* root) {
+  if (!root || (memo_.empty() && known_defined_.empty())) return;
+  inv_best_hops_.clear();
+  inv_work_.clear();
+  inv_best_hops_[root] = 0;
+  inv_work_.push_back({root, 0});
+  for (size_t head = 0; head < inv_work_.size(); ++head) {
+    const auto [cur, hops] = inv_work_[head];
+    auto bit = inv_best_hops_.find(cur);
+    if (bit != inv_best_hops_.end() && hops > bit->second) continue;
+
+    const bool was_cached = memo_.contains(cur) || known_defined_.contains(cur);
+    if (was_cached) {
+      erase_memo(cur);
+      known_defined_.erase(cur);
+    }
+    const uint8_t cur_hops = was_cached ? 0 : hops;
+    if (cur_hops >= 25) continue;
+    const uint8_t next_hops = static_cast<uint8_t>(cur_hops + 1);
+
+    for (const llvm::User* u : cur->users()) {
+      const auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
+      if (!ui) continue;
+      const bool ui_cached = memo_.contains(ui) || known_defined_.contains(ui);
+      if (!ui_cached &&
+          (!ui->getType()->isIntegerTy() || llvm::isa<llvm::LoadInst>(ui) || llvm::isa<llvm::StoreInst>(ui) ||
+           (llvm::isa<llvm::CallBase>(ui) && !llvm::isa<llvm::IntrinsicInst>(ui)) ||
+           llvm::isa<llvm::IntToPtrInst>(ui) || llvm::isa<llvm::GetElementPtrInst>(ui))) {
+        continue;
+      }
+      auto [uit, ins] = inv_best_hops_.try_emplace(ui, next_hops);
+      if (ins || next_hops < uit->second) {
+        uit->second = next_hops;
+        inv_work_.push_back({ui, next_hops});
+      }
+    }
+  }
+}
+
+const BitVector64& BitOriginTracker::of(const llvm::Value* v, unsigned depth, bool* hit_limit) {
+  return of_impl(v, depth, hit_limit, last_scratch_);
+}
+
+const BitVector64& BitOriginTracker::of_impl(const llvm::Value* v, unsigned depth, bool* hit_limit,
+                                             BitVector64& scratch) {
+  if (!v || !v->getType()->isIntegerTy()) {
+    static const BitVector64 kEmpty{};
+    return kEmpty;
+  }
   const unsigned full = v->getType()->getIntegerBitWidth();
-  if (full == 0 || full > 64) return opaque(v);
+  if (full == 0 || full > 64) {
+    fill_opaque(v, scratch);
+    return scratch;
+  }
   if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-    BitVector64 out{};
+    scratch = {};
     const uint64_t val = ci->getZExtValue();
     for (unsigned i = 0; i < full; ++i) {
-      out[i] = {nullptr, static_cast<unsigned>((val >> i) & 1u)};
+      scratch[i] = {nullptr, static_cast<unsigned>((val >> i) & 1u)};
     }
-    return out;
+    return scratch;
   }
-  if (auto it = memo_.find(v); it != memo_.end()) return it->second;
+  if (auto it = memo_.find(v); it != memo_.end()) return pool_[it->second];
   if (depth > kMaxOriginDepth || !visiting_.insert(v).second) {
     if (hit_limit) *hit_limit = true;
-    return opaque(v);
+    fill_opaque(v, scratch);
+    return scratch;
   }
   bool child_limited = false;
-  BitVector64 res = compute(v, depth, child_limited);
+  const uint32_t slot = alloc_slot();
+  pool_[slot] = {};
+  compute_into(v, depth, child_limited, pool_[slot]);
   visiting_.erase(v);
   if (child_limited) {
     if (hit_limit) *hit_limit = true;
-  } else {
-    memo_.try_emplace(v, res);
+    scratch = pool_[slot];
+    free_slots_.push_back(slot);
+    return scratch;
   }
-  return res;
+  memo_.try_emplace(v, slot);
+  return pool_[slot];
 }
 
-BitVector64 BitOriginTracker::opaque(const llvm::Value* v) const {
-  BitVector64 out{};
-  if (!v || !v->getType()->isIntegerTy()) return out;
+void BitOriginTracker::fill_opaque(const llvm::Value* v, BitVector64& out) const {
+  out = {};
+  if (!v || !v->getType()->isIntegerTy()) return;
   const unsigned w = std::min(64u, v->getType()->getIntegerBitWidth());
   for (unsigned i = 0; i < w; ++i) {
     out[i] = {v, i};
@@ -116,7 +192,7 @@ BitVector64 BitOriginTracker::opaque(const llvm::Value* v) const {
         out[i] = {nullptr, 1u};
       }
     }
-    return out;
+    return;
   }
   if (dl_ && llvm::isa<llvm::Instruction>(v) && !llvm::isa<llvm::FreezeInst>(v) && !llvm::isa<llvm::UndefValue>(v) &&
       !llvm::isa<llvm::PoisonValue>(v) && v->getType()->getIntegerBitWidth() <= 64) {
@@ -137,49 +213,68 @@ BitVector64 BitOriginTracker::opaque(const llvm::Value* v) const {
       }
     }
   }
-  return out;
 }
 
-BitVector64 BitOriginTracker::compute(const llvm::Value* v, unsigned depth, bool& child_limited) {
-  BitVector64 out{};
-  if (!v || !v->getType()->isIntegerTy()) return out;
+void BitOriginTracker::compute_into(const llvm::Value* v, unsigned depth, bool& child_limited, BitVector64& out) {
+  if (!v || !v->getType()->isIntegerTy()) return;
   const unsigned full = v->getType()->getIntegerBitWidth();
-  if (full == 0 || full > 64) return opaque(v);
+  if (full == 0 || full > 64) {
+    fill_opaque(v, out);
+    return;
+  }
 
   if (llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::PoisonValue>(v)) {
-    return opaque(v);
+    fill_opaque(v, out);
+    return;
   }
 
   const auto* inst = llvm::dyn_cast<llvm::Instruction>(v);
-  if (!inst) return opaque(v);
+  if (!inst) {
+    fill_opaque(v, out);
+    return;
+  }
 
   if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(inst)) {
     if (is_known_defined(fr->getOperand(0), known_defined_) || is_canonical_entry_arg_freeze(fr, frozen_cache_)) {
-      return of(fr->getOperand(0), depth + 1, &child_limited);
+      BitVector64 sub_scratch;
+      out = of_impl(fr->getOperand(0), depth + 1, &child_limited, sub_scratch);
+      return;
     }
-    return opaque(v);
+    fill_opaque(v, out);
+    return;
   }
 
   if (llvm::isa<llvm::TruncInst>(inst) || llvm::isa<llvm::ZExtInst>(inst)) {
     const llvm::Value* src_v = inst->getOperand(0);
-    if (!src_v->getType()->isIntegerTy() || src_v->getType()->getIntegerBitWidth() > 64) return opaque(v);
-    const BitVector64 src = of(src_v, depth + 1, &child_limited);
+    if (!src_v->getType()->isIntegerTy() || src_v->getType()->getIntegerBitWidth() > 64) {
+      fill_opaque(v, out);
+      return;
+    }
+    BitVector64 sub_scratch;
+    const BitVector64& src = of_impl(src_v, depth + 1, &child_limited, sub_scratch);
     for (unsigned i = 0; i < full; ++i) {
       out[i] = src[i];
     }
-    return out;
+    return;
   }
 
   if (llvm::isa<llvm::SExtInst>(inst)) {
     const llvm::Value* src_v = inst->getOperand(0);
-    if (!src_v->getType()->isIntegerTy()) return opaque(v);
+    if (!src_v->getType()->isIntegerTy()) {
+      fill_opaque(v, out);
+      return;
+    }
     const unsigned src_bw = src_v->getType()->getIntegerBitWidth();
-    if (src_bw == 0 || src_bw > 64) return opaque(v);
-    const BitVector64 src = of(src_v, depth + 1, &child_limited);
+    if (src_bw == 0 || src_bw > 64) {
+      fill_opaque(v, out);
+      return;
+    }
+    BitVector64 sub_scratch;
+    const BitVector64& src = of_impl(src_v, depth + 1, &child_limited, sub_scratch);
     for (unsigned i = 0; i < full; ++i) {
       out[i] = (i < src_bw) ? src[i] : src[src_bw - 1u];
     }
-    return out;
+    return;
   }
 
   if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(inst)) {
@@ -188,8 +283,10 @@ BitVector64 BitOriginTracker::compute(const llvm::Value* v, unsigned depth, bool
       const auto* amt_ci = llvm::dyn_cast<llvm::ConstantInt>(ii->getArgOperand(2));
       if (amt_ci && amt_ci->getValue().getActiveBits() <= 32) {
         const unsigned s = static_cast<unsigned>(amt_ci->getZExtValue()) % full;
-        const BitVector64 a = of(ii->getArgOperand(0), depth + 1, &child_limited);
-        const BitVector64 b = of(ii->getArgOperand(1), depth + 1, &child_limited);
+        BitVector64 scratch_a;
+        BitVector64 scratch_b;
+        const BitVector64& a = of_impl(ii->getArgOperand(0), depth + 1, &child_limited, scratch_a);
+        const BitVector64& b = of_impl(ii->getArgOperand(1), depth + 1, &child_limited, scratch_b);
         for (unsigned i = 0; i < full; ++i) {
           if (iid == llvm::Intrinsic::fshl) {
             out[i] = (i >= s) ? a[i - s] : b[full - s + i];
@@ -197,21 +294,29 @@ BitVector64 BitOriginTracker::compute(const llvm::Value* v, unsigned depth, bool
             out[i] = (i + s < full) ? b[i + s] : a[i + s - full];
           }
         }
-        return out;
+        return;
       }
     }
-    return opaque(v);
+    fill_opaque(v, out);
+    return;
   }
 
   const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(inst);
-  if (!bo) return opaque(v);
+  if (!bo) {
+    fill_opaque(v, out);
+    return;
+  }
 
   const unsigned opc = bo->getOpcode();
   if (opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr || opc == llvm::Instruction::AShr) {
     const auto* amt_ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-    if (!amt_ci || amt_ci->getValue().uge(full)) return opaque(v);
+    if (!amt_ci || amt_ci->getValue().uge(full)) {
+      fill_opaque(v, out);
+      return;
+    }
     const unsigned amt = static_cast<unsigned>(amt_ci->getZExtValue());
-    const BitVector64 src = of(bo->getOperand(0), depth + 1, &child_limited);
+    BitVector64 sub_scratch;
+    const BitVector64& src = of_impl(bo->getOperand(0), depth + 1, &child_limited, sub_scratch);
     for (unsigned i = 0; i < full; ++i) {
       if (opc == llvm::Instruction::Shl) {
         out[i] = (i >= amt) ? src[i - amt] : BitOrigin{nullptr, 0};
@@ -221,15 +326,17 @@ BitVector64 BitOriginTracker::compute(const llvm::Value* v, unsigned depth, bool
         out[i] = (i + amt < full) ? src[i + amt] : src[full - 1u];
       }
     }
-    return out;
+    return;
   }
 
   if (opc == llvm::Instruction::And || opc == llvm::Instruction::Or) {
     const bool is_and = (opc == llvm::Instruction::And);
     bool lim_a = false;
     bool lim_b = false;
-    const BitVector64 a = of(bo->getOperand(0), depth + 1, &lim_a);
-    const BitVector64 b = of(bo->getOperand(1), depth + 1, &lim_b);
+    BitVector64 scratch_a;
+    BitVector64 scratch_b;
+    const BitVector64& a = of_impl(bo->getOperand(0), depth + 1, &lim_a, scratch_a);
+    const BitVector64& b = of_impl(bo->getOperand(1), depth + 1, &lim_b, scratch_b);
     const BitOrigin absorb{nullptr, is_and ? 0u : 1u, false};
     const BitOrigin neutral{nullptr, is_and ? 1u : 0u, false};
     bool used_a = false;
@@ -248,11 +355,12 @@ BitVector64 BitOriginTracker::compute(const llvm::Value* v, unsigned depth, bool
         out[i] = absorb;
       } else {
         if (lim_a || lim_b) child_limited = true;
-        return opaque(v);
+        fill_opaque(v, out);
+        return;
       }
     }
     if ((used_a && lim_a) || (used_b && lim_b)) child_limited = true;
-    return out;
+    return;
   }
 
   if (opc == llvm::Instruction::Xor) {
@@ -264,7 +372,8 @@ BitVector64 BitOriginTracker::compute(const llvm::Value* v, unsigned depth, bool
     }
     if (ci && ci->getValue().getActiveBits() <= 64) {
       const uint64_t mask = ci->getZExtValue();
-      const BitVector64 src = of(sub, depth + 1, &child_limited);
+      BitVector64 sub_scratch;
+      const BitVector64& src = of_impl(sub, depth + 1, &child_limited, sub_scratch);
       for (unsigned i = 0; i < full; ++i) {
         const bool flip = ((mask >> i) & 1u) != 0;
         if (src[i].is_const()) {
@@ -273,17 +382,19 @@ BitVector64 BitOriginTracker::compute(const llvm::Value* v, unsigned depth, bool
           out[i] = {src[i].base, src[i].bit_idx, flip ? !src[i].inverted : src[i].inverted};
         }
       }
-      return out;
+      return;
     }
-    return opaque(v);
+    fill_opaque(v, out);
+    return;
   }
 
   if (opc == llvm::Instruction::Add) {
-    // Addition is exact bitwise OR when at every bit position at least one operand is const 0.
     bool lim_a = false;
     bool lim_b = false;
-    const BitVector64 a = of(bo->getOperand(0), depth + 1, &lim_a);
-    const BitVector64 b = of(bo->getOperand(1), depth + 1, &lim_b);
+    BitVector64 scratch_a;
+    BitVector64 scratch_b;
+    const BitVector64& a = of_impl(bo->getOperand(0), depth + 1, &lim_a, scratch_a);
+    const BitVector64& b = of_impl(bo->getOperand(1), depth + 1, &lim_b, scratch_b);
     const BitOrigin zero{nullptr, 0u};
     for (unsigned i = 0; i < full; ++i) {
       if (a[i] == zero) {
@@ -292,14 +403,15 @@ BitVector64 BitOriginTracker::compute(const llvm::Value* v, unsigned depth, bool
         out[i] = a[i];
       } else {
         if (lim_a || lim_b) child_limited = true;
-        return opaque(v);
+        fill_opaque(v, out);
+        return;
       }
     }
     if (lim_a || lim_b) child_limited = true;
-    return out;
+    return;
   }
 
-  return opaque(v);
+  fill_opaque(v, out);
 }
 
 bool dominates_inst(const llvm::Value* v, const llvm::Instruction* user, const llvm::DominatorTree& dt) {
@@ -478,6 +590,12 @@ enum class CutMode : uint8_t {
   Deep,                  // Expand both unfolded inner LUT loads and multi-var/select leaves.
 };
 
+struct CachedFiniteTarget {
+  bool proven = false;
+  uint32_t epoch = 0;
+  std::vector<uint64_t> values;
+};
+
 /// Compositional multi-load LUT cone analyzer.
 /// Walks backward from `root_inst` (a constant-overlay `addrspace(1)` `LoadInst` or an `ICmpInst`
 /// consuming one) through pure integer ops, `inttoptr`/`gep` address arithmetic, and inner
@@ -486,7 +604,9 @@ enum class CutMode : uint8_t {
 /// Cartesian product using `karyo::ir`'s shared semantics and `OverlayMap`.
 std::optional<LutTable> analyze_lut_cone(
     llvm::Instruction* root_inst, Arch arch, const OverlayMap& overlay, const ir::TargetWriteSummary& target_writes,
-    const llvm::DataLayout& dl, const llvm::DominatorTree& dt, BitOriginTracker& tracker, FreezeCache& frozen_cache,
+    llvm::ArrayRef<ir::TargetWriteSummary::ConstWrite> const_overlay_writes, const llvm::DataLayout& dl,
+    const llvm::DominatorTree& dt, BitOriginTracker& tracker, FreezeCache& frozen_cache,
+    llvm::DenseMap<const llvm::Value*, CachedFiniteTarget>& finite_target_cache, uint32_t rewrite_epoch,
     uint32_t max_combos, CutMode cut_mode = CutMode::Shallow, bool expand_hi_slices = false,
     bool* out_took_unfolded_load_cut = nullptr, bool* out_took_multivar_cut = nullptr,
     bool* out_took_hi_slice_cut = nullptr,
@@ -520,7 +640,8 @@ std::optional<LutTable> analyze_lut_cone(
 
   const unsigned ptr_bits = dl.getPointerSizeInBits(kTargetAS);
   const unsigned ptr_idx_bits = dl.getIndexSizeInBits(kTargetAS);
-  const uint64_t addr_max = (arch == Arch::X86) ? 0xFFFFFFFFULL : std::numeric_limits<uint64_t>::max();
+  if (ptr_bits == 0 || ptr_bits > 64 || ptr_idx_bits == 0 || ptr_idx_bits > 64) return std::nullopt;
+  const uint64_t addr_max = (arch == Arch::X86) ? ir::low_mask_u64(32) : std::numeric_limits<uint64_t>::max();
 
   auto is_eligible_load = [&](const llvm::LoadInst* li) -> bool {
     if (!li || li->isVolatile() || li->isAtomic() || li->getPointerAddressSpace() != kTargetAS) return false;
@@ -599,13 +720,20 @@ std::optional<LutTable> analyze_lut_cone(
     ConeKind kind = ConeKind::Const;
     const llvm::Value* val = nullptr;
     unsigned bw = 0;
-    llvm::APInt const_val;
+    unsigned src_bw = 0;
+    unsigned opc = 0;
+    uint8_t eval_flags = 0;
+    llvm::CmpInst::Predicate icmp_pred = llvm::CmpInst::BAD_ICMP_PREDICATE;
+    bool is_fshl = false;
+    uint64_t const_u64 = 0;
     int child[3] = {-1, -1, -1};
     unsigned leaf_idx = 0;
     uint64_t const_bits = 0;
     llvm::SmallVector<SliceRun, 2> slice_runs;
     VA gep_base = 0;
     uint64_t gep_stride = 0;
+    uint32_t cw_begin = 0;
+    uint32_t cw_end = 0;
   };
 
   using NodeKey = std::pair<const llvm::Value*, uint64_t>;
@@ -777,7 +905,7 @@ std::optional<LutTable> analyze_lut_cone(
       ConeNode n;
       n.kind = ConeKind::Const;
       n.bw = ptr_bits;
-      n.const_val = llvm::APInt(ptr_bits, *cva);
+      n.const_u64 = *cva & ir::low_mask_u64(ptr_bits);
       return add_node(nullptr, 0, std::move(n));
     }
     if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(ptr)) {
@@ -869,7 +997,7 @@ std::optional<LutTable> analyze_lut_cone(
       n.kind = ConeKind::Const;
       n.val = v;
       n.bw = bw;
-      n.const_val = llvm::APInt(bw, 0);
+      n.const_u64 = 0;
       return add_node(v, dem, std::move(n));
     }
 
@@ -878,7 +1006,7 @@ std::optional<LutTable> analyze_lut_cone(
       n.kind = ConeKind::Const;
       n.val = v;
       n.bw = bw;
-      n.const_val = ci->getValue();
+      n.const_u64 = ci->getZExtValue() & full_mask;
       return add_node(v, dem, std::move(n));
     }
 
@@ -954,7 +1082,7 @@ std::optional<LutTable> analyze_lut_cone(
     };
     SliceDecomp sd;
     if (v != root_inst) {
-      const BitVector64 bv = tracker.of(v);
+      const BitVector64& bv = tracker.of(v);
       uint64_t cbits = 0;
       bool ok = true;
       for (unsigned pos = 0; pos < bw;) {
@@ -1003,7 +1131,7 @@ std::optional<LutTable> analyze_lut_cone(
       n.kind = ConeKind::Const;
       n.val = v;
       n.bw = bw;
-      n.const_val = llvm::APInt(bw, sd.const_bits);
+      n.const_u64 = sd.const_bits & full_mask;
       return add_node(v, dem, std::move(n));
     }
 
@@ -1035,7 +1163,7 @@ std::optional<LutTable> analyze_lut_cone(
       }
       if (llvm::isa<llvm::ICmpInst>(r.base)) return true;
       auto base_active_bits = [&]() -> unsigned {
-        const BitVector64 base_bv = tracker.of(r.base);
+        const BitVector64& base_bv = tracker.of(r.base);
         const unsigned base_w = std::min(64u, r.base->getType()->getIntegerBitWidth());
         unsigned active = 0;
         for (unsigned i = 0; i < base_w; ++i) {
@@ -1154,7 +1282,7 @@ std::optional<LutTable> analyze_lut_cone(
       }
       if (n.slice_runs.empty()) {
         n.kind = ConeKind::Const;
-        n.const_val = llvm::APInt(bw, n.const_bits & full_mask);
+        n.const_u64 = n.const_bits & full_mask;
       }
       const int id = add_node(v, dem, std::move(n));
       if (id < 0) restore(scp);
@@ -1173,32 +1301,58 @@ std::optional<LutTable> analyze_lut_cone(
           (!llvm::isa<llvm::PHINode>(v) && !llvm::isa<llvm::SelectInst>(v))) {
         return -1;
       }
-      FiniteDomainOptions fd_opts;
-      fd_opts.max_targets = 16;
-      fd_opts.max_depth = 12;
-      // Conditions of constant-armed `select`s frequently depend on hoisted `freeze` inputs;
-      // `collect_finite_targets` still rejects `undef`/`poison` data arms and cycles, and
-      // `leaf_uncond` + `get_or_freeze_input` preserve poison/undef refinement at rewrite time.
-      fd_opts.reject_undef_poison_freeze = false;
-      fd_opts.overlay = &overlay;
-      fd_opts.dt = &dt;
-      fd_opts.may_alias_target_write = [&](VA va, uint64_t sz) {
-        return target_writes.may_alias_const_overlay(root_inst, va, sz);
-      };
-      const FiniteTargets ft = collect_finite_targets(v, fd_opts);
-      if (!ft.is_proven() || ft.values.empty() || ft.values.size() > 16) return -1;
       std::vector<uint64_t> svals;
-      for (const llvm::APInt& ap : ft.values) {
-        if (ap.getBitWidth() > 64) return -1;
-        svals.push_back(ap.getZExtValue());
+      bool cache_hit = false;
+      if (auto cit = finite_target_cache.find(v); cit != finite_target_cache.end()) {
+        if (cit->second.proven) {
+          svals = cit->second.values;
+          cache_hit = true;
+        } else if (cit->second.epoch == rewrite_epoch) {
+          return -1;
+        }
       }
-      if (svals.empty()) return -1;
+      if (!cache_hit) {
+        bool touched_overlay = false;
+        FiniteDomainOptions fd_opts;
+        fd_opts.max_targets = 16;
+        fd_opts.max_depth = 12;
+        // Conditions of constant-armed `select`s frequently depend on hoisted `freeze` inputs;
+        // `collect_finite_targets` still rejects `undef`/`poison` data arms and cycles, and
+        // `leaf_uncond` + `get_or_freeze_input` preserve poison/undef refinement at rewrite time.
+        fd_opts.reject_undef_poison_freeze = false;
+        fd_opts.overlay = &overlay;
+        fd_opts.dt = &dt;
+        fd_opts.may_alias_target_write = [&](VA va, uint64_t sz) {
+          touched_overlay = true;
+          return target_writes.may_alias_const_overlay(root_inst, va, sz);
+        };
+        const FiniteTargets ft = collect_finite_targets(v, fd_opts);
+        bool valid = ft.is_proven() && !ft.values.empty() && ft.values.size() <= 16;
+        if (valid) {
+          svals.reserve(ft.values.size());
+          for (const llvm::APInt& ap : ft.values) {
+            if (ap.getBitWidth() > 64) {
+              valid = false;
+              break;
+            }
+            svals.push_back(ap.getZExtValue());
+          }
+        }
+        if (!touched_overlay) {
+          CachedFiniteTarget entry;
+          entry.proven = valid;
+          entry.epoch = rewrite_epoch;
+          if (valid) entry.values = svals;
+          finite_target_cache[v] = std::move(entry);
+        }
+        if (!valid || svals.empty()) return -1;
+      }
       if (svals.size() == 1) {
         ConeNode n;
         n.kind = ConeKind::Const;
         n.val = v;
         n.bw = bw;
-        n.const_val = llvm::APInt(bw, svals[0]);
+        n.const_u64 = svals[0] & full_mask;
         const int cid = add_node(v, dem, std::move(n));
         if (cid >= 0 && out_is_const) *out_is_const = true;
         return cid;
@@ -1250,7 +1404,7 @@ std::optional<LutTable> analyze_lut_cone(
         n.kind = ConeKind::Const;
         n.val = v;
         n.bw = bw;
-        n.const_val = llvm::APInt(bw, lo);
+        n.const_u64 = lo & full_mask;
         const int cid = add_node(v, dem, std::move(n));
         if (cid >= 0 && out_is_const) *out_is_const = true;
         return cid;
@@ -1383,6 +1537,8 @@ std::optional<LutTable> analyze_lut_cone(
         n.kind = ConeKind::BinOp;
         n.val = bo;
         n.bw = bw;
+        n.opc = opc;
+        n.eval_flags = ir::extract_binop_flags(bo);
         n.child[0] = c0;
         n.child[1] = c1;
         interior_id = add_node(v, dem, std::move(n));
@@ -1404,6 +1560,9 @@ std::optional<LutTable> analyze_lut_cone(
             n.kind = ConeKind::Cast;
             n.val = ci;
             n.bw = bw;
+            n.src_bw = src_bw;
+            n.opc = ci->getOpcode();
+            n.eval_flags = ir::extract_cast_flags(ci);
             n.child[0] = c0;
             interior_id = add_node(v, dem, std::move(n));
           }
@@ -1420,6 +1579,7 @@ std::optional<LutTable> analyze_lut_cone(
           n.kind = ConeKind::ICmp;
           n.val = ic;
           n.bw = 1;
+          n.icmp_pred = ic->getPredicate();
           n.child[0] = c0;
           n.child[1] = c1;
           interior_id = add_node(v, dem, std::move(n));
@@ -1443,6 +1603,7 @@ std::optional<LutTable> analyze_lut_cone(
           n.kind = ConeKind::ScalarIntrinsic;
           n.val = ii;
           n.bw = bw;
+          n.is_fshl = (iid == llvm::Intrinsic::fshl);
           n.child[0] = c0;
           n.child[1] = c1;
           n.child[2] = c2;
@@ -1541,99 +1702,115 @@ std::optional<LutTable> analyze_lut_cone(
   tbl.inputs = std::move(leaves);
   tbl.values.resize(static_cast<size_t>(total_combos));
 
-  llvm::SmallVector<uint64_t, lut::kMaxLutInputs> cur(tbl.inputs.size(), 0);
-  llvm::SmallVector<llvm::APInt, 64> vals(nodes.size());
-  llvm::SmallVector<bool, 64> load_needs_const_write_check(nodes.size(), false);
-  if (!target_writes.const_writes.empty()) {
+  const size_t num_inputs = tbl.inputs.size();
+  llvm::SmallVector<uint64_t, lut::kMaxLutInputs> spans(num_inputs, 1);
+  llvm::SmallVector<uint64_t, lut::kMaxLutInputs> coord_idx(num_inputs, 0);
+  llvm::SmallVector<uint64_t, lut::kMaxLutInputs> cur(num_inputs, 0);
+  for (size_t i = 0; i < num_inputs; ++i) {
+    spans[i] = tbl.inputs[i].domain_size();
+    cur[i] = tbl.inputs[i].domain_val(0);
+  }
+  llvm::SmallVector<uint64_t, 64> vals(nodes.size(), 0);
+  std::vector<ir::TargetWriteSummary::ConstWrite> load_preceding_writes;
+  if (!const_overlay_writes.empty()) {
     for (size_t ni = 0; ni < nodes.size(); ++ni) {
       if (nodes[ni].kind == ConeKind::Load) {
         const auto* li = llvm::cast<llvm::LoadInst>(nodes[ni].val);
+        nodes[ni].cw_begin = static_cast<uint32_t>(load_preceding_writes.size());
         if (target_writes.has_preceding_const_write(li)) {
-          load_needs_const_write_check[ni] = true;
+          for (const auto& cw : const_overlay_writes) {
+            if (target_writes.write_may_precede(cw.inst, li)) {
+              load_preceding_writes.push_back(cw);
+            }
+          }
         }
+        nodes[ni].cw_end = static_cast<uint32_t>(load_preceding_writes.size());
       }
     }
   }
+  OverlayMap::ConstSpanCursor cursor;
+  const uint64_t ptr_idx_mask = ir::low_mask_u64(ptr_idx_bits);
+  const uint64_t out_mask = ir::low_mask_u64(out_bits);
 
   for (uint64_t flat = 0; flat < total_combos; ++flat) {
-    uint64_t rem = flat;
-    for (int i = static_cast<int>(tbl.inputs.size()) - 1; i >= 0; --i) {
-      const uint64_t span = tbl.inputs[i].domain_size();
-      cur[i] = tbl.inputs[i].domain_val(rem % span);
-      rem /= span;
-    }
-
     for (size_t ni = 0; ni < nodes.size(); ++ni) {
       const ConeNode& n = nodes[ni];
       switch (n.kind) {
         case ConeKind::Const:
-          vals[ni] = n.const_val;
+          vals[ni] = n.const_u64;
           break;
         case ConeKind::SliceLeaf: {
           uint64_t raw = n.const_bits;
           for (const SliceRun& sr : n.slice_runs) {
             const unsigned sub_sh = sr.src_lo - tbl.inputs[sr.leaf_idx].src_lo;
-            const uint64_t sub_v = (cur[sr.leaf_idx] >> sub_sh) & low_mask(sr.width);
+            const uint64_t sub_v = (cur[sr.leaf_idx] >> sub_sh) & ir::low_mask_u64(sr.width);
             raw |= (sub_v ^ sr.inv_mask) << sr.shift_in_val;
           }
-          vals[ni] = llvm::APInt(n.bw, raw & low_mask(n.bw));
+          vals[ni] = raw & ir::low_mask_u64(n.bw);
           break;
         }
         case ConeKind::RangeLeaf:
-          vals[ni] = llvm::APInt(n.bw, cur[n.leaf_idx]);
+          vals[ni] = cur[n.leaf_idx] & ir::low_mask_u64(n.bw);
           break;
         case ConeKind::BinOp: {
-          const auto* bo = llvm::cast<llvm::BinaryOperator>(n.val);
-          auto r = ir::eval_binary_inst(*bo, vals[n.child[0]], vals[n.child[1]]);
+          auto r = ir::eval_binary_u64(n.opc, n.eval_flags, n.bw, vals[n.child[0]], vals[n.child[1]]);
           if (!r) return std::nullopt;
-          vals[ni] = std::move(*r);
+          vals[ni] = *r;
           break;
         }
         case ConeKind::Cast: {
-          const auto* ci = llvm::cast<llvm::CastInst>(n.val);
-          auto r = ir::eval_cast_inst(*ci, vals[n.child[0]], n.bw);
+          auto r = ir::eval_cast_u64(n.opc, n.eval_flags, n.src_bw, n.bw, vals[n.child[0]]);
           if (!r) return std::nullopt;
-          vals[ni] = std::move(*r);
+          vals[ni] = *r;
           break;
         }
         case ConeKind::ICmp: {
-          const auto* ic = llvm::cast<llvm::ICmpInst>(n.val);
-          const bool c = ir::eval_icmp_op(ic->getPredicate(), vals[n.child[0]], vals[n.child[1]]);
-          vals[ni] = llvm::APInt(1, c ? 1u : 0u);
+          const bool c = ir::eval_icmp_u64(n.icmp_pred, nodes[n.child[0]].bw, vals[n.child[0]], vals[n.child[1]]);
+          vals[ni] = c ? 1u : 0u;
           break;
         }
         case ConeKind::Select:
-          vals[ni] = vals[n.child[0]].isOne() ? vals[n.child[1]] : vals[n.child[2]];
+          vals[ni] = (vals[n.child[0]] & 1u) ? vals[n.child[1]] : vals[n.child[2]];
           break;
-        case ConeKind::ScalarIntrinsic: {
-          const auto* ii = llvm::cast<llvm::IntrinsicInst>(n.val);
-          auto r = ir::eval_scalar_intrinsic(*ii, vals[n.child[0]], &vals[n.child[1]], &vals[n.child[2]]);
-          if (!r) return std::nullopt;
-          vals[ni] = std::move(*r);
+        case ConeKind::ScalarIntrinsic:
+          vals[ni] = ir::eval_fsh_u64(n.is_fshl, n.bw, vals[n.child[0]], vals[n.child[1]], vals[n.child[2]]);
           break;
-        }
         case ConeKind::GepDyn: {
-          const uint64_t ext_idx = static_cast<uint64_t>(vals[n.child[0]].sextOrTrunc(ptr_idx_bits).getZExtValue());
+          const uint64_t ext_idx = ir::sext_u64(vals[n.child[0]], nodes[n.child[0]].bw) & ptr_idx_mask;
           const VA va = ir::mask_va(n.gep_base + ext_idx * n.gep_stride, arch);
-          vals[ni] = llvm::APInt(ptr_bits, va);
+          vals[ni] = va;
           break;
         }
         case ConeKind::Load: {
-          const auto* li = llvm::cast<llvm::LoadInst>(n.val);
           const uint64_t bytes = n.bw / 8;
-          const VA va = ir::mask_va(vals[n.child[0]].getZExtValue(), arch);
+          const VA va = ir::mask_va(vals[n.child[0]], arch);
           if (bytes > 1 && va > addr_max - (bytes - 1)) return std::nullopt;
-          if (load_needs_const_write_check[ni] && target_writes.may_alias_const_overlay(li, va, bytes)) {
-            return std::nullopt;
+          for (uint32_t cwi = n.cw_begin; cwi < n.cw_end; ++cwi) {
+            const auto& cw = load_preceding_writes[cwi];
+            if (target_writes.ranges_overlap(va, bytes, cw.va, cw.bytes)) {
+              return std::nullopt;
+            }
           }
-          auto cval = overlay.read_const_uint(va, bytes);
+          auto cval = overlay.read_const_uint_cached(va, bytes, cursor);
           if (!cval) return std::nullopt;
-          vals[ni] = llvm::APInt(n.bw, *cval & low_mask(n.bw));
+          vals[ni] = *cval & ir::low_mask_u64(n.bw);
           break;
         }
       }
     }
-    tbl.values[static_cast<size_t>(flat)] = vals[root_node].getZExtValue() & low_mask(out_bits);
+    tbl.values[static_cast<size_t>(flat)] = vals[root_node] & out_mask;
+
+    if (flat + 1 < total_combos) {
+      for (int i = static_cast<int>(num_inputs) - 1; i >= 0; --i) {
+        const size_t ui = static_cast<size_t>(i);
+        if (++coord_idx[ui] < spans[ui]) {
+          cur[ui] = tbl.inputs[ui].domain_val(coord_idx[ui]);
+          break;
+        }
+        coord_idx[ui] = 0;
+        cur[ui] = tbl.inputs[ui].domain_val(0);
+      }
+    }
   }
 
   return tbl;
@@ -1976,8 +2153,9 @@ llvm::Value* try_synthesize_state_chain(const LutTable& cons_tbl,
 
 /// Folds direct pure bit-movement users of `li` whose bit-origins are 100% constant (e.g.
 /// `(%load << 8) & 0xFFF000` or `%load & -16` when every entry of `li` fits in `0..15`).
+template <typename OnReplace>
 uint32_t fold_const_known_bit_users(llvm::LoadInst* li, BitOriginTracker& tracker,
-                                    llvm::SmallVectorImpl<llvm::WeakTrackingVH>& erased) {
+                                    llvm::SmallVectorImpl<llvm::WeakTrackingVH>& erased, OnReplace&& on_replace) {
   uint32_t folded = 0;
   llvm::SmallVector<llvm::Instruction*, 16> wl;
   llvm::SmallPtrSet<llvm::Instruction*, 32> seen;
@@ -1999,7 +2177,7 @@ uint32_t fold_const_known_bit_users(llvm::LoadInst* li, BitOriginTracker& tracke
           cur->getOpcode() == llvm::Instruction::Xor || cur->getOpcode() == llvm::Instruction::Shl ||
           cur->getOpcode() == llvm::Instruction::LShr || cur->getOpcode() == llvm::Instruction::AShr));
     if (!is_bit_op) continue;
-    const BitVector64 bv = tracker.of(cur);
+    const BitVector64& bv = tracker.of(cur);
     uint64_t cval = 0;
     bool all_const = true;
     for (unsigned pos = 0; pos < bw; ++pos) {
@@ -2010,6 +2188,7 @@ uint32_t fold_const_known_bit_users(llvm::LoadInst* li, BitOriginTracker& tracke
       if (bv[pos].bit_idx != 0) cval |= (uint64_t{1} << pos);
     }
     if (all_const) {
+      on_replace(cur);
       tracker.invalidate_users(cur);
       cur->replaceAllUsesWith(llvm::ConstantInt::get(cur->getType(), cval));
       erased.push_back(cur);
@@ -2081,13 +2260,30 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
       }
     }
 
+    llvm::DenseMap<const llvm::LoadInst*, LutTable> unfolded_tables;
+    llvm::DenseMap<const llvm::LoadInst*, lut::LutKnownBits> unfolded_known_bits;
+    llvm::DenseMap<const llvm::LoadInst*, uint64_t> prev_user_dem;
+    llvm::DenseSet<const llvm::LoadInst*> dirty_loads;
+    bool all_loads_dirty = true;
+
     for (unsigned round = 0; round < kMaxFixpointRounds; ++round) {
       uint32_t round_folded = 0;
+      uint32_t cmp_folded = 0;
+      llvm::DenseSet<const llvm::LoadInst*> next_dirty_loads;
+      bool next_all_dirty = false;
       BitOriginTracker tracker(&dl, &frozen_cache);
 
       if (overlay) {
         const ir::TargetWriteSummary target_writes = ir::TargetWriteSummary::collect(F, arch);
+        std::vector<ir::TargetWriteSummary::ConstWrite> const_overlay_writes;
+        for (const auto& cw : target_writes.const_writes) {
+          if (overlay->has_any_constant_overlap(cw.va, cw.bytes, arch)) {
+            const_overlay_writes.push_back(cw);
+          }
+        }
+
         std::vector<llvm::WeakTrackingVH> load_vhs;
+        llvm::SmallPtrSet<const llvm::LoadInst*, 32> live_loads;
         llvm::ReversePostOrderTraversal<llvm::Function*> rpot(&F);
         for (llvm::BasicBlock* BB : rpot) {
           if (!dt.isReachableFromEntry(BB)) continue;
@@ -2100,10 +2296,117 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
             if (bw != 8 && bw != 16 && bw != 32 && bw != 64) continue;
             if (target_writes.has_preceding_unknown_write(li, /*for_const_overlay=*/true)) continue;
             load_vhs.push_back(li);
+            live_loads.insert(li);
           }
         }
 
-        llvm::DenseMap<const llvm::LoadInst*, LutTable> unfolded_tables;
+        if (all_loads_dirty) {
+          unfolded_tables.clear();
+          unfolded_known_bits.clear();
+          prev_user_dem.clear();
+          dirty_loads.clear();
+        } else {
+          llvm::SmallVector<const llvm::LoadInst*, 16> to_drop;
+          for (const auto& kv : unfolded_tables) {
+            if (!live_loads.contains(kv.first) || dirty_loads.contains(kv.first)) {
+              to_drop.push_back(kv.first);
+            }
+          }
+          for (const llvm::LoadInst* k : to_drop) {
+            unfolded_tables.erase(k);
+            unfolded_known_bits.erase(k);
+            prev_user_dem.erase(k);
+          }
+          to_drop.clear();
+          for (const auto& kv : unfolded_known_bits) {
+            if (!live_loads.contains(kv.first) || dirty_loads.contains(kv.first)) {
+              to_drop.push_back(kv.first);
+            }
+          }
+          for (const llvm::LoadInst* k : to_drop) {
+            unfolded_known_bits.erase(k);
+            prev_user_dem.erase(k);
+          }
+          to_drop.clear();
+          for (const auto& kv : prev_user_dem) {
+            if (!live_loads.contains(kv.first) || dirty_loads.contains(kv.first)) {
+              to_drop.push_back(kv.first);
+            }
+          }
+          for (const llvm::LoadInst* k : to_drop) {
+            prev_user_dem.erase(k);
+          }
+          for (llvm::WeakTrackingVH& vh : load_vhs) {
+            auto* li = llvm::dyn_cast_or_null<llvm::LoadInst>(static_cast<llvm::Value*>(vh));
+            if (!li) continue;
+            auto pdit = prev_user_dem.find(li);
+            if (pdit == prev_user_dem.end()) continue;
+            const uint64_t user_dem = compute_demanded_bits_by_users(li);
+            if (pdit->second != user_dem) {
+              unfolded_tables.erase(li);
+              unfolded_known_bits.erase(li);
+              prev_user_dem.erase(pdit);
+              dirty_loads.insert(li);
+            }
+          }
+          for (const auto& kv : unfolded_known_bits) {
+            tracker.set_known_bits_initial(kv.first, kv.second);
+          }
+        }
+
+        llvm::DenseMap<const llvm::Value*, CachedFiniteTarget> finite_target_cache;
+        uint32_t rewrite_epoch = 0;
+        llvm::SmallPtrSet<const llvm::LoadInst*, 32> visited_this_round;
+
+        auto mark_forward_dirty_on_rewrite = [&](const llvm::Value* root_val) {
+          if (next_all_dirty || !root_val) return;
+          llvm::SmallVector<const llvm::Value*, 32> wl;
+          llvm::SmallPtrSet<const llvm::Value*, 32> seen;
+          seen.insert(root_val);
+          wl.push_back(root_val);
+          while (!wl.empty()) {
+            const llvm::Value* cur = wl.pop_back_val();
+            if (const auto* li = llvm::dyn_cast<llvm::LoadInst>(cur)) {
+              next_dirty_loads.insert(li);
+            }
+            for (const llvm::User* u : cur->users()) {
+              const auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
+              if (!ui) continue;
+              if (llvm::isa<llvm::BranchInst>(ui) || llvm::isa<llvm::SwitchInst>(ui) ||
+                  llvm::isa<llvm::StoreInst>(ui)) {
+                next_all_dirty = true;
+                return;
+              }
+              if (seen.insert(ui).second) {
+                wl.push_back(ui);
+              }
+            }
+          }
+        };
+
+        auto mark_downstream_loads_dirty = [&](const llvm::LoadInst* src_li) {
+          if (next_all_dirty || !src_li) return;
+          llvm::SmallVector<const llvm::Value*, 32> wl;
+          llvm::SmallPtrSet<const llvm::Value*, 32> seen;
+          seen.insert(src_li);
+          wl.push_back(src_li);
+          while (!wl.empty()) {
+            const llvm::Value* cur = wl.pop_back_val();
+            if (cur != src_li) {
+              if (const auto* dli = llvm::dyn_cast<llvm::LoadInst>(cur)) {
+                if (round > 0 || visited_this_round.contains(dli)) {
+                  next_dirty_loads.insert(dli);
+                }
+              }
+            }
+            for (const llvm::User* u : cur->users()) {
+              const auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
+              if (ui && seen.insert(ui).second) {
+                wl.push_back(ui);
+              }
+            }
+          }
+        };
 
         // Analyze `root` as a single bounded LUT cone using hierarchical cut-based synthesis:
         // 1. `CutMode::Shallow`: cut both unfolded inner LUT loads and multi-operand/select leaves
@@ -2119,18 +2422,20 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
           bool took_unfolded_load_cut = false;
           bool took_multivar_cut = false;
           bool took_hi_slice_cut = false;
-          auto tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
-                                      CutMode::Shallow, /*expand_hi_slices=*/false, &took_unfolded_load_cut,
-                                      &took_multivar_cut, &took_hi_slice_cut, &unfolded_tables);
+          auto tbl = analyze_lut_cone(root, arch, *overlay, target_writes, const_overlay_writes, dl, dt, tracker,
+                                      frozen_cache, finite_target_cache, rewrite_epoch, max_combos, CutMode::Shallow,
+                                      /*expand_hi_slices=*/false, &took_unfolded_load_cut, &took_multivar_cut,
+                                      &took_hi_slice_cut, &unfolded_tables);
           if (tbl) {
             if (llvm::Value* rep = synthesize_lut(*tbl, B, dt, frozen_cache, dem_mask)) {
               return rep;
             }
           }
           if (took_unfolded_load_cut) {
-            auto mid_tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache,
-                                            max_combos, CutMode::ThroughUnfoldedLoads, /*expand_hi_slices=*/false,
-                                            nullptr, &took_multivar_cut, &took_hi_slice_cut, &unfolded_tables);
+            auto mid_tbl = analyze_lut_cone(root, arch, *overlay, target_writes, const_overlay_writes, dl, dt, tracker,
+                                            frozen_cache, finite_target_cache, rewrite_epoch, max_combos,
+                                            CutMode::ThroughUnfoldedLoads, /*expand_hi_slices=*/false, nullptr,
+                                            &took_multivar_cut, &took_hi_slice_cut, &unfolded_tables);
             if (mid_tbl) {
               if (llvm::Value* rep = synthesize_lut(*mid_tbl, B, dt, frozen_cache, dem_mask)) {
                 return rep;
@@ -2139,9 +2444,10 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
             }
           }
           if (took_multivar_cut) {
-            auto deep_tbl = analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache,
-                                             max_combos, CutMode::Deep, /*expand_hi_slices=*/false, nullptr, nullptr,
-                                             &took_hi_slice_cut, &unfolded_tables);
+            auto deep_tbl =
+                analyze_lut_cone(root, arch, *overlay, target_writes, const_overlay_writes, dl, dt, tracker,
+                                 frozen_cache, finite_target_cache, rewrite_epoch, max_combos, CutMode::Deep,
+                                 /*expand_hi_slices=*/false, nullptr, nullptr, &took_hi_slice_cut, &unfolded_tables);
             if (deep_tbl) {
               if (llvm::Value* rep = synthesize_lut(*deep_tbl, B, dt, frozen_cache, dem_mask)) {
                 return rep;
@@ -2150,9 +2456,9 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
             }
           }
           if (!tbl && took_hi_slice_cut) {
-            auto hi_tbl =
-                analyze_lut_cone(root, arch, *overlay, target_writes, dl, dt, tracker, frozen_cache, max_combos,
-                                 CutMode::Deep, /*expand_hi_slices=*/true, nullptr, nullptr, nullptr, &unfolded_tables);
+            auto hi_tbl = analyze_lut_cone(root, arch, *overlay, target_writes, const_overlay_writes, dl, dt, tracker,
+                                           frozen_cache, finite_target_cache, rewrite_epoch, max_combos, CutMode::Deep,
+                                           /*expand_hi_slices=*/true, nullptr, nullptr, nullptr, &unfolded_tables);
             if (hi_tbl) {
               if (llvm::Value* rep = synthesize_lut(*hi_tbl, B, dt, frozen_cache, dem_mask)) {
                 return rep;
@@ -2166,6 +2472,9 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
 
         auto replace_and_drop_freezes = [&](llvm::Instruction* orig, llvm::Value* rep,
                                             llvm::SmallVectorImpl<llvm::WeakTrackingVH>& dead) {
+          mark_forward_dirty_on_rewrite(orig);
+          finite_target_cache.erase(orig);
+          ++rewrite_epoch;
           frozen_cache.frozen.erase(orig);
           frozen_cache.known_defined.erase(orig);
           frozen_cache.known_defined.insert(rep);
@@ -2176,11 +2485,20 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
             if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(u)) redundant_freezes.push_back(fr);
           }
           for (llvm::FreezeInst* fr : redundant_freezes) {
+            mark_forward_dirty_on_rewrite(fr);
+            finite_target_cache.erase(fr);
+            ++rewrite_epoch;
             frozen_cache.known_defined.erase(fr);
             tracker.invalidate_users(fr);
             fr->replaceAllUsesWith(rep);
             dead.push_back(fr);
           }
+        };
+
+        auto on_known_bit_replace = [&](llvm::Instruction* cur) {
+          mark_forward_dirty_on_rewrite(cur);
+          finite_target_cache.erase(cur);
+          ++rewrite_epoch;
         };
 
         llvm::SmallVector<llvm::WeakTrackingVH, 32> erased;
@@ -2190,6 +2508,14 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
         for (llvm::WeakTrackingVH& vh : load_vhs) {
           auto* li = llvm::dyn_cast_or_null<llvm::LoadInst>(static_cast<llvm::Value*>(vh));
           if (!li || li->use_empty()) continue;
+          visited_this_round.insert(li);
+          const bool skip_analysis = !all_loads_dirty && !dirty_loads.contains(li) && prev_user_dem.contains(li);
+          if (skip_analysis) {
+            if (unfolded_known_bits.contains(li)) {
+              round_folded += fold_const_known_bit_users(li, tracker, erased, on_known_bit_replace);
+            }
+            continue;
+          }
           const uint64_t user_dem = compute_demanded_bits_by_users(li);
           llvm::IRBuilder<> B(li);
           std::optional<LutTable> best_tbl;
@@ -2198,16 +2524,29 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
             rep = try_synthesize_state_chain(*best_tbl, unfolded_tables, B, dt, frozen_cache, user_dem);
           }
           if (!rep) {
+            prev_user_dem[li] = user_dem;
             if (best_tbl) {
               const lut::LutKnownBits kb = lut::analyze_known_bits(best_tbl->values, best_tbl->out_bits);
               if (kb.known_zero != 0 || kb.known_one != 0) {
+                unfolded_known_bits[li] = kb;
                 tracker.set_known_bits(li, kb);
-                round_folded += fold_const_known_bit_users(li, tracker, erased);
+                round_folded += fold_const_known_bit_users(li, tracker, erased, on_known_bit_replace);
+              } else {
+                unfolded_known_bits.erase(li);
+                tracker.erase_known_bits(li);
               }
-              unfolded_tables.try_emplace(li, std::move(*best_tbl));
+              unfolded_tables.insert_or_assign(li, std::move(*best_tbl));
+              mark_downstream_loads_dirty(li);
+            } else {
+              unfolded_tables.erase(li);
+              unfolded_known_bits.erase(li);
+              tracker.erase_known_bits(li);
             }
             continue;
           }
+          unfolded_tables.erase(li);
+          unfolded_known_bits.erase(li);
+          prev_user_dem.erase(li);
           tracker.erase_known_bits(li);
           replace_and_drop_freezes(li, rep, erased);
           erased.push_back(li);
@@ -2269,10 +2608,12 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
 
             replace_and_drop_freezes(ic, rep, erased);
             erased.push_back(ic);
+            ++cmp_folded;
             ++round_folded;
           }
         }
 
+        finite_target_cache.clear();
         for (llvm::WeakTrackingVH& vh : erased) {
           if (auto* li = llvm::dyn_cast_or_null<llvm::Instruction>(static_cast<llvm::Value*>(vh))) {
             llvm::RecursivelyDeleteTriviallyDeadInstructions(li);
@@ -2281,16 +2622,26 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
       }
 
       // Reset `tracker` after load/bitwise rewrites so lane & comparison fusion see synthesized ops cleanly.
-      round_folded += fuse_bit_parallel_ops(F, dt, frozen_cache);
+      uint32_t fusion_folded = fuse_bit_parallel_ops(F, dt, frozen_cache);
       tracker.clear();
-      round_folded += fuse_digit_lanes(F, dt, tracker, frozen_cache);
+      fusion_folded += fuse_digit_lanes(F, dt, tracker, frozen_cache);
       tracker.clear();
-      round_folded += collapse_slice_reductions(F, dt, tracker, frozen_cache);
+      fusion_folded += collapse_slice_reductions(F, dt, tracker, frozen_cache);
       tracker.clear();
-      round_folded += fuse_digit_equalities(F, dt, tracker, frozen_cache);
+      fusion_folded += fuse_digit_equalities(F, dt, tracker, frozen_cache);
+      round_folded += fusion_folded;
 
       total_folded += round_folded;
       if (round_folded == 0) break;
+      if (overlay) {
+        if (cmp_folded > 0 || fusion_folded > 0 || next_all_dirty) {
+          all_loads_dirty = true;
+          dirty_loads.clear();
+        } else {
+          all_loads_dirty = false;
+          dirty_loads = std::move(next_dirty_loads);
+        }
+      }
     }
   }
 

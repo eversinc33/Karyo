@@ -13,6 +13,9 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
+#include <utility>
+#include <vector>
 
 namespace karyo::passes::fold_luts_detail {
 
@@ -61,32 +64,45 @@ class BitOriginTracker {
 
   void clear() {
     memo_.clear();
+    pool_.clear();
+    free_slots_.clear();
     known_defined_.clear();
     known_bits_.clear();
   }
   void invalidate_users(const llvm::Value* root);
+  void invalidate_known_bits_users(const llvm::Value* v);
   void set_known_bits(const llvm::Value* v, const lut::LutKnownBits& kb) {
     known_bits_[v] = kb;
-    invalidate_users(v);
+    invalidate_known_bits_users(v);
   }
+  void set_known_bits_initial(const llvm::Value* v, const lut::LutKnownBits& kb) { known_bits_[v] = kb; }
   void erase_known_bits(const llvm::Value* v) {
     if (known_bits_.erase(v)) {
-      invalidate_users(v);
+      invalidate_known_bits_users(v);
     }
   }
 
-  BitVector64 of(const llvm::Value* v, unsigned depth = 0, bool* hit_limit = nullptr);
+  // Returned reference may alias internal scratch storage and is invalidated by the next `of()` call.
+  const BitVector64& of(const llvm::Value* v, unsigned depth = 0, bool* hit_limit = nullptr);
 
  private:
-  BitVector64 opaque(const llvm::Value* v) const;
-  BitVector64 compute(const llvm::Value* v, unsigned depth, bool& child_limited);
+  uint32_t alloc_slot();
+  void erase_memo(const llvm::Value* v);
+  const BitVector64& of_impl(const llvm::Value* v, unsigned depth, bool* hit_limit, BitVector64& scratch);
+  void fill_opaque(const llvm::Value* v, BitVector64& out) const;
+  void compute_into(const llvm::Value* v, unsigned depth, bool& child_limited, BitVector64& out);
 
   const llvm::DataLayout* dl_ = nullptr;
   const FreezeCache* frozen_cache_ = nullptr;
-  llvm::DenseMap<const llvm::Value*, BitVector64> memo_;
+  llvm::DenseMap<const llvm::Value*, uint32_t> memo_;
+  std::deque<BitVector64> pool_;
+  std::vector<uint32_t> free_slots_;
+  BitVector64 last_scratch_{};
   llvm::DenseMap<const llvm::Value*, lut::LutKnownBits> known_bits_;
   llvm::SmallPtrSet<const llvm::Value*, 32> visiting_;
   llvm::SmallPtrSet<const llvm::Value*, 32> known_defined_;
+  llvm::DenseMap<const llvm::Value*, uint8_t> inv_best_hops_;
+  llvm::SmallVector<std::pair<const llvm::Value*, uint8_t>, 64> inv_work_;
 };
 
 /// Multi-digit & bit-parallel fusion sub-passes (implemented in `fold_luts_fusion.cpp`).

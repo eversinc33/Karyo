@@ -8,6 +8,9 @@
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/InstrTypes.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Operator.h>
+#include <llvm/Support/Casting.h>
 #include <llvm/Support/KnownBits.h>
 
 #include <cstdint>
@@ -59,6 +62,244 @@ std::optional<llvm::APInt> eval_cast_inst(const llvm::CastInst& ci, const llvm::
 
 /// Evaluates an integer comparison predicate on equal-width `APInt` operands.
 bool eval_icmp_op(llvm::CmpInst::Predicate pred, const llvm::APInt& a, const llvm::APInt& b);
+
+/// Returns a bitmask with the low `bw` bits set (0 for `bw == 0`, all-ones for `bw >= 64`).
+inline constexpr uint64_t low_mask_u64(unsigned bw) {
+  if (bw == 0) return 0;
+  if (bw >= 64) return ~uint64_t{0};
+  return (uint64_t{1} << bw) - 1;
+}
+
+/// Sign-extends `v` from `bw` bits (1..64) to 64 bits without signed-shift UB.
+inline constexpr uint64_t sext_u64(uint64_t v, unsigned bw) {
+  if (bw == 0) return 0;
+  if (bw >= 64) return v;
+  const uint64_t mask = low_mask_u64(bw);
+  const uint64_t masked = v & mask;
+  const uint64_t sign = uint64_t{1} << (bw - 1);
+  return (masked & sign) ? (masked | ~mask) : masked;
+}
+
+/// Compact bitmask of LLVM poison-generating operator flags for fast `<= 64`-bit evaluation.
+enum EvalFlags : uint8_t {
+  kEvalNone = 0,
+  kEvalNuw = 1,
+  kEvalNsw = 2,
+  kEvalExact = 4,
+  kEvalDisjoint = 8,
+  kEvalNNeg = 16,
+};
+
+/// Extracts `EvalFlags` from a `BinaryOperator` (or other `Instruction`) once outside hot loops.
+inline uint8_t extract_binop_flags(const llvm::Instruction* I) {
+  if (!I) return kEvalNone;
+  uint8_t flags = kEvalNone;
+  if (const auto* ob = llvm::dyn_cast<llvm::OverflowingBinaryOperator>(I)) {
+    if (ob->hasNoUnsignedWrap()) flags |= kEvalNuw;
+    if (ob->hasNoSignedWrap()) flags |= kEvalNsw;
+  }
+  if (const auto* peo = llvm::dyn_cast<llvm::PossiblyExactOperator>(I); peo && peo->isExact()) {
+    flags |= kEvalExact;
+  }
+  if (const auto* pdo = llvm::dyn_cast<llvm::PossiblyDisjointInst>(I); pdo && pdo->isDisjoint()) {
+    flags |= kEvalDisjoint;
+  }
+  return flags;
+}
+
+/// Extracts `EvalFlags` from a `CastInst` once outside hot loops.
+inline uint8_t extract_cast_flags(const llvm::Instruction* I) {
+  if (!I) return kEvalNone;
+  uint8_t flags = kEvalNone;
+  if (const auto* nni = llvm::dyn_cast<llvm::PossiblyNonNegInst>(I); nni && nni->hasNonNeg()) {
+    flags |= kEvalNNeg;
+  }
+  if (const auto* trunc = llvm::dyn_cast<llvm::TruncInst>(I)) {
+    if (trunc->hasNoUnsignedWrap()) flags |= kEvalNuw;
+    if (trunc->hasNoSignedWrap()) flags |= kEvalNsw;
+  }
+  return flags;
+}
+
+/// Fast `<= 64`-bit concrete binary evaluator with exact poison/UB parity with `eval_binary_inst`.
+inline std::optional<uint64_t> eval_binary_u64(unsigned opc, uint8_t flags, unsigned bw, uint64_t a, uint64_t b,
+                                               bool* saw_overshift = nullptr) {
+  if (bw == 0 || bw > 64) return std::nullopt;
+  const uint64_t mask = low_mask_u64(bw);
+  const uint64_t sign = uint64_t{1} << (bw - 1);
+  a &= mask;
+  b &= mask;
+
+  switch (opc) {
+    case llvm::Instruction::Add: {
+      if ((flags & kEvalNuw) && a > mask - b) return std::nullopt;
+      const uint64_t res = (a + b) & mask;
+      if ((flags & kEvalNsw) && (((~(a ^ b)) & (a ^ res) & sign) != 0)) return std::nullopt;
+      return res;
+    }
+    case llvm::Instruction::Sub: {
+      if ((flags & kEvalNuw) && a < b) return std::nullopt;
+      const uint64_t res = (a - b) & mask;
+      if ((flags & kEvalNsw) && (((a ^ b) & (a ^ res) & sign) != 0)) return std::nullopt;
+      return res;
+    }
+    case llvm::Instruction::Mul: {
+      const __uint128_t uprod = static_cast<__uint128_t>(a) * static_cast<__uint128_t>(b);
+      if ((flags & kEvalNuw) && uprod > mask) return std::nullopt;
+      if (flags & kEvalNsw) {
+        const __int128_t sa = static_cast<int64_t>(sext_u64(a, bw));
+        const __int128_t sb = static_cast<int64_t>(sext_u64(b, bw));
+        const __int128_t sprod = sa * sb;
+        const __int128_t smin = -(static_cast<__int128_t>(1) << (bw - 1));
+        const __int128_t smax = (static_cast<__int128_t>(1) << (bw - 1)) - 1;
+        if (sprod < smin || sprod > smax) return std::nullopt;
+      }
+      return static_cast<uint64_t>(uprod) & mask;
+    }
+    case llvm::Instruction::UDiv:
+      if (b == 0) return std::nullopt;
+      if ((flags & kEvalExact) && (a % b) != 0) return std::nullopt;
+      return a / b;
+    case llvm::Instruction::SDiv: {
+      if (b == 0 || (a == sign && b == mask)) return std::nullopt;
+      const int64_t sa = static_cast<int64_t>(sext_u64(a, bw));
+      const int64_t sb = static_cast<int64_t>(sext_u64(b, bw));
+      if ((flags & kEvalExact) && (sa % sb) != 0) return std::nullopt;
+      return static_cast<uint64_t>(sa / sb) & mask;
+    }
+    case llvm::Instruction::URem:
+      if (b == 0) return std::nullopt;
+      return a % b;
+    case llvm::Instruction::SRem: {
+      if (b == 0 || (a == sign && b == mask)) return std::nullopt;
+      const int64_t sa = static_cast<int64_t>(sext_u64(a, bw));
+      const int64_t sb = static_cast<int64_t>(sext_u64(b, bw));
+      return static_cast<uint64_t>(sa % sb) & mask;
+    }
+    case llvm::Instruction::And:
+      return a & b;
+    case llvm::Instruction::Or:
+      if ((flags & kEvalDisjoint) && (a & b) != 0) return std::nullopt;
+      return a | b;
+    case llvm::Instruction::Xor:
+      return a ^ b;
+    case llvm::Instruction::Shl: {
+      if (b >= bw) {
+        if (saw_overshift) *saw_overshift = true;
+        return std::nullopt;
+      }
+      const uint64_t res = (a << b) & mask;
+      if ((flags & kEvalNuw) && ((res >> b) != a)) return std::nullopt;
+      if (flags & kEvalNsw) {
+        const int64_t sres = static_cast<int64_t>(sext_u64(res, bw));
+        if ((static_cast<uint64_t>(sres >> b) & mask) != a) return std::nullopt;
+      }
+      return res;
+    }
+    case llvm::Instruction::LShr:
+      if (b >= bw) {
+        if (saw_overshift) *saw_overshift = true;
+        return std::nullopt;
+      }
+      if ((flags & kEvalExact) && (a & low_mask_u64(b)) != 0) return std::nullopt;
+      return a >> b;
+    case llvm::Instruction::AShr: {
+      if (b >= bw) {
+        if (saw_overshift) *saw_overshift = true;
+        return std::nullopt;
+      }
+      if ((flags & kEvalExact) && (a & low_mask_u64(b)) != 0) return std::nullopt;
+      if (b == 0) return a;
+      const int64_t sa = static_cast<int64_t>(sext_u64(a, bw));
+      return static_cast<uint64_t>(sa >> b) & mask;
+    }
+    default:
+      return std::nullopt;
+  }
+}
+
+/// Fast `<= 64`-bit concrete cast evaluator with exact poison parity with `eval_cast_inst`.
+inline std::optional<uint64_t> eval_cast_u64(unsigned opc, uint8_t flags, unsigned src_bw, unsigned dst_bw,
+                                             uint64_t src) {
+  if (src_bw == 0 || src_bw > 64 || dst_bw == 0 || dst_bw > 64) return std::nullopt;
+  const uint64_t src_mask = low_mask_u64(src_bw);
+  const uint64_t dst_mask = low_mask_u64(dst_bw);
+  src &= src_mask;
+  if (flags & kEvalNNeg) {
+    const uint64_t src_sign = uint64_t{1} << (src_bw - 1);
+    if ((src & src_sign) != 0) return std::nullopt;
+  }
+  switch (opc) {
+    case llvm::Instruction::ZExt:
+      if (dst_bw < src_bw) return std::nullopt;
+      return src;
+    case llvm::Instruction::SExt:
+      if (dst_bw < src_bw) return std::nullopt;
+      return sext_u64(src, src_bw) & dst_mask;
+    case llvm::Instruction::Trunc: {
+      if (dst_bw > src_bw) return std::nullopt;
+      const uint64_t res = src & dst_mask;
+      if ((flags & kEvalNuw) && res != src) return std::nullopt;
+      if ((flags & kEvalNsw) && (sext_u64(res, dst_bw) & src_mask) != src) return std::nullopt;
+      return res;
+    }
+    case llvm::Instruction::PtrToInt:
+    case llvm::Instruction::IntToPtr:
+      return src & dst_mask;
+    case llvm::Instruction::BitCast:
+      if (dst_bw != src_bw) return std::nullopt;
+      return src;
+    default:
+      return std::nullopt;
+  }
+}
+
+/// Fast `<= 64`-bit integer comparison evaluator on operands of bitwidth `bw`.
+inline bool eval_icmp_u64(llvm::CmpInst::Predicate pred, unsigned bw, uint64_t a, uint64_t b) {
+  if (bw == 0 || bw > 64) return false;
+  const uint64_t mask = low_mask_u64(bw);
+  a &= mask;
+  b &= mask;
+  switch (pred) {
+    case llvm::ICmpInst::ICMP_EQ:
+      return a == b;
+    case llvm::ICmpInst::ICMP_NE:
+      return a != b;
+    case llvm::ICmpInst::ICMP_UGT:
+      return a > b;
+    case llvm::ICmpInst::ICMP_UGE:
+      return a >= b;
+    case llvm::ICmpInst::ICMP_ULT:
+      return a < b;
+    case llvm::ICmpInst::ICMP_ULE:
+      return a <= b;
+    case llvm::ICmpInst::ICMP_SGT:
+      return static_cast<int64_t>(sext_u64(a, bw)) > static_cast<int64_t>(sext_u64(b, bw));
+    case llvm::ICmpInst::ICMP_SGE:
+      return static_cast<int64_t>(sext_u64(a, bw)) >= static_cast<int64_t>(sext_u64(b, bw));
+    case llvm::ICmpInst::ICMP_SLT:
+      return static_cast<int64_t>(sext_u64(a, bw)) < static_cast<int64_t>(sext_u64(b, bw));
+    case llvm::ICmpInst::ICMP_SLE:
+      return static_cast<int64_t>(sext_u64(a, bw)) <= static_cast<int64_t>(sext_u64(b, bw));
+    default:
+      return false;
+  }
+}
+
+/// Fast `<= 64`-bit funnel-shift (`fshl` / `fshr`) evaluator.
+inline uint64_t eval_fsh_u64(bool is_fshl, unsigned bw, uint64_t a, uint64_t b, uint64_t c) {
+  if (bw == 0 || bw > 64) return 0;
+  const uint64_t mask = low_mask_u64(bw);
+  a &= mask;
+  b &= mask;
+  c &= mask;
+  const uint64_t amt = c % bw;
+  if (amt == 0) return is_fshl ? a : b;
+  if (is_fshl) {
+    return ((a << amt) | (b >> (bw - amt))) & mask;
+  }
+  return ((a << (bw - amt)) | (b >> amt)) & mask;
+}
 
 /// Evaluates abstract `KnownBits` for an integer `BinaryOperator` on equal-width operands, setting
 /// `out_may_be_poison = true` whenever poison flags (`nuw`, `nsw`, `exact`, `disjoint`) or

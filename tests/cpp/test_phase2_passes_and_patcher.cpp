@@ -23,6 +23,7 @@
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
@@ -8275,5 +8276,504 @@ entry:
     auto lm = karyo::LiftedModule::from_ir(ir_unmarked, karyo::Arch::X86_64, 0x140001000ULL);
     ASSERT_NE(lm, nullptr);
     EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov), 0u) << lm->to_ir_string();
+  }
+}
+
+TEST(Phase2PassesTest, IrSemanticsU64FastPathMatchesAPIntSemantics) {
+  const std::string ir = R"(
+declare i1 @llvm.fshl.i1(i1, i1, i1)
+declare i1 @llvm.fshr.i1(i1, i1, i1)
+declare i8 @llvm.fshl.i8(i8, i8, i8)
+declare i8 @llvm.fshr.i8(i8, i8, i8)
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+declare i32 @llvm.fshr.i32(i32, i32, i32)
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+declare i64 @llvm.fshr.i64(i64, i64, i64)
+
+define void @ops_1(i1 %a, i1 %b, i1 %c) {
+  %add = add i1 %a, %b
+  %add_nuw = add nuw i1 %a, %b
+  %add_nsw = add nsw i1 %a, %b
+  %sub = sub i1 %a, %b
+  %sub_nuw = sub nuw i1 %a, %b
+  %sub_nsw = sub nsw i1 %a, %b
+  %mul = mul i1 %a, %b
+  %mul_nuw = mul nuw i1 %a, %b
+  %mul_nsw = mul nsw i1 %a, %b
+  %udiv = udiv i1 %a, %b
+  %udiv_ex = udiv exact i1 %a, %b
+  %sdiv = sdiv i1 %a, %b
+  %sdiv_ex = sdiv exact i1 %a, %b
+  %urem = urem i1 %a, %b
+  %srem = srem i1 %a, %b
+  %and_v = and i1 %a, %b
+  %or_v = or i1 %a, %b
+  %or_disj = or disjoint i1 %a, %b
+  %xor_v = xor i1 %a, %b
+  %shl_v = shl i1 %a, %b
+  %shl_nuw = shl nuw i1 %a, %b
+  %shl_nsw = shl nsw i1 %a, %b
+  %lshr_v = lshr i1 %a, %b
+  %lshr_ex = lshr exact i1 %a, %b
+  %ashr_v = ashr i1 %a, %b
+  %ashr_ex = ashr exact i1 %a, %b
+  %z1_8 = zext i1 %a to i8
+  %z1_8_nn = zext nneg i1 %a to i8
+  %s1_8 = sext i1 %a to i8
+  %bc1 = bitcast i1 %a to i1
+  %fshl1 = call i1 @llvm.fshl.i1(i1 %a, i1 %b, i1 %c)
+  %fshr1 = call i1 @llvm.fshr.i1(i1 %a, i1 %b, i1 %c)
+  ret void
+}
+
+define void @ops_8(i8 %a, i8 %b, i8 %c) {
+  %add = add i8 %a, %b
+  %add_nuw = add nuw i8 %a, %b
+  %add_nsw = add nsw i8 %a, %b
+  %sub = sub i8 %a, %b
+  %sub_nuw = sub nuw i8 %a, %b
+  %sub_nsw = sub nsw i8 %a, %b
+  %mul = mul i8 %a, %b
+  %mul_nuw = mul nuw i8 %a, %b
+  %mul_nsw = mul nsw i8 %a, %b
+  %udiv = udiv i8 %a, %b
+  %udiv_ex = udiv exact i8 %a, %b
+  %sdiv = sdiv i8 %a, %b
+  %sdiv_ex = sdiv exact i8 %a, %b
+  %urem = urem i8 %a, %b
+  %srem = srem i8 %a, %b
+  %and_v = and i8 %a, %b
+  %or_v = or i8 %a, %b
+  %or_disj = or disjoint i8 %a, %b
+  %xor_v = xor i8 %a, %b
+  %shl_v = shl i8 %a, %b
+  %shl_nuw = shl nuw i8 %a, %b
+  %shl_nsw = shl nsw i8 %a, %b
+  %lshr_v = lshr i8 %a, %b
+  %lshr_ex = lshr exact i8 %a, %b
+  %ashr_v = ashr i8 %a, %b
+  %ashr_ex = ashr exact i8 %a, %b
+  %z8_32 = zext i8 %a to i32
+  %z8_32_nn = zext nneg i8 %a to i32
+  %s8_32 = sext i8 %a to i32
+  %t8_1 = trunc i8 %a to i1
+  %t8_1_nuw = trunc nuw i8 %a to i1
+  %t8_1_nsw = trunc nsw i8 %a to i1
+  %fshl8 = call i8 @llvm.fshl.i8(i8 %a, i8 %b, i8 %c)
+  %fshr8 = call i8 @llvm.fshr.i8(i8 %a, i8 %b, i8 %c)
+  ret void
+}
+
+define void @ops_32(i32 %a, i32 %b, i32 %c) {
+  %add = add i32 %a, %b
+  %add_nuw = add nuw i32 %a, %b
+  %add_nsw = add nsw i32 %a, %b
+  %sub = sub i32 %a, %b
+  %sub_nuw = sub nuw i32 %a, %b
+  %sub_nsw = sub nsw i32 %a, %b
+  %mul = mul i32 %a, %b
+  %mul_nuw = mul nuw i32 %a, %b
+  %mul_nsw = mul nsw i32 %a, %b
+  %udiv = udiv i32 %a, %b
+  %udiv_ex = udiv exact i32 %a, %b
+  %sdiv = sdiv i32 %a, %b
+  %sdiv_ex = sdiv exact i32 %a, %b
+  %urem = urem i32 %a, %b
+  %srem = srem i32 %a, %b
+  %and_v = and i32 %a, %b
+  %or_v = or i32 %a, %b
+  %or_disj = or disjoint i32 %a, %b
+  %xor_v = xor i32 %a, %b
+  %shl_v = shl i32 %a, %b
+  %shl_nuw = shl nuw i32 %a, %b
+  %shl_nsw = shl nsw i32 %a, %b
+  %lshr_v = lshr i32 %a, %b
+  %lshr_ex = lshr exact i32 %a, %b
+  %ashr_v = ashr i32 %a, %b
+  %ashr_ex = ashr exact i32 %a, %b
+  %z32_64 = zext i32 %a to i64
+  %z32_64_nn = zext nneg i32 %a to i64
+  %s32_64 = sext i32 %a to i64
+  %t32_8 = trunc i32 %a to i8
+  %t32_8_nuw = trunc nuw i32 %a to i8
+  %t32_8_nsw = trunc nsw i32 %a to i8
+  %fshl32 = call i32 @llvm.fshl.i32(i32 %a, i32 %b, i32 %c)
+  %fshr32 = call i32 @llvm.fshr.i32(i32 %a, i32 %b, i32 %c)
+  ret void
+}
+
+define void @ops_64(i64 %a, i64 %b, i64 %c) {
+  %add = add i64 %a, %b
+  %add_nuw = add nuw i64 %a, %b
+  %add_nsw = add nsw i64 %a, %b
+  %sub = sub i64 %a, %b
+  %sub_nuw = sub nuw i64 %a, %b
+  %sub_nsw = sub nsw i64 %a, %b
+  %mul = mul i64 %a, %b
+  %mul_nuw = mul nuw i64 %a, %b
+  %mul_nsw = mul nsw i64 %a, %b
+  %udiv = udiv i64 %a, %b
+  %udiv_ex = udiv exact i64 %a, %b
+  %sdiv = sdiv i64 %a, %b
+  %sdiv_ex = sdiv exact i64 %a, %b
+  %urem = urem i64 %a, %b
+  %srem = srem i64 %a, %b
+  %and_v = and i64 %a, %b
+  %or_v = or i64 %a, %b
+  %or_disj = or disjoint i64 %a, %b
+  %xor_v = xor i64 %a, %b
+  %shl_v = shl i64 %a, %b
+  %shl_nuw = shl nuw i64 %a, %b
+  %shl_nsw = shl nsw i64 %a, %b
+  %lshr_v = lshr i64 %a, %b
+  %lshr_ex = lshr exact i64 %a, %b
+  %ashr_v = ashr i64 %a, %b
+  %ashr_ex = ashr exact i64 %a, %b
+  %bc64 = bitcast i64 %a to i64
+  %t64_32 = trunc i64 %a to i32
+  %t64_32_nuw = trunc nuw i64 %a to i32
+  %t64_32_nsw = trunc nsw i64 %a to i32
+  %fshl64 = call i64 @llvm.fshl.i64(i64 %a, i64 %b, i64 %c)
+  %fshr64 = call i64 @llvm.fshr.i64(i64 %a, i64 %b, i64 %c)
+  ret void
+}
+)";
+  auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm, nullptr);
+
+  struct WidthSamples {
+    const char* fn_name;
+    unsigned bw;
+    std::vector<uint64_t> vals;
+  };
+  const std::vector<WidthSamples> suites = {
+      {"ops_1", 1, {0, 1}},
+      {"ops_8", 8, {0, 1, 2, 3, 4, 7, 8, 9, 0x7E, 0x7F, 0x80, 0x81, 0xFE, 0xFF}},
+      {"ops_32", 32, {0, 1, 2, 3, 7, 31, 32, 33, 0x7FFFFFFFU, 0x80000000U, 0x80000001U, 0xFFFFFFFEU, 0xFFFFFFFFU}},
+      {"ops_64",
+       64,
+       {0, 1, 2, 3, 7, 63, 64, 65, 0x7FFFFFFFFFFFFFFFULL, 0x8000000000000000ULL, 0x8000000000000001ULL,
+        0xFFFFFFFFFFFFFFFEULL, 0xFFFFFFFFFFFFFFFFULL}},
+  };
+
+  const llvm::CmpInst::Predicate preds[] = {
+      llvm::ICmpInst::ICMP_EQ,  llvm::ICmpInst::ICMP_NE,  llvm::ICmpInst::ICMP_UGT, llvm::ICmpInst::ICMP_UGE,
+      llvm::ICmpInst::ICMP_ULT, llvm::ICmpInst::ICMP_ULE, llvm::ICmpInst::ICMP_SGT, llvm::ICmpInst::ICMP_SGE,
+      llvm::ICmpInst::ICMP_SLT, llvm::ICmpInst::ICMP_SLE,
+  };
+
+  for (const auto& suite : suites) {
+    llvm::Function* fn = lm->module().getFunction(suite.fn_name);
+    ASSERT_NE(fn, nullptr);
+    for (const llvm::Instruction& I : fn->getEntryBlock()) {
+      if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+        const uint8_t flags = karyo::ir::extract_binop_flags(bo);
+        for (uint64_t a : suite.vals) {
+          for (uint64_t b : suite.vals) {
+            bool ov_ref = false;
+            bool ov_fast = false;
+            auto ref = karyo::ir::eval_binary_inst(*bo, llvm::APInt(suite.bw, a), llvm::APInt(suite.bw, b), &ov_ref);
+            auto fast = karyo::ir::eval_binary_u64(bo->getOpcode(), flags, suite.bw, a, b, &ov_fast);
+            EXPECT_EQ(ov_fast, ov_ref) << suite.fn_name << " opc=" << bo->getOpcode() << " a=" << a << " b=" << b;
+            ASSERT_EQ(fast.has_value(), ref.has_value())
+                << suite.fn_name << " opc=" << bo->getOpcode() << " flags=" << int(flags) << " a=" << a << " b=" << b;
+            if (fast) {
+              EXPECT_EQ(*fast, ref->getZExtValue())
+                  << suite.fn_name << " opc=" << bo->getOpcode() << " a=" << a << " b=" << b;
+            }
+          }
+        }
+      } else if (const auto* ci = llvm::dyn_cast<llvm::CastInst>(&I)) {
+        const uint8_t flags = karyo::ir::extract_cast_flags(ci);
+        const unsigned dst_bw = ci->getType()->getIntegerBitWidth();
+        for (uint64_t a : suite.vals) {
+          auto ref = karyo::ir::eval_cast_inst(*ci, llvm::APInt(suite.bw, a), dst_bw);
+          auto fast = karyo::ir::eval_cast_u64(ci->getOpcode(), flags, suite.bw, dst_bw, a);
+          ASSERT_EQ(fast.has_value(), ref.has_value())
+              << suite.fn_name << " cast opc=" << ci->getOpcode() << " flags=" << int(flags) << " a=" << a;
+          if (fast) {
+            EXPECT_EQ(*fast, ref->getZExtValue()) << suite.fn_name << " cast opc=" << ci->getOpcode() << " a=" << a;
+          }
+        }
+      } else if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(&I)) {
+        const bool is_fshl = (ii->getIntrinsicID() == llvm::Intrinsic::fshl);
+        for (uint64_t a : suite.vals) {
+          for (uint64_t b : suite.vals) {
+            for (uint64_t c : suite.vals) {
+              llvm::APInt aa(suite.bw, a), ab(suite.bw, b), ac(suite.bw, c);
+              auto ref = karyo::ir::eval_scalar_intrinsic(*ii, aa, &ab, &ac);
+              ASSERT_TRUE(ref.has_value());
+              uint64_t fast = karyo::ir::eval_fsh_u64(is_fshl, suite.bw, a, b, c);
+              EXPECT_EQ(fast, ref->getZExtValue())
+                  << suite.fn_name << " fshl=" << is_fshl << " a=" << a << " b=" << b << " c=" << c;
+            }
+          }
+        }
+      }
+    }
+
+    for (auto pred : preds) {
+      for (uint64_t a : suite.vals) {
+        for (uint64_t b : suite.vals) {
+          const bool ref = karyo::ir::eval_icmp_op(pred, llvm::APInt(suite.bw, a), llvm::APInt(suite.bw, b));
+          const bool fast = karyo::ir::eval_icmp_u64(pred, suite.bw, a, b);
+          EXPECT_EQ(fast, ref) << "bw=" << suite.bw << " pred=" << int(pred) << " a=" << a << " b=" << b;
+        }
+      }
+    }
+  }
+}
+
+TEST(Phase2PassesTest, OverlayReadConstUintCachedAndConstantOverlap) {
+  karyo::OverlayMap ov;
+  ov.add_region(0x1000, {0x11, 0x22, 0x33, 0x44}, karyo::MemoryMutability::Constant, "c1");
+  ov.add_region(0x1004, {0x55, 0x66, 0x77, 0x88}, karyo::MemoryMutability::Constant, "c2");
+  ov.add_region(0x2000, {0xAA, 0xBB, 0xCC, 0xDD}, karyo::MemoryMutability::Mutable, "mut");
+  ov.add_region(0x3000, {0x01, 0x02, 0x03, 0x04}, karyo::MemoryMutability::Volatile, "vol");
+  ov.add_region(std::numeric_limits<uint64_t>::max() - 1, {0xDE, 0xAD}, karyo::MemoryMutability::Constant, "hi");
+
+  karyo::OverlayMap::ConstSpanCursor cursor;
+  // Single-span hit, miss to second span, and cross-span boundary read across c1/c2.
+  EXPECT_EQ(ov.read_const_uint_cached(0x1000, 4, cursor), std::optional<uint64_t>(0x44332211ULL));
+  EXPECT_EQ(ov.read_const_uint_cached(0x1000, 2, cursor), std::optional<uint64_t>(0x2211ULL));
+  EXPECT_EQ(ov.read_const_uint_cached(0x1004, 4, cursor), std::optional<uint64_t>(0x88776655ULL));
+  EXPECT_EQ(ov.read_const_uint_cached(0x1002, 4, cursor), std::optional<uint64_t>(0x66554433ULL));
+
+  // Non-constant regions must return nullopt without corrupting subsequent constant reads.
+  EXPECT_EQ(ov.read_const_uint_cached(0x2000, 4, cursor), std::nullopt);
+  EXPECT_EQ(ov.read_const_uint_cached(0x3000, 4, cursor), std::nullopt);
+  EXPECT_EQ(ov.read_const_uint_cached(0x1004, 2, cursor), std::optional<uint64_t>(0x6655ULL));
+
+  // UINT64_MAX boundary safety.
+  const uint64_t u64_max = std::numeric_limits<uint64_t>::max();
+  EXPECT_EQ(ov.read_const_uint_cached(u64_max - 1, 2, cursor), std::optional<uint64_t>(0xADDEULL));
+  EXPECT_EQ(ov.read_const_uint_cached(u64_max, 1, cursor), std::optional<uint64_t>(0xADULL));
+  EXPECT_EQ(ov.read_const_uint_cached(u64_max, 2, cursor), std::nullopt);
+
+  // Constant-overlap queries (including x86-32 wrap-around into [0x0, +4)).
+  EXPECT_FALSE(ov.has_any_constant_overlap(0x1000, 0, karyo::Arch::X86_64));
+  EXPECT_TRUE(ov.has_any_constant_overlap(0x0FF8, 12, karyo::Arch::X86_64));
+  EXPECT_FALSE(ov.has_any_constant_overlap(0x2000, 4, karyo::Arch::X86_64));
+  EXPECT_FALSE(ov.has_any_constant_overlap(0x3000, 4, karyo::Arch::X86_64));
+  EXPECT_TRUE(ov.has_any_constant_overlap(u64_max - 4, 16, karyo::Arch::X86_64));
+
+  karyo::OverlayMap ov32;
+  ov32.add_region(0x0, {0x01, 0x02, 0x03, 0x04}, karyo::MemoryMutability::Constant, "low_c");
+  ov32.add_region(0xFFFFFFFCULL, {0xAA, 0xBB, 0xCC, 0xDD}, karyo::MemoryMutability::Mutable, "hi_m");
+  EXPECT_TRUE(ov32.has_any_constant_overlap(0xFFFFFFFCULL, 8, karyo::Arch::X86));
+  EXPECT_FALSE(ov32.has_any_constant_overlap(0xFFFFFFFCULL, 4, karyo::Arch::X86));
+}
+
+TEST(Phase2PassesTest, FoldLutsDeepFreezeInvalidationConstOverlayWritesAndMultiRound) {
+  // 1. Deep 25-hop bit-movement chain ending in `freeze` after a foldable LUT load:
+  //    folding the LUT must soundly invalidate `known_defined_` across all 25 hops.
+  {
+    karyo::OverlayMap ov;
+    std::vector<uint8_t> tbl(16);
+    for (uint32_t i = 0; i < 16; ++i) {
+      tbl[i] = static_cast<uint8_t>((i ^ 5u) & 15u);
+    }
+    ov.add_region(0x140070000ULL, tbl, karyo::MemoryMutability::Constant, "lut16");
+
+    std::string body =
+        "  %idx = and i64 %x, 15\n"
+        "  %addr = add i64 5369167872, %idx\n"
+        "  %ptr = inttoptr i64 %addr to ptr addrspace(1)\n"
+        "  %ld = load i8, ptr addrspace(1) %ptr, align 1\n"
+        "  %s0 = zext i8 %ld to i64\n";
+    for (int i = 0; i < 25; ++i) {
+      body += "  %s" + std::to_string(i + 1) + " = xor i64 %s" + std::to_string(i) + ", 1\n";
+    }
+    body +=
+        "  %fr = freeze i64 %s25\n"
+        "  %res = and i64 %fr, 15\n"
+        "  ret i64 %res\n";
+    const std::string ir = "define i64 @deep_25hop_freeze(i64 noundef %x) {\nentry:\n" + body + "}\n";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_GE(karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, &ov), 1u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err;
+    EXPECT_EQ(opt->to_ir_string().find("load i8"), std::string::npos) << opt->to_ir_string();
+    karyo::EquivOptions eq_opts;
+    eq_opts.overlay = &ov;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+
+  // 2. Hoisted `const_overlay_writes` filter: a constant-VA store into Mutable `.data` does NOT
+  //    block LUT folding, while a constant-VA store overlapping the Constant LUT table DOES block it.
+  {
+    karyo::OverlayMap ov;
+    std::vector<uint8_t> tbl(16);
+    for (uint32_t i = 0; i < 16; ++i) {
+      tbl[i] = static_cast<uint8_t>(i ^ 3u);
+    }
+    ov.add_region(0x140071000ULL, tbl, karyo::MemoryMutability::Constant, "ro_lut");
+    ov.add_region(0x140072000ULL, std::vector<uint8_t>(16, 0), karyo::MemoryMutability::Mutable, "data");
+
+    const std::string ir_disjoint = R"(
+define i8 @lut_with_disjoint_data_store(i64 noundef %x) {
+entry:
+  store i64 42, ptr addrspace(1) inttoptr (i64 5369176064 to ptr addrspace(1)), align 8
+  %idx = and i64 %x, 15
+  %addr = add i64 5369171968, %idx
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %ld = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %ld
+}
+)";
+    auto lm_disjoint = karyo::LiftedModule::from_ir(ir_disjoint, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm_disjoint, nullptr);
+    EXPECT_EQ(karyo::passes::fold_luts(lm_disjoint->module(), karyo::Arch::X86_64, &ov), 1u)
+        << lm_disjoint->to_ir_string();
+    EXPECT_EQ(lm_disjoint->to_ir_string().find("load i8"), std::string::npos) << lm_disjoint->to_ir_string();
+
+    const std::string ir_overlap = R"(
+define i8 @lut_with_overlapping_ro_store(i64 noundef %x) {
+entry:
+  store i8 99, ptr addrspace(1) inttoptr (i64 5369171972 to ptr addrspace(1)), align 1
+  %idx = and i64 %x, 15
+  %addr = add i64 5369171968, %idx
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %ld = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %ld
+}
+)";
+    auto lm_overlap = karyo::LiftedModule::from_ir(ir_overlap, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm_overlap, nullptr);
+    EXPECT_EQ(karyo::passes::fold_luts(lm_overlap->module(), karyo::Arch::X86_64, &ov), 0u)
+        << lm_overlap->to_ir_string();
+    EXPECT_NE(lm_overlap->to_ir_string().find("load i8"), std::string::npos) << lm_overlap->to_ir_string();
+  }
+
+  // 3. Multi-round `cmp_folded` + dirty-load propagation: an unfolded non-linear S-box feeds an
+  //    `ICmpInst` that folds (`cmp_folded > 0`), and a second load consumes that comparison.
+  {
+    karyo::OverlayMap ov;
+    const uint8_t perm[16] = {12, 5, 9, 2, 14, 7, 0, 11, 4, 15, 6, 1, 13, 8, 3, 10};
+    std::vector<uint8_t> sbox(16);
+    for (uint32_t i = 0; i < 16; ++i) {
+      // Top bit (0x10) is set iff i == 3 (`perm[3] == 2`, `2 | 16 = 18`); all other entries < 16.
+      sbox[i] = static_cast<uint8_t>(perm[i] | (i == 3u ? 16u : 0u));
+    }
+    ov.add_region(0x140073000ULL, sbox, karyo::MemoryMutability::Constant, "sbox_cmp");
+    std::vector<uint8_t> out_tbl(32, 0);
+    for (uint32_t i = 0; i < 16; ++i) {
+      out_tbl[i] = static_cast<uint8_t>(i + 10u);
+      out_tbl[16u + i] = static_cast<uint8_t>(i ^ 5u);
+    }
+    ov.add_region(0x140074000ULL, out_tbl, karyo::MemoryMutability::Constant, "out_tbl");
+
+    const std::string ir = R"(
+define i8 @cmp_folded_multi_round(i64 noundef %x, i64 noundef %y) {
+entry:
+  %nx = and i64 %x, 15
+  %p1_addr = add i64 5369180160, %nx
+  %p1 = inttoptr i64 %p1_addr to ptr addrspace(1)
+  %s1 = load i8, ptr addrspace(1) %p1, align 1
+  %s1m = and i8 %s1, 16
+  %is3 = icmp eq i8 %s1m, 16
+  %sel = select i1 %is3, i64 0, i64 16
+  %ny = and i64 %y, 15
+  %idx2 = or i64 %sel, %ny
+  %p2_addr = add i64 5369184256, %idx2
+  %p2 = inttoptr i64 %p2_addr to ptr addrspace(1)
+  %s2 = load i8, ptr addrspace(1) %p2, align 1
+  ret i8 %s2
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_GE(karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, &ov), 2u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err;
+    EXPECT_EQ(opt->to_ir_string().find("%s2 = load i8"), std::string::npos) << opt->to_ir_string();
+    karyo::EquivOptions eq_opts;
+    eq_opts.overlay = &ov;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+
+  // 4. `BitOriginTracker::invalidate_users` must invalidate cached `@llvm.fshl` intrinsic users
+  //    when a feeding LUT load folds (no stale raw pointer to replaced/erased `LoadInst`).
+  {
+    karyo::OverlayMap ov;
+    std::vector<uint8_t> tbl1(16), tbl2(16);
+    for (uint32_t i = 0; i < 16; ++i) {
+      tbl1[i] = static_cast<uint8_t>(i ^ 5u);
+      tbl2[i] = static_cast<uint8_t>(i ^ 10u);
+    }
+    ov.add_region(0x140075000ULL, tbl1, karyo::MemoryMutability::Constant, "fshl_t1");
+    ov.add_region(0x140076000ULL, tbl2, karyo::MemoryMutability::Constant, "fshl_t2");
+
+    // `bb_header` (RPO #1) queries `%phi -> %rot = fshl(%z1, %z1, 4)` via `%ld_hdr`, caching `%rot`
+    // in `BitOriginTracker::memo_` with raw pointer `base = %ld1` BEFORE `bb_body` (RPO #2) folds `%ld1`.
+    // `invalidate_users(%ld1)` must invalidate cached `@llvm.fshl` so `%ld2` sees the folded origins
+    // and never retains a dangling `Value*` to erased `%ld1`.
+    const std::string ir = R"(
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+
+define i32 @fshl_user_invalidated_on_lut_fold(i64 noundef %x, i1 noundef %cont) {
+entry:
+  br label %bb_header
+
+bb_header:
+  %i = phi i32 [ 0, %entry ], [ %i_next, %bb_body ]
+  %phi = phi i32 [ 0, %entry ], [ %rot, %bb_body ]
+  %pidx = and i32 %phi, 15
+  %p64 = zext i32 %pidx to i64
+  %ah = add i64 5369188352, %p64
+  %ph = inttoptr i64 %ah to ptr addrspace(1)
+  %ld_hdr = load i8, ptr addrspace(1) %ph, align 1
+  br i1 %cont, label %bb_body, label %exit
+
+bb_body:
+  %nx = and i64 %x, 15
+  %a1 = add i64 5369188352, %nx
+  %p1 = inttoptr i64 %a1 to ptr addrspace(1)
+  %ld1 = load i8, ptr addrspace(1) %p1, align 1
+  %z1 = zext i8 %ld1 to i32
+  %rot = call i32 @llvm.fshl.i32(i32 %z1, i32 %z1, i32 4)
+  %hi = lshr i32 %rot, 4
+  %h64 = zext i32 %hi to i64
+  %a2 = add i64 5369192448, %h64
+  %p2 = inttoptr i64 %a2 to ptr addrspace(1)
+  %ld2 = load i8, ptr addrspace(1) %p2, align 1
+  %z2 = zext i8 %ld2 to i32
+  %i_next = add i32 %i, 1
+  %more = icmp ult i32 %i_next, 2
+  %go = and i1 %cont, %more
+  br i1 %go, label %bb_header, label %exit_body
+
+exit_body:
+  %res = add i32 %rot, %z2
+  ret i32 %res
+
+exit:
+  %hz = zext i8 %ld_hdr to i32
+  ret i32 %hz
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_GE(karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, &ov), 2u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err;
+    EXPECT_EQ(opt->to_ir_string().find("%ld1 = load i8"), std::string::npos) << opt->to_ir_string();
+    EXPECT_EQ(opt->to_ir_string().find("%ld2 = load i8"), std::string::npos) << opt->to_ir_string();
+    karyo::EquivOptions eq_opts;
+    eq_opts.overlay = &ov;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
   }
 }
