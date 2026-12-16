@@ -24,6 +24,28 @@ bool constraints_equal(const ValueFacts::Constraints& a, const ValueFacts::Const
   return true;
 }
 
+uint64_t make_deterministic_synthetic_tag(uint64_t kind_tag, const WalkNodeKey& from_key, uint64_t edge_tag,
+                                          uint64_t extra1, uint64_t extra2) {
+  auto mix_u64 = [](uint64_t h, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+      h ^= (v & 0xFFULL);
+      h *= kFnv1aPrime;
+      v >>= 8;
+    }
+    return h;
+  };
+  uint64_t h = kFnv1aOffset;
+  h = mix_u64(h, kind_tag);
+  h = mix_u64(h, from_key.base.addr);
+  h = mix_u64(h, static_cast<uint64_t>(from_key.insn_idx));
+  h = mix_u64(h, static_cast<uint64_t>(from_key.op_idx));
+  h = mix_u64(h, from_key.decides_tag);
+  h = mix_u64(h, edge_tag);
+  h = mix_u64(h, extra1);
+  h = mix_u64(h, extra2);
+  return h;
+}
+
 }  // namespace
 
 void append_unique_constraints(ValueFacts::Constraints& dst, const ValueFacts::Constraints& extra) {
@@ -286,6 +308,15 @@ void EvalWalk::seed_entry_state(EvalState& out_state, WalkPathMeta& out_meta) {
 // Worklist & graph management
 // ---------------------------------------------------------------------------
 
+uint64_t EvalWalk::alloc_deterministic_synthetic_tag(WalkNodeKey& key, uint64_t kind_tag, const WalkNodeKey& from_key,
+                                                     uint64_t edge_tag, uint64_t extra1, uint64_t extra2) const {
+  key.decides_tag = make_deterministic_synthetic_tag(kind_tag, from_key, edge_tag, extra1, extra2);
+  while (key.decides_tag == 0 || key_to_node_.contains(key)) {
+    key.decides_tag = (key.decides_tag ^ 1ULL) * kFnv1aPrime;
+  }
+  return key.decides_tag;
+}
+
 uint32_t EvalWalk::get_or_create_node(const WalkNodeKey& key, uint32_t topo_depth) {
   if (auto it = key_to_node_.find(key); it != key_to_node_.end()) {
     return it->second;
@@ -443,6 +474,29 @@ void EvalWalk::cleanup_dropped_successor(uint32_t seed_id) {
       if (n.revisit_count < drop_revisit_lim) {
         n.pending_rebuild = true;
         enqueue_ready(nid);
+      }
+    } else if (!n.has_seen_back_edge) {
+      const uint32_t lim = std::max<uint32_t>(env_.opts().budgets.max_node_revisits, 4u);
+      if (n.incoming.size() == 1 && n.revisit_count <= lim) {
+        n.is_loop_header = false;
+        n.pending_rebuild = true;
+        enqueue_ready(nid);
+      } else if (n.revisit_count < lim) {
+        n.pending_rebuild = true;
+        enqueue_ready(nid);
+      } else {
+        update_loop_header_phi_domains(n);
+      }
+    } else {
+      bool has_back_edge = false;
+      bool has_non_back_edge = false;
+      for (const WalkIncoming& inc : n.incoming) {
+        const bool is_back = inc.is_back_edge || inc.from_node == nid || can_reach(nid, inc.from_node, nodes_.size());
+        if (is_back) has_back_edge = true;
+        else has_non_back_edge = true;
+      }
+      if (has_non_back_edge && has_back_edge) {
+        update_loop_header_phi_domains(n);
       }
     }
   }
@@ -652,11 +706,9 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
       }
       rebuild_node_entry_state(n);
       bool carried_dom_changed = false;
-      for (const auto& m : n.merges) {
-        auto bit = before_doms.find(m.phi_value);
-        if (bit == before_doms.end()) continue;
-        const auto* d = facts_.registered_values(m.phi_value);
-        if ((d != nullptr) != bit->second.has_value() || (d != nullptr && *d != *bit->second)) {
+      for (const auto& [phi_val, old_dom] : before_doms) {
+        const auto* d = facts_.registered_values(phi_val);
+        if ((d != nullptr) != old_dom.has_value() || (d != nullptr && *d != *old_dom)) {
           carried_dom_changed = true;
           break;
         }
@@ -899,7 +951,7 @@ uint32_t EvalWalk::create_unexplored_leaf(uint32_t from_id, uint32_t edge_tag, V
   uk.base.addr = addr;
   uk.base.vpc = vpc;
   uk.insn_idx = std::numeric_limits<size_t>::max();
-  uk.decides_tag = next_synthetic_tag_++;
+  alloc_deterministic_synthetic_tag(uk, /*kind_tag=*/4, nodes_[from_id].key, edge_tag, addr, vpc);
   const uint32_t uid = get_or_create_node(uk, nodes_[from_id].topo_depth + 1);
   WalkNode& un = nodes_[uid];
   un.evaluated = true;
@@ -929,7 +981,7 @@ uint32_t EvalWalk::create_mid_block_node(uint32_t from_id, uint32_t edge_tag, VA
   mk.base.addr = block_addr;
   mk.insn_idx = arm.insn_idx;
   mk.op_idx = arm.op_idx;
-  mk.decides_tag = next_synthetic_tag_++;
+  alloc_deterministic_synthetic_tag(mk, /*kind_tag=*/1, nodes_[from_id].key, edge_tag, arm.insn_idx, arm.op_idx);
 
   const uint32_t mid_id = get_or_create_node(mk, nodes_[from_id].topo_depth + 1);
   WalkNode& mn = nodes_[mid_id];
@@ -968,7 +1020,7 @@ uint32_t EvalWalk::create_case_transfer_node(uint32_t from_id, uint32_t edge_tag
   ck.base = nodes_[from_id].key.base;
   ck.base.addr = site_pc;
   ck.insn_idx = std::numeric_limits<size_t>::max();
-  ck.decides_tag = next_synthetic_tag_++;
+  alloc_deterministic_synthetic_tag(ck, /*kind_tag=*/2, nodes_[from_id].key, edge_tag, site_pc, target_va);
 
   const uint32_t cid = get_or_create_node(ck, nodes_[from_id].topo_depth + 1);
   {
@@ -1253,6 +1305,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     std::optional<UnknownOrigin> origin;
   };
   bool prev_is_loop_header = false;
+  bool prev_has_seen_back_edge = false;
   ValueId prev_way_phi = 0;
   std::vector<WalkMerge> prev_merges;
   std::vector<WalkIncoming> prev_incoming;
@@ -1265,6 +1318,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
   std::unordered_map<ValueId, std::optional<std::vector<uint64_t>>> prev_phi_domains;
   if (need_snapshot) {
     prev_is_loop_header = target.is_loop_header;
+    prev_has_seen_back_edge = target.has_seen_back_edge;
     prev_way_phi = target.way_phi;
     prev_merges = target.merges;
     prev_incoming = target.incoming;
@@ -1360,6 +1414,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
       facts_.clear_values(m.phi_value);
     }
     tn.is_loop_header = prev_is_loop_header;
+    tn.has_seen_back_edge = prev_has_seen_back_edge;
     tn.way_phi = prev_way_phi;
     tn.merges = prev_merges;
     tn.incoming = prev_incoming;

@@ -91,13 +91,12 @@ WalkOpenIndirect EvalWalk::make_open_site(uint32_t node_id, VA site_pc, VA block
   return site;
 }
 
-void EvalWalk::emit_open_indirect_switch(uint32_t node_id, VA site_pc, VA call_next_va, WalkIndirectXferKind xfer_kind,
-                                         ValueId target_val, const std::vector<VA>& targets, bool keep_open_default,
-                                         bool exhaustive, const EvalState& st, const WalkPathMeta& meta,
-                                         const std::map<ValueId, uint64_t>& known,
-                                         const ValueFacts::Constraints& constraints,
-                                         const std::optional<WalkRetMeta>& ret_meta, bool bypass_defer,
-                                         uint64_t reuse_site_id) {
+void EvalWalk::emit_open_indirect_switch(
+    uint32_t node_id, VA site_pc, VA call_next_va, WalkIndirectXferKind xfer_kind, ValueId target_val,
+    const std::vector<VA>& targets, bool keep_open_default, bool exhaustive, const EvalState& st,
+    const WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known, const ValueFacts::Constraints& constraints,
+    const std::optional<WalkRetMeta>& ret_meta, bool bypass_defer, uint64_t reuse_site_id,
+    const std::unordered_map<VA, std::vector<WalkOpenIndirect::CaseRegOverride>>* per_case_regs) {
   const ValueId exp_tgt = expand_for_facts(target_val);
   const ValueFacts::Constraints* cptr = constraints.empty() ? nullptr : &constraints;
   const VA block_va = nodes_[node_id].addr;
@@ -116,8 +115,17 @@ void EvalWalk::emit_open_indirect_switch(uint32_t node_id, VA site_pc, VA call_n
         case_known[dk] = dv;
       }
     }
-    const uint32_t cid = create_case_transfer_node(node_id, etag++, site_pc, call_next_va, xfer_kind, tgt_va, st, meta,
-                                                   case_known, case_cons, ret_meta, bypass_defer);
+    EvalState case_st = st;
+    WalkPathMeta case_meta = meta;
+    if (per_case_regs) {
+      if (auto oit = per_case_regs->find(tgt_va); oit != per_case_regs->end()) {
+        for (const auto& ov : oit->second) {
+          apply_recovered_reg_to_state(case_st, case_meta, ov.compact_off, ov.value, ov.is_stack_ptr);
+        }
+      }
+    }
+    const uint32_t cid = create_case_transfer_node(node_id, etag++, site_pc, call_next_va, xfer_kind, tgt_va, case_st,
+                                                   case_meta, case_known, case_cons, ret_meta, bypass_defer);
     cases.push_back(WalkSwitchCase{tgt_va, cid});
     add_unique_u32(nodes_[node_id].outgoing, cid);
   }
@@ -137,6 +145,9 @@ void EvalWalk::emit_open_indirect_switch(uint32_t node_id, VA site_pc, VA call_n
     WalkOpenIndirect open =
         make_open_site(node_id, site_pc, block_va, xfer_kind, target_val, tk, two_vals, call_next_va, ret_meta, st,
                        meta, known, constraints, std::move(seen), reuse_site_id);
+    if (per_case_regs) {
+      open.per_case_recovered_regs = *per_case_regs;
+    }
     const uint64_t sid = open.site_id;
     nodes_[node_id].term.open_site = std::move(open);
     if (xfer_kind == WalkIndirectXferKind::Ret && ret_meta) {
@@ -888,7 +899,7 @@ void EvalWalk::pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call
     pk.base = nodes_[node_id].key.base;
     pk.base.addr = site_pc;
     pk.insn_idx = std::numeric_limits<size_t>::max();
-    pk.decides_tag = next_synthetic_tag_++;
+    alloc_deterministic_synthetic_tag(pk, /*kind_tag=*/3, nodes_[node_id].key, /*edge_tag=*/0, site_pc, 0);
     tail_id = get_or_create_node(pk, nodes_[node_id].topo_depth + 1);
     nodes_[tail_id].evaluated = true;
     WalkIncoming inc;
@@ -946,6 +957,13 @@ void EvalWalk::pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call
       const uint64_t sp_after_pop = mask_bits(*sp_opt + extra_pop, pbits);
       rmeta.stack_top_delta = static_cast<int64_t>(sp_after_pop) - static_cast<int64_t>(opts.stack_top);
     }
+  }
+  if (auto eit = expanded_node_targets_.find(nodes_[tail_id].key);
+      eit != expanded_node_targets_.end() && !eit->second.empty()) {
+    emit_open_indirect_switch(tail_id, site_pc, /*call_next_va=*/0, WalkIndirectXferKind::Ret, ret_addr_val,
+                              eit->second, /*keep_open_default=*/true, /*exhaustive=*/false, st, meta, known,
+                              constraints, rmeta, /*bypass_defer=*/false);
+    return;
   }
   WalkOpenIndirect open =
       make_open_site(tail_id, site_pc, nodes_[tail_id].addr, WalkIndirectXferKind::Ret, ret_addr_val, "symbolic",
@@ -1045,35 +1063,62 @@ bool EvalWalk::node_reaches_any(uint32_t src_id, const std::unordered_set<uint32
   return false;
 }
 
-bool EvalWalk::recover_site_reg(uint64_t site_id, uint32_t compact_off, VA reg_va, bool is_stack_ptr) {
-  WalkNode* node = find_site_node(site_id);
-  if (!node || !node->term.open_site) return false;
-  if (!env_.layout().is_full_gpr_compact_off(compact_off)) return false;
-  WalkOpenIndirect& site = *node->term.open_site;
+void EvalWalk::apply_recovered_reg_to_state(EvalState& st, WalkPathMeta& meta, uint32_t compact_off, VA reg_va,
+                                            bool is_stack_ptr) {
   const uint32_t pb = env_.ptr_bytes();
   const unsigned pbits = env_.ptr_bits();
   const VA masked_va = mask_bits(reg_va, pbits);
   const ValueId val_c = graph_.constant(masked_va, pbits);
 
-  site.state_snapshot.write_reg(graph_, compact_off, pb, val_c);
+  st.write_reg(graph_, compact_off, pb, val_c);
+  erase_u32_range(meta.reg_stack_ptr, compact_off, pb);
+  erase_iat_u32(meta.reg_iat_slot, compact_off, pb, pb);
+  for (uint32_t i = 0; i < pb; ++i)
+    meta.reg_stack_taint.erase(compact_off + i);
+  if (env_.opts().fresh_stack && is_stack_ptr && env_.is_local_stack_va(masked_va)) {
+    meta.reg_stack_ptr[compact_off] = pb;
+    for (uint32_t i = 0; i < pb; ++i)
+      meta.reg_stack_taint.insert(compact_off + i);
+  }
+}
+
+bool EvalWalk::recover_site_reg(uint64_t site_id, uint32_t compact_off, VA reg_va, bool is_stack_ptr) {
+  WalkNode* node = find_site_node(site_id);
+  if (!node || !node->term.open_site) return false;
+  if (!env_.layout().is_full_gpr_compact_off(compact_off)) return false;
+  WalkOpenIndirect& site = *node->term.open_site;
+  const unsigned pbits = env_.ptr_bits();
+  const VA masked_va = mask_bits(reg_va, pbits);
+
+  apply_recovered_reg_to_state(site.state_snapshot, site.meta_snapshot, compact_off, masked_va, is_stack_ptr);
+  const ValueId val_c = graph_.constant(masked_va, pbits);
   if (compact_off == env_.layout().sp_off()) {
     site.rsp_val = val_c;
   }
   if (compact_off == env_.layout().ret_off()) {
     site.ret_reg_val = val_c;
   }
-  erase_u32_range(site.meta_snapshot.reg_stack_ptr, compact_off, pb);
-  erase_iat_u32(site.meta_snapshot.reg_iat_slot, compact_off, pb, pb);
-  for (uint32_t i = 0; i < pb; ++i)
-    site.meta_snapshot.reg_stack_taint.erase(compact_off + i);
-  if (env_.opts().fresh_stack && is_stack_ptr && env_.is_local_stack_va(masked_va)) {
-    site.meta_snapshot.reg_stack_ptr[compact_off] = pb;
-    for (uint32_t i = 0; i < pb; ++i)
-      site.meta_snapshot.reg_stack_taint.insert(compact_off + i);
-  }
   site.sym_gpr_vals.erase(std::remove_if(site.sym_gpr_vals.begin(), site.sym_gpr_vals.end(),
                                          [&](const std::pair<uint32_t, ValueId>& p) { return p.first == compact_off; }),
                           site.sym_gpr_vals.end());
+  return true;
+}
+
+bool EvalWalk::recover_site_case_reg(uint64_t site_id, VA target_va, uint32_t compact_off, VA reg_va,
+                                     bool is_stack_ptr) {
+  WalkNode* node = find_site_node(site_id);
+  if (!node || !node->term.open_site) return false;
+  if (!env_.layout().is_full_gpr_compact_off(compact_off) && compact_off != env_.layout().sp_off()) return false;
+  WalkOpenIndirect& site = *node->term.open_site;
+  const uint32_t pb = env_.ptr_bytes();
+  if (site.state_snapshot.read_known_reg(compact_off, pb).has_value()) return false;
+  const VA masked_target_va = mask_bits(target_va, env_.ptr_bits());
+  const VA masked_va = mask_bits(reg_va, env_.ptr_bits());
+  auto& vec = site.per_case_recovered_regs[masked_target_va];
+  for (const auto& existing : vec) {
+    if (existing.compact_off == compact_off) return false;
+  }
+  vec.push_back(WalkOpenIndirect::CaseRegOverride{compact_off, masked_va, is_stack_ptr});
   return true;
 }
 
@@ -1141,9 +1186,16 @@ bool EvalWalk::inject_site_targets(uint64_t site_id, const std::vector<VA>& targ
           cknown[dk] = dv;
         }
       }
-      const uint32_t cid = create_case_transfer_node(
-          node_id, etag++, site_copy.insn_va, site_copy.call_next_va, site_copy.xfer_kind, tgt_va,
-          site_copy.state_snapshot, site_copy.meta_snapshot, cknown, ccons, site_copy.ret_meta, bypass_defer);
+      EvalState case_st = site_copy.state_snapshot;
+      WalkPathMeta case_meta = site_copy.meta_snapshot;
+      if (auto oit = site_copy.per_case_recovered_regs.find(tgt_va); oit != site_copy.per_case_recovered_regs.end()) {
+        for (const auto& ov : oit->second) {
+          apply_recovered_reg_to_state(case_st, case_meta, ov.compact_off, ov.value, ov.is_stack_ptr);
+        }
+      }
+      const uint32_t cid =
+          create_case_transfer_node(node_id, etag++, site_copy.insn_va, site_copy.call_next_va, site_copy.xfer_kind,
+                                    tgt_va, case_st, case_meta, cknown, ccons, site_copy.ret_meta, bypass_defer);
       nodes_[node_id].term.cases.push_back(WalkSwitchCase{tgt_va, cid});
       add_unique_u32(nodes_[node_id].outgoing, cid);
     }
@@ -1197,6 +1249,11 @@ bool EvalWalk::inject_site_targets(uint64_t site_id, const std::vector<VA>& targ
       }
       concretize_state_under_known(st, meta, cknown, ccons);
     }
+    if (auto oit = site.per_case_recovered_regs.find(dedup[0]); oit != site.per_case_recovered_regs.end()) {
+      for (const auto& ov : oit->second) {
+        apply_recovered_reg_to_state(st, meta, ov.compact_off, ov.value, ov.is_stack_ptr);
+      }
+    }
     handle_control_transfer(node_id, site.insn_va, site.call_next_va, eff_kind,
                             graph_.constant(dedup[0], env_.ptr_bits()), false, std::nullopt, st, meta, cknown, ccons,
                             site.ret_meta, bypass_defer);
@@ -1208,7 +1265,7 @@ bool EvalWalk::inject_site_targets(uint64_t site_id, const std::vector<VA>& targ
   emit_open_indirect_switch(node_id, site.insn_va, site.call_next_va, eff_kind, site.target_val, dedup,
                             keep_open_default, /*exhaustive=*/false, site.state_snapshot, site.meta_snapshot,
                             site.known, site.constraints, site.ret_meta, bypass_defer,
-                            keep_open_default ? site.site_id : 0);
+                            keep_open_default ? site.site_id : 0, &site.per_case_recovered_regs);
   reemit_prev_outgoing_.clear();
   reemit_reattached_.clear();
   return true;
@@ -1397,13 +1454,17 @@ void EvalWalk::prune_unreachable_nodes() {
       n.ret_sites.clear();
       continue;
     }
-    // Strip incoming edges from dead/unreachable predecessors and sync `way_phi` domain.
+    // Strip incoming edges from dead/unreachable predecessors and sync `way_phi` / loop-header PHI domains.
+    const size_t prev_inc_size = n.incoming.size();
     n.incoming.erase(std::remove_if(n.incoming.begin(), n.incoming.end(),
                                     [&](const WalkIncoming& inc) {
                                       return inc.from_node != kSyntheticEntryPred &&
                                              (inc.from_node >= nodes_.size() || !reachable[inc.from_node]);
                                     }),
                      n.incoming.end());
+    if (n.is_loop_header && n.incoming.size() != prev_inc_size) {
+      update_loop_header_phi_domains(n);
+    }
     sync_way_phi_domain(n);
     n.outgoing.erase(std::remove_if(n.outgoing.begin(), n.outgoing.end(),
                                     [&](uint32_t s) { return s >= nodes_.size() || !reachable[s]; }),

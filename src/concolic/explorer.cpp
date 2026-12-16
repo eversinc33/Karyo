@@ -134,42 +134,326 @@ bool anchor_dynamic_store_arenas_in_clone(llvm::Module& cloned, llvm::Function& 
   return anchored_any;
 }
 
+constexpr size_t kMaxDecompArms = 16;
+constexpr int kMaxSelectDecompDepth = 4;
+constexpr int kMaxTotalDecompDepth = 10;
+
+struct TargetArm {
+  llvm::APInt val;
+  std::vector<std::pair<const llvm::Value*, bool>> conds;
+  std::vector<std::pair<const llvm::BasicBlock*, const llvm::BasicBlock*>> phi_edges;
+};
+
+const llvm::Value* strip_not_i1(const llvm::Value* v, bool& out_inv) {
+  out_inv = false;
+  while (v) {
+    if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::Xor) {
+      const llvm::Value* op0 = bo->getOperand(0);
+      const llvm::Value* op1 = bo->getOperand(1);
+      if (const auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1); c1 && c1->isOne()) {
+        out_inv = !out_inv;
+        v = op0;
+        continue;
+      }
+      if (const auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0); c0 && c0->isOne()) {
+        out_inv = !out_inv;
+        v = op1;
+        continue;
+      }
+    }
+    break;
+  }
+  return v;
+}
+
+std::optional<bool> match_cond_polarity(const llvm::Value* query, const llvm::Value* assumed, bool assumed_taken) {
+  bool q_inv = false;
+  bool a_inv = false;
+  const llvm::Value* q_base = strip_not_i1(query, q_inv);
+  const llvm::Value* a_base = strip_not_i1(assumed, a_inv);
+  if (!q_base || !a_base || llvm::isa<llvm::UndefValue>(q_base) || llvm::isa<llvm::UndefValue>(a_base)) {
+    return std::nullopt;
+  }
+  if (q_base == a_base) {
+    return (q_inv == a_inv) ? assumed_taken : !assumed_taken;
+  }
+  if (const auto* qi = llvm::dyn_cast<llvm::ICmpInst>(q_base)) {
+    if (const auto* ai = llvm::dyn_cast<llvm::ICmpInst>(a_base)) {
+      if (llvm::isa<llvm::UndefValue>(qi->getOperand(0)) || llvm::isa<llvm::UndefValue>(qi->getOperand(1))) {
+        return std::nullopt;
+      }
+      const auto qp = qi->getPredicate();
+      const auto ap = ai->getPredicate();
+      if (qi->getOperand(0) == ai->getOperand(0) && qi->getOperand(1) == ai->getOperand(1)) {
+        if (qp == ap) return (q_inv == a_inv) ? assumed_taken : !assumed_taken;
+        if (qp == llvm::CmpInst::getInversePredicate(ap)) return (q_inv != a_inv) ? assumed_taken : !assumed_taken;
+      } else if (qi->getOperand(0) == ai->getOperand(1) && qi->getOperand(1) == ai->getOperand(0)) {
+        const auto sap = llvm::CmpInst::getSwappedPredicate(ap);
+        if (qp == sap) return (q_inv == a_inv) ? assumed_taken : !assumed_taken;
+        if (qp == llvm::CmpInst::getInversePredicate(sap)) return (q_inv != a_inv) ? assumed_taken : !assumed_taken;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<bool> eval_cond_under_arm(const llvm::Value* cond, const TargetArm& arm) {
+  std::optional<bool> res;
+  for (const auto& [acond, ataken] : arm.conds) {
+    if (auto m = match_cond_polarity(cond, acond, ataken)) {
+      if (res.has_value() && *res != *m) return std::nullopt;
+      res = *m;
+    }
+  }
+  return res;
+}
+
+bool add_cond_assumption(TargetArm& arm, const llvm::Value* cond, bool taken) {
+  for (const auto& [acond, ataken] : arm.conds) {
+    if (auto m = match_cond_polarity(cond, acond, ataken)) {
+      return *m == taken;
+    }
+  }
+  arm.conds.emplace_back(cond, taken);
+  return true;
+}
+
+bool decompose_target_expr(const llvm::Value* v, int select_depth, int total_depth, std::vector<TargetArm>& out_arms) {
+  if (!v || total_depth > kMaxTotalDecompDepth || llvm::isa<llvm::UndefValue>(v)) return false;
+
+  if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+    if (ci->getBitWidth() > 64) return false;
+    out_arms.push_back(TargetArm{ci->getValue(), {}, {}});
+    return true;
+  }
+
+  if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+    if (select_depth >= kMaxSelectDecompDepth) return false;
+    const llvm::Value* cond = sel->getCondition();
+    if (!cond || !cond->getType()->isIntegerTy(1) || llvm::isa<llvm::UndefValue>(cond)) return false;
+    if (const auto* cci = llvm::dyn_cast<llvm::ConstantInt>(cond)) {
+      return decompose_target_expr(cci->isOne() ? sel->getTrueValue() : sel->getFalseValue(), select_depth,
+                                   total_depth + 1, out_arms);
+    }
+    std::vector<TargetArm> t_arms;
+    std::vector<TargetArm> f_arms;
+    if (!decompose_target_expr(sel->getTrueValue(), select_depth + 1, total_depth + 1, t_arms)) return false;
+    if (!decompose_target_expr(sel->getFalseValue(), select_depth + 1, total_depth + 1, f_arms)) return false;
+    auto append_arms = [&](std::vector<TargetArm>& arms, bool taken) -> bool {
+      for (auto& arm : arms) {
+        if (!add_cond_assumption(arm, cond, taken)) continue;
+        if (out_arms.size() >= kMaxDecompArms) return false;
+        out_arms.push_back(std::move(arm));
+      }
+      return true;
+    };
+    return append_arms(t_arms, true) && append_arms(f_arms, false) && !out_arms.empty();
+  }
+
+  if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+    if (!phi->getType()->isIntegerTy() || phi->getType()->getIntegerBitWidth() > 64) return false;
+    const unsigned n_inc = phi->getNumIncomingValues();
+    if (n_inc == 0 || n_inc > kMaxDecompArms) return false;
+    const llvm::BasicBlock* bb_phi = phi->getParent();
+    std::vector<const llvm::BasicBlock*> pred_order;
+    std::unordered_map<const llvm::BasicBlock*, llvm::APInt> pred_vals;
+    for (unsigned i = 0; i < n_inc; ++i) {
+      const llvm::BasicBlock* pred = phi->getIncomingBlock(i);
+      const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(phi->getIncomingValue(i));
+      if (!pred || !ci || ci->getBitWidth() > 64) return false;
+      auto [it, ins] = pred_vals.emplace(pred, ci->getValue());
+      if (ins) {
+        pred_order.push_back(pred);
+      } else if (it->second != ci->getValue()) {
+        return false;
+      }
+    }
+    if (pred_order.size() > kMaxDecompArms) return false;
+    for (const llvm::BasicBlock* pred : pred_order) {
+      TargetArm arm;
+      arm.val = pred_vals.at(pred);
+      arm.phi_edges.emplace_back(bb_phi, pred);
+      out_arms.push_back(std::move(arm));
+    }
+    return !out_arms.empty();
+  }
+
+  if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+    const auto opc = bo->getOpcode();
+    if (opc != llvm::Instruction::Add && opc != llvm::Instruction::Sub && opc != llvm::Instruction::Or &&
+        opc != llvm::Instruction::Xor) {
+      return false;
+    }
+    if (!bo->getType()->isIntegerTy() || bo->getType()->getIntegerBitWidth() > 64) return false;
+    const llvm::Value* op0 = bo->getOperand(0);
+    const llvm::Value* op1 = bo->getOperand(1);
+    const auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0);
+    const auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1);
+    std::vector<TargetArm> sub_arms;
+    bool const_on_lhs = false;
+    llvm::APInt cval;
+    if (c1 && c1->getBitWidth() <= 64) {
+      cval = c1->getValue();
+      if (!decompose_target_expr(op0, select_depth, total_depth + 1, sub_arms)) return false;
+    } else if (c0 && c0->getBitWidth() <= 64) {
+      const_on_lhs = true;
+      cval = c0->getValue();
+      if (!decompose_target_expr(op1, select_depth, total_depth + 1, sub_arms)) return false;
+    } else {
+      return false;
+    }
+    for (auto& arm : sub_arms) {
+      auto res = const_on_lhs ? ir::eval_binary_inst(*bo, cval, arm.val) : ir::eval_binary_inst(*bo, arm.val, cval);
+      if (!res) return false;
+      arm.val = *res;
+      out_arms.push_back(std::move(arm));
+    }
+    return !out_arms.empty();
+  }
+
+  if (const auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
+    const auto opc = ci->getOpcode();
+    if (opc != llvm::Instruction::ZExt && opc != llvm::Instruction::SExt && opc != llvm::Instruction::Trunc) {
+      return false;
+    }
+    if (!ci->getSrcTy()->isIntegerTy() || !ci->getDestTy()->isIntegerTy()) return false;
+    const unsigned dst_bits = ci->getDestTy()->getIntegerBitWidth();
+    if (dst_bits == 0 || dst_bits > 64) return false;
+    std::vector<TargetArm> sub_arms;
+    if (!decompose_target_expr(ci->getOperand(0), select_depth, total_depth + 1, sub_arms)) return false;
+    for (auto& arm : sub_arms) {
+      auto res = ir::eval_cast_inst(*ci, arm.val, dst_bits);
+      if (!res) return false;
+      arm.val = *res;
+      out_arms.push_back(std::move(arm));
+    }
+    return !out_arms.empty();
+  }
+
+  return false;
+}
+
+const llvm::Value* lookup_phi_incoming_for_arm(const llvm::PHINode* phi, const TargetArm& arm) {
+  if (!phi) return nullptr;
+  const llvm::BasicBlock* bb_phi = phi->getParent();
+  const llvm::BasicBlock* pred_bb = nullptr;
+  for (const auto& [b, p] : arm.phi_edges) {
+    if (b == bb_phi) {
+      pred_bb = p;
+      break;
+    }
+  }
+  if (!pred_bb) return nullptr;
+  const llvm::Value* chosen = nullptr;
+  for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+    if (phi->getIncomingBlock(i) == pred_bb) {
+      const llvm::Value* iv = phi->getIncomingValue(i);
+      if (chosen && chosen != iv) return nullptr;
+      chosen = iv;
+    }
+  }
+  return chosen;
+}
+
+std::optional<std::pair<VA, bool>> resolve_probed_ptr_val(const llvm::Value* ptr, const llvm::AllocaInst* cstack,
+                                                          VA stack_base, unsigned ptr_bits, const llvm::DataLayout& dl,
+                                                          const TargetArm* arm, int depth) {
+  if (!ptr || !cstack || depth > 8) return std::nullopt;
+  const uint64_t ptr_mask = (ptr_bits >= 64) ? ~uint64_t{0} : ((uint64_t{1} << ptr_bits) - 1u);
+  llvm::APInt ap_off = ir::gep_offset_apint(dl, ptr);
+  const llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, ap_off, true);
+  if (base == cstack) {
+    return std::make_pair((stack_base + static_cast<uint64_t>(ap_off.getSExtValue())) & ptr_mask, true);
+  }
+  if (!arm) return std::nullopt;
+  if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(base)) {
+    const llvm::Value* cond = sel->getCondition();
+    if (!cond || !cond->getType()->isIntegerTy(1) || llvm::isa<llvm::UndefValue>(cond)) return std::nullopt;
+    std::optional<bool> taken;
+    if (const auto* cci = llvm::dyn_cast<llvm::ConstantInt>(cond)) taken = cci->isOne();
+    else taken = eval_cond_under_arm(cond, *arm);
+    if (!taken) return std::nullopt;
+    if (auto br = resolve_probed_ptr_val(*taken ? sel->getTrueValue() : sel->getFalseValue(), cstack, stack_base,
+                                         ptr_bits, dl, arm, depth + 1)) {
+      return std::make_pair((br->first + static_cast<uint64_t>(ap_off.getSExtValue())) & ptr_mask, br->second);
+    }
+    return std::nullopt;
+  }
+  if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(base)) {
+    if (const llvm::Value* iv = lookup_phi_incoming_for_arm(phi, *arm)) {
+      if (auto br = resolve_probed_ptr_val(iv, cstack, stack_base, ptr_bits, dl, arm, depth + 1)) {
+        return std::make_pair((br->first + static_cast<uint64_t>(ap_off.getSExtValue())) & ptr_mask, br->second);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<std::pair<VA, bool>> resolve_probed_reg_val(const llvm::Value* v, const llvm::AllocaInst* cstack,
                                                           VA stack_base, unsigned ptr_bits, const llvm::DataLayout& dl,
-                                                          int depth = 0) {
+                                                          int depth = 0, const TargetArm* arm = nullptr) {
   if (!v || depth > 8) return std::nullopt;
   const uint64_t ptr_mask = (ptr_bits >= 64) ? ~uint64_t{0} : ((uint64_t{1} << ptr_bits) - 1u);
   if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v); ci && ci->getBitWidth() <= 64) {
     return std::make_pair(ci->getZExtValue() & ptr_mask, false);
   }
-  if (!cstack) return std::nullopt;
-  if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v)) {
-    if (!ir::is_full_width_ptrtoint(pti, dl)) return std::nullopt;
-    llvm::APInt ap_off = ir::gep_offset_apint(dl, pti->getPointerOperand());
-    const llvm::Value* base = pti->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, ap_off, true);
-    if (base == cstack) {
-      return std::make_pair((stack_base + static_cast<uint64_t>(ap_off.getSExtValue())) & ptr_mask, true);
+  if (arm) {
+    if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+      const llvm::Value* cond = sel->getCondition();
+      if (!cond || !cond->getType()->isIntegerTy(1) || llvm::isa<llvm::UndefValue>(cond)) return std::nullopt;
+      std::optional<bool> taken;
+      if (const auto* cci = llvm::dyn_cast<llvm::ConstantInt>(cond)) taken = cci->isOne();
+      else taken = eval_cond_under_arm(cond, *arm);
+      if (!taken) return std::nullopt;
+      return resolve_probed_reg_val(*taken ? sel->getTrueValue() : sel->getFalseValue(), cstack, stack_base, ptr_bits,
+                                    dl, depth + 1, arm);
     }
-    return std::nullopt;
+    if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+      if (const llvm::Value* iv = lookup_phi_incoming_for_arm(phi, *arm)) {
+        return resolve_probed_reg_val(iv, cstack, stack_base, ptr_bits, dl, depth + 1, arm);
+      }
+      return std::nullopt;
+    }
+  }
+  if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v)) {
+    if (!cstack || !ir::is_full_width_ptrtoint(pti, dl)) return std::nullopt;
+    return resolve_probed_ptr_val(pti->getPointerOperand(), cstack, stack_base, ptr_bits, dl, arm, depth + 1);
   }
   if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
-    if (bo->getOpcode() == llvm::Instruction::Add ||
+    const bool is_add_or_disjoint =
+        bo->getOpcode() == llvm::Instruction::Add ||
         (bo->getOpcode() == llvm::Instruction::Or && llvm::isa<llvm::PossiblyDisjointInst>(bo) &&
-         llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint())) {
+         llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint());
+    if (is_add_or_disjoint) {
       for (unsigned side = 0; side < 2; ++side) {
         if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(side)); ci && ci->getBitWidth() <= 64) {
           if (auto base_r =
-                  resolve_probed_reg_val(bo->getOperand(1 - side), cstack, stack_base, ptr_bits, dl, depth + 1);
-              base_r && base_r->second) {
-            return std::make_pair((base_r->first + static_cast<uint64_t>(ci->getSExtValue())) & ptr_mask, true);
+                  resolve_probed_reg_val(bo->getOperand(1 - side), cstack, stack_base, ptr_bits, dl, depth + 1, arm);
+              base_r && (base_r->second || arm != nullptr)) {
+            return std::make_pair((base_r->first + static_cast<uint64_t>(ci->getSExtValue())) & ptr_mask,
+                                  base_r->second);
           }
+          return std::nullopt;
+        }
+      }
+      if (arm) {
+        auto lhs = resolve_probed_reg_val(bo->getOperand(0), cstack, stack_base, ptr_bits, dl, depth + 1, arm);
+        auto rhs = resolve_probed_reg_val(bo->getOperand(1), cstack, stack_base, ptr_bits, dl, depth + 1, arm);
+        if (lhs && rhs && !(lhs->second && rhs->second)) {
+          return std::make_pair((lhs->first + rhs->first) & ptr_mask, lhs->second || rhs->second);
         }
       }
     } else if (bo->getOpcode() == llvm::Instruction::Sub) {
       if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); ci && ci->getBitWidth() <= 64) {
-        if (auto base_r = resolve_probed_reg_val(bo->getOperand(0), cstack, stack_base, ptr_bits, dl, depth + 1);
-            base_r && base_r->second) {
-          return std::make_pair((base_r->first - static_cast<uint64_t>(ci->getSExtValue())) & ptr_mask, true);
+        if (auto base_r = resolve_probed_reg_val(bo->getOperand(0), cstack, stack_base, ptr_bits, dl, depth + 1, arm);
+            base_r && (base_r->second || arm != nullptr)) {
+          return std::make_pair((base_r->first - static_cast<uint64_t>(ci->getSExtValue())) & ptr_mask, base_r->second);
+        }
+      } else if (arm) {
+        auto lhs = resolve_probed_reg_val(bo->getOperand(0), cstack, stack_base, ptr_bits, dl, depth + 1, arm);
+        auto rhs = resolve_probed_reg_val(bo->getOperand(1), cstack, stack_base, ptr_bits, dl, depth + 1, arm);
+        if (lhs && rhs && !rhs->second) {
+          return std::make_pair((lhs->first - rhs->first) & ptr_mask, lhs->second);
         }
       }
     }
@@ -647,6 +931,26 @@ class ExplorerSession {
     std::unordered_map<uint64_t, uint32_t> site_instance_count;
     std::unordered_map<uint64_t, ProbedVal> probed_rsp;
     std::map<std::pair<uint64_t, uint32_t>, ProbedVal> probed_regs;
+    std::unordered_map<uint64_t, bool> site_decomp_ok;
+    std::map<std::pair<uint64_t, VA>, uint32_t> target_arm_count;
+    std::map<std::tuple<uint64_t, VA, uint32_t>, ProbedVal> probed_case_regs;
+    const uint64_t ptr_mask = (env_->ptr_bits() >= 64) ? ~uint64_t{0} : ((uint64_t{1} << env_->ptr_bits()) - 1u);
+
+    auto record_probed = [](ProbedVal& entry, const std::optional<std::pair<VA, bool>>& res) {
+      if (!entry.valid) return;
+      if (!res) {
+        entry.valid = false;
+        entry.val.reset();
+      } else if (!entry.val.has_value()) {
+        entry.val = *res;
+        ++entry.seen_count;
+      } else if (*entry.val != *res) {
+        entry.valid = false;
+        entry.val.reset();
+      } else {
+        ++entry.seen_count;
+      }
+    };
 
     for (const llvm::BasicBlock& cbb : cfn) {
       for (const llvm::Instruction& I : cbb) {
@@ -663,58 +967,83 @@ class ExplorerSession {
         if (sid == 0 || !probe_sids.contains(sid)) continue;
         ++site_instance_count[sid];
 
-        if (auto rsp_bundle = call->getOperandBundle(intrinsics::kBundleSiteRsp)) {
+        const auto rsp_bundle = call->getOperandBundle(intrinsics::kBundleSiteRsp);
+        if (rsp_bundle) {
           ProbedVal& entry = probed_rsp[sid];
           if (entry.valid) {
             if (rsp_bundle->Inputs.size() != 1) {
               entry.valid = false;
               entry.val.reset();
-            } else if (auto res_rsp = resolve_probed_reg_val(rsp_bundle->Inputs[0].get(), cstack, cstack_base,
-                                                             env_->ptr_bits(), cdl)) {
-              if (!entry.val.has_value()) {
-                entry.val = *res_rsp;
-                ++entry.seen_count;
-              } else if (*entry.val != *res_rsp) {
-                entry.valid = false;
-                entry.val.reset();
-              } else {
-                ++entry.seen_count;
-              }
             } else {
-              entry.valid = false;
-              entry.val.reset();
+              record_probed(entry, resolve_probed_reg_val(rsp_bundle->Inputs[0].get(), cstack, cstack_base,
+                                                          env_->ptr_bits(), cdl));
             }
           }
         }
 
+        const auto regs_bundle = call->getOperandBundle(intrinsics::kBundleSiteRegs);
         if (gpr_probe_sids && gpr_probe_sids->contains(sid)) {
-          if (auto regs_bundle = call->getOperandBundle(intrinsics::kBundleSiteRegs)) {
-            if ((regs_bundle->Inputs.size() % 2) == 0) {
-              std::unordered_set<uint32_t> seen_coffs_in_call;
-              for (size_t idx = 0; idx + 1 < regs_bundle->Inputs.size(); idx += 2) {
-                const auto* off_ci = llvm::dyn_cast<llvm::ConstantInt>(regs_bundle->Inputs[idx].get());
-                if (!off_ci || off_ci->getBitWidth() > 32) continue;
-                const uint32_t coff = static_cast<uint32_t>(off_ci->getZExtValue());
-                ProbedVal& entry = probed_regs[{sid, coff}];
-                if (!seen_coffs_in_call.insert(coff).second) {
-                  entry.valid = false;
-                  entry.val.reset();
-                  continue;
+          if (regs_bundle && (regs_bundle->Inputs.size() % 2) == 0) {
+            std::unordered_set<uint32_t> seen_coffs_in_call;
+            for (size_t idx = 0; idx + 1 < regs_bundle->Inputs.size(); idx += 2) {
+              const auto* off_ci = llvm::dyn_cast<llvm::ConstantInt>(regs_bundle->Inputs[idx].get());
+              if (!off_ci || off_ci->getBitWidth() > 32) continue;
+              const uint32_t coff = static_cast<uint32_t>(off_ci->getZExtValue());
+              ProbedVal& entry = probed_regs[{sid, coff}];
+              if (!seen_coffs_in_call.insert(coff).second) {
+                entry.valid = false;
+                entry.val.reset();
+                continue;
+              }
+              record_probed(entry, resolve_probed_reg_val(regs_bundle->Inputs[idx + 1].get(), cstack, cstack_base,
+                                                          env_->ptr_bits(), cdl));
+            }
+          }
+
+          auto [dit, _] = site_decomp_ok.try_emplace(sid, true);
+          if (dit->second) {
+            const llvm::Value* target_expr = nullptr;
+            if (call->getCalledFunction() && call->getCalledFunction()->getName() == intrinsics::kJumpIndirect &&
+                call->arg_size() >= 1) {
+              target_expr = call->getArgOperand(0);
+            } else if (!call->getCalledFunction()) {
+              const WalkNode* sn = walk_->find_site_node(sid);
+              if (sn && sn->term.open_site && sn->term.open_site->xfer_kind == WalkIndirectXferKind::TailCall) {
+                target_expr = ir::unwrap_inttoptr_operand(call->getCalledOperand());
+              }
+            }
+            std::vector<TargetArm> arms;
+            if (!target_expr || !decompose_target_expr(target_expr, 0, 0, arms) || arms.empty()) {
+              dit->second = false;
+            } else {
+              for (const TargetArm& arm : arms) {
+                const VA target_va = arm.val.getZExtValue() & ptr_mask;
+                ++target_arm_count[{sid, target_va}];
+                if (rsp_bundle) {
+                  ProbedVal& r_entry = probed_case_regs[{sid, target_va, sp_off}];
+                  if (rsp_bundle->Inputs.size() != 1) {
+                    r_entry.valid = false;
+                    r_entry.val.reset();
+                  } else {
+                    record_probed(r_entry, resolve_probed_reg_val(rsp_bundle->Inputs[0].get(), cstack, cstack_base,
+                                                                  env_->ptr_bits(), cdl, 0, &arm));
+                  }
                 }
-                if (!entry.valid) continue;
-                auto res_reg = resolve_probed_reg_val(regs_bundle->Inputs[idx + 1].get(), cstack, cstack_base,
-                                                      env_->ptr_bits(), cdl);
-                if (!res_reg) {
-                  entry.valid = false;
-                  entry.val.reset();
-                } else if (!entry.val.has_value()) {
-                  entry.val = *res_reg;
-                  ++entry.seen_count;
-                } else if (*entry.val != *res_reg) {
-                  entry.valid = false;
-                  entry.val.reset();
-                } else {
-                  ++entry.seen_count;
+                if (regs_bundle && (regs_bundle->Inputs.size() % 2) == 0) {
+                  std::unordered_set<uint32_t> seen_coffs_in_arm;
+                  for (size_t idx = 0; idx + 1 < regs_bundle->Inputs.size(); idx += 2) {
+                    const auto* off_ci = llvm::dyn_cast<llvm::ConstantInt>(regs_bundle->Inputs[idx].get());
+                    if (!off_ci || off_ci->getBitWidth() > 32) continue;
+                    const uint32_t coff = static_cast<uint32_t>(off_ci->getZExtValue());
+                    ProbedVal& c_entry = probed_case_regs[{sid, target_va, coff}];
+                    if (!seen_coffs_in_arm.insert(coff).second) {
+                      c_entry.valid = false;
+                      c_entry.val.reset();
+                      continue;
+                    }
+                    record_probed(c_entry, resolve_probed_reg_val(regs_bundle->Inputs[idx + 1].get(), cstack,
+                                                                  cstack_base, env_->ptr_bits(), cdl, 0, &arm));
+                  }
                 }
               }
             }
@@ -739,6 +1068,19 @@ class ExplorerSession {
         walk_->recover_site_reg(sid, coff, entry.val->first, entry.val->second);
       }
     }
+
+    for (const auto& [key, entry] : probed_case_regs) {
+      const auto [sid, target_va, coff] = key;
+      auto dit = site_decomp_ok.find(sid);
+      if (dit == site_decomp_ok.end() || !dit->second) continue;
+      auto tit = target_arm_count.find({sid, target_va});
+      if (tit == target_arm_count.end() || tit->second == 0) continue;
+      if (!entry.valid || !entry.val.has_value() || entry.seen_count != tit->second) continue;
+      const WalkNode* sn = walk_->find_site_node(sid);
+      if (sn && sn->term.open_site && !sn->term.open_site->state_snapshot.read_known_reg(coff, pb).has_value()) {
+        walk_->recover_site_case_reg(sid, target_va, coff, entry.val->first, entry.val->second);
+      }
+    }
   }
 
   void recover_constant_state_for_sites(const std::unordered_set<uint64_t>& candidate_sids,
@@ -756,7 +1098,7 @@ class ExplorerSession {
       if (!n || !n->term.open_site) continue;
       const WalkOpenIndirect& site = *n->term.open_site;
       const bool needs_rsp = want_rsp && !site.state_snapshot.read_known_reg(sp_off, pb).has_value();
-      const bool needs_gpr = want_gprs && gpr_candidate_sids.contains(sid) && !site.sym_gpr_vals.empty();
+      const bool needs_gpr = want_gprs && gpr_candidate_sids.contains(sid) && (!site.sym_gpr_vals.empty() || needs_rsp);
       if (needs_rsp || needs_gpr) probe_sids.insert(sid);
       if (needs_gpr) active_gpr_sids.insert(sid);
     }

@@ -2069,3 +2069,428 @@ TEST(EvalWalkTest, LinearChainCoalescePreservesConstOverlayAndResumeRegRecovery)
         << resumed.module->to_ir_string();
   }
 }
+
+TEST(EvalWalkTest, DeterministicSyntheticTagsPreserveExpandedTargets) {
+  constexpr VA base = 0x140001000ULL;
+
+  // 1. MidBlockFork preserves `expanded_node_targets_` across upstream loop widening.
+  {
+    std::vector<uint8_t> text(0x100, 0xCC);
+    // 0x140001000: mov r11d, 0; jmp 0x140001010
+    const std::vector<uint8_t> entry = {0x41, 0xBB, 0x00, 0x00, 0x00, 0x00, 0xEB, 0x08};
+    std::memcpy(text.data(), entry.data(), entry.size());
+    // 0x140001010: test edx, edx; setz al; jmp r8
+    const std::vector<uint8_t> hdr = {0x85, 0xD2, 0x0F, 0x94, 0xC0, 0x41, 0xFF, 0xE0};
+    std::memcpy(text.data() + 0x10, hdr.data(), hdr.size());
+    // 0x140001040: mov r11d, 1; jmp 0x140001010
+    const VA va_tloop = base + 0x40;
+    const std::vector<uint8_t> tloop = {0x41, 0xBB, 0x01, 0x00, 0x00, 0x00, 0xE9, 0xC5, 0xFF, 0xFF, 0xFF};
+    std::memcpy(text.data() + 0x40, tloop.data(), tloop.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.fork_policy.fork_on_setcc = true;
+    opts.indirect.finite_domain = false;
+    opts.budgets.max_node_splits = 0;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    std::vector<uint64_t> mid_sids;
+    for (const auto& n : walk.nodes()) {
+      if (!n.dead && !n.key.is_block_entry() && n.term.kind == WalkTerminator::Kind::OpenIndirect && n.term.open_site) {
+        mid_sids.push_back(n.term.open_site->site_id);
+      }
+    }
+    ASSERT_EQ(mid_sids.size(), 2u);
+
+    ASSERT_TRUE(walk.inject_site_targets(mid_sids[0], {va_tloop}, /*keep_open_default=*/true));
+    walk.continue_run();
+
+    const WalkNode* hdr_node = nullptr;
+    int switch_mid_count = 0;
+    int open_mid_count = 0;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      if (n.key.is_block_entry() && n.addr == base + 0x10) hdr_node = &n;
+      if (!n.key.is_block_entry()) {
+        if (n.term.kind == WalkTerminator::Kind::Switch) {
+          ++switch_mid_count;
+          ASSERT_EQ(n.term.cases.size(), 1u);
+          EXPECT_EQ(n.term.cases[0].value, va_tloop);
+          EXPECT_TRUE(n.term.open_site.has_value());
+        } else if (n.term.kind == WalkTerminator::Kind::OpenIndirect && n.term.open_site) {
+          ++open_mid_count;
+        }
+      }
+    }
+    ASSERT_NE(hdr_node, nullptr);
+    EXPECT_TRUE(hdr_node->is_loop_header);
+    EXPECT_EQ(switch_mid_count, 1);
+    EXPECT_EQ(open_mid_count, 1);
+  }
+
+  // 2. Post-call synthetic continuation (`pop_and_continue_after_call`) preserves `expanded_node_targets_`.
+  {
+    std::vector<uint8_t> text(0x100, 0xCC);
+    const VA va_hdr = base + 0x10;
+    const VA va_tloop = base + 0x40;
+    const VA va_ext = base + 0x80;
+    // 0x140001000: mov r11d, 0; jmp 0x140001010
+    const std::vector<uint8_t> entry = {0x41, 0xBB, 0x00, 0x00, 0x00, 0x00, 0xEB, 0x08};
+    std::memcpy(text.data(), entry.data(), entry.size());
+    // 0x140001010: mov rsp, r8; jmp 0x140001080
+    const std::vector<uint8_t> hdr = {0x4C, 0x89, 0xC4, 0xE9, 0x68, 0x00, 0x00, 0x00};
+    std::memcpy(text.data() + 0x10, hdr.data(), hdr.size());
+    // 0x140001040: mov r11d, 1; jmp 0x140001010
+    const std::vector<uint8_t> tloop = {0x41, 0xBB, 0x01, 0x00, 0x00, 0x00, 0xE9, 0xC5, 0xFF, 0xFF, 0xFF};
+    std::memcpy(text.data() + 0x40, tloop.data(), tloop.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.indirect.finite_domain = false;
+    CallEffect ce;
+    ce.symbol_name = "ext_tail";
+    ce.arity = 0;
+    opts.call_boundary.callee_effects[va_ext] = ce;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    uint64_t ret_sid = 0;
+    for (const auto& n : walk.nodes()) {
+      if (!n.dead && !n.key.is_block_entry() && n.term.kind == WalkTerminator::Kind::OpenIndirect && n.term.open_site &&
+          n.term.open_site->xfer_kind == WalkIndirectXferKind::Ret) {
+        ret_sid = n.term.open_site->site_id;
+      }
+    }
+    ASSERT_NE(ret_sid, 0u);
+
+    ASSERT_TRUE(walk.inject_site_targets(ret_sid, {va_tloop}, /*keep_open_default=*/true));
+    walk.continue_run();
+
+    const WalkNode* hdr_node = nullptr;
+    int switch_ret_count = 0;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      if (n.key.is_block_entry() && n.addr == va_hdr) hdr_node = &n;
+      if (!n.key.is_block_entry() && n.term.kind == WalkTerminator::Kind::Switch) {
+        ++switch_ret_count;
+        ASSERT_EQ(n.term.cases.size(), 1u);
+        EXPECT_EQ(n.term.cases[0].value, va_tloop);
+        ASSERT_TRUE(n.term.open_site.has_value());
+        EXPECT_EQ(n.term.open_site->xfer_kind, WalkIndirectXferKind::Ret);
+      }
+    }
+    ASSERT_NE(hdr_node, nullptr);
+    EXPECT_TRUE(hdr_node->is_loop_header);
+    EXPECT_EQ(switch_ret_count, 1);
+  }
+
+  // 3. Overlapping blocks sharing `setz al` produce collision-free MidBlockNodes.
+  {
+    std::vector<uint8_t> text(0x40, 0xCC);
+    // 0x140001000: test ecx, ecx; jz +0x0D (0x140001011); jmp +0x0A (0x140001010)
+    const std::vector<uint8_t> entry = {0x85, 0xC9, 0x74, 0x0D, 0xEB, 0x0A};
+    std::memcpy(text.data(), entry.data(), entry.size());
+    // 0x140001010: nop; test edx, edx; setz al; jmp r8
+    const std::vector<uint8_t> overlap = {0x90, 0x85, 0xD2, 0x0F, 0x94, 0xC0, 0x41, 0xFF, 0xE0};
+    std::memcpy(text.data() + 0x10, overlap.data(), overlap.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.fork_policy.fork_on_setcc = true;
+    opts.indirect.finite_domain = false;
+    opts.budgets.max_node_splits = 0;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    int mid_open = 0;
+    for (const auto& n : walk.nodes()) {
+      if (!n.dead && !n.key.is_block_entry() && n.term.kind == WalkTerminator::Kind::OpenIndirect && n.term.open_site) {
+        ++mid_open;
+      }
+    }
+    EXPECT_EQ(mid_open, 4);
+  }
+}
+
+TEST(EvalWalkTest, LoopHeaderEdgeDropCleanupAndUnreachableCycle) {
+  constexpr VA base = 0x140001000ULL;
+
+  // 1. A real cycle header (`has_seen_back_edge == true`) whose back-edge hits `revisit_cap`
+  //    soundly preserves `is_loop_header == true` and its widened `MergePhi`s (no oscillation).
+  {
+    std::vector<uint8_t> text(0x60, 0xCC);
+    // 0x140001000: mov eax, 1; mov edx, 1; jmp 0x140001010
+    const std::vector<uint8_t> entry = {
+        0xB8, 0x01, 0x00, 0x00, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00, 0xEB, 0x04,
+    };
+    std::memcpy(text.data(), entry.data(), entry.size());
+    // 0x140001010 (L_hdr): test ecx, ecx; jz 0x140001020; jmp 0x140001030
+    const std::vector<uint8_t> hdr = {0x85, 0xC9, 0x74, 0x0C, 0xEB, 0x1A};
+    std::memcpy(text.data() + 0x10, hdr.data(), hdr.size());
+    // 0x140001020 (L_done): ret
+    text[0x20] = 0xC3;
+    // 0x140001030 (L_back): add eax, 1; mov edx, 2; jmp 0x140001010
+    const std::vector<uint8_t> back = {
+        0x83, 0xC0, 0x01, 0xBA, 0x02, 0x00, 0x00, 0x00, 0xEB, 0xD6,
+    };
+    std::memcpy(text.data() + 0x30, back.data(), back.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.budgets.max_node_revisits = 1;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    EXPECT_GE(walk.revisit_cap_hits(), 1u);
+    const WalkNode* hdr_node = nullptr;
+    for (const auto& n : walk.nodes()) {
+      if (!n.dead && n.key.is_block_entry() && n.addr == base + 0x10) {
+        hdr_node = &n;
+      }
+    }
+    ASSERT_NE(hdr_node, nullptr);
+    EXPECT_TRUE(hdr_node->is_loop_header);
+    EXPECT_TRUE(hdr_node->has_seen_back_edge);
+    EXPECT_FALSE(hdr_node->merges.empty());
+  }
+
+  // 2. Unreachable cycle (`L_hdr <-> L_back`) whose entry predecessor (`P_eax1`) is orphaned when
+  //    upstream `A` widens is left intact during cleanup and reaped cleanly by `prune_unreachable_nodes`,
+  //    lifting with zero dangling `MergePhi`s.
+  {
+    std::vector<uint8_t> text(0xA0, 0xCC);
+    // 0x140001000 (entry): mov eax, 1; test ecx, ecx; jz 0x140001010; jmp 0x140001030
+    //   0x00..0x04: mov eax, 1 (5)
+    //   0x05..0x06: test ecx, ecx (2)
+    //   0x07..0x08: jz +7 (-> 0x10)
+    //   0x09..0x0a: jmp +0x25 (-> 0x30)
+    const std::vector<uint8_t> entry = {
+        0xB8, 0x01, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x74, 0x07, 0xEB, 0x25,
+    };
+    std::memcpy(text.data(), entry.data(), entry.size());
+    // 0x140001010..0x14000101F (B0..B3, depths 1..4): chain of 4 hops so `L_hdr <-> L_back`
+    // (depths 3..4) closes before `B` (depth 5) arrives at `A`.
+    const std::vector<uint8_t> hop4 = {0x90, 0xEB, 0x01, 0x90};  // nop; jmp +1 (-> +4)
+    std::memcpy(text.data() + 0x10, hop4.data(), hop4.size());
+    std::memcpy(text.data() + 0x14, hop4.data(), hop4.size());
+    std::memcpy(text.data() + 0x18, hop4.data(), hop4.size());
+    std::memcpy(text.data() + 0x1C, hop4.data(), hop4.size());
+    // 0x140001020 (B, depth 5): mov eax, 2; jmp 0x140001030
+    const std::vector<uint8_t> bblk = {0xB8, 0x02, 0x00, 0x00, 0x00, 0xEB, 0x09};
+    std::memcpy(text.data() + 0x20, bblk.data(), bblk.size());
+    // 0x140001030 (A, depth 1): jmp 0x140001040 (evaluates with eax=1 before B arrives at depth 5)
+    const std::vector<uint8_t> ablk = {0xEB, 0x0E};
+    std::memcpy(text.data() + 0x30, ablk.data(), ablk.size());
+    // 0x140001040 (P): cmp eax, 1; je 0x140001050; ret
+    const std::vector<uint8_t> pblk = {0x83, 0xF8, 0x01, 0x74, 0x0B, 0xC3};
+    std::memcpy(text.data() + 0x40, pblk.data(), pblk.size());
+    // 0x140001050 (L_hdr, depth 3): test edx, edx; jnz 0x140001060; ret
+    const std::vector<uint8_t> lhdr = {0x85, 0xD2, 0x75, 0x0C, 0xC3};
+    std::memcpy(text.data() + 0x50, lhdr.data(), lhdr.size());
+    // 0x140001060 (L_back, depth 4): mov edx, 2; jmp 0x140001050
+    const std::vector<uint8_t> lback = {0xBA, 0x02, 0x00, 0x00, 0x00, 0xEB, 0xE9};
+    std::memcpy(text.data() + 0x60, lback.data(), lback.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    // Key `P` and the cycle (`>= 0x140001040`) by concrete `RAX` while letting `A` (`0x140001030`)
+    // merge `eax=1` and `eax=2`, so widening `A` orphans `P(eax=1)` and detaches `L_hdr <-> L_back`.
+    opts.node_key.custom_key_fn = [base](const ConcolicStateView& view, VA next_addr, uint64_t h) -> uint64_t {
+      if (next_addr >= base + 0x40) {
+        if (auto rax = view.read_reg("RAX")) return h ^ (*rax + 17ULL);
+      }
+      return h;
+    };
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    int dead_cycle_nodes = 0;
+    for (const auto& n : walk.nodes()) {
+      if (n.key.is_block_entry() && (n.addr == base + 0x50 || n.addr == base + 0x60) && n.dead) {
+        ++dead_cycle_nodes;
+      }
+    }
+    EXPECT_GE(dead_cycle_nodes, 2);
+    EvalLiftResult lifted = lift_eval_walk(walk, "unreachable_cycle_lift", /*attach_site_bundles=*/false);
+    std::string err;
+    ASSERT_NE(lifted.module, nullptr);
+    EXPECT_TRUE(lifted.module->verify(&err)) << err;
+  }
+}
+
+TEST(EvalWalkTest, PerCaseCorrelatedGprRecoveryMultiTargetSwitch) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA rdata_va = 0x140002000ULL;
+
+  // 1. 2-way `select(cond, T0, T1)` recovers correlated GPR (`r11`, identical polarity),
+  //    inverted-polarity GPR (`r12`, `cmovnz`), and affine stack-pointer wrapper (`rbx = select(...) + 8`)
+  //    per target case in a single straight-line block.
+  {
+    std::vector<uint8_t> rdata;
+    append_u32(rdata, 0x100u);
+    append_u32(rdata, 0x200u);
+
+    std::vector<uint8_t> text(0x100, 0xCC);
+    const VA t0 = base + 0xA0;
+    const VA t1 = base + 0xC0;
+    const VA rdata_p4 = rdata_va + 4;
+
+    // 0x140001000: branchless cmovz/cmovnz select on `(ecx & 1) == 0`:
+    //   when ZF=1 (`(ecx & 1) == 0`): rax = T1, r11 = rdata+4, rbx = rsp-0x20, r12d = 0x30
+    //   when ZF=0 (`(ecx & 1) != 0`): rax = T0, r11 = rdata+0, rbx = rsp-0x10, r12d = 0x40
+    size_t p = 0;
+    auto emit_bytes = [&](const std::vector<uint8_t>& b) {
+      std::memcpy(text.data() + p, b.data(), b.size());
+      p += b.size();
+    };
+    auto emit_movabs = [&](uint8_t rex, uint8_t op, uint64_t imm) {
+      text[p++] = rex;
+      text[p++] = op;
+      std::memcpy(text.data() + p, &imm, 8);
+      p += 8;
+    };
+    emit_bytes({
+        0xC7, 0x44, 0x24, 0xF0, 0x11, 0x11, 0x00, 0x00,  // mov dword ptr [rsp-0x10], 0x1111
+        0xC7, 0x44, 0x24, 0xE0, 0x22, 0x22, 0x00, 0x00,  // mov dword ptr [rsp-0x20], 0x2222
+    });
+    emit_movabs(0x48, 0xB8, t0);        // movabs rax, t0
+    emit_movabs(0x48, 0xBA, t1);        // movabs rdx, t1
+    emit_movabs(0x49, 0xBB, rdata_va);  // movabs r11, rdata_va
+    emit_movabs(0x49, 0xBA, rdata_p4);  // movabs r10, rdata_va + 4
+    emit_bytes({
+        0x48, 0x8D, 0x5C, 0x24, 0xE8,        // lea rbx, [rsp-0x18]
+        0x48, 0x8D, 0x74, 0x24, 0xD8,        // lea rsi, [rsp-0x28]
+        0x41, 0xBC, 0x30, 0x00, 0x00, 0x00,  // mov r12d, 0x30
+        0x41, 0xBD, 0x40, 0x00, 0x00, 0x00,  // mov r13d, 0x40
+        0xF7, 0xC1, 0x01, 0x00, 0x00, 0x00,  // test ecx, 1
+        0x48, 0x0F, 0x44, 0xC2,              // cmovz rax, rdx
+        0x4D, 0x0F, 0x44, 0xDA,              // cmovz r11, r10
+        0x48, 0x0F, 0x44, 0xDE,              // cmovz rbx, rsi
+        0x45, 0x0F, 0x45, 0xE5,              // cmovnz r12d, r13d
+        0x48, 0x83, 0xC3, 0x08,              // add rbx, 8
+        0xFF, 0xE0,                          // jmp rax
+    });
+    ASSERT_LT(p, 0xA0u);
+
+    // T0 & T1: mov eax, [r11]; add eax, [rbx]; add eax, r12d; ret
+    const std::vector<uint8_t> target_body = {0x41, 0x8B, 0x03, 0x03, 0x03, 0x44, 0x01, 0xE0, 0xC3};
+    std::memcpy(text.data() + 0xA0, target_body.data(), target_body.size());
+    std::memcpy(text.data() + 0xC0, target_body.data(), target_body.size());
+
+    WalkHarness h(build_pe64(text, rdata));
+    h.ov.add_region(rdata_va, rdata, MemoryMutability::Constant, "rdata");
+
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 4;
+    opts.indirect.finite_domain = true;
+    opts.indirect.recover_regs = true;
+    opts.post_opt.level = ConcolicOptLevel::RegsOnly;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_EQ(rep.vm_exits, 2u);
+    EXPECT_TRUE(rep.unresolved_sites.empty());
+    const std::string ir = rep.module->to_ir_string();
+    // T0: 0x100 + 0x1111 + 0x40 = 0x1251 (4689); T1: 0x200 + 0x2222 + 0x30 = 0x2452 (9298).
+    EXPECT_NE(ir.find("4689"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("9298"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("load "), std::string::npos) << ir;
+  }
+
+  // 2. Two arms mapping to the same target T0 with inconsistent r11 (R0 != R_diff) reject T0 recovery,
+  //    while T1's unique consistent arm still recovers R1.
+  {
+    std::vector<uint8_t> rdata;
+    append_u32(rdata, 0x11223344u);  // 287454020
+    append_u32(rdata, 0x55667788u);  // 1432778632
+    append_u32(rdata, 0x99AABBCBu);  // 2578103243
+
+    std::vector<uint8_t> text(0x100, 0xCC);
+    const VA t0 = base + 0xC0;
+    const VA t1 = base + 0xE0;
+
+    // 0x140001000: r10 = ((r8 ^ r9) ^ r8) ^ r9; test ecx, 1; jz 0x140001034
+    const std::vector<uint8_t> entry = {
+        0x4D, 0x89, 0xC2, 0x4D, 0x31, 0xCA, 0x4D, 0x31, 0xC2, 0x4D,
+        0x31, 0xCA, 0xF7, 0xC1, 0x01, 0x00, 0x00, 0x00, 0x74, 0x20,
+    };
+    std::memcpy(text.data(), entry.data(), entry.size());
+
+    auto write_arm = [&](size_t at, VA tgt, VA reg_val, uint8_t jmp_disp8) {
+      size_t p = at;
+      text[p++] = 0x48;
+      text[p++] = 0xB8;
+      std::memcpy(text.data() + p, &tgt, 8);
+      p += 8;
+      text[p++] = 0x4C;
+      text[p++] = 0x01;
+      text[p++] = 0xD0;
+      text[p++] = 0x49;
+      text[p++] = 0xBB;
+      std::memcpy(text.data() + p, &reg_val, 8);
+      p += 8;
+      text[p++] = 0x4D;
+      text[p++] = 0x01;
+      text[p++] = 0xD3;
+      text[p++] = 0xEB;
+      text[p++] = jmp_disp8;
+    };
+
+    // 0x140001014 (arm_a): T0 with rdata_va + 0, jmp 0x1400010A0
+    write_arm(0x14, t0, rdata_va + 0, 0x70);
+    // 0x140001034 (arm_bc): test edx, 1; jz 0x14000105C
+    const std::vector<uint8_t> arm_bc = {0xF7, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x74, 0x20};
+    std::memcpy(text.data() + 0x34, arm_bc.data(), arm_bc.size());
+    // 0x14000103C (arm_b): T0 with rdata_va + 8, jmp 0x1400010A0
+    write_arm(0x3C, t0, rdata_va + 8, 0x48);
+    // 0x14000105C (arm_c): T1 with rdata_va + 4, jmp 0x1400010A0
+    write_arm(0x5C, t1, rdata_va + 4, 0x28);
+
+    // 0x1400010A0: jmp rax
+    text[0xA0] = 0xFF;
+    text[0xA1] = 0xE0;
+
+    // 0x1400010C0 (T0) & 0x1400010E0 (T1): mov eax, dword ptr [r11]; ret
+    const std::vector<uint8_t> read_r11 = {0x41, 0x8B, 0x03, 0xC3};
+    std::memcpy(text.data() + 0xC0, read_r11.data(), read_r11.size());
+    std::memcpy(text.data() + 0xE0, read_r11.data(), read_r11.size());
+
+    WalkHarness h(build_pe64(text, rdata));
+    h.ov.add_region(rdata_va, rdata, MemoryMutability::Constant, "rdata");
+
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 4;
+    opts.indirect.finite_domain = true;
+    opts.indirect.recover_regs = true;
+    opts.post_opt.level = ConcolicOptLevel::RegsOnly;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_EQ(rep.vm_exits, 2u);
+    EXPECT_TRUE(rep.unresolved_sites.empty());
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("1432778632"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("287454020"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("2578103243"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("load i32"), std::string::npos) << ir;
+  }
+}

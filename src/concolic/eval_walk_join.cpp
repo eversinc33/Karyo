@@ -296,6 +296,7 @@ void EvalWalk::update_loop_header_phi_domains(const WalkNode& node) {
 }
 
 void EvalWalk::mark_node_as_loop_header(WalkNode& node) {
+  node.has_seen_back_edge = true;
   if (node.is_loop_header) return;
   node.is_loop_header = true;
   for (const auto& m : node.merges) {
@@ -517,6 +518,7 @@ void EvalWalk::concretize_state_under_known(EvalState& st, WalkPathMeta& meta, c
 
 void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete) {
   if (out_lost_concrete) *out_lost_concrete = false;
+  const size_t k = node.incoming.size();
   // Snapshot previous merge PHIs so loop-header fixpoint iteration reuses their `phi_value`s
   // (including diamond merges newly promoted to loop headers on a back-edge).
   std::map<std::tuple<bool, uint64_t, uint32_t>, std::pair<ValueId, uint64_t>> prev_carried_phis;
@@ -524,7 +526,9 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
     merge_defs_.erase(m.phi_value);
     merge_way_phi_.erase(m.phi_value);
     merge_arm_is_stack_ptr_.erase(m.phi_value);
-    if (m.carried || node.is_loop_header) {
+    if (k <= 1) {
+      facts_.clear_values(m.phi_value);
+    } else if (m.carried || node.is_loop_header) {
       const uint64_t seq = m.carried ? m.phi_created_seq : 0;
       prev_carried_phis.emplace(std::make_tuple(m.memory, m.at, m.size), std::make_pair(m.phi_value, seq));
     }
@@ -536,7 +540,6 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
     inc.merge_is_stack_ptr.clear();
   }
 
-  const size_t k = node.incoming.size();
   if (k == 0) return;
   if (k == 1) {
     node.incoming[0].way_value = 0;
@@ -878,6 +881,7 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
     return *v;
   };
 
+  std::unordered_set<ValueId> reused_phis;
   for (const auto& run : runs) {
     std::vector<ValueId> vals(k, 0);
     std::vector<bool> arm_stk(k, false);
@@ -973,6 +977,7 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
         phi_val = pit->second.first;
         phi_seq = pit->second.second != 0 ? pit->second.second : ++eval_clock_;
         unknown_origins_[phi_val].index = merge_idx;
+        reused_phis.insert(phi_val);
       }
     }
     if (phi_val == 0) {
@@ -1016,6 +1021,13 @@ void EvalWalk::rebuild_node_entry_state(WalkNode& node, bool* out_lost_concrete)
       merge_defs_[phi_val] = sel;
       merge_way_phi_[phi_val] = wp;
       merge_arm_is_stack_ptr_[phi_val] = std::move(arm_stk);
+    }
+  }
+
+  for (const auto& [slot, prev_pair] : prev_carried_phis) {
+    (void)slot;
+    if (!reused_phis.contains(prev_pair.first)) {
+      facts_.clear_values(prev_pair.first);
     }
   }
 

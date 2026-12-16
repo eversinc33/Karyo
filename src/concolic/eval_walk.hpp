@@ -469,6 +469,12 @@ struct WalkRetSite {
 
 /// Open indirect transfer site preserved on a `WalkNode` terminator (for reporting and `resume()`).
 struct WalkOpenIndirect {
+  struct CaseRegOverride {
+    uint32_t compact_off = 0;
+    VA value = 0;
+    bool is_stack_ptr = false;
+  };
+
   uint64_t site_id = 0;
   uint32_t node_id = 0;
   VA insn_va = 0;
@@ -487,6 +493,7 @@ struct WalkOpenIndirect {
   std::map<ValueId, uint64_t> known;
   ValueFacts::Constraints constraints;
   std::unordered_set<VA> forced_cases;
+  std::unordered_map<VA, std::vector<CaseRegOverride>> per_case_recovered_regs;
   size_t pre_call_effect_count = 0;  // Effect count before speculative tail-call arg loads
 };
 
@@ -580,6 +587,7 @@ struct WalkNode {
   bool evaluated = false;
   bool pending_rebuild = false;
   bool is_loop_header = false;
+  bool has_seen_back_edge = false;
   bool dead = false;
 
   // Instruction-local `Unique`, locked-atomic, & forced-store state carried ONLY into mid-block continuation nodes.
@@ -790,6 +798,9 @@ class EvalWalk {
   /// Concretizes a full-width architectural GPR (`compact_off`) in the saved snapshot of open site `site_id`.
   bool recover_site_reg(uint64_t site_id, uint32_t compact_off, VA reg_va, bool is_stack_ptr);
 
+  /// Records a per-target-case full-width architectural GPR (`compact_off`) override on open site `site_id`.
+  bool recover_site_case_reg(uint64_t site_id, VA target_va, uint32_t compact_off, VA reg_va, bool is_stack_ptr);
+
   /// Closes the open default on a `Switch` terminator owned by `site_id` (collapsing 1-case switches to `Branch`).
   bool close_open_switch_default(uint64_t site_id);
 
@@ -861,6 +872,11 @@ class EvalWalk {
   void mark_node_as_loop_header(WalkNode& node);
   void mark_reachable_domain_dirty(uint32_t root_id);
 
+  uint64_t alloc_deterministic_synthetic_tag(WalkNodeKey& key, uint64_t kind_tag, const WalkNodeKey& from_key,
+                                             uint64_t edge_tag, uint64_t extra1, uint64_t extra2) const;
+  void apply_recovered_reg_to_state(EvalState& st, WalkPathMeta& meta, uint32_t compact_off, VA reg_va,
+                                    bool is_stack_ptr);
+
   uint32_t get_or_create_node(const WalkNodeKey& key, uint32_t topo_depth);
   void enqueue_ready(uint32_t node_id);
   void unqueue_node(uint32_t node_id);
@@ -918,12 +934,12 @@ class EvalWalk {
                                    const std::map<ValueId, uint64_t>& known,
                                    const ValueFacts::Constraints& constraints);
 
-  void emit_open_indirect_switch(uint32_t node_id, VA site_pc, VA call_next_va, WalkIndirectXferKind xfer_kind,
-                                 ValueId target_val, const std::vector<VA>& targets, bool keep_open_default,
-                                 bool exhaustive, const EvalState& st, const WalkPathMeta& meta,
-                                 const std::map<ValueId, uint64_t>& known, const ValueFacts::Constraints& constraints,
-                                 const std::optional<WalkRetMeta>& ret_meta, bool bypass_defer,
-                                 uint64_t reuse_site_id = 0);
+  void emit_open_indirect_switch(
+      uint32_t node_id, VA site_pc, VA call_next_va, WalkIndirectXferKind xfer_kind, ValueId target_val,
+      const std::vector<VA>& targets, bool keep_open_default, bool exhaustive, const EvalState& st,
+      const WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known, const ValueFacts::Constraints& constraints,
+      const std::optional<WalkRetMeta>& ret_meta, bool bypass_defer, uint64_t reuse_site_id = 0,
+      const std::unordered_map<VA, std::vector<WalkOpenIndirect::CaseRegOverride>>* per_case_regs = nullptr);
 
   WalkOpenIndirect make_open_site(uint32_t node_id, VA site_pc, VA block_va, WalkIndirectXferKind xfer_kind,
                                   ValueId target_val, const std::string& target_kind,
@@ -960,7 +976,6 @@ class EvalWalk {
 
   uint64_t next_site_id_ = 1;
   uint64_t next_clobber_site_id_ = 1;
-  uint64_t next_synthetic_tag_ = 1;
   uint64_t eval_clock_ = 0;
   uint32_t indirect_expansions_used_ = 0;
   std::unordered_map<uint64_t, uint32_t> site_id_to_node_;
