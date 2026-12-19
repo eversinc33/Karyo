@@ -5,6 +5,7 @@
 
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/IR/PassManager.h>
@@ -18,6 +19,7 @@
 
 namespace llvm {
 class IRBuilderBase;
+class LoadInst;
 class SwitchInst;
 }  // namespace llvm
 
@@ -34,7 +36,9 @@ uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& 
 /// `ICmp`-rooted S-box consumers, and Myhill-Nerode permuted state-chains over 0..3 inputs) into
 /// direct arithmetic/bitwise/select IR and fuses bit-parallel Boolean trees, multi-digit
 /// carry/borrow ripple chains, slice reductions, and equality chains into wide scalar operations.
-uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr, uint32_t max_combos = 65536);
+/// When `demand_loads` is non-null, only `addrspace(1)` loads in `*demand_loads` are analyzed.
+uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr, uint32_t max_combos = 65536,
+                   const llvm::DenseSet<const llvm::LoadInst*>* demand_loads = nullptr);
 
 /// Promotes constant-offset RSP/ESP (`karyo_stack`) accesses from `addrspace(1)` to `addrspace(0)`.
 uint32_t promote_stack(llvm::Module& mod, Arch arch);

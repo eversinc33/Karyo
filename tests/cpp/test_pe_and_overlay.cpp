@@ -1032,6 +1032,117 @@ TEST(PEImageTest, Win32AbiDbGeneratedTableWdmFastcallVariadicAndDiagnostics) {
   EXPECT_FALSE(amsg->is_stdcall);
   EXPECT_EQ(amsg->num_args, 1u);
 
+  // x64 WDK/WDM/SEH APIs from MinGW-w64 x64 headers and Code Integrity exports.
+  auto ke_acq = karyo::lookup_win32_api("KeAcquireSpinLockRaiseToDpc");
+  ASSERT_TRUE(ke_acq.has_value());
+  EXPECT_TRUE(ke_acq->has_known_arity());
+  EXPECT_EQ(ke_acq->num_args, 1u);
+  EXPECT_FALSE(ke_acq->is_stdcall);
+  EXPECT_FALSE(ke_acq->is_fastcall);
+  EXPECT_FALSE(ke_acq->is_noreturn);
+  EXPECT_FALSE(ke_acq->is_variadic);
+  EXPECT_TRUE(ke_acq->is_x64_only);
+
+  auto ex_slist = karyo::lookup_win32_api("ExQueryDepthSList");
+  ASSERT_TRUE(ex_slist.has_value());
+  EXPECT_TRUE(ex_slist->has_known_arity());
+  EXPECT_EQ(ex_slist->num_args, 1u);
+  EXPECT_FALSE(ex_slist->is_stdcall);
+  EXPECT_FALSE(ex_slist->is_fastcall);
+  EXPECT_FALSE(ex_slist->is_noreturn);
+  EXPECT_TRUE(ex_slist->is_x64_only);
+
+  auto wmi_prov = karyo::lookup_win32_api("IoWMIDeviceObjectToProviderId");
+  ASSERT_TRUE(wmi_prov.has_value());
+  EXPECT_TRUE(wmi_prov->has_known_arity());
+  EXPECT_EQ(wmi_prov->num_args, 1u);
+  EXPECT_FALSE(wmi_prov->is_stdcall);
+  EXPECT_FALSE(wmi_prov->is_fastcall);
+  EXPECT_FALSE(wmi_prov->is_noreturn);
+  EXPECT_TRUE(wmi_prov->is_x64_only);
+
+  auto wmi_trace = karyo::lookup_win32_api("WmiTraceMessage");
+  ASSERT_TRUE(wmi_trace.has_value());
+  EXPECT_TRUE(wmi_trace->is_variadic);
+  EXPECT_FALSE(wmi_trace->has_known_arity());
+  EXPECT_FALSE(wmi_trace->is_stdcall);
+  EXPECT_FALSE(wmi_trace->is_fastcall);
+  EXPECT_FALSE(wmi_trace->is_x64_only);
+  EXPECT_EQ(wmi_trace->num_args, karyo::Win32ApiSig::kUnknownArity);
+  EXPECT_EQ(wmi_trace->x86_stdcall_pop_bytes(), 0u);
+
+  auto seh_handler = karyo::lookup_win32_api("__C_specific_handler");
+  ASSERT_TRUE(seh_handler.has_value());
+  EXPECT_TRUE(seh_handler->has_known_arity());
+  EXPECT_EQ(seh_handler->num_args, 4u);
+  EXPECT_FALSE(seh_handler->is_stdcall);
+  EXPECT_FALSE(seh_handler->is_fastcall);
+  EXPECT_FALSE(seh_handler->is_noreturn);
+  EXPECT_TRUE(seh_handler->is_x64_only);
+
+  auto nt_job_tok = karyo::lookup_win32_api("NtOpenJobObjectToken");
+  ASSERT_TRUE(nt_job_tok.has_value());
+  EXPECT_TRUE(nt_job_tok->has_known_arity());
+  EXPECT_EQ(nt_job_tok->num_args, 3u);
+  EXPECT_TRUE(nt_job_tok->is_x64_only);
+  EXPECT_EQ(nt_job_tok->x86_stdcall_pop_bytes(), 0u);
+
+  auto ci_free = karyo::lookup_win32_api("CiFreePolicyInfo");
+  ASSERT_TRUE(ci_free.has_value());
+  EXPECT_TRUE(ci_free->has_known_arity());
+  EXPECT_EQ(ci_free->num_args, 1u);
+  EXPECT_TRUE(ci_free->is_stdcall);
+  EXPECT_FALSE(ci_free->is_fastcall);
+  EXPECT_FALSE(ci_free->is_noreturn);
+  EXPECT_FALSE(ci_free->is_x64_only);
+  EXPECT_EQ(ci_free->x86_stdcall_pop_bytes(), 4u);
+
+  auto ci_validate = karyo::lookup_win32_api("CiValidateFileObject");
+  ASSERT_TRUE(ci_validate.has_value());
+  EXPECT_TRUE(ci_validate->has_known_arity());
+  EXPECT_EQ(ci_validate->num_args, 8u);
+  EXPECT_TRUE(ci_validate->is_stdcall);
+  EXPECT_FALSE(ci_validate->is_fastcall);
+  EXPECT_FALSE(ci_validate->is_noreturn);
+  EXPECT_FALSE(ci_validate->is_x64_only);
+  EXPECT_EQ(ci_validate->x86_stdcall_pop_bytes(), 32u);
+
+  auto ps_peb = karyo::lookup_win32_api("PsGetProcessPeb");
+  ASSERT_TRUE(ps_peb.has_value());
+  EXPECT_TRUE(ps_peb->has_known_arity());
+  EXPECT_EQ(ps_peb->num_args, 1u);
+  EXPECT_TRUE(ps_peb->is_stdcall);
+  EXPECT_FALSE(ps_peb->is_fastcall);
+  EXPECT_FALSE(ps_peb->is_noreturn);
+  EXPECT_FALSE(ps_peb->is_x64_only);
+  EXPECT_EQ(ps_peb->x86_stdcall_pop_bytes(), 4u);
+
+  // x64-only header entries must fail closed on Arch::X86 unless COFF `@N` decoration is present.
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86_64, "NtOpenJobObjectToken"),
+            karyo::Win32ApiAbiStatus::Known);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86, "NtOpenJobObjectToken"),
+            karyo::Win32ApiAbiStatus::NotFound);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86, "NtOpenJobObjectToken@12"),
+            karyo::Win32ApiAbiStatus::Known);
+  EXPECT_EQ(karyo::win32_stdcall_pop_bytes("NtOpenJobObjectToken"), 0u);
+  EXPECT_EQ(karyo::win32_stdcall_pop_bytes("NtOpenJobObjectToken@12"), 12u);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86_64, "KeAcquireSpinLockRaiseToDpc"),
+            karyo::Win32ApiAbiStatus::Known);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86, "KeAcquireSpinLockRaiseToDpc"),
+            karyo::Win32ApiAbiStatus::NotFound);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86, "WmiTraceMessage"), karyo::Win32ApiAbiStatus::Known);
+  EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86, "PsGetProcessPeb"), karyo::Win32ApiAbiStatus::Known);
+
+  // Kernel data globals and compiler stack-probe helpers must stay excluded.
+  EXPECT_FALSE(karyo::lookup_win32_api("IoFileObjectType").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("KdDebuggerNotPresent").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("MmHighestUserAddress").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("MmSystemRangeStart").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("PsLoadedModuleList").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("PsProcessType").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("PsThreadType").has_value());
+  EXPECT_FALSE(karyo::lookup_win32_api("__chkstk").has_value());
+
   // Unified ABI classifier across x86 and x64.
   EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86_64, "VirtualAlloc"), karyo::Win32ApiAbiStatus::Known);
   EXPECT_EQ(karyo::classify_win32_api_abi(karyo::Arch::X86_64, "DbgPrint"), karyo::Win32ApiAbiStatus::Known);

@@ -12,6 +12,8 @@
 
 #include <opcodes.hh>
 
+#include <llvm/IR/Instructions.h>
+
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -2493,4 +2495,781 @@ TEST(EvalWalkTest, PerCaseCorrelatedGprRecoveryMultiTargetSwitch) {
     EXPECT_EQ(ir.find("2578103243"), std::string::npos) << ir;
     EXPECT_NE(ir.find("load i32"), std::string::npos) << ir;
   }
+}
+
+TEST(EvalWalkTest, LutIndirectJumpAndPerCaseRegRecovery) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA rdata_va = 0x140002000ULL;
+
+  // Build `.rdata` LUTs for a 2-way `(ecx & 1)` jump target using `bswap(lut0[idx]) ^ lut1[idx]`:
+  //   idx=0 -> 0x140001080 (T0), idx=1 -> 0x1400010A0 (T1)
+  // Plus correlated per-case LUTs for `r11` and `r8`:
+  //   r11: {rdata_va + 0x30, rdata_va + 0x34}, r8: {0x111, 0x222}
+  //   [r11]: {0x1000, 0x2000} -> T0 returns 0x1111 (4369), T1 returns 0x2222 (8738).
+  const uint32_t lut1_0 = 0x11223344u;
+  const uint32_t lut1_1 = 0x55667788u;
+  auto bswap32 = [](uint32_t v) -> uint32_t {
+    return ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
+  };
+  std::vector<uint8_t> rdata;
+  append_u32(rdata, bswap32(0x1080u ^ lut1_0));  // +0x00: lut0[0]
+  append_u32(rdata, bswap32(0x10A0u ^ lut1_1));  // +0x04: lut0[1]
+  append_u32(rdata, lut1_0);                     // +0x08: lut1[0]
+  append_u32(rdata, lut1_1);                     // +0x0C: lut1[1]
+  append_u64(rdata, rdata_va + 0x30);            // +0x10: lut_r11[0]
+  append_u64(rdata, rdata_va + 0x38);            // +0x18: lut_r11[1] (actually +0x34 below, align nicely)
+  // Fix +0x18 to rdata_va + 0x34:
+  rdata.resize(0x18);
+  append_u64(rdata, rdata_va + 0x34);  // +0x18: lut_r11[1]
+  append_u32(rdata, 0x111u);           // +0x20: lut_r8[0]
+  append_u32(rdata, 0x222u);           // +0x24: lut_r8[1]
+  append_u32(rdata, 0u);               // +0x28: pad
+  append_u32(rdata, 0u);               // +0x2C: pad
+  append_u32(rdata, 0x1000u);          // +0x30: payload[0]
+  append_u32(rdata, 0x2000u);          // +0x34: payload[1]
+
+  std::vector<uint8_t> text(0x100, 0xCC);
+  size_t p = 0;
+  auto emit = [&](const std::vector<uint8_t>& b) {
+    std::memcpy(text.data() + p, b.data(), b.size());
+    p += b.size();
+  };
+  auto emit_movabs = [&](uint8_t rex, uint8_t op, uint64_t imm) {
+    text[p++] = rex;
+    text[p++] = op;
+    std::memcpy(text.data() + p, &imm, 8);
+    p += 8;
+  };
+  emit({
+      0x89, 0xC8,        // mov eax, ecx
+      0x83, 0xE0, 0x01,  // and eax, 1
+      0x41, 0x89, 0xC2,  // mov r10d, eax
+  });
+  emit_movabs(0x48, 0xBB, rdata_va);  // movabs rbx, rdata_va
+  emit({
+      0x42, 0x8B, 0x04, 0x93,        // mov eax, dword ptr [rbx + r10*4]
+      0x0F, 0xC8,                    // bswap eax
+      0x42, 0x33, 0x44, 0x93, 0x08,  // xor eax, dword ptr [rbx + r10*4 + 8]
+  });
+  emit_movabs(0x48, 0xBA, 0x140000000ULL);  // movabs rdx, 0x140000000
+  emit({
+      0x48, 0x01, 0xD0,              // add rax, rdx
+      0x4E, 0x8B, 0x5C, 0xD3, 0x10,  // mov r11, qword ptr [rbx + r10*8 + 0x10]
+      0x46, 0x8B, 0x44, 0x93, 0x20,  // mov r8d, dword ptr [rbx + r10*4 + 0x20]
+      0xFF, 0xE0,                    // jmp rax
+  });
+  ASSERT_LT(p, 0x80u);
+
+  const std::vector<uint8_t> target_body = {
+      0x41, 0x8B, 0x03,  // mov eax, dword ptr [r11]
+      0x44, 0x01, 0xC0,  // add eax, r8d
+      0xC3,              // ret
+  };
+  std::memcpy(text.data() + 0x80, target_body.data(), target_body.size());
+  std::memcpy(text.data() + 0xA0, target_body.data(), target_body.size());
+
+  WalkHarness h(build_pe64(text, rdata));
+  h.ov.add_region(rdata_va, rdata, MemoryMutability::Constant, "rdata");
+
+  // 1. With `image_loads_in_walk = false` and `refine_fold_luts = false`, fast clone cannot fold the LUTs.
+  {
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.indirect.finite_domain = true;
+    opts.indirect.image_loads_in_walk = false;
+    opts.indirect.refine_fold_luts = false;
+    opts.post_opt.level = ConcolicOptLevel::RegsOnly;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_EQ(rep.vm_exits, 0u);
+    EXPECT_FALSE(rep.unresolved_sites.empty());
+  }
+
+  // 2. With `image_loads_in_walk = false`, `refine_fold_luts = true`, and `recover_regs = true`,
+  //    a single `explore()` resolves both targets, recovers per-case `(r11, r8)`, and eliminates
+  //    loads in both switch target arms under `RegsOnly`.
+  {
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.indirect.finite_domain = true;
+    opts.indirect.image_loads_in_walk = false;
+    opts.indirect.refine_fold_luts = true;
+    opts.indirect.recover_regs = true;
+    opts.post_opt.level = ConcolicOptLevel::RegsOnly;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_EQ(rep.vm_exits, 2u);
+    EXPECT_TRUE(rep.unresolved_sites.empty());
+    EXPECT_TRUE(rep.jump_indirect_sites.empty());
+
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("4369"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("8738"), std::string::npos) << ir;
+
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const llvm::SwitchInst* sw = nullptr;
+    for (const llvm::BasicBlock& bb : *fn) {
+      if (const auto* s = llvm::dyn_cast<llvm::SwitchInst>(bb.getTerminator())) {
+        sw = s;
+        break;
+      }
+    }
+    ASSERT_NE(sw, nullptr);
+    ASSERT_EQ(sw->getNumCases(), 2u);
+    for (const auto& c : sw->cases()) {
+      const llvm::BasicBlock* dst = c.getCaseSuccessor();
+      for (const llvm::Instruction& I : *dst) {
+        EXPECT_FALSE(llvm::isa<llvm::LoadInst>(&I)) << "Unexpected load in switch arm: " << ir;
+      }
+    }
+  }
+}
+
+TEST(EvalWalkTest, KeyAwareCycleClosingGuard) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA rdata_va = 0x140002000ULL;
+
+  // 1. Reused handler VA at a different `hash_regs_in_ranges` register value (`r11_new != r11_anc`)
+  //    is NOT cycle-closing and still recovers per-case GPRs cleanly.
+  {
+    std::vector<uint8_t> rdata;
+    append_u32(rdata, 0x11111111u);
+    append_u32(rdata, 0x22222222u);
+
+    std::vector<uint8_t> text(0x100, 0xCC);
+    const VA va_handler = base + 0x20;
+    const VA va_done = base + 0x80;
+
+    auto put_jcc32 = [&](size_t at, uint8_t cc2, VA dst) {
+      text[at] = 0x0F;
+      text[at + 1] = cc2;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 6));
+      std::memcpy(text.data() + at + 2, &rel, 4);
+    };
+
+    // 0x140001000 (entry): movabs r11, rdata_va; mov r8d, 0x10; jmp 0x140001020
+    size_t p = 0;
+    text[p++] = 0x49;
+    text[p++] = 0xBB;
+    std::memcpy(text.data() + p, &rdata_va, 8);
+    p += 8;
+    const std::vector<uint8_t> entry_tail = {
+        0x41, 0xB8, 0x10, 0x00, 0x00, 0x00,  // mov r8d, 0x10
+        0xEB, 0x0E,                          // jmp +0x0E (-> 0x20)
+    };
+    std::memcpy(text.data() + p, entry_tail.data(), entry_tail.size());
+    p += entry_tail.size();
+    ASSERT_EQ(p, 0x12u);
+
+    // 0x140001020 (handler): cmp r8d, 0x10; jne done; test ecx, 1; jz done; ...
+    p = 0x20;
+    const std::vector<uint8_t> cmp_r8 = {0x41, 0x83, 0xF8, 0x10};
+    std::memcpy(text.data() + p, cmp_r8.data(), cmp_r8.size());
+    p += cmp_r8.size();
+    put_jcc32(p, 0x85, va_done);  // jne va_done
+    p += 6;
+    const std::vector<uint8_t> tst_ecx = {0xF7, 0xC1, 0x01, 0x00, 0x00, 0x00};
+    std::memcpy(text.data() + p, tst_ecx.data(), tst_ecx.size());
+    p += tst_ecx.size();
+    put_jcc32(p, 0x84, va_done);  // jz va_done
+    p += 6;
+
+    // Symbolic r10 = ((rdx ^ r9) ^ rdx) ^ r9; rax = va_handler + r10; r11 = (rdata_va + 4) + r10; r8d = 0x20; jmp rax
+    const std::vector<uint8_t> sym_zero = {
+        0x49, 0x89, 0xD2,  // mov r10, rdx
+        0x4D, 0x31, 0xCA,  // xor r10, r9
+        0x49, 0x31, 0xD2,  // xor r10, rdx
+        0x4D, 0x31, 0xCA,  // xor r10, r9
+    };
+    std::memcpy(text.data() + p, sym_zero.data(), sym_zero.size());
+    p += sym_zero.size();
+    text[p++] = 0x48;
+    text[p++] = 0xB8;
+    std::memcpy(text.data() + p, &va_handler, 8);
+    p += 8;
+    text[p++] = 0x4C;
+    text[p++] = 0x01;
+    text[p++] = 0xD0;  // add rax, r10
+    const VA rdata_p4 = rdata_va + 4;
+    text[p++] = 0x49;
+    text[p++] = 0xBB;
+    std::memcpy(text.data() + p, &rdata_p4, 8);
+    p += 8;
+    const std::vector<uint8_t> tail_jmp = {
+        0x4D, 0x01, 0xD3,                    // add r11, r10
+        0x41, 0xB8, 0x20, 0x00, 0x00, 0x00,  // mov r8d, 0x20
+        0xFF, 0xE0,                          // jmp rax
+    };
+    std::memcpy(text.data() + p, tail_jmp.data(), tail_jmp.size());
+    p += tail_jmp.size();
+    ASSERT_LT(p, 0x80u);
+
+    // 0x140001080 (done): mov eax, dword ptr [r11]; add eax, r8d; ret
+    const std::vector<uint8_t> done_code = {0x41, 0x8B, 0x03, 0x44, 0x01, 0xC0, 0xC3};
+    std::memcpy(text.data() + 0x80, done_code.data(), done_code.size());
+
+    WalkHarness h(build_pe64(text, rdata));
+    h.ov.add_region(rdata_va, rdata, MemoryMutability::Constant, "rdata");
+
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 4;
+    opts.node_key.hash_regs_in_ranges = {{rdata_va, rdata_va + 0x100}};
+    opts.indirect.finite_domain = true;
+    opts.indirect.recover_regs = true;
+    opts.post_opt.level = ConcolicOptLevel::RegsOnly;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_EQ(rep.vm_exits, 2u);
+    EXPECT_TRUE(rep.unresolved_sites.empty());
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("286331169"), std::string::npos) << ir;  // 0x11111111 + 0x10
+    EXPECT_NE(ir.find("572662338"), std::string::npos) << ir;  // 0x22222222 + 0x20
+    EXPECT_EQ(ir.find("load "), std::string::npos) << ir;
+  }
+
+  // 2. Native loop backedge (`hash_regs_in_ranges` empty) skips concrete loop-counter GPR recovery,
+  //    widening via `MergePhi` instead of unrolling the loop.
+  {
+    std::vector<uint8_t> text(0x100, 0xCC);
+    const VA va_hdr = base + 0x20;
+    const VA va_done = base + 0x60;
+
+    auto put_jcc32 = [&](size_t at, uint8_t cc2, VA dst) {
+      text[at] = 0x0F;
+      text[at + 1] = cc2;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 6));
+      std::memcpy(text.data() + at + 2, &rel, 4);
+    };
+
+    // 0x140001000 (entry): r10 = ((rdx ^ r8) ^ rdx) ^ r8; xor r11d, r11d; jmp 0x140001020
+    const std::vector<uint8_t> entry = {
+        0x49, 0x89, 0xD2,  // mov r10, rdx
+        0x4D, 0x31, 0xC2,  // xor r10, r8
+        0x49, 0x31, 0xD2,  // xor r10, rdx
+        0x4D, 0x31, 0xC2,  // xor r10, r8
+        0x45, 0x31, 0xDB,  // xor r11d, r11d
+        0xEB, 0x0F,        // jmp +0x0F (-> 0x20)
+    };
+    std::memcpy(text.data(), entry.data(), entry.size());
+
+    // 0x140001020 (loop_hdr): test ecx, ecx; jz done; inc r11; cmp r11, 100; jge done; add r11, r10;
+    //                         movabs rax, va_hdr; add rax, r10; jmp rax
+    size_t p = 0x20;
+    text[p++] = 0x85;
+    text[p++] = 0xC9;  // test ecx, ecx
+    put_jcc32(p, 0x84, va_done);
+    p += 6;
+    const std::vector<uint8_t> inc_cmp = {
+        0x49, 0xFF, 0xC3,        // inc r11
+        0x49, 0x83, 0xFB, 0x64,  // cmp r11, 100
+    };
+    std::memcpy(text.data() + p, inc_cmp.data(), inc_cmp.size());
+    p += inc_cmp.size();
+    put_jcc32(p, 0x8D, va_done);  // jge va_done
+    p += 6;
+    text[p++] = 0x4D;
+    text[p++] = 0x01;
+    text[p++] = 0xD3;  // add r11, r10
+    text[p++] = 0x48;
+    text[p++] = 0xB8;
+    std::memcpy(text.data() + p, &va_hdr, 8);
+    p += 8;
+    text[p++] = 0x4C;
+    text[p++] = 0x01;
+    text[p++] = 0xD0;  // add rax, r10
+    text[p++] = 0xFF;
+    text[p++] = 0xE0;  // jmp rax
+    ASSERT_LT(p, 0x60u);
+
+    // 0x140001060 (done): mov rax, r11; ret
+    const std::vector<uint8_t> done_code = {0x4C, 0x89, 0xD8, 0xC3};
+    std::memcpy(text.data() + 0x60, done_code.data(), done_code.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 4;
+    opts.indirect.finite_domain = true;
+    opts.indirect.recover_regs = true;
+    opts.post_opt.level = ConcolicOptLevel::RegsOnly;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_GE(rep.vm_exits, 1u);
+    EXPECT_TRUE(rep.unresolved_sites.empty());
+    EXPECT_LE(rep.unique_nodes, 8u);
+    EXPECT_GE(rep.merge_widens, 1u);
+  }
+}
+
+TEST(EvalWalkTest, IndirectEvalSoundnessGuards) {
+  constexpr VA base = 0x140001000ULL;
+
+  // 1. `FreezeInst` over unfrozen-condition `SelectInst` is rejected (does NOT fabricate `{T0, T1}`),
+  //    while `FreezeInst` over a frozen condition resolves cleanly.
+  {
+    std::vector<uint8_t> text(0x60, 0xCC);
+    text[0x00] = 0xFF;
+    text[0x01] = 0xE0;  // jmp rax
+    const std::vector<uint8_t> t0 = {0xB8, 0x0B, 0x00, 0x00, 0x00, 0xC3};
+    const std::vector<uint8_t> t1 = {0xB8, 0x16, 0x00, 0x00, 0x00, 0xC3};
+    std::memcpy(text.data() + 0x20, t0.data(), t0.size());
+    std::memcpy(text.data() + 0x30, t1.data(), t1.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.indirect.finite_domain = false;
+    opts.post_opt.level = ConcolicOptLevel::None;
+
+    ConcolicReport paused = explorer.explore(h.ov, opts);
+    ASSERT_EQ(paused.jump_indirect_sites.size(), 1u);
+    const uint64_t sid = paused.jump_indirect_sites[0].site_id;
+    const std::string bname = paused.jump_indirect_sites[0].block_name;
+
+    const std::string jind_name = std::string(intrinsics::kJumpIndirect);
+    const std::string bad_ir = "declare void @" + jind_name +
+                               "(i64, i64, i64)\n"
+                               "define i64 @sub_140001000(i64 %rcx) {\n"
+                               "entry:\n"
+                               "  %cmp = icmp eq i64 %rcx, 0\n"
+                               "  %sel = select i1 %cmp, i64 " +
+                               std::to_string(base + 0x20) + ", i64 " + std::to_string(base + 0x30) +
+                               "\n"
+                               "  %fr = freeze i64 %sel\n"
+                               "  call void @" +
+                               jind_name + "(i64 %fr, i64 " + std::to_string(base) + ", i64 " + std::to_string(sid) +
+                               "), !karyo.site !0\n"
+                               "  ret i64 0\n"
+                               "}\n"
+                               "!0 = !{!\"" +
+                               bname + "\"}\n";
+    auto bad_mod = LiftedModule::from_ir(bad_ir, Arch::X86_64, base);
+    ASSERT_NE(bad_mod, nullptr);
+
+    ConcolicResumeOptions ropts_bad;
+    ropts_bad.resume_module = std::shared_ptr<const LiftedModule>(std::move(bad_mod));
+    ConcolicReport res_bad = explorer.resume(h.ov, paused.session, ropts_bad);
+    EXPECT_EQ(res_bad.vm_exits, 0u);
+    EXPECT_EQ(res_bad.jump_indirect_sites.size(), 1u);
+
+    const std::string good_ir = "declare void @" + jind_name +
+                                "(i64, i64, i64)\n"
+                                "define i64 @sub_140001000(i64 %rcx) {\n"
+                                "entry:\n"
+                                "  %cmp = icmp eq i64 %rcx, 0\n"
+                                "  %cmp_fr = freeze i1 %cmp\n"
+                                "  %sel = select i1 %cmp_fr, i64 " +
+                                std::to_string(base + 0x20) + ", i64 " + std::to_string(base + 0x30) +
+                                "\n"
+                                "  %fr = freeze i64 %sel\n"
+                                "  call void @" +
+                                jind_name + "(i64 %fr, i64 " + std::to_string(base) + ", i64 " + std::to_string(sid) +
+                                "), !karyo.site !0\n"
+                                "  ret i64 0\n"
+                                "}\n"
+                                "!0 = !{!\"" +
+                                bname + "\"}\n";
+    auto good_mod = LiftedModule::from_ir(good_ir, Arch::X86_64, base);
+    ASSERT_NE(good_mod, nullptr);
+
+    ConcolicResumeOptions ropts_good;
+    ropts_good.resume_module = std::shared_ptr<const LiftedModule>(std::move(good_mod));
+    ConcolicReport res_good = explorer.resume(h.ov, res_bad.session, ropts_good);
+    EXPECT_EQ(res_good.vm_exits, 2u);
+    EXPECT_TRUE(res_good.jump_indirect_sites.empty());
+  }
+
+  // 2. `xor(stack_ptr, const)` does NOT leak synthetic stack base as a concrete constant.
+  {
+    std::vector<uint8_t> text(0x80, 0xCC);
+    // 0x140001000: r10 = ((rdx ^ r8) ^ rdx) ^ r8; lea r11, [rsp - 0x10]; add r11, r10;
+    //              xor r11, 0x1234; jmp 0x140001050 (deferred!)
+    const std::vector<uint8_t> entry = {
+        0x49, 0x89, 0xD2,                          // mov r10, rdx
+        0x4D, 0x31, 0xC2,                          // xor r10, r8
+        0x49, 0x31, 0xD2,                          // xor r10, rdx
+        0x4D, 0x31, 0xC2,                          // xor r10, r8
+        0x4C, 0x8D, 0x5C, 0x24, 0xF0,              // lea r11, [rsp - 0x10]
+        0x4D, 0x01, 0xD3,                          // add r11, r10
+        0x49, 0x81, 0xF3, 0x34, 0x12, 0x00, 0x00,  // xor r11, 0x1234
+        0xEB, 0x33,                                // jmp +0x33 (-> 0x50)
+    };
+    std::memcpy(text.data(), entry.data(), entry.size());
+    // 0x140001050: mov rax, r11; ret
+    const std::vector<uint8_t> deferred_body = {0x4C, 0x89, 0xD8, 0xC3};
+    std::memcpy(text.data() + 0x50, deferred_body.data(), deferred_body.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.call_boundary.defer_vas.insert(base + 0x50);
+    opts.indirect.recover_regs = true;
+    opts.post_opt.level = ConcolicOptLevel::RegsOnly;
+
+    ConcolicReport paused = explorer.explore(h.ov, opts);
+    ASSERT_EQ(paused.jump_indirect_sites.size(), 1u);
+    const uint64_t sid = paused.jump_indirect_sites[0].site_id;
+
+    ConcolicResumeOptions ropts;
+    ropts.site_targets[sid] = {base + 0x50};
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ropts.updated_options = opts;
+    ConcolicReport resumed = explorer.resume(h.ov, paused.session, ropts);
+    EXPECT_EQ(resumed.vm_exits, 1u);
+    const uint64_t leaked_top = (opts.stack_top - 0x10ULL) ^ 0x1234ULL;
+    const uint64_t leaked_base = (opts.stack_base - 0x10ULL) ^ 0x1234ULL;
+    const std::string ir = resumed.module->to_ir_string();
+    EXPECT_EQ(ir.find("ret i64 " + std::to_string(leaked_top)), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("ret i64 " + std::to_string(leaked_base)), std::string::npos) << ir;
+    EXPECT_NE(ir.find("ptrtoint"), std::string::npos) << ir;
+  }
+
+  // 3. `lshr exact` poison flag and nested-PHI poison must fail closed in `decompose_target_expr`.
+  {
+    std::vector<uint8_t> text(0x60, 0xCC);
+    text[0] = 0xFF;
+    text[1] = 0xE0;  // jmp rax
+    const std::vector<uint8_t> ret1 = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
+    const std::vector<uint8_t> ret2 = {0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3};
+    std::memcpy(text.data() + 0x20, ret1.data(), ret1.size());
+    std::memcpy(text.data() + 0x30, ret2.data(), ret2.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.indirect.finite_domain = false;
+    opts.post_opt.level = ConcolicOptLevel::RegsOnly;
+
+    ConcolicReport paused = explorer.explore(h.ov, opts);
+    ASSERT_EQ(paused.jump_indirect_sites.size(), 1u);
+    const uint64_t sid = paused.jump_indirect_sites[0].site_id;
+    const std::string bname = paused.jump_indirect_sites[0].block_name;
+    const std::string jind_name(intrinsics::kJumpIndirect);
+
+    // 3a. `lshr exact i32 %x, 31` can produce poison and must NOT be treated as a 0/1 atom.
+    const std::string lshr_exact_ir = "declare void @" + jind_name +
+                                      "(i64, i64, i64)\n"
+                                      "define i64 @sub_140001000(i64 %rcx) {\n"
+                                      "entry:\n"
+                                      "  %t = trunc i64 %rcx to i32\n"
+                                      "  %sh = lshr exact i32 %t, 31\n"
+                                      "  %m = mul i32 %sh, 16\n"
+                                      "  %z = zext i32 %m to i64\n"
+                                      "  %tgt = add i64 %z, " +
+                                      std::to_string(base + 0x20) +
+                                      "\n"
+                                      "  call void @" +
+                                      jind_name + "(i64 %tgt, i64 " + std::to_string(base) + ", i64 " +
+                                      std::to_string(sid) +
+                                      "), !karyo.site !0\n"
+                                      "  ret i64 0\n"
+                                      "}\n"
+                                      "!0 = !{!\"" +
+                                      bname + "\"}\n";
+    auto exact_mod = LiftedModule::from_ir(lshr_exact_ir, Arch::X86_64, base);
+    ASSERT_NE(exact_mod, nullptr);
+    ConcolicResumeOptions ropts_exact;
+    ropts_exact.resume_module = std::shared_ptr<const LiftedModule>(std::move(exact_mod));
+    ConcolicReport res_exact = explorer.resume(h.ov, paused.session, ropts_exact);
+    EXPECT_EQ(res_exact.vm_exits, 0u);
+    EXPECT_EQ(res_exact.jump_indirect_sites.size(), 1u);
+
+    // 3b. Nested poison behind a PHI feeding a select condition must fail closed.
+    const std::string phi_poison_ir = "declare void @" + jind_name +
+                                      "(i64, i64, i64)\n"
+                                      "define i64 @sub_140001000(i64 %rcx) {\n"
+                                      "entry:\n"
+                                      "  %c0 = icmp eq i64 %rcx, 0\n"
+                                      "  br i1 %c0, label %a, label %b\n"
+                                      "a:\n"
+                                      "  %p = add i32 poison, 1\n"
+                                      "  br label %m\n"
+                                      "b:\n"
+                                      "  br label %m\n"
+                                      "m:\n"
+                                      "  %phi = phi i32 [ %p, %a ], [ 0, %b ]\n"
+                                      "  %cmp = icmp eq i32 %phi, 0\n"
+                                      "  %tgt = select i1 %cmp, i64 " +
+                                      std::to_string(base + 0x20) + ", i64 " + std::to_string(base + 0x30) +
+                                      "\n"
+                                      "  call void @" +
+                                      jind_name + "(i64 %tgt, i64 " + std::to_string(base) + ", i64 " +
+                                      std::to_string(sid) +
+                                      "), !karyo.site !0\n"
+                                      "  ret i64 0\n"
+                                      "}\n"
+                                      "!0 = !{!\"" +
+                                      bname + "\"}\n";
+    auto phi_mod = LiftedModule::from_ir(phi_poison_ir, Arch::X86_64, base);
+    ASSERT_NE(phi_mod, nullptr);
+    ConcolicResumeOptions ropts_phi;
+    ropts_phi.resume_module = std::shared_ptr<const LiftedModule>(std::move(phi_mod));
+    ConcolicReport res_phi = explorer.resume(h.ov, res_exact.session, ropts_phi);
+    EXPECT_EQ(res_phi.vm_exits, 0u);
+    EXPECT_EQ(res_phi.jump_indirect_sites.size(), 1u);
+  }
+}
+
+TEST(EvalWalkTest, IndirectTailCallSiteEffectsAndStackArityBound) {
+  const VA base = 0x140001000ULL;
+
+  auto find_non_intrinsic_calls = [](const llvm::Function& fn) {
+    std::vector<const llvm::CallInst*> out;
+    for (const llvm::BasicBlock& bb : fn) {
+      for (const llvm::Instruction& inst : bb) {
+        if (const auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+          const llvm::Function* callee = ci->getCalledFunction();
+          if (callee && callee->getName().starts_with("karyo.")) continue;
+          if (callee && callee->getName().starts_with("llvm.")) continue;
+          out.push_back(ci);
+        }
+      }
+    }
+    return out;
+  };
+
+  // Shared stub: mov rax, r8; jmp rax (jmp at base + 3)
+  const std::vector<uint8_t> jmp_r8 = {0x4C, 0x89, 0xC0, 0xFF, 0xE0};
+  const VA jmp_va = base + 3;
+
+  // a. Indirect tail-call with site_effects[jmp_va] = CallEffect("", 2) and speculative_indirect_tail_calls = false
+  {
+    WalkHarness h(build_pe64(jmp_r8, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.call_boundary.speculative_indirect_tail_calls = false;
+    opts.call_boundary.site_effects[jmp_va] = CallEffect{"", 2};
+    opts.post_opt.level = ConcolicOptLevel::Full;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_EQ(rep.vm_exits, 1u);
+    EXPECT_TRUE(rep.unresolved_sites.empty());
+    EXPECT_TRUE(rep.jump_indirect_sites.empty());
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->getCalledFunction(), nullptr) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->arg_size(), 2u) << rep.module->to_ir_string();
+    EXPECT_TRUE(calls[0]->getType()->isIntegerTy(64));
+  }
+
+  // b. Indirect tail-call with site_effects[jmp_va] = CallEffect("ext_cb", 2) and speculative_indirect_tail_calls =
+  // false
+  {
+    WalkHarness h(build_pe64(jmp_r8, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.call_boundary.speculative_indirect_tail_calls = false;
+    opts.call_boundary.site_effects[jmp_va] = CallEffect{"ext_cb", 2};
+    opts.post_opt.level = ConcolicOptLevel::Full;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_EQ(rep.vm_exits, 1u);
+    EXPECT_TRUE(rep.unresolved_sites.empty());
+    EXPECT_TRUE(rep.jump_indirect_sites.empty());
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+    ASSERT_NE(calls[0]->getCalledFunction(), nullptr) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->getCalledFunction()->getName(), "ext_cb");
+    EXPECT_EQ(calls[0]->arg_size(), 2u) << rep.module->to_ir_string();
+    EXPECT_TRUE(calls[0]->getType()->isIntegerTy(64));
+  }
+
+  // c. Speculative indirect tail-call with NO site_effects and pre-written stack slots above entry_sp + 0x28:
+  //    x86-64 stack-arg inference must be bounded by max(0, num_args - 4) == 0 (at most 4 register args).
+  {
+    std::vector<uint8_t> text;
+    // Write 11 qwords to [rsp + 0x28 .. rsp + 0x78] so unbounded infer_stack_arity would report 15 args.
+    for (int i = 0; i < 11; ++i) {
+      const uint8_t disp = static_cast<uint8_t>(0x28 + i * 8);
+      text.insert(text.end(), {0x48, 0xC7, 0x44, 0x24, disp, 0x42, 0x00, 0x00, 0x00});
+    }
+    // mov rax, [rcx]; jmp rax
+    text.insert(text.end(), {0x48, 0x8B, 0x01, 0xFF, 0xE0});
+
+    WalkHarness h(build_pe64(text, {}));
+    const VA stack_va = 0x140003100ULL;
+    const VA sentinel_va = 0x500000FFFFULL;
+    std::vector<uint8_t> ret_slot(8, 0);
+    std::memcpy(ret_slot.data(), &sentinel_va, 8);
+    h.ov.add_region(stack_va, ret_slot, MemoryMutability::Constant, "sentinel");
+
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.fresh_stack = false;
+    opts.sentinel_va = sentinel_va;
+    opts.initial_regs["RSP"] = stack_va;
+    opts.call_boundary.speculative_indirect_tail_calls = true;
+    opts.post_opt.level = ConcolicOptLevel::None;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_EQ(rep.vm_exits, 1u);
+    ASSERT_EQ(rep.jump_indirect_sites.size(), 1u);
+    EXPECT_EQ(rep.jump_indirect_sites[0].xfer_kind, "tail_call");
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->getCalledFunction(), nullptr) << rep.module->to_ir_string();
+    EXPECT_LE(calls[0]->arg_size(), 4u) << rep.module->to_ir_string();
+  }
+
+  // d. Negative: indirect jmp without site_effects and speculative_indirect_tail_calls = false stays open.
+  {
+    WalkHarness h(build_pe64(jmp_r8, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.call_boundary.speculative_indirect_tail_calls = false;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_EQ(rep.vm_exits, 0u);
+    ASSERT_EQ(rep.jump_indirect_sites.size(), 1u);
+    EXPECT_EQ(rep.jump_indirect_sites[0].xfer_kind, "jmp");
+    EXPECT_NE(rep.module->to_ir_string().find(intrinsics::kJumpIndirect), std::string::npos)
+        << rep.module->to_ir_string();
+  }
+}
+
+TEST(EvalWalkTest, X86X64OnlyAbiSigFailsClosedAndPreservesCoffDecoration) {
+  auto sig = lookup_win32_api("NtOpenJobObjectToken");
+  ASSERT_TRUE(sig.has_value());
+  ASSERT_TRUE(sig->is_x64_only);
+
+  // 1. Direct `apply_win32_api_sig` on Arch::X86 must not clobber calling_conv or stdcall_pop_bytes.
+  {
+    CallEffect eff;
+    eff.arity = -1;
+    eff.calling_conv = X86CallingConv::Auto;
+    eff.stdcall_pop_bytes = 12;
+    apply_win32_api_sig(*sig, Arch::X86, eff);
+    EXPECT_EQ(eff.arity, -1);
+    EXPECT_EQ(eff.calling_conv, X86CallingConv::Auto);
+    EXPECT_EQ(eff.stdcall_pop_bytes, 12u);
+  }
+
+  // 2. `populate_iat_effect_base` on Arch::X86 falls through to COFF `@N` decoration for x64-only entries.
+  {
+    IATImportBinding undec;
+    undec.name = "NtOpenJobObjectToken";
+    CallEffect eff_undec;
+    populate_iat_effect_base(undec, Arch::X86, eff_undec);
+    EXPECT_EQ(eff_undec.arity, -1);
+    EXPECT_EQ(eff_undec.calling_conv, X86CallingConv::Auto);
+    EXPECT_EQ(eff_undec.stdcall_pop_bytes, 0u);
+
+    IATImportBinding dec;
+    dec.name = "NtOpenJobObjectToken@12";
+    dec.stdcall_bytes = 12;
+    CallEffect eff_dec;
+    populate_iat_effect_base(dec, Arch::X86, eff_dec);
+    EXPECT_EQ(eff_dec.calling_conv, X86CallingConv::StdCall);
+    EXPECT_EQ(eff_dec.stdcall_pop_bytes, 12u);
+  }
+
+  // 3. `apply_default_win32_abi_to_explicit_effect` on Arch::X86 preserves COFF `@12` instead of
+  //    clobbering to cdecl with pop_bytes = 0, while Arch::X86_64 still receives the x64 arity.
+  {
+    CallEffect eff32;
+    eff32.symbol_name = "__karyo_iat_NtOpenJobObjectToken@12";
+    apply_default_win32_abi_to_explicit_effect(Arch::X86, eff32);
+    EXPECT_EQ(eff32.calling_conv, X86CallingConv::StdCall);
+    EXPECT_EQ(eff32.stdcall_pop_bytes, 12u);
+
+    CallEffect eff64;
+    eff64.arity = -1;
+    eff64.symbol_name = "__karyo_iat_NtOpenJobObjectToken";
+    apply_default_win32_abi_to_explicit_effect(Arch::X86_64, eff64);
+    EXPECT_EQ(eff64.arity, 3);
+  }
+}
+
+TEST(EvalWalkTest, OpenIndirectSwitchPreservesHasRecoveredState) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA va_hdr = base + 0x10;
+  constexpr VA va_tloop = base + 0x40;
+  constexpr VA va_texit = base + 0x60;
+
+  std::vector<uint8_t> text(0x100, 0xCC);
+  // 0x140001000: mov r11d, 0; jmp 0x140001010
+  const std::vector<uint8_t> entry = {0x41, 0xBB, 0x00, 0x00, 0x00, 0x00, 0xEB, 0x08};
+  std::memcpy(text.data(), entry.data(), entry.size());
+  // 0x140001010: jmp r8
+  const std::vector<uint8_t> hdr = {0x41, 0xFF, 0xE0};
+  std::memcpy(text.data() + 0x10, hdr.data(), hdr.size());
+  // 0x140001040: mov r11d, 1; jmp 0x140001010 (widens r11 at hdr into a loop header)
+  const std::vector<uint8_t> tloop = {0x41, 0xBB, 0x01, 0x00, 0x00, 0x00, 0xE9, 0xC5, 0xFF, 0xFF, 0xFF};
+  std::memcpy(text.data() + 0x40, tloop.data(), tloop.size());
+  // 0x140001060: mov eax, 42; ret
+  const std::vector<uint8_t> texit = {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
+  std::memcpy(text.data() + 0x60, texit.data(), texit.size());
+
+  WalkHarness h(build_pe64(text, {}));
+  ConcolicOptions opts;
+  opts.entry_va = base;
+  opts.num_args = 3;
+  opts.indirect.finite_domain = false;
+  opts.budgets.max_node_splits = 0;
+
+  EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+  EvalWalk walk(env);
+  walk.run();
+
+  auto find_hdr = [&]() -> const WalkNode* {
+    for (const auto& n : walk.nodes()) {
+      if (!n.dead && n.key.is_block_entry() && n.addr == va_hdr) return &n;
+    }
+    return nullptr;
+  };
+
+  const WalkNode* hdr_node = find_hdr();
+  ASSERT_NE(hdr_node, nullptr);
+  ASSERT_EQ(hdr_node->term.kind, WalkTerminator::Kind::OpenIndirect);
+  ASSERT_TRUE(hdr_node->term.open_site.has_value());
+  const uint64_t sid = hdr_node->term.open_site->site_id;
+
+  ASSERT_TRUE(walk.recover_site_rsp(sid, 0x140002000ULL, /*is_stack_ptr=*/true));
+
+  // Step 1: OpenIndirect -> open Switch must preserve `has_recovered_state = true`.
+  ASSERT_TRUE(walk.inject_site_targets(sid, {va_texit}, /*keep_open_default=*/true));
+  hdr_node = find_hdr();
+  ASSERT_NE(hdr_node, nullptr);
+  ASSERT_EQ(hdr_node->term.kind, WalkTerminator::Kind::Switch);
+  ASSERT_TRUE(hdr_node->term.open_site.has_value());
+  EXPECT_TRUE(hdr_node->term.open_site->has_recovered_state);
+
+  // Step 2: Extending the open Switch with a back-edge target must still refrain from caching
+  // targets into `expanded_node_targets_` because `has_recovered_state` is true.
+  ASSERT_TRUE(walk.inject_site_targets(sid, {va_tloop}, /*keep_open_default=*/true));
+  walk.continue_run();
+
+  hdr_node = find_hdr();
+  ASSERT_NE(hdr_node, nullptr);
+  EXPECT_TRUE(hdr_node->is_loop_header);
+  EXPECT_EQ(hdr_node->term.kind, WalkTerminator::Kind::OpenIndirect);
+  EXPECT_TRUE(hdr_node->term.cases.empty());
+  EXPECT_TRUE(hdr_node->term.open_site.has_value());
 }

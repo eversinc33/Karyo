@@ -104,6 +104,10 @@ class BooleanClassifier {
       memo_[v] = DomainCertainty::NotProven;
       return DomainCertainty::NotProven;
     }
+    if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v); tr && (tr->hasNoUnsignedWrap() || tr->hasNoSignedWrap())) {
+      memo_[v] = DomainCertainty::NotProven;
+      return DomainCertainty::NotProven;
+    }
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
       DomainCertainty res = (ci->isZero() || ci->isOne()) ? DomainCertainty::Proven : DomainCertainty::NotProven;
       memo_[v] = res;
@@ -127,7 +131,11 @@ class BooleanClassifier {
     if (llvm::isa<llvm::ICmpInst>(v)) {
       res = DomainCertainty::Proven;
     } else if (auto* z = llvm::dyn_cast<llvm::ZExtInst>(v)) {
-      res = classify(z->getOperand(0));
+      if (z->hasNonNeg() && z->getSrcTy()->isIntegerTy(1)) {
+        res = DomainCertainty::NotProven;
+      } else {
+        res = classify(z->getOperand(0));
+      }
     } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
       res = tr->getType()->isIntegerTy(1) ? DomainCertainty::Proven : classify(tr->getOperand(0));
     } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
@@ -155,10 +163,12 @@ class BooleanClassifier {
           res = combine_or(lhs, classify(bo->getOperand(1)));
         }
       } else if (opc == llvm::Instruction::LShr) {
-        if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); sh && bo->getType()->isIntegerTy()) {
-          unsigned bw = bo->getType()->getIntegerBitWidth();
-          if (bw >= 1 && sh->getValue() == llvm::APInt(sh->getBitWidth(), bw - 1)) {
-            res = DomainCertainty::Proven;
+        if (!bo->isExact()) {
+          if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); sh && bo->getType()->isIntegerTy()) {
+            unsigned bw = bo->getType()->getIntegerBitWidth();
+            if (bw >= 1 && sh->getValue() == llvm::APInt(sh->getBitWidth(), bw - 1)) {
+              res = DomainCertainty::Proven;
+            }
           }
         }
       } else if (opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor || opc == llvm::Instruction::Mul) {

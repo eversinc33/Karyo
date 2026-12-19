@@ -5926,7 +5926,7 @@ entry:
     EXPECT_EQ(karyo::passes::fold_luts(mod->module(), karyo::Arch::X86_64, &ov), 0u);
   }
 
-  // 3. Mutable region, aliasing store, volatile load, overlapping slices, and unused dead load must refuse/skip.
+  // 3. Mutable region, aliasing store, volatile load, and unused dead load must refuse/skip.
   {
     const std::string ir = R"(
 define i8 @refusals(i8 %x, ptr addrspace(1) %w) {
@@ -5942,13 +5942,6 @@ entry:
   %g_vol = getelementptr i8, ptr addrspace(1) %p_const, i64 %xz
   %v2 = load volatile i8, ptr addrspace(1) %g_vol, align 1
 
-  ; overlapping bit-slices of `%x`: ((x & 0xf) << 4) | (x & 0xf)
-  %lo = and i64 %xz, 15
-  %hi = shl i64 %lo, 4
-  %ov_idx = or i64 %hi, %lo
-  %g_ov = getelementptr i8, ptr addrspace(1) %p_const, i64 %ov_idx
-  %v_ov = load i8, ptr addrspace(1) %g_ov, align 1
-
   ; unused dead load must not be folded or counted
   %dead = load i8, ptr addrspace(1) %g_vol, align 1
 
@@ -5957,13 +5950,38 @@ entry:
   %v3 = load i8, ptr addrspace(1) %g_vol, align 1
 
   %s1 = add i8 %v1, %v2
-  %s2 = add i8 %s1, %v_ov
-  %s3 = add i8 %s2, %v3
-  ret i8 %s3
+  %s2 = add i8 %s1, %v3
+  ret i8 %s2
 }
 )";
     auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
     EXPECT_EQ(karyo::passes::fold_luts(mod->module(), karyo::Arch::X86_64, &ov), 0u);
+  }
+
+  // 3b. Repeated low-nibble index `((x & 0xf) << 4) | (x & 0xf)` merges onto one frozen leaf
+  //     and folds cleanly via GF(2)-affine synthesis to `((lo << 4) | lo) ^ 0x5A`.
+  {
+    const std::string ir = R"(
+define i8 @repeated_nibble(i8 noundef %x) {
+entry:
+  %xz = zext i8 %x to i64
+  %p_const = inttoptr i64 5370806272 to ptr addrspace(1)
+  %lo = and i64 %xz, 15
+  %hi = shl i64 %lo, 4
+  %ov_idx = or i64 %hi, %lo
+  %g_ov = getelementptr i8, ptr addrspace(1) %p_const, i64 %ov_idx
+  %v_ov = load i8, ptr addrspace(1) %g_ov, align 1
+  ret i8 %v_ov
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_EQ(karyo::passes::fold_luts(mod->module(), karyo::Arch::X86_64, &ov), 1u);
+    EXPECT_EQ(mod->to_ir_string().find("load "), std::string::npos) << mod->to_ir_string();
+    karyo::EquivOptions eq_opts;
+    eq_opts.overlay = &ov;
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *mod, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
   }
 
   // 4. `max_combos` smaller than table domain must refuse; exact cap succeeds.
@@ -8775,5 +8793,185 @@ exit:
     eq_opts.timeout_ms = 10000;
     const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
     EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+}
+
+TEST(Phase2PassesTest, LutSynthUnequalWidth4DBitParallelBoolean) {
+  auto make_domain = [](unsigned w) {
+    karyo::lut::LutDomain d;
+    d.width = w;
+    d.is_full_slice = true;
+    d.min_val = 0;
+    d.max_val = karyo::lut::low_mask(w);
+    return d;
+  };
+
+  // 1. `a & b & ((hi3 << 1) | lo1)` with input widths `(4, 4, 3, 1)`.
+  {
+    karyo::lut::LutSpec spec;
+    spec.out_bits = 4;
+    spec.inputs = {make_domain(4), make_domain(4), make_domain(3), make_domain(1)};
+    spec.values.reserve(4096);
+    for (uint64_t a = 0; a < 16; ++a) {
+      for (uint64_t b = 0; b < 16; ++b) {
+        for (uint64_t hi3 = 0; hi3 < 8; ++hi3) {
+          for (uint64_t lo1 = 0; lo1 < 2; ++lo1) {
+            spec.values.push_back(a & b & ((hi3 << 1) | lo1));
+          }
+        }
+      }
+    }
+    const auto expr = karyo::lut::synthesize(spec);
+    ASSERT_TRUE(expr.has_value());
+    EXPECT_TRUE(karyo::lut::verify_expr(spec, *expr));
+    EXPECT_LE(expr->nodes.size(), 20u);
+  }
+
+  // 2. `((hi3 << 1) | (b0 & b1)) & c` with input widths `(3, 1, 1, 4)` (mixed 2-input and 3-input bits).
+  {
+    karyo::lut::LutSpec spec;
+    spec.out_bits = 4;
+    spec.inputs = {make_domain(3), make_domain(1), make_domain(1), make_domain(4)};
+    spec.values.reserve(512);
+    for (uint64_t hi3 = 0; hi3 < 8; ++hi3) {
+      for (uint64_t b0 = 0; b0 < 2; ++b0) {
+        for (uint64_t b1 = 0; b1 < 2; ++b1) {
+          for (uint64_t c = 0; c < 16; ++c) {
+            spec.values.push_back(((hi3 << 1) | (b0 & b1)) & c);
+          }
+        }
+      }
+    }
+    const auto expr = karyo::lut::synthesize(spec);
+    ASSERT_TRUE(expr.has_value());
+    EXPECT_TRUE(karyo::lut::verify_expr(spec, *expr));
+    EXPECT_LE(expr->nodes.size(), 24u);
+  }
+
+  // 3. `((((hi3 << 1) | lo1) ^ 3) | c) & ~d` with input widths `(3, 1, 4, 4)`.
+  {
+    karyo::lut::LutSpec spec;
+    spec.out_bits = 4;
+    spec.inputs = {make_domain(3), make_domain(1), make_domain(4), make_domain(4)};
+    spec.values.reserve(4096);
+    for (uint64_t hi3 = 0; hi3 < 8; ++hi3) {
+      for (uint64_t lo1 = 0; lo1 < 2; ++lo1) {
+        for (uint64_t c = 0; c < 16; ++c) {
+          for (uint64_t d = 0; d < 16; ++d) {
+            spec.values.push_back(((((hi3 << 1) | lo1) ^ 3u) | c) & (~d & 0xFu));
+          }
+        }
+      }
+    }
+    const auto expr = karyo::lut::synthesize(spec);
+    ASSERT_TRUE(expr.has_value());
+    EXPECT_TRUE(karyo::lut::verify_expr(spec, *expr));
+    EXPECT_LE(expr->nodes.size(), 24u);
+  }
+}
+
+TEST(Phase2PassesTest, FoldLutsSeesThroughWideTableIndexCombiner) {
+  karyo::OverlayMap ov;
+  std::vector<uint8_t> cmp_tbl(256, 0);
+  for (uint32_t i = 0; i < 256; ++i) {
+    const uint32_t hi = i >> 4;
+    const uint32_t lo = i & 0xFu;
+    cmp_tbl[i] = (hi + lo < 10u) ? 1u : 0u;
+  }
+  ov.add_region(0x140078000ULL, cmp_tbl, karyo::MemoryMutability::Constant, "wide_idx_cmp");
+
+  // `%comb` is a 10-bit `or disjoint` combiner in `[272, 527]` built from two views of
+  // `%p = add i64 %x, 1`. Because `r.width == 10 > 8`, `cut_multivar` must NOT cut `%comb`
+  // as an opaque leaf, allowing the table load to fold cleanly to `icmp ult` over `%p & 15`.
+  const std::string ir = R"(
+define i8 @wide_idx_combiner_cmp(i64 noundef %x) {
+entry:
+  %p = add i64 %x, 1
+  %m = and i64 %p, 15
+  %m32 = trunc i64 %m to i32
+  %sh = shl i32 %m32, 4
+  %hi = add nuw nsw i32 %sh, 272
+  %comb = or disjoint i32 %hi, %m32
+  %idx = sub i32 %comb, 272
+  %idx64 = zext i32 %idx to i64
+  %addr = add i64 5369200640, %idx64
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %ld = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %ld
+}
+)";
+  auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(orig, nullptr);
+  ASSERT_NE(opt, nullptr);
+  EXPECT_GE(karyo::passes::fold_luts(opt->module(), karyo::Arch::X86_64, &ov), 1u);
+  std::string err;
+  ASSERT_TRUE(opt->verify(&err)) << err;
+  const std::string out_ir = opt->to_ir_string();
+  EXPECT_EQ(out_ir.find("load i8"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("icmp ult"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("add i64 %x, 1"), std::string::npos) << out_ir;
+  karyo::EquivOptions eq_opts;
+  eq_opts.overlay = &ov;
+  eq_opts.timeout_ms = 10000;
+  const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+  EXPECT_TRUE(eq.equivalent) << eq.reason;
+}
+
+TEST(Phase2PassesTest, LutSynthGf2AffineNarrowRightShift) {
+  auto make_domain = [](unsigned w) {
+    karyo::lut::LutDomain d;
+    d.width = w;
+    d.is_full_slice = true;
+    d.min_val = 0;
+    d.max_val = karyo::lut::low_mask(w);
+    return d;
+  };
+
+  // 1. 1D `in_w = 8, out_bits = 1`: `f(x) = (x >> 7) & 1` (delta = -7 < -out_bits).
+  {
+    karyo::lut::LutSpec spec;
+    spec.out_bits = 1;
+    spec.inputs = {make_domain(8)};
+    spec.values.reserve(256);
+    for (uint64_t x = 0; x < 256; ++x) {
+      spec.values.push_back((x >> 7) & 1u);
+    }
+    const auto expr = karyo::lut::synthesize(spec);
+    ASSERT_TRUE(expr.has_value());
+    EXPECT_TRUE(karyo::lut::verify_expr(spec, *expr));
+    EXPECT_LE(expr->nodes.size(), 8u);
+  }
+
+  // 2. 1D `in_w = 8, out_bits = 4`: `f(x) = ((x >> 4) ^ (x & 0xF)) & 0xF` (delta = -4 == -out_bits).
+  {
+    karyo::lut::LutSpec spec;
+    spec.out_bits = 4;
+    spec.inputs = {make_domain(8)};
+    spec.values.reserve(256);
+    for (uint64_t x = 0; x < 256; ++x) {
+      spec.values.push_back(((x >> 4) ^ (x & 0xFu)) & 0xFu);
+    }
+    const auto expr = karyo::lut::synthesize(spec);
+    ASSERT_TRUE(expr.has_value());
+    EXPECT_TRUE(karyo::lut::verify_expr(spec, *expr));
+    EXPECT_LE(expr->nodes.size(), 12u);
+  }
+
+  // 3. 2D `(in0_w = 8, in1_w = 4), out_bits = 4`: `f(x, y) = ((x >> 4) ^ y) & 0xF`.
+  {
+    karyo::lut::LutSpec spec;
+    spec.out_bits = 4;
+    spec.inputs = {make_domain(8), make_domain(4)};
+    spec.values.reserve(4096);
+    for (uint64_t x = 0; x < 256; ++x) {
+      for (uint64_t y = 0; y < 16; ++y) {
+        spec.values.push_back(((x >> 4) ^ y) & 0xFu);
+      }
+    }
+    const auto expr = karyo::lut::synthesize(spec);
+    ASSERT_TRUE(expr.has_value());
+    EXPECT_TRUE(karyo::lut::verify_expr(spec, *expr));
+    EXPECT_LE(expr->nodes.size(), 12u);
   }
 }

@@ -158,6 +158,7 @@ class ConcolicBudgetSpec:
 @dataclass
 class ConcolicIndirectSpec:
     finite_domain: bool = True
+    image_loads_in_walk: bool = True
     max_rounds: int = 128
     use_smt: bool = False
     smt_timeout_ms: int = 1500
@@ -165,6 +166,7 @@ class ConcolicIndirectSpec:
     max_refine_blocks: int = 16384
     recover_rsp_on_resume: bool = True
     recover_regs: bool = False
+    refine_fold_luts: bool = False
 
 
 @dataclass
@@ -315,6 +317,7 @@ class ConcolicConfig:
             },
             "indirect": {
                 "finite_domain": bool(self.indirect.finite_domain),
+                "image_loads_in_walk": bool(self.indirect.image_loads_in_walk),
                 "max_rounds": int(self.indirect.max_rounds),
                 "use_smt": bool(self.indirect.use_smt),
                 "smt_timeout_ms": int(self.indirect.smt_timeout_ms),
@@ -322,6 +325,7 @@ class ConcolicConfig:
                 "max_refine_blocks": int(self.indirect.max_refine_blocks),
                 "recover_rsp_on_resume": bool(self.indirect.recover_rsp_on_resume),
                 "recover_regs": bool(self.indirect.recover_regs),
+                "refine_fold_luts": bool(self.indirect.refine_fold_luts),
             },
             "post_opt": {
                 "level": self.post_opt.level,

@@ -225,6 +225,7 @@ class Win32ApiSig:
     is_fastcall: Final[bool]
     is_noreturn: Final[bool]
     is_variadic: Final[bool]
+    is_x64_only: Final[bool]
     stack_bytes: Final[int]
     x86_stdcall_pop_bytes: Final[int]
 

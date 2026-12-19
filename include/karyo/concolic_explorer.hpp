@@ -196,6 +196,10 @@ struct CallEffect {
 /// Applies a `Win32ApiSig` from `win32_abi_db` to `eff` consistently across concolic exploration
 /// and `Project::iat_callee_effects`.
 inline void apply_win32_api_sig(const Win32ApiSig& sig, Arch arch, CallEffect& eff) {
+  if (arch == Arch::X86 && sig.is_x64_only) {
+    if (sig.is_noreturn) eff.is_noreturn = true;
+    return;
+  }
   if (sig.has_known_arity()) {
     eff.arity = static_cast<int>(sig.num_args);
   }
@@ -341,6 +345,10 @@ struct ConcolicBudgetSpec {
 struct ConcolicIndirectSpec {
   /// Run fast static clone + `FiniteDomain` indirect-target expansion rounds after the worklist drains.
   bool finite_domain = true;
+  /// When true (default), `BlockEvaluator` creates `ValueGraph::kImageLoad` nodes for bounded
+  /// constant-overlay loads during walking; set false to skip in-walk LUT/table forking while
+  /// keeping LLVM refinement rounds active.
+  bool image_loads_in_walk = true;
   /// Maximum internal indirect-target resolution rounds per `explore()` / `resume()` call (0 disables).
   uint32_t max_rounds = 128;
   /// Explicit opt-in for SMT indirect-target enumeration (`SmtEngine::enumerate_indirect_targets`)
@@ -354,8 +362,13 @@ struct ConcolicIndirectSpec {
   /// Probe pending indirect sites with unknown `RSP` via a fast cloned optimization pass during `resume()`.
   bool recover_rsp_on_resume = true;
   /// Opt-in: recover proven constant symbolic GPRs (via `"karyo.regs"` operand bundles) alongside
-  /// `RSP` during indirect refinement and `resume()` (skipped on direct cycle-closing sites).
+  /// `RSP` during indirect refinement and `resume()` (filtered by key-aware ancestor compatibility
+  /// on cycle-closing sites).
   bool recover_regs = false;
+  /// Opt-in: when true, indirect refinement and resume state recovery run pre-GVN + post-GVN
+  /// `passes::fold_luts` on a fresh coalesced clone from `raw_mod` when fast clone optimization
+  /// leaves open sites unresolved or unprobed.
+  bool refine_fold_luts = false;
 };
 
 /// Configures post-exploration IR lowering, arena attachment, and LLVM optimization passes.

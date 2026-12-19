@@ -14,10 +14,21 @@ Sources (merged in strict precedence order):
      CRT `cdecl` parameter counts, variadic flags, and `noreturn` attributes
      across standard C, Win32, and WDK headers.
 
+  4. MinGW-w64 x64 WDK/SEH headers (parsed with `clang -target x86_64-w64-mingw32
+     -Xclang -ast-dump=json`) — lower-precedence pass that fills x64-only
+     WDK/WDM/SEH APIs and upgrades unknown-arity entries without overwriting
+     exact x86 `stdcall`/`fastcall` `stack_bytes`.
+
 Usage:
   python3 scripts/generate_win32_abi_db.py \\
       --fetch-nuget /tmp/winmd_cache \\
       --mingw-lib32-dir /usr/i686-w64-mingw32/lib \\
+      --mingw-include-dir /usr/share/mingw-w64/include \\
+      --out src/win32_abi_db_table.inc
+
+  # Offline merge of x64 WDK/SEH headers and gaps into an existing table:
+  python3 scripts/generate_win32_abi_db.py \\
+      --base-inc src/win32_abi_db_table.inc \\
       --mingw-include-dir /usr/share/mingw-w64/include \\
       --out src/win32_abi_db_table.inc
 """
@@ -46,6 +57,7 @@ K_FLAG_STDCALL = 1 << 0
 K_FLAG_FASTCALL = 1 << 1
 K_FLAG_NORETURN = 1 << 2
 K_FLAG_VARIADIC = 1 << 3
+K_FLAG_X64_ONLY = 1 << 4
 
 # Documented non-returning Win32/NT/MSVC-CRT APIs whose upstream `.winmd` / MinGW
 # header declarations omit `[DoesNotReturnAttribute]` / `DECLSPEC_NORETURN`.
@@ -83,6 +95,15 @@ RUNTIME_ARITY_GAPS: Dict[str, Tuple[int, str, int, bool]] = {
     "RtlCopyMemory": (3, "stdcall", 12, False),
     "RtlMoveMemory": (3, "stdcall", 12, False),
     "RtlZeroMemory": (2, "stdcall", 8, False),
+}
+
+# Exact arity overrides for WDK exports absent from MinGW-w64 headers and
+# upstream WDK metadata (e.g. Code Integrity `ci.dll` and undocumented `ntoskrnl` helpers).
+WDK_ARITY_GAPS: Dict[str, Tuple[int, str, int, bool]] = {
+    # name -> (num_args, cc, x86_stack_bytes, is_noreturn)
+    "CiFreePolicyInfo": (1, "stdcall", 4, False),
+    "CiValidateFileObject": (8, "stdcall", 32, False),
+    "PsGetProcessPeb": (1, "stdcall", 4, False),
 }
 
 # Non-import static runtime / GUID archives in MinGW-w64 lib32.
@@ -126,6 +147,7 @@ class ApiRecord:
     is_fastcall: bool = False
     is_noreturn: bool = False
     is_variadic: bool = False
+    is_x64_only: bool = False
     stack_bytes: int = 0
 
     def flags(self) -> int:
@@ -138,6 +160,8 @@ class ApiRecord:
             f |= K_FLAG_NORETURN
         if self.is_variadic:
             f |= K_FLAG_VARIADIC
+        if self.is_x64_only:
+            f |= K_FLAG_X64_ONLY
         return f
 
 
@@ -841,6 +865,116 @@ def load_clang_header_decls(include_dir: pathlib.Path) -> Dict[str, Tuple[int, b
     return funcs
 
 
+def load_clang_x64_wdk_header_decls(include_dir: pathlib.Path) -> Dict[str, Tuple[int, bool, bool]]:
+    """Parses x64 WDK/WDM/SEH MinGW headers via clang JSON AST.
+
+    Restricts collected declarations to `<ddk/...>` and `<excpt.h>` (using
+    `spellingLoc` when present so macro expansions such as `C_ASSERT` in
+    `ntdef.h` are excluded) and skips `static`, `inline`, and implicit compiler
+    builtin declarations.
+    """
+    code = """
+#define _AMD64_
+#define RUN_WPP
+#include <excpt.h>
+#include <ddk/ntifs.h>
+#include <ddk/wdm.h>
+"""
+    p = subprocess.run(
+        [
+            "clang",
+            "-x",
+            "c",
+            "-",
+            "-target",
+            "x86_64-w64-mingw32",
+            "-isystem",
+            str(include_dir),
+            "-isystem",
+            str(include_dir / "ddk"),
+            "-fsyntax-only",
+            "-Xclang",
+            "-ast-dump=json",
+            "-w",
+        ],
+        input=code,
+        text=True,
+        capture_output=True,
+    )
+    if p.returncode != 0:
+        print(f"[warn] clang x64 WDK/SEH header parse failed: {p.stderr[:300]}", file=sys.stderr)
+        return {}
+
+    ast = json.loads(p.stdout)
+    funcs: Dict[str, Tuple[int, bool, bool]] = {}
+    cur_file = ""
+    for node in ast.get("inner", []):
+        loc = node.get("loc", {})
+        if "file" in loc:
+            cur_file = loc["file"]
+        elif "expansionLoc" in loc and "file" in loc["expansionLoc"]:
+            cur_file = loc["expansionLoc"]["file"]
+        if node.get("kind") != "FunctionDecl":
+            continue
+        decl_file = loc.get("spellingLoc", {}).get("file") or loc.get("file") or cur_file
+        norm_file = decl_file.replace("\\", "/")
+        if "/ddk/" not in norm_file and not norm_file.endswith("/excpt.h"):
+            continue
+        if node.get("isImplicit") or node.get("storageClass") == "static" or node.get("inline"):
+            continue
+        name = node.get("name", "")
+        if not _is_valid_ascii_symbol(name):
+            continue
+        params = [c for c in node.get("inner", []) if c.get("kind") == "ParmVarDecl"]
+        attrs = [c.get("kind", "") for c in node.get("inner", []) if c.get("kind", "").endswith("Attr")]
+        qual = node.get("type", {}).get("qualType", "")
+        is_nr = any("NoReturn" in a or "Noreturn" in a for a in attrs) or ("__attribute__((noreturn))" in qual)
+        is_va = bool(node.get("variadic")) or "(...)" in qual or ", ...)" in qual
+        prev = funcs.get(name)
+        if prev is None:
+            funcs[name] = (len(params), is_va, is_nr)
+        else:
+            funcs[name] = (prev[0], prev[1] or is_va, prev[2] or is_nr)
+    return funcs
+
+
+def load_base_inc(inc_path: pathlib.Path) -> Tuple[Dict[str, ApiRecord], Optional[str]]:
+    """Loads existing entries and the `// Sources:` comment from a generated `.inc` table."""
+    text = inc_path.read_text(encoding="utf-8")
+    sources_match = re.search(r"^// Sources:\s*(.+)$", text, re.MULTILINE)
+    sources_line = sources_match.group(1).strip() if sources_match else None
+
+    names_match = re.search(r"static constexpr char kWin32ApiNames\[\]\s*=\s*(.*?);", text, re.DOTALL)
+    if not names_match:
+        raise ValueError(f"{inc_path}: could not locate kWin32ApiNames[]")
+    pool_parts = re.findall(r'"([^"]*)"', names_match.group(1))
+    pool = "".join(pool_parts).encode("ascii").replace(b"\\0", b"\0")
+
+    entries_match = re.search(r"static constexpr PackedWin32ApiEntry kWin32ApiEntries\[\]\s*=\s*\{(.*?)\};", text, re.DOTALL)
+    if not entries_match:
+        raise ValueError(f"{inc_path}: could not locate kWin32ApiEntries[]")
+
+    records: Dict[str, ApiRecord] = {}
+    for off_s, nargs_s, flg_s, sb_s in re.findall(r"\{(\d+),(\d+),(\d+),(\d+)\}", entries_match.group(1)):
+        off = int(off_s)
+        end = pool.index(b"\0", off)
+        name = pool[off:end].decode("ascii")
+        if name in records:
+            raise ValueError(f"{inc_path}: duplicate entry {name!r}")
+        flg = int(flg_s)
+        records[name] = ApiRecord(
+            num_args=int(nargs_s),
+            is_stdcall=bool(flg & K_FLAG_STDCALL),
+            is_fastcall=bool(flg & K_FLAG_FASTCALL),
+            is_noreturn=bool(flg & K_FLAG_NORETURN),
+            is_variadic=bool(flg & K_FLAG_VARIADIC),
+            is_x64_only=bool(flg & K_FLAG_X64_ONLY),
+            stack_bytes=int(sb_s),
+        )
+    validate_records(records)
+    return records, sources_line
+
+
 def fetch_nuget_winmds(
     cache_dir: pathlib.Path,
     win32_ver: str,
@@ -885,179 +1019,224 @@ def merge_sources(
     wdk_exports: Sequence[WinMDExport],
     mingw_syms: Dict[str, Set[Tuple[str, int]]],
     hdr_decls: Dict[str, Tuple[int, bool, bool, str, bool]],
+    x64_wdk_decls: Dict[str, Tuple[int, bool, bool]],
+    base_records: Optional[Dict[str, ApiRecord]] = None,
 ) -> Tuple[Dict[str, ApiRecord], Dict[str, int]]:
     records: Dict[str, ApiRecord] = {}
     stats: Dict[str, int] = collections.Counter()
 
-    # 1. Authoritative Microsoft Win32Metadata + WDKMetadata exports.
-    by_name: Dict[str, List[WinMDExport]] = collections.defaultdict(list)
-    for exp in list(win32_exports) + list(wdk_exports):
-        by_name[exp.name].append(exp)
+    if base_records is not None:
+        for name, r in base_records.items():
+            records[name] = ApiRecord(
+                num_args=r.num_args,
+                is_stdcall=r.is_stdcall,
+                is_fastcall=r.is_fastcall,
+                is_noreturn=r.is_noreturn,
+                is_variadic=r.is_variadic,
+                stack_bytes=r.stack_bytes,
+                is_x64_only=r.is_x64_only,
+            )
+        stats["from_base_inc"] = len(records)
+    else:
+        # 1. Authoritative Microsoft Win32Metadata + WDKMetadata exports.
+        by_name: Dict[str, List[WinMDExport]] = collections.defaultdict(list)
+        for exp in list(win32_exports) + list(wdk_exports):
+            by_name[exp.name].append(exp)
 
-    for name, exps in by_name.items():
-        # Prefer x86-compatible overloads for x86 stack byte sizes; fail closed if
-        # two unrelated exports with the same name disagree on arity/convention.
-        x86_exps = [e for e in exps if e.arch_mask & 1]
-        cand = x86_exps if x86_exps else exps
-        sigs = {(e.num_args, e.is_cdecl, e.is_fastcall, e.is_vararg, e.x86_stack_bytes) for e in cand}
-        if len(sigs) > 1:
-            # Allow x64-only vs ARM64-only variants when num_args and calling conv agree.
-            arities = {(e.num_args, e.is_cdecl, e.is_fastcall, e.is_vararg) for e in cand}
-            if len(arities) != 1 or x86_exps:
-                stats["winmd_ambiguous_skipped"] += 1
-                continue
-        e = cand[0]
-        is_nr = any(x.is_noreturn for x in exps)
-        hdr = hdr_decls.get(name)
-        has_nonstatic_hdr = hdr is not None and not hdr[4]
-        if hdr is not None and hdr[2]:
-            is_nr = True
-        if name in NORETURN_METADATA_GAPS:
-            is_nr = True
+        for name, exps in by_name.items():
+            # Prefer x86-compatible overloads for x86 stack byte sizes; fail closed if
+            # two unrelated exports with the same name disagree on arity/convention.
+            x86_exps = [e for e in exps if e.arch_mask & 1]
+            cand = x86_exps if x86_exps else exps
+            sigs = {(e.num_args, e.is_cdecl, e.is_fastcall, e.is_vararg, e.x86_stack_bytes) for e in cand}
+            if len(sigs) > 1:
+                # Allow x64-only vs ARM64-only variants when num_args and calling conv agree.
+                arities = {(e.num_args, e.is_cdecl, e.is_fastcall, e.is_vararg) for e in cand}
+                if len(arities) != 1 or x86_exps:
+                    stats["winmd_ambiguous_skipped"] += 1
+                    continue
+            e = cand[0]
+            is_nr = any(x.is_noreturn for x in exps)
+            hdr = hdr_decls.get(name)
+            has_nonstatic_hdr = hdr is not None and not hdr[4]
+            if hdr is not None and hdr[2]:
+                is_nr = True
+            if name in NORETURN_METADATA_GAPS:
+                is_nr = True
 
-        rec = ApiRecord(
-            num_args=K_UNKNOWN_ARITY if e.is_vararg else min(e.num_args, 254),
-            is_stdcall=not e.is_cdecl and not e.is_fastcall,
-            is_fastcall=e.is_fastcall,
-            is_noreturn=is_nr,
-            is_variadic=e.is_vararg,
-            stack_bytes=0 if e.is_cdecl else min(e.x86_stack_bytes, K_MAX_VALID_STACK_BYTES),
-        )
+            rec = ApiRecord(
+                num_args=K_UNKNOWN_ARITY if e.is_vararg else min(e.num_args, 254),
+                is_stdcall=not e.is_cdecl and not e.is_fastcall,
+                is_fastcall=e.is_fastcall,
+                is_noreturn=is_nr,
+                is_variadic=e.is_vararg,
+                stack_bytes=0 if e.is_cdecl else min(e.x86_stack_bytes, K_MAX_VALID_STACK_BYTES),
+            )
 
-        # Correct x86 `__fastcall` exports (`@Name@N` in MinGW ntoskrnl/hal, or `FASTCALL` in WDK
-        # headers such as `ObfDereferenceObjectWithTag` / `IoReadPartitionTable`) that ECMA-335
-        # ImplMap encodes only as `CallConvWinapi`.
-        ms = mingw_syms.get(name)
-        if rec.is_stdcall:
-            if ms and len(ms) == 1:
-                mcc, mn = next(iter(ms))
-                if mcc == "fastcall":
+            # Correct x86 `__fastcall` exports (`@Name@N` in MinGW ntoskrnl/hal, or `FASTCALL` in WDK
+            # headers such as `ObfDereferenceObjectWithTag` / `IoReadPartitionTable`) that ECMA-335
+            # ImplMap encodes only as `CallConvWinapi`.
+            ms = mingw_syms.get(name)
+            if rec.is_stdcall:
+                if ms and len(ms) == 1:
+                    mcc, mn = next(iter(ms))
+                    if mcc == "fastcall":
+                        rec.is_stdcall = False
+                        rec.is_fastcall = True
+                        rec.stack_bytes = max(0, mn - 8)
+                        stats["winmd_fastcall_corrected"] += 1
+                elif has_nonstatic_hdr and hdr[3] == "fastcall" and (ms is None or any(mcc == "fastcall" for mcc, _ in ms)):
                     rec.is_stdcall = False
                     rec.is_fastcall = True
-                    rec.stack_bytes = max(0, mn - 8)
+                    rec.stack_bytes = max(0, rec.stack_bytes - 8)
                     stats["winmd_fastcall_corrected"] += 1
-            elif has_nonstatic_hdr and hdr[3] == "fastcall" and (ms is None or any(mcc == "fastcall" for mcc, _ in ms)):
-                rec.is_stdcall = False
-                rec.is_fastcall = True
-                rec.stack_bytes = max(0, rec.stack_bytes - 8)
-                stats["winmd_fastcall_corrected"] += 1
 
-        records[name] = rec
-        stats["from_winmd"] += 1
+            records[name] = rec
+            stats["from_winmd"] += 1
 
-    # 2. Augment with unambiguous MinGW-w64 x86 exports not present in WinMD.
-    for name, ccn_set in mingw_syms.items():
-        if name in records:
-            continue
-        if len(ccn_set) != 1:
-            stats["mingw_ambiguous_skipped"] += 1
-            continue
-        cc, raw_n = next(iter(ccn_set))
-        hdr = hdr_decls.get(name)
-        has_nonstatic_hdr = hdr is not None and not hdr[4]
+        # 2. Augment with unambiguous MinGW-w64 x86 exports not present in WinMD.
+        for name, ccn_set in mingw_syms.items():
+            if name in records:
+                continue
+            if len(ccn_set) != 1:
+                stats["mingw_ambiguous_skipped"] += 1
+                continue
+            cc, raw_n = next(iter(ccn_set))
+            hdr = hdr_decls.get(name)
+            has_nonstatic_hdr = hdr is not None and not hdr[4]
 
-        if cc in ("stdcall", "fastcall"):
-            eff_cc = cc
-            pop_b = raw_n if cc == "stdcall" else max(0, raw_n - 8)
-            num_args = K_UNKNOWN_ARITY
-            is_nr = name in NORETURN_METADATA_GAPS
-            if has_nonstatic_hdr:
-                h_args, h_va, h_nr, h_cc, _ = hdr  # type: ignore[misc]
-                is_nr = is_nr or h_nr
-                if not h_va:
-                    if (
-                        cc == "stdcall"
-                        and h_cc == "fastcall"
-                        and h_args >= 2
-                        and raw_n >= (h_args - 2) * 4
-                        and raw_n < h_args * 4
-                    ):
-                        # `gendef` disassembles undecorated DLL `FASTCALL` exports (`ret N`) as
-                        # `stdcall @N` (e.g. `InterlockedPushListSList`: 4 args, `ret 8`).
-                        eff_cc = "fastcall"
-                        pop_b = raw_n
-                        num_args = min(h_args, 254)
-                        stats["mingw_gendef_fastcall_corrected"] += 1
-                    elif h_cc == cc:
-                        min_pop = h_args * 4 if cc == "stdcall" else max(0, h_args - 2) * 4
-                        if pop_b >= min_pop:
+            if cc in ("stdcall", "fastcall"):
+                eff_cc = cc
+                pop_b = raw_n if cc == "stdcall" else max(0, raw_n - 8)
+                num_args = K_UNKNOWN_ARITY
+                is_nr = name in NORETURN_METADATA_GAPS
+                if has_nonstatic_hdr:
+                    h_args, h_va, h_nr, h_cc, _ = hdr  # type: ignore[misc]
+                    is_nr = is_nr or h_nr
+                    if not h_va:
+                        if (
+                            cc == "stdcall"
+                            and h_cc == "fastcall"
+                            and h_args >= 2
+                            and raw_n >= (h_args - 2) * 4
+                            and raw_n < h_args * 4
+                        ):
+                            # `gendef` disassembles undecorated DLL `FASTCALL` exports (`ret N`) as
+                            # `stdcall @N` (e.g. `InterlockedPushListSList`: 4 args, `ret 8`).
+                            eff_cc = "fastcall"
+                            pop_b = raw_n
                             num_args = min(h_args, 254)
-            if num_args == K_UNKNOWN_ARITY:
-                if eff_cc == "stdcall" and raw_n == 0:
-                    num_args = 0
-                elif eff_cc == "fastcall" and raw_n == 0:
-                    num_args = 0
-                elif eff_cc == "fastcall" and raw_n == 4:
-                    num_args = 1
-            records[name] = ApiRecord(
-                num_args=num_args,
-                is_stdcall=(eff_cc == "stdcall"),
-                is_fastcall=(eff_cc == "fastcall"),
-                is_noreturn=is_nr,
-                is_variadic=False,
-                stack_bytes=min(pop_b, K_MAX_VALID_STACK_BYTES),
-            )
-            stats["from_mingw_stdcall_fc"] += 1
-        elif cc == "cdecl":
-            if has_nonstatic_hdr:
-                h_args, h_va, h_nr, _, _ = hdr  # type: ignore[misc]
+                            stats["mingw_gendef_fastcall_corrected"] += 1
+                        elif h_cc == cc:
+                            min_pop = h_args * 4 if cc == "stdcall" else max(0, h_args - 2) * 4
+                            if pop_b >= min_pop:
+                                num_args = min(h_args, 254)
+                if num_args == K_UNKNOWN_ARITY:
+                    if eff_cc == "stdcall" and raw_n == 0:
+                        num_args = 0
+                    elif eff_cc == "fastcall" and raw_n == 0:
+                        num_args = 0
+                    elif eff_cc == "fastcall" and raw_n == 4:
+                        num_args = 1
                 records[name] = ApiRecord(
-                    num_args=K_UNKNOWN_ARITY if h_va else min(h_args, 254),
-                    is_stdcall=False,
-                    is_fastcall=False,
-                    is_noreturn=(h_nr or name in NORETURN_METADATA_GAPS),
-                    is_variadic=h_va,
-                    stack_bytes=0,
-                )
-                stats["from_mingw_cdecl_hdr"] += 1
-            elif name in NORETURN_METADATA_GAPS:
-                records[name] = ApiRecord(
-                    num_args=K_UNKNOWN_ARITY,
-                    is_stdcall=False,
-                    is_fastcall=False,
-                    is_noreturn=True,
+                    num_args=num_args,
+                    is_stdcall=(eff_cc == "stdcall"),
+                    is_fastcall=(eff_cc == "fastcall"),
+                    is_noreturn=is_nr,
                     is_variadic=False,
-                    stack_bytes=0,
+                    stack_bytes=min(pop_b, K_MAX_VALID_STACK_BYTES),
                 )
-                stats["from_mingw_cdecl_noreturn"] += 1
+                stats["from_mingw_stdcall_fc"] += 1
+            elif cc == "cdecl":
+                if has_nonstatic_hdr:
+                    h_args, h_va, h_nr, _, _ = hdr  # type: ignore[misc]
+                    records[name] = ApiRecord(
+                        num_args=K_UNKNOWN_ARITY if h_va else min(h_args, 254),
+                        is_stdcall=False,
+                        is_fastcall=False,
+                        is_noreturn=(h_nr or name in NORETURN_METADATA_GAPS),
+                        is_variadic=h_va,
+                        stack_bytes=0,
+                    )
+                    stats["from_mingw_cdecl_hdr"] += 1
+                elif name in NORETURN_METADATA_GAPS:
+                    records[name] = ApiRecord(
+                        num_args=K_UNKNOWN_ARITY,
+                        is_stdcall=False,
+                        is_fastcall=False,
+                        is_noreturn=True,
+                        is_variadic=False,
+                        stack_bytes=0,
+                    )
+                    stats["from_mingw_cdecl_noreturn"] += 1
 
-    # 3. Mirror exact arities across matching `Nt*` / `Zw*` NT syscall pairs.
-    for name, r in list(records.items()):
-        if r.num_args != K_UNKNOWN_ARITY or r.is_variadic:
-            continue
-        if not (name.startswith("Nt") or name.startswith("Zw")) or len(name) <= 2:
-            continue
-        peer_name = ("Zw" if name.startswith("Nt") else "Nt") + name[2:]
-        peer = records.get(peer_name)
-        if (
-            peer is not None
-            and peer.num_args != K_UNKNOWN_ARITY
-            and not peer.is_variadic
-            and peer.is_stdcall == r.is_stdcall
-            and peer.is_fastcall == r.is_fastcall
-            and peer.stack_bytes == r.stack_bytes
-        ):
-            r.num_args = peer.num_args
-            r.is_noreturn = r.is_noreturn or peer.is_noreturn
-            stats["nt_zw_mirrored"] += 1
+        # 3. Mirror exact arities across matching `Nt*` / `Zw*` NT syscall pairs.
+        for name, r in list(records.items()):
+            if r.num_args != K_UNKNOWN_ARITY or r.is_variadic:
+                continue
+            if not (name.startswith("Nt") or name.startswith("Zw")) or len(name) <= 2:
+                continue
+            peer_name = ("Zw" if name.startswith("Nt") else "Nt") + name[2:]
+            peer = records.get(peer_name)
+            if (
+                peer is not None
+                and peer.num_args != K_UNKNOWN_ARITY
+                and not peer.is_variadic
+                and peer.is_stdcall == r.is_stdcall
+                and peer.is_fastcall == r.is_fastcall
+                and peer.stack_bytes == r.stack_bytes
+            ):
+                r.num_args = peer.num_args
+                r.is_noreturn = r.is_noreturn or peer.is_noreturn
+                stats["nt_zw_mirrored"] += 1
 
-    # 4. Fill documented MSVC runtime/EH & macro-alias gaps.
-    for name, (nargs, cc, sbytes, nr) in RUNTIME_ARITY_GAPS.items():
+    # 4. Fill missing x64 WDK/WDM/SEH APIs and upgrade unknown-arity entries
+    # without overwriting authoritative x86 stdcall/fastcall stack_bytes.
+    for name, (h_args, h_va, h_nr) in x64_wdk_decls.items():
         if name in records:
             r = records[name]
-            if r.num_args == K_UNKNOWN_ARITY and not r.is_variadic:
-                r.num_args = nargs
-            r.is_noreturn = r.is_noreturn or nr
+            r.is_noreturn = r.is_noreturn or h_nr
+            if r.num_args == K_UNKNOWN_ARITY and not r.is_variadic and not h_va:
+                min_stdcall = h_args * 4
+                min_fastcall = max(0, h_args - 2) * 4
+                if (not r.is_stdcall or r.stack_bytes >= min_stdcall) and (
+                    not r.is_fastcall or r.stack_bytes >= min_fastcall
+                ):
+                    r.num_args = min(h_args, 254)
+                    stats["from_x64_wdk_upgraded"] += 1
         else:
             records[name] = ApiRecord(
-                num_args=nargs,
-                is_stdcall=(cc == "stdcall"),
-                is_fastcall=(cc == "fastcall"),
-                is_noreturn=nr,
-                is_variadic=False,
-                stack_bytes=sbytes,
+                num_args=K_UNKNOWN_ARITY if h_va else min(h_args, 254),
+                is_stdcall=False,
+                is_fastcall=False,
+                is_noreturn=(h_nr or name in NORETURN_METADATA_GAPS),
+                is_variadic=h_va,
+                is_x64_only=(not h_va),
+                stack_bytes=0,
             )
-            stats["from_runtime_gaps"] += 1
+            stats["from_x64_wdk_hdr"] += 1
+
+    # 5. Fill documented MSVC runtime/EH, macro-alias, and WDK gaps.
+    for gap_stat, gaps in (
+        ("from_runtime_gaps", RUNTIME_ARITY_GAPS),
+        ("from_wdk_gaps", WDK_ARITY_GAPS),
+    ):
+        for name, (nargs, cc, sbytes, nr) in gaps.items():
+            if name in records:
+                r = records[name]
+                if r.num_args == K_UNKNOWN_ARITY and not r.is_variadic:
+                    r.num_args = nargs
+                r.is_noreturn = r.is_noreturn or nr
+            else:
+                records[name] = ApiRecord(
+                    num_args=nargs,
+                    is_stdcall=(cc == "stdcall"),
+                    is_fastcall=(cc == "fastcall"),
+                    is_noreturn=nr,
+                    is_variadic=False,
+                    stack_bytes=sbytes,
+                )
+                stats[gap_stat] += 1
 
     validate_records(records)
     return records, dict(stats)
@@ -1075,6 +1254,8 @@ def validate_records(records: Dict[str, ApiRecord]) -> None:
                 raise ValueError(f"{name}: invalid variadic record {r}")
         if not _is_valid_x86_stack_bytes(r.stack_bytes):
             raise ValueError(f"{name}: invalid stack_bytes={r.stack_bytes}")
+        if r.is_x64_only and (r.is_stdcall or r.is_fastcall or r.stack_bytes != 0):
+            raise ValueError(f"{name}: x64-only record cannot claim x86 stdcall/fastcall/stack_bytes {r}")
         if not r.is_stdcall and not r.is_fastcall and r.stack_bytes != 0:
             raise ValueError(f"{name}: cdecl record has nonzero stack_bytes={r.stack_bytes}")
         if r.num_args != K_UNKNOWN_ARITY:
@@ -1089,10 +1270,7 @@ def validate_records(records: Dict[str, ApiRecord]) -> None:
 def emit_cpp_table(
     records: Dict[str, ApiRecord],
     out_path: pathlib.Path,
-    win32_ver: str,
-    wdk_ver: str,
-    has_mingw: bool,
-    has_hdrs: bool,
+    sources_line: str,
 ) -> Tuple[int, int]:
     sorted_names = sorted(records.keys(), key=lambda s: s.encode("ascii"))
 
@@ -1117,10 +1295,7 @@ def emit_cpp_table(
     lines: List[str] = [
         "// GENERATED FILE — DO NOT EDIT BY HAND.",
         "// Regenerate with: python3 scripts/generate_win32_abi_db.py",
-        f"// Sources: Microsoft.Windows.SDK.Win32Metadata ({win32_ver}), "
-        f"Microsoft.Windows.WDK.Win32Metadata ({wdk_ver})"
-        + (", MinGW-w64 lib32 import metadata" if has_mingw else "")
-        + (", MinGW-w64 C/WDK headers (clang AST)" if has_hdrs else ""),
+        f"// Sources: {sources_line}",
         f"// Entries: {len(entries)} | Name pool bytes: {offset}",
         "// clang-format off",
         "",
@@ -1136,6 +1311,7 @@ def emit_cpp_table(
         f"inline constexpr uint8_t kWin32FlagFastcall = {K_FLAG_FASTCALL}u;",
         f"inline constexpr uint8_t kWin32FlagNoreturn = {K_FLAG_NORETURN}u;",
         f"inline constexpr uint8_t kWin32FlagVariadic = {K_FLAG_VARIADIC}u;",
+        f"inline constexpr uint8_t kWin32FlagX64Only = {K_FLAG_X64_ONLY}u;",
         "",
         f"inline constexpr size_t kWin32ApiNamesSize = {offset}u;",
         "static constexpr char kWin32ApiNames[] =",
@@ -1171,29 +1347,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--wdk-version", default=DEFAULT_WDK_METADATA_VER)
     ap.add_argument("--mingw-lib32-dir", type=pathlib.Path, help="MinGW-w64 lib32 dir with *.def or lib*.a")
     ap.add_argument("--mingw-include-dir", type=pathlib.Path, help="MinGW-w64 include dir for clang header AST")
+    ap.add_argument("--base-inc", type=pathlib.Path, help="Existing generated .inc table used as high-precedence base")
     ap.add_argument("--out", type=pathlib.Path, default=pathlib.Path("src/win32_abi_db_table.inc"))
     args = ap.parse_args(argv)
 
     win32_path, wdk_path = args.win32_winmd, args.wdk_winmd
     if args.fetch_nuget:
         win32_path, wdk_path = fetch_nuget_winmds(args.fetch_nuget, args.win32_version, args.wdk_version)
-    if not win32_path or not wdk_path:
-        ap.error("Provide --win32-winmd and --wdk-winmd, or --fetch-nuget <cache_dir>")
 
-    win32_exports, win32_res = parse_winmd_exports(win32_path)
-    wdk_exports, _ = parse_winmd_exports(wdk_path, extra_resolvers=[win32_res])
-    mingw_syms = load_mingw_lib32(args.mingw_lib32_dir) if args.mingw_lib32_dir else {}
-    hdr_decls = load_clang_header_decls(args.mingw_include_dir) if args.mingw_include_dir else {}
+    x64_wdk_decls = load_clang_x64_wdk_header_decls(args.mingw_include_dir) if args.mingw_include_dir else {}
 
-    records, stats = merge_sources(win32_exports, wdk_exports, mingw_syms, hdr_decls)
-    n_entries, pool_bytes = emit_cpp_table(
-        records,
-        args.out,
-        args.win32_version,
-        args.wdk_version,
-        bool(mingw_syms),
-        bool(hdr_decls),
-    )
+    base_records: Optional[Dict[str, ApiRecord]] = None
+    win32_exports: List[WinMDExport] = []
+    wdk_exports: List[WinMDExport] = []
+    mingw_syms: Dict[str, Set[Tuple[str, int]]] = {}
+    hdr_decls: Dict[str, Tuple[int, bool, bool, str, bool]] = {}
+
+    if win32_path and wdk_path:
+        win32_exports, win32_res = parse_winmd_exports(win32_path)
+        wdk_exports, _ = parse_winmd_exports(wdk_path, extra_resolvers=[win32_res])
+        mingw_syms = load_mingw_lib32(args.mingw_lib32_dir) if args.mingw_lib32_dir else {}
+        hdr_decls = load_clang_header_decls(args.mingw_include_dir) if args.mingw_include_dir else {}
+        sources_line = (
+            f"Microsoft.Windows.SDK.Win32Metadata ({args.win32_version}), "
+            f"Microsoft.Windows.WDK.Win32Metadata ({args.wdk_version})"
+            + (", MinGW-w64 lib32 import metadata" if mingw_syms else "")
+            + (", MinGW-w64 C/WDK headers (clang AST)" if hdr_decls else "")
+            + (", MinGW-w64 x64 WDK/SEH headers (clang AST)" if x64_wdk_decls else "")
+        )
+    elif args.base_inc:
+        base_records, base_sources = load_base_inc(args.base_inc)
+        sources_line = base_sources or f"base ({args.base_inc.name})"
+        x64_tag = "MinGW-w64 x64 WDK/SEH headers (clang AST)"
+        if x64_wdk_decls and x64_tag not in sources_line:
+            sources_line = f"{sources_line}, {x64_tag}"
+    else:
+        ap.error("Provide --win32-winmd and --wdk-winmd, --fetch-nuget <cache_dir>, or --base-inc <path>")
+
+    records, stats = merge_sources(win32_exports, wdk_exports, mingw_syms, hdr_decls, x64_wdk_decls, base_records)
+    n_entries, pool_bytes = emit_cpp_table(records, args.out, sources_line)
     rodata_kb = (pool_bytes + n_entries * 8) / 1024.0
     print(
         f"Generated {args.out}: {n_entries} entries, {pool_bytes} name bytes "

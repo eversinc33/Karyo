@@ -548,6 +548,7 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   // ConcolicIndirectSpec
   nb::object ind = cfg.attr("indirect");
   opts.indirect.finite_domain = py_to_bool(ind.attr("finite_domain"));
+  opts.indirect.image_loads_in_walk = py_to_bool(ind.attr("image_loads_in_walk"));
   opts.indirect.max_rounds = nb::cast<uint32_t>(ind.attr("max_rounds"));
   opts.indirect.use_smt = py_to_bool(ind.attr("use_smt"));
   opts.indirect.smt_timeout_ms = nb::cast<uint32_t>(ind.attr("smt_timeout_ms"));
@@ -555,6 +556,7 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   opts.indirect.max_refine_blocks = nb::cast<uint32_t>(ind.attr("max_refine_blocks"));
   opts.indirect.recover_rsp_on_resume = py_to_bool(ind.attr("recover_rsp_on_resume"));
   opts.indirect.recover_regs = py_to_bool(ind.attr("recover_regs"));
+  opts.indirect.refine_fold_luts = py_to_bool(ind.attr("refine_fold_luts"));
 
   // ConcolicPostOptSpec
   nb::object po = cfg.attr("post_opt");
@@ -1134,6 +1136,7 @@ NB_MODULE(_karyo_native, m) {
       .def_ro("is_fastcall", &karyo::Win32ApiSig::is_fastcall)
       .def_ro("is_noreturn", &karyo::Win32ApiSig::is_noreturn)
       .def_ro("is_variadic", &karyo::Win32ApiSig::is_variadic)
+      .def_ro("is_x64_only", &karyo::Win32ApiSig::is_x64_only)
       .def_ro("stack_bytes", &karyo::Win32ApiSig::stack_bytes)
       .def_prop_ro("x86_stdcall_pop_bytes", &karyo::Win32ApiSig::x86_stdcall_pop_bytes)
       .def("__repr__", [](const karyo::Win32ApiSig& s) {
@@ -1142,7 +1145,8 @@ NB_MODULE(_karyo_native, m) {
            << ", is_stdcall=" << (s.is_stdcall ? "True" : "False")
            << ", is_fastcall=" << (s.is_fastcall ? "True" : "False")
            << ", is_noreturn=" << (s.is_noreturn ? "True" : "False")
-           << ", is_variadic=" << (s.is_variadic ? "True" : "False") << ", stack_bytes=" << s.stack_bytes << ")";
+           << ", is_variadic=" << (s.is_variadic ? "True" : "False")
+           << ", is_x64_only=" << (s.is_x64_only ? "True" : "False") << ", stack_bytes=" << s.stack_bytes << ")";
         return ss.str();
       });
 

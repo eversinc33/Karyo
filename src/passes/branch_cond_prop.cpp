@@ -55,18 +55,40 @@ bool is_bool01_val(llvm::Value* x, const llvm::DataLayout& dl) {
   return is_provably_boolean(x) == DomainCertainty::Proven;
 }
 
-std::unique_ptr<SelTreeNode> build_select_tree(llvm::Value* v, llvm::SwitchInst* sw, unsigned depth, unsigned& leaves) {
+bool is_total_unary_int_intrinsic(const llvm::Value* v) {
+  const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(v);
+  if (!ii || ii->arg_size() != 1 || !ii->getType()->isIntegerTy()) return false;
+  const auto id = ii->getIntrinsicID();
+  return id == llvm::Intrinsic::bswap || id == llvm::Intrinsic::bitreverse;
+}
+
+std::unique_ptr<SelTreeNode> build_select_tree(llvm::Value* v, llvm::SwitchInst* sw, unsigned depth, unsigned& leaves,
+                                               llvm::SmallVectorImpl<const llvm::IntrinsicInst*>& unary_xforms) {
   if (!v || depth > 4 || leaves > 16) return nullptr;
   if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
     if (++leaves > 16) return nullptr;
+    llvm::APInt mapped = ci->getValue();
+    for (auto it = unary_xforms.rbegin(); it != unary_xforms.rend(); ++it) {
+      auto ev = ir::eval_scalar_intrinsic(**it, mapped);
+      if (!ev) return nullptr;
+      mapped = std::move(*ev);
+    }
+    auto* mapped_ci = llvm::ConstantInt::get(sw->getContext(), mapped);
     auto node = std::make_unique<SelTreeNode>();
-    node->leaf_bb = lookup_switch_dest(sw, ci);
+    node->leaf_bb = lookup_switch_dest(sw, mapped_ci);
     return node;
+  }
+  if (is_total_unary_int_intrinsic(v)) {
+    auto* ii = llvm::cast<llvm::IntrinsicInst>(v);
+    unary_xforms.push_back(ii);
+    auto res = build_select_tree(ii->getArgOperand(0), sw, depth + 1, leaves, unary_xforms);
+    unary_xforms.pop_back();
+    return res;
   }
   if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
     if (!sel->getCondition()->getType()->isIntegerTy(1)) return nullptr;
-    auto tb = build_select_tree(sel->getTrueValue(), sw, depth + 1, leaves);
-    auto fb = build_select_tree(sel->getFalseValue(), sw, depth + 1, leaves);
+    auto tb = build_select_tree(sel->getTrueValue(), sw, depth + 1, leaves, unary_xforms);
+    auto fb = build_select_tree(sel->getFalseValue(), sw, depth + 1, leaves, unary_xforms);
     if (!tb || !fb) return nullptr;
     if (tb->leaf_bb && fb->leaf_bb && tb->leaf_bb == fb->leaf_bb) return tb;
     auto node = std::make_unique<SelTreeNode>();
@@ -77,8 +99,8 @@ std::unique_ptr<SelTreeNode> build_select_tree(llvm::Value* v, llvm::SwitchInst*
   }
   if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v); ze && ze->getSrcTy()->isIntegerTy(1)) {
     auto* ity = llvm::cast<llvm::IntegerType>(ze->getType());
-    auto tb = build_select_tree(llvm::ConstantInt::get(ity, 1), sw, depth + 1, leaves);
-    auto fb = build_select_tree(llvm::ConstantInt::get(ity, 0), sw, depth + 1, leaves);
+    auto tb = build_select_tree(llvm::ConstantInt::get(ity, 1), sw, depth + 1, leaves, unary_xforms);
+    auto fb = build_select_tree(llvm::ConstantInt::get(ity, 0), sw, depth + 1, leaves, unary_xforms);
     if (!tb || !fb) return nullptr;
     if (tb->leaf_bb && fb->leaf_bb && tb->leaf_bb == fb->leaf_bb) return tb;
     auto node = std::make_unique<SelTreeNode>();
@@ -89,8 +111,8 @@ std::unique_ptr<SelTreeNode> build_select_tree(llvm::Value* v, llvm::SwitchInst*
   }
   if (auto* se = llvm::dyn_cast<llvm::SExtInst>(v); se && se->getSrcTy()->isIntegerTy(1)) {
     auto* ity = llvm::cast<llvm::IntegerType>(se->getType());
-    auto tb = build_select_tree(llvm::ConstantInt::getAllOnesValue(ity), sw, depth + 1, leaves);
-    auto fb = build_select_tree(llvm::ConstantInt::get(ity, 0), sw, depth + 1, leaves);
+    auto tb = build_select_tree(llvm::ConstantInt::getAllOnesValue(ity), sw, depth + 1, leaves, unary_xforms);
+    auto fb = build_select_tree(llvm::ConstantInt::get(ity, 0), sw, depth + 1, leaves, unary_xforms);
     if (!tb || !fb) return nullptr;
     if (tb->leaf_bb && fb->leaf_bb && tb->leaf_bb == fb->leaf_bb) return tb;
     auto node = std::make_unique<SelTreeNode>();
@@ -103,7 +125,8 @@ std::unique_ptr<SelTreeNode> build_select_tree(llvm::Value* v, llvm::SwitchInst*
 }
 
 // Lower `switch` instructions whose condition is a small pure `select` tree (or `zext`/`sext`
-// of `i1`) with constant leaves into a `br i1` decision tree while preserving PHI multiplicities.
+// of `i1`, optionally wrapped in total unary intrinsics like `bswap`/`bitreverse`) with constant
+// leaves into a `br i1` decision tree while preserving PHI multiplicities.
 uint32_t lower_select_tree_switches(llvm::Function& F, llvm::LLVMContext& ctx, const llvm::DominatorTree& DT) {
   if (F.empty()) return 0;
 
@@ -112,6 +135,9 @@ uint32_t lower_select_tree_switches(llvm::Function& F, llvm::LLVMContext& ctx, c
     if (!DT.isReachableFromEntry(&BB)) continue;
     if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(BB.getTerminator())) {
       llvm::Value* cond = sw->getCondition();
+      for (unsigned unwrap = 0; unwrap < 4 && is_total_unary_int_intrinsic(cond); ++unwrap) {
+        cond = llvm::cast<llvm::IntrinsicInst>(cond)->getArgOperand(0);
+      }
       if (llvm::isa<llvm::SelectInst>(cond) ||
           (llvm::isa<llvm::ZExtInst>(cond) && llvm::cast<llvm::ZExtInst>(cond)->getSrcTy()->isIntegerTy(1)) ||
           (llvm::isa<llvm::SExtInst>(cond) && llvm::cast<llvm::SExtInst>(cond)->getSrcTy()->isIntegerTy(1))) {
@@ -123,7 +149,8 @@ uint32_t lower_select_tree_switches(llvm::Function& F, llvm::LLVMContext& ctx, c
   uint32_t lowered = 0;
   for (llvm::SwitchInst* sw : work_sw) {
     unsigned leaves = 0;
-    auto root = build_select_tree(sw->getCondition(), sw, 0, leaves);
+    llvm::SmallVector<const llvm::IntrinsicInst*, 4> unary_xforms;
+    auto root = build_select_tree(sw->getCondition(), sw, 0, leaves, unary_xforms);
     if (!root) continue;
 
     llvm::BasicBlock* orig_bb = sw->getParent();

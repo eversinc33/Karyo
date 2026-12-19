@@ -124,26 +124,31 @@ void populate_iat_effect_base(const IATImportBinding& binding, Arch arch, CallEf
   if (arch == Arch::X86 && binding.is_fastcall && out_eff.calling_conv == X86CallingConv::Auto) {
     out_eff.calling_conv = X86CallingConv::FastCall;
   }
-  if (auto sig = lookup_win32_api(binding.name)) {
+  if (auto sig = lookup_win32_api(binding.name); sig && !(arch == Arch::X86 && sig->is_x64_only)) {
     apply_win32_api_sig(*sig, arch, out_eff);
-  } else if (arch == Arch::X86) {
-    const DemangledCoffSymbol dem = demangle_coff_symbol(binding.name, Arch::X86);
-    if (dem.stack_bytes) {
-      if (dem.is_fastcall) {
-        if (out_eff.calling_conv == X86CallingConv::Auto) {
-          out_eff.calling_conv = X86CallingConv::FastCall;
-        }
-        if (*dem.stack_bytes == 0u) {
-          out_eff.arity = 0;
-        } else if (*dem.stack_bytes == 4u) {
-          out_eff.arity = 1;
-        }
-      } else {
-        if (out_eff.calling_conv == X86CallingConv::Auto) {
-          out_eff.calling_conv = X86CallingConv::StdCall;
-        }
-        if (*dem.stack_bytes == 0u) {
-          out_eff.arity = 0;
+  } else {
+    if (sig && sig->is_noreturn) {
+      out_eff.is_noreturn = true;
+    }
+    if (arch == Arch::X86) {
+      const DemangledCoffSymbol dem = demangle_coff_symbol(binding.name, Arch::X86);
+      if (dem.stack_bytes) {
+        if (dem.is_fastcall) {
+          if (out_eff.calling_conv == X86CallingConv::Auto) {
+            out_eff.calling_conv = X86CallingConv::FastCall;
+          }
+          if (*dem.stack_bytes == 0u) {
+            out_eff.arity = 0;
+          } else if (*dem.stack_bytes == 4u) {
+            out_eff.arity = 1;
+          }
+        } else {
+          if (out_eff.calling_conv == X86CallingConv::Auto) {
+            out_eff.calling_conv = X86CallingConv::StdCall;
+          }
+          if (*dem.stack_bytes == 0u) {
+            out_eff.arity = 0;
+          }
         }
       }
     }
@@ -260,7 +265,7 @@ void apply_default_win32_abi_to_explicit_effect(Arch arch, CallEffect& eff) {
   if (eff.symbol_name.empty()) return;
   std::optional<std::string> parsed_iat = parse_karyo_iat_symbol(eff.symbol_name, Arch::X86_64);
   const std::string_view api_name = parsed_iat ? std::string_view(*parsed_iat) : std::string_view(eff.symbol_name);
-  if (auto sig = lookup_win32_api(api_name)) {
+  if (auto sig = lookup_win32_api(api_name); sig && !(arch == Arch::X86 && sig->is_x64_only)) {
     if (eff.arity < 0 && sig->has_known_arity()) {
       eff.arity = static_cast<int>(sig->num_args);
     }

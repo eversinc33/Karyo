@@ -1017,6 +1017,9 @@ std::optional<LutTable> analyze_lut_cone(
       ~VisitPop() { s.erase(k); }
     } pop{visiting, v};
 
+    const bool cut_unfolded_loads = (cut_mode == CutMode::Shallow);
+    const bool cut_multivar = (cut_mode != CutMode::Deep);
+
     if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(v)) {
       if (is_known_defined(fr->getOperand(0), frozen_cache.known_defined) ||
           is_canonical_entry_arg_freeze(fr, &frozen_cache)) {
@@ -1027,26 +1030,32 @@ std::optional<LutTable> analyze_lut_cone(
       if (auto* fli = llvm::dyn_cast<llvm::LoadInst>(fr->getOperand(0));
           fli && is_eligible_load(fli) && inner_loads < kMaxInnerLoads &&
           !ir::extract_const_target_va(fli->getPointerOperand(), dl, arch).has_value()) {
-        const Checkpoint cp = save();
-        ++inner_loads;
-        const int ptr_n = visit_ptr(visit_ptr, self, fli->getPointerOperand(), depth + 1);
-        if (ptr_n >= 0) {
-          ConeNode n;
-          n.kind = ConeKind::Load;
-          n.val = fli;
-          n.bw = bw;
-          n.child[0] = ptr_n;
-          const int id = add_node(v, dem, std::move(n));
-          if (id >= 0) return id;
+        if (cut_unfolded_loads && unfolded_tables && unfolded_tables->contains(fli)) {
+          if (out_took_unfolded_load_cut) *out_took_unfolded_load_cut = true;
+        } else {
+          const Checkpoint cp = save();
+          ++inner_loads;
+          const int ptr_n = visit_ptr(visit_ptr, self, fli->getPointerOperand(), depth + 1);
+          if (ptr_n >= 0) {
+            ConeNode n;
+            n.kind = ConeKind::Load;
+            n.val = fli;
+            n.bw = bw;
+            n.child[0] = ptr_n;
+            const int id = add_node(v, dem, std::move(n));
+            if (id >= 0) return id;
+          }
+          restore(cp);
         }
-        restore(cp);
       }
     }
 
     // Inner constant-overlay `addrspace(1)` LoadInst (or `root_inst` itself).
     if (auto* li = llvm::dyn_cast<llvm::LoadInst>(v)) {
-      if (li == root_inst || (is_eligible_load(li) && inner_loads < kMaxInnerLoads &&
-                              !ir::extract_const_target_va(li->getPointerOperand(), dl, arch).has_value())) {
+      if (li != root_inst && cut_unfolded_loads && unfolded_tables && unfolded_tables->contains(li)) {
+        if (out_took_unfolded_load_cut) *out_took_unfolded_load_cut = true;
+      } else if (li == root_inst || (is_eligible_load(li) && inner_loads < kMaxInnerLoads &&
+                                     !ir::extract_const_target_va(li->getPointerOperand(), dl, arch).has_value())) {
         const Checkpoint cp = save();
         if (li != root_inst) ++inner_loads;
         const int ptr_n = visit_ptr(visit_ptr, self, li->getPointerOperand(), depth + 1);
@@ -1141,8 +1150,6 @@ std::optional<LutTable> analyze_lut_cone(
     // active, or opaque non-arithmetic value).
     // Check inner-load reachability on `r.base` (not `v`), since `BitOriginTracker` already proved
     // all demanded bits of `v` depend exclusively on `r.base`.
-    const bool cut_unfolded_loads = (cut_mode == CutMode::Shallow);
-    const bool cut_multivar = (cut_mode != CutMode::Deep);
     auto should_stop_at_slice = [&]() -> bool {
       if (!sd.is_valid || sd.runs.size() != 1) return false;
       const RawSliceRun& r = sd.runs[0];
@@ -1177,7 +1184,7 @@ std::optional<LutTable> analyze_lut_cone(
             !llvm::isa<llvm::Constant>(rbo->getOperand(0)) && !llvm::isa<llvm::Constant>(rbo->getOperand(1));
         if (ropc == llvm::Instruction::And || ropc == llvm::Instruction::Or || ropc == llvm::Instruction::Xor) {
           if (r.base->getType()->isIntegerTy(1)) return true;
-          if (cut_multivar && is_multivar) {
+          if (cut_multivar && is_multivar && r.width <= 8) {
             if (out_took_multivar_cut) *out_took_multivar_cut = true;
             return true;
           }
@@ -1191,8 +1198,9 @@ std::optional<LutTable> analyze_lut_cone(
             }
             return false;
           }
-          if (cut_multivar && (is_multivar || ((ropc == llvm::Instruction::Add || ropc == llvm::Instruction::Sub) &&
-                                               r.width < base_active_bits()))) {
+          if (cut_multivar && r.width <= 8 &&
+              (is_multivar ||
+               ((ropc == llvm::Instruction::Add || ropc == llvm::Instruction::Sub) && r.width < base_active_bits()))) {
             if (out_took_multivar_cut) *out_took_multivar_cut = true;
             return true;
           }
@@ -2206,7 +2214,8 @@ uint32_t fold_const_known_bit_users(llvm::LoadInst* li, BitOriginTracker& tracke
 
 }  // namespace
 
-uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint32_t max_combos) {
+uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint32_t max_combos,
+                   const llvm::DenseSet<const llvm::LoadInst*>* demand_loads) {
   using namespace fold_luts_detail;
   if (!mod.getDataLayout().isLittleEndian() || max_combos == 0) return 0;
   const llvm::DataLayout& dl = mod.getDataLayout();
@@ -2290,6 +2299,7 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
           for (llvm::Instruction& I : *BB) {
             auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
             if (!li || li->isVolatile() || li->isAtomic() || li->getPointerAddressSpace() != kTargetAS) continue;
+            if (demand_loads && !demand_loads->contains(li)) continue;
             auto* ity = llvm::dyn_cast<llvm::IntegerType>(li->getType());
             if (!ity) continue;
             const unsigned bw = ity->getBitWidth();
@@ -2357,15 +2367,18 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
         llvm::DenseMap<const llvm::Value*, CachedFiniteTarget> finite_target_cache;
         uint32_t rewrite_epoch = 0;
         llvm::SmallPtrSet<const llvm::LoadInst*, 32> visited_this_round;
+        llvm::SmallVector<const llvm::Value*, 64> dirty_wl;
+        llvm::DenseSet<const llvm::Value*> dirty_seen;
+        constexpr size_t kMaxDirtyVisit = 512;
 
         auto mark_forward_dirty_on_rewrite = [&](const llvm::Value* root_val) {
           if (next_all_dirty || !root_val) return;
-          llvm::SmallVector<const llvm::Value*, 32> wl;
-          llvm::SmallPtrSet<const llvm::Value*, 32> seen;
-          seen.insert(root_val);
-          wl.push_back(root_val);
-          while (!wl.empty()) {
-            const llvm::Value* cur = wl.pop_back_val();
+          dirty_wl.clear();
+          dirty_seen.clear();
+          dirty_seen.insert(root_val);
+          dirty_wl.push_back(root_val);
+          while (!dirty_wl.empty()) {
+            const llvm::Value* cur = dirty_wl.pop_back_val();
             if (const auto* li = llvm::dyn_cast<llvm::LoadInst>(cur)) {
               next_dirty_loads.insert(li);
             }
@@ -2375,10 +2388,16 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
               if (llvm::isa<llvm::BranchInst>(ui) || llvm::isa<llvm::SwitchInst>(ui) ||
                   llvm::isa<llvm::StoreInst>(ui)) {
                 next_all_dirty = true;
+                next_dirty_loads.clear();
                 return;
               }
-              if (seen.insert(ui).second) {
-                wl.push_back(ui);
+              if (dirty_seen.insert(ui).second) {
+                if (dirty_seen.size() >= kMaxDirtyVisit) {
+                  next_all_dirty = true;
+                  next_dirty_loads.clear();
+                  return;
+                }
+                dirty_wl.push_back(ui);
               }
             }
           }
@@ -2386,12 +2405,12 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
 
         auto mark_downstream_loads_dirty = [&](const llvm::LoadInst* src_li) {
           if (next_all_dirty || !src_li) return;
-          llvm::SmallVector<const llvm::Value*, 32> wl;
-          llvm::SmallPtrSet<const llvm::Value*, 32> seen;
-          seen.insert(src_li);
-          wl.push_back(src_li);
-          while (!wl.empty()) {
-            const llvm::Value* cur = wl.pop_back_val();
+          dirty_wl.clear();
+          dirty_seen.clear();
+          dirty_seen.insert(src_li);
+          dirty_wl.push_back(src_li);
+          while (!dirty_wl.empty()) {
+            const llvm::Value* cur = dirty_wl.pop_back_val();
             if (cur != src_li) {
               if (const auto* dli = llvm::dyn_cast<llvm::LoadInst>(cur)) {
                 if (round > 0 || visited_this_round.contains(dli)) {
@@ -2401,8 +2420,13 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
             }
             for (const llvm::User* u : cur->users()) {
               const auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
-              if (ui && seen.insert(ui).second) {
-                wl.push_back(ui);
+              if (ui && dirty_seen.insert(ui).second) {
+                if (dirty_seen.size() >= kMaxDirtyVisit) {
+                  next_all_dirty = true;
+                  next_dirty_loads.clear();
+                  return;
+                }
+                dirty_wl.push_back(ui);
               }
             }
           }

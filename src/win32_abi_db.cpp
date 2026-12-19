@@ -30,6 +30,7 @@ std::optional<Win32ApiSig> lookup_exact(std::string_view key) {
   sig.is_fastcall = (it->flags & kWin32FlagFastcall) != 0;
   sig.is_noreturn = (it->flags & kWin32FlagNoreturn) != 0;
   sig.is_variadic = (it->flags & kWin32FlagVariadic) != 0;
+  sig.is_x64_only = (it->flags & kWin32FlagX64Only) != 0;
   sig.stack_bytes = it->stack_bytes;
   return sig;
 }
@@ -90,13 +91,18 @@ size_t win32_abi_db_size() {
 
 Win32ApiAbiStatus classify_win32_api_abi(Arch arch, std::string_view raw_name) {
   if (auto sig = lookup_win32_api(raw_name)) {
-    if (sig->has_known_arity() || sig->is_variadic) {
-      return Win32ApiAbiStatus::Known;
+    if (arch == Arch::X86 && sig->is_x64_only) {
+      // x64-only header entries do not carry authoritative x86 calling convention or stack pop bytes;
+      // fall through to COFF `@N` decoration or NotFound so x86 callers fail closed.
+    } else {
+      if (sig->has_known_arity() || sig->is_variadic) {
+        return Win32ApiAbiStatus::Known;
+      }
+      if (sig->is_stdcall || sig->is_fastcall) {
+        return (arch == Arch::X86) ? Win32ApiAbiStatus::Known : Win32ApiAbiStatus::X86CleanupOnly;
+      }
+      return Win32ApiAbiStatus::ArityUnknown;
     }
-    if (sig->is_stdcall || sig->is_fastcall) {
-      return (arch == Arch::X86) ? Win32ApiAbiStatus::Known : Win32ApiAbiStatus::X86CleanupOnly;
-    }
-    return Win32ApiAbiStatus::ArityUnknown;
   }
   if (arch == Arch::X86) {
     const DemangledCoffSymbol dem = demangle_coff_symbol(raw_name, Arch::X86);

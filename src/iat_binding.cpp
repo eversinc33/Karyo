@@ -80,7 +80,7 @@ void populate_iat_bindings(const PEImage& img, std::unordered_map<VA, IATImportB
       if (dem.stack_bytes) {
         b.is_fastcall = dem.is_fastcall;
         b.stdcall_bytes = dem.is_fastcall ? ((*dem.stack_bytes > 8u) ? (*dem.stack_bytes - 8u) : 0u) : *dem.stack_bytes;
-      } else if (auto sig = lookup_win32_api(imps[i].name)) {
+      } else if (auto sig = lookup_win32_api(imps[i].name); sig && !sig->is_x64_only) {
         b.is_fastcall = sig->is_fastcall;
         b.stdcall_bytes = sig->x86_stdcall_pop_bytes();
       }

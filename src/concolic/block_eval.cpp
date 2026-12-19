@@ -597,8 +597,8 @@ BlockEvaluator::EvalVal BlockEvaluator::mem_load(const EvalVal& addr, uint32_t s
   // Symbolic address: if `finite_domain` is enabled and `ValueFacts` proves every possible address
   // lands strictly inside immutable `MemoryMutability::Constant` image memory untouched by `EvalState`,
   // represent as a pure `ValueGraph::kImageLoad` so jump tables and LUTs remain transparent.
-  if (ctx_.env.opts().indirect.finite_domain && ctx_.env.opts().indirect.max_rounds > 0 &&
-      (sz == 1 || sz == 2 || sz == 4 || sz == 8)) {
+  if (ctx_.env.opts().indirect.finite_domain && ctx_.env.opts().indirect.image_loads_in_walk &&
+      ctx_.env.opts().indirect.max_rounds > 0 && (sz == 1 || sz == 2 || sz == 4 || sz == 8)) {
     const ValueId orig_exp = ctx_.expand_for_facts ? ctx_.expand_for_facts(addr.id) : addr.id;
     ValueId exp_addr = orig_exp;
     const ValueFacts::Constraints* path_ptr = ctx_.entry_constraints.empty() ? nullptr : &ctx_.entry_constraints;

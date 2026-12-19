@@ -255,9 +255,10 @@ class EvalWalkEnv {
   };
   CallAbiPlan resolve_external_call_plan(const CallEffect& eff, const EvalState& state, VA sp_at_call,
                                          const CallAbiPlan* existing = nullptr,
-                                         std::optional<int> max_stack_args = std::nullopt) const;
+                                         std::optional<int> max_stack_args = std::nullopt,
+                                         bool is_tail_sentinel = false) const;
   CallAbiPlan resolve_indirect_call_plan(int arity, const CallEffect* eff_override, const EvalState& state,
-                                         VA sp_at_call) const;
+                                         VA sp_at_call, bool is_tail_sentinel = false) const;
 
  private:
   void init_arenas();
@@ -494,6 +495,7 @@ struct WalkOpenIndirect {
   ValueFacts::Constraints constraints;
   std::unordered_set<VA> forced_cases;
   std::unordered_map<VA, std::vector<CaseRegOverride>> per_case_recovered_regs;
+  bool has_recovered_state = false;
   size_t pre_call_effect_count = 0;  // Effect count before speculative tail-call arg loads
 };
 
@@ -939,7 +941,8 @@ class EvalWalk {
       const std::vector<VA>& targets, bool keep_open_default, bool exhaustive, const EvalState& st,
       const WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known, const ValueFacts::Constraints& constraints,
       const std::optional<WalkRetMeta>& ret_meta, bool bypass_defer, uint64_t reuse_site_id = 0,
-      const std::unordered_map<VA, std::vector<WalkOpenIndirect::CaseRegOverride>>* per_case_regs = nullptr);
+      const std::unordered_map<VA, std::vector<WalkOpenIndirect::CaseRegOverride>>* per_case_regs = nullptr,
+      bool has_recovered_state = false);
 
   WalkOpenIndirect make_open_site(uint32_t node_id, VA site_pc, VA block_va, WalkIndirectXferKind xfer_kind,
                                   ValueId target_val, const std::string& target_kind,
