@@ -12,16 +12,21 @@ if TYPE_CHECKING:
         BasicBlock as BasicBlock,
         BreakpointHit as BreakpointHit,
         CallEffect as CallEffect,
+        CallGraphEdge as CallGraphEdge,
+        CallGraphNode as CallGraphNode,
         CFG as CFG,
         CoBRAResult as CoBRAResult,
         ConcolicPlace as ConcolicPlace,
         ConcolicRetSite as ConcolicRetSite,
         ConcolicStateProxy as ConcolicStateProxy,
         ConcolicUnresolvedSite as ConcolicUnresolvedSite,
+        ConcolicWalkProfile as ConcolicWalkProfile,
         DifferentialTestResult as DifferentialTestResult,
         DispatcherInfo as DispatcherInfo,
         EmulationResult as EmulationResult,
         ExperimentDiff as ExperimentDiff,
+        GlobalMemoryCluster as GlobalMemoryCluster,
+        IndirectSiteBlocker as IndirectSiteBlocker,
         IRBasicBlock as IRBasicBlock,
         IRInstruction as IRInstruction,
         IRMetrics as IRMetrics,
@@ -31,11 +36,19 @@ if TYPE_CHECKING:
         MemWriteEvent as MemWriteEvent,
         PatchedFunctionRecord as PatchedFunctionRecord,
         PatchReport as PatchReport,
+        PDataCalleeInfo as PDataCalleeInfo,
         PDataEntry as PDataEntry,
+        ResidualLoadExample as ResidualLoadExample,
+        ResidualLoadGroup as ResidualLoadGroup,
+        ResidualLoadReport as ResidualLoadReport,
         StateExpr as StateExpr,
+        StaticCallGraph as StaticCallGraph,
         TriageEntry as TriageEntry,
         UnknownApiDiagnostic as UnknownApiDiagnostic,
         VectorDiffResult as VectorDiffResult,
+        WalkExternalCallSummary as WalkExternalCallSummary,
+        WalkHotVa as WalkHotVa,
+        WalkLoopHeaderInfo as WalkLoopHeaderInfo,
         Win32ApiSig as Win32ApiSig,
     )
     from .ir import LiftedIR
@@ -45,16 +58,21 @@ else:
     BasicBlock = _native.BasicBlock
     BreakpointHit = _native.BreakpointHit
     CallEffect = _native.CallEffect
+    CallGraphEdge = _native.CallGraphEdge
+    CallGraphNode = _native.CallGraphNode
     CFG = _native.CFG
     CoBRAResult = _native.CoBRAResult
     ConcolicPlace = _native.ConcolicPlace
     ConcolicRetSite = _native.ConcolicRetSite
     ConcolicStateProxy = _native.ConcolicStateProxy
     ConcolicUnresolvedSite = _native.ConcolicUnresolvedSite
+    ConcolicWalkProfile = _native.ConcolicWalkProfile
     DifferentialTestResult = _native.DifferentialTestResult
     DispatcherInfo = _native.DispatcherInfo
     EmulationResult = _native.EmulationResult
     ExperimentDiff = _native.ExperimentDiff
+    GlobalMemoryCluster = _native.GlobalMemoryCluster
+    IndirectSiteBlocker = _native.IndirectSiteBlocker
     IRBasicBlock = _native.IRBasicBlock
     IRInstruction = _native.IRInstruction
     IRMetrics = _native.IRMetrics
@@ -64,11 +82,19 @@ else:
     MemWriteEvent = _native.MemWriteEvent
     PatchedFunctionRecord = _native.PatchedFunctionRecord
     PatchReport = _native.PatchReport
+    PDataCalleeInfo = _native.PDataCalleeInfo
     PDataEntry = _native.PDataEntry
+    ResidualLoadExample = _native.ResidualLoadExample
+    ResidualLoadGroup = _native.ResidualLoadGroup
+    ResidualLoadReport = _native.ResidualLoadReport
     StateExpr = _native.StateExpr
+    StaticCallGraph = _native.StaticCallGraph
     TriageEntry = _native.TriageEntry
     UnknownApiDiagnostic = _native.UnknownApiDiagnostic
     VectorDiffResult = _native.VectorDiffResult
+    WalkExternalCallSummary = _native.WalkExternalCallSummary
+    WalkHotVa = _native.WalkHotVa
+    WalkLoopHeaderInfo = _native.WalkLoopHeaderInfo
     Win32ApiSig = _native.Win32ApiSig
 
 
@@ -410,7 +436,17 @@ class ConcolicResult:
     ret_sites: Tuple[ConcolicRetSite, ...] = ()
     unknown_apis: Tuple[UnknownApiDiagnostic, ...] = ()
     resolved_indirect: Dict[int, list[int]] = field(default_factory=dict)
+    walk_profile: Optional[ConcolicWalkProfile] = None
     session: Optional[ConcolicSession] = field(default=None, repr=False, compare=False)
+
+    def diagnose_sites(
+        self,
+        *,
+        overlay: Optional["OverlayMap"] = None,
+        site_id: int = 0,
+    ) -> list[IndirectSiteBlocker]:
+        """Classify why open `@karyo.jump_indirect`/`@karyo.call_indirect` sites in `self.ir` stalled."""
+        return self.ir.diagnose_indirect_sites(overlay=overlay, site_id=site_id)
 
     def resume(
         self,

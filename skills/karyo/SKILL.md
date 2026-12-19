@@ -164,7 +164,23 @@ with proj.experiment("structured_ir_fold") as exp:
                 pass
     exp.commit("Structured IR pass")
 
-# 3e. Default pattern: inspect open `@karyo.jump_indirect` sites via `ir.graph()` (never regex-scrape `ir.text`)
+# 3e. Read-only Discovery & Forensics Loop (diagnose blockers before writing custom passes)
+# Multi-function call/VM-entry graph & `.pdata` boundary partitioning:
+cg = proj.call_graph(fn.va, max_depth=6)                 # `cg.nodes`, `cg.edges`, leaf-first `cg.bottom_up_order`
+ext_ranges = proj.external_ranges_from_pdata(fn.va, [(text_lo, text_hi)])  # sibling `.pdata` callees to keep external
+callees = proj.pdata_callees_in_range(fn.va, [(text_lo, text_hi)])         # inspect `is_entry_function`, `has_direct_call_from_range`
+
+# After a probe `explore_concolic(...)`:
+prof = dev.walk_profile                                  # `budget_hit`, `hot_vas`, `loop_headers` (`widened_regs`), `external_calls`
+for b in dev.diagnose_sites(overlay=ov):                 # or `dev.ir.diagnose_indirect_sites(overlay=ov, site_id=...)`
+    print(b.site_id, b.reason, b.blocking_sources, b.suggestion)
+for c in dev.ir.inspect_global_memory(overlay=ov):       # `readonly_table`, `atomic_lock`, `arena_candidate`, `shared_global`
+    print(hex(c.base_va), hex(c.size_bytes), c.classification, c.suggestion)
+loads = dev.ir.diagnose_residual_loads(overlay=ov)       # groups surviving `addrspace(1)` loads by exact failure reason
+for g_ld in loads.groups:
+    print(g_ld.reason, g_ld.count, g_ld.blockers, g_ld.suggestion)
+
+# 3f. Default pattern: inspect open `@karyo.jump_indirect` sites via `ir.graph()` (never regex-scrape `ir.text`)
 # Remember: `g.instructions()`, `g.site_inst(sid)`, `g.def_of(v)`, and `ins.is_karyo_indirect_br()` are METHODS,
 # while `ins.operands`, `ins.opcode`, `ins.callee`, and `v.const_int` are PROPERTIES.
 g = dev.ir.graph()

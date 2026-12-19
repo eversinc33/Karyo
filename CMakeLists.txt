@@ -115,6 +115,9 @@ add_library(karyo_ir_analysis STATIC
   src/finite_domain.cpp
   src/iat_binding.cpp
   src/lut_synth.cpp
+  src/ir_diag_sites.cpp
+  src/ir_diag_memory.cpp
+  src/ir_diag_loads.cpp
 )
 target_link_libraries(karyo_ir_analysis
   PUBLIC
@@ -316,6 +319,10 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_pcode_eval_primitives.cpp
     tests/cpp/test_eval_walk.cpp
     tests/cpp/test_phase5_cobra_mba.cpp
+    tests/cpp/test_ir_diag_sites.cpp
+    tests/cpp/test_ir_diag_memory.cpp
+    tests/cpp/test_ir_diag_loads.cpp
+    tests/cpp/test_project_discovery.cpp
   )
   target_compile_options(karyo_tests PRIVATE ${KARYO_SANITIZER_COMPILE_FLAGS})
   target_link_libraries(karyo_tests PRIVATE karyo_core GTest::gtest_main)

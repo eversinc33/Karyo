@@ -1176,6 +1176,162 @@ uint64_t get_jump_indirect_site_id(const llvm::CallInst* call) {
   return 0;
 }
 
+std::string resolve_compact_reg_name(const EvalRegLayout& layout, uint64_t compact_off) {
+  for (const auto& cr : layout.compact_regs()) {
+    if (cr.compact_off == compact_off) return cr.name;
+  }
+  for (const auto& cr : layout.compact_regs()) {
+    if (compact_off >= cr.compact_off && compact_off < cr.compact_off + cr.size) return cr.name;
+  }
+  std::ostringstream oss;
+  oss << "reg_0x" << std::hex << compact_off;
+  return oss.str();
+}
+
+ConcolicWalkProfile build_walk_profile(const EvalWalk& walk, const EvalWalkEnv& env, const ConcolicReport& rep,
+                                       const std::vector<uint8_t>& reachable, bool hit_refine_block_cap) {
+  ConcolicWalkProfile profile;
+
+  std::unordered_set<VA> unknown_vas;
+  std::unordered_set<std::string> unknown_syms;
+  for (const UnknownApiDiagnostic& diag : rep.unknown_apis) {
+    if (diag.synth_va != 0) unknown_vas.insert(diag.synth_va);
+    if (diag.iat_va != 0) unknown_vas.insert(diag.iat_va);
+    if (!diag.name.empty()) {
+      unknown_syms.insert(diag.name);
+      unknown_syms.insert(intrinsics::kSymIatPrefix.str() + diag.name);
+      if (!diag.dll.empty()) {
+        unknown_syms.insert(diag.dll + "!" + diag.name);
+      }
+    }
+  }
+
+  struct LoopHeaderAgg {
+    uint32_t revisit_count = 0;
+    std::set<std::string> widened_regs;
+    std::unordered_set<uint64_t> widened_mem_slots;
+  };
+
+  std::unordered_map<VA, WalkHotVa> hot_by_va;
+  std::unordered_map<VA, LoopHeaderAgg> loop_by_va;
+  std::map<std::pair<VA, std::string>, WalkExternalCallSummary> call_by_key;
+
+  for (const WalkNode& n : walk.nodes()) {
+    if (n.dead || n.id >= reachable.size() || !reachable[n.id] || walk.is_pending(n.id)) continue;
+    ++profile.total_live_nodes;
+
+    auto& hv = hot_by_va[n.addr];
+    hv.va = n.addr;
+    ++hv.node_count;
+    hv.total_revisits += n.revisit_count;
+    hv.max_splits = std::max(hv.max_splits, n.key.base.split_id);
+    hv.is_loop_header = hv.is_loop_header || n.is_loop_header;
+
+    if (n.is_loop_header) {
+      ++profile.loop_header_count;
+      auto& la = loop_by_va[n.addr];
+      la.revisit_count += n.revisit_count;
+      for (const WalkMerge& m : n.merges) {
+        if (!m.memory) {
+          la.widened_regs.insert(resolve_compact_reg_name(env.layout(), m.at));
+        } else {
+          la.widened_mem_slots.insert(m.at);
+        }
+      }
+    }
+
+    if (n.call.has_value()) {
+      const WalkCall& wc = *n.call;
+      const auto key = std::make_pair(wc.target_va, wc.symbol);
+      auto [cit, inserted] = call_by_key.try_emplace(key);
+      WalkExternalCallSummary& cs = cit->second;
+      if (inserted) {
+        cs.target_va = wc.target_va;
+        cs.symbol_name = wc.symbol;
+        cs.abi_known = true;
+        cs.preserves_const_overlay = true;
+      }
+      ++cs.call_count;
+      cs.preserves_const_overlay = cs.preserves_const_overlay && (!wc.is_indirect && !wc.clobber_constant_memory);
+      if ((wc.target_va != 0 && unknown_vas.contains(wc.target_va)) ||
+          (!wc.symbol.empty() && unknown_syms.contains(wc.symbol))) {
+        cs.abi_known = false;
+      }
+    }
+  }
+
+  auto pick_best_va = [&](auto metric) -> VA {
+    bool found = false;
+    VA best_va = 0;
+    uint64_t best_val = 0;
+    for (const auto& [va, hv] : hot_by_va) {
+      const uint64_t val = static_cast<uint64_t>(metric(hv));
+      if (!found || val > best_val || (val == best_val && va < best_va)) {
+        found = true;
+        best_va = va;
+        best_val = val;
+      }
+    }
+    return best_va;
+  };
+
+  if (rep.max_nodes_hits > 0) {
+    profile.budget_hit = "max_nodes";
+    profile.budget_hit_va = pick_best_va([](const WalkHotVa& hv) { return hv.node_count; });
+  } else if (rep.revisit_cap_hits > 0) {
+    profile.budget_hit = "max_node_revisits";
+    profile.budget_hit_va = pick_best_va([](const WalkHotVa& hv) { return hv.total_revisits; });
+  } else if (rep.split_cap_hits > 0) {
+    profile.budget_hit = "max_node_splits";
+    profile.budget_hit_va = pick_best_va([](const WalkHotVa& hv) { return hv.max_splits; });
+  } else if (hit_refine_block_cap) {
+    profile.budget_hit = "max_refine_blocks";
+  }
+
+  profile.hot_vas.reserve(hot_by_va.size());
+  for (auto& [_, hv] : hot_by_va) {
+    profile.hot_vas.push_back(hv);
+  }
+  std::sort(profile.hot_vas.begin(), profile.hot_vas.end(), [](const WalkHotVa& a, const WalkHotVa& b) {
+    const uint64_t sa = static_cast<uint64_t>(a.node_count) + a.total_revisits;
+    const uint64_t sb = static_cast<uint64_t>(b.node_count) + b.total_revisits;
+    if (sa != sb) return sa > sb;
+    return a.va < b.va;
+  });
+  constexpr size_t kMaxHotVas = 24;
+  if (profile.hot_vas.size() > kMaxHotVas) {
+    profile.hot_vas.resize(kMaxHotVas);
+  }
+
+  profile.loop_headers.reserve(loop_by_va.size());
+  for (auto& [va, la] : loop_by_va) {
+    WalkLoopHeaderInfo info;
+    info.va = va;
+    info.revisit_count = la.revisit_count;
+    info.widened_regs.assign(la.widened_regs.begin(), la.widened_regs.end());
+    info.widened_stack_slots = static_cast<uint32_t>(la.widened_mem_slots.size());
+    profile.loop_headers.push_back(std::move(info));
+  }
+  std::sort(profile.loop_headers.begin(), profile.loop_headers.end(),
+            [](const WalkLoopHeaderInfo& a, const WalkLoopHeaderInfo& b) {
+              if (a.revisit_count != b.revisit_count) return a.revisit_count > b.revisit_count;
+              return a.va < b.va;
+            });
+
+  profile.external_calls.reserve(call_by_key.size());
+  for (auto& [_, cs] : call_by_key) {
+    profile.external_calls.push_back(std::move(cs));
+  }
+  std::sort(profile.external_calls.begin(), profile.external_calls.end(),
+            [](const WalkExternalCallSummary& a, const WalkExternalCallSummary& b) {
+              if (a.call_count != b.call_count) return a.call_count > b.call_count;
+              if (a.target_va != b.target_va) return a.target_va < b.target_va;
+              return a.symbol_name < b.symbol_name;
+            });
+
+  return profile;
+}
+
 }  // namespace
 
 /// Session owning pure-P-Code exploration (`EvalWalkEnv` + `EvalWalk`), direct-SSA lifting,
@@ -1204,6 +1360,7 @@ class ExplorerSession {
   }
 
   ConcolicReport run(std::shared_ptr<ConcolicSession> self_sess) {
+    hit_refine_block_cap_ = false;
     walk_->run();
     run_indirect_refinement_rounds();
     return build_report(std::move(self_sess));
@@ -1211,6 +1368,7 @@ class ExplorerSession {
 
   ConcolicReport resume(const OverlayMap& overlay, const ConcolicResumeOptions& resume_opts,
                         std::shared_ptr<ConcolicSession> self_sess) {
+    hit_refine_block_cap_ = false;
     env_->update_for_resume(overlay, resume_opts.updated_options);
     if (resume_opts.updated_options) {
       walk_->clear_declared_extern_sigs();
@@ -1951,7 +2109,10 @@ class ExplorerSession {
 
     run_llvm_pipeline(*cloned, "function(simplifycfg)");
     const uint32_t max_refine = env_->opts().indirect.max_refine_blocks;
-    if (max_refine > 0 && cfn->size() > max_refine) return;
+    if (max_refine > 0 && cfn->size() > max_refine) {
+      hit_refine_block_cap_ = true;
+      return;
+    }
 
     bool has_anchored_arenas = false;
     if (env_->opts().memory.symbolic_store_invalidates_stack) {
@@ -1991,6 +2152,8 @@ class ExplorerSession {
                               /*allow_alloca_fwd=*/!lut_anchored);
             probe_site_state_from_func(*lut_cfn, probe_sids, last_bname_to_site_id_,
                                        active_gpr_sids.empty() ? nullptr : &active_gpr_sids, planned_targets_by_sid);
+          } else {
+            hit_refine_block_cap_ = true;
           }
         }
       }
@@ -2136,9 +2299,13 @@ class ExplorerSession {
                   }
                   opt_cloned = std::move(lut_cloned);
                   opt_cfn = lut_cfn;
+                } else {
+                  hit_refine_block_cap_ = true;
                 }
               }
             }
+          } else {
+            hit_refine_block_cap_ = true;
           }
         }
       }
@@ -2523,6 +2690,7 @@ class ExplorerSession {
       }
     }
 
+    out.walk_profile = build_walk_profile(*walk_, *env_, out, reachable, hit_refine_block_cap_);
     out.module = std::move(out_lm);
     out.session = std::move(self_sess);
     return out;
@@ -2533,6 +2701,7 @@ class ExplorerSession {
   std::string fname_;
   std::optional<EvalLiftResult> last_raw_lift_;
   std::unordered_map<std::string, uint64_t> last_bname_to_site_id_;
+  bool hit_refine_block_cap_ = false;
 };
 
 }  // namespace karyo::concolic

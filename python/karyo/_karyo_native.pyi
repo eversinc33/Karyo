@@ -419,7 +419,135 @@ class NativeConcolicReport:
     ret_sites: Final[Tuple[ConcolicRetSite, ...]]
     unknown_apis: Final[Tuple[UnknownApiDiagnostic, ...]]
     resolved_indirect: Final[Dict[int, List[int]]]
+    walk_profile: Final[ConcolicWalkProfile]
     session: Final[Optional[NativeSession]]
+
+
+class IndirectSiteBlocker:
+    site_id: Final[int]
+    block_name: Final[str]
+    insn_va: Final[int]
+    xfer_kind: Final[str]
+    target_ssa_name: Final[str]
+    reason: Final[str]
+    detail: Final[str]
+    suggestion: Final[str]
+    blocking_sources: Final[List[str]]
+    blocking_vas: Final[List[int]]
+    candidate_targets: Final[List[int]]
+    cone_depth: Final[int]
+    cone_nodes: Final[int]
+
+
+class GlobalMemoryCluster:
+    base_va: Final[int]
+    end_va: Final[int]
+    size_bytes: Final[int]
+    region_name: Final[str]
+    mutability: Final[str]
+    classification: Final[str]
+    load_count: Final[int]
+    store_count: Final[int]
+    atomic_count: Final[int]
+    distinct_offsets: Final[int]
+    has_dynamic_offset: Final[bool]
+    escapes_to_call: Final[bool]
+    written_before_read: Final[bool]
+    restored_or_zeroed_on_exit: Final[bool]
+    suggestion: Final[str]
+
+
+class ResidualLoadExample:
+    block_name: Final[str]
+    ssa_name: Final[str]
+    insn_va: Final[int]
+    load_bits: Final[int]
+    const_va: Final[Optional[int]]
+    detail: Final[str]
+
+
+class ResidualLoadGroup:
+    reason: Final[str]
+    count: Final[int]
+    suggestion: Final[str]
+    blockers: Final[List[str]]
+    examples: Final[List[ResidualLoadExample]]
+
+
+class ResidualLoadReport:
+    total_target_loads: Final[int]
+    groups: Final[List[ResidualLoadGroup]]
+
+
+class WalkHotVa:
+    va: Final[int]
+    node_count: Final[int]
+    total_revisits: Final[int]
+    max_splits: Final[int]
+    is_loop_header: Final[bool]
+
+
+class WalkLoopHeaderInfo:
+    va: Final[int]
+    revisit_count: Final[int]
+    widened_regs: Final[List[str]]
+    widened_stack_slots: Final[int]
+
+
+class WalkExternalCallSummary:
+    target_va: Final[int]
+    symbol_name: Final[str]
+    call_count: Final[int]
+    abi_known: Final[bool]
+    preserves_const_overlay: Final[bool]
+
+
+class ConcolicWalkProfile:
+    budget_hit: Final[str]
+    budget_hit_va: Final[int]
+    total_live_nodes: Final[int]
+    loop_header_count: Final[int]
+    hot_vas: Final[Tuple[WalkHotVa, ...]]
+    loop_headers: Final[Tuple[WalkLoopHeaderInfo, ...]]
+    external_calls: Final[Tuple[WalkExternalCallSummary, ...]]
+
+
+class PDataCalleeInfo:
+    begin_va: Final[int]
+    end_va: Final[int]
+    size: Final[int]
+    name: Final[str]
+    section_name: Final[str]
+    is_entry_function: Final[bool]
+    has_direct_call_from_range: Final[bool]
+
+
+class CallGraphEdge:
+    from_va: Final[int]
+    call_site_va: Final[int]
+    to_va: Final[int]
+    kind: Final[str]
+    target_name: Final[str]
+    target_section: Final[str]
+
+
+class CallGraphNode:
+    va: Final[int]
+    end_va: Final[int]
+    name: Final[str]
+    section_name: Final[str]
+    is_iat: Final[bool]
+    is_vm_section: Final[bool]
+    depth: Final[int]
+    in_degree: Final[int]
+    out_degree: Final[int]
+
+
+class StaticCallGraph:
+    root_va: Final[int]
+    nodes: Final[Tuple[CallGraphNode, ...]]
+    edges: Final[Tuple[CallGraphEdge, ...]]
+    bottom_up_order: Final[List[int]]
 
 
 class NativeIndirectResolveReport:
@@ -512,6 +640,15 @@ class LiftedModule:
     def promote_stack(self) -> int: ...
     def cleanup_partial_regs(self) -> int: ...
     def find_dispatchers(self) -> List[DispatcherInfo]: ...
+    def diagnose_indirect_sites(
+        self, overlay: Optional[OverlayMap] = None, site_id: int = 0
+    ) -> List[IndirectSiteBlocker]: ...
+    def inspect_global_memory(
+        self, overlay: Optional[OverlayMap] = None, cluster_gap_bytes: int = 64
+    ) -> List[GlobalMemoryCluster]: ...
+    def diagnose_residual_loads(
+        self, overlay: Optional[OverlayMap] = None, max_examples: int = 8
+    ) -> ResidualLoadReport: ...
     def specialize_paths(
         self,
         target_blocks: Optional[Sequence[str]] = None,
@@ -662,6 +799,22 @@ class Project:
     def explore_concolic_batch(
         self, configs: Sequence[Any], overlay: Optional[OverlayMap] = None
     ) -> List[NativeConcolicReport]: ...
+    def pdata_callees_in_range(
+        self,
+        entry_va: int,
+        ranges: Sequence[Tuple[int, int]],
+        overlay: Optional[OverlayMap] = None,
+    ) -> List[PDataCalleeInfo]: ...
+    def external_ranges_from_pdata(
+        self, entry_va: int, ranges: Sequence[Tuple[int, int]]
+    ) -> List[Tuple[int, int]]: ...
+    def call_graph(
+        self,
+        root_va: int,
+        max_depth: int = 6,
+        max_nodes: int = 256,
+        overlay: Optional[OverlayMap] = None,
+    ) -> StaticCallGraph: ...
     def differential_test_patched(
         self, va: int, patched_path: str, num_vectors: int = 24
     ) -> DifferentialTestResult: ...

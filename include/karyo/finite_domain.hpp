@@ -34,6 +34,8 @@ struct FiniteTargets {
   /// the evaluated root has an integer type).
   std::vector<llvm::ConstantInt*> constants;
   DomainCertainty certainty = DomainCertainty::NotProven;
+  /// True iff a `max_targets` or `max_leaves` cap caused truncation or clearing.
+  bool hit_cap = false;
 
   bool is_proven() const { return certainty == DomainCertainty::Proven && !values.empty(); }
 };

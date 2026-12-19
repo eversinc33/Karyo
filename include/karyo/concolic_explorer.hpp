@@ -515,6 +515,44 @@ struct UnknownApiDiagnostic {
   std::string message;
 };
 
+/// Per-VA hot-spot summary collected from the concolic walk graph.
+struct WalkHotVa {
+  VA va = 0;
+  uint32_t node_count = 0;
+  uint32_t total_revisits = 0;
+  uint32_t max_splits = 0;
+  bool is_loop_header = false;
+};
+
+/// Loop-header widening telemetry collected from the concolic walk graph.
+struct WalkLoopHeaderInfo {
+  VA va = 0;
+  uint32_t revisit_count = 0;
+  std::vector<std::string> widened_regs;
+  uint32_t widened_stack_slots = 0;
+};
+
+/// Summary of external callees reached during concolic exploration.
+struct WalkExternalCallSummary {
+  VA target_va = 0;
+  std::string symbol_name;
+  uint32_t call_count = 0;
+  bool abi_known = true;
+  bool preserves_const_overlay = false;
+};
+
+/// Read-only walk hot-spot, loop-header, budget, and external-call profile attached to `ConcolicReport`.
+struct ConcolicWalkProfile {
+  /// "" | "max_nodes" | "max_node_revisits" | "max_node_splits" | "max_refine_blocks"
+  std::string budget_hit;
+  VA budget_hit_va = 0;
+  uint32_t total_live_nodes = 0;
+  uint32_t loop_header_count = 0;
+  std::vector<WalkHotVa> hot_vas;
+  std::vector<WalkLoopHeaderInfo> loop_headers;
+  std::vector<WalkExternalCallSummary> external_calls;
+};
+
 struct ConcolicReport {
   std::unique_ptr<LiftedModule> module;
   uint32_t nodes_emitted = 0;
@@ -538,6 +576,7 @@ struct ConcolicReport {
   std::vector<ConcolicRetSite> ret_sites;
   std::vector<UnknownApiDiagnostic> unknown_apis;
   std::unordered_map<VA, std::vector<VA>> resolved_indirect;
+  ConcolicWalkProfile walk_profile;
   std::shared_ptr<ConcolicSession> session;
 };
 

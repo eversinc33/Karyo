@@ -36,6 +36,49 @@ struct IndirectResolveReport {
   uint32_t iterations = 0;
 };
 
+/// Framed `.pdata` function lying inside a candidate `internal_ranges` region.
+struct PDataCalleeInfo {
+  VA begin_va = 0;
+  VA end_va = 0;
+  uint64_t size = 0;
+  std::string name;
+  std::string section_name;
+  bool is_entry_function = false;
+  bool has_direct_call_from_range = false;
+};
+
+/// Directed edge in a static cross-function call / VM-entry graph.
+struct CallGraphEdge {
+  VA from_va = 0;
+  VA call_site_va = 0;
+  VA to_va = 0;
+  /// "direct_call" | "tail_jump" | "iat_call" | "iat_tail_jump" | "vm_entry_jump"
+  std::string kind;
+  std::string target_name;
+  std::string target_section;
+};
+
+/// Function or IAT target node in a static cross-function call / VM-entry graph.
+struct CallGraphNode {
+  VA va = 0;
+  VA end_va = 0;
+  std::string name;
+  std::string section_name;
+  bool is_iat = false;
+  bool is_vm_section = false;
+  uint32_t depth = 0;
+  uint32_t in_degree = 0;
+  uint32_t out_degree = 0;
+};
+
+/// Static cross-function call and VM-entry graph rooted at `root_va`.
+struct StaticCallGraph {
+  VA root_va = 0;
+  std::vector<CallGraphNode> nodes;
+  std::vector<CallGraphEdge> edges;
+  std::vector<VA> bottom_up_order;
+};
+
 /// Top-level Karyo Project tying PEImage, Disassembler, LLVMLifter, SmtEngine, and Workspace together.
 class Project {
  public:
@@ -102,6 +145,21 @@ class Project {
                                                         const std::vector<std::pair<VA, VA>>& scan_thunk_ranges = {},
                                                         bool scan_thunks = true,
                                                         const OverlayMap* overlay = nullptr) const;
+
+  /// Lists all `.pdata` functions intersecting `ranges`, tagging the function containing `entry_va`
+  /// and whether each sibling is targeted by a direct `call`/`jmp` statically reachable from `entry_va`.
+  std::vector<PDataCalleeInfo> pdata_callees_in_range(VA entry_va, const std::vector<std::pair<VA, VA>>& ranges,
+                                                      const OverlayMap* overlay = nullptr) const;
+
+  /// Convenience helper returning `[(begin_va, end_va), ...]` for every `.pdata` function intersecting
+  /// `ranges` EXCEPT the `.pdata` entry containing `entry_va`, suitable for `CallBoundarySpec.external_ranges`.
+  std::vector<std::pair<VA, VA>> external_ranges_from_pdata(VA entry_va,
+                                                            const std::vector<std::pair<VA, VA>>& ranges) const;
+
+  /// Builds a bounded static call / tail-jump / VM-entry / IAT graph starting from `root_va`,
+  /// returning deterministic leaf-first `bottom_up_order` for modular multi-function devirtualization.
+  StaticCallGraph call_graph(VA root_va, uint32_t max_depth = 6, size_t max_nodes = 256,
+                             const OverlayMap* overlay = nullptr) const;
 
   /// Explores a batch of functions sharing the decoded SLEIGH P-Code block cache across all items.
   std::vector<ConcolicReport> explore_concolic_batch(const std::vector<ConcolicOptions>& batch_opts,

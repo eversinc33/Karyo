@@ -13,6 +13,7 @@
 #include <karyo/cobra_mba.hpp>
 #include <karyo/concolic_explorer.hpp>
 #include <karyo/intrinsics.hpp>
+#include <karyo/ir_diagnostics.hpp>
 #include <karyo/llvm_passes.hpp>
 #include <karyo/project.hpp>
 #include <karyo/smt_engine.hpp>
@@ -716,6 +717,7 @@ struct NativeConcolicReport {
   std::vector<karyo::ConcolicRetSite> ret_sites;
   std::vector<karyo::UnknownApiDiagnostic> unknown_apis;
   std::unordered_map<karyo::VA, std::vector<karyo::VA>> resolved_indirect;
+  karyo::ConcolicWalkProfile walk_profile;
   std::optional<NativeSession> session;
 
   static NativeConcolicReport from(karyo::ConcolicReport&& rep) {
@@ -741,6 +743,7 @@ struct NativeConcolicReport {
     out.ret_sites = std::move(rep.ret_sites);
     out.unknown_apis = std::move(rep.unknown_apis);
     out.resolved_indirect = std::move(rep.resolved_indirect);
+    out.walk_profile = std::move(rep.walk_profile);
     if (rep.session) out.session = NativeSession{std::move(rep.session)};
     return out;
   }
@@ -1474,6 +1477,125 @@ NB_MODULE(_karyo_native, m) {
           },
           nb::arg("bb_index"), nb::arg("inst_index"));
 
+  nb::class_<karyo::ir::IndirectSiteBlocker>(m, "IndirectSiteBlocker")
+      .def_ro("site_id", &karyo::ir::IndirectSiteBlocker::site_id)
+      .def_prop_ro("block_name", [](const karyo::ir::IndirectSiteBlocker& b) { return py_str_lossy(b.block_name); })
+      .def_ro("insn_va", &karyo::ir::IndirectSiteBlocker::insn_va)
+      .def_prop_ro("xfer_kind", [](const karyo::ir::IndirectSiteBlocker& b) { return py_str_lossy(b.xfer_kind); })
+      .def_prop_ro("target_ssa_name",
+                   [](const karyo::ir::IndirectSiteBlocker& b) { return py_str_lossy(b.target_ssa_name); })
+      .def_prop_ro("reason", [](const karyo::ir::IndirectSiteBlocker& b) { return py_str_lossy(b.reason); })
+      .def_prop_ro("detail", [](const karyo::ir::IndirectSiteBlocker& b) { return py_str_lossy(b.detail); })
+      .def_prop_ro("suggestion", [](const karyo::ir::IndirectSiteBlocker& b) { return py_str_lossy(b.suggestion); })
+      .def_prop_ro("blocking_sources",
+                   [](const karyo::ir::IndirectSiteBlocker& b) { return vec_str_lossy_to_list(b.blocking_sources); })
+      .def_ro("blocking_vas", &karyo::ir::IndirectSiteBlocker::blocking_vas)
+      .def_ro("candidate_targets", &karyo::ir::IndirectSiteBlocker::candidate_targets)
+      .def_ro("cone_depth", &karyo::ir::IndirectSiteBlocker::cone_depth)
+      .def_ro("cone_nodes", &karyo::ir::IndirectSiteBlocker::cone_nodes);
+
+  nb::class_<karyo::ir::GlobalMemoryCluster>(m, "GlobalMemoryCluster")
+      .def_ro("base_va", &karyo::ir::GlobalMemoryCluster::base_va)
+      .def_ro("end_va", &karyo::ir::GlobalMemoryCluster::end_va)
+      .def_ro("size_bytes", &karyo::ir::GlobalMemoryCluster::size_bytes)
+      .def_prop_ro("region_name", [](const karyo::ir::GlobalMemoryCluster& c) { return py_str_lossy(c.region_name); })
+      .def_prop_ro("mutability", [](const karyo::ir::GlobalMemoryCluster& c) { return py_str_lossy(c.mutability); })
+      .def_prop_ro("classification",
+                   [](const karyo::ir::GlobalMemoryCluster& c) { return py_str_lossy(c.classification); })
+      .def_ro("load_count", &karyo::ir::GlobalMemoryCluster::load_count)
+      .def_ro("store_count", &karyo::ir::GlobalMemoryCluster::store_count)
+      .def_ro("atomic_count", &karyo::ir::GlobalMemoryCluster::atomic_count)
+      .def_ro("distinct_offsets", &karyo::ir::GlobalMemoryCluster::distinct_offsets)
+      .def_ro("has_dynamic_offset", &karyo::ir::GlobalMemoryCluster::has_dynamic_offset)
+      .def_ro("escapes_to_call", &karyo::ir::GlobalMemoryCluster::escapes_to_call)
+      .def_ro("written_before_read", &karyo::ir::GlobalMemoryCluster::written_before_read)
+      .def_ro("restored_or_zeroed_on_exit", &karyo::ir::GlobalMemoryCluster::restored_or_zeroed_on_exit)
+      .def_prop_ro("suggestion", [](const karyo::ir::GlobalMemoryCluster& c) { return py_str_lossy(c.suggestion); });
+
+  nb::class_<karyo::ir::ResidualLoadExample>(m, "ResidualLoadExample")
+      .def_prop_ro("block_name", [](const karyo::ir::ResidualLoadExample& e) { return py_str_lossy(e.block_name); })
+      .def_prop_ro("ssa_name", [](const karyo::ir::ResidualLoadExample& e) { return py_str_lossy(e.ssa_name); })
+      .def_ro("insn_va", &karyo::ir::ResidualLoadExample::insn_va)
+      .def_ro("load_bits", &karyo::ir::ResidualLoadExample::load_bits)
+      .def_ro("const_va", &karyo::ir::ResidualLoadExample::const_va)
+      .def_prop_ro("detail", [](const karyo::ir::ResidualLoadExample& e) { return py_str_lossy(e.detail); });
+
+  nb::class_<karyo::ir::ResidualLoadGroup>(m, "ResidualLoadGroup")
+      .def_prop_ro("reason", [](const karyo::ir::ResidualLoadGroup& g) { return py_str_lossy(g.reason); })
+      .def_ro("count", &karyo::ir::ResidualLoadGroup::count)
+      .def_prop_ro("suggestion", [](const karyo::ir::ResidualLoadGroup& g) { return py_str_lossy(g.suggestion); })
+      .def_prop_ro("blockers", [](const karyo::ir::ResidualLoadGroup& g) { return vec_str_lossy_to_list(g.blockers); })
+      .def_ro("examples", &karyo::ir::ResidualLoadGroup::examples);
+
+  nb::class_<karyo::ir::ResidualLoadReport>(m, "ResidualLoadReport")
+      .def_ro("total_target_loads", &karyo::ir::ResidualLoadReport::total_target_loads)
+      .def_ro("groups", &karyo::ir::ResidualLoadReport::groups);
+
+  nb::class_<karyo::WalkHotVa>(m, "WalkHotVa")
+      .def_ro("va", &karyo::WalkHotVa::va)
+      .def_ro("node_count", &karyo::WalkHotVa::node_count)
+      .def_ro("total_revisits", &karyo::WalkHotVa::total_revisits)
+      .def_ro("max_splits", &karyo::WalkHotVa::max_splits)
+      .def_ro("is_loop_header", &karyo::WalkHotVa::is_loop_header);
+
+  nb::class_<karyo::WalkLoopHeaderInfo>(m, "WalkLoopHeaderInfo")
+      .def_ro("va", &karyo::WalkLoopHeaderInfo::va)
+      .def_ro("revisit_count", &karyo::WalkLoopHeaderInfo::revisit_count)
+      .def_prop_ro("widened_regs",
+                   [](const karyo::WalkLoopHeaderInfo& h) { return vec_str_lossy_to_list(h.widened_regs); })
+      .def_ro("widened_stack_slots", &karyo::WalkLoopHeaderInfo::widened_stack_slots);
+
+  nb::class_<karyo::WalkExternalCallSummary>(m, "WalkExternalCallSummary")
+      .def_ro("target_va", &karyo::WalkExternalCallSummary::target_va)
+      .def_prop_ro("symbol_name", [](const karyo::WalkExternalCallSummary& c) { return py_str_lossy(c.symbol_name); })
+      .def_ro("call_count", &karyo::WalkExternalCallSummary::call_count)
+      .def_ro("abi_known", &karyo::WalkExternalCallSummary::abi_known)
+      .def_ro("preserves_const_overlay", &karyo::WalkExternalCallSummary::preserves_const_overlay);
+
+  nb::class_<karyo::ConcolicWalkProfile>(m, "ConcolicWalkProfile")
+      .def_prop_ro("budget_hit", [](const karyo::ConcolicWalkProfile& p) { return py_str_lossy(p.budget_hit); })
+      .def_ro("budget_hit_va", &karyo::ConcolicWalkProfile::budget_hit_va)
+      .def_ro("total_live_nodes", &karyo::ConcolicWalkProfile::total_live_nodes)
+      .def_ro("loop_header_count", &karyo::ConcolicWalkProfile::loop_header_count)
+      .def_prop_ro("hot_vas", [](const karyo::ConcolicWalkProfile& p) { return vec_to_tuple(p.hot_vas); })
+      .def_prop_ro("loop_headers", [](const karyo::ConcolicWalkProfile& p) { return vec_to_tuple(p.loop_headers); })
+      .def_prop_ro("external_calls",
+                   [](const karyo::ConcolicWalkProfile& p) { return vec_to_tuple(p.external_calls); });
+
+  nb::class_<karyo::PDataCalleeInfo>(m, "PDataCalleeInfo")
+      .def_ro("begin_va", &karyo::PDataCalleeInfo::begin_va)
+      .def_ro("end_va", &karyo::PDataCalleeInfo::end_va)
+      .def_ro("size", &karyo::PDataCalleeInfo::size)
+      .def_prop_ro("name", [](const karyo::PDataCalleeInfo& c) { return py_str_lossy(c.name); })
+      .def_prop_ro("section_name", [](const karyo::PDataCalleeInfo& c) { return py_str_lossy(c.section_name); })
+      .def_ro("is_entry_function", &karyo::PDataCalleeInfo::is_entry_function)
+      .def_ro("has_direct_call_from_range", &karyo::PDataCalleeInfo::has_direct_call_from_range);
+
+  nb::class_<karyo::CallGraphEdge>(m, "CallGraphEdge")
+      .def_ro("from_va", &karyo::CallGraphEdge::from_va)
+      .def_ro("call_site_va", &karyo::CallGraphEdge::call_site_va)
+      .def_ro("to_va", &karyo::CallGraphEdge::to_va)
+      .def_prop_ro("kind", [](const karyo::CallGraphEdge& e) { return py_str_lossy(e.kind); })
+      .def_prop_ro("target_name", [](const karyo::CallGraphEdge& e) { return py_str_lossy(e.target_name); })
+      .def_prop_ro("target_section", [](const karyo::CallGraphEdge& e) { return py_str_lossy(e.target_section); });
+
+  nb::class_<karyo::CallGraphNode>(m, "CallGraphNode")
+      .def_ro("va", &karyo::CallGraphNode::va)
+      .def_ro("end_va", &karyo::CallGraphNode::end_va)
+      .def_prop_ro("name", [](const karyo::CallGraphNode& n) { return py_str_lossy(n.name); })
+      .def_prop_ro("section_name", [](const karyo::CallGraphNode& n) { return py_str_lossy(n.section_name); })
+      .def_ro("is_iat", &karyo::CallGraphNode::is_iat)
+      .def_ro("is_vm_section", &karyo::CallGraphNode::is_vm_section)
+      .def_ro("depth", &karyo::CallGraphNode::depth)
+      .def_ro("in_degree", &karyo::CallGraphNode::in_degree)
+      .def_ro("out_degree", &karyo::CallGraphNode::out_degree);
+
+  nb::class_<karyo::StaticCallGraph>(m, "StaticCallGraph")
+      .def_ro("root_va", &karyo::StaticCallGraph::root_va)
+      .def_prop_ro("nodes", [](const karyo::StaticCallGraph& g) { return vec_to_tuple(g.nodes); })
+      .def_prop_ro("edges", [](const karyo::StaticCallGraph& g) { return vec_to_tuple(g.edges); })
+      .def_ro("bottom_up_order", &karyo::StaticCallGraph::bottom_up_order);
+
   nb::class_<NativeSession>(m, "NativeSession");
 
   nb::class_<NativeConcolicReport>(m, "NativeConcolicReport")
@@ -1499,6 +1621,7 @@ NB_MODULE(_karyo_native, m) {
       .def_prop_ro("ret_sites", [](const NativeConcolicReport& r) { return vec_to_tuple(r.ret_sites); })
       .def_prop_ro("unknown_apis", [](const NativeConcolicReport& r) { return vec_to_tuple(r.unknown_apis); })
       .def_ro("resolved_indirect", &NativeConcolicReport::resolved_indirect)
+      .def_ro("walk_profile", &NativeConcolicReport::walk_profile)
       .def_ro("session", &NativeConcolicReport::session);
 
   nb::class_<NativeIndirectResolveReport>(m, "NativeIndirectResolveReport")
@@ -1670,6 +1793,24 @@ NB_MODULE(_karyo_native, m) {
            [](karyo::LiftedModule& mod) { return karyo::passes::cleanup_partial_regs(mod.module()); })
       .def("find_dispatchers",
            [](const karyo::LiftedModule& mod) { return karyo::passes::find_dispatchers(mod.module()); })
+      .def(
+          "diagnose_indirect_sites",
+          [](const karyo::LiftedModule& mod, const karyo::OverlayMap* ov, uint64_t site_id) {
+            return karyo::ir::diagnose_indirect_sites(mod.module(), mod.arch(), ov, site_id);
+          },
+          nb::arg("overlay").none() = nullptr, nb::arg("site_id") = 0)
+      .def(
+          "inspect_global_memory",
+          [](const karyo::LiftedModule& mod, const karyo::OverlayMap* ov, uint64_t cluster_gap_bytes) {
+            return karyo::ir::inspect_global_memory(mod.module(), mod.arch(), ov, cluster_gap_bytes);
+          },
+          nb::arg("overlay").none() = nullptr, nb::arg("cluster_gap_bytes") = 64)
+      .def(
+          "diagnose_residual_loads",
+          [](const karyo::LiftedModule& mod, const karyo::OverlayMap* ov, size_t max_examples) {
+            return karyo::ir::diagnose_residual_loads(mod.module(), mod.arch(), ov, max_examples);
+          },
+          nb::arg("overlay").none() = nullptr, nb::arg("max_examples") = 8)
       .def(
           "specialize_paths",
           [](karyo::LiftedModule& mod, std::optional<std::vector<std::string>> target_blocks,
@@ -2076,6 +2217,29 @@ NB_MODULE(_karyo_native, m) {
             return p.differential_test_patched(va, patched_path, num_vectors);
           },
           nb::arg("va"), nb::arg("patched_path"), nb::arg("num_vectors") = 24)
+      .def(
+          "pdata_callees_in_range",
+          [](const karyo::Project& p, karyo::VA entry_va, const std::vector<std::pair<karyo::VA, karyo::VA>>& ranges,
+             const karyo::OverlayMap* ov) {
+            nb::gil_scoped_release rel;
+            return p.pdata_callees_in_range(entry_va, ranges, ov);
+          },
+          nb::arg("entry_va"), nb::arg("ranges"), nb::arg("overlay").none() = nullptr)
+      .def(
+          "external_ranges_from_pdata",
+          [](const karyo::Project& p, karyo::VA entry_va, const std::vector<std::pair<karyo::VA, karyo::VA>>& ranges) {
+            return p.external_ranges_from_pdata(entry_va, ranges);
+          },
+          nb::arg("entry_va"), nb::arg("ranges"))
+      .def(
+          "call_graph",
+          [](const karyo::Project& p, karyo::VA root_va, uint32_t max_depth, size_t max_nodes,
+             const karyo::OverlayMap* ov) {
+            nb::gil_scoped_release rel;
+            return p.call_graph(root_va, max_depth, max_nodes, ov);
+          },
+          nb::arg("root_va"), nb::arg("max_depth") = 6, nb::arg("max_nodes") = 256,
+          nb::arg("overlay").none() = nullptr)
       .def(
           "verify_by_emulation",
           [](karyo::Project& p, karyo::VA va, nb::object cases_obj, const karyo::LiftedModule* cand_mod,

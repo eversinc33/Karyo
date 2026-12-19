@@ -12,9 +12,14 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <limits>
+#include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
+#include <unordered_set>
 
 namespace karyo {
 
@@ -41,6 +46,88 @@ void validate_raw_state_abi_match(const LiftedModule& mod, VA va, bool use_raw_s
         << " but use_raw_state_shim=" << (use_raw_state_shim ? "true" : "false");
     throw std::invalid_argument(oss.str());
   }
+}
+
+std::string format_sub_name(VA va) {
+  std::ostringstream oss;
+  oss << "sub_" << std::hex << va;
+  return oss.str();
+}
+
+std::string format_iat_name(const IATImportBinding& binding) {
+  return binding.dll.empty() ? binding.name : (binding.dll + "!" + binding.name);
+}
+
+std::string resolve_symbol_name(const PEImage& image, const Workspace* workspace, VA va) {
+  if (auto exp = image.lookup_export(va); exp && !exp->name.empty()) {
+    return exp->name;
+  }
+  if (workspace) {
+    if (auto fi = workspace->get_function(va); fi && !fi->name.empty()) {
+      return fi->name;
+    }
+  }
+  return format_sub_name(va);
+}
+
+std::string section_name_at(const PEImage& image, VA va) {
+  if (const SectionInfo* sec = image.section_at(va)) {
+    return sec->name;
+  }
+  return {};
+}
+
+bool is_standard_code_section(const std::string& name) {
+  return name == ".text" || name == "PAGE" || name == "INIT";
+}
+
+bool is_iat_mem_indirect_xfer(const InstructionInfo& ins, uint32_t ptr_bits,
+                              const std::unordered_map<VA, IATImportBinding>& iat_imports,
+                              IATImportBinding& out_binding, bool allow_call) {
+  if (!ins.is_indirect || !ins.mem_target.has_value()) return false;
+  if (ins.is_call) {
+    if (!allow_call) return false;
+  } else {
+    if (!ins.is_branch || ins.is_conditional) return false;
+  }
+  if (ins.operands.size() != 1) return false;
+  const auto& op = ins.operands[0];
+  if (op.type != "mem" || !op.index_reg.empty() || op.size_bits != ptr_bits) return false;
+  if (!op.segment.empty() && op.segment != "ds") return false;
+  if (!op.base_reg.empty() && op.base_reg != "rip" && op.base_reg != "eip") return false;
+  auto it = iat_imports.find(*ins.mem_target);
+  if (it == iat_imports.end()) return false;
+  out_binding = it->second;
+  return true;
+}
+
+std::optional<IATImportBinding> match_direct_iat_target(const Disassembler& disasm, const OverlayMap& mem, VA target_va,
+                                                        uint32_t ptr_bits,
+                                                        const std::unordered_map<VA, IATImportBinding>& synth_imports,
+                                                        const std::unordered_map<VA, IATImportBinding>& iat_imports) {
+  if (auto sit = synth_imports.find(target_va); sit != synth_imports.end()) {
+    return sit->second;
+  }
+  if (auto iit = iat_imports.find(target_va); iit != iat_imports.end()) {
+    return iit->second;
+  }
+  auto ins = disasm.decode_one(mem, target_va);
+  if (!ins) return std::nullopt;
+  IATImportBinding binding;
+  if (is_iat_mem_indirect_xfer(*ins, ptr_bits, iat_imports, binding, /*allow_call=*/false)) {
+    return binding;
+  }
+  return std::nullopt;
+}
+
+bool range_intersects_pdata(const PDataEntry& p, const std::vector<std::pair<VA, VA>>& ranges) {
+  if (p.end_va <= p.start_va) return false;
+  for (const auto& [lo, hi] : ranges) {
+    if (lo < hi && p.start_va < hi && p.end_va > lo) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -591,23 +678,311 @@ std::unordered_map<VA, CallEffect> Project::iat_callee_effects(const std::unorde
       for (VA cand_va : hits) {
         if (out.contains(cand_va)) continue;
         auto ins = disasm_->decode_one(mem, cand_va);
-        if (!ins || !ins->is_branch || ins->is_conditional || ins->is_call || !ins->is_indirect ||
-            !ins->mem_target.has_value()) {
-          continue;
-        }
-        if (ins->operands.size() != 1) continue;
-        const auto& op = ins->operands[0];
-        if (op.type != "mem" || !op.index_reg.empty() || op.size_bits != ptr_bits) continue;
-        if (!op.segment.empty() && op.segment != "ds") continue;
-        if (!op.base_reg.empty() && op.base_reg != "rip" && op.base_reg != "eip") continue;
-        if (auto iit = iat_imports.find(*ins->mem_target); iit != iat_imports.end()) {
-          out.emplace(cand_va, make_effect(iit->second));
+        if (!ins) continue;
+        IATImportBinding binding;
+        if (is_iat_mem_indirect_xfer(*ins, ptr_bits, iat_imports, binding, /*allow_call=*/false)) {
+          out.emplace(cand_va, make_effect(binding));
         }
       }
     }
   }
 
   return out;
+}
+
+std::vector<PDataCalleeInfo> Project::pdata_callees_in_range(VA entry_va, const std::vector<std::pair<VA, VA>>& ranges,
+                                                             const OverlayMap* overlay) const {
+  std::vector<PDataCalleeInfo> out;
+  if (ranges.empty()) return out;
+
+  std::set<std::pair<VA, VA>> unique_entries;
+  for (const auto& p : image_->pdata_entries()) {
+    if (range_intersects_pdata(p, ranges)) {
+      unique_entries.emplace(p.start_va, p.end_va);
+    }
+  }
+  if (unique_entries.empty()) return out;
+
+  std::unordered_set<VA> direct_targets;
+  const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
+  if (entry_va != 0 && mem.is_mapped(entry_va, 1)) {
+    CFG cfg = disasm_->build_cfg(mem, entry_va, {}, /*max_blocks=*/512);
+    size_t insn_budget = 4096;
+    for (const auto& [_, bb] : cfg.blocks) {
+      for (const auto& ins : bb.instructions) {
+        if (insn_budget == 0) break;
+        --insn_budget;
+        if ((ins.is_call || ins.is_branch) && !ins.is_indirect && ins.direct_target.has_value()) {
+          direct_targets.insert(*ins.direct_target);
+        }
+      }
+      if (insn_budget == 0) break;
+    }
+  }
+
+  out.reserve(unique_entries.size());
+  for (const auto& [start_va, end_va] : unique_entries) {
+    PDataCalleeInfo info;
+    info.begin_va = start_va;
+    info.end_va = end_va;
+    info.size = end_va - start_va;
+    info.name = resolve_symbol_name(*image_, workspace_.get(), start_va);
+    info.section_name = section_name_at(*image_, start_va);
+    info.is_entry_function = (entry_va >= start_va && entry_va < end_va);
+    info.has_direct_call_from_range = direct_targets.contains(start_va);
+    out.push_back(std::move(info));
+  }
+  return out;
+}
+
+std::vector<std::pair<VA, VA>> Project::external_ranges_from_pdata(VA entry_va,
+                                                                   const std::vector<std::pair<VA, VA>>& ranges) const {
+  std::vector<std::pair<VA, VA>> out;
+  if (ranges.empty()) return out;
+
+  std::set<std::pair<VA, VA>> unique_entries;
+  for (const auto& p : image_->pdata_entries()) {
+    if (!range_intersects_pdata(p, ranges)) continue;
+    if (entry_va >= p.start_va && entry_va < p.end_va) continue;
+    unique_entries.emplace(p.start_va, p.end_va);
+  }
+  out.assign(unique_entries.begin(), unique_entries.end());
+  return out;
+}
+
+StaticCallGraph Project::call_graph(VA root_va, uint32_t max_depth, size_t max_nodes, const OverlayMap* overlay) const {
+  StaticCallGraph graph;
+  graph.root_va = root_va;
+  if (root_va == 0 || max_nodes == 0) return graph;
+
+  const OverlayMap& mem = overlay ? *overlay : image_->base_overlay();
+  const uint32_t ptr_bits = arch_ptr_size(image_->arch()) * 8;
+
+  std::unordered_map<VA, IATImportBinding> synth_imports;
+  std::unordered_map<VA, IATImportBinding> iat_imports;
+  populate_iat_bindings(*image_, synth_imports, iat_imports);
+
+  std::unordered_map<VA, VA> pdata_end_by_start;
+  for (const auto& p : image_->pdata_entries()) {
+    if (p.end_va > p.start_va) {
+      pdata_end_by_start.emplace(p.start_va, p.end_va);
+    }
+  }
+
+  std::unordered_map<VA, CallGraphNode> node_map;
+  std::deque<std::pair<VA, uint32_t>> worklist;
+
+  auto ensure_func_node = [&](VA va, uint32_t depth, bool enqueue) -> bool {
+    if (node_map.contains(va)) return true;
+    if (node_map.size() >= max_nodes) return false;
+    CallGraphNode n;
+    n.va = va;
+    n.depth = depth;
+    if (auto pit = pdata_end_by_start.find(va); pit != pdata_end_by_start.end()) {
+      n.end_va = pit->second;
+    }
+    n.name = resolve_symbol_name(*image_, workspace_.get(), va);
+    n.section_name = section_name_at(*image_, va);
+    n.is_iat = false;
+    const SectionInfo* sec = image_->section_at(va);
+    n.is_vm_section = sec && has_perm(sec->perm, MemPerm::Exec) && !n.section_name.empty() &&
+                      !is_standard_code_section(n.section_name);
+    node_map.emplace(va, std::move(n));
+    if (enqueue) {
+      worklist.emplace_back(va, depth);
+    }
+    return true;
+  };
+
+  auto ensure_iat_node = [&](const IATImportBinding& binding, uint32_t depth, VA& out_va) -> bool {
+    out_va = binding.iat_va ? binding.iat_va : binding.synth_va;
+    if (node_map.contains(out_va)) return true;
+    if (node_map.size() >= max_nodes) return false;
+    CallGraphNode n;
+    n.va = out_va;
+    n.end_va = 0;
+    n.name = format_iat_name(binding);
+    n.section_name = section_name_at(*image_, out_va);
+    n.is_iat = true;
+    n.is_vm_section = false;
+    n.depth = depth;
+    node_map.emplace(out_va, std::move(n));
+    return true;
+  };
+
+  std::set<std::tuple<VA, VA, VA, std::string>> seen_edges;
+  auto add_edge = [&](VA from_va, VA call_site_va, VA to_va, const char* kind) {
+    auto nit = node_map.find(to_va);
+    if (nit == node_map.end()) return;
+    if (!seen_edges.emplace(from_va, call_site_va, to_va, kind).second) return;
+    CallGraphEdge edge;
+    edge.from_va = from_va;
+    edge.call_site_va = call_site_va;
+    edge.to_va = to_va;
+    edge.kind = kind;
+    edge.target_name = nit->second.name;
+    edge.target_section = nit->second.section_name;
+    graph.edges.push_back(std::move(edge));
+  };
+
+  ensure_func_node(root_va, 0, /*enqueue=*/true);
+
+  while (!worklist.empty()) {
+    const auto [fn_va, depth] = worklist.front();
+    worklist.pop_front();
+    if (!mem.is_mapped(fn_va, 1)) continue;
+
+    const std::string from_sec = node_map.at(fn_va).section_name;
+    const VA fn_end = node_map.at(fn_va).end_va;
+    CFG cfg = disasm_->build_cfg(mem, fn_va, {}, /*max_blocks=*/512);
+    const bool can_enqueue_child = (depth + 1 <= max_depth);
+
+    for (const auto& [bb_va, bb] : cfg.blocks) {
+      if (bb_va != fn_va) {
+        if (fn_end > fn_va && (bb_va < fn_va || bb_va >= fn_end)) continue;
+        if (pdata_end_by_start.contains(bb_va)) continue;
+        if (!from_sec.empty() && section_name_at(*image_, bb_va) != from_sec) continue;
+      }
+      for (const auto& ins : bb.instructions) {
+        IATImportBinding iat_binding;
+        if (ins.is_indirect && is_iat_mem_indirect_xfer(ins, ptr_bits, iat_imports, iat_binding, /*allow_call=*/true)) {
+          VA iat_node_va = 0;
+          if (node_map.contains(iat_binding.iat_va ? iat_binding.iat_va : iat_binding.synth_va) ||
+              (can_enqueue_child && ensure_iat_node(iat_binding, depth + 1, iat_node_va))) {
+            iat_node_va = iat_binding.iat_va ? iat_binding.iat_va : iat_binding.synth_va;
+            add_edge(fn_va, ins.va, iat_node_va, ins.is_call ? "iat_call" : "iat_tail_jump");
+          }
+          continue;
+        }
+
+        if (ins.is_call && !ins.is_indirect && ins.direct_target.has_value()) {
+          const VA tgt = *ins.direct_target;
+          if (auto imp = match_direct_iat_target(*disasm_, mem, tgt, ptr_bits, synth_imports, iat_imports)) {
+            VA iat_node_va = imp->iat_va ? imp->iat_va : imp->synth_va;
+            if (node_map.contains(iat_node_va) ||
+                (can_enqueue_child && ensure_iat_node(*imp, depth + 1, iat_node_va))) {
+              add_edge(fn_va, ins.va, iat_node_va, "iat_call");
+            }
+          } else if (mem.is_mapped(tgt, 1)) {
+            if (node_map.contains(tgt) || (can_enqueue_child && ensure_func_node(tgt, depth + 1, /*enqueue=*/true))) {
+              add_edge(fn_va, ins.va, tgt, "direct_call");
+            }
+          }
+          continue;
+        }
+
+        if (ins.is_branch && !ins.is_call && !ins.is_conditional && !ins.is_indirect && ins.direct_target.has_value()) {
+          const VA tgt = *ins.direct_target;
+          if (auto imp = match_direct_iat_target(*disasm_, mem, tgt, ptr_bits, synth_imports, iat_imports)) {
+            VA iat_node_va = imp->iat_va ? imp->iat_va : imp->synth_va;
+            if (node_map.contains(iat_node_va) ||
+                (can_enqueue_child && ensure_iat_node(*imp, depth + 1, iat_node_va))) {
+              add_edge(fn_va, ins.va, iat_node_va, "iat_tail_jump");
+            }
+            continue;
+          }
+
+          const SectionInfo* tgt_sec_info = image_->section_at(tgt);
+          const std::string tgt_sec = tgt_sec_info ? tgt_sec_info->name : std::string{};
+          const bool cross_exec_sec =
+              tgt_sec_info && has_perm(tgt_sec_info->perm, MemPerm::Exec) && !tgt_sec.empty() && tgt_sec != from_sec;
+          const bool other_pdata_fn = (tgt != fn_va) && pdata_end_by_start.contains(tgt);
+          if ((cross_exec_sec || other_pdata_fn) && mem.is_mapped(tgt, 1)) {
+            const char* kind = cross_exec_sec ? "vm_entry_jump" : "tail_jump";
+            if (node_map.contains(tgt) || (can_enqueue_child && ensure_func_node(tgt, depth + 1, /*enqueue=*/true))) {
+              add_edge(fn_va, ins.va, tgt, kind);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (const auto& edge : graph.edges) {
+    if (auto it = node_map.find(edge.from_va); it != node_map.end()) {
+      ++it->second.out_degree;
+    }
+    if (auto it = node_map.find(edge.to_va); it != node_map.end()) {
+      ++it->second.in_degree;
+    }
+  }
+
+  graph.nodes.reserve(node_map.size());
+  for (auto& [_, n] : node_map) {
+    graph.nodes.push_back(std::move(n));
+  }
+  std::sort(graph.nodes.begin(), graph.nodes.end(), [](const CallGraphNode& a, const CallGraphNode& b) {
+    if (a.depth != b.depth) return a.depth < b.depth;
+    return a.va < b.va;
+  });
+  std::sort(graph.edges.begin(), graph.edges.end(), [](const CallGraphEdge& a, const CallGraphEdge& b) {
+    if (a.from_va != b.from_va) return a.from_va < b.from_va;
+    if (a.call_site_va != b.call_site_va) return a.call_site_va < b.call_site_va;
+    return a.to_va < b.to_va;
+  });
+
+  // Deterministic bottom-up (callee-before-caller) ordering across non-IAT nodes.
+  std::unordered_set<VA> non_iat;
+  std::unordered_map<VA, uint32_t> depth_of;
+  std::set<VA> remaining;
+  for (const auto& n : graph.nodes) {
+    if (!n.is_iat) {
+      non_iat.insert(n.va);
+      depth_of[n.va] = n.depth;
+      remaining.insert(n.va);
+    }
+  }
+
+  std::unordered_map<VA, size_t> remaining_callees;
+  std::unordered_map<VA, std::vector<VA>> callers_of;
+  std::set<std::pair<VA, VA>> seen_deps;
+  for (const auto& edge : graph.edges) {
+    if (edge.from_va == edge.to_va) continue;
+    if (!non_iat.contains(edge.from_va) || !non_iat.contains(edge.to_va)) continue;
+    if (seen_deps.emplace(edge.from_va, edge.to_va).second) {
+      ++remaining_callees[edge.from_va];
+      callers_of[edge.to_va].push_back(edge.from_va);
+    }
+  }
+
+  // Prefer deepest BFS depth first (then lowest VA) both when draining `ready` and when breaking cycles.
+  auto ready_key = [&](VA va) { return std::make_pair(-static_cast<int64_t>(depth_of[va]), va); };
+  std::set<std::pair<int64_t, VA>> ready;
+  for (VA va : remaining) {
+    if (remaining_callees[va] == 0) {
+      ready.insert(ready_key(va));
+    }
+  }
+
+  graph.bottom_up_order.reserve(remaining.size());
+  while (!remaining.empty()) {
+    VA cur = 0;
+    if (!ready.empty()) {
+      cur = ready.begin()->second;
+      ready.erase(ready.begin());
+    } else {
+      auto best_key = std::make_tuple(std::numeric_limits<size_t>::max(), int64_t{0}, std::numeric_limits<VA>::max());
+      for (VA va : remaining) {
+        auto key = std::make_tuple(remaining_callees[va], -static_cast<int64_t>(depth_of[va]), va);
+        if (key < best_key) {
+          best_key = key;
+          cur = va;
+        }
+      }
+    }
+    remaining.erase(cur);
+    graph.bottom_up_order.push_back(cur);
+    if (auto cit = callers_of.find(cur); cit != callers_of.end()) {
+      for (VA caller : cit->second) {
+        if (!remaining.contains(caller)) continue;
+        if (--remaining_callees[caller] == 0) {
+          ready.insert(ready_key(caller));
+        }
+      }
+    }
+  }
+
+  return graph;
 }
 
 PatchReport Project::patch_binary(const std::string& output_pe_path, const std::vector<VA>& function_vas,

@@ -21,7 +21,9 @@ from .types import (
     ExperimentDiff,
     InputCase,
     PatchReport,
+    PDataCalleeInfo,
     PDataEntry,
+    StaticCallGraph,
     TriageEntry,
 )
 
@@ -375,6 +377,7 @@ class Project:
             ret_sites=rep.ret_sites,
             unknown_apis=rep.unknown_apis,
             resolved_indirect=rep.resolved_indirect,
+            walk_profile=rep.walk_profile,
             session=session,
         )
 
@@ -488,6 +491,40 @@ class Project:
         ov_handle = overlay._handle if overlay is not None else None
         reps = self._handle.explore_concolic_batch(configs, ov_handle)
         return [self._build_concolic_result(rep, config=c, va=c.entry_va) for c, rep in zip(configs, reps)]
+
+    def pdata_callees_in_range(
+        self,
+        entry: Union[int, str, Function],
+        ranges: Sequence[tuple[int, int]],
+        *,
+        overlay: Optional[OverlayMap] = None,
+    ) -> List[PDataCalleeInfo]:
+        """List all `.pdata` functions intersecting `ranges`, tagging the entry function and direct callees."""
+        entry_va = self._resolve_va(entry)
+        ov_handle = overlay._handle if overlay is not None else None
+        return list(self._handle.pdata_callees_in_range(entry_va, [(int(lo), int(hi)) for lo, hi in ranges], ov_handle))
+
+    def external_ranges_from_pdata(
+        self,
+        entry: Union[int, str, Function],
+        ranges: Sequence[tuple[int, int]],
+    ) -> List[tuple[int, int]]:
+        """Return `[(begin_va, end_va), ...]` for sibling `.pdata` functions in `ranges` excluding `entry`."""
+        entry_va = self._resolve_va(entry)
+        return list(self._handle.external_ranges_from_pdata(entry_va, [(int(lo), int(hi)) for lo, hi in ranges]))
+
+    def call_graph(
+        self,
+        root: Union[int, str, Function],
+        *,
+        max_depth: int = 6,
+        max_nodes: int = 256,
+        overlay: Optional[OverlayMap] = None,
+    ) -> StaticCallGraph:
+        """Build a bounded static call/tail-jump/VM-entry/IAT graph with deterministic leaf-first order."""
+        root_va = self._resolve_va(root)
+        ov_handle = overlay._handle if overlay is not None else None
+        return self._handle.call_graph(root_va, int(max_depth), int(max_nodes), ov_handle)
 
     def patch_binary(
         self,

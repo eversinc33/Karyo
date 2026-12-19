@@ -267,6 +267,7 @@ struct BooleanConePlan {
   std::vector<int32_t> phi_incoming_indices;
   int32_t root_idx = -1;
   bool all_u64 = false;
+  bool hit_cap = false;
   uint64_t total_assignments = 1;
 
   bool is_proven() const { return certainty == DomainCertainty::Proven; }
@@ -283,6 +284,7 @@ BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_0
 
   BooleanClassifier bool_classifier;
   bool saw_cycle = false;
+  bool saw_cap = false;
 
   auto is_proven_01 = [&](const llvm::Value* v) -> bool {
     DomainCertainty c = bool_classifier.classify(v);
@@ -422,7 +424,10 @@ BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_0
       leaf_nodes.push_back(v);
       return true;
     }
-    if (plan.leaves.size() >= max_leaves || plan.total_assignments > max_assignments / 2) return false;
+    if (plan.leaves.size() >= max_leaves || plan.total_assignments > max_assignments / 2) {
+      saw_cap = true;
+      return false;
+    }
     uint32_t bit = static_cast<uint32_t>(plan.leaves.size());
     key_to_bit[key] = bit;
     plan.leaves.push_back(key);
@@ -568,6 +573,7 @@ BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_0
                   info.incoming.push_back(pred_to_val.at(cp));
                 }
               } else {
+                saw_cap = true;
                 choice_ok = false;
               }
             }
@@ -719,6 +725,7 @@ BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_0
 
   if (!collect(root)) {
     plan.certainty = saw_cycle ? DomainCertainty::CycleAssumed : DomainCertainty::NotProven;
+    plan.hit_cap = saw_cap;
     return plan;
   }
 
@@ -1104,6 +1111,7 @@ FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_
   BooleanConePlan plan = collect_boolean_cone_plan(root, strict_01, max_leaves, dt);
   if (!plan.is_proven()) {
     out.certainty = plan.certainty;
+    out.hit_cap = plan.hit_cap;
     return out;
   }
   if (reject_undef_poison_freeze && cone_has_unsafe_undef_poison_or_freeze(plan)) {
@@ -1132,6 +1140,7 @@ FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_
     raw_vals.erase(std::unique(raw_vals.begin(), raw_vals.end()), raw_vals.end());
     if (max_targets > 0 && raw_vals.size() > max_targets) {
       out.certainty = DomainCertainty::NotProven;
+      out.hit_cap = true;
       return out;
     }
     out.values.reserve(raw_vals.size());
@@ -1155,6 +1164,7 @@ FiniteTargets eval_boolean_cone(const llvm::Value* root, bool strict_01, uint32_
     if (max_targets > 0 && out.values.size() > max_targets) {
       out.values.clear();
       out.certainty = DomainCertainty::NotProven;
+      out.hit_cap = true;
       return out;
     }
   }
@@ -1317,6 +1327,7 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
   if (!root) return out;
 
   bool saw_cycle = false;
+  bool saw_cap = false;
   if (root->getType()->isIntegerTy()) {
     FiniteTargets cone = eval_boolean_cone(root, opts.strict_01, opts.max_leaves, opts.max_targets,
                                            opts.reject_undef_poison_freeze, opts.dt);
@@ -1326,10 +1337,14 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
     if (cone.certainty == DomainCertainty::CycleAssumed) {
       saw_cycle = true;
     }
+    if (cone.hit_cap) {
+      saw_cap = true;
+    }
   }
 
   if (!opts.allow_structural_fallback) {
     out.certainty = saw_cycle ? DomainCertainty::CycleAssumed : DomainCertainty::NotProven;
+    out.hit_cap = saw_cap;
     return out;
   }
 
@@ -1340,6 +1355,7 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
   struct StructuralRes {
     std::vector<llvm::APInt> values;
     DomainCertainty certainty = DomainCertainty::NotProven;
+    bool hit_cap = false;
   };
 
   const uint32_t max_targets = opts.max_targets == 0 ? 64u : opts.max_targets;
@@ -1435,19 +1451,26 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
       res.values.insert(res.values.end(), t.values.begin(), t.values.end());
       res.values.insert(res.values.end(), f.values.begin(), f.values.end());
       res.certainty = combine_and(t.certainty, f.certainty);
+      res.hit_cap = t.hit_cap || f.hit_cap;
     } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(cur)) {
-      if (phi->getNumIncomingValues() > 0 && phi->getNumIncomingValues() <= max_targets) {
+      if (phi->getNumIncomingValues() > max_targets) {
+        res.hit_cap = true;
+      } else if (phi->getNumIncomingValues() > 0) {
         DomainCertainty cert = DomainCertainty::Proven;
+        bool phi_hit_cap = false;
         for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
           StructuralRes sub = rec(phi->getIncomingValue(i), depth + 1);
           res.values.insert(res.values.end(), sub.values.begin(), sub.values.end());
           cert = combine_and(cert, sub.certainty);
+          phi_hit_cap = phi_hit_cap || sub.hit_cap;
           if (res.values.size() > static_cast<size_t>(max_targets) * 2) {
             cert = DomainCertainty::NotProven;
+            phi_hit_cap = true;
             break;
           }
         }
         res.certainty = cert;
+        res.hit_cap = phi_hit_cap;
       }
     } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(cur)) {
       if (cur->getType()->isIntegerTy() && cur->getType()->getIntegerBitWidth() <= kMaxEvalBits) {
@@ -1458,8 +1481,11 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
           StructuralRes la = rec(bo->getOperand(0), depth + 1);
           StructuralRes rb = rec(bo->getOperand(1), depth + 1);
           DomainCertainty cert = combine_and(la.certainty, rb.certainty);
-          if (cert == DomainCertainty::Proven && !la.values.empty() && !rb.values.empty() &&
-              (la.values.size() == 1 || rb.values.size() == 1) && la.values.size() * rb.values.size() <= max_targets) {
+          const bool single_side = (la.values.size() == 1 || rb.values.size() == 1);
+          const bool within_cap =
+              !la.values.empty() && !rb.values.empty() && (la.values.size() <= max_targets / rb.values.size());
+          if (cert == DomainCertainty::Proven && !la.values.empty() && !rb.values.empty() && single_side &&
+              within_cap) {
             bool any_invalid = false;
             for (const llvm::APInt& x : la.values) {
               for (const llvm::APInt& y : rb.values) {
@@ -1481,6 +1507,7 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
           } else {
             res.certainty =
                 (cert == DomainCertainty::CycleAssumed) ? DomainCertainty::CycleAssumed : DomainCertainty::NotProven;
+            res.hit_cap = la.hit_cap || rb.hit_cap || (cert == DomainCertainty::Proven && single_side && !within_cap);
           }
         }
         // Fallback for `x & const_mask` when the masked operand is opaque: every concrete result
@@ -1497,6 +1524,7 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
               res.values.push_back(llvm::APInt(cur_bits, 0));
               res.values.push_back(mv);
               res.certainty = DomainCertainty::Proven;
+              res.hit_cap = false;
             } else if (pc >= 2 && pc <= 4 && mv.getActiveBits() <= 64 && (uint32_t{1} << pc) <= max_targets) {
               res.values.clear();
               const uint64_t m = mv.getZExtValue();
@@ -1507,6 +1535,9 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
                 sub = (sub - 1u) & m;
               }
               res.certainty = DomainCertainty::Proven;
+              res.hit_cap = false;
+            } else if (pc >= 2 && pc <= 4 && mv.getActiveBits() <= 64 && (uint32_t{1} << pc) > max_targets) {
+              res.hit_cap = true;
             }
           }
         }
@@ -1535,6 +1566,7 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
             res.certainty = DomainCertainty::NotProven;
           } else {
             res.certainty = sub.certainty;
+            res.hit_cap = sub.hit_cap;
           }
         }
       }
@@ -1561,9 +1593,11 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
           }
           if (all_const) {
             res.certainty = ptrs.certainty;
+            res.hit_cap = ptrs.hit_cap;
           } else {
             res.certainty = (ptrs.certainty == DomainCertainty::CycleAssumed) ? DomainCertainty::CycleAssumed
                                                                               : DomainCertainty::NotProven;
+            res.hit_cap = ptrs.hit_cap;
           }
         }
       }
@@ -1574,6 +1608,7 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
     if (res.values.size() > max_targets) {
       res.values.clear();
       res.certainty = DomainCertainty::NotProven;
+      res.hit_cap = true;
     } else if (res.values.empty() && res.certainty == DomainCertainty::Proven) {
       res.certainty = DomainCertainty::NotProven;
     }
@@ -1587,6 +1622,10 @@ FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomain
   StructuralRes sres = rec(root, 0);
   out.values = std::move(sres.values);
   out.certainty = sres.certainty;
+  out.hit_cap = sres.hit_cap || (saw_cap && sres.certainty != DomainCertainty::Proven);
+  if (out.certainty == DomainCertainty::Proven) {
+    out.hit_cap = false;
+  }
   if (out.certainty == DomainCertainty::NotProven && saw_cycle) {
     out.certainty = DomainCertainty::CycleAssumed;
   }

@@ -13,10 +13,13 @@ from .overlay import OverlayMap
 from .passes import CustomPass, PassSpec, format_pipeline
 from .types import (
     DispatcherInfo,
+    GlobalMemoryCluster,
+    IndirectSiteBlocker,
     IRBasicBlock,
     IRInstruction,
     IRMetrics,
     IRValue,
+    ResidualLoadReport,
 )
 
 
@@ -687,6 +690,36 @@ class LiftedIR:
 
     def find_dispatchers(self) -> List[DispatcherInfo]:
         return self._handle.find_dispatchers()
+
+    def diagnose_indirect_sites(
+        self,
+        *,
+        overlay: Optional[OverlayMap] = None,
+        site_id: int = 0,
+    ) -> List[IndirectSiteBlocker]:
+        """Slice open `@karyo.jump_indirect`/`@karyo.call_indirect` sites and classify why they stalled."""
+        ov_handle = overlay._handle if overlay is not None else None
+        return list(self._handle.diagnose_indirect_sites(ov_handle, int(site_id)))
+
+    def inspect_global_memory(
+        self,
+        *,
+        overlay: Optional[OverlayMap] = None,
+        cluster_gap_bytes: int = 64,
+    ) -> List[GlobalMemoryCluster]:
+        """Cluster `addrspace(1)` global accesses into contiguous ranges and classify arena/lock/table candidates."""
+        ov_handle = overlay._handle if overlay is not None else None
+        return list(self._handle.inspect_global_memory(ov_handle, int(cluster_gap_bytes)))
+
+    def diagnose_residual_loads(
+        self,
+        *,
+        overlay: Optional[OverlayMap] = None,
+        max_examples: int = 8,
+    ) -> ResidualLoadReport:
+        """Group surviving `addrspace(1)` loads by exact failure reason and suggest remediation."""
+        ov_handle = overlay._handle if overlay is not None else None
+        return self._handle.diagnose_residual_loads(ov_handle, int(max_examples))
 
     def specialize_paths(
         self,
