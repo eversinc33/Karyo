@@ -895,6 +895,9 @@ class EvalWalk {
   void cleanup_dropped_successor(uint32_t seed_id);
   void drain_ready_queue();
   bool can_reach(uint32_t src_id, uint32_t dst_id, size_t max_visit = 512) const;
+  bool can_reach_nontrivial(uint32_t src_id, uint32_t dst_id, size_t max_visit = 512) const;
+  bool is_post_call_divergent_reentry(uint32_t cand_id, uint32_t from_id, const EvalState& st_cur,
+                                      const WalkPathMeta& meta_cur) const;
   bool agrees_on_code_ptr_regs(const EvalState& prev, const EvalState& cur) const;
   bool agrees_on_full_concrete_state(const EvalState& prev, const WalkPathMeta& prev_meta, const EvalState& cur,
                                      const WalkPathMeta& cur_meta) const;
@@ -1006,10 +1009,12 @@ class EvalWalk {
   std::unordered_set<uint32_t> reemit_reattached_;
   std::unordered_set<uint32_t> deferred_dropped_succs_;
 
-  // Reusable scratch buffers for zero-allocation `can_reach` BFS and `bump_topo_depth` queries.
+  // Reusable scratch buffers for zero-allocation reachability BFS and `bump_topo_depth` queries.
   mutable std::vector<uint32_t> reach_gen_;
   mutable uint32_t reach_epoch_ = 0;
   mutable std::vector<uint32_t> reach_q_;
+  mutable std::vector<uint32_t> rev_reach_gen_;
+  mutable uint32_t rev_reach_epoch_ = 0;
   std::vector<uint32_t> bump_gen_;
   std::vector<uint32_t> bump_old_depth_;
   uint32_t bump_epoch_ = 0;

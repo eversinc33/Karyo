@@ -3860,3 +3860,1319 @@ TEST(EvalWalkTest, CustomKeyFnReceivesFromVa) {
   EXPECT_TRUE(seen_edges.contains({va_arm0, va_join}));
   EXPECT_TRUE(seen_edges.contains({va_arm1, va_join}));
 }
+
+TEST(EvalWalkTest, SharedLoopBodyReentryAcrossExternalCallPreservesEarlierLoopAndCall) {
+  // Subtest A: Re-entry from a post-loop external call into a shared `split_id == 1`
+  // indirect-transfer loop-body node (`va_B_s1`) must split to `split_id == 2` rather than
+  // merging into `va_B_s1`, severing Loop #1's backedge, and deleting the intervening external call.
+  {
+    constexpr VA base = 0x140001000ULL;
+    constexpr VA va_pre = base + 0x20;
+    constexpr VA va_H = base + 0x40;
+    constexpr VA va_A = base + 0x50;
+    constexpr VA va_B = base + 0x60;
+    constexpr VA va_ext = base + 0x80;
+    constexpr VA va_done = base + 0xB0;
+    constexpr VA va_api = base + 0x100;
+
+    std::vector<uint8_t> text(0x140, 0xCC);
+    auto put_movabs = [&](size_t at, uint8_t rex, uint8_t op, VA imm) -> size_t {
+      text[at] = rex;
+      text[at + 1] = op;
+      std::memcpy(text.data() + at + 2, &imm, 8);
+      return at + 10;
+    };
+    auto put_jmp32 = [&](size_t at, VA dst) -> size_t {
+      text[at] = 0xE9;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+      std::memcpy(text.data() + at + 1, &rel, 4);
+      return at + 5;
+    };
+    auto put_call32 = [&](size_t at, VA dst) -> size_t {
+      text[at] = 0xE8;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+      std::memcpy(text.data() + at + 1, &rel, 4);
+      return at + 5;
+    };
+
+    // entry (+0x00): mov r10d, 1; movabs r14, va_pre; jmp va_B
+    // Populates `va_B(split_id=0)` so Loop #1's body occupies `va_B(split_id=1)`.
+    {
+      size_t p = 0x00;
+      const uint8_t mov_r10_1[] = {0x41, 0xBA, 0x01, 0x00, 0x00, 0x00};
+      std::memcpy(text.data() + p, mov_r10_1, sizeof(mov_r10_1));
+      p += sizeof(mov_r10_1);
+      p = put_movabs(p, 0x49, 0xBE, va_pre);
+      put_jmp32(p, va_B);
+    }
+
+    // pre (+0x20): mov r10d, 0; movabs r14, va_H; jmp va_H
+    {
+      size_t p = 0x20;
+      const uint8_t mov_r10_0[] = {0x41, 0xBA, 0x00, 0x00, 0x00, 0x00};
+      std::memcpy(text.data() + p, mov_r10_0, sizeof(mov_r10_0));
+      p += sizeof(mov_r10_0);
+      p = put_movabs(p, 0x49, 0xBE, va_H);
+      put_jmp32(p, va_H);
+    }
+
+    // H (+0x40, Loop #1 header): test r10d, r10d; jnz va_ext; jmp va_A
+    // On iter 0 (`r10d == 0`), only `va_A` is live; once `va_B_s1 -> va_H` widens `r10d`, `va_ext` becomes live.
+    {
+      size_t p = 0x40;
+      const uint8_t test_r10[] = {0x45, 0x85, 0xD2};
+      std::memcpy(text.data() + p, test_r10, sizeof(test_r10));
+      p += sizeof(test_r10);
+      text[p] = 0x0F;
+      text[p + 1] = 0x85;
+      int32_t rel_ext = static_cast<int32_t>(va_ext - (base + p + 6));
+      std::memcpy(text.data() + p + 2, &rel_ext, 4);
+      p += 6;
+      put_jmp32(p, va_A);
+    }
+
+    // A (+0x50): add r10d, ecx; jmp va_B (plain direct-jump block; symbolizes `r10d` via arg0 `ecx`)
+    {
+      size_t p = 0x50;
+      const uint8_t add_r10_ecx[] = {0x41, 0x01, 0xCA};
+      std::memcpy(text.data() + p, add_r10_ecx, sizeof(add_r10_ecx));
+      p += sizeof(add_r10_ecx);
+      put_jmp32(p, va_B);
+    }
+
+    // B (+0x60, shared indirect-xfer loop body):
+    //   mov eax, r10d; xor eax, r10d; add rax, r14; jmp rax
+    // Records `r10d` in `cf_deps.regs` while resolving to `r14` whenever `r14` is concrete.
+    {
+      const uint8_t blk_B[] = {
+          0x44, 0x89, 0xD0,  // mov eax, r10d
+          0x44, 0x31, 0xD0,  // xor eax, r10d
+          0x4C, 0x01, 0xF0,  // add rax, r14
+          0xFF, 0xE0,        // jmp rax
+      };
+      std::memcpy(text.data() + 0x60, blk_B, sizeof(blk_B));
+    }
+
+    // ext (+0x80): call va_api; mov r10d, 0; movabs r14, va_done; jmp r8
+    {
+      size_t p = 0x80;
+      p = put_call32(p, va_api);
+      const uint8_t mov_r10_0[] = {0x41, 0xBA, 0x00, 0x00, 0x00, 0x00};
+      std::memcpy(text.data() + p, mov_r10_0, sizeof(mov_r10_0));
+      p += sizeof(mov_r10_0);
+      p = put_movabs(p, 0x49, 0xBE, va_done);
+      text[p] = 0x41;
+      text[p + 1] = 0xFF;
+      text[p + 2] = 0xE0;  // jmp r8 (open site)
+    }
+
+    // done (+0xB0): mov eax, 0x77; ret
+    {
+      const uint8_t done[] = {0xB8, 0x77, 0x00, 0x00, 0x00, 0xC3};
+      std::memcpy(text.data() + 0xB0, done, sizeof(done));
+    }
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.indirect.finite_domain = false;
+    opts.budgets.max_node_splits = 8;
+    opts.budgets.max_concrete_loop_iters = 0;
+    opts.node_key.hash_call_stack = false;
+    CallEffect ce;
+    ce.symbol_name = "RtlWriteRegistryValue";
+    ce.arity = 0;
+    opts.call_boundary.callee_effects[va_api] = ce;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    // Before resume: Loop #1 is closed with `va_B_s1` -> `va_H`, `RtlWriteRegistryValue` is live,
+    // and the post-call open indirect site is waiting for its target.
+    uint64_t post_call_sid = 0;
+    bool saw_b_s1_before = false;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      if (n.key.is_block_entry() && n.addr == va_B && n.key.base.split_id == 1) saw_b_s1_before = true;
+      if (n.term.kind == WalkTerminator::Kind::OpenIndirect && n.term.open_site) {
+        post_call_sid = n.term.open_site->site_id;
+      }
+    }
+    ASSERT_TRUE(saw_b_s1_before);
+    ASSERT_NE(post_call_sid, 0u);
+
+    // Resume by routing the post-call site back into the shared loop body `va_A` -> `va_B`.
+    ASSERT_TRUE(walk.inject_site_targets(post_call_sid, {va_A}, /*keep_open_default=*/false));
+    walk.continue_run();
+
+    const WalkNode* hdr_node = nullptr;
+    const WalkNode* ext_call_node = nullptr;
+    const WalkNode* done_node = nullptr;
+    std::set<uint32_t> live_b_splits;
+    std::set<uint32_t> live_a_splits;
+    int open_sites_after = 0;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      if (n.key.is_block_entry() && n.addr == va_H) hdr_node = &n;
+      if (n.call && n.call->symbol == "RtlWriteRegistryValue") ext_call_node = &n;
+      if (n.key.is_block_entry() && n.addr == va_done) done_node = &n;
+      if (n.key.is_block_entry() && n.addr == va_B) live_b_splits.insert(n.key.base.split_id);
+      if (n.key.is_block_entry() && n.addr == va_A) live_a_splits.insert(n.key.base.split_id);
+      if (n.term.kind == WalkTerminator::Kind::OpenIndirect) ++open_sites_after;
+    }
+
+    ASSERT_NE(hdr_node, nullptr);
+    EXPECT_TRUE(hdr_node->is_loop_header);
+    bool hdr_has_back_edge = false;
+    for (const auto& inc : hdr_node->incoming) {
+      if (inc.is_back_edge) hdr_has_back_edge = true;
+    }
+    EXPECT_TRUE(hdr_has_back_edge);
+    ASSERT_NE(ext_call_node, nullptr) << "Intervening RtlWriteRegistryValue call was deleted";
+    ASSERT_NE(done_node, nullptr) << "Downstream continuation after shared loop re-entry was lost";
+    EXPECT_EQ(done_node->term.kind, WalkTerminator::Kind::Return);
+    EXPECT_EQ(open_sites_after, 0);
+    EXPECT_GE(live_a_splits.size(), 2u);
+    EXPECT_GE(live_b_splits.size(), 3u);
+  }
+
+  // Subtest B: Even when the re-entered loop body (`va_A`) is a plain direct-jump block with
+  // NO indirect transfer and NO differing code-pointer GPRs (target stored on the local stack),
+  // `is_post_loop_external_reentry` must split `va_A` so Loop #1 and its external call survive.
+  {
+    constexpr VA base = 0x140001000ULL;
+    constexpr VA va_H = base + 0x20;
+    constexpr VA va_A = base + 0x40;
+    constexpr VA va_B = base + 0x60;
+    constexpr VA va_ext = base + 0x80;
+    constexpr VA va_done = base + 0xC0;
+    constexpr VA va_api = base + 0x100;
+
+    std::vector<uint8_t> text(0x140, 0xCC);
+    auto put_jmp32 = [&](size_t at, VA dst) -> size_t {
+      text[at] = 0xE9;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+      std::memcpy(text.data() + at + 1, &rel, 4);
+      return at + 5;
+    };
+    auto put_call32 = [&](size_t at, VA dst) -> size_t {
+      text[at] = 0xE8;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+      std::memcpy(text.data() + at + 1, &rel, 4);
+      return at + 5;
+    };
+
+    // entry (+0x00): mov r10d, 0; movabs rax, va_H; mov [rsp - 0x20], rax; xor eax, eax; jmp va_H
+    {
+      size_t p = 0x00;
+      const uint8_t mov_r10_0[] = {0x41, 0xBA, 0x00, 0x00, 0x00, 0x00};
+      std::memcpy(text.data() + p, mov_r10_0, sizeof(mov_r10_0));
+      p += sizeof(mov_r10_0);
+      text[p] = 0x48;
+      text[p + 1] = 0xB8;
+      std::memcpy(text.data() + p + 2, &va_H, 8);
+      p += 10;
+      const uint8_t store_and_clear[] = {0x48, 0x89, 0x44, 0x24, 0xE0, 0x31, 0xC0};
+      std::memcpy(text.data() + p, store_and_clear, sizeof(store_and_clear));
+      p += sizeof(store_and_clear);
+      put_jmp32(p, va_H);
+    }
+
+    // H (+0x20): test r10d, r10d; jnz va_ext; jmp va_A
+    {
+      size_t p = 0x20;
+      const uint8_t test_r10[] = {0x45, 0x85, 0xD2};
+      std::memcpy(text.data() + p, test_r10, sizeof(test_r10));
+      p += sizeof(test_r10);
+      text[p] = 0x0F;
+      text[p + 1] = 0x85;
+      int32_t rel_ext = static_cast<int32_t>(va_ext - (base + p + 6));
+      std::memcpy(text.data() + p + 2, &rel_ext, 4);
+      p += 6;
+      put_jmp32(p, va_A);
+    }
+
+    // A (+0x40, plain direct-jump interior block): add r10d, ecx; jmp va_B
+    {
+      size_t p = 0x40;
+      const uint8_t add_r10_ecx[] = {0x41, 0x01, 0xCA};
+      std::memcpy(text.data() + p, add_r10_ecx, sizeof(add_r10_ecx));
+      p += sizeof(add_r10_ecx);
+      put_jmp32(p, va_B);
+    }
+
+    // B (+0x60): jmp qword ptr [rsp - 0x20]
+    {
+      const uint8_t jmp_stk[] = {0xFF, 0x64, 0x24, 0xE0};
+      std::memcpy(text.data() + 0x60, jmp_stk, sizeof(jmp_stk));
+    }
+
+    // ext (+0x80): call va_api; movabs rax, va_done; mov [rsp - 0x20], rax; xor eax, eax; jmp r8
+    {
+      size_t p = 0x80;
+      p = put_call32(p, va_api);
+      text[p] = 0x48;
+      text[p + 1] = 0xB8;
+      std::memcpy(text.data() + p + 2, &va_done, 8);
+      p += 10;
+      const uint8_t store_and_jmp[] = {0x48, 0x89, 0x44, 0x24, 0xE0, 0x31, 0xC0, 0x41, 0xFF, 0xE0};
+      std::memcpy(text.data() + p, store_and_jmp, sizeof(store_and_jmp));
+    }
+
+    // done (+0xC0): mov eax, 0x99; ret
+    {
+      const uint8_t done[] = {0xB8, 0x99, 0x00, 0x00, 0x00, 0xC3};
+      std::memcpy(text.data() + 0xC0, done, sizeof(done));
+    }
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.fresh_stack = true;
+    opts.indirect.finite_domain = false;
+    opts.budgets.max_node_splits = 8;
+    opts.budgets.max_concrete_loop_iters = 0;
+    opts.node_key.hash_call_stack = false;
+    CallEffect ce;
+    ce.symbol_name = "RtlWriteRegistryValue";
+    ce.arity = 0;
+    opts.call_boundary.callee_effects[va_api] = ce;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    uint64_t post_call_sid = 0;
+    for (const auto& n : walk.nodes()) {
+      if (!n.dead && n.term.kind == WalkTerminator::Kind::OpenIndirect && n.term.open_site) {
+        post_call_sid = n.term.open_site->site_id;
+      }
+    }
+    ASSERT_NE(post_call_sid, 0u);
+
+    ASSERT_TRUE(walk.inject_site_targets(post_call_sid, {va_A}, /*keep_open_default=*/false));
+    walk.continue_run();
+
+    const WalkNode* hdr_node = nullptr;
+    const WalkNode* ext_call_node = nullptr;
+    const WalkNode* done_node = nullptr;
+    std::set<uint32_t> live_a_splits;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      if (n.key.is_block_entry() && n.addr == va_H) hdr_node = &n;
+      if (n.call && n.call->symbol == "RtlWriteRegistryValue") ext_call_node = &n;
+      if (n.key.is_block_entry() && n.addr == va_done) done_node = &n;
+      if (n.key.is_block_entry() && n.addr == va_A) live_a_splits.insert(n.key.base.split_id);
+    }
+
+    ASSERT_NE(hdr_node, nullptr);
+    EXPECT_TRUE(hdr_node->is_loop_header);
+    ASSERT_NE(ext_call_node, nullptr);
+    ASSERT_NE(done_node, nullptr);
+    EXPECT_EQ(done_node->term.kind, WalkTerminator::Kind::Return);
+    EXPECT_EQ(live_a_splits.size(), 2u);
+  }
+
+  // Subtest C: Even without an intervening external call and with `finite_domain = true`, a shorter
+  // exit arm (`from_depth < cand.topo_depth`) re-entering an indirect-transfer interior loop node
+  // (`va_B`) with a different code-pointer register must split `va_B` rather than merging into it.
+  {
+    constexpr VA base = 0x140001000ULL;
+    constexpr VA va_H = base + 0x20;
+    constexpr VA va_P1 = base + 0x40;
+    constexpr VA va_P2 = base + 0x50;
+    constexpr VA va_P3 = base + 0x60;
+    constexpr VA va_B = base + 0x70;
+    constexpr VA va_ext = base + 0x80;
+    constexpr VA va_done = base + 0xA0;
+
+    std::vector<uint8_t> text(0xC0, 0xCC);
+    auto put_movabs = [&](size_t at, uint8_t rex, uint8_t op, VA imm) -> size_t {
+      text[at] = rex;
+      text[at + 1] = op;
+      std::memcpy(text.data() + at + 2, &imm, 8);
+      return at + 10;
+    };
+    auto put_jmp32 = [&](size_t at, VA dst) -> size_t {
+      text[at] = 0xE9;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+      std::memcpy(text.data() + at + 1, &rel, 4);
+      return at + 5;
+    };
+
+    // entry (+0x00): mov r10d, 0; movabs r14, va_H; jmp va_H
+    {
+      size_t p = 0x00;
+      const uint8_t mov_r10_0[] = {0x41, 0xBA, 0x00, 0x00, 0x00, 0x00};
+      std::memcpy(text.data() + p, mov_r10_0, sizeof(mov_r10_0));
+      p += sizeof(mov_r10_0);
+      p = put_movabs(p, 0x49, 0xBE, va_H);
+      put_jmp32(p, va_H);
+    }
+    // H (+0x20): test r10d, r10d; jnz va_ext; jmp va_P1
+    {
+      size_t p = 0x20;
+      const uint8_t test_r10[] = {0x45, 0x85, 0xD2};
+      std::memcpy(text.data() + p, test_r10, sizeof(test_r10));
+      p += sizeof(test_r10);
+      text[p] = 0x0F;
+      text[p + 1] = 0x85;
+      int32_t rel_ext = static_cast<int32_t>(va_ext - (base + p + 6));
+      std::memcpy(text.data() + p + 2, &rel_ext, 4);
+      p += 6;
+      put_jmp32(p, va_P1);
+    }
+    // P1 (+0x40) -> P2 (+0x50) -> P3 (+0x60) -> B (+0x70): ensures `va_B.topo_depth > va_ext.topo_depth`.
+    {
+      const uint8_t add_r10_ecx[] = {0x41, 0x01, 0xCA};
+      std::memcpy(text.data() + 0x40, add_r10_ecx, sizeof(add_r10_ecx));
+      put_jmp32(0x40 + sizeof(add_r10_ecx), va_P2);
+      text[0x50] = 0x90;
+      put_jmp32(0x51, va_P3);
+      text[0x60] = 0x90;
+      put_jmp32(0x61, va_B);
+    }
+    // B (+0x70): jmp r14
+    {
+      const uint8_t jmp_r14[] = {0x41, 0xFF, 0xE6};
+      std::memcpy(text.data() + 0x70, jmp_r14, sizeof(jmp_r14));
+    }
+    // ext (+0x80): movabs r14, va_done; jmp va_B
+    {
+      size_t p = put_movabs(0x80, 0x49, 0xBE, va_done);
+      put_jmp32(p, va_B);
+    }
+    // done (+0xA0): mov eax, 0x55; ret
+    {
+      const uint8_t done[] = {0xB8, 0x55, 0x00, 0x00, 0x00, 0xC3};
+      std::memcpy(text.data() + 0xA0, done, sizeof(done));
+    }
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.indirect.finite_domain = true;
+    opts.indirect.max_rounds = 4;
+    opts.budgets.max_node_splits = 8;
+    opts.budgets.max_concrete_loop_iters = 0;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode* hdr_node = nullptr;
+    const WalkNode* done_node = nullptr;
+    std::set<uint32_t> live_b_splits;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      if (n.key.is_block_entry() && n.addr == va_H) hdr_node = &n;
+      if (n.key.is_block_entry() && n.addr == va_done) done_node = &n;
+      if (n.key.is_block_entry() && n.addr == va_B) live_b_splits.insert(n.key.base.split_id);
+    }
+    ASSERT_NE(hdr_node, nullptr);
+    EXPECT_TRUE(hdr_node->is_loop_header);
+    ASSERT_NE(done_node, nullptr);
+    EXPECT_EQ(done_node->term.kind, WalkTerminator::Kind::Return);
+    EXPECT_EQ(live_b_splits.size(), 2u);
+  }
+}
+
+TEST(EvalWalkTest, AgreesOnDepsSplitGtZeroAndOwnLoopHeaderReattach) {
+  // Subtest A: With `vpc_expr` enabled, an already-evaluated `split_id == 1` dispatcher block with
+  // symbolic `cf_deps` and widened/different `code_ptr_regs` must NOT merge a fresh concrete entry.
+  {
+    constexpr VA base = 0x140001000ULL;
+    constexpr VA va_disp = base + 0x30;
+    constexpr VA va_mid = base + 0x50;
+    constexpr VA va_arm_a = base + 0x70;
+    constexpr VA va_arm_b = base + 0x90;
+    constexpr VA va_done1 = base + 0xB0;
+    constexpr VA va_done2 = base + 0xC0;
+
+    std::vector<uint8_t> text(0x100, 0xCC);
+    auto put_movabs = [&](size_t at, uint8_t rex, uint8_t op, VA imm) -> size_t {
+      text[at] = rex;
+      text[at + 1] = op;
+      std::memcpy(text.data() + at + 2, &imm, 8);
+      return at + 10;
+    };
+    auto put_jmp32 = [&](size_t at, VA dst) -> size_t {
+      text[at] = 0xE9;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+      std::memcpy(text.data() + at + 1, &rel, 4);
+      return at + 5;
+    };
+
+    // entry (+0x00): test ecx, ecx; jz va_arm_a; mov r10d, 1; movabs r14, va_mid; jmp va_disp
+    {
+      size_t p = 0x00;
+      text[p++] = 0x85;
+      text[p++] = 0xC9;
+      text[p++] = 0x0F;
+      text[p++] = 0x84;
+      int32_t rel_a = static_cast<int32_t>(va_arm_a - (base + p + 4));
+      std::memcpy(text.data() + p, &rel_a, 4);
+      p += 4;
+      const uint8_t mov_r10[] = {0x41, 0xBA, 0x01, 0x00, 0x00, 0x00};
+      std::memcpy(text.data() + p, mov_r10, sizeof(mov_r10));
+      p += sizeof(mov_r10);
+      p = put_movabs(p, 0x49, 0xBE, va_mid);
+      put_jmp32(p, va_disp);
+    }
+
+    // disp (+0x30, in dispatcher_ranges): mov eax, r10d; xor eax, r10d; add rax, r14; jmp rax
+    {
+      const uint8_t disp[] = {
+          0x44, 0x89, 0xD0, 0x44, 0x31, 0xD0, 0x4C, 0x01, 0xF0, 0xFF, 0xE0,
+      };
+      std::memcpy(text.data() + 0x30, disp, sizeof(disp));
+    }
+
+    // mid (+0x50): mov r10d, edx; movabs r14, va_done1; jmp va_disp
+    // Enters `va_disp(s1)` with symbolic `r10d` (`edx` = arg1) and `r14 = va_done1`.
+    {
+      size_t p = 0x50;
+      const uint8_t mov_r10_edx[] = {0x41, 0x89, 0xD2};
+      std::memcpy(text.data() + p, mov_r10_edx, sizeof(mov_r10_edx));
+      p += sizeof(mov_r10_edx);
+      p = put_movabs(p, 0x49, 0xBE, va_done1);
+      put_jmp32(p, va_disp);
+    }
+
+    // arm_a (+0x70): nop; jmp va_arm_b (depth > mid so `va_disp(s1)` is evaluated first)
+    {
+      text[0x70] = 0x90;
+      put_jmp32(0x71, va_arm_b);
+    }
+
+    // arm_b (+0x90): mov r10d, 7; movabs r14, va_done2; jmp va_disp
+    // Concrete `r10d = 7` and `r14 = va_done2` must split to `va_disp(s2)`, NOT merge into `va_disp(s1)`.
+    {
+      size_t p = 0x90;
+      const uint8_t mov_r10_7[] = {0x41, 0xBA, 0x07, 0x00, 0x00, 0x00};
+      std::memcpy(text.data() + p, mov_r10_7, sizeof(mov_r10_7));
+      p += sizeof(mov_r10_7);
+      p = put_movabs(p, 0x49, 0xBE, va_done2);
+      put_jmp32(p, va_disp);
+    }
+
+    // done1 (+0xB0): mov eax, 11; ret
+    {
+      const uint8_t d1[] = {0xB8, 0x0B, 0x00, 0x00, 0x00, 0xC3};
+      std::memcpy(text.data() + 0xB0, d1, sizeof(d1));
+    }
+    // done2 (+0xC0): mov eax, 22; ret
+    {
+      const uint8_t d2[] = {0xB8, 0x16, 0x00, 0x00, 0x00, 0xC3};
+      std::memcpy(text.data() + 0xC0, d2, sizeof(d2));
+    }
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.node_key.vpc_expr = StateExpr::make_reg("RBX");
+    opts.node_key.dispatcher_ranges = {{va_disp, va_disp + 1}};
+    opts.indirect.finite_domain = false;
+    opts.budgets.max_node_splits = 8;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    std::set<uint32_t> disp_splits;
+    bool saw_done1 = false;
+    bool saw_done2 = false;
+    int open_sites = 0;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      if (n.key.is_block_entry() && n.addr == va_disp) disp_splits.insert(n.key.base.split_id);
+      if (n.key.is_block_entry() && n.addr == va_done1) saw_done1 = true;
+      if (n.key.is_block_entry() && n.addr == va_done2) saw_done2 = true;
+      if (n.term.kind == WalkTerminator::Kind::OpenIndirect) ++open_sites;
+    }
+    EXPECT_EQ(disp_splits.size(), 3u);
+    EXPECT_TRUE(saw_done1);
+    EXPECT_TRUE(saw_done2);
+    EXPECT_EQ(open_sites, 0);
+  }
+
+  // Subtest B: With `max_node_splits = 8`, both (1) a re-evaluating Switch `case_transfer_node`
+  // back-edge (via `deferred_dropped_succs_`) and (2) a newly discovered second loop arm setting
+  // a concrete non-code-pointer register (`r10d = 1`) against the header's symbolic `r10d` must
+  // converge into their own loop header `va_H(s0)` rather than splitting `va_H` to `split_id = 1`.
+  {
+    constexpr VA base = 0x140001000ULL;
+    constexpr VA va_H = base + 0x20;
+    constexpr VA va_body1 = base + 0x40;
+    constexpr VA va_body2 = base + 0x60;
+    constexpr VA va_exit = base + 0x80;
+
+    std::vector<uint8_t> text(0xA0, 0xCC);
+    auto put_jmp32 = [&](size_t at, VA dst) -> size_t {
+      text[at] = 0xE9;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+      std::memcpy(text.data() + at + 1, &rel, 4);
+      return at + 5;
+    };
+
+    // entry (+0x00): xor eax, eax; mov r10d, ecx; movabs r14, va_body1; jmp va_H
+    // `r10d` starts symbolic (`ecx` = arg0), `rax` is 0, and `r14` holds the loop-invariant body VA.
+    {
+      size_t p = 0x00;
+      const uint8_t init[] = {0x31, 0xC0, 0x41, 0x89, 0xCA};
+      std::memcpy(text.data() + p, init, sizeof(init));
+      p += sizeof(init);
+      text[p] = 0x49;
+      text[p + 1] = 0xBE;
+      std::memcpy(text.data() + p + 2, &va_body1, 8);
+      p += 10;
+      put_jmp32(p, va_H);
+    }
+
+    // H (+0x20, indirect xfer): mov eax, r10d; xor eax, r10d; add rax, r14; jmp rax
+    {
+      const uint8_t hdr[] = {0x44, 0x89, 0xD0, 0x44, 0x31, 0xD0, 0x4C, 0x01, 0xF0, 0xFF, 0xE0};
+      std::memcpy(text.data() + 0x20, hdr, sizeof(hdr));
+    }
+
+    // body1 (+0x40): xor eax, eax; add edx, 1; jmp r8 (open site -> Switch via `case_transfer_node`)
+    {
+      const uint8_t b1[] = {0x31, 0xC0, 0x83, 0xC2, 0x01, 0x41, 0xFF, 0xE0};
+      std::memcpy(text.data() + 0x40, b1, sizeof(b1));
+    }
+
+    // body2 (+0x60): xor eax, eax; mov r10d, 1; add edx, 2; jmp va_H
+    // Concrete `r10d = 1` vs `va_H(s0)`'s symbolic `r10d` causes `agrees_on_full_concrete_state == false`,
+    // directly exercising `is_compatible_loop_header_backedge` under `max_node_splits = 8`.
+    {
+      const uint8_t b2[] = {0x31, 0xC0, 0x41, 0xBA, 0x01, 0x00, 0x00, 0x00, 0x83, 0xC2, 0x02};
+      std::memcpy(text.data() + 0x60, b2, sizeof(b2));
+      put_jmp32(0x60 + sizeof(b2), va_H);
+    }
+
+    // exit (+0x80): mov eax, edx; ret
+    {
+      const uint8_t ex[] = {0x89, 0xD0, 0xC3};
+      std::memcpy(text.data() + 0x80, ex, sizeof(ex));
+    }
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.indirect.finite_domain = true;
+    opts.indirect.max_rounds = 4;
+    opts.budgets.max_node_splits = 8;
+    opts.budgets.max_concrete_loop_iters = 0;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    auto find_body1_sid = [&]() -> uint64_t {
+      for (const auto& n : walk.nodes()) {
+        if (!n.dead && n.key.is_block_entry() && n.addr == va_body1 && n.term.open_site) {
+          return n.term.open_site->site_id;
+        }
+      }
+      return 0;
+    };
+
+    // Round 1: close `va_H(s0)` via `va_body1`'s Switch `case_transfer_node` (`{va_H, va_exit}`).
+    const uint64_t sid1 = find_body1_sid();
+    ASSERT_NE(sid1, 0u);
+    ASSERT_TRUE(walk.inject_site_targets(sid1, {va_H, va_exit}, /*keep_open_default=*/true));
+    walk.continue_run();
+
+    // Round 2: unlock `va_body2` (`mov r10d, 1; jmp va_H`), which arrives at `va_H(s0)` with
+    // concrete `r10d = 1` against `va_H(s0)`'s symbolic `r10d` AND forces `va_body1`'s Switch
+    // `case_transfer_node` to re-attach via `deferred_dropped_succs_`.
+    const uint64_t sid2 = find_body1_sid();
+    ASSERT_NE(sid2, 0u);
+    ASSERT_TRUE(walk.inject_site_targets(sid2, {va_body2}, /*keep_open_default=*/true));
+    walk.continue_run();
+
+    const WalkNode* hdr_node = nullptr;
+    int live_hdrs = 0;
+    bool saw_body2 = false;
+    bool saw_exit = false;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      if (n.key.is_block_entry() && n.addr == va_H) {
+        ++live_hdrs;
+        hdr_node = &n;
+      }
+      if (n.key.is_block_entry() && n.addr == va_body2) saw_body2 = true;
+      if (n.key.is_block_entry() && n.addr == va_exit) saw_exit = true;
+    }
+    ASSERT_NE(hdr_node, nullptr);
+    EXPECT_EQ(live_hdrs, 1);
+    EXPECT_EQ(hdr_node->key.base.split_id, 0u);
+    EXPECT_TRUE(hdr_node->is_loop_header);
+    EXPECT_TRUE(saw_body2);
+    EXPECT_TRUE(saw_exit);
+    int back_edges = 0;
+    for (const auto& inc : hdr_node->incoming) {
+      if (inc.is_back_edge) ++back_edges;
+    }
+    EXPECT_GE(back_edges, 2);
+  }
+
+  // Subtest C: In-loop external call (`QueryPerformanceCounter`) + Switch `case_transfer_node`
+  // back-edge setting concrete `ebx = 1` (and second arm setting `ebx = 2`) against widened
+  // `va_H(s0)` under `max_node_splits = 8`: `is_post_call_divergent_reentry` must exempt
+  // synthetic-child `deferred_dropped_succs_` so `C_new` re-attaches cleanly to `va_H(s0)`.
+  {
+    constexpr VA base = 0x140001000ULL;
+    constexpr VA va_H = base + 0x20;
+    constexpr VA va_call = base + 0x40;
+    constexpr VA va_body1 = base + 0x60;
+    constexpr VA va_body2 = base + 0x80;
+    constexpr VA va_exit = base + 0xA0;
+    constexpr VA va_api = base + 0x100;
+
+    std::vector<uint8_t> text(0x140, 0xCC);
+    auto put_jmp32 = [&](size_t at, VA dst) -> size_t {
+      text[at] = 0xE9;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+      std::memcpy(text.data() + at + 1, &rel, 4);
+      return at + 5;
+    };
+    auto put_call32 = [&](size_t at, VA dst) -> size_t {
+      text[at] = 0xE8;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+      std::memcpy(text.data() + at + 1, &rel, 4);
+      return at + 5;
+    };
+
+    // entry (+0x00): xor eax, eax; mov ebx, ecx; mov ebp, 0x1000; mov r15, r8; movabs r14, va_call; jmp va_H
+    // Uses callee-saved `ebx`, `rbp`, `r14`, `r15` so `QueryPerformanceCounter` preserves them.
+    {
+      size_t p = 0x00;
+      const uint8_t init[] = {0x31, 0xC0, 0x89, 0xCB, 0xBD, 0x00, 0x10, 0x00, 0x00, 0x4D, 0x89, 0xC7};
+      std::memcpy(text.data() + p, init, sizeof(init));
+      p += sizeof(init);
+      text[p] = 0x49;
+      text[p + 1] = 0xBE;
+      std::memcpy(text.data() + p + 2, &va_call, 8);
+      p += 10;
+      put_jmp32(p, va_H);
+    }
+
+    // va_H (+0x20, indirect xfer): mov eax, ebx; xor eax, ebx; add rax, r14; jmp rax
+    {
+      const uint8_t hdr[] = {0x89, 0xD8, 0x31, 0xD8, 0x4C, 0x01, 0xF0, 0xFF, 0xE0};
+      std::memcpy(text.data() + 0x20, hdr, sizeof(hdr));
+    }
+
+    // va_call (+0x40): call va_api; jmp va_body1
+    {
+      size_t p = put_call32(0x40, va_api);
+      put_jmp32(p, va_body1);
+    }
+
+    // va_body1 (+0x60): xor eax, eax; mov ebx, 1; jmp r15 (Switch via `case_transfer_node`)
+    {
+      const uint8_t b1[] = {0x31, 0xC0, 0xBB, 0x01, 0x00, 0x00, 0x00, 0x41, 0xFF, 0xE7};
+      std::memcpy(text.data() + 0x60, b1, sizeof(b1));
+    }
+
+    // va_body2 (+0x80): xor eax, eax; mov ebx, 2; jmp va_H
+    {
+      const uint8_t b2[] = {0x31, 0xC0, 0xBB, 0x02, 0x00, 0x00, 0x00};
+      std::memcpy(text.data() + 0x80, b2, sizeof(b2));
+      put_jmp32(0x80 + sizeof(b2), va_H);
+    }
+
+    // va_exit (+0xA0): mov eax, ebx; ret
+    {
+      const uint8_t ex[] = {0x89, 0xD8, 0xC3};
+      std::memcpy(text.data() + 0xA0, ex, sizeof(ex));
+    }
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.node_key.vpc_expr = StateExpr::make_reg("RBP");
+    opts.indirect.finite_domain = true;
+    opts.indirect.max_rounds = 4;
+    opts.budgets.max_node_splits = 8;
+    opts.budgets.max_concrete_loop_iters = 0;
+    CallEffect ce;
+    ce.symbol_name = "QueryPerformanceCounter";
+    ce.arity = 0;
+    opts.call_boundary.callee_effects[va_api] = ce;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    auto find_body1_sid = [&]() -> uint64_t {
+      for (const auto& n : walk.nodes()) {
+        if (!n.dead && n.key.is_block_entry() && n.addr == va_body1 && n.term.open_site) {
+          return n.term.open_site->site_id;
+        }
+      }
+      return 0;
+    };
+
+    // Round 1: close `va_H(s0)` via `va_body1`'s `case_transfer_node` (`ebx = 1` vs symbolic `ebx`).
+    const uint64_t sid1 = find_body1_sid();
+    ASSERT_NE(sid1, 0u);
+    ASSERT_TRUE(walk.inject_site_targets(sid1, {va_H, va_exit}, /*keep_open_default=*/true));
+    walk.continue_run();
+
+    // Round 2: unlock `va_body2` (`mov ebx, 2; jmp va_H`), forcing `va_body1` to tear down `C_old`
+    // (`va_H(s0)` -> `deferred_dropped_succs_`) and re-attach `C_new` across `QueryPerformanceCounter`.
+    const uint64_t sid2 = find_body1_sid();
+    ASSERT_NE(sid2, 0u);
+    ASSERT_TRUE(walk.inject_site_targets(sid2, {va_body2}, /*keep_open_default=*/true));
+    walk.continue_run();
+
+    const WalkNode* hdr_node = nullptr;
+    int live_hdrs = 0;
+    int qpc_calls = 0;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      if (n.key.is_block_entry() && n.addr == va_H) {
+        ++live_hdrs;
+        hdr_node = &n;
+      }
+      if (n.call && n.call->symbol == "QueryPerformanceCounter") ++qpc_calls;
+    }
+    ASSERT_NE(hdr_node, nullptr);
+    EXPECT_EQ(live_hdrs, 1);
+    EXPECT_EQ(hdr_node->key.base.split_id, 0u);
+    EXPECT_TRUE(hdr_node->is_loop_header);
+    EXPECT_EQ(qpc_calls, 1);
+    int back_edges = 0;
+    for (const auto& inc : hdr_node->incoming) {
+      if (inc.is_back_edge) ++back_edges;
+    }
+    EXPECT_GE(back_edges, 2);
+  }
+}
+
+TEST(EvalWalkTest, GenuineLoopWithExternalCallAndInnerDiamondClosesCleanly) {
+  // Genuine loop calling an external API inside its body, followed by a conditional diamond
+  // (`if (eax) { state ^= 1; }`) that merges at interior block `va_merge` before looping back to `va_H`:
+  // must close cleanly with zero spurious splits and zero body duplication.
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA va_H = base + 0x10;
+  constexpr VA va_call = base + 0x30;
+  constexpr VA va_then = base + 0x50;
+  constexpr VA va_merge = base + 0x60;
+  constexpr VA va_exit = base + 0x80;
+  constexpr VA va_api = base + 0x100;
+
+  std::vector<uint8_t> text(0x140, 0xCC);
+  auto put_jmp32 = [&](size_t at, VA dst) -> size_t {
+    text[at] = 0xE9;
+    int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+    std::memcpy(text.data() + at + 1, &rel, 4);
+    return at + 5;
+  };
+  auto put_call32 = [&](size_t at, VA dst) -> size_t {
+    text[at] = 0xE8;
+    int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+    std::memcpy(text.data() + at + 1, &rel, 4);
+    return at + 5;
+  };
+
+  // entry (+0x00): xor r11d, r11d; jmp va_H
+  {
+    const uint8_t entry[] = {0x45, 0x31, 0xDB};
+    std::memcpy(text.data(), entry, sizeof(entry));
+    put_jmp32(sizeof(entry), va_H);
+  }
+
+  // H (+0x10): cmp r11d, ecx; jae va_exit; jmp va_call
+  {
+    size_t p = 0x10;
+    const uint8_t cmp_r11_ecx[] = {0x41, 0x39, 0xCB};
+    std::memcpy(text.data() + p, cmp_r11_ecx, sizeof(cmp_r11_ecx));
+    p += sizeof(cmp_r11_ecx);
+    text[p] = 0x0F;
+    text[p + 1] = 0x83;
+    int32_t rel_ex = static_cast<int32_t>(va_exit - (base + p + 6));
+    std::memcpy(text.data() + p + 2, &rel_ex, 4);
+    p += 6;
+    put_jmp32(p, va_call);
+  }
+
+  // call (+0x30): call va_api; test eax, eax; jz va_merge; jmp va_then
+  {
+    size_t p = 0x30;
+    p = put_call32(p, va_api);
+    text[p++] = 0x85;
+    text[p++] = 0xC0;
+    text[p++] = 0x0F;
+    text[p++] = 0x84;
+    int32_t rel_m = static_cast<int32_t>(va_merge - (base + p + 4));
+    std::memcpy(text.data() + p, &rel_m, 4);
+    p += 4;
+    put_jmp32(p, va_then);
+  }
+
+  // then (+0x50): xor edx, 1; jmp va_merge
+  {
+    const uint8_t th[] = {0x83, 0xF2, 0x01};
+    std::memcpy(text.data() + 0x50, th, sizeof(th));
+    put_jmp32(0x50 + sizeof(th), va_merge);
+  }
+
+  // merge (+0x60): add r11d, 1; jmp va_H
+  {
+    const uint8_t mg[] = {0x41, 0x83, 0xC3, 0x01};
+    std::memcpy(text.data() + 0x60, mg, sizeof(mg));
+    put_jmp32(0x60 + sizeof(mg), va_H);
+  }
+
+  // exit (+0x80): mov eax, edx; ret
+  {
+    const uint8_t ex[] = {0x89, 0xD0, 0xC3};
+    std::memcpy(text.data() + 0x80, ex, sizeof(ex));
+  }
+
+  WalkHarness h(build_pe64(text, {}));
+  ConcolicOptions opts;
+  opts.entry_va = base;
+  opts.num_args = 2;
+  opts.budgets.max_node_splits = 8;
+  opts.budgets.max_concrete_loop_iters = 0;
+  CallEffect ce;
+  ce.symbol_name = "QueryPerformanceCounter";
+  ce.arity = 0;
+  opts.call_boundary.callee_effects[va_api] = ce;
+
+  EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+  EvalWalk walk(env);
+  walk.run();
+
+  const WalkNode* hdr_node = nullptr;
+  int merge_count = 0;
+  int call_count = 0;
+  for (const auto& n : walk.nodes()) {
+    if (n.dead) continue;
+    if (n.key.is_block_entry() && n.addr == va_H) hdr_node = &n;
+    if (n.key.is_block_entry() && n.addr == va_merge) ++merge_count;
+    if (n.call && n.call->symbol == "QueryPerformanceCounter") ++call_count;
+  }
+
+  ASSERT_NE(hdr_node, nullptr);
+  EXPECT_TRUE(hdr_node->is_loop_header);
+  EXPECT_EQ(merge_count, 1);
+  EXPECT_EQ(call_count, 1);
+  EXPECT_EQ(walk.split_cap_hits(), 0u);
+  EXPECT_EQ(walk.revisit_cap_hits(), 0u);
+}
+
+TEST(EvalWalkTest, SharedLoopHeaderAndPrefixReentryAcrossExternalCall) {
+  // Subtest A: Post-call re-entry directly into Loop #1's plain conditional-branch HEADER `va_H`
+  // with a new stack-stored exit target (`[rsp-0x20] = va_done` vs `va_ext`) must split `va_H`
+  // to `split_id = 1` instead of merging into `va_H(s0)`, widening `[rsp-0x20]`, and deleting
+  // `RtlWriteRegistryValue`.
+  {
+    constexpr VA base = 0x140001000ULL;
+    constexpr VA va_H = base + 0x20;
+    constexpr VA va_A = base + 0x40;
+    constexpr VA va_exit_disp = base + 0x60;
+    constexpr VA va_ext = base + 0x80;
+    constexpr VA va_done = base + 0xC0;
+    constexpr VA va_api = base + 0x100;
+
+    std::vector<uint8_t> text(0x140, 0xCC);
+    auto put_jmp32 = [&](size_t at, VA dst) -> size_t {
+      text[at] = 0xE9;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+      std::memcpy(text.data() + at + 1, &rel, 4);
+      return at + 5;
+    };
+    auto put_call32 = [&](size_t at, VA dst) -> size_t {
+      text[at] = 0xE8;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+      std::memcpy(text.data() + at + 1, &rel, 4);
+      return at + 5;
+    };
+
+    // entry (+0x00): mov r10d, 0; movabs rax, va_ext; mov [rsp-0x20], rax; xor eax, eax; jmp va_H
+    {
+      size_t p = 0x00;
+      const uint8_t mov_r10_0[] = {0x41, 0xBA, 0x00, 0x00, 0x00, 0x00};
+      std::memcpy(text.data() + p, mov_r10_0, sizeof(mov_r10_0));
+      p += sizeof(mov_r10_0);
+      text[p] = 0x48;
+      text[p + 1] = 0xB8;
+      std::memcpy(text.data() + p + 2, &va_ext, 8);
+      p += 10;
+      const uint8_t st[] = {0x48, 0x89, 0x44, 0x24, 0xE0, 0x31, 0xC0};
+      std::memcpy(text.data() + p, st, sizeof(st));
+      p += sizeof(st);
+      put_jmp32(p, va_H);
+    }
+
+    // va_H (+0x20, plain conditional branch): test r10d, r10d; jnz va_exit_disp; jmp va_A
+    {
+      size_t p = 0x20;
+      const uint8_t test_r10[] = {0x45, 0x85, 0xD2};
+      std::memcpy(text.data() + p, test_r10, sizeof(test_r10));
+      p += sizeof(test_r10);
+      text[p] = 0x0F;
+      text[p + 1] = 0x85;
+      int32_t rel_ed = static_cast<int32_t>(va_exit_disp - (base + p + 6));
+      std::memcpy(text.data() + p + 2, &rel_ed, 4);
+      p += 6;
+      put_jmp32(p, va_A);
+    }
+
+    // va_A (+0x40): add r10d, ecx; jmp va_H
+    {
+      const uint8_t body[] = {0x41, 0x01, 0xCA};
+      std::memcpy(text.data() + 0x40, body, sizeof(body));
+      put_jmp32(0x40 + sizeof(body), va_H);
+    }
+
+    // va_exit_disp (+0x60): jmp qword ptr [rsp - 0x20]
+    {
+      const uint8_t jstk[] = {0xFF, 0x64, 0x24, 0xE0};
+      std::memcpy(text.data() + 0x60, jstk, sizeof(jstk));
+    }
+
+    // va_ext (+0x80): call va_api; mov r10d, 0; movabs rax, va_done; mov [rsp-0x20], rax; xor eax, eax; jmp va_H
+    {
+      size_t p = 0x80;
+      p = put_call32(p, va_api);
+      const uint8_t mov_r10_0[] = {0x41, 0xBA, 0x00, 0x00, 0x00, 0x00};
+      std::memcpy(text.data() + p, mov_r10_0, sizeof(mov_r10_0));
+      p += sizeof(mov_r10_0);
+      text[p] = 0x48;
+      text[p + 1] = 0xB8;
+      std::memcpy(text.data() + p + 2, &va_done, 8);
+      p += 10;
+      const uint8_t st[] = {0x48, 0x89, 0x44, 0x24, 0xE0, 0x31, 0xC0};
+      std::memcpy(text.data() + p, st, sizeof(st));
+      p += sizeof(st);
+      put_jmp32(p, va_H);
+    }
+
+    // va_done (+0xC0): mov eax, 0x99; ret
+    {
+      const uint8_t done[] = {0xB8, 0x99, 0x00, 0x00, 0x00, 0xC3};
+      std::memcpy(text.data() + 0xC0, done, sizeof(done));
+    }
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.fresh_stack = true;
+    opts.indirect.finite_domain = false;
+    opts.budgets.max_node_splits = 8;
+    opts.budgets.max_concrete_loop_iters = 0;
+    opts.node_key.hash_call_stack = false;
+    CallEffect ce;
+    ce.symbol_name = "RtlWriteRegistryValue";
+    ce.arity = 0;
+    opts.call_boundary.callee_effects[va_api] = ce;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    std::set<uint32_t> hdr_splits;
+    const WalkNode* ext_call = nullptr;
+    const WalkNode* done_node = nullptr;
+    int open_sites = 0;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      if (n.key.is_block_entry() && n.addr == va_H) {
+        hdr_splits.insert(n.key.base.split_id);
+        EXPECT_TRUE(n.is_loop_header);
+      }
+      if (n.call && n.call->symbol == "RtlWriteRegistryValue") ext_call = &n;
+      if (n.key.is_block_entry() && n.addr == va_done) done_node = &n;
+      if (n.term.kind == WalkTerminator::Kind::OpenIndirect) ++open_sites;
+    }
+
+    EXPECT_EQ(hdr_splits.size(), 2u);
+    ASSERT_NE(ext_call, nullptr) << "RtlWriteRegistryValue deleted on header re-entry";
+    ASSERT_NE(done_node, nullptr);
+    EXPECT_EQ(done_node->term.kind, WalkTerminator::Kind::Return);
+    EXPECT_EQ(open_sites, 0);
+  }
+
+  // Subtest B: Post-call re-entry into a NON-CYCLIC shared prefix `va_A(s0)` preceding an
+  // indirect return (`va_B: jmp [rsp-0x20]`) must split `va_A` instead of wrapping the external
+  // call in a spurious cycle and deleting it.
+  {
+    constexpr VA base = 0x140001000ULL;
+    constexpr VA va_A = base + 0x20;
+    constexpr VA va_B = base + 0x40;
+    constexpr VA va_ext = base + 0x60;
+    constexpr VA va_done = base + 0xA0;
+    constexpr VA va_api = base + 0x100;
+
+    std::vector<uint8_t> text(0x140, 0xCC);
+    auto put_jmp32 = [&](size_t at, VA dst) -> size_t {
+      text[at] = 0xE9;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+      std::memcpy(text.data() + at + 1, &rel, 4);
+      return at + 5;
+    };
+    auto put_call32 = [&](size_t at, VA dst) -> size_t {
+      text[at] = 0xE8;
+      int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+      std::memcpy(text.data() + at + 1, &rel, 4);
+      return at + 5;
+    };
+
+    // entry (+0x00): movabs rax, va_ext; mov [rsp-0x20], rax; xor eax, eax; jmp va_A
+    {
+      size_t p = 0x00;
+      text[p] = 0x48;
+      text[p + 1] = 0xB8;
+      std::memcpy(text.data() + p + 2, &va_ext, 8);
+      p += 10;
+      const uint8_t st[] = {0x48, 0x89, 0x44, 0x24, 0xE0, 0x31, 0xC0};
+      std::memcpy(text.data() + p, st, sizeof(st));
+      p += sizeof(st);
+      put_jmp32(p, va_A);
+    }
+
+    // va_A (+0x20, plain non-cyclic prefix): add ebx, 1; jmp va_B
+    {
+      const uint8_t a[] = {0x83, 0xC3, 0x01};
+      std::memcpy(text.data() + 0x20, a, sizeof(a));
+      put_jmp32(0x20 + sizeof(a), va_B);
+    }
+
+    // va_B (+0x40): jmp qword ptr [rsp - 0x20]
+    {
+      const uint8_t b[] = {0xFF, 0x64, 0x24, 0xE0};
+      std::memcpy(text.data() + 0x40, b, sizeof(b));
+    }
+
+    // va_ext (+0x60): call va_api; movabs rax, va_done; mov [rsp-0x20], rax; xor eax, eax; jmp va_A
+    {
+      size_t p = 0x60;
+      p = put_call32(p, va_api);
+      text[p] = 0x48;
+      text[p + 1] = 0xB8;
+      std::memcpy(text.data() + p + 2, &va_done, 8);
+      p += 10;
+      const uint8_t st[] = {0x48, 0x89, 0x44, 0x24, 0xE0, 0x31, 0xC0};
+      std::memcpy(text.data() + p, st, sizeof(st));
+      p += sizeof(st);
+      put_jmp32(p, va_A);
+    }
+
+    // va_done (+0xA0): mov eax, ebx; ret
+    {
+      const uint8_t done[] = {0x89, 0xD8, 0xC3};
+      std::memcpy(text.data() + 0xA0, done, sizeof(done));
+    }
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.fresh_stack = true;
+    opts.indirect.finite_domain = false;
+    opts.budgets.max_node_splits = 8;
+    opts.budgets.max_concrete_loop_iters = 0;
+    opts.node_key.hash_call_stack = false;
+    CallEffect ce;
+    ce.symbol_name = "RtlWriteRegistryValue";
+    ce.arity = 0;
+    opts.call_boundary.callee_effects[va_api] = ce;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    std::set<uint32_t> a_splits;
+    const WalkNode* ext_call = nullptr;
+    const WalkNode* done_node = nullptr;
+    int open_sites = 0;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      if (n.key.is_block_entry() && n.addr == va_A) a_splits.insert(n.key.base.split_id);
+      if (n.call && n.call->symbol == "RtlWriteRegistryValue") ext_call = &n;
+      if (n.key.is_block_entry() && n.addr == va_done) done_node = &n;
+      if (n.term.kind == WalkTerminator::Kind::OpenIndirect) ++open_sites;
+    }
+
+    EXPECT_EQ(a_splits.size(), 2u);
+    ASSERT_NE(ext_call, nullptr) << "RtlWriteRegistryValue deleted on prefix re-entry";
+    ASSERT_NE(done_node, nullptr);
+    EXPECT_EQ(done_node->term.kind, WalkTerminator::Kind::Return);
+    EXPECT_EQ(open_sites, 0);
+  }
+}
+
+TEST(EvalWalkTest, GuardedSequentialExternalCallsInLoopDoNotDuplicateBody) {
+  // Genuine loop with 3 sequential external calls guarded by `if (i != 0)` (skipped on iter 0 so
+  // `H -> M1 -> M2 -> M3 -> H` closes first, then iter 1 unlocks `C1`, `C2`, `C3`):
+  // must merge all 3 guarded calls back into `M1`, `M2`, `M3` with ZERO splitting (not 2^3 copies).
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA va_H = base + 0x10;
+  constexpr VA va_C1 = base + 0x30;
+  constexpr VA va_M1 = base + 0x40;
+  constexpr VA va_C2 = base + 0x60;
+  constexpr VA va_M2 = base + 0x70;
+  constexpr VA va_C3 = base + 0x90;
+  constexpr VA va_M3 = base + 0xA0;
+  constexpr VA va_exit = base + 0xC0;
+  constexpr VA va_api1 = base + 0x100;
+  constexpr VA va_api2 = base + 0x110;
+  constexpr VA va_api3 = base + 0x120;
+
+  std::vector<uint8_t> text(0x160, 0xCC);
+  auto put_jmp32 = [&](size_t at, VA dst) -> size_t {
+    text[at] = 0xE9;
+    int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+    std::memcpy(text.data() + at + 1, &rel, 4);
+    return at + 5;
+  };
+  auto put_call32 = [&](size_t at, VA dst) -> size_t {
+    text[at] = 0xE8;
+    int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+    std::memcpy(text.data() + at + 1, &rel, 4);
+    return at + 5;
+  };
+
+  // entry (+0x00): mov esi, ecx; xor ebx, ebx; jmp va_H (esi=n, ebx=i=0, both callee-saved!)
+  {
+    const uint8_t entry[] = {0x89, 0xCE, 0x31, 0xDB};
+    std::memcpy(text.data(), entry, sizeof(entry));
+    put_jmp32(sizeof(entry), va_H);
+  }
+
+  // H (+0x10): cmp ebx, esi; jae va_exit; test ebx, ebx; jz va_M1; jmp va_C1
+  {
+    size_t p = 0x10;
+    text[p++] = 0x39;
+    text[p++] = 0xF3;  // cmp ebx, esi
+    text[p++] = 0x0F;
+    text[p++] = 0x83;
+    int32_t rel_ex = static_cast<int32_t>(va_exit - (base + p + 4));
+    std::memcpy(text.data() + p, &rel_ex, 4);
+    p += 4;
+    text[p++] = 0x85;
+    text[p++] = 0xDB;  // test ebx, ebx
+    text[p++] = 0x0F;
+    text[p++] = 0x84;
+    int32_t rel_m1 = static_cast<int32_t>(va_M1 - (base + p + 4));
+    std::memcpy(text.data() + p, &rel_m1, 4);
+    p += 4;
+    put_jmp32(p, va_C1);
+  }
+
+  // C1 (+0x30): call va_api1; jmp va_M1
+  {
+    size_t p = put_call32(0x30, va_api1);
+    put_jmp32(p, va_M1);
+  }
+
+  // M1 (+0x40): test ebx, ebx; jz va_M2; jmp va_C2
+  {
+    size_t p = 0x40;
+    text[p++] = 0x85;
+    text[p++] = 0xDB;
+    text[p++] = 0x0F;
+    text[p++] = 0x84;
+    int32_t rel_m2 = static_cast<int32_t>(va_M2 - (base + p + 4));
+    std::memcpy(text.data() + p, &rel_m2, 4);
+    p += 4;
+    put_jmp32(p, va_C2);
+  }
+
+  // C2 (+0x60): call va_api2; jmp va_M2
+  {
+    size_t p = put_call32(0x60, va_api2);
+    put_jmp32(p, va_M2);
+  }
+
+  // M2 (+0x70): test ebx, ebx; jz va_M3; jmp va_C3
+  {
+    size_t p = 0x70;
+    text[p++] = 0x85;
+    text[p++] = 0xDB;
+    text[p++] = 0x0F;
+    text[p++] = 0x84;
+    int32_t rel_m3 = static_cast<int32_t>(va_M3 - (base + p + 4));
+    std::memcpy(text.data() + p, &rel_m3, 4);
+    p += 4;
+    put_jmp32(p, va_C3);
+  }
+
+  // C3 (+0x90): call va_api3; jmp va_M3
+  {
+    size_t p = put_call32(0x90, va_api3);
+    put_jmp32(p, va_M3);
+  }
+
+  // M3 (+0xA0): add ebx, 1; jmp va_H
+  {
+    const uint8_t m3[] = {0x83, 0xC3, 0x01};
+    std::memcpy(text.data() + 0xA0, m3, sizeof(m3));
+    put_jmp32(0xA0 + sizeof(m3), va_H);
+  }
+
+  // exit (+0xC0): mov eax, ebx; ret
+  {
+    const uint8_t ex[] = {0x89, 0xD8, 0xC3};
+    std::memcpy(text.data() + 0xC0, ex, sizeof(ex));
+  }
+
+  WalkHarness h(build_pe64(text, {}));
+  ConcolicOptions opts;
+  opts.entry_va = base;
+  opts.num_args = 1;
+  opts.budgets.max_node_splits = 8;
+  opts.budgets.max_concrete_loop_iters = 0;
+  for (auto [va, name] : std::vector<std::pair<VA, const char*>>{
+           {va_api1, "GuardApi1"}, {va_api2, "GuardApi2"}, {va_api3, "GuardApi3"}}) {
+    CallEffect ce;
+    ce.symbol_name = name;
+    ce.arity = 0;
+    opts.call_boundary.callee_effects[va] = ce;
+  }
+
+  EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+  EvalWalk walk(env);
+  walk.run();
+
+  const WalkNode* hdr_node = nullptr;
+  int m1_cnt = 0, m2_cnt = 0, m3_cnt = 0;
+  int api1_cnt = 0, api2_cnt = 0, api3_cnt = 0;
+  for (const auto& n : walk.nodes()) {
+    if (n.dead) continue;
+    if (n.key.is_block_entry() && n.addr == va_H) hdr_node = &n;
+    if (n.key.is_block_entry() && n.addr == va_M1) ++m1_cnt;
+    if (n.key.is_block_entry() && n.addr == va_M2) ++m2_cnt;
+    if (n.key.is_block_entry() && n.addr == va_M3) ++m3_cnt;
+    if (n.call) {
+      if (n.call->symbol == "GuardApi1") ++api1_cnt;
+      if (n.call->symbol == "GuardApi2") ++api2_cnt;
+      if (n.call->symbol == "GuardApi3") ++api3_cnt;
+    }
+  }
+
+  ASSERT_NE(hdr_node, nullptr);
+  EXPECT_TRUE(hdr_node->is_loop_header);
+  EXPECT_EQ(m1_cnt, 1);
+  EXPECT_EQ(m2_cnt, 1);
+  EXPECT_EQ(m3_cnt, 1);
+  EXPECT_EQ(api1_cnt, 1);
+  EXPECT_EQ(api2_cnt, 1);
+  EXPECT_EQ(api3_cnt, 1);
+  EXPECT_EQ(walk.split_cap_hits(), 0u);
+  EXPECT_EQ(walk.revisit_cap_hits(), 0u);
+}
