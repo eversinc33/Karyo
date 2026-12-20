@@ -5507,3 +5507,286 @@ TEST(EvalWalkTest, ResumeWithoutResumeModuleLazilyReliftsAfterZeroCopyReport) {
   EXPECT_TRUE(rep1.jump_indirect_sites.empty());
   EXPECT_NE(rep1.module->to_ir_string().find("ret i64 4660"), std::string::npos) << rep1.module->to_ir_string();
 }
+
+TEST(EvalWalkTest, IndirectCallUnderWidenedSymbolicRspPreservesContinuationAndLoop) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA va_hdr = base + 0x20;
+  constexpr VA va_call_body = base + 0x40;
+  constexpr VA va_site2 = base + 0x60;
+  constexpr VA va_backedge = base + 0x80;
+  constexpr VA va_cont = base + 0xA0;
+  constexpr VA va_marker = base + 0x100;
+
+  std::vector<uint8_t> text(0x140, 0xCC);
+  auto put_jmp32 = [&](size_t at, VA dst) -> size_t {
+    text[at] = 0xE9;
+    int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+    std::memcpy(text.data() + at + 1, &rel, 4);
+    return at + 5;
+  };
+  auto put_call32 = [&](size_t at, VA dst) -> size_t {
+    text[at] = 0xE8;
+    int32_t rel = static_cast<int32_t>(dst - (base + at + 5));
+    std::memcpy(text.data() + at + 1, &rel, 4);
+    return at + 5;
+  };
+
+  // Entry (+0x00): push rbp; mov rbp, rsp; sub rsp, 0x30; mov r12, rdx; mov r13, r8; mov [rsp+8], rcx; jmp va_hdr
+  {
+    const std::vector<uint8_t> entry = {
+        0x55,                          // push rbp
+        0x48, 0x89, 0xE5,              // mov rbp, rsp
+        0x48, 0x83, 0xEC, 0x30,        // sub rsp, 0x30
+        0x49, 0x89, 0xD4,              // mov r12, rdx (callee-saved)
+        0x4D, 0x89, 0xC5,              // mov r13, r8  (callee-saved)
+        0x48, 0x89, 0x4C, 0x24, 0x08,  // mov [rsp+8], rcx (symbolic callee ptr)
+    };
+    std::memcpy(text.data(), entry.data(), entry.size());
+    put_jmp32(entry.size(), va_hdr);
+  }
+
+  // va_hdr (+0x20): jmp r12 (site 1 in loop header)
+  {
+    const uint8_t hdr[] = {0x41, 0xFF, 0xE4};
+    std::memcpy(text.data() + 0x20, hdr, sizeof(hdr));
+  }
+
+  // va_call_body (+0x40): call qword ptr [rsp+8]; jmp va_site2
+  {
+    const uint8_t call_mem[] = {0xFF, 0x54, 0x24, 0x08};
+    std::memcpy(text.data() + 0x40, call_mem, sizeof(call_mem));
+    put_jmp32(0x40 + sizeof(call_mem), va_site2);
+  }
+
+  // va_site2 (+0x60): jmp r13 (site 2 after indirect call)
+  {
+    const uint8_t s2[] = {0x41, 0xFF, 0xE5};
+    std::memcpy(text.data() + 0x60, s2, sizeof(s2));
+  }
+
+  // va_backedge (+0x80): sub rsp, 0x10; jmp va_hdr (shifts RSP -> widens va_hdr's RSP to symbolic)
+  {
+    const uint8_t back[] = {0x48, 0x83, 0xEC, 0x10};
+    std::memcpy(text.data() + 0x80, back, sizeof(back));
+    put_jmp32(0x80 + sizeof(back), va_hdr);
+  }
+
+  // va_cont (+0xA0): call va_marker; mov rsp, rbp; pop rbp; ret
+  {
+    size_t p = put_call32(0xA0, va_marker);
+    const uint8_t epil[] = {0x48, 0x89, 0xEC, 0x5D, 0xC3};
+    std::memcpy(text.data() + p, epil, sizeof(epil));
+  }
+
+  // va_marker (+0x100): ret
+  text[0x100] = 0xC3;
+
+  WalkHarness h(build_pe64(text, {}));
+  ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+
+  ConcolicOptions opts;
+  opts.entry_va = base;
+  opts.func_name = "widened_rsp_ind_call_loop";
+  opts.num_args = 3;
+  opts.node_key.track_rsp_always = false;
+  opts.budgets.max_node_splits = 0;
+  opts.indirect.finite_domain = false;
+  opts.post_opt.level = ConcolicOptLevel::Minimal;
+  CallEffect marker_eff;
+  marker_eff.symbol_name = "ext_continuation";
+  marker_eff.arity = 0;
+  opts.call_boundary.callee_effects[va_marker] = marker_eff;
+
+  // Initial explore: stops at site 1 (`va_hdr`) with concrete RSP.
+  ConcolicReport rep0 = explorer.explore(h.ov, opts);
+  ASSERT_NE(rep0.module, nullptr);
+  ASSERT_EQ(rep0.jump_indirect_sites.size(), 1u);
+  EXPECT_EQ(rep0.jump_indirect_sites[0].block_va, va_hdr);
+  const uint64_t sid1 = rep0.jump_indirect_sites[0].site_id;
+
+  // Round 1: inject `va_call_body` -> `call [rsp+8]` enters `apply_indirect_call` with concrete RSP
+  // and reaches `va_site2` (site 2).
+  ConcolicResumeOptions r1;
+  r1.site_targets[sid1] = {va_call_body};
+  ConcolicReport rep1 = explorer.resume(h.ov, rep0.session, r1);
+  ASSERT_NE(rep1.module, nullptr);
+  ASSERT_EQ(rep1.jump_indirect_sites.size(), 1u);
+  EXPECT_EQ(rep1.jump_indirect_sites[0].block_va, va_site2);
+  const uint64_t sid2 = rep1.jump_indirect_sites[0].site_id;
+
+  // Round 2: inject `{va_backedge, va_cont}` into `va_site2`. Closing the backedge widens `RSP`
+  // at `va_hdr` and re-evaluates `va_call_body` (`call [rsp+8]`) under symbolic `RSP`. It must
+  // still lower as an indirect call (never emitting a deadlocking `xfer_kind == "call"` open site)
+  // and preserve the `va_cont` / `@ext_continuation` continuation.
+  ConcolicResumeOptions r2;
+  r2.site_targets[sid2] = {va_backedge, va_cont};
+  ConcolicReport rep2 = explorer.resume(h.ov, rep1.session, r2);
+  ASSERT_NE(rep2.module, nullptr);
+  std::string verr;
+  EXPECT_TRUE(rep2.module->verify(&verr)) << verr;
+  EXPECT_GT(rep2.merge_widens, 0u) << "Loop header did not widen on backedge; test would pass vacuously";
+  for (const auto& s : rep2.jump_indirect_sites) {
+    EXPECT_NE(s.xfer_kind, "call") << "Unexpected open call site at 0x" << std::hex << s.insn_va;
+  }
+  EXPECT_EQ(rep2.vm_exits, 1u);
+  const std::string ir_txt = rep2.module->to_ir_string();
+  EXPECT_NE(ir_txt.find("@ext_continuation"), std::string::npos) << ir_txt;
+
+  const llvm::Function* fn = rep2.module->module().getFunction(opts.func_name);
+  ASSERT_NE(fn, nullptr);
+  bool has_indirect_call = false;
+  bool indirect_call_has_symbolic_sp = false;
+  for (const llvm::BasicBlock& bb : *fn) {
+    for (const llvm::Instruction& inst : bb) {
+      if (const auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+        if (ci->getCalledFunction() == nullptr && !ci->isInlineAsm()) {
+          has_indirect_call = true;
+          // `!karyo.call_sp` is only attached when `sp_at_call != 0` (concrete SP).
+          if (ci->getMetadata(intrinsics::kMdCallSp) == nullptr) {
+            indirect_call_has_symbolic_sp = true;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_TRUE(has_indirect_call) << ir_txt;
+  EXPECT_TRUE(indirect_call_has_symbolic_sp) << "Indirect call did not execute under symbolic RSP:\n" << ir_txt;
+}
+
+TEST(EvalWalkTest, IndirectCallUnderSymbolicRspX64X86AndNonCallFailClosed) {
+  // Subtest A (x86-64): dynamic `sub rsp, rcx; call rdx; add eax, 7; mov rsp, rbp; pop rbp; ret`
+  // with symbolic `RSP` and no `site_effects` emits an indirect call and continues to `call_next_va`.
+  {
+    constexpr VA base = 0x140001000ULL;
+    std::vector<uint8_t> text(0x80, 0xCC);
+    const std::vector<uint8_t> code = {
+        0x55,                    // push rbp
+        0x48, 0x89, 0xE5,        // mov rbp, rsp
+        0x48, 0x83, 0xE1, 0x18,  // and rcx, 0x18
+        0x48, 0x29, 0xCC,        // sub rsp, rcx (symbolic RSP)
+        0xFF, 0xD2,              // call rdx
+        0x83, 0xC0, 0x07,        // add eax, 7
+        0x48, 0x89, 0xEC,        // mov rsp, rbp
+        0x5D,                    // pop rbp
+        0xC3,                    // ret
+    };
+    std::memcpy(text.data(), code.data(), code.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.func_name = "x64_sym_rsp_ind_call";
+    opts.num_args = 2;
+    opts.post_opt.level = ConcolicOptLevel::Minimal;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string verr;
+    EXPECT_TRUE(rep.module->verify(&verr)) << verr;
+    EXPECT_TRUE(rep.jump_indirect_sites.empty());
+    EXPECT_EQ(rep.vm_exits, 1u);
+    const std::string ir_txt = rep.module->to_ir_string();
+    EXPECT_NE(ir_txt.find("add i64"), std::string::npos) << ir_txt;
+    EXPECT_NE(ir_txt.find(", 7"), std::string::npos) << ir_txt;
+    const llvm::Function* fn = rep.module->module().getFunction(opts.func_name);
+    ASSERT_NE(fn, nullptr);
+    bool has_indirect_call = false;
+    bool indirect_call_has_symbolic_sp = false;
+    for (const llvm::BasicBlock& bb : *fn) {
+      for (const llvm::Instruction& inst : bb) {
+        if (const auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+          if (ci->getCalledFunction() == nullptr && !ci->isInlineAsm()) {
+            has_indirect_call = true;
+            if (ci->getMetadata(intrinsics::kMdCallSp) == nullptr) {
+              indirect_call_has_symbolic_sp = true;
+            }
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(has_indirect_call) << ir_txt;
+    EXPECT_TRUE(indirect_call_has_symbolic_sp) << ir_txt;
+  }
+
+  // Subtest B (x86-32): symbolic `ESP` + empty-symbol `site_effects` (`stdcall`, arity 2) must
+  // enter `apply_indirect_call`, load both stack args, advance `ESP` by `4 + 8`, and continue.
+  {
+    constexpr VA base = 0x00401000ULL;
+    std::vector<uint8_t> text(0x80, 0xCC);
+    const std::vector<uint8_t> code = {
+        0x55,              // push ebp
+        0x89, 0xE5,        // mov ebp, esp
+        0x83, 0xE1, 0x0C,  // and ecx, 0x0c
+        0x29, 0xCC,        // sub esp, ecx (symbolic ESP)
+        0x6A, 0x22,        // push 0x22
+        0x6A, 0x11,        // push 0x11
+        0xFF, 0xD0,        // call eax (@ base + 12)
+        0x83, 0xC0, 0x05,  // add eax, 5
+        0x89, 0xEC,        // mov esp, ebp
+        0x5D,              // pop ebp
+        0xC3,              // ret
+    };
+    std::memcpy(text.data(), code.data(), code.size());
+    const VA call_va = base + 12;
+
+    WalkHarness h(build_pe32(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.func_name = "x86_sym_esp_ind_call_site_eff";
+    opts.symbolic_regs = {"EAX", "ECX"};
+    opts.post_opt.level = ConcolicOptLevel::Minimal;
+    CallEffect se;
+    se.arity = 2;
+    se.calling_conv = X86CallingConv::StdCall;
+    opts.call_boundary.site_effects[call_va] = se;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string verr;
+    EXPECT_TRUE(rep.module->verify(&verr)) << verr;
+    EXPECT_TRUE(rep.jump_indirect_sites.empty());
+    EXPECT_EQ(rep.vm_exits, 1u);
+    const llvm::Function* fn = rep.module->module().getFunction(opts.func_name);
+    ASSERT_NE(fn, nullptr);
+    const llvm::CallInst* ind_ci = nullptr;
+    for (const llvm::BasicBlock& bb : *fn) {
+      for (const llvm::Instruction& inst : bb) {
+        if (const auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+          if (ci->getCalledFunction() == nullptr && !ci->isInlineAsm()) ind_ci = ci;
+        }
+      }
+    }
+    ASSERT_NE(ind_ci, nullptr) << rep.module->to_ir_string();
+    EXPECT_EQ(ind_ci->arg_size(), 2u);
+    EXPECT_EQ(ind_ci->getCallingConv(), llvm::CallingConv::X86_StdCall);
+  }
+
+  // Subtest C (negative guard): non-call `jmp rcx` with symbolic `RSP` must still fail closed as
+  // `OpenIndirect` (`xfer_kind == "jmp"`) even when `speculative_indirect_tail_calls` is enabled.
+  {
+    constexpr VA base = 0x140001000ULL;
+    std::vector<uint8_t> text(0x40, 0xCC);
+    const std::vector<uint8_t> code = {
+        0x48, 0x89, 0xD4,  // mov rsp, rdx (symbolic RSP)
+        0xFF, 0xE1,        // jmp rcx
+    };
+    std::memcpy(text.data(), code.data(), code.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.func_name = "x64_sym_rsp_jmp_fail_closed";
+    opts.num_args = 2;
+    opts.call_boundary.speculative_indirect_tail_calls = true;
+    opts.post_opt.level = ConcolicOptLevel::None;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    ASSERT_EQ(rep.jump_indirect_sites.size(), 1u);
+    EXPECT_EQ(rep.jump_indirect_sites[0].xfer_kind, "jmp");
+    EXPECT_EQ(rep.vm_exits, 0u);
+  }
+}

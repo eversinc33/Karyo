@@ -308,10 +308,11 @@ def test_jump_indirect_site_xfer_kinds_and_x86_stdcall_resume(tmp_path: Path) ->
     """JumpIndirectSiteInfo distinguishes ret/jmp/call/tail_call with exact insn_va & aligned ret_sites."""
 
     # Part A (PE64): compare call vs jmp vs tail_call on mid-block sites.
-    # 0x140001000: mov rsp, rdx (3B -> 0x140001003); call rcx (2B @ 0x140001003)
+    # 0x140001000: mov r8, rdx (3B -> 0x140001003); call 0x140001080 (5B @ 0x140001003, deferred)
     text = bytearray(b"\xCC" * 0x100)
-    code = b"\x48\x89\xD4\xFF\xD1"
+    code = b"\x49\x89\xD0\xE8" + struct.pack("<i", 0x80 - 0x08)
     text[0 : len(code)] = code
+    text[0x80:0x81] = b"\xC3"
     pe64 = tmp_path / "xfer_kinds.exe"
     pe64.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 0x100, b"\x00" * 0x100))
     proj64 = karyo.create(pe64, tmp_path / "xk_ws", discover_functions=False)
@@ -320,7 +321,10 @@ def test_jump_indirect_site_xfer_kinds_and_x86_stdcall_resume(tmp_path: Path) ->
         karyo.ConcolicConfig(
             entry_va=0x140001000,
             num_args=2,
-            call_boundary=karyo.CallBoundarySpec(speculative_indirect_tail_calls=False),
+            call_boundary=karyo.CallBoundarySpec(
+                defer_vas={0x140001080},
+                speculative_indirect_tail_calls=False,
+            ),
             post_opt=karyo.ConcolicPostOptSpec(level="none"),
         )
     )

@@ -482,25 +482,32 @@ void EvalWalk::handle_control_transfer(uint32_t node_id, VA site_pc, VA call_nex
                               constraints);
           return;
         }
+        std::optional<VA> call_ret_va;
         if (sp_opt) {
-          if (auto tos = env_.read_concrete_mem_u64(st, meta, *sp_opt, pb)) {
-            const VA ret_va = *tos;
-            if (ret_va == opts.sentinel_va || (ret_va >= env_.image_lo() && ret_va < env_.image_hi())) {
-              if (!is_call && site_eff && !site_eff->symbol_name.empty()) {
-                apply_default_win32_abi_to_explicit_effect(env_.arch(), *site_eff);
-                apply_external_call(node_id, *site_eff, target, site_pc, call_next_va, /*is_call=*/false, st, meta,
-                                    known, constraints);
-                return;
-              }
-              const int ind_arity =
-                  (env_.arch() == Arch::X86)
-                      ? (site_eff ? site_eff->arity : -1)
-                      : ((site_eff && site_eff->arity >= 0) ? site_eff->arity : std::max<int>(4, opts.num_args));
-              apply_indirect_call(node_id, target_val, ind_arity, site_pc, call_next_va,
-                                  /*is_tail_sentinel=*/ret_va == opts.sentinel_va, site_eff ? &*site_eff : nullptr,
-                                  is_call, ret_meta, st, meta, known, constraints);
+          call_ret_va = env_.read_concrete_mem_u64(st, meta, *sp_opt, pb);
+        }
+        if (!call_ret_va && is_call && call_next_va != 0) {
+          call_ret_va = call_next_va;
+        }
+        if (call_ret_va) {
+          const VA ret_va = *call_ret_va;
+          const bool is_tail_sentinel = !is_call && ret_va == opts.sentinel_va;
+          const bool ret_in_image =
+              ret_va >= env_.image_lo() && ret_va < env_.image_hi() && env_.overlay().is_mapped(ret_va, 1);
+          if (is_tail_sentinel || ret_in_image) {
+            if (!is_call && site_eff && !site_eff->symbol_name.empty()) {
+              apply_default_win32_abi_to_explicit_effect(env_.arch(), *site_eff);
+              apply_external_call(node_id, *site_eff, target, site_pc, call_next_va, /*is_call=*/false, st, meta, known,
+                                  constraints);
               return;
             }
+            const int ind_arity =
+                (env_.arch() == Arch::X86)
+                    ? (site_eff ? site_eff->arity : -1)
+                    : ((site_eff && site_eff->arity >= 0) ? site_eff->arity : std::max<int>(4, opts.num_args));
+            apply_indirect_call(node_id, target_val, ind_arity, site_pc, call_next_va, is_tail_sentinel,
+                                site_eff ? &*site_eff : nullptr, is_call, ret_meta, st, meta, known, constraints);
+            return;
           }
         }
       }
@@ -956,6 +963,7 @@ void EvalWalk::pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call
 
   auto advance_sp = [&](uint32_t owner_node_id) {
     const bool was_stk = opts.fresh_stack && meta.reg_stack_ptr.contains(sp_off);
+    const bool was_stk_taint = opts.fresh_stack && meta.reg_stack_taint.contains(sp_off);
     const ValueId old_sp = read_reg_or_opaque(st, owner_node_id, sp_off, pb);
     erase_u32_range(meta.reg_stack_ptr, sp_off, pb);
     erase_iat_u32(meta.reg_iat_slot, sp_off, pb, pb);
@@ -974,7 +982,7 @@ void EvalWalk::pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call
       const ValueId new_sp =
           graph_.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), old_sp, graph_.constant(pb + extra_pop, pbits), pbits);
       st.write_reg(graph_, sp_off, pb, new_sp);
-      if (opts.fresh_stack && (was_stk || is_stack_derived_val(old_sp, false))) {
+      if (opts.fresh_stack && (was_stk || was_stk_taint || is_stack_derived_val(old_sp, false))) {
         stack_derived_values_.insert(new_sp);
         for (uint32_t i = 0; i < pb; ++i)
           meta.reg_stack_taint.insert(sp_off + i);
