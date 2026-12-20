@@ -3435,6 +3435,81 @@ TEST(EvalWalkTest, SymbolicStackStoreConditionalPreservesUnrelatedSlots) {
     }
     EXPECT_FALSE(saw_load_far);
   }
+
+  // 6. Branchless `imul` mux (`ext + bool * ((rsp - 0x10) - ext)`) and `-bool` bitmask mux
+  //    (`ext + (((rsp - 0x10) - ext) & (-bool))`) must pass `stack_base_ops_align16_safe` so
+  //    `facts.values` narrows the store to `{ext, rsp - 0x10}` and preserves unrelated `[rsp - 0xB0]`.
+  {
+    // mov dword ptr [rsp-0xB0], 0x31415926
+    // mov eax, ecx; and eax, 1               ; rax in {0, 1}
+    // lea r8, [rsp-0x10]                     ; stack_base + off
+    // mov r9, 0x140020000                    ; external target
+    // sub r8, r9                             ; (stack_base + off) - ext
+    // imul r8, rax                           ; bool * ((stack_base + off) - ext)
+    // add r8, r9                             ; bool ? (rsp - 0x10) : 0x140020000
+    // mov dword ptr [r8], 0x55
+    // mov eax, dword ptr [rsp-0xB0]          ; must fold to 0x31415926!
+    // ret
+    const std::vector<uint8_t> text = {
+        0xC7, 0x84, 0x24, 0x50, 0xFF, 0xFF, 0xFF, 0x26, 0x59, 0x41, 0x31,  // mov dword [rsp-0xB0], 0x31415926
+        0x89, 0xC8,                                                        // mov eax, ecx
+        0x83, 0xE0, 0x01,                                                  // and eax, 1
+        0x4C, 0x8D, 0x44, 0x24, 0xF0,                                      // lea r8, [rsp-0x10]
+        0x49, 0xB9, 0x00, 0x00, 0x02, 0x40, 0x01, 0x00, 0x00, 0x00,        // movabs r9, 0x140020000
+        0x4D, 0x29, 0xC8,                                                  // sub r8, r9
+        0x4C, 0x0F, 0xAF, 0xC0,                                            // imul r8, rax
+        0x4D, 0x01, 0xC8,                                                  // add r8, r9
+        0x41, 0xC7, 0x00, 0x55, 0x00, 0x00, 0x00,                          // mov dword [r8], 0x55
+        0x8B, 0x84, 0x24, 0x50, 0xFF, 0xFF, 0xFF,                          // mov eax, [rsp-0xB0]
+        0xC3,                                                              // ret
+    };
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.memory.symbolic_store_invalidates_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    auto rv = walk.graph().constant_of(entry.term.return_value);
+    ASSERT_TRUE(rv.has_value());
+    EXPECT_EQ(*rv, 0x31415926ULL);
+  }
+
+  {
+    // Same pattern with `-bool` bitmask mux (`neg rax; and r8, rax`) instead of `imul`.
+    const std::vector<uint8_t> text = {
+        0xC7, 0x84, 0x24, 0x50, 0xFF, 0xFF, 0xFF, 0x78, 0x56, 0x34, 0x12,  // mov dword [rsp-0xB0], 0x12345678
+        0x89, 0xC8,                                                        // mov eax, ecx
+        0x83, 0xE0, 0x01,                                                  // and eax, 1
+        0x48, 0xF7, 0xD8,                                                  // neg rax -> {0, -1}
+        0x4C, 0x8D, 0x44, 0x24, 0xF0,                                      // lea r8, [rsp-0x10]
+        0x49, 0xB9, 0x00, 0x00, 0x02, 0x40, 0x01, 0x00, 0x00, 0x00,        // movabs r9, 0x140020000
+        0x4D, 0x29, 0xC8,                                                  // sub r8, r9
+        0x49, 0x21, 0xC0,                                                  // and r8, rax
+        0x4D, 0x01, 0xC8,                                                  // add r8, r9
+        0x41, 0xC7, 0x00, 0x55, 0x00, 0x00, 0x00,                          // mov dword [r8], 0x55
+        0x8B, 0x84, 0x24, 0x50, 0xFF, 0xFF, 0xFF,                          // mov eax, [rsp-0xB0]
+        0xC3,                                                              // ret
+    };
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.memory.symbolic_store_invalidates_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    auto rv = walk.graph().constant_of(entry.term.return_value);
+    ASSERT_TRUE(rv.has_value());
+    EXPECT_EQ(*rv, 0x12345678ULL);
+  }
 }
 
 TEST(EvalWalkTest, HashCallStackSeparatesSharedHelperCallsUnderSymbolicRsp) {

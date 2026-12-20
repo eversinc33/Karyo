@@ -499,18 +499,89 @@ bool bound_stack_addr_ranges(const ValueGraph& g, ValueId v, ValueId stack_base_
   }
 }
 
+/// Returns true iff `v` is provably restricted to `{0, 1}` or `{0, 1, ~0}` (`{-1, 0, 1}`) at width `bits`,
+/// or when `only_zero_or_all_ones` is true, restricted to `{0, ~0}`.
+bool is_mux_factor(const ValueGraph& g, ValueFacts& facts, const ValueFacts::Constraints* path_ptr, ValueId v,
+                   unsigned bits, bool only_zero_or_all_ones) {
+  if (v == 0 || v >= g.size() || bits == 0 || bits > 64) return false;
+  const uint64_t full = mask_bits(~uint64_t{0}, bits);
+  auto val_ok = [&](uint64_t x) -> bool {
+    const uint64_t m = mask_bits(x, bits);
+    if (only_zero_or_all_ones) return m == 0 || m == full;
+    return m == 0 || m == 1 || m == full;
+  };
+  if (auto c = g.constant_of(v)) return val_ok(*c);
+
+  auto is_syntactic_bool01 = [&](ValueId x, auto& self, int d) -> bool {
+    if (d > 6 || x == 0 || x >= g.size()) return false;
+    const ValueGraph::Node& xn = g.node(x);
+    if (xn.bits == 1) return true;
+    if (xn.kind != ValueGraph::Kind::Op) return false;
+    if (xn.opcode == ValueGraph::kSelect) {
+      auto ca = g.constant_of(xn.a);
+      auto cb = g.constant_of(xn.b);
+      return ca && cb && (*ca == 0 || *ca == 1) && (*cb == 0 || *cb == 1);
+    }
+    const auto xopc = static_cast<ghidra::OpCode>(xn.opcode);
+    switch (xopc) {
+      case ghidra::CPUI_COPY:
+      case ghidra::CPUI_INT_ZEXT:
+        return self(xn.a, self, d + 1);
+      case ghidra::CPUI_INT_AND: {
+        auto ca = g.constant_of(xn.a);
+        auto cb = g.constant_of(xn.b);
+        return (ca && *ca <= 1) || (cb && *cb <= 1);
+      }
+      case ghidra::CPUI_INT_EQUAL:
+      case ghidra::CPUI_INT_NOTEQUAL:
+      case ghidra::CPUI_INT_LESS:
+      case ghidra::CPUI_INT_SLESS:
+      case ghidra::CPUI_INT_LESSEQUAL:
+      case ghidra::CPUI_INT_SLESSEQUAL:
+      case ghidra::CPUI_BOOL_NEGATE:
+      case ghidra::CPUI_BOOL_AND:
+      case ghidra::CPUI_BOOL_OR:
+      case ghidra::CPUI_BOOL_XOR:
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  if (!only_zero_or_all_ones && is_syntactic_bool01(v, is_syntactic_bool01, 0)) {
+    return true;
+  }
+  const ValueGraph::Node& vn = g.node(v);
+  if (vn.kind == ValueGraph::Kind::Op) {
+    const auto vopc = static_cast<ghidra::OpCode>(vn.opcode);
+    if (vopc == ghidra::CPUI_INT_2COMP && is_syntactic_bool01(vn.a, is_syntactic_bool01, 0)) {
+      return true;
+    }
+    if (vopc == ghidra::CPUI_INT_SEXT && g.bits(vn.a) == 1) {
+      return true;
+    }
+  }
+  if (auto vals = facts.values(v, only_zero_or_all_ones ? 2 : 3, path_ptr); vals && !vals->empty()) {
+    for (uint64_t x : *vals) {
+      if (!val_ok(x)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 /// Returns true iff every operation in `root` that depends on `stack_base_val` is invariant under
 /// substituting an arbitrary `Align(16)` runtime `%karyo_cstack` base address.
-bool stack_base_ops_align16_safe(const ValueGraph& g, ValueId root, ValueId stack_base_val, VA stack_base,
-                                 unsigned ptr_bits) {
+bool stack_base_ops_align16_safe(const ValueGraph& g, ValueFacts& facts, const ValueFacts::Constraints* path_ptr,
+                                 ValueId root, ValueId stack_base_val, VA stack_base, unsigned ptr_bits) {
   if (stack_base_val == 0 || root == 0 || root >= g.size()) return true;
   std::unordered_map<ValueId, bool> deps;
-  int budget = 128;
+  int budget = 512;
   auto visit = [&](ValueId v, auto& self, int depth) -> std::optional<bool> {
     if (v == 0 || v >= g.size()) return false;
     if (v == stack_base_val) return true;
     if (auto it = deps.find(v); it != deps.end()) return it->second;
-    if (depth > 16 || --budget <= 0) return std::nullopt;
+    if (depth > 32 || --budget <= 0) return std::nullopt;
     const ValueGraph::Node& n = g.node(v);
     if (n.kind != ValueGraph::Kind::Op) {
       deps[v] = false;
@@ -534,21 +605,36 @@ bool stack_base_ops_align16_safe(const ValueGraph& g, ValueId root, ValueId stac
       return false;
     }
     const auto opc = static_cast<ghidra::OpCode>(n.opcode);
-    if (opc == ghidra::CPUI_COPY || opc == ghidra::CPUI_INT_ADD || opc == ghidra::CPUI_INT_SUB) {
+    if (opc == ghidra::CPUI_COPY || opc == ghidra::CPUI_INT_ADD || opc == ghidra::CPUI_INT_SUB ||
+        opc == ghidra::CPUI_INT_2COMP) {
       deps[v] = true;
       return true;
     }
-    if (opc == ghidra::CPUI_INT_AND && (stack_base & 0x0FULL) == 0) {
+    if (opc == ghidra::CPUI_INT_MULT) {
+      const ValueId other_id = *da ? n.b : n.a;
+      const bool other_dep = *da ? *db : *da;
+      if (!other_dep && is_mux_factor(g, facts, path_ptr, other_id, n.bits, /*only_zero_or_all_ones=*/false)) {
+        deps[v] = true;
+        return true;
+      }
+    }
+    if (opc == ghidra::CPUI_INT_AND) {
       const ValueId mask_id = *da ? n.b : n.a;
       const bool other_dep = *da ? *db : *da;
       if (!other_dep) {
-        if (auto c = g.constant_of(mask_id)) {
-          const uint64_t full = mask_bits(~uint64_t{0}, ptr_bits);
-          const uint64_t low = full ^ mask_bits(*c, ptr_bits);
-          if (low <= 0x0FULL && (low & (low + 1u)) == 0) {
-            deps[v] = true;
-            return true;
+        if ((stack_base & 0x0FULL) == 0) {
+          if (auto c = g.constant_of(mask_id)) {
+            const uint64_t full = mask_bits(~uint64_t{0}, ptr_bits);
+            const uint64_t low = full ^ mask_bits(*c, ptr_bits);
+            if (low <= 0x0FULL && (low & (low + 1u)) == 0) {
+              deps[v] = true;
+              return true;
+            }
           }
+        }
+        if (is_mux_factor(g, facts, path_ptr, mask_id, n.bits, /*only_zero_or_all_ones=*/true)) {
+          deps[v] = true;
+          return true;
         }
       }
     }
@@ -1185,7 +1271,8 @@ void BlockEvaluator::invalidate_symbolic_store_mem(const EvalVal& addr, uint32_t
         std::unordered_map<ValueId, ValueId> kn_memo;
         exp_no_sb = ctx_.facts.with_known(exp_no_sb, ctx_.entry_known, kn_memo, path_ptr);
       }
-      if (stack_base_ops_align16_safe(ctx_.graph, exp_no_sb, ctx_.stack_base_val, stk_lo, ctx_.env.ptr_bits())) {
+      if (stack_base_ops_align16_safe(ctx_.graph, ctx_.facts, path_ptr, exp_no_sb, ctx_.stack_base_val, stk_lo,
+                                      ctx_.env.ptr_bits())) {
         ValueId exp_addr = exp_no_sb;
         if (ctx_.stack_base_val != 0) {
           std::map<ValueId, uint64_t> known_sb = ctx_.entry_known;
