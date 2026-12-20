@@ -421,6 +421,7 @@ class NativeConcolicReport:
     unknown_apis: Final[Tuple[UnknownApiDiagnostic, ...]]
     resolved_indirect: Final[Dict[int, List[int]]]
     walk_profile: Final[ConcolicWalkProfile]
+    dirty_blocks: Final[Tuple[str, ...]]
     session: Final[Optional[NativeSession]]
 
 

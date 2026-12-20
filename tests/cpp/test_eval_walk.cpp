@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <set>
 #include <vector>
 
 namespace {
@@ -5175,4 +5176,334 @@ TEST(EvalWalkTest, GuardedSequentialExternalCallsInLoopDoNotDuplicateBody) {
   EXPECT_EQ(api3_cnt, 1);
   EXPECT_EQ(walk.split_cap_hits(), 0u);
   EXPECT_EQ(walk.revisit_cap_hits(), 0u);
+}
+
+TEST(EvalWalkTest, ConcolicOptLevelMinimal) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA data_va = 0x140003000ULL;
+
+  // Function exercising arena read, dynamic local-stack access, observable external store,
+  // MBA expression `(rcx ^ rdx) + 2*(rcx & rdx)` in `rax`, and open indirect transfer `jmp r8`.
+  const std::vector<uint8_t> text = {
+      0x49, 0xBA, 0x08, 0x30, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,  // movabs r10, 0x140003008 (vmctx+8)
+      0x4D, 0x8B, 0x12,                                            // mov r10, [r10]
+      0x4C, 0x89, 0x54, 0x24, 0xE8,                                // mov [rsp - 0x18], r10
+      0x49, 0x89, 0xCB,                                            // mov r11, rcx
+      0x49, 0x83, 0xE3, 0x08,                                      // and r11, 8
+      0x4E, 0x8B, 0x5C, 0x1C, 0xE8,                                // mov r11, [rsp + r11 - 0x18]
+      0x49, 0xBA, 0x00, 0x32, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,  // movabs r10, 0x140003200
+      0x4D, 0x89, 0x1A,                                            // mov [r10], r11
+      0x48, 0x89, 0xC8,                                            // mov rax, rcx
+      0x48, 0x31, 0xD0,                                            // xor rax, rdx
+      0x49, 0x89, 0xCA,                                            // mov r10, rcx
+      0x49, 0x21, 0xD2,                                            // and r10, rdx
+      0x49, 0xD1, 0xE2,                                            // shl r10, 1
+      0x4C, 0x01, 0xD0,                                            // add rax, r10
+      0x41, 0xFF, 0xE0,                                            // jmp r8
+  };
+
+  WalkHarness h(build_pe64(text, {}));
+  ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+
+  auto make_base_opts = [&]() {
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.func_name = "minimal_opt_test";
+    opts.num_args = 3;
+    opts.memory.writable_image_unknown = true;
+    opts.memory.arenas.push_back(MemoryArenaSpec{"vmctx", data_va, 0x100});
+    opts.post_opt.level = ConcolicOptLevel::Minimal;
+    return opts;
+  };
+
+  // A: `Minimal` with `keep_site_bundles = true` and a custom pipeline omitting `mba_simplify`:
+  //    - Promotes `%vmctx` arena and localizes stack accesses
+  //    - Preserves `!karyo.local_frame` and `"karyo.ret"` / `"karyo.rsp"` bundles
+  //    - Skips Round-1/Round-2 `mba_simplify` so `xor i64` remains intact
+  //    - Produces LLVM-verified IR
+  {
+    ConcolicOptions opts = make_base_opts();
+    opts.post_opt.keep_site_bundles = true;
+    opts.post_opt.pipeline = "cleanup_split_phis,function(early-cse,adce,simplifycfg)";
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string verr;
+    EXPECT_TRUE(rep.module->verify(&verr)) << verr;
+    EXPECT_NE(rep.module->module().getNamedMetadata(intrinsics::kMdLocalFrame), nullptr);
+
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("%vmctx"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("i64 5368721416"), std::string::npos) << "Arena address 0x140003008 was not promoted:\n" << ir;
+    EXPECT_NE(ir.find("\"karyo.ret\""), std::string::npos) << ir;
+    EXPECT_NE(ir.find("\"karyo.rsp\""), std::string::npos) << ir;
+    EXPECT_NE(ir.find("xor i64"), std::string::npos) << "Minimal unexpectedly ran mba_simplify:\n" << ir;
+  }
+
+  // B: `Minimal` with custom `pipeline` including `mba_simplify` simplifies the MBA expression
+  //    while keeping site bundles and `!karyo.local_frame`.
+  {
+    ConcolicOptions opts = make_base_opts();
+    opts.post_opt.keep_site_bundles = true;
+    opts.post_opt.pipeline =
+        "cleanup_split_phis,mba_simplify,function(early-cse,instcombine<max-iterations=4>,adce,simplifycfg)";
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string verr;
+    EXPECT_TRUE(rep.module->verify(&verr)) << verr;
+    EXPECT_NE(rep.module->module().getNamedMetadata(intrinsics::kMdLocalFrame), nullptr);
+
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("\"karyo.ret\""), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("xor i64"), std::string::npos) << "Custom pipeline mba_simplify did not fold MBA:\n" << ir;
+    EXPECT_NE(ir.find("add i64"), std::string::npos) << ir;
+  }
+
+  // C: `Minimal` with default pipeline and `keep_site_bundles = false` strips site bundles
+  //    and produces LLVM-verified IR.
+  {
+    ConcolicOptions opts = make_base_opts();
+    opts.post_opt.keep_site_bundles = false;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string verr;
+    EXPECT_TRUE(rep.module->verify(&verr)) << verr;
+    EXPECT_NE(rep.module->module().getNamedMetadata(intrinsics::kMdLocalFrame), nullptr);
+
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_EQ(ir.find("\"karyo.ret\""), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("\"karyo.rsp\""), std::string::npos) << ir;
+  }
+}
+
+TEST(EvalWalkTest, DirtyBlocksTracksExploreResumeAndNoOp) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA va_left = base + 0x20;
+  constexpr VA va_right = base + 0x40;
+  constexpr VA va_downstream = base + 0x80;
+  constexpr VA va_ext_left = base + 0x100;
+  constexpr VA va_ext_right = base + 0x120;
+
+  std::vector<uint8_t> text(0x180, 0xCC);
+  auto put_rel32 = [&](size_t off, VA dst) {
+    int32_t rel = static_cast<int32_t>(dst - (base + off + 4));
+    std::memcpy(text.data() + off, &rel, 4);
+  };
+
+  // Entry (+0x00): test ecx, ecx; jz va_right; jmp va_left
+  {
+    size_t p = 0;
+    text[p++] = 0x85;
+    text[p++] = 0xC9;  // test ecx, ecx
+    text[p++] = 0x0F;
+    text[p++] = 0x84;  // jz rel32
+    put_rel32(p, va_right);
+    p += 4;
+    text[p++] = 0xE9;  // jmp rel32
+    put_rel32(p, va_left);
+  }
+  // va_left (+0x20): sub rsp, 0x28; call va_ext_left; add rsp, 0x28; ret
+  {
+    size_t p = va_left - base;
+    const uint8_t pro[] = {0x48, 0x83, 0xEC, 0x28};
+    std::memcpy(text.data() + p, pro, sizeof(pro));
+    p += sizeof(pro);
+    text[p++] = 0xE8;
+    put_rel32(p, va_ext_left);
+    p += 4;
+    const uint8_t epi[] = {0x48, 0x83, 0xC4, 0x28, 0xC3};
+    std::memcpy(text.data() + p, epi, sizeof(epi));
+  }
+  // va_right (+0x40): movabs r10, 0x140003200; mov dword ptr [r10], 1; jmp rdx
+  // Includes an observable store so `bb_140001040` is non-empty and survives `simplifycfg`
+  // as the absorber of `va_downstream` after `resume()`, keeping `entry` untouched.
+  {
+    size_t p = va_right - base;
+    const uint8_t right_code[] = {
+        0x49, 0xBA, 0x00, 0x32, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,  // movabs r10, 0x140003200
+        0x41, 0xC7, 0x02, 0x01, 0x00, 0x00, 0x00,                    // mov dword ptr [r10], 1
+        0xFF, 0xE2,                                                  // jmp rdx
+    };
+    std::memcpy(text.data() + p, right_code, sizeof(right_code));
+  }
+  // va_downstream (+0x80): sub rsp, 0x28; call va_ext_right; add rsp, 0x28; ret
+  {
+    size_t p = va_downstream - base;
+    const uint8_t pro[] = {0x48, 0x83, 0xEC, 0x28};
+    std::memcpy(text.data() + p, pro, sizeof(pro));
+    p += sizeof(pro);
+    text[p++] = 0xE8;
+    put_rel32(p, va_ext_right);
+    p += 4;
+    const uint8_t epi[] = {0x48, 0x83, 0xC4, 0x28, 0xC3};
+    std::memcpy(text.data() + p, epi, sizeof(epi));
+  }
+
+  WalkHarness h(build_pe64(text, {}));
+  ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+
+  ConcolicOptions opts;
+  opts.entry_va = base;
+  opts.func_name = "dirty_blocks_fn";
+  opts.num_args = 2;
+  opts.post_opt.level = ConcolicOptLevel::Minimal;
+  CallEffect eff_left;
+  eff_left.symbol_name = "ext_left";
+  eff_left.arity = 1;
+  CallEffect eff_right;
+  eff_right.symbol_name = "ext_right";
+  eff_right.arity = 1;
+  opts.call_boundary.callee_effects[va_ext_left] = eff_left;
+  opts.call_boundary.callee_effects[va_ext_right] = eff_right;
+
+  auto collect_bb_names = [](const LiftedModule& lm, const std::string& fn_name) {
+    std::set<std::string> names;
+    const llvm::Function* fn = lm.module().getFunction(fn_name);
+    if (!fn) return names;
+    for (const llvm::BasicBlock& bb : *fn) {
+      if (!bb.getName().empty()) names.insert(bb.getName().str());
+    }
+    return names;
+  };
+
+  // 1. Initial `explore()` marks all surviving blocks in `dirty_blocks`.
+  ConcolicReport rep0 = explorer.explore(h.ov, opts);
+  ASSERT_NE(rep0.module, nullptr);
+  ASSERT_EQ(rep0.jump_indirect_sites.size(), 1u);
+  const uint64_t sid = rep0.jump_indirect_sites[0].site_id;
+  const std::set<std::string> bbs0 = collect_bb_names(*rep0.module, opts.func_name);
+  ASSERT_FALSE(bbs0.empty());
+  EXPECT_TRUE(bbs0.contains("bb_140001020"));
+  EXPECT_FALSE(rep0.dirty_blocks.empty());
+  EXPECT_TRUE(std::is_sorted(rep0.dirty_blocks.begin(), rep0.dirty_blocks.end()));
+  EXPECT_EQ(std::set<std::string>(rep0.dirty_blocks.begin(), rep0.dirty_blocks.end()), bbs0);
+
+  // 2. Pure no-op `resume()` returns an empty `dirty_blocks` list.
+  ConcolicReport rep1 = explorer.resume(h.ov, rep0.session, ConcolicResumeOptions{});
+  ASSERT_NE(rep1.module, nullptr);
+  EXPECT_TRUE(rep1.dirty_blocks.empty());
+
+  // 3. Expanding the downstream right branch marks the right branch (or its surviving post-simplifycfg
+  //    absorber) in `dirty_blocks`, without marking the unrelated settled left branch or `entry`.
+  ConcolicResumeOptions ropts;
+  ropts.site_targets[sid] = {va_downstream};
+  ConcolicReport rep2 = explorer.resume(h.ov, rep1.session, ropts);
+  ASSERT_NE(rep2.module, nullptr);
+  EXPECT_EQ(rep2.vm_exits, 2u);
+  EXPECT_TRUE(rep2.jump_indirect_sites.empty());
+  const std::set<std::string> bbs2 = collect_bb_names(*rep2.module, opts.func_name);
+  ASSERT_TRUE(bbs2.contains("bb_140001020"));
+  ASSERT_FALSE(rep2.dirty_blocks.empty());
+  EXPECT_TRUE(std::is_sorted(rep2.dirty_blocks.begin(), rep2.dirty_blocks.end()));
+  std::set<std::string> dirty2(rep2.dirty_blocks.begin(), rep2.dirty_blocks.end());
+  EXPECT_EQ(dirty2.size(), rep2.dirty_blocks.size());
+  for (const std::string& bn : dirty2) {
+    EXPECT_TRUE(bbs2.contains(bn)) << "Dirty block missing from output module: " << bn;
+  }
+  EXPECT_TRUE(dirty2.contains("bb_140001040") || dirty2.contains("bb_140001080"));
+  EXPECT_FALSE(dirty2.contains("bb_140001020")) << "Unrelated settled left branch should not be dirty";
+  EXPECT_FALSE(dirty2.contains("entry")) << "Unrelated entry block should not be dirty";
+
+  // 4. Straight-line multi-block function collapsed into a single `entry` block by `simplifycfg`
+  //    still records `"entry"` in `dirty_blocks`.
+  {
+    const std::vector<uint8_t> straight = {
+        0x90,                          // nop
+        0xEB, 0x00,                    // jmp +0 (second WalkNode)
+        0xB8, 0x05, 0x00, 0x00, 0x00,  // mov eax, 5
+        0xC3,                          // ret
+    };
+    WalkHarness h2(build_pe64(straight, {}));
+    ConcolicExplorer exp2(h2.img, h2.disasm, h2.sleigh);
+    ConcolicOptions sopts;
+    sopts.entry_va = base;
+    sopts.func_name = "single_entry_fn";
+    sopts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport srep = exp2.explore(h2.ov, sopts);
+    ASSERT_NE(srep.module, nullptr);
+    const llvm::Function* sfn = srep.module->module().getFunction(sopts.func_name);
+    ASSERT_NE(sfn, nullptr);
+    EXPECT_EQ(sfn->size(), 1u);
+    EXPECT_EQ(srep.dirty_blocks, std::vector<std::string>{"entry"});
+  }
+}
+
+TEST(EvalWalkTest, ResumeWithoutResumeModuleLazilyReliftsAfterZeroCopyReport) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA va_site = base + 0x40;
+  constexpr VA va_target = base + 0x100;
+
+  std::vector<uint8_t> text(0x140, 0xCC);
+  auto put_rel32 = [&](size_t off, VA dst) {
+    int32_t rel = static_cast<int32_t>(dst - (base + off + 4));
+    std::memcpy(text.data() + off, &rel, 4);
+  };
+
+  // Entry (+0x00): compute `r11 = (rcx + rcx) - (rcx << 1)` (stays symbolic in ValueGraph,
+  // folds to 0 in LLVM `instcombine`), add to `rsp` so `EvalWalk` loses concrete `RSP`,
+  // then jump across a block boundary to `va_site` so `first_rsp_lost_va` is recorded.
+  {
+    const std::vector<uint8_t> entry_code = {
+        0x49, 0x89, 0xCB,  // mov r11, rcx
+        0x49, 0x01, 0xCB,  // add r11, rcx
+        0x49, 0x89, 0xCA,  // mov r10, rcx
+        0x49, 0xD1, 0xE2,  // shl r10, 1
+        0x4D, 0x29, 0xD3,  // sub r11, r10
+        0x4C, 0x01, 0xDC,  // add rsp, r11
+    };
+    std::memcpy(text.data(), entry_code.data(), entry_code.size());
+    size_t p = entry_code.size();
+    text[p++] = 0xE9;  // jmp va_site
+    put_rel32(p, va_site);
+  }
+
+  // Site (+0x40): jmp r8 (open indirect jump site reached with symbolic `RSP`)
+  {
+    const std::vector<uint8_t> site_code = {0x41, 0xFF, 0xE0};
+    std::memcpy(text.data() + (va_site - base), site_code.data(), site_code.size());
+  }
+
+  // Target (+0x100): mov eax, 0x1234; ret (pops sentinel from `[RSP]` only if RSP was recovered!)
+  {
+    const std::vector<uint8_t> tgt_code = {
+        0xB8, 0x34, 0x12, 0x00, 0x00,  // mov eax, 0x1234
+        0xC3,                          // ret
+    };
+    std::memcpy(text.data() + (va_target - base), tgt_code.data(), tgt_code.size());
+  }
+
+  WalkHarness h(build_pe64(text, {}));
+  ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+
+  ConcolicOptions opts;
+  opts.entry_va = base;
+  opts.func_name = "lazy_relift_rsp_fn";
+  opts.num_args = 3;
+  opts.node_key.track_rsp_always = true;
+  opts.indirect.recover_rsp_on_resume = true;
+  opts.post_opt.level = ConcolicOptLevel::Minimal;
+
+  // Initial explore moves `last_raw_lift_->module` out into `rep0.module` (zero-copy handoff)
+  // while `EvalWalk` genuinely loses concrete `RSP` before reaching `va_site`.
+  ConcolicReport rep0 = explorer.explore(h.ov, opts);
+  ASSERT_NE(rep0.module, nullptr);
+  ASSERT_EQ(rep0.jump_indirect_sites.size(), 1u);
+  EXPECT_EQ(rep0.vm_exits, 0u);
+  EXPECT_NE(rep0.first_rsp_lost_va, 0u) << "RSP was not lost during explore(); test would pass vacuously";
+  EXPECT_EQ(rep0.jump_indirect_sites[0].rsp, 0u);
+  const uint64_t sid = rep0.jump_indirect_sites[0].site_id;
+
+  // Resume with `resume_module == nullptr`: must lazily re-lift raw module and recover `RSP`.
+  ConcolicResumeOptions ropts;
+  ropts.resume_module = nullptr;
+  ropts.site_targets[sid] = {va_target};
+  ConcolicReport rep1 = explorer.resume(h.ov, rep0.session, ropts);
+  ASSERT_NE(rep1.module, nullptr);
+  std::string verr;
+  EXPECT_TRUE(rep1.module->verify(&verr)) << verr;
+  EXPECT_EQ(rep1.vm_exits, 1u);
+  EXPECT_TRUE(rep1.jump_indirect_sites.empty());
+  EXPECT_NE(rep1.module->to_ir_string().find("ret i64 4660"), std::string::npos) << rep1.module->to_ir_string();
 }

@@ -9614,3 +9614,465 @@ entry:
     EXPECT_NE(out_ir.find("%v = load i64, ptr addrspace(1)"), std::string::npos) << out_ir;
   }
 }
+
+TEST(Phase2PassesTest, LocalizeStackFramePushesDownDynamicGepsToSelect) {
+  const std::string ir = R"(
+define i64 @pushdown_dyn_geps(i1 %c1, i1 %c2, i32 %x32, i64 %x64, i64 %y, i32 %b01) {
+entry:
+  %karyo_cstack = alloca [256 x i8], align 16
+
+  ; 1. Direct select + chained GEP: offsets (16, 32) and chained +8 -> (24, 40)
+  %s1 = select i1 %c1, i64 16, i64 32
+  %g1 = getelementptr i8, ptr %karyo_cstack, i64 %s1
+  %v1 = load i64, ptr %g1, align 8
+  %g1_chain = getelementptr i8, ptr %g1, i64 8
+  %v1c = load i64, ptr %g1_chain, align 8
+
+  ; 2. shl(zext i1) + sub: 128 - (zext %c2 << 3) -> (120, 128)
+  %z2 = zext i1 %c2 to i64
+  %sh2 = shl i64 %z2, 3
+  %off2 = sub i64 128, %sh2
+  %g2 = getelementptr i8, ptr %karyo_cstack, i64 %off2
+  %v2 = load i64, ptr %g2, align 8
+
+  ; 3. lshr i32 31 -> zext i64 -> mul 16 -> add 40 -> (56, 40) via icmp slt i32 %x32, 0
+  %ls32 = lshr i32 %x32, 31
+  %ls32_z = zext i32 %ls32 to i64
+  %ls32_m = mul i64 %ls32_z, 16
+  %off3 = add i64 %ls32_m, 40
+  %g3 = getelementptr i8, ptr %karyo_cstack, i64 %off3
+  %v3 = load i64, ptr %g3, align 8
+
+  ; 4. lshr i64 63 -> shl 3 -> add 80 -> (88, 80) via icmp slt i64 %x64, 0
+  %ls64 = lshr i64 %x64, 63
+  %ls64_s = shl i64 %ls64, 3
+  %off4 = add i64 %ls64_s, 80
+  %g4 = getelementptr i8, ptr %karyo_cstack, i64 %off4
+  %v4 = load i64, ptr %g4, align 8
+
+  ; 5. and %y, 1 -> mul 8 -> and 24 -> add 16 -> (24, 16) via plain trunc i64 %y to i1
+  %lo1 = and i64 %y, 1
+  %lo_m = mul i64 %lo1, 8
+  %lo_mask = and i64 %lo_m, 24
+  %off5 = add i64 %lo_mask, 16
+  %g5 = getelementptr i8, ptr %karyo_cstack, i64 %off5
+  %v5 = load i64, ptr %g5, align 8
+
+  ; 6. UB-guarded dominating trunc nuw i32 %b01 to i1 (branched on in entry, strictly dominating %cont)
+  %tr_dom = trunc nuw i32 %b01 to i1
+  br i1 %tr_dom, label %t_arm, label %f_arm
+
+t_arm:
+  br label %cont
+
+f_arm:
+  br label %cont
+
+cont:
+  %sh6 = shl i32 %b01, 3
+  %z6 = zext i32 %sh6 to i64
+  %g6 = getelementptr i8, ptr %karyo_cstack, i64 %z6
+  %v6 = load i64, ptr %g6, align 8
+
+  %a0 = add i64 %v1, %v1c
+  %a1 = add i64 %a0, %v2
+  %a2 = add i64 %a1, %v3
+  %a3 = add i64 %a2, %v4
+  %a4 = add i64 %a3, %v5
+  %a5 = add i64 %a4, %v6
+  %tr_ext = zext i1 %tr_dom to i64
+  %res = add i64 %a5, %tr_ext
+  ret i64 %res
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 5368709120, i64 5368717312, i64 5368717056, i64 5368717312, !"karyo_cstack"}
+)";
+  auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm, nullptr);
+  const uint32_t changed = karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64);
+  EXPECT_GE(changed, 7u) << lm->to_ir_string();
+  std::string err;
+  ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+
+  const llvm::Function* fn = lm->module().getFunction("pushdown_dyn_geps");
+  ASSERT_NE(fn, nullptr);
+  const std::string out_ir = lm->to_ir_string();
+
+  unsigned load_count = 0;
+  bool saw_slt32 = false;
+  bool saw_slt64 = false;
+  bool saw_plain_trunc_y = false;
+  for (const auto& BB : *fn) {
+    for (const auto& I : BB) {
+      if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        ++load_count;
+        const auto* sel = llvm::dyn_cast<llvm::SelectInst>(ld->getPointerOperand());
+        ASSERT_NE(sel, nullptr) << out_ir;
+        const auto* gt = llvm::dyn_cast<llvm::GetElementPtrInst>(sel->getTrueValue());
+        const auto* gf = llvm::dyn_cast<llvm::GetElementPtrInst>(sel->getFalseValue());
+        ASSERT_NE(gt, nullptr) << out_ir;
+        ASSERT_NE(gf, nullptr) << out_ir;
+        EXPECT_TRUE(gt->isInBounds()) << out_ir;
+        EXPECT_TRUE(gf->isInBounds()) << out_ir;
+        EXPECT_TRUE(llvm::isa<llvm::ConstantInt>(gt->getOperand(1))) << out_ir;
+        EXPECT_TRUE(llvm::isa<llvm::ConstantInt>(gf->getOperand(1))) << out_ir;
+      } else if (const auto* ic = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+        if (ic->getPredicate() == llvm::ICmpInst::ICMP_SLT) {
+          if (ic->getOperand(0) == fn->getArg(2)) saw_slt32 = true;
+          if (ic->getOperand(0) == fn->getArg(3)) saw_slt64 = true;
+        }
+      } else if (const auto* tr = llvm::dyn_cast<llvm::TruncInst>(&I)) {
+        if (tr->getOperand(0) == fn->getArg(4) && tr->getType()->isIntegerTy(1)) {
+          EXPECT_FALSE(tr->hasNoUnsignedWrap()) << out_ir;
+          EXPECT_FALSE(tr->hasNoSignedWrap()) << out_ir;
+          saw_plain_trunc_y = true;
+        }
+      }
+    }
+  }
+  EXPECT_EQ(load_count, 7u) << out_ir;
+  EXPECT_TRUE(saw_slt32) << out_ir;
+  EXPECT_TRUE(saw_slt64) << out_ir;
+  EXPECT_TRUE(saw_plain_trunc_y) << out_ir;
+}
+
+TEST(Phase2PassesTest, LocalizeStackFrameRewritesGuardedStackVaSelectsAndArithmeticMux) {
+  const std::string ir = R"(
+define i64 @guarded_stack_va_and_mux(i1 %c1, i1 %c2, i1 %c3, i64 %m1, i64 %m2, i64 %val) {
+entry:
+  %karyo_cstack = alloca [256 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+
+  ; (A1) Literal stack-VA select on addrspace(1) store + load (offsets 16 vs 32)
+  %sel_lit = select i1 %c1, i64 5368717072, i64 5368717088
+  %p_a1 = inttoptr i64 %sel_lit to ptr addrspace(1)
+  store i64 %val, ptr addrspace(1) %p_a1, align 8
+  %v_a1 = load i64, ptr addrspace(1) %p_a1, align 8
+
+  ; (A2) add (select LIT_1, LIT_2), 8 on addrspace(0) (offsets 32 vs 48)
+  %sel_off = select i1 %c2, i64 5368717080, i64 5368717096
+  %sel_add = add i64 %sel_off, 8
+  %p_a2 = inttoptr i64 %sel_add to ptr
+  %v_a2 = load i64, ptr %p_a2, align 8
+
+  ; (A3) Mixed base+64 vs literal VA (offset 80) on addrspace(1)
+  %b64 = add i64 %base, 64
+  %sel_mix = select i1 %c1, i64 %b64, i64 5368717136
+  %p_a3 = inttoptr i64 %sel_mix to ptr addrspace(1)
+  store i64 777, ptr addrspace(1) %p_a3, align 8
+  %v_a3 = load i64, ptr addrspace(1) %p_a3, align 8
+
+  ; (B1) Arithmetic-mux on addrspace(1): add (mul (zext %c3), (%base - 5368717088)), 5368717120
+  ;      bool==1 -> base + 32; bool==0 -> LIT 5368717120 (offset 64)
+  %b3 = zext i1 %c3 to i64
+  %d1 = add i64 %base, -5368717088
+  %mul1 = mul i64 %b3, %d1
+  %mux1 = add i64 %mul1, 5368717120
+  %p_b1 = inttoptr i64 %mux1 to ptr addrspace(1)
+  store i64 %val, ptr addrspace(1) %p_b1, align 8
+  %v_b1 = load i64, ptr addrspace(1) %p_b1, align 8
+
+  ; (B2) Arithmetic-mux on addrspace(0) with or(and(..., 1), lshr(..., 63)) bool01
+  ;      bool==1 -> base + 16; bool==0 -> LIT 5368717136 (offset 80)
+  %mb1 = and i64 %m1, 1
+  %mb2 = lshr i64 %m2, 63
+  %b_or = or i64 %mb1, %mb2
+  %d2 = add i64 %base, -5368717120
+  %mul2 = mul i64 %b_or, %d2
+  %mux2 = add i64 %mul2, 5368717136
+  %p_b2 = inttoptr i64 %mux2 to ptr
+  %v_b2 = load i64, ptr %p_b2, align 8
+
+  %s0 = add i64 %v_a1, %v_a2
+  %s1 = add i64 %s0, %v_a3
+  %s2 = add i64 %s1, %v_b1
+  %s3 = add i64 %s2, %v_b2
+  ret i64 %s3
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 5368709120, i64 5368717312, i64 5368717056, i64 5368717312, !"karyo_cstack"}
+)";
+  auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm, nullptr);
+  const uint32_t changed = karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64);
+  EXPECT_GE(changed, 8u) << lm->to_ir_string();
+  std::string err;
+  ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+
+  const llvm::Function* fn = lm->module().getFunction("guarded_stack_va_and_mux");
+  ASSERT_NE(fn, nullptr);
+  const std::string out_ir = lm->to_ir_string();
+
+  unsigned select_mem_ops = 0;
+  for (const auto& BB : *fn) {
+    for (const auto& I : BB) {
+      EXPECT_FALSE(llvm::isa<llvm::IntToPtrInst>(&I)) << out_ir;
+      if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        EXPECT_EQ(ld->getPointerAddressSpace(), 0u) << out_ir;
+        EXPECT_TRUE(llvm::isa<llvm::SelectInst>(ld->getPointerOperand())) << out_ir;
+        ++select_mem_ops;
+      } else if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        EXPECT_EQ(st->getPointerAddressSpace(), 0u) << out_ir;
+        EXPECT_TRUE(llvm::isa<llvm::SelectInst>(st->getPointerOperand())) << out_ir;
+        ++select_mem_ops;
+      }
+    }
+  }
+  EXPECT_EQ(select_mem_ops, 8u) << out_ir;
+}
+
+TEST(Phase2PassesTest, LocalizeStackFrameReanchorsNonMemoryIntToPtrAndFoldsAlign16) {
+  const std::string ir = R"(
+declare void @ext_sink(ptr)
+
+define i64 @non_mem_reanchor_and_align16(i1 %c) {
+entry:
+  %karyo_cstack = alloca [256 x i8], align 8
+  %base = ptrtoint ptr %karyo_cstack to i64
+
+  ; 1. Non-memory inttoptr passed as call argument
+  %a1 = add i64 %base, 40
+  %p1 = inttoptr i64 %a1 to ptr
+  call void @ext_sink(ptr %p1)
+
+  ; 2. and (base + 88), -16 -> folds to add %base, 80, feeding both call arg and integer sub
+  %a2 = add i64 %base, 88
+  %al = and i64 %a2, -16
+  %p2 = inttoptr i64 %al to ptr
+  call void @ext_sink(ptr %p2)
+
+  ; 3. Non-memory 2-valued offset inttoptr passed to call -> GEP -> select ptr
+  %z = zext i1 %c to i64
+  %sh = shl i64 %z, 3
+  %a3 = add i64 %base, %sh
+  %p3 = inttoptr i64 %a3 to ptr
+  call void @ext_sink(ptr %p3)
+
+  %diff = sub i64 %al, %base
+  ret i64 %diff
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 5368709120, i64 5368717312, i64 0, i64 0, !""}
+)";
+  auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm, nullptr);
+  const uint32_t changed = karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64);
+  EXPECT_GE(changed, 6u) << lm->to_ir_string();
+  std::string err;
+  ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+
+  const llvm::Function* fn = lm->module().getFunction("non_mem_reanchor_and_align16");
+  ASSERT_NE(fn, nullptr);
+  const std::string out_ir = lm->to_ir_string();
+
+  EXPECT_EQ(out_ir.find("inttoptr"), std::string::npos) << out_ir;
+  EXPECT_EQ(out_ir.find("and i64"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("add i64 %base, 80"), std::string::npos) << out_ir;
+
+  std::vector<const llvm::Value*> call_args;
+  for (const auto& BB : *fn) {
+    for (const auto& I : BB) {
+      if (const auto* ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
+        ASSERT_EQ(ci->arg_size(), 1u);
+        call_args.push_back(ci->getArgOperand(0));
+      }
+    }
+  }
+  ASSERT_EQ(call_args.size(), 3u) << out_ir;
+  EXPECT_TRUE(llvm::isa<llvm::GetElementPtrInst>(call_args[0])) << out_ir;
+  EXPECT_TRUE(llvm::isa<llvm::GetElementPtrInst>(call_args[1])) << out_ir;
+  EXPECT_TRUE(llvm::isa<llvm::SelectInst>(call_args[2])) << out_ir;
+}
+
+TEST(Phase2PassesTest, LocalizeStackFrameSoundnessGuardsAndX86Wrap) {
+  // 1. Mixed cstack vs external pointer select, base + (RDATA_VA - base) cancellation,
+  //    out-of-frame offsets, and non-dominating trunc nuw must ALL remain untouched.
+  {
+    const std::string ir = R"(
+declare void @ext_use(ptr)
+
+define i64 @soundness_negative_cases(i1 %c, i64 %ext_addr, i32 %x_sib, i32 %x_after) {
+entry:
+  %karyo_cstack = alloca [256 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+
+  ; (a) Mixed provenance select: cstack vs external arg, and in-frame VA vs external VA
+  %b16 = add i64 %base, 16
+  %mix1 = select i1 %c, i64 %b16, i64 %ext_addr
+  %p_mix1 = inttoptr i64 %mix1 to ptr addrspace(1)
+  %v_mix1 = load i64, ptr addrspace(1) %p_mix1, align 8
+  %p_mix1_as0 = inttoptr i64 %mix1 to ptr
+  call void @ext_use(ptr %p_mix1_as0)
+
+  %mix2 = select i1 %c, i64 5368717072, i64 5368750080
+  %p_mix2 = inttoptr i64 %mix2 to ptr addrspace(1)
+  %v_mix2 = load i64, ptr addrspace(1) %p_mix2, align 8
+
+  ; (b) Base cancellation: base + (RDATA_VA - base) accesses external .rdata
+  %cancel = sub i64 5368750080, %base
+  %dyn_cancel = select i1 %c, i64 %cancel, i64 0
+  %cancel_addr = add i64 %base, %dyn_cancel
+  %p_cancel = inttoptr i64 %cancel_addr to ptr addrspace(1)
+  %v_cancel = load i64, ptr addrspace(1) %p_cancel, align 8
+
+  ; (c) Out-of-frame dynamic GEPs (256 >= 256, and negative -4) and out-of-frame mux (off_if_1 = 300)
+  %s_oob = select i1 %c, i64 16, i64 256
+  %g_oob = getelementptr i8, ptr %karyo_cstack, i64 %s_oob
+  %v_oob = load i64, ptr %g_oob, align 8
+
+  %cz = zext i1 %c to i64
+  %csh = shl i64 %cz, 3
+  %neg_off = sub i64 4, %csh
+  %g_neg = getelementptr i8, ptr %karyo_cstack, i64 %neg_off
+  %v_neg = load i64, ptr %g_neg, align 8
+
+  %d_oob = add i64 %base, -5368716820
+  %m_oob = mul i64 %cz, %d_oob
+  %mux_oob = add i64 %m_oob, 5368717120
+  %p_mux_oob = inttoptr i64 %mux_oob to ptr addrspace(1)
+  %v_mux_oob = load i64, ptr addrspace(1) %p_mux_oob, align 8
+
+  ; (d) Same-block post-use trunc nuw and bare (non-UB-guarded) dominating trunc nuw must NOT rewrite
+  %sh_after = shl i32 %x_after, 3
+  %z_after = zext i32 %sh_after to i64
+  %g_after = getelementptr i8, ptr %karyo_cstack, i64 %z_after
+  %v_after = load i64, ptr %g_after, align 8
+  %tr_after = trunc nuw i32 %x_after to i1
+  %ta_ext = zext i1 %tr_after to i64
+
+  %tr_bare = trunc nuw i64 %ext_addr to i1
+  %sh_bare = shl i64 %ext_addr, 3
+  %g_bare = getelementptr i8, ptr %karyo_cstack, i64 %sh_bare
+  %v_bare = load i64, ptr %g_bare, align 8
+  %d_bare = add i64 %base, -5368717088
+  %m_bare = mul i64 %ext_addr, %d_bare
+  %mux_bare = add i64 %m_bare, 5368717120
+  %p_mux_bare = inttoptr i64 %mux_bare to ptr addrspace(1)
+  %v_mux_bare = load i64, ptr addrspace(1) %p_mux_bare, align 8
+  %tb_ext = zext i1 %tr_bare to i64
+
+  ; (e) Pre-existing dead GEP must not be mutated/erased when returning 0 changes
+  %dead_gep = getelementptr i8, ptr %karyo_cstack, i64 %s_oob
+
+  br i1 %c, label %left, label %right
+
+left:
+  ; Sibling-branch trunc nuw does NOT dominate %right
+  %tr_sib = trunc nuw i32 %x_sib to i1
+  br i1 %tr_sib, label %left_end, label %left_end
+
+left_end:
+  %ts_ext = zext i1 %tr_sib to i64
+  ret i64 %ts_ext
+
+right:
+  %sh_sib = shl i32 %x_sib, 3
+  %z_sib = zext i32 %sh_sib to i64
+  %g_sib = getelementptr i8, ptr %karyo_cstack, i64 %z_sib
+  %v_sib = load i64, ptr %g_sib, align 8
+  %r0 = add i64 %v_mix1, %v_mix2
+  %r1 = add i64 %r0, %v_cancel
+  %r2 = add i64 %r1, %v_oob
+  %r3 = add i64 %r2, %v_neg
+  %r4 = add i64 %r3, %v_mux_oob
+  %r5 = add i64 %r4, %v_after
+  %r6 = add i64 %r5, %v_sib
+  %r7 = add i64 %r6, %ta_ext
+  %r8 = add i64 %r7, %v_bare
+  %r9 = add i64 %r8, %v_mux_bare
+  %r10 = add i64 %r9, %tb_ext
+  ret i64 %r10
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 5368709120, i64 5368717312, i64 5368717056, i64 5368717312, !"karyo_cstack"}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    const uint32_t changed = karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64);
+    EXPECT_EQ(changed, 0u) << lm->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out_ir = lm->to_ir_string();
+    EXPECT_NE(out_ir.find("load i64, ptr addrspace(1) %p_mix1"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("load i64, ptr addrspace(1) %p_mix2"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("load i64, ptr addrspace(1) %p_cancel"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("load i64, ptr addrspace(1) %p_mux_oob"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("load i64, ptr addrspace(1) %p_mux_bare"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("load i64, ptr %g_oob"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("load i64, ptr %g_neg"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("load i64, ptr %g_after"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("load i64, ptr %g_bare"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("load i64, ptr %g_sib"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("%dead_gep = getelementptr"), std::string::npos) << out_ir;
+  }
+
+  // 2. 32-bit x86 (`Arch::X86`) pointer-width wrap for dynamic GEP, arithmetic-mux, and align-16 fold.
+  {
+    const std::string ir = R"(
+target datalayout = "e-m:x-p:32:32-p1:32:32-i64:64-f80:32-n8:16:32-a:0:32-S32"
+target triple = "i386-pc-windows-msvc"
+
+declare void @ext_sink32(ptr)
+
+define i32 @x86_32_wrap_localize(i1 %c, i32 %val) {
+entry:
+  %karyo_cstack = alloca [256 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i32
+
+  ; (a) 32-bit wrap back into frame: (-8 + 16) mod 2^32 = 8, (0 + 16) = 16 -> pushed to select ptr
+  %s_ok = select i1 %c, i32 -8, i32 0
+  %idx_ok = add i32 %s_ok, 16
+  %g_ok = getelementptr i8, ptr %karyo_cstack, i32 %idx_ok
+  %v_ok = load i32, ptr %g_ok, align 4
+
+  ; (b) 32-bit wrap out of frame: (-8 + 4) mod 2^32 = 0xFFFFFFFC >= 256 -> must stay dynamic GEP
+  %s_bad = select i1 %c, i32 -8, i32 0
+  %idx_bad = add i32 %s_bad, 4
+  %g_bad = getelementptr i8, ptr %karyo_cstack, i32 %idx_bad
+  %v_bad = load i32, ptr %g_bad, align 4
+
+  ; (c) 32-bit arithmetic-mux: LIT = 1699904 (0x19F040, off_if_0 = 64), C1 = -1699872 (0xFFE60FE0),
+  ;     (C1 + LIT) mod 2^32 = 32 (off_if_1 = 32)
+  %b32 = zext i1 %c to i32
+  %d32 = add i32 %base, -1699872
+  %m32 = mul i32 %b32, %d32
+  %mux32 = add i32 %m32, 1699904
+  %p_mux32 = inttoptr i32 %mux32 to ptr addrspace(1)
+  store i32 %val, ptr addrspace(1) %p_mux32, align 4
+  %v_mux32 = load i32, ptr addrspace(1) %p_mux32, align 4
+
+  ; (d) 32-bit align-16 fold + non-memory inttoptr reanchor
+  %a88 = add i32 %base, 88
+  %al80 = and i32 %a88, -16
+  %p80 = inttoptr i32 %al80 to ptr
+  call void @ext_sink32(ptr %p80)
+
+  %r0 = add i32 %v_ok, %v_bad
+  %r1 = add i32 %r0, %v_mux32
+  ret i32 %r1
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 1695744, i64 1700096, i64 1699840, i64 1700096, !"karyo_cstack"}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(lm, nullptr);
+    const uint32_t changed = karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86);
+    EXPECT_GE(changed, 5u) << lm->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+
+    const std::string out_ir = lm->to_ir_string();
+    EXPECT_EQ(out_ir.find("ptr addrspace(1)"), std::string::npos) << out_ir;
+    EXPECT_EQ(out_ir.find("inttoptr"), std::string::npos) << out_ir;
+    EXPECT_EQ(out_ir.find("and i32"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("load i32, ptr %g_bad"), std::string::npos) << out_ir;
+    EXPECT_EQ(out_ir.find("load i32, ptr %g_ok"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("getelementptr inbounds i8, ptr %karyo_cstack, i32 32"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("getelementptr inbounds i8, ptr %karyo_cstack, i32 64"), std::string::npos) << out_ir;
+  }
+}

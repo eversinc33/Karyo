@@ -197,7 +197,7 @@ class ConcolicIndirectSpec:
 
 @dataclass
 class ConcolicPostOptSpec:
-    level: str = "full"  # "full" | "regs_only" | "none"
+    level: str = "full"  # "full" | "minimal" | "regs_only" | "none"
     pipeline: str = ""
     run_cobra_mba: bool = False
     fold_luts_before_gvn: bool = False
@@ -253,9 +253,9 @@ class ConcolicConfig:
             raise ValueError(
                 f"ConcolicMemorySpec.writable_image must be 'file' or 'unknown', got {self.memory.writable_image!r}"
             )
-        if self.post_opt.level not in ("full", "regs_only", "none"):
+        if self.post_opt.level not in ("full", "minimal", "regs_only", "none"):
             raise ValueError(
-                f"ConcolicPostOptSpec.level must be 'full', 'regs_only', or 'none', got {self.post_opt.level!r}"
+                f"ConcolicPostOptSpec.level must be 'full', 'minimal', 'regs_only', or 'none', got {self.post_opt.level!r}"
             )
 
         def _norm_effect(v: Any) -> Dict[str, Any]:
@@ -439,6 +439,7 @@ class ConcolicResult:
     unknown_apis: Tuple[UnknownApiDiagnostic, ...] = ()
     resolved_indirect: Dict[int, list[int]] = field(default_factory=dict)
     walk_profile: Optional[ConcolicWalkProfile] = None
+    dirty_blocks: Tuple[str, ...] = ()
     session: Optional[ConcolicSession] = field(default=None, repr=False, compare=False)
 
     def diagnose_sites(

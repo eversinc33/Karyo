@@ -2,12 +2,21 @@
 #include <gtest/gtest.h>
 
 #include <karyo/cobra_mba.hpp>
+#include <karyo/llvm_passes.hpp>
 #include <karyo/project.hpp>
 #include <karyo/smt_engine.hpp>
 
+#include <llvm/ADT/SmallString.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Support/raw_ostream.h>
 
+#include <cstdint>
 #include <filesystem>
+#include <sstream>
+#include <string>
 #include <vector>
 
 TEST(Phase5CoBRAMBATest, SimplifiesLinearSemilinearAndMixedProductExpressionsWithSmtProof) {
@@ -243,4 +252,610 @@ join:
     EXPECT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
     EXPECT_NE(opt->to_ir_string().find("ret i64 %"), std::string::npos);
   }
+}
+
+TEST(Phase5CobraMba, SplitCarryTwoLimbAdditionMba) {
+  auto check_folds_to_add = [](const std::string& ir_text, const char* label, bool expect_const_rhs,
+                               const std::string& expected_const_str = "", bool run_smt = true) {
+    SCOPED_TRACE(label);
+    auto orig = karyo::LiftedModule::from_ir(ir_text, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir_text, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+
+    const uint32_t changes = karyo::passes::simplify_mba(opt->module());
+    EXPECT_GT(changes, 0u) << opt->to_ir_string();
+
+    std::string verify_err;
+    llvm::raw_string_ostream os(verify_err);
+    EXPECT_FALSE(llvm::verifyModule(opt->module(), &os)) << verify_err << "\n" << opt->to_ir_string();
+
+    auto* f = opt->module().getFunction("f");
+    ASSERT_NE(f, nullptr);
+    auto* ret = llvm::dyn_cast<llvm::ReturnInst>(f->back().getTerminator());
+    ASSERT_NE(ret, nullptr);
+    auto* ret_v = ret->getReturnValue();
+    ASSERT_NE(ret_v, nullptr);
+
+    if (expect_const_rhs && expected_const_str == "0") {
+      EXPECT_EQ(ret_v, f->getArg(0)) << opt->to_ir_string();
+    } else {
+      auto* add = llvm::dyn_cast<llvm::BinaryOperator>(ret_v);
+      ASSERT_NE(add, nullptr) << opt->to_ir_string();
+      EXPECT_EQ(add->getOpcode(), llvm::Instruction::Add) << opt->to_ir_string();
+      EXPECT_FALSE(add->hasNoUnsignedWrap()) << opt->to_ir_string();
+      EXPECT_FALSE(add->hasNoSignedWrap()) << opt->to_ir_string();
+      if (expect_const_rhs) {
+        EXPECT_EQ(add->getOperand(0), f->getArg(0)) << opt->to_ir_string();
+        auto* ci = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1));
+        ASSERT_NE(ci, nullptr) << opt->to_ir_string();
+        llvm::SmallString<64> s;
+        ci->getValue().toStringUnsigned(s, 10);
+        EXPECT_EQ(std::string(s.str()), expected_const_str) << opt->to_ir_string();
+      } else {
+        llvm::Value* a0 = f->getArg(0);
+        llvm::Value* a1 = f->getArg(1);
+        EXPECT_TRUE((add->getOperand(0) == a0 && add->getOperand(1) == a1) ||
+                    (add->getOperand(0) == a1 && add->getOperand(1) == a0))
+            << opt->to_ir_string();
+      }
+    }
+
+    if (run_smt) {
+      karyo::EquivOptions eq_opts;
+      eq_opts.timeout_ms = 5000;
+      auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+      EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason << "\n" << opt->to_ir_string();
+      EXPECT_TRUE(eq.equivalent) << eq.reason << "\n" << opt->to_ir_string();
+    }
+  };
+
+  auto check_unchanged = [](const std::string& ir_text, const char* label) {
+    SCOPED_TRACE(label);
+    auto opt = karyo::LiftedModule::from_ir(ir_text, karyo::Arch::X86_64);
+    ASSERT_NE(opt, nullptr);
+    const std::string before = opt->to_ir_string();
+    const uint32_t changes = karyo::passes::simplify_mba(opt->module());
+    EXPECT_EQ(changes, 0u) << "Unexpected rewrite:\n" << opt->to_ir_string();
+    EXPECT_EQ(opt->to_ir_string(), before);
+  };
+
+  // --- Positive constant-C cases (various bitwidths, predicates, carry encodings, or/add roots) ---
+
+  // 1. i64, K=32, or disjoint, icmp ult %lo, C (verified via Bitwuzla SMT).
+  check_folds_to_add(R"(
+define i64 @f(i64 %x) {
+  %lo_add = add i64 %x, 12345678
+  %lo = and i64 %lo_add, 4294967295
+  %carry = icmp ult i64 %lo, 12345678
+  %c_hi = select i1 %carry, i64 4294967296, i64 0
+  %hi_add = add i64 %x, %c_hi
+  %hi = and i64 %hi_add, -4294967296
+  %res = or disjoint i64 %lo, %hi
+  ret i64 %res
+})",
+                     "i64_k32_or_disjoint_ult_C", true, "12345678");
+
+  // 1b. nuw/nsw on %lo_add is stripped on replacement (one-way poison refinement; skip strict SMT bi-equiv).
+  check_folds_to_add(R"(
+define i64 @f(i64 %x) {
+  %lo_add = add nuw nsw i64 %x, 12345678
+  %lo = and i64 %lo_add, 4294967295
+  %carry = icmp ult i64 %lo, 12345678
+  %c_hi = select i1 %carry, i64 4294967296, i64 0
+  %hi_add = add i64 %x, %c_hi
+  %hi = and i64 %hi_add, -4294967296
+  %res = or disjoint i64 %lo, %hi
+  ret i64 %res
+})",
+                     "i64_k32_strips_nuw_nsw", true, "12345678", /*run_smt=*/false);
+
+  // 2. i64, K=16, plain or, icmp ult %lo, (and %x, lo_mask).
+  check_folds_to_add(R"(
+define i64 @f(i64 %x) {
+  %lo_add = add i64 %x, 4219
+  %lo = and i64 %lo_add, 65535
+  %x_lo = and i64 %x, 65535
+  %carry = icmp ult i64 %lo, %x_lo
+  %c_hi = select i1 %carry, i64 65536, i64 0
+  %hi_add = add i64 %c_hi, %x
+  %hi = and i64 %hi_add, -65536
+  %res = or i64 %hi, %lo
+  ret i64 %res
+})",
+                     "i64_k16_or_ult_xlo", true, "4219");
+
+  // 3. i32, K=8, inverted select (icmp uge %lo, C, 0, pow_k), add root.
+  check_folds_to_add(R"(
+define i32 @f(i32 %x) {
+  %lo_add = add i32 %x, 173
+  %lo = and i32 %lo_add, 255
+  %no_carry = icmp uge i32 %lo, 173
+  %c_hi = select i1 %no_carry, i32 0, i32 256
+  %hi_add = add i32 %x, %c_hi
+  %hi = and i32 %hi_add, -256
+  %res = add i32 %lo, %hi
+  ret i32 %res
+})",
+                     "i32_k8_add_inverted_uge", true, "173");
+
+  // 4. i16, K=4, shl (zext i1 %carry), K, swapped icmp ugt (and %x, lo_mask), %lo.
+  check_folds_to_add(R"(
+define i16 @f(i16 %x) {
+  %lo_add = add i16 %x, 11
+  %lo = and i16 %lo_add, 15
+  %x_lo = and i16 15, %x
+  %carry = icmp ugt i16 %x_lo, %lo
+  %z = zext i1 %carry to i16
+  %c_hi = shl i16 %z, 4
+  %hi_add = add i16 %x, %c_hi
+  %hi = and i16 %hi_add, -16
+  %res = or i16 %lo, %hi
+  ret i16 %res
+})",
+                     "i16_k4_shl_zext_ugt", true, "11");
+
+  // 5. i32, K=12, mul (zext i1 %carry), pow_k.
+  check_folds_to_add(R"(
+define i32 @f(i32 %x) {
+  %lo_add = add i32 %x, 3001
+  %lo = and i32 %lo_add, 4095
+  %carry = icmp ugt i32 3001, %lo
+  %z = zext i1 %carry to i32
+  %c_hi = mul i32 %z, 4096
+  %hi_add = add i32 %x, %c_hi
+  %hi = and i32 %hi_add, -4096
+  %res = or i32 %lo, %hi
+  ret i32 %res
+})",
+                     "i32_k12_mul_zext", true, "3001");
+
+  // 6. i128, K=64 (verifies arbitrary APInt bitwidth > 64).
+  check_folds_to_add(R"(
+define i128 @f(i128 %x) {
+  %lo_add = add i128 %x, 1000000000000
+  %lo = and i128 %lo_add, 18446744073709551615
+  %carry = icmp ult i128 %lo, 1000000000000
+  %c_hi = select i1 %carry, i128 18446744073709551616, i128 0
+  %hi_add = add i128 %x, %c_hi
+  %hi = and i128 %hi_add, -18446744073709551616
+  %res = or i128 %lo, %hi
+  ret i128 %res
+})",
+                     "i128_k64", true, "1000000000000", /*run_smt=*/false);
+
+  // 7. Full-width constant C = C_hi | C_lo in Form 1 (both explicit C_hi term and select-folded C_hi).
+  //    C_hi = 0x00000002_00000000 (8589934592), C_lo = 777 -> C = 8589935369.
+  check_folds_to_add(R"(
+define i64 @f(i64 %x) {
+  %lo_add = add i64 %x, 777
+  %lo = and i64 %lo_add, 4294967295
+  %carry = icmp ult i64 %lo, 777
+  %c_hi = select i1 %carry, i64 4294967296, i64 0
+  %t = add i64 %x, 8589934592
+  %hi_sum = add i64 %t, %c_hi
+  %hi = and i64 %hi_sum, -4294967296
+  %res = or disjoint i64 %lo, %hi
+  ret i64 %res
+})",
+                     "i64_k32_full_const_form1", true, "8589935369");
+
+  check_folds_to_add(R"(
+define i64 @f(i64 %x) {
+  %lo_add = add i64 %x, 777
+  %lo = and i64 %lo_add, 4294967295
+  %carry = icmp ult i64 %lo, 777
+  %c_hi = select i1 %carry, i64 12884901888, i64 8589934592
+  %hi_sum = add i64 %x, %c_hi
+  %hi = and i64 %hi_sum, -4294967296
+  %res = or i64 %lo, %hi
+  ret i64 %res
+})",
+                     "i64_k32_full_const_select_folded", true, "8589935369");
+
+  // 8. Full-width constant C = C_hi | C_lo in Form 2 (shifted high limb).
+  check_folds_to_add(R"(
+define i64 @f(i64 %x) {
+  %lo_add = add i64 %x, 777
+  %lo = and i64 %lo_add, 4294967295
+  %carry = icmp ult i64 %lo, 777
+  %c1 = zext i1 %carry to i64
+  %xh = lshr i64 %x, 32
+  %h0 = add i64 %xh, 2
+  %h1 = add i64 %h0, %c1
+  %hi = shl i64 %h1, 32
+  %res = or disjoint i64 %lo, %hi
+  ret i64 %res
+})",
+                     "i64_k32_full_const_form2", true, "8589935369");
+
+  // --- General symbolic `add iW %x, %y` (Form 1 & Form 2) ---
+
+  // 9. Form 1 general symbolic: one masked (`and %x, hi_mask`) + one unmasked (`%y`) + carry, outer `and hi_mask`.
+  check_folds_to_add(R"(
+define i64 @f(i64 %x, i64 %y) {
+  %x_lo = and i64 %x, 4294967295
+  %y_lo = and i64 %y, 4294967295
+  %lo_add = add i64 %x_lo, %y_lo
+  %lo = and i64 %lo_add, 4294967295
+  %carry = icmp ult i64 %lo, %x_lo
+  %c_hi = select i1 %carry, i64 4294967296, i64 0
+  %x_hi = and i64 %x, -4294967296
+  %h0 = add i64 %x_hi, %y
+  %hi_sum = add i64 %h0, %c_hi
+  %hi = and i64 %hi_sum, -4294967296
+  %res = or disjoint i64 %lo, %hi
+  ret i64 %res
+})",
+                     "i64_k32_symbolic_form1_one_masked", false);
+
+  // 10. Form 1 general symbolic: both masked (`and %x, hi_mask`, `and %y, hi_mask`), NO outer `and hi_mask`.
+  check_folds_to_add(R"(
+define i64 @f(i64 %x, i64 %y) {
+  %lo_add = add i64 %x, %y
+  %lo = and i64 %lo_add, 65535
+  %y_lo = and i64 %y, 65535
+  %no_carry = icmp ule i64 %y_lo, %lo
+  %c_hi = select i1 %no_carry, i64 0, i64 65536
+  %x_hi = and i64 %x, -65536
+  %y_hi = and i64 %y, -65536
+  %h0 = add i64 %c_hi, %y_hi
+  %hi = add i64 %x_hi, %h0
+  %res = add i64 %lo, %hi
+  ret i64 %res
+})",
+                     "i64_k16_symbolic_form1_both_masked_no_outer_and", false);
+
+  // 11. Form 1 omitted-high-limb case with symbolic y whose high bits are provably zero (`and lo_mask`).
+  {
+    const char* ir = R"(
+define i64 @f(i64 %x, i64 %z) {
+  %y = and i64 %z, 65535
+  %lo_add = add i64 %x, %y
+  %lo = and i64 %lo_add, 65535
+  %carry = icmp ult i64 %lo, %y
+  %c_hi = select i1 %carry, i64 65536, i64 0
+  %hi_add = add i64 %x, %c_hi
+  %hi = and i64 %hi_add, -65536
+  %res = or i64 %lo, %hi
+  ret i64 %res
+})";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_GT(karyo::passes::simplify_mba(opt->module()), 0u);
+    std::string verify_err;
+    llvm::raw_string_ostream os(verify_err);
+    EXPECT_FALSE(llvm::verifyModule(opt->module(), &os)) << verify_err;
+    auto* f = opt->module().getFunction("f");
+    ASSERT_NE(f, nullptr);
+    auto* ret = llvm::dyn_cast<llvm::ReturnInst>(f->back().getTerminator());
+    ASSERT_NE(ret, nullptr);
+    auto* add = llvm::dyn_cast<llvm::BinaryOperator>(ret->getReturnValue());
+    ASSERT_NE(add, nullptr) << opt->to_ir_string();
+    EXPECT_EQ(add->getOpcode(), llvm::Instruction::Add);
+    EXPECT_FALSE(add->hasNoUnsignedWrap());
+    EXPECT_FALSE(add->hasNoSignedWrap());
+    auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt);
+    EXPECT_EQ(eq.status, karyo::EquivStatus::Proven) << eq.reason;
+    EXPECT_TRUE(eq.equivalent);
+  }
+
+  // 14. Boundary K=1 / K=W-1 (i2) and C=1 with instcombine-canonicalized `icmp eq %lo, 0` and negated carry.
+  check_folds_to_add(R"(
+define i2 @f(i2 %x) {
+  %lo_add = add i2 %x, 1
+  %lo = and i2 %lo_add, 1
+  %carry = icmp eq i2 %lo, 0
+  %c_hi = select i1 %carry, i2 2, i2 0
+  %hi_add = add i2 %x, %c_hi
+  %hi = and i2 %hi_add, 2
+  %res = or i2 %lo, %hi
+  ret i2 %res
+})",
+                     "i2_k1_eq_zero_c1", true, "1", /*run_smt=*/false);
+
+  check_folds_to_add(R"(
+define i32 @f(i32 %x) {
+  %lo_add = add i32 %x, 15
+  %lo = and i32 %lo_add, 255
+  %no_carry = icmp uge i32 %lo, 15
+  %carry = xor i1 %no_carry, true
+  %c_hi = select i1 %carry, i32 256, i32 0
+  %hi_add = add i32 %x, %c_hi
+  %hi = and i32 %hi_add, -256
+  %res = or i32 %lo, %hi
+  ret i32 %res
+})",
+                     "i32_k8_not_uge_carry", true, "15");
+
+  // 12. Form 2 general symbolic: shifted high-limb `ADD + ADC` with `lshr` + `zext` + `shl`.
+  check_folds_to_add(R"(
+define i64 @f(i64 %x, i64 %y) {
+  %lo_add = add i64 %x, %y
+  %lo = and i64 %lo_add, 4294967295
+  %x_lo = and i64 %x, 4294967295
+  %carry = icmp ult i64 %lo, %x_lo
+  %c1 = zext i1 %carry to i64
+  %xh = lshr i64 %x, 32
+  %yh = lshr i64 %y, 32
+  %h0 = add i64 %xh, %yh
+  %h1 = add i64 %h0, %c1
+  %hi = shl i64 %h1, 32
+  %res = or disjoint i64 %lo, %hi
+  ret i64 %res
+})",
+                     "i64_k32_symbolic_form2_lshr_shl", false);
+
+  // 13. Form 2 narrow `trunc`/`zext` 32+32 -> 64-bit `ADD + ADC` with inverted select.
+  check_folds_to_add(R"(
+define i64 @f(i64 %x, i64 %y) {
+  %x0 = trunc i64 %x to i32
+  %y0 = trunc i64 %y to i32
+  %lo32 = add i32 %x0, %y0
+  %lo = zext i32 %lo32 to i64
+  %no_carry = icmp uge i32 %lo32, %x0
+  %c32 = select i1 %no_carry, i32 0, i32 1
+  %xs = lshr i64 %x, 32
+  %ys = lshr i64 %y, 32
+  %x1 = trunc i64 %xs to i32
+  %y1 = trunc i64 %ys to i32
+  %h0 = add i32 %x1, %y1
+  %h1 = add i32 %h0, %c32
+  %h64 = zext i32 %h1 to i64
+  %hi = shl i64 %h64, 32
+  %res = or disjoint i64 %lo, %hi
+  ret i64 %res
+})",
+                     "i64_k32_symbolic_form2_narrow_trunc_zext", false);
+
+  // --- Exhaustive i8 (K=4) verification: all 256 x * all 16 C + SMT proof for symbolic Form 1 & Form 2 ---
+  for (uint32_t c = 0; c < 16; ++c) {
+    for (uint32_t x = 0; x < 256; ++x) {
+      const uint8_t lo = static_cast<uint8_t>((x + c) & 0x0Fu);
+      const uint8_t carry = (lo < c) ? 1u : 0u;
+      const uint8_t hi = static_cast<uint8_t>((x + (carry << 4)) & 0xF0u);
+      const uint8_t res = static_cast<uint8_t>(lo | hi);
+      ASSERT_EQ(res, static_cast<uint8_t>(x + c)) << "x=" << x << " c=" << c;
+    }
+
+    std::ostringstream ss;
+    ss << "define i8 @f(i8 %x) {\n"
+       << "  %lo_add = add i8 %x, " << c << "\n"
+       << "  %lo = and i8 %lo_add, 15\n"
+       << "  %carry = icmp ult i8 %lo, " << c << "\n"
+       << "  %c_hi = select i1 %carry, i8 16, i8 0\n"
+       << "  %hi_add = add i8 %x, %c_hi\n"
+       << "  %hi = and i8 %hi_add, -16\n"
+       << "  %res = or disjoint i8 %lo, %hi\n"
+       << "  ret i8 %res\n"
+       << "}\n";
+    check_folds_to_add(ss.str(), ("i8_k4_c_" + std::to_string(c)).c_str(), true, std::to_string(c),
+                       /*run_smt=*/(c == 0 || c == 1 || c == 7 || c == 15));
+  }
+
+  check_folds_to_add(R"(
+define i8 @f(i8 %x, i8 %y) {
+  %lo_add = add i8 %x, %y
+  %lo = and i8 %lo_add, 15
+  %x_lo = and i8 %x, 15
+  %carry = icmp ult i8 %lo, %x_lo
+  %c_hi = select i1 %carry, i8 16, i8 0
+  %x_hi = and i8 %x, -16
+  %h0 = add i8 %x_hi, %y
+  %hi_sum = add i8 %h0, %c_hi
+  %hi = and i8 %hi_sum, -16
+  %res = or i8 %lo, %hi
+  ret i8 %res
+})",
+                     "i8_k4_symbolic_form1_smt", false);
+
+  check_folds_to_add(R"(
+define i8 @f(i8 %x, i8 %y) {
+  %lo_add = add i8 %x, %y
+  %lo = and i8 %lo_add, 15
+  %x_lo = and i8 %x, 15
+  %carry = icmp ult i8 %lo, %x_lo
+  %c1 = zext i1 %carry to i8
+  %xh = lshr i8 %x, 4
+  %yh = lshr i8 %y, 4
+  %h0 = add i8 %xh, %yh
+  %h1 = add i8 %h0, %c1
+  %hi = shl i8 %h1, 4
+  %res = add i8 %lo, %hi
+  ret i8 %res
+})",
+                     "i8_k4_symbolic_form2_smt", false);
+
+  // --- Adversarial negative cases (MUST NOT simplify) ---
+
+  // N1. CRITICAL double-carry: BOTH %x and %y unmasked in %hi_sum -> would double-carry!
+  check_unchanged(R"(
+define i64 @f(i64 %x, i64 %y) {
+  %lo_add = add i64 %x, %y
+  %lo = and i64 %lo_add, 4294967295
+  %x_lo = and i64 %x, 4294967295
+  %carry = icmp ult i64 %lo, %x_lo
+  %z = zext i1 %carry to i64
+  %c_hi = shl i64 %z, 32
+  %xy = add i64 %x, %y
+  %hi_sum = add i64 %xy, %c_hi
+  %hi = and i64 %hi_sum, -4294967296
+  %res = or i64 %lo, %hi
+  ret i64 %res
+})",
+                  "neg_double_carry_both_unmasked");
+
+  // N2. Missing outer `and hi_mask` when one summand in Form 1 is unmasked (low K bits leak into %hi).
+  check_unchanged(R"(
+define i64 @f(i64 %x, i64 %y) {
+  %lo_add = add i64 %x, %y
+  %lo = and i64 %lo_add, 4294967295
+  %x_lo = and i64 %x, 4294967295
+  %carry = icmp ult i64 %lo, %x_lo
+  %c_hi = select i1 %carry, i64 4294967296, i64 0
+  %x_hi = and i64 %x, -4294967296
+  %h0 = add i64 %x_hi, %y
+  %hi = add i64 %h0, %c_hi
+  %res = or i64 %lo, %hi
+  ret i64 %res
+})",
+                  "neg_unmasked_form1_leaks_low_bits");
+
+  // N3. C >= pow_k.
+  check_unchanged(R"(
+define i64 @f(i64 %x) {
+  %lo_add = add i64 %x, 4294967301
+  %lo = and i64 %lo_add, 4294967295
+  %carry = icmp ult i64 %lo, 4294967301
+  %c_hi = select i1 %carry, i64 4294967296, i64 0
+  %hi_add = add i64 %x, %c_hi
+  %hi = and i64 %hi_add, -4294967296
+  %res = or i64 %lo, %hi
+  ret i64 %res
+})",
+                  "neg_C_ge_pow_k");
+
+  // N4. Signed icmp slt.
+  check_unchanged(R"(
+define i32 @f(i32 %x) {
+  %lo_add = add i32 %x, 100
+  %lo = and i32 %lo_add, 255
+  %carry = icmp slt i32 %lo, 100
+  %c_hi = select i1 %carry, i32 256, i32 0
+  %hi_add = add i32 %x, %c_hi
+  %hi = and i32 %hi_add, -256
+  %res = or i32 %lo, %hi
+  ret i32 %res
+})",
+                  "neg_signed_icmp_slt");
+
+  // N5. Mismatched %x between %lo_add and %hi_add.
+  check_unchanged(R"(
+define i64 @f(i64 %x, i64 %y) {
+  %lo_add = add i64 %x, 123
+  %lo = and i64 %lo_add, 4294967295
+  %carry = icmp ult i64 %lo, 123
+  %c_hi = select i1 %carry, i64 4294967296, i64 0
+  %hi_add = add i64 %y, %c_hi
+  %hi = and i64 %hi_add, -4294967296
+  %res = or i64 %lo, %hi
+  ret i64 %res
+})",
+                  "neg_mismatched_x");
+
+  // N6. Non-complementary masks (hi_mask != ~lo_mask).
+  check_unchanged(R"(
+define i32 @f(i32 %x) {
+  %lo_add = add i32 %x, 15
+  %lo = and i32 %lo_add, 255
+  %carry = icmp ult i32 %lo, 15
+  %c_hi = select i1 %carry, i32 256, i32 0
+  %hi_add = add i32 %x, %c_hi
+  %hi = and i32 %hi_add, -512
+  %res = or i32 %lo, %hi
+  ret i32 %res
+})",
+                  "neg_non_complementary_masks");
+
+  // N7. Wrong select true constant (!= pow_k).
+  check_unchanged(R"(
+define i32 @f(i32 %x) {
+  %lo_add = add i32 %x, 15
+  %lo = and i32 %lo_add, 255
+  %carry = icmp ult i32 %lo, 15
+  %c_hi = select i1 %carry, i32 512, i32 0
+  %hi_add = add i32 %x, %c_hi
+  %hi = and i32 %hi_add, -256
+  %res = or i32 %lo, %hi
+  ret i32 %res
+})",
+                  "neg_wrong_select_true_const");
+
+  // N8. Wrong comparison constant C' != C.
+  check_unchanged(R"(
+define i32 @f(i32 %x) {
+  %lo_add = add i32 %x, 15
+  %lo = and i32 %lo_add, 255
+  %carry = icmp ult i32 %lo, 14
+  %c_hi = select i1 %carry, i32 256, i32 0
+  %hi_add = add i32 %x, %c_hi
+  %hi = and i32 %hi_add, -256
+  %res = or i32 %lo, %hi
+  ret i32 %res
+})",
+                  "neg_wrong_icmp_const");
+
+  // N9. Missing %y_hi when %y is arbitrary symbolic (high bits not known zero).
+  check_unchanged(R"(
+define i64 @f(i64 %x, i64 %y) {
+  %lo_add = add i64 %x, %y
+  %lo = and i64 %lo_add, 4294967295
+  %x_lo = and i64 %x, 4294967295
+  %carry = icmp ult i64 %lo, %x_lo
+  %c_hi = select i1 %carry, i64 4294967296, i64 0
+  %hi_add = add i64 %x, %c_hi
+  %hi = and i64 %hi_add, -4294967296
+  %res = or i64 %lo, %hi
+  ret i64 %res
+})",
+                  "neg_missing_y_hi_symbolic");
+
+  // N10. Comparing %lo against unmasked symbolic %x (high bits not known zero).
+  check_unchanged(R"(
+define i64 @f(i64 %x) {
+  %lo_add = add i64 %x, 15
+  %lo = and i64 %lo_add, 255
+  %carry = icmp ult i64 %lo, %x
+  %c_hi = select i1 %carry, i64 256, i64 0
+  %hi_add = add i64 %x, %c_hi
+  %hi = and i64 %hi_add, -256
+  %res = or i64 %lo, %hi
+  ret i64 %res
+})",
+                  "neg_icmp_against_unmasked_x");
+
+  // N11. C_hi with nonzero low K bits in Form 1.
+  check_unchanged(R"(
+define i64 @f(i64 %x) {
+  %lo_add = add i64 %x, 777
+  %lo = and i64 %lo_add, 4294967295
+  %carry = icmp ult i64 %lo, 777
+  %c_hi = select i1 %carry, i64 4294967296, i64 0
+  %t = add i64 %x, 8589934593
+  %hi_sum = add i64 %t, %c_hi
+  %hi = and i64 %hi_sum, -4294967296
+  %res = or i64 %lo, %hi
+  ret i64 %res
+})",
+                  "neg_c_hi_nonzero_low_bits");
+
+  // N12. `icmp eq %lo, 0` must be rejected when C != 1.
+  check_unchanged(R"(
+define i32 @f(i32 %x) {
+  %lo_add = add i32 %x, 2
+  %lo = and i32 %lo_add, 255
+  %carry = icmp eq i32 %lo, 0
+  %c_hi = select i1 %carry, i32 256, i32 0
+  %hi_add = add i32 %x, %c_hi
+  %hi = and i32 %hi_add, -256
+  %res = or i32 %lo, %hi
+  ret i32 %res
+})",
+                  "neg_eq_zero_c_ne_1");
+
+  // N13. Off-by-one unsigned `icmp ule %lo, C` must be rejected.
+  check_unchanged(R"(
+define i32 @f(i32 %x) {
+  %lo_add = add i32 %x, 15
+  %lo = and i32 %lo_add, 255
+  %carry = icmp ule i32 %lo, 15
+  %c_hi = select i1 %carry, i32 256, i32 0
+  %hi_add = add i32 %x, %c_hi
+  %hi = and i32 %hi_add, -256
+  %res = or i32 %lo, %hi
+  ret i32 %res
+})",
+                  "neg_icmp_ule_C");
 }

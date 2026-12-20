@@ -1146,6 +1146,7 @@ bool EvalWalk::close_open_switch_default(uint64_t site_id) {
     node->term.kind = WalkTerminator::Kind::Branch;
     node->term.target = only_tgt;
   }
+  dirty_nodes_.insert(node->id);
   return true;
 }
 
@@ -1239,6 +1240,7 @@ bool EvalWalk::recover_site_reg(uint64_t site_id, uint32_t compact_off, VA reg_v
                                          [&](const std::pair<uint32_t, ValueId>& p) { return p.first == compact_off; }),
                           site.sym_gpr_vals.end());
   site.has_recovered_state = true;
+  dirty_nodes_.insert(node->id);
   return true;
 }
 
@@ -1258,6 +1260,7 @@ bool EvalWalk::recover_site_case_reg(uint64_t site_id, VA target_va, uint32_t co
   }
   vec.push_back(WalkOpenIndirect::CaseRegOverride{compact_off, masked_va, is_stack_ptr});
   site.has_recovered_state = true;
+  dirty_nodes_.insert(node->id);
   return true;
 }
 
@@ -1306,6 +1309,7 @@ bool EvalWalk::recover_site_mem(uint64_t site_id, VA va, const std::vector<uint8
   flush_run();
   if (!wrote_any) return false;
   site.has_recovered_state = true;
+  dirty_nodes_.insert(node->id);
   return true;
 }
 
@@ -1396,10 +1400,13 @@ bool EvalWalk::inject_site_targets(uint64_t site_id, const std::vector<VA>& targ
     }
     reemit_prev_outgoing_.clear();
     reemit_reattached_.clear();
-    return !new_vas.empty() || !keep_open_default;
+    const bool mutated = !new_vas.empty() || !keep_open_default;
+    if (mutated) dirty_nodes_.insert(node_id);
+    return mutated;
   }
 
   // Case 2: Replacing an `OpenIndirect` or speculative `TailCall`.
+  dirty_nodes_.insert(node_id);
   WalkOpenIndirect site = std::move(*nodes_[node_id].term.open_site);
   nodes_[node_id].term.open_site.reset();
   site_id_to_node_.erase(site_id);
@@ -1467,6 +1474,7 @@ bool EvalWalk::prune_site(uint64_t site_id) {
 
   const bool is_tail_call = (start.term.open_site->xfer_kind == WalkIndirectXferKind::TailCall);
   const size_t pre_call_effs = start.term.open_site->pre_call_effect_count;
+  dirty_nodes_.insert(start_id);
   site_id_to_node_.erase(site_id);
   start.ret_sites.erase(std::remove_if(start.ret_sites.begin(), start.ret_sites.end(),
                                        [&](const WalkRetSite& r) { return r.site_id == site_id; }),
@@ -1551,6 +1559,7 @@ bool EvalWalk::prune_site(uint64_t site_id) {
           pred.term.kind = WalkTerminator::Kind::Branch;
           pred.term.target = surv;
           remove_from_outgoing(cur);
+          dirty_nodes_.insert(pid);
         } else if (f_dead && !t_dead) {
           const uint32_t surv = pred.term.true_target;
           clear_node_sites_before_reset(pred);
@@ -1558,12 +1567,14 @@ bool EvalWalk::prune_site(uint64_t site_id) {
           pred.term.kind = WalkTerminator::Kind::Branch;
           pred.term.target = surv;
           remove_from_outgoing(cur);
+          dirty_nodes_.insert(pid);
         } else if (t_dead && f_dead) {
           clear_node_sites_before_reset(pred);
           expanded_node_targets_.erase(pred.key);
           pred.term = WalkTerminator{};
           pred.term.kind = WalkTerminator::Kind::Trap;
           pred.outgoing.clear();
+          dirty_nodes_.insert(pid);
           if (peeled.insert(pid).second) peel_q.push_back(pid);
         }
       } else if (pred.term.kind == WalkTerminator::Kind::Switch) {
@@ -1586,6 +1597,7 @@ bool EvalWalk::prune_site(uint64_t site_id) {
                                              [&](const WalkSwitchCase& sc) { return sc.target_node == cur; }),
                               pred.term.cases.end());
         remove_from_outgoing(cur);
+        dirty_nodes_.insert(pid);
         if (pred.term.cases.size() == 1 && !pred.term.open_site) {
           const uint32_t surv = pred.term.cases[0].target_node;
           pred.term = WalkTerminator{};
@@ -1604,6 +1616,7 @@ bool EvalWalk::prune_site(uint64_t site_id) {
           pred.term = WalkTerminator{};
           pred.term.kind = WalkTerminator::Kind::Trap;
           pred.outgoing.clear();
+          dirty_nodes_.insert(pid);
           if (peeled.insert(pid).second) peel_q.push_back(pid);
         }
       }
@@ -1668,9 +1681,13 @@ void EvalWalk::prune_unreachable_nodes() {
       update_loop_header_phi_domains(n);
     }
     sync_way_phi_domain(n);
+    const size_t prev_out_size = n.outgoing.size();
     n.outgoing.erase(std::remove_if(n.outgoing.begin(), n.outgoing.end(),
                                     [&](uint32_t s) { return s >= nodes_.size() || !reachable[s]; }),
                      n.outgoing.end());
+    if (n.incoming.size() != prev_inc_size || n.outgoing.size() != prev_out_size) {
+      dirty_nodes_.insert(nid);
+    }
   }
 }
 

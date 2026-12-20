@@ -46,7 +46,7 @@ struct PostOptContext {
   const std::unordered_map<std::string, VA>& existing_bound_syms;
 };
 
-/// Standalone post-exploration IR lowering & optimization pipeline (`RegsOnly` and 3-round `Full`).
+/// Standalone post-exploration IR lowering & optimization pipeline (`RegsOnly`, `Minimal`, and 3-round `Full`).
 class ConcolicPostOptimizer {
  public:
   explicit ConcolicPostOptimizer(PostOptContext ctx);
@@ -54,12 +54,22 @@ class ConcolicPostOptimizer {
   /// Runs lightweight `sroa,simplifycfg` on direct-SSA IR while keeping arena allocas anchored.
   PostOptResult run_regs_only();
 
+  /// Runs fast intermediate optimization: overlay/arena promotion, lightweight register SROA,
+  /// dynamic stack provenance attachment, stack localization, single-pass cleanup (or custom
+  /// `opts.post_opt.pipeline`), indirect-call folding, optional site-bundle stripping, and
+  /// `!karyo.local_frame` metadata sync.
+  PostOptResult run_minimal();
+
   /// Runs the full 3-round SROA, arena/sub-buffer attachment, overlay folding, stack frame
   /// remapping, and Round-3 (`O3` or `opts.post_opt.pipeline`) optimization pipeline.
   PostOptResult run_full();
 
  private:
   llvm::AllocaInst* live_arena_alloca(size_t idx) const;
+  void promote_all_arenas(bool allow_create_new);
+  std::vector<llvm::WeakVH> anchor_arena_allocas();
+  void unanchor_arena_allocas(const std::vector<llvm::WeakVH>& anchors);
+  void sync_local_frame_metadata();
   bool attach_provenance_stack_accesses();
   bool partition_and_compact_stack_arena();
   void remap_ext_stack_helpers_and_frame();

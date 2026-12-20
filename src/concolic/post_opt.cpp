@@ -61,19 +61,53 @@ llvm::AllocaInst* ConcolicPostOptimizer::live_arena_alloca(size_t idx) const {
   return (ai && ai->getParent()) ? ai : nullptr;
 }
 
-PostOptResult ConcolicPostOptimizer::run_regs_only() {
-  result_ = PostOptResult{};
-  if (!fn_ || fn_->empty()) return std::move(result_);
-  auto* keep_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(*lctx_), {llvm::PointerType::get(*lctx_, 0)}, false);
-  auto keep_fn = mod_->getOrInsertFunction(intrinsics::kSymKeepArena, keep_ty);
+void ConcolicPostOptimizer::promote_all_arenas(bool allow_create_new) {
+  for (size_t i = 0; i < ctx_.arenas.size(); ++i) {
+    if (ctx_.arenas[i].size == 0) continue;
+    std::string aname =
+        ctx_.arenas[i].name.empty() ? ("karyo_arena_" + std::to_string(i)) : sanitize_ident(ctx_.arenas[i].name);
+    if (!allow_create_new) {
+      bool exists = false;
+      for (auto& I : fn_->getEntryBlock()) {
+        if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I); ai && ai->getName() == aname) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) continue;
+    }
+    passes::promote_memory_arena(*mod_, ctx_.arch, ctx_.arenas[i].base_va, static_cast<uint32_t>(ctx_.arenas[i].size),
+                                 aname, /*zero_init=*/true,
+                                 /*assume_isolated=*/true);
+    if (allow_create_new && !live_arena_alloca(i)) {
+      for (auto& I : fn_->getEntryBlock()) {
+        if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I); ai && ai->getName() == aname) {
+          arena_allocas_[i] = ai;
+          break;
+        }
+      }
+    }
+  }
+}
+
+std::vector<llvm::WeakVH> ConcolicPostOptimizer::anchor_arena_allocas() {
   std::vector<llvm::WeakVH> anchors;
+  llvm::FunctionCallee keep_fn;
   for (size_t i = 0; i < arena_allocas_.size(); ++i) {
     if (auto* ai = live_arena_alloca(i)) {
+      if (!keep_fn) {
+        auto* keep_ty =
+            llvm::FunctionType::get(llvm::Type::getVoidTy(*lctx_), {llvm::PointerType::get(*lctx_, 0)}, false);
+        keep_fn = mod_->getOrInsertFunction(intrinsics::kSymKeepArena, keep_ty);
+      }
       llvm::IRBuilder<> kb(ai->getNextNode());
       anchors.push_back(kb.CreateCall(keep_fn, {ai}));
     }
   }
-  ctx_.lm.run_passes("function(sroa,simplifycfg)");
+  return anchors;
+}
+
+void ConcolicPostOptimizer::unanchor_arena_allocas(const std::vector<llvm::WeakVH>& anchors) {
   for (const llvm::WeakVH& vh : anchors) {
     if (auto* kc = llvm::dyn_cast_or_null<llvm::CallInst>(vh); kc && kc->getParent()) {
       kc->eraseFromParent();
@@ -82,9 +116,94 @@ PostOptResult ConcolicPostOptimizer::run_regs_only() {
   if (auto* kf = mod_->getFunction(intrinsics::kSymKeepArena); kf && kf->use_empty()) {
     kf->eraseFromParent();
   }
+}
+
+void ConcolicPostOptimizer::sync_local_frame_metadata() {
+  // Synchronize or drop `!karyo.local_frame`: if SROA already split/eliminated `%karyo_cstack`
+  // without materializing a compacted frame alloca, clear stale uncompacted `[cand_lo, cand_hi)` bounds;
+  // drop `!karyo.local_frame` entirely from pure scalar functions.
+  if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdLocalFrame); nmd && nmd->getNumOperands() > 0) {
+    bool has_named_frame = false;
+    if (auto* md = nmd->getOperand(0); md && md->getNumOperands() >= 5) {
+      if (auto* nm = llvm::dyn_cast_or_null<llvm::MDString>(md->getOperand(4).get()); nm && !nm->getString().empty()) {
+        has_named_frame = true;
+      }
+    }
+    bool keep_md = has_named_frame;
+    if (!keep_md && fn_) {
+      for (const auto& BB : *fn_) {
+        for (const auto& I : BB) {
+          if (llvm::isa<llvm::LoadInst>(&I) || llvm::isa<llvm::StoreInst>(&I) || llvm::isa<llvm::CallBase>(&I) ||
+              llvm::isa<llvm::IntToPtrInst>(&I) || llvm::isa<llvm::PtrToIntInst>(&I)) {
+            keep_md = true;
+            break;
+          }
+        }
+        if (keep_md) break;
+      }
+    }
+    if (!keep_md) {
+      mod_->eraseNamedMetadata(nmd);
+    } else if (!has_named_frame &&
+               (ctx_.stack_alloca_idx < 0 || !live_arena_alloca(static_cast<size_t>(ctx_.stack_alloca_idx)))) {
+      if (auto* md = nmd->getOperand(0); md && md->getNumOperands() >= 5) {
+        auto* i64_ty = llvm::Type::getInt64Ty(*lctx_);
+        nmd->setOperand(0, llvm::MDNode::get(*lctx_, {md->getOperand(0).get(), md->getOperand(1).get(),
+                                                      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0)),
+                                                      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0)),
+                                                      llvm::MDString::get(*lctx_, "")}));
+      }
+    }
+  }
+}
+
+PostOptResult ConcolicPostOptimizer::run_regs_only() {
+  result_ = PostOptResult{};
+  if (!fn_ || fn_->empty()) return std::move(result_);
+  std::vector<llvm::WeakVH> anchors = anchor_arena_allocas();
+  ctx_.lm.run_passes("function(sroa,simplifycfg)");
+  unanchor_arena_allocas(anchors);
   if (!ctx_.opts.post_opt.keep_site_bundles && passes::strip_site_bundles(*mod_) > 0) {
     ctx_.lm.run_passes("function(dce,adce)");
   }
+  return std::move(result_);
+}
+
+PostOptResult ConcolicPostOptimizer::run_minimal() {
+  result_ = PostOptResult{};
+  if (!fn_ || fn_->empty()) return std::move(result_);
+
+  // 1. Promote constant overlay reads and configured arenas.
+  passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
+  promote_all_arenas(/*allow_create_new=*/true);
+
+  // 2. Anchor arena allocas, run lightweight SROA + SimplifyCFG to eliminate register/flag allocas,
+  // unanchor, and re-home dynamic stack-provenance accesses.
+  std::vector<llvm::WeakVH> anchors = anchor_arena_allocas();
+  ctx_.lm.run_passes("function(sroa,simplifycfg)", &ctx_.overlay);
+  unanchor_arena_allocas(anchors);
+  if (ctx_.opts.post_opt.attach_dynamic_arena_accesses) {
+    attach_provenance_stack_accesses();
+  }
+
+  // 3. Attach `!karyo.local_frame` and localize synthetic stack accesses.
+  remap_ext_stack_helpers_and_frame();
+
+  // 4. Run custom pipeline or lightweight single-pass cleanup (skipping full MBA/GVN/O3 rounds).
+  const std::string pipe = ctx_.opts.post_opt.pipeline.empty()
+                               ? "cleanup_split_phis,function(early-cse,instcombine<max-iterations=4>,adce,simplifycfg)"
+                               : ctx_.opts.post_opt.pipeline;
+  ctx_.lm.run_passes(pipe, &ctx_.overlay);
+
+  // 5. Resolve folded constant indirect calls, strip site bundles if requested, and sync metadata.
+  bool post_clean = resolve_folded_constant_indirect_calls();
+  if (!ctx_.opts.post_opt.keep_site_bundles) {
+    post_clean |= (passes::strip_site_bundles(*mod_) > 0);
+  }
+  if (post_clean) {
+    ctx_.lm.run_passes("dce,adce,simplifycfg", &ctx_.overlay);
+  }
+  sync_local_frame_metadata();
   return std::move(result_);
 }
 
@@ -95,27 +214,6 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   // PE IAT slots are marked `MemoryMutability::Volatile` in `PEImage::load_bytes`, so
   // constant-folding passes naturally preserve data loads from `[__imp_Foo]` without
   // mutating or cloning `ctx_.overlay`.
-  auto promote_all_arenas = [&](bool allow_create_new) {
-    for (size_t i = 0; i < ctx_.arenas.size(); ++i) {
-      if (ctx_.arenas[i].size == 0) continue;
-      std::string aname =
-          ctx_.arenas[i].name.empty() ? ("karyo_arena_" + std::to_string(i)) : sanitize_ident(ctx_.arenas[i].name);
-      if (!allow_create_new) {
-        bool exists = false;
-        for (auto& I : fn_->getEntryBlock()) {
-          if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I); ai && ai->getName() == aname) {
-            exists = true;
-            break;
-          }
-        }
-        if (!exists) continue;
-      }
-      passes::promote_memory_arena(*mod_, ctx_.arch, ctx_.arenas[i].base_va, static_cast<uint32_t>(ctx_.arenas[i].size),
-                                   aname, /*zero_init=*/true,
-                                   /*assume_isolated=*/true);
-    }
-  };
-
   // Promote already-constant `addrspace(1)` accesses into existing arenas BEFORE anchoring
   // and Round-1 SROA so SROA never drops stores whose loads are still in `addrspace(1)`.
   passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
@@ -147,16 +245,9 @@ PostOptResult ConcolicPostOptimizer::run_full() {
     if (has_as1_mem) break;
   }
 
-  auto* keep_ty = llvm::FunctionType::get(llvm::Type::getVoidTy(*lctx_), {llvm::PointerType::get(*lctx_, 0)}, false);
-  auto keep_fn = mod_->getOrInsertFunction(intrinsics::kSymKeepArena, keep_ty);
   std::vector<llvm::WeakVH> keep_calls;
   if (ctx_.opts.post_opt.attach_dynamic_arena_accesses && has_as1_mem) {
-    for (size_t i = 0; i < arena_allocas_.size(); ++i) {
-      if (auto* ai = live_arena_alloca(i)) {
-        llvm::IRBuilder<> kb(ai->getNextNode());
-        keep_calls.push_back(kb.CreateCall(keep_fn, {ai}));
-      }
-    }
+    keep_calls = anchor_arena_allocas();
   }
 
   // Round 1: Collapse straight-line handler blocks + SROA on unanchored register/local allocas.
@@ -181,14 +272,7 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   if (ctx_.opts.post_opt.attach_dynamic_arena_accesses) {
     stk_dyn_used = attach_provenance_stack_accesses();
   }
-  for (const llvm::WeakVH& vh : keep_calls) {
-    if (auto* kc = llvm::dyn_cast_or_null<llvm::CallInst>(vh); kc && kc->getParent()) {
-      kc->eraseFromParent();
-    }
-  }
-  if (auto* kf = mod_->getFunction(intrinsics::kSymKeepArena); kf && kf->use_empty()) {
-    kf->eraseFromParent();
-  }
+  unanchor_arena_allocas(keep_calls);
 
   bool stk_has_pti = false;
   if (ctx_.stack_alloca_idx >= 0) {
@@ -288,42 +372,7 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   if (passes::localize_stack_frame(*mod_, ctx_.arch) > 0) {
     ctx_.lm.run_passes("function(instcombine,dce,adce)", &ctx_.overlay);
   }
-  // Synchronize or drop `!karyo.local_frame`: if Round-3 SROA already split/eliminated `%karyo_cstack`
-  // without materializing a compacted frame alloca, clear stale uncompacted `[cand_lo, cand_hi)` bounds;
-  // drop `!karyo.local_frame` entirely from pure scalar functions.
-  if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdLocalFrame); nmd && nmd->getNumOperands() > 0) {
-    bool has_named_frame = false;
-    if (auto* md = nmd->getOperand(0); md && md->getNumOperands() >= 5) {
-      if (auto* nm = llvm::dyn_cast_or_null<llvm::MDString>(md->getOperand(4).get()); nm && !nm->getString().empty()) {
-        has_named_frame = true;
-      }
-    }
-    bool keep_md = has_named_frame;
-    if (!keep_md && fn_) {
-      for (const auto& BB : *fn_) {
-        for (const auto& I : BB) {
-          if (llvm::isa<llvm::LoadInst>(&I) || llvm::isa<llvm::StoreInst>(&I) || llvm::isa<llvm::CallBase>(&I) ||
-              llvm::isa<llvm::IntToPtrInst>(&I) || llvm::isa<llvm::PtrToIntInst>(&I)) {
-            keep_md = true;
-            break;
-          }
-        }
-        if (keep_md) break;
-      }
-    }
-    if (!keep_md) {
-      mod_->eraseNamedMetadata(nmd);
-    } else if (!has_named_frame &&
-               (ctx_.stack_alloca_idx < 0 || !live_arena_alloca(static_cast<size_t>(ctx_.stack_alloca_idx)))) {
-      if (auto* md = nmd->getOperand(0); md && md->getNumOperands() >= 5) {
-        auto* i64_ty = llvm::Type::getInt64Ty(*lctx_);
-        nmd->setOperand(0, llvm::MDNode::get(*lctx_, {md->getOperand(0).get(), md->getOperand(1).get(),
-                                                      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0)),
-                                                      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0)),
-                                                      llvm::MDString::get(*lctx_, "")}));
-      }
-    }
-  }
+  sync_local_frame_metadata();
   return std::move(result_);
 }
 

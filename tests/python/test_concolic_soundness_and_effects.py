@@ -3043,5 +3043,78 @@ def test_memory_arena_thread_private_flag() -> None:
     assert a_priv.thread_private is True
 
 
+def test_concolic_minimal_post_opt_and_dirty_blocks(tmp_path: Path) -> None:
+    """`post_opt.level='minimal'` runs arena/stack lowering + single caller pipeline cleanly,
+    and `ConcolicResult.dirty_blocks` tracks only surviving blocks touched in the latest
+    `explore_concolic` / `resume` call."""
+    text = bytearray(b"\xCC" * 0x200)
+    # 0x140001000: test ecx, ecx; jz 0x140001040; jmp 0x140001020
+    text[0x00:0x0D] = (
+        b"\x85\xC9"
+        + b"\x0F\x84" + struct.pack("<i", 0x40 - 0x08)
+        + b"\xE9" + struct.pack("<i", 0x20 - 0x0D)
+    )
+    # 0x140001020 (settled left arm): mov [0x140003000], edx; lea eax, [rdx + 0x11]; ret
+    text[0x20:0x2A] = b"\x89\x15" + struct.pack("<i", 0x3000 - 0x1026) + b"\x8D\x42\x11\xC3"
+    # 0x140001040 (right arm with open site): mov [0x140003008], edx; add edx, 1; jmp r8
+    text[0x40:0x4C] = b"\x89\x15" + struct.pack("<i", 0x3008 - 0x1046) + b"\x83\xC2\x01\x41\xFF\xE0"
+    # 0x140001060 (target injected on resume): mov [0x140003010], edx; lea eax, [rdx + 0x22]; ret
+    text[0x60:0x6A] = b"\x89\x15" + struct.pack("<i", 0x3010 - 0x1066) + b"\x8D\x42\x22\xC3"
 
+    pe_path = tmp_path / "minimal_dirty.exe"
+    pe_path.write_bytes(build_pe64_three_sections(bytes(text), b"\x00" * 0x100, b"\x00" * 0x100))
+    proj = karyo.create(pe_path, tmp_path / "minimal_dirty_ws", discover_functions=False)
+    proj.add_function(0x140001000, name="minimal_dirty_fn", size_hint=0x80)
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        func_name="minimal_dirty_fn",
+        num_args=3,
+        indirect=karyo.ConcolicIndirectSpec(finite_domain=False),
+        post_opt=karyo.ConcolicPostOptSpec(
+            level="minimal",
+            pipeline="function(early-cse,instcombine<max-iterations=2>,dce)",
+            keep_site_bundles=True,
+        ),
+    )
+
+    assert cfg.to_dict()["post_opt"]["level"] == "minimal"
+    res0 = proj.explore_concolic(cfg)
+    ok0, err0 = res0.ir.verify()
+    assert ok0, err0
+    assert '"karyo.rsp"' in res0.ir.text or '"karyo.regs"' in res0.ir.text
+    assert isinstance(res0.dirty_blocks, tuple)
+    live_bbs0 = {b.name for b in res0.ir.blocks}
+    assert len(res0.dirty_blocks) > 0
+    assert set(res0.dirty_blocks).issubset(live_bbs0)
+    assert len(res0.jump_indirect_sites) == 1
+    sid = res0.jump_indirect_sites[0].site_id
+
+    # No-op resume must report zero dirty blocks.
+    res_noop = res0.resume()
+    ok_noop, err_noop = res_noop.ir.verify()
+    assert ok_noop, err_noop
+    assert res_noop.dirty_blocks == ()
+
+    # Expanding the right-arm site marks the newly expanded frontier, NOT the settled left arm.
+    res1 = res_noop.resume(site_targets={sid: [0x140001060]})
+    ok1, err1 = res1.ir.verify()
+    assert ok1, err1
+    live_bbs1 = {b.name for b in res1.ir.blocks}
+    assert len(res1.dirty_blocks) > 0
+    assert set(res1.dirty_blocks).issubset(live_bbs1)
+    assert "bb_140001020" in live_bbs1
+    assert "bb_140001020" not in res1.dirty_blocks
+    assert any("140001040" in b or "140001060" in b for b in res1.dirty_blocks), res1.dirty_blocks
+    assert res1.vm_exits == 2
+
+    # Invalid post_opt.level must still raise ValueError.
+    bad_cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        post_opt=karyo.ConcolicPostOptSpec(level="bogus"),
+    )
+    with pytest.raises(ValueError, match="minimal"):
+        bad_cfg.to_dict()
+    with pytest.raises(ValueError, match="minimal"):
+        proj.explore_concolic(bad_cfg)
 

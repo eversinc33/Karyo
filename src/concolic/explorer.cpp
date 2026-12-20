@@ -1369,6 +1369,7 @@ class ExplorerSession {
 
   ConcolicReport run(std::shared_ptr<ConcolicSession> self_sess) {
     hit_refine_block_cap_ = false;
+    walk_->clear_dirty_nodes();
     walk_->run();
     run_indirect_refinement_rounds();
     return build_report(std::move(self_sess));
@@ -1377,6 +1378,7 @@ class ExplorerSession {
   ConcolicReport resume(const OverlayMap& overlay, const ConcolicResumeOptions& resume_opts,
                         std::shared_ptr<ConcolicSession> self_sess) {
     hit_refine_block_cap_ = false;
+    walk_->clear_dirty_nodes();
     env_->update_for_resume(overlay, resume_opts.updated_options);
     if (resume_opts.updated_options) {
       walk_->clear_declared_extern_sigs();
@@ -2770,7 +2772,7 @@ class ExplorerSession {
     }
     if (probe_sids.empty()) return;
 
-    if (!last_raw_lift_ || force_relift) {
+    if (!last_raw_lift_ || !last_raw_lift_->module || force_relift) {
       last_raw_lift_ = lift_eval_walk(*walk_, fname_, /*attach_site_bundles=*/true);
       rebuild_bname_map();
     }
@@ -3082,7 +3084,7 @@ class ExplorerSession {
 
     const Arch arch = env_->arch();
     const auto& opts = env_->opts();
-    auto out_lm = LiftedModule::from_bitcode(last_raw_lift_->module->to_bitcode(), arch, opts.entry_va);
+    std::unique_ptr<LiftedModule> out_lm = std::move(last_raw_lift_->module);
 
     std::unordered_set<std::string> opt_resolved_sentinel_sites;
     std::unordered_set<std::string> opt_partial_sentinel_sites;
@@ -3120,6 +3122,8 @@ class ExplorerSession {
       PostOptResult opt_res;
       if (opts.post_opt.level == ConcolicOptLevel::RegsOnly) {
         opt_res = optimizer.run_regs_only();
+      } else if (opts.post_opt.level == ConcolicOptLevel::Minimal) {
+        opt_res = optimizer.run_minimal();
       } else {
         opt_res = optimizer.run_full();
       }
@@ -3367,6 +3371,68 @@ class ExplorerSession {
           }
         }
       }
+    }
+
+    // Map live reachable dirty `WalkNode`s to surviving LLVM basic block names in `out_lm`
+    // after `post_opt` (walking backwards over live `incoming` edges when `simplifycfg` merged
+    // or eliminated a dirty block).
+    if (llvm::Function* out_fn = out_lm->module().getFunction(fname_); out_fn && !out_fn->empty()) {
+      std::unordered_set<std::string> surviving_bbs;
+      surviving_bbs.reserve(out_fn->size());
+      for (const llvm::BasicBlock& bb : *out_fn) {
+        if (!bb.getName().empty()) {
+          surviving_bbs.insert(bb.getName().str());
+        }
+      }
+      const std::string entry_bb_name = out_fn->getEntryBlock().getName().str();
+      std::set<std::string> dirty_bb_set;
+      const auto& nid_to_bname = last_raw_lift_->node_id_to_bname;
+
+      for (uint32_t nid : walk_->dirty_nodes()) {
+        if (nid >= nodes.size() || nodes[nid].dead || !reachable[nid]) continue;
+        if (nid == walk_->entry_node_id() && !entry_bb_name.empty()) {
+          dirty_bb_set.insert(entry_bb_name);
+        }
+        if (nodes[nid].term.open_site) {
+          if (auto sit = last_raw_lift_->site_id_to_bname.find(nodes[nid].term.open_site->site_id);
+              sit != last_raw_lift_->site_id_to_bname.end() && surviving_bbs.contains(sit->second)) {
+            dirty_bb_set.insert(sit->second);
+          }
+        }
+        if (auto bit = nid_to_bname.find(nid); bit != nid_to_bname.end() && surviving_bbs.contains(bit->second)) {
+          dirty_bb_set.insert(bit->second);
+          continue;
+        }
+        std::deque<uint32_t> bq;
+        std::unordered_set<uint32_t> vis;
+        bq.push_back(nid);
+        vis.insert(nid);
+        while (!bq.empty()) {
+          const uint32_t cur = bq.front();
+          bq.pop_front();
+          bool reached_entry_pred = (cur == walk_->entry_node_id());
+          for (const WalkIncoming& inc : nodes[cur].incoming) {
+            if (inc.from_node == EvalWalk::kSyntheticEntryPred) {
+              reached_entry_pred = true;
+              continue;
+            }
+            const uint32_t pred = inc.from_node;
+            if (pred >= nodes.size() || nodes[pred].dead || !reachable[pred]) continue;
+            if (auto pbit = nid_to_bname.find(pred);
+                pbit != nid_to_bname.end() && surviving_bbs.contains(pbit->second)) {
+              dirty_bb_set.insert(pbit->second);
+              continue;
+            }
+            if (vis.insert(pred).second) {
+              bq.push_back(pred);
+            }
+          }
+          if (reached_entry_pred && !entry_bb_name.empty()) {
+            dirty_bb_set.insert(entry_bb_name);
+          }
+        }
+      }
+      out.dirty_blocks.assign(dirty_bb_set.begin(), dirty_bb_set.end());
     }
 
     out.walk_profile = build_walk_profile(*walk_, *env_, out, reachable, hit_refine_block_cap_);

@@ -172,6 +172,7 @@ callees = proj.pdata_callees_in_range(fn.va, [(text_lo, text_hi)])         # ins
 
 # After a probe `explore_concolic(...)`:
 prof = dev.walk_profile                                  # `budget_hit`, `hot_vas`, `loop_headers` (`widened_regs`), `external_calls`
+dirty = dev.dirty_blocks                                 # sorted surviving LLVM BB names touched during the latest explore/resume round
 for b in dev.diagnose_sites(overlay=ov):                 # or `dev.ir.diagnose_indirect_sites(overlay=ov, site_id=...)`
     print(b.site_id, b.reason, b.blocking_sources, b.suggestion)
 for c in dev.ir.inspect_global_memory(overlay=ov):       # `readonly_table`, `atomic_lock`, `arena_candidate`, `shared_global`
@@ -277,8 +278,8 @@ with proj.experiment("concolic_devirt") as exp:
             refine_fold_luts=False,         # opt-in: run pre-GVN + post-GVN fold_luts on a fresh coalesced clone when fast clone leaves sites unresolved/unprobed
         ),
         post_opt=karyo.ConcolicPostOptSpec(
-            level="full",                   # "full" (default) | "regs_only" (lightweight sroa+simplifycfg on direct-SSA IR) | "none"
-            pipeline="",                    # customizes Round 3 LLVM pipeline when level="full"
+            level="full",                   # "full" (default) | "minimal" (arena/stack lowering + single caller pipeline, ideal for fast intermediate resume rounds) | "regs_only" | "none"
+            pipeline="",                    # customizes Round 3 LLVM pipeline when level="full", or the single pipeline when level="minimal"
             run_cobra_mba=False,
             fold_luts_before_gvn=False,     # opt-in (when level="full"): defer instcombine until after arena unanchoring + stack forwarding + pre-GVN fold_luts, then fold once more after scalar Round-3 O3 (avoids PHI-load sinking & GVN PRE `phi ptr`)
             attach_dynamic_arena_accesses=True,  # re-home dynamic arena-derived addrspace(1) accesses onto arena allocas in post-opt

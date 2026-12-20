@@ -849,6 +849,10 @@ class EvalWalk {
   /// Returns true if `node_id` is currently queued for (re-)evaluation in the worklist.
   bool is_pending(uint32_t node_id) const { return queued_key_.contains(node_id); }
 
+  /// Node IDs created, (re-)evaluated, or structurally mutated since the last `clear_dirty_nodes()`.
+  const std::unordered_set<uint32_t>& dirty_nodes() const { return dirty_nodes_; }
+  void clear_dirty_nodes() { dirty_nodes_.clear(); }
+
   // Walk telemetry counters & diagnostics (reconciled into `ConcolicReport`).
   uint32_t nodes_emitted() const { return nodes_emitted_; }
   uint32_t unique_vstates() const { return static_cast<uint32_t>(seen_vpcs_.size()); }
@@ -1008,6 +1012,7 @@ class EvalWalk {
   std::unordered_set<uint32_t> reemit_prev_outgoing_;
   std::unordered_set<uint32_t> reemit_reattached_;
   std::unordered_set<uint32_t> deferred_dropped_succs_;
+  std::unordered_set<uint32_t> dirty_nodes_;
 
   // Reusable scratch buffers for zero-allocation reachability BFS and `bump_topo_depth` queries.
   mutable std::vector<uint32_t> reach_gen_;

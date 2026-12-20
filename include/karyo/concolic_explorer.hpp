@@ -252,6 +252,7 @@ enum class ConcolicOptLevel : uint8_t {
   None = 0,
   RegsOnly = 1,
   Full = 2,
+  Minimal = 3,
 };
 
 /// Configures VM internal code vs. external call / VMEXIT / re-entry boundaries.
@@ -374,8 +375,10 @@ struct ConcolicIndirectSpec {
 
 /// Configures post-exploration IR lowering, arena attachment, and LLVM optimization passes.
 struct ConcolicPostOptSpec {
-  /// Optimization level: `Full` (default), `RegsOnly` (lightweight `sroa,simplifycfg` on direct-SSA
-  /// IR without algebraic/O3 passes), or `None` (raw lifted IR).
+  /// Optimization level: `Full` (default, 3-round SROA/GVN/MBA/O3), `Minimal` (fast arena promotion,
+  /// lightweight register SROA, stack localization, and single-pass cleanup or custom `pipeline`),
+  /// `RegsOnly` (lightweight `sroa,simplifycfg` on direct-SSA IR without algebraic/O3 passes), or
+  /// `None` (raw lifted IR).
   ConcolicOptLevel level = ConcolicOptLevel::Full;
   /// Optional custom Round-3 pass pipeline (empty = default
   /// `cleanup_split_phis,default<O3>,mba_simplify,flag_compare_fold,branch_cond_prop,finite_set_prop,adce`).
@@ -583,6 +586,9 @@ struct ConcolicReport {
   std::vector<UnknownApiDiagnostic> unknown_apis;
   std::unordered_map<VA, std::vector<VA>> resolved_indirect;
   ConcolicWalkProfile walk_profile;
+  /// Sorted, deduplicated LLVM basic block names present in `module` that were created,
+  /// re-evaluated, or structurally affected during this `explore()` / `resume()` round.
+  std::vector<std::string> dirty_blocks;
   std::shared_ptr<ConcolicSession> session;
 };
 

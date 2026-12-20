@@ -331,6 +331,7 @@ uint32_t EvalWalk::get_or_create_node(const WalkNodeKey& key, uint32_t topo_dept
   n.op_idx = key.op_idx;
   n.topo_depth = topo_depth;
   key_to_node_.emplace(key, id);
+  dirty_nodes_.insert(id);
   return id;
 }
 
@@ -468,8 +469,10 @@ void EvalWalk::cleanup_dropped_successor(uint32_t seed_id) {
         if (seen.insert(sid).second) q.push_back(sid);
       }
     } else if (!n.evaluated) {
+      dirty_nodes_.insert(nid);
       rebuild_node_entry_state(n);
     } else if (!n.is_loop_header) {
+      dirty_nodes_.insert(nid);
       sync_way_phi_domain(n);
       const uint32_t drop_revisit_lim = std::max<uint32_t>(env_.opts().budgets.max_node_revisits, 4u);
       if (n.revisit_count < drop_revisit_lim) {
@@ -477,6 +480,7 @@ void EvalWalk::cleanup_dropped_successor(uint32_t seed_id) {
         enqueue_ready(nid);
       }
     } else if (!n.has_seen_back_edge) {
+      dirty_nodes_.insert(nid);
       const uint32_t lim = std::max<uint32_t>(env_.opts().budgets.max_node_revisits, 4u);
       if (n.incoming.size() == 1 && n.revisit_count <= lim) {
         n.is_loop_header = false;
@@ -489,6 +493,7 @@ void EvalWalk::cleanup_dropped_successor(uint32_t seed_id) {
         update_loop_header_phi_domains(n);
       }
     } else {
+      dirty_nodes_.insert(nid);
       bool has_back_edge = false;
       bool has_non_back_edge = false;
       for (const WalkIncoming& inc : n.incoming) {
@@ -538,6 +543,7 @@ void EvalWalk::clear_outgoing_edges(uint32_t from_id) {
         succ.ret_sites.clear();
         clear_q.push_back(succ_id);
       } else if (!succ.dead && succ.key.is_block_entry() && succ_id != from_id) {
+        dirty_nodes_.insert(succ_id);
         if (succ.incoming.empty()) {
           record_torn_down_expanded_site(succ);
         }
@@ -546,6 +552,8 @@ void EvalWalk::clear_outgoing_edges(uint32_t from_id) {
         } else {
           deferred_dropped_succs_.insert(succ_id);
         }
+      } else if (!succ.dead && succ_id != from_id) {
+        dirty_nodes_.insert(succ_id);
       }
     }
   }
@@ -807,6 +815,7 @@ void EvalWalk::drain_ready_queue() {
         n.term.kind = WalkTerminator::Kind::Unexplored;
         n.term.unexplored_va = n.addr;
         n.term.unexplored_reason = "max_nodes_cap";
+        dirty_nodes_.insert(nid);
       }
     }
   }
@@ -848,6 +857,7 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
     WalkNode& n = nodes_[node_id];
     if (n.dead) return;
     if (n.incoming.empty() && node_id != entry_node_id_) return;
+    dirty_nodes_.insert(node_id);
     if (n.pending_rebuild) {
       n.pending_rebuild = false;
       ++n.revisit_count;
@@ -1586,6 +1596,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
 
   if (!existed || !prev_evaluated) {
     if (existed && lost_concrete) ++merge_widens_;
+    dirty_nodes_.insert(target_id);
     enqueue_ready(target_id);
     reemit_reattached_.insert(target_id);
     return target_id;
@@ -1610,6 +1621,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
                        carried_phi_domain_changed || target.domain_dirty;
 
   if (!changed) {
+    dirty_nodes_.insert(target_id);
     reemit_reattached_.insert(target_id);
     return target_id;
   }
@@ -1657,6 +1669,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     ++target.revisit_count;
     if (lost_concrete) ++merge_widens_;
     if (carried_phi_domain_changed) mark_reachable_domain_dirty(target_id);
+    dirty_nodes_.insert(target_id);
     enqueue_ready(target_id);
     reemit_reattached_.insert(target_id);
     return target_id;

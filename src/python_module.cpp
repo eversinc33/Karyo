@@ -565,13 +565,15 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
     std::string lv = nb::cast<std::string>(po.attr("level"));
     if (lv == "full") {
       opts.post_opt.level = karyo::ConcolicOptLevel::Full;
+    } else if (lv == "minimal") {
+      opts.post_opt.level = karyo::ConcolicOptLevel::Minimal;
     } else if (lv == "regs_only") {
       opts.post_opt.level = karyo::ConcolicOptLevel::RegsOnly;
     } else if (lv == "none") {
       opts.post_opt.level = karyo::ConcolicOptLevel::None;
     } else {
       throw nb::value_error(
-          ("ConcolicPostOptSpec.level must be 'full', 'regs_only', or 'none', got '" + lv + "'").c_str());
+          ("ConcolicPostOptSpec.level must be 'full', 'minimal', 'regs_only', or 'none', got '" + lv + "'").c_str());
     }
   }
   opts.post_opt.pipeline = nb::cast<std::string>(po.attr("pipeline"));
@@ -719,6 +721,7 @@ struct NativeConcolicReport {
   std::vector<karyo::UnknownApiDiagnostic> unknown_apis;
   std::unordered_map<karyo::VA, std::vector<karyo::VA>> resolved_indirect;
   karyo::ConcolicWalkProfile walk_profile;
+  std::vector<std::string> dirty_blocks;
   std::optional<NativeSession> session;
 
   static NativeConcolicReport from(karyo::ConcolicReport&& rep) {
@@ -745,6 +748,7 @@ struct NativeConcolicReport {
     out.unknown_apis = std::move(rep.unknown_apis);
     out.resolved_indirect = std::move(rep.resolved_indirect);
     out.walk_profile = std::move(rep.walk_profile);
+    out.dirty_blocks = std::move(rep.dirty_blocks);
     if (rep.session) out.session = NativeSession{std::move(rep.session)};
     return out;
   }
@@ -1624,6 +1628,7 @@ NB_MODULE(_karyo_native, m) {
       .def_prop_ro("unknown_apis", [](const NativeConcolicReport& r) { return vec_to_tuple(r.unknown_apis); })
       .def_ro("resolved_indirect", &NativeConcolicReport::resolved_indirect)
       .def_ro("walk_profile", &NativeConcolicReport::walk_profile)
+      .def_prop_ro("dirty_blocks", [](const NativeConcolicReport& r) { return vec_to_tuple(r.dirty_blocks); })
       .def_ro("session", &NativeConcolicReport::session);
 
   nb::class_<NativeIndirectResolveReport>(m, "NativeIndirectResolveReport")

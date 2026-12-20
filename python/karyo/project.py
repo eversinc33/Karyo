@@ -378,6 +378,7 @@ class Project:
             unknown_apis=rep.unknown_apis,
             resolved_indirect=rep.resolved_indirect,
             walk_profile=rep.walk_profile,
+            dirty_blocks=rep.dirty_blocks,
             session=session,
         )
 
