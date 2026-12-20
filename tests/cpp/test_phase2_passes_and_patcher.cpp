@@ -9086,3 +9086,531 @@ entry:
   const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
   EXPECT_TRUE(eq.equivalent) << eq.reason;
 }
+
+TEST(Phase2PassesTest, BranchCondPropSimplifiesArithmeticMuxTargetBranch) {
+  auto find_block = [](llvm::Function* fn, llvm::StringRef name) -> llvm::BasicBlock* {
+    for (auto& BB : *fn) {
+      if (BB.getName() == name) return &BB;
+    }
+    return nullptr;
+  };
+  auto get_ret_const = [](llvm::BasicBlock* bb) -> std::optional<int64_t> {
+    if (!bb) return std::nullopt;
+    auto* ri = llvm::dyn_cast_or_null<llvm::ReturnInst>(bb->getTerminator());
+    if (!ri || !ri->getReturnValue()) return std::nullopt;
+    auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ri->getReturnValue());
+    if (!ci) return std::nullopt;
+    return ci->getSExtValue();
+  };
+
+  // 1. Arithmetic-mux 2-way target branch: `icmp eq (add (mul %b01, C1), (select (%b01 == 0), C2, C3)), C2`.
+  //    Must simplify back to `%is0` (`icmp eq %b01, 0`) and propagate `%b01 = 0` to `arm_t` and `%b01 = 1` to `arm_f`.
+  {
+    const std::string ir = R"(
+define i64 @mux_target_branch(i64 %x) {
+entry:
+  %b01 = and i64 %x, 1
+  %is0 = icmp eq i64 %b01, 0
+  %sel = select i1 %is0, i64 5403945381, i64 5403945400
+  %mul = mul i64 %b01, 16
+  %target = add i64 %mul, %sel
+  %cmp = icmp eq i64 %target, 5403945381
+  br i1 %cmp, label %arm_t, label %arm_f
+arm_t:
+  %rt = add i64 %b01, 10
+  ret i64 %rt
+arm_f:
+  %rf = add i64 %b01, 41
+  ret i64 %rf
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(opt->module()), 0u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+
+    llvm::Function* fn = opt->module().getFunction("mux_target_branch");
+    ASSERT_NE(fn, nullptr);
+    auto* entry_br = llvm::dyn_cast<llvm::BranchInst>(fn->getEntryBlock().getTerminator());
+    ASSERT_NE(entry_br, nullptr);
+    ASSERT_TRUE(entry_br->isConditional());
+    EXPECT_EQ(entry_br->getCondition()->getName(), "is0") << opt->to_ir_string();
+    EXPECT_EQ(get_ret_const(find_block(fn, "arm_t")), std::optional<int64_t>(10)) << opt->to_ir_string();
+    EXPECT_EQ(get_ret_const(find_block(fn, "arm_f")), std::optional<int64_t>(42)) << opt->to_ir_string();
+
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+
+  // 2. Inverted polarity (`icmp eq %target, C1 + C3`): reuses `%is0` with swapped successors,
+  //    propagating `%b01 = 1` to `arm_t` and `%b01 = 0` to `arm_f`.
+  {
+    const std::string ir = R"(
+define i64 @mux_target_branch_inverted(i64 %x) {
+entry:
+  %b01 = and i64 %x, 1
+  %is0 = icmp eq i64 %b01, 0
+  %sel = select i1 %is0, i64 5403945381, i64 5403945400
+  %mul = mul i64 %b01, 16
+  %target = add i64 %mul, %sel
+  %cmp = icmp eq i64 %target, 5403945416
+  br i1 %cmp, label %arm_t, label %arm_f
+arm_t:
+  %rt = add i64 %b01, 41
+  ret i64 %rt
+arm_f:
+  %rf = add i64 %b01, 10
+  ret i64 %rf
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(opt->module()), 0u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+
+    llvm::Function* fn = opt->module().getFunction("mux_target_branch_inverted");
+    ASSERT_NE(fn, nullptr);
+    auto* entry_br = llvm::dyn_cast<llvm::BranchInst>(fn->getEntryBlock().getTerminator());
+    ASSERT_NE(entry_br, nullptr);
+    ASSERT_TRUE(entry_br->isConditional());
+    EXPECT_EQ(entry_br->getCondition()->getName(), "is0") << opt->to_ir_string();
+    EXPECT_EQ(entry_br->getSuccessor(0)->getName(), "arm_f") << opt->to_ir_string();
+    EXPECT_EQ(entry_br->getSuccessor(1)->getName(), "arm_t") << opt->to_ir_string();
+    EXPECT_EQ(get_ret_const(find_block(fn, "arm_t")), std::optional<int64_t>(42)) << opt->to_ir_string();
+    EXPECT_EQ(get_ret_const(find_block(fn, "arm_f")), std::optional<int64_t>(10)) << opt->to_ir_string();
+
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+
+  // 3. Wider `{0, 1}` leaf without an existing `icmp`: emits direct `icmp eq/ne %b01, 0`
+  //    and propagates `%b01 = 1` into the false arm.
+  {
+    const std::string ir = R"(
+define i64 @wider_bool_leaf_branch(i64 %x) {
+entry:
+  %b01 = and i64 %x, 1
+  %mul = mul i64 %b01, 16
+  %target = add i64 %mul, 4096
+  %cmp = icmp eq i64 %target, 4096
+  br i1 %cmp, label %arm_t, label %arm_f
+arm_t:
+  %rt = add i64 %b01, 10
+  ret i64 %rt
+arm_f:
+  %rf = add i64 %b01, 41
+  ret i64 %rf
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(opt->module()), 0u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+
+    llvm::Function* fn = opt->module().getFunction("wider_bool_leaf_branch");
+    ASSERT_NE(fn, nullptr);
+    auto* entry_br = llvm::dyn_cast<llvm::BranchInst>(fn->getEntryBlock().getTerminator());
+    ASSERT_NE(entry_br, nullptr);
+    ASSERT_TRUE(entry_br->isConditional());
+    EXPECT_NE(entry_br->getCondition()->getName(), "cmp") << opt->to_ir_string();
+    auto* new_ic = llvm::dyn_cast<llvm::ICmpInst>(entry_br->getCondition());
+    ASSERT_NE(new_ic, nullptr) << opt->to_ir_string();
+    EXPECT_EQ(new_ic->getOperand(0)->getName(), "b01") << opt->to_ir_string();
+    EXPECT_EQ(get_ret_const(find_block(fn, "arm_t")), std::optional<int64_t>(10)) << opt->to_ir_string();
+    EXPECT_EQ(get_ret_const(find_block(fn, "arm_f")), std::optional<int64_t>(42)) << opt->to_ir_string();
+
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+
+  // 4. Negative soundness: non-boolean `%x` (e.g. `%x = 2` also yields `%target == 4096`)
+  //    must NOT simplify `%cmp` to `%is0` (`%x == 0`).
+  {
+    const std::string ir = R"(
+define i64 @non_bool_not_simplified(i64 %x) {
+entry:
+  %is0 = icmp eq i64 %x, 0
+  %sel = select i1 %is0, i64 4096, i64 4128
+  %mul = mul i64 %x, -16
+  %target = add i64 %mul, %sel
+  %cmp = icmp eq i64 %target, 4096
+  br i1 %cmp, label %arm_t, label %arm_f
+arm_t:
+  %rt = add i64 %x, 10
+  ret i64 %rt
+arm_f:
+  %rf = add i64 %x, 41
+  ret i64 %rf
+}
+)";
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt, nullptr);
+    karyo::passes::propagate_branch_conditions(opt->module());
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+
+    llvm::Function* fn = opt->module().getFunction("non_bool_not_simplified");
+    ASSERT_NE(fn, nullptr);
+    auto* entry_br = llvm::dyn_cast<llvm::BranchInst>(fn->getEntryBlock().getTerminator());
+    ASSERT_NE(entry_br, nullptr);
+    EXPECT_EQ(entry_br->getCondition()->getName(), "cmp") << opt->to_ir_string();
+    EXPECT_FALSE(get_ret_const(find_block(fn, "arm_t")).has_value()) << opt->to_ir_string();
+    EXPECT_FALSE(get_ret_const(find_block(fn, "arm_f")).has_value()) << opt->to_ir_string();
+  }
+
+  // 5. Negative soundness: `freeze`, overflowing `add nsw`, and untaken-select-arm poison
+  //    must fail closed (or only select poison-strict ancestors).
+  {
+    const std::string ir_freeze = R"(
+define i64 @freeze_cone_not_simplified(i64 %x) {
+entry:
+  %b01 = and i64 %x, 1
+  %fb = freeze i64 %b01
+  %mul = mul i64 %fb, 16
+  %target = add i64 %mul, 4096
+  %cmp = icmp eq i64 %target, 4096
+  br i1 %cmp, label %arm_t, label %arm_f
+arm_t:
+  ret i64 %fb
+arm_f:
+  ret i64 %fb
+}
+)";
+    auto opt_fr = karyo::LiftedModule::from_ir(ir_freeze, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_fr, nullptr);
+    karyo::passes::propagate_branch_conditions(opt_fr->module());
+    std::string err;
+    ASSERT_TRUE(opt_fr->verify(&err)) << err;
+    auto* fn_fr = opt_fr->module().getFunction("freeze_cone_not_simplified");
+    ASSERT_NE(fn_fr, nullptr);
+    auto* br_fr = llvm::dyn_cast<llvm::BranchInst>(fn_fr->getEntryBlock().getTerminator());
+    ASSERT_NE(br_fr, nullptr);
+    EXPECT_EQ(br_fr->getCondition()->getName(), "cmp") << opt_fr->to_ir_string();
+
+    const std::string ir_nsw = R"(
+define i64 @nsw_overflow_cone_not_simplified(i64 %x) {
+entry:
+  %b01 = and i64 %x, 1
+  %ov = add nsw i64 %b01, 9223372036854775807
+  %cmp = icmp eq i64 %ov, 9223372036854775807
+  br i1 %cmp, label %arm_t, label %arm_f
+arm_t:
+  ret i64 1
+arm_f:
+  ret i64 2
+}
+)";
+    auto opt_nsw = karyo::LiftedModule::from_ir(ir_nsw, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_nsw, nullptr);
+    karyo::passes::propagate_branch_conditions(opt_nsw->module());
+    ASSERT_TRUE(opt_nsw->verify(&err)) << err;
+    auto* fn_nsw = opt_nsw->module().getFunction("nsw_overflow_cone_not_simplified");
+    ASSERT_NE(fn_nsw, nullptr);
+    auto* br_nsw = llvm::dyn_cast<llvm::BranchInst>(fn_nsw->getEntryBlock().getTerminator());
+    ASSERT_NE(br_nsw, nullptr);
+    EXPECT_EQ(br_nsw->getCondition()->getName(), "cmp") << opt_nsw->to_ir_string();
+
+    const std::string ir_untaken = R"(
+define i64 @untaken_select_poison_picks_strict_dep(i1 %a, i1 %b) {
+entry:
+  %dead = xor i1 %b, %b
+  %bad = xor i1 %a, %dead
+  %not_a = xor i1 %a, true
+  %taut = or i1 %a, %not_a
+  %cond = select i1 %taut, i1 %a, i1 %bad
+  br i1 %cond, label %arm_t, label %arm_f
+arm_t:
+  ret i64 1
+arm_f:
+  ret i64 2
+}
+)";
+    auto opt_un = karyo::LiftedModule::from_ir(ir_untaken, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_un, nullptr);
+    karyo::passes::propagate_branch_conditions(opt_un->module());
+    ASSERT_TRUE(opt_un->verify(&err)) << err;
+    auto* fn_un = opt_un->module().getFunction("untaken_select_poison_picks_strict_dep");
+    ASSERT_NE(fn_un, nullptr);
+    auto* br_un = llvm::dyn_cast<llvm::BranchInst>(fn_un->getEntryBlock().getTerminator());
+    ASSERT_NE(br_un, nullptr);
+    EXPECT_EQ(br_un->getCondition()->getName(), "a") << opt_un->to_ir_string();
+  }
+}
+
+TEST(Phase2PassesTest, ForwardAllocaLoadsAndDseNarrowDynamicGepConditionalStore) {
+  // 1. Dynamic-GEP conditional store `sub nsw 64096, (and (shl (zext i1 %c), 3), 4294967288)`
+  //    touches only offsets 64088 and 64096; unrelated offset 64000 forwards while 64096 invalidates.
+  {
+    const std::string ir = R"(
+define i64 @dyn_gep_cond_store_forward(i1 %c) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %p64000 = getelementptr inbounds i8, ptr %karyo_cstack, i64 64000
+  %p64088 = getelementptr inbounds i8, ptr %karyo_cstack, i64 64088
+  %p64096 = getelementptr inbounds i8, ptr %karyo_cstack, i64 64096
+  store i64 1234605616436508552, ptr %p64000, align 8
+  store i64 888888, ptr %p64088, align 8
+  store i64 999999, ptr %p64096, align 8
+
+  %flag = zext i1 %c to i64
+  %sh = shl i64 %flag, 3
+  %masked = and i64 %sh, 4294967288
+  %off = sub nsw i64 64096, %masked
+  %ptr = getelementptr i8, ptr %karyo_cstack, i64 %off
+  store i64 3735928559, ptr %ptr, align 1
+
+  %r64000 = load i64, ptr %p64000, align 8
+  %r64096 = load i64, ptr %p64096, align 8
+  %sum = add i64 %r64000, %r64096
+  ret i64 %sum
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt->module()), 1u) << opt->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err;
+    const std::string out_ir = opt->to_ir_string();
+    EXPECT_NE(out_ir.find("add i64 1234605616436508552, %r64096"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("%r64096 = load i64, ptr %p64096"), std::string::npos) << out_ir;
+
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+
+  // 2. KnownBits-bounded `(and (shl %unk, 3), 8)` touches only offsets 64088 and 64096.
+  {
+    const std::string ir = R"(
+define i64 @dyn_gep_knownbits_store_forward(i64 %unk) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %p64000 = getelementptr inbounds i8, ptr %karyo_cstack, i64 64000
+  %p64088 = getelementptr inbounds i8, ptr %karyo_cstack, i64 64088
+  %p64096 = getelementptr inbounds i8, ptr %karyo_cstack, i64 64096
+  store i64 111111, ptr %p64000, align 8
+  store i64 222222, ptr %p64088, align 8
+  store i64 333333, ptr %p64096, align 8
+
+  %sh = shl i64 %unk, 3
+  %masked = and i64 %sh, 8
+  %off = sub i64 64096, %masked
+  %ptr = getelementptr i8, ptr %karyo_cstack, i64 %off
+  store i64 777, ptr %ptr, align 1
+
+  %r64000 = load i64, ptr %p64000, align 8
+  %r64088 = load i64, ptr %p64088, align 8
+  %sum = add i64 %r64000, %r64088
+  ret i64 %sum
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt->module()), 1u) << opt->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err;
+    const std::string out_ir = opt->to_ir_string();
+    EXPECT_NE(out_ir.find("add i64 111111, %r64088"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("%r64088 = load i64, ptr %p64088"), std::string::npos) << out_ir;
+
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+
+  // 3. Sibling `eliminate_dead_alloca_stores`: dead store at unrelated offset 64000 before a
+  //    dynamic-GEP load at `{64088, 64096}` and overwrite at 64000 is eliminated, while 64088 stays.
+  {
+    const std::string ir = R"(
+define i64 @dse_narrow_dyn_gep_load(i1 %c) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %p64000 = getelementptr inbounds i8, ptr %karyo_cstack, i64 64000
+  %p64088 = getelementptr inbounds i8, ptr %karyo_cstack, i64 64088
+  %p64096 = getelementptr inbounds i8, ptr %karyo_cstack, i64 64096
+  store i64 111, ptr %p64000, align 8
+  store i64 222, ptr %p64088, align 8
+  store i64 444, ptr %p64096, align 8
+
+  %flag = zext i1 %c to i64
+  %sh = shl i64 %flag, 3
+  %masked = and i64 %sh, 4294967288
+  %off = sub nsw i64 64096, %masked
+  %ptr = getelementptr i8, ptr %karyo_cstack, i64 %off
+  %dyn_v = load i64, ptr %ptr, align 1
+
+  store i64 333, ptr %p64000, align 8
+  %r64000 = load i64, ptr %p64000, align 8
+  %sum = add i64 %dyn_v, %r64000
+  ret i64 %sum
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+
+    EXPECT_EQ(karyo::passes::eliminate_dead_alloca_stores(opt->module()), 1u) << opt->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err;
+    const std::string out_ir = opt->to_ir_string();
+    EXPECT_EQ(out_ir.find("store i64 111,"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("store i64 222,"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("store i64 333,"), std::string::npos) << out_ir;
+
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason;
+  }
+
+  // 4. Negative soundness: unbounded dynamic GEP `(shl %unk, 3)` (no mask) must still invalidate 64000.
+  {
+    const std::string ir = R"(
+define i64 @unbounded_dyn_gep_invalidates_all(i64 %unk) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %p64000 = getelementptr inbounds i8, ptr %karyo_cstack, i64 64000
+  store i64 1234605616436508552, ptr %p64000, align 8
+
+  %sh = shl i64 %unk, 3
+  %ptr = getelementptr i8, ptr %karyo_cstack, i64 %sh
+  store i64 777, ptr %ptr, align 1
+
+  %r64000 = load i64, ptr %p64000, align 8
+  ret i64 %r64000
+}
+)";
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt->module()), 0u) << opt->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err;
+    EXPECT_NE(opt->to_ir_string().find("%r64000 = load i64, ptr %p64000"), std::string::npos) << opt->to_ir_string();
+  }
+}
+
+TEST(Phase2PassesTest, LocalizeStackFrameHandlesAddSubBoundedAndSignedDynOffset) {
+  // 1. Bounded `add (sub %base, %dyn), 64096` and signed negative dynamic offset `add (add %base, 64096), %neg`
+  //    both localize from `addrspace(1)` onto `%karyo_cstack` `addrspace(0)` GEPs.
+  {
+    const std::string ir = R"(
+define i64 @localize_add_sub_and_signed_dyn(ptr addrspace(1) %ext8, ptr addrspace(1) %ext64) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+
+  ; Case 1: add (sub %base, (and (shl (zext i8 %b), 3), 4294967288)), 64096
+  %b = load i8, ptr addrspace(1) %ext8, align 1
+  %bz = zext i8 %b to i64
+  %bsh = shl i64 %bz, 3
+  %dyn = and i64 %bsh, 4294967288
+  %sub = sub i64 %base, %dyn
+  %add1 = add i64 %sub, 64096
+  %p1 = inttoptr i64 %add1 to ptr addrspace(1)
+  store i64 99, ptr addrspace(1) %p1, align 8
+
+  ; Case 2: add (add %base, 64096), (sub 0, (and (shl %u, 3), 8))
+  %u = load i64, ptr addrspace(1) %ext64, align 8
+  %ush = shl i64 %u, 3
+  %um = and i64 %ush, 8
+  %neg = sub i64 0, %um
+  %base64096 = add i64 %base, 64096
+  %add2 = add i64 %base64096, %neg
+  %p2 = inttoptr i64 %add2 to ptr addrspace(1)
+  %v2 = load i64, ptr addrspace(1) %p2, align 8
+  ret i64 %v2
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 5368709120, i64 5368774656, i64 5368709120, i64 5368774656, !"karyo_cstack"}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    const uint32_t changed = karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64);
+    EXPECT_GE(changed, 2u) << lm->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+
+    const llvm::Function* fn = lm->module().getFunction("localize_add_sub_and_signed_dyn");
+    ASSERT_NE(fn, nullptr);
+    bool saw_as0_store99 = false;
+    bool saw_as0_load64 = false;
+    for (const auto& BB : *fn) {
+      for (const auto& I : BB) {
+        if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+          EXPECT_EQ(st->getPointerAddressSpace(), 0u) << lm->to_ir_string();
+          EXPECT_FALSE(llvm::isa<llvm::IntToPtrInst>(st->getPointerOperand())) << lm->to_ir_string();
+          if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(st->getValueOperand()); ci && ci->equalsInt(99)) {
+            saw_as0_store99 = true;
+          }
+        } else if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+          if (ld->getPointerOperand() == fn->getArg(0) || ld->getPointerOperand() == fn->getArg(1)) {
+            EXPECT_EQ(ld->getPointerAddressSpace(), 1u) << lm->to_ir_string();
+          } else {
+            EXPECT_EQ(ld->getPointerAddressSpace(), 0u) << lm->to_ir_string();
+            EXPECT_FALSE(llvm::isa<llvm::IntToPtrInst>(ld->getPointerOperand())) << lm->to_ir_string();
+            saw_as0_load64 = true;
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(saw_as0_store99) << lm->to_ir_string();
+    EXPECT_TRUE(saw_as0_load64) << lm->to_ir_string();
+  }
+
+  // 2. Negative soundness: unbounded `sub %base, (load i64, ptr addrspace(1) %ext64)` must stay in `addrspace(1)`.
+  {
+    const std::string ir = R"(
+define i64 @localize_unbounded_sub_stays_as1(ptr addrspace(1) %ext64) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+  %unk = load i64, ptr addrspace(1) %ext64, align 8
+  %sub = sub i64 %base, %unk
+  %p = inttoptr i64 %sub to ptr addrspace(1)
+  store i64 77, ptr addrspace(1) %p, align 8
+  %v = load i64, ptr addrspace(1) %p, align 8
+  ret i64 %v
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 5368709120, i64 5368774656, i64 5368709120, i64 5368774656, !"karyo_cstack"}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    const uint32_t changed = karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64);
+    EXPECT_EQ(changed, 0u) << lm->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out_ir = lm->to_ir_string();
+    EXPECT_NE(out_ir.find("store i64 77, ptr addrspace(1)"), std::string::npos) << out_ir;
+    EXPECT_NE(out_ir.find("%v = load i64, ptr addrspace(1)"), std::string::npos) << out_ir;
+  }
+}

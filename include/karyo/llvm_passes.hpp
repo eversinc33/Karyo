@@ -147,6 +147,10 @@ uint32_t canonicalize_constant_calls(llvm::Module& mod, const std::vector<std::p
 /// Live timing/CPUID calls are preserved intact so LLVM GVN never CSEs distinct timestamps.
 uint32_t strip_dead_timing(llvm::Module& mod);
 
+/// Strips internal `"karyo.ret"`, `"karyo.rsp"`, and `"karyo.regs"` operand bundles from all call
+/// instructions in `mod`. Returns the number of call instructions rewritten.
+uint32_t strip_site_bundles(llvm::Module& mod);
+
 /// Clones a `LoadInst` or `StoreInst` targeting `new_ptr`, preserving alignment, atomicity,
 /// volatility, and metadata (and replacing uses for loads).
 bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, llvm::IRBuilderBase& B);
@@ -385,6 +389,15 @@ struct StripDeadTimingPass : llvm::PassInfoMixin<StripDeadTimingPass> {
   }
 };
 
+struct StripSiteBundlesPass : llvm::PassInfoMixin<StripSiteBundlesPass> {
+  llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
+    if (passes::strip_site_bundles(mod) == 0) return llvm::PreservedAnalyses::all();
+    llvm::PreservedAnalyses pa;
+    pa.preserveSet<llvm::CFGAnalyses>();
+    return pa;
+  }
+};
+
 namespace detail {
 
 inline bool parse_pass_params(llvm::StringRef name, llvm::StringRef& base_out,
@@ -424,7 +437,8 @@ inline bool is_karyo_pass_name(llvm::StringRef name) {
          base == "smt_branch_cmp" || base == "smt_indirect_br" || base == "cleanup_split_phis" ||
          base == "forward_alloca_loads" || base == "dead_alloca_stores" || base == "dead_alloca" ||
          base == "localize_stack_frame" || base == "scalarize_allocas" || base == "prune_dead_clobber_ranges" ||
-         base == "prune_covered_switches" || base == "canonicalize_constant_calls" || base == "strip_dead_timing";
+         base == "prune_covered_switches" || base == "canonicalize_constant_calls" || base == "strip_dead_timing" ||
+         base == "strip_site_bundles";
 }
 
 /// Register all Karyo `PassInfoMixin` passes on an LLVM `PassBuilder` so they compose natively
@@ -619,6 +633,11 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
     if (base == "strip_dead_timing") {
       if (!params.empty()) return false;
       mpm.addPass(StripDeadTimingPass{});
+      return true;
+    }
+    if (base == "strip_site_bundles") {
+      if (!params.empty()) return false;
+      mpm.addPass(StripSiteBundlesPass{});
       return true;
     }
     return false;

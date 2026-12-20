@@ -1,5 +1,4 @@
 #include "post_opt.hpp"
-#include "eval_lift.hpp"
 
 #include <karyo/iat_binding.hpp>
 #include <karyo/intrinsics.hpp>
@@ -83,7 +82,7 @@ PostOptResult ConcolicPostOptimizer::run_regs_only() {
   if (auto* kf = mod_->getFunction(intrinsics::kSymKeepArena); kf && kf->use_empty()) {
     kf->eraseFromParent();
   }
-  if (strip_internal_site_bundles(*mod_)) {
+  if (!ctx_.opts.post_opt.keep_site_bundles && passes::strip_site_bundles(*mod_) > 0) {
     ctx_.lm.run_passes("function(dce,adce)");
   }
   return std::move(result_);
@@ -280,7 +279,9 @@ PostOptResult ConcolicPostOptimizer::run_full() {
     ctx_.lm.run_passes(round3_pipe, &ctx_.overlay);
   }
   bool post_clean = resolve_folded_constant_indirect_calls();
-  post_clean |= strip_internal_site_bundles(*mod_);
+  if (!ctx_.opts.post_opt.keep_site_bundles) {
+    post_clean |= (passes::strip_site_bundles(*mod_) > 0);
+  }
   if (post_clean) {
     ctx_.lm.run_passes("dce,adce,simplifycfg", &ctx_.overlay);
   }

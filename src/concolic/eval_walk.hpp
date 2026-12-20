@@ -110,11 +110,12 @@ class EvalStateView final : public ConcolicStateView {
   EvalStateView(const EvalState& state, const WalkPathMeta& meta, const OverlayMap& overlay,
                 const EvalRegLayout& layout, const ConcolicOptions& opts, const std::vector<MemoryArenaSpec>& arenas,
                 VA pc_va = 0, ValueGraph* graph = nullptr,
-                std::function<std::optional<uint64_t>(ValueId)> sym_const_resolver = {});
+                std::function<std::optional<uint64_t>(ValueId)> sym_const_resolver = {}, VA from_va = 0);
 
   std::optional<uint64_t> read_reg(const std::string& name) const override;
   std::optional<uint64_t> read_mem(VA va, uint32_t size) const override;
   VA pc() const override { return pc_va_; }
+  VA from_va() const override { return from_va_; }
 
  private:
   std::optional<uint8_t> read_byte(VA va) const;
@@ -128,6 +129,7 @@ class EvalStateView final : public ConcolicStateView {
   VA pc_va_ = 0;
   ValueGraph* graph_ = nullptr;
   std::function<std::optional<uint64_t>(ValueId)> sym_const_resolver_;
+  VA from_va_ = 0;
 };
 
 enum class WalkTargetKind : uint8_t {
@@ -239,7 +241,7 @@ class EvalWalkEnv {
   VA eval_vpc(const EvalState& state, const WalkPathMeta& meta) const;
   uint64_t track_rsp_for(VA next_addr, const EvalState& state) const;
   ConcolicNodeKey make_node_key(const EvalState& state, const WalkPathMeta& meta, VA next_addr, VA cur_vpc,
-                                uint64_t rsp_key, uint32_t split_id) const;
+                                uint64_t rsp_key, uint32_t split_id, VA from_addr = 0) const;
 
   int infer_stack_arity(const EvalState& state, VA sp_at_call, int min_arity,
                         std::optional<int> max_stack_args = std::nullopt) const;
@@ -803,6 +805,10 @@ class EvalWalk {
   /// Records a per-target-case full-width architectural GPR (`compact_off`) override on open site `site_id`.
   bool recover_site_case_reg(uint64_t site_id, VA target_va, uint32_t compact_off, VA reg_va, bool is_stack_ptr);
 
+  /// Concretizes proven-constant local-stack bytes `[va, va + bytes.size())` in the saved snapshot
+  /// of open site `site_id`, filling only bytes that are not already concrete.
+  bool recover_site_mem(uint64_t site_id, VA va, const std::vector<uint8_t>& bytes);
+
   /// Closes the open default on a `Switch` terminator owned by `site_id` (collapsing 1-case switches to `Branch`).
   bool close_open_switch_default(uint64_t site_id);
 
@@ -981,8 +987,20 @@ class EvalWalk {
   uint64_t next_clobber_site_id_ = 1;
   uint64_t eval_clock_ = 0;
   uint32_t indirect_expansions_used_ = 0;
+  struct SavedExpandedSite {
+    WalkNodeKey source_key;
+    std::vector<VA> targets;
+    VA insn_va = 0;
+    VA block_va = 0;
+    VA vpc = 0;
+    bool bypass_defer = false;
+  };
+  void record_torn_down_expanded_site(const WalkNode& node);
+  const SavedExpandedSite* find_saved_expanded_targets(const WalkNode& node, VA site_pc) const;
+
   std::unordered_map<uint64_t, uint32_t> site_id_to_node_;
-  std::map<WalkNodeKey, std::vector<VA>> expanded_node_targets_;
+  std::map<WalkNodeKey, SavedExpandedSite> expanded_node_targets_;
+  std::map<std::pair<VA, VA>, std::vector<SavedExpandedSite>> rebuild_torn_down_targets_;
   std::unordered_map<std::string, EvalWalkEnv::CallAbiPlan> declared_extern_sigs_;
   std::unordered_set<uint32_t> reemit_prev_outgoing_;
   std::unordered_set<uint32_t> reemit_reattached_;

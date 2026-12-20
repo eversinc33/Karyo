@@ -3261,17 +3261,26 @@ TEST(EvalWalkTest, OpenIndirectSwitchPreservesHasRecoveredState) {
   ASSERT_TRUE(hdr_node->term.open_site.has_value());
   EXPECT_TRUE(hdr_node->term.open_site->has_recovered_state);
 
-  // Step 2: Extending the open Switch with a back-edge target must still refrain from caching
-  // targets into `expanded_node_targets_` because `has_recovered_state` is true.
+  // Step 2: Extending the open Switch with a back-edge target triggers a loop-header rebuild that
+  // preserves both injected targets with an open default, while dropping stale pre-loop recovered state.
   ASSERT_TRUE(walk.inject_site_targets(sid, {va_tloop}, /*keep_open_default=*/true));
   walk.continue_run();
 
   hdr_node = find_hdr();
   ASSERT_NE(hdr_node, nullptr);
   EXPECT_TRUE(hdr_node->is_loop_header);
-  EXPECT_EQ(hdr_node->term.kind, WalkTerminator::Kind::OpenIndirect);
-  EXPECT_TRUE(hdr_node->term.cases.empty());
-  EXPECT_TRUE(hdr_node->term.open_site.has_value());
+  ASSERT_EQ(hdr_node->term.kind, WalkTerminator::Kind::Switch);
+  ASSERT_EQ(hdr_node->term.cases.size(), 2u);
+  std::set<VA> case_vas;
+  for (const auto& sc : hdr_node->term.cases) {
+    case_vas.insert(sc.value);
+  }
+  EXPECT_TRUE(case_vas.contains(va_texit));
+  EXPECT_TRUE(case_vas.contains(va_tloop));
+  ASSERT_TRUE(hdr_node->term.open_site.has_value());
+  EXPECT_FALSE(hdr_node->term.open_site->has_recovered_state);
+  const auto sp_after = hdr_node->term.open_site->state_snapshot.read_known_reg(env.layout().sp_off(), 8);
+  EXPECT_NE(sp_after, std::optional<uint64_t>(0x140002000ULL));
 }
 
 TEST(EvalWalkTest, SymbolicStackStoreConditionalPreservesUnrelatedSlots) {
@@ -3578,4 +3587,276 @@ TEST(EvalWalkTest, HashCallStackSeparatesSharedHelperCallsUnderSymbolicRsp) {
   const std::vector<VA> exp2 = {ret_site_2};
   EXPECT_EQ(helper_stacks[0], exp1);
   EXPECT_EQ(helper_stacks[1], exp2);
+}
+
+TEST(EvalWalkTest, LoopHeaderRebuildPreservesInjectedTargetsSelfAndMultiBlock) {
+  // Subtest A: self-loop (`hdr -> hdr | exit`) with `recover_site_rsp` + `inject_site_targets`
+  // closes cleanly in 1 rebuild, retains the back-edge in `hdr.incoming`, and stabilizes.
+  {
+    constexpr VA base = 0x140001000ULL;
+    constexpr VA va_hdr = base + 0x10;
+    constexpr VA va_exit = base + 0x40;
+
+    std::vector<uint8_t> text(0x80, 0xCC);
+    // entry: mov r11d, 0; jmp va_hdr
+    const std::vector<uint8_t> entry = {0x41, 0xBB, 0x00, 0x00, 0x00, 0x00, 0xEB, 0x08};
+    std::memcpy(text.data(), entry.data(), entry.size());
+    // hdr: add r11d, 1; jmp r8
+    const std::vector<uint8_t> hdr = {0x41, 0x83, 0xC3, 0x01, 0x41, 0xFF, 0xE0};
+    std::memcpy(text.data() + 0x10, hdr.data(), hdr.size());
+    // exit: mov eax, 42; ret
+    const std::vector<uint8_t> texit = {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
+    std::memcpy(text.data() + 0x40, texit.data(), texit.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.indirect.finite_domain = false;
+    opts.budgets.max_node_splits = 0;
+    opts.budgets.max_concrete_loop_iters = 0;
+    opts.node_key.hash_call_stack = false;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    auto find_hdr = [&]() -> const WalkNode* {
+      for (const auto& n : walk.nodes()) {
+        if (!n.dead && n.key.is_block_entry() && n.addr == va_hdr) return &n;
+      }
+      return nullptr;
+    };
+
+    const WalkNode* hdr_node = find_hdr();
+    ASSERT_NE(hdr_node, nullptr);
+    ASSERT_EQ(hdr_node->term.kind, WalkTerminator::Kind::OpenIndirect);
+    ASSERT_TRUE(hdr_node->term.open_site.has_value());
+    const uint64_t sid = hdr_node->term.open_site->site_id;
+
+    ASSERT_TRUE(walk.recover_site_rsp(sid, opts.stack_top - 8, /*is_stack_ptr=*/true));
+    ASSERT_TRUE(walk.inject_site_targets(sid, {va_hdr, va_exit}, /*keep_open_default=*/true));
+    walk.continue_run();
+
+    hdr_node = find_hdr();
+    ASSERT_NE(hdr_node, nullptr);
+    EXPECT_TRUE(hdr_node->is_loop_header);
+    EXPECT_EQ(hdr_node->revisit_count, 1u);
+    ASSERT_EQ(hdr_node->term.kind, WalkTerminator::Kind::Switch);
+    ASSERT_EQ(hdr_node->term.cases.size(), 2u);
+    std::set<VA> case_vas;
+    for (const auto& sc : hdr_node->term.cases) {
+      case_vas.insert(sc.value);
+    }
+    EXPECT_TRUE(case_vas.contains(va_hdr));
+    EXPECT_TRUE(case_vas.contains(va_exit));
+    ASSERT_TRUE(hdr_node->term.open_site.has_value());
+    EXPECT_FALSE(hdr_node->term.open_site->has_recovered_state);
+
+    ASSERT_EQ(hdr_node->incoming.size(), 2u);
+    bool has_back_edge = false;
+    for (const auto& inc : hdr_node->incoming) {
+      if (inc.is_back_edge) has_back_edge = true;
+    }
+    EXPECT_TRUE(has_back_edge);
+
+    const uint32_t emitted_before = walk.nodes_emitted();
+    walk.continue_run();
+    EXPECT_EQ(walk.nodes_emitted(), emitted_before);
+  }
+
+  // Subtest B: multi-block cycle (`H -> B -> C -> H`) where widening `RSP` at `H` shifts `C`'s
+  // `WalkNodeKey` (`track_rsp_in_ranges` on `C`), replaying `C`'s injected back-edge target via
+  // `rebuild_torn_down_targets_` and converging cleanly.
+  {
+    constexpr VA base = 0x140001000ULL;
+    constexpr VA va_H = base + 0x10;
+    constexpr VA va_B = base + 0x20;
+    constexpr VA va_C = base + 0x30;
+    constexpr VA va_exit = base + 0x50;
+
+    std::vector<uint8_t> text(0x80, 0xCC);
+    // entry: mov r11d, 0; jmp va_H
+    const std::vector<uint8_t> entry = {0x41, 0xBB, 0x00, 0x00, 0x00, 0x00, 0xEB, 0x08};
+    std::memcpy(text.data(), entry.data(), entry.size());
+    // H: add r11d, 1; jmp va_B
+    const std::vector<uint8_t> blk_H = {0x41, 0x83, 0xC3, 0x01, 0xEB, 0x0A};
+    std::memcpy(text.data() + 0x10, blk_H.data(), blk_H.size());
+    // B: nop; jmp va_C
+    const std::vector<uint8_t> blk_B = {0x90, 0xEB, 0x0D};
+    std::memcpy(text.data() + 0x20, blk_B.data(), blk_B.size());
+    // C: jmp r8
+    const std::vector<uint8_t> blk_C = {0x41, 0xFF, 0xE0};
+    std::memcpy(text.data() + 0x30, blk_C.data(), blk_C.size());
+    // exit: mov eax, 7; ret
+    const std::vector<uint8_t> blk_exit = {0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};
+    std::memcpy(text.data() + 0x50, blk_exit.data(), blk_exit.size());
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 3;
+    opts.indirect.finite_domain = false;
+    opts.budgets.max_node_splits = 0;
+    opts.budgets.max_concrete_loop_iters = 0;
+    opts.node_key.hash_call_stack = false;
+    opts.node_key.track_rsp_in_ranges = {{va_C, va_C + 1}};
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    auto find_block = [&](VA va) -> const WalkNode* {
+      for (const auto& n : walk.nodes()) {
+        if (!n.dead && n.key.is_block_entry() && n.addr == va) return &n;
+      }
+      return nullptr;
+    };
+
+    const WalkNode* c_before = find_block(va_C);
+    ASSERT_NE(c_before, nullptr);
+    EXPECT_EQ(c_before->key.base.rsp, opts.stack_top);
+    ASSERT_EQ(c_before->term.kind, WalkTerminator::Kind::OpenIndirect);
+    ASSERT_TRUE(c_before->term.open_site.has_value());
+    const uint64_t sid = c_before->term.open_site->site_id;
+
+    ASSERT_TRUE(walk.recover_site_rsp(sid, opts.stack_top - 8, /*is_stack_ptr=*/true));
+    ASSERT_TRUE(walk.inject_site_targets(sid, {va_H, va_exit}, /*keep_open_default=*/true));
+    walk.continue_run();
+
+    const WalkNode* h_after = find_block(va_H);
+    ASSERT_NE(h_after, nullptr);
+    EXPECT_TRUE(h_after->is_loop_header);
+    ASSERT_EQ(h_after->incoming.size(), 2u);
+    bool h_has_back = false;
+    for (const auto& inc : h_after->incoming) {
+      if (inc.is_back_edge) h_has_back = true;
+    }
+    EXPECT_TRUE(h_has_back);
+
+    const WalkNode* c_after = find_block(va_C);
+    ASSERT_NE(c_after, nullptr);
+    EXPECT_EQ(c_after->key.base.rsp, 0u);  // Key shifted after `H` widened `RSP`.
+    ASSERT_EQ(c_after->term.kind, WalkTerminator::Kind::Switch);
+    ASSERT_EQ(c_after->term.cases.size(), 2u);
+    std::set<VA> case_vas;
+    for (const auto& sc : c_after->term.cases) {
+      case_vas.insert(sc.value);
+    }
+    EXPECT_TRUE(case_vas.contains(va_H));
+    EXPECT_TRUE(case_vas.contains(va_exit));
+    ASSERT_TRUE(c_after->term.open_site.has_value());
+    EXPECT_FALSE(c_after->term.open_site->has_recovered_state);
+
+    const uint32_t emitted_before = walk.nodes_emitted();
+    walk.continue_run();
+    EXPECT_EQ(walk.nodes_emitted(), emitted_before);
+  }
+}
+
+TEST(EvalWalkTest, RecoverSiteMemSeedsUnknownStackSlotsOnly) {
+  constexpr VA base = 0x140001000ULL;
+  // mov dword ptr [rsp - 0x10], 0x11223344; jmp r8
+  const std::vector<uint8_t> text = {
+      0xC7, 0x44, 0x24, 0xF0, 0x44, 0x33, 0x22, 0x11, 0x41, 0xFF, 0xE0,
+  };
+
+  WalkHarness h(build_pe64(text, {}));
+  ConcolicOptions opts;
+  opts.entry_va = base;
+  opts.num_args = 3;
+  opts.fresh_stack = true;
+  opts.indirect.finite_domain = false;
+
+  EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+  EvalWalk walk(env);
+  walk.run();
+
+  const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+  ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::OpenIndirect);
+  ASSERT_TRUE(entry.term.open_site.has_value());
+  const uint64_t sid = entry.term.open_site->site_id;
+  EXPECT_FALSE(entry.term.open_site->has_recovered_state);
+
+  // Reject non-stack VAs, empty payloads, and VA overflow.
+  EXPECT_FALSE(walk.recover_site_mem(sid, 0x140002000ULL, {0xAA, 0xBB}));
+  EXPECT_FALSE(walk.recover_site_mem(sid, opts.stack_top - 0x20, {}));
+  EXPECT_FALSE(walk.recover_site_mem(sid, UINT64_MAX, {0x01, 0x02}));
+  EXPECT_FALSE(entry.term.open_site->has_recovered_state);
+
+  // Writing strictly over already-concrete local stack bytes must be a no-op returning false.
+  EXPECT_FALSE(walk.recover_site_mem(sid, opts.stack_top - 0x10, {0xFF, 0xEE, 0xDD, 0xCC}));
+  EXPECT_EQ(entry.term.open_site->state_snapshot.read_known_mem(opts.stack_top - 0x10, 4), 0x11223344ULL);
+  EXPECT_FALSE(entry.term.open_site->has_recovered_state);
+
+  // Partial overlap: fills only unknown bytes (`-0x12`, `-0x11`) while preserving concrete `-0x10..-0x0D`.
+  EXPECT_TRUE(walk.recover_site_mem(sid, opts.stack_top - 0x12, {0xAA, 0xBB, 0x99, 0x88}));
+  EXPECT_TRUE(entry.term.open_site->has_recovered_state);
+  EXPECT_EQ(entry.term.open_site->state_snapshot.read_known_mem(opts.stack_top - 0x12, 1), 0xAAULL);
+  EXPECT_EQ(entry.term.open_site->state_snapshot.read_known_mem(opts.stack_top - 0x11, 1), 0xBBULL);
+  EXPECT_EQ(entry.term.open_site->state_snapshot.read_known_mem(opts.stack_top - 0x10, 4), 0x11223344ULL);
+
+  // Unknown 8-byte stack slot seeds all 8 bytes.
+  EXPECT_TRUE(walk.recover_site_mem(sid, opts.stack_top - 0x20, {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}));
+  EXPECT_EQ(entry.term.open_site->state_snapshot.read_known_mem(opts.stack_top - 0x20, 8), 0x0807060504030201ULL);
+
+  // Full 8-byte overwrite of a tracked `mem_stack_ptr` clears provenance without setting `sym_stack_ptr_spilled`.
+  WalkNode* mut_entry = walk.find_site_node(sid);
+  ASSERT_NE(mut_entry, nullptr);
+  const VA full_slot = opts.stack_top - 0x30;
+  const VA partial_slot = opts.stack_top - 0x40;
+  mut_entry->term.open_site->meta_snapshot.mem_stack_ptr[full_slot] = 8;
+  mut_entry->term.open_site->meta_snapshot.mem_stack_ptr[partial_slot] = 8;
+  mut_entry->term.open_site->meta_snapshot.sym_stack_ptr_spilled = false;
+
+  EXPECT_TRUE(walk.recover_site_mem(sid, full_slot, {1, 2, 3, 4, 5, 6, 7, 8}));
+  EXPECT_FALSE(mut_entry->term.open_site->meta_snapshot.mem_stack_ptr.contains(full_slot));
+  EXPECT_FALSE(mut_entry->term.open_site->meta_snapshot.sym_stack_ptr_spilled);
+
+  // Partial 4-byte overwrite of an 8-byte `mem_stack_ptr` must set `sym_stack_ptr_spilled = true`.
+  EXPECT_TRUE(walk.recover_site_mem(sid, partial_slot, {0x78, 0x56, 0x34, 0x12}));
+  EXPECT_FALSE(mut_entry->term.open_site->meta_snapshot.mem_stack_ptr.contains(partial_slot));
+  EXPECT_TRUE(mut_entry->term.open_site->meta_snapshot.sym_stack_ptr_spilled);
+}
+
+TEST(EvalWalkTest, CustomKeyFnReceivesFromVa) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA va_arm0 = base + 0x08;
+  constexpr VA va_arm1 = base + 0x20;
+  constexpr VA va_join = base + 0x40;
+
+  std::vector<uint8_t> text(0x60, 0xCC);
+  // entry (+0x00): test ecx, ecx; jz va_arm1
+  const std::vector<uint8_t> entry = {0x85, 0xC9, 0x0F, 0x84, 0x18, 0x00, 0x00, 0x00};
+  std::memcpy(text.data(), entry.data(), entry.size());
+  // arm0 (+0x08): jmp va_join
+  const std::vector<uint8_t> arm0 = {0xE9, 0x33, 0x00, 0x00, 0x00};
+  std::memcpy(text.data() + 0x08, arm0.data(), arm0.size());
+  // arm1 (+0x20): nop; jmp va_join
+  const std::vector<uint8_t> arm1 = {0x90, 0xE9, 0x1A, 0x00, 0x00, 0x00};
+  std::memcpy(text.data() + 0x20, arm1.data(), arm1.size());
+  // join (+0x40): mov eax, 1; ret
+  const std::vector<uint8_t> join = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
+  std::memcpy(text.data() + 0x40, join.data(), join.size());
+
+  WalkHarness h(build_pe64(text, {}));
+  std::set<std::pair<VA, VA>> seen_edges;
+  ConcolicOptions opts;
+  opts.entry_va = base;
+  opts.num_args = 1;
+  opts.node_key.custom_key_fn = [&](const ConcolicStateView& view, VA next_addr, uint64_t h_in) -> uint64_t {
+    EXPECT_EQ(view.pc(), next_addr);
+    seen_edges.emplace(view.from_va(), next_addr);
+    return h_in;
+  };
+
+  EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+  EvalWalk walk(env);
+  walk.run();
+
+  EXPECT_TRUE(seen_edges.contains({0ULL, base}));
+  EXPECT_TRUE(seen_edges.contains({base, va_arm0}));
+  EXPECT_TRUE(seen_edges.contains({base, va_arm1}));
+  EXPECT_TRUE(seen_edges.contains({va_arm0, va_join}));
+  EXPECT_TRUE(seen_edges.contains({va_arm1, va_join}));
 }

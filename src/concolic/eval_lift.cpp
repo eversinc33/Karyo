@@ -1520,49 +1520,4 @@ EvalLiftResult lift_eval_walk(const EvalWalk& walk, const std::string& func_name
   return lifter.lift();
 }
 
-bool strip_internal_site_bundles(llvm::Module& mod) {
-  std::vector<llvm::CallInst*> to_strip;
-  for (llvm::Function& F : mod) {
-    if (F.isDeclaration()) continue;
-    for (llvm::BasicBlock& BB : F) {
-      for (llvm::Instruction& I : BB) {
-        auto* ci = llvm::dyn_cast<llvm::CallInst>(&I);
-        if (!ci || !ci->hasOperandBundles()) continue;
-        if (ci->getOperandBundle(intrinsics::kBundleSiteRet).has_value() ||
-            ci->getOperandBundle(intrinsics::kBundleSiteRsp).has_value() ||
-            ci->getOperandBundle(intrinsics::kBundleSiteRegs).has_value()) {
-          to_strip.push_back(ci);
-        }
-      }
-    }
-  }
-  if (to_strip.empty()) return false;
-
-  for (llvm::CallInst* old_ci : to_strip) {
-    llvm::SmallVector<llvm::Value*, 8> args(old_ci->args());
-    llvm::SmallVector<llvm::OperandBundleDef, 2> kept_bundles;
-    for (unsigned bi = 0; bi < old_ci->getNumOperandBundles(); ++bi) {
-      auto bu = old_ci->getOperandBundleAt(bi);
-      llvm::StringRef tag = bu.getTagName();
-      if (tag == intrinsics::kBundleSiteRet || tag == intrinsics::kBundleSiteRsp ||
-          tag == intrinsics::kBundleSiteRegs) {
-        continue;
-      }
-      kept_bundles.emplace_back(bu);
-    }
-    llvm::IRBuilder<> B(old_ci);
-    llvm::CallInst* new_ci =
-        B.CreateCall(old_ci->getFunctionType(), old_ci->getCalledOperand(), args, kept_bundles, old_ci->getName());
-    new_ci->setCallingConv(old_ci->getCallingConv());
-    new_ci->setAttributes(old_ci->getAttributes());
-    new_ci->setTailCallKind(old_ci->getTailCallKind());
-    new_ci->copyMetadata(*old_ci);
-    if (!old_ci->getType()->isVoidTy()) {
-      old_ci->replaceAllUsesWith(new_ci);
-    }
-    old_ci->eraseFromParent();
-  }
-  return true;
-}
-
 }  // namespace karyo::concolic

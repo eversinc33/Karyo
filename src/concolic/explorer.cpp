@@ -12,6 +12,7 @@
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
@@ -35,6 +36,7 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -100,6 +102,12 @@ void run_fast_clone_opt(llvm::Module& m, Arch arch, const OverlayMap& overlay, b
     constexpr const char* kPostFoldPasses = "function(sccp,instcombine<max-iterations=4>,simplifycfg)";
     run_llvm_pipeline(m, kPostFoldPasses);
   }
+}
+
+bool has_mem_state_expr(const std::shared_ptr<StateExpr>& e, int depth = 0) {
+  if (!e || depth > 32) return false;
+  if (e->kind == StateExprKind::Mem) return true;
+  return has_mem_state_expr(e->lhs, depth + 1) || has_mem_state_expr(e->rhs, depth + 1);
 }
 
 bool has_const_overlay_region(const OverlayMap& overlay) {
@@ -1554,21 +1562,30 @@ class ExplorerSession {
       }
     }
 
-    // Recover constant RSP (and opt-in constant GPRs via `recover_regs`) from `"karyo.rsp"` /
-    // `"karyo.regs"` operand bundles: first from caller-supplied `resume_module` (if it retains
-    // internal site bundles), then via a fast coalesced clone pass on `last_raw_lift_`.
+    // Recover constant RSP (and opt-in constant GPRs via `recover_regs` / shadow-stack slots)
+    // from `"karyo.rsp"` / `"karyo.regs"` operand bundles and reaching stack stores: first from
+    // caller-supplied `resume_module` (if it retains internal site bundles), then via a fast
+    // coalesced clone pass on `last_raw_lift_`.
     std::unordered_set<uint64_t> gpr_probe_sids;
     std::unordered_map<uint64_t, std::vector<VA>> planned_targets_by_sid;
+    bool want_mem_recovery = false;
     for (uint64_t sid : pending_rsp_sids) {
       if (env_->opts().indirect.recover_regs) {
         gpr_probe_sids.insert(sid);
+      }
+      if (!want_mem_recovery) {
+        if (const WalkNode* sn = walk_->find_site_node(sid); sn && sn->term.open_site) {
+          if (site_needs_mem_recovery(*sn->term.open_site)) {
+            want_mem_recovery = true;
+          }
+        }
       }
       if (auto pit = planned.find(sid); pit != planned.end()) {
         planned_targets_by_sid[sid] = pit->second.targets;
       }
     }
-    if ((env_->opts().indirect.recover_rsp_on_resume || !gpr_probe_sids.empty()) && resume_opts.resume_module &&
-        !pending_rsp_sids.empty()) {
+    if ((env_->opts().indirect.recover_rsp_on_resume || !gpr_probe_sids.empty() || want_mem_recovery) &&
+        resume_opts.resume_module && !pending_rsp_sids.empty()) {
       for (const llvm::Function& cfn : resume_opts.resume_module->module()) {
         if (!cfn.isDeclaration()) {
           probe_site_state_from_func(cfn, pending_rsp_sids, last_bname_to_site_id_,
@@ -1689,6 +1706,37 @@ class ExplorerSession {
     }
   }
 
+  bool has_mem_key_exprs() const {
+    const auto& nk = env_->opts().node_key;
+    if (has_mem_state_expr(nk.vpc_expr)) return true;
+    for (const auto& ke : nk.key_exprs) {
+      if (has_mem_state_expr(ke)) return true;
+    }
+    return false;
+  }
+
+  bool site_needs_mem_recovery(const WalkOpenIndirect& site) const {
+    const auto& opts = env_->opts();
+    const auto& nk = opts.node_key;
+    if (nk.custom_key_fn && opts.indirect.recover_regs) return true;
+    const bool check_vpc = has_mem_state_expr(nk.vpc_expr);
+    bool check_any_ke = false;
+    for (const auto& ke : nk.key_exprs) {
+      if (has_mem_state_expr(ke)) {
+        check_any_ke = true;
+        break;
+      }
+    }
+    if (!check_vpc && !check_any_ke) return false;
+    EvalStateView view(site.state_snapshot, site.meta_snapshot, env_->overlay(), env_->layout(), opts, env_->arenas(),
+                       site.insn_va);
+    if (check_vpc && !view.eval(*nk.vpc_expr).has_value()) return true;
+    for (const auto& ke : nk.key_exprs) {
+      if (has_mem_state_expr(ke) && !view.eval(*ke).has_value()) return true;
+    }
+    return false;
+  }
+
   void probe_site_state_from_func(
       const llvm::Function& cfn, const std::unordered_set<uint64_t>& probe_sids,
       const std::unordered_map<std::string, uint64_t>& bname_to_sid,
@@ -1696,23 +1744,77 @@ class ExplorerSession {
       const std::unordered_map<uint64_t, std::vector<VA>>* planned_targets_by_sid = nullptr) {
     if (probe_sids.empty() || cfn.empty()) return;
 
+    const llvm::DataLayout& cdl = cfn.getParent()->getDataLayout();
     const llvm::AllocaInst* cstack = nullptr;
     const int sidx = env_->stack_alloca_idx();
-    if (sidx >= 0 && static_cast<size_t>(sidx) < env_->arenas().size()) {
-      const auto& sar = env_->arenas()[static_cast<size_t>(sidx)];
-      const std::string stk_name =
-          sar.name.empty() ? ("karyo_arena_" + std::to_string(sidx)) : sanitize_ident(sar.name);
+    const bool has_stack_arena = (sidx >= 0 && static_cast<size_t>(sidx) < env_->arenas().size());
+    const std::string stk_name = has_stack_arena
+                                     ? (env_->arenas()[static_cast<size_t>(sidx)].name.empty()
+                                            ? ("karyo_arena_" + std::to_string(sidx))
+                                            : sanitize_ident(env_->arenas()[static_cast<size_t>(sidx)].name))
+                                     : std::string();
+    VA cstack_base = has_stack_arena ? env_->arenas()[static_cast<size_t>(sidx)].base_va : env_->opts().stack_base;
+    uint64_t cstack_size = has_stack_arena ? env_->arenas()[static_cast<size_t>(sidx)].size : 0;
+
+    auto find_entry_alloca = [&](llvm::StringRef name) -> const llvm::AllocaInst* {
+      if (name.empty()) return nullptr;
       for (const llvm::Instruction& I : cfn.getEntryBlock()) {
-        if (const auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I); ai && ai->getName() == stk_name) {
-          cstack = ai;
-          break;
+        if (const auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I); ai && ai->getName() == name) {
+          return ai;
+        }
+      }
+      return nullptr;
+    };
+
+    if (const auto* nmd = cfn.getParent()->getNamedMetadata(intrinsics::kMdLocalFrame);
+        nmd && nmd->getNumOperands() > 0) {
+      if (const auto* md = nmd->getOperand(0); md && md->getNumOperands() >= 5) {
+        auto get_u64 = [](const llvm::MDOperand& op, uint64_t& out) -> bool {
+          if (const auto* cam = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(op.get())) {
+            if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cam->getValue()); ci && ci->getBitWidth() <= 64) {
+              out = ci->getZExtValue();
+              return true;
+            }
+          }
+          return false;
+        };
+        VA md_stack_base = 0, md_stack_top = 0, frame_lo = 0, frame_hi = 0;
+        const auto* name_mds = llvm::dyn_cast_or_null<llvm::MDString>(md->getOperand(4).get());
+        if (name_mds && get_u64(md->getOperand(0), md_stack_base) && get_u64(md->getOperand(1), md_stack_top) &&
+            get_u64(md->getOperand(2), frame_lo) && get_u64(md->getOperand(3), frame_hi) &&
+            md_stack_base == env_->opts().stack_base && md_stack_top == env_->opts().stack_top &&
+            md_stack_base < md_stack_top && frame_hi > frame_lo) {
+          const uint64_t expected_sz = frame_hi - frame_lo;
+          auto try_match = [&](llvm::StringRef cand) -> const llvm::AllocaInst* {
+            const llvm::AllocaInst* ai = find_entry_alloca(cand);
+            if (!ai || !ai->isStaticAlloca()) return nullptr;
+            llvm::TypeSize tsz = cdl.getTypeAllocSize(ai->getAllocatedType());
+            if (!tsz.isScalable() && tsz.getFixedValue() == expected_sz) return ai;
+            return nullptr;
+          };
+          const llvm::StringRef alloca_name = name_mds->getString();
+          const llvm::AllocaInst* frame_ai = nullptr;
+          if (!alloca_name.empty()) {
+            frame_ai = try_match(alloca_name);
+          } else {
+            frame_ai = try_match("karyo_cstack_frame");
+            if (!frame_ai && !stk_name.empty()) frame_ai = try_match(stk_name);
+          }
+          if (frame_ai) {
+            cstack = frame_ai;
+            cstack_base = frame_lo;
+            cstack_size = expected_sz;
+          }
         }
       }
     }
-    const VA cstack_base = (sidx >= 0 && static_cast<size_t>(sidx) < env_->arenas().size())
-                               ? env_->arenas()[static_cast<size_t>(sidx)].base_va
-                               : env_->opts().stack_base;
-    const llvm::DataLayout& cdl = cfn.getParent()->getDataLayout();
+    if (!cstack && !stk_name.empty()) {
+      cstack = find_entry_alloca(stk_name);
+      if (cstack && cstack_size == 0) {
+        llvm::TypeSize tsz = cdl.getTypeAllocSize(cstack->getAllocatedType());
+        if (!tsz.isScalable()) cstack_size = tsz.getFixedValue();
+      }
+    }
     const uint32_t sp_off = env_->layout().sp_off();
     const uint32_t pb = env_->ptr_bytes();
     const unsigned ptr_bits = env_->ptr_bits();
@@ -1722,13 +1824,30 @@ class ExplorerSession {
       std::optional<std::pair<VA, bool>> val;
       uint32_t seen_count = 0;
     };
+    struct ProbedMem {
+      bool initialized = false;
+      uint32_t seen_count = 0;
+      std::map<int64_t, uint8_t> bytes;
+    };
     std::unordered_map<uint64_t, uint32_t> site_instance_count;
     std::unordered_map<uint64_t, ProbedVal> probed_rsp;
     std::map<std::pair<uint64_t, uint32_t>, ProbedVal> probed_regs;
     std::unordered_map<uint64_t, bool> site_decomp_ok;
     std::map<std::pair<uint64_t, VA>, uint32_t> target_arm_count;
     std::map<std::tuple<uint64_t, VA, uint32_t>, ProbedVal> probed_case_regs;
+    std::unordered_map<uint64_t, ProbedMem> probed_mem;
     const uint64_t ptr_mask = (ptr_bits >= 64) ? ~uint64_t{0} : ((uint64_t{1} << ptr_bits) - 1u);
+
+    auto resolve_call_sid = [&](const llvm::CallInst* call) -> uint64_t {
+      uint64_t sid = get_jump_indirect_site_id(call);
+      if (sid == 0) {
+        const std::string bn = get_site_md_bname(call);
+        if (auto it = bname_to_sid.find(bn); it != bname_to_sid.end()) {
+          sid = it->second;
+        }
+      }
+      return sid;
+    };
 
     auto eval_bundle_reg = [&](const llvm::Value* v, const TargetArm* arm) -> std::optional<std::pair<VA, bool>> {
       if (!v) return std::nullopt;
@@ -1765,13 +1884,7 @@ class ExplorerSession {
         const auto* call = llvm::dyn_cast<llvm::CallInst>(&I);
         if (!call) continue;
 
-        uint64_t sid = get_jump_indirect_site_id(call);
-        if (sid == 0) {
-          const std::string bn = get_site_md_bname(call);
-          if (auto it = bname_to_sid.find(bn); it != bname_to_sid.end()) {
-            sid = it->second;
-          }
-        }
+        const uint64_t sid = resolve_call_sid(call);
         if (sid == 0 || !probe_sids.contains(sid)) continue;
         ++site_instance_count[sid];
 
@@ -1856,6 +1969,446 @@ class ExplorerSession {
       }
     }
 
+    const bool probe_cstack_mem =
+        (cstack != nullptr) && ((gpr_probe_sids != nullptr && !gpr_probe_sids->empty()) || has_mem_key_exprs());
+    if (probe_cstack_mem && !site_instance_count.empty()) {
+      bool cstack_escaped = false;
+      {
+        llvm::SmallVector<const llvm::Value*, 32> ptr_wl{cstack};
+        llvm::DenseSet<const llvm::Value*> ptr_seen{cstack};
+        while (!ptr_wl.empty() && !cstack_escaped) {
+          const llvm::Value* p = ptr_wl.pop_back_val();
+          for (const llvm::User* u : p->users()) {
+            if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(u)) {
+              if (gep->getPointerOperand() != p || ptr_seen.size() >= 2048) {
+                cstack_escaped = true;
+                break;
+              }
+              if (ptr_seen.insert(u).second) ptr_wl.push_back(u);
+            } else if (llvm::isa<llvm::BitCastOperator>(u) || llvm::isa<llvm::AddrSpaceCastOperator>(u)) {
+              if (ptr_seen.size() >= 2048) {
+                cstack_escaped = true;
+                break;
+              }
+              if (ptr_seen.insert(u).second) ptr_wl.push_back(u);
+            } else if (llvm::isa<llvm::LoadInst>(u) || llvm::isa<llvm::LifetimeIntrinsic>(u) ||
+                       llvm::isa<llvm::DbgInfoIntrinsic>(u) || llvm::isa<llvm::CmpInst>(u)) {
+              continue;
+            } else if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(u)) {
+              if (si->getPointerOperand() != p || si->getValueOperand() == p) {
+                cstack_escaped = true;
+                break;
+              }
+            } else if (const auto* msi = llvm::dyn_cast<llvm::MemSetInst>(u)) {
+              if (msi->getRawDest() != p) {
+                cstack_escaped = true;
+                break;
+              }
+            } else if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(u)) {
+              llvm::SmallVector<const llvm::Value*, 32> int_wl{pti};
+              llvm::DenseSet<const llvm::Value*> int_seen{pti};
+              while (!int_wl.empty() && !cstack_escaped) {
+                const llvm::Value* iv = int_wl.pop_back_val();
+                for (const llvm::Use& use : iv->uses()) {
+                  const llvm::User* iu = use.getUser();
+                  if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(iu)) {
+                    const llvm::Function* cal = cb->getCalledFunction();
+                    if (cal && cal->getName() == intrinsics::kJumpIndirect && cb->isBundleOperand(&use)) {
+                      const llvm::StringRef tag = cb->getOperandBundleForOperand(use.getOperandNo()).getTagName();
+                      if (tag == intrinsics::kBundleSiteRet || tag == intrinsics::kBundleSiteRsp ||
+                          tag == intrinsics::kBundleSiteRegs) {
+                        continue;
+                      }
+                    }
+                    cstack_escaped = true;
+                    break;
+                  }
+                  if (llvm::isa<llvm::ICmpInst>(iu)) {
+                    continue;
+                  }
+                  if (llvm::isa<llvm::IntToPtrInst>(iu)) {
+                    cstack_escaped = true;
+                    break;
+                  }
+                  if (const auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(iu)) {
+                    if (ce->getOpcode() == llvm::Instruction::IntToPtr || int_seen.size() >= 256) {
+                      cstack_escaped = true;
+                      break;
+                    }
+                    if (int_seen.insert(iu).second) int_wl.push_back(iu);
+                  } else if (llvm::isa<llvm::BinaryOperator>(iu) || llvm::isa<llvm::CastInst>(iu) ||
+                             llvm::isa<llvm::SelectInst>(iu) || llvm::isa<llvm::PHINode>(iu) ||
+                             llvm::isa<llvm::FreezeInst>(iu)) {
+                    if (int_seen.size() >= 256) {
+                      cstack_escaped = true;
+                      break;
+                    }
+                    if (int_seen.insert(iu).second) int_wl.push_back(iu);
+                  } else {
+                    cstack_escaped = true;
+                    break;
+                  }
+                }
+              }
+            } else if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(u)) {
+              const llvm::Function* cal = cb->getCalledFunction();
+              if (!cal ||
+                  (cal->getName() != intrinsics::kSymKeepArena && cal->getName() != intrinsics::kSymKeepCloneArena &&
+                   cal->getName() != intrinsics::kClobberRange)) {
+                cstack_escaped = true;
+                break;
+              }
+            } else {
+              cstack_escaped = true;
+              break;
+            }
+          }
+        }
+      }
+
+      using ByteMap = std::map<int64_t, uint8_t>;
+      auto erase_bmap_range = [](ByteMap& bm, int64_t lo, uint64_t len) {
+        if (len == 0) return;
+        if (lo < 0) {
+          bm.clear();
+          return;
+        }
+        auto it = bm.lower_bound(lo);
+        if (static_cast<uint64_t>(std::numeric_limits<int64_t>::max() - lo) < len) {
+          bm.erase(it, bm.end());
+          return;
+        }
+        const int64_t hi = lo + static_cast<int64_t>(len);
+        bm.erase(it, bm.lower_bound(hi));
+      };
+      auto resolve_cstack_const_off = [&](const llvm::Value* ptr, int64_t& out_off) -> bool {
+        if (!ptr) return false;
+        llvm::APInt ap = ir::gep_offset_apint(cdl, ptr);
+        const llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(cdl, ap, /*AllowNonInbounds=*/true);
+        if (base != cstack || !ap.isSignedIntN(64)) return false;
+        out_off = ap.getSExtValue();
+        return true;
+      };
+      auto is_other_static_alloca = [&](const llvm::Value* ptr) -> bool {
+        if (!ptr) return false;
+        const llvm::Value* base = llvm::getUnderlyingObject(ptr, 32);
+        const auto* ai = llvm::dyn_cast_or_null<llvm::AllocaInst>(base);
+        return ai != nullptr && ai->isStaticAlloca() && ai != cstack;
+      };
+
+      llvm::ReversePostOrderTraversal<const llvm::Function*> rpot(&cfn);
+      llvm::DenseMap<const llvm::BasicBlock*, ByteMap> exit_bytes;
+      llvm::DenseSet<const llvm::BasicBlock*> visited;
+
+      for (const llvm::BasicBlock* cbb_ptr : rpot) {
+        const llvm::BasicBlock& cbb = *cbb_ptr;
+        const bool is_entry_bb = (&cbb == &cfn.getEntryBlock());
+        ByteMap bmap;
+
+        if (!is_entry_bb) {
+          llvm::SmallVector<const llvm::BasicBlock*, 8> preds;
+          for (const llvm::BasicBlock* p : llvm::predecessors(&cbb)) {
+            preds.push_back(p);
+          }
+          std::sort(preds.begin(), preds.end());
+          preds.erase(std::unique(preds.begin(), preds.end()), preds.end());
+
+          if (preds.size() == 1 && visited.contains(preds[0])) {
+            bmap = exit_bytes[preds[0]];
+          } else if (preds.size() > 1 && preds.size() <= 16) {
+            bool all_visited = true;
+            for (const llvm::BasicBlock* p : preds) {
+              if (!visited.contains(p)) {
+                all_visited = false;
+                break;
+              }
+            }
+            if (all_visited) {
+              const ByteMap& first = exit_bytes[preds[0]];
+              for (const auto& [off, byte_val] : first) {
+                bool all_match = true;
+                for (size_t pi = 1; pi < preds.size(); ++pi) {
+                  const ByteMap& pm = exit_bytes[preds[pi]];
+                  auto it = pm.find(off);
+                  if (it == pm.end() || it->second != byte_val) {
+                    all_match = false;
+                    break;
+                  }
+                }
+                if (all_match) {
+                  bmap.emplace(off, byte_val);
+                }
+              }
+            }
+          }
+        }
+
+        auto is_padding_free_zero_ty = [](const llvm::Type* ty, auto& self, unsigned depth) -> bool {
+          if (!ty || depth > 8) return false;
+          if (const auto* it = llvm::dyn_cast<llvm::IntegerType>(ty)) {
+            return it->getBitWidth() > 0 && (it->getBitWidth() % 8) == 0;
+          }
+          if (const auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(ty)) {
+            const auto* et = llvm::dyn_cast<llvm::IntegerType>(vt->getElementType());
+            return et && et->getBitWidth() > 0 && (et->getBitWidth() % 8) == 0;
+          }
+          if (const auto* at = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+            return self(at->getElementType(), self, depth + 1);
+          }
+          return false;
+        };
+
+        auto is_provably_disjoint_from_cstack = [&](const llvm::Value* ptr,
+                                                    std::optional<uint64_t> access_bytes) -> bool {
+          if (!ptr || !ptr->getType()->isPointerTy()) return false;
+          if (is_other_static_alloca(ptr)) return true;
+          if (llvm::isa<llvm::GlobalVariable>(llvm::getUnderlyingObject(ptr, 32))) return true;
+          if (access_bytes && *access_bytes > 0 && cstack_size > 0 &&
+              cstack_base <= std::numeric_limits<VA>::max() - cstack_size) {
+            if (auto opt_va = ir::extract_const_target_va(ptr, cdl, env_->arch())) {
+              const VA sva = *opt_va;
+              const uint64_t w = *access_bytes;
+              if (sva <= std::numeric_limits<VA>::max() - w &&
+                  (sva + w <= cstack_base || sva >= cstack_base + cstack_size)) {
+                return true;
+              }
+            }
+          }
+          return false;
+        };
+
+        auto ptr_may_alias_cstack = [&](const llvm::Value* ptr, std::optional<uint64_t> access_bytes) -> bool {
+          if (!ptr || !ptr->getType()->isPointerTy()) return false;
+          if (llvm::getUnderlyingObject(ptr, 32) == cstack) return true;
+          if (is_provably_disjoint_from_cstack(ptr, access_bytes)) return false;
+          return cstack_escaped || ptr->getType()->getPointerAddressSpace() == kTargetAS;
+        };
+
+        for (const llvm::Instruction& I : cbb) {
+          if (const auto* call = llvm::dyn_cast<llvm::CallInst>(&I)) {
+            const uint64_t sid = resolve_call_sid(call);
+            if (sid != 0 && probe_sids.contains(sid)) {
+              ProbedMem& pm = probed_mem[sid];
+              if (!pm.initialized) {
+                pm.bytes = bmap;
+                pm.initialized = true;
+                pm.seen_count = 1;
+              } else {
+                for (auto it = pm.bytes.begin(); it != pm.bytes.end();) {
+                  auto bit = bmap.find(it->first);
+                  if (bit == bmap.end() || bit->second != it->second) {
+                    it = pm.bytes.erase(it);
+                  } else {
+                    ++it;
+                  }
+                }
+                ++pm.seen_count;
+              }
+            }
+          }
+
+          if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+            const llvm::Value* ptr = si->getPointerOperand();
+            const llvm::Value* val = si->getValueOperand();
+            const llvm::TypeSize tsz = cdl.getTypeStoreSize(val->getType());
+            const std::optional<uint64_t> acc_w = (!tsz.isScalable() && tsz.getFixedValue() > 0)
+                                                      ? std::optional<uint64_t>(tsz.getFixedValue())
+                                                      : std::nullopt;
+            int64_t off = 0;
+            if (resolve_cstack_const_off(ptr, off)) {
+              if (acc_w && off >= 0) {
+                const uint64_t w = *acc_w;
+                if (!si->isVolatile() && !si->isAtomic() && cdl.isLittleEndian() && w <= 16) {
+                  const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(val);
+                  const bool is_zero_store = (ci && ci->isZero()) || llvm::isa<llvm::ConstantAggregateZero>(val);
+                  if (is_entry_bb && is_zero_store) {
+                    // Entry-block zero stores may originate from InstCombine lowering a synthetic
+                    // entry zero-memset; erase rather than fabricating concrete zeros for unwritten slots.
+                    erase_bmap_range(bmap, off, w);
+                  } else if (ci && ci->getBitWidth() == w * 8) {
+                    const llvm::APInt& apv = ci->getValue();
+                    for (uint64_t k = 0; k < w; ++k) {
+                      if (off <= std::numeric_limits<int64_t>::max() - static_cast<int64_t>(k)) {
+                        bmap[off + static_cast<int64_t>(k)] =
+                            static_cast<uint8_t>(apv.extractBitsAsZExtValue(8, static_cast<unsigned>(k * 8)));
+                      }
+                    }
+                  } else if (llvm::isa<llvm::ConstantAggregateZero>(val) &&
+                             is_padding_free_zero_ty(val->getType(), is_padding_free_zero_ty, 0)) {
+                    for (uint64_t k = 0; k < w; ++k) {
+                      if (off <= std::numeric_limits<int64_t>::max() - static_cast<int64_t>(k)) {
+                        bmap[off + static_cast<int64_t>(k)] = 0;
+                      }
+                    }
+                  } else {
+                    erase_bmap_range(bmap, off, w);
+                  }
+                } else if (!si->isVolatile() && !si->isAtomic()) {
+                  erase_bmap_range(bmap, off, w);
+                } else {
+                  bmap.clear();
+                }
+              } else {
+                bmap.clear();
+              }
+            } else if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(ptr->stripPointerCasts())) {
+              int64_t off_t = 0, off_f = 0;
+              if (!si->isVolatile() && !si->isAtomic() && acc_w &&
+                  resolve_cstack_const_off(sel->getTrueValue(), off_t) &&
+                  resolve_cstack_const_off(sel->getFalseValue(), off_f)) {
+                erase_bmap_range(bmap, off_t, *acc_w);
+                erase_bmap_range(bmap, off_f, *acc_w);
+              } else if (ptr_may_alias_cstack(sel->getTrueValue(), acc_w) ||
+                         ptr_may_alias_cstack(sel->getFalseValue(), acc_w)) {
+                bmap.clear();
+              }
+            } else if (ptr_may_alias_cstack(ptr, acc_w)) {
+              bmap.clear();
+            }
+          } else if (const auto* msi = llvm::dyn_cast<llvm::MemSetInst>(&I)) {
+            const llvm::Value* dest = msi->getRawDest();
+            const auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
+            const bool has_const_len = (len_ci && len_ci->getBitWidth() <= 64);
+            const uint64_t len = has_const_len ? len_ci->getZExtValue() : 0;
+            const std::optional<uint64_t> acc_w = has_const_len ? std::optional<uint64_t>(len) : std::nullopt;
+            int64_t off = 0;
+            if (resolve_cstack_const_off(dest, off)) {
+              if (is_entry_bb) {
+                if (has_const_len) {
+                  erase_bmap_range(bmap, off, len);
+                } else {
+                  bmap.clear();
+                }
+              } else if (!msi->isVolatile() && has_const_len && len <= 256 && off >= 0) {
+                if (const auto* val_ci = llvm::dyn_cast<llvm::ConstantInt>(msi->getValue());
+                    val_ci && val_ci->getBitWidth() == 8) {
+                  const uint8_t fill = static_cast<uint8_t>(val_ci->getZExtValue());
+                  for (uint64_t k = 0; k < len; ++k) {
+                    if (off <= std::numeric_limits<int64_t>::max() - static_cast<int64_t>(k)) {
+                      bmap[off + static_cast<int64_t>(k)] = fill;
+                    }
+                  }
+                } else {
+                  erase_bmap_range(bmap, off, len);
+                }
+              } else if (!msi->isVolatile() && has_const_len) {
+                erase_bmap_range(bmap, off, len);
+              } else {
+                bmap.clear();
+              }
+            } else if (ptr_may_alias_cstack(dest, acc_w)) {
+              bmap.clear();
+            }
+          } else if (const auto* mti = llvm::dyn_cast<llvm::MemTransferInst>(&I)) {
+            const llvm::Value* dest = mti->getRawDest();
+            const auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(mti->getLength());
+            const bool has_const_len = (len_ci && len_ci->getBitWidth() <= 64);
+            const std::optional<uint64_t> acc_w =
+                has_const_len ? std::optional<uint64_t>(len_ci->getZExtValue()) : std::nullopt;
+            int64_t off = 0;
+            if (resolve_cstack_const_off(dest, off)) {
+              if (has_const_len && !mti->isVolatile()) {
+                erase_bmap_range(bmap, off, len_ci->getZExtValue());
+              } else {
+                bmap.clear();
+              }
+            } else if (ptr_may_alias_cstack(dest, acc_w)) {
+              bmap.clear();
+            }
+          } else if (const auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+            const llvm::Value* ptr = rmw->getPointerOperand();
+            const llvm::TypeSize tsz = cdl.getTypeStoreSize(rmw->getValOperand()->getType());
+            const std::optional<uint64_t> acc_w = (!tsz.isScalable() && tsz.getFixedValue() > 0)
+                                                      ? std::optional<uint64_t>(tsz.getFixedValue())
+                                                      : std::nullopt;
+            if (ptr_may_alias_cstack(ptr, acc_w)) {
+              bmap.clear();
+            }
+          } else if (const auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+            const llvm::Value* ptr = cx->getPointerOperand();
+            const llvm::TypeSize tsz = cdl.getTypeStoreSize(cx->getNewValOperand()->getType());
+            const std::optional<uint64_t> acc_w = (!tsz.isScalable() && tsz.getFixedValue() > 0)
+                                                      ? std::optional<uint64_t>(tsz.getFixedValue())
+                                                      : std::nullopt;
+            if (ptr_may_alias_cstack(ptr, acc_w)) {
+              bmap.clear();
+            }
+          } else if (llvm::isa<llvm::FenceInst>(&I)) {
+            if (cstack_escaped) bmap.clear();
+          } else if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+            if (llvm::isa<llvm::DbgInfoIntrinsic>(cb)) {
+              continue;
+            }
+            if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb);
+                ii && (ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
+                       ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end)) {
+              if (ii->arg_size() >= 2) {
+                const llvm::Value* ptr = ii->getArgOperand(1);
+                const auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(ii->getArgOperand(0));
+                int64_t off = 0;
+                if (resolve_cstack_const_off(ptr, off)) {
+                  if (len_ci && len_ci->getBitWidth() <= 64 && !len_ci->isNegative()) {
+                    erase_bmap_range(bmap, off, len_ci->getZExtValue());
+                  } else {
+                    bmap.clear();
+                  }
+                } else if (llvm::getUnderlyingObject(ptr, 32) == cstack) {
+                  bmap.clear();
+                }
+              } else {
+                bmap.clear();
+              }
+              continue;
+            }
+            const llvm::Function* cal = cb->getCalledFunction();
+            if (cal && cal->getName() == intrinsics::kClobberRange) {
+              if (cb->arg_size() >= 2) {
+                const llvm::Value* ptr = cb->getArgOperand(0);
+                const auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(cb->getArgOperand(1));
+                const bool has_const_len = (len_ci && len_ci->getBitWidth() <= 64 && !len_ci->isNegative());
+                const std::optional<uint64_t> acc_w =
+                    has_const_len ? std::optional<uint64_t>(len_ci->getZExtValue()) : std::nullopt;
+                int64_t off = 0;
+                if (resolve_cstack_const_off(ptr, off)) {
+                  if (has_const_len && len_ci->getZExtValue() <= 4096) {
+                    erase_bmap_range(bmap, off, len_ci->getZExtValue());
+                  } else {
+                    bmap.clear();
+                  }
+                } else if (ptr_may_alias_cstack(ptr, acc_w)) {
+                  bmap.clear();
+                }
+              } else {
+                bmap.clear();
+              }
+              continue;
+            }
+            if (cal &&
+                (cal->getName() == intrinsics::kJumpIndirect || cal->getName() == intrinsics::kEntryReg ||
+                 cal->getName() == intrinsics::kSymKeepArena || cal->getName() == intrinsics::kSymKeepCloneArena)) {
+              continue;
+            }
+            if (cb->doesNotAccessMemory() || cb->onlyReadsMemory()) {
+              continue;
+            }
+            if (cstack_escaped) {
+              bmap.clear();
+            } else {
+              for (const llvm::Value* arg : cb->args()) {
+                if (arg->getType()->isPointerTy() && ptr_may_alias_cstack(arg, std::nullopt)) {
+                  bmap.clear();
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        exit_bytes[cbb_ptr] = std::move(bmap);
+        visited.insert(cbb_ptr);
+      }
+    }
+
     for (const auto& [sid, entry] : probed_rsp) {
       if (!entry.valid || !entry.val.has_value() || entry.seen_count != site_instance_count[sid]) continue;
       if (entry.val->second && !env_->is_local_stack_va(entry.val->first)) continue;
@@ -1888,6 +2441,33 @@ class ExplorerSession {
       const WalkNode* sn = walk_->find_site_node(sid);
       if (sn && sn->term.open_site && !sn->term.open_site->state_snapshot.read_known_reg(coff, pb).has_value()) {
         valid_case_regs[{sid, target_va}].emplace_back(coff, *entry.val);
+      }
+    }
+
+    std::map<uint64_t, std::map<VA, uint8_t>> valid_site_mem;
+    if (probe_cstack_mem && env_->opts().fresh_stack && env_->opts().stack_base < env_->opts().stack_top) {
+      const VA local_lo = env_->opts().stack_base;
+      const VA local_hi = env_->opts().stack_top;
+      for (const auto& [sid, pm] : probed_mem) {
+        if (!pm.initialized || pm.seen_count == 0 || pm.seen_count != site_instance_count[sid]) continue;
+        const WalkNode* sn = walk_->find_site_node(sid);
+        if (!sn || !sn->term.open_site) continue;
+        const EvalState& snap = sn->term.open_site->state_snapshot;
+        std::map<VA, uint8_t> recovered;
+        for (const auto& [off, byte_val] : pm.bytes) {
+          if (off < 0) continue;
+          const uint64_t uoff = static_cast<uint64_t>(off);
+          if (cstack_size > 0 && uoff >= cstack_size) continue;
+          if (cstack_base > std::numeric_limits<VA>::max() - uoff) continue;
+          const VA va = cstack_base + uoff;
+          if (!env_->is_local_stack_va(va)) continue;
+          if (va < local_lo || va >= local_hi) continue;
+          if (snap.read_known_mem(va, 1).has_value()) continue;
+          recovered.emplace(va, byte_val);
+        }
+        if (!recovered.empty()) {
+          valid_site_mem.emplace(sid, std::move(recovered));
+        }
       }
     }
 
@@ -1935,10 +2515,11 @@ class ExplorerSession {
       const EvalStateView& base;
       const EvalRegLayout& layout;
       const std::unordered_map<uint32_t, VA>& eff_regs;
+      const std::map<VA, uint8_t>* eff_mem;
       uint32_t ptr_bytes;
       EffRegStateView(const EvalStateView& b, const EvalRegLayout& l, const std::unordered_map<uint32_t, VA>& er,
-                      uint32_t p)
-          : base(b), layout(l), eff_regs(er), ptr_bytes(p) {}
+                      const std::map<VA, uint8_t>* em, uint32_t p)
+          : base(b), layout(l), eff_regs(er), eff_mem(em), ptr_bytes(p) {}
       std::optional<uint64_t> read_reg(const std::string& name) const override {
         if (auto loc = layout.find_reg(name)) {
           if (loc->second == ptr_bytes) {
@@ -1955,7 +2536,27 @@ class ExplorerSession {
         }
         return base.read_reg(name);
       }
-      std::optional<uint64_t> read_mem(VA va, uint32_t size) const override { return base.read_mem(va, size); }
+      std::optional<uint64_t> read_mem(VA va, uint32_t size) const override {
+        if (size == 0 || size > 8 || std::numeric_limits<VA>::max() - va < size - 1) {
+          return base.read_mem(va, size);
+        }
+        if (!eff_mem || eff_mem->empty()) {
+          return base.read_mem(va, size);
+        }
+        uint64_t val = 0;
+        for (uint32_t k = 0; k < size; ++k) {
+          uint8_t byte_val = 0;
+          if (auto b = base.read_mem(va + k, 1)) {
+            byte_val = static_cast<uint8_t>(*b & 0xFFu);
+          } else if (auto it = eff_mem->find(va + k); it != eff_mem->end()) {
+            byte_val = it->second;
+          } else {
+            return std::nullopt;
+          }
+          val |= static_cast<uint64_t>(byte_val) << (k * 8u);
+        }
+        return val;
+      }
     };
 
     std::optional<uint32_t> vpc_reg_coff;
@@ -1965,20 +2566,22 @@ class ExplorerSession {
       }
     }
 
-    auto eval_target_vpc = [&](const WalkOpenIndirect& site, const std::unordered_map<uint32_t, VA>& eff_regs) -> VA {
-      const auto& vpc_expr = env_->opts().node_key.vpc_expr;
-      if (!vpc_expr) return 0;
+    auto collect_compat_ancs = [&](const WalkOpenIndirect& site, const std::unordered_set<uint32_t>& ancestors,
+                                   VA target_va, const std::unordered_map<uint32_t, VA>& eff_regs,
+                                   const std::map<VA, uint8_t>* eff_mem) -> std::vector<uint32_t> {
+      std::vector<uint32_t> compat;
+      const auto& nk = env_->opts().node_key;
       EvalStateView base_view(site.state_snapshot, site.meta_snapshot, env_->overlay(), env_->layout(), env_->opts(),
                               env_->arenas(), 0);
-      EffRegStateView eff_view(base_view, env_->layout(), eff_regs, pb);
-      return eff_view.eval(*vpc_expr).value_or(0);
-    };
-
-    auto collect_compat_ancs = [&](const WalkOpenIndirect& site, const std::unordered_set<uint32_t>& ancestors,
-                                   VA target_va,
-                                   const std::unordered_map<uint32_t, VA>& eff_regs) -> std::vector<uint32_t> {
-      std::vector<uint32_t> compat;
-      const VA target_vpc = eval_target_vpc(site, eff_regs);
+      EffRegStateView eff_view(base_view, env_->layout(), eff_regs, eff_mem, pb);
+      const VA target_vpc = nk.vpc_expr ? eff_view.eval(*nk.vpc_expr).value_or(0) : 0;
+      std::vector<std::optional<uint64_t>> eff_key_vals;
+      if (!nk.key_exprs.empty()) {
+        eff_key_vals.reserve(nk.key_exprs.size());
+        for (const auto& ke : nk.key_exprs) {
+          eff_key_vals.push_back(ke ? eff_view.eval(*ke) : std::nullopt);
+        }
+      }
       const auto& nodes = walk_->nodes();
       for (uint32_t anc_id : ancestors) {
         if (anc_id >= nodes.size() || nodes[anc_id].dead) continue;
@@ -1992,6 +2595,14 @@ class ExplorerSession {
           if (auto it = eff_regs.find(rcoff); it != eff_regs.end() && it->second != rval) {
             conflict = true;
             break;
+          }
+        }
+        if (!conflict && !eff_key_vals.empty()) {
+          for (const auto& [kidx, kval] : anc.key.base.key_expr_vals) {
+            if (kidx < eff_key_vals.size() && eff_key_vals[kidx].has_value() && *eff_key_vals[kidx] != kval) {
+              conflict = true;
+              break;
+            }
           }
         }
         if (!conflict) {
@@ -2027,9 +2638,33 @@ class ExplorerSession {
       return true;
     };
 
-    for (const auto& [sid, regs_vec] : valid_site_regs) {
+    auto matches_compat_anc_invariant_mem_byte = [&](const std::vector<uint32_t>& compat_ancs, VA va,
+                                                     uint8_t byte_val) -> bool {
+      if (compat_ancs.empty()) return false;
+      const auto& nodes = walk_->nodes();
+      for (uint32_t anc_id : compat_ancs) {
+        const WalkNode& anc = nodes[anc_id];
+        auto anc_b = anc.entry_state.read_known_mem(va, 1);
+        if (!anc_b || static_cast<uint8_t>(*anc_b & 0xFFu) != byte_val) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    std::set<uint64_t> state_recovery_sids;
+    for (const auto& [sid, _] : valid_site_regs)
+      state_recovery_sids.insert(sid);
+    for (const auto& [sid, _] : valid_site_mem)
+      state_recovery_sids.insert(sid);
+
+    for (uint64_t sid : state_recovery_sids) {
       const WalkNode* sn = walk_->find_site_node(sid);
       if (!sn || !sn->term.open_site) continue;
+      const std::map<VA, uint8_t>* eff_mem = nullptr;
+      if (auto mit = valid_site_mem.find(sid); mit != valid_site_mem.end()) {
+        eff_mem = &mit->second;
+      }
       const std::unordered_set<uint32_t>& ancestors = get_ancestors(sid, sn->id);
       bool any_target_compat = false;
       std::vector<uint32_t> all_compat_ancs;
@@ -2037,7 +2672,7 @@ class ExplorerSession {
         if (auto tit = planned_targets_by_sid->find(sid); tit != planned_targets_by_sid->end()) {
           for (VA tva : tit->second) {
             auto eff_regs = build_eff_regs(*sn->term.open_site, sid, tva);
-            auto compat = collect_compat_ancs(*sn->term.open_site, ancestors, tva, eff_regs);
+            auto compat = collect_compat_ancs(*sn->term.open_site, ancestors, tva, eff_regs, eff_mem);
             if (!compat.empty()) {
               any_target_compat = true;
               all_compat_ancs.insert(all_compat_ancs.end(), compat.begin(), compat.end());
@@ -2045,13 +2680,46 @@ class ExplorerSession {
           }
         }
       }
-      for (const auto& [coff, pr] : regs_vec) {
-        if (any_target_compat && !matches_compat_anc_invariant_reg(all_compat_ancs, coff, pr.first)) {
-          continue;
+      if (auto rit = valid_site_regs.find(sid); rit != valid_site_regs.end()) {
+        for (const auto& [coff, pr] : rit->second) {
+          if (any_target_compat && !matches_compat_anc_invariant_reg(all_compat_ancs, coff, pr.first)) {
+            continue;
+          }
+          if (!sn->term.open_site->state_snapshot.read_known_reg(coff, pb).has_value()) {
+            walk_->recover_site_reg(sid, coff, pr.first, pr.second);
+          }
         }
-        if (!sn->term.open_site->state_snapshot.read_known_reg(coff, pb).has_value()) {
-          walk_->recover_site_reg(sid, coff, pr.first, pr.second);
+      }
+      if (eff_mem) {
+        VA run_va = 0;
+        std::vector<uint8_t> run_bytes;
+        auto flush_run = [&]() {
+          if (!run_bytes.empty()) {
+            walk_->recover_site_mem(sid, run_va, run_bytes);
+            run_bytes.clear();
+          }
+        };
+        for (const auto& [va, byte_val] : *eff_mem) {
+          if (any_target_compat && !matches_compat_anc_invariant_mem_byte(all_compat_ancs, va, byte_val)) {
+            flush_run();
+            continue;
+          }
+          if (sn->term.open_site->state_snapshot.read_known_mem(va, 1).has_value()) {
+            flush_run();
+            continue;
+          }
+          if (run_bytes.empty()) {
+            run_va = va;
+            run_bytes.push_back(byte_val);
+          } else if (va == run_va + run_bytes.size()) {
+            run_bytes.push_back(byte_val);
+          } else {
+            flush_run();
+            run_va = va;
+            run_bytes.push_back(byte_val);
+          }
         }
+        flush_run();
       }
     }
 
@@ -2059,9 +2727,13 @@ class ExplorerSession {
       const auto [sid, target_va] = key;
       const WalkNode* sn = walk_->find_site_node(sid);
       if (!sn || !sn->term.open_site) continue;
+      const std::map<VA, uint8_t>* eff_mem = nullptr;
+      if (auto mit = valid_site_mem.find(sid); mit != valid_site_mem.end()) {
+        eff_mem = &mit->second;
+      }
       const std::unordered_set<uint32_t>& ancestors = get_ancestors(sid, sn->id);
       auto eff_regs = build_eff_regs(*sn->term.open_site, sid, target_va);
-      auto compat = collect_compat_ancs(*sn->term.open_site, ancestors, target_va, eff_regs);
+      auto compat = collect_compat_ancs(*sn->term.open_site, ancestors, target_va, eff_regs, eff_mem);
       for (const auto& [coff, pr] : case_regs_vec) {
         if (!compat.empty() && !matches_compat_anc_invariant_reg(compat, coff, pr.first)) {
           continue;
@@ -2078,7 +2750,9 @@ class ExplorerSession {
       bool force_relift, const std::unordered_map<uint64_t, std::vector<VA>>* planned_targets_by_sid = nullptr) {
     const bool want_rsp = env_->opts().indirect.recover_rsp_on_resume;
     const bool want_gprs = env_->opts().indirect.recover_regs && !gpr_candidate_sids.empty();
-    if ((!want_rsp && !want_gprs) || candidate_sids.empty()) return;
+    const bool has_mem_keys = has_mem_key_exprs();
+    const bool want_mem = has_mem_keys || (want_gprs && env_->opts().node_key.custom_key_fn != nullptr);
+    if ((!want_rsp && !want_gprs && !want_mem) || candidate_sids.empty()) return;
     const uint32_t sp_off = env_->layout().sp_off();
     const uint32_t pb = env_->ptr_bytes();
 
@@ -2090,7 +2764,8 @@ class ExplorerSession {
       const WalkOpenIndirect& site = *n->term.open_site;
       const bool needs_rsp = want_rsp && !site.state_snapshot.read_known_reg(sp_off, pb).has_value();
       const bool needs_gpr = want_gprs && gpr_candidate_sids.contains(sid) && (!site.sym_gpr_vals.empty() || needs_rsp);
-      if (needs_rsp || needs_gpr) probe_sids.insert(sid);
+      const bool needs_mem = (want_gprs || has_mem_keys) && site_needs_mem_recovery(site);
+      if (needs_rsp || needs_gpr || needs_mem) probe_sids.insert(sid);
       if (needs_gpr) active_gpr_sids.insert(sid);
     }
     if (probe_sids.empty()) return;
@@ -2132,7 +2807,9 @@ class ExplorerSession {
       if (!needs_lut_probe) {
         for (uint64_t sid : probe_sids) {
           const WalkNode* n = walk_->find_site_node(sid);
-          if (n && n->term.open_site && !n->term.open_site->state_snapshot.read_known_reg(sp_off, pb).has_value()) {
+          if (n && n->term.open_site &&
+              (!n->term.open_site->state_snapshot.read_known_reg(sp_off, pb).has_value() ||
+               site_needs_mem_recovery(*n->term.open_site))) {
             needs_lut_probe = true;
             break;
           }
@@ -2412,7 +3089,9 @@ class ExplorerSession {
     std::vector<ConcolicUnresolvedSite> opt_unresolved_sites;
 
     if (opts.post_opt.level == ConcolicOptLevel::None) {
-      strip_internal_site_bundles(out_lm->module());
+      if (!opts.post_opt.keep_site_bundles) {
+        passes::strip_site_bundles(out_lm->module());
+      }
     } else {
       EvalState empty_st(env_->layout().total_bytes());
       WalkPathMeta empty_meta;

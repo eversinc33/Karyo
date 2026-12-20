@@ -446,6 +446,7 @@ void EvalWalk::cleanup_dropped_successor(uint32_t seed_id) {
     WalkNode& n = nodes_[nid];
     if (n.dead) continue;
     if (n.incoming.empty()) {
+      record_torn_down_expanded_site(n);
       n.dead = true;
       unqueue_node(nid);
       key_to_node_.erase(n.key);
@@ -525,6 +526,7 @@ void EvalWalk::clear_outgoing_edges(uint32_t from_id) {
       // Recursively tear down orphaned synthetic child nodes (case transfers, mid-block forks, post-call tails)
       // so stale edges & site IDs never pollute live joins upon re-evaluation.
       if (!succ.dead && !succ.key.is_block_entry() && succ.incoming.empty() && succ_id != entry_node_id_) {
+        record_torn_down_expanded_site(succ);
         succ.dead = true;
         unqueue_node(succ_id);
         key_to_node_.erase(succ.key);
@@ -536,6 +538,9 @@ void EvalWalk::clear_outgoing_edges(uint32_t from_id) {
         succ.ret_sites.clear();
         clear_q.push_back(succ_id);
       } else if (!succ.dead && succ.key.is_block_entry() && succ_id != from_id) {
+        if (succ.incoming.empty()) {
+          record_torn_down_expanded_site(succ);
+        }
         if (cur_id == from_id) {
           reemit_prev_outgoing_.insert(succ_id);
         } else {
@@ -662,6 +667,7 @@ void EvalWalk::drain_ready_queue() {
   if (ready_queue_.empty()) {
     prune_unreachable_nodes();
   }
+  rebuild_torn_down_targets_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,7 +1095,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
   }
 
   WalkNodeKey tk;
-  tk.base = env_.make_node_key(st_cur, meta_cur, next_addr, next_vpc, next_rsp, 0);
+  tk.base = env_.make_node_key(st_cur, meta_cur, next_addr, next_vpc, next_rsp, 0, from_addr);
   tk.decides_tag = decides_tag;
 
   const bool in_disp_node =

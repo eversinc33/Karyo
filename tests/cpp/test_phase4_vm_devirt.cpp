@@ -1,8 +1,14 @@
 #include <gtest/gtest.h>
 #include <karyo/emulator.hpp>
+#include <karyo/intrinsics.hpp>
+#include <karyo/llvm_passes.hpp>
 #include <karyo/pe_patcher.hpp>
 #include <karyo/project.hpp>
 #include <karyo/smt_engine.hpp>
+
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Metadata.h>
+#include <llvm/IR/Module.h>
 
 #include <algorithm>
 #include <cstring>
@@ -1097,5 +1103,469 @@ TEST(Phase4VmDevirtTest, ConcreteTscAndCpuidOverrides) {
     auto er = emu32.emulate(*img32, 0x00401000ULL, nullptr, eopts);
     ASSERT_TRUE(er.halted_cleanly) << er.error;
     EXPECT_EQ(er.final_regs.at("eax") & 0xFFFFFFFFULL, 0x1234ULL);
+  }
+}
+
+TEST(Phase4VMDevirtTest, KeepSiteBundlesAndLocalFrameProbeRecovery) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  std::vector<uint8_t> text(0x100, 0xCC);
+  {
+    std::vector<uint8_t> code;
+    auto emit = [&](std::initializer_list<uint8_t> b) { code.insert(code.end(), b); };
+    // 0x140001000:
+    //   sub rsp, 0x80
+    //   mov r12, rsp
+    //   mov qword ptr [r12 + 0x10], 0x42
+    //   mov rax, rcx
+    //   imul rax, rcx
+    //   test al, 2          ; (rcx * rcx) & 2 is always 0 (opaque to LLVM KnownBits, trivial for Bitwuzla)
+    //   jz join_bb
+    //   sub rsp, 0x10       ; dead arm shifting RSP and R12
+    //   add r12, 0x20
+    // join_bb:
+    //   jmp rdx
+    emit({0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00});              // sub rsp, 0x80
+    emit({0x49, 0x89, 0xE4});                                      // mov r12, rsp
+    emit({0x49, 0xC7, 0x44, 0x24, 0x10, 0x42, 0x00, 0x00, 0x00});  // mov qword ptr [r12 + 0x10], 0x42
+    emit({0x48, 0x89, 0xC8});                                      // mov rax, rcx
+    emit({0x48, 0x0F, 0xAF, 0xC1});                                // imul rax, rcx
+    emit({0xA8, 0x02});                                            // test al, 2
+    emit({0x74, 0x00});                                            // jz join_bb
+    const size_t jz_disp = code.size() - 1;
+    emit({0x48, 0x83, 0xEC, 0x10});  // sub rsp, 0x10
+    emit({0x49, 0x83, 0xC4, 0x20});  // add r12, 0x20
+    emit({0xEB, 0x00});              // jmp join_bb (ends fallthrough basic block)
+    const size_t join_off = code.size();
+    code[jz_disp] = static_cast<uint8_t>(join_off - (jz_disp + 1));
+    emit({0xFF, 0xE2});  // jmp rdx
+    ASSERT_LT(code.size(), 0x80u);
+    std::copy(code.begin(), code.end(), text.begin());
+  }
+  {
+    // 0x140001080: mov rax, qword ptr [r12 + 0x10]; add rsp, 0x80; ret
+    const std::vector<uint8_t> handler = {
+        0x49, 0x8B, 0x44, 0x24, 0x10,              // mov rax, [r12 + 0x10]
+        0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00,  // add rsp, 0x80
+        0xC3,                                      // ret
+    };
+    std::copy(handler.begin(), handler.end(), text.begin() + 0x80);
+  }
+
+  auto pe = build_vm_pe64(text, {0});
+  auto img = karyo::PEImage::load_bytes(pe, "keep_bundles_local_frame.exe");
+  karyo::OverlayMap ov = img->base_overlay();
+  karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+
+  karyo::ConcolicOptions opts;
+  opts.entry_va = 0x140001000ULL;
+  opts.func_name = "keep_bundles_fn";
+  opts.num_args = 2;
+  opts.budgets.max_node_splits = 0;
+  opts.post_opt.level = karyo::ConcolicOptLevel::Full;
+  opts.post_opt.keep_site_bundles = true;
+  opts.indirect.max_rounds = 0;
+  opts.indirect.recover_regs = true;
+  opts.indirect.recover_rsp_on_resume = true;
+
+  auto r1 = ex.explore(ov, opts);
+  ASSERT_NE(r1.module, nullptr);
+  ASSERT_EQ(r1.jump_indirect_sites.size(), 1u);
+
+  const std::string ir1 = r1.module->to_ir_string();
+  EXPECT_NE(ir1.find(std::string(karyo::intrinsics::kBundleSiteRsp)), std::string::npos) << ir1;
+  EXPECT_NE(ir1.find(std::string(karyo::intrinsics::kBundleSiteRegs)), std::string::npos) << ir1;
+
+  // Verify `!karyo.local_frame` recorded a shifted frame (`frame_lo > stack_base`) after compaction.
+  auto* nmd = r1.module->module().getNamedMetadata(karyo::intrinsics::kMdLocalFrame);
+  ASSERT_NE(nmd, nullptr) << ir1;
+  ASSERT_GE(nmd->getNumOperands(), 1u);
+  auto* md = nmd->getOperand(0);
+  ASSERT_NE(md, nullptr);
+  ASSERT_GE(md->getNumOperands(), 5u);
+  auto* fl_cam = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(md->getOperand(2).get());
+  auto* fh_cam = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(md->getOperand(3).get());
+  ASSERT_NE(fl_cam, nullptr);
+  ASSERT_NE(fh_cam, nullptr);
+  const karyo::VA frame_lo = llvm::cast<llvm::ConstantInt>(fl_cam->getValue())->getZExtValue();
+  const karyo::VA frame_hi = llvm::cast<llvm::ConstantInt>(fh_cam->getValue())->getZExtValue();
+  EXPECT_GT(frame_lo, opts.stack_base);
+  EXPECT_GT(frame_hi, frame_lo);
+
+  // Verify `passes::strip_site_bundles` and `"strip_site_bundles"` pass strip all internal site bundles.
+  {
+    auto clone1 = karyo::LiftedModule::from_bitcode(r1.module->to_bitcode(), karyo::Arch::X86_64, opts.entry_va);
+    EXPECT_GT(karyo::passes::strip_site_bundles(clone1->module()), 0u);
+    EXPECT_EQ(karyo::passes::strip_site_bundles(clone1->module()), 0u);
+    const std::string stripped_ir = clone1->to_ir_string();
+    EXPECT_EQ(stripped_ir.find(std::string(karyo::intrinsics::kBundleSiteRet)), std::string::npos) << stripped_ir;
+    EXPECT_EQ(stripped_ir.find(std::string(karyo::intrinsics::kBundleSiteRsp)), std::string::npos) << stripped_ir;
+    EXPECT_EQ(stripped_ir.find(std::string(karyo::intrinsics::kBundleSiteRegs)), std::string::npos) << stripped_ir;
+
+    auto clone2 = karyo::LiftedModule::from_bitcode(r1.module->to_bitcode(), karyo::Arch::X86_64, opts.entry_va);
+    clone2->run_passes("strip_site_bundles");
+    const std::string pass_ir = clone2->to_ir_string();
+    EXPECT_EQ(pass_ir.find(std::string(karyo::intrinsics::kBundleSiteRet)), std::string::npos) << pass_ir;
+    EXPECT_EQ(pass_ir.find(std::string(karyo::intrinsics::kBundleSiteRsp)), std::string::npos) << pass_ir;
+    EXPECT_EQ(pass_ir.find(std::string(karyo::intrinsics::kBundleSiteRegs)), std::string::npos) << pass_ir;
+  }
+
+  // Fold the opaque predicate in `r1.module` so `RSP` and `R12` collapse onto `%karyo_cstack_frame`
+  // with shifted `frame_lo`, then resume using `r1.module` as `resume_module`.
+  r1.module->run_passes("smt_opaque_pred,function(simplifycfg,instcombine<max-iterations=4>,adce)");
+
+  karyo::ConcolicResumeOptions ro;
+  ro.resume_module = std::move(r1.module);
+  ro.site_targets[r1.jump_indirect_sites[0].site_id] = {0x140001080ULL};
+  auto r2 = ex.resume(ov, r1.session, ro);
+  ASSERT_NE(r2.module, nullptr);
+  EXPECT_TRUE(r2.jump_indirect_sites.empty());
+  const std::string ir2 = r2.module->to_ir_string();
+  EXPECT_NE(ir2.find("ret i64 66"), std::string::npos) << ir2;
+
+  // COFF emission must succeed even when `keep_site_bundles = true`.
+  auto coff = r2.module->emit_coff_object();
+  EXPECT_FALSE(coff.empty());
+}
+
+TEST(Phase4VMDevirtTest, ResumeRecoversShadowStackVmContextSlots) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  // 1. Shared VM handler keyed by `[r12 + 0x10]`: opaque predicate temporarily symbolizes `r12`
+  // before writing selector `0x5555666677778888` to `[r12 + 0x10]` and jumping indirectly back
+  // into the same shared handler. After optimizing `r1.module` with `keep_site_bundles = true`,
+  // `resume(resume_module=...)` recovers BOTH `R12` and `[r12 + 0x10]`, avoiding a fake self-loop.
+  {
+    std::vector<uint8_t> text(0x180, 0xCC);
+    {
+      std::vector<uint8_t> entry;
+      auto emit = [&](std::initializer_list<uint8_t> b) { entry.insert(entry.end(), b); };
+      auto emit_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+          entry.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+      };
+      // 0x140001000:
+      emit({0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00});  // sub rsp, 0x80
+      emit({0x49, 0x89, 0xE4});                          // mov r12, rsp
+      emit({0x48, 0xBE});                                // movabs rsi, 0x140002000
+      emit_u64(0x140002000ULL);
+      emit({0x48, 0xB8});  // movabs rax, 0x1111222233334444
+      emit_u64(0x1111222233334444ULL);
+      emit({0x49, 0x89, 0x44, 0x24, 0x10});  // mov qword ptr [r12 + 0x10], rax
+      emit(
+          {0x49, 0x89, 0x44, 0x24, 0x30});  // mov qword ptr [r12 + 0x30], rax (matches dead-arm key_expr so arms merge)
+      emit({0xE9, 0, 0, 0, 0});             // jmp 0x140001080
+      const int32_t rel = static_cast<int32_t>(0x80) - static_cast<int32_t>(entry.size());
+      std::memcpy(entry.data() + entry.size() - 4, &rel, 4);
+      ASSERT_LT(entry.size(), 0x80u);
+      std::copy(entry.begin(), entry.end(), text.begin());
+    }
+    {
+      std::vector<uint8_t> handler;
+      auto emit = [&](std::initializer_list<uint8_t> b) { handler.insert(handler.end(), b); };
+      auto emit_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+          handler.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+      };
+      // 0x140001080 (shared handler H):
+      emit({0x49, 0x8B, 0x44, 0x24, 0x10});  // mov rax, qword ptr [r12 + 0x10]
+      emit({0x3C, 0x44});                    // cmp al, 0x44
+      emit({0x74, 0x00});                    // je phase1
+      const size_t je_disp = handler.size() - 1;
+      // phase2: returns rax (0x5555666677778888)
+      emit({0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00});  // add rsp, 0x80
+      emit({0xC3});                                      // ret
+      // phase1:
+      const size_t phase1_off = handler.size();
+      handler[je_disp] = static_cast<uint8_t>(phase1_off - (je_disp + 1));
+      emit({0x48, 0x89, 0xC8});        // mov rax, rcx
+      emit({0x48, 0x0F, 0xAF, 0xC1});  // imul rax, rcx
+      emit({0xA8, 0x02});              // test al, 2
+      emit({0x74, 0x00});              // jz join1
+      const size_t jz_disp = handler.size() - 1;
+      emit({0x49, 0x83, 0xC4, 0x20});  // add r12, 0x20 (dead arm)
+      emit({0xEB, 0x00});              // jmp join1 (ends fallthrough basic block)
+      const size_t join1_off = handler.size();
+      handler[jz_disp] = static_cast<uint8_t>(join1_off - (jz_disp + 1));
+      emit({0x48, 0xB8});  // movabs rax, 0x5555666677778888
+      emit_u64(0x5555666677778888ULL);
+      emit({0x49, 0x89, 0x44, 0x24, 0x10});  // mov qword ptr [r12 + 0x10], rax
+      emit({0xFF, 0xE2});                    // jmp rdx
+      ASSERT_LT(handler.size(), 0x100u);
+      std::copy(handler.begin(), handler.end(), text.begin() + 0x80);
+    }
+
+    auto pe = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "shadow_stack_vm_ctx.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "vm_ctx_recover_fn";
+    opts.num_args = 2;
+    opts.budgets.max_node_splits = 0;
+    opts.node_key.vpc_expr = karyo::StateExpr::make_reg("rsi");
+    opts.node_key.key_exprs = {karyo::StateExpr::make_mem(
+        karyo::StateExpr::make_bin(karyo::StateExprKind::Add, karyo::StateExpr::make_reg("r12"),
+                                   karyo::StateExpr::make_const(0x10)),
+        8)};
+    opts.post_opt.level = karyo::ConcolicOptLevel::Full;
+    opts.post_opt.keep_site_bundles = true;
+    opts.indirect.max_rounds = 0;
+    opts.indirect.recover_regs = true;
+    opts.indirect.recover_rsp_on_resume = true;
+
+    auto r1 = ex.explore(ov, opts);
+    ASSERT_NE(r1.module, nullptr);
+    ASSERT_EQ(r1.jump_indirect_sites.size(), 1u);
+
+    r1.module->run_passes("smt_opaque_pred,function(simplifycfg,instcombine<max-iterations=4>,adce)");
+
+    karyo::ConcolicResumeOptions ro;
+    ro.resume_module = std::move(r1.module);
+    ro.site_targets[r1.jump_indirect_sites[0].site_id] = {0x140001080ULL};
+    auto r2 = ex.resume(ov, r1.session, ro);
+    ASSERT_NE(r2.module, nullptr);
+    EXPECT_TRUE(r2.jump_indirect_sites.empty());
+    const std::string ir2 = r2.module->to_ir_string();
+    EXPECT_NE(ir2.find("ret i64 " + std::to_string(0x5555666677778888ULL)), std::string::npos) << ir2;
+  }
+
+  // 2. Negative soundness test: entry-block zero-`memset` must NOT fabricate `0` for unwritten local
+  // stack slots, and caller-stack slots `[stack_top + ...]` must NOT be seeded into `state_snapshot`.
+  {
+    std::vector<uint8_t> text(0x180, 0xCC);
+    {
+      std::vector<uint8_t> entry;
+      auto emit = [&](std::initializer_list<uint8_t> b) { entry.insert(entry.end(), b); };
+      // 0x140001000:
+      emit({0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00});  // sub rsp, 0x80
+      emit({0x49, 0x89, 0xE4});                          // mov r12, rsp
+      emit({0x48, 0x89, 0xC8});                          // mov rax, rcx
+      emit({0x48, 0x0F, 0xAF, 0xC1});                    // imul rax, rcx
+      emit({0xA8, 0x02});                                // test al, 2
+      emit({0x74, 0x00});                                // jz join_bb
+      const size_t jz_disp = entry.size() - 1;
+      emit({0x49, 0x83, 0xC4, 0x20});  // add r12, 0x20 (dead arm)
+      emit({0xEB, 0x00});              // jmp join_bb (ends fallthrough basic block)
+      const size_t join_off = entry.size();
+      entry[jz_disp] = static_cast<uint8_t>(join_off - (jz_disp + 1));
+      emit({0x49, 0xC7, 0x84, 0x24, 0x88, 0x00, 0x00, 0x00, 7, 0, 0, 0});  // mov qword ptr [r12 + 0x88], 7
+      emit({0xFF, 0xE2});                                                  // jmp rdx
+      ASSERT_LT(entry.size(), 0x80u);
+      std::copy(entry.begin(), entry.end(), text.begin());
+    }
+    {
+      std::vector<uint8_t> handler;
+      auto emit = [&](std::initializer_list<uint8_t> b) { handler.insert(handler.end(), b); };
+      // 0x140001080:
+      //   cmp qword ptr [r12 + 0x30], 0   ; unwritten local slot
+      //   jne ret_514
+      //   cmp qword ptr [rsp + 0x88], 7   ; caller stack slot (stack_top + 8)
+      //   jne ret_771
+      //   mov eax, 257; add rsp, 0x80; ret
+      // ret_514:
+      //   mov eax, 514; add rsp, 0x80; ret
+      // ret_771:
+      //   mov eax, 771; add rsp, 0x80; ret
+      emit({0x49, 0x83, 0x7C, 0x24, 0x30, 0x00});  // cmp qword ptr [r12 + 0x30], 0
+      emit({0x75, 0x00});                          // jne ret_514
+      const size_t jne1_disp = handler.size() - 1;
+      emit({0x48, 0x83, 0xBC, 0x24, 0x88, 0x00, 0x00, 0x00, 0x07});  // cmp qword ptr [rsp + 0x88], 7
+      emit({0x75, 0x00});                                            // jne ret_771
+      const size_t jne2_disp = handler.size() - 1;
+      emit({0xB8, 0x01, 0x01, 0x00, 0x00});              // mov eax, 257
+      emit({0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00});  // add rsp, 0x80
+      emit({0xC3});                                      // ret
+      const size_t ret514_off = handler.size();
+      handler[jne1_disp] = static_cast<uint8_t>(ret514_off - (jne1_disp + 1));
+      emit({0xB8, 0x02, 0x02, 0x00, 0x00});              // mov eax, 514
+      emit({0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00});  // add rsp, 0x80
+      emit({0xC3});                                      // ret
+      const size_t ret771_off = handler.size();
+      handler[jne2_disp] = static_cast<uint8_t>(ret771_off - (jne2_disp + 1));
+      emit({0xB8, 0x03, 0x03, 0x00, 0x00});              // mov eax, 771
+      emit({0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00});  // add rsp, 0x80
+      emit({0xC3});                                      // ret
+      ASSERT_LT(handler.size(), 0x100u);
+      std::copy(handler.begin(), handler.end(), text.begin() + 0x80);
+    }
+
+    auto pe = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "shadow_stack_neg_soundness.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "neg_soundness_fn";
+    opts.num_args = 2;
+    opts.budgets.max_node_splits = 0;
+    opts.node_key.key_exprs = {karyo::StateExpr::make_mem(
+        karyo::StateExpr::make_bin(karyo::StateExprKind::Add, karyo::StateExpr::make_reg("r12"),
+                                   karyo::StateExpr::make_const(0x30)),
+        8)};
+    opts.post_opt.level = karyo::ConcolicOptLevel::Full;
+    opts.post_opt.keep_site_bundles = true;
+    opts.indirect.max_rounds = 0;
+    opts.indirect.recover_regs = true;
+    opts.indirect.recover_rsp_on_resume = true;
+
+    auto r1 = ex.explore(ov, opts);
+    ASSERT_NE(r1.module, nullptr);
+    ASSERT_EQ(r1.jump_indirect_sites.size(), 1u);
+
+    r1.module->run_passes("smt_opaque_pred,function(simplifycfg,instcombine<max-iterations=4>,adce)");
+
+    karyo::ConcolicOptions opts2 = opts;
+    opts2.post_opt.level = karyo::ConcolicOptLevel::None;
+    karyo::ConcolicResumeOptions ro;
+    ro.resume_module = std::move(r1.module);
+    ro.updated_options = opts2;
+    ro.site_targets[r1.jump_indirect_sites[0].site_id] = {0x140001080ULL};
+    auto r2 = ex.resume(ov, r1.session, ro);
+    ASSERT_NE(r2.module, nullptr);
+    EXPECT_TRUE(r2.jump_indirect_sites.empty());
+    const std::string ir2 = r2.module->to_ir_string();
+    EXPECT_NE(ir2.find("ret i64 257"), std::string::npos) << ir2;
+    EXPECT_NE(ir2.find("ret i64 514"), std::string::npos) << ir2;
+    EXPECT_NE(ir2.find("ret i64 771"), std::string::npos) << ir2;
+  }
+
+  // 3. Adversarial soundness: unlocalized `addrspace(1)` overwrite of `[cstack_base + off]`
+  //    when `cstack_escaped == false` MUST invalidate stale tracked bytes on `cstack`, AND
+  //    entry-block `store i64 0` (from `InstCombine` lowering an 8-byte synthetic zero-`memset`)
+  //    MUST NOT fabricate `0` for unwritten local stack slots.
+  {
+    std::vector<uint8_t> text(0x100, 0xCC);
+    // 0x140001000: sub rsp, 0x80; jmp rdx
+    const std::vector<uint8_t> entry = {0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0xFF, 0xE2};
+    std::copy(entry.begin(), entry.end(), text.begin());
+    // 0x140001080: cmp qword ptr [rsp + 0x10], 42; je ret_111; cmp qword ptr [rsp + 0x10], 0; je ret_222;
+    //              mov eax, 333; add rsp, 0x80; ret
+    std::vector<uint8_t> handler;
+    auto emit = [&](std::initializer_list<uint8_t> b) { handler.insert(handler.end(), b); };
+    emit({0x48, 0x83, 0x7C, 0x24, 0x10, 42});  // cmp qword ptr [rsp + 0x10], 42
+    emit({0x74, 0x00});                        // je ret_111
+    const size_t je1_disp = handler.size() - 1;
+    emit({0x48, 0x83, 0x7C, 0x24, 0x10, 0});  // cmp qword ptr [rsp + 0x10], 0
+    emit({0x74, 0x00});                       // je ret_222
+    const size_t je2_disp = handler.size() - 1;
+    emit({0xB8, 0x4D, 0x01, 0x00, 0x00});              // mov eax, 333
+    emit({0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00});  // add rsp, 0x80
+    emit({0xC3});                                      // ret
+    const size_t ret111_off = handler.size();
+    handler[je1_disp] = static_cast<uint8_t>(ret111_off - (je1_disp + 1));
+    emit({0xB8, 111, 0, 0, 0});                        // mov eax, 111
+    emit({0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00});  // add rsp, 0x80
+    emit({0xC3});                                      // ret
+    const size_t ret222_off = handler.size();
+    handler[je2_disp] = static_cast<uint8_t>(ret222_off - (je2_disp + 1));
+    emit({0xB8, 222, 0, 0, 0});                        // mov eax, 222
+    emit({0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00});  // add rsp, 0x80
+    emit({0xC3});                                      // ret
+    ASSERT_LT(handler.size(), 0x80u);
+    std::copy(handler.begin(), handler.end(), text.begin() + 0x80);
+
+    auto pe = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "shadow_stack_adv_soundness.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+
+    auto run_with_resume_ir = [&](const std::string& resume_ir_tmpl) -> std::string {
+      karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+      karyo::ConcolicOptions opts;
+      opts.entry_va = 0x140001000ULL;
+      opts.func_name = "adv_soundness_fn";
+      opts.num_args = 2;
+      opts.indirect.max_rounds = 0;
+      opts.indirect.recover_regs = true;
+      opts.indirect.recover_rsp_on_resume = true;
+      opts.post_opt.level = karyo::ConcolicOptLevel::None;
+
+      auto r1 = ex.explore(ov, opts);
+      EXPECT_EQ(r1.jump_indirect_sites.size(), 1u);
+      const uint64_t sid = r1.jump_indirect_sites[0].site_id;
+
+      std::string ir_txt = resume_ir_tmpl;
+      const std::string tok = "__SID__";
+      for (size_t pos = 0; (pos = ir_txt.find(tok, pos)) != std::string::npos;) {
+        ir_txt.replace(pos, tok.size(), std::to_string(sid));
+      }
+      auto resume_lm = karyo::LiftedModule::from_ir(ir_txt, karyo::Arch::X86_64, opts.entry_va);
+
+      karyo::ConcolicResumeOptions ro;
+      ro.resume_module = std::move(resume_lm);
+      ro.site_targets[sid] = {0x140001080ULL};
+      auto r2 = ex.resume(ov, r1.session, ro);
+      EXPECT_NE(r2.module, nullptr);
+      return r2.module ? r2.module->to_ir_string() : "";
+    };
+
+    const karyo::ConcolicOptions def_opts;
+    const uint64_t slot_va = def_opts.stack_top - 0x70;
+    const uint64_t slot_off = slot_va - def_opts.stack_base;
+    const std::string ji_name(karyo::intrinsics::kJumpIndirect);
+    const std::string rsp_tag(karyo::intrinsics::kBundleSiteRsp);
+    const std::string lf_md(karyo::intrinsics::kMdLocalFrame);
+
+    // Case 3a: `cstack_escaped == false` (no `ptrtoint` on `%karyo_cstack`), unlocalized `addrspace(1)`
+    // store overwrites `[slot_va]` with `99` after `store i64 42` -> stale `42` MUST NOT be recovered.
+    const std::string ir_as1_overwrite =
+        "target datalayout = \"e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n"
+        "declare void @" +
+        ji_name +
+        "(i64, i64, i64)\n"
+        "define i64 @adv_soundness_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {\n"
+        "entry:\n"
+        "  %karyo_cstack = alloca [65536 x i8], align 16\n"
+        "  %p = getelementptr i8, ptr %karyo_cstack, i64 " +
+        std::to_string(slot_off) +
+        "\n"
+        "  store i64 42, ptr %p, align 1\n"
+        "  %as1p = inttoptr i64 " +
+        std::to_string(slot_va) +
+        " to ptr addrspace(1)\n"
+        "  store i64 99, ptr addrspace(1) %as1p, align 1\n"
+        "  call void @" +
+        ji_name + "(i64 %rdx, i64 5368713223, i64 __SID__) [ \"" + rsp_tag + "\"(i64 " +
+        std::to_string(def_opts.stack_top - 0x80) +
+        ") ]\n"
+        "  unreachable\n"
+        "}\n";
+    const std::string out_3a = run_with_resume_ir(ir_as1_overwrite);
+    EXPECT_NE(out_3a.find("ret i64 111"), std::string::npos) << out_3a;
+    EXPECT_NE(out_3a.find("ret i64 222"), std::string::npos) << out_3a;
+    EXPECT_NE(out_3a.find("ret i64 333"), std::string::npos) << out_3a;
+
+    // Case 3b: Entry-block `store i64 0` on compacted 8-byte `%karyo_cstack_frame` (as emitted after
+    // `InstCombine` folds an 8-byte synthetic zero-`memset`) MUST NOT fabricate `0`.
+    const std::string ir_entry_zero_store =
+        "target datalayout = \"e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n"
+        "declare void @" +
+        ji_name +
+        "(i64, i64, i64)\n"
+        "define i64 @adv_soundness_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {\n"
+        "entry:\n"
+        "  %karyo_cstack_frame = alloca [8 x i8], align 16\n"
+        "  store i64 0, ptr %karyo_cstack_frame, align 16\n"
+        "  call void @" +
+        ji_name + "(i64 %rdx, i64 5368713223, i64 __SID__) [ \"" + rsp_tag + "\"(i64 " +
+        std::to_string(def_opts.stack_top - 0x80) +
+        ") ]\n"
+        "  unreachable\n"
+        "}\n"
+        "!" +
+        lf_md +
+        " = !{!0}\n"
+        "!0 = !{i64 " +
+        std::to_string(def_opts.stack_base) + ", i64 " + std::to_string(def_opts.stack_top) + ", i64 " +
+        std::to_string(slot_va) + ", i64 " + std::to_string(slot_va + 8) + ", !\"karyo_cstack_frame\"}\n";
+    const std::string out_3b = run_with_resume_ir(ir_entry_zero_store);
+    EXPECT_NE(out_3b.find("ret i64 111"), std::string::npos) << out_3b;
+    EXPECT_NE(out_3b.find("ret i64 222"), std::string::npos) << out_3b;
+    EXPECT_NE(out_3b.find("ret i64 333"), std::string::npos) << out_3b;
   }
 }

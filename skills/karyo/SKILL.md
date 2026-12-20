@@ -282,6 +282,7 @@ with proj.experiment("concolic_devirt") as exp:
             run_cobra_mba=False,
             fold_luts_before_gvn=False,     # opt-in (when level="full"): defer instcombine until after arena unanchoring + stack forwarding + pre-GVN fold_luts, then fold once more after scalar Round-3 O3 (avoids PHI-load sinking & GVN PRE `phi ptr`)
             attach_dynamic_arena_accesses=True,  # re-home dynamic arena-derived addrspace(1) accesses onto arena allocas in post-opt
+            keep_site_bundles=False,        # opt-in: keep `"karyo.ret"`/`"karyo.rsp"`/`"karyo.regs"` bundles on open sites for caller-optimized `resume(resume_ir=...)` (strip later via `ir.strip_site_bundles()` / `passes.StripSiteBundles`)
         ),
         node_key=karyo.NodeKeySpec(
             vpc_expr=karyo.StateExpr.mem(ctx_va + vip_off, 8),  # or `StateExpr.reg_mem("rbp", 0x10, 8)` / `hash_regs_in_ranges=[(vm_lo, vm_hi)]`
@@ -289,6 +290,7 @@ with proj.experiment("concolic_devirt") as exp:
             key_exprs=[karyo.StateExpr.mem(ctx_va + rkey_off, 4)],
             dispatcher_ranges=[(a - 0x500, a + 0xC00) for a in cmpxchg_vas],
             dispatcher_stack_value_ranges=[(vm_lo, text_end), (0x80000, text_end - proj.image_base)],
+            # Optional `custom_key_fn(state, next_addr, default_ctx) -> int` receives `state.pc` (next_addr) and `state.from_va` (predecessor block VA, or indirect site VA on switch case transfers).
         ),
         call_boundary=karyo.CallBoundarySpec(
             entry_end_va=fn_end_va,
@@ -389,6 +391,7 @@ proj.patch_binary("sample_deobf.exe", functions=[fn_custom], use_raw_state_shim=
 - `passes.PruneCoveredSwitches` (`"prune_covered_switches"` / `ir.prune_covered_switches()`): Prunes unreachable default edges from all provably covered switches.
 - `passes.CanonicalizeConstantCalls` (`"canonicalize_constant_calls"` / `ir.canonicalize_constant_calls()`): Rewrites constant-folded `call inttoptr (<VA> to ptr)` calls into named `@sub_<va>` calls and records them in `!karyo.extern_syms`.
 - `passes.StripDeadTiming` (`"strip_dead_timing"` / `ir.strip_dead_timing()`): Explicit opt-in pass that erases unused `@karyo.x86.rdtsc`, `@karyo.x86.rdtscp`, and `@karyo.x86.cpuid` calls (including dead `extractvalue` projections) while preserving all live timing/CPUID calls intact so LLVM GVN never CSEs distinct timestamps.
+- `passes.StripSiteBundles` (`"strip_site_bundles"` / `ir.strip_site_bundles()`): Strips internal `"karyo.ret"`, `"karyo.rsp"`, and `"karyo.regs"` operand bundles from call instructions after caller-side `ConcolicPostOptSpec(keep_site_bundles=True)` optimization rounds (also applied automatically before COFF emission).
 - `passes.PartialRegCleanup` (`"partial_reg_cleanup"`): Simplifies redundant `AL`/`AX`/`EAX` partial-register bitmasks.
 - `ir.find_dispatchers()` & `passes.PathSpecialize` (`"path_specialize<max_hops=N;max_iters=N>"` / `ir.specialize_paths(target_blocks=..., state_phis=..., max_hops=24, max_iters=64)`): Composable CFF inspection & path-specialization primitives. `find_dispatchers()` returns `DispatcherInfo` hubs (`block_name`, `pred_count`, `succ_count`, `resolvable_preds`, `has_switch`, `state_phis`), and `specialize_paths()` evaluates bounded arithmetic/`select` trees and clones upstream merge blocks to wire predecessors directly to target blocks while preserving SSA dominance.
 - `passes.MBASimplify` (`"mba_simplify"` / `ir.simplify_mba()`): CFG-preserving algebraic peepholes collapsing linear, disjoint-OR/XOR, odd-affine modular-inverse, consecutive-product parity (`(x * ~x) & 1`, `(x * (x ± 1)) & 1`), boolean-lerp, same-condition `select` pair, and two's-complement masked Mixed Boolean-Arithmetic identities that stock LLVM `-O2`/`-O3` miss.

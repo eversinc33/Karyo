@@ -244,3 +244,73 @@ def test_security_check_cookie_auto_detected_preserves_rax(tmp_path: Path) -> No
     )
     rep_custom_off = fn.explore_concolic(ConcolicConfig(call_boundary=cb_custom_off))
     assert "sub_140001100" in rep_custom_off.ir.text
+
+
+def test_keep_site_bundles_and_strip_site_bundles_pass(tmp_path: Path) -> None:
+    """ConcolicPostOptSpec.keep_site_bundles retains site operand bundles until strip_site_bundles runs."""
+    # sub rsp, 0x20; mov r12, rsp; xor r12, rdx; jmp rcx  (open indirect jump with symbolic GPR bundle)
+    code = bytes([
+        0x48, 0x83, 0xEC, 0x20,  # sub rsp, 0x20
+        0x49, 0x89, 0xE4,        # mov r12, rsp
+        0x49, 0x31, 0xD4,        # xor r12, rdx
+        0xFF, 0xE1,              # jmp rcx
+    ])
+    pe_path = tmp_path / "site_bundles.exe"
+    pe_path.write_bytes(build_pe64(code))
+    proj = karyo.create(pe_path, tmp_path / "ws")
+    fn = proj.func(proj.entry_point)
+
+    cfg_keep = ConcolicConfig(
+        indirect=karyo.ConcolicIndirectSpec(finite_domain=False),
+        post_opt=karyo.ConcolicPostOptSpec(level="full", keep_site_bundles=True),
+    )
+    rep_keep = fn.explore_concolic(cfg_keep)
+    assert '"karyo.regs"' in rep_keep.ir.text or '"karyo.rsp"' in rep_keep.ir.text, rep_keep.ir.text
+    assert rep_keep.ir.strip_site_bundles() >= 1
+    assert '"karyo.regs"' not in rep_keep.ir.text and '"karyo.rsp"' not in rep_keep.ir.text
+
+    # PassSpec("strip_site_bundles") also strips retained bundles via run_passes().
+    rep_pass = fn.explore_concolic(cfg_keep)
+    assert '"karyo.regs"' in rep_pass.ir.text or '"karyo.rsp"' in rep_pass.ir.text
+    rep_pass.ir.run_passes([karyo.passes.StripSiteBundles])
+    assert '"karyo.regs"' not in rep_pass.ir.text and '"karyo.rsp"' not in rep_pass.ir.text
+
+    # Default (keep_site_bundles=False) strips bundles automatically.
+    cfg_default = ConcolicConfig(
+        indirect=karyo.ConcolicIndirectSpec(finite_domain=False),
+        post_opt=karyo.ConcolicPostOptSpec(level="full"),
+    )
+    rep_default = fn.explore_concolic(cfg_default)
+    assert '"karyo.regs"' not in rep_default.ir.text and '"karyo.rsp"' not in rep_default.ir.text
+
+
+def test_custom_key_fn_receives_from_va(tmp_path: Path) -> None:
+    """ConcolicStateProxy.from_va exposes the predecessor block VA inside custom_key_fn."""
+    # 0x140001000: test ecx, ecx (85 C9); jz 0x140001010 (74 0C)
+    # 0x140001004: mov eax, 1 (B8 01 00 00 00); jmp 0x140001020 (EB 15)
+    # 0x140001010: mov eax, 2 (B8 02 00 00 00); jmp 0x140001020 (EB 09)
+    # 0x140001020: ret (C3)
+    text = bytearray(b"\xCC" * 0x30)
+    text[0x00:0x04] = bytes([0x85, 0xC9, 0x74, 0x0C])
+    text[0x04:0x0B] = bytes([0xB8, 0x01, 0x00, 0x00, 0x00, 0xEB, 0x15])
+    text[0x10:0x17] = bytes([0xB8, 0x02, 0x00, 0x00, 0x00, 0xEB, 0x09])
+    text[0x20:0x21] = bytes([0xC3])
+
+    pe_path = tmp_path / "from_va.exe"
+    pe_path.write_bytes(build_pe64(bytes(text)))
+    proj = karyo.create(pe_path, tmp_path / "ws")
+    fn = proj.func(proj.entry_point)
+
+    observed: list[tuple[int, int, int]] = []
+
+    def key_fn(state: karyo.ConcolicStateProxy, next_addr: int, default_ctx: int) -> int:
+        observed.append((state.from_va, state.pc, next_addr))
+        return default_ctx ^ state.from_va
+
+    cfg = ConcolicConfig(node_key=karyo.NodeKeySpec(custom_key_fn=key_fn))
+    rep = fn.explore_concolic(cfg)
+    assert rep.vm_exits == 2
+    base = proj.entry_point
+    assert (0, base, base) in observed
+    assert (base + 0x04, base + 0x20, base + 0x20) in observed
+    assert (base + 0x10, base + 0x20, base + 0x20) in observed

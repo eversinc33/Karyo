@@ -32,8 +32,4 @@ struct EvalLiftResult {
 /// post-opt sentinel folding and constant state recovery during refinement / `resume()`.
 EvalLiftResult lift_eval_walk(const EvalWalk& walk, const std::string& func_name, bool attach_site_bundles = true);
 
-/// Strips internal `"karyo.ret"`, `"karyo.rsp"`, and `"karyo.regs"` operand bundles from all call
-/// instructions in `mod`. Returns true if at least one bundle was stripped.
-bool strip_internal_site_bundles(llvm::Module& mod);
-
 }  // namespace karyo::concolic

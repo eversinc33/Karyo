@@ -16,6 +16,7 @@
 #include <llvm/IR/Operator.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -148,11 +149,42 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
       return nullptr;
     };
 
+    auto make_prov_opts = [&](llvm::AllocaInst* ai) -> ir::AllocaProvenanceOptions {
+      ir::AllocaProvenanceOptions prov_opts;
+      uint64_t alloc_sz = 0;
+      if (ai) {
+        const llvm::TypeSize tsz = dl.getTypeAllocSize(ai->getAllocatedType());
+        if (!tsz.isScalable()) alloc_sz = tsz.getFixedValue();
+      }
+      const uint64_t frame_span = (fn_frame_hi > fn_frame_lo) ? (fn_frame_hi - fn_frame_lo) : 0;
+      const uint64_t stack_span = (stack_top > stack_base) ? (stack_top - stack_base) : 0;
+      constexpr uint64_t kMaxBoundedOffsetCap = uint64_t{1} << 24;
+      prov_opts.max_bounded_offset = std::min(std::max({alloc_sz, frame_span, stack_span}), kMaxBoundedOffsetCap);
+      if (fn_frame_hi > fn_frame_lo && stack_top >= fn_frame_lo) {
+        const uint64_t caller_off = stack_top - fn_frame_lo;
+        if (caller_off <= static_cast<uint64_t>(INT64_MAX)) {
+          prov_opts.caller_frame_min_offset = static_cast<int64_t>(caller_off);
+        }
+      }
+      return prov_opts;
+    };
+
     llvm::AllocaInst* frame_alloca = nullptr;
     if (!fn_alloca_name.empty()) {
       frame_alloca = find_entry_alloca(fn_alloca_name);
     }
     if (!frame_alloca && live_stack_vas.empty()) {
+      if (fn_alloca_name.empty()) {
+        llvm::AllocaInst* live_stk = find_entry_alloca("karyo_cstack_frame");
+        if (!live_stk) live_stk = find_entry_alloca("karyo_cstack");
+        if (live_stk) {
+          if (live_stk->isStaticAlloca() && live_stk->getAlign() < llvm::Align(16)) {
+            live_stk->setAlignment(llvm::Align(16));
+            ++changes;
+          }
+          changes += attach_provenance_alloca_accesses(*fn, live_stk, arch, make_prov_opts(live_stk));
+        }
+      }
       continue;
     }
 
@@ -372,7 +404,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
       }
     }
 
-    changes += attach_provenance_alloca_accesses(*fn, frame_alloca, arch);
+    changes += attach_provenance_alloca_accesses(*fn, frame_alloca, arch, make_prov_opts(frame_alloca));
   }
 
   if (md_updated) {

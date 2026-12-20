@@ -578,6 +578,7 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   opts.post_opt.run_cobra_mba = py_to_bool(po.attr("run_cobra_mba"));
   opts.post_opt.fold_luts_before_gvn = py_to_bool(po.attr("fold_luts_before_gvn"));
   opts.post_opt.attach_dynamic_arena_accesses = py_to_bool(po.attr("attach_dynamic_arena_accesses"));
+  opts.post_opt.keep_site_bundles = py_to_bool(po.attr("keep_site_bundles"));
 
   // NodeKeySpec
   nb::object nk = cfg.attr("node_key");
@@ -1155,6 +1156,7 @@ NB_MODULE(_karyo_native, m) {
 
   nb::class_<StateViewHandle>(m, "ConcolicStateProxy")
       .def_prop_ro("pc", [](const StateViewHandle& h) { return h.require_live().pc(); })
+      .def_prop_ro("from_va", [](const StateViewHandle& h) { return h.require_live().from_va(); })
       .def(
           "reg", [](const StateViewHandle& h, const std::string& name) { return h.require_live().read_reg(name); },
           nb::arg("name"))
@@ -1897,6 +1899,8 @@ NB_MODULE(_karyo_native, m) {
       .def("cleanup_split_phis",
            [](karyo::LiftedModule& mod) { return karyo::passes::cleanup_split_phis(mod.module()); })
       .def("strip_dead_timing", [](karyo::LiftedModule& mod) { return karyo::passes::strip_dead_timing(mod.module()); })
+      .def("strip_site_bundles",
+           [](karyo::LiftedModule& mod) { return karyo::passes::strip_site_bundles(mod.module()); })
       .def(
           "run_passes",
           [](karyo::LiftedModule& mod, const std::string& pipe, const karyo::OverlayMap* ov) {

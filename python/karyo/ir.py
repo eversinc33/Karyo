@@ -634,6 +634,13 @@ class LiftedIR:
             self._sync_workspace()
         return count
 
+    def strip_site_bundles(self) -> int:
+        """Strip internal `"karyo.ret"`, `"karyo.rsp"`, and `"karyo.regs"` operand bundles from call instructions."""
+        count = int(self._handle.strip_site_bundles())
+        if count > 0:
+            self._sync_workspace()
+        return count
+
     def replace_symbol_addr(
         self, inst: IRInstruction, symbol_name: str, *, erase: bool = True
     ) -> bool:

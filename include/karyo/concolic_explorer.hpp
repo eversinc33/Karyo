@@ -64,6 +64,7 @@ class ConcolicStateView {
   virtual std::optional<uint64_t> read_reg(const std::string& name) const = 0;
   virtual std::optional<uint64_t> read_mem(VA va, uint32_t size) const = 0;
   virtual VA pc() const { return 0; }
+  virtual VA from_va() const { return 0; }
   std::optional<uint64_t> eval(const StateExpr& expr) const;
 };
 
@@ -391,6 +392,11 @@ struct ConcolicPostOptSpec {
   /// Anchor arena allocas across Round-1 SROA and re-home dynamic arena-derived `addrspace(1)`
   /// accesses (e.g. `rep stosb` or indexed stack buffers) onto their arena allocas.
   bool attach_dynamic_arena_accesses = true;
+  /// When true, retain internal `"karyo.ret"` / `"karyo.rsp"` / `"karyo.regs"` operand bundles on
+  /// open indirect transfer sites in the returned IR so caller-side optimization passes can simplify
+  /// predicates before passing the module back to `resume(resume_ir=...)`. Strip them before final
+  /// emission with `passes::strip_site_bundles` (`"strip_site_bundles"`).
+  bool keep_site_bundles = false;
 };
 
 struct ConcolicOptions {

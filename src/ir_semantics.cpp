@@ -1076,6 +1076,12 @@ llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataL
         llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
         if (!r0.isEmptySet()) {
           rec_r = r0.shl(llvm::ConstantRange(sh->getValue()));
+          llvm::APInt factor = llvm::APInt::getOneBitSet(bw, static_cast<unsigned>(sh->getZExtValue()));
+          llvm::ConstantRange mul_r = r0.multiply(llvm::ConstantRange(factor));
+          if (!mul_r.isEmptySet()) {
+            llvm::ConstantRange inter = rec_r.intersectWith(mul_r);
+            if (!inter.isEmptySet()) rec_r = inter;
+          }
         }
       }
     } else if (bo->getOpcode() == llvm::Instruction::LShr) {
@@ -1084,6 +1090,14 @@ llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataL
         llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
         if (!r0.isEmptySet()) {
           rec_r = r0.lshr(llvm::ConstantRange(sh->getValue()));
+        }
+      }
+    } else if (bo->getOpcode() == llvm::Instruction::AShr) {
+      if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+          sh && sh->getBitWidth() == bw && sh->getValue().ult(bw)) {
+        llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
+        if (!r0.isEmptySet()) {
+          rec_r = r0.ashr(llvm::ConstantRange(sh->getValue()));
         }
       }
     }
@@ -1725,11 +1739,22 @@ AllocaProvenancePlan analyze_alloca_provenance(const llvm::Value* val, const llv
         found = true;
         break;
       }
+      if (llvm::isa<llvm::ConstantInt>(cur)) {
+        continue;
+      }
       if (opts.max_bounded_offset > 0 && cur->getType()->isIntegerTy() && cur->getType()->getIntegerBitWidth() <= 64) {
+        const unsigned bw = cur->getType()->getIntegerBitWidth();
         llvm::ConstantRange r = compute_value_range_native(const_cast<llvm::Value*>(cur), dl, 6);
-        if (!r.isEmptySet() && !r.isFullSet() && !r.isWrappedSet() && !r.getSignedMin().isNegative() &&
-            r.getUnsignedMax().ule(opts.max_bounded_offset)) {
-          continue;
+        if (!r.isEmptySet() && !r.isFullSet()) {
+          const bool unsigned_ok =
+              !r.isWrappedSet() && !r.getSignedMin().isNegative() && r.getUnsignedMax().ule(opts.max_bounded_offset);
+          const uint64_t bound = std::min<uint64_t>(opts.max_bounded_offset, uint64_t{1} << 24);
+          const int64_t sbound = static_cast<int64_t>(bound);
+          const bool signed_ok = bw >= 32 && !r.isSignWrappedSet() && r.getSignedMin().getSExtValue() >= -sbound &&
+                                 r.getSignedMax().getSExtValue() <= sbound;
+          if (unsigned_ok || signed_ok) {
+            continue;
+          }
         }
       }
       if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(cur)) {

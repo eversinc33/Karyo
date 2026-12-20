@@ -1,5 +1,6 @@
 #include "alloca_analysis.hpp"
 
+#include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
 #include <karyo/llvm_passes.hpp>
@@ -16,6 +17,7 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -1550,18 +1552,19 @@ bool alloca_range_in_index_bounds(const llvm::AllocaInst* ai, int64_t off, uint6
   return true;
 }
 
-// Resolves bounded `select` trees (with scalar `i1` conditions) over pointer casts and
-// constant-offset GEPs into a finite list of tracked `(AllocaInst*, byte_offset)` targets.
+// Resolves bounded `select` trees (with scalar `i1` conditions) and bounded dynamic-index GEPs
+// over pointer casts and constant-offset GEPs into a finite list of tracked
+// `(AllocaInst*, byte_offset)` targets.
 // Does not peel `freeze` because freezing a poisoned select or GEP can yield an arbitrary address.
-bool collect_select_ptr_targets(llvm::Value* ptr, const llvm::DataLayout& dl, const TrackedAllocasContext& tctx,
-                                llvm::SmallVectorImpl<std::pair<llvm::AllocaInst*, int64_t>>& out,
-                                int64_t extra_off = 0, unsigned depth = 0) {
+bool collect_bounded_ptr_targets(llvm::Value* ptr, const llvm::DataLayout& dl, const TrackedAllocasContext& tctx,
+                                 llvm::SmallVectorImpl<std::pair<llvm::AllocaInst*, int64_t>>& out,
+                                 int64_t extra_off = 0, unsigned depth = 0, const llvm::DominatorTree* dt = nullptr) {
   constexpr unsigned kMaxDepth = 6;
   constexpr size_t kMaxTargets = 16;
-  constexpr unsigned kMaxSteps = 64;
+  constexpr unsigned kMaxSteps = 128;
 
   unsigned steps = 0;
-  bool saw_select = false;
+  bool saw_bounded_dynamic = false;
   auto visit = [&](auto& self, llvm::Value* cur, int64_t acc_off, unsigned cur_depth) -> bool {
     if (!cur || !cur->getType()->isPointerTy() || cur_depth > kMaxDepth || ++steps > kMaxSteps) return false;
 
@@ -1573,9 +1576,123 @@ bool collect_select_ptr_targets(llvm::Value* ptr, const llvm::DataLayout& dl, co
 
     if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(base)) {
       if (!sel->getCondition()->getType()->isIntegerTy(1)) return false;
-      saw_select = true;
+      saw_bounded_dynamic = true;
       return self(self, sel->getTrueValue(), next_off, cur_depth + 1) &&
              self(self, sel->getFalseValue(), next_off, cur_depth + 1);
+    }
+
+    if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+      if (!gep->getType()->isPointerTy() || !gep->getPointerOperand()->getType()->isPointerTy()) return false;
+      const unsigned ptr_idx_bits = dl.getIndexSizeInBits(gep->getPointerAddressSpace());
+      if (ptr_idx_bits == 0 || ptr_idx_bits > 64) return false;
+
+      llvm::SmallVector<int64_t, 16> cand_offs{next_off};
+      bool gep_has_dynamic = false;
+      for (llvm::gep_type_iterator gti = llvm::gep_type_begin(gep), gte = llvm::gep_type_end(gep); gti != gte; ++gti) {
+        llvm::Value* idx = gti.getOperand();
+        if (gti.isStruct()) {
+          auto* ci = llvm::dyn_cast<llvm::ConstantInt>(idx);
+          llvm::StructType* st = gti.getStructTypeOrNull();
+          if (!ci || !st || ci->getValue().getActiveBits() > 64 || ci->getZExtValue() >= st->getNumElements()) {
+            return false;
+          }
+          const uint64_t elem_off = dl.getStructLayout(st)->getElementOffset(static_cast<unsigned>(ci->getZExtValue()));
+          if (elem_off > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+          for (int64_t& off_v : cand_offs) {
+            if (!checked_add_i64(off_v, static_cast<int64_t>(elem_off), off_v)) return false;
+          }
+          continue;
+        }
+
+        llvm::Type* ety = gti.getIndexedType();
+        if (!ety || !ety->isSized()) return false;
+        const llvm::TypeSize tsz = dl.getTypeAllocSize(ety);
+        if (tsz.isScalable()) return false;
+        const uint64_t elem_sz = tsz.getFixedValue();
+        if (elem_sz > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+        if (!idx || !idx->getType()->isIntegerTy()) return false;
+
+        auto scale_idx = [&](const llvm::APInt& raw_idx, int64_t& scaled_out) -> bool {
+          llvm::APInt idx_ext = raw_idx.sextOrTrunc(ptr_idx_bits);
+          if (!idx_ext.isSignedIntN(64)) return false;
+          return !__builtin_mul_overflow(idx_ext.getSExtValue(), static_cast<int64_t>(elem_sz), &scaled_out);
+        };
+
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(idx)) {
+          int64_t scaled = 0;
+          if (!scale_idx(ci->getValue(), scaled)) return false;
+          for (int64_t& off_v : cand_offs) {
+            if (!checked_add_i64(off_v, scaled, off_v)) return false;
+          }
+          continue;
+        }
+
+        if (elem_sz == 0) return false;
+
+        FiniteDomainOptions fd_opts;
+        fd_opts.strict_01 = true;
+        fd_opts.max_leaves = 4;
+        fd_opts.max_targets = static_cast<uint32_t>(kMaxTargets);
+        fd_opts.max_depth = 8;
+        fd_opts.reject_undef_poison_freeze = true;
+        fd_opts.allow_structural_fallback = true;
+        fd_opts.dt = dt;
+
+        llvm::SmallVector<llvm::APInt, 16> idx_vals;
+        FiniteTargets ft = collect_finite_targets(idx, fd_opts);
+        if (ft.is_proven()) {
+          if (ft.values.size() > kMaxTargets) return false;
+          for (const llvm::APInt& ap : ft.values) {
+            idx_vals.push_back(ap);
+          }
+        } else {
+          const unsigned idx_bw = idx->getType()->getIntegerBitWidth();
+          if (idx_bw == 0 || idx_bw > 64 || has_undef_poison_or_freeze(idx)) return false;
+          llvm::KnownBits kb = llvm::computeKnownBits(idx, dl);
+          if (kb.hasConflict()) return false;
+          llvm::APInt unknown = ~(kb.Zero | kb.One);
+          const unsigned unk_cnt = unknown.popcount();
+          if (unk_cnt > 4) return false;
+          unsigned unk_pos[4] = {};
+          unsigned pos_i = 0;
+          for (unsigned b = 0; b < idx_bw && pos_i < unk_cnt; ++b) {
+            if (unknown[b]) unk_pos[pos_i++] = b;
+          }
+          const unsigned combos = 1u << unk_cnt;
+          if (combos > kMaxTargets) return false;
+          for (unsigned mask = 0; mask < combos; ++mask) {
+            llvm::APInt v = kb.One;
+            for (unsigned bi = 0; bi < unk_cnt; ++bi) {
+              if (mask & (1u << bi)) v.setBit(unk_pos[bi]);
+            }
+            idx_vals.push_back(std::move(v));
+          }
+        }
+
+        if (idx_vals.empty()) return false;
+        llvm::SmallVector<int64_t, 16> next_offs;
+        for (int64_t base_c : cand_offs) {
+          for (const llvm::APInt& ap : idx_vals) {
+            int64_t scaled = 0;
+            if (!scale_idx(ap, scaled)) return false;
+            int64_t combined = 0;
+            if (!checked_add_i64(base_c, scaled, combined)) return false;
+            if (std::find(next_offs.begin(), next_offs.end(), combined) == next_offs.end()) {
+              if (next_offs.size() >= kMaxTargets) return false;
+              next_offs.push_back(combined);
+            }
+          }
+        }
+        cand_offs = std::move(next_offs);
+        gep_has_dynamic = true;
+      }
+
+      if (!gep_has_dynamic || cand_offs.empty()) return false;
+      saw_bounded_dynamic = true;
+      for (int64_t coff : cand_offs) {
+        if (!self(self, gep->getPointerOperand(), coff, cur_depth + 1)) return false;
+      }
+      return true;
     }
 
     llvm::AllocaInst* ai = nullptr;
@@ -1594,7 +1711,7 @@ bool collect_select_ptr_targets(llvm::Value* ptr, const llvm::DataLayout& dl, co
   };
 
   out.clear();
-  if (!visit(visit, ptr, extra_off, depth) || !saw_select || out.empty()) {
+  if (!visit(visit, ptr, extra_off, depth) || !saw_bounded_dynamic || out.empty()) {
     out.clear();
     return false;
   }
@@ -1737,7 +1854,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           int64_t off = 0;
           if (!tctx.resolve_ptr(ptr, dl, ai, off)) {
             llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
-            if (collect_select_ptr_targets(ptr, dl, tctx, targets)) {
+            if (collect_bounded_ptr_targets(ptr, dl, tctx, targets, 0, 0, &DT)) {
               for (const auto& [tai, toff] : targets) {
                 if (has_valid_len) {
                   erase_alloca_range_or_clear(tai, toff, len_ci->getZExtValue());
@@ -1821,7 +1938,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           int64_t off = 0;
           if (!tctx.resolve_ptr(si->getPointerOperand(), dl, ai, off)) {
             llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
-            if (collect_select_ptr_targets(si->getPointerOperand(), dl, tctx, targets)) {
+            if (collect_bounded_ptr_targets(si->getPointerOperand(), dl, tctx, targets, 0, 0, &DT)) {
               const unsigned store_bytes = (si->isVolatile() || si->isAtomic())
                                                ? 0
                                                : alloca_access_bytes(si->getValueOperand()->getType(), dl, 4096);
@@ -1889,7 +2006,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           int64_t off = 0;
           if (!tctx.resolve_ptr(msi->getRawDest(), dl, ai, off)) {
             llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
-            if (collect_select_ptr_targets(msi->getRawDest(), dl, tctx, targets)) {
+            if (collect_bounded_ptr_targets(msi->getRawDest(), dl, tctx, targets, 0, 0, &DT)) {
               auto* clen = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
               const bool has_valid_len =
                   !msi->isVolatile() && clen && clen->getValue().getActiveBits() <= 64 && clen->getZExtValue() <= 4096;
@@ -2148,6 +2265,7 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
     tctx.collect(fn, dl);
     if (tctx.tracked.empty()) continue;
 
+    llvm::DominatorTree DT(fn);
     using BlockDeadMap = std::unordered_map<llvm::AllocaInst*, DeadByteState>;
     llvm::DenseMap<llvm::BasicBlock*, BlockDeadMap> entry_states;
     llvm::DenseSet<llvm::BasicBlock*> visited_bbs;
@@ -2250,7 +2368,7 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
           return;
         }
         llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
-        if (collect_select_ptr_targets(ptr, dl, tctx, targets)) {
+        if (collect_bounded_ptr_targets(ptr, dl, tctx, targets, /*extra_off=*/0, /*depth=*/0, &DT)) {
           for (const auto& [tai, toff] : targets) {
             if (has_valid_len && alloca_range_in_index_bounds(tai, toff, len_ci->getZExtValue(), dl)) {
               state[tai].mark_range_live(toff, len_ci->getZExtValue());
@@ -2277,7 +2395,8 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
           if (!tctx.resolve_ptr(si->getPointerOperand(), dl, ai, off)) {
             if (si->isAtomic()) {
               llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
-              if (collect_select_ptr_targets(si->getPointerOperand(), dl, tctx, targets)) {
+              if (collect_bounded_ptr_targets(si->getPointerOperand(), dl, tctx, targets, /*extra_off=*/0, /*depth=*/0,
+                                              &DT)) {
                 for (const auto& [tai, toff] : targets) {
                   state[tai].mark_all_live();
                 }
@@ -2337,7 +2456,8 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
             }
           } else {
             llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
-            if (collect_select_ptr_targets(li->getPointerOperand(), dl, tctx, targets)) {
+            if (collect_bounded_ptr_targets(li->getPointerOperand(), dl, tctx, targets, /*extra_off=*/0, /*depth=*/0,
+                                            &DT)) {
               const unsigned w =
                   (li->isVolatile() || li->isAtomic()) ? 0 : alloca_access_bytes(li->getType(), dl, 4096);
               for (const auto& [tai, toff] : targets) {

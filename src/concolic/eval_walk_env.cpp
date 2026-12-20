@@ -486,7 +486,7 @@ uint32_t EvalRegLayout::run_limit_for_reg(uint64_t at, uint32_t max_len) const {
 EvalStateView::EvalStateView(const EvalState& state, const WalkPathMeta& meta, const OverlayMap& overlay,
                              const EvalRegLayout& layout, const ConcolicOptions& opts,
                              const std::vector<MemoryArenaSpec>& arenas, VA pc_va, ValueGraph* graph,
-                             std::function<std::optional<uint64_t>(ValueId)> sym_const_resolver)
+                             std::function<std::optional<uint64_t>(ValueId)> sym_const_resolver, VA from_va)
     : state_(state),
       meta_(meta),
       overlay_(overlay),
@@ -495,7 +495,8 @@ EvalStateView::EvalStateView(const EvalState& state, const WalkPathMeta& meta, c
       arenas_(arenas),
       pc_va_(pc_va),
       graph_(graph),
-      sym_const_resolver_(std::move(sym_const_resolver)) {}
+      sym_const_resolver_(std::move(sym_const_resolver)),
+      from_va_(from_va) {}
 
 std::optional<uint8_t> EvalStateView::read_byte(VA va) const {
   const EvalCell c = state_.mem_cell(va);
@@ -969,7 +970,7 @@ WalkTargetKind EvalWalkEnv::classify_transfer(const EvalState& state, const Walk
   }
 
   if (opts_.call_boundary.custom_call_effect_fn) {
-    EvalStateView view(state, meta, overlay_, layout_, opts_, arenas_, site_pc);
+    EvalStateView view(state, meta, overlay_, layout_, opts_, arenas_, site_pc, nullptr, {}, site_pc);
     if (auto ce = opts_.call_boundary.custom_call_effect_fn(view, target)) {
       out_eff = std::move(*ce);
       finalize_explicit_effect(out_eff);
@@ -1061,14 +1062,14 @@ uint64_t EvalWalkEnv::track_rsp_for(VA next_addr, const EvalState& state) const 
 }
 
 ConcolicNodeKey EvalWalkEnv::make_node_key(const EvalState& state, const WalkPathMeta& meta, VA next_addr, VA cur_vpc,
-                                           uint64_t rsp_key, uint32_t split_id) const {
+                                           uint64_t rsp_key, uint32_t split_id, VA from_addr) const {
   ConcolicNodeKey nk;
   nk.addr = next_addr;
   nk.vpc = cur_vpc;
   nk.rsp = rsp_key;
   nk.split_id = split_id;
 
-  EvalStateView view(state, meta, overlay_, layout_, opts_, arenas_, next_addr);
+  EvalStateView view(state, meta, overlay_, layout_, opts_, arenas_, next_addr, nullptr, {}, from_addr);
   uint64_t h = kFnv1aOffset;
 
   const bool in_disp =

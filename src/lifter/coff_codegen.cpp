@@ -72,6 +72,7 @@ std::vector<uint8_t> LiftedModule::emit_coff_object() const {
   // Localize any surviving synthetic concolic stack addresses recorded in `!karyo.local_frame`
   // before lowering target `addrspace(1)` accesses to native COFF codegen.
   passes::localize_stack_frame(*cloned, arch_);
+  passes::strip_site_bundles(*cloned);
 
   // Drop surviving memory-barrier intrinsics on the codegen clone
   // so COFF output never emits external calls to a runtime stub.
