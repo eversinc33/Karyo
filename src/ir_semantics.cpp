@@ -1858,6 +1858,17 @@ AllocaProvenancePlan analyze_alloca_provenance(const llvm::Value* val, const llv
       if (gep_indices_valid(gep)) {
         res = check(gep->getPointerOperand(), depth + 1, sub_min_cycle_depth);
       }
+    } else if (const auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
+      if (itp->getType()->isPointerTy() && itp->getOperand(0)->getType()->isIntegerTy(alloca_ptr_bits) &&
+          dl.getPointerSizeInBits(itp->getType()->getPointerAddressSpace()) == alloca_ptr_bits) {
+        res = check(itp->getOperand(0), depth + 1, sub_min_cycle_depth);
+      }
+    } else if (const auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(cur)) {
+      if (asc->getType()->isPointerTy() && asc->getOperand(0)->getType()->isPointerTy() &&
+          dl.getPointerSizeInBits(asc->getSrcAddressSpace()) == alloca_ptr_bits &&
+          dl.getPointerSizeInBits(asc->getDestAddressSpace()) == alloca_ptr_bits) {
+        res = check(asc->getOperand(0), depth + 1, sub_min_cycle_depth);
+      }
     } else if (const auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(cur)) {
       res = check(bc->getOperand(0), depth + 1, sub_min_cycle_depth);
     } else if (const auto* fr = llvm::dyn_cast<llvm::FreezeInst>(cur)) {

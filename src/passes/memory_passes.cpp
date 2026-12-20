@@ -1509,8 +1509,9 @@ struct TrackedAllocasContext {
   }
 
   bool resolve_ptr(llvm::Value* ptr, const llvm::DataLayout& dl, llvm::AllocaInst*& out_ai, int64_t& out_off) const {
-    llvm::APInt off(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
+    llvm::APInt off = ir::gep_offset_apint(dl, ptr);
     llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
+    if (off.getBitWidth() == 0 || (off.getBitWidth() > 64 && !off.isSignedIntN(64))) return false;
     auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
     if (!ai || !tracked.contains(ai)) return false;
     out_ai = ai;
@@ -1527,6 +1528,78 @@ struct TrackedAllocasContext {
     return (ai && tracked.contains(ai)) ? ai : nullptr;
   }
 };
+
+bool checked_add_i64(int64_t a, int64_t b, int64_t& out) {
+  if ((b > 0 && a > std::numeric_limits<int64_t>::max() - b) ||
+      (b < 0 && a < std::numeric_limits<int64_t>::min() - b)) {
+    return false;
+  }
+  out = a + b;
+  return true;
+}
+
+bool alloca_range_in_index_bounds(const llvm::AllocaInst* ai, int64_t off, uint64_t len, const llvm::DataLayout& dl) {
+  if (off < 0) return false;
+  if (len > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - static_cast<uint64_t>(off)) return false;
+  const unsigned idx_bits = dl.getIndexTypeSizeInBits(ai->getType());
+  if (idx_bits == 0 || idx_bits > 64) return false;
+  if (idx_bits < 64) {
+    const uint64_t max_idx = (uint64_t{1} << (idx_bits - 1)) - 1;
+    if (static_cast<uint64_t>(off) > max_idx || len > max_idx - static_cast<uint64_t>(off)) return false;
+  }
+  return true;
+}
+
+// Resolves bounded `select` trees (with scalar `i1` conditions) over pointer casts and
+// constant-offset GEPs into a finite list of tracked `(AllocaInst*, byte_offset)` targets.
+// Does not peel `freeze` because freezing a poisoned select or GEP can yield an arbitrary address.
+bool collect_select_ptr_targets(llvm::Value* ptr, const llvm::DataLayout& dl, const TrackedAllocasContext& tctx,
+                                llvm::SmallVectorImpl<std::pair<llvm::AllocaInst*, int64_t>>& out,
+                                int64_t extra_off = 0, unsigned depth = 0) {
+  constexpr unsigned kMaxDepth = 6;
+  constexpr size_t kMaxTargets = 16;
+  constexpr unsigned kMaxSteps = 64;
+
+  unsigned steps = 0;
+  bool saw_select = false;
+  auto visit = [&](auto& self, llvm::Value* cur, int64_t acc_off, unsigned cur_depth) -> bool {
+    if (!cur || !cur->getType()->isPointerTy() || cur_depth > kMaxDepth || ++steps > kMaxSteps) return false;
+
+    llvm::APInt step_ap = ir::gep_offset_apint(dl, cur);
+    llvm::Value* base = cur->stripAndAccumulateConstantOffsets(dl, step_ap, /*AllowNonInbounds=*/true);
+    if (step_ap.getBitWidth() == 0 || (step_ap.getBitWidth() > 64 && !step_ap.isSignedIntN(64))) return false;
+    int64_t next_off = 0;
+    if (!checked_add_i64(acc_off, step_ap.getSExtValue(), next_off)) return false;
+
+    if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(base)) {
+      if (!sel->getCondition()->getType()->isIntegerTy(1)) return false;
+      saw_select = true;
+      return self(self, sel->getTrueValue(), next_off, cur_depth + 1) &&
+             self(self, sel->getFalseValue(), next_off, cur_depth + 1);
+    }
+
+    llvm::AllocaInst* ai = nullptr;
+    int64_t base_off = 0;
+    if (!tctx.resolve_ptr(base, dl, ai, base_off)) return false;
+    int64_t final_off = 0;
+    if (!checked_add_i64(base_off, next_off, final_off)) return false;
+    if (!alloca_range_in_index_bounds(ai, final_off, 0, dl)) return false;
+
+    const std::pair<llvm::AllocaInst*, int64_t> entry{ai, final_off};
+    if (std::find(out.begin(), out.end(), entry) == out.end()) {
+      if (out.size() >= kMaxTargets) return false;
+      out.push_back(entry);
+    }
+    return true;
+  };
+
+  out.clear();
+  if (!visit(visit, ptr, extra_off, depth) || !saw_select || out.empty()) {
+    out.clear();
+    return false;
+  }
+  return true;
+}
 
 }  // namespace
 
@@ -1646,10 +1719,34 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
         for (const auto& [ai, eset] : tctx.escapes) {
           if (eset.contains(&inst)) currently_escaped.insert(ai);
         }
+        auto erase_alloca_range_or_clear = [&](llvm::AllocaInst* ai, int64_t off, uint64_t len) {
+          if (!alloca_range_in_index_bounds(ai, off, len, dl)) {
+            state[ai].clear();
+            return;
+          }
+          auto& bmap = state[ai];
+          for (uint64_t k = 0; k < len; ++k) {
+            bmap.erase(off + static_cast<int64_t>(k));
+          }
+        };
         auto invalidate_alloca_range = [&](llvm::Value* ptr, llvm::Value* len_v) {
+          auto* len_ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(len_v);
+          const bool has_valid_len = len_ci && len_ci->getValue().getActiveBits() <= 64 && !len_ci->isMinusOne() &&
+                                     len_ci->getZExtValue() <= 4096;
           llvm::AllocaInst* ai = nullptr;
           int64_t off = 0;
           if (!tctx.resolve_ptr(ptr, dl, ai, off)) {
+            llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
+            if (collect_select_ptr_targets(ptr, dl, tctx, targets)) {
+              for (const auto& [tai, toff] : targets) {
+                if (has_valid_len) {
+                  erase_alloca_range_or_clear(tai, toff, len_ci->getZExtValue());
+                } else {
+                  state[tai].clear();
+                }
+              }
+              return;
+            }
             if (auto* uai = tctx.find_underlying(ptr)) {
               state[uai].clear();
             } else {
@@ -1659,21 +1756,11 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
             }
             return;
           }
-          auto* len_ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(len_v);
-          if (!len_ci || off < 0 || len_ci->getValue().getActiveBits() > 64 || len_ci->isMinusOne()) {
+          if (!has_valid_len) {
             state[ai].clear();
             return;
           }
-          uint64_t len = len_ci->getZExtValue();
-          if (len > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - static_cast<uint64_t>(off) ||
-              len > 4096) {
-            state[ai].clear();
-            return;
-          }
-          auto& bmap = state[ai];
-          for (uint64_t k = 0; k < len; ++k) {
-            bmap.erase(off + static_cast<int64_t>(k));
-          }
+          erase_alloca_range_or_clear(ai, off, len_ci->getZExtValue());
         };
         if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
           if (!llvm::isa<llvm::MemSetInst>(cb)) {
@@ -1733,7 +1820,19 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           llvm::AllocaInst* ai = nullptr;
           int64_t off = 0;
           if (!tctx.resolve_ptr(si->getPointerOperand(), dl, ai, off)) {
-            if (auto* uai = tctx.find_underlying(si->getPointerOperand())) {
+            llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
+            if (collect_select_ptr_targets(si->getPointerOperand(), dl, tctx, targets)) {
+              const unsigned store_bytes = (si->isVolatile() || si->isAtomic())
+                                               ? 0
+                                               : alloca_access_bytes(si->getValueOperand()->getType(), dl, 4096);
+              for (const auto& [tai, toff] : targets) {
+                if (store_bytes > 0) {
+                  erase_alloca_range_or_clear(tai, toff, store_bytes);
+                } else {
+                  state[tai].clear();
+                }
+              }
+            } else if (auto* uai = tctx.find_underlying(si->getPointerOperand())) {
               state[uai].clear();
             } else {
               // Store through an arbitrary/addrspace(1) pointer may alias any currently-escaped alloca.
@@ -1789,7 +1888,19 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           llvm::AllocaInst* ai = nullptr;
           int64_t off = 0;
           if (!tctx.resolve_ptr(msi->getRawDest(), dl, ai, off)) {
-            if (auto* uai = tctx.find_underlying(msi->getRawDest())) {
+            llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
+            if (collect_select_ptr_targets(msi->getRawDest(), dl, tctx, targets)) {
+              auto* clen = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
+              const bool has_valid_len =
+                  !msi->isVolatile() && clen && clen->getValue().getActiveBits() <= 64 && clen->getZExtValue() <= 4096;
+              for (const auto& [tai, toff] : targets) {
+                if (has_valid_len) {
+                  erase_alloca_range_or_clear(tai, toff, clen->getZExtValue());
+                } else {
+                  state[tai].clear();
+                }
+              }
+            } else if (auto* uai = tctx.find_underlying(msi->getRawDest())) {
               state[uai].clear();
             } else {
               for (llvm::AllocaInst* eai : currently_escaped) {
@@ -2126,18 +2237,27 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
         }
       };
       auto mark_ptr_read_barrier = [&](llvm::Value* ptr, llvm::Value* len_v, size_t idx) {
+        auto* len_ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(len_v);
+        const bool has_valid_len = len_ci && len_ci->getValue().getActiveBits() <= 64 && len_ci->getZExtValue() <= 4096;
         llvm::AllocaInst* ai = nullptr;
         int64_t off = 0;
         if (tctx.resolve_ptr(ptr, dl, ai, off)) {
-          auto* len_ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(len_v);
-          if (len_ci && off >= 0 && len_ci->getValue().getActiveBits() <= 64 && len_ci->getZExtValue() <= 4096) {
-            uint64_t len = len_ci->getZExtValue();
-            if (len <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - static_cast<uint64_t>(off)) {
-              state[ai].mark_range_live(off, len);
-              return;
+          if (has_valid_len && alloca_range_in_index_bounds(ai, off, len_ci->getZExtValue(), dl)) {
+            state[ai].mark_range_live(off, len_ci->getZExtValue());
+          } else {
+            state[ai].mark_all_live();
+          }
+          return;
+        }
+        llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
+        if (collect_select_ptr_targets(ptr, dl, tctx, targets)) {
+          for (const auto& [tai, toff] : targets) {
+            if (has_valid_len && alloca_range_in_index_bounds(tai, toff, len_ci->getZExtValue(), dl)) {
+              state[tai].mark_range_live(toff, len_ci->getZExtValue());
+            } else {
+              state[tai].mark_all_live();
             }
           }
-          state[ai].mark_all_live();
           return;
         }
         if (auto* uai = tctx.find_underlying(ptr)) {
@@ -2156,7 +2276,12 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
           int64_t off = 0;
           if (!tctx.resolve_ptr(si->getPointerOperand(), dl, ai, off)) {
             if (si->isAtomic()) {
-              if (auto* uai = tctx.find_underlying(si->getPointerOperand())) {
+              llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
+              if (collect_select_ptr_targets(si->getPointerOperand(), dl, tctx, targets)) {
+                for (const auto& [tai, toff] : targets) {
+                  state[tai].mark_all_live();
+                }
+              } else if (auto* uai = tctx.find_underlying(si->getPointerOperand())) {
                 state[uai].mark_all_live();
               } else {
                 mark_escaped_if_aliases(si->getPointerOperand(), idx);
@@ -2204,16 +2329,29 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
               state[ai].mark_all_live();
             } else {
               unsigned w = alloca_access_bytes(li->getType(), dl, 4096);
-              if (off >= 0 && w > 0 && off <= std::numeric_limits<int64_t>::max() - static_cast<int64_t>(w)) {
+              if (w > 0 && alloca_range_in_index_bounds(ai, off, w, dl)) {
                 state[ai].mark_range_live(off, w);
               } else {
                 state[ai].mark_all_live();
               }
             }
-          } else if (auto* uai = tctx.find_underlying(li->getPointerOperand())) {
-            state[uai].mark_all_live();
           } else {
-            mark_escaped_if_aliases(li->getPointerOperand(), idx);
+            llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 4> targets;
+            if (collect_select_ptr_targets(li->getPointerOperand(), dl, tctx, targets)) {
+              const unsigned w =
+                  (li->isVolatile() || li->isAtomic()) ? 0 : alloca_access_bytes(li->getType(), dl, 4096);
+              for (const auto& [tai, toff] : targets) {
+                if (w > 0 && alloca_range_in_index_bounds(tai, toff, w, dl)) {
+                  state[tai].mark_range_live(toff, w);
+                } else {
+                  state[tai].mark_all_live();
+                }
+              }
+            } else if (auto* uai = tctx.find_underlying(li->getPointerOperand())) {
+              state[uai].mark_all_live();
+            } else {
+              mark_escaped_if_aliases(li->getPointerOperand(), idx);
+            }
           }
         } else if (auto* mti = llvm::dyn_cast<llvm::MemTransferInst>(inst)) {
           if (mti->isVolatile()) {

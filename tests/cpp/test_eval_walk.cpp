@@ -3273,3 +3273,234 @@ TEST(EvalWalkTest, OpenIndirectSwitchPreservesHasRecoveredState) {
   EXPECT_TRUE(hdr_node->term.cases.empty());
   EXPECT_TRUE(hdr_node->term.open_site.has_value());
 }
+
+TEST(EvalWalkTest, SymbolicStackStoreConditionalPreservesUnrelatedSlots) {
+  constexpr VA base = 0x140001000ULL;
+
+  // 1. Nested `sub` + alignment `and -16` with 32-value symbolic offset (exceeds `ValueFacts::values(..., 16)`):
+  //    mov dword ptr [rsp-0x140], 0x11223344
+  //    mov eax, ecx; and eax, 0x1F; shl rax, 3
+  //    lea r8, [rsp-0x18]; sub r8, rax; and r8, -16
+  //    mov dword ptr [r8], 0x55
+  //    mov eax, dword ptr [rsp-0x140]
+  //    ret
+  {
+    const std::vector<uint8_t> text = {
+        0xC7, 0x84, 0x24, 0xC0, 0xFE, 0xFF, 0xFF, 0x44, 0x33, 0x22, 0x11, 0x89, 0xC8, 0x83, 0xE0, 0x1F,
+        0x48, 0xC1, 0xE0, 0x03, 0x4C, 0x8D, 0x44, 0x24, 0xE8, 0x49, 0x29, 0xC0, 0x49, 0x83, 0xE0, 0xF0,
+        0x41, 0xC7, 0x00, 0x55, 0x00, 0x00, 0x00, 0x8B, 0x84, 0x24, 0xC0, 0xFE, 0xFF, 0xFF, 0xC3,
+    };
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.memory.symbolic_store_invalidates_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    auto rv = walk.graph().constant_of(entry.term.return_value);
+    ASSERT_TRUE(rv.has_value());
+    EXPECT_EQ(*rv, 0x11223344ULL);
+  }
+
+  // 2. `cmov` (`kSelect`) choosing between `[rsp-0x10 - (rdx & 0x1F)]` and `[rsp-0x80]` (33 values total),
+  //    preserving the unrelated saved slot at `[rsp-0x40]` between the two disjoint ranges.
+  {
+    const std::vector<uint8_t> text = {
+        0xC7, 0x44, 0x24, 0xC0, 0xBE, 0xBA, 0xFE, 0xCA, 0x89, 0xD0, 0x83, 0xE0, 0x1F, 0x4C, 0x8D,
+        0x44, 0x24, 0xF0, 0x49, 0x29, 0xC0, 0x4C, 0x8D, 0x4C, 0x24, 0x80, 0x85, 0xC9, 0x4D, 0x0F,
+        0x44, 0xC1, 0x41, 0xC7, 0x00, 0x77, 0x00, 0x00, 0x00, 0x8B, 0x44, 0x24, 0xC0, 0xC3,
+    };
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.memory.symbolic_store_invalidates_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    EXPECT_EQ(walk.nodes_emitted(), 1u);
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    auto rv = walk.graph().constant_of(entry.term.return_value);
+    ASSERT_TRUE(rv.has_value());
+    EXPECT_EQ(*rv, 0xCAFEBABEULL);
+  }
+
+  // 3. Direct `sub rsp, 8; sub rsp, (rcx & 0x1F) << 3` followed by `mov dword ptr [rsp], 0x99`,
+  //    preserving both the return address at `[orig_rsp]` and unrelated slot `[orig_rsp-0x140]`.
+  {
+    const std::vector<uint8_t> text = {
+        0xC7, 0x84, 0x24, 0xC0, 0xFE, 0xFF, 0xFF, 0xE0, 0xAC, 0x68, 0x24, 0x4C, 0x8D, 0x8C, 0x24, 0xC0, 0xFE, 0xFF,
+        0xFF, 0x48, 0x83, 0xEC, 0x08, 0x89, 0xC8, 0x83, 0xE0, 0x1F, 0x48, 0xC1, 0xE0, 0x03, 0x48, 0x29, 0xC4, 0xC7,
+        0x04, 0x24, 0x99, 0x00, 0x00, 0x00, 0x48, 0x01, 0xC4, 0x48, 0x83, 0xC4, 0x08, 0x41, 0x8B, 0x01, 0xC3,
+    };
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.memory.symbolic_store_invalidates_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    auto rv = walk.graph().constant_of(entry.term.return_value);
+    ASSERT_TRUE(rv.has_value());
+    EXPECT_EQ(*rv, 0x2468ACE0ULL);
+  }
+
+  // 4. Soundness under runtime Align(16) stack base: `and r8, -64` MUST invalidate `[rsp - 0x48]`
+  //    (possible alias when runtime `base % 64 == 16`) while still preserving distant `[rsp - 0x140]`.
+  {
+    // mov dword ptr [rsp-0x48], 0x11223344
+    // mov dword ptr [rsp-0x140], 0x55667788
+    // mov eax, ecx; and eax, 0x1F
+    // lea r8, [rsp-0x08]; sub r8, rax; and r8, -64
+    // mov dword ptr [r8], 0x55
+    // mov eax, dword ptr [rsp-0x48]  (must NOT fold to 0x11223344!)
+    // mov edx, dword ptr [rsp-0x140] (must stay concrete 0x55667788!)
+    // ret
+    const std::vector<uint8_t> text = {
+        0xC7, 0x44, 0x24, 0xB8, 0x44, 0x33, 0x22, 0x11, 0xC7, 0x84, 0x24, 0xC0, 0xFE, 0xFF,
+        0xFF, 0x88, 0x77, 0x66, 0x55, 0x89, 0xC8, 0x83, 0xE0, 0x1F, 0x4C, 0x8D, 0x44, 0x24,
+        0xF8, 0x49, 0x29, 0xC0, 0x49, 0x83, 0xE0, 0xC0, 0x41, 0xC7, 0x00, 0x55, 0x00, 0x00,
+        0x00, 0x8B, 0x44, 0x24, 0xB8, 0x8B, 0x94, 0x24, 0xC0, 0xFE, 0xFF, 0xFF, 0xC3,
+    };
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.memory.symbolic_store_invalidates_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    // `[rsp - 0x48]` must be invalidated (NOT stale-folded to 0x11223344).
+    EXPECT_FALSE(walk.graph().constant_of(entry.term.return_value).has_value());
+    // Distant `[rsp - 0x140]` loaded into EDX must still fold to 0x55667788.
+    bool saw_load_far = false;
+    for (const auto& eff : entry.effects) {
+      if (eff.kind == EvalEffect::Kind::Load && eff.size == 4) {
+        if (auto va = walk.graph().constant_of(eff.addr); va && *va == opts.stack_top - 0x140) {
+          saw_load_far = true;
+        }
+      }
+    }
+    EXPECT_FALSE(saw_load_far);
+  }
+
+  // 5. Soundness under runtime Align(16) stack base: symbolic `or r8, 0x10` on `[rsp - 0x28] - (rcx & 0x1F)`
+  //    MUST invalidate `[rsp - 0x18]` (when runtime bit 4 of `r8` is 0) while preserving distant `[rsp - 0x140]`.
+  {
+    // mov dword ptr [rsp-0x18], 0xAABBCCDD
+    // mov dword ptr [rsp-0x140], 0x13579BDF
+    // mov eax, ecx; and eax, 0x1F
+    // lea r8, [rsp-0x28]; sub r8, rax; or r8, 0x10; mov dword ptr [r8], 0x55
+    // mov eax, dword ptr [rsp-0x18]  (must NOT fold to 0xAABBCCDD!)
+    // mov edx, dword ptr [rsp-0x140] (must stay concrete!)
+    // ret
+    const std::vector<uint8_t> text = {
+        0xC7, 0x44, 0x24, 0xE8, 0xDD, 0xCC, 0xBB, 0xAA, 0xC7, 0x84, 0x24, 0xC0, 0xFE, 0xFF,
+        0xFF, 0xDF, 0x9B, 0x57, 0x13, 0x89, 0xC8, 0x83, 0xE0, 0x1F, 0x4C, 0x8D, 0x44, 0x24,
+        0xD8, 0x49, 0x29, 0xC0, 0x49, 0x83, 0xC8, 0x10, 0x41, 0xC7, 0x00, 0x55, 0x00, 0x00,
+        0x00, 0x8B, 0x44, 0x24, 0xE8, 0x8B, 0x94, 0x24, 0xC0, 0xFE, 0xFF, 0xFF, 0xC3,
+    };
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.memory.symbolic_store_invalidates_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    EXPECT_FALSE(walk.graph().constant_of(entry.term.return_value).has_value());
+    bool saw_load_far = false;
+    for (const auto& eff : entry.effects) {
+      if (eff.kind == EvalEffect::Kind::Load && eff.size == 4) {
+        if (auto va = walk.graph().constant_of(eff.addr); va && *va == opts.stack_top - 0x140) {
+          saw_load_far = true;
+        }
+      }
+    }
+    EXPECT_FALSE(saw_load_far);
+  }
+}
+
+TEST(EvalWalkTest, HashCallStackSeparatesSharedHelperCallsUnderSymbolicRsp) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA va_helper = base + 0x60;
+
+  std::vector<uint8_t> text(0x100, 0xCC);
+  size_t p = 0;
+  // Make RSP symbolic: rsp -= (rcx & 0x1F) << 3
+  const uint8_t sym_rsp[] = {
+      0x89, 0xC8,              // mov eax, ecx
+      0x83, 0xE0, 0x1F,        // and eax, 0x1F
+      0x48, 0xC1, 0xE0, 0x03,  // shl rax, 3
+      0x48, 0x29, 0xC4,        // sub rsp, rax
+      0x85, 0xD2,              // test edx, edx
+      0x74, 0x0B,              // jz +0x0B (site2)
+  };
+  std::memcpy(text.data() + p, sym_rsp, sizeof(sym_rsp));
+  p += sizeof(sym_rsp);
+
+  // site1: call helper; mov eax, 1; ret (11 bytes)
+  const size_t call1_at = p;
+  text[p++] = 0xE8;
+  const int32_t rel1 = static_cast<int32_t>(va_helper - (base + call1_at + 5));
+  std::memcpy(text.data() + p, &rel1, 4);
+  p += 4;
+  const VA ret_site_1 = base + p;
+  const uint8_t after1[] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
+  std::memcpy(text.data() + p, after1, sizeof(after1));
+  p += sizeof(after1);
+
+  // site2: call helper; mov eax, 2; ret
+  const size_t call2_at = p;
+  text[p++] = 0xE8;
+  const int32_t rel2 = static_cast<int32_t>(va_helper - (base + call2_at + 5));
+  std::memcpy(text.data() + p, &rel2, 4);
+  p += 4;
+  const VA ret_site_2 = base + p;
+  const uint8_t after2[] = {0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3};
+  std::memcpy(text.data() + p, after2, sizeof(after2));
+  p += sizeof(after2);
+
+  // helper: mov eax, 0x42; ret
+  const uint8_t helper[] = {0xB8, 0x42, 0x00, 0x00, 0x00, 0xC3};
+  std::memcpy(text.data() + 0x60, helper, sizeof(helper));
+
+  WalkHarness h(build_pe64(text, {}));
+  ConcolicOptions opts;
+  opts.entry_va = base;
+  opts.num_args = 2;
+  opts.node_key.hash_call_stack = true;
+  EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+  EvalWalk walk(env);
+  walk.run();
+
+  std::vector<std::vector<VA>> helper_stacks;
+  for (const auto& n : walk.nodes()) {
+    if (n.dead) continue;
+    if (n.key.is_block_entry() && n.addr == va_helper) {
+      helper_stacks.push_back(n.key.base.call_stack);
+    }
+  }
+  std::sort(helper_stacks.begin(), helper_stacks.end());
+  ASSERT_EQ(helper_stacks.size(), 2u);
+  const std::vector<VA> exp1 = {ret_site_1};
+  const std::vector<VA> exp2 = {ret_site_2};
+  EXPECT_EQ(helper_stacks[0], exp1);
+  EXPECT_EQ(helper_stacks[1], exp2);
+}

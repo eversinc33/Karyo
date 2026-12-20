@@ -322,8 +322,14 @@ void EvalWalk::handle_control_transfer(uint32_t node_id, VA site_pc, VA call_nex
                         env_.overlay().is_mapped(target, 1) ? "internal_ret" : "unmapped", target, 0});
       }
       if (is_call && call_next_va != 0 && meta.call_stack.size() < 16) {
-        if (auto sp_at_push = st.read_known_reg(env_.layout().sp_off(), pb); sp_at_push && *sp_at_push != 0) {
-          meta.call_stack.push_back(CallFrame{call_next_va, *sp_at_push});
+        const VA sp_at_push = st.read_known_reg(env_.layout().sp_off(), pb).value_or(0);
+        if (sp_at_push != 0) {
+          meta.call_stack.push_back(CallFrame{call_next_va, sp_at_push});
+        } else {
+          const bool dup = std::any_of(meta.call_stack.begin(), meta.call_stack.end(), [&](const CallFrame& f) {
+            return f.ret_va == call_next_va && f.sp_at_push == 0;
+          });
+          if (!dup) meta.call_stack.push_back(CallFrame{call_next_va, 0});
         }
       }
       const uint32_t tid = route_to_target(node_id, /*edge_tag=*/0, target, st, meta, known, constraints);

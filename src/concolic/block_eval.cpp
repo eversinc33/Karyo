@@ -50,97 +50,569 @@ bool is_const_zero_vn(const PCodeVarnode& vn) {
   return vn.space == VarnodeSpace::Const && vn.offset == 0;
 }
 
-/// Attempts to bound a symbolic local-stack store address (`base + bounded_delta`) to `[out_lo, out_hi)`.
-bool try_bound_stack_store_range(const ValueGraph& g, ValueId addr_id, uint32_t store_size, ValueId stack_base_val,
-                                 VA stack_base, VA stack_arena_end, unsigned ptr_bits, VA& out_lo, VA& out_hi) {
-  if (addr_id == 0 || addr_id >= g.size() || store_size == 0) return false;
-  const ValueGraph::Node& n = g.node(addr_id);
-  if (n.kind != ValueGraph::Kind::Op) return false;
-  const auto opc = static_cast<ghidra::OpCode>(n.opcode);
-  if (opc != ghidra::CPUI_INT_ADD && opc != ghidra::CPUI_INT_SUB) return false;
+constexpr uint64_t kMaxStackBoundSpan = 0x4000ULL;
+constexpr size_t kMaxStackBoundRanges = 16;
+constexpr int kMaxStackBoundDepth = 10;
 
-  auto extract_base = [&](ValueId v) -> std::optional<VA> {
-    if (auto sb = try_extract_stack_base_va(g, v, stack_base_val, stack_base, stack_arena_end, ptr_bits)) {
-      return sb;
-    }
-    if (auto c = g.constant_of(v); c && *c >= stack_base && *c < stack_arena_end) {
-      return *c;
-    }
-    return std::nullopt;
-  };
+bool fits_signed_bits(__int128 v, unsigned bits) {
+  if (bits == 0 || bits > 64) return false;
+  const __int128 min_v = -(__int128{1} << (bits - 1));
+  const __int128 max_v = (__int128{1} << (bits - 1)) - 1;
+  return v >= min_v && v <= max_v;
+}
 
-  std::optional<VA> base_opt;
-  ValueId idx_id = 0;
-  bool subtract = false;
-  if (opc == ghidra::CPUI_INT_ADD) {
-    if (auto b = extract_base(n.b)) {
-      base_opt = *b;
-      idx_id = n.a;
-    } else if (auto a = extract_base(n.a)) {
-      base_opt = *a;
-      idx_id = n.b;
-    } else {
-      return false;
+bool in_stack_offset_span(__int128 lo, __int128 hi) {
+  return lo <= hi && (hi - lo) <= static_cast<__int128>(kMaxStackBoundSpan);
+}
+
+bool const_to_signed_delta(uint64_t c, unsigned bits, int64_t& out_val) {
+  if (bits == 0 || bits > 64) return false;
+  const uint64_t m = mask_bits(c, bits);
+  const uint64_t sign_bit = uint64_t{1} << (bits - 1);
+  if (m & sign_bit) {
+    const uint64_t full = mask_bits(~uint64_t{0}, bits);
+    const uint64_t neg_mag = (full - m) + 1u;
+    if (neg_mag <= kMaxStackBoundSpan) {
+      out_val = -static_cast<int64_t>(neg_mag);
+      return true;
     }
-  } else {
-    if (auto a = extract_base(n.a)) {
-      base_opt = *a;
-      idx_id = n.b;
-      subtract = true;
+    return false;
+  }
+  if (m <= kMaxStackBoundSpan) {
+    out_val = static_cast<int64_t>(m);
+    return true;
+  }
+  return false;
+}
+
+bool merge_inclusive_ranges(std::vector<std::pair<VA, VA>>& ranges) {
+  if (ranges.empty()) return false;
+  std::sort(ranges.begin(), ranges.end());
+  size_t w = 0;
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    const auto [lo, hi] = ranges[i];
+    if (lo > hi) return false;
+    if (w == 0) {
+      ranges[w++] = {lo, hi};
     } else {
-      return false;
+      auto& prev = ranges[w - 1];
+      if (lo <= prev.second || lo - prev.second == 1u) {
+        if (hi > prev.second) prev.second = hi;
+      } else {
+        ranges[w++] = {lo, hi};
+      }
     }
   }
-  if (!base_opt || *base_opt < stack_base || *base_opt >= stack_arena_end) return false;
+  ranges.resize(w);
+  return ranges.size() <= kMaxStackBoundRanges;
+}
 
-  auto max_unsigned_val = [&](ValueId v, auto& self, int depth) -> std::optional<uint64_t> {
-    if (depth > 4 || v == 0 || v >= g.size()) return std::nullopt;
-    if (auto c = g.constant_of(v)) return *c;
-    const ValueGraph::Node& vn = g.node(v);
-    if (vn.bits <= 12) return (uint64_t{1} << vn.bits) - 1u;
-    if (vn.kind != ValueGraph::Kind::Op) return std::nullopt;
-    const auto vopc = static_cast<ghidra::OpCode>(vn.opcode);
-    if (vopc == ghidra::CPUI_INT_ZEXT) {
+bool bound_offset_range(const ValueGraph& g, ValueId v, unsigned ptr_bits, int64_t& out_lo, int64_t& out_hi,
+                        int depth) {
+  if (depth > kMaxStackBoundDepth || v == 0 || v >= g.size()) return false;
+  const ValueGraph::Node& vn = g.node(v);
+  if (vn.bits == 0 || vn.bits > 64) return false;
+  if (auto c = g.constant_of(v)) {
+    int64_t sv = 0;
+    if (!const_to_signed_delta(*c, vn.bits, sv)) return false;
+    out_lo = out_hi = sv;
+    return true;
+  }
+  if (vn.bits <= 12) {
+    out_lo = 0;
+    out_hi = static_cast<int64_t>((uint64_t{1} << vn.bits) - 1u);
+    return true;
+  }
+  if (vn.kind != ValueGraph::Kind::Op) return false;
+
+  if (vn.opcode == ValueGraph::kSelect) {
+    int64_t t_lo = 0, t_hi = 0, f_lo = 0, f_hi = 0;
+    if (!bound_offset_range(g, vn.a, ptr_bits, t_lo, t_hi, depth + 1) ||
+        !bound_offset_range(g, vn.b, ptr_bits, f_lo, f_hi, depth + 1)) {
+      return false;
+    }
+    const int64_t lo = std::min(t_lo, f_lo);
+    const int64_t hi = std::max(t_hi, f_hi);
+    if (!in_stack_offset_span(lo, hi)) return false;
+    out_lo = lo;
+    out_hi = hi;
+    return true;
+  }
+
+  const auto vopc = static_cast<ghidra::OpCode>(vn.opcode);
+  switch (vopc) {
+    case ghidra::CPUI_COPY:
+      return bound_offset_range(g, vn.a, ptr_bits, out_lo, out_hi, depth + 1);
+
+    case ghidra::CPUI_INT_ZEXT: {
       const unsigned ib = g.bits(vn.a);
-      if (ib <= 12) return (uint64_t{1} << ib) - 1u;
-      return self(vn.a, self, depth + 1);
+      if (ib == 0) return false;
+      if (auto c = g.constant_of(vn.a)) {
+        const uint64_t m = mask_bits(*c, ib);
+        if (m <= kMaxStackBoundSpan) {
+          out_lo = out_hi = static_cast<int64_t>(m);
+          return true;
+        }
+        return false;
+      }
+      if (ib <= 12) {
+        out_lo = 0;
+        out_hi = static_cast<int64_t>((uint64_t{1} << ib) - 1u);
+        return true;
+      }
+      int64_t sub_lo = 0, sub_hi = 0;
+      if (bound_offset_range(g, vn.a, ptr_bits, sub_lo, sub_hi, depth + 1) && sub_lo >= 0) {
+        out_lo = sub_lo;
+        out_hi = sub_hi;
+        return true;
+      }
+      return false;
     }
-    if (vopc == ghidra::CPUI_INT_AND) {
-      if (auto mask = g.constant_of(vn.b); mask && *mask <= 0x4000ULL) return *mask;
+
+    case ghidra::CPUI_INT_SEXT: {
+      const unsigned ib = g.bits(vn.a);
+      if (ib == 0) return false;
+      if (auto c = g.constant_of(vn.a)) {
+        int64_t sv = 0;
+        if (!const_to_signed_delta(*c, ib, sv)) return false;
+        out_lo = out_hi = sv;
+        return true;
+      }
+      if (ib <= 12) {
+        out_lo = -(static_cast<int64_t>(uint64_t{1} << (ib - 1)));
+        out_hi = static_cast<int64_t>((uint64_t{1} << (ib - 1)) - 1u);
+        return true;
+      }
+      int64_t sub_lo = 0, sub_hi = 0;
+      if (bound_offset_range(g, vn.a, ptr_bits, sub_lo, sub_hi, depth + 1) && fits_signed_bits(sub_lo, ib) &&
+          fits_signed_bits(sub_hi, ib)) {
+        out_lo = sub_lo;
+        out_hi = sub_hi;
+        return true;
+      }
+      return false;
     }
-    if (vopc == ghidra::CPUI_INT_LEFT) {
-      if (auto sh = g.constant_of(vn.b); sh && *sh <= 6u) {
-        if (auto m = self(vn.a, self, depth + 1); m && *m <= (0x4000ULL >> *sh)) {
-          return *m << *sh;
+
+    case ghidra::CPUI_INT_AND: {
+      auto try_mask = [&](ValueId m_id, ValueId x_id) -> bool {
+        auto mask_opt = g.constant_of(m_id);
+        if (!mask_opt) return false;
+        const uint64_t full = mask_bits(~uint64_t{0}, vn.bits);
+        const uint64_t m = mask_bits(*mask_opt, vn.bits);
+        if (m <= kMaxStackBoundSpan) {
+          out_lo = 0;
+          out_hi = static_cast<int64_t>(m);
+          return true;
+        }
+        // Negative alignment mask `~((1<<k)-1)` with `k <= 6` is monotone on signed two's complement.
+        const uint64_t low = full ^ m;
+        if (low <= 0x3FULL && (low & (low + 1u)) == 0) {
+          int64_t a_lo = 0, a_hi = 0;
+          if (!bound_offset_range(g, x_id, ptr_bits, a_lo, a_hi, depth + 1)) return false;
+          const int64_t smask = ~static_cast<int64_t>(low);
+          const int64_t lo = a_lo & smask;
+          const int64_t hi = a_hi & smask;
+          if (fits_signed_bits(lo, vn.bits) && fits_signed_bits(hi, vn.bits) && in_stack_offset_span(lo, hi)) {
+            out_lo = lo;
+            out_hi = hi;
+            return true;
+          }
+        }
+        return false;
+      };
+      return try_mask(vn.b, vn.a) || try_mask(vn.a, vn.b);
+    }
+
+    case ghidra::CPUI_INT_LEFT: {
+      auto sh = g.constant_of(vn.b);
+      if (!sh || *sh > 6u) return false;
+      int64_t a_lo = 0, a_hi = 0;
+      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1)) return false;
+      const __int128 lo = static_cast<__int128>(a_lo) * (__int128{1} << *sh);
+      const __int128 hi = static_cast<__int128>(a_hi) * (__int128{1} << *sh);
+      if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
+        return false;
+      }
+      out_lo = static_cast<int64_t>(lo);
+      out_hi = static_cast<int64_t>(hi);
+      return true;
+    }
+
+    case ghidra::CPUI_INT_MULT: {
+      auto try_mul = [&](ValueId c_id, ValueId x_id) -> bool {
+        auto c_opt = g.constant_of(c_id);
+        if (!c_opt) return false;
+        int64_t mul = 0;
+        if (!const_to_signed_delta(*c_opt, vn.bits, mul)) return false;
+        if (mul == 0) {
+          out_lo = out_hi = 0;
+          return true;
+        }
+        if (mul < -64 || mul > 64) return false;
+        int64_t a_lo = 0, a_hi = 0;
+        if (!bound_offset_range(g, x_id, ptr_bits, a_lo, a_hi, depth + 1)) return false;
+        const __int128 p1 = static_cast<__int128>(a_lo) * mul;
+        const __int128 p2 = static_cast<__int128>(a_hi) * mul;
+        const __int128 lo = std::min(p1, p2);
+        const __int128 hi = std::max(p1, p2);
+        if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
+          return false;
+        }
+        out_lo = static_cast<int64_t>(lo);
+        out_hi = static_cast<int64_t>(hi);
+        return true;
+      };
+      return try_mul(vn.b, vn.a) || try_mul(vn.a, vn.b);
+    }
+
+    case ghidra::CPUI_INT_2COMP: {
+      int64_t a_lo = 0, a_hi = 0;
+      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1)) return false;
+      const __int128 lo = -static_cast<__int128>(a_hi);
+      const __int128 hi = -static_cast<__int128>(a_lo);
+      if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
+        return false;
+      }
+      out_lo = static_cast<int64_t>(lo);
+      out_hi = static_cast<int64_t>(hi);
+      return true;
+    }
+
+    case ghidra::CPUI_INT_NEGATE: {
+      int64_t a_lo = 0, a_hi = 0;
+      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1)) return false;
+      const __int128 lo = -static_cast<__int128>(a_hi) - 1;
+      const __int128 hi = -static_cast<__int128>(a_lo) - 1;
+      if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
+        return false;
+      }
+      out_lo = static_cast<int64_t>(lo);
+      out_hi = static_cast<int64_t>(hi);
+      return true;
+    }
+
+    case ghidra::CPUI_INT_ADD:
+    case ghidra::CPUI_INT_SUB: {
+      int64_t a_lo = 0, a_hi = 0, b_lo = 0, b_hi = 0;
+      if (!bound_offset_range(g, vn.a, ptr_bits, a_lo, a_hi, depth + 1) ||
+          !bound_offset_range(g, vn.b, ptr_bits, b_lo, b_hi, depth + 1)) {
+        return false;
+      }
+      const bool sub = (vopc == ghidra::CPUI_INT_SUB);
+      const __int128 lo = sub ? (static_cast<__int128>(a_lo) - b_hi) : (static_cast<__int128>(a_lo) + b_lo);
+      const __int128 hi = sub ? (static_cast<__int128>(a_hi) - b_lo) : (static_cast<__int128>(a_hi) + b_hi);
+      if (!fits_signed_bits(lo, vn.bits) || !fits_signed_bits(hi, vn.bits) || !in_stack_offset_span(lo, hi)) {
+        return false;
+      }
+      out_lo = static_cast<int64_t>(lo);
+      out_hi = static_cast<int64_t>(hi);
+      return true;
+    }
+
+    default:
+      return false;
+  }
+}
+
+bool bound_stack_addr_ranges(const ValueGraph& g, ValueId v, ValueId stack_base_val, VA stack_base, VA stack_arena_end,
+                             unsigned ptr_bits, std::vector<std::pair<VA, VA>>& out_ranges, int depth, int& budget) {
+  if (depth > kMaxStackBoundDepth || --budget <= 0 || v == 0 || v >= g.size()) return false;
+  if (g.bits(v) != ptr_bits) return false;
+
+  if (auto sb = try_extract_stack_base_va(g, v, stack_base_val, stack_base, stack_arena_end, ptr_bits)) {
+    out_ranges.push_back({*sb, *sb});
+    return true;
+  }
+  if (auto c = g.constant_of(v); c && *c >= stack_base && *c < stack_arena_end) {
+    out_ranges.push_back({*c, *c});
+    return true;
+  }
+
+  const ValueGraph::Node& n = g.node(v);
+  if (n.kind != ValueGraph::Kind::Op) return false;
+
+  if (n.opcode == ValueGraph::kSelect) {
+    std::vector<std::pair<VA, VA>> lhs, rhs;
+    if (!bound_stack_addr_ranges(g, n.a, stack_base_val, stack_base, stack_arena_end, ptr_bits, lhs, depth + 1,
+                                 budget) ||
+        !bound_stack_addr_ranges(g, n.b, stack_base_val, stack_base, stack_arena_end, ptr_bits, rhs, depth + 1,
+                                 budget)) {
+      return false;
+    }
+    lhs.insert(lhs.end(), rhs.begin(), rhs.end());
+    if (!merge_inclusive_ranges(lhs)) return false;
+    out_ranges = std::move(lhs);
+    return true;
+  }
+
+  const auto opc = static_cast<ghidra::OpCode>(n.opcode);
+  auto try_shift = [&](ValueId base_id, ValueId off_id, bool subtract) -> bool {
+    std::vector<std::pair<VA, VA>> base_ranges;
+    if (!bound_stack_addr_ranges(g, base_id, stack_base_val, stack_base, stack_arena_end, ptr_bits, base_ranges,
+                                 depth + 1, budget)) {
+      return false;
+    }
+    auto shift_by_delta = [&](const std::vector<std::pair<VA, VA>>& br, int64_t d_lo, int64_t d_hi,
+                              std::vector<std::pair<VA, VA>>& dest) -> bool {
+      const __int128 bw_max = static_cast<__int128>(mask_bits(~uint64_t{0}, ptr_bits));
+      for (const auto& [lo, hi] : br) {
+        const __int128 nlo = subtract ? (static_cast<__int128>(lo) - d_hi) : (static_cast<__int128>(lo) + d_lo);
+        const __int128 nhi = subtract ? (static_cast<__int128>(hi) - d_lo) : (static_cast<__int128>(hi) + d_hi);
+        if (nlo < 0 || nhi > bw_max || nlo > nhi) {
+          return false;
+        }
+        dest.push_back({static_cast<VA>(nlo), static_cast<VA>(nhi)});
+      }
+      return true;
+    };
+    // Exact constant shift has zero width expansion (e.g. ValueGraph-hoisted `stack_top - stack_base = 0xFFF0`).
+    if (auto c = g.constant_of(off_id)) {
+      const unsigned ob = g.bits(off_id);
+      if (ob == 0 || ob > 64) return false;
+      const uint64_t m = mask_bits(*c, ob);
+      const uint64_t sign = (ob == 64) ? (uint64_t{1} << 63) : (uint64_t{1} << (ob - 1));
+      const int64_t sv =
+          (ob < 64 && (m & sign)) ? static_cast<int64_t>(m | ~mask_bits(~uint64_t{0}, ob)) : static_cast<int64_t>(m);
+      constexpr int64_t kMaxConstShift = 0x200000;  // 2 MiB
+      if (sv < -kMaxConstShift || sv > kMaxConstShift) return false;
+      std::vector<std::pair<VA, VA>> shifted;
+      if (!shift_by_delta(base_ranges, sv, sv, shifted) || !merge_inclusive_ranges(shifted)) return false;
+      out_ranges = std::move(shifted);
+      return true;
+    }
+    // Preserve disjointness when offset is a `kSelect` (e.g. `rsp - select(c, 0x10, 0x80)`).
+    if (off_id != 0 && off_id < g.size()) {
+      const ValueGraph::Node& on = g.node(off_id);
+      if (on.kind == ValueGraph::Kind::Op && on.opcode == ValueGraph::kSelect) {
+        int64_t t_lo = 0, t_hi = 0, f_lo = 0, f_hi = 0;
+        if (bound_offset_range(g, on.a, ptr_bits, t_lo, t_hi, depth + 1) &&
+            bound_offset_range(g, on.b, ptr_bits, f_lo, f_hi, depth + 1)) {
+          std::vector<std::pair<VA, VA>> combined;
+          if (shift_by_delta(base_ranges, t_lo, t_hi, combined) && shift_by_delta(base_ranges, f_lo, f_hi, combined) &&
+              merge_inclusive_ranges(combined)) {
+            out_ranges = std::move(combined);
+            return true;
+          }
         }
       }
     }
-    if (vopc == ghidra::CPUI_INT_MULT) {
-      if (auto mul = g.constant_of(vn.b); mul && *mul > 0 && *mul <= 64u) {
-        if (auto m = self(vn.a, self, depth + 1); m && *m <= (0x4000ULL / *mul)) {
-          return *m * *mul;
+    int64_t d_lo = 0, d_hi = 0;
+    if (!bound_offset_range(g, off_id, ptr_bits, d_lo, d_hi, depth + 1)) return false;
+    std::vector<std::pair<VA, VA>> shifted;
+    if (!shift_by_delta(base_ranges, d_lo, d_hi, shifted) || !merge_inclusive_ranges(shifted)) return false;
+    out_ranges = std::move(shifted);
+    return true;
+  };
+
+  switch (opc) {
+    case ghidra::CPUI_COPY:
+      return bound_stack_addr_ranges(g, n.a, stack_base_val, stack_base, stack_arena_end, ptr_bits, out_ranges,
+                                     depth + 1, budget);
+
+    case ghidra::CPUI_INT_ADD:
+      return try_shift(n.a, n.b, /*subtract=*/false) || try_shift(n.b, n.a, /*subtract=*/false);
+
+    case ghidra::CPUI_INT_SUB:
+      return try_shift(n.a, n.b, /*subtract=*/true);
+
+    case ghidra::CPUI_INT_AND: {
+      auto try_align = [&](ValueId base_id, ValueId mask_id) -> bool {
+        if ((stack_base & 0x0FULL) != 0) return false;
+        auto c = g.constant_of(mask_id);
+        if (!c) return false;
+        const uint64_t full = mask_bits(~uint64_t{0}, ptr_bits);
+        const uint64_t m = mask_bits(*c, ptr_bits);
+        const uint64_t low = full ^ m;
+        if (low > 0x3FULL || (low & (low + 1u)) != 0) return false;
+        std::vector<std::pair<VA, VA>> sub;
+        if (!bound_stack_addr_ranges(g, base_id, stack_base_val, stack_base, stack_arena_end, ptr_bits, sub, depth + 1,
+                                     budget)) {
+          return false;
+        }
+        std::vector<std::pair<VA, VA>> aligned;
+        if (low <= 0x0FULL) {
+          // `%karyo_cstack` is guaranteed Align(16), so `base % 16 == 0` makes `(base + r) & m` exact.
+          for (const auto& [lo, hi] : sub) {
+            const VA nlo = lo & m;
+            const VA nhi = hi & m;
+            if (nlo > nhi) return false;
+            aligned.push_back({nlo, nhi});
+          }
+        } else {
+          // Bits `[k-1:4]` of the runtime Align(16) stack base are unknown; widen soundly across all
+          // possible `base mod (low + 1)` alignments: `lo & ~15 - (low & ~15) .. hi & ~15`.
+          const uint64_t m16 = full ^ 0x0FULL;
+          const uint64_t hi_unk = low & ~0x0FULL;
+          for (const auto& [lo, hi] : sub) {
+            const VA lo16 = lo & m16;
+            const VA hi16 = hi & m16;
+            if (lo16 < hi_unk || lo16 > hi16) return false;
+            aligned.push_back({lo16 - hi_unk, hi16});
+          }
+        }
+        if (!merge_inclusive_ranges(aligned)) return false;
+        out_ranges = std::move(aligned);
+        return true;
+      };
+      return try_align(n.a, n.b) || try_align(n.b, n.a);
+    }
+
+    case ghidra::CPUI_INT_OR: {
+      auto try_or = [&](ValueId base_id, ValueId mask_id) -> bool {
+        auto c = g.constant_of(mask_id);
+        if (!c || *c > 0x3FULL) return false;
+        const uint64_t or_val = *c;
+        uint64_t fill_mask = 0;
+        while (fill_mask < or_val)
+          fill_mask = (fill_mask << 1) | 1u;
+        std::vector<std::pair<VA, VA>> sub;
+        if (!bound_stack_addr_ranges(g, base_id, stack_base_val, stack_base, stack_arena_end, ptr_bits, sub, depth + 1,
+                                     budget)) {
+          return false;
+        }
+        const uint64_t bw_max = mask_bits(~uint64_t{0}, ptr_bits);
+        const bool align16_exact = (or_val <= 0x0FULL) && ((stack_base & fill_mask) == 0);
+        std::vector<std::pair<VA, VA>> ored;
+        for (const auto& [lo, hi] : sub) {
+          VA nlo = lo;
+          VA nhi = hi;
+          if (align16_exact) {
+            nlo = (lo == hi) ? (lo | or_val) : lo;
+            nhi = (lo == hi) ? (hi | or_val) : (hi | fill_mask);
+          } else {
+            // Runtime stack bits above bit 3 are unknown; `x <= (x | or_val) <= x + or_val` holds universally.
+            if (hi > bw_max - or_val) return false;
+            nhi = hi + or_val;
+          }
+          if (nlo > nhi) return false;
+          ored.push_back({nlo, nhi});
+        }
+        if (!merge_inclusive_ranges(ored)) return false;
+        out_ranges = std::move(ored);
+        return true;
+      };
+      return try_or(n.a, n.b) || try_or(n.b, n.a);
+    }
+
+    default:
+      return false;
+  }
+}
+
+/// Returns true iff every operation in `root` that depends on `stack_base_val` is invariant under
+/// substituting an arbitrary `Align(16)` runtime `%karyo_cstack` base address.
+bool stack_base_ops_align16_safe(const ValueGraph& g, ValueId root, ValueId stack_base_val, VA stack_base,
+                                 unsigned ptr_bits) {
+  if (stack_base_val == 0 || root == 0 || root >= g.size()) return true;
+  std::unordered_map<ValueId, bool> deps;
+  int budget = 128;
+  auto visit = [&](ValueId v, auto& self, int depth) -> std::optional<bool> {
+    if (v == 0 || v >= g.size()) return false;
+    if (v == stack_base_val) return true;
+    if (auto it = deps.find(v); it != deps.end()) return it->second;
+    if (depth > 16 || --budget <= 0) return std::nullopt;
+    const ValueGraph::Node& n = g.node(v);
+    if (n.kind != ValueGraph::Kind::Op) {
+      deps[v] = false;
+      return false;
+    }
+    if (n.opcode == ValueGraph::kSelect) {
+      auto dc = self(static_cast<ValueId>(n.imm), self, depth + 1);
+      auto da = self(n.a, self, depth + 1);
+      auto db = self(n.b, self, depth + 1);
+      if (!dc || !da || !db || *dc) return std::nullopt;
+      const bool d = *da || *db;
+      deps[v] = d;
+      return d;
+    }
+    auto da = self(n.a, self, depth + 1);
+    auto db = (n.b != 0) ? self(n.b, self, depth + 1) : std::optional<bool>(false);
+    if (!da || !db) return std::nullopt;
+    const bool d = *da || *db;
+    if (!d) {
+      deps[v] = false;
+      return false;
+    }
+    const auto opc = static_cast<ghidra::OpCode>(n.opcode);
+    if (opc == ghidra::CPUI_COPY || opc == ghidra::CPUI_INT_ADD || opc == ghidra::CPUI_INT_SUB) {
+      deps[v] = true;
+      return true;
+    }
+    if (opc == ghidra::CPUI_INT_AND && (stack_base & 0x0FULL) == 0) {
+      const ValueId mask_id = *da ? n.b : n.a;
+      const bool other_dep = *da ? *db : *da;
+      if (!other_dep) {
+        if (auto c = g.constant_of(mask_id)) {
+          const uint64_t full = mask_bits(~uint64_t{0}, ptr_bits);
+          const uint64_t low = full ^ mask_bits(*c, ptr_bits);
+          if (low <= 0x0FULL && (low & (low + 1u)) == 0) {
+            deps[v] = true;
+            return true;
+          }
+        }
+      }
+    }
+    if (opc == ghidra::CPUI_INT_OR && (stack_base & 0x0FULL) == 0) {
+      const ValueId mask_id = *da ? n.b : n.a;
+      const bool other_dep = *da ? *db : *da;
+      if (!other_dep) {
+        if (auto c = g.constant_of(mask_id); c && *c <= 0x0FULL) {
+          deps[v] = true;
+          return true;
         }
       }
     }
     return std::nullopt;
   };
+  return visit(root, visit, 0).has_value();
+}
 
-  auto max_delta = max_unsigned_val(idx_id, max_unsigned_val, 0);
-  if (!max_delta || *max_delta > 0x4000ULL) return false;
-
-  const uint64_t bw_max = mask_bits(~uint64_t{0}, ptr_bits);
-  const VA base = *base_opt;
-  if (!subtract) {
-    if (*max_delta > bw_max - store_size || base > bw_max - (*max_delta + store_size)) return false;
-    out_lo = std::max(base, stack_base);
-    out_hi = std::min(base + *max_delta + store_size, stack_arena_end);
-  } else {
-    if (base < *max_delta || base > bw_max - store_size) return false;
-    const VA lo = base - *max_delta;
-    out_lo = std::max(lo, stack_base);
-    out_hi = std::min(base + store_size, stack_arena_end);
+/// Attempts to bound a symbolic local-stack store address (including `kSelect`, nested `ADD`/`SUB`,
+/// alignment `AND`, and small `OR`) to at most `kMaxStackBoundRanges` half-open `[lo, hi)` windows
+/// whose total span is bounded by `kMaxStackBoundSpan`.
+bool try_bound_stack_store_ranges(const ValueGraph& g, ValueId addr_id, uint32_t store_size, ValueId stack_base_val,
+                                  VA stack_base, VA stack_arena_end, unsigned ptr_bits,
+                                  std::vector<std::pair<VA, VA>>& out_ranges) {
+  out_ranges.clear();
+  if (addr_id == 0 || addr_id >= g.size() || store_size == 0) return false;
+  std::vector<std::pair<VA, VA>> pts;
+  int budget = 128;
+  if (!bound_stack_addr_ranges(g, addr_id, stack_base_val, stack_base, stack_arena_end, ptr_bits, pts, 0, budget) ||
+      pts.empty()) {
+    return false;
   }
-  return out_lo < out_hi;
+  const uint64_t bw_max = mask_bits(~uint64_t{0}, ptr_bits);
+  std::vector<std::pair<VA, VA>> windows;
+  windows.reserve(pts.size());
+  for (const auto& [lo, hi] : pts) {
+    if (lo < stack_base || hi >= stack_arena_end) return false;
+    if (lo > bw_max - store_size || hi > bw_max - store_size) return false;
+    const VA rlo = std::max(lo, stack_base);
+    const VA rhi = std::min(hi + store_size, stack_arena_end);
+    if (rlo >= rhi) return false;
+    windows.push_back({rlo, rhi});
+  }
+  std::sort(windows.begin(), windows.end());
+  size_t w = 0;
+  for (const auto& [lo, hi] : windows) {
+    if (w == 0) {
+      windows[w++] = {lo, hi};
+    } else if (lo <= windows[w - 1].second) {
+      if (hi > windows[w - 1].second) windows[w - 1].second = hi;
+    } else {
+      windows[w++] = {lo, hi};
+    }
+  }
+  windows.resize(w);
+  if (windows.size() > kMaxStackBoundRanges) return false;
+  uint64_t total_span = 0;
+  for (const auto& [lo, hi] : windows) {
+    const uint64_t span = hi - lo;
+    if (span > kMaxStackBoundSpan - total_span) return false;
+    total_span += span;
+  }
+  out_ranges = std::move(windows);
+  return !out_ranges.empty();
 }
 
 template <typename V>
@@ -707,30 +1179,41 @@ void BlockEvaluator::invalidate_symbolic_store_mem(const EvalVal& addr, uint32_t
       };
 
       bool narrowed = false;
-      ValueId exp_addr = ctx_.expand_for_facts ? ctx_.expand_for_facts(addr.id) : addr.id;
+      ValueId exp_no_sb = ctx_.expand_for_facts ? ctx_.expand_for_facts(addr.id) : addr.id;
       const ValueFacts::Constraints* path_ptr = ctx_.entry_constraints.empty() ? nullptr : &ctx_.entry_constraints;
-      if (ctx_.stack_base_val != 0) {
-        std::map<ValueId, uint64_t> known_sb = ctx_.entry_known;
-        known_sb[ctx_.stack_base_val] = opts.stack_base;
-        std::unordered_map<ValueId, ValueId> sb_memo;
-        exp_addr = ctx_.facts.with_known(exp_addr, known_sb, sb_memo, path_ptr);
+      if (!ctx_.entry_known.empty() || path_ptr != nullptr) {
+        std::unordered_map<ValueId, ValueId> kn_memo;
+        exp_no_sb = ctx_.facts.with_known(exp_no_sb, ctx_.entry_known, kn_memo, path_ptr);
       }
-      if (auto addrs = ctx_.facts.values(exp_addr, 16, path_ptr); addrs && !addrs->empty()) {
-        narrowed = true;
-        for (VA sva : *addrs) {
-          if (sva < stk_end && (UINT64_MAX - sva < sz || sva + sz > stk_lo)) {
-            const VA lo = std::max(sva, stk_lo);
-            const VA hi = (UINT64_MAX - sva < sz) ? stk_end : std::min(sva + sz, stk_end);
-            invalidate_stk_win(lo, hi);
+      if (stack_base_ops_align16_safe(ctx_.graph, exp_no_sb, ctx_.stack_base_val, stk_lo, ctx_.env.ptr_bits())) {
+        ValueId exp_addr = exp_no_sb;
+        if (ctx_.stack_base_val != 0) {
+          std::map<ValueId, uint64_t> known_sb = ctx_.entry_known;
+          known_sb[ctx_.stack_base_val] = opts.stack_base;
+          std::unordered_map<ValueId, ValueId> sb_memo;
+          exp_addr = ctx_.facts.with_known(exp_addr, known_sb, sb_memo, path_ptr);
+        }
+        if (auto addrs = ctx_.facts.values(exp_addr, 16, path_ptr); addrs && !addrs->empty()) {
+          narrowed = true;
+          for (VA sva : *addrs) {
+            if (sva < stk_end && (UINT64_MAX - sva < sz || sva + sz > stk_lo)) {
+              const VA lo = std::max(sva, stk_lo);
+              const VA hi = (UINT64_MAX - sva < sz) ? stk_end : std::min(sva + sz, stk_end);
+              invalidate_stk_win(lo, hi);
+            }
           }
         }
       }
       if (!narrowed) {
-        VA rlo = 0, rhi = 0;
-        if (try_bound_stack_store_range(ctx_.graph, addr.id, sz, ctx_.stack_base_val, stk_lo, stk_end,
-                                        ctx_.env.ptr_bits(), rlo, rhi)) {
+        std::vector<std::pair<VA, VA>> ranges;
+        if (try_bound_stack_store_ranges(ctx_.graph, addr.id, sz, ctx_.stack_base_val, stk_lo, stk_end,
+                                         ctx_.env.ptr_bits(), ranges) ||
+            (exp_no_sb != addr.id && try_bound_stack_store_ranges(ctx_.graph, exp_no_sb, sz, ctx_.stack_base_val,
+                                                                  stk_lo, stk_end, ctx_.env.ptr_bits(), ranges))) {
           narrowed = true;
-          invalidate_stk_win(rlo, rhi);
+          for (const auto& [rlo, rhi] : ranges) {
+            invalidate_stk_win(rlo, rhi);
+          }
         }
       }
       if (!narrowed) {

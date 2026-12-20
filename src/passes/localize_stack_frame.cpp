@@ -3,6 +3,7 @@
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -266,6 +267,10 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
     } else if (!frame_alloca->isStaticAlloca()) {
       anchor_pt = frame_alloca->getNextNode();
     }
+    if (frame_alloca->isStaticAlloca() && frame_alloca->getAlign() < llvm::Align(16)) {
+      frame_alloca->setAlignment(llvm::Align(16));
+      ++changes;
+    }
 
     llvm::Instruction* frame_base_inst = nullptr;
     for (llvm::User* u : frame_alloca->users()) {
@@ -367,60 +372,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
       }
     }
 
-    // Convert any `addrspace(1)` loads/stores whose pointer is provably derived from
-    // `frame_alloca` / `frame_base_inst` on every path into `addrspace(0)` loads/stores.
-    auto derives_from_frame = [&](llvm::Value* v) -> bool {
-      return ir::must_derive_from_alloca(v, frame_alloca, frame_base_inst, dl);
-    };
-    auto rewrite_as1_ptr_to_as0 = [&](llvm::Value* ptr_op, llvm::IRBuilder<>& B, auto& self,
-                                      int depth) -> llvm::Value* {
-      if (!ptr_op || depth > 12) return nullptr;
-      if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ptr_op)) {
-        if (derives_from_frame(itp->getOperand(0))) {
-          return B.CreateIntToPtr(itp->getOperand(0), ptr0_ty);
-        }
-        return nullptr;
-      }
-      if (auto v = ir::extract_const_inttoptr_va(ptr_op, arch)) {
-        if (*v >= fn_frame_lo && *v < fn_frame_hi) {
-          return B.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, *v - fn_frame_lo));
-        }
-        return nullptr;
-      }
-      if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ptr_op)) {
-        llvm::Value* base0 = self(gep->getPointerOperand(), B, self, depth + 1);
-        if (!base0) return nullptr;
-        llvm::SmallVector<llvm::Value*, 4> idxs(gep->idx_begin(), gep->idx_end());
-        return B.CreateGEP(gep->getSourceElementType(), base0, idxs);
-      }
-      if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(ptr_op)) {
-        llvm::Value* t0 = self(sel->getTrueValue(), B, self, depth + 1);
-        llvm::Value* f0 = self(sel->getFalseValue(), B, self, depth + 1);
-        if (t0 && f0) {
-          return B.CreateSelect(sel->getCondition(), t0, f0);
-        }
-        return nullptr;
-      }
-      return nullptr;
-    };
-
-    std::vector<llvm::Instruction*> as_erase;
-    for (auto& BB : *fn) {
-      for (auto& I : BB) {
-        llvm::Value* ptr_op = ir::get_mem_ptr_if_as(&I, kTargetAS);
-        if (!ptr_op) continue;
-        llvm::IRBuilder<> B(&I);
-        if (llvm::Value* p0 = rewrite_as1_ptr_to_as0(ptr_op, B, rewrite_as1_ptr_to_as0, 0)) {
-          if (clone_mem_inst_with_ptr(&I, p0, B)) {
-            as_erase.push_back(&I);
-            ++changes;
-          }
-        }
-      }
-    }
-    for (llvm::Instruction* dead : as_erase) {
-      dead->eraseFromParent();
-    }
+    changes += attach_provenance_alloca_accesses(*fn, frame_alloca, arch);
   }
 
   if (md_updated) {
@@ -478,10 +430,41 @@ uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst*
     return (arch == Arch::X86) ? sb.CreateSExtOrTrunc(step, i64_ty) : sb.CreateZExtOrTrunc(step, i64_ty);
   };
 
+  auto ptr_uses_inttoptr_or_ascast = [](const llvm::Value* root) -> bool {
+    llvm::SmallPtrSet<const llvm::Value*, 16> seen;
+    llvm::SmallVector<const llvm::Value*, 16> work{root};
+    while (!work.empty()) {
+      const llvm::Value* cur = work.pop_back_val();
+      if (!cur || !seen.insert(cur).second) continue;
+      if (llvm::isa<llvm::IntToPtrInst>(cur) || llvm::isa<llvm::AddrSpaceCastOperator>(cur)) {
+        return true;
+      }
+      if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+        work.push_back(gep->getPointerOperand());
+      } else if (const auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(cur)) {
+        work.push_back(bc->getOperand(0));
+      } else if (const auto* fr = llvm::dyn_cast<llvm::FreezeInst>(cur)) {
+        work.push_back(fr->getOperand(0));
+      } else if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+        work.push_back(sel->getTrueValue());
+        work.push_back(sel->getFalseValue());
+      } else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(cur)) {
+        for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+          work.push_back(phi->getIncomingValue(i));
+        }
+      }
+    }
+    return false;
+  };
+
   std::vector<llvm::Instruction*> mem_insts;
   for (auto& BB : fn) {
     for (auto& I : BB) {
-      if (ir::get_mem_ptr_if_as(&I, kTargetAS)) mem_insts.push_back(&I);
+      if (ir::get_mem_ptr_if_as(&I, kTargetAS)) {
+        mem_insts.push_back(&I);
+      } else if (llvm::Value* p0 = ir::get_mem_ptr_if_as(&I, ir::kLocalAS); p0 && ptr_uses_inttoptr_or_ascast(p0)) {
+        mem_insts.push_back(&I);
+      }
     }
   }
   if (mem_insts.empty()) return 0;
@@ -491,11 +474,10 @@ uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst*
 
   for (llvm::Instruction* mi : mem_insts) {
     llvm::Value* ptr_op = ir::get_mem_ptr_if_as(mi, kTargetAS);
-    int64_t extra_const_off = 0;
-    llvm::Value* addr = ir::unwrap_target_int_offset(ptr_op, dl, extra_const_off);
-    if (!addr) continue;
+    if (!ptr_op) ptr_op = ir::get_mem_ptr_if_as(mi, ir::kLocalAS);
+    if (!ptr_op) continue;
 
-    ir::AllocaProvenancePlan plan = ir::analyze_alloca_provenance(addr, base_alloca, nullptr, dl, opts);
+    ir::AllocaProvenancePlan plan = ir::analyze_alloca_provenance(ptr_op, base_alloca, nullptr, dl, opts);
     if (!plan.derived) continue;
 
     auto build_offset = [&](llvm::Value* v, auto& self) -> llvm::Value* {
@@ -505,6 +487,16 @@ uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst*
       }
       if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v); ir::is_full_width_ptrtoint(pti, dl)) {
         llvm::Value* res = self(pti->getPointerOperand(), self);
+        offset_cache[v] = res;
+        return res;
+      }
+      if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(v)) {
+        llvm::Value* res = self(itp->getOperand(0), self);
+        offset_cache[itp] = res;
+        return res;
+      }
+      if (auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(v)) {
+        llvm::Value* res = self(asc->getOperand(0), self);
         offset_cache[v] = res;
         return res;
       }
@@ -597,11 +589,8 @@ uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst*
       return llvm::ConstantInt::get(i64_ty, 0);
     };
 
-    llvm::Value* rel_off = build_offset(addr, build_offset);
+    llvm::Value* rel_off = build_offset(ptr_op, build_offset);
     llvm::IRBuilder<> B(mi);
-    if (extra_const_off != 0) {
-      rel_off = B.CreateAdd(rel_off, llvm::ConstantInt::get(i64_ty, static_cast<uint64_t>(extra_const_off)));
-    }
     llvm::Value* gep = B.CreateGEP(i8_ty, base_alloca, rel_off);
     if (clone_mem_inst_with_ptr(mi, gep, B)) {
       mi->eraseFromParent();

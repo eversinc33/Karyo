@@ -8975,3 +8975,114 @@ TEST(Phase2PassesTest, LutSynthGf2AffineNarrowRightShift) {
     EXPECT_LE(expr->nodes.size(), 12u);
   }
 }
+
+TEST(Phase2PassesTest, LocalizeStackFrameEmitsGepsForAddAlignAndSub) {
+  const std::string ir = R"(
+define i64 @localize_gep_patterns(i1 %cond, i64 %v) {
+entry:
+  %karyo_cstack = alloca [256 x i8], align 8
+  %base = ptrtoint ptr %karyo_cstack to i64
+
+  ; 1. addrspace(1) inttoptr(add(%base, 64))
+  %a1 = add i64 %base, 64
+  %p1 = inttoptr i64 %a1 to ptr addrspace(1)
+  store i64 305419896, ptr addrspace(1) %p1, align 8
+
+  ; 2. addrspace(1) inttoptr(and(add(%base, 88), -16)) -> offset 80 on align-16 alloca
+  %a2 = add i64 %base, 88
+  %a2_al = and i64 %a2, -16
+  %p2 = inttoptr i64 %a2_al to ptr addrspace(1)
+  store i64 42, ptr addrspace(1) %p2, align 8
+
+  ; 3. addrspace(0) inttoptr(add(%base, 64)) and aligned addrspace(1) load must become %karyo_cstack GEPs
+  %p0 = inttoptr i64 %a1 to ptr
+  %r1 = load i64, ptr %p0, align 8
+  %r2 = load i64, ptr addrspace(1) %p2, align 8
+
+  ; 4. addrspace(1) inttoptr(sub(add(%base, 128), (zext i1 %cond) << 3))
+  %cz = zext i1 %cond to i64
+  %csh = shl i64 %cz, 3
+  %a3_hi = add i64 %base, 128
+  %a3 = sub i64 %a3_hi, %csh
+  %p3 = inttoptr i64 %a3 to ptr addrspace(1)
+  store i64 %v, ptr addrspace(1) %p3, align 8
+  %r3 = load i64, ptr addrspace(1) %p3, align 8
+  %s0 = add i64 %r1, %r2
+  %s1 = add i64 %s0, %r3
+  ret i64 %s1
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 5368709120, i64 5368717312, i64 5368717056, i64 5368717312, !"karyo_cstack"}
+)";
+
+  auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm, nullptr);
+  const uint32_t changed = karyo::passes::localize_stack_frame(lm->module(), karyo::Arch::X86_64);
+  EXPECT_GE(changed, 5u);
+  std::string err;
+  ASSERT_TRUE(lm->verify(&err)) << err;
+  const std::string mid_ir = lm->to_ir_string();
+
+  // Verify zero live addrspace(1) loads/stores and no inttoptr load/store pointers remain,
+  // and forward_alloca_loads forwards the constant stores at offset 64 (305419896) and aligned offset 80 (42).
+  const llvm::Function* fn = lm->module().getFunction("localize_gep_patterns");
+  ASSERT_NE(fn, nullptr);
+  for (const auto& BB : *fn) {
+    for (const auto& I : BB) {
+      if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        EXPECT_EQ(ld->getPointerAddressSpace(), 0u) << mid_ir;
+        EXPECT_FALSE(llvm::isa<llvm::IntToPtrInst>(ld->getPointerOperand())) << mid_ir;
+      } else if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        EXPECT_EQ(st->getPointerAddressSpace(), 0u) << mid_ir;
+        EXPECT_FALSE(llvm::isa<llvm::IntToPtrInst>(st->getPointerOperand())) << mid_ir;
+      }
+    }
+  }
+
+  EXPECT_GE(karyo::passes::forward_alloca_loads(lm->module()), 2u) << mid_ir;
+  ASSERT_TRUE(lm->verify(&err)) << err;
+  const std::string out_ir = lm->to_ir_string();
+  EXPECT_NE(out_ir.find("add i64 305419896, 42"), std::string::npos) << out_ir;
+}
+
+TEST(Phase2PassesTest, ForwardAllocaLoadsSelectStorePreservesUnrelatedOffsets) {
+  const std::string ir = R"(
+define i64 @select_store_narrowing(i1 %cond, i64 %v) {
+entry:
+  %karyo_cstack = alloca [64 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %karyo_cstack, i64 0
+  %p16 = getelementptr inbounds i8, ptr %karyo_cstack, i64 16
+  %p32 = getelementptr inbounds i8, ptr %karyo_cstack, i64 32
+  store i64 123456789, ptr %p0, align 8
+  store i64 987654321, ptr %p16, align 8
+  store i64 555555555, ptr %p32, align 8
+
+  %sel = select i1 %cond, ptr %p16, ptr %p32
+  store i64 %v, ptr %sel, align 8
+
+  %r0 = load i64, ptr %p0, align 8
+  %r16 = load i64, ptr %p16, align 8
+  %sum = add i64 %r0, %r16
+  ret i64 %sum
+}
+)";
+
+  auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(orig, nullptr);
+  ASSERT_NE(opt, nullptr);
+
+  EXPECT_EQ(karyo::passes::forward_alloca_loads(opt->module()), 1u);
+  std::string err;
+  ASSERT_TRUE(opt->verify(&err)) << err;
+  const std::string out_ir = opt->to_ir_string();
+  // Unrelated offset 0 forwarded to 123456789; clobbered offset 16 must remain a load.
+  EXPECT_NE(out_ir.find("add i64 123456789, %r16"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("%r16 = load i64, ptr %p16"), std::string::npos) << out_ir;
+
+  karyo::EquivOptions eq_opts;
+  eq_opts.timeout_ms = 10000;
+  const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
+  EXPECT_TRUE(eq.equivalent) << eq.reason;
+}
