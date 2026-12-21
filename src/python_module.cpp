@@ -23,6 +23,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -294,6 +295,72 @@ std::vector<uint64_t> parse_u64_mask_vec(nb::handle obj) {
   if (!obj || obj.is_none()) return out;
   for (nb::handle item : nb::iter(obj)) {
     out.push_back(py_to_u64_mask(item));
+  }
+  return out;
+}
+
+karyo::MemPerm parse_mem_perm_string(const std::string& s) {
+  if (s.find('\0') != std::string::npos) {
+    throw nb::value_error("Invalid memory permission string containing NUL: expected only 'r', 'w', 'x', or '-'");
+  }
+  karyo::MemPerm perm = karyo::MemPerm::None;
+  for (char c : s) {
+    if (c == '-') continue;
+    karyo::MemPerm flag = karyo::MemPerm::None;
+    if (c == 'r' || c == 'R') {
+      flag = karyo::MemPerm::Read;
+    } else if (c == 'w' || c == 'W') {
+      flag = karyo::MemPerm::Write;
+    } else if (c == 'x' || c == 'X') {
+      flag = karyo::MemPerm::Exec;
+    } else {
+      throw nb::value_error(
+          ("Invalid memory permission string '" + s + "': expected only 'r', 'w', 'x', or '-'").c_str());
+    }
+    if (karyo::has_perm(perm, flag)) {
+      throw nb::value_error(("Duplicate permission flag in memory permission string '" + s + "'").c_str());
+    }
+    perm = perm | flag;
+  }
+  return perm;
+}
+
+std::vector<karyo::MemProtectRange> parse_protect_ranges(nb::handle obj) {
+  std::vector<karyo::MemProtectRange> out;
+  if (!obj || obj.is_none()) return out;
+  if (PyUnicode_Check(obj.ptr()) || PyBytes_Check(obj.ptr()) || PyByteArray_Check(obj.ptr())) {
+    throw nb::type_error("protect_ranges must be a sequence of (va, size, perm) tuples");
+  }
+  for (nb::handle item : nb::iter(obj)) {
+    if (PyUnicode_Check(item.ptr()) || PyBytes_Check(item.ptr()) || PyByteArray_Check(item.ptr()) ||
+        !nb::isinstance<nb::sequence>(item)) {
+      throw nb::type_error("protect_ranges entries must be (va, size, perm) 3-element sequences");
+    }
+    nb::sequence seq = nb::cast<nb::sequence>(item);
+    if (nb::len(seq) != 3) {
+      throw nb::value_error("protect_ranges entries must be (va, size, perm) 3-tuples");
+    }
+    nb::object va_obj = seq[0];
+    nb::object sz_obj = seq[1];
+    nb::object perm_obj = seq[2];
+    if (PyBool_Check(va_obj.ptr())) {
+      throw nb::type_error("protect_ranges va must be uint64 int, not bool");
+    }
+    if (PyBool_Check(sz_obj.ptr())) {
+      throw nb::type_error("protect_ranges size must be uint64 int, not bool");
+    }
+    if (!PyUnicode_Check(perm_obj.ptr())) {
+      throw nb::type_error("protect_ranges perm must be str");
+    }
+    uint64_t pr_va = cast_or_type_error<uint64_t>(va_obj, "protect_ranges va must be non-negative uint64");
+    uint64_t pr_sz = cast_or_type_error<uint64_t>(sz_obj, "protect_ranges size must be non-negative uint64");
+    if constexpr (sizeof(size_t) < sizeof(uint64_t)) {
+      if (pr_sz > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        throw nb::value_error("protect_ranges size exceeds size_t maximum");
+      }
+    }
+    std::string pr_perm = nb::cast<std::string>(perm_obj);
+    out.push_back(karyo::MemProtectRange{pr_va, static_cast<size_t>(pr_sz), parse_mem_perm_string(pr_perm)});
   }
   return out;
 }
@@ -2116,7 +2183,7 @@ NB_MODULE(_karyo_native, m) {
              std::optional<std::vector<std::pair<karyo::VA, size_t>>> watch_ranges, size_t max_write_events,
              uint32_t stop_after_indirect_jumps, std::optional<std::vector<karyo::VA>> break_pcs,
              std::optional<std::vector<karyo::VA>> watch_pcs, size_t max_bp_hits, bool capture_write_regs,
-             nb::object input_case_obj, nb::object cpuid) {
+             nb::object input_case_obj, nb::object cpuid, nb::object protect_ranges) {
             karyo::EmulationOptions opts;
             opts.initial_regs = parse_reg_map(regs);
             opts.stop_va = stop_va;
@@ -2135,6 +2202,7 @@ NB_MODULE(_karyo_native, m) {
             opts.max_bp_hits = max_bp_hits;
             opts.capture_write_regs = capture_write_regs;
             opts.cpuid = parse_cpuid_map(cpuid, "cpuid");
+            opts.protect_ranges = parse_protect_ranges(protect_ranges);
             std::optional<karyo::EmulationInputCase> ic;
             if (!input_case_obj.is_none()) ic = parse_input_case_py(input_case_obj);
             nb::gil_scoped_release rel;
@@ -2147,7 +2215,7 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("watch_write_ranges") = std::nullopt, nb::arg("max_write_events") = 4096,
           nb::arg("stop_after_indirect_jumps") = 0, nb::arg("break_on_pcs") = std::nullopt,
           nb::arg("watch_pcs") = std::nullopt, nb::arg("max_bp_hits") = 256, nb::arg("capture_write_regs") = false,
-          nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none())
+          nb::arg("input_case") = nb::none(), nb::arg("cpuid") = nb::none(), nb::arg("protect_ranges") = nb::none())
       .def(
           "explore_concolic",
           [](karyo::Project& p, nb::handle cfg, const karyo::OverlayMap* ov) {

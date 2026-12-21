@@ -157,6 +157,7 @@ class Function:
         max_bp_hits: int = 256,
         capture_write_regs: bool = False,
         cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
+        protect_ranges: Optional[Sequence[tuple[int, int, str]]] = None,
     ) -> EmulationResult:
         return self._project.emulate(
             self.va,
@@ -178,6 +179,7 @@ class Function:
             max_bp_hits=max_bp_hits,
             capture_write_regs=capture_write_regs,
             cpuid=cpuid,
+            protect_ranges=protect_ranges,
         )
 
     def verify_by_emulation(

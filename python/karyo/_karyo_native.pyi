@@ -789,6 +789,7 @@ class Project:
         capture_write_regs: bool = False,
         input_case: Any = None,
         cpuid: Optional[Dict[Union[int, Tuple[int, int]], Sequence[int]]] = None,
+        protect_ranges: Optional[Sequence[Tuple[int, int, str]]] = None,
     ) -> EmulationResult: ...
     def explore_concolic(
         self, config: Any, overlay: Optional[OverlayMap] = None

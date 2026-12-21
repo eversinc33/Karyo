@@ -31,6 +31,12 @@ struct BreakpointHit {
   std::map<std::string, uint64_t> regs;
 };
 
+struct MemProtectRange {
+  VA va = 0;
+  size_t size = 0;
+  MemPerm perm = MemPerm::None;
+};
+
 struct EmulationOptions {
   std::map<std::string, uint64_t> initial_regs;
   /// Explicit caller stack arguments (`[esp+4 + 4*i]` on x86; `[rsp+0x28 + 8*i]` on x64).
@@ -61,6 +67,9 @@ struct EmulationOptions {
   /// `cpuid` results `{eax, ebx, ecx, edx}` keyed by `(leaf, optional subleaf)`; unmatched queries
   /// fall through to Unicorn's CPU model.
   CpuidMap cpuid;
+  /// Optional VirtualProtect-style page protection overrides applied in order to already-mapped
+  /// page-aligned ranges before execution (last-writer-wins). When empty, strict W^X defaults apply.
+  std::vector<MemProtectRange> protect_ranges;
 };
 
 struct EmulationArg {

@@ -669,13 +669,18 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
   };
   auto queue_map = [&](VA va, size_t sz) { queue_perm(va, sz, KARYO_UC_PROT_READ | KARYO_UC_PROT_WRITE); };
 
+  auto mem_perm_to_uc_prot = [](MemPerm perm) -> uint32_t {
+    uint32_t uc_perms = KARYO_UC_PROT_NONE;
+    if (has_perm(perm, MemPerm::Read)) uc_perms |= KARYO_UC_PROT_READ;
+    if (has_perm(perm, MemPerm::Write)) uc_perms |= KARYO_UC_PROT_WRITE;
+    if (has_perm(perm, MemPerm::Exec)) uc_perms |= KARYO_UC_PROT_EXEC;
+    return uc_perms;
+  };
+
   uint64_t first_sec_page = UINT64_MAX;
   for (const auto& sec : image.sections()) {
     size_t sz = static_cast<size_t>(std::max<uint64_t>(sec.virtual_size, sec.raw_size));
-    uint32_t perms = KARYO_UC_PROT_NONE;
-    if (has_perm(sec.perm, MemPerm::Read)) perms |= KARYO_UC_PROT_READ;
-    if (has_perm(sec.perm, MemPerm::Write)) perms |= KARYO_UC_PROT_WRITE;
-    if (has_perm(sec.perm, MemPerm::Exec)) perms |= KARYO_UC_PROT_EXEC;
+    uint32_t perms = mem_perm_to_uc_prot(sec.perm);
     uint64_t p_start = sec.va & ~0xFFFULL;
     uint64_t p_end = (sec.va + std::max<size_t>(1, sz == 0 ? 0x1000 : sz) + 0xFFFULL) & ~0xFFFULL;
     if (p_end > p_start) {
@@ -790,6 +795,83 @@ EmulationResult MicroEmulator::emulate(const PEImage& image, VA start_va, const 
       coalesced_perms.back().end = hi;
     } else {
       coalesced_perms.push_back({lo, hi, perms});
+    }
+  }
+
+  // Apply explicit VirtualProtect-style page protection overrides (last-writer-wins) on
+  // already-mapped page-aligned ranges while keeping strict W^X defaults when empty.
+  if (!opts.protect_ranges.empty()) {
+    auto push_coalesced = [](std::vector<PermInterval>& dst, uint64_t lo, uint64_t hi, uint32_t perms) {
+      if (hi <= lo) return;
+      if (!dst.empty() && dst.back().end == lo && dst.back().perms == perms) {
+        dst.back().end = hi;
+      } else {
+        dst.push_back({lo, hi, perms});
+      }
+    };
+
+    for (const auto& pr : opts.protect_ranges) {
+      if ((static_cast<uint8_t>(pr.perm) & ~0x7u) != 0) {
+        res.error = "protect_ranges contains invalid MemPerm bits";
+        return res;
+      }
+      if (pr.size == 0) continue;
+      const uint64_t p_start = pr.va & ~0xFFFULL;
+      const uint64_t sz = static_cast<uint64_t>(pr.size);
+      if (sz > std::numeric_limits<uint64_t>::max() - pr.va) {
+        res.error = "protect_ranges address + size overflow";
+        return res;
+      }
+      const uint64_t end_va = pr.va + sz;
+      uint64_t p_end = 0;
+      if ((end_va & 0xFFFULL) == 0) {
+        p_end = end_va;
+      } else {
+        if (end_va > std::numeric_limits<uint64_t>::max() - 0xFFFULL) {
+          res.error = "protect_ranges page-aligned end overflow";
+          return res;
+        }
+        p_end = (end_va + 0xFFFULL) & ~0xFFFULL;
+      }
+      if (arch_ == Arch::X86 && p_end > (uint64_t{1} << 32)) {
+        std::ostringstream oss;
+        oss << "protect_ranges [0x" << std::hex << p_start << ", 0x" << p_end << ") exceeds 32-bit x86 address space";
+        res.error = oss.str();
+        return res;
+      }
+
+      bool fully_mapped = false;
+      for (const auto& [iv_lo, iv_hi] : map_ivs) {
+        if (iv_lo <= p_start && iv_hi >= p_end) {
+          fully_mapped = true;
+          break;
+        }
+      }
+      if (!fully_mapped) {
+        std::ostringstream oss;
+        oss << "protect_ranges covers unmapped memory [0x" << std::hex << p_start << ", 0x" << p_end << ")";
+        res.error = oss.str();
+        return res;
+      }
+
+      const uint32_t uc_perms = mem_perm_to_uc_prot(pr.perm);
+
+      std::vector<PermInterval> next_perms;
+      next_perms.reserve(coalesced_perms.size() + 2);
+      for (const auto& iv : coalesced_perms) {
+        if (iv.end <= p_start || iv.start >= p_end) {
+          push_coalesced(next_perms, iv.start, iv.end, iv.perms);
+        } else {
+          if (iv.start < p_start) {
+            push_coalesced(next_perms, iv.start, p_start, iv.perms);
+          }
+          push_coalesced(next_perms, std::max(iv.start, p_start), std::min(iv.end, p_end), uc_perms);
+          if (iv.end > p_end) {
+            push_coalesced(next_perms, p_end, iv.end, iv.perms);
+          }
+        }
+      }
+      coalesced_perms = std::move(next_perms);
     }
   }
 

@@ -233,6 +233,7 @@ emu = proj.emulate(
     map_teb_peb=True,
     stub_iat=True,
     cpuid={1: (0x306C4, 0x800, 0x4ED82203, 0x078BFBFD), (7, 0): (0, 0x27AB, 0, 0)},  # optional fixed `cpuid` by leaf or (leaf, subleaf); also accepted by `fn.emulate` & `verify_by_emulation`
+    protect_ranges=[(text_va, text_size, "rwx")],  # optional VirtualProtect-style overrides (last-writer-wins on mapped pages; supports `"rwx"`, `"r-x"`, `"rw-"`, `"r--"`, `"---"` guard pages; keeps strict W^X when omitted)
     watch_pcs=cmpxchg_vas,    # captures full GPR snapshots (`emu.bp_hits`) at watched PCs without halting
     watch_write_ranges=[(data_va, data_size)],  # required: `emu.mem_writes` is empty unless ranges are supplied
     snapshot_ranges=[(data_va, data_size)],     # required: `emu.snapshots` is empty unless ranges are supplied

@@ -310,6 +310,7 @@ class Project:
         capture_write_regs: bool = False,
         input_case: Optional[InputCase] = None,
         cpuid: Optional[Dict[Union[int, tuple[int, int]], Sequence[int]]] = None,
+        protect_ranges: Optional[Sequence[tuple[int, int, str]]] = None,
     ) -> EmulationResult:
         va = self._resolve_va(va_or_fn)
         ov_handle = overlay._handle if overlay is not None else None
@@ -334,6 +335,7 @@ class Project:
             bool(capture_write_regs),
             input_case,
             cpuid,
+            protect_ranges,
         )
 
     def _build_concolic_result(
