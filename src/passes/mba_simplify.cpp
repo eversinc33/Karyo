@@ -101,7 +101,9 @@ LinearForm collect_linear(llvm::Value* root, unsigned bw, bool allow_multi_use_r
       if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
         bool expandable =
             (depth == 0 && allow_multi_use_root) || bo->hasOneUse() || bo->getOpcode() == llvm::Instruction::Mul;
-        if (expandable && bo->getOpcode() == llvm::Instruction::Add) {
+        const bool is_disjoint_or =
+            bo->getOpcode() == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint();
+        if (expandable && (bo->getOpcode() == llvm::Instruction::Add || is_disjoint_or)) {
           walk(bo->getOperand(0), coeff, depth + 1);
           walk(bo->getOperand(1), coeff, depth + 1);
           return;

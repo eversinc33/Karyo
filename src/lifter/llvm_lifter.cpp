@@ -785,15 +785,12 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
       uint32_t size = 0;
       unsigned seg_as = 0;
       llvm::Value* seg_off = nullptr;
-      llvm::BasicBlock* def_bb = nullptr;
+      bool from_entry_dom = false;
+      size_t def_op_idx = 0;
     };
     std::vector<UniqueSegTag> unique_segs;
-    auto switch_insert_bb = [&](llvm::BasicBlock* target_bb) {
-      if (builder.GetInsertBlock() != target_bb) {
-        unique_segs.clear();
-      }
-      builder.SetInsertPoint(target_bb);
-    };
+    bool cur_in_entry_dom = true;
+    size_t cur_op_idx = 0;
 
     auto read_varnode = [&](const PCodeVarnode& vn) -> SegVal {
       unsigned bits = vn.size * 8;
@@ -806,9 +803,8 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
           if (const auto* us = find_unique_slot(vn.offset, vn.size)) {
             v = read_slot_slice(us->offset, us->size, us->alloca, vn.offset, vn.size);
           }
-          llvm::BasicBlock* cur_insert_bb = builder.GetInsertBlock();
           for (const auto& ts : unique_segs) {
-            if (ts.offset == vn.offset && ts.size == vn.size && ts.def_bb == cur_insert_bb) {
+            if (ts.offset == vn.offset && ts.size == vn.size) {
               return {v, ts.seg_as, ts.seg_off};
             }
           }
@@ -846,7 +842,7 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
                                            }),
                             unique_segs.end());
           if (raw_sv.seg_as != 0) {
-            unique_segs.push_back({vn.offset, vn.size, raw_sv.seg_as, raw_sv.seg_off, builder.GetInsertBlock()});
+            unique_segs.push_back({vn.offset, vn.size, raw_sv.seg_as, raw_sv.seg_off, cur_in_entry_dom, cur_op_idx});
           }
           break;
         }
@@ -969,9 +965,12 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
         }
       }
 
-      // Pre-scan for intra-instruction relative P-Code branch targets (CMOVcc, REP, etc.)
+      // Pre-scan for intra-instruction relative P-Code branch targets (CMOVcc, CMPXCHG, REP, etc.)
       // and self-loop back-edges (`BRANCH ram(pinsn.va)` for mid-block `REP*`).
       bool has_self_loop = false;
+      bool has_backward_intra_branch = false;
+      size_t min_back_target = pinsn.ops.size();
+      size_t max_back_src = 0;
       for (size_t op_i = 0; op_i < pinsn.ops.size(); ++op_i) {
         const auto& op = pinsn.ops[op_i];
         auto opc = static_cast<ghidra::OpCode>(op.opcode);
@@ -984,6 +983,11 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
               if (!intra_bbs.contains(tidx)) {
                 intra_bbs[tidx] = llvm::BasicBlock::Create(ctx, "intra", fn);
               }
+              if (tidx <= op_i) {
+                has_backward_intra_branch = true;
+                min_back_target = std::min(min_back_target, tidx);
+                max_back_src = std::max(max_back_src, op_i);
+              }
             }
           } else if (op.inputs[0].offset == pinsn.va) {
             has_self_loop = true;
@@ -991,13 +995,71 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
         }
       }
 
+      auto is_unique_written_after = [&](size_t after_op_idx, uint64_t off, uint32_t sz) -> bool {
+        for (size_t k = after_op_idx + 1; k < pinsn.ops.size(); ++k) {
+          if (pinsn.ops[k].output && pinsn.ops[k].output->space == VarnodeSpace::Unique &&
+              pinsn.ops[k].output->size > 0) {
+            const uint64_t w_off = pinsn.ops[k].output->offset;
+            const uint32_t w_sz = pinsn.ops[k].output->size;
+            if (w_off < off + sz && off < w_off + w_sz) return true;
+          }
+        }
+        return false;
+      };
+
+      std::unordered_map<llvm::BasicBlock*, std::vector<std::vector<UniqueSegTag>>> intra_incoming_segs;
+      auto record_edge_segs = [&](llvm::BasicBlock* target_bb) {
+        if (target_bb) {
+          intra_incoming_segs[target_bb].push_back(unique_segs);
+        }
+      };
+      auto enter_intra_bb = [&](llvm::BasicBlock* target_bb, bool in_back_loop_region = false) {
+        builder.SetInsertPoint(target_bb);
+        auto it = intra_incoming_segs.find(target_bb);
+        if (it == intra_incoming_segs.end() || it->second.empty()) {
+          unique_segs.clear();
+          return;
+        }
+        const auto& preds = it->second;
+        std::vector<UniqueSegTag> merged;
+        for (const auto& cand : preds[0]) {
+          bool all_match = true;
+          for (size_t pi = 1; pi < preds.size(); ++pi) {
+            const bool found = std::any_of(preds[pi].begin(), preds[pi].end(), [&](const UniqueSegTag& other) {
+              return other.offset == cand.offset && other.size == cand.size && other.seg_as == cand.seg_as &&
+                     other.seg_off == cand.seg_off;
+            });
+            if (!found) {
+              all_match = false;
+              break;
+            }
+          }
+          if (all_match && in_back_loop_region) {
+            // Backward branches may enter a loop region from arbitrary predecessors not yet emitted
+            // (including irreducible multi-entry loops), so only tags defined unconditionally in the
+            // instruction's entry block before any branch and never overwritten later may survive.
+            if (!cand.from_entry_dom || is_unique_written_after(cand.def_op_idx, cand.offset, cand.size)) {
+              all_match = false;
+            }
+          }
+          if (all_match) {
+            merged.push_back(cand);
+          }
+        }
+        unique_segs = std::move(merged);
+      };
+
+      cur_in_entry_dom = !has_self_loop;
+      cur_op_idx = 0;
+
       llvm::BasicBlock* insn_start_bb = nullptr;
       if (has_self_loop) {
         insn_start_bb = llvm::BasicBlock::Create(ctx, "insn_loop", fn);
         if (builder.GetInsertBlock()->getTerminator() == nullptr) {
           builder.CreateBr(insn_start_bb);
         }
-        switch_insert_bb(insn_start_bb);
+        unique_segs.clear();
+        builder.SetInsertPoint(insn_start_bb);
       }
 
       VA insn_next_va = pinsn.va + pinsn.length;
@@ -1013,11 +1075,15 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
       llvm::Value* atomic_new_val = nullptr;
 
       for (size_t op_i = 0; op_i < pinsn.ops.size(); ++op_i) {
+        cur_op_idx = op_i;
         if (auto it = intra_bbs.find(op_i); it != intra_bbs.end()) {
+          cur_in_entry_dom = false;
           if (builder.GetInsertBlock()->getTerminator() == nullptr) {
+            record_edge_segs(it->second);
             builder.CreateBr(it->second);
           }
-          switch_insert_bb(it->second);
+          const bool in_back_loop = has_backward_intra_branch && op_i >= min_back_target && op_i <= max_back_src;
+          enter_intra_bb(it->second, in_back_loop);
         }
 
         if (builder.GetInsertBlock()->getTerminator() != nullptr) continue;
@@ -1088,10 +1154,12 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
           }
 
           case ghidra::CPUI_BRANCH: {
+            cur_in_entry_dom = false;
             if (op.inputs[0].space == VarnodeSpace::Const) {
               int64_t tidx = static_cast<int64_t>(op_i) + sext_pcode_rel(op.inputs[0]);
               auto it = intra_bbs.find(static_cast<size_t>(tidx));
               if (it != intra_bbs.end()) {
+                record_edge_segs(it->second);
                 builder.CreateBr(it->second);
               } else {
                 emit_unexplored_term(builder, pinsn.va, insn_va_md);
@@ -1112,16 +1180,21 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
           }
 
           case ghidra::CPUI_CBRANCH: {
+            cur_in_entry_dom = false;
             llvm::Value* cond_raw = read_varnode(op.inputs[1]).val;
             llvm::Value* cond = builder.CreateICmpNE(cond_raw, llvm::ConstantInt::get(cond_raw->getType(), 0));
             if (op.inputs[0].space == VarnodeSpace::Const) {
               int64_t tidx = static_cast<int64_t>(op_i) + sext_pcode_rel(op.inputs[0]);
               auto it = intra_bbs.find(static_cast<size_t>(tidx));
+              if (it != intra_bbs.end()) {
+                record_edge_segs(it->second);
+              }
               llvm::BasicBlock* true_bb =
                   (it != intra_bbs.end()) ? it->second : create_unexplored_bb(pinsn.va, insn_va_md);
               llvm::BasicBlock* fall_bb = llvm::BasicBlock::Create(ctx, "intra_cont", fn);
+              record_edge_segs(fall_bb);
               builder.CreateCondBr(cond, true_bb, fall_bb);
-              switch_insert_bb(fall_bb);
+              enter_intra_bb(fall_bb);
             } else {
               VA target = op.inputs[0].offset;
               if (target == pinsn.va && insn_start_bb != nullptr) {
@@ -1132,14 +1205,16 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
                   builder.CreateCondBr(cond, insn_start_bb, false_bb);
                 } else {
                   llvm::BasicBlock* fall_bb = llvm::BasicBlock::Create(ctx, "rep_cont", fn);
+                  record_edge_segs(fall_bb);
                   builder.CreateCondBr(cond, insn_start_bb, fall_bb);
-                  switch_insert_bb(fall_bb);
+                  enter_intra_bb(fall_bb);
                 }
               } else if (target == insn_next_va) {
                 // Intra-block conditional skip to `inst_next` (e.g. CMOVcc, string prefixes — even at end of BB)
                 llvm::BasicBlock* fall_bb = llvm::BasicBlock::Create(ctx, "cmov_body", fn);
+                record_edge_segs(fall_bb);
                 builder.CreateCondBr(cond, get_next_insn_bb(), fall_bb);
-                switch_insert_bb(fall_bb);
+                enter_intra_bb(fall_bb);
               } else {
                 llvm::BasicBlock* true_bb =
                     va_to_bb.contains(target) ? va_to_bb[target] : create_unexplored_bb(target, insn_va_md);
@@ -1429,7 +1504,8 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
         if (builder.GetInsertBlock()->getTerminator() == nullptr) {
           builder.CreateBr(it->second);
         }
-        switch_insert_bb(it->second);
+        unique_segs.clear();
+        builder.SetInsertPoint(it->second);
       }
 
       // Join any intra-block `inst_next` skip (e.g. CMOVcc) before continuing to instruction i_idx+1
@@ -1437,7 +1513,8 @@ std::unique_ptr<LiftedModule> LLVMLifter::lift_pcode_cfg(const CFG& cfg, const s
         if (builder.GetInsertBlock()->getTerminator() == nullptr) {
           builder.CreateBr(next_insn_bb);
         }
-        switch_insert_bb(next_insn_bb);
+        unique_segs.clear();
+        builder.SetInsertPoint(next_insn_bb);
       }
       if (builder.GetInsertBlock()->getTerminator() != nullptr) break;
     }

@@ -7,6 +7,7 @@
 #include <karyo/smt_engine.hpp>
 
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 
@@ -1568,4 +1569,559 @@ TEST(Phase4VMDevirtTest, ResumeRecoversShadowStackVmContextSlots) {
     EXPECT_NE(out_3b.find("ret i64 222"), std::string::npos) << out_3b;
     EXPECT_NE(out_3b.find("ret i64 333"), std::string::npos) << out_3b;
   }
+}
+
+TEST(ConcolicSoundnessTest, VolatileArenaInitializerNotRewrittenToSelfLoad) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  // Live volatile arena read alongside an addrspace(1) access (which anchors arenas across Round 1):
+  // entry `llvm.memcpy.p0.p1` must NOT be lowered and re-promoted into an uninitialized self-load.
+  {
+    // 0x140001000:
+    //   mov rdx, qword ptr [rcx]       ; 48 8B 11
+    //   movabs rax, 0x140003000        ; 48 B8 00 30 00 40 01 00 00 00
+    //   mov rax, qword ptr [rax]       ; 48 8B 00
+    //   add rax, rdx                   ; 48 01 D0
+    //   ret                            ; C3
+    const std::vector<uint8_t> code = {
+        0x48, 0x8B, 0x11, 0x48, 0xB8, 0x00, 0x30, 0x00, 0x40, 0x01,
+        0x00, 0x00, 0x00, 0x48, 0x8B, 0x00, 0x48, 0x01, 0xD0, 0xC3,
+    };
+    auto pe = build_vm_pe64(code, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "vol_arena_live_init.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    ov.add_region(0x140003000ULL, std::vector<uint8_t>(8, 0), karyo::MemoryMutability::Volatile);
+
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "vol_arena_live";
+    opts.num_args = 1;
+    opts.memory.arenas = {karyo::MemoryArenaSpec{"vol_arena", 0x140003000ULL, 8, false}};
+    opts.post_opt.level = karyo::ConcolicOptLevel::Full;
+    opts.post_opt.fold_luts_before_gvn = false;
+    opts.post_opt.attach_dynamic_arena_accesses = true;
+
+    auto rep = ex.explore(ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string verr;
+    ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("5368721408"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("addrspace(1)"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("undef"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("poison"), std::string::npos) << ir;
+  }
+
+  // Overwritten volatile arena slot: dead entry initializer must still be eliminated after unguarding.
+  {
+    // 0x140001000:
+    //   movabs r8, 0x140003000         ; 49 B8 00 30 00 40 01 00 00 00
+    //   mov qword ptr [r8], rcx        ; 49 89 08
+    //   mov rax, qword ptr [r8]        ; 49 8B 00
+    //   add rax, qword ptr [rdx]       ; 48 03 02
+    //   ret                            ; C3
+    const std::vector<uint8_t> code = {
+        0x49, 0xB8, 0x00, 0x30, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,
+        0x49, 0x89, 0x08, 0x49, 0x8B, 0x00, 0x48, 0x03, 0x02, 0xC3,
+    };
+    auto pe = build_vm_pe64(code, {0});
+    auto img = karyo::PEImage::load_bytes(pe, "vol_arena_dead_init.exe");
+    karyo::OverlayMap ov = img->base_overlay();
+    ov.add_region(0x140003000ULL, std::vector<uint8_t>(8, 0), karyo::MemoryMutability::Volatile);
+
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "vol_arena_dead";
+    opts.num_args = 2;
+    opts.memory.arenas = {karyo::MemoryArenaSpec{"vol_arena", 0x140003000ULL, 8, false}};
+    opts.post_opt.level = karyo::ConcolicOptLevel::Full;
+    opts.post_opt.fold_luts_before_gvn = false;
+    opts.post_opt.attach_dynamic_arena_accesses = true;
+
+    auto rep = ex.explore(ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string verr;
+    ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+    const std::string ir = rep.module->to_ir_string();
+    const size_t md_pos = ir.find("!karyo.image_bounds");
+    const std::string body_ir = (md_pos == std::string::npos) ? ir : ir.substr(0, md_pos);
+    EXPECT_EQ(body_ir.find("5368721408"), std::string::npos) << ir;
+  }
+}
+
+TEST(ConcolicSoundnessTest, UnboundedStackEscapeDoesNotTruncateStackArena) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  std::vector<uint8_t> text(0x100, 0xCC);
+  // 0x140001000:
+  //   sub rsp, 0x20              ; 48 83 EC 20
+  //   mov qword ptr [rsp], rdx   ; 48 89 14 24
+  //   mov rax, rsp               ; 48 89 E0
+  //   sub rax, rcx               ; 48 29 C8  (unbounded offset below rsp)
+  //   mov rcx, rax               ; 48 89 C1
+  //   call 0x140001080           ; E8 6A 00 00 00
+  //   add rsp, 0x20              ; 48 83 C4 20
+  //   ret                        ; C3
+  const std::vector<uint8_t> entry = {
+      0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0x14, 0x24, 0x48, 0x89, 0xE0, 0x48, 0x29, 0xC8,
+      0x48, 0x89, 0xC1, 0xE8, 0x6A, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x20, 0xC3,
+  };
+  std::copy(entry.begin(), entry.end(), text.begin());
+  text[0x80] = 0xC3;
+
+  auto pe = build_vm_pe64(text, {0});
+  auto img = karyo::PEImage::load_bytes(pe, "unbounded_stack_escape.exe");
+  karyo::OverlayMap ov = img->base_overlay();
+  karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+
+  karyo::ConcolicOptions opts;
+  opts.entry_va = 0x140001000ULL;
+  opts.func_name = "unbounded_escape_fn";
+  opts.num_args = 2;
+  opts.call_boundary.internal_ranges = {{0x140001000ULL, 0x140001060ULL}};
+  karyo::CallEffect ext_eff;
+  ext_eff.symbol_name = "ext_api";
+  ext_eff.arity = 1;
+  opts.call_boundary.callee_effects[0x140001080ULL] = ext_eff;
+  opts.post_opt.level = karyo::ConcolicOptLevel::Full;
+  opts.post_opt.attach_dynamic_arena_accesses = true;
+
+  auto rep = ex.explore(ov, opts);
+  ASSERT_NE(rep.module, nullptr);
+  std::string verr;
+  ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+  const std::string ir = rep.module->to_ir_string();
+  EXPECT_EQ(ir.find("karyo_cstack_frame"), std::string::npos) << ir;
+  EXPECT_NE(ir.find("karyo_cstack"), std::string::npos) << ir;
+}
+
+TEST(ConcolicSoundnessTest, ChainedNegativeDynamicGepCoversAliasingSlotInStackCompaction) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  // 0x140001000:
+  //   sub rsp, 0x200                   ; 48 81 EC 00 02 00 00
+  //   mov byte ptr [rsp + 0x40], 0x5A  ; C6 44 24 40 5A
+  //   mov eax, ecx                     ; 89 C8
+  //   and eax, 0x0F                    ; 83 E0 0F
+  //   lea rdx, [rsp + 0x80]            ; 48 8D 94 24 80 00 00 00
+  //   add rdx, rax                     ; 48 01 C2
+  //   movzx eax, byte ptr [rdx - 0x40] ; 0F B6 42 C0
+  //   add rsp, 0x200                   ; 48 81 C4 00 02 00 00
+  //   ret                              ; C3
+  const std::vector<uint8_t> code = {
+      0x48, 0x81, 0xEC, 0x00, 0x02, 0x00, 0x00, 0xC6, 0x44, 0x24, 0x40, 0x5A, 0x89, 0xC8,
+      0x83, 0xE0, 0x0F, 0x48, 0x8D, 0x94, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0x01, 0xC2,
+      0x0F, 0xB6, 0x42, 0xC0, 0x48, 0x81, 0xC4, 0x00, 0x02, 0x00, 0x00, 0xC3,
+  };
+  auto pe = build_vm_pe64(code, {0});
+  auto img = karyo::PEImage::load_bytes(pe, "chained_neg_gep.exe");
+  karyo::OverlayMap ov = img->base_overlay();
+  karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+
+  karyo::ConcolicOptions opts;
+  opts.entry_va = 0x140001000ULL;
+  opts.func_name = "chained_neg_gep_fn";
+  opts.num_args = 1;
+  opts.post_opt.level = karyo::ConcolicOptLevel::Full;
+  opts.post_opt.attach_dynamic_arena_accesses = true;
+
+  auto rep = ex.explore(ov, opts);
+  ASSERT_NE(rep.module, nullptr);
+  std::string verr;
+  ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+  const std::string ir = rep.module->to_ir_string();
+  EXPECT_EQ(ir.find("karyo_cstack_priv"), std::string::npos) << ir;
+
+  auto coff = rep.module->emit_coff_object();
+  ASSERT_FALSE(coff.empty());
+  karyo::FunctionPatchSpec spec{0x140001000ULL, "chained_neg_gep_fn", std::move(coff)};
+  auto [prep, patched_bytes] = karyo::PEPatcher::patch_pe_to_memory(pe, {spec});
+  auto patched_img = karyo::PEImage::load_bytes(patched_bytes, "chained_neg_gep_patched.exe");
+
+  karyo::MicroEmulator emu(karyo::Arch::X86_64);
+  for (uint64_t rcx : {0ULL, 1ULL, 15ULL}) {
+    karyo::EmulationOptions eo;
+    eo.initial_regs["RCX"] = rcx;
+    auto e1 = emu.emulate(*img, 0x140001000ULL, nullptr, eo);
+    auto e2 = emu.emulate(*patched_img, 0x140001000ULL, nullptr, eo);
+    ASSERT_TRUE(e1.halted_cleanly) << e1.error;
+    ASSERT_TRUE(e2.halted_cleanly) << e2.error;
+    EXPECT_EQ(e2.final_regs.at("rax"), e1.final_regs.at("rax")) << "rcx=" << rcx << "\n" << ir;
+  }
+}
+
+TEST(ConcolicSoundnessTest, DecomposeTargetExprRejectsLoopHeaderLockstepPhiCorrelation) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  std::vector<uint8_t> text(0x100, 0xCC);
+  // 0x140001000: jmp rdx
+  text[0x00] = 0xFF;
+  text[0x01] = 0xE2;
+  // 0x140001040: mov rax, r8; ret
+  const std::vector<uint8_t> tgt40 = {0x4C, 0x89, 0xC0, 0xC3};
+  // 0x140001060: mov rax, r8; add rax, 1; ret
+  const std::vector<uint8_t> tgt60 = {0x4C, 0x89, 0xC0, 0x48, 0x83, 0xC0, 0x01, 0xC3};
+  std::copy(tgt40.begin(), tgt40.end(), text.begin() + 0x40);
+  std::copy(tgt60.begin(), tgt60.end(), text.begin() + 0x60);
+
+  auto pe = build_vm_pe64(text, {0});
+  auto img = karyo::PEImage::load_bytes(pe, "loop_phi_lockstep.exe");
+  karyo::OverlayMap ov = img->base_overlay();
+  karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+
+  karyo::ConcolicOptions opts;
+  opts.entry_va = 0x140001000ULL;
+  opts.func_name = "loop_phi_fn";
+  opts.num_args = 3;
+  opts.indirect.max_rounds = 0;
+  opts.indirect.recover_regs = true;
+  opts.post_opt.level = karyo::ConcolicOptLevel::None;
+  opts.post_opt.keep_site_bundles = true;
+
+  auto r1 = ex.explore(ov, opts);
+  ASSERT_NE(r1.module, nullptr);
+  ASSERT_EQ(r1.jump_indirect_sites.size(), 1u);
+  const uint64_t sid = r1.jump_indirect_sites[0].site_id;
+  const std::string bname = r1.jump_indirect_sites[0].block_name;
+
+  // Locate the compact register offset for R8 from the emitted `"karyo.regs"` bundle.
+  std::optional<uint32_t> r8_coff;
+  if (auto* fn = r1.module->module().getFunction("loop_phi_fn"); fn && fn->arg_size() >= 3) {
+    const llvm::Value* r8_arg = fn->getArg(2);
+    for (const llvm::BasicBlock& bb : *fn) {
+      for (const llvm::Instruction& inst : bb) {
+        const auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (!ci) continue;
+        if (auto rb = ci->getOperandBundle(karyo::intrinsics::kBundleSiteRegs)) {
+          for (size_t idx = 0; idx + 1 < rb->Inputs.size(); idx += 2) {
+            if (rb->Inputs[idx + 1].get() == r8_arg) {
+              if (const auto* off_ci = llvm::dyn_cast<llvm::ConstantInt>(rb->Inputs[idx].get())) {
+                r8_coff = static_cast<uint32_t>(off_ci->getZExtValue());
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  ASSERT_TRUE(r8_coff.has_value());
+
+  const std::string ji_name(karyo::intrinsics::kJumpIndirect);
+  const std::string regs_tag(karyo::intrinsics::kBundleSiteRegs);
+
+  // 1. Plan-2 target harvesting must reject loop-header lockstep PHI correlation that would drop
+  //    iteration-1 target 0x140001060 and falsely collapse to {0x140001040}.
+  const std::string loop_target_ir = "declare void @" + ji_name +
+                                     "(i64, i64, i64)\n"
+                                     "define i64 @loop_phi_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {\n"
+                                     "entry:\n"
+                                     "  br label %loop\n"
+                                     "loop:\n"
+                                     "  %p1 = phi i64 [ 5368713280, %entry ], [ 5368713312, %latch ]\n"
+                                     "  %p2 = phi i64 [ 0, %entry ], [ %diff, %latch ]\n"
+                                     "  %diff = sub i64 %p1, 5368713280\n"
+                                     "  %tgt = xor i64 %p1, %p2\n"
+                                     "  %done = icmp eq i64 %rcx, 0\n"
+                                     "  br i1 %done, label %exit, label %latch\n"
+                                     "latch:\n"
+                                     "  br label %loop\n"
+                                     "exit:\n"
+                                     "  call void @" +
+                                     ji_name + "(i64 %tgt, i64 5368713216, i64 " + std::to_string(sid) +
+                                     "), !karyo.site !0\n"
+                                     "  unreachable\n"
+                                     "}\n"
+                                     "!0 = !{!\"" +
+                                     bname + "\"}\n";
+  auto loop_target_lm = karyo::LiftedModule::from_ir(loop_target_ir, karyo::Arch::X86_64, opts.entry_va);
+  ASSERT_NE(loop_target_lm, nullptr);
+  karyo::ConcolicResumeOptions ro1;
+  ro1.resume_module = std::shared_ptr<const karyo::LiftedModule>(std::move(loop_target_lm));
+  auto r_plan2 = ex.resume(ov, r1.session, ro1);
+  EXPECT_EQ(r_plan2.vm_exits, 0u);
+  EXPECT_EQ(r_plan2.jump_indirect_sites.size(), 1u);
+
+  // 2. Per-case register recovery must reject loop-header lockstep correlation where `%r8_phi`
+  //    receives the previous iteration's `%tgt` rather than the current iteration's `%tgt`.
+  const std::string loop_reg_ir = "declare void @" + ji_name +
+                                  "(i64, i64, i64)\n"
+                                  "define i64 @loop_phi_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {\n"
+                                  "entry:\n"
+                                  "  br label %loop\n"
+                                  "loop:\n"
+                                  "  %tgt = phi i64 [ 5368713280, %entry ], [ 5368713312, %latch ]\n"
+                                  "  %r8_phi = phi i64 [ 111, %entry ], [ %tgt, %latch ]\n"
+                                  "  %done = icmp eq i64 %rcx, 0\n"
+                                  "  br i1 %done, label %exit, label %latch\n"
+                                  "latch:\n"
+                                  "  br label %loop\n"
+                                  "exit:\n"
+                                  "  call void @" +
+                                  ji_name + "(i64 %tgt, i64 5368713216, i64 " + std::to_string(sid) + ") [ \"" +
+                                  regs_tag + "\"(i32 " + std::to_string(*r8_coff) +
+                                  ", i64 %r8_phi) ], !karyo.site !0\n"
+                                  "  unreachable\n"
+                                  "}\n"
+                                  "!0 = !{!\"" +
+                                  bname + "\"}\n";
+  auto loop_reg_lm = karyo::LiftedModule::from_ir(loop_reg_ir, karyo::Arch::X86_64, opts.entry_va);
+  ASSERT_NE(loop_reg_lm, nullptr);
+  karyo::ConcolicResumeOptions ro2;
+  ro2.resume_module = std::shared_ptr<const karyo::LiftedModule>(std::move(loop_reg_lm));
+  ro2.site_targets[sid] = {0x140001040ULL, 0x140001060ULL};
+  auto r_reg = ex.resume(ov, r_plan2.session, ro2);
+  ASSERT_NE(r_reg.module, nullptr);
+  const std::string reg_ir = r_reg.module->to_ir_string();
+  EXPECT_EQ(reg_ir.find("ret i64 5368713313"), std::string::npos) << reg_ir;
+  EXPECT_EQ(reg_ir.find("ret i64 111"), std::string::npos) << reg_ir;
+
+  // 3. `probe_site_state_from_func` must prefer function-level `!karyo.local_frame` over
+  //    module-level `!karyo.local_frame` when both are present.
+  {
+    std::vector<uint8_t> ftext(0x100, 0xCC);
+    // 0x140001000: sub rsp, 0x80; jmp rdx
+    const std::vector<uint8_t> fentry = {0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0xFF, 0xE2};
+    std::copy(fentry.begin(), fentry.end(), ftext.begin());
+    // 0x140001080: mov rax, qword ptr [rsp + 0x10]; add rsp, 0x80; ret
+    const std::vector<uint8_t> fbody = {
+        0x48, 0x8B, 0x44, 0x24, 0x10, 0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00, 0xC3,
+    };
+    std::copy(fbody.begin(), fbody.end(), ftext.begin() + 0x80);
+
+    auto fpe = build_vm_pe64(ftext, {0});
+    auto fimg = karyo::PEImage::load_bytes(fpe, "fn_level_local_frame.exe");
+    karyo::OverlayMap fov = fimg->base_overlay();
+    karyo::ConcolicExplorer fex(*fimg, dis64, sleigh64);
+
+    karyo::ConcolicOptions fopts;
+    fopts.entry_va = 0x140001000ULL;
+    fopts.func_name = "fn_lf_test";
+    fopts.num_args = 2;
+    fopts.indirect.max_rounds = 0;
+    fopts.indirect.recover_regs = true;
+    fopts.indirect.recover_rsp_on_resume = true;
+    fopts.post_opt.level = karyo::ConcolicOptLevel::None;
+
+    auto fr1 = fex.explore(fov, fopts);
+    ASSERT_EQ(fr1.jump_indirect_sites.size(), 1u);
+    const uint64_t fsid = fr1.jump_indirect_sites[0].site_id;
+    const uint64_t slot_va = fopts.stack_top - 0x70;
+    const std::string rsp_tag(karyo::intrinsics::kBundleSiteRsp);
+    const std::string lf_md(karyo::intrinsics::kMdLocalFrame);
+
+    // Module-level `!karyo.local_frame` points to a decoy alloca/bounds; function-level
+    // `!karyo.local_frame !1` points to the real 8-byte `%fn_frame` at `[slot_va, slot_va + 8)`.
+    const std::string fn_md_ir =
+        "target datalayout = \"e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n"
+        "declare void @" +
+        ji_name +
+        "(i64, i64, i64)\n"
+        "define i64 @fn_lf_test(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) !" +
+        lf_md +
+        " !1 {\n"
+        "entry:\n"
+        "  %fn_frame = alloca [8 x i8], align 16\n"
+        "  br label %body\n"
+        "body:\n"
+        "  store i64 777, ptr %fn_frame, align 1\n"
+        "  call void @" +
+        ji_name + "(i64 %rdx, i64 5368713223, i64 " + std::to_string(fsid) + ") [ \"" + rsp_tag + "\"(i64 " +
+        std::to_string(fopts.stack_top - 0x80) +
+        ") ]\n"
+        "  unreachable\n"
+        "}\n"
+        "!" +
+        lf_md +
+        " = !{!0}\n"
+        "!0 = !{i64 " +
+        std::to_string(fopts.stack_base) + ", i64 " + std::to_string(fopts.stack_top) + ", i64 " +
+        std::to_string(fopts.stack_base) + ", i64 " + std::to_string(fopts.stack_base + 16) +
+        ", !\"wrong_frame\"}\n"
+        "!1 = !{i64 " +
+        std::to_string(fopts.stack_base) + ", i64 " + std::to_string(fopts.stack_top) + ", i64 " +
+        std::to_string(slot_va) + ", i64 " + std::to_string(slot_va + 8) + ", !\"fn_frame\"}\n";
+    auto fn_md_lm = karyo::LiftedModule::from_ir(fn_md_ir, karyo::Arch::X86_64, fopts.entry_va);
+    ASSERT_NE(fn_md_lm, nullptr);
+
+    karyo::ConcolicResumeOptions fro;
+    fro.resume_module = std::shared_ptr<const karyo::LiftedModule>(std::move(fn_md_lm));
+    fro.site_targets[fsid] = {0x140001080ULL};
+    auto fr2 = fex.resume(fov, fr1.session, fro);
+    ASSERT_NE(fr2.module, nullptr);
+    const std::string fir2 = fr2.module->to_ir_string();
+    EXPECT_NE(fir2.find("ret i64 777"), std::string::npos) << fir2;
+  }
+}
+
+TEST(ConcolicSoundnessTest, RefinementCloneAnchorsNonStackArenaAcrossAtomicAndDisabledStackInvalidation) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  auto run_atomic_case = [&](const std::vector<uint8_t>& atomic_insn, bool sym_inv_stack, const char* name) {
+    // `r9 = 0x140002FFC` straddles `data_arena = [0x140003000, 0x140003010)`:
+    // the atomic op lowers to `addrspace(1)` while `[r8]` (`0x140003000`) lowers to `addrspace(0)`
+    // `%data_arena`, directly exercising `anchor_dynamic_store_arenas_in_clone`.
+    std::vector<uint8_t> text(0x100, 0xCC);
+    std::vector<uint8_t> entry = {
+        0x49, 0xB8, 0x00, 0x30, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,  // movabs r8, 0x140003000
+        0x49, 0xB9, 0xFC, 0x2F, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,  // movabs r9, 0x140002FFC
+        0x48, 0xB8, 0x40, 0x10, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00,  // movabs rax, 0x140001040
+        0x49, 0x89, 0x00,                                            // mov qword ptr [r8], rax
+    };
+    entry.insert(entry.end(), atomic_insn.begin(), atomic_insn.end());
+    entry.insert(entry.end(), {0x49, 0x8B, 0x00, 0xFF, 0xE0});  // mov rax, qword ptr [r8]; jmp rax
+    std::copy(entry.begin(), entry.end(), text.begin());
+    const std::vector<uint8_t> tgt40 = {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
+    std::copy(tgt40.begin(), tgt40.end(), text.begin() + 0x40);
+
+    auto pe = build_vm_pe64(text, {0});
+    auto img = karyo::PEImage::load_bytes(pe, name);
+    karyo::OverlayMap ov = img->base_overlay();
+    ov.add_region(0x140002FF0ULL, std::vector<uint8_t>(32, 0), karyo::MemoryMutability::Mutable);
+
+    karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+    karyo::ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.func_name = "atomic_arena_fn";
+    opts.num_args = 2;
+    opts.memory.arenas = {karyo::MemoryArenaSpec{"data_arena", 0x140003000ULL, 16, false}};
+    opts.memory.symbolic_store_invalidates_stack = sym_inv_stack;
+    opts.indirect.finite_domain = true;
+    opts.indirect.max_rounds = 1;
+    opts.post_opt.level = karyo::ConcolicOptLevel::None;
+
+    auto rep = ex.explore(ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("addrspace(1)"), std::string::npos) << name << ":\n" << ir;
+    EXPECT_NE(ir.find("data_arena"), std::string::npos) << name << ":\n" << ir;
+    EXPECT_EQ(rep.vm_exits, 0u) << name << ":\n" << ir;
+    EXPECT_GE(rep.jump_indirect_sites.size(), 1u) << name << ":\n" << ir;
+  };
+
+  // `xchg qword ptr [r9], rdx` (`atomicrmw xchg` in `addrspace(1)`) with stack invalidation disabled and enabled.
+  run_atomic_case({0x49, 0x87, 0x11}, /*sym_inv_stack=*/false, "xchg_arena_no_stk_inv.exe");
+  run_atomic_case({0x49, 0x87, 0x11}, /*sym_inv_stack=*/true, "xchg_arena_stk_inv.exe");
+
+  // `lock cmpxchg qword ptr [r9], rdx` (`cmpxchg` in `addrspace(1)`) with stack invalidation disabled.
+  run_atomic_case({0xF0, 0x49, 0x0F, 0xB1, 0x11}, /*sym_inv_stack=*/false, "cmpxchg_arena_no_stk_inv.exe");
+}
+
+TEST(ConcolicSoundnessTest, ResumePlan2DoesNotHijackSiblingSiteSharingInsnVa) {
+  karyo::Disassembler dis64(karyo::Arch::X86_64);
+  karyo::SleighEngine sleigh64(karyo::Arch::X86_64);
+
+  // Two paths share `jmp rdx` at 0x140001010: one deferred (`0x140001040`), one symbolic (`rdx`).
+  std::vector<uint8_t> text(0x100, 0xCC);
+  const std::vector<uint8_t> entry = {
+      0x48, 0x85, 0xC9, 0x74, 0x0B, 0x48, 0x8D, 0x15, 0x34, 0x00, 0x00, 0x00, 0xEB, 0x02,
+  };
+  std::copy(entry.begin(), entry.end(), text.begin());
+  text[0x10] = 0xFF;
+  text[0x11] = 0xE2;
+  const std::vector<uint8_t> b40 = {0xB8, 0x21, 0x00, 0x00, 0x00, 0xC3};
+  const std::vector<uint8_t> b60 = {0xB8, 0x2C, 0x00, 0x00, 0x00, 0xC3};
+  std::copy(b40.begin(), b40.end(), text.begin() + 0x40);
+  std::copy(b60.begin(), b60.end(), text.begin() + 0x60);
+
+  auto pe = build_vm_pe64(text, {0});
+  auto img = karyo::PEImage::load_bytes(pe, "plan2_sibling_hijack.exe");
+  karyo::OverlayMap ov = img->base_overlay();
+  karyo::ConcolicExplorer ex(*img, dis64, sleigh64);
+
+  karyo::ConcolicOptions opts;
+  opts.entry_va = 0x140001000ULL;
+  opts.func_name = "plan2_sibling_fn";
+  opts.num_args = 2;
+  opts.indirect.max_rounds = 0;
+  opts.post_opt.level = karyo::ConcolicOptLevel::None;
+  opts.call_boundary.defer_vas = {0x140001040ULL};
+
+  auto check_no_hijack = [&](const std::string& resume_ir) {
+    auto r1 = ex.explore(ov, opts);
+    ASSERT_EQ(r1.jump_indirect_sites.size(), 2u);
+    uint64_t def_sid = 0;
+    uint64_t sym_sid = 0;
+    std::string def_bn;
+    for (const auto& s : r1.jump_indirect_sites) {
+      ASSERT_EQ(s.insn_va, 0x140001010ULL);
+      if (s.target_kind == "deferred") {
+        def_sid = s.site_id;
+        def_bn = s.block_name;
+      } else if (s.target_kind == "symbolic") {
+        sym_sid = s.site_id;
+      }
+    }
+    ASSERT_NE(def_sid, 0u);
+    ASSERT_NE(sym_sid, 0u);
+    ASSERT_FALSE(def_bn.empty());
+
+    std::string ir = resume_ir;
+    auto replace_all = [&](const std::string& tok, const std::string& val) {
+      for (size_t pos = 0; (pos = ir.find(tok, pos)) != std::string::npos;) {
+        ir.replace(pos, tok.size(), val);
+      }
+    };
+    replace_all("__DEF_SID__", std::to_string(def_sid));
+    replace_all("__DEF_BN__", def_bn);
+
+    auto resume_lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, opts.entry_va);
+    ASSERT_NE(resume_lm, nullptr);
+    karyo::ConcolicResumeOptions ro;
+    ro.resume_module = std::shared_ptr<const karyo::LiftedModule>(std::move(resume_lm));
+    auto r2 = ex.resume(ov, r1.session, ro);
+    EXPECT_EQ(r2.vm_exits, 0u);
+    ASSERT_EQ(r2.jump_indirect_sites.size(), 2u);
+    bool saw_sym = false;
+    for (const auto& s : r2.jump_indirect_sites) {
+      if (s.site_id == sym_sid) {
+        EXPECT_EQ(s.target_kind, "symbolic");
+        saw_sym = true;
+      }
+    }
+    EXPECT_TRUE(saw_sym);
+  };
+
+  const std::string ji_name(karyo::intrinsics::kJumpIndirect);
+
+  // 1. Explicit ineligible `ji_site_id` (deferred site) must NOT fall through to hijack `sym_sid`.
+  check_no_hijack("declare void @" + ji_name +
+                  "(i64, i64, i64)\n"
+                  "define i64 @plan2_sibling_fn(i64 %rcx, i64 %rdx) {\n"
+                  "entry:\n"
+                  "  call void @" +
+                  ji_name +
+                  "(i64 5368713312, i64 5368713232, i64 __DEF_SID__), !karyo.site !0\n"
+                  "  unreachable\n"
+                  "}\n"
+                  "!0 = !{!\"__DEF_BN__\"}\n");
+
+  // 2. Explicit ineligible `!karyo.site` metadata (without `site_id`) must NOT fall through to hijack `sym_sid`.
+  check_no_hijack("declare void @" + ji_name +
+                  "(i64, i64)\n"
+                  "define i64 @plan2_sibling_fn(i64 %rcx, i64 %rdx) {\n"
+                  "entry:\n"
+                  "  call void @" +
+                  ji_name +
+                  "(i64 5368713312, i64 5368713232), !karyo.site !0\n"
+                  "  unreachable\n"
+                  "}\n"
+                  "!0 = !{!\"__DEF_BN__\"}\n");
+
+  // 3. Legacy 2-arg call without `site_id` or `!karyo.site` must fail closed when >1 open sites share `insn_va`.
+  check_no_hijack("declare void @" + ji_name +
+                  "(i64, i64)\n"
+                  "define i64 @plan2_sibling_fn(i64 %rcx, i64 %rdx) {\n"
+                  "entry:\n"
+                  "  call void @" +
+                  ji_name +
+                  "(i64 5368713312, i64 5368713232)\n"
+                  "  unreachable\n"
+                  "}\n");
 }

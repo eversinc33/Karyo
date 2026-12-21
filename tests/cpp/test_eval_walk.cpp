@@ -5790,3 +5790,1069 @@ TEST(EvalWalkTest, IndirectCallUnderSymbolicRspX64X86AndNonCallFailClosed) {
     EXPECT_EQ(rep.vm_exits, 0u);
   }
 }
+
+TEST(EvalWalkTest, StackPtrNonAffineAndOutOfArenaMaterialization) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA rdata_va = 0x140002000ULL;
+  constexpr uint64_t kCookie = 0x00002B992DDFA232ULL;
+
+  // Subtest A: MSVC /GS stack cookie `xor rax, rsp` with a concrete overlay cookie must materialize
+  // `rsp` via `StackBase + rel` rather than folding against the synthetic stack VA.
+  {
+    std::vector<uint8_t> code = {
+        0x48, 0x83, 0xEC, 0x28,  // sub rsp, 0x28
+        0x48, 0xBA,              // movabs rdx, 0x140002000
+    };
+    append_u64(code, rdata_va);
+    code.insert(code.end(), {
+                                0x48, 0x8B, 0x02,              // mov rax, [rdx]
+                                0x48, 0x31, 0xE0,              // xor rax, rsp
+                                0x48, 0x89, 0x44, 0x24, 0x10,  // mov [rsp+0x10], rax
+                                0x48, 0x8B, 0x44, 0x24, 0x10,  // mov rax, [rsp+0x10]
+                                0x48, 0x83, 0xC4, 0x28,        // add rsp, 0x28
+                                0xC3,                          // ret
+                            });
+    std::vector<uint8_t> rdata;
+    append_u64(rdata, kCookie);
+    WalkHarness h(build_pe64(code, rdata));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    EXPECT_FALSE(walk.graph().constant_of(entry.term.return_value).has_value());
+
+    EvalLiftResult lifted = lift_eval_walk(walk, "gs_cookie_no_fake_fold", /*attach_site_bundles=*/false);
+    std::string verr;
+    EXPECT_TRUE(lifted.module->verify(&verr)) << verr;
+    const std::string ir_txt = lifted.module->to_ir_string();
+    EXPECT_NE(ir_txt.find("karyo_cstack"), std::string::npos) << ir_txt;
+    const uint64_t fake_folded = kCookie ^ (opts.stack_top - 0x28);
+    EXPECT_EQ(ir_txt.find(std::to_string(fake_folded)), std::string::npos) << ir_txt;
+    EXPECT_EQ(ir_txt.find(std::to_string(opts.stack_top - 0x28)), std::string::npos) << ir_txt;
+  }
+
+  // Subtest B1: `and rsp, -32` clears bit 4 (above Align(16)) and must materialize symbolically.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x89, 0xE5,        // mov rbp, rsp
+        0x48, 0x83, 0xE4, 0xE0,  // and rsp, -32
+        0x48, 0x89, 0xE0,        // mov rax, rsp
+        0x48, 0x89, 0xEC,        // mov rsp, rbp
+        0xC3,                    // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    EXPECT_FALSE(walk.graph().constant_of(entry.term.return_value).has_value());
+    EvalLiftResult lifted = lift_eval_walk(walk, "and_rsp_neg32", /*attach_site_bundles=*/false);
+    std::string verr;
+    EXPECT_TRUE(lifted.module->verify(&verr)) << verr;
+    const std::string ir_txt = lifted.module->to_ir_string();
+    EXPECT_NE(ir_txt.find("karyo_cstack"), std::string::npos) << ir_txt;
+    EXPECT_NE(ir_txt.find("and i64"), std::string::npos) << ir_txt;
+    EXPECT_NE(ir_txt.find("-32"), std::string::npos) << ir_txt;
+  }
+
+  // Subtest B2: `and rax, -16` followed by `rsp - rax` is strictly Align(16)-invariant and folds to 8.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x83, 0xEC, 0x08,  // sub rsp, 8  (rsp % 16 == 8)
+        0x48, 0x89, 0xE5,        // mov rbp, rsp
+        0x48, 0x89, 0xE0,        // mov rax, rsp
+        0x48, 0x83, 0xE0, 0xF0,  // and rax, -16
+        0x48, 0x29, 0xC5,        // sub rbp, rax
+        0x48, 0x89, 0xE8,        // mov rax, rbp
+        0x48, 0x83, 0xC4, 0x08,  // add rsp, 8
+        0xC3,                    // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    EXPECT_EQ(walk.graph().constant_of(entry.term.return_value), 8ULL);
+  }
+
+  // Subtest C: Out-of-arena `lea rax, [rsp + 0x100000]` and `0 - rsp` must materialize symbolically.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x8D, 0x84, 0x24, 0x00, 0x00, 0x10, 0x00,  // lea rax, [rsp + 0x100000]
+        0xC3,                                            // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    EXPECT_FALSE(walk.graph().constant_of(entry.term.return_value).has_value());
+  }
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x31, 0xC0,  // xor rax, rax
+        0x48, 0x29, 0xE0,  // sub rax, rsp
+        0xC3,              // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    EXPECT_FALSE(walk.graph().constant_of(entry.term.return_value).has_value());
+  }
+
+  // Subtest D: Intra-frame unsigned stack-ptr comparison folds concretely, whereas signed
+  // comparison (`setl`) must materialize via `StackBase` (runtime alloca sign is unknown).
+  {
+    const std::vector<uint8_t> code_u = {
+        0x48, 0x8D, 0x44, 0x24, 0xF0,  // lea rax, [rsp - 0x10]
+        0x48, 0x39, 0xE0,              // cmp rax, rsp
+        0x0F, 0x92, 0xC0,              // setb al (unsigned <)
+        0x0F, 0xB6, 0xC0,              // movzx eax, al
+        0xC3,                          // ret
+    };
+    WalkHarness h(build_pe64(code_u, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    EXPECT_EQ(walk.graph().constant_of(entry.term.return_value), 1ULL);
+  }
+  {
+    const std::vector<uint8_t> code_s = {
+        0x48, 0x8D, 0x44, 0x24, 0xF0,  // lea rax, [rsp - 0x10]
+        0x48, 0x39, 0xE0,              // cmp rax, rsp
+        0x0F, 0x9C, 0xC0,              // setl al (signed <)
+        0x0F, 0xB6, 0xC0,              // movzx eax, al
+        0xC3,                          // ret
+    };
+    WalkHarness h(build_pe64(code_s, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    EXPECT_FALSE(walk.graph().constant_of(entry.term.return_value).has_value());
+  }
+
+  // Subtest E: `mov rcx, rsp; int 0x29` (`FastFail`) must materialize `fastfail_code` via `StackBase`.
+  {
+    const std::vector<uint8_t> code_ff = {
+        0x48, 0x89, 0xE1,  // mov rcx, rsp
+        0xCD, 0x29,        // int 0x29
+    };
+    WalkHarness h(build_pe64(code_ff, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::FastFail);
+    EXPECT_FALSE(walk.graph().constant_of(entry.term.fastfail_code).has_value());
+  }
+}
+
+TEST(EvalWalkTest, PartialOverwriteAndReadOnConcreteStackPtr) {
+  constexpr VA base = 0x140001000ULL;
+
+  // Subtest A: Symbolic partial GPR overwrite `mov rax, rsp; mov al, cl; ret` must materialize
+  // `rax` via `StackBase + rel` rather than stitching synthetic upper bytes.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x89, 0xE0,  // mov rax, rsp
+        0x88, 0xC8,        // mov al, cl
+        0xC3,              // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    EXPECT_FALSE(walk.graph().constant_of(entry.term.return_value).has_value());
+    EvalLiftResult lifted = lift_eval_walk(walk, "partial_gpr_sym_write", /*attach_site_bundles=*/false);
+    std::string verr;
+    EXPECT_TRUE(lifted.module->verify(&verr)) << verr;
+    const std::string ir_txt = lifted.module->to_ir_string();
+    EXPECT_NE(ir_txt.find("karyo_cstack"), std::string::npos) << ir_txt;
+    EXPECT_EQ(ir_txt.find(std::to_string(opts.stack_top & ~0xFFULL)), std::string::npos) << ir_txt;
+    EXPECT_EQ(ir_txt.find(std::to_string(opts.stack_top >> 8)), std::string::npos) << ir_txt;
+  }
+
+  // Subtest B: Concrete partial GPR overwrite `mov rax, rsp; mov al, 0; ret` clobbers bits [7:4]
+  // (above Align(16)) and must materialize rather than folding to `stack_top & ~0xFF`.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x89, 0xE0,  // mov rax, rsp
+        0xB0, 0x00,        // mov al, 0
+        0xC3,              // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    EXPECT_FALSE(walk.graph().constant_of(entry.term.return_value).has_value());
+    EvalLiftResult lifted = lift_eval_walk(walk, "partial_gpr_const_write", /*attach_site_bundles=*/false);
+    std::string verr;
+    EXPECT_TRUE(lifted.module->verify(&verr)) << verr;
+    const std::string ir_txt = lifted.module->to_ir_string();
+    EXPECT_NE(ir_txt.find("karyo_cstack"), std::string::npos) << ir_txt;
+    EXPECT_EQ(ir_txt.find(std::to_string(opts.stack_top & ~0xFFULL)), std::string::npos) << ir_txt;
+  }
+
+  // Subtest C: Partial memory overwrite on spilled concrete stack pointer materializes upper bytes.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x89, 0x64, 0x24, 0xF0,  // mov [rsp-0x10], rsp
+        0x88, 0x4C, 0x24, 0xF0,        // mov byte ptr [rsp-0x10], cl
+        0x48, 0x8B, 0x44, 0x24, 0xF0,  // mov rax, [rsp-0x10]
+        0xC3,                          // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    EXPECT_FALSE(walk.graph().constant_of(entry.term.return_value).has_value());
+    EXPECT_TRUE(entry.exit_sym_stack_ptr_spilled);
+    EvalLiftResult lifted = lift_eval_walk(walk, "partial_mem_stk_write", /*attach_site_bundles=*/false);
+    std::string verr;
+    EXPECT_TRUE(lifted.module->verify(&verr)) << verr;
+    const std::string ir_txt = lifted.module->to_ir_string();
+    EXPECT_NE(ir_txt.find("karyo_cstack"), std::string::npos) << ir_txt;
+    EXPECT_EQ(ir_txt.find(std::to_string(opts.stack_top & ~0xFFULL)), std::string::npos) << ir_txt;
+    EXPECT_EQ(ir_txt.find(std::to_string(opts.stack_top >> 8)), std::string::npos) << ir_txt;
+  }
+
+  // Subtest D: `setz al` with `fork_on_setcc = true` over a concrete stack ptr in `rax` must not
+  // leak synthetic upper bytes on either fork arm.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x89, 0xE0,  // mov rax, rsp
+        0x85, 0xC9,        // test ecx, ecx
+        0x0F, 0x94, 0xC0,  // setz al
+        0xC3,              // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.fresh_stack = true;
+    opts.fork_policy.fork_on_setcc = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    int ret_nodes = 0;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead || n.term.kind != WalkTerminator::Kind::Return) continue;
+      ++ret_nodes;
+      EXPECT_FALSE(walk.graph().constant_of(n.term.return_value).has_value());
+    }
+    EXPECT_EQ(ret_nodes, 2);
+    EvalLiftResult lifted = lift_eval_walk(walk, "setcc_partial_stk_ptr", /*attach_site_bundles=*/false);
+    std::string verr;
+    EXPECT_TRUE(lifted.module->verify(&verr)) << verr;
+    const std::string ir_txt = lifted.module->to_ir_string();
+    EXPECT_NE(ir_txt.find("karyo_cstack"), std::string::npos) << ir_txt;
+    EXPECT_EQ(ir_txt.find(std::to_string(opts.stack_top & ~0xFFULL)), std::string::npos) << ir_txt;
+  }
+
+  // Subtest E: Partial sub-register read `mov eax, esp; ret` must materialize low 32 bits symbolically.
+  {
+    const std::vector<uint8_t> code = {
+        0x89, 0xE0,  // mov eax, esp
+        0xC3,        // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+    ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+    EXPECT_FALSE(walk.graph().constant_of(entry.term.return_value).has_value());
+  }
+
+  // Subtest F: Concrete stack pointer straddling a Constant/Mutable boundary partially clobbered
+  // by `VirtualProtect` (`clobber_constant_memory = true`) must materialize surviving upper bytes.
+  {
+    constexpr VA straddle_va = 0x140002FFCULL;
+    constexpr VA data_va = 0x140003000ULL;
+    std::vector<uint8_t> text = {
+        0x48, 0x83, 0xEC, 0x28,  // +0x00: sub rsp, 0x28
+        0x48, 0xBA,              // +0x04: movabs rdx, 0x140002FFC
+    };
+    append_u64(text, straddle_va);
+    text.insert(text.end(), {
+                                0x48, 0x89, 0x22,              // +0x0E: mov [rdx], rsp
+                                0xE8, 0xEA, 0x00, 0x00, 0x00,  // +0x11: call 0x140001100 (VirtualProtect)
+                                0x48, 0xBA,                    // +0x16: movabs rdx, 0x140003000
+                            });
+    append_u64(text, data_va);
+    text.insert(text.end(), {
+                                0x8B, 0x02,              // mov eax, dword ptr [rdx]
+                                0x48, 0x83, 0xC4, 0x28,  // add rsp, 0x28
+                                0xC3,                    // ret
+                            });
+    text.resize(0x200, 0xCC);
+    WalkHarness h(build_pe64(text, {}, std::vector<uint8_t>(0x40, 0)));
+    h.ov.add_region(0x140002FF0ULL, std::vector<uint8_t>(0x10, 0), MemoryMutability::Constant, "adj_const");
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.fresh_stack = true;
+    opts.call_boundary.entry_end_va = base + 0x40;
+    opts.call_boundary.external_ranges = {{base + 0x100, base + 0x200}};
+    CallEffect vp;
+    vp.symbol_name = "VirtualProtect";
+    vp.arity = 4;
+    vp.clobber_writable_image = false;
+    opts.call_boundary.callee_effects[base + 0x100] = vp;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    int ret_nodes = 0;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead || n.term.kind != WalkTerminator::Kind::Return) continue;
+      ++ret_nodes;
+      EXPECT_FALSE(walk.graph().constant_of(n.term.return_value).has_value());
+    }
+    EXPECT_EQ(ret_nodes, 1);
+  }
+}
+
+TEST(EvalWalkTest, TwoValStackStoreAlign32DoesNotSubstituteStackBase) {
+  constexpr VA base = 0x140001000ULL;
+  // Store 0x11223344 at [rsp - 0x48]; compute rdx = ((rsp - 0x28) - ((ecx & 1) << 5)) & -32;
+  // store 0x99 to [rdx]; reload [rsp - 0x48].
+  // Because `and rdx, -32` depends on bit 4 of `%karyo_cstack`, `expand_addr_for_two_val` must NOT
+  // substitute synthetic `stack_base` or emit a 2-val MidBlockFork, and `[rsp - 0x48]` (hit when
+  // `%karyo_cstack % 32 == 16`) must be invalidated rather than folded to 0x11223344.
+  const std::vector<uint8_t> code = {
+      0xC7, 0x44, 0x24, 0xB8, 0x44, 0x33, 0x22, 0x11,  // mov dword ptr [rsp-0x48], 0x11223344
+      0x89, 0xC8,                                      // mov eax, ecx
+      0x83, 0xE0, 0x01,                                // and eax, 1
+      0xC1, 0xE0, 0x05,                                // shl eax, 5
+      0x48, 0x8D, 0x54, 0x24, 0xD8,                    // lea rdx, [rsp-0x28]
+      0x48, 0x29, 0xC2,                                // sub rdx, rax
+      0x48, 0x83, 0xE2, 0xE0,                          // and rdx, -32
+      0xC7, 0x02, 0x99, 0x00, 0x00, 0x00,              // mov dword ptr [rdx], 0x99
+      0x8B, 0x44, 0x24, 0xB8,                          // mov eax, dword ptr [rsp-0x48]
+      0xC3,                                            // ret
+  };
+  WalkHarness h(build_pe64(code, {}));
+  ConcolicOptions opts;
+  opts.entry_va = base;
+  opts.num_args = 1;
+  opts.fresh_stack = true;
+  opts.indirect.finite_domain = true;
+  opts.memory.symbolic_store_invalidates_stack = true;
+  EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+  EvalWalk walk(env);
+  walk.run();
+
+  EXPECT_EQ(walk.nodes_emitted(), 1u);
+  const WalkNode& entry = walk.nodes()[walk.entry_node_id()];
+  ASSERT_EQ(entry.term.kind, WalkTerminator::Kind::Return);
+  EXPECT_FALSE(walk.graph().constant_of(entry.term.return_value).has_value());
+}
+
+TEST(EvalWalkTest, ClobberWritableImageInvalidatesUntouchedDataUnderDefaultOptions) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA data_va = 0x140003000ULL;
+  constexpr uint64_t kDataVal = 0xCAFEBABE12345678ULL;
+  std::vector<uint8_t> data;
+  append_u64(data, kDataVal);
+
+  // Subtest A: External call with `clobber_writable_image = true` invalidates untouched `.data`
+  // even when default `symbolic_store_invalidates_writable == false`.
+  {
+    std::vector<uint8_t> text = {
+        0x48, 0x83, 0xEC, 0x28,        // sub rsp, 0x28
+        0xE8, 0xF7, 0x00, 0x00, 0x00,  // call 0x140001100
+        0x48, 0xBA,                    // movabs rdx, 0x140003000
+    };
+    append_u64(text, data_va);
+    text.insert(text.end(), {
+                                0x48, 0x8B, 0x02,        // mov rax, [rdx]
+                                0x48, 0x83, 0xC4, 0x28,  // add rsp, 0x28
+                                0xC3,                    // ret
+                            });
+    text.resize(0x200, 0xCC);
+    WalkHarness h(build_pe64(text, {}, data));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.memory.writable_image_unknown = false;
+    opts.memory.symbolic_store_invalidates_writable = false;
+    opts.call_boundary.entry_end_va = base + 0x40;
+    opts.call_boundary.external_ranges = {{base + 0x100, base + 0x200}};
+    CallEffect ce;
+    ce.symbol_name = "mutates_globals";
+    ce.arity = 0;
+    ce.clobber_writable_image = true;
+    opts.call_boundary.callee_effects[base + 0x100] = ce;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    int ret_nodes = 0;
+    bool saw_data_load = false;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      for (const auto& eff : n.effects) {
+        if (eff.kind == EvalEffect::Kind::Load && walk.graph().constant_of(eff.addr) == data_va) {
+          saw_data_load = true;
+        }
+      }
+      if (n.term.kind == WalkTerminator::Kind::Return) {
+        ++ret_nodes;
+        EXPECT_FALSE(walk.graph().constant_of(n.term.return_value).has_value());
+      }
+    }
+    EXPECT_EQ(ret_nodes, 1);
+    EXPECT_TRUE(saw_data_load);
+  }
+
+  // Subtest B: `syscall` (`SysInsn`) invalidates untouched `.data` under default options.
+  {
+    std::vector<uint8_t> code = {
+        0x0F, 0x05,  // syscall
+        0x48, 0xBA,  // movabs rdx, 0x140003000
+    };
+    append_u64(code, data_va);
+    code.insert(code.end(), {0x48, 0x8B, 0x02, 0xC3});  // mov rax, [rdx]; ret
+    WalkHarness h(build_pe64(code, {}, data));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.memory.writable_image_unknown = false;
+    opts.memory.symbolic_store_invalidates_writable = false;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    int ret_nodes = 0;
+    bool saw_sys = false;
+    bool saw_load_after_sys = false;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      for (const auto& eff : n.effects) {
+        if (eff.kind == EvalEffect::Kind::SysInsn ||
+            (eff.kind == EvalEffect::Kind::OpaqueUserop && eff.userop_name == "syscall")) {
+          saw_sys = true;
+        }
+        if (eff.kind == EvalEffect::Kind::Load && walk.graph().constant_of(eff.addr) == data_va) {
+          saw_load_after_sys = true;
+        }
+      }
+      if (n.term.kind == WalkTerminator::Kind::Return) {
+        ++ret_nodes;
+        EXPECT_FALSE(walk.graph().constant_of(n.term.return_value).has_value());
+      }
+    }
+    EXPECT_EQ(ret_nodes, 1);
+    EXPECT_TRUE(saw_sys);
+    EXPECT_TRUE(saw_load_after_sys);
+  }
+}
+
+TEST(EvalWalkTest, ClobberConstantMemoryInvalidatesRdataLoadsAndLuts) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA rdata_va = 0x140002000ULL;
+  constexpr VA rdata_lut_va = 0x140002020ULL;
+  constexpr uint64_t kRdataVal = 0x1122334455667788ULL;
+
+  std::vector<uint8_t> rdata(0x40, 0);
+  std::memcpy(rdata.data(), &kRdataVal, 8);
+  for (uint8_t i = 0; i < 16; ++i) {
+    rdata[0x20 + i] = static_cast<uint8_t>(0xA0 + i);
+  }
+
+  // Subtest A: `WriteProcessMemory` invalidates subsequent concrete `.rdata` loads.
+  {
+    std::vector<uint8_t> text = {
+        0x48, 0x83, 0xEC, 0x28,        // sub rsp, 0x28
+        0xE8, 0xF7, 0x00, 0x00, 0x00,  // call 0x140001100
+        0x48, 0xBA,                    // movabs rdx, 0x140002000
+    };
+    append_u64(text, rdata_va);
+    text.insert(text.end(), {0x48, 0x8B, 0x02, 0x48, 0x83, 0xC4, 0x28, 0xC3});
+    text.resize(0x200, 0xCC);
+    WalkHarness h(build_pe64(text, rdata));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+    opts.call_boundary.entry_end_va = base + 0x40;
+    opts.call_boundary.external_ranges = {{base + 0x100, base + 0x200}};
+    CallEffect ce;
+    ce.symbol_name = "WriteProcessMemory";
+    ce.arity = 5;
+    opts.call_boundary.callee_effects[base + 0x100] = ce;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    int ret_nodes = 0;
+    bool saw_rdata_load = false;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      for (const auto& eff : n.effects) {
+        if (eff.kind == EvalEffect::Kind::Load && walk.graph().constant_of(eff.addr) == rdata_va) {
+          saw_rdata_load = true;
+        }
+      }
+      if (n.term.kind == WalkTerminator::Kind::Return) {
+        ++ret_nodes;
+        EXPECT_FALSE(walk.graph().constant_of(n.term.return_value).has_value());
+      }
+    }
+    EXPECT_EQ(ret_nodes, 1);
+    EXPECT_TRUE(saw_rdata_load);
+  }
+
+  // Subtest B: Explicit `clobber_constant_memory = true` disables `kImageLoad` on post-call
+  // symbolic `.rdata` LUT loads, whereas `clobber_constant_memory = false` keeps `kImageLoad`.
+  {
+    std::vector<uint8_t> text = {
+        0x48, 0x83, 0xEC, 0x28,        // sub rsp, 0x28
+        0x49, 0x89, 0xCC,              // mov r12, rcx
+        0x49, 0x83, 0xE4, 0x0F,        // and r12, 0x0F
+        0xE8, 0xF0, 0x00, 0x00, 0x00,  // call 0x140001100
+        0x48, 0xBA,                    // movabs rdx, 0x140002020
+    };
+    append_u64(text, rdata_lut_va);
+    text.insert(text.end(), {
+                                0x42, 0x0F, 0xB6, 0x04, 0x22,  // movzx eax, byte ptr [rdx + r12]
+                                0x48, 0x83, 0xC4, 0x28,        // add rsp, 0x28
+                                0xC3,                          // ret
+                            });
+    text.resize(0x200, 0xCC);
+    WalkHarness h(build_pe64(text, rdata));
+
+    // Clobbering call: must emit ordered `EvalEffect::Load` (no `kImageLoad`).
+    {
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      opts.num_args = 1;
+      opts.indirect.finite_domain = true;
+      opts.indirect.image_loads_in_walk = true;
+      opts.call_boundary.entry_end_va = base + 0x40;
+      opts.call_boundary.external_ranges = {{base + 0x100, base + 0x200}};
+      CallEffect ce;
+      ce.symbol_name = "custom_smc";
+      ce.arity = 1;
+      ce.clobber_constant_memory = true;
+      opts.call_boundary.callee_effects[base + 0x100] = ce;
+
+      EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+      EvalWalk walk(env);
+      walk.run();
+
+      bool saw_lut_load = false;
+      for (const auto& n : walk.nodes()) {
+        if (n.dead) continue;
+        for (const auto& eff : n.effects) {
+          if (eff.kind == EvalEffect::Kind::Load && eff.size == 1) saw_lut_load = true;
+        }
+        if (n.term.kind == WalkTerminator::Kind::Return) {
+          EXPECT_FALSE(walk.facts().values(walk.expand_for_facts(n.term.return_value), 16).has_value());
+        }
+      }
+      EXPECT_TRUE(saw_lut_load);
+    }
+
+    // Non-clobbering call: keeps `kImageLoad` and finite domain `{0xA0..0xAF}`.
+    {
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      opts.num_args = 1;
+      opts.indirect.finite_domain = true;
+      opts.indirect.image_loads_in_walk = true;
+      opts.call_boundary.entry_end_va = base + 0x40;
+      opts.call_boundary.external_ranges = {{base + 0x100, base + 0x200}};
+      CallEffect ce;
+      ce.symbol_name = "safe_helper";
+      ce.arity = 1;
+      ce.clobber_constant_memory = false;
+      opts.call_boundary.callee_effects[base + 0x100] = ce;
+
+      EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+      EvalWalk walk(env);
+      walk.run();
+
+      bool saw_lut_load = false;
+      bool saw_lut_domain = false;
+      for (const auto& n : walk.nodes()) {
+        if (n.dead) continue;
+        for (const auto& eff : n.effects) {
+          if (eff.kind == EvalEffect::Kind::Load && eff.size == 1) saw_lut_load = true;
+        }
+        if (n.term.kind == WalkTerminator::Kind::Return) {
+          auto vals = walk.facts().values(walk.expand_for_facts(n.term.return_value), 16);
+          ASSERT_TRUE(vals.has_value());
+          EXPECT_EQ(vals->size(), 16u);
+          saw_lut_domain = true;
+        }
+      }
+      EXPECT_FALSE(saw_lut_load);
+      EXPECT_TRUE(saw_lut_domain);
+    }
+  }
+
+  // Subtest C: Diamond join propagates `constant_memory_invalidated` when only one arm calls
+  // `VirtualProtect`, so post-join `.rdata` load must not fold.
+  {
+    std::vector<uint8_t> text = {
+        0x48, 0x83, 0xEC, 0x28,              // +0x00: sub rsp, 0x28
+        0x85, 0xC9,                          // +0x04: test ecx, ecx
+        0x0F, 0x84, 0x05, 0x00, 0x00, 0x00,  // +0x06: jz +0x05 (va_join @ +0x11)
+        0xE8, 0xEF, 0x00, 0x00, 0x00,        // +0x0C: call 0x140001100
+        0x48, 0xBA,                          // +0x11: movabs rdx, 0x140002000
+    };
+    append_u64(text, rdata_va);
+    text.insert(text.end(), {0x48, 0x8B, 0x02, 0x48, 0x83, 0xC4, 0x28, 0xC3});
+    text.resize(0x200, 0xCC);
+    WalkHarness h(build_pe64(text, rdata));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.call_boundary.entry_end_va = base + 0x40;
+    opts.call_boundary.external_ranges = {{base + 0x100, base + 0x200}};
+    CallEffect vp;
+    vp.symbol_name = "VirtualProtect";
+    vp.arity = 4;
+    opts.call_boundary.callee_effects[base + 0x100] = vp;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    const VA va_join = base + 0x11;
+    const WalkNode* join_node = nullptr;
+    for (const auto& n : walk.nodes()) {
+      if (!n.dead && n.key.is_block_entry() && n.addr == va_join) join_node = &n;
+    }
+    ASSERT_NE(join_node, nullptr);
+    EXPECT_TRUE(join_node->entry_meta.constant_memory_invalidated);
+    ASSERT_EQ(join_node->term.kind, WalkTerminator::Kind::Return);
+    EXPECT_FALSE(walk.graph().constant_of(join_node->term.return_value).has_value());
+    bool saw_rdata_load = false;
+    for (const auto& eff : join_node->effects) {
+      if (eff.kind == EvalEffect::Kind::Load && walk.graph().constant_of(eff.addr) == rdata_va) {
+        saw_rdata_load = true;
+      }
+    }
+    EXPECT_TRUE(saw_rdata_load);
+  }
+
+  // Subtest D: `syscall` (`SysInsn`) invalidates subsequent concrete `.rdata` loads.
+  {
+    std::vector<uint8_t> code = {
+        0x0F, 0x05,  // syscall
+        0x48, 0xBA,  // movabs rdx, 0x140002000
+    };
+    append_u64(code, rdata_va);
+    code.insert(code.end(), {0x48, 0x8B, 0x02, 0xC3});
+    WalkHarness h(build_pe64(code, rdata));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 0;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+
+    int ret_nodes = 0;
+    bool saw_sys = false;
+    bool saw_load_after_sys = false;
+    for (const auto& n : walk.nodes()) {
+      if (n.dead) continue;
+      for (const auto& eff : n.effects) {
+        if (eff.kind == EvalEffect::Kind::SysInsn ||
+            (eff.kind == EvalEffect::Kind::OpaqueUserop && eff.userop_name == "syscall")) {
+          saw_sys = true;
+        }
+        if (eff.kind == EvalEffect::Kind::Load && walk.graph().constant_of(eff.addr) == rdata_va) {
+          saw_load_after_sys = true;
+        }
+      }
+      if (n.term.kind == WalkTerminator::Kind::Return) {
+        ++ret_nodes;
+        EXPECT_FALSE(walk.graph().constant_of(n.term.return_value).has_value());
+      }
+    }
+    EXPECT_EQ(ret_nodes, 1);
+    EXPECT_TRUE(saw_sys);
+    EXPECT_TRUE(saw_load_after_sys);
+  }
+}
+
+TEST(EvalWalkTest, CallerStackBaseIsolationAndTwoValFork) {
+  constexpr VA base = 0x140001000ULL;
+
+  // Subtest A: Caller-stack address arithmetic (`[rsp+0x28] + rcx`) must anchor to
+  // `llvm.addressofreturnaddress()` (`karyo_caller_stack_base`), never OOB `%karyo_cstack`.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x8D, 0x44, 0x24, 0x28,  // lea rax, [rsp+0x28]
+        0x48, 0x01, 0xC8,              // add rax, rcx
+        0xC3,                          // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    auto lifted = lift_eval_walk(walk, "caller_stack_ptr_arith");
+    ASSERT_NE(lifted.module, nullptr);
+    std::string err;
+    ASSERT_TRUE(lifted.module->verify(&err)) << err << "\n" << lifted.module->to_ir_string();
+    const std::string ir = lifted.module->to_ir_string();
+    EXPECT_NE(ir.find("llvm.addressofreturnaddress"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("karyo_cstack_base"), std::string::npos) << ir;
+  }
+
+  // Subtest B: Caller-stack pointer (`[rsp+0x28]`) must NOT fold low-4-bit alignment masks
+  // because `addressofreturnaddress()` is not 16-byte aligned.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x8D, 0x44, 0x24, 0x28,  // lea rax, [rsp+0x28]
+        0x48, 0x83, 0xE0, 0x0F,        // and rax, 0x0F
+        0xC3,                          // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    bool saw_ret = false;
+    for (const WalkNode& n : walk.nodes()) {
+      if (n.term.kind == WalkTerminator::Kind::Return) {
+        saw_ret = true;
+        EXPECT_FALSE(walk.graph().constant_of(n.term.return_value).has_value());
+      }
+    }
+    EXPECT_TRUE(saw_ret);
+    auto lifted = lift_eval_walk(walk, "caller_stack_align_nofold");
+    ASSERT_NE(lifted.module, nullptr);
+    std::string err;
+    ASSERT_TRUE(lifted.module->verify(&err)) << err << "\n" << lifted.module->to_ir_string();
+    EXPECT_NE(lifted.module->to_ir_string().find("llvm.addressofreturnaddress"), std::string::npos);
+  }
+
+  // Subtest C: Two-value load fork between two caller-stack slots (`[rsp+0x28]` vs `[rsp+0x30]`)
+  // must emit its branch condition against `karyo_caller_stack_base`, never a raw synthetic stack VA.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0xC7, 0x44, 0x24, 0x28, 0x11, 0x11, 0x00, 0x00,  // mov qword ptr [rsp+0x28], 0x1111
+        0x48, 0xC7, 0x44, 0x24, 0x30, 0x22, 0x22, 0x00, 0x00,  // mov qword ptr [rsp+0x30], 0x2222
+        0x4C, 0x8D, 0x44, 0x24, 0x28,                          // lea r8, [rsp+0x28]
+        0x4C, 0x8D, 0x4C, 0x24, 0x30,                          // lea r9, [rsp+0x30]
+        0x48, 0x85, 0xC9,                                      // test rcx, rcx
+        0x4D, 0x0F, 0x45, 0xC1,                                // cmovne r8, r9
+        0x49, 0x8B, 0x00,                                      // mov rax, [r8]
+        0xC3,                                                  // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.fresh_stack = true;
+    opts.fork_policy.fork_two_val_loads = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    auto lifted = lift_eval_walk(walk, "caller_stack_two_val_fork");
+    ASSERT_NE(lifted.module, nullptr);
+    std::string err;
+    ASSERT_TRUE(lifted.module->verify(&err)) << err << "\n" << lifted.module->to_ir_string();
+    const std::string ir = lifted.module->to_ir_string();
+    const std::string synth_arg5 = std::to_string(opts.stack_top + 0x28ULL);
+    const std::string synth_arg6 = std::to_string(opts.stack_top + 0x30ULL);
+    EXPECT_EQ(ir.find(synth_arg5), std::string::npos) << ir;
+    EXPECT_EQ(ir.find(synth_arg6), std::string::npos) << ir;
+    EXPECT_NE(ir.find("4369"), std::string::npos) << ir;  // 0x1111
+    EXPECT_NE(ir.find("8738"), std::string::npos) << ir;  // 0x2222
+    EXPECT_NE(ir.find("llvm.addressofreturnaddress"), std::string::npos) << ir;
+  }
+
+  // Subtest D: Cross-base sum `local + caller` (`(&local) + (&arg5) - (stack_top + 0x28)`)
+  // selected against another local slot must NOT substitute both bases in `expand_addr_with_align16_sb`
+  // (must neither fork a bogus 2-value store nor narrow stack invalidation to `[rsp-8]`).
+  {
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.fresh_stack = true;
+    opts.indirect.finite_domain = true;
+    opts.indirect.max_rounds = 4;
+    const uint64_t sub_const = opts.stack_top + 0x28ULL;
+    std::vector<uint8_t> code = {
+        0x48, 0xC7, 0x44, 0x24, 0xE0, 0xAA, 0x00, 0x00, 0x00,  // mov qword ptr [rsp-0x20], 0xAA
+        0x48, 0x8D, 0x44, 0x24, 0xF8,                          // lea rax, [rsp-8]
+        0x48, 0x8D, 0x54, 0x24, 0x28,                          // lea rdx, [rsp+0x28]
+        0x48, 0x01, 0xD0,                                      // add rax, rdx
+        0x49, 0xBA,                                            // movabs r10, stack_top + 0x28
+    };
+    append_u64(code, sub_const);
+    code.insert(code.end(), {
+                                0x4C, 0x29, 0xD0,                    // sub rax, r10
+                                0x48, 0x8D, 0x5C, 0x24, 0xF0,        // lea rbx, [rsp-0x10]
+                                0x48, 0x85, 0xC9,                    // test rcx, rcx
+                                0x48, 0x0F, 0x45, 0xC3,              // cmovne rax, rbx
+                                0xC7, 0x00, 0x63, 0x00, 0x00, 0x00,  // mov dword ptr [rax], 99
+                                0x48, 0x8B, 0x44, 0x24, 0xE0,        // mov rax, [rsp-0x20]
+                                0xC3,                                // ret
+                            });
+    WalkHarness h(build_pe64(code, {}));
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    int ret_nodes = 0;
+    for (const WalkNode& n : walk.nodes()) {
+      if (n.dead) continue;
+      // Must NOT split into a bogus two-value store fork (single straight-line node).
+      EXPECT_NE(n.term.kind, WalkTerminator::Kind::CondBranch);
+      if (n.term.kind == WalkTerminator::Kind::Return) {
+        ++ret_nodes;
+        // `[rsp-0x20]` must be conservatively invalidated (NOT folded to stale 0xAA).
+        EXPECT_FALSE(walk.graph().constant_of(n.term.return_value).has_value());
+      }
+    }
+    EXPECT_EQ(ret_nodes, 1);
+  }
+}
+
+TEST(EvalWalkTest, OpaqueInsnReturnSlotGuards) {
+  constexpr VA base = 0x140001000ULL;
+
+  // Subtest A: `stmxcsr [rsp]` (`writes_mem == true`) can overwrite `[stack_top]`, so `ret`
+  // must NOT silently reuse the entry `sentinel_va`.
+  {
+    const std::vector<uint8_t> code = {
+        0x0F, 0xAE, 0x1C, 0x24,  // stmxcsr [rsp]
+        0xC3,                    // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    bool saw_ret = false;
+    bool saw_open = false;
+    for (const WalkNode& n : walk.nodes()) {
+      if (n.term.kind == WalkTerminator::Kind::Return) saw_ret = true;
+      if (n.term.kind == WalkTerminator::Kind::OpenIndirect) saw_open = true;
+    }
+    EXPECT_FALSE(saw_ret);
+    EXPECT_TRUE(saw_open);
+  }
+
+  // Subtest B: `mov rsi, rsp; syscall; ret` passes a stack pointer in a non-SP register, so
+  // `[stack_top]` must NOT be exempted from invalidation.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x89, 0xE6,  // mov rsi, rsp
+        0x0F, 0x05,        // syscall
+        0xC3,              // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    bool saw_ret = false;
+    bool saw_open = false;
+    for (const WalkNode& n : walk.nodes()) {
+      if (n.term.kind == WalkTerminator::Kind::Return) saw_ret = true;
+      if (n.term.kind == WalkTerminator::Kind::OpenIndirect) saw_open = true;
+    }
+    EXPECT_FALSE(saw_ret);
+    EXPECT_TRUE(saw_open);
+  }
+
+  // Subtest C: If `[stack_top]` holds a concrete stack pointer when an opaque instruction runs,
+  // clearing `mem_stack_ptr` must also invalidate `[stack_top]` rather than leaking raw synthetic VA bytes.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x8D, 0x44, 0x24, 0xF8,  // lea rax, [rsp-8]
+        0x48, 0x89, 0x04, 0x24,        // mov [rsp], rax
+        0x0F, 0x05,                    // syscall
+        0x48, 0x8B, 0x04, 0x24,        // mov rax, [rsp]
+        0xC3,                          // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    auto lifted = lift_eval_walk(walk, "opaque_ret_slot_no_va_leak");
+    ASSERT_NE(lifted.module, nullptr);
+    const std::string ir = lifted.module->to_ir_string();
+    EXPECT_EQ(ir.find(std::to_string(opts.stack_top - 8ULL)), std::string::npos) << ir;
+  }
+}
+
+TEST(EvalWalkTest, MultiLeafStackAddrProofAndOutOfFrameCanonicalCollapse) {
+  constexpr VA base = 0x140001000ULL;
+
+  // Subtest A: Multi-leaf correlated obfuscated stack address where both arms equal `[rsp - 0x10]`
+  // (`addr = ((rsp + zext(rcx == 0) * K) + (rcx == 0 ? (-K - 0x10) : -0x10))`), used for a store
+  // followed by a concrete reload of `[rsp - 0x10]`. `resolve_mem_va` must prove `addr == rsp - 0x10`
+  // via multi-leaf Bitwuzla proof so `[rsp - 0x10]` forwards `0x1337` cleanly.
+  {
+    // K = 0x1122334455667788; -K - 0x10 = 0xEEDDCCBBAA998868; -0x10 = 0xFFFFFFFFFFFFFFF0
+    const std::vector<uint8_t> code = {
+        0x31, 0xC0,                                                  // xor eax, eax
+        0x48, 0x85, 0xC9,                                            // test rcx, rcx
+        0x0F, 0x94, 0xC0,                                            // sete al
+        0x48, 0xBA, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,  // mov rdx, K
+        0x48, 0x0F, 0xAF, 0xD0,                                      // imul rdx, rax
+        0x48, 0x01, 0xE2,                                            // add rdx, rsp
+        0x49, 0xB8, 0xF0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,  // mov r8, -0x10
+        0x49, 0xB9, 0x68, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,  // mov r9, -K - 0x10
+        0x48, 0x85, 0xC0,                                            // test rax, rax
+        0x4D, 0x0F, 0x45, 0xC1,                                      // cmovne r8, r9
+        0x4C, 0x01, 0xC2,                                            // add rdx, r8
+        0x48, 0xC7, 0x02, 0x37, 0x13, 0x00, 0x00,                    // mov qword ptr [rdx], 0x1337
+        0x48, 0x8B, 0x44, 0x24, 0xF0,                                // mov rax, [rsp - 0x10]
+        0xC3,                                                        // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    int ret_nodes = 0;
+    for (const WalkNode& n : walk.nodes()) {
+      if (n.term.kind == WalkTerminator::Kind::Return) {
+        ++ret_nodes;
+        EXPECT_EQ(walk.graph().constant_of(n.term.return_value), std::optional<uint64_t>{0x1337ULL});
+      }
+    }
+    EXPECT_EQ(ret_nodes, 1);
+  }
+
+  // Subtest B: Out-of-frame bit-split stack pointer (`((rsp >> 42) << 42) | (rsp & 0x3FFFFFFFFFF) - K`),
+  // later re-added with `K - 0x10`: `try_prove_align16_stack_or_const` collapses the out-of-frame
+  // intermediate to canonical `stack_base_val - K` without storing any synthetic out-of-frame VA,
+  // and recovers `[rsp - 0x10]` cleanly.
+  {
+    // K = 0x2233445566778899; K - 0x10 = 0x2233445566778889; low42 = 0x000003FFFFFFFFFF
+    const std::vector<uint8_t> code = {
+        0x48, 0x89, 0xE0,                                            // mov rax, rsp
+        0x48, 0xC1, 0xE8, 0x2A,                                      // shr rax, 42
+        0x48, 0xC1, 0xE0, 0x2A,                                      // shl rax, 42
+        0x48, 0xBA, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x03, 0x00, 0x00,  // mov rdx, 0x3FFFFFFFFFF
+        0x48, 0x21, 0xE2,                                            // and rdx, rsp
+        0x48, 0x09, 0xD0,                                            // or rax, rdx
+        0x48, 0xB9, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22,  // mov rcx, K
+        0x48, 0x29, 0xC8,                                            // sub rax, rcx
+        0x48, 0xB9, 0x89, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22,  // mov rcx, K - 0x10
+        0x48, 0x01, 0xC8,                                            // add rax, rcx
+        0x48, 0xC7, 0x00, 0x42, 0x24, 0x00, 0x00,                    // mov qword ptr [rax], 0x2442
+        0x48, 0x8B, 0x44, 0x24, 0xF0,                                // mov rax, [rsp - 0x10]
+        0xC3,                                                        // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.fresh_stack = true;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    int ret_nodes = 0;
+    for (const WalkNode& n : walk.nodes()) {
+      if (n.term.kind == WalkTerminator::Kind::Return) {
+        ++ret_nodes;
+        EXPECT_EQ(walk.graph().constant_of(n.term.return_value), std::optional<uint64_t>{0x2442ULL});
+      }
+    }
+    EXPECT_EQ(ret_nodes, 1);
+  }
+}

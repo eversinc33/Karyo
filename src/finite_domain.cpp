@@ -1,6 +1,7 @@
 #include <karyo/finite_domain.hpp>
 #include <karyo/ir_semantics.hpp>
 
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
@@ -17,6 +18,71 @@
 #include <unordered_set>
 
 namespace karyo {
+
+bool is_lockstep_safe_block(const llvm::BasicBlock* bb, const llvm::DominatorTree& dt) {
+  if (!bb || !dt.isReachableFromEntry(bb)) return false;
+  std::unordered_set<const llvm::PHINode*> bb_phis;
+  for (const llvm::PHINode& p : bb->phis()) {
+    bb_phis.insert(&p);
+    for (unsigned i = 0; i < p.getNumIncomingValues(); ++i) {
+      const llvm::BasicBlock* pb = p.getIncomingBlock(i);
+      if (pb && dt.isReachableFromEntry(pb) && dt.dominates(bb, pb)) {
+        return false;
+      }
+    }
+  }
+  // Reject any block lying on a reachable CFG cycle (reducible or irreducible) so loop-carried
+  // values from distinct iterations (including non-PHI values across irreducible 2-entry loops)
+  // are never correlated in lockstep.
+  if (!bb_phis.empty()) {
+    constexpr size_t kMaxCfgWalk = 512;
+    std::unordered_set<const llvm::BasicBlock*> cfg_seen;
+    std::vector<const llvm::BasicBlock*> cfg_wl;
+    for (const llvm::BasicBlock* succ : llvm::successors(bb)) {
+      if (succ == bb) return false;
+      if (succ && cfg_seen.insert(succ).second) {
+        cfg_wl.push_back(succ);
+      }
+    }
+    while (!cfg_wl.empty()) {
+      if (cfg_seen.size() >= kMaxCfgWalk) return false;
+      const llvm::BasicBlock* cur = cfg_wl.back();
+      cfg_wl.pop_back();
+      for (const llvm::BasicBlock* succ : llvm::successors(cur)) {
+        if (succ == bb) return false;
+        if (succ && cfg_seen.insert(succ).second) {
+          cfg_wl.push_back(succ);
+        }
+      }
+    }
+  }
+  // Disallow lockstep correlation if any PHI in `bb` transitively depends on another PHI in `bb`.
+  for (const llvm::PHINode* start_phi : bb_phis) {
+    std::unordered_set<const llvm::Value*> dep_seen;
+    std::vector<const llvm::Value*> dep_stack;
+    for (unsigned i = 0; i < start_phi->getNumIncomingValues(); ++i) {
+      dep_stack.push_back(start_phi->getIncomingValue(i));
+    }
+    constexpr size_t kMaxDepWalk = 256;
+    while (!dep_stack.empty() && dep_seen.size() < kMaxDepWalk) {
+      const llvm::Value* v = dep_stack.back();
+      dep_stack.pop_back();
+      if (!v || !dep_seen.insert(v).second) continue;
+      if (auto* p = llvm::dyn_cast<llvm::PHINode>(v); p && bb_phis.contains(p)) {
+        return false;
+      }
+      if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
+        for (const llvm::Value* op : inst->operands()) {
+          if (op && !llvm::isa<llvm::BasicBlock>(op) && !llvm::isa<llvm::Function>(op)) {
+            dep_stack.push_back(op);
+          }
+        }
+      }
+    }
+    if (dep_seen.size() >= kMaxDepWalk) return false;
+  }
+  return true;
+}
 
 namespace {
 
@@ -307,50 +373,11 @@ BooleanConePlan collect_boolean_cone_plan(const llvm::Value* root, bool strict_0
     owned_dt = std::make_unique<llvm::DominatorTree>(*const_cast<llvm::Function*>(parent_fn));
     dt = owned_dt.get();
   }
-  auto is_lockstep_safe_block = [&](const llvm::BasicBlock* bb) -> bool {
-    if (!bb || !dt || !dt->isReachableFromEntry(bb)) return false;
-    std::unordered_set<const llvm::PHINode*> bb_phis;
-    for (const llvm::PHINode& p : bb->phis()) {
-      bb_phis.insert(&p);
-      for (unsigned i = 0; i < p.getNumIncomingValues(); ++i) {
-        const llvm::BasicBlock* pb = p.getIncomingBlock(i);
-        if (pb && dt->isReachableFromEntry(pb) && dt->dominates(bb, pb)) {
-          return false;
-        }
-      }
-    }
-    // Disallow lockstep correlation if any PHI in `bb` transitively depends on another PHI in `bb`.
-    for (const llvm::PHINode* start_phi : bb_phis) {
-      std::unordered_set<const llvm::Value*> dep_seen;
-      std::vector<const llvm::Value*> dep_stack;
-      for (unsigned i = 0; i < start_phi->getNumIncomingValues(); ++i) {
-        dep_stack.push_back(start_phi->getIncomingValue(i));
-      }
-      constexpr size_t kMaxDepWalk = 256;
-      while (!dep_stack.empty() && dep_seen.size() < kMaxDepWalk) {
-        const llvm::Value* v = dep_stack.back();
-        dep_stack.pop_back();
-        if (!v || !dep_seen.insert(v).second) continue;
-        if (auto* p = llvm::dyn_cast<llvm::PHINode>(v); p && bb_phis.contains(p)) {
-          return false;
-        }
-        if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
-          if (llvm::isa<llvm::CallBase>(inst)) continue;
-          for (const llvm::Value* op : inst->operands()) {
-            if (op && !llvm::isa<llvm::BasicBlock>(op)) {
-              dep_stack.push_back(op);
-            }
-          }
-        }
-      }
-      if (dep_seen.size() >= kMaxDepWalk) return false;
-    }
-    return true;
-  };
   std::unordered_map<const llvm::BasicBlock*, bool> lockstep_safe_cache;
   auto bb_allows_lockstep = [&](const llvm::BasicBlock* bb) -> bool {
+    if (!dt) return false;
     if (auto it = lockstep_safe_cache.find(bb); it != lockstep_safe_cache.end()) return it->second;
-    bool ok = is_lockstep_safe_block(bb);
+    bool ok = is_lockstep_safe_block(bb, *dt);
     lockstep_safe_cache[bb] = ok;
     return ok;
   };

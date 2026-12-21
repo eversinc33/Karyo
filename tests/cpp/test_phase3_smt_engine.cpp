@@ -5187,3 +5187,573 @@ ret1:
     EXPECT_TRUE(eq.equivalent) << eq.reason;
   }
 }
+
+TEST(Phase3SmtTest, VerifyEquivRejectsReachableIndirectJumpAndPreservesEnumeration) {
+  auto make_mod = [](const char* ir) {
+    auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(m, nullptr) << ir;
+    return m;
+  };
+  karyo::EquivOptions no_fuzz;
+  no_fuzz.fuzz_rounds = 0;
+
+  // 1. One-sided reachable `@karyo.jump_indirect` with placeholder `ret 0` vs `ret 0` -> Unknown.
+  {
+    auto mod_ind = make_mod(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i64 %t) {
+entry:
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret i32 0
+}
+)");
+    auto mod_ret0 = make_mod(R"(
+define i32 @f(i64 %t) {
+entry:
+  ret i32 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_ind, *mod_ret0);
+    EXPECT_FALSE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Unknown) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_ind, *mod_ret0, no_fuzz);
+    EXPECT_FALSE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Unknown) << r_smt.reason;
+
+    // 2. Two-sided reachable `@karyo.jump_indirect` with diverging targets -> Unknown.
+    auto mod_ind2 = make_mod(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i64 %t) {
+entry:
+  %t2 = add i64 %t, 16
+  call void @karyo.jump_indirect(i64 %t2, i64 5368713232)
+  ret i32 0
+}
+)");
+    auto r2_def = karyo::SmtEngine::verify_equiv(*mod_ind, *mod_ind2);
+    EXPECT_FALSE(r2_def.equivalent) << r2_def.reason;
+    EXPECT_EQ(r2_def.status, karyo::EquivStatus::Unknown) << r2_def.reason;
+
+    auto r2_smt = karyo::SmtEngine::verify_equiv(*mod_ind, *mod_ind2, no_fuzz);
+    EXPECT_FALSE(r2_smt.equivalent) << r2_smt.reason;
+    EXPECT_EQ(r2_smt.status, karyo::EquivStatus::Unknown) << r2_smt.reason;
+  }
+
+  // 3. Rare-branch reachable `@karyo.jump_indirect` (missed by random fuzzing) -> Unknown.
+  {
+    auto mod_rare = make_mod(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i64 %x, i64 %t) {
+entry:
+  %hit = icmp eq i64 %x, -2401053088876216320
+  br i1 %hit, label %ind, label %done
+ind:
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret i32 0
+done:
+  ret i32 0
+}
+)");
+    auto mod_ret0 = make_mod(R"(
+define i32 @f(i64 %x, i64 %t) {
+entry:
+  ret i32 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_rare, *mod_ret0);
+    EXPECT_FALSE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Unknown) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_rare, *mod_ret0, no_fuzz);
+    EXPECT_FALSE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Unknown) << r_smt.reason;
+  }
+
+  // 4. Unreachable `@karyo.jump_indirect` under unsatisfiable branch still proves Proven.
+  {
+    auto mod_dead = make_mod(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define i32 @f(i64 %x, i64 %t) {
+entry:
+  %dead = icmp ne i64 %x, %x
+  br i1 %dead, label %ind, label %done
+ind:
+  call void @karyo.jump_indirect(i64 %t, i64 5368713232)
+  ret i32 0
+done:
+  ret i32 0
+}
+)");
+    auto mod_ret0 = make_mod(R"(
+define i32 @f(i64 %x, i64 %t) {
+entry:
+  ret i32 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_dead, *mod_ret0);
+    EXPECT_TRUE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Proven) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_dead, *mod_ret0, no_fuzz);
+    EXPECT_TRUE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Proven) << r_smt.reason;
+  }
+
+  // 5. `enumerate_indirect_targets` through `SmtTranslator` (stack store-load + trailing `unreachable`)
+  //    terminates the block at `@karyo.jump_indirect` without triggering UB and enumerates all targets.
+  {
+    auto mod_enum = make_mod(R"(
+declare void @karyo.jump_indirect(i64, i64)
+
+define void @f(i1 %c) {
+bb_140001000:
+  %slot = alloca i64, align 8
+  %t = select i1 %c, i64 5368713264, i64 5368713280
+  store i64 %t, ptr %slot, align 8
+  %loaded = load i64, ptr %slot, align 8
+  call void @karyo.jump_indirect(i64 %loaded, i64 5368713232)
+  unreachable
+}
+)");
+    auto sets = karyo::SmtEngine::enumerate_indirect_targets(*mod_enum);
+    ASSERT_EQ(sets.size(), 1u);
+    EXPECT_TRUE(sets[0].complete);
+    EXPECT_EQ(sets[0].targets, (std::vector<karyo::VA>{0x140001030ULL, 0x140001040ULL}));
+  }
+}
+
+TEST(Phase3SmtTest, VerifyEquivAllocatesDistinctSlotsForNonEntryAndLoopAllocas) {
+  auto make_mod = [](const char* ir) {
+    auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(m, nullptr) << ir;
+    return m;
+  };
+  karyo::EquivOptions no_fuzz;
+  no_fuzz.fuzz_rounds = 0;
+
+  // 1. Loop `alloca` storing iteration index (0 then 1) and reading prior iteration's slot:
+  //    must NOT alias across iterations (must refute `ret 1` and prove `ret 0`).
+  {
+    auto mod_loop = make_mod(R"(
+define i32 @f() {
+entry:
+  %init = alloca i32, align 4
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inc, %cont ]
+  %prev = phi ptr [ %init, %entry ], [ %cur, %cont ]
+  %cur = alloca i32, align 4
+  store i32 %i, ptr %cur, align 4
+  %done_c = icmp eq i32 %i, 1
+  br i1 %done_c, label %done, label %cont
+cont:
+  %inc = add i32 %i, 1
+  br label %loop
+done:
+  %v = load i32, ptr %prev, align 4
+  ret i32 %v
+}
+)");
+    auto mod_one = make_mod(R"(
+define i32 @f() {
+entry:
+  ret i32 1
+}
+)");
+    auto mod_zero = make_mod(R"(
+define i32 @f() {
+entry:
+  ret i32 0
+}
+)");
+    auto r1_def = karyo::SmtEngine::verify_equiv(*mod_loop, *mod_one);
+    EXPECT_FALSE(r1_def.equivalent) << r1_def.reason;
+    EXPECT_EQ(r1_def.status, karyo::EquivStatus::CounterexampleFound) << r1_def.reason;
+
+    auto r1_smt = karyo::SmtEngine::verify_equiv(*mod_loop, *mod_one, no_fuzz);
+    EXPECT_FALSE(r1_smt.equivalent) << r1_smt.reason;
+    EXPECT_EQ(r1_smt.status, karyo::EquivStatus::CounterexampleFound) << r1_smt.reason;
+
+    auto r0_def = karyo::SmtEngine::verify_equiv(*mod_loop, *mod_zero);
+    EXPECT_TRUE(r0_def.equivalent) << r0_def.reason;
+    EXPECT_EQ(r0_def.status, karyo::EquivStatus::Proven) << r0_def.reason;
+
+    auto r0_smt = karyo::SmtEngine::verify_equiv(*mod_loop, *mod_zero, no_fuzz);
+    EXPECT_TRUE(r0_smt.equivalent) << r0_smt.reason;
+    EXPECT_EQ(r0_smt.status, karyo::EquivStatus::Proven) << r0_smt.reason;
+  }
+
+  // 2. Loop `alloca` pointer distinctness (`icmp ne ptr %prev, %cur` is always true, never false).
+  {
+    auto mod_neq = make_mod(R"(
+define i1 @f() {
+entry:
+  %init = alloca i32, align 4
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inc, %cont ]
+  %prev = phi ptr [ %init, %entry ], [ %cur, %cont ]
+  %cur = alloca i32, align 4
+  %done_c = icmp eq i32 %i, 1
+  br i1 %done_c, label %done, label %cont
+cont:
+  %inc = add i32 %i, 1
+  br label %loop
+done:
+  %neq = icmp ne ptr %prev, %cur
+  ret i1 %neq
+}
+)");
+    auto mod_false = make_mod("define i1 @f() {\nentry:\n  ret i1 false\n}\n");
+    auto mod_true = make_mod("define i1 @f() {\nentry:\n  ret i1 true\n}\n");
+
+    auto rf_def = karyo::SmtEngine::verify_equiv(*mod_neq, *mod_false);
+    EXPECT_FALSE(rf_def.equivalent) << rf_def.reason;
+    EXPECT_EQ(rf_def.status, karyo::EquivStatus::CounterexampleFound) << rf_def.reason;
+
+    auto rf_smt = karyo::SmtEngine::verify_equiv(*mod_neq, *mod_false, no_fuzz);
+    EXPECT_FALSE(rf_smt.equivalent) << rf_smt.reason;
+    EXPECT_EQ(rf_smt.status, karyo::EquivStatus::CounterexampleFound) << rf_smt.reason;
+
+    auto rt_def = karyo::SmtEngine::verify_equiv(*mod_neq, *mod_true);
+    EXPECT_TRUE(rt_def.equivalent) << rt_def.reason;
+    EXPECT_EQ(rt_def.status, karyo::EquivStatus::Proven) << rt_def.reason;
+
+    auto rt_smt = karyo::SmtEngine::verify_equiv(*mod_neq, *mod_true, no_fuzz);
+    EXPECT_TRUE(rt_smt.equivalent) << rt_smt.reason;
+    EXPECT_EQ(rt_smt.status, karyo::EquivStatus::Proven) << rt_smt.reason;
+  }
+
+  // 3. Non-entry dynamic array `alloca` fails closed with Unknown.
+  {
+    auto mod_dyn = make_mod(R"(
+define i32 @f(i64 %n) {
+entry:
+  br label %dyn
+dyn:
+  %buf = alloca i8, i64 %n, align 1
+  ret i32 0
+}
+)");
+    auto mod_zero = make_mod(R"(
+define i32 @f(i64 %n) {
+entry:
+  ret i32 0
+}
+)");
+    auto rd_def = karyo::SmtEngine::verify_equiv(*mod_dyn, *mod_zero);
+    EXPECT_FALSE(rd_def.equivalent) << rd_def.reason;
+    EXPECT_EQ(rd_def.status, karyo::EquivStatus::Unknown) << rd_def.reason;
+
+    auto rd_smt = karyo::SmtEngine::verify_equiv(*mod_dyn, *mod_zero, no_fuzz);
+    EXPECT_FALSE(rd_smt.equivalent) << rd_smt.reason;
+    EXPECT_EQ(rd_smt.status, karyo::EquivStatus::Unknown) << rd_smt.reason;
+  }
+
+  // 4. Single-execution non-entry `alloca` with caller `addrspace(0)` pointer argument:
+  //    dynamic slot stays disjoint from caller memory and proves Proven.
+  {
+    auto mod_nonentry = make_mod(R"(
+define i32 @f(ptr %p, i1 %c) {
+entry:
+  br i1 %c, label %then, label %done
+then:
+  %tmp = alloca i32, align 4
+  store i32 77, ptr %tmp, align 4
+  br label %done
+done:
+  %v = load i32, ptr %p, align 4
+  ret i32 %v
+}
+)");
+    auto mod_clean = make_mod(R"(
+define i32 @f(ptr %p, i1 %c) {
+entry:
+  %v = load i32, ptr %p, align 4
+  ret i32 %v
+}
+)");
+    auto rc_def = karyo::SmtEngine::verify_equiv(*mod_nonentry, *mod_clean);
+    EXPECT_TRUE(rc_def.equivalent) << rc_def.reason;
+    EXPECT_EQ(rc_def.status, karyo::EquivStatus::Proven) << rc_def.reason;
+
+    auto rc_smt = karyo::SmtEngine::verify_equiv(*mod_nonentry, *mod_clean, no_fuzz);
+    EXPECT_TRUE(rc_smt.equivalent) << rc_smt.reason;
+    EXPECT_EQ(rc_smt.status, karyo::EquivStatus::Proven) << rc_smt.reason;
+  }
+}
+
+TEST(Phase3SmtTest, ProvePureReturnConstantRejectsMultiUseUnfrozenUndef) {
+  auto prove = [](const char* ir, uint64_t candidate) -> bool {
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(mod, nullptr) << ir;
+    if (!mod) return false;
+    const llvm::Function* fn = mod->module().getFunction("f");
+    EXPECT_NE(fn, nullptr);
+    if (!fn) return false;
+    return karyo::SmtEngine::prove_pure_return_constant(mod->module(), *fn, candidate, {}, /*timeout_ms=*/500);
+  };
+
+  // 1. Direct repeated use of unfrozen `undef`-derived SSA value must NOT prove 0.
+  EXPECT_FALSE(prove(R"(
+define i64 @f(i64 %x) {
+entry:
+  %a = xor i64 %x, undef
+  %b = xor i64 %a, %a
+  ret i64 %b
+}
+)",
+                     0));
+
+  // 2. Transitive unfrozen `undef` taint read twice must NOT prove 0.
+  EXPECT_FALSE(prove(R"(
+define i64 @f(i64 %x) {
+entry:
+  %a = xor i64 %x, undef
+  %b = add i64 %a, 7
+  %c = sub i64 %b, %b
+  ret i64 %c
+}
+)",
+                     0));
+
+  // 3. Two distinct freezes of the same unfrozen `undef`-derived value must NOT prove 0.
+  EXPECT_FALSE(prove(R"(
+define i64 @f(i64 %x) {
+entry:
+  %a = xor i64 %x, undef
+  %f1 = freeze i64 %a
+  %f2 = freeze i64 %a
+  %b = xor i64 %f1, %f2
+  ret i64 %b
+}
+)",
+                     0));
+
+  // 4. Positive control: single `freeze` reused twice IS always 0.
+  EXPECT_TRUE(prove(R"(
+define i64 @f(i64 %x) {
+entry:
+  %a = xor i64 %x, undef
+  %f = freeze i64 %a
+  %b = xor i64 %f, %f
+  ret i64 %b
+}
+)",
+                    0));
+
+  // 5. Positive control: single use of `undef`-derived value masked by 0 IS always 0.
+  EXPECT_TRUE(prove(R"(
+define i64 @f(i64 %x) {
+entry:
+  %a = xor i64 %x, undef
+  %b = and i64 %a, 0
+  ret i64 %b
+}
+)",
+                    0));
+}
+
+TEST(Phase3SmtTest, VerifyEquivFlagsUndefConditionAndPointerAsUB) {
+  auto make_mod = [](const char* ir) {
+    auto m = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64);
+    EXPECT_NE(m, nullptr) << ir;
+    return m;
+  };
+  karyo::EquivOptions no_fuzz;
+  no_fuzz.fuzz_rounds = 0;
+
+  auto mod_zero64 = make_mod("define i64 @f(i1 %c) {\nentry:\n  ret i64 0\n}\n");
+  auto mod_zero32 = make_mod("define i32 @f() {\nentry:\n  ret i32 0\n}\n");
+
+  // 1. `br i1 undef` with identical arm returns is immediate UB -> Unknown (not Proven).
+  {
+    auto mod_br = make_mod(R"(
+define i64 @f(i1 %c) {
+entry:
+  br i1 undef, label %a, label %b
+a:
+  ret i64 0
+b:
+  ret i64 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_br, *mod_zero64);
+    EXPECT_FALSE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Unknown) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_br, *mod_zero64, no_fuzz);
+    EXPECT_FALSE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Unknown) << r_smt.reason;
+  }
+
+  // 2. `br` on unfrozen `undef`-derived SSA value -> Unknown.
+  {
+    auto mod_br_derived = make_mod(R"(
+define i64 @f(i1 %c) {
+entry:
+  %u = xor i1 %c, undef
+  br i1 %u, label %a, label %b
+a:
+  ret i64 0
+b:
+  ret i64 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_br_derived, *mod_zero64);
+    EXPECT_FALSE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Unknown) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_br_derived, *mod_zero64, no_fuzz);
+    EXPECT_FALSE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Unknown) << r_smt.reason;
+  }
+
+  // 3. `switch i32 undef` with identical arm returns is immediate UB -> Unknown.
+  {
+    auto mod_sw = make_mod(R"(
+define i64 @f(i1 %c) {
+entry:
+  switch i32 undef, label %dflt [
+    i32 0, label %c0
+    i32 1, label %c1
+  ]
+c0:
+  ret i64 0
+c1:
+  ret i64 0
+dflt:
+  ret i64 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_sw, *mod_zero64);
+    EXPECT_FALSE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Unknown) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_sw, *mod_zero64, no_fuzz);
+    EXPECT_FALSE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Unknown) << r_smt.reason;
+  }
+
+  // 4. Positive controls: `br` / `switch` on `freeze` of `undef` with identical arm returns -> Proven.
+  {
+    auto mod_br_frozen = make_mod(R"(
+define i64 @f(i1 %c) {
+entry:
+  %fc = freeze i1 undef
+  br i1 %fc, label %a, label %b
+a:
+  ret i64 0
+b:
+  ret i64 0
+}
+)");
+    auto mod_sw_frozen = make_mod(R"(
+define i64 @f(i1 %c) {
+entry:
+  %fv = freeze i32 undef
+  switch i32 %fv, label %dflt [
+    i32 0, label %c0
+  ]
+c0:
+  ret i64 0
+dflt:
+  ret i64 0
+}
+)");
+    auto rb_def = karyo::SmtEngine::verify_equiv(*mod_br_frozen, *mod_zero64);
+    EXPECT_TRUE(rb_def.equivalent) << rb_def.reason;
+    EXPECT_EQ(rb_def.status, karyo::EquivStatus::Proven) << rb_def.reason;
+
+    auto rb_smt = karyo::SmtEngine::verify_equiv(*mod_br_frozen, *mod_zero64, no_fuzz);
+    EXPECT_TRUE(rb_smt.equivalent) << rb_smt.reason;
+    EXPECT_EQ(rb_smt.status, karyo::EquivStatus::Proven) << rb_smt.reason;
+
+    auto rs_def = karyo::SmtEngine::verify_equiv(*mod_sw_frozen, *mod_zero64);
+    EXPECT_TRUE(rs_def.equivalent) << rs_def.reason;
+    EXPECT_EQ(rs_def.status, karyo::EquivStatus::Proven) << rs_def.reason;
+
+    auto rs_smt = karyo::SmtEngine::verify_equiv(*mod_sw_frozen, *mod_zero64, no_fuzz);
+    EXPECT_TRUE(rs_smt.equivalent) << rs_smt.reason;
+    EXPECT_EQ(rs_smt.status, karyo::EquivStatus::Proven) << rs_smt.reason;
+  }
+
+  // 5. Dead `br i1 undef` under unsatisfiable guard still proves Proven.
+  {
+    auto mod_dead_br = make_mod(R"(
+define i64 @f(i1 %c) {
+entry:
+  %dead = icmp ne i1 %c, %c
+  br i1 %dead, label %ub_bb, label %done
+ub_bb:
+  br i1 undef, label %a, label %b
+a:
+  ret i64 0
+b:
+  ret i64 0
+done:
+  ret i64 0
+}
+)");
+    auto r_def = karyo::SmtEngine::verify_equiv(*mod_dead_br, *mod_zero64);
+    EXPECT_TRUE(r_def.equivalent) << r_def.reason;
+    EXPECT_EQ(r_def.status, karyo::EquivStatus::Proven) << r_def.reason;
+
+    auto r_smt = karyo::SmtEngine::verify_equiv(*mod_dead_br, *mod_zero64, no_fuzz);
+    EXPECT_TRUE(r_smt.equivalent) << r_smt.reason;
+    EXPECT_EQ(r_smt.status, karyo::EquivStatus::Proven) << r_smt.reason;
+  }
+
+  // 6. Sibling UB: `load` / `store` / `memcpy` / `memset` on `undef` pointer or length -> Unknown.
+  {
+    auto mod_load_undef = make_mod(R"(
+define i32 @f() {
+entry:
+  %dead = load i32, ptr undef, align 4
+  ret i32 0
+}
+)");
+    auto mod_store_undef = make_mod(R"(
+define i32 @f() {
+entry:
+  store i32 0, ptr undef, align 4
+  ret i32 0
+}
+)");
+    auto mod_memcpy_undef = make_mod(R"(
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+define i32 @f() {
+entry:
+  %dst = alloca i32, align 4
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr undef, i64 4, i1 false)
+  ret i32 0
+}
+)");
+    auto mod_memset_undef_len = make_mod(R"(
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+
+define i32 @f() {
+entry:
+  %dst = alloca i32, align 4
+  call void @llvm.memset.p0.i64(ptr %dst, i8 0, i64 undef, i1 false)
+  ret i32 0
+}
+)");
+    for (const auto* ub_mod :
+         {mod_load_undef.get(), mod_store_undef.get(), mod_memcpy_undef.get(), mod_memset_undef_len.get()}) {
+      auto r_def = karyo::SmtEngine::verify_equiv(*ub_mod, *mod_zero32);
+      EXPECT_FALSE(r_def.equivalent) << r_def.reason;
+      EXPECT_EQ(r_def.status, karyo::EquivStatus::Unknown) << r_def.reason;
+
+      auto r_smt = karyo::SmtEngine::verify_equiv(*ub_mod, *mod_zero32, no_fuzz);
+      EXPECT_FALSE(r_smt.equivalent) << r_smt.reason;
+      EXPECT_EQ(r_smt.status, karyo::EquivStatus::Unknown) << r_smt.reason;
+    }
+  }
+}

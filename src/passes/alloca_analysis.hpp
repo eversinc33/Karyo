@@ -363,6 +363,31 @@ inline std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(
     unsigned store_sz = alloca_forwardable_store_bytes(si->getValueOperand()->getType(), dl);
     if (base != ai || store_sz == 0) {
       escapes.insert(si);
+      // Only propagate reloads of `ai` when the store's target pointer may alias `ai` (e.g. a
+      // dynamic GEP on `ai`, an `inttoptr`, or a non-forwardable store into `ai` itself), never
+      // when storing to a provably disjoint `AllocaInst`, `GlobalValue`, or `Argument`.
+      bool may_write_ai = (base == ai);
+      if (!may_write_ai) {
+        const llvm::Value* ubase = ptr->stripPointerCastsAndAliases();
+        while (auto* ugep = llvm::dyn_cast<llvm::GEPOperator>(ubase)) {
+          ubase = ugep->getPointerOperand()->stripPointerCastsAndAliases();
+        }
+        may_write_ai = !(ubase != ai && (llvm::isa<llvm::AllocaInst>(ubase) || llvm::isa<llvm::GlobalValue>(ubase) ||
+                                         llvm::isa<llvm::ConstantPointerNull>(ubase) ||
+                                         llvm::isa<llvm::Argument>(ubase) || llvm::isa<llvm::UndefValue>(ubase)));
+      }
+      if (may_write_ai) {
+        for (llvm::LoadInst* dl_inst : dyn_loads) {
+          if (cfg_reach.can_reach_inst(si, dl_inst)) {
+            push_int(dl_inst);
+          }
+        }
+        for (const ConstLoad& cl : const_loads) {
+          if (cfg_reach.can_reach_inst(si, cl.li)) {
+            push_int(cl.li);
+          }
+        }
+      }
       return;
     }
     int64_t s_lo = off.getSExtValue();
@@ -425,16 +450,17 @@ inline std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(
       int_work.pop_back();
       for (llvm::Use& u : cur->uses()) {
         llvm::User* usr = u.getUser();
-        if (llvm::isa<llvm::ICmpInst>(usr)) {
-          continue;
-        }
         if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(usr)) {
+          if (bo->isIntDivRem()) escapes.insert(bo);
           push_int(bo);
         } else if (auto* ci = llvm::dyn_cast<llvm::CastInst>(usr)) {
           auto opc = ci->getOpcode();
           if (opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt || opc == llvm::Instruction::Trunc ||
               opc == llvm::Instruction::BitCast) {
             push_int(ci);
+          } else if (opc == llvm::Instruction::IntToPtr) {
+            escapes.insert(ci);
+            if (ptr_seen.insert(ci).second) ptr_work.push_back(ci);
           } else {
             escapes.insert(ci);
           }
@@ -461,11 +487,110 @@ inline std::unordered_set<llvm::Instruction*> collect_alloca_escape_points(
   return escapes;
 }
 
+/// Returns true if an escape instruction can directly expose address bits of `ai` into control
+/// flow or opaque values (e.g. `icmp`, `br`, `switch`, `udiv`/`sdiv`, calls), enabling an unrelated
+/// `inttoptr` expression to alias `ai` without data-flow provenance from `ai`.
+inline bool is_address_bits_exposed_escape(const llvm::Instruction* inst) {
+  if (!inst) return true;
+  return !llvm::isa<llvm::StoreInst>(inst) && !llvm::isa<llvm::IntToPtrInst>(inst);
+}
+
+/// Collects instructions where address bits of `ai` may become exposed to control flow or
+/// comparisons—including direct bit-exposing escapes and any reachable calls or reloaded-value
+/// comparisons/branches/divisions/calls downstream of an escaping `StoreInst`.
+inline std::unordered_set<llvm::Instruction*> collect_address_bits_exposed_points(
+    llvm::AllocaInst* ai, const std::unordered_set<llvm::Instruction*>& escapes, ir::CfgReachabilityCache& cfg_reach) {
+  std::unordered_set<llvm::Instruction*> exposed;
+  std::vector<llvm::StoreInst*> store_escapes;
+  for (llvm::Instruction* e : escapes) {
+    if (is_address_bits_exposed_escape(e)) {
+      exposed.insert(e);
+    } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(e)) {
+      store_escapes.push_back(si);
+    }
+  }
+  if (store_escapes.empty() || !ai || !ai->getFunction()) return exposed;
+
+  auto reachable_from_store = [&](const llvm::Instruction* inst) -> bool {
+    for (llvm::StoreInst* si : store_escapes) {
+      if (cfg_reach.can_reach_inst(si, inst)) return true;
+    }
+    return false;
+  };
+
+  auto scan_reloaded_value = [&](llvm::Instruction* root) {
+    if (root->use_empty()) return;
+    constexpr size_t kMaxFwdWork = 256;
+    std::vector<llvm::Value*> work{root};
+    llvm::DenseSet<llvm::Value*> seen;
+    seen.insert(root);
+    while (!work.empty()) {
+      llvm::Value* cur = work.back();
+      work.pop_back();
+      for (llvm::Use& u : cur->uses()) {
+        llvm::User* usr = u.getUser();
+        auto* ui = llvm::dyn_cast<llvm::Instruction>(usr);
+        if (!ui) {
+          exposed.insert(root);
+          return;
+        }
+        if (llvm::isa<llvm::ICmpInst>(ui) || llvm::isa<llvm::FCmpInst>(ui) || llvm::isa<llvm::BranchInst>(ui) ||
+            llvm::isa<llvm::SwitchInst>(ui) || llvm::isa<llvm::IndirectBrInst>(ui) || llvm::isa<llvm::CallBase>(ui)) {
+          exposed.insert(ui);
+          continue;
+        }
+        if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(ui); sel && u.getOperandNo() == 0) {
+          exposed.insert(sel);
+          continue;
+        }
+        if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(ui); bo && bo->isIntDivRem()) {
+          exposed.insert(bo);
+        }
+        if (llvm::isa<llvm::LoadInst>(ui) || llvm::isa<llvm::StoreInst>(ui) || llvm::isa<llvm::ReturnInst>(ui) ||
+            llvm::isa<llvm::AtomicRMWInst>(ui) || llvm::isa<llvm::AtomicCmpXchgInst>(ui)) {
+          continue;
+        }
+        if (seen.insert(ui).second) {
+          if (seen.size() > kMaxFwdWork) {
+            exposed.insert(root);
+            return;
+          }
+          work.push_back(ui);
+        }
+      }
+    }
+  };
+
+  for (llvm::BasicBlock& bb : *ai->getFunction()) {
+    for (llvm::Instruction& inst : bb) {
+      if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+        if (llvm::isa<llvm::MemSetInst>(cb) || cb->doesNotAccessMemory()) continue;
+        if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb)) {
+          const auto id = ii->getIntrinsicID();
+          if (id == llvm::Intrinsic::lifetime_start || id == llvm::Intrinsic::lifetime_end) continue;
+        }
+        if (llvm::Function* cf = cb->getCalledFunction()) {
+          const llvm::StringRef nm = cf->getName();
+          if (nm == intrinsics::kClobberRange || nm == intrinsics::kEntryReg) continue;
+        }
+        if (reachable_from_store(cb)) exposed.insert(cb);
+      } else if (llvm::isa<llvm::LoadInst>(&inst) || llvm::isa<llvm::AtomicRMWInst>(&inst) ||
+                 llvm::isa<llvm::AtomicCmpXchgInst>(&inst)) {
+        if (!inst.use_empty() && reachable_from_store(&inst)) {
+          scan_reloaded_value(&inst);
+        }
+      }
+    }
+  }
+  return exposed;
+}
+
 /// Returns true if memory access through `ptr` may alias an already-escaped local stack alloca `ai`.
 /// Rejects disjoint segment spaces, other entry allocas/globals/arguments, and bounded pure
-/// `IntToPtr` derivations (while catching `PtrToInt` derivations and `ICmp` bit laundering).
-inline bool ptr_may_alias_escaped_alloca(const llvm::Value* ptr, const llvm::AllocaInst* ai,
-                                         const llvm::DataLayout& dl) {
+/// `IntToPtr` derivations (unless `address_bits_exposed` is set, in which case any `IntToPtr`
+/// may alias `ai` via control-flow address laundering).
+inline bool ptr_may_alias_escaped_alloca(const llvm::Value* ptr, const llvm::AllocaInst* ai, const llvm::DataLayout& dl,
+                                         bool address_bits_exposed = false) {
   if (!ptr || !ptr->getType()->isPointerTy()) return true;
   const unsigned as = ptr->getType()->getPointerAddressSpace();
   if (as == 256 || as == 257) return false;
@@ -489,6 +614,7 @@ inline bool ptr_may_alias_escaped_alloca(const llvm::Value* ptr, const llvm::All
   };
   const llvm::Operator* itp = is_inttoptr_op(base);
   if (!itp) return true;
+  if (address_bits_exposed) return true;
 
   auto is_pure_bit_intrinsic = [](llvm::Intrinsic::ID id) -> bool {
     switch (id) {

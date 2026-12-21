@@ -156,6 +156,18 @@ ValueId materialize_local_stack_ptr(ValueGraph& g, ValueId stack_base_val, VA va
   return g.op(static_cast<uint32_t>(ghidra::CPUI_INT_ADD), stack_base_val, g.constant(rel, ptr_bits), ptr_bits);
 }
 
+ValueId materialize_stack_frame_ptr(ValueGraph& g, ValueId stack_base_val, ValueId caller_stack_base_val, VA va,
+                                    const EvalWalkEnv& env) {
+  const unsigned pbits = env.ptr_bits();
+  if (env.is_local_stack_va(va)) {
+    return materialize_local_stack_ptr(g, stack_base_val, va, env.opts().stack_base, pbits);
+  }
+  if (env.is_caller_stack_va(va, 1)) {
+    return materialize_local_stack_ptr(g, caller_stack_base_val, va, env.opts().stack_top, pbits);
+  }
+  return g.constant(va, pbits);
+}
+
 std::optional<VA> try_extract_stack_base_va(const ValueGraph& g, ValueId id, ValueId stack_base_val, VA stack_base,
                                             VA stack_arena_end, unsigned ptr_bits) {
   if (stack_base_val == 0 || id == 0 || id >= g.size()) return std::nullopt;
@@ -180,6 +192,26 @@ std::optional<VA> try_extract_stack_base_va(const ValueGraph& g, ValueId id, Val
     if (auto c = g.constant_of(n.b)) {
       const VA va = (stack_base - *c) & mask;
       if (va >= stack_base && va < stack_arena_end) return va;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<VA> try_extract_stack_frame_va(const ValueGraph& g, ValueId id, ValueId stack_base_val,
+                                             ValueId caller_stack_base_val, const EvalWalkEnv& env) {
+  if (!env.opts().fresh_stack || id == 0 || id >= g.size()) return std::nullopt;
+  const unsigned pbits = env.ptr_bits();
+  if (stack_base_val != 0) {
+    if (auto va = try_extract_stack_base_va(g, id, stack_base_val, env.opts().stack_base, env.stack_arena_end(), pbits);
+        va && env.is_local_stack_va(*va)) {
+      return va;
+    }
+  }
+  if (caller_stack_base_val != 0) {
+    if (auto va =
+            try_extract_stack_base_va(g, id, caller_stack_base_val, env.opts().stack_top, env.stack_frame_end(), pbits);
+        va && env.is_caller_stack_va(*va, 1)) {
+      return va;
     }
   }
   return std::nullopt;
@@ -214,13 +246,17 @@ void collect_nonzero_decided(ValueGraph& g, ValueFacts& facts, ValueId exp_c, co
 
 std::optional<uint8_t> read_base_overlay_byte(const OverlayMap& overlay, const ConcolicOptions& opts,
                                               const std::vector<MemoryArenaSpec>& arenas, VA va,
-                                              bool writable_invalidated) {
+                                              bool writable_invalidated, bool constant_invalidated) {
   if (opts.teb_base != 0 && va >= opts.teb_base && va < opts.teb_base + 0x2000ULL && !overlay.is_mapped(va, 1)) {
     return std::nullopt;
   }
   MemoryMutability mut = MemoryMutability::Mutable;
   auto mb = overlay.read_byte(va, &mut);
   if (!mb || mut == MemoryMutability::Volatile) return std::nullopt;
+  if (mut == MemoryMutability::Constant) {
+    if (constant_invalidated) return std::nullopt;
+    return *mb;
+  }
   if (mut == MemoryMutability::Mutable) {
     bool in_arena = false;
     for (const auto& a : arenas) {
@@ -229,12 +265,97 @@ std::optional<uint8_t> read_base_overlay_byte(const OverlayMap& overlay, const C
         break;
       }
     }
-    if (opts.memory.writable_image_unknown ||
-        (opts.memory.symbolic_store_invalidates_writable && writable_invalidated && !in_arena)) {
+    if (opts.memory.writable_image_unknown || (writable_invalidated && !in_arena)) {
       return std::nullopt;
     }
   }
   return *mb;
+}
+
+void materialize_partial_mem_stack_ptrs(EvalState& state, WalkPathMeta& meta, ValueGraph& graph,
+                                        std::unordered_set<ValueId>& stack_derived, ValueId stack_base_val,
+                                        ValueId caller_stack_base_val, const EvalWalkEnv& env, VA start, uint64_t sz) {
+  if (!env.opts().fresh_stack || stack_base_val == 0 || sz == 0 || meta.mem_stack_ptr.empty()) {
+    return;
+  }
+  const uint32_t pb = env.ptr_bytes();
+  const VA wr_end_incl = (UINT64_MAX - start < sz - 1) ? UINT64_MAX : (start + (sz - 1));
+  auto it = meta.mem_stack_ptr.lower_bound(start);
+  if (it != meta.mem_stack_ptr.begin()) {
+    auto prev = std::prev(it);
+    if (prev->second > 0) {
+      const VA prev_end_incl =
+          (UINT64_MAX - prev->first < prev->second - 1) ? UINT64_MAX : (prev->first + (prev->second - 1));
+      if (prev_end_incl >= start) it = prev;
+    }
+  }
+  while (it != meta.mem_stack_ptr.end() && it->first <= wr_end_incl) {
+    const VA base = it->first;
+    const uint32_t bsz = it->second;
+    if (bsz == pb && UINT64_MAX - base >= bsz - 1) {
+      const VA base_end_incl = base + (bsz - 1);
+      const bool is_partial = (start > base) || (wr_end_incl < base_end_incl);
+      if (is_partial) {
+        if (auto old_va = state.read_known_mem(base, pb); old_va && env.is_stack_frame_va(*old_va)) {
+          const ValueId mat = materialize_stack_frame_ptr(graph, stack_base_val, caller_stack_base_val, *old_va, env);
+          if (mat != 0 && !graph.constant_of(mat)) stack_derived.insert(mat);
+          state.write_mem(graph, base, pb, mat);
+        }
+      }
+    }
+    ++it;
+  }
+}
+
+void invalidate_mem_by_pred(EvalState& state, WalkPathMeta& meta, ValueGraph& graph,
+                            std::unordered_set<ValueId>& stack_derived, ValueId stack_base_val,
+                            ValueId caller_stack_base_val, const EvalWalkEnv& env, const std::function<bool(VA)>& pred,
+                            bool erase_iat) {
+  const uint32_t pb = env.ptr_bytes();
+  const bool fresh_stack = env.opts().fresh_stack;
+
+  for (auto it = meta.mem_stack_ptr.begin(); it != meta.mem_stack_ptr.end();) {
+    const VA base = it->first;
+    const uint32_t bsz = it->second;
+    bool any_hit = false;
+    bool any_miss = false;
+    for (uint32_t b = 0; b < bsz && b <= UINT64_MAX - base; ++b) {
+      if (pred(base + b)) any_hit = true;
+      else any_miss = true;
+    }
+    if (any_hit) {
+      if (any_miss && fresh_stack && stack_base_val != 0 && bsz == pb) {
+        if (auto old_va = state.read_known_mem(base, pb); old_va && env.is_stack_frame_va(*old_va)) {
+          const ValueId mat = materialize_stack_frame_ptr(graph, stack_base_val, caller_stack_base_val, *old_va, env);
+          if (mat != 0 && !graph.constant_of(mat)) stack_derived.insert(mat);
+          state.write_mem(graph, base, pb, mat);
+        }
+      }
+      if (any_miss && fresh_stack) {
+        meta.sym_stack_ptr_spilled = true;
+      }
+      it = meta.mem_stack_ptr.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  if (erase_iat) {
+    for (auto it = meta.mem_iat_slot.begin(); it != meta.mem_iat_slot.end();) {
+      const VA base = it->first;
+      bool any_hit = false;
+      for (uint32_t b = 0; b < pb && b <= UINT64_MAX - base; ++b) {
+        if (pred(base + b)) {
+          any_hit = true;
+          break;
+        }
+      }
+      if (any_hit) it = meta.mem_iat_slot.erase(it);
+      else ++it;
+    }
+  }
+
+  state.mark_mem_opaque_if(pred);
 }
 
 // ---------------------------------------------------------------------------
@@ -502,7 +623,8 @@ std::optional<uint8_t> EvalStateView::read_byte(VA va) const {
   const EvalCell c = state_.mem_cell(va);
   if (c.kind == EvalCell::Known) return c.byte;
   if (c.kind == EvalCell::Part || c.kind == EvalCell::Opaque) return std::nullopt;
-  return read_base_overlay_byte(overlay_, opts_, arenas_, va, meta_.writable_image_invalidated);
+  return read_base_overlay_byte(overlay_, opts_, arenas_, va, meta_.writable_image_invalidated,
+                                meta_.constant_memory_invalidated);
 }
 
 std::optional<uint64_t> EvalStateView::read_reg(const std::string& name) const {
@@ -682,8 +804,9 @@ std::optional<uint64_t> EvalWalkEnv::read_constant_image(VA va, unsigned bytes) 
   return val;
 }
 
-std::optional<uint8_t> EvalWalkEnv::read_base_image_byte(VA va, bool writable_invalidated) const {
-  return read_base_overlay_byte(overlay_, opts_, arenas_, va, writable_invalidated);
+std::optional<uint8_t> EvalWalkEnv::read_base_image_byte(VA va, bool writable_invalidated,
+                                                         bool constant_invalidated) const {
+  return read_base_overlay_byte(overlay_, opts_, arenas_, va, writable_invalidated, constant_invalidated);
 }
 
 std::optional<uint64_t> EvalWalkEnv::read_concrete_mem_u64(const EvalState& state, const WalkPathMeta& meta, VA va,
@@ -696,7 +819,7 @@ std::optional<uint64_t> EvalWalkEnv::read_concrete_mem_u64(const EvalState& stat
     if (c.kind == EvalCell::Known) {
       byte = c.byte;
     } else if (c.kind == EvalCell::Unset) {
-      auto b = read_base_image_byte(va + i, meta.writable_image_invalidated);
+      auto b = read_base_image_byte(va + i, meta.writable_image_invalidated, meta.constant_memory_invalidated);
       if (!b) return std::nullopt;
       byte = *b;
     } else {

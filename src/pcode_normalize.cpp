@@ -73,6 +73,15 @@ bool is_of_reg(const PCodeVarnode& vn) {
   return vn.space == VarnodeSpace::Register && vn.offset == X86FlagOffsets::kOF && vn.size == 1;
 }
 
+bool is_cf_reg(const PCodeVarnode& vn) {
+  return vn.space == VarnodeSpace::Register && vn.offset == X86FlagOffsets::kCF && vn.size == 1;
+}
+
+bool writes_overlap(const PCodeOp& op, const PCodeVarnode& vn) {
+  if (!op.output || op.output->space != vn.space || op.output->size == 0 || vn.size == 0) return false;
+  return op.output->offset < vn.offset + vn.size && vn.offset < op.output->offset + op.output->size;
+}
+
 /// Normalize SLEIGH's bit-by-bit intra-instruction loops for `bsf`, `bsr`, and `tzcnt` into
 /// branchless pure P-Code using `CPUI_LZCOUNT`, preserving all surrounding SLEIGH flag writes,
 /// memory loads, and partial/32-bit register writes.
@@ -372,6 +381,280 @@ void normalize_shr1_of(PCodeInsn& insn) {
   }
 }
 
+/// Normalize variable/immediate `RCL` and `RCR` (`C0/C1/D2/D3 /2` and `/3`) so `OF` is updated
+/// whenever the masked rotate count (`COUNT & 0x3F` for 64-bit, `COUNT & 0x1F` for 8/16/32-bit)
+/// equals 1 (`RCL`: `MSB(result) ^ CF`; `RCR`: `MSB(result) ^ MSB-1(result)`), preserving `OF`
+/// otherwise.
+void normalize_rcl_rcr_of(PCodeInsn& insn) {
+  auto& ops = insn.ops;
+  if (ops.size() < 8) return;
+
+  int64_t cf_write_idx = -1;
+  PCodeVarnode cf_vn{};
+  for (size_t i = 0; i < ops.size(); ++i) {
+    const auto opc = static_cast<ghidra::OpCode>(ops[i].opcode);
+    if (opc == ghidra::CPUI_BRANCH || opc == ghidra::CPUI_CBRANCH || opc == ghidra::CPUI_BRANCHIND ||
+        opc == ghidra::CPUI_CALL || opc == ghidra::CPUI_CALLIND || opc == ghidra::CPUI_CALLOTHER ||
+        opc == ghidra::CPUI_RETURN) {
+      return;
+    }
+    if (ops[i].output && is_of_reg(*ops[i].output)) {
+      return;
+    }
+    if (ops[i].output && is_cf_reg(*ops[i].output)) {
+      cf_write_idx = static_cast<int64_t>(i);
+      cf_vn = *ops[i].output;
+    }
+  }
+  if (cf_write_idx < 0) return;
+
+  auto find_last_def_before = [&](size_t before_idx, const PCodeVarnode& vn) -> int64_t {
+    for (int64_t k = static_cast<int64_t>(before_idx) - 1; k >= 0; --k) {
+      const auto& op = ops[static_cast<size_t>(k)];
+      if (!writes_overlap(op, vn)) continue;
+      if (*op.output == vn) return k;
+      return -2;  // Partial overlap
+    }
+    return -1;
+  };
+
+  auto has_later_write = [&](size_t after_idx, const PCodeVarnode& vn) -> bool {
+    for (size_t k = after_idx + 1; k < ops.size(); ++k) {
+      if (writes_overlap(ops[k], vn)) return true;
+    }
+    return false;
+  };
+
+  enum class CountKind { NoMatch, ConstNonOne, ConstOne, Dynamic };
+  auto classify_masked_count = [&](int64_t def_idx, const PCodeVarnode& vn, uint64_t expected_mask) -> CountKind {
+    if (def_idx < 0 || has_later_write(static_cast<size_t>(def_idx), vn)) return CountKind::NoMatch;
+    const auto& mop = ops[static_cast<size_t>(def_idx)];
+    if (mop.opcode == ghidra::CPUI_COPY && mop.inputs.size() == 1 && mop.inputs[0].space == VarnodeSpace::Const) {
+      return (mop.inputs[0].offset == 1) ? CountKind::ConstOne : CountKind::ConstNonOne;
+    }
+    if (mop.opcode == ghidra::CPUI_INT_AND && mop.inputs.size() == 2) {
+      const bool rhs_is_mask = is_const_val(mop.inputs[1], expected_mask);
+      const bool lhs_is_mask = is_const_val(mop.inputs[0], expected_mask);
+      if (rhs_is_mask || lhs_is_mask) {
+        const PCodeVarnode& other = rhs_is_mask ? mop.inputs[0] : mop.inputs[1];
+        if (other.space == VarnodeSpace::Const) {
+          return ((other.offset & expected_mask) == 1) ? CountKind::ConstOne : CountKind::ConstNonOne;
+        }
+        return CountKind::Dynamic;
+      }
+    }
+    return CountKind::NoMatch;
+  };
+
+  bool matched = false;
+  bool is_rcl = false;
+  bool is_64 = false;
+  uint32_t op_bytes = 0;
+  PCodeVarnode masked_cnt{};
+  bool is_const_one = false;
+  PCodeVarnode wide_or_res{};
+
+  for (size_t i = 0; i + 3 < ops.size(); ++i) {
+    const auto opc0 = static_cast<ghidra::OpCode>(ops[i].opcode);
+    if (opc0 != ghidra::CPUI_INT_LEFT && opc0 != ghidra::CPUI_INT_RIGHT) continue;
+    if (!ops[i].output || ops[i].inputs.size() != 2) continue;
+
+    const bool cand_rcl = (opc0 == ghidra::CPUI_INT_LEFT);
+    const ghidra::OpCode opp_shift = cand_rcl ? ghidra::CPUI_INT_RIGHT : ghidra::CPUI_INT_LEFT;
+    const PCodeVarnode& p1 = *ops[i].output;
+    const PCodeVarnode& val = ops[i].inputs[0];
+    const PCodeVarnode& cnt = ops[i].inputs[1];
+    if (p1.space != VarnodeSpace::Unique || val.space != VarnodeSpace::Unique || cnt.space != VarnodeSpace::Unique) {
+      continue;
+    }
+
+    const auto& op1 = ops[i + 1];
+    if (op1.opcode != ghidra::CPUI_INT_SUB || !op1.output || op1.inputs.size() != 2) continue;
+    if (op1.inputs[0].space != VarnodeSpace::Const || !(op1.inputs[1] == cnt)) continue;
+    const uint64_t mod_bits = op1.inputs[0].offset;
+    uint32_t cand_bytes = 0;
+    if (mod_bits == 9) cand_bytes = 1;
+    else if (mod_bits == 17) cand_bytes = 2;
+    else if (mod_bits == 33) cand_bytes = 4;
+    else if (mod_bits == 65) cand_bytes = 8;
+    else continue;
+
+    const PCodeVarnode& rem = *op1.output;
+    const auto& op2 = ops[i + 2];
+    if (op2.opcode != static_cast<uint32_t>(opp_shift) || !op2.output || op2.inputs.size() != 2) continue;
+    if (!(op2.inputs[0] == val) || !(op2.inputs[1] == rem)) continue;
+    const PCodeVarnode& p2 = *op2.output;
+
+    const auto& op3 = ops[i + 3];
+    if (op3.opcode != ghidra::CPUI_INT_OR || !op3.output || op3.inputs.size() != 2) continue;
+    if (!((op3.inputs[0] == p1 && op3.inputs[1] == p2) || (op3.inputs[0] == p2 && op3.inputs[1] == p1))) continue;
+    const PCodeVarnode& rot_out = *op3.output;
+
+    if (cand_bytes < 8) {
+      // 8/16/32-bit RCL/RCR rotates `(CF << B) | zext(dst)` in a 2*op_bytes wide Unique varnode.
+      const uint32_t wide_bytes = cand_bytes * 2;
+      const uint64_t bit_width = static_cast<uint64_t>(cand_bytes) * 8ULL;
+      if (val.size != wide_bytes || !(rot_out == val)) continue;
+      if (cf_write_idx <= static_cast<int64_t>(i + 3)) continue;
+      if (has_later_write(i + 3, val)) continue;
+
+      // Confirm `val` was packed with `CF << bit_width`.
+      const int64_t val_def = find_last_def_before(i, val);
+      if (val_def < 0 || ops[static_cast<size_t>(val_def)].opcode != ghidra::CPUI_INT_OR ||
+          ops[static_cast<size_t>(val_def)].inputs.size() != 2) {
+        continue;
+      }
+      auto is_cf_shifted = [&](const PCodeVarnode& cand_vn) -> bool {
+        const int64_t sh_def = find_last_def_before(static_cast<size_t>(val_def), cand_vn);
+        if (sh_def < 0) return false;
+        const auto& sh_op = ops[static_cast<size_t>(sh_def)];
+        if (sh_op.opcode != ghidra::CPUI_INT_LEFT || sh_op.inputs.size() != 2 ||
+            !is_const_val(sh_op.inputs[1], bit_width)) {
+          return false;
+        }
+        const int64_t z_def = find_last_def_before(static_cast<size_t>(sh_def), sh_op.inputs[0]);
+        if (z_def < 0) return false;
+        const auto& z_op = ops[static_cast<size_t>(z_def)];
+        return z_op.opcode == ghidra::CPUI_INT_ZEXT && z_op.inputs.size() == 1 && is_cf_reg(z_op.inputs[0]);
+      };
+      const auto& vop = ops[static_cast<size_t>(val_def)];
+      if (!is_cf_shifted(vop.inputs[0]) && !is_cf_shifted(vop.inputs[1])) continue;
+
+      // Confirm `CF` is extracted from `val & (1ULL << bit_width)`.
+      const auto& cf_op = ops[static_cast<size_t>(cf_write_idx)];
+      if (cf_op.opcode != ghidra::CPUI_INT_NOTEQUAL || cf_op.inputs.size() != 2 ||
+          (!is_const_val(cf_op.inputs[1], 0) && !is_const_val(cf_op.inputs[0], 0))) {
+        continue;
+      }
+      const PCodeVarnode& cf_cmp_in = is_const_val(cf_op.inputs[1], 0) ? cf_op.inputs[0] : cf_op.inputs[1];
+      const int64_t cf_and_def = find_last_def_before(static_cast<size_t>(cf_write_idx), cf_cmp_in);
+      if (cf_and_def <= static_cast<int64_t>(i + 3)) continue;
+      const auto& cf_and = ops[static_cast<size_t>(cf_and_def)];
+      const uint64_t cf_bit_mask = uint64_t{1} << bit_width;
+      if (cf_and.opcode != ghidra::CPUI_INT_AND || cf_and.inputs.size() != 2 ||
+          !((cf_and.inputs[0] == val && is_const_val(cf_and.inputs[1], cf_bit_mask)) ||
+            (cf_and.inputs[1] == val && is_const_val(cf_and.inputs[0], cf_bit_mask)))) {
+        continue;
+      }
+
+      // Recover the masked count `(COUNT & 0x1F)` before `% 9` / `% 17` for 8/16-bit forms.
+      PCodeVarnode cand_masked = cnt;
+      int64_t masked_def = find_last_def_before(i, cnt);
+      if (cand_bytes == 1 || cand_bytes == 2) {
+        if (masked_def < 0) continue;
+        const auto& rem_op = ops[static_cast<size_t>(masked_def)];
+        if (rem_op.opcode != ghidra::CPUI_INT_REM || rem_op.inputs.size() != 2 ||
+            !is_const_val(rem_op.inputs[1], mod_bits)) {
+          continue;
+        }
+        cand_masked = rem_op.inputs[0];
+        if (cand_masked.space != VarnodeSpace::Unique) continue;
+        masked_def = find_last_def_before(static_cast<size_t>(masked_def), cand_masked);
+      }
+      const CountKind ckind = classify_masked_count(masked_def, cand_masked, 31);
+      if (ckind == CountKind::ConstNonOne) return;
+      if (ckind == CountKind::NoMatch) continue;
+
+      matched = true;
+      is_rcl = cand_rcl;
+      is_64 = false;
+      op_bytes = cand_bytes;
+      masked_cnt = cand_masked;
+      is_const_one = (ckind == CountKind::ConstOne);
+      wide_or_res = val;
+      break;
+    }
+
+    // 64-bit RCL/RCR rotates `val` (8B) and merges shifted `old_cf` into `rot_out` (`p1`).
+    if (val.size != 8 || !(rot_out == p1) || i + 7 >= ops.size()) continue;
+    if (cf_write_idx <= static_cast<int64_t>(i + 7)) continue;
+    const auto& op4 = ops[i + 4];
+    const auto& op5 = ops[i + 5];
+    const auto& op6 = ops[i + 6];
+    const auto& op7 = ops[i + 7];
+    if (op4.opcode != ghidra::CPUI_INT_ZEXT || !op4.output || op4.output->size != 8 || op4.inputs.size() != 1) {
+      continue;
+    }
+    const int64_t old_cf_def = find_last_def_before(i, op4.inputs[0]);
+    if (old_cf_def < 0 || ops[static_cast<size_t>(old_cf_def)].opcode != ghidra::CPUI_COPY ||
+        ops[static_cast<size_t>(old_cf_def)].inputs.size() != 1 ||
+        !is_cf_reg(ops[static_cast<size_t>(old_cf_def)].inputs[0])) {
+      continue;
+    }
+    if (op5.opcode != ghidra::CPUI_INT_SUB || !op5.output || op5.inputs.size() != 2) continue;
+    const bool valid_cf_sh = cand_rcl ? (op5.inputs[0] == cnt && is_const_val(op5.inputs[1], 1))
+                                      : (is_const_val(op5.inputs[0], 64) && op5.inputs[1] == cnt);
+    if (!valid_cf_sh) continue;
+    if (op6.opcode != ghidra::CPUI_INT_LEFT || !op6.output || op6.inputs.size() != 2 ||
+        !(op6.inputs[0] == *op4.output) || !(op6.inputs[1] == *op5.output)) {
+      continue;
+    }
+    if (op7.opcode != ghidra::CPUI_INT_OR || !op7.output || !(*op7.output == rot_out) || op7.inputs.size() != 2 ||
+        !((op7.inputs[0] == rot_out && op7.inputs[1] == *op6.output) ||
+          (op7.inputs[1] == rot_out && op7.inputs[0] == *op6.output))) {
+      continue;
+    }
+    if (has_later_write(i + 7, rot_out)) continue;
+
+    const int64_t masked_def = find_last_def_before(i, cnt);
+    const CountKind ckind = classify_masked_count(masked_def, cnt, 63);
+    if (ckind == CountKind::ConstNonOne) return;
+    if (ckind == CountKind::NoMatch) continue;
+
+    matched = true;
+    is_rcl = cand_rcl;
+    is_64 = true;
+    op_bytes = 8;
+    masked_cnt = cnt;
+    is_const_one = (ckind == CountKind::ConstOne);
+    wide_or_res = rot_out;
+    break;
+  }
+
+  if (!matched) return;
+
+  UniqueAllocator uniq(ops);
+  PCodeVarnode of_vn;
+  of_vn.space = VarnodeSpace::Register;
+  of_vn.offset = X86FlagOffsets::kOF;
+  of_vn.size = 1;
+  of_vn.reg_name = "OF";
+
+  PCodeVarnode res_vn = wide_or_res;
+  if (!is_64) {
+    res_vn = uniq.alloc(op_bytes);
+    ops.push_back(make_op(ghidra::CPUI_SUBPIECE, res_vn, {wide_or_res, make_const_vn(0, 4)}));
+  }
+
+  PCodeVarnode msb = uniq.alloc(1);
+  ops.push_back(make_op(ghidra::CPUI_INT_SLESS, msb, {res_vn, make_const_vn(0, op_bytes)}));
+
+  PCodeVarnode new_of = is_const_one ? of_vn : uniq.alloc(1);
+  if (is_rcl) {
+    ops.push_back(make_op(ghidra::CPUI_INT_XOR, new_of, {msb, cf_vn}));
+  } else {
+    PCodeVarnode shl1 = uniq.alloc(op_bytes);
+    PCodeVarnode msb_m1 = uniq.alloc(1);
+    ops.push_back(make_op(ghidra::CPUI_INT_LEFT, shl1, {res_vn, make_const_vn(1, op_bytes)}));
+    ops.push_back(make_op(ghidra::CPUI_INT_SLESS, msb_m1, {shl1, make_const_vn(0, op_bytes)}));
+    ops.push_back(make_op(ghidra::CPUI_INT_XOR, new_of, {msb, msb_m1}));
+  }
+
+  if (!is_const_one) {
+    PCodeVarnode is_one = uniq.alloc(1);
+    PCodeVarnode mask = uniq.alloc(1);
+    PCodeVarnode inv_mask = uniq.alloc(1);
+    PCodeVarnode old_part = uniq.alloc(1);
+    PCodeVarnode new_part = uniq.alloc(1);
+    ops.push_back(make_op(ghidra::CPUI_INT_EQUAL, is_one, {masked_cnt, make_const_vn(1, masked_cnt.size)}));
+    ops.push_back(make_op(ghidra::CPUI_INT_2COMP, mask, {is_one}));
+    ops.push_back(make_op(ghidra::CPUI_INT_NEGATE, inv_mask, {mask}));
+    ops.push_back(make_op(ghidra::CPUI_INT_AND, old_part, {of_vn, inv_mask}));
+    ops.push_back(make_op(ghidra::CPUI_INT_AND, new_part, {new_of, mask}));
+    ops.push_back(make_op(ghidra::CPUI_INT_OR, of_vn, {old_part, new_part}));
+  }
+}
+
 /// Normalize `PUSHF`/`PUSHFD`/`PUSHFQ` so reserved bit 1 (`0x2`) is always set in the stored
 /// flags image (`rflags`/`eflags`/`flags`), matching x86/x86-64 hardware.
 void normalize_pushf_reserved_bit1(PCodeInsn& insn) {
@@ -568,6 +851,7 @@ void adjust_relative_pcode_branches_on_insert(std::vector<PCodeOp>& ops, int64_t
 void normalize_pcode_insn(PCodeInsn& insn, Arch arch, uint32_t lock_userop_idx, uint32_t unlock_userop_idx) {
   normalize_bitscan_loops(insn);
   normalize_shr1_of(insn);
+  normalize_rcl_rcr_of(insn);
   normalize_pushf_reserved_bit1(insn);
   normalize_x86_div_overflow(insn);
   normalize_locked_ram_varnodes(insn, arch, lock_userop_idx, unlock_userop_idx);

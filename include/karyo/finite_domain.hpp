@@ -10,6 +10,7 @@
 #include <vector>
 
 namespace llvm {
+class BasicBlock;
 class ConstantInt;
 class DominatorTree;
 class Value;
@@ -109,6 +110,12 @@ struct BooleanConeImplications {
 BooleanConeImplications analyze_boolean_cone_implications(
     const llvm::Value* root, uint32_t num_buckets, const std::function<int32_t(const llvm::APInt&)>& classify_output,
     uint32_t max_leaves = 12, const llvm::DominatorTree* dt = nullptr);
+
+/// Returns true iff lockstep predecessor correlation across `PHINode`s in `bb` is sound:
+/// `bb` must be reachable from entry, must not lie on any reachable CFG cycle (reducible or
+/// irreducible, bounded by an internal traversal cap), and no `PHINode` in `bb` may transitively
+/// depend on another `PHINode` in `bb`.
+bool is_lockstep_safe_block(const llvm::BasicBlock* bb, const llvm::DominatorTree& dt);
 
 /// Unified static finite-target evaluator combining:
 /// 1. Optional `undef`/`poison`/`freeze` rejection,

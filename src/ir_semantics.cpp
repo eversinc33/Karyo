@@ -626,9 +626,6 @@ std::optional<VA> extract_const_target_va_impl(const llvm::Value* ptr_val, const
   if (const auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(ptr_val)) {
     return extract_const_target_va_impl(bc->getOperand(0), dl, arch, depth + 1);
   }
-  if (const auto* fi = llvm::dyn_cast<llvm::FreezeInst>(ptr_val)) {
-    return extract_const_target_va_impl(fi->getOperand(0), dl, arch, depth + 1);
-  }
   if (const llvm::Value* iv = unwrap_inttoptr_operand(ptr_val)) {
     if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(iv); ci && ci->getValue().getActiveBits() <= 64) {
       return mask_va(ci->getZExtValue(), arch);
@@ -654,13 +651,23 @@ std::optional<VA> extract_const_target_va(const llvm::Value* ptr_val, const llvm
 
 llvm::Value* unwrap_target_int_offset(llvm::Value* ptr_op, const llvm::DataLayout& dl, int64_t& extra_const) {
   extra_const = 0;
+  std::optional<llvm::APInt> acc;
   while (auto* gep = llvm::dyn_cast_or_null<llvm::GEPOperator>(ptr_op)) {
-    llvm::APInt ap = gep_offset_apint(dl, gep);
-    if (!gep->accumulateConstantOffset(dl, ap) || !ap.isSignedIntN(64)) return nullptr;
-    int64_t next_const = 0;
-    if (__builtin_add_overflow(extra_const, ap.getSExtValue(), &next_const)) return nullptr;
-    extra_const = next_const;
+    const unsigned idx_bits = dl.getIndexTypeSizeInBits(gep->getType());
+    if (idx_bits == 0 || idx_bits > 64) return nullptr;
+    llvm::APInt ap(idx_bits, 0);
+    if (!gep->accumulateConstantOffset(dl, ap)) return nullptr;
+    if (!acc) {
+      acc = ap;
+    } else if (acc->getBitWidth() != idx_bits) {
+      return nullptr;
+    } else {
+      *acc += ap;
+    }
     ptr_op = gep->getPointerOperand();
+  }
+  if (acc) {
+    extra_const = acc->getSExtValue();
   }
   return unwrap_inttoptr_operand(ptr_op);
 }
@@ -1632,8 +1639,10 @@ AllocaProvenancePlan analyze_alloca_provenance(const llvm::Value* val, const llv
             }
           }
           push_state(gep, /*is_ptr=*/true, next_ok, next_off);
-        } else if (llvm::isa<llvm::BitCastOperator>(u) || llvm::isa<llvm::FreezeInst>(u)) {
+        } else if (llvm::isa<llvm::BitCastOperator>(u)) {
           push_state(u, /*is_ptr=*/true, cur.const_ok, cur.off);
+        } else if (llvm::isa<llvm::FreezeInst>(u)) {
+          push_state(u, /*is_ptr=*/true, false, 0);
         } else if (const auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(u)) {
           const bool ptr_ok = cur.const_ok && asc->getType()->isPointerTy() &&
                               dl.getPointerSizeInBits(asc->getType()->getPointerAddressSpace()) == alloca_ptr_bits;
@@ -1896,8 +1905,6 @@ AllocaProvenancePlan analyze_alloca_provenance(const llvm::Value* val, const llv
       }
     } else if (const auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(cur)) {
       res = check(bc->getOperand(0), depth + 1, sub_min_cycle_depth);
-    } else if (const auto* fr = llvm::dyn_cast<llvm::FreezeInst>(cur)) {
-      res = check(fr->getOperand(0), depth + 1, sub_min_cycle_depth);
     } else if (const auto* ci = llvm::dyn_cast<llvm::CastInst>(cur)) {
       auto opc = ci->getOpcode();
       if ((opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt) &&

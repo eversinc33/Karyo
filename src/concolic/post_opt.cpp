@@ -250,6 +250,34 @@ PostOptResult ConcolicPostOptimizer::run_full() {
     keep_calls = anchor_arena_allocas();
   }
 
+  // Guard entry-block arena-initializer `llvm.memcpy.p0.p1` calls as volatile until the final
+  // `promote_all_arenas(false)` finishes so Round-1 `instcombine` cannot lower them into
+  // `addrspace(1)` loads that `promote_memory_arena` would rewrite into uninitialized self-loads.
+  std::vector<llvm::WeakVH> guarded_init_memcpys;
+  {
+    llvm::DenseSet<const llvm::AllocaInst*> non_stack_arenas;
+    for (size_t i = 0; i < arena_allocas_.size(); ++i) {
+      if (static_cast<int>(i) == ctx_.stack_alloca_idx) continue;
+      if (auto* ai = live_arena_alloca(i)) {
+        non_stack_arenas.insert(ai);
+      }
+    }
+    if (!non_stack_arenas.empty()) {
+      for (llvm::Instruction& I : fn_->getEntryBlock()) {
+        auto* mci = llvm::dyn_cast<llvm::MemCpyInst>(&I);
+        if (!mci || mci->isVolatile() || mci->getSourceAddressSpace() != kTargetAS ||
+            mci->getDestAddressSpace() != ir::kLocalAS) {
+          continue;
+        }
+        const llvm::Value* dst_base = llvm::getUnderlyingObject(mci->getRawDest(), 32);
+        if (auto* ai = llvm::dyn_cast_or_null<llvm::AllocaInst>(dst_base); ai && non_stack_arenas.contains(ai)) {
+          mci->setVolatile(llvm::ConstantInt::getTrue(*lctx_));
+          guarded_init_memcpys.push_back(mci);
+        }
+      }
+    }
+  }
+
   // Round 1: Collapse straight-line handler blocks + SROA on unanchored register/local allocas.
   // When `fold_luts_before_gvn` is enabled, substitute `instsimplify` for `instcombine` until the
   // Round-2 pre-GVN LUT sweep finishes (so diamond/switch LUT loads are never sunk across PHIs
@@ -307,6 +335,14 @@ PostOptResult ConcolicPostOptimizer::run_full() {
   // fold Constant `OverlayMap` loads (never recreating an already-scalarized zero-init arena).
   passes::fold_overlay_constants(*mod_, ctx_.arch, ctx_.overlay);
   promote_all_arenas(/*allow_create_new=*/false);
+
+  // Restore non-volatile semantics on guarded entry arena initializers so Round-2/3 SROA and DSE
+  // can lower live initializers and eliminate dead ones when overwritten before being read.
+  for (const llvm::WeakVH& vh : guarded_init_memcpys) {
+    if (auto* mci = llvm::dyn_cast_or_null<llvm::MemCpyInst>(vh); mci && mci->getParent()) {
+      mci->setVolatile(llvm::ConstantInt::getFalse(*lctx_));
+    }
+  }
 
   // Once Round-1 anchors are gone, eliminate dead stores and dead loads on unescaped arenas
   // so dead `@karyo.intrinsic.clobber_range` calls can be pruned before Round-2 SROA.
@@ -510,11 +546,18 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
       }
       return check_bounded_range(out_r, stk_size);
     }
-    if (gep->getNumIndices() == 1 && gep->getSourceElementType()->isIntegerTy(8)) {
+    if (gep->getNumIndices() == 1 && gep->getSourceElementType()->isIntegerTy(8) &&
+        gep->getOperand(1)->getType()->isIntegerTy()) {
       llvm::ConstantRange r = ir::compute_value_range_native(gep->getOperand(1), dl, 8, nullptr, gep->getParent());
       if (r.isEmptySet() || r.isFullSet()) return false;
+      const unsigned gep_idx_bits = dl.getIndexTypeSizeInBits(gep->getType());
+      if (r.getBitWidth() < gep_idx_bits) {
+        r = r.signExtend(gep_idx_bits);
+      } else if (r.getBitWidth() > gep_idx_bits) {
+        r = r.truncate(gep_idx_bits);
+      }
       if (r.getBitWidth() < idx_bits) {
-        r = (ctx_.arch == Arch::X86) ? r.signExtend(idx_bits) : r.zeroExtend(idx_bits);
+        r = r.signExtend(idx_bits);
       } else if (r.getBitWidth() > idx_bits) {
         r = r.truncate(idx_bits);
       }
@@ -575,6 +618,9 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
   std::vector<llvm::MemSetInst*> whole_memsets;
   std::vector<llvm::Instruction*> dead_ptr_casts_or_geps;
   std::vector<DynGepInfo> root_dyn_geps;
+  bool has_any_dyn_gep = false;
+  uint64_t dyn_gep_min = stk_size;
+  uint64_t dyn_gep_max = 0;
   std::vector<PtiRootInfo> pti_roots;
   std::vector<MemAccess> mem_accesses;
   std::unordered_map<const llvm::LoadInst*, size_t> load_idx_map;
@@ -600,6 +646,11 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
         uint64_t next_off = 0;
         if (!analyze_gep_range(gep, cur.range, next_r, next_const, next_off, cur.is_const, cur.const_off)) {
           return false;
+        }
+        if (!next_const) {
+          has_any_dyn_gep = true;
+          dyn_gep_min = std::min<uint64_t>(dyn_gep_min, next_r.getUnsignedMin().getZExtValue());
+          dyn_gep_max = std::max<uint64_t>(dyn_gep_max, next_r.getUnsignedMax().getZExtValue());
         }
         if (cur.is_const && !next_const) {
           root_dyn_geps.push_back(DynGepInfo{gep, cur.const_off, next_r});
@@ -696,23 +747,21 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
   bool has_unbounded_escape = false;
   uint64_t esc_lo = stk_size;
   uint64_t esc_hi = 0;
-  uint64_t min_anchor_off = stk_size;
-  uint64_t max_anchor_off = 0;
   std::vector<SelfStore> self_stores;
   std::unordered_map<llvm::StoreInst*, size_t> self_store_map;
 
-  auto record_anchor = [&](const IntRange& r) {
-    if (r.has_value() && !r->isEmptySet() && !r->isFullSet() && !r->isWrappedSet() && !r->getSignedMin().isNegative()) {
-      min_anchor_off = std::min<uint64_t>(min_anchor_off, r->getUnsignedMin().getZExtValue());
-      max_anchor_off = std::max<uint64_t>(max_anchor_off, r->getUnsignedMax().getZExtValue());
+  auto try_bounded_range = [&](const llvm::ConstantRange& r) -> IntRange {
+    if (r.isEmptySet() || r.isFullSet() || r.isWrappedSet() || r.getSignedMin().isNegative() ||
+        r.getUnsignedMax().ugt(stk_size)) {
+      return std::nullopt;
     }
+    return r;
   };
+
   auto record_escape = [&](const IntRange& r) {
     has_real_escape = true;
-    if (!r.has_value() || r->isEmptySet() || r->isFullSet() || r->isWrappedSet() || r->getSignedMin().isNegative() ||
-        r->getUnsignedMax().ugt(stk_size)) {
+    if (!r.has_value() || !try_bounded_range(*r).has_value()) {
       has_unbounded_escape = true;
-      record_anchor(r);
       return;
     }
     esc_lo = std::min<uint64_t>(esc_lo, r->getUnsignedMin().getZExtValue());
@@ -721,6 +770,7 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
 
   std::vector<std::pair<llvm::Value*, IntRange>> int_work;
   llvm::DenseMap<const llvm::Value*, std::pair<bool, IntRange>> int_seen;
+  llvm::DenseMap<const llvm::Value*, unsigned> int_widen_count;
 
   auto push_int = [&](llvm::Value* v, const IntRange& rng) {
     auto it = int_seen.find(v);
@@ -736,10 +786,18 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
       return;
     }
     if (it->second.second->getBitWidth() == rng->getBitWidth()) {
-      llvm::ConstantRange merged = it->second.second->unionWith(*rng);
-      if (merged != *it->second.second) {
-        it->second.second = merged;
-        int_work.emplace_back(v, merged);
+      IntRange merged = try_bounded_range(it->second.second->unionWith(*rng));
+      if (!merged.has_value()) {
+        it->second.second = std::nullopt;
+        int_work.emplace_back(v, std::nullopt);
+      } else if (*merged != *it->second.second) {
+        if (++int_widen_count[v] > 8) {
+          it->second.second = std::nullopt;
+          int_work.emplace_back(v, std::nullopt);
+        } else {
+          it->second.second = merged;
+          int_work.emplace_back(v, merged);
+        }
       }
     } else {
       it->second.second = std::nullopt;
@@ -751,14 +809,6 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
     if (pr.pti->use_empty()) continue;
     push_int(pr.pti, pr.range);
   }
-
-  auto try_bounded_range = [&](const llvm::ConstantRange& r) -> IntRange {
-    if (r.isEmptySet() || r.isFullSet() || r.isWrappedSet() || r.getSignedMin().isNegative() ||
-        r.getUnsignedMax().ugt(stk_size)) {
-      return std::nullopt;
-    }
-    return r;
-  };
 
   ir::CfgReachabilityCache cfg_reach;
 
@@ -777,14 +827,19 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
         IntRange out_r = std::nullopt;
         if (cur_r.has_value()) {
           unsigned bw = cur_r->getBitWidth();
-          if (bo->getOpcode() == llvm::Instruction::Add) {
+          const bool is_add_like =
+              bo->getOpcode() == llvm::Instruction::Add ||
+              (bo->getOpcode() == llvm::Instruction::Or && llvm::isa<llvm::PossiblyDisjointInst>(bo) &&
+               llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint());
+          if (is_add_like && !(bo->getOperand(0) == cur_i && bo->getOperand(1) == cur_i)) {
             llvm::Value* other = (bo->getOperand(0) == cur_i) ? bo->getOperand(1) : bo->getOperand(0);
             llvm::ConstantRange orng = ir::compute_value_range_native(other, dl, 8, nullptr, bo->getParent());
             if (!orng.isEmptySet() && !orng.isFullSet()) {
               if (orng.getBitWidth() != bw) orng = orng.sextOrTrunc(bw);
               out_r = try_bounded_range(cur_r->add(orng));
             }
-          } else if (bo->getOpcode() == llvm::Instruction::Sub && bo->getOperand(0) == cur_i) {
+          } else if (bo->getOpcode() == llvm::Instruction::Sub && bo->getOperand(0) == cur_i &&
+                     bo->getOperand(1) != cur_i) {
             llvm::ConstantRange orng =
                 ir::compute_value_range_native(bo->getOperand(1), dl, 8, nullptr, bo->getParent());
             if (!orng.isEmptySet() && !orng.isFullSet()) {
@@ -793,27 +848,61 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
             }
           }
         }
-        if (!out_r.has_value()) record_anchor(cur_r);
         push_int(bo, out_r);
       } else if (auto* ci = llvm::dyn_cast<llvm::CastInst>(inst)) {
         auto opc = ci->getOpcode();
         if (opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt || opc == llvm::Instruction::Trunc ||
             opc == llvm::Instruction::BitCast) {
-          record_anchor(cur_r);
           push_int(ci, std::nullopt);
+        } else if (auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(ci)) {
+          bool direct_mem_only = true;
+          uint64_t max_access_bytes = 0;
+          for (const llvm::User* pu : itp->users()) {
+            llvm::Type* access_ty = nullptr;
+            if (const auto* li = llvm::dyn_cast<llvm::LoadInst>(pu); li && li->getPointerOperand() == itp) {
+              access_ty = li->getType();
+            } else if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(pu);
+                       si && si->getPointerOperand() == itp && si->getValueOperand() != itp) {
+              access_ty = si->getValueOperand()->getType();
+            } else {
+              direct_mem_only = false;
+              break;
+            }
+            const llvm::TypeSize tsz = dl.getTypeStoreSize(access_ty);
+            if (tsz.isScalable() || tsz.getFixedValue() == 0) {
+              direct_mem_only = false;
+              break;
+            }
+            max_access_bytes = std::max<uint64_t>(max_access_bytes, tsz.getFixedValue());
+          }
+          if (!direct_mem_only || !cur_r.has_value() || !try_bounded_range(*cur_r).has_value() ||
+              max_access_bytes > stk_size || cur_r->getUnsignedMax().getZExtValue() > stk_size - max_access_bytes) {
+            record_escape(std::nullopt);
+          } else {
+            has_real_escape = true;
+            esc_lo = std::min<uint64_t>(esc_lo, cur_r->getUnsignedMin().getZExtValue());
+            esc_hi = std::max<uint64_t>(esc_hi, cur_r->getUnsignedMax().getZExtValue() + max_access_bytes);
+          }
         } else {
           record_escape(cur_r);
         }
-      } else if (llvm::isa<llvm::SelectInst>(inst) || llvm::isa<llvm::PHINode>(inst) ||
-                 llvm::isa<llvm::FreezeInst>(inst)) {
-        if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(inst)) {
-          push_int(fr, cur_r);
+      } else if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(inst)) {
+        push_int(fr, cur_r);
+      } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+        if (sel->getTrueValue() == cur_i || sel->getFalseValue() == cur_i) {
+          push_int(sel, cur_r);
         } else {
-          record_anchor(cur_r);
-          push_int(inst, std::nullopt);
+          push_int(sel, std::nullopt);
         }
+      } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+        push_int(phi, cur_r);
       } else if (llvm::isa<llvm::ICmpInst>(inst)) {
         continue;
+      } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(inst);
+                 ii && ii->doesNotAccessMemory() && !ii->getType()->isVoidTy()) {
+        push_int(ii, std::nullopt);
+      } else if (llvm::isa<llvm::ExtractValueInst>(inst)) {
+        push_int(inst, std::nullopt);
       } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(inst)) {
         if (si->getValueOperand() == cur_i) {
           if (auto sit = const_store_idx_map.find(si); sit != const_store_idx_map.end()) {
@@ -847,14 +936,6 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
   }
 
   // Phase 3: Compute escaped interval `[esc_lo, esc_hi)` cleanly via fixed-point overlap closure.
-  auto overlaps_any_load_or_clobber = [&](uint64_t lo, uint64_t hi) -> bool {
-    for (size_t idx : non_store_indices) {
-      const MemAccess& ma = mem_accesses[idx];
-      if (ma.lo >= ma.hi) continue;
-      if (ma.lo < hi && ma.hi > lo) return true;
-    }
-    return false;
-  };
   auto reachable_load_or_clobber_after_store = [&](const llvm::StoreInst* src_si, uint64_t lo, uint64_t hi) -> bool {
     for (size_t idx : non_store_indices) {
       const MemAccess& ma = mem_accesses[idx];
@@ -906,15 +987,26 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
     return erased;
   }
 
+  // An unbounded escaped stack pointer has no sound lower/upper offset bound; preserve the full arena.
+  if (has_unbounded_escape) return false;
+
   const uint64_t top_va_off = ctx_.opts.stack_top - ctx_.arenas[ctx_.stack_alloca_idx].base_va;
   const uint64_t stack_top_off = std::min<uint64_t>(stk_size, top_va_off);
   const uint64_t init_esc_hi_from_sinks = esc_hi;
 
   esc_hi = std::max<uint64_t>(esc_hi, stack_top_off);
-  for (const DynGepInfo& dg : root_dyn_geps) {
-    esc_lo = std::min<uint64_t>(esc_lo, dg.range.getUnsignedMin().getZExtValue());
-    if (dg.range.getUnsignedMax().getZExtValue() >= stack_top_off) {
+  if (has_any_dyn_gep) {
+    esc_lo = std::min<uint64_t>(esc_lo, dyn_gep_min);
+    if (dyn_gep_max >= stack_top_off) {
       esc_hi = stk_size;
+    } else {
+      esc_hi = std::max<uint64_t>(esc_hi, dyn_gep_max);
+    }
+  }
+  for (const MemAccess& ma : mem_accesses) {
+    if (!ma.is_const && ma.lo < ma.hi) {
+      esc_lo = std::min<uint64_t>(esc_lo, ma.lo);
+      esc_hi = std::max<uint64_t>(esc_hi, ma.hi);
     }
   }
   if (init_esc_hi_from_sinks > stack_top_off) {
@@ -932,18 +1024,10 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
   // when unused by loads/clobbers/escapes, so dead callee-saved pushes scalarize in `priv`.
   uint64_t trim_hi = esc_hi;
   if (esc_hi == stack_top_off) {
-    while (trim_hi >= ptr_bytes_ && init_esc_hi_from_sinks <= trim_hi - ptr_bytes_ &&
-           (!has_unbounded_escape || max_anchor_off <= trim_hi - ptr_bytes_)) {
+    while (trim_hi >= ptr_bytes_ && init_esc_hi_from_sinks <= trim_hi - ptr_bytes_) {
       const uint64_t w_lo = trim_hi - ptr_bytes_;
       const uint64_t w_hi = trim_hi;
-      bool dyn_overlap = false;
-      for (const DynGepInfo& dg : root_dyn_geps) {
-        if (dg.range.getUnsignedMax().getZExtValue() > w_lo) {
-          dyn_overlap = true;
-          break;
-        }
-      }
-      if (dyn_overlap) break;
+      if (has_any_dyn_gep && dyn_gep_max > w_lo) break;
       bool has_entry_store = false;
       bool unsafe = false;
       for (const MemAccess& ma : mem_accesses) {
@@ -963,33 +1047,16 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
     esc_hi = trim_hi;
   }
 
-  uint64_t min_live_access_lo = stk_size;
-  for (const MemAccess& ma : mem_accesses) {
-    if (ma.kind == MemAccess::Kind::Store) {
-      auto* si = llvm::cast<llvm::StoreInst>(ma.inst);
-      if (dead_self_stores.contains(si)) continue;
-      if (ma.is_const && ma.is_entry_reg_store && ma.lo >= trim_hi && ma.hi <= stack_top_off) continue;
-      if (ma.is_const && ma.lo >= stack_top_off && !overlaps_any_load_or_clobber(ma.lo, ma.hi)) continue;
-    }
-    min_live_access_lo = std::min<uint64_t>(min_live_access_lo, ma.lo);
-  }
-
   for (unsigned iter = 0; iter < 64; ++iter) {
     const uint64_t prev_lo = esc_lo;
     const uint64_t prev_hi = esc_hi;
-    const bool prev_unb = has_unbounded_escape;
 
-    if (has_unbounded_escape) {
-      esc_lo = std::min({esc_lo, min_anchor_off, min_live_access_lo});
-    }
     esc_lo &= ~0xFULL;
     if (esc_lo >= esc_hi) break;
 
     for (const SelfStore& ss : self_stores) {
       if (ss.slot_lo < esc_hi && ss.slot_hi > esc_lo) {
-        if (ss.val_range.has_value() && !ss.val_range->isEmptySet() && !ss.val_range->isFullSet() &&
-            !ss.val_range->isWrappedSet() && !ss.val_range->getSignedMin().isNegative() &&
-            ss.val_range->getUnsignedMax().ule(stk_size)) {
+        if (ss.val_range.has_value() && try_bounded_range(*ss.val_range).has_value()) {
           esc_lo = std::min<uint64_t>(esc_lo, ss.val_range->getUnsignedMin().getZExtValue());
           const uint64_t vmax = ss.val_range->getUnsignedMax().getZExtValue();
           if (vmax >= stack_top_off) {
@@ -998,19 +1065,19 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
             esc_hi = std::max<uint64_t>(esc_hi, vmax);
           }
         } else {
-          has_unbounded_escape = true;
+          return false;
         }
       }
     }
     for (const MemAccess& ma : mem_accesses) {
-      if (!ma.is_const) continue;
+      if (ma.lo >= ma.hi) continue;
       if (ma.lo < esc_hi && ma.hi > esc_lo) {
         esc_lo = std::min<uint64_t>(esc_lo, ma.lo);
         esc_hi = std::min<uint64_t>(stk_size, std::max<uint64_t>(esc_hi, ma.hi));
       }
     }
     esc_lo &= ~0xFULL;
-    if (esc_lo == prev_lo && esc_hi == prev_hi && has_unbounded_escape == prev_unb) break;
+    if (esc_lo == prev_lo && esc_hi == prev_hi) break;
   }
 
   if (esc_lo >= esc_hi) return false;
@@ -1087,7 +1154,14 @@ bool ConcolicPostOptimizer::partition_and_compact_stack_arena() {
     llvm::Value* new_idx = idx;
     if (delta != 0) {
       llvm::IRBuilder<> gb(dg.gep);
-      new_idx = gb.CreateAdd(idx, llvm::ConstantInt::get(idx->getType(), static_cast<uint64_t>(delta)));
+      llvm::Type* idx_ty = dl.getIndexType(esc_ai->getType());
+      llvm::Value* wide_idx = idx;
+      if (idx->getType()->getIntegerBitWidth() < idx_ty->getIntegerBitWidth()) {
+        wide_idx = gb.CreateSExt(idx, idx_ty);
+      } else if (idx->getType()->getIntegerBitWidth() > idx_ty->getIntegerBitWidth()) {
+        wide_idx = gb.CreateTrunc(idx, idx_ty);
+      }
+      new_idx = gb.CreateAdd(wide_idx, llvm::ConstantInt::get(idx_ty, static_cast<uint64_t>(delta)));
     }
     dg.gep->setOperand(0, esc_ai);
     dg.gep->setOperand(1, new_idx);

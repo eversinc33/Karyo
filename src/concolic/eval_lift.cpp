@@ -514,8 +514,24 @@ class DirectSsaLifter {
     return aora_base_;
   }
 
+  llvm::Value* get_caller_stack_base_int() {
+    if (caller_stack_base_int_) return caller_stack_base_int_;
+    llvm::Value* aora = get_entry_aora_base();
+    auto ins_it = llvm::cast<llvm::Instruction>(aora)->getIterator();
+    ++ins_it;
+    llvm::IRBuilder<> eb(entry_bb_, ins_it);
+    caller_stack_base_int_ = eb.CreatePtrToInt(aora, iptr_ty_, "karyo_caller_stack_base");
+    return caller_stack_base_int_;
+  }
+
   llvm::Value* emit_stack_va_ir(VA stack_va, unsigned bits, llvm::IRBuilder<>& ir) {
     auto* dst_ty = llvm::Type::getIntNTy(*ctx_, bits);
+    if (env_.is_caller_stack_va(stack_va, 1)) {
+      llvm::Value* base_int = get_caller_stack_base_int();
+      const uint64_t rel = stack_va - env_.opts().stack_top;
+      llvm::Value* v = (rel == 0) ? base_int : ir.CreateAdd(base_int, llvm::ConstantInt::get(iptr_ty_, rel));
+      return (v->getType() == dst_ty) ? v : ir.CreateZExtOrTrunc(v, dst_ty);
+    }
     llvm::Value* base_int = get_stack_base_int();
     const int sidx = env_.stack_alloca_idx();
     if (!base_int || sidx < 0) {
@@ -640,6 +656,15 @@ class DirectSsaLifter {
         global_emitted_[id] = sb;
         return sb;
       }
+      case UnknownOrigin::Kind::CallerStackBase: {
+        llvm::Value* csb = get_caller_stack_base_int();
+        if (csb->getType()->getIntegerBitWidth() != vbits) {
+          llvm::IRBuilder<> eb(entry_bb_, entry_bb_->getTerminator()->getIterator());
+          csb = coerce_pcode_int(eb, csb, vbits);
+        }
+        global_emitted_[id] = csb;
+        return csb;
+      }
       case UnknownOrigin::Kind::WayPhi: {
         if (!node_entry_bb_.contains(orig.node_id)) {
           throw std::runtime_error("eval_lift: WayPhi references unreachable node " + std::to_string(orig.node_id));
@@ -685,7 +710,7 @@ class DirectSsaLifter {
     const ValueGraph::Node& n = graph_.node(id);
     if (n.kind == ValueGraph::Kind::Constant) {
       if (materialize_if_const_stack && env_.opts().fresh_stack && n.bits == ptr_bits_ &&
-          env_.is_local_stack_va(n.imm)) {
+          env_.is_stack_frame_va(n.imm)) {
         set_spec(false);
         return emit_stack_va_ir(n.imm, n.bits, ir);
       }
@@ -817,8 +842,7 @@ class DirectSsaLifter {
     if (out_is_elided_stack_store) *out_is_elided_stack_store = false;
     std::optional<VA> cva = graph_.constant_of(addr_id);
     if (!cva && walk_.stack_base_val() != 0 && env_.opts().fresh_stack) {
-      cva = try_extract_stack_base_va(graph_, addr_id, walk_.stack_base_val(), env_.opts().stack_base,
-                                      env_.stack_arena_end(), ptr_bits_);
+      cva = try_extract_stack_frame_va(graph_, addr_id, walk_.stack_base_val(), walk_.caller_stack_base_val(), env_);
     }
     if (cva) {
       const VA va = *cva;
@@ -1498,6 +1522,7 @@ class DirectSsaLifter {
   std::vector<llvm::AllocaInst*> arena_allocas_;
   llvm::Value* stack_base_int_ = nullptr;
   llvm::Value* aora_base_ = nullptr;
+  llvm::Value* caller_stack_base_int_ = nullptr;
   std::unordered_map<uint32_t, llvm::Value*> entry_reg_cache_;
 
   std::unordered_map<uint32_t, llvm::BasicBlock*> node_entry_bb_;

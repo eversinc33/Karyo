@@ -4,6 +4,7 @@
 #include <karyo/smt_engine.hpp>
 #include <karyo/smt_ir_eval.hpp>
 
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace karyo {
@@ -202,12 +204,18 @@ bool SmtEngine::prove_pure_return_constant(const llvm::Module& mod, const llvm::
     }
 
     bool unsound = false;
+    bool cur_eval_saw_undef = false;
+    llvm::DenseSet<const llvm::Value*> undef_tainted;
+    llvm::DenseSet<const llvm::Value*> undef_read_once;
     smt::Expr ub = ctx.bool_val(false);
 
     const unsigned dl_ptr_bits = mod.getDataLayout().getPointerSizeInBits(kTargetAS);
     const uint32_t eval_ptr_bits = (dl_ptr_bits == 32u || dl_ptr_bits == 64u) ? dl_ptr_bits : 64u;
     SmtIREvalContext eval_ctx{ctx, eval_ptr_bits, {}, {}, {}, {}, {}};
     eval_ctx.fresh_sym = [&](const char* prefix, unsigned bw) -> smt::Expr {
+      if (std::string_view(prefix) == "undef") {
+        cur_eval_saw_undef = true;
+      }
       return ctx.bv_const((std::string(prefix) + "_" + std::to_string(sym_id++)).c_str(), bw);
     };
     eval_ctx.on_ub = [&](const smt::Expr& defined, const smt::Expr& total_res, unsigned /*bw*/) -> smt::Expr {
@@ -217,6 +225,12 @@ bool SmtEngine::prove_pure_return_constant(const llvm::Module& mod, const llvm::
     eval_ctx.on_poison = [&](const llvm::Value*, const std::string&) { unsound = true; };
     eval_ctx.on_unsound = [&](const llvm::Value*, const std::string&) { unsound = true; };
     eval_ctx.eval_operand = [&](const llvm::Value* v) -> smt::Expr {
+      if (undef_tainted.contains(v)) {
+        cur_eval_saw_undef = true;
+        if (!undef_read_once.insert(v).second) {
+          unsound = true;
+        }
+      }
       if (auto it = env.find(v); it != env.end()) return it->second;
       SmtEvalResult pv = smt_eval_pure_value(v, eval_ctx);
       if (pv.ok()) return *pv.expr;
@@ -229,11 +243,17 @@ bool SmtEngine::prove_pure_return_constant(const llvm::Module& mod, const llvm::
       if (const auto* intr = llvm::dyn_cast<llvm::IntrinsicInst>(&I)) {
         if (is_overflow_intrinsic(intr->getIntrinsicID())) continue;
       }
+      cur_eval_saw_undef = false;
       SmtEvalResult res = smt_eval_pure_instruction(&I, eval_ctx);
       if (unsound || !res.ok()) return false;
+      if (!llvm::isa<llvm::FreezeInst>(&I) && cur_eval_saw_undef && !I.getType()->isVoidTy()) {
+        undef_tainted.insert(&I);
+      }
+      cur_eval_saw_undef = false;
       env.insert_or_assign(&I, std::move(*res.expr));
     }
 
+    cur_eval_saw_undef = false;
     smt::Expr ret_e = eval_ctx.eval_operand(ret->getReturnValue());
     if (unsound) return false;
 

@@ -307,11 +307,34 @@ EquivResult SmtEngine::verify_equiv(const LiftedModule& mod_a, const LiftedModul
       if (ub_res != smt::Result::UNSAT) {
         result.status = EquivStatus::Unknown;
         result.equivalent = false;
-        result.reason =
-            (remaining_budget_ms(deadline) == 0)
-                ? "Bitwuzla solver returned unknown / timed out"
-                : "Undefined behavior (division/remainder/shift/unreachable) is reachable; cannot prove equivalence";
+        result.reason = (remaining_budget_ms(deadline) == 0)
+                            ? "Bitwuzla solver returned unknown / timed out"
+                            : "Undefined behavior (division/remainder/shift/undef/unreachable) is reachable; cannot "
+                              "prove equivalence";
         return result;
+      }
+    }
+
+    if (!sa.indirect_jumps.empty() || !sb.indirect_jumps.empty()) {
+      smt::Expr any_ind = ctx.bool_val(false);
+      for (const auto& site : sa.indirect_jumps) {
+        any_ind = any_ind || site.reach;
+      }
+      for (const auto& site : sb.indirect_jumps) {
+        any_ind = any_ind || site.reach;
+      }
+      any_ind = any_ind.simplify();
+      if (!any_ind.is_false()) {
+        std::optional<smt::Solver> ind_solver;
+        auto ind_res = run_non_incremental(any_ind, smt::ModelMode::Disabled, ind_solver);
+        if (ind_res != smt::Result::UNSAT) {
+          result.status = EquivStatus::Unknown;
+          result.equivalent = false;
+          result.reason = (remaining_budget_ms(deadline) == 0)
+                              ? "Bitwuzla solver returned unknown / timed out"
+                              : "Unresolved indirect jump is reachable; cannot prove equivalence";
+          return result;
+        }
       }
     }
 

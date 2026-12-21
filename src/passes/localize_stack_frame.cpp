@@ -925,10 +925,13 @@ uint32_t pushdown_dynamic_frame_geps(llvm::Function& fn, llvm::AllocaInst* frame
 }  // namespace
 
 uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
-  auto* nmd = mod.getNamedMetadata(intrinsics::kMdLocalFrame);
-  if (!nmd || nmd->getNumOperands() == 0) return 0;
-  auto* md = nmd->getOperand(0);
-  if (!md || md->getNumOperands() < 5) return 0;
+  struct LocalFrameMeta {
+    VA stack_base = 0;
+    VA stack_top = 0;
+    VA frame_lo = 0;
+    VA frame_hi = 0;
+    std::string alloca_name;
+  };
 
   auto get_u64 = [](const llvm::MDOperand& op, uint64_t& out) -> bool {
     if (auto* cam = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(op.get())) {
@@ -939,42 +942,52 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
     }
     return false;
   };
-  VA stack_base = 0, stack_top = 0, frame_lo = 0, frame_hi = 0;
-  if (!get_u64(md->getOperand(0), stack_base) || !get_u64(md->getOperand(1), stack_top) ||
-      !get_u64(md->getOperand(2), frame_lo) || !get_u64(md->getOperand(3), frame_hi)) {
-    return 0;
-  }
-  auto* name_mds = llvm::dyn_cast_or_null<llvm::MDString>(md->getOperand(4).get());
-  if (!name_mds || stack_base >= stack_top) return 0;
-  std::string alloca_name = name_mds->getString().str();
+
+  auto parse_meta = [&](const llvm::MDNode* md, LocalFrameMeta& out) -> bool {
+    if (!md || md->getNumOperands() < 5) return false;
+    if (!get_u64(md->getOperand(0), out.stack_base) || !get_u64(md->getOperand(1), out.stack_top) ||
+        !get_u64(md->getOperand(2), out.frame_lo) || !get_u64(md->getOperand(3), out.frame_hi)) {
+      return false;
+    }
+    auto* name_mds = llvm::dyn_cast_or_null<llvm::MDString>(md->getOperand(4).get());
+    if (!name_mds || out.stack_base >= out.stack_top) return false;
+    out.alloca_name = name_mds->getString().str();
+    return true;
+  };
 
   llvm::LLVMContext& ctx = mod.getContext();
+  const unsigned md_kind = ctx.getMDKindID(intrinsics::kMdLocalFrame);
+  auto* nmd = mod.getNamedMetadata(intrinsics::kMdLocalFrame);
+  std::optional<LocalFrameMeta> mod_meta;
+  if (nmd && nmd->getNumOperands() > 0) {
+    LocalFrameMeta parsed;
+    if (parse_meta(nmd->getOperand(0), parsed)) {
+      mod_meta = std::move(parsed);
+    }
+  }
+
+  size_t defined_fn_count = 0;
+  bool any_fn_meta = false;
+  for (const llvm::Function& F : mod) {
+    if (F.isDeclaration() || F.empty()) continue;
+    ++defined_fn_count;
+    if (F.getMetadata(md_kind) != nullptr) any_fn_meta = true;
+  }
+  if (defined_fn_count == 0 || (!mod_meta && !any_fn_meta)) return 0;
+
   const uint32_t ptr_bits = arch_ptr_size(arch) * 8;
   auto* iptr_ty = llvm::Type::getIntNTy(ctx, ptr_bits);
   auto* i8_ty = llvm::Type::getInt8Ty(ctx);
   auto* i64_ty = llvm::Type::getInt64Ty(ctx);
   auto* ptr0_ty = llvm::PointerType::get(ctx, ir::kLocalAS);
 
-  const VA orig_frame_lo = frame_lo;
-  const VA orig_frame_hi = frame_hi;
-  const std::string orig_alloca_name = alloca_name;
-  VA md_lo = orig_frame_lo;
-  VA md_hi = orig_frame_hi;
-  std::string md_name = orig_alloca_name;
-  bool md_initialized = false;
-  bool md_updated = false;
-
-  auto update_md = [&](VA new_lo, VA new_hi, const std::string& new_name) {
-    if (!md_initialized) {
-      md_lo = new_lo;
-      md_hi = new_hi;
-      md_initialized = true;
-    } else {
-      md_lo = std::min(md_lo, new_lo);
-      md_hi = std::max(md_hi, new_hi);
-    }
-    if (!new_name.empty()) md_name = new_name;
-    md_updated = true;
+  auto make_md_node = [&](VA sb, VA st, VA lo, VA hi, llvm::StringRef name) -> llvm::MDNode* {
+    auto* c_sb = llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, sb));
+    auto* c_st = llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, st));
+    auto* c_lo = llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, lo));
+    auto* c_hi = llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, hi));
+    auto* s_nm = llvm::MDString::get(ctx, name);
+    return llvm::MDNode::get(ctx, {c_sb, c_st, c_lo, c_hi, s_nm});
   };
 
   const llvm::DataLayout& dl = mod.getDataLayout();
@@ -983,9 +996,25 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
   for (llvm::Function& F : mod) {
     if (F.isDeclaration() || F.empty()) continue;
     llvm::Function* fn = &F;
-    VA fn_frame_lo = orig_frame_lo;
-    VA fn_frame_hi = orig_frame_hi;
-    std::string fn_alloca_name = orig_alloca_name;
+
+    LocalFrameMeta init_meta;
+    bool had_fn_md = false;
+    if (const llvm::MDNode* fn_md = fn->getMetadata(md_kind); fn_md && parse_meta(fn_md, init_meta)) {
+      had_fn_md = true;
+    } else if (mod_meta) {
+      init_meta = *mod_meta;
+    } else {
+      continue;
+    }
+
+    const VA stack_base = init_meta.stack_base;
+    const VA stack_top = init_meta.stack_top;
+    VA fn_frame_lo = init_meta.frame_lo;
+    VA fn_frame_hi = init_meta.frame_hi;
+    std::string fn_alloca_name = init_meta.alloca_name;
+    bool fn_md_updated = false;
+
+    auto mark_md_updated = [&]() { fn_md_updated = true; };
 
     std::set<VA> live_stack_vas;
     VA max_end_va = 0;
@@ -1088,7 +1117,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
         if (live_stk) {
           frame_alloca = live_stk;
           fn_alloca_name = frame_alloca->getName().str();
-          update_md(fn_frame_lo, fn_frame_hi, fn_alloca_name);
+          mark_md_updated();
         }
       }
       if (!frame_alloca) {
@@ -1100,15 +1129,31 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
         frame_alloca = eb.CreateAlloca(frame_ty, nullptr, "karyo_local_frame");
         frame_alloca->setAlignment(llvm::Align(16));
         fn_alloca_name = frame_alloca->getName().str();
-        update_md(fn_frame_lo, fn_frame_hi, fn_alloca_name);
+        mark_md_updated();
         ++changes;
       }
     }
-    if (!live_stack_vas.empty() && (*live_stack_vas.begin() < fn_frame_lo || max_end_va > fn_frame_hi)) {
-      // Grow an existing local frame alloca cleanly if post-optimization unfolded a wider stack offset.
-      VA new_lo = std::min<VA>(fn_frame_lo, (*live_stack_vas.begin()) & ~0xFULL);
-      VA min_hi = (std::max<VA>(*live_stack_vas.rbegin() + 64ULL, max_end_va) + 0xFULL) & ~0xFULL;
-      VA new_hi = std::max<VA>({fn_frame_hi, stack_top, min_hi});
+    const uint64_t existing_alloc_bytes = get_alloca_byte_size(frame_alloca, dl);
+    const uint64_t expected_frame_bytes = (fn_frame_hi > fn_frame_lo) ? (fn_frame_hi - fn_frame_lo) : 0;
+    const bool need_va_grow =
+        !live_stack_vas.empty() &&
+        (fn_frame_hi <= fn_frame_lo || *live_stack_vas.begin() < fn_frame_lo || max_end_va > fn_frame_hi);
+    const bool under_sized_alloca = expected_frame_bytes > 0 && existing_alloc_bytes < expected_frame_bytes;
+    if ((!live_stack_vas.empty() || under_sized_alloca) && !frame_alloca->isStaticAlloca()) {
+      continue;
+    }
+    if (need_va_grow || under_sized_alloca) {
+      // Grow an existing local frame alloca cleanly if post-optimization unfolded a wider stack offset
+      // or the existing allocation is smaller than the tracked frame span.
+      VA new_lo = fn_frame_lo;
+      VA new_hi = std::max<VA>(fn_frame_hi, stack_top);
+      if (!live_stack_vas.empty()) {
+        const VA live_lo = (*live_stack_vas.begin()) & ~0xFULL;
+        const VA min_hi = (std::max<VA>(*live_stack_vas.rbegin() + 64ULL, max_end_va) + 0xFULL) & ~0xFULL;
+        new_lo = (fn_frame_hi > fn_frame_lo) ? std::min<VA>(fn_frame_lo, live_lo) : live_lo;
+        new_hi = std::max<VA>({new_hi, min_hi});
+      }
+      if (new_hi <= new_lo) continue;
       bool had_zero_memset = false;
       std::vector<llvm::Instruction*> dead_lifetimes;
       for (llvm::User* u : frame_alloca->users()) {
@@ -1143,22 +1188,26 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
       llvm::Instruction* post_alloca_pt =
           (first_non_static != entry_bb.end()) ? &*first_non_static : entry_bb.getTerminator();
       llvm::IRBuilder<> sb(post_alloca_pt);
+      const bool had_prior_span = fn_frame_hi > fn_frame_lo;
       llvm::Value* shifted =
-          (new_lo < fn_frame_lo)
+          (had_prior_span && new_lo < fn_frame_lo)
               ? sb.CreateInBoundsGEP(i8_ty, new_alloca, llvm::ConstantInt::get(i64_ty, fn_frame_lo - new_lo))
               : static_cast<llvm::Value*>(new_alloca);
       frame_alloca->replaceAllUsesWith(shifted);
       if (had_zero_memset) {
         llvm::IRBuilder<> zb(post_alloca_pt);
-        if (new_lo < fn_frame_lo) {
+        if (had_prior_span && new_lo < fn_frame_lo) {
           zb.CreateMemSet(new_alloca, llvm::ConstantInt::get(i8_ty, 0), fn_frame_lo - new_lo, llvm::Align(16));
         }
-        if (new_hi > fn_frame_hi) {
+        const VA old_alloc_hi =
+            (UINT64_MAX - fn_frame_lo < existing_alloc_bytes) ? UINT64_MAX : (fn_frame_lo + existing_alloc_bytes);
+        const VA old_hi_covered = had_prior_span ? std::min<VA>(fn_frame_hi, old_alloc_hi) : new_lo;
+        if (new_hi > old_hi_covered) {
           llvm::Value* upper_ptr =
-              (fn_frame_hi > new_lo)
-                  ? zb.CreateInBoundsGEP(i8_ty, new_alloca, llvm::ConstantInt::get(i64_ty, fn_frame_hi - new_lo))
+              (old_hi_covered > new_lo)
+                  ? zb.CreateInBoundsGEP(i8_ty, new_alloca, llvm::ConstantInt::get(i64_ty, old_hi_covered - new_lo))
                   : static_cast<llvm::Value*>(new_alloca);
-          zb.CreateMemSet(upper_ptr, llvm::ConstantInt::get(i8_ty, 0), new_hi - fn_frame_hi, llvm::Align(1));
+          zb.CreateMemSet(upper_ptr, llvm::ConstantInt::get(i8_ty, 0), new_hi - old_hi_covered, llvm::Align(1));
         }
       }
       new_alloca->takeName(frame_alloca);
@@ -1167,7 +1216,7 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
       fn_frame_lo = new_lo;
       fn_frame_hi = new_hi;
       fn_alloca_name = frame_alloca->getName().str();
-      update_md(fn_frame_lo, fn_frame_hi, fn_alloca_name);
+      mark_md_updated();
       ++changes;
     }
 
@@ -1310,16 +1359,17 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
       const TruncNuwMap trunc_nuw_by_src = collect_trunc_nuw_i1(*fn, dt);
       changes += pushdown_dynamic_frame_geps(*fn, frame_alloca, gep_bound, dl, dt, trunc_nuw_by_src);
     }
-  }
 
-  if (md_updated) {
-    nmd->clearOperands();
-    auto* c_sb = llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, stack_base));
-    auto* c_st = llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, stack_top));
-    auto* c_lo = llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, md_lo));
-    auto* c_hi = llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, md_hi));
-    auto* s_nm = llvm::MDString::get(ctx, md_name);
-    nmd->addOperand(llvm::MDNode::get(ctx, {c_sb, c_st, c_lo, c_hi, s_nm}));
+    if (frame_alloca && fn_frame_hi > fn_frame_lo) {
+      const std::string resolved_name = fn_alloca_name.empty() ? frame_alloca->getName().str() : fn_alloca_name;
+      if (defined_fn_count > 1 || (had_fn_md && fn_md_updated)) {
+        fn->setMetadata(md_kind, make_md_node(stack_base, stack_top, fn_frame_lo, fn_frame_hi, resolved_name));
+      }
+      if (defined_fn_count == 1 && fn_md_updated && nmd) {
+        nmd->clearOperands();
+        nmd->addOperand(make_md_node(stack_base, stack_top, fn_frame_lo, fn_frame_hi, resolved_name));
+      }
+    }
   }
 
   if (auto* clob_fn = mod.getFunction(intrinsics::kClobberRange); clob_fn && clob_fn->use_empty()) {
@@ -1380,8 +1430,6 @@ uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst*
         work.push_back(gep->getPointerOperand());
       } else if (const auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(cur)) {
         work.push_back(bc->getOperand(0));
-      } else if (const auto* fr = llvm::dyn_cast<llvm::FreezeInst>(cur)) {
-        work.push_back(fr->getOperand(0));
       } else if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
         work.push_back(sel->getTrueValue());
         work.push_back(sel->getFalseValue());
@@ -1457,11 +1505,6 @@ uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst*
       offset_cache[v] = res;
       return res;
     }
-    if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(v)) {
-      llvm::Value* res = self(fr->getOperand(0), plan, self);
-      offset_cache[fr] = res;
-      return res;
-    }
     if (auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
       llvm::Value* res = self(ci->getOperand(0), plan, self);
       offset_cache[ci] = res;
@@ -1516,8 +1559,10 @@ uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst*
         }
       }
     }
+    const auto freeze_cone = ir::collect_freeze_cone(fn);
     std::vector<llvm::IntToPtrInst*> dead_as0_itps;
     for (llvm::IntToPtrInst* itp : as0_itps) {
+      if (freeze_cone.contains(itp)) continue;
       ir::AllocaProvenancePlan plan = ir::analyze_alloca_provenance(itp, base_alloca, nullptr, dl, opts);
       if (!plan.derived) continue;
       llvm::Value* rel_off = build_offset(itp->getOperand(0), plan, build_offset);

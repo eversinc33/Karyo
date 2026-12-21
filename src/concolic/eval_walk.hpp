@@ -90,6 +90,7 @@ class EvalRegLayout {
 /// IAT slot provenance, invalidation flags, active internal call stack, and fork branch tag).
 struct WalkPathMeta {
   bool writable_image_invalidated = false;
+  bool constant_memory_invalidated = false;
   bool stack_addr_escaped = false;
   bool sym_stack_ptr_spilled = false;
   uint8_t branch_tag = 0;
@@ -199,12 +200,16 @@ class EvalWalkEnv {
   const std::vector<MemoryArenaSpec>& arenas() const { return arenas_; }
   int stack_alloca_idx() const { return stack_alloca_idx_; }
   VA stack_arena_end() const { return stack_arena_end_; }
+  VA stack_frame_end() const {
+    return (UINT64_MAX - opts_.stack_top >= 0x200ULL) ? (opts_.stack_top + 0x200ULL) : UINT64_MAX;
+  }
 
   const std::unordered_map<std::string, VA>& auto_bound_syms() const { return auto_bound_syms_; }
   void record_auto_bound_symbol(const CallEffect& eff, VA target);
   void record_auto_bound_symbol(const std::string& sym, VA target);
 
   bool is_local_stack_va(VA va) const { return opts_.fresh_stack && va >= opts_.stack_base && va < stack_arena_end_; }
+  bool is_stack_frame_va(VA va) const { return opts_.fresh_stack && va >= opts_.stack_base && va < stack_frame_end(); }
   bool is_caller_stack_va(VA va, uint32_t sz) const;
   bool is_teb_va(VA va, uint32_t sz) const;
   int find_arena_index(VA va, uint32_t sz) const;
@@ -216,8 +221,9 @@ class EvalWalkEnv {
   std::optional<uint64_t> read_constant_image(VA va, unsigned bytes) const;
 
   /// Reads one byte from `overlay_` honoring `Volatile`, `writable_image_unknown`,
-  /// `symbolic_store_invalidates_writable`, arenas, and unmapped TEB pages.
-  std::optional<uint8_t> read_base_image_byte(VA va, bool writable_invalidated) const;
+  /// `writable_invalidated`, `constant_invalidated`, arenas, and unmapped TEB pages.
+  std::optional<uint8_t> read_base_image_byte(VA va, bool writable_invalidated,
+                                              bool constant_invalidated = false) const;
 
   /// Reads `size` concrete bytes from `state` falling back to `read_base_image_byte` ONLY for `Unset` cells
   /// (never resurrecting `Opaque` cells).
@@ -321,9 +327,20 @@ bool is_stack_derived_value(const ValueGraph& g, const std::unordered_set<ValueI
 /// never embed synthetic stack address literals in `ValueGraph`.
 ValueId materialize_local_stack_ptr(ValueGraph& g, ValueId stack_base_val, VA va, VA stack_base, unsigned ptr_bits);
 
-/// Extracts the concrete local-stack VA from `stack_base_val` or `stack_base_val + const_rel`.
+/// Materializes a concrete local-stack or caller-stack VA against its own runtime base
+/// (`stack_base_val` for `[stack_base, stack_arena_end)`, `caller_stack_base_val` for
+/// `[stack_arena_end, stack_frame_end)`), keeping `%karyo_cstack` and `addressofreturnaddress` disjoint.
+ValueId materialize_stack_frame_ptr(ValueGraph& g, ValueId stack_base_val, ValueId caller_stack_base_val, VA va,
+                                    const EvalWalkEnv& env);
+
+/// Extracts a concrete local-stack VA from `stack_base_val` or `stack_base_val + const_rel`.
 std::optional<VA> try_extract_stack_base_va(const ValueGraph& g, ValueId id, ValueId stack_base_val, VA stack_base,
                                             VA stack_arena_end, unsigned ptr_bits);
+
+/// Extracts a concrete local-stack VA from `stack_base_val + rel` (bounded to `is_local_stack_va`)
+/// or a concrete caller-stack VA from `caller_stack_base_val + rel` (bounded to `is_caller_stack_va`).
+std::optional<VA> try_extract_stack_frame_va(const ValueGraph& g, ValueId id, ValueId stack_base_val,
+                                             ValueId caller_stack_base_val, const EvalWalkEnv& env);
 
 /// Soundly adds `decided_by` entries for a `CPUI_CBRANCH` `cond != 0` arm only when the condition
 /// is proven to have a single nonzero value (boolean P-Code op or `ValueFacts::values(..., 2)`).
@@ -331,10 +348,24 @@ void collect_nonzero_decided(ValueGraph& g, ValueFacts& facts, ValueId exp_c, co
                              std::map<ValueId, uint64_t>& out_known);
 
 /// Reads one byte from `overlay` honoring `Volatile`, `writable_image_unknown`,
-/// `symbolic_store_invalidates_writable`, arenas, and unmapped TEB pages.
+/// `writable_invalidated`, `constant_invalidated`, arenas, and unmapped TEB pages.
 std::optional<uint8_t> read_base_overlay_byte(const OverlayMap& overlay, const ConcolicOptions& opts,
                                               const std::vector<MemoryArenaSpec>& arenas, VA va,
-                                              bool writable_invalidated);
+                                              bool writable_invalidated, bool constant_invalidated = false);
+
+/// Materializes any concrete stack-frame pointer in `meta.mem_stack_ptr` partially overlapped by
+/// `[start, start + sz)` into `EvalCell::Part` cells anchored to its matching base (`stack_base_val`
+/// for local stack, `caller_stack_base_val` for caller stack).
+void materialize_partial_mem_stack_ptrs(EvalState& state, WalkPathMeta& meta, ValueGraph& graph,
+                                        std::unordered_set<ValueId>& stack_derived, ValueId stack_base_val,
+                                        ValueId caller_stack_base_val, const EvalWalkEnv& env, VA start, uint64_t sz);
+
+/// Materializes partially-clobbered concrete stack-frame pointers, erases any `mem_stack_ptr` (and
+/// optionally `mem_iat_slot`) entries touched by `pred`, and marks matching `state` memory cells `Opaque`.
+void invalidate_mem_by_pred(EvalState& state, WalkPathMeta& meta, ValueGraph& graph,
+                            std::unordered_set<ValueId>& stack_derived, ValueId stack_base_val,
+                            ValueId caller_stack_base_val, const EvalWalkEnv& env, const std::function<bool(VA)>& pred,
+                            bool erase_iat = true);
 
 /// Exact provenance of every `ValueGraph::Kind::Unknown` node created during `EvalWalk`
 /// so direct-SSA lifting materializes every leaf without silent zero-fill.
@@ -351,6 +382,7 @@ struct UnknownOrigin {
     UnreadUnique = 8,
     StackBase = 9,
     OpaqueReg = 10,
+    CallerStackBase = 11,
   };
 
   Kind kind = Kind::EntryReg;
@@ -695,6 +727,7 @@ class BlockEvaluator {
     std::function<ValueId(ValueId)> expand_for_facts;
     uint64_t& next_clobber_site_id;
     ValueId stack_base_val = 0;
+    ValueId caller_stack_base_val = 0;
     uint32_t node_id = 0;
     VA node_addr = 0;
     const std::map<ValueId, uint64_t>& entry_known;
@@ -723,17 +756,38 @@ class BlockEvaluator {
   };
 
   ValueId alloc_unknown(unsigned bits, UnknownOrigin origin);
+  struct ProvenStackOrConst {
+    bool is_stack_ptr = false;
+    bool is_out_of_frame = false;
+    uint64_t value = 0;
+  };
+  std::optional<ProvenStackOrConst> try_prove_align16_stack_or_const(ValueId id, bool allow_stack_ptr, bool allow_smt,
+                                                                     bool require_sole_stack_base_leaf);
   std::optional<uint64_t> resolve_const(ValueId id, bool allow_smt = false);
   std::optional<VA> resolve_mem_va(ValueId id);
+  ValueId materialize_stack_va(VA va);
   ValueId materialize_for_symbolic(const EvalVal& v);
   bool is_stack_derived(const EvalVal& v) const;
   bool may_alias_local_stack(const EvalVal& addr) const;
   void mark_stack_derived(ValueId id);
+  void materialize_partial_reg_stack_ptrs(EvalState& st, WalkPathMeta& meta, uint32_t coff, uint32_t effective_sz);
+  void materialize_partial_unique_stack_ptrs(std::map<uint64_t, std::pair<uint32_t, bool>>& unique_stack_ptr,
+                                             uint64_t off, uint32_t sz);
+  EvalVal read_unique_with_prov(uint64_t off, uint32_t sz,
+                                const std::map<uint64_t, std::pair<uint32_t, bool>>& unique_stack_ptr,
+                                const std::map<uint64_t, std::pair<uint32_t, VA>>& unique_iat_slot);
+  void write_unique_with_prov(uint64_t off, uint32_t sz, const EvalVal& v,
+                              std::map<uint64_t, std::pair<uint32_t, bool>>& unique_stack_ptr,
+                              std::map<uint64_t, std::pair<uint32_t, VA>>& unique_iat_slot);
+  ValueId expand_addr_with_align16_sb(ValueId addr_id, const ValueFacts::Constraints*& out_path_ptr,
+                                      ValueId* out_exp_no_sb = nullptr);
+  EvalVal eval_pure_op(uint32_t opcode, const EvalVal& a, const EvalVal& b, unsigned out_bits, uint64_t aux);
 
   void record_reg_dep(uint32_t coff, uint32_t sz);
   void record_mem_dep(VA va, uint32_t sz);
 
-  EvalVal read_unique(uint64_t off, uint32_t sz);
+  EvalVal read_unique(uint64_t off, uint32_t sz,
+                      const std::map<uint64_t, std::pair<uint32_t, bool>>* unique_stack_ptr = nullptr);
   void write_unique(uint64_t off, uint32_t sz, const EvalVal& v);
   EvalVal read_reg(uint32_t coff, uint32_t sz);
   void write_reg(uint32_t coff, uint32_t sz, const EvalVal& v);
@@ -835,6 +889,7 @@ class EvalWalk {
 
   uint32_t entry_node_id() const { return entry_node_id_; }
   ValueId stack_base_val() const { return stack_base_val_; }
+  ValueId caller_stack_base_val() const { return caller_stack_base_val_; }
   const std::vector<WalkNode>& nodes() const { return nodes_; }
   std::vector<WalkNode>& mutable_nodes() { return nodes_; }
   const std::unordered_map<ValueId, UnknownOrigin>& unknown_origins() const { return unknown_origins_; }
@@ -946,8 +1001,8 @@ class EvalWalk {
 
   void pop_and_continue_after_call(uint32_t node_id, VA site_pc, VA call_next_va, ValueId call_res_lo,
                                    uint32_t extra_pop, bool is_call, EvalState& st, WalkPathMeta& meta,
-                                   const std::map<ValueId, uint64_t>& known,
-                                   const ValueFacts::Constraints& constraints);
+                                   const std::map<ValueId, uint64_t>& known, const ValueFacts::Constraints& constraints,
+                                   std::optional<VA> pre_call_ret_va = std::nullopt, VA pre_call_sp = 0);
 
   void emit_open_indirect_switch(
       uint32_t node_id, VA site_pc, VA call_next_va, WalkIndirectXferKind xfer_kind, ValueId target_val,
@@ -982,6 +1037,7 @@ class EvalWalk {
 
   uint32_t entry_node_id_ = 0;
   ValueId stack_base_val_ = 0;
+  ValueId caller_stack_base_val_ = 0;
   std::vector<WalkNode> nodes_;
   std::map<WalkNodeKey, uint32_t> key_to_node_;
 

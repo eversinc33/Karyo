@@ -80,6 +80,9 @@ EvalWalk::EvalWalk(EvalWalkEnv& env)
     stack_base_val_ =
         alloc_unknown(env_.ptr_bits(), UnknownOrigin{UnknownOrigin::Kind::StackBase, 0, 0, 0, 0, env_.ptr_bytes(), 0});
     stack_derived_values_.insert(stack_base_val_);
+    caller_stack_base_val_ = alloc_unknown(
+        env_.ptr_bits(), UnknownOrigin{UnknownOrigin::Kind::CallerStackBase, 0, 0, 0, 0, env_.ptr_bytes(), 0});
+    stack_derived_values_.insert(caller_stack_base_val_);
   }
 }
 
@@ -152,7 +155,7 @@ void EvalWalk::seed_entry_state(EvalState& out_state, WalkPathMeta& out_meta) {
       out_meta.reg_stack_taint.erase(off + i);
 
     out_state.write_reg(graph_, off, sz, graph_.constant(val, sz * 8u));
-    const bool is_stk = opts.fresh_stack && sz == pb && is_stack_ptr && env_.is_local_stack_va(val);
+    const bool is_stk = opts.fresh_stack && sz == pb && is_stack_ptr && env_.is_stack_frame_va(val);
     if (is_stk) {
       out_meta.reg_stack_ptr[off] = sz;
       for (uint32_t i = 0; i < sz; ++i)
@@ -928,6 +931,7 @@ void EvalWalk::evaluate_node(uint32_t node_id) {
       [this](ValueId v) { return expand_for_facts(v); },
       next_clobber_site_id_,
       stack_base_val_,
+      caller_stack_base_val_,
       node_id,
       node_addr,
       entry_known,
@@ -1281,6 +1285,7 @@ uint32_t EvalWalk::route_to_target(uint32_t from_id, uint32_t edge_tag, VA next_
     joined.merge(graph_, s1_st, [](bool, uint64_t, uint32_t) -> ValueId { return 0; });
     WalkPathMeta jmeta = s0_meta;
     jmeta.writable_image_invalidated |= s1_meta.writable_image_invalidated;
+    jmeta.constant_memory_invalidated |= s1_meta.constant_memory_invalidated;
     return preserves_key_exprs(s0_st, s0_meta, joined, jmeta);
   };
 
