@@ -220,6 +220,11 @@ std::unique_ptr<Workspace> Workspace::create(const std::string& workspace_dir, c
   ws->impl_->set_meta("image_base", std::to_string(image_base));
   ws->impl_->set_meta("entry_point", std::to_string(entry_point));
   ws->impl_->set_meta("sha256", sha256);
+  {
+    StmtGuard del_g;
+    prepare_sql(ws->impl_->db, "DELETE FROM meta WHERE key = 'raw_code_blob'", &del_g.stmt);
+    step_done(ws->impl_->db, del_g.stmt);
+  }
 
   // Create root commit on 'main' if not already initialized
   if (ws->impl_->get_meta("head_commit").empty()) {
@@ -377,7 +382,25 @@ std::optional<std::vector<uint8_t>> Workspace::get_blob(const std::string& hash)
   if (ZSTD_isError(dsize)) {
     throw std::runtime_error(std::string("zstd decompress failed: ") + ZSTD_getErrorName(dsize));
   }
+  if (dsize != raw_sz) {
+    throw std::runtime_error("Corrupt zstd blob size mismatch: " + hash);
+  }
+  if (sha256_hex(raw.data(), raw.size()) != hash) {
+    throw std::runtime_error("Corrupt blob: sha256 mismatch for " + hash);
+  }
   return raw;
+}
+
+void Workspace::set_raw_code(const std::vector<uint8_t>& code) {
+  std::string hash = put_blob(code);
+  impl_->set_meta("raw_code_blob", hash);
+  impl_->set_meta("sha256", hash);
+}
+
+std::optional<std::vector<uint8_t>> Workspace::raw_code() const {
+  std::string hash = impl_->get_meta("raw_code_blob");
+  if (hash.empty()) return std::nullopt;
+  return get_blob(hash);
 }
 
 void Workspace::upsert_function(const FunctionInfo& fn) {

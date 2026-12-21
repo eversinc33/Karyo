@@ -155,7 +155,20 @@ std::unique_ptr<Project> Project::open(const std::string& workspace_dir) {
   auto proj = std::unique_ptr<Project>(new Project());
   proj->workspace_ = Workspace::open(workspace_dir);
   std::string bin_path = proj->workspace_->binary_path();
-  proj->image_ = PEImage::load_file(bin_path);
+  if (bin_path == "<raw>") {
+    auto raw_code = proj->workspace_->raw_code();
+    if (!raw_code) {
+      throw std::runtime_error("Cannot reopen raw-code workspace: raw code blob is missing from " + workspace_dir);
+    }
+    proj->image_ = PEImage::from_raw_code(proj->workspace_->arch(), proj->workspace_->image_base(),
+                                          proj->workspace_->entry_point(), *raw_code, "<raw>");
+    const std::string expected_sha = proj->workspace_->binary_sha256();
+    if (!expected_sha.empty() && proj->image_->sha256() != expected_sha) {
+      throw std::runtime_error("Cannot reopen raw-code workspace: raw code sha256 mismatch in " + workspace_dir);
+    }
+  } else {
+    proj->image_ = PEImage::load_file(bin_path);
+  }
   proj->disasm_ = std::make_unique<Disassembler>(proj->image_->arch());
   proj->lifter_ = std::make_unique<LLVMLifter>(proj->image_->arch());
   proj->concolic_explorer_ = std::make_unique<ConcolicExplorer>(*proj->image_, *proj->disasm_, proj->lifter_->sleigh());
@@ -170,6 +183,7 @@ std::unique_ptr<Project> Project::from_raw_code(Arch arch, VA image_base, VA cod
   proj->lifter_ = std::make_unique<LLVMLifter>(arch);
   proj->concolic_explorer_ = std::make_unique<ConcolicExplorer>(*proj->image_, *proj->disasm_, proj->lifter_->sleigh());
   proj->workspace_ = Workspace::create(workspace_dir, "<raw>", arch, image_base, code_va, proj->image_->sha256());
+  proj->workspace_->set_raw_code(code);
 
   std::ostringstream oss;
   oss << "sub_" << std::hex << code_va;
