@@ -158,12 +158,17 @@ uint32_t split_overlapping_allocas(llvm::Module& mod) {
   return split_count;
 }
 
-/// Splits proven non-aliasing, unescaped constant-offset byte slices out of large static entry
-/// allocas (or allocas containing bounded `select`/dynamic/`clobber_range`/volatile/atomic ranges)
-/// into standalone entry allocas so standard LLVM `mem2reg`/SROA can promote them across blocks.
-/// Fail-closed: aborts an alloca immediately on any escape (`ptrtoint`, `icmp`, `freeze`, `phi`,
-/// external call, stored pointer value, `memtransfer`, or unbounded dynamic pointer).
-uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_alloca_max_bytes) {
+/// Splits proven non-aliasing constant-offset byte slices out of static entry allocas (including
+/// allocas with bounded `select`/dynamic/`clobber_range`/volatile/atomic ranges, pure non-escaping
+/// null-checks, or `ptrtoint` uses whose escape/alias analysis proves no external/aliased access,
+/// or opt-in `assume_isolated_slots` for `ptrtoint`-escaped frames) into standalone unescaped entry
+/// allocas so standard LLVM `mem2reg`/SROA can promote them across blocks.
+/// Fail-closed: always aborts on direct pointer escapes (calls other than `clobber_range`/`lifetime`,
+/// stored pointer values, `phi`, `freeze`, non-null-check `icmp`, cross-AS `addrspacecast`,
+/// `memtransfer`, `ConstantExpr` uses, mixed-origin `select`, OOB direct accesses, or unbounded
+/// dynamic pointers).
+uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_alloca_max_bytes,
+                                          bool assume_isolated_slots = false) {
   const llvm::DataLayout& dl = mod.getDataLayout();
   if (!dl.isLittleEndian()) return 0;
 
@@ -187,6 +192,7 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
   struct SlicePlan {
     llvm::AllocaInst* ai = nullptr;
     uint64_t alloc_bytes = 0;
+    bool has_non_mem_retention = false;
     std::vector<llvm::Instruction*> ptr_ops;
     std::vector<llvm::IntrinsicInst*> whole_lifetimes;
     std::vector<MemSetRec> memsets;
@@ -199,6 +205,7 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
     if (fn.isDeclaration() || fn.empty()) continue;
 
     llvm::DominatorTree DT(fn);
+    std::optional<ir::CfgReachabilityCache> cfg_reach;
     for (llvm::Instruction& inst : fn.getEntryBlock()) {
       auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst);
       if (!ai || !ai->isStaticAlloca() || ai->getAddressSpace() != ir::kLocalAS) continue;
@@ -222,6 +229,8 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
       };
 
       bool aborted = false;
+      bool saw_null_check = false;
+      bool saw_ptrtoint = false;
       std::vector<llvm::Value*> work{ai};
       llvm::DenseSet<llvm::Value*> seen;
       seen.insert(ai);
@@ -431,6 +440,16 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
               aborted = true;
               break;
             }
+          } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(usr)) {
+            if (is_pure_non_escaping_alloca_null_check(ic, ai, dl)) {
+              saw_null_check = true;
+              continue;
+            }
+            aborted = true;
+            break;
+          } else if (llvm::isa<llvm::PtrToIntInst>(usr)) {
+            saw_ptrtoint = true;
+            continue;
           } else {
             aborted = true;
             break;
@@ -450,8 +469,94 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
       }
       if (aborted) continue;
 
+      if (saw_ptrtoint && !assume_isolated_slots) {
+        if (llvm::NullPointerIsDefined(&fn, ai->getAddressSpace())) continue;
+        if (!cfg_reach) cfg_reach.emplace();
+        auto escs = collect_alloca_escape_points(ai, dl, &*cfg_reach);
+        if (escs.contains(ai)) continue;
+        auto exposed = collect_address_bits_exposed_points(ai, escs, *cfg_reach);
+        if (!exposed.empty()) continue;
+
+        bool has_non_inttoptr_escape = false;
+        for (llvm::Instruction* e : escs) {
+          if (!llvm::isa<llvm::IntToPtrInst>(e)) {
+            has_non_inttoptr_escape = true;
+            break;
+          }
+        }
+        if (has_non_inttoptr_escape) continue;
+
+        bool may_alias_other_mem = false;
+        for (llvm::BasicBlock& bb : fn) {
+          for (llvm::Instruction& mi : bb) {
+            if (seen_mem_users.contains(&mi)) continue;
+            if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&mi)) {
+              if (ptr_may_alias_escaped_alloca(ld->getPointerOperand(), ai, dl,
+                                               /*address_bits_exposed=*/false, /*mem_escaped=*/false)) {
+                may_alias_other_mem = true;
+                break;
+              }
+            } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&mi)) {
+              if (ptr_may_alias_escaped_alloca(st->getPointerOperand(), ai, dl,
+                                               /*address_bits_exposed=*/false, /*mem_escaped=*/false)) {
+                may_alias_other_mem = true;
+                break;
+              }
+            } else if (auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&mi)) {
+              if (ptr_may_alias_escaped_alloca(rmw->getPointerOperand(), ai, dl,
+                                               /*address_bits_exposed=*/false, /*mem_escaped=*/false)) {
+                may_alias_other_mem = true;
+                break;
+              }
+            } else if (auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&mi)) {
+              if (ptr_may_alias_escaped_alloca(cx->getPointerOperand(), ai, dl,
+                                               /*address_bits_exposed=*/false, /*mem_escaped=*/false)) {
+                may_alias_other_mem = true;
+                break;
+              }
+            } else if (auto* va = llvm::dyn_cast<llvm::VAArgInst>(&mi)) {
+              if (ptr_may_alias_escaped_alloca(va->getPointerOperand(), ai, dl,
+                                               /*address_bits_exposed=*/false, /*mem_escaped=*/false)) {
+                may_alias_other_mem = true;
+                break;
+              }
+            } else if (auto* ami = llvm::dyn_cast<llvm::AnyMemIntrinsic>(&mi)) {
+              if (ptr_may_alias_escaped_alloca(ami->getRawDest(), ai, dl,
+                                               /*address_bits_exposed=*/false, /*mem_escaped=*/false)) {
+                may_alias_other_mem = true;
+                break;
+              }
+              if (auto* amt = llvm::dyn_cast<llvm::AnyMemTransferInst>(ami)) {
+                if (ptr_may_alias_escaped_alloca(amt->getRawSource(), ai, dl,
+                                                 /*address_bits_exposed=*/false, /*mem_escaped=*/false)) {
+                  may_alias_other_mem = true;
+                  break;
+                }
+              }
+            } else if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&mi)) {
+              if (cb->doesNotAccessMemory() || cb->onlyAccessesInaccessibleMemory()) continue;
+              if (llvm::Function* cf = cb->getCalledFunction()) {
+                if (cf->getName() == intrinsics::kEntryReg) continue;
+              }
+              for (const llvm::Value* arg : cb->args()) {
+                if (arg->getType()->isPtrOrPtrVectorTy() &&
+                    ptr_may_alias_escaped_alloca(arg, ai, dl, /*address_bits_exposed=*/false, /*mem_escaped=*/false)) {
+                  may_alias_other_mem = true;
+                  break;
+                }
+              }
+              if (may_alias_other_mem) break;
+            }
+          }
+          if (may_alias_other_mem) break;
+        }
+        if (may_alias_other_mem) continue;
+      }
+
+      const bool has_non_mem_retention = saw_null_check || saw_ptrtoint;
+
       // Only split when the parent alloca cannot be handled directly by `scalarize_small_byte_allocas`.
-      if (alloc_bytes <= small_alloca_max_bytes && blocked.empty()) continue;
+      if (!has_non_mem_retention && alloc_bytes <= small_alloca_max_bytes && blocked.empty()) continue;
 
       std::sort(candidates.begin(), candidates.end(), [](const SliceAccess& a, const SliceAccess& b) {
         return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
@@ -489,6 +594,7 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
       SlicePlan plan;
       plan.ai = ai;
       plan.alloc_bytes = alloc_bytes;
+      plan.has_non_mem_retention = has_non_mem_retention;
       plan.ptr_ops = std::move(ptr_ops);
       plan.whole_lifetimes = std::move(whole_lifetimes);
       plan.memsets = std::move(memsets);
@@ -538,9 +644,11 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
         }
       }
 
-      // Splitting the entire alloca into an equal-sized byte array makes no progress
-      // (and would loop if `small_alloca_max_bytes < width`).
-      if (width == plan.alloc_bytes && !can_be_scalar) continue;
+      // Splitting the entire alloca into an equal-sized byte array makes no progress unless the
+      // parent is retained by a pure null-check or `ptrtoint` (in which case moving accesses onto
+      // a fresh unescaped slice lets `scalarize_small_byte_allocas`/SROA promote them and leaves
+      // the parent with no remaining candidates on the next pass).
+      if (width == plan.alloc_bytes && !can_be_scalar && !plan.has_non_mem_retention) continue;
 
       llvm::Type* alloc_ty = can_be_scalar ? static_cast<llvm::Type*>(uniform_int_ty)
                                            : static_cast<llvm::Type*>(llvm::ArrayType::get(i8_ty, width));
@@ -776,9 +884,9 @@ uint32_t scalarize_small_byte_allocas(llvm::Module& mod, uint64_t max_bytes) {
   return scalarized;
 }
 
-uint32_t scalarize_allocas(llvm::Module& mod, uint64_t max_bytes) {
+uint32_t scalarize_allocas(llvm::Module& mod, uint64_t max_bytes, bool assume_isolated_slots) {
   uint32_t changes = split_overlapping_allocas(mod);
-  changes += split_non_aliasing_alloca_slices(mod, max_bytes);
+  changes += split_non_aliasing_alloca_slices(mod, max_bytes, assume_isolated_slots);
   changes += scalarize_small_byte_allocas(mod, max_bytes);
   return changes;
 }

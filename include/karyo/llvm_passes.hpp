@@ -125,8 +125,9 @@ uint32_t split_overlapping_allocas(llvm::Module& mod);
 /// byte-granular accesses into per-byte `i8` allocas.
 uint32_t scalarize_small_byte_allocas(llvm::Module& mod, uint64_t max_bytes = 128);
 
-/// Runs `split_overlapping_allocas` followed by `scalarize_small_byte_allocas`.
-uint32_t scalarize_allocas(llvm::Module& mod, uint64_t max_bytes = 128);
+/// Runs `split_overlapping_allocas`, `split_non_aliasing_alloca_slices` (with optional opt-in
+/// `assume_isolated_slots`), and `scalarize_small_byte_allocas`.
+uint32_t scalarize_allocas(llvm::Module& mod, uint64_t max_bytes = 128, bool assume_isolated_slots = false);
 
 /// Erases `@karyo.intrinsic.clobber_range` barriers on non-escaping static allocas when no
 /// load on that alloca overlaps the barrier's byte range.
@@ -356,8 +357,9 @@ struct LocalizeStackFramePass : llvm::PassInfoMixin<LocalizeStackFramePass> {
 
 struct ScalarizeAllocasPass : llvm::PassInfoMixin<ScalarizeAllocasPass> {
   uint64_t max_bytes = 128;
+  bool assume_isolated_slots = false;
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
-    if (passes::scalarize_allocas(mod, max_bytes) == 0) return llvm::PreservedAnalyses::all();
+    if (passes::scalarize_allocas(mod, max_bytes, assume_isolated_slots) == 0) return llvm::PreservedAnalyses::all();
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -639,6 +641,14 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
       for (const auto& [k, v] : params) {
         if (k == "max_bytes") {
           if (v.getAsInteger(10, pass.max_bytes)) return false;
+        } else if (k == "assume_isolated_slots") {
+          if (v == "1") {
+            pass.assume_isolated_slots = true;
+          } else if (v == "0") {
+            pass.assume_isolated_slots = false;
+          } else {
+            return false;
+          }
         } else {
           return false;
         }

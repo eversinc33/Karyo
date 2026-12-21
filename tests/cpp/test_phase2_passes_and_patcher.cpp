@@ -13808,3 +13808,359 @@ exit_bb:
     }
   }
 }
+
+TEST(Phase2PassesTest, EscapedAllocaSliceSplittingSoundDefaultAndOptIn) {
+  std::string err;
+
+  // 1a. Sound default positive (x86): 64 KB %karyo_cstack with full-width ptrtoint -> i32 used ONLY
+  //     in pure null-check `icmp ne %base, 0` + unrelated addrspace(1) store through %arg.
+  //     Default `scalarize_allocas` splits constant-offset clusters and `sroa` promotes them to SSA.
+  {
+    const std::string ir_x86 = R"(
+define i32 @x86_cstack_null_check(i32 %x, ptr addrspace(1) %arg) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i32
+  %nz = icmp ne i32 %base, 0
+  %p200 = getelementptr inbounds i8, ptr %karyo_cstack, i32 512
+  store i32 %x, ptr %p200, align 4
+  store i32 77, ptr addrspace(1) %arg, align 4
+  %v = load i32, ptr %p200, align 4
+  %nz32 = zext i1 %nz to i32
+  %res = add i32 %v, %nz32
+  ret i32 %res
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_x86, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GE(karyo::passes::scalarize_allocas(lm->module(), 128), 1u) << lm->to_ir_string();
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128), 0u) << lm->to_ir_string();
+    lm->run_passes("function(sroa,instcombine,dce)");
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("load i32"), std::string::npos) << out;
+    EXPECT_EQ(out.find("i32 512"), std::string::npos) << out;
+    EXPECT_NE(out.find("store i32 77, ptr addrspace(1) %arg"), std::string::npos) << out;
+  }
+
+  // 1b. Sound default positive (x64): 64 KB %karyo_cstack with full-width ptrtoint -> i64 used in
+  //     pure null-check + dead integer arithmetic + unrelated addrspace(1) store through %arg.
+  {
+    const std::string ir_x64 = R"(
+define i64 @x64_cstack_null_check_and_dead_arith(i64 %x, ptr addrspace(1) %arg) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+  %dead = add i64 %base, 4096
+  %nz = icmp ne i64 %base, 0
+  %p200 = getelementptr inbounds i8, ptr %karyo_cstack, i64 512
+  store i64 %x, ptr %p200, align 8
+  store i64 88, ptr addrspace(1) %arg, align 8
+  %v = load i64, ptr %p200, align 8
+  %nz64 = zext i1 %nz to i64
+  %res = add i64 %v, %nz64
+  ret i64 %res
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_x64, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GE(karyo::passes::scalarize_allocas(lm->module(), 128), 1u) << lm->to_ir_string();
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128), 0u) << lm->to_ir_string();
+    lm->run_passes("function(sroa,instcombine,dce)");
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("load i64"), std::string::npos) << out;
+    EXPECT_EQ(out.find("i64 512"), std::string::npos) << out;
+    EXPECT_NE(out.find("store i64 88, ptr addrspace(1) %arg"), std::string::npos) << out;
+  }
+
+  // 1c. Sound default positive: small (16-byte) alloca with pure pointer null-check + overlapping
+  //     i64 stores / i32 load spanning the full 16 bytes splits to an unescaped slice and is
+  //     scalarized by `scalarize_small_byte_allocas` in one run; second run returns 0.
+  {
+    const std::string ir_small = R"(
+define i32 @small_alloca_null_check_overlap(i64 %a, i64 %b) {
+entry:
+  %buf = alloca [16 x i8], align 8
+  %nz = icmp ne ptr %buf, null
+  %p8 = getelementptr inbounds i8, ptr %buf, i64 8
+  %p6 = getelementptr inbounds i8, ptr %buf, i64 6
+  store i64 %a, ptr %buf, align 8
+  store i64 %b, ptr %p8, align 8
+  %mid = load i32, ptr %p6, align 2
+  %nz32 = zext i1 %nz to i32
+  %res = add i32 %mid, %nz32
+  ret i32 %res
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_small, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GE(karyo::passes::scalarize_allocas(lm->module(), 128), 2u) << lm->to_ir_string();
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128), 0u) << lm->to_ir_string();
+    lm->run_passes("function(sroa,instcombine,dce)");
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    EXPECT_EQ(lm->to_ir_string().find("load "), std::string::npos) << lm->to_ir_string();
+
+    // Termination check with max_bytes=0 (slice cannot be lowered by scalarize_small_byte_allocas).
+    auto lm0 = karyo::LiftedModule::from_ir(ir_small, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm0, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm0->module(), 0), 1u) << lm0->to_ir_string();
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm0->module(), 0), 0u) << lm0->to_ir_string();
+    ASSERT_TRUE(lm0->verify(&err)) << err;
+  }
+
+  // 2. Sound default adversarial refusals (assume_isolated_slots == false MUST NOT split):
+  // 2a. ptrtoint passed to external call @ext(i32 %base).
+  {
+    const std::string ir_call_esc = R"(
+declare void @ext(i32)
+
+define i32 @refuse_ptrtoint_call_escape(i32 %x) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i32
+  %p200 = getelementptr inbounds i8, ptr %karyo_cstack, i32 512
+  store i32 %x, ptr %p200, align 4
+  call void @ext(i32 %base)
+  %v = load i32, ptr %p200, align 4
+  ret i32 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_call_esc, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128, false), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 2b. ptrtoint stored into external memory (store i64 %base, ptr addrspace(1) %sink).
+  {
+    const std::string ir_mem_esc = R"(
+define i64 @refuse_ptrtoint_store_escape(i64 %x, ptr addrspace(1) %sink) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+  store i64 %base, ptr addrspace(1) %sink, align 8
+  %p200 = getelementptr inbounds i8, ptr %karyo_cstack, i64 512
+  store i64 %x, ptr %p200, align 8
+  %v = load i64, ptr %p200, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_mem_esc, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128, false), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 2c. ptrtoint fed into inttoptr dereferenced by an unresolved dynamic store/load.
+  {
+    const std::string ir_itp_dyn = R"(
+define i64 @refuse_ptrtoint_inttoptr_dyn_store(i64 %x, i64 %off) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+  %p200 = getelementptr inbounds i8, ptr %karyo_cstack, i64 512
+  store i64 %x, ptr %p200, align 8
+  %dyn_a = add i64 %base, %off
+  %dyn_p = inttoptr i64 %dyn_a to ptr addrspace(1)
+  store i64 999, ptr addrspace(1) %dyn_p, align 1
+  %v = load i64, ptr %p200, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_itp_dyn, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128, false), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 2d. ptrtoint exposing address bits via `icmp eq (sub %base, %guess), 0` + `inttoptr(%guess)` store.
+  {
+    const std::string ir_bits_exp = R"(
+define i64 @refuse_address_bits_exposed(i64 %x, i64 %guess) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+  %p200 = getelementptr inbounds i8, ptr %karyo_cstack, i64 512
+  store i64 %x, ptr %p200, align 8
+  %diff = sub i64 %base, %guess
+  %eq = icmp eq i64 %diff, 0
+  br i1 %eq, label %hit, label %done
+hit:
+  %gaddr = add i64 %guess, 512
+  %gp = inttoptr i64 %gaddr to ptr addrspace(1)
+  store i64 42, ptr addrspace(1) %gp, align 8
+  br label %done
+done:
+  %v = load i64, ptr %p200, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_bits_exp, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128, false), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 2e. ptrtoint self-spilled into %karyo_cstack and reloaded via inttoptr into an external store.
+  {
+    const std::string ir_self_spill = R"(
+define i64 @refuse_self_spill_reload_inttoptr(i64 %x, i64 %off) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+  %p0 = getelementptr inbounds i8, ptr %karyo_cstack, i64 0
+  %p200 = getelementptr inbounds i8, ptr %karyo_cstack, i64 512
+  store i64 %base, ptr %p0, align 8
+  store i64 %x, ptr %p200, align 8
+  %reloaded = load i64, ptr %p0, align 8
+  %dyn_a = add i64 %reloaded, %off
+  %dyn_p = inttoptr i64 %dyn_a to ptr addrspace(1)
+  store i64 123, ptr addrspace(1) %dyn_p, align 1
+  %v = load i64, ptr %p200, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_self_spill, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128, false), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 2f. ptrtoint -> inttoptr passed to clobber_range MUST also refuse in sound default mode, and
+  //     `null_pointer_is_valid` MUST refuse null-check/ptrtoint splitting in sound default mode.
+  {
+    const std::string ir_itp_clob = R"(
+declare void @karyo.intrinsic.clobber_range(ptr, i64)
+
+define i64 @refuse_inttoptr_clobber_range(i64 %x) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+  %p200 = getelementptr inbounds i8, ptr %karyo_cstack, i64 512
+  store i64 %x, ptr %p200, align 8
+  %cp = inttoptr i64 %base to ptr
+  call void @karyo.intrinsic.clobber_range(ptr %cp, i64 1024)
+  %v = load i64, ptr %p200, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_itp_clob, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128, false), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+
+    const std::string ir_null_valid = R"(
+define i64 @refuse_null_pointer_is_valid(i64 %x) null_pointer_is_valid {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+  %p200 = getelementptr inbounds i8, ptr %karyo_cstack, i64 512
+  store i64 %x, ptr %p200, align 8
+  %v = load i64, ptr %p200, align 8
+  ret i64 %v
+}
+)";
+    auto lm_nv = karyo::LiftedModule::from_ir(ir_null_valid, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm_nv, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm_nv->module(), 128, false), 0u) << lm_nv->to_ir_string();
+    ASSERT_TRUE(lm_nv->verify(&err)) << err;
+  }
+
+  // 3. Opt-in mode (`assume_isolated_slots=true`):
+  // 3a. 64 KB x86 %karyo_cstack with ptrtoint -> i32 passed to @ext(i32 %base), dynamic addrspace(1)
+  //     store, and bounded direct `select ptr` + bounded dynamic GEP touching [0x100, 0x140):
+  //     splits disjoint constant slots [0x200, 0x208) and [0x210, 0x218) so sroa/dse promote them,
+  //     leaves [0x100, 0x140) blocked on %karyo_cstack, preserves %base = ptrtoint, returns 0 on rerun.
+  {
+    const std::string ir_optin = R"(
+declare void @ext(i32)
+
+define i64 @optin_x86_cstack_split(i1 %c, i32 %idx_raw, i64 %x, i64 %y, ptr addrspace(1) %dyn_dst) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i32
+  %p100 = getelementptr inbounds i8, ptr %karyo_cstack, i32 256
+  %p108 = getelementptr inbounds i8, ptr %karyo_cstack, i32 264
+  %sel = select i1 %c, ptr %p100, ptr %p108
+  store i64 11, ptr %sel, align 8
+  %idx_m = and i32 %idx_raw, 24
+  %idx_off = add nuw nsw i32 %idx_m, 288
+  %pdyn = getelementptr inbounds i8, ptr %karyo_cstack, i32 %idx_off
+  store i64 22, ptr %pdyn, align 8
+  %p200 = getelementptr inbounds i8, ptr %karyo_cstack, i32 512
+  %p210 = getelementptr inbounds i8, ptr %karyo_cstack, i32 528
+  store i64 %x, ptr %p200, align 8
+  store i64 %y, ptr %p210, align 8
+  call void @ext(i32 %base)
+  store i64 55, ptr addrspace(1) %dyn_dst, align 8
+  %v100 = load i64, ptr %p100, align 8
+  %v200 = load i64, ptr %p200, align 8
+  %v210 = load i64, ptr %p210, align 8
+  %s1 = add i64 %v100, %v200
+  %s2 = add i64 %s1, %v210
+  ret i64 %s2
+}
+)";
+    // Default mode must refuse.
+    auto lm_def = karyo::LiftedModule::from_ir(ir_optin, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(lm_def, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm_def->module(), 128, false), 0u);
+
+    // Opt-in mode via pipeline string splits [0x200, 0x208) and [0x210, 0x218).
+    auto lm_opt = karyo::LiftedModule::from_ir(ir_optin, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(lm_opt, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm_opt->module(), 128, true), 2u) << lm_opt->to_ir_string();
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm_opt->module(), 128, true), 0u) << lm_opt->to_ir_string();
+    lm_opt->run_passes("function(sroa,dse,instcombine,dce)");
+    ASSERT_TRUE(lm_opt->verify(&err)) << err << "\n" << lm_opt->to_ir_string();
+    const std::string out = lm_opt->to_ir_string();
+    EXPECT_NE(out.find("ptrtoint ptr %karyo_cstack to i32"), std::string::npos) << out;
+    EXPECT_NE(out.find("call void @ext(i32 %base)"), std::string::npos) << out;
+    EXPECT_NE(out.find("load i64, ptr %p100"), std::string::npos) << out;
+    EXPECT_EQ(out.find("i32 512"), std::string::npos) << out;
+    EXPECT_EQ(out.find("i32 528"), std::string::npos) << out;
+
+    // Also test direct pipeline invocation `scalarize_allocas<assume_isolated_slots=1>`.
+    auto lm_pipe = karyo::LiftedModule::from_ir(ir_optin, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(lm_pipe, nullptr);
+    lm_pipe->run_passes("scalarize_allocas<max_bytes=128;assume_isolated_slots=1>,function(sroa,dse,instcombine,dce)");
+    ASSERT_TRUE(lm_pipe->verify(&err)) << err << "\n" << lm_pipe->to_ir_string();
+    EXPECT_EQ(lm_pipe->to_ir_string().find("i32 512"), std::string::npos) << lm_pipe->to_ir_string();
+    EXPECT_EQ(lm_pipe->to_ir_string().find("i32 528"), std::string::npos) << lm_pipe->to_ir_string();
+  }
+
+  // 3b. Direct pointer escape guardrail EVEN under `assume_isolated_slots=true`:
+  //     `call void @ext_ptr(ptr %p200)` MUST still refuse to split!
+  {
+    const std::string ir_direct_ptr_esc = R"(
+declare void @ext_ptr(ptr)
+
+define i64 @optin_refuses_direct_ptr_escape(i64 %x) {
+entry:
+  %karyo_cstack = alloca [65536 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+  %p200 = getelementptr inbounds i8, ptr %karyo_cstack, i64 512
+  %p300 = getelementptr inbounds i8, ptr %karyo_cstack, i64 768
+  store i64 %x, ptr %p300, align 8
+  call void @ext_ptr(ptr %p200)
+  %v = load i64, ptr %p300, align 8
+  ret i64 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_direct_ptr_esc, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128, true), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 3c. Pipeline parameter validation: reject invalid values and unknown keys.
+  {
+    auto lm = karyo::LiftedModule::from_ir("define void @noop() { ret void }", karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_NO_THROW(lm->run_passes("scalarize_allocas<assume_isolated_slots=0>"));
+    EXPECT_NO_THROW(lm->run_passes("scalarize_allocas<assume_isolated_slots=1>"));
+    EXPECT_THROW(lm->run_passes("scalarize_allocas<assume_isolated_slots=2>"), std::runtime_error);
+    EXPECT_THROW(lm->run_passes("scalarize_allocas<bad=1>"), std::runtime_error);
+  }
+}

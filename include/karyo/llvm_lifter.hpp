@@ -141,7 +141,7 @@ class LiftedModule {
   ///   "cobra_mba<verify_smt=0|1;max_vars=N;min_ast_size=N;total_timeout_ms=N;max_exprs=N>",
   ///   "smt_opaque_pred<timeout_ms=N>", "smt_branch_cmp<timeout_ms=N>", "smt_indirect_br<max_targets=N;timeout_ms=N>",
   ///   "cleanup_split_phis", "forward_alloca_loads", "dead_alloca_stores", "dead_alloca",
-  ///   "localize_stack_frame", "scalarize_allocas<max_bytes=N>", "prune_dead_clobber_ranges",
+  ///   "localize_stack_frame", "scalarize_allocas<max_bytes=N;assume_isolated_slots=0|1>", "prune_dead_clobber_ranges",
   ///   "prune_covered_switches", "canonicalize_constant_calls", "strip_dead_timing",
   ///   "strip_site_bundles".
   IRMetrics run_passes(const std::string& pipeline, const OverlayMap* overlay = nullptr);
