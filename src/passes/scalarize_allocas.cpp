@@ -6,13 +6,17 @@
 
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/Alignment.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace karyo::passes {
@@ -152,6 +156,447 @@ uint32_t split_overlapping_allocas(llvm::Module& mod) {
   }
 
   return split_count;
+}
+
+/// Splits proven non-aliasing, unescaped constant-offset byte slices out of large static entry
+/// allocas (or allocas containing bounded `select`/dynamic/`clobber_range`/volatile/atomic ranges)
+/// into standalone entry allocas so standard LLVM `mem2reg`/SROA can promote them across blocks.
+/// Fail-closed: aborts an alloca immediately on any escape (`ptrtoint`, `icmp`, `freeze`, `phi`,
+/// external call, stored pointer value, `memtransfer`, or unbounded dynamic pointer).
+uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_alloca_max_bytes) {
+  const llvm::DataLayout& dl = mod.getDataLayout();
+  if (!dl.isLittleEndian()) return 0;
+
+  constexpr uint64_t kMaxSliceBytes = 64;
+  struct ByteInterval {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+  };
+  struct SliceAccess {
+    llvm::Instruction* inst = nullptr;
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    llvm::Type* val_ty = nullptr;
+    bool is_store = false;
+  };
+  struct MemSetRec {
+    llvm::MemSetInst* msi = nullptr;
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+  };
+  struct SlicePlan {
+    llvm::AllocaInst* ai = nullptr;
+    uint64_t alloc_bytes = 0;
+    std::vector<llvm::Instruction*> ptr_ops;
+    std::vector<llvm::IntrinsicInst*> whole_lifetimes;
+    std::vector<MemSetRec> memsets;
+    std::vector<ByteInterval> clusters;
+    std::vector<std::vector<SliceAccess>> cluster_accesses;
+  };
+
+  std::vector<SlicePlan> plans;
+  for (llvm::Function& fn : mod) {
+    if (fn.isDeclaration() || fn.empty()) continue;
+
+    llvm::DominatorTree DT(fn);
+    for (llvm::Instruction& inst : fn.getEntryBlock()) {
+      auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+      if (!ai || !ai->isStaticAlloca() || ai->getAddressSpace() != ir::kLocalAS) continue;
+      if (!ai->getAllocatedType()->isAggregateType()) continue;
+      std::optional<llvm::TypeSize> asz = ai->getAllocationSize(dl);
+      if (!asz || asz->isScalable()) continue;
+      const uint64_t alloc_bytes = asz->getFixedValue();
+      if (alloc_bytes == 0) continue;
+
+      TrackedAllocasContext single_ctx;
+      single_ctx.tracked.insert(ai);
+      single_ctx.ordered.push_back(ai);
+
+      auto in_bounds = [&](uint64_t off, uint64_t sz) -> bool { return sz <= alloc_bytes && off <= alloc_bytes - sz; };
+      auto resolve_const_off = [&](llvm::Value* ptr, uint64_t& out_off) -> bool {
+        llvm::AllocaInst* resolved_ai = nullptr;
+        int64_t soff = 0;
+        if (!single_ctx.resolve_ptr(ptr, dl, resolved_ai, soff) || resolved_ai != ai || soff < 0) return false;
+        out_off = static_cast<uint64_t>(soff);
+        return true;
+      };
+
+      bool aborted = false;
+      std::vector<llvm::Value*> work{ai};
+      llvm::DenseSet<llvm::Value*> seen;
+      seen.insert(ai);
+      std::vector<llvm::Instruction*> ptr_ops;
+      std::vector<SliceAccess> candidates;
+      std::vector<ByteInterval> blocked;
+      std::vector<MemSetRec> memsets;
+      std::vector<llvm::IntrinsicInst*> whole_lifetimes;
+      llvm::DenseSet<llvm::Instruction*> seen_mem_users;
+
+      auto block_bounded_ptr = [&](llvm::Value* ptr, uint64_t access_sz) -> bool {
+        if (access_sz == 0) return false;
+        llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 8> targets;
+        if (!collect_bounded_ptr_targets(ptr, dl, single_ctx, targets, 0, 0, &DT)) return false;
+        for (const auto& [tai, toff] : targets) {
+          if (tai != ai || toff < 0) return false;
+          const uint64_t uoff = static_cast<uint64_t>(toff);
+          if (uoff >= alloc_bytes) return false;
+          const uint64_t hi = (access_sz > alloc_bytes - uoff) ? alloc_bytes : (uoff + access_sz);
+          blocked.push_back(ByteInterval{uoff, hi});
+        }
+        return true;
+      };
+
+      while (!work.empty() && !aborted) {
+        llvm::Value* cur = work.back();
+        work.pop_back();
+        for (llvm::Use& u : cur->uses()) {
+          llvm::User* usr = u.getUser();
+          if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(usr)) {
+            if (gep->getPointerOperand() != cur || u.getOperandNo() != 0) {
+              aborted = true;
+              break;
+            }
+            if (seen.insert(gep).second) {
+              work.push_back(gep);
+              ptr_ops.push_back(gep);
+            }
+          } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(usr)) {
+            if (seen.insert(bc).second) {
+              work.push_back(bc);
+              ptr_ops.push_back(bc);
+            }
+          } else if (auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastInst>(usr)) {
+            if (asc->getSrcAddressSpace() != asc->getDestAddressSpace()) {
+              aborted = true;
+              break;
+            }
+            if (seen.insert(asc).second) {
+              work.push_back(asc);
+              ptr_ops.push_back(asc);
+            }
+          } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(usr)) {
+            if (u.getOperandNo() == 0 || !sel->getCondition()->getType()->isIntegerTy(1)) {
+              aborted = true;
+              break;
+            }
+            if (seen.insert(sel).second) {
+              work.push_back(sel);
+              ptr_ops.push_back(sel);
+            }
+          } else if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(usr)) {
+            if (ld->getPointerOperand() != cur) {
+              aborted = true;
+              break;
+            }
+            if (!seen_mem_users.insert(ld).second) continue;
+            llvm::TypeSize tsz = dl.getTypeStoreSize(ld->getType());
+            if (tsz.isScalable() || tsz.getFixedValue() == 0) {
+              aborted = true;
+              break;
+            }
+            const uint64_t sz = tsz.getFixedValue();
+            uint64_t off = 0;
+            if (resolve_const_off(cur, off)) {
+              if (!in_bounds(off, sz)) {
+                aborted = true;
+                break;
+              }
+              uint32_t scalar_sz = 0;
+              if (ld->isVolatile() || ld->isAtomic() || !is_int_or_intvec(ld->getType(), scalar_sz) ||
+                  scalar_sz != sz) {
+                blocked.push_back(ByteInterval{off, off + sz});
+              } else {
+                candidates.push_back(SliceAccess{ld, off, off + sz, ld->getType(), /*is_store=*/false});
+              }
+            } else if (!block_bounded_ptr(cur, sz)) {
+              aborted = true;
+              break;
+            }
+          } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(usr)) {
+            if (st->getPointerOperand() != cur || st->getValueOperand() == cur) {
+              aborted = true;
+              break;
+            }
+            if (!seen_mem_users.insert(st).second) continue;
+            llvm::Type* vty = st->getValueOperand()->getType();
+            llvm::TypeSize tsz = dl.getTypeStoreSize(vty);
+            if (tsz.isScalable() || tsz.getFixedValue() == 0) {
+              aborted = true;
+              break;
+            }
+            const uint64_t sz = tsz.getFixedValue();
+            uint64_t off = 0;
+            if (resolve_const_off(cur, off)) {
+              if (!in_bounds(off, sz)) {
+                aborted = true;
+                break;
+              }
+              uint32_t scalar_sz = 0;
+              if (st->isVolatile() || st->isAtomic() || !is_int_or_intvec(vty, scalar_sz) || scalar_sz != sz) {
+                blocked.push_back(ByteInterval{off, off + sz});
+              } else {
+                candidates.push_back(SliceAccess{st, off, off + sz, vty, /*is_store=*/true});
+              }
+            } else if (!block_bounded_ptr(cur, sz)) {
+              aborted = true;
+              break;
+            }
+          } else if (auto* ms = llvm::dyn_cast<llvm::MemSetInst>(usr)) {
+            if (ms->isVolatile() || ms->getRawDest() != cur || u.getOperandNo() != 0) {
+              aborted = true;
+              break;
+            }
+            if (!seen_mem_users.insert(ms).second) continue;
+            auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(ms->getLength());
+            if (!len_ci || len_ci->getValue().getActiveBits() > 64) {
+              aborted = true;
+              break;
+            }
+            const uint64_t len = len_ci->getZExtValue();
+            if (len == 0) continue;
+            uint64_t off = 0;
+            if (resolve_const_off(cur, off)) {
+              if (!in_bounds(off, len)) {
+                aborted = true;
+                break;
+              }
+              memsets.push_back(MemSetRec{ms, off, off + len});
+            } else if (!block_bounded_ptr(cur, len)) {
+              aborted = true;
+              break;
+            }
+          } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(usr)) {
+            auto id = ii->getIntrinsicID();
+            if (id != llvm::Intrinsic::lifetime_start && id != llvm::Intrinsic::lifetime_end) {
+              aborted = true;
+              break;
+            }
+            if (ii->arg_size() < 2 || ii->getArgOperand(1) != cur) {
+              aborted = true;
+              break;
+            }
+            if (!seen_mem_users.insert(ii).second) continue;
+            auto* sz_ci = llvm::dyn_cast<llvm::ConstantInt>(ii->getArgOperand(0));
+            uint64_t off = 0;
+            if (!sz_ci || !resolve_const_off(cur, off)) {
+              aborted = true;
+              break;
+            }
+            if (off == 0 && (sz_ci->isMinusOne() ||
+                             (sz_ci->getValue().getActiveBits() <= 64 && sz_ci->getZExtValue() == alloc_bytes))) {
+              whole_lifetimes.push_back(ii);
+            } else if (sz_ci->getValue().getActiveBits() <= 64 && in_bounds(off, sz_ci->getZExtValue())) {
+              const uint64_t len = sz_ci->getZExtValue();
+              if (len > 0) blocked.push_back(ByteInterval{off, off + len});
+            } else {
+              aborted = true;
+              break;
+            }
+          } else if (auto* call = llvm::dyn_cast<llvm::CallInst>(usr)) {
+            llvm::Function* cal_f = call->getCalledFunction();
+            if (!(cal_f && cal_f->getName() == intrinsics::kClobberRange && call->arg_size() >= 2 &&
+                  call->getArgOperand(0) == cur && u.getOperandNo() == 0)) {
+              aborted = true;
+              break;
+            }
+            if (!seen_mem_users.insert(call).second) continue;
+            auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+            if (!len_ci || len_ci->getValue().getActiveBits() > 64) {
+              aborted = true;
+              break;
+            }
+            const uint64_t len = len_ci->getZExtValue();
+            if (len == 0) continue;
+            uint64_t off = 0;
+            if (resolve_const_off(cur, off)) {
+              if (!in_bounds(off, len)) {
+                aborted = true;
+                break;
+              }
+              blocked.push_back(ByteInterval{off, off + len});
+            } else if (!block_bounded_ptr(cur, len)) {
+              aborted = true;
+              break;
+            }
+          } else {
+            aborted = true;
+            break;
+          }
+        }
+      }
+      if (aborted || candidates.empty()) continue;
+
+      // Ensure every `SelectInst` encountered exclusively selects among pointers inside `ai`.
+      for (llvm::Instruction* pi : ptr_ops) {
+        if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(pi)) {
+          if (!seen.contains(sel->getTrueValue()) || !seen.contains(sel->getFalseValue())) {
+            aborted = true;
+            break;
+          }
+        }
+      }
+      if (aborted) continue;
+
+      // Only split when the parent alloca cannot be handled directly by `scalarize_small_byte_allocas`.
+      if (alloc_bytes <= small_alloca_max_bytes && blocked.empty()) continue;
+
+      std::sort(candidates.begin(), candidates.end(), [](const SliceAccess& a, const SliceAccess& b) {
+        return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
+      });
+      std::vector<ByteInterval> merged_clusters;
+      std::vector<std::vector<SliceAccess>> merged_accesses;
+      for (const SliceAccess& acc : candidates) {
+        if (merged_clusters.empty() || acc.lo >= merged_clusters.back().hi) {
+          merged_clusters.push_back(ByteInterval{acc.lo, acc.hi});
+          merged_accesses.push_back({acc});
+        } else {
+          if (acc.hi > merged_clusters.back().hi) merged_clusters.back().hi = acc.hi;
+          merged_accesses.back().push_back(acc);
+        }
+      }
+
+      std::sort(blocked.begin(), blocked.end(), [](const ByteInterval& a, const ByteInterval& b) {
+        return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
+      });
+      std::vector<ByteInterval> merged_blocked;
+      for (const ByteInterval& blk : blocked) {
+        if (blk.lo >= blk.hi) continue;
+        if (merged_blocked.empty() || blk.lo > merged_blocked.back().hi) {
+          merged_blocked.push_back(blk);
+        } else if (blk.hi > merged_blocked.back().hi) {
+          merged_blocked.back().hi = blk.hi;
+        }
+      }
+      auto overlaps_any_blocked = [&](const ByteInterval& cl) -> bool {
+        auto it = std::lower_bound(merged_blocked.begin(), merged_blocked.end(), cl.lo,
+                                   [](const ByteInterval& blk, uint64_t lo) { return blk.hi <= lo; });
+        return it != merged_blocked.end() && it->lo < cl.hi;
+      };
+
+      SlicePlan plan;
+      plan.ai = ai;
+      plan.alloc_bytes = alloc_bytes;
+      plan.ptr_ops = std::move(ptr_ops);
+      plan.whole_lifetimes = std::move(whole_lifetimes);
+      plan.memsets = std::move(memsets);
+
+      for (size_t ci = 0; ci < merged_clusters.size(); ++ci) {
+        const ByteInterval& cl = merged_clusters[ci];
+        const uint64_t width = cl.hi - cl.lo;
+        if (width == 0 || width > kMaxSliceBytes) continue;
+        if (overlaps_any_blocked(cl)) continue;
+        plan.clusters.push_back(cl);
+        plan.cluster_accesses.push_back(std::move(merged_accesses[ci]));
+      }
+
+      if (!plan.clusters.empty()) {
+        plans.push_back(std::move(plan));
+      }
+    }
+  }
+
+  uint32_t split_slices = 0;
+  for (SlicePlan& plan : plans) {
+    llvm::LLVMContext& ctx = mod.getContext();
+    llvm::Type* i8_ty = llvm::Type::getInt8Ty(ctx);
+    llvm::IRBuilder<> eb(plan.ai);
+
+    for (size_t ci = 0; ci < plan.clusters.size(); ++ci) {
+      const ByteInterval cl = plan.clusters[ci];
+      const uint64_t width = cl.hi - cl.lo;
+      const auto& accs = plan.cluster_accesses[ci];
+      const llvm::Align slice_align = llvm::commonAlignment(plan.ai->getAlign(), cl.lo);
+
+      // Check whether every access uses one identical scalar integer type at exact offset `cl.lo`
+      // and every overlapping memset covers the entire cluster with a constant byte.
+      llvm::IntegerType* uniform_int_ty = llvm::dyn_cast<llvm::IntegerType>(accs[0].val_ty);
+      bool can_be_scalar = (uniform_int_ty != nullptr && accs[0].lo == cl.lo && accs[0].hi == cl.hi);
+      for (size_t j = 1; j < accs.size() && can_be_scalar; ++j) {
+        if (accs[j].val_ty != uniform_int_ty || accs[j].lo != cl.lo || accs[j].hi != cl.hi) {
+          can_be_scalar = false;
+        }
+      }
+      for (const MemSetRec& ms : plan.memsets) {
+        if (!can_be_scalar) break;
+        if (ms.lo < cl.hi && cl.lo < ms.hi) {
+          if (ms.lo > cl.lo || ms.hi < cl.hi || !llvm::isa<llvm::ConstantInt>(ms.msi->getValue())) {
+            can_be_scalar = false;
+          }
+        }
+      }
+
+      // Splitting the entire alloca into an equal-sized byte array makes no progress
+      // (and would loop if `small_alloca_max_bytes < width`).
+      if (width == plan.alloc_bytes && !can_be_scalar) continue;
+
+      llvm::Type* alloc_ty = can_be_scalar ? static_cast<llvm::Type*>(uniform_int_ty)
+                                           : static_cast<llvm::Type*>(llvm::ArrayType::get(i8_ty, width));
+      llvm::AllocaInst* slice_ai = eb.CreateAlloca(alloc_ty, nullptr, "karyo_slice");
+      slice_ai->setAlignment(slice_align);
+
+      for (llvm::IntrinsicInst* lt : plan.whole_lifetimes) {
+        llvm::IRBuilder<> B(lt);
+        if (lt->getIntrinsicID() == llvm::Intrinsic::lifetime_start) {
+          B.CreateLifetimeStart(slice_ai, B.getInt64(width));
+        } else {
+          B.CreateLifetimeEnd(slice_ai, B.getInt64(width));
+        }
+      }
+
+      for (const MemSetRec& ms : plan.memsets) {
+        if (!(ms.lo < cl.hi && cl.lo < ms.hi)) continue;
+        llvm::IRBuilder<> B(ms.msi);
+        if (can_be_scalar) {
+          const uint8_t fill_b =
+              static_cast<uint8_t>(llvm::cast<llvm::ConstantInt>(ms.msi->getValue())->getZExtValue());
+          llvm::APInt full_val(uniform_int_ty->getBitWidth(), 0);
+          for (uint64_t b = 0; b < width; ++b) {
+            full_val |= llvm::APInt(uniform_int_ty->getBitWidth(), fill_b).shl(static_cast<unsigned>(b * 8));
+          }
+          B.CreateAlignedStore(llvm::ConstantInt::get(ctx, full_val), slice_ai, slice_align);
+        } else {
+          const uint64_t i_lo = std::max(ms.lo, cl.lo);
+          const uint64_t i_hi = std::min(ms.hi, cl.hi);
+          const uint64_t rel = i_lo - cl.lo;
+          llvm::Value* dst =
+              (rel == 0) ? static_cast<llvm::Value*>(slice_ai) : B.CreateInBoundsGEP(i8_ty, slice_ai, B.getInt64(rel));
+          B.CreateMemSet(dst, ms.msi->getValue(), i_hi - i_lo, llvm::commonAlignment(slice_align, rel));
+        }
+      }
+
+      for (const SliceAccess& acc : accs) {
+        llvm::IRBuilder<> B(acc.inst);
+        const uint64_t rel = acc.lo - cl.lo;
+        llvm::Value* new_ptr =
+            (rel == 0) ? static_cast<llvm::Value*>(slice_ai) : B.CreateInBoundsGEP(i8_ty, slice_ai, B.getInt64(rel));
+        const llvm::Align safe_align = llvm::commonAlignment(slice_align, rel);
+        if (acc.is_store) {
+          auto* st = llvm::cast<llvm::StoreInst>(acc.inst);
+          st->setOperand(1, new_ptr);
+          if (st->getAlign() > safe_align) st->setAlignment(safe_align);
+        } else {
+          auto* ld = llvm::cast<llvm::LoadInst>(acc.inst);
+          ld->setOperand(0, new_ptr);
+          if (ld->getAlign() > safe_align) ld->setAlignment(safe_align);
+        }
+      }
+      ++split_slices;
+    }
+
+    bool progress = true;
+    while (progress) {
+      progress = false;
+      for (auto it = plan.ptr_ops.rbegin(); it != plan.ptr_ops.rend(); ++it) {
+        if (*it && (*it)->use_empty()) {
+          (*it)->eraseFromParent();
+          *it = nullptr;
+          progress = true;
+        }
+      }
+    }
+  }
+
+  return split_slices;
 }
 
 uint32_t scalarize_small_byte_allocas(llvm::Module& mod, uint64_t max_bytes) {
@@ -320,6 +765,7 @@ uint32_t scalarize_small_byte_allocas(llvm::Module& mod, uint64_t max_bytes) {
 
 uint32_t scalarize_allocas(llvm::Module& mod, uint64_t max_bytes) {
   uint32_t changes = split_overlapping_allocas(mod);
+  changes += split_non_aliasing_alloca_slices(mod, max_bytes);
   changes += scalarize_small_byte_allocas(mod, max_bytes);
   return changes;
 }

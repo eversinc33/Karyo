@@ -1,19 +1,31 @@
 #pragma once
 
+#include <karyo/finite_domain.hpp>
 #include <karyo/intrinsics.hpp>
 #include <karyo/ir_semantics.hpp>
 
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Operator.h>
+#include <llvm/Support/KnownBits.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <limits>
+#include <optional>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace karyo::passes {
@@ -714,6 +726,470 @@ inline bool ptr_may_alias_escaped_alloca(const llvm::Value* ptr, const llvm::All
     return true;
   }
   return false;
+}
+
+inline unsigned alloca_access_bytes(llvm::Type* t, const llvm::DataLayout& dl, unsigned max_bytes) {
+  llvm::TypeSize tsz = dl.getTypeStoreSize(t);
+  if (tsz.isScalable()) return 0;
+  uint64_t b = tsz.getFixedValue();
+  if (b == 0 || b > max_bytes) return 0;
+  return static_cast<unsigned>(b);
+}
+
+inline bool checked_add_i64(int64_t a, int64_t b, int64_t& out) {
+  if ((b > 0 && a > std::numeric_limits<int64_t>::max() - b) ||
+      (b < 0 && a < std::numeric_limits<int64_t>::min() - b)) {
+    return false;
+  }
+  out = a + b;
+  return true;
+}
+
+inline bool alloca_range_in_index_bounds(const llvm::AllocaInst* ai, int64_t off, uint64_t len,
+                                         const llvm::DataLayout& dl) {
+  if (off < 0) return false;
+  if (len > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - static_cast<uint64_t>(off)) return false;
+  const unsigned idx_bits = dl.getIndexTypeSizeInBits(ai->getType());
+  if (idx_bits == 0 || idx_bits > 64) return false;
+  if (idx_bits < 64) {
+    const uint64_t max_idx = (uint64_t{1} << (idx_bits - 1)) - 1;
+    if (static_cast<uint64_t>(off) > max_idx || len > max_idx - static_cast<uint64_t>(off)) return false;
+  }
+  return true;
+}
+
+struct TrackedAllocasContext {
+  std::vector<llvm::AllocaInst*> ordered;
+  std::unordered_set<llvm::AllocaInst*> tracked;
+  std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::Instruction*>> escapes;
+  std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::BasicBlock*>> escaped_on_entry;
+  std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::Instruction*>> bits_exposed_escapes;
+  std::unordered_map<llvm::AllocaInst*, std::unordered_set<llvm::BasicBlock*>> bits_exposed_on_entry;
+
+  void collect(llvm::Function& fn, const llvm::DataLayout& dl) {
+    AllocaAnalysisOptions alloca_opts;
+    alloca_opts.require_constant_offsets = false;
+    alloca_opts.allow_clobber_range = false;
+    alloca_opts.allow_phi_select = false;
+    alloca_opts.allow_mem_transfer = false;
+    alloca_opts.check_access_in_bounds = false;
+
+    auto compute_reachable_on_entry = [](const std::unordered_set<llvm::Instruction*>& escs) {
+      std::unordered_set<llvm::BasicBlock*> on_entry;
+      std::deque<llvm::BasicBlock*> q;
+      for (llvm::Instruction* e : escs) {
+        for (llvm::BasicBlock* succ : llvm::successors(e->getParent())) {
+          if (on_entry.insert(succ).second) q.push_back(succ);
+        }
+      }
+      while (!q.empty()) {
+        llvm::BasicBlock* cur_bb = q.front();
+        q.pop_front();
+        for (llvm::BasicBlock* succ : llvm::successors(cur_bb)) {
+          if (on_entry.insert(succ).second) q.push_back(succ);
+        }
+      }
+      return on_entry;
+    };
+
+    ir::CfgReachabilityCache escape_cfg_reach;
+    for (llvm::Instruction& inst : fn.getEntryBlock()) {
+      if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst); ai && ai->isStaticAlloca()) {
+        AllocaSummary summary = analyze_static_alloca(ai, dl, alloca_opts);
+        if (!summary.escaped) {
+          tracked.insert(ai);
+          ordered.push_back(ai);
+          continue;
+        }
+        auto escs = collect_alloca_escape_points(ai, dl, &escape_cfg_reach);
+        if (escs.contains(ai)) continue;  // ConstantExpr / unknown escape from entry
+        tracked.insert(ai);
+        ordered.push_back(ai);
+        if (!escs.empty()) {
+          std::unordered_set<llvm::Instruction*> exposed_escs =
+              collect_address_bits_exposed_points(ai, escs, escape_cfg_reach);
+          escaped_on_entry[ai] = compute_reachable_on_entry(escs);
+          escapes[ai] = std::move(escs);
+          if (!exposed_escs.empty()) {
+            bits_exposed_on_entry[ai] = compute_reachable_on_entry(exposed_escs);
+            bits_exposed_escapes[ai] = std::move(exposed_escs);
+          }
+        }
+      }
+    }
+  }
+
+  bool resolve_ptr(llvm::Value* ptr, const llvm::DataLayout& dl, llvm::AllocaInst*& out_ai, int64_t& out_off) const {
+    llvm::APInt off = ir::gep_offset_apint(dl, ptr);
+    llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(dl, off, /*AllowNonInbounds=*/true);
+    if (off.getBitWidth() == 0 || (off.getBitWidth() > 64 && !off.isSignedIntN(64))) return false;
+    auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
+    if (!ai || !tracked.contains(ai)) return false;
+    out_ai = ai;
+    out_off = off.getSExtValue();
+    return true;
+  }
+
+  llvm::AllocaInst* find_underlying(llvm::Value* ptr) const {
+    llvm::Value* base = ptr->stripPointerCastsAndAliases();
+    while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+      base = gep->getPointerOperand()->stripPointerCastsAndAliases();
+    }
+    auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base);
+    return (ai && tracked.contains(ai)) ? ai : nullptr;
+  }
+};
+
+/// Resolves bounded `select` trees (with scalar `i1` conditions) and bounded dynamic-index GEPs
+/// over pointer casts and constant-offset GEPs into a finite list of tracked
+/// `(AllocaInst*, byte_offset)` targets.
+/// Does not peel `freeze` because freezing a poisoned select or GEP can yield an arbitrary address.
+inline bool collect_bounded_ptr_targets(llvm::Value* ptr, const llvm::DataLayout& dl, const TrackedAllocasContext& tctx,
+                                        llvm::SmallVectorImpl<std::pair<llvm::AllocaInst*, int64_t>>& out,
+                                        int64_t extra_off = 0, unsigned depth = 0,
+                                        const llvm::DominatorTree* dt = nullptr) {
+  constexpr unsigned kMaxDepth = 6;
+  constexpr size_t kMaxTargets = 16;
+  constexpr unsigned kMaxSteps = 128;
+
+  unsigned steps = 0;
+  bool saw_bounded_dynamic = false;
+  auto visit = [&](auto& self, llvm::Value* cur, int64_t acc_off, unsigned cur_depth) -> bool {
+    if (!cur || !cur->getType()->isPointerTy() || cur_depth > kMaxDepth || ++steps > kMaxSteps) return false;
+
+    llvm::APInt step_ap = ir::gep_offset_apint(dl, cur);
+    llvm::Value* base = cur->stripAndAccumulateConstantOffsets(dl, step_ap, /*AllowNonInbounds=*/true);
+    if (step_ap.getBitWidth() == 0 || (step_ap.getBitWidth() > 64 && !step_ap.isSignedIntN(64))) return false;
+    int64_t next_off = 0;
+    if (!checked_add_i64(acc_off, step_ap.getSExtValue(), next_off)) return false;
+
+    if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(base)) {
+      if (!sel->getCondition()->getType()->isIntegerTy(1)) return false;
+      saw_bounded_dynamic = true;
+      return self(self, sel->getTrueValue(), next_off, cur_depth + 1) &&
+             self(self, sel->getFalseValue(), next_off, cur_depth + 1);
+    }
+
+    if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+      if (!gep->getType()->isPointerTy() || !gep->getPointerOperand()->getType()->isPointerTy()) return false;
+      const unsigned ptr_idx_bits = dl.getIndexSizeInBits(gep->getPointerAddressSpace());
+      if (ptr_idx_bits == 0 || ptr_idx_bits > 64) return false;
+
+      llvm::SmallVector<int64_t, 16> cand_offs{next_off};
+      bool gep_has_dynamic = false;
+      for (llvm::gep_type_iterator gti = llvm::gep_type_begin(gep), gte = llvm::gep_type_end(gep); gti != gte; ++gti) {
+        llvm::Value* idx = gti.getOperand();
+        if (gti.isStruct()) {
+          auto* ci = llvm::dyn_cast<llvm::ConstantInt>(idx);
+          llvm::StructType* st = gti.getStructTypeOrNull();
+          if (!ci || !st || ci->getValue().getActiveBits() > 64 || ci->getZExtValue() >= st->getNumElements()) {
+            return false;
+          }
+          const uint64_t elem_off = dl.getStructLayout(st)->getElementOffset(static_cast<unsigned>(ci->getZExtValue()));
+          if (elem_off > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+          for (int64_t& off_v : cand_offs) {
+            if (!checked_add_i64(off_v, static_cast<int64_t>(elem_off), off_v)) return false;
+          }
+          continue;
+        }
+
+        llvm::Type* ety = gti.getIndexedType();
+        if (!ety || !ety->isSized()) return false;
+        const llvm::TypeSize tsz = dl.getTypeAllocSize(ety);
+        if (tsz.isScalable()) return false;
+        const uint64_t elem_sz = tsz.getFixedValue();
+        if (elem_sz > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+        if (!idx || !idx->getType()->isIntegerTy()) return false;
+
+        auto scale_idx = [&](const llvm::APInt& raw_idx, int64_t& scaled_out) -> bool {
+          llvm::APInt idx_ext = raw_idx.sextOrTrunc(ptr_idx_bits);
+          if (!idx_ext.isSignedIntN(64)) return false;
+          return !__builtin_mul_overflow(idx_ext.getSExtValue(), static_cast<int64_t>(elem_sz), &scaled_out);
+        };
+
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(idx)) {
+          int64_t scaled = 0;
+          if (!scale_idx(ci->getValue(), scaled)) return false;
+          for (int64_t& off_v : cand_offs) {
+            if (!checked_add_i64(off_v, scaled, off_v)) return false;
+          }
+          continue;
+        }
+
+        if (elem_sz == 0) return false;
+
+        FiniteDomainOptions fd_opts;
+        fd_opts.strict_01 = true;
+        fd_opts.max_leaves = 4;
+        fd_opts.max_targets = static_cast<uint32_t>(kMaxTargets);
+        fd_opts.max_depth = 8;
+        fd_opts.reject_undef_poison_freeze = true;
+        fd_opts.allow_structural_fallback = true;
+        fd_opts.dt = dt;
+
+        llvm::SmallVector<llvm::APInt, 16> idx_vals;
+        FiniteTargets ft = collect_finite_targets(idx, fd_opts);
+        if (ft.is_proven()) {
+          if (ft.values.size() > kMaxTargets) return false;
+          for (const llvm::APInt& ap : ft.values) {
+            idx_vals.push_back(ap);
+          }
+        } else {
+          const unsigned idx_bw = idx->getType()->getIntegerBitWidth();
+          if (idx_bw == 0 || idx_bw > 64 || has_undef_poison_or_freeze(idx)) return false;
+          llvm::KnownBits kb = llvm::computeKnownBits(idx, dl);
+          if (kb.hasConflict()) return false;
+          llvm::APInt unknown = ~(kb.Zero | kb.One);
+          const unsigned unk_cnt = unknown.popcount();
+          if (unk_cnt > 4) return false;
+          unsigned unk_pos[4] = {};
+          unsigned pos_i = 0;
+          for (unsigned b = 0; b < idx_bw && pos_i < unk_cnt; ++b) {
+            if (unknown[b]) unk_pos[pos_i++] = b;
+          }
+          const unsigned combos = 1u << unk_cnt;
+          if (combos > kMaxTargets) return false;
+          for (unsigned mask = 0; mask < combos; ++mask) {
+            llvm::APInt v = kb.One;
+            for (unsigned bi = 0; bi < unk_cnt; ++bi) {
+              if (mask & (1u << bi)) v.setBit(unk_pos[bi]);
+            }
+            idx_vals.push_back(std::move(v));
+          }
+        }
+
+        if (idx_vals.empty()) return false;
+        llvm::SmallVector<int64_t, 16> next_offs;
+        for (int64_t base_c : cand_offs) {
+          for (const llvm::APInt& ap : idx_vals) {
+            int64_t scaled = 0;
+            if (!scale_idx(ap, scaled)) return false;
+            int64_t combined = 0;
+            if (!checked_add_i64(base_c, scaled, combined)) return false;
+            if (std::find(next_offs.begin(), next_offs.end(), combined) == next_offs.end()) {
+              if (next_offs.size() >= kMaxTargets) return false;
+              next_offs.push_back(combined);
+            }
+          }
+        }
+        cand_offs = std::move(next_offs);
+        gep_has_dynamic = true;
+      }
+
+      if (!gep_has_dynamic || cand_offs.empty()) return false;
+      saw_bounded_dynamic = true;
+      for (int64_t coff : cand_offs) {
+        if (!self(self, gep->getPointerOperand(), coff, cur_depth + 1)) return false;
+      }
+      return true;
+    }
+
+    llvm::AllocaInst* ai = nullptr;
+    int64_t base_off = 0;
+    if (!tctx.resolve_ptr(base, dl, ai, base_off)) return false;
+    int64_t final_off = 0;
+    if (!checked_add_i64(base_off, next_off, final_off)) return false;
+    if (!alloca_range_in_index_bounds(ai, final_off, 0, dl)) return false;
+
+    const std::pair<llvm::AllocaInst*, int64_t> entry{ai, final_off};
+    if (std::find(out.begin(), out.end(), entry) == out.end()) {
+      if (out.size() >= kMaxTargets) return false;
+      out.push_back(entry);
+    }
+    return true;
+  };
+
+  out.clear();
+  if (!visit(visit, ptr, extra_off, depth) || !saw_bounded_dynamic || out.empty()) {
+    out.clear();
+    return false;
+  }
+  return true;
+}
+
+struct BinarySelectPtr {
+  llvm::Value* cond = nullptr;
+  llvm::AllocaInst* ai_t = nullptr;
+  int64_t off_t = 0;
+  llvm::AllocaInst* ai_f = nullptr;
+  int64_t off_f = 0;
+  unsigned num_selects = 0;
+  bool chain_single_use = false;
+};
+
+/// Resolves a pointer expression built from a single scalar `i1` condition `cond` across
+/// `select i1 cond, ptr_t, ptr_f` and/or nested GEPs with constant/`select i1 cond, C_t, C_f`
+/// indices into exact tracked `(ai_t, off_t)` and `(ai_f, off_f)` targets using modular
+/// pointer-index-width arithmetic. Rejects `UndefValue` (including `PoisonValue`) conditions.
+/// When `ctx_bb` is non-null, `chain_single_use` is true iff every `SelectInst` encountered
+/// and every intermediate pointer instruction at or downstream of a `SelectInst` lives in
+/// `ctx_bb` and has `hasOneUse()`.
+inline std::optional<BinarySelectPtr> try_resolve_binary_select_ptr(llvm::Value* ptr, const llvm::DataLayout& dl,
+                                                                    const TrackedAllocasContext& tctx,
+                                                                    const llvm::BasicBlock* ctx_bb = nullptr) {
+  if (!ptr || !ptr->getType()->isPointerTy()) return std::nullopt;
+  const unsigned ptr_idx_bits = dl.getIndexTypeSizeInBits(ptr->getType());
+  if (ptr_idx_bits == 0 || ptr_idx_bits > 64) return std::nullopt;
+
+  llvm::Value* cond = nullptr;
+  unsigned num_selects = 0;
+  bool selects_single_use = (ctx_bb != nullptr);
+  bool chain_walk_ok = (ctx_bb != nullptr);
+  llvm::SmallVector<llvm::Value*, 16> chain_nodes;
+  size_t last_select_node_idx = 0;
+
+  auto check_single_use_in_bb = [&](llvm::Value* v) -> bool {
+    auto* inst = llvm::dyn_cast_or_null<llvm::Instruction>(v);
+    return inst && inst->getParent() == ctx_bb && inst->hasOneUse();
+  };
+  auto compute_chain_single_use = [&]() -> bool {
+    if (!selects_single_use || !chain_walk_ok || num_selects == 0) return false;
+    for (size_t i = 0; i <= last_select_node_idx && i < chain_nodes.size(); ++i) {
+      if (!check_single_use_in_bb(chain_nodes[i])) return false;
+    }
+    return true;
+  };
+
+  llvm::APInt delta_t(ptr_idx_bits, 0);
+  llvm::APInt delta_f(ptr_idx_bits, 0);
+  llvm::Value* cur = ptr;
+
+  for (unsigned step = 0; step < 8; ++step) {
+    if (!cur || !cur->getType()->isPointerTy() || dl.getIndexTypeSizeInBits(cur->getType()) != ptr_idx_bits) {
+      return std::nullopt;
+    }
+    llvm::APInt const_step = ir::gep_offset_apint(dl, cur);
+    llvm::Value* base = cur->stripAndAccumulateConstantOffsets(dl, const_step, /*AllowNonInbounds=*/true);
+    if (!base || !base->getType()->isPointerTy() || dl.getIndexTypeSizeInBits(base->getType()) != ptr_idx_bits) {
+      return std::nullopt;
+    }
+    if (chain_walk_ok) {
+      llvm::Value* w = cur;
+      unsigned hops = 0;
+      while (w != base && hops < 32) {
+        chain_nodes.push_back(w);
+        if (auto* gep_w = llvm::dyn_cast<llvm::GetElementPtrInst>(w)) {
+          w = gep_w->getPointerOperand();
+        } else if (auto* bc_w = llvm::dyn_cast<llvm::BitCastInst>(w)) {
+          w = bc_w->getOperand(0);
+        } else if (auto* asc_w = llvm::dyn_cast<llvm::AddrSpaceCastInst>(w)) {
+          w = asc_w->getOperand(0);
+        } else {
+          chain_walk_ok = false;
+          break;
+        }
+        ++hops;
+      }
+      if (w != base) chain_walk_ok = false;
+    }
+    const llvm::APInt cstep_w = const_step.sextOrTrunc(ptr_idx_bits);
+    delta_t += cstep_w;
+    delta_f += cstep_w;
+
+    if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(base)) {
+      llvm::Value* c = sel->getCondition();
+      if (!c->getType()->isIntegerTy(1) || llvm::isa<llvm::UndefValue>(c)) return std::nullopt;
+      if (cond && cond != c) return std::nullopt;
+      cond = c;
+      ++num_selects;
+      if (selects_single_use && !check_single_use_in_bb(sel)) selects_single_use = false;
+      chain_nodes.push_back(sel);
+      last_select_node_idx = chain_nodes.size() - 1;
+
+      llvm::AllocaInst* ai_t = nullptr;
+      llvm::AllocaInst* ai_f = nullptr;
+      int64_t bt = 0;
+      int64_t bf = 0;
+      if (!tctx.resolve_ptr(sel->getTrueValue(), dl, ai_t, bt) ||
+          !tctx.resolve_ptr(sel->getFalseValue(), dl, ai_f, bf)) {
+        return std::nullopt;
+      }
+      if (dl.getIndexTypeSizeInBits(ai_t->getType()) != ptr_idx_bits ||
+          dl.getIndexTypeSizeInBits(ai_f->getType()) != ptr_idx_bits) {
+        return std::nullopt;
+      }
+      const llvm::APInt ft_ap = llvm::APInt(ptr_idx_bits, static_cast<uint64_t>(bt), /*isSigned=*/true) + delta_t;
+      const llvm::APInt ff_ap = llvm::APInt(ptr_idx_bits, static_cast<uint64_t>(bf), /*isSigned=*/true) + delta_f;
+      const int64_t off_t = ft_ap.getSExtValue();
+      const int64_t off_f = ff_ap.getSExtValue();
+      if (!alloca_range_in_index_bounds(ai_t, off_t, 0, dl) || !alloca_range_in_index_bounds(ai_f, off_f, 0, dl)) {
+        return std::nullopt;
+      }
+      return BinarySelectPtr{cond, ai_t, off_t, ai_f, off_f, num_selects, compute_chain_single_use()};
+    }
+
+    if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
+      if (!gep->getPointerOperand()->getType()->isPointerTy() ||
+          dl.getIndexTypeSizeInBits(gep->getPointerOperand()->getType()) != ptr_idx_bits) {
+        return std::nullopt;
+      }
+      bool gep_saw_select = false;
+      for (llvm::gep_type_iterator gti = llvm::gep_type_begin(gep), gte = llvm::gep_type_end(gep); gti != gte; ++gti) {
+        llvm::Value* idx = gti.getOperand();
+        if (gti.isStruct()) {
+          auto* ci = llvm::dyn_cast<llvm::ConstantInt>(idx);
+          llvm::StructType* st = gti.getStructTypeOrNull();
+          if (!ci || !st || ci->getValue().getActiveBits() > 64 || ci->getZExtValue() >= st->getNumElements()) {
+            return std::nullopt;
+          }
+          const uint64_t elem_off = dl.getStructLayout(st)->getElementOffset(static_cast<unsigned>(ci->getZExtValue()));
+          const llvm::APInt eo(ptr_idx_bits, elem_off);
+          delta_t += eo;
+          delta_f += eo;
+          continue;
+        }
+        llvm::Type* ety = gti.getIndexedType();
+        if (!ety || !ety->isSized()) return std::nullopt;
+        const llvm::TypeSize tsz = dl.getTypeAllocSize(ety);
+        if (tsz.isScalable()) return std::nullopt;
+        const llvm::APInt elem_sz(ptr_idx_bits, tsz.getFixedValue());
+        if (!idx || !idx->getType()->isIntegerTy()) return std::nullopt;
+
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(idx)) {
+          const llvm::APInt scaled = ci->getValue().sextOrTrunc(ptr_idx_bits) * elem_sz;
+          delta_t += scaled;
+          delta_f += scaled;
+          continue;
+        }
+        if (auto* isel = llvm::dyn_cast<llvm::SelectInst>(idx)) {
+          llvm::Value* c = isel->getCondition();
+          if (!c->getType()->isIntegerTy(1) || llvm::isa<llvm::UndefValue>(c)) return std::nullopt;
+          if (cond && cond != c) return std::nullopt;
+          auto* ct = llvm::dyn_cast<llvm::ConstantInt>(isel->getTrueValue());
+          auto* cf = llvm::dyn_cast<llvm::ConstantInt>(isel->getFalseValue());
+          if (!ct || !cf) return std::nullopt;
+          cond = c;
+          ++num_selects;
+          if (selects_single_use && !check_single_use_in_bb(isel)) selects_single_use = false;
+          gep_saw_select = true;
+          delta_t += ct->getValue().sextOrTrunc(ptr_idx_bits) * elem_sz;
+          delta_f += cf->getValue().sextOrTrunc(ptr_idx_bits) * elem_sz;
+          continue;
+        }
+        return std::nullopt;
+      }
+      if (!gep_saw_select) return std::nullopt;
+      chain_nodes.push_back(gep);
+      last_select_node_idx = chain_nodes.size() - 1;
+      cur = gep->getPointerOperand();
+      continue;
+    }
+
+    if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(base)) {
+      if (!cond || !tctx.tracked.contains(ai) || dl.getIndexTypeSizeInBits(ai->getType()) != ptr_idx_bits) {
+        return std::nullopt;
+      }
+      const int64_t off_t = delta_t.getSExtValue();
+      const int64_t off_f = delta_f.getSExtValue();
+      if (!alloca_range_in_index_bounds(ai, off_t, 0, dl) || !alloca_range_in_index_bounds(ai, off_f, 0, dl)) {
+        return std::nullopt;
+      }
+      return BinarySelectPtr{cond, ai, off_t, ai, off_f, num_selects, compute_chain_single_use()};
+    }
+
+    return std::nullopt;
+  }
+  return std::nullopt;
 }
 
 }  // namespace karyo::passes

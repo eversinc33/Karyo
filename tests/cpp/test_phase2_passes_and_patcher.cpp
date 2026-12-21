@@ -9073,18 +9073,45 @@ entry:
   ASSERT_NE(orig, nullptr);
   ASSERT_NE(opt, nullptr);
 
-  EXPECT_EQ(karyo::passes::forward_alloca_loads(opt->module()), 1u);
+  EXPECT_EQ(karyo::passes::forward_alloca_loads(opt->module()), 2u);
   std::string err;
   ASSERT_TRUE(opt->verify(&err)) << err;
   const std::string out_ir = opt->to_ir_string();
-  // Unrelated offset 0 forwarded to 123456789; clobbered offset 16 must remain a load.
-  EXPECT_NE(out_ir.find("add i64 123456789, %r16"), std::string::npos) << out_ir;
-  EXPECT_NE(out_ir.find("%r16 = load i64, ptr %p16"), std::string::npos) << out_ir;
+  // Unrelated offset 0 forwarded to 123456789; select-stored offset 16 forwarded via `select`.
+  EXPECT_NE(out_ir.find("123456789"), std::string::npos) << out_ir;
+  EXPECT_EQ(out_ir.find("%r16 = load i64, ptr %p16"), std::string::npos) << out_ir;
+  EXPECT_NE(out_ir.find("select i1"), std::string::npos) << out_ir;
 
   karyo::EquivOptions eq_opts;
   eq_opts.timeout_ms = 10000;
   const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
   EXPECT_TRUE(eq.equivalent) << eq.reason;
+
+  // When a select-store target has no prior known bytes, unrelated offset 0 still forwards while
+  // the unknown select target remains a load.
+  const std::string ir_unknown_target = R"(
+define i64 @select_store_unknown_prior(i1 %cond, i64 %v) {
+entry:
+  %karyo_cstack = alloca [64 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %karyo_cstack, i64 0
+  %p16 = getelementptr inbounds i8, ptr %karyo_cstack, i64 16
+  %p32 = getelementptr inbounds i8, ptr %karyo_cstack, i64 32
+  store i64 123456789, ptr %p0, align 8
+  %sel = select i1 %cond, ptr %p16, ptr %p32
+  store i64 %v, ptr %sel, align 8
+  %r0 = load i64, ptr %p0, align 8
+  %r16 = load i64, ptr %p16, align 8
+  %sum = add i64 %r0, %r16
+  ret i64 %sum
+}
+)";
+  auto opt2 = karyo::LiftedModule::from_ir(ir_unknown_target, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(opt2, nullptr);
+  EXPECT_EQ(karyo::passes::forward_alloca_loads(opt2->module()), 1u);
+  ASSERT_TRUE(opt2->verify(&err)) << err;
+  const std::string out_ir2 = opt2->to_ir_string();
+  EXPECT_NE(out_ir2.find("add i64 123456789, %r16"), std::string::npos) << out_ir2;
+  EXPECT_NE(out_ir2.find("%r16 = load i64, ptr %p16"), std::string::npos) << out_ir2;
 }
 
 TEST(Phase2PassesTest, BranchCondPropSimplifiesArithmeticMuxTargetBranch) {
@@ -10669,5 +10696,653 @@ entry:
     eq_opts.timeout_ms = 5000;
     const auto eq = karyo::SmtEngine::verify_equiv(*orig, *opt, eq_opts);
     EXPECT_TRUE(eq.equivalent) << eq.reason << "\n" << out;
+  }
+}
+
+TEST(Phase2PassesTest, SelectStoreLoadForwardingLoopFixpointAndSliceSplitting) {
+  auto verify_smt = [](const karyo::LiftedModule& orig, const karyo::LiftedModule& opt) {
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(orig, opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\n--- ORIG ---\n"
+                               << orig.to_ir_string() << "\n--- OPT ---\n"
+                               << opt.to_ir_string();
+  };
+
+  // 1. Correlated nested GEP-of-select collapsing to identical offset (both x86-64 and x86-32 wrap)
+  //    forwards unconditionally and rewrites the StoreInst pointer safely.
+  {
+    const std::string ir64 = R"(
+define i64 @correlated_nested_gep_same_slot(i1 %c, i64 %v) {
+entry:
+  %st = alloca [128 x i8], align 16
+  %i1 = select i1 %c, i64 -7059744878994946980, i64 0
+  %g1 = getelementptr i8, ptr %st, i64 %i1
+  %i2 = select i1 %c, i64 7059744878994947044, i64 64
+  %g2 = getelementptr i8, ptr %g1, i64 %i2
+  store i64 %v, ptr %g2, align 1
+  %p64 = getelementptr inbounds i8, ptr %st, i64 64
+  %r = load i64, ptr %p64, align 1
+  ret i64 %r
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir64, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir64, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt->module()), 1u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    EXPECT_NE(opt->to_ir_string().find("ret i64 %v"), std::string::npos) << opt->to_ir_string();
+    verify_smt(*orig, *opt);
+
+    // 32-bit wrap variant (x86): -0x40000000 + 0x40000010 == 16 mod 2^32.
+    const std::string ir32 = R"(
+define i32 @correlated_nested_gep_same_slot_x86(i1 %c, i32 %v) {
+entry:
+  %st = alloca [64 x i8], align 16
+  %i1 = select i1 %c, i32 -1073741824, i32 0
+  %g1 = getelementptr i8, ptr %st, i32 %i1
+  %i2 = select i1 %c, i32 1073741840, i32 16
+  %g2 = getelementptr i8, ptr %g1, i32 %i2
+  store i32 %v, ptr %g2, align 1
+  %p16 = getelementptr inbounds i8, ptr %st, i32 16
+  %r = load i32, ptr %p16, align 1
+  ret i32 %r
+}
+)";
+    auto orig32 = karyo::LiftedModule::from_ir(ir32, karyo::Arch::X86, 0x00401000ULL);
+    auto opt32 = karyo::LiftedModule::from_ir(ir32, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(orig32, nullptr);
+    ASSERT_NE(opt32, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt32->module()), 1u);
+    ASSERT_TRUE(opt32->verify(&err)) << err << "\n" << opt32->to_ir_string();
+    EXPECT_NE(opt32->to_ir_string().find("ret i32 %v"), std::string::npos) << opt32->to_ir_string();
+    verify_smt(*orig32, *opt32);
+  }
+
+  // 2. Partial-poison safety: prior `[0..3]=42` + `[4..7]=poison` updated by `select` `store i64`
+  //    must partition into homogeneous runs so `load i32` at offset 0 never inherits upper-half poison.
+  {
+    const std::string ir = R"(
+define i32 @select_store_partial_poison_isolation(i1 noundef %c, i64 noundef %v) {
+entry:
+  %st = alloca [32 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %st, i64 0
+  %p4 = getelementptr inbounds i8, ptr %st, i64 4
+  %p16 = getelementptr inbounds i8, ptr %st, i64 16
+  store i32 42, ptr %p0, align 4
+  store i32 poison, ptr %p4, align 4
+  store i64 7, ptr %p16, align 8
+  %sel = select i1 %c, ptr %p0, ptr %p16
+  store i64 %v, ptr %sel, align 8
+  %lo = load i32, ptr %p0, align 4
+  ret i32 %lo
+}
+)";
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt->module()), 1u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    const std::string out = opt->to_ir_string();
+    EXPECT_EQ(out.find("load i32"), std::string::npos) << out;
+    // The returned value must be `select i1 %c, i32 (trunc %v), i32 42`, never poison.
+    EXPECT_NE(out.find("i32 42"), std::string::npos) << out;
+    EXPECT_EQ(out.find("ret i32 poison"), std::string::npos) << out;
+  }
+
+  // 3. Chained select-stores + select-load forwarding + zero dead speculative selects when unused.
+  {
+    const std::string ir = R"(
+define i64 @chained_select_store_and_select_load(i1 noundef %c1, i1 noundef %c2, i64 %v1, i64 %v2) {
+entry:
+  %st = alloca [64 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %st, i64 0
+  %p8 = getelementptr inbounds i8, ptr %st, i64 8
+  %p16 = getelementptr inbounds i8, ptr %st, i64 16
+  store i64 10, ptr %p0, align 8
+  store i64 20, ptr %p8, align 8
+  store i64 30, ptr %p16, align 8
+  %s1 = select i1 %c1, ptr %p0, ptr %p8
+  store i64 %v1, ptr %s1, align 8
+  %s2 = select i1 %c2, ptr %p8, ptr %p16
+  store i64 %v2, ptr %s2, align 8
+  %s3 = select i1 %c1, ptr %p0, ptr %p8
+  %r = load i64, ptr %s3, align 8
+  ret i64 %r
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt->module()), 1u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    EXPECT_EQ(opt->to_ir_string().find("load i64"), std::string::npos) << opt->to_ir_string();
+    verify_smt(*orig, *opt);
+
+    // Unused select-store must leave zero speculative `select`/`freeze` instructions behind.
+    const std::string ir_unused = R"(
+define i64 @unused_select_store_no_dead_insts(i1 %c, i64 %v) {
+entry:
+  %st = alloca [32 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %st, i64 0
+  %p8 = getelementptr inbounds i8, ptr %st, i64 8
+  store i64 1, ptr %p0, align 8
+  store i64 2, ptr %p8, align 8
+  %s = select i1 %c, ptr %p0, ptr %p8
+  store i64 %v, ptr %s, align 8
+  ret i64 0
+}
+)";
+    auto opt_u = karyo::LiftedModule::from_ir(ir_unused, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_u, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt_u->module()), 0u);
+    ASSERT_TRUE(opt_u->verify(&err)) << err << "\n" << opt_u->to_ir_string();
+    EXPECT_EQ(opt_u->to_ir_string().find("freeze"), std::string::npos) << opt_u->to_ir_string();
+  }
+
+  // 4. Cross-block monotonic fixpoint: loop-invariant slot forwards across loop backedge,
+  //    loop-modified slot does NOT wrongly forward to pre-loop value, and loop-escaped alloca stays safe.
+  {
+    const std::string ir_loop = R"(
+define i64 @loop_invariant_and_modified_slots(i64 %inv, i64 %n) {
+entry:
+  %st = alloca [32 x i8], align 16
+  %pinv = getelementptr inbounds i8, ptr %st, i64 0
+  %pcnt = getelementptr inbounds i8, ptr %st, i64 8
+  store i64 %inv, ptr %pinv, align 8
+  store i64 0, ptr %pcnt, align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %v_inv = load i64, ptr %pinv, align 8
+  %v_cnt = load i64, ptr %pcnt, align 8
+  %sum = add i64 %v_inv, %v_cnt
+  store i64 %sum, ptr %pcnt, align 8
+  %next = add i64 %i, 1
+  %cond = icmp ult i64 %next, %n
+  br i1 %cond, label %loop, label %exit
+exit:
+  %res = load i64, ptr %pcnt, align 8
+  ret i64 %res
+}
+)";
+    auto opt = karyo::LiftedModule::from_ir(ir_loop, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt, nullptr);
+    // Forwards loop-invariant `%v_inv` -> `%inv` AND exit-block `%res` -> `%sum`, while keeping loop-carried `%v_cnt`.
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt->module()), 2u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    const std::string out = opt->to_ir_string();
+    EXPECT_EQ(out.find("%v_inv = load i64"), std::string::npos) << out;
+    EXPECT_NE(out.find("%v_cnt = load i64, ptr %pcnt"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i64 %inv, %v_cnt"), std::string::npos) << out;
+    EXPECT_NE(out.find("ret i64 %sum"), std::string::npos) << out;
+
+    // Negative: external call in loop body clobbers escaped alloca -> %pinv must NOT forward.
+    const std::string ir_esc_loop = R"(
+declare void @ext_clobber(ptr)
+
+define i64 @loop_escaped_alloca_not_forwarded(i64 %inv, i64 %n) {
+entry:
+  %st = alloca [32 x i8], align 16
+  %pinv = getelementptr inbounds i8, ptr %st, i64 0
+  store i64 %inv, ptr %pinv, align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %v = load i64, ptr %pinv, align 8
+  call void @ext_clobber(ptr %st)
+  %next = add i64 %i, 1
+  %cond = icmp ult i64 %next, %n
+  br i1 %cond, label %loop, label %exit
+exit:
+  ret i64 %v
+}
+)";
+    auto opt_esc = karyo::LiftedModule::from_ir(ir_esc_loop, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_esc, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt_esc->module()), 0u);
+    ASSERT_TRUE(opt_esc->verify(&err)) << err;
+    EXPECT_NE(opt_esc->to_ir_string().find("%v = load i64, ptr %pinv"), std::string::npos);
+  }
+
+  // 5. `scalarize_allocas` partial non-aliasing slice splitting on large unescaped alloca with
+  //    bounded `select`, followed by `mem2reg` promoting diamond/mixed-width slices, SMT-verified,
+  //    plus `clobber_range` blocking verification.
+  {
+    const std::string ir_slice = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+
+define i64 @partial_slice_splitting_large_stack(i1 %c, i64 %x) {
+entry:
+  %stk = alloca [512 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %stk, i8 0, i64 512, i1 false)
+  %p16 = getelementptr inbounds i8, ptr %stk, i64 16
+  %p24 = getelementptr inbounds i8, ptr %stk, i64 24
+  %p64 = getelementptr inbounds i8, ptr %stk, i64 64
+  %p80 = getelementptr inbounds i8, ptr %stk, i64 80
+  %p84 = getelementptr inbounds i8, ptr %stk, i64 84
+  store i64 %x, ptr %p64, align 8
+  store i64 %x, ptr %p80, align 8
+  %sel = select i1 %c, ptr %p16, ptr %p24
+  store i64 99, ptr %sel, align 8
+  br i1 %c, label %b1, label %b2
+b1:
+  %v1 = load i64, ptr %p64, align 8
+  %v1n = add i64 %v1, 1
+  store i64 %v1n, ptr %p64, align 8
+  br label %merge
+b2:
+  %v2 = load i64, ptr %p64, align 8
+  %v2n = add i64 %v2, 2
+  store i64 %v2n, ptr %p64, align 8
+  br label %merge
+merge:
+  %r64 = load i64, ptr %p64, align 8
+  %r84 = load i32, ptr %p84, align 4
+  %r84e = zext i32 %r84 to i64
+  %r16 = load i64, ptr %p16, align 8
+  %s1 = add i64 %r64, %r84e
+  %s2 = add i64 %s1, %r16
+  ret i64 %s2
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir_slice, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir_slice, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_GE(karyo::passes::scalarize_allocas(opt->module(), 128), 2u);
+    opt->run_passes("function(mem2reg,instcombine,dce)");
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    const std::string out = opt->to_ir_string();
+    // Clean slices [64, 72) and [80, 88) must be promoted completely to SSA, while blocked [16, 24) remains on %stk.
+    EXPECT_EQ(out.find("i64 64"), std::string::npos) << out;
+    EXPECT_EQ(out.find("i64 80"), std::string::npos) << out;
+    EXPECT_NE(out.find("load i64, ptr %p16"), std::string::npos) << out;
+    verify_smt(*orig, *opt);
+
+    // Clobber range `[32, 48)` must block `[32, 48)` while allowing disjoint `[64, 72)` to promote.
+    const std::string ir_clob = R"(
+declare void @karyo.intrinsic.clobber_range(ptr, i64)
+
+define i64 @partial_slice_respects_clobber_range(i64 %x) {
+entry:
+  %stk = alloca [4096 x i8], align 16
+  %p32 = getelementptr inbounds i8, ptr %stk, i64 32
+  %p64 = getelementptr inbounds i8, ptr %stk, i64 64
+  store i64 %x, ptr %p32, align 8
+  store i64 %x, ptr %p64, align 8
+  call void @karyo.intrinsic.clobber_range(ptr %p32, i64 16)
+  %r32 = load i64, ptr %p32, align 8
+  %r64 = load i64, ptr %p64, align 8
+  %s = add i64 %r32, %r64
+  ret i64 %s
+}
+)";
+    auto opt_c = karyo::LiftedModule::from_ir(ir_clob, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_c, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(opt_c->module(), 128), 1u);
+    opt_c->run_passes("function(mem2reg,instcombine,dce)");
+    ASSERT_TRUE(opt_c->verify(&err)) << err << "\n" << opt_c->to_ir_string();
+    const std::string out_c = opt_c->to_ir_string();
+    EXPECT_NE(out_c.find("load i64, ptr %p32"), std::string::npos) << out_c;
+    EXPECT_EQ(out_c.find("i64 64"), std::string::npos) << out_c;
+    EXPECT_NE(out_c.find("add i64 %r32, %x"), std::string::npos) << out_c;
+  }
+
+  // 6. Negative soundness for `scalarize_allocas` slice splitting: escaped (`ptrtoint`), `icmp`,
+  //    or unbounded dynamic GEP must abort splitting completely.
+  {
+    const std::string ir_escaped = R"(
+define i64 @escaped_alloca_no_slice_split(i64 %x) {
+entry:
+  %stk = alloca [4096 x i8], align 16
+  %pi = ptrtoint ptr %stk to i64
+  %p64 = getelementptr inbounds i8, ptr %stk, i64 64
+  store i64 %x, ptr %p64, align 8
+  %v = load i64, ptr %p64, align 8
+  %r = add i64 %v, %pi
+  ret i64 %r
+}
+)";
+    auto opt = karyo::LiftedModule::from_ir(ir_escaped, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(opt->module(), 128), 0u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err;
+
+    const std::string ir_icmp = R"(
+define i64 @icmp_alloca_no_slice_split(i64 %x, ptr %other) {
+entry:
+  %stk = alloca [4096 x i8], align 16
+  %p64 = getelementptr inbounds i8, ptr %stk, i64 64
+  store i64 %x, ptr %p64, align 8
+  %cmp = icmp eq ptr %p64, %other
+  %v = load i64, ptr %p64, align 8
+  %e = zext i1 %cmp to i64
+  %r = add i64 %v, %e
+  ret i64 %r
+}
+)";
+    auto opt_icmp = karyo::LiftedModule::from_ir(ir_icmp, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_icmp, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(opt_icmp->module(), 128), 0u);
+    ASSERT_TRUE(opt_icmp->verify(&err)) << err;
+
+    const std::string ir_dyn = R"(
+define i64 @unbounded_dyn_gep_no_slice_split(i64 %x, i64 %idx) {
+entry:
+  %stk = alloca [4096 x i8], align 16
+  %p64 = getelementptr inbounds i8, ptr %stk, i64 64
+  store i64 %x, ptr %p64, align 8
+  %pdyn = getelementptr i8, ptr %stk, i64 %idx
+  store i64 7, ptr %pdyn, align 1
+  %v = load i64, ptr %p64, align 8
+  ret i64 %v
+}
+)";
+    auto opt_dyn = karyo::LiftedModule::from_ir(ir_dyn, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_dyn, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(opt_dyn->module(), 128), 0u);
+    ASSERT_TRUE(opt_dyn->verify(&err)) << err;
+  }
+
+  // 7. Cross-block Phase 1->2 forwarded-load-stored-and-reloaded lifetime safety (no UAF on `%v`).
+  {
+    const std::string ir_two = R"(
+define i64 @forwarded_load_stored_across_blocks(i64 %x) {
+entry:
+  %st = alloca [32 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %st, i64 0
+  %p8 = getelementptr inbounds i8, ptr %st, i64 8
+  store i64 %x, ptr %p0, align 8
+  %v = load i64, ptr %p0, align 8
+  store i64 %v, ptr %p8, align 8
+  br label %exit
+exit:
+  %r = load i64, ptr %p8, align 8
+  ret i64 %r
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir_two, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir_two, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt->module()), 2u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    EXPECT_NE(opt->to_ir_string().find("ret i64 %x"), std::string::npos) << opt->to_ir_string();
+    verify_smt(*orig, *opt);
+  }
+
+  // 8. Non-`noundef` (`undef`-capable) `i1 %c` negative soundness guards for multi-use selects,
+  //    correlated nested selects with observed indices/pointers, and loop-hoisted selects.
+  {
+    std::string err;
+    // 8a. Two selects on non-`noundef` %c whose indices are observed -> cross-term offset 8 must be clobbered.
+    const std::string ir_2a = R"(
+define i64 @repro_two_selects_undef_observed(i1 %c) {
+entry:
+  %st = alloca [32 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %st, i64 0
+  %p8 = getelementptr inbounds i8, ptr %st, i64 8
+  %p16 = getelementptr inbounds i8, ptr %st, i64 16
+  store i64 111, ptr %p0, align 8
+  store i64 222, ptr %p8, align 8
+  store i64 333, ptr %p16, align 8
+  %i1 = select i1 %c, i64 8, i64 0
+  %g1 = getelementptr i8, ptr %st, i64 %i1
+  %i2 = select i1 %c, i64 8, i64 0
+  %g2 = getelementptr i8, ptr %g1, i64 %i2
+  store i64 999, ptr %g2, align 8
+  %r8 = load i64, ptr %p8, align 8
+  %sum_idx = add i64 %i1, %i2
+  %is_8 = icmp eq i64 %sum_idx, 8
+  %res = select i1 %is_8, i64 %r8, i64 999
+  ret i64 %res
+}
+)";
+    auto opt_2a = karyo::LiftedModule::from_ir(ir_2a, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_2a, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt_2a->module()), 0u);
+    ASSERT_TRUE(opt_2a->verify(&err)) << err;
+    EXPECT_NE(opt_2a->to_ir_string().find("%r8 = load i64, ptr %p8"), std::string::npos);
+
+    // 8b. Same-slot nested select whose %g2 is reused by another load -> must NOT rewrite store to %st+4.
+    const std::string ir_2b = R"(
+define float @repro_same_slot_store_rewrite_undef(i1 %c, i32 %v) {
+entry:
+  %st = alloca [32 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %st, i64 0
+  %p4 = getelementptr inbounds i8, ptr %st, i64 4
+  %p8 = getelementptr inbounds i8, ptr %st, i64 8
+  store i32 0, ptr %p0, align 4
+  store i32 0, ptr %p4, align 4
+  store i32 0, ptr %p8, align 4
+  %i1 = select i1 %c, i64 4, i64 0
+  %g1 = getelementptr i8, ptr %st, i64 %i1
+  %i2 = select i1 %c, i64 0, i64 4
+  %g2 = getelementptr i8, ptr %g1, i64 %i2
+  store i32 %v, ptr %g2, align 4
+  %r = load float, ptr %g2, align 4
+  ret float %r
+}
+)";
+    auto opt_2b = karyo::LiftedModule::from_ir(ir_2b, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_2b, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt_2b->module()), 0u);
+    ASSERT_TRUE(opt_2b->verify(&err)) << err;
+    EXPECT_NE(opt_2b->to_ir_string().find("store i32 %v, ptr %g2"), std::string::npos);
+
+    // 8c. Shared `%sel` used by both store and load under non-`noundef` %c -> must NOT desynchronize.
+    const std::string ir_2c = R"(
+define i64 @repro_sel_undef(i1 %c, i64 %v) {
+entry:
+  %st = alloca [32 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %st, i64 0
+  %p8 = getelementptr inbounds i8, ptr %st, i64 8
+  store i64 10, ptr %p0, align 8
+  store i64 20, ptr %p8, align 8
+  %sel = select i1 %c, ptr %p0, ptr %p8
+  store i64 %v, ptr %sel, align 8
+  %r = load i64, ptr %sel, align 8
+  ret i64 %r
+}
+)";
+    auto opt_2c = karyo::LiftedModule::from_ir(ir_2c, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_2c, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt_2c->module()), 0u);
+    ASSERT_TRUE(opt_2c->verify(&err)) << err;
+    EXPECT_NE(opt_2c->to_ir_string().find("%r = load i64, ptr %sel"), std::string::npos);
+
+    // 8d. Repeated loads from shared `%sel` under non-`noundef` %c -> must NOT duplicate unfrozen `%c`.
+    const std::string ir_2d = R"(
+define i64 @repro_sel_load_twice_undef(i1 %c) {
+entry:
+  %st = alloca [32 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %st, i64 0
+  %p8 = getelementptr inbounds i8, ptr %st, i64 8
+  store i64 10, ptr %p0, align 8
+  store i64 20, ptr %p8, align 8
+  %sel = select i1 %c, ptr %p0, ptr %p8
+  %a = load i64, ptr %sel, align 8
+  %b = load i64, ptr %sel, align 8
+  %d = sub i64 %a, %b
+  ret i64 %d
+}
+)";
+    auto opt_2d = karyo::LiftedModule::from_ir(ir_2d, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_2d, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt_2d->module()), 0u);
+    ASSERT_TRUE(opt_2d->verify(&err)) << err;
+    EXPECT_NE(opt_2d->to_ir_string().find("%a = load i64, ptr %sel"), std::string::npos);
+
+    // 8e. Single-use `%sel` hoisted into preheader outside loop under non-`noundef` %c -> must NOT forward inside loop.
+    const std::string ir_2e = R"(
+define i64 @repro_sel_hoisted_preheader_undef(i1 %c, i64 %n) {
+entry:
+  %st = alloca [32 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %st, i64 0
+  %p8 = getelementptr inbounds i8, ptr %st, i64 8
+  store i64 10, ptr %p0, align 8
+  store i64 20, ptr %p8, align 8
+  %sel = select i1 %c, ptr %p0, ptr %p8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %sum, %loop ]
+  %v = load i64, ptr %sel, align 8
+  %sum = add i64 %acc, %v
+  %next = add i64 %i, 1
+  %done = icmp ult i64 %next, %n
+  br i1 %done, label %loop, label %exit
+exit:
+  ret i64 %sum
+}
+)";
+    auto opt_2e = karyo::LiftedModule::from_ir(ir_2e, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_2e, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(opt_2e->module()), 0u);
+    ASSERT_TRUE(opt_2e->verify(&err)) << err;
+    EXPECT_NE(opt_2e->to_ir_string().find("%v = load i64, ptr %sel"), std::string::npos);
+  }
+
+  // 9. `split_non_aliasing_alloca_slices` alignment clamping and strict fixpoint termination.
+  {
+    std::string err;
+    // 9a. Shifted cluster [4, 16) with align-8 access at original offset 8 (rel=4) must clamp alignment to align 4.
+    const std::string ir_align = R"(
+define i64 @alignment_cluster_ub(i32 %a, i64 %b) {
+entry:
+  %stk = alloca [4096 x i8], align 16
+  %p4 = getelementptr inbounds i8, ptr %stk, i64 4
+  %p6 = getelementptr inbounds i8, ptr %stk, i64 6
+  %p8 = getelementptr inbounds i8, ptr %stk, i64 8
+  store i32 %a, ptr %p4, align 4
+  store i64 %b, ptr %p8, align 8
+  %r = load i32, ptr %p6, align 2
+  %r8 = load i64, ptr %p8, align 8
+  %re = zext i32 %r to i64
+  %s = add i64 %re, %r8
+  ret i64 %s
+}
+)";
+    auto opt_a = karyo::LiftedModule::from_ir(ir_align, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_a, nullptr);
+    EXPECT_GE(karyo::passes::scalarize_allocas(opt_a->module(), 0), 1u);
+    ASSERT_TRUE(opt_a->verify(&err)) << err << "\n" << opt_a->to_ir_string();
+    auto* fn_a = opt_a->module().getFunction("alignment_cluster_ub");
+    ASSERT_NE(fn_a, nullptr);
+    for (llvm::BasicBlock& bb : *fn_a) {
+      for (llvm::Instruction& inst : bb) {
+        if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          EXPECT_LE(st->getAlign().value(), 4u) << opt_a->to_ir_string();
+        } else if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          EXPECT_LE(ld->getAlign().value(), 4u) << opt_a->to_ir_string();
+        }
+      }
+    }
+
+    // 9b. Under-aligned parent (`align 1`) with `align 8` access must clamp rewritten access to `align 1`.
+    const std::string ir_u1 = R"(
+define i64 @underaligned_parent_clamp(i64 %x) {
+entry:
+  %stk = alloca [4096 x i8], align 1
+  %p64 = getelementptr inbounds i8, ptr %stk, i64 64
+  store i64 %x, ptr %p64, align 8
+  %v = load i64, ptr %p64, align 8
+  ret i64 %v
+}
+)";
+    auto opt_u1 = karyo::LiftedModule::from_ir(ir_u1, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_u1, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(opt_u1->module(), 0), 1u);
+    ASSERT_TRUE(opt_u1->verify(&err)) << err << "\n" << opt_u1->to_ir_string();
+    auto* fn_u1 = opt_u1->module().getFunction("underaligned_parent_clamp");
+    ASSERT_NE(fn_u1, nullptr);
+    for (llvm::BasicBlock& bb : *fn_u1) {
+      for (llvm::Instruction& inst : bb) {
+        if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          EXPECT_EQ(st->getAlign().value(), 1u) << opt_u1->to_ir_string();
+        } else if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          EXPECT_EQ(ld->getAlign().value(), 1u) << opt_u1->to_ir_string();
+        }
+      }
+    }
+
+    // 9c. Idempotence / termination when `small_alloca_max_bytes < 64` on a 64-byte mixed-width alloca.
+    const std::string ir_term = R"(
+define i64 @slice_fixpoint_terminates(i64 %x, i32 %y) {
+entry:
+  %a = alloca [64 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %a, i64 0
+  %p4 = getelementptr inbounds i8, ptr %a, i64 4
+  %p56 = getelementptr inbounds i8, ptr %a, i64 56
+  store i64 %x, ptr %p0, align 8
+  store i32 %y, ptr %p4, align 4
+  store i64 %x, ptr %p56, align 8
+  %v0 = load i64, ptr %p0, align 8
+  %v56 = load i64, ptr %p56, align 8
+  %s = add i64 %v0, %v56
+  ret i64 %s
+}
+)";
+    auto opt_t = karyo::LiftedModule::from_ir(ir_term, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_t, nullptr);
+    // First pass splits `[0, 8)` (width 8 < 64) and `[56, 64)` (width 8 < 64), and second pass MUST converge to 0.
+    (void)karyo::passes::scalarize_allocas(opt_t->module(), 32);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(opt_t->module(), 32), 0u);
+    ASSERT_TRUE(opt_t->verify(&err)) << err;
+
+    // Full-width single overlapping mixed cluster `[0, 64)` with `small_alloca_max_bytes = 32` must return 0
+    // immediately.
+    const std::string ir_term_full = R"(
+define i64 @slice_full_width_no_loop(i64 %x, i32 %y) {
+entry:
+  %a = alloca [64 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %a, i64 0
+  %p8 = getelementptr inbounds i8, ptr %a, i64 8
+  %p16 = getelementptr inbounds i8, ptr %a, i64 16
+  %p24 = getelementptr inbounds i8, ptr %a, i64 24
+  %p32 = getelementptr inbounds i8, ptr %a, i64 32
+  %p40 = getelementptr inbounds i8, ptr %a, i64 40
+  %p48 = getelementptr inbounds i8, ptr %a, i64 48
+  %p56 = getelementptr inbounds i8, ptr %a, i64 56
+  %p6 = getelementptr inbounds i8, ptr %a, i64 6
+  %p14 = getelementptr inbounds i8, ptr %a, i64 14
+  %p22 = getelementptr inbounds i8, ptr %a, i64 22
+  %p30 = getelementptr inbounds i8, ptr %a, i64 30
+  %p38 = getelementptr inbounds i8, ptr %a, i64 38
+  %p46 = getelementptr inbounds i8, ptr %a, i64 46
+  %p54 = getelementptr inbounds i8, ptr %a, i64 54
+  store i64 %x, ptr %p0, align 8
+  store i64 %x, ptr %p8, align 8
+  store i64 %x, ptr %p16, align 8
+  store i64 %x, ptr %p24, align 8
+  store i64 %x, ptr %p32, align 8
+  store i64 %x, ptr %p40, align 8
+  store i64 %x, ptr %p48, align 8
+  store i64 %x, ptr %p56, align 8
+  store i32 %y, ptr %p6, align 2
+  store i32 %y, ptr %p14, align 2
+  store i32 %y, ptr %p22, align 2
+  store i32 %y, ptr %p30, align 2
+  store i32 %y, ptr %p38, align 2
+  store i32 %y, ptr %p46, align 2
+  store i32 %y, ptr %p54, align 2
+  %v0 = load i64, ptr %p0, align 8
+  ret i64 %v0
+}
+)";
+    auto opt_tf = karyo::LiftedModule::from_ir(ir_term_full, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_tf, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(opt_tf->module(), 32), 0u);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(opt_tf->module(), 32), 0u);
+    ASSERT_TRUE(opt_tf->verify(&err)) << err;
   }
 }
