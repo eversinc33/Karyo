@@ -6,6 +6,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
@@ -137,12 +138,16 @@ llvm::Value* materialize_cond_i1(const CondSpec& spec, llvm::IRBuilder<>& B) {
 
 std::optional<TwoValAp> recognize_two_val_ap(llvm::Value* v, const llvm::Instruction* use_inst,
                                              const llvm::DominatorTree& dt, const TruncNuwMap& trunc_nuw_by_src,
-                                             unsigned depth) {
+                                             unsigned depth, bool chain_exclusive = true) {
   if (!v || depth == 0) return std::nullopt;
   auto* ity = llvm::dyn_cast<llvm::IntegerType>(v->getType());
   if (!ity) return std::nullopt;
   const unsigned bw = ity->getBitWidth();
   if (bw == 0 || bw > 64) return std::nullopt;
+  if (chain_exclusive) {
+    auto* vi = llvm::dyn_cast<llvm::Instruction>(v);
+    chain_exclusive = (vi && vi->hasOneUse() && vi->getParent() == use_inst->getParent());
+  }
 
   if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
     if (sel->getCondition()->getType()->isIntegerTy(1)) {
@@ -160,7 +165,7 @@ std::optional<TwoValAp> recognize_two_val_ap(llvm::Value* v, const llvm::Instruc
       if (dominates_use(src, use_inst, dt)) {
         return TwoValAp{CondSpec{CondSpec::Kind::ExistingI1, src}, llvm::APInt(bw, 1), llvm::APInt(bw, 0)};
       }
-    } else if (auto sub = recognize_two_val_ap(src, use_inst, dt, trunc_nuw_by_src, depth - 1)) {
+    } else if (auto sub = recognize_two_val_ap(src, use_inst, dt, trunc_nuw_by_src, depth - 1, chain_exclusive)) {
       return TwoValAp{sub->cond, sub->val_t.zext(bw), sub->val_f.zext(bw)};
     }
   }
@@ -171,13 +176,14 @@ std::optional<TwoValAp> recognize_two_val_ap(llvm::Value* v, const llvm::Instruc
       if (dominates_use(src, use_inst, dt)) {
         return TwoValAp{CondSpec{CondSpec::Kind::ExistingI1, src}, llvm::APInt::getAllOnes(bw), llvm::APInt(bw, 0)};
       }
-    } else if (auto sub = recognize_two_val_ap(src, use_inst, dt, trunc_nuw_by_src, depth - 1)) {
+    } else if (auto sub = recognize_two_val_ap(src, use_inst, dt, trunc_nuw_by_src, depth - 1, chain_exclusive)) {
       return TwoValAp{sub->cond, sub->val_t.sext(bw), sub->val_f.sext(bw)};
     }
   }
 
   if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v); tr && bw > 1) {
-    if (auto sub = recognize_two_val_ap(tr->getOperand(0), use_inst, dt, trunc_nuw_by_src, depth - 1)) {
+    if (auto sub =
+            recognize_two_val_ap(tr->getOperand(0), use_inst, dt, trunc_nuw_by_src, depth - 1, chain_exclusive)) {
       return TwoValAp{sub->cond, sub->val_t.trunc(bw), sub->val_f.trunc(bw)};
     }
   }
@@ -189,7 +195,7 @@ std::optional<TwoValAp> recognize_two_val_ap(llvm::Value* v, const llvm::Instruc
     if (opc == llvm::Instruction::Shl) {
       if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op1); ci && ci->getValue().ult(bw)) {
         const unsigned sh = static_cast<unsigned>(ci->getValue().getZExtValue());
-        if (auto sub = recognize_two_val_ap(op0, use_inst, dt, trunc_nuw_by_src, depth - 1)) {
+        if (auto sub = recognize_two_val_ap(op0, use_inst, dt, trunc_nuw_by_src, depth - 1, chain_exclusive)) {
           return TwoValAp{sub->cond, sub->val_t.shl(sh), sub->val_f.shl(sh)};
         }
       }
@@ -204,7 +210,7 @@ std::optional<TwoValAp> recognize_two_val_ap(llvm::Value* v, const llvm::Instruc
         ci = c0;
       }
       if (dyn_op && ci) {
-        if (auto sub = recognize_two_val_ap(dyn_op, use_inst, dt, trunc_nuw_by_src, depth - 1)) {
+        if (auto sub = recognize_two_val_ap(dyn_op, use_inst, dt, trunc_nuw_by_src, depth - 1, chain_exclusive)) {
           return TwoValAp{sub->cond, sub->val_t * ci->getValue(), sub->val_f * ci->getValue()};
         }
       }
@@ -219,7 +225,7 @@ std::optional<TwoValAp> recognize_two_val_ap(llvm::Value* v, const llvm::Instruc
         ci = c0;
       }
       if (dyn_op && ci) {
-        if (auto sub = recognize_two_val_ap(dyn_op, use_inst, dt, trunc_nuw_by_src, depth - 1)) {
+        if (auto sub = recognize_two_val_ap(dyn_op, use_inst, dt, trunc_nuw_by_src, depth - 1, chain_exclusive)) {
           return TwoValAp{sub->cond, sub->val_t & ci->getValue(), sub->val_f & ci->getValue()};
         }
         if (ci->getValue().isOne() && bw > 1) {
@@ -229,6 +235,40 @@ std::optional<TwoValAp> recognize_two_val_ap(llvm::Value* v, const llvm::Instruc
           if (dominates_use(dyn_op, use_inst, dt)) {
             return TwoValAp{CondSpec{CondSpec::Kind::LowBitTrunc, dyn_op}, llvm::APInt(bw, 1), llvm::APInt(bw, 0)};
           }
+        } else if (ci->getValue().isPowerOf2() && bw > 1) {
+          if (dominates_use(v, use_inst, dt)) {
+            return TwoValAp{CondSpec{CondSpec::Kind::NonZeroIcmp, v}, ci->getValue(), llvm::APInt(bw, 0)};
+          }
+        }
+      }
+    } else if (opc == llvm::Instruction::Or) {
+      llvm::Value* dyn_op = nullptr;
+      const llvm::ConstantInt* ci = nullptr;
+      if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1)) {
+        dyn_op = op0;
+        ci = c1;
+      } else if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0)) {
+        dyn_op = op1;
+        ci = c0;
+      }
+      if (dyn_op && ci) {
+        if (auto sub = recognize_two_val_ap(dyn_op, use_inst, dt, trunc_nuw_by_src, depth - 1, chain_exclusive)) {
+          return TwoValAp{sub->cond, sub->val_t | ci->getValue(), sub->val_f | ci->getValue()};
+        }
+      }
+    } else if (opc == llvm::Instruction::Xor) {
+      llvm::Value* dyn_op = nullptr;
+      const llvm::ConstantInt* ci = nullptr;
+      if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1)) {
+        dyn_op = op0;
+        ci = c1;
+      } else if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0)) {
+        dyn_op = op1;
+        ci = c0;
+      }
+      if (dyn_op && ci) {
+        if (auto sub = recognize_two_val_ap(dyn_op, use_inst, dt, trunc_nuw_by_src, depth - 1, chain_exclusive)) {
+          return TwoValAp{sub->cond, sub->val_t ^ ci->getValue(), sub->val_f ^ ci->getValue()};
         }
       }
     } else if (opc == llvm::Instruction::Add) {
@@ -242,25 +282,50 @@ std::optional<TwoValAp> recognize_two_val_ap(llvm::Value* v, const llvm::Instruc
         ci = c0;
       }
       if (dyn_op && ci) {
-        if (auto sub = recognize_two_val_ap(dyn_op, use_inst, dt, trunc_nuw_by_src, depth - 1)) {
+        if (auto sub = recognize_two_val_ap(dyn_op, use_inst, dt, trunc_nuw_by_src, depth - 1, chain_exclusive)) {
           return TwoValAp{sub->cond, sub->val_t + ci->getValue(), sub->val_f + ci->getValue()};
         }
       }
     } else if (opc == llvm::Instruction::Sub) {
       if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0)) {
-        if (auto sub = recognize_two_val_ap(op1, use_inst, dt, trunc_nuw_by_src, depth - 1)) {
+        if (auto sub = recognize_two_val_ap(op1, use_inst, dt, trunc_nuw_by_src, depth - 1, chain_exclusive)) {
           return TwoValAp{sub->cond, c0->getValue() - sub->val_t, c0->getValue() - sub->val_f};
         }
       } else if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1)) {
-        if (auto sub = recognize_two_val_ap(op0, use_inst, dt, trunc_nuw_by_src, depth - 1)) {
+        if (auto sub = recognize_two_val_ap(op0, use_inst, dt, trunc_nuw_by_src, depth - 1, chain_exclusive)) {
           return TwoValAp{sub->cond, sub->val_t - c1->getValue(), sub->val_f - c1->getValue()};
         }
       }
     } else if (opc == llvm::Instruction::LShr) {
-      if (bw == 32 || bw == 64) {
-        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op1); ci && ci->getValue() == (bw - 1)) {
-          if (dominates_use(op0, use_inst, dt)) {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op1); ci && ci->getValue().ult(bw)) {
+        const unsigned sh = static_cast<unsigned>(ci->getValue().getZExtValue());
+        if (auto sub = recognize_two_val_ap(op0, use_inst, dt, trunc_nuw_by_src, depth - 1, chain_exclusive)) {
+          return TwoValAp{sub->cond, sub->val_t.lshr(sh), sub->val_f.lshr(sh)};
+        }
+        if (bw >= 2 && sh == bw - 1) {
+          if ((chain_exclusive || llvm::isGuaranteedNotToBeUndefOrPoison(op0, /*AC=*/nullptr, use_inst, &dt)) &&
+              dominates_use(op0, use_inst, dt)) {
             return TwoValAp{CondSpec{CondSpec::Kind::SignBitIcmp, op0}, llvm::APInt(bw, 1), llvm::APInt(bw, 0)};
+          }
+          if (dominates_use(v, use_inst, dt)) {
+            return TwoValAp{CondSpec{CondSpec::Kind::NonZeroIcmp, v}, llvm::APInt(bw, 1), llvm::APInt(bw, 0)};
+          }
+        }
+      }
+    } else if (opc == llvm::Instruction::AShr) {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(op1); ci && ci->getValue().ult(bw)) {
+        const unsigned sh = static_cast<unsigned>(ci->getValue().getZExtValue());
+        if (auto sub = recognize_two_val_ap(op0, use_inst, dt, trunc_nuw_by_src, depth - 1, chain_exclusive)) {
+          return TwoValAp{sub->cond, sub->val_t.ashr(sh), sub->val_f.ashr(sh)};
+        }
+        if (bw >= 2 && sh == bw - 1) {
+          if ((chain_exclusive || llvm::isGuaranteedNotToBeUndefOrPoison(op0, /*AC=*/nullptr, use_inst, &dt)) &&
+              dominates_use(op0, use_inst, dt)) {
+            return TwoValAp{CondSpec{CondSpec::Kind::SignBitIcmp, op0}, llvm::APInt::getAllOnes(bw),
+                            llvm::APInt(bw, 0)};
+          }
+          if (dominates_use(v, use_inst, dt)) {
+            return TwoValAp{CondSpec{CondSpec::Kind::NonZeroIcmp, v}, llvm::APInt::getAllOnes(bw), llvm::APInt(bw, 0)};
           }
         }
       }
@@ -863,6 +928,13 @@ uint32_t pushdown_dynamic_frame_geps(llvm::Function& fn, llvm::AllocaInst* frame
   std::vector<GepRewrite> chained_rewrites;
   std::vector<GepRewrite> direct_rewrites;
 
+  auto has_gep_user = [](const llvm::GetElementPtrInst* g) -> bool {
+    for (const llvm::User* u : g->users()) {
+      if (llvm::isa<llvm::GetElementPtrInst>(u)) return true;
+    }
+    return false;
+  };
+
   for (auto& BB : fn) {
     if (!dt.isReachableFromEntry(&BB)) continue;
     for (auto& I : BB) {
@@ -870,16 +942,19 @@ uint32_t pushdown_dynamic_frame_geps(llvm::Function& fn, llvm::AllocaInst* frame
       if (!gep || gep->use_empty() || gep->getAddressSpace() != frame_alloca->getAddressSpace()) continue;
 
       if (auto info = extract_single_dyn_gep_from_alloca(gep, frame_alloca, dl, idx_bits)) {
-        if (auto tv = recognize_two_val_ap(info->dyn_idx, gep, dt, trunc_nuw_by_src, /*depth=*/8)) {
+        const bool direct_excl = !has_gep_user(gep);
+        if (auto tv = recognize_two_val_ap(info->dyn_idx, gep, dt, trunc_nuw_by_src, /*depth=*/8, direct_excl)) {
           direct_rewrites.push_back(GepRewrite{gep, std::move(*tv), info->const_off, info->scale});
         }
       } else if (auto c2 = extract_const_gep_offset(llvm::cast<llvm::GEPOperator>(gep), dl, idx_bits)) {
         llvm::Value* cur_p = gep->getPointerOperand();
         llvm::APInt chain_off = *c2;
+        bool ptr_chain_excl = !has_gep_user(gep);
         unsigned peel_depth = 0;
         while (peel_depth++ < 8) {
           if (auto* prev_gep = llvm::dyn_cast<llvm::GetElementPtrInst>(cur_p)) {
             if (auto prev_c = extract_const_gep_offset(llvm::cast<llvm::GEPOperator>(prev_gep), dl, idx_bits)) {
+              ptr_chain_excl = ptr_chain_excl && prev_gep->hasOneUse() && prev_gep->getParent() == gep->getParent();
               chain_off += *prev_c;
               cur_p = prev_gep->getPointerOperand();
               continue;
@@ -889,7 +964,9 @@ uint32_t pushdown_dynamic_frame_geps(llvm::Function& fn, llvm::AllocaInst* frame
         }
         if (auto* base_dyn_gep = llvm::dyn_cast<llvm::GetElementPtrInst>(cur_p)) {
           if (auto info = extract_single_dyn_gep_from_alloca(base_dyn_gep, frame_alloca, dl, idx_bits)) {
-            if (auto tv = recognize_two_val_ap(info->dyn_idx, gep, dt, trunc_nuw_by_src, /*depth=*/8)) {
+            ptr_chain_excl =
+                ptr_chain_excl && base_dyn_gep->hasOneUse() && base_dyn_gep->getParent() == gep->getParent();
+            if (auto tv = recognize_two_val_ap(info->dyn_idx, gep, dt, trunc_nuw_by_src, /*depth=*/8, ptr_chain_excl)) {
               chained_rewrites.push_back(GepRewrite{gep, std::move(*tv), info->const_off + chain_off, info->scale});
             }
           }

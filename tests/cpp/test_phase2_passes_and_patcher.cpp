@@ -11406,3 +11406,490 @@ entry:
     EXPECT_EQ(fn->getFnAttribute("karyo.plugin_tag").getValueAsString(), "99");
   }
 }
+
+TEST(Phase2PassesTest, TwoValGepDomainSelectLinearAndAssocI1Cse) {
+  auto verify_smt = [](const karyo::LiftedModule& orig, const karyo::LiftedModule& opt) {
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(orig, opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\n--- ORIG ---\n"
+                               << orig.to_ir_string() << "\n--- OPT ---\n"
+                               << opt.to_ir_string();
+  };
+
+  // 1. `localize_stack_frame` `recognize_two_val_ap` completions:
+  //    (a) single-bit mask `and %x, (1<<k)` + `lshr` + `or disjoint`,
+  //    (b) `ashr %x, bw-1` sign-bit mask + `and` + `xor`,
+  //    (c) x86-32 32-bit `ashr %x, 31` + `and 8` + `or disjoint 16`.
+  {
+    const std::string ir64 = R"(
+define i64 @two_val_mask_shift_or_ashr(i64 %x, i64 %y) {
+entry:
+  %karyo_cstack = alloca [128 x i8], align 16
+  %p64 = getelementptr inbounds i8, ptr %karyo_cstack, i64 64
+  %p72 = getelementptr inbounds i8, ptr %karyo_cstack, i64 72
+  %p16 = getelementptr inbounds i8, ptr %karyo_cstack, i64 16
+  %p24 = getelementptr inbounds i8, ptr %karyo_cstack, i64 24
+  store i64 111, ptr %p64, align 8
+  store i64 222, ptr %p72, align 8
+  store i64 333, ptr %p16, align 8
+  store i64 444, ptr %p24, align 8
+
+  ; ((x & 64) >> 3) | 64  -> {72, 64}
+  %bit = and i64 %x, 64
+  %sh = lshr i64 %bit, 3
+  %off1 = or disjoint i64 %sh, 64
+  %g1 = getelementptr i8, ptr %karyo_cstack, i64 %off1
+  %v1 = load i64, ptr %g1, align 8
+
+  ; (((y >>s 63) & 8) ^ 8) + 16 -> {16, 24}
+  %sgn = ashr i64 %y, 63
+  %m = and i64 %sgn, 8
+  %inv = xor i64 %m, 8
+  %off2 = add i64 %inv, 16
+  %g2 = getelementptr i8, ptr %karyo_cstack, i64 %off2
+  %v2 = load i64, ptr %g2, align 8
+
+  %s = add i64 %v1, %v2
+  ret i64 %s
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 5497558000000, i64 5497558000128, i64 5497558000000, i64 5497558000128, !"karyo_cstack"}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir64, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir64, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_GE(karyo::passes::localize_stack_frame(opt->module(), karyo::Arch::X86_64), 2u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    const std::string out = opt->to_ir_string();
+    EXPECT_NE(out.find("select i1"), std::string::npos) << out;
+    EXPECT_EQ(out.find("getelementptr i8, ptr %karyo_cstack, i64 %off1"), std::string::npos) << out;
+    EXPECT_EQ(out.find("getelementptr i8, ptr %karyo_cstack, i64 %off2"), std::string::npos) << out;
+    verify_smt(*orig, *opt);
+
+    // x86-32 variant + multi-use `ashr` synchronization.
+    const std::string ir32 = R"(
+define i32 @two_val_x86_multiuse_ashr(i32 %x) {
+entry:
+  %karyo_cstack = alloca [64 x i8], align 16
+  %p16 = getelementptr inbounds i8, ptr %karyo_cstack, i32 16
+  %p24 = getelementptr inbounds i8, ptr %karyo_cstack, i32 24
+  store i32 10, ptr %p16, align 4
+  store i32 20, ptr %p24, align 4
+  %sgn = ashr i32 %x, 31
+  %m = and i32 %sgn, 8
+  %off = or disjoint i32 %m, 16
+  %g = getelementptr i8, ptr %karyo_cstack, i32 %off
+  %v = load i32, ptr %g, align 4
+  %r = add i32 %v, %sgn
+  ret i32 %r
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 5242880, i64 5242944, i64 5242880, i64 5242944, !"karyo_cstack"}
+)";
+    auto orig32 = karyo::LiftedModule::from_ir(ir32, karyo::Arch::X86, 0x00401000ULL);
+    auto opt32 = karyo::LiftedModule::from_ir(ir32, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(orig32, nullptr);
+    ASSERT_NE(opt32, nullptr);
+    EXPECT_GE(karyo::passes::localize_stack_frame(opt32->module(), karyo::Arch::X86), 1u);
+    ASSERT_TRUE(opt32->verify(&err)) << err << "\n" << opt32->to_ir_string();
+    EXPECT_NE(opt32->to_ir_string().find("icmp ne i32 %sgn, 0"), std::string::npos) << opt32->to_ir_string();
+    verify_smt(*orig32, *opt32);
+
+    // Negative `undef` chain guard: non-`noundef` `%x` feeding single-use `%sgn` into multi-use `%m`
+    // and shared `base_dyn_gep` chained GEPs MUST use `icmp ne %sgn, 0` (NOT `icmp slt %x, 0`).
+    const std::string ir_undef_chain = R"(
+define i64 @repro_two_val_ashr_undef_chain(i64 %x) {
+entry:
+  %karyo_cstack = alloca [64 x i8], align 16
+  %p0 = getelementptr inbounds i8, ptr %karyo_cstack, i64 0
+  %p8 = getelementptr inbounds i8, ptr %karyo_cstack, i64 8
+  %p16 = getelementptr inbounds i8, ptr %karyo_cstack, i64 16
+  %p24 = getelementptr inbounds i8, ptr %karyo_cstack, i64 24
+  store i64 100, ptr %p0, align 8
+  store i64 200, ptr %p8, align 8
+  store i64 300, ptr %p16, align 8
+  store i64 400, ptr %p24, align 8
+  %sgn = ashr i64 %x, 63
+  %m = and i64 %sgn, 8
+  %g = getelementptr i8, ptr %karyo_cstack, i64 %m
+  %v = load i64, ptr %g, align 8
+  %sgn2 = lshr i64 %x, 63
+  %base_g = getelementptr i8, ptr %karyo_cstack, i64 %sgn2
+  %g1 = getelementptr i8, ptr %base_g, i64 16
+  %g2 = getelementptr i8, ptr %base_g, i64 24
+  %v1 = load i64, ptr %g1, align 8
+  %v2 = load i64, ptr %g2, align 8
+  %s1 = add i64 %v, %m
+  %s2 = add i64 %v1, %v2
+  %res = add i64 %s1, %s2
+  ret i64 %res
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 5497558000000, i64 5497558000064, i64 5497558000000, i64 5497558000064, !"karyo_cstack"}
+)";
+    auto opt_uc = karyo::LiftedModule::from_ir(ir_undef_chain, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_uc, nullptr);
+    EXPECT_GE(karyo::passes::localize_stack_frame(opt_uc->module(), karyo::Arch::X86_64), 3u);
+    ASSERT_TRUE(opt_uc->verify(&err)) << err << "\n" << opt_uc->to_ir_string();
+    const std::string out_uc = opt_uc->to_ir_string();
+    EXPECT_EQ(out_uc.find("icmp slt i64 %x, 0"), std::string::npos) << out_uc;
+    EXPECT_NE(out_uc.find("icmp ne i64 %sgn, 0"), std::string::npos) << out_uc;
+    EXPECT_NE(out_uc.find("icmp ne i64 %sgn2, 0"), std::string::npos) << out_uc;
+
+    // Negative: chained GEP `%g1` that itself feeds a further chained GEP `%g2` must not emit `icmp slt %x, 0`.
+    const std::string ir_chained_desync = R"(
+define i64 @repro_chained_gep_undef_desync(i64 %x) {
+entry:
+  %karyo_cstack = alloca [64 x i8], align 16
+  %p15 = getelementptr inbounds i8, ptr %karyo_cstack, i64 15
+  %p16 = getelementptr inbounds i8, ptr %karyo_cstack, i64 16
+  %p23 = getelementptr inbounds i8, ptr %karyo_cstack, i64 23
+  %p24 = getelementptr inbounds i8, ptr %karyo_cstack, i64 24
+  store i64 10, ptr %p15, align 1
+  store i64 20, ptr %p16, align 1
+  store i64 100, ptr %p23, align 1
+  store i64 200, ptr %p24, align 1
+  %sgn = ashr i64 %x, 63
+  %base_g = getelementptr i8, ptr %karyo_cstack, i64 %sgn
+  %g1 = getelementptr i8, ptr %base_g, i64 16
+  %v1 = load i64, ptr %g1, align 1
+  %g2 = getelementptr i8, ptr %g1, i64 8
+  %v2 = load i64, ptr %g2, align 1
+  %res = add i64 %v1, %v2
+  ret i64 %res
+}
+
+!karyo.local_frame = !{!0}
+!0 = !{i64 5497558000000, i64 5497558000064, i64 5497558000000, i64 5497558000064, !"karyo_cstack"}
+)";
+    auto opt_cd = karyo::LiftedModule::from_ir(ir_chained_desync, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_cd, nullptr);
+    EXPECT_GE(karyo::passes::localize_stack_frame(opt_cd->module(), karyo::Arch::X86_64), 2u);
+    ASSERT_TRUE(opt_cd->verify(&err)) << err << "\n" << opt_cd->to_ir_string();
+    const std::string out_cd = opt_cd->to_ir_string();
+    EXPECT_EQ(out_cd.find("icmp slt i64 %x, 0"), std::string::npos) << out_cd;
+    EXPECT_NE(out_cd.find("icmp ne i64 %sgn, 0"), std::string::npos) << out_cd;
+  }
+
+  // 2. `mba_simplify` `try_simplify_select_linear`:
+  //    (a) multi-use constant-cancelling 2-select merge + common-base factoring (`noundef %c`),
+  //    (b) multi-term `try_select_cancel` leaving unrelated `%base` outside select,
+  //    (c) negative `undef` soundness guards (multi-use non-`noundef` select pair + shared intermediate add + shared
+  //    inverted `not`).
+  {
+    const std::string ir_merge = R"(
+define i64 @select_linear_const_cancel_and_common_factor(i1 noundef %c, i64 noundef %base, i64 %x) {
+entry:
+  %s1 = select i1 %c, i64 0, i64 7059744878994946980
+  %s2 = select i1 %c, i64 936, i64 -7059744878994946036
+  %a1 = add i64 %base, %s1
+  %r1 = add i64 %a1, %s2
+
+  %b_k = add i64 %base, 7059744878994946980
+  %s3 = select i1 %c, i64 %base, i64 %b_k
+  %s4 = select i1 %c, i64 16, i64 -7059744878994946956
+  %r2 = add i64 %s3, %s4
+
+  ; Keep %s1 and %s3 multi-use to verify `cond_noundef && rem_pure_const` works on multi-use selects.
+  %neg_x = sub i64 0, %x
+  %neg_x_16 = add i64 %neg_x, 16
+  %s5 = select i1 %c, i64 %neg_x_16, i64 0
+  %bx = add i64 %base, %x
+  %r3 = add i64 %bx, %s5
+
+  %u1 = add i64 %r1, %r2
+  %u2 = add i64 %u1, %r3
+  %u3 = add i64 %u2, %s1
+  %u4 = add i64 %u3, %s3
+  ret i64 %u4
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir_merge, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir_merge, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_GE(karyo::passes::simplify_mba(opt->module()), 3u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    const std::string out = opt->to_ir_string();
+    EXPECT_NE(out.find("select i1 %c, i64 936, i64 944"), std::string::npos) << out;
+    EXPECT_NE(out.find("select i1 %c, i64 16, i64 24"), std::string::npos) << out;
+    EXPECT_NE(out.find("select i1 %c, i64 16, i64 %x"), std::string::npos) << out;
+    verify_smt(*orig, *opt);
+
+    // Negative: non-`noundef` `%c` with multi-use `s0`/`s1` must NOT collapse `s0 + s1 -> 10`
+    // (under `%c = undef`, original `xor (s0+s1), (s0-s1)` can never return `10`, whereas collapsing `%sum -> 10`
+    // allows `10 ^ 0 = 10`).
+    const std::string ir_undef_multi = R"(
+define i64 @repro_mba_sel_undef(i1 %c) {
+entry:
+  %s0 = select i1 %c, i64 10, i64 0
+  %s1 = select i1 %c, i64 0, i64 10
+  %sum = add i64 %s0, %s1
+  %d = sub i64 %s0, %s1
+  %res = xor i64 %sum, %d
+  ret i64 %res
+}
+)";
+    auto opt_um = karyo::LiftedModule::from_ir(ir_undef_multi, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_um, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(opt_um->module()), 0u);
+    ASSERT_TRUE(opt_um->verify(&err)) << err;
+
+    // Negative: inverted condition `%nc = xor i1 %c, true` with extra observer under non-`noundef` `%c`.
+    const std::string ir_undef_inv = R"(
+define i64 @repro_mba_sel_inv_undef(i1 %c) {
+entry:
+  %nc = xor i1 %c, true
+  %s0 = select i1 %c, i64 10, i64 0
+  %s1 = select i1 %nc, i64 100, i64 200
+  %sum = add i64 %s0, %s1
+  %obs = zext i1 %nc to i64
+  %out = add i64 %sum, %obs
+  ret i64 %out
+}
+)";
+    auto opt_ui = karyo::LiftedModule::from_ir(ir_undef_inv, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_ui, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(opt_ui->module()), 0u);
+    ASSERT_TRUE(opt_ui->verify(&err)) << err;
+
+    // Negative: `s0` single-use in `%inner`, but `%inner` has 2 uses under non-`noundef` `%c`.
+    const std::string ir_undef_inner = R"(
+define i64 @repro_mba_sel_shared_inner_undef(i1 %c, i64 %z) {
+entry:
+  %s0 = select i1 %c, i64 10, i64 0
+  %inner = add i64 %z, %s0
+  %s1 = select i1 %c, i64 0, i64 10
+  %sum = add i64 %inner, %s1
+  %out = xor i64 %sum, %inner
+  ret i64 %out
+}
+)";
+    auto opt_in = karyo::LiftedModule::from_ir(ir_undef_inner, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_in, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(opt_in->module()), 0u);
+    ASSERT_TRUE(opt_in->verify(&err)) << err;
+
+    // Negative: multi-use select pair with `noundef %c` but potentially-`undef` arm `%u` / `%base`
+    // must NOT hoist `%u` or `%base` out of still-live selects.
+    const std::string ir_undef_arm_eq = R"(
+define i64 @repro_sel_merge_undef_arm_equal(i1 noundef %c, i64 %u) {
+entry:
+  %s0 = select i1 %c, i64 %u, i64 0
+  %s1 = select i1 %c, i64 0, i64 %u
+  %sum = add i64 %s0, %s1
+  %d = sub i64 %s0, %s1
+  %res = xor i64 %sum, %d
+  ret i64 %res
+}
+)";
+    auto opt_uae = karyo::LiftedModule::from_ir(ir_undef_arm_eq, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_uae, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(opt_uae->module()), 0u);
+    ASSERT_TRUE(opt_uae->verify(&err)) << err;
+
+    const std::string ir_undef_common = R"(
+define i64 @repro_sel_merge_undef_common(i1 noundef %c, i64 %base) {
+entry:
+  %b_k = add i64 %base, 100
+  %s3 = select i1 %c, i64 %base, i64 %b_k
+  %s4 = select i1 %c, i64 16, i64 -80
+  %r2 = add i64 %s3, %s4
+  %diff = xor i64 %r2, %s3
+  ret i64 %diff
+}
+)";
+    auto opt_ucom = karyo::LiftedModule::from_ir(ir_undef_common, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_ucom, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(opt_ucom->module()), 0u);
+    ASSERT_TRUE(opt_ucom->verify(&err)) << err;
+
+    // Negative: single-use selects whose arm subexpression (`%b_k`, `%ymx`) has >1 use and
+    // references a non-`noundef` leaf must NOT expand the shared arm subexpression.
+    const std::string ir_shared_arm = R"(
+define i64 @repro_sel_merge_shared_arm_undef(i1 noundef %c, i64 %base) {
+entry:
+  %b_k = add i64 %base, 100
+  %s3 = select i1 %c, i64 %base, i64 %b_k
+  %s4 = select i1 %c, i64 16, i64 -80
+  %r2 = add i64 %s3, %s4
+  %diff = xor i64 %r2, %b_k
+  ret i64 %diff
+}
+)";
+    auto opt_sa1 = karyo::LiftedModule::from_ir(ir_shared_arm, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_sa1, nullptr);
+    (void)karyo::passes::simplify_mba(opt_sa1->module());
+    ASSERT_TRUE(opt_sa1->verify(&err)) << err << "\n" << opt_sa1->to_ir_string();
+    const std::string out_sa1 = opt_sa1->to_ir_string();
+    // `%b_k` must stay opaque (never expanded to `%base + 100` to form `select i1 %c, i64 16, i64 20`).
+    EXPECT_EQ(out_sa1.find("i64 20"), std::string::npos) << out_sa1;
+    EXPECT_NE(out_sa1.find("%b_k"), std::string::npos) << out_sa1;
+
+    const std::string ir_shared_cancel = R"(
+define i64 @repro_sel_cancel_shared_arm_undef(i1 noundef %c, i64 %x, i64 %y) {
+entry:
+  %ymx = sub i64 %y, %x
+  %s5 = select i1 %c, i64 %ymx, i64 0
+  %r3 = add i64 %x, %s5
+  %obs = xor i64 %r3, %ymx
+  ret i64 %obs
+}
+)";
+    auto opt_sa2 = karyo::LiftedModule::from_ir(ir_shared_cancel, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_sa2, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(opt_sa2->module()), 0u);
+    ASSERT_TRUE(opt_sa2->verify(&err)) << err;
+  }
+
+  // 3. Dominator-scoped associative/commutative/idempotent `i1` `or`/`and` CSE + synergy with `select` merge,
+  //    plus negative tests for `or disjoint i1` and `select i1 a, b, false`.
+  {
+    const std::string ir_cse = R"(
+define i64 @assoc_i1_cse_dom_and_select_synergy(i1 noundef %a, i1 noundef %b, i1 noundef %c, i1 noundef %br) {
+entry:
+  %ab = or i1 %a, %b
+  %c1 = or i1 %ab, %c
+  %aa = and i1 %a, %a
+  %ab_and = and i1 %aa, %b
+  %d1 = and i1 %ab_and, %c
+  br i1 %br, label %left, label %right
+left:
+  %cb = or i1 %c, %b
+  %c2 = or i1 %a, %cb
+  %s1 = select i1 %c1, i64 0, i64 7059744878994946980
+  %s2 = select i1 %c2, i64 936, i64 -7059744878994946036
+  %sum = add i64 %s1, %s2
+  %bc_and = and i1 %c, %b
+  %d2 = and i1 %bc_and, %a
+  %eq = xor i1 %d1, %d2
+  %eqe = zext i1 %eq to i64
+  %r = add i64 %sum, %eqe
+  ret i64 %r
+right:
+  ; Sibling block: must not reuse instructions defined in `left`.
+  %cb_r = or i1 %c, %b
+  %c3 = or i1 %a, %cb_r
+  %e = zext i1 %c3 to i64
+  ret i64 %e
+}
+)";
+    auto orig = karyo::LiftedModule::from_ir(ir_cse, karyo::Arch::X86_64, 0x140001000ULL);
+    auto opt = karyo::LiftedModule::from_ir(ir_cse, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(orig, nullptr);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_GE(karyo::passes::simplify_mba(opt->module()), 5u);
+    std::string err;
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    const std::string out = opt->to_ir_string();
+    // Both `left` and `right` must reuse dominating `%c1`, enabling `%s1 + %s2` -> `select i1 %c1, 936, 944`.
+    EXPECT_EQ(out.find("%c2 = or i1"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%c3 = or i1"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%d2 = and i1"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%aa = and i1"), std::string::npos) << out;
+    EXPECT_NE(out.find("select i1 %c1, i64 936, i64 944"), std::string::npos) << out;
+    verify_smt(*orig, *opt);
+
+    // Negative: `or disjoint i1` has stricter poison semantics than plain `or i1` and must NOT be CSE'd onto plain `or
+    // i1`.
+    const std::string ir_disjoint = R"(
+define i1 @no_cse_or_disjoint_i1(i1 %a, i1 %b) {
+entry:
+  %x = or disjoint i1 %a, %b
+  %y = or i1 %b, %a
+  %z = select i1 %a, i1 %y, i1 %x
+  ret i1 %z
+}
+)";
+    auto opt_dj = karyo::LiftedModule::from_ir(ir_disjoint, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_dj, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(opt_dj->module()), 0u);
+    ASSERT_TRUE(opt_dj->verify(&err)) << err;
+    EXPECT_NE(opt_dj->to_ir_string().find("%y = or i1 %b, %a"), std::string::npos);
+
+    // Negative: logical `select i1 %a, %b, false` has different poison semantics from `and i1 %a, %b`.
+    const std::string ir_sel_and = R"(
+define i1 @no_cse_select_vs_and_i1(i1 %a, i1 %b) {
+entry:
+  %x = and i1 %a, %b
+  %y = select i1 %a, i1 %b, i1 false
+  %z = select i1 %a, i1 %x, i1 %y
+  ret i1 %z
+}
+)";
+    auto opt_sa = karyo::LiftedModule::from_ir(ir_sel_and, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_sa, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(opt_sa->module()), 0u);
+    ASSERT_TRUE(opt_sa->verify(&err)) << err;
+    EXPECT_NE(opt_sa->to_ir_string().find("%y = select i1 %a, i1 %b, i1 false"), std::string::npos);
+
+    // Negative: `cse_assoc_i1_logic` must not collapse multi-use idempotent `and/or` on non-`noundef` `%a`
+    // or flatten through multi-use `%bc` with potentially-`undef` leaves.
+    const std::string ir_cse_idemp_undef = R"(
+define i1 @repro_cse_i1_idempotent_undef(i1 %a) {
+entry:
+  %x = and i1 %a, %a
+  %y = xor i1 %x, %x
+  ret i1 %y
+}
+)";
+    auto opt_iu = karyo::LiftedModule::from_ir(ir_cse_idemp_undef, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_iu, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(opt_iu->module()), 0u);
+    ASSERT_TRUE(opt_iu->verify(&err)) << err;
+
+    const std::string ir_cse_assoc_undef = R"(
+define i1 @repro_cse_i1_assoc_undef(i1 %a, i1 %b, i1 %c) {
+entry:
+  %ab = or i1 %a, %b
+  %c1 = or i1 %ab, %c
+  %bc = or i1 %b, %c
+  %c2 = or i1 %a, %bc
+  %diff = xor i1 %c2, %bc
+  ret i1 %diff
+}
+)";
+    auto opt_au = karyo::LiftedModule::from_ir(ir_cse_assoc_undef, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_au, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(opt_au->module()), 0u);
+    ASSERT_TRUE(opt_au->verify(&err)) << err;
+
+    // Negative: single-use `and i1 undef, undef` feeding `select` or `br` must NOT collapse to `undef`.
+    const std::string ir_cse_idemp_sel = R"(
+define i1 @repro_cse_i1_idemp_select_undef(i1 noundef %c) {
+entry:
+  %x = and i1 undef, undef
+  %s = select i1 %c, i1 %x, i1 false
+  %y = xor i1 %s, %s
+  ret i1 %y
+}
+)";
+    auto opt_is = karyo::LiftedModule::from_ir(ir_cse_idemp_sel, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_is, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(opt_is->module()), 0u);
+    ASSERT_TRUE(opt_is->verify(&err)) << err;
+
+    const std::string ir_cse_idemp_br = R"(
+define i64 @repro_cse_i1_idemp_br_undef() {
+entry:
+  %x = and i1 undef, undef
+  br i1 %x, label %t, label %f
+t:
+  ret i64 1
+f:
+  ret i64 1
+}
+)";
+    auto opt_ib = karyo::LiftedModule::from_ir(ir_cse_idemp_br, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt_ib, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(opt_ib->module()), 0u);
+    ASSERT_TRUE(opt_ib->verify(&err)) << err;
+  }
+}
