@@ -11,7 +11,7 @@ Karyo is a headless, standalone C++20/Python deobfuscation and devirtualization 
 > Karyo is **not** a magic one-click unpacker or OOTB devirtualizer. Built-in pipelines (`DEOBF_STANDARD_PIPELINE`, `DEOBF_SMT_PIPELINE`) and default `explore_concolic()` settings provide general-purpose building blocks, **not** turnkey solutions for bespoke obfuscators or custom VMs.
 > As an agent, you are expected to **reverse-engineer the target's protection mechanics** and **write custom passes, state/boundary hooks, and binary patches** on top of Karyo's primitives:
 > - **Custom VM / Concolic Hooks:** Configure target-specific `NodeKeySpec` (`vpc_expr`, `key_exprs`, `custom_key_fn`), `CallBoundarySpec` (`custom_call_fn`, `callee_effects`, `CallEffect`, site-specific `resume_ir` / `site_targets` target harvesting via `res.resume(...)` — or `force_succ` only for non-shared native jump sites), and `MemoryArena` promotions.
-> - **Custom IR Passes & Mutation Verbs:** Write target-specific IR transforms via `ir.apply_pass(fn)` / `passes.CustomPass(fn)` or structured IR queries & atomic transactions (`ir.graph()`, `ir.blocks`, `with ir.edit() as tx:`, `ir.fold_load_const`, `ir.fold_table_load`, `ir.replace_uses_with_const`, `ir.replace_indirect_br`, `ir.redirect_branch`, `ir.replace_symbol_addr`) for custom opaque predicates (e.g., hash collisions), bitsliced/custom MBAs, or dispatcher clamping, interleaved with LLVM/CoBRA/SMT passes.
+> - **Custom IR Passes & Mutation Verbs:** Write target-specific IR transforms via `ir.apply_pass(fn)` / `passes.CustomPass(fn)`, structured IR queries & atomic transactions (`ir.graph()`, `ir.blocks`, `with ir.edit() as tx:`, `ir.fold_load_const`, `ir.fold_table_load`, `ir.replace_uses_with_const`, `ir.replace_indirect_br`, `ir.redirect_branch`, `ir.replace_symbol_addr`), or **native C++ LLVM 19 NewPM pass plugins** (compiled to `.so` and loaded via `karyo.load_pass_plugin("my_pass.so")`) for high-speed protector-specific logic (custom opaque predicates, hash/PRNG folding, bitsliced/custom MBAs, dispatcher clamping), freely interleaved with built-in LLVM/Karyo/CoBRA/SMT passes.
 > - **Custom Overlays & Binary Patching:** Combine Unicorn micro-emulation (`proj.emulate` snapshots/write traces) with `OverlayMap` constant/mutable layers and `proj.patch_binary` (`add_imports`, `import_rewrites`, `wipe_ranges`, `!karyo.extern_syms`).
 
 ## 0. Docker-First Execution (Persistent Workspace Across Ephemeral Runs)
@@ -31,6 +31,10 @@ Prefer running Karyo inside Docker so LLVM 19, LIEF, Zydis, Unicorn, Bitwuzla, a
    # Quick inline Python snippet (create or re-open the persisted /work/sample.karyo DB)
    docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
      python3 -c 'import karyo; p = karyo.create("/work/sample.exe", "/work/sample.karyo"); print(p.triage(5))'
+
+   # Compile a native C++ LLVM 19 NewPM pass plugin (.cpp -> .so) using g++ + llvm-19-dev bundled in the image
+   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" karyo \
+     bash -c 'g++ -shared -fPIC -O2 $(llvm-config-19 --cxxflags) /work/my_pass.cpp -o /work/my_pass.so $(llvm-config-19 --ldflags --link-shared --libs)'
    ```
    > **Tip for agents:** Keep one persistent `/work/<sample>.karyo` directory across turns. Subsequent `docker run --rm` calls simply `karyo.open("/work/<sample>.karyo")` to resume experiments, overlays, and lifted IR without re-initializing or re-lifting.
 
@@ -383,11 +387,11 @@ proj.patch_binary("sample_deobf.exe", functions=[fn_custom], use_raw_state_shim=
 - `passes.StackPromote` (`"stack_promote"`): Promotes constant-offset `RSP`/`ESP` (`karyo_stack`) accesses (including `and esp/rsp, -align` aligned-frame prologues) from `addrspace(1)` to `addrspace(0)` GEPs so `SROA` + `mem2reg` lift stack spills and `push`/`pop` junk into SSA registers.
 - `ir.promote_memory_arena(base_va, size, name="karyo_arena", zero_init=False, assume_isolated=False)`: Promotes arbitrary `[base_va, base_va + size)` memory arenas (`%vmctx`, `%karyo_cstack`) into `addrspace(0)` allocas so `SROA` scalarizes virtual registers and stack slots; fails closed on unpromoted aliasing `addrspace(1)` accesses unless `assume_isolated=True` (legacy `promote_vm_context` removed).
 - `passes.CleanupSplitPhis` (`"cleanup_split_phis"` / `ir.cleanup_split_phis()`): Collapses split 32/64-bit masked PHIs & Selects after `SROA`.
-- `passes.ForwardAllocaLoads` (`"forward_alloca_loads"`): Sound escape-aware intra-block byte-granular store-to-load forwarding for static allocas (handles overlapping/misaligned stores and large allocas where LLVM GVN hits `memdep-block-scan-limit`).
+- `passes.ForwardAllocaLoads` (`"forward_alloca_loads"`): Sound escape-aware cross-block monotonic loop-fixpoint byte-granular store-to-load forwarding for static allocas (including `undef`/poison-safe `select`-store and `select`-load forwarding, overlapping/misaligned stores, and large allocas where LLVM GVN hits `memdep-block-scan-limit`).
 - `passes.DeadAllocaStores` (`"dead_alloca_stores"`): Sound single-pass post-order byte-granular dead store elimination for static allocas (including escaped `%karyo_cstack_frame` allocas via `ptr_may_alias_escaped_alloca`).
 - `passes.DeadAlloca` (`"dead_alloca"`): Sound backward-reachability + `PostDominatorTree` control-dependence elimination for non-escaping static allocas stuck in closed dynamic-GEP RMW cycles (e.g., dead obfuscator chaff arrays).
 - `passes.LocalizeStackFrame` (`"localize_stack_frame"` / `ir.localize_stack_frame()`): Rewrites surviving typed `ptr inttoptr` synthetic concolic stack pointers recorded in persistent `!karyo.local_frame` metadata and `derives_from_frame` `addrspace(1)` accesses onto the live `%karyo_cstack_frame` / local `addrspace(0)` frame alloca while preserving plain integer constants and `@karyo.intrinsic.clobber_range` barriers (also invoked automatically before COFF emission).
-- `passes.ScalarizeAllocas` (`"scalarize_allocas<max_bytes=N>"`): Splits wide `i128`/`<2 x i64>` accesses on overlapping `addrspace(0)` allocas (`ir.split_overlapping_allocas()`) and lowers small non-escaping aggregate allocas (`<= max_bytes`, default `128`) with constant-offset accesses into per-byte `i8` allocas.
+- `passes.ScalarizeAllocas` (`"scalarize_allocas<max_bytes=N>"`): Splits wide `i128`/`<2 x i64>` accesses on overlapping `addrspace(0)` allocas (`ir.split_overlapping_allocas()`), extracts disjoint non-aliasing constant-offset clusters off large unescaped allocas (preserving bounded `select`s and `clobber_range`s) into scalar or byte-array slices so `mem2reg`/`SROA` promote them cleanly, and lowers small non-escaping aggregate allocas (`<= max_bytes`, default `128`) into per-byte `i8` allocas.
 - `passes.PruneDeadClobberRanges` (`"prune_dead_clobber_ranges"`): Erases `@karyo.intrinsic.clobber_range` barriers on non-escaping static allocas when no load overlaps the barrier range.
 - `passes.PruneCoveredSwitches` (`"prune_covered_switches"` / `ir.prune_covered_switches()`): Prunes unreachable default edges from all provably covered switches.
 - `passes.CanonicalizeConstantCalls` (`"canonicalize_constant_calls"` / `ir.canonicalize_constant_calls()`): Rewrites constant-folded `call inttoptr (<VA> to ptr)` calls into named `@sub_<va>` calls and records them in `!karyo.extern_syms`.
@@ -408,6 +412,32 @@ proj.patch_binary("sample_deobf.exe", functions=[fn_custom], use_raw_state_shim=
 - `passes.SmtBranchCmp` (`"smt_branch_cmp<timeout_ms=N>"` / `ir.recover_branch_comparisons(overlay=None, timeout_ms=1000)`): Simplifies 2-case `unreachable`-default switches to conditional branches and uses Bitwuzla Cone-of-Influence proofs (including exact path-conditioned acyclic diamond/short-circuit merge PHIs, counterexample filtering, compound-operand stand-ins, and boundary solving under strict Alive2 `undef`/`freeze` soundness) to rewrite complex obfuscated branch conditions into a single proven-equivalent `icmp`.
 - `passes.SmtIndirectBr` (`"smt_indirect_br<max_targets=N;timeout_ms=N>"`): Enumerates feasible `@karyo.jump_indirect` targets via Bitwuzla + `OverlayMap` and rewrites resolved jumps into LLVM `SwitchInst`s.
 - Custom Python passes: `passes.CustomPass(fn)` (`(ir_text: str) -> str`), `ir.apply_pass(fn)`, `ir.optimize_if_smaller(pipeline)`, `fn.replace_ir(ir)`, `karyo.module_from_bitcode(bc, arch, va)`, `karyo.module_from_ir(txt, arch, va)`.
+- Native C++ LLVM 19 pass plugins: `info = karyo.load_pass_plugin("/work/my_pass.so")` (and `karyo.loaded_pass_plugins()`) loads any LLVM 19 NewPM `.so` exporting `llvmGetPassPluginInfo()` (idempotent per canonical path; registers plugin passes, custom analyses, and extension points on `PassBuilder` before analysis registration). Once loaded, plugin function/module passes compose directly by name or `passes.PassSpec("my-pass")` in `ir.run_passes(...)`, `fn.lift(opt_pipeline=...)`, and `ir.optimize_if_smaller(...)`, or by pipeline string in `ConcolicPostOptSpec(pipeline=...)`:
+  ```cpp
+  // /work/my_pass.cpp — compile with the Docker command in Section 0
+  #include <llvm/IR/PassManager.h>
+  #include <llvm/Passes/PassBuilder.h>
+  #include <llvm/Passes/PassPlugin.h>
+  struct MyPass : llvm::PassInfoMixin<MyPass> {
+    llvm::PreservedAnalyses run(llvm::Function &F, llvm::FunctionAnalysisManager &FAM) {
+      // Protector-specific IR transform on F
+      return llvm::PreservedAnalyses::all();
+    }
+  };
+  extern "C" LLVM_ATTRIBUTE_WEAK ::llvm::PassPluginLibraryInfo llvmGetPassPluginInfo() {
+    return {LLVM_PLUGIN_API_VERSION, "MyPlugin", "v1", [](llvm::PassBuilder &PB) {
+      PB.registerPipelineParsingCallback([](llvm::StringRef Name, llvm::FunctionPassManager &FPM,
+                                            llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
+        if (Name == "my-pass") { FPM.addPass(MyPass()); return true; }
+        return false;
+      });
+    }};
+  }
+  ```
+  ```python
+  karyo.load_pass_plugin("/work/my_pass.so")
+  ir.run_passes(["my-pass", passes.InstCombine, passes.DCE])
+  ```
 - Standard LLVM 19 passes: `Mem2Reg`, `SROA`, `EarlyCSE`, `DSE`, `InstCombine`, `GVN`, `SCCP`, `SimplifyCFG`, `ADCE`, `DCE`, `O1`, `O2`, `O3`. All Karyo passes are registered as native LLVM New PassManager module passes and support parameterized `PassSpec` (`PassSpec.with_params(...)` / `PassSpec(...)` emitting `<k=v;...>`) freely composable with nested LLVM pipeline strings (e.g. `stack_promote,function(mem2reg,instcombine<max-iterations=4>),cobra_mba<max_vars=4>,default<O2>`). Note: flat comma-separated `instcombine` tokens normalize to `instcombine<max-iterations=4>`, and `instcombine<no-verify-fixpoint>` is disallowed by `.githooks/karyo-guard`.
 - Preset pipelines: `passes.CLEAN_LIFT_PIPELINE`, `passes.DEOBF_STANDARD_PIPELINE`, `passes.DEOBF_CFF_PIPELINE`, `passes.DEOBF_SMT_PIPELINE`, `passes.DEOBF_LUT_PIPELINE`, `passes.CONCOLIC_CLEANUP_PIPELINE`.
 - Architecture & codegen coverage: GPRs, 80-bit x87 FPU (`x86_fp80`), SSE (`XMM0..15`), AVX2/AVX-512 (`YMM0..15`, `ZMM0..31`), automatic interprocedural `noreturn`/`stdcall` callee summaries during concolic exploration, and symbolic `__karyo_va_*` COFF relocations for constant image-data globals.

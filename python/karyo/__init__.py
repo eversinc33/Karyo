@@ -50,6 +50,7 @@ from .types import (
     MemoryArena,
     MemWriteEvent,
     NodeKeySpec,
+    PassPluginInfo,
     PatchedFunctionRecord,
     PatchReport,
     PDataCalleeInfo,
@@ -67,6 +68,8 @@ from .types import (
     WalkLoopHeaderInfo,
     Win32ApiSig,
     cobra_simplify,
+    load_pass_plugin,
+    loaded_pass_plugins,
     lookup_win32_api,
 )
 from . import passes, smt
@@ -117,6 +120,7 @@ __all__ = [
     "MemWriteEvent",
     "NodeKeySpec",
     "OverlayMap",
+    "PassPluginInfo",
     "PatchedFunctionRecord",
     "PatchReport",
     "PDataCalleeInfo",
@@ -137,6 +141,8 @@ __all__ = [
     "cobra_simplify",
     "create",
     "from_raw_code",
+    "load_pass_plugin",
+    "loaded_pass_plugins",
     "lookup_win32_api",
     "module_from_bitcode",
     "module_from_ir",

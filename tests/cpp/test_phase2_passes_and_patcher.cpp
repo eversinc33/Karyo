@@ -11346,3 +11346,63 @@ entry:
     ASSERT_TRUE(opt_tf->verify(&err)) << err;
   }
 }
+
+TEST(Phase2PassesTest, LoadPassPluginAndComposeNativePasses) {
+  // Invalid paths fail cleanly without polluting the plugin registry.
+  EXPECT_THROW((void)karyo::load_pass_plugin(""), std::invalid_argument);
+  EXPECT_THROW((void)karyo::load_pass_plugin("/nonexistent/karyo_missing_plugin.so"), std::runtime_error);
+  EXPECT_THROW((void)karyo::load_pass_plugin("/tmp"), std::runtime_error);
+
+  const size_t before_count = karyo::loaded_pass_plugins().size();
+  const karyo::PassPluginInfo info1 = karyo::load_pass_plugin(KARYO_TEST_PASS_PLUGIN_PATH);
+  EXPECT_EQ(info1.name, "KaryoTestPassPlugin");
+  EXPECT_EQ(info1.version, "v1.0");
+  EXPECT_FALSE(info1.path.empty());
+
+  // Idempotent reload on the same canonical path does not duplicate entries.
+  const karyo::PassPluginInfo info2 = karyo::load_pass_plugin(KARYO_TEST_PASS_PLUGIN_PATH);
+  EXPECT_EQ(info2.path, info1.path);
+  EXPECT_EQ(info2.name, info1.name);
+  EXPECT_EQ(info2.version, info1.version);
+  EXPECT_EQ(karyo::loaded_pass_plugins().size(), before_count + 1);
+
+  const std::string ir = R"(
+define i64 @plugin_target(i64 %x) {
+entry:
+  %a = xor i64 %x, 4919
+  %b = add i64 %a, 41
+  ret i64 %b
+}
+)";
+
+  // Flat comma-separated pipeline composes plugin FunctionPass (using custom FunctionAnalysis),
+  // parameterized plugin ModulePass, and stock LLVM `instcombine`.
+  {
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    mod->run_passes("karyo-test-rewrite-xor,karyo-test-tag-module<val=77>,instcombine");
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    const std::string out = mod->to_ir_string();
+    EXPECT_NE(out.find("add i64 %x, 42"), std::string::npos) << out;
+    auto* fn = mod->module().getFunction("plugin_target");
+    ASSERT_NE(fn, nullptr);
+    EXPECT_EQ(fn->getFnAttribute("karyo.plugin_tag").getValueAsString(), "77");
+  }
+
+  // Structured NewPM pipeline also works identically with built-in Karyo passes.
+  {
+    auto mod = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(mod, nullptr);
+    mod->run_passes(
+        "mba_simplify,module(karyo-test-tag-module<val=99>,function(karyo-test-rewrite-xor,instcombine<max-iterations="
+        "4>))");
+    std::string err;
+    ASSERT_TRUE(mod->verify(&err)) << err << "\n" << mod->to_ir_string();
+    const std::string out = mod->to_ir_string();
+    EXPECT_NE(out.find("add i64 %x, 42"), std::string::npos) << out;
+    auto* fn = mod->module().getFunction("plugin_target");
+    ASSERT_NE(fn, nullptr);
+    EXPECT_EQ(fn->getFnAttribute("karyo.plugin_tag").getValueAsString(), "99");
+  }
+}

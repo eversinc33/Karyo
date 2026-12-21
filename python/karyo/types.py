@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Optional, Sequence, Tuple, Union
 
 from ._native_loader import _native
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
         JumpIndirectSiteInfo as JumpIndirectSiteInfo,
         MemoryArena as MemoryArena,
         MemWriteEvent as MemWriteEvent,
+        PassPluginInfo as PassPluginInfo,
         PatchedFunctionRecord as PatchedFunctionRecord,
         PatchReport as PatchReport,
         PDataCalleeInfo as PDataCalleeInfo,
@@ -80,6 +82,7 @@ else:
     JumpIndirectSiteInfo = _native.JumpIndirectSiteInfo
     MemoryArena = _native.MemoryArena
     MemWriteEvent = _native.MemWriteEvent
+    PassPluginInfo = _native.PassPluginInfo
     PatchedFunctionRecord = _native.PatchedFunctionRecord
     PatchReport = _native.PatchReport
     PDataCalleeInfo = _native.PDataCalleeInfo
@@ -486,3 +489,13 @@ def cobra_simplify(
 def lookup_win32_api(name: str) -> Optional[Win32ApiSig]:
     """Look up a Win32/WDK/NTDLL/CRT API signature in Karyo's generated ABI database."""
     return _native.lookup_win32_api(name)
+
+
+def load_pass_plugin(path: Union[str, os.PathLike[str]]) -> PassPluginInfo:
+    """Load an LLVM 19 NewPM pass plugin `.so` so its passes compose natively inside `run_passes(...)`."""
+    return _native.load_pass_plugin(os.fspath(path))
+
+
+def loaded_pass_plugins() -> list[PassPluginInfo]:
+    """Return metadata for all loaded native LLVM pass plugins in load order."""
+    return list(_native.loaded_pass_plugins())

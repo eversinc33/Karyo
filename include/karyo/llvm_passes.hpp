@@ -644,4 +644,19 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
   });
 }
 
+/// Metadata for a dynamically loaded LLVM New PassManager pass plugin (`.so`).
+struct PassPluginInfo {
+  std::string path;
+  std::string name;
+  std::string version;
+};
+
+/// Load an LLVM 19 New PassManager pass plugin shared library exporting `llvmGetPassPluginInfo()`
+/// and register it process-wide so its passes and analyses compose natively in `LiftedModule::run_passes`.
+/// Idempotent per canonical library path; throws `std::runtime_error` on load failure.
+PassPluginInfo load_pass_plugin(const std::string& path);
+
+/// Return metadata for all currently loaded LLVM pass plugins in load order.
+std::vector<PassPluginInfo> loaded_pass_plugins();
+
 }  // namespace karyo

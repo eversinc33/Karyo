@@ -9,8 +9,11 @@
 #include <llvm/IR/PassInstrumentation.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Passes/PassPlugin.h>
 
 #include <cctype>
+#include <filesystem>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -85,7 +88,86 @@ bool pipeline_has_pass_token(std::string_view pipeline, std::string_view target)
   return false;
 }
 
+struct LoadedPassPlugin {
+  PassPluginInfo info;
+  llvm::PassPlugin plugin;
+};
+
+struct PassPluginRegistry {
+  std::mutex mu;
+  std::vector<LoadedPassPlugin> plugins;
+};
+
+PassPluginRegistry& pass_plugin_registry() {
+  static PassPluginRegistry reg;
+  return reg;
+}
+
+std::vector<llvm::PassPlugin> snapshot_pass_plugins() {
+  auto& reg = pass_plugin_registry();
+  std::lock_guard<std::mutex> lock(reg.mu);
+  std::vector<llvm::PassPlugin> out;
+  out.reserve(reg.plugins.size());
+  for (const auto& entry : reg.plugins) {
+    out.push_back(entry.plugin);
+  }
+  return out;
+}
+
 }  // namespace
+
+PassPluginInfo load_pass_plugin(const std::string& path) {
+  if (path.empty() || path.find('\0') != std::string::npos) {
+    throw std::invalid_argument("Pass plugin path must be non-empty and contain no NUL bytes");
+  }
+
+  std::error_code ec;
+  const std::filesystem::path fs_path(path);
+  std::string load_path = path;
+  std::string key_path = path;
+  if (std::filesystem::exists(fs_path, ec) && !ec) {
+    if (std::filesystem::is_directory(fs_path, ec) && !ec) {
+      throw std::runtime_error("Pass plugin path is a directory: '" + path + "'");
+    }
+    const std::filesystem::path canon = std::filesystem::canonical(fs_path, ec);
+    if (!ec && !canon.empty()) {
+      load_path = canon.string();
+      key_path = load_path;
+    }
+  }
+
+  auto& reg = pass_plugin_registry();
+  std::lock_guard<std::mutex> lock(reg.mu);
+  for (const auto& entry : reg.plugins) {
+    if (entry.info.path == key_path) {
+      return entry.info;
+    }
+  }
+
+  llvm::Expected<llvm::PassPlugin> loaded = llvm::PassPlugin::Load(load_path);
+  if (!loaded) {
+    throw std::runtime_error("Failed to load LLVM pass plugin '" + path + "': " + llvm::toString(loaded.takeError()));
+  }
+
+  PassPluginInfo info{
+      key_path,
+      loaded->getPluginName().str(),
+      loaded->getPluginVersion().str(),
+  };
+  reg.plugins.push_back(LoadedPassPlugin{info, std::move(*loaded)});
+  return info;
+}
+
+std::vector<PassPluginInfo> loaded_pass_plugins() {
+  auto& reg = pass_plugin_registry();
+  std::lock_guard<std::mutex> lock(reg.mu);
+  std::vector<PassPluginInfo> out;
+  out.reserve(reg.plugins.size());
+  for (const auto& entry : reg.plugins) {
+    out.push_back(entry.info);
+  }
+  return out;
+}
 
 namespace passes {
 
@@ -160,12 +242,15 @@ IRMetrics LiftedModule::run_passes(const std::string& pipeline, const OverlayMap
   pto.LoopVectorization = false;
   pto.LoopInterleaving = false;
   llvm::PassBuilder PB(nullptr, pto, std::nullopt, &PIC);
+  register_karyo_passes(PB, arch_, overlay);
+  for (const auto& plugin : snapshot_pass_plugins()) {
+    plugin.registerPassBuilderCallbacks(PB);
+  }
   PB.registerModuleAnalyses(MAM);
   PB.registerCGSCCAnalyses(CGAM);
   PB.registerFunctionAnalyses(FAM);
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
-  register_karyo_passes(PB, arch_, overlay);
 
   // If the caller already passed structured NewPM syntax (contains '(' or ')'), parse directly.
   if (normalized_pipeline.find('(') != std::string::npos || normalized_pipeline.find(')') != std::string::npos) {

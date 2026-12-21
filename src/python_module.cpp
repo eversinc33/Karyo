@@ -876,6 +876,23 @@ NB_MODULE(_karyo_native, m) {
                                        a.intrinsic_count, a.indirect_br_count));
       });
 
+  nb::class_<karyo::PassPluginInfo>(m, "PassPluginInfo")
+      .def_prop_ro("path", [](const karyo::PassPluginInfo& info) { return py_str_lossy(info.path); })
+      .def_prop_ro("name", [](const karyo::PassPluginInfo& info) { return py_str_lossy(info.name); })
+      .def_prop_ro("version", [](const karyo::PassPluginInfo& info) { return py_str_lossy(info.version); })
+      .def("to_dict",
+           [](const karyo::PassPluginInfo& info) {
+             nb::dict d;
+             d["path"] = py_str_lossy(info.path);
+             d["name"] = py_str_lossy(info.name);
+             d["version"] = py_str_lossy(info.version);
+             return d;
+           })
+      .def("__repr__", [](const karyo::PassPluginInfo& info) {
+        return py_str_lossy("PassPluginInfo(name='" + info.name + "', version='" + info.version + "', path='" +
+                            info.path + "')");
+      });
+
   nb::class_<karyo::ExperimentDiff>(m, "ExperimentDiff")
       .def_ro("from_commit", &karyo::ExperimentDiff::from_commit)
       .def_ro("to_commit", &karyo::ExperimentDiff::to_commit)
@@ -2411,4 +2428,16 @@ NB_MODULE(_karyo_native, m) {
         return karyo::is_call_effect_abi_resolved(parse_arch(arch), eff);
       },
       nb::arg("arch"), nb::arg("effect"));
+
+  m.def(
+      "load_pass_plugin",
+      [](const std::string& path) {
+        if (path.empty() || path.find('\0') != std::string::npos) {
+          throw nb::value_error("Pass plugin path must be non-empty and contain no NUL bytes");
+        }
+        nb::gil_scoped_release rel;
+        return karyo::load_pass_plugin(path);
+      },
+      nb::arg("path"));
+  m.def("loaded_pass_plugins", []() { return karyo::loaded_pass_plugins(); });
 }

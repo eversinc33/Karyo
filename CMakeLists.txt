@@ -308,6 +308,19 @@ if(KARYO_BUILD_TESTS)
   enable_testing()
   find_package(GTest REQUIRED)
 
+  add_library(karyo_test_pass_plugin MODULE
+    tests/cpp/test_pass_plugin.cpp
+  )
+  target_include_directories(karyo_test_pass_plugin PRIVATE ${LLVM_INCLUDE_DIRS})
+  if(TARGET LLVM)
+    target_link_libraries(karyo_test_pass_plugin PRIVATE LLVM)
+  endif()
+  target_compile_options(karyo_test_pass_plugin PRIVATE
+    -Wall -Wextra -Wno-unused-parameter
+    ${KARYO_SANITIZER_COMPILE_FLAGS}
+  )
+  target_link_options(karyo_test_pass_plugin PRIVATE ${KARYO_SANITIZER_LINK_FLAGS})
+
   add_executable(karyo_tests
     tests/cpp/test_pe_and_overlay.cpp
     tests/cpp/test_disasm_and_cfg.cpp
@@ -323,6 +336,10 @@ if(KARYO_BUILD_TESTS)
     tests/cpp/test_ir_diag_memory.cpp
     tests/cpp/test_ir_diag_loads.cpp
     tests/cpp/test_project_discovery.cpp
+  )
+  add_dependencies(karyo_tests karyo_test_pass_plugin)
+  target_compile_definitions(karyo_tests PRIVATE
+    KARYO_TEST_PASS_PLUGIN_PATH="$<TARGET_FILE:karyo_test_pass_plugin>"
   )
   target_compile_options(karyo_tests PRIVATE ${KARYO_SANITIZER_COMPILE_FLAGS})
   target_link_libraries(karyo_tests PRIVATE karyo_core GTest::gtest_main)
