@@ -1315,44 +1315,63 @@ TargetWriteSummary TargetWriteSummary::collect(const llvm::Function& F, Arch arc
     }
   };
 
+  auto record_typed_target_write = [&](const llvm::Instruction* inst, const llvm::Value* ptr, unsigned ptr_as,
+                                       llvm::Type* val_ty) {
+    if (ptr_as != kTargetAS) {
+      if (may_originate_from_target_as(ptr)) {
+        record_unknown_write(inst, /*affects_const_overlay=*/true);
+      }
+      return;
+    }
+    if (auto w_va = extract_const_target_va(ptr, dl, arch)) {
+      const llvm::TypeSize w_ts = dl.getTypeStoreSize(val_ty);
+      if (w_ts.isScalable() || w_ts.getFixedValue() == 0) {
+        record_unknown_write(inst, /*affects_const_overlay=*/true);
+      } else {
+        summary.const_writes.push_back({inst, *w_va, w_ts.getFixedValue()});
+        summary.const_write_reach.record(inst);
+      }
+    } else {
+      record_unknown_write(inst, /*affects_const_overlay=*/true);
+    }
+  };
+
   for (const auto& BB : F) {
     for (const auto& I : BB) {
       if (const auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-        if (si->getPointerAddressSpace() != kTargetAS) {
-          if (may_originate_from_target_as(si->getPointerOperand())) {
-            record_unknown_write(&I, /*affects_const_overlay=*/true);
-          }
-          continue;
-        }
-        if (auto s_va = extract_const_target_va(si->getPointerOperand(), dl, arch)) {
-          const llvm::TypeSize s_ts = dl.getTypeStoreSize(si->getValueOperand()->getType());
-          if (s_ts.isScalable() || s_ts.getFixedValue() == 0) {
-            record_unknown_write(&I, /*affects_const_overlay=*/true);
-          } else {
-            summary.const_writes.push_back({&I, *s_va, s_ts.getFixedValue()});
-            summary.const_write_reach.record(&I);
-          }
-        } else {
-          record_unknown_write(&I, /*affects_const_overlay=*/true);
-        }
+        record_typed_target_write(&I, si->getPointerOperand(), si->getPointerAddressSpace(),
+                                  si->getValueOperand()->getType());
         continue;
       }
       if (const auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
-        if (rmw->getPointerAddressSpace() == kTargetAS || may_originate_from_target_as(rmw->getPointerOperand())) {
-          record_unknown_write(&I, /*affects_const_overlay=*/true);
-        }
+        record_typed_target_write(&I, rmw->getPointerOperand(), rmw->getPointerAddressSpace(),
+                                  rmw->getValOperand()->getType());
         continue;
       }
       if (const auto* cmpx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
-        if (cmpx->getPointerAddressSpace() == kTargetAS || may_originate_from_target_as(cmpx->getPointerOperand())) {
-          record_unknown_write(&I, /*affects_const_overlay=*/true);
-        }
+        record_typed_target_write(&I, cmpx->getPointerOperand(), cmpx->getPointerAddressSpace(),
+                                  cmpx->getNewValOperand()->getType());
         continue;
       }
       if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
         if (cb->doesNotAccessMemory() || cb->onlyReadsMemory() || cb->onlyAccessesInaccessibleMemory()) continue;
-        if (const auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(cb)) {
-          if (mi->getDestAddressSpace() != kTargetAS && !may_originate_from_target_as(mi->getRawDest())) continue;
+        if (const auto* mi = llvm::dyn_cast<llvm::AnyMemIntrinsic>(cb)) {
+          if (mi->getDestAddressSpace() != kTargetAS) {
+            if (may_originate_from_target_as(mi->getRawDest())) {
+              record_unknown_write(&I, /*affects_const_overlay=*/true);
+            }
+            continue;
+          }
+          if (const auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(mi->getLength());
+              len_ci && len_ci->getValue().getActiveBits() <= 64) {
+            const uint64_t len = len_ci->getZExtValue();
+            if (len == 0) continue;
+            if (auto w_va = extract_const_target_va(mi->getRawDest(), dl, arch)) {
+              summary.const_writes.push_back({&I, *w_va, len});
+              summary.const_write_reach.record(&I);
+              continue;
+            }
+          }
           record_unknown_write(&I, /*affects_const_overlay=*/true);
           continue;
         }
@@ -1505,10 +1524,10 @@ bool TargetWriteSummary::may_alias(const llvm::Instruction* load_inst, VA load_v
   return false;
 }
 
-bool TargetWriteSummary::may_alias_const_overlay(const llvm::Instruction* load_inst, VA load_va,
-                                                 uint64_t load_bytes) const {
+bool TargetWriteSummary::may_alias_const_overlay(const llvm::Instruction* load_inst, VA load_va, uint64_t load_bytes,
+                                                 bool trust_const) const {
   if (load_bytes == 0) return false;
-  if (has_preceding_unknown_write(load_inst, /*for_const_overlay=*/true)) return true;
+  if (!trust_const && has_preceding_unknown_write(load_inst, /*for_const_overlay=*/true)) return true;
   if (!has_preceding_const_write(load_inst)) return false;
   for (const auto& cw : const_writes) {
     if (ranges_overlap(load_va, load_bytes, cw.va, cw.bytes) && write_may_precede(cw.inst, load_inst)) {

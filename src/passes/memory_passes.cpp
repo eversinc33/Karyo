@@ -45,18 +45,19 @@ namespace karyo::passes {
 namespace {
 
 llvm::Constant* read_overlay_const_value(const OverlayMap& overlay, const ir::TargetWriteSummary& target_writes,
-                                         const llvm::LoadInst* li, VA va, Arch arch, llvm::LLVMContext& ctx) {
+                                         const llvm::LoadInst* li, VA va, Arch arch, llvm::LLVMContext& ctx,
+                                         bool trust_const) {
   llvm::Type* lty = li->getType();
   if (auto* int_ty = llvm::dyn_cast<llvm::IntegerType>(lty)) {
     const unsigned bits = int_ty->getBitWidth();
     if (bits == 8 || bits == 16 || bits == 32 || bits == 64) {
-      if (target_writes.may_alias_const_overlay(li, va, bits / 8)) return nullptr;
+      if (target_writes.may_alias_const_overlay(li, va, bits / 8, trust_const)) return nullptr;
       auto val = overlay.read_const_uint(va, bits / 8);
       if (!val) return nullptr;
       return llvm::ConstantInt::get(int_ty, *val, false);
     }
     if (bits == 128) {
-      if (target_writes.may_alias_const_overlay(li, va, 16)) return nullptr;
+      if (target_writes.may_alias_const_overlay(li, va, 16, trust_const)) return nullptr;
       const VA hi_va = (arch == Arch::X86) ? ((va + 8) & 0xFFFFFFFFULL) : (va + 8);
       auto lo = overlay.read_const_uint(va, 8);
       auto hi = overlay.read_const_uint(hi_va, 8);
@@ -67,14 +68,14 @@ llvm::Constant* read_overlay_const_value(const OverlayMap& overlay, const ir::Ta
     return nullptr;
   }
   if (lty->isFloatTy()) {
-    if (target_writes.may_alias_const_overlay(li, va, 4)) return nullptr;
+    if (target_writes.may_alias_const_overlay(li, va, 4, trust_const)) return nullptr;
     auto val = overlay.read_const_uint(va, 4);
     if (!val) return nullptr;
     llvm::APFloat apf(llvm::APFloat::IEEEsingle(), llvm::APInt(32, static_cast<uint32_t>(*val)));
     return llvm::ConstantFP::get(ctx, apf);
   }
   if (lty->isDoubleTy()) {
-    if (target_writes.may_alias_const_overlay(li, va, 8)) return nullptr;
+    if (target_writes.may_alias_const_overlay(li, va, 8, trust_const)) return nullptr;
     auto val = overlay.read_const_uint(va, 8);
     if (!val) return nullptr;
     llvm::APFloat apf(llvm::APFloat::IEEEdouble(), llvm::APInt(64, *val));
@@ -96,7 +97,7 @@ std::optional<VA> extract_select_arm_va(const llvm::Value* arm, const llvm::Data
 
 }  // namespace
 
-uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay) {
+uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay, bool trust_const) {
   if (!mod.getDataLayout().isLittleEndian()) return 0;
   uint32_t folded = 0;
   llvm::LLVMContext& ctx = mod.getContext();
@@ -111,11 +112,12 @@ uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& 
         auto* li = llvm::dyn_cast<llvm::LoadInst>(&I);
         if (!li || li->isVolatile() || li->isAtomic()) continue;
         if (li->getPointerAddressSpace() != kTargetAS) continue;
-        if (target_writes.has_preceding_unknown_write(li, /*for_const_overlay=*/true)) continue;
+        if (!trust_const && target_writes.has_preceding_unknown_write(li, /*for_const_overlay=*/true)) continue;
 
         auto va = ir::extract_const_target_va(li->getPointerOperand(), dl, arch);
         if (va) {
-          if (llvm::Constant* cval = read_overlay_const_value(overlay, target_writes, li, *va, arch, ctx)) {
+          if (llvm::Constant* cval =
+                  read_overlay_const_value(overlay, target_writes, li, *va, arch, ctx, trust_const)) {
             li->replaceAllUsesWith(cval);
             to_erase.push_back(li);
             ++folded;
@@ -135,8 +137,9 @@ uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& 
         auto va_true = extract_select_arm_va(choice->getTrueValue(), dl, arch);
         auto va_false = extract_select_arm_va(choice->getFalseValue(), dl, arch);
         if (!va_true || !va_false) continue;
-        llvm::Constant* c_true = read_overlay_const_value(overlay, target_writes, li, *va_true, arch, ctx);
-        llvm::Constant* c_false = read_overlay_const_value(overlay, target_writes, li, *va_false, arch, ctx);
+        llvm::Constant* c_true = read_overlay_const_value(overlay, target_writes, li, *va_true, arch, ctx, trust_const);
+        llvm::Constant* c_false =
+            read_overlay_const_value(overlay, target_writes, li, *va_false, arch, ctx, trust_const);
         if (!c_true || !c_false) continue;
         if (c_true == c_false) {
           li->replaceAllUsesWith(c_true);

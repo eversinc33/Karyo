@@ -158,8 +158,11 @@ void collect_preceding_write_blockers(const TargetWriteSummary& writes, const ll
     vas.push_back(*const_va);
     for (const auto& cw : writes.const_writes) {
       if (writes.ranges_overlap(*const_va, load_bytes, cw.va, cw.bytes) && writes.write_may_precede(cw.inst, li)) {
-        vas.push_back(cw.va);
-        sources.push_back("store:" + format_hex_va(cw.va));
+        const size_t vas_before = vas.size();
+        record_write_inst(cw.inst, dl, arch, sources, vas);
+        if (vas.size() == vas_before) {
+          vas.push_back(cw.va);
+        }
       }
     }
   }

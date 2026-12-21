@@ -341,6 +341,10 @@ class LiftedIR:
             va=int(entry_va),
         )
 
+    def clone(self) -> "LiftedIR":
+        """Return a workspace-detached deep copy in an independent LLVMContext."""
+        return LiftedIR(self._handle.clone(), project=None, va=0)
+
     def apply_pass(self, fn: Callable[[str], str]) -> "LiftedIR":
         """Apply a Python IR transform `(ir_text: str) -> str` in-place and sync workspace."""
         new_ir_text = fn(self.text)
@@ -677,8 +681,8 @@ class LiftedIR:
             int(inst.bb_index), int(inst.inst_index), bool(strict_01), int(max_leaves)
         )
 
-    def fold_overlay(self, overlay: OverlayMap) -> int:
-        count = int(self._handle.fold_overlay(overlay._handle))
+    def fold_overlay(self, overlay: OverlayMap, *, trust_const: bool = False) -> int:
+        count = int(self._handle.fold_overlay(overlay._handle, bool(trust_const)))
         if count > 0:
             self._sync_workspace()
         return count
@@ -821,10 +825,12 @@ class LiftedIR:
         self,
         overlay: Optional[OverlayMap] = None,
         max_combos: int = 65536,
+        *,
+        trust_const: bool = False,
     ) -> int:
         """Synthesize bounded constant-overlay LUT loads and fuse multi-digit lanes."""
         ov_handle = overlay._handle if overlay is not None else None
-        count = int(self._handle.fold_luts(ov_handle, int(max_combos)))
+        count = int(self._handle.fold_luts(ov_handle, int(max_combos), bool(trust_const)))
         if count > 0:
             self._sync_workspace()
         return count
@@ -921,13 +927,17 @@ class LiftedIR:
         overlay: Optional[OverlayMap] = None,
     ) -> tuple[bool, IRMetrics]:
         """Run `pipeline` and keep the result only if instruction count strictly decreases."""
-        before_bc = self.bitcode
+        before_handle = self._handle.clone()
         before_m = self.metrics
-        after_m = self.run_passes(pipeline, overlay=overlay)
+        try:
+            after_m = self.run_passes(pipeline, overlay=overlay)
+        except Exception:
+            self._handle = before_handle
+            self._sync_workspace()
+            raise
         if after_m.insn_count < before_m.insn_count:
             return True, after_m
-        arch = self._project.arch if self._project is not None else "x86_64"
-        self._handle = _native.LiftedModule.from_bitcode(before_bc, arch, int(self._va))
+        self._handle = before_handle
         self._sync_workspace()
         return False, before_m
 

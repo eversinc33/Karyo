@@ -11893,3 +11893,440 @@ f:
     ASSERT_TRUE(opt_ib->verify(&err)) << err;
   }
 }
+
+TEST(Phase2Passes, OverlayFoldTrustConstAndStaticWrites) {
+  karyo::OverlayMap ov;
+  const uint64_t val_a = 0x1122334455667788ULL;
+  const uint64_t val_b = 0xAABBCCDDEEFF0011ULL;
+  std::vector<uint8_t> bytes_a(8), bytes_b(8);
+  std::memcpy(bytes_a.data(), &val_a, 8);
+  std::memcpy(bytes_b.data(), &val_b, 8);
+  ov.add_region(0x140003000ULL, bytes_a, karyo::MemoryMutability::Constant, "const_a");
+  ov.add_region(0x140003020ULL, bytes_b, karyo::MemoryMutability::Constant, "const_b");
+
+  // 1. Dynamic addrspace(1) store and unmarked external call block default trust_const=false,
+  //    but fold cleanly when trust_const=true (both direct API and pipeline syntax).
+  const std::string ir_dyn = R"(
+declare void @unmarked_ext(i64)
+
+define i64 @dyn_write_before_const_load(ptr addrspace(1) %dyn_p, i64 %x) {
+entry:
+  store i64 %x, ptr addrspace(1) %dyn_p, align 8
+  call void @unmarked_ext(i64 %x)
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)";
+  {
+    auto lm = karyo::LiftedModule::from_ir(ir_dyn, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov), 0u);
+    lm->run_passes("overlay_fold", &ov);
+    EXPECT_NE(lm->to_ir_string().find("load i64, ptr addrspace(1)"), std::string::npos);
+
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov, /*trust_const=*/true), 1u);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("ret i64 1234605616436508552"), std::string::npos) << lm->to_ir_string();
+  }
+  {
+    auto lm = karyo::LiftedModule::from_ir(ir_dyn, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    lm->run_passes("overlay_fold<trust_const=0>", &ov);
+    EXPECT_NE(lm->to_ir_string().find("load i64, ptr addrspace(1)"), std::string::npos);
+    lm->run_passes("overlay_fold<trust_const=1>", &ov);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("ret i64 1234605616436508552"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 2. Overlapping static-VA store, atomicrmw, cmpxchg, and constant-length memset MUST still block
+  //    even when trust_const=true.
+  const std::vector<std::pair<std::string, std::string>> overlapping_cases = {
+      {"static_store", R"(
+define i64 @overlap_store() {
+entry:
+  %wp = inttoptr i64 5368721412 to ptr addrspace(1)
+  store i32 7, ptr addrspace(1) %wp, align 4
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)"},
+      {"static_atomicrmw", R"(
+define i64 @overlap_rmw() {
+entry:
+  %wp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %old = atomicrmw add ptr addrspace(1) %wp, i32 1 seq_cst
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)"},
+      {"static_cmpxchg", R"(
+define i64 @overlap_cmpxchg() {
+entry:
+  %wp = inttoptr i64 5368721412 to ptr addrspace(1)
+  %cx = cmpxchg ptr addrspace(1) %wp, i32 0, i32 1 seq_cst seq_cst
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)"},
+      {"static_memset", R"(
+declare void @llvm.memset.p1.i64(ptr addrspace(1) nocapture writeonly, i8, i64, i1 immarg)
+
+define i64 @overlap_memset() {
+entry:
+  %wp = inttoptr i64 5368721404 to ptr addrspace(1)
+  call void @llvm.memset.p1.i64(ptr addrspace(1) %wp, i8 0, i64 8, i1 false)
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)"},
+      {"static_atomic_memset", R"(
+declare void @llvm.memset.element.unordered.atomic.p1.i64(ptr addrspace(1) nocapture writeonly, i8, i64, i32 immarg)
+
+define i64 @overlap_atomic_memset() {
+entry:
+  %wp = inttoptr i64 5368721404 to ptr addrspace(1)
+  call void @llvm.memset.element.unordered.atomic.p1.i64(ptr addrspace(1) %wp, i8 0, i64 8, i32 1)
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)"},
+  };
+  for (const auto& [label, ir_text] : overlapping_cases) {
+    auto lm = karyo::LiftedModule::from_ir(ir_text, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr) << label;
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov, /*trust_const=*/true), 0u)
+        << label << "\n"
+        << lm->to_ir_string();
+  }
+
+  // 3. Non-overlapping static-VA atomicrmw, cmpxchg, constant-len memset, and zero-len memset
+  //    DO NOT block folding (even with trust_const=false).
+  const std::string ir_disjoint = R"(
+declare void @llvm.memset.p1.i64(ptr addrspace(1) nocapture writeonly, i8, i64, i1 immarg)
+
+define i64 @disjoint_static_writes(ptr addrspace(1) %any_p) {
+entry:
+  %wp1 = inttoptr i64 5368721424 to ptr addrspace(1)
+  %old = atomicrmw add ptr addrspace(1) %wp1, i32 1 seq_cst
+  %wp2 = inttoptr i64 5368721428 to ptr addrspace(1)
+  %cx = cmpxchg ptr addrspace(1) %wp2, i32 0, i32 1 seq_cst seq_cst
+  %wp3 = inttoptr i64 5368721440 to ptr addrspace(1)
+  call void @llvm.memset.p1.i64(ptr addrspace(1) %wp3, i8 0, i64 8, i1 false)
+  call void @llvm.memset.p1.i64(ptr addrspace(1) %any_p, i8 0, i64 0, i1 false)
+  %gp = inttoptr i64 5368721408 to ptr addrspace(1)
+  %v = load i64, ptr addrspace(1) %gp, align 8
+  ret i64 %v
+}
+)";
+  {
+    auto lm = karyo::LiftedModule::from_ir(ir_disjoint, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::fold_overlay_constants(lm->module(), karyo::Arch::X86_64, ov, /*trust_const=*/false), 1u)
+        << lm->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("ret i64 1234605616436508552"), std::string::npos);
+  }
+}
+
+TEST(Phase2Passes, FoldLutsTrustConstAndPipelineValidation) {
+  karyo::OverlayMap ov;
+  // LUT at 0x140004000: f(i) = (i ^ 0x5A) for i in 0..15 (16 bytes).
+  constexpr karyo::VA kLutBase = 0x140004000ULL;
+  std::vector<uint8_t> lut(16);
+  for (uint32_t i = 0; i < 16; ++i)
+    lut[i] = static_cast<uint8_t>(i ^ 0x5A);
+  ov.add_region(kLutBase, lut, karyo::MemoryMutability::Constant, "xor_lut");
+
+  // Secondary constant table at 0x140004100 holding {2, 5} for sparse PHI/Select leaf testing.
+  constexpr karyo::VA kIdxBase = 0x140004100ULL;
+  std::vector<uint8_t> idx_tbl = {2, 5};
+  ov.add_region(kIdxBase, idx_tbl, karyo::MemoryMutability::Constant, "idx_tbl");
+
+  // 1. Regular LUT load behind dynamic addrspace(1) store & unmarked call.
+  const std::string ir_lut_dyn = R"(
+declare void @unmarked_helper(i64)
+
+define i8 @lut_past_dyn_write(i64 %x, ptr addrspace(1) %dyn_p) {
+entry:
+  store i64 %x, ptr addrspace(1) %dyn_p, align 8
+  call void @unmarked_helper(i64 %x)
+  %idx = and i64 %x, 15
+  %addr = add i64 %idx, 5368725504
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %v = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %v
+}
+)";
+  {
+    auto lm = karyo::LiftedModule::from_ir(ir_lut_dyn, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::fold_luts(lm->module(), karyo::Arch::X86_64, &ov), 0u);
+    EXPECT_GT(karyo::passes::fold_luts(lm->module(), karyo::Arch::X86_64, &ov, 65536, nullptr, /*trust_const=*/true),
+              0u)
+        << lm->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_EQ(lm->to_ir_string().find("load i8, ptr addrspace(1)"), std::string::npos) << lm->to_ir_string();
+  }
+  {
+    auto lm = karyo::LiftedModule::from_ir(ir_lut_dyn, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    lm->run_passes("fold_luts<trust_const=1>", &ov);
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_EQ(lm->to_ir_string().find("load i8, ptr addrspace(1)"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 2. Sparse PHI/Select leaf backed by constant-overlay load behind dynamic store.
+  const std::string ir_sparse_leaf = R"(
+define i8 @lut_sparse_select_leaf(i1 %cond, ptr addrspace(1) %dyn_p) {
+entry:
+  store i8 1, ptr addrspace(1) %dyn_p, align 1
+  br i1 %cond, label %b1, label %b2
+b1:
+  %p1 = inttoptr i64 5368725760 to ptr addrspace(1)
+  %i1 = load i8, ptr addrspace(1) %p1, align 1
+  br label %merge
+b2:
+  %p2 = inttoptr i64 5368725761 to ptr addrspace(1)
+  %i2 = load i8, ptr addrspace(1) %p2, align 1
+  br label %merge
+merge:
+  %idx8 = phi i8 [ %i1, %b1 ], [ %i2, %b2 ]
+  %idx64 = zext i8 %idx8 to i64
+  %addr = add i64 %idx64, 5368725504
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %v = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %v
+}
+)";
+  {
+    auto lm = karyo::LiftedModule::from_ir(ir_sparse_leaf, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::fold_luts(lm->module(), karyo::Arch::X86_64, &ov, 65536, nullptr, /*trust_const=*/false),
+              0u);
+    EXPECT_GT(karyo::passes::fold_luts(lm->module(), karyo::Arch::X86_64, &ov, 65536, nullptr, /*trust_const=*/true),
+              0u)
+        << lm->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_EQ(lm->to_ir_string().find("add i64 %idx64, 5368725504"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 3. Static-VA overlapping writes (store, atomicrmw, memset) MUST still block fold_luts even when trust_const=true.
+  const std::vector<std::pair<std::string, std::string>> static_blockers = {
+      {"store", R"(
+define i8 @lut_static_store(i64 %x) {
+entry:
+  %wp = inttoptr i64 5368725508 to ptr addrspace(1)
+  store i8 99, ptr addrspace(1) %wp, align 1
+  %idx = and i64 %x, 15
+  %addr = add i64 %idx, 5368725504
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %v = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %v
+}
+)"},
+      {"atomicrmw", R"(
+define i8 @lut_static_rmw(i64 %x) {
+entry:
+  %wp = inttoptr i64 5368725504 to ptr addrspace(1)
+  %old = atomicrmw xchg ptr addrspace(1) %wp, i8 1 seq_cst
+  %idx = and i64 %x, 15
+  %addr = add i64 %idx, 5368725504
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %v = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %v
+}
+)"},
+      {"memset", R"(
+declare void @llvm.memset.p1.i64(ptr addrspace(1) nocapture writeonly, i8, i64, i1 immarg)
+
+define i8 @lut_static_memset(i64 %x) {
+entry:
+  %wp = inttoptr i64 5368725504 to ptr addrspace(1)
+  call void @llvm.memset.p1.i64(ptr addrspace(1) %wp, i8 0, i64 4, i1 false)
+  %idx = and i64 %x, 15
+  %addr = add i64 %idx, 5368725504
+  %ptr = inttoptr i64 %addr to ptr addrspace(1)
+  %v = load i8, ptr addrspace(1) %ptr, align 1
+  ret i8 %v
+}
+)"},
+  };
+  for (const auto& [label, ir_text] : static_blockers) {
+    auto lm = karyo::LiftedModule::from_ir(ir_text, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr) << label;
+    EXPECT_EQ(karyo::passes::fold_luts(lm->module(), karyo::Arch::X86_64, &ov, 65536, nullptr, /*trust_const=*/true),
+              0u)
+        << label << "\n"
+        << lm->to_ir_string();
+  }
+
+  // 4. Pipeline parser strictly rejects invalid trust_const values and unknown keys.
+  auto lm_bad = karyo::LiftedModule::from_ir(ir_lut_dyn, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm_bad, nullptr);
+  EXPECT_THROW(lm_bad->run_passes("overlay_fold<trust_const=2>", &ov), std::runtime_error);
+  EXPECT_THROW(lm_bad->run_passes("overlay_fold<bad=1>", &ov), std::runtime_error);
+  EXPECT_THROW(lm_bad->run_passes("fold_luts<trust_const=yes>", &ov), std::runtime_error);
+  EXPECT_THROW(lm_bad->run_passes("fold_luts<max_combos=16;trust_const=2>", &ov), std::runtime_error);
+  EXPECT_THROW(lm_bad->run_passes("fold_luts<unknown=1>", &ov), std::runtime_error);
+}
+
+TEST(Phase2Passes, LiftedModuleClonePreservesMetadataAndIsolatesContext) {
+  karyo::LiftedModule orig(karyo::Arch::X86, "target_second", 0x00401234ULL);
+  orig.set_image_bounds(0x00400000ULL, 0x00410000ULL);
+
+  auto* i32_ty = llvm::Type::getInt32Ty(orig.context());
+  auto* fn_ty = llvm::FunctionType::get(i32_ty, {i32_ty}, false);
+
+  // Define helper_first FIRST so any naive from_bitcode first-function scan would corrupt func_name_.
+  auto* f1 = llvm::Function::Create(fn_ty, llvm::Function::ExternalLinkage, "helper_first", orig.module());
+  auto* bb1 = llvm::BasicBlock::Create(orig.context(), "entry", f1);
+  llvm::IRBuilder<> b1(bb1);
+  b1.CreateRet(f1->getArg(0));
+
+  auto* f2 = llvm::Function::Create(fn_ty, llvm::Function::ExternalLinkage, "target_second", orig.module());
+  auto* bb2 = llvm::BasicBlock::Create(orig.context(), "entry", f2);
+  llvm::IRBuilder<> b2(bb2);
+  auto* dead = b2.CreateAdd(f2->getArg(0), llvm::ConstantInt::get(i32_ty, 1), "dead_add");
+  (void)dead;
+  b2.CreateRet(b2.CreateAdd(f2->getArg(0), llvm::ConstantInt::get(i32_ty, 42)));
+
+  std::string err;
+  ASSERT_TRUE(orig.verify(&err)) << err;
+  const std::string orig_ir_before = orig.to_ir_string();
+
+  auto cloned = orig.clone();
+  ASSERT_NE(cloned, nullptr);
+  EXPECT_NE(&cloned->context(), &orig.context());
+  EXPECT_NE(&cloned->module(), &orig.module());
+  EXPECT_EQ(cloned->arch(), karyo::Arch::X86);
+  EXPECT_EQ(cloned->func_name(), "target_second");
+  EXPECT_EQ(cloned->entry_va(), 0x00401234ULL);
+  EXPECT_EQ(cloned->image_base(), 0x00400000ULL);
+  EXPECT_EQ(cloned->image_end(), 0x00410000ULL);
+  ASSERT_TRUE(cloned->verify(&err)) << err;
+
+  // Mutating the clone must not affect the original.
+  cloned->run_passes("dce");
+  EXPECT_EQ(cloned->to_ir_string().find("dead_add"), std::string::npos);
+  EXPECT_EQ(orig.to_ir_string(), orig_ir_before);
+  EXPECT_NE(orig.to_ir_string().find("dead_add"), std::string::npos);
+}
+
+TEST(Phase2Passes, MbaSimplifyDisjointOrOddAffineAndSelfCycleGuard) {
+  std::string err;
+
+  // 1. icmp eq/ne on `or disjoint (mul %x, 3), 1` in both operand orders (and const LHS/RHS).
+  //    3 * inv(3) == 1 (mod 2^32), where inv(3) = 0xAAAAAAAB = 2863311531.
+  //    For rhs_c = 13: (13 - 1) * inv(3) = 12 * inv(3) = 4.
+  const std::string ir_icmp = R"(
+define i1 @disjoint_or_icmp(i32 %x) {
+entry:
+  %m1 = mul i32 %x, 3
+  %o1 = or disjoint i32 %m1, 1
+  %c1 = icmp eq i32 %o1, 13
+  %m2 = mul i32 3, %x
+  %o2 = or disjoint i32 1, %m2
+  %c2 = icmp ne i32 13, %o2
+  %res = xor i1 %c1, %c2
+  ret i1 %res
+}
+)";
+  {
+    auto lm = karyo::LiftedModule::from_ir(ir_icmp, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GE(karyo::passes::simplify_mba(lm->module()), 2u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("icmp eq i32 %x, 4"), std::string::npos) << out;
+    EXPECT_NE(out.find("icmp ne i32 %x, 4"), std::string::npos) << out;
+  }
+
+  // 2. Non-disjoint `or (mul %x, 3), 1` must NOT be simplified as affine addition.
+  const std::string ir_nondisjoint = R"(
+define i1 @nondisjoint_or_icmp(i32 %x) {
+entry:
+  %m = mul i32 %x, 3
+  %o = or i32 %m, 1
+  %c = icmp eq i32 %o, 13
+  ret i1 %c
+}
+)";
+  {
+    auto lm = karyo::LiftedModule::from_ir(ir_nondisjoint, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 3. `switch (or disjoint (mul %x, 3), 1)` simplifies condition to `%x` and inverts case constants.
+  const std::string ir_switch = R"(
+define i32 @disjoint_or_switch(i32 %x) {
+entry:
+  %m = mul i32 %x, 3
+  %o = or disjoint i32 %m, 1
+  switch i32 %o, label %def [
+    i32 7, label %c1
+    i32 13, label %c2
+  ]
+c1:
+  ret i32 10
+c2:
+  ret i32 20
+def:
+  ret i32 0
+}
+)";
+  {
+    auto lm = karyo::LiftedModule::from_ir(ir_switch, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GE(karyo::passes::simplify_mba(lm->module()), 1u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("switch i32 %x, label %def"), std::string::npos) << out;
+    EXPECT_NE(out.find("i32 2, label %c1"), std::string::npos) << out;
+    EXPECT_NE(out.find("i32 4, label %c2"), std::string::npos) << out;
+  }
+
+  // 4. Unreachable self-referential cycle (1-hop, 2-hop, and reachable->unreachable def-use edge)
+  //    must terminate cleanly without re-enqueueing unreachable instructions.
+  const std::string ir_cycle = R"(
+define i32 @unreachable_self_cycle(i32 %x) {
+entry:
+  %k = sub i32 %x, %x
+  ret i32 %k
+dead1:
+  %m = mul i32 %v, 3
+  %v = or disjoint i32 %m, 1
+  switch i32 %v, label %dead1 [
+    i32 7, label %dead1
+  ]
+dead2:
+  %m1 = mul i32 %v2, 3
+  %v1 = or disjoint i32 %m1, 1
+  %m2 = mul i32 %v1, 3
+  %v2 = add i32 %m2, 1
+  %cmp = icmp eq i32 %v1, %k
+  switch i32 %v1, label %dead2 [
+    i32 7, label %dead2
+  ]
+}
+)";
+  {
+    auto lm = karyo::LiftedModule::from_ir(ir_cycle, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    (void)karyo::passes::simplify_mba(lm->module());
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+}

@@ -410,7 +410,8 @@ struct TargetWriteSummary {
   bool write_may_precede(const llvm::Instruction* write_inst, const llvm::Instruction* load_inst) const;
   bool ranges_overlap(VA a_va, uint64_t a_bytes, VA b_va, uint64_t b_bytes) const;
   bool may_alias(const llvm::Instruction* load_inst, VA load_va, uint64_t load_bytes) const;
-  bool may_alias_const_overlay(const llvm::Instruction* load_inst, VA load_va, uint64_t load_bytes) const;
+  bool may_alias_const_overlay(const llvm::Instruction* load_inst, VA load_va, uint64_t load_bytes,
+                               bool trust_const = false) const;
 };
 
 /// Returns `true` iff `v` is a `PtrToIntOperator` (`PtrToIntInst` or `ConstantExpr`) whose result

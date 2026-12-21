@@ -95,7 +95,7 @@ class Function:
         if isinstance(ir, str):
             mod_handle = _native.LiftedModule.from_ir(ir, self._project.arch, int(self.va))
         else:
-            mod_handle = ir._handle
+            mod_handle = ir._handle.clone()
         ok, err = mod_handle.verify()
         if not ok:
             raise ValueError(f"replace_ir received invalid LLVM IR: {err}")

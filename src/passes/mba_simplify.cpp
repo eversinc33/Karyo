@@ -57,31 +57,33 @@ bool match_odd_affine(llvm::Value* v, llvm::Value*& out_x, llvm::APInt& out_a, l
   if (bw < 2 || bw > 128) return false;
   llvm::Value* x = nullptr;
   const llvm::APInt *c = nullptr, *k = nullptr;
+  llvm::APInt a, b;
   if (match(v, m_c_Mul(m_Value(x), m_APInt(c))) && c->getLoBits(1).isOne() && !c->isOne()) {
-    out_x = x;
-    out_a = *c;
-    out_b = llvm::APInt::getZero(bw);
-    return true;
+    a = *c;
+    b = llvm::APInt::getZero(bw);
+  } else if (match(v, m_c_Add(m_c_Mul(m_Value(x), m_APInt(c)), m_APInt(k))) && c->getLoBits(1).isOne()) {
+    a = *c;
+    b = *k;
+  } else if (match(v, m_Sub(m_c_Mul(m_Value(x), m_APInt(c)), m_APInt(k))) && c->getLoBits(1).isOne()) {
+    a = *c;
+    b = -(*k);
+  } else if (match(v, m_Sub(m_APInt(k), m_c_Mul(m_Value(x), m_APInt(c)))) && c->getLoBits(1).isOne()) {
+    a = -(*c);
+    b = *k;
+  } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+             bo && bo->getOpcode() == llvm::Instruction::Or &&
+             llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint() &&
+             match(bo, m_c_Or(m_c_Mul(m_Value(x), m_APInt(c)), m_APInt(k))) && c->getLoBits(1).isOne()) {
+    a = *c;
+    b = *k;
+  } else {
+    return false;
   }
-  if (match(v, m_c_Add(m_c_Mul(m_Value(x), m_APInt(c)), m_APInt(k))) && c->getLoBits(1).isOne()) {
-    out_x = x;
-    out_a = *c;
-    out_b = *k;
-    return true;
-  }
-  if (match(v, m_Sub(m_c_Mul(m_Value(x), m_APInt(c)), m_APInt(k))) && c->getLoBits(1).isOne()) {
-    out_x = x;
-    out_a = *c;
-    out_b = -(*k);
-    return true;
-  }
-  if (match(v, m_Sub(m_APInt(k), m_c_Mul(m_Value(x), m_APInt(c)))) && c->getLoBits(1).isOne()) {
-    out_x = x;
-    out_a = -(*c);
-    out_b = *k;
-    return true;
-  }
-  return false;
+  if (x == v) return false;
+  out_x = x;
+  out_a = std::move(a);
+  out_b = std::move(b);
+  return true;
 }
 
 struct LinearForm {
@@ -1450,7 +1452,7 @@ uint32_t simplify_mba(llvm::Module& mod) {
     std::deque<llvm::Instruction*> worklist;
     std::unordered_set<llvm::Instruction*> in_wl;
     auto push_inst = [&](llvm::Instruction* inst) {
-      if (!inst) return;
+      if (!inst || !inst->getParent() || !DT.isReachableFromEntry(inst->getParent())) return;
       if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
         unsigned opc = bo->getOpcode();
         if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub || opc == llvm::Instruction::Xor ||
@@ -1467,6 +1469,7 @@ uint32_t simplify_mba(llvm::Module& mod) {
     };
 
     for (auto& BB : F) {
+      if (!DT.isReachableFromEntry(&BB)) continue;
       for (auto& I : BB) {
         push_inst(&I);
       }

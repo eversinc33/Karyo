@@ -30,15 +30,19 @@ struct FiniteTargets;
 namespace passes {
 
 /// Replaces `addrspace(1)` loads from constant addresses backed by `overlay` with `ConstantInt`s.
-uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay);
+/// When `trust_const` is true, assumes dynamic target-memory writes and unmarked calls do not modify
+/// `Constant`-marked overlay regions while still failing closed on static-VA overlapping writes.
+uint32_t fold_overlay_constants(llvm::Module& mod, Arch arch, const OverlayMap& overlay, bool trust_const = false);
 
 /// Synthesizes provably-bounded constant-overlay LUT cones (single-load, compositional multi-load,
 /// `ICmp`-rooted S-box consumers, and Myhill-Nerode permuted state-chains over 0..3 inputs) into
 /// direct arithmetic/bitwise/select IR and fuses bit-parallel Boolean trees, multi-digit
 /// carry/borrow ripple chains, slice reductions, and equality chains into wide scalar operations.
 /// When `demand_loads` is non-null, only `addrspace(1)` loads in `*demand_loads` are analyzed.
+/// When `trust_const` is true, assumes dynamic target-memory writes and unmarked calls do not modify
+/// `Constant`-marked overlay regions while still failing closed on static-VA overlapping writes.
 uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay = nullptr, uint32_t max_combos = 65536,
-                   const llvm::DenseSet<const llvm::LoadInst*>* demand_loads = nullptr);
+                   const llvm::DenseSet<const llvm::LoadInst*>* demand_loads = nullptr, bool trust_const = false);
 
 /// Promotes constant-offset RSP/ESP (`karyo_stack`) accesses from `addrspace(1)` to `addrspace(0)`.
 uint32_t promote_stack(llvm::Module& mod, Arch arch);
@@ -160,8 +164,11 @@ bool clone_mem_inst_with_ptr(llvm::Instruction* mem_inst, llvm::Value* new_ptr, 
 struct OverlayFoldPass : llvm::PassInfoMixin<OverlayFoldPass> {
   Arch arch = Arch::X86_64;
   const OverlayMap* overlay = nullptr;
+  bool trust_const = false;
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
-    if (!overlay || passes::fold_overlay_constants(mod, arch, *overlay) == 0) return llvm::PreservedAnalyses::all();
+    if (!overlay || passes::fold_overlay_constants(mod, arch, *overlay, trust_const) == 0) {
+      return llvm::PreservedAnalyses::all();
+    }
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -172,8 +179,11 @@ struct FoldLutsPass : llvm::PassInfoMixin<FoldLutsPass> {
   Arch arch = Arch::X86_64;
   const OverlayMap* overlay = nullptr;
   uint32_t max_combos = 65536;
+  bool trust_const = false;
   llvm::PreservedAnalyses run(llvm::Module& mod, llvm::ModuleAnalysisManager&) {
-    if (passes::fold_luts(mod, arch, overlay, max_combos) == 0) return llvm::PreservedAnalyses::all();
+    if (passes::fold_luts(mod, arch, overlay, max_combos, nullptr, trust_const) == 0) {
+      return llvm::PreservedAnalyses::all();
+    }
     llvm::PreservedAnalyses pa;
     pa.preserveSet<llvm::CFGAnalyses>();
     return pa;
@@ -454,8 +464,21 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
     }
 
     if (base == "overlay_fold") {
-      if (!params.empty()) return false;
-      mpm.addPass(OverlayFoldPass{{}, arch, overlay});
+      OverlayFoldPass pass{{}, arch, overlay};
+      for (const auto& [k, v] : params) {
+        if (k == "trust_const") {
+          if (v == "1") {
+            pass.trust_const = true;
+          } else if (v == "0") {
+            pass.trust_const = false;
+          } else {
+            return false;
+          }
+        } else {
+          return false;
+        }
+      }
+      mpm.addPass(std::move(pass));
       return true;
     }
     if (base == "fold_luts") {
@@ -463,6 +486,14 @@ inline void register_karyo_passes(llvm::PassBuilder& pb, Arch arch, const Overla
       for (const auto& [k, v] : params) {
         if (k == "max_combos") {
           if (v.getAsInteger(10, pass.max_combos) || pass.max_combos == 0) return false;
+        } else if (k == "trust_const") {
+          if (v == "1") {
+            pass.trust_const = true;
+          } else if (v == "0") {
+            pass.trust_const = false;
+          } else {
+            return false;
+          }
         } else {
           return false;
         }

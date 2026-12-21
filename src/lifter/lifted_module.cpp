@@ -242,6 +242,30 @@ std::vector<uint8_t> LiftedModule::to_bitcode() const {
                               reinterpret_cast<const uint8_t*>(buf.data() + buf.size()));
 }
 
+std::unique_ptr<LiftedModule> LiftedModule::clone() const {
+  if (!mod_) {
+    throw std::runtime_error("Cannot clone LiftedModule with null llvm::Module");
+  }
+  llvm::SmallVector<char, 0> buf;
+  llvm::raw_svector_ostream os(buf);
+  llvm::WriteBitcodeToFile(*mod_, os);
+  auto out = std::make_unique<LiftedModule>(arch_, func_name_, entry_va_);
+  auto parsed = llvm::parseBitcodeFile(
+      llvm::MemoryBufferRef(llvm::StringRef(buf.data(), buf.size()), mod_->getModuleIdentifier()), *out->ctx_);
+  if (!parsed) {
+    std::string err = llvm::toString(parsed.takeError());
+    throw std::runtime_error("Failed to clone LLVM module via bitcode round-trip: " + err);
+  }
+  out->mod_ = std::move(*parsed);
+  stamp_default_windows_target(*out->mod_, arch_);
+  out->arch_ = arch_;
+  out->func_name_ = func_name_;
+  out->entry_va_ = entry_va_;
+  out->image_base_ = image_base_;
+  out->image_end_ = image_end_;
+  return out;
+}
+
 std::unique_ptr<LiftedModule> LiftedModule::from_bitcode(const std::vector<uint8_t>& bc, Arch arch, VA entry_va) {
   auto lm = std::make_unique<LiftedModule>(arch, "restored", entry_va);
   auto mem = llvm::MemoryBuffer::getMemBufferCopy(llvm::StringRef(reinterpret_cast<const char*>(bc.data()), bc.size()));

@@ -610,7 +610,7 @@ std::optional<LutTable> analyze_lut_cone(
     uint32_t max_combos, CutMode cut_mode = CutMode::Shallow, bool expand_hi_slices = false,
     bool* out_took_unfolded_load_cut = nullptr, bool* out_took_multivar_cut = nullptr,
     bool* out_took_hi_slice_cut = nullptr,
-    const llvm::DenseMap<const llvm::LoadInst*, LutTable>* unfolded_tables = nullptr) {
+    const llvm::DenseMap<const llvm::LoadInst*, LutTable>* unfolded_tables = nullptr, bool trust_const = false) {
   constexpr unsigned kMaxConeDepth = 48;
   constexpr size_t kMaxConeNodes = 160;
   constexpr unsigned kMaxInnerLoads = 10;
@@ -626,7 +626,9 @@ std::optional<LutTable> analyze_lut_cone(
     if (!root_ty) return std::nullopt;
     out_bits = root_ty->getBitWidth();
     if (out_bits != 8 && out_bits != 16 && out_bits != 32 && out_bits != 64) return std::nullopt;
-    if (target_writes.has_preceding_unknown_write(root_li, /*for_const_overlay=*/true)) return std::nullopt;
+    if (!trust_const && target_writes.has_preceding_unknown_write(root_li, /*for_const_overlay=*/true)) {
+      return std::nullopt;
+    }
   } else if (auto* root_ic = llvm::dyn_cast_or_null<llvm::ICmpInst>(root_inst)) {
     if (!root_ic->getType()->isIntegerTy(1) || !root_ic->getOperand(0)->getType()->isIntegerTy()) {
       return std::nullopt;
@@ -649,7 +651,7 @@ std::optional<LutTable> analyze_lut_cone(
     if (!ity) return false;
     const unsigned bw = ity->getBitWidth();
     if (bw != 8 && bw != 16 && bw != 32 && bw != 64) return false;
-    if (target_writes.has_preceding_unknown_write(li, /*for_const_overlay=*/true)) return false;
+    if (!trust_const && target_writes.has_preceding_unknown_write(li, /*for_const_overlay=*/true)) return false;
     return li == root_inst || dominates_inst(li, root_inst, dt);
   };
 
@@ -1332,7 +1334,7 @@ std::optional<LutTable> analyze_lut_cone(
         fd_opts.dt = &dt;
         fd_opts.may_alias_target_write = [&](VA va, uint64_t sz) {
           touched_overlay = true;
-          return target_writes.may_alias_const_overlay(root_inst, va, sz);
+          return target_writes.may_alias_const_overlay(root_inst, va, sz, trust_const);
         };
         const FiniteTargets ft = collect_finite_targets(v, fd_opts);
         bool valid = ft.is_proven() && !ft.values.empty() && ft.values.size() <= 16;
@@ -2215,7 +2217,7 @@ uint32_t fold_const_known_bit_users(llvm::LoadInst* li, BitOriginTracker& tracke
 }  // namespace
 
 uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint32_t max_combos,
-                   const llvm::DenseSet<const llvm::LoadInst*>* demand_loads) {
+                   const llvm::DenseSet<const llvm::LoadInst*>* demand_loads, bool trust_const) {
   using namespace fold_luts_detail;
   if (!mod.getDataLayout().isLittleEndian() || max_combos == 0) return 0;
   const llvm::DataLayout& dl = mod.getDataLayout();
@@ -2304,7 +2306,7 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
             if (!ity) continue;
             const unsigned bw = ity->getBitWidth();
             if (bw != 8 && bw != 16 && bw != 32 && bw != 64) continue;
-            if (target_writes.has_preceding_unknown_write(li, /*for_const_overlay=*/true)) continue;
+            if (!trust_const && target_writes.has_preceding_unknown_write(li, /*for_const_overlay=*/true)) continue;
             load_vhs.push_back(li);
             live_loads.insert(li);
           }
@@ -2449,7 +2451,7 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
           auto tbl = analyze_lut_cone(root, arch, *overlay, target_writes, const_overlay_writes, dl, dt, tracker,
                                       frozen_cache, finite_target_cache, rewrite_epoch, max_combos, CutMode::Shallow,
                                       /*expand_hi_slices=*/false, &took_unfolded_load_cut, &took_multivar_cut,
-                                      &took_hi_slice_cut, &unfolded_tables);
+                                      &took_hi_slice_cut, &unfolded_tables, trust_const);
           if (tbl) {
             if (llvm::Value* rep = synthesize_lut(*tbl, B, dt, frozen_cache, dem_mask)) {
               return rep;
@@ -2459,7 +2461,7 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
             auto mid_tbl = analyze_lut_cone(root, arch, *overlay, target_writes, const_overlay_writes, dl, dt, tracker,
                                             frozen_cache, finite_target_cache, rewrite_epoch, max_combos,
                                             CutMode::ThroughUnfoldedLoads, /*expand_hi_slices=*/false, nullptr,
-                                            &took_multivar_cut, &took_hi_slice_cut, &unfolded_tables);
+                                            &took_multivar_cut, &took_hi_slice_cut, &unfolded_tables, trust_const);
             if (mid_tbl) {
               if (llvm::Value* rep = synthesize_lut(*mid_tbl, B, dt, frozen_cache, dem_mask)) {
                 return rep;
@@ -2468,10 +2470,10 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
             }
           }
           if (took_multivar_cut) {
-            auto deep_tbl =
-                analyze_lut_cone(root, arch, *overlay, target_writes, const_overlay_writes, dl, dt, tracker,
-                                 frozen_cache, finite_target_cache, rewrite_epoch, max_combos, CutMode::Deep,
-                                 /*expand_hi_slices=*/false, nullptr, nullptr, &took_hi_slice_cut, &unfolded_tables);
+            auto deep_tbl = analyze_lut_cone(root, arch, *overlay, target_writes, const_overlay_writes, dl, dt, tracker,
+                                             frozen_cache, finite_target_cache, rewrite_epoch, max_combos,
+                                             CutMode::Deep, /*expand_hi_slices=*/false, nullptr, nullptr,
+                                             &took_hi_slice_cut, &unfolded_tables, trust_const);
             if (deep_tbl) {
               if (llvm::Value* rep = synthesize_lut(*deep_tbl, B, dt, frozen_cache, dem_mask)) {
                 return rep;
@@ -2480,9 +2482,10 @@ uint32_t fold_luts(llvm::Module& mod, Arch arch, const OverlayMap* overlay, uint
             }
           }
           if (!tbl && took_hi_slice_cut) {
-            auto hi_tbl = analyze_lut_cone(root, arch, *overlay, target_writes, const_overlay_writes, dl, dt, tracker,
-                                           frozen_cache, finite_target_cache, rewrite_epoch, max_combos, CutMode::Deep,
-                                           /*expand_hi_slices=*/true, nullptr, nullptr, nullptr, &unfolded_tables);
+            auto hi_tbl =
+                analyze_lut_cone(root, arch, *overlay, target_writes, const_overlay_writes, dl, dt, tracker,
+                                 frozen_cache, finite_target_cache, rewrite_epoch, max_combos, CutMode::Deep,
+                                 /*expand_hi_slices=*/true, nullptr, nullptr, nullptr, &unfolded_tables, trust_const);
             if (hi_tbl) {
               if (llvm::Value* rep = synthesize_lut(*hi_tbl, B, dt, frozen_cache, dem_mask)) {
                 return rep;

@@ -128,14 +128,15 @@ class LiftedModule {
 
   std::string to_ir_string() const;
   std::vector<uint8_t> to_bitcode() const;
+  std::unique_ptr<LiftedModule> clone() const;
   static std::unique_ptr<LiftedModule> from_bitcode(const std::vector<uint8_t>& bc, Arch arch, VA entry_va = 0);
   static std::unique_ptr<LiftedModule> from_ir(const std::string& ir_text, Arch arch, VA entry_va = 0);
 
   /// Runs an LLVM New PassManager pipeline string (e.g. "mem2reg,instcombine,gvn,dce" or "default<O2>").
   /// Also recognizes the 24 Karyo helper passes registered in `include/karyo/llvm_passes.hpp`
   /// (with optional `<key=val;...>` parameters on supported passes):
-  ///   "overlay_fold", "fold_luts<max_combos=N>", "stack_promote", "partial_reg_cleanup",
-  ///   "path_specialize<max_hops=N;max_iters=N>", "mba_simplify", "branch_cond_prop",
+  ///   "overlay_fold<trust_const=0|1>", "fold_luts<max_combos=N;trust_const=0|1>", "stack_promote",
+  ///   "partial_reg_cleanup", "path_specialize<max_hops=N;max_iters=N>", "mba_simplify", "branch_cond_prop",
   ///   "finite_set_prop", "flag_compare_fold",
   ///   "cobra_mba<verify_smt=0|1;max_vars=N;min_ast_size=N;total_timeout_ms=N;max_exprs=N>",
   ///   "smt_opaque_pred<timeout_ms=N>", "smt_branch_cmp<timeout_ms=N>", "smt_indirect_br<max_targets=N;timeout_ms=N>",

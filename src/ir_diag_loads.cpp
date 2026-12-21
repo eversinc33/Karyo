@@ -732,9 +732,9 @@ ResidualLoadReport diagnose_residual_loads(const llvm::Module& mod, Arch arch, c
               }
             }
             if (!cw_blockers.empty()) {
-              ex.detail = "constant overlay VA " + format_hex(va) + " overlaps preceding constant-address store";
+              ex.detail = "constant overlay VA " + format_hex(va) + " overlaps preceding constant-address write";
               record("aliased_by_const_write",
-                     "A preceding constant-address store overlaps this load; verify write ordering or mark the region "
+                     "A preceding constant-address write overlaps this load; verify write ordering or mark the region "
                      "Mutable.",
                      cw_blockers, ex);
             } else {

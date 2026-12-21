@@ -1721,6 +1721,7 @@ NB_MODULE(_karyo_native, m) {
           nb::arg("orig"), nb::arg("ir_text"))
       .def("ir_string", [](const karyo::LiftedModule& mod) { return py_str_lossy(mod.to_ir_string()); })
       .def("bitcode", [](const karyo::LiftedModule& mod) { return to_py_bytes(mod.to_bitcode()); })
+      .def("clone", [](const karyo::LiftedModule& m) { return std::shared_ptr<karyo::LiftedModule>(m.clone()); })
       .def("image_bounds",
            [](const karyo::LiftedModule& mod) { return std::make_pair(mod.image_base(), mod.image_end()); })
       .def("external_call_targets", &karyo::LiftedModule::external_call_targets)
@@ -1801,16 +1802,16 @@ NB_MODULE(_karyo_native, m) {
       .def("split_overlapping_allocas", &karyo::LiftedModule::split_overlapping_allocas)
       .def(
           "fold_overlay",
-          [](karyo::LiftedModule& mod, const karyo::OverlayMap& ov) {
-            return karyo::passes::fold_overlay_constants(mod.module(), mod.arch(), ov);
+          [](karyo::LiftedModule& mod, const karyo::OverlayMap& ov, bool trust_const) {
+            return karyo::passes::fold_overlay_constants(mod.module(), mod.arch(), ov, trust_const);
           },
-          nb::arg("overlay"))
+          nb::arg("overlay"), nb::arg("trust_const") = false)
       .def(
           "fold_luts",
-          [](karyo::LiftedModule& mod, const karyo::OverlayMap* ov, uint32_t max_combos) {
-            return karyo::passes::fold_luts(mod.module(), mod.arch(), ov, max_combos);
+          [](karyo::LiftedModule& mod, const karyo::OverlayMap* ov, uint32_t max_combos, bool trust_const) {
+            return karyo::passes::fold_luts(mod.module(), mod.arch(), ov, max_combos, nullptr, trust_const);
           },
-          nb::arg("overlay").none() = nullptr, nb::arg("max_combos") = 65536)
+          nb::arg("overlay").none() = nullptr, nb::arg("max_combos") = 65536, nb::arg("trust_const") = false)
       .def("promote_stack",
            [](karyo::LiftedModule& mod) { return karyo::passes::promote_stack(mod.module(), mod.arch()); })
       .def("cleanup_partial_regs",
