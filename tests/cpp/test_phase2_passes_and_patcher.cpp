@@ -12984,3 +12984,110 @@ entry:
     EXPECT_NE(lm->to_ir_string().find("%v = load i32, ptr %p16"), std::string::npos);
   }
 }
+
+TEST(Phase2PassesTest, X86CpuidAndRdtscInaccessibleMemAttrsPreserveStackForwardingAndPreventCse) {
+  std::string err;
+
+  // 1. Intrinsic builders must attach memory(inaccessiblemem: readwrite) nounwind willreturn.
+  {
+    karyo::LiftedModule lm(karyo::Arch::X86_64, "timing_decl_test", 0x140001000ULL);
+    auto* cpuid_fn = llvm::cast<llvm::Function>(karyo::intrinsics::get_or_insert_x86_cpuid(lm.module()).getCallee());
+    auto* rdtsc_fn = llvm::cast<llvm::Function>(karyo::intrinsics::get_or_insert_x86_rdtsc(lm.module()).getCallee());
+    auto* rdtscp_fn = llvm::cast<llvm::Function>(karyo::intrinsics::get_or_insert_x86_rdtscp(lm.module()).getCallee());
+    for (llvm::Function* fn : {cpuid_fn, rdtsc_fn, rdtscp_fn}) {
+      EXPECT_TRUE(fn->onlyAccessesInaccessibleMemory()) << fn->getName().str();
+      EXPECT_EQ(fn->getMemoryEffects(), llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef))
+          << fn->getName().str();
+      EXPECT_FALSE(fn->onlyReadsMemory()) << fn->getName().str();
+      EXPECT_TRUE(fn->doesNotThrow()) << fn->getName().str();
+      EXPECT_TRUE(fn->willReturn()) << fn->getName().str();
+    }
+    EXPECT_TRUE(lm.verify(&err)) << err;
+  }
+
+  // 2. forward_alloca_loads, dead_alloca_stores, and LLVM gvn/dse/dce/adce must forward escaped
+  //    %karyo_cstack slots across cpuid/rdtsc/rdtscp WITHOUT CSEing or silently deleting them.
+  {
+    const std::string ir = R"(
+declare { i32, i32, i32, i32 } @karyo.x86.cpuid(i32, i32) #0
+declare i64 @karyo.x86.rdtsc() #0
+declare { i32, i32, i32 } @karyo.x86.rdtscp() #0
+
+define i64 @stack_across_cpuid_and_rdtsc(ptr addrspace(1) %sink) {
+entry:
+  %karyo_cstack = alloca [64 x i8], align 16
+  %base = ptrtoint ptr %karyo_cstack to i64
+  store i64 %base, ptr addrspace(1) %sink, align 1
+  %slot = getelementptr i8, ptr %karyo_cstack, i64 16
+  store i64 111, ptr %slot, align 1
+  %c1 = call { i32, i32, i32, i32 } @karyo.x86.cpuid(i32 1, i32 0)
+  %t1 = call i64 @karyo.x86.rdtsc()
+  %p1 = call { i32, i32, i32 } @karyo.x86.rdtscp()
+  store i64 222, ptr %slot, align 1
+  %c2 = call { i32, i32, i32, i32 } @karyo.x86.cpuid(i32 1, i32 0)
+  %t2 = call i64 @karyo.x86.rdtsc()
+  %v = load i64, ptr %slot, align 1
+  %e1 = extractvalue { i32, i32, i32, i32 } %c1, 0
+  %e2 = extractvalue { i32, i32, i32, i32 } %c2, 0
+  %z1 = zext i32 %e1 to i64
+  %z2 = zext i32 %e2 to i64
+  %dt = sub i64 %t2, %t1
+  %s1 = add i64 %v, %dt
+  %s2 = add i64 %s1, %z1
+  %s3 = add i64 %s2, %z2
+  ret i64 %s3
+}
+
+attributes #0 = { nounwind willreturn memory(inaccessiblemem: readwrite) }
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 1u) << lm->to_ir_string();
+    EXPECT_GE(karyo::passes::eliminate_dead_alloca_stores(lm->module()), 1u) << lm->to_ir_string();
+    lm->run_passes("function(gvn,dse,dce,adce)");
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("load i64, ptr"), std::string::npos) << out;
+    EXPECT_EQ(out.find("store i64 111"), std::string::npos) << out;
+    // Distinct rdtsc, rdtscp, and cpuid calls must NOT be CSEd or silently deleted by GVN/DCE/ADCE.
+    size_t rdtsc_cnt = 0;
+    for (size_t pos = 0; (pos = out.find("call i64 @karyo.x86.rdtsc()", pos)) != std::string::npos; pos += 1) {
+      ++rdtsc_cnt;
+    }
+    size_t cpuid_cnt = 0;
+    for (size_t pos = 0; (pos = out.find("call { i32, i32, i32, i32 } @karyo.x86.cpuid(", pos)) != std::string::npos;
+         pos += 1) {
+      ++cpuid_cnt;
+    }
+    EXPECT_EQ(rdtsc_cnt, 2u) << out;
+    EXPECT_EQ(cpuid_cnt, 2u) << out;
+    EXPECT_NE(out.find("call { i32, i32, i32 } @karyo.x86.rdtscp()"), std::string::npos) << out;
+  }
+
+  // 3. Real x86-64 lifting of `cpuid; rdtsc; rdtscp; ret` emits the inaccessiblemem attribute.
+  {
+    const std::vector<uint8_t> code = {
+        0x0F, 0xA2,        // cpuid
+        0x0F, 0x31,        // rdtsc
+        0x0F, 0x01, 0xF9,  // rdtscp
+        0xC3,              // ret
+    };
+    auto img = karyo::PEImage::from_raw_code(karyo::Arch::X86_64, 0x140000000ULL, 0x140001000ULL, code);
+    karyo::Disassembler dis(karyo::Arch::X86_64);
+    karyo::CFG cfg = dis.build_cfg(img->base_overlay(), 0x140001000ULL);
+    karyo::LLVMLifter lifter(karyo::Arch::X86_64);
+    karyo::LiftOptions opts;
+    opts.opt_pipeline = "";
+    auto lm = lifter.lift_cfg(cfg, img->base_overlay(), "lifted_timing", opts);
+    ASSERT_NE(lm, nullptr);
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    for (const char* name : {"karyo.x86.cpuid", "karyo.x86.rdtsc", "karyo.x86.rdtscp"}) {
+      auto* fn = lm->module().getFunction(name);
+      ASSERT_NE(fn, nullptr) << name;
+      EXPECT_TRUE(fn->onlyAccessesInaccessibleMemory()) << name;
+      EXPECT_EQ(fn->getMemoryEffects(), llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef)) << name;
+      EXPECT_TRUE(fn->doesNotThrow()) << name;
+      EXPECT_TRUE(fn->willReturn()) << name;
+    }
+  }
+}

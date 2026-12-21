@@ -2527,7 +2527,7 @@ class ExplorerSession {
                  cal->getName() == intrinsics::kSymKeepArena || cal->getName() == intrinsics::kSymKeepCloneArena)) {
               continue;
             }
-            if (cb->doesNotAccessMemory() || cb->onlyReadsMemory()) {
+            if (cb->doesNotAccessMemory() || cb->onlyReadsMemory() || cb->onlyAccessesInaccessibleMemory()) {
               continue;
             }
             if (cstack_escaped) {

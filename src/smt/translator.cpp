@@ -1055,7 +1055,7 @@ SymFunctionResult SmtTranslator::translate(const llvm::Function& F, uint32_t max
               } else {
                 mark_unsound("Impure external call: " + cname.str());
               }
-              if (!callee->doesNotAccessMemory() && !callee->onlyReadsMemory()) {
+              if (!call->doesNotAccessMemory() && !call->onlyReadsMemory() && !call->onlyAccessesInaccessibleMemory()) {
                 st.ram_mem = ctx_.byte_array_const("ram_postcall_" + std::to_string(next_undef_id_++), ptr_bits_);
                 st.local_mem = ctx_.byte_array_const("local_postcall_" + std::to_string(next_undef_id_++), ptr_bits_);
               }

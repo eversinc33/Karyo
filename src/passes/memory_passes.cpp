@@ -1915,7 +1915,7 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
               invalidate_alloca_range(cb->getArgOperand(0), cb->getArgOperand(1));
               continue;
             }
-            if (!cb->doesNotAccessMemory() && !cb->onlyReadsMemory()) {
+            if (!cb->doesNotAccessMemory() && !cb->onlyReadsMemory() && !cb->onlyAccessesInaccessibleMemory()) {
               for (llvm::AllocaInst* eai : currently_escaped)
                 state[eai].clear();
             }
@@ -2787,7 +2787,7 @@ uint32_t eliminate_dead_alloca_stores(llvm::Module& mod) {
           llvm::Function* cal_f = cb->getCalledFunction();
           if (cal_f && cal_f->getName() == intrinsics::kClobberRange && cb->arg_size() >= 2) {
             mark_ptr_read_barrier(cb->getArgOperand(0), cb->getArgOperand(1), idx);
-          } else if (cb->mayReadFromMemory()) {
+          } else if (cb->mayReadFromMemory() && !cb->onlyAccessesInaccessibleMemory()) {
             for (const llvm::Use& arg : cb->args()) {
               if (auto* uai = tctx.find_underlying(arg.get())) {
                 state[uai].mark_all_live();

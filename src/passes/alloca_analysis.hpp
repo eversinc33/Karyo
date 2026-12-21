@@ -812,7 +812,9 @@ inline std::unordered_set<llvm::Instruction*> collect_address_bits_exposed_point
   for (llvm::BasicBlock& bb : *ai->getFunction()) {
     for (llvm::Instruction& inst : bb) {
       if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-        if (llvm::isa<llvm::MemSetInst>(cb) || cb->doesNotAccessMemory()) continue;
+        if (llvm::isa<llvm::MemSetInst>(cb) || cb->doesNotAccessMemory() || cb->onlyAccessesInaccessibleMemory()) {
+          continue;
+        }
         if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb)) {
           const auto id = ii->getIntrinsicID();
           if (id == llvm::Intrinsic::lifetime_start || id == llvm::Intrinsic::lifetime_end) continue;
