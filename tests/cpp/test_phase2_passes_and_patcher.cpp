@@ -12330,3 +12330,657 @@ dead2:
     ASSERT_TRUE(lm->verify(&err)) << err;
   }
 }
+
+TEST(Phase2PassesAndPatcher, DynamicGepConstantRangeIntervalClobbering) {
+  std::string err;
+
+  // 1. Positive: dynamic GEP with >16 targets ([0, 64)) clobbers [0, 68) while preserving
+  //    unrelated offset 128 in forward_alloca_loads, eliminate_dead_alloca_stores, and scalarize_allocas.
+  {
+    const std::string ir_fwd = R"(
+define i64 @dyn_gep_range_fwd(i64 %raw, i32 %v) {
+entry:
+  %buf = alloca [256 x i8], align 16
+  %p0 = getelementptr i8, ptr %buf, i64 4
+  %p128 = getelementptr i8, ptr %buf, i64 128
+  store i32 111, ptr %p0
+  store i32 222, ptr %p128
+  %idx = and i64 %raw, 63
+  %pdyn = getelementptr i8, ptr %buf, i64 %idx
+  store i32 %v, ptr %pdyn
+  %l0 = load i32, ptr %p0
+  %l128 = load i32, ptr %p128
+  %s = add i32 %l0, %l128
+  %r = zext i32 %s to i64
+  ret i64 %r
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_fwd, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 1u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("%l0 = load i32, ptr %p0"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%l128 = load i32, ptr %p128"), std::string::npos) << out;
+    EXPECT_NE(out.find("222"), std::string::npos) << out;
+  }
+
+  {
+    const std::string ir_dse = R"(
+define i32 @dyn_gep_range_dse(i64 %raw) {
+entry:
+  %buf = alloca [256 x i8], align 16
+  %p128 = getelementptr i8, ptr %buf, i64 128
+  store i32 111, ptr %p128
+  %idx = and i64 %raw, 63
+  %pdyn = getelementptr i8, ptr %buf, i64 %idx
+  %ldyn = load i32, ptr %pdyn
+  store i32 222, ptr %p128
+  %l128 = load i32, ptr %p128
+  %s = add i32 %ldyn, %l128
+  ret i32 %s
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_dse, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::eliminate_dead_alloca_stores(lm->module()), 1u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_EQ(lm->to_ir_string().find("store i32 111"), std::string::npos) << lm->to_ir_string();
+  }
+
+  {
+    const std::string ir_scal = R"(
+define i32 @dyn_gep_range_scalarize(i64 %raw, i32 %v) {
+entry:
+  %buf = alloca [256 x i8], align 16
+  %p128 = getelementptr i8, ptr %buf, i64 128
+  store i32 %v, ptr %p128
+  %idx = and i64 %raw, 63
+  %pdyn = getelementptr i8, ptr %buf, i64 %idx
+  store i32 7, ptr %pdyn
+  %l128 = load i32, ptr %p128
+  ret i32 %l128
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_scal, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GE(karyo::passes::scalarize_allocas(lm->module(), 128), 1u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("alloca i32"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 1b. Negative: `scalarize_allocas` MUST refuse to split when a dynamic GEP has negative
+  //     (`raw_smin < 0`) or past-end (`hi_excl > alloc_bytes`) offsets.
+  {
+    const std::string ir_scal_neg = R"(
+define i32 @dyn_gep_scalarize_oob_neg(i64 %raw, i32 %v) {
+entry:
+  %buf = alloca [256 x i8], align 16
+  %p128 = getelementptr i8, ptr %buf, i64 128
+  store i32 %v, ptr %p128
+  %m = and i64 %raw, 63
+  %idx = add i64 %m, -16
+  %pdyn = getelementptr i8, ptr %buf, i64 %idx
+  store i32 7, ptr %pdyn
+  %l128 = load i32, ptr %p128
+  ret i32 %l128
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_scal_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  {
+    const std::string ir_scal_past = R"(
+define i32 @dyn_gep_scalarize_oob_past_end(i64 %raw, i32 %v) {
+entry:
+  %buf = alloca [256 x i8], align 16
+  %p16 = getelementptr i8, ptr %buf, i64 16
+  store i32 %v, ptr %p16
+  %m = and i64 %raw, 63
+  %idx = add i64 %m, 200
+  %pdyn = getelementptr i8, ptr %buf, i64 %idx
+  store i32 7, ptr %pdyn
+  %l16 = load i32, ptr %p16
+  ret i32 %l16
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_scal_past, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::scalarize_allocas(lm->module(), 128), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+
+  // 2. Narrow signed GEP index `i8 [128, 255]` (`[-128, -1]`) off `%buf + 160` MUST clobber `%buf[32]`.
+  {
+    const std::string ir_neg_i8 = R"(
+define i32 @narrow_signed_i8_gep(i8 %raw, i32 %v) {
+entry:
+  %buf = alloca [256 x i8], align 16
+  %p32 = getelementptr i8, ptr %buf, i64 32
+  %p200 = getelementptr i8, ptr %buf, i64 200
+  store i32 111, ptr %p32
+  store i32 222, ptr %p200
+  %base = getelementptr i8, ptr %buf, i64 160
+  %neg_i8 = or i8 %raw, -128
+  %pdyn = getelementptr i8, ptr %base, i8 %neg_i8
+  store i32 %v, ptr %pdyn
+  %l32 = load i32, ptr %p32
+  %l200 = load i32, ptr %p200
+  %r = add i32 %l32, %l200
+  ret i32 %r
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_neg_i8, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 1u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("%l32 = load i32, ptr %p32"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%l200 = load i32, ptr %p200"), std::string::npos) << out;
+  }
+
+  // 3. 32-bit `Arch::X86`: `gep i32, %buf, %idx` with `%idx` in `[0x40000001, 0x40000015]`
+  //    wraps mod 2^32 to `[4, 84]` and MUST clobber `%buf[4]`.
+  {
+    const std::string ir_wrap32 = R"(
+define i32 @x86_32_gep_wrap(i32 %raw, i32 %v) {
+entry:
+  %buf = alloca [256 x i8], align 16
+  %p4 = getelementptr i8, ptr %buf, i32 4
+  store i32 777, ptr %p4
+  %m = urem i32 %raw, 21
+  %idx = add i32 %m, 1073741825
+  %pdyn = getelementptr i32, ptr %buf, i32 %idx
+  store i32 %v, ptr %pdyn
+  %l4 = load i32, ptr %p4
+  ret i32 %l4
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_wrap32, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("%l4 = load i32, ptr %p4"), std::string::npos);
+  }
+
+  // 4. Negative offset straddling byte 0 (`[-4, -1]` with 8-byte store) MUST clobber `%buf[0..5]`,
+  //    while strictly negative `[-16, -9]` with 8-byte store preserves `%buf[0]`.
+  {
+    const std::string ir_straddle = R"(
+define i32 @neg_offset_straddle_zero(i64 %raw, i64 %v) {
+entry:
+  %buf = alloca [64 x i8], align 16
+  %p0 = getelementptr i8, ptr %buf, i64 0
+  %p4 = getelementptr i8, ptr %buf, i64 4
+  %p16 = getelementptr i8, ptr %buf, i64 16
+  store i32 11, ptr %p0
+  store i32 22, ptr %p4
+  store i32 33, ptr %p16
+  %neg = or i64 %raw, -4
+  %pdyn = getelementptr i8, ptr %buf, i64 %neg
+  store i64 %v, ptr %pdyn
+  %l0 = load i32, ptr %p0
+  %l4 = load i32, ptr %p4
+  %l16 = load i32, ptr %p16
+  %s1 = add i32 %l0, %l4
+  %s2 = add i32 %s1, %l16
+  ret i32 %s2
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_straddle, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 1u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("%l0 = load i32, ptr %p0"), std::string::npos) << out;
+    EXPECT_NE(out.find("%l4 = load i32, ptr %p4"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%l16 = load i32, ptr %p16"), std::string::npos) << out;
+  }
+
+  {
+    const std::string ir_strict_neg = R"(
+define i32 @strictly_neg_offset_preserves_zero(i64 %raw, i64 %v) {
+entry:
+  %buf = alloca [64 x i8], align 16
+  store i32 42, ptr %buf
+  %m = and i64 %raw, 7
+  %neg = add i64 %m, -16
+  %pdyn = getelementptr i8, ptr %buf, i64 %neg
+  store i64 %v, ptr %pdyn
+  %l0 = load i32, ptr %buf
+  ret i32 %l0
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_strict_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 1u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("ret i32 42"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 5. Huge range `[0, 0x3FFFFFFF]` completes instantaneously via O(log N) interval erase.
+  {
+    const std::string ir_huge = R"(
+define i32 @huge_range_fast(i64 %raw, i32 %v) {
+entry:
+  %buf = alloca [64 x i8], align 16
+  store i32 99, ptr %buf
+  %idx = and i64 %raw, 1073741823
+  %pdyn = getelementptr i8, ptr %buf, i64 %idx
+  store i32 %v, ptr %pdyn
+  %l0 = load i32, ptr %buf
+  ret i32 %l0
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_huge, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+  }
+}
+
+TEST(Phase2PassesAndPatcher, PureAllocaNullCheckExemption) {
+  std::string err;
+
+  // 1. Positive: pure null checks (`icmp ne (ptrtoint %ai), 0` and `icmp eq (gep %ai, 8), null`)
+  //    do NOT mark `%ai` as escaped or bits-exposed, enabling forwarding + DSE across calls &
+  //    `inttoptr(%arg)` stores, while `eliminate_dead_allocas` keeps `%ai` alive.
+  {
+    const std::string ir_ok = R"(
+declare void @ext_side_effect()
+define i32 @pure_null_checks(i64 %arg) {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %pti = ptrtoint ptr %buf to i64
+  %c1 = icmp ne i64 %pti, 0
+  %p8 = getelementptr i8, ptr %buf, i64 8
+  %c2 = icmp eq ptr %p8, null
+  store i32 100, ptr %buf
+  store i32 1234, ptr %buf
+  %ap = inttoptr i64 %arg to ptr addrspace(1)
+  store i32 999, ptr addrspace(1) %ap
+  call void @ext_side_effect()
+  %v = load i32, ptr %buf
+  %b1 = zext i1 %c1 to i32
+  %b2 = zext i1 %c2 to i32
+  %s1 = add i32 %v, %b1
+  %s2 = add i32 %s1, %b2
+  ret i32 %s2
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_ok, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 1u) << lm->to_ir_string();
+    EXPECT_EQ(karyo::passes::eliminate_dead_alloca_stores(lm->module()), 2u) << lm->to_ir_string();
+    EXPECT_EQ(karyo::passes::eliminate_dead_allocas(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("alloca [32 x i8]"), std::string::npos) << out;
+    EXPECT_EQ(out.find("%v = load i32"), std::string::npos) << out;
+  }
+
+  // 2. Adversarial bit-leaking / out-of-bounds / null_pointer_is_valid cases MUST all fail closed
+  //    (still expose address bits and prevent forwarding across `inttoptr(%guess)` store).
+  const std::vector<std::pair<std::string, std::string>> adversarial_cases = {
+      {"sub_guess", R"(
+define i32 @exploit_sub(i64 %guess) {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %pti = ptrtoint ptr %buf to i64
+  %d = sub i64 %pti, %guess
+  %c = icmp eq i64 %d, 0
+  store i32 42, ptr %buf
+  br i1 %c, label %hit, label %miss
+hit:
+  %gp = inttoptr i64 %guess to ptr addrspace(1)
+  store i32 99, ptr addrspace(1) %gp
+  %v = load i32, ptr %buf
+  ret i32 %v
+miss:
+  ret i32 0
+}
+)"},
+      {"trunc_i8", R"(
+define i32 @exploit_trunc(i64 %guess) {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %pti = ptrtoint ptr %buf to i64
+  %t = trunc i64 %pti to i8
+  %c = icmp eq i8 %t, 0
+  store i32 42, ptr %buf
+  br i1 %c, label %hit, label %miss
+hit:
+  %gp = inttoptr i64 %guess to ptr addrspace(1)
+  store i32 99, ptr addrspace(1) %gp
+  %v = load i32, ptr %buf
+  ret i32 %v
+miss:
+  ret i32 0
+}
+)"},
+      {"gep_neg_guess", R"(
+define i32 @exploit_gep_guess(i64 %guess) {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %neg = sub i64 0, %guess
+  %g = getelementptr i8, ptr %buf, i64 %neg
+  %c = icmp eq ptr %g, null
+  store i32 42, ptr %buf
+  br i1 %c, label %hit, label %miss
+hit:
+  %gp = inttoptr i64 %guess to ptr addrspace(1)
+  store i32 99, ptr addrspace(1) %gp
+  %v = load i32, ptr %buf
+  ret i32 %v
+miss:
+  ret i32 0
+}
+)"},
+      {"gep_oob_neg_const", R"(
+define i32 @exploit_gep_neg_const(i64 %guess) {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %g = getelementptr i8, ptr %buf, i64 -4096
+  %c = icmp eq ptr %g, null
+  store i32 42, ptr %buf
+  br i1 %c, label %hit, label %miss
+hit:
+  %gp = inttoptr i64 %guess to ptr addrspace(1)
+  store i32 99, ptr addrspace(1) %gp
+  %v = load i32, ptr %buf
+  ret i32 %v
+miss:
+  ret i32 0
+}
+)"},
+      {"gep_one_past_end", R"(
+define i32 @exploit_gep_end(i64 %guess) {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %g = getelementptr i8, ptr %buf, i64 32
+  %c = icmp eq ptr %g, null
+  store i32 42, ptr %buf
+  br i1 %c, label %hit, label %miss
+hit:
+  %gp = inttoptr i64 %guess to ptr addrspace(1)
+  store i32 99, ptr addrspace(1) %gp
+  %v = load i32, ptr %buf
+  ret i32 %v
+miss:
+  ret i32 0
+}
+)"},
+      {"null_pointer_is_valid", R"(
+define i32 @exploit_null_valid(i64 %guess) #0 {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %c = icmp eq ptr %buf, null
+  store i32 42, ptr %buf
+  br i1 %c, label %hit, label %miss
+hit:
+  %gp = inttoptr i64 %guess to ptr addrspace(1)
+  store i32 99, ptr addrspace(1) %gp
+  %v = load i32, ptr %buf
+  ret i32 %v
+miss:
+  ret i32 0
+}
+attributes #0 = { null_pointer_is_valid }
+)"},
+  };
+
+  for (const auto& [name, ir] : adversarial_cases) {
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr) << name;
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 0u) << name << ":\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << name << ": " << err;
+  }
+}
+
+TEST(Phase2PassesAndPatcher, FlowSensitiveMemEscapesAndPreEscapeLoadProvenance) {
+  std::string err;
+
+  // 1. Positive: `%buf` has only a local `ptrtoint` + `inttoptr` escape (no external store/call,
+  //    no bit exposure). Inside a loop, storing/loading through `inttoptr(load(%arg_buf))`
+  //    preserves unrelated `%buf` slots across loop backedges and allows DSE.
+  {
+    const std::string ir_loop = R"(
+define i32 @pre_mem_escape_loop(ptr addrspace(1) %arg_buf, i32 %n) {
+entry:
+  %buf = alloca [64 x i8], align 16
+  %pti = ptrtoint ptr %buf to i64
+  %p0 = inttoptr i64 %pti to ptr
+  %p16 = getelementptr i8, ptr %buf, i64 16
+  store i32 111, ptr %p16
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inc, %loop ]
+  %addr = load i64, ptr addrspace(1) %arg_buf
+  %dst = inttoptr i64 %addr to ptr addrspace(1)
+  store i32 %i, ptr addrspace(1) %dst
+  %inc = add i32 %i, 1
+  %cond = icmp slt i32 %inc, %n
+  br i1 %cond, label %loop, label %exit
+exit:
+  %v = load i32, ptr %p16
+  %q = load i32, ptr %p0
+  %r = add i32 %v, %q
+  ret i32 %r
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_loop, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 1u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("%v = load i32, ptr %p16"), std::string::npos) << out;
+    EXPECT_NE(out.find("111"), std::string::npos) << out;
+  }
+
+  {
+    const std::string ir_dse = R"(
+define i32 @pre_mem_escape_dse(ptr addrspace(1) %arg_buf) {
+entry:
+  %buf = alloca [64 x i8], align 16
+  %pti = ptrtoint ptr %buf to i64
+  %p0 = inttoptr i64 %pti to ptr
+  %p16 = getelementptr i8, ptr %buf, i64 16
+  store i32 111, ptr %p16
+  %addr = load i64, ptr addrspace(1) %arg_buf
+  %src = inttoptr i64 %addr to ptr addrspace(1)
+  %ext = load i32, ptr addrspace(1) %src
+  store i32 222, ptr %p16
+  %v = load i32, ptr %p16
+  %q = load i32, ptr %p0
+  %s1 = add i32 %v, %ext
+  %s2 = add i32 %s1, %q
+  ret i32 %s2
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_dse, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::eliminate_dead_alloca_stores(lm->module()), 1u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_EQ(lm->to_ir_string().find("store i32 111"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 2. Regression for latent self-spill reload bug (`@bypass_escape_tracking`):
+  //    self-store `%pti` into `%buf`, reload via `%p0 = inttoptr %pti`, spill to `%ext_mem`,
+  //    reload from `%ext_mem`, write `(%f + 16)` MUST clobber `%buf[16]`.
+  {
+    const std::string ir_bypass = R"(
+define i32 @bypass_escape_tracking(ptr addrspace(1) %ext_mem) {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %p16 = getelementptr i8, ptr %buf, i64 16
+  store i32 42, ptr %p16
+  %pti = ptrtoint ptr %buf to i64
+  store i64 %pti, ptr %buf
+  %p0 = inttoptr i64 %pti to ptr
+  %r = load i64, ptr %p0
+  store i64 %r, ptr addrspace(1) %ext_mem
+  %f = load i64, ptr addrspace(1) %ext_mem
+  %f16 = add i64 %f, 16
+  %p1 = inttoptr i64 %f16 to ptr addrspace(1)
+  store i32 99, ptr addrspace(1) %p1
+  %v = load i32, ptr %p16
+  ret i32 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_bypass, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("%v = load i32, ptr %p16"), std::string::npos);
+  }
+
+  // 3. Loop backedge: external spill `store %pti, %ext_mem` at bottom of loop MUST mark `%buf`
+  //    as `mem_escaped` on loop entry so top-of-loop `load %ext_mem` + `store 99, inttoptr(%x)`
+  //    clobbers `%buf`.
+  {
+    const std::string ir_loop_esc = R"(
+define i32 @loop_backedge_mem_escape(ptr addrspace(1) %ext_mem, i32 %n) {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %pti = ptrtoint ptr %buf to i64
+  %p0 = inttoptr i64 %pti to ptr
+  %p16 = getelementptr i8, ptr %buf, i64 16
+  store i32 42, ptr %p16
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inc, %loop ]
+  %x = load i64, ptr addrspace(1) %ext_mem
+  %x16 = add i64 %x, 16
+  %dst = inttoptr i64 %x16 to ptr addrspace(1)
+  store i32 99, ptr addrspace(1) %dst
+  store i64 %pti, ptr addrspace(1) %ext_mem
+  %inc = add i32 %i, 1
+  %cond = icmp slt i32 %inc, %n
+  br i1 %cond, label %loop, label %exit
+exit:
+  %v = load i32, ptr %p16
+  %q = load i32, ptr %p0
+  %r = add i32 %v, %q
+  ret i32 %r
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_loop_esc, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("%v = load i32, ptr %p16"), std::string::npos);
+  }
+
+  // 4. Direct reload from `%p0 = inttoptr %pti` (`load i64, %p0` -> `store 99, inttoptr(...)`)
+  //    MUST clobber `%buf` even with no external memory escape.
+  {
+    const std::string ir_direct = R"(
+define i32 @direct_self_reload_via_inttoptr() {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %p16 = getelementptr i8, ptr %buf, i64 16
+  store i32 42, ptr %p16
+  %pti = ptrtoint ptr %buf to i64
+  store i64 %pti, ptr %buf
+  %p0 = inttoptr i64 %pti to ptr
+  %r = load i64, ptr %p0
+  %r16 = add i64 %r, 16
+  %dst = inttoptr i64 %r16 to ptr addrspace(1)
+  store i32 99, ptr addrspace(1) %dst
+  %v = load i32, ptr %p16
+  ret i32 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_direct, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("%v = load i32, ptr %p16"), std::string::npos);
+  }
+
+  // 5. `null_pointer_is_valid` + GEP-wrapped null reload MUST fail closed and clobber `%buf`.
+  {
+    const std::string ir_null_gep = R"(
+define i32 @exploit_null_valid_gep_load() #0 {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %p16 = getelementptr i8, ptr %buf, i64 16
+  store i32 42, ptr %p16
+  %pti = ptrtoint ptr %buf to i64
+  store i64 %pti, ptr %buf
+  %p0 = inttoptr i64 %pti to ptr
+  %np = getelementptr i8, ptr null, i64 0
+  %r = load i64, ptr %np
+  %r16 = add i64 %r, 16
+  %dst = inttoptr i64 %r16 to ptr addrspace(1)
+  store i32 99, ptr addrspace(1) %dst
+  %v = load i32, ptr %p16
+  %q = load i32, ptr %p0
+  %s = add i32 %v, %q
+  ret i32 %s
+}
+attributes #0 = { null_pointer_is_valid }
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_null_gep, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("%v = load i32, ptr %p16"), std::string::npos);
+  }
+
+  // 6. Volatile self-spill MUST escape and expose bits across external calls and arbitrary stores.
+  {
+    const std::string ir_vol_spill = R"(
+declare void @external_observer()
+define i32 @volatile_self_spill_then_call() {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %pti = ptrtoint ptr %buf to i64
+  store volatile i64 %pti, ptr %buf
+  %p16 = getelementptr i8, ptr %buf, i64 16
+  store i32 42, ptr %p16
+  call void @external_observer()
+  %v = load i32, ptr %p16
+  ret i32 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_vol_spill, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("%v = load i32, ptr %p16"), std::string::npos);
+  }
+
+  // 7. 32-bit `Arch::X86` wrapping self-spill at `2147483647` overlapping load at `-2147483648`
+  //    MUST propagate into `escapes`/`mem_escapes` and prevent mis-forwarding.
+  {
+    const std::string ir_x86_wrap_spill = R"(
+define i32 @x86_32_wrap_self_spill(ptr addrspace(1) %ext_mem) {
+entry:
+  %buf = alloca [32 x i8], align 16
+  %p16 = getelementptr i8, ptr %buf, i32 16
+  store i32 42, ptr %p16
+  %pti = ptrtoint ptr %buf to i32
+  %p_hi = getelementptr i8, ptr %buf, i32 2147483647
+  store i32 %pti, ptr %p_hi
+  %p_lo = getelementptr i8, ptr %buf, i32 -2147483648
+  %r = load i32, ptr %p_lo
+  store i32 %r, ptr addrspace(1) %ext_mem
+  %f = load i32, ptr addrspace(1) %ext_mem
+  %f16 = add i32 %f, 16
+  %dst = inttoptr i32 %f16 to ptr addrspace(1)
+  store i32 99, ptr addrspace(1) %dst
+  %v = load i32, ptr %p16
+  ret i32 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_x86_wrap_spill, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err;
+    EXPECT_NE(lm->to_ir_string().find("%v = load i32, ptr %p16"), std::string::npos);
+  }
+}

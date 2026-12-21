@@ -232,18 +232,31 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
       std::vector<llvm::IntrinsicInst*> whole_lifetimes;
       llvm::DenseSet<llvm::Instruction*> seen_mem_users;
 
-      auto block_bounded_ptr = [&](llvm::Value* ptr, uint64_t access_sz) -> bool {
+      auto block_bounded_ptr = [&](llvm::Value* ptr, uint64_t access_sz, const llvm::BasicBlock* ctx_bb) -> bool {
         if (access_sz == 0) return false;
         llvm::SmallVector<std::pair<llvm::AllocaInst*, int64_t>, 8> targets;
-        if (!collect_bounded_ptr_targets(ptr, dl, single_ctx, targets, 0, 0, &DT)) return false;
-        for (const auto& [tai, toff] : targets) {
-          if (tai != ai || toff < 0) return false;
-          const uint64_t uoff = static_cast<uint64_t>(toff);
-          if (uoff >= alloc_bytes) return false;
-          const uint64_t hi = (access_sz > alloc_bytes - uoff) ? alloc_bytes : (uoff + access_sz);
-          blocked.push_back(ByteInterval{uoff, hi});
+        if (collect_bounded_ptr_targets(ptr, dl, single_ctx, targets, 0, 0, &DT)) {
+          for (const auto& [tai, toff] : targets) {
+            if (tai != ai || toff < 0) return false;
+            const uint64_t uoff = static_cast<uint64_t>(toff);
+            if (uoff >= alloc_bytes) return false;
+            const uint64_t hi = (access_sz > alloc_bytes - uoff) ? alloc_bytes : (uoff + access_sz);
+            blocked.push_back(ByteInterval{uoff, hi});
+          }
+          return true;
         }
-        return true;
+        int64_t lo = 0;
+        int64_t hi_excl = 0;
+        int64_t raw_smin = 0;
+        if (single_ctx.find_underlying(ptr) == ai &&
+            resolve_alloca_gep_byte_range(ptr, ai, dl, access_sz, lo, hi_excl, ctx_bb, &raw_smin) && raw_smin >= 0 &&
+            hi_excl <= static_cast<int64_t>(alloc_bytes)) {
+          if (lo < hi_excl) {
+            blocked.push_back(ByteInterval{static_cast<uint64_t>(lo), static_cast<uint64_t>(hi_excl)});
+          }
+          return true;
+        }
+        return false;
       };
 
       while (!work.empty() && !aborted) {
@@ -308,7 +321,7 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
               } else {
                 candidates.push_back(SliceAccess{ld, off, off + sz, ld->getType(), /*is_store=*/false});
               }
-            } else if (!block_bounded_ptr(cur, sz)) {
+            } else if (!block_bounded_ptr(cur, sz, ld->getParent())) {
               aborted = true;
               break;
             }
@@ -337,7 +350,7 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
               } else {
                 candidates.push_back(SliceAccess{st, off, off + sz, vty, /*is_store=*/true});
               }
-            } else if (!block_bounded_ptr(cur, sz)) {
+            } else if (!block_bounded_ptr(cur, sz, st->getParent())) {
               aborted = true;
               break;
             }
@@ -361,7 +374,7 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
                 break;
               }
               memsets.push_back(MemSetRec{ms, off, off + len});
-            } else if (!block_bounded_ptr(cur, len)) {
+            } else if (!block_bounded_ptr(cur, len, ms->getParent())) {
               aborted = true;
               break;
             }
@@ -414,7 +427,7 @@ uint32_t split_non_aliasing_alloca_slices(llvm::Module& mod, uint64_t small_allo
                 break;
               }
               blocked.push_back(ByteInterval{off, off + len});
-            } else if (!block_bounded_ptr(cur, len)) {
+            } else if (!block_bounded_ptr(cur, len, call->getParent())) {
               aborted = true;
               break;
             }
