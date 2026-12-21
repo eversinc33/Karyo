@@ -34,6 +34,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <optional>
 #include <queue>
 #include <set>
 #include <unordered_map>
@@ -1809,7 +1810,54 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
       }
     };
 
-    auto run_block = [&](llvm::BasicBlock& bb, BlockByteState& state, bool emit_rewrites) {
+    struct AssumedCond {
+      llvm::Value* cond = nullptr;
+      bool is_true = false;
+    };
+
+    auto match_assumed_cond = [](llvm::Value* c, const AssumedCond& a, bool& out_taken) -> bool {
+      if (!c || !a.cond) return false;
+      if (c == a.cond) {
+        out_taken = a.is_true;
+        return true;
+      }
+      using namespace llvm::PatternMatch;
+      if (match(c, m_Not(m_Specific(a.cond))) || match(a.cond, m_Not(m_Specific(c)))) {
+        out_taken = !a.is_true;
+        return true;
+      }
+      return false;
+    };
+
+    auto should_specialize_block_edges = [&](llvm::BasicBlock* bbp) -> llvm::BranchInst* {
+      auto* br = llvm::dyn_cast<llvm::BranchInst>(bbp->getTerminator());
+      if (!br || !br->isConditional()) return nullptr;
+      if (br->getSuccessor(0) == br->getSuccessor(1)) return nullptr;
+      llvm::Value* br_cond = br->getCondition();
+      if (!llvm::isGuaranteedNotToBeUndefOrPoison(br_cond, /*AC=*/nullptr, br, &DT)) return nullptr;
+      const AssumedCond probe{br_cond, true};
+      for (llvm::Instruction& inst : *bbp) {
+        auto* si = llvm::dyn_cast<llvm::StoreInst>(&inst);
+        if (!si || si->isVolatile() || si->isAtomic()) continue;
+        llvm::AllocaInst* ai = nullptr;
+        int64_t off = 0;
+        if (tctx.resolve_ptr(si->getPointerOperand(), dl, ai, off)) continue;
+        auto bsp = try_resolve_binary_select_ptr(si->getPointerOperand(), dl, tctx, bbp);
+        if (!bsp || bsp->ai_t->getAddressSpace() != si->getPointerAddressSpace() ||
+            bsp->ai_f->getAddressSpace() != si->getPointerAddressSpace()) {
+          continue;
+        }
+        bool take_true = false;
+        if (match_assumed_cond(bsp->cond, probe, take_true) &&
+            llvm::isGuaranteedNotToBeUndefOrPoison(bsp->cond, /*AC=*/nullptr, si, &DT)) {
+          return br;
+        }
+      }
+      return nullptr;
+    };
+
+    auto run_block = [&](llvm::BasicBlock& bb, BlockByteState& state, bool emit_rewrites,
+                         std::optional<AssumedCond> assumed = std::nullopt) {
       std::unordered_set<llvm::AllocaInst*> currently_escaped;
       for (const auto& [ai, bset] : tctx.escaped_on_entry) {
         if (bset.contains(&bb)) currently_escaped.insert(ai);
@@ -1965,6 +2013,25 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           int64_t off = 0;
           if (!tctx.resolve_ptr(si->getPointerOperand(), dl, ai, off)) {
             llvm::Value* sval = si->getValueOperand();
+            if (!emit_rewrites && assumed.has_value() && !si->isVolatile() && !si->isAtomic()) {
+              if (auto bsp = try_resolve_binary_select_ptr(si->getPointerOperand(), dl, tctx, &bb);
+                  bsp && bsp->ai_t->getAddressSpace() == si->getPointerAddressSpace() &&
+                  bsp->ai_f->getAddressSpace() == si->getPointerAddressSpace()) {
+                bool take_true = false;
+                if (llvm::isGuaranteedNotToBeUndefOrPoison(bsp->cond, /*AC=*/nullptr, si, &DT) &&
+                    match_assumed_cond(bsp->cond, *assumed, take_true)) {
+                  llvm::AllocaInst* arm_ai = take_true ? bsp->ai_t : bsp->ai_f;
+                  int64_t arm_off = take_true ? bsp->off_t : bsp->off_f;
+                  const unsigned edge_sw = byte_width_of(sval->getType());
+                  if (edge_sw == 0 || !alloca_range_in_index_bounds(arm_ai, arm_off, edge_sw, dl)) {
+                    state[arm_ai].clear();
+                  } else {
+                    write_val_bytes(state[arm_ai], arm_off, sval, edge_sw);
+                  }
+                  continue;
+                }
+              }
+            }
             const unsigned sw = (!si->isVolatile() && !si->isAtomic() && llvm::isa<llvm::IntegerType>(sval->getType()))
                                     ? byte_width_of(sval->getType())
                                     : 0;
@@ -2272,9 +2339,21 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
     // Phase 1: Read-only monotonic forward dataflow fixpoint across reachable blocks (including loops).
     llvm::DenseMap<llvm::BasicBlock*, BlockByteState> in_states;
     llvm::DenseMap<llvm::BasicBlock*, BlockByteState> exit_states;
+    llvm::DenseMap<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>, BlockByteState> edge_states;
+    llvm::DenseSet<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> specialized_edges;
     llvm::DenseMap<llvm::BasicBlock*, unsigned> visit_count;
     llvm::DenseSet<llvm::BasicBlock*> analyzed;
     std::set<std::pair<size_t, llvm::BasicBlock*>> worklist;
+
+    auto get_pred_out_state = [&](llvm::BasicBlock* pred, llvm::BasicBlock* succ) -> const BlockByteState* {
+      const std::pair<llvm::BasicBlock*, llvm::BasicBlock*> edge_key{pred, succ};
+      if (specialized_edges.contains(edge_key)) {
+        auto eit = edge_states.find(edge_key);
+        return (eit != edge_states.end()) ? &eit->second : nullptr;
+      }
+      auto pit = exit_states.find(pred);
+      return (pit != exit_states.end()) ? &pit->second : nullptr;
+    };
 
     if (!rpo_blocks.empty()) {
       worklist.emplace(0, rpo_blocks[0]);
@@ -2302,16 +2381,16 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
           }
         }
         if (!too_many_preds && !analyzed_preds.empty()) {
-          if (auto pit0 = exit_states.find(analyzed_preds[0]); pit0 != exit_states.end()) {
-            in_st = pit0->second;
+          if (const BlockByteState* p0 = get_pred_out_state(analyzed_preds[0], bbp)) {
+            in_st = *p0;
             filter_strictly_dominated(in_st, bbp);
             for (size_t pi = 1; pi < analyzed_preds.size() && !in_st.empty(); ++pi) {
-              auto pit = exit_states.find(analyzed_preds[pi]);
-              if (pit == exit_states.end()) {
+              const BlockByteState* pi_st = get_pred_out_state(analyzed_preds[pi], bbp);
+              if (!pi_st) {
                 in_st.clear();
                 break;
               }
-              intersect_into(in_st, pit->second);
+              intersect_into(in_st, *pi_st);
             }
           }
         }
@@ -2329,6 +2408,12 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
       }
       if (in_st.empty()) in_states.erase(bbp);
       else in_states[bbp] = in_st;
+
+      llvm::BranchInst* spec_br = should_specialize_block_edges(bbp);
+      BlockByteState base_in;
+      if (spec_br) {
+        base_in = in_st;
+      }
 
       BlockByteState out_st = std::move(in_st);
       run_block(*bbp, out_st, /*emit_rewrites=*/false);
@@ -2350,7 +2435,36 @@ uint32_t forward_alloca_loads(llvm::Module& mod) {
       else exit_states[bbp] = std::move(out_st);
       analyzed.insert(bbp);
 
-      if (exit_changed) {
+      if (spec_br) {
+        for (unsigned succ_idx = 0; succ_idx < 2; ++succ_idx) {
+          llvm::BasicBlock* succ = spec_br->getSuccessor(succ_idx);
+          const std::pair<llvm::BasicBlock*, llvm::BasicBlock*> edge_key{bbp, succ};
+          BlockByteState est = base_in;
+          run_block(*bbp, est, /*emit_rewrites=*/false, AssumedCond{spec_br->getCondition(), succ_idx == 0});
+          normalize_state(est);
+          const bool had_edge = specialized_edges.contains(edge_key);
+          auto old_eit = edge_states.find(edge_key);
+          if (was_analyzed && had_edge) {
+            if (old_eit != edge_states.end()) {
+              intersect_into(est, old_eit->second);
+            } else {
+              est.clear();
+            }
+          }
+          bool edge_changed = !was_analyzed || !had_edge;
+          if (was_analyzed && had_edge) {
+            edge_changed = (old_eit == edge_states.end()) ? !est.empty() : !states_equal(est, old_eit->second);
+          }
+          specialized_edges.insert(edge_key);
+          if (est.empty()) edge_states.erase(edge_key);
+          else edge_states[edge_key] = std::move(est);
+          if (edge_changed) {
+            if (auto rit = rpo_idx.find(succ); rit != rpo_idx.end()) {
+              worklist.emplace(rit->second, succ);
+            }
+          }
+        }
+      } else if (exit_changed) {
         for (llvm::BasicBlock* succ : llvm::successors(bbp)) {
           if (auto rit = rpo_idx.find(succ); rit != rpo_idx.end()) {
             worklist.emplace(rit->second, succ);

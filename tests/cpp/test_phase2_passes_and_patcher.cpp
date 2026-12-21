@@ -13091,3 +13091,720 @@ attributes #0 = { nounwind willreturn memory(inaccessiblemem: readwrite) }
     }
   }
 }
+
+TEST(Phase2PassesTest, BranchCondPropPreheaderJumpThreading) {
+  std::string err;
+
+  // 1. Clean loop rotation: Pre feeds `false`, Latch feeds `%cond`, Header branches on `%bphi`
+  //    to `%Exit` (true, cannot reach Header) / `%Body` (false, reaches Header).
+  //    Must peel `Pre -> Header.peel -> Body` and fold preheader `select i1 %bphi`.
+  {
+    const std::string ir = R"(
+define i32 @loop_rotation_peel(i32 noundef %n) {
+entry:
+  br label %header
+header:
+  %bphi = phi i1 [ false, %entry ], [ %cond, %latch ]
+  %idx = phi i32 [ 0, %entry ], [ %next, %latch ]
+  %pick = select i1 %bphi, i32 100, i32 7
+  br i1 %bphi, label %exit, label %body
+body:
+  %next = add i32 %idx, %pick
+  br label %latch
+latch:
+  %cond = icmp sge i32 %next, %n
+  br label %header
+exit:
+  ret i32 %idx
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(lm->module()), 0u);
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+
+    llvm::Function* fn = lm->module().getFunction("loop_rotation_peel");
+    ASSERT_NE(fn, nullptr);
+    llvm::BasicBlock* peel_bb = nullptr;
+    llvm::BasicBlock* header_bb = nullptr;
+    for (auto& BB : *fn) {
+      if (BB.getName() == "header.peel") peel_bb = &BB;
+      if (BB.getName() == "header") header_bb = &BB;
+    }
+    ASSERT_NE(peel_bb, nullptr) << lm->to_ir_string();
+    ASSERT_NE(header_bb, nullptr) << lm->to_ir_string();
+    auto* peel_br = llvm::dyn_cast<llvm::BranchInst>(peel_bb->getTerminator());
+    ASSERT_NE(peel_br, nullptr);
+    EXPECT_TRUE(peel_br->isUnconditional());
+    EXPECT_EQ(peel_br->getSuccessor(0)->getName(), "body");
+    // Preheader select on `%bphi` must be folded away inside `header.peel`.
+    for (auto& I : *peel_bb) {
+      EXPECT_FALSE(llvm::isa<llvm::SelectInst>(&I)) << lm->to_ir_string();
+    }
+    EXPECT_EQ(header_bb->getSinglePredecessor()->getName(), "latch");
+  }
+
+  // 2. First-iteration flag: Pre feeds `true`, Latch feeds `false`.
+  //    Must peel `Pre -> Header.peel -> then_bb` and fold `Header` branch to `br label %else_bb`.
+  {
+    const std::string ir = R"(
+define i32 @first_iter_flag_peel(i32 noundef %n) {
+entry:
+  br label %header
+header:
+  %first = phi i1 [ true, %entry ], [ false, %latch ]
+  %acc = phi i32 [ 0, %entry ], [ %acc2, %latch ]
+  br i1 %first, label %then_bb, label %else_bb
+then_bb:
+  %tval = add i32 %acc, 10
+  br label %latch
+else_bb:
+  %eval = add i32 %acc, 1
+  br label %latch
+latch:
+  %acc2 = phi i32 [ %tval, %then_bb ], [ %eval, %else_bb ]
+  %done = icmp sge i32 %acc2, %n
+  br i1 %done, label %exit, label %header
+exit:
+  ret i32 %acc2
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(lm->module()), 0u);
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+
+    llvm::Function* fn = lm->module().getFunction("first_iter_flag_peel");
+    ASSERT_NE(fn, nullptr);
+    llvm::BasicBlock* peel_bb = nullptr;
+    llvm::BasicBlock* header_bb = nullptr;
+    for (auto& BB : *fn) {
+      if (BB.getName() == "header.peel") peel_bb = &BB;
+      if (BB.getName() == "header") header_bb = &BB;
+    }
+    ASSERT_NE(peel_bb, nullptr) << lm->to_ir_string();
+    ASSERT_NE(header_bb, nullptr) << lm->to_ir_string();
+    auto* peel_br = llvm::dyn_cast<llvm::BranchInst>(peel_bb->getTerminator());
+    ASSERT_NE(peel_br, nullptr);
+    EXPECT_TRUE(peel_br->isUnconditional());
+    EXPECT_EQ(peel_br->getSuccessor(0)->getName(), "then_bb");
+    auto* hdr_br = llvm::dyn_cast<llvm::BranchInst>(header_bb->getTerminator());
+    ASSERT_NE(hdr_br, nullptr);
+    EXPECT_TRUE(hdr_br->isUnconditional()) << lm->to_ir_string();
+    EXPECT_EQ(hdr_br->getSuccessor(0)->getName(), "else_bb");
+  }
+
+  // 3. Zero-trip bypass: Pre feeds `true` directly to `%exit`, leaving dead loop
+  //    `{header, body, latch}` while `%exit` uses `%x` computed in `header`.
+  //    Must peel cleanly and delete unreachable `{header, body, latch}` with zero leaked poison.
+  {
+    const std::string ir = R"(
+define i32 @zero_trip_bypass_removes_dead_loop(i32 noundef %n) {
+entry:
+  br label %header
+header:
+  %skip = phi i1 [ true, %entry ], [ %cond, %latch ]
+  %v = phi i32 [ 41, %entry ], [ %next, %latch ]
+  %x = add i32 %v, 1
+  br i1 %skip, label %exit, label %body
+body:
+  %next = add i32 %x, 2
+  br label %latch
+latch:
+  %cond = icmp sge i32 %next, %n
+  br label %header
+exit:
+  ret i32 %x
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(lm->module()), 0u);
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+
+    llvm::Function* fn = lm->module().getFunction("zero_trip_bypass_removes_dead_loop");
+    ASSERT_NE(fn, nullptr);
+    for (auto& BB : *fn) {
+      EXPECT_NE(BB.getName(), "header") << lm->to_ir_string();
+      EXPECT_NE(BB.getName(), "body") << lm->to_ir_string();
+      EXPECT_NE(BB.getName(), "latch") << lm->to_ir_string();
+    }
+    EXPECT_NE(lm->to_ir_string().find("header.peel"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 4. Irreducible loop refused (both `then_bb` and `else_bb` reach `header`, while `latch`
+  //    feeds dynamic `%dyn`): MUST NOT peel `entry`, preserving CFG reducibility.
+  {
+    const std::string ir = R"(
+define i32 @refuse_irreducible_loop(i32 noundef %n) {
+entry:
+  br label %header
+header:
+  %flag = phi i1 [ true, %entry ], [ %dyn, %latch ]
+  %acc = phi i32 [ 0, %entry ], [ %acc2, %latch ]
+  br i1 %flag, label %then_bb, label %else_bb
+then_bb:
+  %tval = add i32 %acc, 3
+  br label %latch
+else_bb:
+  %eval = add i32 %acc, 5
+  br label %latch
+latch:
+  %acc2 = phi i32 [ %tval, %then_bb ], [ %eval, %else_bb ]
+  %bit = and i32 %acc2, 1
+  %dyn = icmp ne i32 %bit, 0
+  %done = icmp sge i32 %acc2, %n
+  br i1 %done, label %exit, label %header
+exit:
+  ret i32 %acc2
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+    EXPECT_EQ(lm->to_ir_string().find(".peel"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 4b. Multi-preheader irreducible trap: `pre1` feeds `false`, `pre2` feeds dynamic `%dyn_pre`,
+  //     `latch` feeds `%dyn`. Peeling only `pre1` into `body` while `pre2` still enters `header`
+  //     would create a 2-entry irreducible loop `{header, body, latch}` -> MUST NOT peel.
+  {
+    const std::string ir = R"(
+define i32 @refuse_two_entry_irreducible_rotation(i1 noundef %choose, i1 noundef %dyn_pre, i32 noundef %n) {
+entry:
+  br i1 %choose, label %pre1, label %pre2
+pre1:
+  br label %header
+pre2:
+  br label %header
+header:
+  %bphi = phi i1 [ false, %pre1 ], [ %dyn_pre, %pre2 ], [ %cond, %latch ]
+  %i = phi i32 [ 0, %pre1 ], [ 1, %pre2 ], [ %next, %latch ]
+  br i1 %bphi, label %exit, label %body
+body:
+  %next = add i32 %i, 1
+  br label %latch
+latch:
+  %cond = icmp sge i32 %next, %n
+  br label %header
+exit:
+  ret i32 %i
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+    EXPECT_EQ(lm->to_ir_string().find(".peel"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 4c. First-iteration flag irreducible trap (2 latches): `then_bb` enters remaining loop SCC
+  //     `{header, else_bb, latch1, latch2}` at BOTH `latch1` and `latch2` -> MUST NOT peel.
+  {
+    const std::string ir = R"(
+define i32 @refuse_irreducible_first_iter_two_latches(i1 noundef %c, i32 noundef %n) {
+entry:
+  br label %header
+header:
+  %first = phi i1 [ true, %entry ], [ false, %latch1 ], [ false, %latch2 ]
+  %i = phi i32 [ 0, %entry ], [ %i1, %latch1 ], [ %i2, %latch2 ]
+  br i1 %first, label %then_bb, label %else_bb
+then_bb:
+  br i1 %c, label %latch1, label %latch2
+else_bb:
+  br i1 %c, label %latch1, label %latch2
+latch1:
+  %i1 = add i32 %i, 1
+  %d1 = icmp sge i32 %i1, %n
+  br i1 %d1, label %exit, label %header
+latch2:
+  %i2 = add i32 %i, 2
+  %d2 = icmp sge i32 %i2, %n
+  br i1 %d2, label %exit, label %header
+exit:
+  %r = phi i32 [ %i1, %latch1 ], [ %i2, %latch2 ]
+  ret i32 %r
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+    EXPECT_EQ(lm->to_ir_string().find(".peel"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 4d. First-iteration flag irreducible trap (single latch): `then_bb` enters remaining loop SCC
+  //     `{header, else_bb, latch}` at BOTH `else_bb` and `latch` -> MUST NOT peel.
+  {
+    const std::string ir = R"(
+define i32 @refuse_irreducible_first_iter_single_latch(i1 noundef %c, i32 noundef %n) {
+entry:
+  br label %header
+header:
+  %first = phi i1 [ true, %entry ], [ false, %latch ]
+  %i = phi i32 [ 0, %entry ], [ %next, %latch ]
+  br i1 %first, label %then_bb, label %else_bb
+then_bb:
+  br i1 %c, label %else_bb, label %latch
+else_bb:
+  br label %latch
+latch:
+  %next = add i32 %i, 1
+  %done = icmp sge i32 %next, %n
+  br i1 %done, label %exit, label %header
+exit:
+  ret i32 %next
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+    EXPECT_EQ(lm->to_ir_string().find(".peel"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 4e. Multi-function module with constant `br i1 true` in two functions: `collect_cond_branches`
+  //     must never scan foreign-function constant users into another function's DominatorTree.
+  {
+    const std::string ir = R"(
+define i32 @fn_a(i1 noundef %c) {
+entry:
+  br i1 true, label %p1, label %p2
+p1:
+  br label %m
+p2:
+  br label %m
+m:
+  br i1 true, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 2
+}
+
+define i32 @fn_b(i1 noundef %c) {
+entry:
+  br i1 %c, label %p1, label %p2
+p1:
+  br label %m
+p2:
+  br label %m
+m:
+  br i1 true, label %t, label %f
+t:
+  ret i32 3
+f:
+  ret i32 4
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    karyo::passes::propagate_branch_conditions(lm->module());
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+    EXPECT_EQ(lm->to_ir_string().find(".thT"), std::string::npos) << lm->to_ir_string();
+    EXPECT_EQ(lm->to_ir_string().find(".peel"), std::string::npos) << lm->to_ir_string();
+  }
+
+  // 5. No runaway loop unrolling: loop with 2 latches (`latch1` feeds constant `false`,
+  //    `latch2` feeds `%dyn`, `entry` feeds `false`). Must peel ONLY acyclic `entry`, NEVER `latch1`.
+  {
+    const std::string ir = R"(
+define i32 @no_runaway_latch_unrolling(i32 noundef %n) {
+entry:
+  br label %header
+header:
+  %bphi = phi i1 [ false, %entry ], [ false, %latch1 ], [ %dyn, %latch2 ]
+  %i = phi i32 [ 0, %entry ], [ %next1, %latch1 ], [ %next2, %latch2 ]
+  br i1 %bphi, label %exit, label %body
+body:
+  %is_even = icmp eq i32 %i, 0
+  br i1 %is_even, label %latch1, label %latch2
+latch1:
+  %next1 = add i32 %i, 1
+  br label %header
+latch2:
+  %next2 = add i32 %i, 2
+  %dyn = icmp sge i32 %next2, %n
+  br label %header
+exit:
+  ret i32 %i
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(lm->module()), 0u);
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+
+    llvm::Function* fn = lm->module().getFunction("no_runaway_latch_unrolling");
+    ASSERT_NE(fn, nullptr);
+    unsigned peel_count = 0;
+    for (auto& BB : *fn) {
+      if (BB.getName().contains(".peel")) ++peel_count;
+    }
+    EXPECT_EQ(peel_count, 1u) << lm->to_ir_string();
+    EXPECT_LE(fn->size(), 7u) << lm->to_ir_string();
+  }
+
+  // 6. Backedge PHI inside `header` + `header` PHI and body instruction used downstream:
+  //    `%prev = phi [0, %entry], [%cur, %latch]`, `%cur = add %prev, 1`, downstream users of
+  //    both `%prev` and `%cur` in `body`, `latch`, and `exit`. `SSAUpdater` must repair all
+  //    external and backedge PHI uses cleanly with valid SSA and zero leaked poison.
+  {
+    const std::string ir = R"(
+define i32 @backedge_phi_and_header_def_ssa_repair(i32 noundef %n) {
+entry:
+  br label %header
+header:
+  %bphi = phi i1 [ false, %entry ], [ %cond, %latch ]
+  %prev = phi i32 [ 0, %entry ], [ %cur, %latch ]
+  %cur = add i32 %prev, 1
+  br i1 %bphi, label %exit, label %body
+body:
+  %use_prev = add i32 %prev, 10
+  %use_cur = add i32 %cur, 20
+  %mix = add i32 %use_prev, %use_cur
+  br label %latch
+latch:
+  %cond = icmp sge i32 %cur, %n
+  br label %header
+exit:
+  %retv = add i32 %prev, %cur
+  ret i32 %retv
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GT(karyo::passes::propagate_branch_conditions(lm->module()), 0u);
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+    EXPECT_NE(lm->to_ir_string().find("header.peel"), std::string::npos) << lm->to_ir_string();
+  }
+}
+
+TEST(Phase2PassesTest, ForwardAllocaLoadsEdgeConditionedSelectStore) {
+  std::string err;
+
+  // 1. Positive single-block `br i1 %C` (`noundef` `%C`):
+  //    `store 10, %Pt; store 20, %Pf; store 99, (select %C, %Pt, %Pf); br i1 %C, %T, %F`.
+  //    `%T` must forward `%Pt -> 99` and `%Pf -> 20`; `%F` must forward `%Pf -> 99` and `%Pt -> 10`.
+  {
+    const std::string ir = R"(
+define i32 @edge_select_store_forward(i32 noundef %x) {
+entry:
+  %pt = alloca i32, align 4
+  %pf = alloca i32, align 4
+  store i32 10, ptr %pt, align 4
+  store i32 20, ptr %pf, align 4
+  %c = icmp eq i32 %x, 0
+  %dst = select i1 %c, ptr %pt, ptr %pf
+  store i32 99, ptr %dst, align 4
+  br i1 %c, label %t_bb, label %f_bb
+t_bb:
+  %vt1 = load i32, ptr %pt, align 4
+  %vt2 = load i32, ptr %pf, align 4
+  %st = add i32 %vt1, %vt2
+  ret i32 %st
+f_bb:
+  %vf1 = load i32, ptr %pt, align 4
+  %vf2 = load i32, ptr %pf, align 4
+  %sf = add i32 %vf1, %vf2
+  ret i32 %sf
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 4u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("load i32"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i32 99, 20"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i32 10, 99"), std::string::npos) << out;
+  }
+
+  // 1b. Inverted condition `not %C` (`xor i1 %C, true`) between select and branch.
+  {
+    const std::string ir = R"(
+define i32 @edge_select_store_inverted_cond(i32 noundef %x) {
+entry:
+  %pt = alloca i32, align 4
+  %pf = alloca i32, align 4
+  store i32 10, ptr %pt, align 4
+  store i32 20, ptr %pf, align 4
+  %c = icmp eq i32 %x, 0
+  %nc = xor i1 %c, true
+  %dst = select i1 %nc, ptr %pt, ptr %pf
+  store i32 99, ptr %dst, align 4
+  br i1 %c, label %t_bb, label %f_bb
+t_bb:
+  %vt1 = load i32, ptr %pt, align 4
+  %vt2 = load i32, ptr %pf, align 4
+  %st = add i32 %vt1, %vt2
+  ret i32 %st
+f_bb:
+  %vf1 = load i32, ptr %pt, align 4
+  %vf2 = load i32, ptr %pf, align 4
+  %sf = add i32 %vf1, %vf2
+  ret i32 %sf
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 4u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("load i32"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i32 10, 99"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i32 99, 20"), std::string::npos) << out;
+  }
+
+  // 2a. Undef-condition guard (inverted branch): `i1 %c` without `noundef` used in `select i1 %c`
+  //     while `br` branches on `%nc = xor i1 %c, true`. Under `%c = undef`, `%nc` can evaluate to
+  //     concrete `true` (no UB at `br`) while `select` independently chooses `%pt` -> MUST NOT
+  //     edge-specialize!
+  {
+    const std::string ir = R"(
+define i32 @edge_select_store_reject_undef_not_br(i1 %c) {
+entry:
+  %pt = alloca i32, align 4
+  %pf = alloca i32, align 4
+  store i32 10, ptr %pt, align 4
+  store i32 20, ptr %pf, align 4
+  %nc = xor i1 %c, true
+  %dst = select i1 %c, ptr %pt, ptr %pf
+  store i32 99, ptr %dst, align 4
+  br i1 %nc, label %t_bb, label %f_bb
+t_bb:
+  %vt = load i32, ptr %pf, align 4
+  ret i32 %vt
+f_bb:
+  %vf = load i32, ptr %pt, align 4
+  ret i32 %vf
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+  }
+
+  // 2b. Undef-condition guard (may-not-return call between store and br): non-`noundef` `i1 %c`
+  //     cannot rely on `br i1 %c` to prove `noundef` at `si` -> MUST NOT edge-specialize!
+  {
+    const std::string ir = R"(
+declare void @may_exit() readonly
+define i32 @edge_select_store_reject_undef_across_call(i1 %c) {
+entry:
+  %pt = alloca i32, align 4
+  %pf = alloca i32, align 4
+  store i32 10, ptr %pt, align 4
+  store i32 20, ptr %pf, align 4
+  %dst = select i1 %c, ptr %pt, ptr %pf
+  store i32 99, ptr %dst, align 4
+  call void @may_exit()
+  br i1 %c, label %t_bb, label %f_bb
+t_bb:
+  %vt = load i32, ptr %pt, align 4
+  ret i32 %vt
+f_bb:
+  %vf = load i32, ptr %pf, align 4
+  ret i32 %vf
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+  }
+
+  // 3a. Subsequent intra-block clobber: `store 99, (select %C, %Pt, %Pf)` followed by
+  //     `store 777, %Pt` before `br i1 %C` -> BOTH `%T` and `%F` MUST see `%Pt == 777`
+  //     (never stale `99` or stale `10`!).
+  {
+    const std::string ir = R"(
+define i32 @edge_select_store_subsequent_clobber(i1 noundef %c) {
+entry:
+  %pt = alloca i32, align 4
+  %pf = alloca i32, align 4
+  store i32 10, ptr %pt, align 4
+  store i32 20, ptr %pf, align 4
+  %dst = select i1 %c, ptr %pt, ptr %pf
+  store i32 99, ptr %dst, align 4
+  store i32 777, ptr %pt, align 4
+  br i1 %c, label %t_bb, label %f_bb
+t_bb:
+  %vt1 = load i32, ptr %pt, align 4
+  %vt2 = load i32, ptr %pf, align 4
+  %st = add i32 %vt1, %vt2
+  ret i32 %st
+f_bb:
+  %vf1 = load i32, ptr %pt, align 4
+  %vf2 = load i32, ptr %pf, align 4
+  %sf = add i32 %vf1, %vf2
+  ret i32 %sf
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 4u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("load i32"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i32 777, 20"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i32 777, 99"), std::string::npos) << out;
+  }
+
+  // 3b. Partially overlapping arms (`%ai+0` vs `%ai+2`, `i32` store over `i64` store).
+  {
+    const std::string ir = R"(
+define i64 @edge_select_store_overlapping_arms(i1 noundef %c) {
+entry:
+  %ai = alloca [8 x i8], align 8
+  store i64 1234605616436508552, ptr %ai, align 8
+  %p2 = getelementptr i8, ptr %ai, i64 2
+  %dst = select i1 %c, ptr %ai, ptr %p2
+  store i32 -1430532899, ptr %dst, align 1
+  br i1 %c, label %t_bb, label %f_bb
+t_bb:
+  %vt = load i64, ptr %ai, align 8
+  ret i64 %vt
+f_bb:
+  %vf = load i64, ptr %ai, align 8
+  ret i64 %vf
+}
+)";
+    // 1234605616436508552 == 0x1122334455667788
+    // -1430532899         == 0xAABBCCDD
+    // True arm  (+0): 0x11223344AABBCCDD == 1234605617868164317
+    // False arm (+2): 0x1122AABBCCDD7788 == 1234736971425609608
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 2u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("load i64"), std::string::npos) << out;
+    EXPECT_NE(out.find("ret i64 1234605617868164317"), std::string::npos) << out;
+    EXPECT_NE(out.find("ret i64 1234736971425609608"), std::string::npos) << out;
+  }
+
+  // 4. Parallel branch edges `br i1 %c, label %same, label %same`: MUST NOT specialize.
+  {
+    const std::string ir = R"(
+define i32 @edge_select_store_reject_parallel_edges(i1 noundef %c) {
+entry:
+  %pt = alloca i32, align 4
+  %pf = alloca i32, align 4
+  store i32 10, ptr %pt, align 4
+  store i32 20, ptr %pf, align 4
+  %dst = select i1 %c, ptr %pt, ptr %pf
+  store i32 99, ptr %dst, align 4
+  br i1 %c, label %same, label %same
+same:
+  %v = load i32, ptr %pt, align 4
+  ret i32 %v
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    EXPECT_NE(lm->to_ir_string().find("load i32, ptr %pt"), std::string::npos);
+  }
+
+  // 5. Phase 1 loop fixpoint stale-edge regression:
+  //    `entry` stores 20 to `%pf`; `loop_bb` stores 99 via `select %c, %pt, %pf` and branches
+  //    `br i1 %c, %t_bb, %exit_bb`; `t_bb` loads `%pf`, then stores 888 to `%pf`, then branches
+  //    back to `loop_bb`. `%t_bb`'s load of `%pf` MUST NOT be mis-forwarded to 20!
+  {
+    const std::string ir = R"(
+define i32 @edge_select_store_loop_fixpoint_no_stale_edge(i32 noundef %limit, ptr addrspace(1) %sink) {
+entry:
+  %pt = alloca i32, align 4
+  %pf = alloca i32, align 4
+  store i32 10, ptr %pt, align 4
+  store i32 20, ptr %pf, align 4
+  br label %loop_bb
+loop_bb:
+  %i = phi i32 [ 0, %entry ], [ %next, %t_bb ]
+  %i_fr = freeze i32 %i
+  %c = icmp slt i32 %i_fr, %limit
+  %dst = select i1 %c, ptr %pt, ptr %pf
+  store i32 99, ptr %dst, align 4
+  br i1 %c, label %t_bb, label %exit_bb
+t_bb:
+  %v = load i32, ptr %pf, align 4
+  store i32 %v, ptr addrspace(1) %sink, align 4
+  store i32 888, ptr %pf, align 4
+  %next = add i32 %i_fr, 1
+  br label %loop_bb
+exit_bb:
+  %ex = load i32, ptr %pf, align 4
+  ret i32 %ex
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    // Only `%ex = load i32, ptr %pf` in `exit_bb` may forward (to 99); `%v` in `t_bb` MUST stay!
+    EXPECT_EQ(karyo::passes::forward_alloca_loads(lm->module()), 1u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("%v = load i32, ptr %pf"), std::string::npos) << out;
+    EXPECT_NE(out.find("ret i32 99"), std::string::npos) << out;
+  }
+}
+
+TEST(Phase2PassesTest, LoopExitSelectStoreForwardingViaPreheaderThreading) {
+  std::string err;
+  // Exact lifted loop-exit shape (plain cyclic loop PHI without `freeze`/`noundef` annotations):
+  // `branch_cond_prop` peels `pre -> header.peel -> latch`, `simplifycfg` merges single-pred
+  // `header` into `latch` (putting `store (select %exit_cond)` and `br i1 %exit_cond` in the same
+  // block), and `forward_alloca_loads` edge-specializes `(latch -> exit_bb)` to forward `%loaded`
+  // directly to `%exit_val`.
+  const std::string ir = R"(
+define i64 @loop_exit_select_store_synergy(i64 %n, i64 %seed) {
+pre:
+  %slot = alloca i64, align 8
+  %junk = alloca i64, align 8
+  store i64 0, ptr %slot, align 8
+  store i64 0, ptr %junk, align 8
+  br label %header
+header:
+  %bphi = phi i1 [ false, %pre ], [ %exit_cond, %latch ]
+  %i = phi i64 [ 0, %pre ], [ %next, %latch ]
+  br i1 %bphi, label %exit_bb, label %latch
+latch:
+  %next = add i64 %i, 1
+  %exit_val = xor i64 %next, %seed
+  %exit_cond = icmp uge i64 %next, %n
+  %dst = select i1 %exit_cond, ptr %slot, ptr %junk
+  store i64 %exit_val, ptr %dst, align 8
+  br label %header
+exit_bb:
+  %loaded = load i64, ptr %slot, align 8
+  ret i64 %loaded
+}
+)";
+  auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+  ASSERT_NE(lm, nullptr);
+  lm->run_passes("branch_cond_prop,function(simplifycfg),forward_alloca_loads,function(instcombine,dce)");
+  ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+  ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+
+  llvm::Function* fn = lm->module().getFunction("loop_exit_select_store_synergy");
+  ASSERT_NE(fn, nullptr);
+  // Zero remaining loads on `%slot` in the function (`%loaded` forwarded directly to `%exit_val`).
+  for (auto& BB : *fn) {
+    for (auto& I : BB) {
+      EXPECT_FALSE(llvm::isa<llvm::LoadInst>(&I)) << lm->to_ir_string();
+    }
+  }
+}

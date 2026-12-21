@@ -5,6 +5,7 @@
 #include <karyo/llvm_passes.hpp>
 
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -1034,6 +1035,112 @@ uint32_t fold_correlated_bool_ops(llvm::Function& F) {
   return changes;
 }
 
+llvm::SmallVector<std::pair<llvm::BranchInst*, bool>, 8> collect_cond_branches(llvm::Value* cond,
+                                                                               const llvm::Function* fn) {
+  llvm::SmallVector<std::pair<llvm::BranchInst*, bool>, 8> out;
+  if (!cond || !fn || llvm::isa<llvm::Constant>(cond)) return out;
+  auto scan_users = [&](llvm::Value* v, bool flip) {
+    if (!v || llvm::isa<llvm::Constant>(v)) return;
+    for (llvm::User* u : v->users()) {
+      if (auto* br = llvm::dyn_cast<llvm::BranchInst>(u); br && br->getFunction() == fn && br->isConditional() &&
+                                                          br->getCondition() == v &&
+                                                          br->getSuccessor(0) != br->getSuccessor(1)) {
+        out.emplace_back(br, flip);
+      }
+    }
+  };
+  scan_users(cond, false);
+  llvm::Value* inner = nullptr;
+  if (match(cond, m_Not(m_Value(inner)))) {
+    scan_users(inner, true);
+  }
+  for (llvm::User* u : cond->users()) {
+    if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(u);
+        bo && bo->getFunction() == fn && match(bo, m_Not(m_Specific(cond)))) {
+      scan_users(bo, true);
+    }
+  }
+  return out;
+}
+
+bool can_duplicate_block_for_threading(llvm::BasicBlock& BB, unsigned max_insts, unsigned& out_inst_cnt) {
+  unsigned inst_cnt = 0;
+  for (auto& I : BB) {
+    if (llvm::isa<llvm::AllocaInst>(&I) || I.isEHPad() || llvm::isa<llvm::CallBrInst>(&I) || I.getType()->isTokenTy()) {
+      return false;
+    }
+    if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+      if (cb->cannotDuplicate() || cb->isConvergent()) {
+        return false;
+      }
+    }
+    if (++inst_cnt > max_insts) {
+      return false;
+    }
+  }
+  out_inst_cnt = inst_cnt;
+  return true;
+}
+
+std::optional<bool> resolve_pred_branch_dir(llvm::BasicBlock* BB, llvm::BasicBlock* P, llvm::PHINode* cond_phi,
+                                            const llvm::SmallVectorImpl<std::pair<llvm::BranchInst*, bool>>& cond_brs,
+                                            const llvm::DominatorTree& DT) {
+  if (cond_phi) {
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cond_phi->getIncomingValueForBlock(P))) {
+      return ci->isOne();
+    }
+    return std::nullopt;
+  }
+  for (const auto& [cbr, flip] : cond_brs) {
+    llvm::BasicBlock* B = cbr->getParent();
+    if (B == BB) continue;
+    llvm::BasicBlock* st = cbr->getSuccessor(0);
+    llvm::BasicBlock* sf = cbr->getSuccessor(1);
+    if ((P == B && BB == st) || DT.dominates(llvm::BasicBlockEdge(B, st), P)) {
+      return !flip;
+    }
+    if ((P == B && BB == sf) || DT.dominates(llvm::BasicBlockEdge(B, sf), P)) {
+      return flip;
+    }
+  }
+  return std::nullopt;
+}
+
+llvm::BasicBlock* clone_threaded_block(llvm::BasicBlock* src_bb,
+                                       const llvm::SmallVectorImpl<llvm::BasicBlock*>& side_preds,
+                                       llvm::BasicBlock* dst_bb, const std::string& suffix, llvm::Function& F,
+                                       llvm::LLVMContext& ctx, llvm::ValueToValueMapTy& vmap) {
+  llvm::BasicBlock* nb = llvm::BasicBlock::Create(ctx, src_bb->getName() + suffix, &F, src_bb);
+  llvm::IRBuilder<> B(nb);
+  for (llvm::PHINode& phi : src_bb->phis()) {
+    if (side_preds.size() == 1) {
+      vmap[&phi] = phi.getIncomingValueForBlock(side_preds[0]);
+    } else {
+      llvm::PHINode* nphi = B.CreatePHI(phi.getType(), side_preds.size(), phi.getName());
+      for (llvm::BasicBlock* P : side_preds) {
+        nphi->addIncoming(phi.getIncomingValueForBlock(P), P);
+      }
+      vmap[&phi] = nphi;
+    }
+  }
+  for (llvm::Instruction& I : *src_bb) {
+    if (llvm::isa<llvm::PHINode>(&I) || I.isTerminator()) continue;
+    llvm::Instruction* ci = I.clone();
+    ci->setName(I.getName());
+    B.Insert(ci);
+    vmap[&I] = ci;
+  }
+  B.CreateBr(dst_bb);
+  for (llvm::Instruction& I : *nb) {
+    if (llvm::isa<llvm::PHINode>(&I)) continue;
+    llvm::RemapInstruction(&I, vmap, llvm::RF_NoModuleLevelChanges | llvm::RF_IgnoreMissingLocals);
+  }
+  for (llvm::BasicBlock* P : side_preds) {
+    P->getTerminator()->replaceSuccessorWith(src_bb, nb);
+  }
+  return nb;
+}
+
 // Split correlated merge diamonds `br c -> (P_T, P_F) -> M -> br c -> (T2, F2)` whose body
 // exceeds LLVM JumpThreading's small duplication threshold, separating the true/false paths
 // cleanly while preserving SSA via `SSAUpdater`.
@@ -1044,29 +1151,6 @@ uint32_t thread_correlated_diamonds(llvm::Function& F, llvm::LLVMContext& ctx, l
 
   uint32_t threaded = 0;
   for (unsigned iter = 0; iter < kMaxSplitsPerRun; ++iter) {
-    auto collect_cond_branches = [&](llvm::Value* cond) {
-      llvm::SmallVector<std::pair<llvm::BranchInst*, bool>, 8> out;
-      auto scan_users = [&](llvm::Value* v, bool flip) {
-        for (llvm::User* u : v->users()) {
-          if (auto* br = llvm::dyn_cast<llvm::BranchInst>(u);
-              br && br->isConditional() && br->getCondition() == v && br->getSuccessor(0) != br->getSuccessor(1)) {
-            out.emplace_back(br, flip);
-          }
-        }
-      };
-      scan_users(cond, false);
-      llvm::Value* inner = nullptr;
-      if (match(cond, m_Not(m_Value(inner)))) {
-        scan_users(inner, true);
-      }
-      for (llvm::User* u : cond->users()) {
-        if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(u); bo && match(bo, m_Not(m_Specific(cond)))) {
-          scan_users(bo, true);
-        }
-      }
-      return out;
-    };
-
     llvm::BasicBlock* target_m = nullptr;
     llvm::SmallVector<llvm::BasicBlock*, 4> true_preds;
     llvm::SmallVector<llvm::BasicBlock*, 4> false_preds;
@@ -1080,25 +1164,7 @@ uint32_t thread_correlated_diamonds(llvm::Function& F, llvm::LLVMContext& ctx, l
       if (t_dst == f_dst || t_dst == &BB || f_dst == &BB) continue;
 
       unsigned inst_cnt = 0;
-      bool disqual = false;
-      for (auto& I : BB) {
-        if (llvm::isa<llvm::AllocaInst>(&I) || I.isEHPad() || llvm::isa<llvm::CallBrInst>(&I) ||
-            I.getType()->isTokenTy()) {
-          disqual = true;
-          break;
-        }
-        if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
-          if (cb->cannotDuplicate() || cb->isConvergent()) {
-            disqual = true;
-            break;
-          }
-        }
-        if (++inst_cnt > kMaxBlockInsts) {
-          disqual = true;
-          break;
-        }
-      }
-      if (disqual) continue;
+      if (!can_duplicate_block_for_threading(BB, kMaxBlockInsts, inst_cnt)) continue;
 
       llvm::SmallVector<llvm::BasicBlock*, 4> preds;
       llvm::DenseSet<llvm::BasicBlock*> pred_seen;
@@ -1113,36 +1179,17 @@ uint32_t thread_correlated_diamonds(llvm::Function& F, llvm::LLVMContext& ctx, l
       if (dup_or_self || preds.size() < 2) continue;
 
       llvm::Value* cond = br->getCondition();
+      if (!cond || llvm::isa<llvm::Constant>(cond)) continue;
       auto* cond_phi = llvm::dyn_cast<llvm::PHINode>(cond);
       if (cond_phi && cond_phi->getParent() != &BB) cond_phi = nullptr;
       auto cond_brs =
-          cond_phi ? llvm::SmallVector<std::pair<llvm::BranchInst*, bool>, 8>{} : collect_cond_branches(cond);
+          cond_phi ? llvm::SmallVector<std::pair<llvm::BranchInst*, bool>, 8>{} : collect_cond_branches(cond, &F);
 
       true_preds.clear();
       false_preds.clear();
       bool all_known = true;
       for (llvm::BasicBlock* P : preds) {
-        std::optional<bool> known;
-        if (cond_phi) {
-          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cond_phi->getIncomingValueForBlock(P))) {
-            known = ci->isOne();
-          }
-        } else {
-          for (const auto& [cbr, flip] : cond_brs) {
-            llvm::BasicBlock* B = cbr->getParent();
-            if (B == &BB) continue;
-            llvm::BasicBlock* st = cbr->getSuccessor(0);
-            llvm::BasicBlock* sf = cbr->getSuccessor(1);
-            if ((P == B && &BB == st) || DT.dominates(llvm::BasicBlockEdge(B, st), P)) {
-              known = !flip;
-              break;
-            }
-            if ((P == B && &BB == sf) || DT.dominates(llvm::BasicBlockEdge(B, sf), P)) {
-              known = flip;
-              break;
-            }
-          }
-        }
+        std::optional<bool> known = resolve_pred_branch_dir(&BB, P, cond_phi, cond_brs, DT);
         if (!known) {
           all_known = false;
           break;
@@ -1165,42 +1212,9 @@ uint32_t thread_correlated_diamonds(llvm::Function& F, llvm::LLVMContext& ctx, l
     llvm::BasicBlock* t_dst = br->getSuccessor(0);
     llvm::BasicBlock* f_dst = br->getSuccessor(1);
 
-    auto clone_half = [&](const llvm::SmallVector<llvm::BasicBlock*, 4>& side_preds, llvm::BasicBlock* dst_bb,
-                          const std::string& suffix, llvm::ValueToValueMapTy& vmap) -> llvm::BasicBlock* {
-      llvm::BasicBlock* nb = llvm::BasicBlock::Create(ctx, target_m->getName() + suffix, &F, target_m);
-      llvm::IRBuilder<> B(nb);
-      for (llvm::PHINode& phi : target_m->phis()) {
-        if (side_preds.size() == 1) {
-          vmap[&phi] = phi.getIncomingValueForBlock(side_preds[0]);
-        } else {
-          llvm::PHINode* nphi = B.CreatePHI(phi.getType(), side_preds.size(), phi.getName());
-          for (llvm::BasicBlock* P : side_preds) {
-            nphi->addIncoming(phi.getIncomingValueForBlock(P), P);
-          }
-          vmap[&phi] = nphi;
-        }
-      }
-      for (llvm::Instruction& I : *target_m) {
-        if (llvm::isa<llvm::PHINode>(&I) || I.isTerminator()) continue;
-        llvm::Instruction* ci = I.clone();
-        ci->setName(I.getName());
-        B.Insert(ci);
-        vmap[&I] = ci;
-      }
-      B.CreateBr(dst_bb);
-      for (llvm::Instruction& I : *nb) {
-        if (llvm::isa<llvm::PHINode>(&I)) continue;
-        llvm::RemapInstruction(&I, vmap, llvm::RF_NoModuleLevelChanges | llvm::RF_IgnoreMissingLocals);
-      }
-      for (llvm::BasicBlock* P : side_preds) {
-        P->getTerminator()->replaceSuccessorWith(target_m, nb);
-      }
-      return nb;
-    };
-
     llvm::ValueToValueMapTy vmap_t, vmap_f;
-    llvm::BasicBlock* m_t = clone_half(true_preds, t_dst, ".thT", vmap_t);
-    llvm::BasicBlock* m_f = clone_half(false_preds, f_dst, ".thF", vmap_f);
+    llvm::BasicBlock* m_t = clone_threaded_block(target_m, true_preds, t_dst, ".thT", F, ctx, vmap_t);
+    llvm::BasicBlock* m_f = clone_threaded_block(target_m, false_preds, f_dst, ".thF", F, ctx, vmap_f);
 
     // Detach `target_m` from `t_dst`/`f_dst` before running `SSAUpdater` so predecessor
     // walks from downstream blocks only traverse `m_t` and `m_f`.
@@ -1268,6 +1282,267 @@ uint32_t thread_correlated_diamonds(llvm::Function& F, llvm::LLVMContext& ctx, l
   return threaded;
 }
 
+// Peel acyclic preheader edges whose incoming condition value is constant away from loop headers
+// (or partial merges) while preserving CFG reducibility, bounding cloned instructions, and
+// repairing all external and backedge PHI SSA uses via `SSAUpdater`.
+uint32_t thread_preheader_branches(llvm::Function& F, llvm::LLVMContext& ctx, llvm::DominatorTree& DT) {
+  if (F.empty()) return 0;
+  constexpr unsigned kMaxBlockInsts = 96;
+  constexpr unsigned kMaxSplitsPerRun = 64;
+  constexpr unsigned kMaxClonedInstsPerFn = 1024;
+
+  uint32_t peeled = 0;
+  unsigned total_cloned_insts = 0;
+  for (unsigned iter = 0; iter < kMaxSplitsPerRun; ++iter) {
+    ir::CfgReachabilityCache cfg_reach;
+    llvm::BasicBlock* target_hdr = nullptr;
+    llvm::SmallVector<llvm::BasicBlock*, 4> peel_preds;
+    llvm::SmallVector<llvm::BasicBlock*, 4> rem_preds;
+    bool chosen_dir = false;
+    bool chosen_all_rem_opposite = false;
+    unsigned chosen_inst_cnt = 0;
+
+    for (auto& Header : F) {
+      if (&Header == &F.getEntryBlock() || !DT.isReachableFromEntry(&Header) || Header.hasAddressTaken()) continue;
+      auto* br = llvm::dyn_cast<llvm::BranchInst>(Header.getTerminator());
+      if (!br || !br->isConditional()) continue;
+      llvm::BasicBlock* t_dst = br->getSuccessor(0);
+      llvm::BasicBlock* f_dst = br->getSuccessor(1);
+      if (t_dst == f_dst || t_dst == &Header || f_dst == &Header) continue;
+
+      llvm::Value* cond = br->getCondition();
+      if (!cond || llvm::isa<llvm::Constant>(cond)) continue;
+
+      unsigned inst_cnt = 0;
+      if (!can_duplicate_block_for_threading(Header, kMaxBlockInsts, inst_cnt)) continue;
+      if (total_cloned_insts + inst_cnt > kMaxClonedInstsPerFn) continue;
+
+      llvm::SmallVector<llvm::BasicBlock*, 8> preds;
+      llvm::DenseSet<llvm::BasicBlock*> pred_seen;
+      bool bad_preds = false;
+      for (llvm::BasicBlock* P : llvm::predecessors(&Header)) {
+        if (P == &Header || !DT.isReachableFromEntry(P) || !pred_seen.insert(P).second) {
+          bad_preds = true;
+          break;
+        }
+        preds.push_back(P);
+      }
+      if (bad_preds || preds.size() < 2) continue;
+
+      auto* cond_phi = llvm::dyn_cast<llvm::PHINode>(cond);
+      if (cond_phi && cond_phi->getParent() != &Header) cond_phi = nullptr;
+      auto cond_brs =
+          cond_phi ? llvm::SmallVector<std::pair<llvm::BranchInst*, bool>, 8>{} : collect_cond_branches(cond, &F);
+
+      llvm::SmallVector<std::optional<bool>, 8> pred_dirs;
+      pred_dirs.reserve(preds.size());
+      bool any_known = false;
+      for (llvm::BasicBlock* P : preds) {
+        std::optional<bool> d = resolve_pred_branch_dir(&Header, P, cond_phi, cond_brs, DT);
+        if (d.has_value()) any_known = true;
+        pred_dirs.push_back(d);
+      }
+      if (!any_known) continue;
+
+      const auto& reach_from_hdr = cfg_reach.non_empty_reachable_bbs(&Header);
+
+      bool found_dir = false;
+      for (bool known_dir : {false, true}) {
+        peel_preds.clear();
+        rem_preds.clear();
+        bool header_in_loop = false;
+        bool all_rem_in_loop = true;
+        bool all_rem_opposite = true;
+
+        for (size_t i = 0; i < preds.size(); ++i) {
+          llvm::BasicBlock* P = preds[i];
+          const bool p_in_loop = reach_from_hdr.contains(P);
+          if (!p_in_loop && pred_dirs[i].has_value() && *pred_dirs[i] == known_dir) {
+            peel_preds.push_back(P);
+          } else {
+            rem_preds.push_back(P);
+            if (p_in_loop) {
+              header_in_loop = true;
+            } else {
+              all_rem_in_loop = false;
+            }
+            if (!pred_dirs[i].has_value() || *pred_dirs[i] != !known_dir) {
+              all_rem_opposite = false;
+            }
+          }
+        }
+        if (peel_preds.empty() || rem_preds.empty()) continue;
+
+        llvm::BasicBlock* known_succ = known_dir ? t_dst : f_dst;
+        llvm::BasicBlock* other_succ = known_dir ? f_dst : t_dst;
+
+        if (header_in_loop) {
+          const bool known_reaches_hdr = cfg_reach.non_empty_reachable_bbs(known_succ).contains(&Header);
+          const bool other_reaches_hdr = cfg_reach.non_empty_reachable_bbs(other_succ).contains(&Header);
+          const bool allow_zero_trip_bypass = !known_reaches_hdr;
+          const bool allow_loop_rotation = all_rem_in_loop && !other_reaches_hdr;
+          bool allow_first_iter_flag = false;
+          if (all_rem_opposite) {
+            if (!other_reaches_hdr) {
+              allow_first_iter_flag = true;
+            } else if (all_rem_in_loop) {
+              // Compute the remaining loop SCC containing `Header` after folding `Header -> other_succ`
+              // and verify `known_succ` enters that SCC at most at one distinct block.
+              llvm::DenseSet<const llvm::BasicBlock*> from_other;
+              llvm::SmallVector<const llvm::BasicBlock*, 16> work;
+              from_other.insert(&Header);
+              if (from_other.insert(other_succ).second) {
+                work.push_back(other_succ);
+              }
+              while (!work.empty()) {
+                const llvm::BasicBlock* cur = work.pop_back_val();
+                for (const llvm::BasicBlock* succ : llvm::successors(cur)) {
+                  if (succ == &Header) continue;
+                  if (from_other.insert(succ).second) {
+                    work.push_back(succ);
+                  }
+                }
+              }
+              llvm::DenseSet<const llvm::BasicBlock*> rem_scc;
+              rem_scc.insert(&Header);
+              for (const llvm::BasicBlock* B : from_other) {
+                if (B != &Header && cfg_reach.non_empty_reachable_bbs(B).contains(&Header)) {
+                  rem_scc.insert(B);
+                }
+              }
+              llvm::DenseSet<const llvm::BasicBlock*> visited;
+              llvm::DenseSet<const llvm::BasicBlock*> scc_entries;
+              work.clear();
+              visited.insert(known_succ);
+              work.push_back(known_succ);
+              while (!work.empty()) {
+                const llvm::BasicBlock* cur = work.pop_back_val();
+                if (rem_scc.contains(cur)) {
+                  scc_entries.insert(cur);
+                  if (scc_entries.size() > 1) break;
+                  continue;
+                }
+                for (const llvm::BasicBlock* succ : llvm::successors(cur)) {
+                  if (visited.insert(succ).second) {
+                    work.push_back(succ);
+                  }
+                }
+              }
+              allow_first_iter_flag = (scc_entries.size() <= 1);
+            }
+          }
+          if (!allow_zero_trip_bypass && !allow_loop_rotation && !allow_first_iter_flag) {
+            continue;
+          }
+        }
+
+        target_hdr = &Header;
+        chosen_dir = known_dir;
+        chosen_all_rem_opposite = all_rem_opposite;
+        chosen_inst_cnt = inst_cnt;
+        found_dir = true;
+        break;
+      }
+      if (found_dir) break;
+    }
+
+    if (!target_hdr) break;
+
+    auto* br = llvm::cast<llvm::BranchInst>(target_hdr->getTerminator());
+    llvm::BasicBlock* t_dst = br->getSuccessor(0);
+    llvm::BasicBlock* f_dst = br->getSuccessor(1);
+    llvm::BasicBlock* known_succ = chosen_dir ? t_dst : f_dst;
+    llvm::BasicBlock* other_succ = chosen_dir ? f_dst : t_dst;
+
+    llvm::ValueToValueMapTy vmap_peel;
+    llvm::BasicBlock* header_peel =
+        clone_threaded_block(target_hdr, peel_preds, known_succ, ".peel", F, ctx, vmap_peel);
+
+    for (llvm::PHINode& phi : target_hdr->phis()) {
+      for (llvm::BasicBlock* P : peel_preds) {
+        int idx = phi.getBasicBlockIndex(P);
+        if (idx >= 0) {
+          phi.removeIncomingValue(static_cast<unsigned>(idx), /*DeletePHIIfEmpty=*/false);
+        }
+      }
+    }
+
+    if (chosen_all_rem_opposite) {
+      llvm::IRBuilder<> HB(br);
+      HB.CreateBr(other_succ);
+      br->eraseFromParent();
+      for (llvm::PHINode& phi : known_succ->phis()) {
+        for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+          if (phi.getIncomingBlock(i) == target_hdr) {
+            phi.setIncomingBlock(i, header_peel);
+            llvm::Value* iv = phi.getIncomingValue(i);
+            if (auto it = vmap_peel.find(iv); it != vmap_peel.end() && it->second) {
+              phi.setIncomingValue(i, it->second);
+            }
+          }
+        }
+      }
+    } else {
+      for (llvm::PHINode& phi : known_succ->phis()) {
+        const unsigned orig_n = phi.getNumIncomingValues();
+        for (unsigned i = 0; i < orig_n; ++i) {
+          if (phi.getIncomingBlock(i) == target_hdr) {
+            llvm::Value* iv = phi.getIncomingValue(i);
+            if (auto it = vmap_peel.find(iv); it != vmap_peel.end() && it->second) {
+              iv = it->second;
+            }
+            phi.addIncoming(iv, header_peel);
+          }
+        }
+      }
+    }
+
+    // Recompute reachability on the updated CFG before rewriting SSA uses so dead cycles
+    // (such as zero-trip bypassed loops) are skipped and then cleanly deleted.
+    DT.recalculate(F);
+
+    llvm::SmallVector<llvm::Instruction*, 32> header_defs;
+    for (llvm::Instruction& I : *target_hdr) {
+      if (!I.getType()->isVoidTy() && !I.use_empty()) {
+        header_defs.push_back(&I);
+      }
+    }
+    for (llvm::Instruction* def : header_defs) {
+      llvm::SmallVector<llvm::Use*, 8> ext_uses;
+      for (llvm::Use& U : def->uses()) {
+        auto* ui = llvm::dyn_cast<llvm::Instruction>(U.getUser());
+        if (!ui) continue;
+        if (!DT.isReachableFromEntry(ui->getParent())) continue;
+        if (auto* uphi = llvm::dyn_cast<llvm::PHINode>(ui)) {
+          llvm::BasicBlock* inc_bb = uphi->getIncomingBlock(U);
+          if (!DT.isReachableFromEntry(inc_bb) || inc_bb == target_hdr) continue;
+          ext_uses.push_back(&U);
+          continue;
+        }
+        if (ui->getParent() == target_hdr || ui->getParent() == header_peel) continue;
+        ext_uses.push_back(&U);
+      }
+      if (ext_uses.empty()) continue;
+      llvm::Value* vp = vmap_peel.lookup(def);
+      if (!vp) continue;
+      llvm::SSAUpdater updater;
+      updater.Initialize(def->getType(), def->getName());
+      updater.AddAvailableValue(target_hdr, def);
+      updater.AddAvailableValue(header_peel, vp);
+      for (llvm::Use* U : ext_uses) {
+        updater.RewriteUse(*U);
+      }
+    }
+
+    if (llvm::removeUnreachableBlocks(F)) {
+      DT.recalculate(F);
+    }
+    total_cloned_insts += chosen_inst_cnt;
+    ++peeled;
+  }
+  return peeled;
+}
+
 }  // namespace
 
 namespace passes {
@@ -1295,6 +1570,10 @@ uint32_t propagate_branch_conditions(llvm::Module& mod, llvm::FunctionAnalysisMa
     total += simplify_boolean_cone_branches(F, ctx, *dt);
     if (uint32_t threaded = thread_correlated_diamonds(F, ctx, *dt); threaded > 0) {
       total += threaded;
+      cfg_changed = true;
+    }
+    if (uint32_t peeled = thread_preheader_branches(F, ctx, *dt); peeled > 0) {
+      total += peeled;
       cfg_changed = true;
     }
     total += sink_pure_to_single_pred_succ(F, *dt);
