@@ -301,6 +301,15 @@ bool EvalState::has_written_mem(uint64_t at, uint32_t size) const {
   return false;
 }
 
+bool EvalState::has_defined_mem(uint64_t at, uint32_t size) const {
+  if (size == 0 || UINT64_MAX - at < size - 1) return false;
+  for (uint32_t i = 0; i < size; ++i) {
+    const uint8_t kind = mem_cell(at + i).kind;
+    if (kind == EvalCell::Known || kind == EvalCell::Part) return true;
+  }
+  return false;
+}
+
 void EvalState::forget_mem(uint64_t lo, uint64_t hi) {
   if (lo >= hi || mem_.empty()) return;
   const uint64_t first_base = lo & ~static_cast<uint64_t>(kMemPageBytes - 1);

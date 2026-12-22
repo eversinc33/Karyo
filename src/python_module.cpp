@@ -725,6 +725,22 @@ karyo::ConcolicOptions concolic_options_from_py(nb::handle cfg, std::vector<std:
   opts.call_boundary.stack_out_param_sync_bytes = nb::cast<uint64_t>(cb.attr("stack_out_param_sync_bytes"));
   opts.call_boundary.auto_noop_security_cookie = py_to_bool(cb.attr("auto_noop_security_cookie"));
   opts.call_boundary.speculative_indirect_tail_calls = py_to_bool(cb.attr("speculative_indirect_tail_calls"));
+  {
+    nb::object mica = cb.attr("max_inferred_call_arity");
+    if (PyBool_Check(mica.ptr()) || !PyLong_Check(mica.ptr())) {
+      throw nb::type_error("CallBoundarySpec.max_inferred_call_arity must be an int");
+    }
+    int overflow = 0;
+    const long long val = PyLong_AsLongLongAndOverflow(mica.ptr(), &overflow);
+    if (val == -1 && PyErr_Occurred()) throw nb::python_error();
+    if (overflow < 0 || (overflow == 0 && val < 0)) {
+      throw nb::value_error("CallBoundarySpec.max_inferred_call_arity must be >= 0");
+    }
+    if (overflow > 0 || static_cast<unsigned long long>(val) > std::numeric_limits<uint32_t>::max()) {
+      throw nb::value_error("CallBoundarySpec.max_inferred_call_arity exceeds uint32 range");
+    }
+    opts.call_boundary.max_inferred_call_arity = static_cast<uint32_t>(val);
+  }
   if (nb::object cc = cb.attr("custom_call_fn"); !cc.is_none()) {
     if (!PyCallable_Check(cc.ptr())) throw nb::type_error("CallBoundarySpec.custom_call_fn must be callable");
     auto slot = std::make_shared<PyCallbackSlot>(std::move(cc));

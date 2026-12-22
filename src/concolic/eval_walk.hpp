@@ -250,7 +250,7 @@ class EvalWalkEnv {
                                 uint64_t rsp_key, uint32_t split_id, VA from_addr = 0) const;
 
   int infer_stack_arity(const EvalState& state, VA sp_at_call, int min_arity,
-                        std::optional<int> max_stack_args = std::nullopt) const;
+                        std::optional<int> max_stack_args = std::nullopt, bool allow_opaque_slots = false) const;
   std::optional<int> x64_max_stack_args_for(VA target) const;
 
   struct CallAbiPlan {
@@ -260,6 +260,7 @@ class EvalWalkEnv {
     llvm::CallingConv::ID llvm_cc = llvm::CallingConv::C;
     uint32_t stdcall_pop = 0;
     uint32_t ret_bits = 0;
+    bool arity_inferred = false;
   };
   CallAbiPlan resolve_external_call_plan(const CallEffect& eff, const EvalState& state, VA sp_at_call,
                                          const CallAbiPlan* existing = nullptr,
@@ -981,6 +982,9 @@ class EvalWalk {
                                EvalState& st, WalkPathMeta& meta, const std::map<ValueId, uint64_t>& known,
                                const ValueFacts::Constraints& constraints, const std::optional<WalkRetMeta>& ret_meta,
                                bool bypass_defer);
+
+  bool is_unwritten_win64_arg_reg(const EvalState& st, uint32_t reg_off, int arg_idx, bool is_tail_sentinel) const;
+  void trim_inferred_win64_arity(EvalWalkEnv::CallAbiPlan& plan, const EvalState& st, bool is_tail_sentinel) const;
 
   void marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan, VA site_pc, VA sp_at_call,
                          EvalState& st, WalkPathMeta& meta, WalkCall& wcall, std::vector<VA>& out_ptr_args);

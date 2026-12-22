@@ -77,6 +77,9 @@ class EvalState {
   /// Returns true iff any byte in `[at, at + size)` is non-`Unset`.
   bool has_written_mem(uint64_t at, uint32_t size) const;
 
+  /// Returns true iff any byte in `[at, at + size)` is `Known` or `Part` (excluding `Unset` and `Opaque`).
+  bool has_defined_mem(uint64_t at, uint32_t size) const;
+
   /// Reassembles `size` cells (`1 <= size <= kMaxValueBytes`) into a `ValueId`, or `std::nullopt` on `Unset`/`Opaque`.
   static std::optional<ValueId> value_of(ValueGraph& g, const EvalCell* cells, uint32_t size);
 

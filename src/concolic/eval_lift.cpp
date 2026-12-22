@@ -97,6 +97,7 @@ class DirectSsaLifter {
     collect_rpo();
     compute_dominators();
     analyze_stack_needs();
+    compute_variadic_direct_symbols();
     setup_module_and_entry();
     precreate_blocks_and_phis();
     emit_all_nodes();
@@ -1093,8 +1094,9 @@ class DirectSsaLifter {
       arg_tys.push_back(iptr_ty_);
     }
 
-    auto* fty = wc.is_variadic ? llvm::FunctionType::get(ret_ty, /*isVarArg=*/true)
-                               : llvm::FunctionType::get(ret_ty, arg_tys, false);
+    const bool emit_variadic = wc.is_variadic || (!wc.is_indirect && variadic_direct_syms_.contains(wc.symbol));
+    auto* fty = emit_variadic ? llvm::FunctionType::get(ret_ty, /*isVarArg=*/true)
+                              : llvm::FunctionType::get(ret_ty, arg_tys, false);
     llvm::CallInst* ci = nullptr;
     llvm::Value* ind_target_v = nullptr;
     if (!wc.is_indirect) {
@@ -1471,6 +1473,41 @@ class DirectSsaLifter {
     }
   }
 
+  void compute_variadic_direct_symbols() {
+    struct SymCallShape {
+      size_t first_arity = 0;
+      uint32_t first_ret_bits = 0;
+      bool mixed_arity = false;
+      bool mixed_ret = false;
+      bool has_non_c_x86_cc = false;
+    };
+    std::unordered_map<std::string, SymCallShape> shapes;
+    const auto& nodes = walk_.nodes();
+    for (uint32_t nid : dom_order_) {
+      if (walk_.is_pending(nid)) continue;
+      const WalkNode& n = nodes[nid];
+      if (!n.call || n.call->is_indirect || n.call->symbol.empty() || n.call->symbol == func_name_) continue;
+      const WalkCall& wc = *n.call;
+      const uint32_t eff_ret_bits = (arch_ == Arch::X86 && wc.ret_bits == 64u) ? 64u : ptr_bits_;
+      const bool non_c = (arch_ == Arch::X86 && wc.llvm_cc != llvm::CallingConv::C);
+      auto [it, inserted] = shapes.try_emplace(wc.symbol);
+      if (inserted) {
+        it->second.first_arity = wc.arguments.size();
+        it->second.first_ret_bits = eff_ret_bits;
+        it->second.has_non_c_x86_cc = non_c;
+      } else {
+        if (wc.arguments.size() != it->second.first_arity) it->second.mixed_arity = true;
+        if (eff_ret_bits != it->second.first_ret_bits) it->second.mixed_ret = true;
+        if (non_c) it->second.has_non_c_x86_cc = true;
+      }
+    }
+    for (const auto& [sym, sh] : shapes) {
+      if (sh.mixed_arity && !sh.mixed_ret && !sh.has_non_c_x86_cc) {
+        variadic_direct_syms_.insert(sym);
+      }
+    }
+  }
+
   void finalize_module_metadata() {
     const auto& nodes = walk_.nodes();
     for (uint32_t nid : dom_order_) {
@@ -1536,6 +1573,7 @@ class DirectSsaLifter {
   std::unordered_map<uint64_t, std::string> site_id_to_ssa_;
   std::unordered_map<uint64_t, std::string> site_id_to_preview_;
   std::unordered_map<uint32_t, std::string> node_id_to_bname_;
+  std::unordered_set<std::string> variadic_direct_syms_;
 };
 
 }  // namespace

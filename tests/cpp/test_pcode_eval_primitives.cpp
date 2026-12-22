@@ -409,6 +409,11 @@ TEST(PCodeEvalPrimitivesTest, EvalStateCowOpaqueCrossPageAndRunLimitedMerge) {
   EXPECT_EQ(s1.read_mem(g, cross_va, 8), sym64);
   EXPECT_TRUE(s1.has_written_mem(cross_va + 7, 1));
   EXPECT_FALSE(s1.has_written_mem(cross_va + 8, 8));
+  EXPECT_TRUE(s1.has_defined_mem(cross_va, 8));
+  EXPECT_TRUE(s1.has_defined_mem(cross_va + 7, 1));
+  EXPECT_FALSE(s1.has_defined_mem(cross_va + 8, 8));
+  EXPECT_FALSE(s1.has_defined_mem(cross_va, 0));
+  EXPECT_FALSE(s1.has_defined_mem(UINT64_MAX - 1ULL, 4));
 
   // Partial overwrite of low 2 bytes of symbolic slot reassembles via `PIECE(SUBPIECE(sym64, 2), const16)`.
   s1.write_mem(g, cross_va, 2, g.constant(0xBEEF, 16));
@@ -426,6 +431,11 @@ TEST(PCodeEvalPrimitivesTest, EvalStateCowOpaqueCrossPageAndRunLimitedMerge) {
   EXPECT_EQ(s1.mem_cell(0x200100ULL).kind, karyo::EvalCell::Opaque);  // aligned interior page uses shared opaque page
   EXPECT_EQ(s1.mem_cell(0x20020FULL).kind, karyo::EvalCell::Opaque);
   EXPECT_EQ(s1.mem_cell(0x200210ULL).kind, karyo::EvalCell::Unset);
+  EXPECT_TRUE(s1.has_written_mem(0x200014ULL, 8));
+  EXPECT_FALSE(s1.has_defined_mem(0x200014ULL, 8));
+  EXPECT_TRUE(s1.has_written_mem(0x200100ULL, 8));
+  EXPECT_FALSE(s1.has_defined_mem(0x200100ULL, 8));
+  EXPECT_TRUE(s1.has_defined_mem(0x200010ULL, 8));  // low 4 bytes Known, high 4 bytes Opaque
   EXPECT_FALSE(s1.read_mem(g, 0x200010ULL, 8).has_value());
   EXPECT_EQ(s1.read_known_mem(0x200010ULL, 4), 0xCAFEBABEULL);
 

@@ -1295,26 +1295,72 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       int arity = eff.arity;
       llvm::CallingConv::ID x86_cc = call->getCallingConv();
       llvm::Function* existing = mod_->getFunction(eff.symbol_name);
-      const bool use_existing_sig = existing != nullptr && !eff.is_variadic;
-      if (use_existing_sig) {
-        if (existing->getReturnType() != ret_ty || existing->isVarArg()) continue;
-        bool sig_ok = true;
-        for (const llvm::Argument& arg : existing->args()) {
-          if (arg.getType() != iptr_ty) {
-            sig_ok = false;
-            break;
-          }
-        }
-        if (!sig_ok) continue;
-        arity = static_cast<int>(existing->arg_size());
-        if (ctx_.arch == Arch::X86) {
-          if (!existing->use_empty()) {
-            x86_cc = existing->getCallingConv();
-          } else {
+      bool emit_variadic = eff.is_variadic;
+      bool promote_existing_to_vararg = false;
+      llvm::SmallVector<llvm::CallInst*, 8> existing_calls_to_promote;
+      const bool can_use_vararg_cc =
+          (ctx_.arch == Arch::X86_64) ||
+          (x86_cc == llvm::CallingConv::C && (!existing || existing->getCallingConv() == llvm::CallingConv::C));
+
+      if (existing != nullptr && !eff.is_variadic) {
+        if (existing->getReturnType() != ret_ty) continue;
+        if (existing->isVarArg()) {
+          if (!can_use_vararg_cc || existing->arg_size() != 0) continue;
+          if (ctx_.arch == Arch::X86) {
             uint32_t tmp_pop = eff.stdcall_pop_bytes;
             int reg_cnt = 0;
             map_x86_calling_conv(eff.calling_conv, x86_cc, tmp_pop, x86_cc, reg_cnt);
+            reconcile_x86_stack_pop_arity(x86_cc, tmp_pop, reg_cnt, arity);
+            if (arity < 0) {
+              arity = static_cast<int>(call->arg_size());
+            }
             finalize_x86_calling_conv(eff.calling_conv, arity, /*allow_synth_pop=*/false, tmp_pop, x86_cc, reg_cnt);
+            if (x86_cc != llvm::CallingConv::C) continue;
+          } else if (arity < 0) {
+            arity = static_cast<int>(call->arg_size());
+          }
+          emit_variadic = true;
+        } else {
+          bool sig_ok = true;
+          for (const llvm::Argument& arg : existing->args()) {
+            if (arg.getType() != iptr_ty) {
+              sig_ok = false;
+              break;
+            }
+          }
+          if (!sig_ok) continue;
+          const bool need_vararg_promote =
+              (eff.arity < 0) && (call->arg_size() != existing->arg_size()) &&
+              (ctx_.arch == Arch::X86_64 || (eff.calling_conv == X86CallingConv::Auto && eff.stdcall_pop_bytes == 0) ||
+               eff.calling_conv == X86CallingConv::Cdecl);
+          if (need_vararg_promote) {
+            if (!existing->isDeclaration() || !can_use_vararg_cc) continue;
+            bool uses_ok = true;
+            for (const llvm::Use& u : existing->uses()) {
+              auto* ci = llvm::dyn_cast<llvm::CallInst>(u.getUser());
+              if (!ci || !ci->isCallee(&u) || ci->getCalledFunction() != existing || ci->getType() != ret_ty ||
+                  ci->getCallingConv() != existing->getCallingConv()) {
+                uses_ok = false;
+                break;
+              }
+              existing_calls_to_promote.push_back(ci);
+            }
+            if (!uses_ok) continue;
+            arity = static_cast<int>(call->arg_size());
+            emit_variadic = true;
+            promote_existing_to_vararg = true;
+          } else {
+            arity = static_cast<int>(existing->arg_size());
+            if (ctx_.arch == Arch::X86) {
+              if (!existing->use_empty()) {
+                x86_cc = existing->getCallingConv();
+              } else {
+                uint32_t tmp_pop = eff.stdcall_pop_bytes;
+                int reg_cnt = 0;
+                map_x86_calling_conv(eff.calling_conv, x86_cc, tmp_pop, x86_cc, reg_cnt);
+                finalize_x86_calling_conv(eff.calling_conv, arity, /*allow_synth_pop=*/false, tmp_pop, x86_cc, reg_cnt);
+              }
+            }
           }
         }
       } else {
@@ -1350,9 +1396,27 @@ bool ConcolicPostOptimizer::resolve_folded_constant_indirect_calls() {
       }
       if (!args_ok) continue;
 
+      if (promote_existing_to_vararg) {
+        auto* vararg_ty = llvm::FunctionType::get(ret_ty, /*isVarArg=*/true);
+        const std::string sym_name = existing->getName().str();
+        existing->setName(sym_name + ".old_fixed");
+        auto* vararg_fn = llvm::Function::Create(vararg_ty, llvm::GlobalValue::ExternalLinkage, sym_name, mod_);
+        vararg_fn->setCallingConv(existing->getCallingConv());
+        vararg_fn->setUnnamedAddr(existing->getUnnamedAddr());
+        vararg_fn->setDSOLocal(existing->isDSOLocal());
+        if (existing->getAttributes().getFnAttrs().hasAttributes()) {
+          vararg_fn->addFnAttrs(llvm::AttrBuilder(*lctx_, existing->getAttributes().getFnAttrs()));
+        }
+        for (llvm::CallInst* ci : existing_calls_to_promote) {
+          ci->setCalledFunction(vararg_ty, vararg_fn);
+        }
+        existing->eraseFromParent();
+        existing = vararg_fn;
+      }
+
       std::vector<llvm::Type*> arg_tys(static_cast<size_t>(arity), iptr_ty);
-      auto* ext_ty = eff.is_variadic ? llvm::FunctionType::get(ret_ty, /*isVarArg=*/true)
-                                     : llvm::FunctionType::get(ret_ty, arg_tys, false);
+      auto* ext_ty = emit_variadic ? llvm::FunctionType::get(ret_ty, /*isVarArg=*/true)
+                                   : llvm::FunctionType::get(ret_ty, arg_tys, false);
       llvm::FunctionCallee ext_fn = (existing && existing->getFunctionType() != ext_ty)
                                         ? llvm::FunctionCallee(ext_ty, existing)
                                         : mod_->getOrInsertFunction(eff.symbol_name, ext_ty);

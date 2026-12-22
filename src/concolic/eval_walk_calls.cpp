@@ -524,7 +524,12 @@ void EvalWalk::handle_control_transfer(uint32_t node_id, VA site_pc, VA call_nex
             const int ind_arity =
                 (env_.arch() == Arch::X86)
                     ? (site_eff ? site_eff->arity : -1)
-                    : ((site_eff && site_eff->arity >= 0) ? site_eff->arity : std::max<int>(4, opts.num_args));
+                    : ((site_eff && site_eff->arity >= 0)
+                           ? site_eff->arity
+                           : (is_tail_sentinel
+                                  ? static_cast<int>(std::min<uint32_t>(std::max<uint32_t>(4u, opts.num_args),
+                                                                        static_cast<uint32_t>(kMaxCallArity)))
+                                  : 4));
             apply_indirect_call(node_id, target_val, ind_arity, site_pc, call_next_va, is_tail_sentinel,
                                 site_eff ? &*site_eff : nullptr, is_call, ret_meta, st, meta, known, constraints);
             return;
@@ -562,6 +567,58 @@ void EvalWalk::handle_control_transfer(uint32_t node_id, VA site_pc, VA call_nex
 // ---------------------------------------------------------------------------
 // Shared call-boundary marshaling, clobbering, and return helpers
 // ---------------------------------------------------------------------------
+
+bool EvalWalk::is_unwritten_win64_arg_reg(const EvalState& st, uint32_t reg_off, int arg_idx,
+                                          bool is_tail_sentinel) const {
+  const uint32_t pb = env_.ptr_bytes();
+  const bool allow_entry_reg = !is_tail_sentinel && static_cast<uint32_t>(arg_idx) >= env_.opts().num_args;
+  UnknownOrigin::Kind expected_kind = UnknownOrigin::Kind::CallClobberReg;
+  uint32_t expected_node_id = 0;
+  uint64_t expected_clobber_site = 0;
+  ValueId expected_entry_val = 0;
+  for (uint32_t b = 0; b < pb; ++b) {
+    const EvalCell c = st.reg_cell(reg_off + b);
+    if (c.kind != EvalCell::Part || c.value == 0 || c.value >= graph_.size()) return false;
+    if (graph_.node(c.value).kind != ValueGraph::Kind::Unknown) return false;
+    auto oit = unknown_origins_.find(c.value);
+    if (oit == unknown_origins_.end()) return false;
+    const UnknownOrigin& orig = oit->second;
+    const bool ok_kind = (orig.kind == UnknownOrigin::Kind::CallClobberReg) ||
+                         (allow_entry_reg && orig.kind == UnknownOrigin::Kind::EntryReg);
+    if (!ok_kind) return false;
+    const uint64_t byte_off = static_cast<uint64_t>(reg_off) + b;
+    if (byte_off < orig.offset || byte_off - orig.offset >= orig.size) return false;
+    if (c.index != static_cast<uint8_t>(byte_off - orig.offset)) return false;
+    if (b == 0) {
+      expected_kind = orig.kind;
+      expected_node_id = orig.node_id;
+      expected_clobber_site = orig.clobber_site;
+      expected_entry_val = c.value;
+    } else {
+      if (orig.kind != expected_kind || orig.node_id != expected_node_id ||
+          orig.clobber_site != expected_clobber_site) {
+        return false;
+      }
+      if (expected_kind == UnknownOrigin::Kind::EntryReg && c.value != expected_entry_val) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void EvalWalk::trim_inferred_win64_arity(EvalWalkEnv::CallAbiPlan& plan, const EvalState& st,
+                                         bool is_tail_sentinel) const {
+  if (env_.arch() != Arch::X86_64 || !plan.arity_inferred || plan.arity <= 0 || plan.arity > 4) return;
+  static constexpr const char* kWin64Regs[4] = {"RCX", "RDX", "R8", "R9"};
+  const uint32_t pb = env_.ptr_bytes();
+  for (int a = plan.arity - 1; a >= 0; --a) {
+    auto slot = env_.layout().find_reg(kWin64Regs[a]);
+    if (!slot || slot->second < pb) break;
+    if (!is_unwritten_win64_arg_reg(st, slot->first, a, is_tail_sentinel)) break;
+    plan.arity = a;
+  }
+}
 
 void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan, VA site_pc, VA sp_at_call,
                                  EvalState& st, WalkPathMeta& meta, WalkCall& wcall, std::vector<VA>& out_ptr_args) {
@@ -879,9 +936,10 @@ void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA t
   const bool is_tail_sentinel =
       !is_call && sp_at_call != 0 && env_.read_concrete_mem_u64(st, meta, sp_at_call, pb) == env_.opts().sentinel_va;
   const std::optional<int> max_stk_args = (eff.arity < 0) ? env_.x64_max_stack_args_for(target_va) : std::nullopt;
-  const EvalWalkEnv::CallAbiPlan plan =
+  EvalWalkEnv::CallAbiPlan plan =
       env_.resolve_external_call_plan(eff, st, sp_at_call, existing_sig, max_stk_args, is_tail_sentinel);
-  if (!eff.symbol_name.empty() && !existing_sig && !eff.is_variadic) {
+  trim_inferred_win64_arity(plan, st, is_tail_sentinel);
+  if (!eff.symbol_name.empty() && !existing_sig && !eff.is_variadic && !plan.arity_inferred) {
     declared_extern_sigs_.emplace(eff.symbol_name, plan);
   }
 
@@ -933,8 +991,9 @@ void EvalWalk::apply_indirect_call(uint32_t node_id, ValueId target_val, int ari
 
   const uint32_t pb = env_.ptr_bytes();
   const VA sp_at_call = st.read_known_reg(env_.layout().sp_off(), pb).value_or(0);
-  const EvalWalkEnv::CallAbiPlan plan =
+  EvalWalkEnv::CallAbiPlan plan =
       env_.resolve_indirect_call_plan(arity, eff_override, st, sp_at_call, is_tail_sentinel);
+  trim_inferred_win64_arity(plan, st, is_tail_sentinel);
 
   WalkCall wcall;
   wcall.is_indirect = true;

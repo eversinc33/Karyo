@@ -6856,3 +6856,942 @@ TEST(EvalWalkTest, MultiLeafStackAddrProofAndOutOfFrameCanonicalCollapse) {
     EXPECT_EQ(ret_nodes, 1);
   }
 }
+
+TEST(EvalWalkTest, IndirectCallArityInferenceAndClobberTrim) {
+  constexpr VA base = 0x140001000ULL;
+  constexpr VA base32 = 0x00401000ULL;
+
+  auto find_non_intrinsic_calls = [](const llvm::Function& fn) {
+    std::vector<const llvm::CallInst*> out;
+    for (const llvm::BasicBlock& bb : fn) {
+      for (const llvm::Instruction& inst : bb) {
+        if (const auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+          if (const llvm::Function* callee = ci->getCalledFunction()) {
+            if (callee->isIntrinsic() || intrinsics::classify(callee->getName()) != intrinsics::Kind::None) continue;
+          }
+          out.push_back(ci);
+        }
+      }
+    }
+    return out;
+  };
+
+  auto count_live_clobber_reg_calls = [](const llvm::Module& mod) {
+    size_t count = 0;
+    for (const llvm::Function& f : mod) {
+      if (!f.getName().starts_with(intrinsics::kClobberRegPrefix)) continue;
+      for (const llvm::User* u : f.users()) {
+        if (llvm::isa<llvm::CallBase>(u)) ++count;
+      }
+    }
+    return count;
+  };
+
+  // Subtest A: Back-to-back indirect Win64 calls after stack-pointer clobber (`Opaque`) + `emit_coff_object()`.
+  // Call #1 passes `lea rdx, [rsp+0x20]` (`sp_at_call + 0x28`), clobbering `[sp_at_call+0x28 .. stack_top)`
+  // to `Opaque` and clobbering `rcx, rdx, r8, r9` with `CallClobberReg`.
+  // Call #2 sets `rcx = rax; edx = 1; call rbx` with ZERO `site_effects`: must get arity 2 (not 32, not 4),
+  // leave zero live `@karyo.intrinsic.clobber_reg` calls, and compile cleanly via `emit_coff_object()`.
+  for (uint32_t caller_num_args : {2u, 4u}) {
+    const std::vector<uint8_t> code = {
+        0x53,                                      // push rbx
+        0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00,  // sub rsp, 0x100
+        0x48, 0x8B, 0x59, 0x08,                    // mov rbx, [rcx+8]
+        0x48, 0x8B, 0x01,                          // mov rax, [rcx]
+        0x48, 0x8D, 0x54, 0x24, 0x20,              // lea rdx, [rsp+0x20]
+        0xFF, 0xD0,                                // call rax
+        0x48, 0x89, 0xC1,                          // mov rcx, rax
+        0xBA, 0x01, 0x00, 0x00, 0x00,              // mov edx, 1
+        0xFF, 0xD3,                                // call rbx
+        0x48, 0x81, 0xC4, 0x00, 0x01, 0x00, 0x00,  // add rsp, 0x100
+        0x5B,                                      // pop rbx
+        0xC3,                                      // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = caller_num_args;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    std::string verr;
+    EXPECT_TRUE(rep.module->verify(&verr)) << verr << "\n" << rep.module->to_ir_string();
+    EXPECT_EQ(rep.vm_exits, 1u);
+    EXPECT_EQ(count_live_clobber_reg_calls(rep.module->module()), 0u) << rep.module->to_ir_string();
+
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 2u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->arg_size(), caller_num_args) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[1]->arg_size(), 2u) << rep.module->to_ir_string();
+
+    std::vector<uint8_t> coff;
+    EXPECT_NO_THROW(coff = rep.module->emit_coff_object()) << rep.module->to_ir_string();
+    EXPECT_FALSE(coff.empty());
+  }
+
+  // Subtest B: High-arity caller (`num_args = 6`) making non-tail indirect calls must NOT inherit `min_arity = 6`.
+  {
+    const std::vector<uint8_t> code = {
+        0x53,                    // push rbx
+        0x48, 0x83, 0xEC, 0x40,  // sub rsp, 0x40
+        0x48, 0x8B, 0x59, 0x08,  // mov rbx, [rcx+8]
+        0x48, 0x8B, 0x01,        // mov rax, [rcx]
+        0xFF, 0xD0,              // call rax (Call #1: arity 4, NOT 6)
+        0x48, 0x89, 0xC1,        // mov rcx, rax
+        0xFF, 0xD3,              // call rbx (Call #2: 1-arg indirect call -> arity 1, NOT 6)
+        0x48, 0x83, 0xC4, 0x40,  // add rsp, 0x40
+        0x5B,                    // pop rbx
+        0xC3,                    // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 6;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    ASSERT_NE(rep.module, nullptr);
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 2u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->arg_size(), 4u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[1]->arg_size(), 1u) << rep.module->to_ir_string();
+    EXPECT_EQ(count_live_clobber_reg_calls(rep.module->module()), 0u);
+    EXPECT_NO_THROW(static_cast<void>(rep.module->emit_coff_object()));
+  }
+
+  // Subtest C: Caller with `num_args = 1`:
+  //   (1) 1-arg indirect `call rax` trims trailing untouched `EntryReg`s `rdx, r8, r9` -> arity 1 + COFF compiles.
+  //   (2) Explicit copy of another `EntryReg` (`mov rdx, rbx`) must NOT trim `rdx` -> arity 2.
+  //   (3) Non-trailing gap (`mov r8d, 5`, leaving `rdx` untouched) stops at `r8` -> arity 3.
+  {
+    const std::vector<uint8_t> code1 = {
+        0x48, 0x83, 0xEC, 0x28,        // sub rsp, 0x28
+        0x48, 0x8B, 0x01,              // mov rax, [rcx]
+        0xB9, 0x11, 0x00, 0x00, 0x00,  // mov ecx, 0x11
+        0xFF, 0xD0,                    // call rax
+        0x48, 0x83, 0xC4, 0x28,        // add rsp, 0x28
+        0xC3,                          // ret
+    };
+    WalkHarness h(build_pe64(code1, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->arg_size(), 1u) << rep.module->to_ir_string();
+    EXPECT_NO_THROW(static_cast<void>(rep.module->emit_coff_object())) << rep.module->to_ir_string();
+  }
+  {
+    const std::vector<uint8_t> code_copy_entry = {
+        0x48, 0x83, 0xEC, 0x28,  // sub rsp, 0x28
+        0x48, 0x8B, 0x01,        // mov rax, [rcx]
+        0x48, 0x89, 0xDA,        // mov rdx, rbx (EntryReg from RBX, NOT untouched RDX!)
+        0xFF, 0xD0,              // call rax
+        0x48, 0x83, 0xC4, 0x28,  // add rsp, 0x28
+        0xC3,                    // ret
+    };
+    WalkHarness h(build_pe64(code_copy_entry, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->arg_size(), 2u) << rep.module->to_ir_string();
+  }
+  {
+    const std::vector<uint8_t> code_gap = {
+        0x48, 0x83, 0xEC, 0x28,              // sub rsp, 0x28
+        0x48, 0x8B, 0x01,                    // mov rax, [rcx]
+        0x41, 0xB8, 0x05, 0x00, 0x00, 0x00,  // mov r8d, 5 (gap in RDX!)
+        0xFF, 0xD0,                          // call rax
+        0x48, 0x83, 0xC4, 0x28,              // add rsp, 0x28
+        0xC3,                                // ret
+    };
+    WalkHarness h(build_pe64(code_gap, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->arg_size(), 3u) << rep.module->to_ir_string();
+  }
+
+  // Subtest D: Genuine caller-written 5th stack arg (`[rsp+0x20]` == `[sp_at_call+0x28]`) still infers arity 5.
+  {
+    const std::vector<uint8_t> code = {
+        0x48, 0x83, 0xEC, 0x38,                                // sub rsp, 0x38
+        0x48, 0x8B, 0x01,                                      // mov rax, [rcx]
+        0x48, 0xC7, 0x44, 0x24, 0x20, 0x55, 0x00, 0x00, 0x00,  // mov qword ptr [rsp+0x20], 0x55
+        0xFF, 0xD0,                                            // call rax
+        0x48, 0x83, 0xC4, 0x38,                                // add rsp, 0x38
+        0xC3,                                                  // ret
+    };
+    WalkHarness h(build_pe64(code, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 4;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->arg_size(), 5u) << rep.module->to_ir_string();
+    auto* arg4 = llvm::dyn_cast<llvm::ConstantInt>(calls[0]->getArgOperand(4));
+    ASSERT_NE(arg4, nullptr);
+    EXPECT_EQ(arg4->getZExtValue(), 0x55ULL);
+  }
+
+  // Subtest E: `max_inferred_call_arity` caps inferred arity (`4` and `2`), NEVER clamping explicit `site_effects`
+  // or x86 `stdcall_pop_bytes`.
+  {
+    // Caller initializes locals at `[rsp+0x20..+0x50)` before indirect `call rax`.
+    std::vector<uint8_t> code = {
+        0x48, 0x83, 0xEC, 0x68,  // sub rsp, 0x68
+        0x48, 0x8B, 0x01,        // mov rax, [rcx]
+    };
+    for (int i = 0; i < 6; ++i) {
+      const uint8_t disp = static_cast<uint8_t>(0x20 + i * 8);
+      code.insert(code.end(), {0x48, 0xC7, 0x44, 0x24, disp, static_cast<uint8_t>(0x10 + i), 0x00, 0x00, 0x00});
+    }
+    const VA call_va = base + code.size();
+    code.insert(code.end(), {
+                                0xFF, 0xD0,              // call rax
+                                0x48, 0x83, 0xC4, 0x68,  // add rsp, 0x68
+                                0xC3,                    // ret
+                            });
+
+    auto run_with = [&](uint32_t max_inf, std::optional<CallEffect> seff) -> unsigned {
+      WalkHarness h(build_pe64(code, {}));
+      ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      opts.num_args = 4;
+      opts.call_boundary.max_inferred_call_arity = max_inf;
+      if (seff) opts.call_boundary.site_effects[call_va] = *seff;
+      opts.post_opt.level = ConcolicOptLevel::Full;
+      ConcolicReport rep = explorer.explore(h.ov, opts);
+      const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+      EXPECT_NE(fn, nullptr);
+      const auto calls = find_non_intrinsic_calls(*fn);
+      EXPECT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+      return calls.empty() ? 0u : calls[0]->arg_size();
+    };
+
+    EXPECT_EQ(run_with(0u, std::nullopt), 10u);
+    EXPECT_EQ(run_with(4u, std::nullopt), 4u);
+    EXPECT_EQ(run_with(2u, std::nullopt), 2u);
+    CallEffect explicit6;
+    explicit6.symbol_name = "";
+    explicit6.arity = 6;
+    EXPECT_EQ(run_with(4u, explicit6), 6u);
+  }
+  {
+    // Standard Win64 minimal-shadow prologue (`push rbx; sub rsp, 0x20; call rax`) places saved `rbx`
+    // right at `[rsp+0x20]` (`[sp_at_call+0x28]`). Setting `max_inferred_call_arity = 4` prevents
+    // pulling the saved callee-saved register as a 5th stack argument so `emit_coff_object()` succeeds.
+    const std::vector<uint8_t> code_min_frame = {
+        0x53,                    // push rbx
+        0x48, 0x83, 0xEC, 0x20,  // sub rsp, 0x20
+        0x48, 0x8B, 0x01,        // mov rax, [rcx]
+        0xFF, 0xD0,              // call rax
+        0x48, 0x83, 0xC4, 0x20,  // add rsp, 0x20
+        0x5B,                    // pop rbx
+        0xC3,                    // ret
+    };
+    WalkHarness h(build_pe64(code_min_frame, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.call_boundary.max_inferred_call_arity = 4;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->arg_size(), 2u) << rep.module->to_ir_string();
+    EXPECT_NO_THROW(static_cast<void>(rep.module->emit_coff_object())) << rep.module->to_ir_string();
+  }
+  {
+    // x86-32: 6 pushed args + `call eax` with `site_effects` `arity = -1, stdcall_pop_bytes = 24`
+    // and `max_inferred_call_arity = 4` must NOT clamp `stdcall_pop_bytes`.
+    std::vector<uint8_t> code32 = {
+        0x8B, 0x01,  // mov eax, [ecx]
+    };
+    for (uint8_t i = 0; i < 6; ++i) {
+      code32.push_back(0x6A);
+      code32.push_back(static_cast<uint8_t>(i + 1));  // push imm8
+    }
+    const VA call_va32 = base32 + code32.size();
+    code32.insert(code32.end(), {
+                                    0xFF, 0xD0,  // call eax
+                                    0xC3,        // ret
+                                });
+    WalkHarness h(build_pe32(code32));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base32;
+    opts.num_args = 1;
+    opts.call_boundary.max_inferred_call_arity = 4;
+    CallEffect eff32;
+    eff32.symbol_name = "";
+    eff32.arity = -1;
+    eff32.stdcall_pop_bytes = 24;
+    opts.call_boundary.site_effects[call_va32] = eff32;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_EQ(rep.vm_exits, 1u);
+    const llvm::Function* fn = rep.module->module().getFunction("sub_401000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->arg_size(), 6u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->getCallingConv(), llvm::CallingConv::X86_StdCall);
+  }
+
+  // Subtest F: Named `site_effects` with `arity = -1` auto-populates `win32_abi_db` ABI (arity, x86 stdcall_pop,
+  // noreturn) while preserving user-explicit fields (`preserved_regs`, `clobber_ranges`).
+  {
+    const std::vector<uint8_t> code64 = {
+        0x48, 0x83, 0xEC, 0x38,  // sub rsp, 0x38
+        0x48, 0x8B, 0x01,        // mov rax, [rcx]
+        0xFF, 0xD0,              // call rax (at base + 7)
+        0x48, 0x83, 0xC4, 0x38,  // add rsp, 0x38
+        0xC3,                    // ret
+    };
+    const VA call_va = base + 7;
+
+    // 1. VirtualAlloc -> arity 4
+    {
+      WalkHarness h(build_pe64(code64, {}));
+      ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      opts.num_args = 4;
+      CallEffect eff;
+      eff.symbol_name = "VirtualAlloc";
+      eff.arity = -1;
+      opts.call_boundary.site_effects[call_va] = eff;
+      opts.post_opt.level = ConcolicOptLevel::Full;
+      ConcolicReport rep = explorer.explore(h.ov, opts);
+      const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+      ASSERT_NE(fn, nullptr);
+      const auto calls = find_non_intrinsic_calls(*fn);
+      ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+      ASSERT_NE(calls[0]->getCalledFunction(), nullptr);
+      EXPECT_EQ(calls[0]->getCalledFunction()->getName(), "VirtualAlloc");
+      EXPECT_EQ(calls[0]->arg_size(), 4u);
+    }
+
+    // 2. NtAllocateVirtualMemory -> arity 6 (even with max_inferred_call_arity = 4)
+    {
+      WalkHarness h(build_pe64(code64, {}));
+      ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      opts.num_args = 4;
+      opts.call_boundary.max_inferred_call_arity = 4;
+      CallEffect eff;
+      eff.symbol_name = "NtAllocateVirtualMemory";
+      eff.arity = -1;
+      opts.call_boundary.site_effects[call_va] = eff;
+      opts.post_opt.level = ConcolicOptLevel::Full;
+      ConcolicReport rep = explorer.explore(h.ov, opts);
+      const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+      ASSERT_NE(fn, nullptr);
+      const auto calls = find_non_intrinsic_calls(*fn);
+      ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+      ASSERT_NE(calls[0]->getCalledFunction(), nullptr);
+      EXPECT_EQ(calls[0]->getCalledFunction()->getName(), "NtAllocateVirtualMemory");
+      EXPECT_EQ(calls[0]->arg_size(), 6u);
+    }
+
+    // 3. ExitProcess with `arity = -1` -> arity 1 + noreturn
+    {
+      WalkHarness h(build_pe64(code64, {}));
+      ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      opts.num_args = 1;
+      CallEffect eff;
+      eff.symbol_name = "ExitProcess";
+      eff.arity = -1;
+      opts.call_boundary.site_effects[call_va] = eff;
+      opts.post_opt.level = ConcolicOptLevel::Full;
+      ConcolicReport rep = explorer.explore(h.ov, opts);
+      EXPECT_EQ(rep.vm_exits, 0u);
+      const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+      ASSERT_NE(fn, nullptr);
+      const auto calls = find_non_intrinsic_calls(*fn);
+      ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+      ASSERT_NE(calls[0]->getCalledFunction(), nullptr);
+      EXPECT_EQ(calls[0]->getCalledFunction()->getName(), "ExitProcess");
+      EXPECT_EQ(calls[0]->arg_size(), 1u);
+      EXPECT_TRUE(calls[0]->doesNotReturn());
+    }
+
+    // 4. x86-32 VirtualAlloc with `arity = -1` -> arity 4, x86_stdcallcc, stdcall_pop = 16
+    {
+      const std::vector<uint8_t> code32 = {
+          0x8B, 0x01,  // mov eax, [ecx]
+          0x6A, 0x40,  // push 0x40
+          0x6A, 0x30,  // push 0x30
+          0x6A, 0x20,  // push 0x20
+          0x6A, 0x10,  // push 0x10
+          0xFF, 0xD0,  // call eax (at base32 + 10)
+          0xC3,        // ret
+      };
+      WalkHarness h(build_pe32(code32));
+      ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+      ConcolicOptions opts;
+      opts.entry_va = base32;
+      opts.num_args = 1;
+      CallEffect eff;
+      eff.symbol_name = "VirtualAlloc";
+      eff.arity = -1;
+      opts.call_boundary.site_effects[base32 + 10] = eff;
+      opts.post_opt.level = ConcolicOptLevel::Full;
+      ConcolicReport rep = explorer.explore(h.ov, opts);
+      EXPECT_EQ(rep.vm_exits, 1u);
+      const llvm::Function* fn = rep.module->module().getFunction("sub_401000");
+      ASSERT_NE(fn, nullptr);
+      const auto calls = find_non_intrinsic_calls(*fn);
+      ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+      ASSERT_NE(calls[0]->getCalledFunction(), nullptr);
+      EXPECT_EQ(calls[0]->getCalledFunction()->getName(), "VirtualAlloc");
+      EXPECT_EQ(calls[0]->arg_size(), 4u);
+      EXPECT_EQ(calls[0]->getCallingConv(), llvm::CallingConv::X86_StdCall);
+    }
+
+    // 5. Preserves user-explicit `preserved_regs` and `clobber_ranges` while filling `win32_abi_db` arity.
+    {
+      // mov rax, 0x140003000; mov qword ptr [rax], 0x42; mov r8d, 0x77; mov rax, [rcx]; call rax;
+      // mov rdx, 0x140003000; mov rdx, [rdx]; lea rax, [r8 + rdx]; ret
+      std::vector<uint8_t> code_pres = {
+          0x48, 0x83, 0xEC, 0x28,  // sub rsp, 0x28
+          0x48, 0xB8,              // movabs rax, 0x140003000
+      };
+      append_u64(code_pres, 0x140003000ULL);
+      code_pres.insert(code_pres.end(), {
+                                            0x48, 0xC7, 0x00, 0x42, 0x00, 0x00, 0x00,  // mov qword ptr [rax], 0x42
+                                            0x41, 0xB8, 0x77, 0x00, 0x00, 0x00,        // mov r8d, 0x77
+                                            0x48, 0x8B, 0x01,                          // mov rax, [rcx]
+                                        });
+      const VA call_pres_va = base + code_pres.size();
+      code_pres.insert(code_pres.end(), {
+                                            0xFF, 0xD0,  // call rax
+                                            0x48, 0xBA,  // movabs rdx, 0x140003000
+                                        });
+      append_u64(code_pres, 0x140003000ULL);
+      code_pres.insert(code_pres.end(), {
+                                            0x48, 0x8B, 0x12,        // mov rdx, [rdx]
+                                            0x4A, 0x8D, 0x04, 0x02,  // lea rax, [rdx + r8]
+                                            0x48, 0x83, 0xC4, 0x28,  // add rsp, 0x28
+                                            0xC3,                    // ret
+                                        });
+      WalkHarness h(build_pe64(code_pres, {}));
+      ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      opts.num_args = 4;
+      CallEffect eff;
+      eff.symbol_name = "VirtualAlloc";
+      eff.arity = -1;
+      eff.preserved_regs = {"R8"};
+      eff.clobber_ranges = {{0x140003000ULL, 8ULL}};
+      opts.call_boundary.site_effects[call_pres_va] = eff;
+      opts.post_opt.level = ConcolicOptLevel::Full;
+      ConcolicReport rep = explorer.explore(h.ov, opts);
+      const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+      ASSERT_NE(fn, nullptr);
+      const auto calls = find_non_intrinsic_calls(*fn);
+      ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+      EXPECT_EQ(calls[0]->arg_size(), 4u);
+      EXPECT_EQ(count_live_clobber_reg_calls(rep.module->module()), 0u) << rep.module->to_ir_string();
+      const std::string ir = rep.module->to_ir_string();
+      // `r8` stayed 0x77 (119), while `[0x140003000]` was clobbered so `0x77 + 0x42 = 185` must NOT fold.
+      EXPECT_NE(ir.find("add i64"), std::string::npos) << ir;
+      EXPECT_NE(ir.find("119"), std::string::npos) << ir;
+      EXPECT_EQ(ir.find("ret i64 185"), std::string::npos) << ir;
+    }
+
+    // 6. x86-32 `VerSetConditionMask` (3 params, 16-byte stack pop due to 64-bit arg) with `arity = -1`
+    //    and explicit `calling_conv = StdCall` gets exact 16-byte pop / 4 dwords (not 12-byte pop).
+    {
+      const std::vector<uint8_t> code32 = {
+          0x8B, 0x01,  // mov eax, [ecx]
+          0x6A, 0x04,  // push 4
+          0x6A, 0x03,  // push 3
+          0x6A, 0x02,  // push 2
+          0x6A, 0x01,  // push 1
+          0xFF, 0xD0,  // call eax (at base32 + 10)
+          0xC3,        // ret
+      };
+      WalkHarness h(build_pe32(code32));
+      ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+      ConcolicOptions opts;
+      opts.entry_va = base32;
+      opts.num_args = 1;
+      CallEffect eff;
+      eff.symbol_name = "VerSetConditionMask";
+      eff.arity = -1;
+      eff.calling_conv = X86CallingConv::StdCall;
+      opts.call_boundary.site_effects[base32 + 10] = eff;
+      opts.post_opt.level = ConcolicOptLevel::Full;
+      ConcolicReport rep = explorer.explore(h.ov, opts);
+      EXPECT_EQ(rep.vm_exits, 1u);
+      const llvm::Function* fn = rep.module->module().getFunction("sub_401000");
+      ASSERT_NE(fn, nullptr);
+      const auto calls = find_non_intrinsic_calls(*fn);
+      ASSERT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+      EXPECT_EQ(calls[0]->arg_size(), 4u) << rep.module->to_ir_string();
+      EXPECT_EQ(calls[0]->getCallingConv(), llvm::CallingConv::X86_StdCall);
+    }
+  }
+
+  // Subtest G: Adversarial soundness checks — clobbered registers genuinely read, partially overwritten,
+  // or explicitly copied into another argument register MUST keep `@karyo.intrinsic.clobber_reg` alive
+  // and be rejected by `emit_coff_object()`.
+  {
+    // 1. Direct read of clobbered `r8`: `call rax; add rax, r8; ret`
+    const std::vector<uint8_t> code_read = {
+        0x48, 0x83, 0xEC, 0x28,  // sub rsp, 0x28
+        0x48, 0x8B, 0x01,        // mov rax, [rcx]
+        0xFF, 0xD0,              // call rax
+        0x4C, 0x01, 0xC0,        // add rax, r8
+        0x48, 0x83, 0xC4, 0x28,  // add rsp, 0x28
+        0xC3,                    // ret
+    };
+    WalkHarness h(build_pe64(code_read, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 4;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    EXPECT_GT(count_live_clobber_reg_calls(rep.module->module()), 0u) << rep.module->to_ir_string();
+    EXPECT_THROW(static_cast<void>(rep.module->emit_coff_object()), std::runtime_error);
+  }
+  {
+    // 2. Partial byte write to clobbered `r8` (`mov r8b, 1`) before Call #2 -> must NOT trim `r8` (arity 3)
+    const std::vector<uint8_t> code_partial = {
+        0x53,                          // push rbx
+        0x48, 0x83, 0xEC, 0x40,        // sub rsp, 0x40
+        0x48, 0x8B, 0x59, 0x08,        // mov rbx, [rcx+8]
+        0x48, 0x8B, 0x01,              // mov rax, [rcx]
+        0xFF, 0xD0,                    // call rax
+        0x48, 0x89, 0xC1,              // mov rcx, rax
+        0xBA, 0x01, 0x00, 0x00, 0x00,  // mov edx, 1
+        0x41, 0xB0, 0x01,              // mov r8b, 1
+        0xFF, 0xD3,                    // call rbx
+        0x48, 0x83, 0xC4, 0x40,        // add rsp, 0x40
+        0x5B,                          // pop rbx
+        0xC3,                          // ret
+    };
+    WalkHarness h(build_pe64(code_partial, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 4;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 2u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[1]->arg_size(), 3u) << rep.module->to_ir_string();
+    EXPECT_GT(count_live_clobber_reg_calls(rep.module->module()), 0u) << rep.module->to_ir_string();
+    EXPECT_THROW(static_cast<void>(rep.module->emit_coff_object()), std::runtime_error);
+  }
+  {
+    // 3. Explicit copy of clobbered `r8` into `r9` (`mov r9, r8`) before Call #2 -> must NOT trim `r9` (arity 4)
+    const std::vector<uint8_t> code_copy_clob = {
+        0x53,                          // push rbx
+        0x48, 0x83, 0xEC, 0x40,        // sub rsp, 0x40
+        0x48, 0x8B, 0x59, 0x08,        // mov rbx, [rcx+8]
+        0x48, 0x8B, 0x01,              // mov rax, [rcx]
+        0xFF, 0xD0,                    // call rax
+        0x48, 0x89, 0xC1,              // mov rcx, rax
+        0xBA, 0x01, 0x00, 0x00, 0x00,  // mov edx, 1
+        0x4D, 0x89, 0xC1,              // mov r9, r8
+        0xFF, 0xD3,                    // call rbx
+        0x48, 0x83, 0xC4, 0x40,        // add rsp, 0x40
+        0x5B,                          // pop rbx
+        0xC3,                          // ret
+    };
+    WalkHarness h(build_pe64(code_copy_clob, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 4;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 2u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[1]->arg_size(), 4u) << rep.module->to_ir_string();
+    EXPECT_GT(count_live_clobber_reg_calls(rep.module->module()), 0u) << rep.module->to_ir_string();
+    EXPECT_THROW(static_cast<void>(rep.module->emit_coff_object()), std::runtime_error);
+  }
+  {
+    // 4. Mixed-origin partial write (`EntryReg(R8)` low 16 bits + `CallClobberReg(R8)` high 48 bits)
+    //    must NOT be trimmed.
+    const std::vector<uint8_t> code_mixed_entry = {
+        0x53,                                // push rbx
+        0x48, 0x83, 0xEC, 0x40,              // sub rsp, 0x40
+        0x48, 0x8B, 0x59, 0x08,              // mov rbx, [rcx+8]
+        0x48, 0x8B, 0x01,                    // mov rax, [rcx]
+        0x66, 0x44, 0x89, 0x44, 0x24, 0x30,  // mov word ptr [rsp+0x30], r8w
+        0xFF, 0xD0,                          // call rax
+        0x48, 0x89, 0xC1,                    // mov rcx, rax
+        0xBA, 0x01, 0x00, 0x00, 0x00,        // mov edx, 1
+        0x66, 0x44, 0x8B, 0x44, 0x24, 0x30,  // mov r8w, word ptr [rsp+0x30]
+        0xFF, 0xD3,                          // call rbx
+        0x48, 0x83, 0xC4, 0x40,              // add rsp, 0x40
+        0x5B,                                // pop rbx
+        0xC3,                                // ret
+    };
+    WalkHarness h(build_pe64(code_mixed_entry, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 2;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 2u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[1]->arg_size(), 3u) << rep.module->to_ir_string();
+    EXPECT_GT(count_live_clobber_reg_calls(rep.module->module()), 0u) << rep.module->to_ir_string();
+    EXPECT_THROW(static_cast<void>(rep.module->emit_coff_object()), std::runtime_error);
+  }
+  {
+    // 5. Mixed-origin partial write from two distinct calls (`CallClobberReg(site 1)` low 16 bits +
+    //    `CallClobberReg(site 2)` high 48 bits) must NOT be trimmed.
+    const std::vector<uint8_t> code_mixed_clob = {
+        0x53,                                // push rbx
+        0x41, 0x54,                          // push r12
+        0x48, 0x83, 0xEC, 0x48,              // sub rsp, 0x48
+        0x4C, 0x8B, 0x61, 0x10,              // mov r12, [rcx+0x10]
+        0x48, 0x8B, 0x59, 0x08,              // mov rbx, [rcx+8]
+        0x48, 0x8B, 0x01,                    // mov rax, [rcx]
+        0xFF, 0xD0,                          // call rax (clobber site 1)
+        0x66, 0x44, 0x89, 0x44, 0x24, 0x30,  // mov word ptr [rsp+0x30], r8w
+        0xFF, 0xD3,                          // call rbx (clobber site 2)
+        0x48, 0x89, 0xC1,                    // mov rcx, rax
+        0xBA, 0x01, 0x00, 0x00, 0x00,        // mov edx, 1
+        0x66, 0x44, 0x8B, 0x44, 0x24, 0x30,  // mov r8w, word ptr [rsp+0x30]
+        0x41, 0xFF, 0xD4,                    // call r12
+        0x48, 0x83, 0xC4, 0x48,              // add rsp, 0x48
+        0x41, 0x5C,                          // pop r12
+        0x5B,                                // pop rbx
+        0xC3,                                // ret
+    };
+    WalkHarness h(build_pe64(code_mixed_clob, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 4;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 3u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[2]->arg_size(), 3u) << rep.module->to_ir_string();
+    EXPECT_GT(count_live_clobber_reg_calls(rep.module->module()), 0u) << rep.module->to_ir_string();
+    EXPECT_THROW(static_cast<void>(rep.module->emit_coff_object()), std::runtime_error);
+  }
+
+  // Subtest H: Multi-site inferred-arity direct external calls and post-opt constant indirect-call
+  // symbolization must neither drop arguments nor leak `CallClobberReg`, promoting multi-arity Win64
+  // declarations to variadic cleanly so LLVM O3 and `emit_coff_object()` remain sound.
+  {
+    // 1. Site 1 trimmed to 1 arg, Site 2 passes 4 args (with stack out-param in `r8`): Site 2 must
+    //    NOT drop `rdx/r8/r9`, must clobber `[rsp+0x30]`, and must compile via `emit_coff_object()`.
+    std::vector<uint8_t> text(0x180, 0xCC);
+    std::vector<uint8_t> body = {
+        0x48, 0x83, 0xEC, 0x48,  // sub rsp, 0x48
+        0x31, 0xC9,              // xor ecx, ecx
+    };
+    auto emit_call_1100 = [&](std::vector<uint8_t>& b) {
+      b.push_back(0xE8);
+      const int32_t rel = static_cast<int32_t>(0x100 - static_cast<int64_t>(b.size() + 4));
+      append_u32(b, static_cast<uint32_t>(rel));
+    };
+    emit_call_1100(body);
+    body.insert(body.end(), {
+                                0x48, 0xC7, 0x44, 0x24, 0x30, 0x77, 0x00, 0x00, 0x00,  // mov qword ptr [rsp+0x30], 0x77
+                                0xB9, 0x01, 0x00, 0x00, 0x00,                          // mov ecx, 1
+                                0xBA, 0x22, 0x00, 0x00, 0x00,                          // mov edx, 0x22
+                                0x4C, 0x8D, 0x44, 0x24, 0x30,                          // lea r8, [rsp+0x30]
+                                0x41, 0xB9, 0x44, 0x00, 0x00, 0x00,                    // mov r9d, 0x44
+                            });
+    emit_call_1100(body);
+    body.insert(body.end(), {
+                                0x48, 0x8B, 0x44, 0x24, 0x30,  // mov rax, [rsp+0x30]
+                                0x48, 0x83, 0xC4, 0x48,        // add rsp, 0x48
+                                0xC3,                          // ret
+                            });
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0x31;
+    text[0x101] = 0xC0;
+    text[0x102] = 0xC3;
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.call_boundary.internal_ranges = {{base, base + 0x80}};
+    opts.call_boundary.external_ranges = {{base + 0x100, base + 0x120}};
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    EXPECT_TRUE(rep.module->verify(&verr)) << verr << "\n" << rep.module->to_ir_string();
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 2u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->arg_size(), 1u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[1]->arg_size(), 4u) << rep.module->to_ir_string();
+    ASSERT_NE(calls[0]->getCalledFunction(), nullptr);
+    EXPECT_TRUE(calls[0]->getCalledFunction()->isVarArg());
+    EXPECT_EQ(rep.module->to_ir_string().find("ret i64 119"), std::string::npos) << rep.module->to_ir_string();
+    EXPECT_EQ(count_live_clobber_reg_calls(rep.module->module()), 0u);
+    EXPECT_NO_THROW(static_cast<void>(rep.module->emit_coff_object())) << rep.module->to_ir_string();
+  }
+  {
+    // 2. Back-to-back direct calls to the same 2-arg external helper with `num_args = 4`:
+    //    Site 1 keeps arity 4 (`EntryArg`s), Site 2 trims `r8/r9` (`CallClobberReg`) to arity 2,
+    //    leaving zero live `@karyo.intrinsic.clobber_reg` calls and compiling via `emit_coff_object()`.
+    std::vector<uint8_t> text(0x180, 0xCC);
+    std::vector<uint8_t> body = {
+        0x48, 0x83, 0xEC, 0x28,        // sub rsp, 0x28
+        0xBA, 0x01, 0x00, 0x00, 0x00,  // mov edx, 1
+    };
+    auto emit_call_1100 = [&](std::vector<uint8_t>& b) {
+      b.push_back(0xE8);
+      const int32_t rel = static_cast<int32_t>(0x100 - static_cast<int64_t>(b.size() + 4));
+      append_u32(b, static_cast<uint32_t>(rel));
+    };
+    emit_call_1100(body);
+    body.insert(body.end(), {
+                                0x48, 0x89, 0xC1,              // mov rcx, rax
+                                0xBA, 0x02, 0x00, 0x00, 0x00,  // mov edx, 2
+                            });
+    emit_call_1100(body);
+    body.insert(body.end(), {
+                                0x48, 0x83, 0xC4, 0x28,  // add rsp, 0x28
+                                0xC3,                    // ret
+                            });
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0x31;
+    text[0x101] = 0xC0;
+    text[0x102] = 0xC3;
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 4;
+    opts.call_boundary.internal_ranges = {{base, base + 0x80}};
+    opts.call_boundary.external_ranges = {{base + 0x100, base + 0x120}};
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    EXPECT_TRUE(rep.module->verify(&verr)) << verr << "\n" << rep.module->to_ir_string();
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 2u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->arg_size(), 4u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[1]->arg_size(), 2u) << rep.module->to_ir_string();
+    EXPECT_EQ(count_live_clobber_reg_calls(rep.module->module()), 0u) << rep.module->to_ir_string();
+    EXPECT_NO_THROW(static_cast<void>(rep.module->emit_coff_object())) << rep.module->to_ir_string();
+  }
+  {
+    // 3. Two MBA-obfuscated indirect calls (Site 1 trimmed to 1 arg, Site 2 with 4 args) both folding
+    //    to the same unknown-arity external VA in `post_opt`: must promote declaration to variadic
+    //    instead of truncating Site 2's 4 arguments down to 1!
+    std::vector<uint8_t> text(0x180, 0xCC);
+    std::vector<uint8_t> body = {
+        0x53,                    // push rbx
+        0x48, 0x83, 0xEC, 0x40,  // sub rsp, 0x40
+        // Compute MBA zero `((rcx ^ r10) + 2*(rcx & r10)) - (rcx + r10)` + 0x140001100
+        0x4C, 0x8D, 0x51, 0x07,  // lea r10, [rcx+7]
+        0x4C, 0x89, 0xD0,        // mov rax, r10
+        0x48, 0x31, 0xC8,        // xor rax, rcx
+        0x4D, 0x89, 0xD3,        // mov r11, r10
+        0x49, 0x21, 0xCB,        // and r11, rcx
+        0x4A, 0x8D, 0x04, 0x58,  // lea rax, [rax + r11*2]
+        0x48, 0x29, 0xC8,        // sub rax, rcx
+        0x4C, 0x29, 0xD0,        // sub rax, r10
+        0x49, 0xBB,              // movabs r11, 0x140001100
+    };
+    append_u64(body, base + 0x100);
+    body.insert(body.end(), {
+                                0x4C, 0x01, 0xD8,                    // add rax, r11
+                                0x48, 0x89, 0xC3,                    // mov rbx, rax
+                                0xFF, 0xD0,                          // call rax (Site 1: trimmed to 1 arg!)
+                                0x48, 0x89, 0xC1,                    // mov rcx, rax
+                                0xBA, 0x22, 0x00, 0x00, 0x00,        // mov edx, 0x22
+                                0x41, 0xB8, 0x33, 0x00, 0x00, 0x00,  // mov r8d, 0x33
+                                0x41, 0xB9, 0x44, 0x00, 0x00, 0x00,  // mov r9d, 0x44
+                                0xFF, 0xD3,                          // call rbx (Site 2: 4 args!)
+                                0x48, 0x83, 0xC4, 0x40,              // add rsp, 0x40
+                                0x5B,                                // pop rbx
+                                0xC3,                                // ret
+                            });
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0x31;
+    text[0x101] = 0xC0;
+    text[0x102] = 0xC3;
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base;
+    opts.num_args = 1;
+    opts.call_boundary.internal_ranges = {{base, base + 0x80}};
+    opts.call_boundary.external_ranges = {{base + 0x100, base + 0x120}};
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    EXPECT_TRUE(rep.module->verify(&verr)) << verr << "\n" << rep.module->to_ir_string();
+    const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 2u) << rep.module->to_ir_string();
+    ASSERT_NE(calls[0]->getCalledFunction(), nullptr) << rep.module->to_ir_string();
+    ASSERT_NE(calls[1]->getCalledFunction(), nullptr) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->getCalledFunction()->getName(), "__karyo_va_140001100");
+    EXPECT_EQ(calls[1]->getCalledFunction()->getName(), "__karyo_va_140001100");
+    EXPECT_TRUE(calls[0]->getCalledFunction()->isVarArg());
+    EXPECT_EQ(calls[0]->arg_size(), 1u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[1]->arg_size(), 4u) << rep.module->to_ir_string();
+    EXPECT_NO_THROW(static_cast<void>(rep.module->emit_coff_object())) << rep.module->to_ir_string();
+  }
+  {
+    // 4. Speculative Win64 indirect tail-call in a `num_args = 6` caller with `max_inferred_call_arity`:
+    //    `0` -> 6 args (forwards caller's 6 args), `4` -> capped at 4, `2` -> capped at 2.
+    const std::vector<uint8_t> jmp_ind = {0x48, 0x8B, 0x01, 0xFF, 0xE0};  // mov rax, [rcx]; jmp rax
+    auto run_tail = [&](uint32_t max_inf) -> unsigned {
+      WalkHarness h(build_pe64(jmp_ind, {}));
+      ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+      ConcolicOptions opts;
+      opts.entry_va = base;
+      opts.num_args = 6;
+      opts.call_boundary.speculative_indirect_tail_calls = true;
+      opts.call_boundary.max_inferred_call_arity = max_inf;
+      opts.post_opt.level = ConcolicOptLevel::None;
+      ConcolicReport rep = explorer.explore(h.ov, opts);
+      const llvm::Function* fn = rep.module->module().getFunction("sub_140001000");
+      EXPECT_NE(fn, nullptr);
+      const auto calls = find_non_intrinsic_calls(*fn);
+      EXPECT_EQ(calls.size(), 1u) << rep.module->to_ir_string();
+      return calls.empty() ? 0u : calls[0]->arg_size();
+    };
+    EXPECT_EQ(run_tail(0u), 6u);
+    EXPECT_EQ(run_tail(4u), 4u);
+    EXPECT_EQ(run_tail(2u), 2u);
+  }
+  {
+    // 5. x86-32 unknown-arity `cdecl` (`arity = -1, calling_conv = Cdecl`): Site 1 (direct, 2 args)
+    //    followed by Site 2 (MBA-folded indirect, 4 args) must promote `@my_cdecl` to variadic
+    //    instead of truncating Site 2's 4 arguments down to 2!
+    std::vector<uint8_t> text32(0x180, 0xCC);
+    const VA ext32_va = base32 + 0x100;
+    std::vector<uint8_t> body32 = {
+        // Site 1: push 2; push 1; call 0x401100; add esp, 8
+        0x6A, 0x02,  // push 2
+        0x6A, 0x01,  // push 1
+        0xE8,        // call rel32 -> 0x401100
+    };
+    append_u32(body32, static_cast<uint32_t>(0x100 - static_cast<int64_t>(body32.size() + 4)));
+    body32.insert(body32.end(), {
+                                    0x83, 0xC4, 0x08,  // add esp, 8
+                                    // Compute MBA zero `((ecx ^ edx) + 2*(ecx & edx)) - (ecx + edx)` + 0x401100
+                                    // using `ecx = arg0` (via `eax`) and `edx = eax + 7` so it stays symbolic in walk
+                                    // and folds to `0x401100` in `post_opt`.
+                                    0x8D, 0x50, 0x07,  // lea edx, [eax+7]
+                                    0x89, 0xC1,        // mov ecx, eax
+                                    0x31, 0xD1,        // xor ecx, edx
+                                    0x89, 0xC3,        // mov ebx, eax
+                                    0x21, 0xD3,        // and ebx, edx
+                                    0x8D, 0x0C, 0x59,  // lea ecx, [ecx + ebx*2]
+                                    0x29, 0xC1,        // sub ecx, eax
+                                    0x29, 0xD1,        // sub ecx, edx
+                                    0x81, 0xC1,        // add ecx, 0x401100
+                                });
+    append_u32(body32, static_cast<uint32_t>(ext32_va));
+    body32.insert(body32.end(), {
+                                    0x6A, 0x44,        // push 0x44
+                                    0x6A, 0x33,        // push 0x33
+                                    0x6A, 0x22,        // push 0x22
+                                    0x6A, 0x11,        // push 0x11
+                                    0xFF, 0xD1,        // call ecx (Site 2: 4 args!)
+                                    0x83, 0xC4, 0x10,  // add esp, 16
+                                    0xC3,              // ret
+                                });
+    std::memcpy(text32.data(), body32.data(), body32.size());
+    text32[0x100] = 0x31;
+    text32[0x101] = 0xC0;
+    text32[0x102] = 0xC3;
+
+    WalkHarness h(build_pe32(text32));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base32;
+    opts.num_args = 0;
+    opts.call_boundary.internal_ranges = {{base32, base32 + 0x80}};
+    opts.call_boundary.external_ranges = {{ext32_va, ext32_va + 0x20}};
+    CallEffect cdecl_eff;
+    cdecl_eff.symbol_name = "my_cdecl";
+    cdecl_eff.arity = -1;
+    cdecl_eff.calling_conv = X86CallingConv::Cdecl;
+    opts.call_boundary.callee_effects[ext32_va] = cdecl_eff;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    EXPECT_TRUE(rep.module->verify(&verr)) << verr << "\n" << rep.module->to_ir_string();
+    const llvm::Function* fn = rep.module->module().getFunction("sub_401000");
+    ASSERT_NE(fn, nullptr);
+    const auto calls = find_non_intrinsic_calls(*fn);
+    ASSERT_EQ(calls.size(), 2u) << rep.module->to_ir_string();
+    ASSERT_NE(calls[0]->getCalledFunction(), nullptr) << rep.module->to_ir_string();
+    ASSERT_NE(calls[1]->getCalledFunction(), nullptr) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[0]->getCalledFunction()->getName(), "my_cdecl");
+    EXPECT_EQ(calls[1]->getCalledFunction()->getName(), "my_cdecl");
+    EXPECT_TRUE(calls[0]->getCalledFunction()->isVarArg());
+    EXPECT_EQ(calls[0]->arg_size(), 2u) << rep.module->to_ir_string();
+    EXPECT_EQ(calls[1]->arg_size(), 4u) << rep.module->to_ir_string();
+  }
+}

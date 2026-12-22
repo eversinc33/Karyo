@@ -3118,3 +3118,126 @@ def test_concolic_minimal_post_opt_and_dirty_blocks(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="minimal"):
         proj.explore_concolic(bad_cfg)
 
+
+def test_back_to_back_indirect_win64_calls_emit_coff_and_max_inferred_call_arity(tmp_path: Path) -> None:
+    """Back-to-back indirect Win64 calls with stack-pointer clobbering and `max_inferred_call_arity`
+    must avoid `Opaque` stack-arg blowup and `CallClobberReg` leaks, compile cleanly via `emit_coff()`,
+    validate `max_inferred_call_arity`, and auto-apply `win32_abi_db` signatures for `arity=-1`."""
+    # Win64 entry at 0x140001000:
+    #   push rbx
+    #   sub rsp, 0x100
+    #   mov qword ptr [rsp+0x30], 0x99   ; initialized stack local above Call #1's out-param buffer
+    #   mov rbx, [rcx + 8]               ; Call #2 fn ptr
+    #   mov rax, [rcx]                   ; Call #1 fn ptr
+    #   lea rdx, [rsp + 0x20]            ; out-param at [sp_at_call + 0x28] -> clobbers stack window to Opaque!
+    #   call rax                         ; Call #1 (indirect, no site_effects)
+    #   mov rcx, rax                     ; arg0 for Call #2
+    #   mov edx, 1                       ; arg1 for Call #2
+    #   call rbx                         ; Call #2 (indirect, no site_effects -> arity 2!)
+    #   add rsp, 0x100
+    #   pop rbx
+    #   ret
+    code = (
+        b"\x53"
+        b"\x48\x81\xEC\x00\x01\x00\x00"
+        b"\x48\xC7\x44\x24\x30\x99\x00\x00\x00"
+        b"\x48\x8B\x59\x08"
+        b"\x48\x8B\x01"
+        b"\x48\x8D\x54\x24\x20"
+        b"\xFF\xD0"
+        b"\x48\x89\xC1"
+        b"\xBA\x01\x00\x00\x00"
+        b"\xFF\xD3"
+        b"\x48\x81\xC4\x00\x01\x00\x00"
+        b"\x5B"
+        b"\xC3"
+    )
+    proj = karyo.from_raw_code("x86_64", 0x140000000, 0x140001000, code, tmp_path / "ind_arity_ws")
+
+    cfg = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        func_name="back_to_back_ind",
+        num_args=2,
+        call_boundary=karyo.CallBoundarySpec(max_inferred_call_arity=4),
+    )
+    assert cfg.to_dict()["call_boundary"]["max_inferred_call_arity"] == 4
+    res = proj.explore_concolic(cfg)
+    ok, err = res.ir.verify()
+    assert ok, err
+    assert res.vm_exits == 1
+    assert "@karyo.intrinsic.clobber_reg" not in res.ir.text, res.ir.text
+    assert "@karyo.intrinsic.entry_reg" not in res.ir.text, res.ir.text
+
+    ind_calls = [
+        inst
+        for bb in res.ir.blocks
+        for inst in bb.insts
+        if inst.opcode == "call" and inst.callee is None
+    ]
+    assert len(ind_calls) == 2, res.ir.text
+    # Each indirect call instruction's operands are `(arg0, ..., argN-1, callee_ptr)`.
+    assert len(ind_calls[0].operands) == 3, ind_calls[0].text
+    assert len(ind_calls[1].operands) == 3, ind_calls[1].text
+
+    coff_bytes = res.ir.emit_coff()
+    assert len(coff_bytes) > 0
+
+    # Named site_effects with arity=-1 auto-populates win32_abi_db signature (6 args for NtAllocateVirtualMemory)
+    # without being clamped by max_inferred_call_arity=4.
+    call1_va = 0x140001000 + 29
+    cfg_named = karyo.ConcolicConfig(
+        entry_va=0x140001000,
+        func_name="named_win32_ind",
+        num_args=4,
+        call_boundary=karyo.CallBoundarySpec(
+            max_inferred_call_arity=4,
+            site_effects={call1_va: karyo.CallEffect("NtAllocateVirtualMemory", arity=-1)},
+        ),
+    )
+    res_named = proj.explore_concolic(cfg_named)
+    ok_named, err_named = res_named.ir.verify()
+    assert ok_named, err_named
+    named_calls = [
+        inst
+        for bb in res_named.ir.blocks
+        for inst in bb.insts
+        if inst.opcode == "call" and inst.callee == "NtAllocateVirtualMemory"
+    ]
+    assert len(named_calls) == 1, res_named.ir.text
+    assert len(named_calls[0].operands) == 7, named_calls[0].text  # 6 args + callee
+
+    # Validation of CallBoundarySpec.max_inferred_call_arity (negative, overflow, bool, non-int, mutated).
+    with pytest.raises(ValueError, match=">= 0"):
+        karyo.CallBoundarySpec(max_inferred_call_arity=-1)
+    with pytest.raises(ValueError, match=">= 0"):
+        karyo.CallBoundarySpec(max_inferred_call_arity=-(10**50))
+    with pytest.raises(ValueError, match="uint32"):
+        karyo.CallBoundarySpec(max_inferred_call_arity=0x100000000)
+    with pytest.raises(ValueError, match="uint32"):
+        karyo.CallBoundarySpec(max_inferred_call_arity=10**50)
+    with pytest.raises(TypeError, match="int"):
+        karyo.CallBoundarySpec(max_inferred_call_arity=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="int"):
+        karyo.CallBoundarySpec(max_inferred_call_arity="4")  # type: ignore[arg-type]
+
+    mutated_cfg = karyo.ConcolicConfig(entry_va=0x140001000)
+    mutated_cfg.call_boundary.max_inferred_call_arity = -2
+    with pytest.raises(ValueError, match=">= 0"):
+        proj.explore_concolic(mutated_cfg)
+    mutated_cfg.call_boundary.max_inferred_call_arity = -(10**50)
+    with pytest.raises(ValueError, match=">= 0"):
+        proj.explore_concolic(mutated_cfg)
+    mutated_cfg.call_boundary.max_inferred_call_arity = 0x100000000
+    with pytest.raises(ValueError, match="uint32"):
+        proj.explore_concolic(mutated_cfg)
+    mutated_cfg.call_boundary.max_inferred_call_arity = 10**50
+    with pytest.raises(ValueError, match="uint32"):
+        proj.explore_concolic(mutated_cfg)
+    mutated_cfg.call_boundary.max_inferred_call_arity = False  # type: ignore[assignment]
+    with pytest.raises(TypeError, match="int"):
+        proj.explore_concolic(mutated_cfg)
+    mutated_cfg.call_boundary.max_inferred_call_arity = "4"  # type: ignore[assignment]
+    with pytest.raises(TypeError, match="int"):
+        proj.explore_concolic(mutated_cfg)
+
+

@@ -309,6 +309,11 @@ struct CallBoundarySpec {
   /// when `[RSP]` holds `sentinel_va` or an in-image return address.
   bool speculative_indirect_tail_calls = false;
 
+  /// Upper bound on inferred call arity for external/indirect calls without an explicit `CallEffect::arity >= 0`
+  /// or x86 `stdcall_pop_bytes` (`0` = default cap of 32; non-zero clamps inferred arity without affecting
+  /// explicit arities or x86 callee-cleanup stack pop counts).
+  uint32_t max_inferred_call_arity = 0;
+
   /// Optional rich custom callback `(state, target_va) -> optional<CallEffect>`.
   std::function<std::optional<CallEffect>(const ConcolicStateView&, VA)> custom_call_effect_fn;
 };

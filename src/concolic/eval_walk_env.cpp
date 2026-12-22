@@ -1296,45 +1296,63 @@ std::optional<int> EvalWalkEnv::x64_max_stack_args_for(VA target) const {
   return it->second.x64_max_stack_args;
 }
 
-int EvalWalkEnv::infer_stack_arity(const EvalState& state, VA sp_at_call, int min_arity,
-                                   std::optional<int> max_stack_args) const {
-  if (arch_ == Arch::X86_64) {
-    int arity = std::max(4, min_arity);
-    if (sp_at_call == 0) return arity;
-    const int arity_cap =
-        max_stack_args ? std::min<int>(kMaxCallArity, 4 + std::max(0, *max_stack_args)) : kMaxCallArity;
-    for (int a = arity; a < arity_cap; ++a) {
-      const VA slot_va = sp_at_call + 0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL;
-      if (opts_.fresh_stack && slot_va + 8ULL > opts_.stack_top) break;
-      if (!state.has_written_mem(slot_va, 8)) break;
-      arity = a + 1;
-    }
-    return arity;
-  }
-  int arity = std::max(0, min_arity);
-  if (sp_at_call == 0) return arity;
-  const uint64_t ptr_mask = (ptr_bits_ >= 64) ? ~uint64_t{0} : ((uint64_t{1} << ptr_bits_) - 1u);
-  const int arity_cap = max_stack_args ? std::min<int>(kMaxCallArity, std::max(0, *max_stack_args)) : kMaxCallArity;
-  for (int a = arity; a < arity_cap; ++a) {
-    const VA slot_va = (sp_at_call + 0x04ULL + static_cast<uint64_t>(a) * 4ULL) & ptr_mask;
-    if (opts_.fresh_stack && slot_va + 4ULL > opts_.stack_top) break;
-    if (!state.has_written_mem(slot_va, 4)) break;
-    arity = a + 1;
-  }
-  return arity;
-}
-
 namespace {
+
+int effective_max_inferred_call_arity(const ConcolicOptions& opts) {
+  return (opts.call_boundary.max_inferred_call_arity > 0)
+             ? static_cast<int>(
+                   std::min<uint32_t>(opts.call_boundary.max_inferred_call_arity, static_cast<uint32_t>(kMaxCallArity)))
+             : kMaxCallArity;
+}
 
 std::optional<int> bound_tail_stack_args(std::optional<int> max_stack_args, bool is_tail_sentinel, Arch arch,
                                          uint32_t num_args, int x86_reg_arg_count) {
   if (!is_tail_sentinel) return max_stack_args;
   const int reg_args = (arch == Arch::X86_64) ? 4 : x86_reg_arg_count;
-  const int enclosing_max = std::max(0, static_cast<int>(num_args) - reg_args);
+  const int enclosing_max = (num_args > static_cast<uint32_t>(reg_args))
+                                ? static_cast<int>(std::min<uint32_t>(num_args - static_cast<uint32_t>(reg_args),
+                                                                      static_cast<uint32_t>(kMaxCallArity)))
+                                : 0;
   return max_stack_args ? std::min(*max_stack_args, enclosing_max) : enclosing_max;
 }
 
 }  // namespace
+
+int EvalWalkEnv::infer_stack_arity(const EvalState& state, VA sp_at_call, int min_arity,
+                                   std::optional<int> max_stack_args, bool allow_opaque_slots) const {
+  const int max_arity = effective_max_inferred_call_arity(opts_);
+  auto has_slot = [&](VA slot_va, uint32_t width) -> bool {
+    return allow_opaque_slots ? state.has_written_mem(slot_va, width) : state.has_defined_mem(slot_va, width);
+  };
+  if (arch_ == Arch::X86_64) {
+    int arity = std::min(max_arity, std::max(4, min_arity));
+    if (sp_at_call == 0 || max_arity <= 4) return arity;
+    const int arity_cap =
+        max_stack_args ? std::min<int>(max_arity, 4 + std::clamp(*max_stack_args, 0, kMaxCallArity)) : max_arity;
+    for (int a = arity; a < arity_cap; ++a) {
+      const uint64_t off = 0x28ULL + static_cast<uint64_t>(a - 4) * 8ULL;
+      if (UINT64_MAX - sp_at_call < off) break;
+      const VA slot_va = sp_at_call + off;
+      if (opts_.fresh_stack && (UINT64_MAX - slot_va < 8ULL || slot_va + 8ULL > opts_.stack_top)) break;
+      if (!has_slot(slot_va, 8)) break;
+      arity = a + 1;
+    }
+    return arity;
+  }
+  int arity = std::min(max_arity, std::max(0, min_arity));
+  if (sp_at_call == 0) return arity;
+  const uint64_t ptr_mask = (ptr_bits_ >= 64) ? ~uint64_t{0} : ((uint64_t{1} << ptr_bits_) - 1u);
+  const int arity_cap = max_stack_args ? std::min<int>(max_arity, std::max(0, *max_stack_args)) : max_arity;
+  for (int a = arity; a < arity_cap; ++a) {
+    const uint64_t off = 0x04ULL + static_cast<uint64_t>(a) * 4ULL;
+    if (sp_at_call > ptr_mask || ptr_mask - sp_at_call < off) break;
+    const VA slot_va = sp_at_call + off;
+    if (opts_.fresh_stack && (ptr_mask - slot_va < 4ULL || slot_va + 4ULL > opts_.stack_top)) break;
+    if (!has_slot(slot_va, 4)) break;
+    arity = a + 1;
+  }
+  return arity;
+}
 
 EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffect& eff, const EvalState& state,
                                                                  VA sp_at_call, const CallAbiPlan* existing,
@@ -1346,6 +1364,7 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffec
   const X86CallingConv eff_cc = (arch_ == Arch::X86 && eff.is_variadic) ? X86CallingConv::Cdecl : eff.calling_conv;
   plan.x86_cc = eff_cc;
   plan.ret_bits = (arch_ == Arch::X86 && eff.ret_bits == 64u) ? 64u : ptr_bits_;
+  const int max_inferred = effective_max_inferred_call_arity(opts_);
 
   if (arch_ == Arch::X86) {
     map_x86_calling_conv(eff_cc, llvm::CallingConv::C, plan.stdcall_pop, plan.llvm_cc, plan.x86_reg_arg_count);
@@ -1367,10 +1386,17 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_external_call_plan(const CallEffec
         reconcile_x86_stack_pop_arity(plan.llvm_cc, plan.stdcall_pop, plan.x86_reg_arg_count, plan.arity)) {
       // `plan.arity` determined from x86 stack-cleanup bytes or 0-pop callee-cleanup convention.
     } else {
+      const bool callee_summarized_stack = (arch_ == Arch::X86_64 && max_stack_args.has_value());
       const auto bounded_max =
           bound_tail_stack_args(max_stack_args, is_tail_sentinel, arch_, opts_.num_args, plan.x86_reg_arg_count);
+      const int inferred_stack_cap =
+          (arch_ == Arch::X86_64) ? std::max(0, max_inferred - 4) : std::max(0, max_inferred - plan.x86_reg_arg_count);
+      const int effective_max = bounded_max ? std::min(*bounded_max, inferred_stack_cap) : inferred_stack_cap;
       plan.arity =
-          infer_stack_arity(state, sp_at_call, arch_ == Arch::X86_64 ? 4 : 0, bounded_max) + plan.x86_reg_arg_count;
+          std::min(max_inferred, infer_stack_arity(state, sp_at_call, arch_ == Arch::X86_64 ? 4 : 0, effective_max,
+                                                   /*allow_opaque_slots=*/callee_summarized_stack) +
+                                     plan.x86_reg_arg_count);
+      plan.arity_inferred = true;
     }
   } else if (plan.arity > kMaxCallArity) {
     plan.arity = kMaxCallArity;
@@ -1404,6 +1430,7 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_indirect_call_plan(int arity, cons
           : ((arch_ == Arch::X86 && eff_override->is_variadic) ? X86CallingConv::Cdecl : eff_override->calling_conv);
   plan.x86_cc = eff_cc;
   plan.ret_bits = (arch_ == Arch::X86 && eff_override && eff_override->ret_bits == 64u) ? 64u : ptr_bits_;
+  const int max_inferred = effective_max_inferred_call_arity(opts_);
 
   if (arch_ == Arch::X86 && eff_override) {
     map_x86_calling_conv(eff_cc, llvm::CallingConv::C, plan.stdcall_pop, plan.llvm_cc, plan.x86_reg_arg_count);
@@ -1418,12 +1445,19 @@ EvalWalkEnv::CallAbiPlan EvalWalkEnv::resolve_indirect_call_plan(int arity, cons
     if (!reconcile_x86_stack_pop_arity(plan.llvm_cc, plan.stdcall_pop, plan.x86_reg_arg_count, plan.arity)) {
       const auto bounded_max =
           bound_tail_stack_args(std::nullopt, is_tail_sentinel, arch_, opts_.num_args, plan.x86_reg_arg_count);
-      plan.arity = infer_stack_arity(state, sp_at_call, 0, bounded_max) + plan.x86_reg_arg_count;
+      const int inferred_stack_cap = std::max(0, max_inferred - plan.x86_reg_arg_count);
+      const int effective_max = bounded_max ? std::min(*bounded_max, inferred_stack_cap) : inferred_stack_cap;
+      plan.arity =
+          std::min(max_inferred, infer_stack_arity(state, sp_at_call, 0, effective_max) + plan.x86_reg_arg_count);
+      plan.arity_inferred = true;
     }
   } else if (arch_ == Arch::X86_64) {
     const auto bounded_max =
         bound_tail_stack_args(std::nullopt, is_tail_sentinel, arch_, opts_.num_args, plan.x86_reg_arg_count);
-    plan.arity = infer_stack_arity(state, sp_at_call, plan.arity, bounded_max);
+    const int inferred_stack_cap = std::max(0, max_inferred - 4);
+    const int effective_max = bounded_max ? std::min(*bounded_max, inferred_stack_cap) : inferred_stack_cap;
+    plan.arity = std::min(max_inferred, infer_stack_arity(state, sp_at_call, plan.arity, effective_max));
+    plan.arity_inferred = true;
   } else {
     plan.arity = std::max(0, plan.arity);
   }

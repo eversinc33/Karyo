@@ -309,7 +309,8 @@ with proj.experiment("concolic_devirt") as exp:
             callee_effects=proj.iat_callee_effects(arities={"VirtualAlloc": 4}),  # builds `__karyo_iat_<Name>` CallEffects for every IAT stub VA (`imp["stub_va"]`) + `jmp [iat]` thunk so `patch_binary` links cleanly
             auto_noop_security_cookie=False,       # opt-in (default False for soundness): treat PE Load Config __security_check_cookie as NoopHelper
             speculative_indirect_tail_calls=False, # opt-in (default False for soundness): promote non-call indirect jumps with return address on stack to indirect tail-calls (stack-arg inference bounded by enclosing function's incoming stack args)
-            site_effects={},  # `{insn_va: CallEffect(...)}` for indirect `call` or indirect `jmp` tail-call sites (empty `symbol_name` keeps dynamic indirect `call %ptr(...)` with explicit arity/ABI; non-empty emits a named call)
+            max_inferred_call_arity=0,             # 0 = default cap 32; non-zero (e.g. 4) caps inferred external/indirect arity without affecting explicit `CallEffect.arity >= 0` or x86 `stdcall_pop_bytes` (stack-arg inference ignores `Opaque` clobber windows, and inferred Win64 calls <= 4 args trim trailing untouched `CallClobberReg` / post-`num_args` `EntryReg` registers)
+            site_effects={},  # `{insn_va: CallEffect(...)}` for indirect `call` or indirect `jmp` tail-call sites (empty `symbol_name` keeps dynamic indirect `call %ptr(...)` with explicit arity/ABI; non-empty emits a named call and auto-applies `win32_abi_db` arity/stdcall_pop/noreturn when `arity=-1`)
             # `custom_call_fn(state, target_va)` (with `state.pc` for call-site VA, `target_va == 0` for indirect calls; maps to C++ `custom_call_effect_fn`)
             # and `callee_effects` (`VA -> CallEffect | (name, arity[, pop])`; `entry_va` and `custom_symbols` removed)
             # may return `(name, arity)`, `(name, arity, pop)`, or `karyo.CallEffect(symbol_name, arity,

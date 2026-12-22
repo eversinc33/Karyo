@@ -137,6 +137,16 @@ class NodeKeySpec:
     custom_key_fn: Optional[Callable[[ConcolicStateProxy, int, int], int]] = None
 
 
+def _validate_max_inferred_call_arity(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"CallBoundarySpec.max_inferred_call_arity must be an int, not {type(val).__name__}")
+    if val < 0:
+        raise ValueError(f"CallBoundarySpec.max_inferred_call_arity must be >= 0, got {val}")
+    if val > 0xFFFFFFFF:
+        raise ValueError(f"CallBoundarySpec.max_inferred_call_arity exceeds uint32 range, got {val}")
+    return val
+
+
 @dataclass
 class CallBoundarySpec:
     entry_end_va: int = 0
@@ -154,6 +164,7 @@ class CallBoundarySpec:
     stack_out_param_sync_bytes: int = 32
     auto_noop_security_cookie: bool = False
     speculative_indirect_tail_calls: bool = False
+    max_inferred_call_arity: int = 0
     custom_call_fn: Optional[
         Callable[
             [ConcolicStateProxy, int],
@@ -162,6 +173,7 @@ class CallBoundarySpec:
     ] = None
 
     def __post_init__(self) -> None:
+        _validate_max_inferred_call_arity(self.max_inferred_call_arity)
         for attr in ("noop_vas", "noreturn_vas", "defer_vas"):
             val = getattr(self, attr)
             if not isinstance(val, (set, frozenset, list, tuple)):
@@ -270,6 +282,8 @@ class ConcolicConfig:
                 return CallEffect(str(v[0]), int(v[1]), int(v[2])).to_dict()
             return CallEffect(str(v[0]), int(v[1])).to_dict()
 
+        _validate_max_inferred_call_arity(self.call_boundary.max_inferred_call_arity)
+
         callee_effects_dict = {int(k): _norm_effect(v) for k, v in self.call_boundary.callee_effects.items()}
         site_effects_dict = {int(k): _norm_effect(v) for k, v in self.call_boundary.site_effects.items()}
 
@@ -337,6 +351,7 @@ class ConcolicConfig:
                 "stack_out_param_sync_bytes": int(self.call_boundary.stack_out_param_sync_bytes),
                 "auto_noop_security_cookie": bool(self.call_boundary.auto_noop_security_cookie),
                 "speculative_indirect_tail_calls": bool(self.call_boundary.speculative_indirect_tail_calls),
+                "max_inferred_call_arity": int(self.call_boundary.max_inferred_call_arity),
                 "custom_call_fn": self.call_boundary.custom_call_fn,
             },
             "budgets": {
