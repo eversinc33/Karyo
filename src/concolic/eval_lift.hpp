@@ -4,10 +4,13 @@
 
 #include <karyo/llvm_lifter.hpp>
 
+#include <llvm/IR/ValueHandle.h>
+
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace llvm {
 class Module;
@@ -18,6 +21,7 @@ namespace karyo::concolic {
 /// Outputs produced by single-pass direct-SSA lifting of an explored `EvalWalk`.
 struct EvalLiftResult {
   std::unique_ptr<LiftedModule> module;
+  std::vector<llvm::WeakVH> call_ret_push_stores;
   std::unordered_map<uint64_t, std::string> site_id_to_bname;
   std::unordered_map<uint64_t, std::string> site_id_to_ssa;
   std::unordered_map<uint64_t, std::string> site_id_to_preview;

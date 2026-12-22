@@ -1,5 +1,6 @@
 #include "../../src/concolic/eval_lift.hpp"
 #include "../../src/concolic/eval_walk.hpp"
+#include "../../src/concolic/post_opt.hpp"
 
 #include <gtest/gtest.h>
 #include <karyo/concolic_explorer.hpp>
@@ -7793,5 +7794,1088 @@ TEST(EvalWalkTest, IndirectCallArityInferenceAndClobberTrim) {
     EXPECT_TRUE(calls[0]->getCalledFunction()->isVarArg());
     EXPECT_EQ(calls[0]->arg_size(), 2u) << rep.module->to_ir_string();
     EXPECT_EQ(calls[1]->arg_size(), 4u) << rep.module->to_ir_string();
+  }
+}
+
+TEST(EvalWalkTest, CallRetPushElisionAndAdversarialSoundnessX64AndX86) {
+  const VA base64 = 0x140001000ULL;
+  const VA base32 = 0x00401000ULL;
+
+  // 1. x64 multi-call escaped stack (no dynamic loads):
+  //    deeper call escapes &deep_buf; shallower call runs at sp_at_call > &deep_buf.
+  //    Both call_next_va push stores must be marked `is_call_ret_push` and elided,
+  //    and the unobservable entry sentinel store must be omitted.
+  {
+    std::vector<uint8_t> text(0x200, 0xCC);
+    const VA ext1_va = base64 + 0x100;
+    const VA ext2_va = base64 + 0x120;
+    std::vector<uint8_t> body = {
+        0x48, 0x83, 0xEC, 0x60,        // sub rsp, 0x60
+        0x48, 0x8D, 0x4C, 0x24, 0x20,  // lea rcx, [rsp + 0x20] (&deep_buf)
+        0xE8,                          // call ext1
+    };
+    const size_t call1_rel_pos = body.size();
+    append_u32(body, static_cast<uint32_t>(ext1_va - (base64 + call1_rel_pos + 4)));
+    const VA call1_next_va = base64 + body.size();
+    body.insert(body.end(), {
+                                0x48, 0x83, 0xC4, 0x40,        // add rsp, 0x40
+                                0xB9, 0x07, 0x00, 0x00, 0x00,  // mov ecx, 7
+                                0xE8,                          // call ext2 (sp_at_call > &deep_buf)
+                            });
+    const size_t call2_rel_pos = body.size();
+    append_u32(body, static_cast<uint32_t>(ext2_va - (base64 + call2_rel_pos + 4)));
+    const VA call2_next_va = base64 + body.size();
+    body.insert(body.end(), {
+                                0x48, 0x83, 0xC4, 0x20,  // add rsp, 0x20
+                                0xC3,                    // ret
+                            });
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0x31;
+    text[0x101] = 0xC0;
+    text[0x102] = 0xC3;
+    text[0x120] = 0x31;
+    text[0x121] = 0xC0;
+    text[0x122] = 0xC3;
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base64;
+    opts.num_args = 0;
+    opts.call_boundary.internal_ranges = {{base64, base64 + 0x80}};
+    CallEffect ce1;
+    ce1.symbol_name = "ext_deep";
+    ce1.arity = 1;
+    CallEffect ce2;
+    ce2.symbol_name = "ext_shallow";
+    ce2.arity = 1;
+    opts.call_boundary.callee_effects[ext1_va] = ce1;
+    opts.call_boundary.callee_effects[ext2_va] = ce2;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    int marked = 0;
+    for (const WalkNode& n : walk.nodes()) {
+      if (n.dead) continue;
+      for (const EvalEffect& eff : n.effects) {
+        if (eff.is_call_ret_push) ++marked;
+      }
+    }
+    EXPECT_EQ(marked, 2);
+
+    auto strip_md = [](const std::string& ir) {
+      const size_t pos = ir.find("\n!");
+      return (pos == std::string::npos) ? ir : ir.substr(0, pos);
+    };
+
+    EvalLiftResult raw = lift_eval_walk(walk, "elide_nodin", /*attach_site_bundles=*/false);
+    const std::string raw_body = strip_md(raw.module->to_ir_string());
+    EXPECT_EQ(raw_body.find(std::to_string(call1_next_va)), std::string::npos) << raw_body;
+    EXPECT_EQ(raw_body.find(std::to_string(call2_next_va)), std::string::npos) << raw_body;
+    EXPECT_EQ(raw_body.find(std::to_string(opts.sentinel_va)), std::string::npos) << raw_body;
+    EXPECT_TRUE(raw.call_ret_push_stores.empty());
+
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+    const std::string opt_body = strip_md(rep.module->to_ir_string());
+    EXPECT_EQ(opt_body.find(std::to_string(call1_next_va)), std::string::npos) << opt_body;
+    EXPECT_EQ(opt_body.find(std::to_string(call2_next_va)), std::string::npos) << opt_body;
+    EXPECT_EQ(opt_body.find(std::to_string(opts.sentinel_va)), std::string::npos) << opt_body;
+  }
+
+  // 2. x64 multi-call escaped stack WITH a bounded stack-buffer dynamic load:
+  //    `eval_lift` keeps `call_ret_push_stores` conservatively because `has_dyn_stack_read_` is true,
+  //    then `partition_and_compact_stack_arena()` proves the dynamic load `[rsp+0x20 .. rsp+0x27]`
+  //    is disjoint from the call return-address pushes and prunes them cleanly.
+  {
+    std::vector<uint8_t> text(0x200, 0xCC);
+    const VA ext1_va = base64 + 0x100;
+    const VA ext2_va = base64 + 0x120;
+    std::vector<uint8_t> body = {
+        0x48, 0x83, 0xEC, 0x60,        // sub rsp, 0x60
+        0x48, 0x89, 0xCB,              // mov rbx, rcx (save arg0)
+        0x48, 0x8D, 0x4C, 0x24, 0x20,  // lea rcx, [rsp + 0x20]
+        0xE8,                          // call ext1
+    };
+    append_u32(body, static_cast<uint32_t>(ext1_va - (base64 + body.size() + 4)));
+    const VA call1_next_va = base64 + body.size();
+    body.insert(body.end(), {
+                                0x83, 0xE3, 0x07,              // and ebx, 7
+                                0x0F, 0xB6, 0x44, 0x1C, 0x20,  // movzx eax, byte ptr [rsp + rbx + 0x20]
+                                0x48, 0x83, 0xC4, 0x40,        // add rsp, 0x40
+                                0x89, 0xC1,                    // mov ecx, eax
+                                0xE8,                          // call ext2 (sp_at_call = top - 0x28 > deep_buf!)
+                            });
+    append_u32(body, static_cast<uint32_t>(ext2_va - (base64 + body.size() + 4)));
+    const VA call2_next_va = base64 + body.size();
+    body.insert(body.end(), {
+                                0x48, 0x83, 0xC4, 0x20,  // add rsp, 0x20
+                                0xC3,                    // ret
+                            });
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0x31;
+    text[0x101] = 0xC0;
+    text[0x102] = 0xC3;
+    text[0x120] = 0x31;
+    text[0x121] = 0xC0;
+    text[0x122] = 0xC3;
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base64;
+    opts.num_args = 1;
+    opts.call_boundary.internal_ranges = {{base64, base64 + 0x80}};
+    CallEffect ce1;
+    ce1.symbol_name = "ext_deep";
+    ce1.arity = 1;
+    CallEffect ce2;
+    ce2.symbol_name = "ext_shallow";
+    ce2.arity = 1;
+    opts.call_boundary.callee_effects[ext1_va] = ce1;
+    opts.call_boundary.callee_effects[ext2_va] = ce2;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    EvalLiftResult raw = lift_eval_walk(walk, "elide_dyn_check", /*attach_site_bundles=*/false);
+    EXPECT_EQ(raw.call_ret_push_stores.size(), 2u);
+
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+    const std::string opt_ir = rep.module->to_ir_string();
+    const size_t md_pos = opt_ir.find("\n!");
+    const std::string opt_body = (md_pos == std::string::npos) ? opt_ir : opt_ir.substr(0, md_pos);
+    EXPECT_EQ(opt_body.find(std::to_string(call1_next_va)), std::string::npos) << opt_body;
+    EXPECT_EQ(opt_body.find(std::to_string(call2_next_va)), std::string::npos) << opt_body;
+  }
+
+  // 3. Adversarial (a): `lea rcx, [rsp - 8]; call ext_read_ptr` -> callee may read `[sp_at_call]`,
+  //    so `is_call_ret_push` MUST remain false and the store MUST be kept!
+  {
+    std::vector<uint8_t> text(0x200, 0xCC);
+    const VA ext_va = base64 + 0x100;
+    std::vector<uint8_t> body = {
+        0x48, 0x83, 0xEC, 0x20,        // sub rsp, 0x20
+        0x48, 0x8D, 0x4C, 0x24, 0xF8,  // lea rcx, [rsp - 8] (== sp_at_call!)
+        0xE8,                          // call ext_read_ptr
+    };
+    append_u32(body, static_cast<uint32_t>(ext_va - (base64 + body.size() + 4)));
+    const VA call_next_va = base64 + body.size();
+    body.insert(body.end(), {0x48, 0x83, 0xC4, 0x20, 0xC3});
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0x48;
+    text[0x101] = 0x8B;
+    text[0x102] = 0x01;  // mov rax, [rcx]
+    text[0x103] = 0xC3;
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base64;
+    opts.num_args = 0;
+    opts.call_boundary.internal_ranges = {{base64, base64 + 0x80}};
+    CallEffect ce;
+    ce.symbol_name = "ext_read_ptr";
+    ce.arity = 1;
+    opts.call_boundary.callee_effects[ext_va] = ce;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    for (const WalkNode& n : walk.nodes()) {
+      if (n.dead) continue;
+      for (const EvalEffect& eff : n.effects) {
+        EXPECT_FALSE(eff.is_call_ret_push);
+      }
+    }
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+    EXPECT_NE(rep.module->to_ir_string().find(std::to_string(call_next_va)), std::string::npos)
+        << rep.module->to_ir_string();
+  }
+
+  // 4. Adversarial (b): concrete post-call read `call ext; mov rax, [rsp - 8]; ret` folds to `call_next_va`.
+  {
+    std::vector<uint8_t> text(0x200, 0xCC);
+    const VA ext_va = base64 + 0x100;
+    std::vector<uint8_t> body = {
+        0x48, 0x83, 0xEC, 0x20,  // sub rsp, 0x20
+        0xE8,                    // call ext
+    };
+    append_u32(body, static_cast<uint32_t>(ext_va - (base64 + body.size() + 4)));
+    const VA call_next_va = base64 + body.size();
+    body.insert(body.end(), {
+                                0x48, 0x8B, 0x44, 0x24, 0xF8,  // mov rax, [rsp - 8]
+                                0x48, 0x83, 0xC4, 0x20,        // add rsp, 0x20
+                                0xC3,                          // ret
+                            });
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0x31;
+    text[0x101] = 0xC0;
+    text[0x102] = 0xC3;
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base64;
+    opts.num_args = 0;
+    opts.call_boundary.internal_ranges = {{base64, base64 + 0x80}};
+    CallEffect ce;
+    ce.symbol_name = "ext_noop";
+    ce.arity = 0;
+    opts.call_boundary.callee_effects[ext_va] = ce;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+    EXPECT_NE(rep.module->to_ir_string().find("ret i64 " + std::to_string(call_next_va)), std::string::npos)
+        << rep.module->to_ir_string();
+  }
+
+  // 5. Adversarial (c): dynamic stack read `call ext; mov rax, [rsp + rcx]` where rcx can be -8 -> store KEPT!
+  {
+    std::vector<uint8_t> text(0x200, 0xCC);
+    const VA ext_va = base64 + 0x100;
+    std::vector<uint8_t> body = {
+        0x48, 0x83, 0xEC, 0x20,  // sub rsp, 0x20
+        0x48, 0x89, 0xCB,        // mov rbx, rcx
+        0xE8,                    // call ext
+    };
+    append_u32(body, static_cast<uint32_t>(ext_va - (base64 + body.size() + 4)));
+    const VA call_next_va = base64 + body.size();
+    body.insert(body.end(), {
+                                0x83, 0xE3, 0x08,        // and ebx, 8 (0 or 8)
+                                0x48, 0x83, 0xEB, 0x08,  // sub rbx, 8 (-8 or 0)
+                                0x48, 0x8B, 0x04, 0x1C,  // mov rax, [rsp + rbx]
+                                0x48, 0x83, 0xC4, 0x20,  // add rsp, 0x20
+                                0xC3,                    // ret
+                            });
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0x31;
+    text[0x101] = 0xC0;
+    text[0x102] = 0xC3;
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base64;
+    opts.num_args = 1;
+    opts.call_boundary.internal_ranges = {{base64, base64 + 0x80}};
+    CallEffect ce;
+    ce.symbol_name = "ext_noop";
+    ce.arity = 0;
+    opts.call_boundary.callee_effects[ext_va] = ce;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+    EXPECT_NE(rep.module->to_ir_string().find(std::to_string(call_next_va)), std::string::npos)
+        << rep.module->to_ir_string();
+  }
+
+  // 6. Adversarial (d) tail `jmp ext` (`is_call == false`) and (e) internal PIC thunk `call $+5; pop eax; ret` (x86).
+  {
+    // Tail `jmp ext`: push 0x11223344; jmp ext (x86)
+    std::vector<uint8_t> text(0x200, 0xCC);
+    const VA ext_va = base32 + 0x100;
+    std::vector<uint8_t> body = {
+        0x68, 0x44, 0x33, 0x22, 0x11,  // push 0x11223344
+        0xE9,                          // jmp ext
+    };
+    append_u32(body, static_cast<uint32_t>(ext_va - (base32 + body.size() + 4)));
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0xC3;
+
+    WalkHarness h(build_pe32(text));
+    ConcolicOptions opts;
+    opts.entry_va = base32;
+    opts.num_args = 0;
+    opts.call_boundary.internal_ranges = {{base32, base32 + 0x80}};
+    CallEffect ce;
+    ce.symbol_name = "ext_tail";
+    ce.arity = 0;
+    opts.call_boundary.callee_effects[ext_va] = ce;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    for (const WalkNode& n : walk.nodes()) {
+      if (n.dead) continue;
+      for (const EvalEffect& eff : n.effects) {
+        EXPECT_FALSE(eff.is_call_ret_push);
+      }
+    }
+  }
+  {
+    // Internal PIC thunk `call $+5; pop eax; ret` (x86)
+    std::vector<uint8_t> text = {0xE8, 0x00, 0x00, 0x00, 0x00, 0x58, 0xC3};
+    WalkHarness h(build_pe32(text));
+    ConcolicOptions opts;
+    opts.entry_va = base32;
+    opts.num_args = 0;
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    for (const WalkNode& n : walk.nodes()) {
+      if (n.dead) continue;
+      for (const EvalEffect& eff : n.effects) {
+        EXPECT_FALSE(eff.is_call_ret_push);
+      }
+    }
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+    EXPECT_NE(rep.module->to_ir_string().find("ret i32 " + std::to_string(base32 + 5)), std::string::npos)
+        << rep.module->to_ir_string();
+  }
+
+  // 7. Entry sentinel store is KEPT when entry `rsp` (`stack_top`) itself escapes!
+  {
+    // mov rcx, rsp; sub rsp, 0x20; call ext; add rsp, 0x20; ret
+    std::vector<uint8_t> text(0x200, 0xCC);
+    const VA ext_va = base64 + 0x100;
+    std::vector<uint8_t> body = {
+        0x48, 0x89, 0xE1,        // mov rcx, rsp (== stack_top!)
+        0x48, 0x83, 0xEC, 0x20,  // sub rsp, 0x20
+        0xE8,                    // call ext
+    };
+    append_u32(body, static_cast<uint32_t>(ext_va - (base64 + body.size() + 4)));
+    body.insert(body.end(), {0x48, 0x83, 0xC4, 0x20, 0xC3});
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0x31;
+    text[0x101] = 0xC0;
+    text[0x102] = 0xC3;
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicOptions opts;
+    opts.entry_va = base64;
+    opts.num_args = 0;
+    opts.call_boundary.internal_ranges = {{base64, base64 + 0x80}};
+    CallEffect ce;
+    ce.symbol_name = "ext_inspect_top";
+    ce.arity = 1;
+    opts.call_boundary.callee_effects[ext_va] = ce;
+
+    EvalWalkEnv env(h.img, h.disasm, h.sleigh, h.ov, opts, h.cache);
+    EvalWalk walk(env);
+    walk.run();
+    EvalLiftResult raw = lift_eval_walk(walk, "keep_sentinel_top_esc", /*attach_site_bundles=*/false);
+    EXPECT_NE(raw.module->to_ir_string().find(std::to_string(opts.sentinel_va)), std::string::npos)
+        << raw.module->to_ir_string();
+  }
+
+  // 8. Adversarial (Bug 2): subsequent call observes `[sp_at_call1]` via `sub rsp, 0x10; lea rcx, [rsp+8]; call ext2`.
+  //    `call1_next_va` MUST be preserved under `ConcolicOptLevel::Full` both without and with an unrelated dynamic
+  //    load.
+  for (bool with_dyn_load : {false, true}) {
+    std::vector<uint8_t> text(0x200, 0xCC);
+    const VA ext1_va = base64 + 0x100;
+    const VA ext2_va = base64 + 0x120;
+    std::vector<uint8_t> body = {
+        0x48, 0x83, 0xEC, 0x40,  // sub rsp, 0x40
+        0x48, 0x89, 0xCB,        // mov rbx, rcx
+        0xE8,                    // call ext1 (pushes call1_next_va at top - 0x48)
+    };
+    append_u32(body, static_cast<uint32_t>(ext1_va - (base64 + body.size() + 4)));
+    const VA call1_next_va = base64 + body.size();
+    if (with_dyn_load) {
+      body.insert(body.end(), {
+                                  0x83, 0xE3, 0x07,              // and ebx, 7
+                                  0x0F, 0xB6, 0x54, 0x1C, 0x20,  // movzx edx, byte ptr [rsp + rbx + 0x20]
+                              });
+    }
+    body.insert(body.end(), {
+                                0x48, 0x83, 0xEC, 0x10,        // sub rsp, 0x10 (rsp = top - 0x50)
+                                0x48, 0x8D, 0x4C, 0x24, 0x08,  // lea rcx, [rsp + 8] (== top - 0x48 == sp_at_call1!)
+                                0xE8,                          // call ext2(rcx, edx)
+                            });
+    append_u32(body, static_cast<uint32_t>(ext2_va - (base64 + body.size() + 4)));
+    body.insert(body.end(), {0x48, 0x83, 0xC4, 0x50, 0xC3});
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0x31;
+    text[0x101] = 0xC0;
+    text[0x102] = 0xC3;
+    text[0x120] = 0x48;
+    text[0x121] = 0x8B;
+    text[0x122] = 0x01;  // mov rax, [rcx]
+    text[0x123] = 0xC3;
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base64;
+    opts.num_args = 1;
+    opts.call_boundary.internal_ranges = {{base64, base64 + 0x80}};
+    CallEffect ce1;
+    ce1.symbol_name = "ext1_noop";
+    ce1.arity = 0;
+    CallEffect ce2;
+    ce2.symbol_name = "ext2_read_ret";
+    ce2.arity = with_dyn_load ? 2 : 1;
+    opts.call_boundary.callee_effects[ext1_va] = ce1;
+    opts.call_boundary.callee_effects[ext2_va] = ce2;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+    const std::string ir = rep.module->to_ir_string();
+    const size_t md_pos = ir.find("\n!");
+    const std::string ir_body = (md_pos == std::string::npos) ? ir : ir.substr(0, md_pos);
+    EXPECT_NE(ir_body.find(std::to_string(call1_next_va)), std::string::npos)
+        << "with_dyn_load=" << with_dyn_load << "\n"
+        << ir_body;
+  }
+
+  // 9. Adversarial (Bug 1a): escaping `stack_top` (`lea rdx, [rsp]`) alongside a lower buffer under Full post_opt
+  //    must preserve the entry sentinel store at `stack_top` (must NOT partition it into `priv` and erase it!).
+  {
+    std::vector<uint8_t> text(0x200, 0xCC);
+    const VA ext_va = base64 + 0x100;
+    std::vector<uint8_t> body = {
+        0x48, 0x8D, 0x14, 0x24,              // lea rdx, [rsp] (== stack_top!)
+        0x48, 0x83, 0xEC, 0x20,              // sub rsp, 0x20
+        0x48, 0x8D, 0x4C, 0x24, 0x10,        // lea rcx, [rsp + 0x10]
+        0xC7, 0x01, 0x2A, 0x00, 0x00, 0x00,  // mov dword ptr [rcx], 42
+        0xE8,                                // call ext(rcx, rdx)
+    };
+    append_u32(body, static_cast<uint32_t>(ext_va - (base64 + body.size() + 4)));
+    body.insert(body.end(), {0x48, 0x83, 0xC4, 0x20, 0xC3});
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0x48;
+    text[0x101] = 0x8B;
+    text[0x102] = 0x02;  // mov rax, [rdx]
+    text[0x103] = 0xC3;
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base64;
+    opts.num_args = 0;
+    opts.call_boundary.internal_ranges = {{base64, base64 + 0x80}};
+    CallEffect ce;
+    ce.symbol_name = "ext_read_top";
+    ce.arity = 2;
+    opts.call_boundary.callee_effects[ext_va] = ce;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+    const std::string ir = rep.module->to_ir_string();
+    const size_t md_pos = ir.find("\n!");
+    const std::string ir_body = (md_pos == std::string::npos) ? ir : ir.substr(0, md_pos);
+    EXPECT_NE(ir_body.find(std::to_string(opts.sentinel_va)), std::string::npos) << ir_body;
+  }
+
+  // 10. Adversarial (Bug 1b): `push rbx; mov rcx, rsp; sub rsp, 0x20; call ext(rcx)` under Full post_opt
+  //     must preserve the `@karyo.entry_reg` spill store at `stack_top - 8` (must NOT trim it as dead!).
+  {
+    std::vector<uint8_t> text(0x200, 0xCC);
+    const VA ext_va = base64 + 0x100;
+    std::vector<uint8_t> body = {
+        0x53,                    // push rbx (spills entry RBX at stack_top - 8)
+        0x48, 0x89, 0xE1,        // mov rcx, rsp (== stack_top - 8!)
+        0x48, 0x83, 0xEC, 0x20,  // sub rsp, 0x20
+        0xE8,                    // call ext(rcx)
+    };
+    append_u32(body, static_cast<uint32_t>(ext_va - (base64 + body.size() + 4)));
+    body.insert(body.end(), {0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3});
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0x48;
+    text[0x101] = 0x8B;
+    text[0x102] = 0x01;  // mov rax, [rcx]
+    text[0x103] = 0xC3;
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base64;
+    opts.num_args = 0;
+    opts.call_boundary.internal_ranges = {{base64, base64 + 0x80}};
+    CallEffect ce;
+    ce.symbol_name = "ext_read_rbx_spill";
+    ce.arity = 1;
+    opts.call_boundary.callee_effects[ext_va] = ce;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+    const std::string ir = rep.module->to_ir_string();
+    EXPECT_NE(ir.find("karyo.intrinsic.entry_reg"), std::string::npos) << ir;
+    EXPECT_NE(ir.find("store i64"), std::string::npos) << ir;
+  }
+
+  // 11. Adversarial: intra-block spill + `lock xchg` (`AtomicRmw`) reloading `&buf`, then reading
+  //     `[rbx - 0x28] == sp_at_call1` -> `any_stack_escaped_or_spilled_` must catch the intra-block spill so
+  //     `has_dyn_stack_read_` stays true and `call1_next_va` is preserved under `ConcolicOptLevel::Full`!
+  {
+    std::vector<uint8_t> text(0x200, 0xCC);
+    const VA ext_va = base64 + 0x100;
+    std::vector<uint8_t> body = {
+        0x53,                    // push rbx
+        0x48, 0x83, 0xEC, 0x40,  // sub rsp, 0x40
+        0xE8,                    // call ext1 (pushes call1_next_va at stack_top - 0x50)
+    };
+    append_u32(body, static_cast<uint32_t>(ext_va - (base64 + body.size() + 4)));
+    const VA call1_next_va = base64 + body.size();
+    body.insert(body.end(), {
+                                0x48, 0x8D, 0x44, 0x24, 0x20,        // lea rax, [rsp + 0x20]
+                                0x48, 0x89, 0x44, 0x24, 0x10,        // mov [rsp + 0x10], rax (intra-block spill!)
+                                0xF0, 0x48, 0x87, 0x5C, 0x24, 0x10,  // lock xchg [rsp + 0x10], rbx
+                                0x8B, 0x43, 0xD8,                    // mov eax, dword ptr [rbx - 0x28]
+                                0x48, 0x83, 0xC4, 0x40,              // add rsp, 0x40
+                                0x5B,                                // pop rbx
+                                0xC3,                                // ret
+                            });
+    std::memcpy(text.data(), body.data(), body.size());
+    text[0x100] = 0x31;
+    text[0x101] = 0xC0;
+    text[0x102] = 0xC3;
+
+    WalkHarness h(build_pe64(text, {}));
+    ConcolicExplorer explorer(h.img, h.disasm, h.sleigh);
+    ConcolicOptions opts;
+    opts.entry_va = base64;
+    opts.num_args = 0;
+    opts.call_boundary.internal_ranges = {{base64, base64 + 0x80}};
+    CallEffect ce;
+    ce.symbol_name = "ext_noop";
+    ce.arity = 0;
+    opts.call_boundary.callee_effects[ext_va] = ce;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    ConcolicReport rep = explorer.explore(h.ov, opts);
+    std::string verr;
+    ASSERT_TRUE(rep.module->verify(&verr)) << verr;
+    const std::string ir = rep.module->to_ir_string();
+    const size_t md_pos = ir.find("\n!");
+    const std::string ir_body = (md_pos == std::string::npos) ? ir : ir.substr(0, md_pos);
+    const bool has_ret_va = (ir_body.find(std::to_string(call1_next_va)) != std::string::npos) ||
+                            (ir_body.find(std::to_string(call1_next_va & 0xFFFFFFFFULL)) != std::string::npos);
+    EXPECT_TRUE(has_ret_va) << ir_body;
+  }
+}
+
+TEST(EvalWalkTest, StackCompactionPostOptUpgradesAndAdversarialSoundness) {
+  auto run_opt = [](Arch arch, const std::string& ir_text, VA stack_base, VA stack_top, uint64_t stk_size) {
+    auto lm = LiftedModule::from_ir(ir_text, arch, 0x140001000ULL);
+    EXPECT_NE(lm, nullptr);
+    OverlayMap ov;
+    ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.fresh_stack = true;
+    opts.stack_base = stack_base;
+    opts.stack_top = stack_top;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    std::vector<MemoryArenaSpec> arenas;
+    arenas.push_back(MemoryArenaSpec{"karyo_cstack", stack_base, stk_size, true});
+    std::unordered_map<VA, IATImportBinding> empty_iat;
+    std::unordered_map<std::string, VA> empty_syms;
+    PostOptContext pctx{*lm, "test_fn", arch, ov, opts, arenas, 0, empty_iat, empty_iat, {}, empty_syms, {}};
+    ConcolicPostOptimizer opt(std::move(pctx));
+    opt.run_full();
+    std::string verr;
+    EXPECT_TRUE(lm->verify(&verr)) << verr << "\n" << lm->to_ir_string();
+    return lm->to_ir_string();
+  };
+
+  const VA sb64 = 0x500000000000ULL;
+  const VA st64 = sb64 + 0x10000ULL;
+  const uint64_t sz64 = 0x10008ULL;  // 65544
+
+  // 1. SelectInst + lifetime.start/end + memcpy + direct ptr call arg + 2-index [N x i8] GEP + null check -> compacts!
+  {
+    const std::string ir = R"(
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+declare i64 @ext_ptr_use(ptr, ptr, i1)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %karyo_cstack = alloca [65544 x i8], align 16
+  call void @llvm.lifetime.start.p0(i64 65544, ptr %karyo_cstack)
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65544, i1 false)
+  %buf_a = getelementptr inbounds i8, ptr %karyo_cstack, i64 65472
+  %buf_b = getelementptr inbounds i8, ptr %karyo_cstack, i64 65504
+  store i64 %rcx, ptr %buf_a, align 1
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %buf_b, ptr align 1 %buf_a, i64 8, i1 false)
+  %cond = icmp ne i64 %rdx, 0
+  %sel = select i1 %cond, ptr %buf_a, ptr %buf_b
+  %is_null = icmp eq ptr %sel, null
+  %idx = and i64 %r8, 7
+  %off_idx = add i64 %idx, 65472
+  %dyn = getelementptr inbounds [65544 x i8], ptr %karyo_cstack, i64 0, i64 %off_idx
+  store i8 99, ptr %dyn, align 1
+  %r = call i64 @ext_ptr_use(ptr %sel, ptr %sel, i1 %is_null)
+  call void @llvm.lifetime.end.p0(i64 65544, ptr %karyo_cstack)
+  ret i64 %r
+}
+)";
+    const std::string out = run_opt(Arch::X86_64, ir, sb64, st64, sz64);
+    EXPECT_NE(out.find("karyo_cstack_frame"), std::string::npos) << out;
+    EXPECT_EQ(out.find("65544"), std::string::npos) << out;
+  }
+
+  // 2. Adversarial: SelectInst with one non-stk_alloca arm (`null`) -> fails closed!
+  {
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i64 @ext_ptr(ptr)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %karyo_cstack = alloca [65544 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65544, i1 false)
+  %buf = getelementptr inbounds i8, ptr %karyo_cstack, i64 65504
+  %cond = icmp ne i64 %rcx, 0
+  %sel = select i1 %cond, ptr %buf, ptr null
+  %r = call i64 @ext_ptr(ptr %sel)
+  ret i64 %r
+}
+)";
+    const std::string out = run_opt(Arch::X86_64, ir, sb64, st64, sz64);
+    EXPECT_EQ(out.find("karyo_cstack_frame"), std::string::npos) << out;
+    EXPECT_NE(out.find("65544"), std::string::npos) << out;
+  }
+
+  // 3. SelfStore reload WITHOUT intervening call -> compacts cleanly!
+  {
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i64 @ext_use(i64)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %karyo_cstack = alloca [65544 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65544, i1 false)
+  %buf = getelementptr inbounds i8, ptr %karyo_cstack, i64 65472
+  %slot = getelementptr inbounds i8, ptr %karyo_cstack, i64 65520
+  %buf_i = ptrtoint ptr %buf to i64
+  %cond = icmp ne i64 %rcx, 0
+  br i1 %cond, label %b1, label %b2
+b1:
+  store i64 %buf_i, ptr %slot, align 8
+  br label %join
+b2:
+  store i64 %rdx, ptr %slot, align 8
+  br label %join
+join:
+  %reloaded = load i64, ptr %slot, align 8
+  %r = call i64 @ext_use(i64 %reloaded)
+  ret i64 %r
+}
+)";
+    const std::string out = run_opt(Arch::X86_64, ir, sb64, st64, sz64);
+    EXPECT_NE(out.find("karyo_cstack_frame"), std::string::npos) << out;
+    EXPECT_EQ(out.find("65544"), std::string::npos) << out;
+  }
+
+  // 4. Adversarial: SelfStore reload WITH intervening memory-writing call inside `[esc_lo, esc_hi)` -> fails closed!
+  {
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i64 @ext_mut(i64)
+declare i64 @ext_use(i64)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %karyo_cstack = alloca [65544 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65544, i1 false)
+  %buf = getelementptr inbounds i8, ptr %karyo_cstack, i64 65472
+  %slot = getelementptr inbounds i8, ptr %karyo_cstack, i64 65520
+  %buf_i = ptrtoint ptr %buf to i64
+  store i64 %buf_i, ptr %slot, align 8
+  %m = call i64 @ext_mut(i64 %buf_i)
+  %reloaded = load i64, ptr %slot, align 8
+  %r = call i64 @ext_use(i64 %reloaded)
+  %res = add i64 %m, %r
+  ret i64 %res
+}
+)";
+    const std::string out = run_opt(Arch::X86_64, ir, sb64, st64, sz64);
+    EXPECT_EQ(out.find("karyo_cstack_frame"), std::string::npos) << out;
+    EXPECT_NE(out.find("65544"), std::string::npos) << out;
+  }
+
+  // 5. Adversarial: SelfStore reload WITH partial 1-byte overwrite of spilled pointer -> fails closed!
+  {
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i64 @ext_use(i64)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %karyo_cstack = alloca [65544 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65544, i1 false)
+  %buf = getelementptr inbounds i8, ptr %karyo_cstack, i64 65472
+  %slot = getelementptr inbounds i8, ptr %karyo_cstack, i64 65520
+  %buf_i = ptrtoint ptr %buf to i64
+  store i64 %buf_i, ptr %slot, align 8
+  %byte = trunc i64 %rcx to i8
+  store i8 %byte, ptr %slot, align 1
+  %reloaded = load i64, ptr %slot, align 8
+  %r = call i64 @ext_use(i64 %reloaded)
+  ret i64 %r
+}
+)";
+    const std::string out = run_opt(Arch::X86_64, ir, sb64, st64, sz64);
+    EXPECT_EQ(out.find("karyo_cstack_frame"), std::string::npos) << out;
+    EXPECT_NE(out.find("65544"), std::string::npos) << out;
+  }
+
+  // 6. Adversarial: `memcpy` copying a `SelfStore` spilled pointer out to another buffer -> fails closed!
+  //    Use a 64-byte `memcpy` so Round-1 `instcombine` preserves the `MemCpyInst` into compaction.
+  {
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %karyo_cstack = alloca [65544 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65544, i1 false)
+  %buf = getelementptr inbounds i8, ptr %karyo_cstack, i64 65472
+  %slot = getelementptr inbounds i8, ptr %karyo_cstack, i64 65480
+  %buf_i = ptrtoint ptr %buf to i64
+  store i64 %buf_i, ptr %slot, align 8
+  %dst = inttoptr i64 %rcx to ptr
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %dst, ptr align 1 %buf, i64 64, i1 false)
+  ret i64 0
+}
+)";
+    const std::string out = run_opt(Arch::X86_64, ir, sb64, st64, sz64);
+    EXPECT_EQ(out.find("karyo_cstack_frame"), std::string::npos) << out;
+    EXPECT_NE(out.find("65544"), std::string::npos) << out;
+  }
+
+  // 7. `priv_accesses` with ONLY dead stores allocates NO `%karyo_cstack_priv` and NO `priv` memset!
+  {
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i64 @ext_use(i64)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %karyo_cstack = alloca [65544 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65544, i1 false)
+  %dead_priv = getelementptr inbounds i8, ptr %karyo_cstack, i64 64000
+  store i64 %rcx, ptr %dead_priv, align 8
+  %buf = getelementptr inbounds i8, ptr %karyo_cstack, i64 65504
+  %buf_i = ptrtoint ptr %buf to i64
+  %r = call i64 @ext_use(i64 %buf_i)
+  ret i64 %r
+}
+)";
+    const std::string out = run_opt(Arch::X86_64, ir, sb64, st64, sz64);
+    EXPECT_NE(out.find("karyo_cstack_frame"), std::string::npos) << out;
+    EXPECT_EQ(out.find("karyo_cstack_priv"), std::string::npos) << out;
+    EXPECT_EQ(out.find("65544"), std::string::npos) << out;
+  }
+
+  // 8. x86-32 `and %p, -16` + `zext i32 -> i64` + `trunc i64 -> i32` compacts cleanly!
+  {
+    const VA sb32 = 0xFF000000ULL;
+    const VA st32 = sb32 + 0x10000ULL;
+    const uint64_t sz32 = 0x10004ULL;  // 65540
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i32 @ext32(i32)
+
+define i32 @test_fn(i32 %ecx, i32 %edx) {
+entry:
+  %karyo_cstack = alloca [65540 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65540, i1 false)
+  %p = ptrtoint ptr %karyo_cstack to i32
+  %p1 = add i32 %p, 65532
+  %p2 = and i32 %p1, -16
+  %p3 = add i32 %p2, -32
+  %z = zext i32 %p3 to i64
+  %z2 = add i64 %z, 8
+  %t = trunc i64 %z2 to i32
+  %r = call i32 @ext32(i32 %t)
+  ret i32 %r
+}
+)";
+    const std::string out = run_opt(Arch::X86, ir, sb32, st32, sz32);
+    EXPECT_NE(out.find("karyo_cstack_frame"), std::string::npos) << out;
+    EXPECT_EQ(out.find("65540"), std::string::npos) << out;
+  }
+
+  // 9. Volatile store in `priv_accesses` is NEVER erased!
+  {
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i64 @ext_use(i64)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %karyo_cstack = alloca [65544 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65544, i1 false)
+  %vol_slot = getelementptr inbounds i8, ptr %karyo_cstack, i64 64000
+  store volatile i64 %rcx, ptr %vol_slot, align 8
+  %buf = getelementptr inbounds i8, ptr %karyo_cstack, i64 65504
+  %buf_i = ptrtoint ptr %buf to i64
+  %r = call i64 @ext_use(i64 %buf_i)
+  ret i64 %r
+}
+)";
+    const std::string out = run_opt(Arch::X86_64, ir, sb64, st64, sz64);
+    EXPECT_NE(out.find("store volatile i64"), std::string::npos) << out;
+  }
+
+  // 10. Adversarial (Bug 3a): non-dominating `SelfStore` in `b1` with `call @ext_mut` in `entry` reaching
+  //     `load %slot` in `join` via two distinct `readonly` arms (`b2`, `b3`) so GVN cannot PRE the load ->
+  //     `!dt.dominates(si, ld)` must fail closed even though `si` cannot reach `ext_mut`!
+  {
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i64 @ext_mut(i64)
+declare i64 @ext_ro(i64) memory(read)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %karyo_cstack = alloca [65544 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65544, i1 false)
+  %buf = getelementptr inbounds i8, ptr %karyo_cstack, i64 65472
+  %slot = getelementptr inbounds i8, ptr %karyo_cstack, i64 65520
+  %buf_i = ptrtoint ptr %buf to i64
+  %slot_i = ptrtoint ptr %slot to i64
+  %m = call i64 @ext_mut(i64 %slot_i)
+  switch i64 %rcx, label %b3 [
+    i64 0, label %b1
+    i64 1, label %b2
+  ]
+b1:
+  store i64 %buf_i, ptr %slot, align 8
+  br label %join
+b2:
+  %k2 = call i64 @ext_ro(i64 %rdx)
+  br label %join
+b3:
+  %k3 = call i64 @ext_ro(i64 %r8)
+  br label %join
+join:
+  %p = phi i64 [ 0, %b1 ], [ %k2, %b2 ], [ %k3, %b3 ]
+  %reloaded = load i64, ptr %slot, align 8
+  %r = call i64 @ext_ro(i64 %reloaded)
+  %s1 = add i64 %m, %p
+  %res = add i64 %s1, %r
+  ret i64 %res
+}
+)";
+    const std::string out = run_opt(Arch::X86_64, ir, sb64, st64, sz64);
+    EXPECT_EQ(out.find("karyo_cstack_frame"), std::string::npos) << out;
+    EXPECT_NE(out.find("65544"), std::string::npos) << out;
+  }
+
+  // 11. Adversarial (Bug 3b): `SelfStore` followed by untracked `store i64` through an aliased global pointer
+  //     before `load %slot` must fail closed!
+  {
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i64 @ext_use(i64)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %karyo_cstack = alloca [65544 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65544, i1 false)
+  %buf = getelementptr inbounds i8, ptr %karyo_cstack, i64 65472
+  %slot = getelementptr inbounds i8, ptr %karyo_cstack, i64 65520
+  %buf_i = ptrtoint ptr %buf to i64
+  %slot_i = ptrtoint ptr %slot to i64
+  %g = inttoptr i64 5368713216 to ptr addrspace(1)
+  store i64 %slot_i, ptr addrspace(1) %g, align 8
+  store i64 %buf_i, ptr %slot, align 8
+  %p_int = load i64, ptr addrspace(1) %g, align 8
+  %p = inttoptr i64 %p_int to ptr addrspace(1)
+  store i64 %rdx, ptr addrspace(1) %p, align 8
+  %reloaded = load i64, ptr %slot, align 8
+  %r = call i64 @ext_use(i64 %reloaded)
+  ret i64 %r
+}
+)";
+    const std::string out = run_opt(Arch::X86_64, ir, sb64, st64, sz64);
+    EXPECT_EQ(out.find("karyo_cstack_frame"), std::string::npos) << out;
+    EXPECT_NE(out.find("65544"), std::string::npos) << out;
+  }
+
+  // 12. Adversarial (Bug 4): volatile `SelfStore` into a `priv` slot must fail closed (never emit OOB ptrtoint!).
+  {
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i64 @ext_use(i64)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %karyo_cstack = alloca [65544 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65544, i1 false)
+  %low_slot = getelementptr inbounds i8, ptr %karyo_cstack, i64 16
+  %low_i = ptrtoint ptr %low_slot to i64
+  %priv_slot = getelementptr inbounds i8, ptr %karyo_cstack, i64 64000
+  store volatile i64 %low_i, ptr %priv_slot, align 8
+  %buf = getelementptr inbounds i8, ptr %karyo_cstack, i64 65504
+  %buf_i = ptrtoint ptr %buf to i64
+  %r = call i64 @ext_use(i64 %buf_i)
+  ret i64 %r
+}
+)";
+    const std::string out = run_opt(Arch::X86_64, ir, sb64, st64, sz64);
+    EXPECT_EQ(out.find("karyo_cstack_frame"), std::string::npos) << out;
+    EXPECT_NE(out.find("65544"), std::string::npos) << out;
+  }
+
+  // 13. Adversarial (Bug 5): over-aligned `alloca [65544 x i8], align 32` preserves `align 32` on
+  // `%karyo_cstack_frame`!
+  {
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i64 @ext_use(i64)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %karyo_cstack = alloca [65544 x i8], align 32
+  call void @llvm.memset.p0.i64(ptr align 32 %karyo_cstack, i8 0, i64 65544, i1 false)
+  %buf = getelementptr inbounds i8, ptr %karyo_cstack, i64 65488
+  %buf_i = ptrtoint ptr %buf to i64
+  %r = call i64 @ext_use(i64 %buf_i)
+  %aligned_slot = getelementptr inbounds i8, ptr %karyo_cstack, i64 65504
+  %v = load i64, ptr %aligned_slot, align 32
+  %res = add i64 %r, %v
+  ret i64 %res
+}
+)";
+    const std::string out = run_opt(Arch::X86_64, ir, sb64, st64, sz64);
+    EXPECT_NE(out.find("%karyo_cstack_frame = alloca"), std::string::npos) << out;
+    EXPECT_NE(out.find("align 32"), std::string::npos) << out;
+    EXPECT_EQ(out.find("65544"), std::string::npos) << out;
+  }
+
+  // 14. Custom user stack arena (`%user_stack`) is never compacted by `partition_and_compact_stack_arena()`.
+  {
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i64 @ext_use(i64)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %user_stack = alloca [65544 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %user_stack, i8 0, i64 65544, i1 false)
+  %buf = getelementptr inbounds i8, ptr %user_stack, i64 65504
+  %buf_i = ptrtoint ptr %buf to i64
+  %r = call i64 @ext_use(i64 %buf_i)
+  ret i64 %r
+}
+)";
+    auto lm = LiftedModule::from_ir(ir, Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    OverlayMap ov;
+    ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.fresh_stack = true;
+    opts.stack_base = sb64;
+    opts.stack_top = st64;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    std::vector<MemoryArenaSpec> arenas;
+    arenas.push_back(MemoryArenaSpec{"user_stack", sb64, sz64, true});
+    std::unordered_map<VA, IATImportBinding> empty_iat;
+    std::unordered_map<std::string, VA> empty_syms;
+    PostOptContext pctx{*lm, "test_fn", Arch::X86_64, ov, opts, arenas, 0, empty_iat, empty_iat, {}, empty_syms, {}};
+    ConcolicPostOptimizer opt(std::move(pctx));
+    opt.run_full();
+    std::string verr;
+    ASSERT_TRUE(lm->verify(&verr)) << verr;
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("karyo_cstack_frame"), std::string::npos) << out;
+    EXPECT_NE(out.find("65544"), std::string::npos) << out;
+  }
+
+  // 15. Adversarial: `call_ret_push_stores` store preceded by an escape sink (`@ext_id`) and followed by an
+  //     untracked `LoadInst` from `%p` must NOT be erased by `partition_and_compact_stack_arena()`!
+  {
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare ptr @ext_id(ptr)
+
+define i64 @test_fn(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9) {
+entry:
+  %karyo_cstack = alloca [65544 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65544, i1 false)
+  %ret_slot = getelementptr inbounds i8, ptr %karyo_cstack, i64 65464
+  %p = call ptr @ext_id(ptr %ret_slot)
+  store i64 5368713240, ptr %ret_slot, align 1
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+)";
+    auto lm = LiftedModule::from_ir(ir, Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    std::vector<llvm::WeakVH> ret_pushes;
+    llvm::Function* fn = lm->module().getFunction("test_fn");
+    ASSERT_NE(fn, nullptr);
+    for (llvm::BasicBlock& bb : *fn) {
+      for (llvm::Instruction& inst : bb) {
+        if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          ret_pushes.push_back(si);
+        }
+      }
+    }
+    ASSERT_EQ(ret_pushes.size(), 1u);
+    OverlayMap ov;
+    ConcolicOptions opts;
+    opts.entry_va = 0x140001000ULL;
+    opts.fresh_stack = true;
+    opts.stack_base = sb64;
+    opts.stack_top = st64;
+    opts.post_opt.level = ConcolicOptLevel::Full;
+    std::vector<MemoryArenaSpec> arenas;
+    arenas.push_back(MemoryArenaSpec{"karyo_cstack", sb64, sz64, true});
+    std::unordered_map<VA, IATImportBinding> empty_iat;
+    std::unordered_map<std::string, VA> empty_syms;
+    PostOptContext pctx{*lm, "test_fn", Arch::X86_64, ov, opts,       arenas,
+                        0,   empty_iat, empty_iat,    {}, empty_syms, std::move(ret_pushes)};
+    ConcolicPostOptimizer opt(std::move(pctx));
+    opt.run_full();
+    std::string verr;
+    ASSERT_TRUE(lm->verify(&verr)) << verr;
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("5368713240"), std::string::npos) << out;
+  }
+
+  // 16. Adversarial: `any_pti_adjusted` strips poison-generating flags (`zext nneg`, `add nuw`, `trunc nuw`)!
+  {
+    const VA sb32 = 0xFF000000ULL;
+    const VA st32 = sb32 + 0x10000ULL;
+    const uint64_t sz32 = 0x10004ULL;
+    const std::string ir = R"(
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i32 @ext32(i32)
+
+define i32 @test_fn(i32 %ecx, i32 %edx) {
+entry:
+  %karyo_cstack = alloca [65540 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %karyo_cstack, i8 0, i64 65540, i1 false)
+  %p = ptrtoint ptr %karyo_cstack to i32
+  %z = zext nneg i32 %p to i64
+  %z2 = add nuw i64 %z, 65504
+  %t = trunc nuw i64 %z2 to i32
+  %r = call i32 @ext32(i32 %t)
+  ret i32 %r
+}
+)";
+    const std::string out = run_opt(Arch::X86, ir, sb32, st32, sz32);
+    EXPECT_NE(out.find("karyo_cstack_frame"), std::string::npos) << out;
+    EXPECT_EQ(out.find("65540"), std::string::npos) << out;
+    EXPECT_EQ(out.find("trunc nuw"), std::string::npos) << out;
+    EXPECT_EQ(out.find("zext nneg"), std::string::npos) << out;
   }
 }

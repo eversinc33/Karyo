@@ -437,6 +437,7 @@ struct EvalEffect {
   std::vector<ValueId> args;
   bool val_is_stack_ptr = false;
   bool addr_is_stack_ptr = false;
+  bool is_call_ret_push = false;
   std::vector<ClobberedReg> clobbered_regs;
 };
 
@@ -987,7 +988,11 @@ class EvalWalk {
   void trim_inferred_win64_arity(EvalWalkEnv::CallAbiPlan& plan, const EvalState& st, bool is_tail_sentinel) const;
 
   void marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan, VA site_pc, VA sp_at_call,
-                         EvalState& st, WalkPathMeta& meta, WalkCall& wcall, std::vector<VA>& out_ptr_args);
+                         EvalState& st, WalkPathMeta& meta, WalkCall& wcall, std::vector<VA>& out_ptr_args,
+                         bool& out_has_sym_stack_arg);
+  void maybe_mark_dead_call_ret_push(uint32_t node_id, size_t pre_call_effs, VA site_pc, VA call_next_va, VA sp_at_call,
+                                     bool is_call, const std::vector<VA>& ptr_args, bool has_sym_stack_arg,
+                                     const CallEffect* eff_ptr, const WalkCall& wcall);
   void clobber_call_memory(VA sp_at_call, const std::vector<VA>& ptr_args, const CallEffect* eff, EvalState& st,
                            WalkPathMeta& meta, WalkCall& wcall);
   void clobber_call_regs_and_record_return(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan,

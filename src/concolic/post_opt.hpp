@@ -44,6 +44,7 @@ struct PostOptContext {
   const std::unordered_map<VA, IATImportBinding>& synth_imports;
   std::function<std::optional<CallEffect>(VA)> classify_external_target;
   const std::unordered_map<std::string, VA>& existing_bound_syms;
+  std::vector<llvm::WeakVH> call_ret_push_stores = {};
 };
 
 /// Standalone post-exploration IR lowering & optimization pipeline (`RegsOnly`, `Minimal`, and 3-round `Full`).

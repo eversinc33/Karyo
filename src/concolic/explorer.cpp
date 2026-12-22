@@ -3214,12 +3214,15 @@ class ExplorerSession {
     const Arch arch = env_->arch();
     const auto& opts = env_->opts();
     std::unique_ptr<LiftedModule> out_lm = std::move(last_raw_lift_->module);
+    std::vector<llvm::WeakVH> ret_push_stores = std::move(last_raw_lift_->call_ret_push_stores);
+    last_raw_lift_->call_ret_push_stores.clear();
 
     std::unordered_set<std::string> opt_resolved_sentinel_sites;
     std::unordered_set<std::string> opt_partial_sentinel_sites;
     std::vector<ConcolicUnresolvedSite> opt_unresolved_sites;
 
     if (opts.post_opt.level == ConcolicOptLevel::None) {
+      ret_push_stores.clear();
       if (!opts.post_opt.keep_site_bundles) {
         passes::strip_site_bundles(out_lm->module());
       }
@@ -3246,7 +3249,9 @@ class ExplorerSession {
             return eff;
           },
           env_->auto_bound_syms(),
+          std::move(ret_push_stores),
       };
+      ret_push_stores.clear();
       ConcolicPostOptimizer optimizer(std::move(pctx));
       PostOptResult opt_res;
       if (opts.post_opt.level == ConcolicOptLevel::RegsOnly) {

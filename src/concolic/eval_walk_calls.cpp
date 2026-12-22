@@ -621,7 +621,9 @@ void EvalWalk::trim_inferred_win64_arity(EvalWalkEnv::CallAbiPlan& plan, const E
 }
 
 void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPlan& plan, VA site_pc, VA sp_at_call,
-                                 EvalState& st, WalkPathMeta& meta, WalkCall& wcall, std::vector<VA>& out_ptr_args) {
+                                 EvalState& st, WalkPathMeta& meta, WalkCall& wcall, std::vector<VA>& out_ptr_args,
+                                 bool& out_has_sym_stack_arg) {
+  out_has_sym_stack_arg = false;
   const auto& opts = env_.opts();
   const auto& layout = env_.layout();
   const uint32_t pb = env_.ptr_bytes();
@@ -652,6 +654,7 @@ void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPla
                    (meta.reg_stack_taint.contains(slot->first) || is_stack_derived_val(av, false))) {
           wcall.escaped_stack_arg = true;
           meta.stack_addr_escaped = true;
+          out_has_sym_stack_arg = true;
         }
       }
       wcall.arguments.push_back(av);
@@ -679,6 +682,7 @@ void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPla
         if (opts.fresh_stack && is_stack_derived_val(av, false)) {
           wcall.escaped_stack_arg = true;
           meta.stack_addr_escaped = true;
+          out_has_sym_stack_arg = true;
         }
       } else {
         const uint32_t eff_idx = static_cast<uint32_t>(nodes_[node_id].effects.size());
@@ -694,6 +698,7 @@ void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPla
         if (opts.fresh_stack && (meta.stack_addr_escaped || meta.sym_stack_ptr_spilled)) {
           wcall.escaped_stack_arg = true;
           meta.stack_addr_escaped = true;
+          out_has_sym_stack_arg = true;
         }
       }
     } else {
@@ -713,11 +718,50 @@ void EvalWalk::marshal_call_args(uint32_t node_id, const EvalWalkEnv::CallAbiPla
       if (opts.fresh_stack && (meta.stack_addr_escaped || meta.sym_stack_ptr_spilled)) {
         wcall.escaped_stack_arg = true;
         meta.stack_addr_escaped = true;
+        out_has_sym_stack_arg = true;
       }
     }
     wcall.arguments.push_back(av);
     wcall.arg_is_stack_ptr.push_back(arg_stk);
   }
+}
+
+void EvalWalk::maybe_mark_dead_call_ret_push(uint32_t node_id, size_t pre_call_effs, VA site_pc, VA call_next_va,
+                                             VA sp_at_call, bool is_call, const std::vector<VA>& ptr_args,
+                                             bool has_sym_stack_arg, const CallEffect* eff_ptr, const WalkCall& wcall) {
+  if (!is_call || has_sym_stack_arg) return;
+  if (call_next_va == 0 || site_pc == 0 || sp_at_call == 0 || pre_call_effs == 0) return;
+  const uint32_t pb = env_.ptr_bytes();
+  const unsigned pbits = env_.ptr_bits();
+  const int sidx = env_.stack_alloca_idx();
+  if (!env_.opts().fresh_stack || sidx < 0 || env_.find_arena_index(sp_at_call, pb) != sidx) return;
+
+  EvalEffect& last = nodes_[node_id].effects[pre_call_effs - 1];
+  if (last.kind != EvalEffect::Kind::Store || last.insn_va != site_pc || last.size != pb || last.val_is_stack_ptr) {
+    return;
+  }
+  if (graph_.constant_of(last.addr) != sp_at_call) return;
+  if (graph_.constant_of(last.value) != mask_bits(call_next_va, pbits)) return;
+
+  const VA sp_end = (UINT64_MAX - sp_at_call < pb) ? UINT64_MAX : (sp_at_call + pb);
+  for (VA p : ptr_args) {
+    if (env_.find_arena_index(p, 1) == sidx && p < sp_end) return;
+  }
+  for (ValueId av : wcall.arguments) {
+    if (auto cv = graph_.constant_of(av)) {
+      if (env_.find_arena_index(*cv, 1) == sidx && *cv < sp_end) return;
+    } else if (is_stack_derived_val(av, false)) {
+      return;
+    }
+  }
+  if (eff_ptr != nullptr) {
+    for (const auto& [cva, csz] : eff_ptr->clobber_ranges) {
+      if (csz == 0) continue;
+      const VA chi = (UINT64_MAX - cva < csz) ? UINT64_MAX : (cva + csz);
+      if (cva < sp_end && chi > sp_at_call) return;
+    }
+  }
+  last.is_call_ret_push = true;
 }
 
 void EvalWalk::clobber_call_memory(VA sp_at_call, const std::vector<VA>& ptr_args, const CallEffect* eff, EvalState& st,
@@ -958,8 +1002,12 @@ void EvalWalk::apply_external_call(uint32_t node_id, const CallEffect& eff, VA t
   wcall.clobber_writable_image = eff.clobber_writable_image;
   wcall.clobber_constant_memory = eff.clobber_constant_memory || is_const_memory_clobbering_api(eff.symbol_name);
 
+  const size_t pre_call_effs = nodes_[node_id].effects.size();
   std::vector<VA> ptr_args;
-  marshal_call_args(node_id, plan, site_pc, sp_at_call, st, meta, wcall, ptr_args);
+  bool has_sym_stack_arg = false;
+  marshal_call_args(node_id, plan, site_pc, sp_at_call, st, meta, wcall, ptr_args, has_sym_stack_arg);
+  maybe_mark_dead_call_ret_push(node_id, pre_call_effs, site_pc, call_next_va, sp_at_call, is_call, ptr_args,
+                                has_sym_stack_arg, &eff, wcall);
 
   if (eff.is_noreturn) {
     nodes_[node_id].call = std::move(wcall);
@@ -1013,7 +1061,10 @@ void EvalWalk::apply_indirect_call(uint32_t node_id, ValueId target_val, int ari
                                                : true;
 
   std::vector<VA> ptr_args;
-  marshal_call_args(node_id, plan, site_pc, sp_at_call, st, meta, wcall, ptr_args);
+  bool has_sym_stack_arg = false;
+  marshal_call_args(node_id, plan, site_pc, sp_at_call, st, meta, wcall, ptr_args, has_sym_stack_arg);
+  maybe_mark_dead_call_ret_push(node_id, pre_call_effs, site_pc, call_next_va, sp_at_call, is_call, ptr_args,
+                                has_sym_stack_arg, eff_override, wcall);
 
   if (eff_override && eff_override->is_noreturn) {
     nodes_[node_id].call = std::move(wcall);
