@@ -47,6 +47,20 @@ Never dump raw disassembly or full LLVM IR for an entire binary. Follow this lad
 4. **Inspect Structure Before IR:** Call `fn.cfg().outline()` for compact block/edge JSON before lifting.
 5. **Build Target-Specific Passes & Patches Transactionally:** Wrap speculative custom passes, overlays, and `explore_concolic` iterations inside `with proj.experiment("name") as exp:` so failed hypotheses auto-rollback cleanly while verified passes are committed.
 
+### Common Blockers & Triage Map (Non-Exhaustive)
+
+> *This table is non-exhaustive—always inspect `dev.diagnose_sites(overlay=ov)`, `dev.walk_profile`, and `ir.diagnose_residual_loads(overlay=ov)` first to identify target-specific mechanics.*
+
+| Symptom | Likely Cause | Karyo Primitive / Next Step |
+| --- | --- | --- |
+| Exploration stops on an early indirect jump/call (`target_kind="symbolic"`) | Expression exceeds fast pre-LLVM P-Code `ValueFacts` budget (e.g., large MBA/hash/table cone) | Lift with `ConcolicPostOptSpec(level="minimal", keep_site_bundles=True)`, simplify `dev.ir` with LLVM passes (`mba_simplify`, `fold_luts`, `O3`, or a custom pass / `load_pass_plugin`), then continue via `dev.resume(resume_ir=ir, ...)` (do **not** guess constants via random sampling) |
+| Multi-way / obfuscated comparison cone stays symbolic on a site | Multiple predicates or a small-domain input feed a complex arithmetic/table/hash mixing cone | Evaluate bounded boolean/predicate cones on lifted IR via `ir.eval_boolean_cone(...)`, `passes.FiniteSetProp`, `passes.FoldLuts`, or a custom IR pass, then pass resolved targets via `dev.resume(site_targets=..., ...)` |
+| Lost stack/register state after a dynamic write (`first_rsp_lost_va` / `first_vip_lost_va` set) | Unpinned symbolic store invalidated shadow stack or widened state | Inspect `dev.diagnose_sites()` / `dev.walk_profile`; recover concrete `RSP`/GPRs from simplified IR via `dev.resume(resume_ir=ir)` (`recover_rsp_on_resume=True`, `recover_regs=True`), or tune `ConcolicMemorySpec` (`arenas`, `symbolic_store_invalidates_stack`) |
+| Lost state or unexpected clobbers at a helper call | Helper was misclassified as an opaque external call, or distinct call sites merged in `NodeKey` | Add internal helpers to `CallBoundarySpec.internal_ranges` (or model them explicitly via `callee_effects` / `site_effects` / `custom_call_fn`), and enable `NodeKeySpec.hash_call_stack` / `defer_vas` where appropriate |
+| Surviving `addrspace(1)` loads after post-opt | Mutable/volatile image bytes, unlocalized stack pointers, or intervening unknown writes blocking `.rdata` folding | Run `ir.diagnose_residual_loads(overlay=ov)` / `ir.inspect_global_memory(overlay=ov)`; promote constant data via `OverlayMap.add_const` + `passes.OverlayFold(trust_const=True)` / `passes.FoldLuts(trust_const=True)`, or run `passes.LocalizeStackFrame` + `passes.ForwardAllocaLoads` |
+| Monolithic escaped stack frame or noisy local slots after lifting | `ptrtoint`-escaped frame prevents standard LLVM SROA/DSE on disjoint local slots | Run `passes.ScalarizeAllocas()` (or `passes.ScalarizeAllocas(assume_isolated_slots=True)` when constant-offset locals are known unaliased) followed by `SROA, InstCombine, DSE, ADCE` |
+| OOM or runaway node count on large functions | Unbounded inlining/unrolling of large helpers or data pointers hashed into `NodeKey` | Exclude data sections from `NodeKeySpec.hash_regs_in_ranges`, isolate heavy helpers via `CallBoundarySpec` (`external_ranges`, `callee_effects`, `defer_vas`), and stitch independently lifted functions via `ir.link(...)` |
+
 ## 2. Core OOP API Quick Reference
 
 ```python
