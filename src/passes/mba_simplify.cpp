@@ -92,48 +92,84 @@ struct LinearForm {
   bool had_duplicate_var = false;
 };
 
-LinearForm collect_linear(llvm::Value* root, unsigned bw, bool allow_multi_use_root) {
+LinearForm collect_linear(llvm::Value* root, unsigned bw, bool allow_multi_use_root,
+                          bool allow_multi_use_addsub = false, const llvm::Instruction* ctx_inst = nullptr,
+                          const llvm::DominatorTree* dt = nullptr) {
   LinearForm lf;
   lf.const_term = llvm::APInt::getZero(bw);
   std::vector<std::pair<llvm::Value*, llvm::APInt>> raw;
 
-  std::function<void(llvm::Value*, llvm::APInt, int)> walk = [&](llvm::Value* v, llvm::APInt coeff, int depth) {
-    if (coeff.isZero()) return;
-    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-      lf.const_term += coeff * ci->getValue();
-      return;
-    }
-    if (depth < 8 && raw.size() < 24) {
-      if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
-        bool expandable =
-            (depth == 0 && allow_multi_use_root) || bo->hasOneUse() || bo->getOpcode() == llvm::Instruction::Mul;
-        const bool is_disjoint_or =
-            bo->getOpcode() == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint();
-        if (expandable && (bo->getOpcode() == llvm::Instruction::Add || is_disjoint_or)) {
-          walk(bo->getOperand(0), coeff, depth + 1);
-          walk(bo->getOperand(1), coeff, depth + 1);
+  std::function<void(llvm::Value*, llvm::APInt, int, std::vector<std::pair<llvm::Value*, llvm::APInt>>&, llvm::APInt&)>
+      walk = [&](llvm::Value* v, llvm::APInt coeff, int depth,
+                 std::vector<std::pair<llvm::Value*, llvm::APInt>>& dst_raw, llvm::APInt& dst_const) {
+        if (coeff.isZero()) return;
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+          dst_const += coeff * ci->getValue();
           return;
         }
-        if (expandable && bo->getOpcode() == llvm::Instruction::Sub) {
-          walk(bo->getOperand(0), coeff, depth + 1);
-          walk(bo->getOperand(1), -coeff, depth + 1);
-          return;
-        }
-        if (bo->getOpcode() == llvm::Instruction::Mul) {
-          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
-            walk(bo->getOperand(0), coeff * ci->getValue(), depth + 1);
-            return;
+        if (depth < 8 && dst_raw.size() < 24) {
+          if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+            const bool is_disjoint_or =
+                bo->getOpcode() == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint();
+            const bool is_add_sub = bo->getOpcode() == llvm::Instruction::Add || is_disjoint_or ||
+                                    bo->getOpcode() == llvm::Instruction::Sub;
+            llvm::Value* mul_dyn = nullptr;
+            llvm::APInt mul_c;
+            bool is_mul_const = false;
+            if (bo->getOpcode() == llvm::Instruction::Mul) {
+              if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+                mul_dyn = bo->getOperand(0);
+                mul_c = ci->getValue();
+                is_mul_const = true;
+              } else if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) {
+                mul_dyn = bo->getOperand(1);
+                mul_c = ci->getValue();
+                is_mul_const = true;
+              }
+            }
+            if (is_add_sub || is_mul_const) {
+              const bool single_or_root =
+                  (depth == 0 && allow_multi_use_root) || bo->hasOneUse() || (is_mul_const && !allow_multi_use_addsub);
+              auto expand_into = [&](std::vector<std::pair<llvm::Value*, llvm::APInt>>& target_raw,
+                                     llvm::APInt& target_const) {
+                if (is_mul_const) {
+                  walk(mul_dyn, coeff * mul_c, depth + 1, target_raw, target_const);
+                } else if (bo->getOpcode() == llvm::Instruction::Add || is_disjoint_or) {
+                  walk(bo->getOperand(0), coeff, depth + 1, target_raw, target_const);
+                  walk(bo->getOperand(1), coeff, depth + 1, target_raw, target_const);
+                } else {
+                  walk(bo->getOperand(0), coeff, depth + 1, target_raw, target_const);
+                  walk(bo->getOperand(1), -coeff, depth + 1, target_raw, target_const);
+                }
+              };
+              if (single_or_root) {
+                expand_into(dst_raw, dst_const);
+                return;
+              }
+              if (allow_multi_use_addsub && depth < 6 && ctx_inst && dt) {
+                std::vector<std::pair<llvm::Value*, llvm::APInt>> probe_raw;
+                llvm::APInt probe_const = llvm::APInt::getZero(bw);
+                expand_into(probe_raw, probe_const);
+                bool safe_leaves = true;
+                for (const auto& [pv, pc] : probe_raw) {
+                  if (!pc.isZero() && !llvm::isGuaranteedNotToBeUndefOrPoison(pv, /*AC=*/nullptr, ctx_inst, dt)) {
+                    safe_leaves = false;
+                    break;
+                  }
+                }
+                if (safe_leaves && dst_raw.size() + probe_raw.size() <= 24) {
+                  dst_const += probe_const;
+                  for (auto& p : probe_raw)
+                    dst_raw.push_back(std::move(p));
+                  return;
+                }
+              }
+            }
           }
-          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) {
-            walk(bo->getOperand(1), coeff * ci->getValue(), depth + 1);
-            return;
-          }
         }
-      }
-    }
-    raw.emplace_back(v, coeff);
-  };
-  walk(root, llvm::APInt(bw, 1), 0);
+        dst_raw.emplace_back(v, coeff);
+      };
+  walk(root, llvm::APInt(bw, 1), 0, raw, lf.const_term);
 
   for (auto& [val, coeff] : raw) {
     bool found = false;
@@ -251,8 +287,290 @@ bool is_even_consecutive_product(llvm::Value* v) {
   return match(v, m_Mul(m_Value(a), m_Value(b))) && have_opposite_lsb(a, b);
 }
 
+// Fold signed sign-bit tests of two-sided modular range intersections:
+// `((C1 - D) & (D + C2)) s< 0  <==>  (D - lo) u< (L + 1)` when `L = (C1 + C2) mod 2^W < 2^(W-1)`
+// and `lo = (2^(W-1) - C2) mod 2^W`, for arbitrary integer bitwidth `2 <= W <= 128`.
+llvm::Value* try_simplify_signbit_range_check(llvm::ICmpInst* ic, llvm::IRBuilder<>& B) {
+  if (!ic || !ic->isSigned() || !ic->getOperand(0)->getType()->isIntegerTy()) return nullptr;
+  llvm::Type* ity = ic->getOperand(0)->getType();
+  const unsigned bw = ity->getIntegerBitWidth();
+  if (bw < 2 || bw > 128) return nullptr;
+
+  llvm::ICmpInst::Predicate pred = ic->getPredicate();
+  llvm::Value* cmp_v = nullptr;
+  const llvm::APInt* cmp_c = nullptr;
+  if (match(ic->getOperand(1), m_APInt(cmp_c))) {
+    cmp_v = ic->getOperand(0);
+  } else if (match(ic->getOperand(0), m_APInt(cmp_c))) {
+    cmp_v = ic->getOperand(1);
+    pred = llvm::ICmpInst::getSwappedPredicate(pred);
+  } else {
+    return nullptr;
+  }
+
+  bool want_msb_set = false;
+  if ((pred == llvm::ICmpInst::ICMP_SLT && cmp_c->isZero()) ||
+      (pred == llvm::ICmpInst::ICMP_SLE && cmp_c->isAllOnes())) {
+    want_msb_set = true;
+  } else if ((pred == llvm::ICmpInst::ICMP_SGE && cmp_c->isZero()) ||
+             (pred == llvm::ICmpInst::ICMP_SGT && cmp_c->isAllOnes())) {
+    want_msb_set = false;
+  } else {
+    return nullptr;
+  }
+
+  llvm::Value *t1 = nullptr, *t2 = nullptr;
+  if (!match(cmp_v, m_And(m_Value(t1), m_Value(t2)))) return nullptr;
+
+  // Decomposes `v == c + (is_neg ? -1 : +1) * core` by peeling constant offsets and negations.
+  auto peel_const_affine = [&](llvm::Value* v, llvm::Value*& core, bool& is_neg, llvm::APInt& c) {
+    core = v;
+    is_neg = false;
+    c = llvm::APInt::getZero(bw);
+    for (unsigned depth = 0; depth < 4; ++depth) {
+      llvm::Value* inner = nullptr;
+      const llvm::APInt* k = nullptr;
+      if (match(core, m_c_Add(m_Value(inner), m_APInt(k)))) {
+        c += is_neg ? -(*k) : *k;
+        core = inner;
+      } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(core);
+                 bo && bo->getOpcode() == llvm::Instruction::Or &&
+                 llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint() &&
+                 match(bo, m_c_Or(m_Value(inner), m_APInt(k)))) {
+        c += is_neg ? -(*k) : *k;
+        core = inner;
+      } else if (match(core, m_Sub(m_Value(inner), m_APInt(k)))) {
+        c += is_neg ? *k : -(*k);
+        core = inner;
+      } else if (match(core, m_Sub(m_APInt(k), m_Value(inner)))) {
+        c += is_neg ? -(*k) : *k;
+        is_neg = !is_neg;
+        core = inner;
+      } else if (match(core, m_c_Mul(m_Value(inner), m_APInt(k))) && k->isAllOnes()) {
+        is_neg = !is_neg;
+        core = inner;
+      } else {
+        break;
+      }
+    }
+  };
+
+  // Decomposes `v == pos - neg + out_c` where `pos` and `neg` are SSA values.
+  auto extract_diff = [&](llvm::Value* v, llvm::Value*& pos, llvm::Value*& neg, llvm::APInt& out_c) -> bool {
+    llvm::Value* core = nullptr;
+    bool is_neg = false;
+    llvm::APInt c_outer;
+    peel_const_affine(v, core, is_neg, c_outer);
+
+    auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(core);
+    if (!bo) return false;
+    const bool is_disjoint_or =
+        bo->getOpcode() == llvm::Instruction::Or && llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint();
+    if (bo->getOpcode() == llvm::Instruction::Sub) {
+      llvm::Value *lp = nullptr, *rp = nullptr;
+      bool lneg = false, rneg = false;
+      llvm::APInt lc, rc;
+      peel_const_affine(bo->getOperand(0), lp, lneg, lc);
+      peel_const_affine(bo->getOperand(1), rp, rneg, rc);
+      if (lneg == rneg) {
+        llvm::Value* p_base = lneg ? rp : lp;
+        llvm::Value* n_base = lneg ? lp : rp;
+        llvm::APInt diff_c = lc - rc;
+        pos = is_neg ? n_base : p_base;
+        neg = is_neg ? p_base : n_base;
+        out_c = is_neg ? (c_outer - diff_c) : (c_outer + diff_c);
+        return true;
+      }
+    } else if (bo->getOpcode() == llvm::Instruction::Add || is_disjoint_or) {
+      llvm::Value *lp = nullptr, *rp = nullptr;
+      bool lneg = false, rneg = false;
+      llvm::APInt lc, rc;
+      peel_const_affine(bo->getOperand(0), lp, lneg, lc);
+      peel_const_affine(bo->getOperand(1), rp, rneg, rc);
+      if (lneg != rneg) {
+        llvm::Value* p_base = lneg ? rp : lp;
+        llvm::Value* n_base = lneg ? lp : rp;
+        llvm::APInt sum_c = lc + rc;
+        pos = is_neg ? n_base : p_base;
+        neg = is_neg ? p_base : n_base;
+        out_c = is_neg ? (c_outer - sum_c) : (c_outer + sum_c);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  llvm::Value* d_single = nullptr;
+  llvm::Value *d_pos = nullptr, *d_neg = nullptr;
+  llvm::APInt C1, C2;
+
+  llvm::Value *core1 = nullptr, *core2 = nullptr;
+  bool neg1 = false, neg2 = false;
+  llvm::APInt c1, c2;
+  peel_const_affine(t1, core1, neg1, c1);
+  peel_const_affine(t2, core2, neg2, c2);
+  if (core1 == core2 && neg1 != neg2 && !llvm::isa<llvm::Constant>(core1)) {
+    d_single = core1;
+    C1 = neg1 ? c1 : c2;
+    C2 = neg1 ? c2 : c1;
+  } else {
+    llvm::Value *p1 = nullptr, *n1 = nullptr, *p2 = nullptr, *n2 = nullptr;
+    llvm::APInt dc1, dc2;
+    if (!extract_diff(t1, p1, n1, dc1) || !extract_diff(t2, p2, n2, dc2)) return nullptr;
+    if (p1 != n2 || n1 != p2 || p1 == n1) return nullptr;
+    if (llvm::isa<llvm::Constant>(p1) || llvm::isa<llvm::Constant>(n1)) return nullptr;
+    d_pos = p2;
+    d_neg = n2;
+    C1 = dc1;
+    C2 = dc2;
+  }
+
+  const llvm::APInt sign_min = llvm::APInt::getSignedMinValue(bw);
+  const llvm::APInt L = C1 + C2;
+  if (!L.ult(sign_min)) return nullptr;
+  const llvm::APInt lo = sign_min - C2;
+
+  if (!d_single && L.isZero() && lo.isZero()) {
+    return B.CreateICmp(want_msb_set ? llvm::ICmpInst::ICMP_EQ : llvm::ICmpInst::ICMP_NE, d_pos, d_neg);
+  }
+  llvm::Value* D_val = d_single ? d_single : B.CreateSub(d_pos, d_neg);
+  if (L.isZero()) {
+    return B.CreateICmp(want_msb_set ? llvm::ICmpInst::ICMP_EQ : llvm::ICmpInst::ICMP_NE, D_val,
+                        llvm::ConstantInt::get(ity, lo));
+  }
+  llvm::Value* shifted = lo.isZero() ? D_val : B.CreateAdd(D_val, llvm::ConstantInt::get(ity, -lo));
+  const llvm::APInt span = L + llvm::APInt(bw, 1);
+  return B.CreateICmp(want_msb_set ? llvm::ICmpInst::ICMP_ULT : llvm::ICmpInst::ICMP_UGE, shifted,
+                      llvm::ConstantInt::get(ity, span));
+}
+
+struct ShiftedBitSlice {
+  llvm::Value* src = nullptr;
+  unsigned src_lo = 0;
+  unsigned width = 0;
+  unsigned dst_lo = 0;
+  bool exclusive = true;
+};
+
+// Extracts all representations of `v` as a contiguous bit-slice `src[src_lo .. src_lo + width)`
+// placed at bit offset `dst_lo` with all other bits guaranteed zero, walking through `zext`,
+// `trunc`, exact low-bit-mask `and`, constant `lshr`, and constant `shl`.
+llvm::SmallVector<ShiftedBitSlice, 8> collect_shifted_bit_slices(llvm::Value* v, unsigned depth = 0) {
+  llvm::SmallVector<ShiftedBitSlice, 8> out;
+  if (!v || !v->getType()->isIntegerTy()) return out;
+  const unsigned bw = v->getType()->getIntegerBitWidth();
+  if (bw == 0 || bw > 128) return out;
+  if (!llvm::isa<llvm::Constant>(v)) {
+    out.push_back(ShiftedBitSlice{v, 0, bw, 0, /*exclusive=*/true});
+  }
+  if (depth >= 8) return out;
+
+  const bool node_single_use = v->hasOneUse();
+  if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v)) {
+    for (ShiftedBitSlice s : collect_shifted_bit_slices(ze->getOperand(0), depth + 1)) {
+      s.exclusive = s.exclusive && node_single_use;
+      out.push_back(s);
+    }
+  } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
+    for (ShiftedBitSlice s : collect_shifted_bit_slices(tr->getOperand(0), depth + 1)) {
+      if (s.dst_lo >= bw) continue;
+      s.width = std::min(s.width, bw - s.dst_lo);
+      s.exclusive = s.exclusive && node_single_use;
+      if (s.width > 0) out.push_back(s);
+    }
+  } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+    const unsigned opc = bo->getOpcode();
+    if (opc == llvm::Instruction::Shl) {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); ci && ci->getValue().ult(bw)) {
+        const unsigned k = static_cast<unsigned>(ci->getZExtValue());
+        for (ShiftedBitSlice s : collect_shifted_bit_slices(bo->getOperand(0), depth + 1)) {
+          if (s.dst_lo + k >= bw) continue;
+          s.dst_lo += k;
+          s.width = std::min(s.width, bw - s.dst_lo);
+          s.exclusive = s.exclusive && node_single_use;
+          if (s.width > 0) out.push_back(s);
+        }
+      }
+    } else if (opc == llvm::Instruction::LShr) {
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); ci && ci->getValue().ult(bw)) {
+        const unsigned k = static_cast<unsigned>(ci->getZExtValue());
+        for (ShiftedBitSlice s : collect_shifted_bit_slices(bo->getOperand(0), depth + 1)) {
+          if (k <= s.dst_lo) {
+            s.dst_lo -= k;
+          } else {
+            const unsigned trim = k - s.dst_lo;
+            if (trim >= s.width) continue;
+            s.dst_lo = 0;
+            s.src_lo += trim;
+            s.width -= trim;
+          }
+          s.exclusive = s.exclusive && node_single_use;
+          if (s.width > 0) out.push_back(s);
+        }
+      }
+    } else if (opc == llvm::Instruction::And) {
+      llvm::Value* inner = nullptr;
+      const llvm::APInt* mask = nullptr;
+      if (match(bo, m_c_And(m_Value(inner), m_APInt(mask)))) {
+        const unsigned k = mask->countr_one();
+        if (k > 0 && *mask == llvm::APInt::getLowBitsSet(bw, k)) {
+          for (ShiftedBitSlice s : collect_shifted_bit_slices(inner, depth + 1)) {
+            if (s.dst_lo >= k) continue;
+            s.width = std::min(s.width, k - s.dst_lo);
+            s.exclusive = s.exclusive && node_single_use;
+            if (s.width > 0) out.push_back(s);
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// Reassembles two contiguous shifted bit-slices of the same full integer value `src` into
+// `src`, `zext src`, or `shl nuw (zext src), dst_lo` for any integer width `2 <= W_dst <= 128`.
+llvm::Value* try_simplify_bit_slice_reassembly(llvm::Instruction* I, const llvm::DominatorTree& DT,
+                                               llvm::IRBuilder<>& B) {
+  llvm::Type* dst_ty = I->getType();
+  if (!dst_ty->isIntegerTy()) return nullptr;
+  const unsigned dst_bw = dst_ty->getIntegerBitWidth();
+  if (dst_bw < 2 || dst_bw > 128) return nullptr;
+
+  auto slices0 = collect_shifted_bit_slices(I->getOperand(0));
+  auto slices1 = collect_shifted_bit_slices(I->getOperand(1));
+  if (slices0.empty() || slices1.empty()) return nullptr;
+
+  auto try_ordered = [&](const ShiftedBitSlice& lo, const ShiftedBitSlice& hi) -> llvm::Value* {
+    if (!lo.src || lo.src != hi.src || lo.src == I) return nullptr;
+    const unsigned src_bw = lo.src->getType()->getIntegerBitWidth();
+    if (src_bw > dst_bw) return nullptr;
+    if (lo.src_lo != 0 || lo.src_lo + lo.width != hi.src_lo) return nullptr;
+    if (lo.dst_lo + lo.width != hi.dst_lo) return nullptr;
+    if (lo.width + hi.width != src_bw) return nullptr;
+    if (lo.dst_lo + src_bw > dst_bw) return nullptr;
+    if (!llvm::isGuaranteedNotToBeUndef(lo.src, /*AC=*/nullptr, I, &DT)) {
+      if (!lo.exclusive || !hi.exclusive) return nullptr;
+      if (lo.dst_lo == 0 && src_bw == dst_bw && !I->hasOneUse()) return nullptr;
+    }
+    if (lo.dst_lo == 0) {
+      return (src_bw == dst_bw) ? lo.src : B.CreateZExt(lo.src, dst_ty);
+    }
+    llvm::Value* widened = B.CreateZExt(lo.src, dst_ty);
+    return B.CreateShl(widened, llvm::ConstantInt::get(dst_ty, lo.dst_lo), "", /*HasNUW=*/true, /*HasNSW=*/false);
+  };
+
+  for (const ShiftedBitSlice& s0 : slices0) {
+    for (const ShiftedBitSlice& s1 : slices1) {
+      if (auto* r = try_ordered(s0, s1)) return r;
+      if (auto* r = try_ordered(s1, s0)) return r;
+    }
+  }
+  return nullptr;
+}
+
 // Associative add/sub/xor/or/and MBA peepholes + odd-affine modular inverse.
-llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, llvm::IRBuilder<>& B) {
+llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, const llvm::DominatorTree& DT,
+                                             llvm::IRBuilder<>& B) {
   // Consecutive-product parity opaque predicates: ((~x) * x) & 1 == 0, (x * (x +/- 1)) & 1 == 0.
   {
     llvm::Value* v = nullptr;
@@ -343,7 +661,8 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, llvm::IRBuild
     if (auto* r = try_or_xor(op1, op0)) return r;
   }
 
-  // ((x & m) ^ c1) | c2 -> (x & m) ^ (c1 | c2) when (m & c2) == 0.
+  // ((x & m) ^ c1) | c2 -> (x & m) ^ (c1 | c2) when (m & c2) == 0,
+  // and contiguous full-value bit-slice reassembly (`or` of shifted adjacent slices of `src`).
   if (llvm::isa<llvm::BinaryOperator>(I) && I->getOpcode() == llvm::Instruction::Or) {
     llvm::Value* x = nullptr;
     const llvm::APInt *m = nullptr, *c1 = nullptr, *c2 = nullptr;
@@ -351,9 +670,10 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, llvm::IRBuild
       llvm::Value* xm = B.CreateAnd(x, llvm::ConstantInt::get(I->getType(), *m));
       return B.CreateXor(xm, llvm::ConstantInt::get(I->getType(), *c1 | *c2));
     }
+    if (auto* r = try_simplify_bit_slice_reassembly(I, DT, B)) return r;
   }
 
-  // Odd-affine modular inverse on equality comparisons and LSB truncations.
+  // Odd-affine modular inverse on equality comparisons and signed sign-bit range checks.
   if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(I)) {
     if (ic->isEquality() && ic->getOperand(0)->getType()->isIntegerTy()) {
       llvm::Value* x = nullptr;
@@ -367,6 +687,8 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, llvm::IRBuild
         llvm::APInt inv_a = mod_inverse_odd(a);
         return B.CreateICmp(ic->getPredicate(), x, llvm::ConstantInt::get(x->getType(), (*rhs_c - b) * inv_a));
       }
+    } else if (ic->isSigned()) {
+      if (auto* r = try_simplify_signbit_range_check(ic, B)) return r;
     }
     return nullptr;
   }
@@ -407,9 +729,10 @@ llvm::Value* try_simplify_bitwise_and_affine(llvm::Instruction* I, llvm::IRBuild
   return nullptr;
 }
 
-// Recombine same-condition/inverted-condition selects or distribute cancelling terms into single-use selects.
-llvm::Value* try_simplify_select_linear(llvm::Instruction* I, LinearForm& lf, unsigned bw, llvm::Type* ity,
-                                        const llvm::DominatorTree& DT, llvm::IRBuilder<>& B) {
+// Recombine same-condition/inverted-condition selects or distribute cancelling terms into selects.
+llvm::Value* try_simplify_select_linear_form(llvm::Instruction* I, LinearForm& lf, unsigned bw, llvm::Type* ity,
+                                             const llvm::DataLayout& dl, const llvm::DominatorTree& DT,
+                                             llvm::IRBuilder<>& B) {
   auto single_use_chain_to = [](llvm::Instruction* leaf, const llvm::Instruction* root) -> bool {
     llvm::Instruction* cur = leaf;
     for (unsigned step = 0; step < 12; ++step) {
@@ -449,6 +772,37 @@ llvm::Value* try_simplify_select_linear(llvm::Instruction* I, LinearForm& lf, un
       if (!c.isZero() && !llvm::isGuaranteedNotToBeUndefOrPoison(v, /*AC=*/nullptr, I, &DT)) return false;
     }
     return true;
+  };
+
+  auto match_bool01_cond = [&](llvm::Value* c, llvm::Value*& out_x, bool& out_true_when_one) -> bool {
+    if (!c || llvm::isa<llvm::FreezeInst>(c)) return false;
+    if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(c)) {
+      llvm::Value* x = tr->getOperand(0);
+      if (!x->getType()->isIntegerTy() || x->getType()->getIntegerBitWidth() <= 1) return false;
+      if (llvm::computeKnownBits(x, dl, /*Depth=*/0, /*AC=*/nullptr, I, &DT).countMaxActiveBits() <= 1) {
+        out_x = x;
+        out_true_when_one = true;
+        return true;
+      }
+      return false;
+    }
+    if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(c);
+        ic && ic->isEquality() && ic->getOperand(0)->getType()->isIntegerTy()) {
+      llvm::Value* x = nullptr;
+      const llvm::APInt* k = nullptr;
+      if (match(ic->getOperand(1), m_APInt(k))) {
+        x = ic->getOperand(0);
+      } else if (match(ic->getOperand(0), m_APInt(k))) {
+        x = ic->getOperand(1);
+      }
+      if (!x || x->getType()->getIntegerBitWidth() <= 1 || !(k->isZero() || k->isOne())) return false;
+      if (llvm::computeKnownBits(x, dl, /*Depth=*/0, /*AC=*/nullptr, I, &DT).countMaxActiveBits() <= 1) {
+        out_x = x;
+        out_true_when_one = (ic->getPredicate() == llvm::ICmpInst::ICMP_EQ) ? k->isOne() : k->isZero();
+        return true;
+      }
+    }
+    return false;
   };
 
   // Collect a select arm's linear form without exposing potentially-`undef` leaves through
@@ -545,33 +899,42 @@ llvm::Value* try_simplify_select_linear(llvm::Instruction* I, LinearForm& lf, un
   };
 
   if (lf.terms.size() >= 2) {
+    struct CombinedArm {
+      LinearForm form;
+      bool cancelled = false;
+      bool cancelled_all_noundef = true;
+    };
     auto combine_scaled_arms = [&](llvm::Value* a, const llvm::APInt& ca, bool a_excl, llvm::Value* b,
-                                   const llvm::APInt& cb, bool b_excl) -> std::pair<LinearForm, bool> {
+                                   const llvm::APInt& cb, bool b_excl) -> CombinedArm {
       LinearForm la = collect_arm_linear(a, a_excl);
       LinearForm lb = collect_arm_linear(b, b_excl);
-      LinearForm out;
-      out.const_term = ca * la.const_term + cb * lb.const_term;
+      CombinedArm res;
+      res.form.const_term = ca * la.const_term + cb * lb.const_term;
       for (const auto& [av, ac] : la.terms) {
         llvm::APInt sc = ca * ac;
-        if (!sc.isZero()) out.terms.emplace_back(av, sc);
+        if (!sc.isZero()) res.form.terms.emplace_back(av, sc);
       }
-      bool cancelled = false;
       for (const auto& [bv, bc] : lb.terms) {
         llvm::APInt sc = cb * bc;
         if (sc.isZero()) continue;
         bool found = false;
-        for (auto& [ov, oc] : out.terms) {
+        for (auto& [ov, oc] : res.form.terms) {
           if (ov == bv) {
             oc += sc;
-            if (oc.isZero()) cancelled = true;
+            if (oc.isZero()) {
+              res.cancelled = true;
+              if (!llvm::isGuaranteedNotToBeUndefOrPoison(bv, /*AC=*/nullptr, I, &DT)) {
+                res.cancelled_all_noundef = false;
+              }
+            }
             found = true;
             break;
           }
         }
-        if (!found) out.terms.emplace_back(bv, sc);
+        if (!found) res.form.terms.emplace_back(bv, sc);
       }
-      normalize_linear(out);
-      return {std::move(out), cancelled};
+      normalize_linear(res.form);
+      return res;
     };
 
     for (size_t i = 0; i < lf.terms.size(); ++i) {
@@ -586,38 +949,85 @@ llvm::Value* try_simplify_select_linear(llvm::Instruction* I, LinearForm& lf, un
         llvm::Value* c1 = s1->getCondition();
         bool inverted = false;
         llvm::Instruction* not_inst = nullptr;
-        if (c0 != c1) {
-          if (match(c1, m_Not(m_Specific(c0)))) {
-            inverted = true;
-            not_inst = llvm::dyn_cast<llvm::Instruction>(c1);
-          } else if (match(c0, m_Not(m_Specific(c1)))) {
-            inverted = true;
-            not_inst = llvm::dyn_cast<llvm::Instruction>(c0);
-          } else {
-            continue;
+        bool same_or_not_match = false;
+        if (c0 == c1) {
+          same_or_not_match = true;
+        } else if (match(c1, m_Not(m_Specific(c0)))) {
+          inverted = true;
+          not_inst = llvm::dyn_cast<llvm::Instruction>(c1);
+          same_or_not_match = true;
+        } else if (match(c0, m_Not(m_Specific(c1)))) {
+          inverted = true;
+          not_inst = llvm::dyn_cast<llvm::Instruction>(c0);
+          same_or_not_match = true;
+        } else {
+          bool matched = false;
+          if (auto* ic0 = llvm::dyn_cast<llvm::ICmpInst>(c0)) {
+            if (auto* ic1 = llvm::dyn_cast<llvm::ICmpInst>(c1)) {
+              if (ic0->getOperand(0) == ic1->getOperand(0) && ic0->getOperand(1) == ic1->getOperand(1)) {
+                if (ic0->getPredicate() == ic1->getPredicate()) {
+                  matched = true;
+                  inverted = false;
+                } else if (ic0->getInversePredicate() == ic1->getPredicate()) {
+                  matched = true;
+                  inverted = true;
+                }
+              } else if (ic0->getOperand(0) == ic1->getOperand(1) && ic0->getOperand(1) == ic1->getOperand(0)) {
+                auto sp1 = ic1->getSwappedPredicate();
+                if (ic0->getPredicate() == sp1) {
+                  matched = true;
+                  inverted = false;
+                } else if (ic0->getInversePredicate() == sp1) {
+                  matched = true;
+                  inverted = true;
+                }
+              }
+            }
           }
+          if (!matched) {
+            llvm::Value *x0 = nullptr, *x1 = nullptr;
+            bool t0 = false, t1_w = false;
+            if (match_bool01_cond(c0, x0, t0) && match_bool01_cond(c1, x1, t1_w) && x0 == x1 &&
+                llvm::isGuaranteedNotToBeUndefOrPoison(x0, /*AC=*/nullptr, I, &DT)) {
+              matched = true;
+              inverted = (t0 != t1_w);
+            }
+          }
+          if (!matched) continue;
         }
         if (llvm::isa<llvm::UndefValue>(c0) || llvm::isa<llvm::UndefValue>(c1)) continue;
 
         const bool cond_noundef = llvm::isGuaranteedNotToBeUndefOrPoison(c0, /*AC=*/nullptr, I, &DT) &&
-                                  (!inverted || llvm::isGuaranteedNotToBeUndefOrPoison(c1, /*AC=*/nullptr, I, &DT));
+                                  (c0 == c1 || llvm::isGuaranteedNotToBeUndefOrPoison(c1, /*AC=*/nullptr, I, &DT));
+        const bool cond_not_undef = llvm::isGuaranteedNotToBeUndef(c0, /*AC=*/nullptr, I, &DT) &&
+                                    (c0 == c1 || llvm::isGuaranteedNotToBeUndef(c1, /*AC=*/nullptr, I, &DT));
+        const bool arms_noundef_nonpoison =
+            llvm::isGuaranteedNotToBeUndefOrPoison(s0->getTrueValue(), /*AC=*/nullptr, I, &DT) &&
+            llvm::isGuaranteedNotToBeUndefOrPoison(s0->getFalseValue(), /*AC=*/nullptr, I, &DT) &&
+            llvm::isGuaranteedNotToBeUndefOrPoison(s1->getTrueValue(), /*AC=*/nullptr, I, &DT) &&
+            llvm::isGuaranteedNotToBeUndefOrPoison(s1->getFalseValue(), /*AC=*/nullptr, I, &DT);
         const bool s0_excl = single_use_chain_to(s0, I) && s0->getParent() == I->getParent();
         const bool s1_excl = single_use_chain_to(s1, I) && s1->getParent() == I->getParent();
         const bool pair_local_exclusive = s0_excl && s1_excl;
         const bool pair_local_single_use =
-            pair_local_exclusive &&
+            same_or_not_match && pair_local_exclusive && (cond_not_undef || arms_noundef_nonpoison) &&
             (!inverted || (not_inst && not_inst->hasOneUse() && not_inst->getParent() == I->getParent()));
         if (!cond_noundef && !pair_local_single_use) continue;
 
         llvm::Value* t1 = inverted ? s1->getFalseValue() : s1->getTrueValue();
         llvm::Value* f1 = inverted ? s1->getTrueValue() : s1->getFalseValue();
-        auto [lf_true, c_true] =
+        CombinedArm comb_true =
             combine_scaled_arms(s0->getTrueValue(), lf.terms[i].second, s0_excl, t1, lf.terms[j].second, s1_excl);
-        auto [lf_false, c_false] =
+        CombinedArm comb_false =
             combine_scaled_arms(s0->getFalseValue(), lf.terms[i].second, s0_excl, f1, lf.terms[j].second, s1_excl);
+        LinearForm& lf_true = comb_true.form;
+        LinearForm& lf_false = comb_false.form;
+        const bool c_true = comb_true.cancelled;
+        const bool c_false = comb_false.cancelled;
+        const bool cancelled_noundef = comb_true.cancelled_all_noundef && comb_false.cancelled_all_noundef;
 
         if (linear_forms_equal(lf_true, lf_false)) {
-          if (!pair_local_exclusive && !all_terms_noundef(lf_true)) continue;
+          if (!pair_local_exclusive && (!all_terms_noundef(lf_true) || !cancelled_noundef)) continue;
           lf.terms[i].second = llvm::APInt::getZero(bw);
           lf.terms[j].second = llvm::APInt::getZero(bw);
           add_linear_terms_into(lf, lf_true);
@@ -650,7 +1060,9 @@ llvm::Value* try_simplify_select_linear(llvm::Instruction* I, LinearForm& lf, un
                                 lf_true_rem.terms.size() <= 1 && lf_false_rem.terms.size() <= 1;
         const bool can_merge_2_to_1 =
             (pair_local_exclusive && (c_true || c_false || !common.terms.empty() || rem_simple)) ||
-            (cond_noundef && rem_pure_const && all_terms_noundef(common));
+            (cond_noundef && all_terms_noundef(common) && cancelled_noundef &&
+             (rem_pure_const || ((c_true || c_false) && rem_simple && all_terms_noundef(lf_true_rem) &&
+                                 all_terms_noundef(lf_false_rem))));
         if (can_merge_2_to_1) {
           llvm::Value* merged_sel =
               B.CreateSelect(c0, build_linear(lf_true_rem, ity, B), build_linear(lf_false_rem, ity, B));
@@ -664,22 +1076,23 @@ llvm::Value* try_simplify_select_linear(llvm::Instruction* I, LinearForm& lf, un
     }
   }
 
-  // Generalize single-use select cancellation across multi-term linear sums:
-  // fold only terms from `lf.terms` that actually cancel a variable in either arm of `si`.
+  // Generalize select cancellation across multi-term linear sums (both single-use local and
+  // provably non-undef/non-poison multi-use/non-local selects): fold only terms from `lf.terms`
+  // that strictly cancel a variable in either arm of `si`.
   if (lf.terms.size() >= 2) {
     for (size_t i = 0; i < lf.terms.size(); ++i) {
       const llvm::APInt& sc = lf.terms[i].second;
       if (!sc.isOne() && !sc.isAllOnes()) continue;
       auto* si = llvm::dyn_cast<llvm::SelectInst>(lf.terms[i].first);
-      if (!si || !single_use_chain_to(si, I) || !si->getCondition()->getType()->isIntegerTy(1)) continue;
-      const bool si_local = (si->getParent() == I->getParent());
-      if (!si_local && !llvm::isGuaranteedNotToBeUndefOrPoison(si->getCondition(), /*AC=*/nullptr, I, &DT)) {
+      if (!si || !si->getCondition()->getType()->isIntegerTy(1)) continue;
+      const bool si_excl = single_use_chain_to(si, I) && si->getParent() == I->getParent();
+      if (!si_excl && !llvm::isGuaranteedNotToBeUndefOrPoison(si->getCondition(), /*AC=*/nullptr, I, &DT)) {
         continue;
       }
 
-      LinearForm lf_true = collect_arm_linear(si->getTrueValue(), si_local);
-      LinearForm lf_false = collect_arm_linear(si->getFalseValue(), si_local);
-      if (!si_local && (!all_terms_noundef(lf_true) || !all_terms_noundef(lf_false))) continue;
+      LinearForm lf_true = collect_arm_linear(si->getTrueValue(), si_excl);
+      LinearForm lf_false = collect_arm_linear(si->getFalseValue(), si_excl);
+      if (!si_excl && (!all_terms_noundef(lf_true) || !all_terms_noundef(lf_false))) continue;
       if (sc.isAllOnes()) {
         lf_true.const_term = -lf_true.const_term;
         for (auto& [v, c] : lf_true.terms)
@@ -710,6 +1123,9 @@ llvm::Value* try_simplify_select_linear(llvm::Instruction* I, LinearForm& lf, un
       add_form.const_term = llvm::APInt::getZero(bw);
       for (size_t k : cancelling_idxs) {
         add_form.terms.push_back(lf.terms[k]);
+      }
+      if (!si_excl && !all_terms_noundef(add_form)) continue;
+      for (size_t k : cancelling_idxs) {
         lf.terms[k].second = llvm::APInt::getZero(bw);
       }
       add_linear_terms_into(lf_true, add_form);
@@ -730,6 +1146,15 @@ llvm::Value* try_simplify_select_linear(llvm::Instruction* I, LinearForm& lf, un
   }
 
   return nullptr;
+}
+
+llvm::Value* try_simplify_select_linear(llvm::Instruction* I, LinearForm& lf, unsigned bw, llvm::Type* ity,
+                                        const llvm::DataLayout& dl, const llvm::DominatorTree& DT,
+                                        llvm::IRBuilder<>& B) {
+  if (auto* r = try_simplify_select_linear_form(I, lf, bw, ity, dl, DT, B)) return r;
+  LinearForm lf_multi = collect_linear(I, bw, /*allow_multi_use_root=*/true, /*allow_multi_use_addsub=*/true, I, &DT);
+  if (linear_forms_equal(lf_multi, lf)) return nullptr;
+  return try_simplify_select_linear_form(I, lf_multi, bw, ity, dl, DT, B);
 }
 
 // Boolean linear interpolation -> SelectInst: a + (b - a)*bit01 -> select(bit01 != 0, b, a).
@@ -847,7 +1272,7 @@ llvm::Value* try_simplify_add_sub_linear(llvm::Instruction* I, const llvm::DataL
     }
   }
 
-  if (auto* r = try_simplify_select_linear(I, lf, bw, ity, DT, B)) return r;
+  if (auto* r = try_simplify_select_linear(I, lf, bw, ity, dl, DT, B)) return r;
   return try_simplify_bool_lerp(I, bw, ity, dl, B);
 }
 
@@ -1435,6 +1860,200 @@ uint32_t cse_assoc_i1_logic(llvm::Function& F, const llvm::DominatorTree& DT) {
   return changed;
 }
 
+// Un-encodes natural-loop affine induction variables stepped by a large constant `|STEP| > 64`
+// when a full-width user multiplies `%iv` by an odd unit `K` yielding small step `S = K * STEP`
+// in `[-64, 64] \ {0}` (normalized to `[1, 64]`): introduces `%u = %iv * K` stepping by `S`,
+// rewrites full-width `mul %iv, C` and `trunc %iv` users directly, and decodes remaining uses
+// via `%u * K^-1`.
+uint32_t unencode_odd_mul_loop_ivs(llvm::Function& F, const llvm::DominatorTree& DT) {
+  if (F.empty() || !DT.getRootNode()) return 0;
+
+  auto is_safe_edge_pred = [&](llvm::BasicBlock* pred) -> bool {
+    if (!pred || !DT.isReachableFromEntry(pred)) return false;
+    llvm::Instruction* term = pred->getTerminator();
+    return term && (llvm::isa<llvm::BranchInst>(term) || llvm::isa<llvm::SwitchInst>(term));
+  };
+
+  llvm::SmallVector<llvm::PHINode*, 16> cand_phis;
+  for (auto& BB : F) {
+    if (!DT.isReachableFromEntry(&BB) || BB.isEHPad() || BB.getFirstInsertionPt() == BB.end()) continue;
+    for (llvm::PHINode& phi : BB.phis()) {
+      if (phi.getType()->isIntegerTy() && phi.getNumIncomingValues() >= 2) {
+        unsigned bw = phi.getType()->getIntegerBitWidth();
+        if (bw >= 8 && bw <= 128) {
+          cand_phis.push_back(&phi);
+        }
+      }
+    }
+  }
+
+  uint32_t changed = 0;
+  for (llvm::PHINode* phi : cand_phis) {
+    llvm::BasicBlock* header = phi->getParent();
+    llvm::Type* ity = phi->getType();
+    const unsigned bw = ity->getIntegerBitWidth();
+
+    unsigned back_edge_count = 0;
+    unsigned back_idx = 0;
+    llvm::BasicBlock* back_bb = nullptr;
+    llvm::Value* step_val = nullptr;
+    bool all_edges_safe = true;
+    unsigned preheader_edges = 0;
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      llvm::BasicBlock* pred = phi->getIncomingBlock(i);
+      if (!is_safe_edge_pred(pred)) {
+        all_edges_safe = false;
+        break;
+      }
+      if (DT.dominates(header, pred)) {
+        ++back_edge_count;
+        back_idx = i;
+        back_bb = pred;
+        step_val = phi->getIncomingValue(i);
+      } else {
+        ++preheader_edges;
+      }
+    }
+    if (!all_edges_safe || back_edge_count != 1 || preheader_edges == 0) continue;
+
+    auto* step_inst = llvm::dyn_cast<llvm::Instruction>(step_val);
+    if (!step_inst) continue;
+    const llvm::APInt* step_c = nullptr;
+    llvm::APInt effective_step;
+    if (match(step_val, m_c_Add(m_Specific(phi), m_APInt(step_c)))) {
+      effective_step = *step_c;
+    } else if (match(step_val, m_Sub(m_Specific(phi), m_APInt(step_c)))) {
+      effective_step = -(*step_c);
+    } else {
+      continue;
+    }
+
+    const llvm::APInt neg64(bw, static_cast<uint64_t>(-64), /*isSigned=*/true);
+    const llvm::APInt pos64(bw, 64, /*isSigned=*/true);
+    if (!(effective_step.slt(neg64) || effective_step.sgt(pos64))) continue;
+
+    bool found = false;
+    llvm::APInt best_K, best_S;
+    for (llvm::User* u : phi->users()) {
+      auto* mbo = llvm::dyn_cast<llvm::BinaryOperator>(u);
+      if (!mbo || mbo->getOpcode() != llvm::Instruction::Mul || mbo->getType() != ity) continue;
+      if (!mbo->getParent() || !DT.isReachableFromEntry(mbo->getParent())) continue;
+      const llvm::APInt* k_ptr = nullptr;
+      if (mbo->getOperand(0) == phi) {
+        if (!match(mbo->getOperand(1), m_APInt(k_ptr))) continue;
+      } else if (mbo->getOperand(1) == phi) {
+        if (!match(mbo->getOperand(0), m_APInt(k_ptr))) continue;
+      } else {
+        continue;
+      }
+      llvm::APInt K = *k_ptr;
+      if (!K.getLoBits(1).isOne() || K.isOne() || K.isAllOnes()) continue;
+      llvm::APInt S = K * effective_step;
+      if (S.isZero() || S.slt(neg64) || S.sgt(pos64)) continue;
+      if (S.isNegative()) {
+        K = -K;
+        S = -S;
+      }
+      if (!found || S.ult(best_S) || (S == best_S && K.ult(best_K))) {
+        found = true;
+        best_K = std::move(K);
+        best_S = std::move(S);
+      }
+    }
+    if (!found) continue;
+
+    const llvm::APInt K_inv = mod_inverse_odd(best_K);
+    if (!(best_K * K_inv).isOne()) continue;
+
+    llvm::PHINode* u_phi =
+        llvm::PHINode::Create(ity, phi->getNumIncomingValues(), phi->getName() + ".unenc", phi->getIterator());
+    llvm::DenseMap<llvm::BasicBlock*, llvm::Value*> pre_init_map;
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      if (i == back_idx) continue;
+      llvm::BasicBlock* pre_bb = phi->getIncomingBlock(i);
+      llvm::Value* inc = phi->getIncomingValue(i);
+      llvm::Value* u_init = nullptr;
+      if (auto it = pre_init_map.find(pre_bb); it != pre_init_map.end()) {
+        u_init = it->second;
+      } else {
+        if (auto* init_ci = llvm::dyn_cast<llvm::ConstantInt>(inc)) {
+          u_init = llvm::ConstantInt::get(ity, init_ci->getValue() * best_K);
+        } else {
+          llvm::IRBuilder<> PB(pre_bb->getTerminator());
+          u_init = PB.CreateMul(inc, llvm::ConstantInt::get(ity, best_K));
+        }
+        pre_init_map[pre_bb] = u_init;
+      }
+      u_phi->addIncoming(u_init, pre_bb);
+    }
+
+    llvm::IRBuilder<> BackB(back_bb->getTerminator());
+    llvm::Value* u_next = BackB.CreateAdd(u_phi, llvm::ConstantInt::get(ity, best_S));
+    u_phi->addIncoming(u_next, back_bb);
+
+    llvm::SmallVector<llvm::Instruction*, 8> direct_users;
+    for (llvm::User* u : phi->users()) {
+      if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u)) {
+        if (std::find(direct_users.begin(), direct_users.end(), ui) == direct_users.end()) {
+          direct_users.push_back(ui);
+        }
+      }
+    }
+    for (llvm::Instruction* ui : direct_users) {
+      if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(ui);
+          tr && tr->getOperand(0) == phi && tr->getType()->isIntegerTy()) {
+        const unsigned n = tr->getType()->getIntegerBitWidth();
+        llvm::IRBuilder<> TB(tr);
+        llvm::Value* u_tr = TB.CreateTrunc(u_phi, tr->getType());
+        const llvm::APInt k_inv_n = K_inv.trunc(n);
+        llvm::Value* repl = k_inv_n.isOne() ? u_tr : TB.CreateMul(u_tr, llvm::ConstantInt::get(tr->getType(), k_inv_n));
+        tr->replaceAllUsesWith(repl);
+        tr->eraseFromParent();
+      } else if (auto* mbo = llvm::dyn_cast<llvm::BinaryOperator>(ui);
+                 mbo && mbo->getOpcode() == llvm::Instruction::Mul && mbo->getType() == ity) {
+        const llvm::APInt* c_ptr = nullptr;
+        if (mbo->getOperand(0) == phi) {
+          match(mbo->getOperand(1), m_APInt(c_ptr));
+        } else if (mbo->getOperand(1) == phi) {
+          match(mbo->getOperand(0), m_APInt(c_ptr));
+        }
+        if (c_ptr && !c_ptr->isZero()) {
+          const llvm::APInt scaled = K_inv * (*c_ptr);
+          llvm::IRBuilder<> MB(mbo);
+          llvm::Value* repl = nullptr;
+          if (scaled.isOne()) {
+            repl = u_phi;
+          } else if (scaled.isAllOnes()) {
+            repl = MB.CreateNeg(u_phi);
+          } else {
+            repl = MB.CreateMul(u_phi, llvm::ConstantInt::get(ity, scaled));
+          }
+          mbo->replaceAllUsesWith(repl);
+          mbo->eraseFromParent();
+        }
+      }
+    }
+
+    if (phi->hasOneUse() && *phi->user_begin() == step_inst && step_inst->hasOneUse() &&
+        *step_inst->user_begin() == phi) {
+      phi->replaceAllUsesWith(llvm::PoisonValue::get(ity));
+      phi->eraseFromParent();
+      step_inst->eraseFromParent();
+    } else {
+      llvm::IRBuilder<> HB(header, header->getFirstInsertionPt());
+      llvm::Value* iv_decoded = HB.CreateMul(u_phi, llvm::ConstantInt::get(ity, K_inv));
+      phi->replaceAllUsesWith(iv_decoded);
+      phi->eraseFromParent();
+      if (step_inst->use_empty()) step_inst->eraseFromParent();
+      if (auto* d_inst = llvm::dyn_cast<llvm::Instruction>(iv_decoded); d_inst && d_inst->use_empty()) {
+        d_inst->eraseFromParent();
+      }
+    }
+    ++changed;
+  }
+  return changed;
+}
+
 }  // namespace
 
 namespace passes {
@@ -1448,6 +2067,7 @@ uint32_t simplify_mba(llvm::Module& mod) {
     if (F.isDeclaration() || F.empty()) continue;
     llvm::DominatorTree DT(F);
     total += cse_assoc_i1_logic(F, DT);
+    total += unencode_odd_mul_loop_ivs(F, DT);
 
     std::deque<llvm::Instruction*> worklist;
     std::unordered_set<llvm::Instruction*> in_wl;
@@ -1459,7 +2079,7 @@ uint32_t simplify_mba(llvm::Module& mod) {
             opc == llvm::Instruction::Or || opc == llvm::Instruction::And) {
           if (in_wl.insert(inst).second) worklist.push_back(inst);
         }
-      } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(inst); ic && ic->isEquality()) {
+      } else if (auto* ic = llvm::dyn_cast<llvm::ICmpInst>(inst); ic && (ic->isEquality() || ic->isSigned())) {
         if (in_wl.insert(inst).second) worklist.push_back(inst);
       } else if (llvm::isa<llvm::SwitchInst>(inst)) {
         if (in_wl.insert(inst).second) worklist.push_back(inst);
@@ -1497,7 +2117,7 @@ uint32_t simplify_mba(llvm::Module& mod) {
       }
 
       llvm::IRBuilder<> B(I);
-      llvm::Value* replacement = try_simplify_bitwise_and_affine(I, B);
+      llvm::Value* replacement = try_simplify_bitwise_and_affine(I, DT, B);
       if (!replacement) {
         replacement = try_simplify_split_carry_add(I, dl, B);
       }

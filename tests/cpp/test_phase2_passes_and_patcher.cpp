@@ -14721,3 +14721,1313 @@ dead:
     ASSERT_TRUE(cyc_mod->verify(&err)) << err << "\n" << cyc_mod->to_ir_string();
   }
 }
+
+TEST(Phase2PassesTest, MbaSimplifyOddMulLoopIvUnencodingAndGuards) {
+  std::string err;
+
+  // 1a. 64-bit natural loop IV with odd-mul user (`3 * 0xAAAAAAAAAAAAAAAB == 1 mod 2^64`).
+  {
+    const std::string ir = R"(
+define i64 @odd_mul_iv64(i64 %n) {
+entry:
+  br label %loop
+loop:
+  %iv = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %u = mul i64 %iv, 3
+  %next = add nuw nsw i64 %iv, -6148914691236517205
+  %done = icmp eq i64 %u, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %u
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GE(karyo::passes::simplify_mba(lm->module()), 1u);
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("mul i64"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i64"), std::string::npos) << out;
+    EXPECT_NE(out.find(", 1"), std::string::npos) << out;
+    // Must terminate strictly in 1 pass without ping-pong.
+    EXPECT_EQ(karyo::passes::simplify_mba(lm->module()), 0u) << lm->to_ir_string();
+  }
+
+  // 1b. 32-bit `sub` step + negative-S normalization (`5 * 858993459 == -1 mod 2^32`) +
+  //     `trunc nuw` user + `icmp eq` exit on `%next` (must drop `nuw` on new `trunc` and
+  //     un-encode exit `icmp eq` via `match_odd_affine`).
+  {
+    const std::string ir = R"(
+define i32 @odd_mul_iv32_sub_and_trunc(i32 %init) {
+entry:
+  br label %loop
+loop:
+  %iv = phi i32 [ %init, %entry ], [ %next, %loop ]
+  %u = mul i32 %iv, 5
+  %tr = trunc nuw i32 %iv to i16
+  %tr32 = zext i16 %tr to i32
+  %mix = add i32 %u, %tr32
+  %next = add i32 %iv, 858993459
+  %done = icmp eq i32 %next, 123456
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i32 %mix
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GE(karyo::passes::simplify_mba(lm->module()), 1u);
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("trunc nuw"), std::string::npos) << out;
+    EXPECT_NE(out.find(".unenc = phi i32"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i32 %iv.unenc, 1"), std::string::npos) << out;
+    EXPECT_EQ(karyo::passes::simplify_mba(lm->module()), 0u) << lm->to_ir_string();
+  }
+
+  // 1c. Multi-preheader entry edges (`pre1`, `pre2`) with dynamic `%init1`/`%init2` + `sub` step.
+  {
+    const std::string ir = R"(
+define i32 @odd_mul_iv_multi_preheader(i1 %c, i32 %init1, i32 %init2, i32 %limit) {
+entry:
+  br i1 %c, label %pre1, label %pre2
+pre1:
+  br label %header
+pre2:
+  br label %header
+header:
+  %iv = phi i32 [ %init1, %pre1 ], [ %init2, %pre2 ], [ %next, %latch ]
+  %u = mul i32 %iv, 5
+  %done = icmp eq i32 %u, %limit
+  br i1 %done, label %exit, label %latch
+latch:
+  %next = sub i32 %iv, 858993459
+  br label %header
+exit:
+  ret i32 %u
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86, 0x00401000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GE(karyo::passes::simplify_mba(lm->module()), 1u);
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify_no_leaked_poison(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_NE(out.find("add i32 %iv.unenc, 1"), std::string::npos) << out;
+    EXPECT_EQ(karyo::passes::simplify_mba(lm->module()), 0u);
+  }
+
+  // 1d. Non-power-of-two `i24` and wide `i128` affine loop IVs.
+  {
+    const std::string ir = R"(
+define i24 @odd_mul_iv24(i24 %limit) {
+entry:
+  br label %loop
+loop:
+  %iv = phi i24 [ 0, %entry ], [ %next, %loop ]
+  %u = mul i24 %iv, 3
+  %next = add i24 %iv, 11184811
+  %done = icmp eq i24 %u, %limit
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i24 %u
+}
+
+define i128 @odd_mul_iv128(i128 %limit) {
+entry:
+  br label %loop
+loop:
+  %iv = phi i128 [ 0, %entry ], [ %next, %loop ]
+  %u = mul i128 %iv, 3
+  %next = sub i128 %iv, 113427455640312821154458202477256070485
+  %done = icmp eq i128 %u, %limit
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i128 %u
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GE(karyo::passes::simplify_mba(lm->module()), 2u);
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    const std::string out = lm->to_ir_string();
+    EXPECT_EQ(out.find("mul i24"), std::string::npos) << out;
+    EXPECT_EQ(out.find("mul i128"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i24 %iv.unenc, 1"), std::string::npos) << out;
+    EXPECT_NE(out.find("add i128 %iv.unenc, 1"), std::string::npos) << out;
+    EXPECT_EQ(karyo::passes::simplify_mba(lm->module()), 0u);
+  }
+
+  // 1e. Adversarial guards: `INT_MIN` step on `i8`, `InvokeInst` preheader, irreducible 2-entry loop,
+  //     unreachable predecessor, `trunc`-only narrow `mul`, and small `|STEP| <= 64` MUST ALL return 0.
+  {
+    const std::string ir_guards = R"(
+declare i32 @__gxx_personality_v0(...)
+declare i64 @ext_may_throw()
+
+define i8 @guard_int_min_step(i8 %lim) {
+entry:
+  br label %loop
+loop:
+  %iv = phi i8 [ 0, %entry ], [ %next, %loop ]
+  %u = mul i8 %iv, 3
+  %next = add i8 %iv, -128
+  %done = icmp eq i8 %u, %lim
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i8 %u
+}
+
+define i64 @guard_invoke_preheader(i64 %lim) personality ptr @__gxx_personality_v0 {
+entry:
+  %init = invoke i64 @ext_may_throw() to label %loop unwind label %lpad
+loop:
+  %iv = phi i64 [ %init, %entry ], [ %next, %loop ]
+  %u = mul i64 %iv, 3
+  %next = add i64 %iv, -6148914691236517205
+  %done = icmp eq i64 %u, %lim
+  br i1 %done, label %exit, label %loop
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  ret i64 0
+exit:
+  ret i64 %u
+}
+
+define i64 @guard_irreducible_loop(i1 %c, i64 %lim) {
+entry:
+  br i1 %c, label %h1, label %h2
+h1:
+  %iv = phi i64 [ 0, %entry ], [ %next, %h2 ]
+  %u = mul i64 %iv, 3
+  %done = icmp eq i64 %u, %lim
+  br i1 %done, label %exit, label %h2
+h2:
+  %v = phi i64 [ 1, %entry ], [ %iv, %h1 ]
+  %next = add i64 %v, -6148914691236517205
+  br label %h1
+exit:
+  ret i64 %u
+}
+
+define i64 @guard_unreachable_pred(i64 %lim) {
+entry:
+  br label %loop
+dead_pred:
+  br label %loop
+loop:
+  %iv = phi i64 [ 0, %entry ], [ 5, %dead_pred ], [ %next, %loop ]
+  %u = mul i64 %iv, 3
+  %next = add i64 %iv, -6148914691236517205
+  %done = icmp eq i64 %u, %lim
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %u
+}
+
+define i32 @guard_trunc_only_mul(i32 %lim) {
+entry:
+  br label %loop
+loop:
+  %iv = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %tr = trunc i64 %iv to i32
+  %u = mul i32 %tr, 3
+  %next = add i64 %iv, -6148914691236517205
+  %done = icmp eq i32 %u, %lim
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i32 %u
+}
+
+define i64 @guard_small_step(i64 %lim) {
+entry:
+  br label %loop
+loop:
+  %iv = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %u = mul i64 %iv, 3
+  %next = add i64 %iv, -64
+  %done = icmp eq i64 %u, %lim
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %u
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_guards, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+  }
+}
+
+TEST(Phase2PassesTest, MbaSimplifySignBitRangeCheckAndI128Pack) {
+  std::string err;
+  auto verify_smt = [](const karyo::LiftedModule& orig, const karyo::LiftedModule& opt) {
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(orig, opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\n--- ORIG ---\n"
+                               << orig.to_ir_string() << "\n--- OPT ---\n"
+                               << opt.to_ir_string();
+  };
+
+  // 1. Exhaustive i8 verification across ALL 256 values of D for boundary cases L=0, L=3, L=127
+  //    (and all 4 signed predicates slt/sle/sge/sgt, plus swapped constant-on-LHS) and negative
+  //    boundary checks L=128 and L=255 (MUST NOT fold!).
+  struct CaseI8 {
+    uint8_t c1;
+    uint8_t c2;
+    const char* pred;
+    int cmp_k;
+    bool swap_lhs;
+    bool expect_fold;
+  };
+  const std::vector<CaseI8> i8_cases = {
+      {11, 245, "slt", 0, false, true},    // L = 0 -> eq
+      {11, 245, "sge", 0, false, true},    // L = 0 -> ne
+      {140, 119, "slt", 0, false, true},   // L = 3 -> ult 4
+      {140, 119, "sle", -1, false, true},  // L = 3 -> ult 4
+      {140, 119, "sge", 0, false, true},   // L = 3 -> uge 4
+      {140, 119, "sgt", -1, false, true},  // L = 3 -> uge 4
+      {140, 119, "sgt", 0, true, true},    // 0 > X  <=> X < 0 (L = 3)
+      {140, 119, "slt", -1, true, true},   // -1 < X <=> X > -1 (L = 3)
+      {200, 183, "slt", 0, false, true},   // L = 127 (max valid boundary!) -> ult 128
+      {200, 183, "sgt", -1, false, true},  // L = 127 -> uge 128
+      {100, 28, "slt", 0, false, false},   // L = 128 (MUST NOT fold!)
+      {200, 55, "slt", 0, false, false},   // L = 255 (MUST NOT fold!)
+  };
+
+  for (const auto& tc : i8_cases) {
+    const std::string cmp_expr = tc.swap_lhs
+                                     ? ("icmp " + std::string(tc.pred) + " i8 " + std::to_string(tc.cmp_k) + ", %m")
+                                     : ("icmp " + std::string(tc.pred) + " i8 %m, " + std::to_string(tc.cmp_k));
+    const std::string ir =
+        "define i1 @rng_i8(i8 %x) {\n"
+        "entry:\n"
+        "  %t1 = sub i8 " +
+        std::to_string(tc.c1) +
+        ", %x\n"
+        "  %t2 = add i8 %x, " +
+        std::to_string(tc.c2) +
+        "\n"
+        "  %m = and i8 %t1, %t2\n"
+        "  %r = " +
+        cmp_expr +
+        "\n"
+        "  ret i1 %r\n"
+        "}\n";
+    auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(opt, nullptr);
+    const uint32_t changed = karyo::passes::simplify_mba(opt->module());
+    ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+    if (!tc.expect_fold) {
+      EXPECT_EQ(changed, 0u) << "L=" << unsigned(uint8_t(tc.c1 + tc.c2)) << "\n" << opt->to_ir_string();
+      continue;
+    }
+    EXPECT_GE(changed, 1u) << opt->to_ir_string();
+    // Exhaustively check all 256 values of i8 %x against the exact original formula!
+    llvm::Function* fn = opt->module().getFunction("rng_i8");
+    ASSERT_NE(fn, nullptr);
+    auto* ret = llvm::cast<llvm::ReturnInst>(fn->getEntryBlock().getTerminator());
+    auto* out_ic = llvm::dyn_cast<llvm::ICmpInst>(ret->getReturnValue());
+    ASSERT_NE(out_ic, nullptr) << opt->to_ir_string();
+    EXPECT_TRUE(out_ic->isUnsigned() || out_ic->isEquality()) << opt->to_ir_string();
+
+    const uint8_t L = static_cast<uint8_t>(tc.c1 + tc.c2);
+    const uint8_t lo = static_cast<uint8_t>(128u - tc.c2);
+    const bool want_msb = (std::string(tc.pred) == "slt" && tc.cmp_k == 0 && !tc.swap_lhs) ||
+                          (std::string(tc.pred) == "sle" && tc.cmp_k == -1 && !tc.swap_lhs) ||
+                          (std::string(tc.pred) == "sgt" && tc.cmp_k == 0 && tc.swap_lhs);
+    for (unsigned d = 0; d < 256; ++d) {
+      const uint8_t t1v = static_cast<uint8_t>(tc.c1 - d);
+      const uint8_t t2v = static_cast<uint8_t>(d + tc.c2);
+      const bool msb = ((t1v & t2v) & 0x80u) != 0;
+      const bool expected = want_msb ? msb : !msb;
+      const uint8_t u = static_cast<uint8_t>(d - lo);
+      const bool formula = want_msb ? (u <= L) : (u > L);
+      ASSERT_EQ(formula, expected) << "d=" << d << " c1=" << unsigned(tc.c1) << " c2=" << unsigned(tc.c2);
+    }
+  }
+
+  // 2. Two-variable `and(add(sub(A, B), C1), add(sub(B, A), C2)) s< 0` on i64 (`|A - B| <= 5`) +
+  //    reassociated `sub(add(A, C1), B)` form + Bitwuzla SMT proof, plus `nsw`-flagged refinement test.
+  {
+    const std::vector<std::tuple<const char*, const char*, bool>> range_cases = {
+        {R"(
+define i1 @range_2var_i64(i64 %a, i64 %b) {
+entry:
+  %ab = sub i64 %a, %b
+  %t1 = add i64 %ab, -9223372036854775803
+  %ba = sub i64 %b, %a
+  %t2 = add i64 %ba, -9223372036854775803
+  %m = and i64 %t1, %t2
+  %r = icmp slt i64 %m, 0
+  ret i1 %r
+}
+)",
+         "icmp ult i64", true},
+        {R"(
+define i1 @range_2var_reassoc_i64(i64 %a, i64 %b) {
+entry:
+  %a1 = add i64 %a, -9223372036854775803
+  %t1 = sub i64 %a1, %b
+  %b1 = add i64 %b, -9223372036854775803
+  %t2 = sub i64 %b1, %a
+  %m = and i64 %t1, %t2
+  %r = icmp sgt i64 %m, -1
+  ret i1 %r
+}
+)",
+         "icmp uge i64", true},
+        {R"(
+define i1 @range_2var_nsw_flags_i64(i64 %a, i64 %b) {
+entry:
+  %ab = sub nsw i64 %a, %b
+  %t1 = add nsw i64 %ab, -9223372036854775803
+  %ba = sub nsw i64 %b, %a
+  %t2 = add nsw i64 %ba, -9223372036854775803
+  %m = and i64 %t1, %t2
+  %r = icmp slt i64 %m, 0
+  ret i1 %r
+}
+)",
+         "icmp ult i64", false},
+    };
+    for (const auto& [ir, expect_cmp, run_smt] : range_cases) {
+      auto orig = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+      auto opt = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+      ASSERT_NE(orig, nullptr);
+      ASSERT_NE(opt, nullptr);
+      EXPECT_EQ(karyo::passes::simplify_mba(opt->module()), 1u);
+      ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+      const std::string out = opt->to_ir_string();
+      EXPECT_NE(out.find(expect_cmp), std::string::npos) << out;
+      EXPECT_NE(out.find(", 11"), std::string::npos) << out;
+      if (run_smt) {
+        verify_smt(*orig, *opt);
+      } else {
+        opt->run_passes("function(dce)");
+        EXPECT_EQ(opt->to_ir_string().find(" nsw "), std::string::npos) << opt->to_ir_string();
+      }
+    }
+  }
+
+  // 3. Generalized contiguous full-value bit-slice reassembly across arbitrary widths & offsets:
+  //    - i128 32+32 at offset 64 (both orders + poison-flagged refinement),
+  //    - i64 16+16 at offset 32 (via `and` low-bit mask) and at offset 0 (`zext`),
+  //    - i32 8+8 at offset 8 (via `trunc`) and i32 16+16 at offset 0 (`src` identity),
+  //    - Negative guards: mismatched `%x`/`%y`, non-contiguous dst gap, partial/missing bits,
+  //      overflow `lo.dst_lo + src_bw > W_dst`, non-low-bit `and` mask (`0x0F0F` / `0xFF00`).
+  {
+    struct SliceCase {
+      const char* ir;
+      bool should_fold;
+      const char* expect_sub;
+      bool run_smt;
+    };
+    const std::vector<SliceCase> slice_cases = {
+        {R"(
+define i128 @i128_pack_upper(i64 %x) {
+entry:
+  %hi32 = lshr i64 %x, 32
+  %hi128 = zext i64 %hi32 to i128
+  %hi_sh = shl nuw i128 %hi128, 96
+  %x96 = zext i64 %x to i96
+  %lo96 = shl i96 %x96, 64
+  %lo128 = zext i96 %lo96 to i128
+  %res = or disjoint i128 %hi_sh, %lo128
+  ret i128 %res
+}
+)",
+         true, "shl nuw i128", true},
+        {R"(
+define i128 @i128_pack_upper_flagged(i64 %x) {
+entry:
+  %hi32 = lshr exact i64 %x, 32
+  %hi128 = zext nneg i64 %hi32 to i128
+  %hi_sh = shl nuw i128 %hi128, 96
+  %x96 = zext i64 %x to i96
+  %lo96 = shl i96 %x96, 64
+  %lo128 = zext i96 %lo96 to i128
+  %res = or disjoint i128 %hi_sh, %lo128
+  ret i128 %res
+}
+)",
+         true, "shl nuw i128", false},
+        {R"(
+define i128 @i128_pack_upper_commuted(i64 %x) {
+entry:
+  %hi32 = lshr i64 %x, 32
+  %hi128 = zext i64 %hi32 to i128
+  %hi_sh = shl i128 %hi128, 96
+  %x96 = zext i64 %x to i96
+  %lo96 = shl i96 %x96, 64
+  %lo128 = zext i96 %lo96 to i128
+  %res = or i128 %lo128, %hi_sh
+  ret i128 %res
+}
+)",
+         true, "shl nuw i128", true},
+        {R"(
+define i64 @i64_pack_16_16_off32(i32 %x) {
+entry:
+  %hi16 = lshr i32 %x, 16
+  %hi64 = zext i32 %hi16 to i64
+  %hi_sh = shl i64 %hi64, 48
+  %lo16 = and i32 %x, 65535
+  %lo64 = zext i32 %lo16 to i64
+  %lo_sh = shl i64 %lo64, 32
+  %res = or i64 %hi_sh, %lo_sh
+  ret i64 %res
+}
+)",
+         true, "shl nuw i64", true},
+        {R"(
+define i64 @i64_pack_16_16_off0_zext(i32 %x) {
+entry:
+  %hi16 = lshr i32 %x, 16
+  %hi64 = zext i32 %hi16 to i64
+  %hi_sh = shl i64 %hi64, 16
+  %lo16 = and i32 %x, 65535
+  %lo64 = zext i32 %lo16 to i64
+  %res = or i64 %hi_sh, %lo64
+  ret i64 %res
+}
+)",
+         true, "zext i32 %x to i64", true},
+        {R"(
+define i32 @i32_pack_8_8_off8(i16 %x) {
+entry:
+  %hi8 = lshr i16 %x, 8
+  %hi32 = zext i16 %hi8 to i32
+  %hi_sh = shl i32 %hi32, 16
+  %lo8 = trunc i16 %x to i8
+  %lo32 = zext i8 %lo8 to i32
+  %lo_sh = shl i32 %lo32, 8
+  %res = or i32 %hi_sh, %lo_sh
+  ret i32 %res
+}
+)",
+         true, "shl nuw i32", true},
+        {R"(
+define i32 @i32_pack_16_16_identity(i32 %x) {
+entry:
+  %hi = lshr i32 %x, 16
+  %hi_sh = shl i32 %hi, 16
+  %lo = and i32 %x, 65535
+  %res = or i32 %hi_sh, %lo
+  ret i32 %res
+}
+)",
+         true, "ret i32 %x", true},
+        // Negative: mismatched `%x` / `%y`
+        {R"(
+define i128 @neg_slice_mismatch(i64 %x, i64 %y) {
+entry:
+  %hi32 = lshr i64 %x, 32
+  %hi128 = zext i64 %hi32 to i128
+  %hi_sh = shl i128 %hi128, 96
+  %y96 = zext i64 %y to i96
+  %lo96 = shl i96 %y96, 64
+  %lo128 = zext i96 %lo96 to i128
+  %res = or i128 %hi_sh, %lo128
+  ret i128 %res
+}
+)",
+         false, nullptr, true},
+        // Negative: non-contiguous dst gap (lo at 8, hi at 20 instead of 16)
+        {R"(
+define i32 @neg_slice_non_contig_dst(i16 %x) {
+entry:
+  %hi8 = lshr i16 %x, 8
+  %hi32 = zext i16 %hi8 to i32
+  %hi_sh = shl i32 %hi32, 20
+  %lo8 = and i16 %x, 255
+  %lo32 = zext i16 %lo8 to i32
+  %lo_sh = shl i32 %lo32, 8
+  %res = or i32 %hi_sh, %lo_sh
+  ret i32 %res
+}
+)",
+         false, nullptr, true},
+        // Negative: partial/missing high bits (only 16 bits of i32 `%x`)
+        {R"(
+define i64 @neg_slice_partial_bits(i32 %x) {
+entry:
+  %mid = lshr i32 %x, 8
+  %mid8 = and i32 %mid, 255
+  %mid64 = zext i32 %mid8 to i64
+  %mid_sh = shl i64 %mid64, 8
+  %lo8 = and i32 %x, 255
+  %lo64 = zext i32 %lo8 to i64
+  %res = or i64 %mid_sh, %lo64
+  ret i64 %res
+}
+)",
+         false, nullptr, true},
+        // Negative: overflow `lo.dst_lo + src_bw > W_dst` (i32 at offset 40 inside i64 -> hi clipped!)
+        {R"(
+define i64 @neg_slice_dst_overflow(i32 %x) {
+entry:
+  %hi16 = lshr i32 %x, 16
+  %hi64 = zext i32 %hi16 to i64
+  %hi_sh = shl i64 %hi64, 56
+  %lo16 = and i32 %x, 65535
+  %lo64 = zext i32 %lo16 to i64
+  %lo_sh = shl i64 %lo64, 40
+  %res = or i64 %hi_sh, %lo_sh
+  ret i64 %res
+}
+)",
+         false, nullptr, true},
+        // Negative: non-low-bit `and` mask (`0x0F0F` / `0xFF00`)
+        {R"(
+define i32 @neg_slice_non_lowbit_mask(i16 %x) {
+entry:
+  %hi8 = and i16 %x, -256
+  %hi32 = zext i16 %hi8 to i32
+  %lo8 = and i16 %x, 3855
+  %lo32 = zext i16 %lo8 to i32
+  %res = or i32 %hi32, %lo32
+  ret i32 %res
+}
+)",
+         false, nullptr, true},
+        // Negative (Alive2 `undef` soundness): multi-use intermediate slices on non-`noundef` `%x`
+        {R"(
+define i32 @neg_slice_undef_multi_use_slice(i32 %x) {
+entry:
+  %hi = lshr i32 %x, 16
+  %hi_sh = shl i32 %hi, 16
+  %lo = and i32 %x, 65535
+  %res = or i32 %hi_sh, %lo
+  %obs1 = xor i32 %res, %hi_sh
+  %obs2 = xor i32 %obs1, %lo
+  ret i32 %obs2
+}
+)",
+         false, nullptr, true},
+        // Negative (Alive2 `undef` soundness): same-width identity fold with multi-use `%res` on non-`noundef` `%x`
+        {R"(
+define i32 @neg_slice_undef_identity_multi_use_res(i32 %x) {
+entry:
+  %hi = lshr i32 %x, 16
+  %hi_sh = shl i32 %hi, 16
+  %lo = and i32 %x, 65535
+  %res = or i32 %hi_sh, %lo
+  %z = xor i32 %res, %res
+  ret i32 %z
+}
+)",
+         false, nullptr, true},
+        // Positive control: multi-use slices + multi-use `%res` DO fold when `%x` is `noundef`.
+        {R"(
+define i32 @pos_slice_noundef_multi_use(i32 noundef %x) {
+entry:
+  %hi = lshr i32 %x, 16
+  %hi_sh = shl i32 %hi, 16
+  %lo = and i32 %x, 65535
+  %res = or i32 %hi_sh, %lo
+  %obs1 = xor i32 %res, %hi_sh
+  %obs2 = xor i32 %obs1, %lo
+  %z = xor i32 %res, %obs2
+  ret i32 %z
+}
+)",
+         true, "xor i32 %x, %hi_sh", true},
+    };
+    for (const auto& tc : slice_cases) {
+      auto orig = karyo::LiftedModule::from_ir(tc.ir, karyo::Arch::X86_64, 0x140001000ULL);
+      auto opt = karyo::LiftedModule::from_ir(tc.ir, karyo::Arch::X86_64, 0x140001000ULL);
+      ASSERT_NE(orig, nullptr);
+      ASSERT_NE(opt, nullptr);
+      EXPECT_EQ(karyo::passes::simplify_mba(opt->module()), tc.should_fold ? 1u : 0u) << opt->to_ir_string();
+      ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+      if (tc.should_fold && tc.expect_sub) {
+        EXPECT_NE(opt->to_ir_string().find(tc.expect_sub), std::string::npos) << opt->to_ir_string();
+      }
+      if (tc.run_smt) {
+        verify_smt(*orig, *opt);
+      } else {
+        opt->run_passes("function(dce)");
+        EXPECT_EQ(opt->to_ir_string().find(" exact "), std::string::npos) << opt->to_ir_string();
+      }
+    }
+  }
+}
+
+TEST(Phase2PassesTest, MbaSimplifySelectLinearMultiUseAndCondMatching) {
+  std::string err;
+  auto verify_smt = [](const karyo::LiftedModule& orig, const karyo::LiftedModule& opt) {
+    karyo::EquivOptions eq_opts;
+    eq_opts.timeout_ms = 10000;
+    const auto eq = karyo::SmtEngine::verify_equiv(orig, opt, eq_opts);
+    EXPECT_TRUE(eq.equivalent) << eq.reason << "\n--- ORIG ---\n"
+                               << orig.to_ir_string() << "\n--- OPT ---\n"
+                               << opt.to_ir_string();
+  };
+
+  // 1. Positive (each feature isolated for fast, bit-exact Bitwuzla SMT verification):
+  //    (a) Multi-use add flattening `(%base + %s1) + %s2` with `noundef` leaves,
+  //    (b) Inverted `ICmpInst` predicates (same operands `eq`/`ne` and swapped `slt(a,b)`/`sle(b,a)`),
+  //    (c) `trunc %b01 to i1` vs `icmp eq %b01, 0` when `KnownBits` proves `%b01` in `{0, 1}`,
+  //    (d) Multi-use 2-to-1 select merge with base cancellation in one arm (`rem_simple`),
+  //    (e) Multi-use single-select distribution with `noundef` cond/arms/cancelling term.
+  {
+    struct SelectCase {
+      const char* ir;
+      const char* expect_sub;
+    };
+    const std::vector<SelectCase> cases = {
+        {R"(
+define i64 @pos_multi_use_flat(i1 noundef %c, i64 noundef %base) {
+entry:
+  %s1 = select i1 %c, i64 10, i64 20
+  %s2 = select i1 %c, i64 30, i64 40
+  %t_multi = add i64 %base, %s1
+  %r_flat = add i64 %t_multi, %s2
+  %out = xor i64 %r_flat, %t_multi
+  ret i64 %out
+}
+)",
+         "select i1 %c, i64 40, i64 60"},
+        {R"(
+define i64 @pos_inv_icmp_eq_ne(i64 noundef %a, i64 noundef %b) {
+entry:
+  %ic_eq = icmp eq i64 %a, %b
+  %ic_ne = icmp ne i64 %a, %b
+  %si0 = select i1 %ic_eq, i64 100, i64 200
+  %si1 = select i1 %ic_ne, i64 5, i64 15
+  %r1 = add i64 %si0, %si1
+  ret i64 %r1
+}
+)",
+         "select i1 %ic_eq, i64 115, i64 205"},
+        {R"(
+define i64 @pos_inv_icmp_swapped(i64 noundef %a, i64 noundef %b) {
+entry:
+  %ic_lt = icmp slt i64 %a, %b
+  %ic_le_sw = icmp sle i64 %b, %a
+  %sw0 = select i1 %ic_lt, i64 7, i64 11
+  %sw1 = select i1 %ic_le_sw, i64 2, i64 3
+  %r2 = add i64 %sw0, %sw1
+  ret i64 %r2
+}
+)",
+         "select i1 %ic_lt, i64 10, i64 13"},
+        {R"(
+define i64 @pos_trunc_vs_icmp_bool01(i64 noundef %a) {
+entry:
+  %b01 = and i64 %a, 1
+  %tr1 = trunc i64 %b01 to i1
+  %eq0 = icmp eq i64 %b01, 0
+  %sb0 = select i1 %tr1, i64 50, i64 60
+  %sb1 = select i1 %eq0, i64 1, i64 2
+  %r = add i64 %sb0, %sb1
+  ret i64 %r
+}
+)",
+         "select i1 %tr1, i64 52, i64 61"},
+        {R"(
+define i64 @pos_multi_use_2to1_cancel(i1 noundef %c, i64 noundef %base, i64 noundef %alt) {
+entry:
+  %neg_base = sub i64 0, %base
+  %sm0 = select i1 %c, i64 %base, i64 %alt
+  %sm1 = select i1 %c, i64 %neg_base, i64 9
+  %r = add i64 %sm0, %sm1
+  %obs0 = xor i64 %r, %sm0
+  %obs1 = xor i64 %obs0, %sm1
+  ret i64 %obs1
+}
+)",
+         "select i1 %c, i64 0, i64 %"},
+        {R"(
+define i64 @pos_multi_use_single_dist(i1 noundef %c, i64 noundef %base, i64 noundef %a) {
+entry:
+  %neg_a = sub i64 0, %a
+  %sd0 = select i1 %c, i64 %neg_a, i64 0
+  %ba = add i64 %base, %a
+  %r = add i64 %ba, %sd0
+  %obs = xor i64 %r, %sd0
+  ret i64 %obs
+}
+)",
+         "select i1 %c, i64 0, i64 %a"},
+    };
+    for (const auto& tc : cases) {
+      auto orig = karyo::LiftedModule::from_ir(tc.ir, karyo::Arch::X86_64, 0x140001000ULL);
+      auto opt = karyo::LiftedModule::from_ir(tc.ir, karyo::Arch::X86_64, 0x140001000ULL);
+      ASSERT_NE(orig, nullptr);
+      ASSERT_NE(opt, nullptr);
+      EXPECT_GE(karyo::passes::simplify_mba(opt->module()), 1u);
+      ASSERT_TRUE(opt->verify(&err)) << err << "\n" << opt->to_ir_string();
+      const std::string out = opt->to_ir_string();
+      EXPECT_NE(out.find(tc.expect_sub), std::string::npos) << out;
+      verify_smt(*orig, *opt);
+    }
+  }
+
+  // 2. Adversarial negative guards:
+  //    (a) `trunc nuw i64 %y to i1` vs `icmp eq %y, 0` WITHOUT KnownBits `{0, 1}` proof,
+  //    (b) `FreezeInst` on select conditions (`freeze(icmp eq)` vs `freeze(icmp ne)`),
+  //    (c) Multi-use `add` flattening with non-`noundef` `%base`,
+  //    (d) Multi-use 2-to-1 select cancellation on non-`noundef` `%u`,
+  //    (e) Multi-use single-select distribution on non-`noundef` `%x`.
+  {
+    const std::string ir_neg = R"(
+define i64 @neg_trunc_nuw_without_knownbits(i64 noundef %y) {
+entry:
+  %c0 = trunc nuw i64 %y to i1
+  %c1 = icmp eq i64 %y, 0
+  %s0 = select i1 %c0, i64 10, i64 20
+  %s1 = select i1 %c1, i64 1, i64 2
+  %r = add i64 %s0, %s1
+  ret i64 %r
+}
+
+define i64 @neg_freeze_cond(i64 %a) {
+entry:
+  %c0 = icmp eq i64 %a, 0
+  %c1 = icmp ne i64 %a, 0
+  %f0 = freeze i1 %c0
+  %f1 = freeze i1 %c1
+  %s0 = select i1 %f0, i64 10, i64 20
+  %s1 = select i1 %f1, i64 1, i64 2
+  %r = add i64 %s0, %s1
+  ret i64 %r
+}
+
+define i64 @neg_multi_use_add_undef_base(i1 noundef %c, i64 %base) {
+entry:
+  %s1 = select i1 %c, i64 10, i64 20
+  %s2 = select i1 %c, i64 30, i64 40
+  %t = add i64 %base, %s1
+  %r = add i64 %t, %s2
+  %out = xor i64 %r, %t
+  ret i64 %out
+}
+
+define i64 @neg_multi_use_cancel_undef_var(i1 noundef %c, i64 %u) {
+entry:
+  %s0 = select i1 %c, i64 %u, i64 1
+  %s1 = select i1 %c, i64 %u, i64 2
+  %d = sub i64 %s0, %s1
+  %obs0 = xor i64 %d, %s0
+  %obs1 = xor i64 %obs0, %s1
+  ret i64 %obs1
+}
+
+define i64 @neg_multi_use_single_select_undef_x(i1 noundef %c, i64 noundef %base, i64 %x) {
+entry:
+  %neg_x = sub i64 0, %x
+  %si = select i1 %c, i64 %neg_x, i64 0
+  %bx = add i64 %base, %x
+  %r = add i64 %bx, %si
+  %obs = xor i64 %r, %si
+  ret i64 %obs
+}
+
+; Adversarial Alive2 counterexamples: non-`noundef` condition `%c` (may be `undef`) paired with
+; potentially-`poison` arms `%p`/`%q` must NOT merge via `pair_local_single_use`.
+define i64 @neg_undef_cond_poison_arm_eq(i1 %c, i64 %p) {
+entry:
+  %s0 = select i1 %c, i64 %p, i64 0
+  %s1 = select i1 %c, i64 0, i64 %p
+  %r = add i64 %s0, %s1
+  ret i64 %r
+}
+
+define i64 @neg_undef_cond_poison_arm_common(i1 %c, i64 %p) {
+entry:
+  %s0 = select i1 %c, i64 %p, i64 1
+  %s1 = select i1 %c, i64 2, i64 %p
+  %r = add i64 %s0, %s1
+  ret i64 %r
+}
+
+define i64 @neg_undef_cond_poison_arm_2to1(i1 %c, i64 %p, i64 %q) {
+entry:
+  %s0 = select i1 %c, i64 %p, i64 1
+  %s1 = select i1 %c, i64 2, i64 %q
+  %r = add i64 %s0, %s1
+  ret i64 %r
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(karyo::passes::simplify_mba(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+  }
+}
+
+TEST(Phase2PassesTest, CleanupSplitPhisWidenedIntAndPointerTypes) {
+  std::string err;
+
+  // 1. Positive: closed PHI+Select cycles across i1, i8, i16, i128, ptr (AS 0), ptr addrspace(1) (AS 1),
+  //    and mutual 2-PHI pointer cycle all collapse to their dominating root.
+  {
+    const std::string ir = R"(
+define i1 @closed_i1(i1 %root, i1 %c, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inext, %loop ]
+  %p = phi i1 [ %root, %entry ], [ %sel, %loop ]
+  %sel = select i1 %c, i1 %p, i1 %root
+  %inext = add i32 %i, 1
+  %done = icmp eq i32 %inext, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i1 %p
+}
+
+define i8 @closed_i8(i8 %root, i1 %c, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inext, %loop ]
+  %p = phi i8 [ %root, %entry ], [ %sel, %loop ]
+  %sel = select i1 %c, i8 %p, i8 %root
+  %inext = add i32 %i, 1
+  %done = icmp eq i32 %inext, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i8 %p
+}
+
+define i16 @closed_i16(i16 %root, i1 %c, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inext, %loop ]
+  %p = phi i16 [ %root, %entry ], [ %sel, %loop ]
+  %sel = select i1 %c, i16 %p, i16 %root
+  %inext = add i32 %i, 1
+  %done = icmp eq i32 %inext, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i16 %p
+}
+
+define i128 @closed_i128(i128 %root, i1 %c, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inext, %loop ]
+  %p = phi i128 [ %root, %entry ], [ %sel, %loop ]
+  %sel = select i1 %c, i128 %p, i128 %root
+  %inext = add i32 %i, 1
+  %done = icmp eq i32 %inext, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i128 %p
+}
+
+define ptr @closed_ptr_mutual(ptr %root, i1 %c, i1 %d, i32 %n) {
+entry:
+  br label %h
+h:
+  %i = phi i32 [ 0, %entry ], [ %inext, %latch ]
+  %p1 = phi ptr [ %root, %entry ], [ %p2, %latch ]
+  br i1 %c, label %b1, label %b2
+b1:
+  %s1 = select i1 %d, ptr %p1, ptr %root
+  br label %latch
+b2:
+  br label %latch
+latch:
+  %p2 = phi ptr [ %s1, %b1 ], [ %p1, %b2 ]
+  %inext = add i32 %i, 1
+  %done = icmp eq i32 %inext, %n
+  br i1 %done, label %exit, label %h
+exit:
+  ret ptr %p1
+}
+
+define ptr addrspace(1) @closed_ptr_as1(ptr addrspace(1) %root, i1 %c, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inext, %loop ]
+  %p = phi ptr addrspace(1) [ %root, %entry ], [ %sel, %loop ]
+  %sel = select i1 %c, ptr addrspace(1) %p, ptr addrspace(1) %root
+  %inext = add i32 %i, 1
+  %done = icmp eq i32 %inext, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret ptr addrspace(1) %p
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    EXPECT_GE(karyo::passes::cleanup_split_phis(lm->module()), 7u);
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    for (const char* name :
+         {"closed_i1", "closed_i8", "closed_i16", "closed_i128", "closed_ptr_mutual", "closed_ptr_as1"}) {
+      llvm::Function* fn = lm->module().getFunction(name);
+      ASSERT_NE(fn, nullptr);
+      llvm::BasicBlock* exit_bb = nullptr;
+      for (auto& BB : *fn) {
+        if (BB.getName() == "exit") exit_bb = &BB;
+      }
+      ASSERT_NE(exit_bb, nullptr);
+      auto* ret = llvm::cast<llvm::ReturnInst>(exit_bb->getTerminator());
+      EXPECT_EQ(ret->getReturnValue(), fn->getArg(0)) << name << "\n" << lm->to_ir_string();
+    }
+  }
+
+  // 2. Adversarial negative guards:
+  //    (a) `i8` bit-recombine `or(and, and)` must NOT collapse (only i32/i64 allow bit-recombine),
+  //    (b) Unreachable block with non-dominating definition after PHI must NOT crash or break SSA,
+  //    (c) `undef` candidate must NOT collapse,
+  //    (d) Open cycle mixing distinct `%other != %root` must NOT collapse.
+  {
+    const std::string ir_neg = R"(
+define i8 @neg_i8_bit_recombine(i8 %root, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inext, %loop ]
+  %p = phi i8 [ %root, %entry ], [ %recomb, %loop ]
+  %hi = and i8 %p, -16
+  %lo = and i8 %root, 15
+  %recomb = or i8 %hi, %lo
+  %inext = add i32 %i, 1
+  %done = icmp eq i32 %inext, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i8 %p
+}
+
+define ptr @neg_unreachable_non_dom(ptr %base, i1 %c) {
+entry:
+  ret ptr %base
+dead:
+  %p = phi ptr [ %late, %dead ], [ %p, %dead_latch ]
+  %use = getelementptr i8, ptr %p, i64 1
+  %late = getelementptr i8, ptr %base, i64 8
+  br i1 %c, label %dead, label %dead_latch
+dead_latch:
+  br label %dead
+}
+
+define i8 @neg_undef_root(i1 %c, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inext, %loop ]
+  %p = phi i8 [ undef, %entry ], [ %sel, %loop ]
+  %sel = select i1 %c, i8 %p, i8 undef
+  %inext = add i32 %i, 1
+  %done = icmp eq i32 %inext, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i8 %p
+}
+
+define ptr @neg_open_ptr_cycle(ptr %root, ptr %other, i1 %c, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inext, %loop ]
+  %p = phi ptr [ %root, %entry ], [ %sel, %loop ]
+  %sel = select i1 %c, ptr %p, ptr %other
+  %inext = add i32 %i, 1
+  %done = icmp eq i32 %inext, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret ptr %p
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+    EXPECT_EQ(karyo::passes::cleanup_split_phis(lm->module()), 0u) << lm->to_ir_string();
+    ASSERT_TRUE(lm->verify(&err)) << err << "\n" << lm->to_ir_string();
+  }
+}
+
+TEST(Phase2PassesTest, FiniteDomainSelectConditionImpliedBindings) {
+  auto find_val = [](llvm::Function& F, const char* name) -> llvm::Value* {
+    for (auto& BB : F) {
+      for (auto& I : BB) {
+        if (I.getName() == name) return &I;
+      }
+    }
+    return nullptr;
+  };
+
+  // 1. Positive cases: icmp eq, icmp ne, xor true inversion, and/select-AND conjunctions,
+  //    or/select-OR disjunctions, contradictory arm pruning, nested select condition folding,
+  //    cross-env memo isolation, and overlay-backed load resolution.
+  {
+    const std::string ir = R"(
+define i64 @fd_select_bindings(i64 noundef %x, i64 noundef %y, i64 %opaque) {
+entry:
+  ; (a) icmp eq true-arm binding
+  %c_eq = icmp eq i64 %x, 5
+  %x10 = add i64 %x, 10
+  %s_eq = select i1 %c_eq, i64 %x10, i64 99
+
+  ; (b) icmp ne false-arm binding + xor-true inversion
+  %c_ne = icmp ne i64 %x, 7
+  %x3 = mul i64 %x, 3
+  %s_ne = select i1 %c_ne, i64 42, i64 %x3
+  %c_eq7 = icmp eq i64 %x, 7
+  %c_not = xor i1 %c_eq7, true
+  %s_not = select i1 %c_not, i64 42, i64 %x3
+
+  ; (c) and / select-AND conjunction true-arm multi-binding
+  %cx3 = icmp eq i64 %x, 3
+  %cy4 = icmp eq i64 %y, 4
+  %c_and = and i1 %cx3, %cy4
+  %xy = add i64 %x, %y
+  %s_and = select i1 %c_and, i64 %xy, i64 99
+  %c_sel_and = select i1 %cx3, i1 %cy4, i1 false
+  %s_sel_and = select i1 %c_sel_and, i1 true, i1 false
+  %s_sel_and_v = select i1 %c_sel_and, i64 %xy, i64 88
+
+  ; (d) or / select-OR disjunction false-arm multi-binding
+  %cnx3 = icmp ne i64 %x, 3
+  %cny4 = icmp ne i64 %y, 4
+  %c_or = or i1 %cnx3, %cny4
+  %s_or = select i1 %c_or, i64 99, i64 %xy
+  %c_sel_or = select i1 %cnx3, i1 true, i1 %cny4
+  %s_sel_or = select i1 %c_sel_or, i64 88, i64 %xy
+
+  ; (e) Contradictory true arm (`x == 1 && x == 2`) prunes `%opaque`
+  %cx1 = icmp eq i64 %x, 1
+  %cx2 = icmp eq i64 %x, 2
+  %c_contra = and i1 %cx1, %cx2
+  %s_contra = select i1 %c_contra, i64 %opaque, i64 42
+
+  ; (f) Nested select with inequality determined by outer `x == 5`
+  %c_gt3 = icmp ugt i64 %x, 3
+  %inner_gt = select i1 %c_gt3, i64 10, i64 %opaque
+  %s_nested = select i1 %c_eq, i64 %inner_gt, i64 20
+
+  ; (g) Sibling selects sharing `%e = add %x, 1` under distinct bindings `x == 5` vs `x == 9`
+  %e = add i64 %x, 1
+  %s_sib1 = select i1 %c_eq, i64 %e, i64 0
+  %cx9 = icmp eq i64 %x, 9
+  %s_sib2 = select i1 %cx9, i64 %e, i64 0
+
+  ; (h) Overlay-backed load resolved via select binding (`x == 8` -> load at base + 8)
+  %cx8 = icmp eq i64 %x, 8
+  %va = add i64 %x, 5368713216
+  %ptr = inttoptr i64 %va to ptr addrspace(1)
+  %ld = load i64, ptr addrspace(1) %ptr, align 8
+  %s_ld = select i1 %cx8, i64 %ld, i64 111
+
+  %t0 = add i64 %s_eq, %s_ne
+  %t1 = add i64 %t0, %s_not
+  %t2 = add i64 %t1, %s_and
+  %t3 = add i64 %t2, %s_sel_and_v
+  %t4 = add i64 %t3, %s_or
+  %t5 = add i64 %t4, %s_sel_or
+  %t6 = add i64 %t5, %s_contra
+  %t7 = add i64 %t6, %s_nested
+  %t8 = add i64 %t7, %s_sib1
+  %t9 = add i64 %t8, %s_sib2
+  %t10 = add i64 %t9, %s_ld
+  ret i64 %t10
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    llvm::Function* F = lm->module().getFunction("fd_select_bindings");
+    ASSERT_NE(F, nullptr);
+
+    auto expect_vals = [&](const char* name, std::vector<uint64_t> want, const karyo::FiniteDomainOptions& opts) {
+      llvm::Value* v = find_val(*F, name);
+      ASSERT_NE(v, nullptr) << name;
+      auto ft = karyo::collect_finite_targets(v, opts);
+      ASSERT_TRUE(ft.is_proven()) << name;
+      ASSERT_EQ(ft.values.size(), want.size()) << name;
+      for (size_t i = 0; i < want.size(); ++i) {
+        EXPECT_EQ(ft.values[i].getZExtValue(), want[i]) << name << "[" << i << "]";
+      }
+    };
+
+    for (bool reject_upf : {false, true}) {
+      karyo::FiniteDomainOptions opts;
+      opts.reject_undef_poison_freeze = reject_upf;
+      expect_vals("s_eq", {15, 99}, opts);
+      expect_vals("s_ne", {21, 42}, opts);
+      expect_vals("s_not", {21, 42}, opts);
+      expect_vals("s_and", {7, 99}, opts);
+      expect_vals("s_sel_and_v", {7, 88}, opts);
+      expect_vals("s_or", {7, 99}, opts);
+      expect_vals("s_sel_or", {7, 88}, opts);
+      expect_vals("s_contra", {42}, opts);
+      expect_vals("s_nested", {10, 20}, opts);
+      expect_vals("s_sib1", {0, 6}, opts);
+      expect_vals("s_sib2", {0, 10}, opts);
+    }
+
+    karyo::OverlayMap ov;
+    std::vector<uint8_t> buf(16, 0);
+    uint64_t val_at_8 = 0x140007777ULL;
+    std::memcpy(buf.data() + 8, &val_at_8, 8);
+    ov.add_region(5368713216ULL, buf, karyo::MemoryMutability::Constant);
+    karyo::FiniteDomainOptions ov_opts;
+    ov_opts.reject_undef_poison_freeze = true;
+    ov_opts.overlay = &ov;
+    ov_opts.may_alias_target_write = [](karyo::VA, uint64_t) { return false; };
+    expect_vals("s_ld", {111, val_at_8}, ov_opts);
+  }
+
+  // 2. Adversarial negative guards:
+  //    (a) `FreezeInst` on select condition MUST fail closed (even with reject_undef_poison_freeze=false),
+  //    (b) `undef` in bound variable cone, literal `poison`, non-`noundef` arg `%uarg`, and
+  //        `call i64 @id_undef(i64 undef)` MUST ALL fail closed,
+  //    (c) Loop-carried PHI cross-iteration counterexample MUST NOT propagate loop-body `%x = 5`
+  //        into `%prev_x` (from iteration `i - 1`),
+  //    (d) Non-contradictory `or(x == 1, x == 2)` on true arm MUST NOT prune or mis-bind.
+  {
+    const std::string ir_neg = R"(
+declare i64 @id_undef(i64)
+
+define i64 @fd_neg_guards(i64 noundef %x, i64 %uarg) {
+entry:
+  ; (a) freeze on condition
+  %c_raw = icmp eq i64 %x, 5
+  %c_frz = freeze i1 %c_raw
+  %x10 = add i64 %x, 10
+  %s_frz = select i1 %c_frz, i64 %x10, i64 99
+
+  ; (b1) undef in bound variable cone & literal poison
+  %u = add i64 %x, undef
+  %c_u = icmp eq i64 %u, 5
+  %u10 = add i64 %u, 10
+  %s_undef = select i1 %c_u, i64 %u10, i64 99
+
+  %c_p = icmp eq i64 poison, 5
+  %p10 = add i64 poison, 10
+  %s_poison = select i1 %c_p, i64 %p10, i64 99
+
+  ; (b2) non-`noundef` argument `%uarg` (may be `undef`) contradictory-AND & true-arm binding traps
+  %cu1 = icmp eq i64 %uarg, 5
+  %cu2 = icmp eq i64 %uarg, 6
+  %cu_and = and i1 %cu1, %cu2
+  %s_uarg_contra = select i1 %cu_and, i64 777, i64 42
+  %uarg10 = add i64 %uarg, 10
+  %s_uarg_bind = select i1 %cu1, i64 %uarg10, i64 99
+
+  ; (b3) `call i64 @id_undef(i64 undef)` without `noundef` return attribute
+  %cval = call i64 @id_undef(i64 undef)
+  %cc1 = icmp eq i64 %cval, 5
+  %cc2 = icmp eq i64 %cval, 6
+  %cc_and = and i1 %cc1, %cc2
+  %s_call_contra = select i1 %cc_and, i64 777, i64 42
+  %cval10 = add i64 %cval, 10
+  %s_call_bind = select i1 %cc1, i64 %cval10, i64 99
+
+  ; (d) non-contradictory `or(x == 1, x == 2)` on true arm
+  %cx1 = icmp eq i64 %x, 1
+  %cx2 = icmp eq i64 %x, 2
+  %c_or_eq = or i1 %cx1, %cx2
+  %s_or_eq = select i1 %c_or_eq, i64 %x, i64 99
+
+  br label %loop
+
+loop:
+  ; (c) loop-carried PHI cross-iteration trap: on iter 5, `%lx == 5` but `%prev_x == 4`!
+  %lx = phi i64 [ 0, %entry ], [ %lx_next, %loop ]
+  %prev_x = phi i64 [ 100, %entry ], [ %lx, %loop ]
+  %lc = icmp eq i64 %lx, 5
+  %s_loop_trap = select i1 %lc, i64 %prev_x, i64 99
+  %lx_next = add i64 %lx, 1
+  %ldone = icmp eq i64 %lx_next, 10
+  br i1 %ldone, label %exit, label %loop
+
+exit:
+  %r1 = add i64 %s_frz, %s_undef
+  %r2 = add i64 %r1, %s_poison
+  %r3 = add i64 %r2, %s_uarg_contra
+  %r4 = add i64 %r3, %s_uarg_bind
+  %r5 = add i64 %r4, %s_call_contra
+  %r6 = add i64 %r5, %s_call_bind
+  %r7 = add i64 %r6, %s_or_eq
+  %r8 = add i64 %r7, %s_loop_trap
+  ret i64 %r8
+}
+)";
+    auto lm = karyo::LiftedModule::from_ir(ir_neg, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(lm, nullptr);
+    llvm::Function* F = lm->module().getFunction("fd_neg_guards");
+    ASSERT_NE(F, nullptr);
+    llvm::DominatorTree DT(*F);
+
+    for (bool use_dt : {false, true}) {
+      karyo::FiniteDomainOptions opts;
+      opts.reject_undef_poison_freeze = false;
+      opts.dt = use_dt ? &DT : nullptr;
+      EXPECT_FALSE(karyo::collect_finite_targets(find_val(*F, "s_frz"), opts).is_proven());
+      EXPECT_FALSE(karyo::collect_finite_targets(find_val(*F, "s_undef"), opts).is_proven());
+      EXPECT_FALSE(karyo::collect_finite_targets(find_val(*F, "s_poison"), opts).is_proven());
+      EXPECT_FALSE(karyo::collect_finite_targets(find_val(*F, "s_uarg_bind"), opts).is_proven());
+      EXPECT_FALSE(karyo::collect_finite_targets(find_val(*F, "s_call_bind"), opts).is_proven());
+      EXPECT_FALSE(karyo::collect_finite_targets(find_val(*F, "s_or_eq"), opts).is_proven());
+      EXPECT_FALSE(karyo::collect_finite_targets(find_val(*F, "s_loop_trap"), opts).is_proven());
+      // Contradictory-AND on non-`noundef` `%uarg` or `@id_undef` must NOT prune `777`!
+      auto uarg_c = karyo::collect_finite_targets(find_val(*F, "s_uarg_contra"), opts);
+      ASSERT_TRUE(uarg_c.is_proven());
+      ASSERT_EQ(uarg_c.values.size(), 2u);
+      EXPECT_EQ(uarg_c.values[0].getZExtValue(), 42u);
+      EXPECT_EQ(uarg_c.values[1].getZExtValue(), 777u);
+      auto call_c = karyo::collect_finite_targets(find_val(*F, "s_call_contra"), opts);
+      ASSERT_TRUE(call_c.is_proven());
+      ASSERT_EQ(call_c.values.size(), 2u);
+      EXPECT_EQ(call_c.values[0].getZExtValue(), 42u);
+      EXPECT_EQ(call_c.values[1].getZExtValue(), 777u);
+    }
+
+    // Also verify end-to-end `prune_covered_switches` refuses to prune the `undef_arg_switch_miscompile`
+    // counterexample (both non-`noundef` arg and `call @id_undef(undef)`).
+    const std::string ir_sw_undef = R"(
+declare i64 @id_undef(i64)
+
+define i64 @undef_arg_switch_miscompile(i64 %x) {
+entry:
+  %c1 = icmp eq i64 %x, 5
+  %c2 = icmp eq i64 %x, 6
+  %c_and = and i1 %c1, %c2
+  %tgt = select i1 %c_and, i64 777, i64 42
+  br i1 %c_and, label %was_true, label %was_false
+was_true:
+  switch i64 %tgt, label %def [
+    i64 42, label %b42
+  ]
+was_false:
+  ret i64 0
+b42:
+  ret i64 1
+def:
+  ret i64 2
+}
+
+define i64 @undef_call_switch_miscompile() {
+entry:
+  %x = call i64 @id_undef(i64 undef)
+  %c1 = icmp eq i64 %x, 5
+  %c2 = icmp eq i64 %x, 6
+  %c_and = and i1 %c1, %c2
+  %tgt = select i1 %c_and, i64 777, i64 42
+  switch i64 %tgt, label %def [
+    i64 42, label %b42
+  ]
+b42:
+  ret i64 1
+def:
+  ret i64 2
+}
+)";
+    auto sw_lm = karyo::LiftedModule::from_ir(ir_sw_undef, karyo::Arch::X86_64, 0x140001000ULL);
+    ASSERT_NE(sw_lm, nullptr);
+    EXPECT_EQ(karyo::passes::prune_covered_switches(sw_lm->module()), 0u) << sw_lm->to_ir_string();
+    std::string err;
+    ASSERT_TRUE(sw_lm->verify(&err)) << err;
+  }
+}

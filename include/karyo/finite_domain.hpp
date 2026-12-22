@@ -121,8 +121,10 @@ bool is_lockstep_safe_block(const llvm::BasicBlock* bb, const llvm::DominatorTre
 /// 1. Optional `undef`/`poison`/`freeze` rejection,
 /// 2. Lockstep boolean-domain cone evaluation (correlated scalar & `<2 x iN>` expressions),
 /// 3. Structural finite-set evaluation (`ConstantInt`, `i1`, `IntToPtr`/`ConstantExpr`,
-///    `SelectInst`, `PHINode`, single-bit-mask `And`, scalar-x-set `BinaryOperator`,
-///    `CastInst`, and constant `addrspace(1)` `OverlayMap` `LoadInst`).
+///    `SelectInst` with bounded `noundef`-guarded condition-implied equality bindings,
+///    `PHINode`, small-popcount-mask `And`, scalar-x-set `BinaryOperator` via checked
+///    `ir_semantics` arithmetic/bitwise/shift/div/rem ops, `CastInst`, and constant
+///    `addrspace(1)` `OverlayMap` `LoadInst`).
 ///
 /// Never returns `DomainCertainty::Proven` if a cycle was assumed or encountered.
 FiniteTargets collect_finite_targets(const llvm::Value* root, const FiniteDomainOptions& opts = {});

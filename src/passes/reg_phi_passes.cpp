@@ -163,6 +163,7 @@ uint32_t cleanup_split_phis(llvm::Module& mod, llvm::FunctionAnalysisManager* fa
 
   auto simplify_paired_lo_hi = [&](llvm::Function& F, llvm::DominatorTree& DT) -> bool {
     for (auto& bb : F) {
+      if (!DT.isReachableFromEntry(&bb)) continue;
       for (auto& I : bb) {
         auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(&I);
         if (!bo || bo->getOpcode() != llvm::Instruction::Or || !bo->getType()->isIntegerTy(64)) {
@@ -300,24 +301,31 @@ uint32_t cleanup_split_phis(llvm::Module& mod, llvm::FunctionAnalysisManager* fa
     };
 
     for (auto& bb : F) {
+      if (!DT.isReachableFromEntry(&bb)) continue;
       for (auto& I : bb) {
         auto* phi = llvm::dyn_cast<llvm::PHINode>(&I);
-        if (!phi || !phi->getType()->isIntegerTy()) continue;
-        unsigned bw = phi->getType()->getIntegerBitWidth();
-        if (bw != 32 && bw != 64) continue;
+        if (!phi || phi->getNumIncomingValues() == 0) continue;
+        llvm::Type* phi_ty = phi->getType();
+        const bool is_int = phi_ty->isIntegerTy();
+        const bool is_ptr = phi_ty->isPointerTy();
+        if (!is_int && !is_ptr) continue;
+        const bool allow_bit_recombine =
+            is_int && (phi_ty->getIntegerBitWidth() == 32 || phi_ty->getIntegerBitWidth() == 64);
 
         llvm::SmallVector<llvm::Value*, 4> cands;
         auto add_cand = [&](llvm::Value* v) {
-          if (!v || v == phi || v->getType() != phi->getType()) return;
+          if (!v || v == phi || v->getType() != phi_ty || llvm::isa<llvm::UndefValue>(v)) return;
           if (std::find(cands.begin(), cands.end(), v) == cands.end()) cands.push_back(v);
         };
         for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
           llvm::Value* inc = phi->getIncomingValue(i);
           if (!llvm::isa<llvm::PHINode>(inc)) add_cand(inc);
-          llvm::Value *a = nullptr, *b = nullptr;
-          if (match_bit_recombine(inc, a, b)) {
-            if (!llvm::isa<llvm::PHINode>(a)) add_cand(a);
-            if (!llvm::isa<llvm::PHINode>(b)) add_cand(b);
+          if (allow_bit_recombine) {
+            llvm::Value *a = nullptr, *b = nullptr;
+            if (match_bit_recombine(inc, a, b)) {
+              if (!llvm::isa<llvm::PHINode>(a)) add_cand(a);
+              if (!llvm::isa<llvm::PHINode>(b)) add_cand(b);
+            }
           }
         }
 
@@ -331,11 +339,13 @@ uint32_t cleanup_split_phis(llvm::Module& mod, llvm::FunctionAnalysisManager* fa
 
           auto is_root = [&](llvm::Value* u) -> bool {
             if (u == V) return true;
-            if (auto* ti = llvm::dyn_cast<llvm::TruncInst>(u)) {
-              if (ti->getOperand(0) == V) return true;
-            }
-            if (auto* ti = llvm::dyn_cast<llvm::TruncInst>(V)) {
-              if (ti->getOperand(0) == u) return true;
+            if (allow_bit_recombine) {
+              if (auto* ti = llvm::dyn_cast<llvm::TruncInst>(u)) {
+                if (ti->getOperand(0) == V) return true;
+              }
+              if (auto* ti = llvm::dyn_cast<llvm::TruncInst>(V)) {
+                if (ti->getOperand(0) == u) return true;
+              }
             }
             return false;
           };
@@ -358,7 +368,7 @@ uint32_t cleanup_split_phis(llvm::Module& mod, llvm::FunctionAnalysisManager* fa
               for (llvm::Value* arm : {sel->getTrueValue(), sel->getFalseValue()}) {
                 if (!is_root(arm) && S.insert(arm).second) q.push_back(arm);
               }
-            } else {
+            } else if (allow_bit_recombine) {
               llvm::Value *a = nullptr, *b = nullptr;
               if (match_bit_recombine(inst, a, b)) {
                 if (!is_root(a) && S.insert(a).second) q.push_back(a);
@@ -367,6 +377,9 @@ uint32_t cleanup_split_phis(llvm::Module& mod, llvm::FunctionAnalysisManager* fa
                 ok = false;
                 break;
               }
+            } else {
+              ok = false;
+              break;
             }
             if (S.size() > kMaxClosedPhiSet) {
               ok = false;
