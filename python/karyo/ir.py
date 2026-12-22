@@ -345,6 +345,20 @@ class LiftedIR:
         """Return a workspace-detached deep copy in an independent LLVMContext."""
         return LiftedIR(self._handle.clone(), project=None, va=0)
 
+    def link(
+        self,
+        other: "LiftedIR",
+        *,
+        internalize: bool = False,
+        always_inline: bool = False,
+    ) -> "LiftedIR":
+        """Link defined functions and globals from `other` into this module in-place."""
+        if not isinstance(other, LiftedIR):
+            raise TypeError(f"link() expects a LiftedIR, got {type(other).__name__}")
+        self._handle.link(other._handle, bool(internalize), bool(always_inline))
+        self._sync_workspace()
+        return self
+
     def apply_pass(self, fn: Callable[[str], str]) -> "LiftedIR":
         """Apply a Python IR transform `(ir_text: str) -> str` in-place and sync workspace."""
         new_ir_text = fn(self.text)

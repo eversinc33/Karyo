@@ -1789,6 +1789,8 @@ NB_MODULE(_karyo_native, m) {
       .def("ir_string", [](const karyo::LiftedModule& mod) { return py_str_lossy(mod.to_ir_string()); })
       .def("bitcode", [](const karyo::LiftedModule& mod) { return to_py_bytes(mod.to_bitcode()); })
       .def("clone", [](const karyo::LiftedModule& m) { return std::shared_ptr<karyo::LiftedModule>(m.clone()); })
+      .def("link", &karyo::LiftedModule::link, nb::arg("other"), nb::arg("internalize") = false,
+           nb::arg("always_inline") = false)
       .def("image_bounds",
            [](const karyo::LiftedModule& mod) { return std::make_pair(mod.image_base(), mod.image_end()); })
       .def("external_call_targets", &karyo::LiftedModule::external_call_targets)

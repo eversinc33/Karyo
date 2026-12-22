@@ -56,7 +56,7 @@ if(TARGET LLVM)
   set(KARYO_LLVM_LIBS LLVM)
 else()
   llvm_map_components_to_libnames(KARYO_LLVM_LIBS
-    Core Passes Support IRReader BitWriter BitReader Target TargetParser
+    Core Passes Support IRReader BitWriter BitReader Linker Target TargetParser
     X86CodeGen X86AsmParser X86Desc X86Info Analysis TransformUtils ScalarOpts
     InstCombine IPO MC
   )

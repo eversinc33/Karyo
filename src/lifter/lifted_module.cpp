@@ -8,19 +8,27 @@
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/DiagnosticHandler.h>
+#include <llvm/IR/DiagnosticInfo.h>
+#include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Linker/Linker.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -266,6 +274,474 @@ std::unique_ptr<LiftedModule> LiftedModule::clone() const {
   return out;
 }
 
+namespace {
+
+std::string format_fn_sig(const llvm::Function& f) {
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << "cc=" << f.getCallingConv() << " ";
+  f.getFunctionType()->print(os);
+  return out;
+}
+
+llvm::StringRef strip_numeric_struct_suffix(llvm::StringRef name) {
+  size_t dot = name.rfind('.');
+  if (dot == llvm::StringRef::npos || dot + 1 >= name.size()) return name;
+  for (size_t i = dot + 1; i < name.size(); ++i) {
+    if (!std::isdigit(static_cast<unsigned char>(name[i]))) return name;
+  }
+  return name.take_front(dot);
+}
+
+bool types_structurally_equal_impl(const llvm::Type* a, const llvm::Type* b,
+                                   std::set<std::pair<const llvm::Type*, const llvm::Type*>>& visited) {
+  if (a == b) return true;
+  if (!a || !b || a->getTypeID() != b->getTypeID()) return false;
+  if (!visited.emplace(a, b).second) return true;
+
+  if (const auto* sa = llvm::dyn_cast<llvm::StructType>(a)) {
+    const auto* sb = llvm::cast<llvm::StructType>(b);
+    if (sa->isPacked() != sb->isPacked() || sa->isOpaque() != sb->isOpaque()) return false;
+    if (sa->isOpaque()) {
+      return sa->hasName() && sb->hasName() &&
+             strip_numeric_struct_suffix(sa->getName()) == strip_numeric_struct_suffix(sb->getName());
+    }
+    if (sa->getNumElements() != sb->getNumElements()) return false;
+    for (unsigned i = 0; i < sa->getNumElements(); ++i) {
+      if (!types_structurally_equal_impl(sa->getElementType(i), sb->getElementType(i), visited)) return false;
+    }
+    return true;
+  }
+  if (const auto* aa = llvm::dyn_cast<llvm::ArrayType>(a)) {
+    const auto* ab = llvm::cast<llvm::ArrayType>(b);
+    return aa->getNumElements() == ab->getNumElements() &&
+           types_structurally_equal_impl(aa->getElementType(), ab->getElementType(), visited);
+  }
+  if (const auto* va = llvm::dyn_cast<llvm::VectorType>(a)) {
+    const auto* vb = llvm::cast<llvm::VectorType>(b);
+    return va->getElementCount() == vb->getElementCount() &&
+           types_structurally_equal_impl(va->getElementType(), vb->getElementType(), visited);
+  }
+  if (const auto* pa = llvm::dyn_cast<llvm::PointerType>(a)) {
+    return pa->getAddressSpace() == llvm::cast<llvm::PointerType>(b)->getAddressSpace();
+  }
+  if (const auto* fa = llvm::dyn_cast<llvm::FunctionType>(a)) {
+    const auto* fb = llvm::cast<llvm::FunctionType>(b);
+    if (fa->isVarArg() != fb->isVarArg() || fa->getNumParams() != fb->getNumParams()) return false;
+    if (!types_structurally_equal_impl(fa->getReturnType(), fb->getReturnType(), visited)) return false;
+    for (unsigned i = 0; i < fa->getNumParams(); ++i) {
+      if (!types_structurally_equal_impl(fa->getParamType(i), fb->getParamType(i), visited)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool types_structurally_equal(const llvm::Type* a, const llvm::Type* b) {
+  std::set<std::pair<const llvm::Type*, const llvm::Type*>> visited;
+  return types_structurally_equal_impl(a, b, visited);
+}
+
+bool abi_attr_sets_match(const llvm::AttributeSet& a, const llvm::AttributeSet& b,
+                         llvm::ArrayRef<llvm::Attribute::AttrKind> kinds) {
+  for (llvm::Attribute::AttrKind k : kinds) {
+    if (a.hasAttribute(k) != b.hasAttribute(k)) return false;
+    if (!a.hasAttribute(k)) continue;
+    llvm::Attribute aa = a.getAttribute(k);
+    llvm::Attribute ba = b.getAttribute(k);
+    if (aa.isTypeAttribute() && ba.isTypeAttribute()) {
+      if (!types_structurally_equal(aa.getValueAsType(), ba.getValueAsType())) return false;
+    } else if (aa != ba) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void validate_fn_compatibility(const llvm::Function& a, const llvm::Function& b) {
+  if (!types_structurally_equal(a.getFunctionType(), b.getFunctionType())) {
+    throw std::runtime_error("LiftedModule::link: signature mismatch for '@" + a.getName().str() +
+                             "': destination has (" + format_fn_sig(a) + "), source has (" + format_fn_sig(b) + ")");
+  }
+  if (a.getCallingConv() != b.getCallingConv()) {
+    throw std::runtime_error("LiftedModule::link: calling convention mismatch for '@" + a.getName().str() +
+                             "': destination has (" + format_fn_sig(a) + "), source has (" + format_fn_sig(b) + ")");
+  }
+  if (a.getAddressSpace() != b.getAddressSpace()) {
+    throw std::runtime_error("LiftedModule::link: program address space mismatch for '@" + a.getName().str() + "'");
+  }
+  constexpr std::array<llvm::Attribute::AttrKind, 11> kAbiParamAttrs = {
+      llvm::Attribute::ByVal, llvm::Attribute::ByRef,     llvm::Attribute::StructRet,  llvm::Attribute::InReg,
+      llvm::Attribute::SExt,  llvm::Attribute::ZExt,      llvm::Attribute::InAlloca,   llvm::Attribute::Preallocated,
+      llvm::Attribute::Nest,  llvm::Attribute::SwiftSelf, llvm::Attribute::SwiftError,
+  };
+  constexpr std::array<llvm::Attribute::AttrKind, 3> kAbiRetAttrs = {
+      llvm::Attribute::SExt,
+      llvm::Attribute::ZExt,
+      llvm::Attribute::InReg,
+  };
+  const llvm::AttributeList a_attrs = a.getAttributes();
+  const llvm::AttributeList b_attrs = b.getAttributes();
+  if (!abi_attr_sets_match(a_attrs.getRetAttrs(), b_attrs.getRetAttrs(), kAbiRetAttrs)) {
+    throw std::runtime_error("LiftedModule::link: ABI return attribute mismatch for '@" + a.getName().str() + "'");
+  }
+  for (unsigned i = 0; i < a.arg_size(); ++i) {
+    if (!abi_attr_sets_match(a_attrs.getParamAttrs(i), b_attrs.getParamAttrs(i), kAbiParamAttrs)) {
+      throw std::runtime_error("LiftedModule::link: ABI parameter attribute mismatch on parameter " +
+                               std::to_string(i) + " of '@" + a.getName().str() + "'");
+    }
+  }
+}
+
+llvm::StringRef normalize_extern_sym_name(llvm::StringRef sym) {
+  if (!sym.empty() && sym.front() == '\x01') return sym.drop_front(1);
+  return sym;
+}
+
+template <typename Fn>
+void for_each_extern_sym(const llvm::Module& mod, Fn&& cb) {
+  if (auto* nmd = mod.getNamedMetadata(intrinsics::kMdExternSyms)) {
+    for (unsigned i = 0; i < nmd->getNumOperands(); ++i) {
+      const llvm::MDNode* node = nmd->getOperand(i);
+      if (!node || node->getNumOperands() < 2) continue;
+      auto* sym_md = llvm::dyn_cast<llvm::MDString>(node->getOperand(0));
+      auto* va_md = llvm::dyn_cast<llvm::ConstantAsMetadata>(node->getOperand(1));
+      if (!sym_md || !va_md) continue;
+      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(va_md->getValue()); ci && ci->getValue().getActiveBits() <= 64) {
+        cb(sym_md->getString(), ci->getZExtValue());
+      }
+    }
+  }
+}
+
+void materialize_local_frame_metadata(llvm::Module& mod) {
+  auto* nmd = mod.getNamedMetadata(intrinsics::kMdLocalFrame);
+  if (!nmd) return;
+  if (nmd->getNumOperands() > 0) {
+    llvm::MDNode* mod_md = nmd->getOperand(0);
+    const unsigned md_kind = mod.getContext().getMDKindID(intrinsics::kMdLocalFrame);
+    for (llvm::Function& f : mod) {
+      if (!f.isDeclaration() && !f.empty() && f.getMetadata(md_kind) == nullptr) {
+        f.setMetadata(md_kind, mod_md);
+      }
+    }
+  }
+  mod.eraseNamedMetadata(nmd);
+}
+
+struct LinkDiagCapture final : llvm::DiagnosticHandler {
+  std::string messages;
+  bool handleDiagnostics(const llvm::DiagnosticInfo& di) override {
+    if (di.getSeverity() == llvm::DS_Error || di.getSeverity() == llvm::DS_Warning) {
+      if (!messages.empty()) messages += "; ";
+      llvm::raw_string_ostream os(messages);
+      llvm::DiagnosticPrinterRawOStream dp(os);
+      di.print(dp);
+    }
+    return true;
+  }
+};
+
+}  // namespace
+
+void LiftedModule::link(const LiftedModule& other, bool internalize, bool always_inline) {
+  if (arch_ != other.arch_) {
+    throw std::invalid_argument(std::string("LiftedModule::link: architecture mismatch (destination is ") +
+                                (arch_ == Arch::X86_64 ? "x86_64" : "x86") + ", source is " +
+                                (other.arch_ == Arch::X86_64 ? "x86_64" : "x86") + ")");
+  }
+  if (!mod_ || !other.mod_) {
+    throw std::runtime_error("LiftedModule::link: cannot link null llvm::Module");
+  }
+
+  // Parse `other` into `*ctx_` first so all type/symbol validation runs before mutating `*mod_`.
+  const auto src_bc = other.to_bitcode();
+  auto parsed = llvm::parseBitcodeFile(
+      llvm::MemoryBufferRef(llvm::StringRef(reinterpret_cast<const char*>(src_bc.data()), src_bc.size()),
+                            other.mod_->getModuleIdentifier()),
+      *ctx_);
+  if (!parsed) {
+    throw std::runtime_error("LiftedModule::link: failed to parse source bitcode: " +
+                             llvm::toString(parsed.takeError()));
+  }
+  std::unique_ptr<llvm::Module> src_mod = std::move(*parsed);
+  stamp_default_windows_target(*src_mod, arch_);
+
+  const llvm::DataLayout& dst_dl = mod_->getDataLayout();
+  const llvm::DataLayout& src_dl = src_mod->getDataLayout();
+  if (dst_dl.getPointerSizeInBits(0) != src_dl.getPointerSizeInBits(0) ||
+      dst_dl.getPointerSizeInBits(kTargetAS) != src_dl.getPointerSizeInBits(kTargetAS)) {
+    throw std::runtime_error("LiftedModule::link: incompatible pointer size in DataLayout");
+  }
+
+  // Pre-link validation: functions, globals, aliases, ifuncs, and `!karyo.extern_syms`.
+  std::unordered_set<std::string> dst_defined_names;
+  for (const llvm::Function& f : *mod_) {
+    if (!f.isDeclaration()) {
+      dst_defined_names.insert(f.getName().str());
+    }
+  }
+
+  std::vector<std::string> src_defined_names;
+  for (const llvm::Function& sf : *src_mod) {
+    const llvm::StringRef name = sf.getName();
+    if (!sf.isDeclaration()) {
+      if (name.empty()) {
+        throw std::runtime_error("LiftedModule::link: source module contains an anonymous defined function");
+      }
+      if (dst_defined_names.contains(name.str())) {
+        throw std::runtime_error("LiftedModule::link: duplicate function definition '@" + name.str() + "'");
+      }
+      src_defined_names.push_back(name.str());
+    }
+    if (!name.empty()) {
+      if (const llvm::GlobalValue* dgv = mod_->getNamedValue(name)) {
+        const auto* df = llvm::dyn_cast<llvm::Function>(dgv);
+        if (!df) {
+          throw std::runtime_error("LiftedModule::link: symbol kind conflict for '@" + name.str() +
+                                   "' (function vs non-function global)");
+        }
+        validate_fn_compatibility(*df, sf);
+        if (!sf.isDeclaration() && sf.hasLocalLinkage()) {
+          throw std::runtime_error("LiftedModule::link: source function '@" + name.str() +
+                                   "' has local linkage and cannot satisfy declaration in destination module");
+        }
+        if (sf.isDeclaration() && !df->isDeclaration() && df->hasLocalLinkage()) {
+          throw std::runtime_error("LiftedModule::link: destination function '@" + name.str() +
+                                   "' has local linkage and cannot satisfy declaration in source module");
+        }
+      }
+    }
+  }
+
+  for (const llvm::GlobalVariable& sg : src_mod->globals()) {
+    const llvm::StringRef name = sg.getName();
+    if (name.empty()) continue;
+    const llvm::GlobalValue* dgv = mod_->getNamedValue(name);
+    if (!dgv) continue;
+    const auto* dg = llvm::dyn_cast<llvm::GlobalVariable>(dgv);
+    if (!dg) {
+      if (!sg.hasLocalLinkage() && !dgv->hasLocalLinkage()) {
+        throw std::runtime_error("LiftedModule::link: symbol kind conflict for '@" + name.str() + "'");
+      }
+      continue;
+    }
+    if (!sg.hasLocalLinkage() && !dg->hasLocalLinkage()) {
+      if (!sg.isDeclaration() && !dg->isDeclaration() && !sg.isWeakForLinker() && !dg->isWeakForLinker()) {
+        throw std::runtime_error("LiftedModule::link: duplicate global variable definition '@" + name.str() + "'");
+      }
+      if (sg.getAddressSpace() != dg->getAddressSpace()) {
+        throw std::runtime_error("LiftedModule::link: address space mismatch for global '@" + name.str() + "'");
+      }
+    }
+  }
+
+  for (const llvm::GlobalAlias& sa : src_mod->aliases()) {
+    const llvm::StringRef name = sa.getName();
+    if (name.empty()) continue;
+    const llvm::GlobalValue* dgv = mod_->getNamedValue(name);
+    if (!dgv) continue;
+    if (!sa.hasLocalLinkage() && !dgv->hasLocalLinkage()) {
+      if (!dgv->isDeclaration() && !sa.isWeakForLinker() && !dgv->isWeakForLinker()) {
+        throw std::runtime_error("LiftedModule::link: duplicate alias/symbol definition '@" + name.str() + "'");
+      }
+      if (sa.getAddressSpace() != dgv->getAddressSpace()) {
+        throw std::runtime_error("LiftedModule::link: address space mismatch for alias '@" + name.str() + "'");
+      }
+      if (const auto* df = llvm::dyn_cast<llvm::Function>(dgv)) {
+        const auto* aliasee_fn = llvm::dyn_cast_or_null<llvm::Function>(sa.getAliaseeObject());
+        if (!aliasee_fn || !types_structurally_equal(df->getValueType(), sa.getValueType())) {
+          throw std::runtime_error("LiftedModule::link: alias '@" + name.str() +
+                                   "' does not target a compatible function for destination declaration");
+        }
+        validate_fn_compatibility(*df, *aliasee_fn);
+      } else if (llvm::isa<llvm::GlobalVariable>(dgv)) {
+        if (llvm::isa_and_nonnull<llvm::Function>(sa.getAliaseeObject())) {
+          throw std::runtime_error("LiftedModule::link: alias '@" + name.str() +
+                                   "' targets a function, conflicting with destination global variable");
+        }
+      }
+    }
+  }
+
+  for (const llvm::GlobalIFunc& si : src_mod->ifuncs()) {
+    const llvm::StringRef name = si.getName();
+    if (name.empty()) continue;
+    const llvm::GlobalValue* dgv = mod_->getNamedValue(name);
+    if (!dgv) continue;
+    if (!si.hasLocalLinkage() && !dgv->hasLocalLinkage()) {
+      if (!dgv->isDeclaration() && !si.isWeakForLinker() && !dgv->isWeakForLinker()) {
+        throw std::runtime_error("LiftedModule::link: duplicate ifunc/symbol definition '@" + name.str() + "'");
+      }
+      if (si.getAddressSpace() != dgv->getAddressSpace()) {
+        throw std::runtime_error("LiftedModule::link: address space mismatch for ifunc '@" + name.str() + "'");
+      }
+      if (const auto* df = llvm::dyn_cast<llvm::Function>(dgv)) {
+        if (!types_structurally_equal(df->getValueType(), si.getValueType())) {
+          throw std::runtime_error("LiftedModule::link: ifunc '@" + name.str() +
+                                   "' type does not match destination function declaration");
+        }
+      } else if (!llvm::isa<llvm::GlobalIFunc>(dgv)) {
+        throw std::runtime_error("LiftedModule::link: symbol kind conflict for ifunc '@" + name.str() + "'");
+      }
+    }
+  }
+
+  // Merge `!karyo.extern_syms` keyed by `\x01`-normalized symbol name so conflicting mangled/unmangled bindings fail.
+  std::map<std::string, std::pair<std::string, VA>> merged_extern_syms;
+  auto collect_extern_syms = [&](const llvm::Module& m) {
+    for_each_extern_sym(m, [&](llvm::StringRef sym, VA va) {
+      const std::string norm = normalize_extern_sym_name(sym).str();
+      auto [it, inserted] = merged_extern_syms.emplace(norm, std::make_pair(sym.str(), va));
+      if (!inserted && it->second.second != va) {
+        throw std::runtime_error("LiftedModule::link: conflicting !karyo.extern_syms VA for '@" + norm + "'");
+      }
+    });
+  };
+  collect_extern_syms(*mod_);
+  collect_extern_syms(*src_mod);
+
+  VA dst_lo = image_base_;
+  VA dst_hi = image_end_;
+  if (dst_hi <= dst_lo) {
+    restore_image_bounds_from_metadata(*mod_, dst_lo, dst_hi);
+  }
+  VA src_lo = other.image_base_;
+  VA src_hi = other.image_end_;
+  if (src_hi <= src_lo) {
+    restore_image_bounds_from_metadata(*src_mod, src_lo, src_hi);
+  }
+  VA merged_lo = 0;
+  VA merged_hi = 0;
+  if (dst_hi > dst_lo && src_hi > src_lo) {
+    merged_lo = std::min(dst_lo, src_lo);
+    merged_hi = std::max(dst_hi, src_hi);
+  } else if (dst_hi > dst_lo) {
+    merged_lo = dst_lo;
+    merged_hi = dst_hi;
+  } else if (src_hi > src_lo) {
+    merged_lo = src_lo;
+    merged_hi = src_hi;
+  }
+
+  // Snapshot destination state before any mutation for strong exception safety.
+  const auto backup_bc = to_bitcode();
+  const std::string saved_func_name = func_name_;
+  const VA saved_image_base = image_base_;
+  const VA saved_image_end = image_end_;
+  auto rollback = [&]() {
+    func_name_ = saved_func_name;
+    image_base_ = saved_image_base;
+    image_end_ = saved_image_end;
+    restore_from_bitcode(backup_bc);
+  };
+
+  // Preserve per-function `!karyo.local_frame` metadata cleanly without module-level collisions.
+  materialize_local_frame_metadata(*mod_);
+  materialize_local_frame_metadata(*src_mod);
+
+  // Clear named metadata that will be re-emitted deduplicated after linking.
+  if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdExternSyms)) mod_->eraseNamedMetadata(nmd);
+  if (auto* nmd = src_mod->getNamedMetadata(intrinsics::kMdExternSyms)) src_mod->eraseNamedMetadata(nmd);
+  if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdImageBounds)) mod_->eraseNamedMetadata(nmd);
+  if (auto* nmd = src_mod->getNamedMetadata(intrinsics::kMdImageBounds)) src_mod->eraseNamedMetadata(nmd);
+
+  // Keep destination's primary entry function uniquely marked when destination already has definitions.
+  if (!dst_defined_names.empty()) {
+    for (llvm::Function& sf : *src_mod) {
+      if (!sf.isDeclaration() && sf.hasFnAttribute(intrinsics::kAttrEntryFunc)) {
+        sf.removeFnAttr(intrinsics::kAttrEntryFunc);
+      }
+    }
+  }
+
+  std::string link_diag;
+  bool link_failed = false;
+  {
+    auto diag_cap = std::make_unique<LinkDiagCapture>();
+    LinkDiagCapture* diag_ptr = diag_cap.get();
+    auto prev_handler = ctx_->getDiagnosticHandler();
+    ctx_->setDiagnosticHandler(std::move(diag_cap));
+    link_failed = llvm::Linker::linkModules(*mod_, std::move(src_mod));
+    link_diag = diag_ptr->messages;
+    ctx_->setDiagnosticHandler(std::move(prev_handler));
+  }
+  if (link_failed) {
+    rollback();
+    throw std::runtime_error("LiftedModule::link: llvm::Linker::linkModules failed" +
+                             (link_diag.empty() ? "" : (": " + link_diag)));
+  }
+
+  // Apply `internalize` and `always_inline` AFTER linking so external declarations in `*mod_`
+  // resolve cleanly against the newly linked definitions rather than getting renamed.
+  for (const std::string& name : src_defined_names) {
+    llvm::Function* fn = mod_->getFunction(name);
+    if (!fn || fn->isDeclaration()) {
+      rollback();
+      throw std::runtime_error("LiftedModule::link: expected linked definition '@" + name + "' was not materialized");
+    }
+    if (internalize) {
+      fn->setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
+      fn->setVisibility(llvm::GlobalValue::DefaultVisibility);
+      fn->setComdat(nullptr);
+      fn->setLinkage(llvm::GlobalValue::InternalLinkage);
+    }
+    if (always_inline) {
+      fn->removeFnAttr(llvm::Attribute::NoInline);
+      fn->removeFnAttr(llvm::Attribute::OptimizeNone);
+      fn->addFnAttr(llvm::Attribute::AlwaysInline);
+    }
+  }
+
+  // If destination had no defined functions before linking, update `func_name_` to the linked entry function.
+  if (dst_defined_names.empty() && !src_defined_names.empty()) {
+    std::string chosen;
+    for (const std::string& name : src_defined_names) {
+      if (const llvm::Function* fn = mod_->getFunction(name);
+          fn && !fn->isDeclaration() && fn->hasFnAttribute(intrinsics::kAttrEntryFunc)) {
+        chosen = name;
+        break;
+      }
+    }
+    if (chosen.empty() && !other.func_name_.empty()) {
+      if (const llvm::Function* fn = mod_->getFunction(other.func_name_); fn && !fn->isDeclaration()) {
+        chosen = other.func_name_;
+      }
+    }
+    func_name_ = chosen.empty() ? src_defined_names.front() : chosen;
+  }
+
+  // Re-emit deduplicated `!karyo.extern_syms` containing only symbols that remain declarations.
+  auto* i64_ty = llvm::Type::getInt64Ty(*ctx_);
+  llvm::NamedMDNode* out_extern_nmd = nullptr;
+  for (const auto& [norm, sym_va] : merged_extern_syms) {
+    const std::string& sym = sym_va.first;
+    const VA va = sym_va.second;
+    const llvm::GlobalValue* gv = mod_->getNamedValue(sym);
+    if (!gv) gv = mod_->getNamedValue(norm);
+    if (!gv) gv = mod_->getNamedValue("\x01" + norm);
+    if (!gv || !gv->isDeclaration()) continue;
+    if (!out_extern_nmd) {
+      out_extern_nmd = mod_->getOrInsertNamedMetadata(intrinsics::kMdExternSyms);
+    }
+    out_extern_nmd->addOperand(llvm::MDNode::get(
+        *ctx_, {llvm::MDString::get(*ctx_, sym), llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, va))}));
+  }
+
+  if (merged_hi > merged_lo) {
+    set_image_bounds(merged_lo, merged_hi);
+  } else {
+    image_base_ = 0;
+    image_end_ = 0;
+  }
+
+  std::string verify_err;
+  if (!verify(&verify_err)) {
+    rollback();
+    throw std::runtime_error("LiftedModule::link: linked module failed verification: " + verify_err);
+  }
+}
+
 std::unique_ptr<LiftedModule> LiftedModule::from_bitcode(const std::vector<uint8_t>& bc, Arch arch, VA entry_va) {
   auto lm = std::make_unique<LiftedModule>(arch, "restored", entry_va);
   auto mem = llvm::MemoryBuffer::getMemBufferCopy(llvm::StringRef(reinterpret_cast<const char*>(bc.data()), bc.size()));
@@ -419,18 +895,7 @@ bool LiftedModule::verify_no_leaked_poison(std::string* error_out) const {
 std::unordered_map<std::string, VA> LiftedModule::extern_symbols() const {
   std::unordered_map<std::string, VA> out;
   if (!mod_) return out;
-  if (auto* nmd = mod_->getNamedMetadata(intrinsics::kMdExternSyms)) {
-    for (unsigned i = 0; i < nmd->getNumOperands(); ++i) {
-      const llvm::MDNode* node = nmd->getOperand(i);
-      if (!node || node->getNumOperands() < 2) continue;
-      auto* sym_md = llvm::dyn_cast<llvm::MDString>(node->getOperand(0));
-      auto* va_md = llvm::dyn_cast<llvm::ConstantAsMetadata>(node->getOperand(1));
-      if (!sym_md || !va_md) continue;
-      if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(va_md->getValue())) {
-        out[sym_md->getString().str()] = ci->getZExtValue();
-      }
-    }
-  }
+  for_each_extern_sym(*mod_, [&](llvm::StringRef sym, VA va) { out[sym.str()] = va; });
   return out;
 }
 

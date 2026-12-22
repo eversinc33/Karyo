@@ -129,6 +129,10 @@ class LiftedModule {
   std::string to_ir_string() const;
   std::vector<uint8_t> to_bitcode() const;
   std::unique_ptr<LiftedModule> clone() const;
+  /// Links defined functions and globals from `other` into this module (strong exception safety).
+  /// When `internalize` is true, newly linked defined functions receive internal linkage; when
+  /// `always_inline` is true, they also receive the `alwaysinline` attribute.
+  void link(const LiftedModule& other, bool internalize = false, bool always_inline = false);
   static std::unique_ptr<LiftedModule> from_bitcode(const std::vector<uint8_t>& bc, Arch arch, VA entry_va = 0);
   static std::unique_ptr<LiftedModule> from_ir(const std::string& ir_text, Arch arch, VA entry_va = 0);
 

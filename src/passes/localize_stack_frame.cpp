@@ -4,9 +4,11 @@
 
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Dominators.h>
@@ -425,50 +427,321 @@ std::optional<llvm::APInt> peel_const_geps_to_alloca(llvm::Value* ptr, llvm::All
   return std::nullopt;
 }
 
+bool is_valid_alloca_align_mask(const llvm::AllocaInst* ai, const llvm::APInt& mask) {
+  if (!ai || !ai->isStaticAlloca()) return false;
+  const llvm::APInt inv = ~mask;
+  return inv.ule(63) && (inv + 1).isPowerOf2() && ai->getAlign().value() >= (inv.getZExtValue() + 1);
+}
+
+struct AllocaOffsetArms {
+  static constexpr size_t kMaxArms = 8;
+  llvm::SmallVector<llvm::ConstantRange, kMaxArms> arms;
+  bool has_unknown = false;
+
+  bool add_range(const llvm::ConstantRange& r) {
+    if (r.isEmptySet()) return false;
+    if (r.isFullSet()) {
+      const bool changed = !has_unknown;
+      has_unknown = true;
+      return changed;
+    }
+    for (const llvm::ConstantRange& existing : arms) {
+      if (existing.contains(r)) return false;
+    }
+    if (arms.size() < kMaxArms) {
+      arms.push_back(r);
+      return true;
+    }
+    llvm::ConstantRange merged = arms.back().unionWith(r);
+    if (merged.isFullSet()) {
+      const bool changed = !has_unknown;
+      has_unknown = true;
+      return changed;
+    }
+    if (merged == arms.back()) return false;
+    arms.back() = merged;
+    return true;
+  }
+
+  bool merge_from(const AllocaOffsetArms& other) {
+    bool changed = false;
+    if (other.has_unknown && !has_unknown) {
+      has_unknown = true;
+      changed = true;
+    }
+    for (const llvm::ConstantRange& r : other.arms) {
+      if (add_range(r)) changed = true;
+    }
+    return changed;
+  }
+};
+
+bool is_offset_range_within_window(const llvm::ConstantRange& r, uint64_t alloc_sz, uint64_t acc_sz,
+                                   bool allow_end_ptr) {
+  if (r.isEmptySet()) return true;
+  if (r.isFullSet()) return true;
+  if (alloc_sz == 0) return true;
+  if (acc_sz > alloc_sz) return false;
+  const uint64_t max_valid = (acc_sz > 0) ? (alloc_sz - acc_sz) : (allow_end_ptr ? alloc_sz : (alloc_sz - 1));
+  const unsigned bw = r.getBitWidth();
+  if (bw == 0 || bw > 64) return false;
+  if (bw < 64 && max_valid >= (uint64_t{1} << bw)) return true;
+  if (bw == 64 && max_valid == UINT64_MAX) return true;
+  if (bw < 64 && max_valid + 1 == (uint64_t{1} << bw)) return true;
+  const llvm::ConstantRange valid_window(llvm::APInt(bw, 0), llvm::APInt(bw, max_valid + 1));
+  return valid_window.contains(r);
+}
+
+bool any_arm_outside_window(const AllocaOffsetArms& arms, uint64_t alloc_sz, uint64_t acc_sz, bool allow_end_ptr) {
+  if (alloc_sz == 0) return false;
+  if (acc_sz > alloc_sz) return true;
+  for (const llvm::ConstantRange& r : arms.arms) {
+    if (!is_offset_range_within_window(r, alloc_sz, acc_sz, allow_end_ptr)) return true;
+  }
+  return false;
+}
+
+std::optional<llvm::ConstantRange> value_range_in_ptr_bits(const llvm::Value* off_v, const llvm::DataLayout& dl,
+                                                           unsigned ptr_bits, bool const_only) {
+  if (!off_v || !off_v->getType()->isIntegerTy() || ptr_bits == 0 || ptr_bits > 64) return std::nullopt;
+  const unsigned bw = off_v->getType()->getIntegerBitWidth();
+  if (bw == 0 || bw > 64) return std::nullopt;
+  if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(off_v)) {
+    return llvm::ConstantRange(ci->getValue().sextOrTrunc(ptr_bits));
+  }
+  if (const_only) return std::nullopt;
+  llvm::ConstantRange r = ir::compute_value_range_native(const_cast<llvm::Value*>(off_v), dl, 6);
+  if (r.isEmptySet()) return std::nullopt;
+  if (bw < ptr_bits) {
+    llvm::ConstantRange ext = r.signExtend(ptr_bits);
+    return ext.isFullSet() ? std::nullopt : std::optional<llvm::ConstantRange>(std::move(ext));
+  }
+  if (bw > ptr_bits) {
+    llvm::ConstantRange tr = r.truncate(ptr_bits);
+    return tr.isFullSet() ? std::nullopt : std::optional<llvm::ConstantRange>(std::move(tr));
+  }
+  return r.isFullSet() ? std::nullopt : std::optional<llvm::ConstantRange>(std::move(r));
+}
+
+std::optional<llvm::ConstantRange> eval_gep_offset_range(const llvm::GEPOperator* gep, const llvm::DataLayout& dl,
+                                                         unsigned ptr_bits, bool const_only) {
+  if (!gep || ptr_bits == 0 || ptr_bits > 64) return std::nullopt;
+  if (auto goff = extract_const_gep_offset(gep, dl, ptr_bits)) {
+    return llvm::ConstantRange(*goff);
+  }
+  if (const_only) return std::nullopt;
+  llvm::ConstantRange total(llvm::APInt(ptr_bits, 0));
+  for (llvm::gep_type_iterator gti = llvm::gep_type_begin(gep), gte = llvm::gep_type_end(gep); gti != gte; ++gti) {
+    llvm::Value* idx = gti.getOperand();
+    if (gti.isStruct()) {
+      const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(idx);
+      llvm::StructType* st = gti.getStructTypeOrNull();
+      if (!ci || !st || ci->getValue().getActiveBits() > 64 || ci->getZExtValue() >= st->getNumElements()) {
+        return std::nullopt;
+      }
+      const uint64_t elem_off = dl.getStructLayout(st)->getElementOffset(static_cast<unsigned>(ci->getZExtValue()));
+      if (ptr_bits < 64 && elem_off >= (uint64_t{1} << ptr_bits)) return std::nullopt;
+      total = total.add(llvm::ConstantRange(llvm::APInt(ptr_bits, elem_off)));
+    } else {
+      llvm::Type* ety = gti.getIndexedType();
+      if (!ety || !ety->isSized()) return std::nullopt;
+      const llvm::TypeSize tsz = dl.getTypeAllocSize(ety);
+      if (tsz.isScalable()) return std::nullopt;
+      const uint64_t elem_sz = tsz.getFixedValue();
+      if (elem_sz == 0) continue;
+      if (ptr_bits < 64 && elem_sz >= (uint64_t{1} << ptr_bits)) return std::nullopt;
+      auto idx_r = value_range_in_ptr_bits(idx, dl, ptr_bits, /*const_only=*/false);
+      if (!idx_r) return std::nullopt;
+      llvm::ConstantRange scaled = idx_r->multiply(llvm::ConstantRange(llvm::APInt(ptr_bits, elem_sz)));
+      if (scaled.isFullSet()) return std::nullopt;
+      total = total.add(scaled);
+    }
+    if (total.isFullSet()) return std::nullopt;
+  }
+  return total;
+}
+
+AllocaOffsetArms eval_alloca_offset_arms_impl(const llvm::Value* v, const llvm::AllocaInst* base_alloca,
+                                              const llvm::DataLayout& dl, unsigned ptr_bits,
+                                              const ir::AllocaProvenancePlan* plan, bool const_only,
+                                              llvm::SmallPtrSetImpl<const llvm::Value*>& active, unsigned depth) {
+  AllocaOffsetArms unknown;
+  unknown.has_unknown = true;
+  if (!v || !base_alloca || depth == 0 || ptr_bits == 0 || ptr_bits > 64) return unknown;
+  if (v == base_alloca) {
+    AllocaOffsetArms res;
+    res.add_range(llvm::ConstantRange(llvm::APInt(ptr_bits, 0)));
+    return res;
+  }
+  if (!active.insert(v).second) return unknown;
+  struct ActivePop {
+    llvm::SmallPtrSetImpl<const llvm::Value*>& set;
+    const llvm::Value* val;
+    ~ActivePop() { set.erase(val); }
+  } guard{active, v};
+
+  auto apply_range_op = [&](const AllocaOffsetArms& base_arms, auto&& fn) -> AllocaOffsetArms {
+    AllocaOffsetArms out;
+    out.has_unknown = base_arms.has_unknown;
+    for (const llvm::ConstantRange& r : base_arms.arms) {
+      out.add_range(fn(r));
+    }
+    return out;
+  };
+
+  if (const auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v)) {
+    if (!ir::is_full_width_ptrtoint(pti, dl)) return unknown;
+    return eval_alloca_offset_arms_impl(pti->getPointerOperand(), base_alloca, dl, ptr_bits, plan, const_only, active,
+                                        depth - 1);
+  }
+  if (!const_only) {
+    if (const auto* itp = llvm::dyn_cast<llvm::IntToPtrInst>(v)) {
+      if (!itp->getOperand(0)->getType()->isIntegerTy(ptr_bits)) return unknown;
+      return eval_alloca_offset_arms_impl(itp->getOperand(0), base_alloca, dl, ptr_bits, plan, const_only, active,
+                                          depth - 1);
+    }
+    if (const auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(v)) {
+      return eval_alloca_offset_arms_impl(asc->getOperand(0), base_alloca, dl, ptr_bits, plan, const_only, active,
+                                          depth - 1);
+    }
+  }
+  if (const auto* bc = llvm::dyn_cast<llvm::BitCastOperator>(v)) {
+    return eval_alloca_offset_arms_impl(bc->getOperand(0), base_alloca, dl, ptr_bits, plan, const_only, active,
+                                        depth - 1);
+  }
+  if (!const_only) {
+    if (const auto* ci = llvm::dyn_cast<llvm::CastInst>(v)) {
+      const auto opc = ci->getOpcode();
+      if ((opc == llvm::Instruction::ZExt || opc == llvm::Instruction::SExt) &&
+          ci->getOperand(0)->getType()->isIntegerTy() &&
+          ci->getOperand(0)->getType()->getIntegerBitWidth() >= ptr_bits) {
+        return eval_alloca_offset_arms_impl(ci->getOperand(0), base_alloca, dl, ptr_bits, plan, const_only, active,
+                                            depth - 1);
+      }
+      return unknown;
+    }
+  }
+  if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(v)) {
+    auto gep_r = eval_gep_offset_range(gep, dl, ptr_bits, const_only);
+    if (!gep_r) return unknown;
+    auto base_arms = eval_alloca_offset_arms_impl(gep->getPointerOperand(), base_alloca, dl, ptr_bits, plan, const_only,
+                                                  active, depth - 1);
+    return apply_range_op(base_arms, [&](const llvm::ConstantRange& r) { return r.add(*gep_r); });
+  }
+  if (const auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+    if (!bo->getType()->isIntegerTy(ptr_bits)) return unknown;
+    const unsigned opc = bo->getOpcode();
+    const llvm::Value* op0 = bo->getOperand(0);
+    const llvm::Value* op1 = bo->getOperand(1);
+    const bool is_add_like =
+        (opc == llvm::Instruction::Add) ||
+        (!const_only && opc == llvm::Instruction::Or &&
+         (llvm::cast<llvm::PossiblyDisjointInst>(bo)->isDisjoint() || llvm::haveNoCommonBitsSet(op0, op1, dl)));
+    if (is_add_like) {
+      auto try_add_sides = [&](const llvm::Value* base_side, const llvm::Value* off_side) -> AllocaOffsetArms {
+        auto off_r = value_range_in_ptr_bits(off_side, dl, ptr_bits, const_only);
+        if (!off_r) return unknown;
+        auto base_arms =
+            eval_alloca_offset_arms_impl(base_side, base_alloca, dl, ptr_bits, plan, const_only, active, depth - 1);
+        return apply_range_op(base_arms, [&](const llvm::ConstantRange& r) { return r.add(*off_r); });
+      };
+      if (plan) {
+        auto it = plan->rhs_is_base.find(bo);
+        if (it != plan->rhs_is_base.end()) {
+          return it->second ? try_add_sides(op1, op0) : try_add_sides(op0, op1);
+        }
+      }
+      if (llvm::isa<llvm::ConstantInt>(op1)) return try_add_sides(op0, op1);
+      if (llvm::isa<llvm::ConstantInt>(op0)) return try_add_sides(op1, op0);
+      auto r0 = try_add_sides(op0, op1);
+      if (!r0.arms.empty()) return r0;
+      return try_add_sides(op1, op0);
+    }
+    if (opc == llvm::Instruction::Sub) {
+      auto off_r = value_range_in_ptr_bits(op1, dl, ptr_bits, const_only);
+      if (!off_r) return unknown;
+      auto base_arms =
+          eval_alloca_offset_arms_impl(op0, base_alloca, dl, ptr_bits, plan, const_only, active, depth - 1);
+      return apply_range_op(base_arms, [&](const llvm::ConstantRange& r) { return r.sub(*off_r); });
+    }
+    if (opc == llvm::Instruction::And) {
+      auto try_align = [&](const llvm::Value* src_op, const llvm::Value* mask_op) -> AllocaOffsetArms {
+        const auto* cm = llvm::dyn_cast<llvm::ConstantInt>(mask_op);
+        if (!cm || !is_valid_alloca_align_mask(base_alloca, cm->getValue())) return unknown;
+        auto sub_arms =
+            eval_alloca_offset_arms_impl(src_op, base_alloca, dl, ptr_bits, plan, const_only, active, depth - 1);
+        const llvm::ConstantRange mask_r(cm->getValue());
+        return apply_range_op(sub_arms, [&](const llvm::ConstantRange& r) { return r.binaryAnd(mask_r); });
+      };
+      if (plan) {
+        auto it = plan->rhs_is_base.find(bo);
+        if (it != plan->rhs_is_base.end()) {
+          return it->second ? try_align(op1, op0) : try_align(op0, op1);
+        }
+      }
+      auto r0 = try_align(op0, op1);
+      if (!r0.arms.empty()) return r0;
+      return try_align(op1, op0);
+    }
+    return unknown;
+  }
+  if (!const_only) {
+    if (const auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+      AllocaOffsetArms out;
+      out.merge_from(eval_alloca_offset_arms_impl(sel->getTrueValue(), base_alloca, dl, ptr_bits, plan, const_only,
+                                                  active, depth - 1));
+      out.merge_from(eval_alloca_offset_arms_impl(sel->getFalseValue(), base_alloca, dl, ptr_bits, plan, const_only,
+                                                  active, depth - 1));
+      return out;
+    }
+    if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+      if (phi->getNumIncomingValues() == 0) return unknown;
+      AllocaOffsetArms out;
+      for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+        out.merge_from(eval_alloca_offset_arms_impl(phi->getIncomingValue(i), base_alloca, dl, ptr_bits, plan,
+                                                    const_only, active, depth - 1));
+      }
+      return out;
+    }
+  }
+  return unknown;
+}
+
 std::optional<llvm::APInt> resolve_const_offset_from_alloca(llvm::Value* v, llvm::AllocaInst* frame_alloca,
                                                             const llvm::DataLayout& dl, unsigned ptr_bits,
                                                             unsigned depth = 8) {
-  if (!v || !frame_alloca || depth == 0 || !v->getType()->isIntegerTy(ptr_bits)) return std::nullopt;
-  if (auto* pti = llvm::dyn_cast<llvm::PtrToIntOperator>(v); ir::is_full_width_ptrtoint(pti, dl)) {
-    return peel_const_geps_to_alloca(pti->getPointerOperand(), frame_alloca, dl, ptr_bits, depth - 1);
-  }
-  if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
-    const unsigned opc = bo->getOpcode();
-    llvm::Value* op0 = bo->getOperand(0);
-    llvm::Value* op1 = bo->getOperand(1);
-    if (opc == llvm::Instruction::Add) {
-      if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1)) {
-        if (auto sub = resolve_const_offset_from_alloca(op0, frame_alloca, dl, ptr_bits, depth - 1)) {
-          return *sub + c1->getValue();
-        }
-      } else if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0)) {
-        if (auto sub = resolve_const_offset_from_alloca(op1, frame_alloca, dl, ptr_bits, depth - 1)) {
-          return *sub + c0->getValue();
-        }
-      }
-    } else if (opc == llvm::Instruction::Sub) {
-      if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1)) {
-        if (auto sub = resolve_const_offset_from_alloca(op0, frame_alloca, dl, ptr_bits, depth - 1)) {
-          return *sub - c1->getValue();
-        }
-      }
-    } else if (opc == llvm::Instruction::And && frame_alloca->isStaticAlloca()) {
-      auto try_align = [&](llvm::Value* src_op, llvm::Value* mask_op) -> std::optional<llvm::APInt> {
-        auto* cm = llvm::dyn_cast<llvm::ConstantInt>(mask_op);
-        if (!cm) return std::nullopt;
-        const llvm::APInt inv = ~cm->getValue();
-        if (inv.ule(63) && (inv + 1).isPowerOf2() && frame_alloca->getAlign().value() >= (inv.getZExtValue() + 1)) {
-          if (auto sub = resolve_const_offset_from_alloca(src_op, frame_alloca, dl, ptr_bits, depth - 1)) {
-            return *sub & cm->getValue();
-          }
-        }
-        return std::nullopt;
-      };
-      if (auto r = try_align(op0, op1)) return r;
-      if (auto r = try_align(op1, op0)) return r;
-    }
+  if (!v || !frame_alloca || !v->getType()->isIntegerTy(ptr_bits)) return std::nullopt;
+  llvm::SmallPtrSet<const llvm::Value*, 16> active;
+  auto res =
+      eval_alloca_offset_arms_impl(v, frame_alloca, dl, ptr_bits, /*plan=*/nullptr, /*const_only=*/true, active, depth);
+  if (res.has_unknown || res.arms.size() != 1) return std::nullopt;
+  if (const llvm::APInt* single = res.arms[0].getSingleElement()) {
+    return *single;
   }
   return std::nullopt;
+}
+
+bool alloca_has_provenance_escape(const llvm::AllocaInst* ai, const llvm::DataLayout& dl) {
+  if (!ai) return false;
+  constexpr size_t kMaxVisited = 256;
+  llvm::SmallPtrSet<const llvm::Value*, 32> seen;
+  llvm::SmallVector<const llvm::Value*, 16> work{ai};
+  seen.insert(ai);
+  while (!work.empty()) {
+    const llvm::Value* cur = work.pop_back_val();
+    for (const llvm::User* u : cur->users()) {
+      if (ir::is_full_width_ptrtoint(u, dl) || llvm::isa<llvm::AddrSpaceCastOperator>(u)) {
+        return true;
+      }
+      if (llvm::isa<llvm::GEPOperator>(u) || llvm::isa<llvm::BitCastOperator>(u) || llvm::isa<llvm::SelectInst>(u) ||
+          llvm::isa<llvm::PHINode>(u) || llvm::isa<llvm::FreezeInst>(u)) {
+        if (seen.size() < kMaxVisited && seen.insert(u).second) {
+          work.push_back(u);
+        }
+      }
+    }
+  }
+  return false;
 }
 
 bool is_strictly_bool01(llvm::Value* v, const llvm::Instruction* use_inst, const llvm::DominatorTree& dt,
@@ -1044,13 +1317,11 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
   }
 
   size_t defined_fn_count = 0;
-  bool any_fn_meta = false;
   for (const llvm::Function& F : mod) {
     if (F.isDeclaration() || F.empty()) continue;
     ++defined_fn_count;
-    if (F.getMetadata(md_kind) != nullptr) any_fn_meta = true;
   }
-  if (defined_fn_count == 0 || (!mod_meta && !any_fn_meta)) return 0;
+  if (defined_fn_count == 0) return 0;
 
   const uint32_t ptr_bits = arch_ptr_size(arch) * 8;
   auto* iptr_ty = llvm::Type::getIntNTy(ctx, ptr_bits);
@@ -1076,375 +1347,438 @@ uint32_t localize_stack_frame(llvm::Module& mod, Arch arch) {
 
     LocalFrameMeta init_meta;
     bool had_fn_md = false;
+    bool has_meta = false;
     if (const llvm::MDNode* fn_md = fn->getMetadata(md_kind); fn_md && parse_meta(fn_md, init_meta)) {
       had_fn_md = true;
+      has_meta = true;
     } else if (mod_meta) {
       init_meta = *mod_meta;
-    } else {
-      continue;
+      has_meta = true;
     }
-
-    const VA stack_base = init_meta.stack_base;
-    const VA stack_top = init_meta.stack_top;
-    VA fn_frame_lo = init_meta.frame_lo;
-    VA fn_frame_hi = init_meta.frame_hi;
-    std::string fn_alloca_name = init_meta.alloca_name;
-    bool fn_md_updated = false;
-
-    auto mark_md_updated = [&]() { fn_md_updated = true; };
-
-    std::set<VA> live_stack_vas;
-    VA max_end_va = 0;
-    auto record_va_access = [&](VA va, uint64_t acc_sz) {
-      live_stack_vas.insert(va);
-      uint64_t end_va = (UINT64_MAX - va < acc_sz) ? UINT64_MAX : (va + acc_sz);
-      if (end_va > max_end_va) max_end_va = end_va;
-    };
-
-    for (auto& BB : *fn) {
-      for (auto& I : BB) {
-        if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-          if (auto v = ir::extract_const_inttoptr_va(ld->getPointerOperand(), arch);
-              v && *v >= stack_base && *v < stack_top) {
-            record_va_access(*v, dl.getTypeStoreSize(ld->getType()));
-          }
-        } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-          if (auto v = ir::extract_const_inttoptr_va(st->getPointerOperand(), arch);
-              v && *v >= stack_base && *v < stack_top) {
-            record_va_access(*v, dl.getTypeStoreSize(st->getValueOperand()->getType()));
-          }
-        } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(&I)) {
-          if (auto v = ir::extract_const_inttoptr_va(msi->getRawDest(), arch);
-              v && *v >= stack_base && *v < stack_top) {
-            uint64_t len = 1;
-            if (auto* clen = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
-                clen && clen->getValue().getActiveBits() <= 64 && clen->getZExtValue() <= 65536) {
-              len = std::max<uint64_t>(1, clen->getZExtValue());
-            }
-            record_va_access(*v, len);
-          }
-        }
-
-        auto* sw_inst = llvm::dyn_cast<llvm::SwitchInst>(&I);
-        auto* intr_inst = llvm::dyn_cast<llvm::IntrinsicInst>(&I);
-        for (unsigned oi = 0; oi < I.getNumOperands(); ++oi) {
-          if (sw_inst && oi >= 2) continue;
-          if (intr_inst && oi < intr_inst->arg_size() && intr_inst->paramHasAttr(oi, llvm::Attribute::ImmArg)) {
-            continue;
-          }
-          llvm::Value* opv = I.getOperand(oi);
-          if (auto v = ir::extract_const_inttoptr_va(opv, arch)) {
-            if (*v >= stack_base && *v < stack_top) {
-              record_va_access(*v, 1);
-            }
-          }
-        }
-      }
-    }
-
-    auto find_entry_alloca = [&](llvm::StringRef nm) -> llvm::AllocaInst* {
-      if (nm.empty()) return nullptr;
-      for (auto& I : fn->getEntryBlock()) {
-        if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I); ai && ai->getName() == nm) {
-          return ai;
-        }
-      }
-      return nullptr;
-    };
-
-    auto make_prov_opts = [&](llvm::AllocaInst* ai) -> ir::AllocaProvenanceOptions {
-      ir::AllocaProvenanceOptions prov_opts;
-      const uint64_t alloc_sz = get_alloca_byte_size(ai, dl);
-      const uint64_t frame_span = (fn_frame_hi > fn_frame_lo) ? (fn_frame_hi - fn_frame_lo) : 0;
-      const uint64_t stack_span = (stack_top > stack_base) ? (stack_top - stack_base) : 0;
-      constexpr uint64_t kMaxBoundedOffsetCap = uint64_t{1} << 24;
-      prov_opts.max_bounded_offset = std::min(std::max({alloc_sz, frame_span, stack_span}), kMaxBoundedOffsetCap);
-      if (fn_frame_hi > fn_frame_lo && stack_top >= fn_frame_lo) {
-        const uint64_t caller_off = stack_top - fn_frame_lo;
-        if (caller_off <= static_cast<uint64_t>(INT64_MAX)) {
-          prov_opts.caller_frame_min_offset = static_cast<int64_t>(caller_off);
-        }
-      }
-      return prov_opts;
-    };
 
     llvm::AllocaInst* frame_alloca = nullptr;
-    if (!fn_alloca_name.empty()) {
-      frame_alloca = find_entry_alloca(fn_alloca_name);
-    }
-    if (!frame_alloca && live_stack_vas.empty()) {
-      if (fn_alloca_name.empty()) {
-        llvm::AllocaInst* live_stk = find_entry_alloca("karyo_cstack_frame");
-        if (!live_stk) live_stk = find_entry_alloca("karyo_cstack");
-        if (live_stk) {
-          frame_alloca = live_stk;
-        }
-      }
-      if (!frame_alloca) continue;
-    }
+    if (has_meta) {
+      do {
+        const VA stack_base = init_meta.stack_base;
+        const VA stack_top = init_meta.stack_top;
+        VA fn_frame_lo = init_meta.frame_lo;
+        VA fn_frame_hi = init_meta.frame_hi;
+        std::string fn_alloca_name = init_meta.alloca_name;
+        bool fn_md_updated = false;
 
-    if (!frame_alloca) {
-      // Reuse a live stack arena alloca whenever one exists so stack accesses are never split
-      // across two distinct allocas (if surviving stack VAs lie outside [fn_frame_lo, fn_frame_hi),
-      // the grow block below expands the reused alloca cleanly in place).
-      if (fn_alloca_name.empty() && fn_frame_hi > fn_frame_lo) {
-        llvm::AllocaInst* live_stk = find_entry_alloca("karyo_cstack_frame");
-        if (!live_stk) live_stk = find_entry_alloca("karyo_cstack");
-        if (!live_stk) live_stk = find_entry_alloca("stack");
-        if (live_stk) {
-          frame_alloca = live_stk;
+        auto mark_md_updated = [&]() { fn_md_updated = true; };
+
+        std::set<VA> live_stack_vas;
+        VA max_end_va = 0;
+        auto record_va_access = [&](VA va, uint64_t acc_sz) {
+          live_stack_vas.insert(va);
+          uint64_t end_va = (UINT64_MAX - va < acc_sz) ? UINT64_MAX : (va + acc_sz);
+          if (end_va > max_end_va) max_end_va = end_va;
+        };
+
+        for (auto& BB : *fn) {
+          for (auto& I : BB) {
+            if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+              if (auto v = ir::extract_const_inttoptr_va(ld->getPointerOperand(), arch);
+                  v && *v >= stack_base && *v < stack_top) {
+                record_va_access(*v, dl.getTypeStoreSize(ld->getType()));
+              }
+            } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+              if (auto v = ir::extract_const_inttoptr_va(st->getPointerOperand(), arch);
+                  v && *v >= stack_base && *v < stack_top) {
+                record_va_access(*v, dl.getTypeStoreSize(st->getValueOperand()->getType()));
+              }
+            } else if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(&I)) {
+              if (auto v = ir::extract_const_inttoptr_va(msi->getRawDest(), arch);
+                  v && *v >= stack_base && *v < stack_top) {
+                uint64_t len = 1;
+                if (auto* clen = llvm::dyn_cast<llvm::ConstantInt>(msi->getLength());
+                    clen && clen->getValue().getActiveBits() <= 64 && clen->getZExtValue() <= 65536) {
+                  len = std::max<uint64_t>(1, clen->getZExtValue());
+                }
+                record_va_access(*v, len);
+              }
+            }
+
+            auto* sw_inst = llvm::dyn_cast<llvm::SwitchInst>(&I);
+            auto* intr_inst = llvm::dyn_cast<llvm::IntrinsicInst>(&I);
+            for (unsigned oi = 0; oi < I.getNumOperands(); ++oi) {
+              if (sw_inst && oi >= 2) continue;
+              if (intr_inst && oi < intr_inst->arg_size() && intr_inst->paramHasAttr(oi, llvm::Attribute::ImmArg)) {
+                continue;
+              }
+              llvm::Value* opv = I.getOperand(oi);
+              if (auto v = ir::extract_const_inttoptr_va(opv, arch)) {
+                if (*v >= stack_base && *v < stack_top) {
+                  record_va_access(*v, 1);
+                }
+              }
+            }
+          }
+        }
+
+        auto find_entry_alloca = [&](llvm::StringRef nm) -> llvm::AllocaInst* {
+          if (nm.empty()) return nullptr;
+          for (auto& I : fn->getEntryBlock()) {
+            if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I); ai && ai->getName() == nm) {
+              return ai;
+            }
+          }
+          return nullptr;
+        };
+
+        auto make_prov_opts = [&](llvm::AllocaInst* ai) -> ir::AllocaProvenanceOptions {
+          ir::AllocaProvenanceOptions prov_opts;
+          const uint64_t alloc_sz = get_alloca_byte_size(ai, dl);
+          const uint64_t frame_span = (fn_frame_hi > fn_frame_lo) ? (fn_frame_hi - fn_frame_lo) : 0;
+          const uint64_t stack_span = (stack_top > stack_base) ? (stack_top - stack_base) : 0;
+          constexpr uint64_t kMaxBoundedOffsetCap = uint64_t{1} << 24;
+          prov_opts.max_bounded_offset = std::min(std::max({alloc_sz, frame_span, stack_span}), kMaxBoundedOffsetCap);
+          if (fn_frame_hi > fn_frame_lo && stack_top >= fn_frame_lo) {
+            const uint64_t caller_off = stack_top - fn_frame_lo;
+            if (caller_off <= static_cast<uint64_t>(INT64_MAX)) {
+              prov_opts.caller_frame_min_offset = static_cast<int64_t>(caller_off);
+            }
+          }
+          return prov_opts;
+        };
+
+        if (!fn_alloca_name.empty()) {
+          frame_alloca = find_entry_alloca(fn_alloca_name);
+        }
+        if (!frame_alloca && live_stack_vas.empty()) {
+          if (fn_alloca_name.empty()) {
+            llvm::AllocaInst* live_stk = find_entry_alloca("karyo_cstack_frame");
+            if (!live_stk) live_stk = find_entry_alloca("karyo_cstack");
+            if (live_stk) {
+              frame_alloca = live_stk;
+            }
+          }
+          if (!frame_alloca) break;
+        }
+
+        if (!frame_alloca) {
+          // Reuse a live stack arena alloca whenever one exists so stack accesses are never split
+          // across two distinct allocas (if surviving stack VAs lie outside [fn_frame_lo, fn_frame_hi),
+          // the grow block below expands the reused alloca cleanly in place).
+          if (fn_alloca_name.empty() && fn_frame_hi > fn_frame_lo) {
+            llvm::AllocaInst* live_stk = find_entry_alloca("karyo_cstack_frame");
+            if (!live_stk) live_stk = find_entry_alloca("karyo_cstack");
+            if (!live_stk) live_stk = find_entry_alloca("stack");
+            if (live_stk) {
+              frame_alloca = live_stk;
+              fn_alloca_name = frame_alloca->getName().str();
+              mark_md_updated();
+            }
+          }
+          if (!frame_alloca) {
+            llvm::IRBuilder<> eb(&fn->getEntryBlock(), fn->getEntryBlock().getFirstInsertionPt());
+            fn_frame_lo = (*live_stack_vas.begin()) & ~0xFULL;
+            VA min_hi = (std::max<VA>(*live_stack_vas.rbegin() + 64ULL, max_end_va) + 0xFULL) & ~0xFULL;
+            fn_frame_hi = std::max<VA>(stack_top, min_hi);
+            auto* frame_ty = llvm::ArrayType::get(i8_ty, fn_frame_hi - fn_frame_lo);
+            frame_alloca = eb.CreateAlloca(frame_ty, nullptr, "karyo_local_frame");
+            frame_alloca->setAlignment(llvm::Align(16));
+            fn_alloca_name = frame_alloca->getName().str();
+            mark_md_updated();
+            ++changes;
+          }
+        }
+        const uint64_t existing_alloc_bytes = get_alloca_byte_size(frame_alloca, dl);
+        const uint64_t expected_frame_bytes = (fn_frame_hi > fn_frame_lo) ? (fn_frame_hi - fn_frame_lo) : 0;
+        const bool need_va_grow =
+            !live_stack_vas.empty() &&
+            (fn_frame_hi <= fn_frame_lo || *live_stack_vas.begin() < fn_frame_lo || max_end_va > fn_frame_hi);
+        const bool under_sized_alloca = expected_frame_bytes > 0 && existing_alloc_bytes < expected_frame_bytes;
+        if ((!live_stack_vas.empty() || under_sized_alloca) && !frame_alloca->isStaticAlloca()) {
+          break;
+        }
+        if (need_va_grow || under_sized_alloca) {
+          // Grow an existing local frame alloca cleanly if post-optimization unfolded a wider stack offset
+          // or the existing allocation is smaller than the tracked frame span.
+          VA new_lo = fn_frame_lo;
+          VA new_hi = std::max<VA>(fn_frame_hi, stack_top);
+          if (!live_stack_vas.empty()) {
+            const VA live_lo = (*live_stack_vas.begin()) & ~0xFULL;
+            const VA min_hi = (std::max<VA>(*live_stack_vas.rbegin() + 64ULL, max_end_va) + 0xFULL) & ~0xFULL;
+            new_lo = (fn_frame_hi > fn_frame_lo) ? std::min<VA>(fn_frame_lo, live_lo) : live_lo;
+            new_hi = std::max<VA>({new_hi, min_hi});
+          }
+          if (new_hi <= new_lo) break;
+          bool had_zero_memset = false;
+          std::vector<llvm::Instruction*> dead_lifetimes;
+          for (llvm::User* u : frame_alloca->users()) {
+            if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(u)) {
+              if (auto* vc = llvm::dyn_cast<llvm::ConstantInt>(msi->getValue()); vc && vc->isZero()) {
+                had_zero_memset = true;
+              }
+            } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(u)) {
+              auto id = ii->getIntrinsicID();
+              if (id == llvm::Intrinsic::lifetime_start || id == llvm::Intrinsic::lifetime_end) {
+                dead_lifetimes.push_back(ii);
+              }
+            }
+          }
+          for (llvm::Instruction* dl_inst : dead_lifetimes) {
+            dl_inst->eraseFromParent();
+          }
+          llvm::IRBuilder<> eb(frame_alloca);
+          auto* new_alloca =
+              eb.CreateAlloca(llvm::ArrayType::get(i8_ty, new_hi - new_lo), nullptr, "karyo_local_frame");
+          new_alloca->setAlignment(llvm::Align(16));
+
+          // Place shifted GEP and zero-initialization after all entry static allocas so static allocas stay grouped.
+          llvm::BasicBlock& entry_bb = fn->getEntryBlock();
+          auto first_non_static = entry_bb.begin();
+          while (first_non_static != entry_bb.end()) {
+            if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&*first_non_static); ai && ai->isStaticAlloca()) {
+              ++first_non_static;
+            } else {
+              break;
+            }
+          }
+          llvm::Instruction* post_alloca_pt =
+              (first_non_static != entry_bb.end()) ? &*first_non_static : entry_bb.getTerminator();
+          llvm::IRBuilder<> sb(post_alloca_pt);
+          const bool had_prior_span = fn_frame_hi > fn_frame_lo;
+          llvm::Value* shifted =
+              (had_prior_span && new_lo < fn_frame_lo)
+                  ? sb.CreateInBoundsGEP(i8_ty, new_alloca, llvm::ConstantInt::get(i64_ty, fn_frame_lo - new_lo))
+                  : static_cast<llvm::Value*>(new_alloca);
+          frame_alloca->replaceAllUsesWith(shifted);
+          if (had_zero_memset) {
+            llvm::IRBuilder<> zb(post_alloca_pt);
+            if (had_prior_span && new_lo < fn_frame_lo) {
+              zb.CreateMemSet(new_alloca, llvm::ConstantInt::get(i8_ty, 0), fn_frame_lo - new_lo, llvm::Align(16));
+            }
+            const VA old_alloc_hi =
+                (UINT64_MAX - fn_frame_lo < existing_alloc_bytes) ? UINT64_MAX : (fn_frame_lo + existing_alloc_bytes);
+            const VA old_hi_covered = had_prior_span ? std::min<VA>(fn_frame_hi, old_alloc_hi) : new_lo;
+            if (new_hi > old_hi_covered) {
+              llvm::Value* upper_ptr =
+                  (old_hi_covered > new_lo)
+                      ? zb.CreateInBoundsGEP(i8_ty, new_alloca, llvm::ConstantInt::get(i64_ty, old_hi_covered - new_lo))
+                      : static_cast<llvm::Value*>(new_alloca);
+              zb.CreateMemSet(upper_ptr, llvm::ConstantInt::get(i8_ty, 0), new_hi - old_hi_covered, llvm::Align(1));
+            }
+          }
+          new_alloca->takeName(frame_alloca);
+          frame_alloca->eraseFromParent();
+          frame_alloca = new_alloca;
+          fn_frame_lo = new_lo;
+          fn_frame_hi = new_hi;
           fn_alloca_name = frame_alloca->getName().str();
           mark_md_updated();
+          ++changes;
         }
-      }
-      if (!frame_alloca) {
-        llvm::IRBuilder<> eb(&fn->getEntryBlock(), fn->getEntryBlock().getFirstInsertionPt());
-        fn_frame_lo = (*live_stack_vas.begin()) & ~0xFULL;
-        VA min_hi = (std::max<VA>(*live_stack_vas.rbegin() + 64ULL, max_end_va) + 0xFULL) & ~0xFULL;
-        fn_frame_hi = std::max<VA>(stack_top, min_hi);
-        auto* frame_ty = llvm::ArrayType::get(i8_ty, fn_frame_hi - fn_frame_lo);
-        frame_alloca = eb.CreateAlloca(frame_ty, nullptr, "karyo_local_frame");
-        frame_alloca->setAlignment(llvm::Align(16));
-        fn_alloca_name = frame_alloca->getName().str();
-        mark_md_updated();
-        ++changes;
-      }
-    }
-    const uint64_t existing_alloc_bytes = get_alloca_byte_size(frame_alloca, dl);
-    const uint64_t expected_frame_bytes = (fn_frame_hi > fn_frame_lo) ? (fn_frame_hi - fn_frame_lo) : 0;
-    const bool need_va_grow =
-        !live_stack_vas.empty() &&
-        (fn_frame_hi <= fn_frame_lo || *live_stack_vas.begin() < fn_frame_lo || max_end_va > fn_frame_hi);
-    const bool under_sized_alloca = expected_frame_bytes > 0 && existing_alloc_bytes < expected_frame_bytes;
-    if ((!live_stack_vas.empty() || under_sized_alloca) && !frame_alloca->isStaticAlloca()) {
-      continue;
-    }
-    if (need_va_grow || under_sized_alloca) {
-      // Grow an existing local frame alloca cleanly if post-optimization unfolded a wider stack offset
-      // or the existing allocation is smaller than the tracked frame span.
-      VA new_lo = fn_frame_lo;
-      VA new_hi = std::max<VA>(fn_frame_hi, stack_top);
-      if (!live_stack_vas.empty()) {
-        const VA live_lo = (*live_stack_vas.begin()) & ~0xFULL;
-        const VA min_hi = (std::max<VA>(*live_stack_vas.rbegin() + 64ULL, max_end_va) + 0xFULL) & ~0xFULL;
-        new_lo = (fn_frame_hi > fn_frame_lo) ? std::min<VA>(fn_frame_lo, live_lo) : live_lo;
-        new_hi = std::max<VA>({new_hi, min_hi});
-      }
-      if (new_hi <= new_lo) continue;
-      bool had_zero_memset = false;
-      std::vector<llvm::Instruction*> dead_lifetimes;
-      for (llvm::User* u : frame_alloca->users()) {
-        if (auto* msi = llvm::dyn_cast<llvm::MemSetInst>(u)) {
-          if (auto* vc = llvm::dyn_cast<llvm::ConstantInt>(msi->getValue()); vc && vc->isZero()) {
-            had_zero_memset = true;
-          }
-        } else if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(u)) {
-          auto id = ii->getIntrinsicID();
-          if (id == llvm::Intrinsic::lifetime_start || id == llvm::Intrinsic::lifetime_end) {
-            dead_lifetimes.push_back(ii);
-          }
-        }
-      }
-      for (llvm::Instruction* dl_inst : dead_lifetimes) {
-        dl_inst->eraseFromParent();
-      }
-      llvm::IRBuilder<> eb(frame_alloca);
-      auto* new_alloca = eb.CreateAlloca(llvm::ArrayType::get(i8_ty, new_hi - new_lo), nullptr, "karyo_local_frame");
-      new_alloca->setAlignment(llvm::Align(16));
 
-      // Place shifted GEP and zero-initialization after all entry static allocas so static allocas stay grouped.
-      llvm::BasicBlock& entry_bb = fn->getEntryBlock();
-      auto first_non_static = entry_bb.begin();
-      while (first_non_static != entry_bb.end()) {
+        llvm::BasicBlock& entry = fn->getEntryBlock();
+        auto first_non_alloca_it = entry.begin();
+        bool seen_frame_alloca = false;
+        while (first_non_alloca_it != entry.end()) {
+          if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&*first_non_alloca_it); ai && ai->isStaticAlloca()) {
+            if (ai == frame_alloca) seen_frame_alloca = true;
+            ++first_non_alloca_it;
+          } else {
+            break;
+          }
+        }
+        llvm::Instruction* anchor_pt =
+            (first_non_alloca_it != entry.end()) ? &*first_non_alloca_it : entry.getTerminator();
+        if (frame_alloca->isStaticAlloca() && !seen_frame_alloca) {
+          frame_alloca->moveBefore(anchor_pt);
+        } else if (!frame_alloca->isStaticAlloca()) {
+          anchor_pt = frame_alloca->getNextNode();
+        }
+        if (frame_alloca->isStaticAlloca() && frame_alloca->getAlign() < llvm::Align(16)) {
+          frame_alloca->setAlignment(llvm::Align(16));
+          ++changes;
+        }
+
+        llvm::Instruction* frame_base_inst = nullptr;
+        for (llvm::User* u : frame_alloca->users()) {
+          if (auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(u);
+              pti && pti->getParent() == &entry && pti->getType() == iptr_ty) {
+            frame_base_inst = pti;
+            break;
+          }
+        }
+        if (frame_base_inst && frame_base_inst != anchor_pt) {
+          frame_base_inst->moveBefore(anchor_pt);
+        }
+
+        std::unordered_set<llvm::Instruction*> generated_frame_insts;
+        if (frame_base_inst) generated_frame_insts.insert(frame_base_inst);
+
+        auto get_frame_base_int = [&]() -> llvm::Value* {
+          if (frame_base_inst) return frame_base_inst;
+          llvm::IRBuilder<> eb(anchor_pt);
+          frame_base_inst = llvm::cast<llvm::Instruction>(eb.CreatePtrToInt(frame_alloca, iptr_ty, "local_frame_base"));
+          generated_frame_insts.insert(frame_base_inst);
+          return frame_base_inst;
+        };
+
+        std::unordered_map<VA, llvm::Value*> stk_int_vals;
+        auto get_stk_int = [&](VA sva) -> llvm::Value* {
+          if (auto it = stk_int_vals.find(sva); it != stk_int_vals.end()) return it->second;
+          llvm::Value* base_v = get_frame_base_int();
+          llvm::IRBuilder<> eb(llvm::cast<llvm::Instruction>(base_v)->getNextNode());
+          llvm::Value* val =
+              (sva == fn_frame_lo) ? base_v : eb.CreateAdd(base_v, llvm::ConstantInt::get(iptr_ty, sva - fn_frame_lo));
+          if (auto* inst = llvm::dyn_cast<llvm::Instruction>(val)) generated_frame_insts.insert(inst);
+          stk_int_vals[sva] = val;
+          return val;
+        };
+
+        auto rewrite_operand_if_stack_va = [&](llvm::Instruction& I, unsigned oi) {
+          llvm::Value* opv = I.getOperand(oi);
+          if (auto v = ir::extract_const_inttoptr_va(opv, arch); v && live_stack_vas.contains(*v)) {
+            if (opv->getType() == ptr0_ty) {
+              llvm::IRBuilder<> gb(anchor_pt);
+              llvm::Value* gep =
+                  gb.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, *v - fn_frame_lo));
+              if (auto* inst = llvm::dyn_cast<llvm::Instruction>(gep)) generated_frame_insts.insert(inst);
+              I.setOperand(oi, gep);
+            } else {
+              llvm::Value* sv = get_stk_int(*v);
+              llvm::IRBuilder<> ib(llvm::cast<llvm::Instruction>(sv)->getNextNode());
+              llvm::Value* ptr_v = ib.CreateIntToPtr(sv, opv->getType());
+              if (auto* inst = llvm::dyn_cast<llvm::Instruction>(ptr_v)) generated_frame_insts.insert(inst);
+              I.setOperand(oi, ptr_v);
+            }
+            ++changes;
+          }
+        };
+
+        if (!live_stack_vas.empty()) {
+          std::vector<llvm::Instruction*> to_erase;
+          for (auto& BB : *fn) {
+            for (auto& I : BB) {
+              if (generated_frame_insts.contains(&I)) continue;
+              // Rewrite direct ConstantExpr::IntToPtr loads/stores (in either addrspace(0) or addrspace(1))
+              // into `addrspace(0)` GEPs on `frame_alloca`, rewriting any stored stack VA constant first.
+              llvm::Value* mem_ptr = nullptr;
+              if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+                mem_ptr = ld->getPointerOperand();
+              } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+                mem_ptr = st->getPointerOperand();
+              }
+              if (mem_ptr) {
+                if (auto v = ir::extract_const_inttoptr_va(mem_ptr, arch); v && live_stack_vas.contains(*v)) {
+                  if (llvm::isa<llvm::StoreInst>(&I)) {
+                    rewrite_operand_if_stack_va(I, 0);
+                  }
+                  llvm::IRBuilder<> B(&I);
+                  llvm::Value* gep =
+                      B.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, *v - fn_frame_lo));
+                  if (clone_mem_inst_with_ptr(&I, gep, B)) {
+                    to_erase.push_back(&I);
+                    ++changes;
+                    continue;
+                  }
+                }
+              }
+
+              auto* sw_inst = llvm::dyn_cast<llvm::SwitchInst>(&I);
+              auto* intr_inst = llvm::dyn_cast<llvm::IntrinsicInst>(&I);
+              for (unsigned oi = 0; oi < I.getNumOperands(); ++oi) {
+                if (sw_inst && oi >= 2) continue;
+                if (intr_inst && oi < intr_inst->arg_size() && intr_inst->paramHasAttr(oi, llvm::Attribute::ImmArg)) {
+                  continue;
+                }
+                rewrite_operand_if_stack_va(I, oi);
+              }
+            }
+          }
+          for (llvm::Instruction* dead : to_erase) {
+            dead->eraseFromParent();
+          }
+        }
+
+        llvm::DominatorTree dt(*fn);
+        const uint64_t alloc_sz = get_alloca_byte_size(frame_alloca, dl);
+        const uint64_t meta_frame_sz = (fn_frame_hi > fn_frame_lo) ? (fn_frame_hi - fn_frame_lo) : 0;
+        const uint64_t guarded_frame_sz = (meta_frame_sz > 0 && alloc_sz > 0) ? std::min(alloc_sz, meta_frame_sz) : 0;
+        const uint64_t gep_bound = (meta_frame_sz > 0 && alloc_sz > 0) ? std::min(alloc_sz, meta_frame_sz) : alloc_sz;
+
+        changes += fold_aligned_frame_base_ands(*fn, frame_alloca, dl, ptr_bits, dt, get_frame_base_int);
+        {
+          const TruncNuwMap trunc_nuw_by_src = collect_trunc_nuw_i1(*fn, dt);
+          changes += rewrite_guarded_stack_va_inttoptrs(*fn, frame_alloca, arch, fn_frame_lo, fn_frame_hi,
+                                                        guarded_frame_sz, dl, ptr_bits, dt, trunc_nuw_by_src);
+        }
+        changes += attach_provenance_alloca_accesses(*fn, frame_alloca, arch, make_prov_opts(frame_alloca));
+        {
+          const TruncNuwMap trunc_nuw_by_src = collect_trunc_nuw_i1(*fn, dt);
+          changes += pushdown_dynamic_frame_geps(*fn, frame_alloca, gep_bound, dl, dt, trunc_nuw_by_src);
+        }
+
+        if (frame_alloca && fn_frame_hi > fn_frame_lo) {
+          const std::string resolved_name = fn_alloca_name.empty() ? frame_alloca->getName().str() : fn_alloca_name;
+          if (defined_fn_count > 1 || (had_fn_md && fn_md_updated)) {
+            fn->setMetadata(md_kind, make_md_node(stack_base, stack_top, fn_frame_lo, fn_frame_hi, resolved_name));
+          }
+          if (defined_fn_count == 1 && fn_md_updated && nmd) {
+            nmd->clearOperands();
+            nmd->addOperand(make_md_node(stack_base, stack_top, fn_frame_lo, fn_frame_hi, resolved_name));
+          }
+        }
+      } while (false);
+    }
+
+    // Metadata-free provenance localization & multi-alloca support (e.g., stripped `!karyo.local_frame`
+    // or multiple inlined `%karyo_cstack` allocas in the entry block).
+    llvm::SmallVector<llvm::AllocaInst*, 8> extra_allocas;
+    for (llvm::Instruction& I : fn->getEntryBlock()) {
+      auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&I);
+      if (!ai || ai == frame_alloca || ai->getAddressSpace() != ir::kLocalAS || !ai->isStaticAlloca()) continue;
+      if (get_alloca_byte_size(ai, dl) == 0) continue;
+      if (!alloca_has_provenance_escape(ai, dl)) continue;
+      extra_allocas.push_back(ai);
+    }
+    if (!extra_allocas.empty()) {
+      llvm::BasicBlock& entry = fn->getEntryBlock();
+      auto first_non_static = entry.begin();
+      while (first_non_static != entry.end()) {
         if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&*first_non_static); ai && ai->isStaticAlloca()) {
           ++first_non_static;
         } else {
           break;
         }
       }
-      llvm::Instruction* post_alloca_pt =
-          (first_non_static != entry_bb.end()) ? &*first_non_static : entry_bb.getTerminator();
-      llvm::IRBuilder<> sb(post_alloca_pt);
-      const bool had_prior_span = fn_frame_hi > fn_frame_lo;
-      llvm::Value* shifted =
-          (had_prior_span && new_lo < fn_frame_lo)
-              ? sb.CreateInBoundsGEP(i8_ty, new_alloca, llvm::ConstantInt::get(i64_ty, fn_frame_lo - new_lo))
-              : static_cast<llvm::Value*>(new_alloca);
-      frame_alloca->replaceAllUsesWith(shifted);
-      if (had_zero_memset) {
-        llvm::IRBuilder<> zb(post_alloca_pt);
-        if (had_prior_span && new_lo < fn_frame_lo) {
-          zb.CreateMemSet(new_alloca, llvm::ConstantInt::get(i8_ty, 0), fn_frame_lo - new_lo, llvm::Align(16));
-        }
-        const VA old_alloc_hi =
-            (UINT64_MAX - fn_frame_lo < existing_alloc_bytes) ? UINT64_MAX : (fn_frame_lo + existing_alloc_bytes);
-        const VA old_hi_covered = had_prior_span ? std::min<VA>(fn_frame_hi, old_alloc_hi) : new_lo;
-        if (new_hi > old_hi_covered) {
-          llvm::Value* upper_ptr =
-              (old_hi_covered > new_lo)
-                  ? zb.CreateInBoundsGEP(i8_ty, new_alloca, llvm::ConstantInt::get(i64_ty, old_hi_covered - new_lo))
-                  : static_cast<llvm::Value*>(new_alloca);
-          zb.CreateMemSet(upper_ptr, llvm::ConstantInt::get(i8_ty, 0), new_hi - old_hi_covered, llvm::Align(1));
-        }
-      }
-      new_alloca->takeName(frame_alloca);
-      frame_alloca->eraseFromParent();
-      frame_alloca = new_alloca;
-      fn_frame_lo = new_lo;
-      fn_frame_hi = new_hi;
-      fn_alloca_name = frame_alloca->getName().str();
-      mark_md_updated();
-      ++changes;
-    }
+      llvm::Instruction* anchor_pt = (first_non_static != entry.end()) ? &*first_non_static : entry.getTerminator();
+      llvm::DominatorTree dt(*fn);
 
-    llvm::BasicBlock& entry = fn->getEntryBlock();
-    auto first_non_alloca_it = entry.begin();
-    bool seen_frame_alloca = false;
-    while (first_non_alloca_it != entry.end()) {
-      if (auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&*first_non_alloca_it); ai && ai->isStaticAlloca()) {
-        if (ai == frame_alloca) seen_frame_alloca = true;
-        ++first_non_alloca_it;
-      } else {
-        break;
-      }
-    }
-    llvm::Instruction* anchor_pt = (first_non_alloca_it != entry.end()) ? &*first_non_alloca_it : entry.getTerminator();
-    if (frame_alloca->isStaticAlloca() && !seen_frame_alloca) {
-      frame_alloca->moveBefore(anchor_pt);
-    } else if (!frame_alloca->isStaticAlloca()) {
-      anchor_pt = frame_alloca->getNextNode();
-    }
-    if (frame_alloca->isStaticAlloca() && frame_alloca->getAlign() < llvm::Align(16)) {
-      frame_alloca->setAlignment(llvm::Align(16));
-      ++changes;
-    }
-
-    llvm::Instruction* frame_base_inst = nullptr;
-    for (llvm::User* u : frame_alloca->users()) {
-      if (auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(u);
-          pti && pti->getParent() == &entry && pti->getType() == iptr_ty) {
-        frame_base_inst = pti;
-        break;
-      }
-    }
-    if (frame_base_inst && frame_base_inst != anchor_pt) {
-      frame_base_inst->moveBefore(anchor_pt);
-    }
-
-    std::unordered_set<llvm::Instruction*> generated_frame_insts;
-    if (frame_base_inst) generated_frame_insts.insert(frame_base_inst);
-
-    auto get_frame_base_int = [&]() -> llvm::Value* {
-      if (frame_base_inst) return frame_base_inst;
-      llvm::IRBuilder<> eb(anchor_pt);
-      frame_base_inst = llvm::cast<llvm::Instruction>(eb.CreatePtrToInt(frame_alloca, iptr_ty, "local_frame_base"));
-      generated_frame_insts.insert(frame_base_inst);
-      return frame_base_inst;
-    };
-
-    std::unordered_map<VA, llvm::Value*> stk_int_vals;
-    auto get_stk_int = [&](VA sva) -> llvm::Value* {
-      if (auto it = stk_int_vals.find(sva); it != stk_int_vals.end()) return it->second;
-      llvm::Value* base_v = get_frame_base_int();
-      llvm::IRBuilder<> eb(llvm::cast<llvm::Instruction>(base_v)->getNextNode());
-      llvm::Value* val =
-          (sva == fn_frame_lo) ? base_v : eb.CreateAdd(base_v, llvm::ConstantInt::get(iptr_ty, sva - fn_frame_lo));
-      if (auto* inst = llvm::dyn_cast<llvm::Instruction>(val)) generated_frame_insts.insert(inst);
-      stk_int_vals[sva] = val;
-      return val;
-    };
-
-    auto rewrite_operand_if_stack_va = [&](llvm::Instruction& I, unsigned oi) {
-      llvm::Value* opv = I.getOperand(oi);
-      if (auto v = ir::extract_const_inttoptr_va(opv, arch); v && live_stack_vas.contains(*v)) {
-        if (opv->getType() == ptr0_ty) {
-          llvm::IRBuilder<> gb(anchor_pt);
-          llvm::Value* gep =
-              gb.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, *v - fn_frame_lo));
-          if (auto* inst = llvm::dyn_cast<llvm::Instruction>(gep)) generated_frame_insts.insert(inst);
-          I.setOperand(oi, gep);
-        } else {
-          llvm::Value* sv = get_stk_int(*v);
-          llvm::IRBuilder<> ib(llvm::cast<llvm::Instruction>(sv)->getNextNode());
-          llvm::Value* ptr_v = ib.CreateIntToPtr(sv, opv->getType());
-          if (auto* inst = llvm::dyn_cast<llvm::Instruction>(ptr_v)) generated_frame_insts.insert(inst);
-          I.setOperand(oi, ptr_v);
-        }
-        ++changes;
-      }
-    };
-
-    if (!live_stack_vas.empty()) {
-      std::vector<llvm::Instruction*> to_erase;
-      for (auto& BB : *fn) {
-        for (auto& I : BB) {
-          if (generated_frame_insts.contains(&I)) continue;
-          // Rewrite direct ConstantExpr::IntToPtr loads/stores (in either addrspace(0) or addrspace(1))
-          // into `addrspace(0)` GEPs on `frame_alloca`, rewriting any stored stack VA constant first.
-          llvm::Value* mem_ptr = nullptr;
-          if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-            mem_ptr = ld->getPointerOperand();
-          } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-            mem_ptr = st->getPointerOperand();
-          }
-          if (mem_ptr) {
-            if (auto v = ir::extract_const_inttoptr_va(mem_ptr, arch); v && live_stack_vas.contains(*v)) {
-              if (llvm::isa<llvm::StoreInst>(&I)) {
-                rewrite_operand_if_stack_va(I, 0);
+      for (llvm::AllocaInst* ai : extra_allocas) {
+        const uint64_t alloc_sz = get_alloca_byte_size(ai, dl);
+        llvm::Instruction* ai_insert_pt = ai->comesBefore(anchor_pt) ? anchor_pt : ai->getNextNode();
+        llvm::Instruction* ai_base_inst = nullptr;
+        auto get_base_int_for_ai = [&]() -> llvm::Value* {
+          if (ai_base_inst) return ai_base_inst;
+          for (llvm::User* u : ai->users()) {
+            if (auto* pti = llvm::dyn_cast<llvm::PtrToIntInst>(u);
+                pti && pti->getParent() == &entry && pti->getType() == iptr_ty) {
+              ai_base_inst = pti;
+              if (ai_base_inst != ai_insert_pt && !ai_base_inst->comesBefore(ai_insert_pt)) {
+                ai_base_inst->moveBefore(ai_insert_pt);
               }
-              llvm::IRBuilder<> B(&I);
-              llvm::Value* gep =
-                  B.CreateInBoundsGEP(i8_ty, frame_alloca, llvm::ConstantInt::get(iptr_ty, *v - fn_frame_lo));
-              if (clone_mem_inst_with_ptr(&I, gep, B)) {
-                to_erase.push_back(&I);
-                ++changes;
-                continue;
-              }
+              return ai_base_inst;
             }
           }
+          llvm::IRBuilder<> eb(ai_insert_pt);
+          ai_base_inst = llvm::cast<llvm::Instruction>(eb.CreatePtrToInt(ai, iptr_ty, "local_frame_base"));
+          return ai_base_inst;
+        };
 
-          auto* sw_inst = llvm::dyn_cast<llvm::SwitchInst>(&I);
-          auto* intr_inst = llvm::dyn_cast<llvm::IntrinsicInst>(&I);
-          for (unsigned oi = 0; oi < I.getNumOperands(); ++oi) {
-            if (sw_inst && oi >= 2) continue;
-            if (intr_inst && oi < intr_inst->arg_size() && intr_inst->paramHasAttr(oi, llvm::Attribute::ImmArg)) {
-              continue;
-            }
-            rewrite_operand_if_stack_va(I, oi);
-          }
-        }
-      }
-      for (llvm::Instruction* dead : to_erase) {
-        dead->eraseFromParent();
-      }
-    }
+        changes += fold_aligned_frame_base_ands(*fn, ai, dl, ptr_bits, dt, get_base_int_for_ai);
 
-    llvm::DominatorTree dt(*fn);
-    const uint64_t alloc_sz = get_alloca_byte_size(frame_alloca, dl);
-    const uint64_t meta_frame_sz = (fn_frame_hi > fn_frame_lo) ? (fn_frame_hi - fn_frame_lo) : 0;
-    const uint64_t guarded_frame_sz = (meta_frame_sz > 0 && alloc_sz > 0) ? std::min(alloc_sz, meta_frame_sz) : 0;
-    const uint64_t gep_bound = (meta_frame_sz > 0 && alloc_sz > 0) ? std::min(alloc_sz, meta_frame_sz) : alloc_sz;
+        ir::AllocaProvenanceOptions prov_opts;
+        constexpr uint64_t kMaxBoundedOffsetCap = uint64_t{1} << 24;
+        prov_opts.max_bounded_offset = std::min(alloc_sz, kMaxBoundedOffsetCap);
+        changes += attach_provenance_alloca_accesses(*fn, ai, arch, prov_opts);
 
-    changes += fold_aligned_frame_base_ands(*fn, frame_alloca, dl, ptr_bits, dt, get_frame_base_int);
-    {
-      const TruncNuwMap trunc_nuw_by_src = collect_trunc_nuw_i1(*fn, dt);
-      changes += rewrite_guarded_stack_va_inttoptrs(*fn, frame_alloca, arch, fn_frame_lo, fn_frame_hi, guarded_frame_sz,
-                                                    dl, ptr_bits, dt, trunc_nuw_by_src);
-    }
-    changes += attach_provenance_alloca_accesses(*fn, frame_alloca, arch, make_prov_opts(frame_alloca));
-    {
-      const TruncNuwMap trunc_nuw_by_src = collect_trunc_nuw_i1(*fn, dt);
-      changes += pushdown_dynamic_frame_geps(*fn, frame_alloca, gep_bound, dl, dt, trunc_nuw_by_src);
-    }
-
-    if (frame_alloca && fn_frame_hi > fn_frame_lo) {
-      const std::string resolved_name = fn_alloca_name.empty() ? frame_alloca->getName().str() : fn_alloca_name;
-      if (defined_fn_count > 1 || (had_fn_md && fn_md_updated)) {
-        fn->setMetadata(md_kind, make_md_node(stack_base, stack_top, fn_frame_lo, fn_frame_hi, resolved_name));
-      }
-      if (defined_fn_count == 1 && fn_md_updated && nmd) {
-        nmd->clearOperands();
-        nmd->addOperand(make_md_node(stack_base, stack_top, fn_frame_lo, fn_frame_hi, resolved_name));
+        const TruncNuwMap trunc_nuw_by_src = collect_trunc_nuw_i1(*fn, dt);
+        changes += pushdown_dynamic_frame_geps(*fn, ai, alloc_sz, dl, dt, trunc_nuw_by_src);
       }
     }
   }
@@ -1522,6 +1856,140 @@ uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst*
   llvm::DominatorTree dt(fn);
   llvm::DenseMap<llvm::Value*, llvm::Value*> offset_cache;
   uint32_t attached = 0;
+
+  const uint64_t alloc_sz = get_alloca_byte_size(base_alloca, dl);
+  const unsigned alloca_ptr_bits = dl.getPointerSizeInBits(base_alloca->getAddressSpace());
+  auto eval_offset_arms = [&](const llvm::Value* v, const ir::AllocaProvenancePlan& plan) -> AllocaOffsetArms {
+    if (alloc_sz == 0 || alloca_ptr_bits == 0 || alloca_ptr_bits > 64) return {};
+    llvm::SmallPtrSet<const llvm::Value*, 16> active;
+    return eval_alloca_offset_arms_impl(v, base_alloca, dl, alloca_ptr_bits, &plan, /*const_only=*/false, active,
+                                        /*depth=*/16);
+  };
+
+  auto as0_itp_users_in_bounds = [&](const llvm::IntToPtrInst* itp, const ir::AllocaProvenancePlan& plan) -> bool {
+    if (alloc_sz == 0 || alloca_ptr_bits == 0 || alloca_ptr_bits > 64) return true;
+    AllocaOffsetArms base_arms = eval_offset_arms(itp->getOperand(0), plan);
+    if (any_arm_outside_window(base_arms, alloc_sz, 0, /*allow_end_ptr=*/true)) return false;
+    if (base_arms.arms.empty()) return true;
+
+    constexpr size_t kMaxUserNodes = 256;
+    llvm::DenseMap<const llvm::Value*, AllocaOffsetArms> seen;
+    llvm::DenseSet<std::pair<const llvm::Value*, const llvm::Value*>> seen_phi_edges;
+    llvm::SmallVector<const llvm::Value*, 16> work;
+    auto push_ptr = [&](const llvm::Value* from_ptr, const llvm::Value* dst_ptr,
+                        const AllocaOffsetArms& incoming) -> bool {
+      if (llvm::isa<llvm::PHINode>(dst_ptr) && from_ptr != nullptr) {
+        if (!seen_phi_edges.insert({from_ptr, dst_ptr}).second) return true;
+      }
+      auto it = seen.find(dst_ptr);
+      if (it == seen.end()) {
+        if (seen.size() >= kMaxUserNodes) return false;
+        seen.try_emplace(dst_ptr, incoming);
+        work.push_back(dst_ptr);
+        return true;
+      }
+      if (it->second.merge_from(incoming)) {
+        work.push_back(dst_ptr);
+      }
+      return true;
+    };
+
+    constexpr size_t kMaxUserSteps = 1024;
+    size_t steps = 0;
+    (void)push_ptr(nullptr, itp, base_arms);
+    while (!work.empty()) {
+      if (++steps > kMaxUserSteps) return false;
+      const llvm::Value* cur_ptr = work.pop_back_val();
+      const AllocaOffsetArms cur_arms = seen[cur_ptr];
+      if (cur_arms.arms.empty()) continue;
+
+      auto check_access = [&](uint64_t acc_sz) -> bool {
+        return acc_sz > 0 && !any_arm_outside_window(cur_arms, alloc_sz, acc_sz, /*allow_end_ptr=*/false);
+      };
+      auto check_ptr_escape = [&]() -> bool {
+        return !any_arm_outside_window(cur_arms, alloc_sz, 0, /*allow_end_ptr=*/false);
+      };
+
+      for (const llvm::User* u : cur_ptr->users()) {
+        if (const auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && !dt.isReachableFromEntry(ui->getParent())) {
+          continue;
+        }
+        if (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(u)) {
+          if (gep->getPointerOperand() != cur_ptr) return false;
+          AllocaOffsetArms next_arms;
+          if (auto gep_r = eval_gep_offset_range(gep, dl, alloca_ptr_bits, /*const_only=*/false)) {
+            next_arms.has_unknown = cur_arms.has_unknown;
+            for (const llvm::ConstantRange& r : cur_arms.arms) {
+              next_arms.add_range(r.add(*gep_r));
+            }
+          } else {
+            next_arms.has_unknown = true;
+          }
+          if (!push_ptr(cur_ptr, gep, next_arms)) return false;
+        } else if (llvm::isa<llvm::BitCastOperator>(u) || llvm::isa<llvm::AddrSpaceCastOperator>(u) ||
+                   llvm::isa<llvm::FreezeInst>(u) || llvm::isa<llvm::SelectInst>(u) || llvm::isa<llvm::PHINode>(u)) {
+          if (!push_ptr(cur_ptr, u, cur_arms)) return false;
+        } else if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(u)) {
+          if (ld->getPointerOperand() == cur_ptr) {
+            const llvm::TypeSize tsz = dl.getTypeStoreSize(ld->getType());
+            if (tsz.isScalable() || !check_access(tsz.getFixedValue())) return false;
+          }
+        } else if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(u)) {
+          if (st->getPointerOperand() == cur_ptr) {
+            const llvm::TypeSize tsz = dl.getTypeStoreSize(st->getValueOperand()->getType());
+            if (tsz.isScalable() || !check_access(tsz.getFixedValue())) return false;
+          }
+          if (st->getValueOperand() == cur_ptr) {
+            if (!check_ptr_escape()) return false;
+          }
+        } else if (const auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(u)) {
+          if (rmw->getPointerOperand() == cur_ptr) {
+            const llvm::TypeSize tsz = dl.getTypeStoreSize(rmw->getValOperand()->getType());
+            if (tsz.isScalable() || !check_access(tsz.getFixedValue())) return false;
+          }
+          if (rmw->getValOperand() == cur_ptr) {
+            if (!check_ptr_escape()) return false;
+          }
+        } else if (const auto* cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(u)) {
+          if (cx->getPointerOperand() == cur_ptr) {
+            const llvm::TypeSize tsz = dl.getTypeStoreSize(cx->getNewValOperand()->getType());
+            if (tsz.isScalable() || !check_access(tsz.getFixedValue())) return false;
+          }
+          if (cx->getCompareOperand() == cur_ptr || cx->getNewValOperand() == cur_ptr) {
+            if (!check_ptr_escape()) return false;
+          }
+        } else if (const auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(u)) {
+          bool touches = (mi->getRawDest() == cur_ptr);
+          if (const auto* mti = llvm::dyn_cast<llvm::MemTransferInst>(mi)) {
+            touches = touches || (mti->getRawSource() == cur_ptr);
+          }
+          if (touches) {
+            const auto* clen = llvm::dyn_cast<llvm::ConstantInt>(mi->getLength());
+            if (clen && clen->getValue().getActiveBits() <= 64) {
+              const uint64_t len = clen->getZExtValue();
+              if (len > 0 && !check_access(len)) return false;
+            } else {
+              if (!check_ptr_escape()) return false;
+            }
+          }
+        } else if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(u)) {
+          if (const auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb)) {
+            if (ii->isLifetimeStartOrEnd()) continue;
+          }
+          if (const llvm::Function* cf = cb->getCalledFunction();
+              cf && (cf->getName() == intrinsics::kSymKeepArena || cf->getName() == intrinsics::kSymKeepCloneArena)) {
+            continue;
+          }
+          if (!check_ptr_escape()) return false;
+        } else if (llvm::isa<llvm::PtrToIntOperator>(u) || llvm::isa<llvm::ICmpInst>(u)) {
+          continue;
+        } else {
+          if (!check_ptr_escape()) return false;
+        }
+      }
+    }
+    return true;
+  };
 
   auto build_offset = [&](llvm::Value* v, const ir::AllocaProvenancePlan& plan, auto& self) -> llvm::Value* {
     if (auto it = offset_cache.find(v); it != offset_cache.end()) return it->second;
@@ -1642,6 +2110,7 @@ uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst*
       if (freeze_cone.contains(itp)) continue;
       ir::AllocaProvenancePlan plan = ir::analyze_alloca_provenance(itp, base_alloca, nullptr, dl, opts);
       if (!plan.derived) continue;
+      if (!as0_itp_users_in_bounds(itp, plan)) continue;
       llvm::Value* rel_off = build_offset(itp->getOperand(0), plan, build_offset);
       llvm::IRBuilder<> B(itp);
       llvm::Value* gep = B.CreateGEP(i8_ty, base_alloca, rel_off);
@@ -1675,6 +2144,23 @@ uint32_t attach_provenance_alloca_accesses(llvm::Function& fn, llvm::AllocaInst*
 
     ir::AllocaProvenancePlan plan = ir::analyze_alloca_provenance(ptr_op, base_alloca, nullptr, dl, opts);
     if (!plan.derived) continue;
+
+    if (alloc_sz > 0) {
+      llvm::Type* val_ty = nullptr;
+      if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(mi)) {
+        val_ty = ld->getType();
+      } else if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(mi)) {
+        val_ty = st->getValueOperand()->getType();
+      }
+      if (val_ty) {
+        const llvm::TypeSize tsz = dl.getTypeStoreSize(val_ty);
+        if (tsz.isScalable() || tsz.getFixedValue() == 0 ||
+            any_arm_outside_window(eval_offset_arms(ptr_op, plan), alloc_sz, tsz.getFixedValue(),
+                                   /*allow_end_ptr=*/false)) {
+          continue;
+        }
+      }
+    }
 
     llvm::Value* rel_off = build_offset(ptr_op, plan, build_offset);
     llvm::IRBuilder<> B(mi);
