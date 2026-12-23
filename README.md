@@ -68,9 +68,11 @@ VMP Ultimate 3.12 switch case with globals:
 
 ### Disclaimer
 
-**Karyo** is experimental software, and as any software, not free of bugs. Feel free to [report bugs and request features via GitHub Issues](https://github.com/eversinc33/Karyo/issues). Please include a minimal reproducer (or the sample) and the relevant logs.
+**Karyo** is experimental software, and as any software, not free of bugs. Feel free to [report bugs and request features via GitHub Issues](https://github.com/eversinc33/Karyo/issues). Please include a minimal reproducer (or the sample) and have your agent generate a bug summary.
 
 You still need ~3 braincells and some money for an AI sub for Karyo to work. I will only support malware analysis use cases - anything else (DRM, AC, other protected software) will be ignored.
+
+Also, run Karyo in a VM if you care about security. As a 300k LoC LLM generated project, expect memory corruption bugs which can *theoretically* execute code in the lifter.
 
 ### License and Attribution
 

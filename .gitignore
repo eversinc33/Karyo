@@ -33,3 +33,4 @@ fuzz_crashes*/
 .deps/
 *.dll
 examples/**/*.json
+docs/bugs.md
