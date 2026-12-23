@@ -426,7 +426,7 @@ class CfgReachabilityCache {
 
 llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataLayout& dl, unsigned depth,
                                                llvm::DenseSet<const llvm::Value*>* visiting = nullptr,
-                                               const llvm::BasicBlock* ctx_bb = nullptr);
+                                               const llvm::BasicBlock* ctx_bb = nullptr, bool strict_noundef = false);
 
 bool try_compute_unsigned_bounds(llvm::Value* v, const llvm::DataLayout& dl, uint64_t& out_lo, uint64_t& out_hi,
                                  unsigned depth = 8);

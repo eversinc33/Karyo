@@ -831,7 +831,7 @@ class LiftedIR:
         overlay: Optional[OverlayMap] = None,
         timeout_ms: int = 1000,
     ) -> int:
-        """Rewrite obfuscated branch conditions proven equal to a single `icmp` via Bitwuzla."""
+        """Rewrite obfuscated branch and non-branch `i1` predicates proven equal to an `icmp` or 2-boundary modular range check via Bitwuzla."""
         ov_handle = overlay._handle if overlay is not None else None
         count = int(self._handle.recover_branch_comparisons(ov_handle, timeout_ms))
         if count > 0:

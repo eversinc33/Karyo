@@ -751,10 +751,11 @@ bool CfgReachabilityCache::can_reach_inst(const llvm::Instruction* src, const ll
 namespace {
 
 void refine_range_from_edge(const llvm::Value* v, const llvm::BasicBlock* pred, const llvm::BasicBlock* succ,
-                            llvm::ConstantRange& r) {
+                            llvm::ConstantRange& r, bool strict_noundef = false) {
   if (!v || !pred || !succ || r.isEmptySet() || llvm::isa<llvm::UndefValue>(v)) return;
   const auto* br = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
   if (!br || !br->isConditional()) return;
+  if (strict_noundef && !llvm::isGuaranteedNotToBeUndef(v, /*AC=*/nullptr, br)) return;
   const llvm::BasicBlock* tbb = br->getSuccessor(0);
   const llvm::BasicBlock* fbb = br->getSuccessor(1);
   if (tbb == fbb) return;
@@ -781,7 +782,8 @@ void refine_range_from_edge(const llvm::Value* v, const llvm::BasicBlock* pred, 
   }
 }
 
-void refine_range_from_single_pred_chain(const llvm::Value* v, const llvm::BasicBlock* ctx_bb, llvm::ConstantRange& r) {
+void refine_range_from_single_pred_chain(const llvm::Value* v, const llvm::BasicBlock* ctx_bb, llvm::ConstantRange& r,
+                                         bool strict_noundef = false) {
   if (!ctx_bb || r.isEmptySet()) return;
   const llvm::BasicBlock* cur = ctx_bb;
   llvm::SmallPtrSet<const llvm::BasicBlock*, 8> seen;
@@ -789,7 +791,7 @@ void refine_range_from_single_pred_chain(const llvm::Value* v, const llvm::Basic
   for (unsigned hop = 0; hop < 6; ++hop) {
     const llvm::BasicBlock* pred = cur->getSinglePredecessor();
     if (!pred || !seen.insert(pred).second) break;
-    refine_range_from_edge(v, pred, cur, r);
+    refine_range_from_edge(v, pred, cur, r, strict_noundef);
     cur = pred;
   }
 }
@@ -870,7 +872,8 @@ bool match_countdown_step(const llvm::Value* next_v, const llvm::PHINode*& out_k
 
 std::optional<llvm::ConstantRange> try_bound_single_latch_affine_phi(const llvm::PHINode* phi,
                                                                      const llvm::DataLayout& dl, unsigned depth,
-                                                                     llvm::DenseSet<const llvm::Value*>* visiting) {
+                                                                     llvm::DenseSet<const llvm::Value*>* visiting,
+                                                                     bool strict_noundef) {
   if (depth == 0 || phi->getNumIncomingValues() != 2) return std::nullopt;
   const llvm::BasicBlock* L = phi->getParent();
   if (!L) return std::nullopt;
@@ -931,9 +934,16 @@ std::optional<llvm::ConstantRange> try_bound_single_latch_affine_phi(const llvm:
     else if (kphi->getIncomingBlock(i) == P) k_init = kphi->getIncomingValue(i);
   }
   if (!k_init || k_back != cmp_lhs) return std::nullopt;
+  if (strict_noundef) {
+    const llvm::Instruction* p_term = P->getTerminator();
+    if (!p_term || !llvm::isGuaranteedNotToBeUndef(k_init, /*AC=*/nullptr, p_term) ||
+        !llvm::isGuaranteedNotToBeUndef(cmp_lhs, /*AC=*/nullptr, br)) {
+      return std::nullopt;
+    }
+  }
 
-  llvm::ConstantRange r_k = compute_value_range_native(k_init, dl, depth - 1, visiting, P);
-  refine_range_from_edge(k_init, P, L, r_k);
+  llvm::ConstantRange r_k = compute_value_range_native(k_init, dl, depth - 1, visiting, P, strict_noundef);
+  refine_range_from_edge(k_init, P, L, r_k, strict_noundef);
   if (r_k.getBitWidth() > kbits) {
     r_k = r_k.truncate(kbits);
   }
@@ -943,8 +953,8 @@ std::optional<llvm::ConstantRange> try_bound_single_latch_affine_phi(const llvm:
   const uint64_t k_max = r_k.getUnsignedMax().getZExtValue();
   const uint64_t max_backedges = k_max - 1ULL;
 
-  llvm::ConstantRange r_init = compute_value_range_native(init_v, dl, depth - 1, visiting, P);
-  refine_range_from_edge(init_v, P, L, r_init);
+  llvm::ConstantRange r_init = compute_value_range_native(init_v, dl, depth - 1, visiting, P, strict_noundef);
+  refine_range_from_edge(init_v, P, L, r_init, strict_noundef);
   if (r_init.isEmptySet() || r_init.isFullSet() || r_init.isWrappedSet()) return std::nullopt;
 
   const uint64_t init_lo = r_init.getUnsignedMin().getZExtValue();
@@ -975,7 +985,7 @@ std::optional<llvm::ConstantRange> try_bound_single_latch_affine_phi(const llvm:
 
 llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataLayout& dl, unsigned depth,
                                                llvm::DenseSet<const llvm::Value*>* visiting,
-                                               const llvm::BasicBlock* ctx_bb) {
+                                               const llvm::BasicBlock* ctx_bb, bool strict_noundef) {
   if (!v || !v->getType()->isIntegerTy()) return llvm::ConstantRange::getFull(64);
   unsigned bw = v->getType()->getIntegerBitWidth();
   if (bw == 0) return llvm::ConstantRange::getFull(64);
@@ -998,55 +1008,71 @@ llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataL
     ~VisitGuard() { set->erase(val); }
   } guard{visiting, v};
 
-  llvm::KnownBits kb = llvm::computeKnownBits(v, dl);
-  llvm::ConstantRange base_r = llvm::ConstantRange::fromKnownBits(kb, /*isSigned=*/false);
-  if (base_r.isEmptySet()) base_r = llvm::ConstantRange::getFull(bw);
+  llvm::ConstantRange base_r = llvm::ConstantRange::getFull(bw);
+  if (!strict_noundef || llvm::isGuaranteedNotToBeUndef(v)) {
+    llvm::KnownBits kb = llvm::computeKnownBits(v, dl);
+    base_r = llvm::ConstantRange::fromKnownBits(kb, /*isSigned=*/false);
+    if (base_r.isEmptySet()) base_r = llvm::ConstantRange::getFull(bw);
+  }
   if (depth == 0) {
-    refine_range_from_single_pred_chain(v, ctx_bb, base_r);
+    refine_range_from_single_pred_chain(v, ctx_bb, base_r, strict_noundef);
     return base_r;
   }
 
   llvm::ConstantRange rec_r = llvm::ConstantRange::getFull(bw);
   if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
-    if (auto bounded = try_bound_single_latch_affine_phi(phi, dl, depth, visiting)) {
-      rec_r = *bounded;
-    } else if (phi->getNumIncomingValues() > 0) {
+    if (ctx_bb != nullptr) {
+      if (auto bounded = try_bound_single_latch_affine_phi(phi, dl, depth, visiting, strict_noundef)) {
+        rec_r = *bounded;
+      }
+    }
+    if (rec_r.isFullSet() && phi->getNumIncomingValues() > 0) {
       llvm::ConstantRange acc = llvm::ConstantRange::getEmpty(bw);
       for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
         const llvm::BasicBlock* pred = phi->getIncomingBlock(i);
         llvm::Value* in_v = phi->getIncomingValue(i);
-        llvm::ConstantRange in_r = compute_value_range_native(in_v, dl, depth - 1, visiting, pred);
-        refine_range_from_edge(in_v, pred, phi->getParent(), in_r);
+        const llvm::BasicBlock* in_ctx = ctx_bb ? pred : nullptr;
+        llvm::ConstantRange in_r = compute_value_range_native(in_v, dl, depth - 1, visiting, in_ctx, strict_noundef);
+        if (ctx_bb != nullptr) {
+          refine_range_from_edge(in_v, pred, phi->getParent(), in_r, strict_noundef);
+        }
         acc = acc.unionWith(in_r);
         if (acc.isFullSet()) break;
       }
       if (!acc.isEmptySet()) rec_r = acc;
     }
   } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
-    llvm::ConstantRange rt = compute_value_range_native(sel->getTrueValue(), dl, depth - 1, visiting, ctx_bb);
-    llvm::ConstantRange rf = compute_value_range_native(sel->getFalseValue(), dl, depth - 1, visiting, ctx_bb);
+    llvm::ConstantRange rt =
+        compute_value_range_native(sel->getTrueValue(), dl, depth - 1, visiting, ctx_bb, strict_noundef);
+    llvm::ConstantRange rf =
+        compute_value_range_native(sel->getFalseValue(), dl, depth - 1, visiting, ctx_bb, strict_noundef);
     if (!rt.isEmptySet() && !rf.isEmptySet()) {
       rec_r = rt.unionWith(rf);
     }
   } else if (auto* zext = llvm::dyn_cast<llvm::ZExtInst>(v)) {
     if (zext->getSrcTy()->isIntegerTy() && zext->getSrcTy()->getIntegerBitWidth() < bw) {
-      llvm::ConstantRange rs = compute_value_range_native(zext->getOperand(0), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange rs =
+          compute_value_range_native(zext->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!rs.isEmptySet()) rec_r = rs.zeroExtend(bw);
     }
   } else if (auto* sext = llvm::dyn_cast<llvm::SExtInst>(v)) {
     if (sext->getSrcTy()->isIntegerTy() && sext->getSrcTy()->getIntegerBitWidth() < bw) {
-      llvm::ConstantRange rs = compute_value_range_native(sext->getOperand(0), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange rs =
+          compute_value_range_native(sext->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!rs.isEmptySet()) rec_r = rs.signExtend(bw);
     }
   } else if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
     if (tr->getSrcTy()->isIntegerTy() && tr->getSrcTy()->getIntegerBitWidth() > bw) {
-      llvm::ConstantRange rs = compute_value_range_native(tr->getOperand(0), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange rs =
+          compute_value_range_native(tr->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!rs.isEmptySet()) rec_r = rs.truncate(bw);
     }
   } else if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
     if (bo->getOpcode() == llvm::Instruction::And) {
-      llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
-      llvm::ConstantRange r1 = compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange r0 =
+          compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
+      llvm::ConstantRange r1 =
+          compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!r0.isEmptySet() && !r1.isEmptySet()) {
         llvm::APInt amax = r0.getUnsignedMax();
         llvm::APInt bmax = r1.getUnsignedMax();
@@ -1078,8 +1104,10 @@ llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataL
         try_tight_low_mask(r1, r0);
       }
     } else if (bo->getOpcode() == llvm::Instruction::Or) {
-      llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
-      llvm::ConstantRange r1 = compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange r0 =
+          compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
+      llvm::ConstantRange r1 =
+          compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!r0.isEmptySet() && !r1.isEmptySet()) {
         llvm::APInt amin = r0.getUnsignedMin();
         llvm::APInt bmin = r1.getUnsignedMin();
@@ -1095,27 +1123,34 @@ llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataL
         rec_r = llvm::ConstantRange(llvm::APInt(bw, 0), divisor->getValue());
       }
     } else if (bo->getOpcode() == llvm::Instruction::Add) {
-      llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
-      llvm::ConstantRange r1 = compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange r0 =
+          compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
+      llvm::ConstantRange r1 =
+          compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!r0.isEmptySet() && !r1.isEmptySet()) {
         rec_r = r0.add(r1);
       }
     } else if (bo->getOpcode() == llvm::Instruction::Sub) {
-      llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
-      llvm::ConstantRange r1 = compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange r0 =
+          compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
+      llvm::ConstantRange r1 =
+          compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!r0.isEmptySet() && !r1.isEmptySet()) {
         rec_r = r0.sub(r1);
       }
     } else if (bo->getOpcode() == llvm::Instruction::Mul) {
-      llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
-      llvm::ConstantRange r1 = compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb);
+      llvm::ConstantRange r0 =
+          compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
+      llvm::ConstantRange r1 =
+          compute_value_range_native(bo->getOperand(1), dl, depth - 1, visiting, ctx_bb, strict_noundef);
       if (!r0.isEmptySet() && !r1.isEmptySet()) {
         rec_r = r0.multiply(r1);
       }
     } else if (bo->getOpcode() == llvm::Instruction::Shl) {
       if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
           sh && sh->getBitWidth() == bw && sh->getValue().ult(bw)) {
-        llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
+        llvm::ConstantRange r0 =
+            compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
         if (!r0.isEmptySet()) {
           rec_r = r0.shl(llvm::ConstantRange(sh->getValue()));
           llvm::APInt factor = llvm::APInt::getOneBitSet(bw, static_cast<unsigned>(sh->getZExtValue()));
@@ -1129,7 +1164,8 @@ llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataL
     } else if (bo->getOpcode() == llvm::Instruction::LShr) {
       if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
           sh && sh->getBitWidth() == bw && sh->getValue().ult(bw)) {
-        llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
+        llvm::ConstantRange r0 =
+            compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
         if (!r0.isEmptySet()) {
           rec_r = r0.lshr(llvm::ConstantRange(sh->getValue()));
         }
@@ -1137,7 +1173,8 @@ llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataL
     } else if (bo->getOpcode() == llvm::Instruction::AShr) {
       if (auto* sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
           sh && sh->getBitWidth() == bw && sh->getValue().ult(bw)) {
-        llvm::ConstantRange r0 = compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb);
+        llvm::ConstantRange r0 =
+            compute_value_range_native(bo->getOperand(0), dl, depth - 1, visiting, ctx_bb, strict_noundef);
         if (!r0.isEmptySet()) {
           rec_r = r0.ashr(llvm::ConstantRange(sh->getValue()));
         }
@@ -1147,7 +1184,7 @@ llvm::ConstantRange compute_value_range_native(llvm::Value* v, const llvm::DataL
   if (rec_r.isEmptySet()) rec_r = llvm::ConstantRange::getFull(bw);
   llvm::ConstantRange merged = base_r.intersectWith(rec_r);
   if (merged.isEmptySet()) merged = llvm::ConstantRange::getFull(bw);
-  refine_range_from_single_pred_chain(v, ctx_bb, merged);
+  refine_range_from_single_pred_chain(v, ctx_bb, merged, strict_noundef);
   return merged;
 }
 
